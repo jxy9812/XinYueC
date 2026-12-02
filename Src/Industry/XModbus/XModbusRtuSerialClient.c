@@ -13,7 +13,16 @@
 #include "XByteArray.h"
 #include "XPrintf.h"
 #include "XTimer.h"
+#include "XDateTime.h"
 #include "string.h"
+#include <stdlib.h> /* getenv：XMODBUS_RTU_TRACE 帧十六进制诊断门控 */
+
+/* 链路停摆看门狗参数（2026-12-01 485 长稳根修，详见头文件字段注）：
+ * 一次失败回合 = 1 次首发 + numberOfRetries 次重试（缺省 4s）；
+ * 连续 3 个回合（约 12s）都没有任何有效帧 ⇒ 判 RX 路径停摆，重开串口。
+ * 冷却 30s：对端真断电时不要让重开日志每 12s 刷一遍，也给恢复留观察窗。 */
+#define XMODBUS_RTU_STALL_ROUNDS       3
+#define XMODBUS_RTU_REOPEN_COOLDOWN_MS 30000ULL
 // =============== 虚函数前置声明 ===============
 static bool VXModbusRtuSerialClient_open(XModbusDevice* device);
 static void VXModbusRtuSerialClient_close(XModbusDevice* device);
@@ -52,14 +61,68 @@ static inline void interFrameTimerStart(XModbusRtuSerialClient* client)
 }
 static inline void turnaroundFrameTimerStart(XModbusRtuSerialClient* client)
 {
-    XModbusClient_timeoutTimerStop(client);
-    ((XModbusClient*)client)->m_timeoutTimer = XObject_startTimer((XObject*)client,
+    XModbusClient_timeoutTimerStop(&client->m_base);
+    client->m_base.m_timeoutTimer = XObject_startTimer((XObject*)client,
         client->m_turnaroundDelay, XTimerType_CoarseTimer);
 }
 static inline int calculateInterFrameDelay(int baudRate) {
     if (baudRate <= 0) return 1750;
     int delay = (int)(38500000 / baudRate);
     return delay < 1750 ? 1750 : delay;
+}
+
+/**
+ * @brief 连续失败看门狗：把「串口链路停摆」从永久等待降级为一次可观测重开。
+ * @details 触发条件：连续 XMODBUS_RTU_STALL_ROUNDS 个请求回合都失败
+ *          （重试耗尽仍超时，或写请求提交失败——后者包括写完成包丢失导致
+ *          平台层拒绝复用 OVERLAPPED），且期间没有任何 CRC 正确的帧。
+ *          此时写路径可能仍「成功」、串口 error 信号也不会来（USB-485
+ *          适配器挂起/读完成丢失的典型形态），自动重连永远等不到事件
+ *          ⇒ 必须由请求失败侧主动判死。
+ *          动作：设备态拉到 Connecting（阻止新请求上线）→ 起重连定时器
+ *          close+reopen；定时器注册失败时直接同步重开兜底。
+ * @note 每个失败回合只能调用一次；广播回合不计数。
+ */
+static void rtuStallWatchdog(XModbusRtuSerialClient* client)
+{
+    XModbusClient* base;
+    XSerialPort* port;
+    uint64_t now;
+    if (!client) return;
+    base = &client->m_base;
+    if (++client->m_consecutiveFailures < XMODBUS_RTU_STALL_ROUNDS)
+        return;
+    if (!base->m_autoReconnect) {
+        if (client->m_consecutiveFailures == XMODBUS_RTU_STALL_ROUNDS) {
+            XPrintf("[XModbusRTU] 连续 %u 次请求失败（超时/写失败）且无有效帧"
+                    "（autoReconnect 关闭，不重开串口；请检查 485 接线/适配器供电）\n",
+                    (unsigned)XMODBUS_RTU_STALL_ROUNDS);
+        }
+        return;
+    }
+    now = (uint64_t)XDateTime_currentMSecsSinceEpoch();
+    if (client->m_lastStallReopenMs != 0 &&
+        now - client->m_lastStallReopenMs < XMODBUS_RTU_REOPEN_COOLDOWN_MS) {
+        return; /* 冷却窗口：保持正常超时轮转，等对端自己恢复 */
+    }
+    client->m_lastStallReopenMs = now;
+    ++client->m_stallReopenCount;
+    client->m_consecutiveFailures = 0;
+    port = XModbusRtuSerialClient_serialPort(client);
+    XPrintf("[XModbusRTU] 连续 %u 次请求失败（超时/写失败）且无任何有效帧，"
+            "判定串口链路停摆：重开 %s 复位适配器（第 %u 次）\n",
+            (unsigned)XMODBUS_RTU_STALL_ROUNDS,
+            port ? XSerialPort_portName(port) : "(null)",
+            (unsigned)client->m_stallReopenCount);
+    /* 先退出 Connected：新请求在下一条 startRequestReply 直接以
+     * "Device not connected" 收口，不会又挂在没有超时定时器的回合上。 */
+    XModbusDevice_setState(&client->m_base.m_base,
+                           XModbusDevice_ConnectingState);
+    XModbusClient_reconnectTimerStart(base);
+    if (base->m_reconnectTimer == XTIMER_INVALID_ID) {
+        /* 定时器资源也耗尽：同步重开兜底（attemptReconnect 内部带错误处理） */
+        XModbusRtuSerialClient_attemptReconnect(client);
+    }
 }
 
 static inline bool validateRtuFrame(const uint8_t* frame, size_t frameLen) {
@@ -123,6 +186,9 @@ void XModbusRtuSerialClient_init(XModbusRtuSerialClient* client)
     client->m_waitingForTurnaround = false;
     client->m_requestData = NULL;
     client->m_receiveBuffer = XByteArray_create();  // 创建接收缓冲区
+    client->m_consecutiveFailures = 0;
+    client->m_lastStallReopenMs = 0;
+    client->m_stallReopenCount = 0;
     /* 发送队列复用基类双优先队列（XModbusClient_serialQueuePush/Pop），
      * RTU 恒串行：请求恒入队，由基类按优先级出队。 */
 }
@@ -288,6 +354,7 @@ static bool VXModbusRtuSerialClient_open(XModbusDevice* device)
 
     XModbusDevice_setState(device, XModbusDevice_ConnectedState);
     XModbusDevice_setError_2(device, XModbusDevice_NoError, NULL);
+    client->m_consecutiveFailures = 0;
 
     // 连接成功，重置重连计数器
     ((XModbusClient*)client)->m_reconnectAttempts = 0;
@@ -358,6 +425,9 @@ static void processReceivedFrame(XModbusRtuSerialClient* client, XByteArray* rec
         handleRequestTimeout(client);//重发请求
         return;
     }
+    /* 收到 CRC 正确的帧 = RX 路径活着（地址不匹配/异常应答也算）：
+     * 清零链路停摆计数，避免正常的总线上偶发超时累计成误判重开。 */
+    client->m_consecutiveFailures = 0;
 
     if (data[0] != client->m_currentServerAddress) {
         /* [A4 复核根修] 同上：地址不匹配走中间错误+重发，不提前终结。 */
@@ -483,8 +553,8 @@ static bool startRequestReply(XModbusRtuSerialClient* client, XModbusReply* repl
     const XModbusRequest* request = reply->m_request;
     int serverAddress = reply->m_serverAddress;
 
-    XModbusRtuSerialClient* rtuClient = (XModbusRtuSerialClient*)client;
-    XModbusDevice* device = (XModbusDevice*)client;
+    XModbusRtuSerialClient* rtuClient = client;
+    XModbusDevice* device = &client->m_base.m_base;
 
     if (XModbusDevice_state(device) != XModbusDevice_ConnectedState) {
         /* 未连接：出队 reply 以错误终态收口（排队期间的连接断开不再悬空） */
@@ -544,6 +614,14 @@ static bool startRequestReply(XModbusRtuSerialClient* client, XModbusReply* repl
      XPrintf("\n");
      XClassDelete(text);*/
 
+    /* [485 长稳 2026-12-01] 发新请求前清掉接收侧陈数据：上一回合超时后
+     * 迟到的应答若留在驱动/接收环里，会被本回合当成自己的应答（RTU 没有
+     * 事务号）或与真应答拼帧。丢弃是安全的——本回合的请求还没上线。 */
+    if (rtuClient->m_receiveBuffer) {
+        XByteArray_clear_base(rtuClient->m_receiveBuffer);
+        XIODevice_readAll_2(io, rtuClient->m_receiveBuffer, true);
+        XByteArray_clear_base(rtuClient->m_receiveBuffer);
+    }
      // 发送RTU请求
     int64_t sent = XIODevice_write_2(io, rtuClient->m_requestData);
     /* 失败可能是 0（未写）也可能是负数（XIODevice_writeData → -1，如 pty
@@ -557,7 +635,11 @@ static bool startRequestReply(XModbusRtuSerialClient* client, XModbusReply* repl
          * 续泵须判空闲：终结的 finished 同步链可能已提交并发送新请求。 */
         XModbusReply_setError_2(reply, XModbusDevice_WriteError, "Failed to write request");
         XModbusReply_setState(reply, XModbusReply_State_Finished);
-        if (!rtuClient->m_currentReply)
+        /* [2026-12-01] 写失败也计入连续失败：USB-485 写完成包丢失时平台层
+         * 会持续拒绝复用 OVERLAPPED，单看超时永远不会触发重开。 */
+        rtuStallWatchdog(client);
+        if (!rtuClient->m_currentReply &&
+            XModbusDevice_state(device) == XModbusDevice_ConnectedState)
             return startNewRequest(client);
         return true;
     }
@@ -570,14 +652,44 @@ static bool startRequestReply(XModbusRtuSerialClient* client, XModbusReply* repl
         // 广播消息，等待 turnaround 延迟
         rtuClient->m_waitingForTurnaround = true;
         turnaroundFrameTimerStart(client);
+        if (client->m_base.m_timeoutTimer == XTIMER_INVALID_ID) {
+            /* 同单播：turnaround 定时器注册失败 ⇒ 广播回合同样永久悬挂 */
+            rtuClient->m_waitingForTurnaround = false;
+            rtuClient->m_currentReply = NULL;
+            rtuClient->m_retryCount = 0;
+            XModbusReply_setError_2(reply, XModbusDevice_UnknownError,
+                                    "Turnaround timer unavailable");
+            XModbusReply_setState(reply, XModbusReply_State_Finished);
+            XModbusDevice_setState(device, XModbusDevice_UnconnectedState);
+            XPrintf("[XModbusRTU] 广播 turnaround 定时器注册失败，广播回合已收口\n");
+            return true;
+        }
     }
     else {
-        int timeout = XModbusClient_timeout(client);
-        XModbusClient_timeoutTimerStart(client);
+        XModbusClient_timeoutTimerStart(&client->m_base);
         interFrameTimerStart(client);
-
+        /* [485 长稳根修 2026-12-01] 定时器注册失败（fd 表/时间轮资源耗尽）
+         * 时，这个回合格局是「已经写在总线上、但永远不会超时、也永远不会
+         * 解析」——单飞永久卡死。必须立即把 reply 以错误终态收口并退出
+         * Connected，让上层看到链路故障，而不是静静悬挂。 */
+        if (client->m_base.m_timeoutTimer == XTIMER_INVALID_ID ||
+            client->m_interFrameTimer == XTIMER_INVALID_ID) {
+            rtuClient->m_currentReply = NULL;
+            rtuClient->m_retryCount = 0;
+            XModbusDevice_setState(device, XModbusDevice_UnconnectedState);
+            XModbusReply_setError_2(reply, XModbusDevice_UnknownError,
+                                    "Timeout/frame timer unavailable");
+            XModbusReply_setState(reply, XModbusReply_State_Finished);
+            XPrintf("[XModbusRTU] 定时器注册失败（超时=%d 帧间=%d，fd 表或时间轮"
+                    "资源耗尽），请求已收口并置链路为未连接\n",
+                    (int)client->m_base.m_timeoutTimer,
+                    (int)client->m_interFrameTimer);
+            if (client->m_base.m_autoReconnect)
+                XModbusClient_reconnectTimerStart(&client->m_base);
+            return true;
+        }
     }
-    ((XModbusRtuSerialClient*)client)->m_currentServerAddress = serverAddress;
+    client->m_currentServerAddress = serverAddress;
     XModbusReply_setState(reply, XModbusReply_State_Waiting);
     return true;
 }
@@ -586,10 +698,22 @@ static void XModbusRtuSerialClient_onReadyRead(XObject* receiver, XVarList* args
     (void)args;
     //XPrintf("收到数据\n");
     XModbusRtuSerialClient* client = (XModbusRtuSerialClient*)receiver;
-    if (!client || !client->m_currentReply) return;
+    XIODevice* io;
+    if (!client) return;
 
-    XIODevice* io = ((XModbusDevice*)client)->m_ioDevice;
+    io = ((XModbusDevice*)client)->m_ioDevice;
     if (!io) return;
+    if (!client->m_currentReply) {
+        /* [485 长稳 2026-12-01] 空闲期（超时收口之后）到达的迟到字节：
+         * 必须读走丢弃。原实现直接 return，字节留在驱动/接收环里，下一
+         * 回合的第一个 readyRead 把它们和真应答拼在一起 ⇒ 解析器拿陈帧
+         * 当本回合应答（错值）或期望长度对不上（白等一个超时窗）。 */
+        if (client->m_receiveBuffer) {
+            XIODevice_readAll_2(io, client->m_receiveBuffer, true);
+            XByteArray_clear_base(client->m_receiveBuffer);
+        }
+        return;
+    }
 
     XIODevice_readAll_2(io, client->m_receiveBuffer, true);
 
@@ -658,11 +782,20 @@ static bool handleInterFrameTimeout(XModbusRtuSerialClient* client)
     }
 
     if (expectedLen > 0 && bufLen >= expectedLen) {
+        /* 帧十六进制诊断默认关闭：原实现每帧无条件打印，GUI/服务端长跑
+         * 时 stdout 洪泛且拖慢收包。需要时设 XMODBUS_RTU_TRACE=1。 */
         {
-            size_t z;
-            for (z = 0; z < bufLen && z < 24; ++z)
-                XPrintf(" %02X", (unsigned)data[z]);
-            XPrintf("\n");
+            static int s_frameTrace = -1;
+            if (s_frameTrace < 0) {
+                const char* env = getenv("XMODBUS_RTU_TRACE");
+                s_frameTrace = (env && env[0] && env[0] != '0') ? 1 : 0;
+            }
+            if (s_frameTrace) {
+                size_t z;
+                for (z = 0; z < bufLen && z < 24; ++z)
+                    XPrintf(" %02X", (unsigned)data[z]);
+                XPrintf("\n");
+            }
         }
         processReceivedFrame(client, client->m_receiveBuffer);
         XByteArray_clear_base(client->m_receiveBuffer);
@@ -678,7 +811,7 @@ static bool handleInterFrameTimeout(XModbusRtuSerialClient* client)
  */
 static void handleRequestTimeout(XModbusRtuSerialClient* client)
 {
-    XModbusClient_timeoutTimerStop(client);
+    XModbusClient_timeoutTimerStop(&client->m_base);
     if (!client->m_currentReply) return;
 
     // 广播消息的 turnaround 延迟结束
@@ -698,7 +831,7 @@ static void handleRequestTimeout(XModbusRtuSerialClient* client)
     }
 
     // 尝试重试
-    int maxRetries = XModbusClient_numberOfRetries((XModbusClient*)client);
+    int maxRetries = XModbusClient_numberOfRetries(&client->m_base);
     if (client->m_retryCount < maxRetries &&
         client->m_requestData && !XByteArray_isEmpty_base(client->m_requestData)) {
         client->m_retryCount++;
@@ -715,7 +848,7 @@ static void handleRequestTimeout(XModbusRtuSerialClient* client)
             if (client->m_receiveBuffer) {
                 XByteArray_clear_base(client->m_receiveBuffer);
             }
-            XModbusClient_timeoutTimerStart(client);
+            XModbusClient_timeoutTimerStart(&client->m_base);
             return;
         }
     }
@@ -730,7 +863,13 @@ static void handleRequestTimeout(XModbusRtuSerialClient* client)
     client->m_retryCount = 0;
     XModbusReply_setError_2(reply, XModbusDevice_TimeoutError, "Request timeout");
     XModbusReply_setState(reply, XModbusReply_State_Timeout);
-    if (!client->m_currentReply)
+    /* [485 长稳根修 2026-12-01] 连续超时到阈值 ⇒ 主动重开串口（RX 停摆
+     * 时串口层不会发 errorOccurred，自动重连永远等不到事件）。触发后
+     * 设备态被拉到 Connecting，不能再续泵；重连成功路径统一续泵。 */
+    rtuStallWatchdog(client);
+    if (!client->m_currentReply &&
+        XModbusDevice_state(&client->m_base.m_base) ==
+            XModbusDevice_ConnectedState)
         startNewRequest(client);
 }
 // =============== 定时器事件处理 ===============
@@ -981,6 +1120,7 @@ static void XModbusRtuSerialClient_attemptReconnect(XModbusRtuSerialClient* clie
     XModbusDevice_setState(device, XModbusDevice_ConnectedState);
     XModbusDevice_setError_2(device, XModbusDevice_NoError, NULL);
     baseClient->m_reconnectAttempts = 0;
+    client->m_consecutiveFailures = 0;
 
     // 更新帧间延迟
     if (client->m_interFrameDelay == 0) {

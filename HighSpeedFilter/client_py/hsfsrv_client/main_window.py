@@ -479,11 +479,13 @@ class MainWindow(QMainWindow):
             self.nav.setVisible(False)
             self.goto_page(target)
             return
-        if self._compact:
-            self.goto_page(reg.PAGE_MENU)
-        else:
-            visible = not self.nav.isVisible()
-            self.nav.setVisible(visible)
+        # [紧凑档 2026-12-01 改抽屉式，与宽屏同语义] 旧口径紧凑档恒跳主
+        # 菜单页——已在主菜单页时 goto_page 早退 ⇒ "点 ☰ 没反应"；而切
+        # 「导航方式」时 apply_overlay（tree 档）会**无条件显示**导航树，
+        # 紧凑档的隐藏被它顶掉 ⇒ 树挂着永远收不回（用户实机截图：主菜单
+        # 页+树显示+点 ☰ 无反应）。现宽/紧凑两档统一：☰ = 显示/收起导航树。
+        visible = not self.nav.isVisible()
+        self.nav.setVisible(visible)
 
     def _apply_topics(self):
         """把当前页主题 + 常驻主题 + 趋势页主题 +（相机卡打开时的相机流）收敛下发。

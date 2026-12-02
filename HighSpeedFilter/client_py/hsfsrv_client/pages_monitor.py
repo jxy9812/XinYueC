@@ -20,7 +20,7 @@ from PyQt5.QtWidgets import (QComboBox, QGridLayout, QHBoxLayout, QLabel,
                              QPushButton, QSizePolicy, QSlider, QSpinBox,
                              QStyle, QStyleOptionSlider, QVBoxLayout, QWidget)
 
-from . import proto, theme
+from . import proto, settings, theme
 from .data_toolbar import MultiCheckCombo
 from .page_base import DataTable, LampRow, Page, ToggleGrid, section_title
 # [import 复用] 趋势图的配色/整型收缩直接取历史折线图的同一份定义，
@@ -28,7 +28,8 @@ from .page_base import DataTable, LampRow, Page, ToggleGrid, section_title
 from .pages_other import LineChartDialog, _px
 # [报警文案复用] 流量计报警位 → 中文（口径与 C 端 fmAlarmText 一致），
 # 首页流量计卡与本页共用同一份定义，别各写各的。
-from .model import flow_alarm_text, mono_to_epoch_ms
+from .model import (flow_alarm_text, mono_to_epoch_ms,
+                    vfd_display_rpm, VFD_RPM_PER_HZ)
 from .widgets import Card
 
 
@@ -1266,11 +1267,24 @@ class TrendChart(QWidget):
         sw_w = max(8, int(fs * 1.1))       # 色块宽
         sw_h = max(3, int(fs * 0.36))      # 色块高
         gap = max(4, int(fs * 0.45))       # 色块→文字
+        entries = self.legend_entries()
+        # [6 序列时去掉 min~max 2026-12-01 用户「实时趋势图中也可以增加」
+        # 产水量/清洗量] 加两条后「名 min~max」六段放不下，旧的"放不下就
+        # break"会把后两条整段截掉（图例里根本看不到）。口径：先按完整
+        # 文本量总宽，超了就退到**只显示序列名**（名短，六条必放得下；
+        # 量程在悬停气泡/图例下拉里仍可看）。
+        fm_m = painter.fontMetrics()
+        avail = r - x
+        total = sum(fm_m.width(e[3]) + sw_w + gap + 10 for e in entries)
+        use_name_only = total > avail
+
         cursor = x
-        for _key, _name, color, label in self.legend_entries():
-            width = painter.fontMetrics().width(label) + sw_w + gap + 10
+        for _key, name, color, label in entries:
+            if use_name_only:
+                label = name
+            width = fm_m.width(label) + sw_w + gap + 10
             if cursor + width > r:
-                break                    # 放不下就截断（不换行，省高度）
+                break                    # 仍放不下（超长设备名）才截断
             painter.setBrush(QColor(color))
             painter.setPen(Qt.NoPen)
             painter.drawRect(_px(cursor), _px(y + fs * 0.35), sw_w, sw_h)
@@ -2581,17 +2595,17 @@ class VfdPage(Page):
             # 未提供的字段显示 "--"（掩码里没有 = 品牌没给这个量）。
             show("out", "%.2f" % st.output_freq_hz
                  if st.has("outputFreqHz") else "--")
-            # 转速：服务端按额定点由输出频率换算后下发（变频器无转速寄存器）。
-            # 无该字段时用本地额定点兜底算，保证界面上总有个可用读数；
-            # 两者都没条件时显示 "--"。
+            # 转速：与主页搅拌泵卡**同一口径**（model.vfd_display_rpm）：
+            # 服务端按额定点由输出频率换算后下发（变频器无转速寄存器）；
+            # 运行中且已在给定附近时按给定换算值显示（消除 0.1Hz 量化误差，
+            # 「设 600 显示 599」），加速/减速/停机仍显示实际换算值。
+            # [2026-11-27] 此前本页直接用原始 speedRpm ⇒ 主页 600、详情 599
+            # 两处不一致；现两页都走同一个共用函数，缺省系数取铭牌 28.8
+            # （与主页/网页一致；不传 _rated_rpm/_rated_hz，避免服务端改过
+            # 额定点时两页口径又漂移）。
+            _rpm_val = vfd_display_rpm(st, VFD_RPM_PER_HZ)
             # [显示渐变 2026-11-24 用户「电机转速也支持下，其他界面也支持
             #  下」] 按服务端下发的转速范围上色；缺范围键保持单色。
-            _rpm_val = None
-            if st.has("speedRpm"):
-                _rpm_val = st.speed_rpm
-            elif st.has("outputFreqHz") and self._rated_hz > 0:
-                _rpm_val = (st.output_freq_hz / self._rated_hz
-                            * self._rated_rpm)
             _rpm_rng = None
             try:
                 _rpm_rng = st.speed_range()
@@ -2715,7 +2729,14 @@ class VfdPage(Page):
         """把变频器回报的设定频率对到滑块/数字框上（保持当前调速口径）。
 
         :param hz: 变频器的设定频率（Hz）。转速模式下按额定点换算成 rpm。
+
+        [编辑态守卫 2026-12-01 用户实机] 数字框持有焦点（操作员正在敲值）
+        或滑块正被按住拖动 ⇒ 跳过本拍遥测回写——refresh 约 200ms 一拍，
+        没有守卫时刚敲进去的字符立刻被回报值覆盖，"改值一直操作失败"。
+        焦点离开（点到别处/提交）或松手后恢复回显。
         """
+        if self.freq_spin.hasFocus() or self.freq_slider.isSliderDown():
+            return
         if self._speed_mode_now() == self.SPEED_MODE_RPM:
             if self._rated_hz <= 0:
                 return
@@ -3016,14 +3037,18 @@ class FlowPage(Page):
     TOPICS = (proto.TOPIC_FLOWMETER_STATUS,
               proto.TOPIC_PUMP_STATUS)
 
-    #: 趋势序列：流量计四个读数（浊度两路留在 WaterPage）。
+    #: 趋势序列：流量计读数（浊度两路留在 WaterPage）。
     #: [2026-11-22 用户口径] 同一拍把四个值都喂进去——累积量是慢变量，
     #: 但在同一张图上能看出"跑了多少水"，比只看瞬时流量直观。
+    #: [产水量/清洗量 2026-12-01 用户「实时趋势图中也可以增加」] 追加两条
+    #: 长期累计曲线（服务端按实例统计归属累加，与首页/历史同源）。
     TREND_SERIES = (
         ("flow", "瞬时流量"),
         ("speed", "瞬时流速"),
         ("fwd", "正向累积"),
         ("rev", "反向累积"),
+        ("prod", "产水量"),
+        ("clean", "清洗量"),
     )
 
     def __init__(self, ctx):
@@ -3049,6 +3074,20 @@ class FlowPage(Page):
         self._flow_alarm.setAlignment(Qt.AlignBottom | Qt.AlignRight)
         fgrid.addWidget(self._flow_alarm)
         flow_card.body.addLayout(fgrid)
+
+        # [产水量/清洗量 2026-12-01 用户「电磁流量计卡片中增加显示」]
+        # 第二行两个数值块（与首页流量计卡同口径；4 个读数已占满第一行，
+        # 再并排会把卡片挤断行）。数据来自服务端统计引擎（与首页/历史同源）。
+        fgrid2 = QHBoxLayout()
+        fgrid2.setSpacing(26)
+        for key, caption, unit, size in (
+                ("prod", "产水量", "m³", 24),
+                ("clean", "清洗量", "m³", 24)):
+            block = StatBlock(caption, unit, "--", value_size=size)
+            fgrid2.addWidget(block)
+            self._flow_blocks[key] = block
+        fgrid2.addStretch(1)
+        flow_card.body.addLayout(fgrid2)
 
         self._flow_note = QLabel("")
         self._flow_note.setWordWrap(True)
@@ -3193,7 +3232,9 @@ class FlowPage(Page):
                 self._trend_last_flow_ms = fm_ms
                 for key, value in (("flow", fm.flow), ("speed", fm.speed),
                                    ("fwd", fm.forward_total),
-                                   ("rev", fm.reverse_total)):
+                                   ("rev", fm.reverse_total),
+                                   ("prod", fm.produce_total),
+                                   ("clean", fm.clean_total)):
                     self._trend.append(key, fm_ms, value)
 
     def _render_flow(self):
@@ -3216,10 +3257,28 @@ class FlowPage(Page):
         self._flow_blocks["flow"].set_value("%.2f" % st.flow)
         self._flow_blocks["flow"].set_suffix(st.flow_unit_text())
         self._flow_blocks["speed"].set_value("%.3f" % st.speed)
-        self._flow_blocks["fwd"].set_value("%.2f" % st.forward_total)
+        # [累计量 3 位小数 2026-12-02 用户口径] 流量计积算单位已改
+        # 0.001m³ ⇒ 正/反累计与产水量/清洗量默认按 3 位显示。
+        # [累计小数位 = 客户端本地设置 2026-12-02] 位数取**本机设置**
+        # （0~3，缺省 3），每次渲染现读 ⇒ 改了设置下一拍即生效；服务端
+        # 不参与（原始浮点照存）。
+        _cum_dec = settings.cum_decimals()
+        self._flow_blocks["fwd"].set_value("%.*f" % (_cum_dec,
+                                                    st.forward_total))
         self._flow_blocks["fwd"].set_suffix(st.total_unit_text())
-        self._flow_blocks["rev"].set_value("%.2f" % st.reverse_total)
+        self._flow_blocks["rev"].set_value("%.*f" % (_cum_dec,
+                                                    st.reverse_total))
         self._flow_blocks["rev"].set_suffix(st.total_unit_text())
+        # [产水量/清洗量 2026-12-01] 缺键（老服务端/该侧无数据）⇒ "--"，
+        # 不拿 0 冒充（与首页流量计卡同一口径）。
+        self._flow_blocks["prod"].set_value(
+            "%.*f" % (_cum_dec, float(st.produce_total))
+            if st.produce_total is not None else "--")
+        self._flow_blocks["prod"].set_suffix(st.total_unit_text())
+        self._flow_blocks["clean"].set_value(
+            "%.*f" % (_cum_dec, float(st.clean_total))
+            if st.clean_total is not None else "--")
+        self._flow_blocks["clean"].set_suffix(st.total_unit_text())
         ok = (st.alarms == 0)
         # [报警码直接说中文 2026-11-10] 操作员看不懂 "0x0004"；说明书里写
         # 的是「空管报警」。口径照 C 端 fmAlarmText：文案 + "报警: " 前缀。

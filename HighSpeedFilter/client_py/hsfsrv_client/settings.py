@@ -86,6 +86,23 @@ MENU_STYLES = (MENU_STYLE_TREE, MENU_STYLE_PAGE)
 #: 历史页 / 日志页每页条数。
 K_HIST_PAGE_SIZE = "histPageSize"
 K_LOG_PAGE_SIZE = "logPageSize"
+#: 累计量（正累计/反累计/产水量/清洗量）的**显示**小数位数（0~3，缺省 3）。
+#: [本机设置 2026-12-02 用户定案] 只影响**本机界面**怎么显示：数据库/服务端
+#: 始终存原始浮点，位数为纯界面偏好 ⇒ 不进协议、不读服务端配置（服务端
+#: 配置里若有同名 cumDecimals 也不影响本键的取值）。
+K_CUM_DECIMALS = "cumDecimals"
+CUM_DECIMALS_MIN = 0
+CUM_DECIMALS_MAX = 3
+CUM_DECIMALS_DEF = 3
+#: 数据表格（历史数据表）**所有数值列**的显示小数位（2026-12-02 用户
+#: 「统一控制所有数值列」）：-1 = 按列默认（频率/电流/浊度/流量 2 位、
+#: 压力 3 位、温度 1 位），0~3 = 统一位数（累计列也按它）。
+#: 只影响历史表格的显示；首页/流量页**卡片**上的累计量仍按
+#: `cumDecimals`。服务端/数据库始终存原始浮点，本键不进协议。
+K_TABLE_DECIMALS = "tableDecimals"
+TABLE_DECIMALS_MIN = -1
+TABLE_DECIMALS_MAX = 3
+TABLE_DECIMALS_DEF = -1
 #: 历史图表每线抽样点数（2026-11-24 用户「抽样 2000 还是太多了，可以设置
 #: 抽样数吗」）。取值必须落在 `HIST_CHART_POINT_CHOICES` 内；非法回缺省。
 K_HIST_CHART_POINTS = "histChartPoints"
@@ -189,6 +206,8 @@ _DEFAULTS = {
     K_MENU_BUTTON_STYLE: MENU_STYLE_TREE,
     K_HIST_PAGE_SIZE: 0,        # 0 = 各页自己的缺省
     K_LOG_PAGE_SIZE: 0,
+    K_CUM_DECIMALS: CUM_DECIMALS_DEF,  # 累计量显示位数（缺省 3 位）
+    K_TABLE_DECIMALS: TABLE_DECIMALS_DEF,  # 历史表格数值列（-1=按列默认）
     K_HIST_CHART_POINTS: HIST_CHART_POINTS_DEF,
     K_WEB_ENABLED: True,        # 网页端随客户端启动（缺省开）
     K_WEB_PORT: 8085,           # 网页端口（不占 8080）
@@ -405,6 +424,49 @@ def web_remote_port():
 
 def hist_page_size():
     return get_int(K_HIST_PAGE_SIZE, 0)
+
+
+def cum_decimals():
+    """累计量显示小数位数（0~3，缺省 3；手改 INI 的野值夹回区间）。
+
+    [本机设置 2026-12-02] 正累计/反累计/产水量/清洗量的**显示**位数——
+    服务端与数据库始终存原始浮点，本值不参与任何协议（只在界面格式化时读）。
+    """
+    return max(CUM_DECIMALS_MIN, min(CUM_DECIMALS_MAX,
+                                     get_int(K_CUM_DECIMALS,
+                                             CUM_DECIMALS_DEF)))
+
+
+def set_cum_decimals(n):
+    """写累计量显示小数位（夹到 0~3 后落盘；写不进去静默）。"""
+    try:
+        v = int(n)
+    except (TypeError, ValueError):
+        v = CUM_DECIMALS_DEF
+    v = max(CUM_DECIMALS_MIN, min(CUM_DECIMALS_MAX, v))
+    set_value(K_CUM_DECIMALS, v)
+
+
+def table_decimals():
+    """历史表格数值列显示小数位（-1 = 按列默认；0~3 = 统一位数）。
+
+    [2026-12-02 用户定案「统一控制所有数值列」] 历史表里频率/电流/浊度/
+    流量/温度/压力/温湿度**和累计量**都按这一个位数显示；-1 时各列按自己
+    的自然口径（累计量仍取 `cum_decimals()`）。只影响表格显示。
+    """
+    return max(TABLE_DECIMALS_MIN, min(TABLE_DECIMALS_MAX,
+                                       get_int(K_TABLE_DECIMALS,
+                                               TABLE_DECIMALS_DEF)))
+
+
+def set_table_decimals(n):
+    """写历史表格数值列显示位数（夹到 -1~3 后落盘；写不进去静默）。"""
+    try:
+        v = int(n)
+    except (TypeError, ValueError):
+        v = TABLE_DECIMALS_DEF
+    v = max(TABLE_DECIMALS_MIN, min(TABLE_DECIMALS_MAX, v))
+    set_value(K_TABLE_DECIMALS, v)
 
 
 def hist_chart_points():

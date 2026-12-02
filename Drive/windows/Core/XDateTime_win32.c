@@ -146,14 +146,30 @@ static void win32EnsureEpochAnchor(void)
     s_epochAnchorReady = 1;
 }
 
-/* QPC 起点之后的双轴增量（纳秒）。QPC 不可用时返回 0，由锚点兜底。 */
+/* QPC 起点之后的双轴增量（纳秒）。QPC 不可用时返回 0，由锚点兜底。
+ *
+ * [2026-12-01 实锅：922 秒时间轴溢出] 原实现先乘后除：
+ *     (elapsed_ticks * 1e9) / freq
+ * Windows QPC 频率常见 10,000,000 Hz ⇒ elapsed_ticks 到 9.22e9（约 922 秒）
+ * 时乘积超过 int64 上限 9.22e18，直接溢出成负数 ⇒
+ * XDateTime_currentMSecsSinceEpoch 返回垃圾 ⇒ 时间轮刻度错乱、GUI 倒计时/
+ * 心跳在 ~904s 后下一次 30s 心跳（934s）前冻死（所有长跑都在此点停）。
+ * 修法：先拆成「整秒 + 余 tick」，余 tick 再乘 1e9；余数 < freq（1e7），
+ * 乘积 < 1e16，永不溢出。 */
 static int64_t win32ElapsedNs(void)
 {
     LARGE_INTEGER now;
+    int64_t ticks;
+    int64_t secs;
+    int64_t rem;
     if (s_qpcFreq.QuadPart == 0) return 0;
     if (!QueryPerformanceCounter(&now)) return 0;
-    return (int64_t)(((now.QuadPart - s_qpcOrigin.QuadPart) * 1000000000LL)
-                     / s_qpcFreq.QuadPart);
+    ticks = (int64_t)(now.QuadPart - s_qpcOrigin.QuadPart);
+    if (ticks <= 0) return 0;
+    secs = ticks / (int64_t)s_qpcFreq.QuadPart;
+    rem = ticks % (int64_t)s_qpcFreq.QuadPart;
+    return secs * 1000000000LL
+           + (rem * 1000000000LL) / (int64_t)s_qpcFreq.QuadPart;
 }
 
 int64_t XDateTime_currentNSecsSinceEpoch(void)

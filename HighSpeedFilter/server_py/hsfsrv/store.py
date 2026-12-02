@@ -187,7 +187,9 @@ CREATE TABLE IF NOT EXISTS history (
     water_temp REAL,                 -- 水温 ℃（出水浊度仪 随帧带出；无温度机型 NULL）
     motor_temp REAL,                 -- 电机温度 ℃（模拟量温度传感器；未配/无读数 NULL）
     press1_mpa REAL,                 -- 压力1 MPa（模拟量「压力1」通道；未配/无读数 NULL）
-    press2_mpa REAL                  -- 压力2 MPa（模拟量「压力2」通道；未配/无读数 NULL）
+    press2_mpa REAL,                 -- 压力2 MPa（模拟量「压力2」通道；未配/无读数 NULL）
+    produce_total REAL,              -- 产水量累计 m³（按模式归属；长期累计）
+    clean_total   REAL               -- 清洗量累计 m³（反洗/顺洗归属；长期累计）
 );
 CREATE INDEX IF NOT EXISTS idx_history_ts ON history(ts);
 
@@ -502,6 +504,7 @@ class Store(object):
             self._migrate_history_water_temp(conn)
             self._migrate_history_motor_temp(conn)
             self._migrate_history_pressure_cols(conn)
+            self._migrate_history_stat_totals(conn)
             self._migrate_alarms_dev(conn)
             # [最近报警 2026-11-19] 开库后读一次最近一行 ⇒ 服务端重启后
             # 主页的「最近报警」卡显示的是**重启前**那条，不是"重启后还没
@@ -817,6 +820,38 @@ class Store(object):
                 conn.execute("ALTER TABLE history ADD COLUMN %s REAL" % col)
                 conn.commit()
                 self._log("数据落盘：history 表已补 %s 列（%s）"
+                          % (col, label))
+            except sqlite3.Error as exc:
+                self._log("数据落盘：history 表补 %s 列失败（%s）："
+                          "历史页可能取不到数据" % (col, exc))
+
+    def _migrate_history_stat_totals(self, conn):
+        """老库补 history.produce_total / clean_total 列（2026-12-01，
+        产水量/清洗量累计落地）。
+
+        [为什么要迁移] 与 water_temp/motor_temp/press1/2 完全同因：
+        `CREATE TABLE IF NOT EXISTS` 对**已存在**的表不动 ⇒ 现场已有
+        hsf_data.db 永远补不上这两列，而分页查询的 SELECT 点名了它们 ⇒
+        **整页查询失败、历史页一行都取不到**。
+
+        [先 PRAGMA 探测再 ALTER] ADD COLUMN 不幂等（第二次报 duplicate
+        column name）⇒ 逐列探测、缺哪列补哪列；两列都已在的新库直接返回。
+        """
+        try:
+            cols = [row[1] for row in
+                    conn.execute("PRAGMA table_info(history)").fetchall()]
+        except sqlite3.Error as exc:
+            self._log("数据落盘：history 表结构探测失败（%s）："
+                      "产水量/清洗量列不可用" % exc)
+            return
+        for col, label in (("produce_total", "产水量"),
+                           ("clean_total", "清洗量")):
+            if col in cols:
+                continue
+            try:
+                conn.execute("ALTER TABLE history ADD COLUMN %s REAL" % col)
+                conn.commit()
+                self._log("数据落盘：history 表已补 %s 列（%s累计）"
                           % (col, label))
             except sqlite3.Error as exc:
                 self._log("数据落盘：history 表补 %s 列失败（%s）："
@@ -1728,7 +1763,7 @@ class Store(object):
         键与 _SCHEMA 的列名一致：mode/vfd_state/freq_hz/current_a/rpm/
         turb1/turb2/flow/flow_unit/flow_total/total_unit/press_mpa/
         press_note/temp/hum/di/do/water_temp/motor_temp/press1_mpa/
-        press2_mpa
+        press2_mpa/produce_total/clean_total
         """
         cols = ("mode", "vfd_state", "freq_hz", "current_a", "rpm",
                 "turb1", "turb2", "flow", "flow_unit", "flow_total",
@@ -1736,7 +1771,10 @@ class Store(object):
                 "di", "do", "water_temp", "motor_temp",
                 # [压力1/压力2 2026-11-23 追加在末尾] 与 _SCHEMA / 
                 # HISTORY_COLUMNS 同序：尾部增量列不移动任何既有下标。
-                "press1_mpa", "press2_mpa")
+                "press1_mpa", "press2_mpa",
+                # [产水量/清洗量累计 2026-12-01] 同样追加在末尾（线上列
+                # 22→24）：行值按位置发给 C 客户端，插中间会平移既有下标。
+                "produce_total", "clean_total")
         ts = int(row.get("ts") or time.time() * 1000)
         values = [ts] + [row.get(c) for c in cols]
         marks = ",".join("?" * (len(cols) + 1))
@@ -1773,6 +1811,9 @@ class Store(object):
         "搅拌转速(rpm)", "电机温度(℃)", "进水浊度(NTU)", "出水浊度(NTU)",
         "水温(℃)",
         "瞬时流量", "正累计",
+        # [产水量/清洗量累计 2026-12-01] 紧跟「正累计」（同一张流量卡的量）：
+        # 其后的压差/压力1/压力2/电箱温度/湿度/DI/DO 整体右移 2 位。
+        "产水量(m³)", "清洗量(m³)",
         # [压力1/压力2 2026-11-23] 显示列插在「压差(MPa)」之后（用户口径
         # 「压力1和压力2也要进历史数据被采集」）：压差卡的三栏同序，看
         # 表格时三路压力相邻；其后 电箱温度/湿度/DI/DO 整体右移 2 位。
@@ -1809,7 +1850,14 @@ class Store(object):
         "CASE WHEN water_temp IS NULL THEN '--' "
         "ELSE printf('%.1f', water_temp) END",
         "CASE WHEN flow IS NULL THEN '--' ELSE printf('%.2f', flow) || ' ' || COALESCE(flow_unit, '') END",
-        "CASE WHEN flow_total IS NULL THEN '--' ELSE printf('%.2f', flow_total) || ' ' || COALESCE(total_unit, '') END",
+        # [累计量 3 位小数 2026-12-02 用户「正累计、反累计也改为显示3位小数」]
+        # 流量计积算单位已改 0.001m³ ⇒ 两位小数会把最后一位分辨率藏掉。
+        "CASE WHEN flow_total IS NULL THEN '--' ELSE printf('%.3f', flow_total) || ' ' || COALESCE(total_unit, '') END",
+        # [产水量/清洗量 2026-12-01] 单位固定在列名里（m³）；2026-12-02
+        # 随正/反累计同改 3 位小数（积算单位 0.001m³）。与 DISPLAY_COLUMNS
+        # 逐位对齐（插在「正累计」之后）。
+        "CASE WHEN produce_total IS NULL THEN '--' ELSE printf('%.3f', produce_total) END",
+        "CASE WHEN clean_total IS NULL THEN '--' ELSE printf('%.3f', clean_total) END",
         # [压差列显示**数值**（2026-11-19 用户口径「历史数据里应该记录
         #  具体的负压值用负数，而不是说是个负压」）] 原来 note 优先 ⇒ 负压
         #  行显示「低于 4.0mA（负压）」而看不到 -0.008 ⇒ 现在**数值优先**
@@ -1830,8 +1878,12 @@ class Store(object):
 
     # 时间列单独用 ts（本地时间格式化靠 strftime）；注意时区口径：
     # 客户端用 time.localtime，SQLite 用 'localtime' 修饰符，二者一致。
-    @classmethod
-    def _keyword_condition(cls, kw, col_indexes=None):
+    #: 累计量三列的显示列下标（DISPLAY_COLUMNS / DISPLAY_EXPR 同序）：
+    #: 「正累计」「产水量(m³)」「清洗量(m³)」。
+    #: 下标替换精度表达式。
+    CUM_COL_INDEXES = (11, 12, 13)
+
+    def _keyword_condition(self, kw, col_indexes=None):
         """关键字条件 → (SQL 片段, 参数)。无条件返回 ("", [])。
 
         :param col_indexes: 客户端勾选的显示列下标（None/空 = 全部列）。
@@ -1865,7 +1917,7 @@ class Store(object):
         """
         if not kw:
             return "", []
-        exprs = list(cls.DISPLAY_EXPR)
+        exprs = list(self.DISPLAY_EXPR)
         if col_indexes:
             picked = [exprs[i] for i in col_indexes if 0 <= i < len(exprs)]
             exprs = picked or exprs          # 下标全越界时退回全列，勿变成空条件
@@ -1919,7 +1971,10 @@ class Store(object):
         # 显示列序插在压差之后由 DISPLAY_COLUMNS/DISPLAY_EXPR 决定，与此处
         # 无关。客户端历史表按列名取值（_server_row_texts 的 dict(zip)），
         # 故显示列的插入不动这里的下标契约。
-        "water_temp", "motor_temp", "press1_mpa", "press2_mpa")
+        "water_temp", "motor_temp", "press1_mpa", "press2_mpa",
+        # [产水量/清洗量累计 2026-12-01] 继续追加在**末尾**：线上列 22→24；
+        # 客户端旧下标不动（按列名取值）。显示列序由 DISPLAY_COLUMNS 决定。
+        "produce_total", "clean_total")
 
     #: 合法的墙钟毫秒下界（2020-01-01）。比它小的 ts 一律是坏数据。
     #:
@@ -1989,6 +2044,45 @@ class Store(object):
         if not first or not last:
             return 0, 0
         return (int(first[0] or 0), int(last[0] or 0))
+
+    def latest_stat_totals(self):
+        """最新一条历史行的**产水量/清洗量累计**（m³）；空库/异常 ⇒ (0, 0)。
+
+        [用途] 服务端启动时恢复长期累计（App 读它 → 控制器
+        `set_stat_totals`）⇒ 重启不归零。取 `ts` 最新的**有效**行（坏 ts
+        的行不参与，与 history_bounds 同一道闸）。
+
+        [为什么走写连接] 与 history_bounds 同款：本方法在启动路径调用，
+        不需要读连接，也不去抢读连接那把锁（长查询在途时互等会把事件
+        循环堵住）。BUSY 重试照 history_bounds：写语句期间短忙超时会撞
+        BUSY，静默回 0 会让累计归零 ⇒ 重试 3 次。
+        """
+        if self._conn is None:
+            return 0.0, 0.0
+        conn = self._conn
+        row = None
+        for _ in range(3):
+            try:
+                row = conn.execute(
+                    "SELECT produce_total, clean_total FROM history "
+                    "WHERE ts >= ? ORDER BY ts DESC, rowid DESC LIMIT 1",
+                    (self.VALID_TS_MIN,)).fetchone()
+                break
+            except sqlite3.OperationalError as exc:
+                msg = str(exc).lower()
+                if "locked" not in msg and "busy" not in msg:
+                    return 0.0, 0.0
+                time.sleep(0.002)
+            except sqlite3.Error:
+                return 0.0, 0.0
+        else:
+            return 0.0, 0.0
+        if not row:
+            return 0.0, 0.0
+        try:
+            return (float(row[0] or 0.0), float(row[1] or 0.0))
+        except (TypeError, ValueError):
+            return 0.0, 0.0
 
     def count_history(self, lo_ms=None, hi_ms=None, before_ms=None,
                       kw=None, kw_cols=None):

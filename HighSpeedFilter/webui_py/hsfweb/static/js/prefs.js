@@ -12,6 +12,12 @@
  *   · forceCompact：强制紧凑档；不勾 = 按窗宽自动判（宽 <
  *     COMPACT_MAX_W(600px) 自动紧凑，settings.py 键名同源）——生效档
  *     每次读时推导，窗口 resize 时由模块级监听重刷 body[data-density]；
+ *   · cumDecimals：累计量显示小数位（0~3，缺省 3）。**纯本机显示偏好**——
+ *     正/反累计、产水量/清洗量在首页、流量页的**卡片**显示位数由它决定；
+ *     服务端只发原始浮点值、不参与显示口径（服务端也没有该配置键）。
+ *   · tableDecimals：历史表格**所有数值列**的显示小数位（-1=按列默认，
+ *     0~3=统一位数，含累计量）。控件在页 9 工具条；-1 时累计量回落到
+ *     cumDecimals，其余列按各自自然口径。
  *   · fullscreen / refreshMs / winSize / showTitleBar / showStatusBar /
  *     showNav / showTitleClock / showTitleTemp：**页 13「本地设置」**（2026-11-13
  *     三页合并：原 16 悬浮窗设置 + 17 窗口设置已并入本页三个分区）的本机
@@ -46,6 +52,13 @@
   var COMPACT_MAX_W = 600;
   /* 界面刷新周期范围（参考 LocalSettingsPage spin range 100..2000）。 */
   var REFRESH_MIN = 100, REFRESH_MAX = 2000, REFRESH_DEF = 200;
+  /* 累计量显示小数位范围（0..3；缺省 3 = 积算单位 0.001m³ 的既有显示口径）。
+   * [为什么是本地偏好] 2026-12-02 用户口径：累计量显示位数由浏览器本机
+   * 决定，服务端/协议不加键（同一台服务端可能被不同显示的客户端同时看）。 */
+  var CUM_DEC_MIN = 0, CUM_DEC_MAX = 3, CUM_DEC_DEF = 3;
+  /* [表格数值列小数位 2026-12-02 用户「统一控制所有数值列」]
+   * -1 = 按列默认；0~3 = 历史表全表统一（累计量也按它）。 */
+  var TBL_DEC_MIN = -1, TBL_DEC_MAX = 3, TBL_DEC_DEF = -1;
 
   function readRaw(key) {
     try {
@@ -201,6 +214,47 @@
     setRefreshMs: function (ms) {
       ms = Math.max(REFRESH_MIN, Math.min(REFRESH_MAX, Math.round(Number(ms) || 0)));
       this.set("refreshMs", String(ms));
+    },
+
+    /**
+     * 累计量显示小数位（0..3；越界/未存回缺省 3）。
+     * 消费方：页 0 产水量/清洗量、页 18 正/反累计与产水/清洗量、
+     * 页 9 历史表的正累计/产水量/清洗量三列。瞬时流量/流速**不受影响**。
+     */
+    cumDecimals: function () {
+      var v = parseInt(this.get("cumDecimals", ""), 10);
+      if (!(v >= CUM_DEC_MIN && v <= CUM_DEC_MAX)) v = CUM_DEC_DEF;
+      return v;
+    },
+
+    /** 写累计显示小数位（clamp 0..3 后落盘；返回生效值，便于回显）。 */
+    setCumDecimals: function (n) {
+      n = parseInt(n, 10);
+      if (isNaN(n)) n = CUM_DEC_DEF;
+      n = Math.max(CUM_DEC_MIN, Math.min(CUM_DEC_MAX, n));
+      this.set("cumDecimals", String(n));
+      return n;
+    },
+
+    /**
+     * 历史表格数值列显示小数位（-1 = 按列默认；0..3 = 统一位数）。
+     * 消费方：页 9 历史表所有数值列（含正累计/产水量/清洗量）。
+     * 「按列默认」时：频率/电流/浊度/流量 2 位、压力 3 位、温度 1 位；
+     * 累计量回落 cumDecimals（首页/流量页卡片仍由 cumDecimals 控制）。
+     */
+    tableDecimals: function () {
+      var v = parseInt(this.get("tableDecimals", ""), 10);
+      if (!(v >= TBL_DEC_MIN && v <= TBL_DEC_MAX)) v = TBL_DEC_DEF;
+      return v;
+    },
+
+    /** 写表格数值列小数位（clamp -1..3 后落盘；返回生效值，便于回显）。 */
+    setTableDecimals: function (n) {
+      n = parseInt(n, 10);
+      if (isNaN(n)) n = TBL_DEC_DEF;
+      n = Math.max(TBL_DEC_MIN, Math.min(TBL_DEC_MAX, n));
+      this.set("tableDecimals", String(n));
+      return n;
     },
 
     /** 期望窗口尺寸 "宽x高"（页 13·窗口与屏幕分区的尺寸记忆；全屏时清空 = ""）。 */

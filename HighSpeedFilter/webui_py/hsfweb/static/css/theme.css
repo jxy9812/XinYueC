@@ -96,6 +96,13 @@
   --chart-s2: #E8730C;          /* 序列色 2（橙） */
   --chart-s3: #2E7D32;          /* 序列色 3（绿） */
   --chart-s4: #B33DC6;          /* 序列色 4（紫） */
+  /* [6 序列 2026-12-01] 流量页加了产水量/清洗量 ⇒ 调色板扩到 8 色，
+   * 与桌面 LineChartDialog.SERIES_COLORS 同值（第 5/6 条不再循环回
+   * 橙/紫，否则"隐藏某序列"的像素断言会被同色线干扰）。 */
+  --chart-s5: #C62E2E;          /* 序列色 5（红） */
+  --chart-s6: #7A6F00;          /* 序列色 6（橄榄） */
+  --chart-s7: #0F9BA8;          /* 序列色 7（青） */
+  --chart-s8: #8B5A2B;          /* 序列色 8（棕） */
 
   /* 度量（theme.py 同源） */
   --title-bar-h: 40px;
@@ -199,6 +206,11 @@ body[data-theme="dark"] {
   --chart-s2: #E8730C;          /* 序列色 2（橙） */
   --chart-s3: #45B363;          /* 序列色 3（绿） */
   --chart-s4: #B33DC6;          /* 序列色 4（紫） */
+  /* [6 序列 2026-12-01] 深色档同值扩到 8 色（见亮色档注释）。 */
+  --chart-s5: #C62E2E;          /* 序列色 5（红） */
+  --chart-s6: #7A6F00;          /* 序列色 6（橄榄） */
+  --chart-s7: #0F9BA8;          /* 序列色 7（青） */
+  --chart-s8: #8B5A2B;          /* 序列色 8（棕） */
 }
 
 /* ==================== 全局 ==================== */
@@ -2919,8 +2931,14 @@ select.input { max-width: 100%; min-width: 0; }
     align-self: start;
     position: sticky;
     top: 10px;
-    max-height: calc(100vh - 150px);
-    overflow: auto;
+    /* [2026-12-01 目录面板触摸可滚] max-height + overflow-y:auto ⇒ 面板
+     * 超高时出原生滚动（移动/触屏浏览器手势直滚）。只声明 y 一轴时，x 轴
+     * 的 visible 按规范并成 auto ⇒ 横向行为与旧 overflow:auto 一致。
+     * -90px = sticky top:10px + 页头余量。窄屏 display:none 由基础规则
+     * （上方「远端设置页内导航」段的 .settings-toc）兜底，本条不碰
+     * display 逻辑。 */
+    max-height: calc(100vh - 90px);
+    overflow-y: auto;
     padding: 8px;
     background-color: var(--panel-bg);
     border: 1px solid var(--border-soft);
@@ -2959,6 +2977,50 @@ select.input { max-width: 100%; min-width: 0; }
     background-color: var(--hover-bg);
     border-left-color: var(--accent-line);
   }
+  /* ---- [2026-11-30 二级折叠目录] ----
+   * 一级 = 功能分组按钮（settings_toc.js 工厂产出，页 13/14 共用）：
+   * 「▾ 组名」展开 /「▸ 组名」收起，默认全收起；二级 = 复用
+   * .settings-toc-btn（缩进 .child），点击定位到卡。 */
+  .settings-toc-group {
+    display: block;
+    width: 100%;
+    text-align: left;
+    background: transparent;
+    color: var(--card-title);
+    border: 1px solid transparent;
+    border-radius: var(--radius-ctrl);
+    padding: 6px 10px;
+    font-family: inherit;
+    font-size: var(--font-app);
+    font-weight: bold;
+    cursor: pointer;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .settings-toc-group:hover { background-color: var(--hover-bg); }
+  .settings-toc-group:focus-visible {
+    outline: none;
+    border-color: var(--accent-line);
+  }
+  /* 二级卡片按钮：相对一级缩进一级（折叠层级可辨）。 */
+  .settings-toc-btn.child { padding-left: 18px; }
+  /* ---- [2026-12-01 三级小节] ----
+   * 卡内小节按钮（.settings-toc-btn.child.sub，settings_toc.js 工厂产出）：
+   * 比二级的 18px 再深一档（36px），层级可辨；span.toc-arrow（▸/▾）=
+   * 展开该卡的三级容器（点箭头不跳卡），点按钮其余区域仍跳卡。 */
+  .settings-toc-btn.sub { padding-left: 36px; }
+  .settings-toc-btn .toc-arrow {
+    display: inline-block;
+    min-width: 1em;
+    margin-right: 2px;
+    font-family: ui-monospace, Consolas, Menlo, monospace;
+    font-size: 0.9em;
+    color: inherit;          /* 颜色同 .settings-toc-btn（active 态联动） */
+  }
+  /* [页 13 复用两列目录布局] 三个分区排在右列（目录占左列第 2 行）；
+   * 不写这条的话网格自动放置会把第 2 个分区塞回左列。 */
+  .settings-page--toc > .setting-section { grid-column: 2; }
 
   .settings-cards {
     display: flex;

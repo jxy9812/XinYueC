@@ -21,13 +21,14 @@
 
 import socket
 
-from PyQt5.QtCore import Qt, pyqtSignal
+from PyQt5.QtCore import Qt, QTimer, pyqtSignal
 from PyQt5.QtGui import QColor, QPainter
 from PyQt5.QtWidgets import (QCheckBox, QHBoxLayout, QLabel, QLineEdit,
                             QPushButton, QSizePolicy, QSpinBox, QWidget)
 
 from . import hsf_native, proto, theme, webserver
 from .page_base import Page, aligned_row, fit_input_width, hint_label
+from .settings_toc import SettingsToc, TOC_MIN_PAGE_W, WEB_GROUPS
 from .widgets import Card
 
 #: 二维码静区（模块数）。规范要求 4 个；少于它部分扫码器（尤其手机
@@ -299,6 +300,28 @@ class WebSettingsPage(Page):
         self._probe_seq = 0
         #: 最近一次起服失败的原因（页内状态行叠加显示）。
         self._web_last_error = ""
+        # [页内卡片目录 2026-11-30] 二级折叠（默认全收起）：一级=网页服务
+        # 一组，二级=网页服务/远程访问/访问地址。共用组件见 settings_toc；
+        # 必须在 show 之前建（build() 要换外层布局为「toc | scroll」两栏）。
+        self._settings_toc = SettingsToc(
+            self, self.content, self.scroll,
+            SettingsToc.scan_cards(self.root), WEB_GROUPS,
+            min_width=TOC_MIN_PAGE_W)
+
+    def resizeEvent(self, ev):
+        Page.resizeEvent(self, ev)
+        # 页宽过阈 ⇄ 卡片目录显隐（窄页隐藏整个目录，宽页恢复）。
+        toc = getattr(self, "_settings_toc", None)
+        if toc is not None:
+            toc.sync_visibility()
+
+    def showEvent(self, ev):
+        Page.showEvent(self, ev)
+        # show 后按真实页宽收敛目录显隐；布局定型后下一拍刷新 scrollspy。
+        toc = getattr(self, "_settings_toc", None)
+        if toc is not None:
+            toc.sync_visibility()
+            QTimer.singleShot(0, toc.sync_highlight)
 
     # ------------------------------------------------------------------
     #                        卡片①：网页服务

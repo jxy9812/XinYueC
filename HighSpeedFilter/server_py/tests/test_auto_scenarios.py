@@ -21,6 +21,11 @@
     观测口径：**采样 (子模式, 相位, 变频器在转?, 进水泵 DO)**，取
     「切到反洗且还在阀相」的那组样本（即换相窗口内）。
 
+**第四段（端到端 · 真 sim + 真协议 · 2026-12-01）**：切换条件「持续时间」
+    去抖（实例 pressHoldMs）2 组：
+    E1 hold=4000ms + 受控注入低压差 ⇒ 换相发生在 ≥4s 之后（理由带「连续」）；
+    E2 注入 1s 超阈后拉回 ⇒ 不换相（日志无「切换到」，控制器仍在跑）。
+
 [怎么跑]
     python -I tests/test_auto_scenarios.py       # 独立跑
     python -I tests/run_all.py                   # 全量（含本段）
@@ -585,6 +590,173 @@ async def _case_stir_max_manual(base, log):
     await server.stop()
 
 
+def _hold_case(business, server, log, tag, hold_ms, dip_s, expect_switch):
+    """真 sim + 真协议跑一次「持续时间去抖」换相（受控注入压差，同既有手法）。
+
+    :param hold_ms:  实例压差触发的 pressHoldMs（毫秒）。
+    :param dip_s:    注入超阈（低压差）保持的秒数；>hold/1000 ⇒ 应切，
+                     否则拉回阈内 ⇒ 不得切。
+    :param expect_switch: True=E1（计满必切，且换相发生在 ≥hold 之后）；
+                          False=E2（瞬时不触发，日志无「切换到」）。
+    """
+    c = Client("127.0.0.1", server.port)
+    c.hello()
+    ok, _role = c.login("root", "root")
+    assert ok, "root 登录失败"
+
+    def q():
+        r = c.request(proto.CMD_RUN_MODE, b"")
+        return r[1] if r else {}
+
+    # [阈值取当前压差 × 0.9 + 「小于才切」] 既有受控注入手法：现在压差高于
+    # 阈值（不命中）；注入（模拟量通道 0 的 mV 拉低）⇒ 压差低于阈值 ⇒ 命中。
+    p0 = business.auto_ctx.press_mpa() or 0.5
+    thr = round(max(0.01, p0 * 0.9), 3)
+    doc = {"section": proto.CFG_SECTION_AUTO,
+           "modes": {"rinse": {"devices": ["valve3"], "stirRpm": 720}},
+           "cycle": {"enabled": True,
+                     proto.CFG_AUTO_CYCLE_INSTANCES: [
+                         # [主运行实例] 压差触发开 + hold 去抖；定时关。
+                         {"mode": "produce", "devices": ["valve1"],
+                          "pressEnabled": True, "pressThreshold": thr,
+                          "pressCompare": proto.AUTO_PRESS_COMPARE_LT,
+                          "pressHoldMs": int(hold_ms),
+                          "timerEnabled": False},
+                         {"mode": "backwash", "devices": ["valve2"],
+                          "timerEnabled": True, "timerMinutes": 10},
+                         {"mode": "rinse", "devices": ["valve3"],
+                          "timerEnabled": True, "timerMinutes": 10}]}}
+    r = c.request(proto.CMD_CONFIG_SET, bson.encode(doc))
+    assert r and r[1].get("ok") is True, "auto SET 失败：%r" % (
+        r[1] if r else None)
+    _g = c.request(proto.CMD_CONFIG_GET, b"")
+    _insts = (((_g[1].get(proto.CFG_SECTION_AUTO) or {})
+               .get(proto.CFG_AUTO_CYCLE) or {})
+              .get(proto.CFG_AUTO_CYCLE_INSTANCES) or [])
+    check("%s：配置回读 pressHoldMs=%d" % (tag, hold_ms),
+          _insts and _insts[0].get(proto.CYCLE_INST_PRESS_HOLD_MS) == hold_ms,
+          "%s" % (_insts[0] if _insts else "无实例",))
+    r = c.request(proto.CMD_RUN_MODE, bson.encode({"mode": 1}))
+    assert r and r[1].get("ok") is True, "切自动模式失败"
+    r = c.request(proto.CMD_AUTO_CONTROL, bson.encode({
+        "on": True, proto.KEY_AUTO_MODE: proto.AUTO_MODE_AUTO}))
+    assert r and r[1].get("ok") is True, "启动组合模式失败：%r" % (
+        r[1] if r else None)
+    # 等产水跑到运行相（当前压差在阈内 ⇒ 不会自己切）。
+    ready = False
+    t0 = time.time()
+    while time.time() - t0 < 25.0:
+        st = q()
+        if (st.get(proto.KEY_AUTO_MODE) == CYCLE_FIRST
+                and st.get(proto.KEY_AUTO_PHASE) == "running"):
+            ready = True
+            break
+        time.sleep(0.02)
+    check("%s：主运行阶段[%s]跑到运行相（未注入 ⇒ 不切）" % (tag, CYCLE_FIRST),
+          ready, "")
+    if not ready:
+        c.request(proto.CMD_AUTO_CONTROL, bson.encode({"on": False}))
+        c.close()
+        return
+    log_mark = len(log)
+    # [受控注入] 模拟量通道 0 的 mV 拉低 ⇒ 压差低于阈值（命中）。
+    _analog_model = getattr(business.analog._master, "model", None)
+    _mv_before = list(getattr(_analog_model, "mv", []) or [])
+    try:
+        if _analog_model is not None and _mv_before:
+            _analog_model.mv[0] = 1000
+        t_inject = time.monotonic()
+        if expect_switch:
+            # E1：计满必切——换相（子模式变 CYCLE_NEXT）必须发生在
+            # **≥ hold_ms 之后**（注入时刻与切换时刻差）。
+            switched_at = None
+            deadline = time.time() + 25.0
+            while time.time() < deadline:
+                st = q()
+                if st.get(proto.KEY_AUTO_MODE) == CYCLE_NEXT:
+                    switched_at = time.monotonic() - t_inject
+                    break
+                time.sleep(0.02)
+            check("%s：hold=%dms ⇒ 注入后换相发生（观测于 %.2fs）"
+                  % (tag, hold_ms, switched_at if switched_at else -1),
+                  switched_at is not None, "")
+            check("%s：换相发生在 ≥%.1fs 之后（持续时间去抖生效）"
+                  % (tag, hold_ms / 1000.0),
+                  switched_at is not None
+                  and switched_at >= hold_ms / 1000.0 - 0.15,
+                  "注入→切换 = %.2fs" % (switched_at if switched_at else -1,))
+            switch_lines = [ln for ln in log[log_mark:] if "切换到" in ln]
+            check("%s：切换理由带「连续」后缀（理由文本可观测）" % tag,
+                  bool(switch_lines) and "连续" in switch_lines[-1],
+                  "%s" % (switch_lines[-1:] or "无切相日志",))
+        else:
+            # E2：瞬时不触发——注入 dip_s 秒后拉回阈内 ⇒ 计时清零 ⇒
+            # 之后（远超 hold 的时间窗里）不得换相，且控制器仍在跑
+            #（"没切"必须是因为去抖，不是因为线停了）。
+            time.sleep(dip_s)
+            if _analog_model is not None and _mv_before:
+                _analog_model.mv = _mv_before
+                _mv_before = None          # 已还原（finally 不再重复）
+            still = True
+            deadline = time.time() + (hold_ms / 1000.0 + 3.0)
+            while time.time() < deadline:
+                st = q()
+                if (st.get(proto.KEY_AUTO_MODE) != CYCLE_FIRST
+                        or st.get(proto.KEY_AUTO_PHASE) != "running"):
+                    still = False
+                    break
+                time.sleep(0.05)
+            switch_lines = [ln for ln in log[log_mark:] if "切换到" in ln]
+            check("%s：注入 %.1fs 后拉回 ⇒ 不换相（日志无「切换到」）"
+                  % (tag, dip_s),
+                  still and not switch_lines,
+                  "still=%s 切相日志=%s" % (still, switch_lines[-1:]))
+    finally:
+        if _analog_model is not None and _mv_before:
+            _analog_model.mv = _mv_before
+        c.request(proto.CMD_AUTO_CONTROL, bson.encode({"on": False}),
+                  wait=1.0)
+        c.close()
+
+
+async def _case_hold_trigger(base, log):
+    """第四段：切换条件「持续时间」去抖（真 sim + 真协议 · 2026-12-01）。
+
+    E1 持续触发：实例压差 pressHoldMs=4000，受控把压差拉超阈（阈值取当前
+        压差×0.9 + 方向 lt 的既有手法）⇒ 换相发生在 ≥4s 之后（记录注入
+        时刻与切换时刻差）；切换理由带「连续」后缀。
+    E2 瞬时不触发：注入 1s 超阈后拉回阈内 ⇒ 计时清零 ⇒ 循环不换相
+        （日志无「切换到」，且控制器仍在跑——"没切"是因为去抖不是停线）。
+
+    [每组一个全新 sim] 同 `_case_e2e` 的纪律（残留状态会污染下一组）。
+    """
+    print("\n=== 第四段：触发持续时间去抖（真 sim + 真协议）===")
+    for tag, hold_ms, dip_s, expect_switch in (
+            ("E1/hold4000持续切", 4000, 99.0, True),
+            ("E2/dip1s瞬时不切", 4000, 1.0, False)):
+        cfg, business, server = await _spin(base, log)
+        errors = []
+
+        def scenario(tag=tag, hold_ms=hold_ms, dip_s=dip_s,
+                     expect_switch=expect_switch, business=business,
+                     server=server):
+            try:
+                _hold_case(business, server, log, tag, hold_ms, dip_s,
+                           expect_switch)
+            except Exception as exc:                # noqa: BLE001
+                import traceback
+                errors.append("%s\n%s" % (exc, traceback.format_exc()))
+
+        th = threading.Thread(target=scenario, name="e2e-%s" % tag)
+        th.start()
+        while th.is_alive():
+            await asyncio.sleep(0.05)
+        th.join(120)
+        for err in errors:
+            check("持续时间 %s" % tag, False, err)
+        await server.stop()
+
+
 async def _case_e2e(base, log):
     """第二段：端到端换相行为（6 组）。
 
@@ -740,6 +912,7 @@ def main():
     try:
         asyncio.run(test_policy_matrix())
         asyncio.run(_case_e2e(base, log))
+        asyncio.run(_case_hold_trigger(base, log))
         asyncio.run(_case_accel_ramp(base, log))
         asyncio.run(_case_stir_max_manual(base, log))
         asyncio.run(_case_manual_accel(base, log))

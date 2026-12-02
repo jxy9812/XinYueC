@@ -38,6 +38,13 @@
     if (node.textContent !== text) node.textContent = text;
   }
 
+  /* 累计量显示小数位取**本机偏好**（prefs.cumDecimals，0~3，缺省 3；
+   * 2026-12-02 用户口径：服务端/协议不加键）。瞬时流量/流速不走这里。 */
+  function cumText(v) {
+    return (typeof v === "number" && isFinite(v))
+      ? v.toFixed(HSF.prefs.cumDecimals()) : "--";
+  }
+
   var activeUnmount = null;
 
   HSF.router.register(18, {
@@ -67,15 +74,22 @@
       speed: HSF.statBlock("瞬时流速", "m/s", 24),
       fwd: HSF.statBlock("正向累积", "m³", 24),
       rev: HSF.statBlock("反向累积", "m³", 22),
+      /* [产水量/清洗量 2026-12-01 用户「电磁流量计卡片中增加显示」] */
+      prod: HSF.statBlock("产水量", "m³", 24),
+      clean: HSF.statBlock("清洗量", "m³", 24),
     };
     var flowAlarm = HSF.el("div.flow-alarm", { text: "--" });
     var flowRow = HSF.el("div.water-flow-grid", null, [
       flowBlocks.flow.root, flowBlocks.speed.root,
       flowBlocks.fwd.root, flowBlocks.rev.root, flowAlarm]);
+    /* [产水量/清洗量 2026-12-01] 第二行两个数值块（4 个读数已占满
+     * 第一行；与桌面 FlowPage 同口径）。 */
+    var flowRow2 = HSF.el("div.water-flow-grid", null, [
+      flowBlocks.prod.root, flowBlocks.clean.root]);
     var flowNote = HSF.el("div.card-note.hidden");
     var flowCard = HSF.el("div.card", null, [
       HSF.el("div.card-title", { text: "电磁流量计 · LD 系列" }),
-      flowRow, flowNote]);
+      flowRow, flowRow2, flowNote]);
 
     /* ---- 进水泵卡 ---- */
     var pumpTitle = HSF.el("div.card-title", { text: "进水泵" });
@@ -101,6 +115,9 @@
       { key: "speed", name: "瞬时流速" },
       { key: "fwd", name: "正向累积" },
       { key: "rev", name: "反向累积" },
+      /* [2026-12-01] 产水量/清洗量长期累计曲线（与首页/历史同源）。 */
+      { key: "prod", name: "产水量" },
+      { key: "clean", name: "清洗量" },
     ], "trendSampleMs", 2000, "normalized");
     /* [后台趋势 2026-11-24] 把离开本页期间继续采到的历史灌回来。 */
     HSF.trendHistory.seed(trend.chart, "flow");
@@ -162,7 +179,8 @@
 
     function renderFlow() {
       var st = store.get("flowmeter") || {};
-      var units = { flow: "m³/h", speed: "m/s", fwd: "m³", rev: "m³" };
+      var units = { flow: "m³/h", speed: "m/s", fwd: "m³", rev: "m³",
+                    prod: "m³", clean: "m³" };
       if (!st.fresh) {
         Object.keys(flowBlocks).forEach(function (k) {
           flowBlocks[k].set("--", C_TEXT, units[k]);
@@ -177,10 +195,19 @@
         ? st.flow.toFixed(2) : "--", C_TEXT, st.flowUnitText || "?");
       flowBlocks.speed.set(typeof st.speed === "number"
         ? st.speed.toFixed(3) : "--", C_TEXT, "m/s");
-      flowBlocks.fwd.set(typeof st.forwardTotal === "number"
-        ? st.forwardTotal.toFixed(2) : "--", C_TEXT, st.totalUnitText || "?");
-      flowBlocks.rev.set(typeof st.reverseTotal === "number"
-        ? st.reverseTotal.toFixed(2) : "--", C_TEXT, st.totalUnitText || "?");
+      /* [累计量 3 位小数 2026-12-02] 积算单位已改 0.001m³。
+       * [显示位数可配 2026-12-02] 正/反累计与产水/清洗量按本机偏好
+       * （页 13「累计显示小数位」）显示；瞬时流量仍固定 2 位。 */
+      flowBlocks.fwd.set(cumText(st.forwardTotal), C_TEXT,
+                         st.totalUnitText || "?");
+      flowBlocks.rev.set(cumText(st.reverseTotal), C_TEXT,
+                         st.totalUnitText || "?");
+      /* [产水量/清洗量 2026-12-01] 缺键（老服务端/该侧无数据）⇒ "--"，
+       * 不拿 0 冒充（与首页流量计卡同一口径）。 */
+      flowBlocks.prod.set(cumText(st.produceTotal), C_TEXT,
+                          st.totalUnitText || "?");
+      flowBlocks.clean.set(cumText(st.cleanTotal), C_TEXT,
+                           st.totalUnitText || "?");
       var ok = (st.alarms || 0) === 0;
       setText(flowAlarm, ok ? "正常" : ("报警: " + (st.alarmText || "--")));
       flowAlarm.style.color = ok ? C_OK : C_FAULT;
@@ -240,6 +267,8 @@
           trend.chart.append("speed", fmMs, fm.speed);
           trend.chart.append("fwd", fmMs, fm.forwardTotal);
           trend.chart.append("rev", fmMs, fm.reverseTotal);
+          trend.chart.append("prod", fmMs, fm.produceTotal);
+          trend.chart.append("clean", fmMs, fm.cleanTotal);
         }
       }
     }

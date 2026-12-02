@@ -139,6 +139,9 @@
     var seriesColors = [
       colorVar("--chart-s1", "#2E7CE8"), colorVar("--chart-s2", "#E8730C"),
       colorVar("--chart-s3", "#2E9E4F"), colorVar("--chart-s4", "#B33DC6"),
+      /* [6 序列 2026-12-01] 与桌面 8 色调色板同值（见 theme.css 注释）。 */
+      colorVar("--chart-s5", "#C62E2E"), colorVar("--chart-s6", "#7A6F00"),
+      colorVar("--chart-s7", "#0F9BA8"), colorVar("--chart-s8", "#8B5A2B"),
     ];
     var defs = (series || []).map(function (s, i) {
       return {
@@ -609,14 +612,23 @@
       ctx.font = "11px " + canvasFont();
       ctx.textBaseline = "middle";
       var cursor = rect.l;
-      legendEntries().forEach(function (e) {
-        var width = ctx.measureText(e.label).width + 26;
-        if (cursor + width > rect.r) return;      /* 放不下截断 */
+      var lEntries = legendEntries();
+      /* [6 序列 2026-12-01] 加产水量/清洗量后「名 min~max」放不下，旧的
+       * 放不下截断会把后两条整段丢掉 ⇒ 超宽时退到只显示序列名。 */
+      var lTotal = 0;
+      lEntries.forEach(function (e) {
+        lTotal += ctx.measureText(e.label).width + 26;
+      });
+      var lNameOnly = lTotal > (rect.r - rect.l);
+      lEntries.forEach(function (e) {
+        var label = lNameOnly ? e.name : e.label;
+        var width = ctx.measureText(label).width + 26;
+        if (cursor + width > rect.r) return;      /* 仍放不下才截断 */
         ctx.fillStyle = e.color;
         ctx.fillRect(cursor, rect.t - 18 + 5, 12, 4);
         ctx.fillStyle = colors.axis;
         ctx.textAlign = "left";
-        ctx.fillText(e.label, cursor + 16, rect.t - 18 + 7);
+        ctx.fillText(label, cursor + 16, rect.t - 18 + 7);
         cursor += width;
       });
 

@@ -146,6 +146,17 @@ list(REMOVE_ITEM TEST_FILE
 # ——TEST_FILE 剔除三查同款坑。
 list(REMOVE_ITEM TEST_FILE
     "${CMAKE_CURRENT_LIST_DIR}/XProtocolTest/xfdv_m512_rtu_test.c")
+# valve_rtu_stress 同理：自带 main 的**真机**两路电动球阀 RTU 长稳压测
+# 探针独立可执行（ValveRtuStress 目标，2026-12-01 485 长稳排查：COM17
+# @115200、站号 10/11、2DI+2DO），不得卷入主程序（与 main.c 重复定义 main）
+# ——TEST_FILE 剔除三查同款坑。
+list(REMOVE_ITEM TEST_FILE
+    "${CMAKE_CURRENT_LIST_DIR}/XProtocolTest/valve_rtu_stress.c")
+# valve_cycle_gui 同理：自带 main 的**独立 GUI**两路电动球阀循环测试工具
+# （ValveCycleGui 目标，2026-12-01 现场阀门长稳：COM17 @115200、站 10/11、
+# 2DI+2DO；不并入 XGuiDemo），不得卷入主程序（与 main.c 重复定义 main）。
+list(REMOVE_ITEM TEST_FILE
+    "${CMAKE_CURRENT_LIST_DIR}/ValveTest/valve_cycle_gui.c")
 # hsf_vfd_probe 同理：自带 main 的 HSF 变频器页交互回归探针独立可执行
 # （HsfVfdProbe 目标，2026-11-04 变频器页全量回归：单 TU 收录页/模拟源/
 # provider 实现以直达内部），不得卷入主程序（与 main.c 重复定义 main）
@@ -443,6 +454,35 @@ if(UNIX)
     target_link_libraries(XModbusM512RtuProbe ${EXPORT_NAME}S ${XINYUE_UNIX_THREAD_LIBS} ${XINYUE_UNIX_EXTRA_LIBS} mbedtls lwip zlib fatfs pcre2 ${EXPORT_NAME}S)
 else()
     target_link_libraries(XModbusM512RtuProbe ${EXPORT_NAME}S mbedtls lwip zlib fatfs pcre2 ${EXPORT_NAME}S)
+endif()
+
+# ==================== 两路电动球阀 RTU 长稳压测探针（独立可执行） ====================
+# [2026-12-01] 现场「跑一段时间后 485 不动」专项：COM17 @115200 8N1，
+# 站号 10/11，每站 2 路输出（全 1=开/全 0=关）、2 路输入（DI0 开到位 /
+# DI1 关到位）。探针反复开关并打印 fd 表/在途 Reply/接收残留画像；
+# 单请求超过 timeout*(retries+2)+2000ms 未收口即判卡死（退出码 2）。
+# 用法：ValveRtuStress [--port COM17] [--units 10,11] [--seconds 600]
+add_executable(ValveRtuStress
+    "${CMAKE_CURRENT_LIST_DIR}/XProtocolTest/valve_rtu_stress.c"
+)
+if(UNIX)
+    target_link_libraries(ValveRtuStress ${EXPORT_NAME}S ${XINYUE_UNIX_THREAD_LIBS} ${XINYUE_UNIX_EXTRA_LIBS} mbedtls lwip zlib fatfs pcre2 ${EXPORT_NAME}S)
+else()
+    target_link_libraries(ValveRtuStress ${EXPORT_NAME}S mbedtls lwip zlib fatfs pcre2 ${EXPORT_NAME}S)
+endif()
+
+# ==================== 两路电动球阀循环测试 GUI（独立可执行） ====================
+# [2026-12-01] 一次性现场工具：COM17 @115200，站 10/11，2DI+2DO。
+# 与 XGuiDemo 完全分离；界面显示每阀状态/DO/DI/开关次数/反馈超时/通信错，
+# 动作间隔缺省 60s（用户要求不要频繁动作），反馈超时缺省 15s。
+# 用法：ValveCycleGui [--port COM17] [--units 10,11] [--seconds N]
+add_executable(ValveCycleGui
+    "${CMAKE_CURRENT_LIST_DIR}/ValveTest/valve_cycle_gui.c"
+)
+if(UNIX)
+    target_link_libraries(ValveCycleGui ${EXPORT_NAME}S ${XINYUE_UNIX_THREAD_LIBS} ${XINYUE_UNIX_EXTRA_LIBS} mbedtls lwip zlib fatfs pcre2 freetype ${EXPORT_NAME}S)
+else()
+    target_link_libraries(ValveCycleGui ${EXPORT_NAME}S mbedtls lwip zlib fatfs pcre2 freetype ${EXPORT_NAME}S)
 endif()
 
 # ==================== HSF 变频器页交互回归探针（独立可执行） ====================

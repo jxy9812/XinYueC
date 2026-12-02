@@ -907,6 +907,17 @@ KEY_TURB_RANGE_MAX = "rangeMax"
 #: 客户端只用来给数值上渐变色，不参与换算。
 KEY_AI_RANGE_LO = "lo%d"
 KEY_AI_RANGE_HI = "hi%d"
+#: 快照键：压差（2026-11-30 压差取值来源可配，见 CFGK_PRESS_SOURCE）。
+#: dp = 压差值 ×1000 定点 int（MPa×1000），**缺键=无数据**（不是 0 ——
+#: analog 源读不到压差计 / difference 源任一路压力读不到时都不发）；
+#: dpSrc = 取值来源（取值域同 PRESS_SOURCE_IDS）；dpLo/dpHi = 界面显示
+#: 范围（×1000 定点，与 dp 同口径）；dpNote = 越限/断线说明（空=无说明，
+#: 缺键=无说明）。三端逐值同步。
+KEY_DP = "dp"
+KEY_DP_SOURCE = "dpSrc"
+KEY_DP_LO = "dpLo"
+KEY_DP_HI = "dpHi"
+KEY_DP_NOTE = "dpNote"
 #: 快照键：温湿度站温度显示范围（℃ ×10，与 temp 同口径）。
 KEY_TEMP_RANGE_MIN = "tempMin"
 KEY_TEMP_RANGE_MAX = "tempMax"
@@ -955,6 +966,16 @@ CFGK_ANALOG_PRESS2_CHANNEL = "press2Channel"
 CFGK_ANALOG_PRESS2_LOW_MPA = "press2LowMpa"
 CFGK_ANALOG_PRESS2_HIGH_MPA = "press2HighMpa"
 CFGK_ANALOG_PRESS2_BELOW4_VALID = "press2Below4Valid"
+#: 配置键：压差取值来源（2026-11-30）。
+#:   analog      = 直接取压差计模拟量值（既有口径，**缺省**）
+#:   difference  = 进水压力（压力1）−出水压力（压力2）；任一路读不到
+#:                 ⇒ 无数据（快照不发 dp）
+#: 三端（PY 服务端 / C 服务端 / 客户端）键名与取值逐值同步。
+CFGK_PRESS_SOURCE = "pressSource"
+PRESS_SOURCE_ANALOG = "analog"
+PRESS_SOURCE_DIFFERENCE = "difference"
+PRESS_SOURCE_DEF = PRESS_SOURCE_ANALOG
+PRESS_SOURCE_IDS = (PRESS_SOURCE_ANALOG, PRESS_SOURCE_DIFFERENCE)
 #: 量程上下限界（越界 SET 明确报错，不静默夹；下限 < 上限另做交叉校验）。
 CFGK_ANALOG_PRESS_LOW_MPA_MIN = -10.0
 CFGK_ANALOG_PRESS_LOW_MPA_MAX = 100.0
@@ -1040,6 +1061,20 @@ PROTECT_INLET_NOFLOW_TIMEOUT_MS_DEF = 0
 PROTECT_INLET_NOFLOW_TIMEOUT_MS_MIN = 0
 PROTECT_INLET_NOFLOW_TIMEOUT_MS_MAX = 3600000
 PROTECT_INLET_NOFLOW_STOP_DEF = True
+
+#: protect 节键：**流量计报警位去抖**（毫秒；2026-11-30 用户「第三项可以
+#: 做下」）。流量计报警位图（空管/上限/下限/系统）**连续**挂这么久才
+#: 上报（TOPIC_AUTO_ALARM + alarms 表）；期间消失 ⇒ 不报也不报恢复
+#: （毛刺不进报警页）。**恢复仍立即上报**——真报警一旦成立，回落要让
+#: 操作员马上看到。缺省 5000ms；0 = 立即上报（不去抖，兼容旧口径）。
+#:
+#: [为什么挂起计时不能跨离线] "连续成立"的观察在离线时断了 ⇒ 恢复在线
+#: 后重新计满，不拿离线前的旧计时直接报（离线多久都不知道，拿旧计时
+#: 等于拿一个猜出来的连续时长当证据）。
+CFGK_PROTECT_FLOWMETER_ALARM_DEBOUNCE_MS = "flowmeterAlarmDebounceMs"
+PROTECT_FLOWMETER_ALARM_DEBOUNCE_MS_DEF = 5000
+PROTECT_FLOWMETER_ALARM_DEBOUNCE_MS_MIN = 0
+PROTECT_FLOWMETER_ALARM_DEBOUNCE_MS_MAX = 600000
 
 #: protect 节键：**压差过大保护**是否启用（bool；缺省 false = 不启用）。
 #:
@@ -1530,6 +1565,17 @@ CYCLE_INST_TURB1_COMPARE = "turb1Compare"
 CYCLE_INST_TURB2_ENABLED = "turb2Enabled"
 CYCLE_INST_TURB2_THRESHOLD = "turb2Threshold"
 CYCLE_INST_TURB2_COMPARE = "turb2Compare"
+#: **触发持续时间去抖**（2026-12-01 用户「瞬时误差值不该触发切换」）：
+#: 五个模拟量触发（压差/进水压力/出水压力/进水浊度/出水浊度）各自可配
+#: 「连续满足达到设定时长才切相，中途不满足清零重计」。毫秒；**0 = 立即**
+#: （缺省 ⇒ 既有无去抖口径，老配置零迁移）。
+CYCLE_INST_PRESS_HOLD_MS = "pressHoldMs"
+CYCLE_INST_PRESS1_HOLD_MS = "press1HoldMs"
+CYCLE_INST_PRESS2_HOLD_MS = "press2HoldMs"
+CYCLE_INST_TURB1_HOLD_MS = "turb1HoldMs"
+CYCLE_INST_TURB2_HOLD_MS = "turb2HoldMs"
+#: 持续时间允许上限（0~600000ms = 0~10 分钟；0=立即切换）。防手滑。
+AUTO_CYCLE_HOLD_MS_MAX = 600000
 CYCLE_INST_TIMER_ENABLED = "timerEnabled"
 CYCLE_INST_TIMER_MINUTES = "timerMinutes"
 CYCLE_INST_STIR_RPM = "stirRpm"
@@ -1541,6 +1587,19 @@ CYCLE_INST_RESET_ON_STOP = "resetValvesOnStop"
 CYCLE_INST_RESET_ON_ESTOP = "resetValvesOnEstop"
 CYCLE_INST_STIR_SWITCH = "stirSwitchPolicy"
 CYCLE_INST_INLET_SWITCH = "inletSwitchPolicy"
+#: **产水量/清洗量累计归属**（2026-12-01 用户「流量的正累计值按模式归属记为
+#: 产水量或清洗量」）：逐实例三值——
+#:   · `produce` = 本实例运行期间流量计正累计的增量记入**产水量**；
+#:   · `clean`   = 记入**清洗量**（反洗/顺洗的缺省归属）；
+#:   · `none`    = 不归属（放水等其它模式）。
+#: 空串 = **按模式 id 推导缺省**（`stat_mode_default_for`）——老配置零迁移。
+CYCLE_INST_STAT_MODE = "statMode"
+AUTO_STAT_MODE_PRODUCE = "produce"
+AUTO_STAT_MODE_CLEAN = "clean"
+AUTO_STAT_MODE_NONE = "none"
+AUTO_STAT_MODE_KEYS = (AUTO_STAT_MODE_PRODUCE,
+                       AUTO_STAT_MODE_CLEAN,
+                       AUTO_STAT_MODE_NONE)
 
 #: 实例条目的字段表：协议键(camelCase) / 配置键(snake_case) / 类型。
 #:
@@ -1567,6 +1626,14 @@ AUTO_CYCLE_INSTANCE_FIELDS = (
     (CYCLE_INST_TURB2_ENABLED, "turb2_enabled", "bool"),
     (CYCLE_INST_TURB2_THRESHOLD, "turb2_threshold", "float"),
     (CYCLE_INST_TURB2_COMPARE, "turb2_compare", "compare"),
+    # [持续时间去抖 2026-12-01] 五个模拟量触发各自独立的连续满足时长
+    # （毫秒；0=立即）。SET 严格校验（类型拒/越界钳）见 app.py；
+    # 配置文件宽松取（holdms 分支）见 _cycle_inst_field。
+    (CYCLE_INST_PRESS_HOLD_MS, "press_hold_ms", "holdms"),
+    (CYCLE_INST_PRESS1_HOLD_MS, "press1_hold_ms", "holdms"),
+    (CYCLE_INST_PRESS2_HOLD_MS, "press2_hold_ms", "holdms"),
+    (CYCLE_INST_TURB1_HOLD_MS, "turb1_hold_ms", "holdms"),
+    (CYCLE_INST_TURB2_HOLD_MS, "turb2_hold_ms", "holdms"),
     (CYCLE_INST_TIMER_ENABLED, "timer_enabled", "bool"),
     (CYCLE_INST_TIMER_MINUTES, "timer_minutes", "minutes"),
     (CYCLE_INST_STIR_RPM, "stir_rpm", "rpm"),
@@ -1576,6 +1643,8 @@ AUTO_CYCLE_INSTANCE_FIELDS = (
     (CYCLE_INST_RESET_ON_ESTOP, "reset_valves_on_estop", "bool"),
     (CYCLE_INST_STIR_SWITCH, "stir_switch_policy", "policy"),
     (CYCLE_INST_INLET_SWITCH, "inlet_switch_policy", "policy"),
+    # [产量/清洗量累计归属 2026-12-01] 三值枚举；空串 = 按模式 id 推导。
+    (CYCLE_INST_STAT_MODE, "stat_mode", "statmode"),
 )
 
 #: 实例各字段的**缺省**（internal snake_case 键 → 值）。
@@ -1609,6 +1678,13 @@ CYCLE_INST_DEFAULTS = {
     "turb2_enabled": False,
     "turb2_threshold": 1.0,
     "turb2_compare": AUTO_PRESS_COMPARE_GT,
+    # [持续时间去抖缺省 0 = 立即 2026-12-01] 老配置零迁移（与既有无去抖
+    # 行为逐字一致）；现场按工艺逐触发配置。
+    "press_hold_ms": 0,
+    "press1_hold_ms": 0,
+    "press2_hold_ms": 0,
+    "turb1_hold_ms": 0,
+    "turb2_hold_ms": 0,
     "timer_enabled": False,
     "timer_minutes": AUTO_CYCLE_STAGE_MINUTES_FALLBACK,
     "stir_rpm": AUTO_STIR_RPM_DEF,
@@ -1618,6 +1694,9 @@ CYCLE_INST_DEFAULTS = {
     "reset_valves_on_estop": AUTO_MODE_RESET_VALVES_ON_ESTOP_DEF,
     "stir_switch_policy": AUTO_SWITCH_POLICY_DEF,
     "inlet_switch_policy": AUTO_SWITCH_POLICY_DEF,
+    # [产量/清洗量累计归属 2026-12-01] 空串 = 按模式 id 推导缺省
+    # （produce→produce，backwash/rinse→clean，其余→none）⇒ 老配置零迁移。
+    "stat_mode": "",
 }
 
 
@@ -1627,6 +1706,43 @@ def default_cycle_instance(mode):
     entry["mode"] = str(mode or "")
     entry["devices"] = []
     return entry
+
+
+def stat_mode_default_for(mode_id):
+    """模式 id ⇒ **缺省**统计归属（产水量/清洗量累计，2026-12-01）。
+
+    · produce（产水）          ⇒ "produce"（记产水量）；
+    · backwash / rinse（反洗/顺洗）⇒ "clean"（记清洗量）；
+    · 其余（放水/组合根/未知）  ⇒ "none"（不归属）。
+    """
+    mid = str(mode_id or "").strip()
+    if mid == "produce":
+        return AUTO_STAT_MODE_PRODUCE
+    if mid in ("backwash", "rinse"):
+        return AUTO_STAT_MODE_CLEAN
+    return AUTO_STAT_MODE_NONE
+
+
+def resolve_stat_mode(inst_or_cfg, mode_id=""):
+    """取实例/模式配置的**有效**统计归属（三值枚举之一）。
+
+    :param inst_or_cfg: 实例对象（snake_case `stat_mode`）或模式配置
+        （协议面 camelCase `statMode`）；非 dict/缺键按没配。
+    :param mode_id: 该实例/模式的 id（配置为空时按它推导缺省）。
+
+    [空串 = 自动推导] `stat_mode=""`（缺省）不是"不归属"，而是"按模式 id
+    取缺省"——老配置里没有该键时也能得到正确归属（产水→产水量、反洗/
+    顺洗→清洗量）。
+    """
+    doc = inst_or_cfg if isinstance(inst_or_cfg, dict) else {}
+    if "stat_mode" in doc:
+        val = doc.get("stat_mode")
+    else:
+        val = doc.get(CYCLE_INST_STAT_MODE, "")
+    text = str(val or "").strip().lower()
+    if text in AUTO_STAT_MODE_KEYS:
+        return text
+    return stat_mode_default_for(mode_id)
 
 
 #: 容量上限允许范围（MB）：0 = 不限；上限防手滑填成 TB 级。
@@ -1985,6 +2101,17 @@ def _cycle_inst_field(src, kind, cur, kw_depth=0):
             return cur, False
         return max(AUTO_CYCLE_MINUTES_MIN,
                    min(AUTO_CYCLE_MINUTES_MAX, num)), True
+    if kind == "holdms":
+        # [持续时间去抖 2026-12-01] 宽松取同 minutes 风格：非数字回当前
+        # 缺省（该项当没写）；数值钳位 [0, AUTO_CYCLE_HOLD_MS_MAX]
+        # （严格拒在 SET 入口，见 app.py 的 holdms 分支）。
+        if isinstance(src, bool):
+            return cur, False
+        try:
+            num = int(src)
+        except (TypeError, ValueError):
+            return cur, False
+        return max(0, min(AUTO_CYCLE_HOLD_MS_MAX, num)), True
     if kind in ("rpm", "accel"):
         if isinstance(src, bool):
             return cur, False
@@ -2001,6 +2128,11 @@ def _cycle_inst_field(src, kind, cur, kw_depth=0):
         text = str(src or "").strip()
         return (text, True) if text in AUTO_SWITCH_POLICY_IDS \
             else (cur, False)
+    if kind == "statmode":
+        # [产量/清洗量累计归属 2026-12-01] 宽松取：只收三值枚举；非法值回
+        # 空串（= 按模式 id 自动推导缺省），该项当没写但不报错。
+        text = str(src or "").strip().lower()
+        return (text, True) if text in AUTO_STAT_MODE_KEYS else ("", True)
     if kind == "devices":
         if not isinstance(src, (list, tuple)):
             return cur, False

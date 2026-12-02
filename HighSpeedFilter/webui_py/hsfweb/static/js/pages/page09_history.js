@@ -5,7 +5,8 @@
  *   · 三行工具条（共用 data_toolbar）：筛选行（起止时间/列多选/关键字/
  *     筛选/清除筛选）+ 分页行（每页 10/20/50 + 上下页 + 统计 + 刷新）+
  *     视图行（折线列多选 + 表格/图表双视图 + 滚动锁定 + 导出数据）；
- *   · **显示列 19**（水温在第 10 位、压力1/压力2 在压差之后）；服务端发**原值数组 + cols 名**，
+ *   · **显示列 21**（水温在第 10 位、产水量/清洗量在正累计之后、压力1/
+ *     压力2 在压差之后）；服务端发**原值数组 + cols 名**，
  *     格式化在客户端（%.2f / %.0f / 0x%08X / NULL→"--"，参考
  *     _server_row_texts 同口径）；**不再给任何行上异常底色**（2026-11-24
  *     用户「都不标了」）；
@@ -29,7 +30,15 @@
   var COLUMNS = ["时间", "模式", "搅拌状态", "输出频率(Hz)", "输出电流(A)",
                  "搅拌转速(rpm)", "电机温度(℃)",
                  "进水浊度(NTU)", "出水浊度(NTU)", "水温(℃)",
-                 "瞬时流量", "正累计", "压差(MPa)",
+                 "瞬时流量", "正累计",
+                 /* [产水量/清洗量 2026-12-01] 服务端按自动循环实例的
+                  * 「统计归属」累计（流量计帧 produceTotal/cleanTotal）；
+                  * 插在「正累计」之后（与 server DISPLAY_COLUMNS / export
+                  * HISTORY_HEADERS 同序：本列起为下标 12/13，其后各列整体
+                  * 右移 2）。线上列序另有一套（HISTORY_COLUMNS），本页按
+                  * **列名**取值 ⇒ 与协议下标无关。 */
+                 "产水量(m³)", "清洗量(m³)",
+                 "压差(MPa)",
                  /* [压力1/压力2 2026-11-23] 显示列插在压差之后（与压差卡
                   * 三栏同序、与 server DISPLAY_COLUMNS / export
                   * HISTORY_HEADERS 同序）；线上列序里它们在末尾，按列名取值
@@ -59,7 +68,10 @@
    * ——每次重算都按表头字体现量，web 侧同口径（HSF.measureText）。
    * 权重逐值照参考端 (3,2,2,2,2,2,2,2,3,2,2,2,2,3,3)（16 列时末列补 3，
    * 与参考端「权重不足按末位补齐」同款）。 */
-  var COL_WEIGHTS = [3, 2, 2, 2, 2, 2, 2, 2, 2, 3, 2, 2, 2, 2, 2, 2, 3, 3, 3];
+  var COL_WEIGHTS = [3, 2, 2, 2, 2, 2, 2, 2, 2, 3, 2, 2,
+                     /* [产水量/清洗量 下标 12/13] 数值列，与压差同档 2。 */
+                     2, 2,
+                     2, 2, 2, 2, 2, 2, 3, 3, 3];
   /* 表头右侧要留排序指示器 + 左右单元格内边距（参考 page_base.py:381）。 */
   var COL_PAD = 30;
   /* 内容格的内边距余量：`.table td` 左右 8px + 边框余量（内容**没有**
@@ -94,7 +106,11 @@
                         /* [正累计 2026-11-24 用户「数据显示不全」] 累计量会到
                          * 6 位整数（"999999.99 m³"），旧样本 "2.30 m³" 太短。 */
                         10: "3.66 m³/h", 11: "999999.99 m³",
-                        17: "0x00005AAA", 18: "0x00000100" };
+                        /* [产水量/清洗量 不在这里] 表头「产水量(m³)」比内容
+                         * （"123456.78"）长 ⇒ 写进来会把下限压到内容宽、表头
+                         * 反被截（与电机温度/压力1/压力2 同口径）。
+                         * [下标随产水/清洗右移 2] DI 17→19、DO 18→20。 */
+                        19: "0x00005AAA", 20: "0x00000100" };
 
   /* 文本宽度测量带缓存（每页 ≤50 行 × 19 列，每 3s 全量重算；
    * canvas measureText 本身便宜，但同文本反复量没必要）。 */
@@ -157,14 +173,21 @@
    *      服务端一行（按 cols 顺序的值数组）→ {texts, abnormal, tsMs}
    *      （参考 HistoryPage._server_row_texts 逐条同口径）
    * ------------------------------------------------------------------ */
-  function rowOf(raw, cols) {
+  function rowOf(raw, cols, tblDec) {
     var rec = {};
     cols.forEach(function (c, i) { rec[c] = raw[i]; });
+
+    /* [表格小数位 2026-12-02 用户「统一控制所有数值列」] -1 = 各列按自然
+     * 口径（频率/电流/浊度/流量 2、压力 3、温度 1）；0~3 = 全表统一
+     * （累计量也按它）。调用方按批传入（图表全量抽样时别逐行读 localStorage）。 */
+    if (tblDec === undefined) tblDec = HSF.prefs.tableDecimals();
+    var cumDec = (tblDec >= 0) ? tblDec : HSF.prefs.cumDecimals();
 
     function num(key, digits) {
       var v = rec[key];
       if (v === null || v === undefined || isNaN(Number(v))) return "--";
-      return Number(v).toFixed(digits);
+      var d = (tblDec >= 0) ? tblDec : digits;
+      return Number(v).toFixed(d);
     }
     var ts = rec.ts;
     var stamp = (typeof ts === "number" && ts > 0) ? HSF.fmtStamp(ts) : "--";
@@ -185,9 +208,14 @@
        * 无温度机型入库 NULL ⇒ "--"（不是 0℃）。 */
       num("water_temp", 1),
       (flow === null || flow === undefined) ? "--"
-        : Number(flow).toFixed(2) + " " + flowUnit,
+        : Number(flow).toFixed(tblDec >= 0 ? tblDec : 2) + " " + flowUnit,
       (total === null || total === undefined) ? "--"
-        : Number(total).toFixed(2) + " " + totalUnit,
+        : Number(total).toFixed(cumDec) + " " + totalUnit,
+      /* [产水量/清洗量 2026-12-01] 按自动循环实例的「统计归属」累计的 m³
+       * （表头已带单位 ⇒ 只显示数值）；线上列序在末尾，此处按**列名**
+       * 取值，位置无关。未累计/老服务端缺键 ⇒ NULL ⇒ "--"（不是 0）。
+       * [2026-12-02] 位数随本机偏好 cumDecimals（与正累计同口径）。 */
+      num("produce_total", cumDec), num("clean_total", cumDec),
       /* [压差列显示**数值** 2026-11-19 用户口径「历史数据里应该记录具体
          的负压值用负数，而不是说是个负压」] 原来 note 优先 ⇒ 负压行显示
          「低于 4.0mA（负压）」、看不到 -0.008 ⇒ 现在数值优先；「当时越限」
@@ -299,8 +327,19 @@
       chartColumns: CHART_COL_IDX.map(function (c) { return COLUMNS[c]; }),
       pageSizes: PAGE_SIZES,
       paging: true, refresh: true, chartView: true, freeze: true,
-      exportBtn: true,
+      exportBtn: true, decimals: true,
       handlers: {
+        decimals: function (n) {
+          /* 表格/图表缓存的文本都是按旧位数格式化好的 ⇒ 整批作废重取。 */
+          HSF.prefs.setTableDecimals(n);
+          chartRows = [];
+          chartSig = null;
+          chartTotal = 0;
+          chartScanned = 0;
+          chartStride = 1;
+          if (viewMode === 1) chartRefresh();
+          else reloadCurrent();
+        },
         filter: applyFilter,
         clear: clearFilter,
         pageSize: onPageSize,
@@ -505,7 +544,11 @@
         : ["ts", "mode", "vfd_state", "freq_hz", "current_a", "rpm",
            "turb1", "turb2", "flow", "flow_unit", "flow_total", "total_unit",
            "press_mpa", "press_note", "temp", "hum", "di", "do", "water_temp",
-           "motor_temp", "press1_mpa", "press2_mpa"];
+           "motor_temp", "press1_mpa", "press2_mpa",
+           /* [产水量/清洗量 2026-12-01] 线上列序**追加在末尾**（与
+            * proto.HISTORY_COLUMNS 的追加惯例同款）；老服务端不发这两键 ⇒
+            * 按列名取不到 ⇒ 显示 "--"。 */
+           "produce_total", "clean_total"];
       total = parseInt(doc.total, 10) || 0;
       dbRows = parseInt(doc.dbRows, 10) || 0;
       var latest = parseInt(doc.latestTs, 10) || 0;
@@ -517,7 +560,8 @@
       if (pendingKind === "page") {
         pageIndex = pendingIndex;
         var raws = doc.rows || [];
-        rows = raws.map(function (r) { return rowOf(r, cols); });
+        var tblDec = HSF.prefs.tableDecimals();
+        rows = raws.map(function (r) { return rowOf(r, cols, tblDec); });
         rebuild();
       }
 
@@ -862,7 +906,9 @@
         : ["ts", "mode", "vfd_state", "freq_hz", "current_a", "rpm",
            "turb1", "turb2", "flow", "flow_unit", "flow_total", "total_unit",
            "press_mpa", "press_note", "temp", "hum", "di", "do", "water_temp",
-           "motor_temp", "press1_mpa", "press2_mpa"];
+           "motor_temp", "press1_mpa", "press2_mpa",
+           /* [产水量/清洗量 2026-12-01] 同表格路径：线上列序追加在末尾。 */
+           "produce_total", "clean_total"];
       var raws = doc.rows || [];
       total = parseInt(doc.total, 10) || total;
       /* [流式等距抽样] 第一帧拿到全量行数 ⇒ 步长 = total/2000（floor，
@@ -874,12 +920,13 @@
       var base = chartScanned;
       var firstBatch = base === 0;
       var keptFirst = -1;
+      var tblDec = HSF.prefs.tableDecimals();
       raws.forEach(function (r, i) {
         var idx = base + i;
         /* [首帧最新必留] 服务端批内升序 ⇒ 第一帧最后一个才是全库最新。 */
         if (chartStride <= 1 || idx % chartStride === 0
             || (firstBatch && i === raws.length - 1)) {
-          chartRows.push(rowOf(r, cols));
+          chartRows.push(rowOf(r, cols, tblDec));
           if (keptFirst < 0) keptFirst = idx;
         }
       });
@@ -901,7 +948,7 @@
         /* 最旧一行必留：最后一帧批内升序 ⇒ 该帧第一个才是全库最旧。 */
         var oldestIdx = chartScanned - raws.length;
         if (raws.length && chartStride > 1 && keptFirst !== oldestIdx) {
-          chartRows.push(rowOf(raws[0], cols));
+          chartRows.push(rowOf(raws[0], cols, tblDec));
         }
         chartFetching = false;
         chartBuild(chartRows.slice(), chartTotal || total);
@@ -1573,7 +1620,7 @@
         Math.floor(Math.random() * 1e9);
       /* [筛选条件定格] 导出发起那一刻的筛选/列/锚点全部冻结。
        * [列筛选导出 2026-11-22] outCols = 工具条「列」勾选（顺序一致）⇒
-       * 表头与每行只写这些列；空/全部时与旧行为相同（19 列全导）。 */
+       * 表头与每行只写这些列；空/全部时与旧行为相同（全列导出）。 */
       var tr = serverTimeRange();
       var outCols = visibleColumns();
       var q = {
@@ -1673,10 +1720,12 @@
      * 勾回任意列。放在首次取数之前 ⇒ 第一屏就是收窄后的列。
      * [2026-11-23 下标同步] 电机温度插到显示列第 6 位 ⇒ 浊度1 由 6 右移
      * 到 7；同日压力1/2 插在压差之后（下标 13/14）⇒ 上述五个关键列
-     * （0/1/2/3/7）全在 13 之前，不受影响。这份「关键列」名单按**下标**
+     * （0/1/2/3/7）全在 13 之前，不受影响。[2026-12-01 产水量/清洗量插在
+     * 正累计之后（下标 12/13）] 五关键列同样全在其前，名单不用改。
+     * 这份「关键列」名单按**下标**
      * 写 ⇒ 若将来再往前插列，必须跟着改，否则窄屏会把浊度1 换成别的列。
      * [注] setCheckedIndexes 会经 onChanged 触发一次**空表** rebuild +
-     * 「显示 5/19 列」状态行（此时还没取数，代价可忽略）。 */
+     * 「显示 5/21 列」状态行（此时还没取数，代价可忽略）。 */
     if (HSF.isNarrow && HSF.isNarrow()) {
       tb.colCombo.setCheckedIndexes([0, 1, 2, 3, 7]);
     }

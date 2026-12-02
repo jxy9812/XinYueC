@@ -174,6 +174,13 @@ def _uninstall_power_monitor(app):
             app._hsf_screensaver = None                   # noqa: SLF001
         except Exception:                                 # noqa: BLE001
             pass
+    # [微调框全选过滤器 2026-11-30] 同理必摘（应用级事件过滤器，退出期
+    # 不摘会在 QApplication 析构的事件派发链上回调已销毁对象 ⇒ UAF）。
+    try:
+        from . import spin_select
+        spin_select.uninstall(app)
+    except Exception:                                     # noqa: BLE001
+        pass
     filt = getattr(app, "_hsf_power_filter", None)
     timer = getattr(app, "_hsf_power_timer", None)
     if timer is not None:
@@ -600,6 +607,13 @@ def main(argv=None):
     # XPlatformPower_tick()，要求由应用层定时器调用；Python 客户端不跑
     # XGuiApplication ⇒ 这里补上，否则「自动熄屏时长」选了不兑现。
     _install_power_monitor(app)
+
+    # [微调框点击即全选 2026-11-30] 应用级过滤器：点/触 QSpinBox·
+    # QDoubleSpinBox 即选中全部文本（触摸屏没有 Ctrl+A）。退出路径
+    # _uninstall_power_monitor 里一并摘除（事件过滤器不持 Python 引用，
+    # 退出期不摘会 UAF——同电源过滤器坑）。
+    from . import spin_select
+    spin_select.install(app)
 
     # [屏保 2026-11-26] 本机动画屏保（与硬件熄屏互斥，由本地设置开关控制）。
     # 控制器挂在 app 上同生命周期；退出路径 _uninstall_power_monitor 里一并

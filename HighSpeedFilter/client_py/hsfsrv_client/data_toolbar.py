@@ -34,12 +34,13 @@
     ⇒ 旧导入路径 `from hsfsrv_client.pages_other import MultiCheckCombo`
     仍然可用（测试里就是这么 import 的）。
 """
-from PyQt5.QtCore import QDateTime, QPoint, QPointF, QRect, Qt, pyqtSignal
+from PyQt5.QtCore import (QDateTime, QEvent, QPoint, QPointF, QRect, Qt,
+                              QTimer, pyqtSignal)
 from PyQt5.QtGui import (QColor, QFont, QPainter, QPen,
                          QPolygonF, QStandardItem, QStandardItemModel)
 from PyQt5.QtWidgets import (QCheckBox, QComboBox, QDateTimeEdit, QFrame,
                              QHBoxLayout, QLabel, QLineEdit, QPushButton,
-                             QScrollArea, QVBoxLayout, QWidget)
+                             QScrollArea, QSpinBox, QVBoxLayout, QWidget)
 
 from . import theme
 from .page_base import fit_text_width, label_group, wrap_row
@@ -75,6 +76,30 @@ def _fit_time_edit_width(edit):
     w = fit_text_width(edit, (_TIME_STAMP_SAMPLE, edit.placeholderText()),
                        extra=_TIME_EDIT_PAD_H)
     edit.setMinimumWidth(max(140, w))
+
+
+def _composite_row(left_items, right_items=()):
+    """一行 = 左侧可换行控件组 + 右侧贴右的固定动作组。
+
+    [为什么] 原工具条每行是一个 `wrap_row`，控件全部贴左 ⇒ 宽窗右侧留下
+    大片空白，而「共 N 条 / 导出」这类动作又和筛选控件混在左侧（用户
+    2026-12-02 截图「控件排布不匀」）。现在统计/导出单独成组贴右，宽窗
+    左右平衡；窄窗左侧 WrapRow 自己折行，右侧动作不被拆散。
+    """
+    box = QWidget()
+    lay = QHBoxLayout(box)
+    lay.setContentsMargins(0, 0, 0, 0)
+    lay.setSpacing(8)
+    lay.addWidget(wrap_row(left_items), 1)
+    if right_items:
+        right = QWidget()
+        rl = QHBoxLayout(right)
+        rl.setContentsMargins(0, 0, 0, 0)
+        rl.setSpacing(8)
+        for w in right_items:
+            rl.addWidget(w)
+        lay.addWidget(right, 0, Qt.AlignRight | Qt.AlignVCenter)
+    return box
 
 
 # ============================================================================
@@ -681,12 +706,13 @@ class DataPageToolbar(QWidget):
     freezeToggled = pyqtSignal(bool)
     extraComboChanged = pyqtSignal(int)    #: 折叠态变化（bool）：页面据此让表格吸收腾出的空间
     collapsedChanged = pyqtSignal(bool)
+    decimalsChanged = pyqtSignal(int)      #: 历史表格数值列小数位（-1=按列默认）
 
     def __init__(self, parent=None, columns=None, chart_columns=None,
                  page_sizes=(10, 20, 50), extra_combo=None, paging=True,
                  refresh=True, chart_view=False, freeze=False, export=True,
                  export_text="导出数据", keyword_placeholder="包含…（空=不限）",
-                 state_key="", fold_btn_host=None):
+                 decimals=False, state_key="", fold_btn_host=None):
         """构造（三行；**不显示**的能力就不长控件）。
 
         :param columns: 「列」多选的列名（None = 不显示「列」）。
@@ -700,6 +726,7 @@ class DataPageToolbar(QWidget):
         :param chart_view: 是否显示「表格视图/图表视图」切换。
         :param freeze: 是否显示「滚动锁定」。
         :param export: 是否显示「导出数据」。
+        :param decimals: 是否显示「小数位」微调框（历史表；-1=按列默认）。
         :param fold_btn_host: 折叠把手的**按钮宿主**（页头标题行的右侧
             QLayout，2026-11-19 用户口径「放第一行标题栏右边，白白占了一
             行」⇒ 把手按钮挂页头、不再独占一行；None = 旧形态独立一行）。
@@ -743,8 +770,6 @@ class DataPageToolbar(QWidget):
         # 拆成两条独立 QHBoxLayout：时间窗一行、列+关键字一行，各自分配
         # 宽度、互不撑压 ⇒ 宽屏/窄屏都不裁字（对齐「尺寸交布局、别写死」
         # 铁律）。分页行 / 视图行仍各一行，三页形态一致。
-        fbar1 = QHBoxLayout()
-        fbar1.setSpacing(8)
         # [会换行 2026-11-14] 四行筛选/分页/视图工具条统一改成**可换行**的
         # 行容器：宽窗一行、窄窗自动折行 ⇒ 既不横向滚动、也不裁字（此前窄窗
         # 下这一页会出**横向滚动条**，右边的控件被裁 ⇒ 用户看到「同一行却
@@ -774,13 +799,10 @@ class DataPageToolbar(QWidget):
         self.btn_clear = QPushButton("清除筛选")
         self.btn_clear.clicked.connect(self.clearRequested)
         items1.append(self.btn_clear)
-        _row1 = wrap_row(items1)
+        _row1 = _composite_row(items1)
         self._row_widgets.append(_row1)
-        fbar1.addWidget(_row1, 1)
-        self._lay.addLayout(fbar1)
+        self._lay.addWidget(_row1)
 
-        fbar2 = QHBoxLayout()
-        fbar2.setSpacing(8)
         items2 = []
         # [「列」= 显示哪些列，不是筛选哪些列] 用户口径（截图反馈）：
         # 「列多选框你要测试，只显示勾选的列，默认是全部勾选」。
@@ -804,10 +826,31 @@ class DataPageToolbar(QWidget):
         from .softkeyboard import KIND_PINYIN, set_keyboard_kind
         set_keyboard_kind(self.keyword_edit, KIND_PINYIN)
         items2.append(label_group("关键字", self.keyword_edit))
-        _row2 = wrap_row(items2)
+        # [表格数值列小数位 2026-12-02 用户「统一控制所有数值列」]
+        # -1 = 按列默认（保持既有显示）；0~3 = 历史表所有数值列（含累计）
+        # 统一位数。累计量在**首页/流量页卡片**上仍按本地设置
+        # 「累计显示小数位」，两者作用面不同。控件贴在本行末尾（与「列」
+        # 同属"显示什么"一类），不挤占时间筛选行。
+        self.decimals_spin = None
+        if decimals:
+            from . import settings as _settings
+            self.decimals_spin = QSpinBox()
+            self.decimals_spin.setRange(_settings.TABLE_DECIMALS_MIN,
+                                        _settings.TABLE_DECIMALS_MAX)
+            self.decimals_spin.setSingleStep(1)
+            self.decimals_spin.setSpecialValueText("按列默认")
+            self.decimals_spin.setSuffix(" 位")
+            self.decimals_spin.setValue(_settings.table_decimals())
+            self.decimals_spin.setToolTip(
+                "历史表格所有数值列的显示小数位：\n"
+                "按列默认 = 频率/电流/浊度/流量 2 位、压力 3 位、温度 1 位；\n"
+                "选 0~3 则全表统一（累计量也按它）。只影响本机显示，"
+                "服务端/库里仍存原始数值")
+            self.decimals_spin.valueChanged.connect(self.decimalsChanged)
+            items2.append(label_group("小数位", self.decimals_spin))
+        _row2 = _composite_row(items2)
         self._row_widgets.append(_row2)
-        fbar2.addWidget(_row2, 1)
-        self._lay.addLayout(fbar2)
+        self._lay.addWidget(_row2)
 
         # ---- ② 分页行 ----
         self.page_size_box = None
@@ -820,8 +863,6 @@ class DataPageToolbar(QWidget):
         if paging:
             # [分页控件在表上方] 板端竖屏时表格占满剩余高度，翻页钮放表
             # 下方会被挤出屏幕（历史页同款布局理由）。
-            pbar = QHBoxLayout()
-            pbar.setSpacing(8)
             items_p = []
             self.page_size_box = QComboBox()
             for n in page_sizes:
@@ -848,26 +889,23 @@ class DataPageToolbar(QWidget):
             self.btn_next = QPushButton("下一页")
             self.btn_next.clicked.connect(self.nextRequested)
             items_p.append(self.btn_next)
-            self.total_label = QLabel("")
-            self.total_label.setStyleSheet(theme.caption_label_qss())
-            items_p.append(self.total_label)
-            # [计数标签放分页行] 筛选行控件已满（1400 宽时"本页显示 20 行"
-            # 会被挤到窗口外），跟页码/总数一起看。
-            self.count_label = QLabel("")
-            self.count_label.setStyleSheet(theme.caption_label_qss())
-            items_p.append(self.count_label)
             if refresh:
                 self.btn_reload = QPushButton("刷新")
                 self.btn_reload.clicked.connect(self.refreshRequested)
                 items_p.append(self.btn_reload)
-            _rowp = wrap_row(items_p)
+            # [统计贴右 2026-12-02] 总数/本页行数属于"结果说明"，与翻页
+            # 动作分开：左侧只放操作，右侧一条读数 ⇒ 宽窗不再一片空白，
+            # 窄窗也不会把统计文字挤到第二行左侧。
+            self.total_label = QLabel("")
+            self.total_label.setStyleSheet(theme.caption_label_qss())
+            self.count_label = QLabel("")
+            self.count_label.setStyleSheet(theme.caption_label_qss())
+            _rowp = _composite_row(items_p, [self.total_label,
+                                             self.count_label])
             self._row_widgets.append(_rowp)
-            pbar.addWidget(_rowp, 1)
-            self._lay.addLayout(pbar)
+            self._lay.addWidget(_rowp)
 
         # ---- ③ 视图行 ----
-        bar = QHBoxLayout()
-        bar.setSpacing(8)
         items_v = []
         self.chart_column_combo = None
         if chart_columns:
@@ -912,13 +950,50 @@ class DataPageToolbar(QWidget):
         if export:
             self.btn_export = QPushButton(export_text)
             self.btn_export.clicked.connect(self.exportRequested)
-            items_v.append(self.btn_export)
-        _rowv = wrap_row(items_v)
+        _right_v = [self.btn_export] if self.btn_export is not None else []
+        _rowv = _composite_row(items_v, _right_v)
         self._row_widgets.append(_rowv)
-        bar.addWidget(_rowv, 1)
-        self._lay.addLayout(bar)
+        self._lay.addWidget(_rowv)
+
+        # [上次折叠状态必须在**行控控件建好之后**再应用 2026-12-02 用户
+        # 实报「展开收起后表格上下空白」] 构造早期只记了 `_collapsed` 并对
+        # 空的 `_row_widgets` 调过 set_collapsed ⇒ 实际什么都没藏；行控件
+        # 后来才追加 ⇒ 首次进页「按钮显示已折叠、筛选行却全在」，几何与
+        # 状态不一致，随后点击展开/收起的两次重排把这个错位固化成上下空白。
+        # 这里在 __init__ 末尾按已建好的行重放一次（不写设置、不发信号）。
+        for w in self._row_widgets:
+            w.setVisible(not self._collapsed)
+        self._handle.set_collapsed(self._collapsed)
 
     # ---- 页面侧的小工具 ----
+
+    def showEvent(self, event):
+        QWidget.showEvent(self, event)
+        # [定宽 2026-12-02] 小数位框的 QSS 字体在 polish 后才定型（同
+        # LocalSettingsPage 的实锅）⇒ show 后按框内 QLineEdit 的真字体复核。
+        QTimer.singleShot(0, self._fit_decimals_width)
+
+    def changeEvent(self, event):
+        QWidget.changeEvent(self, event)
+        if event.type() in (QEvent.FontChange, QEvent.StyleChange):
+            QTimer.singleShot(0, self._fit_decimals_width)
+
+    def _fit_decimals_width(self):
+        """「小数位」微调框定宽：特殊值「按列默认」/「3 位」都要装得下。"""
+        sb = getattr(self, "decimals_spin", None)
+        if sb is None:
+            return
+        try:
+            le = sb.findChild(QLineEdit)
+            fm = (le or sb).fontMetrics()
+            txt = ("按列默认" if fm.horizontalAdvance("按列默认")
+                   >= fm.horizontalAdvance("3 位") else "3 位")
+            w = max(fm.horizontalAdvance(txt) + 120,
+                    int(sb.minimumSizeHint().width()))
+            sb.setMinimumWidth(w)
+            sb.setMaximumWidth(w)
+        except (RuntimeError, AttributeError):
+            pass
 
     def _sync_page_size_tip(self, *_args):
         """「每页」下拉的 tooltip 带上**当前档位**（信息可达）。

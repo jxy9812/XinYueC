@@ -66,12 +66,12 @@
       一次 GC 或一次页缓存就能让曲线上下跳几百 KB ⇒ 只能说
       「有没有肉眼可见的持续爬升」，**不能**据此断言「有/没有堆泄漏」。
       堆级口径在浏览器侧（S3 的 `JSHeapUsedSize`）。
-    · **S3 的「监听器计数」是弱代理**：`util.js` 的 `makeBus()` **没有**
-      暴露只读计数钩子 ⇒ 拿不到「bus 上的订阅者个数」。现退化为
-      `DOMDebugger.getEventListeners`（window/document 上的原生监听器），
-      它**看不到** bus 内部的事件回调 ⇒ 若产品侧的 bus 订阅泄漏，
-      本门**测不出来**。建议在 `util.js` 的 `makeBus()` 里加一个只读
-      计数钩子（见交付报告的「建议」段）。
+    · **S3 的「监听器计数」是两条互补口径**：① `DOMDebugger.getEventListeners`
+      数 window/document 上的**原生**监听器（看不到 bus 内部回调）；
+      ② `util.js` 的 `makeBus()` 已提供只读计数钩子（`bus.count/stats` /
+      `HSF.busStats().total`）⇒ 本门用 `_bus_subscription_count()` 读它，
+      专门覆盖页面 unmount 漏调 off() 的 **bus 订阅泄漏**。两者都是硬判据
+      （`check`，失败即挂门禁），不是「弱代理/仅报告」（旧注释已作废）。
     · **S1/S2 只覆盖数量与集合**，不覆盖「单个订阅者内部推送队列是否涨」；
       后者看 `/api/status` 里每个订阅者的 `queued` 字段（本门在 S1 收尾时
       打印出来做参考；队列本身在产品侧是**有界**的（maxsize=256）⇒ 不会
@@ -1112,25 +1112,27 @@ class Browser(object):
         return False
 
     def sample(self):
-        """采一份页面侧数据：DOM 节点数 / JS 堆 / 监听器数。"""
+        """采一份页面侧数据：DOM 节点数 / JS 堆 / 监听器数 / bus 订阅数。"""
         nodes = self.cdp.evaluate("document.querySelectorAll('*').length")
         try:
             metrics = self.cdp.performance_metrics()
         except Exception:                                   # noqa: BLE001
             metrics = {}
         listeners = self._listener_counts()
+        bus_subs = self._bus_subscription_count()
         return {
             "page": self.current_page,
             "nodes": int(nodes) if isinstance(nodes, (int, float)) else -1,
             "heap": int(metrics.get("JSHeapUsedSize") or 0),
             "listeners": listeners,
+            "busSubs": bus_subs,
         }
 
     def _listener_counts(self):
         """window / document 上的原生监听器个数（DOMDebugger 口径）。
 
-        [为什么是弱代理] bus（util.js 的 makeBus）内部的回调**不在**这里
-        ⇒ 产品若在 bus 上漏退订，本计数看不出来（见文件头「诚实标注」）。
+        [只覆盖原生监听] bus（util.js 的 makeBus）内部的回调**不在**这里 ⇒
+        bus 订阅泄漏靠 `_bus_subscription_count()` 单独覆盖（两者互补）。
         """
         out = {}
         for name, expr in (("window", "window"), ("document", "document")):
@@ -1147,6 +1149,26 @@ class Browser(object):
             except Exception:                               # noqa: BLE001
                 out[name] = -1
         return out
+
+    def _bus_subscription_count(self):
+        """bus 上挂着的回调总数（util.js 的只读钩子 HSF.busStats().total）。
+
+        [补上此前的覆盖缺口] `DOMDebugger.getEventListeners` 只能看到
+        window/document 上的原生监听器，**看不到** bus 内部的事件回调 ⇒
+        页面 unmount 漏调 off() 的订阅泄漏原来测不出来。产品侧 2026-11-20
+        已在 `util.js` 的 makeBus() 加了只读计数钩子（bus.count / bus.stats /
+        HSF.busStats），门禁此前一直没用它；这里接上，翻页往返后 bus 回调
+        总数必须收敛，否则判失败。
+
+        :returns: 回调总数（int）；拿不到返回 -1（老前端无此钩子时不误判）。
+        """
+        try:
+            v = self.cdp.evaluate(
+                "(window.HSF && typeof HSF.busStats === 'function') "
+                "? HSF.busStats().total : -1")
+            return int(v) if isinstance(v, (int, float)) else -1
+        except Exception:                                   # noqa: BLE001
+            return -1
 
     # ---- 控制台 / 异常收集 ----
     def collect(self, page):
@@ -1307,18 +1329,32 @@ def sec_s3_and_console(ctx, args):
                       "heap10=%d heap20=%d heap30=%d inc1=%+d inc2=%+d"
                       % (h10, h20, h30, inc1, inc2))
 
-            # ---- 监听器计数（弱代理，仅报告） ----
+            # ---- 监听器计数（硬判据）：原生监听 + bus 订阅两条互补口径 ----
             lis = [s["listeners"] for s in samples if s["listeners"]]
             if lis:
                 first = lis[0]
                 last = lis[-1]
-                step("window/document 监听器数：首=%s 末=%s（弱代理："
-                     "看不到 bus 内部回调）" % (first, last))
-                check("原生监听器数不单调增长（弱代理判据）",
+                step("window/document 监听器数：首=%s 末=%s（原生监听口径；"
+                     "bus 订阅另见下行）" % (first, last))
+                check("原生监听器数不单调增长",
                       last.get("window", -1) <= first.get("window", -1) + 2
                       and last.get("document", -1)
                       <= first.get("document", -1) + 2,
                       "首=%s 末=%s" % (first, last))
+
+            # ---- bus 订阅数（补上「看不见 bus 回调」的覆盖缺口）----
+            # 产品侧 util.js 已有只读钩子 HSF.busStats().total；翻页往返后
+            # 页面 unmount 必须把 bus 退订干净 ⇒ 首末轮回调总数不得增长。
+            # -1 = 老前端/取不到 ⇒ 跳过（不误判），并明确记一句。
+            bus_seq = [s.get("busSubs", -1) for s in samples]
+            known = [v for v in bus_seq if v >= 0]
+            if len(known) >= 2:
+                bfirst, blast = known[0], known[-1]
+                check("bus 订阅回调数不随翻页增长（util.js busStats 口径）",
+                      blast <= bfirst + 2,
+                      "首=%d 末=%d" % (bfirst, blast))
+            else:
+                step("bus 订阅数不可观测（HSF.busStats 缺失）⇒ 跳过该判据")
 
             ctx.s3_samples = samples
         finally:

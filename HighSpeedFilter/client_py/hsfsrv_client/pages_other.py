@@ -50,6 +50,8 @@ from . import permissions, proto, settings, theme
 #     控件模块（那边要它们；这里再 re-export ⇒ 旧导入路径不变，测试里
 #     `from hsfsrv_client.pages_other import MultiCheckCombo` 照常可用）。
 from .data_toolbar import (DataPageToolbar, MultiCheckCombo, TimePickerEdit)
+from .settings_toc import (LOCAL_GROUPS, NETWORK_GROUPS, REMOTE_GROUPS,
+                           SettingsToc, TOC_MIN_PAGE_W)
 from .hsf_export_plan import (BatchExport, CsvStreamWriter,
                               export_finish_text)
 from .page_base import (DataTable, Page, WrapRow, aligned_row, fit_input_width,
@@ -245,6 +247,11 @@ class HomePage(Page):
     DETAIL_PUMP_W = 640
     #: 电磁阀卡的路数（服务端 6 路；超出部分不显示）。
     VALVE_COUNT = 6
+    #: [网格位置 2026-12-01 用户口径] 阀 i（0 基）在卡里的网格坐标（行, 列）
+    #: ——「第一排 3 2 4，第二排 1 5 6」（现场管道布局口径）。数据绑定
+    #: 不变（_valve_state[i] 仍是阀 i 的状态），只改摆放位置。
+    VALVE_GRID_POS = ((1, 0), (0, 1), (0, 0),
+                      (0, 2), (1, 1), (1, 2))
     #: 阀状态「未配置」的灰（对齐 pages_valve.VALVE_STATE_TEXT 的浅灰）。
     VALVE_NA_COLOR = "#9E9E9E"
     #: 6 路电动球阀的**缺省显示名**（服务端没下发 name 时兜底）。
@@ -644,6 +651,17 @@ class HomePage(Page):
         _fm_row.addWidget(self.fm_flow, 1)
         _fm_row.addWidget(self.fm_vel, 0, Qt.AlignRight | Qt.AlignVCenter)
         fm_card.body.addLayout(_fm_row)
+        # [产水量/清洗量放大 2026-12-01 用户「文字数字都可以大点，下面还有
+        # 很多空白」] 从一行 caption 小字改成两个并排数值块（字号 30，与
+        # 滤速同档）；第二排高度由搅拌泵卡决定，流量计卡下方原本空 ~55px，
+        # 这两块正好把空白填上。
+        self.fm_prod = StatBlock("产水量", "m³", "--", value_size=30)
+        self.fm_clean = StatBlock("清洗量", "m³", "--", value_size=30)
+        _fm_tot_row = QHBoxLayout()
+        _fm_tot_row.setSpacing(8)
+        _fm_tot_row.addWidget(self.fm_prod, 1)
+        _fm_tot_row.addWidget(self.fm_clean, 1)
+        fm_card.body.addLayout(_fm_tot_row)
         # [累计 + 报警合并成一行 2026-11-12] 原先是两行小字（累计一行、
         # 报警一行）⇒ 流量计卡是第二排最高的一卡（139px），首页放不下。
         # 两段本来就能放一行 ⇒ 合并，报警用红色 span（富文本）保持醒目。
@@ -684,7 +702,10 @@ class HomePage(Page):
                 " background: transparent; }" % theme.font_px(12))
             v.addWidget(state_lbl)
             v.addWidget(name_lbl)
-            self._valve_grid.addWidget(cell, i // 3, i % 3)
+            # [摆放位置 2026-12-01 用户口径] 阀 i 放 VALVE_GRID_POS[i]——
+            # 第一排 3 2 4 / 第二排 1 5 6（现场管道布局）；数据绑定不变。
+            _row_c, _col_c = self.VALVE_GRID_POS[i]
+            self._valve_grid.addWidget(cell, _row_c, _col_c)
             self._valve_state.append(state_lbl)
             self._valve_name.append(name_lbl)
         valve_card.body.addLayout(self._valve_grid)
@@ -1036,34 +1057,21 @@ class HomePage(Page):
         self.root.addStretch(1)
 
     #: 铭牌额定点（现场口径 50Hz ≈ 1440rpm；与 VFD 页/服务端同一条）。
-    HOME_RPM_PER_HZ = 1440.0 / 50.0
+    #: [单一事实源 2026-11-27] 真正的换算与稳态对齐逻辑已抽到
+    #: `model.vfd_display_rpm`（主页/变频器详情/网页共用），这里保留常量别名
+    #: 供既有测试/调用点引用，别再各写一份 1440/50。
+    HOME_RPM_PER_HZ = model_mod.VFD_RPM_PER_HZ
 
     @classmethod
     def _vfd_display_rpm(cls, vfd):
-        """主页转速读数（rpm；None = 没有数据）。
+        """主页转速读数（rpm；None = 没有数据）——转调 model 层的共用口径。
 
-        [取值优先级] ① 服务端 `speedRpm`（设备层按输出频率换算）；
-        ② 老服务端缺该字段 ⇒ 按输出频率本地换算；③ 都没有 ⇒ None。
-        [稳态对齐给定 2026-11-25 用户实报「设定 600 转，主界面显示 599」]
-        变频器频率给定是百分比量（0x1000，0.01% 档），而输出频率回读
-        可能落在 20.80Hz ⇒ 600rpm 换算成 599.0rpm（**不是显示截断**，是
-        0.1Hz 级量化）。VFD 本身没有转速传感器，这个换算值本来就带
-        ±1rpm 级的量化误差 ⇒ 当**运行中且已在给定附近**（≤1% 或 2rpm）
-        时，显示**给定换算值**（用户设定的那个数），避免"设 600 显示 599"
-        被当成故障。加速/减速/停机过程中差值大，仍显示实际换算值。
+        [为什么不再是本地实现 2026-11-27] 变频器详情页曾直接用原始
+        `speedRpm`，运行中给定附近主页 600 / 详情 599 两处不一致。现在两页
+        （与网页主页）一律走 `model.vfd_display_rpm`，本方法只留作兼容壳，
+        再无第二份换算/对齐规则可漂移。
         """
-        if vfd.has("speedRpm"):
-            rpm = float(vfd.speed_rpm)
-        elif vfd.has("outputFreqHz"):
-            rpm = float(vfd.output_freq_hz) * cls.HOME_RPM_PER_HZ
-        else:
-            return None
-        if vfd.has("setFreqHz") and bool(getattr(vfd, "running", False)):
-            target = float(vfd.set_freq_hz) * cls.HOME_RPM_PER_HZ
-            if target > 0 and abs(rpm - target) <= max(2.0,
-                                                      abs(target) * 0.01):
-                return target
-        return rpm
+        return model_mod.vfd_display_rpm(vfd, cls.HOME_RPM_PER_HZ)
 
     @classmethod
     def _vfd_rpm_text(cls, vfd):
@@ -1775,31 +1783,59 @@ class HomePage(Page):
         压差栏兜底 CH0。名字缺 ⇒ 该栏 "--"（不拿别的通道值冒充）。
         [不新鲜] `m.analog.is_fresh()` 不过 ⇒ 三栏一起 "--"（沿用旧闸，
         不拿旧值冒充实时）。
+        [压差来源 2026-11-30] 快照带 dpSrc="difference" ⇒ **第一列不再
+        按名字找压差计通道**：数值/说明/渐变量程直接取服务端算好的
+        dp / dpNote / dpLo+dpHi（读不到 ⇒ dp 缺发 ⇒ None ⇒ "--"，不按 0
+        处理）。dpSrc 为 "analog" 或空（老服务端/仍是模拟量口径）⇒ 完全
+        走旧路径——analog 口径下服务端 dp 就是压差计通道值（同一条
+        press_value_note 入口），按名找通道结果相同，且保住「名字缺 ⇒
+        --」的既有 fail-closed 口径；**未知来源值也走旧路径**（不拿语义
+        不明的 dp 冒充）。压力1/2 两栏不受影响，照旧按名字找通道。
         """
+        _dp_src = str(getattr(m.analog, "dp_source", "") or "")
         if not m.analog.is_fresh():
             for block, _name, _fallback, _label in self._dp_columns:
                 block.set_value("--", "")
             self._set_note_hold(self.dp_note, "无数据", theme.CLR_OFFLINE)
             return
         notes = []
-        for block, name, fallback, label in self._dp_columns:
-            ch = self._analog_channel_by_name(m, name, fallback)
-            if ch is None:
-                block.set_value("--", "")
-                continue
-            value = m.analog.eng_value(ch)
-            # [显示渐变 2026-11-24 用户「压力也支持下渐变」] 量程由服务端
-            # 随帧下发（lo{i}/hi{i}，与模拟量量程配置同源）⇒ 三栏各按自己的
-            # 量程上色；缺范围键（老服务端）保持原来的单色。
-            _rng = m.analog.eng_range(ch)
-            _grad = (theme.gradient_color(value, _rng[0], _rng[1])
-                     if (_rng is not None and value is not None
-                         and m.analog.eng_gradient(ch)) else None)
-            # [单位] 随服务端 eu{i}；未下发时按本卡口径回落 MPa（同行显示）。
-            block.set_value("--" if value is None else "%.3f" % value,
-                            m.analog.eng_unit.get(ch, "") or "MPa",
-                            _grad)
-            note_text = m.analog.eng_note.get(ch, "")
+        for idx, (block, name, fallback, label) in enumerate(
+                self._dp_columns):
+            if idx == 0 and _dp_src == proto.PRESS_SOURCE_DIFFERENCE:
+                # 差值口径：服务端已把两路压力求好差（dp ×1000 定点）。
+                # [只认 "difference" 2026-11-30] dpSrc="analog" 时 dp 与
+                # 压差计通道同值，走旧路径（防止早前帧残留的 dp 字段盖掉
+                # 本拍按名取的通道值——桌面回归 §L 实抓：模拟帧不带 dpSrc
+                # ⇒ 旧 dp 字段留存 ⇒ 真值 0.350 被残留 0.499 盖住）。
+                value = getattr(m.analog, "dp_value", None)
+                # [渐变] dpLo/dpHi 成对且 hi>lo 才成量程（model 里保证）；
+                # 缺量程键（老服务端）保持单色。
+                _rng = getattr(m.analog, "dp_range", None)
+                _grad = (theme.gradient_color(value, _rng[0], _rng[1])
+                         if (_rng is not None and value is not None)
+                         else None)
+                # [单位] 差值与两路压力同为 MPa（dp 与 e{i} 同 ×1000 定点）。
+                block.set_value("--" if value is None else "%.3f" % value,
+                                "MPa", _grad)
+                note_text = str(getattr(m.analog, "dp_note", "") or "")
+            else:
+                ch = self._analog_channel_by_name(m, name, fallback)
+                if ch is None:
+                    block.set_value("--", "")
+                    continue
+                value = m.analog.eng_value(ch)
+                # [显示渐变 2026-11-24 用户「压力也支持下渐变」] 量程由服务端
+                # 随帧下发（lo{i}/hi{i}，与模拟量量程配置同源）⇒ 三栏各按自己的
+                # 量程上色；缺范围键（老服务端）保持原来的单色。
+                _rng = m.analog.eng_range(ch)
+                _grad = (theme.gradient_color(value, _rng[0], _rng[1])
+                         if (_rng is not None and value is not None
+                             and m.analog.eng_gradient(ch)) else None)
+                # [单位] 随服务端 eu{i}；未下发时按本卡口径回落 MPa（同行显示）。
+                block.set_value("--" if value is None else "%.3f" % value,
+                                m.analog.eng_unit.get(ch, "") or "MPa",
+                                _grad)
+                note_text = m.analog.eng_note.get(ch, "")
             # [负压提示不占主页 2026-11-27 用户「这个负压提示不需要」] 数值
             # 照常显示（负数是真值，4mA 以下线性延续）；「低于 x mA（负压/
             # 线性延续/欠量程）」这类量程说明不再占卡底一行。断线/超量程
@@ -2053,7 +2089,7 @@ class HomePage(Page):
             drag.cancel()
 
     def _refresh_fm(self, m):
-        """流量计卡：瞬时流量 + 正/反向累计（B 侧优先，A 侧兜底；对齐 C 流量计段）。
+        """流量计卡：瞬时流量 + 产水量/清洗量（B 侧优先，A 侧兜底；对齐 C 流量计段）。
 
         单位随服务端单位码下发，不写死 m³/h（与历史页同一口径）。
 
@@ -2066,6 +2102,10 @@ class HomePage(Page):
             self.fm_flow.set_value("--")
             self.fm_flow.set_suffix("")
             self.fm_vel.set_value("--")
+            self.fm_prod.set_value("--")
+            self.fm_prod.set_suffix("")
+            self.fm_clean.set_value("--")
+            self.fm_clean.set_suffix("")
             self._set_note(self.fm_sub, "无数据", theme.CLR_OFFLINE)
             return
         # [负零 2026-11-25] 流量计零点可能报 -0.0/极小负值 ⇒ 两位小数显示
@@ -2081,21 +2121,31 @@ class HomePage(Page):
         if _vel is not None:
             _vel = max(0.0, float(_vel))
         self.fm_vel.set_value("--" if _vel is None else "%.2f" % _vel)
-        totals = ("正累计 %.2f %s / 反累计 %.2f %s"
-                  % (fm.forward_total, fm.total_unit_text(),
-                     fm.reverse_total, fm.total_unit_text()))
-        # [报警并进同一行 2026-11-12] 报警码直接说中文（说明书口径：
-        # 空管/上限/下限/系统），不显示 "0x0004"；用红色 span 保持醒目，
-        # 无报警时**不占额外内容**（一行只有累计）。
+        # [产水量/清洗量 2026-12-01 用户口径] 两个并排数值块（字号 30，
+        # 填满卡下方空白）；缺键（老服务端/该侧无数据）⇒ "--"，不拿 0
+        # 冒充。单位随流量计单位码（totalUnit）。
+        # [累计小数位 = 客户端本地设置 2026-12-02] 位数取**本机设置**
+        # （0~3，缺省 3），每次刷新现读 ⇒ 设置改了下一拍就生效；服务端
+        # 不参与（库里存原始浮点，不读服务端 cumDecimals）。
+        _cum_dec = settings.cum_decimals()
+        self.fm_prod.set_value(
+            "%.*f" % (_cum_dec, float(fm.produce_total))
+            if fm.produce_total is not None else "--")
+        self.fm_prod.set_suffix(fm.total_unit_text())
+        self.fm_clean.set_value(
+            "%.*f" % (_cum_dec, float(fm.clean_total))
+            if fm.clean_total is not None else "--")
+        self.fm_clean.set_suffix(fm.total_unit_text())
+        # [报警单独一行 2026-12-01] 文字/数字放大后一行放不下，报警回到
+        # fm_sub 小字行（无报警置空——行高恒占位，不影响布局）。
         if fm.alarms:
-            text = ("%s　·　<span style='color:%s'>报警: %s</span>"
-                    % (totals, theme.CLR_FAULT,
-                       model_mod.flow_alarm_text(fm.alarms)))
-            color = "#5A6572"
+            self._set_note(self.fm_sub,
+                           "<span style='color:%s'>报警: %s</span>"
+                           % (theme.CLR_FAULT,
+                              model_mod.flow_alarm_text(fm.alarms)),
+                           theme.CLR_FAULT)
         else:
-            text = totals
-            color = "#5A6572"
-        self._set_note(self.fm_sub, text, color)
+            self._set_note(self.fm_sub, "", "#5A6572")
 
     def _refresh_valves(self, m):
         """电磁阀卡：六路「● 状态」色点（色义对齐 pages_valve 卡片，
@@ -2833,7 +2883,7 @@ class HistoryPage(Page):
     重连/重启即清空（与 C 端口径一致）。
 
     [采集项（2026-11-05）] 时间 / 运行模式 / 搅拌机状态+频率+电流+转速 /
-    浊度×2 / 瞬时流量+正累计 / 压差(MPa) / 电箱温湿度 / DI+DO 位图。
+    浊度×2 / 瞬时流量+正累计+产水量/清洗量 / 压差(MPa) / 电箱温湿度 / DI+DO 位图。
     全部来自既有推送主题，服务端无需新增接口；**各列独立判新鲜**——
     某台设备离线只让自己那列显示 "--"，不影响其余列继续记录。
 
@@ -2865,7 +2915,11 @@ class HistoryPage(Page):
     COLUMNS = ["时间", "模式", "搅拌状态", "输出频率(Hz)", "输出电流(A)",
                "搅拌转速(rpm)", "电机温度(℃)",
                "进水浊度(NTU)", "出水浊度(NTU)", "水温(℃)",
-               "瞬时流量", "正累计", "压差(MPa)",
+               "瞬时流量", "正累计",
+               # [产水量/清洗量 2026-12-01] 紧跟「正累计」：服务端按实例
+               # 统计归属累加的长期总量（m³）；线上列序另在
+               # proto.HISTORY_COLUMNS 末尾追加。
+               "产水量(m³)", "清洗量(m³)", "压差(MPa)",
                # [压力1/压力2 2026-11-23 用户口径「压力1和压力2也要进历史
                #  数据被采集」] 显示列插在「压差(MPa)」之后（与压差卡三栏
                # 同序）；线上列序另在 proto.HISTORY_COLUMNS 末尾追加。
@@ -3012,14 +3066,17 @@ class HistoryPage(Page):
         # 长得多，分配 110px ⇒ 数据被裁半截贴着列线（视觉=叠列）。
         # **凡「数据比表头长」的列都要进这张表**（web 端 COL_MIN_TEXTS 同步）。
         # 下限总和超出视口时宁出横向滚动条，也不把文字截断（分配器口径）。
-        # [19 列（2026-11-23 加「电机温度(℃)」+「压力1/出水压力(MPa)」：
-        #  电机温度插在显示列第 6 位、压力1/2 插在压差之后）]
+        # [21 列（2026-12-01 加「产水量(m³)/清洗量(m³)」，插在正累计之后：
+        #  2026-11-23 是 19 列：电机温度插在显示列第 6 位、压力1/2 插在
+        #  压差之后）]
         # 权重与 auto_min_texts 都是**按下标**写的 ⇒ 插列后必须整体同步：
         # 否则「3.66 m³/h」的下限跑到水温列、DI 的下限跑到电箱湿度列，
         # 且电机温度列只拿到权重宽（表头 6 个汉字被截成「电机温度(」）。
-        # [压力1/2 之后 电箱温度/湿度/DI/DO 从 13/14/15/16 变 15/16/17/18]
+        # [压力1/2 之后 电箱温度/湿度/DI/DO 从 13/14/15/16 变 15/16/17/18；
+        #  产水量/清洗量 2026-12-01 插在正累计(11)之后 ⇒ 电箱温度起再 +2，
+        #  DI/DO = 19/20。]
         self._table.set_column_weights(
-            (3, 2, 2, 2, 2, 2, 2, 2, 2, 3, 2, 2, 2, 2, 2, 2, 3, 3, 3),
+            (3, 2, 2, 2, 2, 2, 2, 2, 2, 3, 2, 2, 2, 2, 2, 2, 2, 2, 3, 3, 3),
             auto_min_texts={0: "2026-11-10 00:00:00",
                             # [模式列 2026-11-20 用户实报「模式列显示不全」]
                             # 内容最长是「自动·运行中」（6 字符），表头只有
@@ -3033,10 +3090,13 @@ class HistoryPage(Page):
                             # [正累计 2026-11-24 用户「数据显示不全」] 累计量
                             # 会到 6 位整数（"999999.99 m³"），旧样本 "2.30 m³"
                             # 太短 ⇒ 无数据/短值页仍按这个长样本给硬下限。
+                            # [产水量/清洗量 2026-12-01] 同款长累计值；两列
+                            # 只显示数值（单位在表头），按 6 位整数给下限。
                             10: "3.66 m³/h", 11: "999999.99 m³",
-                            17: "0x00005AAA", 18: "0x00000100"})
+                            12: "999999.99", 13: "999999.99",
+                            19: "0x00005AAA", 20: "0x00000100"})
         # [列宽跟着内容走 + 允许横向滚动 —— 照网页端口径 2026-11-17]
-        # 16 列的下限总和远大于视口 ⇒ 塞进 1680px 只能把字缩到 ~12px
+        # 21 列的下限总和远大于视口 ⇒ 塞进 1680px 只能把字缩到 ~12px
         # （用户实报「数据界面的表格文字太小了」）。网页端的做法是：
         # **列宽按内容**（内容长 ⇒ 列宽跟着长）+ 装不下就**横向滚动**，
         # 字不被省略号截断 ⇒ 表格读数清楚，右半截的列横向滚过去看。
@@ -3066,6 +3126,7 @@ class HistoryPage(Page):
             chart_columns=[self.COLUMNS[c] for c in self.CHART_COLUMNS],
             page_sizes=self.PAGE_SIZES,
             paging=True, chart_view=True, freeze=True, export=True,
+            decimals=True,
             state_key="history", fold_btn_host=self._head_row)
         # ---- 别名（保持既有属性名）----
         self._f_start = self._tb.start_edit
@@ -3084,6 +3145,8 @@ class HistoryPage(Page):
         self._btn_chart_view = self._tb.btn_chart_view
         self._freeze = self._tb.freeze_box
         self._btn_export = self._tb.btn_export
+        self._table_decimals = self._tb.decimals_spin
+        self._tb.decimalsChanged.connect(self._on_table_decimals)
         # [默认勾前一个折线列] 原来是下拉默认选第一项，行为对齐。
         self._chart_col._model.item(0).setCheckState(Qt.Checked)
         # [本机记住每页条数 2026-11-10] 存过就按它开局（历史页）。
@@ -3337,7 +3400,12 @@ class HistoryPage(Page):
         if self._pending_kind == "page":
             self._page_index = self._pending_index
             rows = doc.get(proto.HIST_KEY_ROWS) or []
-            self._rows = [self._server_row_texts(r, cols) for r in rows]
+            # [累计小数位] 本页统一取一次（别在每行里读 QSettings：行多时
+            # 逐行新建 QSettings 会让整页/整次导出白等几百毫秒）。
+            cum_dec = settings.cum_decimals()
+            table_dec = settings.table_decimals()
+            self._rows = [self._server_row_texts(r, cols, cum_dec, table_dec)
+                          for r in rows]
             self._rebuild()
 
         # 页码夹取：库被裁剪（ring 策略）后总页数可能变少，别停在空页上。
@@ -3406,7 +3474,7 @@ class HistoryPage(Page):
         self.ctx.set_status("已载入服务端历史：最早一条 %s（可改起始时间筛选）"
                             % text)
 
-    def _server_row_texts(self, raw, cols):
+    def _server_row_texts(self, raw, cols, cum_dec=None, table_dec=None):
         """服务端一行（按 cols 顺序的值数组）→ (显示文本列表, 是否异常)。
         [为什么在客户端做格式化] 库里存的是原始值（numeric + 模式文本 +
         单位码文本），而表格列有各自的显示口径（"25.00"、"--"、"0x000000FF"）。
@@ -3414,12 +3482,38 @@ class HistoryPage(Page):
 
         异常判定与本地采样同口径，但只能从**已入库的列**推导：
         变频器状态含"故障"、浊度≥阈值、压差列带说明文字。
+
+        :param cum_dec: 累计量显示小数位；None = 现读本机设置（批量调用方
+            ——分页/图表/导出——应**先读一次再传入**：逐行新建 QSettings
+            在行多时是可见的等待）。
+        :param table_dec: 表格数值列小数位（-1=按列默认）；None = 现读设置。
         """
         rec = dict(zip(cols, raw))
 
-        def num(key, fmt="%.2f"):
+        # [表格小数位 2026-12-02 用户「统一控制所有数值列」] -1 = 各列按
+        # 自然口径（频率/电流/浊度/流量 2、压力 3、温度 1）；0~3 = 全表
+        # 统一（累计量也按它）。服务端只发原始浮点，格式化全在客户端。
+        if table_dec is None:
+            table_dec = settings.table_decimals()
+
+        def _d(natural):
+            return natural if table_dec < 0 else table_dec
+
+        def num(key, natural=2):
             value = rec.get(key)
-            return "--" if value is None else fmt % float(value)
+            return ("--" if value is None
+                    else "%.*f" % (_d(natural), float(value)))
+
+        if cum_dec is None:
+            cum_dec = settings.cum_decimals()
+        # 统一位数优先；「按列默认」时累计量回落到本地设置 cumDecimals。
+        cum_eff = cum_dec if table_dec < 0 else table_dec
+
+        def cum(key):
+            """累计类列：统一位数 / 本地累计设置（空值 ⇒ "--"）。"""
+            value = rec.get(key)
+            return ("--" if value is None
+                    else "%.*f" % (cum_eff, float(value)))
 
         ts = rec.get("ts")
         stamp = (time.strftime("%Y-%m-%d %H:%M:%S",
@@ -3441,29 +3535,38 @@ class HistoryPage(Page):
             vfd_state,
             num("freq_hz"),
             num("current_a"),
-            num("rpm", "%.0f"),
+            # 转速是整数（变频器按频率换算），不参与小数位设置。
+            "--" if rec.get("rpm") is None
+            else "%.0f" % float(rec.get("rpm")),
             # [电机温度 2026-11-23] 模拟量温度传感器（与 VFD 卡 motorTempC
             # 同源）；未配置/读不到入库 NULL ⇒ 显示 "--"（不是 0℃）。
-            num("motor_temp", "%.1f"),
+            num("motor_temp", 1),
             num("turb1"), num("turb2"),
             # [水温 2026-11-10] 显示在第 8 位（紧跟浊度2）；线上列序里它在
             # 末尾（proto.HISTORY_COLUMNS），此处按**列名**取值，位置无关。
             # 无温度机型该列入库 NULL ⇒ 显示 "--"（不是 0℃）。
-            num("water_temp", "%.1f"),
-            "--" if flow is None else "%.2f %s" % (float(flow), flow_unit),
-            "--" if total is None else "%.2f %s" % (float(total), total_unit),
+            num("water_temp", 1),
+            "--" if flow is None else "%.*f %s" % (_d(2), float(flow),
+                                                   flow_unit),
+            # [累计量 2026-12-02] 统一位数优先；按列默认时用本地累计设置。
+            "--" if total is None else "%.*f %s" % (cum_eff, float(total),
+                                                   total_unit),
+            # [产水量/清洗量 2026-12-01] 紧跟正累计（与 COLUMNS 逐位对齐）；
+            # 线上列序在 proto.HISTORY_COLUMNS 末尾（此处按**列名**取值，
+            # 位置无关）。老服务端/无数据入库 NULL ⇒ "--"（不是 0）。
+            cum("produce_total"), cum("clean_total"),
             # [压差列显示**数值** 2026-11-19 用户口径「历史数据里应该记录
             #  具体的负压值用负数，而不是说是个负压」] 原来 note 优先 ⇒
             #  负压行显示「低于 4.0mA（负压）」、看不到 -0.008 ⇒ 现在数值
             #  优先；「当时越限」的信号仍在 press_note 上（下面的异常行判定
             #  照旧用它）⇒ 不丢信号。
-            num("press_mpa", "%.3f"),
+            num("press_mpa", 3),
             # [压力1/压力2 2026-11-23 用户口径「压力1和压力2也要进历史数据
             #  被采集」] 显示在压差之后（与压差卡三栏同序）；线上列序在
             #  proto.HISTORY_COLUMNS 末尾（此处按**列名**取值，位置无关）。
             #  未配传感器/通道无读数入库 NULL ⇒ "--"（不是 0），与压差同款。
-            num("press1_mpa", "%.3f"), num("press2_mpa", "%.3f"),
-            num("temp", "%.1f"), num("hum", "%.1f"),
+            num("press1_mpa", 3), num("press2_mpa", 3),
+            num("temp", 1), num("hum", 1),
             "--" if di is None else "0x%08X" % (int(di) & 0xFFFFFFFF),
             "--" if do is None else "0x%08X" % (int(do) & 0xFFFFFFFF),
         ]
@@ -3484,10 +3587,14 @@ class HistoryPage(Page):
         pages = self._page_count()
         self._page_label.setText("第 %d/%d 页" % (self._page_index + 1,
                                                   max(1, pages)))
-        shown = len(self._rows)
-        self._total_label.setText(
-            "共 %d 条（本页 %d）　库内共 %d 条"
-            % (self._total, shown, self._db_rows))
+        # [统计去重 2026-12-02 用户「统计文字重复」] 原文本把「本页 M」
+        # 和「库内共 N」都塞进总数标签，右侧计数标签又写「本页显示 M 行」
+        # ⇒ 一句话说三遍。现在：总数只说筛选后的条数；库内总数**仅在两者
+        # 不同**（正在筛选）时补一句；本页行数交给计数标签。
+        extra = ""
+        if self._db_rows and self._db_rows != self._total:
+            extra = "　库内共 %d 条" % self._db_rows
+        self._total_label.setText("共 %d 条%s" % (self._total, extra))
         self._btn_prev.setEnabled(self._page_index > 0)
         self._btn_next.setEnabled(self._page_index + 1 < pages)
 
@@ -3518,6 +3625,33 @@ class HistoryPage(Page):
         else:
             self._rebuild()
 
+    def _on_table_decimals(self, n):
+        """表格小数位改了：落盘 + 当前页按新位数重铺。
+
+        [为什么重取而不原地重排] 服务端模式下行文本是取数时格式化好的
+        （`_rows` 只有文本、不留原始值）⇒ 改位数必须重取当前页；本地缓存
+        模式下一拍采样/重铺即可。图表缓存也是格式化后的文本 ⇒ 一并作废，
+        图表开着就按新位数重新取数。
+        """
+        from . import settings as ui_settings
+        ui_settings.set_table_decimals(n)
+        self.ctx.set_status(
+            "表格小数位：%s（已保存）"
+            % ("按列默认" if n < 0 else "%d 位" % n))
+        self._chart_rows = []
+        self._chart_sig = None
+        self._chart_total = 0
+        self._chart_scanned = 0
+        self._chart_stride = 1
+        if self._view_mode == 1:
+            self._chart_refresh()
+            return
+        if self._data_mode == "server":
+            self._request_page(self._page_index)
+        else:
+            self._last_sample_ms = 0
+            self.refresh()
+
     def _reload_current(self):
         """手动刷新：重取当前页，并**续用原窗口锚点**（行内容不乱跳）。"""
         if self._data_mode != "server":
@@ -3540,6 +3674,8 @@ class HistoryPage(Page):
             return
         self._last_sample_ms = now
         m = self.ctx.model
+        # [表格小数位] 一次取数铺一整行：别在每个单元格里新建 QSettings。
+        dec = settings.table_decimals()
         di_word, do_word = self._digital_words(m)
         # 两个位图都是 None = 数字量还没刷新过一帧。
         if not (m.vfd.is_fresh() or m.turbidity.is_fresh()
@@ -3550,24 +3686,29 @@ class HistoryPage(Page):
         # 发现本地采样行**少了水温列**（15 项 vs 表头 16 列）⇒ 从「水温」起
         # 整排错位（表头写水温、格子里是流量…）。本地/服务端两条路径的
         # row 都按 COLUMNS 位置铺 ⇒ 一次补齐（电机温度 + 水温 + 压力1/2），
-        # 两边各 19 项。
+        # 两边各 21 项（2026-12-01 加产水量/清洗量，插在正累计之后）。
         texts = [time.strftime("%Y-%m-%d %H:%M:%S"),
                  self._mode_text(m),
                  self._vfd_state_text(m),
-                 self._vfd_num_text(m, "output_freq_hz"),
-                 self._vfd_num_text(m, "output_current_a"),
+                 self._vfd_num_text(m, "output_freq_hz", dec),
+                 self._vfd_num_text(m, "output_current_a", dec),
                  self._rpm_text(m),
-                 self._motor_temp_text(m),
-                 self._turb_text(m, 0), self._turb_text(m, 1),
-                 self._water_temp_text(m),
-                 self._flow_text(m), self._total_text(m),
-                 self._press_text(m),
+                 self._motor_temp_text(m, dec),
+                 self._turb_text(m, 0, dec), self._turb_text(m, 1, dec),
+                 self._water_temp_text(m, dec),
+                 self._flow_text(m, dec), self._total_text(m, dec),
+                 # [产水量/清洗量 2026-12-01] 紧跟正累计（列序与 COLUMNS
+                 # 逐位对齐）；缺键 ⇒ "--"（不拿 0 冒充）。
+                 self._produce_clean_text(m, "produce_total", dec),
+                 self._produce_clean_text(m, "clean_total", dec),
+                 self._press_text(m, dec),
                  # [压力1/压力2 2026-11-23 用户口径「压力1和压力2也要进历史
                  #  数据被采集」] 显示在压差之后（列序与 COLUMNS 逐位对齐）；
                  #  按模拟量**通道名**找（名字是唯一稳定标识，通道号可配）。
-                 self._analog_press_text(m, HomePage.PRESS1_NAME),
-                 self._analog_press_text(m, HomePage.PRESS2_NAME),
-                 m.temphum.temp_text(), m.temphum.hum_text(),
+                 self._analog_press_text(m, HomePage.PRESS1_NAME, dec),
+                 self._analog_press_text(m, HomePage.PRESS2_NAME, dec),
+                 self._temphum_text(m, "temp", dec),
+                 self._temphum_text(m, "hum", dec),
                  di_word or "--", do_word or "--"]
         self._rows.append((texts, self._is_abnormal(m)))
         if len(self._rows) > self.MAX_ROWS:
@@ -3585,7 +3726,7 @@ class HistoryPage(Page):
         return "%.0f" % m.vfd.speed_rpm
 
     @staticmethod
-    def _motor_temp_text(m):
+    def _motor_temp_text(m, dec=None):
         """电机温度：模拟量温度传感器（VFD 遥测 motorTempC）。
 
         缺键 = 服务端没这一拍温度（未配/读不到）⇒ "--"，不是 0℃。
@@ -3593,10 +3734,13 @@ class HistoryPage(Page):
         if not m.vfd.is_fresh() or not m.vfd.has("motorTempC"):
             return "--"
         value = m.vfd.motor_temp_c
-        return "--" if value is None else "%.1f" % float(value)
+        if dec is None:
+            dec = settings.table_decimals()
+        d = 1 if dec < 0 else dec
+        return "--" if value is None else "%.*f" % (d, float(value))
 
     @staticmethod
-    def _water_temp_text(m):
+    def _water_temp_text(m, dec=None):
         """水温：带温度的浊度仪随帧带出（与水质页同口径）。
 
         遍历被选中的那一侧的两台，取**第一台**有温度的；都没有 ⇒ "--"
@@ -3605,10 +3749,13 @@ class HistoryPage(Page):
         st = m.turbidity.pick()
         if st is None:
             return "--"
+        if dec is None:
+            dec = settings.table_decimals()
+        d = 1 if dec < 0 else dec
         for idx in range(int(getattr(st, "count", 0) or 0)):
             temp = st.temp_of(idx)
             if temp is not None:
-                return "%.1f" % float(temp)
+                return "%.*f" % (d, float(temp))
         return "--"
 
     @staticmethod
@@ -3637,43 +3784,73 @@ class HistoryPage(Page):
         return m.vfd.run_state_text()
 
     @staticmethod
-    def _vfd_num_text(m, attr):
+    def _vfd_num_text(m, attr, dec=None):
         """变频器数值列（频率/电流）通用的取数与格式化。"""
         if not m.vfd.is_fresh():
             return "--"
-        return "%.2f" % float(getattr(m.vfd, attr, 0.0) or 0.0)
+        if dec is None:
+            dec = settings.table_decimals()
+        d = 2 if dec < 0 else dec
+        return "%.*f" % (d, float(getattr(m.vfd, attr, 0.0) or 0.0))
 
     def _is_abnormal(self, m):
         """历史表不再标异常行（2026-11-24 用户「都不标了」）。"""
         return False
 
     @staticmethod
-    def _turb_text(m, index):
+    def _turb_text(m, index, dec=None):
         """浊度 NTU；该台离线（online=False）时 ntu_of 返回 None → "--"。"""
         st = m.turbidity.pick()
         if st is None:
             return "--"
+        if dec is None:
+            dec = settings.table_decimals()
+        d = 2 if dec < 0 else dec
         ntu = st.ntu_of(index)
-        return "--" if ntu is None else "%.2f" % ntu
+        return "--" if ntu is None else "%.*f" % (d, float(ntu))
 
     @staticmethod
-    def _flow_text(m):
+    def _flow_text(m, dec=None):
         """瞬时流量：单位随流量计下发的单位码走，不写死 m³/h。"""
         fm = m.flowmeter.pick()
         if fm is None:
             return "--"
-        return "%.2f %s" % (fm.flow, fm.flow_unit_text())
+        if dec is None:
+            dec = settings.table_decimals()
+        d = 2 if dec < 0 else dec
+        return "%.*f %s" % (d, fm.flow, fm.flow_unit_text())
 
     @staticmethod
-    def _total_text(m):
+    def _total_text(m, dec=None):
         """正向累积总量（单位码与瞬时流量分属两张表，见 model.FLOW_UNIT_TEXT）。"""
         fm = m.flowmeter.pick()
         if fm is None:
             return "--"
-        return "%.2f %s" % (fm.forward_total, fm.total_unit_text())
+        # [表格小数位优先 2026-12-02] 统一位数（0~3）优先；「按列默认」时
+        # 回落到本地设置「累计显示小数位」。服务端不参与。
+        if dec is None or dec < 0:
+            dec = settings.cum_decimals()
+        return "%.*f %s" % (dec, fm.forward_total, fm.total_unit_text())
 
     @staticmethod
-    def _press_text(m):
+    def _produce_clean_text(m, attr, dec=None):
+        """产水量/清洗量（m³ 长期累计；服务端按实例 statMode 归属）。
+
+        缺键/无可用侧 ⇒ "--"（不显示 0——"没数据"与"累计为 0"必须分开）；
+        单位在表头（产水量(m³)/清洗量(m³)），格里只放数值。
+        [表格小数位优先 2026-12-02] 统一位数优先；「按列默认」时用本地
+        设置「累计显示小数位」。服务端不参与。
+        """
+        fm = m.flowmeter.pick()
+        if fm is None:
+            return "--"
+        value = getattr(fm, attr, None)
+        if dec is None or dec < 0:
+            dec = settings.cum_decimals()
+        return "--" if value is None else "%.*f" % (dec, float(value))
+
+    @staticmethod
+    def _press_text(m, dec=None):
         """压差：模拟量通道 0 的工程量（服务端按 4~20mA → 0~1MPa 换算）。
 
         [数值优先 2026-11-24 独立复核] 服务端历史 / 网页表格 / 桌面在线表格
@@ -3684,12 +3861,15 @@ class HistoryPage(Page):
             return "--"
         value = m.analog.eng_value(0)
         if value is not None:
-            return "%.3f" % value
+            if dec is None:
+                dec = settings.table_decimals()
+            d = 3 if dec < 0 else dec
+            return "%.*f" % (d, value)
         note = m.analog.eng_note.get(0, "")
         return note or "--"
 
     @staticmethod
-    def _analog_press_text(m, name):
+    def _analog_press_text(m, name, dec=None):
         """压力1/压力2：按模拟量**通道名**找通道并取工程量（MPa）。
 
         [为什么按名字找通道] 远端 collect 节可把压力1/压力2 改到任意通道
@@ -3703,11 +3883,35 @@ class HistoryPage(Page):
         """
         if not m.analog.is_fresh():
             return "--"
+        if dec is None:
+            dec = settings.table_decimals()
+        d = 3 if dec < 0 else dec
         for ch, ch_name in (m.analog.eng_name or {}).items():
             if str(ch_name) == str(name):
                 value = m.analog.eng_value(ch)
-                return "--" if value is None else "%.3f" % value
+                return "--" if value is None else "%.*f" % (d, value)
         return "--"
+
+    @staticmethod
+    def _temphum_text(m, kind, dec=None):
+        """环境温湿度：按表格小数位格式化（缺数据 ⇒ "--"，不编 0）。
+
+        model 自带的 temp_text/hum_text 固定 1 位；这里直接取原始 tenths，
+        才能跟随「小数位」设置。
+        """
+        st = m.temphum.pick()
+        if st is None or not st.is_fresh():
+            return "--"
+        if dec is None:
+            dec = settings.table_decimals()
+        d = 1 if dec < 0 else dec
+        if kind == "temp":
+            if not st.temp_valid or st.temp_tenths is None:
+                return "--"
+            return "%.*f" % (d, st.temp_tenths / 10.0)
+        if not st.hum_valid or st.hum_tenths is None:
+            return "--"
+        return "%.*f" % (d, st.hum_tenths / 10.0)
 
     @staticmethod
     def _digital_words(m):
@@ -3734,7 +3938,7 @@ class HistoryPage(Page):
     def visible_columns(self):
         """当前显示（勾中）的列下标列表，升序；**至少一列**。
 
-        数据行始终是完整 19 列（`_rows` 的文本列表按 COLUMNS 固定顺序存），
+        数据行始终是完整 21 列（`_rows` 的文本列表按 COLUMNS 固定顺序存），
         显示列只是"看不看"的问题 —— 取数、缓存、排序、图表、导出都按
         完整行来，只有铺表和导出列头按这里筛。
         """
@@ -4264,13 +4468,17 @@ class HistoryPage(Page):
         base = self._chart_scanned
         kept_first = None
         first_batch = base == 0
+        # [累计小数位] 本批统一取一次（理由同表格分页：逐行读设置太贵）。
+        cum_dec = settings.cum_decimals()
+        table_dec = settings.table_decimals()
         for i, row in enumerate(rows):
             idx = base + i
             # [首帧最新必留] 服务端批内**升序** ⇒ 第一帧的最后一个才是全库
             # 最新一行（按序号抽样可能正好跳过它，曲线右端会少一截）。
             if (self._chart_stride <= 1 or idx % self._chart_stride == 0
                     or (first_batch and i == len(rows) - 1)):
-                self._chart_rows.append(self._server_row_texts(row, cols))
+                self._chart_rows.append(
+                    self._server_row_texts(row, cols, cum_dec, table_dec))
                 if kept_first is None:
                     kept_first = idx
         self._chart_scanned = base + len(rows)
@@ -4296,7 +4504,8 @@ class HistoryPage(Page):
             oldest_idx = self._chart_scanned - len(rows)
             if (rows and self._chart_stride > 1
                     and kept_first != oldest_idx):
-                self._chart_rows.append(self._server_row_texts(rows[0], cols))
+                self._chart_rows.append(
+                    self._server_row_texts(rows[0], cols, cum_dec, table_dec))
             self._chart_fetching = False
             if hasattr(self, "_chart_points"):
                 self._chart_points.setEnabled(True)
@@ -4496,10 +4705,15 @@ class HistoryPage(Page):
         def _rows_texts(raw_rows):
             """服务端原始行 → 显示文本行（转换异常的行按原值兜底，不丢行）。"""
             server_cols = list(proto.HISTORY_COLUMNS)
+            # [累计小数位] 整批只读一次本机设置（导出不限行数，逐行读
+            # QSettings 会在几十万行时白等几十秒）。
+            cum_dec = settings.cum_decimals()
+            table_dec = settings.table_decimals()
             out = []
             for raw in raw_rows:
                 try:
-                    out.append(self._server_row_texts(raw, server_cols))
+                    out.append(self._server_row_texts(raw, server_cols,
+                                                      cum_dec, table_dec))
                 except Exception:                       # noqa: BLE001
                     # [不丢行] 转换异常的行按**原始值**兜底导出（行数必须与
                     # 命中数对上，少一行就是"导出不全"）；兜底了几行在状态
@@ -4668,7 +4882,9 @@ class HistoryPage(Page):
                 return
             cols = list(doc.get(proto.HIST_KEY_COLS)
                         or proto.HISTORY_COLUMNS)
-            rows = [self._server_row_texts(r, cols)
+            cum_dec = settings.cum_decimals()
+            table_dec = settings.table_decimals()
+            rows = [self._server_row_texts(r, cols, cum_dec, table_dec)
                     for r in (doc.get(proto.HIST_KEY_ROWS) or [])]
             self._write_export(path, rows)
 
@@ -6810,6 +7026,56 @@ class LocalSettingsPage(Page):
         # （pages_web.WebSettingsPage / 页号 16）——开关+端口+域名+远程端口
         # +扫码直达都在那一页；本页不再有网页服务区（两处各配一份必然漂移）。
         self.root.addStretch(1)
+        # [页内卡片目录 2026-11-30] 二级折叠（默认全收起）：一级=界面显示/
+        # 悬浮窗/窗口屏幕，二级=卡片滚动定位。共用组件见 settings_toc；
+        # 必须在 show 之前建（build() 要换外层布局为「toc | scroll」两栏）。
+        self._settings_toc = SettingsToc(
+            self, self.content, self.scroll,
+            SettingsToc.scan_cards(self.root), LOCAL_GROUPS,
+            min_width=TOC_MIN_PAGE_W)
+
+    def resizeEvent(self, ev):
+        Page.resizeEvent(self, ev)
+        # 页宽过阈 ⇄ 卡片目录显隐（窄页隐藏整个目录，宽页恢复）。
+        toc = getattr(self, "_settings_toc", None)
+        if toc is not None:
+            toc.sync_visibility()
+
+    def showEvent(self, ev):
+        Page.showEvent(self, ev)
+        # show 后按真实页宽收敛目录显隐；布局定型后下一拍刷新 scrollspy。
+        toc = getattr(self, "_settings_toc", None)
+        if toc is not None:
+            toc.sync_visibility()
+            QTimer.singleShot(0, toc.sync_highlight)
+        # [定宽 2026-12-02] 数字框的 QSS 字体在 polish 后才定型 ⇒ show 后复核。
+        self._fit_number_spin_widths()
+
+    def _fit_number_spin_widths(self):
+        """数字微调框定宽：按**框内 QLineEdit 的真字体** + 主题按钮区。
+
+        [2026-12-02 用户截图实锅] 150% 缩放下「累计显示小数位」只显示
+        「3 {」——后缀「位」与 + 按钮被裁。理由同远端设置量程框（见
+        `RemoteSettingsPage._fit_analog_spin_widths`）：① 主题 QSS 的
+        `QSpinBox { padding: 4px 40px }` 是 −/+ 按钮区（布局不是装饰），
+        估算不含这 80px 恒差一截；② `widget.font()` 不随 QSS font-size
+        走（字体挂在框内 QLineEdit 上）⇒ 按控件字体测必小；③ 构造期
+        polish 未生效 ⇒ 只能在 showEvent/主题切换后按真字体复核。
+        `+120` 在 1.5× 下仍可能小于 Qt 自己的 minimumSizeHint ⇒ 取两者
+        较大值并**显式钉住**（布局会把控件压到 hint 以下）。
+        """
+        from PyQt5.QtWidgets import QLineEdit
+        try:
+            for sb, txt in ((self.refresh_spin, "2000 ms"),
+                            (self.cum_decimals_spin, "3 位")):
+                le = sb.findChild(QLineEdit)
+                fm = (le or sb).fontMetrics()
+                w = max(fm.horizontalAdvance(txt) + 120,
+                        int(sb.minimumSizeHint().width()))
+                sb.setMinimumWidth(w)
+                sb.setMaximumWidth(w)
+        except (AttributeError, RuntimeError):       # 页面还没建全/已析构
+            pass
 
     # ------------------------------------------------------------------
     #              分区一：界面设置（原本地设置页 + 显示偏好）
@@ -6881,6 +7147,32 @@ class LocalSettingsPage(Page):
         self.trend_combo.setToolTip("实时趋势图的记录密度（改完立即落盘；"
                                     "下次进变频器/水质页按此节拍）")
         card2.body.addLayout(aligned_row("趋势刷新间隔", self.trend_combo))
+
+        # [累计显示小数位 2026-12-02 用户定案] 正累计/反向累计/产水量/
+        # 清洗量的**显示**位数 = 本机设置（0~3，缺省 3）。只影响本机界面，
+        # 库里/服务端始终存原始浮点 ⇒ 不进协议、不读服务端配置。
+        # [防回写 guard] 初值是程序化 setValue（本页既有口诀：信号在**全部
+        # 初值就位之后**接线）；`_cum_dec_guard` 再兜一层，防止将来任何
+        # populate 期回填被当成用户改动写盘。
+        self.cum_decimals_spin = QSpinBox()
+        self.cum_decimals_spin.setRange(ui_settings.CUM_DECIMALS_MIN,
+                                        ui_settings.CUM_DECIMALS_MAX)
+        self.cum_decimals_spin.setSingleStep(1)
+        self.cum_decimals_spin.setSuffix(" 位")
+        self._cum_dec_guard = True
+        self.cum_decimals_spin.setValue(ui_settings.cum_decimals())
+        self._cum_dec_guard = False
+        self.cum_decimals_spin.setToolTip(
+            "**卡片**上的累计量（首页产水量/清洗量、流量页正/反累计与"
+            "产水/清洗量）显示几位小数（0~3）；\n"
+            "历史表格所有数值列由「数据 → 历史数据」工具条的「小数位」"
+            "控制（含累计量）。\n"
+            "只影响本机显示，数据库/服务端仍存原始数值（改完下一拍即生效）")
+        # [改名 2026-12-02 用户「保留但改名」] 历史表格已由工具条「小数位」
+        # 统一控制（含累计量），本控件只剩卡片口径 ⇒ 标签写明「卡片」，避免
+        # 两个入口看起来重复。
+        card2.body.addLayout(aligned_row("卡片累计显示小数位",
+                                         self.cum_decimals_spin))
         self.root.addWidget(card2)
 
         card3 = Card("每页条数")
@@ -6913,6 +7205,7 @@ class LocalSettingsPage(Page):
         self.trend_combo.currentIndexChanged.connect(self._on_trend)
         self.hist_page_combo.currentIndexChanged.connect(self._on_hist_page)
         self.log_page_combo.currentIndexChanged.connect(self._on_log_page)
+        self.cum_decimals_spin.valueChanged.connect(self._on_cum_decimals)
 
     @staticmethod
     def _trend_choices():
@@ -6956,6 +7249,8 @@ class LocalSettingsPage(Page):
         if app is None:
             return
         theme.apply_theme(app, tid, persist=True)
+        # 换主题会重刷 QSS 字号 ⇒ 数字框按新字体重测定宽。
+        QTimer.singleShot(0, self._fit_number_spin_widths)
         self.ctx.set_status("界面主题已切换（%s）"
                             % self.theme_combo.currentText())
 
@@ -6990,6 +7285,18 @@ class LocalSettingsPage(Page):
         n = self.log_page_combo.currentData() or proto.LOG_PAGE_DEFAULT
         self._settings.set_value(self._settings.K_LOG_PAGE_SIZE, int(n))
         self.ctx.set_status("运行日志每页 %d 条（已保存，下次进该页生效）" % n)
+
+    def _on_cum_decimals(self, n):
+        """累计显示小数位改动：立即落盘（下一拍刷新即按新位数显示）。
+
+        [防回写 guard] populate/程序化回填期间 `_cum_dec_guard` 为真 ⇒
+        不写盘（同本页「信号在全部初值就位之后接线」的口诀）。
+        """
+        if getattr(self, "_cum_dec_guard", False):
+            return
+        self._settings.set_cum_decimals(int(n))
+        self.ctx.set_status("卡片累计显示小数位 %d 位（已保存，下一拍生效）"
+                            % int(n))
 
     # ------------------------------------------------------------------
     #              分区二：悬浮窗（界面元素显隐）
@@ -7844,46 +8151,68 @@ def _inst_trigger_summary(raw):
         return ("<" if str(d.get(key) or "") == proto.AUTO_PRESS_COMPARE_LT
                 else ">")
 
+    def _hold(key):
+        # [持续 2026-12-01] 条件连续满足的时长：实例 dict 是**协议毫秒** ⇒
+        # ÷1000 回界面秒；0 = 立即（摘要里不提，免得每条都拖着
+        # 「持续0秒」噪音）。
+        hold_s = _inst_int(d, key, 0, 0, proto.AUTO_CYCLE_HOLD_MS_MAX) // 1000
+        return (" 持续%d秒" % hold_s) if hold_s > 0 else ""
+
     parts = []
     if _inst_bool(d, proto.CFG_AUTO_STAGE_PRESS_ENABLED, False):
-        parts.append("压差%s%.3f MPa" % (
+        parts.append("压差%s%.3f MPa%s" % (
             _sign(proto.CFG_AUTO_STAGE_PRESS_COMPARE),
             _inst_float(d, proto.CFG_AUTO_STAGE_PRESS_THRESHOLD,
                         proto.AUTO_CYCLE_PRESS_THRESHOLD_DEF, 0.0,
-                        proto.AUTO_CYCLE_PRESS_THRESHOLD_MAX)))
+                        proto.AUTO_CYCLE_PRESS_THRESHOLD_MAX),
+            _hold(proto.CFG_AUTO_INST_PRESS_HOLD_MS)))
     # 进水压力/出水压力：协议 MPa、界面 kPa（与设置卡同口径）。
-    for label, en_key, th_key, cmp_key in (
+    for label, en_key, th_key, cmp_key, hold_key in (
             (proto.PRESS1_LABEL, proto.CFG_AUTO_INST_PRESS1_ENABLED,
              proto.CFG_AUTO_INST_PRESS1_THRESHOLD,
-             proto.CFG_AUTO_INST_PRESS1_COMPARE),
+             proto.CFG_AUTO_INST_PRESS1_COMPARE,
+             proto.CFG_AUTO_INST_PRESS1_HOLD_MS),
             (proto.PRESS2_LABEL, proto.CFG_AUTO_INST_PRESS2_ENABLED,
              proto.CFG_AUTO_INST_PRESS2_THRESHOLD,
-             proto.CFG_AUTO_INST_PRESS2_COMPARE)):
+             proto.CFG_AUTO_INST_PRESS2_COMPARE,
+             proto.CFG_AUTO_INST_PRESS2_HOLD_MS)):
         if _inst_bool(d, en_key, False):
             mpa = _inst_float(d, th_key, proto.AUTO_CYCLE_INST_THRESHOLD_DEF,
                               0.0, proto.AUTO_CYCLE_PRESS_THRESHOLD_MAX)
-            parts.append("%s%s%d kPa" % (label, _sign(cmp_key),
-                                         int(round(mpa * 1000.0))))
-    for label, en_key, th_key, cmp_key, def_th in (
+            parts.append("%s%s%d kPa%s" % (label, _sign(cmp_key),
+                                           int(round(mpa * 1000.0)),
+                                           _hold(hold_key)))
+    for label, en_key, th_key, cmp_key, def_th, hold_key in (
             (proto.TURB1_LABEL, proto.CFG_AUTO_INST_TURB1_ENABLED,
              proto.CFG_AUTO_INST_TURB1_THRESHOLD,
              proto.CFG_AUTO_INST_TURB1_COMPARE,
-             proto.AUTO_CYCLE_TURB1_THRESHOLD_DEF),
+             proto.AUTO_CYCLE_TURB1_THRESHOLD_DEF,
+             proto.CFG_AUTO_INST_TURB1_HOLD_MS),
             (proto.TURB2_LABEL, proto.CFG_AUTO_INST_TURB2_ENABLED,
              proto.CFG_AUTO_INST_TURB2_THRESHOLD,
              proto.CFG_AUTO_INST_TURB2_COMPARE,
-             proto.AUTO_CYCLE_TURB2_THRESHOLD_DEF)):
+             proto.AUTO_CYCLE_TURB2_THRESHOLD_DEF,
+             proto.CFG_AUTO_INST_TURB2_HOLD_MS)):
         if _inst_bool(d, en_key, False):
-            parts.append("%s%s%.2f NTU" % (
+            parts.append("%s%s%.2f NTU%s" % (
                 label, _sign(cmp_key),
                 _inst_float(d, th_key, def_th, 0.0,
-                            proto.AUTO_CYCLE_TURB_THRESHOLD_MAX)))
+                            proto.AUTO_CYCLE_TURB_THRESHOLD_MAX),
+                _hold(hold_key)))
     if _inst_bool(d, proto.CFG_AUTO_STAGE_TIMER_ENABLED, False):
         parts.append("定时%d 分钟" % _inst_int(
             d, proto.CFG_AUTO_STAGE_TIMER_MINUTES,
             proto.AUTO_CYCLE_STAGE_MINUTES_FALLBACK,
             proto.AUTO_CYCLE_MINUTES_MIN, proto.AUTO_CYCLE_MINUTES_MAX))
-    return "、".join(parts) if parts else "未设切换条件"
+    # [统计归属 2026-12-01] append 在末尾：none 不追加（不占摘要噪音），
+    # 显式键优先；缺键/非法值按实例模式推导（与服务端口径一致）。
+    _stat = str(d.get(proto.CFG_AUTO_INST_STAT_MODE) or "")
+    if _stat not in proto.AUTO_STAT_MODE_KEYS:
+        _stat = proto.auto_inst_stat_mode(d.get(proto.AUTO_INST_MODE))
+    _stat_text = ({"produce": "产水量", "clean": "清洗量"}).get(_stat, "")
+    # 「未设切换条件」仍要保留（服务端会拒这种实例），统计归属单独接在后面。
+    trig = "、".join(parts) if parts else "未设切换条件"
+    return trig + ("、统计：%s" % _stat_text if _stat_text else "")
 
 
 def _inst_base_name(mode_id):
@@ -8469,9 +8798,9 @@ class CycleInstanceDialog(_CycleDialogBase):
         # ---- 触发条件（压差 / 压力1 / 压力2 / 定时；至少启用其一）----
         v.addWidget(section_title("切换条件（六选至少其一，先到先切）"))
 
-        def _press_group(title, en_key, th_key, cmp_key, is_press12,
-                         is_turb=False):
-            """一组触发条件：启用勾选 + 阈值 + 方向（组内联动启停）。"""
+        def _press_group(title, en_key, th_key, cmp_key, hold_key,
+                         is_press12, is_turb=False):
+            """一组触发条件：启用勾选 + 阈值 + 方向 + 持续秒（组内联动）。"""
             en = QCheckBox("启用%s" % title)
             en.setChecked(_inst_bool(d, en_key, False))
             en.setToolTip("勾上＝本实例用<b>%s</b>作为切换条件" % title)
@@ -8520,43 +8849,63 @@ class CycleInstanceDialog(_CycleDialogBase):
             val = str(d.get(cmp_key, proto.AUTO_CYCLE_PRESS_COMPARE_DEF))
             idx = cmp_box.findData(val)
             cmp_box.setCurrentIndex(idx if idx >= 0 else 0)
+            # [持续（秒）2026-12-01] 界面秒、协议毫秒（提交 ×1000）：
+            # 条件连续满足这么久才切（滤除瞬时误差值）；0 = 立即。
+            hold = QSpinBox()
+            hold.setRange(0, proto.AUTO_CYCLE_HOLD_S_MAX)
+            hold.setSingleStep(5)
+            hold.setSuffix(" 秒")
+            # 实例 dict 是**协议毫秒** ⇒ 先按 ms 上限夹取再 ÷1000 回显成
+            # 界面秒（8000ms → 8 秒；直接按 0~600 夹会把 8000 夹成 600）。
+            hold.setValue(_inst_int(d, hold_key, 0, 0,
+                                    proto.AUTO_CYCLE_HOLD_MS_MAX) // 1000)
+            hold.setToolTip("条件<b>连续满足</b>这么久才切换（滤除瞬时误差"
+                            "值）；0 = 立即")
             en.toggled.connect(th.setEnabled)
             en.toggled.connect(cmp_box.setEnabled)
+            en.toggled.connect(hold.setEnabled)
             th.setEnabled(en.isChecked())
             cmp_box.setEnabled(en.isChecked())
+            hold.setEnabled(en.isChecked())
             hint = None
             if is_press12:
                 hint = QLabel("同通道若启用了压力过高保护，超限会先停机并"
                               "锁存")
                 hint.setStyleSheet(theme.caption_label_qss())
-            row = wrap_row([en, label_group("阈值", th), cmp_box])
+            row = wrap_row([en, label_group("阈值", th), cmp_box,
+                            label_group("持续", hold)])
             return {"enable": en, "threshold": th, "compare": cmp_box,
-                    "row": row, "hint": hint}
+                    "hold": hold, "row": row, "hint": hint}
 
         self.press = _press_group("压差切换",
                                   proto.CFG_AUTO_STAGE_PRESS_ENABLED,
                                   proto.CFG_AUTO_STAGE_PRESS_THRESHOLD,
-                                  proto.CFG_AUTO_STAGE_PRESS_COMPARE, False)
+                                  proto.CFG_AUTO_STAGE_PRESS_COMPARE,
+                                  proto.CFG_AUTO_INST_PRESS_HOLD_MS, False)
         self.press1 = _press_group(
             "%s切换" % proto.PRESS1_LABEL,
             proto.CFG_AUTO_INST_PRESS1_ENABLED,
             proto.CFG_AUTO_INST_PRESS1_THRESHOLD,
-            proto.CFG_AUTO_INST_PRESS1_COMPARE, True)
+            proto.CFG_AUTO_INST_PRESS1_COMPARE,
+            proto.CFG_AUTO_INST_PRESS1_HOLD_MS, True)
         self.press2 = _press_group(
             "%s切换" % proto.PRESS2_LABEL,
             proto.CFG_AUTO_INST_PRESS2_ENABLED,
             proto.CFG_AUTO_INST_PRESS2_THRESHOLD,
-            proto.CFG_AUTO_INST_PRESS2_COMPARE, True)
+            proto.CFG_AUTO_INST_PRESS2_COMPARE,
+            proto.CFG_AUTO_INST_PRESS2_HOLD_MS, True)
         self.turb1 = _press_group(
             "%s切换" % proto.TURB1_LABEL,
             proto.CFG_AUTO_INST_TURB1_ENABLED,
             proto.CFG_AUTO_INST_TURB1_THRESHOLD,
-            proto.CFG_AUTO_INST_TURB1_COMPARE, False, is_turb=True)
+            proto.CFG_AUTO_INST_TURB1_COMPARE,
+            proto.CFG_AUTO_INST_TURB1_HOLD_MS, False, is_turb=True)
         self.turb2 = _press_group(
             "%s切换" % proto.TURB2_LABEL,
             proto.CFG_AUTO_INST_TURB2_ENABLED,
             proto.CFG_AUTO_INST_TURB2_THRESHOLD,
-            proto.CFG_AUTO_INST_TURB2_COMPARE, False, is_turb=True)
+            proto.CFG_AUTO_INST_TURB2_COMPARE,
+            proto.CFG_AUTO_INST_TURB2_HOLD_MS, False, is_turb=True)
         for grp in (self.press, self.press1, self.press2,
                     self.turb1, self.turb2):
             v.addWidget(grp["row"])
@@ -8683,6 +9032,33 @@ class CycleInstanceDialog(_CycleDialogBase):
                                   "不勾=阀保持现状（缺省，急停只停泵与"
                                   "变频器）")
         v.addWidget(wrap_row([self.rst_stop, self.rst_estop]))
+        # [统计归属 2026-12-01 用户口径] 本实例运行期间的水量计到哪一项：
+        # 产水量 / 清洗量 / 不统计。缺省按实例模式推导（产水→产水量、
+        # 反洗/顺洗→清洗量、其它→不统计），显式值优先；空串/非法值
+        # （老服务端回显）同样按模式推导 ⇒ 下拉永远有合法选中项。
+        stat_row = QHBoxLayout()
+        stat_row.setSpacing(8)
+        lbl_stat = QLabel("统计归属")
+        lbl_stat.setMinimumWidth(110)
+        lbl_stat.setStyleSheet(
+            "QLabel { color: palette(text); background: transparent; }")
+        stat_row.addWidget(lbl_stat)
+        self.stat_mode = QComboBox()
+        for sid, stext in proto.AUTO_STAT_MODE_LABELS:
+            self.stat_mode.addItem(stext, sid)
+        _stat_val = str(d.get(proto.CFG_AUTO_INST_STAT_MODE) or "").strip()
+        if _stat_val not in proto.AUTO_STAT_MODE_KEYS:
+            _stat_val = proto.auto_inst_stat_mode(self._mode_id)
+        _stat_idx = self.stat_mode.findData(_stat_val)
+        self.stat_mode.setCurrentIndex(_stat_idx if _stat_idx >= 0 else 0)
+        self.stat_mode.setToolTip(
+            "本实例运行期间的流量计入哪一项：\n"
+            "· 计入产水量：正常运行产出的水（缺省＝产水模式）\n"
+            "· 计入清洗量：反洗/顺洗消耗的水（缺省＝反洗/顺洗模式）\n"
+            "· 不统计：不计入任何累计")
+        stat_row.addWidget(self.stat_mode)
+        stat_row.addStretch(1)
+        v.addLayout(stat_row)
         # 换相策略：切到**本实例**时，泵在阀门切换期间怎么处理（逐泵）。
         sw_row = QHBoxLayout()
         sw_row.setSpacing(8)
@@ -8751,6 +9127,9 @@ class CycleInstanceDialog(_CycleDialogBase):
              proto.CFG_AUTO_STAGE_PRESS_COMPARE:
                  str(self.press["compare"].currentData()
                      or proto.AUTO_CYCLE_PRESS_COMPARE_DEF),
+             # [持续 2026-12-01] 界面秒 → 协议毫秒（×1000），缺省 0 = 立即。
+             proto.CFG_AUTO_INST_PRESS_HOLD_MS:
+                 int(self.press["hold"].value()) * 1000,
              proto.CFG_AUTO_INST_PRESS1_ENABLED:
                  bool(self.press1["enable"].isChecked()),
              proto.CFG_AUTO_INST_PRESS1_THRESHOLD:
@@ -8758,6 +9137,8 @@ class CycleInstanceDialog(_CycleDialogBase):
              proto.CFG_AUTO_INST_PRESS1_COMPARE:
                  str(self.press1["compare"].currentData()
                      or proto.AUTO_CYCLE_PRESS_COMPARE_DEF),
+             proto.CFG_AUTO_INST_PRESS1_HOLD_MS:
+                 int(self.press1["hold"].value()) * 1000,
              proto.CFG_AUTO_INST_PRESS2_ENABLED:
                  bool(self.press2["enable"].isChecked()),
              proto.CFG_AUTO_INST_PRESS2_THRESHOLD:
@@ -8765,6 +9146,8 @@ class CycleInstanceDialog(_CycleDialogBase):
              proto.CFG_AUTO_INST_PRESS2_COMPARE:
                  str(self.press2["compare"].currentData()
                      or proto.AUTO_CYCLE_PRESS_COMPARE_DEF),
+             proto.CFG_AUTO_INST_PRESS2_HOLD_MS:
+                 int(self.press2["hold"].value()) * 1000,
              proto.CFG_AUTO_INST_TURB1_ENABLED:
                  bool(self.turb1["enable"].isChecked()),
              proto.CFG_AUTO_INST_TURB1_THRESHOLD:
@@ -8772,6 +9155,8 @@ class CycleInstanceDialog(_CycleDialogBase):
              proto.CFG_AUTO_INST_TURB1_COMPARE:
                  str(self.turb1["compare"].currentData()
                      or proto.AUTO_CYCLE_PRESS_COMPARE_DEF),
+             proto.CFG_AUTO_INST_TURB1_HOLD_MS:
+                 int(self.turb1["hold"].value()) * 1000,
              proto.CFG_AUTO_INST_TURB2_ENABLED:
                  bool(self.turb2["enable"].isChecked()),
              proto.CFG_AUTO_INST_TURB2_THRESHOLD:
@@ -8779,6 +9164,8 @@ class CycleInstanceDialog(_CycleDialogBase):
              proto.CFG_AUTO_INST_TURB2_COMPARE:
                  str(self.turb2["compare"].currentData()
                      or proto.AUTO_CYCLE_PRESS_COMPARE_DEF),
+             proto.CFG_AUTO_INST_TURB2_HOLD_MS:
+                 int(self.turb2["hold"].value()) * 1000,
              proto.CFG_AUTO_STAGE_TIMER_ENABLED:
                  bool(self.timer_enable.isChecked()),
              proto.CFG_AUTO_STAGE_TIMER_MINUTES: int(self.timer_min.value()),
@@ -8790,6 +9177,11 @@ class CycleInstanceDialog(_CycleDialogBase):
                  bool(self.rst_stop.isChecked()),
              proto.AUTO_MODE_RESET_VALVES_ON_ESTOP:
                  bool(self.rst_estop.isChecked()),
+             # [统计归属 2026-12-01] 三值之一（下拉恒有合法项；缺省已按
+             # 实例模式推导填充）。
+             proto.CFG_AUTO_INST_STAT_MODE:
+                 str(self.stat_mode.currentData()
+                     or proto.AUTO_STAT_MODE_NONE),
              proto.AUTO_MODE_STIR_SWITCH:
                  str(self.stir_sw.currentData()
                      or proto.AUTO_SWITCH_POLICY_DEF),
@@ -9252,9 +9644,10 @@ class RemoteSettingsPage(Page):
 
     TOPICS = (proto.TOPIC_DEVICE_HEALTH, proto.TOPIC_VFD_STATUS)
 
-    #: 页内导航树显示所需的最小页面宽（px）。窄于它（紧凑/手机档）TOC 会把
-    #: 卡片区压窄 ⇒ 隐藏，保留改造前的单列全宽布局。
-    TOC_MIN_PAGE_W = 900
+    #: 页内卡片目录显示所需的最小页面宽（px）。窄于它（紧凑/手机档）目录
+    #: 会把卡片区压窄 ⇒ 隐藏。单一事实源在 settings_toc.TOC_MIN_PAGE_W
+    #: （四个设置页共用同一阈值）。
+    TOC_MIN_PAGE_W = TOC_MIN_PAGE_W
 
     def __init__(self, ctx):
         Page.__init__(self, ctx)
@@ -9652,6 +10045,25 @@ class RemoteSettingsPage(Page):
         hint3.setWordWrap(True)
         hint3.setStyleSheet(theme.caption_label_qss())
         card3.add(hint3)
+        # ---- 压差来源（2026-11-30 用户定案）----
+        # [这一节是什么] 首页压差栏的取数口径：
+        #   · analog（缺省）= 直接取模拟量压差计的换算值（既有口径）；
+        #   · difference = 进水压力 − 出水压力（服务端按两路压力传感器
+        #     的换算值求差，压差计没接/没接好时用这个口径）。
+        # [读不到 ≠ 0] 差值口径下任一路压力读不到/不新鲜 ⇒ 服务端不下发
+        # dp ⇒ 首页压差栏显示 "--"，**不按 0 处理**（0 会被当成"没有压差"，
+        # 掩盖传感器故障）。
+        self._press_source = QComboBox()
+        self._press_source.addItem("直接取模拟量压差值（压差计）",
+                                   proto.PRESS_SOURCE_ANALOG)
+        self._press_source.addItem("进水压力−出水压力",
+                                   proto.PRESS_SOURCE_DIFFERENCE)
+        self._press_source.setToolTip(
+            "首页「压差」栏的取数口径：\n"
+            "· 直接取模拟量压差值：取压差计（4~20mA 换算）的值；\n"
+            "· 进水压力−出水压力：由服务端按两路压力传感器的值求差。\n"
+            "差值口径下任一路压力读不到时压差显示 --（不按 0 处理）。")
+        card3.add(wrap_row([label_group("压差来源", self._press_source)]))
         # ---- 模拟量通道与量程（2026-11-20 远端可配；二改：量程=下限~上限）----
         # [这一节是什么] 模拟量模块上挂了**四台传感器**：压差计（缺省 CH0，
         # 铭牌 0~1 MPa）、电机温度传感器（缺省 CH1，0~100 ℃）与两台压力
@@ -9967,9 +10379,22 @@ class RemoteSettingsPage(Page):
         # [行内折行 2026-11-24] 与自动循环条件行同理：整行 3~4 个控件在
         # 640px 窄窗下**排不下**（QHBox 最小宽=求和 ⇒ 整页被撑出横向滚动
         # 条）⇒ 用 wrap_row（宽窗一行、窄窗整组折行）。
+        self._protect_fm_debounce = QSpinBox()
+        self._protect_fm_debounce.setRange(
+            proto.PROTECT_FLOWMETER_ALARM_DEBOUNCE_MS_MIN // 1000,
+            proto.PROTECT_FLOWMETER_ALARM_DEBOUNCE_MS_MAX // 1000)
+        self._protect_fm_debounce.setSingleStep(1)
+        self._protect_fm_debounce.setSuffix(" 秒")
+        self._protect_fm_debounce.setValue(
+            proto.PROTECT_FLOWMETER_ALARM_DEBOUNCE_MS_DEF // 1000)
+        self._protect_fm_debounce.setSpecialValueText("立即上报")
+        self._protect_fm_debounce.setToolTip(
+            "流量计报警位连续挂这么久才进报警页（毛刺降噪）\n"
+            "0 = 立即上报（不去抖）。报警恢复仍立即显示")
         card_prot.add(wrap_row([
             self._protect_stop,
-            label_group("空管判定时长", self._protect_timeout)]))
+            label_group("空管判定时长", self._protect_timeout),
+            label_group("流量计报警去抖", self._protect_fm_debounce)]))
         # ---- 压差过大保护（2026-11-15）----
         # 压差（模拟量通道 0）连续超上限 2 秒 ⇒ 触发：滤芯堵塞/水路异常时
         # 泵在憋压，继续跑会伤设备 ⇒ 报警（进报警历史表）+ 按配置停机。
@@ -10543,150 +10968,20 @@ class RemoteSettingsPage(Page):
         self.root.addWidget(card5)
 
         self.root.addStretch(1)
-        self._install_toc()
-
-    # ---- 页内导航树（同 web 远端设置，2026-11-22）----
-    #
-    # [为什么要在滚动壳外面] TOC 必须**固定**：放进 self.scroll 会跟着卡片
-    # 一起滚走。这里把 Page 基类外层布局里的 self.scroll 取出来，换成
-    # 「TOC | scroll」两栏；卡片内容与滚动行为完全不变。
-    #
-    # [条目来源] 直接扫 self.root 里的 Card（标题即条目文字）⇒ 以后加卡
-    # 自动进 TOC，不用维护第二份手写清单（web 端也是同一口径）。
-    #
-    # [窄页隐藏] 页宽 < TOC_MIN_PAGE_W 时隐藏（紧凑/手机档卡片优先）；
-    # 宽窄切换由 resizeEvent 实时处理。
-
-    def _install_toc(self):
-        cards = []
-        for i in range(self.root.count()):
-            item = self.root.itemAt(i)
-            w = item.widget() if item is not None else None
-            if isinstance(w, Card) and w.title_label is not None:
-                cards.append((w.title_label.text(), w))
-        if not cards:
-            return
-        self._toc_cards = cards
-
-        inner = QWidget()
-        inner.setObjectName("HsfNavPanel")
-        inner.setAttribute(Qt.WA_StyledBackground, True)
-        inner.setStyleSheet(theme.nav_panel_qss())
-        tlay = QVBoxLayout(inner)
-        tlay.setContentsMargins(6, 4, 6, 8)
-        tlay.setSpacing(2)
-        title = QLabel("导航")
-        title.setObjectName("HsfNavTitle")
-        tlay.addWidget(title)
-
-        self._toc_buttons = []
-        need = 0
-        for text, card in cards:
-            # 短标签：卡标题里的括号说明（数据存储（SQLite…）/登录策略（账号））
-            # 只进 tooltip；TOC 里用主名，避免把侧栏撑到 300px+。
-            short = text.split("（")[0].strip() or text
-            btn = QPushButton(short)
-            btn.setObjectName("HsfNavItem")
-            btn.setCheckable(True)
-            btn.setCursor(Qt.PointingHandCursor)
-            btn.setToolTip(text)
-            btn.clicked.connect(
-                lambda _checked=False, c=card: self._toc_jump(c))
-            tlay.addWidget(btn)
-            self._toc_buttons.append((card, btn))
-            fm = QFontMetrics(btn.font())
-            need = max(need, fm.horizontalAdvance(short))
-        tlay.addStretch(1)
-
-        # 宽度按**短标签**实测（同 NavPanel 的字体实测口径；QSS padding
-        # 左右各 12 + 面板内容边距左右各 6 + 余量 8），不写死像素。
-        inner.setMinimumWidth(need + 12 * 2 + 6 * 2 + 8)
-
-        toc_scroll = QScrollArea()
-        toc_scroll.setObjectName("HsfTocScroll")
-        toc_scroll.setWidgetResizable(True)
-        toc_scroll.setFrameShape(QFrame.NoFrame)
-        toc_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
-        toc_scroll.setStyleSheet(
-            "QScrollArea#HsfTocScroll { background: transparent; border: none; }")
-        toc_scroll.setWidget(inner)
-        toc_scroll.setFixedWidth(inner.minimumWidth() + 2)
-        self._toc_scroll = toc_scroll
-
-        outer = self.layout()
-        outer.removeWidget(self.scroll)
-        row = QWidget()
-        row.setObjectName("HsfSettingsTocRow")
-        hl = QHBoxLayout(row)
-        hl.setContentsMargins(0, 0, 0, 0)
-        hl.setSpacing(10)
-        hl.addWidget(toc_scroll)
-        hl.addWidget(self.scroll, 1)
-        outer.addWidget(row)
-
-        # 滚动高亮：取「顶端已越过视口参考线且最靠下」的那张卡；滚到底
-        # 直接高亮最后一条（末卡顶端可能永远到不了参考线）。
-        self.scroll.verticalScrollBar().valueChanged.connect(self._toc_sync)
-        #: [点击保护窗] 点条目后 700ms 内忽略滚动重算：目标卡若因页面不够
-        #: 长被夹到最大滚动位（如点「数据存储」而它已在末尾附近），滚动
-        #: 重算会按「滚到底高亮最后一条」把它改成「登录策略」——点了 A
-        #: 却亮 B。窗口过后用户真正滚动时再交还给 scrollspy。
-        self._toc_guard_until = 0.0
-        # [首次同步必须等布局] 这里页面还没 show/排过版，所有卡的 y 都是 0
-        # ⇒ 立刻 sync 会把最后一条判成 active（实拍：进页高亮「登录策略」、
-        # 页面明明在最上面）。投递到事件循环下一拍，等布局给了真实坐标。
-        QTimer.singleShot(0, self._toc_sync)
-        self._sync_toc_visibility()
-
-    def _sync_toc_visibility(self):
-        if not hasattr(self, "_toc_scroll"):
-            return
-        want = self.width() >= self.TOC_MIN_PAGE_W
-        if self._toc_scroll.isVisible() != want:
-            self._toc_scroll.setVisible(want)
-
-    def _toc_set_active(self, active):
-        for _card, btn in self._toc_buttons:
-            btn.setChecked(btn is active)
-
-    def _toc_jump(self, card):
-        """点 TOC 条目 ⇒ 滚到对应卡片（留 6px 顶部余量）。"""
-        y = card.mapTo(self.content, QPoint(0, 0)).y()
-        self._toc_guard_until = time.monotonic() + 0.7
-        self.scroll.verticalScrollBar().setValue(max(0, y - 6))
-        for c, btn in self._toc_buttons:
-            if c is card:
-                self._toc_set_active(btn)
-                break
-
-    def _toc_sync(self, *_args):
-        """按当前滚动位高亮 TOC 条目（滚动/点击共用）。"""
-        if not getattr(self, "_toc_buttons", None):
-            return
-        if time.monotonic() < getattr(self, "_toc_guard_until", 0.0):
-            return
-        bar = self.scroll.verticalScrollBar()
-        top = bar.value()
-        active = self._toc_buttons[0][1]
-        for card, btn in self._toc_buttons:
-            y = card.mapTo(self.content, QPoint(0, 0)).y()
-            if y <= top + 8:
-                active = btn
-        if bar.value() >= bar.maximum() - 2 and bar.maximum() > 2:
-            active = self._toc_buttons[-1][1]
-        for _card, btn in self._toc_buttons:
-            btn.setChecked(btn is active)
-
-    def resizeEvent(self, ev):
-        Page.resizeEvent(self, ev)
-        self._sync_toc_visibility()
-
-    def showEvent(self, ev):
-        Page.showEvent(self, ev)
-        self._sync_toc_visibility()
-        # 页面显示后布局才定型（预建页创建时是隐藏的）⇒ 下一拍按真实
-        # 卡坐标刷新高亮，避免停在最后一条。
-        QTimer.singleShot(0, self._toc_sync)
+        # ---- 页内卡片目录（二级折叠，settings_toc 共用组件）----
+        #
+        # [为什么要在滚动壳外面] 目录必须**固定**：放进 self.scroll 会跟着
+        # 卡片一起滚走。SettingsToc.build() 把 Page 基类外层布局里的
+        # self.scroll 换成「toc | scroll」两栏；卡片内容与滚动行为不变。
+        # [二级折叠 2026-11-30] 一级=功能分组（默认全收起），二级=卡片
+        # （点则滚动定位）。分组表在 settings_toc.REMOTE_GROUPS；cards 仍
+        # 从 self.root 扫 Card（短标题去括号）⇒ 以后加卡自动进目录。
+        # [窄页隐藏] 页宽 < TOC_MIN_PAGE_W 时整个目录隐藏（紧凑/手机档
+        # 卡片优先）；宽窄切换由 resizeEvent/showEvent 实时处理。
+        self._settings_toc = SettingsToc(
+            self, self.content, self.scroll,
+            SettingsToc.scan_cards(self.root), REMOTE_GROUPS,
+            min_width=self.TOC_MIN_PAGE_W)
 
     def on_enter(self):
         # 切到本页拉一次配置快照（回显服务端当前值；连接建立后才有意义）。
@@ -11925,10 +12220,24 @@ class RemoteSettingsPage(Page):
         ensurePolished() **之后**才发 ⇒ 这里 font() 已是最终字体 ⇒ 测一次
         就准。populate 里的调用保留（应用配置回投也要复核，字号缩放后无
         show 也可能发生）。
+
+        [页内目录 2026-11-30] show 后按真实页宽收敛目录显隐（窄页隐藏），
+        并投递下一拍刷新 scrollspy 高亮——此时布局才定型，卡的 y 才是真值。
         """
         super(RemoteSettingsPage, self).showEvent(event)
         self._fit_analog_spin_widths()
         self._fit_analog_combo_widths()
+        toc = getattr(self, "_settings_toc", None)
+        if toc is not None:
+            toc.sync_visibility()
+            QTimer.singleShot(0, toc.sync_highlight)
+
+    def resizeEvent(self, ev):
+        Page.resizeEvent(self, ev)
+        # 页宽过阈 ⇄ 目录显隐（窄页隐藏整个目录，宽页恢复）。
+        toc = getattr(self, "_settings_toc", None)
+        if toc is not None:
+            toc.sync_visibility()
 
     def _populate(self, doc):
         """把服务端配置快照铺到控件上（两节各自缺省跳过）。
@@ -11953,6 +12262,14 @@ class RemoteSettingsPage(Page):
             if proto.CFGK_FILTER_AREA_M2 in collect:
                 self._collect_filter_area.setValue(float(
                     collect.get(proto.CFGK_FILTER_AREA_M2) or 0.0))
+            # [压差来源 2026-11-30] 应答带键才铺；按 userData 找条目，
+            # 野值（不在 PRESS_SOURCE_IDS 里）找不到条目 ⇒ 保持缺省不动
+            # （不抛、不伪造）。
+            if proto.CFGK_PRESS_SOURCE in collect:
+                _ps = str(collect.get(proto.CFGK_PRESS_SOURCE) or "")
+                _ps_idx = self._press_source.findData(_ps)
+                if _ps_idx >= 0:
+                    self._press_source.setCurrentIndex(_ps_idx)
             # [模拟量通道与量程 2026-11-20] 缺键（老服务端）⇒ 保持缺省。
             # [模块路数先到先重建] 通道下拉条目随 GET 的路数刷新，再回显。
             if "analogChannels" in collect:
@@ -12129,7 +12446,11 @@ class RemoteSettingsPage(Page):
                 0 if _t is None else (int(_t) // 1000))
             self._protect_stop.setChecked(bool(
                 protect.get(proto.CFGK_PROTECT_INLET_NOFLOW_STOP,
-                            proto.PROTECT_INLET_NOFLOW_STOP_DEF)))
+                            proto.PROTECT_INLET_NOFLOW_STOP_DEF)))            # [流量计报警位去抖 2026-11-30] 缺键（老服务端）⇒ 保持缺省 5s。
+            _fmd = protect.get(proto.CFGK_PROTECT_FLOWMETER_ALARM_DEBOUNCE_MS)
+            self._protect_fm_debounce.setValue(
+                proto.PROTECT_FLOWMETER_ALARM_DEBOUNCE_MS_DEF // 1000
+                if _fmd is None else (int(_fmd) // 1000))
             # [压差过大保护 2026-11-15] 缺键（老服务端）⇒ 保持缺省不启用。
             self._protect_press_enabled.setChecked(bool(
                 protect.get(proto.CFGK_PROTECT_PRESS_HIGH_ENABLED,
@@ -12338,6 +12659,10 @@ class RemoteSettingsPage(Page):
         # [滤速 2026-11-25] 过滤面积（m²；0=未设置）。
         values[proto.CFGK_FILTER_AREA_M2] = float(
             self._collect_filter_area.value())
+        # [压差来源 2026-11-30] 首页压差栏取数口径（analog/difference）。
+        # currentData() 是 None（理论不可达）⇒ 回缺省 analog，不发货值。
+        values[proto.CFGK_PRESS_SOURCE] = \
+            self._press_source.currentData() or proto.PRESS_SOURCE_DEF
         # [模拟量通道与量程 2026-11-20] 与采集配置同一次下发（collect 节）。
         # [通道值来自下拉] 四路都是 QComboBox；CH0 是合法值（0 是假值，
         # 不能写 `currentData() or 缺省`）⇒ 走 _channel_value 只判 None。
@@ -12452,6 +12777,9 @@ class RemoteSettingsPage(Page):
                 int(self._protect_timeout.value()) * 1000,
             proto.CFGK_PROTECT_INLET_NOFLOW_STOP:
                 bool(self._protect_stop.isChecked()),
+            # [流量计报警位去抖 2026-11-30] 界面秒、协议毫秒（×1000）。
+            proto.CFGK_PROTECT_FLOWMETER_ALARM_DEBOUNCE_MS:
+                int(self._protect_fm_debounce.value()) * 1000,
             # [压差过大保护 2026-11-15]
             proto.CFGK_PROTECT_PRESS_HIGH_ENABLED:
                 bool(self._protect_press_enabled.isChecked()),
@@ -13227,6 +13555,28 @@ class NetworkPage(Page):
 
         self._build_wifi_card()
         self.root.addStretch(1)
+        # [页内卡片目录 2026-11-30] 二级折叠（默认全收起）：一级=网络连接
+        # 一组，二级=当前连接/网口设置/WiFi 设置。共用组件见 settings_toc；
+        # 必须在 show 之前建（build() 要换外层布局为「toc | scroll」两栏）。
+        self._settings_toc = SettingsToc(
+            self, self.content, self.scroll,
+            SettingsToc.scan_cards(self.root), NETWORK_GROUPS,
+            min_width=TOC_MIN_PAGE_W)
+
+    def resizeEvent(self, ev):
+        Page.resizeEvent(self, ev)
+        # 页宽过阈 ⇄ 卡片目录显隐（窄页隐藏整个目录，宽页恢复）。
+        toc = getattr(self, "_settings_toc", None)
+        if toc is not None:
+            toc.sync_visibility()
+
+    def showEvent(self, ev):
+        Page.showEvent(self, ev)
+        # show 后按真实页宽收敛目录显隐；布局定型后下一拍刷新 scrollspy。
+        toc = getattr(self, "_settings_toc", None)
+        if toc is not None:
+            toc.sync_visibility()
+            QTimer.singleShot(0, toc.sync_highlight)
 
     # ------------------------------------------------------------------
     #                        网口区（2026-11-24）

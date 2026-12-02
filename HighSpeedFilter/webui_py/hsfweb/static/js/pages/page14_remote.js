@@ -32,6 +32,18 @@
   "use strict";
   var HSF = (window.HSF = window.HSF || {});
 
+  /* ---- 目录分组（2026-11-30 二级折叠目录）----
+   * 一级 = 功能分组，二级 = 卡片；按卡片标题**精确**匹配（不依赖顺序），
+   * 匹配不到的卡由 settings_toc.js 归入「其它」组放最后。卡片清单见
+   * mountPage 里的 tocItems（10 张，两组必须同步维护）。 */
+  var REMOTE_TOC_GROUPS = [
+    ["运行控制", ["运行模式", "自动运行", "自动模式配置"]],
+    ["连接采集", ["连接信息", "采集配置"]],
+    ["数据保护", ["数据存储", "运行保护"]],
+    ["设备参数", ["相机", "变频器参数"]],
+    ["账户", ["登录策略"]],
+  ];
+
   /* ---- 与 webui proto.py 同值的界面常量（下拉文案/缺省/范围） ---- */
   var STORAGE_POLICIES = [
     ["ring", "循环覆盖（删最旧，长期无人值守）"],
@@ -66,6 +78,28 @@
     ["direct", "直接切到当前模式"],
   ];
   var SWITCH_DEF = "stopRestart";
+  /* [统计归属 2026-12-01 用户定案「流量计卡改产水量/清洗量」] 每个循环实例
+     运行期间的水量计入哪一项：produce=产水量 / clean=清洗量 / none=不统计。
+     服务端据此在流量计帧里下发 produceTotal/cleanTotal（m³），并作为历史
+     表「产水量(m³)/清洗量(m³)」两列的数据源。
+     与 server_py/client_py 的 proto.AUTO_STAT_MODES 逐值同步。 */
+  var STAT_MODES = [
+    ["produce", "计入产水量"],
+    ["clean", "计入清洗量"],
+    ["none", "不统计"],
+  ];
+  /** 统计归属缺省值：产水 ⇒ 产水量；反洗/顺洗 ⇒ 清洗量；其它（放水/未知）
+   *  ⇒ 不统计。只用于界面缺省/老服务端缺键回显（服务端是事实源）。 */
+  function statModeDef(modeId) {
+    if (modeId === "produce") return "produce";
+    if (modeId === "backwash" || modeId === "rinse") return "clean";
+    return "none";
+  }
+  /** 统计归属值是否合法（produce/clean/none）；非法/缺键 ⇒ false
+   *  （回显时回 mode 推导的缺省，提交只发三值之一）。 */
+  function isStatMode(v) {
+    return v === "produce" || v === "clean" || v === "none";
+  }
   /* [相机三键 2026-11-21 三端对齐补洞] 与 webui proto.py（与 client_py
    * proto.py 逐值同步）的 CAMERA_TRANSPORT / CAMERA_CODEC / CAMERA_HW
    * 三组常量同值。
@@ -96,7 +130,9 @@
          press1Enabled / press1Threshold / press1Compare / press2 三键 /
          timerEnabled / timerMinutes / stirRpm / stirReverse /
          stirAccelRpmS / resetValvesOnStop / resetValvesOnEstop /
-         stirSwitchPolicy / inletSwitchPolicy。
+         stirSwitchPolicy / inletSwitchPolicy /
+         pressHoldMs / press1HoldMs / press2HoldMs / turb1HoldMs /
+         turb2HoldMs。
      [旧键（cycleModes/stageCfg/六扁平键）不再是提交面] 服务端把它们降级为
      **派生兼容视图**（GET 会回、SET 写穿到对应实例）⇒ 本页只发
      {enabled, instances}；GET 缺 instances（老服务端）⇒ 用旧键派生视图
@@ -107,6 +143,13 @@
     enabledDef: true, pressDef: 0.5, pressMax: 10.0,
     compareDef: "gt",
     minMinutes: 1, maxMinutes: 1440,
+    /* [持续（秒）2026-12-01 用户「瞬时误差值不该触发切换」] 五个模拟量
+       触发（压差/进水压力/出水压力/进水浊度/出水浊度）各自可配「条件
+       连续满足达到设定时长才切相」。界面单位**秒**、协议键
+       pressHoldMs 等五键单位**毫秒**（提交 ×1000）；0=立即（缺省，
+       既有无去抖口径）。范围与 server_py proto 同值：
+       0~CYCLE.holdMaxS 秒 ⇔ proto.AUTO_CYCLE_HOLD_MS_MAX=600000ms。 */
+    holdMaxS: 600,
     /* [顶层总循环次数 2026-11-27 用户「自动循环模式，远端设置中顶层的也
        支持下循环次数，支持一直循环，或指定循环次数后停止」] 协议键
        cycle.topRepeat（配置文件 top_repeat）：0=一直循环（缺省，保持既有
@@ -246,6 +289,13 @@
       turb2Enabled: false,
       turb2Threshold: 1.0,
       turb2Compare: CYCLE.compareDef,
+      /* [持续（秒）2026-12-01] 协议毫秒（界面秒 ×1000）；0=立即
+       * （缺省=既有无去抖口径），上限 600000ms=CYCLE.holdMaxS 秒。 */
+      pressHoldMs: 0,
+      press1HoldMs: 0,
+      press2HoldMs: 0,
+      turb1HoldMs: 0,
+      turb2HoldMs: 0,
       timerEnabled: !!d.timerEnabled,
       timerMinutes: d.timerMinutes,
       stirRpm: RPM.def,
@@ -255,6 +305,9 @@
       resetValvesOnEstop: false,
       stirSwitchPolicy: SWITCH_DEF,
       inletSwitchPolicy: SWITCH_DEF,
+      /* [统计归属 2026-12-01] 缺省按 mode 推导（产水→产水量、
+       * 反洗/顺洗→清洗量、其它→不统计），用户可改。 */
+      statMode: statModeDef(modeId),
     };
     if (modeId === CYCLE_GROUP.mode) {
       /* 组是容器：触发/设备等键保持缺省（服务端对组忽略它们），
@@ -337,6 +390,8 @@
     if (pc === "lt" || pc === "gt") {
       out.pressCompare = pc;
     }
+    out.pressHoldMs = numOr(pick(inst.pressHoldMs, inst.press_hold_ms),
+                            0, 0, 600000);
     out.press1Enabled = boolOr(pick(inst.press1Enabled, inst.press1_enabled),
                                out.press1Enabled);
     out.press1Threshold = numOr(pick(inst.press1Threshold, inst.press1_threshold),
@@ -345,6 +400,8 @@
     if (p1c === "lt" || p1c === "gt") {
       out.press1Compare = p1c;
     }
+    out.press1HoldMs = numOr(pick(inst.press1HoldMs, inst.press1_hold_ms),
+                             0, 0, 600000);
     out.press2Enabled = boolOr(pick(inst.press2Enabled, inst.press2_enabled),
                                out.press2Enabled);
     out.press2Threshold = numOr(pick(inst.press2Threshold, inst.press2_threshold),
@@ -353,6 +410,8 @@
     if (p2c === "lt" || p2c === "gt") {
       out.press2Compare = p2c;
     }
+    out.press2HoldMs = numOr(pick(inst.press2HoldMs, inst.press2_hold_ms),
+                             0, 0, 600000);
     out.turb1Enabled = boolOr(pick(inst.turb1Enabled, inst.turb1_enabled),
                               out.turb1Enabled);
     out.turb1Threshold = numOr(pick(inst.turb1Threshold, inst.turb1_threshold),
@@ -361,6 +420,8 @@
     if (t1c === "lt" || t1c === "gt") {
       out.turb1Compare = t1c;
     }
+    out.turb1HoldMs = numOr(pick(inst.turb1HoldMs, inst.turb1_hold_ms),
+                            0, 0, 600000);
     out.turb2Enabled = boolOr(pick(inst.turb2Enabled, inst.turb2_enabled),
                               out.turb2Enabled);
     out.turb2Threshold = numOr(pick(inst.turb2Threshold, inst.turb2_threshold),
@@ -369,6 +430,8 @@
     if (t2c === "lt" || t2c === "gt") {
       out.turb2Compare = t2c;
     }
+    out.turb2HoldMs = numOr(pick(inst.turb2HoldMs, inst.turb2_hold_ms),
+                            0, 0, 600000);
     out.timerEnabled = boolOr(pick(inst.timerEnabled, inst.timer_enabled),
                               out.timerEnabled);
     out.timerMinutes = numOr(pick(inst.timerMinutes, inst.timer_minutes),
@@ -394,6 +457,11 @@
     if (isp === "carry" || isp === "direct") {
       out.inletSwitchPolicy = isp;
     }
+    /* [统计归属 2026-12-01] 服务端回显 statMode（camelCase；老服务端/组内
+       children 可能给 snake_case）。**非法值回 ""**（不是静默回缺省——
+       缺省由界面按 mode 推导，别把服务端的错值当成"用户就想要这个"）。 */
+    out.statMode = pick(inst.statMode, inst.stat_mode);
+    if (!isStatMode(out.statMode)) out.statMode = "";
     return out;
   }
 
@@ -526,11 +594,23 @@
     text = String(text == null ? "" : text);
     if (node.textContent !== text) node.textContent = text;
   }
+  /* [数字框点选即全选 2026-11-30] 浏览器里 input[type=number].select()
+   * 抛 InvalidStateError（number 框没有 selection）⇒ 改用 text 框 +
+   * inputmode（移动端弹数字键盘），聚焦即全选：点进去直接敲数字就覆盖
+   * 旧值，不用先 Ctrl+A 或退格。取值/钳位（clampInt/clampFloat）读的
+   * 是 .value 字符串，text 框语义不变。 */
   function numInput(min, max, step, value, wide) {
-    return HSF.el("input.input" + (wide ? ".num-wide" : ".num"), {
-      type: "number", min: String(min), max: String(max),
+    var inp = HSF.el("input.input" + (wide ? ".num-wide" : ".num"), {
+      type: "text", inputmode: "decimal",
+      min: String(min), max: String(max),
       step: String(step), value: String(value),
+      on: {
+        focus: function () {
+          try { this.select(); } catch (e) { /* 不可选就算了 */ }
+        },
+      },
     });
+    return inp;
   }
   /**
    * 定点小数框（参考 QDoubleSpinBox.setDecimals(n)：显示固定 n 位小数）。
@@ -541,6 +621,11 @@
     var inp = HSF.el("input.input" + (wide ? ".num-wide" : ".num"), {
       type: "text", inputmode: "decimal",
       value: Number(value).toFixed(digits),
+      on: {
+        focus: function () {
+          try { this.select(); } catch (e) { /* 不可选就算了 */ }
+        },
+      },
     });
     inp.addEventListener("change", function () {
       var v = parseFloat(inp.value);
@@ -864,6 +949,28 @@
       fillChannelSelect(sel, keep);
       return sel;
     }
+    /* [压差来源 2026-11-30] 压差值从哪来：analog=压差计直读（缺省）；
+     * difference=进水压力−出水压力（现场没装压差计时用两路压力算差值）。
+     * 差值口径下任一路压力读不到 ⇒ 首页压差显示 --（服务端负责判定）。
+     * 协议键 collect.pressSource（0x0116/0x0117，camelCase），
+     * 值 analog / difference，缺省 analog（与服务端一致）。 */
+    var pressSource = HSF.el("select.input");
+    pressSource.setAttribute("aria-label", "压差来源");
+    pressSource.title =
+      "压差值从哪来：\n" +
+      "直接取模拟量压差值（压差计）：按压差计通道的 4~20mA 换算；\n" +
+      "进水压力−出水压力：不接压差计时用两路压力传感器算差值，" +
+      "任一路读不到时首页压差显示 --";
+    [["analog", "直接取模拟量压差值（压差计）"],
+     ["difference", "进水压力−出水压力"]].forEach(function (p) {
+      var opt = HSF.el("option", { text: p[1] });
+      opt.value = p[0];
+      pressSource.appendChild(opt);
+    });
+    pressSource.value = "analog";
+    var pressSourceRow = HSF.el("div.form-row", null, [
+      HSF.el("span.lbl", { text: "压差来源" }), pressSource]);
+    cfgControls.push(pressSource);
     var anPressCh = newChannelSelect("压差计通道",
       "压差计接在模拟量模块的第几路（4~20mA）；换接线后在这里改", 0);
     var anPressLow = numInput(-10, 100, 0.1, 0, false);
@@ -1066,6 +1173,7 @@
               "电磁阀/进水泵跟随数字量的开关。改开关立即生效（被停的" +
               "设备健康转数据过期），改周期下一拍生效。"),
       HSF.el("div.card-title", { text: "模拟量通道与量程" }),
+      pressSourceRow,
       buildSensorBlock("压差计", anPressCh, anPressLowWrap, anPressHighWrap,
                        anPressBelow4Row),
       buildSensorBlock("温度传感器", anTempCh, anTempLowWrap, anTempHighWrap,
@@ -1166,6 +1274,14 @@
     protectTimeout.title = "进水泵开着且流量计报空管，持续这么久后动作；0 = 关闭该保护";
     var protectTimeoutWrap = HSF.el("span.spin-unit", null, [
       protectTimeout, HSF.el("span.spin-suffix", { text: " 秒" })]);
+
+    /* [流量计报警位去抖 2026-11-30 用户「第三项可以做下」] 报警位连续挂
+     * 这么久才进报警页（毛刺降噪，板端空管位会瞬时抖动）；0 = 立即上报。
+     * 恢复仍立即显示。界面秒、协议毫秒（与服务端/桌面同口径）。 */
+    var protectFmDebounce = numInput(5, 600, 1, 5, false);
+    protectFmDebounce.title = "流量计报警位连续挂这么久才进报警页（毛刺降噪）；0 = 立即上报。报警恢复仍立即显示";
+    var protectFmDebounceWrap = HSF.el("span.spin-unit", null, [
+      protectFmDebounce, HSF.el("span.spin-suffix", { text: " 秒" })]);
     /* ---- 压差过大保护（2026-11-15·对齐桌面客户端）----
      * 压差连续超上限约 2 秒 ⇒ 触发（滤芯堵塞/水路异常时泵在憋压）。
      * 上限与现场工艺强相关 ⇒ 缺省不启用，由现场自己定阈值。
@@ -1218,7 +1334,7 @@
       "勾选：触发后停变频器/进水泵并关阀；不勾：只报警、不动设备");
     var btnProtectApply = HSF.el("button.btn", { type: "button",
       text: "应用运行保护（需管理员）" });
-    cfgControls.push(protectStop.cb, protectTimeout, btnProtectApply,
+    cfgControls.push(protectStop.cb, protectTimeout, protectFmDebounce, btnProtectApply,
                      pressHighEnable.cb, pressHighLimit, pressHighStop.cb,
                      motorTempEnable.cb, motorTempLimit, motorTempStop.cb,
                      boxTempEnable.cb, boxTempLimit, boxTempStop.cb,
@@ -1231,6 +1347,7 @@
       protectStop.row,
       HSF.el("div.form-row", null, [
         HSF.el("span.lbl", { text: "空管判定时长" }), protectTimeoutWrap,
+        HSF.el("span.lbl", { text: "流量计报警去抖" }), protectFmDebounceWrap,
         HSF.el("span.caption", { text: "（0 = 关闭该保护）" })]),
       HSF.el("div.card-title", { text: "压差过大保护" }),
       caption("压差连续超过上限并持续约 2 秒即触发（滤芯堵塞/水路异常时泵会" +
@@ -1472,20 +1589,19 @@
     var cardsWrap = HSF.el("div.settings-cards", null, [colLeft, colRight]);
     tocItems.forEach(function (it) { colLeft.appendChild(it.card); });
 
-    var tocRoot = HSF.el("nav.settings-toc", { "aria-label": "设置导航" }, [
-      HSF.el("div.card-title.settings-toc-title", { text: "导航" }),
-    ]);
-    var tocButtons = [];
-    tocItems.forEach(function (it, i) {
-      var btn = HSF.el("button.settings-toc-btn", {
-        type: "button",
-        text: it.label,
-        "aria-label": "跳转到" + it.label,
-      });
-      btn.addEventListener("click", function () { tocGo(i); });
-      tocButtons.push(btn);
-      tocRoot.appendChild(btn);
+    /* [2026-11-30 二级折叠目录] 平铺目录改「一级分组按钮（展开/收起，
+     * 默认全收起）+ 二级卡片按钮（点击定位）」；工厂在 settings_toc.js
+     * （与页 13 本地设置共用一份）。tocGo/tocItems 逻辑原样保留。 */
+    var toc = HSF.buildSettingsToc({
+      cards: tocItems.map(function (it) {
+        return { label: it.label, card: it.card };
+      }),
+      groups: REMOTE_TOC_GROUPS,
+      host: host,
+      minWidth: 1100,
+      onJump: function (card, idx) { tocGo(idx); },
     });
+    var tocRoot = toc.root;
 
     var page = HSF.el("div.settings-page.settings-page--toc", null, [
       HSF.el("div.settings-head", null, [
@@ -1521,12 +1637,10 @@
     }
 
     function setTocActive(idx) {
-      tocButtons.forEach(function (b, i) {
-        var on = i === idx;
-        b.classList.toggle("active", on);
-        if (on) b.setAttribute("aria-current", "true");
-        else b.removeAttribute("aria-current");
-      });
+      /* [2026-11-30 折叠目录] 高亮委托给工厂：二级按钮从组件拿
+       * （toc.childButtons），且**只高亮可见按钮**（组收起时不点亮
+       * 看不见的条目）。 */
+      toc.applyCurrent(idx);
     }
 
     function tocGo(idx) {
@@ -1916,6 +2030,17 @@
       var pressCmp = selectEl(PRESS_COMPARE,
         "压差大于阈值才切换，还是小于阈值才切换", "压差比较方向");
       pressCmp.value = inst.pressCompare === "lt" ? "lt" : "gt";
+      /* [持续（秒）2026-12-01] 条件连续满足去抖：界面秒、协议毫秒
+         （pressHoldMs，提交 ×1000；0=立即；上限 CYCLE.holdMaxS=600s
+         与 server_py proto.AUTO_CYCLE_HOLD_MS_MAX=600000ms 同值）。
+         启用勾选不联动置灰——本页既有口径就是「恒可编辑」（勾不勾只
+         决定该条件参不参与判定，见 pressEnable/pressTh 现状）。 */
+      var pressHold = numInput(0, CYCLE.holdMaxS, 5,
+                               Math.round((inst.pressHoldMs || 0) / 1000));
+      pressHold.title = "条件连续满足这么久才切换（滤除瞬时误差值）；0 = 立即";
+      pressHold.setAttribute("aria-label", "压差持续（秒）");
+      var pressHoldWrap = HSF.el("span.spin-unit", null, [
+        pressHold, HSF.el("span.spin-suffix", { text: " 秒" })]);
       /* 压力1 / 压力2 切换：界面 kPa 整数、提交 ÷1000（与运行保护同款）；
          提示「与压力过高保护同通道共存」的口径（两端口径一致）。 */
       function pressN() {
@@ -1925,15 +2050,21 @@
         var wrap = HSF.el("span.spin-unit", null, [
           kpa, HSF.el("span.spin-suffix", { text: " kPa" })]);
         var cmp = selectEl(PRESS_COMPARE, "", "比较方向");
-        return { enable: enable, kpa: kpa, wrap: wrap, cmp: cmp };
+        var hold = numInput(0, CYCLE.holdMaxS, 5, 0);
+        var holdWrap = HSF.el("span.spin-unit", null, [
+          hold, HSF.el("span.spin-suffix", { text: " 秒" })]);
+        return { enable: enable, kpa: kpa, wrap: wrap, cmp: cmp,
+                 hold: hold, holdWrap: holdWrap };
       }
       var p1 = pressN();
       var p2 = pressN();
       var pressRows = [
         { label: PRESS1_LABEL, c: p1, enabled: inst.press1Enabled,
-          kpa: inst.press1Threshold, cmp: inst.press1Compare },
+          kpa: inst.press1Threshold, cmp: inst.press1Compare,
+          hold: inst.press1HoldMs },
         { label: PRESS2_LABEL, c: p2, enabled: inst.press2Enabled,
-          kpa: inst.press2Threshold, cmp: inst.press2Compare },
+          kpa: inst.press2Threshold, cmp: inst.press2Compare,
+          hold: inst.press2HoldMs },
       ];
       pressRows.forEach(function (pr) {
         pr.c.enable.checked = !!pr.enabled;
@@ -1947,6 +2078,12 @@
         pr.c.cmp.title = pr.label + "大于阈值才切换，还是小于阈值才切换";
         pr.c.enable.setAttribute("aria-label", pr.label + "切换");
         pr.c.kpa.setAttribute("aria-label", pr.label + "阈值（kPa）");
+        /* [持续（秒）2026-12-01] 毫秒回显 → 秒显示（提交再 ×1000）。 */
+        pr.c.hold.value = String(Math.round((parseFloat(pr.hold) || 0)
+                                            / 1000));
+        pr.c.hold.title = pr.label + "条件连续满足这么久才切换" +
+          "（滤除瞬时误差值）；0 = 立即";
+        pr.c.hold.setAttribute("aria-label", pr.label + "持续（秒）");
       });
       /* [浊度切换 2026-11-27 用户「切换条件增加出水浊度」+「进水浊度
        * 也加进去」] 单位 NTU，两位小数，原值提交（不换算）。 */
@@ -1956,15 +2093,21 @@
         var wrap = HSF.el("span.spin-unit", null, [
           ntu, HSF.el("span.spin-suffix", { text: " NTU" })]);
         var cmp = selectEl(PRESS_COMPARE, "", "比较方向");
-        return { enable: enable, ntu: ntu, wrap: wrap, cmp: cmp };
+        var hold = numInput(0, CYCLE.holdMaxS, 5, 0);
+        var holdWrap = HSF.el("span.spin-unit", null, [
+          hold, HSF.el("span.spin-suffix", { text: " 秒" })]);
+        return { enable: enable, ntu: ntu, wrap: wrap, cmp: cmp,
+                 hold: hold, holdWrap: holdWrap };
       }
       var t1 = turbN();
       var t2 = turbN();
       var turbRows = [
         { label: TURB1_LABEL, c: t1, enabled: inst.turb1Enabled,
-          ntu: inst.turb1Threshold, cmp: inst.turb1Compare },
+          ntu: inst.turb1Threshold, cmp: inst.turb1Compare,
+          hold: inst.turb1HoldMs },
         { label: TURB2_LABEL, c: t2, enabled: inst.turb2Enabled,
-          ntu: inst.turb2Threshold, cmp: inst.turb2Compare },
+          ntu: inst.turb2Threshold, cmp: inst.turb2Compare,
+          hold: inst.turb2HoldMs },
       ];
       turbRows.forEach(function (tr) {
         tr.c.enable.checked = !!tr.enabled;
@@ -1975,6 +2118,12 @@
         tr.c.cmp.title = tr.label + "大于阈值才切换，还是小于阈值才切换";
         tr.c.enable.setAttribute("aria-label", tr.label + "切换");
         tr.c.ntu.setAttribute("aria-label", tr.label + "阈值（NTU）");
+        /* [持续（秒）2026-12-01] 毫秒回显 → 秒显示（提交再 ×1000）。 */
+        tr.c.hold.value = String(Math.round((parseFloat(tr.hold) || 0)
+                                            / 1000));
+        tr.c.hold.title = tr.label + "条件连续满足这么久才切换" +
+          "（滤除瞬时误差值）；0 = 立即";
+        tr.c.hold.setAttribute("aria-label", tr.label + "持续（秒）");
       });
       var protectNote = PRESS1_LABEL + "/" + PRESS2_LABEL +
         "与「运行保护」的压力过高保护读同一通道：同通道若启用了压力过高保护，" +
@@ -2025,11 +2174,23 @@
         "切到本实例时，进水泵在阀门切换期间怎么处理", "进水泵换相策略");
       inletSwitch.value = inst.inletSwitchPolicy === "carry" ? "carry"
         : (inst.inletSwitchPolicy === "direct" ? "direct" : SWITCH_DEF);
-      push(pressEnable, pressTh, pressCmp,
-           p1.enable, p1.kpa, p1.cmp, p2.enable, p2.kpa, p2.cmp,
-           t1.enable, t1.ntu, t1.cmp, t2.enable, t2.ntu, t2.cmp,
+      /* [统计归属 2026-12-01] 本实例运行期间的水量计入产水量/清洗量，或者
+       * 不统计。服务端按它累加流量计帧的 produceTotal/cleanTotal，并落到
+       * 历史表的「产水量(m³)/清洗量(m³)」两列。
+       * 回显：服务端值合法就用它；缺键/非法（""）回 mode 推导的缺省
+       * ⇒ 下拉永远只出三值之一，提交面不会发出非法值。 */
+      var statMode = selectEl(STAT_MODES,
+        "该实例运行期间的水量计入「产水量」还是「清洗量」（不统计＝两项都不加）",
+        "统计归属");
+      statMode.value = isStatMode(inst.statMode) ? inst.statMode
+        : statModeDef(inst.mode);
+      push(pressEnable, pressTh, pressCmp, pressHold,
+           p1.enable, p1.kpa, p1.cmp, p1.hold,
+           p2.enable, p2.kpa, p2.cmp, p2.hold,
+           t1.enable, t1.ntu, t1.cmp, t1.hold,
+           t2.enable, t2.ntu, t2.cmp, t2.hold,
            timerEnable, timerMin, rpm, reverse, accel,
-           rstStop.cb, rstEstop.cb, stirSwitch, inletSwitch);
+           rstStop.cb, rstEstop.cb, stirSwitch, inletSwitch, statMode);
       var card = HSF.el("div.cycle-inst", null, [
         HSF.el("div.form-row", null, [
           HSF.el("span.lbl", { text: "启动设备" }), devCombo.root]),
@@ -2039,28 +2200,28 @@
                  [pressEnable, HSF.el("span", { text: "压差" })]),
           HSF.el("span.spin-unit", null,
                  [pressTh, HSF.el("span.spin-suffix", { text: " MPa" })]),
-          pressCmp]),
+          pressCmp, pressHoldWrap]),
         HSF.el("div.form-row", null, [
           HSF.el("span.lbl", { text: PRESS1_LABEL + "切换" }),
           HSF.el("label.check-row", null,
                  [p1.enable, HSF.el("span", { text: PRESS1_LABEL })]),
-          p1.wrap, p1.cmp]),
+          p1.wrap, p1.cmp, p1.holdWrap]),
         HSF.el("div.form-row", null, [
           HSF.el("span.lbl", { text: PRESS2_LABEL + "切换" }),
           HSF.el("label.check-row", null,
                  [p2.enable, HSF.el("span", { text: PRESS2_LABEL })]),
-          p2.wrap, p2.cmp]),
+          p2.wrap, p2.cmp, p2.holdWrap]),
         HSF.el("div.form-row", null, [caption(protectNote)]),
         HSF.el("div.form-row", null, [
           HSF.el("span.lbl", { text: TURB1_LABEL + "切换" }),
           HSF.el("label.check-row", null,
                  [t1.enable, HSF.el("span", { text: TURB1_LABEL })]),
-          t1.wrap, t1.cmp]),
+          t1.wrap, t1.cmp, t1.holdWrap]),
         HSF.el("div.form-row", null, [
           HSF.el("span.lbl", { text: TURB2_LABEL + "切换" }),
           HSF.el("label.check-row", null,
                  [t2.enable, HSF.el("span", { text: TURB2_LABEL })]),
-          t2.wrap, t2.cmp]),
+          t2.wrap, t2.cmp, t2.holdWrap]),
         HSF.el("div.form-row", null, [
           HSF.el("span.lbl", { text: "定时切换" }),
           HSF.el("label.check-row", null,
@@ -2078,6 +2239,10 @@
           HSF.el("span.lbl", { text: "换相策略" }),
           HSF.el("span.lbl", { text: "搅拌泵" }), stirSwitch,
           HSF.el("span.lbl", { text: "进水泵" }), inletSwitch]),
+        HSF.el("div.form-row", null, [
+          HSF.el("span.lbl", { text: "统计归属" }), statMode,
+          HSF.el("span.caption", { text: "该实例运行期间的水量计入流量计的" +
+            "「产水量」或「清洗量」（历史表同名两列）" })]),
       ]);
       /* [子行标记] 组内子行多一个 cycle-child-row 类 ⇒ 样式/交互与顶层行
          可辨（也便于自动化按类定位"组内子项"）。 */
@@ -2094,14 +2259,22 @@
         toggleBtn: toggleBtn, up: up, down: down, del: del,
         devCombo: devCombo, controls: controls,
         pressEnable: pressEnable, pressTh: pressTh, pressCmp: pressCmp,
+        pressHold: pressHold,
         press1Enable: p1.enable, press1Kpa: p1.kpa, press1Cmp: p1.cmp,
+        press1Hold: p1.hold,
         press2Enable: p2.enable, press2Kpa: p2.kpa, press2Cmp: p2.cmp,
+        press2Hold: p2.hold,
         turb1Enable: t1.enable, turb1Ntu: t1.ntu, turb1Cmp: t1.cmp,
+        turb1Hold: t1.hold,
         turb2Enable: t2.enable, turb2Ntu: t2.ntu, turb2Cmp: t2.cmp,
+        turb2Hold: t2.hold,
         timerEnable: timerEnable, timerMin: timerMin,
         rpm: rpm, reverse: reverse, accel: accel,
         rstStop: rstStop.cb, rstEstop: rstEstop.cb,
         stirSwitch: stirSwitch, inletSwitch: inletSwitch,
+        /* [统计归属 2026-12-01] 行对象引用（载荷/摘要都读它，别另存值——
+         * 值会与控件漂开）。 */
+        statMode: statMode,
       };
       /** 本行标题文本 = title（空 ⇒ 模式显示名）。只改文本、不重建列表
        *  （重建会抢走输入框焦点）。 */
@@ -2422,32 +2595,48 @@
     }
 
     /** 实例当前触发条件的**短摘要**（组内子行标题旁显示；全部关 ⇒ 明说
-     *  「未设置」——服务端对四触发全关的实例会整包拒）。 */
+     *  「未设置」——服务端对四触发全关的实例会整包拒）。
+     *  [持续（秒）2026-12-01] 条件配了去抖（hold>0）⇒ 追加「持续Xs」。 */
     function cycleTriggerSummary(row) {
       var parts = [];
       function cmp(el) { return el && el.value === "lt" ? "<" : ">"; }
+      function holdS(el) {
+        var n = parseInt(el && el.value, 10) || 0;
+        return n > 0 ? "持续" + n + "s" : "";
+      }
       if (row.pressEnable.checked) {
         parts.push("压差" + cmp(row.pressCmp) +
-          (parseFloat(row.pressTh.value) || 0).toFixed(2) + "MPa");
+          (parseFloat(row.pressTh.value) || 0).toFixed(2) + "MPa" +
+          holdS(row.pressHold));
       }
       if (row.press1Enable.checked) {
         parts.push(PRESS1_LABEL + cmp(row.press1Cmp) +
-          (parseInt(row.press1Kpa.value, 10) || 0) + "kPa");
+          (parseInt(row.press1Kpa.value, 10) || 0) + "kPa" +
+          holdS(row.press1Hold));
       }
       if (row.press2Enable.checked) {
         parts.push(PRESS2_LABEL + cmp(row.press2Cmp) +
-          (parseInt(row.press2Kpa.value, 10) || 0) + "kPa");
+          (parseInt(row.press2Kpa.value, 10) || 0) + "kPa" +
+          holdS(row.press2Hold));
       }
       if (row.turb1Enable.checked) {
         parts.push(TURB1_LABEL + cmp(row.turb1Cmp) +
-          (parseFloat(row.turb1Ntu.value) || 0).toFixed(2) + "NTU");
+          (parseFloat(row.turb1Ntu.value) || 0).toFixed(2) + "NTU" +
+          holdS(row.turb1Hold));
       }
       if (row.turb2Enable.checked) {
         parts.push(TURB2_LABEL + cmp(row.turb2Cmp) +
-          (parseFloat(row.turb2Ntu.value) || 0).toFixed(2) + "NTU");
+          (parseFloat(row.turb2Ntu.value) || 0).toFixed(2) + "NTU" +
+          holdS(row.turb2Hold));
       }
       if (row.timerEnable.checked) {
         parts.push("定时" + (parseInt(row.timerMin.value, 10) || 0) + "分钟");
+      }
+      /* [统计归属 2026-12-01] 末尾追加（不统计＝不追加：那是缺省口径，
+         摘要里只提示"有额外归属动作"的实例）。 */
+      if (row.statMode && row.statMode.value !== "none") {
+        parts.push("统计" + (row.statMode.value === "produce"
+          ? "产水量" : "清洗量"));
       }
       return parts.length ? "触发：" + parts.join(" · ")
         : "触发：未设置（全部切换条件都关 ⇒ 服务端拒保存）";
@@ -2647,7 +2836,8 @@
         }
         return t;
       }
-      /** 一个单模式实例的全键（26 键）。 */
+      /** 一个单模式实例的全键（32 键 = 26 + 五持续键 + statMode
+       *  2026-12-01）。 */
       function instancePayload(row, used) {
         return {
           mode: row.mode,
@@ -2659,22 +2849,33 @@
           pressThreshold: clampFloat(row.pressTh, CYCLE.pressDef, 0,
                                       CYCLE.pressMax),
           pressCompare: row.pressCmp.value || CYCLE.compareDef,
+          /* [持续（秒）2026-12-01] 界面秒 ×1000 = 协议毫秒（0=立即；
+             上限 CYCLE.holdMaxS=600s ⇔ 服务端 AUTO_CYCLE_HOLD_MS_MAX）。 */
+          pressHoldMs: clampInt(row.pressHold, 0, 0, CYCLE.holdMaxS) * 1000,
           press1Enabled: !!row.press1Enable.checked,
           press1Threshold: clampInt(row.press1Kpa, CYCLE_PRESS12.kpaDef,
                                      CYCLE_PRESS12.kpaMin,
                                      CYCLE_PRESS12.kpaMax) / 1000.0,
           press1Compare: row.press1Cmp.value || CYCLE_PRESS12.compareDef,
+          press1HoldMs: clampInt(row.press1Hold, 0, 0,
+                                 CYCLE.holdMaxS) * 1000,
           press2Enabled: !!row.press2Enable.checked,
           press2Threshold: clampInt(row.press2Kpa, CYCLE_PRESS12.kpaDef,
                                      CYCLE_PRESS12.kpaMin,
                                      CYCLE_PRESS12.kpaMax) / 1000.0,
           press2Compare: row.press2Cmp.value || CYCLE_PRESS12.compareDef,
+          press2HoldMs: clampInt(row.press2Hold, 0, 0,
+                                 CYCLE.holdMaxS) * 1000,
           turb1Enabled: !!row.turb1Enable.checked,
           turb1Threshold: clampFloat(row.turb1Ntu, 5.0, 0, 100),
           turb1Compare: row.turb1Cmp.value || CYCLE.compareDef,
+          turb1HoldMs: clampInt(row.turb1Hold, 0, 0,
+                                CYCLE.holdMaxS) * 1000,
           turb2Enabled: !!row.turb2Enable.checked,
           turb2Threshold: clampFloat(row.turb2Ntu, 1.0, 0, 100),
           turb2Compare: row.turb2Cmp.value || CYCLE.compareDef,
+          turb2HoldMs: clampInt(row.turb2Hold, 0, 0,
+                                CYCLE.holdMaxS) * 1000,
           timerEnabled: !!row.timerEnable.checked,
           timerMinutes: clampInt(row.timerMin, 10, CYCLE.minMinutes,
                                   CYCLE.maxMinutes),
@@ -2686,6 +2887,9 @@
           resetValvesOnEstop: !!row.rstEstop.checked,
           stirSwitchPolicy: row.stirSwitch.value || SWITCH_DEF,
           inletSwitchPolicy: row.inletSwitch.value || SWITCH_DEF,
+          /* [统计归属 2026-12-01] produce/clean/none（下拉只有三值；缺省
+             按 mode 推导，见 statModeDef）⇒ 提交面永远合法。 */
+          statMode: row.statMode.value,
         };
       }
       /** 一个组的载荷（容器四键；children 递归）。 */
@@ -3005,6 +3209,9 @@
         parseFloat(filterArea.value) || 0));
       /* [模拟量通道与量程 2026-11-20] 同一次下发（collect 节）。
        * [下限在前] 服务端交叉校验按「另一侧当前值」判 ⇒ 先发下限再发上限。 */
+      /* [压差来源 2026-11-30] analog / difference（下拉只有这两项，
+       * 非法值发不出去；服务端对未知值 fail-closed 明确拒绝）。 */
+      values.pressSource = pressSource.value;
       values.pressChannel = clampInt(anPressCh, 0, 0, 31);
       values.pressLowMpa = parseFloat(anPressLow.value) || 0;
       values.pressHighMpa = parseFloat(anPressHigh.value) || 1;
@@ -3090,6 +3297,8 @@
         section: "protect",
         inletNoFlowTimeoutMs: clampInt(protectTimeout, 0, 0, 3600) * 1000,
         inletNoFlowStop: !!protectStop.cb.checked,
+        flowmeterAlarmDebounceMs:
+          clampInt(protectFmDebounce, 5, 0, 600) * 1000,
         /* [压差过大保护 2026-11-15] 界面 kPa、协议 MPa（÷1000）。 */
         pressHighEnabled: !!pressHighEnable.cb.checked,
         pressHighLimitMpa: clampInt(pressHighLimit, 0, 0, 10000) / 1000.0,
@@ -3219,6 +3428,12 @@
               parseFloat(collect.filterAreaM2) || 0))).toFixed(3);
         }
         /* [模拟量通道与量程 2026-11-20] 缺键（老服务端）⇒ 保持缺省。 */
+        /* [压差来源 2026-11-30] 应答带键才铺；非法值（下拉里没有的）
+         * 赋值后 selectedIndex<0，回落缺省 analog（不把野值当有效）。 */
+        if (collect.pressSource !== undefined && collect.pressSource !== null) {
+          pressSource.value = String(collect.pressSource);
+          if (pressSource.selectedIndex < 0) pressSource.value = "analog";
+        }
         /* [通道下拉重建 2026-11-20] 条目数随 GET 的 analogChannels 刷新
          * （缺键回落 8 路），再回显选中值。 */
         if (collect.analogChannels !== undefined) {
@@ -3366,6 +3581,12 @@
         protectTimeout.value = clampInt(doc.protect.inletNoFlowTimeoutMs,
                                         0, 0, 3600000) / 1000;
         protectStop.cb.checked = !!doc.protect.inletNoFlowStop;
+        /* [流量计报警位去抖 2026-11-30] 缺键（老服务端）⇒ 保持缺省 5s。 */
+        if (doc.protect.flowmeterAlarmDebounceMs != null) {
+          protectFmDebounce.value = String(
+            clampInt(doc.protect.flowmeterAlarmDebounceMs, 5000, 0, 600000)
+            / 1000);
+        }
         /* [压差过大保护 2026-11-15] 缺键（老服务端）⇒ 保持缺省不启用。 */
         pressHighEnable.cb.checked = !!doc.protect.pressHighEnabled;
         /* [协议是 MPa、界面是 kPa] ×1000 换算；clampInt 吃的是**输入控件**

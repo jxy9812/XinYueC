@@ -575,8 +575,11 @@ def nested_compare(name, c_doc, p_doc):
                         "vfdMotorTempGradientEnabled", "pressGradientEnabled",
                         "press1GradientEnabled", "press2GradientEnabled",
                         # [滤速 2026-11-25] PY 先行。
-                        "filterAreaM2"},
-            "protect": {"motorOverTempEnabled", "motorOverTempLimitC",
+                        "filterAreaM2",
+                        # [压差取值来源 2026-11-30] PY 先行，C 端暂不用。
+                        "pressSource"},
+            "protect": {"flowmeterAlarmDebounceMs",
+                        "motorOverTempEnabled", "motorOverTempLimitC",
                         "motorOverTempStop",
                         # [2026-11-25] 电箱超温 + 压力1/2 过高保护 PY 先行。
                         "boxOverTempEnabled", "boxOverTempLimitC",

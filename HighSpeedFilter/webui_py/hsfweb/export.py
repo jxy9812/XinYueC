@@ -105,16 +105,21 @@ def csv_line(fields):
 #                     历史行格式化（与客户端 _server_row_texts 同口径）
 # ============================================================================
 
-#: 历史表**显示列** 19（与 server store.DISPLAY_COLUMNS /
-#: client HistoryPage.COLUMNS 两处同序；C 端 kHistoryHeaders 仍是 16 列——
-#: C 端未部署，历史列的新增只在 Python 三端）。
-#: 线上列序另有一套（proto.HISTORY_COLUMNS 22 列，water_temp/motor_temp/
-#: press1_mpa/press2_mpa 在末尾）。
+#: 历史表**显示列** 21（与 server store.DISPLAY_COLUMNS /
+#: client HistoryPage.COLUMNS / 网页端 page09_history.js 的 COLUMNS 三处
+#: 同序；C 端 kHistoryHeaders 仍是 16 列——C 端未部署，历史列的新增只在
+#: Python 三端）。
+#: 线上列序另有一套（proto.HISTORY_COLUMNS 24 列，water_temp/motor_temp/
+#: press1_mpa/press2_mpa 在末尾；产水量/清洗量按追加惯例在**更末尾**）。
+#: [产水量/清洗量 2026-12-01] 显示列插在「正累计」之后（下标 12/13）——
+#: 与 page09 的 COLUMNS 同序：网页端「列筛选导出」传的是**显示列下标**
+#: （api 的 outCols），两处顺序必须逐项一致，否则勾 A 列导出 B 列。
 HISTORY_HEADERS = (
     "时间", "模式", "搅拌状态", "输出频率(Hz)", "输出电流(A)",
     "搅拌转速(rpm)", "电机温度(℃)",
     "进水浊度(NTU)", "出水浊度(NTU)", "水温(℃)",
-    "瞬时流量", "正累计", "压差(MPa)", "进水压力(MPa)", "出水压力(MPa)",
+    "瞬时流量", "正累计", "产水量(m³)", "清洗量(m³)",
+    "压差(MPa)", "进水压力(MPa)", "出水压力(MPa)",
     "电箱温度(℃)", "电箱湿度(%RH)", "DI(32位)", "DO(32位)")
 
 #: 浊度越限阈值（与历史/水质页同一口径；仅异常行判定用）。
@@ -181,6 +186,11 @@ def history_row_texts(raw, cols):
         _fmt_num(rec, "water_temp", "%.1f"),
         "--" if flow is None else "%.2f %s" % (float(flow), flow_unit),
         "--" if total is None else "%.2f %s" % (float(total), total_unit),
+        # [产水量/清洗量 2026-12-01] 按自动循环实例的「统计归属」累计的 m³；
+        # 表头已带单位 ⇒ 只写两位小数（与压差同款）。线上列序在末尾，此处
+        # 按**列名**取值，位置无关；未累计/老服务端缺键 = NULL ⇒ "--"。
+        _fmt_num(rec, "produce_total", "%.2f"),
+        _fmt_num(rec, "clean_total", "%.2f"),
         press_text,
         # [压力1/压力2 2026-11-23] 显示列插在压差之后（三路压力相邻）；
         # 线上列序在末尾，此处按**列名**取值，位置无关。三位小数与压差

@@ -380,6 +380,18 @@ class App(object):
         #: 可能已经挂着空管，那不是"新发生的报警"——否则每次重启都多一条
         #: 噪音，把真事件淹掉）。
         self._fm_alarm_mask = -1
+        #: [去抖 2026-11-30] 当前非零报警 episode 是否**已经上报**（True=
+        #: 已报，消失时要推「已恢复」；基线非零视为已报——没报过哪来的
+        #: 恢复）。
+        self._fm_alarm_reported = False
+        #: [去抖 2026-11-30] 本进程**真实上报过**流量计报警没有。基线挂着
+        #: 的报警（启动时已如此）从没推给操作员 ⇒ 它回落时**不推「已恢
+        #: 复」**（没出现过却推恢复＝假消息）；真实上报过才推。
+        self._fm_alarm_ever_reported = False
+        #: [去抖 2026-11-30] 非零报警位**连续挂起**的起始时刻（单调毫秒；
+        #: -1 = 没在挂起）。计满 protect.flowmeterAlarmDebounceMs 才上报；
+        #: 回落清零（毛刺不进表）、离线作废（观察断了重新计满）。
+        self._fm_alarm_pending_since = -1
         #: 变频器故障状态（上次值；边沿判定用；2026-11-15）。
         #: [为什么不用"已取过基线"标志] 启动就带着故障**也要报**（那是真故障，
         #:  设备带着故障上线必须让人看见）⇒ 首帧与后续同口径。
@@ -1336,6 +1348,12 @@ class App(object):
     async def start_storage(self):
         """打开数据库（若启用）并启动历史采样任务（启动路径调用一次）。"""
         self.storage_apply()
+        # [产水量/清洗量累计启动恢复 2026-12-01] 长期累计的唯一事实源是
+        # 最新一行历史（两条新列）；库没打开（未启用落盘）就不恢复（本次
+        # 运行从 0 起算，累计仍会随本次历史行落盘）。
+        if self.store.db_path is not None:
+            produce_total, clean_total = self.store.latest_stat_totals()
+            self.auto_controller.set_stat_totals(produce_total, clean_total)
         self._store_task = asyncio.ensure_future(self._store_loop())
 
     async def stop_storage(self):
@@ -1573,28 +1591,25 @@ class App(object):
             except ValueError:
                 doc = {}
             if doc.get(proto.KEY_VALID):
-                row["flow"] = doc.get("flow")
+                # [历史存完整浮点 2026-12-02 用户「他存的是完整的浮点数吗」]
+                # encode_flowmeter 是**遥测展示帧**（flow 4 位/累计 3 位定点，
+                # 只负责界面显示）；历史表列是 REAL（SQLite = 64 位双精度）
+                # ⇒ 这里直接取设备对象的原始 float，不做展示舍入。
+                fm = self.flowmeter
+                row["flow"] = float(fm.flow)
                 row["flow_unit"] = self.FLOW_UNIT_TEXT.get(
                     int(doc.get("flowUnit", 0xFF)), "?")
-                row["flow_total"] = doc.get("forwardTotal")
+                row["flow_total"] = float(fm.forward_total)
                 row["total_unit"] = self.TOTAL_UNIT_TEXT.get(
                     int(doc.get("totalUnit", 0xFF)), "?")
-        # ---- 压差（换算表名字「压差计」的工程量 + 越限说明）----
+        # ---- 压差（按配置来源取数 + 越限说明）----
         # [按名查通道 2026-11-27 工作流] pressChannel 可远端改（CH0 只是缺省）
         # ⇒ 写死下标会在改通道后让历史压差永远 NULL。按名查表与压力1/2 同源。
-        _pscale = None
-        _pch = -1
-        for _s in (getattr(getattr(self.cfg, "analog", None), "scales", None)
-                   or {}).values():
-            if getattr(_s, "name", "") == proto.PRESSURE_LABEL:
-                _pscale = _s
-                _pch = int(getattr(_s, "index", -1))
-                break
-        _ai = self.analog
-        if _pscale is not None and _pscale.configured and _ai is not None \
-                and 0 <= _pch < len(getattr(_ai, "valid", None) or []) \
-                and _ai.valid[_pch]:
-            value, note = _pscale.engineering(_ai.ma(_pch))
+        # [来源可配 2026-11-30] analog=压差计模拟量（既有口径）/
+        # difference=压力1−压力2，统一走 press_value_note()（与自动循环、
+        # encode_analog 的 dp 同一权威入口），别在这里另写一份取数。
+        value, note = self.press_value_note()
+        if value is not None:
             row["press_mpa"] = value
             row["press_note"] = note or ""
         # ---- 压力1 / 压力2（模拟量；2026-11-23 用户口径「压力1和压力2
@@ -1636,6 +1651,17 @@ class App(object):
             # .di/.do 是逐点布尔列表，直接 int() 会 TypeError。
             row["di"] = int(best.di_mask())
             row["do"] = int(best.do_mask())
+        # ---- 产水量/清洗量累计（2026-12-01）----
+        # [无控制器不写] 不写 ⇒ 入库 NULL（历史列显示 "--"），而不是编造 0；
+        # 有控制器时累计是**长期**值，流量计本拍离线也照记（它不是"本拍
+        # 读数"，是服务端按模式归属的统计结果）。
+        ctl = getattr(self, "auto_controller", None)
+        if ctl is not None and hasattr(ctl, "stat_totals"):
+            produce_total, clean_total = ctl.stat_totals()
+            # [历史存完整浮点 2026-12-02] REAL 列存双精度原值；界面显示
+            # 仍按 %.3f 格式化（DISPLAY_EXPR），两者互不影响。
+            row["produce_total"] = float(produce_total)
+            row["clean_total"] = float(clean_total)
         return row
 
     def _press_channel_mpa(self, idx):
@@ -1652,6 +1678,57 @@ class App(object):
             return self._history_analog_by_name(name)
         except Exception:                               # noqa: BLE001
             return None
+
+    def press_value_note(self):
+        """压差权威取数入口：按 cfg.analog.press_source 取值（MPa）与备注。
+
+        [2026-11-30 压差取值来源可配] 两条口径：
+          · analog（缺省）= 直接取压差计模拟量值（既有口径：按换算表名字
+            proto.PRESSURE_LABEL 找通道，pressChannel 可远端改 ⇒ 不能写死
+            下标；逐闸 configured/通道号/valid，再经 scale.engineering 换算
+            ——与旧 _history_snapshot 内联实现逐位等价）。
+          · difference = 进水压力（压力1）−出水压力（压力2），走
+            _press_channel_mpa（与历史 press1/2 列、首页压力卡同一条换算
+            链）；**任一路读不到 ⇒ (None, "")** ——「没数据」≠「压差 0」，
+            调用方（历史入库/循环切相/保护）拿 None 自己决定不判定。
+        返回 (value, note)：value 为 None 时表示本拍无有效压差；note 为
+        越限/断线说明（空串=正常）。异常一律 (None, "")（取数失败不能把
+        采集拍打挂）。
+        """
+        try:
+            src = str(getattr(getattr(self.cfg, "analog", None),
+                              "press_source", proto.PRESS_SOURCE_DEF)
+                      or proto.PRESS_SOURCE_DEF)
+            if src == proto.PRESS_SOURCE_DIFFERENCE:
+                p1 = self._press_channel_mpa(1)
+                p2 = self._press_channel_mpa(2)
+                if p1 is None or p2 is None:
+                    return None, ""
+                return float(p1) - float(p2), ""
+            # analog（缺省，含未知值回落）：按换算表名字找压差计通道。
+            scale = None
+            for s in (getattr(getattr(self.cfg, "analog", None),
+                              "scales", None) or {}).values():
+                if getattr(s, "name", "") == proto.PRESSURE_LABEL:
+                    scale = s
+                    break
+            ai = getattr(self, "analog", None)
+            if scale is None or not getattr(scale, "configured", False) \
+                    or ai is None:
+                return None, ""
+            ch = int(getattr(scale, "index", -1))
+            valid = getattr(ai, "valid", None) or []
+            if ch < 0 or ch >= len(valid) or not valid[ch]:
+                return None, ""
+            value, note = scale.engineering(ai.ma(ch))
+            return (float(value) if value is not None else None, note or "")
+        except Exception:                               # noqa: BLE001
+            return None, ""
+
+    def press_mpa(self):
+        """压差读数（**MPa**；本拍无有效数据 ⇒ None）——见 press_value_note。"""
+        value, _note = self.press_value_note()
+        return value
 
     def _history_analog_by_name(self, name):
         """按**换算表名字**取一路模拟量压力（MPa）；未配/无读数 ⇒ None。
@@ -1751,6 +1828,9 @@ class App(object):
                 float(c.analog.press2_high_mpa),
             proto.CFGK_ANALOG_PRESS2_BELOW4_VALID:
                 bool(c.analog.press2_below4_valid),
+            # [压差取值来源 2026-11-30] analog/difference（PY 先行，C 端
+            # 暂不用；test_server_alignment 的 py_only 白名单已加）。
+            proto.CFGK_PRESS_SOURCE: str(c.analog.press_source),
             # [模块路数 2026-11-20] 客户端把通道号做成下拉（0..路数-1）
             # 用的元数据；缺键（老服务端）客户端回落 8 路。
             "analogChannels": int(c.analog.channels),
@@ -2088,6 +2168,10 @@ class App(object):
                 int(c.protect_inlet_noflow_timeout_ms),
             proto.CFGK_PROTECT_INLET_NOFLOW_STOP:
                 bool(c.protect_inlet_noflow_stop),
+            # [流量计报警位去抖 2026-11-30] 报警位连续挂这么久才上报；
+            # 0 = 立即上报。恢复仍立即上报。
+            proto.CFGK_PROTECT_FLOWMETER_ALARM_DEBOUNCE_MS:
+                int(c.protect_flowmeter_alarm_debounce_ms),
             # [压差过大保护 2026-11-15]
             proto.CFGK_PROTECT_PRESS_HIGH_ENABLED:
                 bool(c.protect_press_high_enabled),
@@ -2144,6 +2228,21 @@ class App(object):
                        min(proto.PROTECT_INLET_NOFLOW_TIMEOUT_MS_MAX, val))
         if key == proto.CFGK_PROTECT_INLET_NOFLOW_STOP:
             return strict_bool(value, key)
+        # ---- 流量计报警位去抖（2026-11-30）----
+        if key == proto.CFGK_PROTECT_FLOWMETER_ALARM_DEBOUNCE_MS:
+            # [bool 不是整数] True/False 是 int 子类 ⇒ int(True)=1 会被
+            # 静默当成 1ms（topRepeat 同款实锅）⇒ 显式拒；小数也拒。
+            if isinstance(value, bool):
+                raise ValueError("%s 需要整数毫秒（0=立即上报）" % key)
+            if isinstance(value, float) and not float(value).is_integer():
+                raise ValueError("%s 需要整数毫秒（0=立即上报）" % key)
+            try:
+                val = int(value)
+            except (TypeError, ValueError):
+                raise ValueError("%s 需要整数毫秒（0=立即上报）" % key)
+            return max(proto.PROTECT_FLOWMETER_ALARM_DEBOUNCE_MS_MIN,
+                       min(proto.PROTECT_FLOWMETER_ALARM_DEBOUNCE_MS_MAX,
+                           val))
         if key == proto.CFGK_PROTECT_PRESS_HIGH_ENABLED:
             return strict_bool(value, key)
         if key == proto.CFGK_PROTECT_PRESS_HIGH_LIMIT_MPA:
@@ -2211,6 +2310,8 @@ class App(object):
         proto.CFGK_PROTECT_INLET_NOFLOW_TIMEOUT_MS:
             "protect_inlet_noflow_timeout_ms",
         proto.CFGK_PROTECT_INLET_NOFLOW_STOP: "protect_inlet_noflow_stop",
+        proto.CFGK_PROTECT_FLOWMETER_ALARM_DEBOUNCE_MS:
+            "protect_flowmeter_alarm_debounce_ms",
         proto.CFGK_PROTECT_PRESS_HIGH_ENABLED: "protect_press_high_enabled",
         proto.CFGK_PROTECT_PRESS_HIGH_LIMIT_MPA:
             "protect_press_high_limit_mpa",
@@ -2674,6 +2775,17 @@ class App(object):
                                   % (label, proto_key))
                 inst[file_key] = max(proto.AUTO_CYCLE_MINUTES_MIN,
                                      min(proto.AUTO_CYCLE_MINUTES_MAX, num))
+            elif kind == "holdms":
+                # [持续时间去抖 2026-12-01] 严格校验（fail-closed）：布尔
+                # /小数/字符串明确拒（bool 是 int 子类，先拒；"3000" 这类
+                # 字符串也不收——客户端键形错了要让人看见）；越界**钳位**
+                # [0, AUTO_CYCLE_HOLD_MS_MAX]（同 timerMinutes 风格：
+                # 类型拒、越界钳）。
+                if isinstance(src, bool) or not isinstance(src, int):
+                    return None, ("%s.%s 需要整数毫秒"
+                                  % (label, proto_key))
+                inst[file_key] = max(0, min(proto.AUTO_CYCLE_HOLD_MS_MAX,
+                                            src))
             elif kind in ("rpm", "accel"):
                 if isinstance(src, bool):
                     return None, ("%s.%s 需要整数"
@@ -2693,6 +2805,16 @@ class App(object):
                                   % (label, proto_key,
                                      "/".join(proto.AUTO_SWITCH_POLICY_IDS)))
                 inst[file_key] = text
+            elif kind == "statmode":
+                # [产量/清洗量归属 2026-12-01] fail-closed：只认三值枚举，
+                # 空串合法（= 按模式 id 推导缺省）。非字符串（布尔/数字/
+                # 空值）一律明确拒——拼错的值会让累计静默记错账。
+                if not isinstance(src, str) or \
+                        src.strip().lower() not in ("",) + \
+                        proto.AUTO_STAT_MODE_KEYS:
+                    return None, ("%s.%s 只能是 produce/clean/none"
+                                  % (label, proto_key))
+                inst[file_key] = src.strip().lower()
             elif kind == "devices":
                 if not isinstance(src, (list, tuple)):
                     return None, ("%s.%s 需要数组（设备 id 列表）"
@@ -3367,6 +3489,20 @@ class App(object):
             changed = getattr(c.analog, attr) != value
             setattr(c.analog, attr, value)
             c.analog.rebuild_scales()
+            return changed, False
+        # [压差取值来源 2026-11-30] 精确匹配该键：只接受
+        # analog/difference 内字符串，别的值显式拒（fail-closed，不让
+        # 拼错的值静默改语义/回落）；改的只是取数口径，不影响开关。
+        if key == proto.CFGK_PRESS_SOURCE:
+            if not isinstance(value, str) \
+                    or value not in proto.PRESS_SOURCE_IDS:
+                raise ValueError(
+                    "%s 只能是 %s/%s"
+                    % (key, proto.PRESS_SOURCE_ANALOG,
+                       proto.PRESS_SOURCE_DIFFERENCE))
+            changed = str(getattr(c.analog, "press_source",
+                                  proto.PRESS_SOURCE_DEF)) != value
+            c.analog.press_source = value
             return changed, False
         # [analogChannels 2026-11-20] GET 便利键（模块路数元数据）——
         # 客户端把 GET 应答**整包回写**（§4 同值写回/界面全量应用）时会带上
@@ -4183,24 +4319,86 @@ class App(object):
 
         [离线不算"恢复"] 流量计离线时报警位保持上一次的值 ⇒ 不参与
         边沿判定，否则一掉线就报一条"已恢复"（假消息比没消息更坏）。
+
+        [去抖 2026-11-30 用户「第三项可以做下」] 报警位图（非零）**连续**
+        挂满 `protect.flowmeterAlarmDebounceMs`（缺省 5000ms）才上报；
+        期间回落 ⇒ 静默清计时（毛刺不进报警页）。**恢复仍立即上报**——
+        真报警一旦成立（已报过），回落要让操作员马上看到；成立后的位
+        组成变化（空管→上限）也立即推（真报警的演变不再等一个去抖窗）。
+        0 = 立即上报（兼容旧口径）。挂起计时**不能跨离线**：离线时观察
+        断了 ⇒ 未成立的挂起作废，恢复在线重新计满（proto 注释同款口径）。
         """
         fm = getattr(self, "flowmeter", None)
         if fm is None or not getattr(fm, "online", False):
+            # [离线] 报警位保持上次值；未成立的挂起计时作废（已成立的
+            # reported 状态保留——离线不是恢复）。
+            if not self._fm_alarm_reported:
+                self._fm_alarm_pending_since = -1
             return
         try:
             mask = int(fm.alarm_mask())
         except Exception:                               # noqa: BLE001
             return
         if self._fm_alarm_mask < 0:
-            # [首帧只记基线] 见上面的说明。
+            # [首帧只记基线] 见上面的说明。基线非零（启动时已挂着报警）
+            # ⇒ 该 episode 视为"已报"（不报恢复——没报过哪来的恢复）；
+            # 基线零 ⇒ 未报，之后挂起走去抖。
             self._fm_alarm_mask = mask
+            self._fm_alarm_reported = bool(mask)
+            self._fm_alarm_pending_since = -1
             return
+        debounce = int(getattr(
+            self.cfg, "protect_flowmeter_alarm_debounce_ms",
+            proto.PROTECT_FLOWMETER_ALARM_DEBOUNCE_MS_DEF))
         if mask == self._fm_alarm_mask:
+            # 位不变：未成立的挂起在这里计满上报。计时不存在（离线作废/
+            # 首见）⇒ 从本拍重新起计（"连续成立"从能观察的那一刻起算；
+            # 2026-11-30 F6 实锅：离线作废后不变分支不再起计时 ⇒ 永不报）。
+            if mask != 0 and not self._fm_alarm_reported:
+                if self._fm_alarm_pending_since < 0:
+                    self._fm_alarm_pending_since = now_ms
+                if now_ms - self._fm_alarm_pending_since >= debounce:
+                    await self._publish_alarm_event(
+                        proto.AUTO_ALARM_FLOWMETER,
+                        self._flowmeter_alarm_text(mask),
+                        proto.KIND_FLOWMETER, now_ms)
+                    self._fm_alarm_reported = True
+                    self._fm_alarm_ever_reported = True
+                    self._fm_alarm_pending_since = -1
             return
         self._fm_alarm_mask = mask
-        text = self._flowmeter_alarm_text(mask)
-        await self._publish_alarm_event(proto.AUTO_ALARM_FLOWMETER, text,
-                                        proto.KIND_FLOWMETER, now_ms)
+        if mask == 0:
+            # 消失边沿：真实上报过的 ⇒ 立即「已恢复」；只是挂起没报、或
+            # 基线挂着从没报过的（本进程 ever=False）⇒ 静默清状态（毛刺
+            # 不进报警页；没报过哪来的恢复——假消息比没消息更坏）。
+            if self._fm_alarm_reported and self._fm_alarm_ever_reported:
+                await self._publish_alarm_event(
+                    proto.AUTO_ALARM_FLOWMETER,
+                    self._flowmeter_alarm_text(0),
+                    proto.KIND_FLOWMETER, now_ms)
+            self._fm_alarm_reported = False
+            self._fm_alarm_pending_since = -1
+            return
+        if self._fm_alarm_reported:
+            # 成立中的报警位组成变化（空管→上限 / 组合变化）⇒ 立即推新
+            # 组成（真报警的演变不该再等一个去抖窗）。
+            await self._publish_alarm_event(
+                proto.AUTO_ALARM_FLOWMETER,
+                self._flowmeter_alarm_text(mask),
+                proto.KIND_FLOWMETER, now_ms)
+            self._fm_alarm_ever_reported = True
+            return
+        # 新 episode 挂起：起计时；计满（或去抖=0）⇒ 上报。
+        if self._fm_alarm_pending_since < 0:
+            self._fm_alarm_pending_since = now_ms
+        if debounce <= 0 or now_ms - self._fm_alarm_pending_since >= debounce:
+            await self._publish_alarm_event(
+                proto.AUTO_ALARM_FLOWMETER,
+                self._flowmeter_alarm_text(mask),
+                proto.KIND_FLOWMETER, now_ms)
+            self._fm_alarm_reported = True
+            self._fm_alarm_ever_reported = True
+            self._fm_alarm_pending_since = -1
 
     def _inlet_pump_on(self):
         """进水泵是否在开（DO 回显；泵无反馈点，输出即状态）。
@@ -4993,10 +5191,14 @@ class App(object):
     def encode_flowmeter(self, fm):
         """流量计快照：{"flow","speed","forwardTotal","reverseTotal",
         "flowUnit","totalUnit","alarms","valid","staleMs"
-        [,"filterAreaM2","filterVelocityMh"]}。
+        [,"filterAreaM2","filterVelocityMh"],"produceTotal","cleanTotal"}。
 
         [键名与客户端逐项对应] 客户端 `FlowMeterState.apply` 就是按这套键
         解包的，改一个名字那边就丢一个量。
+
+        [产水量/清洗量 2026-12-01] `produceTotal`/`cleanTotal` 是**控制器
+        按模式归属统计的长期累计**（不是流量计自己的表读数）；单位同
+        totalUnit（m³）。流量计离线时这两个键照发（累计是服务端状态）。
 
         [单位用代码不用字符串] 0x1020 瞬时流量单位 / 0x1021 累积单位是
         **两张独立的码表**（瞬时 5=m³/h；累积 1=m³）。客户端查表转文本，
@@ -5037,6 +5239,17 @@ class App(object):
             # 未在线时不写值键：客户端据此显示 "--" 而不是 0（0 是"真的没流量"）
             doc[proto.KEY_VALID] = bool(fm.online)
             doc[proto.KEY_STALE_MS] = self.cfg.flowmeter_stale_ms
+        # [产水量/清洗量累计 2026-12-01] 控制器按模式归属统计的**长期**
+        # 累计（与「正累计」是两回事：正累计是流量计自己的表读数）。单位
+        # 同 totalUnit（m³）；无控制器 ⇒ 0.0。流量计离线时照发（累计是
+        # 服务端状态，不该因为本拍没读数就消失）。
+        ctl = getattr(self, "auto_controller", None)
+        if ctl is not None and hasattr(ctl, "stat_totals"):
+            produce_total, clean_total = ctl.stat_totals()
+        else:
+            produce_total, clean_total = 0.0, 0.0
+        doc["produceTotal"] = round(float(produce_total), 3)
+        doc["cleanTotal"] = round(float(clean_total), 3)
         return bson.encode(doc)
 
     def _turbidity_display_range(self, idx):
@@ -5199,6 +5412,22 @@ class App(object):
                     doc["ew%d" % i] = note
                     if scale.name:
                         doc["en%d" % i] = scale.name
+        # [压差按来源取数 2026-11-30] dp=压差 ×1000 定点（缺键=无数据，
+        # 不是 0）；dpSrc=取值来源；dpLo/dpHi=界面显示范围（×1000，取
+        # 压差计量程键——difference 源下作为客户端着色的兜底范围）；
+        # dpNote=越限/断线说明。权威取数走 press_value_note()（与历史
+        # press_mpa、自动循环同一入口，别另写一份换算）。
+        src = getattr(self.cfg.analog, "press_source", proto.PRESS_SOURCE_DEF)
+        doc[proto.KEY_DP_SOURCE] = str(src)
+        _dp_val, _dp_note = self.press_value_note()
+        if _dp_val is not None:
+            doc[proto.KEY_DP] = int(round(_dp_val * 1000.0))
+        if _dp_note:
+            doc[proto.KEY_DP_NOTE] = _dp_note
+        doc[proto.KEY_DP_LO] = int(
+            round(float(self.cfg.analog.press_low_mpa) * 1000.0))
+        doc[proto.KEY_DP_HI] = int(
+            round(float(self.cfg.analog.press_high_mpa) * 1000.0))
         doc["n"] = ai.channels
         doc["v"] = vmask
         return bson.encode(doc)

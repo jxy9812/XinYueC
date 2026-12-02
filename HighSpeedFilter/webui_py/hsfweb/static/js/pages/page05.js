@@ -185,8 +185,17 @@
      * 9rem（126px）+ 后缀 + 箭头位 ⇒ 整框 198px，比参考 QSpinBox 的
      * 131px 大一圈（2026-11-13 第 4 轮对照）。 */
     var spin = HSF.el("input.input.num.vfd-spin", {
-      type: "number", title: "给定值：改值即生效" +
+      /* [点选即全选 2026-11-30] text+inputmode 替代 number（number 框
+       * select() 抛异常，无法「点进去全选」）；取值走 parseFloat(.value)
+       * 语义不变。 */
+      type: "text", inputmode: "numeric",
+      title: "给定值：改值即生效" +
         "（停机时只预置，启动时按此值运行）",
+      on: {
+        focus: function () {
+          try { this.select(); } catch (e) { /* 不可选就算了 */ }
+        },
+      },
     });
     /* [框内单位后缀] 参考 QSpinBox.setSuffix：单位在框内右对齐
      * （「720 rpm」，切 Hz 同样带 Hz），随调速方式联动换字。 */
@@ -211,9 +220,16 @@
      * rpm/s 整数，0 = 跟随变频器（特殊文案与桌面 setSpecialValueText 同口径）；
      * 旁边给满量程折算提示（额定转速 ÷ 加速度），随快照额定点联动。 */
     var accelInput = HSF.el("input.input.num.vfd-spin", {
-      type: "number", min: "0", max: "1440", step: "10", value: "0",
+      /* [点选即全选 2026-11-30] 同上：text+inputmode+聚焦全选。 */
+      type: "text", inputmode: "numeric",
+      min: "0", max: "1440", step: "10", value: "0",
       title: "手动加转速速率（rpm/s）：从 0 加到给定转速的时间＝转速÷该值。\n"
         + "0 = 跟随变频器当前加速时间（不写参数）。启动/点动/调速时生效。",
+      on: {
+        focus: function () {
+          try { this.select(); } catch (e) { /* 不可选就算了 */ }
+        },
+      },
     });
     var accelSuffix = HSF.el("span.spin-suffix", { text: " rpm/s" });
     var accelWrap = HSF.el("span.spin-unit", null, [accelInput, accelSuffix]);

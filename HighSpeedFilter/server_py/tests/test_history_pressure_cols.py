@@ -19,6 +19,7 @@
 
 import os
 import shutil
+import sqlite3
 import sys
 import tempfile
 
@@ -71,15 +72,18 @@ def main():
         cfg, app = _app(basedir)
         # ---- A. 列序契约（store 层）----
         print("\n[A] store 列序契约")
-        check("A1 线上列末尾两列 = press1_mpa/press2_mpa（旧下标不变）",
-              tuple(store.Store.HISTORY_COLUMNS[-2:])
-              == ("press1_mpa", "press2_mpa"),
-              "%r" % (store.Store.HISTORY_COLUMNS[-2:],))
+        check("A1 线上列 24：press1/press2 仍在 20/21，末尾两列是产水量/清洗量",
+              len(store.Store.HISTORY_COLUMNS) == 24
+              and list(store.Store.HISTORY_COLUMNS)[20:22]
+              == ["press1_mpa", "press2_mpa"]
+              and tuple(store.Store.HISTORY_COLUMNS[-2:])
+              == ("produce_total", "clean_total"),
+              "%r" % (store.Store.HISTORY_COLUMNS,))
         disp = list(store.Store.DISPLAY_COLUMNS)
-        check("A2 显示列 19 项且压差后紧跟压力1/压力2",
-              len(disp) == 19
-              and disp[12:15] == ["压差(MPa)", "进水压力(MPa)", "出水压力(MPa)"],
-              "%r" % (disp[12:15],))
+        check("A2 显示列 21 项且压差后紧跟压力1/压力2",
+              len(disp) == 21
+              and disp[14:17] == ["压差(MPa)", "进水压力(MPa)", "出水压力(MPa)"],
+              "%r" % (disp[14:17],))
         check("A3 DISPLAY_EXPR 与 DISPLAY_COLUMNS 等长",
               len(store.Store.DISPLAY_EXPR) == len(disp),
               "%d vs %d" % (len(store.Store.DISPLAY_EXPR), len(disp)))
@@ -162,15 +166,92 @@ def main():
         except Exception as exc:                  # noqa: BLE001
             check("D0 显示表达式可执行", False, "%s" % exc)
         if texts:
-            check("D1 显示文本 19 项",
-                  len(texts[0]) == 19, "%d" % len(texts[0]))
+            check("D1 显示文本 21 项",
+                  len(texts[0]) == 21, "%d" % len(texts[0]))
             check("D2 有值行压力列三位小数",
-                  texts[0][13] == "0.754" and texts[0][14] == "0.503",
-                  "%r" % (texts[0][12:15],))
+                  texts[0][15] == "0.754" and texts[0][16] == "0.503",
+                  "%r" % (texts[0][14:17],))
             check("D3 无值行压力列显示 --",
-                  texts[1][13] == "--" and texts[1][14] == "--",
-                  "%r" % (texts[1][12:15],))
+                  texts[1][15] == "--" and texts[1][16] == "--",
+                  "%r" % (texts[1][14:17],))
         st.close()
+
+        # ---- E. 产水量/清洗量累计两列（2026-12-01 用户口径
+        #      「流量的正累计值按模式归属记为产水量/清洗量」）----
+        print("\n[E] 产水量/清洗量累计")
+        cols = list(store.Store.HISTORY_COLUMNS)
+        check("E1 线上列 24 且末尾 = produce_total/clean_total",
+              len(cols) == 24
+              and tuple(cols[-2:]) == ("produce_total", "clean_total"),
+              "%r" % (cols[-2:],))
+        check("E2 显示列 21：「正累计」后紧跟 产水量/清洗量",
+              len(disp) == 21 and disp[11] == "正累计"
+              and disp[12:14] == ["产水量(m³)", "清洗量(m³)"],
+              "%r" % (disp[10:15],))
+        check("E3 DISPLAY_EXPR 与 DISPLAY_COLUMNS 等长（插入位逐位对齐）",
+              len(store.Store.DISPLAY_EXPR) == len(disp),
+              "%d vs %d" % (len(store.Store.DISPLAY_EXPR), len(disp)))
+        # 历史快照：假 app 有控制器 ⇒ 两键恒在（无累计时 0.0，不是缺键）
+        row_stat = app._history_snapshot()
+        check("E4 快照带 produce_total/clean_total（无累计为 0.0）",
+              row_stat.get("produce_total") == 0.0
+              and row_stat.get("clean_total") == 0.0,
+              "%r/%r" % (row_stat.get("produce_total"),
+                         row_stat.get("clean_total")))
+        # 入库 / 取数：latest_stat_totals 取 ts 最新一行（启动恢复的事实源）
+        st2 = store.Store(os.path.join(basedir, "stat"), log=lambda _m: None)
+        if not st2.open_for(""):
+            check("E5 累计库可打开", False, basedir)
+        else:
+            st2.insert_history({"ts": 1750000010000, "produce_total": 3.5,
+                                "clean_total": 1.25})
+            st2.insert_history({"ts": 1750000020000, "produce_total": 9.75,
+                                "clean_total": 4.5})
+            check("E5 latest_stat_totals 取 ts 最新一行 ⇒ (9.75, 4.5)",
+                  st2.latest_stat_totals() == (9.75, 4.5),
+                  "%r" % (st2.latest_stat_totals(),))
+            sel2 = ("SELECT "
+                    + ", ".join("(%s)" % e for e in store.Store.DISPLAY_EXPR)
+                    + " FROM history ORDER BY ts ASC")
+            texts2 = [list(t) for t in
+                      st2._reader_conn().execute(sel2).fetchall()]
+            check("E6 有值行两列三位小数（3.500 / 1.250）",
+                  len(texts2) == 2 and texts2[0][12] == "3.500"
+                  and texts2[0][13] == "1.250",
+                  "%r" % ((texts2[0][12:14]) if texts2 else None,))
+            # 最新行缺累计（NULL）⇒ 显示 "--"；latest_stat_totals 按 0
+            #（与 store 契约 "produce or 0.0" 逐字一致，不跳过 NULL 行）
+            st2.insert_history({"ts": 1750000030000})
+            texts2 = [list(t) for t in
+                      st2._reader_conn().execute(sel2).fetchall()]
+            check("E7 缺累计行两列显示 --",
+                  len(texts2) == 3 and texts2[2][12] == "--"
+                  and texts2[2][13] == "--",
+                  "%r" % ((texts2[2][12:14]) if len(texts2) > 2 else None,))
+            check("E7b 最新行 NULL ⇒ latest_stat_totals (0.0, 0.0)",
+                  st2.latest_stat_totals() == (0.0, 0.0),
+                  "%r" % (st2.latest_stat_totals(),))
+            st2.close()
+        # 老库（无这两列）打开 ⇒ 迁移补列（现场已有 hsf_data.db 的必由之路）
+        legacy = os.path.join(basedir, "legacy")
+        os.makedirs(legacy, exist_ok=True)
+        raw = sqlite3.connect(os.path.join(legacy, "hsf_data.db"))
+        raw.execute("CREATE TABLE history (ts INTEGER PRIMARY KEY, mode TEXT)")
+        raw.commit()
+        before = [r[1] for r in raw.execute("PRAGMA table_info(history)")]
+        raw.close()
+        st3 = store.Store(legacy, log=lambda _m: None)
+        opened = st3.open_for("")
+        after = [r[1] for r in
+                 st3._conn.execute("PRAGMA table_info(history)").fetchall()]
+        check("E8 老库打开前无该列、打开后被迁移补出",
+              bool(opened) and "produce_total" not in before
+              and "produce_total" in after and "clean_total" in after,
+              "before=%r after=%r" % (before, after[-4:]))
+        st3._migrate_history_stat_totals(st3._conn)    # 幂等：不抛
+        check("E9 迁移可重复执行（幂等，不报 duplicate column）",
+              True, "")
+        st3.close()
 
         print("\n===== 历史压力两列: %d failed（PASS %d / FAIL %d）====="
               % (FAIL, PASS, FAIL))

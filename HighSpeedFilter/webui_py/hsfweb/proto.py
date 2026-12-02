@@ -1161,11 +1161,15 @@ HISTORY_PAGE_DEFAULT = 20
 #: [motor_temp 同样在末尾 2026-11-23] 电机温度（模拟量温度传感器）。
 #: [press1_mpa/press2_mpa 2026-11-23 继续追加在末尾] 线上列 20→22；
 #: 显示列序另有一套（压力1/压力2 插在压差之后），见 export.HISTORY_HEADERS。
+#: [produce_total/clean_total 2026-12-01 继续追加在末尾] 线上列 22→24
+#: （产水量/清洗量，按自动循环实例的「统计归属」累计，m³）；显示列序插在
+#: 「正累计」之后（下标 12/13），见 export.HISTORY_HEADERS。
 HISTORY_COLUMNS = (
     "ts", "mode", "vfd_state", "freq_hz", "current_a", "rpm",
     "turb1", "turb2", "flow", "flow_unit", "flow_total", "total_unit",
     "press_mpa", "press_note", "temp", "hum", "di", "do", "water_temp",
-    "motor_temp", "press1_mpa", "press2_mpa")
+    "motor_temp", "press1_mpa", "press2_mpa",
+    "produce_total", "clean_total")
 
 # ---- 运行日志分页键（与 C 侧 XhsfLinkProto.h HSF_KEY_LOG_* 同字面）----
 # C 头注释互相点名：字面值与 0x0118 的 HIST_KEY_* 一致的键，改任何一个

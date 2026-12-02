@@ -286,6 +286,49 @@ def main():
               % (cfg2.turbidity1_gradient_enabled,
                  cfg2.press1_gradient_enabled,
                  cfg2.turbidity2_gradient_enabled))
+
+        # ---- [空派生视图反毒 2026-11-30 板端实锅] ----
+        # 显式 instances 丢失后（旧代码显式判定失败 + 退出时 persist_run_ms
+        # 整份 save），文件遗留 cycle_modes: [] 派生视图 ⇒ 旧口径「合法但
+        # 空保持空」⇒ 合成链合出 0 个实例 ⇒ 下次整份 save 把空写盘 ⇒
+        # 配置黑洞（板端「清洗」组合就是这么没的）。新口径：空派生视图回
+        # 缺省三模式（合成出可运行实例，界面可再编辑，不再写空视图）。
+        base2 = tempfile.mkdtemp(prefix="hsf_cfg_poison_")
+        try:
+            os.makedirs(os.path.join(base2, "cfg"), exist_ok=True)
+            import json as _pj
+            _poison = {"auto": {"cycle": {
+                "enabled": True,
+                "cycle_modes": [],
+                "top_repeat": 0,
+            }}}
+            with open(os.path.join(base2, "cfg", "hsf_server_py.json"),
+                      "w", encoding="utf-8") as fh:
+                _pj.dump(_poison, fh, ensure_ascii=False)
+            cfgp = _new_cfg(base2)
+            cfgp.load()
+            ins = cfgp.auto_cycle.get("instances") or []
+            check("空派生视图 ⇒ 合成出缺省实例（不再 0 黑洞）",
+                  len(ins) >= 2
+                  and [i.get("mode") for i in ins]
+                  == list(proto.AUTO_CYCLE_MODES_DEF),
+                  "%d 个：%s" % (len(ins), [i.get("mode") for i in ins]))
+            check("空派生视图 ⇒ 内存 cycle_modes 回缺省（非空）",
+                  [str(m) for m in (cfgp.auto_cycle.get("cycle_modes") or [])]
+                  == list(proto.AUTO_CYCLE_MODES_DEF),
+                  "%s" % (cfgp.auto_cycle.get("cycle_modes"),))
+            cfgp.save()
+            with open(os.path.join(base2, "cfg", "hsf_server_py.json"),
+                      encoding="utf-8") as fh:
+                _after = _pj.load(fh)
+            _cyc2 = ((_after.get("auto") or {}).get("cycle") or {})
+            check("空派生视图 ⇒ save 后文件 cycle_modes 非空（不再写空视图）",
+                  len(_cyc2.get("cycle_modes") or [])
+                  == len(proto.AUTO_CYCLE_MODES_DEF),
+                  "%s" % (_cyc2.get("cycle_modes"),))
+        finally:
+            shutil.rmtree(base2, ignore_errors=True)
+
     finally:
         shutil.rmtree(base, ignore_errors=True)
 

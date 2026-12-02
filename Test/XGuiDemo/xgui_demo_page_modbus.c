@@ -116,6 +116,8 @@ static const char* xTwTextUtf8(const XTableWidget* tbl, int row, int col)
 #include "XModbusRtuSerialServer.h"
 #include "XDeviceSerialPort.h"
 #include "XSerialPortInfo.h" /* 串口下拉：每次弹出前重枚举本机端口。 */
+#include "XFileDescriptor.h" /* [485 长稳诊断] fd 表占用统计（定位定时器 fd 泄漏）。 */
+#include "XMemory.h" /* [池耗尽诊断] XMultiPool 全局池占用（Used/Total）。 */
 #endif
 #define MB_PAGE_ENABLED (XLAYOUT_ON && XLAYOUT_BOX_ON && XWIDGET_ON && \
                          XLABEL_ON && XCOMBOBOX_ON && \
@@ -1068,6 +1070,7 @@ static void mb_masterStateSlot(XObject* sender, XVarList* args);
  * 无人监听（errorOccurred 未挂接=界面零提示），现挂接上屏+状态栏。 */
 static void mb_masterErrorSlot(XObject* sender, XVarList* args);
 static void mb_masterRefreshStats(void);
+static bool mb_masterReapEarlyFinished(XModbusReply* reply);
 static void mb_masterWriteCoil(int index, bool on);
 static void mb_masterDoAutoSlot(void* userData, XTimerData* timer);
 static void mb_masterWriteReplyDone(XObject* sender, XVarList* args);
@@ -1375,12 +1378,15 @@ static void mb_masterRegCellChangedAt(XModbusRegisterType type, int row,
                 XClassDelete(unit);
                 if (reply) {
                     ++s_mb.reqCount;
-                    s_mb.regPendingWriteReply = reply;
-                    XObject_connect(
-                        (XObject*)reply,
-                        (size_t)XModbusReply_finished_signal(reply),
-                        (XObject*)s_mb.root, mb_masterRegReplyDone,
-                        XConnectionType_Direct);
+                    /* [2026-12-01] 同步已收口的 reply 不能再挂槽/记在途。 */
+                    if (!mb_masterReapEarlyFinished(reply)) {
+                        s_mb.regPendingWriteReply = reply;
+                        XObject_connect(
+                            (XObject*)reply,
+                            (size_t)XModbusReply_finished_signal(reply),
+                            (XObject*)s_mb.root, mb_masterRegReplyDone,
+                            XConnectionType_Direct);
+                    }
                 } else {
                     ++s_mb.errCount;
                 }
@@ -1672,6 +1678,20 @@ static void mb_masterSingleTxSlot(XObject* sender, XVarList* args)
     }
 }
 
+/** @brief 发送路径同步收口的 reply 必须直接回收，不能挂 finished 槽。
+ *  [2026-12-01] 客户端在「未连接/定时器注册失败」分支会把 reply 以错误
+ *  终态**同步**收口后再返回；finished 信号此刻早已发完，调用方随后
+ *  connect 永远收不到回调 ⇒ pendingReply/regPendingWriteReply 永久悬挂
+ *  ⇒ 界面从那一刻起不再轮询。这里统一：已 finished 的立即回收并计错。 */
+static bool mb_masterReapEarlyFinished(XModbusReply* reply)
+{
+    if (!reply || !XModbusReply_isFinished(reply)) return false;
+    if (XModbusReply_error(reply) != XModbusDevice_NoError) ++s_mb.errCount;
+    XObject_deleteLater((XObject*)reply);
+    mb_masterRefreshStats();
+    return true;
+}
+
 /** @brief 输出全开/全关：逐格置勾选态并写模块。
  *  [根修 2026-10-18] 原实现 `sender == allOnBtn` 判向——同上，sender 非发射
  *  方，判向恒为假 ⇒ 全开被当成全关。拆成两个互不相似的槽，方向写死在
@@ -1718,11 +1738,13 @@ static void mb_masterDoSetAll(bool on)
         if (reply) {
             ++s_mb.reqCount;
             /* [在途不回收 2026-10-28] 发送时 reply 仍由 client 持有，
-             * 入回收槽会被 1s 回收拍删掉=野指针；改由 finished 槽入槽。 */
-            XObject_connect((XObject*)reply,
-                              (size_t)XModbusReply_finished_signal(reply),
-                              (XObject*)s_mb.root, mb_masterWriteReplyDone,
-                              XConnectionType_Direct);
+             * 入回收槽会被 1s 回收拍删掉=野指针；改由 finished 槽入槽。
+             * [2026-12-01] 同步已收口的 reply（未连接等）不能再挂槽。 */
+            if (!mb_masterReapEarlyFinished(reply))
+                XObject_connect((XObject*)reply,
+                                  (size_t)XModbusReply_finished_signal(reply),
+                                  (XObject*)s_mb.root, mb_masterWriteReplyDone,
+                                  XConnectionType_Direct);
         } else {
             ++s_mb.errCount;
         }
@@ -1768,11 +1790,13 @@ static void mb_masterWriteCoil(int index, bool on)
     if (reply) {
         ++s_mb.reqCount;
         /* [UAF 根修] 不可即刻 deleteLater：client 超时定时器仍持有该
-         * Reply 引用，提前释放=定时器回调 UAF。挂 finished 自回收。 */
-        XObject_connect((XObject*)reply,
-                          (size_t)XModbusReply_finished_signal(reply),
-                          (XObject*)s_mb.root, mb_masterWriteReplyDone,
-                          XConnectionType_Direct);
+         * Reply 引用，提前释放=定时器回调 UAF。挂 finished 自回收。
+         * [2026-12-01] 同步已收口的 reply（未连接等）不能再挂槽。 */
+        if (!mb_masterReapEarlyFinished(reply))
+            XObject_connect((XObject*)reply,
+                              (size_t)XModbusReply_finished_signal(reply),
+                              (XObject*)s_mb.root, mb_masterWriteReplyDone,
+                              XConnectionType_Direct);
     } else {
         ++s_mb.errCount;
     }
@@ -1928,15 +1952,21 @@ static void mb_masterPollOnce(void)
     }
     if (reply) {
         ++s_mb.reqCount;
-        s_mb.pollPhaseSent = phase;
-        s_mb.pendingReply = reply;
-        /* [POLLTRACE] 记录发送时刻，RECV 端算在途时长。 */
-        mb_traceLastSendT = mb_pollTraceNow();
-        mb_pollTrace("SEND phase=%d", phase);
-        XObject_connect((XObject*)reply,
-                          (size_t)XModbusReply_finished_signal(reply),
-                          (XObject*)s_mb.root, mb_masterOnReply,
-                          XConnectionType_Direct);
+        /* [2026-12-01] 同步已收口（未连接/定时器资源耗尽）⇒ 不挂 pending：
+         * finished 已发完，再 connect 永远收不到回调，轮询会永久停摆。 */
+        if (mb_masterReapEarlyFinished(reply)) {
+            /* 同步失败：本拍无在途，下一拍继续（不挂 pending） */
+        } else {
+            s_mb.pollPhaseSent = phase;
+            s_mb.pendingReply = reply;
+            /* [POLLTRACE] 记录发送时刻，RECV 端算在途时长。 */
+            mb_traceLastSendT = mb_pollTraceNow();
+            mb_pollTrace("SEND phase=%d", phase);
+            XObject_connect((XObject*)reply,
+                              (size_t)XModbusReply_finished_signal(reply),
+                              (XObject*)s_mb.root, mb_masterOnReply,
+                              XConnectionType_Direct);
+        }
     } else {
         /* [连接反馈 2026-10-27] 发送失败（未连接/连接中）也刷统计：
            断链期「错误」上涨是用户可见的活性信号（此前只记账不上屏）。 */
@@ -1962,6 +1992,35 @@ static void mb_masterPollTimerCb(void* userData, XTimerData* timer)
                      now - mb_traceLastTickT, expectMs,
                      s_mb.pendingReply ? 1 : 0);
     mb_traceLastTickT = now;
+    /* [485 长稳诊断 2026-12-01] POLLTRACE 下周期性打 fd 表占用与两枚定时器
+     * id：用来区分「定时器 fd 没归还（fd 表逐步占满）」与「在途请求没等到
+     * 超时（m_currentReply 悬挂）」。两者现象都是请求数停死、错误数不涨。 */
+    if (mb_pollTraceOn && s_mb.device && s_mb.timerTick % 250 == 0 &&
+        s_mb.channelCombo &&
+        XComboBox_currentIndex(s_mb.channelCombo) == MB_MASTER_RTU) {
+        int i;
+        int used = 0, timers = 0, nClient = 0, nPort = 0, nOther = 0;
+        XMemoryStatistics ms = XMemory_statistics_2(XMEMORY_TYPE_MULTIPOOL);
+        XSerialPort* sports = XModbusRtuSerialClient_serialPort(
+            (XModbusRtuSerialClient*)s_mb.device);
+        for (i = 0; i < XFD_TABLE_SIZE; ++i) {
+            XFileDescriptor* d = XFd_get((XFd)i);
+            if (!d) continue;
+            ++used;
+            if (XFd_type((XFd)i) != XFD_TYPE_TIMER) continue;
+            ++timers;
+            if (d->object == (void*)s_mb.device) ++nClient;
+            else if (d->object == (void*)sports) ++nPort;
+            else ++nOther;
+        }
+        mb_pollTrace("FD used=%d/%d timers=%d client=%d port=%d other=%d "
+                     "pool=%zu/%zu itf=%d to=%d pending=%d req=%u err=%u",
+                     used, (int)XFD_TABLE_SIZE, timers, nClient, nPort, nOther,
+                     ms.poolUsedBytes, ms.poolTotalBytes,
+                     (int)((XModbusRtuSerialClient*)s_mb.device)->m_interFrameTimer,
+                     (int)((XModbusClient*)s_mb.device)->m_timeoutTimer,
+                     s_mb.pendingReply ? 1 : 0, s_mb.reqCount, s_mb.errCount);
+    }
     mb_masterPollOnce();
 }
 
@@ -2072,11 +2131,13 @@ static void mb_masterOnReply(XObject* sender, XVarList* args)
             XSpinBox_value(s_mb.unitSpin), XModbusRequestPriority_Normal);
         if (wreply) {
             ++s_mb.reqCount;
-            /* [在途不回收 2026-10-28] 同上：finished 时再入回收槽。 */
-            XObject_connect((XObject*)wreply,
-                              (size_t)XModbusReply_finished_signal(wreply),
-                              (XObject*)s_mb.root, mb_masterWriteReplyDone,
-                              XConnectionType_Direct);
+            /* [在途不回收 2026-10-28] 同上：finished 时再入回收槽。
+             * [2026-12-01] 同步已收口的 reply 不能再挂槽。 */
+            if (!mb_masterReapEarlyFinished(wreply))
+                XObject_connect((XObject*)wreply,
+                                  (size_t)XModbusReply_finished_signal(wreply),
+                                  (XObject*)s_mb.root, mb_masterWriteReplyDone,
+                                  XConnectionType_Direct);
         } else {
             ++s_mb.errCount;
         }
@@ -4255,6 +4316,18 @@ XWidget* demo_page_modbus_master_build(XWidget* parent,
     s_mb.unitSpin = mb_buildSpin(s_mb.root, 60, 1, 247, 1);
     if (s_mb.unitSpin)
         XBoxLayout_addWidget(&s_mb.layParams, (XWidget*)s_mb.unitSpin);
+    /* [485 长稳联调] env XGUI_DEMO_MB_UNIT=<1..247>：预置从站地址。
+     * 真机多站（如电动球阀 10/11）没法靠下拉缺省 1 联调，加此入口让
+     * 无头/自动化运行直接对准目标站号。 */
+    {
+        char unitEnv[16];
+        mb_envCopy(unitEnv, sizeof(unitEnv), "XGUI_DEMO_MB_UNIT");
+        if (unitEnv[0] && s_mb.unitSpin) {
+            int u = atoi(unitEnv);
+            if (u >= 1 && u <= 247)
+                XSpinBox_setValue(s_mb.unitSpin, u);
+        }
+    }
 
     /* [单事务模式 2026-10-15] TCP 通道专用多选框：勾选后写请求不与在途
      * 轮询读流水线并发——在途未完成时写排队（后写胜出），回读完成后
@@ -4619,6 +4692,19 @@ XWidget* demo_page_modbus_master_build(XWidget* parent,
                 mb_masterHrCountSlot(NULL, NULL);
                 XPrintf("XGuiWindowDemo: modbus count=%d (IR/HR rows)\n", n);
             }
+        }
+    }
+    /* [485 长稳诊断 2026-12-01] env XGUI_DEMO_MB_REGPOLL=0：关闭 IR/HR
+     * 相轮询（只留 DI/COIL）。真机 2DI+2DO 继电器模块不支持寄存器读，
+     * 每轮两相各白等 4s 超时会把 DI/DO 的有效请求压到 1/5；长稳压测
+     * 需要高频只打支持的相。 */
+    {
+        char regEnv[16];
+        mb_envCopy(regEnv, sizeof(regEnv), "XGUI_DEMO_MB_REGPOLL");
+        if (regEnv[0] && strcmp(regEnv, "0") == 0) {
+            s_mb.irCount = 0;
+            s_mb.hrCount = 0;
+            XPrintf("XGuiWindowDemo: modbus regpoll=off (DI/COIL only)\n");
         }
     }
     mb_masterRebuildGrids();

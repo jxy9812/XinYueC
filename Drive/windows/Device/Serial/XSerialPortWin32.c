@@ -117,6 +117,14 @@ typedef struct XDeviceSerialPortWin32Context
      * 已释放内存上解引用（2026-11-01「主站点击断开即崩」回归，cdb 实锤
      * 崩点 processOneCompletion+0x77 读 ctx->type）。 */
     bool m_closing;                   /**< 关闭拆除中（禁续挂+启用确定性回收）。 */
+    /* ---- 异步读补挂（2026-12-01 485 长稳根修）----
+     * 串口出错（CE_FRAME/CE_RXOVER）或驱动瞬时拒绝时，ReadFile 会立即失败；
+     * 原实现直接放弃 ⇒ 再也没有读在途 ⇒ RX 永久停摆。现在：
+     *   ① 完成包带错 ⇒ ClearCommError 后立即续挂；
+     *   ② 写路径（每个 Modbus 请求都会写）顺带检查，读没挂上就补挂。
+     * 全程事件驱动，不引入周期轮询；真死链由 RTU 的连续超时看门狗重开。 */
+    uint32_t m_readArmFailCount;      /**< ReadFile 立即失败的累计次数（诊断）。 */
+    uint32_t m_readZeroStreak;        /**< 连续「成功但 0 字节」完成数：防驱动空闲空转风暴。 */
 } XDeviceSerialPortWin32Context;
 
 static XDeviceSerialPortWin32Context* win32Context(XFd fd)
@@ -148,7 +156,30 @@ static bool xspw32_readCompletion(XEventContext_IOCP* context, void* userData)
     if (!owner) return false;
     bytes = context->finishedBytes;
     owner->m_readPending = false;
+    /* 完成包带错误（CE_FRAME/CE_RXOVER/CE_OVERRUN 等）时，驱动会把端口
+     * 卡在错误态：不 ClearCommError 的话下一次 ReadFile 可能立即失败、
+     * 从此再没有读在途 ⇒ RX 永久停摆。这里先清错误再续挂。 */
+    if (!context->completed || context->nativeError != ERROR_SUCCESS) {
+        DWORD errors = 0;
+        COMSTAT status;
+        memset(&status, 0, sizeof(status));
+        (void)ClearCommError(owner->m_handle, &errors, &status);
+    }
     xspw32_deliver(owner, bytes);
+    /* [2026-12-01] 防驱动空闲 0 字节完成风暴：连续 64 次成功但 0 字节
+     * 就先不重挂，等下一笔写（每个 Modbus 请求都会写）再补挂。正常
+     * 情况下新 COMMTIMEOUTS 会让读挂起等数据，此分支只是驱动不守规矩
+     * 时的止损；宁可让本回合超时重试，也不烧满 CPU 把业务拍饿死。 */
+    if (bytes == 0 && context->completed &&
+        context->nativeError == ERROR_SUCCESS) {
+        if (++owner->m_readZeroStreak > 64) {
+            if (owner->m_readZeroStreak == 65)
+                XPrintf("[XSerial] 连续 0 字节读完成超过 64 次，暂停重挂等待写路径\n");
+            return false;
+        }
+    } else {
+        owner->m_readZeroStreak = 0;
+    }
     /* 常驻读续挂：读始终在途 ⇒ 下一批数据到达即产生完成包。 */
     xspw32_armRead(owner);
     return false;
@@ -195,7 +226,24 @@ static void xspw32_armRead(XDeviceSerialPortWin32Context* owner)
     ok = ReadFile(owner->m_handle, owner->m_readBuffer,
                   (DWORD)XSPW32_READ_CHUNK, NULL,
                   &owner->m_readContext.base.overlapped);
-    if (!ok && GetLastError() != ERROR_IO_PENDING) return; /* 读失败 */
+    if (!ok && GetLastError() != ERROR_IO_PENDING) {
+        /* [485 长稳 2026-12-01] 立即失败（驱动错误态/端口被拔出）：
+         * 先清串口错误；本函数不再自己重试，由**写路径**在下一个 Modbus
+         * 请求发出时补挂（事件驱动，不新增周期轮询）。原实现直接 return
+         * 且没有补挂入口 ⇒ RX 永久停摆（上层只看到请求全超时）。 */
+        DWORD lastError = GetLastError();
+        DWORD errors = 0;
+        COMSTAT status;
+        memset(&status, 0, sizeof(status));
+        (void)ClearCommError(owner->m_handle, &errors, &status);
+        ++owner->m_readArmFailCount;
+        if (owner->m_readArmFailCount <= 3)
+            XPrintf("[XSerial] 常驻读挂起失败（第 %u 次，错误=%lu），"
+                    "下一笔写时补挂\n",
+                    (unsigned)owner->m_readArmFailCount,
+                    (unsigned long)lastError);
+        return;
+    }
     owner->m_readPending = true;                            /* 等完成包 */
 }
 
@@ -234,8 +282,15 @@ bool XDeviceSerialPort_platformArmReadable(XFd fd,
     context->m_base.m_readableCtx = ctx;
     if (!context->m_overlapped) return false;
     if (!xspw32_associate(context)) return false;
-    if (!context->m_readPending) xspw32_armRead(context);
-    return true;
+    if (!context->m_readPending) {
+        context->m_readZeroStreak = 0;
+        xspw32_armRead(context);
+    }
+    /* [2026-12-01] 常驻读没挂上（ReadFile 立即失败/驱动错误态）⇒ 不能
+     * 假装事件驱动已就绪：返回 false 让通用层起毫秒级轮询兜底，等写路径
+     * 补挂成功后下一次 rxArm 再切回事件驱动。原实现无条件 return true
+     * ⇒ 通用层以为有内核唤醒，实际没有任何读在途 ⇒ RX 永久停摆。 */
+    return context->m_readPending;
 }
 
 void XDeviceSerialPort_platformDisarmReadable(XFd fd)
@@ -391,7 +446,21 @@ bool XDeviceSerialPort_platformOpen(XFd fd, const XString* portName)
     context->m_haveOriginalTimeouts = GetCommTimeouts(context->m_handle,
                                                        &context->m_originalTimeouts) != FALSE;
     memset(&timeouts, 0, sizeof(timeouts));
-    timeouts.ReadIntervalTimeout = MAXDWORD;
+    if (context->m_overlapped) {
+        /* [2026-12-01 实锅] 原实现套用同步兜底的「立即返回」组合
+         * （ReadIntervalTimeout=MAXDWORD，两个总超时=0）。对 overlapped
+         * 常驻读，驱动在总线空闲时会**立即以 0 字节完成** ⇒ 完成回调
+         * xspw32_readCompletion 又立刻重挂 ⇒ 100% CPU 空转风暴，最终把
+         * 200ms 业务拍/倒计时饿死（cdb 栈：readCompletion→armRead→memset
+         * 循环，CPU 1001s/1002s）。改用 MSDN 给 overlapped 的等待组合：
+         * 有数据立即返回；无数据则一直等到至少 1 字节到达。 */
+        timeouts.ReadIntervalTimeout = MAXDWORD;
+        timeouts.ReadTotalTimeoutMultiplier = MAXDWORD;
+        timeouts.ReadTotalTimeoutConstant = MAXDWORD - 1;
+    } else {
+        /* 同步兜底：立即返回已有字节（2ms 轮询口径，保持原行为）。 */
+        timeouts.ReadIntervalTimeout = MAXDWORD;
+    }
     if (!SetCommTimeouts(context->m_handle, &timeouts) ||
         !SetupComm(context->m_handle, (DWORD)context->m_base.m_readBufferSize,
                    (DWORD)context->m_base.m_readBufferSize) || !win32ApplyConfig(context)) {
@@ -501,6 +570,11 @@ int64_t XDeviceSerialPort_platformRead(XFd fd, void* buffer, int64_t size)
             XRingBuffer_available(context->m_base.m_readBuffer) > 0)
             return (int64_t)XRingBuffer_read(context->m_base.m_readBuffer, buffer,
                                               (size_t)size);
+        /* [2026-12-01] 接收环空且没有在途读（armRead 曾立即失败，通用层
+         * 因此开了毫秒轮询兜底）：在轮询路径上补挂，挂上后数据由完成包
+         * 立即送达；不在这里直接 ReadFile（overlapped 句柄必须带 OVERLAPPED）。 */
+        if (!context->m_readPending && !context->m_closing)
+            xspw32_armRead(context);
         return 0;
     }
     if (!ReadFile(context->m_handle, buffer, (DWORD)size, &done, NULL)) return -1;
@@ -516,6 +590,18 @@ int64_t XDeviceSerialPort_platformWrite(XFd fd, const void* data, int64_t size)
         /* OVERLAPPED 句柄：写必须带 OVERLAPPED。提交后等完成，保持改造前
          * 「写完才返回」的同步语义（写完成包由 xspw32_writeCompletion 消费）。 */
         BOOL ok;
+        /* [485 长稳 2026-12-01] 写路径顺带补挂常驻读：串口出错后
+         * ReadFile 可能立即失败（armRead 只能报失败不能自己死循环重试），
+         * 而每个 Modbus 请求都会写——这里就是最自然的异步补挂时机。
+         * 不引入周期轮询，也不额外占定时器。 */
+        if (!context->m_readPending && !context->m_closing) {
+            context->m_readZeroStreak = 0;
+            xspw32_armRead(context);
+        }
+        /* 上一笔写未收口时**不得复用**同一个 OVERLAPPED（内核可能仍持有）
+         * ⇒ 直接拒绝本次写。上层会按写失败收口本回合，等完成包把
+         * pending 清掉后恢复。 */
+        if (context->m_writePending) return -1;
         memset(&context->m_writeContext.base.overlapped, 0, sizeof(OVERLAPPED));
         context->m_writeContext.base.overlapped.hEvent = context->m_writeEvent;
         context->m_writeContext.base.type = XEventContextType_Type_File;
@@ -534,10 +620,19 @@ int64_t XDeviceSerialPort_platformWrite(XFd fd, const void* data, int64_t size)
                 context->m_writePending = false;
                 return -1;
             }
+            /* [2026-12-01] 原实现 GetOverlappedResult(bWait=TRUE) 会**无限
+             * 阻塞事件循环**：USB-485 掉线/驱动挂起时写完成永不到达 ⇒ 整个
+             * 进程卡死（界面也不刷新）。改为 1s 有界等待；超时则 CancelIoEx
+             * 并返回 -1（完成包仍由回调消费，pending 不在这里强清，避免
+             * 关闭时释放仍被内核持有的 OVERLAPPED）。 */
+            if (WaitForSingleObject(context->m_writeEvent, 1000) != WAIT_OBJECT_0) {
+                (void)CancelIoEx(context->m_handle,
+                                 &context->m_writeContext.base.overlapped);
+                return -1;
+            }
             if (!GetOverlappedResult(context->m_handle,
                                      &context->m_writeContext.base.overlapped,
-                                     &done, TRUE)) {
-                context->m_writePending = false;
+                                     &done, FALSE)) {
                 return -1;
             }
             /* 异步写：完成包已排入完成端口，由 xspw32_writeCompletion 消费。 */

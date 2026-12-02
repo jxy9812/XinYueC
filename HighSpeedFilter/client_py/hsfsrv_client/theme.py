@@ -2052,10 +2052,51 @@ QPushButton#HsfNavItem:checked {
     color: %(accent_line)s;
     font-weight: bold;
 }
+QPushButton#HsfNavSubItem {
+    background-color: transparent;
+    border: none;
+    border-radius: 4px;
+    padding: 8px 12px;
+    text-align: left;
+    color: %(text)s;
+}
+QPushButton#HsfNavSubItem:hover {
+    background-color: %(hover_bg)s;
+}
+QPushButton#HsfNavSubItem:checked {
+    background-color: %(nav_sel)s;
+    color: %(accent_line)s;
+    font-weight: bold;
+}
+QPushButton#HsfNavGroup {
+    background-color: %(group_bg)s;
+    border: none;
+    border-radius: 4px;
+    padding: 8px 12px;
+    text-align: left;
+    color: %(text)s;
+    font-weight: bold;
+}
+QPushButton#HsfNavGroup:hover {
+    background-color: %(hover_bg)s;
+}
+QPushButton#HsfNavGroup:checked {
+    background-color: %(nav_sel)s;
+    color: %(accent_line)s;
+}
 """ % {"nav_bg": _chrome("nav_bg"), "hover_bg": _tok("hover_bg"),
        "nav_sel": _chrome("nav_sel"),
        "accent_line": _tok("accent_line"),
-       "text": _tok("text"), "caption": _tok("border")}
+       "text": _tok("text"), "caption": _tok("border"),
+       # [设置页目录一级组 2026-11-30] 只被 settings_toc 的分组按钮用到
+       # （主导航树没有 HsfNavGroup ⇒ 不受影响）：常底色与条目区分 + 粗体。
+       # [设置页目录三级小节条目 2026-12-01] HsfNavSubItem 也只被
+       # settings_toc 用到（主导航树没有它 ⇒ 不受影响）：底样式照抄
+       # HsfNavItem（透明底/hover/选中高亮）——原先只认识
+       # HsfNavItem/HsfNavGroup，不补的话三级按钮会按平台默认样式画成
+       # 灰色凸起按钮；缩进（padding-left 48px）由 settings_toc.build()
+       # 的**后写**追加规则给（与二级 28px 同一机制：同特异性后者胜出）。
+       "group_bg": _tok("header_bg")}
 
 
 def card_qss():

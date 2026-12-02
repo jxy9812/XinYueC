@@ -35,6 +35,50 @@ def mono_to_epoch_ms(ms):
         return int(ms)
 
 
+#: 铭牌额定点 Hz→rpm 换算系数（现场实测 50Hz ≈ 1440rpm ⇒ 28.8 rpm/Hz）。
+#: 主页搅拌泵卡、变频器详情、网页主页**同一份**（原主页 Homepage 与 VfdPage
+#: 各写一份 1440/50，详情页漏了稳态对齐 ⇒ 两页转速差 1rpm，见 vfd_display_rpm）。
+VFD_RPM_PER_HZ = 1440.0 / 50.0
+
+
+def vfd_display_rpm(vfd, rpm_per_hz=None):
+    """变频器「显示转速」（rpm；None = 无数据）——**三处 UI 共用的唯一口径**。
+
+    [取值优先级] ① 服务端 `speedRpm`（设备层按额定点由输出频率换算）；
+    ② 老服务端缺该字段 ⇒ 按输出频率 × 额定点本地换算；③ 都没有 ⇒ None。
+
+    [稳态对齐给定 2026-11-25 用户实报「设定 600 转，主界面显示 599」]
+    变频器给定是百分比量（0x1000，0.01% 档），而输出频率回读可能落在
+    20.80Hz ⇒ 600rpm 换算成 599.0rpm（**不是显示截断**，是 0.1Hz 级量化）。
+    VFD 本身没有转速传感器，这个换算值本就带 ±1rpm 级量化误差 ⇒ 当
+    **运行中且已在给定附近**（≤max(2rpm, 1%)）时，显示**给定换算值**（用户
+    设定的那个数），避免"设 600 显示 599"被当成故障。加速/减速/停机过程
+    差值大，仍显示实际换算值（不撒谎）。
+
+    [为什么放 model 2026-11-27] 原口径只在主页 `HomePage._vfd_display_rpm`
+    与网页 `page00_home.js` 落地，变频器详情页直接用原始 `speedRpm` ⇒
+    运行中同一台泵主页 600、详情 599 两处不一致。口径必须在 model 层单点
+    定义、所有显示处共用（三端都得改，见 AGENTS 该条）。
+
+    :param rpm_per_hz: Hz→rpm 系数，缺省取铭牌 28.8。主页搅拌泵卡与变频器
+        详情页都显式传本模块常量 `VFD_RPM_PER_HZ`，与网页主页（JS 侧同名
+        系数）三端同口径；若将来某处要按服务端改过的额定点换算，传
+        `rated_rpm / rated_hz` 即可，此处只收一个系数、不认识 VFD 页面对象。
+    """
+    per_hz = float(rpm_per_hz) if rpm_per_hz else VFD_RPM_PER_HZ
+    if vfd.has("speedRpm"):
+        rpm = float(vfd.speed_rpm)
+    elif vfd.has("outputFreqHz"):
+        rpm = float(vfd.output_freq_hz) * per_hz
+    else:
+        return None
+    if vfd.has("setFreqHz") and bool(getattr(vfd, "running", False)):
+        target = float(vfd.set_freq_hz) * per_hz
+        if target > 0 and abs(rpm - target) <= max(2.0, abs(target) * 0.01):
+            return target
+    return rpm
+
+
 def _f_or_none(value):
     """宽松取数值：能 float 就 float，不能就 None（**不抛**）。
 
@@ -400,6 +444,14 @@ class AnalogState(object):
         self.eng_grad = {}
         self.valid_mask = 0
         self.updated_ms = 0
+        #: [压差来源 2026-11-30] 服务端算好的压差（dpSrc/dp/dpNote/dpLo+dpHi）：
+        #: dp_src = "analog"（直接取压差计）| "difference"（进水−出水）。
+        #: **缺键（老服务端）= 空串** ⇒ 首页压差栏完全走旧的按名找通道路径，
+        #: 不伪造；dp_value = None（服务端算不出差值时不下发 dp ⇒ 显示 "--"）。
+        self.dp_source = ""
+        self.dp_value = None
+        self.dp_note = ""
+        self.dp_range = None
 
     def apply(self, doc):
         n = int(doc.get("n", 0) or 0)
@@ -452,6 +504,27 @@ class AnalogState(object):
         self.eng_name, self.eng_note = name, note
         self.eng_lo, self.eng_hi = lo_map, hi_map
         self.eng_grad = grad_map
+        # [压差来源 2026-11-30] dpSrc 出现即"本帧明确了压差口径"⇒ 先把
+        # 上一拍的值/说明清回空（服务端压差读不到时只发 dpSrc 不发 dp，
+        # app.encode_analog: 缺 dp 键=无数据）；本帧 dp/dpNote 有键再回填。
+        # 与 e/en/lo/hi 整帧重建同口径——否则首拍成功后任一路失效会永远
+        # 显示最后的旧差值（独立复核实抓）。dpLo/dpHi 成对且 hi>lo 才成量程。
+        _dp_src = doc.get("dpSrc")
+        if _dp_src is not None:
+            self.dp_source = str(_dp_src or "")
+            self.dp_value = None
+            self.dp_note = ""
+        _dp = doc.get("dp")
+        if _dp is not None:
+            self.dp_value = int(_dp or 0) / 1000.0
+        _dp_note = doc.get("dpNote")
+        if _dp_note is not None:
+            self.dp_note = str(_dp_note or "")
+        _dp_lo = doc.get("dpLo")
+        _dp_hi = doc.get("dpHi")
+        if _dp_lo is not None and _dp_hi is not None:
+            lo, hi = int(_dp_lo or 0) / 1000.0, int(_dp_hi or 0) / 1000.0
+            self.dp_range = (lo, hi) if hi > lo else None
         self.updated_ms = _now_ms()
 
     def is_fresh(self, stale_ms=5000):
@@ -834,6 +907,11 @@ class FlowMeterSideState(object):
         self.speed = 0.0
         self.forward_total = 0.0
         self.reverse_total = 0.0
+        #: [产水量/清洗量 2026-12-01] 服务端按实例统计归属累加的长期总量
+        #: （m³）；**缺键 = None**（老服务端没这两项）——不是 0，界面显示
+        #: "--"（"没数据"与"累计为 0"必须分开）。
+        self.produce_total = None
+        self.clean_total = None
         self.flow_unit = 0xFF
         self.total_unit = 0xFF
         self.alarms = 0
@@ -860,6 +938,15 @@ class FlowMeterSideState(object):
         self.filter_velocity_mh = (float(doc.get("filterVelocityMh"))
                                    if isinstance(doc.get("filterVelocityMh"),
                                                  (int, float)) else None)
+        # [产水量/清洗量 2026-12-01] 每帧重新解析：缺键 ⇒ None（**不沿用
+        # 上一帧的旧值**，与滤速同口径）。bool 不算数值（True/False 会被
+        # isinstance(..., int) 接受）。
+        for _key, _attr in (("produceTotal", "produce_total"),
+                            ("cleanTotal", "clean_total")):
+            _val = doc.get(_key)
+            setattr(self, _attr,
+                    float(_val) if isinstance(_val, (int, float))
+                    and not isinstance(_val, bool) else None)
         self.valid = bool(doc.get("valid", False))
         self.stale_ms = int(doc.get("staleMs", 5000) or 5000)
         self.updated_ms = _now_ms()
@@ -891,7 +978,6 @@ class FlowMeterState(object):
     def __init__(self):
         #: side -> FlowMeterSideState（**每侧只留最近一帧**）。
         self.sides = {}
-
     def apply(self, doc):
         side = int(doc.get("side", 0) or 0)
         if side not in (SIDE_A, SIDE_B):
@@ -956,6 +1042,18 @@ class FlowMeterState(object):
     def reverse_total(self):
         st = self.pick()
         return st.reverse_total if st is not None else 0.0
+
+    #: [产水量/清洗量 2026-12-01] 挑不到侧/该侧缺键 ⇒ **None**（不是 0）
+    #: ——界面据此显示 "--"，不把"服务端没给"说成"累计为 0"。
+    @property
+    def produce_total(self):
+        st = self.pick()
+        return st.produce_total if st is not None else None
+
+    @property
+    def clean_total(self):
+        st = self.pick()
+        return st.clean_total if st is not None else None
 
     @property
     def flow_unit(self):

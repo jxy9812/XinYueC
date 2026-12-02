@@ -376,6 +376,8 @@ FodyWeavers.xsd
 CMakeCache.txt
 CMakeFiles/
 cmake_install.cmake
+# 例外：仓库根的 CMake_Install.cmake 是安装规则模板（不是 cmake 生成物）
+!CMake_Install.cmake
 Makefile
 *.a
 *.so
@@ -478,7 +480,9 @@ Tools/grade_blank.ps1
 Tools/bisect_drag.ps1
 Tools/_*.txt
 %T%
-diag/
+# [2026-12-02 修正] 只挡仓库根的临时 diag/；Tools/windows/diag/ 是诊断脚本
+# （源码，已入库），不能被整片忽略。
+/diag/
 
 # Windows NUL device redirect artifact
 nul
@@ -608,11 +612,12 @@ verify/wt/
 HighSpeedFilter/client_py/hsfsrv_client/bin/
 HighSpeedFilter/client_py/tools/xlsx_bridge/build/
 
-# 段错误 core 转储（调试即弃；core_pattern=core 时按 cwd 落盘）
-core
+# 段错误 core 转储（调试即弃）
+# [2026-12-02 修正] 原来写 `core`：Windows 忽略匹配**不区分大小写** ⇒ 把
+# Drive/*/Core/ 这些**源码目录**整片忽略了（新文件永远进不了库）。改成只
+# 挡仓库根的 core 与 core.<pid> 转储；Core/ 源码目录不再受牵连。
+/core
 core.[0-9]*
-# 例外：Drive/windows/Core 是源码目录（平台层 IO ring），不是 core 转储
-!Drive/windows/Core/
 
 # 客户端本机设置（2026-11-10 起存程序目录 cfg/，不再用注册表；
 # 每台机器各一份，不入库）

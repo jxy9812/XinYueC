@@ -82,6 +82,11 @@ def main():
     # （停设备/只报警）+ 流量计告警进报警表。
     results.append(("运行保护", run([py, "tests/test_protect.py"],
                                     "运行保护（进水泵空管超时 + 流量计告警入库）")))
+    # [压差取值来源 2026-11-30] analog=压差计模拟量（既有口径）/ difference=
+    # 压力1−压力2；配置面 fail-closed + press_value_note 权威入口 + dp 快照键
+    # + 历史列同一来源。
+    results.append(("压差取值来源", run([py, "tests/test_press_source.py"],
+                                      "压差取值来源（pressSource：analog/difference）")))
     # [滤速 2026-11-25] 瞬时流量/过滤面积 ⇒ 随流量计帧下发 m/h。
     results.append(("滤速换算", run([py, "tests/test_filter_velocity.py"],
                                     "滤速（m/h = 瞬时流量/面积 + 配置落盘）")))
@@ -250,6 +255,10 @@ def main():
     # store 线上列（末尾追加）→ 显示表达式（NULL→"--"）整条链路。
     results.append(("历史压力两列", run([py, "tests/test_history_pressure_cols.py"],
                                      "历史压力1/压力2（取值/valid 闸/改通道/落库）")))
+    # [产水量/清洗量统计 2026-12-01] 真实全栈 sim 端到端：产水/清洗累计增长、
+    # 停止定格、历史两列落库一致、遥测带键、复位不清、重启从最新历史行恢复。
+    results.append(("产水量清洗量统计E2E", run([py, "tests/test_stats_e2e.py"],
+                                          "产水量/清洗量累计（真 sim + 重启恢复）")))
     # 元门禁放最后：此时上面所有 test_*.py 都已注册，扫差集才能全绿。
     results.append(("孤儿测试元门禁", run([py, "tests/test_no_orphans.py"],
                                      "所有 test_*.py 都注册进 run_all（防静默腐化）")))

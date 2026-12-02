@@ -324,7 +324,15 @@ class AutoContext(object):
         换算链，避免自动循环拿"mA 原始值"当阈值比。
         [2026-11-27 工作流] 原实现写死 CH0：改通道后返回 None ⇒ 压差保护
         不动作、组合循环按压差切相永不触发。
+        [2026-11-30 委托权威入口] app.press_mpa()（press_value_note）按
+        cfg.analog.press_source 取数：analog=压差计模拟量（与本函数逐位
+        等价）；difference=压力1−压力2。循环切相的压差阈值必须跟用户选的
+        来源走，不能停在压差计单源。下面的按名查表实现**只保留给老测试的
+        假 app**（无 press_mpa 方法）。
         """
+        fn = getattr(self._app, "press_mpa", None)
+        if callable(fn):
+            return fn()
         ai = getattr(self._app, "analog", None)
         if ai is None:
             return None
@@ -741,6 +749,24 @@ class AutoController(object):
         #: 停止/急停时把这一段结算进累计（多次运行**累计**而非单次）。
         self._run_accum_ms = 0
         self._run_start_ms = 0
+        # ---- 产水量/清洗量**长期累计**（2026-12-01 用户口径）----
+        # 流量计的正累计值按**当前模式的统计归属**记入产水量或清洗量：
+        #   · `_produce_total` / `_clean_total` = 已结算的长期累计（m³）；
+        #   · `_stat_mode` = 当前归属（proto.AUTO_STAT_MODE_*；none=不计）；
+        #   · `_stat_committed` = 本段开始时对应累计的**起点值**；
+        #   · `_stat_zero` = 本段开始时流量计正累计读数（表复位/断线恢复时
+        #     重新对齐）；`_stat_delta()` 用「当前读数 − 零点」算本段增量。
+        # `_stat_stale` = 上一次读流量计失败（离线/无值）⇒ 恢复后先重新
+        # 对齐零点，**不把断线期间表走过的量算进来**（那段时间不属于任何
+        # 模式，算进去就是虚假产量）。`_stat_last_delta` = 最近一次成功
+        # 算出的本段增量：读不到时**冻结**在它上面（累计停住而不是回落到 0）。
+        self._produce_total = 0.0
+        self._clean_total = 0.0
+        self._stat_mode = proto.AUTO_STAT_MODE_NONE
+        self._stat_zero = None
+        self._stat_committed = 0.0
+        self._stat_last_delta = 0.0
+        self._stat_stale = False
         #: 全停动作的投递记录（诊断：最近一次触发的批次序号）。
         self._stop_all_seq = 0
         #: [按钮灯 2026-11-24] 本次全停是否发了"关阀复位"命令、阀是否
@@ -832,6 +858,13 @@ class AutoController(object):
         #: 人按停止＝暂停 ⇒ **保留**（再启动续跑不清零）；复位与「轮次跑完
         #: 自动停止」⇒ 归 0（下次启动第 1 轮）。
         self._cycle_round = 0
+        #: **触发持续时间计时**（2026-12-01 用户「瞬时误差值不该触发切换」）：
+        #: 键 = "press"/"press1"/"press2"/"turb1"/"turb2"，值 = 该触发
+        #: **连续满足**的起始时刻（单调毫秒）。命中但未计满时保留继续观察，
+        #: 非 hit / 读不到值（None）即清零重计；换相/复位/停止（暂停）清空
+        #: ⇒ 恢复/换相后重新计时（安全侧）。hold=0 时计时照样记但不影响
+        #: 判定（0>=0 恒真，与既有无去抖同拍切完全一致）。
+        self._cycle_trig_since = {}
         # ---- 暂停态（停止＝暂停）2026-11-19 用户口径 ----
         #: 「自动模式下**不管是哪个模式运行**，按下停止后都要**保留停止时候
         #: 的状态**，之后按启动是**继续运行**，而不是从头开始，**特别是
@@ -1026,6 +1059,9 @@ class AutoController(object):
         else:
             # [单模式 2026-11-27] 不在组合循环里 ⇒ 轮次不可用（0）。
             self._cycle_round = 0
+        # [产量/清洗量累计 2026-12-01] 运行真的起来了才起算本模式的统计段
+        # （续跑也一样：此时 self.mode 已是续跑的那一步）。
+        self._stat_enter(self.mode)
         self._begin_mode_phase()
         self._sync_station()
         return True
@@ -1101,6 +1137,11 @@ class AutoController(object):
         else:
             # 单模式没有阶段定时（跑多久由人按停止决定）⇒ 无已用时长可留。
             self._pause_elapsed_ms = 0
+        # [触发持续时间计时清零 2026-12-01] 暂停不保留"触发已连续满足多久"
+        #（那不是暂停态要记的四样之一）⇒ 停止即清；续跑恢复后**重新计时**
+        #（安全侧——停机窗口里工况已变，旧计时带过去会把"未观察过连续性"
+        # 的切换放行）。
+        self._cycle_trig_since = {}
         self._log("自动运行：已暂停（模式[%s]%s，已用 %d ms 保留）"
                   % (self._mode_name_of(self._pause_root),
                      ("阶段[%s]" % self._instance_title_of(
@@ -1197,6 +1238,9 @@ class AutoController(object):
                     "stir_switch_policy") or proto.AUTO_SWITCH_POLICY_DEF),
                 proto.AUTO_MODE_INLET_SWITCH: str(inst.get(
                     "inlet_switch_policy") or proto.AUTO_SWITCH_POLICY_DEF),
+                # [产量/清洗量归属 2026-12-01] 逐实例配置（空串 = 按模式 id
+                # 推导缺省，见 proto.resolve_stat_mode）。
+                proto.CYCLE_INST_STAT_MODE: str(inst.get("stat_mode") or ""),
             }
         return self.ctx.auto_mode_config(mode)
 
@@ -1327,6 +1371,9 @@ class AutoController(object):
         本轮是组合模式就在收尾把 self.mode 还原为 "auto"。
         """
         was_cycle = (self._cycle_root == proto.AUTO_MODE_AUTO)
+        # [产量/清洗量累计 2026-12-01] 停止（人按停止/切模式/故障停机/轮次
+        # 跑完都走这里）⇒ 结算当前统计段（幂等：不在段内直接返回）。
+        self._stat_leave()
         # [阀复位配置要先于 mode 还原读取 2026-11-16 审计] 组合循环里
         # self.mode 是**当前子阶段**，「停止时是否关阀复位」按子阶段配置
         # 取（2026-11-12 逐模式口径）；而下面还原粘性会把 mode 改回 "auto"
@@ -1395,6 +1442,174 @@ class AutoController(object):
             if now > self._run_start_ms:
                 total += now - self._run_start_ms
         return int(total)
+
+    # ---- 产水量 / 清洗量长期累计（2026-12-01 用户定案）----
+    #
+    # [口径] 流量计的**正累计**值按当前模式的统计归属（逐实例 statMode，
+    # 空串按模式 id 推导：产水→产水量、反洗/顺洗→清洗量、其余不记）记入
+    # 两个长期累计。累计是**长期**的：模式换相/停止/急停只"结算"不"
+    # 清零"；人工复位（reset）也**不清**（那是"确认现场"，不是"清账"）。
+    #
+    # [为什么不用"停止时的表读数 − 启动时的表读数"] 停止那一刻若流量计
+    # 离线/无值，差值会算错（拿上一次的旧读数）；故运行中每拍都按
+    # 「当前读数 − 零点」记 live，结算时把它并进 committed。
+
+    def set_stat_totals(self, produce, clean):
+        """启动恢复：把最新历史行里的两个长期累计灌进来（App 调用）。
+
+        [只在启动路径调用] 服务端重启后累计不归零（历史行是唯一事实
+        源）。非法值按 0 处理（坏库行不能让服务端起不来）。
+        """
+        def _num(value):
+            try:
+                return max(0.0, float(value))
+            except (TypeError, ValueError):
+                return 0.0
+
+        self._produce_total = _num(produce)
+        self._clean_total = _num(clean)
+        # 若当前已有统计段（正常启动路径没有），起点值跟着新总量走：
+        # 零点清空 ⇒ 下一拍读到表读数时重新对齐（不把旧零点之前的量重算）。
+        if self._stat_mode == proto.AUTO_STAT_MODE_PRODUCE:
+            self._stat_committed = self._produce_total
+            self._stat_zero = None
+            self._stat_last_delta = 0.0
+            self._stat_stale = False
+        elif self._stat_mode == proto.AUTO_STAT_MODE_CLEAN:
+            self._stat_committed = self._clean_total
+            self._stat_zero = None
+            self._stat_last_delta = 0.0
+            self._stat_stale = False
+
+    def _stat_flowmeter(self):
+        """流量计设备对象（未装配 ⇒ None）。"""
+        app = getattr(self.ctx, "_app", None)
+        return getattr(app, "flowmeter", None)
+
+    def _stat_reading(self):
+        """流量计**正累计**当前读数（m³）；离线/无值/异常 ⇒ None。
+
+        [不抛] 本方法在 tick（遥测/历史快照）里每拍调用一次；tick 里
+        抛一条异常 = 本拍逻辑中断（AGENTS：tick 异常等于停摆）⇒ 设备对象
+        的任何怪状态都只按"读不到"处理。
+        """
+        try:
+            fm = self._stat_flowmeter()
+            if fm is None or not getattr(fm, "online", False):
+                return None
+            raw = getattr(fm, "forward_total", None)
+            if raw is None:
+                return None
+            return float(raw)
+        except Exception:                           # noqa: BLE001
+            return None
+
+    def _stat_mode_for_mode(self, mode):
+        """某模式/实例的**统计归属**（produce/clean/none）。"""
+        cfg = self._mode_cfg_for(mode) or {}
+        return proto.resolve_stat_mode(cfg, mode)
+
+    def _stat_delta(self):
+        """本统计段内流量计正累计的**增量**（m³；读不到 ⇒ 0）。
+
+        [三个边界]
+          · 读不到（离线/无值）⇒ **冻结**在最近一次成功增量上，并记
+            `_stat_stale`：恢复后把冻结值并入 committed、**重新对齐零点**，
+            断线期间表走过的量不算进任何模式（那不是本模式的产出）；
+          · 零点未定 ⇒ 以当前读数为零点、增量为 0（进入模式时流量计还没
+            上报）；
+          · 表复位（读数**回落**）⇒ 先把已算出的增量并入 committed，再以
+            新读数为零点、增量为 0（表清零不代表产量清零）。
+        """
+        cur = self._stat_reading()
+        if cur is None:
+            self._stat_stale = True
+            return self._stat_last_delta
+        if self._stat_zero is None:
+            self._stat_zero = cur
+            self._stat_stale = False
+            self._stat_last_delta = 0.0
+            return 0.0
+        if self._stat_stale:
+            # 断线恢复：断线前已走的量并入 committed；零点对齐到当前读数。
+            self._stat_committed += self._stat_last_delta
+            self._stat_zero = cur
+            self._stat_stale = False
+            self._stat_last_delta = 0.0
+            return 0.0
+        if cur < self._stat_zero - 0.001:
+            # 表复位：已走的量并入 committed，零点对齐到复位后的读数。
+            self._stat_committed += self._stat_last_delta
+            self._stat_zero = cur
+            self._stat_last_delta = 0.0
+            return 0.0
+        self._stat_last_delta = max(0.0, cur - self._stat_zero)
+        return self._stat_last_delta
+
+    def _stat_leave(self):
+        """结算当前统计段（模式换相/停止/急停/中止时调用；**幂等**）。
+
+        [幂等] 当前不在统计段（`_stat_mode=none`）⇒ 直接返回，不重复扣减
+        —— stop() 会被多条路径调用（普通停止/切模式/轮次跑完/故障停机），
+        结算只能发生一次。
+        [为什么先算 delta 再取 committed] `_stat_delta()` 在断线恢复/表复位
+        时会把已走的增量并进 `_stat_committed`（返回 0）⇒ 必须先调用它、
+        再取 committed，否则 Python 先取了旧的 committed 值（左侧操作数
+        先求值）⇒ 恢复那一拍累计**回落**。
+        """
+        mode = self._stat_mode
+        if mode not in (proto.AUTO_STAT_MODE_PRODUCE,
+                        proto.AUTO_STAT_MODE_CLEAN):
+            self._stat_last_delta = 0.0
+            return
+        delta = self._stat_delta()
+        live = self._stat_committed + delta
+        if mode == proto.AUTO_STAT_MODE_PRODUCE:
+            self._produce_total = live
+        else:
+            self._clean_total = live
+        self._stat_mode = proto.AUTO_STAT_MODE_NONE
+        self._stat_zero = None
+        self._stat_committed = 0.0
+        self._stat_last_delta = 0.0
+        self._stat_stale = False
+
+    def _stat_enter(self, mode):
+        """进入某模式的统计段：先结算上一段，再按本模式归属重新起算。"""
+        # [产量/清洗量累计 2026-12-01] 清零本段增量（按新归属重新起算）。
+        self._stat_leave()
+        self._stat_stale = False
+        self._stat_last_delta = 0.0
+        self._stat_mode = self._stat_mode_for_mode(mode)
+        if self._stat_mode == proto.AUTO_STAT_MODE_PRODUCE:
+            self._stat_committed = float(self._produce_total)
+        elif self._stat_mode == proto.AUTO_STAT_MODE_CLEAN:
+            self._stat_committed = float(self._clean_total)
+        else:
+            # 不归属（放水等）⇒ 不记；零点留空，避免误算。
+            self._stat_committed = 0.0
+            self._stat_zero = None
+            return
+        # 零点取"进入这一刻"的读数；此刻读不到 ⇒ None，下一拍成功读到
+        # 时由 `_stat_delta` 重新对齐（不把进入之前的量算进来）。
+        self._stat_zero = self._stat_reading()
+
+    def stat_totals(self):
+        """当前**产水量 / 清洗量**（m³；运行中的一段按实时增量算进去）。
+
+        返回值给遥测（produceTotal/cleanTotal）与历史行（produce_total/
+        clean_total）用 —— 同一次调用里 `_stat_delta` 的副作用（对齐零点）
+        只影响下一次读数，不影响本次返回值。
+        """
+        produce = float(self._produce_total)
+        clean = float(self._clean_total)
+        if self._stat_mode == proto.AUTO_STAT_MODE_PRODUCE:
+            delta = self._stat_delta()      # 先算（可能把增量并进 committed）
+            produce = self._stat_committed + delta
+        elif self._stat_mode == proto.AUTO_STAT_MODE_CLEAN:
+            delta = self._stat_delta()
+            clean = self._stat_committed + delta
+        return (produce, clean)
 
     def settle_on_exit(self):
         """进程退出收尾：把"正在跑的这一段"结算并落盘（对齐 C shutdown）。
@@ -1945,6 +2160,9 @@ class AutoController(object):
         first = not self._estop_latched
         self._estop_latched = True
         self._running = False
+        # [产量/清洗量累计 2026-12-01] 急停不走 stop() ⇒ 这里同样结算统计段
+        # （急停后流量计可能还在走，不结算就会把别的时段的量算进本模式）。
+        self._stat_leave()
         self.phase = self.PHASE_ESTOP
         # [累计运行时长结算 2026-11-12] 急停同样结束"正在运行"这一段。
         self._settle_run_time()
@@ -2021,6 +2239,9 @@ class AutoController(object):
         # [顶层循环次数 2026-11-27] 复位 ⇒ 轮次归 0（下次启动从第 1 轮开始；
         # 「轮次跑完自动停止」走同一个清零口径，见 `_finish_cycle_rounds`）。
         self._cycle_round = 0
+        # [触发持续时间计时清零 2026-12-01] 复位 = 人工确认现场、流程从头
+        # 重来 ⇒ 触发的连续满足计时一并清掉（下次启动重新起算，安全侧）。
+        self._cycle_trig_since = {}
         if had_pause:
             self._log("自动运行：已复位，暂停态与循环阶段记忆清空"
                       "（下次从头开始）")
@@ -2581,11 +2802,18 @@ class AutoController(object):
           · **压力2 触发**（press2Enabled）：同上（新）；
           · **定时触发**（timerEnabled）：本实例已耗时 ≥ timerMinutes 就切；
           · **固定顺序 压差→压力1→压力2→定时**：同拍多命中取靠前者
-            （可复现）；四个都没开 ⇒ 配置非法，**启动闸已拒**（跑不到这）。
-          · [实例触发刻意无去抖] 它是**工艺步骤**不是保护动作，且换相本身
-            有 ~10s 阀行程缓冲（与既有压差触发同口径）；同通道若启用了
-            运行保护的「压力过高保护」，protect 的 2s 去抖会先停机+锁存
-            ⇒ 线都停了，循环随控制器停止而中止（互不合并，各管各的）。
+            （可复现；配了持续时间的逐拍从靠前者起找第一个「命中且计满」
+            者）；都没开 ⇒ 配置非法，**启动闸已拒**（跑不到这）。
+          · [实例触发去抖 · 持续时间（2026-12-01）] 缺省**无去抖**——五个
+            模拟量触发的 *HoldMs 全 0 = 命中即切（既有口径，老配置零迁移）；
+            实例可配 pressHoldMs/press1HoldMs/press2HoldMs/turb1HoldMs/
+            turb2HoldMs（毫秒，上限 AUTO_CYCLE_HOLD_MS_MAX）⇒ 条件**连续
+            满足达到设定时长**才切相，中途不满足或读不到（None）清零重计
+            （2026-12-01 用户「瞬时误差值不该触发切换」）。它仍是**工艺
+            步骤**不是保护动作，且换相本身有 ~10s 阀行程缓冲（与既有压差
+            触发同口径）；同通道若启用了运行保护的「压力过高保护」，protect
+            的 2s 去抖会先停机+锁存 ⇒ 线都停了，循环随控制器停止而中止
+            （互不合并，各管各的）。
 
         [时长口径] 统一走 `_cycle_stage_limit_ms`（与表盘同一处）。
         [防御] 当前实例不在列表里 ⇒ **什么都不做**（宁可不换相也不要崩）。
@@ -2615,56 +2843,103 @@ class AutoController(object):
             self._cycle_switch(str(inst.get("mode") or ""), reason,
                                new_idx=nxt_idx)
 
+        # [持续时间去抖 2026-12-01] 「命中 + 持续」判定的理由文本后缀：
+        # 计满切相时把连续时长报出来（hold=0 不加，理由与既有逐字一致）。
+        def _hold_text(elapsed_ms, hold_ms):
+            return ("（连续 %.0f 秒）" % (elapsed_ms / 1000.0)
+                    if hold_ms > 0 else "")
+
         # ---- 触发1：压差（该实例开了才读压差计）----
         if bool(inst.get("press_enabled", False)):
             press = self.ctx.press_mpa()
             threshold = float(inst.get("press_threshold",
                                        proto.AUTO_CYCLE_PRESS_THRESHOLD_DEF))
             compare = str(inst.get("press_compare",
-                                   proto.AUTO_CYCLE_PRESS_COMPARE_DEF))
-            if press is not None:
+                                   proto.AUTO_PRESS_COMPARE_GT))
+            if press is None:
+                # 读不到 ≠ 满足 ⇒ 清该键计时（下次有值重新起算）。
+                self._cycle_trig_since.pop("press", None)
+            else:
                 hit = (press > threshold
                        if compare == proto.AUTO_PRESS_COMPARE_GT
                        else press < threshold)
+                hold_ms = int(inst.get("press_hold_ms", 0) or 0)
                 if hit:
-                    _advance("压差 %.3f MPa %s 阈值 %.3f"
-                             % (press,
-                                ">" if compare == proto.AUTO_PRESS_COMPARE_GT
-                                else "<", threshold))
-                    return
+                    # [命中] 起算/沿用连续满足计时。未计满 ⇒ 保留该键、
+                    # **不 return**，继续判下一触发（第一个「命中且计满」
+                    # 者切；既有 hold=0 时 0>=0 恒真＝立即切）。
+                    since = self._cycle_trig_since.setdefault("press",
+                                                              now_ms)
+                    if now_ms - since >= hold_ms:
+                        # 计满 ⇒ 清空计时（换相后重新计时）再切。
+                        self._cycle_trig_since = {}
+                        _advance("压差 %.3f MPa %s 阈值 %.3f%s"
+                                 % (press,
+                                    ">" if compare == proto.AUTO_PRESS_COMPARE_GT
+                                    else "<", threshold,
+                                    _hold_text(now_ms - since, hold_ms)))
+                        return
+                else:
+                    # [非 hit] 连续性被打断 ⇒ 清零重计。
+                    self._cycle_trig_since.pop("press", None)
         # ---- 触发2：压力1（None ⇒ 不判定不切）----
         if bool(inst.get("press1_enabled", False)):
             v1 = self.ctx.press_channel_mpa(1)
             thr1 = float(inst.get("press1_threshold", 1.0))
             cmp1 = str(inst.get("press1_compare",
                                 proto.AUTO_PRESS_COMPARE_GT))
-            if v1 is not None:
+            if v1 is None:
+                self._cycle_trig_since.pop("press1", None)
+            else:
                 hit = (v1 > thr1 if cmp1 == proto.AUTO_PRESS_COMPARE_GT
                        else v1 < thr1)
+                hold_ms = int(inst.get("press1_hold_ms", 0) or 0)
                 if hit:
-                    _advance("%s %.3f MPa %s 阈值 %.3f"
-                             % (proto.PRESS1_LABEL, v1,
-                                ">" if cmp1 == proto.AUTO_PRESS_COMPARE_GT
-                                else "<", thr1))
-                    return
+                    # [命中] 未计满 ⇒ 保留该键不 return（同触发1 注）。
+                    since = self._cycle_trig_since.setdefault("press1",
+                                                              now_ms)
+                    if now_ms - since >= hold_ms:
+                        self._cycle_trig_since = {}
+                        _advance("%s %.3f MPa %s 阈值 %.3f%s"
+                                 % (proto.PRESS1_LABEL, v1,
+                                    ">" if cmp1 == proto.AUTO_PRESS_COMPARE_GT
+                                    else "<", thr1,
+                                    _hold_text(now_ms - since, hold_ms)))
+                        return
+                else:
+                    # [非 hit] 清零重计。
+                    self._cycle_trig_since.pop("press1", None)
         # ---- 触发3：压力2（None ⇒ 不判定不切）----
         if bool(inst.get("press2_enabled", False)):
             v2 = self.ctx.press_channel_mpa(2)
             thr2 = float(inst.get("press2_threshold", 1.0))
             cmp2 = str(inst.get("press2_compare",
                                 proto.AUTO_PRESS_COMPARE_GT))
-            if v2 is not None:
+            if v2 is None:
+                self._cycle_trig_since.pop("press2", None)
+            else:
                 hit = (v2 > thr2 if cmp2 == proto.AUTO_PRESS_COMPARE_GT
                        else v2 < thr2)
+                hold_ms = int(inst.get("press2_hold_ms", 0) or 0)
                 if hit:
-                    _advance("%s %.3f MPa %s 阈值 %.3f"
-                             % (proto.PRESS2_LABEL, v2,
-                                ">" if cmp2 == proto.AUTO_PRESS_COMPARE_GT
-                                else "<", thr2))
-                    return
+                    # [命中] 未计满 ⇒ 保留该键不 return（同触发1 注）。
+                    since = self._cycle_trig_since.setdefault("press2",
+                                                              now_ms)
+                    if now_ms - since >= hold_ms:
+                        self._cycle_trig_since = {}
+                        _advance("%s %.3f MPa %s 阈值 %.3f%s"
+                                 % (proto.PRESS2_LABEL, v2,
+                                    ">" if cmp2 == proto.AUTO_PRESS_COMPARE_GT
+                                    else "<", thr2,
+                                    _hold_text(now_ms - since, hold_ms)))
+                        return
+                else:
+                    # [非 hit] 清零重计。
+                    self._cycle_trig_since.pop("press2", None)
         # ---- 触发4/5：浊度（2026-11-27 用户「切换条件增加出水浊度」
         #      +「进水浊度也加进去」）。idx 0=进水浊度仪 / 1=出水浊度仪；
-        #      读不到（离线/陈旧）⇒ 不判定不切（None 口径同压力）。----
+        #      读不到（离线/陈旧）⇒ 不判定不切（None 口径同压力）。
+        #      两组各自独立计时键（turb1/turb2，2026-12-01 持续去抖）。----
         for _tkey, _tidx, _tlabel in (
                 ("turb1", 0, proto.TURB1_LABEL),
                 ("turb2", 1, proto.TURB2_LABEL)):
@@ -2675,15 +2950,25 @@ class AutoController(object):
             cmp_ = str(inst.get("%s_compare" % _tkey,
                                 proto.AUTO_PRESS_COMPARE_GT))
             if ntu is None:
+                self._cycle_trig_since.pop(_tkey, None)
                 continue
             hit = (ntu > thr if cmp_ == proto.AUTO_PRESS_COMPARE_GT
                    else ntu < thr)
+            hold_ms = int(inst.get("%s_hold_ms" % _tkey, 0) or 0)
             if hit:
-                _advance("%s %.2f NTU %s 阈值 %.2f"
-                         % (_tlabel, ntu,
-                            ">" if cmp_ == proto.AUTO_PRESS_COMPARE_GT
-                            else "<", thr))
-                return
+                # [命中] 未计满 ⇒ 保留该键不 return（同触发1 注）。
+                since = self._cycle_trig_since.setdefault(_tkey, now_ms)
+                if now_ms - since >= hold_ms:
+                    self._cycle_trig_since = {}
+                    _advance("%s %.2f NTU %s 阈值 %.2f%s"
+                             % (_tlabel, ntu,
+                                ">" if cmp_ == proto.AUTO_PRESS_COMPARE_GT
+                                else "<", thr,
+                                _hold_text(now_ms - since, hold_ms)))
+                    return
+            else:
+                # [非 hit] 清零重计。
+                self._cycle_trig_since.pop(_tkey, None)
         # ---- 触发6：定时（没开 ⇒ limit=0 ⇒ 永不触发）----
         limit_ms = self._cycle_stage_limit_ms(inst)
         if limit_ms and elapsed_ms >= limit_ms:
@@ -2737,6 +3022,12 @@ class AutoController(object):
         # 轮次先归 0：自动停止后的快照要立刻报 autoRound=0（"不在循环"），
         # 而不是停在刚跑完的第 N 轮。
         self._cycle_round = 0
+        # [计时清零 2026-12-01 复核 medium] 这是全仓唯一 capture_pause=False
+        # 的 stop 调用点 ⇒ 绕过 _capture_pause 的清零；且此路径下 _advance
+        # 因回绕被拒不会走到 _cycle_switch ⇒ 触发持续计时带过停止窗口。
+        # 不清的话：轮次停止 → 不按复位直接再启动 → 首拍命中即秒切，理由
+        # 「（连续 N 秒）」把停机窗口也算进"连续"（复核探针实证）。
+        self._cycle_trig_since = {}
         self.stop(stop_devices=True,
                   reason="已完成设定循环 %d 轮" % total,
                   clear_pause=True, capture_pause=False)
@@ -2783,8 +3074,15 @@ class AutoController(object):
         # 无副作用），状态下标检查命中目标实例。
         self._cycle_stage_idx = idx
         self.mode = target_mode
+        # [产量/清洗量累计 2026-12-01] 换相 = 结算旧阶段的统计段、按**目标
+        # 实例**的归属重新起算（累计运行时间不中断，统计也不会串段）。
+        self._stat_enter(target_mode)
         self._apply_switch_policies(target_mode)
         self._begin_mode_phase(target_mode)
+        # [触发持续时间计时清零 2026-12-01] 换相后重新计时（安全侧）——
+        # 上一实例的触发满足史不该带到新实例头上（命中+持续判定见
+        # `_cycle_tick`；计满切相路径上也清过一次，这里是兜底）。
+        self._cycle_trig_since = {}
         self._cycle_stage_at = self.ctx.now_ms()
 
     # ---- 换相策略（2026-11-14 用户定案；2026-11-26 读取源改实例）----
@@ -3109,6 +3407,9 @@ class AutoController(object):
         """
         self._fault_latched = True
         self._running = False
+        # [产量/清洗量累计 2026-12-01] 模式中止不走 stop() ⇒ 这里同样结算
+        # 统计段（幂等）。
+        self._stat_leave()
         # [累计运行时长结算 2026-11-12] 模式中止（阀超时等）同样结束
         # "正在运行"这一段。
         self._settle_run_time()

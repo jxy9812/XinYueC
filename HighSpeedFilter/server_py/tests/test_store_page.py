@@ -309,8 +309,8 @@ def part_e_columns():
         # ③ 显示列插在「压差(MPa)」之后（三路压力相邻），显示列数 19。
         p1 = list(store.Store.HISTORY_COLUMNS).index("press1_mpa")
         p2 = list(store.Store.HISTORY_COLUMNS).index("press2_mpa")
-        check("E7 线上列末尾依次是 press1_mpa/press2_mpa（22 列）",
-              len(store.Store.HISTORY_COLUMNS) == 22
+        check("E7 线上列 press1/press2 仍在 20/21（24 列，尾部另加累计两列）",
+              len(store.Store.HISTORY_COLUMNS) == 24
               and p1 == 20 and p2 == 21,
               "len=%d idx=%d,%d" % (len(store.Store.HISTORY_COLUMNS),
                                     p1, p2))
@@ -327,8 +327,8 @@ def part_e_columns():
               "p1=%r p2=%r" % (bare["press1_mpa"], bare["press2_mpa"]))
         _disp = list(store.Store.DISPLAY_COLUMNS)
         _di = _disp.index("压差(MPa)")
-        check("E10 显示列 19 且压力1/压力2 紧跟压差",
-              len(_disp) == 19 and len(store.Store.DISPLAY_EXPR) == 19
+        check("E10 显示列 21 且压力1/压力2 紧跟压差",
+              len(_disp) == 21 and len(store.Store.DISPLAY_EXPR) == 21
               and _disp[_di + 1] == "进水压力(MPa)"
               and _disp[_di + 2] == "出水压力(MPa)",
               "len=%d/%d 压差@%d 后随=%s"
@@ -544,9 +544,9 @@ def part_k_keyword():
                                 len(HistoryPage.COLUMNS)))
 
         # ---- K17 服务端自身契约（与客户端是否已同步无关，恒断言）----
-        check("K17 显示列三件套等长（DISPLAY_COLUMNS/EXPR = 19，线上 22）",
-              len(st.DISPLAY_COLUMNS) == len(st.DISPLAY_EXPR) == 19
-              and len(st.HISTORY_COLUMNS) == 22,
+        check("K17 显示列三件套等长（DISPLAY_COLUMNS/EXPR = 21，线上 24）",
+              len(st.DISPLAY_COLUMNS) == len(st.DISPLAY_EXPR) == 21
+              and len(st.HISTORY_COLUMNS) == 24,
               "display=%d/%d wire=%d" % (len(st.DISPLAY_COLUMNS),
                                          len(st.DISPLAY_EXPR),
                                          len(st.HISTORY_COLUMNS)))

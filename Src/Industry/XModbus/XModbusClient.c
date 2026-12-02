@@ -1013,6 +1013,11 @@ void XModbusClient_timeoutTimerStart(XModbusClient* client)
     XModbusClient_timeoutTimerStop(client);
     client->m_timeoutTimer = XObject_startTimer((XObject*)client,
         XModbusClient_timeout(client), XTimerType_CoarseTimer);
+    /* [485 长稳 2026-12-01] 注册失败（fd 表/时间轮资源耗尽）必须显式留痕：
+     * 调用方（RTU 的 startRequestReply）据此把在途 reply 立即收口，避免
+     * 「已写上线、永不超时」的单飞永久卡死。 */
+    if (client->m_timeoutTimer == XTIMER_INVALID_ID)
+        XPrintf("[XModbusClient] 请求超时定时器注册失败（定时器资源耗尽）\n");
 }
 
 void XModbusClient_reconnectTimerStop(XModbusClient* client)

@@ -93,7 +93,7 @@ static void VXSerialPort_rxArm(XSerialPort* port)
                       : "毫秒级轮询兜底");
     }
     if (armed)
-        return;   /* 事件驱动已布防 ⇒ 不再起轮询定时器。 */
+        return;   /* 事件驱动已布防 ⇒ 不再起轮询定时器（异步模型，零周期轮询）。 */
     VXSerialPort_rxTimerStart(port);
 }
 

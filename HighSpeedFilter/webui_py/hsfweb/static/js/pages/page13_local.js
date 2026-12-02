@@ -76,6 +76,18 @@
   "use strict";
   var HSF = (window.HSF = window.HSF || {});
 
+  /* ---- 目录分组（2026-11-30 二级折叠目录）----
+   * 本页新增页内卡片目录（此前只有远端设置有）：一级 = 功能分组按钮
+   * （点击展开/收起，默认全收起），二级 = 卡片按钮（点击定位）。分组按
+   * 卡片标题**精确**匹配（不依赖顺序），匹配不到的卡由 settings_toc.js
+   * 归入「其它」组放最后。卡片清单见 mountPage 里的 tocItems（9 张）。
+   * 与页 14 共用 settings_toc.js 工厂（不各写一份）。 */
+  var LOCAL_TOC_GROUPS = [
+    ["界面显示", ["显示", "数据刷新", "每页条数"]],
+    ["悬浮窗", ["显示元素", "标题栏内容", "导航方式"]],
+    ["窗口屏幕", ["尺寸", "屏幕休眠", "信息"]],
+  ];
+
   /* 界面缩放档（参考 LocalSettingsPage.SCALE_CHOICES）。 */
   var SCALE_CHOICES = [100, 110, 125, 150];
   /* 紧凑断点（参考 theme.COMPACT_MAX_W：信息卡文案与 tooltip 用）。 */
@@ -171,6 +183,25 @@
     scaleSel.value = String(best);
     scaleSel.title = "改完立即生效（web 版根字号实时缩放）";
 
+    /* ---- 卡片累计显示小数位（0~3，缺省 3）----
+     * [2026-12-02 用户口径] **卡片**上的累计量（首页产水量/清洗量、页 18
+     * 正/反累计与产水/清洗量）显示位数由**本机偏好**决定（服务端/协议不加
+     * 键）；瞬时流量/流速不受影响。页 9 历史表的累计列改由该页工具条
+     * 「小数位」统一控制（选「按列默认」时回落本偏好）。
+     * 下拉改完即落盘（prefs.setCumDecimals），各页渲染时读它。 */
+    var CUM_DEC_CHOICES = [0, 1, 2, 3];
+    var cumDecSel = HSF.el("select.input");
+    cumDecSel.setAttribute("aria-label", "卡片累计显示小数位");
+    CUM_DEC_CHOICES.forEach(function (n) {
+      var opt = HSF.el("option", { text: n + " 位" });
+      opt.value = String(n);
+      cumDecSel.appendChild(opt);
+    });
+    cumDecSel.value = String(prefs.cumDecimals());   /* 回显当前值（缺省 3） */
+    cumDecSel.title = "首页/流量页卡片上的累计量显示小数位；" +
+      "历史表格数值列由历史页工具条「小数位」控制；" +
+      "仅本机显示，不影响服务端入库与其它客户端";
+
     var displayCard = HSF.el("div.card", null, [
       HSF.el("div.card-title", { text: "显示" }),
       compactRow,
@@ -179,12 +210,24 @@
         HSF.el("span.lbl", { text: "界面缩放" }),
         scaleSel,
       ]),
+      HSF.el("div.form-row", null, [
+        HSF.el("span.lbl", { text: "卡片累计显示小数位" }),
+        cumDecSel,
+      ]),
     ]);
 
     /* ---- 数据刷新卡 ---- */
     var refreshInput = HSF.el("input.input.num", {
-      type: "number", min: "100", max: "2000", step: "100",
+      /* [点选即全选 2026-11-30] text+inputmode 替代 number（number 框
+       * select() 抛异常）；取值 parseInt(.value) 语义不变。 */
+      type: "text", inputmode: "numeric",
+      min: "100", max: "2000", step: "100",
       value: String(prefs.refreshMs()),
+      on: {
+        focus: function () {
+          try { this.select(); } catch (e) { /* 不可选就算了 */ }
+        },
+      },
     });
     refreshInput.title = "主界面的数据重绘节拍（改完立即生效）";
     /* 单位后缀在框内（参考 refresh_spin.setSuffix(" ms")），不放框外小字。 */
@@ -524,12 +567,39 @@
     /* ==================================================================
      *                          组装 + 接线
      * ================================================================== */
-    var page = HSF.el("div.settings-page", null, [
+    /* [2026-11-30 页内卡片目录] 与远端设置同款「二级折叠目录」：
+     * 一级 = LOCAL_TOC_GROUPS 的功能分组按钮（默认全收起），二级 = 卡片
+     * 按钮（点击定位到卡）。宽屏（≥1100px，.settings-page--toc 网格）
+     * 目录贴左 sticky；窄屏由既有 CSS 规则隐藏目录、卡片回单列原顺序。 */
+    var tocItems = [
+      { label: "显示", card: displayCard },
+      { label: "数据刷新", card: refreshCard },
+      { label: "每页条数", card: pageSizeCard },
+      { label: "显示元素", card: overlayCard },
+      { label: "标题栏内容", card: titleContentCard },
+      { label: "导航方式", card: navStyleCard },
+      { label: "尺寸", card: sizeCard },
+      { label: "屏幕休眠", card: powerCard },
+      { label: "信息", card: infoCard },
+    ];
+    var toc = HSF.buildSettingsToc({
+      cards: tocItems.map(function (it) {
+        return { label: it.label, card: it.card };
+      }),
+      groups: LOCAL_TOC_GROUPS,
+      host: host,
+      minWidth: 1100,
+      onJump: function (card, idx) { tocGo(idx); },
+    });
+    var tocRoot = toc.root;
+
+    var page = HSF.el("div.settings-page.settings-page--toc", null, [
       HSF.el("div.settings-head", null, [
         HSF.el("span.page-head-title", { text: "本地设置" }),
         HSF.el("span.page-head-sub.caption",
                { text: "仅本机生效（本机保存，重启沿用）" }),
       ]),
+      tocRoot,
       section("界面设置", [displayCard, refreshCard, pageSizeCard]),
       section("悬浮窗", [overlayCard, titleContentCard, navStyleCard]),
       section("窗口与屏幕", [sizeCard, powerCard, infoCard]),
@@ -581,6 +651,67 @@
     window.addEventListener("resize", onColResize);
     layoutSections(true);
 
+    /* ---- 目录滚动定位 / scrollspy 高亮（与页 14 同款口径） ----
+     * [offset] 目标卡顶端留 10px（页头滚出后卡片标题贴目录同一水平线）；
+     * [高亮] 滚动 rAF 节流（宿主是 .page-host），取「顶端已越过参考线且
+     * top 最大」的卡；点击后 700ms 内抑制滚动重算（平滑滚动不闪高亮）；
+     * 窄屏目录整体隐藏 ⇒ 不算高亮（wideMq 不命中直接返回）。 */
+    var SCROLL_OFFSET = 10;
+    var spyRaf = 0;
+    var clickGuardUntil = 0;
+
+    function cardTopInHost(card) {
+      return card.getBoundingClientRect().top - host.getBoundingClientRect().top +
+             host.scrollTop;
+    }
+
+    function setTocActive(idx) {
+      /* 高亮委托给工厂：只高亮**可见**二级按钮（组收起时不点亮）。 */
+      toc.applyCurrent(idx);
+    }
+
+    function tocGo(idx) {
+      var top = cardTopInHost(tocItems[idx].card) - SCROLL_OFFSET;
+      if (top < 0) top = 0;
+      clickGuardUntil = Date.now() + 700;
+      setTocActive(idx);
+      if (typeof host.scrollTo === "function") {
+        host.scrollTo({ top: top, behavior: "smooth" });
+      } else {
+        host.scrollTop = top;
+      }
+    }
+
+    function updateTocFromScroll() {
+      if (!wideMq.matches) return;
+      var line = host.getBoundingClientRect().top + SCROLL_OFFSET;
+      var best = -1;
+      var bestTop = -Infinity;
+      tocItems.forEach(function (it, i) {
+        var t = it.card.getBoundingClientRect().top;
+        if (t <= line + 1 && t > bestTop) { bestTop = t; best = i; }
+      });
+      /* 滚到底时末张卡的顶端到不了参考线 ⇒ 直接高亮最后一条。 */
+      if (host.scrollHeight - host.clientHeight > 8 &&
+          host.scrollTop + host.clientHeight >= host.scrollHeight - 4) {
+        best = tocItems.length - 1;
+      }
+      if (best < 0) best = 0;
+      setTocActive(best);
+    }
+
+    function onHostScroll() {
+      if (spyRaf) return;
+      spyRaf = requestAnimationFrame(function () {
+        spyRaf = 0;
+        if (Date.now() < clickGuardUntil) return;
+        updateTocFromScroll();
+      });
+    }
+
+    host.addEventListener("scroll", onHostScroll, { passive: true });
+    updateTocFromScroll();        /* 入页即按当前滚动位给首条高亮 */
+
     /* ---- 旋钮接线（初值就位之后，参考「先接线会被当成用户改动」教训） ---- */
     compactCheck.addEventListener("change", function () {
       prefs.setForceCompact(compactCheck.checked);
@@ -620,6 +751,12 @@
       var pct = parseInt(scaleSel.value, 10) || SCALE_CHOICES[0];
       prefs.setScale(pct);
       HSF.statusMessage("界面缩放 " + pct + "%（已保存，立即生效）");
+    });
+
+    cumDecSel.addEventListener("change", function () {
+      var n = prefs.setCumDecimals(parseInt(cumDecSel.value, 10));
+      cumDecSel.value = String(n);       /* 回显 clamp 后的生效值 */
+      HSF.statusMessage("累计显示小数位 " + n + " 位（已保存）");
     });
 
     trendSel.addEventListener("change", function () {
@@ -899,6 +1036,9 @@
     activeUnmount = function () {
       window.removeEventListener("resize", onColResize);
       clearTimeout(colResizeTimer);
+      /* [2026-11-30 折叠目录] 离页摘掉目录的滚动监听与在途 rAF。 */
+      host.removeEventListener("scroll", onHostScroll);
+      if (spyRaf) { cancelAnimationFrame(spyRaf); spyRaf = 0; }
       document.removeEventListener("fullscreenchange", onFsChange);
       timers.forEach(function (t) { clearInterval(t); });
       timers = [];

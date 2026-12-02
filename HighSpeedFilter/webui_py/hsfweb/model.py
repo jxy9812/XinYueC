@@ -672,6 +672,17 @@ class AnalogState(object):
         self.eng_hi = {}
         #: [显示渐变逐项开关] 通道号 → 是否启用（gr{i}；缺键=开）。
         self.eng_grad = {}
+        #: [压差来源 2026-11-30] TOPIC_AI_STATUS 新键（独立判在，缺键=旧
+        #: 服务端没有这套口径 ⇒ 全空，界面走既有「压差计直读」路径）。
+        #: dpSrc: 压差来源（analog=压差计直读 / difference=进水−出水）。
+        self.dp_source = ""
+        #: dp: 压差值（×1000 定点，÷1000 存 float）；None=无数据（界面 --）。
+        self.dp_value = None
+        #: dpNote: 压差说明（difference 口径下"进水压力读不到"这类）。
+        self.dp_note = ""
+        #: dpLo/dpHi: 压差渐变范围（×1000 定点）；None=缺键/无数据。
+        self.dp_lo = None
+        self.dp_hi = None
         self.valid_mask = 0
         self.updated_ms = 0
 
@@ -720,6 +731,38 @@ class AnalogState(object):
             _gr = doc.get("gr%d" % i)
             if _gr is not None:
                 grad_map[i] = bool(_gr)
+        # [压差来源 2026-11-30] dpSrc/dp/dpNote/dpLo/dpHi 是**顶层键**（
+        # 不是逐通道 e{i} 那一族），按独立判在风格解析：缺键 = 旧服务端
+        # /该拍没有压差口径 ⇒ 保持/回落空值，界面走既有「压差计直读」路径。
+        _dp_src = doc.get("dpSrc")
+        if _dp_src is not None:
+            self.dp_source = str(_dp_src or "")
+            # [整帧重建 2026-11-30 独立复核] 服务端压差读不到时只发
+            # dpSrc 不发 dp（缺 dp 键=无数据）⇒ 先清回空再按本帧回填，
+            # 否则首拍成功后失效会永远显示最后旧值（桌面端同修）。
+            self.dp_value = None
+            self.dp_note = ""
+        _dp = doc.get("dp")
+        if _dp is not None:
+            try:
+                self.dp_value = int(_dp) / 1000.0
+            except (TypeError, ValueError):
+                self.dp_value = None
+        _dp_note = doc.get("dpNote")
+        if _dp_note is not None:
+            self.dp_note = str(_dp_note or "")
+        _dp_lo = doc.get("dpLo")
+        if _dp_lo is not None:
+            try:
+                self.dp_lo = int(_dp_lo) / 1000.0
+            except (TypeError, ValueError):
+                self.dp_lo = None
+        _dp_hi = doc.get("dpHi")
+        if _dp_hi is not None:
+            try:
+                self.dp_hi = int(_dp_hi) / 1000.0
+            except (TypeError, ValueError):
+                self.dp_hi = None
         self.eng, self.eng_unit = eng, unit
         self.eng_name, self.eng_note = name, note
         self.eng_lo, self.eng_hi = lo_map, hi_map
@@ -791,6 +834,15 @@ class AnalogState(object):
             "staleMs": 5000,
             "count": self.channels,
             "validMask": self.valid_mask,
+            # [压差来源 2026-11-30] 顶层透传（旧服务端全空 ⇒ JS 侧
+            # dpSource 为空串走既有「压差计直读」路径）。
+            "dpSource": self.dp_source,
+            "dp": None if self.dp_value is None else _round(self.dp_value, 4),
+            "dpNote": self.dp_note,
+            "dpRangeMin":
+                None if self.dp_lo is None else _round(self.dp_lo, 4),
+            "dpRangeMax":
+                None if self.dp_hi is None else _round(self.dp_hi, 4),
             "channels": channels,
             "updatedMs": self.updated_ms,
         }
@@ -927,6 +979,11 @@ class FlowMeterSideState(object):
         self.speed = 0.0
         self.forward_total = 0.0
         self.reverse_total = 0.0
+        #: [产水量/清洗量 2026-12-01] 服务端按自动循环实例的「统计归属」
+        #: 累加的水量（m³，float）；**缺键=None**（老服务端不下发 ⇒ 界面
+        #: "--"，不能把"没有数据"说成"产了 0 m³"）。
+        self.produce_total = None
+        self.clean_total = None
         self.flow_unit = 0xFF
         self.total_unit = 0xFF
         self.alarms = 0
@@ -944,6 +1001,18 @@ class FlowMeterSideState(object):
         self.speed = float(doc.get("speed", 0.0) or 0.0)
         self.forward_total = float(doc.get("forwardTotal", 0.0) or 0.0)
         self.reverse_total = float(doc.get("reverseTotal", 0.0) or 0.0)
+        # [产水量/清洗量 2026-12-01] 服务端随帧下发（float m³）。缺键=None
+        # ——与 flow 的"缺键回落 0"不同：这里的 0 是"真的没产水"，不能拿
+        # 缺键冒充（老服务端/未启用统计 ⇒ 界面 "--"）。bool 不算数值
+        # （JSON true/false 被 isinstance(..., int) 接受，与桌面同口径）。
+        _pt = doc.get("produceTotal")
+        self.produce_total = (float(_pt)
+                              if isinstance(_pt, (int, float))
+                              and not isinstance(_pt, bool) else None)
+        _ct = doc.get("cleanTotal")
+        self.clean_total = (float(_ct)
+                            if isinstance(_ct, (int, float))
+                            and not isinstance(_ct, bool) else None)
         self.flow_unit = _int_or(doc.get("flowUnit", 0xFF), 0xFF)
         self.total_unit = _int_or(doc.get("totalUnit", 0xFF), 0xFF)
         self.alarms = _int_or(doc.get("alarms", 0), 0)
@@ -1044,6 +1113,16 @@ class FlowMeterState(object):
         return st.reverse_total if st is not None else None
 
     @property
+    def produce_total(self):
+        st = self.pick()
+        return st.produce_total if st is not None else None
+
+    @property
+    def clean_total(self):
+        st = self.pick()
+        return st.clean_total if st is not None else None
+
+    @property
     def flow_unit(self):
         st = self.pick()
         return st.flow_unit if st is not None else 0xFF
@@ -1091,6 +1170,11 @@ class FlowMeterState(object):
                                  is not None else None),
             "forwardTotal": _round(self.forward_total, 2) if fresh else None,
             "reverseTotal": _round(self.reverse_total, 2) if fresh else None,
+            # [产水量/清洗量 2026-12-01] 服务端按自动循环实例的「统计归属」
+            # 累加（m³，服务端保留 3 位小数）；缺键/离线 ⇒ None（界面
+            # "--"，不是 0）。
+            "produceTotal": _round(self.produce_total, 3) if fresh else None,
+            "cleanTotal": _round(self.clean_total, 3) if fresh else None,
             "flowUnit": self.flow_unit,
             "flowUnitText": (st.flow_unit_text()
                              if st is not None else "?"),

@@ -304,6 +304,16 @@ CFGK_ANALOG_TEMP_LOW_C_MIN = -100.0
 CFGK_ANALOG_TEMP_LOW_C_MAX = 100.0
 CFGK_ANALOG_TEMP_HIGH_C_MIN = -50.0
 CFGK_ANALOG_TEMP_HIGH_C_MAX = 500.0
+#: collect 节键：**压差来源**（2026-11-30 用户定案）。首页压差栏取数口径：
+#: analog = 直接取模拟量压差计换算值（既有口径，缺省）；
+#: difference = 进水压力 − 出水压力（服务端按两路压力传感器换算值求差，
+#: 读不到/不新鲜时 dp 缺发 ⇒ 客户端显示 "--"，**不按 0 处理**）。
+#: 与服务端 hsfsrv/proto.py 逐值同步。
+CFGK_PRESS_SOURCE = "pressSource"
+PRESS_SOURCE_ANALOG = "analog"
+PRESS_SOURCE_DIFFERENCE = "difference"
+PRESS_SOURCE_DEF = PRESS_SOURCE_ANALOG
+PRESS_SOURCE_IDS = (PRESS_SOURCE_ANALOG, PRESS_SOURCE_DIFFERENCE)
 #: storage 节键：是否落盘 / 库文件路径（空串=服务端程序目录）/ 采样周期。
 CFGK_STORAGE_ENABLED = "enabled"
 CFGK_STORAGE_PATH = "path"
@@ -354,6 +364,14 @@ PROTECT_INLET_NOFLOW_TIMEOUT_MS_DEF = 0
 PROTECT_INLET_NOFLOW_TIMEOUT_MS_MIN = 0
 PROTECT_INLET_NOFLOW_TIMEOUT_MS_MAX = 3600000
 PROTECT_INLET_NOFLOW_STOP_DEF = True
+
+#: protect 节键：**流量计报警位去抖**（int 毫秒；2026-11-30 两端同批）。
+#: 报警位连续挂这么久才上报（毛刺不进报警页）；0 = 立即上报。恢复仍
+#: 立即上报。与 server_py/hsfsrv/proto.py 逐字同值。
+CFGK_PROTECT_FLOWMETER_ALARM_DEBOUNCE_MS = "flowmeterAlarmDebounceMs"
+PROTECT_FLOWMETER_ALARM_DEBOUNCE_MS_DEF = 5000
+PROTECT_FLOWMETER_ALARM_DEBOUNCE_MS_MIN = 0
+PROTECT_FLOWMETER_ALARM_DEBOUNCE_MS_MAX = 600000
 
 #: protect 节键：**压差过大保护**是否启用（bool；缺省 false = 不启用）。
 #:
@@ -774,8 +792,35 @@ CFG_AUTO_INST_TURB1_COMPARE = "turb1Compare"
 CFG_AUTO_INST_TURB2_ENABLED = "turb2Enabled"
 CFG_AUTO_INST_TURB2_THRESHOLD = "turb2Threshold"
 CFG_AUTO_INST_TURB2_COMPARE = "turb2Compare"
+#: [持续（秒）2026-12-01 用户] 五个切换触发各配「条件<b>连续满足</b>这么久
+#: 才切换（滤除瞬时误差值）」；**协议毫秒**（界面秒），缺省 0 = 立即，
+#: 上限 600000ms = 600s。键名与 server_py/hsfsrv/proto.py 逐字同步。
+CFG_AUTO_INST_PRESS_HOLD_MS = "pressHoldMs"
+CFG_AUTO_INST_PRESS1_HOLD_MS = "press1HoldMs"
+CFG_AUTO_INST_PRESS2_HOLD_MS = "press2HoldMs"
+CFG_AUTO_INST_TURB1_HOLD_MS = "turb1HoldMs"
+CFG_AUTO_INST_TURB2_HOLD_MS = "turb2HoldMs"
+AUTO_CYCLE_HOLD_MS_MAX = 600000
+AUTO_CYCLE_HOLD_S_MAX = 600
 AUTO_INST_STIR_RPM = "stirRpm"
 AUTO_INST_STIR_REVERSE = "stirReverse"
+#: [统计归属 2026-12-01] 实例运行时的流量统计归属：这一实例产出的水计入
+#: 「产水量」还是「清洗量」（反洗/顺洗的水算清洗损耗），或不统计。
+#: 协议键 `statMode`（与 server_py/hsfsrv/proto.py 同名同值）；三值固定：
+#: produce=计入产水量 / clean=计入清洗量 / none=不统计。
+CFG_AUTO_INST_STAT_MODE = "statMode"
+AUTO_STAT_MODE_PRODUCE = "produce"
+AUTO_STAT_MODE_CLEAN = "clean"
+AUTO_STAT_MODE_NONE = "none"
+AUTO_STAT_MODE_KEYS = (AUTO_STAT_MODE_PRODUCE,
+                       AUTO_STAT_MODE_CLEAN,
+                       AUTO_STAT_MODE_NONE)
+#: 下拉两项文本（协议三值不变；文案可按现场口径调）。
+AUTO_STAT_MODE_LABELS = (
+    (AUTO_STAT_MODE_PRODUCE, "计入产水量"),
+    (AUTO_STAT_MODE_CLEAN, "计入清洗量"),
+    (AUTO_STAT_MODE_NONE, "不统计"),
+)
 #: 实例逐键缺省（与 server 端 normalize 的缺省同值）：
 #:   · 压力1/压力2 阈值缺省 1.0 MPa（对齐 protect 的
 #:     PROTECT_PRESS_CHANNEL_HIGH_LIMIT_MPA_DEF）；
@@ -798,6 +843,21 @@ TURB1_LABEL = "进水浊度"
 TURB2_LABEL = "出水浊度"
 
 
+def auto_inst_stat_mode(mode_id):
+    """实例**缺省**的流量统计归属（按实例模式推导，协议 statMode）。
+
+    [口径与服务端同源] 产水 → 计入产水量；反洗/顺洗 → 计入清洗量；
+    其它（放水/搅拌/组合/未知）→ 不统计。配置文件/应答里显式给了
+    statMode 就按它（见 CycleInstanceDialog），本函数只算缺省。
+    """
+    mid = str(mode_id or "")
+    if mid == "produce":
+        return AUTO_STAT_MODE_PRODUCE
+    if mid in ("backwash", "rinse"):
+        return AUTO_STAT_MODE_CLEAN
+    return AUTO_STAT_MODE_NONE
+
+
 def auto_cycle_instance_default(mode_id):
     """一个「模式实例」的缺省配置（与 server 端逐键缺省同值）。
 
@@ -816,23 +876,31 @@ def auto_cycle_instance_default(mode_id):
         CFG_AUTO_STAGE_PRESS_ENABLED: False,
         CFG_AUTO_STAGE_PRESS_THRESHOLD: AUTO_CYCLE_PRESS_THRESHOLD_DEF,
         CFG_AUTO_STAGE_PRESS_COMPARE: AUTO_CYCLE_PRESS_COMPARE_DEF,
+        CFG_AUTO_INST_PRESS_HOLD_MS: 0,
         CFG_AUTO_INST_PRESS1_ENABLED: False,
         CFG_AUTO_INST_PRESS1_THRESHOLD: AUTO_CYCLE_INST_THRESHOLD_DEF,
         CFG_AUTO_INST_PRESS1_COMPARE: AUTO_CYCLE_PRESS_COMPARE_DEF,
+        CFG_AUTO_INST_PRESS1_HOLD_MS: 0,
         CFG_AUTO_INST_PRESS2_ENABLED: False,
         CFG_AUTO_INST_PRESS2_THRESHOLD: AUTO_CYCLE_INST_THRESHOLD_DEF,
         CFG_AUTO_INST_PRESS2_COMPARE: AUTO_CYCLE_PRESS_COMPARE_DEF,
+        CFG_AUTO_INST_PRESS2_HOLD_MS: 0,
         # 浊度：进水缺省 5.0 NTU / 出水 1.0 NTU，都缺省关（与 server 同值）。
         CFG_AUTO_INST_TURB1_ENABLED: False,
         CFG_AUTO_INST_TURB1_THRESHOLD: AUTO_CYCLE_TURB1_THRESHOLD_DEF,
         CFG_AUTO_INST_TURB1_COMPARE: AUTO_CYCLE_PRESS_COMPARE_DEF,
+        CFG_AUTO_INST_TURB1_HOLD_MS: 0,
         CFG_AUTO_INST_TURB2_ENABLED: False,
         CFG_AUTO_INST_TURB2_THRESHOLD: AUTO_CYCLE_TURB2_THRESHOLD_DEF,
         CFG_AUTO_INST_TURB2_COMPARE: AUTO_CYCLE_PRESS_COMPARE_DEF,
+        CFG_AUTO_INST_TURB2_HOLD_MS: 0,
         CFG_AUTO_STAGE_TIMER_ENABLED: False,
         CFG_AUTO_STAGE_TIMER_MINUTES: AUTO_CYCLE_STAGE_MINUTES_FALLBACK,
         AUTO_INST_STIR_RPM: AUTO_STIR_RPM_DEF,
         AUTO_INST_STIR_REVERSE: False,
+        # [统计归属 2026-12-01] 空串 = 界面按实例模式推导缺省
+        # （auto_inst_stat_mode）；服务端缺键时同样按模式推导。
+        CFG_AUTO_INST_STAT_MODE: "",
         AUTO_MODE_STIR_ACCEL_RPM_S: AUTO_STIR_ACCEL_RPM_S_DEF,
         AUTO_MODE_RESET_VALVES_ON_STOP: AUTO_MODE_RESET_VALVES_ON_STOP_DEF,
         AUTO_MODE_RESET_VALVES_ON_ESTOP: AUTO_MODE_RESET_VALVES_ON_ESTOP_DEF,
@@ -1227,13 +1295,20 @@ HISTORY_PAGE_DEFAULT = 20
 #: 客户端的下标映射（HsfLinkHistory.c 的 kSrc/kDst）既有条目全不变。
 #: [motor_temp 同样在末尾 2026-11-23] 电机温度（模拟量温度传感器）。
 #: [press1_mpa/press2_mpa 继续在末尾 2026-11-23] 两台压力传感器（MPa）。
+#: [produce_total/clean_total 继续在末尾 2026-12-01] 产水量/清洗量（m³，
+#: 长期累计，由服务端按实例 statMode 归属累加）。
 #: 显示列序另有一套（HistoryPage.COLUMNS，电机温度在搅拌转速之后、
-#: 水温在浊度2 之后、压力1/2 在压差之后）。
+#: 水温在浊度2 之后、压力1/2 在压差之后、产水量/清洗量在正累计之后）。
 HISTORY_COLUMNS = (
     "ts", "mode", "vfd_state", "freq_hz", "current_a", "rpm",
     "turb1", "turb2", "flow", "flow_unit", "flow_total", "total_unit",
     "press_mpa", "press_note", "temp", "hum", "di", "do", "water_temp",
-    "motor_temp", "press1_mpa", "press2_mpa")
+    "motor_temp", "press1_mpa", "press2_mpa",
+    # [产水量/清洗量 2026-12-01] 继续**追加在末尾**（线上列序只许尾部
+    # 增量，C 端旧下标不受影响）；显示列序插在「正累计」之后由
+    # HistoryPage.COLUMNS 决定。导出按名字取值（_server_row_texts 的
+    # dict(zip)），故这里必须与服务器实际列序一致。
+    "produce_total", "clean_total")
 
 #: 运行日志分页查询（**两端都已实现**，2026-11-09 起；与 C 侧
 #: XhsfLinkProto.h 的 HSF_CMD_LOG_PAGE=0x0119 同号。2026-11-13 实测核对口

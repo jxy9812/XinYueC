@@ -421,9 +421,10 @@
    * :param o: columns / chartColumns（名数组或 null）/ extraCombo:{label,items}
    *   （value 数组可选 extraValues）/ pageSizes / paging / refresh /
    *   chartView / freeze / clientLog / exportBtn / exportText /
-   *   keywordPlaceholder /
+   *   keywordPlaceholder / decimals /
    *   handlers:{ filter, clear, pageSize(size), prev, next, refresh,
    *     exportBtn:…, view(mode), columns, chartColumns, freeze(frozen),
+   *     decimals(n),   // decimals=true 时的「小数位」下拉
    *     clientLog(on), extraCombo(index) }
    */
   function dataToolbar(o) {
@@ -524,6 +525,29 @@
     var keywordEdit = HSF.el("input.input.dt-kw", {
       type: "text", placeholder: o.keywordPlaceholder || "包含…（空=不限）",
     });
+    /* [表格数值列小数位 2026-12-02 用户「统一控制所有数值列」]
+     * 与参考端历史工具条的「小数位」同口径：-1=按列默认、0~3=全表统一
+     * （累计量也按它）。只挂历史页（其它页没有数值列）。 */
+    var decimalsSel = null;
+    if (o.decimals) {
+      decimalsSel = HSF.el("select.input.dt-select", { title:
+        "历史表格所有数值列的显示小数位：「按列默认」= 频率/电流/浊度/" +
+        "流量 2 位、压力 3 位、温度 1 位；选 0~3 则全表统一（累计量" +
+        "也按它）。只影响本机显示，服务端/库里仍存原始数值" });
+      [["按列默认", "-1"], ["0 位", "0"], ["1 位", "1"],
+       ["2 位", "2"], ["3 位", "3"]].forEach(function (pair) {
+        decimalsSel.appendChild(HSF.el("option", { value: pair[1],
+                                                  text: pair[0] }));
+      });
+      var _td0 = -1;
+      try { _td0 = HSF.prefs.tableDecimals(); } catch (e) { _td0 = -1; }
+      decimalsSel.value = String(_td0);
+      decimalsSel.addEventListener("change", function () {
+        var v = parseInt(decimalsSel.value, 10);
+        if (isNaN(v)) v = -1;
+        if (h.decimals) h.decimals(v);
+      });
+    }
     keywordEdit.addEventListener("keydown", function (ev) {
       if (ev.key === "Enter" && h.filter) h.filter();   /* 回车=应用筛选 */
     });
@@ -533,6 +557,12 @@
       HSF.el("span.dt-lbl", { text: "关键字" }),
       keywordEdit,
     ]));
+    if (decimalsSel) {
+      fbar2.appendChild(HSF.el("span.dt-pair", null, [
+        HSF.el("span.dt-lbl", { text: "小数位" }),
+        decimalsSel,
+      ]));
+    }
     _rows.push(fbar2);
     root.appendChild(fbar2);
 
@@ -675,6 +705,7 @@
       startEdit: startEdit,
       endEdit: endEdit,
       keywordEdit: keywordEdit,
+      decimalsSel: decimalsSel,
       colCombo: colCombo,
       chartColCombo: chartColCombo,
       extraSel: extraSel,

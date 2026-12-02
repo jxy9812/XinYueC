@@ -144,6 +144,7 @@ class Page(QWidget):
         """让 `table`（DataTable 外层控件）吃掉页面剩余高度（表头固定）。"""
         self._fit_table = table
         self._fit_min_h = max(120, int(min_h))
+        self._fit_iters = 0
         QTimer.singleShot(0, self._apply_table_fit)
 
     def _apply_table_fit(self):
@@ -153,6 +154,24 @@ class Page(QWidget):
         vh = self.scroll.viewport().height()
         if vh <= 0:
             return
+        # [量之前先把布局算完 2026-12-02 用户实报「展开收起后表格上下空白」]
+        # 收起/展开改的是工具条各行 visible ⇒ 布局要到**下一次布局请求**才
+        # 重新分配；直接 mapTo 会拿到旧的 y（表格被钉成旧高度）⇒ 上方或
+        # 下方永久留白。这里显式激活页面与内容的布局，保证量到的是当前几何。
+        # [逐级激活祖先布局 2026-12-02] 表格在 Card→QStackedWidget→content
+        # 多层里；只激活页面/内容布局时，栈与卡片页的几何还是旧的 ⇒ mapTo
+        # 拿到的 y 偏大（表格被钉短）。沿父链把每级 layout 都激活一遍。
+        _w = table
+        while _w is not None:
+            try:
+                _lay = _w.layout()
+                if _lay is not None:
+                    _lay.activate()
+            except (RuntimeError, TypeError):
+                pass
+            if _w is self:
+                break
+            _w = _w.parentWidget()
         try:
             top = table.mapTo(self.content, QPoint(0, 0)).y()
         except (TypeError, RuntimeError):
@@ -161,13 +180,31 @@ class Page(QWidget):
         h = max(self._fit_min_h, vh - top - 14)
         if table.height() != h:
             table.setFixedHeight(h)
+            # [收敛重测 2026-12-02] 改表高会让卡片/栈内的布局重新分配 ——
+            # 表格**上方**那块（卡片标题/内边距）也跟着变 ⇒ 用改前 top 算出
+            # 的 h 仍偏小，底边到不了视口底。实测每拍逼近（733→760→773→
+            # 779→783→784→785），再量一拍直到高度稳定；上限 10 拍防抖动。
+            _n = int(getattr(self, "_fit_iters", 0)) + 1
+            self._fit_iters = _n
+            if _n <= 10:
+                QTimer.singleShot(0, self._apply_table_fit)
+        else:
+            self._fit_iters = 0
 
     def on_data_toolbar_collapsed(self, collapsed):
-        """筛选条折叠/展开 ⇒ 表格可吃的高度变了，重新钉一次。"""
+        """筛选条折叠/展开 ⇒ 表格可吃的高度变了，重新钉一次。
+
+        [双拍重钉 2026-12-02] 行显隐触发的布局在事件循环里可能晚一拍
+        （尤其板端低配 CPU）⇒ 只在 0ms 量一次会拿到旧几何、把表格钉成
+        旧高度（用户实报上下空白）。0ms 一次跟上，120ms 再兜一次；两次
+        都是幂等的 `_apply_table_fit`，只会让几何收敛到正确值。
+        """
         table = getattr(self, "_table", None)
         if table is not None:
             table.set_expandable(bool(collapsed))
+        self._fit_iters = 0
         QTimer.singleShot(0, self._apply_table_fit)
+        QTimer.singleShot(120, self._apply_table_fit)
 
     def resizeEvent(self, event):
         QWidget.resizeEvent(self, event)
@@ -1915,6 +1952,11 @@ def hint_label(text):
 def section_title(text):
     """小节标题（比页标题小，比正文重）。"""
     lbl = QLabel(text)
+    # [设置页目录三级扫描的识别标识] settings_toc.SettingsToc._scan_sections
+    # 靠这个 objectName 把卡内小节标题收进卡片目录的第三级（全树 19 处调用
+    # 自动获得三级条目；弹卡——循环实例设置卡等——不在页卡 body 里，扫不到
+    # ⇒ 同名无害）。
+    lbl.setObjectName("HsfSectionTitle")
     # [标题色跟主题] 用调色板角色 palette(link)（theme 把 Link 角色设成
     # 当前主题的标题色）⇒ 换主题时自动跟随，不必逐控件重刷。
     lbl.setStyleSheet(

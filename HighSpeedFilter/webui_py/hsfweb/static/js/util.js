@@ -471,6 +471,20 @@
     return window.innerWidth <= NARROW_MAX_W;
   }
 
+  /* [数字框点选即全选 2026-11-30] 聚焦即全选文本。
+   * 浏览器里 input[type=number].select() 抛 InvalidStateError（number 框
+   * 没有 selection 概念）⇒ 配合调用方把框改成 type="text"+inputmode 使用：
+   * 点进去直接敲数字就覆盖旧值，不用先 Ctrl+A 或逐个退格。
+   * [为什么 try/catch] 旧浏览器对个别 input 类型 select() 也可能抛；
+   * 全选失败不影响输入本身，吞掉即可。 */
+  function selectAllOnFocus(node) {
+    if (!node || node.nodeType !== 1) return node;
+    node.addEventListener("focus", function () {
+      try { node.select(); } catch (e) { /* 不可选就算了 */ }
+    });
+    return node;
+  }
+
   HSF.el = el;
   HSF.replaceChildren = replaceChildren;
   HSF.fmt = fmt;
@@ -492,6 +506,7 @@
   HSF.fetchWithTimeout = fetchWithTimeout;
   HSF.isDrawer = isDrawer;
   HSF.isNarrow = isNarrow;
+  HSF.selectAllOnFocus = selectAllOnFocus;
   HSF.DRAWER_MAX_W = DRAWER_MAX_W;
   HSF.NARROW_MAX_W = NARROW_MAX_W;
 })();

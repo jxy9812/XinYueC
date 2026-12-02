@@ -492,11 +492,16 @@ async def test_protect_action():
 # ============================================================================
 
 async def test_flowmeter_alarm_edge():
-    """C1~C4：出现/不变/消失/掉线。"""
-    print("=== C 流量计告警边沿 ===")
+    """C1~C4：出现/不变/消失/掉线（**去抖=0 的立即口径**）。
+
+    [2026-11-30 去抖] 缺省去抖 5000ms 后，本段把去抖显式置 0 ⇒ 锁住
+    「0 = 立即上报」的兼容口径（老行为原样有回归锁）。去抖行为在
+    test_flowmeter_alarm_debounce（C2 段）单测。"""
+    print("=== C 流量计告警边沿（去抖=0 立即口径） ===")
     basedir = tempfile.mkdtemp(prefix="hsf_protect_")
     try:
         business, cfg = _rig(basedir)
+        cfg.protect_flowmeter_alarm_debounce_ms = 0
         fm = business.flowmeter
         fm.last_ok_ms = 1000
         store_calls = []
@@ -515,17 +520,19 @@ async def test_flowmeter_alarm_edge():
               business.server.alarm_frames() == [],
               "%r" % (business.server.alarm_frames(),))
 
-        # C1 报警位**变化**（空管 → 正常 → 再空管）：各推一帧。
+        # C1 报警位**变化**（空管 → 正常 → 再空管）：基线非零 episode 的
+        # 回落**静默**（进程从没上报过 ⇒ 不推"已恢复"假消息，2026-11-30
+        # ever_reported 口径）；再挂起走去抖（本段去抖=0 ⇒ 立即报）。
         fm.alarm_empty = False
         await business._flowmeter_alarm_step(950)
         fm.alarm_empty = True
         await business._flowmeter_alarm_step(1000)
         frames = business.server.alarm_frames()
-        check("C1 报警位变化：每变一次推一帧（kind=流量计 + dev=流量计）",
-              len(frames) == 2
-              and all(f.get("kind") == proto.AUTO_ALARM_FLOWMETER
-                      and f.get(proto.KEY_AUTOALARM_DEV) == proto.KIND_FLOWMETER
-                      for f in frames),
+        check("C1 报警位变化：基线回落静默；再挂起（去抖=0）立即报一帧",
+              len(frames) == 1
+              and frames[0].get("kind") == proto.AUTO_ALARM_FLOWMETER
+              and frames[0].get(proto.KEY_AUTOALARM_DEV) == proto.KIND_FLOWMETER
+              and "空管" in str(frames[0].get("text", "")),
               "%r" % (frames,))
         check("C1b 报警位出现：文案带「空管」",
               frames and "空管" in str(frames[-1].get("text", "")),
@@ -559,6 +566,155 @@ async def test_flowmeter_alarm_edge():
               "%r" % (business.server.alarm_frames(),))
     finally:
         shutil.rmtree(basedir, ignore_errors=True)
+
+
+async def test_flowmeter_alarm_debounce():
+    """C2：报警位**去抖**（2026-11-30 用户「第三项可以做下」）。
+
+    现场流量计的空管位会瞬时挂几秒又自己恢复（板端 11-20/23/24/30 各
+    一次、最长 14s）⇒ 缺省去抖 5000ms：连续挂满才上报，毛刺不进报警页。
+    """
+    print("=== C2 流量计告警去抖（缺省 5000ms） ===")
+    basedir = tempfile.mkdtemp(prefix="hsf_protect_deb_")
+    try:
+        business, cfg = _rig(basedir)
+        fm = business.flowmeter
+        fm.last_ok_ms = 1000
+        assert cfg.protect_flowmeter_alarm_debounce_ms == \
+            proto.PROTECT_FLOWMETER_ALARM_DEBOUNCE_MS_DEF, "缺省应为 5000"
+
+        # F0 首帧基线（空管挂着）⇒ 不报。
+        fm.alarm_empty = True
+        await business._flowmeter_alarm_step(1000)
+        check("F0 首帧基线不报（去抖口径下同）",
+              business.server.alarm_frames() == [])
+
+        # F1 挂起 3s（< 去抖 5s）⇒ 不报。
+        await business._flowmeter_alarm_step(4000)
+        check("F1 挂起 3s（< 去抖窗）⇒ 不报",
+              business.server.alarm_frames() == [],
+              "%r" % (business.server.alarm_frames(),))
+
+        # F2 挂起消失（窗口内回落）⇒ 不报也不报恢复（毛刺整段不进表）。
+        fm.alarm_empty = False
+        await business._flowmeter_alarm_step(4500)
+        check("F2 窗口内回落 ⇒ 静默（不报也不报恢复）",
+              business.server.alarm_frames() == [],
+              "%r" % (business.server.alarm_frames(),))
+
+        # F3 连续挂满 5s ⇒ 报一次；之后不变不重复推。
+        fm.alarm_empty = True
+        await business._flowmeter_alarm_step(4600)   # 挂起起点
+        business.server.frames = []
+        await business._flowmeter_alarm_step(8000)   # 3.4s，未满
+        check("F3a 挂起 3.4s（< 5s）⇒ 不报",
+              business.server.alarm_frames() == [])
+        await business._flowmeter_alarm_step(9601)   # 5.001s，计满
+        frames = business.server.alarm_frames()
+        check("F3b 连续挂满去抖窗 ⇒ 报一次（文案带空管）",
+              len(frames) == 1
+              and frames[0].get("kind") == proto.AUTO_ALARM_FLOWMETER
+              and "空管" in str(frames[0].get("text", "")),
+              "%r" % (frames,))
+        await business._flowmeter_alarm_step(10000)
+        business.server.frames = []
+        check("F3c 成立后位不变 ⇒ 不重复推",
+              business.server.alarm_frames() == [])
+
+        # F4 成立后消失 ⇒ 立即「已恢复」（不等去抖窗）。
+        fm.alarm_empty = False
+        business.server.frames = []
+        await business._flowmeter_alarm_step(10100)
+        frames = business.server.alarm_frames()
+        check("F4 成立后消失 ⇒ 立即恢复（不等 5s）",
+              len(frames) == 1 and "恢复" in str(frames[0].get("text", "")),
+              "%r" % (frames,))
+
+        # F5 成立后位组成变化（空管→上限）⇒ 立即推新组成（不再去抖）。
+        fm.alarm_empty = True
+        await business._flowmeter_alarm_step(10200)   # 重新挂起（新 episode）
+        await business._flowmeter_alarm_step(15300)   # 计满 ⇒ 报空管
+        business.server.frames = []
+        fm.alarm_empty = False
+        fm.alarm_upper = True                          # 组成变化：空管→上限
+        await business._flowmeter_alarm_step(15400)
+        frames = business.server.alarm_frames()
+        check("F5 成立中组成变化（空管→上限）⇒ 立即推新组成",
+              len(frames) == 1 and "上限" in str(frames[0].get("text", ""))
+              and "空管" not in str(frames[0].get("text", "")),
+              "%r" % (frames,))
+
+        # F6 挂起期间掉线 ⇒ 计时作废，恢复在线重新计满（不拿旧计时直接报）。
+        business.server.frames = []
+        fm.alarm_upper = False
+        fm.alarm_empty = False
+        await business._flowmeter_alarm_step(18000)   # 回落：结束上限 episode
+        business.server.frames = []
+        fm.alarm_empty = True
+        await business._flowmeter_alarm_step(20000)   # 重新挂起
+        await business._flowmeter_alarm_step(21000)   # 挂 1s，未满
+        fm.online = False
+        await business._flowmeter_alarm_step(25000)   # 离线一拍（不推）
+        await business._flowmeter_alarm_step(30000)   # 离线跨越原计满点
+        fm.online = True
+        fm.last_ok_ms = 30000
+        await business._flowmeter_alarm_step(30050)   # 在线但只挂 0.05s
+        check("F6 离线打断挂起 ⇒ 重新计满（不拿离线前旧计时报）",
+              business.server.alarm_frames() == [],
+              "%r" % (business.server.alarm_frames(),))
+        await business._flowmeter_alarm_step(35100)   # 在线后满 5s
+        frames = business.server.alarm_frames()
+        check("F6b 重新计满 ⇒ 报（去抖在在线段独立成立）",
+              len(frames) == 1 and "空管" in str(frames[0].get("text", "")),
+              "%r" % (frames,))
+    finally:
+        shutil.rmtree(basedir, ignore_errors=True)
+
+
+async def test_flowmeter_alarm_debounce_set():
+    """C3：去抖键的 SET fail-closed / 钳位 / GET 回显 / 落盘往返。"""
+    print("=== C3 去抖键配置面 ===")
+    from hsfsrv import app as app_mod
+    app = app_mod.App.__new__(app_mod.App)
+    app.cfg = cfgmod.Config()
+    key = proto.CFGK_PROTECT_FLOWMETER_ALARM_DEBOUNCE_MS
+    app._cfg_set_protect_key(key, 8000)
+    check("F7 SET 8000 受理且回显",
+          app.cfg.protect_flowmeter_alarm_debounce_ms == 8000
+          and app._config_protect_doc().get(key) == 8000, "")
+    for bad in ("abc", None, True):
+        try:
+            app._cfg_set_protect_key(key, bad)
+            check("F8 非法值 %r ⇒ 拒" % (bad,), False, "未抛")
+        except ValueError:
+            check("F8 非法值 %r ⇒ 拒" % (bad,), True)
+    app._cfg_set_protect_key(key, -5)
+    check("F9 -5 ⇒ 钳到 0（立即上报）",
+          app.cfg.protect_flowmeter_alarm_debounce_ms == 0, "")
+    app._cfg_set_protect_key(key, 99999999)
+    check("F10 超上限 ⇒ 钳到 600000",
+          app.cfg.protect_flowmeter_alarm_debounce_ms ==
+          proto.PROTECT_FLOWMETER_ALARM_DEBOUNCE_MS_MAX, "")
+    base2 = tempfile.mkdtemp(prefix="hsf_protect_persist_")
+    try:
+        os.makedirs(os.path.join(base2, "cfg"), exist_ok=True)
+        cfg2 = cfgmod.Config()
+        cfg2.resolve_paths(base2)
+        cfg2.protect_flowmeter_alarm_debounce_ms = 12345
+        cfg2.save()
+        import json as _pj
+        with open(cfg2.config_path, encoding="utf-8") as fh:
+            _disk = _pj.load(fh)
+        io_src = (_disk.get(proto.CFG_SECTION_PROTECT) or {})
+        check("F11 落盘形状含 snake_case 键",
+              io_src.get("flowmeter_alarm_debounce_ms") == 12345, "%s" % io_src)
+        cfg3 = cfgmod.Config()
+        cfg3.resolve_paths(base2)
+        cfg3.load()
+        check("F11b 重载后值一致",
+              cfg3.protect_flowmeter_alarm_debounce_ms == 12345, "")
+    finally:
+        shutil.rmtree(base2, ignore_errors=True)
 
 
 async def test_fault_latch():
@@ -877,6 +1033,8 @@ async def _run():
     await test_protect_config()
     await test_protect_action()
     await test_flowmeter_alarm_edge()
+    await test_flowmeter_alarm_debounce()
+    await test_flowmeter_alarm_debounce_set()
     await test_fault_latch()
     await test_press_high_protect()
     await test_motor_over_temp_protect()

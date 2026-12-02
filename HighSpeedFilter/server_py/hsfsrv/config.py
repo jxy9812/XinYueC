@@ -268,7 +268,8 @@ class AnalogConfig(object):
                  "press_below4_valid", "press1_channel", "press1_low_mpa",
                  "press1_high_mpa", "press1_below4_valid", "press2_channel",
                  "press2_low_mpa", "press2_high_mpa",
-                 "press2_below4_valid", "temp_channel", "temp_low_c",
+                 "press2_below4_valid", "press_source",
+                 "temp_channel", "temp_low_c",
                  "temp_high_c", "temp_below4_valid")
 
     def __init__(self, **kw):
@@ -312,6 +313,13 @@ class AnalogConfig(object):
         self.press2_high_mpa = float(kw.get("press2_high_mpa", 1.0))
         self.press2_below4_valid = bool(
             kw.get("press2_below4_valid", False))
+        # [压差取值来源 2026-11-30] analog=直接取压差计模拟量值（既有
+        # 口径，缺省）；difference=进水压力−出水压力（任一路读不到则
+        # 无数据）。野值回落缺省（fail-closed，不猜）。
+        self.press_source = str(
+            kw.get("press_source", proto.PRESS_SOURCE_DEF))
+        if self.press_source not in proto.PRESS_SOURCE_IDS:
+            self.press_source = proto.PRESS_SOURCE_DEF
         self.temp_channel = int(kw.get("temp_channel", 1))
         self.temp_low_c = float(kw.get("temp_low_c", 0.0))
         self.temp_high_c = float(kw.get("temp_high_c", 100.0))
@@ -758,6 +766,10 @@ class Config(object):
         #: [为什么是开关] 现场流量计的"空管"位可能长期挂着（实测板端 3.6 m³/h
         #: 时也带空管报警）⇒ 一律停机会把线停死 ⇒ 由现场自己选。
         self.protect_inlet_noflow_stop = proto.PROTECT_INLET_NOFLOW_STOP_DEF
+        # [流量计报警位去抖 2026-11-30] 报警位连续挂这么久才上报（毛刺
+        # 不进报警页）；0 = 立即上报（兼容旧口径）。恢复仍立即上报。
+        self.protect_flowmeter_alarm_debounce_ms = \
+            proto.PROTECT_FLOWMETER_ALARM_DEBOUNCE_MS_DEF
         #: 压差过大保护是否启用（缺省**不启用**：阈值与现场工艺强相关）。
         self.protect_press_high_enabled = proto.PROTECT_PRESS_HIGH_ENABLED_DEF
         #: 压差上限（MPa；缺省 0.8 —— 正常运行约 0.5 MPa）。
@@ -986,6 +998,20 @@ class Config(object):
         # [保序] 列表顺序＝循环顺序 ⇒ 不能去重成 set（proto 助手保序）。
         c["cycle_modes"] = proto.normalize_cycle_modes(
             cycle_doc.get("cycle_modes"), default=proto.AUTO_CYCLE_MODES_DEF)
+        if not c["cycle_modes"]:
+            # [空派生视图反毒 2026-11-30 板端实锅] cycle_modes 自 2026-11-26
+            # 实例化起降级为**只读派生视图**；「键存在但空」只出现在
+            # ① 顶层全是组合（合法，显式路径已在上面提前 return 到不了这）
+            # ② 显式 instances 丢失后的遗留视图。②时若保持空，合成链合出
+            # 0 个实例 ⇒ 任何一次整份 save 把空写盘 ⇒ **配置黑洞**（板端
+            # 「清洗」组合就是这么没的：旧代码显式判定失败 + 退出时
+            # persist_run_ms 整份 save）。实例化后「空」不再是用户可表达的
+            # 合法意图（SET 空列表本来就被拒）⇒ 回缺省三模式：服务可跑、
+            # 界面可再编辑，不比永久空黑洞更差。
+            c["cycle_modes"] = list(proto.AUTO_CYCLE_MODES_DEF)
+            self._log_auto_cycle(
+                "cycle_modes 派生视图为空（多为显式 instances 丢失后的遗留）"
+                "⇒ 回缺省三模式；如与你的配置不符，请在远端设置重新配置")
         # ---- 各阶段的切换条件（stage_cfg）----
         # [显式优先] stage_cfg 里的项逐字段覆盖合成缺省；表里没写的阶段
         # 用合成缺省（老配置 ⇒ 完全按旧语义跑）。
@@ -1473,6 +1499,11 @@ class Config(object):
             self.analog.press2_below4_valid = _bool(
                 analog.get("press2_below4_valid"),
                 self.analog.press2_below4_valid)
+            # [压差取值来源 2026-11-30] 只接受 analog/difference 内字符串；
+            # 缺键/野值保留 __init__ 缺省（analog=既有口径，不静默改语义）。
+            _psrc = analog.get("press_source")
+            if isinstance(_psrc, str) and _psrc in proto.PRESS_SOURCE_IDS:
+                self.analog.press_source = _psrc
             self.analog.temp_low_c = _float(analog.get("temp_low_c"),
                                             self.analog.temp_low_c)
             self.analog.temp_high_c = _float(analog.get("temp_high_c"),
@@ -1753,6 +1784,13 @@ class Config(object):
                 self.protect_inlet_noflow_stop = _bool(
                     protect.get("inlet_noflow_stop"),
                     self.protect_inlet_noflow_stop)
+            # ---- 流量计报警位去抖（2026-11-30）----
+            if "flowmeter_alarm_debounce_ms" in protect:
+                self.protect_flowmeter_alarm_debounce_ms = max(
+                    proto.PROTECT_FLOWMETER_ALARM_DEBOUNCE_MS_MIN,
+                    min(proto.PROTECT_FLOWMETER_ALARM_DEBOUNCE_MS_MAX,
+                        _int(protect.get("flowmeter_alarm_debounce_ms"),
+                             self.protect_flowmeter_alarm_debounce_ms)))
             # ---- 压差过大保护（2026-11-15）----
             if "press_high_enabled" in protect:
                 self.protect_press_high_enabled = _bool(
@@ -2097,6 +2135,8 @@ class Config(object):
                 "press2_high_mpa": float(self.analog.press2_high_mpa),
                 "press2_below4_valid": bool(
                     self.analog.press2_below4_valid),
+                # [压差取值来源 2026-11-30] analog/difference，缺省 analog。
+                "press_source": str(self.analog.press_source),
                 "temp_channel": int(self.analog.temp_channel),
                 "temp_low_c": float(self.analog.temp_low_c),
                 "temp_high_c": float(self.analog.temp_high_c),
@@ -2152,6 +2192,9 @@ class Config(object):
                 "inlet_noflow_timeout_ms":
                     int(self.protect_inlet_noflow_timeout_ms),
                 "inlet_noflow_stop": bool(self.protect_inlet_noflow_stop),
+                # [流量计报警位去抖 2026-11-30]
+                "flowmeter_alarm_debounce_ms":
+                    int(self.protect_flowmeter_alarm_debounce_ms),
                 # [压差过大保护 2026-11-15]
                 "press_high_enabled": bool(self.protect_press_high_enabled),
                 "press_high_limit_mpa":

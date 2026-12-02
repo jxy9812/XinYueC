@@ -1137,8 +1137,15 @@ def _inst(mode, devices=(), press=False, press_thr=0.5, press_cmp="gt",
           press1=False, press1_thr=1.0, press1_cmp="gt",
           press2=False, press2_thr=1.0, press2_cmp="gt",
           timer=False, timer_minutes=10, rpm=None, rev=None, accel=None,
-          reset_stop=None, reset_estop=None, stir_sw=None, inlet_sw=None):
-    """一个模式实例（协议面 camelCase 键；SET 载荷/文件规整都认）。"""
+          reset_stop=None, reset_estop=None, stir_sw=None, inlet_sw=None,
+          press_hold_ms=0, press1_hold_ms=0, press2_hold_ms=0,
+          turb1_hold_ms=0, turb2_hold_ms=0):
+    """一个模式实例（协议面 camelCase 键；SET 载荷/文件规整都认）。
+
+    [hold 参数 2026-12-01] 五个模拟量触发各自独立的「持续时间」去抖
+    （毫秒；缺省 0 = 立即，既有口径）。非 0 时写入 camelCase 载荷
+    （pressHoldMs/press1HoldMs/…）。
+    """
     inst = {"mode": mode, "devices": list(devices),
             "pressEnabled": bool(press), "pressThreshold": float(press_thr),
             "pressCompare": press_cmp,
@@ -1150,6 +1157,16 @@ def _inst(mode, devices=(), press=False, press_thr=0.5, press_cmp="gt",
             "press2Compare": press2_cmp,
             "timerEnabled": bool(timer),
             "timerMinutes": int(timer_minutes)}
+    if int(press_hold_ms):
+        inst["pressHoldMs"] = int(press_hold_ms)
+    if int(press1_hold_ms):
+        inst["press1HoldMs"] = int(press1_hold_ms)
+    if int(press2_hold_ms):
+        inst["press2HoldMs"] = int(press2_hold_ms)
+    if int(turb1_hold_ms):
+        inst["turb1HoldMs"] = int(turb1_hold_ms)
+    if int(turb2_hold_ms):
+        inst["turb2HoldMs"] = int(turb2_hold_ms)
     if rpm is not None:
         inst["stirRpm"] = int(rpm)
     if rev is not None:
@@ -1775,6 +1792,283 @@ def test_protect_coexists_with_cycle_trigger():
           "%s" % (ctl.start_preconditions(True),))
 
 
+def test_hold_press_continuous_before_switch():
+    """H1/H2 触发持续时间去抖（2026-12-01 用户「瞬时误差值不该触发切换」）：
+    压差条件**连续满足满 hold**才切；中途回落清零重计。
+
+    H1：hold=3000 ⇒ 命中拍不切 / 推进 2000ms 仍不切 / 满 3000ms 切
+        （理由含「压差」与「连续」）。
+    H2：命中后值回落 ⇒ 计时清零；重新超阈须重新计满才切。
+    """
+    instances = [_inst("produce", ["valve1"], press=True, press_thr=0.5,
+                       press_hold_ms=3000),
+                 _inst("rinse", ["valve3"], timer=True)]
+    logs = []
+    ctl = _mk(press=0.8, cycle=_cycle_inst_cfg(instances),
+              modes={"produce": {"devices": ["valve1"]},
+                     "rinse": {"devices": ["valve3"]}},
+              logs=logs)
+    _enter_cycle_inst(ctl, 0)
+    now = ctl.ctx.now_ms()
+    ctl._cycle_tick(now)
+    check("H1 命中拍（0ms 连续 < 3000ms）⇒ 不切",
+          ctl._cycle_stage_idx == 0, "%s" % ctl._cycle_stage_idx)
+    ctl._cycle_tick(now + 2000)
+    check("H1 持续 2000ms（< 3000ms）⇒ 仍不切",
+          ctl._cycle_stage_idx == 0, "%s" % ctl._cycle_stage_idx)
+    ctl._cycle_tick(now + 3000)
+    switch = [str(m) for m in logs if "切换到" in str(m)]
+    check("H1 连续满 3000ms ⇒ 切到下一实例",
+          ctl._cycle_stage_idx == 1, "%s" % ctl._cycle_stage_idx)
+    check("H1 理由含「压差」与「连续」（连续时长报出来）",
+          bool(switch) and "压差" in switch[-1] and "连续" in switch[-1],
+          "%s" % (switch[-1:] or "无切相日志",))
+    # ---- H2 中途回落 ⇒ 计时清零，重新超阈须重新计满 ----
+    holder = {"v": 0.8}
+    ctl2 = _mk(cycle=_cycle_inst_cfg(instances),
+               modes={"produce": {"devices": ["valve1"]},
+                      "rinse": {"devices": ["valve3"]}})
+    ctl2.ctx.press_mpa = lambda: holder["v"]
+    _enter_cycle_inst(ctl2, 0)
+    t0 = ctl2.ctx.now_ms()
+    ctl2._cycle_tick(t0)                 # 命中，计时起算
+    ctl2._cycle_tick(t0 + 2000)          # 命中未满（保留计时）
+    holder["v"] = 0.1                    # 回落（阈内）
+    ctl2._cycle_tick(t0 + 4000)
+    check("H2 回落 ⇒ 不切且计时清零",
+          ctl2._cycle_stage_idx == 0, "%s" % ctl2._cycle_stage_idx)
+    holder["v"] = 0.8                    # 重新超阈
+    ctl2._cycle_tick(t0 + 4100)
+    check("H2 重新超阈后**未重新计满 ⇒ 不切**（清零生效——否则 4100ms"
+          " 的旧计时会立即切）",
+          ctl2._cycle_stage_idx == 0, "%s" % ctl2._cycle_stage_idx)
+    ctl2._cycle_tick(t0 + 7100)          # 重新起算 +3000ms ⇒ 计满
+    check("H2 重新计满（3000ms）⇒ 切",
+          ctl2._cycle_stage_idx == 1, "%s" % ctl2._cycle_stage_idx)
+
+
+def test_hold_cleared_on_rounds_finished_restart():
+    """H7 [2026-12-01 复核 medium] 轮次跑完自动停止路径漏清触发持续计时：
+
+    _finish_cycle_rounds 是全仓唯一 capture_pause=False 的 stop 调用点 ⇒
+    绕过 _capture_pause 的清零；且此路径下 _advance 因回绕被拒不会走到
+    _cycle_switch ⇒ 计时带过停止窗口。后果：轮次停止 → **不按复位直接
+    再启动** → 首拍命中即秒切，理由「（连续 N 秒）」把停机窗口也算进
+    「连续」（复核探针实证：70s 停机 + 停机前 60s = 130s）。
+    修后：自动停止时清零 ⇒ 重启后首拍只起算，须重新计满才切。
+    （照 test_auto_top_repeat 的 B 段手法：真 start 入口 + top_repeat。）
+    """
+    instances = [_inst("produce", ["valve1"], press=True, press_thr=0.5,
+                       press_hold_ms=120000,
+                       timer=True, timer_minutes=1),
+                 _inst("rinse", ["valve3"], timer=True, timer_minutes=1)]
+    logs = []
+    ctl = _mk(press=0.8,
+              cycle=_cycle_inst_cfg(instances, top_repeat=1),
+              modes={"produce": {"devices": ["valve1"]},
+                     "rinse": {"devices": ["valve3"]}},
+              logs=logs)
+    # [全停投递要运行中的 loop] 同 B 段口径换记录桩。
+    ctl.stop_all_devices = (lambda reason="", reset_valves=True: None)
+    check("H7-0 启动组合循环（top_repeat=1）",
+          bool(ctl.start(mode=proto.AUTO_MODE_AUTO)) and ctl._running,
+          "mode=%s running=%s" % (ctl.mode, ctl._running))
+    app = None          # 语法占位（本用例无 asyncio 事件循环需求）
+    del app
+    t0 = ctl.ctx.now_ms()
+    ctl._cycle_tick(t0)                 # 命中，计时起算（hold=120s 未满不切）
+    check("H7-1 命中未计满 ⇒ 不切且计时在记",
+          ctl._cycle_stage_idx == 0 and bool(ctl._cycle_trig_since),
+          "idx=%s since=%s" % (ctl._cycle_stage_idx, ctl._cycle_trig_since))
+    # produce 定时 1 分钟到期 ⇒ 换 rinse（普通换相，_cycle_switch 清 since）
+    ctl._cycle_tick(t0 + 61000)
+    check("H7-1b 定时换相到 rinse（换相清 since）",
+          ctl._cycle_stage_idx == 1 and not ctl._cycle_trig_since,
+          "idx=%s since=%s" % (ctl._cycle_stage_idx, ctl._cycle_trig_since))
+    # rinse 定时到期 ⇒ 末位回绕（cur=1, total=1 ⇒ cur+1>total）⇒ 自动停止
+    ctl._cycle_tick(t0 + 122000)
+    check("H7-2 轮次完成自动停止后 ⇒ 触发计时已清零",
+          ctl._cycle_round == 0 and not ctl._cycle_trig_since
+          and not ctl._running,
+          "round=%s since=%s running=%s" % (ctl._cycle_round,
+                                            ctl._cycle_trig_since,
+                                            ctl._running))
+    # 不按复位直接再启动（既有口径允许，B9 同款）：首拍压差仍命中
+    check("H7-3 自动停止后不按复位直接再启动",
+          bool(ctl.start(mode=proto.AUTO_MODE_AUTO)), "start 失败")
+    t1 = ctl.ctx.now_ms()
+    before_switches = len([str(m) for m in logs if "切换到" in str(m)])
+    ctl._cycle_tick(t1)
+    check("H7-4 重启后首拍命中 ⇒ 只重新起算，不秒切（停机窗口不算「连续」）",
+          ctl._cycle_stage_idx == 0
+          and len([str(m) for m in logs if "切换到" in str(m)])
+          == before_switches,
+          "idx=%s new_switches=%s" % (
+              ctl._cycle_stage_idx,
+              [str(m) for m in logs if "切换到" in str(m)][before_switches:]))
+    ctl._cycle_tick(t1 + 120000)
+    check("H7-5 重启后重新计满（120s）⇒ 正常切",
+          ctl._cycle_stage_idx == 1, "%s" % ctl._cycle_stage_idx)
+
+
+def test_hold_first_satisfied_wins_and_zero_immediate():
+    """H3/H4 多触发先到先切按「计满者」+ hold=0 立即（同拍切）。
+
+    H3：压差 hit 但 hold 未满 + 压力1 hit(hold=0) 同拍 ⇒ 切**压力1**
+        （第一个「命中且计满」者；理由含「进水压力」）。
+    H4：hold=0 ⇒ 命中拍立即切（既有无去抖口径；理由**不含**「连续」——
+        与既有文案逐字一致）。
+    """
+    # ---- H3：压差 hit 持续未满 + 压力1 hold=0 同拍 ⇒ 切压力1 ----
+    instances = [_inst("produce", ["valve1"], press=True, press_thr=0.5,
+                       press_hold_ms=30000,
+                       press1=True, press1_thr=0.2),
+                 _inst("rinse", ["valve3"], timer=True)]
+    logs = []
+    ctl = _mk(press=0.8, cycle=_cycle_inst_cfg(instances),
+              modes={"produce": {"devices": ["valve1"]},
+                     "rinse": {"devices": ["valve3"]}},
+              logs=logs)
+    ctl.ctx.press_channel_mpa = lambda idx: 0.9
+    _enter_cycle_inst(ctl, 0)
+    ctl._cycle_tick(ctl.ctx.now_ms())
+    switch = [str(m) for m in logs if "切换到" in str(m)]
+    check("H3 压差未计满 + 压力1 hold=0 同拍 ⇒ 切到下一实例",
+          ctl._cycle_stage_idx == 1, "%s" % ctl._cycle_stage_idx)
+    check("H3 理由取**压力1**（计满者；不是未计满的压差）",
+          bool(switch) and "进水压力" in switch[-1]
+          and "压差" not in switch[-1],
+          "%s" % (switch[-1:] or "无切相日志",))
+    # ---- H4：hold=0 ⇒ 同拍立即切，理由与既有逐字一致（无「连续」） ----
+    instances4 = [_inst("produce", ["valve1"], press=True, press_thr=0.5,
+                        press_hold_ms=0),
+                  _inst("rinse", ["valve3"], timer=True)]
+    logs4 = []
+    ctl4 = _mk(press=0.8, cycle=_cycle_inst_cfg(instances4),
+               modes={"produce": {"devices": ["valve1"]},
+                      "rinse": {"devices": ["valve3"]}},
+               logs=logs4)
+    _enter_cycle_inst(ctl4, 0)
+    ctl4._cycle_tick(ctl4.ctx.now_ms())
+    switch4 = [str(m) for m in logs4 if "切换到" in str(m)]
+    check("H4 hold=0 同拍立即切",
+          ctl4._cycle_stage_idx == 1, "%s" % ctl4._cycle_stage_idx)
+    check("H4 hold=0 理由**不含**「连续」（既有文案逐字不变）",
+          bool(switch4) and "压差" in switch4[-1]
+          and "连续" not in switch4[-1],
+          "%s" % (switch4[-1:] or "无切相日志",))
+
+
+def test_hold_set_fail_closed_and_roundtrip():
+    """H5 SET fail-closed（严格类型/越界钳）+ GET 回显 + 落盘往返。
+
+    类型错（"abc"/True/1.5）明确拒（文案「需要整数毫秒」）；越界钳位
+    [0, AUTO_CYCLE_HOLD_MS_MAX]（-5⇒0 / 600001⇒600000，同 timerMinutes
+    风格）；3000 回显 3000；落盘往返 snake_case press_hold_ms=3000。
+    """
+    cfg, app = _new_app(True)
+    set_auto = app._cfg_set_auto_cycle
+    key = proto.CFG_AUTO_CYCLE_INSTANCES
+    base = [_inst("produce", ["valve1"], timer=True),
+            _inst("rinse", ["valve3"], timer=True)]
+    # ---- 类型拒（fail-closed）----
+    for bad, tag in (("abc", "字符串"), (True, "布尔"), (1.5, "小数")):
+        inst_bad = dict(base[0], pressHoldMs=bad)
+        err = set_auto({key: [inst_bad, base[1]]})
+        check("H5 pressHoldMs=%s（%s）⇒ 拒且文案「需要整数毫秒」"
+              % (repr(bad), tag),
+              err != "" and "需要整数毫秒" in err, err)
+    err = set_auto({key: [dict(base[0], turb2HoldMs="x"), base[1]]})
+    check("H5 turb2HoldMs 字符串 ⇒ 拒（逐键同口径）",
+          err != "" and "需要整数毫秒" in err, err)
+    # ---- 越界钳位 ----
+    err = set_auto({key: [dict(base[0], pressHoldMs=-5), base[1]]})
+    check("H5 pressHoldMs=-5 ⇒ 放行且钳 0",
+          err == "" and cfg.auto_cycle["instances"][0]["press_hold_ms"] == 0,
+          "%s/%s" % (err, cfg.auto_cycle["instances"][0]["press_hold_ms"]))
+    err = set_auto({key: [dict(base[0], pressHoldMs=600001), base[1]]})
+    check("H5 pressHoldMs=600001 ⇒ 放行且钳 %d"
+          % proto.AUTO_CYCLE_HOLD_MS_MAX,
+          err == "" and cfg.auto_cycle["instances"][0]["press_hold_ms"]
+          == proto.AUTO_CYCLE_HOLD_MS_MAX,
+          "%s" % cfg.auto_cycle["instances"][0]["press_hold_ms"])
+    # ---- 3000 回显 3000 + snake_case 落地 ----
+    err = set_auto({key: [dict(base[0], pressHoldMs=3000,
+                               turb1HoldMs=2500), base[1]]})
+    check("H5 pressHoldMs=3000/turb1HoldMs=2500 ⇒ 放行", err == "", err)
+    p0 = cfg.auto_cycle["instances"][0]
+    check("H5 normalize 后 snake_case press_hold_ms=3000",
+          p0["press_hold_ms"] == 3000, "%s" % p0["press_hold_ms"])
+    check("H5 turb1_hold_ms=2500 落实例",
+          p0["turb1_hold_ms"] == 2500, "%s" % p0["turb1_hold_ms"])
+    doc = app._config_auto_doc()
+    got = ((doc.get(proto.CFG_AUTO_CYCLE) or {})
+           .get(proto.CFG_AUTO_CYCLE_INSTANCES) or [])
+    check("H5 GET 回显 camelCase pressHoldMs=3000",
+          bool(got) and got[0].get(proto.CYCLE_INST_PRESS_HOLD_MS) == 3000,
+          "%s" % (got[0] if got else "无实例",))
+    check("H5 未写的五个 hold 键也**全键回显**（缺省 0，前端回显不缺键）",
+          bool(got) and all(got[0].get(k) == 0 for k in (
+              proto.CYCLE_INST_PRESS1_HOLD_MS,
+              proto.CYCLE_INST_PRESS2_HOLD_MS,
+              proto.CYCLE_INST_TURB2_HOLD_MS)),
+          "%s" % {k: got[0].get(k) for k in (
+              proto.CYCLE_INST_PRESS1_HOLD_MS, proto.CYCLE_INST_PRESS2_HOLD_MS,
+              proto.CYCLE_INST_TURB2_HOLD_MS)} if got else "")
+    # ---- 落盘往返（snake_case 进文件、重启读回 3000）----
+    import json as _json
+    import shutil as _shutil
+    import tempfile
+    tmp = tempfile.mkdtemp(prefix="hsf_holdms_")
+    try:
+        cfg.config_path = os.path.join(tmp, "x.json")
+        cfg.users_path = os.path.join(tmp, "u.json")
+        cfg.save()
+        cfg2 = cfgmod.Config()
+        cfg2.config_path = cfg.config_path
+        cfg2.users_path = cfg.users_path
+        check("H5 落盘→重启读回 press_hold_ms=3000（老配置零迁移外的新键"
+              "照样往返）",
+              cfg2.load()
+              and cfg2.auto_cycle["instances"][0]["press_hold_ms"] == 3000,
+              "%s" % cfg2.auto_cycle["instances"][0]["press_hold_ms"])
+    finally:
+        _shutil.rmtree(tmp, ignore_errors=True)
+
+
+def test_hold_turbidity_trigger():
+    """H6 浊度触发的持续时间去抖（turb1 独立计时键，同 H1 模式）。
+
+    进水浊度 8.0 NTU > 阈值 5.0（gt）+ turb1HoldMs=2000 ⇒ 命中拍不切 /
+    满 2000ms 切（理由含「进水浊度」）。
+    """
+    instances = [_inst("produce", ["valve1"], turb1_hold_ms=2000),
+                 _inst("rinse", ["valve3"], timer=True)]
+    # [补缺] turb1Enabled 需显式开（_inst 缺省 turb 触发是关的——直接补键）
+    instances[0]["turb1Enabled"] = True
+    instances[0]["turb1Threshold"] = 5.0
+    instances[0]["turb1Compare"] = "gt"
+    logs = []
+    ctl = _mk(cycle=_cycle_inst_cfg(instances),
+              modes={"produce": {"devices": ["valve1"]},
+                     "rinse": {"devices": ["valve3"]}},
+              logs=logs)
+    ctl.ctx.turbidity_ntu = lambda idx: 8.0
+    _enter_cycle_inst(ctl, 0)
+    now = ctl.ctx.now_ms()
+    ctl._cycle_tick(now)
+    check("H6 浊度命中拍（0ms < 2000ms）⇒ 不切",
+          ctl._cycle_stage_idx == 0, "%s" % ctl._cycle_stage_idx)
+    ctl._cycle_tick(now + 2000)
+    switch = [str(m) for m in logs if "切换到" in str(m)]
+    check("H6 连续满 2000ms ⇒ 切到下一实例",
+          ctl._cycle_stage_idx == 1, "%s" % ctl._cycle_stage_idx)
+    check("H6 理由含「进水浊度」与「连续」",
+          bool(switch) and "进水浊度" in switch[-1]
+          and "连续" in switch[-1],
+          "%s" % (switch[-1:] or "无切相日志",))
+
+
 def test_stir_max_rpm_clamps_instances():
     """⑦i stirMaxRpm 联动钳位（实例版）：只改上限不带 instances ⇒ 已存
     实例的 stirRpm 全部夹到新上限（GET/运行期/落盘同一份有效值）。"""
@@ -1905,6 +2199,207 @@ def test_explicit_instances_gate_and_start():
     check("急停复位开关按当前实例（实例1=False）",
           ctl3._reset_valves_on_estop() is False,
           "%s" % ctl3._reset_valves_on_estop())
+
+
+# ---------------------------------------------------------------------------
+# ⑧ 产水量 / 清洗量累计（2026-12-01 用户定案）
+# ---------------------------------------------------------------------------
+
+class _FakeFlowMeter(object):
+    """只带累计统计需要的两个属性（online / forward_total）。"""
+
+    def __init__(self, total=0.0, online=True):
+        self.forward_total = total
+        self.online = online
+
+
+def _stat_ctl(fm):
+    """控制器 + 挂上假流量计（app 夹具动态加 flowmeter 属性）。"""
+    ctl = _mk()
+    ctl.ctx._app.flowmeter = fm
+    return ctl
+
+
+def test_stat_mode_normalize_and_resolve():
+    """S1 statMode 的规整与解析（空串 = 按模式 id 推导缺省）。"""
+    insts = proto.normalize_cycle_instances([
+        {"mode": "produce", "devices": ["valve1"], "timerEnabled": True}])
+    check("S1a 实例缺 statMode ⇒ 空串（按模式 id 推导）",
+          bool(insts) and insts[0].get("stat_mode") == "",
+          "%r" % ((insts[0].get("stat_mode") if insts else None),))
+    check("S1b 非法 statMode ⇒ 规整回空串（宽松取，不报错）",
+          proto.normalize_cycle_instances([
+              {"mode": "produce", "statMode": "bad", "timerEnabled": True}
+          ])[0].get("stat_mode") == "",
+          "%r" % (proto.normalize_cycle_instances([
+              {"mode": "produce", "statMode": "bad", "timerEnabled": True}
+          ])[0].get("stat_mode"),))
+    check("S1c 空串 + produce ⇒ produce（产水量）",
+          proto.resolve_stat_mode({"stat_mode": ""}, "produce") == "produce",
+          proto.resolve_stat_mode({"stat_mode": ""}, "produce"))
+    check("S1d 空串 + backwash ⇒ clean（清洗量）",
+          proto.resolve_stat_mode({"stat_mode": ""}, "backwash") == "clean",
+          proto.resolve_stat_mode({"stat_mode": ""}, "backwash"))
+    check("S1e 空串 + rinse ⇒ clean（清洗量）",
+          proto.resolve_stat_mode({"stat_mode": ""}, "rinse") == "clean",
+          proto.resolve_stat_mode({"stat_mode": ""}, "rinse"))
+    check("S1f 空串 + 其它模式（放水）⇒ none（不归属）",
+          proto.resolve_stat_mode({"stat_mode": ""}, "drain") == "none",
+          proto.resolve_stat_mode({"stat_mode": ""}, "drain"))
+    check("S1g 显式 none 覆盖产水的缺省",
+          proto.resolve_stat_mode({"stat_mode": "none"}, "produce") == "none",
+          proto.resolve_stat_mode({"stat_mode": "none"}, "produce"))
+    check("S1h 协议面 camelCase statMode 也认",
+          proto.resolve_stat_mode({"statMode": "clean"}, "produce") == "clean",
+          proto.resolve_stat_mode({"statMode": "clean"}, "produce"))
+
+
+def test_stat_mode_instance_wiring():
+    """S1i/S1j 控制器按**当前实例**取统计归属（`_mode_cfg_for` 接线）。"""
+    base = [_inst("produce", ["valve1"], press=True),
+            _inst("rinse", ["valve3"], timer=True)]
+    modes = {"produce": {"devices": ["valve1"]},
+             "rinse": {"devices": ["valve3"]}}
+    insts = proto.normalize_cycle_instances(
+        [dict(base[0], statMode="none"), base[1]])
+    ctl = _mk(cycle=_cycle_inst_cfg(insts), modes=modes)
+    _enter_cycle_inst(ctl, 0)
+    check("S1i 实例显式 statMode=none ⇒ 控制器归属 none（覆盖产水缺省）",
+          ctl._stat_mode_for_mode("produce") == "none",
+          ctl._stat_mode_for_mode("produce"))
+    insts2 = proto.normalize_cycle_instances(
+        [base[0], dict(_inst("backwash", ["valve2"], timer=True),
+                       statMode="produce")])
+    ctl2 = _mk(cycle=_cycle_inst_cfg(insts2),
+               modes={"produce": {"devices": ["valve1"]},
+                      "backwash": {"devices": ["valve2"]}})
+    _enter_cycle_inst(ctl2, 1)
+    check("S1j 反洗实例显式 statMode=produce ⇒ 控制器归属 produce",
+          ctl2._stat_mode_for_mode("backwash") == "produce",
+          ctl2._stat_mode_for_mode("backwash"))
+
+
+def test_stat_accumulate_by_mode():
+    """S2 按模式归属累计：产水→产水量、反洗→清洗量；换相/停止只结算。"""
+    fm = _FakeFlowMeter(100.0)
+    ctl = _stat_ctl(fm)
+    ctl._stat_enter("produce")
+    p, c = ctl.stat_totals()
+    check("S2-0 进入产水（零点 100）⇒ 两累计均为 0",
+          abs(p) < 1e-9 and abs(c) < 1e-9, "%r/%r" % (p, c))
+    fm.forward_total = 105.0
+    check("S2-1 105-100 ⇒ 产水量 5.0",
+          abs(ctl.stat_totals()[0] - 5.0) < 1e-6,
+          "%r" % (ctl.stat_totals()[0],))
+    fm.forward_total = 112.0
+    check("S2-2 112-100 ⇒ 产水量 12.0",
+          abs(ctl.stat_totals()[0] - 12.0) < 1e-6,
+          "%r" % (ctl.stat_totals()[0],))
+    ctl._stat_enter("backwash")            # 换相 ⇒ 结算产水、按清洗量起算
+    p, c = ctl.stat_totals()
+    check("S2-3 换相反洗 ⇒ 产水量定格 12.0",
+          abs(p - 12.0) < 1e-6, "%r/%r" % (p, c))
+    fm.forward_total = 120.0
+    p, c = ctl.stat_totals()
+    check("S2-4 反洗零点 112 ⇒ 清洗量 8.0",
+          abs(c - 8.0) < 1e-6, "%r/%r" % (p, c))
+    ctl._stat_leave()
+    p, c = ctl.stat_totals()
+    check("S2-5 停止结算 ⇒ 两值定格（12.0 / 8.0）",
+          abs(p - 12.0) < 1e-6 and abs(c - 8.0) < 1e-6, "%r/%r" % (p, c))
+    ctl._stat_leave()
+    p, c = ctl.stat_totals()
+    check("S2-6 重复结算幂等（不重复扣减）",
+          abs(p - 12.0) < 1e-6 and abs(c - 8.0) < 1e-6, "%r/%r" % (p, c))
+
+
+def test_stat_unavailable_no_inflation():
+    """S3 读不到/离线 ⇒ 零增量；恢复后从恢复时刻起算；表复位不跳。"""
+    fm = _FakeFlowMeter(100.0)
+    ctl = _stat_ctl(fm)
+    ctl._stat_enter("produce")
+    fm.forward_total = 105.0
+    check("S3-0 基线 5.0", abs(ctl.stat_totals()[0] - 5.0) < 1e-6,
+          "%r" % (ctl.stat_totals()[0],))
+    fm.forward_total = None
+    check("S3-1 读数缺失 ⇒ 不涨",
+          abs(ctl.stat_totals()[0] - 5.0) < 1e-6,
+          "%r" % (ctl.stat_totals()[0],))
+    fm.online = False
+    fm.forward_total = 140.0
+    check("S3-2 离线 ⇒ 不涨",
+          abs(ctl.stat_totals()[0] - 5.0) < 1e-6,
+          "%r" % (ctl.stat_totals()[0],))
+    fm.online = True
+    check("S3-3 恢复首拍 ⇒ 从恢复时刻起算（断线期间不虚增）",
+          abs(ctl.stat_totals()[0] - 5.0) < 1e-6,
+          "%r" % (ctl.stat_totals()[0],))
+    fm.forward_total = 143.0
+    check("S3-4 恢复后增量照常（5.0 + 3.0 = 8.0）",
+          abs(ctl.stat_totals()[0] - 8.0) < 1e-6,
+          "%r" % (ctl.stat_totals()[0],))
+    fm.forward_total = 2.0                  # 表复位（读数回落）
+    check("S3-5 表复位 ⇒ 不跳、已累计保持 8.0",
+          abs(ctl.stat_totals()[0] - 8.0) < 1e-6,
+          "%r" % (ctl.stat_totals()[0],))
+    fm.forward_total = 5.0
+    check("S3-6 复位后按新零点起算（8.0 + 3.0 = 11.0）",
+          abs(ctl.stat_totals()[0] - 11.0) < 1e-6,
+          "%r" % (ctl.stat_totals()[0],))
+
+
+def test_stat_restore_then_accumulate():
+    """S4 启动恢复：set_stat_totals 灌入历史累计，之后照常叠加。"""
+    fm = _FakeFlowMeter(200.0)
+    ctl = _stat_ctl(fm)
+    ctl.set_stat_totals(3.5, 1.25)
+    p, c = ctl.stat_totals()
+    check("S4-1 启动恢复 ⇒ (3.5, 1.25)",
+          abs(p - 3.5) < 1e-6 and abs(c - 1.25) < 1e-6, "%r/%r" % (p, c))
+    ctl._stat_enter("produce")
+    fm.forward_total = 204.0
+    p, c = ctl.stat_totals()
+    check("S4-2 恢复后进入产水 ⇒ 产水量 3.5 + 4.0 = 7.5",
+          abs(p - 7.5) < 1e-6 and abs(c - 1.25) < 1e-6, "%r/%r" % (p, c))
+    # 坏库行（垃圾值）⇒ 按 0，不抛、不负数（另起控制器，避免污染上一条）
+    bad_ctl = _stat_ctl(_FakeFlowMeter(0.0))
+    bad_ctl.set_stat_totals("坏", None)
+    bp, bc = bad_ctl.stat_totals()
+    check("S4-3 非法恢复值按 0（坏库行不让服务端起不来）",
+          abs(bp) < 1e-9 and abs(bc) < 1e-9, "%r/%r" % (bp, bc))
+    # [长期统计] 复位是"确认现场"，不清账 ⇒ 两累计保持不变
+    ctl.reset()
+    rp, rc = ctl.stat_totals()
+    check("S4-4 复位不清长期累计（仍 7.5 / 1.25）",
+          abs(rp - 7.5) < 1e-6 and abs(rc - 1.25) < 1e-6, "%r/%r" % (rp, rc))
+
+
+def test_set_stat_mode_fail_closed():
+    """S5 SET instances 的 statMode fail-closed（只认三值 + 空串）。"""
+    cfg, app = _new_app(True)
+    set_auto = app._cfg_set_auto_cycle
+    key = proto.CFG_AUTO_CYCLE_INSTANCES
+    base = [_inst("produce", ["valve1"], timer=True),
+            _inst("rinse", ["valve3"], timer=True)]
+    for bad in ("bad", 1, True):
+        err = set_auto({key: [dict(base[0], statMode=bad), base[1]]})
+        check("S5 非法 statMode=%r ⇒ 拒（文案含 produce/clean/none）"
+              % (bad,),
+              err != "" and "produce/clean/none" in err, err)
+    for val in ("", "produce", "clean", "none"):
+        err = set_auto({key: [dict(base[0], statMode=val), base[1]]})
+        check("S5 合法 statMode=%r ⇒ 放行" % (val,), err == "", err)
+    # 最后一轮显式写 clean（上面循环末值是 none）⇒ 验落值与回显。
+    err = set_auto({key: [dict(base[0], statMode="clean"), base[1]]})
+    check("S5 显式 clean ⇒ 放行（验落值前再写一次）", err == "", err)
+    check("S5 落值：显式 clean 进了实例（snake_case）",
+          cfg.auto_cycle["instances"][0]["stat_mode"] == "clean",
+          "%r" % (cfg.auto_cycle["instances"][0]["stat_mode"],))
+    view = proto.cycle_instances_to_protocol(cfg.auto_cycle["instances"])
+    check("S5 GET 回显带 statMode（camelCase）",
+          bool(view) and view[0].get(proto.CYCLE_INST_STAT_MODE) == "clean",
+          "%r" % ((view[0] if view else {}).get(
+              proto.CYCLE_INST_STAT_MODE),))
 
 
 def main():

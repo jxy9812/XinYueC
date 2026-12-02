@@ -58,7 +58,7 @@ historyTrigger、login 节）按开跑前抓到的原值回写恢复。
       运行中拒写 + 停机幂等回写后回读一致 + 权限（读=登录/写=管理员）/
       坏载荷 400 + 前后端接线静态检查，2026-11-18；C 端无 0x011B 时按
       显式失败包络口径验收）。
-    · 实时趋势「图例」多选（2026-11-22，真浏览器）：页 18 四序列/页 6 三
+    · 实时趋势「图例」多选（2026-11-22，真浏览器）：页 18 六序列/页 6 三
       序列/页 5 三序列的选项逐字；取消某条 ⇒ 不画线（canvas 指纹色归零）、
       图例条目与按钮汇总同步；再勾回历史点仍在；至少留一条；Y 轴取第一条
       可见序列量程；单序列不渲染下拉。
@@ -382,9 +382,28 @@ def wait_tcp(port, timeout):
 
 
 def _spawn(label, argv, cwd):
-    """起子进程（stdout/stderr 落临时文件，便于失败时取证）。"""
-    out = tempfile.TemporaryFile()
-    err = tempfile.TemporaryFile()
+    """起子进程（stdout/stderr 落临时文件，便于失败时取证）。
+
+    [HSFCHECK_LOG_DIR 2026-12-01] 进程**中途暴毙**（本次实锅：PY 段
+    webui 在 VFD 段后整个消失 ⇒ 后续全 ConnectionRefused，94 条级联红）
+    时，TemporaryFile 随门禁进程退出一起删除，死前 stderr 无处可查。
+    设了该环境变量就把 stdout/stderr 落到那个目录（文件名含 pid），
+    不设保持原口径（临时文件，退出即没）。
+    """
+    log_dir = os.environ.get("HSFCHECK_LOG_DIR")
+    if log_dir:
+        os.makedirs(log_dir, exist_ok=True)
+        out = open(os.path.join(
+            log_dir, "hsfcheck_%d_out.log" % os.getpid()), "ab")
+        err = open(os.path.join(
+            log_dir, "hsfcheck_%d_err.log" % os.getpid()), "ab")
+        out.write(("==== %s ====\n" % label).encode("utf-8"))
+        err.write(("==== %s ====\n" % label).encode("utf-8"))
+        out.flush()
+        err.flush()
+    else:
+        out = tempfile.TemporaryFile()
+        err = tempfile.TemporaryFile()
     proc = subprocess.Popen(argv, cwd=cwd, stdout=out, stderr=err)
     print("  起 %s：pid=%d %s（cwd=%s）" % (label, proc.pid,
                                           " ".join(argv[:4]), cwd))
@@ -404,7 +423,18 @@ def _dump_tail(handle, limit=40):
 def stop_proc(proc, label, outs):
     """杀自己起的进程并确认真消失（Git Bash 下 taskkill /F 会被啃成路径，
     一律 MSYS_NO_PATHCONV 语义的 list 传参 + 事后 poll 确认）。"""
-    if proc is None or proc.poll() is not None:
+    if proc is None:
+        return
+    if proc.poll() is not None:
+        # [2026-12-01 实锅取证] 收尾时进程已经自己没了 ⇒ 打一声（带退出
+        # 码），不然「门禁说停了它」和「它半路暴毙」在日志里没法区分。
+        print("  (NOTE) %s pid=%d 收尾前已自行退出（returncode=%s）"
+              % (label, proc.pid, proc.returncode))
+        for handle in outs:
+            try:
+                handle.close()
+            except OSError:
+                pass
         return
     if os.name == "nt":
         subprocess.run(["taskkill", "/F", "/T", "/PID", str(proc.pid)],
@@ -1128,6 +1158,23 @@ def start_py_sim(port, owned):
             doc["auto"] = _auto
     except (AttributeError, TypeError):
         pass
+    # [2026-12-01 实锅：压差来源污染] 共享 cfg 的 analog.press_source 若被
+    # 常驻那台落成 "difference"（在常驻服务上试过新键后残留；服务端任何
+    # 一次配置持久化都会把**整个** analog 节原样写回），种子照抄 ⇒ 自起
+    # sim 一启动就按「压力1−压力2」取压差，而 sim 缺省 CH2/CH3 =
+    # 0.252/0.503MPa，相减 ≈ −0.25MPa ⇒ sec_cycle 的「压差 0.499>0.3 切
+    # 反洗」永远不触发（3 条红）；sec_press_source 的「GET 缺省 analog」
+    # 也假红。本段检查声称测的就是**缺省**口径 ⇒ 种子必须剥掉这个键
+    # （缺键 = 代码缺省 analog，config.py 的 kw.get 缺省路径）——与上面
+    # runtime / auto.cycle 同一款装置隔离。复用常驻 6200 时不走本函数
+    # （共享配置什么样就测什么样，是复用口径的既有约定）。
+    try:
+        _analog = doc.get("analog")
+        if isinstance(_analog, dict) and "press_source" in _analog:
+            del _analog["press_source"]
+            doc["analog"] = _analog
+    except (AttributeError, TypeError):
+        pass
     with open(dst_cfg, "w", encoding="utf-8", newline="") as fh:
         json.dump(doc, fh, ensure_ascii=False, indent=2)
     proc, out_h, err_h = _spawn(
@@ -1417,6 +1464,149 @@ def raise_session_limit(ctx, target=32):
     print("    · loginMaxSessions %s → %s（收尾恢复）"
           % (old, target if ok else "失败"))
     return ok
+
+
+def sec_table_decimals(ctx, token):
+    """表格数值列小数位的真浏览器端到端（纯本机偏好，只跑 PY6200）。
+
+    判据：
+      ① 页 9 工具条有「小数位」下拉（-1=按列默认 / 0~3），初始回显本机偏好；
+      ② 改成 2 ⇒ localStorage `hsfweb.tableDecimals` = "2"；
+      ③ 页 9 表格仍正常渲染（没有因改档把页面打崩），压差列文本按 2 位
+         （取不到行/列为 NULL 时记 SKIP 并说明，不假绿）。
+    临时 profile ⇒ 不改任何真实用户的本机偏好；不写服务端配置。
+    """
+    with Section("表格数值列小数位：真浏览器（-1=按列默认 / 0~3 统一）"):
+        if _end[0] != "PY6200":
+            skip("表格小数位（CDP）", "只跑 PY6200（静态断言两端已跑）")
+            return
+        exe = find_browser()
+        if exe is None:
+            skip("表格小数位（CDP）", "未找到 Edge/Chrome：跳过真开检查")
+            return
+        sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+        import cdp_client
+        base = "http://%s:%d/?authtoken=%s" % (HOST, ctx.web, token)
+        profile = tempfile.mkdtemp(prefix="edge_tbldec_")
+        port = free_port(9580)
+        proc = None
+        cdp = None
+
+        JS_SEL = (
+            "(function(){var sel=document.querySelector("
+            "'select.dt-select[title*=\"历史表格\"]');"
+            "if(!sel)return {ok:false,page:(window.HSF&&HSF.router)"
+            "?HSF.router.current():-1};"
+            "var opts=[];for(var i=0;i<sel.options.length;i++){"
+            "opts.push(sel.options[i].value);}"
+            "var pair=sel.closest('.dt-pair');"
+            "return {ok:true,page:(window.HSF&&HSF.router)"
+            "?HSF.router.current():-1,value:sel.value,opts:opts,"
+            "row:pair?pair.textContent:''};})()"
+        )
+        JS_ROWS = (
+            "(function(){var tr=document.querySelector("
+            "'.dt-table tbody tr');"
+            "if(!tr)return {ok:false,page:(window.HSF&&HSF.router)"
+            "?HSF.router.current():-1};"
+            # 压差(MPa) 列（下标 14）：自然 3 位，改成 2 位可辨。
+            "var td=tr.children[14];"
+            "return {ok:true,rows:document.querySelectorAll("
+            "'.dt-table tbody tr').length,"
+            "press:td?td.textContent.trim():''};})()"
+        )
+        JS_SET2 = (
+            "(function(){var sel=document.querySelector("
+            "'select.dt-select[title*=\"历史表格\"]');"
+            "if(!sel)return {ok:false};"
+            "sel.value='2';"
+            "sel.dispatchEvent(new Event('change',{bubbles:true}));"
+            "return {ok:true,value:sel.value,"
+            "stored:localStorage.getItem('hsfweb.tableDecimals')};})()"
+        )
+
+        def ev(js, timeout=20.0):
+            return cdp.evaluate(js, timeout=timeout)
+
+        def wait_js(js, pred, timeout=30.0):
+            info = {}
+            deadline = time.time() + timeout
+            while time.time() < deadline:
+                info = ev(js) or {}
+                try:
+                    if pred(info):
+                        return info
+                except Exception:                    # noqa: BLE001
+                    pass
+                time.sleep(0.35)
+            return info
+
+        try:
+            proc = subprocess.Popen(
+                [exe, "--headless=new", "--disable-gpu", "--no-first-run",
+                 "--user-data-dir=" + profile,
+                 "--remote-debugging-port=%d" % port,
+                 "--window-size=1280,900",
+                 base + "#/page/9"],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            ws_url = cdp_client.wait_for_target(port, timeout_s=45.0)
+            cdp = cdp_client.Cdp(ws_url, timeout=30.0)
+            cdp.call("Page.enable")
+            cdp.call("Runtime.enable")
+
+            st0 = wait_js(JS_SEL,
+                          lambda d: d.get("ok") and d.get("page") == 9,
+                          timeout=45.0)
+            check("页 9 工具条：「小数位」下拉在位、缺省「按列默认」"
+                  "（-1/0/1/2/3 五档）",
+                  bool(st0.get("ok")) and st0.get("value") == "-1"
+                  and st0.get("opts") == ["-1", "0", "1", "2", "3"],
+                  "info=%s" % str(st0)[:200])
+            check("页 9：控件标签为「小数位」",
+                  "小数位" in (st0.get("row") or ""),
+                  "row=%r" % (st0.get("row") or "")[:80])
+
+            st1 = ev(JS_SET2) or {}
+            st2 = wait_js("(function(){return {stored:localStorage.getItem("
+                          "'hsfweb.tableDecimals')};})()",
+                          lambda d: d.get("stored") == "2", timeout=8.0)
+            check("改下拉为 2 位 ⇒ 立即落盘 hsfweb.tableDecimals=2",
+                  bool(st1.get("ok")) and st2.get("stored") == "2",
+                  "set=%s stored=%r" % (st1, st2.get("stored")))
+
+            # [等新位数落表 2026-12-02] 改档后页面走一次重取（可能撞上
+            # 周期刷新的在途请求而被并单）⇒ 不能读旧行就断言，必须等到
+            # 压差列真的变成 2 位（最多 30s，覆盖下一拍周期刷新）。
+            rows = wait_js(
+                JS_ROWS,
+                lambda d: d.get("ok") and re.match(
+                    r"^-?\d+\.\d{2}$", str(d.get("press") or "")),
+                timeout=30.0)
+            if not rows.get("ok") or int(rows.get("rows") or 0) <= 0:
+                skip("页 9 表格按 2 位渲染（压差列）",
+                     "本进程历史库暂无行（rows=%r）；静态断言已锁格式化接线"
+                     % (rows.get("rows"),))
+            elif rows.get("press") in ("--", ""):
+                skip("页 9 表格按 2 位渲染（压差列）",
+                     "压差列为空/未采集（press=%r），无法验位数"
+                     % (rows.get("press"),))
+            else:
+                m = re.match(r"^-?\d+\.(\d+)$", str(rows.get("press")))
+                check("页 9 表格压差列按 2 位显示（改档后重铺，页面未崩）",
+                      m is not None and len(m.group(1)) == 2,
+                      "press=%r rows=%r" % (rows.get("press"),
+                                            rows.get("rows")))
+        except Exception as exc:                     # noqa: BLE001
+            check("表格小数位（真浏览器）", False,
+                  "%s: %s" % (type(exc).__name__, exc))
+        finally:
+            if cdp is not None:
+                try:
+                    cdp.close()
+                except Exception:                    # noqa: BLE001
+                    pass
+            if proc is not None:
+                _kill_tree(proc)
 
 
 def sec_admin_ro(ctx):
@@ -2560,6 +2750,243 @@ def sec_config(ctx):
               "before=%s after=%s" % (str(storage)[:120], str(st3)[:120]))
 
 
+def sec_press_source(ctx):
+    """压差来源设置（collect.pressSource）+ 首页压差列新口径（2026-11-30）。
+
+    判据：
+      ① GET /api/config 的 collect 节带 pressSource 且缺省 "analog"；
+      ② SET pressSource="difference" ok=true，GET 回读一致；
+      ③ 非法值（"bad"/None/123）显式失败（ok=false+err，fail-closed），
+         回读不变；
+      ④ 收尾恢复 "analog"（不给别的段留副作用）；
+      ⑤ 静态接线（两端都跑，读源码）：page14_remote.js 有 pressSource
+         下拉 + values.pressSource 提交 + collect.pressSource 回显；
+         page00_home.js 压差列走 doc.dpSource/doc.dp；util.js 导出
+         selectAllOnFocus；numInput 改 text+inputmode+聚焦全选；
+      ⑥ CDP 真浏览器：数字框聚焦即全选（selectionStart=0 且
+         selectionEnd=值长度）。无浏览器 → SKIP（不假绿）。
+
+    [只在 PY6200 跑 API 部分] pressSource 是 PY 先行键（C 端暂不用，
+    test_server_alignment 的 py_only 白名单已加）⇒ C sim 对未知键整包拒
+    ⇒ C6100 API 部分整体 SKIP + 原因（不进 FAIL 分母）；
+    静态接线与 CDP 两端都跑（读源码/开页面，不依赖上游认不认这个键）。
+    """
+    with Section("压差来源：pressSource 往返/非法值拒 + 前端接线 + 聚焦全选"):
+        # ---- 静态接线（两端都跑）----
+        pages_dir = os.path.join(WEBUI_DIR, "hsfweb", "static", "js", "pages")
+        util_path = os.path.join(WEBUI_DIR, "hsfweb", "static", "js",
+                                 "util.js")
+        srcs = {}
+        for tag, path in (("p14", os.path.join(pages_dir,
+                                               "page14_remote.js")),
+                          ("home", os.path.join(pages_dir,
+                                                "page00_home.js")),
+                          ("util", util_path)):
+            try:
+                with open(path, "r", encoding="utf-8",
+                          errors="replace") as fp:
+                    srcs[tag] = fp.read()
+            except OSError as exc:
+                check("%s 可读（压差来源/聚焦全选接线）" % os.path.basename(
+                    path), False, "%s" % exc)
+                srcs[tag] = ""
+        s14 = srcs.get("p14", "")
+        shome = srcs.get("home", "")
+        sutil = srcs.get("util", "")
+        bad = []
+        if "pressSource" not in s14:
+            bad.append("缺 pressSource 下拉")
+        if "values.pressSource" not in s14:
+            bad.append("applyCollect 缺 values.pressSource")
+        if "collect.pressSource" not in s14:
+            bad.append("populate 缺 collect.pressSource 回显")
+        check("page14 pressSource 三处接线（下拉/提交/回显）", not bad,
+              "；".join(bad))
+        check("page00_home 压差列走 dpSource/dp 新口径（dpSource 空=老服务端"
+              "走旧路径）",
+              "doc.dpSource" in shome and "doc.dp" in shome,
+              "dpSource=%s doc.dp=%s" % ("doc.dpSource" in shome,
+                                         "doc.dp" in shome))
+        check("util.js 导出 HSF.selectAllOnFocus（聚焦即全选）",
+              "function selectAllOnFocus" in sutil
+              and "HSF.selectAllOnFocus = selectAllOnFocus" in sutil,
+              "定义=%s 导出=%s" % ("function selectAllOnFocus" in sutil,
+                                  "HSF.selectAllOnFocus = selectAllOnFocus"
+                                  in sutil))
+        # numInput：定位函数体切片（到 fixedInput 为止），断言 text+inputmode
+        # +focus 全选，且不再有 type:"number"。
+        m_num = s14.find("function numInput(")
+        m_fix = s14.find("function fixedInput(")
+        seg_num = s14[m_num:m_fix] if (0 <= m_num < m_fix) else ""
+        check("page14 numInput 改 text+inputmode+聚焦全选（不再 type:number）",
+              bool(seg_num) and 'type: "text"' in seg_num
+              and 'inputmode: "decimal"' in seg_num
+              and "focus" in seg_num and "select()" in seg_num
+              and 'type: "number"' not in seg_num,
+              "seg=%s" % seg_num[:160].replace("\r", "").replace("\n", " "))
+        m_clamp = s14.find("function clampInt(")
+        seg_fix = s14[m_fix:m_clamp] if (0 <= m_fix < m_clamp) else ""
+        check("page14 fixedInput 也带聚焦全选（本就是 text 框）",
+              bool(seg_fix) and 'inputmode: "decimal"' in seg_fix
+              and "focus" in seg_fix and "select()" in seg_fix,
+              "seg=%s" % seg_fix[:160].replace("\r", "").replace("\n", " "))
+
+        # ---- API 往返（PY 先行键 ⇒ C6100 整段 SKIP）----
+        if _end[0] != "PY6200":
+            skip("pressSource API 往返（GET 缺省 analog/SET difference/"
+                 "非法值拒/恢复）",
+                 "PY 先行键，C 端不实现（C sim 对未知键整包拒）")
+        else:
+            tok = ctx.token_of("root")
+            status, _h, cfg = ctx.get("/api/config", token=tok)
+            collect = (cfg or {}).get("collect") or {}
+            check("GET /api/config collect.pressSource 存在且缺省 analog",
+                  status == 200 and "pressSource" in collect
+                  and collect.get("pressSource") == "analog",
+                  "pressSource=%r keys=%s"
+                  % (collect.get("pressSource"), sorted(collect)[:12]))
+
+            def readback():
+                _s, _h, c = ctx.get("/api/config", token=tok)
+                return ((c or {}).get("collect") or {}).get("pressSource")
+
+            status, _h, doc = ctx.post(
+                "/api/config",
+                {"section": "collect", "pressSource": "difference"},
+                token=tok)
+            ok = status == 200 and (doc or {}).get("ok") is True
+            check("SET collect.pressSource=difference ok=true", ok,
+                  "status=%s doc=%s" % (status, str(doc)[:200]))
+            check("GET 回读 pressSource=difference", readback() == "difference",
+                  "got=%r" % readback())
+            # ---- 非法值显式拒（fail-closed 不假成功），回读不变 ----
+            for val, what in (("bad", "字符串 bad"), (None, "None"),
+                              (123, "数字 123")):
+                status, _h, doc = ctx.post(
+                    "/api/config",
+                    {"section": "collect", "pressSource": val}, token=tok)
+                check("非法 pressSource 显式拒：%s（ok=false + err）" % what,
+                      status == 200 and (doc or {}).get("ok") is False
+                      and bool((doc or {}).get("err")),
+                      "status=%s doc=%s" % (status, str(doc)[:200]))
+            check("非法值后回读仍 difference（不静默改语义/回落）",
+                  readback() == "difference", "got=%r" % readback())
+            # ---- 收尾恢复缺省 ----
+            status, _h, doc = ctx.post(
+                "/api/config",
+                {"section": "collect", "pressSource": "analog"}, token=tok)
+            check("收尾：pressSource 恢复 analog",
+                  status == 200 and (doc or {}).get("ok") is True
+                  and readback() == "analog",
+                  "status=%s readback=%r" % (status, readback()))
+
+        # ---- webui model 直测（2026-11-30 独立复核真缺陷）----
+        # 服务端压差读不到时只发 dpSrc 不发 dp ⇒ model 必须把上一拍的
+        # dp 值清回空；否则首拍成功后失效会永远显示旧差值。这里直接喂两拍
+        # 帧验证（黑盒 HTTP 验不到 model 内部状态，只能直测）。
+        try:
+            _webui_root = os.path.dirname(WEBUI_DIR)
+            if _webui_root not in sys.path:
+                sys.path.insert(0, _webui_root)
+            from hsfweb.model import AnalogState as _AM
+            _am = _AM(channels=8)
+            _am.apply({"n": 8, "v": 0, "dpSrc": "difference",
+                            "dp": 420, "dpLo": 0, "dpHi": 1000})
+            _first = (abs((_am.dp_value or 0) - 0.42) < 1e-9
+                      and _am.dp_source == "difference")
+            _am.apply({"n": 8, "v": 0, "dpSrc": "difference",
+                            "dpNote": "断线"})
+            _js = _am.to_json()
+            check("webui model：dpSrc 帧缺 dp ⇒ 清回空（to_json dp=None）",
+                  _first and _am.dp_value is None
+                  and _js.get("dp") is None and _js.get("dpNote") == "断线",
+                  "dp=%r json.dp=%r note=%r" % (_am.dp_value,
+                                                _js.get("dp"),
+                                                _js.get("dpNote")))
+            _am.apply({"n": 8, "v": 0, "dp": 500})
+            check("webui model：无 dpSrc 老帧不改来源标记（走旧路径）",
+                  _am.dp_source == "difference",
+                  "src=%r" % _am.dp_source)
+        except Exception as _exc:                      # noqa: BLE001
+            check("webui model：dpSrc 帧整帧重建（导入/执行）", False,
+                  "%s: %s" % (type(_exc).__name__, _exc))
+
+        # ---- CDP 真浏览器：数字框聚焦即全选（两端都跑；无浏览器 SKIP）----
+        exe = find_browser()
+        if exe is None:
+            skip("数字框聚焦即全选（CDP 真浏览器）",
+                 "未找到 Edge/Chrome：跳过真开检查")
+            return
+        sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+        import cdp_client
+        tok = ctx.token_of("root")
+        base = "http://%s:%d/?authtoken=%s" % (HOST, ctx.web, tok)
+        profile = tempfile.mkdtemp(prefix="edge_presssrc_")
+        port = free_port(9560)
+        proc = None
+        cdp = None
+        try:
+            proc = subprocess.Popen(
+                [exe, "--headless=new", "--disable-gpu", "--no-first-run",
+                 "--user-data-dir=" + profile,
+                 "--remote-debugging-port=%d" % port,
+                 "--window-size=1280,900",
+                 base + "#/page/14"],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            ws_url = cdp_client.wait_for_target(port, timeout_s=45.0)
+            cdp = cdp_client.Cdp(ws_url, timeout=30.0)
+            cdp.call("Page.enable")
+            cdp.call("Runtime.enable")
+
+            def ev(js, timeout=20.0):
+                return cdp.evaluate(js, timeout=timeout)
+
+            # 等页 14 建好（采集卡「压差下限」框在 DOM 里）。
+            ready = None
+            deadline = time.time() + 40.0
+            while time.time() < deadline:
+                info = ev(
+                    "(function(){var el=document.querySelector("
+                    "'input[aria-label=\"压差下限\"]');"
+                    "return {ok:!!el,page:(window.HSF&&HSF.router)"
+                    "?HSF.router.current():-1};})()") or {}
+                if info.get("ok") and info.get("page") == 14:
+                    ready = info
+                    break
+                time.sleep(0.4)
+            check("页 14 打开且采集卡数字框在位（CDP 聚焦全选前置）",
+                  bool(ready and ready.get("ok")),
+                  "info=%s" % str(ready)[:160])
+            if not (ready and ready.get("ok")):
+                return
+            hit = ev(
+                "(function(){var el=document.querySelector("
+                "'input[aria-label=\"压差下限\"]');"
+                "if(!el)return {ok:false};"
+                "el.value='0.500';el.focus();"
+                "return {ok:true,type:el.type,"
+                "s:el.selectionStart,e:el.selectionEnd,"
+                "len:el.value.length};})()") or {}
+            check("数字框聚焦即全选（text+inputmode；selectionStart=0 且 "
+                  "selectionEnd=值长）",
+                  hit.get("ok") and hit.get("type") == "text"
+                  and hit.get("s") == 0
+                  and hit.get("e") == hit.get("len"),
+                  "hit=%s" % str(hit)[:160])
+        except Exception as exc:                     # noqa: BLE001
+            check("数字框聚焦即全选（真浏览器）", False,
+                  "%s: %s" % (type(exc).__name__, exc))
+        finally:
+            if cdp is not None:
+                try:
+                    cdp.close()
+                except Exception:                    # noqa: BLE001
+                    pass
+            if proc is not None:
+                _kill_tree(proc)
+            _rm_profile(profile)
+
+
 def sec_protect_config(ctx):
     """运行保护节 SET 往返（2026-11-20 网页端实锅回归锁）。
 
@@ -2578,6 +3005,7 @@ def sec_protect_config(ctx):
         check("GET /api/config 带 protect 节（三段保护键齐）",
               status == 200 and isinstance(prot, dict)
               and "inletNoFlowTimeoutMs" in prot
+              and "flowmeterAlarmDebounceMs" in prot
               and "pressHighEnabled" in prot
               and "motorOverTempEnabled" in prot
               # [2026-11-25] 电箱超温 + 压力1/2 过高保护九键。
@@ -3063,6 +3491,11 @@ def _auto_cycle_static():
     if inst_body:
         # [2026-11-27 浊度触发] 四触发 → **六触发**：多出
         # turb1/turb2 各三键（enabled/threshold/compare，单位 NTU）。
+        # [2026-12-01 持续（秒）] 26 键 → **31 键**：五个模拟量触发各自
+        # 多一个「连续满足时长」键（pressHoldMs/press1HoldMs/press2HoldMs/
+        # turb1HoldMs/turb2HoldMs；界面秒 ×1000=协议毫秒，0=立即）。
+        # [2026-12-01 统计归属] 31 键 → **32 键**：多一个 statMode
+        # （produce/clean/none；流量计产水量/清洗量按它累计）。
         missing = [k for k in (
             "mode", "devices", "pressEnabled", "pressThreshold",
             "pressCompare", "press1Enabled", "press1Threshold",
@@ -3071,14 +3504,44 @@ def _auto_cycle_static():
             "turb1Compare", "turb2Enabled", "turb2Threshold",
             "turb2Compare", "timerEnabled", "timerMinutes", "stirRpm",
             "stirReverse", "stirAccelRpmS", "resetValvesOnStop",
-            "resetValvesOnEstop", "stirSwitchPolicy", "inletSwitchPolicy")
+            "resetValvesOnEstop", "stirSwitchPolicy", "inletSwitchPolicy",
+            "pressHoldMs", "press1HoldMs", "press2HoldMs",
+            "turb1HoldMs", "turb2HoldMs", "statMode")
             if k not in inst_body]
-        check("实例载荷**全键**齐（26 键：mode/devices/六触发/转速/方向/"
-              "加速度/阀复位两键/换相策略两键）", not missing,
-              "缺=%s" % missing)
+        check("实例载荷**全键**齐（32 键：mode/devices/六触发/转速/方向/"
+              "加速度/阀复位两键/换相策略两键/五持续键/statMode）",
+              not missing, "缺=%s" % missing)
         # [压力1/压力2 界面 kPa、协议 MPa] 提交侧必须有 ÷1000 的换算。
         check("实例载荷把压力1/压力2 阈值从 kPa 换算成 MPa（÷1000）",
               "/ 1000.0" in inst_body, inst_body[:200])
+        # [持续（秒）2026-12-01] 提交侧界面秒 ×1000=协议毫秒；
+        # 回显规整（normalizeCycleInstance）必须认这五键（宽取+钳位）。
+        norm_body = _js_func_src(page_src, "normalizeCycleInstance")
+        hold_keys = ("pressHoldMs", "press1HoldMs", "press2HoldMs",
+                     "turb1HoldMs", "turb2HoldMs")
+        check("page14 实例提交含五持续键（界面秒 ×1000=协议毫秒）",
+              all(("%s: clampInt" % k) in inst_body for k in hold_keys),
+              "inst_body 缺=%s" % [k for k in hold_keys
+                                   if ("%s: clampInt" % k)
+                                   not in inst_body])
+        check("page14 实例回显规整含五持续键（camelCase/snake_case 宽取 + "
+              "0..600000 钳位）",
+              norm_body is not None
+              and all(("%s = numOr(pick(inst.%s" % (k, k)) in norm_body
+                      for k in hold_keys),
+              "normalize 缺=%s" % ([k for k in hold_keys
+                                   if norm_body is None or
+                                   ("%s = numOr(pick(inst.%s" % (k, k))
+                                   not in norm_body]))
+        # [统计归属 2026-12-01] 回显规整认 statMode（camelCase/snake_case
+        # 宽取；produce/clean/none 之外的非法值回 ""）。
+        check("page14 实例回显规整含 statMode（camelCase/snake_case 宽取，"
+              "非法回空串）",
+              norm_body is not None
+              and "out.statMode = pick(inst.statMode, inst.stat_mode)"
+              in norm_body
+              and 'out.statMode = ""' in norm_body,
+              "normalize 缺 statMode 宽取/非法归空")
     # ---- ② 旧扁平键在**代码**里也不该再出现（界面已无「旧版兼容」区：
     #         注释里提到它们是正常的——那是记录「这些键作废了」的来龙去脉，
     #         判「代码还在用」必须剥掉注释只看代码）----
@@ -3214,6 +3677,8 @@ def sec_auto_cycle_ui(ctx, token):
               titles 规则（模式名+同类序号）；
             ③ 钩 fetch 抓载荷 → 点「应用自动配置」→ 读抓到的 JSON：
               cycle 只含 enabled/instances、实例全键、序号标题逐行对；
+            ③b 改「压差持续（秒）」＝8 → 再应用 ⇒ 载荷 pressHoldMs===8000
+              （2026-12-01 持续键：界面秒 ×1000=协议毫秒）；
             ④ 「添加实例」选放水模式 → 添加 → 载荷的 instances 多一项且
                含 drain、行标题出现「放水模式1」。
             [老服务端 C6100] GET 无 instances ⇒ 行只读（提示在）、载荷
@@ -3506,8 +3971,13 @@ def sec_auto_cycle_ui(ctx, token):
                       and len(insts or []) >= 2,
                       "instances=%s" % str(insts)[:200])
                 first = insts[0] if isinstance(insts, list) and insts else {}
-                check("实例载荷**全键**齐（26 键：mode/devices/六触发/转速/"
-                      "方向/加速度/阀复位两键/换相策略两键）",
+                # [2026-12-01 持续（秒）] 26 键 → **31 键**：五个模拟量触发
+                # 各自多一个「连续满足时长」键（毫秒；0=立即）。
+                # [2026-12-01 统计归属] 31 键 → **32 键**：statMode
+                # （produce/clean/none）。
+                check("实例载荷**全键**齐（32 键：mode/devices/六触发/转速/"
+                      "方向/加速度/阀复位两键/换相策略两键/五持续键/"
+                      "statMode）",
                       all(k in first for k in (
                           "mode", "devices", "pressEnabled", "pressThreshold",
                           "pressCompare", "press1Enabled", "press1Threshold",
@@ -3517,8 +3987,99 @@ def sec_auto_cycle_ui(ctx, token):
                           "turb2Compare", "timerEnabled", "timerMinutes",
                           "stirRpm", "stirReverse", "stirAccelRpmS",
                           "resetValvesOnStop", "resetValvesOnEstop",
-                          "stirSwitchPolicy", "inletSwitchPolicy")),
+                          "stirSwitchPolicy", "inletSwitchPolicy",
+                          "pressHoldMs", "press1HoldMs", "press2HoldMs",
+                          "turb1HoldMs", "turb2HoldMs", "statMode")),
                       "first=%s" % str(first)[:240])
+                check("载荷 statMode ∈ produce/clean/none（统计归属）",
+                      first.get("statMode") in ("produce", "clean", "none"),
+                      "statMode=%r" % (first.get("statMode"),))
+                # [统计归属控件 2026-12-01] 实例设置卡真有这只下拉（三档文案
+                # 齐），不是只在载荷里拼了个字符串。
+                stat_dom = cdp.evaluate(
+                    "(function(){var s=document.querySelector("
+                    "'select[aria-label=\"统计归属\"]');"
+                    "if(!s)return {ok:false};"
+                    "var t=[];for(var i=0;i<s.options.length;i++){"
+                    "t.push(s.options[i].value);}"
+                    "return {ok:true,vals:t};})()") or {}
+                check("实例设置卡有「统计归属」下拉（三值齐）",
+                      bool(stat_dom.get("ok"))
+                      and stat_dom.get("vals") == ["produce", "clean", "none"],
+                      "dom=%s" % str(stat_dom)[:200])
+                check("载荷五持续键都是 0..600000 的整数（毫秒）",
+                      all(type(first.get(k)) is int
+                          and 0 <= first.get(k) <= 600000
+                          for k in ("pressHoldMs", "press1HoldMs",
+                                    "press2HoldMs", "turb1HoldMs",
+                                    "turb2HoldMs")),
+                      "holds=%r" % ({k: first.get(k) for k in (
+                          "pressHoldMs", "press1HoldMs", "press2HoldMs",
+                          "turb1HoldMs", "turb2HoldMs")},))
+                # ---- ③b 持续（秒）改值 ⇒ 载荷 pressHoldMs=8000
+                #      （2026-12-01 界面秒 ×1000=协议毫秒）----
+                # 手法照既有 CDP 改值套路：Runtime.evaluate 改 .value +
+                # 派 input/change 事件 ⇒ 行对象读 .value 进载荷。行定位：
+                # 首个「压差持续（秒）」框所在实例（向上找**最外层**
+                # .cycle-row ⇒ 顶层行下标 ⇒ 与载荷 instances 下标一一对应
+                # ——首实例若是组合（组自身无触发框）也不错位）。
+                cdp.evaluate(
+                    "(function(){window.__cycCap.length=0;return 1;})()")
+                chg = cdp.evaluate(
+                    "(function(){var i=document.querySelector("
+                    "'input[aria-label=\"压差持续（秒）\"]');"
+                    "if(!i)return -1;"
+                    "var r=i.closest('.cycle-row');"
+                    "while(r){var p=r.parentElement?"
+                    "r.parentElement.closest('.cycle-row'):null;"
+                    "if(!p)break;r=p;}"
+                    "var rows=document.querySelectorAll("
+                    "'.cycle-list > .cycle-row');"
+                    "return Array.prototype.indexOf.call(rows,r);})()")
+                check("页面有「压差持续（秒）」输入（定位到实例行 %r）"
+                      % (chg,), chg is not None and chg >= 0,
+                      "row_index=%r" % (chg,))
+                cdp.evaluate(
+                    "(function(){var i=document.querySelector("
+                    "'input[aria-label=\"压差持续（秒）\"]');"
+                    "if(!i)return 0;"
+                    "i.value='8';"
+                    "i.dispatchEvent(new Event('input',{bubbles:true}));"
+                    "i.dispatchEvent(new Event('change',{bubbles:true}));"
+                    "return 1;})()")
+                cdp.evaluate(
+                    "(function(){var bs=document.querySelectorAll("
+                    "'button.btn');for(var i=0;i<bs.length;i++){"
+                    " if((bs[i].textContent||'').indexOf('应用自动配置')"
+                    " >=0){bs[i].click();return 1;}}return 0;})()")
+                cap_hold = []
+                deadline = time.time() + 20.0
+                while time.time() < deadline:
+                    cap_hold = cdp.evaluate("window.__cycCap||[]") or []
+                    if cap_hold:
+                        break
+                    time.sleep(0.5)
+                payload_hold = {}
+                if cap_hold:
+                    try:
+                        payload_hold = json.loads(cap_hold[-1])
+                    except (TypeError, ValueError):
+                        payload_hold = {}
+                hold_insts = (((payload_hold.get("cycle") or {})
+                               .get("instances")) or [])
+                # [0 行也是合法下标] 首实例行下标=0（falsy）⇒ 不能写
+                # `chg or -1`（会把 0 啃成 -1），先显式规整成 int。
+                chg_i = chg if isinstance(chg, int) else -1
+                hold_first = {}
+                if 0 <= chg_i < len(hold_insts) \
+                        and isinstance(hold_insts[chg_i], dict):
+                    hold_first = hold_insts[chg_i]
+                check("改「压差持续」8 秒后再应用的载荷 pressHoldMs===8000"
+                      "（秒 ×1000=毫秒）",
+                      hold_first.get("pressHoldMs") == 8000,
+                      "captured=%d row=%r pressHoldMs=%r inst=%s"
+                      % (len(cap_hold), chg, hold_first.get("pressHoldMs"),
+                         str(hold_first)[:160]))
                 # ---- 行名 vs 载荷：**默认命名规则**（不是日志对照副本）----
                 # [当前正确口径 2026-11-27] 同一模式出现 ≥2 次 ⇒ 该模式全部
                 # 带序号（产水模式1/产水模式2）；只出现 1 次 ⇒ 裸名
@@ -4014,6 +4575,37 @@ def sec_switch_policy(ctx):
               fn_cfg is not None and "stirSwitchPolicy" not in fn_cfg
               and "inletSwitchPolicy" not in fn_cfg,
               "autoConfigValues=%s" % (fn_cfg or "")[:160])
+        # [统计归属 2026-12-01] 实例卡「统计归属」下拉（三档文案：计入产水量/
+        # 计入清洗量/不统计）——流量计卡与历史表两列的归属来源。
+        check("前端接线：实例设置卡有「统计归属」下拉（计入产水量/计入清洗量/"
+              "不统计）",
+              "统计归属" in js
+              and all(t in js for t in ("计入产水量", "计入清洗量", "不统计")),
+              "")
+        check("前端接线：statMode 载荷键 + 三值合法性判定（isStatMode）",
+              "statMode: row.statMode.value" in js and "isStatMode" in js,
+              "")
+        # [统计归属缺省推导] 把页面里**真在跑**的两个小函数抠出来在 node 里
+        # 执行：缺省按 mode 推导（产水→产水量、反洗/顺洗→清洗量、其它→
+        # 不统计）；三值之外一律非法（回显归空、下拉回落缺省）。
+        fn_def = _js_func_src(js, "statModeDef")
+        fn_ok = _js_func_src(js, "isStatMode")
+        if shutil.which("node") is None or not fn_def or not fn_ok:
+            check("统计归属缺省推导（node 直跑页面函数）", False,
+                  "node 不可用或函数抠不出来（def=%s ok=%s）"
+                  % (bool(fn_def), bool(fn_ok)))
+        else:
+            got = _js_run_node(
+                fn_def + "\n" + fn_ok,
+                "[statModeDef('produce'),"
+                "statModeDef('backwash'),statModeDef('rinse'),"
+                "statModeDef('drain'),statModeDef('unknown'),"
+                "isStatMode('produce'),isStatMode('clean'),"
+                "isStatMode('none'),isStatMode(''),isStatMode(undefined)]")
+            want = ["produce", "clean", "clean", "none", "none",
+                    True, True, True, False, False]
+            check("统计归属缺省推导 + 三值判定（node 直跑页面函数）",
+                  got == want, "got=%r want=%r" % (got, want))
 
 
 #: 模式 id → 显示名（与 server_py proto.AUTO_MODES 逐字一致；titles 规则
@@ -4248,7 +4840,8 @@ def sec_cycle_instances(ctx):
         # 「至少要有 2 个模式才能构成循环（当前 N 个）」/「实例 产水模式2
         # 未设置切换条件（…）」（实例标题＝模式名+同类序号，**不带 #**）/
         # 「…devices 里没有可识别的设备 id」/「…需要数字（MPa）」/
-        # 「…只能是 gt/lt」/「…需要整数分钟」。
+        # 「…只能是 gt/lt」/「…需要整数分钟」/「…需要整数毫秒」（2026-12-01
+        # 持续毫秒键：布尔/字符串拒，越界钳位在 ④b）。
         all_off_p2 = dict(CYCLE_INST_A, pressEnabled=False,
                           press1Enabled=False, press2Enabled=False,
                           timerEnabled=False)      # 产水模式2（同类第 2 个）
@@ -4288,6 +4881,14 @@ def sec_cycle_instances(ctx):
             ({"enabled": True, "instances": [
                 dict(CYCLE_INST_A, timerMinutes="abc"), CYCLE_INST_B]},
              ("需要整数分钟",), "实例定时分钟非整数"),
+            # [持续（秒）2026-12-01] pressHoldMs 严格校验：非整数（含布尔）
+            # 明确拒（「需要整数毫秒」）；越界不拒、由钳位处理（见 ④b）。
+            ({"enabled": True, "instances": [
+                dict(CYCLE_INST_A, pressHoldMs="abc"), CYCLE_INST_B]},
+             ("需要整数毫秒",), "实例持续毫秒非整数（字符串）"),
+            ({"enabled": True, "instances": [
+                dict(CYCLE_INST_A, pressHoldMs=True), CYCLE_INST_B]},
+             ("需要整数毫秒",), "实例持续毫秒是布尔"),
         ]
         for cyc_doc, want_errs, what in bad_cases:
             status, _h, doc = ctx.post("/api/config",
@@ -4400,6 +5001,29 @@ def sec_cycle_instances(ctx):
                                   for r in rpms)
               and 800 in rpms,
               "ok=%r rpms=%r" % (ok, rpms))
+
+        # ---- ④b 持续（秒）钳位往返（2026-12-01）：类型拒在 ③（bad_cases）；
+        # 这里钉「越界钳位 + GET 回读」——-5 ⇒ 0（0=立即，缺省同值）、
+        # 600001 ⇒ 600000（上限 10 分钟，= proto.AUTO_CYCLE_HOLD_MS_MAX）。
+        for raw_ms, want_ms, what in ((-5, 0, "负值钳到 0（立即）"),
+                                      (600001, 600000, "超上限钳到 600000")):
+            status, _h, doc = ctx.post(
+                "/api/config",
+                {"section": "auto",
+                 "cycle": {"enabled": True,
+                           "instances": [dict(CYCLE_INST_A,
+                                              pressHoldMs=raw_ms),
+                                         CYCLE_INST_B]}},
+                token=tok)
+            ok = status == 200 and (doc or {}).get("ok") is True
+            status, _h, cfg = ctx.get("/api/config", token=tok)
+            got = ((((cfg or {}).get("auto") or {}).get("cycle") or {})
+                   .get("instances")) or []
+            hold0 = got[0].get("pressHoldMs") if got else None
+            check("实例持续毫秒越界钳位并回读（%s）" % what,
+                  ok and bool(got) and hold0 == want_ms,
+                  "ok=%s pressHoldMs=%r want=%r"
+                  % (ok, hold0, want_ms))
 
         # ---- 收尾：恢复原值 ----
         restored = restore_cycle()
@@ -4539,12 +5163,15 @@ def sec_history(ctx):
         earliest_ts = (doc or {}).get("earliestTs") or 0
         # [2026-11-23] 线上列追加 motor_temp（电机温度，模拟量温度传感器）
         # ⇒ 20 列；同日再追加 press1_mpa/press2_mpa（压力1/压力2，模拟量）
-        # ⇒ 22 列。C 端未实现这些传感器，只认前 19 列（尾部增量列按下标读
-        # 天然忽略）。
-        check("列序 22 列（water_temp/motor_temp/press1/press2 依次在末尾）",
-              len(cols) == 22
-              and cols[-4:] == ["water_temp", "motor_temp",
-                                "press1_mpa", "press2_mpa"],
+        # ⇒ 22 列。[产水量/清洗量 2026-12-01] 继续追加 produce_total/
+        # clean_total（按自动循环实例的「统计归属」累计）⇒ **24 列**。
+        # C 端未实现这些传感器，只认前 19 列（尾部增量列按下标读天然忽略）。
+        check("列序 24 列（water_temp/motor_temp/press1/press2/"
+              "produce_total/clean_total 依次在末尾）",
+              len(cols) == 24
+              and cols[-6:] == ["water_temp", "motor_temp",
+                                "press1_mpa", "press2_mpa",
+                                "produce_total", "clean_total"],
               "cols=%s" % cols)
         check("行是值数组且宽度=列数",
               bool(rows) and isinstance(rows[0], list)
@@ -4755,11 +5382,13 @@ def sec_history(ctx):
         lines = [l for l in text.split("\r\n") if l != ""]
         header = lines[0].split(",") if lines else []
         data_lines = lines[1:]
-        check("导出 CSV 表头（19 显示列，首列=时间；压力1/2 紧跟压差）",
-              header[:2] == ["时间", "模式"] and len(header) == 19
-              and header[12:15] == ["压差(MPa)", "进水压力(MPa)",
+        check("导出 CSV 表头（21 显示列，首列=时间；产水量/清洗量在正累计后、"
+              "压力1/2 紧跟压差）",
+              header[:2] == ["时间", "模式"] and len(header) == 21
+              and header[12:14] == ["产水量(m³)", "清洗量(m³)"]
+              and header[14:17] == ["压差(MPa)", "进水压力(MPa)",
                                     "出水压力(MPa)"],
-              "header=%s" % header[:20])
+              "header=%s" % header[:22])
         check("导出 CSV CRLF 行尾（无裸 LF）",
               b"\r\n" in blob and blob.replace(b"\r\n", b"").find(b"\n") == -1,
               "head=%r" % blob[:80])
@@ -4802,6 +5431,29 @@ def _history_col_width_static():
     check("历史表列宽：模式列有静态基线（子阶段变化时列宽不抖）",
           '1: "自动·运行中"' in src,
           "COL_MIN_TEXTS 缺模式列基线")
+    # ---- ⑦ 产水量/清洗量两列（2026-12-01）----
+    # 显示列插在「正累计」之后；行渲染按**列名**取 produce_total/clean_total
+    # （NULL "--"；[2026-12-02] 位数随本机偏好 cumDecimals，不再固定两位）。
+    # 按名字查 COLUMNS 下标（不写死数字——将来再插列不会假红/假绿）。
+    cols_m = re.search(r"var\s+COLUMNS\s*=\s*\[(.*?)\];", src, re.S)
+    names = re.findall(r'"([^"]+)"', cols_m.group(1)) if cols_m else []
+    try:
+        base = names.index("正累计")
+    except ValueError:
+        base = -1
+    check("历史表显示列：产水量/清洗量紧跟「正累计」"
+          "（COLUMNS 下标 12/13，与 export.HISTORY_HEADERS 同序）",
+          base >= 0 and names[base + 1:base + 3]
+          == ["产水量(m³)", "清洗量(m³)"],
+          "COLUMNS[%d:]=%s" % (base, names[base:base + 3]))
+    # [2026-12-02 表格小数位统一控制] 位数改为「表格小数位优先、-1 回落
+    # cumDecimals」⇒ 断言按新表达式（旧字面量已不存在）。
+    check("历史行渲染按列名取 produce_total/clean_total（表格小数位优先、"
+          "回落 cumDecimals，NULL --）",
+          "var cumDec = (tblDec >= 0) ? tblDec : HSF.prefs.cumDecimals();"
+          in src
+          and 'num("produce_total", cumDec)' in src
+          and 'num("clean_total", cumDec)' in src, "")
 
 
 #: SpreadsheetML 命名空间（xlsx 的 sheet XML）。
@@ -4950,17 +5602,20 @@ def sec_xlsx_numeric(ctx):
               % ([(c["name"], c["note"]) for c in _ch[:4]],))
 
         headers = list(export_mod.HISTORY_HEADERS)
+        # [产水量/清洗量 2026-12-01] 线上列 22→24：produce_total/clean_total
+        # 追加在**末尾**（显示列序里它们在「正累计」之后）。样本行按线上
+        # 列序给满 24 格。
         raw = [1763512920000, "manual", "运行", 45.0, 12.34, 1440.0, 2.29,
                0.045, 3.6, "m³/h", 123.45, "m³", -0.008, "", 25.5, 55.0,
-               0, 10, 19.3, 46.2, 0.512, 0.487]
+               0, 10, 19.3, 46.2, 0.512, 0.487, 12.34, 0.56]
         texts, _abn = export_mod.history_row_texts(
             raw, list(web_proto.HISTORY_COLUMNS))
         num_cols = [i for i, h in enumerate(headers)
                     if h in XLSX_NUMERIC_HEADERS]
         txt_cols = [i for i, h in enumerate(headers)
                     if h in XLSX_TEXT_HEADERS]
-        check("网页端真实历史格式化产出 19 列显示文本",
-              len(texts) == len(headers) == 19, str(texts))
+        check("网页端真实历史格式化产出 21 列显示文本",
+              len(texts) == len(headers) == 21, str(texts))
 
         def _judge(label, blob):
             cells = _xlsx_data_sheet(blob)
@@ -6453,6 +7108,30 @@ def _check_ui_polish_static():
           and "var cycleStage = !!running && m.autoMode === \"auto\";" not in src,
           "cycleStage 判据仍是旧的 autoMode==='auto' 或 elapsed>=0")
 
+    # [2026-11-27 泄漏根修回归锁] 主页 mount 期挂到 window/document 的 4 个
+    # 监听（看板文字自适应 resize + 卡片拖拽 pointermove/up/cancel）原先匿名
+    # 注册、unmount 无从解绑 ⇒ 每次进出主页残留、闭包持有旧 page/DOM ⇒ 堆
+    # 单调增长（实测 10 轮 +40 监听、30 轮 +0.8MB）。现在具名注册 + unmount
+    # 按同一引用解绑。静态锁住「具名 + add/remove 成对」，防回潮到匿名。
+    for _nm in ("onBoardResize", "onDragPointerMove", "onDragPointerUp",
+                "onDragPointerCancel"):
+        check("主页监听 %s：具名注册 + unmount 解绑（防泄漏回潮）" % _nm,
+              ("function %s" % _nm) in src
+              and ("addEventListener(\"%s\", %s"
+                   % ("resize" if _nm == "onBoardResize"
+                      else "pointer" + _nm[len("onDragPointer"):].lower(),
+                      _nm)) in src
+              and ("removeEventListener(\"%s\", %s"
+                   % ("resize" if _nm == "onBoardResize"
+                      else "pointer" + _nm[len("onDragPointer"):].lower(),
+                      _nm)) in src,
+              "缺 function 定义或 add/removeEventListener 不成对")
+    check("主页拖拽 pointermove 解绑带同一 options（passive:false）",
+          "dragMoveOpts" in src
+          and "addEventListener(\"pointermove\", onDragPointerMove, dragMoveOpts)" in src
+          and "removeEventListener(\"pointermove\", onDragPointerMove, dragMoveOpts)" in src,
+          "")
+
     # ---- ② 窄屏数据三表：首列不吸左；表头吸顶保留 ----
     css_path = os.path.join(static_dir, "css", "theme.css")
     try:
@@ -6571,6 +7250,15 @@ def _check_ui_polish_static():
     check("主页流量计卡：罐体滤速块（m/h）+ 消费 filterVelocityMh",
           "statBlock(\"罐体滤速\", \"m/h\"" in src
           and "filterVelocityMh" in src, "")
+    # [产水量/清洗量 2026-12-01 用户「流量计卡改产水量/清洗量」] 卡的累计行
+    # 改成两项水量（正/反累计不再显示在卡上——它们仍是流量计原始累计，只是
+    # 首页改看按「统计归属」分出来的产水/清洗），数据取模型转好的 float：
+    # 缺键（老服务端）⇒ fmt2 出 "--"，单位沿用 totalUnitText，未知回 m³。
+    check("主页流量计卡：产水量/清洗量行（消费 produceTotal/cleanTotal）",
+          '"产水量 "' in src and '" / 清洗量 "' in src
+          and "doc.produceTotal" in src and "doc.cleanTotal" in src
+          and "doc.forwardTotal" not in src,
+          "卡上仍是正/反累计或没接 produceTotal/cleanTotal")
     check("搅拌泵页：手动调速量程跟随 stirMaxRpm（rpm/Hz 双口径）",
           "stirMaxRpm" in _p05 and "Math.min(ratedRpm, stirMaxRpm)" in _p05,
           "")
@@ -6702,6 +7390,321 @@ def _check_ui_polish_static():
               picked == want, "实际=%s" % picked)
 
 
+def _check_cum_decimals_static():
+    """累计显示小数位 = 网页本机偏好（0~3，缺省 3；服务端/协议不加键）。
+
+    [2026-12-02 用户口径] 正/反累计、产水量/清洗量的显示位数由浏览器本机
+    决定（localStorage，键 `hsfweb.cumDecimals`，同 prefs.js 既有做法）；
+    服务端不参与、协议不下发该键。静态锁四件事：
+      ① prefs.js 提供 cumDecimals / setCumDecimals（缺省 3 + clamp 0~3）；
+      ② 页 13「界面设置·显示」卡有「累计显示小数位」控件且 change 即保存；
+      ③ 页 0 / 页 18 / 页 9 的累计量格式化都读 HSF.prefs.cumDecimals()
+         （无数据仍 "--"；页 18 瞬时流量保持 2 位）；
+      ④ 页 9 的 flow_total 也随位数（旧实现写死两位）。
+    """
+    js_dir = os.path.join(WEBUI_DIR, "hsfweb", "static", "js")
+
+    def _read(path):
+        try:
+            with open(path, "r", encoding="utf-8", errors="replace") as fp:
+                return fp.read()
+        except OSError as exc:
+            check("%s 可读（累计小数位）" % os.path.basename(path),
+                  False, "%s" % exc)
+            return ""
+
+    prefs_src = _read(os.path.join(js_dir, "prefs.js"))
+    p13 = _read(os.path.join(js_dir, "pages", "page13_local.js"))
+    p00 = _read(os.path.join(js_dir, "pages", "page00_home.js"))
+    p18 = _read(os.path.join(js_dir, "pages", "page18_flow.js"))
+    p09 = _read(os.path.join(js_dir, "pages", "page09_history.js"))
+
+    with Section("累计显示小数位：本机偏好（0~3，缺省 3）"):
+        check("prefs.js：cumDecimals 读取（缺省 3、clamp 0~3）+ "
+              "setCumDecimals 落盘",
+              "cumDecimals: function" in prefs_src
+              and "setCumDecimals: function" in prefs_src
+              and "CUM_DEC_MIN = 0, CUM_DEC_MAX = 3, CUM_DEC_DEF = 3"
+              in prefs_src,
+              "读取=%s 写入=%s 常量=%s"
+              % ("cumDecimals: function" in prefs_src,
+                 "setCumDecimals: function" in prefs_src,
+                 "CUM_DEC_MIN = 0, CUM_DEC_MAX = 3, CUM_DEC_DEF = 3"
+                 in prefs_src))
+        check("页 13：显示卡有「卡片累计显示小数位」下拉（0~3）且 change 即保存",
+              "卡片累计显示小数位" in p13
+              and "CUM_DEC_CHOICES = [0, 1, 2, 3]" in p13
+              and "prefs.cumDecimals()" in p13
+              and "prefs.setCumDecimals(" in p13,
+              "控件=%s 档位=%s 回显=%s 保存=%s"
+              % ("卡片累计显示小数位" in p13,
+                 "CUM_DEC_CHOICES = [0, 1, 2, 3]" in p13,
+                 "prefs.cumDecimals()" in p13,
+                 "prefs.setCumDecimals(" in p13))
+        check("页 0：产水量/清洗量按 HSF.prefs.cumDecimals 格式化"
+              "（fmt3 不再用于累计量）",
+              "HSF.prefs.cumDecimals()" in p00
+              and "fmtCum(doc.produceTotal)" in p00
+              and "fmtCum(doc.cleanTotal)" in p00
+              and "fmt3(doc.produceTotal)" not in p00
+              and "fmt3(doc.cleanTotal)" not in p00,
+              "偏好=%s 产水量=%s 清洗量=%s 旧fmt3=%s"
+              % ("HSF.prefs.cumDecimals()" in p00,
+                 "fmtCum(doc.produceTotal)" in p00,
+                 "fmtCum(doc.cleanTotal)" in p00,
+                 ("fmt3(doc.produceTotal)" in p00
+                  or "fmt3(doc.cleanTotal)" in p00)))
+        check("页 18：正/反累计与产水/清洗量按 cumDecimals；"
+              "瞬时流量仍 2 位",
+              "HSF.prefs.cumDecimals()" in p18
+              and "cumText(st.forwardTotal)" in p18
+              and "cumText(st.reverseTotal)" in p18
+              and "cumText(st.produceTotal)" in p18
+              and "cumText(st.cleanTotal)" in p18
+              and "st.flow.toFixed(2)" in p18,
+              "偏好=%s fwd=%s rev=%s prod=%s clean=%s 瞬时2位=%s"
+              % ("HSF.prefs.cumDecimals()" in p18,
+                 "cumText(st.forwardTotal)" in p18,
+                 "cumText(st.reverseTotal)" in p18,
+                 "cumText(st.produceTotal)" in p18,
+                 "cumText(st.cleanTotal)" in p18,
+                 "st.flow.toFixed(2)" in p18))
+        # [2026-12-02 表格小数位统一控制] 累计量的位数改为「表格小数位
+        # 优先、-1 回落 cumDecimals」；断言跟着新口径，不再锁死旧表达式。
+        check("页 9：正累计/产水量/清洗量按「表格小数位」优先、回落 cumDecimals",
+              "var cumDec = (tblDec >= 0) ? tblDec : HSF.prefs.cumDecimals();"
+              in p09
+              and "Number(total).toFixed(cumDec)" in p09
+              and 'num("produce_total", cumDec)' in p09
+              and 'num("clean_total", cumDec)' in p09,
+              "偏好=%s flow_total=%s prod=%s clean=%s"
+              % ("var cumDec = (tblDec >= 0) ? tblDec : HSF.prefs.cumDecimals();"
+                 in p09,
+                 "Number(total).toFixed(cumDec)" in p09,
+                 'num("produce_total", cumDec)' in p09,
+                 'num("clean_total", cumDec)' in p09))
+        check("累计量无数据仍 \"--\"（不拿 0 冒充）",
+              '? v.toFixed(HSF.prefs.cumDecimals()) : "--"' in p18
+              and '? v.toFixed(HSF.prefs.cumDecimals()) : "--"' in p00,
+              "页18=%s 页0=%s"
+              % ('? v.toFixed(HSF.prefs.cumDecimals()) : "--"' in p18,
+                 '? v.toFixed(HSF.prefs.cumDecimals()) : "--"' in p00))
+
+
+def _check_table_decimals_static():
+    """历史表格数值列小数位（-1=按列默认；0~3=全表统一）。
+
+    [2026-12-02 用户「统一控制所有数值列」] 静态断言：
+      ① prefs.js 提供 tableDecimals / setTableDecimals（缺省 -1 + clamp）；
+      ② 数据工具条有「小数位」下拉（按列默认/0/1/2/3）；
+      ③ 页 9 打开 decimals:true，改档落盘并整批重取（表格/图表缓存作废）；
+      ④ rowOf 按 tableDecimals 统一所有数值列（-1 回落自然口径/cumDecimals）。
+    """
+    with Section("表格数值列小数位：本机偏好（-1=按列默认 / 0~3 统一）"):
+        js_dir = os.path.join(WEBUI_DIR, "hsfweb", "static", "js")
+
+        def _read(path):
+            try:
+                with open(path, "r", encoding="utf-8",
+                          errors="replace") as fp:
+                    return fp.read()
+            except OSError as exc:
+                check("%s 可读（表格小数位）" % os.path.basename(path),
+                      False, "%s" % exc)
+                return ""
+
+        prefs_src = _read(os.path.join(js_dir, "prefs.js"))
+        toolbar_src = _read(os.path.join(js_dir, "pages", "data_toolbar.js"))
+        p09 = _read(os.path.join(js_dir, "pages", "page09_history.js"))
+        check("prefs.js：tableDecimals 读取（缺省 -1、clamp -1~3）+ "
+              "setTableDecimals 落盘",
+              "tableDecimals: function" in prefs_src
+              and "setTableDecimals: function" in prefs_src
+              and "TBL_DEC_MIN = -1, TBL_DEC_MAX = 3, TBL_DEC_DEF = -1"
+              in prefs_src,
+              "读取=%s 写入=%s 常量=%s"
+              % ("tableDecimals: function" in prefs_src,
+                 "setTableDecimals: function" in prefs_src,
+                 "TBL_DEC_MIN = -1, TBL_DEC_MAX = 3, TBL_DEC_DEF = -1"
+                 in prefs_src))
+        check("数据工具条：decimals 选项长「小数位」下拉（按列默认/0~3）",
+              "decimalsSel" in toolbar_src
+              and '["按列默认", "-1"]' in toolbar_src
+              and 'HSF.el("span.dt-lbl", { text: "小数位" })' in toolbar_src
+              and "HSF.prefs.tableDecimals()" in toolbar_src,
+              "控件=%s 特殊值=%s 标签=%s 回显=%s"
+              % ("decimalsSel" in toolbar_src,
+                 '["按列默认", "-1"]' in toolbar_src,
+                 'HSF.el("span.dt-lbl", { text: "小数位" })' in toolbar_src,
+                 "HSF.prefs.tableDecimals()" in toolbar_src))
+        check("页 9：工具条开 decimals + 改档落盘并整批重取",
+              "decimals: true" in p09
+              and "HSF.prefs.setTableDecimals(n)" in p09
+              and "chartRows = [];" in p09
+              and "reloadCurrent();" in p09,
+              "开启=%s 落盘=%s 作废图表=%s 重取=%s"
+              % ("decimals: true" in p09,
+                 "HSF.prefs.setTableDecimals(n)" in p09,
+                 "chartRows = [];" in p09,
+                 "reloadCurrent();" in p09))
+        check("页 9：rowOf 统一所有数值列（-1 回落自然口径/cumDecimals）",
+              "tblDec = HSF.prefs.tableDecimals()" in p09
+              and "var d = (tblDec >= 0) ? tblDec : digits;" in p09
+              and "Number(flow).toFixed(tblDec >= 0 ? tblDec : 2)" in p09
+              and "var cumDec = (tblDec >= 0) ? tblDec : HSF.prefs.cumDecimals();"
+              in p09,
+              "偏好=%s 统一=%s 流量=%s 累计回落=%s"
+              % ("tblDec = HSF.prefs.tableDecimals()" in p09,
+                 "var d = (tblDec >= 0) ? tblDec : digits;" in p09,
+                 "Number(flow).toFixed(tblDec >= 0 ? tblDec : 2)" in p09,
+                 "var cumDec = (tblDec >= 0) ? tblDec : HSF.prefs.cumDecimals();"
+                 in p09))
+
+
+def sec_cum_decimals(ctx, token):
+    """累计显示小数位的真浏览器端到端（纯本机偏好，只跑 PY6200）。
+
+    判据：
+      ① 页 13「显示」卡的下拉初始 = 3（缺省），选项 0~3；
+      ② 改成 1 ⇒ localStorage `hsfweb.cumDecimals` = "1"；
+      ③ 刷新后下拉回显 1（localStorage 真持久化）；
+      ④ 首页产水量按 1 位小数显示。首页流量计数据迟迟未到（如 sim 未采到）
+         ⇒ 该条记 SKIP 并说明，不假绿也不误红。
+    临时 profile ⇒ 不改任何真实用户的本机偏好；不写服务端配置。
+    """
+    with Section("累计显示小数位：真浏览器（本机偏好 0~3）"):
+        if _end[0] != "PY6200":
+            skip("累计小数位（CDP）", "只跑 PY6200（静态断言两端已跑）")
+            return
+        exe = find_browser()
+        if exe is None:
+            skip("累计小数位（CDP）", "未找到 Edge/Chrome：跳过真开检查")
+            return
+        sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+        import cdp_client
+        base = "http://%s:%d/?authtoken=%s" % (HOST, ctx.web, token)
+        profile = tempfile.mkdtemp(prefix="edge_cumdec_")
+        port = free_port(9580)
+        proc = None
+        cdp = None
+
+        JS_SEL = (
+            "(function(){var sel=document.querySelector("
+            "'select[aria-label=\"卡片累计显示小数位\"]');"
+            "if(!sel)return {ok:false,page:(window.HSF&&HSF.router)"
+            "?HSF.router.current():-1};"
+            "var opts=[];for(var i=0;i<sel.options.length;i++){"
+            "opts.push(sel.options[i].value);}"
+            "var row=sel.closest('.form-row');"
+            "return {ok:true,page:(window.HSF&&HSF.router)"
+            "?HSF.router.current():-1,value:sel.value,opts:opts,"
+            "row:row?row.textContent:''};})()"
+        )
+        JS_SET1 = (
+            "(function(){var sel=document.querySelector("
+            "'select[aria-label=\"卡片累计显示小数位\"]');"
+            "if(!sel)return {ok:false};"
+            "sel.value='1';"
+            "sel.dispatchEvent(new Event('change',{bubbles:true}));"
+            "return {ok:true,value:sel.value,"
+            "stored:localStorage.getItem('hsfweb.cumDecimals')};})()"
+        )
+        JS_HOME = (
+            "(function(){"
+            "var nodes=document.querySelectorAll('.card-note');"
+            "var txt='';"
+            "nodes.forEach(function(n){"
+            "if(n.textContent.indexOf('产水量')>=0)txt=n.textContent;});"
+            "return {page:(window.HSF&&HSF.router)"
+            "?HSF.router.current():-1,txt:txt};})()"
+        )
+
+        def ev(js, timeout=20.0):
+            return cdp.evaluate(js, timeout=timeout)
+
+        def wait_js(js, pred, timeout=30.0):
+            info = {}
+            deadline = time.time() + timeout
+            while time.time() < deadline:
+                info = ev(js) or {}
+                try:
+                    if pred(info):
+                        return info
+                except Exception:                    # noqa: BLE001
+                    pass
+                time.sleep(0.35)
+            return info
+
+        try:
+            proc = subprocess.Popen(
+                [exe, "--headless=new", "--disable-gpu", "--no-first-run",
+                 "--user-data-dir=" + profile,
+                 "--remote-debugging-port=%d" % port,
+                 "--window-size=1280,900",
+                 base + "#/page/13"],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            ws_url = cdp_client.wait_for_target(port, timeout_s=45.0)
+            cdp = cdp_client.Cdp(ws_url, timeout=30.0)
+            cdp.call("Page.enable")
+            cdp.call("Runtime.enable")
+
+            st0 = wait_js(JS_SEL,
+                          lambda d: d.get("ok") and d.get("page") == 13,
+                          timeout=45.0)
+            check("页 13 显示卡：「卡片累计显示小数位」下拉在位且缺省 3"
+                  "（0~3 四档）",
+                  bool(st0.get("ok")) and st0.get("value") == "3"
+                  and st0.get("opts") == ["0", "1", "2", "3"],
+                  "info=%s" % str(st0)[:200])
+            check("页 13：控件标签为「卡片累计显示小数位」",
+                  "卡片累计显示小数位" in (st0.get("row") or ""),
+                  "row=%r" % (st0.get("row") or "")[:80])
+
+            st1 = ev(JS_SET1) or {}
+            st2 = wait_js("(function(){return {stored:localStorage.getItem("
+                          "'hsfweb.cumDecimals')};})()",
+                          lambda d: d.get("stored") == "1", timeout=8.0)
+            check("改下拉为 1 ⇒ 立即落盘 hsfweb.cumDecimals=1",
+                  bool(st1.get("ok")) and st2.get("stored") == "1",
+                  "set=%s stored=%r" % (st1, st2.get("stored")))
+
+            cdp.call("Page.reload", {"ignoreCache": True})
+            st3 = wait_js(JS_SEL,
+                          lambda d: d.get("ok") and d.get("page") == 13,
+                          timeout=45.0)
+            check("刷新后下拉回显 1（localStorage 持久化）",
+                  bool(st3.get("ok")) and st3.get("value") == "1",
+                  "info=%s" % str(st3)[:200])
+
+            ev("location.hash='#/page/0';null")
+            st4 = wait_js(JS_HOME,
+                          lambda d: d.get("page") == 0
+                          and "产水量" in (d.get("txt") or ""),
+                          timeout=40.0)
+            txt = st4.get("txt") or ""
+            m = re.search(r"产水量\s+(-?\d+)\.(\d+)", txt)
+            if not m:
+                skip("首页产水量显示 1 位小数",
+                     "首页流量计卡尚无累计数据（txt=%r）；静态断言已锁格式化"
+                     "接线，本项需 sim 采到流量计数据才有牙齿" % txt[:120])
+            else:
+                check("首页产水量显示 1 位小数（cumDecimals=1）",
+                      len(m.group(2)) == 1,
+                      "txt=%r 小数位=%d" % (txt[:160], len(m.group(2))))
+        except Exception as exc:                     # noqa: BLE001
+            check("累计小数位（真浏览器）", False,
+                  "%s: %s" % (type(exc).__name__, exc))
+        finally:
+            if cdp is not None:
+                try:
+                    cdp.close()
+                except Exception:                    # noqa: BLE001
+                    pass
+            if proc is not None:
+                _kill_tree(proc)
+            _rm_profile(profile)
+
+
 def sec_static():
     """静态资源齐全 + **全部 JS 语法自检**（每次进程只跑一遍）。
 
@@ -6719,6 +7722,11 @@ def sec_static():
     _check_ui_polish_static()
     # [按钮灯闪烁 2026-11-24] 纯前端接线 ⇒ 静态段先跑（不起服务端也有牙齿）。
     _check_auto_lights_static()
+    # [累计显示小数位 2026-12-02] 纯前端本机偏好（服务端/协议不加键）⇒
+    # 静态段先锁接线；真浏览器端到端另见 sec_cum_decimals（只 PY6200）。
+    _check_cum_decimals_static()
+    # [表格数值列小数位 2026-12-02] 页 9 工具条 + rowOf 统一位数（纯前端）。
+    _check_table_decimals_static()
     static_dir = os.path.join(WEBUI_DIR, "hsfweb", "static")
     with Section("页面自举：静态资源齐全 + JS 全部语法通过"):
         index = os.path.join(static_dir, "index.html")
@@ -7455,7 +8463,8 @@ def sec_trend_legend(ctx, token):
 
     判据（真浏览器，CDP）：
       ① 页 18 趋势卡标题行有「图例」下拉（复用 HSF.multiCheckCombo），
-         默认「全部图例」，4 个选项逐字 = 瞬时流量/瞬时流速/正向累积/反向累积；
+         默认「全部图例」，6 个选项逐字 = 瞬时流量/瞬时流速/正向累积/反向累积/
+         产水量/清洗量；
       ② 取消「瞬时流速」⇒ 按钮汇总与 chart.visibleKeys/legendEntries 都不含它，
          **canvas 上该序列颜色（--chart-s2 橙）像素归零**（真没画线）；
       ③ 再勾回 ⇒ 图例条目仍带「min~max」（隐藏期间 pts 继续累积，历史点还在）；
@@ -7619,8 +8628,9 @@ def sec_trend_legend(ctx, token):
 
             pop = ev(OPEN_POP) or {}
             names = [it.get("name") for it in (pop.get("items") or [])]
-            check("页 18 图例 4 个选项逐字匹配（默认全选）",
-                  names == ["瞬时流量", "瞬时流速", "正向累积", "反向累积"] and
+            check("页 18 图例 6 个选项逐字匹配（默认全选）",
+                  names == ["瞬时流量", "瞬时流速", "正向累积", "反向累积",
+                            "产水量", "清洗量"] and
                   all(it.get("checked") for it in (pop.get("items") or [])),
                   "names=%s items=%s" % (names, str(pop.get("items"))[:200]))
 
@@ -7637,7 +8647,8 @@ def sec_trend_legend(ctx, token):
             px1 = ev(PIX_S2) or {}
             check("取消「瞬时流速」：可见集合/图例/按钮汇总都不含它",
                   hit.get("ok") and hit.get("checked") is False and
-                  st_hide.get("keys") == ["flow", "fwd", "rev"] and
+                  st_hide.get("keys") == ["flow", "fwd", "rev",
+                                          "prod", "clean"] and
                   "瞬时流速" not in (st_hide.get("text") or "") and
                   all(e.get("name") != "瞬时流速"
                       for e in (st_hide.get("entries") or [])),
@@ -7653,12 +8664,13 @@ def sec_trend_legend(ctx, token):
             speed_entry = next((e for e in (st_back.get("entries") or [])
                                 if e.get("key") == "speed"), None)
             check("再勾回：历史点仍在（图例仍带 min~max）",
-                  st_back.get("keys") == ["flow", "speed", "fwd", "rev"] and
+                  st_back.get("keys") == ["flow", "speed", "fwd", "rev",
+                                          "prod", "clean"] and
                   speed_entry is not None and "~" in (speed_entry.get("label") or ""),
                   "entry=%s keys=%s" % (speed_entry, st_back.get("keys")))
 
             # 至少留一条：先清到只剩「反向累积」，再尝试取消最后一条。
-            for nm in ("瞬时流量", "瞬时流速", "正向累积"):
+            for nm in ("瞬时流量", "瞬时流速", "正向累积", "产水量", "清洗量"):
                 ev(toggle_js(nm))
             st_one = ev(PAGE_STATE) or {}
             last = ev(toggle_js("反向累积")) or {}
@@ -7790,6 +8802,588 @@ def sec_trend_legend(ctx, token):
                 pass
         except Exception as exc:                     # noqa: BLE001
             check("实时趋势图例（真浏览器）", False,
+                  "%s: %s" % (type(exc).__name__, exc))
+        finally:
+            if cdp is not None:
+                try:
+                    cdp.close()
+                except Exception:                    # noqa: BLE001
+                    pass
+            if proc is not None:
+                _kill_tree(proc)
+            _rm_profile(profile)
+
+
+def _compact(src):
+    """压掉全部空白（源码常量体的**精确**结构匹配用——换行/缩进不敏感，
+    但引号与逗号一个都不能少，比裸子串匹配严）。"""
+    return re.sub(r"\s+", "", src or "")
+
+
+def sec_settings_toc(ctx, token):
+    """设置页二级折叠卡片目录（2026-11-30，页 13/14 共用 settings_toc.js）。
+
+    判据：
+      ① 静态接线（读源码，**两端都跑**——网页前端与上游无关）：
+         settings_toc.js 导出 HSF.buildSettingsToc 且默认全收起
+         （_expanded 初始空 Set + 二级容器初始 hidden）+「其它」兜底组；
+         index.html 在 pages/* 之前加载 settings_toc.js；
+         page14_remote.js 的 REMOTE_TOC_GROUPS 五组名齐全且 10 张卡
+         （按标题精确匹配）都在组里；page13_local.js 的 LOCAL_TOC_GROUPS
+         三组 + 9 张卡；theme.css 有一级按钮样式/二级缩进/页 13 分区列。
+         [2026-12-01 三级小节] 另验 settings_toc.js 扫描卡内 .sec-title/
+         .press-cfg-dev-title 小节进第三级（toc-arrow + child.sub 三级按钮 +
+         容器初始 hidden 默认收起）与 theme.css 的 .settings-toc-btn.sub
+         缩进/.toc-arrow/目录触摸可滚（宽屏规则 max-height + overflow-y:auto）。
+      ② CDP 真浏览器（**只跑 PY6200**；C6100 记 SKIP）——page14 与
+         page13 各验一轮：一级按钮数（5 / 3）、全部二级初始不可见
+         （offsetParent===null = 默认全收起）；点第一个一级 ⇒ 其下二级
+         可见且文本含预期卡名、**其它组二级仍不可见**（只影响自己组）；
+         再点 ⇒ 收起；点一个二级 ⇒ 该按钮 aria-current=true（page14 另验
+         滚动宿主 scrollTop 真的动了）。无浏览器 ⇒ SKIP（不假绿）。
+         [2026-12-01 三级] page14 重进后另验：自动模式配置/采集配置卡按钮
+         带 toc-arrow 且三级容器初始 hidden（内含产水模式/压差计等小节）；
+         没有小节标题元素的卡（登录策略）不出三级；点箭头 ⇒ hidden 移除；
+         点三级「产水模式」⇒ aria-current=true 或宿主滚动定位；再点箭头 ⇒
+         收起；页 13 全目录零三级按钮。
+    """
+    with Section("设置页二级折叠目录：工厂接线 + 分组映射 + 默认收起"):
+        # ---- ① 静态接线（两端都跑）----
+        def _read(relpath):
+            path = os.path.join(WEBUI_DIR, relpath)
+            try:
+                with open(path, "r", encoding="utf-8", errors="replace") as fp:
+                    return fp.read()
+            except OSError as exc:
+                check("%s 可读（折叠目录接线）" % os.path.basename(path),
+                      False, "%s" % exc)
+                return ""
+
+        def _seg(src, start, end):
+            """函数体/常量体切片（到 end 标记为止）。"""
+            i = src.find(start)
+            if i < 0:
+                return ""
+            j = src.find(end, i + len(start))
+            return src[i:j] if j >= 0 else ""
+
+        stoc = _read(os.path.join("hsfweb", "static", "js",
+                                  "settings_toc.js"))
+        s14 = _read(os.path.join("hsfweb", "static", "js", "pages",
+                                 "page14_remote.js"))
+        s13 = _read(os.path.join("hsfweb", "static", "js", "pages",
+                                 "page13_local.js"))
+        shtml = _read(os.path.join("hsfweb", "static", "index.html"))
+        scss = _read(os.path.join("hsfweb", "static", "css", "theme.css"))
+
+        check("settings_toc.js 导出 HSF.buildSettingsToc（工厂在位）",
+              "function buildSettingsToc" in stoc
+              and "HSF.buildSettingsToc = buildSettingsToc" in stoc,
+              "定义=%s 导出=%s" % ("function buildSettingsToc" in stoc,
+                                  "HSF.buildSettingsToc = buildSettingsToc"
+                                  in stoc))
+        check("settings_toc.js 默认全收起（_expanded 初始空 Set + 二级初始 "
+              "hidden + 展开态 ▾/收起态 ▸）",
+              "_expanded = new Set()" in stoc
+              and 'classList.add("hidden")' in stoc
+              and '"▾ "' in stoc and '"▸ "' in stoc,
+              "_expanded=%s hidden=%s ▾=%s ▸=%s"
+              % ("_expanded = new Set()" in stoc,
+                 'classList.add("hidden")' in stoc,
+                 '"▾ "' in stoc, '"▸ "' in stoc))
+        check("settings_toc.js 只高亮可见二级 + setVisible +「其它」兜底组",
+              "applyCurrent" in stoc and "setVisible" in stoc
+              and "offsetParent !== null" in stoc and "其它" in stoc,
+              "applyCurrent=%s setVisible=%s 可见判定=%s 其它组=%s"
+              % ("applyCurrent" in stoc, "setVisible" in stoc,
+                 "offsetParent !== null" in stoc, "其它" in stoc))
+        idx_stoc = shtml.find("js/settings_toc.js")
+        check("index.html 在 pages/* 之前加载 settings_toc.js（漏加载白屏）",
+              idx_stoc >= 0
+              and idx_stoc < shtml.find("js/pages/page13_local.js")
+              and idx_stoc < shtml.find("js/pages/page14_remote.js"),
+              "idx=%d p13=%d p14=%d" % (idx_stoc,
+                                        shtml.find("js/pages/page13_local.js"),
+                                        shtml.find("js/pages/page14_remote.js")))
+
+        rem_groups = ["运行控制", "连接采集", "数据保护", "设备参数", "账户"]
+        rem_cards = ["运行模式", "自动运行", "自动模式配置", "连接信息",
+                     "采集配置", "数据存储", "运行保护", "相机",
+                     "变频器参数", "登录策略"]
+        loc_groups = ["界面显示", "悬浮窗", "窗口屏幕"]
+        loc_cards = ["显示", "数据刷新", "每页条数", "显示元素", "标题栏内容",
+                     "导航方式", "尺寸", "屏幕休眠", "信息"]
+        seg14g = _compact(_seg(s14, "var REMOTE_TOC_GROUPS = [", "];"))
+        seg14i = _compact(_seg(s14, "var tocItems = [", "];"))
+        seg13g = _compact(_seg(s13, "var LOCAL_TOC_GROUPS = [", "];"))
+        seg13i = _compact(_seg(s13, "var tocItems = [", "];"))
+        check("page14 REMOTE_TOC_GROUPS 五组名齐全（每组恰好出现一次）",
+              all(seg14g.count('["%s",' % g) == 1 for g in rem_groups),
+              "seg=%s" % seg14g[:200])
+        bad14 = [c for c in rem_cards
+                 if ('label:"%s"' % c) not in seg14i
+                 or ('"%s"' % c) not in seg14g]
+        check("page14 10 张卡都在目录与分组映射里（按标题精确匹配）",
+              not bad14 and len(seg14i) > 0,
+              "缺=%s tocItems=%d 字节" % (bad14, len(seg14i)))
+        bad13 = [c for c in loc_cards
+                 if ('label:"%s"' % c) not in seg13i
+                 or ('"%s"' % c) not in seg13g]
+        check("page13 LOCAL_TOC_GROUPS 三组 + 9 张卡都在组里",
+              all(seg13g.count('["%s",' % g) == 1 for g in loc_groups)
+              and not bad13 and len(seg13i) > 0,
+              "缺卡=%s seg=%s" % (bad13, seg13g[:160]))
+        check("两页都调 HSF.buildSettingsToc（共用一份工厂，不各写一份）",
+              "HSF.buildSettingsToc({" in s14 and "HSF.buildSettingsToc({"
+              in s13 and "REMOTE_TOC_GROUPS" in s14
+              and "LOCAL_TOC_GROUPS" in s13,
+              "p14=%s p13=%s" % ("HSF.buildSettingsToc({" in s14,
+                                 "HSF.buildSettingsToc({" in s13))
+        check("page13 页根挂 --toc 两列布局（settings-page--toc）",
+              'div.settings-page.settings-page--toc' in s13,
+              "页根=%s" % ('div.settings-page.settings-page--toc' in s13))
+        check("theme.css 一级按钮样式/二级缩进/页 13 分区列都在位",
+              ".settings-toc-group" in scss
+              and ".settings-toc-btn.child" in scss
+              and "padding-left: 18px" in scss
+              and ".settings-page--toc > .setting-section" in scss,
+              "group=%s child=%s 缩进=%s 分区列=%s"
+              % (".settings-toc-group" in scss,
+                 ".settings-toc-btn.child" in scss,
+                 "padding-left: 18px" in scss,
+                 ".settings-page--toc > .setting-section" in scss))
+        # ---- ①-2 三级小节静态接线（2026-12-01，两端都跑）----
+        check("settings_toc.js 三级扫描 sec-title/press-cfg-dev-title + "
+              "toc-arrow + child.sub 三级按钮 + 箭头不跳卡",
+              '".sec-title, .press-cfg-dev-title"' in stoc
+              and "toc-arrow" in stoc
+              and "settings-toc-btn.child.sub" in stoc
+              and "stopPropagation" in stoc
+              and '"div.settings-toc-subs"' in stoc,
+              "扫描=%s 箭头=%s sub类=%s 不冒泡=%s 容器=%s"
+              % ('".sec-title, .press-cfg-dev-title"' in stoc,
+                 "toc-arrow" in stoc,
+                 "settings-toc-btn.child.sub" in stoc,
+                 "stopPropagation" in stoc,
+                 '"div.settings-toc-subs"' in stoc))
+        check("settings_toc.js 三级默认收起（_subsExpanded 初始空 Set + 容器"
+              "初始 hidden）+ 箭头 ▸/▾ 切换",
+              "_subsExpanded = new Set()" in stoc
+              and 'subWrap.classList.add("hidden")' in stoc
+              and 'arrow.textContent = open ? "▾" : "▸"' in stoc,
+              "_subsExpanded=%s 容器hidden=%s 箭头=%s"
+              % ("_subsExpanded = new Set()" in stoc,
+                 'subWrap.classList.add("hidden")' in stoc,
+                 'arrow.textContent = open ? "▾" : "▸"' in stoc))
+        i_toc_base = scss.find(".settings-toc {")
+        base_toc = scss[i_toc_base:scss.find("}", i_toc_base)] \
+            if i_toc_base >= 0 else ""
+        k_toc_wide = scss.find(".settings-toc {",
+                               scss.find("}", i_toc_base)) \
+            if i_toc_base >= 0 else -1
+        wide_toc = scss[k_toc_wide:scss.find("}", k_toc_wide)] \
+            if k_toc_wide >= 0 else ""
+        check("theme.css 三级缩进 .settings-toc-btn.sub(36px)/.toc-arrow 在位 "
+              "+ 目录触摸可滚（宽屏规则 max-height + overflow-y:auto，窄屏 "
+              "display:none 不被冲掉）",
+              ".settings-toc-btn.sub" in scss
+              and "padding-left: 36px" in scss
+              and ".toc-arrow" in scss
+              and "display: none" in base_toc
+              and "overflow-y: auto" in wide_toc
+              and "max-height: calc(100vh - 90px)" in wide_toc,
+              "sub=%s 36px=%s 箭头=%s 窄屏hidden=%s 宽屏overflowY=%s "
+              "max-height=%s"
+              % (".settings-toc-btn.sub" in scss,
+                 "padding-left: 36px" in scss,
+                 ".toc-arrow" in scss,
+                 "display: none" in base_toc,
+                 "overflow-y: auto" in wide_toc,
+                 "max-height: calc(100vh - 90px)" in wide_toc))
+
+        # ---- ② CDP 真浏览器（只跑 PY6200；C6100 记 SKIP）----
+        if _end[0] != "PY6200":
+            skip("设置页折叠目录（CDP 真浏览器）",
+                 "只跑 PY6200（静态接线两端已跑；本段开浏览器验交互）")
+            return
+        exe = find_browser()
+        if exe is None:
+            skip("设置页折叠目录（CDP 真浏览器）",
+                 "未找到 Edge/Chrome：跳过真开检查")
+            return
+        sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+        import cdp_client
+        base = "http://%s:%d/?authtoken=%s" % (HOST, ctx.web, token)
+        profile = tempfile.mkdtemp(prefix="edge_toc_")
+        port = free_port(9560)
+        proc = None
+        cdp = None
+
+        # [2026-12-01 三级] 选择器带 :not(.sub)：原判据口径 = 二级卡按钮，
+        # 不计入三级小节按钮（三级共用 child 类）。
+        TOC_STATE = (
+            "(function(){"
+            "var toc=document.querySelector('.settings-toc');"
+            "var gs=document.querySelectorAll('.settings-toc-group');"
+            "var kids=document.querySelectorAll("
+            "'.settings-toc-btn.child:not(.sub)');"
+            "var vis=0;"
+            "kids.forEach(function(b){if(b.offsetParent!==null)vis++;});"
+            "return {ok:!!toc,page:(window.HSF&&HSF.router)"
+            "?HSF.router.current():-1,"
+            "nGroup:gs.length,nChild:kids.length,visibleChild:vis};})()"
+        )
+
+        def group_click_js(k):
+            """点第 k 个一级按钮（1 基）：返回点后该组二级可见性与全目录可见数。
+
+            [2026-12-01 三级] :not(.sub) 排除三级小节按钮；文本剥掉有三级卡
+            按钮的箭头前缀（span.toc-arrow），kids 断言口径仍是卡名列表。"""
+            return (
+                "(function(){var gs=document.querySelectorAll("
+                "'.settings-toc-group');"
+                "var g=gs[%d];if(!g)return {ok:false};g.click();"
+                "var kidsEl=g.nextElementSibling;var arr=[];"
+                "if(kidsEl)kidsEl.querySelectorAll("
+                "'.settings-toc-btn.child:not(.sub)')"
+                ".forEach(function(b){arr.push(b.textContent.replace("
+                "/^[▸▾]\\s*/, ''));});"
+                "var allVis=0;document.querySelectorAll("
+                "'.settings-toc-btn.child:not(.sub)').forEach(function(b){"
+                "if(b.offsetParent!==null)allVis++;});"
+                "var myVis=0;if(kidsEl)kidsEl.querySelectorAll("
+                "'.settings-toc-btn.child:not(.sub)').forEach(function(b){"
+                "if(b.offsetParent!==null)myVis++;});"
+                "return {ok:true,n:gs.length,"
+                "expanded:g.getAttribute('aria-expanded'),"
+                "text:g.textContent,kids:arr,myVis:myVis,allVis:allVis};"
+                "})()" % (k - 1)
+            )
+
+        def child_click_js(k, idx):
+            """点第 k 组里第 idx 个二级按钮：返回点后 aria-current 与滚动位。
+
+            [2026-12-01 三级] :not(.sub) ⇒ 下标只数二级卡按钮，三级不占位。"""
+            return (
+                "(function(){var gs=document.querySelectorAll("
+                "'.settings-toc-group');"
+                "var g=gs[%d];if(!g)return {ok:false};"
+                "if(g.getAttribute('aria-expanded')!=='true')g.click();"
+                "var kidsEl=g.nextElementSibling;var b=kidsEl?"
+                "kidsEl.querySelectorAll("
+                "'.settings-toc-btn.child:not(.sub)')[%d]"
+                ":null;if(!b)return {ok:false};"
+                "var host=document.querySelector('.page-host');"
+                "var before=host?host.scrollTop:null;"
+                "b.click();"
+                "return {ok:true,label:b.textContent,"
+                "current:b.getAttribute('aria-current'),before:before};"
+                "})()" % (k - 1, idx)
+            )
+
+        def card_btn_js(label):
+            """[三级 2026-12-01] 按 label 找二级卡按钮：返回其箭头/三级容器状态。"""
+            return (
+                "(function(){var btns=document.querySelectorAll("
+                "'.settings-toc-btn.child:not(.sub)');"
+                "var btn=null;btns.forEach(function(b){"
+                "if(b.textContent.indexOf('%s')>=0&&!btn)btn=b;});"
+                "if(!btn)return {ok:false};"
+                "var wrap=btn.nextElementSibling;"
+                "var subs=wrap?wrap.querySelectorAll("
+                "'.settings-toc-btn.sub'):[];"
+                "var arr=[];subs.forEach(function(s){"
+                "arr.push(s.textContent);});"
+                "return {ok:true,hasArrow:!!btn.querySelector('.toc-arrow'),"
+                "hasSubWrap:!!(wrap&&wrap.classList.contains("
+                "'settings-toc-subs')),wrapHidden:wrap?"
+                "wrap.classList.contains('hidden'):null,subTexts:arr};"
+                "})()" % label
+            )
+
+        def arrow_click_js(label):
+            """[三级 2026-12-01] 点某卡按钮里的箭头：返回点后容器/箭头/可见性。"""
+            return (
+                "(function(){var btns=document.querySelectorAll("
+                "'.settings-toc-btn.child:not(.sub)');"
+                "var btn=null;btns.forEach(function(b){"
+                "if(b.textContent.indexOf('%s')>=0&&!btn)btn=b;});"
+                "if(!btn)return {ok:false};"
+                "var arrow=btn.querySelector('.toc-arrow');"
+                "if(!arrow)return {ok:false,noArrow:true};"
+                "var before=arrow.textContent;"
+                "arrow.click();"
+                "var wrap=btn.nextElementSibling;"
+                "var vis=0;if(wrap)wrap.querySelectorAll("
+                "'.settings-toc-btn.sub').forEach(function(s){"
+                "if(s.offsetParent!==null)vis++;});"
+                "return {ok:true,arrowBefore:before,"
+                "arrowAfter:arrow.textContent,wrapHidden:wrap?"
+                "wrap.classList.contains('hidden'):null,visibleSubs:vis};"
+                "})()" % label
+            )
+
+        def sub_click_js(text):
+            """[三级 2026-12-01] 点三级小节按钮（按文本）：返回 aria-current 与滚动位。"""
+            return (
+                "(function(){var subs=document.querySelectorAll("
+                "'.settings-toc-btn.sub');"
+                "var s=null;subs.forEach(function(x){"
+                "if(x.textContent==='%s'&&!s)s=x;});"
+                "if(!s)return {ok:false};"
+                "var host=document.querySelector('.page-host');"
+                "var before=host?host.scrollTop:null;"
+                "s.click();"
+                "return {ok:true,current:s.getAttribute('aria-current'),"
+                "before:before};})()" % text
+            )
+
+        def sub_count_js():
+            """[三级 2026-12-01] 当前页全目录的三级按钮数（页 13 应为 0）。"""
+            return (
+                "(function(){return {n:document.querySelectorAll("
+                "'.settings-toc-btn.sub').length};})()"
+            )
+
+        SCROLL_AFTER = (
+            "(function(){var host=document.querySelector('.page-host');"
+            "return {scrollTop:host?Math.round(host.scrollTop):-1};})()"
+        )
+
+        def ev(js, timeout=20.0):
+            return cdp.evaluate(js, timeout=timeout)
+
+        def wait_js(js, pred, timeout=25.0):
+            """轮询 js 直到 pred(doc) 为真；返回最后一次结果（dict）。"""
+            info = {}
+            deadline = time.time() + timeout
+            while time.time() < deadline:
+                info = ev(js) or {}
+                try:
+                    if pred(info):
+                        return info
+                except Exception:                    # noqa: BLE001
+                    pass
+                time.sleep(0.35)
+            return info
+
+        def goto_page(n, timeout=30.0):
+            ev("location.hash='#/page/%d';null" % n)
+            return wait_js(TOC_STATE,
+                           lambda d: d.get("ok") and d.get("page") == n,
+                           timeout=timeout)
+
+        try:
+            proc = subprocess.Popen(
+                [exe, "--headless=new", "--disable-gpu", "--no-first-run",
+                 "--user-data-dir=" + profile,
+                 "--remote-debugging-port=%d" % port,
+                 "--window-size=1280,900",
+                 base + "#/page/14"],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            ws_url = cdp_client.wait_for_target(port, timeout_s=45.0)
+            cdp = cdp_client.Cdp(ws_url, timeout=30.0)
+            cdp.call("Page.enable")
+            cdp.call("Runtime.enable")
+
+            # ---- 页 14：5 组 / 10 卡，默认全收起 ----
+            st14 = goto_page(14, timeout=40.0)
+            check("页 14 目录：一级 5 组 / 二级 10 卡",
+                  bool(st14.get("ok")) and st14.get("page") == 14
+                  and st14.get("nGroup") == 5 and st14.get("nChild") == 10,
+                  "info=%s" % str(st14)[:200])
+            check("页 14 默认全收起（全部二级 offsetParent===null）",
+                  st14.get("visibleChild") == 0,
+                  "visibleChild=%s" % st14.get("visibleChild"))
+
+            g1 = ev(group_click_js(1)) or {}
+            check("点第 1 组「运行控制」：展开且 3 个二级可见、文本含预期卡名",
+                  g1.get("ok") and g1.get("expanded") == "true"
+                  and g1.get("myVis") == 3
+                  and g1.get("kids") == ["运行模式", "自动运行", "自动模式配置"],
+                  "hit=%s" % str(g1)[:220])
+            check("只影响自己组：其余 7 个二级仍不可见",
+                  g1.get("ok") and g1.get("allVis") == 3,
+                  "allVis=%s" % g1.get("allVis"))
+
+            g1b = ev(group_click_js(1)) or {}
+            check("再点第 1 组：收起（aria-expanded=false 且全部不可见）",
+                  g1b.get("ok") and g1b.get("expanded") == "false"
+                  and g1b.get("allVis") == 0,
+                  "hit=%s" % str(g1b)[:160])
+
+            child = ev(child_click_js(5, 0)) or {}   # 组 5「账户」→ 登录策略
+            check("点二级「登录策略」：按钮立即 aria-current=true",
+                  child.get("ok") and child.get("label") == "登录策略"
+                  and child.get("current") == "true",
+                  "hit=%s" % str(child)[:160])
+            time.sleep(1.2)
+            after = ev(SCROLL_AFTER) or {}
+            check("点二级后滚动宿主真的定位（scrollTop > 0）",
+                  after.get("scrollTop", -1) > 0,
+                  "after=%s before=%s" % (after, child.get("before")))
+
+            # ---- 页 13：3 组 / 9 卡，默认全收起 ----
+            st13 = goto_page(13)
+            check("页 13 目录：一级 3 组 / 二级 9 卡",
+                  bool(st13.get("ok")) and st13.get("page") == 13
+                  and st13.get("nGroup") == 3 and st13.get("nChild") == 9,
+                  "info=%s" % str(st13)[:200])
+            check("页 13 默认全收起（全部二级 offsetParent===null）",
+                  st13.get("visibleChild") == 0,
+                  "visibleChild=%s" % st13.get("visibleChild"))
+
+            l1 = ev(group_click_js(1)) or {}
+            check("页 13 点「界面显示」：3 个二级可见（显示/数据刷新/每页条数）",
+                  l1.get("ok") and l1.get("expanded") == "true"
+                  and l1.get("myVis") == 3
+                  and l1.get("kids") == ["显示", "数据刷新", "每页条数"],
+                  "hit=%s" % str(l1)[:200])
+            l1b = ev(group_click_js(1)) or {}
+            check("页 13 再点：收起（全部二级不可见）",
+                  l1b.get("ok") and l1b.get("allVis") == 0,
+                  "hit=%s" % str(l1b)[:160])
+
+            lchild = ev(child_click_js(3, 0)) or {}  # 组 3「窗口屏幕」→ 尺寸
+            check("页 13 点二级「尺寸」：aria-current=true（或滚动定位）",
+                  lchild.get("ok") and lchild.get("label") == "尺寸"
+                  and (lchild.get("current") == "true"),
+                  "hit=%s" % str(lchild)[:160])
+
+            # ---- 页 14 三级小节（2026-12-01：卡内小节标题进目录）----
+            # 重进页 14（全新目录实例 = 三级默认收起的原始态）。
+            st14b = goto_page(14)
+            check("页 14 三级：重进后一级 5 组 / 二级 10 卡（:not(.sub) 口径"
+                  "不计三级）",
+                  bool(st14b.get("ok")) and st14b.get("page") == 14
+                  and st14b.get("nGroup") == 5 and st14b.get("nChild") == 10,
+                  "info=%s" % str(st14b)[:200])
+
+            auto = ev(card_btn_js("自动模式配置")) or {}
+            check("页 14 三级：自动模式配置卡按钮带 toc-arrow 且三级容器初始"
+                  " hidden",
+                  auto.get("ok") and auto.get("hasArrow")
+                  and auto.get("hasSubWrap") and auto.get("wrapHidden") is True,
+                  "hit=%s" % str(auto)[:220])
+            check("页 14 三级：容器内含「产水模式/按钮灯闪烁/"
+                  "自动循环（组合模式「自动」）」小节",
+                  auto.get("ok")
+                  and "产水模式" in (auto.get("subTexts") or [])
+                  and "按钮灯闪烁" in (auto.get("subTexts") or [])
+                  and "自动循环（组合模式「自动」）"
+                  in (auto.get("subTexts") or []),
+                  "subTexts=%s" % str(auto.get("subTexts"))[:220])
+
+            coll = ev(card_btn_js("采集配置")) or {}
+            coll_texts = coll.get("subTexts") or []
+            check("页 14 三级：采集配置卡四传感器块进目录（压差计/温度传感器/"
+                  "进水压力/出水压力）",
+                  coll.get("ok") and coll.get("hasArrow")
+                  and all(t in coll_texts for t in
+                          ["压差计", "温度传感器", "进水压力", "出水压力"]),
+                  "hit=%s subTexts=%s"
+                  % (str(coll)[:120], str(coll_texts)[:160]))
+
+            login = ev(card_btn_js("登录策略")) or {}
+            check("页 14 三级：没有小节标题元素的卡不出三级"
+                  "（登录策略无箭头无容器）",
+                  login.get("ok") and not login.get("hasArrow")
+                  and not login.get("hasSubWrap"),
+                  "hit=%s" % str(login)[:160])
+
+            g1c = ev(group_click_js(1)) or {}
+            check("页 14 三级：展开第 1 组（kids 仍是卡名列表，箭头前缀已剥）",
+                  g1c.get("ok") and g1c.get("expanded") == "true"
+                  and g1c.get("kids") == ["运行模式", "自动运行", "自动模式配置"],
+                  "hit=%s" % str(g1c)[:200])
+
+            n_secs = len(auto.get("subTexts") or [])
+            a1 = ev(arrow_click_js("自动模式配置")) or {}
+            check("页 14 三级：点箭头展开（hidden 移除 + ▸→▾ + 小节全可见）",
+                  a1.get("ok") and a1.get("wrapHidden") is False
+                  and a1.get("arrowBefore") == "▸"
+                  and a1.get("arrowAfter") == "▾"
+                  and a1.get("visibleSubs") == n_secs
+                  and n_secs > 0,
+                  "hit=%s 期望可见=%d" % (str(a1)[:200], n_secs))
+
+            sc = ev(sub_click_js("产水模式")) or {}
+            time.sleep(1.2)
+            after14b = ev(SCROLL_AFTER) or {}
+            check("页 14 三级：点「产水模式」aria-current=true 或宿主滚动定位",
+                  sc.get("ok")
+                  and (sc.get("current") == "true"
+                       or (after14b.get("scrollTop", -1) >= 0
+                           and after14b.get("scrollTop") != sc.get("before"))),
+                  "hit=%s after=%s" % (str(sc)[:200], str(after14b)[:80]))
+
+            a2 = ev(arrow_click_js("自动模式配置")) or {}
+            check("页 14 三级：再点箭头收起（hidden 回来 + ▾→▸ + 不可见）",
+                  a2.get("ok") and a2.get("wrapHidden") is True
+                  and a2.get("arrowAfter") == "▸"
+                  and a2.get("visibleSubs") == 0,
+                  "hit=%s" % str(a2)[:200])
+
+            # [2026-12-01 用户实点反馈，与桌面同口径] 点卡按钮本体（非箭头
+            # span）= 跳卡 + 自动展开该卡小节——用户点卡名/箭头字符落进按钮
+            # handler，旧口径只跳卡、小节永远展不开。
+            def card_click_js(label):
+                return (
+                    "(function(){var btns=document.querySelectorAll("
+                    "'.settings-toc-btn.child:not(.sub)');"
+                    "var btn=null;btns.forEach(function(b){"
+                    "if(b.textContent.indexOf('%s')>=0&&!btn)btn=b;});"
+                    "if(!btn)return {ok:false};"
+                    # [组可见性] 真实用户只在组展开后才点得到卡按钮；
+                    # 程序化 click 能绕过隐藏容器（offsetParent 恒 null
+                    # 假红）⇒ 先展开所属组再点。
+                    "var kidsEl=btn.parentElement;"
+                    "var grp=kidsEl?kidsEl.previousElementSibling:null;"
+                    "if(grp&&grp.classList.contains('settings-toc-group')&&"
+                    "grp.getAttribute('aria-expanded')!=='true')grp.click();"
+                    "var host=document.querySelector('.page-host');"
+                    "var before=host?host.scrollTop:null;"
+                    "btn.click();"
+                    "var wrap=btn.nextElementSibling;"
+                    "var vis=0;if(wrap)wrap.querySelectorAll("
+                    "'.settings-toc-btn.sub').forEach(function(s){"
+                    "if(s.offsetParent!==null)vis++;});"
+                    "var arrow=btn.querySelector('.toc-arrow');"
+                    "return {ok:true,arrowAfter:arrow?arrow.textContent:null,"
+                    "wrapHidden:wrap?wrap.classList.contains('hidden'):null,"
+                    "visibleSubs:vis,before:before};"
+                    "})()" % label
+                )
+            n_secs_c = len(auto.get("subTexts") or [])
+            c1 = ev(card_click_js("采集配置")) or {}
+            time.sleep(1.2)
+            after14c = ev(SCROLL_AFTER) or {}
+            check("页 14 新交互：点卡名 ⇒ 跳卡 + 小节自动展开（▸→▾）",
+                  c1.get("ok") and c1.get("wrapHidden") is False
+                  and c1.get("arrowAfter") == "▾"
+                  and c1.get("visibleSubs", 0) > 0
+                  and (after14c.get("scrollTop", -1) >= 0
+                       and after14c.get("scrollTop") != c1.get("before")),
+                  "hit=%s after=%s 期望可见>0" % (str(c1)[:200],
+                                                 str(after14c)[:80]))
+
+            goto_page(13)
+            nsub13 = ev(sub_count_js()) or {}
+            check("页 13 三级：卡内无小节标题元素 ⇒ 全目录零三级按钮",
+                  nsub13.get("n") == 0,
+                  "n=%s" % nsub13.get("n"))
+
+            try:
+                shot = os.path.join(REPO, "verify", "webui", "shots",
+                                    "webui_settings_toc_%s.png" % ctx.tag)
+                os.makedirs(os.path.dirname(shot), exist_ok=True)
+                with open(shot, "wb") as fp:
+                    fp.write(cdp.screenshot_png())
+                step("折叠目录截图留证：%s" % shot)
+            except Exception:                        # noqa: BLE001
+                pass
+        except Exception as exc:                     # noqa: BLE001
+            check("设置页折叠目录（真浏览器）", False,
                   "%s: %s" % (type(exc).__name__, exc))
         finally:
             if cdp is not None:
@@ -7987,6 +9581,15 @@ def run_end(args, owned):
     sec_browser_bytes(ctx, tok)
     # [2026-11-22] 实时趋势「图例」多选（真浏览器；只读，不改服务端状态）。
     sec_trend_legend(ctx, tok)
+    # [2026-11-30 二级折叠目录] 设置页卡片目录（页 13/14 共用工厂）：
+    # 静态接线两端都跑（读源码，与上游无关）；CDP 真浏览器只跑 PY6200
+    # （C6100 记 SKIP，不进 FAIL 分母）。
+    sec_settings_toc(ctx, tok)
+    # [累计显示小数位 2026-12-02] 本机偏好（localStorage）真浏览器往返；
+    # 只读/只改临时 profile，不动服务端配置（只 PY6200，C6100 记 SKIP）。
+    sec_cum_decimals(ctx, tok)
+    # [表格数值列小数位 2026-12-02] 页 9 工具条真浏览器往返（-1/0~3）。
+    sec_table_decimals(ctx, tok)
     sec_admin_ro(ctx)
     sec_oper(ctx)
     sec_sse(ctx)
@@ -7999,6 +9602,9 @@ def run_end(args, owned):
     sec_estop(ctx)
     sec_cycle(ctx)
     sec_config(ctx)
+    # [压差来源 2026-11-30] collect.pressSource 往返 + 前端接线静态断言 +
+    # 数字框聚焦全选（CDP）；API 部分仅 PY6200（C sim 不认该键整包拒）。
+    sec_press_source(ctx)
     sec_protect_config(ctx)
     sec_auto_cycle_cfg(ctx)
     sec_switch_policy(ctx)

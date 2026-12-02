@@ -96,6 +96,13 @@
     return (typeof v === "number" && isFinite(v)) ? v.toFixed(3) : "--";
   }
 
+  /* 累计量显示小数位取**本机偏好**（prefs.cumDecimals，0~3，缺省 3；
+   * 2026-12-02 用户口径：服务端/协议不加键）。无数据仍 "--"，不编造 0。 */
+  function fmtCum(v) {
+    return (typeof v === "number" && isFinite(v))
+      ? v.toFixed(HSF.prefs.cumDecimals()) : "--";
+  }
+
   /** 同值早退写文本（稳态零重排）。 */
   function setText(node, text) {
     text = String(text == null ? "" : text);
@@ -540,6 +547,11 @@
     fmVel.root.title = "罐体滤速 = 瞬时流量 ÷ 过滤面积（面积在远端设置 → 采集配置里配）";
     var fmRow = HSF.el("div.fm-row", null, [fmFlow.root, fmVel.root]);
     var fmSub = HSF.el("div.card-note", { text: "无数据" });
+    /* [产水量/清洗量放大 2026-12-01 用户「文字数字都可以大点，下面还有
+     * 很多空白」] 与桌面同口径：这一行改用较大字号（18px）填掉卡下方
+     * 空白；文本内容不变（无报警时就是产水量/清洗量一行）。 */
+    fmSub.style.fontSize = "18px";
+    fmSub.style.fontWeight = "600";
     var fmCard = HSF.el("div.card", null, [
       HSF.el("div.card-title", { text: "流量计" }),
       fmRow, fmSub,
@@ -550,8 +562,15 @@
     for (var vi = 0; vi < VALVE_COUNT; vi++) {
       var cell = dotCell();
       valveCells.push(cell);
-      valveGrid.appendChild(cell.root);
     }
+    /* [摆放顺序 2026-12-01 用户口径「第一排 3 2 4，第二排 1 5 6」]
+     * 现场管道布局口径。cells 与阀路的**数据绑定不变**（cells[vi] 仍是
+     * 阀 vi+1），只改 DOM 摆放顺序：显示格 0..5 依次放 阀3/阀2/阀4/阀1/
+     * 阀5/阀6（0 基下标 2,1,3,0,4,5）。 */
+    var VALVE_GRID_ORDER = [2, 1, 3, 0, 4, 5];
+    VALVE_GRID_ORDER.forEach(function (vi) {
+      valveGrid.appendChild(valveCells[vi].root);
+    });
     var valveCard = HSF.el("div.card", null, [
       HSF.el("div.card-title", { text: "电动球阀" }), valveGrid]);
 
@@ -844,7 +863,11 @@
         fitBoardText();
       });
     }
-    window.addEventListener("resize", scheduleFitBoardText);
+    /* [具名化 2026-11-27] 原先直接把匿名调用塞进 addEventListener ⇒
+     * unmount 无从解绑，每次进出主页残留一个 resize 监听（闭包持有旧
+     * page/DOM）。改成具名函数，unmount 末尾按同一引用解绑。 */
+    function onBoardResize() { scheduleFitBoardText(); }
+    window.addEventListener("resize", onBoardResize);
     window.setTimeout(scheduleFitBoardText, 0);
 
     /* ======================================================================
@@ -1025,7 +1048,12 @@
       if (!card) return;
       beginLongPress(card, ev);
     });
-    document.addEventListener("pointermove", function (ev) {
+    /* [具名化 2026-11-27] 拖拽的 pointer 监听挂在 document 上（不在 page 内），
+     * 匿名函数无法解绑 ⇒ 每次进出主页残留 3 个监听、闭包持有旧 page/DOM
+     * ⇒ 堆随进出次数单调增长。改成具名函数 + 保存 options，unmount 末尾
+     * 用同一引用/options 解绑。page 内的 pointerdown/touchmove/contextmenu/
+     * click 随 page DOM 一起被 replaceChildren 清掉，无需手动解绑。 */
+    function onDragPointerMove(ev) {
       if (!dragState.card || ev.pointerId !== dragState.pointerId) return;
       if (!isDragging()) {
         var dx = ev.clientX - dragState.startX;
@@ -1035,16 +1063,20 @@
       }
       ev.preventDefault();
       updateGhost(ev);
-    }, { passive: false });
-    document.addEventListener("pointerup", function (ev) {
+    }
+    var dragMoveOpts = { passive: false };
+    function onDragPointerUp(ev) {
       if (!dragState.card || ev.pointerId !== dragState.pointerId) return;
       if (isDragging()) finishDrag(ev);
       else resetPress();
-    });
-    document.addEventListener("pointercancel", function () {
+    }
+    function onDragPointerCancel() {
       if (isDragging()) finishDrag(null);
       else resetPress();
-    });
+    }
+    document.addEventListener("pointermove", onDragPointerMove, dragMoveOpts);
+    document.addEventListener("pointerup", onDragPointerUp);
+    document.addEventListener("pointercancel", onDragPointerCancel);
     /* 拖拽期间拦住触摸滚动与移动端长按菜单。 */
     page.addEventListener("touchmove", function (ev) {
       if (isDragging()) ev.preventDefault();
@@ -1482,6 +1514,16 @@
       var cols = [dpCol, p1Col, p2Col];
       var fresh = !!doc.fresh;
       var list = fresh ? analogChannelTable(doc) : [];
+      /* [压差来源 2026-11-30] 服务端 dpSrc="difference" ⇒ 压差列不再按
+       * 通道名找压差计，直接用顶层 dp（网页 model.py 已 ÷1000 转成
+       * float，JS 直接用）；缺 dp（缺键=无数据）⇒ "--"，说明用 dpNote，
+       * 渐变范围用 dpRangeMin/dpRangeMax，单位 MPa。
+       * [只认 "difference"] dpSrc 为 "analog"（模拟量口径：服务端 dp 与
+       * 压差计通道同值，同一条 press_value_note 入口）或空（老服务端）
+       * ⇒ 完全走既有「按通道名找压差计」路径——防止早前帧残留的 dp
+       * 字段盖掉本拍按名取的通道值（桌面端 _refresh_dp 同口径同修）。
+       * 进水/出水两列不受影响。 */
+      var hasDpSource = String(doc.dpSource || "") === "difference";
       /* 压差栏以名字「压差计」为准；老服务端没给名字时回落通道 0
        * （既有行为，现场压差计一直接 CH0 缺省）。 */
       var dpCh = findAnalogByName(list, "压差计") || (list[0] || null);
@@ -1490,6 +1532,20 @@
                    findAnalogByName(list, "出水压力")];
       var notes = [];
       for (var i = 0; i < cols.length; i++) {
+        if (hasDpSource && i === 0) {
+          /* 压差列走 dpSource/dp 新口径；循环里跳过 index 0——下面的
+           * 旧路径按通道名取数，会把它覆盖回压差计直读口径。
+           * [fresh 闸] 通道表数据过期（>5s）时同排两列都显示 "--"，
+           * 压差列也过期就 "--"，不拿陈旧 dp 冒充实时值。 */
+          var dpVal = (fresh && typeof doc.dp === "number") ? doc.dp : null;
+          var dpColor = (dpVal === null)
+            ? C_TEXT
+            : (gradientColor(dpVal, doc.dpRangeMin, doc.dpRangeMax) || C_TEXT);
+          cols[0].set(dpVal === null ? "--" : fmt3(dpVal), dpColor, "MPa",
+                      String(doc.dpNote || ""));
+          if (doc.dpNote) notes.push(DP_LABELS[0] + "：" + doc.dpNote);
+          continue;
+        }
         var ch = chans[i];
         if (!fresh || !ch) {
           cols[i].set("--", C_TEXT, "MPa", "");
@@ -1539,9 +1595,19 @@
        * 夹到 0，界面不出现负号。 */
       fmVel.set(doc.filterVelocityMh == null
         ? "--" : fmt2(Math.max(0, doc.filterVelocityMh)), C_TEXT, "m/h");
-      var totals = "正累计 " + fmt2(doc.forwardTotal) + " " +
-        (doc.totalUnitText || "?") + " / 反累计 " + fmt2(doc.reverseTotal) +
-        " " + (doc.totalUnitText || "?");
+      /* [产水量/清洗量 2026-12-01 用户口径「流量计卡改产水量/清洗量」]
+       * 不再显示正累计/反累计：服务端按自动循环实例的「统计归属」把水量
+       * 分进两项后随流量计帧下发（produceTotal/cleanTotal，float m³）。
+       * **缺键/无数据 ⇒ "--"**（不是 0——老服务端不下发这两键，把"没有
+       * 数据"说成"没产水"会误导）；单位沿用 totalUnit 文本，未知回 m³。
+       * [卡高稳定] 仍是 fmSub 那一行文本（替换文案、行数不变）。 */
+      var totalUnit = (doc.totalUnitText && doc.totalUnitText !== "?")
+        ? doc.totalUnitText : "m³";
+      /* [累计量 3 位小数 2026-12-02 用户口径] 积算单位已改 0.001m³。
+       * [显示位数可配 2026-12-02] 改按本机偏好（页 13「累计显示小数位」，
+       * 0~3 缺省 3）；本页只换格式化函数，卡高/文案结构不变。 */
+      var totals = "产水量 " + fmtCum(doc.produceTotal) + " " + totalUnit +
+        " / 清洗量 " + fmtCum(doc.cleanTotal) + " " + totalUnit;
       var key;
       if (doc.alarms) {
         /* 报警码直接说中文（空管→上限→下限→系统），红色 span 醒目。 */
@@ -2152,13 +2218,22 @@
     renderAll();
     void ctx;
 
-    /* ---- unmount（router 调）：定时器/订阅/窗口监听全清 ---- */
+    /* ---- unmount（router 调）：定时器/订阅/窗口+document 监听全清 ---- */
     activeUnmount = function () {
       timers.forEach(function (t) { clearInterval(t); });
       timers = [];
       unsubs.forEach(function (off) { off(); });
       unsubs = [];
       window.removeEventListener("resize", onResize);
+      /* [2026-11-27 泄漏根修] mount 期挂到 window/document 的 4 个监听
+       * （看板文字自适应 resize + 卡片拖拽 pointermove/up/cancel）原先
+       * 无从解绑 ⇒ 每次进出主页各残留一个、闭包持有旧 page/DOM ⇒ 堆
+       * 单调增长（实测 10 轮 +40 监听、30 轮堆 +0.8MB）。按 mount 时
+       * 保存的同一函数引用/options 解绑；page 内的监听随 DOM 一起清。 */
+      window.removeEventListener("resize", onBoardResize);
+      document.removeEventListener("pointermove", onDragPointerMove, dragMoveOpts);
+      document.removeEventListener("pointerup", onDragPointerUp);
+      document.removeEventListener("pointercancel", onDragPointerCancel);
     };
   }
 })();

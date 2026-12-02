@@ -179,14 +179,17 @@ HIST_COL_COUNT = len(HIST_COLS)
 #: `motor_temp`（电机温度，模拟量温度传感器）与 `press1_mpa`/`press2_mpa`
 #: （压力传感器 1/2）都是 Python 三端本轮新增；C 服务端尚未实现这些传感器
 #: ⇒ C 的 cols 仍是 HIST_COLS（19）。
+#: [2026-12-01] `produce_total`/`clean_total`（产水量/清洗量长期累计）继续
+#: 追加在**末尾**（线上列 22→24）——客户端按列名取值，旧下标契约不变。
 #: 契约按「新列只能追加在末尾」判：C 的列必须等于 PY 列的前缀。
-PY_HIST_COLS = HIST_COLS + ["motor_temp", "press1_mpa", "press2_mpa"]
+PY_HIST_COLS = HIST_COLS + ["motor_temp", "press1_mpa", "press2_mpa",
+                            "produce_total", "clean_total"]
 PY_HIST_COL_COUNT = len(PY_HIST_COLS)
 #: 数值列（必须是数值，不是字符串）——图表按这些列画。
 HIST_NUMERIC_COLS = ["ts", "freq_hz", "current_a", "rpm", "turb1", "turb2",
                      "flow", "flow_total", "press_mpa", "temp", "hum", "di",
                      "do", "water_temp", "motor_temp", "press1_mpa",
-                     "press2_mpa"]
+                     "press2_mpa", "produce_total", "clean_total"]
 #: 文本列（模式/状态/单位/说明）。
 HIST_TEXT_COLS = ["mode", "vfd_state", "flow_unit", "total_unit", "press_note"]
 
@@ -1589,9 +1592,23 @@ def _window_tol(is_log):
 
 
 def _window_batch_ok(is_log, has_reply, keys_a, keys_b, total_a, total_b):
-    """同锚同偏移同批：行集合一致（核心）+ total 漂移 ≤ 容差。"""
-    return (bool(has_reply) and set(keys_b) == set(keys_a)
-            and abs(int(total_b or 0) - int(total_a or 0)) <= _window_tol(is_log))
+    """同锚同偏移同批：行集合一致（核心）+ total 漂移 ≤ 容差。
+
+    [同毫秒新写入的行也要给容差 2026-12-01 实锅] 日志段服务端在同一毫秒
+    内还可能再写一条（ts == 锚点）⇒ 它落在 `ts <= 锚点` 窗口里，DESC
+    第一页末尾被挤掉一行 ⇒ 行集合**对称差 2**（新行进、旧行出），而
+    total 只 +1。旧实现只放 total、行集合要求逐字相等 ⇒ 同一竞态下偶发红
+    （实测 total 8→9、行 5→5 时 set 不等）。与相邻
+    `_window_no_overlap_ok`/`_window_walk_ok` 同口径：**每侧多/少 ≤ tol 行**
+    （日志 tol=1；历史 tol=0 保持严格）；整窗换掉（如负对照 k0→kb 两侧
+    1/2 行）仍红。
+    """
+    if not has_reply:
+        return False
+    tol = _window_tol(is_log)
+    a, b = set(keys_a), set(keys_b)
+    return (len(a - b) <= tol and len(b - a) <= tol
+            and abs(int(total_b or 0) - int(total_a or 0)) <= tol)
 
 
 def _window_pages_ok(is_log, has_reply, total_a, total_b):
@@ -1715,7 +1732,9 @@ def check_window_anchor(bridge, proto, is_log, label, page=5, req_fn=None):
     #     同毫秒写入是常态 ⇒ 容差 1。
     #   · **历史表（!is_log）**：采样 **1s 一行** ⇒ 同毫秒概率≈0 ⇒ **容差 0**
     #     （保持严格：历史段的漂移是真缺陷，不该被容差盖住）。
-    # ⇒ 容差只放掉毫秒级竞态，**窗口大幅漂移仍会红**（行集合变了 / 差 >1）。
+    # ⇒ 容差只放掉毫秒级竞态：total 差 ≤1 **且**行集合每侧多/少 ≤1 行
+    #   （同毫秒新行进窗会把第一页末尾挤出一条 ⇒ 只剩"一进一出"是合法的）；
+    #   **窗口大幅漂移（整窗换掉 / 差多行）仍然红**。
     _tol = _window_tol(is_log)
     again, _e = query(0, anchor)
     keys0 = [_page_row_key(is_log, r) for r in rows0]
@@ -2680,8 +2699,14 @@ def _run_group_isolated(name):
                 pass
     if proc.returncode not in (0, 1):
         tail = out.strip().splitlines()[-3:] if out.strip() else []
+        # [崩溃取证 2026-12-01] 0xC0000005 这类退出期访问违例只有 stderr 里
+        # 的 faulthandler 栈能定位；原来只贴 stdout 尾巴 ⇒ 只剩「SUBRESULT
+        # PASS」一行，看不出崩在哪。stderr 尾巴一并进失败详情（判据不变）。
+        err = (proc.stderr or b"").decode("utf-8", "replace")
+        err_tail = err.strip().splitlines()[-12:] if err.strip() else []
         check("UI 段组 %s 子进程崩溃（exit=%s）" % (name, proc.returncode),
-              False, " | ".join(tail))
+              False, " | ".join(tail)
+              + ((" || stderr: " + " | ".join(err_tail)) if err_tail else ""))
         # 子进程计数仍尽量折叠（崩溃前的 PASS 也算数）
         PASS += sub_pass
         SKIP += sub_skip
@@ -4864,6 +4889,22 @@ def merge_theme_switch():
     theme.apply_theme(app, "light")             # 还原，避免污染后续段
     app.processEvents()
 
+    # [确定性收尾 2026-12-01 实锅] 本段建的 MainWindow（含本地设置页的
+    # 设置目录/卡片树）原来留到解释器退出才由 Qt 拆：子进程在打印
+    # SUBRESULT 后的退出期偶发 C++ 访问违例（0xC0000005，faulthandler
+    # 只有「<no Python frame>」）。总回归里本机设置 INI 已被前面段落写
+    # 入真实取值（页面构造更重）⇒ 概率明显升高：实测带已落盘设置的 INI
+    # 单跑 10 次崩 1 次、总回归连跑两次**都**崩；裸 INI 单跑 40 次 0 崩。
+    # 其它建 MainWindow 的段都在段内 close；这里同样显式关窗并**立刻
+    # 派发 DeferredDelete**（processEvents 不派发它 ⇒ 反过来会留活窗给
+    # 退出期，正是本坑）。断言全部已跑完，不影响任何判据。收尾后复测：
+    # 同一 INI 单跑 30 次 0 崩、总回归 PASS 2284/0。
+    from PyQt5.QtCore import QEvent as _QEventTD
+    win.close()
+    win.deleteLater()
+    QApplication.sendPostedEvents(None, _QEventTD.DeferredDelete)
+    app.processEvents()
+
 
 def merge_home_cards():
     """§23 首页卡片：浊度仪 / 按钮组 / 搅拌泵卡第三项（转速）。"""
@@ -4943,6 +4984,56 @@ def merge_home_cards():
         _v.clear()
     except Exception as exc:                           # noqa: BLE001
         check("§23-4b 运行稳态：给定 600rpm 时显示 600", False,
+              "%s: %s" % (type(exc).__name__, exc))
+
+    # ---- §23-4n 变频器详情页转速与主页一致（2026-11-27 联调实锅）----
+    # VfdPage 原先用原始 speedRpm（599），主页走稳态对齐（600）⇒ 同一台泵
+    # 两处差 1rpm。现在两页共用 model.vfd_display_rpm；这里用**同一个 model**
+    # 建两页，逐场景比对「主页搅拌泵转速」与「详情输出转速」文案。
+    try:
+        from hsfsrv_client import pages_monitor as _pm_monitor
+        _vfd_ctx = type("Ctx", (), {
+            "model": _home.ctx.model,
+            "control_blocked_reason": lambda self: "",
+            "set_status": lambda self, _m: None,
+            "status_message": lambda self, _m: None,
+            "request_snapshot": lambda self, *_a, **_k: None,
+            "bridge": type("B", (), {"send_vfd_control": lambda *a, **k: None})(),
+        })()
+        _detail = _pm_monitor.VfdPage(_vfd_ctx)
+        _detail.resize(1180, 760)
+
+        def _both_text(vfd_doc):
+            _vv = _home.ctx.model.vfd
+            _vv.clear()
+            _vv.apply(dict(vfd_doc, vm=4095))
+            _home.refresh(force=True)
+            _detail.refresh()
+            return (_home.vfd_rpm._value.text(),
+                    _detail._stats["rpm"]._value.text())
+
+        _h, _d = _both_text({"runState": 2, "running": True,
+                             "setFreqHz": 20.835, "outputFreqHz": 20.80,
+                             "speedRpm": 599.0})
+        check("§23-4n 稳态给定附近：主页与详情页转速一致（600/600）",
+              _h == "600" and _d == "600" and _h == _d,
+              "主页=%r 详情=%r" % (_h, _d))
+        _h, _d = _both_text({"runState": 7, "running": True,
+                             "setFreqHz": 20.835, "outputFreqHz": 10.0,
+                             "speedRpm": 288.0})
+        check("§23-4o 加速中：主页与详情页转速一致（288/288，不按给定对齐）",
+              _h == "288" and _d == "288" and _h == _d,
+              "主页=%r 详情=%r" % (_h, _d))
+        _h, _d = _both_text({"runState": 1, "running": False,
+                             "setFreqHz": 0.0, "outputFreqHz": 0.0,
+                             "speedRpm": 0.0})
+        check("§23-4p 停机：主页与详情页转速一致（0/0）",
+              _h == "0" and _d == "0" and _h == _d,
+              "主页=%r 详情=%r" % (_h, _d))
+        _home.ctx.model.vfd.clear()
+        _detail.close()
+    except Exception as exc:                           # noqa: BLE001
+        check("§23-4n 变频器详情页转速与主页一致", False,
               "%s: %s" % (type(exc).__name__, exc))
 
     # ---- §23-4e 顶栏健康徽章可点 + 详情卡（2026-11-25 用户口径）----
@@ -6326,6 +6417,25 @@ def m_autoalm_part_l_bridge(page):
     check("L7e 单调钟换算墙钟落在当前时刻 ±1s",
           abs(conv - now_epoch) <= 1000, "conv=%d now=%d" % (conv, now_epoch))
 
+    # ⑦ 压差来源整帧重建（2026-11-30 独立复核真缺陷）：服务端压差读不到时
+    #    只发 dpSrc 不发 dp ⇒ model 必须把上一拍的 dp_value/dp_note 清回空，
+    #    否则首拍成功后失效会永远显示旧差值（"读不到⇒--"只对从未成功过成立）。
+    dai = AnalogState(channels=8)
+    dai.apply({"n": 8, "v": 0, "dpSrc": "difference", "dp": 420,
+               "dpLo": 0, "dpHi": 1000})
+    _dp_ok = abs((dai.dp_value or 0) - 0.42) < 1e-9 \
+        and dai.dp_range == (0.0, 1.0)
+    dai.apply({"n": 8, "v": 0, "dpSrc": "difference", "dpNote": "断线"})
+    check("L7p dpSrc 帧缺 dp ⇒ 整帧重建清回空（不残留旧差值）",
+          _dp_ok and dai.dp_value is None and dai.dp_note == "断线"
+          and dai.dp_source == "difference",
+          "value=%r note=%r src=%r" % (dai.dp_value, dai.dp_note,
+                                       dai.dp_source))
+    dai.apply({"n": 8, "v": 0, "dp": 500})
+    check("L7q 老服务端帧无 dpSrc ⇒ 不改来源标记（界面走旧路径）",
+          dai.dp_source == "difference",
+          "src=%r" % dai.dp_source)
+
     # ⑤ XLSX 表名：先转义再安全截（原来截断点落在实体中间 ⇒ Excel 打不开）。
     import io as _io
     import zipfile as _zip
@@ -6870,8 +6980,8 @@ def m_chartix_part_a_multi_column(app):
     for i in range(8):
         texts = ["2026-11-06 09:%02d:%02d" % (10 + i // 6, (i * 10) % 60),
                  "手动", "停机", "%.2f" % (25.0 + i), "3.20", "%d" % (750 + i),
-                 "45.5", "12.50", "3.20", "19.3", "36.50 m³/h", "123.40 m³",
-                 "0.499", "0.512", "0.746",
+                 "45.5", "12.50", "3.20", "19.3", "36.50 m³/h", "123.400 m³",
+                 "12.500", "3.250", "0.499", "0.512", "0.746",
                  "26.5", "55.0", "0x0000FFFF", "0x000000FF"]
         page._rows.append((texts, False))
     made = {}
@@ -8161,9 +8271,9 @@ def run_client(host=None, port=0):
           set(flowp.TOPICS) == {proto.TOPIC_FLOWMETER_STATUS,
                                 proto.TOPIC_PUMP_STATUS},
           "%s" % sorted(flowp.TOPICS))
-    check("流量页趋势 = 流量/流速/正反向累积四条",
+    check("流量页趋势 = 流量/流速/正反向累积/产水量/清洗量六条",
           [k for k, _n in flowp.TREND_SERIES]
-          == ["flow", "speed", "fwd", "rev"],
+          == ["flow", "speed", "fwd", "rev", "prod", "clean"],
           str(flowp.TREND_SERIES))
     _fc = flowp.findChild(_QComboBox, "comboTrendSample")
     check("流量页趋势缺省 2.0 s（无本机存档）",
@@ -8171,8 +8281,9 @@ def run_client(host=None, port=0):
           and flowp._trend.sample_ms == 2000,
           "%s / %s" % (_fc.currentText() if _fc else "-",
                        flowp._trend.sample_ms))
-    check("流量计四个读数块就位",
-          set(flowp._flow_blocks) == {"flow", "speed", "fwd", "rev"},
+    check("流量计六个读数块就位（含产水量/清洗量）",
+          set(flowp._flow_blocks) == {"flow", "speed", "fwd", "rev",
+                                      "prod", "clean"},
           "%s" % sorted(flowp._flow_blocks))
     check("流量页没有浊度控件（拆分后各归各页）",
           not hasattr(flowp, "_turb_rows"))
@@ -8180,6 +8291,7 @@ def run_client(host=None, port=0):
     # ② 流量数据落地（单位随单位码；报警码说中文）
     m.flowmeter.apply({"flow": 3.6, "speed": 0.42,
                        "forwardTotal": 123.4, "reverseTotal": 1.25,
+                       "produceTotal": 12.5, "cleanTotal": 3.25,
                        "flowUnit": 5, "totalUnit": 1,
                        "alarms": 0x1024, "valid": True, "staleMs": 5000})
     flowp.refresh()
@@ -8189,11 +8301,20 @@ def run_client(host=None, port=0):
           and flowp._flow_blocks["flow"].unit_text() == "m³/h",
           "%s %s" % (flowp._flow_blocks["flow"]._value.text(),
                      flowp._flow_blocks["flow"].unit_text()))
-    check("流量计正/反累积落地",
-          flowp._flow_blocks["fwd"]._value.text() == "123.40"
-          and flowp._flow_blocks["rev"]._value.text() == "1.25",
+    check("流量计正/反累积落地（%.3f）",
+          flowp._flow_blocks["fwd"]._value.text() == "123.400"
+          and flowp._flow_blocks["rev"]._value.text() == "1.250",
           "%s / %s" % (flowp._flow_blocks["fwd"]._value.text(),
                        flowp._flow_blocks["rev"]._value.text()))
+    check("流量计产水量/清洗量落地（12.500 / 3.250 m³）",
+          flowp._flow_blocks["prod"]._value.text() == "12.500"
+          and flowp._flow_blocks["prod"].unit_text() == "m³"
+          and flowp._flow_blocks["clean"]._value.text() == "3.250"
+          and flowp._flow_blocks["clean"].unit_text() == "m³",
+          "%s %s / %s %s" % (flowp._flow_blocks["prod"]._value.text(),
+                             flowp._flow_blocks["prod"].unit_text(),
+                             flowp._flow_blocks["clean"]._value.text(),
+                             flowp._flow_blocks["clean"].unit_text()))
     check("流量计报警码说中文（空管）",
           "空管" in flowp._flow_alarm.text(), flowp._flow_alarm.text())
 
@@ -8458,9 +8579,38 @@ def run_client(host=None, port=0):
     m4.analog.apply({"n": 8, "v": 1, "e0": 350, "eu0": "MPa",
                      "en0": "压差计", "ew0": ""})
 
-    # ③ 流量计卡：瞬时流量 + 正/反向累计（单位随服务端单位码）
+    # [压差来源 2026-11-30] 快照带 dpSrc="difference" ⇒ 压差栏取服务端
+    # 算好的差值（进水−出水）：数值/说明/渐变量程直接用 dp/dpNote/dpLo+Hi，
+    # **不再按名字找压差计通道**；读不到（dp 缺发 ⇒ None）⇒ "--" 不按 0。
+    # 直接注入字段后调 _refresh_dp（快照字段解析另有 model 段覆盖）。
+    m4.analog.dp_source = "difference"
+    m4.analog.dp_value = 0.42
+    m4.analog.dp_note = ""
+    m4.analog.dp_range = (0, 1)
+    home._refresh_dp(m4)
+    check("压差来源=difference ⇒ 压差栏显示服务端差值 0.420（不按名找通道）",
+          home.dp_value._value.text() == "0.420"
+          and home.dp_value.unit_text() == "MPa",
+          "%r / %r" % (home.dp_value._value.text(),
+                       home.dp_value.unit_text()))
+    # 差值读不到（服务端不下发 dp ⇒ dp_value=None）⇒ 显示 "--"，不按 0。
+    m4.analog.dp_value = None
+    home._refresh_dp(m4)
+    check("压差来源=difference 且差值缺 ⇒ 显示 --（不按 0 处理）",
+          home.dp_value._value.text() == "--",
+          "%r" % home.dp_value._value.text())
+    # 还原（dpSrc 空 = 老服务端/模拟量口径 ⇒ 完全走旧路径），后续段落不受影响。
+    m4.analog.dp_source = ""
+    m4.analog.dp_value = None
+    m4.analog.dp_range = None
+    home._refresh_dp(m4)
+
+    # ③ 流量计卡：瞬时流量 + 产水量/清洗量（单位随服务端单位码）
     m4.flowmeter.apply({"flow": 12.5, "speed": 0.0,
                         "forwardTotal": 123.4, "reverseTotal": 1.25,
+                        # [产水量/清洗量 2026-12-01] 服务端按实例统计归属
+                        # 累加的长期总量（m³）。
+                        "produceTotal": 12.5, "cleanTotal": 3.25,
                         "flowUnit": 5, "totalUnit": 1,
                         # [滤速 2026-11-25] 服务端随帧算好（流量/面积）。
                         "filterAreaM2": 0.5, "filterVelocityMh": 25.0,
@@ -8476,6 +8626,19 @@ def run_client(host=None, port=0):
           and home.fm_vel.unit_text() == "m/h",
           "%s %s" % (home.fm_vel._value.text(),
                      home.fm_vel.unit_text()))
+    # [产水量/清洗量 2026-12-01 用户「文字数字都可以大点，下面还有很多
+    # 空白」] 两个并排数值块（字号 30），不再是一行 caption 小字。
+    check("流量计卡产水量/清洗量数值块（%.3f）",
+          home.fm_prod._value.text() == "12.500"
+          and home.fm_prod.unit_text() == "m³"
+          and home.fm_clean._value.text() == "3.250"
+          and home.fm_clean.unit_text() == "m³",
+          "%s %s / %s %s" % (home.fm_prod._value.text(),
+                             home.fm_prod.unit_text(),
+                             home.fm_clean._value.text(),
+                             home.fm_clean.unit_text()))
+    check("无报警时流量计副行留空（布局恒占位）",
+          home.fm_sub.text() == "", home.fm_sub.text())
     # 面积未设置/老服务端缺键 ⇒ "--"（不能显示 0）
     m4.flowmeter.apply({"flow": 12.5, "speed": 0.0,
                         "forwardTotal": 123.4, "reverseTotal": 1.25,
@@ -8484,6 +8647,13 @@ def run_client(host=None, port=0):
     home.refresh(force=True)
     check("缺滤速键（未配面积）⇒ 显示 --", home.fm_vel._value.text() == "--",
           home.fm_vel._value.text())
+    # [缺键不沿用旧值] 老服务端没有 produceTotal/cleanTotal ⇒ 两项都
+    # "--"，不能拿上一帧的值冒充（"没数据"与"累计为 0"也必须分开）。
+    check("缺产水量/清洗量键（老服务端）⇒ 两项都 --",
+          home.fm_prod._value.text() == "--"
+          and home.fm_clean._value.text() == "--",
+          "%s / %s" % (home.fm_prod._value.text(),
+                       home.fm_clean._value.text()))
     # [2026-11-25 用户实报「-0.00」] 负值/零值不显示负号。
     m4.flowmeter.apply({"flow": 0.0, "speed": 0.0,
                         "forwardTotal": 123.4, "reverseTotal": 1.25,
@@ -8494,9 +8664,34 @@ def run_client(host=None, port=0):
     check("滤速负零（-0.004）⇒ 显示 0.00（无负号）",
           home.fm_vel._value.text() == "0.00",
           home.fm_vel._value.text())
-    check("流量计卡副行正/反累计",
-          home.fm_sub.text() == "正累计 123.40 m³ / 反累计 1.25 m³",
-          home.fm_sub.text())
+
+    # [累计小数位 = 客户端本地设置 2026-12-02 用户定案] 产水量/清洗量的
+    # **显示**位数取本机设置（0~3，缺省 3），每次刷新现读 ⇒ 改了设置下一
+    # 拍即生效；服务端不参与（原始浮点照存）。测完还原原值。
+    from hsfsrv_client import settings as _S_cum
+    _cum_before = _S_cum.cum_decimals()
+    try:
+        m4.flowmeter.apply({"flow": 12.5, "speed": 0.0,
+                            "forwardTotal": 123.4, "reverseTotal": 1.25,
+                            "produceTotal": 12.5, "cleanTotal": 3.25,
+                            "flowUnit": 5, "totalUnit": 1,
+                            "alarms": 0, "valid": True, "staleMs": 5000})
+        _S_cum.set_cum_decimals(1)
+        home.refresh(force=True)
+        check("流量计卡产水量/清洗量随本机设置 1 位（12.5 / 3.2）",
+              home.fm_prod._value.text() == "12.5"
+              and home.fm_clean._value.text() == "3.2",
+              "%s / %s" % (home.fm_prod._value.text(),
+                           home.fm_clean._value.text()))
+        _S_cum.set_cum_decimals(3)
+        home.refresh(force=True)
+        check("流量计卡产水量/清洗量随本机设置 3 位（12.500 / 3.250）",
+              home.fm_prod._value.text() == "12.500"
+              and home.fm_clean._value.text() == "3.250",
+              "%s / %s" % (home.fm_prod._value.text(),
+                           home.fm_clean._value.text()))
+    finally:
+        _S_cum.set_cum_decimals(_cum_before)
 
     # ④ 电磁阀卡：六路「● 状态」色点（色义对齐 pages_valve 卡片）
     m4.valve.apply({"count": 6,
@@ -8809,14 +9004,14 @@ def run_client(host=None, port=0):
 用户要求：「列多选框你要测试，只显示勾选的列，默认是全部勾选」
 
 覆盖：
-  A. 默认全部勾选（19/19 可见，没有列被隐藏）
-  B. 只显示勾选的列（勾 3 列 ⇒ 其余 16 列隐藏、表头对得上）
+  A. 默认全部勾选（21/21 可见，没有列被隐藏）
+  B. 只显示勾选的列（勾 3 列 ⇒ 其余 18 列隐藏、表头对得上）
   C. 至少保留一列（把最后一列也取消 → 被忽略，不会出现空表头）
-  D. 恢复全选（一键回到 19 列）
+  D. 恢复全选（一键回到 21 列）
   E. 列宽只分给可见列（不留大片空白、可见列被撑宽）
   F. 导出按可见列出列（表头 + 每行都只有勾中的列）
   G. 关键字只在可见列里匹配（藏起来的列不参与）
-  H. 排序/行数据不受列显示影响（数据行始终完整 19 列）
+  H. 排序/行数据不受列显示影响（数据行始终完整 21 列）
   I. 真实鼠标点击（用户反馈的两个 bug：勾不回去 / 点一下浮层就消失）
 
 [为什么单列一套] 上一轮把「列」从"筛选哪些列"改成"显示哪些列"，
@@ -8863,15 +9058,18 @@ def m_hiscol_make_page():
 
 
 def m_hiscol_row(stamp, mode="手动", turb="12.50"):
-    """造一行文本（列序同 HistoryPage.COLUMNS；19 列）。
+    """造一行文本（列序同 HistoryPage.COLUMNS；21 列）。
 
     [电机温度第 6 位 2026-11-23] 紧跟搅拌转速；数值用 "45.5" 便于断言
     "电机温度列被正确铺进表格"。
     [水温第 9 位] 浊度2 之后（2026-11-10 加的列）。
     [压力1/压力2 第 13/14 位 2026-11-23] 压差之后（与压差卡三栏同序）。
+    [产水量/清洗量第 12/13 位 2026-12-01] 正累计之后；格里只放数值
+    （单位在表头 m³）。
     """
     return ([stamp, mode, "停机", "25.00", "3.20", "750", "45.5",
-             turb, "3.20", "19.3", "36.50 m³/h", "123.40 m³", "0.499",
+             turb, "3.20", "19.3", "36.50 m³/h", "123.400 m³",
+             "12.500", "3.250", "0.499",
              "0.512", "0.746",
              "26.5", "55.0", "0x0000FFFF", "0x000000FF"], False)
 
@@ -8890,8 +9088,90 @@ def m_hiscol_seed(page, count=5):
 
 def m_hiscol_part_a_default(page):
     print("== A. 默认全部勾选 ==")
+    # [产水量/清洗量 2026-12-01] 显示列插在「正累计」之后；列数随实况
+    # （2026-11-23 的 19 列 + 2 = 21 列）。
+    _i_fwd = list(page.COLUMNS).index("正累计")
+    check("A0 显示列「产水量(m³)/清洗量(m³)」紧跟「正累计」",
+          list(page.COLUMNS)[_i_fwd + 1:_i_fwd + 3]
+          == ["产水量(m³)", "清洗量(m³)"]
+          and len(page.COLUMNS) == 21,
+          "%s / 共 %d 列"
+          % (list(page.COLUMNS)[_i_fwd:_i_fwd + 3], len(page.COLUMNS)))
+    # [服务端行格式化同口径] 线上列序按**列名**取值 ⇒ 两列独立于显示位置；
+    # 缺键（老服务端）⇒ "--"，不拿 0 冒充。
+    from hsfsrv_client import proto as _pr
+    _cols = list(_pr.HISTORY_COLUMNS)
+    _raw = []
+    for _name in _cols:
+        if _name == "ts":
+            _raw.append(1793900000000)
+        elif _name == "produce_total":
+            _raw.append(12.5)
+        elif _name == "clean_total":
+            _raw.append(3.25)
+        else:
+            _raw.append(None)
+    _texts, _ = page._server_row_texts(_raw, _cols)
+    _pi = list(page.COLUMNS).index("产水量(m³)")
+    check("A0b 服务端行格式化：产水量 12.500 / 清洗量 3.250（%.3f）",
+          _texts[_pi] == "12.500" and _texts[_pi + 1] == "3.250",
+          "%r/%r" % (_texts[_pi], _texts[_pi + 1]))
+    _raw_none = [1793900000000 if _n == "ts" else None for _n in _cols]
+    _texts_n, _ = page._server_row_texts(_raw_none, _cols)
+    check("A0c 缺键（老服务端）⇒ 产水量/清洗量都 --",
+          _texts_n[_pi] == "--" and _texts_n[_pi + 1] == "--",
+          "%r/%r" % (_texts_n[_pi], _texts_n[_pi + 1]))
+    # [本地采样行同口径] 服务端不可用时的本地缓存行也按 COLUMNS 铺 21 格，
+    # 产水量/清洗量取模型新属性（缺键 ⇒ "--"）。
+    from hsfsrv_client.model import SIDE_B as _SIDE_B
+    _mm = page.ctx.model
+    _mm.flowmeter.apply({"side": _SIDE_B, "flow": 3.6, "speed": 0.0,
+                         "forwardTotal": 99.0, "reverseTotal": 0.0,
+                         "produceTotal": 7.5, "cleanTotal": 2.25,
+                         "flowUnit": 5, "totalUnit": 1,
+                         "alarms": 0, "valid": True, "staleMs": 60000})
+    page._last_sample_ms = 0
+    page.refresh()
+    _lrow = page._rows[-1][0] if page._rows else []
+    check("A0d 本地采样行 21 格且产水量/清洗量同口径（7.500 / 2.250）",
+          len(_lrow) == len(page.COLUMNS) and _lrow[_pi] == "7.500"
+          and _lrow[_pi + 1] == "2.250",
+          "%d 格 %r/%r" % (len(_lrow),
+                           _lrow[_pi] if len(_lrow) > _pi else None,
+                           _lrow[_pi + 1] if len(_lrow) > _pi + 1 else None))
+    # [累计小数位 = 客户端本地设置 2026-12-02 用户定案] 设 1 位 ⇒ 正累计/
+    # 产水量/清洗量都按 1 位显示；服务端行（_server_row_texts）与本地采样
+    # 行（_total_text/_produce_clean_text）两条路径同一口径。服务端不参与
+    # （库里存原始浮点）。测完还原原值（缺省 3）。
+    from hsfsrv_client import settings as _S_cum
+    _cum_before = _S_cum.cum_decimals()
+    _fi = list(page.COLUMNS).index("正累计")
+    try:
+        _S_cum.set_cum_decimals(1)
+        _raw_cum = list(_raw)
+        _raw_cum[_cols.index("flow_total")] = 123.4
+        _raw_cum[_cols.index("total_unit")] = "m³"
+        _t1, _ = page._server_row_texts(_raw_cum, _cols)
+        check("A0e 设 1 位 ⇒ 服务端历史行 正累计/产水量/清洗量 1 位",
+              _t1[_fi] == "123.4 m³" and _t1[_pi] == "12.5"
+              and _t1[_pi + 1] == "3.2",
+              "%r/%r/%r" % (_t1[_fi], _t1[_pi], _t1[_pi + 1]))
+        page._last_sample_ms = 0
+        page.refresh()
+        _lrow1 = page._rows[-1][0] if page._rows else []
+        check("A0f 设 1 位 ⇒ 本地采样行 正累计/产水量/清洗量 1 位",
+              len(_lrow1) == len(page.COLUMNS)
+              and _lrow1[_fi] == "99.0 m³" and _lrow1[_pi] == "7.5"
+              and _lrow1[_pi + 1] == "2.2",
+              "%d 格 %r/%r/%r" % (
+                  len(_lrow1),
+                  _lrow1[_fi] if len(_lrow1) > _fi else None,
+                  _lrow1[_pi] if len(_lrow1) > _pi else None,
+                  _lrow1[_pi + 1] if len(_lrow1) > _pi + 1 else None))
+    finally:
+        _S_cum.set_cum_decimals(_cum_before)
     cols = page._f_col.checked_indexes()
-    check("A1 默认 19 列全部勾选", len(cols) == len(page.COLUMNS),
+    check("A1 默认 21 列全部勾选", len(cols) == len(page.COLUMNS),
           "%d/%d" % (len(cols), len(page.COLUMNS)))
     table = page._table.table
     hidden = [c for c in range(table.columnCount())
@@ -8903,6 +9183,191 @@ def m_hiscol_part_a_default(page):
     check("A4 下拉文本显示「全部列（全部）」",
           "全部" in page._f_col.lineEdit().text(),
           page._f_col.lineEdit().text())
+
+    # ---- A0e 折叠/展开几何（2026-12-02 用户实报「表格上下空白」）----
+    # [锁什么] 折叠筛选行 ⇒ 表格必须**吸收腾出的高度**、底边始终贴视口底
+    # （留 14px 布局余量）；展开后同样贴底。旧实现：上次折叠状态在行控件
+    # 建好前应用（状态/几何不一致）+ 布局晚一拍 ⇒ 表格被钉成旧高度，
+    # 上方/下方各留一片空白。
+    import time as _time_g
+    from PyQt5.QtWidgets import QApplication as _QAppG
+    from PyQt5.QtCore import QPoint as _QPointG
+    _app_g = _QAppG.instance()
+    page.resize(1280, 800)
+    page.show()
+    _tb = page._tb
+    _table = page._table
+
+    def _pump_g(sec=0.35):
+        _end = _time_g.monotonic() + sec
+        while _time_g.monotonic() < _end:
+            _app_g.processEvents()
+            _time_g.sleep(0.02)
+
+    def _bottom_g():
+        return (_table.mapTo(page.content, _QPointG(0, 0)).y()
+                + _table.height())
+
+    _pump_g()
+    _tb.set_collapsed(False)
+    _pump_g(0.45)
+    _exp_top = _table.mapTo(page.content, _QPointG(0, 0)).y()
+    _exp_bottom = _bottom_g()
+    _vp = page.scroll.viewport().height()
+    _tb.set_collapsed(True)
+    _pump_g(0.45)
+    _col_top = _table.mapTo(page.content, _QPointG(0, 0)).y()
+    _col_bottom = _bottom_g()
+    check("A0g 展开/收起后表格底边贴视口底（无上下空白）",
+          _tb.height() == 0 and _vp > 0
+          and abs(_col_bottom - (_vp - 14)) <= 3
+          and abs(_exp_bottom - (_vp - 14)) <= 3
+          and _col_top < _exp_top,
+          "vp=%d exp=%d..%d col=%d..%d"
+          % (_vp, _exp_top, _exp_bottom, _col_top, _col_bottom))
+    # [排布 2026-12-02 用户「控件排布更合理」] 统计/导出应贴右：计数标签
+    # 在翻页控件右侧、导出按钮在视图按钮右侧（左右分组，不再全部挤左）。
+    _cnt_x = _tb.count_label.mapTo(_tb, _QPointG(0, 0)).x()
+    _pg_x = _tb.page_label.mapTo(_tb, _QPointG(0, 0)).x()
+    _exp_x = _tb.btn_export.mapTo(_tb, _QPointG(0, 0)).x()
+    _tv_x = _tb.btn_table_view.mapTo(_tb, _QPointG(0, 0)).x()
+    check("A0h 统计/导出贴右（左右分组排布）",
+          _cnt_x > _pg_x and _exp_x > _tv_x,
+          "count=%d page=%d export=%d tableview=%d"
+          % (_cnt_x, _pg_x, _exp_x, _tv_x))
+    # 还原展开态（后续段落按原假设继续）。
+    _tb.set_collapsed(False)
+    _pump_g(0.25)
+
+    # ---- A0t 表格数值列小数位（2026-12-02 用户「统一控制所有数值列」）----
+    # 口径：-1 = 按列默认（频率/电流/浊度/流量 2、压力 3、温度 1、累计按
+    # 本地「累计显示小数位」）；0~3 = 全表统一（累计量也按它）。服务端只发
+    # 原始浮点，格式化在客户端。
+    from hsfsrv_client import settings as _S_td
+    _td_before = _S_td.table_decimals()
+    _cols_td = list(_pr.HISTORY_COLUMNS)
+    _raw_td = [None] * len(_cols_td)
+
+    def _set_td(name, value):
+        if name in _cols_td:
+            _raw_td[_cols_td.index(name)] = value
+
+    _set_td("ts", 1793900000000)
+    _set_td("freq_hz", 50.0)
+    _set_td("turb1", 2.291)
+    _set_td("flow", 3.567)
+    _set_td("flow_unit", "m³/h")
+    _set_td("flow_total", 123.456)
+    _set_td("total_unit", "m³")
+    _set_td("produce_total", 12.5)
+    _set_td("clean_total", 3.25)
+    _set_td("press_mpa", 0.5034)
+    _set_td("temp", 26.53)
+    _set_td("hum", 54.97)
+    _ci = {}
+    for _i, _n in enumerate(page.COLUMNS):
+        _ci[_n] = _i
+
+    def _cell_td(texts, name):
+        return texts[_ci[name]]
+
+    _t_nat, _ = page._server_row_texts(_raw_td, _cols_td, 3, -1)
+    check("A0t1 按列默认：频率/浊度 2 位、压力 3 位、温度 1 位、累计 3 位",
+          _cell_td(_t_nat, "输出频率(Hz)") == "50.00"
+          and _cell_td(_t_nat, "进水浊度(NTU)") == "2.29"
+          and _cell_td(_t_nat, "瞬时流量") == "3.57 m³/h"
+          and _cell_td(_t_nat, "压差(MPa)") == "0.503"
+          and _cell_td(_t_nat, "电箱温度(℃)") == "26.5"
+          and _cell_td(_t_nat, "正累计") == "123.456 m³"
+          and _cell_td(_t_nat, "产水量(m³)") == "12.500",
+          "%r/%r/%r/%r/%r/%r"
+          % (_cell_td(_t_nat, "输出频率(Hz)"),
+             _cell_td(_t_nat, "进水浊度(NTU)"),
+             _cell_td(_t_nat, "压差(MPa)"),
+             _cell_td(_t_nat, "电箱温度(℃)"),
+             _cell_td(_t_nat, "正累计"),
+             _cell_td(_t_nat, "产水量(m³)")))
+    _t_1, _ = page._server_row_texts(_raw_td, _cols_td, 3, 1)
+    check("A0t2 统一 1 位：所有数值列（含累计）都 1 位",
+          _cell_td(_t_1, "输出频率(Hz)") == "50.0"
+          and _cell_td(_t_1, "进水浊度(NTU)") == "2.3"
+          and _cell_td(_t_1, "瞬时流量") == "3.6 m³/h"
+          and _cell_td(_t_1, "压差(MPa)") == "0.5"
+          and _cell_td(_t_1, "正累计") == "123.5 m³"
+          and _cell_td(_t_1, "产水量(m³)") == "12.5",
+          "%r/%r/%r/%r/%r"
+          % (_cell_td(_t_1, "输出频率(Hz)"),
+             _cell_td(_t_1, "进水浊度(NTU)"),
+             _cell_td(_t_1, "瞬时流量"),
+             _cell_td(_t_1, "正累计"),
+             _cell_td(_t_1, "产水量(m³)")))
+    _t_0, _ = page._server_row_texts(_raw_td, _cols_td, 3, 0)
+    check("A0t3 统一 0 位：整数显示（无小数点）",
+          _cell_td(_t_0, "输出频率(Hz)") == "50"
+          and _cell_td(_t_0, "电箱湿度(%RH)") == "55"
+          and _cell_td(_t_0, "正累计") == "123 m³",
+          "%r/%r/%r" % (_cell_td(_t_0, "输出频率(Hz)"),
+                        _cell_td(_t_0, "电箱湿度(%RH)"),
+                        _cell_td(_t_0, "正累计")))
+    # 本地采样行同一口径：设 1 位后 refresh，累计/流量/浊度都按 1 位。
+    try:
+        _S_td.set_table_decimals(1)
+        page._last_sample_ms = 0
+        page.refresh()
+        _lrow_td = page._rows[-1][0] if page._rows else []
+        check("A0t4 本地采样行跟随表格小数位（1 位）",
+              len(_lrow_td) == len(page.COLUMNS)
+              and _lrow_td[_ci["瞬时流量"]] == "3.6 m³/h"
+              and _lrow_td[_ci["正累计"]] == "99.0 m³"
+              and _lrow_td[_ci["产水量(m³)"]] == "7.5"
+              and _lrow_td[_ci["清洗量(m³)"]] == "2.2",
+              "%r/%r/%r/%r"
+              % (_lrow_td[_ci["瞬时流量"]] if len(_lrow_td) > _ci["瞬时流量"] else None,
+                 _lrow_td[_ci["正累计"]] if len(_lrow_td) > _ci["正累计"] else None,
+                 _lrow_td[_ci["产水量(m³)"]] if len(_lrow_td) > _ci["产水量(m³)"] else None,
+                 _lrow_td[_ci["清洗量(m³)"]] if len(_lrow_td) > _ci["清洗量(m³)"] else None))
+    finally:
+        _S_td.set_table_decimals(_td_before)
+
+    # 微调框：范围 -1~3、特殊值「按列默认」、改值落盘并回读。
+    _sb_td = page._tb.decimals_spin
+    check("A0t5 工具条有「小数位」微调框（-1~3 / 按列默认）",
+          _sb_td is not None and _sb_td.minimum() == -1
+          and _sb_td.maximum() == 3
+          and _sb_td.specialValueText() == "按列默认"
+          and _sb_td.suffix() == " 位",
+          "%r/%r/%r"
+          % (getattr(_sb_td, "minimum", lambda: None)(),
+             getattr(_sb_td, "maximum", lambda: None)(),
+             getattr(_sb_td, "specialValueText", lambda: None)()))
+    try:
+        _sb_td.setValue(2)
+        _ok_2 = (_S_td.table_decimals() == 2)
+        _sb_td.setValue(-1)
+        _ok_back = (_S_td.table_decimals() == -1)
+        check("A0t6 改值立即落盘（2）且可回「按列默认」",
+              _ok_2 and _ok_back,
+              "%d/%d" % (_S_td.table_decimals(), _sb_td.value()))
+    finally:
+        _S_td.set_table_decimals(_td_before)
+        _sb_td.setValue(_td_before)
+    # 总数统计去重：未筛选时不再重复「本页 M」「库内共 N」。
+    _save_total, _save_db = page._total, page._db_rows
+    try:
+        page._total = 13358
+        page._db_rows = 13358
+        page._update_pager_ui()
+        _txt_same = page._total_label.text()
+        page._db_rows = 20000
+        page._update_pager_ui()
+        _txt_diff = page._total_label.text()
+        check("A0t7 总数统计不重复（库内总数仅在筛选时补一句）",
+              "共 13358 条" == _txt_same
+              and "库内共" not in _txt_same and "本页" not in _txt_same
+              and "库内共 20000 条" in _txt_diff,
+              "%r / %r" % (_txt_same, _txt_diff))
+    finally:
+        page._total, page._db_rows = _save_total, _save_db
 
 
 # ============================================================================
@@ -8979,7 +9444,7 @@ def m_hiscol_part_c_min_one(page):
 def m_hiscol_part_d_check_all(page):
     print("== D. 恢复全部 ==")
     page._f_col.check_all()
-    check("D1 check_all 后 19 列全可见",
+    check("D1 check_all 后 21 列全可见",
           page.visible_columns() == list(range(len(page.COLUMNS))),
           "%d 列" % len(page.visible_columns()))
     table = page._table.table
@@ -9417,9 +9882,11 @@ def m_hisflt_make_page():
 
 def m_hisflt_row(stamp, mode="手动", state="停机", freq="25.00", turb="12.50",
                  flow="36.50 m³/h", press="0.499", temp="26.5"):
-    """造一行 19 列文本（列序同 HistoryPage.COLUMNS；压力1/2 在压差之后）。"""
+    """造一行 21 列文本（列序同 HistoryPage.COLUMNS；压力1/2 在压差之后，
+    产水量/清洗量在正累计之后）。"""
     return ([stamp, mode, state, freq, "3.20", "750", "45.5", turb, "3.20",
-             "19.3", flow, "123.40 m³", press, "0.512", "0.746",
+             "19.3", flow, "123.400 m³", "12.500", "3.250", press,
+             "0.512", "0.746",
              temp, "55.0", "0x0000FFFF", "0x000000FF"], False)
 
 
@@ -11196,7 +11663,7 @@ def run_histchart():
           "123456.78 m³" in (_ct.get(11) or ""),
           "col11=%r" % (_ct.get(11),))
     # [宽度签名 2026-11-24 板端卡死根因] 时间戳只换数字、宽度不变 ⇒
-    # 不得再触发 19 列重排（否则历史页每 3s 换一行就把 UI 线程反复堵住）。
+    # 不得再触发 21 列重排（否则历史页每 3s 换一行就把 UI 线程反复堵住）。
     _sig0 = getattr(page2._table, "_content_width_sig", None)
     long_row[0] = "2026-11-24 12:00:09"       # 与 make_row 的格式同宽
     page2._rows = [(long_row, False)]
@@ -11633,14 +12100,15 @@ def run_hisside():
         row = hist._rows[-1][0]
         check("历史页温湿度列取有效那一侧（21.7 / 45.5）",
               # [下标随压力1/2 插列后移 2026-11-23] 电箱温度/湿度 13/14 → 15/16。
-              row[15] == "21.7" and row[16] == "45.5",
-              "%s / %s" % (row[15], row[16]))
-        check("历史页采样行与显示列同长（19 项，压力1/2 已占位）",
-              len(row) == len(hist.COLUMNS) == 19,
+              # [2026-12-01 产水量/清洗量插在正累计后] 再 +2 ⇒ 17/18。
+              row[17] == "21.7" and row[18] == "45.5",
+              "%s / %s" % (row[17], row[18]))
+        check("历史页采样行与显示列同长（21 项，压力1/2 与产水量/清洗量已占位）",
+              len(row) == len(hist.COLUMNS) == 21,
               "%d 项 / 显示列 %d" % (len(row), len(hist.COLUMNS)))
         check("历史页压力1/压力2 列存在且无 AI 数据时为 \"--\"（不编 0）",
-              row[13] == "--" and row[14] == "--",
-              "%r / %r" % (row[13], row[14]))
+              row[15] == "--" and row[16] == "--",
+              "%r / %r" % (row[15], row[16]))
         check("历史页浊度列取有效那一侧（12.31 / 25.00）",
               row[7] == "12.31" and row[8] == "25.00",
               "%s / %s" % (row[7], row[8]))
@@ -13327,10 +13795,17 @@ def m_homecrd_part_g_board_order(app):
         for _ in range(4):
             app.processEvents()
         # [只比**可见**顶层窗口] Qt 会为第一个 QComboBox 惰性建一个隐藏的
-        # 弹出框顶层 QFrame（与拖拽无关）⇒ 比 id 集合会误报；快照窗口是
+        # 弹出框顶层 QFrame（与拖拽无关）⇒ 只收可见顶层窗口；快照窗口是
         # `show()` 过的可见顶层窗口，用可见集合才锁得住。
+        # [集合里放**控件对象**而不是 id(w) 2026-12-01 实锅] 本段前面各组
+        # show() 过的设置页做过 deleteLater，但 processEvents() 不派发
+        # DeferredDelete，C++ 对象仍存活；其 Python 包装被回收后再访问会
+        # **每次重建新包装** ⇒ id(w) 每次调用都不同 ⇒ `remote,home` 合跑时
+        # G14b 恒红（实测：长按前后"新增"4 个恒等窗口的假像）。集合持控件
+        # 强引用 ⇒ 包装稳定，比的是**窗口身份**（QObject 缺省 == 即同一
+        # 对象），既不误报也不放宽（真出现新可见顶层窗口照样能检出）。
         def _vis_tops():
-            return {id(w) for w in QApplication.topLevelWidgets()
+            return {w for w in QApplication.topLevelWidgets()
                     if w.isVisible()}
 
         _v0 = _vis_tops()
@@ -15030,6 +15505,88 @@ def m_remcfg_part_a_controls(app):
               "%s / %s" % (lsp.hist_page_combo.currentData(),
                            lsp.log_page_combo.currentData()))
 
+        # ---- A5n 累计显示小数位 = 客户端本地设置（2026-12-02 用户定案）----
+        # 正累计/反累计/产水量/清洗量的**显示**位数由本机决定（0~3，缺省
+        # 3）；库/服务端存原始浮点，不加协议键、不读服务端配置。
+        check("A5n1 本地设置页有「卡片累计显示小数位」控件"
+              "（0~3 / 后缀位 / 缺省 3）",
+              hasattr(lsp, "cum_decimals_spin")
+              and lsp.cum_decimals_spin.minimum() == 0
+              and lsp.cum_decimals_spin.maximum() == 3
+              and lsp.cum_decimals_spin.suffix() == " 位"
+              and lsp.cum_decimals_spin.value() == 3
+              and S.cum_decimals() == 3,
+              "%r / %r / %s" % (
+                  (lsp.cum_decimals_spin.minimum(),
+                   lsp.cum_decimals_spin.maximum())
+                  if hasattr(lsp, "cum_decimals_spin") else "-",
+                  lsp.cum_decimals_spin.suffix()
+                  if hasattr(lsp, "cum_decimals_spin") else "-",
+                  S.cum_decimals()))
+        # [定宽 2026-12-02 用户截图实锅] 150% 缩放下「累计显示小数位」只显示
+        # 「3 {」——后缀与 + 按钮被裁。QSS 字体在 show 后才定型、padding 40px×2
+        # 是按钮区 ⇒ 控件宽度必须按框内 QLineEdit 的真字体 + 120 兜底，且不
+        # 得小于 Qt 自己的 minimumSizeHint（布局会把控件压到 hint 以下）。
+        lsp.resize(1100, 800)
+        lsp.show()
+        _t_end = time.monotonic() + 0.3
+        while time.monotonic() < _t_end:
+            app.processEvents()
+            time.sleep(0.01)
+        from PyQt5.QtWidgets import QLineEdit as _QLE
+        _sb = lsp.cum_decimals_spin
+        _le = _sb.findChild(_QLE)
+        _fm = (_le or _sb).fontMetrics()
+        _need = _fm.horizontalAdvance("3 位") + 120
+        check("A5n0 累计小数位微调框定宽（容得下「3 位」+ 按钮区）",
+              _sb.width() >= max(_need, _sb.minimumSizeHint().width())
+              and _sb.maximumWidth() >= _sb.width(),
+              "w=%d need=%d minHint=%d maxW=%d"
+              % (_sb.width(), _need, _sb.minimumSizeHint().width(),
+                 _sb.maximumWidth()))
+        lsp.hide()
+        lsp.cum_decimals_spin.setValue(1)
+        check("A5n2 改 1 位 ⇒ 立即落盘且读回 1",
+              S.cum_decimals() == 1 and lsp.cum_decimals_spin.value() == 1,
+              "%d / %d" % (S.cum_decimals(),
+                           lsp.cum_decimals_spin.value()))
+        # 越界（手改 INI / 程序调用）一律夹回 0~3；控件自身也夹到上限。
+        S.set_cum_decimals(99)
+        _cum_hi = S.cum_decimals()
+        S.set_cum_decimals(-5)
+        _cum_lo = S.cum_decimals()
+        lsp.cum_decimals_spin.setValue(9)
+        check("A5n3 越界值夹回区间（99→3 / -5→0 / 控件 9→3）",
+              _cum_hi == 3 and _cum_lo == 0 and S.cum_decimals() == 3,
+              "%d / %d / %d" % (_cum_hi, _cum_lo, S.cum_decimals()))
+        # 还原缺省 3：测试结束不把临时设置留给后续断言（也不留脏值）。
+        lsp.cum_decimals_spin.setValue(3)
+        check("A5n4 恢复 3 后读回 3（测试结束不留脏设置）",
+              S.cum_decimals() == 3, "%d" % S.cum_decimals())
+        # [防回写 guard] 存档 2 ⇒ 新建页按 2 回填，且**构造期不得写盘**
+        # （若把程序化初值当用户改动，2 会被覆盖成默认 3）。
+        S.set_cum_decimals(2)
+        _lsp2 = _LSP(ctx)
+        check("A5n5 建页按存档回填且构造期不写盘（存档 2 保持 2）",
+              _lsp2.cum_decimals_spin.value() == 2 and S.cum_decimals() == 2,
+              "%d / %d" % (_lsp2.cum_decimals_spin.value(),
+                           S.cum_decimals()))
+        S.set_cum_decimals(3)
+
+        # [表格数值列小数位 2026-12-02 用户「统一控制所有数值列」] 本机设置
+        # 缺省 -1（按列默认），写 0~3 落盘，越界夹回；只影响历史表格显示。
+        _td_def = S.table_decimals()
+        S.set_table_decimals(2)
+        _td_2 = S.table_decimals()
+        S.set_table_decimals(99)
+        _td_hi = S.table_decimals()
+        S.set_table_decimals(-9)
+        _td_lo = S.table_decimals()
+        S.set_table_decimals(-1)
+        check("A5n6 表格小数位缺省 -1 / 写 2 回读 / 越界夹回 [-1,3]",
+              _td_def == -1 and _td_2 == 2 and _td_hi == 3 and _td_lo == -1,
+              "%d/%d/%d/%d" % (_td_def, _td_2, _td_hi, _td_lo))
+
         hp = _HP(ctx)
         lp = _LP(ctx)
         check("A5f 历史页/日志页每页条数按存档开局（50 / 10）",
@@ -15771,6 +16328,76 @@ def m_remcfg_part_a_controls(app):
           and _dlg.inlet_sw.currentData() == proto.AUTO_SWITCH_POLICY_DEF,
           "stir=%s inlet=%s" % (_dlg.stir_sw.currentData(),
                                 _dlg.inlet_sw.currentData()))
+    # ---- A8g0c~A8g0h 统计归属（statMode；2026-12-01）----
+    # 下拉三项固定（produce/clean/none），缺省按实例模式推导（产水→产水量、
+    # 反洗/顺洗→清洗量、其它→不统计）；payload 带 statMode；「不统计」可选。
+    check("A8g0c 「统计归属」下拉三项 + 缺省按模式推导（产水实例→计入产水量）",
+          [_dlg.stat_mode.itemData(i) for i in range(_dlg.stat_mode.count())]
+          == list(proto.AUTO_STAT_MODE_KEYS)
+          and _dlg.stat_mode.currentData() == proto.AUTO_STAT_MODE_PRODUCE,
+          "%s / %s" % ([_dlg.stat_mode.itemData(i)
+                        for i in range(_dlg.stat_mode.count())],
+                       _dlg.stat_mode.currentData()))
+    _dlg_bw = _CID({proto.AUTO_INST_MODE: "backwash"}, stir_max=1200)
+    _dlg_rin = _CID({proto.AUTO_INST_MODE: "rinse"}, stir_max=1200)
+    _dlg_grp = _CID({proto.AUTO_INST_MODE: proto.AUTO_INST_GROUP},
+                    stir_max=1200)
+    check("A8g0d 反洗/顺洗实例缺省计入清洗量、其它模式→不统计",
+          _dlg_bw.stat_mode.currentData() == proto.AUTO_STAT_MODE_CLEAN
+          and _dlg_rin.stat_mode.currentData() == proto.AUTO_STAT_MODE_CLEAN
+          and _dlg_grp.stat_mode.currentData() == proto.AUTO_STAT_MODE_NONE,
+          "bw=%s rinse=%s grp=%s"
+          % (_dlg_bw.stat_mode.currentData(),
+             _dlg_rin.stat_mode.currentData(),
+             _dlg_grp.stat_mode.currentData()))
+    check("A8g0e values() 载荷带 statMode（缺省=推导值）",
+          _dlg.values().get(proto.CFG_AUTO_INST_STAT_MODE)
+          == proto.AUTO_STAT_MODE_PRODUCE
+          and _dlg_bw.values().get(proto.CFG_AUTO_INST_STAT_MODE)
+          == proto.AUTO_STAT_MODE_CLEAN,
+          "%s / %s" % (_dlg.values().get(proto.CFG_AUTO_INST_STAT_MODE),
+                       _dlg_bw.values().get(proto.CFG_AUTO_INST_STAT_MODE)))
+    _dlg.stat_mode.setCurrentIndex(
+        _dlg.stat_mode.findData(proto.AUTO_STAT_MODE_NONE))
+    check("A8g0f 「不统计」可选且进载荷",
+          _dlg.stat_mode.currentData() == proto.AUTO_STAT_MODE_NONE
+          and _dlg.values().get(proto.CFG_AUTO_INST_STAT_MODE)
+          == proto.AUTO_STAT_MODE_NONE,
+          "%s" % _dlg.values().get(proto.CFG_AUTO_INST_STAT_MODE))
+    # 回显：显式值优先；空串/非法值按模式推导（老服务端回显口径）。
+    _dlg_echo = _CID({proto.AUTO_INST_MODE: "produce",
+                      proto.CFG_AUTO_INST_STAT_MODE:
+                      proto.AUTO_STAT_MODE_CLEAN})
+    _dlg_empty = _CID({proto.AUTO_INST_MODE: "rinse",
+                       proto.CFG_AUTO_INST_STAT_MODE: ""})
+    _dlg_bad = _CID({proto.AUTO_INST_MODE: "rinse",
+                     proto.CFG_AUTO_INST_STAT_MODE: "bogus"})
+    check("A8g0g 回显：显式 statMode 优先；空/非法则按模式推导",
+          _dlg_echo.stat_mode.currentData() == proto.AUTO_STAT_MODE_CLEAN
+          and _dlg_empty.stat_mode.currentData() == proto.AUTO_STAT_MODE_CLEAN
+          and _dlg_bad.stat_mode.currentData() == proto.AUTO_STAT_MODE_CLEAN,
+          "%s/%s/%s" % (_dlg_echo.stat_mode.currentData(),
+                        _dlg_empty.stat_mode.currentData(),
+                        _dlg_bad.stat_mode.currentData()))
+    # 摘要：末尾追加「统计：产水量/清洗量」，none 不追加；「未设切换条件」
+    # 仍要保留（服务端会拒没有切换条件的实例）。
+    from hsfsrv_client.pages_other import _inst_trigger_summary as _its
+    _sum_none = _its({proto.AUTO_INST_MODE: "produce",
+                      proto.CFG_AUTO_INST_STAT_MODE:
+                      proto.AUTO_STAT_MODE_NONE})
+    _sum_cln = _its({proto.AUTO_INST_MODE: "rinse",
+                     proto.CFG_AUTO_STAGE_TIMER_ENABLED: True,
+                     proto.CFG_AUTO_STAGE_TIMER_MINUTES: 10,
+                     proto.CFG_AUTO_INST_STAT_MODE:
+                     proto.AUTO_STAT_MODE_CLEAN})
+    _sum_put = _its({proto.AUTO_INST_MODE: "produce"})
+    check("A8g0h 摘要末尾追加统计归属（none 不追加，未设条件仍保留）",
+          "统计" not in _sum_none
+          and _sum_none == "未设切换条件"
+          and _sum_cln.startswith("定时10 分钟")
+          and _sum_cln.endswith("、统计：清洗量")
+          and _sum_put == "未设切换条件、统计：产水量",
+          "%r / %r / %r" % (_sum_none, _sum_cln, _sum_put))
     check("A8g1 压力1/压力2 标签用 proto 常量 + protect 共存提示在位",
           _dlg.press1["enable"].text()
           == "启用%s切换" % proto.PRESS1_LABEL
@@ -15891,9 +16518,63 @@ def m_remcfg_part_a_controls(app):
           and _dlg2.accel.lineEdit().selectedText() == _accel_txt,
           "sel=%r text=%r"
           % (_dlg2.accel.lineEdit().selectedText(), _accel_txt))
+    # [微调框点击即全选 2026-11-30] SpinSelectAllFilter（应用级过滤器）：
+    # 点/触有值的 QSpinBox/QDoubleSpinBox 即全选全部文本（触摸屏没有
+    # Ctrl+A）。与 A8g4c 同款**直喂过滤器**写法：MouseButtonPress 喂给
+    # eventFilter ⇒ singleShot(0) 排 selectAll ⇒ pump 之后选区应覆盖
+    # 整段文本；过滤器返回 False（只追加全选，不改默认行为）。
+    from PyQt5.QtCore import QPointF as _QPointF
+    from hsfsrv_client.spin_select import (SpinSelectAllFilter as _SSAF,
+                                           install as _ssaf_install,
+                                           uninstall as _ssaf_uninstall)
+    _spin_sa = QSpinBox()
+    _spin_sa.setRange(0, 9999)          # 缺省上限 99，1234 会被夹到 99
+    _spin_sa.setValue(1234)
+    _spin_sa.lineEdit().setSelection(0, 0)
+    _f_sa = _SSAF()
+    _press_sa = _QMouseEvent(_QEvent.MouseButtonPress, _QPointF(2, 2),
+                             Qt.LeftButton, Qt.LeftButton, Qt.NoModifier)
+    # obj = spinbox 本体 ⇒ 直接归位（不经 parent 链）。
+    _filtered_sa = bool(_f_sa.eventFilter(_spin_sa, _press_sa))
+    for _ in range(3):
+        _QApplication.processEvents()
+        time.sleep(0.01)
+    check("spin 全选 A：QSpinBox（值 1234）点下即全选，过滤器放行",
+          _f_sa is not None and not _filtered_sa
+          and _spin_sa.lineEdit().selectedText() == _spin_sa.text(),
+          "sel=%r text=%r" % (_spin_sa.lineEdit().selectedText(),
+                              _spin_sa.text()))
+    # obj = lineEdit ⇒ 向上找 parentWidget 归位到宿主 spinbox（Qt 里
+    # lineEdit 的 parent 就是 QAbstractSpinBox，一层即中）。
+    _dspin_sa = QDoubleSpinBox()
+    _dspin_sa.setRange(0.0, 100.0)
+    _dspin_sa.setValue(12.34)
+    _dspin_sa.lineEdit().setSelection(0, 0)
+    _filtered_sad = bool(_f_sa.eventFilter(_dspin_sa.lineEdit(), _press_sa))
+    for _ in range(3):
+        _QApplication.processEvents()
+        time.sleep(0.01)
+    check("spin 全选 B：QDoubleSpinBox 经 lineEdit 归位后同款全选",
+          not _filtered_sad
+          and _dspin_sa.lineEdit().selectedText() == _dspin_sa.text(),
+          "sel=%r text=%r" % (_dspin_sa.lineEdit().selectedText(),
+                              _dspin_sa.text()))
+    # install/uninstall 往返不抛（含对同一 app 重复卸载——幂等）。
+    _ssaf_err = None
+    try:
+        _ssaf_install(_QApplication.instance())
+        _ssaf_uninstall(_QApplication.instance())
+        _ssaf_uninstall(_QApplication.instance())
+        _ssaf_ok = True
+    except Exception as _exc_sa:                        # noqa: BLE001
+        _ssaf_ok = False
+        _ssaf_err = _exc_sa
+    check("spin 全选 C：install/uninstall 往返（含重复卸载）不抛",
+          _ssaf_ok, "%r" % (_ssaf_err,))
     # [确定 ⇒ 写回行 data + 标脏] 不跑模态 exec_，直接走落地步。
     _dlg2.press["enable"].setChecked(True)
     _dlg2.press["threshold"].setValue(0.75)
+    _dlg2.press["hold"].setValue(8)                     # 8 秒 → 协议 8000ms
     _dlg2.press["compare"].setCurrentIndex(
         _dlg2.press["compare"].findData(proto.AUTO_PRESS_COMPARE_LT))
     _dlg2.timer_enable.setChecked(True)
@@ -15905,9 +16586,10 @@ def m_remcfg_part_a_controls(app):
     _row0 = page_g._cycle_rows[0]
     page_g._apply_cycle_dialog(_row0, _dlg2)
     _gd = _row0["data"]
-    check("A8g5 确定后值写回该实例（阈值/方向/定时/急停复位/策略/设备）",
+    check("A8g5 确定后值写回该实例（阈值/持续/方向/定时/急停复位/策略/设备）",
           _gd[proto.CFG_AUTO_STAGE_PRESS_ENABLED] is True
           and abs(_gd[proto.CFG_AUTO_STAGE_PRESS_THRESHOLD] - 0.75) < 1e-9
+          and _gd[proto.CFG_AUTO_INST_PRESS_HOLD_MS] == 8000
           and _gd[proto.CFG_AUTO_STAGE_PRESS_COMPARE]
           == proto.AUTO_PRESS_COMPARE_LT
           and _gd[proto.CFG_AUTO_STAGE_TIMER_ENABLED] is True
@@ -15934,6 +16616,96 @@ def m_remcfg_part_a_controls(app):
               proto.CFG_AUTO_INST_PRESS2_ENABLED,
               proto.CFG_AUTO_STAGE_TIMER_ENABLED,
               proto.AUTO_MODE_RESET_VALVES_ON_ESTOP)})
+    # ---- A8g7 五触发「持续（秒）」微调框（2026-12-01）：界面秒、协议
+    # 毫秒（提交 ×1000），缺省 0 = 立即，范围 0~600 秒；与阈值/方向同款
+    # 「跟启用勾选联动」。
+    _dlg_h = _CID({}, stir_max=1200)
+    _h_groups = (_dlg_h.press, _dlg_h.press1, _dlg_h.press2,
+                 _dlg_h.turb1, _dlg_h.turb2)
+    check("A8g7 五组「持续」框在位：QSpinBox 0~600 秒、步进 5、缺省 0、"
+          "触发未启用时灰",
+          all(isinstance(g["hold"], QSpinBox)
+              and not isinstance(g["hold"], QDoubleSpinBox)
+              and g["hold"].minimum() == 0
+              and g["hold"].maximum() == proto.AUTO_CYCLE_HOLD_S_MAX
+              and g["hold"].singleStep() == 5
+              and g["hold"].suffix() == " 秒"
+              and g["hold"].value() == 0
+              and g["hold"].isEnabled() is False
+              for g in _h_groups),
+          "holds=%s" % [(g["hold"].minimum(), g["hold"].maximum(),
+                         g["hold"].value(), g["hold"].isEnabled())
+                        for g in _h_groups])
+    _dlg_h.press["enable"].setChecked(True)
+    _h_on = _dlg_h.press["hold"].isEnabled()
+    _dlg_h.press["enable"].setChecked(False)
+    check("A8g7b 持续框跟启用勾选联动（勾上亮/勾掉灰，与阈值/方向同款）",
+          _h_on and _dlg_h.press["hold"].isEnabled() is False,
+          "on=%s off=%s" % (_h_on, _dlg_h.press["hold"].isEnabled()))
+    _gd0h = proto.auto_cycle_instance_default("produce")
+    check("A8g7c 实例缺省构造器含五个 holdMs 键、缺省 0（立即）",
+          [_gd0h[proto.CFG_AUTO_INST_PRESS_HOLD_MS],
+           _gd0h[proto.CFG_AUTO_INST_PRESS1_HOLD_MS],
+           _gd0h[proto.CFG_AUTO_INST_PRESS2_HOLD_MS],
+           _gd0h[proto.CFG_AUTO_INST_TURB1_HOLD_MS],
+           _gd0h[proto.CFG_AUTO_INST_TURB2_HOLD_MS]] == [0] * 5
+          and proto.AUTO_CYCLE_HOLD_MS_MAX == 600000
+          and proto.AUTO_CYCLE_HOLD_S_MAX == 600,
+          "%s" % [_gd0h[k] for k in (
+              proto.CFG_AUTO_INST_PRESS_HOLD_MS,
+              proto.CFG_AUTO_INST_PRESS1_HOLD_MS,
+              proto.CFG_AUTO_INST_PRESS2_HOLD_MS,
+              proto.CFG_AUTO_INST_TURB1_HOLD_MS,
+              proto.CFG_AUTO_INST_TURB2_HOLD_MS)])
+    # 载荷键数：values() 管控 27 键（mode/title/devices + 五触发×3 +
+    # 定时×2 + 转速/方向/加速度/复位两键/策略两下拉）+ 新增 5 持续键
+    # = 32（2026-11-30 前是 27；规格「26+5=31」笔误少计一键，按实况锁 32）
+    # + 统计归属 statMode（2026-12-01）= 33。
+    _dlg_v = _CID({}, stir_max=1200)
+    _dlg_v.press1["hold"].setValue(30)
+    _dlg_v.turb2["hold"].setValue(proto.AUTO_CYCLE_HOLD_S_MAX)
+    _vh = _dlg_v.values()
+    check("A8g7d 弹卡载荷 33 键（27+5+statMode）且五个 holdMs=秒×1000（600 秒→"
+          "600000ms 封顶）",
+          len(_vh) == 33
+          and _vh[proto.CFG_AUTO_INST_PRESS_HOLD_MS] == 0
+          and _vh[proto.CFG_AUTO_INST_PRESS1_HOLD_MS] == 30000
+          and _vh[proto.CFG_AUTO_INST_PRESS2_HOLD_MS] == 0
+          and _vh[proto.CFG_AUTO_INST_TURB1_HOLD_MS] == 0
+          and _vh[proto.CFG_AUTO_INST_TURB2_HOLD_MS]
+          == proto.AUTO_CYCLE_HOLD_MS_MAX,
+          "n=%d holds=%s" % (len(_vh), [_vh[k] for k in (
+              proto.CFG_AUTO_INST_PRESS_HOLD_MS,
+              proto.CFG_AUTO_INST_PRESS1_HOLD_MS,
+              proto.CFG_AUTO_INST_PRESS2_HOLD_MS,
+              proto.CFG_AUTO_INST_TURB1_HOLD_MS,
+              proto.CFG_AUTO_INST_TURB2_HOLD_MS)]))
+    # 触发摘要：hold>0 的触发文案追加「持续N秒」；hold=0（缺省）不加。
+    from hsfsrv_client.pages_other import _inst_trigger_summary as _its
+    _sm_on = proto.auto_cycle_instance_default("produce")
+    _sm_on[proto.CFG_AUTO_STAGE_PRESS_ENABLED] = True
+    _sm_on[proto.CFG_AUTO_INST_PRESS_HOLD_MS] = 8000
+    _sm_on[proto.CFG_AUTO_INST_TURB1_ENABLED] = True
+    _sm_on[proto.CFG_AUTO_INST_TURB1_HOLD_MS] = 15000
+    check("A8g7e 触发摘要：hold>0 追加「持续N秒」、hold=0 不追加"
+          "（末尾带统计归属 2026-12-01）",
+          _its(_sm_on) == "压差>0.500 MPa 持续8秒、进水浊度>5.00 NTU "
+                          "持续15秒、统计：产水量"
+          and _its(proto.auto_cycle_instance_default("produce"))
+          == "未设切换条件、统计：产水量",
+          "%r" % _its(_sm_on))
+    # 回显按毫秒→秒换算：dict 里 8000ms 重开弹卡要显示 8 秒（直接按
+    # 0~600 夹会把 8000 夹成 600 秒——单位错回显）。
+    _dlg_rt = _CID({proto.AUTO_INST_MODE: "produce",
+                    proto.CFG_AUTO_INST_PRESS_HOLD_MS: 8000,
+                    proto.CFG_AUTO_INST_TURB2_HOLD_MS: 600000},
+                   stir_max=1200)
+    check("A8g7f 毫秒回显换算：8000ms→8 秒、600000ms→600 秒",
+          _dlg_rt.press["hold"].value() == 8
+          and _dlg_rt.turb2["hold"].value()
+          == proto.AUTO_CYCLE_HOLD_S_MAX,
+          "press=%s turb2=%s" % (_dlg_rt.press["hold"].value(),
+                                 _dlg_rt.turb2["hold"].value()))
     # ---- A8h 老服务端（GET 从未回显 instances）⇒ 只读 + 绝不发 ----
     page_h = RemoteSettingsPage(_cycle_ctx)
     page_h._populate_auto({"modes": {"produce": {}, "backwash": {},
@@ -16538,10 +17310,11 @@ def m_remcfg_part_a_controls(app):
     finally:
         page._config_gate = _orig_gate
         page.ctx.bridge.config_set = _orig_set
-    check("A10c 运行保护载荷：十七键齐 + 上限换算成 MPa + 新三组在",
+    check("A10c 运行保护载荷：十八键齐 + 上限换算成 MPa + 新三组在",
           set(_sent.keys()) == set([
               proto.CFGK_PROTECT_INLET_NOFLOW_TIMEOUT_MS,
               proto.CFGK_PROTECT_INLET_NOFLOW_STOP,
+              proto.CFGK_PROTECT_FLOWMETER_ALARM_DEBOUNCE_MS,
               proto.CFGK_PROTECT_PRESS_HIGH_ENABLED,
               proto.CFGK_PROTECT_PRESS_HIGH_LIMIT_MPA,
               proto.CFGK_PROTECT_PRESS_HIGH_STOP,
@@ -16566,7 +17339,9 @@ def m_remcfg_part_a_controls(app):
               proto.CFGK_PROTECT_PRESS1_HIGH_LIMIT_MPA, 0.0)) - 1.2) < 1e-6
           and abs(float(_sent.get(
               proto.CFGK_PROTECT_PRESS2_HIGH_LIMIT_MPA, 0.0)) - 0.9) < 1e-6
-          and _sent.get(proto.CFGK_PROTECT_BOX_OVER_TEMP_ENABLED) is True,
+          and _sent.get(proto.CFGK_PROTECT_BOX_OVER_TEMP_ENABLED) is True
+          and int(_sent.get(
+              proto.CFGK_PROTECT_FLOWMETER_ALARM_DEBOUNCE_MS, 0)) == 5000,
           "%s" % sorted(_sent.keys()))
 
     # ---- A10d 上限 0 回显不得变成缺省 0.8（2026-11-15 审计）----
@@ -16762,6 +17537,72 @@ def m_remcfg_part_a_controls(app):
           and abs(float(_sent_c.get(
               proto.CFGK_FILTER_AREA_M2, -1)) - 0.5) < 1e-6,
           "%s" % sorted(_sent_c.keys()))
+
+    # ---- A11s 压差来源下拉（2026-11-30 用户定案）----
+    # [口径] 首页压差栏取数：analog=压差计直取（缺省）/
+    # difference=进水压力−出水压力（服务端求差；读不到 ⇒ 显示 "--"
+    # 不按 0 处理）。两项 userData 与 proto.PRESS_SOURCE_IDS 逐值一致；
+    # 应答带键才回显；野值找不到条目保持缺省（不抛）。
+    check("A11s1 压差来源下拉存在且缺省 analog（两项 userData 正确）",
+          hasattr(page, "_press_source")
+          and page._press_source.count() == 2
+          and page._press_source.itemData(0) == proto.PRESS_SOURCE_ANALOG
+          and page._press_source.itemData(1) == proto.PRESS_SOURCE_DIFFERENCE
+          and page._press_source.currentData() == proto.PRESS_SOURCE_DEF
+          and list(proto.PRESS_SOURCE_IDS) == [proto.PRESS_SOURCE_ANALOG,
+                                               proto.PRESS_SOURCE_DIFFERENCE],
+          "count=%s d0=%r d1=%r cur=%r ids=%r"
+          % (page._press_source.count(),
+             page._press_source.itemData(0),
+             page._press_source.itemData(1),
+             page._press_source.currentData(),
+             list(proto.PRESS_SOURCE_IDS)))
+    # 回显：带 pressSource 的快照铺进来（等价新服务端 GET）。
+    page._populate({"collect": {proto.CFGK_PRESS_SOURCE:
+                                proto.PRESS_SOURCE_DIFFERENCE}})
+    check("A11s2 铺 pressSource=difference ⇒ 回显 difference",
+          page._press_source.currentData() == proto.PRESS_SOURCE_DIFFERENCE,
+          "%r" % page._press_source.currentData())
+    # 野值不在合法集里 ⇒ 找不到条目，保持当前值不动（不抛、不伪造）。
+    # 先铺回缺省再喂野值：断言"没被野值改动"而不是"回到缺省"。
+    page._populate({"collect": {proto.CFGK_PRESS_SOURCE:
+                                proto.PRESS_SOURCE_DEF}})
+    check("A11s2b1 铺 pressSource=analog ⇒ 回显 analog",
+          page._press_source.currentData() == proto.PRESS_SOURCE_DEF,
+          "%r" % page._press_source.currentData())
+    page._populate({"collect": {proto.CFGK_PRESS_SOURCE: "bogus"}})
+    check("A11s2b 野值 pressSource ⇒ 保持当前值（找不到不抛、不回缺省）",
+          page._press_source.currentData() == proto.PRESS_SOURCE_DEF,
+          "%r" % page._press_source.currentData())
+    # 回显 difference 后点应用 ⇒ 载荷带 pressSource == "difference"。
+    page._populate({"collect": {proto.CFGK_PRESS_SOURCE:
+                                proto.PRESS_SOURCE_DIFFERENCE}})
+    _sent_ps = {}
+    _orig_set3s = page.ctx.bridge.config_set
+
+    def _spy_set3s(section, values, on_done=None):
+        if section == "collect":
+            _sent_ps.update(values or {})
+            if on_done:
+                on_done({"ok": True, "err": "已应用"})
+            return
+        return _orig_set3s(section, values, on_done=on_done)
+
+    page.ctx.bridge.config_set = _spy_set3s
+    _orig_gate3s = page._config_gate
+    page._config_gate = lambda: True
+    try:
+        page._apply_collect()
+    finally:
+        page._config_gate = _orig_gate3s
+        page.ctx.bridge.config_set = _orig_set3s
+    check("A11s3 点应用 ⇒ 采集载荷含 pressSource=difference",
+          _sent_ps.get(proto.CFGK_PRESS_SOURCE)
+          == proto.PRESS_SOURCE_DIFFERENCE,
+          "%r" % _sent_ps.get(proto.CFGK_PRESS_SOURCE))
+    # 铺回缺省（后续段落按缺省口径走）。
+    page._populate({"collect": {proto.CFGK_PRESS_SOURCE:
+                                proto.PRESS_SOURCE_DEF}})
 
     # ---- A11e~A11j 压力传感器 1 / 2（2026-11-23 用户定案「新增两台压力
     #      传感器，远端设置里能分别配置通道号、上下限、是否 4mA 以下
@@ -17240,6 +18081,429 @@ def m_remcfg_part_a_controls(app):
           and page._cam_addr_mac == "aa:bb:cc:dd:ee:ff",
           "addr=%r macache=%r" % (page._cam_addr.text(),
                                   page._cam_addr_mac))
+
+
+def m_remcfg_part_a_toc(app):
+    """页内卡片目录二级折叠（T0~T5；2026-11-30，离屏控件单测）。
+
+    [锁什么] 四个设置页共用 settings_toc.SettingsToc（旧远端页
+    _install_toc 的提取复用）：一级=功能分组按钮（默认**全收起**），二级=
+    卡片按钮（点则滚动定位）。断言的是「组件挂上了页 / 组与卡的归组表 /
+    收起-展开-定位-窄页隐藏」四件事；远端页为主，本地/网络/Web 三页只
+    锁「挂上了 + 组数 + 默认全收起」（T4）。
+
+    [为什么 show] isVisible() 反映的是「可见性状态」；不 show 的页面所有
+    控件 isVisible() 恒 False ⇒ 「默认收起」会假绿。本段把页 show 出来
+    （offscreen）再断言，T1/T4/T5 的显隐判定才有意义。
+    """
+    print("== A-TOC. 页内卡片目录二级折叠 ==")
+    m_remcfg_ensure_client_path()
+    from PyQt5.QtCore import QPoint
+    from PyQt5.QtWidgets import QApplication
+    from hsfsrv_client.bridge import LinkBridge
+    from hsfsrv_client import settings_toc as stoc
+    from hsfsrv_client.page_base import PageContext
+    from hsfsrv_client.pages_other import (LocalSettingsPage, NetworkPage,
+                                           RemoteSettingsPage)
+    from hsfsrv_client.pages_web import WebSettingsPage
+
+    app = QApplication.instance() or app
+    ctx = PageContext(LinkBridge(), lambda i: None, lambda s: None)
+    page = RemoteSettingsPage(ctx)
+    page.resize(1200, 800)
+    page.show()
+    app.processEvents()
+
+    # ---- T0 组件在位 / 组数 / 条目数 / 默认全收起 ----
+    toc = getattr(page, "_settings_toc", None)
+    check("T0a 远端页挂了 _settings_toc 组件",
+          toc is not None and isinstance(toc, stoc.SettingsToc),
+          "%r" % type(toc).__name__)
+    if toc is None:
+        return
+    gbtns = toc._group_buttons
+    items = toc.item_buttons()
+    check("T0b 一级分组按钮数 = 5", len(gbtns) == 5,
+          "groups=%d %s" % (len(gbtns), [n for n, _b in gbtns]))
+    check("T0c 二级卡片按钮数 = 10", len(items) == 10, "%d" % len(items))
+    check("T0d 初始所有二级不可见（默认全收起）",
+          all(not b.isVisible() for b in items),
+          "visible=%s" % [b.text() for b in items if b.isVisible()])
+    check("T0e 目录面板可见（页宽 1200 ≥ 900）", toc.panel_visible(),
+          "w=%d" % page.width())
+
+    # ---- T1 点「运行控制」展开/收起（只动自己组）----
+    run_btn = toc.group_button("运行控制")
+    check("T1a 「运行控制」一级按钮在位", run_btn is not None, "")
+    run_btn.click()
+    app.processEvents()
+    run_items = toc.items_of_group("运行控制")
+    others = [b for b in items if b not in run_items]
+    check("T1b 点「运行控制」⇒ 其下 3 个二级可见",
+          len(run_items) == 3 and all(b.isVisible() for b in run_items),
+          "n=%d visible=%s" % (len(run_items),
+                               [b.text() for b in run_items
+                                if not b.isVisible()]))
+    check("T1c 其它组二级仍不可见（只展开自己这组）",
+          all(not b.isVisible() for b in others),
+          "visible=%s" % [b.text() for b in others if b.isVisible()])
+    check("T1d 展开后文字「▾ 运行控制」且 checked",
+          run_btn.text() == "▾ 运行控制" and run_btn.isChecked(),
+          "text=%r checked=%s" % (run_btn.text(), run_btn.isChecked()))
+    check("T1e 展开状态已记入 _expanded（内存字典）",
+          toc._expanded.get("运行控制") is True,
+          "%r" % toc._expanded)
+    run_btn.click()
+    app.processEvents()
+    check("T1f 再点一次 ⇒ 全收起（文字回「▸」）",
+          all(not b.isVisible() for b in items)
+          and run_btn.text() == "▸ 运行控制" and not run_btn.isChecked(),
+          "text=%r" % run_btn.text())
+
+    # ---- T2 点「采集配置」二级 ⇒ jump + checked + 滚动到位 ----
+    seen = []
+    orig_jump = toc.jump
+
+    def _spy_jump(card, _orig=orig_jump):
+        seen.append(card)
+        _orig(card)
+
+    toc.jump = _spy_jump                      # 实例属性遮蔽 ⇒ 记调用
+    conn_btn = toc.group_button("连接采集")
+    conn_btn.click()                          # 先展开所属组（否则点不到）
+    app.processEvents()
+    item = toc.item_for_short("采集配置")
+    check("T2a 「采集配置」二级按钮在位且已可见",
+          item is not None and item.isVisible(), "")
+    bar = page.scroll.verticalScrollBar()
+    before = bar.value()
+    item.click()
+    app.processEvents()
+    target = None
+    for c, b in toc._buttons:
+        if b is item:
+            target = c
+            break
+    y = target.mapTo(page.content, QPoint(0, 0)).y() - 6 if target else 0
+    expect = max(0, min(y, bar.maximum()))
+    check("T2b 点「采集配置」⇒ jump 被调且目标卡正确",
+          len(seen) == 1 and target is not None
+          and stoc.card_short(target.title_label.text()) == "采集配置",
+          "seen=%d" % len(seen))
+    check("T2c 该二级条目 checked", item.isChecked(),
+          "checked=%s" % item.isChecked())
+    check("T2d 滚动定位到位（卡 y-6，夹到滚动上限）",
+          bar.value() == expect,
+          "before=%d after=%d expect=%d" % (before, bar.value(), expect))
+    del toc.jump                              # 撤桩（恢复类方法）
+
+    # ---- T3 组表完整（5 组逐字匹配；10 卡无遗漏、不重复）----
+    check("T3a REMOTE_GROUPS 组名逐字匹配（组顺序即显示顺序）",
+          [n for n, _m in stoc.REMOTE_GROUPS]
+          == ["运行控制", "连接采集", "数据保护", "设备参数", "账户"],
+          "%s" % [n for n, _m in stoc.REMOTE_GROUPS])
+    shorts = [s for s, _c in stoc.SettingsToc.scan_cards(page.root)]
+    grouped = set()
+    for _n, members in stoc.REMOTE_GROUPS:
+        grouped.update(members)
+    check("T3b 10 张卡短名都在某个组里（无遗漏；无「其它」兜底组）",
+          len(shorts) == 10 and all(s in grouped for s in shorts)
+          and "其它" not in [n for n, _b in gbtns],
+          "shorts=%s" % shorts)
+    # [组内顺序 = 页面视觉序] 卡在页面上是「运行保护」在「数据存储」之前
+    # （构造序 9979 vs 10439）⇒ scrollspy 目录必须跟页面走（从上往下高亮
+    # 不回头），组表只管**归组**不管组内排序。这里按同样规则从原始输入
+    # （scan_cards + 组表）独立推导期望序，锁住这条不变量。
+    expect_order = []
+    for _n, members in stoc.REMOTE_GROUPS:
+        for s, _c in stoc.SettingsToc.scan_cards(page.root):
+            if s in members and s not in expect_order:
+                expect_order.append(s)
+    # [T6 起二级卡按钮带「▸/▾ 」前缀] 有卡内小节的卡按钮用
+    # _TocCardButton（左缘箭头折叠三级小节，前缀随展开态换「▸ /▾ 」）——
+    # 比较顺序时剥掉前缀：锁的还是「组表分组序」这条不变量，不因新的前缀
+    # 表现而放宽（前缀本身由 T6b 断言）。
+    def _toc_strip(txt):
+        return txt[2:] if txt[:2] in ("▸ ", "▾ ") else txt
+
+    check("T3c 目录条目顺序 = 组表分组序（组内按页面视觉序）",
+          [_toc_strip(b.text()) for b in items] == expect_order,
+          "got=%s expect=%s" % ([_toc_strip(b.text()) for b in items],
+                                expect_order))
+
+    # ---- T4 本地/网络/Web 三页同样挂组件（组数 3/1/1，默认全收起）----
+    for cls, ngroups, groups in ((LocalSettingsPage, 3, stoc.LOCAL_GROUPS),
+                                 (NetworkPage, 1, stoc.NETWORK_GROUPS),
+                                 (WebSettingsPage, 1, stoc.WEB_GROUPS)):
+        p2 = cls(ctx)
+        p2.resize(1200, 800)
+        p2.show()
+        app.processEvents()
+        toc2 = getattr(p2, "_settings_toc", None)
+        ok_t = toc2 is not None and isinstance(toc2, stoc.SettingsToc)
+        n_members = sum(len(m) for _n, m in groups)
+        n_got = len(toc2._group_buttons) if ok_t else -1
+        n_items = len(toc2.item_buttons()) if ok_t else -1
+        check("T4-%s 页挂 _settings_toc：一级组数=%d、二级=%d 个" %
+              (cls.__name__, ngroups, n_members),
+              ok_t and n_got == ngroups and n_items == n_members,
+              "groups=%s" % ([n for n, _b in toc2._group_buttons]
+                             if ok_t else "组件缺失"))
+        check("T4-%s 页默认全收起" % cls.__name__,
+              ok_t and all(not b.isVisible() for b in toc2.item_buttons()),
+              "visible=%s" % ([b.text() for b in toc2.item_buttons()
+                               if b.isVisible()] if ok_t else "-"))
+        p2.deleteLater()
+
+    # ---- T5 窄页隐藏 / 宽页恢复（sync_visibility）----
+    page.resize(800, 800)
+    app.processEvents()
+    check("T5a 页宽 800（<900）⇒ 目录面板不可见",
+          not toc.panel_visible(), "w=%d" % page.width())
+    page.resize(1200, 800)
+    app.processEvents()
+    check("T5b 页宽 1200（≥900）⇒ 目录面板恢复可见",
+          toc.panel_visible(), "w=%d" % page.width())
+
+    # ---- T5c 底部 stretch（2026-12-01 用户截图实锅）----
+    # [锁什么] 目录面板被 QScrollArea(widgetResizable) 拉到视口高度后，
+    # 条目必须**紧凑贴顶**（有底部 stretch 吸收多余空间）——漏了 stretch
+    # 时 QBoxLayout 把多余空间均摊进条目间隙，「导航」标题下方空一大块、
+    # 分组按钮被均匀撑开（首组按钮 y 被推到上百像素）。
+    gb = toc.group_button("运行控制")
+    _y = (gb.mapTo(toc.panel, QPoint(0, 0)).y() if gb is not None else -1)
+    check("T5c 面板拉高时条目紧凑贴顶（底部 stretch 在位）",
+          gb is not None and 0 < _y < 80,
+          "first-group y=%d（漏 stretch 会被推到 150+）" % _y)
+
+    # ---- T6 三级小节 + 触摸滑动（2026-12-01，离屏控件单测）----
+    # [锁什么] ①卡内 HsfSectionTitle 扫成目录第三级（默认全收起，箭头开合，
+    # 点三级直达小节并单选）；②有三级小节的卡按钮换 _TocCardButton——左缘
+    # 24px 箭头命中区只折叠/展开小节（不发 clicked、不跳卡），其余区域照常
+    # clicked=跳卡；③目录面板挂 FlickScroller（触摸拖动+惯性）+ 拖后
+    # 250ms 误点闸（guard 内点击不滚动）。
+    # [离屏写法] QMouseEvent 直接喂按钮（T2b 同款；PyQt5 的 QMouseEvent
+    # 没有 Qt6 的 position()——按钮实现里 localPos() 自适应，本段喂的本地
+    # 坐标两者等价）。三级可见性依赖所在一级组展开 ⇒ T6 先点开「运行控制」。
+    from PyQt5.QtCore import QEvent, QPointF, Qt
+    from PyQt5.QtGui import QMouseEvent
+    from hsfsrv_client.flick import FlickScroller
+
+    sub_btns = toc.sections_of("自动模式配置")
+    sub_tips = [b.toolTip() for b in sub_btns]
+    # [以实际扫描为准] 「自动模式配置」卡内小节 = 五个模式块（AUTO_MODES：
+    # 产水/反洗/顺洗/放水/搅拌）+ 按钮灯闪烁 + 自动循环（组合模式「自动」）
+    # ——ask 点名的产水/反洗/顺洗/自动循环/按钮灯闪烁五条都在其中。
+    # [标题事实源 = tooltip] 三级显示文本同二级口径去括号（避免把侧栏撑
+    # 宽，A11l 实锅），完整标题进 tooltip ⇒ 这里按 tooltip 逐条列断言。
+    check("T6a 「自动模式配置」三级条目齐全且默认隐藏（完整标题=tooltip）",
+          sub_tips == ["产水模式", "反洗模式", "顺洗模式", "放水模式",
+                       "搅拌模式", "按钮灯闪烁",
+                       "自动循环（组合模式「自动」）"]
+          and len(sub_btns) > 0
+          and all(not b.isVisible() for b in sub_btns)
+          # 显示文本 = 短名或它的省略号收窄形（三级不撑宽面板的口径）。
+          and all(b.text() == stoc.card_short(t) or b.text().endswith("…")
+                  for b, t in zip(sub_btns, sub_tips)),
+          "tips=%s visible=%s"
+          % (sub_tips, [b.text() for b in sub_btns if b.isVisible()]))
+
+    toc.group_button("运行控制").click()   # 展开所在组（否则组收着三级显不出）
+    app.processEvents()
+    card_btn = toc.item_for_short("自动模式配置")
+
+    def _toc_press(x):
+        """按目录卡按钮本地坐标 (x, 10) 造一个左键 press 事件（离屏直喂）。"""
+        return QMouseEvent(QEvent.MouseButtonPress, QPointF(x, 10),
+                           Qt.LeftButton, Qt.LeftButton, Qt.NoModifier)
+
+    check("T6a2 有小节的卡按钮是 _TocCardButton 且 has_sections",
+          isinstance(card_btn, stoc._TocCardButton)
+          and card_btn.has_sections is True
+          and card_btn.text() == "▸ 自动模式配置"
+          # 无小节的卡仍是普通按钮（无箭头命中区）。
+          and not isinstance(toc.item_for_short("数据存储"),
+                             stoc._TocCardButton)
+          and toc.sections_of("数据存储") == [],
+          "cls=%s text=%r" % (type(card_btn).__name__, card_btn.text()))
+
+    card_btn.mousePressEvent(_toc_press(10))   # x=10 ≤ 24 ⇒ 箭头命中区
+    app.processEvents()
+    check("T6b 箭头区按下 ⇒ 三级展开 + 文字「▾ 自动模式配置」",
+          card_btn.text() == "▾ 自动模式配置"
+          and len(sub_btns) > 0
+          and all(b.isVisible() for b in sub_btns)
+          and toc._sections_open.get("自动模式配置") is True,
+          "text=%r open=%s visible=%s"
+          % (card_btn.text(), toc._sections_open,
+             [b.text() for b in sub_btns if not b.isVisible()]))
+    card_btn.mousePressEvent(_toc_press(10))   # 再喂一次 ⇒ 收起
+    app.processEvents()
+    check("T6b2 箭头区再按 ⇒ 三级收起 + 文字回「▸ 自动模式配置」",
+          card_btn.text() == "▸ 自动模式配置"
+          and all(not b.isVisible() for b in sub_btns)
+          and toc._sections_open.get("自动模式配置") is False,
+          "text=%r" % card_btn.text())
+
+    # T6b3 [命中区 44 2026-12-01 用户实点「展得开收不回」] 「▸/▾」字符
+    # 本体在 28~40px（padding-left 28 + 前缀宽）——命中区 ≤24px 时点箭头
+    # 字符落进文字区（=跳卡）收不回。x=35（字符本体中央）必须 toggle。
+    card_btn.mousePressEvent(_toc_press(35))
+    app.processEvents()
+    check("T6b3 点「▸」字符本体（x=35）⇒ 三级展开（命中区覆盖字符）",
+          card_btn.text() == "▾ 自动模式配置"
+          and all(b.isVisible() for b in sub_btns),
+          "text=%r vis=%s" % (card_btn.text(),
+                              [b.isVisible() for b in sub_btns]))
+    card_btn.mousePressEvent(_toc_press(35))
+    app.processEvents()
+    check("T6b4 再点字符本体（x=35）⇒ 三级收起（toggle 闭环）",
+          card_btn.text() == "▸ 自动模式配置"
+          and all(not b.isVisible() for b in sub_btns),
+          "text=%r" % card_btn.text())
+    card_btn.mousePressEvent(_toc_press(10))   # 恢复展开态（T6c/T6d 需要可见）
+
+    # T6c 文字区（x=60 > 24 箭头命中区）⇒ 走 super ⇒ clicked=跳卡。
+    bar6 = page.scroll.verticalScrollBar()
+    before6 = bar6.value()
+    target6 = None
+    for w6, b6 in toc._buttons:
+        if b6 is card_btn:
+            target6 = w6
+            break
+    y6 = (target6.mapTo(page.content, QPoint(0, 0)).y() - 6
+          if target6 is not None else 0)
+    expect6 = max(0, min(y6, bar6.maximum()))
+    card_btn.mousePressEvent(_toc_press(60))
+    card_btn.mouseReleaseEvent(QMouseEvent(
+        QEvent.MouseButtonRelease, QPointF(60, 10),
+        Qt.LeftButton, Qt.LeftButton, Qt.NoModifier))
+    app.processEvents()
+    check("T6c 文字区（x=60）press-release ⇒ clicked 跳卡 + 小节自动展开",
+          target6 is not None and bar6.value() == expect6
+          and card_btn.isChecked()
+          # [2026-12-01 用户实点反馈] 点卡名 = 跳卡 + 顺手展开小节
+          # （旧口径只跳卡，用户点「▸」字符/卡名永远展不开三级）。
+          and card_btn.text() == "▾ 自动模式配置"
+          and all(b.isVisible() for b in sub_btns),
+          "before=%d after=%d expect=%d open=%s"
+          % (before6, bar6.value(), expect6,
+             [b.isVisible() for b in sub_btns]))
+
+    # T6d 点三级「产水模式」⇒ 滚动定位 + 三级单选（二级与其余三级全取消）。
+    # [T6c 已顺手展开小节] 不需要再箭头展开——直接点三级。
+    prod = sub_btns[0]
+    prod_label = None
+    for w6, b6 in toc._buttons:
+        if b6 is prod:
+            prod_label = w6
+            break
+    y7 = (prod_label.mapTo(page.content, QPoint(0, 0)).y() - 6
+          if prod_label is not None else 0)
+    expect7 = max(0, min(y7, bar6.maximum()))
+    before7 = bar6.value()
+    prod.click()
+    app.processEvents()
+    check("T6d 点三级「产水模式」⇒ 滚动定位 + 三级单选（其余条目取消）",
+          prod_label is not None and prod.text() == "产水模式"
+          and bar6.value() == expect7 and prod.isChecked()
+          and not card_btn.isChecked()
+          and all(not b.isChecked() for b in sub_btns if b is not prod)
+          and all(not b.isChecked() for b in toc.item_buttons()),
+          "before=%d after=%d expect=%d" % (before7, bar6.value(), expect7))
+
+    # T6e 触摸 guard：拖动后点击被吞，250ms 落闸后恢复。
+    check("T6e-1 目录面板已挂 FlickScroller（强引用 self._flick）",
+          isinstance(getattr(toc, "_flick", None), FlickScroller)
+          and toc._flick._area is toc.toc_scroll,
+          "flick=%r" % type(getattr(toc, "_flick", None)).__name__)
+    before8 = bar6.value()
+    toc._on_drag_begin()                       # 手动拉闸（模拟刚拖完）
+    card_btn.click()                           # clicked → jump → 被 guard 吞
+    app.processEvents()
+    check("T6e-2 拖动 guard 内点击 ⇒ jump 不生效（滚动值不变）",
+          toc._drag_guard is True and bar6.value() == before8,
+          "guard=%s before=%d after=%d"
+          % (toc._drag_guard, before8, bar6.value()))
+    toc._on_drag_end()                         # 松手 ⇒ 250ms 后自动落闸
+    _t8 = time.monotonic() + 0.45
+    while time.monotonic() < _t8:
+        app.processEvents()
+        time.sleep(0.02)
+    backwash = sub_btns[1]                     # 反洗模式（与产水条目不同位）
+    before9 = bar6.value()
+    backwash.click()
+    app.processEvents()
+    check("T6e-3 落闸后（>250ms）点击恢复生效（滚动+单选照常）",
+          toc._drag_guard is False and bar6.value() != before9
+          and backwash.isChecked() and not prod.isChecked(),
+          "guard=%s before=%d after=%d"
+          % (toc._drag_guard, before9, bar6.value()))
+
+    # T6g [2026-12-01 复核 medium 修复锁] 收起一级组 ⇒ 组内**已展开**的
+    # 三级一并收起（孤儿条目：组收了、小节还挂着可点）。展开组不动三级
+    # （各自保持上次开合态）。
+    # [前置态复位 2026-12-01 实锅] T2 段为点「采集配置」展开过「连接采集」
+    # 且未收回 ⇒ ``_expanded`` 残留 True（第一次 toggle 变成"收起"、第二次
+    # 才是"展开"——纯 toggle 语义撞上跨段状态耦合）。本段需要已知初始态
+    # （收起），先复位；段尾还原到进入时的真实状态。
+    _gbtn = toc.group_button("连接采集")
+    _conn_was_open = bool(toc._expanded.get("连接采集"))
+    if _conn_was_open:
+        _gbtn.click()
+        app.processEvents()
+    check("T6g-0 前置复位后「连接采集」为收起态",
+          _gbtn.text() == "▸ 连接采集"
+          and toc._expanded.get("连接采集") is False
+          and all(not b.isVisible()
+                  for b in toc.items_of_group("连接采集")),
+          "grp=%r expanded=%s" % (_gbtn.text(),
+                                  toc._expanded.get("连接采集")))
+    _gbtn.click()                              # 展开
+    app.processEvents()
+    coll_btn = toc.item_for_short("采集配置")
+    coll_btn.mousePressEvent(_toc_press(10))   # 箭头区 ⇒ 展开三级
+    app.processEvents()
+    _subs_open = toc.sections_of("采集配置")
+    _pre_ok = (_subs_open
+               and all(b.isVisible() for b in _subs_open)
+               and coll_btn.text() == "▾ 采集配置")
+    _gbtn.click()                              # 收起整组
+    app.processEvents()
+    check("T6g 收组 ⇒ 组内已展开的三级同步收起（无孤儿条目）",
+          _pre_ok
+          and _gbtn.text() == "▸ 连接采集"
+          and toc._expanded.get("连接采集") is False
+          and all(not b.isVisible() for b in _subs_open)
+          and coll_btn.text() == "▸ 采集配置"
+          and toc._sections_open.get("采集配置") is False,
+          "pre=%s grp=%r card=%r vis=%s"
+          % (_pre_ok, _gbtn.text(), coll_btn.text(),
+             [b.isVisible() for b in _subs_open]))
+    # 还原前置态：原来组开着就再点开（三级保持收起——展开组不动三级）。
+    if _conn_was_open:
+        _gbtn.click()
+        app.processEvents()
+
+    # T6a3 [2026-12-01 复核覆盖缺口] 基线点名「其他有标题的卡也出三级」
+    # ——采集配置/运行保护两卡的目录断言补上（机制 T6a 已锁，这里钉内容）。
+    # [顺序在 T6g 之后] T2 段点「采集配置」在新交互（点卡名=跳卡+展开小节）
+    # 下会把它的三级展开并残留 ⇒ 「默认隐藏」断言必须在 T6g 复位+还原后
+    # （三级随收组同步收起、还原展开组不动三级）才成立。
+    _coll = toc.sections_of("采集配置")
+    _coll_tips = [b.toolTip() for b in _coll]
+    _prot = toc.sections_of("运行保护")
+    _prot_tips = [b.toolTip() for b in _prot]
+    check("T6a3 采集配置/运行保护三级齐全且默认隐藏（全卡自动扫描）",
+          "模拟量通道与量程" in _coll_tips
+          and "显示渐变范围（蓝 → 绿 → 红）" in _coll_tips
+          and "压差过大保护" in _prot_tips
+          and "电机超温保护" in _prot_tips
+          and "电箱超温保护" in _prot_tips
+          and all(not b.isVisible() for b in _coll + _prot),
+          "coll=%s prot=%s" % (_coll_tips, _prot_tips))
+
+    page.deleteLater()
 
 
 def m_remcfg_part_a2_vfd_params(app):
@@ -17906,6 +19170,9 @@ def m_remcfg_run_remote_settings():
     m_remcfg_ensure_client_path()
     app = m_remcfg_app()
     m_remcfg_part_a_controls(app)
+    # A-TOC 页内卡片目录二级折叠（T0~T5；2026-11-30，离屏，含本地/网络/
+    # Web 三页的挂载与组数检查——它们在各自段没有合适的离屏挂点）。
+    m_remcfg_part_a_toc(app)
     # A2 变频器参数卡（0x011B；假桥喂应答，不依赖真服务端——服务端由
     # 并行实现，B 段的 sim 服务端对 0x011B 回"未知命令"也能照常跑）。
     m_remcfg_part_a2_vfd_params(app)
@@ -20009,53 +21276,89 @@ def m_trendch_part_h_pages(app):
     page.resize(1180, 760)
     page.show()
     app.processEvents()
-    check("H13 FlowPage 建了趋势图且四个流量读数四条序列",
+    check("H13 FlowPage 建了趋势图且六个流量读数六条序列（含产水量/清洗量）",
           isinstance(page._trend, pm.TrendChart)
           and [k for k, _n in pm.FlowPage.TREND_SERIES]
-          == ["flow", "speed", "fwd", "rev"],
+          == ["flow", "speed", "fwd", "rev", "prod", "clean"],
           str(pm.FlowPage.TREND_SERIES))
     flegend = page.findChild(QPushButton, "comboTrendLegend")
-    check("H13a 流量页图例多选就位（4 项、默认全选）",
-          flegend is not None and len(flegend._labels) == 4
-          and flegend.checked_indexes() == [0, 1, 2, 3],
+    check("H13a 流量页图例多选就位（6 项、默认全选）",
+          flegend is not None and len(flegend._labels) == 6
+          and flegend.checked_indexes() == [0, 1, 2, 3, 4, 5],
           "%s / %s" % (getattr(flegend, "_labels", "-"),
                        flegend.checked_indexes() if flegend else "-"))
     page._trend.set_sample_ms(200)      # 同上：与缺省 2s/本机存档解耦
 
     flow.apply({"flow": 12.4, "speed": 0.42, "forwardTotal": 123.4,
-                "reverseTotal": 1.25, "valid": True})
+                "reverseTotal": 1.25, "produceTotal": 12.5,
+                "cleanTotal": 3.25, "valid": True})
     flow.updated_ms = now
     page.refresh()
-    check("H14 流量四序列同拍各追一点",
+    check("H14 流量六序列同拍各追一点",
           all(len(page._trend.points(k)) == 1
-              for k in ("flow", "speed", "fwd", "rev")),
+              for k in ("flow", "speed", "fwd", "rev", "prod", "clean")),
           "%s" % {k: len(page._trend.points(k))
-                  for k in ("flow", "speed", "fwd", "rev")})
-    check("H14a 四序列追的是各自读数",
+                  for k in ("flow", "speed", "fwd", "rev", "prod", "clean")})
+    check("H14a 六序列追的是各自读数",
           abs(page._trend.points("flow")[-1][1] - 12.4) < 1e-9
           and abs(page._trend.points("speed")[-1][1] - 0.42) < 1e-9
           and abs(page._trend.points("fwd")[-1][1] - 123.4) < 1e-9
-          and abs(page._trend.points("rev")[-1][1] - 1.25) < 1e-9,
+          and abs(page._trend.points("rev")[-1][1] - 1.25) < 1e-9
+          and abs(page._trend.points("prod")[-1][1] - 12.5) < 1e-9
+          and abs(page._trend.points("clean")[-1][1] - 3.25) < 1e-9,
           "%s" % {k: page._trend.points(k)
-                  for k in ("flow", "speed", "fwd", "rev")})
+                  for k in ("flow", "speed", "fwd", "rev", "prod", "clean")})
+    # [累计小数位 = 客户端本地设置 2026-12-02 用户定案] 正/反累计与产水量/
+    # 清洗量的**显示**位数取本机设置（0~3，缺省 3），每次渲染现读；服务端
+    # 不参与（库里存原始浮点）。测完还原原值。
+    from hsfsrv_client import settings as _S_cum
+    _cum_before = _S_cum.cum_decimals()
+    try:
+        _S_cum.set_cum_decimals(1)
+        page.refresh()
+        check("H14b 流量页累计随本机设置 1 位（123.4 / 1.2 / 12.5 / 3.2）",
+              page._flow_blocks["fwd"]._value.text() == "123.4"
+              and page._flow_blocks["rev"]._value.text() == "1.2"
+              and page._flow_blocks["prod"]._value.text() == "12.5"
+              and page._flow_blocks["clean"]._value.text() == "3.2",
+              "%s / %s / %s / %s"
+              % (page._flow_blocks["fwd"]._value.text(),
+                 page._flow_blocks["rev"]._value.text(),
+                 page._flow_blocks["prod"]._value.text(),
+                 page._flow_blocks["clean"]._value.text()))
+        _S_cum.set_cum_decimals(3)
+        page.refresh()
+        check("H14c 流量页累计随本机设置 3 位（123.400 / 1.250）",
+              page._flow_blocks["fwd"]._value.text() == "123.400"
+              and page._flow_blocks["rev"]._value.text() == "1.250"
+              and page._flow_blocks["prod"]._value.text() == "12.500"
+              and page._flow_blocks["clean"]._value.text() == "3.250",
+              "%s / %s / %s / %s"
+              % (page._flow_blocks["fwd"]._value.text(),
+                 page._flow_blocks["rev"]._value.text(),
+                 page._flow_blocks["prod"]._value.text(),
+                 page._flow_blocks["clean"]._value.text()))
+    finally:
+        _S_cum.set_cum_decimals(_cum_before)
     page.refresh()                             # 同一拍再刷：判重不重复追
     check("H15 流量同拍重复 refresh 不重复追点",
           all(len(page._trend.points(k)) == 1
-              for k in ("flow", "speed", "fwd", "rev")),
+              for k in ("flow", "speed", "fwd", "rev", "prod", "clean")),
           "%s" % {k: len(page._trend.points(k))
-                  for k in ("flow", "speed", "fwd", "rev")})
+                  for k in ("flow", "speed", "fwd", "rev", "prod", "clean")})
     flow.apply({"flow": 12.9, "speed": 0.44, "forwardTotal": 124.0,
-                "reverseTotal": 1.30, "valid": True})
+                "reverseTotal": 1.30, "produceTotal": 12.8,
+                "cleanTotal": 3.3, "valid": True})
     flow.updated_ms = now + 1000
     page.refresh()
-    check("H16 流量第二拍四序列各追点",
+    check("H16 流量第二拍六序列各追点",
           all(len(page._trend.points(k)) == 2
-              for k in ("flow", "speed", "fwd", "rev")),
+              for k in ("flow", "speed", "fwd", "rev", "prod", "clean")),
           "%s" % {k: len(page._trend.points(k))
-                  for k in ("flow", "speed", "fwd", "rev")})
+                  for k in ("flow", "speed", "fwd", "rev", "prod", "clean")})
     # [至少留一条] 图例下拉 min_checked=1：取消到只剩一条后，最后一条
     # 再点也取消不掉（不会出现"一条线都没有"的空图）。
-    for i in (0, 1, 2):
+    for i in (0, 1, 2, 4, 5):
         flegend._toggle_item(i)
     flegend._toggle_item(3)
     check("H16a 图例至少保留一条（最后一条取消被拒）",
@@ -20064,19 +21367,21 @@ def m_trendch_part_h_pages(app):
           "%s / %s" % (flegend.checked_indexes(),
                        page._trend.visible_keys()))
     flegend.check_all()
-    check("H16b 图例全选恢复 → 四序列可见",
-          page._trend.visible_keys() == ("flow", "speed", "fwd", "rev"),
+    check("H16b 图例全选恢复 → 六序列可见",
+          page._trend.visible_keys() == ("flow", "speed", "fwd", "rev",
+                                         "prod", "clean"),
           str(page._trend.visible_keys()))
     # [后台采集] 不在流量页时 MainWindow 走 refresh_trend()。
     flow.apply({"flow": 13.1, "speed": 0.45, "forwardTotal": 124.6,
-                "reverseTotal": 1.33, "valid": True})
+                "reverseTotal": 1.33, "produceTotal": 13.0,
+                "cleanTotal": 3.4, "valid": True})
     flow.updated_ms = now + 2000
     page.refresh_trend()
     check("H16c 流量页后台 refresh_trend() 也继续追点",
           all(len(page._trend.points(k)) == 3
-              for k in ("flow", "speed", "fwd", "rev")),
+              for k in ("flow", "speed", "fwd", "rev", "prod", "clean")),
           "%s" % {k: len(page._trend.points(k))
-                  for k in ("flow", "speed", "fwd", "rev")})
+                  for k in ("flow", "speed", "fwd", "rev", "prod", "clean")})
     page.close()
 
     # ---- I. 轴标签与采样节流（2026-11-10 用户口径）----
@@ -21030,6 +22335,32 @@ def run_vfdsld():
              start_msgs[-1] if start_msgs else None))
     check("F18 启动后预置标记清除（提示回到停机通用文案）",
           page._preset_dirty is False)
+
+    # ---- (5) 编辑态守卫 [2026-12-01 用户实机「一改值就帮我覆盖了」] ----
+    # 数字框持有焦点（操作员正在敲值）时，遥测回报（_adopt_set_freq，
+    # refresh 约 200ms 一拍）不得覆盖框里的值——没守卫时刚敲的字符立刻
+    # 被冲掉，改值一直失败。焦点离开后恢复回显。滑块被按住（isSliderDown）
+    # 同口径（拖动中不被回报值打断）。
+    page.freq_spin.setValue(720)
+    page.freq_spin.setFocus()
+    app.processEvents()
+    page._adopt_set_freq(30.0)             # 30Hz 回报（无守卫会覆盖成 rpm）
+    app.processEvents()
+    check("F19 编辑态（框持有焦点）⇒ 遥测回报不覆盖输入值",
+          page.freq_spin.hasFocus() and page.freq_spin.value() == 720,
+          "focus=%s value=%d" % (page.freq_spin.hasFocus(),
+                                 page.freq_spin.value()))
+    page.freq_spin.lineEdit().clearFocus()  # 焦点离开（点到别处提交）
+    app.processEvents()
+    page._adopt_set_freq(30.0)
+    app.processEvents()
+    _exp_echo = (int(round(30.0 / page._rated_hz * page._rated_rpm))
+                 if (page._rated_hz > 0 and page._rated_rpm > 0) else 30)
+    check("F20 焦点离开 ⇒ 恢复遥测回显（回报值按换算写入框）",
+          not page.freq_spin.hasFocus()
+          and page.freq_spin.value() == _exp_echo,
+          "focus=%s value=%d exp=%d" % (page.freq_spin.hasFocus(),
+                                        page.freq_spin.value(), _exp_echo))
 
     # ---- (4b) 给定 = 0 的特例：服务端把 0 当「未指定」----
     # [两端同口径] 服务端写频率的判断是 `if given_hz > 0` ⇒ 捎带 0 =
@@ -23191,11 +24522,11 @@ def run_expfull():
 
 
 def m_expwr_rows():
-    """造 4 行 19 列文本（含逗号/双引号/换行/中文等"引号判定"边界格）。"""
+    """造 4 行 21 列文本（含逗号/双引号/换行/中文等"引号判定"边界格）。"""
     def row(stamp, last):
         return (["%s" % stamp, "手动", "停机", "25.00", "3.20", "750",
-                 "45.5", "12.50", "3.20", "26.5", "36.50 m³/h", "123.40 m³",
-                 "0.499", "0.512", "0.746",
+                 "45.5", "12.50", "3.20", "26.5", "36.50 m³/h", "123.400 m³",
+                 "12.500", "3.250", "0.499", "0.512", "0.746",
                  "26.5", "55.0", "0x0000FFFF", last], False)
     return [
         row("2026-11-10 01:00:00", "普通格"),
@@ -23329,10 +24660,12 @@ def run_expwr():
 
 
 def m_expflt_seed(page):
-    """造 5 行散布两天+的种子（19 列，含电机温度/水温/压力1/2；列序同 HistoryPage.COLUMNS）。"""
+    """造 5 行散布两天+的种子（21 列，含电机温度/水温/压力1/2/产水量/清洗量；
+    列序同 HistoryPage.COLUMNS）。"""
     def row(stamp, turb="12.50", mode="手动"):
         return ([stamp, mode, "停机", "25.00", "3.20", "750", "45.5",
-                 turb, "3.20", "26.5", "36.50 m³/h", "123.40 m³", "0.499",
+                 turb, "3.20", "26.5", "36.50 m³/h", "123.40 m³",
+                 "12.50", "3.25", "0.499",
                  "0.512", "0.746",
                  "26.5", "55.0", "0x0000FFFF", "0x000000FF"], False)
     page._rows = [
