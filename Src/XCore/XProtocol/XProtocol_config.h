@@ -67,6 +67,13 @@ extern "C" {
 #define XCAN_ON 1
 #endif
 
+/** @brief CANopen 协议栈（XCanOpen：Pdu/Dictionary/SdoClient+Reply/Master）。
+ *  开关本体在 XCanOpen_config.h：XCANOPEN_ON 派生自
+ *  XPROTOCOL_ON && XCAN_ON && XCAN_DEVICE_ON && XCAN_FRAME_ON，本表不定义
+ *  （防短路派生：本表先于下方 include 列表展开，若在此定义恒 1，则
+ *  -DXCAN_ON=0 时 XCanOpen_config.h 的派生表达式被短路成恒真，声明在
+ *  实现无 = 链接失败）。子开关（SDO/PDO/HEARTBEAT/NMT/EMCY/SYNC）同在该头。 */
+
 /** @brief Modbus 协议（XModbus：RTU/TCP 客户端与服务器、PDU/ADU） */
 #ifndef XMODBUS_ON
 #define XMODBUS_ON 1
@@ -129,6 +136,7 @@ extern "C" {
 
 /* 引入各协议子配置文件 */
 #include "XCan_config.h"
+#include "XCanOpen_config.h"
 #include "XModbus_config.h"
 #include "XMqtt_config.h"
 #include "XFtp_config.h"

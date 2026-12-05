@@ -1,4 +1,6 @@
 ﻿#include "XCan_config.h"
+#include "XDeviceCan.h"
+#include "XAbstractEventDispatcher.h"
 #if XPROTOCOL_ON
 #if XCAN_ON
 #if XCAN_DEVICE_ON
@@ -9,6 +11,7 @@
 #include "XVariant.h"
 #include "XMutex.h"
 #include "XThread.h"
+#include "XCoreApplication.h"
 #include <string.h>
 
 // =============== 虚函数前置声明 ===============
@@ -60,6 +63,180 @@ static void configEntryCopy(void* dest, const void* src)
         d->m_value = NULL;
 }
 
+// =============== XDeviceCan 门面后端（默认虚槽实现的硬件路径） ===============
+/* 帧转换：XCanBusFrame（Qt 风格）-> XCanFrame（设备层）。错误帧不可发送。 */
+static bool nativeToPlatform(const XCanBusFrame* frame, XCanFrame* out)
+{
+    const XByteArray* payload;
+    size_t length;
+    XCanBusFrame_FrameType type;
+    if (!frame || !out) return false;
+    type = XCanBusFrame_frameType(frame);
+    if (type == XCanBusFrame_ErrorFrame) return false;
+    payload = XCanBusFrame_payload_const(frame);
+    length = payload ? XByteArray_size_base(payload) : 0u;
+    if (length > XCAN_CLASSIC_DATA_LENGTH) return false;   /* CAN FD 未支持 */
+    memset(out, 0, sizeof(*out));
+    out->m_id = XCanBusFrame_frameId(frame) &
+                (XCanBusFrame_hasExtendedFrameFormat(frame) ?
+                 XCAN_EXTENDED_ID_MAX : XCAN_STANDARD_ID_MAX);
+    out->m_idFormat = XCanBusFrame_hasExtendedFrameFormat(frame)
+                          ? XCanIdFormat_Extended : XCanIdFormat_Standard;
+    out->m_type = type == XCanBusFrame_RemoteRequestFrame
+                      ? XCanFrameType_Remote : XCanFrameType_Data;
+    out->m_dlc = XCAN_DLC_AUTO;
+    out->m_length = (uint8_t)length;
+    if (length > 0u && payload)
+        memcpy(out->m_data, XByteArray_data((XByteArray*)(uintptr_t)payload), length);
+    return true;
+}
+
+/* 帧转换：XCanFrame（设备层）-> XCanBusFrame（Qt 风格，堆分配）。 */
+static XCanBusFrame* nativeFromPlatform(const XCanFrame* in)
+{
+    XCanBusFrame* frame;
+    if (!in) return NULL;
+    if (in->m_type == XCanFrameType_Remote)
+        frame = XCanBusFrame_create(XCanBusFrame_RemoteRequestFrame);
+    else if (in->m_type == XCanFrameType_Error)
+        frame = XCanBusFrame_create(XCanBusFrame_ErrorFrame);
+    else
+        frame = XCanBusFrame_create_with_data(in->m_id, in->m_data, in->m_length);
+    if (!frame) return NULL;
+    XCanBusFrame_setFrameId(frame, in->m_id);
+    XCanBusFrame_setExtendedFrameFormat(
+        frame, in->m_idFormat == XCanIdFormat_Extended);
+    return frame;
+}
+
+/* 收帧泵（dispatcher pollCallback）：非阻塞抽干门面队列，批量入队发信号。 */
+static void VXCanBusDevice_pumpFrames(XCanBusDevice* dev)
+{
+    XVector* batch;
+    int burst;
+    if (!dev || dev->m_nativeFd == XFD_INVALID) return;
+    batch = XVector_Create(XCanBusFrame*);
+    if (!batch) return;
+    for (burst = 0; burst < 16; ++burst) {
+        XCanFrame xframe = XCAN_FRAME_INIT;
+        XCanBusFrame* frame;
+        if (XDeviceCan_receive(dev->m_nativeFd, &xframe, 0) != XCanIoResult_Success)
+            break;
+        frame = nativeFromPlatform(&xframe);
+        if (!frame) break;
+        {
+            XCanBusFrame* slot = frame;
+            XVector_push_back_1_base(batch, &slot);
+        }
+    }
+    if (XVector_size_base(batch) > 0u)
+        XCanBusDevice_enqueueReceivedFrames(dev, batch);   /* 内部深拷贝 + 发信号 */
+    {
+        size_t i;
+        size_t count = XVector_size_base(batch);
+        for (i = 0u; i < count; ++i) {
+            XCanBusFrame** frame = (XCanBusFrame**)XVector_at_base(batch, i);
+            if (frame && *frame) XCanBusFrame_delete(*frame);
+        }
+        XClassDelete(batch);
+    }
+}
+
+static bool VXCanBusDevice_pumpTrampoline(void* userData)
+{
+    VXCanBusDevice_pumpFrames((XCanBusDevice*)userData);
+    return true;
+}
+
+/* 打开默认实现：配置键 -> XDeviceCanOpenOptions -> 门面 open（即启动）。
+ * 成功后 setState(Connected) 并注册收帧泵。 */
+static bool VXCanBusDevice_open(XCanBusDevice* dev)
+{
+    XDeviceCanOpenOptions options;
+    void* variant;
+    uint32_t bitrate = 500000u;
+    bool loopback = false;
+    int openError = 0;
+    XString* target;
+
+    if (!dev || dev->m_nativeFd != XFD_INVALID) return false;
+
+    variant = XCanBusDevice_configurationParameter(dev, XCanBusDevice_BitRateKey);
+    if (variant) {
+        uint32_t value = XVariant_toUint32((const XVariant*)variant);
+        XClassDelete(variant);
+        if (value != 0u) bitrate = value;
+    }
+    variant = XCanBusDevice_configurationParameter(dev, XCanBusDevice_LoopbackKey);
+    if (variant) {
+        loopback = XVariant_toBool((const XVariant*)variant) != false;
+        XClassDelete(variant);
+    }
+
+    variant = XCanBusDevice_configurationParameter(dev, XCanBusDevice_InterfaceNameKey);
+    if (variant) {
+        /* 接口名经 XVariantType_ByteArray 打包（UTF-8 字节串，含结尾 '\0'，
+         * 由写入口径保证）；读出后转 XString 交给门面 target。
+         * 注意 ifname 指向本拷贝件的内部缓冲，必须先建 target 再释放
+         * 拷贝件（先删后用=UAF，Debug 堆 0xDD 填充直接 AV——E 段实锅）。 */
+        const char* ifname = (const char*)XVariant_data((XVariant*)variant);
+        const size_t ifsize = XVariant_dataSize((XVariant*)variant);
+        if (ifname && ifsize > 0u)
+            target = XString_create_utf8(ifname);
+        else
+            target = XString_create_utf8("can0");
+        XClassDelete(variant);
+    }
+    else {
+        target = XString_create_utf8("can0");
+    }
+
+    XDeviceCanOpenOptions_init(&options);
+    options.m_bitrate = bitrate;
+    options.m_mode = loopback ? XCanMode_Loopback : XCanMode_Normal;
+    options.m_base.m_target = target;
+    /* 采样点：默认 875‰；部分廉价模块的控制器需更早采样（中盛模块实测
+     * 750‰ 才应答——2026-12-05 采样点兼容性实锅），经配置键指定。 */
+    options.m_samplePointPermille = 875u;
+    variant = XCanBusDevice_configurationParameter(dev, XCanBusDevice_SamplePointKey);
+    if (variant) {
+        uint32_t sp = XVariant_toUint32((const XVariant*)variant);
+        XClassDelete(variant);
+        if (sp >= 500u && sp <= 1000u) options.m_samplePointPermille = sp;
+    }
+    dev->m_nativeFd = XDeviceCan_open(&options, &openError);
+    XClassDelete(target);
+    if (dev->m_nativeFd == XFD_INVALID) {
+        XCanBusDevice_setError(dev, XCanBusDevice_ConnectionError,
+                               "can: 打开 CAN 设备失败（未插入/接口不存在）");
+        return false;
+    }
+    dev->m_pollHandle = XAbstractEventDispatcher_addPollCallback(
+        VXCanBusDevice_pumpTrampoline, dev);
+    if (dev->m_pollHandle == NULL) {
+        /* 裸环境（无 dispatcher）：泵注册失败不阻断——receive 等待路径
+         * 由设备层兜底泵完成包，调用方仍可轮询 framesAvailable。 */
+        dev->m_pollHandle = NULL;
+    }
+    XCanBusDevice_setState(dev, XCanBusDevice_ConnectedState);
+    return true;
+}
+
+/* 关闭默认实现：停泵 + 关门面句柄。 */
+static void VXCanBusDevice_close(XCanBusDevice* dev)
+{
+    if (!dev) return;
+    if (dev->m_pollHandle != NULL) {
+        XAbstractEventDispatcher_removePollCallback(dev->m_pollHandle);
+        dev->m_pollHandle = NULL;
+    }
+    if (dev->m_nativeFd != XFD_INVALID) {
+        XDeviceCan_canClose(dev->m_nativeFd);
+        dev->m_nativeFd = XFD_INVALID;
+    }
+    XCanBusDevice_setState(dev, XCanBusDevice_UnconnectedState);
+}
+
 // =============== 类初始化 ===============
 XVtable* XCanBusDevice_class_init()
 {
@@ -72,6 +249,9 @@ XVtable* XCanBusDevice_class_init()
     XVTABLE_ADD_FUNC_LIST_DEFAULT(table);
     // 重载析构函数
     XVTABLE_OVERLOAD_DEFAULT(EXClass_Deinit, VXCanBusDevice_deinit);
+    // open/close 默认实现直通 XDeviceCan 门面（特殊后端可子类重载覆盖）
+    XVTABLE_OVERLOAD_DEFAULT(EXCanBusDevice_Open, VXCanBusDevice_open);
+    XVTABLE_OVERLOAD_DEFAULT(EXCanBusDevice_Close, VXCanBusDevice_close);
     // 重载虚函数（提供默认实现）
     XVTABLE_OVERLOAD_DEFAULT(EXCanBusDevice_WriteFrame, VXCanBusDevice_writeFrame);
     XVTABLE_OVERLOAD_DEFAULT(EXCanBusDevice_InterpretErrorFrame, VXCanBusDevice_interpretErrorFrame);
@@ -123,6 +303,8 @@ void XCanBusDevice_init(XCanBusDevice* dev)
 
     dev->m_waitForReceivedEntered = false;
     dev->m_waitForWrittenEntered = false;
+    dev->m_nativeFd = XFD_INVALID;
+    dev->m_pollHandle = NULL;
 
     // 初始化接收帧队列互斥锁
     dev->m_incomingFramesGuard = XMutex_create(XLock_NonRecursive);
@@ -132,6 +314,7 @@ void XCanBusDevice_init(XCanBusDevice* dev)
 static void VXCanBusDevice_deinit(XCanBusDevice* dev)
 {
     if (!dev) return;
+    VXCanBusDevice_close(dev);   /* 幂等：停泵 + 关门面句柄 */
 
     // 释放错误字符串
     if (dev->m_errorString) {
@@ -183,7 +366,7 @@ static void VXCanBusDevice_deinit(XCanBusDevice* dev)
 
 // =============== 配置参数 API ===============
 void XCanBusDevice_setConfigurationParameter(XCanBusDevice* dev,
-    XCanBusDevice_ConfigurationKey key, void* value)
+    XCanBusDevice_ConfigurationKey key, XVariant* value)
 {
     if (!dev || !value) return;
 
@@ -213,7 +396,7 @@ void XCanBusDevice_setConfigurationParameter(XCanBusDevice* dev,
     configEntryDeinit(&newEntry);
 }
 
-void* XCanBusDevice_configurationParameter(const XCanBusDevice* dev,
+XVariant* XCanBusDevice_configurationParameter(const XCanBusDevice* dev,
     XCanBusDevice_ConfigurationKey key)
 {
     if (!dev) return NULL;
@@ -250,9 +433,23 @@ XVector* XCanBusDevice_configurationKeys(const XCanBusDevice* dev)
 // 默认实现：纯虚函数，返回 false
 static bool VXCanBusDevice_writeFrame(XCanBusDevice* dev, const XCanBusFrame* frame)
 {
-    (void)dev;
-    (void)frame;
-    return false;
+    XCanFrame xframe;
+    if (!dev || dev->m_nativeFd == XFD_INVALID) {
+        XCanBusDevice_setError(dev, XCanBusDevice_OperationError,
+                               "can: 未连接不能发送");
+        return false;
+    }
+    if (!nativeToPlatform(frame, &xframe)) {
+        XCanBusDevice_setError(dev, XCanBusDevice_WriteError,
+                               "can: 帧不可发送（错误帧/负载超 8 字节）");
+        return false;
+    }
+    if (XDeviceCan_send(dev->m_nativeFd, &xframe, 100) != XCanIoResult_Success) {
+        XCanBusDevice_setError(dev, XCanBusDevice_WriteError, "can: 发送失败");
+        return false;
+    }
+    XCanBusDevice_framesWritten_signal(dev, 1);
+    return true;
 }
 
 bool XCanBusDevice_writeFrame(XCanBusDevice* dev, const XCanBusFrame* frame)
@@ -361,8 +558,8 @@ int64_t XCanBusDevice_framesToWrite(const XCanBusDevice* dev)
 // =============== 控制器管理 API ===============
 static void VXCanBusDevice_resetController(XCanBusDevice* dev)
 {
-    (void)dev;
-    // 默认空实现
+    if (dev && dev->m_nativeFd != XFD_INVALID)
+        (void)XDeviceCan_recoverBus(dev->m_nativeFd);
 }
 
 void XCanBusDevice_resetController(XCanBusDevice* dev)
@@ -378,8 +575,7 @@ void XCanBusDevice_resetController(XCanBusDevice* dev)
 
 static bool VXCanBusDevice_hasBusStatus(const XCanBusDevice* dev)
 {
-    (void)dev;
-    return false;
+    return dev && dev->m_nativeFd != XFD_INVALID;
 }
 
 bool XCanBusDevice_hasBusStatus(const XCanBusDevice* dev)
@@ -396,8 +592,18 @@ bool XCanBusDevice_hasBusStatus(const XCanBusDevice* dev)
 
 static XCanBusDevice_CanBusStatus VXCanBusDevice_busStatus(XCanBusDevice* dev)
 {
-    (void)dev;
-    return XCanBusDevice_CanBusStatus_Unknown;
+    XCanStatus status;
+    if (!dev || dev->m_nativeFd == XFD_INVALID)
+        return XCanBusDevice_CanBusStatus_Unknown;
+    if (!XDeviceCan_getStatus(dev->m_nativeFd, &status))
+        return XCanBusDevice_CanBusStatus_Unknown;
+    switch (status.m_state) {
+    case XCanBusState_ErrorActive:  return XCanBusDevice_CanBusStatus_Good;
+    case XCanBusState_ErrorWarning: return XCanBusDevice_CanBusStatus_Warning;
+    case XCanBusState_ErrorPassive: return XCanBusDevice_CanBusStatus_Error;
+    case XCanBusState_BusOff:       return XCanBusDevice_CanBusStatus_BusOff;
+    default:                        return XCanBusDevice_CanBusStatus_Unknown;
+    }
 }
 
 XCanBusDevice_CanBusStatus XCanBusDevice_busStatus(XCanBusDevice* dev)
@@ -523,10 +729,18 @@ bool XCanBusDevice_waitForFramesReceived(XCanBusDevice* dev, int msecs)
 
     dev->m_waitForReceivedEntered = true;
 
-    // 简单轮询实现
+    // Qt 行为：等待期间运行事件循环——收帧泵（dispatcher pollCallback）只在
+    // 事件派发里被调，纯 msleep 轮询在常驻异步读模型下永远等不到帧
+    // （2026-12-04 中盛 readRelays 实锅；Qt 真实现同样在等待中泵事件）。
+    // 信号在泵内直连派发：订阅方槽可能当场抽干队列，故泵后再查一次。
     int elapsed = 0;
     bool result = false;
     while (elapsed < msecs || msecs < 0) {
+        if (XCanBusDevice_framesAvailable(dev) > 0) {
+            result = true;
+            break;
+        }
+        XCoreApplication_processEvents(XEventLoop_AllEvents);
         if (XCanBusDevice_framesAvailable(dev) > 0) {
             result = true;
             break;
@@ -638,13 +852,23 @@ XString* XCanBusDevice_interpretErrorFrame(XCanBusDevice* dev, const XCanBusFram
     return XString_create();
 }
 
+static bool VXCanBusNativeDevice_deviceInfoImpl(XCanBusDevice* dev, XCanBusDeviceInfo* info)
+{
+    if (!dev || !info) return false;
+    XCanBusDeviceInfo_init(info);
+    info->m_plugin = XString_create_utf8("can");
+    info->m_name = XString_create_utf8("can0");
+    info->m_description =
+        XString_create_utf8("XinYueC native CAN (via XDeviceCan)");
+    info->m_channel = 0;
+    info->m_hasFlexibleDataRate = false;
+    info->m_isVirtual = false;
+    return true;
+}
+
 static bool VXCanBusDevice_deviceInfo(XCanBusDevice* dev, XCanBusDeviceInfo* info)
 {
-    (void)dev;
-    if (info) {
-        XCanBusDeviceInfo_init(info);
-    }
-    return true;
+    return VXCanBusNativeDevice_deviceInfoImpl(dev, info);
 }
 
 bool XCanBusDevice_deviceInfo(XCanBusDevice* dev, XCanBusDeviceInfo* info)

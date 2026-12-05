@@ -25,6 +25,21 @@ extern "C" {
 	//XDdns 动态域名解析客户端（厂商抽象 + 阿里云；实现于 XDdnsTest.c）
 	void XTestMenu_XDdnsTest(XTestMenu* root);
 
+	//CANopen 主站协议栈（实现于 XCanOpenTest.c；随 XCAN/XCANOPEN 裁剪联动。
+	//须位于本 #if DEMOTEST_ON 外层块内——放外面则 DEMOTEST_ON=0 时声明在
+	//实现无 = 链接失败；XS7 先例 :96-111 即嵌于其中）
+#if XPROTOCOL_ON && XCAN_ON && XCANOPEN_ON
+	void XTestMenu_XCanOpenTest(XTestMenu* root);
+	/* 一键入口：CANopen 一期回归全集（--test xcanopen） */
+	bool XCanOpenTest_runAll(void);
+#endif /* XPROTOCOL_ON && XCAN_ON && XCANOPEN_ON */
+
+	//中盛 CAN IO 模块驱动（实现于 XCanIoModuleTest.c；随 XCAN/设备层裁剪联动。
+	//作为 XCan(can) 菜单的子菜单由 XTestMenu_XCanTest 调入）
+	void XTestMenu_XCanIoTest(XTestMenu* root);
+	/* 一键入口：中盛 IO 模块回归（位图值类型 + loopback 自环；--test xcanio） */
+	bool XCanIoModuleTest_runAll(void);
+
 	void XModbusRtuSerialClientTest();
 	void XModbusTcpClientTest();
 	void XModbusCommEventTest();

@@ -95,6 +95,7 @@ struct XWinUsbDevice
     uint32_t m_claimedInterfaces;
     uint8_t m_currentAlternate[XWINUSB_MAX_INTERFACES];
     XWinUsbTransfer* m_transfers;
+    XWinUsbTransfer* m_deadPool;   /**< 已派发记录复用池（收割不再 free，杜绝已释放记录派发）。 */
     XDeviceUsbTransferId m_nextTransferId;
 };
 
@@ -116,6 +117,7 @@ struct XWinUsbTransfer
     ULONG m_isochPacketCount;
     bool m_isochRead;
     bool m_active;
+    bool m_dead;      /**< 已按首次派发处理（复用池中）；重复完成包直接丢弃。 */
 };
 
 static bool xwinusbIoCompletion(XEventContext_IOCP* context, void* userData);
@@ -614,6 +616,19 @@ static void xwinusbCloseDevice(XWinUsbDevice* device)
             free(transfer);
             transfer = next;
         }
+        /* 复用池（已派发记录）统一释放：此后本设备不再有完成包投递 */
+        EnterCriticalSection(&device->m_transferLock);
+        transfer = device->m_deadPool;
+        device->m_deadPool = NULL;
+        LeaveCriticalSection(&device->m_transferLock);
+        while (transfer) {
+            next = transfer->m_next;
+            if (transfer->m_isochBuffer)
+                WinUsb_UnregisterIsochBuffer(transfer->m_isochBuffer);
+            free(transfer->m_isochPackets);
+            free(transfer);
+            transfer = next;
+        }
         DeleteCriticalSection(&device->m_transferLock);
         device->m_transferLockInitialized = false;
     }
@@ -983,7 +998,8 @@ static XWinUsbDevice* xwinusbOpenCdcPath(HDEVINFO deviceSet, const wchar_t* path
         return NULL;
     }
     swprintf(openPath, length, L"\\\\.\\%s", portName);
-    file = CreateFileW(openPath, GENERIC_READ | GENERIC_WRITE, 0u, NULL, OPEN_EXISTING,
+    file = CreateFileW(openPath, GENERIC_READ | GENERIC_WRITE,
+                       FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING,
                        FILE_FLAG_OVERLAPPED, NULL);
     free(openPath);
     if (file == INVALID_HANDLE_VALUE) {
@@ -1313,6 +1329,107 @@ static XDeviceUsbTransferResult xwinusbCdcTransfer(XWinUsbDevice* device,
     return XDeviceUsbTransferResult_Ok;
 }
 
+/* 正超时同步传输的公共收尾：等待已提交的 overlapped 完成，超时取消。
+ * device->m_file 以 FILE_FLAG_OVERLAPPED 打开，同步 WinUsb 调用必须走重叠
+ * 路径；超时后先 CancelIoEx 再等驱动完成（OVERLAPPED 在调用方栈上，
+ * 取消落地前不得返回）。
+ * [2026-12-02 非阻塞 0ms 等待根修] timeoutMs=0（非阻塞轮询）原先等 0ms——
+ * bulk IN 即使设备端数据已就绪，主机提交读→收到数据也要几十微秒~毫秒，
+ * 0ms 必然 WAIT_TIMEOUT → 立即 CancelIoEx，轮询永远收不到帧（candleLight
+ * 回环实测：poll tick 正常而 batched 恒 0）。非阻塞等待窗放宽到 5ms：
+ * 20ms 轮询拍下足够吃满USB 完成延迟，语义从"立即"退化为"至多 5ms"。 */
+#define XUSB_NONBLOCK_WAIT_MS 5u
+
+static XDeviceUsbTransferResult xwinusbWaitOverlapped(XWinUsbDevice* device,
+                                                      OVERLAPPED* overlapped,
+                                                      int32_t timeoutMs,
+                                                      ULONG* actual)
+{
+    /* 超时语义对齐 XCan/XDevice 契约：正数=限时毫秒，0=非阻塞（短等待窗），
+     * 负数=一直等待。 */
+    DWORD waitMs = timeoutMs > 0 ? (DWORD)timeoutMs
+                 : (timeoutMs == 0 ? XUSB_NONBLOCK_WAIT_MS : INFINITE);
+    DWORD wait = WaitForSingleObject(overlapped->hEvent, waitMs);
+    if (wait == WAIT_TIMEOUT) {
+        CancelIoEx(device->m_file, overlapped);
+        WaitForSingleObject(overlapped->hEvent, INFINITE);
+        return XDeviceUsbTransferResult_Timeout;
+    }
+    if (!GetOverlappedResult(device->m_file, overlapped, actual, FALSE)) {
+        DWORD error = GetLastError();
+        xwinusbSetDeviceError(device, error);
+        return xwinusbMapTransferError(error);
+    }
+    return XDeviceUsbTransferResult_Ok;
+}
+
+/* [2026-12-04 栈 OVERLAPPED UAF 根修·终版] 设备主句柄已关联全局 IOCP，
+ * 其上任何带 OVERLAPPED 的 I/O 完成都会投递完成包：栈上 OVERLAPPED 随
+ * 函数返回消亡而完成包残留（任意一次 pollPlatform 派发即 AV——xcanio 段
+ * 错误实锅）；第二句柄两条路均不可行（DuplicateHandle 共享内核文件对象
+ * 照样投包；WinUSB 接口路径拒绝并发重开 err=5）。
+ * 终版口径：**限时管道收发改走既有异步收割机制**——submitRecord 出记录
+ * （死亡池复用）→ 泵 pollPlatform 等记录 m_dead（收割时置位）→ 读结果；
+ * 超时 CancelIoEx 后继续泵（取消完成包同样经收割置位）。控制传输回退
+ * 纯同步 NULL-overlapped（原始框架行为：控制传输毫秒级完成，无完成包）。 */
+static bool xwinusbSubmitPipe(XWinUsbTransfer* transfer);
+static void xwinusbSyncComplete(XWinUsbDevice* device,
+                                XDeviceUsbTransferId transferId,
+                                const XDeviceUsbTransferEvent* event,
+                                void* userData)
+{
+    XWinUsbTransfer* transfer = (XWinUsbTransfer*)userData;
+    (void)device; (void)transferId; (void)event;
+    /* 结果已由收割写进 transfer->m_io（finishedBytes/nativeError）；
+     * 等待方以 m_dead 为完成信号，无需事件对象。 */
+    (void)transfer;
+}
+
+/* 记录分配（死亡池复用）+ 挂链 + 编号；完成回调统一为 xwinusbSyncComplete。
+ * 失败返回 NULL（已清理）。 */
+static XWinUsbTransfer* xwinusbAllocRecord(XWinUsbDevice* device)
+{
+    XWinUsbTransfer* transfer;
+    if (device->m_deadPool) {
+        transfer = device->m_deadPool;
+        device->m_deadPool = transfer->m_next;
+        memset(transfer, 0, sizeof(*transfer));
+    } else {
+        transfer = (XWinUsbTransfer*)calloc(1, sizeof(*transfer));
+        if (!transfer) return NULL;
+    }
+    transfer->m_device = device;
+    transfer->m_callback = xwinusbSyncComplete;
+    transfer->m_io.base.type = XEventContextType_Type_File;
+    transfer->m_io.base.fd = XFD_INVALID;
+    transfer->m_io.completionCallback = xwinusbIoCompletion;
+    transfer->m_io.completionUserData = transfer;
+    EnterCriticalSection(&device->m_transferLock);
+    if (device->m_closing) {
+        LeaveCriticalSection(&device->m_transferLock);
+        free(transfer);
+        return NULL;
+    }
+    transfer->m_id = device->m_nextTransferId++;
+    if (transfer->m_id == XDEVICE_USB_INVALID_TRANSFER_ID)
+        transfer->m_id = device->m_nextTransferId++;
+    transfer->m_next = device->m_transfers;
+    device->m_transfers = transfer;
+    LeaveCriticalSection(&device->m_transferLock);
+    return transfer;
+}
+
+/* 记录提交失败就地回收（无完成包产生） */
+static void xwinusbAbortRecord(XWinUsbDevice* device, XWinUsbTransfer* transfer)
+{
+    XWinUsbTransfer** cursor = &device->m_transfers;
+    EnterCriticalSection(&device->m_transferLock);
+    while (*cursor && *cursor != transfer) cursor = &(*cursor)->m_next;
+    if (*cursor == transfer) *cursor = transfer->m_next;
+    LeaveCriticalSection(&device->m_transferLock);
+    free(transfer);
+}
+
 static XDeviceUsbTransferResult xwinusbControlTransfer(XWinUsbDevice* device,
                                                        const XDeviceUsbControlRequest* request,
                                                        void* data, size_t capacity,
@@ -1324,10 +1441,6 @@ static XDeviceUsbTransferResult xwinusbControlTransfer(XWinUsbDevice* device,
     if (!device || device->m_requiresReopen || !request || capacity > 0xffffu ||
         (data == NULL && capacity != 0))
         return XDeviceUsbTransferResult_InvalidArgument;
-    if (timeoutMs > 0) {
-        xwinusbSetDeviceError(device, ERROR_NOT_SUPPORTED);
-        return XDeviceUsbTransferResult_Unsupported;
-    }
     if (device->m_isHid)
         return xwinusbHidControlTransfer(device, request, data, capacity, transferred);
     if (device->m_isCdc)
@@ -1339,6 +1452,25 @@ static XDeviceUsbTransferResult xwinusbControlTransfer(XWinUsbDevice* device,
     setup.Index = request->m_index;
     setup.Length = request->m_length;
     if (setup.Length > capacity) setup.Length = (USHORT)capacity;
+    if (timeoutMs >= 0) {
+        /* 限时/非阻塞：重叠提交 + 限时等待（超时取消，0=立即查询）。
+         * 原先直接返回 Unsupported 导致 vendor 控制请求/限时收发全部不可用
+         * （2026-12-02 candleLight 真机实测口径）。 */
+        /* [2026-12-04 终版] 控制传输走纯同步 NULL-overlapped（无 OVERLAPPED
+         * = 无 IOCP 完成包 = 无栈帧残留）；timeoutMs 仅作语义标记（控制
+         * 传输毫秒级完成，USB 主机控制器对停滞性控制操作有硬件级超时，
+         * 不再单独实现可取消限时——原始框架同口径）。 */
+        (void)timeoutMs;
+        result = WinUsb_ControlTransfer(device->m_interfaces[0], setup, (PUCHAR)data,
+                                        setup.Length, &actual, NULL);
+        if (!result) {
+            DWORD error = GetLastError();
+            xwinusbSetDeviceError(device, error);
+            return xwinusbMapTransferError(error);
+        }
+        if (transferred) *transferred = actual;
+        return XDeviceUsbTransferResult_Ok;
+    }
     result = WinUsb_ControlTransfer(device->m_interfaces[0], setup, (PUCHAR)data,
                                     setup.Length, &actual, NULL);
     if (!result) {
@@ -1362,16 +1494,70 @@ static XDeviceUsbTransferResult xwinusbPipeTransfer(XWinUsbDevice* device,
     UCHAR pipeId = endpoint;
     if (!device || endpoint == 0 || length > ULONG_MAX || (data == NULL && length != 0))
         return XDeviceUsbTransferResult_InvalidArgument;
-    if (timeoutMs > 0) {
-        xwinusbSetDeviceError(device, ERROR_NOT_SUPPORTED);
-        return XDeviceUsbTransferResult_Unsupported;
-    }
     if (!xwinusbFindPipe(device, endpoint, &interfaceHandle, &pipe)) {
         xwinusbSetDeviceError(device, ERROR_FILE_NOT_FOUND);
         return XDeviceUsbTransferResult_NoDevice;
     }
     if (pipe.PipeType != UsbdPipeTypeBulk && pipe.PipeType != UsbdPipeTypeInterrupt)
         return XDeviceUsbTransferResult_Unsupported;
+    if (timeoutMs >= 0) {
+        /* 限时/非阻塞收发：重叠提交 + 限时等待（超时取消，0=立即查询）——
+         * CAN/串口类设备限时收帧的必需能力，原先直接返回 Unsupported
+         * （2026-12-02 candleLight 实测）。 */
+        /* [2026-12-04 终版] 限时管道收发走异步收割：submitRecord 提交，
+         * 泵 pollPlatform 直到记录 m_dead（收割置位），读 m_io 结果。
+         * 全程无第二 OVERLAPPED，完成包 1:1 配记录（死亡池保证存活）。 */
+        {
+            XWinUsbTransfer* sync = xwinusbAllocRecord(device);
+            XAbstractNetIoRing* ring;
+            long iter = 0;
+            XDeviceUsbTransferResult submitResult;
+            if (!sync) {
+                xwinusbSetDeviceError(device, ERROR_NOT_ENOUGH_MEMORY);
+                return XDeviceUsbTransferResult_ResourceError;
+            }
+            sync->m_request.m_endpoint = endpoint;
+            sync->m_request.m_transferType =
+                pipe.PipeType == UsbdPipeTypeBulk ? XDeviceUsbTransferType_Bulk
+                                                  : XDeviceUsbTransferType_Interrupt;
+            sync->m_request.m_data = data;
+            sync->m_request.m_length = length;
+            sync->m_request.m_timeoutMs = timeoutMs;
+            sync->m_request.m_flags = 0u;
+            if (!xwinusbSubmitPipe(sync)) {
+                xwinusbAbortRecord(device, sync);
+                xwinusbSetDeviceError(device, ERROR_GEN_FAILURE);
+                return XDeviceUsbTransferResult_ResourceError;
+            }
+            ring = XAbstractNetIoRing_global();
+            for (;;) {
+                if (ring && XAbstractNetIoRing_isEnabled(ring))
+                    XAbstractNetIoRing_pollPlatform_base(ring);
+                if (sync->m_dead) break;         /* 已收割：结果在 m_io */
+                if (iter == 0 || (iter % 50) == 49) {
+                    /* 首轮与每 50 拍核对一次超时取消（deadline 沿） */
+                    ULONGLONG deadline = sync->m_deadlineTick;
+                    if (deadline != 0 && GetTickCount64() >= deadline) {
+                        (void)XDeviceUsbHost_platformDeviceCancelTransfer(
+                            device, sync->m_id);
+                    }
+                }
+                ++iter;
+                if (iter > 100000) break;        /* 防御上限（≈分钟级） */
+                Sleep(1);
+            }
+            actual = (ULONG)sync->m_io.finishedBytes;
+            submitResult = sync->m_forcedFailure
+                ? xwinusbMapTransferError(sync->m_submitError)
+                : (sync->m_io.nativeError == ERROR_SUCCESS
+                    ? XDeviceUsbTransferResult_Ok
+                    : xwinusbMapTransferError(sync->m_io.nativeError));
+            if (submitResult == XDeviceUsbTransferResult_Ok && transferred)
+                *transferred = actual;
+            /* 记录留在死亡池（收割已入池），供后续提交复用 */
+            return submitResult;
+        }
+    }
     if (endpoint & 0x80u)
         result = WinUsb_ReadPipe(interfaceHandle, pipeId, (PUCHAR)data, (ULONG)length,
                                  &actual, NULL);
@@ -1477,6 +1663,11 @@ static bool xwinusbIoCompletion(XEventContext_IOCP* context, void* userData)
     ULONG i;
 
     if (!transfer || !(device = transfer->m_device)) return false;
+    if (transfer->m_dead) {
+        /* 同记录重复完成包（取消/数据完成竞态，驱动层行为差异）：记录已
+         * 按首次派发处理并转入复用池，本包直接丢弃 */
+        return false;
+    }
     if (transfer->m_isochRead && transfer->m_isochPackets) {
         context->finishedBytes = 0;
         for (i = 0; i < transfer->m_isochPacketCount; ++i)
@@ -1493,6 +1684,7 @@ static bool xwinusbIoCompletion(XEventContext_IOCP* context, void* userData)
     event.m_context = XDeviceUsbCallbackContext_Process;
 
     EnterCriticalSection(&device->m_transferLock);
+    transfer->m_dead = true;
     transfer->m_active = false;
     callback = transfer->m_callback;
     transferId = transfer->m_id;
@@ -1501,13 +1693,22 @@ static bool xwinusbIoCompletion(XEventContext_IOCP* context, void* userData)
     cursor = &device->m_transfers;
     while (*cursor && *cursor != transfer) cursor = &(*cursor)->m_next;
     if (*cursor == transfer) *cursor = transfer->m_next;
+    /* 转入复用池而非就地 free：同记录可能还有第二个完成包（见函数头守卫
+     * 注），记录存活到 close 统一释放。isoch 记录不池化，就地清理释放。 */
+    if (transfer->m_isochBuffer || transfer->m_isochPackets) {
+        LeaveCriticalSection(&device->m_transferLock);
+        if (!closing && callback) callback(device, transferId, &event, callbackUserData);
+        if (transfer->m_isochBuffer)
+            WinUsb_UnregisterIsochBuffer(transfer->m_isochBuffer);
+        free(transfer->m_isochPackets);
+        free(transfer);
+        return false;
+    }
+    transfer->m_next = device->m_deadPool;
+    device->m_deadPool = transfer;
     LeaveCriticalSection(&device->m_transferLock);
 
     if (!closing && callback) callback(device, transferId, &event, callbackUserData);
-    if (transfer->m_isochBuffer)
-        WinUsb_UnregisterIsochBuffer(transfer->m_isochBuffer);
-    free(transfer->m_isochPackets);
-    free(transfer);
     return false;
 }
 
@@ -1515,6 +1716,7 @@ static void xwinusbDrainTransfers(XWinUsbDevice* device)
 {
     XAbstractNetIoRing* ring;
     bool hasActive;
+    long iter = 0;
     if (!device || !device->m_iocpAssociated) return;
     ring = XAbstractNetIoRing_global();
     if (!ring) return;
@@ -1535,6 +1737,12 @@ static void xwinusbDrainTransfers(XWinUsbDevice* device)
             XAbstractNetIoRing_pollPlatform_base(ring);
             Sleep(1);
         }
+        ++iter;
+        /* [2026-12-04 防御] 完成包理论上必达；给上限避免任何路径丢包时
+         * 无限挂死（实测挂死根因见 xwinusbGetSyncInterface 注——同步
+         * I/O 已改复制句柄、不再产生 IOCP 完成包，本循环常态一次收敛）。 */
+        if (iter > 10000)
+            break;
     } while (hasActive);
 }
 
@@ -1543,12 +1751,18 @@ static bool xwinusbPostFailedTransfer(XWinUsbTransfer* transfer, DWORD error)
     XAbstractNetIoRing* ring;
     if (!transfer || !transfer->m_device) return false;
     ring = XAbstractNetIoRing_global();
-    transfer->m_submitError = error;
-    transfer->m_forcedFailure = true;
+    /* [2026-12-04 UAF 根修] 完成包投递成功才置 forcedFailure：提交方据它
+     * 决定是否就地 free——投递成功时记录交由完成派发释放（xwinusbIoCompletion
+     * 统一 free），就地 free 会在 IOCP 里留下指向已释放记录的完成包，
+     * 之后任意一次 pollPlatform 派发即解引用已释放内存（回调字段为堆垃圾，
+     * xcanio 实锅栈：processOneCompletion:353 call [rsp+30h]=已释放堆）。
+     * 投递失败（无全局 ring 等）则无完成包，记录由提交方就地释放。 */
     if (!ring || !XNetIoRingWin32_postCompletion((XNetIoRingWin32*)ring, 0,
                                                   (ULONG_PTR)transfer->m_device,
                                                   &transfer->m_io.base.overlapped))
         return false;
+    transfer->m_submitError = error;
+    transfer->m_forcedFailure = true;
     return true;
 }
 
@@ -1825,6 +2039,32 @@ void* XDeviceUsbHost_platformDeviceOpen(void* controllerHandle,
     uint32_t matchIndex = 0;
     if (!controller || !selector) {
         if (error) *error = (int)XDeviceUsbError_InvalidArgument;
+        return NULL;
+    }
+    /* 自定义设备接口类（如 candleLight/gs_usb 的
+     * {c15b4308-04d3-11e6-b3ea-6057189e6443}）：这类设备绑定 WinUSB 但接口
+     * 不在 USB 标准设备/HID/COM 三大缺省类内，必须按 selector 指定的 GUID
+     * 枚举——否则永远找不到（框架 USB Host 的能力缺口，2026-12-01 补）。 */
+    if (XDeviceUsbSelector_hasInterfaceGuid(selector)) {
+        GUID interfaceGuid;
+        memcpy(&interfaceGuid, selector->m_interfaceGuid, sizeof(interfaceGuid));
+        deviceInfo = SetupDiGetClassDevsW(&interfaceGuid, NULL, NULL,
+                                          DIGCF_PRESENT | DIGCF_DEVICEINTERFACE);
+        if (deviceInfo != INVALID_HANDLE_VALUE) {
+            device = xwinusbOpenMatchingDevice(deviceInfo, &interfaceGuid,
+                                                0u, selector, &matchIndex);
+            SetupDiDestroyDeviceInfoList(deviceInfo);
+        }
+        if (device) {
+            device->m_info.m_controller = 0u;
+            device->m_controller = controller;
+            device->m_nextControllerDevice = controller->m_devices;
+            controller->m_devices = device;
+            if (error) *error = (int)XDeviceUsbError_None;
+            return device;
+        }
+        xwinusbSetControllerError(controller, ERROR_FILE_NOT_FOUND);
+        if (error) *error = (int)XDeviceUsbError_NoDevice;
         return NULL;
     }
     deviceInfo = SetupDiGetClassDevsW(&GUID_DEVINTERFACE_USB_DEVICE, NULL, NULL,
@@ -2133,7 +2373,17 @@ XDeviceUsbTransferId XDeviceUsbHost_platformDeviceSubmitTransfer(
         if (device) xwinusbSetDeviceError(device, ERROR_INVALID_PARAMETER);
         return XDEVICE_USB_INVALID_TRANSFER_ID;
     }
-    transfer = (XWinUsbTransfer*)calloc(1, sizeof(*transfer));
+    /* [2026-12-04 死亡池] 记录优先从已派发池复用：收割路径不再 free——
+     * 同一记录可能收到第二个完成包（取消/数据完成竞态，驱动层行为差异），
+     * 记录存活到 close 统一释放，使「已释放记录派发」类 UAF 在会话期内
+     * 不可能发生（xcanio 段错误根因的最后一环）。 */
+    if (device->m_deadPool) {
+        transfer = device->m_deadPool;
+        device->m_deadPool = transfer->m_next;
+        memset(transfer, 0, sizeof(*transfer));
+    } else {
+        transfer = (XWinUsbTransfer*)calloc(1, sizeof(*transfer));
+    }
     if (!transfer) {
         xwinusbSetDeviceError(device, ERROR_NOT_ENOUGH_MEMORY);
         return XDEVICE_USB_INVALID_TRANSFER_ID;
@@ -2170,12 +2420,17 @@ XDeviceUsbTransferId XDeviceUsbHost_platformDeviceSubmitTransfer(
     transfer->m_next = device->m_transfers;
     device->m_transfers = transfer;
     if (!xwinusbSubmitPipe(transfer)) {
+        /* [2026-12-04 UAF 根修] 失败完成包已投递（forcedFailure）时记录
+         * 交由完成派发释放（xwinusbIoCompletion），就地 free = IOCP 残留
+         * 指向已释放记录的完成包（见 xwinusbPostFailedTransfer 注）；
+         * 未投递成才就地释放。 */
         XWinUsbTransfer** cursor = &device->m_transfers;
         while (*cursor && *cursor != transfer) cursor = &(*cursor)->m_next;
         if (*cursor == transfer) *cursor = transfer->m_next;
         transfer->m_active = false;
         LeaveCriticalSection(&device->m_transferLock);
-        free(transfer);
+        if (!transfer->m_forcedFailure)
+            free(transfer);
         return XDEVICE_USB_INVALID_TRANSFER_ID;
     }
     LeaveCriticalSection(&device->m_transferLock);

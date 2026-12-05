@@ -23,4 +23,8 @@ void XTestMenu_XProtocolTest(XTestMenu* root)
 #if XPROTOCOL_ON && XPLC_ON && XS7_ON
 	XTestMenu_XS7Test(menu);
 #endif
+#if XPROTOCOL_ON && XCAN_ON && XCANOPEN_ON
+	/* CANopen 主站协议栈（:10-11 XCanTest 无守卫 = 历史遗留反例勿学）。 */
+	XTestMenu_XCanOpenTest(menu);
+#endif
 }

@@ -5396,3 +5396,190 @@ deinit 中段 `XObject_thread(object)` / `XObject_eventDispatcher(object)`
   **罐体滤速 0.00 m/h（无负号）**；`.so` sha256 仍 `a3a7faf1…`。
 - 现场观察（与本次改动无关）：当时压力1/2 显示 `--`、0.00mA 回路无电流，
   健康「故障2」；需另行排查模拟量/相机等设备状态。
+
+- **CAN 子系统（XDeviceCan 门面 / XCanBusDevice / XCanIoModule 中盛驱动 /
+  CANopen 一期，2026-12-02~04 实锅集中入册）**：架构 = XFd 门面
+  （Src/XCore/XDevice/XDeviceCan.*，平台钩子 Drive/windows|Posix/Device/Can，
+  gs_usb 协议 candleLight VID_1D50:PID_606F）→ XCanBusDevice（Qt 风格信号槽
+  直通门面，Src/Industry/XCan）→ 协议驱动（XCanIoModule 组合模式 / CanOpen）。
+  验证工具：verify/can/can_hw_probe.c（双路径探针，build_probe.bat 链接
+  预编译库——改框架源后必须先 build_static/build_drive 再 build_probe）；
+  一键回归 --test xcanio（中盛）/ --test xcanopen（CANopen 361 断言）。
+  ① **gs_usb/candleLight 单适配器单并发句柄**：先 close 再 open（顺序双
+     实例）成功且收发帧 OK；双实例并发时第二个 open 必 ConnectionError(3)。
+     E 段双实例互答/主站 start 在 Windows 单适配器上失败=预期 SKIP
+     （XCanOpenTest 运行期探测口径），不是回归；Linux vcan0（跨 fd 回环
+     天然支持）或第二根适配器才全绿。
+  ② **同步限时传输终版架构（xcanio 段错误根修；经 v1 堆记录/v2 复制句柄/
+     v3 重开路径三版演进后定版）**：根因=主句柄关联全局 IOCP，限时收发的
+     栈上 OVERLAPPED 随函数返回消亡而完成包残留（任意一次 pollPlatform
+     派发即 AV）。v2 DuplicateHandle 无效（复制句柄共享内核文件对象，
+     IOCP 关联随文件对象走）；v3 重开路径无效（WinUSB 接口路径拒绝并发
+     重开 err=5）。**终版 v4**：限时管道收发改走既有异步收割
+     （xwinusbAllocRecord 死亡池复用 + xwinusbSyncComplete 回调 +
+     pollPlatform 泵等 m_dead + 超时 CancelIoEx 后继续泵）；控制传输回退
+     纯同步 NULL-overlapped（原始框架口径，无完成包）；主句柄 CreateFile
+     改全共享（独占打开会让重开 err=5，连带厂商控制传输全挂、适配器都打
+     不开）。**诊断铁律**：①cdb 默认调试堆掩盖堆损坏——复现必须
+     `_NO_DEBUG_HEAP=1 cdb`（裸跑必崩、cdb 不崩=调试堆兜底）；
+     ②cdb 抓栈看 rcx 第一参：ioCtx=栈地址 ⇒ 完成包来自已返回的栈帧。
+  ③ **USB 传输记录生命周期=死亡池（终版）**：收割（xwinusbIoCompletion）
+     不再 free——置 m_dead 转入 m_deadPool；重复完成包由函数头守卫直接
+     丢弃（取消/数据完成竞态的驱动行为）；新提交从池复用（memset 重置）；
+     close 统一释放（先 cancel+drain 后 free）。提交失败且未投递完成包时
+     才就地 free（xwinusbPostFailedTransfer 投递成功才置 forcedFailure）。
+     「已释放记录派发」类 UAF 在会话期内不可能发生。
+  ④ **receive(timeout=0) 的同步兜底不得与常驻异步读并发**：同端点双读互抢
+     完成包——回环帧偶发永不入队（阻塞收先行则必成功；泵每拍 5ms 兜底则
+     必崩）。现口径：异步在途（m_rxTransfer 有效）时兜底直接返回
+     WouldBlock 不发第二个读。**改 receive(0) 分支必须保住 WouldBlock
+     收口**——曾有一版把 return 删了变 busy spin（100% CPU 永不返回）。
+  ⑤ **candleLight 回环帧延迟可达且不定（120~500ms+，偶发更久）**：回环
+     echo 不是即时的——「发送后立刻收到」类断言要给足超时（≥2s）。
+  ⑥ **waitForFramesReceived 必须在等待中泵事件**（Qt 真实现同口径）：收帧
+     泵是 dispatcher pollCallback，只在事件派发里跑——纯 msleep 轮询在
+     常驻异步读模型下永远等不到帧（中盛 readRelays 实锅）。
+  ⑦ **framesReceived 订阅槽与同步读抢帧**：订阅槽抽干设备队列刷新缓存，
+     同步读再从队列找响应永远找不到。XCanIoModule 口径：**缓存+版本号**
+     （m_relaySeq/m_inputSeq/m_paramSeq，槽消费帧刷缓存+版本号，同步读泵
+     事件等版本号前进后拷缓存，不经队列）；0xA1/0xA2 回显值为 0 不采纳
+     （loopback 回显字节为 0，采纳会把地址清 0 后本模块帧永远匹配不上）。
+  ⑧ **多模块共享设备必须每设备单消费者分发**：各模块各自订阅并抽干队列会
+     互相吃帧。XCanIoModule 口径：全部模块连同一个静态 ioDispatchSlot，
+     第一个运行的槽抽干队列 + 按设备 children 遍历交付（vtable 指针严格
+     同类判定），后续槽以 framesAvailable==0 空转出口。
+  ⑨ **信号槽槽第一参是「接收者」不是「发送者」**：连接（设备→模块）后槽里
+     receiver 是模块对象，设备经自己的成员取（XCanOpenMaster 收帧槽同款）
+     ——把 receiver 当 sender 用 = framesAvailable(垃圾指针) AV。
+  ⑩ **XObject 四件套：XClassDelete 走 vtable 的 EXClass_Deinit**——自定义
+     反初始化必须 `XVTABLE_OVERLOAD_DEFAULT(EXClass_Deinit, Xx_deinit)`
+     注册（不注册则 delete 跳过反初始化：设备侧连接残留→UAF）；deinit 内
+     不得调 XClassDelete（自递归）。deleteLater 的对象退出前要泵完
+     （processEventsWithMaxTime 若干拍），半拆卸态被 teardown 处理=段错误。
+  ⑪ **XVariantType_ByteArray 深拷贝必 AV**：其 ops->copy=XClass_copy_base
+     期望数据是 XByteArray 对象——用裸字节缓冲打包再被
+     setConfigurationParameter 深拷贝即解引用假虚表。传接口名等字符串一期
+     直接不传（设备缺省 "can0"，XCanBusDevice.c 读侧对键的支持保留）。
+  ⑫ **Industry/Test 源列表是 GLOB_RECURSE（无 CONFIGURE_DEPENDS）**：新增
+     .c 不自动进构建——「编译通过」可能是文件根本没编（XCanIoModule.c 的
+     m_base 残留就是这么漏网的）。加文件后必须 build-hsf/reconfig.bat
+     （cmake -S -B）再 build。
+  ⑬ **GBK 混编文件不要往里加 UTF-8 中文**（XCanTest.c 实况）：新代码放
+     独立 UTF-8 文件（XCanIoModuleTest.c 先例），挂接行用纯 ASCII。
+  ⑭ **bat 脚本保持纯 ASCII**：Write 工具产出的 LF+UTF-8 中文注释行破坏
+     cmd 解析 ⇒ vcvars 没执行 ⇒ C1083 stdint.h（build_drive.bat 实锅；
+     LF 本身不是问题——纯 ASCII 的 LF bat 正常）。
+  ⑮ **CANopen 复核口径（工作流收尾）**：CANopenNode 清单七项
+     （NMT/SYNC/EMCY/PDO/SDO expedited/心跳消费/OD）全在位随子开关裁剪；
+     parseSdoReadResponse 对 0x40（e=0 s=0 无大小指示分段上传发起，CiA301
+     合法应答）判 false 是一期 fail-closed 正确行为；SDO 命令字
+     0x23/0x27/0x2B/0x2F 与 0x40 金样已锁；PDO COB-ID 视角
+     （收 0x180+/发 0x200+）不接反；XConsoleShellCan.c 的 xcc_error 曾有
+     heredoc 吃 \n 成真实换行的 C2001 地雷（已拆除，XCONSOLE_SHELL_CAN_ON=1
+     时即炸的口径）。
+- **中盛 CAN 模块联调：三类真机根修定版（2026-12-05）**：①**接收传输池**——
+  单 IN 传输架构在「应答帧+推送帧背靠背」时有重提交间隙丢帧（读指令间歇
+  无应答的根因）；改为 4 槽独立缓冲池（每槽独立 DMA 缓冲 + 完成回调解析
+  后立即重提交本槽，Linux gs_usb 驱动同款 RX URB 池架构），背靠背帧零丢
+  失窗口；②**发送 cookie 预登记**——cookie 必须在 USB 发送之前登记（同步
+  发送的泵等待期间本帧回显就可能被收割，登记滞后=自己的回显被当接收帧
+  交付，遮住真应答，读继电器恒 00 根因）；③**SamplePointKey 采样点配置
+  键**（XCanBusDevice.h 键 9，默认 875‰）——**中盛模块实测需 750‰**（875‰
+  下只能断续收帧：通讯灯闪但 CRC 失败无 ACK）。**多波特率扫描是自伤行为**：
+  错误波特率的帧会被模块收到但 CRC 失败 → 模块 TEC 暴涨进 BUS-OFF 保护
+  （不 ACK 不应答通讯灯不闪，断电才恢复）——探针已改单波特率 + 采样点
+  组合锁定。0xB3 主动上传间隔为**大端**（手册示例 10ms=0x00 0x0A），配置
+  后状态变化触发推送（无变化不推），已实测 inputSig 12→22 次。- **slcan 串口-CAN 后端 + 后端路由收口（2026-12-05 补全，跨平台）**：
+  ① **后端路由契约**（`Src/XCore/XDevice/XDeviceCanBackend.h`）：
+  `XDeviceCanBackendOps` 16 函数指针表（open/close/start/stop/send/receive/
+  getStatus/features/recoverBus/addFilter/removeFilter/clearFilters/
+  clearTxQueue/clearRxQueue/deleteContext/**createContext**）；
+  **路由函数 `XDeviceCanRouteBackend()` 定义在各平台钩子文件里**
+  （Windows=XDeviceCan_win32.c，两平台互斥编译、链接只此一份），带显眼
+  横幅注释，新增适配器=实现一份 ops + 在路由函数加一条匹配规则，上层零
+  改动。**门面 15 个 platform 钩子改为路由分发**（`XCanRouted{ops,backend}`
+  包装；gs_usb 实现一行没动，包成 ops 转发表）——改完 48/0 全绿 = 路由
+  不伤既有路径的 A/B 证据。
+  ② **slcan 本体在核心层**（`Src/XCore/XDevice/XDeviceCan_slcan.c/h`），
+  **内部全走框架 `XDeviceSerialPort`**（`XDevice_open(XDeviceType_Serial)`
+  + `XDevice_read/write`），零平台 API ⇒ Windows/Linux 同一份实现。目标名
+  路由规则：`slcan:` 前缀 / `COM*`（Windows）/ `/dev/tty*`、`tty*`（posix）
+  ⇒ slcan；其余（NULL/空/`can0`）⇒ 平台缺省（gs_usb / SocketCAN）。目标名
+  扩展语法：`COM5@921600` 指定串口波特率（缺省 115200，**串口波特率≠CAN
+  波特率**）、`COM5@115200@btr=032B` 显式 s 命令 BTR0/BTR1（按适配器晶振
+  自行计算，用于 S 码表采样点满足不了的场合，如中盛需 750‰）。
+  ③ **能力口径诚实报告（不假成功）**：SLCan 协议无 CAN 内部回环
+  （Loopback 请求明确拒）；S 码表（S0..S8=10k..1M，无 200k）固定采样点、
+  features() 不报 SamplePointConfiguration；位速率不在码表且无显式 BTR
+  **明确拒**（绝不猜"接近"值——错误波特率打崩模块进 BUS-OFF 的 2026-12-05
+  实锅口径）；无硬件过滤器（addFilter 返回 Unsupported）；发送=写入串口
+  即成功（`z` 应答收帧侧解包丢弃）。收帧=按 '\r' 切行 + 事件循环泵排干
+  （XAbstractEventDispatcher poll 回调同款），命令交换期间到达的帧行照常
+  入队一次不丢（读串口全程持队列锁，防两个读者撕行）。
+  ④ **回归锁**：`--test xcanio` 新增 1c 段 19 断言（S 码表映射/路由目标名
+  匹配/三种帧编码/编码负形（FD 长度 9、错误帧）/解析含时间戳附加忽略/
+  坏 hex、截断、非帧行拒/编码→解析往返）——纯软件零硬件，编过即锁。
+  **写测试的实锅**：期望串手写成 `t20120101AB`（多了组"01"）——编码正确
+  输出 `t201201AB\r`（t+3hex id+1hex len+数据）。判"编码错了"前先把
+  期望串按协议逐段拆一遍（id/len/data 各占几字符）。
+  ⑤ **GLOB 配置期固化**：Src/XCore 的 `file(GLOB_RECURSE)` 在配置期固化
+  文件清单 ⇒ 新增 .c 必须 `build-hsf\reconfig.bat` 重配置后才进构建
+  （只在 build_static 会看到"文件编译过但链接找不到符号"——本轮
+  `XDeviceCan_slcanBackend` LNK2019 的根因就是这个）。
+  ⑥ **内存长跑口径**：`io_relay_probe.exe mem [秒]`（缺省 3600）——
+  **只读命令口径**（2026-12-05 用户实锅教训：最初设计用适配器
+  LoopbackKey「自环」+ writeRelays 循环，被用户「一直在开关继电器，时间
+  长了会坏」当场抓包）。**根因：适配器「自环」≠ 总线隔离**——candleLight
+  是 STM32 bxCAN，LoopBack 模式自发自收但 **CAN_TX 仍然出线**（RM0091：
+  bxCAN LoopBack 把自己发的帧当收到的帧处理，同时照常驱动 TX 引脚）⇒
+  总线上的模块照常收到写继电器命令并吸放。「硬件无伤长跑/无伤验证」只能
+  用**无副作用命令**（readRelays/readInputs/readBaudCode 等 read 类），
+  **绝不用「写命令 + 自环」**——自环挡不住帧上线。相一（前 1/3 时长）每轮
+  create→connect→建删模块→只读 IO→断开→delete（全生命周期=泄漏高发面：
+  USB 句柄/接收传输池/在途回显表/信号连接/分发槽），相二常连接持续只读
+  轮询 + 每 5 轮建删模块；每轮采样 WS/Private、结束打印首末对比。
+  配套 `io_relay_probe.exe off <波特率>` = 单发「全关继电器」安全工具
+  （长跑/演示进程被杀没来得及收尾时用，只发一帧）。
+  **残留进程占适配器 ⇒ 新 connectDevice 报 err=3（ConnectionError）**——
+  "没插适配器"先查 `tasklist | grep io_relay_probe`（此前长跑进程没杀
+  干净，两轮实锅），杀干净再测。
+  ⑦ **内存泄漏根修：EXClass_Deinit 重载必须补 `XClass_Deinit_Parent`
+  （2026-12-05 一小时长跑实锅，框架级规矩）**：`XClassDeinit` 只调
+  vtable 里**最派生那一个** EXClass_Deinit 槽（XClass.c:20），**没有自动
+  基类链**——子类重载 deinit 就把基类 `VXObject_deinit` 顶掉，基类收尾
+  全丢。本锅：`XCanIoModule_deinit` 只做了 disconnect+setParent(NULL)，
+  缺 `XClass_Deinit_Parent(XObject, self)` ⇒ **惰性创建的信号槽管理器**
+  （`m_signalSlot`，首次参与信号连接时簿记建档：作为 receiver 建簿记、
+  作为 sender 建 signalMap）永不释放 ⇒ 每对象漏 ~400B，且**挂在管理器里
+  的自连接信号/连接一起漏**（探针连 relay/input 两自连接 ≈2.4KB/对象，
+  三段数字全部对上）。**A/B 定位法（verify/can/io_relay_probe.c mem 模式
+  两个开关）**：`mem <秒> <reads0/1> <modCyc0/1>` 三组 100 秒对比斜率——
+  只读收发（reads=1,modCyc=0）零增长 ⇒ 排除收发路径；模块建删
+  （reads=0,modCyc=1）线性涨 ⇒ 锁定生命周期；再 env MEM_NO_SELFSIG 去掉
+  自连接二分出「管理器+连接」的构成。**量测要用 `XMemory_statistics_2
+  (XMEMORY_TYPE_SYSTEM).systemBytes`（liveHeap，框架 System 槽内嵌记账）
+  而不是 Private bytes**——后者混入 CRT 保留/碎片噪声，liveHeap 才是
+  「真没释放」的字节数。修后 B 用例 1591 轮 liveHeap 钉死 211.1KB 零增长。
+  **规矩：凡 `XVTABLE_OVERLOAD_DEFAULT(EXClass_Deinit, …)` 的子类，deinit
+  末尾必须 `XClass_Deinit_Parent(XObject, obj)`**（XCanBusDevice/
+  XCanOpenMaster/XCanOpenSdoReply/SdoClient 都有，本轮就 XCanIoModule 漏
+  了——新写 XObject 派生类带 deinit 重载时照抄）。
+  ⑧ **裸环境 `deleteLater` 不释放（Qt 口径，非框架 bug，2026-12-05 长跑
+  第二枪）**：修完 ⑦ 复测生命周期相仍涨——二分到 **`deleteLater` 链**：
+  `XDeferredDeleteEvent_shouldDeliver`（XEvent.c:458，逐字对齐 Qt 6.8）只
+  在「eventLevel > currentLevel」或「外层循环已进 + 显式请求」时放行；
+  **裸泵环境（只有 `processEventsWithMaxTime`，loopLevel 恒 0）⇒
+  DeferredDelete 事件永不投递 ⇒ deleteLater 的对象整个漏掉**（门面
+  ~0.7KB/个，`MEM_DIRECT_DELETE=1` 走立即 XClassDelete 即零泄漏实证）。
+  `processEvents` 泵不投 DeferredDelete 是 **Qt 语义**（6.8 qobject.cpp
+  同口径），不是框架缺陷——**裸环境要真释放：要么直接 `XClassDelete`，
+  要么泵后补 `XCoreApplication_sendPostedEvents(NULL,
+  XEVENT_TYPE_DEFERRED_DELETE)` 显式冲刷**（`explicitlyRequested` 门禁
+  在这条路径放行）。坑在惯性：测试代码里「deleteLater + 泵几拍」的写法
+  到处都是（xcanio 探针同款），**"看着删了"其实对象一直在**——进程退出
+  不爆、短测试量不出，只有长跑 liveHeap 曲线抓得住。
+  **mem 模式的 A/B 开关家族**（verify/can/io_relay_probe.c，env 门控）：
+  `mem <秒> <reads> <modCyc>` 两参相 + `MEM_NO_CONNECT`（跳过连硬件）+
+  `MEM_NO_CFG`（跳过配置参数）+ `MEM_DIRECT_DELETE`（立即删除）+
+  `MEM_NO_SELFSIG`（跳过模块自信号连接）——每轮 liveHeap 打点，
+  0.5~2KB/轮的泄漏百发百中。

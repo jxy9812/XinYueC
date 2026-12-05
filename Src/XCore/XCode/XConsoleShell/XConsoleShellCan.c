@@ -56,7 +56,7 @@ static XConsoleShellCanSlot* xcc_find_slot(XConsoleShell* shell,
     if (!shell || !channel) return NULL;
     for (i = 0u; i < XCONSOLE_SHELL_CAN_SLOT_CAPACITY; ++i) {
         XConsoleShellCanSlot* slot = &shell->m_canSlots[i];
-        if (slot->can && slot->controller == channel->m_controller &&
+        if (slot->fd != XFD_INVALID && slot->controller == channel->m_controller &&
             slot->channel == channel->m_channel)
             return slot;
     }
@@ -97,25 +97,17 @@ static XConsoleResult xcc_denied(XConsoleShell* shell)
 }
 
 static XConsoleResult xcc_error(XConsoleShell* shell, const char* operation,
-                                const XCan* can)
+                                XFd fd)
 {
     char line[160];
-    XCanError error = can ? XCan_lastError(can) : XCanError_Unknown;
-    int32_t nativeError = can ? XCan_nativeError(can) : 0;
-    int written = XSnprintf(line, sizeof(line), "can: %s: %s (本机错误=%d)\n",
-                           operation ? operation : "操作",
-                           XCan_errorString(error), (int)nativeError);
+    int err = fd != XFD_INVALID ? (int)XDevice_lastError(fd) : 0;
+    int written = XSnprintf(line, sizeof(line), "can: %s: 失败 (err=%d)\n",
+                           operation ? operation : "操作", err);
     if (written < 0 || (size_t)written >= sizeof(line) ||
         !XConsoleShell_writeUtf8(shell, line))
         return XConsoleResult_IoError;
-    if (error == XCanError_InvalidArgument) return XConsoleResult_InvalidArgument;
-    if (error == XCanError_Unsupported) return XConsoleResult_NotSupported;
-    if (error == XCanError_PermissionDenied) return XConsoleResult_PermissionDenied;
-    if (error == XCanError_Busy || error == XCanError_Underrun ||
-        error == XCanError_Overflow)
-        return XConsoleResult_ResourceLimit;
-    if (error == XCanError_Timeout || error == XCanError_WouldBlock)
-        return XConsoleResult_Ok;
+    if (err == (int)XDeviceError_InvalidArgument) return XConsoleResult_InvalidArgument;
+    if (err == (int)XDeviceError_PermissionDenied) return XConsoleResult_PermissionDenied;
     return XConsoleResult_Failed;
 }
 
@@ -237,7 +229,7 @@ static bool xcc_apply_open_options(XCanConfig* config,
             return false;
         }
     }
-    config->m_channel.m_name = hasName ? name : NULL;
+    (void)hasName;   /* 通道名已由调用方写入槽位缓存 */
     return true;
 }
 
@@ -256,7 +248,6 @@ static int xcc_list(XConsoleShell* shell, XConsoleShellSession* session,
         return XConsoleResult_IoError;
     for (i = 0u; i < XCONSOLE_SHELL_CAN_SLOT_CAPACITY; ++i) {
         XConsoleShellCanSlot* slot = &shell->m_canSlots[i];
-        XCanConfig config = XCAN_CONFIG_INIT;
         char line[160];
         int written;
         XCanBusState state = XCanBusState_Unknown;
@@ -264,19 +255,19 @@ static int xcc_list(XConsoleShell* shell, XConsoleShellSession* session,
         channel.m_controller = slot->controller;
         channel.m_channel = slot->channel;
         channel.m_name = slot->name;
-        if (!slot->can || !xcc_authorized(shell, session,
+        if (slot->fd == XFD_INVALID || !xcc_authorized(shell, session,
                 &channel,
                 XConsoleShellCanOperation_List, false))
             continue;
-        if (XCan_getConfig(slot->can, &config)) {
+        {
             XCanStatus status;
-            if (XCan_getStatus(slot->can, &status)) state = status.m_state;
+            if (XDeviceCan_getStatus(slot->fd, &status)) state = status.m_state;
         }
         written = XSnprintf(line, sizeof(line), "%5u %5u %-28s %-4s %-5s %s\n",
                            slot->controller, slot->channel,
                            slot->name[0] ? slot->name : "-",
-                           XCan_isOpen(slot->can) ? "yes" : "no",
-                           XCan_isStarted(slot->can) ? "yes" : "no",
+                           "yes",
+                           slot->started ? "yes" : "no",
                            xcc_state_text(state));
         if (written < 0 || (size_t)written >= sizeof(line) ||
             !XConsoleShell_writeUtf8(shell, line)) return XConsoleResult_IoError;
@@ -292,9 +283,10 @@ static int xcc_list(XConsoleShell* shell, XConsoleShellSession* session,
 static int xcc_open(XConsoleShell* shell, XConsoleShellSession* session,
                     int argc, const char* const* argv, void* userData)
 {
-    XCanConfig config = XCAN_CONFIG_INIT;
+    XDeviceCanOpenOptions options;
     XCanChannel channel;
     XConsoleShellCanSlot* slot;
+    int openError = 0;
     (void)userData;
     if (!shell || !session || argc < 2 ||
         !xcc_parse_channel(argv[0], argv[1], &channel))
@@ -310,26 +302,25 @@ static int xcc_open(XConsoleShell* shell, XConsoleShellSession* session,
         return XConsoleShell_writeUtf8(shell, "can: 打开: 槽位已满\n")
                    ? XConsoleResult_ResourceLimit : XConsoleResult_IoError;
     }
-    if (!xcc_apply_open_options(&config, slot->name, sizeof(slot->name),
+    XDeviceCanOpenOptions_init(&options);
+    if (!xcc_apply_open_options(&options, slot->name, sizeof(slot->name),
                                 argc, argv, 2))
         return XConsoleResult_InvalidArgument;
-    config.m_channel.m_controller = channel.m_controller;
-    config.m_channel.m_channel = channel.m_channel;
-    slot->can = XCan_create(&config);
-    if (!slot->can) {
+    options.m_channel = channel.m_channel;
+    slot->fd = XDeviceCan_open(&options, &openError);
+    if (slot->fd == XFD_INVALID) {
         slot->name[0] = '\0';
-        return XConsoleShell_writeUtf8(shell, "can: 打开: 创建失败\n")
-                   ? XConsoleResult_Failed : XConsoleResult_IoError;
+        {
+            char line[128];
+            XSnprintf(line, sizeof(line), "can: 打开: 失败 (err=%d)\n", openError);
+            (void)XConsoleShell_writeUtf8(shell, line);
+        }
+        return XConsoleResult_Failed;
     }
-    if (!XCan_open(slot->can)) {
-        XConsoleResult result = xcc_error(shell, "打开", slot->can);
-        XCan_delete(slot->can);
-        slot->can = NULL;
-        slot->name[0] = '\0';
-        return result;
-    }
+    slot->options = options;
     slot->controller = channel.m_controller;
     slot->channel = channel.m_channel;
+    slot->started = true;   /* 门面 open 即启动参与总线 */
     return XConsoleShell_writeUtf8(shell, "can: 打开: 成功\n")
                ? XConsoleResult_Ok : XConsoleResult_IoError;
 }
@@ -349,7 +340,7 @@ static int xcc_close(XConsoleShell* shell, XConsoleShellSession* session,
     if (!slot) return xcc_missing(shell, "关闭");
     if (!xcc_authorized(shell, session, &channel,
                         XConsoleShellCanOperation_Close, true)) return xcc_denied(shell);
-    XCan_delete(slot->can);
+    XDeviceCan_canClose(slot->fd);
     memset(slot, 0, sizeof(*slot));
     return XConsoleShell_writeUtf8(shell, "can: 关闭: 成功\n")
                ? XConsoleResult_Ok : XConsoleResult_IoError;
@@ -369,7 +360,8 @@ static int xcc_start(XConsoleShell* shell, XConsoleShellSession* session,
     if (!slot) return xcc_missing(shell, "启动");
     if (!xcc_authorized(shell, session, &channel,
                         XConsoleShellCanOperation_Start, true)) return xcc_denied(shell);
-    if (!XCan_start(slot->can)) return xcc_error(shell, "启动", slot->can);
+    if (!XDeviceCan_start(slot->fd)) return xcc_error(shell, "启动", slot->fd);
+    slot->started = true;
     return XConsoleShell_writeUtf8(shell, "can: 启动: 成功\n")
                ? XConsoleResult_Ok : XConsoleResult_IoError;
 }
@@ -388,7 +380,8 @@ static int xcc_stop(XConsoleShell* shell, XConsoleShellSession* session,
     if (!slot) return xcc_missing(shell, "停止");
     if (!xcc_authorized(shell, session, &channel,
                         XConsoleShellCanOperation_Stop, true)) return xcc_denied(shell);
-    XCan_stop(slot->can);
+    XDeviceCan_stop(slot->fd);
+    slot->started = false;
     return XConsoleShell_writeUtf8(shell, "can: 停止: 成功\n")
                ? XConsoleResult_Ok : XConsoleResult_IoError;
 }
@@ -423,7 +416,6 @@ static int xcc_info(XConsoleShell* shell, XConsoleShellSession* session,
 {
     XCanChannel channel;
     XConsoleShellCanSlot* slot;
-    XCanConfig config = XCAN_CONFIG_INIT;
     XCanStatus status;
     char line[400];
     int written;
@@ -434,8 +426,7 @@ static int xcc_info(XConsoleShell* shell, XConsoleShellSession* session,
             XConsoleShellCanOperation_Info, &slot, &channel);
         if (result != XConsoleResult_Ok) return result;
     }
-    if (!XCan_getConfig(slot->can, &config)) return xcc_error(shell, "查询配置", slot->can);
-    if (!XCan_getStatus(slot->can, &status)) {
+    if (!XDeviceCan_getStatus(slot->fd, &status)) {
         memset(&status, 0, sizeof(status));
         status.m_state = XCanBusState_Unknown;
         status.m_receiveErrorCount = UINT32_MAX;
@@ -449,16 +440,15 @@ static int xcc_info(XConsoleShell* shell, XConsoleShellSession* session,
         "state=%s rx-errors=%u tx-errors=%u rx-pending=%u tx-pending=%u\n"
         "features=0x%08x error=%s native=%d\n",
         channel.m_controller, channel.m_channel, slot->name[0] ? slot->name : "-",
-        XCan_isOpen(slot->can) ? "yes" : "no",
-        XCan_isStarted(slot->can) ? "yes" : "no",
-        xcc_format_text(config.m_frameFormat), xcc_mode_text(config.m_mode),
-        config.m_nominalTiming.m_bitrate, config.m_dataTiming.m_bitrate,
-        (unsigned)config.m_flags, xcc_state_text(status.m_state),
+        "yes",
+        slot->started ? "yes" : "no",
+        xcc_format_text(slot->options.m_frameFormat), xcc_mode_text(slot->options.m_mode),
+        slot->options.m_bitrate, 0u,
+        (unsigned)slot->options.m_flags, xcc_state_text(status.m_state),
         status.m_receiveErrorCount, status.m_transmitErrorCount,
         status.m_rxPending, status.m_txPending,
-        (unsigned)XCan_features(slot->can),
-        XCan_errorString(XCan_lastError(slot->can)),
-        (int)XCan_nativeError(slot->can));
+        (unsigned)XDeviceCan_features(slot->fd),
+        "n/a", (int)XDevice_lastError(slot->fd));
     return written > 0 && (size_t)written < sizeof(line) &&
                    XConsoleShell_writeUtf8(shell, line)
                ? XConsoleResult_Ok : XConsoleResult_IoError;
@@ -481,7 +471,7 @@ static int xcc_status(XConsoleShell* shell, XConsoleShellSession* session,
             XConsoleShellCanOperation_Status, &slot, &channel);
         if (result != XConsoleResult_Ok) return result;
     }
-    if (!XCan_getStatus(slot->can, &status)) return xcc_error(shell, "查询状态", slot->can);
+    if (!XDeviceCan_getStatus(slot->fd, &status)) return xcc_error(shell, "查询状态", slot->fd);
     written = XSnprintf(line, sizeof(line),
                        "can %u:%u state=%s rx-errors=%u tx-errors=%u "
                        "rx-pending=%u tx-pending=%u flags=0x%08x\n",
@@ -589,13 +579,13 @@ static int xcc_send(XConsoleShell* shell, XConsoleShellSession* session,
     if (!slot) return xcc_missing(shell, "发送");
     if (!xcc_authorized(shell, session, &channel,
                         XConsoleShellCanOperation_Send, true)) return xcc_denied(shell);
-    result = XCan_send(slot->can, &frame, timeout);
+    result = XDeviceCan_send(slot->fd, &frame, timeout);
     if (result == XCanIoResult_Success)
         return XConsoleShell_writeUtf8(shell, "can: 发送: 成功\n")
                    ? XConsoleResult_Ok : XConsoleResult_IoError;
     if (result == XCanIoResult_Timeout || result == XCanIoResult_WouldBlock)
-        return xcc_error(shell, "发送", slot->can);
-    return xcc_error(shell, "发送", slot->can);
+        return xcc_error(shell, "发送", slot->fd);
+    return xcc_error(shell, "发送", slot->fd);
 }
 #endif
 
@@ -630,14 +620,14 @@ static int xcc_receive(XConsoleShell* shell, XConsoleShellSession* session,
                         XConsoleShellCanOperation_Receive, false)) return xcc_denied(shell);
     while (received < count) {
         XCanFrame frame = XCAN_FRAME_INIT;
-        XCanIoResult result = XCan_receive(slot->can, &frame, timeout);
+        XCanIoResult result = XDeviceCan_receive(slot->fd, &frame, timeout);
         if (result == XCanIoResult_Success) {
             xcc_print_frame(shell, &frame);
             ++received;
         } else if (result == XCanIoResult_Timeout || result == XCanIoResult_WouldBlock) {
-            return received ? XConsoleResult_Ok : xcc_error(shell, "接收", slot->can);
+            return received ? XConsoleResult_Ok : xcc_error(shell, "接收", slot->fd);
         } else {
-            return xcc_error(shell, "接收", slot->can);
+            return xcc_error(shell, "接收", slot->fd);
         }
     }
     return XConsoleResult_Ok;
@@ -657,7 +647,7 @@ static int xcc_recover(XConsoleShell* shell, XConsoleShellSession* session,
     if (!slot) return xcc_missing(shell, "恢复");
     if (!xcc_authorized(shell, session, &channel,
                         XConsoleShellCanOperation_Recover, true)) return xcc_denied(shell);
-    if (!XCan_recoverBus(slot->can)) return xcc_error(shell, "恢复", slot->can);
+    if (!XDeviceCan_recoverBus(slot->fd)) return xcc_error(shell, "恢复", slot->fd);
     return XConsoleShell_writeUtf8(shell, "can: 恢复: 成功\n")
                ? XConsoleResult_Ok : XConsoleResult_IoError;
 }
@@ -715,7 +705,7 @@ static int xcc_filter_add(XConsoleShell* shell, XConsoleShellSession* session,
     if (!slot) return xcc_missing(shell, "添加过滤器");
     if (!xcc_authorized(shell, session, &channel,
                         XConsoleShellCanOperation_Filter, true)) return xcc_denied(shell);
-    if (!XCan_addFilter(slot->can, &filter, &filterId)) return xcc_error(shell, "添加过滤器", slot->can);
+    if (!XDeviceCan_addFilter(slot->fd, &filter, &filterId)) return xcc_error(shell, "添加过滤器", slot->fd);
     written = XSnprintf(line, sizeof(line), "can: 过滤器添加: id=%u\n", filterId);
     return written > 0 && (size_t)written < sizeof(line) &&
                    XConsoleShell_writeUtf8(shell, line)
@@ -736,7 +726,7 @@ static int xcc_filter_remove(XConsoleShell* shell, XConsoleShellSession* session
     if (!slot) return xcc_missing(shell, "删除过滤器");
     if (!xcc_authorized(shell, session, &channel,
                         XConsoleShellCanOperation_Filter, true)) return xcc_denied(shell);
-    if (!XCan_removeFilter(slot->can, filterId)) return xcc_error(shell, "删除过滤器", slot->can);
+    if (!XDeviceCan_removeFilter(slot->fd, filterId)) return xcc_error(shell, "删除过滤器", slot->fd);
     return XConsoleShell_writeUtf8(shell, "can: 过滤器移除: 成功\n")
                ? XConsoleResult_Ok : XConsoleResult_IoError;
 }
@@ -753,7 +743,7 @@ static int xcc_filter_clear(XConsoleShell* shell, XConsoleShellSession* session,
     if (!slot) return xcc_missing(shell, "清空过滤器");
     if (!xcc_authorized(shell, session, &channel,
                         XConsoleShellCanOperation_Filter, true)) return xcc_denied(shell);
-    XCan_clearFilters(slot->can);
+    XDeviceCan_clearFilters(slot->fd);
     return XConsoleShell_writeUtf8(shell, "can: 过滤器清空: 成功\n")
                ? XConsoleResult_Ok : XConsoleResult_IoError;
 }
@@ -783,7 +773,8 @@ void XConsoleShellCan_deinit(XConsoleShell* shell)
     size_t i;
     if (!shell) return;
     for (i = 0u; i < XCONSOLE_SHELL_CAN_SLOT_CAPACITY; ++i) {
-        if (shell->m_canSlots[i].can) XCan_delete(shell->m_canSlots[i].can);
+        if (shell->m_canSlots[i].fd != XFD_INVALID)
+            XDeviceCan_canClose(shell->m_canSlots[i].fd);
         memset(&shell->m_canSlots[i], 0, sizeof(shell->m_canSlots[i]));
     }
     shell->m_canAuthorize = NULL;

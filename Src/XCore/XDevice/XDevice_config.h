@@ -82,6 +82,27 @@
 #define XDEVICE_WIFI_ON 1
 #endif
 
+/** @brief CAN 总线设备开关（帧语义设备；门面 Src/XCore/XDevice/XDeviceCan.h）。
+ * @details 平台实现由 XDEVICE_CAN_PLATFORM_ON 选择：
+ *            - Windows：Drive/windows/Device/Can/XDeviceCan_win32.c
+ *              （candleLight/gs_usb + 常驻异步读）
+ *            - 其它平台：Drive/Unsupported/.../XDeviceCan_unsupported.c
+ *              安全桩（open 明确失败，不误报成功）。 */
+#ifndef XDEVICE_CAN_ON
+#define XDEVICE_CAN_ON 1
+#endif
+
+/** @brief CAN 平台钩子是否已有真实实现（Windows 桌面=gs_usb 后端）。 */
+#ifndef XDEVICE_CAN_PLATFORM_ON
+#if XPLATFORM_WINDOWS
+#define XDEVICE_CAN_PLATFORM_ON 1      /* gs_usb（candleLight USB 适配器） */
+#elif XPLATFORM_POSIX && defined(__linux__)
+#define XDEVICE_CAN_PLATFORM_ON 1      /* SocketCAN（RK3568 等板端 can0） */
+#else
+#define XDEVICE_CAN_PLATFORM_ON 0
+#endif
+#endif
+
 /* ==========================================================================
  * 二、设备容量配置
  * ========================================================================== */

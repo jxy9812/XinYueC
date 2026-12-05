@@ -635,3 +635,7 @@ verify/webui/shots*/
 # 一次性验证产物（GPU/VK 门禁截图、内存探针 CSV）不入库
 verify/vk_gate/*.png
 verify/*.csv
+
+# CAN/USB 探针运行日志与源码树误生成的安装脚本
+verify/can/*.log
+Library/*/cmake_install.cmake

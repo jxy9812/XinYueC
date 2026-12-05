@@ -200,11 +200,28 @@ typedef struct XDeviceUsbDeviceSelector
     uint8_t m_deviceProtocol;       /**< 协议；0xff 表示任意。 */
     uint32_t m_index;               /**< 第 N 个匹配项，从 0 开始。 */
     const char* m_serialNumber_utf8;/**< UTF-8 序列号；借用，可为 NULL。 */
+    /** @brief 设备接口类 GUID（16 字节，微软 GUID 内存布局：前 3 字段小端、
+     *          后 8 字节原序）。全 0 = 不按接口类过滤（走平台缺省枚举）。
+     *  @details 用于打开"绑定 WinUSB/libusbK 但使用自定义设备接口类"的设备，
+     *           例如 candleLight/gs_usb CAN 适配器（接口类
+     *           {c15b4308-04d3-11e6-b3ea-6057189e6443}）——这类设备不在
+     *           USB 标准设备/HID/COM 三大缺省枚举类内，必须按接口类 GUID 找。
+     *           跨平台用 16 字节数组表达，避免把 Windows GUID 类型引入公共头。 */
+    uint8_t m_interfaceGuid[16];
 } XDeviceUsbDeviceSelector;
 
 /** @brief 设备匹配条件安全默认值。 */
 #define XDEVICE_USB_DEVICE_SELECTOR_INIT \
-    { 0u, 0u, 0u, 0xffu, 0xffu, 0xffu, 0u, (const char*)0 }
+    { 0u, 0u, 0u, 0xffu, 0xffu, 0xffu, 0u, (const char*)0, { 0u } }
+
+/** @brief 判断设备匹配条件是否指定了自定义接口类 GUID。 */
+static inline bool XDeviceUsbSelector_hasInterfaceGuid(const XDeviceUsbDeviceSelector* selector)
+{
+    if (!selector) return false;
+    for (int i = 0; i < 16; ++i)
+        if (selector->m_interfaceGuid[i] != 0u) return true;
+    return false;
+}
 
 /** @brief 已枚举设备的稳定信息快照。 */
 typedef struct XDeviceUsbDeviceInfo

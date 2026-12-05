@@ -1,48 +1,39 @@
-﻿/**
- * @file       XCan.h
- * @brief      CAN 总线平台抽象接口。
- * @details    本接口没有 Qt 对齐对象。本文件定义 STM32、ESP32、Windows 和
- *             Linux CAN 后端共同遵守的纯函数式接口。公共层只依赖逻辑通道、
- *             CAN 帧、位时序、过滤器、
- *             总线状态和不透明句柄，不包含 STM32 HAL、ESP-IDF、SocketCAN、
- *             Win32 或第三方 CAN 适配器头文件。
- *
- *             STM32 后端可以映射到 bxCAN 或 FDCAN，ESP32 后端可以映射到
- *             TWAI/CAN 控制器，Linux 后端可以映射到 SocketCAN，Windows 后端
- *             可以映射到供应商 CAN 驱动或 CAN 适配器 SDK。具体硬件和驱动不
- *             支持的能力必须通过 XCan_features 报告，并返回
- *             XCanError_Unsupported，不能静默改变调用者请求。
- *
- *             本接口默认覆盖 Classical CAN 和 CAN FD。具体后端可只实现
- *             Classical CAN；CAN FD、位速率配置、硬件过滤器、事件回调等
- *             能力都必须由后端明确报告。句柄不支持拷贝、移动或直接释放，
- *             应始终使用 XCan_create、XCan_close 和 XCan_delete 管理生命周期。
- */
-#ifndef XCAN_H
-#define XCAN_H
-
-#include <stdbool.h>
-#include <stddef.h>
-#include <stdint.h>
-
-#ifdef __cplusplus
-extern "C" {
-#endif
-
-/** @brief CAN 控制器不透明句柄；具体结构由平台后端定义。 */
-typedef struct XCan XCan;
-
 /**
- * @brief CAN 原生句柄类型。
- * @details Linux 通常返回 SocketCAN 文件描述符，Windows 通常返回供应商
- *          适配器句柄，STM32/ESP32 可以返回控制器或驱动对象的借用地址。
- *          调用者不能关闭、释放或修改该句柄。
+ * @file       XDeviceCan.h
+ * @brief      CAN 总线统一设备类（XDevice 体系；统一 XFd 文件描述符管理）。
+ * @details    分层（跨平台框架只碰本头的 XFd 门面，零平台感知）：
+ *
+ *               业务（任意平台）
+ *                 -> XDeviceCan（本文件：平台无关骨架 + 数据类型 + 钩子声明）
+ *                    -> Drive/<平台>/Device/Can/XDeviceCan_<平台>.c（钩子实现；
+ *                       Windows 为 candleLight/gs_usb + 常驻异步读）
+ *                    -> Drive/Unsupported/.../XDeviceCan_unsupported.c（安全桩）
+ *
+ *             CAN 是**帧语义**设备：read/write 字节流虚槽不重载，帧收发与
+ *             控制统一走 XDevice_control 命令（同 XDeviceUsbHost 把控制传
+ *             输做成命令的口径），并配便捷函数直发。
+ *
+ *             接收为常驻异步模型（Windows 平台）：start 后 USB 读请求常挂
+ *             设备，数据到达即由完成回调解析入队（零轮询），receive 只消费
+ *             软件队列（锁内微秒级），空队列在信号量上限时/无限等待。
+ *
+ *             数据类型沿用原 XCan 平台契约的命名（XCAN_* 宏 / XCanFrame 等，
+ *             2026-12-02 自 Src/XCore/XPlatform/XCan.h 按实际消费合并——
+ *             去掉不透明句柄/原生句柄/无消费宏与废弃函数声明），**平台差异
+ *             全部收敛为 XDeviceCan_platform* 钩子**（本文件尾部声明，由
+ *             Drive 侧实现；本文件只声明不实现）。
  */
-typedef intptr_t XCanNativeHandle;
+#ifndef XDEVICECAN_H
+#define XDEVICECAN_H
 
-/** @brief 无效的 CAN 原生句柄。 */
-#define XCAN_INVALID_NATIVE_HANDLE ((XCanNativeHandle)-1)
+#include "XDevice.h"
+#include "XDevice_config.h"
 
+#if XDEVICE_ON && XDEVICE_CAN_ON
+
+/* ==========================================================================
+ * 常量（自原 XCan 平台契约按需合并）
+ * ========================================================================== */
 /** @brief Classical CAN 最大有效负载长度，单位字节。 */
 #define XCAN_CLASSIC_DATA_LENGTH 8u
 
@@ -64,6 +55,9 @@ typedef intptr_t XCanNativeHandle;
 /** @brief 添加过滤器后端自动分配过滤器标识时返回的无效值。 */
 #define XCAN_INVALID_FILTER_ID UINT32_MAX
 
+/* ==========================================================================
+ * 数据类型（自原 XCan 平台契约按需合并）
+ * ========================================================================== */
 /**
  * @brief CAN 帧标识符格式。
  */
@@ -251,8 +245,7 @@ typedef enum XCanCallbackContext {
  * @details controller 和 channel 由板级配置或平台后端定义。Linux 可以将
  *          name 映射为 SocketCAN 接口名，例如 can0；Windows 可以将 name
  *          映射为供应商适配器通道；STM32/ESP32 通常使用 controller 和
- *          channel 数字。name 只在 XCan_create 调用期间借用，后端如需保存
- *          必须复制内容。
+ *          channel 数字。name 仅作展示用途，后端不需要保存。
  */
 typedef struct XCanChannel {
     uint32_t m_controller; /**< CAN 控制器逻辑编号。 */
@@ -399,333 +392,156 @@ typedef struct XCanEvent {
  * @param userData 注册回调时传入的用户数据；后端只借用，不负责释放。
  * @return 无。中断上下文中不得调用可能阻塞的 API。
  */
-typedef void (*XCanEventCallback)(XCan* can, const XCanEvent* event, void* userData);
-
-/**
- * @brief 返回 CAN FD DLC 对应的实际数据长度。
- * @param dlc 0 到 15 的 CAN FD DLC。
- * @return 对应的实际数据长度；dlc 大于 15 时返回 0。
- */
-static inline size_t XCan_lengthFromDlc(uint8_t dlc)
-{
-    static const uint8_t lengths[] = { 0u, 1u, 2u, 3u, 4u, 5u, 6u, 7u,
-                                       8u, 12u, 16u, 20u, 24u, 32u, 48u, 64u };
-    return dlc < sizeof(lengths) ? lengths[dlc] : 0u;
-}
-
-/**
- * @brief 将实际数据长度转换为可承载该长度的 CAN FD DLC。
- * @param length 实际数据长度，范围为 0 到 64。
- * @return 可承载该长度的 DLC；长度大于 64 时返回 XCAN_DLC_AUTO。
- * @note 9 到 11、13 到 15、17 到 19、21 到 23、25 到 31、33 到 47 和
- *       49 到 63 字节会向上取 CAN FD 允许的下一个数据长度。后端发送时应
- *       将补齐字节置为 0，或按后端约定处理。
- */
-static inline uint8_t XCan_dlcFromLength(size_t length)
-{
-    static const uint8_t lengths[] = { 0u, 1u, 2u, 3u, 4u, 5u, 6u, 7u,
-                                       8u, 12u, 16u, 20u, 24u, 32u, 48u, 64u };
-    size_t i;
-    if (length > XCAN_FD_DATA_LENGTH) return XCAN_DLC_AUTO;
-    for (i = 0u; i < sizeof(lengths); ++i) {
-        if (length <= lengths[i]) return (uint8_t)i;
-    }
-    return XCAN_DLC_AUTO;
-}
-
+typedef void (*XCanEventCallback)(void* can, const XCanEvent* event, void* userData);
 /**
  * @brief CAN 默认控制器配置。
  * @details 默认使用逻辑通道 0、500 kbit/s Classical CAN、正常模式和后端
  *          默认队列。使用该宏初始化后，调用者仍应根据实际硬件修改通道。
  */
-#define XCAN_CONFIG_INIT                                                    \
-    {                                                                       \
-        { 0u, 0u, NULL }, XCanFrameFormat_Classical, XCanMode_Normal,       \
-        { 500000u, 0u, 0u, 0u, 0u, 0u },                                    \
-        { 0u, 0u, 0u, 0u, 0u, 0u }, 0u, 0u, 0u, XCanConfigFlag_None,         \
-        { 0u, 0u }                                                          \
-    }
+#define XCAN_CONFIG_INIT                                                        {                                                                               { 0u, 0u, NULL }, XCanFrameFormat_Classical, XCanMode_Normal,               { 500000u, 0u, 0u, 0u, 0u, 0u },                                            { 0u, 0u, 0u, 0u, 0u, 0u }, 0u, 0u, 0u, XCanConfigFlag_None,                { 0u, 0u }                                                              }
 
 /**
  * @brief CAN 数据帧默认值。
  * @details 默认创建标准 Classical CAN 数据帧，标识符为 0，数据长度为 0，
  *          DLC 由后端自动计算，时间戳标记为不可用。
  */
-#define XCAN_FRAME_INIT                                                      \
-    {                                                                       \
-        0u, XCanIdFormat_Standard, XCanFrameType_Data, XCanFrameFlag_None,  \
-        0u, XCAN_DLC_AUTO, { 0u, 0u }, XCAN_TIMESTAMP_INVALID,               \
-        { 0u }                                                               \
-    }
+#define XCAN_FRAME_INIT                                                          {                                                                               0u, XCanIdFormat_Standard, XCanFrameType_Data, XCanFrameFlag_None,          0u, XCAN_DLC_AUTO, { 0u, 0u }, XCAN_TIMESTAMP_INVALID,                      { 0u }                                                                  }
 
 /**
  * @brief CAN 掩码过滤器默认值。
  * @details 默认匹配指定标识符格式下的全部帧；调用者可以设置 m_id 和
  *          m_mask，将匹配范围收窄到目标标识符。
  */
-#define XCAN_FILTER_INIT                                                     \
-    { 0u, 0u, XCanIdFormat_Standard, XCanFilterFrameType_All,               \
-      XCanFilterFlag_None }
+#define XCAN_FILTER_INIT                                                         { 0u, 0u, XCanIdFormat_Standard, XCanFilterFrameType_All,                      XCanFilterFlag_None }
 
-/* =========================================================================
- * 生命周期和控制器状态
- * ========================================================================= */
+/* ==========================================================================
+ * 设备类专有（属性 / 命令 / 打开选项 / 上下文 / 类四件套 / 便捷 API）
+ * ========================================================================== */
+/** @brief 专有属性（从 XDeviceProperty_Count 起编号）。 */
+typedef enum {
+    XDeviceCanProperty_BitRate = XDeviceProperty_Count,   /**< 位速率 bps（uint32）。 */
+    XDeviceCanProperty_SamplePoint,                       /**< 采样点千分比（uint16）。 */
+    XDeviceCanProperty_Mode,                              /**< XCanMode（int）。 */
+    XDeviceCanProperty_FrameFormat,                       /**< XCanFrameFormat（int）。 */
+    XDeviceCanProperty_ChannelIndex,                      /**< 逻辑通道号（uint32）。 */
+    XDeviceCanProperty_Status                             /**< XCanStatus 值。 */
+} XDeviceCanProperty;
 
-/**
- * @brief 创建一个尚未打开 CAN 控制器资源的句柄。
- * @param config 初始配置；借用，函数会复制内容，不能为 NULL。
- * @return 新 CAN 句柄；失败返回 NULL，成功后必须使用 XCan_delete 释放。
- * @note create 只创建软件句柄，不保证已经占用控制器或配置硬件；必须显式
- *       调用 XCan_open 和 XCan_start。后端如果在 create 中准备资源，也必须
- *       保持 open/close/start/stop 的可观察语义一致。
- */
-XCan* XCan_create(const XCanConfig* config);
+/** @brief 专有命令（从 XDeviceCommand_Count 起编号；XDevice_control 分派）。 */
+typedef enum {
+    XDeviceCanCommand_Start = XDeviceCommand_Count,       /* 启动参与总线。 */
+    XDeviceCanCommand_Stop,                               /* 停发 RESET。 */
+    XDeviceCanCommand_SendFrame,        /* in: const XCanFrame*, int32_t timeoutMs。 */
+    XDeviceCanCommand_ReceiveFrame,     /* in: int32_t timeoutMs; out: XCanFrame*, XCanIoResult*。 */
+    XDeviceCanCommand_AddFilter,        /* in: const XCanFilter*; out: uint32_t*。 */
+    XDeviceCanCommand_RemoveFilter,     /* in: uint32_t filterId。 */
+    XDeviceCanCommand_RecoverBus,       /* Bus Off 恢复。 */
+    XDeviceCanCommand_GetStatus,        /* out: XCanStatus*。 */
+    XDeviceCanCommand_GetFeatures,      /* out: XCanFeatures*。 */
+    XDeviceCanCommand_ClearTransmitQueue,
+    XDeviceCanCommand_ClearReceiveQueue,
+    XDeviceCanCommand_ClearFilters       /* 清全部接收过滤器。 */
+} XDeviceCanCommand;
 
-/**
- * @brief 打开并配置 CAN 控制器资源。
- * @param can CAN 句柄；不能为 NULL，且不能已经打开。
- * @return 成功返回 true；设备不存在、权限不足、位时序非法或硬件失败返回 false。
- * @note 打开成功后控制器处于 Stopped 状态，调用者应再调用 XCan_start 开始
- *       参与总线通信。Linux/Windows 后端可能要求调用者预先配置系统或供应商
- *       驱动中的位速率，此时未支持运行时位时序配置会返回 Unsupported。
- */
-bool XCan_open(XCan* can);
+/** @brief CAN 设备打开选项；首成员必须为 XDeviceOpenOptions。 */
+typedef struct XDeviceCanOpenOptions
+{
+    XDeviceOpenOptions m_base;            /**< 通用打开选项（m_target 可选接口名）。 */
+    uint32_t m_bitrate;                   /**< 位速率 bps；0 取缺省 500000。 */
+    uint16_t m_samplePointPermille;       /**< 采样点千分比；0 取缺省 875。 */
+    XCanMode m_mode;                      /**< Normal / Loopback / ListenOnly。 */
+    XCanFrameFormat m_frameFormat;        /**< Classical / FD / Auto。 */
+    uint32_t m_channel;                   /**< gs_usb 逻辑通道号（缺省 0）。 */
+    uint32_t m_rxQueueLength;             /**< 接收队列上限；0 取后端缺省 64。 */
+    uint32_t m_txQueueLength;             /**< 发送队列上限；0 取后端缺省。 */
+    XCanConfigFlags m_flags;              /**< XCanConfigFlag 按位组合。 */
+} XDeviceCanOpenOptions;
 
-/**
- * @brief 关闭 CAN 控制器资源但保留软件句柄。
- * @param can CAN 句柄；可为 NULL。
- * @return 无。关闭前，后端必须停止控制器并完成或取消未完成收发。
- * @note 关闭后的句柄可以再次调用 XCan_open；关闭不会清除已配置的回调和
- *       软件过滤器，但后端不能在关闭后继续投递事件。
- */
-void XCan_close(XCan* can);
+/** @brief 初始化打开选项安全默认值（500k / 87.5% / Normal / Classical）。 */
+void XDeviceCanOpenOptions_init(XDeviceCanOpenOptions* options);
 
-/**
- * @brief 删除 CAN 句柄并释放后端资源。
- * @param can CAN 句柄；可为 NULL。
- * @return 无。函数会先关闭仍处于打开状态的控制器，再释放句柄。
- * @warning 删除后不得继续使用 can，也不得重复调用 XCan_delete。
- */
-void XCan_delete(XCan* can);
+/** @brief CAN 设备打开上下文；平台句柄不透明，由钩子解释。 */
+typedef struct XDeviceCanContext
+{
+    XDeviceContext m_base;                /**< 通用设备上下文，首成员。 */
+    void* m_platform;                     /**< 平台钩子句柄（open 创建，close 销毁）。 */
+    XCanConfig m_config;                  /**< 生效配置副本（诊断/getProperty）。 */
+} XDeviceCanContext;
 
-/**
- * @brief 判断 CAN 控制器是否已经打开。
- * @param can CAN 句柄；NULL 返回 false。
- * @return 已成功占用控制器资源返回 true，否则返回 false。
- */
-bool XCan_isOpen(const XCan* can);
+/** @brief 类对象；基类必须是第一个成员。 */
+typedef struct XDeviceCan
+{
+    XDevice m_base;
+} XDeviceCan;
 
-/**
- * @brief 启动 CAN 控制器并进入总线通信状态。
- * @param can 已打开且尚未启动的 CAN 句柄；不能为 NULL。
- * @return 成功返回 true；未打开、已经启动或硬件启动失败返回 false。
- */
-bool XCan_start(XCan* can);
+/* ---- 类四件套（框架惯例） ---- */
+XVtable* XDeviceCan_class_init(void);
+void XDeviceCan_init(XDeviceCan* self);
+XDeviceCan* XDeviceCan_create(void);
+bool XDeviceCan_register(void);
 
-/**
- * @brief 停止 CAN 控制器但保留打开的资源。
- * @param can CAN 句柄；可为 NULL。
- * @return 无。已停止的句柄重复调用安全；失败时错误可通过 XCan_lastError 获取。
- */
-void XCan_stop(XCan* can);
+/* ---- 便捷 API（XFd 门面；转发 XDevice_control） ---- */
+/** @brief 按类别名 "can" 打开；返回统一句柄，用完 XDeviceCan_canClose。 */
+#define XDeviceCan_open(options, error)     XDevice_openClass("can", (const XDeviceOpenOptions*)(options), (error))
 
-/**
- * @brief 判断 CAN 控制器是否已经启动。
- * @param can CAN 句柄；NULL 返回 false。
- * @return 已启动并允许收发返回 true，否则返回 false。
- */
-bool XCan_isStarted(const XCan* can);
+/** @brief 关闭设备（门面转发；上下文与 fd 由门面统一回收）。 */
+#define XDeviceCan_canClose(fd) XDevice_close(fd)
 
-/**
- * @brief 获取当前配置的副本。
- * @param can CAN 句柄；不能为 NULL。
- * @param config 输出配置空间；不能为 NULL。
- * @return 成功返回 true；参数非法返回 false，config 保持不变。
- */
-bool XCan_getConfig(const XCan* can, XCanConfig* config);
+XCanIoResult XDeviceCan_send(XFd fd, const XCanFrame* frame, int32_t timeoutMs);
+XCanIoResult XDeviceCan_receive(XFd fd, XCanFrame* frame, int32_t timeoutMs);
+bool XDeviceCan_start(XFd fd);
+bool XDeviceCan_stop(XFd fd);
+bool XDeviceCan_getStatus(XFd fd, XCanStatus* status);
+XCanFeatures XDeviceCan_features(XFd fd);
+bool XDeviceCan_addFilter(XFd fd, const XCanFilter* filter, uint32_t* filterId);
+bool XDeviceCan_removeFilter(XFd fd, uint32_t filterId);
+bool XDeviceCan_recoverBus(XFd fd);
+/** @brief 清全部接收过滤器。 */
+void XDeviceCan_clearFilters(XFd fd);
 
-/**
- * @brief 修改 CAN 配置并在控制器停止时应用。
- * @param can CAN 句柄；不能为 NULL。
- * @param config 新配置；借用，函数会复制内容，不能为 NULL。
- * @return 成功返回 true；控制器已启动、参数非法、不支持或硬件失败返回 false。
- * @note 失败时原配置和硬件状态应保持不变。后端无法回滚时必须返回
- *       XCanError_Hardware，并在平台实现文档中说明。
- */
-bool XCan_configure(XCan* can, const XCanConfig* config);
-
-/* =========================================================================
- * 收发帧
- * ========================================================================= */
-
-/**
- * @brief 同步发送一帧 CAN 数据。
- * @param can 已打开并启动的 CAN 句柄；不能为 NULL。
- * @param frame 待读取并发送的帧；借用，不能为 NULL，调用期间保持有效。
- * @param timeoutMs 等待时间，0 表示非阻塞，正数表示最多等待指定毫秒，负数表示一直等待。
- * @return Success 表示帧已提交并完成后端定义的发送；Timeout 或 WouldBlock 表示
- *         未完成；Error 表示失败，详细原因见 XCan_lastError。
- * @note Classical CAN 的数据长度不能超过 8，CAN FD 的数据长度不能超过 64。
- *       ListenOnly 模式不能发送；发送缓冲区在函数返回后即可复用。
- */
-XCanIoResult XCan_send(XCan* can, const XCanFrame* frame, int32_t timeoutMs);
-
-/**
- * @brief 同步接收一帧 CAN 数据。
- * @param can 已打开并启动的 CAN 句柄；不能为 NULL。
- * @param frame 输出帧空间；不能为 NULL，失败时内容保持不变。
- * @param timeoutMs 等待时间，0 表示非阻塞，正数表示最多等待指定毫秒，负数表示一直等待。
- * @return Success 表示已写入一帧；Timeout 或 WouldBlock 表示没有可用帧；Error
- *         表示失败，详细原因见 XCan_lastError。
- * @note 使用事件回调时，后端仍可保留同步接收 API；是否由回调和 receive
- *       共享同一接收队列由平台实现定义，应用应选择一种主要消费方式。
- */
-XCanIoResult XCan_receive(XCan* can, XCanFrame* frame, int32_t timeoutMs);
-
-/**
- * @brief 清空待发送帧队列。
- * @param can 已打开的 CAN 句柄；不能为 NULL。
- * @return 成功返回 true；后端不支持队列操作或控制器无效返回 false。
- * @note 已经进入硬件发送流程的帧不一定能够撤销；后端应在文档中说明。
- */
-bool XCan_clearTransmitQueue(XCan* can);
-
-/**
- * @brief 清空待接收帧队列。
- * @param can 已打开的 CAN 句柄；不能为 NULL。
- * @return 成功返回 true；后端不支持队列操作或控制器无效返回 false。
- */
-bool XCan_clearReceiveQueue(XCan* can);
-
-/* =========================================================================
- * 接收过滤器
- * ========================================================================= */
-
-/**
- * @brief 添加一个接收过滤器。
- * @param can 已打开的 CAN 句柄；不能为 NULL。
- * @param filter 过滤器配置；借用，不能为 NULL。
- * @param filterId 输出过滤器标识；成功时写入后端分配的 ID，可为 NULL。
- * @return 成功返回 true；过滤器不支持、资源不足或参数非法返回 false。
- * @note 过滤器配置会被复制。后端使用软件过滤时，仍必须保持与硬件过滤器
- *       相同的匹配语义。
- */
-bool XCan_addFilter(XCan* can, const XCanFilter* filter, uint32_t* filterId);
-
-/**
- * @brief 删除一个已添加的接收过滤器。
- * @param can 已打开的 CAN 句柄；不能为 NULL。
- * @param filterId XCan_addFilter 返回的过滤器标识。
- * @return 成功返回 true；标识无效或后端不支持动态删除返回 false。
- */
-bool XCan_removeFilter(XCan* can, uint32_t filterId);
-
-/**
- * @brief 删除当前控制器的全部接收过滤器。
- * @param can 已打开的 CAN 句柄；可为 NULL。
- * @return 无。失败时错误可通过 XCan_lastError 获取。
- */
-void XCan_clearFilters(XCan* can);
-
-/* =========================================================================
- * 事件和总线状态
- * ========================================================================= */
-
-/**
- * @brief 注册或清除 CAN 事件回调。
- * @param can CAN 句柄；不能为 NULL。
- * @param callback 回调函数；可为 NULL，NULL 表示清除回调。
- * @param userData 用户数据；后端只借用，可为 NULL。
- * @return 成功返回 true；后端不支持回调返回 false，并设置 Unsupported。
- * @note 清除回调后，后端必须保证不会再向该回调地址投递新事件；正在执行的
- *       回调由具体后端的同步规则决定。回调中不要释放 can 或修改过滤器。
- */
-bool XCan_setEventCallback(XCan* can, XCanEventCallback callback, void* userData);
-
-/**
- * @brief 在调用线程中处理待处理的 CAN 事件和回调。
- * @param can 已打开的 CAN 句柄；不能为 NULL。
- * @param timeoutMs 等待时间，0 表示非阻塞，正数表示最多等待指定毫秒，负数表示一直等待。
- * @return Event 表示至少分发一个事件；Timeout 表示没有事件；Error 表示失败。
- * @note 只有报告 XCanFeature_ProcessEvents 的后端才保证支持。STM32 ISR、
- *       ESP32 驱动任务或 Windows 后台线程直接回调时，不要求调用本函数。
- */
-XCanProcessResult XCan_processEvents(XCan* can, int32_t timeoutMs);
-
-/**
- * @brief 获取 CAN 总线状态和错误计数快照。
- * @param can 已打开的 CAN 句柄；不能为 NULL。
- * @param status 输出状态空间；不能为 NULL。
- * @return 成功返回 true；后端不支持状态查询或参数非法返回 false，status 不变。
- */
-bool XCan_getStatus(const XCan* can, XCanStatus* status);
-
-/**
- * @brief 请求控制器从 Bus Off 状态恢复。
- * @param can 已打开的 CAN 句柄；不能为 NULL。
- * @return 成功提交恢复请求返回 true；不支持、控制器未打开或恢复失败返回 false。
- * @note 对支持硬件自动恢复的后端，该函数可以立即返回 true；调用者应通过
- *       XCan_getStatus 确认最终已经回到 ErrorActive 或 ErrorWarning。
- */
-bool XCan_recoverBus(XCan* can);
-
-/* =========================================================================
- * 能力、原生句柄和错误
- * ========================================================================= */
-
-/**
- * @brief 获取 CAN 后端能力位。
- * @param can CAN 句柄；NULL 返回 XCanFeature_None。
- * @return 当前控制器和后端实际支持的能力组合。
- */
-XCanFeatures XCan_features(const XCan* can);
-
-/**
- * @brief 判断 CAN 后端是否支持指定能力。
- * @param can CAN 句柄；NULL 返回 false。
- * @param feature 要检查的单个能力标志。
- * @return 支持该能力返回 true；feature 为 0、句柄无效或不支持返回 false。
- */
-bool XCan_hasFeature(const XCan* can, XCanFeature feature);
-
-/**
- * @brief 获取 CAN 后端原生句柄。
- * @param can CAN 句柄；NULL 返回 XCAN_INVALID_NATIVE_HANDLE。
- * @return 后端借用的原生句柄；调用者不能关闭、释放或修改该值。
- */
-XCanNativeHandle XCan_handle(const XCan* can);
-
-/**
- * @brief 获取 CAN 最近一次通用错误。
- * @param can CAN 句柄；NULL 返回 XCanError_InvalidArgument。
- * @return 最近一次错误；成功操作后后端应清除为 XCanError_None。
- */
-XCanError XCan_lastError(const XCan* can);
-
-/**
- * @brief 获取 CAN 最近一次平台原生错误码。
- * @param can CAN 句柄；NULL 返回 0。
- * @return 平台原生错误码；无原生错误或句柄无效时返回 0。
- */
-int32_t XCan_nativeError(const XCan* can);
-
-/**
- * @brief 清除 CAN 错误状态。
- * @param can CAN 句柄；可为 NULL。
- * @return 无。清除后 XCan_lastError 返回 XCanError_None。
- */
-void XCan_clearError(XCan* can);
-
-/**
- * @brief 获取通用 CAN 错误的 UTF-8 描述。
- * @param error 通用错误值。
- * @return 库或后端静态持有的 UTF-8 字符串；调用者不能释放，未知值返回
- *         "Unknown"。
- */
-const char* XCan_errorString(XCanError error);
+/* ==========================================================================
+ * 平台钩子（本文件只声明；Drive/<平台>/Device/Can/ 实现，Unsupported 提供桩）
+ * ========================================================================== */
+/** @brief 创建平台句柄（只建软件状态，不占用硬件）；失败返回 NULL 并填 error。
+ * @param interfaceName_utf8 接口名 UTF-8（如 "can0"，来自打开选项 m_target）；
+ *        可为 NULL（无接口名语义的平台，如 gs_usb 按 VID/PID 寻址）。 */
+void* XDeviceCan_platformCreateContext(const XCanConfig* config,
+                                       const char* interfaceName_utf8, int* error);
+/** @brief 销毁平台句柄（含仍打开的资源；可为 NULL）。 */
+void XDeviceCan_platformDeleteContext(void* platform);
+/** @brief 打开硬件（成功后处于 Stopped 态，等待 platformStart）。 */
+bool XDeviceCan_platformOpen(void* platform);
+/** @brief 关闭硬件（停收发；句柄保留可再 Open）。 */
+void XDeviceCan_platformClose(void* platform);
+/** @brief 启动参与总线（下发位时序 + START + 启动常驻异步接收）。 */
+bool XDeviceCan_platformStart(void* platform);
+/** @brief 停止（下发 RESET + 停常驻接收）。 */
+void XDeviceCan_platformStop(void* platform);
+/** @brief 同步发送一帧。 */
+XCanIoResult XDeviceCan_platformSend(void* platform, const XCanFrame* frame, int32_t timeoutMs);
+/** @brief 接收一帧（消费常驻异步读入队的软件队列）。 */
+XCanIoResult XDeviceCan_platformReceive(void* platform, XCanFrame* frame, int32_t timeoutMs);
+/** @brief 总线状态快照。 */
+bool XDeviceCan_platformGetStatus(void* platform, XCanStatus* status);
+/** @brief 后端能力位。 */
+XCanFeatures XDeviceCan_platformFeatures(void* platform);
+/** @brief 添加接收过滤器。 */
+bool XDeviceCan_platformAddFilter(void* platform, const XCanFilter* filter, uint32_t* filterId);
+/** @brief 删除接收过滤器。 */
+bool XDeviceCan_platformRemoveFilter(void* platform, uint32_t filterId);
+/** @brief 请求 Bus Off 恢复。 */
+bool XDeviceCan_platformRecoverBus(void* platform);
+/** @brief 清发送队列。 */
+bool XDeviceCan_platformClearTransmitQueue(void* platform);
+/** @brief 清接收队列。 */
+bool XDeviceCan_platformClearReceiveQueue(void* platform);
+/** @brief 清全部接收过滤器。 */
+void XDeviceCan_platformClearFilters(void* platform);
 
 #ifdef __cplusplus
 }
 #endif
 
-#endif /* XCAN_H */
+#endif /* XDEVICE_ON && XDEVICE_CAN_ON */
+
+#endif /* XDEVICECAN_H */

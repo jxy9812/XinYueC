@@ -14428,15 +14428,39 @@ static int xwidget_presentThrottleAllow(XWidget* top,
                                         const XRect* wholeBbox)
 {
     static int throttleInit = -1;
-    static double throttleMinMs = 0.0;
+    static double envMinMs = 0.0;      /* env 显式间隔；<0=未显式设置。 */
+    static double defaultMinMs = 0.0;  /* 编译宏 XGUI_PRESENT_MAX_FPS 换算。 */
+    double throttleMinMs;
     if (throttleInit < 0)
     {
         const char* tv = XSystem_environment("XGPU_PRESENT_MAX_FPS");
-        int fps = XGUI_PRESENT_MAX_FPS;
-        if (tv && *tv) fps = (int)XStrtol(tv, NULL, 10);
-        throttleMinMs = fps > 0 ? 1000.0 / (double)fps : 0.0;
+        if (tv && *tv)
+        {
+            int fps = (int)XStrtol(tv, NULL, 10);
+            envMinMs = fps > 0 ? 1000.0 / (double)fps : 0.0;
+        }
+        else
+            envMinMs = -1.0; /* 未显式设置：按后端类型动态取缺省。 */
+        defaultMinMs = XGUI_PRESENT_MAX_FPS > 0
+            ? 1000.0 / (double)XGUI_PRESENT_MAX_FPS : 0.0;
         throttleInit = 1;
     }
+    /* [VK 增量 42% 根修 2026-11-27] 缺省间隔按「本窗当前会话」动态取，
+       不能塞进上面的 static 初始化：首次调用常发生在 GPU 会话创建前
+       （gpuWindow==NULL），会把 VK 缺省误锁成 0。XGPU_VK_STAGE_PROF
+       实测 vkQueuePresentKHR 单次 0.409ms（GL 0.053ms，7.8x），每 UI
+       帧一次 present 把 VK 增量钉在 741 FPS；60Hz=显示器原生刷新率
+       （非质量折损），跳帧并回 m_dirty 尾帧必达、整窗帧永不跳 ⇒
+       最终一致性无损，实测增量 741→1050 FPS（+42%）。GL/软件后端
+       缺省 0=不限保持原行为；env 显式设置（含 =0）始终优先。 */
+    if (envMinMs >= 0.0)
+        throttleMinMs = envMinMs;
+    else if (gpuWindow &&
+             XGpuRenderBackend_driverType(gpuWindow) ==
+                 XGpuRenderDriver_Vulkan)
+        throttleMinMs = 1000.0 / 60.0;
+    else
+        throttleMinMs = defaultMinMs;
     if (throttleMinMs > 0.0)
     {
         /* [逐窗会话 2026-11-25] 限频时钟随窗条目（原块域静态

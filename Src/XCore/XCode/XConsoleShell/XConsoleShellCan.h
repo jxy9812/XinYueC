@@ -5,16 +5,16 @@
  * 本模块没有直接对应的 Qt 类；会话和对象生命周期遵循 XConsoleShell 与
  * XObject 约定。
  *
- * CAN 命令只调用 XCan 公共 API，不包含 SocketCAN、Win32、STM32 HAL、
- * ESP-IDF 或供应商驱动头文件。Shell 使用固定槽位持有已经创建的 XCan
- * 句柄，并在析构时统一停止、关闭和释放；通道名称复制到槽位内，避免
+ * CAN 命令只调用 XDeviceCan 统一门面（XFd），不包含 SocketCAN、Win32、
+ * STM32 HAL、ESP-IDF 或供应商驱动头文件。Shell 使用固定槽位持有已打开的
+ * XFd 句柄，并在析构时统一停止、关闭和释放；通道名称复制到槽位内，避免
  * 保存解析器临时参数的指针。
  */
 #ifndef XCONSOLE_SHELL_CAN_H
 #define XCONSOLE_SHELL_CAN_H
 
 #include "XConsoleShellCommand.h"
-#include "XCan.h"
+#include "XDeviceCan.h"
 
 #if XCONSOLE_SHELL_ON && XCONSOLE_SHELL_COMMAND_ON && XCONSOLE_SHELL_IO_ON && \
     XCONSOLE_SHELL_CAN_ON
@@ -65,10 +65,12 @@ typedef bool (*XConsoleShellCanAuthorizeFn)(
  *          避免引用命令解析缓冲。Shell 不额外分配命令级 CAN 内存。
  */
 typedef struct XConsoleShellCanSlot {
-    XCan* can;                                      /**< Shell 拥有的 CAN 句柄；NULL 表示空槽，调用者不得释放。 */
+    XFd fd;                                         /**< 门面统一句柄；XFD_INVALID 表示空槽，调用者不得关闭。 */
+    bool started;                                   /**< 是否处于启动态（open 即启动；stop 后为 false）。 */
     uint32_t controller;                            /**< 逻辑控制器编号。 */
     uint32_t channel;                               /**< 控制器内通道编号。 */
     char name[XCONSOLE_SHELL_CAN_NAME_SIZE];        /**< NUL 结尾 UTF-8 通道名称固定缓存；最长为容量减 1 字节。 */
+    XDeviceCanOpenOptions options;                  /**< 打开时的配置快照（info/list 展示用）。 */
 } XConsoleShellCanSlot;
 
 /**

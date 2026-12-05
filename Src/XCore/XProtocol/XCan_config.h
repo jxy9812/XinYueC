@@ -32,9 +32,11 @@ extern "C" {
 /*                        子功能开关                                        */
 /* ========================================================================== */
 
-/** @brief CAN 总线单例工厂（XCanBus） */
+/** @brief CAN 总线单例工厂（XCanBus）——已移除：CAN 硬件统一走
+ *         XDeviceCan（XFd 门面 + 平台钩子），后端差异在编译期由平台钩子
+ *         吸收，无需运行时插件注册表（2026-12-02 定案）。恒 0 防回链。 */
 #ifndef XCAN_BUS_ON
-#define XCAN_BUS_ON 1
+#define XCAN_BUS_ON 0
 #endif
 
 /** @brief CAN 设备（XCanBusDevice / XCanBusDeviceInfo / XCanBusFactory） */

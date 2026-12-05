@@ -432,6 +432,16 @@ static int main_run_test_dispatch(const char* testPath, int subArgc, char** subA
     if (strcmp(testPath, "xs7-plc") == 0)
         return XS7Test_integration_run() ? 0 : 1;
 #endif
+#if DEMOTEST_ON && XCAN_ON && XCANOPEN_ON
+    /* CANopen 一期回归（骨架期恒绿；实现分片接手后 A~E 段生效） */
+    if (strcmp(testPath, "xcanopen") == 0)
+        return XCanOpenTest_runAll() ? 0 : 1;
+#endif
+#if DEMOTEST_ON && XPROTOCOL_ON && XCAN_ON && XCAN_DEVICE_ON
+    /* 中盛 CAN IO 模块回归（位图值类型 + loopback 自环；无适配器自动 SKIP） */
+    if (strcmp(testPath, "xcanio") == 0)
+        return XCanIoModuleTest_runAll() ? 0 : 1;
+#endif
     if (strcmp(testPath, "all") == 0) {
         bool esp8266 = XESP8266WifiTest_runUnit() == 0;
         bool deviceFile = XDeviceFileTest_runAll();
@@ -452,6 +462,14 @@ static int main_run_test_dispatch(const char* testPath, int subArgc, char** subA
         ok = ok && (XLinkQualityTest_run() == 0);
         ok = ok && (XLinkDemo_run() == 0);
 #endif
+#if DEMOTEST_ON && XCAN_ON && XCANOPEN_ON
+        /* CANopen 一期回归并入全量闸门（骨架期恒绿）。 */
+        ok = ok && XCanOpenTest_runAll();
+#endif
+#if DEMOTEST_ON && XPROTOCOL_ON && XCAN_ON && XCAN_DEVICE_ON
+        /* 中盛 CAN IO 模块回归并入全量闸门（无适配器自动 SKIP 不计失败）。 */
+        ok = ok && XCanIoModuleTest_runAll();
+#endif
         return ok ? 0 : 1;
     }
     XPrintf("未知测试命令: %s\n", testPath);
@@ -470,6 +488,12 @@ static void main_print_test_list(void)
     XPrintf("  Test xmqtt\n");
     XPrintf("  --test xs7-unit\n");
     XPrintf("  --test xs7-plc\n");
+#if DEMOTEST_ON && XCAN_ON && XCANOPEN_ON
+    XPrintf("  --test xcanopen (CANopen 一期回归：Pdu/OD/SDO/Master + loopback)\n");
+#endif
+#if DEMOTEST_ON && XPROTOCOL_ON && XCAN_ON && XCAN_DEVICE_ON
+    XPrintf("  --test xcanio (中盛 IO 模块：位图值类型 + loopback 自环)\n");
+#endif
     XPrintf("  Test all\n");
     XPrintf("  --test esp8266-unit\n");
     XPrintf("  --test esp8266-auto\n");

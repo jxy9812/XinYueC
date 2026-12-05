@@ -144,6 +144,8 @@ typedef enum {
     XCanBusDevice_CanFdKey,                 ///< CAN FD 启用（bool）
     XCanBusDevice_DataBitRateKey,           ///< CAN FD 数据位速率（bps）
     XCanBusDevice_ProtocolKey,              ///< 协议选择
+    XCanBusDevice_InterfaceNameKey = 8,     ///< 接口名（UTF-8 字节串，如 "can0"/"vcan0"/gs_usb 序号；缺省 "can0"）
+    XCanBusDevice_SamplePointKey = 9,       ///< 采样点千分比（uint32；0/缺省=875‰；部分模块需 750‰）
     XCanBusDevice_UserKey = 30              ///< 用户自定义键起始值
 } XCanBusDevice_ConfigurationKey;
 
@@ -232,6 +234,14 @@ typedef struct XCanBusDevice {
     XCanBusDevice_Error m_error;            ///< 当前错误码
     XString* m_errorString;                 ///< 错误描述字符串
 
+    /* ---- XDeviceCan 门面后端（2026-12-02 直通改造）----
+     * open/writeFrame 等虚槽的默认实现直接调用 XDeviceCan 统一门面
+     * （XFd，Src/XCore/XDevice/XDeviceCan.h）；平台差异（gs_usb/
+     * SocketCAN/桩）由 XDeviceCan 的平台钩子吸收，本层零平台感知。
+     * 特殊后端仍可子类重载虚槽覆盖默认实现。 */
+    XFd m_nativeFd;                         /**< 门面句柄；XFD_INVALID=未连接。 */
+    XHandle m_pollHandle;                   /**< dispatcher 收帧泵钩子；NULL=未连接。 */
+
     XVector* m_incomingFrames;              ///< 接收帧队列（XVector<XCanBusFrame*>）
     XVector* m_outgoingFrames;              ///< 发送帧队列（XVector<XCanBusFrame*>）
 
@@ -278,7 +288,7 @@ void XCanBusDevice_init(XCanBusDevice* dev);
  * @note 子类可重写此方法以处理特定配置
  */
 void XCanBusDevice_setConfigurationParameter(XCanBusDevice* dev,
-    XCanBusDevice_ConfigurationKey key, void* value);
+    XCanBusDevice_ConfigurationKey key, XVariant* value);
 
 /**
  * @brief 获取配置参数
@@ -286,7 +296,7 @@ void XCanBusDevice_setConfigurationParameter(XCanBusDevice* dev,
  * @param key 配置键
  * @return 配置值的深拷贝（XVariant*），调用者负责释放；未设置返回 NULL
  */
-void* XCanBusDevice_configurationParameter(const XCanBusDevice* dev,
+XVariant* XCanBusDevice_configurationParameter(const XCanBusDevice* dev,
     XCanBusDevice_ConfigurationKey key);
 
 /**
@@ -413,6 +423,7 @@ bool XCanBusDevice_connectDevice(XCanBusDevice* dev);
  * @note 内部调用 close() 虚函数。如果设备未连接，输出警告
  */
 void XCanBusDevice_disconnectDevice(XCanBusDevice* dev);
+
 
 /******************************************************************************************
  * 状态/错误查询 API（对齐 QCanBusDevice）

@@ -1,5 +1,4 @@
 ﻿#include "XProtocolTest.h"
-#include "XCanBus.h"
 #include "XCanBusFrame.h"
 #include "XCanBusDevice.h"
 #include "XCanBusDeviceInfo.h"
@@ -1331,10 +1330,10 @@ static void XCanFrameProcessorTest(void)
         // encode frame
         XCanBusFrame* encoded = XCanFrameProcessor_prepareFrame(&processor, 0x456, signalValues);
         if (encoded && XCanBusFrame_isValid(encoded)) {
-            XPrintf("  [ͨ��] prepareFrame ����ɹ�\n");
+            XPrintf("  [ͨ��] prepareFrame ����ɹ�\n");
             pass++;
         } else {
-            XPrintf("  [ʧ��] prepareFrame ����ʧ��\n");
+            XPrintf("  [ʧ��] prepareFrame ����ʧ��\n");
             fail++;
         }
         XCanBusFrame_delete(encoded);
@@ -1569,107 +1568,6 @@ static void XCanDbcFileParserTest(void)
     }
 
     XPrintf("========== XCanDbcFileParser 测试完成: %d 通过, %d 失败 ==========\n", pass, fail);
-}
-
-/******************************************************************************************
- * @brief XCanBus 单元测试
- * @details 测试 CAN 总线单例工厂的实例获取、插件管理等
- ******************************************************************************************/
-static void XCanBusTest(void)
-{
-    int pass = 0, fail = 0;
-    XPrintf("========== XCanBus 单元测试 ==========\n");
-
-    // ========== 1. 单例访问测试 ==========
-    {
-        XCanBus* canBus = XCanBus_instance();
-        if (canBus != NULL) {
-            XPrintf("  [通过] XCanBus_instance 返回非 NULL\n");
-            pass++;
-        } else {
-            XPrintf("  [失败] XCanBus_instance 返回 NULL\n");
-            fail++;
-        }
-
-        // 多次调用应返回同一实例
-        XCanBus* canBus2 = XCanBus_instance();
-        if (canBus == canBus2) {
-            XPrintf("  [通过] 多次调用返回同一实例\n");
-            pass++;
-        } else {
-            XPrintf("  [失败] 多次调用返回不同实例\n");
-            fail++;
-        }
-    }
-
-    // ========== 2. plugins 测试（初始为空） ==========
-    {
-        XCanBus* canBus = XCanBus_instance();
-        XStringList* plugins = XCanBus_plugins(canBus);
-        if (plugins != NULL) {
-            XPrintf("  [通过] plugins 返回非 NULL (%zu 个插件)\n", XStringList_size_base(plugins));
-            pass++;
-            XClassDelete(plugins);
-        } else {
-            XPrintf("  [失败] plugins 返回 NULL\n");
-            fail++;
-        }
-    }
-
-    // ========== 3. availableDevices 测试（无插件时） ==========
-    {
-        XCanBus* canBus = XCanBus_instance();
-        char* errorMsg = NULL;
-        XVector* devices = XCanBus_availableDevices(canBus, "nonexistent", &errorMsg);
-        if (devices == NULL && errorMsg != NULL) {
-            XPrintf("  [通过] availableDevices(不存在的插件) 返回 NULL 并设置错误\n");
-            pass++;
-            XFree_System(errorMsg);
-        } else {
-            XPrintf("  [失败] availableDevices(不存在的插件) 行为错误\n");
-            if (devices) XClassDelete(devices);
-            if (errorMsg) XFree_System(errorMsg);
-            fail++;
-        }
-    }
-
-    // ========== 4. createDevice 测试（无插件时） ==========
-    {
-        XCanBus* canBus = XCanBus_instance();
-        char* errorMsg = NULL;
-        XCanBusDevice* device = XCanBus_createDevice(canBus, "nonexistent", "can0", &errorMsg);
-        if (device == NULL && errorMsg != NULL) {
-            XPrintf("  [通过] createDevice(不存在的插件) 返回 NULL 并设置错误\n");
-            pass++;
-            XFree_System(errorMsg);
-        } else {
-            XPrintf("  [失败] createDevice(不存在的插件) 行为错误\n");
-            if (device) XCanBusDevice_deleteLater(device);
-            if (errorMsg) XFree_System(errorMsg);
-            fail++;
-        }
-    }
-
-    // ========== 5. NULL 参数安全性测试 ==========
-    {
-        if (XCanBus_plugins(NULL) != NULL) {
-            XPrintf("  [通过] plugins(NULL) 返回非 NULL\n");
-            pass++;
-        } else {
-            XPrintf("  [失败] plugins(NULL) 返回 NULL\n");
-            fail++;
-        }
-
-        if (XCanBus_createDevice(NULL, "socketcan", "can0", NULL) == NULL) {
-            XPrintf("  [通过] createDevice(NULL,...) 返回 NULL\n");
-            pass++;
-        } else {
-            XPrintf("  [失败] createDevice(NULL,...) 未返回 NULL\n");
-            fail++;
-        }
-    }
-
-    XPrintf("========== XCanBus 测试完成: %d 通过, %d 失败 ==========\n", pass, fail);
 }
 
 /******************************************************************************************
@@ -2003,12 +1901,12 @@ void XTestMenu_XCanTest(XTestMenu* root)
         XTestMenu_setActionFunction(action, XCanDbcFileParserTest);
     }
     {
-        XAction* action = XTestMenu_addAction(menu, "CanBus单例单元测试");
-        XTestMenu_setActionFunction(action, XCanBusTest);
-    }
-    {
         XAction* action = XTestMenu_addAction(menu, "CanBusDevice单元测试");
         XTestMenu_setActionFunction(action, XCanBusDeviceTest);
+    }
+    {
+        /* CanIoModule submenu (XCanIoModuleTest.c, standalone UTF-8 TU) */
+        XTestMenu_XCanIoTest(menu);
     }
     XTestMenu_addMenu(root, menu);
 }

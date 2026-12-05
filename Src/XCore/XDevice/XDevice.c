@@ -5,6 +5,7 @@
 #include "XDeviceTimer.h"
 #include "XDeviceDir.h"
 #include "XDeviceConsole.h"
+#include "XDeviceCan.h"
 #include "XDeviceUsbHost.h"
 #include "XDeviceUsbGadget.h"
 #include "XDeviceWiFi.h"
@@ -384,6 +385,12 @@ XFd XDevice_openClass(const char* className, const XDeviceOpenOptions* opts, int
 #if XDEVICE_ON && XDEVICE_CONSOLE_ON
 		if (!device && XStrcmp(className, "console") == 0) {
 			XDeviceConsole_register();
+			device = XDevice_find(className);
+		}
+#endif
+#if XDEVICE_ON && XDEVICE_CAN_ON
+		if (!device && XStrcmp(className, "can") == 0) {
+			XDeviceCan_register();
 			device = XDevice_find(className);
 		}
 #endif
