@@ -69,8 +69,13 @@
     fault: C_FAULT,
     unconfigured: C_NA,
   };
-  /* 设备健康 → 色（参考 _refresh_device_table 的 color 表）。 */
+  /* 设备健康 → 色（参考 _refresh_device_table 的 color 表）。
+   * [禁用 2026-12-03] 停用条目（d.disabled=true，状态列显示「禁用」）
+   * 给中性灰 var(--text-disabled)——与「离线」(#757575 offline 档)在色义上
+   * 区分开：离线=offline 令牌，禁用=text-disabled 令牌（theme.css 两枚
+   * 既有令牌，深浅主题各配，不新增写死色值）。 */
   var HEALTH_COLOR = { 0: C_OK, 1: C_WARN, 2: C_WARN, 3: C_OFFLINE, 4: C_FAULT };
+  var C_DISABLED = "var(--text-disabled)";
 
   function colorVar(name) {
     /* 取 CSS 变量的实际值（canvas 画盘用；DOM style 可直接用 var()）。 */
@@ -557,6 +562,38 @@
       fmRow, fmSub,
     ]);
 
+    /* [加药卡片 2026-12-05 用户「主界面制作加药卡片，显示瞬时、平均、
+     *  总累计」] 数据源 = dosingflow 主题（store 同键），单位随服务端
+     *  unitText/timeUnitText。 */
+    /* [布局 2026-12-05 用户「卡片太长，文字显示成三行」「名字不完整」]
+     * 三列窄格放不下「数值 + L/min」⇒ 一行一项（标签+数值+单位同行、
+     * 满卡宽），标题用全名「瞬时流量/平均流量/累计」。 */
+    function doseRow(label, valuePx) {
+      var cap = HSF.el("span.dose-label", { text: label });
+      var val = HSF.el("span.dose-value", { text: "--" });
+      val.style.fontSize = px2rem(valuePx);
+      var unit = HSF.el("span.dose-unit", { text: "" });
+      var root = HSF.el("div.dose-row", null, [cap, val, unit]);
+      return {
+        root: root,
+        set: function (text, color, unitText) {
+          setText(val, text);
+          setColor(val, color || C_TEXT);
+          setText(unit, unitText || "");
+        },
+      };
+    }
+    var doseInstant = doseRow("瞬时流量", 22);
+    var doseAvg = doseRow("平均流量", 22);
+    var doseTotal = doseRow("累计", 22);
+    var doseRows = HSF.el("div.dose-rows", null,
+      [doseInstant.root, doseAvg.root, doseTotal.root]);
+    var doseNote = HSF.el("div.card-note", { text: "无数据" });
+    var doseCard = HSF.el("div.card.dose-card", null, [
+      HSF.el("div.card-title", { text: "加药流量计" }),
+      doseRows, doseNote,
+    ]);
+
     var valveCells = [];
     var valveGrid = HSF.el("div.dot-grid.cols-3");
     for (var vi = 0; vi < VALVE_COUNT; vi++) {
@@ -750,9 +787,12 @@
        * 见下方 applyCardOrder / 长按拖拽段）。 */
       HSF.el("div.home-cards.cols-3", null, [turbCard, valveCard, dpCard]),
       HSF.el("div.home-cards.cols-3.row2", null,
-             [vfdCard, fmCard, btnCard]),
+             [vfdCard, fmCard, doseCard]),
       HSF.el("div.home-cards.cols-3.row3", null,
-             [thCard, healthCard, alarmCard]),
+             [btnCard, thCard, healthCard]),
+      /* [10 张卡 2026-12-05] 加药卡后多一排；隐藏卡/末排不满时
+       * applyCardOrder 补空占位，卡片不会被拉成整行宽。 */
+      HSF.el("div.home-cards.cols-3.row4", null, [alarmCard]),
     ]);
     HSF.replaceChildren(host);
     host.appendChild(page);
@@ -772,7 +812,7 @@
 
     function valueElsOf(card) {
       return Array.prototype.slice.call(
-        card.querySelectorAll(".stat-value, .press-value"));
+        card.querySelectorAll(".stat-value, .press-value, .dose-value"));
     }
 
     /** 卡内"已用高度"（最后一个**可见**子控件的下沿，相对卡片内容区）。
@@ -816,7 +856,10 @@
         if (spare < 12) continue;
         if (card.scrollWidth > card.clientWidth + 1) continue;  /* 已贴满宽 */
         var content = Math.max(1, used);
-        var factor = Math.min(1.30, 1 + (spare / content) * 0.9);
+        /* [加药卡 2026-12-05] 三行内容比通用卡矮，允许放到 1.6× 吃掉
+         * 底部空白（跟随卡片高度自适应；拖拽换排后重新量）。 */
+        var cap = card.classList.contains("dose-card") ? 1.60 : 1.30;
+        var factor = Math.min(cap, 1 + (spare / content) * 0.9);
         if (factor <= 1.03) continue;
         /* 压力卡的三行标签跟数值**同比例**放大（用户「压差/压力1/压力2
          * 这几个字也能同步大点」）：标签基准取自身计算字号（CSS 已把它
@@ -884,11 +927,14 @@
      * [松手] 落在另一张卡上 = 两张卡**交换位置**并立即落盘；落空白 = 取消。
      * 拖拽后 350ms 内吞掉 click（卡片本身可能绑定点击行为）。 */
     var BOARD_ORDER_KEY = "hsf.home.cardOrder";
-    var BOARD_CARD_IDS = ["turb", "valve", "dp", "vfd", "fm", "btn",
+    /* [主界面卡片显隐 2026-12-05 用户「本地设置中可以设置主界面显示的
+     *  卡片」] 存隐藏 id（新卡默认可见）。键名与页 13 共用。 */
+    var BOARD_HIDDEN_KEY = "homeCardHidden";
+    var BOARD_CARD_IDS = ["turb", "valve", "dp", "vfd", "fm", "dose", "btn",
                           "th", "health", "alarm"];
     var CARD_BY_ID = {
       turb: turbCard, valve: valveCard, dp: dpCard,
-      vfd: vfdCard, fm: fmCard, btn: btnCard,
+      vfd: vfdCard, fm: fmCard, dose: doseCard, btn: btnCard,
       th: thCard, health: healthCard, alarm: alarmCard,
     };
     BOARD_CARD_IDS.forEach(function (id) {
@@ -902,23 +948,58 @@
       try {
         var raw = window.localStorage.getItem(BOARD_ORDER_KEY) || "";
         var arr = raw.split(",").filter(function (x) { return !!x; });
-        if (arr.length === BOARD_CARD_IDS.length
-            && BOARD_CARD_IDS.every(function (id) {
-                 return arr.indexOf(id) >= 0;
-               })) {
-          return arr;
-        }
+        /* [加药卡迁移 2026-12-05] 老值只有 9 个 id ⇒ 保留用户顺序，缺的
+         * 新卡补末尾（整份丢弃会丢用户排好的布局）。 */
+        var out = [];
+        arr.forEach(function (id) {
+          if (BOARD_CARD_IDS.indexOf(id) >= 0 && out.indexOf(id) < 0) {
+            out.push(id);
+          }
+        });
+        BOARD_CARD_IDS.forEach(function (id) {
+          if (out.indexOf(id) < 0) out.push(id);
+        });
+        return out;
       } catch (err) { /* localStorage 被禁用（隐私模式）⇒ 用默认 */ }
       return BOARD_CARD_IDS.slice();
     }
+
+    function loadCardHidden() {
+      var hidden = {};
+      try {
+        var raw = HSF.prefs.get(BOARD_HIDDEN_KEY, "") || "";
+        raw.split(",").forEach(function (id) {
+          id = String(id || "").trim();
+          if (BOARD_CARD_IDS.indexOf(id) >= 0) hidden[id] = true;
+        });
+      } catch (err) { /* 忽略 */ }
+      return hidden;
+    }
+
+    var cardHidden = loadCardHidden();
 
     function applyCardOrder(order) {
       boardRows.forEach(function (row) {
         while (row.firstChild) row.removeChild(row.firstChild);
       });
-      order.forEach(function (id, i) {
-        var card = CARD_BY_ID[id];
-        if (card) boardRows[Math.floor(i / 3)].appendChild(card);
+      var visible = order.filter(function (id) {
+        return !cardHidden[id] && CARD_BY_ID[id];
+      });
+      BOARD_CARD_IDS.forEach(function (id) {
+        if (CARD_BY_ID[id]) {
+          CARD_BY_ID[id].classList.toggle("hidden", !!cardHidden[id]);
+        }
+      });
+      visible.forEach(function (id, i) {
+        var row = boardRows[Math.floor(i / 3)];
+        if (row) row.appendChild(CARD_BY_ID[id]);
+      });
+      /* 末排不满 3 张 ⇒ 补空占位（否则单卡被拉成整行宽）。 */
+      boardRows.forEach(function (row, r) {
+        var used = Math.max(0, Math.min(3, visible.length - r * 3));
+        for (var k = used; k < 3; k++) {
+          row.appendChild(HSF.el("div.home-card-empty"));
+        }
       });
       boardOrder = order.slice();
       if (typeof scheduleFitBoardText === "function") {
@@ -1400,11 +1481,17 @@
           var tds = [
             HSF.el("td", { text: d.name || "--" }),
             HSF.el("td", { text: d.kindText || "--" }),
+            /* [禁用 2026-12-03] 后端 health_text() 对 disabled 条目算好
+             * 「禁用」（health 档仍是 3）⇒ 状态列直接显示它；离线条目
+             * 仍显示「离线」。 */
             HSF.el("td", { text: d.healthText || "--" }),
             addrCell,
             HSF.el("td", { text: d.text || "-" }),
           ];
-          setColor(tds[2], HEALTH_COLOR[d.health] || C_TEXT);
+          /* [停用中性灰 2026-12-03] 停用条目上 var(--text-disabled)（与
+           * 离线色 var(--offline) 区分）；其余仍按 health 档取色。 */
+          setColor(tds[2], d.disabled ? C_DISABLED
+                              : (HEALTH_COLOR[d.health] || C_TEXT));
           /* [点行弹详情 2026-11-22] 表格列宽有限 ⇒ 地址/错误信息省略号；
            * 点任意格弹 `deviceDialog` 看原文（地址格额外复制地址）。 */
           var tr = HSF.el("tr", {
@@ -1626,6 +1713,27 @@
       } else {
         setNote(fmSub, totals, C_SUB);
       }
+    }
+
+    function refreshDosing(doc) {
+      var fresh = !!doc.fresh;
+      var online = !!doc.online;
+      if (!fresh || !online) {
+        doseInstant.set("--", C_TEXT, "");
+        doseAvg.set("--", C_TEXT, "");
+        doseTotal.set("--", C_TEXT, "");
+        setNote(doseNote, !fresh ? "无数据"
+          : (doc.text || "离线：从站失联"), C_OFFLINE);
+        return;
+      }
+      var u = (doc.unitText && doc.unitText !== "?") ? doc.unitText : "L";
+      /* [单位缩短] 网页服务端给中文「分钟/小时」，三列窄卡放不下；
+       * 用 min/h（与桌面客户端同口径）。 */
+      var speedUnit = u + "/" + (doc.timeUnit === 1 ? "h" : "min");
+      doseInstant.set(fmt2(doc.instant), C_TEXT, speedUnit);
+      doseAvg.set(fmt2(doc.avg), C_TEXT, speedUnit);
+      doseTotal.set(fmtCum(doc.total), C_TEXT, u);
+      setNote(doseNote, "", C_SUB);
     }
 
     function refreshValves(doc) {
@@ -2175,6 +2283,7 @@
       refreshHealth(store.get("health") || {});
       refreshDp(store.get("analog") || {});
       refreshFm(store.get("flowmeter") || {});
+      refreshDosing(store.get("dosingflow") || {});
       refreshValves(store.get("valve") || {});
       var docs = digitalDocs();
       refreshTurb(store.get("turbidity") || {});

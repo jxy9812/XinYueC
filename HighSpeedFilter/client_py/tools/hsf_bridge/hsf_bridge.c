@@ -1,5 +1,6 @@
 /* =============================================================================
- * hsf_bridge —— 桌面客户端**本机能力**（WiFi + 屏幕电源）的扁平 C ABI，
+ * hsf_bridge —— 桌面客户端**本机能力**（WiFi + 屏幕电源 + 系统关机/重启）
+ * 的扁平 C ABI，
  * 给 Python ctypes 直接调。
  *
  * [为什么存在] 「WiFi 网络设置」与「窗口设置·屏幕休眠」两块界面只在本机
@@ -46,6 +47,7 @@
 #include "XClass.h"
 #include "XString.h"
 #include "XVector.h"
+#include "XSystem.h"
 
 #if XNETWORK_ON && XDEVICE_WIFI_ON
 #include "XNetworkWiFi.h"
@@ -1198,6 +1200,70 @@ HSB_API int hsb_power_note_activity(unsigned input_mask)
 }
 
 #endif /* XGUI_ON */
+
+/* ============================ 系统关机 / 重启 ============================
+ *
+ * [为什么在这里] 标题栏的电源菜单（2026-12-04 用户口径）要调**平台关机/
+ * 有序重启**，而这两项能力在框架层已有完整抽象（Src/XCore/XPlatform/
+ * XSystem.h + Drive 平台后端）：Linux 走 reboot(RB_POWER_OFF/RB_AUTOBOOT)
+ * 并先 sync；Windows 走 ExitWindowsEx 并申请 SE_SHUTDOWN_NAME 权限。
+ * 与二维码同款，本文件只把它们折成扁平 C 函数，Python ctypes 直接调。
+ *
+ * [安全] 本层不做确认、不弹窗——确认交互在客户端卡片；这里只负责把
+ * `XSystem_shutdown/reboot` 的结果与平台错误码如实回给 Python。
+ * ========================================================================= */
+
+static const char* hsb_system_result_text(XSystemResult result)
+{
+    switch (result) {
+    case XSystemResult_Ok:
+        return "ok";
+    case XSystemResult_InvalidArgument:
+        return "参数无效";
+    case XSystemResult_NotSupported:
+        return "当前平台未提供后端";
+    case XSystemResult_Failed:
+        return "后端拒绝或执行失败";
+    case XSystemResult_PermissionDenied:
+        return "权限不足";
+    default:
+        return "未知错误";
+    }
+}
+
+/**
+ * @brief 请求关机（平台后端成功后通常不会返回）。
+ * @return 1=请求已接受；0=失败，原因见 hsb_last_error()。
+ */
+HSB_API int hsb_system_shutdown(void)
+{
+    XSystemResult result;
+    hsb_clearError();
+    result = XSystem_shutdown();
+    if (result == XSystemResult_Ok) {
+        return 1;
+    }
+    hsb_setError("系统关机失败：%s（%d）",
+                 hsb_system_result_text(result), (int)result);
+    return 0;
+}
+
+/**
+ * @brief 请求有序重启（平台后端成功后通常不会返回）。
+ * @return 1=请求已接受；0=失败，原因见 hsb_last_error()。
+ */
+HSB_API int hsb_system_reboot(void)
+{
+    XSystemResult result;
+    hsb_clearError();
+    result = XSystem_reboot(XSystemRebootMode_Normal);
+    if (result == XSystemResult_Ok) {
+        return 1;
+    }
+    hsb_setError("系统重启失败：%s（%d）",
+                 hsb_system_result_text(result), (int)result);
+    return 0;
+}
 
 /* ============================ 二维码（框架 XRcode） ============================
  *

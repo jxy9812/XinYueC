@@ -15,10 +15,11 @@ from PyQt5.QtCore import (QDateTime, QEvent, QPoint, QRectF, QSize, Qt,
 from PyQt5.QtGui import (QColor, QFont, QFontMetrics, QPainter, QPalette, QPen,
                          QPixmap)
 from PyQt5.QtWidgets import (QFrame, QHBoxLayout, QLabel, QMenu, QPushButton,
-                             QScrollArea, QSizePolicy, QSplitter, QVBoxLayout,
-                             QWidget)
+                             QScrollArea, QSizePolicy, QSlider, QSplitter,
+                             QStyle, QStyleOptionSlider, QVBoxLayout, QWidget)
 
 from . import theme
+from .power_menu import PowerBadge
 
 
 def _escape(text):
@@ -107,6 +108,84 @@ class Card(QFrame):
         多余高度全部沉底 ⇒ 标题/正文一律贴顶。
         """
         self._lay.addStretch(1)
+
+
+class TouchSlider(QSlider):
+    """触摸友好的横向滑块：**按哪里就跳到哪里**。
+
+    [为什么需要这个子类] Qt 的 QSlider 默认只有在**手柄**（或轨道）上按下
+    才开始拖动；按在控件上下方的空白区（控件 56px 高、轨道只有 10px）时
+    事件被忽略，用户看到的是"按上去没反应"。现场反馈原话：「触摸范围感觉
+    有点小，滑块可以大点，有时候按上去没反应」。
+
+    处理方式：按下时若落点不在手柄上，直接按落点换算成值并跳过去（等价
+    Android/iOS 滑块的"点轨道即跳"），然后照常进入拖动。这样整个控件的
+    **矩形内任意位置**都能起拖，命中率与触摸面积一致。
+
+    [为什么不重写 hitButton] `hitButton()` 只决定"这次按下算不算"，返回
+    True 后 Qt 仍按原生逻辑（点到哪就跳到哪）处理 —— 但原生 `mousePressEvent`
+    会自行再判一次位置来决定是否 setSliderDown，行为在不同 Qt 版本上不一致。
+    直接重写 `mousePressEvent` 最可控：自己算值 + 自己置 down。
+
+    [共用出处 2026-12-02] 原是 pages_monitor.VfdPage 的私有类 `_TouchSlider`
+    （拖动调速条）；智能执行器页（pages_valve）也要同款"按哪跳哪"的
+    0..100 开度滑块 ⇒ 上移到 widgets 共用，pages_monitor 以
+    ``TouchSlider as _TouchSlider`` 沿用旧名，行为逐字节不变。
+    """
+
+    def mousePressEvent(self, event):
+        if event.button() != Qt.LeftButton:
+            QSlider.mousePressEvent(self, event)
+            return
+        # 先让 Qt 走它自己的判定：命中手柄时行为完全不变（拖动体验一致）。
+        if self._hit_handle(event.pos()):
+            QSlider.mousePressEvent(self, event)
+            return
+        # 未命中手柄 ⇒ 按落点跳值，再进入拖动（对齐"点轨道即跳"）。
+        self._jump_to(event.x())
+        self.setSliderDown(True)
+        event.accept()
+
+    def mouseMoveEvent(self, event):
+        # 已经在拖动中：交给基类按位置更新值（与原生拖动手感一致）。
+        QSlider.mouseMoveEvent(self, event)
+
+    def _handle_half_width(self):
+        """手柄半宽（像素）。QSS 里手柄 34px 宽，取一半做命中判定。"""
+        return 17
+
+    def _hit_handle(self, pos):
+        """落点是否在手柄的**触摸友好**范围内（左右各放宽半个手柄）。"""
+        span = self.maximum() - self.minimum()
+        if span <= 0:
+            return False
+        opt = QStyleOptionSlider()
+        self.initStyleOption(opt)
+        groove = self.style().subControlRect(
+            QStyle.CC_Slider, opt, QStyle.SC_SliderGroove, self)
+        handle = self.style().subControlRect(
+            QStyle.CC_Slider, opt, QStyle.SC_SliderHandle, self)
+        # 手柄矩形已被 QSS 撑到 34x34；再放宽到整个控件高度以便好按。
+        left = handle.center().x() - self._handle_half_width()
+        right = handle.center().x() + self._handle_half_width()
+        # 纵向放宽：整个控件高度都算命中（触摸屏上手指不会精确落在手柄里）
+        return left <= pos.x() <= right and 0 <= pos.y() <= self.height()
+
+    def _jump_to(self, x):
+        """把值设到 x 对应的刻度（按槽位线性换算）。"""
+        opt = QStyleOptionSlider()
+        self.initStyleOption(opt)
+        groove = self.style().subControlRect(
+            QStyle.CC_Slider, opt, QStyle.SC_SliderGroove, self)
+        span = self.maximum() - self.minimum()
+        if groove.width() <= 0 or span <= 0:
+            return
+        # groove 两端各缩进半个手柄，Qt 原生也是这个口径（否则两端取不到极值）
+        half = self._handle_half_width()
+        usable = max(1, groove.width() - 2 * half)
+        ratio = (x - (groove.x() + half)) / float(usable)
+        ratio = max(0.0, min(1.0, ratio))
+        self.setValue(int(round(self.minimum() + ratio * span)))
 
 
 class StatBlock(QWidget):
@@ -300,6 +379,10 @@ class InlineStat(QWidget):
 
     def set_caption(self, text):
         self._caption.setText(str(text))
+
+    def set_caption_min_width(self, px):
+        """标签列定宽（多行 InlineStat 的数值对齐用）。"""
+        self._caption.setMinimumWidth(int(px))
 
     def set_suffix(self, unit):
         self._unit_text = str(unit or "")
@@ -607,6 +690,7 @@ class QrBadge(QPushButton):
         QPushButton.__init__(self, parent)
         self.setFixedSize(32, 32)
         self.setCursor(Qt.PointingHandCursor)
+        self.setAttribute(Qt.WA_AcceptTouchEvents, True)
         self.setToolTip("网页访问地址二维码（手机扫码打开）")
         self.setStyleSheet(
             "QPushButton { background: transparent; border: none; }"
@@ -660,6 +744,7 @@ class CameraBadge(QPushButton):
         QPushButton.__init__(self, parent)
         self.setFixedSize(32, 32)
         self.setCursor(Qt.PointingHandCursor)
+        self.setAttribute(Qt.WA_AcceptTouchEvents, True)
         self.setToolTip("相机画面（点开/再点关闭）")
         self.setAccessibleName("相机画面")
         self.setStyleSheet(
@@ -737,6 +822,7 @@ class TitleBar(QWidget):
     modeClicked = pyqtSignal()
     qrClicked = pyqtSignal()
     cameraClicked = pyqtSignal()
+    powerClicked = pyqtSignal()
     healthClicked = pyqtSignal()
 
     #: 窄栏阈值（C 端 m_narrowTime 的触发口径）。
@@ -751,6 +837,12 @@ class TitleBar(QWidget):
         self.setStyleSheet(theme.title_bar_qss())
         # 纯 QWidget 默认不画样式表里的背景，必须显式开启。
         self.setAttribute(Qt.WA_StyledBackground, True)
+        # [触摸 2026-12-04] 标题栏徽章要支持**原生触摸**长按拖拽：Qt 合成
+        # 的鼠标事件在触摸长按期间不会先发 mousePress（要等抬手才决定是
+        # 点击还是滑动），600ms 长按计时器根本没机会启动 ⇒ 必须直接收
+        # Touch 事件。短按的点击由控制器在 TouchEnd 里补发（见 titlebar_dnd），
+        # 所以不会因为"吃掉触摸"而丢掉点击。
+        self.setAttribute(Qt.WA_AcceptTouchEvents, True)
         self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
 
         lay = QHBoxLayout(self)
@@ -791,14 +883,33 @@ class TitleBar(QWidget):
         self._clock_box = clock_box
         # 定宽：秒数变化时不让它左右抖动（否则标题会跟着晃）
         clock_box.setMinimumWidth(96)
-        lay.addWidget(clock_box)
+        clock_box.setAttribute(Qt.WA_AcceptTouchEvents, True)
+        # 时钟是**可拖拽元素**（2026-12-04 用户「时钟也参与排序」）⇒
+        # 不直接进主布局，由 apply_item_layout() 放进左/右元素组。
+
+        # ---- 左侧元素组（时钟/徽章/模式/健康/温湿度都可长按拖进来）----
+        # [2026-12-04 用户口径] 中间留给 logo + 产品名，元素分居左右两侧；
+        # 左侧组从左到右排序，右侧组从右到左排序。缺省左组放时钟。
+        self.left_badge_box = QWidget()
+        self.left_badge_box.setStyleSheet("background: transparent;")
+        self.left_badge_box.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
+        self.left_badge_lay = QHBoxLayout(self.left_badge_box)
+        self.left_badge_lay.setContentsMargins(0, 0, 0, 0)
+        self.left_badge_lay.setSpacing(8)
+        self.left_badge_box.setVisible(False)
+        lay.addWidget(self.left_badge_box)
 
         # ---- 居中标题（logo + 产品名）----
         # [2026-11-25 用户「顶部状态栏设备名字前面加 logo」] logo 与标题
-        # 放在同一个容器里整体 stretch=1 ⇒ 两者一起在菜单/右块间居中，
-        # logo 紧贴标题左侧。徽章是透明底青紫渐变图标（无白底方块）。
+        # 放在同一个容器里；[2026-12-04 用户「图标和名字一起要在父窗的
+        # 水平居中位置，现在有点偏右」] 布局里的 stretch 容器会因左右两组
+        # 宽度不等而把标题推偏 ⇒ 改成**标题组脱离布局流、绝对居中**，
+        # 布局只留一个等宽占位（不让左右徽章压到标题上）。
         title_box = QWidget()
+        title_box.setParent(self)
         title_box.setStyleSheet("background: transparent;")
+        title_box.setAttribute(Qt.WA_TransparentForMouseEvents, True)
+        self._title_box = title_box
         tbox = QHBoxLayout(title_box)
         tbox.setContentsMargins(0, 0, 0, 0)
         self.logo_label = QLabel()
@@ -820,15 +931,39 @@ class TitleBar(QWidget):
         _hf.setPixelSize(24)
         _hf.setBold(True)
         tbox.setSpacing(int(round(QFontMetrics(_hf).width("\u4e92") / 2.0)))
-        lay.addWidget(title_box, 1)
+        # 标题组的**占位**（只占宽度，不承载可见内容；标题本身绝对居中）。
+        self._title_placeholder = QWidget()
+        self._title_placeholder.setStyleSheet("background: transparent;")
+        self._title_placeholder.setFixedHeight(1)
+        self._title_placeholder.setSizePolicy(QSizePolicy.Fixed,
+                                              QSizePolicy.Fixed)
+        self._title_placeholder.setFixedWidth(
+            max(1, title_box.sizeHint().width()))
+        lay.addStretch(1)
+        lay.addWidget(self._title_placeholder)
+        lay.addStretch(1)
+
+        # ---- 右侧元素组（缺省：电源/相机/二维码/模式/健康/温湿度；
+        #      右组从右往左排序）----
+        self.right_badge_box = QWidget()
+        self.right_badge_box.setStyleSheet("background: transparent;")
+        self.right_badge_box.setSizePolicy(QSizePolicy.Fixed,
+                                           QSizePolicy.Fixed)
+        self.right_badge_lay = QHBoxLayout(self.right_badge_box)
+        self.right_badge_lay.setContentsMargins(0, 0, 0, 0)
+        self.right_badge_lay.setSpacing(8)
+        lay.addWidget(self.right_badge_box)
+
+        # ---- 电源徽章（2026-12-04 用户「这个位置添加一个关机的位图」）----
+        # 点击弹出关机/重启卡（power_menu.PowerMenuCard）。只在本机生效；
+        # 服务端不参与。位置由徽章排序决定（缺省在相机左侧）。
+        self.power_btn = PowerBadge()
 
         # ---- 相机徽章（**二维码左侧**；2026-11-22 用户「顶部状态栏加相机
         #  位图」）----
         # 点击弹/收悬浮相机画面卡（camera_popup.CameraPopupCard）。标题栏
         # 本身只画位图，不订相机流；悬浮卡打开期间才订阅、关闭即退订。
         self.camera_btn = CameraBadge()
-        self.camera_btn.clicked.connect(self.cameraClicked.emit)
-        lay.addWidget(self.camera_btn)
 
         # ---- 二维码徽章（**模式钮左侧**；2026-11-19 用户「二维码位图
         #  左移到自动这两个字左边」）----
@@ -836,8 +971,6 @@ class TitleBar(QWidget):
         # 局域网 / 远程两个二维码可切换。放这里是因为"把网页地址发出去"
         # 是最高频的分享动作，任何页面都可直达（不必翻设置页）。
         self.qr_btn = QrBadge()
-        self.qr_btn.clicked.connect(self.qrClicked.emit)
-        lay.addWidget(self.qr_btn)
 
         # ---- 运行模式钮（手动/自动，可点切换） ----
         self.mode_btn = QPushButton("手动")
@@ -853,9 +986,23 @@ class TitleBar(QWidget):
         self._mode_visible = True
         self._health_visible = True
         self._camera_visible = True
+        self._power_visible = True
         self._last_health = (0, 0)
+        #: 可拖拽徽章 + 幽灵药丸里的名字（电源/相机/二维码）。
+        self._badges = {
+            "power": self.power_btn,
+            "camera": self.camera_btn,
+            "qr": self.qr_btn,
+        }
+        self._badge_names = {
+            "power": "电源",
+            "camera": "相机",
+            "qr": "二维码",
+        }
+        for _bid, _badge in self._badges.items():
+            _badge.clicked.connect(
+                lambda _checked=False, kind=_bid: self._on_badge_clicked(kind))
         self._restyle_mode()
-        lay.addWidget(self.mode_btn)
 
         # ---- 自动运行状态（只读回显，紧贴模式钮右侧）----
         #
@@ -874,7 +1021,15 @@ class TitleBar(QWidget):
         self.auto_state.setMinimumWidth(84)
         self._auto_running = None
         self._restyle_auto_state()
-        lay.addWidget(self.auto_state)
+        # 模式钮 + 自动运行徽标作为一个整体拖拽（它们同属一条信息链）。
+        self.mode_box = QWidget()
+        self.mode_box.setStyleSheet("background: transparent;")
+        self.mode_box.setAttribute(Qt.WA_AcceptTouchEvents, True)
+        mbl = QHBoxLayout(self.mode_box)
+        mbl.setContentsMargins(0, 0, 0, 0)
+        mbl.setSpacing(4)
+        mbl.addWidget(self.mode_btn)
+        mbl.addWidget(self.auto_state)
 
         # ---- 设备健康指示（有故障/离线才显示；**可点开详情卡**）----
         self.health = HealthLabel("")
@@ -882,7 +1037,7 @@ class TitleBar(QWidget):
             "QLabel { color: #D0D0D0; background: transparent; font-size: 20px; }")
         self.health.setToolTip("点击查看具体故障设备与原因")
         self.health.clicked.connect(self.healthClicked.emit)
-        lay.addWidget(self.health)
+        self.health.setAttribute(Qt.WA_AcceptTouchEvents, True)
 
         # ---- 温度 / 湿度（**上下两行**）----
         # [为什么上下排] 并排时顶栏右半部分被拉得很长，时钟/模式钮/
@@ -908,10 +1063,40 @@ class TitleBar(QWidget):
         # 不是环境温度；tooltip 写清楚，避免现场误解。
         self.temp_label.setToolTip("电箱温度")
         self.hum_label.setToolTip("电箱湿度")
-        lay.addWidget(th_box)
+        th_box.setAttribute(Qt.WA_AcceptTouchEvents, True)
         # [2026-11-13 合并设置页] 温湿度块的显隐要能被「悬浮窗」分区开关
         # 控制 ⇒ 留住引用（原来只是局部变量，外部拿不到）。
         self._th_box = th_box
+
+        # ---- 可拖拽元素登记 + 初始顺序（本地持久化）----
+        # 位图徽章 + 文字类信息都参与排序：时钟/模式(+自动徽标)/健康/温湿度。
+        self._sortable_items = {
+            "clock": self._clock_box,
+            "power": self.power_btn,
+            "camera": self.camera_btn,
+            "qr": self.qr_btn,
+            "mode": self.mode_box,
+            "health": self.health,
+            "th": self._th_box,
+        }
+        self._sortable_names = {
+            "clock": "时钟",
+            "power": "电源",
+            "camera": "相机",
+            "qr": "二维码",
+            "mode": "模式",
+            "health": "健康",
+            "th": "温湿度",
+        }
+        self._badge_ids = set(self._badges)
+        self.apply_badge_layout(*self._load_badge_layout())
+        from .titlebar_dnd import TitleBadgeDragController
+        self._badge_drag = TitleBadgeDragController(
+            self, title_box, self._sortable_items, self._sortable_names,
+            self.left_badge_box, self.left_badge_lay,
+            self.right_badge_box, self.right_badge_lay,
+            self._save_badge_layout, parent=self,
+            badge_ids=self._badge_ids)
 
         # ---- 时钟定时器（1s，C 端同款） ----
         self._timer = QTimer(self)
@@ -919,6 +1104,10 @@ class TitleBar(QWidget):
         self._timer.timeout.connect(self.refresh_clock)
         self._timer.start()
         self.refresh_clock()
+        # 先同步摆一次（避免显示瞬间标题停在 0,0），QSS polish/布局定型
+        # 后再分几拍量真实字体宽度并绝对居中。
+        self._center_title_box()
+        self._schedule_title_center()
 
     # ---- 时钟 ----
     def refresh_clock(self):
@@ -930,6 +1119,50 @@ class TitleBar(QWidget):
     def resizeEvent(self, event):
         QWidget.resizeEvent(self, event)
         self.date_label.setVisible(self.width() >= self.NARROW_W)
+        self._center_title_box()
+
+    def showEvent(self, event):
+        QWidget.showEvent(self, event)
+        self._schedule_title_center()
+
+    def _schedule_title_center(self):
+        """分几拍重算标题宽度/占位（QSS polish、字体应用、首帧布局有先后）。
+
+        [2026-12-04 实锅] 只在构造末尾 singleShot(0) 量一次时，QSS 字体
+        还没最终生效 ⇒ `title_box.sizeHint()` 偏大/偏小 ⇒ 右侧元素组被
+        推到窗口外（截图实见最右温湿度被裁）。0/120/400ms 三拍兜底，
+        幂等；用户测试长按拖拽时顶栏已经稳定。
+        """
+        for delay in (0, 120, 400):
+            QTimer.singleShot(delay, self._center_title_box)
+
+    def _center_title_box(self):
+        """把 logo + 产品名作为一个整体**在父窗水平居中**（绝对定位）。
+
+        [为什么不再用布局 stretch] 左右两组（时钟/左徽章 vs 右徽章/模式/
+        温湿度）宽度不等 ⇒ 布局里的 stretch 容器中心天然偏移；标题放在
+        里面必然偏。这里标题组脱离布局流，按 `(父宽 - 标题宽)/2` 绝对
+        摆放；布局里留一个等宽占位，左右徽章不会压到标题上。
+        """
+        if getattr(self, "_centering_title", False):
+            return
+        title_box = getattr(self, "_title_box", None)
+        if title_box is None:
+            return
+        self._centering_title = True
+        try:
+            title_box.adjustSize()
+            width = max(1, title_box.width())
+            height = max(1, title_box.height())
+            x = max(0, (self.width() - width) // 2)
+            y = max(0, (self.height() - height) // 2)
+            title_box.setGeometry(x, y, width, height)
+            title_box.raise_()
+            placeholder = getattr(self, "_title_placeholder", None)
+            if placeholder is not None:
+                placeholder.setFixedWidth(width)
+        finally:
+            self._centering_title = False
 
     # ---- 文本/状态 ----
     def _load_logo(self):
@@ -949,30 +1182,168 @@ class TitleBar(QWidget):
 
     def set_title(self, text):
         self.title.setText(text)
+        # 文字宽度变了 ⇒ 重新算整体居中（分几拍等字体/布局定型）。
+        self._schedule_title_center()
 
     def set_clock_visible(self, visible):
         """标题栏时钟显隐（本地设置页「悬浮窗」分区·显示时钟开关）。"""
         self._clock_box.setVisible(bool(visible))
+        self._sync_badge_boxes()
 
     def set_temphum_visible(self, visible):
         """标题栏温湿度显隐（本地设置页「悬浮窗」分区·显示温湿度开关）。"""
         self._th_box.setVisible(bool(visible))
+        self._sync_badge_boxes()
 
     def set_qr_visible(self, visible):
         """标题栏二维码徽章显隐（2026-11-22 本地设置同步扩展）。"""
         self._qr_visible = bool(visible)
         self.qr_btn.setVisible(self._qr_visible)
+        self._sync_badge_boxes()
 
     def set_camera_visible(self, visible):
         """标题栏相机徽章显隐（2026-11-22 本地设置同步扩展）。"""
         self._camera_visible = bool(visible)
         self.camera_btn.setVisible(self._camera_visible)
+        self._sync_badge_boxes()
+
+    def set_power_visible(self, visible):
+        """标题栏电源徽章显隐（2026-12-04 本地设置同步扩展）。"""
+        self._power_visible = bool(visible)
+        self.power_btn.setVisible(self._power_visible)
+        self._sync_badge_boxes()
+
+    # ---- 徽章顺序（本地持久化 + 长按拖拽） ----
+    @staticmethod
+    def _parse_badge_ids(raw):
+        return [part.strip() for part in str(raw or "").split(",")
+                if part.strip()]
+
+    def _load_badge_layout(self):
+        """读本机保存的徽章左右分组/顺序；非法值回缺省（fail-closed）。
+
+        右组按**从右到左**存（用户口径：右边从右往左排序）；缺省
+        ``qr,camera,power`` ⇒ 视觉从右到左是 二维码 / 相机 / 电源。
+        """
+        from . import settings as ui_settings
+        known = set(self._sortable_items)
+        # 缺省值单一事实源在 settings.DEFAULTS（此处不再手抄一份）。
+        default_left = self._parse_badge_ids(
+            ui_settings.default_value(ui_settings.K_TITLE_BADGES_LEFT,
+                                      "clock"))
+        default_right = self._parse_badge_ids(
+            ui_settings.default_value(ui_settings.K_TITLE_BADGES_RIGHT,
+                                      "th,health,mode,qr,camera,power"))
+        try:
+            left = self._parse_badge_ids(
+                ui_settings.get_str(ui_settings.K_TITLE_BADGES_LEFT, "clock"))
+            right = self._parse_badge_ids(
+                ui_settings.get_str(ui_settings.K_TITLE_BADGES_RIGHT,
+                                    "th,health,mode,qr,camera,power"))
+        except Exception:                            # noqa: BLE001
+            return default_left, default_right
+        both = left + right
+        if (len(both) != len(known) or set(both) != known):
+            return default_left, default_right
+        return left, right
+
+    def _save_badge_layout(self, left, right):
+        """落盘并刷新显隐/分组（拖拽松手时由控制器调）。"""
+        from . import settings as ui_settings
+        left = [str(x) for x in left]
+        right = [str(x) for x in right]
+        self._badge_left = list(left)
+        self._badge_right = list(right)
+        try:
+            ui_settings.set_value(ui_settings.K_TITLE_BADGES_LEFT,
+                                  ",".join(left))
+            ui_settings.set_value(ui_settings.K_TITLE_BADGES_RIGHT,
+                                  ",".join(right))
+        except Exception:                            # noqa: BLE001
+            pass
+        self._sync_badge_boxes()
+
+    def apply_badge_layout(self, left, right):
+        """按左组（LTR）/右组（RTL）重排标题栏元素；非法输入返回 False。"""
+        known = set(self._sortable_items)
+        left = list(left)
+        right = list(right)
+        both = left + right
+        if len(both) != len(known) or set(both) != known:
+            return False
+        for lay in (self.left_badge_lay, self.right_badge_lay):
+            while lay.count():
+                lay.takeAt(0)               # 只摘不删，下面重新插入
+        for bid in left:
+            self.left_badge_lay.addWidget(self._sortable_items[bid])
+        # 右组存的是从右到左 ⇒ 视觉布局要反过来加（第一个在最右）。
+        for bid in reversed(right):
+            self.right_badge_lay.addWidget(self._sortable_items[bid])
+        self._badge_left = list(left)
+        self._badge_right = list(right)
+        self._sync_badge_boxes()
+        return True
+
+    def badge_layout(self):
+        """当前分组/顺序（测试与持久化用）。"""
+        return list(getattr(self, "_badge_left", [])), \
+            list(getattr(self, "_badge_right", []))
+
+    def _sync_badge_boxes(self):
+        """空组隐藏（空 widget 也会被主布局算一个 spacing）。"""
+        def _has_visible(lay):
+            for i in range(lay.count()):
+                w = lay.itemAt(i).widget()
+                # 用 isHidden()（自身显隐）而不是 isVisibleTo(self)：父组
+                # 被隐藏时 isVisibleTo 恒 False ⇒ 组一旦空过就再也亮不起来。
+                if w is not None and not w.isHidden():
+                    return True
+            return False
+        try:
+            self.left_badge_box.setVisible(_has_visible(self.left_badge_lay))
+            self.right_badge_box.setVisible(
+                _has_visible(self.right_badge_lay))
+        except RuntimeError:
+            pass
+
+    def _on_badge_clicked(self, kind):
+        """徽章点击的统一入口（拖拽刚结束的 350ms 内吞掉）。"""
+        drag = getattr(self, "_badge_drag", None)
+        if drag is not None and drag.just_dragged():
+            return
+        if kind == "power":
+            self.powerClicked.emit()
+        elif kind == "camera":
+            self.cameraClicked.emit()
+        elif kind == "qr":
+            self.qrClicked.emit()
+
+    def _on_sortable_click(self, kind):
+        """触摸短按的统一点击入口（位图徽章 + 文字类元素）。
+
+        原生触摸被控制器吃掉后 Qt 不再合成鼠标点击 ⇒ 短按必须在
+        TouchEnd 补一次。位图徽章走原信号；模式/健康补发各自点击；
+        时钟/温湿度是纯显示，无动作。
+        """
+        drag = getattr(self, "_badge_drag", None)
+        if drag is not None and drag.just_dragged():
+            return
+        if kind in self._badges:
+            self._on_badge_clicked(kind)
+        elif kind == "mode":
+            if self.mode_btn.isEnabled():
+                self.mode_btn.click()
+        elif kind == "health":
+            if self.health.isVisible() and self.health.text():
+                self.health.clicked.emit()
 
     def set_mode_visible(self, visible):
         """标题栏运行模式钮 + 自动运行徽标显隐（同一条信息链一起藏）。"""
         self._mode_visible = bool(visible)
-        self.mode_btn.setVisible(self._mode_visible)
+        # 藏整只 mode_box（只藏 mode_btn 会留下 0 宽容器 + 布局间距）。
+        self.mode_box.setVisible(self._mode_visible)
         self._restyle_auto_state()
+        self._sync_badge_boxes()
 
     def set_health_visible(self, visible):
         """标题栏设备健康指示显隐（异常才显示的语义不变）。"""
@@ -1010,6 +1381,7 @@ class TitleBar(QWidget):
             # 全部正常时不占位（顶栏空间宝贵，异常才提示）。
             self.health.setText("")
             self.health.setVisible(False)
+        self._sync_badge_boxes()
 
     def set_mode(self, auto, known=True):
         self._mode_auto = bool(auto)

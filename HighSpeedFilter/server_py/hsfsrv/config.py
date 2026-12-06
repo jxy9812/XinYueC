@@ -647,6 +647,16 @@ class Config(object):
         #: [--sim] 浊度微波动幅（NTU，绝对值绕基准正弦；按下标分台）。
         #: 实测 40s × 20 轮：站 1 恒定（幅 0）、站 2 0.045±0.001。
         self.turbidity_sim_wobble = [0.0, 0.001]
+        #: [--sim] 虚拟智能执行器的**满行程时间**（毫秒；0→100% 全程）。
+        #:
+        #: [为什么必须有] 真机满行程约 9s、服务端 move_timeout_ms=20s 判超时。
+        #: 虚拟模型若"写完目标瞬间到位"，"开阀中/关阀中"与"动作超时"两条
+        #: 分支永远走不到（与 sim_valve_move_ms 对电磁阀的同款理由）。
+        #: 缺省 10000 = 现场真实节奏；调小可压端到端联调时长。
+        self.sim_smart_valve_travel_ms = 10000
+        #: [--sim] 加药流量计 K24 的瞬时流速基准（L/min；规格 §3.3 缺省 2.27）。
+        #: 只作用于虚拟模型（dosing 节之外的 sim 旋钮）；真机读数由仪表上报。
+        self.dosing_sim_flow = 2.27
         #: [--sim] 温度漂移幅（℃，绕基准正弦；按下标分台）。
         #: 实测温度 19.25~19.3125 ⇒ 站 2 传 0.05；站 1 无温度（幅不起作用）。
         self.turbidity_sim_temp_wobble = [0.0, 0.05]
@@ -668,6 +678,16 @@ class Config(object):
         self.serial_b = SerialConfig(port=_next_serial_port(self.serial.port),
                                      baudrate=9600,
                                      poll_gap_ms=200)
+        #: [采集连接参数 2026-12-04] 逐 485 设备的 (串口号, 波特率) 覆盖。
+        #: 键 = 设备键（vfd/temphum/turbidity1/turbidity2/flowmeter/
+        #: dosing_flow/dosing_valve），值 = {"port": str, "baudrate": int}；
+        #: **空/缺键 = 跟随所属总线**（vfd/temphum 路 A，浊度/流量计路 B，
+        #: 加药两台按各自 bus）。GET 报生效值（device_serial 解析），SET 写
+        #: 覆盖；同一口同速的多台自动共用一个主站（app.make_rtu 按
+        #: (port, baudrate) 缓存）。智能执行器逐台的覆盖存在
+        #: smart_valves.items[i]["port"]/["baudrate"]（由 itemSerialPorts/
+        #: itemBaudrates 写入）。
+        self.serial_overrides = {}
         self.analog = AnalogConfig()
         # [默认值＝**现场口径**，不是"够用的最小集"]
         #
@@ -845,6 +865,61 @@ class Config(object):
             CAMERA_RECONNECT_INTERVAL_S_DEF
         self.camera_codec = proto.CAMERA_CODEC_H264
         self.camera_hw_decode = proto.CAMERA_HW_DEF
+        # ---- 智能执行器（smart_valves 节；2026-12-02 485 接入）----
+        #: 精小型智能一体化执行器（Modbus-RTU 阀位式）。
+        #:
+        #: [站号口径] 两条 485 在站号规划上当**一条逻辑总线**：现有
+        #: 1(浊度1)/2(变频器)/3(浊度2)/4(温湿度)/5(流量计) ⇒ 新设备站号 6。
+        #: 物理先挂路 B（serial_b，9600）；bus/unit 逐台可配，现场接好后
+        #: 只改这里的 items，代码不写死（与浊度仪站号走 cfg 同口径）。
+        #: 缺节（老配置文件）= 用缺省（一项 智能执行器1 · 路 B · 站 6）。
+        self.smart_valves = {
+            "enabled": True,
+            # [全组 poll_ms 2026-12-03 降级为兼容残留] 轮询周期已**逐台化**
+            # （items[i].poll_ms）；本键保留在字典里仅为老 cfg 兼容，load
+            # 照读、save 照写，但不再被 0x0116 GET/SET 暴露，也不给逐台
+            # 兜底（逐台缺/非法一律回 500）。
+            "poll_ms": 500,
+            "move_timeout_ms": 20000,
+            "stale_ms": 5000,
+            # [故障时停止设备 2026-12-03] 执行器故障 ⇒ 报警 + **始终锁存**；
+            # 本键只控制"要不要顺带停设备"（缺省 true = 停，安全侧）。
+            "fault_stop": proto.SMART_VALVE_FAULT_STOP_DEF,
+            "items": [
+                {"name": "进水调节阀", "bus": "b", "unit": 6, "enabled": True,
+                 "poll_ms": proto.SMART_VALVE_POLL_MS_DEF},
+            ],
+        }
+        # ---- 设备掉线保护（device_guard 节；2026-12-03 新增）----
+        #: 逐设备配置「掉线了怎么办」。掉线 = 采不到数据（离线或数据过期）：
+        #:   · stop  = 自动模式下该设备掉线 ⇒ 停止设备并锁存（需人工复位）；
+        #:   · block = 该设备掉线期间禁止启动自动模式（两个启动入口同源）。
+        #: [键名固定 12 个] 与 proto.DEVICE_GUARD_DEVICE_KEYS 一一对应；
+        #: 缺省全部 False（保护不启用），缺节 = 用缺省。
+        self.device_guard = {
+            key: {"stop": False, "block": False}
+            for key in proto.DEVICE_GUARD_DEVICE_KEYS
+        }
+        # ---- 加药系统（dosing 节；2026-12-03 K24 流量计 + 比例调节阀）----
+        #: 两台 485 设备（K24 加药流量计 / RS485 比例调节阀），先随便挂一条
+        #: 总线：缺省路 B（serial_b，9600）、站号顺延（智能执行器占 6 ⇒
+        #: 流量计 7 / 调节阀 8）。bus/unit 只由配置文件改（后期现场重新
+        #: 规划站号）；poll_ms/enabled 走远端 collect 节（0x0116），运行期
+        #: 立即可改。缺节 = 用缺省；非法值逐键回缺省（fail-closed）。
+        self.dosing = {
+            "flow": {
+                "enabled": True,
+                "bus": "b",
+                "unit": 7,
+                "poll_ms": proto.DOSING_POLL_MS_DEF,
+            },
+            "valve": {
+                "enabled": True,
+                "bus": "b",
+                "unit": 8,
+                "poll_ms": proto.DOSING_POLL_MS_DEF,
+            },
+        }
         self._runtime = {}          # 运行期持久化（run_mode 等）
 
     @staticmethod
@@ -906,7 +981,12 @@ class Config(object):
                 proto.AUTO_MODE_RESET_VALVES_ON_STOP:
                     proto.AUTO_MODE_RESET_VALVES_ON_STOP_DEF,
                 proto.AUTO_MODE_RESET_VALVES_ON_ESTOP:
-                    proto.AUTO_MODE_RESET_VALVES_ON_ESTOP_DEF}
+                    proto.AUTO_MODE_RESET_VALVES_ON_ESTOP_DEF,
+                # [调节阀 2026-12-05] 两台调节阀在本模式的固定开度/流量
+                # 闭环（PID）参数；缺省固定 50%、流量设定按阀型。
+                proto.AUTO_VC_KEY: {
+                    dev: proto.default_valve_control(dev)
+                    for dev in proto.AUTO_VC_DEVICES}}
 
     def _load_auto_cycle(self, cycle_doc):
         """读 auto.cycle 子节（逐键覆盖；非法值回缺省，不静默接受乱值）。
@@ -1176,6 +1256,314 @@ class Config(object):
         return bool(getattr(self, "enable_turbidity%d" % (idx + 1),
                             self.enable_turbidity))
 
+    # ---- 逐设备 485 连接参数（2026-12-04）----
+    #: 485 设备键 -> (缺省总线, 覆盖字典键)。加药两台的 bus 在字典里
+    #: （dosing_flow_bus/dosing_valve_bus），这里只标"缺省 a/b"。
+    SERIAL_DEVICE_BUS = {
+        "vfd": "a",
+        "temphum": "a",
+        "turbidity1": "b",
+        "turbidity2": "b",
+        "flowmeter": "b",
+        # 加药两台：bus 由 cfg.dosing_flow_bus/dosing_valve_bus 决定，
+        # 这里标 None（device_serial 里动态取）。
+        "dosing_flow": None,
+        "dosing_valve": None,
+    }
+
+    def device_bus(self, dev):
+        """该 485 设备缺省挂在哪条路（"a"/"b"）。"""
+        bus = self.SERIAL_DEVICE_BUS.get(dev)
+        if bus is not None:
+            return bus
+        return self.dosing_flow_bus if dev == "dosing_flow" \
+            else self.dosing_valve_bus
+
+    def device_serial(self, dev):
+        """该 485 设备**生效的** (串口号, 波特率)。
+
+        [覆盖优先] 远端设置改过的值存在 serial_overrides[dev]；缺键 =
+        跟随所属总线（cfg.serial / cfg.serial_b）。GET 报生效值，SET 写
+        覆盖 —— 界面显示的就是真正的连接参数。
+        """
+        c = (self.serial_b if self.device_bus(dev) == "b" else self.serial)
+        ov = (self.serial_overrides or {}).get(dev) or {}
+        port = str(ov.get("port") or c.port)
+        try:
+            baud = int(ov.get("baudrate") or c.baudrate)
+        except (TypeError, ValueError):
+            baud = int(c.baudrate)
+        return port, baud
+
+    def set_device_serial(self, dev, port=None, baudrate=None):
+        """写一台 485 设备的连接覆盖（None = 该字段不动）。"""
+        ov = dict((self.serial_overrides or {}).get(dev) or {})
+        if port is not None:
+            ov["port"] = str(port)
+        if baudrate is not None:
+            ov["baudrate"] = int(baudrate)
+        if ov:
+            self.serial_overrides[dev] = ov
+
+    # ---- 485 从站站号（2026-12-04 远端可配）----
+    #: 设备键 -> 读/写站号的"落点"（属性或字典）。浊度两台是数组的两个
+    #: 下标；加药两台在 dosing 子字典里（有 setter）；执行器在 items[i]。
+    def device_unit(self, dev):
+        """该 485 设备生效的从站站号（1~247）。"""
+        if dev == "vfd":
+            return int(self.vfd_unit_id)
+        if dev == "temphum":
+            return int(self.temphum_unit_id)
+        if dev == "turbidity1":
+            return int(self.turbidity_unit_ids[0])
+        if dev == "turbidity2":
+            return int(self.turbidity_unit_ids[1])
+        if dev == "flowmeter":
+            return int(self.flowmeter_unit_id)
+        if dev == "dosing_flow":
+            return int(self.dosing_flow_unit)
+        if dev == "dosing_valve":
+            return int(self.dosing_valve_unit)
+        raise KeyError(dev)
+
+    def set_device_unit(self, dev, unit):
+        """写一台 485 设备的站号（调用方已校验 1~247 / 同总线不重复）。
+
+        [浊度为什么要换新 list] 配置快照是**浅拷贝**（_cfg_obj_snapshot），
+        就地改下标回滚不回来 ⇒ 每次整体换一个新列表，旧列表留在快照里。
+        """
+        u = int(unit)
+        if dev == "vfd":
+            self.vfd_unit_id = u
+        elif dev == "temphum":
+            self.temphum_unit_id = u
+        elif dev in ("turbidity1", "turbidity2"):
+            ids = [int(self.turbidity_unit_ids[0]),
+                   int(self.turbidity_unit_ids[1])]
+            ids[0 if dev == "turbidity1" else 1] = u
+            self.turbidity_unit_ids = ids
+        elif dev == "flowmeter":
+            self.flowmeter_unit_id = u
+        elif dev == "dosing_flow":
+            self.dosing_flow_unit = u          # 有 setter（写 dosing 字典）
+        elif dev == "dosing_valve":
+            self.dosing_valve_unit = u
+        else:
+            raise KeyError(dev)
+
+    def serial_unit_conflicts(self):
+        """同一串口（同一条总线）上站号重复 ⇒ 返回冲突描述列表。
+
+        [用户口径 2026-12-04「站号在同一个总线上不允许重复」] 两条从站
+        同站号同总线 ⇒ 一问答两（或互相抢答），现场表现是两台都读错/时好
+        时坏，最难查的一类。SET 时 fail-closed 整包拒；跨总线（路 A/路 B
+        是两个物理串口）允许重复。
+        """
+        seen = {}                    # (port, unit) -> 设备显示名
+        bad = []
+        for dev in self.SERIAL_DEVICE_BUS:
+            port, _baud = self.device_serial(dev)
+            unit = self.device_unit(dev)
+            key = (port, unit)
+            prev = seen.get(key)
+            if prev is None:
+                seen[key] = dev
+            else:
+                bad.append("%s 与 %s 都用 %s/站%d"
+                           % (dev, prev, port, unit))
+        for i, item in enumerate(self.smart_valve_items):
+            try:
+                bus = self.serial_b if (item.get("bus") or "b") == "b" \
+                    else self.serial
+                port = str(item.get("port") or bus.port)
+                unit = int(item.get("unit"))
+            except (TypeError, ValueError):
+                continue
+            name = "智能执行器%d" % (i + 1)
+            key = (port, unit)
+            prev = seen.get(key)
+            if prev is None:
+                seen[key] = name
+            else:
+                bad.append("%s 与 %s 都用 %s/站%d"
+                           % (name, prev, port, unit))
+        return bad
+
+    def serial_baud_conflicts(self):
+        """同一串口出现两种波特率 ⇒ 返回冲突描述列表（空 = 无冲突）。
+
+        [为什么要拦] 两条记录指向同一个 COM 口但波特率不同时，
+        app.make_rtu 会按 (port, baudrate) 建**两个**主站；第二个 open
+        同一串口直接失败（Windows EACCES / Linux EBUSY）⇒ 整条线全离线。
+        SET 时 fail-closed 明确拒，让人看见是参数冲突而不是"设备坏了"。
+        """
+        seen = {}
+        bad = []
+        for dev in self.SERIAL_DEVICE_BUS:
+            port, baud = self.device_serial(dev)
+            prev = seen.get(port)
+            if prev is None:
+                seen[port] = (baud, dev)
+            elif prev[0] != baud:
+                bad.append("%s 用 %s/%d，而 %s 用 %s/%d"
+                           % (dev, port, baud, prev[1], port, prev[0]))
+        for i, item in enumerate(self.smart_valve_items):
+            try:
+                port = str(item.get("port") or
+                           (self.serial_b if (item.get("bus") or "b") == "b"
+                            else self.serial).port)
+                base = (self.serial_b if (item.get("bus") or "b") == "b"
+                        else self.serial)
+                baud = int(item.get("baudrate") or base.baudrate)
+            except (TypeError, ValueError):
+                continue
+            prev = seen.get(port)
+            if prev is None:
+                seen[port] = (baud, "智能执行器%d" % (i + 1))
+            elif prev[0] != baud:
+                bad.append("智能执行器%d 用 %s/%d，而 %s 用 %s/%d"
+                           % (i + 1, port, baud, prev[1], port, prev[0]))
+        return bad
+
+    # ---- 智能执行器（smart_valves 节的只读转发，单一事实源在字典里）----
+    @property
+    def smart_valve_items(self):
+        """执行器条目列表（dict：name/bus/unit/enabled；**保序**）。
+
+        装配/健康/快照都按本列表下标与设备对象对位；停用项也占位
+        （健康条目出「已停用」、快照 ready=false），条目不消失。
+        """
+        return (self.smart_valves or {}).get("items") or []
+
+    @property
+    def smart_valve_poll_ms(self):
+        return int((self.smart_valves or {}).get("poll_ms", 500))
+
+    @property
+    def smart_valve_move_timeout_ms(self):
+        return int((self.smart_valves or {}).get("move_timeout_ms", 20000))
+
+    @property
+    def smart_valve_stale_ms(self):
+        return int((self.smart_valves or {}).get("stale_ms", 5000))
+
+    # ---- 加药系统（dosing 节的只读转发，单一事实源在字典里）----
+    # 规格 §1：Config 增加 6 个属性（enable/bus/unit/poll 逐台），装配、
+    # 轮询、collect GET/SET 都走这几个转发，不直接摸字典。
+    # [带 setter 的两对] enabled/poll_ms 运行期由 collect SET 改写 ⇒ setter
+    # 写回字典（bus/unit 只由配置文件改，保持只读属性）。
+
+    def _dosing_sub(self, name):
+        """取（必要时建）dosing 的 flow/valve 子字典（setter 落点）。
+
+        [为什么兜底] property setter 里的 `(self.dosing or {})` 在
+        `dosing == {}`（falsy）时会写进一个**临时字典**、值静默丢失；
+        这里先把容器规范化再写（半初始化实例也不炸）。
+        """
+        if not isinstance(getattr(self, "dosing", None), dict):
+            self.dosing = {}
+        sub = self.dosing.get(name)
+        if not isinstance(sub, dict):
+            sub = {}
+            self.dosing[name] = sub
+        return sub
+
+    def _dosing_get(self, name, key, default):
+        dosing = getattr(self, "dosing", None)
+        if not isinstance(dosing, dict):
+            return default
+        sub = dosing.get(name)
+        if not isinstance(sub, dict):
+            return default
+        return sub.get(key, default)
+
+    @property
+    def enable_dosing_flow(self):
+        """加药流量计采集开关（collect 节 dosingFlowEnabled 运行期可改）。"""
+        return bool(self._dosing_get("flow", "enabled", True))
+
+    @enable_dosing_flow.setter
+    def enable_dosing_flow(self, value):
+        self._dosing_sub("flow")["enabled"] = bool(value)
+
+    @property
+    def enable_dosing_valve(self):
+        """加药调节阀采集开关（collect 节 dosingValveEnabled 运行期可改）。"""
+        return bool(self._dosing_get("valve", "enabled", True))
+
+    @enable_dosing_valve.setter
+    def enable_dosing_valve(self, value):
+        self._dosing_sub("valve")["enabled"] = bool(value)
+
+    @property
+    def dosing_flow_bus(self):
+        bus = str(self._dosing_get("flow", "bus", "b") or "b")
+        return bus if bus in ("a", "b") else "b"
+
+    @property
+    def dosing_flow_unit(self):
+        return int(self._dosing_get("flow", "unit", 7))
+
+    @dosing_flow_unit.setter
+    def dosing_flow_unit(self, value):
+        # [站号远端可配 2026-12-04] 与 bus 不同：站号是 collect 节 SET 的
+        # 键（合法界/同总线重复由 app 层校验），这里只落字典。
+        self._dosing_sub("flow")["unit"] = int(value)
+
+    @property
+    def dosing_flow_poll_ms(self):
+        return int(self._dosing_get("flow", "poll_ms",
+                                    proto.DOSING_POLL_MS_DEF))
+
+    @dosing_flow_poll_ms.setter
+    def dosing_flow_poll_ms(self, value):
+        self._dosing_sub("flow")["poll_ms"] = int(value)
+
+    @property
+    def dosing_valve_bus(self):
+        bus = str(self._dosing_get("valve", "bus", "b") or "b")
+        return bus if bus in ("a", "b") else "b"
+
+    @property
+    def dosing_valve_unit(self):
+        return int(self._dosing_get("valve", "unit", 8))
+
+    @dosing_valve_unit.setter
+    def dosing_valve_unit(self, value):
+        self._dosing_sub("valve")["unit"] = int(value)
+
+    @property
+    def dosing_valve_poll_ms(self):
+        return int(self._dosing_get("valve", "poll_ms",
+                                    proto.DOSING_POLL_MS_DEF))
+
+    @dosing_valve_poll_ms.setter
+    def dosing_valve_poll_ms(self, value):
+        self._dosing_sub("valve")["poll_ms"] = int(value)
+
+    @staticmethod
+    def _normalize_dosing_sub(doc, def_unit):
+        """dosing 子节（flow/valve）逐键归一（load 用；fail-closed）。
+
+        非法 bus→"b"、unit→缺省（野值/越界回缺省站号）、poll_ms→1000
+        （范围 200~60000，规格 §1 口径）；enabled 严格布尔。
+        """
+        out = {
+            "enabled": bool(doc.get("enabled", True))
+            if isinstance(doc.get("enabled", True), bool) else True,
+            "bus": str(doc.get("bus") or "b").strip().lower(),
+            "unit": _int(doc.get("unit"), def_unit),
+            "poll_ms": _int(doc.get("poll_ms"), proto.DOSING_POLL_MS_DEF),
+        }
+        if out["bus"] not in ("a", "b"):
+            out["bus"] = "b"
+        if not 1 <= out["unit"] <= 254:
+            out["unit"] = def_unit
+        if not proto.DOSING_POLL_MS_MIN <= out["poll_ms"] \
+                <= proto.DOSING_POLL_MS_MAX:
+            out["poll_ms"] = proto.DOSING_POLL_MS_DEF
+        return out
+
     # ---- 路径解析 ----
     def resolve_paths(self, base_dir):
         self.base_dir = os.path.abspath(base_dir)
@@ -1363,6 +1751,29 @@ class Config(object):
                                        self.turbidity_poll_ms)
         self.flowmeter_poll_ms = _int(serial.get("flowmeter_poll_ms"),
                                       self.flowmeter_poll_ms)
+        # ---- 逐设备 485 连接覆盖（2026-12-04）----
+        # 配置文件落盘形状：
+        #   "serial": {"devices": {"vfd": {"port": "COM17", "baudrate": 115200},
+        #                          ...}}
+        # 缺键 = 跟随所属总线；坏类型逐字段回缺省（fail-closed，不静默采信）。
+        # [为什么要 load/save] 远程设置改完必须重启还在（同款实锅见上）。
+        self.serial_overrides = {}
+        _devs = serial.get("devices")
+        if isinstance(_devs, dict):
+            for _dev in self.SERIAL_DEVICE_BUS:
+                _ov = _devs.get(_dev)
+                if not isinstance(_ov, dict):
+                    continue
+                _port = _ov.get("port")
+                _baud = _ov.get("baudrate")
+                if isinstance(_port, str) and _port.strip():
+                    self.serial_overrides.setdefault(_dev, {})["port"] = \
+                        _port.strip()
+                if isinstance(_baud, int) and not isinstance(_baud, bool) \
+                        and proto.CFG_BAUDRATE_MIN <= _baud \
+                        <= proto.CFG_BAUDRATE_MAX:
+                    self.serial_overrides.setdefault(_dev, {})["baudrate"] = \
+                        int(_baud)
         # [滤速 2026-11-25] 过滤面积（m²；0=未设置）。
         if "filter_area_m2" in serial:
             self.filter_area_m2 = max(
@@ -1657,6 +2068,96 @@ class Config(object):
                         str(k) for k in nc if str(k) in valid]
                 self.button_items = merged
 
+        # ---- 智能执行器（smart_valves 节；2026-12-02 接入）----
+        # 缺节 = 用缺省（老配置零改动也跑出「智能执行器1 · 路 B · 站 6」）。
+        # 非法值逐键回缺省（fail-closed，不静默采信坏类型/野值）。
+        smart = _section(doc, "smart_valves")
+        if smart:
+            sv = self.smart_valves
+            if "enabled" in smart:
+                sv["enabled"] = bool(smart.get("enabled"))
+            poll = _int(smart.get("poll_ms"), sv["poll_ms"])
+            sv["poll_ms"] = poll if poll > 0 else 500
+            move = _int(smart.get("move_timeout_ms"), sv["move_timeout_ms"])
+            sv["move_timeout_ms"] = move if move > 0 else 20000
+            stale = _int(smart.get("stale_ms"), sv["stale_ms"])
+            sv["stale_ms"] = stale if stale > 0 else 5000
+            # [fault_stop 2026-12-03] 缺键/非法（含字符串 "false" 这类坏
+            # 类型）回缺省 True——它是"要不要停设备"的安全语义，宁可缺省
+            # 停也不能让一个坏类型把保护静默关掉。
+            _fstop = smart.get("fault_stop")
+            if isinstance(_fstop, bool):
+                sv["fault_stop"] = _fstop
+            else:
+                sv["fault_stop"] = proto.SMART_VALVE_FAULT_STOP_DEF
+            items = smart.get("items")
+            if isinstance(items, list) and items:
+                built = []
+                for i, item in enumerate(items):
+                    if not isinstance(item, dict):
+                        item = {}
+                    bus = str(item.get("bus") or "b").strip().lower()
+                    if bus not in ("a", "b"):
+                        bus = "b"           # 非法 bus 回路 B（缺省挂法）
+                    unit = _int(item.get("unit"), 6)
+                    if not 1 <= unit <= 254:
+                        unit = 6            # 站号出厂范围 1~254，野值回缺省
+                    # [逐台轮询周期 2026-12-03] 缺/非法（含 bool 与越界）
+                    # 回缺省 500——**不回落全组 poll_ms**（全组键只是老
+                    # cfg 兼容残留，不再影响逐台口径；SET 面同范围
+                    # 200~60000，cfg 与协议两端口径一致）。
+                    poll = _int(item.get("poll_ms"),
+                                proto.SMART_VALVE_POLL_MS_DEF)
+                    if not proto.SMART_VALVE_POLL_MS_MIN <= poll \
+                            <= proto.SMART_VALVE_POLL_MS_MAX:
+                        poll = proto.SMART_VALVE_POLL_MS_DEF
+                    built.append({
+                        "name": str(item.get("name") or "智能执行器%d" % (i + 1)),
+                        "bus": bus,
+                        "unit": unit,
+                        "enabled": bool(item.get("enabled", True)),
+                        "poll_ms": poll,
+                    })
+                    # [逐台连接覆盖 2026-12-04] 显式 port/baudrate 才落进
+                    # 条目（缺键 = 跟随 bus 的总线缺省）；坏类型丢弃。
+                    _port = item.get("port")
+                    if isinstance(_port, str) and _port.strip():
+                        built[-1]["port"] = _port.strip()
+                    _baud = item.get("baudrate")
+                    if isinstance(_baud, int) and not isinstance(_baud, bool) \
+                            and proto.CFG_BAUDRATE_MIN <= _baud \
+                            <= proto.CFG_BAUDRATE_MAX:
+                        built[-1]["baudrate"] = int(_baud)
+                sv["items"] = built
+
+        # ---- 设备掉线保护（device_guard 节；2026-12-03）----
+        # 缺节 = 用缺省（全部 False，保护不启用——老配置零改动）。
+        # [配置文件是手改的 ⇒ 容错读] 未知设备键忽略（协议面 SET 才明确拒）；
+        # stop/block 非布尔（字符串 "true" 这类坏类型）回缺省 False——宁可
+        # 缺省"不保护"也不能让坏类型把保护静默打开（误停线比漏保护好查）。
+        guard = _section(doc, proto.CFG_SECTION_DEVICE_GUARD)
+        if guard:
+            for key in proto.DEVICE_GUARD_DEVICE_KEYS:
+                sub = guard.get(key)
+                if not isinstance(sub, dict):
+                    continue
+                slot = self.device_guard[key]
+                for act in proto.DEVICE_GUARD_ACTION_KEYS:
+                    val = sub.get(act)
+                    if isinstance(val, bool):
+                        slot[act] = val
+
+        # ---- 加药系统（dosing 节；2026-12-03）----
+        # 缺节 = 用缺省（老配置零改动跑出 路 B · 站 7/8）。非法值逐键回
+        # 缺省（fail-closed，见 _normalize_dosing_sub）；子节整体不是对象
+        # 时该台照用缺省（_section 同款口径）。
+        dosing_doc = _section(doc, "dosing")
+        if dosing_doc:
+            self.dosing["flow"] = self._normalize_dosing_sub(
+                _section(dosing_doc, "flow"), 7)
+            self.dosing["valve"] = self._normalize_dosing_sub(
+                _section(dosing_doc, "valve"), 8)
+
         # ---- 模拟器保真旋钮（--sim；ttyS4 2026-11-09 实测口径）----
         # 老配置文件没有 sim 节：沿用 __init__ 的实测缺省。需要压联调时长
         # 时在这里把任一档清零（时延单位毫秒；[min,max] 区间随机取值）。
@@ -1707,6 +2208,20 @@ class Config(object):
                     self.flowmeter_sim_flow = max(0.0,
                                                   float(sim_sec
                                                         .get("flowmeter_flow")))
+                except (TypeError, ValueError):
+                    pass
+            # [智能执行器 2026-12-02] 虚拟执行器满行程时间（毫秒）。
+            # 缺键=缺省 10000（现场节奏）；非法值保留缺省（可选旋钮）。
+            travel = _int(sim_sec.get("smart_valve_travel_ms"),
+                          self.sim_smart_valve_travel_ms)
+            if travel > 0:
+                self.sim_smart_valve_travel_ms = travel
+            # [加药流量计 2026-12-03] 虚拟 K24 的瞬时流速基准（L/min；
+            # 规格 §3.3「可按配置 dosing_sim_flow 覆盖」）。非法值保留缺省。
+            if "dosing_flow" in sim_sec:
+                try:
+                    self.dosing_sim_flow = max(
+                        0.0, float(sim_sec.get("dosing_flow")))
                 except (TypeError, ValueError):
                     pass
 
@@ -1994,6 +2509,47 @@ class Config(object):
             if proto.AUTO_MODE_RESET_VALVES_ON_ESTOP in m:
                 mode_cfg[proto.AUTO_MODE_RESET_VALVES_ON_ESTOP] = bool(
                     m.get(proto.AUTO_MODE_RESET_VALVES_ON_ESTOP))
+            # [调节阀 2026-12-05] 逐阀控制参数（固定开度/流量闭环 PID）：
+            # 缺键=缺省；非法值逐键回缺省（fail-closed，不静默用垃圾值）。
+            _vc = m.get("valve_control")
+            if not isinstance(_vc, dict):
+                _vc = m.get(proto.AUTO_VC_KEY)
+            if isinstance(_vc, dict):
+                tgt_vc = mode_cfg.setdefault(proto.AUTO_VC_KEY, {})
+                for dev in proto.AUTO_VC_DEVICES:
+                    sub = _vc.get(dev)
+                    dflt = proto.default_valve_control(dev)
+                    if not isinstance(sub, dict):
+                        continue
+                    cur = dict(tgt_vc.get(dev) or dflt)
+                    mode = str(sub.get(proto.AUTO_VC_MODE,
+                                       cur.get(proto.AUTO_VC_MODE)))
+                    if mode not in (proto.AUTO_VC_MODE_FIXED,
+                                    proto.AUTO_VC_MODE_FLOW):
+                        mode = proto.AUTO_VC_MODE_FIXED
+                    cur[proto.AUTO_VC_MODE] = mode
+                    for key, lo, hi in (
+                            (proto.AUTO_VC_OPEN_PCT,
+                             proto.AUTO_VC_OPEN_PCT_MIN,
+                             proto.AUTO_VC_OPEN_PCT_MAX),
+                            (proto.AUTO_VC_FLOW_SET,
+                             proto.AUTO_VC_FLOW_SET_MIN,
+                             proto.AUTO_VC_FLOW_SET_MAX),
+                            (proto.AUTO_VC_KP,
+                             proto.AUTO_VC_GAIN_MIN,
+                             proto.AUTO_VC_GAIN_MAX),
+                            (proto.AUTO_VC_KI,
+                             proto.AUTO_VC_GAIN_MIN,
+                             proto.AUTO_VC_GAIN_MAX),
+                            (proto.AUTO_VC_KD,
+                             proto.AUTO_VC_GAIN_MIN,
+                             proto.AUTO_VC_GAIN_MAX)):
+                        try:
+                            cur[key] = max(lo, min(hi, float(sub.get(
+                                key, dflt[key]))))
+                        except (TypeError, ValueError):
+                            cur[key] = dflt[key]
+                    tgt_vc[dev] = cur
             # [换相策略 2026-11-26 实例化] 两策略键已从**单模式 modes**
             # 删除（策略逐实例配置，见 auto.cycle.instances）；旧配置文件
             # 里残留的这两键 load 时**忽略不报错**（不再读进 modes）。
@@ -2074,6 +2630,12 @@ class Config(object):
                     "turbidity_byte_orders": list(self.turbidity_byte_orders),
                     "turbidity_read_counts": list(self.turbidity_read_counts),
                 },
+                # [逐设备连接覆盖 2026-12-04] 只存**显式改过的**设备
+                # （缺键 = 跟随总线）——整份照抄会让"后来改了总线口"对
+                # 这些设备失效，语义就变了。
+                "devices": {dev: dict(ov)
+                            for dev, ov in (self.serial_overrides or {}).items()
+                            if isinstance(ov, dict) and ov},
             },
             # 第二条 485：与 serial 平级，避免把 9600 的口/速率混进路 A。
             "serial_b": {
@@ -2172,6 +2734,48 @@ class Config(object):
                 "debounce_ms": self.button_debounce_ms,
                 "items": self.button_items,
             },
+            # [智能执行器 2026-12-02] items **保序**落盘（装配/健康/快照按
+            # 下标对位，顺序漂了条目就错位）。load 侧逐键 fail-closed。
+            # [逐台 poll_ms 2026-12-03] 每台周期随 items 落盘；缺键（运行期
+            # 直接注入的裸 dict）补缺省，坏类型回缺省不让 int() 把 save 炸了。
+            "smart_valves": {
+                "enabled": bool((self.smart_valves or {}).get("enabled", True)),
+                "poll_ms": int((self.smart_valves or {}).get("poll_ms", 500)),
+                "move_timeout_ms":
+                    int((self.smart_valves or {}).get("move_timeout_ms", 20000)),
+                "stale_ms": int((self.smart_valves or {}).get("stale_ms", 5000)),
+                # [故障时停止设备 2026-12-03] 缺省 True（安全侧）。
+                "fault_stop": bool((self.smart_valves or {}).get(
+                    "fault_stop", proto.SMART_VALVE_FAULT_STOP_DEF)),
+                "items": [dict(item,
+                               poll_ms=_sv_item_poll_ms(item))
+                          for item in self.smart_valve_items],
+            },
+            # [设备掉线保护 2026-12-03] 与远端设置页「运行保护」卡里的
+            # 「设备掉线保护」小节同源；键名固定 12 个（proto.DEVICE_GUARD_
+            # DEVICE_KEYS），每设备 {stop, block} 两个布尔。
+            proto.CFG_SECTION_DEVICE_GUARD: {
+                key: {"stop": bool(self.device_guard[key]["stop"]),
+                      "block": bool(self.device_guard[key]["block"])}
+                for key in proto.DEVICE_GUARD_DEVICE_KEYS
+            },
+            # [加药系统 2026-12-03] 与远端设置采集卡（collect 节 dosingFlow*/
+            # dosingValve*）同源：enabled/poll_ms 远端可改，bus/unit 只由
+            # 配置文件改（后期现场重新规划站号）。键面规格 §1。
+            "dosing": {
+                "flow": {
+                    "enabled": bool(self.enable_dosing_flow),
+                    "bus": str(self.dosing_flow_bus),
+                    "unit": int(self.dosing_flow_unit),
+                    "poll_ms": int(self.dosing_flow_poll_ms),
+                },
+                "valve": {
+                    "enabled": bool(self.enable_dosing_valve),
+                    "bus": str(self.dosing_valve_bus),
+                    "unit": int(self.dosing_valve_unit),
+                    "poll_ms": int(self.dosing_valve_poll_ms),
+                },
+            },
             "storage": {
                 "enabled": self.storage.enabled,
                 "path": self.storage.path,
@@ -2269,6 +2873,12 @@ class Config(object):
                     # [换相策略 2026-11-26 实例化] 两策略键已从 modes 删除
                     # （策略逐实例配置，写在 cycle.instances 里）；旧文件
                     # 里残留的键 load 时忽略。
+                    # [调节阀 2026-12-05] 两台阀的控制方式/PID 参数。
+                    "valve_control": {
+                        dev: dict((m.get(proto.AUTO_VC_KEY)
+                                   or m.get("valve_control") or {}).get(dev)
+                                  or proto.default_valve_control(dev))
+                        for dev in proto.AUTO_VC_DEVICES},
                 } for mid, m in self.auto.items()},
                 # [按钮灯闪烁 2026-11-24] 三盏灯各自亮/灭毫秒。
                 proto.CFG_AUTO_LIGHTS: {
@@ -2292,6 +2902,10 @@ class Config(object):
                 # [2026-11-19] 与 load 的 sim 节新增键同源（空管复现旋钮）。
                 "flowmeter_empty": bool(self.flowmeter_sim_empty),
                 "flowmeter_flow": float(self.flowmeter_sim_flow),
+                # [智能执行器 2026-12-02] 虚拟执行器满行程时间（毫秒）。
+                "smart_valve_travel_ms": int(self.sim_smart_valve_travel_ms),
+                # [加药 2026-12-03] 虚拟 K24 瞬时流速基准（L/min）。
+                "dosing_flow": float(self.dosing_sim_flow),
             },
             "stale": {
                 "vfd_ms": self.vfd_stale_ms,
@@ -2378,6 +2992,21 @@ def _int(value, default):
         return int(value)
     except (TypeError, ValueError):
         return default
+
+
+def _sv_item_poll_ms(item):
+    """智能执行器条目的**逐台轮询周期**（save 落盘用）。
+
+    缺键回缺省 500；坏类型（bool/字符串）或越界同样回缺省——正常路径的
+    items 都经 load 归一（恒带合法 poll_ms），这里只是给运行期直接注入的
+    裸 dict 兜底，别让一次 save 抛 TypeError。
+    """
+    poll = _int(item.get("poll_ms") if isinstance(item, dict) else None,
+                proto.SMART_VALVE_POLL_MS_DEF)
+    if not proto.SMART_VALVE_POLL_MS_MIN <= poll \
+            <= proto.SMART_VALVE_POLL_MS_MAX:
+        return proto.SMART_VALVE_POLL_MS_DEF
+    return poll
 
 
 def _opt_int(value):

@@ -969,6 +969,18 @@ select.input:disabled {
  * 实拍）。auto 列 = 内容宽 + 余量均分，与 Qt 同口径。 */
 .stat-grid.cols-2 { grid-template-columns: repeat(2, auto); }
 .stat-grid.cols-3 { grid-template-columns: repeat(3, auto); }
+/* [加药卡 2026-12-05] 一行一项：标签 + 数值 + 单位同行，满卡宽；
+ * 数值位数多/单位长也不会折行（用户「文字显示成三行/名字不完整」）。 */
+/* 三行在卡片余高内均分（拖拽换排/窗口变高时自动跟随，底部不留空）。 */
+.dose-card { display: flex; flex-direction: column; }
+.dose-rows { flex: 1 1 auto; display: flex; flex-direction: column;
+             justify-content: space-between; gap: 2px 0; }
+.dose-row { display: flex; align-items: baseline; gap: 8px;
+            white-space: nowrap; }
+.dose-row .dose-label { color: var(--text-secondary);
+                        font-size: 0.85rem; min-width: 4.2rem; }
+.dose-row .dose-value { font-weight: 700; color: var(--text); }
+.dose-row .dose-unit { color: var(--text-secondary); font-size: 0.75rem; }
 .stat-grid.left { grid-template-columns: repeat(3, minmax(0, 1fr)); justify-items: start; }
 /* 搅拌泵页四行读数：每行块最小高 66px（行距≈74px），对齐参考均匀行距
  * （2026-11-13 对照实测参考 caption 间距 72~78px；共享 .stat-grid 不动，
@@ -1479,7 +1491,11 @@ select.input:disabled {
   flex-direction: column;
   min-height: 100%;
 }
-.water-page .trend-card { flex: 1; }
+.water-page .trend-card { flex: 1;
+  /* [趋势高度不许被压 2026-12-05 用户「下面的实时趋势图表高度是不是又被
+   * 压缩了」] K24/顶部卡把高度分完时，绘图区不能被挤成一条；不够高就
+   * 整页滚动（30rem ≈ 420px @150% 基准）。 */
+  min-height: 30rem; }
 .water-flow-grid {
   display: flex;
   /* [顶对齐] 四个读数块的数值字号不同（26/22/22/18）⇒ flex-end 会把
@@ -1633,6 +1649,99 @@ select.input:disabled {
                                   同位留白 ≈30px） */
   color: var(--text-secondary);
   font-size: 18px;             /* 参考 pages_valve.py:307 字面 18px */
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* ==================== 页 7 智能执行器（485 阀位控制） ====================
+ * [只加必要的区块/滑块样式] 卡片复用 .card / .valve-top / .valve-dot /
+ * .valve-name / .valve-badge / .fb-label；区块显隐走全局 .hidden。
+ * [不写死像素高度] 行高/滑块高用 rem/em，滑块轨/钮尺寸对齐 .vfd-slider
+ * （细轨 + 实心圆钮；触摸目标由行内 flex 高度决定，随字号缩放）。 */
+.sv-section { display: flex; flex-direction: column; }
+.sv-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: var(--card-gap);
+}
+@media (max-width: 900px) {
+  .sv-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+@media (max-width: 560px) {
+  .sv-grid { grid-template-columns: 1fr; }
+}
+.sv-card { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
+.sv-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+.sv-pos { font-weight: bold; white-space: nowrap; }
+.sv-unit { color: var(--text-secondary); }
+.sv-bus {
+  margin-left: auto;
+  color: var(--text-secondary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.sv-slider {
+  flex: 1;
+  min-width: 0;                /* 卡内滑块：不设 320px 下限（窄卡折行不溢出） */
+  height: 2.2rem;              /* 触摸目标（与 .vfd-slider 同族、略矮） */
+  cursor: pointer;
+  -webkit-appearance: none;
+  appearance: none;
+  background: transparent;
+}
+.sv-slider::-webkit-slider-runnable-track {
+  height: 6px;
+  margin-top: calc((2.2rem - 6px) / 2);
+  border-radius: 3px;
+  /* [整条同色 2026-12-03] 与 .vfd-slider 同款：轨道不是全长渐变，而是
+   * **整条一个当前值色**；page07.js 按开度 0..100 量化 32 档算出
+   * --sv-current（蓝→绿→橙→红），拖动/回显跨档才写 DOM。 */
+  background: var(--sv-current, var(--accent-line));
+}
+.sv-slider::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  width: 24px;
+  height: 24px;
+  border-radius: 50%;
+  border: none;
+  background: var(--sv-current, var(--accent-line));
+  margin-top: calc((6px - 24px) / 2);
+}
+.sv-slider::-moz-range-track {
+  height: 6px;
+  border-radius: 3px;
+  background: var(--sv-current, var(--accent-line));
+}
+.sv-slider::-moz-range-thumb {
+  width: 24px;
+  height: 24px;
+  border-radius: 50%;
+  border: none;
+  background: var(--sv-current, var(--accent-line));
+}
+.sv-slider:disabled { cursor: default; }
+.sv-slider:disabled::-webkit-slider-runnable-track { background: var(--disabled-bg); }
+.sv-slider:disabled::-webkit-slider-thumb { background: var(--text-disabled); }
+.sv-slider:disabled::-moz-range-track { background: var(--disabled-bg); }
+.sv-slider:disabled::-moz-range-thumb { background: var(--text-disabled); }
+.sv-target {
+  min-width: 4.5rem;
+  text-align: right;
+  font-weight: bold;
+  color: var(--accent-line);
+  white-space: nowrap;
+}
+.sv-hint {
+  min-height: 1.3em;           /* 恒占位：提示行高不变（与 .valve-hint 同口径） */
+  color: var(--text-secondary);
+  font-size: 18px;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -1800,16 +1909,64 @@ body.viewport-fixed #app-shell {
   font-weight: bold;
   margin: 12px 0 6px;
 }
-/* 采集配置网格（设备/采集/周期 三列，表头独立行——参考 QGridLayout 教训） */
+/* 采集配置网格（设备/采集/周期/串口·IP/波特率·端口 五列，表头独立行
+ * ——参考 QGridLayout 教训）。后两列 2026-12-04 加：485 行走串口+波特率、
+ * TCP 行走 IP+端口（用户口径「485设备可以设置串口号和波特率，tcp设备
+ * 设置ip地址和端口」）。 */
 .cfg-grid {
   display: grid;
-  grid-template-columns: minmax(7rem, auto) auto auto;
+  /* [六列 2026-12-04] 设备/采集/周期/串口|IP/波特率|端口/站号。后三列
+   * `minmax(0, 上限)`：宽屏取上限，窄屏让位收缩（站号列在移动端整列隐藏，
+   * 见媒体查询）而不是把卡片顶出横向滚动条。 */
+  grid-template-columns: minmax(7rem, auto) auto auto minmax(8rem, 11rem) minmax(7rem, 10rem) minmax(3.5rem, 4.5rem);
   gap: 6px 22px;
   align-items: center;
   justify-content: start;
   margin-bottom: 10px;
 }
 .cfg-grid .cfg-head { color: var(--text-secondary); }
+/* 采集连接三列输入（串口号/IP、波特率/端口、站号；宽度跟随轨道可缩）
+ * [宽度 10.5rem 2026-12-04 截图实测] 固定宽度在 20px 字号下要 ≥10.5rem
+ * 才不裁 "192.168.0.13"（clientWidth 131 < 文本 136）⇒ 宽屏轨道上限
+ * 11rem，窄屏自动收窄（文字可能截尾，但不撑破布局）。
+ * 串口/波特率是不可编辑 <select>（用户口径「用下拉框更合适」）。 */
+.cfg-grid .conn-input { width: 100%; min-width: 0; }
+.cfg-grid .unit-input { width: 100%; min-width: 0; }
+/* 设备掉线保护网格（2026-12-05）：只占三列（设备/掉线停机/禁止自动启动），
+ * 收进浅色面板；不改 `.cfg-grid` 的六列模板本身（采集卡仍在用）。 */
+.dg-grid {
+  grid-template-columns: minmax(9rem, 1fr) minmax(5.5rem, auto) minmax(7rem, auto);
+  gap: 6px 18px;
+  padding: 8px 12px;
+  background: var(--panel-bg-2);
+  border: 1px solid var(--border-soft);
+  border-radius: 8px;
+  justify-content: stretch;
+  margin-bottom: 10px;
+}
+.dg-grid .cfg-head {
+  font-weight: 600;
+  text-align: center;
+  padding-bottom: 4px;
+  border-bottom: 1px solid var(--border-soft);
+}
+.dg-grid .cfg-head:first-child { text-align: left; }
+.dg-grid > input.check { justify-self: center; }
+.dg-grid > span:not(.cfg-head) { padding: 3px 0; }
+/* [IP 失焦校验] 非法格式描红（提交时也会拦，不只靠颜色）。 */
+.conn-invalid { border-color: var(--warn) !important; }
+/* 智能执行器逐台行（采集卡内，与主表同段：名称/启用/周期/串口/波特率） */
+.sv-collect-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 12px;
+  margin-top: 4px;
+  padding-left: 2px;
+}
+.sv-collect-row > span:first-child { min-width: 7rem; }
+.sv-collect-row .conn-input { width: 10.5rem; min-width: 6rem; }
+.sv-collect-row .unit-input { width: 4rem; min-width: 3rem; }
 /* 存储用量进度条 + 说明（[已停写] 换行显示） */
 .usage-bar {
   height: 12px;
@@ -2450,8 +2607,16 @@ select.input { max-width: 100%; min-width: 0; }
   .num-wide { width: 8rem; }
   .settings-page .mcc-btn,
   .mcc-btn { max-width: 100%; min-width: 0; }
-  .cfg-grid { grid-template-columns: minmax(4.5rem, auto) auto auto;
-              gap: 6px 10px; }
+  /* [站号列 2026-12-04] 移动端整列隐藏（5 列放不下第 6 个控件；站号在
+   * 桌面/板端宽屏改）。display:none 的格子不参与 grid 布局 ⇒ 每行回到
+   * 5 个格子，模板同步 5 列。 */
+  .cfg-grid { grid-template-columns: minmax(3.6rem, auto) auto auto minmax(4.2rem, 1fr) minmax(3.6rem, 1fr);
+              gap: 6px 8px; }
+  .cfg-grid > .unit-input,
+  .cfg-grid > .unit-head { display: none; }
+  .cfg-grid .conn-input,
+  .sv-collect-row .conn-input { width: 100%; min-width: 0; }
+  .sv-collect-row .unit-input { width: 3.5rem; }
   .spin-unit input.num-wide { width: 6ch; }
   .auto-block .form-row .lbl:first-child { min-width: 0; }
   .form-row .lbl { white-space: normal; }
@@ -3003,6 +3168,15 @@ select.input { max-width: 100%; min-width: 0; }
     outline: none;
     border-color: var(--accent-line);
   }
+  /* ---- [2026-12-03 一级直达] ----
+   * 单卡组且组名==卡名（如「运行保护」「数据存储」）渲染成直达按钮：
+   * 无 ▸/▾ 前缀、无折叠，点击直接跳卡；scrollspy 会给它加 .active ——
+   * 只变色不加边框（.settings-toc-group 没有 3px 左边框恒占位，加边框
+   * 会横移文字），几何零变化。 */
+  .settings-toc-group.active {
+    color: var(--accent-line);
+    background-color: var(--hover-bg);
+  }
   /* 二级卡片按钮：相对一级缩进一级（折叠层级可辨）。 */
   .settings-toc-btn.child { padding-left: 18px; }
   /* ---- [2026-12-01 三级小节] ----
@@ -3105,3 +3279,13 @@ select.input { max-width: 100%; min-width: 0; }
 /* 设备状态浮层表：点行弹详情，给出手型指针与悬停高亮。 */
 .detail-table tbody tr { cursor: pointer; }
 .detail-table tbody tr:hover td { background: var(--hover-bg); }
+
+/* [设备掉线保护 2026-12-05] 窄屏仍保持三列（设备/停机/禁启），别落回
+ * `.cfg-grid` 的六列模板；勾选框触达尺寸仍由 `.cfg-grid > input.check` 管。 */
+@media (max-width: 860px) {
+  .dg-grid {
+    grid-template-columns: minmax(6.5rem, 1fr) auto auto;
+    gap: 6px 10px;
+    padding: 6px 8px;
+  }
+}

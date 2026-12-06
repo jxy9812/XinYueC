@@ -1,5 +1,5 @@
 /* -*- coding: utf-8 -*-
- * 页 18 流量：电磁流量计 + 进水泵控制 + 流量实时趋势。
+ * 页 18 流量：电磁流量计 + 加药流量计（K24）+ 进水泵控制 + 流量实时趋势。
  *
  * [2026-11-22 页 6 拆分] 原页 6「水质监测」一页看完流量计 + 浊度×2 +
  * 进水泵；按用户口径拆成：
@@ -21,6 +21,17 @@
  *
  * [按侧择优] 后端 model 已按「优先 B 侧 + 兜底 A 侧」择优导出——前端
  * 只读择优结果（flowmeter.fresh=false ⇒ "未收到流量计数据…"）。
+ *
+ * [加药流量计 · K24 卡 2026-12-03] 电磁流量计卡之后新增（同一页不新页）：
+ *   · 主读数行：瞬时流量（单位随 K24 单位码）/ 平均流速 / 计量值 / 班累 /
+ *     总累；
+ *   · 参数行：单价 / 单位 / 系数 / 校正脉冲 / 时间戳（本地格式化）/
+ *     时间单位；
+ *   · 设备信息行：产品/硬件/软件信息（小字，K24-xxxx-xxxx / 8 位十六进制）；
+ *   · 离线/停用/无数据显示 "--"（不拿 0 冒充）；停用显示「已停用」；
+ *   · 数据源 = TOPIC_DOSING_FLOW_STATUS（SSE dosingflow 事件）+ 入页
+ *     POST /api/dosing-flow/snapshot（0x011F 现读）。**只读**：不提供
+ *     清零/改单价等写控制。
  */
 (function () {
   "use strict";
@@ -52,8 +63,9 @@
     topics: function () {
       var t = (HSF.registry && HSF.registry.pageTopics &&
                HSF.registry.pageTopics["18"]) || [];
-      /* 缺省 = TOPIC_FLOWMETER_STATUS(0x00010004) + TOPIC_PUMP_STATUS(0x0001000A) */
-      return t.length ? t : [0x00010004, 0x0001000A];
+      /* 缺省 = TOPIC_FLOWMETER_STATUS(0x00010004) + TOPIC_PUMP_STATUS(0x0001000A)
+       * + TOPIC_DOSING_FLOW_STATUS(0x0001000E)（加药流量计卡，2026-12-03） */
+      return t.length ? t : [0x00010004, 0x0001000A, 0x0001000E];
     },
     mount: function (host, ctx) { mountPage(host, ctx); },
     unmount: function () {
@@ -90,6 +102,44 @@
     var flowCard = HSF.el("div.card", null, [
       HSF.el("div.card-title", { text: "电磁流量计 · LD 系列" }),
       flowRow, flowRow2, flowNote]);
+
+    /* ---- 加药流量计 · K24 卡（2026-12-03；只读） ---- */
+    var df = {
+      instant: HSF.statBlock("瞬时流量", "L", 24),
+      avg: HSF.statBlock("平均流速", "L/min", 22),
+      dose: HSF.statBlock("计量值", "L", 22),
+      shift: HSF.statBlock("班累", "L", 22),
+      total: HSF.statBlock("总累", "L", 22),
+    };
+    var dfState = HSF.el("span.valve-badge", { text: "--" });
+    var dfHead = HSF.el("div.valve-top", null, [
+      HSF.el("span.valve-dot"),
+      HSF.el("span.valve-name", { text: "加药流量计 · K24" }),
+      dfState,
+    ]);
+    var dfRow1 = HSF.el("div.water-flow-grid", null, [
+      df.instant.root, df.avg.root, df.dose.root,
+      df.shift.root, df.total.root]);
+    /* 参数行：单价 / 单位 / 系数 / 校正脉冲 / 时间戳 / 时间单位（六对
+     * cfg-pair，窄屏自然折行）。 */
+    function dfPair(label, valueNode, id) {
+      if (id) valueNode.setAttribute("data-df-" + id, "1");
+      return HSF.el("span.cfg-pair", null, [
+        HSF.el("span.lbl", { text: label }), valueNode]);
+    }
+    var dfParamRow = HSF.el("div.form-row", null, [
+      dfPair("单价", HSF.el("span", { text: "--" }), "price"),
+      dfPair("单位", HSF.el("span", { text: "--" }), "unit"),
+      dfPair("系数", HSF.el("span", { text: "--" }), "coef"),
+      dfPair("校正脉冲", HSF.el("span", { text: "--" }), "pulse"),
+      dfPair("时间戳", HSF.el("span", { text: "--" }), "ts"),
+      dfPair("时间单位", HSF.el("span", { text: "--" }), "tunit"),
+    ]);
+    /* 设备信息行（小字）：产品 / 硬件 / 软件 + 站号总线注。 */
+    var dfInfo = HSF.el("div.caption", { text: "" });
+    var dfNote = HSF.el("div.card-note.hidden");
+    var dfCard = HSF.el("div.card", null, [
+      dfHead, dfRow1, dfParamRow, dfInfo, dfNote]);
 
     /* ---- 进水泵卡 ---- */
     var pumpTitle = HSF.el("div.card-title", { text: "进水泵" });
@@ -129,9 +179,9 @@
       HSF.el("div.water-head", null, [
         HSF.el("span.page-head-title", { text: "流量" }),
         HSF.el("span.page-head-sub.caption",
-               { text: "电磁流量计 · 进水泵" }),
+               { text: "电磁流量计 · 加药流量计 · 进水泵" }),
       ]),
-      bottom, trend.card,
+      bottom, dfCard, trend.card,
     ]));
 
     function connected() {
@@ -246,9 +296,70 @@
       btnOff.disabled = !can || !on;
     }
 
+    /* ---- 加药流量计渲染（K24；离线/停用/无数据 → "--"，不拿 0 冒充） ---- */
+    var dfStateColors = {
+      ok: C_OK, off: C_OFFLINE, stop: C_STOP, fault: C_FAULT,
+    };
+    function dfSetParam(id, text) {
+      var node = dfParamRow.querySelector('[data-df-' + id + '="1"]');
+      if (node && node.textContent !== text) node.textContent = text;
+    }
+    function renderDosing() {
+      var st = store.get("dosingflow") || {};
+      /* 徽标：停用（服务端权威态）> 离线/无数据 > 在线正常。 */
+      var badgeText, badgeColor;
+      if (st.disabled) {
+        badgeText = "已停用"; badgeColor = dfStateColors.stop;
+      } else if (!st.fresh || !st.online) {
+        badgeText = st.fresh ? "离线" : "无数据";
+        badgeColor = dfStateColors.off;
+      } else {
+        badgeText = "在线"; badgeColor = dfStateColors.ok;
+      }
+      if (dfState.textContent !== badgeText) dfState.textContent = badgeText;
+      dfState.style.backgroundColor = badgeColor;
+      var usable = !!(st.fresh && st.online);
+      /* 主读数行：单位随 K24 单位码（服务端给的 unitText）。 */
+      var unit = st.unitText || "?";
+      df.instant.set(usable && typeof st.instant === "number"
+        ? st.instant.toFixed(3) : "--", C_TEXT, usable ? unit : "");
+      df.avg.set(usable && typeof st.avg === "number"
+        ? st.avg.toFixed(2) : "--", C_TEXT, "L/min");
+      df.dose.set(usable && typeof st.dose === "number"
+        ? st.dose.toFixed(3) : "--", C_TEXT, unit);
+      df.shift.set(usable && typeof st.shift === "number"
+        ? st.shift.toFixed(3) : "--", C_TEXT, unit);
+      df.total.set(usable && typeof st.total === "number"
+        ? st.total.toFixed(3) : "--", C_TEXT, unit);
+      /* 参数行：单价/单位/系数/脉冲/时间戳/时间单位。 */
+      dfSetParam("price", usable && typeof st.price === "number"
+        ? st.price.toFixed(2) : "--");
+      dfSetParam("unit", usable ? (st.unitText || "--") : "--");
+      dfSetParam("coef", usable && typeof st.coefficient === "number"
+        ? st.coefficient.toFixed(3) : "--");
+      dfSetParam("pulse", usable && typeof st.pulse === "number"
+        ? String(st.pulse) : "--");
+      dfSetParam("ts", usable ? (st.timestampText || "--") : "--");
+      dfSetParam("tunit", usable ? (st.timeUnitText || "--") : "--");
+      /* 设备信息行（小字）：产品/硬件/软件 + 站号/总线。 */
+      var info = "";
+      if (usable) {
+        info = "产品 " + (st.product || "--") + " · 硬件 " +
+          (st.hardware || "--") + " · 软件 " + (st.software || "--");
+        if (st.bus) info += " · 485-" + String(st.bus).toUpperCase();
+        if (typeof st.unitId === "number" && st.unitId > 0) {
+          info += " #" + st.unitId;
+        }
+      }
+      setText(dfInfo, info);
+      /* 状态说明：服务端 text（停用/故障原因）优先。 */
+      setNote(dfNote, usable ? (st.text || "") : (st.text || ""));
+    }
+
     function renderAll() {
       renderFlow();
       renderPump();
+      renderDosing();
       trendFeed();
       setText(trendHint, trend.chart.isFollowing()
         ? "" : "视口已接管：追点继续、窗口暂停右移");
@@ -273,7 +384,7 @@
       }
     }
 
-    ["flowmeter", "pump", "link", "mode"].forEach(function (kind) {
+    ["flowmeter", "pump", "dosingflow", "link", "mode"].forEach(function (kind) {
       unsubs.push(store.on(kind, renderAll));
     });
     unsubs.push((function () {
@@ -286,6 +397,7 @@
     if (connected()) {
       HSF.api.flowmeterSnapshot().then(function () { renderAll(); });
       HSF.api.pumpSnapshot().then(function () { renderAll(); });
+      HSF.api.dosingFlowSnapshot().then(function () { renderAll(); });
     }
     timers.push(setInterval(renderAll, 500));   /* 兜底重绘（同值早退） */
 

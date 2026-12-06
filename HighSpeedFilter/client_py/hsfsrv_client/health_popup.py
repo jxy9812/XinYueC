@@ -37,6 +37,25 @@ _STATUS_COLORS = {
 }
 
 
+def _dev_status_text(dev):
+    """单设备状态文案：停用 ⇒「禁用」（压过 health 档），否则按档位。
+
+    [为什么不用 HEALTH_TEXT 直接查] 停用条目的 health 仍是 3（离线档，
+    服务端对外兼容口径）⇒ 直接查会显示"离线"；用户口径「关闭采集后，
+    不再检测是否离线，显示禁用」。与 model.DeviceHealth.health_text
+    同款判据（弹卡直接拿 dev 对象 ⇒ 不重造一份拷贝）。"""
+    if bool(getattr(dev, "disabled", False)):
+        return "禁用"
+    return HEALTH_TEXT.get(int(getattr(dev, "health", 0)), "未知")
+
+
+def _dev_status_color(dev):
+    """单设备状态色：停用 ⇒ 中性灰（theme text_dim 令牌，与"离线红"区分）。"""
+    if bool(getattr(dev, "disabled", False)):
+        return theme.text_dim_color()
+    return _STATUS_COLORS.get(int(getattr(dev, "health", 0)), "#B26A00")
+
+
 class HealthPopupCard(QWidget):
     """设备健康详情弹卡（非模态，点外部关闭）。"""
 
@@ -156,9 +175,13 @@ class HealthPopupCard(QWidget):
 
     @staticmethod
     def _summary_text(bad):
-        fault = sum(1 for d in bad if int(getattr(d, "health", 0)) == 4)
-        offline = sum(1 for d in bad if int(getattr(d, "health", 0)) == 3)
-        stale = sum(1 for d in bad if int(getattr(d, "health", 0)) in (1, 2))
+        fault = sum(1 for d in bad if int(getattr(d, "health", 0)) == 4
+                    and not bool(getattr(d, "disabled", False)))
+        offline = sum(1 for d in bad if int(getattr(d, "health", 0)) == 3
+                      and not bool(getattr(d, "disabled", False)))
+        stale = sum(1 for d in bad if int(getattr(d, "health", 0)) in (1, 2)
+                    and not bool(getattr(d, "disabled", False)))
+        disabled = sum(1 for d in bad if bool(getattr(d, "disabled", False)))
         parts = []
         if fault:
             parts.append("故障%d" % fault)
@@ -166,12 +189,15 @@ class HealthPopupCard(QWidget):
             parts.append("离线%d" % offline)
         if stale:
             parts.append("告警/过期%d" % stale)
+        if disabled:
+            parts.append("禁用%d" % disabled)
         return " · ".join(parts)
 
     def _make_row(self, dev):
         """一条设备：状态 + 名称 + 类型 / 原因 / 地址。"""
         health = int(getattr(dev, "health", 0))
-        color = _STATUS_COLORS.get(health, "#B26A00")
+        # [停用 2026-12-03] 停用条目文案「禁用」+ 中性灰（不按离线红上色）。
+        color = _dev_status_color(dev)
         row = QFrame()
         row.setObjectName("HsfHealthRow")
         row.setStyleSheet(
@@ -183,7 +209,7 @@ class HealthPopupCard(QWidget):
 
         line1 = QHBoxLayout()
         line1.setSpacing(8)
-        status = QLabel(HEALTH_TEXT.get(health, "未知"))
+        status = QLabel(_dev_status_text(dev))
         status.setStyleSheet(
             "QLabel { color: %s; font-size: 17px; font-weight: bold;"
             " background: transparent; }" % color)

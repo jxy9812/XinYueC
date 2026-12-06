@@ -73,6 +73,14 @@ K_SHOW_HEALTH = "showHealth"
 #: [2026-11-22 用户定案「顶部状态栏加相机位图 + 本地设置同步」] 标题栏
 #: 相机徽章显隐（点徽章弹/收悬浮相机画面卡）。默认显示。
 K_SHOW_CAMERA = "showCamera"
+#: [2026-12-04 用户定案「这个位置添加一个关机的位图…本地设置中设置是否
+#: 显示」] 标题栏电源徽章显隐。默认显示。
+K_SHOW_POWER = "showPower"
+#: [2026-12-04 用户定案「长按拖拽更改排序位置…位置信息要本地持久化」]
+#: 标题栏徽章左右两组顺序。右组按**从右到左**存（用户口径），左组按
+#: 从左到右存；两组合起来必须恰好是 power/camera/qr 各一次，否则回缺省。
+K_TITLE_BADGES_LEFT = "titleBadgesLeft"
+K_TITLE_BADGES_RIGHT = "titleBadgesRight"
 #: [2026-11-22 用户定案「点击左上角图标用导航树还是菜单页」] 标题栏 ☰ 的
 #: 导航方式（本地设置页「悬浮窗 → 导航方式」）：
 #:   · `tree`（缺省）= 保持既有行为：宽屏收起/展开左侧导航树；
@@ -203,6 +211,11 @@ _DEFAULTS = {
     K_SHOW_MODE: True,
     K_SHOW_HEALTH: True,
     K_SHOW_CAMERA: True,
+    K_SHOW_POWER: True,
+    # 左组 LTR / 右组 RTL（右端为第 0 位）。缺省：时钟在左，其余在右；
+    # 右组视觉从左到右 = power,camera,qr,mode,health,th。
+    K_TITLE_BADGES_LEFT: "clock",
+    K_TITLE_BADGES_RIGHT: "th,health,mode,qr,camera,power",
     K_MENU_BUTTON_STYLE: MENU_STYLE_TREE,
     K_HIST_PAGE_SIZE: 0,        # 0 = 各页自己的缺省
     K_LOG_PAGE_SIZE: 0,
@@ -294,6 +307,11 @@ def get_int(key, default=0):
 
 def get_bool(key, default=False):
     return bool(_store().value(key, default, bool))
+
+
+def default_value(key, fallback=None):
+    """本模块登记的缺省值（单一事实源；界面回显/兜底判定用）。"""
+    return _DEFAULTS.get(key, fallback)
 
 
 def get_str(key, default=""):

@@ -157,6 +157,11 @@ list(REMOVE_ITEM TEST_FILE
 # 2DI+2DO；不并入 XGuiDemo），不得卷入主程序（与 main.c 重复定义 main）。
 list(REMOVE_ITEM TEST_FILE
     "${CMAKE_CURRENT_LIST_DIR}/ValveTest/valve_cycle_gui.c")
+# valve_modulate_probe 同理：自带 main 的**独立**「模拟调节阀」开度定位
+# 探针（本机 --sim 模拟 / 真机 RTU 两用；2026-12-02 用 0/1 切电源停在中间
+# 开度），不得卷入主程序（与 main.c 重复定义 main）——TEST_FILE 剔除。
+list(REMOVE_ITEM TEST_FILE
+    "${CMAKE_CURRENT_LIST_DIR}/ValveTest/valve_modulate_probe.c")
 # hsf_vfd_probe 同理：自带 main 的 HSF 变频器页交互回归探针独立可执行
 # （HsfVfdProbe 目标，2026-11-04 变频器页全量回归：单 TU 收录页/模拟源/
 # provider 实现以直达内部），不得卷入主程序（与 main.c 重复定义 main）
@@ -483,6 +488,22 @@ if(UNIX)
     target_link_libraries(ValveCycleGui ${EXPORT_NAME}S ${XINYUE_UNIX_THREAD_LIBS} ${XINYUE_UNIX_EXTRA_LIBS} mbedtls lwip zlib fatfs pcre2 freetype ${EXPORT_NAME}S)
 else()
     target_link_libraries(ValveCycleGui ${EXPORT_NAME}S mbedtls lwip zlib fatfs pcre2 freetype ${EXPORT_NAME}S)
+endif()
+
+# ==================== 模拟调节阀开度定位探针（独立可执行） ====================
+# [2026-12-02] 两路输出电动球阀做「调节阀」：1/1 开、0/0 关、0/1 断电停住；
+# 没有绝对位置反馈（只有开/关限位），中间开度靠驱动时间开环估算
+# duration = dead + Δ% * (full - dead) / 100，到位/超时都切 0/1。
+# --sim 本机模拟（无串口）验证算法/安全逻辑；--port COM17 为真机模式。
+# 用法：ValveModulateProbe --sim --full-ms 2000 --seq 0,25,50,75,100,0
+#       ValveModulateProbe --port COM17 --unit 10 --interactive
+add_executable(ValveModulateProbe
+    "${CMAKE_CURRENT_LIST_DIR}/ValveTest/valve_modulate_probe.c"
+)
+if(UNIX)
+    target_link_libraries(ValveModulateProbe ${EXPORT_NAME}S ${XINYUE_UNIX_THREAD_LIBS} ${XINYUE_UNIX_EXTRA_LIBS} mbedtls lwip zlib fatfs pcre2 ${EXPORT_NAME}S)
+else()
+    target_link_libraries(ValveModulateProbe ${EXPORT_NAME}S mbedtls lwip zlib fatfs pcre2 ${EXPORT_NAME}S)
 endif()
 
 # ==================== HSF 变频器页交互回归探针（独立可执行） ====================

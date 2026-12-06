@@ -3,7 +3,7 @@
  *
  * [对齐参考 pages_other.HistoryPage 逐项移植（web 数据源同一服务端库）]
  *   · 三行工具条（共用 data_toolbar）：筛选行（起止时间/列多选/关键字/
- *     筛选/清除筛选）+ 分页行（每页 10/20/50 + 上下页 + 统计 + 刷新）+
+ *     筛选/清除筛选）+ 分页行（每页 10/20/40 + 上下页 + 统计 + 刷新）+
  *     视图行（折线列多选 + 表格/图表双视图 + 滚动锁定 + 导出数据）；
  *   · **显示列 21**（水温在第 10 位、产水量/清洗量在正累计之后、压力1/
  *     压力2 在压差之后）；服务端发**原值数组 + cols 名**，
@@ -44,18 +44,21 @@
                   * HISTORY_HEADERS 同序）；线上列序里它们在末尾，按列名取值
                   * 故本数组位置与协议下标无关。 */
                  "进水压力(MPa)", "出水压力(MPa)",
-                 "电箱温度(℃)", "电箱湿度(%RH)", "DI(32位)", "DO(32位)"];
+                 "电箱温度(℃)", "电箱湿度(%RH)", "DI(32位)", "DO(32位)",
+                 /* [加药流量计 2026-12-05] 显示列追加在末尾（21→23）。 */
+                 "加药瞬时流量", "加药累计量"];
   /* 折线列 = 全部数值列（时间/模式/搅拌状态是文本，画不了折线）。 */
   var CHART_COL_IDX = [];
   for (var ci = 3; ci < COLUMNS.length; ci++) CHART_COL_IDX.push(ci);
 
-  var PAGE_SIZES = [10, 20, 50];
+  /* [2026-12-05] 28 列后 50 行 BSON 超 16KB 单帧上限 ⇒ 历史最大档 40。 */
+  var PAGE_SIZES = [10, 20, 40];
   var PAGE_DEFAULT = 20;
   var VALID_TS_MIN = 1577836800000;          /* 2020-01-01，坏数据闸 */
   var LIVE_MS = 3000;                        /* 第 1 页追新 / 探总数周期 */
   /* [2026-11-24 用户「按筛选结果、导出的全部数据平均采样」] 不再限 12000
    * 行：keyset 取全量，取的过程中按步长等距抽样（内存只随采样点数走）。 */
-  var CHART_CHUNK = 50;                      /* 协议上限（HISTORY_PAGE_MAX） */
+  var CHART_CHUNK = 40;                      /* 单帧装得下（HISTORY_PAGE_FIT） */
   /* [2026-11-24 用户「抽样 2000 还是太多了，可以设置抽样数吗」] */
   var CHART_POINT_CHOICES = [100, 200, 500, 1000, 2000];
   var CHART_POINTS_DEF = 100;
@@ -71,7 +74,9 @@
   var COL_WEIGHTS = [3, 2, 2, 2, 2, 2, 2, 2, 2, 3, 2, 2,
                      /* [产水量/清洗量 下标 12/13] 数值列，与压差同档 2。 */
                      2, 2,
-                     2, 2, 2, 2, 2, 2, 3, 3, 3];
+                     2, 2, 2, 2, 2, 2, 3, 3, 3,
+                     /* [加药 2026-12-05] 长数值+单位，与累计列同档 3。 */
+                     3, 3];
   /* 表头右侧要留排序指示器 + 左右单元格内边距（参考 page_base.py:381）。 */
   var COL_PAD = 30;
   /* 内容格的内边距余量：`.table td` 左右 8px + 边框余量（内容**没有**
@@ -229,6 +234,13 @@
         : "0x" + ((Number(rec.di) & 0xFFFFFFFF) >>> 0).toString(16).toUpperCase().padStart(8, "0"),
       (rec.do === null || rec.do === undefined) ? "--"
         : "0x" + ((Number(rec.do) & 0xFFFFFFFF) >>> 0).toString(16).toUpperCase().padStart(8, "0"),
+      /* [加药流量计 2026-12-05] 瞬时/累计；单位随列存，NULL ⇒ "--"。 */
+      (rec.dosing_flow === null || rec.dosing_flow === undefined) ? "--"
+        : Number(rec.dosing_flow).toFixed(tblDec >= 0 ? tblDec : 2) +
+          " " + (rec.dosing_flow_unit || ""),
+      (rec.dosing_total === null || rec.dosing_total === undefined) ? "--"
+        : Number(rec.dosing_total).toFixed(cumDec) +
+          " " + (rec.dosing_total_unit || ""),
     ];
     /* [整行不再标红 2026-11-24 用户「都不标了」] 历史表不再按故障/
      * 浊度/压差说明给整行上淡红底（与桌面 HistoryPage 同口径）。 */
@@ -285,6 +297,7 @@
     var pageSize = PAGE_DEFAULT;
     var savedSize = parseInt(HSF.prefs.get("histPageSize", ""), 10);
     if (PAGE_SIZES.indexOf(savedSize) >= 0) pageSize = savedSize;
+    else if (savedSize > 40) pageSize = 40;   /* 旧偏好 50 ⇒ 新上限 40 */
     var total = 0, dbRows = 0, latestTs = 0;
     var windowEnd = null;            /* 分页窗口锚点（epoch ms） */
     /* [2026-11-27 工作流] 表格/探活用一个在途闸，图表用另一个——
@@ -545,6 +558,9 @@
            "turb1", "turb2", "flow", "flow_unit", "flow_total", "total_unit",
            "press_mpa", "press_note", "temp", "hum", "di", "do", "water_temp",
            "motor_temp", "press1_mpa", "press2_mpa",
+           "produce_total", "clean_total",
+           "dosing_flow", "dosing_flow_unit",
+           "dosing_total", "dosing_total_unit",
            /* [产水量/清洗量 2026-12-01] 线上列序**追加在末尾**（与
             * proto.HISTORY_COLUMNS 的追加惯例同款）；老服务端不发这两键 ⇒
             * 按列名取不到 ⇒ 显示 "--"。 */
@@ -907,6 +923,9 @@
            "turb1", "turb2", "flow", "flow_unit", "flow_total", "total_unit",
            "press_mpa", "press_note", "temp", "hum", "di", "do", "water_temp",
            "motor_temp", "press1_mpa", "press2_mpa",
+           "produce_total", "clean_total",
+           "dosing_flow", "dosing_flow_unit",
+           "dosing_total", "dosing_total_unit",
            /* [产水量/清洗量 2026-12-01] 同表格路径：线上列序追加在末尾。 */
            "produce_total", "clean_total"];
       var raws = doc.rows || [];

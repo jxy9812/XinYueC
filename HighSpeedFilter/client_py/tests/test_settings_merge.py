@@ -406,7 +406,7 @@ def _run_all(check, section, skip, app, reg, S, LocalSettingsPage,
 
     # ---- C6/C7 每页条数 → 落盘 + 两页分页真按此值 ----
     from hsfsrv_client.pages_other import HistoryPage, LogPage
-    hidx = page.hist_page_combo.findData(50)
+    hidx = page.hist_page_combo.findData(40)
     page.hist_page_combo.setCurrentIndex(hidx)
     lidx = page.log_page_combo.findData(10)
     page.log_page_combo.setCurrentIndex(lidx)
@@ -414,7 +414,7 @@ def _run_all(check, section, skip, app, reg, S, LocalSettingsPage,
     hp = HistoryPage(make_ctx())
     lp = LogPage(make_ctx())
     check("C6 历史每页条数落盘且驱动历史页分页",
-          S.get_int(S.K_HIST_PAGE_SIZE) == 50 and hp._page_size == 50,
+          S.get_int(S.K_HIST_PAGE_SIZE) == 40 and hp._page_size == 40,
           "落盘=%d 页大小=%d" % (S.get_int(S.K_HIST_PAGE_SIZE), hp._page_size))
     check("C7 日志每页条数落盘且驱动日志页分页",
           S.get_int(S.K_LOG_PAGE_SIZE) == 10 and lp._page_size == 10,

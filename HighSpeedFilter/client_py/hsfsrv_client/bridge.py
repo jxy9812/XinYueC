@@ -73,6 +73,13 @@ class LinkBridge(QObject):
         proto.TOPIC_DIGITAL_STATUS: "digital",
         proto.TOPIC_DEVICE_HEALTH: "health",
         proto.TOPIC_VALVE_STATUS: "valve",
+        # 智能执行器（485 阀位式，2026-12-02）。漏登记的后果见上方注释：
+        # 该主题的推送会被静默丢弃、页面恒 "--"。
+        proto.TOPIC_SMART_VALVE_STATUS: "smartvalve",
+        # 加药系统（2026-12-03）：K24 流量计 + RS485 比例调节阀。漏登记
+        # 的后果同上（推送静默丢弃、页面恒 "--"，流量计当年就漏过一次）。
+        proto.TOPIC_DOSING_FLOW_STATUS: "dosingflow",
+        proto.TOPIC_DOSING_VALVE_STATUS: "dosingvalve",
         proto.TOPIC_AUTO_ALARM: "autoalarm",
         # 相机画面（2026-11-19）：**RAW 二进制**载荷（分片），不是 BSON
         # ⇒ 走单独分支，不进 BSON 解码路径。
@@ -464,6 +471,18 @@ class LinkBridge(QObject):
             # 历史两套并行，正是两端条数对不上的根源）。
         elif kind == "valve":
             self.model.valve.apply(doc)
+        elif kind == "smartvalve":
+            # 智能执行器（2026-12-02）：推送 / 快照应答 / 控制应答同一键
+            # 空间，全进 model.smart_valve（页面把控制应答也写回这里）。
+            self.model.smart_valve.apply(doc)
+        elif kind == "dosingflow":
+            # K24 加药流量计（2026-12-03）：推送与快照应答同键空间，
+            # 全进 model.dosing_flow（页面只读 model）。
+            self.model.dosing_flow.apply(doc)
+        elif kind == "dosingvalve":
+            # 加药调节阀（2026-12-03）：推送 / 快照应答 / 控制应答同一键
+            # 空间，全进 model.dosing_valve（页面把控制应答也写回这里）。
+            self.model.dosing_valve.apply(doc)
         elif kind == "autoalarm":
             # [2026-11-17] 自动运行告警**不再**在客户端本地落表、也不再
             # 发信号：服务端已把这条告警写进 alarms 表 ⇒ 报警页按 0x011A
@@ -1043,6 +1062,64 @@ class LinkBridge(QObject):
 
         self.request(proto.CMD_VFD_PARAMS, doc, on_done=_done,
                      on_error=on_error, timeout=timeout)
+
+    def dosing_flow_control(self, doc, on_done=None, on_error=None,
+                            timeout=5.0):
+        """加药流量计参数设置（CMD_DOSING_FLOW_CONTROL=0x0122，2026-12-04）。
+
+        :param doc: {"op": proto.DOSING_FLOW_OP_*, 参数键值}——op 1~5 带对应
+            参数键（price/unit/coefficient/pulse/timeUnit），op=6 校时、
+            op=7 清总累不带参数。
+        :param on_done: 已解码应答（{"ok","err"?} + 全量快照键面——写后服务
+            端现读一帧再回，页面拿到即可立即刷新）。
+        :param on_error: 网络层失败；服务端业务拒绝走 ok=false + err。
+
+        [为什么超时 5s] 服务端处理 = FC06/FC16 写 + 现读一帧（485 一问一答
+        且路 B 有 200ms 站间隙，与加药阀控制同口径）。
+        """
+        if on_error is None:
+            on_error = lambda e: self._emit_net(   # noqa: E731
+                self.statusMessage, "加药流量计参数请求失败：%s" % e)
+
+        def _done(code, dtype, data):
+            try:
+                got = bson.decode(data) if dtype == proto.DATATYPE_BSON else {}
+            except ValueError:
+                got = {}
+            if on_done:
+                on_done(got)
+
+        self.request(proto.CMD_DOSING_FLOW_CONTROL, dict(doc or {}),
+                     on_done=_done, on_error=on_error, timeout=timeout)
+
+    def valve_autotune(self, device, action="start", on_done=None,
+                       on_error=None, timeout=8.0):
+        """调节阀 PID 一键整定（CMD_VALVE_AUTOTUNE=0x0123，2026-12-05）。
+
+        :param device: "inletValve" / "dosingValve"。
+        :param action: "start" 启动后台整定（立即回 running=true）；
+            "status" 查询进度/结果（done=true 时带 kp/ki/kd/gain/u0/u1）。
+        :param on_done: 已解码应答；成功时界面回填 kp/ki/kd（再按应用落盘）。
+        :param on_error: 网络层失败/超时。
+
+        [为什么两步] 阶跃整定要 10~15s，超过 XLINK 6s 静默阈值；同步等会
+        把会话挂死。界面 1s 轮询 status（轮询本身兼保活）。
+        """
+        if on_error is None:
+            on_error = lambda e: self._emit_net(   # noqa: E731
+                self.statusMessage, "自动整定失败：%s" % e)
+
+        def _done(code, dtype, data):
+            try:
+                got = bson.decode(data) if dtype == proto.DATATYPE_BSON else {}
+            except ValueError:
+                got = {}
+            if on_done:
+                on_done(got)
+
+        self.request(proto.CMD_VALVE_AUTOTUNE,
+                     {"device": str(device), "action": str(action)},
+                     on_done=_done, on_error=on_error, timeout=timeout)
 
     def send_digital_control(self, dev, on_done=None, on_error=None,
                              channel=None, on=False, mask=None):

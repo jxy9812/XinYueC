@@ -503,8 +503,20 @@ class AutoContext(object):
         return health in (proto.HEALTH_OK, proto.HEALTH_FAULT)
 
     def button_station(self):
-        """按钮组对象（未装配返回 None）。"""
-        return getattr(self._app, "button_station", None)
+        """按钮组对象（未装配**或已禁用**返回 None）。
+
+        [禁用=不参与 2026-12-03] enable_buttons=false 时装配期仍建对象
+        （健康表出「已停用」条目），但按键受理/急停回路/灯写必须按
+        「未装配」口径 —— 否则没装操作柱的现场会突然被急停闸拦住
+        （estop_configured() 从 False 翻 True，2026-11-06 实锅口径回退）。
+        """
+        st = getattr(self._app, "button_station", None)
+        if st is None:
+            return None
+        cfg = getattr(self._app, "cfg", None)
+        if cfg is not None and not bool(getattr(cfg, "enable_buttons", True)):
+            return None
+        return st
 
     def estop_ok(self):
         """急停回路是否正常（True=正常，可运行）。
@@ -596,6 +608,111 @@ class AutoContext(object):
     def pump_bank(self):
         """进水泵组（未装配返回 None）。"""
         return getattr(self._app, "pump_bank", None)
+
+    # ---- 调节阀（进水调节阀 / 加药调节阀；2026-12-05）----
+    def regulator(self, rid):
+        """取一台调节阀设备对象（未装配/已停用返回 None）。
+
+        [映射] inletValve = 智能执行器**第 1 台**（现场已改名「进水调节阀」；
+        多台执行器时只有第 1 台参与自动流量闭环）；dosingValve = 加药调节阀。
+        """
+        app = self._app
+        if rid == "inletValve":
+            devs = getattr(app, "smart_valves", None) or []
+            dev = devs[0] if devs else None
+            if dev is None or not bool(getattr(dev, "enabled", True)):
+                return None
+            return dev
+        if rid == "dosingValve":
+            dev = getattr(app, "dosing_valve", None)
+            if dev is None or not bool(getattr(dev, "enabled", True)):
+                return None
+            return dev
+        return None
+
+    async def set_regulator(self, rid, pct):
+        """下发一台调节阀的开度（%）。返回 (ok, err)。"""
+        dev = self.regulator(rid)
+        if dev is None:
+            return False, "调节阀未装配或已停用"
+        try:
+            await dev.set_position(max(0.0, min(100.0, float(pct))))
+            self.action_count += 1
+            self.last_error = ""
+            return True, ""
+        except Exception as exc:                        # noqa: BLE001
+            self.last_error = str(exc)
+            self._log("自动控制：调节阀[%s]下发 %.1f%% 失败：%s"
+                      % (rid, float(pct), self.last_error))
+            return False, self.last_error
+
+    def filter_area_m2(self):
+        """滤速计算面积（m²；0=未设置 ⇒ 不能做滤速闭环）。"""
+        try:
+            return float(getattr(self._app.cfg, "filter_area_m2", 0.0) or 0.0)
+        except Exception:                               # noqa: BLE001
+            return 0.0
+
+    def flow_velocity_mh(self):
+        """主流量计换算的**滤速**（m/h）；流量计离线/面积未设置返回 None。"""
+        fm = getattr(self._app, "flowmeter", None)
+        if fm is None or not bool(getattr(fm, "online", False)):
+            return None
+        area = self.filter_area_m2()
+        if area <= 0.0:
+            return None
+        try:
+            return float(fm.flow) / area
+        except Exception:                               # noqa: BLE001
+            return None
+
+    def dosing_flow_ready(self):
+        """加药流量计是否可用（装配且未停用；不要求当前在线）。"""
+        dev = getattr(self._app, "dosing_flow", None)
+        return dev is not None and bool(getattr(dev, "enabled", True))
+
+    def dosing_flow_instant(self):
+        """加药流量计瞬时值（单位与 K24 快照一致）；离线返回 None。"""
+        dev = getattr(self._app, "dosing_flow", None)
+        if dev is None or not bool(getattr(dev, "online", False)):
+            return None
+        try:
+            return float(dev.instant)
+        except Exception:                               # noqa: BLE001
+            return None
+
+    def valve_control_config(self, mode, rid):
+        """某模式某调节阀的生效控制配置（缺键/坏值回缺省，只读）。"""
+        dflt = proto.default_valve_control(rid)
+        try:
+            mc = self.auto_mode_config(mode)
+            sub = (mc.get(proto.AUTO_VC_KEY) or {}).get(rid)
+        except Exception:                               # noqa: BLE001
+            sub = None
+        out = dict(dflt)
+        if not isinstance(sub, dict):
+            return out
+        vm = str(sub.get(proto.AUTO_VC_MODE, out[proto.AUTO_VC_MODE]) or "")
+        if vm in (proto.AUTO_VC_MODE_FIXED, proto.AUTO_VC_MODE_FLOW):
+            out[proto.AUTO_VC_MODE] = vm
+        for key, lo, hi in ((proto.AUTO_VC_OPEN_PCT,
+                             proto.AUTO_VC_OPEN_PCT_MIN,
+                             proto.AUTO_VC_OPEN_PCT_MAX),
+                            (proto.AUTO_VC_FLOW_SET,
+                             proto.AUTO_VC_FLOW_SET_MIN,
+                             proto.AUTO_VC_FLOW_SET_MAX),
+                            (proto.AUTO_VC_KP, proto.AUTO_VC_GAIN_MIN,
+                             proto.AUTO_VC_GAIN_MAX),
+                            (proto.AUTO_VC_KI, proto.AUTO_VC_GAIN_MIN,
+                             proto.AUTO_VC_GAIN_MAX),
+                            (proto.AUTO_VC_KD, proto.AUTO_VC_GAIN_MIN,
+                             proto.AUTO_VC_GAIN_MAX)):
+            try:
+                out[key] = max(lo, min(hi, float(sub.get(key, dflt[key]))))
+            except (TypeError, ValueError):
+                out[key] = dflt[key]
+        return out
+
 
     def valve_move_timeout_ms(self):
         """阀动作超时口径（配置值；与手动阀控同一来源，读取失败回 20s）。"""
@@ -721,6 +838,12 @@ class AutoController(object):
         #: 现场复位按钮（DI15 的 reset_edge）触发，与界面 op=4 同源同效
         #: （两处都给变频器下发故障复位，否则变频器锁在故障里起不来）。
         self._on_reset = on_reset
+        #: [设备掉线保护 2026-12-03] 启动前置闸的**可注入回调**（app 装配时
+        #: 经 set_offline_block_fn 注入）：返回非空文本 ⇒ start_preconditions
+        #: 拒启动（文本原样给调用方）。远程 op=1、现场启动按钮、启动灯
+        #: ready 三处都走 start_preconditions ⇒ 一处注入全覆盖。
+        #: 缺省 None ⇒ 单测里构造 AutoController 不必提供，行为零变化。
+        self._offline_block_fn = None
         self._running = False
         self._last_step_ms = 0
         #: 相位：idle / valves / pumps / running / estop（PHASE_*，供
@@ -823,6 +946,17 @@ class AutoController(object):
         #: 不选它** ⇒ 换相途中它仍在转 ⇒ 泵相必须把它停掉（否则一直转）。
         #: 存设备 id（"stirPump"/"inletPump"）。
         self._carry_pending_stop = set()
+        # ---- 调节阀闭环（2026-12-05 用户口径：固定开度 / 流量 PID）----
+        #: rid -> 最近一次**已受理**的开度（%）；None/缺键=本轮还没下过命令。
+        self._reg_last = {}
+        #: rid -> 在途命令 Task（同一台不叠发）。
+        self._reg_tasks = {}
+        #: rid -> 在途目标（成功受理后写回 _reg_last）。
+        self._reg_pending = {}
+        #: rid -> PID 状态 {"i","prev_err","t"}（换相/启动重置）。
+        self._reg_pid = {}
+        #: 下一拍闭环更新时间（AUTO_VC_TICK_MS 节流；执行器是慢设备）。
+        self._reg_next_ms = 0
         # ---- 组合模式「自动」的循环调度（2026-11-12 用户定案）----
         #: 本轮是不是组合模式（"auto"）；组合模式下 self.mode 是**当前子
         #: 阶段**（produce/backwash/rinse），界面显示的也是它。
@@ -1241,8 +1375,29 @@ class AutoController(object):
                 # [产量/清洗量归属 2026-12-01] 逐实例配置（空串 = 按模式 id
                 # 推导缺省，见 proto.resolve_stat_mode）。
                 proto.CYCLE_INST_STAT_MODE: str(inst.get("stat_mode") or ""),
+                # [逐实例调节阀 2026-12-05] 实例级覆盖表（空表 = 沿用模式级
+                # 配置，见 _valve_control_for）。
+                proto.AUTO_VC_KEY: dict(inst.get("valve_control") or {}),
             }
         return self.ctx.auto_mode_config(mode)
+
+    def _valve_control_for(self, cfg_map, mode, rid):
+        """调节阀生效配置：模式级配置 + 实例覆盖（缺省完全沿用模式级）。
+
+        [键形宽取] `_mode_cfg_for` 产出的参数表是 camelCase（valveControl），
+        而循环**展开计划**里的实例对象是内部 snake_case（valve_control）⇒
+        两种都认，两个调用链（运行期 / 启动前设备校验）同一口径。
+        """
+        base = (self.ctx.valve_control_config(mode, rid) if mode
+                else proto.default_valve_control(rid))
+        sub = None
+        if isinstance(cfg_map, dict):
+            doc = cfg_map.get(proto.AUTO_VC_KEY)
+            if not isinstance(doc, dict):
+                doc = cfg_map.get("valve_control")
+            if isinstance(doc, dict):
+                sub = doc.get(rid)
+        return proto.clamp_valve_control(rid, sub, base=base)
 
     def _cycle_instance_of(self, mode):
         """当前循环快照里**首个** mode 匹配的实例；不在循环 ⇒ None。
@@ -1320,6 +1475,12 @@ class AutoController(object):
         self._valve_deadline_ms = (now + self.ctx.valve_move_timeout_ms()
                                    + self.VALVE_PHASE_GRACE_MS)
         self._pump_tasks = None
+        # [调节阀 2026-12-05] 换相/启动 ⇒ 闭环积分与节拍重置（新模式的
+        # 设定/实测都变了，旧积分没有意义）；最近受理开度**保留**——模式
+        # 不选该阀时要据此把它关回。
+        self._reg_pid = {}
+        self._reg_next_ms = 0
+
         # [泵相宽限 2026-11-13] 新一轮泵相的宽限窗口重置（换相也走这里——
         # C 端 amStepValves 进泵相时同款清零）。
         self._pump_deadline_ms = 0
@@ -2002,7 +2163,8 @@ class AutoController(object):
             return "需要参与循环的实例都配设备，缺：%s" % "、".join(missing)
         # [设备级校验 · fail-closed] 与单模式分支同款（逐实例）。
         for item in plan:
-            err = self._device_error_for(item, item.get("_title"))
+            err = self._device_error_for(item, item.get("_title"),
+                                        mode=item.get("mode"))
             if err:
                 return err
         return ""
@@ -2400,6 +2562,30 @@ class AutoController(object):
                     ok, err = ok_err
                     (stopped if ok else failed).append(
                         "阀%d%s" % (i, "" if ok else "（%s）" % err))
+                # [调节阀 2026-12-05] 与球阀同一口径：停止/急停复位时把
+                # 两台调节阀也关回 0%（只对**装配且启用**的那台发，未装配
+                # 不记失败——否则每次停止都凭空报一条全停失败）。
+                # [先等在途 PID 命令落定] 否则在途的"开到 X%"可能晚于
+                # 本关阀命令写入设备 ⇒ 停完阀还开着。
+                _pending = [t for t in self._reg_tasks.values()
+                            if t is not None and not t.done()]
+                if _pending:
+                    try:
+                        await asyncio.wait(_pending, timeout=1.0)
+                    except Exception:               # noqa: BLE001
+                        pass
+                self._reg_tasks.clear()
+                self._reg_pending.clear()
+
+                for rid in proto.AUTO_VC_DEVICES:
+                    if self.ctx.regulator(rid) is None:
+                        continue
+                    ok, err = await self.ctx.set_regulator(rid, 0.0)
+                    if ok:
+                        self._reg_last[rid] = 0.0
+                    (stopped if ok else failed).append(
+                        "%s%s" % (self.REG_NAMES.get(rid, rid),
+                                  "" if ok else "（%s）" % err))
             else:
                 stopped.append("阀保持现状")
             self._log("全停：完成（#%d）已停 %s%s"
@@ -2591,6 +2777,14 @@ class AutoController(object):
             self._log("自动运行：现场启动按钮受理（%s）"
                       % ("已启动" if changed else "已在运行"))
 
+    def set_offline_block_fn(self, fn):
+        """注入「设备掉线 → 禁止启动自动模式」判定回调（app 装配时调用）。
+
+        :param fn: 无参同步回调；返回非空文本 = 拒启动原因，"" = 放行。
+            （app 侧 `_offline_block_text`：block=True 且当前掉线的设备清单。）
+        """
+        self._offline_block_fn = fn
+
     def start_preconditions(self, auto_mode):
         """启动的全部条件。返回 (ok, 拒绝原因)。
 
@@ -2598,6 +2792,11 @@ class AutoController(object):
         问题），报警/急停锁存是"上次出过事要人工确认"（安全问题），急停
         回路是"当下安全件"。从配置问题到安全问题的顺序报，现场看到的
         提示才一层层可理解。
+
+        [设备掉线闸 2026-12-03] 追加在锁存条件之后：block=True 且当前掉线
+        的设备存在 ⇒ 拒（文本由 app 注入的回调给，含设备名清单）。放在
+        estop_configured 的**提前放行之前**——没配急停回路的现场同样要被
+        本闸拦住（它不依赖按钮组）。
         """
         if not auto_mode:
             return False, "当前是手动模式（按钮启停只在自动模式下生效）"
@@ -2605,6 +2804,18 @@ class AutoController(object):
             return False, "有报警未复位，需先按复位再启动"
         if self._estop_latched:
             return False, "急停已锁存，需先复位"
+        fn = self._offline_block_fn
+        if fn is not None:
+            try:
+                why = fn()
+            except Exception as exc:                    # noqa: BLE001
+                # 判定回调坏了不能把启动闸变成永久拒绝（也不能外抛把
+                # 现场按键路径带死）：记日志按放行走，app 侧回调自身
+                # 已逐项 try 兜底，这里是最后一道防线。
+                self._log("设备掉线保护：启动闸回调异常（按放行走）%s" % exc)
+                why = ""
+            if why:
+                return False, why
         # [只拦"配了"的现场] 见 estop_configured 的说明：没配急停回路就
         # 没有这道安全件，不能拿它当闸（否则未装操作柱的现场永远起不来）。
         if not self.ctx.estop_configured():
@@ -2647,9 +2858,10 @@ class AutoController(object):
 
         :return: ""（可跑）或拒绝原因。
         """
-        return self._device_error_for(self._mode_cfg_for(mode), mode)
+        return self._device_error_for(self._mode_cfg_for(mode), mode,
+                                      mode=mode)
 
-    def _device_error_for(self, cfg_map, label):
+    def _device_error_for(self, cfg_map, label, mode=None):
         """设备级校验本体（cfg_map=modes 键形参数表；label=报错点名）。
 
         [2026-11-26 实例化] 抽出 cfg_map 参数 ⇒ 单模式（读 auto.modes）与
@@ -2665,6 +2877,26 @@ class AutoController(object):
             return "搅拌泵（变频器）未装配，[%s]无法启动" % label
         if "inletPump" in devices_sel and self.ctx.pump_bank() is None:
             return "进水泵未装配，[%s]无法启动" % label
+        # [调节阀 2026-12-05] 两台调节阀：未装配/停用不能进模式；
+        # 流量闭环还要求对应的测量源可用（进水=滤速需面积；加药=流量计）。
+        if "inletValve" in devices_sel:
+            if self.ctx.regulator("inletValve") is None:
+                return "进水调节阀未启用/未装配，[%s]无法启动" % label
+            _vc = self._valve_control_for(cfg_map, mode, "inletValve")
+            if (_vc.get(proto.AUTO_VC_MODE)
+                    == proto.AUTO_VC_MODE_FLOW
+                    and self.ctx.filter_area_m2() <= 0.0):
+                return ("[%s] 进水调节阀流量闭环需要先在采集配置里"
+                        "设置过滤面积" % label)
+        if "dosingValve" in devices_sel:
+            if self.ctx.regulator("dosingValve") is None:
+                return "加药调节阀未启用/未装配，[%s]无法启动" % label
+            _vc = self._valve_control_for(cfg_map, mode, "dosingValve")
+            if (_vc.get(proto.AUTO_VC_MODE)
+                    == proto.AUTO_VC_MODE_FLOW
+                    and not self.ctx.dosing_flow_ready()):
+                return ("[%s] 加药调节阀流量闭环需要加药流量计启用"
+                        % label)
         return ""
 
     #: 急停"状态未知"（None）要**连续**多少拍才按急停锁存（tick 100ms ⇒
@@ -2769,6 +3001,8 @@ class AutoController(object):
             self._step_pumps(now_ms)
         elif self.phase == self.PHASE_RUNNING:
             # running：设备保持运行；组合模式下这里做**循环换相**判定。
+            # [调节阀闭环 2026-12-05] 运行相每拍驱动调节阀（内部 1s 节流）。
+            self._step_regulators(now_ms)
             if self._cycle_root:
                 self._cycle_tick(now_ms)
             # [运行中周期性持久化累计时长 2026-11-12] 断电/崩溃最多丢
@@ -3185,6 +3419,154 @@ class AutoController(object):
         return mode
 
     # ---- 阀相 ----
+    # ---- 调节阀闭环（2026-12-05 用户口径）----
+    #: rid -> 中文名（日志/告警文案）。
+    REG_NAMES = {"inletValve": "进水调节阀",
+                 "dosingValve": "加药调节阀"}
+
+    def _reg_selected(self):
+        """当前模式（实例）设备清单（读不到返回空集）。"""
+        try:
+            return set(self._mode_cfg_for(self.mode).get("devices") or [])
+        except Exception:                               # noqa: BLE001
+            return set()
+
+    def _reg_pid_target(self, rid, cfgv, measured, now_ms):
+        """增量式安全的位置式 PID：返回 0~100 的开度目标（未限幅）。"""
+        st = self._reg_pid.get(rid)
+        ki = float(cfgv.get(proto.AUTO_VC_KI, 0.0))
+        fresh = st is None
+        if fresh:
+            # [初值=当前开度] 积分初值让输出从"当前已受理开度"起步，避免
+            # 一开始把阀猛地拉向 0（执行器满行程约 9s，来回摆代价很大）。
+            base = self._reg_last.get(rid)
+            st = {"i": (float(base) / ki if (base is not None and ki > 0)
+                        else 0.0),
+                  "prev_err": None, "t": now_ms}
+            self._reg_pid[rid] = st
+        # 首拍 dt=0（不把"还没走过的这段时间"算进积分/微分）。
+        dt = 0.0 if fresh else max(0.2, min(5.0,
+                                            (now_ms - st["t"]) / 1000.0))
+        st["t"] = now_ms
+        err = float(cfgv.get(proto.AUTO_VC_FLOW_SET, 0.0)) - float(measured)
+        st["i"] += err * dt
+        if ki > 0.0:
+            # 抗积分饱和：积分项最多贡献 ±100% 开度（输出本身还要再夹
+            # 0~100）。[2026-12-05 本机闭环实锅] 原 ±50 太紧：默认
+            # kp=5/ki=1 时阀需要 60% 开度才能到设定流量，积分卡在 50%
+            # ⇒ 误差长期停在 0.5 m/h、永远"差一点"。
+            st["i"] = max(-100.0 / ki, min(100.0 / ki, st["i"]))
+        else:
+            st["i"] = 0.0
+        deriv = 0.0 if st["prev_err"] is None             else (err - st["prev_err"]) / dt
+        st["prev_err"] = err
+        out = (float(cfgv.get(proto.AUTO_VC_KP, 0.0)) * err
+               + ki * st["i"]
+               + float(cfgv.get(proto.AUTO_VC_KD, 0.0)) * deriv)
+        return max(0.0, min(100.0, out))
+
+    def _reg_log_cmd(self, rid, mode, target, cfgv, now_ms):
+        if not self.ctx.throttle("reg_cmd_%s" % rid, 5000, now_ms):
+            return
+        name = self.REG_NAMES.get(rid, rid)
+        if mode == "close":
+            self._log("调节阀[%s]：本模式未选中 → 关回 0%%" % name)
+        elif mode == proto.AUTO_VC_MODE_FIXED:
+            self._log("调节阀[%s]：固定开度 → %.1f%%" % (name, target))
+        else:
+            self._log("调节阀[%s]：流量闭环 → %.1f%%（设定 %.2f，"
+                      "PID %.1f/%.2f/%.1f）"
+                      % (name, target, cfgv.get(proto.AUTO_VC_FLOW_SET, 0.0),
+                         cfgv.get(proto.AUTO_VC_KP, 0.0),
+                         cfgv.get(proto.AUTO_VC_KI, 0.0),
+                         cfgv.get(proto.AUTO_VC_KD, 0.0)))
+
+    def _reg_log_hold(self, rid, now_ms):
+        if self.ctx.throttle("reg_hold_%s" % rid, 10000, now_ms):
+            self._log("调节阀[%s]：流量读数不可用（离线/数据过期/面积未设），"
+                      "保持当前开度" % self.REG_NAMES.get(rid, rid))
+
+    def _reg_log_fail(self, rid, err, now_ms):
+        if self.ctx.throttle("reg_fail_%s" % rid, 5000, now_ms):
+            self._log("调节阀[%s]：下发失败 %s"
+                      % (self.REG_NAMES.get(rid, rid), err or "未知"))
+
+    def _step_regulators(self, now_ms):
+        """驱动两台调节阀（固定开度 / 流量闭环 PID）。
+
+        [在哪跑] 泵相与运行相每拍调用；内部 AUTO_VC_TICK_MS 节流（执行器
+        是慢设备，流量计 500ms 一拍，1s 一次足够）。未选中的阀在泵相/
+        运行相统一关回（只在**本轮曾下发过**时发，避免动了无关设备）。
+        [读不到不动作] 流量计离线/数据过期/面积未设置 ⇒ 保持当前开度并
+        限频记日志（不拿缺数据当 0 流量去猛开阀）。
+        [失败重试] 下发失败不更新 _reg_last ⇒ 下一拍按同一目标重发。
+        """
+        if now_ms < self._reg_next_ms:
+            return
+        self._reg_next_ms = now_ms + proto.AUTO_VC_TICK_MS
+        selected = self._reg_selected()
+        cfg_map = self._mode_cfg_for(self.mode)
+        for rid in proto.AUTO_VC_DEVICES:
+            task = self._reg_tasks.get(rid)
+            if task is not None:
+                if not task.done():
+                    continue
+                self._reg_tasks.pop(rid, None)
+                try:
+                    ok, err = task.result()
+                except Exception as exc:                # noqa: BLE001
+                    ok, err = False, str(exc)
+                pend = self._reg_pending.pop(rid, None)
+                if ok and pend is not None:
+                    self._reg_last[rid] = pend
+                elif not ok:
+                    self._reg_log_fail(rid, err, now_ms)
+            cfgv = self._valve_control_for(cfg_map, self.mode, rid)
+            mode = str(cfgv.get(proto.AUTO_VC_MODE,
+                                proto.AUTO_VC_MODE_FIXED))
+            target = None
+            if rid not in selected:
+                last0 = self._reg_last.get(rid)
+                if last0 is not None and last0 > 0.05:
+                    target = 0.0
+                    mode = "close"
+            elif mode == proto.AUTO_VC_MODE_FIXED:
+                target = max(proto.AUTO_VC_OPEN_PCT_MIN,
+                             min(proto.AUTO_VC_OPEN_PCT_MAX,
+                                 float(cfgv.get(proto.AUTO_VC_OPEN_PCT,
+                                                proto.AUTO_VC_OPEN_PCT_DEF))))
+            else:
+                measured = (self.ctx.flow_velocity_mh()
+                            if rid == "inletValve"
+                            else self.ctx.dosing_flow_instant())
+                if measured is None:
+                    self._reg_log_hold(rid, now_ms)
+                    continue
+                target = self._reg_pid_target(rid, cfgv, measured, now_ms)
+                last0 = self._reg_last.get(rid)
+                if last0 is not None:
+                    target = max(
+                        last0 - proto.AUTO_VC_MAX_STEP_PCT,
+                        min(last0 + proto.AUTO_VC_MAX_STEP_PCT, target))
+            if target is None:
+                continue
+            last = self._reg_last.get(rid)
+            deadband = (0.1 if mode in ("close", proto.AUTO_VC_MODE_FIXED)
+                        else proto.AUTO_VC_DEADBAND_PCT)
+            if last is not None and abs(target - last) < deadband:
+                continue
+            if self.ctx.regulator(rid) is None:
+                continue
+            self._reg_pending[rid] = target
+            try:
+                self._reg_tasks[rid] = asyncio.ensure_future(
+                    self.ctx.set_regulator(rid, target))
+            except Exception as exc:                    # noqa: BLE001
+                self._reg_pending.pop(rid, None)
+                self._reg_log_fail(rid, str(exc), now_ms)
+                continue
+            self._reg_log_cmd(rid, mode, target, cfgv, now_ms)
+
     def _step_valves(self, now_ms):
         """下发阀命令（节流重发）+ 校验全部到位；超时/故障即中止模式。"""
         # 1) 命令下发：未受理的阀逐个投递（失败按 VALVE_CMD_RETRY_MS 重试）。
@@ -3246,6 +3628,9 @@ class AutoController(object):
         完全相同的文字/类别中止（中止文案报首败原因，与 C s_pumpFirstErr
         同口径——重试期间错误会刷，报第一因）。
         """
+        # [调节阀 2026-12-05] 泵相也开始驱动调节阀（固定开度=尽早到位；
+        # 流量闭环在运行相持续调节；未选中的阀在这两相统一关回）。
+        self._step_regulators(now_ms)
         if self._pump_tasks is None:
             # [2026-11-26 实例化] 泵启动参数（选了哪些泵/转速/方向/加速度）
             # 读**当前实例**（组合模式）；单模式仍读 auto.modes。

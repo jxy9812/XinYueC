@@ -6,8 +6,10 @@
 导出的行数比用户以为的少一个数量级，而且**看不出少了**。
 
 [口径与两端一致（client hsf_export_plan.py / C HsfExportPlan 同款）]
-    · 批行数 40（EXPORT_CHUNK）：与页大小档 10/20/50、图表批 50
-      **两两不相交** ⇒ 在途应答不会被认错来源；
+    · 批行数 40（EXPORT_CHUNK）＝单帧装得下的历史页上限（HISTORY_PAGE_FIT）；
+      历史页/图表批也都是 40，但**请求按 requestId 归属**（XLink 层）⇒
+      并发在途的应答不会认错来源（旧「批行数必须与页大小不相交」是共享
+      应答槽时代的口径，Python 早已不适用；C 端仍按自己的 40/50 约定）；
     · 逐批**连续**取（步长=本批实到行数）⇒ 跨页不重不漏，不抽样；
     · 整轮钉**同一个 beforeTs 锚点**（每批各取"当下"会让窗口上界逐批
       增长 ⇒ 顺序取必重复/漏行）；
@@ -55,12 +57,12 @@ import zipfile
 # 网页端两条产出路径（C 动态库 / 纯 Python）出来的列类型不一样）。
 from .xlsx_stream import _cell_xml
 
-#: 导出批行数（行）。取服务端 HISTORY_PAGE_MAX=50 上限：
-#: [2026-11-22 40→50] 35 万行时批数 ≈ 7,000（40 行/批则 ≈8,800）⇒
-#: 每批 6~7ms 的往返成本直接省 20%。[旧注「与页大小档两两不相交」已不
-#: 成立] 请求按 requestId 归属（XLink 层），应答不会认错来源 —— 那是
-#: 无 requestId 的老协议顾虑。
-EXPORT_CHUNK = 50
+#: 导出批行数（行）。取服务端历史页**实际**上限 40（HISTORY_PAGE_FIT）：
+#: [2026-12-05 50→40] 线上 28 列后 50 行 BSON 超 16KB 单帧上限 ⇒ 服务端
+#: 只回 40 行；再按 50 请求会让「短批」判据把第一批当收尾（导出只剩 40 行）。
+#: [2026-11-22 40→50 的旧理由] 35 万行时批数 ≈7,000、每批往返省 20%；该
+#: 收益只在能装进单帧时成立，28 列后已不成立 ⇒ 回到 40。
+EXPORT_CHUNK = 40
 
 #: C 动态库路径的单次 save 预算（秒）。**超预算就不用 C 路径**——
 #: C 侧 XExcel 的 save 成本随格数平方增长（实测 3.2 万格 1~2 分钟），
@@ -120,7 +122,10 @@ HISTORY_HEADERS = (
     "进水浊度(NTU)", "出水浊度(NTU)", "水温(℃)",
     "瞬时流量", "正累计", "产水量(m³)", "清洗量(m³)",
     "压差(MPa)", "进水压力(MPa)", "出水压力(MPa)",
-    "电箱温度(℃)", "电箱湿度(%RH)", "DI(32位)", "DO(32位)")
+    "电箱温度(℃)", "电箱湿度(%RH)", "DI(32位)", "DO(32位)",
+    # [加药流量计 2026-12-05] 显示列 21→23（追加在末尾；线上列序另在
+    # proto.HISTORY_COLUMNS 末尾追加）。
+    "加药瞬时流量", "加药累计量")
 
 #: 浊度越限阈值（与历史/水质页同一口径；仅异常行判定用）。
 TURBIDITY_WARN_NTU = 20.0
@@ -200,6 +205,13 @@ def history_row_texts(raw, cols):
         _fmt_num(rec, "temp", "%.1f"), _fmt_num(rec, "hum", "%.1f"),
         "--" if di is None else "0x%08X" % (int(di) & 0xFFFFFFFF),
         "--" if do is None else "0x%08X" % (int(do) & 0xFFFFFFFF),
+        # [加药流量计 2026-12-05] 瞬时/累计（单位随列存；NULL ⇒ "--"）。
+        _fmt_num(rec, "dosing_flow", "%.2f") +
+        ("" if rec.get("dosing_flow") is None
+         else " " + (rec.get("dosing_flow_unit") or "")),
+        _fmt_num(rec, "dosing_total", "%.3f") +
+        ("" if rec.get("dosing_total") is None
+         else " " + (rec.get("dosing_total_unit") or "")),
     ]
     abnormal = ("故障" in vfd_state
                 or bool(press_note)

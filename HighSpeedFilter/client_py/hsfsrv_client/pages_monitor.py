@@ -17,8 +17,10 @@ from collections import deque
 from PyQt5.QtCore import Qt, QTimer
 from PyQt5.QtGui import QColor, QPainter, QPen
 from PyQt5.QtWidgets import (QComboBox, QGridLayout, QHBoxLayout, QLabel,
-                             QPushButton, QSizePolicy, QSlider, QSpinBox,
-                             QStyle, QStyleOptionSlider, QVBoxLayout, QWidget)
+                             QPushButton, QSizePolicy, QSpinBox, QVBoxLayout,
+                             QWidget)
+# [QSlider/QStyle/QStyleOptionSlider 2026-12-02] 触摸滑块类已上移
+# widgets.TouchSlider（下方 _TouchSlider 别名），这三个 Qt 名随之移走。
 
 from . import proto, settings, theme
 from .data_toolbar import MultiCheckCombo
@@ -30,7 +32,7 @@ from .pages_other import LineChartDialog, _px
 # 首页流量计卡与本页共用同一份定义，别各写各的。
 from .model import (flow_alarm_text, mono_to_epoch_ms,
                     vfd_display_rpm, VFD_RPM_PER_HZ)
-from .widgets import Card
+from .widgets import Card, TouchSlider
 
 
 # ============================================================================
@@ -371,77 +373,10 @@ class AnalogPage(Page):
 #                          监视 - 变频器
 # ============================================================================
 
-class _TouchSlider(QSlider):
-    """触摸友好的横向滑块：**按哪里就跳到哪里**。
-
-    [为什么需要这个子类] Qt 的 QSlider 默认只有在**手柄**（或轨道）上按下
-    才开始拖动；按在控件上下方的空白区（控件 56px 高、轨道只有 10px）时
-    事件被忽略，用户看到的是"按上去没反应"。现场反馈原话：「触摸范围感觉
-    有点小，滑块可以大点，有时候按上去没反应」。
-
-    处理方式：按下时若落点不在手柄上，直接按落点换算成值并跳过去（等价
-    Android/iOS 滑块的"点轨道即跳"），然后照常进入拖动。这样整个控件的
-    **矩形内任意位置**都能起拖，命中率与触摸面积一致。
-
-    [为什么不重写 hitButton] `hitButton()` 只决定"这次按下算不算"，返回
-    True 后 Qt 仍按原生逻辑（点到哪就跳到哪）处理 —— 但原生 `mousePressEvent`
-    会自行再判一次位置来决定是否 setSliderDown，行为在不同 Qt 版本上不一致。
-    直接重写 `mousePressEvent` 最可控：自己算值 + 自己置 down。
-    """
-
-    def mousePressEvent(self, event):
-        if event.button() != Qt.LeftButton:
-            QSlider.mousePressEvent(self, event)
-            return
-        # 先让 Qt 走它自己的判定：命中手柄时行为完全不变（拖动体验一致）。
-        if self._hit_handle(event.pos()):
-            QSlider.mousePressEvent(self, event)
-            return
-        # 未命中手柄 ⇒ 按落点跳值，再进入拖动（对齐"点轨道即跳"）。
-        self._jump_to(event.x())
-        self.setSliderDown(True)
-        event.accept()
-
-    def mouseMoveEvent(self, event):
-        # 已经在拖动中：交给基类按位置更新值（与原生拖动手感一致）。
-        QSlider.mouseMoveEvent(self, event)
-
-    def _handle_half_width(self):
-        """手柄半宽（像素）。QSS 里手柄 34px 宽，取一半做命中判定。"""
-        return 17
-
-    def _hit_handle(self, pos):
-        """落点是否在手柄的**触摸友好**范围内（左右各放宽半个手柄）。"""
-        span = self.maximum() - self.minimum()
-        if span <= 0:
-            return False
-        opt = QStyleOptionSlider()
-        self.initStyleOption(opt)
-        groove = self.style().subControlRect(
-            QStyle.CC_Slider, opt, QStyle.SC_SliderGroove, self)
-        handle = self.style().subControlRect(
-            QStyle.CC_Slider, opt, QStyle.SC_SliderHandle, self)
-        # 手柄矩形已被 QSS 撑到 34x34；再放宽到整个控件高度以便好按。
-        left = handle.center().x() - self._handle_half_width()
-        right = handle.center().x() + self._handle_half_width()
-        # 纵向放宽：整个控件高度都算命中（触摸屏上手指不会精确落在手柄里）
-        return left <= pos.x() <= right and 0 <= pos.y() <= self.height()
-
-    def _jump_to(self, x):
-        """把值设到 x 对应的刻度（按槽位线性换算）。"""
-        opt = QStyleOptionSlider()
-        self.initStyleOption(opt)
-        groove = self.style().subControlRect(
-            QStyle.CC_Slider, opt, QStyle.SC_SliderGroove, self)
-        span = self.maximum() - self.minimum()
-        if groove.width() <= 0 or span <= 0:
-            return
-        # groove 两端各缩进半个手柄，Qt 原生也是这个口径（否则两端取不到极值）
-        half = self._handle_half_width()
-        usable = max(1, groove.width() - 2 * half)
-        ratio = (x - (groove.x() + half)) / float(usable)
-        ratio = max(0.0, min(1.0, ratio))
-        self.setValue(int(round(self.minimum() + ratio * span)))
+#: [共用出处 2026-12-02] "按哪跳哪"的触摸滑块已上移到 widgets.TouchSlider
+#: （智能执行器页同款 0..100 开度滑块共用一份）；这里沿用旧名 `_TouchSlider`，
+#: 本文件内既有调用点（拖动调速条）零改动、行为逐字节不变。
+_TouchSlider = TouchSlider
 
 
 # ============================================================================
@@ -3035,7 +2970,8 @@ class FlowPage(Page):
     """
 
     TOPICS = (proto.TOPIC_FLOWMETER_STATUS,
-              proto.TOPIC_PUMP_STATUS)
+              proto.TOPIC_PUMP_STATUS,
+              proto.TOPIC_DOSING_FLOW_STATUS)
 
     #: 趋势序列：流量计读数（浊度两路留在 WaterPage）。
     #: [2026-11-22 用户口径] 同一拍把四个值都喂进去——累积量是慢变量，
@@ -3141,6 +3077,12 @@ class FlowPage(Page):
         bottom.addWidget(pump_card, 2)
         self.root.addLayout(bottom)
 
+        # ---- 加药流量计 · K24 卡（2026-12-03；电磁流量计卡之后、趋势之前）----
+        # [同一页不新开页] 规格 §5：流量页在现有电磁流量计卡之后新增
+        # 「加药流量计 · K24」卡。趋势仍吃剩余高度（本卡不加 stretch、
+        # 趋势卡 stretch=1 不动 ⇒ 卡不抢趋势高度）。
+        self._build_dosing_flow_card()
+
         # ---- 实时趋势（流量/流速/正反向累积；缺省刷新 2s）----
         # [吃尾部余量] 对齐 C 端 2026-11-07 口径：不再尾部 addStretch 把
         # 余量沉到图下方留白，趋势卡吃 stretch=1 把多余高度全归图表。
@@ -3149,9 +3091,183 @@ class FlowPage(Page):
         trend_card, self._trend, self._trend_hint = \
             _trend_card(self.TREND_SERIES, default_ms=2000,
                         axis_mode=TrendChart.AXIS_NORMALIZED)
+        # [趋势高度不许被压 2026-12-05 用户「下面的实时趋势图表高度是不是
+        # 又被压缩了」] K24 卡 + 顶部两张卡在 720 高窗口里把 stretch 分完
+        # ⇒ 绘图区只剩 ~100px。给趋势卡最小高 420（控制条/图例约占 140，
+        # 绘图区仍有 ~280）；窗口不够高时整页滚动，不拿绘图区去挤。
+        trend_card.setMinimumHeight(420)
         self.root.addWidget(trend_card, 1)
         #: 流量计上一拍时刻（单路推送判重，见 _trend_feed）。
         self._trend_last_flow_ms = 0
+
+    # ==================================================================
+    #                  加药流量计 · K24（2026-12-03）
+    # ==================================================================
+    def _build_dosing_flow_card(self):
+        """K24 加药流量计卡：主读数行 + 参数行 + 设备信息行 + 占位提示行。"""
+        from .widgets import StatBlock
+        card = Card("加药流量计 · K24")
+        self._dosing_card = card
+
+        # ---- 主读数行：瞬时流量 / 平均流速 / 计量值 / 班累 / 总累 ----
+        # [单位随服务端] 单位文案由服务端按单位码下发（unitText）⇒ 建卡
+        # 时先空着，渲染时 set_suffix 跟值一起换。
+        self._dosing_blocks = {}
+        grid = QHBoxLayout()
+        grid.setSpacing(26)
+        for key, caption, size in (
+                ("instant", "瞬时流量", 28),
+                ("avg", "平均流速", 24),
+                ("dose", "计量值", 24),
+                ("shift", "班累", 22),
+                ("total", "总累", 22)):
+            block = StatBlock(caption, "", "--", value_size=size)
+            grid.addWidget(block)
+            self._dosing_blocks[key] = block
+        grid.addStretch(1)
+        card.body.addLayout(grid)
+
+        # ---- 参数行：单价 / 单位 / 系数 / 校正脉冲 / 时间戳 / 时间单位 ----
+        grid2 = QHBoxLayout()
+        grid2.setSpacing(26)
+        for key, caption, size in (
+                ("price", "单价", 20),
+                ("unit", "单位", 20),
+                ("coefficient", "系数", 20),
+                ("pulse", "校正脉冲", 20),
+                ("timestamp", "时间戳", 20),
+                ("timeunit", "时间单位", 20)):
+            block = StatBlock(caption, "", "--", value_size=size)
+            grid2.addWidget(block)
+            self._dosing_blocks[key] = block
+        grid2.addStretch(1)
+        card.body.addLayout(grid2)
+
+        # ---- 设备信息行（产品/硬件/软件；小字）----
+        # [tooltip 兜底 2026-12-03] 窄窗（640@1.5×）下这一行可能放不下 ⇒
+        # 全文挂 tooltip（§38 文字裁剪扫描的"信息可达"口径：省略号/提示
+        # 兜底不算硬裁）。
+        self._dosing_info = QLabel("--")
+        self._dosing_info.setStyleSheet(theme.caption_label_qss())
+        self._dosing_info.setWordWrap(False)
+        self._dosing_info.setToolTip("--")
+        card.add(self._dosing_info)
+
+        # ---- 离线/停用提示行（恒占位：固定高、无文案只清字）----
+        # [尺寸铁律] 内容可变但几何不可变 ⇒ 不用 setVisible，按行高给
+        # 固定高（AGENTS「提示行恒占位」口径，阀卡/智能执行器卡同款）。
+        from PyQt5.QtGui import QFontMetrics
+        self._dosing_note = QLabel("")
+        self._dosing_note.setWordWrap(False)
+        self._dosing_note.setStyleSheet(theme.caption_label_qss())
+        self._dosing_note.setFixedHeight(
+            QFontMetrics(self._dosing_note.font()).lineSpacing() + 2)
+        self._dosing_note.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
+        card.add(self._dosing_note)
+        card.add_bottom_stretch()
+        self.root.addWidget(card)
+
+    def _render_dosing_flow(self):
+        """K24 卡从 model.dosing_flow 取最新一帧落地（推送/快照同一源）。
+
+        [防御式取 model] 本页的单卡测试壳（m_trendch_Ctx）只给 flowmeter/
+        pump 最小 model ⇒ 缺 dosing_flow 时按"无数据"渲染，不抛。
+        """
+        st = getattr(self.ctx.model, "dosing_flow", None)
+        blocks = self._dosing_blocks
+        if st is None or not st.updated_ms:
+            # 一帧都没收到过（老服务端/未装配）：全部 "--" + 提示。
+            for block in blocks.values():
+                block.set_value("--")
+                block.set_suffix("")
+            self._dosing_info.setText("--")
+            self._dosing_note.setText("")
+            self._dosing_note.setToolTip("")
+            return
+        if not st.online:
+            for block in blocks.values():
+                block.set_value("--")
+                block.set_suffix("")
+            self._dosing_info.setText("--")
+            note = "离线：从站失联" if not st.text else st.text
+            self._dosing_note.setText(note)
+            self._dosing_note.setToolTip(note)
+            return
+        self._dosing_note.setText("")
+        self._dosing_note.setToolTip("")
+        # 主读数：瞬时/平均的单位 = unitText + 流速时间口径；累计量用 unitText。
+        speed_unit = "%s/%s" % (st.unit_text_or("L"),
+                                st.time_unit_text()) \
+            if st.unit_text_or() else "L/%s" % st.time_unit_text()
+        vol_unit = st.unit_text_or("L")
+        blocks["instant"].set_value(
+            "%.2f" % st.instant if st.instant is not None else "--")
+        blocks["instant"].set_suffix(speed_unit)
+        blocks["avg"].set_value(
+            "%.2f" % st.avg if st.avg is not None else "--")
+        blocks["avg"].set_suffix(speed_unit)
+        # 计量值/班累/总累：低 3 位小数口径（寄存器 /1000 ⇒ 3 位小数）。
+        for key, value in (("dose", st.dose), ("shift", st.shift),
+                           ("total", st.total)):
+            blocks[key].set_value(
+                "%.3f" % value if value is not None else "--")
+            blocks[key].set_suffix(vol_unit)
+        # 参数行：单价 /100、系数 /1000 已由服务端换算；脉冲原值；时间戳
+        # 本地格式化；单位直接显示文案；时间单位按 0/1 落中文。
+        blocks["price"].set_value(
+            "%.2f" % st.price if st.price is not None else "--")
+        blocks["price"].set_suffix("")
+        blocks["unit"].set_value(st.unit_text or "--")
+        blocks["unit"].set_suffix("")
+        blocks["coefficient"].set_value(
+            "%.3f" % st.coefficient if st.coefficient is not None else "--")
+        blocks["coefficient"].set_suffix("")
+        blocks["pulse"].set_value(
+            str(st.pulse) if st.pulse is not None else "--")
+        blocks["pulse"].set_suffix("")
+        blocks["timestamp"].set_value(st.timestamp_text())
+        blocks["timestamp"].set_suffix("")
+        blocks["timeunit"].set_value(
+            "小时" if st.time_unit == 1 else "分钟")
+        blocks["timeunit"].set_suffix("")
+        # 设备信息行：产品/硬件/软件（服务端缺发保持 "--"）。
+        _info = ("产品 %s · 硬件 %s · 软件 %s"
+                 % (st.product or "--", st.hardware or "--",
+                    st.software or "--"))
+        self._dosing_info.setText(_info)
+        self._dosing_info.setToolTip(_info)
+
+    def _request_dosing_snapshot(self):
+        """入页拉一次 K24 快照（应答落 model.dosing_flow，与推送同源）。
+
+        [防御式取 bridge/model] 单卡测试壳可能不带 bridge/dosing_flow
+        （见 _render_dosing_flow 的同款说明）：缺了就安静跳过，不抛。
+        """
+        bridge = getattr(self.ctx, "bridge", None)
+        st = getattr(self.ctx.model, "dosing_flow", None)
+        if bridge is None or st is None:
+            return
+
+        def _done(code, dtype, data):
+            """快照应答（**网络线程**）：写回 model 后投递 UI 刷新。"""
+            from . import bson
+            try:
+                doc = bson.decode(data) if dtype == proto.DATATYPE_BSON \
+                    else {}
+            except ValueError:
+                return
+            if doc.get(proto.KEY_DF_ONLINE) is None \
+                    and doc.get(proto.KEY_DF_INSTANT) is None:
+                return
+            st.apply(doc)
+            bridge.run_in_ui(self._render_dosing_flow)
+
+        bridge.request(proto.CMD_DOSING_FLOW_SNAPSHOT, None,
+                       on_done=_done, timeout=5.0)
+
+    def on_enter(self):
+        """切到本页：拉一次加药流量计快照（不依赖周期推送的首帧时机）。"""
+        self._request_dosing_snapshot()
 
     # ==================================================================
     #                          进水泵控制
@@ -3207,6 +3323,8 @@ class FlowPage(Page):
     def refresh(self):
         self._render_flow()
         self._render_pump()
+        # 加药流量计卡（2026-12-03）：从 model.dosing_flow 取最新推送。
+        self._render_dosing_flow()
         self._trend_feed()
         self._trend_hint.setText(
             "" if self._trend.is_following()

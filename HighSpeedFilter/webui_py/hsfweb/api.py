@@ -30,6 +30,11 @@
     POST  /api/digital/snapshot    请求数字量快照
     POST  /api/valve/control       阀开/关
     POST  /api/valve/snapshot      请求阀快照
+    POST  /api/smart-valve/control 智能执行器阀位控制 {index,pos}（0x011E 转发）
+    POST  /api/smart-valve/snapshot 智能执行器快照（0x011D 转发）
+    POST  /api/dosing-flow/snapshot  加药流量计快照（0x011F 转发）
+    POST  /api/dosing-valve/snapshot 加药调节阀快照（0x0120 转发）
+    POST  /api/dosing-valve/control  加药调节阀开度 {pos}（0x0121 转发）
     POST  /api/pump/control        进水泵开关
     POST  /api/pump/snapshot       进水泵快照
     POST  /api/turbidity/snapshot  浊度仪快照
@@ -243,7 +248,10 @@ PAGE_TOPICS = {
     PAGE_HOME: [proto.TOPIC_VFD_STATUS, proto.TOPIC_TEMPHUM_STATUS,
                 proto.TOPIC_AI_STATUS, proto.TOPIC_FLOWMETER_STATUS,
                 proto.TOPIC_TURBIDITY_STATUS, proto.TOPIC_PUMP_STATUS,
-                proto.TOPIC_DIGITAL_STATUS, proto.TOPIC_VALVE_STATUS],
+                proto.TOPIC_DIGITAL_STATUS, proto.TOPIC_VALVE_STATUS,
+                # [加药卡片 2026-12-05] 首页加药卡（瞬时/平均/总累计）的
+                # 数据源；漏订 = 卡恒 "--"。
+                proto.TOPIC_DOSING_FLOW_STATUS],
     PAGE_MONITOR_DIGITAL: [proto.TOPIC_DIGITAL_STATUS],
     PAGE_MONITOR_ANALOG: [proto.TOPIC_AI_STATUS],
     PAGE_MONITOR_VFD: [proto.TOPIC_VFD_STATUS],
@@ -251,8 +259,19 @@ PAGE_TOPICS = {
     PAGE_MONITOR_WATER: [proto.TOPIC_TURBIDITY_STATUS],
     #: [2026-11-22] 流量页 = 流量计 + 进水泵两个主题；趋势只画流量。
     PAGE_MONITOR_FLOW: [proto.TOPIC_FLOWMETER_STATUS,
-                        proto.TOPIC_PUMP_STATUS],
-    PAGE_MONITOR_VALVE: [proto.TOPIC_VALVE_STATUS],
+                        proto.TOPIC_PUMP_STATUS,
+                        proto.TOPIC_DOSING_FLOW_STATUS],
+    # [加药系统 2026-12-03] 页 18 新增「加药流量计 · K24」卡 ⇒ 该页再订
+    # 加药流量计主题（单一事实源在这里，page18_flow.js 只读本表；
+    # 漏一个主题 = 对应卡永远没数据）。
+    # [2026-12-02 智能执行器] 页 7 新增「智能执行器（485 阀位控制）」区块
+    # ⇒ 该页订阅 = 电动球阀 + 智能执行器两个主题（单一事实源在这里，
+    # page07.js 只读本表；漏一个主题 = 对应区块永远没数据）。
+    # [加药系统 2026-12-03] 页 7 再加「加药调节阀（485 角度控制）」卡 ⇒
+    # 订阅集三主题。
+    PAGE_MONITOR_VALVE: [proto.TOPIC_VALVE_STATUS,
+                         proto.TOPIC_SMART_VALVE_STATUS,
+                         proto.TOPIC_DOSING_VALVE_STATUS],
     # [相机页 2026-11-19] 只订相机主题 ⇒ **只有打开相机页才会让服务端推
     # 画面**（服务端按订阅门控：没人订阅时一帧都不推）。
     PAGE_MONITOR_CAMERA: [proto.TOPIC_CAMERA_FRAME],
@@ -263,7 +282,12 @@ PAGE_TOPICS = {
 #: 外 ⇒ 网页端「应用运行保护」恒回 400「section 必须是…之一」（2026-11-15
 #: 起就在，实锅：手机浏览器 E2E 实测抓到——webui_check 没测过这条 HTTP
 #: 通路）。服务端对键仍逐节 fail-closed，放行节名不放松键校验。
-CONFIG_SECTIONS = ("collect", "storage", "login", "auto", "camera", "protect")
+#: [smart_valves 2026-12-03 补] 智能执行器配置节（faultStop；键校验在
+#: 服务端逐键 fail-closed，这里只放行节名）。
+#: [device_guard 2026-12-03 补] 设备掉线保护节（12 设备 × stop/block）；
+#: 同样只放行节名，键校验在服务端逐键 fail-closed。
+CONFIG_SECTIONS = ("collect", "storage", "login", "auto", "camera", "protect",
+                   "smart_valves", "device_guard")
 
 #: 「现读快照」端点的上游等待上限（秒）。
 #:
@@ -272,6 +296,16 @@ CONFIG_SECTIONS = ("collect", "storage", "login", "auto", "camera", "protect")
 #: 的窗口里重试，一次现读把整个窗口吃掉的话，后面就没有重试机会了
 #: （2026-11-13 第 3 轮验收：上游一拍的卡顿 ⇒ 阀/DO/泵的回读轮询直接超时
 #: 判失败）。超时后走**推送态回落**（_cached_*），数据同源、值不编造。
+
+#: 加药两台快照（0x011F/0x0120）的上游等待上限（秒）。
+#:
+#: [为什么单独放宽 2026-12-05] K24 一次"现读"要读主数据+信息区多个 485
+#: 块，路 B 上流量计/两台浊度/调节阀同时在轮转（事务间隙 200ms）⇒ 实测
+#: 一次快照 2.5s；网页端 SSE/轮询叠载后顶穿 4s 通用阈值 ⇒ 504
+#: （webui_check「加药流量计快照 ok=true」连红）。放宽到 10s 仍会在设备真
+#: 离线时失败/回落推送态，不掩盖故障。
+DOSING_SNAPSHOT_TIMEOUT_S = 10.0
+
 SNAPSHOT_TIMEOUT_S = 4.0
 
 #: 变频器参数（0x011B）的上游等待上限（秒）。
@@ -568,6 +602,8 @@ class Router(object):
                 return await self._set_mode(request, session)
         if path == "/api/auto/control" and method == "POST":
             return await self._auto_control(request, session)
+        if path == "/api/valve/autotune" and method == "POST":
+            return await self._valve_autotune(request, session)
 
         # ---- 控制类（设备控制位 + 自动模式闸）----
         if path == "/api/vfd/control" and method == "POST":
@@ -595,10 +631,22 @@ class Router(object):
             return await self._valve_control(request, session)
         if path == "/api/valve/snapshot" and method == "POST":
             return await self._valve_snapshot(session)
+        # ---- 智能执行器（0x011D / 0x011E；2026-12-02 接入）----
+        if path == "/api/smart-valve/control" and method == "POST":
+            return await self._smart_valve_control(request, session)
+        if path == "/api/smart-valve/snapshot" and method == "POST":
+            return await self._smart_valve_snapshot(session)
         if path == "/api/pump/control" and method == "POST":
             return await self._pump_control(request, session)
         if path == "/api/pump/snapshot" and method == "POST":
             return await self._pump_snapshot(session)
+        # ---- 加药系统（0x011F / 0x0120 / 0x0121；2026-12-03 接入）----
+        if path == "/api/dosing-flow/snapshot" and method == "POST":
+            return await self._dosing_flow_snapshot(session)
+        if path == "/api/dosing-valve/snapshot" and method == "POST":
+            return await self._dosing_valve_snapshot(session)
+        if path == "/api/dosing-valve/control" and method == "POST":
+            return await self._dosing_valve_control(request, session)
         if path == "/api/turbidity/snapshot" and method == "POST":
             return await self._turbidity_snapshot(session)
         if path == "/api/flowmeter/snapshot" and method == "POST":
@@ -1021,6 +1069,23 @@ class Router(object):
         out.update(self.hub.model.mode_json())
         return json_response(out)
 
+    async def _valve_autotune(self, request, session):
+        """调节阀 PID 自动整定（两步：start / status；0x0123）。"""
+        self._require_perm(session, proto.PERM_AUTO_CONTROL)
+        self._require_ready()
+        doc = request.json(default={}) or {}
+        device = str(doc.get("device") or "")
+        if device not in ("inletValve", "dosingValve"):
+            raise HttpError(400, "device 必须是 inletValve 或 dosingValve")
+        action = str(doc.get("action") or "start")
+        if action not in ("start", "status"):
+            raise HttpError(400, "action 必须是 start 或 status")
+        result = await self.hub.request(
+            proto.CMD_VALVE_AUTOTUNE,
+            {"device": device, "action": action}, timeout=10.0)
+        return json_response(_with_ok(result))
+
+
     async def _auto_control(self, request, session):
         """自动运行控制：{"op":1..4} 或 {"on":bool,"autoMode"?:id}。
 
@@ -1420,6 +1485,204 @@ class Router(object):
         return json_response(_with_ok(result))
 
     # ==================================================================
+    #                    智能执行器（0x011D / 0x011E；2026-12-02）
+    # ==================================================================
+    async def _smart_valve_snapshot(self, session):
+        """智能执行器快照（0x011D 现读；页 7「智能执行器」区块取数）。
+
+        [超时回落推送态] 与阀/泵同款：现读超时 ⇒ 回落 TOPIC_SMART_VALVE_STATUS
+        的推送态（**新鲜才给**，不拿陈旧值糊弄；否则照旧抛超时）。
+        [老服务端不洗白] 上游没有 0x011D ⇒ hub.request 拿到空应答/否定
+        包络 ⇒ `_with_ok` 原样回 ok:false + err（前端显示原因，不假成功）。
+        """
+        self._require_view(session)
+        self._require_ready()
+        try:
+            result = await self.hub.request(proto.CMD_SMART_VALVE_SNAPSHOT,
+                                            None, timeout=SNAPSHOT_TIMEOUT_S)
+        except TimeoutError:
+            cached = self._cached_smart_valve_json()
+            if cached is None:
+                raise
+            return json_response(cached)
+        if result and proto.KEY_SV_COUNT in result:
+            self.hub.model.smart_valve.apply(result)
+            self.hub.broadcast("smartvalve",
+                               self.hub.model.smart_valve.to_json())
+        return json_response(_with_ok(result))
+
+    def _cached_smart_valve_json(self):
+        """智能执行器的推送态（新鲜才给；否则 None）。"""
+        sv = self.hub.model.smart_valve
+        if not sv.is_fresh():
+            return None
+        doc = {"ok": True, "cached": True, proto.KEY_SV_COUNT: sv.count}
+        for index, item in sv.items.items():
+            for key, value in item.items():
+                doc[(proto.SV_KEY_PREFIX_FMT % index) + str(key)] = value
+        return doc
+
+    async def _smart_valve_control(self, request, session):
+        """智能执行器阀位控制：{"index":int, "pos":0..100}。
+
+        [控制闸与 /api/valve/control 同口径] 未连接 → 503「未连接服务端」
+        （_control_gate 第一道）；自动模式 → 403 两态文案；无设备控制位 →
+        403 DENIED_TEXT 原文。**服务端仍终审**（自动模式拒 / 报警锁存未解
+        时只拒"开度增大" / 未配置·离线拒——web 这道是下限，少走一次 485 往返）。
+        [载荷 fail-closed] index 非整数/负数/超出已知台数、pos 非数值/越界
+        一律 400，绝不把野值发给上游。
+        [超时是显式失败，不是 500] Python 3.9 上内建 TimeoutError 与
+        asyncio.TimeoutError 不同类（3.11 才合一）⇒ httpd 的 504 分支接不住
+        ⇒ 就地转 ok:false 包络，前端把原因显示在状态行。
+        """
+        self._control_gate(session)
+        self._require_perm(session, proto.PERM_DEVICE_CONTROL)
+        doc = request.json(default={}) or {}
+        index = _require_int(doc, proto.KEY_SV_INDEX, default=None)
+        if index is None or index < 0:
+            raise HttpError(400, "index 必须是非负整数（执行器号）")
+        # 已知台数时夹住越界请求（没有推送态时放行给服务端终审——台数
+        # 是配置事实，web 不该用「没见过」当「不存在」）。
+        known = self.hub.model.smart_valve.count
+        if known > 0 and index >= known:
+            raise HttpError(400, "index 超出范围（当前 %d 台，合法 0~%d）"
+                            % (known, known - 1))
+        if proto.KEY_SV_POS not in doc:
+            raise HttpError(400, "缺 pos 字段（目标开度 0~100）")
+        raw_pos = doc.get(proto.KEY_SV_POS)
+        if isinstance(raw_pos, bool):
+            raise HttpError(400, "pos 必须是数字（0~100）")
+        try:
+            pos = float(raw_pos)
+        except (TypeError, ValueError):
+            raise HttpError(400, "pos 必须是数字（0~100）")
+        if not proto.SV_POS_MIN <= pos <= proto.SV_POS_MAX:
+            raise HttpError(400, "pos 超出范围（0~100）")
+        payload = {proto.KEY_SV_INDEX: index, proto.KEY_SV_POS: pos}
+        self.log.info("智能执行器控制：%d 号 → %.1f%%（%s）"
+                      % (index, pos, session.user))
+        try:
+            result = await self.hub.request(proto.CMD_SMART_VALVE_CONTROL,
+                                            payload, timeout=12.0)
+        except TimeoutError as exc:
+            return json_response({"ok": False,
+                                  "err": "智能执行器命令超时：%s" % exc})
+        if result and proto.KEY_SV_COUNT in result:
+            # 应答带全量快照 ⇒ 立即落模广播（前端「3s 不被旧帧拉回」自己管）。
+            self.hub.model.smart_valve.apply(result)
+            self.hub.broadcast("smartvalve",
+                               self.hub.model.smart_valve.to_json())
+        return json_response(_with_ok(result))
+
+    # ==================================================================
+    #                    加药系统（0x011F / 0x0120 / 0x0121；2026-12-03）
+    # ==================================================================
+    def _cached_dosing_flow_json(self):
+        """加药流量计的推送态（新鲜才给；否则 None）。"""
+        st = self.hub.model.dosing_flow
+        if not st.is_fresh():
+            return None
+        doc = dict(st.to_json())
+        doc["ok"] = True
+        doc["cached"] = True
+        return doc
+
+    def _cached_dosing_valve_json(self):
+        """加药调节阀的推送态（新鲜才给；否则 None）。"""
+        st = self.hub.model.dosing_valve
+        if not st.is_fresh():
+            return None
+        doc = dict(st.to_json())
+        doc["ok"] = True
+        doc["cached"] = True
+        return doc
+
+    async def _dosing_flow_snapshot(self, session):
+        """加药流量计快照（0x011F 现读；页 18「加药流量计 · K24」卡取数）。
+
+        [超时回落推送态] 与阀/泵同款：现读超时 ⇒ 回落
+        TOPIC_DOSING_FLOW_STATUS 的推送态（**新鲜才给**，不拿陈旧值糊弄；
+        否则照旧抛超时）。
+        [老服务端不洗白] 上游没有 0x011F（server_py 并行施工 / C 端本批
+        不做）⇒ hub.request 拿到空应答/否定包络 ⇒ `_with_ok` 原样回
+        ok:false + err（前端显示原因，不假成功）。
+        """
+        self._require_view(session)
+        self._require_ready()
+        try:
+            result = await self.hub.request(proto.CMD_DOSING_FLOW_SNAPSHOT,
+                                            None, timeout=DOSING_SNAPSHOT_TIMEOUT_S)
+        except TimeoutError:
+            cached = self._cached_dosing_flow_json()
+            if cached is None:
+                raise
+            return json_response(cached)
+        if result and result.get(proto.KEY_OK) is not False:
+            self.hub.model.dosing_flow.apply(result)
+            self.hub.broadcast("dosingflow",
+                               self.hub.model.dosing_flow.to_json())
+        return json_response(_with_ok(result))
+
+    async def _dosing_valve_snapshot(self, session):
+        """加药调节阀快照（0x0120 现读；页 7「加药调节阀」卡取数）。"""
+        self._require_view(session)
+        self._require_ready()
+        try:
+            result = await self.hub.request(proto.CMD_DOSING_VALVE_SNAPSHOT,
+                                            None, timeout=DOSING_SNAPSHOT_TIMEOUT_S)
+        except TimeoutError:
+            cached = self._cached_dosing_valve_json()
+            if cached is None:
+                raise
+            return json_response(cached)
+        if result and result.get(proto.KEY_OK) is not False:
+            self.hub.model.dosing_valve.apply(result)
+            self.hub.broadcast("dosingvalve",
+                               self.hub.model.dosing_valve.to_json())
+        return json_response(_with_ok(result))
+
+    async def _dosing_valve_control(self, request, session):
+        """加药调节阀控制：{"pos":0..100}（0x0121 转发）。
+
+        [控制闸与 /api/smart-valve/control 同口径] 未连接 → 503；
+        自动模式 → 403 两态文案；无设备控制位 → 403 DENIED_TEXT 原文。
+        报警锁存（"开度增大"拦截）由**服务端**终审（与智能执行器同款：
+        web 这道是下限，闸门顺序 = 自动模式 → 权限 → 解析 → 离线/停用 →
+        报警锁存 → set_position，全在上游）。
+        [载荷 fail-closed] pos 非数值/越界一律 400，绝不把野值发给上游。
+        [超时是显式失败] Python 3.9 上内建 TimeoutError 与 asyncio.
+        TimeoutError 不同类 ⇒ 就地转 ok:false 包络（前端显示在状态行）。
+        """
+        self._control_gate(session)
+        self._require_perm(session, proto.PERM_DEVICE_CONTROL)
+        doc = request.json(default={}) or {}
+        if proto.KEY_DOSING_POS not in doc:
+            raise HttpError(400, "缺 pos 字段（目标开度 0~100）")
+        raw_pos = doc.get(proto.KEY_DOSING_POS)
+        if isinstance(raw_pos, bool):
+            raise HttpError(400, "pos 必须是数字（0~100）")
+        try:
+            pos = float(raw_pos)
+        except (TypeError, ValueError):
+            raise HttpError(400, "pos 必须是数字（0~100）")
+        if not proto.DOSING_POS_MIN <= pos <= proto.DOSING_POS_MAX:
+            raise HttpError(400, "pos 超出范围（0~100）")
+        payload = {proto.KEY_DOSING_POS: pos}
+        self.log.info("加药调节阀控制：→ %.1f%%（%s）" % (pos, session.user))
+        try:
+            result = await self.hub.request(proto.CMD_DOSING_VALVE_CONTROL,
+                                            payload, timeout=12.0)
+        except TimeoutError as exc:
+            return json_response({"ok": False,
+                                  "err": "加药调节阀命令超时：%s" % exc})
+        if result and result.get(proto.KEY_OK) is not False:
+            # 应答带全量快照 ⇒ 立即落模广播（滑块 3s 免拉回窗口前端自管）。
+            self.hub.model.dosing_valve.apply(result)
+            self.hub.broadcast("dosingvalve",
+                               self.hub.model.dosing_valve.to_json())
+        return json_response(_with_ok(result))
+
+    # ==================================================================
     #                    进水泵（0x0113 / 0x0114）
     # ==================================================================
     async def _pump_control(self, request, session):
@@ -1499,8 +1762,11 @@ class Router(object):
     def _history_params(self, request, for_export):
         """解析历史查询参数（键名与 proto.HIST_KEY_* 同字面）。"""
         doc = {}
+        # [2026-12-05] 历史页只接受能装进单帧的 40 行（协议硬上限仍 50，
+        # 但 28 列 × 50 行 BSON 超 16KB）⇒ 超限请求在这里就夹到 40，
+        # 避免「请求 50、服务端回 40」导致网页分页步进不一致。
         limit = _int_arg(request, "limit", proto.HISTORY_PAGE_DEFAULT,
-                         proto.HISTORY_PAGE_MIN, proto.HISTORY_PAGE_MAX)
+                         proto.HISTORY_PAGE_MIN, proto.HISTORY_PAGE_FIT)
         offset = _int_arg(request, "offset", 0, 0, 2 ** 31)
         doc[proto.HIST_KEY_OFFSET] = offset
         doc[proto.HIST_KEY_LIMIT] = limit
@@ -1913,6 +2179,15 @@ class Router(object):
         if section not in CONFIG_SECTIONS:
             raise HttpError(400, "section 必须是 %s 之一"
                             % "/".join(CONFIG_SECTIONS))
+        # [加药周期越界 fail-closed 2026-12-03] 服务端对加药两个周期键是
+        # max(200, min(60000, v)) 夹取（load 同界）⇒ 直接调 API 传 100 会
+        # 拿到 ok=true、回读却被夹到 200 的「假成功」。网页验收要求接口层
+        # 显式拒绝越界值（200~60000）；界面自己已钳制（clampCollectPoll），
+        # 这里拦的是直接调用。其余键仍原样转发（服务端逐键 fail-closed）。
+        if section == "collect":
+            err = _collect_dosing_poll_error(body)
+            if err:
+                return json_response({"ok": False, "err": err})
         # 原样转发（含 section 键）；服务端按出现的键逐个应用、未出现的
         # 保持原值（部分更新）；非法键服务端 fail-closed 报错，透传其 err。
         self.log.info("配置写入（%s）：%s"
@@ -2134,6 +2409,30 @@ def _require_bool(value):
     if isinstance(value, bool):
         return value
     raise HttpError(400, "字段必须是布尔值（true/false）")
+
+
+def _collect_dosing_poll_error(body):
+    """collect 节加药两个周期的类型/范围校验（Web 层 fail-closed）。
+
+    [为什么 Web 层也拦] 服务端对这两个键是夹取（max(200, min(60000, v))，
+    与 load 的 200~60000 同界）⇒ SET 传 100 会回 ok=true、回读却是 200
+    （假成功）。验收判据要求接口层显式拒绝越界值；界面自身已钳制，
+    这里只拦直接调用。返回错误文案（空串 = 放行）。
+    """
+    for key in (proto.CFGK_DOSING_FLOW_POLL_MS,
+                proto.CFGK_DOSING_VALVE_POLL_MS):
+        if key not in body:
+            continue
+        value = body.get(key)
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            return "%s 需要 int 毫秒（%d~%d）" % (
+                key, proto.DOSING_POLL_MS_MIN, proto.DOSING_POLL_MS_MAX)
+        if value < proto.DOSING_POLL_MS_MIN \
+                or value > proto.DOSING_POLL_MS_MAX:
+            return "%s 越界：%r（允许 %d~%d 毫秒）" % (
+                key, value, proto.DOSING_POLL_MS_MIN,
+                proto.DOSING_POLL_MS_MAX)
+    return ""
 
 
 def _with_ok(result):

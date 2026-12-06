@@ -16,6 +16,27 @@
  * [告警只显示不判断] 超没超时（20s）、算不算故障全在服务端算；
  * 客户端只复述服务端给的文案（「阀名 告警：文字」→ 状态行 + 横幅）。
  *
+ * [智能执行器区块 2026-12-02] 6 路阀卡下方新增「智能执行器（485 阀位控制）」
+ * 区块（**有 count 才显示**——老服务端/未配置时整块隐藏，不留空架子）：
+ *   · 每台：名称 + 状态徽标（复用阀的 state/tone 口径）+ 当前开度 +
+ *     range 0..100 滑块 + 目标提示（target=-1 = 无目标 → "--"）；
+ *   · 拖动中只更新显示，change 与 250ms 去抖共用一个发送器（合并成一帧
+ *     POST /api/smart-valve/control {index,pos}）；
+ *   · 命令后 3s 内不被旧 SSE 拉回（行程 ~10s 期间服务端 pos 还在老地方，
+ *     周期帧若直写滑块会把目标拽回原位——故有 pending 窗口）；
+ *   · 离线/未配置/控制闸（未连接·自动模式·权限）一律置灰；权限与模式
+ *     闸走 HSF.controlBlockedReason（后端 auth.check_control_gate 终审）。
+ *
+ * [加药调节阀卡 2026-12-03] 智能执行器区块之后新增（单台常驻，不按 count
+ * 建——老服务端/未配置时保留卡片并显示「未配置/无数据」提示）：
+ *   · 名称 + 状态徽标 + 当前开度大字（% 与 °）+ 0..100% 滑块（与智能
+ *     执行器**同款**：松手/change 与 250ms 去抖合并成一帧、命令后 3s 不
+ *     被旧遥测拉回、渐变整条同色 32 档）+ 目标/提示恒占位行；
+ *   · 控制发 POST /api/dosing-valve/control {pos}（0x0121；报警锁存
+ *     「开度增大拦截」由服务端终审）；控制闸沿用 HSF.controlBlockedReason；
+ *   · 数据源 = TOPIC_DOSING_VALVE_STATUS（SSE dosingvalve 事件）+ 入页
+ *     POST /api/dosing-valve/snapshot（0x0120 现读）。
+ *
  * [色板] 状态色义对齐参考（已开绿/已关灰蓝/动作中橙/故障红/未配置浅灰），
  * 色值取 theme.css 语义令牌（深色登记表），不散写十六进制字面量。
  */
@@ -60,7 +81,10 @@
     topics: function () {
       var t = (HSF.registry && HSF.registry.pageTopics &&
                HSF.registry.pageTopics["7"]) || [];
-      return t.length ? t : [0x00010007];
+      /* 兜底 = 电动球阀 + 智能执行器 + 加药调节阀（2026-12-03；与
+       * api.PAGE_TOPICS[7] 同集——单一事实源在后端，这里只是后端注册表
+       * 缺失时的兜底）。 */
+      return t.length ? t : [0x00010007, 0x0001000D, 0x0001000F];
     },
     mount: function (host, ctx) { mountPage(host, ctx); },
     unmount: function () {
@@ -153,6 +177,316 @@
     };
   }
 
+  /** 智能执行器单台卡片（名称/徽标/当前开度/滑块/目标提示；恒占位提示行）。
+   *
+   * :param onRequest: function(index) —— 滑块 input/change 时调（mountPage
+   *   传进来的是「250ms 去抖发送器」；拖动期间一串 input 被合并成一帧）。
+   */
+  function makeSmartCard(index, onRequest) {
+    var dot = HSF.el("span.valve-dot");
+    var name = HSF.el("span.valve-name", { text: "智能执行器" + (index + 1) });
+    var badge = HSF.el("span.valve-badge", { text: "未配置" });
+    var bus = HSF.el("span.sv-bus", { text: "" });
+    var top = HSF.el("div.valve-top", null, [dot, name, badge]);
+
+    /* 当前开度（服务端回读反馈；无数据显示 "--"，不编 0%）。 */
+    var posNum = HSF.el("span.sv-pos", { text: "--" });
+    var posRow = HSF.el("div.sv-row", null, [
+      HSF.el("span.fb-label", { text: "当前开度：" }), posNum,
+      HSF.el("span.sv-unit.caption", { text: "%" }), bus,
+    ]);
+
+    /* 滑块（0..100；step 0.5 与服务端 1 位小数同口径）。 */
+    var slider = HSF.el("input.sv-slider", {
+      type: "range", min: "0", max: "100", step: "0.5",
+    });
+    var targetNum = HSF.el("span.sv-target", { text: "--" });
+    var sliderRow = HSF.el("div.sv-row", null, [slider, targetNum]);
+
+    /* 目标提示（恒占位：行高固定 ⇒ 拖动/刷新不跳）。 */
+    var hint = HSF.el("div.sv-hint", { text: "" });
+
+    var root = HSF.el("div.card.sv-card", null,
+                      [top, posRow, sliderRow, hint]);
+
+    /* ---- 拖动/待发状态（命令后 3s 内不被旧 SSE 拉回） ---- */
+    var drag = null;            /* 拖动中的临时值（input 期间非 null） */
+    var pending = null;         /* 最近一次意图/命令的目标值 */
+    var pendingUntil = 0;       /* 命令后 3s 免拉回窗口（epoch ms） */
+
+    /* ---- 滑块渐变（2026-12-03·与搅拌泵/变频器滑条同观感）----
+     * 轨道+手柄**整条一个当前值色**（CSS 变量 --sv-current，theme.css 的
+     * .sv-slider 轨/钮共用它），颜色随当前值在蓝→绿→橙→红里连续变化；
+     * 开度阈值域就是 0..100 本身。量化 32 档 ⇒ 只有跨档才写 DOM（拖动时
+     * 不逐格改样式，与桌面 SPEED_GRADIENT_STEPS / VFD 页 syncBand 同口径）。
+     * [disabled 灰] theme.css 的 :disabled 分支优先级更高，照旧盖过本色。 */
+    var bandNow = null;
+    function syncBand(value) {
+      var v = Number(value);
+      var color = null;
+      if (isFinite(v)) {
+        var t = v < 0 ? 0 : (v > 100 ? 1 : v / 100);
+        t = Math.round(t * 32) / 32;          /* 32 档量化 */
+        color = HSF.gradientColor(t * 100, 0, 100);
+      }
+      if (!color) color = "var(--accent-line)";
+      if (color === bandNow) return;          /* 同档早退，零 DOM 写 */
+      bandNow = color;
+      slider.style.setProperty("--sv-current", color);
+    }
+
+    function setPercent(node, value) {
+      var text = (typeof value === "number" && isFinite(value))
+        ? value.toFixed(1) + "%" : "--";
+      if (node.textContent !== text) node.textContent = text;
+    }
+    function intend(value) {
+      pending = value;
+      pendingUntil = Date.now() + 3000;
+    }
+    slider.addEventListener("input", function () {
+      drag = Number(slider.value);
+      intend(drag);
+      setPercent(targetNum, drag);          /* 拖动中只更新显示 */
+      syncBand(drag);                       /* 拖动中的实时值同档着色 */
+      if (onRequest) onRequest(index);      /* 去抖发送（合并成一帧） */
+    });
+    slider.addEventListener("change", function () {
+      drag = null;                          /* 手已松开，意图仍在窗口里 */
+      intend(Number(slider.value));
+      if (onRequest) onRequest(index);      /* 与 input 共用去抖 ⇒ 一帧 */
+    });
+
+    return {
+      root: root,
+      nameText: function () { return name.textContent; },
+      /** 真正发出命令时刷新 3s 免拉回窗口（从发送时刻起算）。 */
+      markSent: function (value) {
+        pending = value;
+        pendingUntil = Date.now() + 3000;
+      },
+      /** 命令没生效（err）⇒ 清掉意图，滑块回到服务端真值。 */
+      clearPending: function () { pending = null; pendingUntil = 0; },
+      sliderNode: function () { return slider; },
+      apply: function (item, blockedReason) {
+        item = item || {};
+        var usable = !!(item.ready && item.online);
+        var tone = item.tone || "unknown";
+
+        setText(name, item.name || ("智能执行器" + (index + 1)));
+        setText(badge, item.stateText || "状态未知");
+        badge.style.backgroundColor =
+          usable ? (TONE_COLOR[tone] || TONE_COLOR.unknown)
+                 : TONE_COLOR.unconfigured;
+        dot.classList.toggle("lit",
+          usable && (tone === "open" || tone === "moving" ||
+                     tone === "fault"));
+        /* 站号/总线小注（"485-B #6"）；缺键不显示。 */
+        var busText = "";
+        if (item.bus) busText = "485-" + String(item.bus).toUpperCase();
+        if (typeof item.unit === "number" && item.unit > 0) {
+          busText += " #" + item.unit;
+        }
+        setText(bus, busText);
+
+        /* 当前开度恒显示服务端反馈（不拿本地目标冒充实测值）。 */
+        setPercent(posNum,
+          usable && typeof item.pos === "number" ? item.pos : null);
+
+        /* 滑块值：拖动/待发窗口内不写 slider.value（不与用户的手打架，
+         * 也不被行程期的旧 pos 帧拽回）；其余时候跟随服务端 target
+         * （无目标回落 pos，再没有则保持原值）。 */
+        var now = Date.now();
+        var want = (drag !== null) ? drag
+          : (pending !== null && now < pendingUntil) ? pending : null;
+        if (want === null) {
+          var follow = (usable && typeof item.target === "number")
+            ? item.target
+            : (usable && typeof item.pos === "number" ? item.pos
+               : Number(slider.value));
+          if (Number(slider.value) !== follow) slider.value = String(follow);
+        }
+        setPercent(targetNum, want !== null ? want
+          : (usable && typeof item.target === "number" ? item.target : null));
+        /* 滑块值落定（回显跟随/拖动/待发）⇒ 按当前值重算档位色（同档早退）。 */
+        syncBand(Number(slider.value));
+
+        /* 目标提示：故障/状态说明优先（服务端给停用项发 text="已停用"），
+         * 其次把滑块语义说清。 */
+        var hint2 = item.text || "";
+        if (!item.ready) {
+          hint2 = hint2 || "未配置/已停用（服务端 smart_valves.items）";
+        } else if (!item.online) {
+          hint2 = "从站失联（485 无应答）";
+        } else if (!hint2) {
+          hint2 = typeof item.target === "number"
+            ? "拖动滑块设定目标开度（0%~100%）"
+            : "无目标（拖动滑块设定）";
+        }
+        setText(hint, hint2);
+
+        /* 置灰：未配置 / 离线 / 控制闸（未连接·自动模式·权限）。 */
+        slider.disabled = !usable || !!blockedReason;
+      },
+    };
+  }
+
+  /** 加药调节阀单卡（2026-12-03；485 角度控制，0~100% ⇔ 0~90°）。
+   *
+   * [与智能执行器卡同款骨架] 名称/徽标/当前开度/滑块/恒占位提示行 +
+   * 250ms 去抖 + 3s 免拉回 + 渐变 32 档；差异：单台（无 index）、开度
+   * 大字带角度（% 与 °）、无目标回落当前开度（协议无 -1 目标键时）。
+   *
+   * :param onControl: function() —— 滑块 input/change 时调（mountPage
+   *   传「250ms 去抖发送器」）。
+   */
+  function makeDosingCard(onControl) {
+    var dot = HSF.el("span.valve-dot");
+    var name = HSF.el("span.valve-name", { text: "加药调节阀" });
+    var badge = HSF.el("span.valve-badge", { text: "未配置" });
+    var bus = HSF.el("span.sv-bus", { text: "" });
+    var top = HSF.el("div.valve-top", null, [dot, name, badge]);
+
+    /* 当前开度大字：% 与 °（服务端反馈；无数据显示 "--"）。 */
+    var posNum = HSF.el("span.sv-pos", { text: "--" });
+    var posUnit = HSF.el("span.sv-unit.caption", { text: "%" });
+    var degNum = HSF.el("span.sv-target", { text: "--" });
+    var posRow = HSF.el("div.sv-row", null, [
+      HSF.el("span.fb-label", { text: "当前开度：" }), posNum, posUnit,
+      HSF.el("span.fb-label", { text: "  (" }), degNum,
+      HSF.el("span.sv-unit.caption", { text: "°" }),
+      HSF.el("span.fb-label", { text: ")" }), bus,
+    ]);
+
+    /* 滑块（0..100；step 0.5 与服务端 1 位小数同口径）。 */
+    var slider = HSF.el("input.sv-slider", {
+      type: "range", min: "0", max: "100", step: "0.5",
+    });
+    var targetNum = HSF.el("span.sv-target", { text: "--" });
+    var sliderRow = HSF.el("div.sv-row", null, [slider, targetNum]);
+
+    /* 目标/提示行（恒占位：行高固定 ⇒ 拖动/刷新不跳）。 */
+    var hint = HSF.el("div.sv-hint", { text: "" });
+
+    var root = HSF.el("div.card.sv-card", null,
+                      [top, posRow, sliderRow, hint]);
+
+    /* ---- 拖动/待发状态（命令后 3s 内不被旧 SSE 拉回） ---- */
+    var drag = null;
+    var pending = null;
+    var pendingUntil = 0;
+
+    /* ---- 滑块渐变（与智能执行器同观感：整条一个当前值色，32 档量化）---- */
+    var bandNow = null;
+    function syncBand(value) {
+      var v = Number(value);
+      var color = null;
+      if (isFinite(v)) {
+        var t = v < 0 ? 0 : (v > 100 ? 1 : v / 100);
+        t = Math.round(t * 32) / 32;
+        color = HSF.gradientColor(t * 100, 0, 100);
+      }
+      if (!color) color = "var(--accent-line)";
+      if (color === bandNow) return;
+      bandNow = color;
+      slider.style.setProperty("--sv-current", color);
+    }
+
+    function setPercent(node, value) {
+      var text = (typeof value === "number" && isFinite(value))
+        ? value.toFixed(1) + "%" : "--";
+      if (node.textContent !== text) node.textContent = text;
+    }
+    function intend(value) {
+      pending = value;
+      pendingUntil = Date.now() + 3000;
+    }
+    slider.addEventListener("input", function () {
+      drag = Number(slider.value);
+      intend(drag);
+      setPercent(targetNum, drag);
+      syncBand(drag);
+      if (onControl) onControl();
+    });
+    slider.addEventListener("change", function () {
+      drag = null;
+      intend(Number(slider.value));
+      if (onControl) onControl();
+    });
+
+    return {
+      root: root,
+      nameText: function () { return name.textContent; },
+      markSent: function (value) {
+        pending = value;
+        pendingUntil = Date.now() + 3000;
+      },
+      clearPending: function () { pending = null; pendingUntil = 0; },
+      sliderNode: function () { return slider; },
+      apply: function (item, blockedReason) {
+        item = item || {};
+        var usable = !!(item.ready && item.online);
+        var tone = item.tone || "unknown";
+
+        setText(badge, item.stateText || "状态未知");
+        badge.style.backgroundColor =
+          usable ? (TONE_COLOR[tone] || TONE_COLOR.unknown)
+                 : TONE_COLOR.unconfigured;
+        dot.classList.toggle("lit",
+          usable && (tone === "open" || tone === "moving" ||
+                     tone === "fault"));
+        /* 站号/总线小注（"485-B #8"）；缺键不显示。 */
+        var busText = "";
+        if (item.bus) busText = "485-" + String(item.bus).toUpperCase();
+        if (typeof item.unitId === "number" && item.unitId > 0) {
+          busText += " #" + item.unitId;
+        }
+        setText(bus, busText);
+
+        /* 当前开度：服务端反馈（% 与 °）；「不拿本地目标冒充实测值」。 */
+        var deg = (usable && typeof item.deg === "number") ? item.deg : null;
+        setPercent(posNum,
+          usable && typeof item.pos === "number" ? item.pos : null);
+        setText(posUnit, (usable && typeof item.pos === "number")
+          ? "%" : "");
+        var degText = (deg !== null) ? deg.toFixed(2) : "--";
+        if (degNum.textContent !== degText) degNum.textContent = degText;
+
+        /* 滑块值：拖动/待发窗口内不写 slider.value；其余时候跟随服务端
+         * target（无目标回落 pos）。 */
+        var now = Date.now();
+        var want = (drag !== null) ? drag
+          : (pending !== null && now < pendingUntil) ? pending : null;
+        if (want === null) {
+          var follow = (usable && typeof item.target === "number")
+            ? item.target
+            : (usable && typeof item.pos === "number" ? item.pos
+               : Number(slider.value));
+          if (Number(slider.value) !== follow) slider.value = String(follow);
+        }
+        setPercent(targetNum, want !== null ? want
+          : (usable && typeof item.target === "number" ? item.target : null));
+        syncBand(Number(slider.value));
+
+        /* 提示：故障/状态说明优先（停用项服务端发 text="已停用"）。 */
+        var hint2 = item.text || "";
+        if (!item.ready) {
+          hint2 = hint2 || "未配置/已停用（服务端 config 的 dosing.valve）";
+        } else if (!item.online) {
+          hint2 = "从站失联（485 无应答）";
+        } else if (!hint2) {
+          hint2 = typeof item.target === "number"
+            ? "拖动滑块设定目标开度（0%~100% ⇔ 0°~90°）"
+            : "无目标（拖动滑块设定）";
+        }
+        setText(hint, hint2);
+
+        /* 置灰：未配置 / 离线 / 控制闸（未连接·自动模式·权限）。 */
+        slider.disabled = !usable || !!blockedReason;
+      },
+    };
+  }
+
   function mountPage(host, ctx) {
     var store = HSF.store;
     var unsubs = [];
@@ -170,6 +504,27 @@
       grid.appendChild(card.root);
     }
 
+    /* ---- 智能执行器区块（2026-12-02；有 count 才显示） ---- */
+    var svCards = [];
+    var svGrid = HSF.el("div.sv-grid");
+    var svSection = HSF.el("div.sv-section.hidden", null, [
+      HSF.el("div.valve-head", null, [
+        HSF.el("span.page-head-sub.caption",
+               { text: "FC06 写目标阀位（0%~100%）· 行程期间滑块不被拉回" }),
+      ]),
+      svGrid,
+    ]);
+
+    /* ---- 加药调节阀区块（2026-12-03；单台常驻——未配置也留卡给提示） ---- */
+    var dvCard = makeDosingCard(dvScheduleSend);
+    var dvSection = HSF.el("div.sv-section", null, [
+      HSF.el("div.valve-head", null, [
+        HSF.el("span.page-head-sub.caption",
+               { text: "0%~100% ⇔ 0°~90° · 行程期间滑块不被拉回" }),
+      ]),
+      dvCard.root,
+    ]);
+
     HSF.replaceChildren(host);
     host.appendChild(HSF.el("div.valve-page", null, [
       HSF.el("div.valve-head", null, [
@@ -177,7 +532,7 @@
         HSF.el("span.page-head-sub.caption",
                { text: VALVE_COUNT + " 路 · 1 路输出 + 2 路到位反馈" }),
       ]),
-      gate, grid,
+      gate, grid, svSection, dvSection,
     ]));
 
     function connected() {
@@ -233,6 +588,117 @@
       }
     }
 
+    /* ---- 智能执行器：发送器（input/change 共用 250ms 去抖 ⇒ 一帧 POST） */
+    var svSenders = {};
+    function svScheduleSend(index) {
+      if (!svSenders[index]) {
+        svSenders[index] = HSF.debounce(function () {
+          svRequestControl(index);
+        }, 250);
+      }
+      svSenders[index]();
+    }
+
+    function svRequestControl(index) {
+      var card = svCards[index];
+      if (!card) return;
+      var value = Number(card.sliderNode().value);
+      if (!isFinite(value) || value < 0 || value > 100) return;
+      var reason = blockedReason();
+      if (reason) {
+        HSF.statusMessage("禁止操作：" + reason);
+        return;
+      }
+      var name = card.nameText();
+      card.markSent(value);                 /* 3s 免拉回窗口从发送起算 */
+      HSF.statusMessage(name + " → 目标开度 " + value.toFixed(1) + "%…");
+      HSF.api.smartValveControl({ index: index, pos: value })
+        .then(function (doc) {
+          if (doc && doc.ok) {
+            HSF.statusMessage(name + " 命令已受理（目标 " +
+              value.toFixed(1) + "%）");
+          } else {
+            card.clearPending();            /* 没生效 ⇒ 滑块回服务端真值 */
+            HSF.statusMessage(name + " 操作失败：" +
+              ((doc && doc.err) || "未知原因"));
+          }
+          renderSmart();
+        });
+    }
+
+    /* ---- 智能执行器：按 count 建卡 + 刷新（有 count 才显示整块） ---- */
+    function ensureSvCards(count) {
+      count = Math.max(0, Math.min(count | 0, 32));
+      while (svCards.length > count) {
+        svGrid.removeChild(svCards.pop().root);
+      }
+      while (svCards.length < count) {
+        var idx = svCards.length;
+        var svCard = makeSmartCard(idx, svScheduleSend);
+        svCards.push(svCard);
+        svGrid.appendChild(svCard.root);
+      }
+    }
+
+    function renderSmart() {
+      var doc = store.get("smartvalve") || {};
+      var count = doc.count | 0;
+      if (count <= 0) {
+        /* 老服务端 / 未配置 ⇒ 整块隐藏（不留空架子）。 */
+        svSection.classList.add("hidden");
+        ensureSvCards(0);
+        return;
+      }
+      svSection.classList.remove("hidden");
+      ensureSvCards(count);
+      var reason = blockedReason();
+      var items = doc.items || [];
+      for (var i = 0; i < svCards.length; i++) {
+        svCards[i].apply(items[i], reason);
+      }
+    }
+
+    /* ---- 加药调节阀：发送器（input/change 共用 250ms 去抖 ⇒ 一帧 POST） */
+    var dvSender = null;
+    function dvScheduleSend() {
+      if (!dvSender) {
+        dvSender = HSF.debounce(function () {
+          dvRequestControl();
+        }, 250);
+      }
+      dvSender();
+    }
+
+    function dvRequestControl() {
+      var value = Number(dvCard.sliderNode().value);
+      if (!isFinite(value) || value < 0 || value > 100) return;
+      var reason = blockedReason();
+      if (reason) {
+        HSF.statusMessage("禁止操作：" + reason);
+        return;
+      }
+      var name = dvCard.nameText();
+      dvCard.markSent(value);              /* 3s 免拉回窗口从发送起算 */
+      HSF.statusMessage(name + " → 目标开度 " + value.toFixed(1) + "%…");
+      HSF.api.dosingValveControl({ pos: value })
+        .then(function (doc) {
+          if (doc && doc.ok) {
+            HSF.statusMessage(name + " 命令已受理（目标 " +
+              value.toFixed(1) + "%）");
+          } else {
+            dvCard.clearPending();         /* 没生效 ⇒ 滑块回服务端真值 */
+            HSF.statusMessage(name + " 操作失败：" +
+              ((doc && doc.err) || "未知原因"));
+          }
+          renderDosing();
+        });
+    }
+
+    function renderDosing() {
+      var item = store.get("dosingvalve") || {};
+      dvCard.apply(item, blockedReason());
+    }
+
     /* ---- 刷新（model 是推送落地处；控制应答也经 hub 落模广播） ---- */
     function renderAll() {
       var doc = store.get("valve") || {};
@@ -261,14 +727,29 @@
     unsubs.push(store.on("alarm", onAlarm));
     unsubs.push(store.on("link", renderAll));
     unsubs.push(store.on("mode", renderAll));
+    /* 智能执行器：事件驱动 + 闸变化（模式/链路）也重绘（置灰跟随）。 */
+    unsubs.push(store.on("smartvalve", renderSmart));
+    unsubs.push(store.on("link", renderSmart));
+    unsubs.push(store.on("mode", renderSmart));
+    /* 加药调节阀：事件驱动 + 闸变化（模式/链路）也重绘（置灰跟随）。 */
+    unsubs.push(store.on("dosingvalve", renderDosing));
+    unsubs.push(store.on("link", renderDosing));
+    unsubs.push(store.on("mode", renderDosing));
 
     /* 入页拉一次快照（不依赖周期推送的首帧时机）。 */
     if (connected()) {
       HSF.api.valveSnapshot().then(function () { renderAll(); });
+      HSF.api.smartValveSnapshot().then(function () { renderSmart(); });
+      HSF.api.dosingValveSnapshot().then(function () { renderDosing(); });
     }
-    timers.push(setInterval(renderAll, 500));   /* 兜底重绘（同值早退） */
+    timers.push(setInterval(function () {
+      renderAll();
+      renderSmart();
+      renderDosing();
+    }, 500));                                    /* 兜底重绘（同值早退） */
 
     renderAll();
+    renderDosing();
     void ctx;
 
     activeUnmount = function () {

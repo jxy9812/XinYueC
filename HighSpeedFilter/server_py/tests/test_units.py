@@ -3597,7 +3597,12 @@ class TestHealthKind(unittest.TestCase):
         from hsfsrv import virtualdev
 
         class _Cfg(object):
-            pass
+            # [逐设备连接参数 2026-12-04] 健康地址现在走 cfg.device_serial
+            # （覆盖优先、缺键回落总线）⇒ 假 cfg 必须实现同一入口。
+            def device_serial(self, dev):
+                bus = (self.serial_b if str(dev).startswith(
+                    ("turbidity", "flowmeter", "dosing")) else self.serial)
+                return bus.port, bus.baudrate
 
         cfg = _Cfg()
         for attr in ("enable_vfd", "enable_temphum", "enable_flowmeter",
@@ -3698,7 +3703,12 @@ class TestVfdDeviceName(unittest.TestCase):
         from hsfsrv import app as app_mod
 
         class _Cfg(object):
-            pass
+            # [逐设备连接参数 2026-12-04] 健康地址现在走 cfg.device_serial
+            # （覆盖优先、缺键回落总线）⇒ 假 cfg 必须实现同一入口。
+            def device_serial(self, dev):
+                bus = (self.serial_b if str(dev).startswith(
+                    ("turbidity", "flowmeter", "dosing")) else self.serial)
+                return bus.port, bus.baudrate
 
         cfg = _Cfg()
         for attr in ("enable_vfd", "enable_temphum", "enable_flowmeter",
@@ -4083,7 +4093,12 @@ class TestHealthLogNoise(unittest.TestCase):
         from hsfsrv import app as app_mod
 
         class _Cfg(object):
-            pass
+            # [逐设备连接参数 2026-12-04] 健康地址现在走 cfg.device_serial
+            # （覆盖优先、缺键回落总线）⇒ 假 cfg 必须实现同一入口。
+            def device_serial(self, dev):
+                bus = (self.serial_b if str(dev).startswith(
+                    ("turbidity", "flowmeter", "dosing")) else self.serial)
+                return bus.port, bus.baudrate
 
         cfg = _Cfg()
         for attr in ("enable_vfd", "enable_temphum", "enable_flowmeter",

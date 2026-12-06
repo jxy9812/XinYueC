@@ -29,10 +29,23 @@
  *             用法：ValveCycleGui [--port COM17] [--baud 115200]
  *                                  [--units 10,11] [--interval 60]
  *                                  [--feedback 15] [--disable 10,11] [--autostart]
- *                                  [--log-file PATH] [--seconds N]
+ *                                  [--mod] [--calib] [--log-file PATH] [--seconds N]
  *             --autostart 自动连接并启动（无头/联调用）；
+ *             --mod 启动即切到“调节定位”模式（不自动启动循环）；
+ *             --calib 等价 --mod --autostart，连接后自动跑一次初始化校时；
  *             --seconds N 到点自动退出；--log-file 同步写文本日志；
  *             --shot PATH 渲染约 1s 后存 PNG 并退出（布局验证用）。
+ *
+ *             2026-12-02 新增「调节定位」模式：
+ *             - 0/1 切电源能把电机停住 ⇒ 用驱动时长把球阀停在中间开度，
+ *               模拟调节阀；没有绝对位置反馈，中间位是**开环估算**；
+ *             - 每阀目标开度 0~100%，全行程/启动死区可配；
+ *             - “初始化校时”自动完整跑 回零→全开→关回，实测全开/全关
+ *               用时并取平均自动填入“全行程(ms)”，结束停在 0%；
+ *             - 定位前先“初始化/回零（DI1）/全开（DI0）”建立基准；
+ *             - 中间位驱动 duration = dead + Δ% × (full - dead) / 100，
+ *               到时间立即切 0/1；0/100% 仍用限位反馈提前停；
+ *             - 到位/超时/通信失败/切电源失败都切 0/1，失败重试并提示人工断电。
  */
 #include <stdio.h>
 #include <stdlib.h>
@@ -42,10 +55,18 @@
 
 #if defined(_WIN32)
 #include <windows.h> /* SetThreadExecutionState：长跑测试期间阻止系统休眠 */
+#else
+#include <unistd.h>
 #endif
 
 #include "XGuiApplication.h"
+#include "XApplication.h"
 #include "XWidget.h"
+#include "XPalette.h"
+#include "XColor.h"
+#include "XString.h"
+#include "XStyle.h"
+#include "XObject.h"
 #include "XWidget_Protected.h" /* XWidget_paintImage：--shot 离屏取帧 */
 #include "XTitleBar_Protected.h" /* 标题栏条高：内容区顶部让位 */
 #include "XLabel.h"
@@ -121,6 +142,32 @@ typedef struct Valve {
     int64_t    lastFeedbackMs;    /* -1 = 无 */
 } Valve;
 
+/* ==================== 调节定位（模拟调节阀） ==================== */
+typedef enum ModState {
+    MOD_IDLE = 0,     /* 空闲；known 表示估算位置是否可用 */
+    MOD_MOVING,       /* 中间位定时驱动中 */
+    MOD_STOPPING,     /* 已到目标时长，正在写 0/1 切电源 */
+    MOD_FAULT         /* 驱动/切电源/通信故障；位置未知，需回零/全开 */
+} ModState;
+
+typedef struct ModInfo {
+    int      known;          /* 1=curTenth 是有效估算 */
+    int      curTenth;       /* 估算开度，0..1000（0.1%） */
+    int      startTenth;     /* 本次动作起点 */
+    int      targetTenth;    /* 本次动作目标 */
+    ModState state;
+    int      dir;            /* +1=开，-1=关 */
+    int64_t  moveStartMs;
+    int      moveDurationMs;
+    int      lastMoveMs;     /* 上次定位实际用时 */
+    int      moveCount;      /* 完成的中间位定位次数 */
+    int      calibActive;    /* 1=初始化校时进行中 */
+    int      calibStep;      /* 0=回零，1=全开，2=关回 */
+    int      calibPhase;     /* 0=等安全输出收口，1=等限位反馈 */
+    int      calibOpenMs;    /* 实测全开时间 */
+    int      calibCloseMs;   /* 实测全关时间 */
+} ModInfo;
+
 /* ==================== 全局 UI ==================== */
 static XWidget*        g_win = NULL;
 static XLabel*         g_title = NULL;
@@ -141,7 +188,22 @@ static XCheckBox*      g_enableCheck[MAX_VALVES] = { NULL, NULL };
 static XLabel*         g_stateLabel[MAX_VALVES] = { NULL, NULL };
 static XLabel*         g_ioLabel[MAX_VALVES] = { NULL, NULL };
 static XLabel*         g_countLabel[MAX_VALVES] = { NULL, NULL };
+static XLabel*         g_modLabel[MAX_VALVES] = { NULL, NULL };
+static XLabel*         g_cardAccent[MAX_VALVES] = { NULL, NULL };
+static XComboBox*      g_modeCombo = NULL;
+static XSpinBox*       g_targetSpin[MAX_VALVES] = { NULL, NULL };
+static XSpinBox*       g_fullSpin[MAX_VALVES] = { NULL, NULL };
+static XSpinBox*       g_deadSpin[MAX_VALVES] = { NULL, NULL };
+static XPushButton*    g_modPosBtn[MAX_VALVES] = { NULL, NULL };
+static XPushButton*    g_modHomeBtn[MAX_VALVES] = { NULL, NULL };
+static XPushButton*    g_modOpenBtn[MAX_VALVES] = { NULL, NULL };
+static XPushButton*    g_modCutBtn[MAX_VALVES] = { NULL, NULL };
+static XPushButton*    g_modCalibBtn[MAX_VALVES] = { NULL, NULL };
 static XPlainTextEdit* g_log = NULL;
+/* 当前行内标签的父控件：配置区=白卡 panel，阀卡=各自白卡容器。
+ * 控件坐标相对父控件，嵌套布局必须与父控件一致（2026-12-04 实锅：
+ * 控件建在 g_win 却塞进 frame 的布局 ⇒ 全部画到窗口左上角、互相重叠）。 */
+static XWidget*        g_rowParent = NULL;
 
 /* ==================== 全局业务 ==================== */
 static XModbusRtuSerialClient* g_rtu = NULL;
@@ -152,12 +214,15 @@ static int                     g_pendingSafeStop = 0;
 static XModbusDataUnit*        g_diUnit = NULL;
 static XModbusDataUnit*        g_writeUnit = NULL;
 static Valve                   g_valves[MAX_VALVES];
+static ModInfo                 g_mod[MAX_VALVES];
+static int                     g_modMode = 0;  /* 0=循环测试，1=调节定位 */
 static bool                    g_running = false;
 static bool                    g_disconnecting = false;
 static bool                    g_connectedPrev = false;
 static int                     g_req = 0;
 static int                     g_ok = 0;
 static int                     g_err = 0;
+static int                     g_shortWrite = 0; /* 调节定位驱动写用 500ms/1 次 */
 static int64_t                 g_startMs = 0;
 static int64_t                 g_lastStatusMs = 0;
 static XTimer*                 g_tick = NULL;
@@ -168,6 +233,8 @@ static int                     g_stallCount = 0;
 static int                     g_exitSeconds = 0; /* 无头验证用，0=常驻 */
 static FILE*                   g_logFile = NULL;     /* --log-file 同步落盘 */
 static bool                    g_autoStart = false; /* --autostart：建窗后自动连接并启动 */
+static bool                    g_autoMod = false;   /* --mod：启动即切调节定位模式 */
+static bool                    g_autoCalib = false; /* --calib：连接后自动跑初始化校时 */
 static const char*             g_disableList = NULL; /* --disable 10,11：不参与测试的站号 */
 static int                     g_autoBaud = 0;      /* --baud 覆盖 */
 static const char*             g_shotPath = NULL;   /* --shot 离屏截图后退出 */
@@ -176,6 +243,12 @@ static bool                    g_shotDone = false;
 static int64_t nowMs(void)
 {
     return XDateTime_currentMSecsSinceEpoch();
+}
+
+/** @brief 调节模式用 50ms 拍（定时断电精度），循环模式维持 200ms 拍。 */
+static void applyTickInterval(void)
+{
+    if (g_tick) XTimer_setInterval(g_tick, g_modMode ? 50 : TICK_MS);
 }
 
 /** @brief fd 表画像（心跳/卡死诊断用）。 */
@@ -226,6 +299,280 @@ static void setFontPx(XWidget* w, int px, bool bold)
     XClassDeinit((XClass*)&f);
 }
 
+/* ==================== 主题（浅色卡片 + 深色日志） ==================== */
+#define TH_TEXT     0x0F172Au   /* 主文字 */
+#define TH_FIELD    0x475569u   /* 字段/次级文字 */
+#define TH_MUTED    0x64748Bu   /* 说明文字 */
+#define TH_FAINT    0x94A3B8u   /* 禁用/占位 */
+#define TH_BLUE     0x2563EBu   /* 主色/定位 */
+#define TH_GREEN    0x15803Du   /* 到位/成功 */
+#define TH_AMBER    0xB45309u   /* 动作中/停止 */
+#define TH_RED      0xDC2626u   /* 故障/危险 */
+#define TH_INDIGO   0x4F46E5u   /* 校时 */
+
+/** @brief 标签/自绘文本走调色板（QSS color 不消费文本色）。 */
+static void setLabelColor(XWidget* w, uint32_t rgb)
+{
+    XPalette p;
+    XColor c;
+    int g;
+    if (!w) return;
+    p = XWidget_palette(w);
+    c = XColor_create_rgb((int)((rgb >> 16) & 0xFF),
+                          (int)((rgb >> 8) & 0xFF),
+                          (int)(rgb & 0xFF), 255);
+    for (g = (int)XPaletteColorGroup_Active;
+         g <= (int)XPaletteColorGroup_Current; ++g) {
+        XPalette_setColor(&p, (XPaletteColorGroup)g,
+                          XPaletteColorRole_WindowText, c);
+        XPalette_setColor(&p, (XPaletteColorGroup)g,
+                          XPaletteColorRole_Text, c);
+    }
+    XWidget_setPalette(w, &p);
+}
+
+/** @brief 按钮文字色（Active/Inactive 白字或深色；Disabled 统一灰）。 */
+static void setButtonTextColor(XPushButton* b, uint32_t rgb)
+{
+    XPalette p;
+    XColor c;
+    XColor dis;
+    int g;
+    if (!b) return;
+    p = XWidget_palette((XWidget*)b);
+    c = XColor_create_rgb((int)((rgb >> 16) & 0xFF),
+                          (int)((rgb >> 8) & 0xFF),
+                          (int)(rgb & 0xFF), 255);
+    dis = XColor_create_rgb(0x94, 0xA3, 0xB8, 255);
+    for (g = (int)XPaletteColorGroup_Active;
+         g <= (int)XPaletteColorGroup_Current; ++g) {
+        XPalette_setColor(&p, (XPaletteColorGroup)g,
+                          XPaletteColorRole_ButtonText, c);
+    }
+    XPalette_setColor(&p, XPaletteColorGroup_Disabled,
+                      XPaletteColorRole_ButtonText, dis);
+    XWidget_setPalette((XWidget*)b, &p);
+}
+
+typedef enum BtnKind {
+    BTN_PRIMARY = 0,   /* 蓝：连接/定位 */
+    BTN_SUCCESS,       /* 绿：启动 */
+    BTN_WARNING,       /* 琥珀：停止 */
+    BTN_ACCENT,        /* 靛：初始化校时 */
+    BTN_DANGER         /* 红描边：切电源 */
+} BtnKind;
+
+static void styleButton(XPushButton* b, BtnKind kind)
+{
+    const char* bg = "#2563EB";
+    const char* hover = "#1D4ED8";
+    const char* pressed = "#1E40AF";
+    const char* border = "#1D4ED8";
+    uint32_t text = 0xFFFFFFu;
+    char css[640];
+    XString* s;
+    if (!b) return;
+    switch (kind) {
+    case BTN_SUCCESS:
+        bg = "#15803D"; hover = "#166534"; pressed = "#14532D";
+        border = "#166534";
+        break;
+    case BTN_WARNING:
+        bg = "#C2410C"; hover = "#9A3412"; pressed = "#7C2D12";
+        border = "#9A3412";
+        break;
+    case BTN_ACCENT:
+        bg = "#4F46E5"; hover = "#4338CA"; pressed = "#3730A3";
+        border = "#4338CA";
+        break;
+    case BTN_DANGER:
+        bg = "#FFF1F2"; hover = "#FFE4E6"; pressed = "#FECDD3";
+        border = "#FCA5A5"; text = 0xB91C1Cu;
+        break;
+    case BTN_PRIMARY:
+    default:
+        break;
+    }
+    snprintf(css, sizeof(css),
+             "XPushButton { background-color:%s; border:1px solid %s;"
+             " border-radius:7px; padding:4px 10px; }"
+             "XPushButton:hover { background-color:%s; border:1px solid %s;"
+             " border-radius:7px; padding:4px 10px; }"
+             "XPushButton:pressed { background-color:%s; border:1px solid %s;"
+             " border-radius:7px; padding:4px 10px; }"
+             "XPushButton:disabled { background-color:#F1F5F9;"
+             " border:1px solid #CBD5E1; border-radius:7px;"
+             " padding:4px 10px; }",
+             bg, border, hover, border, pressed, border);
+    s = XString_create_utf8(css);
+    if (s) {
+        XWidget_setStyleSheet((XWidget*)b, s);
+        XClassDelete((XClass*)s);
+    }
+    setButtonTextColor(b, text);
+}
+
+/** @brief 白卡容器：#id 只命中容器自身，靠 QSS 描边/圆角，子控件不受影响。 */
+static void styleCardContainer(XWidget* w, const char* id, const char* bg)
+{
+    char css[256];
+    XString* name;
+    XString* s;
+    if (!w || !id) return;
+    name = XString_create_utf8(id);
+    if (name) {
+        XObject_setObjectName((XObject*)w, name);
+        XClassDelete((XClass*)name);
+    }
+    snprintf(css, sizeof(css),
+             "#%s { background-color:%s; border:1px solid #DCE4EF;"
+             " border-radius:12px; }", id, bg ? bg : "#FFFFFF");
+    s = XString_create_utf8(css);
+    if (s) {
+        XWidget_setStyleSheet(w, s);
+        XClassDelete((XClass*)s);
+    }
+}
+
+/** @brief 小色条（卡片/标题左侧强调）。 */
+static XLabel* makeAccentBar(XWidget* parent, int w, int h)
+{
+    XLabel* bar = XLabel_create_2("", parent, 0);
+    if (bar) {
+        XWidget_setFixedWidth((XWidget*)bar, w);
+        XWidget_setFixedHeight((XWidget*)bar, h);
+        XWidget_setBackgroundRole((XWidget*)bar, XPaletteColorRole_Highlight);
+        XWidget_setAutoFillBackground((XWidget*)bar, true);
+        XWidget_show((XWidget*)bar);
+    }
+    return bar;
+}
+
+/**
+ * @brief 1px 描边宿主：普通 XWidget 填 #DCE4EF，内层白卡四周留 1px。
+ * @details XFrame 的 paint 只画边框不填背景，用它做卡片底色会透明；
+ *          普通 XWidget 的 autoFill 才可靠，所以用“外框色 + 内白卡”两层。
+ */
+static XWidget* makeBorderHost(XWidget* parent)
+{
+    XWidget* host = XWidget_create(parent, 0);
+    XPalette p;
+    XColor c;
+    int g;
+    if (!host) return NULL;
+    p = XWidget_palette(host);
+    c = XColor_create_rgb(0xDC, 0xE4, 0xEF, 255);
+    for (g = (int)XPaletteColorGroup_Active;
+         g <= (int)XPaletteColorGroup_Current; ++g) {
+        XPalette_setColor(&p, (XPaletteColorGroup)g,
+                          XPaletteColorRole_Window, c);
+    }
+    XPalette_setColor(&p, XPaletteColorGroup_Disabled,
+                      XPaletteColorRole_Window, c);
+    XWidget_setPalette(host, &p);
+    XWidget_setBackgroundRole(host, XPaletteColorRole_Window);
+    XWidget_setAutoFillBackground(host, true);
+    XWidget_setSizePolicy(host, XWidgetSizePolicy_Expanding,
+                          XWidgetSizePolicy_Preferred);
+    return host;
+}
+
+/** @brief 应用调色板 + 全局 QSS。建窗前调用，子控件继承。 */
+static void applyAppTheme(void)
+{
+    static const char* css =
+        "XLabel { background-color: transparent; }"
+        "XCheckBox { background-color: transparent; }"
+        "XPushButton { background-color:#FFFFFF; border:1px solid #CBD5E1;"
+        " border-radius:7px; padding:4px 10px; }"
+        "XPushButton:hover { background-color:#F8FAFC; border:1px solid #94A3B8;"
+        " border-radius:7px; padding:4px 10px; }"
+        "XPushButton:pressed { background-color:#E2E8F0;"
+        " border:1px solid #94A3B8; border-radius:7px; padding:4px 10px; }"
+        "XPushButton:disabled { background-color:#F1F5F9;"
+        " border:1px solid #CBD5E1; border-radius:7px; padding:4px 10px; }"
+        "XLineEdit { background-color:#FFFFFF; border:1px solid #CBD5E1;"
+        " border-radius:7px; padding:3px 8px; }"
+        "XLineEdit:disabled { background-color:#F1F5F9;"
+        " border:1px solid #D8E0EA; border-radius:7px; padding:3px 8px; }"
+        "XSpinBox { background-color:#FFFFFF; border:1px solid #CBD5E1;"
+        " border-radius:7px; padding:3px 6px; }"
+        "XSpinBox:disabled { background-color:#F1F5F9;"
+        " border:1px solid #D8E0EA; border-radius:7px; padding:3px 6px; }"
+        "XComboBox { background-color:#FFFFFF; border:1px solid #CBD5E1;"
+        " border-radius:7px; padding:3px 8px; }"
+        "XComboBox:disabled { background-color:#F1F5F9;"
+        " border:1px solid #D8E0EA; border-radius:7px; padding:3px 8px; }";
+    XPalette pal;
+    XPaletteColorGroup g;
+    XPalette_init_default(&pal);
+    for (g = XPaletteColorGroup_Active; g <= XPaletteColorGroup_Current; ++g) {
+        XPalette_setColor(&pal, g, XPaletteColorRole_Window,
+                          XColor_create_rgb(0xEE, 0xF2, 0xF8, 255));
+        XPalette_setColor(&pal, g, XPaletteColorRole_Base,
+                          XColor_create_rgb(0xFF, 0xFF, 0xFF, 255));
+        XPalette_setColor(&pal, g, XPaletteColorRole_AlternateBase,
+                          XColor_create_rgb(0xF8, 0xFA, 0xFC, 255));
+        XPalette_setColor(&pal, g, XPaletteColorRole_Button,
+                          XColor_create_rgb(0xFF, 0xFF, 0xFF, 255));
+        XPalette_setColor(&pal, g, XPaletteColorRole_WindowText,
+                          XColor_create_rgb(0x0F, 0x17, 0x2A, 255));
+        XPalette_setColor(&pal, g, XPaletteColorRole_Text,
+                          XColor_create_rgb(0x0F, 0x17, 0x2A, 255));
+        XPalette_setColor(&pal, g, XPaletteColorRole_ButtonText,
+                          XColor_create_rgb(0x33, 0x41, 0x55, 255));
+        XPalette_setColor(&pal, g, XPaletteColorRole_Highlight,
+                          XColor_create_rgb(0x25, 0x63, 0xEB, 255));
+        XPalette_setColor(&pal, g, XPaletteColorRole_HighlightedText,
+                          XColor_create_rgb(0xFF, 0xFF, 0xFF, 255));
+        XPalette_setColor(&pal, g, XPaletteColorRole_Accent,
+                          XColor_create_rgb(0x25, 0x63, 0xEB, 255));
+        XPalette_setColor(&pal, g, XPaletteColorRole_Link,
+                          XColor_create_rgb(0x25, 0x63, 0xEB, 255));
+        XPalette_setColor(&pal, g, XPaletteColorRole_PlaceholderText,
+                          XColor_create_rgb(0x94, 0xA3, 0xB8, 255));
+        XPalette_setColor(&pal, g, XPaletteColorRole_Dark,
+                          XColor_create_rgb(0xCB, 0xD5, 0xE1, 255));
+        XPalette_setColor(&pal, g, XPaletteColorRole_Light,
+                          XColor_create_rgb(0xFF, 0xFF, 0xFF, 255));
+        XPalette_setColor(&pal, g, XPaletteColorRole_Mid,
+                          XColor_create_rgb(0xE2, 0xE8, 0xF0, 255));
+        XPalette_setColor(&pal, g, XPaletteColorRole_Midlight,
+                          XColor_create_rgb(0xF1, 0xF5, 0xF9, 255));
+        XPalette_setColor(&pal, g, XPaletteColorRole_Shadow,
+                          XColor_create_rgb(0x94, 0xA3, 0xB8, 255));
+    }
+    XPalette_setColor(&pal, XPaletteColorGroup_Disabled,
+                      XPaletteColorRole_Window,
+                      XColor_create_rgb(0xEE, 0xF2, 0xF7, 255));
+    XPalette_setColor(&pal, XPaletteColorGroup_Disabled,
+                      XPaletteColorRole_Base,
+                      XColor_create_rgb(0xFF, 0xFF, 0xFF, 255));
+    XPalette_setColor(&pal, XPaletteColorGroup_Disabled,
+                      XPaletteColorRole_Button,
+                      XColor_create_rgb(0xEE, 0xF2, 0xF7, 255));
+    XPalette_setColor(&pal, XPaletteColorGroup_Disabled,
+                      XPaletteColorRole_WindowText,
+                      XColor_create_rgb(0x94, 0xA3, 0xB8, 255));
+    XPalette_setColor(&pal, XPaletteColorGroup_Disabled,
+                      XPaletteColorRole_Text,
+                      XColor_create_rgb(0x94, 0xA3, 0xB8, 255));
+    XPalette_setColor(&pal, XPaletteColorGroup_Disabled,
+                      XPaletteColorRole_ButtonText,
+                      XColor_create_rgb(0x94, 0xA3, 0xB8, 255));
+    XPalette_setColor(&pal, XPaletteColorGroup_Disabled,
+                      XPaletteColorRole_Highlight,
+                      XColor_create_rgb(0xCB, 0xD5, 0xE1, 255));
+    XPalette_setColor(&pal, XPaletteColorGroup_Disabled,
+                      XPaletteColorRole_HighlightedText,
+                      XColor_create_rgb(0xFF, 0xFF, 0xFF, 255));
+    XGuiApplication_setPalette(&pal);
+    XApplication_setStyleSheet_2(css);
+    /* 首次安装必须直接进样式表样式；只走应用存档路径时，若尚未安装
+     * stylesheet style，输入框/默认按钮的全局规则会静默不生效。 */
+    XStyle_installStyleSheet(css);
+}
+
 static XLabel* makeLabel(XWidget* parent, const char* text, int px, bool bold)
 {
     XLabel* lbl = XLabel_create_2(text, parent, 0);
@@ -236,6 +583,7 @@ static XLabel* makeLabel(XWidget* parent, const char* text, int px, bool bold)
              * ⇒ 标题/状态被下一行盖住。最小高度按字号钉死。 */
             XWidget_setFixedHeight((XWidget*)lbl, px + 14);
         }
+        setLabelColor((XWidget*)lbl, TH_FIELD);
         XWidget_show((XWidget*)lbl);
     }
     return lbl;
@@ -298,15 +646,63 @@ static const char* valveStateTip(const Valve* v)
     }
 }
 
+static bool linkConnected(void)
+{
+    return g_rtu && XModbusDevice_state((XModbusDevice*)g_rtu) ==
+                    XModbusDevice_ConnectedState;
+}
+
+/** @brief 是否有动作/请求在途（切模式与控件使能判断用）。 */
+static bool modBusy(void)
+{
+    int i;
+    if (g_pending) return true;
+    for (i = 0; i < MAX_VALVES; ++i) {
+        if (g_mod[i].state == MOD_MOVING || g_mod[i].state == MOD_STOPPING)
+            return true;
+        if (g_mod[i].calibActive)
+            return true;
+        if (g_valves[i].enabled && g_valves[i].safeStopPending)
+            return true;
+        if (g_valves[i].enabled && g_valves[i].safeStopFailed)
+            return true;
+        if (g_valves[i].state == VS_OPENING || g_valves[i].state == VS_CLOSING)
+            return true;
+    }
+    return false;
+}
+
 static void valveUIUpdate(int idx)
 {
     Valve* v = &g_valves[idx];
+    ModInfo* m = &g_mod[idx];
     char buf[512];
     int64_t now = nowMs();
     if (!g_stateLabel[idx]) return;
 
     /* 大状态字带倒计时/已等时长：60s 停留期里用户能一眼看出“不是卡死”。 */
-    if (v->state == VS_OPEN_REST || v->state == VS_CLOSE_REST) {
+    if (g_modMode && m->state == MOD_MOVING) {
+        int64_t elapsed = now - m->moveStartMs;
+        if (elapsed < 0) elapsed = 0;
+        if (elapsed > m->moveDurationMs) elapsed = m->moveDurationMs;
+        snprintf(buf, sizeof(buf), "正在定位 → %.1f%% · 已走 %.1fs/%.1fs",
+                 m->targetTenth / 10.0,
+                 (double)elapsed / 1000.0,
+                 (double)m->moveDurationMs / 1000.0);
+        XLabel_setText_2(g_stateLabel[idx], buf);
+    } else if (g_modMode && m->state == MOD_STOPPING) {
+        snprintf(buf, sizeof(buf), "到目标 %.1f%% · 切 0/1 电源中...",
+                 m->targetTenth / 10.0);
+        XLabel_setText_2(g_stateLabel[idx], buf);
+    } else if (g_modMode && m->state == MOD_FAULT) {
+        XLabel_setText_2(g_stateLabel[idx], "调节故障 · 位置未知（请回零/全开）");
+    } else if (g_modMode && m->calibActive) {
+        const char* step = (m->calibStep == 0)
+            ? "回零" : (m->calibStep == 1 ? "全开" : "关回");
+        snprintf(buf, sizeof(buf), "初始化校时 %d/3 · %s",
+                 m->calibStep + 1, step);
+        XLabel_setText_2(g_stateLabel[idx], buf);
+    } else if (v->state == VS_OPEN_REST || v->state == VS_CLOSE_REST) {
         int64_t interval = g_intervalSpin ? XSpinBox_value(g_intervalSpin) : 60;
         int64_t left = interval * 1000 - (now - v->restStartMs);
         const char* next = (v->state == VS_OPEN_REST) ? "关阀" : "开阀";
@@ -329,6 +725,27 @@ static void valveUIUpdate(int idx)
     } else {
         XLabel_setText_2(g_stateLabel[idx], valveStateText(v));
     }
+    {
+        uint32_t stateColor = TH_MUTED;
+        if (g_modMode && m->calibActive) stateColor = TH_INDIGO;
+        else if (g_modMode && m->state == MOD_MOVING) stateColor = TH_BLUE;
+        else if (g_modMode && m->state == MOD_STOPPING) stateColor = TH_AMBER;
+        else if (g_modMode && m->state == MOD_FAULT) stateColor = TH_RED;
+        else if (v->safeStopFailed) stateColor = TH_RED;
+        else {
+            switch (v->state) {
+            case VS_OPENING:
+            case VS_CLOSING:     stateColor = TH_AMBER; break;
+            case VS_OPEN_REST:
+            case VS_CLOSE_REST:  stateColor = TH_GREEN; break;
+            case VS_FAULT:
+            case VS_COMM_FAULT:  stateColor = TH_RED; break;
+            case VS_DISABLED:    stateColor = TH_FAINT; break;
+            default:             stateColor = TH_MUTED; break;
+            }
+        }
+        setLabelColor((XWidget*)g_stateLabel[idx], stateColor);
+    }
 
     snprintf(buf, sizeof(buf),
              "DO0=%u DO1=%u    DI: 开到位=%u 关到位=%u",
@@ -348,6 +765,69 @@ static void valveUIUpdate(int idx)
                  v->commErrorCount);
     }
     XLabel_setText_2(g_countLabel[idx], buf);
+
+    if (g_modLabel[idx]) {
+        int targetTenth = m->targetTenth;
+        int estTenth = m->curTenth;
+        if (m->state == MOD_IDLE && g_targetSpin[idx])
+            targetTenth = XSpinBox_value(g_targetSpin[idx]) * 10;
+        if (m->state == MOD_MOVING && m->moveDurationMs > 0) {
+            int64_t elapsed = now - m->moveStartMs;
+            int delta = m->targetTenth - m->startTenth;
+            if (elapsed < 0) elapsed = 0;
+            if (elapsed > m->moveDurationMs) elapsed = m->moveDurationMs;
+            estTenth = m->startTenth +
+                       (int)((int64_t)delta * elapsed / m->moveDurationMs);
+        }
+        if (m->calibActive) {
+            if (m->calibOpenMs > 0 || m->calibCloseMs > 0) {
+                snprintf(buf, sizeof(buf),
+                         "校时：开 %.2fs / 关 %.2fs（进行中）",
+                         m->calibOpenMs / 1000.0, m->calibCloseMs / 1000.0);
+            } else {
+                snprintf(buf, sizeof(buf),
+                         "校时：进行中（回零/全开/关回）");
+            }
+        } else if (v->safeStopFailed) {
+            snprintf(buf, sizeof(buf), "调节：切电源失败（请人工断电）");
+        } else if (m->state == MOD_MOVING) {
+            snprintf(buf, sizeof(buf),
+                     "调节：估算 %.1f%% → 目标 %.1f%% | 定位 %d 次",
+                     estTenth / 10.0, m->targetTenth / 10.0, m->moveCount);
+        } else if (m->state == MOD_STOPPING) {
+            snprintf(buf, sizeof(buf), "调节：到目标，切 0/1 电源中...");
+        } else if (m->state == MOD_FAULT) {
+            snprintf(buf, sizeof(buf), "调节：位置未知（请回零或全开）");
+        } else if (v->state == VS_OPENING || v->state == VS_CLOSING) {
+            snprintf(buf, sizeof(buf), "调节：%s中（等限位反馈）",
+                     v->state == VS_OPENING ? "全开" : "回零");
+        } else if (m->known) {
+            if (m->calibOpenMs > 0 && m->calibCloseMs > 0) {
+                snprintf(buf, sizeof(buf),
+                         "调节：估算 %.1f%%（目标 %.1f%%）| 定位 %d 次 | "
+                         "校时 开%.1fs/关%.1fs",
+                         m->curTenth / 10.0, targetTenth / 10.0, m->moveCount,
+                         m->calibOpenMs / 1000.0, m->calibCloseMs / 1000.0);
+            } else {
+                snprintf(buf, sizeof(buf),
+                         "调节：估算 %.1f%%（目标 %.1f%%）| 定位 %d 次",
+                         m->curTenth / 10.0, targetTenth / 10.0, m->moveCount);
+            }
+        } else {
+            snprintf(buf, sizeof(buf), "调节：估算 --（先初始化/回零/全开）");
+        }
+        XLabel_setText_2(g_modLabel[idx], buf);
+        {
+            uint32_t modColor = TH_MUTED;
+            if (m->calibActive) modColor = TH_INDIGO;
+            else if (v->safeStopFailed) modColor = TH_RED;
+            else if (m->state == MOD_MOVING) modColor = TH_BLUE;
+            else if (m->state == MOD_STOPPING) modColor = TH_AMBER;
+            else if (m->state == MOD_FAULT) modColor = TH_RED;
+            else if (m->known) modColor = TH_FIELD;
+            setLabelColor((XWidget*)g_modLabel[idx], modColor);
+        }
+    }
 }
 
 static void uiUpdate(void)
@@ -358,17 +838,22 @@ static void uiUpdate(void)
                                   XModbusDevice_ConnectedState;
     if (g_linkLabel) {
         const char* link = "未连接";
+        uint32_t linkColor = TH_MUTED;
         if (g_rtu) {
             switch (XModbusDevice_state((XModbusDevice*)g_rtu)) {
-            case XModbusDevice_ConnectedState:    link = "已连接"; break;
-            case XModbusDevice_ConnectingState:   link = "连接/重连中"; break;
-            case XModbusDevice_UnconnectedState:  link = "未连接"; break;
+            case XModbusDevice_ConnectedState:
+                link = "已连接"; linkColor = TH_GREEN; break;
+            case XModbusDevice_ConnectingState:
+                link = "连接/重连中"; linkColor = TH_AMBER; break;
+            case XModbusDevice_UnconnectedState:
+                link = "未连接"; linkColor = TH_FAINT; break;
             default: link = "未知"; break;
             }
         }
-        snprintf(buf, sizeof(buf), "链路：%s    串口：%s", link,
+        snprintf(buf, sizeof(buf), "● 链路：%s    串口：%s", link,
                  g_portEdit ? XLineEdit_text(g_portEdit) : "-");
         XLabel_setText_2(g_linkLabel, buf);
+        setLabelColor((XWidget*)g_linkLabel, linkColor);
     }
     if (g_statLabel) {
         XMemoryStatistics ms = XMemory_statistics_2(XMEMORY_TYPE_MULTIPOOL);
@@ -377,26 +862,88 @@ static void uiUpdate(void)
                  g_req, g_ok, g_err, ms.poolUsedBytes, ms.poolTotalBytes);
         XLabel_setText_2(g_statLabel, buf);
     }
-    for (i = 0; i < MAX_VALVES; ++i)
-        valveUIUpdate(i);
-    if (g_startBtn) XWidget_setEnabled((XWidget*)g_startBtn, !g_running);
-    if (g_stopBtn)  XWidget_setEnabled((XWidget*)g_stopBtn, g_running);
-    /* 运行中锁死节拍/超时输入：窗口可见时滚轮或点箭头会改值，导致
-     * “60s 间隔跑成长休息”（2026-12-01 1h GPU 实跑抓到 300s 间隔）。
-     * 要改先按“停止”。 */
-    if (g_intervalSpin)
-        XWidget_setEnabled((XWidget*)g_intervalSpin, !g_running);
-    if (g_feedbackSpin)
-        XWidget_setEnabled((XWidget*)g_feedbackSpin, !g_running);
-    if (g_connectBtn) {
-        XPushButton_setText_2(g_connectBtn, connected ? "断开" : "连接");
-    }
     for (i = 0; i < MAX_VALVES; ++i) {
-        bool manualOk = !g_running && connected && g_valves[i].enabled;
-        if (g_openBtn[i])  XWidget_setEnabled((XWidget*)g_openBtn[i], manualOk);
-        if (g_closeBtn[i]) XWidget_setEnabled((XWidget*)g_closeBtn[i], manualOk);
-        if (g_enableCheck[i])
-            XWidget_setEnabled((XWidget*)g_enableCheck[i], !g_running);
+        valveUIUpdate(i);
+        if (g_cardAccent[i]) {
+            XWidget_setBackgroundRole((XWidget*)g_cardAccent[i],
+                g_valves[i].enabled ? XPaletteColorRole_Highlight
+                                    : XPaletteColorRole_Mid);
+            XWidget_update((XWidget*)g_cardAccent[i]);
+        }
+    }
+    {
+        bool busy = modBusy();
+        if (g_startBtn)
+            XWidget_setEnabled((XWidget*)g_startBtn, !g_running && !g_modMode);
+        if (g_stopBtn)
+            XWidget_setEnabled((XWidget*)g_stopBtn,
+                               g_running || (g_modMode && connected));
+        if (g_modeCombo)
+            XWidget_setEnabled((XWidget*)g_modeCombo, !g_running && !busy);
+        /* 运行中锁死节拍/超时输入：窗口可见时滚轮或点箭头会改值，导致
+         * “60s 间隔跑成长休息”（2026-12-01 1h GPU 实跑抓到 300s 间隔）。
+         * 要改先按“停止”。 */
+        if (g_intervalSpin)
+            XWidget_setEnabled((XWidget*)g_intervalSpin,
+                               !g_running && !g_modMode);
+        if (g_feedbackSpin)
+            XWidget_setEnabled((XWidget*)g_feedbackSpin,
+                               !g_running && !g_modMode);
+        if (g_connectBtn) {
+            XPushButton_setText_2(g_connectBtn, connected ? "断开" : "连接");
+        }
+        for (i = 0; i < MAX_VALVES; ++i) {
+            Valve* v = &g_valves[i];
+            ModInfo* m = &g_mod[i];
+            bool cycleManualOk = !g_running && !g_modMode && connected &&
+                                 v->enabled;
+            bool modIdle = g_modMode && !g_running && connected && v->enabled &&
+                           !g_pending && !v->safeStopPending &&
+                           !v->safeStopFailed && !m->calibActive &&
+                           m->state != MOD_MOVING && m->state != MOD_STOPPING;
+            bool modTargetOk = modIdle && m->state == MOD_IDLE && m->known;
+            bool modRecoverOk = modIdle &&
+                                (m->state == MOD_IDLE || m->state == MOD_FAULT);
+            bool modCutOk = g_modMode && connected && v->enabled;
+            bool modCalibOk = g_modMode && !g_running && connected &&
+                              v->enabled && !g_pending && !v->safeStopPending &&
+                              !v->safeStopFailed && !m->calibActive &&
+                              m->state != MOD_MOVING &&
+                              m->state != MOD_STOPPING &&
+                              v->state != VS_OPENING &&
+                              v->state != VS_CLOSING;
+            if (g_openBtn[i])
+                XWidget_setEnabled((XWidget*)g_openBtn[i], cycleManualOk);
+            if (g_closeBtn[i])
+                XWidget_setEnabled((XWidget*)g_closeBtn[i], cycleManualOk);
+            if (g_enableCheck[i])
+                XWidget_setEnabled((XWidget*)g_enableCheck[i],
+                                   !g_running && !busy);
+            if (g_targetSpin[i])
+                XWidget_setEnabled((XWidget*)g_targetSpin[i], modTargetOk);
+            if (g_modPosBtn[i])
+                XWidget_setEnabled((XWidget*)g_modPosBtn[i], modTargetOk);
+            if (g_modHomeBtn[i])
+                XWidget_setEnabled((XWidget*)g_modHomeBtn[i], modRecoverOk);
+            if (g_modOpenBtn[i])
+                XWidget_setEnabled((XWidget*)g_modOpenBtn[i], modRecoverOk);
+            if (g_modCutBtn[i])
+                XWidget_setEnabled((XWidget*)g_modCutBtn[i], modCutOk);
+            if (g_modCalibBtn[i])
+                XWidget_setEnabled((XWidget*)g_modCalibBtn[i], modCalibOk);
+            if (g_fullSpin[i])
+                XWidget_setEnabled((XWidget*)g_fullSpin[i],
+                                   g_modMode && v->enabled && !g_running &&
+                                   !m->calibActive &&
+                                   m->state != MOD_MOVING &&
+                                   m->state != MOD_STOPPING);
+            if (g_deadSpin[i])
+                XWidget_setEnabled((XWidget*)g_deadSpin[i],
+                                   g_modMode && v->enabled && !g_running &&
+                                   !m->calibActive &&
+                                   m->state != MOD_MOVING &&
+                                   m->state != MOD_STOPPING);
+        }
     }
 }
 
@@ -457,6 +1004,14 @@ static bool rtuConnect(void)
         v->consecutiveCommErr = 0;
         if (v->enabled) {
             v->state = VS_IDLE;
+            if (g_modMode) {
+                /* 调节模式连上先切一次 0/1，防止上次异常退出留下 1/1/0/0。 */
+                v->safeStopPending = 1;
+                v->safeStopMax = 3;
+                v->safeStopAttempts = 0;
+                v->nextSafeStopMs = 0;
+                v->safeStopFailed = 0;
+            }
         } else {
             /* 未勾选的阀：连上就先请求切电源，避免带着 1/1 或 0/0 通电。 */
             v->state = VS_DISABLED;
@@ -496,6 +1051,11 @@ static void rtuDisconnect(void)
     if (g_baudCombo) XWidget_setEnabled((XWidget*)g_baudCombo, true);
     for (i = 0; i < MAX_VALVES; ++i) {
         if (g_unitSpin[i]) XWidget_setEnabled((XWidget*)g_unitSpin[i], true);
+        if (g_mod[i].state == MOD_MOVING || g_mod[i].state == MOD_STOPPING ||
+            g_valves[i].state == VS_OPENING || g_valves[i].state == VS_CLOSING) {
+            g_mod[i].state = MOD_IDLE;
+            g_mod[i].known = 0;
+        }
         g_valves[i].state = g_valves[i].enabled ? VS_IDLE : VS_DISABLED;
     }
 }
@@ -505,9 +1065,10 @@ static void processReply(XModbusReply* reply, int isWrite, int unit, int safeSto
 {
     Valve* v = NULL;
     int i;
+    int vi = -1;
     XModbusDevice_Error err;
     for (i = 0; i < MAX_VALVES; ++i) {
-        if (g_valves[i].unit == unit) { v = &g_valves[i]; break; }
+        if (g_valves[i].unit == unit) { v = &g_valves[i]; vi = i; break; }
     }
     if (!reply) { ++g_err; return; }
     err = XModbusReply_error(reply);
@@ -523,6 +1084,8 @@ static void processReply(XModbusReply* reply, int isWrite, int unit, int safeSto
                 XModbusClient_setTimeout((XModbusClient*)g_rtu, RTU_TIMEOUT_MS);
                 XModbusClient_setNumberOfRetries((XModbusClient*)g_rtu, RTU_RETRIES);
                 ++v->safeStopAttempts;
+                if (vi >= 0 && g_mod[vi].state == MOD_STOPPING)
+                    g_mod[vi].known = 0;   /* 停晚了，实际位置已不可信 */
                 if (v->safeStopAttempts >= v->safeStopMax) {
                     v->safeStopPending = 0;
                     if (v->enabled) {
@@ -533,6 +1096,11 @@ static void processReply(XModbusReply* reply, int isWrite, int unit, int safeSto
                         logf("站 %d 未勾选阀远程切电源失败 %d 次（未响应），"
                              "停止重试；请人工断电",
                              unit, v->safeStopAttempts);
+                    }
+                    if (vi >= 0 && g_mod[vi].state == MOD_STOPPING) {
+                        g_mod[vi].state = MOD_FAULT;
+                        logf("站 %d 调节切电源失败，位置未知；请人工断电/回零",
+                             unit);
                     }
                 } else {
                     int shift = v->safeStopAttempts;
@@ -548,12 +1116,47 @@ static void processReply(XModbusReply* reply, int isWrite, int unit, int safeSto
             logf("站 %d %s失败：错误=%d（连续 %d 次）", unit,
                  isWrite ? "写线圈" : "读 DI", (int)err,
                  v->consecutiveCommErr);
+            if (isWrite && vi >= 0 && g_mod[vi].state == MOD_MOVING) {
+                /* 定位驱动写失败（或应答丢失）：不能按时间估算位置。 */
+                g_mod[vi].state = MOD_FAULT;
+                g_mod[vi].known = 0;
+                v->safeStopPending = 1;
+                v->safeStopMax = 3;
+                v->safeStopAttempts = 0;
+                v->nextSafeStopMs = 0;
+                logf("站 %d 调节驱动写失败，位置未知；请求切电源", unit);
+            }
+            if (isWrite && g_modMode && vi >= 0 &&
+                (v->state == VS_OPENING || v->state == VS_CLOSING)) {
+                /* 调节模式的全开/回零写失败：命令可能已到也可能没到，
+                 * 位置不可信；取消等限位并切电源。 */
+                g_mod[vi].state = MOD_FAULT;
+                g_mod[vi].known = 0;
+                if (g_mod[vi].calibActive) {
+                    g_mod[vi].calibActive = 0;
+                    logf("站 %d 初始化校时失败：限位动作写失败", unit);
+                }
+                v->state = VS_IDLE;
+                v->safeStopPending = 1;
+                v->safeStopMax = 3;
+                v->safeStopAttempts = 0;
+                v->nextSafeStopMs = 0;
+                logf("站 %d 调节限位动作写失败，位置未知；请求切电源", unit);
+            }
             if (v->consecutiveCommErr >= 3) {
                 v->state = VS_COMM_FAULT;
                 v->safeStopPending = 1;
                 v->safeStopMax = 10;
                 v->safeStopAttempts = 0;
                 v->nextSafeStopMs = 0;
+                if (vi >= 0) {
+                    g_mod[vi].state = MOD_FAULT;
+                    g_mod[vi].known = 0;
+                    if (g_mod[vi].calibActive) {
+                        g_mod[vi].calibActive = 0;
+                        logf("站 %d 初始化校时失败：通信故障", unit);
+                    }
+                }
                 logf("站 %d 连续 3 次通信失败，停止该阀并强制输出 %d/%d 切电源",
                      unit, SAFE_STOP_OUT0, SAFE_STOP_OUT1);
             }
@@ -566,6 +1169,7 @@ static void processReply(XModbusReply* reply, int isWrite, int unit, int safeSto
         if (isWrite) {
             if (safeStop) {
                 /* 安全切电源成功：两路一个 0 一个 1。 */
+                int stopHadRetry = v->safeStopAttempts > 0;
                 v->coils[0] = SAFE_STOP_OUT0;
                 v->coils[1] = SAFE_STOP_OUT1;
                 v->safeStopPending = 0;
@@ -575,6 +1179,25 @@ static void processReply(XModbusReply* reply, int isWrite, int unit, int safeSto
                 XModbusClient_setNumberOfRetries((XModbusClient*)g_rtu, RTU_RETRIES);
                 logf("站 %d 已强制输出 %d/%d 切断电机电源", v->unit,
                      SAFE_STOP_OUT0, SAFE_STOP_OUT1);
+                if (vi >= 0 && g_mod[vi].state == MOD_STOPPING) {
+                    if (stopHadRetry) {
+                        /* 切电源写重试过：阀在重试期间可能已经多走，
+                         * 不能把目标值当成实际位置。 */
+                        g_mod[vi].state = MOD_FAULT;
+                        g_mod[vi].known = 0;
+                        logf("站 %d 调节切电源曾失败，位置未知，请回零/全开",
+                             v->unit);
+                    } else {
+                        g_mod[vi].curTenth = g_mod[vi].targetTenth;
+                        g_mod[vi].known = 1;
+                        g_mod[vi].state = MOD_IDLE;
+                        g_mod[vi].lastMoveMs =
+                            (int)(nowMs() - g_mod[vi].moveStartMs);
+                        g_mod[vi].moveCount++;
+                        logf("站 %d 调节定位完成：估算开度 %.1f%%（已切 0/1）",
+                             v->unit, g_mod[vi].curTenth / 10.0);
+                    }
+                }
             } else {
                 /* 正常写：两路同值（1/1=开，0/0=关）。 */
                 v->coils[0] = v->target ? 1u : 0u;
@@ -594,6 +1217,13 @@ static void processReply(XModbusReply* reply, int isWrite, int unit, int safeSto
             if (v->state == VS_OPENING && v->di[0]) {
                 v->openCount++;
                 v->lastFeedbackMs = nowMs() - v->actionStartMs;
+                if (vi >= 0) {
+                    g_mod[vi].curTenth = 1000;
+                    g_mod[vi].targetTenth = 1000;
+                    g_mod[vi].known = 1;
+                    g_mod[vi].state = MOD_IDLE;
+                    g_mod[vi].lastMoveMs = (int)v->lastFeedbackMs;
+                }
                 logf("站 %d 开到位，用时 %.2fs，强制输出 %d/%d 关闭电源",
                      v->unit, (double)v->lastFeedbackMs / 1000.0,
                      SAFE_STOP_OUT0, SAFE_STOP_OUT1);
@@ -611,6 +1241,13 @@ static void processReply(XModbusReply* reply, int isWrite, int unit, int safeSto
             } else if (v->state == VS_CLOSING && v->di[1]) {
                 v->closeCount++;
                 v->lastFeedbackMs = nowMs() - v->actionStartMs;
+                if (vi >= 0) {
+                    g_mod[vi].curTenth = 0;
+                    g_mod[vi].targetTenth = 0;
+                    g_mod[vi].known = 1;
+                    g_mod[vi].state = MOD_IDLE;
+                    g_mod[vi].lastMoveMs = (int)v->lastFeedbackMs;
+                }
                 logf("站 %d 关到位，用时 %.2fs，强制输出 %d/%d 关闭电源",
                      v->unit, (double)v->lastFeedbackMs / 1000.0,
                      SAFE_STOP_OUT0, SAFE_STOP_OUT1);
@@ -660,9 +1297,16 @@ static bool sendRequest(bool isWrite, int unit, int on)
     if (XModbusDevice_state((XModbusDevice*)g_rtu) !=
         XModbusDevice_ConnectedState)
         return false;
-    /* 正常请求恢复缺省超时/重试（防安全输出留下的短参数串到业务请求）。 */
-    XModbusClient_setTimeout((XModbusClient*)g_rtu, RTU_TIMEOUT_MS);
-    XModbusClient_setNumberOfRetries((XModbusClient*)g_rtu, RTU_RETRIES);
+    /* 正常请求恢复缺省超时/重试（防安全输出留下的短参数串到业务请求）。
+     * 调节定位的驱动写例外：用 500ms/1 次，写应答丢失时尽快判故障并切电源，
+     * 避免长重试把“到点断电”拖后几秒。 */
+    if (isWrite && g_shortWrite) {
+        XModbusClient_setTimeout((XModbusClient*)g_rtu, 500);
+        XModbusClient_setNumberOfRetries((XModbusClient*)g_rtu, 1);
+    } else {
+        XModbusClient_setTimeout((XModbusClient*)g_rtu, RTU_TIMEOUT_MS);
+        XModbusClient_setNumberOfRetries((XModbusClient*)g_rtu, RTU_RETRIES);
+    }
     if (isWrite) {
         if (!g_writeUnit) return false;
         XModbusDataUnit_setValue(g_writeUnit, 0, on ? 1u : 0u);
@@ -714,6 +1358,11 @@ static bool sendSafeStop(int idx)
     if (now < v->nextSafeStopMs) return false;
     if (v->safeStopAttempts >= v->safeStopMax && v->safeStopPending) {
         v->safeStopPending = 0;
+        if (v->enabled) v->safeStopFailed = 1;
+        if (g_mod[idx].state == MOD_STOPPING) {
+            g_mod[idx].state = MOD_FAULT;
+            g_mod[idx].known = 0;
+        }
         logf("站 %d 远程切电源重试已达上限，停止重试；请人工断电", v->unit);
         return false;
     }
@@ -792,6 +1441,449 @@ static bool startAction(int idx, int target, bool manual)
     return true;
 }
 
+/** @brief 调节：全开/回零（等 DI 限位反馈）。 */
+static void modStartEndpoint(int idx, int targetOpen)
+{
+    Valve* v = &g_valves[idx];
+    ModInfo* m = &g_mod[idx];
+    if (!g_modMode) return;
+    if (!v->enabled) {
+        logf("站 %d 未勾选，不参与调节", v->unit);
+        return;
+    }
+    if (!linkConnected()) {
+        logf("站 %d 未连接", v->unit);
+        return;
+    }
+    if (g_pending) {
+        logf("站 %d 总线忙，稍后再试", v->unit);
+        return;
+    }
+    if (m->state == MOD_MOVING || m->state == MOD_STOPPING) {
+        logf("站 %d 正在定位中", v->unit);
+        return;
+    }
+    if (m->calibActive) {
+        logf("站 %d 初始化校时中", v->unit);
+        return;
+    }
+    m->state = MOD_IDLE;
+    m->known = 0;              /* 等限位反馈确认后再置 1 */
+    m->targetTenth = targetOpen ? 1000 : 0;
+    m->startTenth = m->curTenth;
+    m->dir = targetOpen ? 1 : -1;
+    m->moveStartMs = nowMs();
+    m->moveDurationMs = 0;
+    if (!startAction(idx, targetOpen, true)) {
+        m->state = MOD_FAULT;
+        m->known = 0;
+        v->safeStopPending = 1;
+        v->safeStopMax = 3;
+        v->safeStopAttempts = 0;
+        v->nextSafeStopMs = 0;
+        logf("站 %d 调节%s命令失败，已请求切电源", v->unit,
+             targetOpen ? "全开" : "回零");
+        uiUpdate();
+        return;
+    }
+    logf("站 %d 调节%s中（等限位反馈）", v->unit,
+         targetOpen ? "全开" : "回零");
+    uiUpdate();
+}
+
+/** @brief 调节：定位到目标开度（0/100% 走限位，中间位定时切电源）。 */
+static void modStartTarget(int idx)
+{
+    Valve* v = &g_valves[idx];
+    ModInfo* m = &g_mod[idx];
+    int targetTenth;
+    int signedDelta;
+    int absDelta;
+    int fullMs;
+    int deadMs;
+    int duration;
+    int dir;
+    bool sent;
+    if (!g_modMode) return;
+    if (!v->enabled) {
+        logf("站 %d 未勾选，不参与调节", v->unit);
+        return;
+    }
+    if (!linkConnected()) {
+        logf("站 %d 未连接", v->unit);
+        return;
+    }
+    if (g_pending) {
+        logf("站 %d 总线忙，稍后再试", v->unit);
+        return;
+    }
+    if (m->state == MOD_MOVING || m->state == MOD_STOPPING) {
+        logf("站 %d 正在定位中", v->unit);
+        return;
+    }
+    if (m->calibActive) {
+        logf("站 %d 初始化校时中", v->unit);
+        return;
+    }
+    targetTenth = g_targetSpin[idx] ? XSpinBox_value(g_targetSpin[idx]) * 10 : 0;
+    if (targetTenth <= 0) {
+        modStartEndpoint(idx, 0);
+        return;
+    }
+    if (targetTenth >= 1000) {
+        modStartEndpoint(idx, 1);
+        return;
+    }
+    if (m->state == MOD_FAULT) {
+        logf("站 %d 调节故障：先回零或全开建立基准", v->unit);
+        return;
+    }
+    if (!m->known) {
+        logf("站 %d 位置基准未知：先回零/全开", v->unit);
+        return;
+    }
+    signedDelta = targetTenth - m->curTenth;
+    absDelta = signedDelta < 0 ? -signedDelta : signedDelta;
+    if (absDelta < 5) {
+        logf("站 %d 已在目标附近（估算 %.1f%%）", v->unit,
+             m->curTenth / 10.0);
+        return;
+    }
+    fullMs = g_fullSpin[idx] ? XSpinBox_value(g_fullSpin[idx]) : 9000;
+    deadMs = g_deadSpin[idx] ? XSpinBox_value(g_deadSpin[idx]) : 150;
+    if (fullMs < 200) fullMs = 200;
+    if (deadMs < 0) deadMs = 0;
+    if (deadMs >= fullMs) deadMs = fullMs / 4;
+    duration = deadMs +
+               (int)((int64_t)absDelta * (fullMs - deadMs) / 1000);
+    if (duration < 50) duration = 50;
+    dir = signedDelta > 0 ? 1 : -1;
+
+    v->target = dir > 0 ? 1 : 0;
+    /* 先置 MOVING 再发写：sendRequest 可能同步收口，processReply 要靠
+     * 这个状态识别“定位驱动写失败”；否则失败会被当成正常动作继续计时。 */
+    m->startTenth = m->curTenth;
+    m->targetTenth = targetTenth;
+    m->dir = dir;
+    m->moveStartMs = nowMs();
+    m->moveDurationMs = duration;
+    m->state = MOD_MOVING;
+    m->known = 1;
+    g_shortWrite = 1;
+    sent = sendRequest(true, v->unit, v->target);
+    g_shortWrite = 0;
+    if (!sent) {
+        m->state = MOD_FAULT;
+        m->known = 0;
+        v->safeStopPending = 1;
+        v->safeStopMax = 3;
+        v->safeStopAttempts = 0;
+        v->nextSafeStopMs = 0;
+        logf("站 %d 调节驱动命令发送失败，已请求切电源", v->unit);
+        uiUpdate();
+        return;
+    }
+    if (m->state == MOD_FAULT) {
+        /* 同步收口的写失败已由 processReply 置 FAULT/请求切电源。 */
+        uiUpdate();
+        return;
+    }
+    logf("站 %d 调节定位：%.1f%% → %.1f%%，%s %dms"
+         "（全行程 %dms/死区 %dms）",
+         v->unit, m->startTenth / 10.0, m->targetTenth / 10.0,
+         dir > 0 ? "开" : "关", duration, fullMs, deadMs);
+    uiUpdate();
+}
+
+/** @brief 调节：立即切 0/1 电源；动作中则位置作废。 */
+static void modCut(int idx)
+{
+    Valve* v = &g_valves[idx];
+    ModInfo* m = &g_mod[idx];
+    bool moving;
+    if (!g_modMode) return;
+    if (!v->enabled) {
+        logf("站 %d 未勾选，不参与调节", v->unit);
+        return;
+    }
+    if (!linkConnected()) {
+        logf("站 %d 未连接", v->unit);
+        return;
+    }
+    if (m->calibActive) {
+        m->calibActive = 0;
+        logf("站 %d 取消初始化校时", v->unit);
+    }
+    moving = (m->state == MOD_MOVING || m->state == MOD_STOPPING ||
+              v->state == VS_OPENING || v->state == VS_CLOSING);
+    if (moving) {
+        m->known = 0;
+        m->state = MOD_IDLE;
+        v->state = VS_IDLE;    /* 取消等限位，直接切电源 */
+        logf("站 %d 手动切电源：位置未知，请回零/全开", v->unit);
+    } else {
+        logf("站 %d 手动切电源", v->unit);
+    }
+    v->safeStopPending = 1;
+    v->safeStopMax = 3;
+    v->safeStopAttempts = 0;
+    v->nextSafeStopMs = 0;
+    v->safeStopFailed = 0;
+    uiUpdate();
+}
+
+/** @brief 调节定时到点：请求 0/1 切电源；故障/切电源失败清位置。 */
+static void modDeadlineTick(int64_t now)
+{
+    int i;
+    for (i = 0; i < MAX_VALVES; ++i) {
+        Valve* v = &g_valves[i];
+        ModInfo* m = &g_mod[i];
+        if (!v->enabled) continue;
+        if (m->state == MOD_MOVING) {
+            if (v->state == VS_COMM_FAULT || v->state == VS_FAULT) {
+                m->state = MOD_FAULT;
+                m->known = 0;
+                continue;
+            }
+            if (now - m->moveStartMs >= m->moveDurationMs) {
+                m->state = MOD_STOPPING;
+                v->safeStopPending = 1;
+                v->safeStopMax = 3;
+                v->safeStopAttempts = 0;
+                v->nextSafeStopMs = 0;
+                v->safeStopFailed = 0;
+                logf("站 %d 调节到达 %.1f%%（驱动 %lldms），切 0/1 电源",
+                     v->unit, m->targetTenth / 10.0,
+                     (long long)(now - m->moveStartMs));
+            }
+        } else if (m->state == MOD_STOPPING) {
+            if (v->safeStopFailed) {
+                m->state = MOD_FAULT;
+                m->known = 0;
+            }
+        }
+    }
+}
+
+/** @brief 初始化校时失败收口：取消校时、清位置、请求切 0/1。 */
+static void modCalibFail(int idx, const char* why)
+{
+    Valve* v = &g_valves[idx];
+    ModInfo* m = &g_mod[idx];
+    if (!m->calibActive) return;
+    m->calibActive = 0;
+    m->state = MOD_FAULT;
+    m->known = 0;
+    v->safeStopPending = 1;
+    v->safeStopMax = 3;
+    v->safeStopAttempts = 0;
+    v->nextSafeStopMs = 0;
+    logf("站 %d 初始化校时失败：%s；位置未知，已请求切 0/1",
+         v->unit, why);
+}
+
+/**
+ * @brief 开始初始化校时：回零 -> 全开 -> 关回，实测两个全行程。
+ * @details 完整跑一遍开关阀，记录全开/全关时间并取平均自动填入
+ *          “全行程(ms)”；结束停在关到位（0%）。中间会先写 0/1，
+ *          每步到位后也先切电源，再走下一步。
+ */
+static void modCalibStart(int idx)
+{
+    Valve* v = &g_valves[idx];
+    ModInfo* m = &g_mod[idx];
+    if (!g_modMode) return;
+    if (!v->enabled) {
+        logf("站 %d 未勾选，不参与校时", v->unit);
+        return;
+    }
+    if (!linkConnected()) {
+        logf("站 %d 未连接", v->unit);
+        return;
+    }
+    if (g_pending) {
+        logf("站 %d 总线忙，稍后再试", v->unit);
+        return;
+    }
+    if (m->calibActive) {
+        logf("站 %d 初始化校时已在进行", v->unit);
+        return;
+    }
+    if (m->state == MOD_MOVING || m->state == MOD_STOPPING ||
+        v->state == VS_OPENING || v->state == VS_CLOSING) {
+        logf("站 %d 正在动作，等完成/按停止后再校时", v->unit);
+        return;
+    }
+    m->calibActive = 1;
+    m->calibStep = 0;
+    m->calibPhase = 0;
+    m->calibOpenMs = 0;
+    m->calibCloseMs = 0;
+    m->state = MOD_IDLE;
+    m->known = 0;
+    m->targetTenth = 0;
+    /* 校时也是故障恢复路径：清掉循环/调节留下的 FAULT/COMM_FAULT 状态，
+     * 否则 modCalibTick 一进来就会把校时判失败。 */
+    v->state = VS_IDLE;
+    v->consecutiveCommErr = 0;
+    v->safeStopPending = 1;
+    v->safeStopMax = 3;
+    v->safeStopAttempts = 0;
+    v->nextSafeStopMs = 0;
+    v->safeStopFailed = 0;
+    logf("站 %d 开始初始化校时：回零(DI1) → 全开(DI0) → 关回(DI1)",
+         v->unit);
+    uiUpdate();
+}
+
+/**
+ * @brief 初始化校时状态机：等 0/1 收口 -> 发动作 -> 等限位 -> 记录时间。
+ * @details 在 tick 的 connected&&!g_pending 段最前面调用；每步到位后
+ *          processReply 会置 safeStopPending，这里等它收口再走下一步。
+ */
+static void modCalibTick(void)
+{
+    int i;
+    for (i = 0; i < MAX_VALVES; ++i) {
+        Valve* v = &g_valves[i];
+        ModInfo* m = &g_mod[i];
+        if (!m->calibActive) continue;
+        if (!v->enabled) {
+            modCalibFail(i, "阀未启用");
+            continue;
+        }
+        if (v->state == VS_FAULT || v->state == VS_COMM_FAULT) {
+            modCalibFail(i, v->state == VS_FAULT ? "动作超时" : "通信故障");
+            continue;
+        }
+        if (m->calibPhase == 0) {
+            /* 等 0/1 安全输出收口；没有就补发一次。 */
+            if (v->safeStopFailed) {
+                modCalibFail(i, "切电源失败");
+                continue;
+            }
+            if (g_pending || v->safeStopPending) continue;
+            if (v->coils[0] != SAFE_STOP_OUT0 ||
+                v->coils[1] != SAFE_STOP_OUT1) {
+                v->safeStopPending = 1;
+                v->safeStopMax = 3;
+                v->safeStopAttempts = 0;
+                v->nextSafeStopMs = 0;
+                continue;
+            }
+            {
+                int target = (m->calibStep == 1) ? 1 : 0;
+                const char* what = (m->calibStep == 0)
+                    ? "回零（关到 DI1）"
+                    : (m->calibStep == 1 ? "全开（到 DI0）" : "关回（到 DI1）");
+                if (!startAction(i, target, true)) {
+                    modCalibFail(i, "动作命令发送失败");
+                    continue;
+                }
+                m->calibPhase = 1;
+                logf("站 %d 初始化校时 %d/3：%s", v->unit,
+                     m->calibStep + 1, what);
+            }
+        } else if (v->state == VS_IDLE) {
+            /* 到位：手动动作回到 IDLE；lastFeedbackMs 是本步实测用时。 */
+            int ms = (int)v->lastFeedbackMs;
+            if (m->calibStep == 1) m->calibOpenMs = ms;
+            else if (m->calibStep == 2) m->calibCloseMs = ms;
+            m->calibStep++;
+            m->calibPhase = 0;   /* 先等本步到位后的 0/1 收口 */
+            if (m->calibStep >= 3) {
+                int avg;
+                if (m->calibOpenMs < 100 || m->calibCloseMs < 100) {
+                    modCalibFail(i, "实测时间异常");
+                    continue;
+                }
+                avg = (m->calibOpenMs + m->calibCloseMs) / 2;
+                if (avg < 1000) avg = 1000;
+                if (avg > 30000) avg = 30000;
+                if (g_fullSpin[i]) XSpinBox_setValue(g_fullSpin[i], avg);
+                m->curTenth = 0;
+                m->targetTenth = 0;
+                m->known = 1;
+                m->state = MOD_IDLE;
+                m->calibActive = 0;
+                logf("站 %d 初始化校时完成：全开 %dms / 全关 %dms / 总 %dms，"
+                     "平均 %dms 已填入全行程；位置=0%%",
+                     v->unit, m->calibOpenMs, m->calibCloseMs,
+                     m->calibOpenMs + m->calibCloseMs, avg);
+            }
+        }
+    }
+}
+
+/** @brief 退出前泵事件（主事件循环已退出，用于等切电源应答）。 */
+static void guiExitPump(int ms)
+{
+    int64_t end = nowMs() + ms;
+    while (nowMs() < end) {
+        XCoreApplication_processEvents(XEventLoop_AllEvents);
+#if defined(_WIN32)
+        Sleep(1);
+#else
+        usleep(1000);
+#endif
+    }
+}
+
+/**
+ * @brief 退出前兜底：有动作未完成时尝试写 0/1 切电源。
+ * @details 正常关闭窗口/--seconds 到点时主循环已退出；这里用
+ *          processEvents 再等一小段应答。总线坏了最多等 2.5s，之后
+ *          明确提示人工断电。不能保证强杀进程（任务管理器）时执行。
+ */
+static void guiSafeStopOnExit(void)
+{
+    int i;
+    int any = 0;
+    int64_t deadline;
+    if (!g_rtu) return;
+    for (i = 0; i < MAX_VALVES; ++i) {
+        Valve* v = &g_valves[i];
+        if (!v->enabled) continue;
+        if (v->safeStopPending ||
+            g_mod[i].state == MOD_MOVING || g_mod[i].state == MOD_STOPPING ||
+            v->state == VS_OPENING || v->state == VS_CLOSING) {
+            v->safeStopPending = 1;
+            v->safeStopMax = 3;
+            v->safeStopAttempts = 0;
+            v->nextSafeStopMs = 0;
+            v->safeStopFailed = 0;
+            any = 1;
+        }
+    }
+    if (!any) return;
+    logf("退出前切电源：有动作未完成，尝试 0/1 断电");
+    deadline = nowMs() + 2500;
+    while (nowMs() < deadline) {
+        bool pendingAny = false;
+        if (g_pending) {
+            guiExitPump(20);
+            continue;
+        }
+        for (i = 0; i < MAX_VALVES; ++i) {
+            Valve* v = &g_valves[i];
+            if (!v->enabled || !v->safeStopPending) continue;
+            pendingAny = true;
+            if (sendSafeStop(i)) {
+                guiExitPump(20);
+                break;
+            }
+        }
+        if (!pendingAny) break;
+        guiExitPump(50);
+    }
+    for (i = 0; i < MAX_VALVES; ++i) {
+        Valve* v = &g_valves[i];
+        if (v->enabled && v->safeStopPending)
+            logf("站 %d 退出切电源未确认，请人工断电", v->unit);
+    }
+}
+
 /** @brief 在途请求卡死时的最后兜底：断开并重建 RTU 客户端。 */
 static void guiForceReconnect(void)
 {
@@ -803,6 +1895,11 @@ static void guiForceReconnect(void)
         Valve* v = &g_valves[i];
         if (v->state == VS_OPENING || v->state == VS_CLOSING)
             ++v->commErrorCount;
+        if (g_mod[i].state == MOD_MOVING || g_mod[i].state == MOD_STOPPING ||
+            v->state == VS_OPENING || v->state == VS_CLOSING) {
+            g_mod[i].state = MOD_IDLE;
+            g_mod[i].known = 0;
+        }
         v->state = v->enabled ? VS_IDLE : VS_DISABLED;
         v->consecutiveCommErr = 0;
         if (!v->enabled) {
@@ -832,6 +1929,17 @@ static void onLinkUp(void)
     for (i = 0; i < MAX_VALVES; ++i) {
         Valve* v = &g_valves[i];
         v->consecutiveCommErr = 0;
+        if (g_mod[i].state == MOD_MOVING || g_mod[i].state == MOD_STOPPING) {
+            /* 断链期间驱动可能已中断/继续，时间估算不再可信。 */
+            g_mod[i].state = MOD_IDLE;
+            g_mod[i].known = 0;
+            v->safeStopPending = 1;
+            v->safeStopMax = 3;
+            v->safeStopAttempts = 0;
+            v->nextSafeStopMs = 0;
+            v->safeStopFailed = 0;
+            logf("站 %d 断链恢复，调节位置未知；请求切电源", v->unit);
+        }
         if (v->state == VS_OPENING || v->state == VS_CLOSING) {
             /* 断链期间不把反馈窗口耗光：恢复后重新计时。 */
             v->actionStartMs = now;
@@ -926,6 +2034,11 @@ static void tick(void* userData, XTimerData* timer)
         feedbackMs = (g_feedbackSpin ? XSpinBox_value(g_feedbackSpin) : 15) * 1000LL;
         if (intervalMs < 1000) intervalMs = 1000;
         if (feedbackMs < 1000) feedbackMs = 1000;
+        /* 初始化校时优先：到步就发动作/记录时间；然后调节定时到点。 */
+        if (g_modMode) {
+            modCalibTick();
+            modDeadlineTick(now);
+        }
         /* ⓪ 切电源请求最高优先：超时/未勾选/通信故障的阀先强制输出
          * 一个 0 一个 1，避免电机持续堵转烧毁。 */
         for (i = 0; i < MAX_VALVES && !acted; ++i) {
@@ -939,12 +2052,29 @@ static void tick(void* userData, XTimerData* timer)
          * 否则界面会永远停在“正在开阀”。 */
         for (i = 0; i < MAX_VALVES && !acted; ++i) {
             Valve* v = &g_valves[i];
+            int64_t timeoutMs = feedbackMs;
+            int pollMs;
             if (!v->enabled) continue;
             if (v->state != VS_OPENING && v->state != VS_CLOSING)
                 continue;
-            if (now - v->actionStartMs > feedbackMs) {
+            if (g_modMode && g_fullSpin[i]) {
+                int64_t modTimeout =
+                    (int64_t)XSpinBox_value(g_fullSpin[i]) * 3 / 2;
+                if (modTimeout > timeoutMs) timeoutMs = modTimeout;
+            }
+            if (g_modMode && g_mod[i].calibActive) {
+                /* 校时就是要测真实行程：给足 30s，别被旧全行程/动作超时卡掉。 */
+                if (timeoutMs < 30000) timeoutMs = 30000;
+            }
+            if (now - v->actionStartMs > timeoutMs) {
                 v->fbTimeoutCount++;
                 v->state = VS_FAULT;
+                if (g_mod[i].calibActive) {
+                    g_mod[i].calibActive = 0;
+                    logf("站 %d 初始化校时失败：动作超时", v->unit);
+                }
+                g_mod[i].state = MOD_FAULT;
+                g_mod[i].known = 0;
                 v->safeStopPending = 1;
                 v->safeStopMax = 10;
                 v->safeStopAttempts = 0;
@@ -959,10 +2089,13 @@ static void tick(void* userData, XTimerData* timer)
                 break;
             }
             if (now >= v->nextPollMs) {
-                v->nextPollMs = now + POLL_INTERVAL_MS;
+                pollMs = (g_modMode && g_mod[i].calibActive)
+                             ? 50 : POLL_INTERVAL_MS;
+                v->nextPollMs = now + pollMs;
                 if (sendRequest(false, v->unit, 0)) acted = true;
             }
         }
+        if (g_modMode) goto tick_done;
         /* ② 自动循环：只在运行中启动新动作/换向。 */
         if (g_running && !acted) {
             for (i = 0; i < MAX_VALVES; ++i) {
@@ -994,6 +2127,10 @@ tick_done:
 static void onConnectClicked(XObject* sender, XVarList* args)
 {
     (void)sender; (void)args;
+    if (g_rtu && g_modMode && modBusy()) {
+        logf("调节动作/请求在途：先按“停止”或等完成后再断开");
+        return;
+    }
     if (g_rtu) rtuDisconnect();
     else rtuConnect();
     uiUpdate();
@@ -1004,6 +2141,10 @@ static void onStartClicked(XObject* sender, XVarList* args)
     int i;
     int enabledCount = 0;
     (void)sender; (void)args;
+    if (g_modMode) {
+        logf("当前是调节定位模式，请先切回循环测试");
+        return;
+    }
     if (!rtuConnect()) { uiUpdate(); return; }
     if (!g_rtu) return;
     for (i = 0; i < MAX_VALVES; ++i) {
@@ -1017,6 +2158,9 @@ static void onStartClicked(XObject* sender, XVarList* args)
         if (v->enabled) {
             v->state = VS_IDLE;
             v->safeStopPending = 0;
+            /* 循环从任意位置重新开到 DI0；调节估算在到位反馈前作废。 */
+            g_mod[i].state = MOD_IDLE;
+            g_mod[i].known = 0;
             ++enabledCount;
         } else {
             v->state = VS_DISABLED;
@@ -1039,7 +2183,38 @@ static void onStartClicked(XObject* sender, XVarList* args)
 
 static void onStopClicked(XObject* sender, XVarList* args)
 {
+    int i;
     (void)sender; (void)args;
+    if (g_modMode) {
+        int n = 0;
+        for (i = 0; i < MAX_VALVES; ++i) {
+            Valve* v = &g_valves[i];
+            ModInfo* m = &g_mod[i];
+            bool moving;
+            if (!v->enabled) continue;
+            if (m->calibActive) {
+                m->calibActive = 0;
+                logf("站 %d 取消初始化校时", v->unit);
+            }
+            moving = (m->state == MOD_MOVING || m->state == MOD_STOPPING ||
+                      v->state == VS_OPENING || v->state == VS_CLOSING);
+            if (moving) {
+                m->known = 0;
+                m->state = MOD_IDLE;
+                v->state = VS_IDLE;
+            }
+            v->safeStopPending = 1;
+            v->safeStopMax = 3;
+            v->safeStopAttempts = 0;
+            v->nextSafeStopMs = 0;
+            v->safeStopFailed = 0;
+            ++n;
+        }
+        if (n > 0) logf("停止调节：请求切 0/1 电源");
+        else logf("没有启用的阀");
+        uiUpdate();
+        return;
+    }
     g_running = false;
     logf("停止循环（当前动作会继续等到位/超时）");
     uiUpdate();
@@ -1067,6 +2242,70 @@ static void onClose0(XObject* s, XVarList* a) { (void)s; (void)a; if (!g_running
 static void onOpen1(XObject* s, XVarList* a)  { (void)s; (void)a; if (!g_running) startAction(1, 1, true); uiUpdate(); }
 static void onClose1(XObject* s, XVarList* a) { (void)s; (void)a; if (!g_running) startAction(1, 0, true); uiUpdate(); }
 
+/* 调节定位：每阀/每按钮独立槽（sender 是 receiver，不能按 sender 判向）。 */
+static void onModPos0(XObject* s, XVarList* a)  { (void)s; (void)a; modStartTarget(0); }
+static void onModPos1(XObject* s, XVarList* a)  { (void)s; (void)a; modStartTarget(1); }
+static void onModHome0(XObject* s, XVarList* a) { (void)s; (void)a; modStartEndpoint(0, 0); }
+static void onModHome1(XObject* s, XVarList* a) { (void)s; (void)a; modStartEndpoint(1, 0); }
+static void onModOpen0(XObject* s, XVarList* a) { (void)s; (void)a; modStartEndpoint(0, 1); }
+static void onModOpen1(XObject* s, XVarList* a) { (void)s; (void)a; modStartEndpoint(1, 1); }
+static void onModCut0(XObject* s, XVarList* a)  { (void)s; (void)a; modCut(0); }
+static void onModCut1(XObject* s, XVarList* a)  { (void)s; (void)a; modCut(1); }
+static void onModCalib0(XObject* s, XVarList* a) { (void)s; (void)a; modCalibStart(0); }
+static void onModCalib1(XObject* s, XVarList* a) { (void)s; (void)a; modCalibStart(1); }
+
+/** @brief 工作模式切换：循环测试 <-> 调节定位。 */
+static void onModeChanged(XObject* s, XVarList* a)
+{
+    int idx;
+    int i;
+    (void)s; (void)a;
+    if (!g_modeCombo) return;
+    idx = XComboBox_currentIndex(g_modeCombo);
+    if (idx < 0 || idx > 1) idx = 0;
+    if (idx == g_modMode) return;
+    if (g_running) {
+        logf("循环运行中：先按“停止”再切模式");
+        XComboBox_setCurrentIndex(g_modeCombo, g_modMode);
+        return;
+    }
+    if (modBusy()) {
+        logf("有动作/请求在途：等完成或按“停止”后再切模式");
+        XComboBox_setCurrentIndex(g_modeCombo, g_modMode);
+        return;
+    }
+    g_modMode = idx;
+    applyTickInterval();
+    if (g_modMode) {
+        for (i = 0; i < MAX_VALVES; ++i) {
+            Valve* v = &g_valves[i];
+            if (!v->enabled) continue;
+            if (v->state == VS_FAULT || v->state == VS_COMM_FAULT) {
+                /* 循环里超时/通信故障的位置不可信，切调节后必须重新回零。 */
+                g_mod[i].state = MOD_FAULT;
+                g_mod[i].known = 0;
+            }
+        }
+        if (linkConnected()) {
+            for (i = 0; i < MAX_VALVES; ++i) {
+                Valve* v = &g_valves[i];
+                if (!v->enabled) continue;
+                v->safeStopPending = 1;
+                v->safeStopMax = 3;
+                v->safeStopAttempts = 0;
+                v->nextSafeStopMs = 0;
+                v->safeStopFailed = 0;
+            }
+            logf("切换到调节定位：先切 0/1 电源，再“初始化/回零/全开”建立基准");
+        } else {
+            logf("切换到调节定位：连接后先切 0/1 电源，再“初始化/回零/全开”");
+        }
+    } else {
+        logf("切换到循环测试");
+    }
+    uiUpdate();
+}
+
 /** @brief 勾选/取消某阀参与测试；取消时立即请求切电源。 */
 static void valveEnableChanged(int idx)
 {
@@ -1080,6 +2319,13 @@ static void valveEnableChanged(int idx)
         return;
     }
     v->enabled = on;
+    /* 勾选状态变化后旧的位置估算不再可信（切换期间可能被切过电源）。 */
+    if (g_mod[idx].calibActive) {
+        g_mod[idx].calibActive = 0;
+        logf("站 %d 取消初始化校时", v->unit);
+    }
+    g_mod[idx].state = MOD_IDLE;
+    g_mod[idx].known = 0;
     if (!on) {
         v->state = VS_DISABLED;
         v->manual = 0;
@@ -1106,7 +2352,7 @@ static XHBoxLayout* rowNew(void)
 
 static void rowAddLabel(XHBoxLayout* row, const char* text)
 {
-    XLabel* lbl = makeLabel(g_win, text, 0, false);
+    XLabel* lbl = makeLabel(g_rowParent ? g_rowParent : g_win, text, 0, false);
     if (lbl) XBoxLayout_addWidget(row, (XWidget*)lbl);
 }
 
@@ -1116,9 +2362,15 @@ static void buildValveCard(XWidget* parent, XVBoxLayout* root, int idx)
     XLabel* title;
     char buf[128];
     Valve* v = &g_valves[idx];
+    g_rowParent = parent;
 
     snprintf(buf, sizeof(buf), "电动球阀 %d（站号 %d）", idx + 1, v->unit);
     row = rowNew();
+    g_cardAccent[idx] = makeAccentBar(parent, 4, 18);
+    if (g_cardAccent[idx]) {
+        XBoxLayout_addWidget(row, (XWidget*)g_cardAccent[idx]);
+        XBoxLayout_addSpacing(row, 8);
+    }
     g_enableCheck[idx] = XCheckBox_create(parent, 0);
     if (g_enableCheck[idx]) {
         XAbstractButton_setText_2((XAbstractButton*)g_enableCheck[idx],
@@ -1128,20 +2380,73 @@ static void buildValveCard(XWidget* parent, XVBoxLayout* root, int idx)
         XBoxLayout_addWidget(row, (XWidget*)g_enableCheck[idx]);
     }
     title = makeLabel(parent, buf, 18, true);
-    if (title) XBoxLayout_addWidget(row, (XWidget*)title);
+    if (title) {
+        setLabelColor((XWidget*)title, TH_TEXT);
+        XBoxLayout_addWidget(row, (XWidget*)title);
+    }
     XBoxLayout_addStretch(row, 1);
     XBoxLayout_addLayout(root, (XLayout*)row);
 
     g_stateLabel[idx] = makeLabel(parent, "待机", 26, true);
-    if (g_stateLabel[idx]) XBoxLayout_addWidget(root, (XWidget*)g_stateLabel[idx]);
+    if (g_stateLabel[idx]) {
+        setLabelColor((XWidget*)g_stateLabel[idx], TH_MUTED);
+        XBoxLayout_addWidget(root, (XWidget*)g_stateLabel[idx]);
+    }
 
     g_ioLabel[idx] = makeLabel(parent, "DO: 开=0 关=0    DI: 开到位=0 关到位=0",
                                14, false);
-    if (g_ioLabel[idx]) XBoxLayout_addWidget(root, (XWidget*)g_ioLabel[idx]);
+    if (g_ioLabel[idx]) {
+        setLabelColor((XWidget*)g_ioLabel[idx], TH_MUTED);
+        XBoxLayout_addWidget(root, (XWidget*)g_ioLabel[idx]);
+    }
 
     g_countLabel[idx] = makeLabel(parent,
         "开 0 次 | 关 0 次 | 动作超时 0 | 通信错 0 | 最近反馈 --", 14, false);
-    if (g_countLabel[idx]) XBoxLayout_addWidget(root, (XWidget*)g_countLabel[idx]);
+    if (g_countLabel[idx]) {
+        setLabelColor((XWidget*)g_countLabel[idx], TH_MUTED);
+        XBoxLayout_addWidget(root, (XWidget*)g_countLabel[idx]);
+    }
+
+    g_modLabel[idx] = makeLabel(parent, "调节：估算 --（先初始化/回零/全开）",
+                                14, false);
+    if (g_modLabel[idx]) {
+        setLabelColor((XWidget*)g_modLabel[idx], TH_MUTED);
+        XBoxLayout_addWidget(root, (XWidget*)g_modLabel[idx]);
+    }
+
+    /* 调节定位：目标开度 + 回零/全开/切电源 */
+    row = rowNew();
+    rowAddLabel(row, "目标开度");
+    g_targetSpin[idx] = makeSpin(parent, 0, 100, 50, 70);
+    if (g_targetSpin[idx]) XBoxLayout_addWidget(row, (XWidget*)g_targetSpin[idx]);
+    rowAddLabel(row, "%");
+    g_modPosBtn[idx] = makeButton(parent, "定位", 70);
+    g_modHomeBtn[idx] = makeButton(parent, "回零", 70);
+    g_modOpenBtn[idx] = makeButton(parent, "全开", 70);
+    g_modCutBtn[idx] = makeButton(parent, "切电源", 80);
+    styleButton(g_modPosBtn[idx], BTN_PRIMARY);
+    styleButton(g_modCutBtn[idx], BTN_DANGER);
+    if (g_modPosBtn[idx]) XBoxLayout_addWidget(row, (XWidget*)g_modPosBtn[idx]);
+    if (g_modHomeBtn[idx]) XBoxLayout_addWidget(row, (XWidget*)g_modHomeBtn[idx]);
+    if (g_modOpenBtn[idx]) XBoxLayout_addWidget(row, (XWidget*)g_modOpenBtn[idx]);
+    if (g_modCutBtn[idx]) XBoxLayout_addWidget(row, (XWidget*)g_modCutBtn[idx]);
+    XBoxLayout_addStretch(row, 1);
+    XBoxLayout_addLayout(root, (XLayout*)row);
+
+    /* 开环定位参数：全行程（含启动死区）/ 启动死区 */
+    row = rowNew();
+    rowAddLabel(row, "全行程(ms)");
+    g_fullSpin[idx] = makeSpin(parent, 1000, 30000, 9000, 90);
+    if (g_fullSpin[idx]) XBoxLayout_addWidget(row, (XWidget*)g_fullSpin[idx]);
+    rowAddLabel(row, "死区(ms)");
+    g_deadSpin[idx] = makeSpin(parent, 0, 2000, 150, 80);
+    if (g_deadSpin[idx]) XBoxLayout_addWidget(row, (XWidget*)g_deadSpin[idx]);
+    g_modCalibBtn[idx] = makeButton(parent, "初始化校时", 110);
+    styleButton(g_modCalibBtn[idx], BTN_ACCENT);
+    if (g_modCalibBtn[idx])
+        XBoxLayout_addWidget(row, (XWidget*)g_modCalibBtn[idx]);
+    XBoxLayout_addStretch(row, 1);
+    XBoxLayout_addLayout(root, (XLayout*)row);
 
     row = rowNew();
     g_openBtn[idx] = makeButton(parent, "手动开阀", 110);
@@ -1170,6 +2475,36 @@ static void buildValveCard(XWidget* parent, XVBoxLayout* root, int idx)
                 (XAbstractButton*)g_enableCheck[idx], false),
             (XObject*)g_win, idx == 0 ? onEnable0 : onEnable1,
             XConnectionType_Direct);
+    if (g_modPosBtn[idx])
+        XObject_connect((XObject*)g_modPosBtn[idx],
+            (size_t)XAbstractButton_clicked_signal(
+                (XAbstractButton*)g_modPosBtn[idx], false),
+            (XObject*)g_win, idx == 0 ? onModPos0 : onModPos1,
+            XConnectionType_Direct);
+    if (g_modHomeBtn[idx])
+        XObject_connect((XObject*)g_modHomeBtn[idx],
+            (size_t)XAbstractButton_clicked_signal(
+                (XAbstractButton*)g_modHomeBtn[idx], false),
+            (XObject*)g_win, idx == 0 ? onModHome0 : onModHome1,
+            XConnectionType_Direct);
+    if (g_modOpenBtn[idx])
+        XObject_connect((XObject*)g_modOpenBtn[idx],
+            (size_t)XAbstractButton_clicked_signal(
+                (XAbstractButton*)g_modOpenBtn[idx], false),
+            (XObject*)g_win, idx == 0 ? onModOpen0 : onModOpen1,
+            XConnectionType_Direct);
+    if (g_modCutBtn[idx])
+        XObject_connect((XObject*)g_modCutBtn[idx],
+            (size_t)XAbstractButton_clicked_signal(
+                (XAbstractButton*)g_modCutBtn[idx], false),
+            (XObject*)g_win, idx == 0 ? onModCut0 : onModCut1,
+            XConnectionType_Direct);
+    if (g_modCalibBtn[idx])
+        XObject_connect((XObject*)g_modCalibBtn[idx],
+            (size_t)XAbstractButton_clicked_signal(
+                (XAbstractButton*)g_modCalibBtn[idx], false),
+            (XObject*)g_win, idx == 0 ? onModCalib0 : onModCalib1,
+            XConnectionType_Direct);
 }
 
 static void buildUI(void)
@@ -1179,29 +2514,142 @@ static void buildUI(void)
     XHBoxLayout* cards;
     XVBoxLayout* card0;
     XVBoxLayout* card1;
+    XWidget* panel;
+    XVBoxLayout* panelLayout;
+    XWidget* panelHost;
+    XVBoxLayout* panelHostLayout;
+    XWidget* frame0;
+    XWidget* frame1;
+    XWidget* host0;
+    XWidget* host1;
+    XVBoxLayout* hostLayout0;
+    XVBoxLayout* hostLayout1;
+    XWidget* logCard;
+    XVBoxLayout* logLayout;
+    XWidget* logHost;
+    XVBoxLayout* logHostLayout;
     XLabel* lbl;
+    XLabel* subtitle;
+    XWidget* panelParent;
     int i;
 
     g_win = XWidget_create(NULL, 0);
     if (!g_win) return;
-    XWidget_setWindowTitle_2(g_win, "电动球阀循环稳定性测试");
-    XWidget_setGeometry(g_win, 80, 60, 1180, 780);
+    XWidget_setWindowTitle_2(g_win, "电动球阀循环/调节测试");
+    XWidget_setGeometry(g_win, 80, 60, 1180, 900);
+    XWidget_setBackgroundRole(g_win, XPaletteColorRole_Window);
+    XWidget_setAutoFillBackground(g_win, true);
 
     root = XVBoxLayout_create(g_win);
     if (!root) return;
     /* CSD 标题栏浮在内容区顶部：上边距必须让出条高，否则首行标题会被
      * 标题栏盖住上半截（1180x780 实测）。 */
-    XLayout_setContentsMargins((XLayout*)root, 14,
-                               XTitleBar_defaultHeight() + 10, 14, 12);
-    XLayout_setSpacing((XLayout*)root, 10);
+    XLayout_setContentsMargins((XLayout*)root, 20,
+                               XTitleBar_defaultHeight() + 14, 20, 16);
+    XLayout_setSpacing((XLayout*)root, 14);
 
-    g_title = makeLabel(g_win, "两路电动球阀 Modbus-RTU 循环测试", 24, true);
-    if (g_title) XBoxLayout_addWidget(root, (XWidget*)g_title);
+    row = rowNew();
+    lbl = makeAccentBar(g_win, 4, 30);
+    if (lbl) XBoxLayout_addWidget(row, (XWidget*)lbl);
+    XBoxLayout_addSpacing(row, 10);
+    g_title = makeLabel(g_win, "电动球阀测试台", 28, true);
+    if (g_title) {
+        setLabelColor((XWidget*)g_title, TH_TEXT);
+        XBoxLayout_addWidget(row, (XWidget*)g_title);
+    }
+    XBoxLayout_addSpacing(row, 16);
+    subtitle = makeLabel(g_win,
+        "Modbus-RTU · 2DI+2DO · 循环 / 调节定位", 13, false);
+    if (subtitle) {
+        setLabelColor((XWidget*)subtitle, TH_MUTED);
+        XBoxLayout_addWidget(row, (XWidget*)subtitle);
+    }
+    XBoxLayout_addStretch(row, 1);
+    XBoxLayout_addLayout(root, (XLayout*)row);
+
+    /* 配置区白卡：外框 1px + 内层白卡（普通 XWidget 才会填背景）。 */
+    panel = NULL;
+    panelLayout = NULL;
+    panelHost = makeBorderHost(g_win);
+    if (panelHost) {
+        panelHostLayout = XVBoxLayout_create(panelHost);
+        if (panelHostLayout) {
+            XLayout_setContentsMargins((XLayout*)panelHostLayout, 1, 1, 1, 1);
+            XLayout_setSpacing((XLayout*)panelHostLayout, 0);
+        }
+        panel = XWidget_create(panelHost, 0);
+        if (panel) {
+            XWidget_setBackgroundRole(panel, XPaletteColorRole_Base);
+            XWidget_setAutoFillBackground(panel, true);
+            XWidget_setSizePolicy(panel, XWidgetSizePolicy_Expanding,
+                                  XWidgetSizePolicy_Preferred);
+            styleCardContainer(panel, "configPanel", "#FFFFFF");
+            panelLayout = XVBoxLayout_create(panel);
+            if (panelLayout) {
+                XLayout_setContentsMargins((XLayout*)panelLayout,
+                                           16, 14, 16, 14);
+                XLayout_setSpacing((XLayout*)panelLayout, 10);
+            }
+        }
+        if (panel && panelHostLayout) {
+            XBoxLayout_addWidget(panelHostLayout, panel);
+            XBoxLayout_addWidget(root, panelHost);
+        }
+    }
+    if (!panel) {
+        panel = XWidget_create(g_win, 0);
+        if (panel) {
+            XWidget_setBackgroundRole(panel, XPaletteColorRole_Base);
+            XWidget_setAutoFillBackground(panel, true);
+            XWidget_setSizePolicy(panel, XWidgetSizePolicy_Expanding,
+                                  XWidgetSizePolicy_Preferred);
+            styleCardContainer(panel, "configPanel", "#FFFFFF");
+            panelLayout = XVBoxLayout_create(panel);
+            if (panelLayout) {
+                XLayout_setContentsMargins((XLayout*)panelLayout,
+                                           16, 14, 16, 14);
+                XLayout_setSpacing((XLayout*)panelLayout, 10);
+            }
+            XBoxLayout_addWidget(root, panel);
+        }
+    }
+    if (!panelLayout) {
+        panelLayout = XVBoxLayout_create(NULL);
+        XLayout_setSpacing((XLayout*)panelLayout, 10);
+        XBoxLayout_addLayout(root, (XLayout*)panelLayout);
+    }
+    panelParent = panel ? panel : g_win;
+    g_rowParent = panelParent;
+
+    /* 工作模式：循环测试 / 调节定位 */
+    row = rowNew();
+    rowAddLabel(row, "工作模式");
+    g_modeCombo = XComboBox_create(panelParent, 0);
+    if (g_modeCombo) {
+        XComboBox_addItem_2(g_modeCombo, "循环测试");
+        XComboBox_addItem_2(g_modeCombo, "调节定位");
+        XComboBox_setCurrentIndex(g_modeCombo, 0);
+        XWidget_setFixedWidth((XWidget*)g_modeCombo, 130);
+        XWidget_setFixedHeight((XWidget*)g_modeCombo, 30);
+        XBoxLayout_addWidget(row, (XWidget*)g_modeCombo);
+        XObject_connect((XObject*)g_modeCombo,
+            (size_t)XComboBox_activated_signal(g_modeCombo, 0),
+            (XObject*)g_win, onModeChanged, XConnectionType_Direct);
+    }
+    XBoxLayout_addSpacing(row, 16);
+    lbl = makeLabel(panelParent,
+        "循环=整阀开关长稳；调节=按目标开度定位（先初始化/回零/全开）", 13, false);
+    if (lbl) {
+        setLabelColor((XWidget*)lbl, TH_MUTED);
+        XBoxLayout_addWidget(row, (XWidget*)lbl);
+    }
+    XBoxLayout_addStretch(row, 1);
+    XBoxLayout_addLayout(panelLayout, (XLayout*)row);
 
     /* 配置行 1：串口/波特率/站号 */
     row = rowNew();
     rowAddLabel(row, "串口");
-    g_portEdit = XLineEdit_create(g_win, 0);
+    g_portEdit = XLineEdit_create(panelParent, 0);
     if (g_portEdit) {
         XLineEdit_setText(g_portEdit, "COM17");
         XWidget_setFixedWidth((XWidget*)g_portEdit, 110);
@@ -1209,7 +2657,7 @@ static void buildUI(void)
         XBoxLayout_addWidget(row, (XWidget*)g_portEdit);
     }
     rowAddLabel(row, "波特率");
-    g_baudCombo = XComboBox_create(g_win, 0);
+    g_baudCombo = XComboBox_create(panelParent, 0);
     if (g_baudCombo) {
         XComboBox_addItem_2(g_baudCombo, "9600");
         XComboBox_addItem_2(g_baudCombo, "19200");
@@ -1225,31 +2673,34 @@ static void buildUI(void)
         char buf[32];
         snprintf(buf, sizeof(buf), "站号%d", i + 1);
         rowAddLabel(row, buf);
-        g_unitSpin[i] = makeSpin(g_win, 1, 247, i == 0 ? 10 : 11, 70);
+        g_unitSpin[i] = makeSpin(panelParent, 1, 247, i == 0 ? 10 : 11, 70);
         if (g_unitSpin[i]) XBoxLayout_addWidget(row, (XWidget*)g_unitSpin[i]);
     }
     XBoxLayout_addStretch(row, 1);
-    XBoxLayout_addLayout(root, (XLayout*)row);
+    XBoxLayout_addLayout(panelLayout, (XLayout*)row);
 
     /* 配置行 2：间隔/超时/按钮 */
     row = rowNew();
     rowAddLabel(row, "动作间隔(秒)");
-    g_intervalSpin = makeSpin(g_win, 5, 3600, 60, 90);
+    g_intervalSpin = makeSpin(panelParent, 5, 3600, 60, 90);
     if (g_intervalSpin) XBoxLayout_addWidget(row, (XWidget*)g_intervalSpin);
     rowAddLabel(row, "动作超时(秒)");
-    g_feedbackSpin = makeSpin(g_win, 1, 120, 15, 90);
+    g_feedbackSpin = makeSpin(panelParent, 1, 120, 15, 90);
     if (g_feedbackSpin) XBoxLayout_addWidget(row, (XWidget*)g_feedbackSpin);
 
-    g_connectBtn = makeButton(g_win, "连接", 90);
-    g_startBtn = makeButton(g_win, "启动", 90);
-    g_stopBtn = makeButton(g_win, "停止", 90);
-    g_resetBtn = makeButton(g_win, "清零计数", 100);
+    g_connectBtn = makeButton(panelParent, "连接", 90);
+    g_startBtn = makeButton(panelParent, "启动", 90);
+    g_stopBtn = makeButton(panelParent, "停止", 90);
+    g_resetBtn = makeButton(panelParent, "清零计数", 100);
+    styleButton(g_connectBtn, BTN_PRIMARY);
+    styleButton(g_startBtn, BTN_SUCCESS);
+    styleButton(g_stopBtn, BTN_WARNING);
     if (g_connectBtn) XBoxLayout_addWidget(row, (XWidget*)g_connectBtn);
     if (g_startBtn) XBoxLayout_addWidget(row, (XWidget*)g_startBtn);
     if (g_stopBtn) XBoxLayout_addWidget(row, (XWidget*)g_stopBtn);
     if (g_resetBtn) XBoxLayout_addWidget(row, (XWidget*)g_resetBtn);
     XBoxLayout_addStretch(row, 1);
-    XBoxLayout_addLayout(root, (XLayout*)row);
+    XBoxLayout_addLayout(panelLayout, (XLayout*)row);
 
     if (g_connectBtn)
         XObject_connect((XObject*)g_connectBtn,
@@ -1270,39 +2721,172 @@ static void buildUI(void)
 
     /* 链路/统计 */
     row = rowNew();
-    g_linkLabel = makeLabel(g_win, "链路：未连接", 14, false);
-    g_statLabel = makeLabel(g_win, "请求 0 | 成功 0 | 错误 0", 14, false);
-    if (g_linkLabel) XBoxLayout_addWidget(row, (XWidget*)g_linkLabel);
-    XBoxLayout_addSpacing(row, 30);
-    if (g_statLabel) XBoxLayout_addWidget(row, (XWidget*)g_statLabel);
-    XBoxLayout_addStretch(row, 1);
-    XBoxLayout_addLayout(root, (XLayout*)row);
-
-    /* 两张阀卡并排 */
-    cards = rowNew();
-    card0 = XVBoxLayout_create(NULL);
-    card1 = XVBoxLayout_create(NULL);
-    if (card0) {
-        XLayout_setSpacing((XLayout*)card0, 6);
-        buildValveCard(g_win, card0, 0);
-        XBoxLayout_addLayout(cards, (XLayout*)card0);
+    g_linkLabel = makeLabel(panelParent, "● 链路：未连接    串口：COM17", 14, false);
+    g_statLabel = makeLabel(panelParent, "请求 0 | 成功 0 | 错误 0", 14, false);
+    if (g_linkLabel) {
+        setLabelColor((XWidget*)g_linkLabel, TH_FAINT);
+        XBoxLayout_addWidget(row, (XWidget*)g_linkLabel);
     }
-    if (card1) {
-        XLayout_setSpacing((XLayout*)card1, 6);
-        buildValveCard(g_win, card1, 1);
-        XBoxLayout_addLayout(cards, (XLayout*)card1);
+    XBoxLayout_addSpacing(row, 30);
+    if (g_statLabel) {
+        setLabelColor((XWidget*)g_statLabel, TH_MUTED);
+        XBoxLayout_addWidget(row, (XWidget*)g_statLabel);
+    }
+    XBoxLayout_addStretch(row, 1);
+    XBoxLayout_addLayout(panelLayout, (XLayout*)row);
+    g_rowParent = g_win;
+
+    /* 两张阀卡并排（1px 外框 + 内层白卡） */
+    cards = rowNew();
+    XLayout_setSpacing((XLayout*)cards, 16);
+    host0 = makeBorderHost(g_win);
+    host1 = makeBorderHost(g_win);
+    frame0 = NULL;
+    frame1 = NULL;
+    card0 = NULL;
+    card1 = NULL;
+    if (host0) {
+        hostLayout0 = XVBoxLayout_create(host0);
+        if (hostLayout0) {
+            XLayout_setContentsMargins((XLayout*)hostLayout0, 1, 1, 1, 1);
+            XLayout_setSpacing((XLayout*)hostLayout0, 0);
+        }
+        frame0 = XWidget_create(host0, 0);
+        if (frame0) {
+            XWidget_setBackgroundRole(frame0, XPaletteColorRole_Base);
+            XWidget_setAutoFillBackground(frame0, true);
+            XWidget_setSizePolicy(frame0, XWidgetSizePolicy_Expanding,
+                                  XWidgetSizePolicy_Preferred);
+            styleCardContainer(frame0, "valveCard0", "#FFFFFF");
+            card0 = XVBoxLayout_create(frame0);
+            if (card0) {
+                XLayout_setContentsMargins((XLayout*)card0, 16, 14, 16, 14);
+                XLayout_setSpacing((XLayout*)card0, 8);
+                buildValveCard(frame0, card0, 0);
+                if (hostLayout0) XBoxLayout_addWidget(hostLayout0, frame0);
+                XBoxLayout_addWidget(cards, host0);
+            }
+        }
+    }
+    if (!card0) {
+        card0 = XVBoxLayout_create(NULL);
+        if (card0) {
+            XLayout_setSpacing((XLayout*)card0, 8);
+            buildValveCard(g_win, card0, 0);
+            XBoxLayout_addLayout(cards, (XLayout*)card0);
+        }
+    }
+    if (host1) {
+        hostLayout1 = XVBoxLayout_create(host1);
+        if (hostLayout1) {
+            XLayout_setContentsMargins((XLayout*)hostLayout1, 1, 1, 1, 1);
+            XLayout_setSpacing((XLayout*)hostLayout1, 0);
+        }
+        frame1 = XWidget_create(host1, 0);
+        if (frame1) {
+            XWidget_setBackgroundRole(frame1, XPaletteColorRole_Base);
+            XWidget_setAutoFillBackground(frame1, true);
+            XWidget_setSizePolicy(frame1, XWidgetSizePolicy_Expanding,
+                                  XWidgetSizePolicy_Preferred);
+            styleCardContainer(frame1, "valveCard1", "#FFFFFF");
+            card1 = XVBoxLayout_create(frame1);
+            if (card1) {
+                XLayout_setContentsMargins((XLayout*)card1, 16, 14, 16, 14);
+                XLayout_setSpacing((XLayout*)card1, 8);
+                buildValveCard(frame1, card1, 1);
+                if (hostLayout1) XBoxLayout_addWidget(hostLayout1, frame1);
+                XBoxLayout_addWidget(cards, host1);
+            }
+        }
+    }
+    if (!card1) {
+        card1 = XVBoxLayout_create(NULL);
+        if (card1) {
+            XLayout_setSpacing((XLayout*)card1, 8);
+            buildValveCard(g_win, card1, 1);
+            XBoxLayout_addLayout(cards, (XLayout*)card1);
+        }
     }
     XBoxLayout_addLayout(root, (XLayout*)cards);
 
-    lbl = makeLabel(g_win, "运行日志", 16, true);
-    if (lbl) XBoxLayout_addWidget(root, (XWidget*)lbl);
-    g_log = XPlainTextEdit_create(g_win, 0);
-    if (g_log) {
-        XPlainTextEdit_setReadOnly(g_log, true);
-        XWidget_setMinimumHeight((XWidget*)g_log, 190);
-        setFontPx((XWidget*)g_log, 13, false);
-        XBoxLayout_addWidget(root, (XWidget*)g_log);
-        XBoxLayout_setStretchFactor(root, (XWidget*)g_log, 1);
+    row = rowNew();
+    lbl = makeAccentBar(g_win, 4, 20);
+    if (lbl) XBoxLayout_addWidget(row, (XWidget*)lbl);
+    XBoxLayout_addSpacing(row, 10);
+    lbl = makeLabel(g_win, "运行日志", 17, true);
+    if (lbl) {
+        setLabelColor((XWidget*)lbl, TH_TEXT);
+        XBoxLayout_addWidget(row, (XWidget*)lbl);
+    }
+    XBoxLayout_addSpacing(row, 12);
+    lbl = makeLabel(g_win,
+        "动作 / 反馈 / 超时 / 切电源；每 30 秒一条心跳", 12, false);
+    if (lbl) {
+        setLabelColor((XWidget*)lbl, TH_MUTED);
+        XBoxLayout_addWidget(row, (XWidget*)lbl);
+    }
+    XBoxLayout_addStretch(row, 1);
+    XBoxLayout_addLayout(root, (XLayout*)row);
+
+    logHost = makeBorderHost(g_win);
+    logCard = NULL;
+    logLayout = NULL;
+    logHostLayout = NULL;
+    if (logHost) {
+        XWidget_setSizePolicy(logHost, XWidgetSizePolicy_Expanding,
+                              XWidgetSizePolicy_Expanding);
+        logHostLayout = XVBoxLayout_create(logHost);
+        if (logHostLayout) {
+            XLayout_setContentsMargins((XLayout*)logHostLayout, 1, 1, 1, 1);
+            XLayout_setSpacing((XLayout*)logHostLayout, 0);
+        }
+        logCard = logHostLayout ? XWidget_create(logHost, 0) : NULL;
+        if (logCard) {
+            XWidget_setBackgroundRole(logCard,
+                                      XPaletteColorRole_AlternateBase);
+            XWidget_setAutoFillBackground(logCard, true);
+            XWidget_setSizePolicy(logCard, XWidgetSizePolicy_Expanding,
+                                  XWidgetSizePolicy_Expanding);
+            styleCardContainer(logCard, "logCard", "#F8FAFC");
+            logLayout = XVBoxLayout_create(logCard);
+            if (logLayout) {
+                XLayout_setContentsMargins((XLayout*)logLayout,
+                                           10, 10, 10, 10);
+                XLayout_setSpacing((XLayout*)logLayout, 0);
+            }
+            g_log = XPlainTextEdit_create(logCard, 0);
+            if (g_log) {
+                XPlainTextEdit_setReadOnly(g_log, true);
+                XWidget_setMinimumHeight((XWidget*)g_log, 170);
+                setFontPx((XWidget*)g_log, 13, false);
+                /* 引擎的 XPlainTextEdit 没有 QSS 绘制点：保持浅色正文，
+                 * 靠外层 1px 框+内边距做边界，不做深底浅字。 */
+                XWidget_setBackgroundRole((XWidget*)g_log,
+                                          XPaletteColorRole_Base);
+                XWidget_setAutoFillBackground((XWidget*)g_log, true);
+                if (logLayout) {
+                    XBoxLayout_addWidget(logLayout, (XWidget*)g_log);
+                    XBoxLayout_setStretchFactor(logLayout,
+                                                (XWidget*)g_log, 1);
+                }
+            }
+            if (g_log && logLayout) {
+                XBoxLayout_addWidget(logHostLayout, logCard);
+                XBoxLayout_setStretchFactor(logHostLayout, logCard, 1);
+                XBoxLayout_addWidget(root, logHost);
+                XBoxLayout_setStretchFactor(root, logHost, 1);
+            }
+        }
+    }
+    if (!g_log || !logHostLayout || !logLayout) {
+        g_log = XPlainTextEdit_create(g_win, 0);
+        if (g_log) {
+            XPlainTextEdit_setReadOnly(g_log, true);
+            XWidget_setMinimumHeight((XWidget*)g_log, 170);
+            setFontPx((XWidget*)g_log, 13, false);
+            XBoxLayout_addWidget(root, (XWidget*)g_log);
+            XBoxLayout_setStretchFactor(root, (XWidget*)g_log, 1);
+        }
     }
 
     for (i = 0; i < MAX_VALVES; ++i) {
@@ -1350,12 +2934,21 @@ int main(int argc, char** argv)
             g_shotPath = argv[++i];
         } else if (strcmp(argv[i], "--autostart") == 0) {
             g_autoStart = true;
+        } else if (strcmp(argv[i], "--mod") == 0) {
+            g_autoMod = true;
+        } else if (strcmp(argv[i], "--calib") == 0) {
+            g_autoCalib = true;
         } else if (strcmp(argv[i], "--disable") == 0 && i + 1 < argc) {
             g_disableList = argv[++i];
         } else if (strcmp(argv[i], "--log-file") == 0 && i + 1 < argc) {
             const char* path = argv[++i];
             g_logFile = fopen(path, "w");
         }
+    }
+    if (g_autoCalib) {
+        /* --calib 是无人值守/联调用：等价 --mod --autostart + 连接后校时。 */
+        g_autoMod = true;
+        g_autoStart = true;
     }
 
     app = XGuiApplication_create_ex(XCLASS_DEFAULT_MEMORY_TYPE, argc, argv);
@@ -1368,8 +2961,10 @@ int main(int argc, char** argv)
         XFont_setPixelSize(appFont, 15);
         XGuiApplication_setFont(appFont);
     }
+    applyAppTheme();
 
     memset(g_valves, 0, sizeof(g_valves));
+    memset(g_mod, 0, sizeof(g_mod));
     g_valves[0].unit = 10;
     g_valves[1].unit = 11;
     g_valves[0].lastFeedbackMs = -1;
@@ -1388,6 +2983,12 @@ int main(int argc, char** argv)
     if (!g_win) {
         fprintf(stderr, "ValveCycleGui: window create failed\n");
         return 1;
+    }
+    /* 勾选框是“参与测试”的唯一事实源：建页后先同步到 enabled，
+     * 否则调节模式在没按过“启动”时所有调节按钮都是灰的。 */
+    for (i = 0; i < MAX_VALVES; ++i) {
+        g_valves[i].enabled = g_enableCheck[i]
+            ? (XCheckBox_isChecked(g_enableCheck[i]) ? 1 : 0) : 1;
     }
 
     /* 命令行覆盖（UI 建好后） */
@@ -1448,9 +3049,14 @@ int main(int argc, char** argv)
             if (p) ++p;
         }
     }
+    if (g_autoMod) {
+        g_modMode = 1;
+        if (g_modeCombo) XComboBox_setCurrentIndex(g_modeCombo, 1);
+        logf("--mod：启动为调节定位模式（连接后先切 0/1 电源，再初始化/回零/全开）");
+    }
     g_tick = XTimer_create_ex(XCLASS_DEFAULT_MEMORY_TYPE);
     if (g_tick) {
-        XTimer_setInterval(g_tick, TICK_MS);
+        XTimer_setInterval(g_tick, g_modMode ? 50 : TICK_MS);
         XTimer_setTimerCallback(g_tick, tick);
         XTimer_setUserData(g_tick, NULL);
         XTimer_start_base(g_tick);
@@ -1458,8 +3064,15 @@ int main(int argc, char** argv)
     uiUpdate();
     XWidget_showNormal(g_win);
     if (g_autoStart) {
-        logf("--autostart：自动连接并启动");
-        onStartClicked(NULL, NULL);
+        if (g_autoMod) {
+            logf("--mod --autostart：自动连接（不启动循环）");
+            if (!rtuConnect()) logf("自动连接失败，请检查串口");
+            if (g_autoCalib && g_rtu) modCalibStart(0);
+            uiUpdate();
+        } else {
+            logf("--autostart：自动连接并启动");
+            onStartClicked(NULL, NULL);
+        }
     }
     if (g_exitSeconds > 0)
         logf("无头模式：%d 秒后自动退出", g_exitSeconds);
@@ -1470,6 +3083,7 @@ int main(int argc, char** argv)
         XObject_deleteLater((XObject*)g_tick);
         g_tick = NULL;
     }
+    guiSafeStopOnExit();
     if (g_rtu) rtuDisconnect();
     if (g_diUnit) XClassDelete((XClass*)g_diUnit);
     if (g_writeUnit) XClassDelete((XClass*)g_writeUnit);

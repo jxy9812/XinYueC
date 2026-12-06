@@ -9,7 +9,8 @@
 """
 
 from PyQt5.QtCore import Qt, QTimer, pyqtSignal
-from PyQt5.QtWidgets import QApplication, QMainWindow, QStackedWidget, QWidget
+from PyQt5.QtWidgets import (QApplication, QMainWindow, QMessageBox,
+                             QStackedWidget, QWidget)
 
 from . import pages_registry as reg
 from . import permissions, proto, theme
@@ -169,6 +170,10 @@ class MainWindow(QMainWindow):
         # （用户口径「免得后台一直传输大量相机数据」）。每次打开重新建。
         self._camera_card = None
         self.title_bar.cameraClicked.connect(self._on_camera_clicked)
+        # [标题栏电源徽章 2026-12-04] 点开「关机 / 重启」卡。只影响本机；
+        # 真正执行在本窗（native 失败/状态栏提示都在这一层收口）。
+        self._power_card = None
+        self.title_bar.powerClicked.connect(self._on_power_clicked)
         # [设备健康详情卡 2026-11-25 用户口径「点击故障弹出卡片显示具体
         #  故障信息，点卡片外部关闭」] 懒建；Qt.Popup 自带点外部关闭。
         self._health_card = None
@@ -540,6 +545,89 @@ class MainWindow(QMainWindow):
         if self._camera_card is card:
             self._camera_card = None
             self._apply_topics()
+
+    def _on_power_clicked(self):
+        """顶栏电源徽章：弹/收「关机 / 重启」卡（点外部自动关闭）。"""
+        if self._power_card is not None:
+            try:
+                if self._power_card.isVisible():
+                    self._power_card.close()
+                    return
+                # Qt.Popup 点徽章时先被外部点击关掉，紧接着 clicked 又进来
+                # ⇒ 不能把它当成"重新打开"（否则点徽章关不掉卡片）。
+                if self._power_card.recently_hidden():
+                    return
+            except RuntimeError:
+                self._power_card = None
+        if self._power_card is None:
+            from .power_menu import PowerMenuCard
+            self._power_card = PowerMenuCard(self)
+            self._power_card.actionChosen.connect(self._on_power_action)
+        self._power_card.popup(self.title_bar.power_btn)
+
+    def _confirm_power_action(self, action):
+        """关机/重启的二次确认（2026-12-06 用户口径「都二次确认下」）。
+
+        [为什么必须确认] 电源卡本身就是两个大按钮，误触一下就会真的关机/
+        重启；现场设备正在运行时尤其危险。默认按钮放在「取消」，回车/ESC
+        都不会误执行。
+        """
+        label = "关机" if action == "shutdown" else "重启"
+        box = QMessageBox(self)
+        box.setIcon(QMessageBox.Warning)
+        box.setWindowTitle("%s确认" % label)
+        if action == "shutdown":
+            box.setText("确定关闭本机电源？")
+            box.setInformativeText(
+                "执行后当前会话立即中断，需现场重新上电才能恢复。")
+        else:
+            box.setText("确定重新启动本机？")
+            box.setInformativeText(
+                "执行后当前会话立即中断，设备重启期间无法操作。")
+        act_btn = box.addButton(label, QMessageBox.DestructiveRole)
+        cancel_btn = box.addButton("取消", QMessageBox.RejectRole)
+        box.setDefaultButton(cancel_btn)
+        box.setEscapeButton(cancel_btn)
+        box.exec_()
+        return box.clickedButton() is act_btn
+
+    def _on_power_action(self, action, confirm=True):
+        """电源卡选了「关机/重启」⇒ 二次确认后转 native 桥。
+
+        [安全] 真实入口（电源卡信号）用 confirm=True：先弹确认框，取消就
+        什么都不发；测试用替身桥时显式传 confirm=False（**绝不点真机**）。
+        """
+        from . import hsf_native
+        label = "关机" if action == "shutdown" else "重启"
+        if confirm and not self._confirm_power_action(action):
+            self.status_bar.set_message("已取消%s" % label)
+            return
+        if not hsf_native.available():
+            self.status_bar.set_message(
+                "%s不可用：未找到 hsb_bridge 动态库" % label)
+            return
+        self.status_bar.set_message("正在请求%s…" % label)
+
+        def _do():
+            try:
+                bridge = hsf_native.bridge()
+                if action == "shutdown":
+                    ok = bridge.system_shutdown()
+                else:
+                    ok = bridge.system_reboot()
+            except hsf_native.NativeUnavailable as exc:
+                self.status_bar.set_message("%s失败：%s" % (label, exc))
+                return
+            except Exception as exc:                 # noqa: BLE001
+                self.status_bar.set_message("%s失败：%s" % (label, exc))
+                return
+            if not ok:
+                self.status_bar.set_message(
+                    "%s失败：%s" % (label,
+                                   bridge.last_error() or "平台未提供后端"))
+
+        # 先让状态栏刷出「正在请求…」，再调可能不返回的平台接口。
+        QTimer.singleShot(120, _do)
 
     def _on_qr_clicked(self):
         """顶栏二维码徽章：弹「网页访问地址」卡（局域网/远程可切换）。

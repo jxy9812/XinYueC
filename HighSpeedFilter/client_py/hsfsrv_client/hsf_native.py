@@ -106,6 +106,10 @@ def _bind(dll):
             ("hsb_power_request_permission", [], ctypes.c_int),
             ("hsb_power_tick", [], ctypes.c_int),
             ("hsb_power_note_activity", [ctypes.c_uint], ctypes.c_int),
+            # [2026-12-04] 系统关机/有序重启（框架 XSystem 的扁平面；标题栏
+            # 电源菜单用）。成功时平台通常不会返回；返回 0 看 last_error()。
+            ("hsb_system_shutdown", [], ctypes.c_int),
+            ("hsb_system_reboot", [], ctypes.c_int),
             # [2026-11-16] 二维码（框架 XRcode 的扁平面；Web 设置页画访问
             # 地址用）。矩阵指针在下次 encode/destroy 前有效 ⇒ 本模块的
             # qr_matrix() 会立刻整块拷成 bytes 再返回。
@@ -113,7 +117,16 @@ def _bind(dll):
             ("hsb_qr_size", [], ctypes.c_int),
             ("hsb_qr_matrix", [], ctypes.POINTER(ctypes.c_ubyte)),
             ("hsb_qr_destroy", [], None)):
-        fn = getattr(dll, func)
+        try:
+            fn = getattr(dll, func)
+        except AttributeError:
+            # [2026-12-04 旧 .so 兼容] 板端可能仍是「未含关机/重启」的旧
+            # hsb_bridge.so；新增符号缺失时不能把整个 native 桥（连二维码/
+            # WiFi）打成不可用 ⇒ 只有这两个可选符号允许缺，调用时再报错。
+            if func in ("hsb_system_shutdown", "hsb_system_reboot"):
+                setattr(dll, func, None)
+                continue
+            raise
         fn.argtypes = args
         fn.restype = res
     return dll
@@ -463,6 +476,47 @@ class HsbBridge(object):
         rc = dll.hsb_power_note_activity(ctypes.c_uint(int(input_mask)))
         if rc != 1:
             self._fail("用户活动上报失败")
+            return False
+        return True
+
+    # ---------------- 系统关机 / 重启 ----------------
+
+    def system_shutdown(self):
+        """请求**关机**（框架 XSystem_shutdown 的平台后端）。
+
+        [安全] 成功时平台通常**不会返回**（机器已关）；返回 False 只代表
+        请求被拒/失败，原因读 ``last_error()``。本方法不做二次确认——确认
+        交互在调用方（标题栏电源卡）。
+
+        :return: True=请求已接受；False=失败（未编后端/权限不足等）。
+        """
+        dll = self._lib()
+        fn = getattr(dll, "hsb_system_shutdown", None)
+        if fn is None:
+            self._last_error = "hsb_bridge 未编译关机接口（请重编动态库）"
+            return False
+        rc = fn()
+        if rc != 1:
+            self._fail("系统关机请求失败")
+            return False
+        return True
+
+    def system_reboot(self):
+        """请求**有序重启**（框架 XSystem_reboot(Normal)）。
+
+        [安全] 与 `system_shutdown` 同口径：成功时通常不会返回；本方法
+        只发请求，不等待、不重试。
+
+        :return: True=请求已接受；False=失败（原因读 ``last_error()``）。
+        """
+        dll = self._lib()
+        fn = getattr(dll, "hsb_system_reboot", None)
+        if fn is None:
+            self._last_error = "hsb_bridge 未编译重启接口（请重编动态库）"
+            return False
+        rc = fn()
+        if rc != 1:
+            self._fail("系统重启请求失败")
             return False
         return True
 

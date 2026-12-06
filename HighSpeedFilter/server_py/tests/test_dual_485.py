@@ -199,17 +199,21 @@ def part_e_health():
     src_path = os.path.join(os.path.dirname(HERE), "hsfsrv", "app.py")
     with open(src_path, encoding="utf-8", errors="replace") as fh:
         src = fh.read()
+    # [压缩空白再比 2026-12-04] 逐设备连接参数批次把调用点改成多行带 dev
+    # 参数（`_addr_rtu(unit, "b", "turbidity%d" ...)`）⇒ 原按单行字面比
+    # 会假红；压掉空白后仍逐字比语义（bus 与 dev 键都在才算过）。
+    flat = "".join(src.split())
     # 路 B 设备（流量计/浊度仪）的 _addr_rtu 调用必须带 "b"
     check("E1 流量计健康条目用路 B",
-          'self._addr_rtu(\n                                               self.cfg.flowmeter_unit_id, "b"))'
-          in src or '_addr_rtu(self.cfg.flowmeter_unit_id, "b")' in src,
-          "源码里流量计应传 bus=b")
+          '_addr_rtu(self.cfg.flowmeter_unit_id,"b","flowmeter")' in flat
+          or '_addr_rtu_safe("flowmeter_unit_id","b","flowmeter")' in flat,
+          "源码里流量计应传 bus=b + dev=flowmeter")
     check("E2 浊度仪健康条目用路 B",
-          'self._addr_rtu(unit, "b")' in src,
-          "源码里浊度仪应传 bus=b")
+          '_addr_rtu(unit,"b","turbidity%d"%(idx+1))' in flat,
+          "源码里浊度仪应传 bus=b + dev=turbidity{1,2}")
     check("E3 变频器/温湿度仍用路 A（不传 b）",
-          'self._addr_rtu(self.cfg.vfd_unit_id)' in src
-          and 'self._addr_rtu(self.cfg.temphum_unit_id)' in src)
+          '_addr_rtu_safe("vfd_unit_id","a","vfd")' in flat
+          and '_addr_rtu_safe("temphum_unit_id","a","temphum")' in flat)
     # 浊度仪恰好 2 台（循环取 [:2]）
     check("E4 浊度仪恰好 2 台（turbidity_unit_ids[:2]）",
           "self.cfg.turbidity_unit_ids[:2]" in src, "不按侧复制")
@@ -232,18 +236,27 @@ def part_f_masters():
     src_path = os.path.join(os.path.dirname(HERE), "hsfsrv", "app.py")
     with open(src_path, encoding="utf-8", errors="replace") as fh:
         src = fh.read()
-    check("F1 make_rtu 带 bus 参数",
-          "def make_rtu(unit_id, bus=\"a\")" in src)
+    flat = "".join(src.split())
+    # [2026-12-04 逐设备连接参数] make_rtu 多收 dev/port/baudrate：bus 仍决定
+    # 缺省串口与 sim 分组，dev 让该设备可用 cfg.device_serial 的逐台覆盖。
+    check("F1 make_rtu 带 bus/dev/port/baudrate 参数",
+          'defmake_rtu(unit_id,bus="a",dev=None,port=None,'
+          'baudrate=None):' in flat)
     check("F2 按 bus 选 cfg.serial / cfg.serial_b",
-          'c = self.cfg.serial_b if bus == "b" else self.cfg.serial' in src)
-    check("F3 master 缓存 key 含口与速率（两路天然分开）",
-          "key = (c.port, c.baudrate)" in src)
+          'c=self.cfg.serial_bifbus=="b"elseself.cfg.serial' in flat)
+    check("F3 master 缓存 key 用生效的 (口, 速率)（两路天然分开）",
+          "key=(port,baudrate)" in flat)
     check("F4 流量计/浊度仪走路 B",
-          'make_rtu(self.cfg.flowmeter_unit_id, "b")' in src
-          and 'make_rtu(uid, "b")' in src)
+          'make_rtu(self.cfg.flowmeter_unit_id,"b","flowmeter")' in flat
+          and 'make_rtu(uid,"b",'
+              '"turbidity1"ifidx==0else"turbidity2")' in flat)
     check("F5 变频器/温湿度走路 A",
-          'make_rtu(self.cfg.vfd_unit_id, "a")' in src
-          and 'make_rtu(self.cfg.temphum_unit_id, "a")' in src)
+          'make_rtu(self.cfg.vfd_unit_id,"a","vfd")' in flat
+          and 'make_rtu(self.cfg.temphum_unit_id,"a","temphum")' in flat)
+    # [逐设备连接参数 2026-12-04] master 的实际口/速率取「覆盖优先、缺键
+    # 回落总线」—— 与远端设置 GET 回显/冲突检测同一事实源（device_serial）。
+    check("F6 逐台覆盖走 cfg.device_serial（单一事实源）",
+          "port,baudrate=self.cfg.device_serial(dev)" in flat)
 
 
 def main():

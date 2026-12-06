@@ -72,16 +72,17 @@ def main():
         cfg, app = _app(basedir)
         # ---- A. 列序契约（store 层）----
         print("\n[A] store 列序契约")
-        check("A1 线上列 24：press1/press2 仍在 20/21，末尾两列是产水量/清洗量",
-              len(store.Store.HISTORY_COLUMNS) == 24
+        check("A1 线上列 28：press1/press2 仍在 20/21，末尾为累计/加药列",
+              len(store.Store.HISTORY_COLUMNS) == 28
               and list(store.Store.HISTORY_COLUMNS)[20:22]
               == ["press1_mpa", "press2_mpa"]
-              and tuple(store.Store.HISTORY_COLUMNS[-2:])
-              == ("produce_total", "clean_total"),
+              and tuple(store.Store.HISTORY_COLUMNS[-4:])
+              == ("dosing_flow", "dosing_flow_unit",
+                  "dosing_total", "dosing_total_unit"),
               "%r" % (store.Store.HISTORY_COLUMNS,))
         disp = list(store.Store.DISPLAY_COLUMNS)
-        check("A2 显示列 21 项且压差后紧跟压力1/压力2",
-              len(disp) == 21
+        check("A2 显示列 23 项且压差后紧跟压力1/压力2",
+              len(disp) == 23
               and disp[14:17] == ["压差(MPa)", "进水压力(MPa)", "出水压力(MPa)"],
               "%r" % (disp[14:17],))
         check("A3 DISPLAY_EXPR 与 DISPLAY_COLUMNS 等长",
@@ -166,8 +167,8 @@ def main():
         except Exception as exc:                  # noqa: BLE001
             check("D0 显示表达式可执行", False, "%s" % exc)
         if texts:
-            check("D1 显示文本 21 项",
-                  len(texts[0]) == 21, "%d" % len(texts[0]))
+            check("D1 显示文本 23 项",
+                  len(texts[0]) == 23, "%d" % len(texts[0]))
             check("D2 有值行压力列三位小数",
                   texts[0][15] == "0.754" and texts[0][16] == "0.503",
                   "%r" % (texts[0][14:17],))
@@ -180,12 +181,12 @@ def main():
         #      「流量的正累计值按模式归属记为产水量/清洗量」）----
         print("\n[E] 产水量/清洗量累计")
         cols = list(store.Store.HISTORY_COLUMNS)
-        check("E1 线上列 24 且末尾 = produce_total/clean_total",
-              len(cols) == 24
-              and tuple(cols[-2:]) == ("produce_total", "clean_total"),
+        check("E1 线上列 28 且末尾含 produce_total/clean_total",
+              len(cols) == 28
+              and tuple(cols[-6:-4]) == ("produce_total", "clean_total"),
               "%r" % (cols[-2:],))
-        check("E2 显示列 21：「正累计」后紧跟 产水量/清洗量",
-              len(disp) == 21 and disp[11] == "正累计"
+        check("E2 显示列 23：「正累计」后紧跟 产水量/清洗量",
+              len(disp) == 23 and disp[11] == "正累计"
               and disp[12:14] == ["产水量(m³)", "清洗量(m³)"],
               "%r" % (disp[10:15],))
         check("E3 DISPLAY_EXPR 与 DISPLAY_COLUMNS 等长（插入位逐位对齐）",

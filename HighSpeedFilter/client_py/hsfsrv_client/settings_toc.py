@@ -14,6 +14,16 @@
   · 一级 QPushButton#HsfNavGroup（checkable）：「▸ 组名」/展开「▾ 组名」，
     点击**只切自己组**的二级可见性（其余组状态不变）；展开状态是内存字典
     ``_expanded``（默认全 False=收起），不落盘。
+  · [一级直达 2026-12-03] 组表里**恰好一个卡且 组名==该卡去括号短名**的组
+    （如 远端设置的「运行保护」「数据存储」）不渲染折叠组，而是渲染成一个
+    **一级直达按钮**：文本=组名（无 ▸/▾ 前缀）、objectName/样式/测宽仍按
+    HsfNavGroup 一级口径，clicked 直接 jump(该卡)——组下没有可折叠的二级
+    条目，该卡的小节（HsfSectionTitle）也不铺三级（直达按钮没有箭头开合
+    区，铺了默认隐藏就是永远点不到的孤儿条目）。直达按钮同时以
+    ``(card, btn)`` 挂进 ``_buttons``（单选高亮与滚动 spy 覆盖它——它永远
+    可见，是 spy 的常驻候选），卡短名记进 ``_items_by_short``/``
+    _group_cards``；其它单卡组（组名≠卡名，如 账户→登录策略）**保持折叠
+    样式不变**。
   · 二级 QPushButton#HsfNavItem：checkable、手型光标、tooltip=完整卡标题；
     **默认全部 setVisible(False)**（进场全收起）。缩进只走 QSS
     （padding-left: 28px）——面板样式表里后写的规则同特异性胜出，代码里
@@ -77,6 +87,11 @@ SUB_PAD_LEFT = 48
 #: 缩进规则都认它；item_buttons() 也靠它把三级滤出「二级清单」）。
 SUB_ITEM_OBJ = "HsfNavSubItem"
 
+#: 一级组按钮的 objectName（折叠组与**一级直达按钮**都用它——直达按钮的
+#: 样式/测宽与折叠组同口径；item_buttons() 靠它把直达按钮也滤出「二级
+#: 清单」）。theme.nav_panel_qss 的底样式按同名选择器生效。
+GROUP_ITEM_OBJ = "HsfNavGroup"
+
 #: [点击保护窗] 点条目后忽略滚动重算的秒数（旧 _toc_jump 口径：目标卡若因
 #: 页面不够长被夹到最大滚动位，滚动重算会把它改成末条——点了 A 却亮 B）。
 JUMP_GUARD_S = 0.7
@@ -89,17 +104,24 @@ JUMP_GUARD_S = 0.7
 # build() 按组表顺序归，匹配不到的进「其它」。
 
 #: 远端设置（pages_other.RemoteSettingsPage，10 卡）。
+#: [2026-12-03 目录重排] 「数据保护」一级组删除：智能执行器设置已并入
+#: 「运行保护」卡（pages_other 的 card_prot 小节，独立卡不存在了）；
+#: 「运行保护」「数据存储」升为一级直达（组名==卡短名的单卡组走
+#: SettingsToc.build 的一级直达按钮，不再是折叠组）。
 REMOTE_GROUPS = (
-    ("运行控制", ("运行模式", "自动运行", "自动模式配置")),
-    ("连接采集", ("连接信息", "采集配置")),
-    ("数据保护", ("数据存储", "运行保护")),
-    ("设备参数", ("相机", "变频器参数")),
+    ("运行控制", ("运行模式", "自动运行", "自动模式配置", "连接信息")),
+    ("采集与显示", ("采集配置", "模拟量与显示")),
+    ("运行保护", ("水路保护", "温度与设备保护")),
+    # [2026-12-05 拆卡] 顺序与页面视觉一致：设备参数卡在数据存储之前
+    # （桌面构造序如此；scrollspy 从上往下高亮不能回头）。
+    ("设备参数", ("相机", "变频器参数", "加药流量计参数")),
+    ("数据存储", ("数据存储",)),
     ("账户", ("登录策略",)),
 )
 
-#: 本地设置（pages_other.LocalSettingsPage，10 卡）。
+#: 本地设置（pages_other.LocalSettingsPage，11 卡）。
 LOCAL_GROUPS = (
-    ("界面显示", ("显示", "数据刷新", "每页条数")),
+    ("界面显示", ("显示", "数据刷新", "每页条数", "主界面卡片")),
     ("悬浮窗", ("显示元素", "标题栏内容", "导航方式")),
     ("窗口屏幕", ("尺寸", "屏幕休眠", "屏保动画", "鼠标")),
 )
@@ -257,8 +279,39 @@ class SettingsToc(object):
         # （三级不参与 need，放不下的省略号——见 groups 循环之后的收窄段）。
         sub_fits = []
         for gname, items in groups:
+            # [一级直达 2026-12-03] 恰好一个卡且 组名==卡短名 ⇒ 渲染成一个
+            # 一级直达按钮（不走 toggle_group、无折叠二级条目）。该卡的小节
+            # 也不铺三级——直达按钮没有「▸/▾」箭头开合区，三级默认隐藏会
+            # 变成永远点不到的孤儿条目（组的收起同步收三级机制也轮不到它）。
+            if len(items) == 1 and card_short(items[0][0]) == gname:
+                short, card, full = items[0]
+                gbtn = QPushButton(gname)
+                gbtn.setObjectName(GROUP_ITEM_OBJ)
+                gbtn.setCheckable(True)
+                gbtn.setCursor(Qt.PointingHandCursor)
+                # 完整卡标题进 tooltip（与二级条目同口径——按钮上只有组名）。
+                gbtn.setToolTip(full or ("跳到「%s」卡" % gname))
+                gbtn.clicked.connect(
+                    lambda _checked=False, c=card: self.jump(c))
+                tlay.addWidget(gbtn)
+                self._group_buttons.append((gname, gbtn))
+                self._group_items[gname] = []        # 无折叠二级条目
+                self._group_cards[gname] = [short]
+                # 直达按钮同时是该卡的条目：挂进 _buttons ⇒ 单选高亮
+                # （set_active）与滚动 spy（sync_highlight 只挑可见条目）
+                # 对它照常工作——它永远可见，是 spy 的常驻候选；
+                # jump(该卡) 经 jump_to_widget 的 _buttons 遍历点亮自己。
+                self._buttons.append((card, gbtn))
+                self._items_by_short.setdefault(short, gbtn)
+                # 宽度口径与折叠组一致（加粗字体 + 「▾ 」前缀余量）——
+                # 面板预算不因直达变窄/变宽（组名比前缀短，量宽只多不少）。
+                bf = QFont(gbtn.font())
+                bf.setBold(True)
+                need = max(need, QFontMetrics(bf).horizontalAdvance(
+                    "▾ " + gname) + 12 * 2 + 4)
+                continue
             gbtn = QPushButton("▸ " + gname)
-            gbtn.setObjectName("HsfNavGroup")
+            gbtn.setObjectName(GROUP_ITEM_OBJ)
             gbtn.setCheckable(True)
             gbtn.setCursor(Qt.PointingHandCursor)
             gbtn.setToolTip("展开/收起「%s」组" % gname)
@@ -519,7 +572,12 @@ class SettingsToc(object):
         小节条目必须一并收起——否则三级悬在已收起的组下（孤儿条目），
         scrollspy/点击仍可达，界面出现"组收了、小节还挂着"的怪态。展开组
         时**不动**三级（各自保持上次的展开态：用户开到哪，回到哪）。
+        [一级直达组不参与] 直达组（build 的单卡同名规则）没有可折叠的
+        二级条目，clicked 也不接到这里；兜个底——误调只返回，不把直达
+        按钮的文本改成「▸/▾ 组名」（它恒显组名）。
         """
+        if not self._group_items.get(gname):
+            return
         want = not self._expanded.get(gname, False)
         self._expanded[gname] = want
         for name, btn in self._group_buttons:
@@ -546,14 +604,15 @@ class SettingsToc(object):
         return list(self._group_items.get(gname, ()))
 
     def item_buttons(self):
-        """全部二级按钮（显示顺序；测试/诊断用）。
+        """全部二级卡片按钮（显示顺序；测试/诊断用）。
 
-        三级小节条目**不在其中**——它们与二级同存于 ``_buttons``，这里按
-        objectName 滤掉：「item_buttons()=二级卡片按钮」的契约（T0c 断言
-        卡数）不因三级引入而变。
+        三级小节条目与**一级直达按钮**（单卡组渲染的一级按钮，见 build）
+        都不在其中——它们与二级同存于 ``_buttons``，这里按 objectName 滤出
+        纯二级：「item_buttons()=二级卡片按钮」的契约（T0c 断言卡数）不因
+        三级/直达引入而变。直达按钮经 group_button()/item_for_short() 取。
         """
         return [btn for _w, btn in self._buttons
-                if btn.objectName() != SUB_ITEM_OBJ]
+                if btn.objectName() not in (SUB_ITEM_OBJ, GROUP_ITEM_OBJ)]
 
     def item_for_short(self, short):
         """按卡短名取二级按钮（找不到回 None；测试/诊断用）。"""

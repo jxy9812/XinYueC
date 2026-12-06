@@ -24,8 +24,9 @@
    * （与后端 hub.TOPIC_KIND 同款坑，两边都得登记）。
    * camera = 相机画面的**元信息**（帧本体不走 SSE，见 /api/camera/frame）。*/
   var KINDS = ["snapshot", "vfd", "temphum", "analog", "flowmeter",
-               "turbidity", "pump", "digital", "valve", "health",
-               "mode", "alarm", "link", "jog", "camera"];
+               "turbidity", "pump", "digital", "valve", "smartvalve",
+               "dosingflow", "dosingvalve",
+               "health", "mode", "alarm", "link", "jog", "camera"];
 
   var store = {
     /** 每类最新数据（kinds 同上）。 */

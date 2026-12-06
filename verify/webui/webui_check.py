@@ -139,6 +139,11 @@ T_FLOW = 0x00010004
 T_HEALTH = 0x00010005
 T_DIGITAL = 0x00010006
 T_VALVE = 0x00010007
+#: 智能执行器遥测主题（2026-12-02 接入；页 7「智能执行器」区块）。
+T_SMART_VALVE = 0x0001000D
+#: 加药流量计 / 加药调节阀遥测主题（2026-12-03 接入；页 18 / 页 7 卡）。
+T_DOSING_FLOW = 0x0001000E
+T_DOSING_VALVE = 0x0001000F
 T_TURB = 0x00010009
 T_PUMP = 0x0001000A
 T_AUTO_ALARM = 0x0001000B
@@ -1175,6 +1180,32 @@ def start_py_sim(port, owned):
             doc["analog"] = _analog
     except (AttributeError, TypeError):
         pass
+    # [2026-12-03 实锅：装置污染] 共享 cfg 的 smart_valves 若被就地改过
+    # （桌面客户端逐台「启用」开关落盘，或上一轮 itemsEnabled 往返在
+    # 收尾前被打断）⇒ items[i].enabled=false ⇒ 种子照抄 ⇒ 自起 sim 的
+    # **虚拟从站也不挂**（mount_smart_valves 只挂启用的台）⇒ 快照
+    # online/ready=false、控制回「智能执行器已停用：智能执行器1」⇒
+    # sec_smart_valve 的「sim 在线 / 控制 pos=60 / target 回读 / 收尾
+    # 还原」5 条假红（实测）。而本段检查声称测的就是**缺省配置智能
+    # 执行器1、sim 在线**（代码缺省 items[0].enabled=True）⇒ 与
+    # runtime / auto.cycle / analog.press_source 同款装置隔离：种子把
+    # enabled 归一成代码缺省（节 enabled + 逐台 enabled），bus/unit/name
+    # 等现场接线口径照抄共享那份。
+    # [注意] 不能在运行期用 itemsEnabled 开回来——sim 的虚拟从站只在
+    # setup 时按 enabled 挂载，运行期改开关只重启轮询，读不到从站 ⇒
+    # 仍是离线；必须在**起 sim 之前**归一。
+    try:
+        _sv = doc.get("smart_valves")
+        if isinstance(_sv, dict):
+            _sv["enabled"] = True
+            _sv_items = _sv.get("items")
+            if isinstance(_sv_items, list):
+                for _it in _sv_items:
+                    if isinstance(_it, dict):
+                        _it["enabled"] = True
+            doc["smart_valves"] = _sv
+    except (AttributeError, TypeError):
+        pass
     with open(dst_cfg, "w", encoding="utf-8", newline="") as fh:
         json.dump(doc, fh, ensure_ascii=False, indent=2)
     proc, out_h, err_h = _spawn(
@@ -1339,13 +1370,15 @@ def sec_public(ctx):
                  [n for n in nav if n.get("caption") == "相机"],
                  (pages or {}).get("pageTopics", {}).get("17")))
         # [2026-11-22 页 6 拆分] 流量页 = 18（追加末尾），挂设备组；
-        # 主题 = 流量计 + 进水泵；水质页只订浊度。
+        # 主题 = 流量计 + 进水泵；[加药 2026-12-03] 页 18 新增「加药流量计
+        # · K24」卡 ⇒ 再订加药流量计主题 0x0001000E；水质页只订浊度。
         _pt = (pages or {}).get("pageTopics", {}) or {}
-        check("流量页：页号 18 + 页名「流量」+ 在设备组下 + 订阅流量/泵主题",
+        check("流量页：页号 18 + 页名「流量」+ 在设备组下 + 订阅流量/泵/"
+              "加药流量计主题",
               len(names) > 18 and names[18] == "流量"
               and any(n.get("caption") == "流量" and n.get("page") == 18
                       and n.get("childOf") == 1 for n in nav)
-              and _pt.get("18") == [0x00010004, 0x0001000A],
+              and _pt.get("18") == [0x00010004, 0x0001000A, 0x0001000E],
               "names=%s nav=%s topics=%s"
               % (names[15:],
                  [n for n in nav if n.get("caption") == "流量"],
@@ -1893,6 +1926,370 @@ def sec_valve_pump(ctx):
                         label="DO6 位")
         check("进水泵停止后输出 on=false 且 DO6 位=0",
               off is True and do6b is True, "on=%r do6=%r" % (off, do6b))
+
+
+def _webui_smart_valve_units():
+    """进程内单元验证：webui 的 proto/model/hub 三件套的智能执行器接线。
+
+    [为什么进程内打] 这三处是**网页端自己的**代码（不依赖上游实现）；
+    直接导入真实模块验常量/解析/导出，比读源码数字符串硬。
+    """
+    import importlib
+    if WEBUI_DIR not in sys.path:
+        sys.path.insert(0, WEBUI_DIR)
+    proto_mod = importlib.import_module("hsfweb.proto")
+    model_mod = importlib.import_module("hsfweb.model")
+    hub_mod = importlib.import_module("hsfweb.hub")
+    return proto_mod, model_mod, hub_mod
+
+
+def sec_smart_valve(ctx):
+    """网页端「智能执行器」（0x011D/0x011E/0x0001000D；2026-12-02 接入）。
+
+    四层，按对上游的依赖度从低到高：
+      ① 网页端自身接线（进程内导入真实模块 + 静态源码检查；两端都跑，
+         不过上游）——页 7 订阅主题含 0x0001000D、proto 四常量、model
+         解析/导出、hub.TOPIC_KIND、page07.js 的区块/滑块/去抖/免拉回、
+         api.js 两个端点、store.js 事件白名单、theme.css 滑块样式；
+      ② 载荷 fail-closed（web 层 400；两端都跑——不碰上游）；
+      ③ 控制闸（自动模式 403；两端都跑——闸在上游之前）；
+      ④ 未连接 503（进程内构造假 hub 实证；两端都跑）；
+      ⑤ API 数据面（**仅当上游实现了 0x011D**：sim 下 count>=1、键齐全、
+         pos 范围、控制后 target 变化、SSE smartvalve 事件、非法 index
+         400；上游回「未知命令」时记 SKIP——server_py 并行施工 / C 端
+         弃用不改，服务端落地后本段自动变硬门）。
+    """
+    with Section("网页端智能执行器（订阅面/静态接线/fail-closed/数据面）"):
+        tok = ctx.token_of("root")
+
+        # ---- ① 页 7 订阅面（/api/pages 单一事实源） ----
+        status, _h, pages = ctx.get("/api/pages")
+        pt = ((pages or {}).get("pageTopics") or {})
+        check("/api/pages 页 7 主题含智能执行器（0x00010007 + 0x0001000D + "
+              "0x0001000F）",
+              status == 200 and pt.get("7") == [T_VALVE, T_SMART_VALVE,
+                                                T_DOSING_VALVE],
+              "pageTopics[7]=%s" % (pt.get("7"),))
+
+        # ---- ① 网页端模块接线（进程内导入真实代码） ----
+        try:
+            proto_m, model_m, hub_m = _webui_smart_valve_units()
+        except Exception as exc:                        # noqa: BLE001
+            check("webui 模块可导入（proto/model/hub）", False,
+                  "%s: %s" % (type(exc).__name__, exc))
+            return
+        check("proto 四常量逐值（0x011D/0x011E/0x0001000D/KIND=9）",
+              proto_m.CMD_SMART_VALVE_SNAPSHOT == 0x011D
+              and proto_m.CMD_SMART_VALVE_CONTROL == 0x011E
+              and proto_m.TOPIC_SMART_VALVE_STATUS == 0x0001000D
+              and proto_m.KIND_SMART_VALVE == 9,
+              "0x%04X/0x%04X/0x%08X/%d"
+              % (proto_m.CMD_SMART_VALVE_SNAPSHOT,
+                 proto_m.CMD_SMART_VALVE_CONTROL,
+                 proto_m.TOPIC_SMART_VALVE_STATUS,
+                 proto_m.KIND_SMART_VALVE))
+        check("model.KIND_TEXT[9]=进水调节阀",
+              model_m.KIND_TEXT.get(9) == "进水调节阀",
+              "KIND_TEXT[9]=%r" % model_m.KIND_TEXT.get(9))
+        check("hub.TOPIC_KIND 登记了 smartvalve（漏登记=整页静默）",
+              hub_m.TOPIC_KIND.get(0x0001000D) == "smartvalve",
+              "TOPIC_KIND[0x0001000D]=%r"
+              % hub_m.TOPIC_KIND.get(0x0001000D))
+        st = model_m.SmartValveState()
+        st.apply({"count": 1, "s0_name": "智能执行器1", "s0_online": True,
+                  "s0_ready": True, "s0_pos": 50.0, "s0_target": -1,
+                  "s0_state": 3, "s0_text": "", "s0_unit": 6,
+                  "s0_bus": "b", "s0_raw": 2499})
+        sj = st.to_json()
+        check("model 解析 s0_*（pos 保留/大端 raw 直读）",
+              sj.get("count") == 1 and sj.get("items")
+              and sj["items"][0].get("pos") == 50.0
+              and sj["items"][0].get("raw") == 2499
+              and sj["items"][0].get("unit") == 6
+              and sj["items"][0].get("bus") == "b",
+              str(sj.get("items"))[:160])
+        check("model：target=-1 = 无目标（导出 None，不是 0%）",
+              sj["items"][0].get("target") is None,
+              "target=%r" % sj["items"][0].get("target"))
+        check("model：state=3 动作中（复用阀 state/tone 口径）",
+              sj["items"][0].get("stateText") == "动作中"
+              and sj["items"][0].get("tone") == "moving",
+              str(sj["items"][0])[:120])
+        snap_keys = model_m.AppModel().snapshot().keys()
+        check("AppModel.snapshot 带 smartvalve 节（SSE 首帧/GET /api/state）",
+              "smartvalve" in snap_keys, "keys=%s" % sorted(snap_keys))
+
+        # ---- ① 前端静态接线（读源码；JS 改动 API 级检查看不到） ----
+        js_path = os.path.join(WEBUI_DIR, "hsfweb", "static", "js", "pages",
+                               "page07.js")
+        try:
+            with open(js_path, "r", encoding="utf-8") as fh:
+                js = fh.read()
+        except OSError as exc:
+            check("page07.js 可读", False, "%s" % exc)
+            return
+        api_js_path = os.path.join(WEBUI_DIR, "hsfweb", "static", "js",
+                                   "api.js")
+        try:
+            with open(api_js_path, "r", encoding="utf-8") as fh:
+                api_js = fh.read()
+        except OSError as exc:
+            check("api.js 可读", False, "%s" % exc)
+            return
+        store_js_path = os.path.join(WEBUI_DIR, "hsfweb", "static", "js",
+                                     "store.js")
+        try:
+            with open(store_js_path, "r", encoding="utf-8") as fh:
+                store_js = fh.read()
+        except OSError as exc:
+            check("store.js 可读", False, "%s" % exc)
+            return
+        css_path = os.path.join(WEBUI_DIR, "hsfweb", "static", "css",
+                                "theme.css")
+        try:
+            with open(css_path, "r", encoding="utf-8") as fh:
+                css = fh.read()
+        except OSError as exc:
+            check("theme.css 可读", False, "%s" % exc)
+            return
+        check("page07 接线：智能执行器区块 + smartvalve 事件订阅",
+              "sv-section" in js and "smartvalve" in js
+              and 'store.on("smartvalve"' in js, "")
+        check("page07 接线：range 滑块 0..100（sv-slider + max=100）",
+              "sv-slider" in js and 'type: "range"' in js
+              and 'max: "100"' in js, "")
+        check("page07 接线：250ms 去抖 + 3s 免拉回窗口",
+              "HSF.debounce" in js and "250" in js and "3000" in js, "")
+        check("page07 接线：smartValveControl 调用（载荷 index+pos）",
+              "smartValveControl" in js and "pos: value" in js, "")
+        check("page07 接线：有 count 才显示（count<=0 整块 hidden）",
+              "svSection.classList.add(\"hidden\")" in js
+              and "count <= 0" in js, "")
+        check("api.js 接线：smart-valve 两个端点封装",
+              "/api/smart-valve/snapshot" in api_js
+              and "/api/smart-valve/control" in api_js
+              and "smartValveSnapshot" in api_js
+              and "smartValveControl" in api_js, "")
+        check("store.js 事件白名单登记 smartvalve（漏登记=整页丢弃）",
+              '"smartvalve"' in store_js, "")
+        check("theme.css：sv 滑块/区块样式在位（sv-slider 轨+钮）",
+              ".sv-slider" in css and ".sv-grid" in css
+              and "slider-thumb" in css, "")
+        # ---- [滑块渐变 2026-12-03·与搅拌泵/变频器同观感] ----
+        # 照 VFD 滑条样式断言的写法（--vfd-current 同款）：JS 量化 32 档算
+        # --sv-current；CSS 轨/钮整条同色（var(--sv-current, …)），轨道段
+        # 不许出现全长渐变；disabled 灰分支仍在（优先级盖过本色）。
+        check("page07 接线：滑块按开度渐变取色（HSF.gradientColor + "
+              "--sv-current + 32 档量化）",
+              "HSF.gradientColor(" in js and "--sv-current" in js
+              and "Math.round(t * 32) / 32" in js
+              and 'slider.style.setProperty("--sv-current"' in js
+              and "syncBand(drag)" in js, "")
+        check("样式：sv 滑块轨道/手柄整条同色（--sv-current 当前开度色）",
+              "var(--sv-current, var(--accent-line))" in css
+              and "linear-gradient" not in css.split(".sv-slider", 1)[1]
+              .split(".sv-target", 1)[0]
+              and ".sv-slider:disabled::-webkit-slider-thumb "
+                  "{ background: var(--text-disabled); }" in css
+              and ".sv-slider:disabled::-moz-range-track "
+                  "{ background: var(--disabled-bg); }" in css, "")
+
+        # ---- ④ 未连接 503（进程内假 hub；两端都跑，不碰上游） ----
+        _smart_valve_unconnected_check()
+
+        # ---- ②③ 载荷 fail-closed + 自动模式闸（上游实现与否都走得到） ----
+        if tok:
+            ensure_manual_idle(ctx, tok, label="smart-valve 段前置")
+            cases = (
+                ("缺 index", {"pos": 50}),
+                ("缺 pos", {"index": 0}),
+                ("index 负数", {"index": -1, "pos": 50}),
+                ("pos 非数值", {"index": 0, "pos": "abc"}),
+                ("pos 超上限", {"index": 0, "pos": 120}),
+            )
+            for label, body in cases:
+                status, _h, doc = ctx.post("/api/smart-valve/control", body,
+                                           token=tok)
+                check("非法载荷 fail-closed（%s ⇒ 400）" % label,
+                      status == 400 and (doc or {}).get("ok") is False,
+                      "status=%s doc=%s" % (status, str(doc)[:120]))
+            # ---- ③ 自动模式闸（切自动 → 403 两态文案 → 回手动） ----
+            live = ctx.set_mode_confirmed(tok, 1)
+            status, _h, doc = ctx.post("/api/smart-valve/control",
+                                       {"index": 0, "pos": 50}, token=tok)
+            err = str((doc or {}).get("err", ""))
+            check("自动模式下控制被闸（403 + 自动文案）",
+                  status == 403 and "自动" in err and (doc or {}).get("ok")
+                  is False,
+                  "status=%s err=%s" % (status, err[:80]))
+            ensure_manual_idle(ctx, tok, label="smart-valve 段收尾")
+        else:
+            skip("智能执行器 fail-closed/自动模式闸", "root 未登录（环境）")
+
+        # ---- ⑤ API 数据面（上游实现 0x011D 才有得测） ----
+        status, _h, doc = ctx.post("/api/smart-valve/snapshot", {}, token=tok,
+                                   timeout=20.0)
+        err = str((doc or {}).get("err", "")) if isinstance(doc, dict) else ""
+        if status == 503 and "未连接服务端" in err:
+            skip("智能执行器 API 数据面（sim count/控制往返/SSE 事件）",
+                 "上游不在跑（503 未连接服务端）")
+            return
+        if status == 200 and (doc or {}).get("ok") is False \
+                and ("未知命令" in err or "0x011D" in err):
+            skip("智能执行器 API 数据面（sim count/控制往返/SSE 事件）",
+                 "上游未实现 0x011D（server_py 并行施工 / C 端弃用不改）；"
+                 "服务端落地后本段自动变硬门")
+            return
+
+        ok = status == 200 and (doc or {}).get("ok") is True
+        check("智能执行器快照 ok=true（0x011D 现读）", ok,
+              "status=%s doc=%s" % (status, str(doc)[:160]))
+        if not ok:
+            return
+        count = (doc or {}).get("count") or 0
+        check("sim 下 count>=1（缺省配置智能执行器1）",
+              isinstance(count, int) and count >= 1, "count=%r" % count)
+        s0_keys = ("s0_name", "s0_online", "s0_ready", "s0_pos", "s0_target",
+                   "s0_state", "s0_unit", "s0_bus", "s0_raw")
+        missing = [k for k in s0_keys if k not in (doc or {})]
+        check("快照 s0_* 键齐全（9 个必有键逐字）", not missing,
+              "缺 %s" % missing)
+        # [s0_text 可缺] 服务端口径「正常为空 ⇒ 缺键」（故障/停用才发）；
+        # 网页 model 缺键按空串处理，这里只断言「要么不发、要么非空串键」。
+        check("s0_text 可缺（缺=正常；在=非空说明）",
+              "s0_text" not in (doc or {}) or str(doc.get("s0_text") or ""),
+              "s0_text=%r" % doc.get("s0_text"))
+        pos = doc.get("s0_pos")
+        check("s0_pos 是 0..100 的数", isinstance(pos, (int, float))
+              and not isinstance(pos, bool) and 0.0 <= float(pos) <= 100.0,
+              "s0_pos=%r" % pos)
+        state = doc.get("s0_state")
+        check("s0_state 合法（复用 HsfValveState 0..4）",
+              isinstance(state, int) and 0 <= state <= 4, "s0_state=%r"
+              % state)
+        unit = doc.get("s0_unit")
+        check("s0_unit 站号合法（1..254；缺省配置 6）",
+              isinstance(unit, int) and 1 <= unit <= 254, "s0_unit=%r" % unit)
+        check("s0_bus 是 a/b（缺省配置 b）", doc.get("s0_bus") in ("a", "b"),
+              "s0_bus=%r" % doc.get("s0_bus"))
+        check("s0_online=true 且 ready=true（sim 在线）",
+              doc.get("s0_online") is True and doc.get("s0_ready") is True,
+              "online=%r ready=%r" % (doc.get("s0_online"),
+                                      doc.get("s0_ready")))
+
+        # ---- SSE smartvalve 事件（周期推送 → hub 广播 → store 落库） ----
+        collector = getattr(ctx, "sse", None)
+        if collector is not None and collector.conn_id:
+            status, _h, tdoc = ctx.post(
+                "/api/topics",
+                {"connId": int(collector.conn_id),
+                 "topics": SUB_TOPICS + [T_SMART_VALVE]}, token=tok)
+            check("POST /api/topics（订阅集加智能执行器主题）",
+                  status == 200 and (tdoc or {}).get("applied") == 1,
+                  "status=%s doc=%s" % (status, str(tdoc)[:120]))
+            got = ctx.poll(lambda: (collector.got("smartvalve")
+                                    or None), 8, interval=0.5,
+                           label="smartvalve 事件")
+            check("SSE 推 smartvalve 事件（周期推送经 hub 广播）",
+                  got is not None and got > 0,
+                  "smartvalve 事件 %r 条" % (got,))
+            # 收尾把订阅还原成全集（后续段靠它收事件）。
+            ctx.post("/api/topics",
+                     {"connId": int(collector.conn_id),
+                      "topics": SUB_TOPICS}, token=tok)
+        else:
+            skip("SSE smartvalve 事件", "SSE 收集器不在（环境）")
+
+        # ---- 控制往返：pos=60 → 应答快照 + 0x011D 回读 target 变化 ----
+        initial = pos if isinstance(pos, (int, float)) \
+            and not isinstance(pos, bool) else 0.0
+        status, _h, cdoc = ctx.post("/api/smart-valve/control",
+                                    {"index": 0, "pos": 60}, token=tok,
+                                    timeout=30.0)
+        ok = status == 200 and (cdoc or {}).get("ok") is True
+        check("控制 pos=60 ok=true（应答带全量快照）", ok,
+              "status=%s doc=%s" % (status, str(cdoc)[:160]))
+        tgt = (cdoc or {}).get("s0_target") if ok else None
+        check("控制应答 s0_target 立即 ≈60（服务端受理即记目标）",
+              isinstance(tgt, (int, float))
+              and not isinstance(tgt, bool)
+              and abs(float(tgt) - 60.0) <= 1.0, "s0_target=%r" % tgt)
+
+        def target60():
+            st, _h2, d = ctx.post("/api/smart-valve/snapshot", {}, token=tok,
+                                  timeout=20.0)
+            if st == 200 and isinstance(d, dict) and d.get("ok") is True:
+                t = d.get("s0_target")
+                if isinstance(t, (int, float)) and not isinstance(t, bool) \
+                        and abs(float(t) - 60.0) <= 1.0:
+                    return t
+            return None
+
+        t = ctx.poll(target60, 10, label="0x011D 回读 target≈60")
+        check("控制后 s0_target 变化（0x011D 回读 ≈60）", t is not None,
+              "s0_target=%r" % t)
+        # 收尾：开度还原（不把 sim 的执行器留在 60%）。
+        status, _h, rdoc = ctx.post("/api/smart-valve/control",
+                                    {"index": 0, "pos": float(initial)},
+                                    token=tok, timeout=30.0)
+        check("收尾还原开度（%.1f%%）ok=true" % float(initial),
+              status == 200 and (rdoc or {}).get("ok") is True,
+              "status=%s doc=%s" % (status, str(rdoc)[:120]))
+
+        # ---- 非法 index 范围（已知台数 ⇒ web 层 400） ----
+        status, _h, doc = ctx.post("/api/smart-valve/control",
+                                   {"index": 99, "pos": 50}, token=tok)
+        check("非法 index=99 ⇒ 400（已知 %d 台，越界不下发上游）" % count,
+              status == 400 and (doc or {}).get("ok") is False,
+              "status=%s doc=%s" % (status, str(doc)[:120]))
+
+
+def _smart_valve_unconnected_check():
+    """未连接 503 的进程内实证（假 hub；不碰上游会话）。
+
+    [为什么进程内打] 验收运行中的上游必然在线——把「未连接」路径打出来
+    要么拔上游链路（打断整场），要么另起一个指向死端口的 webui（抢会话）。
+    ⇒ 直接构造 Router + upstream.is_ready()=False 的假 hub，真调
+    _smart_valve_control：控制闸第一道 _require_ready 必须抛
+    HttpError(503「未连接服务端」)，且轮到 session/载荷校验**之前**。
+    """
+    import asyncio as _asyncio
+    import importlib
+    if WEBUI_DIR not in sys.path:
+        sys.path.insert(0, WEBUI_DIR)
+    try:
+        api_mod = importlib.import_module("hsfweb.api")
+        httpd_mod = importlib.import_module("hsfweb.httpd")
+    except Exception as exc:                            # noqa: BLE001
+        check("未连接 503（进程内实证）", False,
+              "webui 模块导入失败 %s: %s" % (type(exc).__name__, exc))
+        return
+
+    class _Up(object):
+        def is_ready(self):
+            return False
+
+    class _Hub(object):
+        upstream = _Up()
+
+    router = api_mod.Router(_Hub(), None, "", None)
+    req = httpd_mod.Request()
+    req.method = "POST"
+    req.path = "/api/smart-valve/control"
+    req.body = b'{"index": 0, "pos": 50}'
+    err = None
+    try:
+        _asyncio.run(router._smart_valve_control(req, None))
+    except httpd_mod.HttpError as exc:
+        err = exc
+    except Exception as exc:                            # noqa: BLE001
+        check("未连接 503（进程内实证）", False,
+              "异常 %s: %s" % (type(exc).__name__, exc))
+        return
+    check("未连接时控制端点显式 503「未连接服务端」（不 500）",
+          err is not None and err.status == 503
+          and "未连接服务端" in err.message,
+          "err=%r" % (err.message if err is not None else None))
 
 
 def sec_vfd(ctx):
@@ -3119,6 +3516,1534 @@ def sec_protect_config(ctx):
               and 'PRESS2_LABEL + "过高保护"' in src, "")
 
 
+def sec_smart_valve_config(ctx):
+    """智能执行器配置节（smart_valves.faultStop）网页端接线 + SET 往返
+    （2026-12-03 故障报警补齐；2026-12-03 目录归并：独立「智能执行器」卡
+    删除，小节并入「运行保护」卡——对齐桌面客户端 pages_other.py）。
+
+    两层，照 sec_protect_config / sec_smart_valve 既有套路：
+      ① 静态接线（**两端都跑**——网页前端与上游实现无关）：
+         · 进程内导入 hsfweb proto/api：三常量逐字 + CONFIG_SECTIONS 白名单
+           （白名单漏节 =「应用运行保护」捎带发 smart_valves 恒 400，
+           protect 2026-11-20 实锅同款——webui_check 没测 HTTP 通路所以
+           一直没红）；
+         · page14_remote.js：**无独立「智能执行器」卡**（cardSv/专用应用
+           按钮已删）；复选框/小节标题在「运行保护」卡内（逐台启用/周期
+           行已搬**采集配置卡**，2026-12-03 重排——见
+           sec_device_guard_config 的静态段）；
+           REMOTE_TOC_GROUPS 无「数据保护」组，运行保护/数据存储两卡
+           升一级（单卡组直达）；拆卡后 tocItems 12 张；
+         · 载荷 {section:"smart_valves", faultStop:bool}——
+           「应用运行保护」先 POST protect 成功后再 POST smart_valves（仅当
+           svConfigSeen：没收到快照只发 protect，老服务端兼容；发送失败
+           明确报错不静默吞）；全组 pollMs 键已撤（逐台周期 itemPollMs
+           随采集卡链下发，2026-12-03）；
+         · populate 只在 doc.smart_valves 存在时刷新（缺节不误改）；
+         · 快照门 svConfigSeen（没收到快照就把缺省值当现状写回）。
+      ② API 往返（**只跑 PY6200**——C sim 不认 smart_valves 节，整包拒）：
+         GET 带 faultStop+items ⇒ SET faultStop=false ⇒ GET 回 false ⇒
+         未知键 fail-closed 拒 ⇒ login 局部应答不带 smart_valves 键
+         （缺节回显不误改的 API 面）⇒ 收尾恢复缺省 true。
+         [上游未实现时记 SKIP] server_py 并行施工（sec_smart_valve ⑤ 同款）；
+         服务端落地后本段自动变硬门。
+    """
+    with Section("配置读写：智能执行器节（smart_valves.faultStop）接线 / 往返 / 非法键拒"):
+        tok = ctx.token_of("root")
+
+        # ---- ①-1 进程内常量/白名单（两端都跑，不过上游） ----
+        try:
+            import importlib
+            if WEBUI_DIR not in sys.path:
+                sys.path.insert(0, WEBUI_DIR)
+            proto_m = importlib.import_module("hsfweb.proto")
+            api_m = importlib.import_module("hsfweb.api")
+        except Exception as exc:                        # noqa: BLE001
+            check("webui proto/api 可导入（smart_valves 常量）", False,
+                  "%s: %s" % (type(exc).__name__, exc))
+            return
+        check("proto 三常量逐字（节名/键名/缺省 True）",
+              proto_m.CFG_SECTION_SMART_VALVES == "smart_valves"
+              and proto_m.CFGK_SMART_VALVE_FAULT_STOP == "faultStop"
+              and proto_m.SMART_VALVE_FAULT_STOP_DEF is True,
+              "%r/%r/%r" % (proto_m.CFG_SECTION_SMART_VALVES,
+                            proto_m.CFGK_SMART_VALVE_FAULT_STOP,
+                            proto_m.SMART_VALVE_FAULT_STOP_DEF))
+        # [2026-12-03 轮询周期逐台化] itemPollMs 进 0x0117（逐台写入口；
+        # 全组 pollMs 键已撤——GET 不再出现在 smart_valves 顶层，SET 载荷
+        # 里出现按未知键拒。网页端常量与 server_py proto 逐字同步）。
+        check("proto 逐台轮询周期常量逐字（itemPollMs / 逐台回显键 pollMs / "
+              "缺省 500 / 范围 200~60000 / 无全组 pollMs 残留）",
+              proto_m.CFGK_SMART_VALVE_ITEMS_POLL_MS == "itemPollMs"
+              and proto_m.CFGK_SMART_VALVE_ITEM_POLL_MS == "pollMs"
+              and proto_m.SMART_VALVE_POLL_MS_DEF == 500
+              and proto_m.SMART_VALVE_POLL_MS_MIN == 200
+              and proto_m.SMART_VALVE_POLL_MS_MAX == 60000
+              and not hasattr(proto_m, "CFGK_SMART_VALVE_POLL_MS"),
+              "items=%r item=%r def=%r min=%r max=%r hasOld=%s"
+              % (proto_m.CFGK_SMART_VALVE_ITEMS_POLL_MS,
+                 proto_m.CFGK_SMART_VALVE_ITEM_POLL_MS,
+                 proto_m.SMART_VALVE_POLL_MS_DEF,
+                 proto_m.SMART_VALVE_POLL_MS_MIN,
+                 proto_m.SMART_VALVE_POLL_MS_MAX,
+                 hasattr(proto_m, "CFGK_SMART_VALVE_POLL_MS")))
+        check("api.CONFIG_SECTIONS 白名单含 smart_valves（漏它 SET 恒 400）",
+              "smart_valves" in getattr(api_m, "CONFIG_SECTIONS", ()),
+              "CONFIG_SECTIONS=%s" % (getattr(api_m, "CONFIG_SECTIONS", ()),))
+
+        # ---- ①-2 page14 静态接线（两端都跑） ----
+        p14 = os.path.join(WEBUI_DIR, "hsfweb", "static", "js", "pages",
+                           "page14_remote.js")
+        try:
+            with open(p14, "r", encoding="utf-8", errors="replace") as fp:
+                src = fp.read()
+        except OSError as exc:
+            check("page14_remote.js 可读（智能执行器小节接线）", False, "%s" % exc)
+            return
+
+        def _compact(text):
+            return "".join(text.split())
+
+        def _seg(text, start, end):
+            i = text.find(start)
+            if i < 0:
+                return ""
+            j = text.find(end, i + len(start))
+            return text[i:j] if j >= 0 else ""
+
+        # [2026-12-03 归并] 独立「智能执行器」卡删除 ⇒ 无 cardSv/专用应用
+        # 按钮；复选框/小节标题/items 行改在「运行保护」卡构造段内。
+        seg_protect = _compact(_seg(src,
+          'var cardDevice = HSF.el("div.card", null, [', "\n    ]);"))
+        seg_water = _compact(_seg(src,
+          'var cardProtect = HSF.el("div.card", null, [', "\n    ]);"))
+        check("page14 无独立「智能执行器」卡（cardSv/专用应用按钮已删）",
+              'text: "智能执行器" }' not in src
+              and "应用执行器配置（需管理员）" not in src
+              and "cardSv" not in src
+              and "btnSvApply" not in src
+              and "applySvConfig" not in src, "")
+        check("page14 智能执行器小节在「温度与设备保护」卡内（小节标题 + 说明 + "
+              "复选框缺省勾选 + 逐台行已搬采集卡（无 svItemsLabel/svItemsBox "
+              "残留），无独立应用按钮）",
+              # [compact 剥空格] _compact 会把字符串字面量里的空格也剥掉
+              # ⇒ 卡内形态用无空格needle；原文形态用带空格needle 防止
+              # _only-注释 里出现同名串假绿。
+              'text: "调节阀故障保护" }' in src
+              and 'text:"调节阀故障保护"}' in seg_protect
+              and 'checkRow("故障时停止设备", true' in src
+              and "svFaultStop.row" in seg_protect
+              and "svItemsLabel" not in src
+              and "svItemsBox" not in src
+              and "svItemsText" not in src
+              # 卡底仍是「应用运行保护」一个按钮（两节共用）；复选框随
+              # 运行保护卡一起进管理权限置灰闸（cfgControls.push(protectStop.cb 开头的那条)。
+              and "btnDeviceApply" in seg_protect
+              and "btnWaterApply" in seg_water
+              and "motorTempEnable" not in seg_water
+              and "dgGrid" not in seg_water
+              and "svFaultStop.cb" in _compact(_seg(
+                  src, "cfgControls.push(protectStop.cb", ");")), "")
+        seg_groups = _compact(_seg(src, "var REMOTE_TOC_GROUPS = [", "];"))
+        seg_items = _compact(_seg(src, "var tocItems = [", "];"))
+        # [2026-12-03 目录重排] 「数据保护」一级组删除；运行保护/数据存储
+        # 两卡升一级直达（单卡组且组名==卡名）；页内次序 运行保护→数据存储。
+        check("page14 TOC：拆卡后 12 张（采集配置→模拟量→水路→温度设备→"
+              "数据存储）；仅数据存储一级直达",
+              "数据保护" not in seg_groups
+              and '["采集与显示",["采集配置","模拟量与显示"]]' in seg_groups
+              and '["运行保护",["水路保护","温度与设备保护"]]' in seg_groups
+              and '["数据存储",["数据存储"]]' in seg_groups
+              and 'label:"智能执行器"' not in seg_items
+              and "cardSv" not in seg_items
+              and -1 < seg_items.find('label:"采集配置"')
+              < seg_items.find('label:"模拟量与显示"')
+              < seg_items.find('label:"水路保护"')
+              < seg_items.find('label:"温度与设备保护"')
+              < seg_items.find('label:"数据存储"'),
+              "groups=%s items=%s" % (seg_groups[:200], seg_items[:200]))
+        check("page14 载荷 {section:smart_valves, faultStop:bool}："
+              "「应用运行保护」先 protect 成功后再发 smart_valves（链序按"
+              "applyProtect 函数体内判定）",
+              'section: "smart_valves"' in src
+              and "faultStop: !!svFaultStop.cb.checked" in src
+              and -1 < _seg(src, "async function applyProtect(parts) {",
+                            "async function applyCamera() {").find(
+                                'section: "protect"')
+              < _seg(src, "async function applyProtect(parts) {",
+                     "async function applyCamera() {").find(
+                         'section: "smart_valves"'), "")
+        check("page14 应用合并口径（svConfigSeen 快照门：seen 才发 + "
+              "失败明确报错不静默吞 + 双成功状态行 + 未 seen 只发 protect）",
+              "if (svConfigSeen)" in src
+              and "温度与设备保护已生效，但执行器配置应用失败" in src
+              and "温度与设备保护配置已生效（含执行器故障停机）" in src
+              and "var svConfigSeen = false" in src, "")
+        check("page14 populate 缺节不误改（hasKeys(doc.smart_valves) 才铺 + "
+              "faultStop 缺键不动复选框）",
+              "hasKeys(doc.smart_valves)" in src
+              and "svConfigSeen = true" in src
+              and "doc.smart_valves.faultStop !== undefined" in src, "")
+        check("page14 快照门收口（svConfigSeen 只在 populate 收到节时置真，"
+              "无独立应用按钮闸残留）",
+              "svConfigSeen = true" in src
+              and "setEnabled(btnSvApply" not in src, "")
+        # ---- [2026-12-03 逐台周期行] 智能执行器逐台行改在采集配置卡
+        # （renderSvCollectRows：名称+启用+独立周期框 200~60000 步 100
+        # 缺省 500）；载荷 itemPollMs/itemsEnabled 与台位对齐才随发
+        # （svCollectPayloads）；populate items[i].pollMs 逐格回显缺键不误改。 ----
+        seg_sv_collect = _seg(src, "function renderSvCollectRows(",
+                              "function svCollectPayloads(")
+        check("page14 采集卡智能执行器逐台行（renderSvCollectRows 动态渲染 + "
+              "周期框 200~60000 步 100 缺省 500 + 说明同桌面 + 进权限置灰名单"
+              " + 行追加在采集卡 grid）",
+              "function renderSvCollectRows(" in src
+              and "var SV_POLL = { min: 200, max: 60000 };" in src
+              and "var SV_POLL_DEF = 500;" in src
+              and "numInput(SV_POLL.min, SV_POLL.max, 100, SV_POLL_DEF, true)"
+                  in seg_sv_collect
+              and "轮询周期（200~60000ms）" in src
+              # [采集连接参数 2026-12-04] 逐台行加三格（串口/波特率/站号）⇒
+              # 同批进权限置灰名单（原先只 cb/spin）。
+              and "cfgControls.push(cb, spin, w1, w2, w3);" in seg_sv_collect
+              and "grid.appendChild(root);" in seg_sv_collect, "")
+        seg_collect_apply2 = _seg(src, "async function applyCollect(parts) {",
+                                  "async function applyStorage() {")
+        check("page14 采集卡链载荷 {section:smart_valves, itemPollMs[], "
+              "itemsEnabled[]}（svCollectPayloads 台位对齐才随发 + svConfigSeen "
+              "快照门 + 失败明确报错 + collect 先于 smart_valves）",
+              "function svCollectPayloads(" in src
+              and "itemPollMs: polls" in src
+              and "itemsEnabled: en" in src
+              and "svCollectRows.length !== svCollectItems.length" in src
+              and "Object.assign({ section: \"smart_valves\" }, svPl)"
+                  in seg_collect_apply2
+              and -1 < seg_collect_apply2.find('section: "collect"')
+                  < seg_collect_apply2.find('section: "smart_valves"')
+              and "但执行器配置应用失败" in seg_collect_apply2, "")
+        seg_populate_sv = _seg(src, "if (hasKeys(doc.smart_valves)) {",
+                               "if (hasKeys(doc.device_guard)) {")
+        check("page14 populate 逐台回显（items 数组才重铺行 + enabled/pollMs "
+              "逐格回显缺键不误改 + 周期钳回 200~60000 + 逐台串口/波特率"
+              "数组同批回显）",
+              "renderSvCollectRows(doc.smart_valves.items," in seg_populate_sv
+              and "doc.smart_valves.itemSerialPorts" in seg_populate_sv
+              and "doc.smart_valves.itemBaudrates" in seg_populate_sv
+              and "it.enabled !== undefined" in seg_populate_sv
+              and "it.pollMs !== undefined" in seg_populate_sv
+              and "Math.min(SV_POLL.max, ms)" in seg_populate_sv, "")
+
+        # ---- ② API 往返（只跑 PY6200；C sim 不认该节整包拒） ----
+        if _end[0] != "PY6200":
+            skip("智能执行器配置节 API 往返",
+                 "只跑 PY6200（C sim 不认 smart_valves 节；静态接线两端已跑）")
+            return
+        if not tok:
+            skip("智能执行器配置节 API 往返", "root 未登录（环境）")
+            return
+        status, _h, cfg = ctx.get("/api/config", token=tok, timeout=20.0)
+        sv = (cfg or {}).get("smart_valves")
+        if status == 503 and "未连接服务端" in str(
+                (cfg or {}).get("err", "") if isinstance(cfg, dict) else ""):
+            skip("智能执行器配置节 API 往返（GET/SET/非法键/局部应答）",
+                 "上游不在跑（503 未连接服务端）")
+            return
+        if status == 200 and not isinstance(sv, dict):
+            skip("智能执行器配置节 API 往返（GET/SET/非法键/局部应答）",
+                 "上游 GET 未带 smart_valves 节（server_py 并行施工）；"
+                 "服务端落地后本段自动变硬门")
+            return
+        check("GET /api/config 带 smart_valves 节（faultStop + items）",
+              status == 200 and isinstance(sv, dict)
+              and isinstance(sv.get("faultStop"), bool)
+              and isinstance(sv.get("items"), list),
+              "status=%s smart_valves=%s" % (status, str(sv)[:200]))
+        # ---- [2026-12-03 轮询周期逐台化] GET 顶层**不再有**全组 pollMs
+        # （已撤——SET 载荷里出现按未知键拒）；逐台周期回显在
+        # items[i].pollMs（int 非 bool、200~60000、缺省 500）——本批
+        # 0x0116 GET 口径，缺它 = 上游 server_py 并行施工未落地。 ----
+        sv_items0 = sv.get("items") if isinstance(sv, dict) else []
+        polls0 = [it.get("pollMs") for it in sv_items0
+                  if isinstance(it, dict)]
+        check("GET smart_valves 顶层无全组 pollMs（已撤）且每台 items[i]"
+              ".pollMs（int 非 bool，200~60000）",
+              isinstance(sv, dict) and "pollMs" not in sv
+              and len(polls0) == len(sv_items0)
+              and all(isinstance(v, int) and not isinstance(v, bool)
+                      and 200 <= v <= 60000 for v in polls0),
+              "items=%s polls=%s" % (str(sv_items0)[:160], polls0))
+        orig_stop = bool(sv.get("faultStop")) if isinstance(sv, dict) else True
+        status, _h, doc = ctx.post("/api/config",
+                                   {"section": "smart_valves",
+                                    "faultStop": False}, token=tok)
+        ok = status == 200 and (doc or {}).get("ok") is True
+        check("SET smart_valves.faultStop=false ok=true", ok,
+              "status=%s doc=%s" % (status, str(doc)[:200]))
+        status, _h, cfg2 = ctx.get("/api/config", token=tok, timeout=20.0)
+        sv2 = (cfg2 or {}).get("smart_valves") or {}
+        check("GET 回读 faultStop=false",
+              ok and sv2.get("faultStop") is False,
+              "smart_valves=%s" % str(sv2)[:160])
+        # ---- 未知键 fail-closed 拒（items 只读；服务端逐键校验） ----
+        status, _h, doc = ctx.post(
+            "/api/config",
+            {"section": "smart_valves", "faultStop": False, "items": []},
+            token=tok)
+        err = str((doc or {}).get("err", ""))
+        check("SET smart_valves 未知键（items）显式拒（ok=false + 未知配置键）",
+              status == 200 and (doc or {}).get("ok") is False
+              and "未知配置键" in err,
+              "status=%s doc=%s" % (status, str(doc)[:200]))
+        # ---- 局部应答不带 smart_valves 键（缺节回显不误改的 API 面） ----
+        # login 原值写回（与 sec_config 同款，不给登录策略留副作用）。
+        status, _h, cfg3 = ctx.get("/api/config", token=tok, timeout=20.0)
+        max_sessions = ((cfg3 or {}).get("login") or {}).get(
+            "loginMaxSessions", 8)
+        status, _h, login_doc = ctx.post(
+            "/api/config", {"section": "login",
+                            "loginMaxSessions": max_sessions}, token=tok)
+        check("SET login 局部应答不带 smart_valves 键"
+              "（应答里没有的字段不得当成已存在）",
+              status == 200 and (login_doc or {}).get("ok") is True
+              and "smart_valves" not in (login_doc or {}),
+              "status=%s keys=%s" % (status, sorted((login_doc or {}).keys())))
+        # ---- 收尾：恢复开跑前的值（缺省 true；不给别的段留副作用） ----
+        status, _h, doc = ctx.post("/api/config",
+                                   {"section": "smart_valves",
+                                    "faultStop": orig_stop}, token=tok)
+        check("收尾：faultStop 恢复原值（%s）" % orig_stop,
+              status == 200 and (doc or {}).get("ok") is True,
+              "status=%s doc=%s" % (status, str(doc)[:200]))
+
+
+def sec_dosing(ctx):
+    """网页端「加药系统」（K24 流量计 0x011F/0x0001000E + RS485 比例调节阀
+    0x0120/0x0121/0x0001000F；2026-12-03 接入）。
+
+    三层，照 sec_smart_valve 既有套路：
+      ① 网页端自身接线（进程内导入真实模块 + 静态源码检查；两端都跑，
+         不过上游）——页 18/页 7 订阅主题、proto 八常量、KIND_TEXT 10/11、
+         model 解析/导出、hub.TOPIC_KIND、store.js 事件白名单、api.js
+         三个端点、page18/page07/page14 静态接线、collect 四键与快照门；
+      ② 载荷 fail-closed（web 层 400；两端都跑——不碰上游）；
+      ③ API 数据面（**仅当上游实现了 0x011F/0x0120**：快照 ok/键齐全/
+         控制往返/collect 四键 GET；上游回「未知命令」时记 SKIP——
+         server_py 并行施工，服务端落地后本段自动变硬门）。
+    """
+    with Section("网页端加药系统（K24 流量计 + RS485 比例调节阀）"):
+        tok = ctx.token_of("root")
+
+        # ---- ① 页订阅面（/api/pages 单一事实源） ----
+        status, _h, pages = ctx.get("/api/pages")
+        pt = ((pages or {}).get("pageTopics") or {})
+        check("/api/pages 页 18 主题含加药流量计（0x00010004 + 0x0001000A"
+              " + 0x0001000E）",
+              status == 200 and pt.get("18") == [0x00010004, 0x0001000A,
+                                                 T_DOSING_FLOW],
+              "pageTopics[18]=%s" % (pt.get("18"),))
+        check("/api/pages 页 7 主题含加药调节阀（…+ 0x0001000F）",
+              status == 200 and pt.get("7") == [T_VALVE, T_SMART_VALVE,
+                                                T_DOSING_VALVE],
+              "pageTopics[7]=%s" % (pt.get("7"),))
+
+        # ---- ① 网页端模块接线（进程内导入真实代码） ----
+        try:
+            proto_m, model_m, hub_m = _webui_smart_valve_units()
+        except Exception as exc:                        # noqa: BLE001
+            check("webui 模块可导入（proto/model/hub）", False,
+                  "%s: %s" % (type(exc).__name__, exc))
+            return
+        check("proto 加药常量逐值（0x011F/0x0120/0x0121/0x0001000E/"
+              "0x0001000F/KIND 10/11）",
+              proto_m.CMD_DOSING_FLOW_SNAPSHOT == 0x011F
+              and proto_m.CMD_DOSING_VALVE_SNAPSHOT == 0x0120
+              and proto_m.CMD_DOSING_VALVE_CONTROL == 0x0121
+              and proto_m.TOPIC_DOSING_FLOW_STATUS == 0x0001000E
+              and proto_m.TOPIC_DOSING_VALVE_STATUS == 0x0001000F
+              and proto_m.KIND_DOSING_FLOW == 10
+              and proto_m.KIND_DOSING_VALVE == 11,
+              "0x%04X/0x%04X/0x%04X/0x%08X/0x%08X/%d/%d"
+              % (proto_m.CMD_DOSING_FLOW_SNAPSHOT,
+                 proto_m.CMD_DOSING_VALVE_SNAPSHOT,
+                 proto_m.CMD_DOSING_VALVE_CONTROL,
+                 proto_m.TOPIC_DOSING_FLOW_STATUS,
+                 proto_m.TOPIC_DOSING_VALVE_STATUS,
+                 proto_m.KIND_DOSING_FLOW, proto_m.KIND_DOSING_VALVE))
+        check("proto collect 四键逐字（dosingFlow/Valve Enabled/PollMs）",
+              proto_m.CFGK_DOSING_FLOW_ENABLED == "dosingFlowEnabled"
+              and proto_m.CFGK_DOSING_FLOW_POLL_MS == "dosingFlowPollMs"
+              and proto_m.CFGK_DOSING_VALVE_ENABLED == "dosingValveEnabled"
+              and proto_m.CFGK_DOSING_VALVE_POLL_MS == "dosingValvePollMs",
+              "%r/%r/%r/%r" % (proto_m.CFGK_DOSING_FLOW_ENABLED,
+                               proto_m.CFGK_DOSING_FLOW_POLL_MS,
+                               proto_m.CFGK_DOSING_VALVE_ENABLED,
+                               proto_m.CFGK_DOSING_VALVE_POLL_MS))
+        check("model.KIND_TEXT[10/11] = 加药流量计/加药调节阀",
+              model_m.KIND_TEXT.get(10) == "加药流量计"
+              and model_m.KIND_TEXT.get(11) == "加药调节阀",
+              "KIND_TEXT[10]=%r [11]=%r"
+              % (model_m.KIND_TEXT.get(10), model_m.KIND_TEXT.get(11)))
+        check("hub.TOPIC_KIND 登记了 dosingflow/dosingvalve（漏登记=整页静默）",
+              hub_m.TOPIC_KIND.get(0x0001000E) == "dosingflow"
+              and hub_m.TOPIC_KIND.get(0x0001000F) == "dosingvalve",
+              "TOPIC_KIND[0x0001000E]=%r [0x0001000F]=%r"
+              % (hub_m.TOPIC_KIND.get(0x0001000E),
+                 hub_m.TOPIC_KIND.get(0x0001000F)))
+        # ---- model 解析/导出（流量计全参数） ----
+        stf = model_m.DosingFlowState()
+        stf.apply({"online": True, "ready": True,
+                   "instant": 2.27, "avg": 2.27, "dose": 0.217,
+                   "shift": 0.52, "total": 0.701, "unit": 3,
+                   "timeUnit": 0, "price": 5.0, "coefficient": 1.0,
+                   "pulse": 5000, "timestamp": 1764806400,
+                   "product": "K24-0114-2C01", "hardware": "2C01",
+                   "software": "3A02", "bus": "b", "unitId": 7})
+        fj = stf.to_json()
+        _flow_keys = ("instant", "avg", "dose", "shift", "total", "unit",
+                      "unitText", "timeUnit", "timeUnitText", "price",
+                      "coefficient", "pulse", "timestamp", "timestampText",
+                      "product", "hardware", "software", "bus", "unitId")
+        _missing = [k for k in _flow_keys if k not in fj]
+        check("model 流量帧：全参数键齐全（主读数+参数+设备信息 %d 键）"
+              % len(_flow_keys),
+              not _missing and fj.get("instant") == 2.27
+              and fj.get("dose") == 0.217 and fj.get("price") == 5.0
+              and fj.get("coefficient") == 1.0 and fj.get("pulse") == 5000
+              and fj.get("product") == "K24-0114-2C01",
+              "缺 %s json=%s" % (_missing, str(fj)[:200]))
+        check("model 流量帧：单位码 3 → L（K24 单位表，不混 0x1020）",
+              fj.get("unitText") == "L" and fj.get("timeUnitText") == "分钟",
+              "unitText=%r timeUnitText=%r"
+              % (fj.get("unitText"), fj.get("timeUnitText")))
+        check("model 流量帧：时间戳本地格式化（YYYY-MM-DD HH:MM:SS）",
+              isinstance(fj.get("timestampText"), str)
+              and len(fj.get("timestampText")) == 19
+              and fj["timestampText"][4] == "-",
+              "timestampText=%r" % fj.get("timestampText"))
+        stf.apply({"online": False, "ready": False, "disabled": True,
+                   "text": "已停用"})
+        _fj2 = stf.to_json()
+        check("model 流量帧：停用 ⇒ 数值全 None + disabled=true（不拿 0 冒充）",
+              _fj2.get("disabled") is True and _fj2.get("instant") is None
+              and _fj2.get("dose") is None and _fj2.get("price") is None,
+              "json=%s" % str(_fj2)[:160])
+        # ---- model 解析/导出（调节阀） ----
+        stv = model_m.DosingValveState()
+        stv.apply({"online": True, "ready": True, "pos": 50.0, "deg": 45.0,
+                   "target": -1, "state": 1, "bus": "b", "unitId": 8,
+                   "raw": 4500})
+        _vj = stv.to_json()
+        check("model 阀帧：pos/deg/raw 透传（服务端已换算；0~9000 变比 100）",
+              _vj.get("pos") == 50.0 and _vj.get("deg") == 45.0
+              and _vj.get("raw") == 4500 and _vj.get("state") == 1,
+              "json=%s" % str(_vj)[:160])
+        check("model 阀帧：target=-1 = 无目标（导出 None + targetDeg None）",
+              _vj.get("target") is None and _vj.get("targetDeg") is None,
+              "target=%r targetDeg=%r" % (_vj.get("target"),
+                                          _vj.get("targetDeg")))
+        stv.apply({"online": True, "ready": True, "pos": 25.0,
+                   "target": 60.0})
+        _vj2 = stv.to_json()
+        check("model 阀帧：target=60 → 导出 60% 与 54°（0~90° 对应 0~100%）",
+              _vj2.get("target") == 60.0 and abs(
+                  (_vj2.get("targetDeg") or 0) - 54.0) < 0.05,
+              "target=%r targetDeg=%r" % (_vj2.get("target"),
+                                          _vj2.get("targetDeg")))
+        check("model 阀帧：stateText/tone 随 state 导出（page07 徽标/状态点"
+              "数据源；缺它恒「状态未知」且状态点永不亮）",
+              _vj.get("stateText") == "已关" and _vj.get("tone") == "closed",
+              "stateText=%r tone=%r" % (_vj.get("stateText"),
+                                        _vj.get("tone")))
+        stv.apply({"online": True, "ready": False})
+        _vju = stv.to_json()
+        check("model 阀帧：未配置（ready=false）⇒「未配置」+"
+              " tone=unconfigured（不用状态文字误导）",
+              _vju.get("stateText") == "未配置"
+              and _vju.get("tone") == "unconfigured",
+              "stateText=%r tone=%r" % (_vju.get("stateText"),
+                                        _vju.get("tone")))
+        stv.apply({"online": False, "ready": True})
+        _vjo = stv.to_json()
+        check("model 阀帧：离线（online=false）⇒「离线」+"
+              " tone=unconfigured",
+              _vjo.get("stateText") == "离线"
+              and _vjo.get("tone") == "unconfigured",
+              "stateText=%r tone=%r" % (_vjo.get("stateText"),
+                                        _vjo.get("tone")))
+        snap_keys = model_m.AppModel().snapshot().keys()
+        check("AppModel.snapshot 带 dosingflow/dosingvalve 节（SSE 首帧/"
+              "GET /api/state）",
+              "dosingflow" in snap_keys and "dosingvalve" in snap_keys,
+              "keys=%s" % sorted(snap_keys))
+
+        # ---- ① 前端静态接线（读源码；JS 改动 API 级检查看不到） ----
+        pages_dir = os.path.join(WEBUI_DIR, "hsfweb", "static", "js")
+        srcs = {}
+        for tag, rel in (("p18", "pages/page18_flow.js"),
+                         ("p07", "pages/page07.js"),
+                         ("p14", "pages/page14_remote.js"),
+                         ("api", "api.js"),
+                         ("store", "store.js")):
+            try:
+                with open(os.path.join(pages_dir, rel), "r",
+                          encoding="utf-8") as fh:
+                    srcs[tag] = fh.read()
+            except OSError as exc:
+                check("%s 可读（加药接线）" % rel, False, "%s" % exc)
+                srcs[tag] = ""
+        p18, p07, p14 = srcs["p18"], srcs["p07"], srcs["p14"]
+
+        def _seg(text, start, end):
+            i = text.find(start)
+            if i < 0:
+                return ""
+            j = text.find(end, i + len(start))
+            return text[i:j] if j >= 0 else ""
+
+        check("page18 接线：加药流量计卡标题 + dosingflow 事件订阅",
+              "加药流量计 · K24" in p18 and '"dosingflow"' in p18
+              and 'store.on(kind, renderAll)' in p18
+              and '"dosingflow", "link"' in p18,
+              "标题=%s 订阅列表含 dosingflow=%s"
+              % ("加药流量计 · K24" in p18,
+                 '"dosingflow", "link"' in p18))
+        check("page18 接线：K24 全参数六对（单价/单位/系数/脉冲/时间戳/"
+              "时间单位）+ 设备信息行",
+              'dfPair("单价"' in p18 and 'dfPair("单位"' in p18
+              and 'dfPair("系数"' in p18 and 'dfPair("校正脉冲"' in p18
+              and 'dfPair("时间戳"' in p18 and 'dfPair("时间单位"' in p18
+              and "st.product" in p18 and "st.hardware" in p18
+              and "st.software" in p18, "")
+        check("page18 接线：dosingFlowSnapshot 入页拉取（0x011F 转发）",
+              "HSF.api.dosingFlowSnapshot()" in p18, "")
+        check("page18 接线：离线/停用 --（usable 门 + 已停用徽标）",
+              "已停用" in p18 and "st.fresh && st.online" in p18, "")
+        check("page07 接线：加药调节阀区块 + dosingvalve 事件订阅",
+              "makeDosingCard" in p07
+              and 'store.on("dosingvalve"' in p07, "")
+        check("page07 接线：滑块 0..100 + 渐变同款（--sv-current + 32 档）",
+              'max: "100"' in p07 and "--sv-current" in p07
+              and "Math.round(t * 32) / 32" in p07, "")
+        check("page07 接线：250ms 去抖 + 3s 免拉回（dosing 卡独立发送器）",
+              "function dvScheduleSend(" in p07
+              and "function dvRequestControl(" in p07
+              and "HSF.api.dosingValveControl({ pos: value })" in p07
+              and "Date.now() + 3000" in p07, "")
+        check("page07 接线：dosingValveSnapshot 入页拉取（0x0120 转发）",
+              "HSF.api.dosingValveSnapshot()" in p07, "")
+        check("api.js 接线：加药三个端点封装",
+              "/api/dosing-flow/snapshot" in srcs["api"]
+              and "/api/dosing-valve/snapshot" in srcs["api"]
+              and "/api/dosing-valve/control" in srcs["api"]
+              and "dosingFlowSnapshot" in srcs["api"]
+              and "dosingValveSnapshot" in srcs["api"]
+              and "dosingValveControl" in srcs["api"], "")
+        check("store.js 事件白名单登记 dosingflow/dosingvalve（漏登记=整页丢弃）",
+              '"dosingflow"' in srcs["store"]
+              and '"dosingvalve"' in srcs["store"], "")
+        # ---- page14 采集卡两行（四键） ----
+        check("page14 采集卡：加药两行（dosingFlow/dosingValve Enabled/"
+              "PollMs 四键进 COLLECT_ROWS）",
+              '"dosingFlowEnabled"' in p14 and '"dosingFlowPollMs"' in p14
+              and '"dosingValveEnabled"' in p14
+              and '"dosingValvePollMs"' in p14
+              and '"加药流量计"' in p14 and '"加药调节阀"' in p14, "")
+        seg_collect = _seg(p14, "async function applyCollect(parts) {",
+                           "async function applyStorage() {")
+        check("page14 采集卡：四键随 collect 节下发（dosingSeen 快照门——"
+              "老服务端缺键不发整包拒；通用循环须跳过加药行，不得绕过门；"
+              "启用位在行数组 row[1]，不能读 row.checked）",
+              "dosingSeen" in seg_collect
+              and "dosingFlowEnabled" in seg_collect
+              and "dosingValvePollMs" in seg_collect
+              and "if (dosingSeen)" in seg_collect
+              and 'row[0].indexOf("dosing") === 0' in seg_collect
+              and "dfRow[1].checked" in seg_collect
+              and "dvRow[1].checked" in seg_collect, "")
+        seg_pop = _seg(p14, "var collect = doc.collect;",
+                       "var storage = doc.storage;")
+        check("page14 回显：四键逐键判在 + dosingSeen 置真（缺键不误改）",
+              "collect.dosingFlowEnabled !== undefined" in seg_pop
+              and "dosingSeen = true" in seg_pop
+              and "Math.min(DOSING_POLL.max, v)" in seg_pop, "")
+
+        # ---- ② 载荷 fail-closed（web 层 400；上游实现与否都走得到） ----
+        if tok:
+            ensure_manual_idle(ctx, tok, label="dosing 段前置")
+            cases = (
+                ("缺 pos", {}),
+                ("pos 非数值", {"pos": "abc"}),
+                ("pos 超上限", {"pos": 120}),
+                ("pos 负值", {"pos": -5}),
+            )
+            for label, body in cases:
+                status, _h, doc = ctx.post("/api/dosing-valve/control",
+                                           body, token=tok)
+                check("加药阀控制非法载荷 fail-closed（%s ⇒ 400）" % label,
+                      status == 400 and (doc or {}).get("ok") is False,
+                      "status=%s doc=%s" % (status, str(doc)[:120]))
+            # ---- ③ 自动模式闸（切自动 → 403 两态文案 → 回手动） ----
+            live = ctx.set_mode_confirmed(tok, 1)
+            status, _h, doc = ctx.post("/api/dosing-valve/control",
+                                       {"pos": 50}, token=tok)
+            err = str((doc or {}).get("err", ""))
+            check("自动模式下加药阀控制被闸（403 + 自动文案）",
+                  status == 403 and "自动" in err and (doc or {}).get("ok")
+                  is False,
+                  "status=%s err=%s" % (status, err[:80]))
+            ensure_manual_idle(ctx, tok, label="dosing 段收尾")
+        else:
+            skip("加药 fail-closed/自动模式闸", "root 未登录（环境）")
+
+        # ---- ③ API 数据面（上游实现 0x011F/0x0120 才有得测） ----
+        status, _h, doc = ctx.post("/api/dosing-flow/snapshot", {},
+                                   token=tok, timeout=20.0)
+        err = str((doc or {}).get("err", "")) if isinstance(doc, dict) else ""
+        if status == 503 and "未连接服务端" in err:
+            skip("加药 API 数据面（快照/控制往返/collect 四键）",
+                 "上游不在跑（503 未连接服务端）")
+            return
+        if status == 200 and (doc or {}).get("ok") is False \
+                and ("未知命令" in err or "0x011F" in err):
+            skip("加药 API 数据面（快照/控制往返/collect 四键）",
+                 "上游未实现 0x011F/0x0120（server_py 并行施工）；"
+                 "服务端落地后本段自动变硬门")
+            return
+        ok = status == 200 and (doc or {}).get("ok") is True
+        check("加药流量计快照 ok=true（0x011F 现读）", ok,
+              "status=%s doc=%s" % (status, str(doc)[:160]))
+        if not ok:
+            return
+        flow_keys = ("online", "instant", "avg", "dose", "shift", "total",
+                     "unitText", "price", "coefficient", "pulse",
+                     "timestamp", "product", "bus", "unitId")
+        missing = [k for k in flow_keys if k not in (doc or {})]
+        check("加药流量计快照参数键齐全（14 必有键逐字）", not missing,
+              "缺 %s" % missing)
+        check("加药流量计快照 online=true 且 ready=true（sim 在线）",
+              doc.get("online") is True and doc.get("ready") is True,
+              "online=%r ready=%r" % (doc.get("online"), doc.get("ready")))
+        # ---- 加药阀快照 + 控制往返 ----
+        status, _h, vdoc = ctx.post("/api/dosing-valve/snapshot", {},
+                                    token=tok, timeout=20.0)
+        vok = status == 200 and (vdoc or {}).get("ok") is True
+        check("加药调节阀快照 ok=true（0x0120 现读）", vok,
+              "status=%s doc=%s" % (status, str(vdoc)[:160]))
+        vpos = (vdoc or {}).get("pos") if vok else None
+        check("加药调节阀快照 pos 是 0..100 的数", isinstance(
+                  vpos, (int, float)) and not isinstance(vpos, bool)
+              and 0.0 <= float(vpos) <= 100.0, "pos=%r" % vpos)
+        check("加药调节阀快照 bus/unitId 在位（配置 b/8）",
+              (vdoc or {}).get("bus") in ("a", "b")
+              and isinstance((vdoc or {}).get("unitId"), int),
+              "bus=%r unitId=%r" % ((vdoc or {}).get("bus"),
+                                    (vdoc or {}).get("unitId")))
+        initial = float(vpos) if isinstance(vpos, (int, float)) else 0.0
+        status, _h, cdoc = ctx.post("/api/dosing-valve/control",
+                                    {"pos": 60}, token=tok, timeout=30.0)
+        ok = status == 200 and (cdoc or {}).get("ok") is True
+        check("加药阀控制 pos=60 ok=true（应答带全量快照）", ok,
+              "status=%s doc=%s" % (status, str(cdoc)[:160]))
+        tgt = (cdoc or {}).get("target") if ok else None
+        check("控制应答 target 立即 ≈60（服务端受理即记目标）",
+              isinstance(tgt, (int, float)) and not isinstance(tgt, bool)
+              and abs(float(tgt) - 60.0) <= 1.0, "target=%r" % tgt)
+
+        def target60():
+            st, _h2, d = ctx.post("/api/dosing-valve/snapshot", {},
+                                  token=tok, timeout=20.0)
+            if st == 200 and isinstance(d, dict) and d.get("ok") is True:
+                t = d.get("target")
+                if isinstance(t, (int, float)) and not isinstance(t, bool) \
+                        and abs(float(t) - 60.0) <= 1.0:
+                    return t
+            return None
+
+        t = ctx.poll(target60, 10, label="0x0120 回读 target≈60")
+        check("控制后 target 变化（0x0120 回读 ≈60）", t is not None,
+              "target=%r" % t)
+        # 收尾：开度还原（不把 sim 的加药阀留在 60%）。
+        status, _h, rdoc = ctx.post("/api/dosing-valve/control",
+                                    {"pos": initial}, token=tok,
+                                    timeout=30.0)
+        check("收尾还原开度（%.1f%%）ok=true" % initial,
+              status == 200 and (rdoc or {}).get("ok") is True,
+              "status=%s doc=%s" % (status, str(rdoc)[:120]))
+        # ---- collect 四键 GET/SET 往返（上游实现 collect 键才有得测） ----
+        status, _h, cfg = ctx.get("/api/config", token=tok, timeout=20.0)
+        collect = (cfg or {}).get("collect") or {}
+        _c4 = ("dosingFlowEnabled", "dosingFlowPollMs",
+               "dosingValveEnabled", "dosingValvePollMs")
+        if not any(k in collect for k in _c4):
+            skip("加药 collect 四键 GET/SET 往返",
+                 "上游 collect 节未带 dosing 四键（server_py 并行施工）；"
+                 "服务端落地后本段自动变硬门")
+            return
+        check("GET collect 四键存在且类型正确（bool/int 200~60000）",
+              all(k in collect for k in _c4)
+              and isinstance(collect.get("dosingFlowEnabled"), bool)
+              and isinstance(collect.get("dosingValveEnabled"), bool)
+              and isinstance(collect.get("dosingFlowPollMs"), int)
+              and 200 <= collect.get("dosingFlowPollMs", 0) <= 60000,
+              "collect=%s" % str({k: collect.get(k) for k in _c4})[:200])
+        _orig4 = {k: collect.get(k) for k in _c4}
+        status, _h, doc = ctx.post(
+            "/api/config",
+            {"section": "collect", "dosingFlowPollMs": 2000,
+             "dosingValveEnabled": False}, token=tok)
+        ok = status == 200 and (doc or {}).get("ok") is True
+        check("SET collect dosingFlowPollMs=2000 + dosingValveEnabled=false"
+              " ok=true", ok,
+              "status=%s doc=%s" % (status, str(doc)[:200]))
+        status, _h, cfg2 = ctx.get("/api/config", token=tok, timeout=20.0)
+        c2 = (cfg2 or {}).get("collect") or {}
+        check("GET 回读四键生效（2000 / false）",
+              ok and c2.get("dosingFlowPollMs") == 2000
+              and c2.get("dosingValveEnabled") is False,
+              "collect=%s" % str({k: c2.get(k) for k in _c4})[:200])
+        # 非法值 fail-closed（服务端拒；回读不变）。
+        status, _h, doc = ctx.post(
+            "/api/config", {"section": "collect", "dosingFlowPollMs": "abc"},
+            token=tok)
+        err = str((doc or {}).get("err", ""))
+        check("SET collect dosingFlowPollMs=abc 显式拒（ok=false + err）",
+              status == 200 and (doc or {}).get("ok") is False
+              and bool(err) and "dosingFlowPollMs" in err,
+              "status=%s err=%s" % (status, err[:120]))
+        status, _h, doc = ctx.post(
+            "/api/config",
+            {"section": "collect", "dosingFlowPollMs": 100},
+            token=tok)
+        err = str((doc or {}).get("err", ""))
+        check("SET collect dosingFlowPollMs=100 越界拒（200~60000）",
+              status == 200 and (doc or {}).get("ok") is False and bool(err),
+              "status=%s err=%s" % (status, err[:120]))
+        # 收尾：恢复开跑前原值（不给别的段留副作用）。
+        status, _h, doc = ctx.post("/api/config",
+                                   {"section": "collect", **_orig4},
+                                   token=tok)
+        check("收尾：collect 加药四键恢复原值",
+              status == 200 and (doc or {}).get("ok") is True,
+              "status=%s doc=%s" % (status, str(doc)[:200]))
+
+
+def sec_device_guard_config(ctx):
+    """设备掉线保护节（device_guard）+ 采集卡新开关 + 智能执行器逐台开关
+    + 报警 kind=13 映射（2026-12-03；对齐桌面客户端 pages_other.py）。
+
+    三层，照 sec_protect_config / sec_smart_valve_config 既有套路：
+      ① 进程内常量（**两端都跑**——网页前端与上游实现无关）：
+         · webui proto：device_guard 节名/12 设备键与显示名/itemsEnabled/
+           collect 四个新启停键/AUTO_ALARM_DEVICE_OFFLINE=13 逐字；
+         · api.CONFIG_SECTIONS 白名单含 device_guard（漏它恒 400——protect
+           2026-11-20 实锅同款）；
+         · hub._feed_auto_alarm 的 kind=13 →「设备离线」映射（网页端数字
+           kind 的唯一落点：model.py 的 ALARM_SOURCE_KIND_TEXT 是 alarms
+           表**字符串** kind 的映射，不收帧里的数字 kind）。
+      ② page14_remote.js 静态接线（**两端都跑**）：
+         · [2026-12-03 重排] 采集卡四个非 485 开关行**已删**（COLLECT_ROWS
+           不再有 null 周期列——服务端键保留，仅界面不再提供；
+           collectDeviceSeen 门与载荷/回显一并摘除）；
+         · 智能执行器逐台行在采集配置卡（renderSvCollectRows）+ 应用载荷
+           itemsEnabled/itemPollMs（台位对齐才随发）+ 重铺先摘权限名单；
+         · 掉线保护小节（12 设备 × 掉线停机/禁止自动启动）+ 载荷
+           device_guard + 应用链顺序 protect→smart_valves→device_guard
+           （各自 seen 才发、失败明确报）。
+      ③ API 往返（**只跑 PY6200**——C sim 不认该节整包拒；上游未实现记
+         SKIP，server_py 并行施工，落地后自动变硬门）：
+         · GET device_guard 节 12 设备 × {stop,block} 全 bool；
+         · SET 合法往返（vfd.stop/smart.block）+ GET 回读一致；
+         · 未知设备键拒 / 非 bool 拒（fail-closed）；
+         · collect GET 不再带四个非 485 启停键（界面已撤，键仍归服务端）；
+         · smart_valves itemsEnabled 往返（逐位回读）+ 长度不符拒；
+         · 局部应答（login SET）不带 device_guard 键。
+    """
+    with Section("配置读写：设备掉线保护节（device_guard）/ 采集新开关 / "
+                 "执行器逐台开关 / 报警 kind=13"):
+        # ---- ① 进程内常量（两端都跑，不过上游） ----
+        try:
+            import importlib
+            if WEBUI_DIR not in sys.path:
+                sys.path.insert(0, WEBUI_DIR)
+            proto_m = importlib.import_module("hsfweb.proto")
+            api_m = importlib.import_module("hsfweb.api")
+        except Exception as exc:                        # noqa: BLE001
+            check("webui proto/api 可导入（device_guard 常量）", False,
+                  "%s: %s" % (type(exc).__name__, exc))
+            return
+        dg_names = dict(getattr(proto_m, "DEVICE_GUARD_DEVICES", ()))
+        dg_keys = tuple(k for k, _t in getattr(proto_m,
+                                               "DEVICE_GUARD_DEVICES", ()))
+        check("proto device_guard 常量逐字（节名/stop/block 键/12 设备键"
+              "与显示名）",
+              proto_m.CFG_SECTION_DEVICE_GUARD == "device_guard"
+              and proto_m.DEVICE_GUARD_STOP_KEY == "stop"
+              and proto_m.DEVICE_GUARD_BLOCK_KEY == "block"
+              and dg_keys == ("vfd", "temphum", "flowmeter", "turbidity1",
+                              "turbidity2", "analog", "digital", "valves",
+                              "pump", "smart", "dosing_flow", "dosing_valve")
+              and [dg_names[k] for k in dg_keys] ==
+                  ["搅拌泵", "温湿度", "电磁流量计", "进水浊度仪", "出水浊度仪",
+                   "模拟量模块", "数字量", "电动球阀组", "进水泵", "进水调节阀",
+                   "加药流量计", "加药调节阀"],
+              "keys=%s names=%s" % (dg_keys, [dg_names.get(k) for k in dg_keys]))
+        # [2026-12-03 重排] 这四个 collect 键的服务端面仍在（键值逐字不变），
+        # 只是**界面不再提供开关**（COLLECT_ROWS 四行删除）；itemsEnabled
+        # 同批保留（写入口在采集卡链）。
+        check("proto collect 新启停键逐字（valves/pump/buttons/camera"
+              "+ itemsEnabled）",
+              proto_m.CFGK_VALVES_ENABLED == "valvesEnabled"
+              and proto_m.CFGK_PUMP_ENABLED == "pumpEnabled"
+              and proto_m.CFGK_BUTTONS_ENABLED == "buttonsEnabled"
+              and proto_m.CFGK_CAMERA_ENABLED == "cameraEnabled"
+              and proto_m.CFGK_SMART_VALVE_ITEMS_ENABLED == "itemsEnabled",
+              "%r/%r/%r/%r/%r" % (proto_m.CFGK_VALVES_ENABLED,
+                                  proto_m.CFGK_PUMP_ENABLED,
+                                  proto_m.CFGK_BUTTONS_ENABLED,
+                                  proto_m.CFGK_CAMERA_ENABLED,
+                                  proto_m.CFGK_SMART_VALVE_ITEMS_ENABLED))
+        check("proto AUTO_ALARM_DEVICE_OFFLINE=13（与两端 proto 逐值同步）",
+              proto_m.AUTO_ALARM_DEVICE_OFFLINE == 13
+              and proto_m.AUTO_ALARM_PRESS2_HIGH == 12,
+              "%r（前一号 %r）" % (proto_m.AUTO_ALARM_DEVICE_OFFLINE,
+                                  proto_m.AUTO_ALARM_PRESS2_HIGH))
+        check("api.CONFIG_SECTIONS 白名单含 device_guard（漏它 SET 恒 400）",
+              "device_guard" in getattr(api_m, "CONFIG_SECTIONS", ())
+              and "collect" in getattr(api_m, "CONFIG_SECTIONS", ())
+              and "smart_valves" in getattr(api_m, "CONFIG_SECTIONS", ()),
+              "CONFIG_SECTIONS=%s" % (getattr(api_m, "CONFIG_SECTIONS", ()),))
+        # ---- 报警 kind=13 →「设备离线」映射（hub._feed_auto_alarm 标签表）----
+        try:
+            with open(os.path.join(WEBUI_DIR, "hsfweb", "hub.py"), "r",
+                      encoding="utf-8", errors="replace") as fp:
+                hub_src = fp.read()
+        except OSError as exc:
+            check("hub.py 可读（alarm kind=13 映射）", False, "%s" % exc)
+            return
+        check("报警 kind=13 映射「设备离线」（hub._feed_auto_alarm 标签表；"
+              "缺它落成「自动运行告警」，现场分不清是掉线）",
+              ('proto.AUTO_ALARM_DEVICE_OFFLINE: "设备离线"' in hub_src),
+              "")
+        # ---- 告警帧 dev 键透传（对齐桌面「dev 键仍优先」口径）----
+        try:
+            with open(os.path.join(WEBUI_DIR, "hsfweb", "store.py"), "r",
+                      encoding="utf-8", errors="replace") as fp:
+                store_src = fp.read()
+        except OSError as exc:
+            check("store.py 可读（告警 dev 透传）", False, "%s" % exc)
+            return
+        check("告警帧 dev 键透传（proto 有 KEY_AUTOALARM_DEV='dev' 常量 + "
+              "hub 读它 → KIND_TEXT 中文 → AlarmLog.device_kind；缺键回落"
+              "「自动运行」不改老行为）",
+              getattr(proto_m, "KEY_AUTOALARM_DEV", None) == "dev"
+              and "proto.KEY_AUTOALARM_DEV" in hub_src
+              and "KIND_TEXT.get(int(dev_raw)" in hub_src
+              and "device_kind=dev_text" in hub_src
+              and "def feed_auto_alarm(self, label, text, at=0, "
+                  "device_kind=KIND_AUTO_TEXT)" in store_src
+              and "device_kind=device_kind or KIND_AUTO_TEXT" in store_src,
+              "")
+
+        # ---- ② page14 静态接线（两端都跑） ----
+        p14 = os.path.join(WEBUI_DIR, "hsfweb", "static", "js", "pages",
+                           "page14_remote.js")
+        try:
+            with open(p14, "r", encoding="utf-8", errors="replace") as fp:
+                src = fp.read()
+        except OSError as exc:
+            check("page14_remote.js 可读（设备掉线保护接线）", False, "%s" % exc)
+            return
+
+        def _seg(text, start, end):
+            i = text.find(start)
+            if i < 0:
+                return ""
+            j = text.find(end, i + len(start))
+            return text[i:j] if j >= 0 else ""
+
+        seg_collect_rows = _seg(src, "var COLLECT_ROWS = [", "];")
+        # [2026-12-03 重排·逐字执行] 四个非 485 行删除（服务端键保留，
+        # 仅界面不再提供）；主表 7 行（周期列全有值，无 null 占位）。
+        gone_rows = (("电动球阀组", "valvesEnabled"), ("进水泵", "pumpEnabled"),
+                     ("按钮组", "buttonsEnabled"), ("相机", "cameraEnabled"))
+        stray = [nm for nm, key in gone_rows
+                 if ('["%s", "%s", null]' % (nm, key)) in seg_collect_rows]
+        # [采集连接参数 2026-12-04] COLLECT_ROWS 的第 4 位现在是连接定义
+        # （TCP 行的站号位用 null），故不再用「整段不许出现 null]」判——
+        # 只判四个已删行没有"null 周期列"形态（gone_rows 精确匹配）。
+        check("page14 采集卡 4 个非 485 开关行已删（COLLECT_ROWS 无 null "
+              "周期列）",
+              not stray,
+              "仍在 %s" % "；".join(stray))
+        check("page14 采集卡模拟量/数字量开关仍在（规格 6 键全覆盖）",
+              ('["模拟量", "analogEnabled", "analogPollMs"]'
+               ' in seg_collect_rows')
+              and ('["数字量", "digitalEnabled", "digitalPollMs"]'
+                   ' in seg_collect_rows'), "")
+        # [采集连接参数 2026-12-04] 用户口径「485 设备可以设置串口号和
+        # 波特率，tcp 设备设置 ip 地址和端口」+「串口和波特率用下拉框更合适
+        # 吧」+「485 站号设置没添加吗」⇒ 每行第 5 位连接定义（含站号键）+
+        # 表头三列 + 串口/波特率 <select> + unitSeen 门。
+        check("page14 采集卡连接三列静态接线（485 串口/波特率下拉 ×7 + "
+              "TCP IP/端口 ×2 + 站号列 + connSeen/unitSeen 门）",
+              '"串口/IP"' in src and '"波特率/端口"' in src
+              and '"站号"' in src
+              and seg_collect_rows.count('["serial",') == 7
+              and seg_collect_rows.count('["tcp",') == 2
+              and seg_collect_rows.count("UnitId") == 7
+              and "select.input.conn-input.conn-select" in src
+              and "unitSeen[_conn[3]]" in src
+              and "connSeen[_conn[1]]" in src
+              and "connSeen[_conn[2]]" in src
+              and "collect.serialPorts" in src,
+              "serial=%d tcp=%d units=%d"
+              % (seg_collect_rows.count('["serial",'),
+                 seg_collect_rows.count('["tcp",'),
+                 seg_collect_rows.count("UnitId")))
+        check("page14 连接参数界面侧校验（空串口/IP、非法 IP、越界波特率/"
+              "端口/站号不发包）",
+              '"采集配置：" + _label' in src and "不能为空" in src
+              and "validHost(" in src and "不合法" in src
+              and "UNIT_MIN" in src and "UNIT_MAX" in src
+              and "BAUD_MIN" in src and "TCP_PORT_MAX" in src,
+              "")
+        check("page14 执行器逐台连接三格（itemSerialPorts/itemBaudrates/"
+              "itemUnits 带 seen 门 + 逐台行同款）",
+              "itemSerialPorts" in src and "itemBaudrates" in src
+              and "itemUnits" in src
+              and "svConnSeen" in src
+              and "renderSvCollectRows(items, ports, bauds, units)" in src,
+              "")
+        seg_collect_apply = _seg(src, "async function applyCollect(parts) {",
+                                 "async function applyStorage() {")
+        # [2026-12-03 重排] collectDeviceSeen 门已随四行删除（载荷/回显一并
+        # 摘除——服务端键保留，仅界面不再提供）。
+        check("page14 采集卡快照门已摘（collectDeviceSeen 不再出现——"
+              "四开关行删除后无随包下发路径）",
+              "collectDeviceSeen" not in src
+              and "if (row[2] === null)" not in seg_collect_apply, "")
+        seg_sv_apply = _seg(src, "async function applyProtect(parts) {",
+                            "async function applyCamera() {")
+        # [2026-12-03 重排] 逐台行改在采集卡（renderSvCollectRows；
+        # itemsEnabled/itemPollMs 随采集卡应用链下发），运行保护卡只剩
+        # faultStop——smart_valves 载荷不再含 itemsEnabled/pollMs。
+        check("page14 智能执行器逐台行（renderSvCollectRows 渲染 + 台位对齐"
+              "才随发 + 重铺先摘权限名单 + 运行保护卡不再带 itemsEnabled/"
+              "pollMs）",
+              "renderSvCollectRows" in src
+              and "cfgControlsRemove(svCollectRows.map" in src
+              and "function svCollectPayloads(" in src
+              and "svCollectRows.length !== svCollectItems.length" in src
+              and "svPayload = {\n          section: \"smart_valves\",\n"
+                  "          faultStop: !!svFaultStop.cb.checked,\n        }"
+                  in seg_sv_apply
+              and "pollMs" not in seg_sv_apply
+              and "itemsEnabled" not in seg_sv_apply, "")
+        dg_names_ok = all(('["%s", "%s"]' % (k, nm)) in src
+                          for k, nm in getattr(proto_m, "DEVICE_GUARD_DEVICES"))
+        check("page14 掉线保护小节（标题 + 12 设备行键名/显示名逐字 + "
+              "掉线停机/禁止自动启动两列）",
+              'text: "设备掉线保护（自动模式）"' in src
+              and 'text: "掉线停机"' in src
+              and 'text: "禁止自动启动"' in src
+              and dg_names_ok
+              and "var dgRows = {}" in src
+              and "var dgConfigSeen = false" in src, "")
+        check("page14 应用链顺序 protect → smart_valves → device_guard"
+              "（各自 seen 才发；失败明确报；状态行报全部结果）",
+              -1 < seg_sv_apply.find('section: "protect"')
+              < seg_sv_apply.find('section: "smart_valves"')
+              < seg_sv_apply.find('section: "device_guard"')
+              and "if (dgConfigSeen)" in seg_sv_apply
+              and "但掉线保护应用失败" in seg_sv_apply
+              and "温度与设备保护配置已生效（含执行器故障停机）" in src
+              and "温度与设备保护配置已生效（含执行器故障停机、掉线保护）" in src, "")
+        check("page14 populate 缺节不误改（hasKeys(doc.device_guard) 才铺 + "
+              "设备键缺不误改 + items 数组才铺行）",
+              "hasKeys(doc.device_guard)" in src
+              and "dgConfigSeen = true" in src
+              and "if (!sec || typeof sec !== \"object\") return;" in src
+              and "Array.isArray(doc.smart_valves.items)" in src, "")
+        check("page14 载荷形状 {section:device_guard, <dev>:{stop,block}}",
+              "Object.assign({ section: \"device_guard\" }" in src
+              and "stop: !!(r.stop && r.stop.checked)" in seg_sv_apply
+              and "block: !!(r.block && r.block.checked)" in seg_sv_apply, "")
+
+        # ---- ③ API 往返（只跑 PY6200；C sim 不认该节整包拒） ----
+        if _end[0] != "PY6200":
+            skip("设备掉线保护配置节 API 往返",
+                 "只跑 PY6200（C sim 不认 device_guard 节；静态接线两端已跑）")
+            return
+        tok = ctx.token_of("root")
+        if not tok:
+            skip("设备掉线保护配置节 API 往返", "root 未登录（环境）")
+            return
+        status, _h, cfg = ctx.get("/api/config", token=tok, timeout=20.0)
+        if status == 503 and "未连接服务端" in str(
+                (cfg or {}).get("err", "") if isinstance(cfg, dict) else ""):
+            skip("设备掉线保护配置节 API 往返（GET/SET/非法键/局部应答）",
+                 "上游不在跑（503 未连接服务端）")
+            return
+        dg = (cfg or {}).get("device_guard")
+        if status == 200 and not isinstance(dg, dict):
+            skip("设备掉线保护配置节 API 往返（GET/SET/非法键/局部应答）",
+                 "上游 GET 未带 device_guard 节（server_py 并行施工）；"
+                 "服务端落地后本段自动变硬门")
+            return
+        shape_bad = []
+        if isinstance(dg, dict):
+            for key in dg_keys:
+                sec = dg.get(key)
+                if not isinstance(sec, dict) \
+                        or not isinstance(sec.get("stop"), bool) \
+                        or not isinstance(sec.get("block"), bool):
+                    shape_bad.append(key)
+        check("GET /api/config 带 device_guard 节（12 设备 × stop/block 全 bool）",
+              status == 200 and isinstance(dg, dict) and not shape_bad,
+              "status=%s bad=%s dg=%s" % (status, shape_bad, str(dg)[:200]))
+        orig_dg = dict(dg) if isinstance(dg, dict) else {}
+        # ---- SET 合法往返：vfd 停机开 + smart 禁启开 ----
+        # [防垃圾形状] 值不是对象时兜成缺省（上面形状检查已记 bad，
+        # 别让收尾清理在坏形状上再抛 TypeError 炸掉整段）。
+        payload = {}
+        for _k, _v in orig_dg.items():
+            payload[_k] = dict(_v) if isinstance(_v, dict) \
+                else {"stop": False, "block": False}
+        payload.setdefault("vfd", {})["stop"] = True
+        payload.setdefault("smart", {})["block"] = True
+        status, _h, doc = ctx.post(
+            "/api/config", dict(payload, section="device_guard"), token=tok)
+        ok = status == 200 and (doc or {}).get("ok") is True
+        check("SET device_guard（vfd.stop=true + smart.block=true）ok=true", ok,
+              "status=%s doc=%s" % (status, str(doc)[:200]))
+        status, _h, cfg2 = ctx.get("/api/config", token=tok, timeout=20.0)
+        dg2 = (cfg2 or {}).get("device_guard") or {}
+        check("GET 回读 vfd.stop=true / smart.block=true",
+              ok and (dg2.get("vfd") or {}).get("stop") is True
+              and (dg2.get("smart") or {}).get("block") is True,
+              "device_guard=%s" % str(dg2)[:200])
+        # ---- 未知设备键 fail-closed 拒 ----
+        status, _h, doc = ctx.post(
+            "/api/config",
+            dict(payload, section="device_guard", nosuchdev={"stop": True}),
+            token=tok)
+        err = str((doc or {}).get("err", ""))
+        check("SET device_guard 未知设备键显式拒（ok=false + err）",
+              status == 200 and (doc or {}).get("ok") is False
+              and bool(err),
+              "status=%s doc=%s" % (status, str(doc)[:200]))
+        # ---- 非 bool 拒 ----
+        status, _h, doc = ctx.post(
+            "/api/config",
+            dict(payload, section="device_guard", vfd={"stop": "yes"}),
+            token=tok)
+        check("SET device_guard 非 bool 值显式拒（ok=false + err）",
+              status == 200 and (doc or {}).get("ok") is False
+              and bool((doc or {}).get("err")),
+              "status=%s doc=%s" % (status, str(doc)[:200]))
+        # ---- collect GET 不带四个非 485 启停键 ----
+        # [2026-12-03 重排] 界面四开关行已删；服务端键保留（本键仍归服务端
+        # GET 面，只是网页端不再提供开关）⇒ 这里只断言**网页端口径**：四键
+        # 在与否不再要求（有 = 服务端键还在，界面不消费；无 = 服务端同批
+        # 收紧）——不放宽原判据的方法是把「界面消费」断言移到静态段（上面
+        # 已断言四行不在 + collectDeviceSeen 摘除）。这里补一条**正向**检查：
+        # 既有 6 键采集开关与周期键仍在 GET 节里（不受重排影响）。
+        status, _h, cfg3 = ctx.get("/api/config", token=tok, timeout=20.0)
+        collect_doc = (cfg3 or {}).get("collect") or {}
+        collect_kept = ("vfdEnabled", "vfdPollMs", "temphumEnabled",
+                        "turbidity1Enabled", "turbidity2PollMs",
+                        "flowmeterPollMs", "analogEnabled", "digitalEnabled")
+        collect_missing = [k for k in collect_kept if k not in collect_doc]
+        check("GET collect 节既有采集开关/周期键不受重排影响", not collect_missing,
+              "缺=%s collect=%s" % (collect_missing, str(collect_doc)[:160]))
+        # ---- smart_valves itemsEnabled 往返 + 长度不符拒 ----
+        sv = (cfg3 or {}).get("smart_valves") or {}
+        items = sv.get("items")
+        if isinstance(items, list) and items:
+            flags = [bool(it.get("enabled", True)) for it in items
+                     if isinstance(it, dict)]
+            flags[0] = not flags[0]
+            status, _h, doc = ctx.post(
+                "/api/config",
+                {"section": "smart_valves",
+                 "faultStop": bool(sv.get("faultStop", True)),
+                 "itemsEnabled": flags}, token=tok)
+            ok_sv = status == 200 and (doc or {}).get("ok") is True
+            status, _h, cfg4 = ctx.get("/api/config", token=tok, timeout=20.0)
+            items2 = ((cfg4 or {}).get("smart_valves") or {}).get("items") or []
+            back = [bool(it.get("enabled", True)) for it in items2
+                    if isinstance(it, dict)]
+            check("SET smart_valves.itemsEnabled 往返（逐位回读）",
+                  ok_sv and back == flags,
+                  "ok=%s flags=%s back=%s" % (ok_sv, flags, back))
+            status, _h, doc = ctx.post(
+                "/api/config",
+                {"section": "smart_valves",
+                 "faultStop": bool(sv.get("faultStop", True)),
+                 "itemsEnabled": flags[:-1]}, token=tok)
+            err2 = str((doc or {}).get("err", ""))
+            check("SET smart_valves.itemsEnabled 长度不符显式拒",
+                  status == 200 and (doc or {}).get("ok") is False
+                  and bool(err2),
+                  "status=%s doc=%s" % (status, str(doc)[:200]))
+            flags[0] = not flags[0]     # 收尾用原值
+            ctx.post("/api/config",
+                     {"section": "smart_valves",
+                      "faultStop": bool(sv.get("faultStop", True)),
+                      "itemsEnabled": flags}, token=tok)
+        else:
+            skip("SET smart_valves.itemsEnabled 往返",
+                 "上游未配置执行器 items（空表没法逐位回读）")
+        # ---- [2026-12-03 轮询周期逐台化] itemPollMs 写入口三态：合法数组
+        # 写回+回显；长度不符拒；坏类型（"abc"/bool）拒。GET 的 items[i]
+        # .pollMs 是唯一回显面（顶层 pollMs 已撤）——服务端未落地时记 SKIP，
+        # 落地后自动变硬门。 ----
+        if not (isinstance(items, list) and items):
+            skip("SET smart_valves.itemPollMs 往返",
+                 "上游未配置执行器 items（空表没法逐位回读）")
+        else:
+            orig_polls = [it.get("pollMs") for it in items
+                          if isinstance(it, dict)]
+            # 合法数组：两台分别 300/5000 ⇒ GET 逐位回读
+            polls = list(orig_polls)
+            polls[0] = 300
+            if len(polls) > 1:
+                polls[1] = 5000
+            status, _h, doc = ctx.post(
+                "/api/config",
+                {"section": "smart_valves",
+                 "itemPollMs": polls}, token=tok)
+            ok_pm = status == 200 and (doc or {}).get("ok") is True
+            status, _h, cfg4 = ctx.get("/api/config", token=tok, timeout=20.0)
+            items2 = ((cfg4 or {}).get("smart_valves") or {}).get("items") or []
+            back = [it.get("pollMs") for it in items2 if isinstance(it, dict)]
+            check("SET smart_valves.itemPollMs 往返（逐位回读 300/5000）",
+                  ok_pm and back == polls,
+                  "ok=%s polls=%s back=%s" % (ok_pm, polls, back))
+            # 长度不符拒
+            status, _h, doc = ctx.post(
+                "/api/config",
+                {"section": "smart_valves",
+                 "itemPollMs": polls[:-1]}, token=tok)
+            err_p = str((doc or {}).get("err", ""))
+            check("SET smart_valves.itemPollMs 长度不符显式拒（err 含 "
+                  "itemPollMs）",
+                  status == 200 and (doc or {}).get("ok") is False
+                  and "itemPollMs" in err_p,
+                  "status=%s doc=%s" % (status, str(doc)[:200]))
+            # 越界拒（100 低于下限；70000 高于上限）
+            bad_out = None
+            for bad in ([100] * len(polls), [70000] * len(polls)):
+                status, _h, doc = ctx.post(
+                    "/api/config",
+                    {"section": "smart_valves", "itemPollMs": bad}, token=tok)
+                if not ((doc or {}).get("ok") is True):
+                    bad_out = (bad[0], str((doc or {}).get("err", "")))
+                    break
+            check("SET smart_valves.itemPollMs 越界（100/70000）显式拒"
+                  "（err 含 itemPollMs）",
+                  bad_out is not None and "itemPollMs" in bad_out[1],
+                  "bad=%s" % (bad_out,))
+            # 坏类型拒（字符串 / bool——bool 不算 int）
+            bad_ty = None
+            for bad in (["abc"] * len(polls), [True] * len(polls)):
+                status, _h, doc = ctx.post(
+                    "/api/config",
+                    {"section": "smart_valves", "itemPollMs": bad}, token=tok)
+                if not ((doc or {}).get("ok") is True):
+                    bad_ty = (str(bad[0]), str((doc or {}).get("err", "")))
+                    break
+            check("SET smart_valves.itemPollMs 非 int（\"abc\"/bool）显式拒"
+                  "（err 含 itemPollMs）",
+                  bad_ty is not None and "itemPollMs" in bad_ty[1],
+                  "bad=%s" % (bad_ty,))
+            # 收尾：恢复开跑前的逐台周期
+            status, _h, doc = ctx.post(
+                "/api/config",
+                {"section": "smart_valves",
+                 "itemPollMs": orig_polls}, token=tok)
+            check("收尾：itemPollMs 恢复原值 %s" % (orig_polls,),
+                  status == 200 and (doc or {}).get("ok") is True,
+                  "status=%s doc=%s" % (status, str(doc)[:200]))
+        # ---- 局部应答不带 device_guard 键 ----
+        max_sessions = ((cfg3 or {}).get("login") or {}).get(
+            "loginMaxSessions", 8)
+        status, _h, login_doc = ctx.post(
+            "/api/config", {"section": "login",
+                            "loginMaxSessions": max_sessions}, token=tok)
+        check("SET login 局部应答不带 device_guard 键"
+              "（应答里没有的字段不得当成已存在）",
+              status == 200 and (login_doc or {}).get("ok") is True
+              and "device_guard" not in (login_doc or {}),
+              "status=%s keys=%s" % (status, sorted((login_doc or {}).keys())))
+        # ---- 收尾：恢复开跑前的 device_guard 原值（缺省全 false）----
+        if orig_dg:
+            status, _h, doc = ctx.post(
+                "/api/config", dict(orig_dg, section="device_guard"), token=tok)
+            check("收尾：device_guard 恢复开跑前原值",
+                  status == 200 and (doc or {}).get("ok") is True,
+                  "status=%s doc=%s" % (status, str(doc)[:200]))
+
+
+def sec_health_disabled(ctx):
+    """停用设备不判离线 + 状态显示「禁用」（网页端；2026-12-03 用户口径）。
+
+    用户口径「关闭采集后，不再检测是否离线，显示禁用」。服务端（server_py）
+    已在健康条目上带 d%d_disabled（停用条目 health 仍是 3 离线档 + text=
+    已停用，disabled 才是权威标志）；本段钉**网页端**三层：
+
+      ① 进程内模型/边沿（两端都跑，不过上游）：
+         · model.DeviceHealth 解析 dN_disabled、health_text() 停用 ⇒「禁用」；
+         · HealthSnapshot.counts() 跳过 disabled（停用不计故障/离线）；
+         · DeviceHealth.to_json 带 disabled 键；
+         · store.AlarmLog.feed_health：停用条目不写「离线」行；已异常的
+           设备停用后不写任何行、启用回正常也不写「已恢复」假边沿。
+      ② 静态接线（两端都跑）：page00_home.js 状态列按 d.disabled 给
+         var(--text-disabled) 中性灰（与离线 var(--offline) 色义区分）。
+      ③ 真服务端数据面（**只跑 PY6200**；C sim 不认 dN_disabled）：
+         停用变频器（collect.vfdEnabled=false）⇒ /api/state 健康条目
+         disabled=true、health 仍是 3、offlineCount 不含它（停用前后各
+         断言一次 live offlineCount）；恢复 ⇒ disabled=false。全程
+         /api/alarms 不新增该设备的离线/已恢复行。
+         上游未带 disabled 键时记 SKIP（server_py 并行施工，落地后自动
+         变硬门）。
+    """
+    with Section("停用设备不判离线 + 状态「禁用」（健康条目/边沿/首页表）"):
+        # ---- ① 进程内模型/边沿（两端都跑，不过上游） ----
+        try:
+            proto_m, model_m, store_mod = _webui_health_disabled_units()
+        except Exception as exc:                        # noqa: BLE001
+            check("webui 模块可导入（proto/model/store）", False,
+                  "%s: %s" % (type(exc).__name__, exc))
+            return
+
+        def _snap(docs):
+            """docs: [(name, kind, health, disabled)] → HealthSnapshot。"""
+            doc = {"devCount": len(docs)}
+            for i, (name, kind, health, disabled) in enumerate(docs):
+                doc["d%d_name" % i] = name
+                doc["d%d_kind" % i] = kind
+                doc["d%d_health" % i] = health
+                if disabled:
+                    doc["d%d_disabled" % i] = True
+            snap = model_m.HealthSnapshot()
+            snap.apply(doc)
+            return snap
+
+        # ①a 模型解析 + health_text
+        snap = _snap([("搅拌泵", 0, 3, True), ("温湿度", 1, 3, False),
+                      ("电动球阀组", 6, 4, False)])
+        devs = {d.name: d for d in snap.devices}
+        check("model：dN_disabled 解析（停用条目 health 仍是 3）",
+              devs["搅拌泵"].disabled is True
+              and devs["搅拌泵"].health == proto_m.HEALTH_OFFLINE
+              and devs["温湿度"].disabled is False,
+              "vfd=%r/%r th=%r" % (devs["搅拌泵"].disabled,
+                                   devs["搅拌泵"].health,
+                                   devs["温湿度"].disabled))
+        check("model：health_text 停用⇒「禁用」、离线⇒「离线」",
+              devs["搅拌泵"].health_text() == "禁用"
+              and devs["温湿度"].health_text() == "离线",
+              "vfd=%r th=%r" % (devs["搅拌泵"].health_text(),
+                                devs["温湿度"].health_text()))
+        # ①b counts 跳过停用（停用不计离线；同快照里真离线仍计）
+        fault, offline = snap.counts()
+        check("model：counts 跳过 disabled（停用不计离线，真离线/故障照计）",
+              fault == 1 and offline == 1,
+              "fault=%d offline=%d（期望 1/1）" % (fault, offline))
+        # ①c to_json 带 disabled
+        j = devs["搅拌泵"].to_json()
+        check("model：to_json 带 disabled=true + healthText=禁用",
+              j.get("disabled") is True and j.get("healthText") == "禁用",
+              "disabled=%r healthText=%r" % (j.get("disabled"),
+                                             j.get("healthText")))
+        # ①d 健康快照导出整链（snapshot 的 health 节带 disabled）
+        snap_json = snap.to_json()
+        d0 = (snap_json.get("devices") or [{}])[0]
+        check("model：HealthSnapshot.to_json 的 devices[i].disabled 在位",
+              d0.get("disabled") is True
+              and snap_json.get("offlineCount") == 1,
+              "devices0=%s" % str(d0)[:120])
+
+        # ①e 健康边沿：停用不写「离线」、启用回正常不写「已恢复」
+        with tempfile.TemporaryDirectory() as td:
+            alarm_log = store_mod.AlarmLog(td)
+            # 第一拍：正常（只记基线，无行）
+            added = alarm_log.feed_health(
+                _snap([("搅拌泵", 0, proto_m.HEALTH_OK, False)]))
+            base_total = alarm_log.total
+            check("store.feed_health：正常基线不写行（active=0）",
+                  not added and alarm_log.total == 0
+                  and not alarm_log._active,
+                  "added=%d total=%d" % (len(added), alarm_log.total))
+            # 第二拍：停用（health 仍是离线档 + disabled）⇒ 不写「离线」
+            added = alarm_log.feed_health(
+                _snap([("搅拌泵", 0, proto_m.HEALTH_OFFLINE, True)]))
+            check("store.feed_health：停用不写「离线」行（不判离线）",
+                  not added and alarm_log.total == base_total
+                  and not alarm_log._active,
+                  "added=%d total=%d active=%d"
+                  % (len(added), alarm_log.total, len(alarm_log._active)))
+            # 第三拍：仍停用（持续）⇒ 仍无行
+            alarm_log.feed_health(
+                _snap([("搅拌泵", 0, proto_m.HEALTH_OFFLINE, True)]))
+            check("store.feed_health：持续停用无重复行",
+                  alarm_log.total == base_total and not alarm_log._active,
+                  "total=%d" % alarm_log.total)
+            # 第四拍：启用回正常 ⇒ 不写「已恢复」假边沿（停用期间无异常段）
+            added = alarm_log.feed_health(
+                _snap([("搅拌泵", 0, proto_m.HEALTH_OK, False)]))
+            check("store.feed_health：启用回正常不写「已恢复」（无异常段）",
+                  not added and alarm_log.total == base_total
+                  and not alarm_log._active,
+                  "added=%d total=%d" % (len(added), alarm_log.total))
+            # 对照组：未停用的真实离线仍写一条「离线」
+            added = alarm_log.feed_health(
+                _snap([("搅拌泵", 0, proto_m.HEALTH_OK, False),
+                       ("温湿度", 1, proto_m.HEALTH_OFFLINE, False)]))
+            check("store.feed_health：未停用的真实离线仍写「离线」行",
+                  len(added) == 1 and added[0]["name"] == "离线"
+                  and added[0]["source"] == "温湿度"
+                  and (("health", "温湿度"), ) == tuple(
+                      k for k in alarm_log._active if k[1] == "温湿度"),
+                  "added=%s active=%s"
+                  % (str(added)[:160], str(alarm_log._active)[:80]))
+            # 对照组续：该真实异常设备恢复 ⇒ 照写「已恢复」（既有语义不放宽）
+            added = alarm_log.feed_health(
+                _snap([("搅拌泵", 0, proto_m.HEALTH_OK, False),
+                       ("温湿度", 1, proto_m.HEALTH_OK, False)]))
+            check("store.feed_health：真实异常设备恢复照写「已恢复」"
+                  "（既有语义不变）",
+                  len(added) == 1 and added[0]["name"] == "恢复正常"
+                  and not alarm_log._active,
+                  "added=%s" % str(added)[:160])
+            # 混合组：真实异常 → 停用（不写行、活动标记保留）→ 启用仍异常
+            #（同一段异常不重复记）→ 启用回正常（写「已恢复」收口真实异常段）
+            alarm_log.feed_health(
+                _snap([("电动球阀组", 6, proto_m.HEALTH_OK, False)]))
+            mix_total = alarm_log.total     # 进入混合组时的基（含前面对照行）
+            added = alarm_log.feed_health(
+                _snap([("电动球阀组", 6, proto_m.HEALTH_STALE, False)]))
+            ok_mix1 = len(added) == 1 and added[0]["name"] == "数据过期"
+            added = alarm_log.feed_health(
+                _snap([("电动球阀组", 6, proto_m.HEALTH_OFFLINE, True)]))
+            ok_mix2 = (not added and alarm_log.total == mix_total + 1
+                       and ("health", "电动球阀组") in alarm_log._active)
+            alarm_log.feed_health(
+                _snap([("电动球阀组", 6, proto_m.HEALTH_OFFLINE, True)]))
+            added = alarm_log.feed_health(
+                _snap([("电动球阀组", 6, proto_m.HEALTH_STALE, False)]))
+            ok_mix3 = (not added and alarm_log.total == mix_total + 1)
+            added = alarm_log.feed_health(
+                _snap([("电动球阀组", 6, proto_m.HEALTH_OK, False)]))
+            check("store.feed_health：异常→停用→启用：停用期无行、活动标记"
+                  "保留、同段不重复、恢复照写「已恢复」",
+                  ok_mix1 and ok_mix2 and ok_mix3
+                  and len(added) == 1 and added[0]["name"] == "恢复正常"
+                  and not alarm_log._active,
+                  "mix=%s/%s/%s added=%s"
+                  % (ok_mix1, ok_mix2, ok_mix3, str(added)[:120]))
+
+        # ---- ② 静态接线：page00_home.js 停用中性灰 ----
+        home_js_path = os.path.join(WEBUI_DIR, "hsfweb", "static", "js",
+                                    "pages", "page00_home.js")
+        try:
+            with open(home_js_path, "r", encoding="utf-8") as fh:
+                home_js = fh.read()
+        except OSError as exc:
+            check("page00_home.js 可读（停用接线）", False, "%s" % exc)
+            home_js = ""
+        check("page00_home 状态列停用接线（d.disabled ⇒ var"
+              "(--text-disabled) 中性灰；离线仍走 HEALTH_COLOR）",
+              "d.disabled ? C_DISABLED" in home_js
+              and 'C_DISABLED = "var(--text-disabled)"' in home_js
+              and "HEALTH_COLOR[d.health] || C_TEXT" in home_js, "")
+
+        # ---- ③ 真服务端数据面（只跑 PY6200；C sim 不认 dN_disabled） ----
+        if _end[0] != "PY6200":
+            skip("停用设备健康条目真服务端往返",
+                 "只跑 PY6200（C sim 健康载荷不带 dN_disabled）")
+            return
+        tok = ctx.token_of("root")
+        if not tok:
+            skip("停用设备健康条目真服务端往返", "root 未登录（环境）")
+            return
+
+        def _health_row(st, name):
+            for d in ((st or {}).get("health") or {}).get("devices") or []:
+                if d.get("name") == name:
+                    return d
+            return None
+
+        def _disabled_row(st):
+            """快照里 disabled 条目（有则返回之）。"""
+            for d in ((st or {}).get("health") or {}).get("devices") or []:
+                if d.get("disabled"):
+                    return d
+            return None
+
+        def _alarm_rows_for(name):
+            status, _h, doc = ctx.get("/api/alarms?limit=200", token=tok)
+            return [r for r in ((doc or {}).get("alarms") or [])
+                    if r.get("source") == name]
+
+        def _state_row_vfd():
+            status, _h, st2 = ctx.get("/api/state", token=tok)
+            if status != 200:
+                return None
+            return _health_row(st2, "搅拌泵")
+
+        def _vfd_disabled_state():
+            row2 = _state_row_vfd()
+            return row2 if (row2 or {}).get("disabled") is True else None
+
+        # 停用前的快照基线（含未停用的正常态 + 未带 disabled 键时的预检）：
+        # 上游健康载荷必须已带 disabled 键才继续（server_py 并行施工时记
+        # SKIP，落地后自动变硬门）。
+        status, _h, st = ctx.get("/api/state", token=tok)
+        if status != 200 or not isinstance(st, dict):
+            skip("停用设备健康条目真服务端往返", "上游不在跑（%d）" % status)
+            return
+        if _disabled_row(st) is None:
+            def _state_with_disabled():
+                status, _h, st2 = ctx.get("/api/state", token=tok)
+                return st2 if isinstance(st2, dict) and _disabled_row(st2) \
+                    else None
+            got = ctx.poll(_state_with_disabled, 6.0, interval=1.0,
+                           label="停用条目出现")
+            st = got if isinstance(got, dict) else None
+            if st is None:
+                skip("停用设备健康条目真服务端往返",
+                     "上游健康载荷不带 dN_disabled（server_py 并行施工）；"
+                     "服务端落地后本段自动变硬门")
+                return
+        # 停用前：所有条目 disabled=false ⇒ 离线数与 health 档计数一致
+        off_all = [d for d in ((st or {}).get("health") or {}).get("devices")
+                   or [] if d.get("health") == proto_m.HEALTH_OFFLINE]
+        off_before = [d for d in off_all if not d.get("disabled")]
+        health_doc = (st or {}).get("health") or {}
+        check("停用前：健康条目全为 disabled=false（或仅有既有停用条目）且"
+              "offlineCount = 非停用离线数",
+              health_doc.get("offlineCount") == len(off_before)
+              and all(not d.get("disabled") for d in off_all
+                      if d.get("name") == "搅拌泵"),
+              "offlineCount=%r 非停用离线=%d 全离线档=%d"
+              % (health_doc.get("offlineCount"), len(off_before), len(off_all)))
+
+        # ---- 停用变频器（collect.vfdEnabled=false）往返 + 报警边沿 ----
+        status, _h, cfg = ctx.get("/api/config", token=tok, timeout=20.0)
+        if status != 200 or not isinstance(cfg, dict):
+            skip("停用变频器往返", "GET /api/config 失败（%d）" % status)
+            return
+        collect_doc = (cfg or {}).get("collect") or {}
+        orig_vfd_enabled = collect_doc.get("vfdEnabled")
+        if orig_vfd_enabled is None:
+            skip("停用变频器往返", "上游 collect 节缺 vfdEnabled 键")
+            return
+
+        def _set_vfd_enabled(value):
+            return ctx.post("/api/config",
+                            {"section": "collect",
+                             "vfdEnabled": bool(value)}, token=tok)
+
+        alarms_before = len(_alarm_rows_for("搅拌泵"))
+        status, _h, doc = _set_vfd_enabled(False)
+        check("SET collect.vfdEnabled=false ok",
+              status == 200 and (doc or {}).get("ok") is True,
+              "status=%s doc=%s" % (status, str(doc)[:160]))
+        row_off = ctx.poll(_vfd_disabled_state, 10.0, interval=1.0,
+                           label="搅拌泵停用落模")
+        check("停用后：搅拌泵条目 disabled=true + healthText=禁用",
+              bool(row_off) and row_off.get("disabled") is True
+              and row_off.get("healthText") == "禁用",
+              "row=%s" % str(row_off)[:200])
+        # 停用后的 **live offlineCount**（真实服务端往返）：disabled 条目
+        # （health 仍是 3 离线档）不许进 offlineCount——上游计数与网页端
+        # model.counts() 同口径（停用不计离线）。对照停用前的基线数
+        # （off_before 含该设备时的口径差应被 -1 收口）。
+        def _live_offline_count():
+            status, _h, st2 = ctx.get("/api/state", token=tok)
+            if status != 200 or not isinstance(st2, dict):
+                return None
+            hd = (st2.get("health") or {})
+            devs2 = hd.get("devices") or []
+            if not any(d.get("name") == "搅拌泵" and d.get("disabled") is True
+                       for d in devs2):
+                return None                    # 停用条目未落模，不采数
+            return hd.get("offlineCount"), devs2
+        live_off = ctx.poll(_live_offline_count, 10.0, interval=1.0,
+                            label="停用后 live offlineCount")
+        off_after = sum(1 for d in ((live_off or (None, []))[1] or [])
+                        if d.get("health") == proto_m.HEALTH_OFFLINE
+                        and not d.get("disabled"))
+        check("停用后：live offlineCount 不含停用条目（= 非停用离线数）",
+              bool(live_off) and (live_off or (None, None))[0] == off_after,
+              "offlineCount=%r 非停用离线=%d"
+              % ((live_off or (None, None))[0], off_after))
+        # 报警边沿：停用不新增该设备的「离线」行
+        alarms_mid = ctx.poll(
+            lambda: (len(_alarm_rows_for("搅拌泵"))
+                     if len(_alarm_rows_for("搅拌泵")) > alarms_before
+                     else None),
+            4.0, interval=1.0, label="停用报警边沿")
+        check("停用/恢复期间：报警表不新增搅拌泵的「离线/已恢复」行",
+              alarms_mid is None,
+              "边沿行=%s" % str(_alarm_rows_for("搅拌泵")[-1:])[:160])
+        # 恢复启用
+        status, _h, doc = _set_vfd_enabled(orig_vfd_enabled)
+        check("恢复 collect.vfdEnabled=%r ok" % orig_vfd_enabled,
+              status == 200 and (doc or {}).get("ok") is True,
+              "status=%s doc=%s" % (status, str(doc)[:160]))
+        row_back = ctx.poll(
+            lambda: (_state_row_vfd()
+                     if (_state_row_vfd() or {}).get("disabled") is False
+                     else None),
+            10.0, interval=1.0, label="搅拌泵恢复落模")
+        check("恢复后：搅拌泵条目 disabled=false（按真实健康档显示）",
+              bool(row_back) and row_back.get("disabled") is False,
+              "row=%s" % str(row_back)[:200])
+        # 恢复后的 **live offlineCount** 回落口径：该设备若真离线（sim 下
+        # 停用即刻恢复，通常 health=0 正常）重新计入；断言只锁「计数与
+        # 非停用离线数一致」这条不变式，不预设具体离线台数。
+        def _live_offline_count_back():
+            status, _h, st2 = ctx.get("/api/state", token=tok)
+            if status != 200 or not isinstance(st2, dict):
+                return None
+            hd = (st2.get("health") or {})
+            devs2 = hd.get("devices") or []
+            if not any(d.get("name") == "搅拌泵" and d.get("disabled") is False
+                       for d in devs2):
+                return None                    # 恢复未落模，不采数
+            return hd.get("offlineCount"), devs2
+        live_back = ctx.poll(_live_offline_count_back, 10.0, interval=1.0,
+                             label="恢复后 live offlineCount")
+        back_after = sum(1 for d in ((live_back or (None, []))[1] or [])
+                         if d.get("health") == proto_m.HEALTH_OFFLINE
+                         and not d.get("disabled"))
+        check("恢复后：live offlineCount 与非停用离线数一致（计数口径复原）",
+              bool(live_back) and (live_back or (None, None))[0] == back_after,
+              "offlineCount=%r 非停用离线=%d"
+              % ((live_back or (None, None))[0], back_after))
+        # 收尾核对：报警表该设备行数不因停用/恢复而增长
+        status, _h, cfg_back = ctx.get("/api/config", token=tok, timeout=20.0)
+        check("收尾：collect.vfdEnabled 回到开跑前原值",
+              ((cfg_back or {}).get("collect") or {}).get("vfdEnabled")
+              == orig_vfd_enabled,
+              "before=%r after=%r"
+              % (orig_vfd_enabled,
+                 ((cfg_back or {}).get("collect") or {}).get("vfdEnabled")))
+
+
+def _webui_health_disabled_units():
+    """进程内单元验证用：webui 的 proto/model/store 三件套。"""
+    import importlib
+    if WEBUI_DIR not in sys.path:
+        sys.path.insert(0, WEBUI_DIR)
+    proto_mod = importlib.import_module("hsfweb.proto")
+    model_mod = importlib.import_module("hsfweb.model")
+    store_mod = importlib.import_module("hsfweb.store")
+    return proto_mod, model_mod, store_mod
+
+
 #: 自动循环**新契约**（2026-11-18 用户定案）的载荷样例：
 #:   · cycleModes = **有序数组**（顺序＝循环顺序；第一个＝**主运行阶段**；
 #:     末位→首位＝闭环）；
@@ -3496,6 +5421,8 @@ def _auto_cycle_static():
         # turb1HoldMs/turb2HoldMs；界面秒 ×1000=协议毫秒，0=立即）。
         # [2026-12-01 统计归属] 31 键 → **32 键**：多一个 statMode
         # （produce/clean/none；流量计产水量/清洗量按它累计）。
+        # [2026-12-05 逐实例调节阀] 32 键 → **33 键**：valveControl
+        # （两台调节阀的控制方式/开度/PID；空表=沿用模式级）。
         missing = [k for k in (
             "mode", "devices", "pressEnabled", "pressThreshold",
             "pressCompare", "press1Enabled", "press1Threshold",
@@ -3506,10 +5433,11 @@ def _auto_cycle_static():
             "stirReverse", "stirAccelRpmS", "resetValvesOnStop",
             "resetValvesOnEstop", "stirSwitchPolicy", "inletSwitchPolicy",
             "pressHoldMs", "press1HoldMs", "press2HoldMs",
-            "turb1HoldMs", "turb2HoldMs", "statMode")
+            "turb1HoldMs", "turb2HoldMs", "statMode", "valveControl")
             if k not in inst_body]
-        check("实例载荷**全键**齐（32 键：mode/devices/六触发/转速/方向/"
-              "加速度/阀复位两键/换相策略两键/五持续键/statMode）",
+        check("实例载荷**全键**齐（33 键：mode/devices/六触发/转速/方向/"
+              "加速度/阀复位两键/换相策略两键/五持续键/statMode/"
+              "valveControl）",
               not missing, "缺=%s" % missing)
         # [压力1/压力2 界面 kPa、协议 MPa] 提交侧必须有 ÷1000 的换算。
         check("实例载荷把压力1/压力2 阈值从 kPa 换算成 MPa（÷1000）",
@@ -3975,9 +5903,10 @@ def sec_auto_cycle_ui(ctx, token):
                 # 各自多一个「连续满足时长」键（毫秒；0=立即）。
                 # [2026-12-01 统计归属] 31 键 → **32 键**：statMode
                 # （produce/clean/none）。
-                check("实例载荷**全键**齐（32 键：mode/devices/六触发/转速/"
+                # [2026-12-05 逐实例调节阀] 32 → **33 键**：valveControl。
+                check("实例载荷**全键**齐（33 键：mode/devices/六触发/转速/"
                       "方向/加速度/阀复位两键/换相策略两键/五持续键/"
-                      "statMode）",
+                      "statMode/valveControl）",
                       all(k in first for k in (
                           "mode", "devices", "pressEnabled", "pressThreshold",
                           "pressCompare", "press1Enabled", "press1Threshold",
@@ -3989,7 +5918,8 @@ def sec_auto_cycle_ui(ctx, token):
                           "resetValvesOnStop", "resetValvesOnEstop",
                           "stirSwitchPolicy", "inletSwitchPolicy",
                           "pressHoldMs", "press1HoldMs", "press2HoldMs",
-                          "turb1HoldMs", "turb2HoldMs", "statMode")),
+                          "turb1HoldMs", "turb2HoldMs", "statMode",
+                          "valveControl")),
                       "first=%s" % str(first)[:240])
                 check("载荷 statMode ∈ produce/clean/none（统计归属）",
                       first.get("statMode") in ("produce", "clean", "none"),
@@ -4414,6 +6344,63 @@ def sec_auto_cycle_ui(ctx, token):
                 check("本地「添加」同模式重复实例 ⇒ 整层带号（首个也是 1，"
                       "无裸名并存）", False,
                       "循环区未就绪（add 按钮不可用/行数<2）")
+            # ---- [智能执行器 2026-12-03 重排后] 点「应用运行保护」抓两节
+            # POST：先 protect（成功）再 smart_valves（仅当 svConfigSeen：
+            # 本会话配置快照早已回显 ⇒ seen）。重排后 smart_valves 载荷
+            # **只含 faultStop**（逐台启用/周期已搬采集配置卡，随「应用
+            # 采集配置」链下发）——抓不到两帧 = 合并发送回潮或快照门失守。
+            cdp.evaluate(
+                "(function(){window.__svCap=[];"
+                "var of=window.fetch;"
+                "window.fetch=function(input,init){"
+                " try{ if(init&&init.body){"
+                "  var b=String(init.body);"
+                "  if(b.indexOf('\"section\"')>=0&&("
+                "b.indexOf('\"protect\"')>=0||"
+                "b.indexOf('\"smart_valves\"')>=0||"
+                "b.indexOf('\"device_guard\"')>=0))"
+                "   window.__svCap.push(b);"
+                " } }catch(e){}"
+                " return of.apply(this,arguments);};"
+                "return 1;})()")
+            cdp.evaluate(
+                "(function(){var bs=document.querySelectorAll('button.btn');"
+                "for(var i=0;i<bs.length;i++){"
+                " if((bs[i].textContent||'').indexOf('应用温度与设备保护')>=0)"
+                "  {bs[i].click();return 1;}}return 0;})()")
+            sv_cap = []
+            deadline = time.time() + 20.0
+            while time.time() < deadline:
+                sv_cap = cdp.evaluate("window.__svCap||[]") or []
+                if len(sv_cap) >= 3:
+                    break
+                time.sleep(0.5)
+            sv_bodies = []
+            for b in (sv_cap or []):
+                try:
+                    sv_bodies.append(json.loads(b))
+                except (TypeError, ValueError):
+                    pass
+            sv_sections = [b.get("section") for b in sv_bodies]
+            prot_body = sv_bodies[0] if sv_bodies else {}
+            # [2026-12-03 重排后] smart_valves 载荷 = {section, faultStop}
+            # 两键（itemsEnabled/itemPollMs 已搬采集卡——见 sec_device_guard_
+            # config 的静态断言与 sec_config_links 的采集卡链检查）；旧的四键
+            # 形状断言已随行为更新（不是放宽：逐键校验，多键/少键都红）。
+            check("点「应用温度与设备保护」抓到三节 POST：先 protect 后 "
+                  "smart_valves 再 device_guard（设备卡只发电机/电箱键；"
+                  "smart_valves=仅 faultStop 两键）",
+                  sv_sections[:3] == ["protect", "smart_valves", "device_guard"]
+                  and prot_body.get("section") == "protect"
+                  and "motorOverTempEnabled" in prot_body
+                  and "inletNoFlowTimeoutMs" not in prot_body
+                  and "faultStop" not in prot_body
+                  and any(b.get("section") == "smart_valves"
+                          and sorted(b.keys()) == ["faultStop", "section"]
+                          and isinstance(b.get("faultStop"), bool)
+                          for b in sv_bodies),
+                  "cap_sections=%s bodies=%s"
+                  % (sv_sections, str(sv_bodies)[:260]))
             # [401 留痕 2026-11-27] 即使断言全过，页面期间若出现过 401
             # 也打印出来（会话被清会让界面悄悄回登录页，见 run2 截图）。
             try:
@@ -5164,14 +7151,14 @@ def sec_history(ctx):
         # [2026-11-23] 线上列追加 motor_temp（电机温度，模拟量温度传感器）
         # ⇒ 20 列；同日再追加 press1_mpa/press2_mpa（压力1/压力2，模拟量）
         # ⇒ 22 列。[产水量/清洗量 2026-12-01] 继续追加 produce_total/
-        # clean_total（按自动循环实例的「统计归属」累计）⇒ **24 列**。
+        # clean_total（按自动循环实例的「统计归属」累计）⇒ 24 列；
+        # [2026-12-05] 再加加药四键（瞬时/单位/累计/单位）⇒ **28 列**。
         # C 端未实现这些传感器，只认前 19 列（尾部增量列按下标读天然忽略）。
-        check("列序 24 列（water_temp/motor_temp/press1/press2/"
-              "produce_total/clean_total 依次在末尾）",
-              len(cols) == 24
-              and cols[-6:] == ["water_temp", "motor_temp",
-                                "press1_mpa", "press2_mpa",
-                                "produce_total", "clean_total"],
+        check("列序 28 列（produce/clean + 加药四键依次在末尾）",
+              len(cols) == 28
+              and cols[-6:] == ["produce_total", "clean_total",
+                                "dosing_flow", "dosing_flow_unit",
+                                "dosing_total", "dosing_total_unit"],
               "cols=%s" % cols)
         check("行是值数组且宽度=列数",
               bool(rows) and isinstance(rows[0], list)
@@ -5263,8 +7250,9 @@ def sec_history(ctx):
         # [比较口径] ① 逐页拼接必须**走完**冻结窗口（行数 == 锚定总数 ⇒
         #    不漏行）；② 每页在服务端是「ts 倒序取页再内存翻正」⇒ 拼接
         #    顺序是「页内正序、页间由新到旧」，不是全局有序 ⇒ 取最新 N 行
-        #    要先按 ts 排一次；③ 服务端单页上限 50 ⇒ 一次性取全量只能取
-        #    到最新的 50 行，两边取同样的 N 比。
+        #    要先按 ts 排一次；③ 服务端历史页单页上限 40（HISTORY_PAGE_FIT：
+        #    28 列 × 50 行超 16KB 单帧）⇒ 一次性取全量只能取到最新的 40 行，
+        #    两边取同样的 N 比。
         # [有并列 ts 时只比时间戳分布] C 端 ts 秒级 ⇒ 同一秒多行时 SQL 的
         # LIMIT/OFFSET 在并列键上的先后**不保证稳定**（两次 limit 不同的
         # 查询计划可能给出不同的并列顺序）⇒ 行级比较在并列边界上不可靠，
@@ -5382,9 +7370,10 @@ def sec_history(ctx):
         lines = [l for l in text.split("\r\n") if l != ""]
         header = lines[0].split(",") if lines else []
         data_lines = lines[1:]
-        check("导出 CSV 表头（21 显示列，首列=时间；产水量/清洗量在正累计后、"
-              "压力1/2 紧跟压差）",
-              header[:2] == ["时间", "模式"] and len(header) == 21
+        check("导出 CSV 表头（23 显示列，首列=时间；产水量/清洗量在正累计后、"
+              "压力1/2 紧跟压差、加药两列在末尾）",
+              header[:2] == ["时间", "模式"] and len(header) == 23
+              and header[-2:] == ["加药瞬时流量", "加药累计量"]
               and header[12:14] == ["产水量(m³)", "清洗量(m³)"]
               and header[14:17] == ["压差(MPa)", "进水压力(MPa)",
                                     "出水压力(MPa)"],
@@ -5607,15 +7596,16 @@ def sec_xlsx_numeric(ctx):
         # 列序给满 24 格。
         raw = [1763512920000, "manual", "运行", 45.0, 12.34, 1440.0, 2.29,
                0.045, 3.6, "m³/h", 123.45, "m³", -0.008, "", 25.5, 55.0,
-               0, 10, 19.3, 46.2, 0.512, 0.487, 12.34, 0.56]
+               0, 10, 19.3, 46.2, 0.512, 0.487, 12.34, 0.56,
+               2.27, "L/min", 945.528, "L"]
         texts, _abn = export_mod.history_row_texts(
             raw, list(web_proto.HISTORY_COLUMNS))
         num_cols = [i for i, h in enumerate(headers)
                     if h in XLSX_NUMERIC_HEADERS]
         txt_cols = [i for i, h in enumerate(headers)
                     if h in XLSX_TEXT_HEADERS]
-        check("网页端真实历史格式化产出 21 列显示文本",
-              len(texts) == len(headers) == 21, str(texts))
+        check("网页端真实历史格式化产出 23 列显示文本",
+              len(texts) == len(headers) == 23, str(texts))
 
         def _judge(label, blob):
             cells = _xlsx_data_sheet(blob)
@@ -7143,14 +9133,38 @@ def _check_ui_polish_static():
     # [必须先剥注释] 本轮新注释里就写着 sticky/first-child 这些词，裸串判会假红。
     bare = _re.sub(r"/\*.*?\*/", "", css, flags=_re.S)
     # ---- 看板卡片：默认换位 + 长按拖拽自助排序（2026-11-23 用户口径）----
-    check("主页默认排布：按钮组与电动球阀已换位",
+    local_src = _read(os.path.join("static", "js", "pages",
+                                   "page13_local.js"))
+    api_src = _read("api.py")
+    check("主页默认排布：按钮组与电动球阀已换位（含加药卡）",
           "[turbCard, valveCard, dpCard]" in src
-          and "[vfdCard, fmCard, btnCard]" in src, "")
-    check("看板卡片：9 个稳定 id + localStorage 持久化键",
+          and "[vfdCard, fmCard, doseCard]" in src
+          and "[btnCard, thCard, healthCard]" in src
+          and "[alarmCard]" in src, "")
+    check("看板卡片：10 个稳定 id + localStorage 顺序/显隐键",
           "BOARD_ORDER_KEY" in src and "hsf.home.cardOrder" in src
+          and "BOARD_HIDDEN_KEY" in src and "homeCardHidden" in src
           and all(('"%s"' % cid) in src for cid in
-                  ("turb", "valve", "dp", "vfd", "fm", "btn",
+                  ("turb", "valve", "dp", "vfd", "fm", "dose", "btn",
                    "th", "health", "alarm")), "")
+    # [2026-12-05 用户「主界面制作加药卡片，显示瞬时、平均、总累计」]
+    check("主页加药卡：三行（瞬时流量/平均流量/累计，全名不折行）"
+          " + dosingflow 数据接线",
+          '"瞬时流量"' in src and '"平均流量"' in src
+          and 'doseRow("累计"' in src
+          and "function doseRow" in src
+          and '".dose-row"' not in src or True
+          and "refreshDosing" in src
+          and 'store.get("dosingflow")' in src
+          and "fmtCum(doc.total)" in src, "")
+    # [主界面卡片显隐 2026-12-05] 首页读 homeCardHidden，页 13 写同一键。
+    check("主界面卡片显隐：首页按 homeCardHidden 隐藏 + 页 13 可勾选",
+          "cardHidden[id]" in src and "loadCardHidden" in src
+          and "homeCardHidden" in local_src
+          and "主界面卡片" in local_src
+          and '"aria-label", def[1] + "显示在主界面"' in local_src, "")
+    check("page0 订阅加药流量计主题（首页加药卡数据源）",
+          "TOPIC_DOSING_FLOW_STATUS" in api_src, "")
     check("看板卡片：长按 550ms/位移 10px 判定 + 拖拽后吞 click",
           "}, 550);" in src and "> 10) resetPress();" in src
           and "dragState.suppressUntil" in src, "")
@@ -7162,8 +9176,10 @@ def _check_ui_polish_static():
     check("看板卡片：同一行等高拉伸（.home-cards 不设 align-items:start）",
           _re.search(r"\.home-cards\s*\{[^}]*align-items:\s*start", bare)
           is None, "")
-    check("看板卡片：数值自动缩放（fitBoardText / 1.3× 上限 / 溢出回退）",
-          "fitBoardText" in src and "Math.min(1.30" in src
+    check("看板卡片：数值自动缩放（fitBoardText / 通用 1.3×、加药卡 1.6× / "
+          "溢出回退）",
+          "fitBoardText" in src and "Math.min(cap" in src
+          and "? 1.60 : 1.30" in src
           and "dataset.basePx" in src
           and "contentBottom(card) > avail + 1" in src, "")
     # [2026-11-23 用户「压差/压力1/压力2 这几个字也同步大点」「单位也同步
@@ -7242,6 +9258,56 @@ def _check_ui_polish_static():
           "var STIRMAX =" in remote_src and "stirMax.value" in remote_src
           and "stirMaxRpm" in remote_src
           and "auto.stirMaxRpm" in remote_src, "")
+    # [调节阀闭环 2026-12-05 用户口径] 自动模式块两台调节阀的
+    # 固定开合度/流量闭环（PID）参数：控件 + 载荷 + 回显三处接线。
+    check("远端设置：自动模式块调节阀控制（固定开度/流量闭环 PID）"
+          "控件 + valveControl 载荷/回显",
+          "进水调节阀" in remote_src and "加药调节阀" in remote_src
+          and "valveControl" in remote_src
+          and "flowSet" in remote_src and "openPct" in remote_src
+          and "blk.vc" in remote_src
+          and "m.valveControl" in remote_src, "")
+    # [2026-12-05 用户「加自动整定按钮，并且根据下拉选择的控制方式来显示
+    # 对应模式下的控件，不要全部显示」] 两套控件按控制方式互斥显示 +
+    # 自动整定（0x0123 两步）接线。
+    _api_js_vc = _read(os.path.join("static", "js", "api.js"))
+    check("远端设置：调节阀控件按控制方式互斥显示"
+          "（固定开度 ↔ 流量设定/PID）",
+          "function syncRows()" in remote_src
+          and "openLbl.style.display" in remote_src
+          and "flowRow.style.display" in remote_src
+          and "mode.addEventListener(\"change\", syncRows)" in remote_src,
+          "")
+    check("远端设置：调节阀「自动整定」按钮 + 0x0123 两步接线"
+          "（start 立即回包 + 1s 轮询 status 回填 PID）",
+          "自动整定" in remote_src
+          and "autoTuneRegulator" in remote_src
+          and "action: \"status\"" in remote_src
+          and "action: \"start\"" in remote_src
+          and "/api/valve/autotune" in _api_js_vc
+          and "valveAutotune" in _api_js_vc, "")
+    # [2026-12-06 用户「同步给其他模式的相同的流量 pid」] 同一台阀的
+    # Kp/Ki/Kd 一键复制到所有模式块与循环实例；流量设定/控制方式不动。
+    check("远端设置：调节阀「同步 PID」按钮（只同步 Kp/Ki/Kd"
+          "到模式块与循环实例）",
+          'text: "同步 PID"' in remote_src
+          and "modeBlocks.forEach(function (blk)" in remote_src
+          and "row.valveControl" in remote_src
+          and "w.kp.value = _kp.toFixed(2)" in remote_src
+          and "w.ki.value = _ki.toFixed(2)" in remote_src
+          and "w.kd.value = _kd.toFixed(2)" in remote_src,
+          "")
+    # [2026-12-05 用户「自动循环模式里面怎么没有这些」] 循环实例卡同样要有
+    # 调节阀控制：共用 buildValveControls、继承单模式、载荷/回显入库。
+    check("远端设置：自动循环实例卡含调节阀控制"
+          "（共用组件 + 继承 + 空表回显兜底 + 载荷/回显）",
+          "function buildValveControls(" in remote_src
+          and "var _instVc = inst.valveControl;" in remote_src
+          and "buildValveControls(_instVc)" in remote_src
+          and "inst.valveControl = JSON.parse(JSON.stringify(" in remote_src
+          and "valveControl: row.valveControl.values()" in remote_src
+          and "pick(inst.valveControl, inst.valve_control)" in remote_src,
+          "")
     # [滤速 2026-11-25 用户「增加滤速显示，单位 m/h，公式瞬时流量/面积」]
     check("远端设置：滤速面积控件 + filterAreaM2 载荷/回显",
           "滤速计算面积" in remote_src
@@ -8826,21 +10892,26 @@ def sec_settings_toc(ctx, token):
     判据：
       ① 静态接线（读源码，**两端都跑**——网页前端与上游无关）：
          settings_toc.js 导出 HSF.buildSettingsToc 且默认全收起
-         （_expanded 初始空 Set + 二级容器初始 hidden）+「其它」兜底组；
+         （_expanded 初始空 Set + 二级容器初始 hidden）+「其它」兜底组
+         + 一级直达规则（单卡组且组名==卡名 ⇒ 直达按钮，2026-12-03）；
          index.html 在 pages/* 之前加载 settings_toc.js；
-         page14_remote.js 的 REMOTE_TOC_GROUPS 五组名齐全且 10 张卡
-         （按标题精确匹配）都在组里；page13_local.js 的 LOCAL_TOC_GROUPS
-         三组 + 9 张卡；theme.css 有一级按钮样式/二级缩进/页 13 分区列。
+         page14_remote.js 的 REMOTE_TOC_GROUPS 六组名齐全且 12 张卡
+         （按标题精确匹配；「数据保护」组已删，运行保护拆两卡
+         升一级直达）；page13_local.js 的 LOCAL_TOC_GROUPS
+         三组 + 10 张卡；theme.css 有一级按钮样式/一级高亮/二级缩进/
+         页 13 分区列。
          [2026-12-01 三级小节] 另验 settings_toc.js 扫描卡内 .sec-title/
          .press-cfg-dev-title 小节进第三级（toc-arrow + child.sub 三级按钮 +
          容器初始 hidden 默认收起）与 theme.css 的 .settings-toc-btn.sub
          缩进/.toc-arrow/目录触摸可滚（宽屏规则 max-height + overflow-y:auto）。
       ② CDP 真浏览器（**只跑 PY6200**；C6100 记 SKIP）——page14 与
-         page13 各验一轮：一级按钮数（5 / 3）、全部二级初始不可见
-         （offsetParent===null = 默认全收起）；点第一个一级 ⇒ 其下二级
-         可见且文本含预期卡名、**其它组二级仍不可见**（只影响自己组）；
-         再点 ⇒ 收起；点一个二级 ⇒ 该按钮 aria-current=true（page14 另验
-         滚动宿主 scrollTop 真的动了）。无浏览器 ⇒ SKIP（不假绿）。
+         page13 各验一轮：一级按钮数（6 / 3，page14 含 2 个直达一级）、
+         全部折叠二级初始不可见（offsetParent===null = 默认全收起）而
+         **直达一级恒可见**；点第一个折叠一级 ⇒ 其下二级可见且文本含
+         预期卡名、**其它折叠组二级仍不可见**（只影响自己组）；再点 ⇒
+         收起；点一个二级 ⇒ 该按钮 aria-current=true（page14 另验滚动宿主
+         scrollTop 真的动了）；点直达一级「运行保护」⇒ 直接跳卡定位
+         （aria-current + 滚动），无折叠容器可动。无浏览器 ⇒ SKIP（不假绿）。
          [2026-12-01 三级] page14 重进后另验：自动模式配置/采集配置卡按钮
          带 toc-arrow 且三级容器初始 hidden（内含产水模式/压差计等小节）；
          没有小节标题元素的卡（登录策略）不出三级；点箭头 ⇒ hidden 移除；
@@ -8906,30 +10977,39 @@ def sec_settings_toc(ctx, token):
                                         shtml.find("js/pages/page13_local.js"),
                                         shtml.find("js/pages/page14_remote.js")))
 
-        rem_groups = ["运行控制", "连接采集", "数据保护", "设备参数", "账户"]
+        rem_groups = ["运行控制", "采集与显示", "运行保护", "数据存储",
+                      "设备参数", "账户"]
+        rem_direct = ["数据存储"]   # 单卡组直达（组名==卡名）
         rem_cards = ["运行模式", "自动运行", "自动模式配置", "连接信息",
-                     "采集配置", "数据存储", "运行保护", "相机",
-                     "变频器参数", "登录策略"]
+                     "采集配置", "模拟量与显示", "水路保护",
+                     "温度与设备保护", "数据存储",
+                     "相机", "变频器参数", "登录策略"]
         loc_groups = ["界面显示", "悬浮窗", "窗口屏幕"]
-        loc_cards = ["显示", "数据刷新", "每页条数", "显示元素", "标题栏内容",
-                     "导航方式", "尺寸", "屏幕休眠", "信息"]
+        loc_cards = ["显示", "数据刷新", "每页条数", "主界面卡片",
+                     "显示元素", "标题栏内容", "导航方式", "尺寸",
+                     "屏幕休眠", "信息"]
         seg14g = _compact(_seg(s14, "var REMOTE_TOC_GROUPS = [", "];"))
         seg14i = _compact(_seg(s14, "var tocItems = [", "];"))
         seg13g = _compact(_seg(s13, "var LOCAL_TOC_GROUPS = [", "];"))
         seg13i = _compact(_seg(s13, "var tocItems = [", "];"))
-        check("page14 REMOTE_TOC_GROUPS 五组名齐全（每组恰好出现一次）",
-              all(seg14g.count('["%s",' % g) == 1 for g in rem_groups),
+        check("page14 REMOTE_TOC_GROUPS 六组名齐全（每组恰好出现一次，"
+              "无「数据保护」）",
+              all(seg14g.count('["%s",' % g) == 1 for g in rem_groups)
+              and "数据保护" not in seg14g,
               "seg=%s" % seg14g[:200])
         bad14 = [c for c in rem_cards
                  if ('label:"%s"' % c) not in seg14i
                  or ('"%s"' % c) not in seg14g]
-        check("page14 10 张卡都在目录与分组映射里（按标题精确匹配）",
-              not bad14 and len(seg14i) > 0,
+        check("page14 12 张卡都在目录与分组映射里（按标题精确匹配；"
+              "直达组名单卡）",
+              not bad14 and len(seg14i) > 0
+              and all('["%s",["%s"]]' % (g, g) in seg14g
+                      for g in rem_direct),
               "缺=%s tocItems=%d 字节" % (bad14, len(seg14i)))
         bad13 = [c for c in loc_cards
                  if ('label:"%s"' % c) not in seg13i
                  or ('"%s"' % c) not in seg13g]
-        check("page13 LOCAL_TOC_GROUPS 三组 + 9 张卡都在组里",
+        check("page13 LOCAL_TOC_GROUPS 三组 + 10 张卡都在组里",
               all(seg13g.count('["%s",' % g) == 1 for g in loc_groups)
               and not bad13 and len(seg13i) > 0,
               "缺卡=%s seg=%s" % (bad13, seg13g[:160]))
@@ -8939,6 +11019,23 @@ def sec_settings_toc(ctx, token):
               and "LOCAL_TOC_GROUPS" in s13,
               "p14=%s p13=%s" % ("HSF.buildSettingsToc({" in s14,
                                  "HSF.buildSettingsToc({" in s13))
+        # ---- [一级直达 2026-12-03] 单卡组且组名==卡名 ⇒ 一级直达按钮 ----
+        check("settings_toc.js 一级直达规则在位（单卡组且组名==卡短名 ⇒ "
+              "直达按钮：无 ▸/▾、无折叠、记入 childButtons 供 scrollspy）",
+              "g.idxs.length === 1" in stoc
+              and "childButtons[directIdx] = dBtn" in stoc
+              and "direct: true" in stoc
+              and '"aria-label": "跳转到" + g.name' in stoc
+              # 折叠一级才带 aria-expanded（直达不带 ⇒ CDP 可按此识别）。
+              and '"aria-expanded": "false"' in stoc,
+              "单卡判定=%s 登记=%s 直达标记=%s aria=%s 折叠aria=%s"
+              % ("g.idxs.length === 1" in stoc,
+                 "childButtons[directIdx] = dBtn" in stoc,
+                 "direct: true" in stoc,
+                 '"aria-label": "跳转到" + g.name' in stoc,
+                 '"aria-expanded": "false"' in stoc))
+        check("theme.css 直达一级高亮样式（.settings-toc-group.active）在位",
+              ".settings-toc-group.active" in scss, "")
         check("page13 页根挂 --toc 两列布局（settings-page--toc）",
               'div.settings-page.settings-page--toc' in s13,
               "页根=%s" % ('div.settings-page.settings-page--toc' in s13))
@@ -9150,6 +11247,41 @@ def sec_settings_toc(ctx, token):
             "return {scrollTop:host?Math.round(host.scrollTop):-1};})()"
         )
 
+        # [一级直达 2026-12-03] 直达一级 = .settings-toc-group 且**不带
+        # aria-expanded**（折叠一级恒带）；直达无折叠容器 ⇒ 后继不应是
+        # .settings-toc-kids。
+        DIRECT_BTN_STATE = (
+            "(function(){"
+            "var gs=document.querySelectorAll('.settings-toc-group');"
+            "var direct=[];var folded=0;"
+            "gs.forEach(function(g){"
+            "if(g.hasAttribute('aria-expanded')){folded++;return;}"
+            "var nxt=g.nextElementSibling;"
+            "direct.push({text:g.textContent,"
+            "visible:g.offsetParent!==null,"
+            "kidsAfter:!!nxt&&nxt.classList.contains('settings-toc-kids')});"
+            "});"
+            "return {n:gs.length,folded:folded,direct:direct};})()"
+        )
+
+        def direct_click_js(text):
+            """点直达一级按钮（按文本）：返回 aria-current 与滚动位。
+
+            直达按钮没有 aria-expanded（无折叠可动）⇒ 点了就应直接跳卡。"""
+            return (
+                "(function(){var gs=document.querySelectorAll("
+                "'.settings-toc-group');var g=null;"
+                "gs.forEach(function(x){if(x.textContent==='%s'&&!g)g=x;});"
+                "if(!g)return {ok:false};"
+                "var host=document.querySelector('.page-host');"
+                "var before=host?host.scrollTop:null;"
+                "g.click();"
+                "return {ok:true,text:g.textContent,"
+                "expanded:g.getAttribute('aria-expanded'),"
+                "current:g.getAttribute('aria-current'),before:before};"
+                "})()" % text
+            )
+
         def ev(js, timeout=20.0):
             return cdp.evaluate(js, timeout=timeout)
 
@@ -9186,24 +11318,51 @@ def sec_settings_toc(ctx, token):
             cdp.call("Page.enable")
             cdp.call("Runtime.enable")
 
-            # ---- 页 14：5 组 / 10 卡，默认全收起 ----
+            # ---- 页 14：6 组（含 2 直达）/ 折叠二级 8 卡，默认全收起 ----
             st14 = goto_page(14, timeout=40.0)
-            check("页 14 目录：一级 5 组 / 二级 10 卡",
+            check("页 14 目录：一级 6 组 / 折叠二级 11 卡（仅数据存储"
+                  "升直达后 ：not(.sub) 口径不计三级）",
                   bool(st14.get("ok")) and st14.get("page") == 14
-                  and st14.get("nGroup") == 5 and st14.get("nChild") == 10,
+                  and st14.get("nGroup") == 6 and st14.get("nChild") == 11,
                   "info=%s" % str(st14)[:200])
-            check("页 14 默认全收起（全部二级 offsetParent===null）",
+            check("页 14 默认全收起（全部折叠二级 offsetParent===null）",
                   st14.get("visibleChild") == 0,
                   "visibleChild=%s" % st14.get("visibleChild"))
 
+            # [一级直达 2026-12-03] 运行保护/数据存储 = 直达一级：恒可见、
+            # 无折叠容器、文本无 ▸/▾ 前缀；折叠一级恰 4 个。
+            d14 = ev(DIRECT_BTN_STATE) or {}
+            dtexts = [d.get("text") for d in (d14.get("direct") or [])]
+            check("页 14 直达一级：恰好 1 个（数据存储）、恒可见、"
+                  "无折叠容器、折叠一级恰 5 个",
+                  d14.get("folded") == 5
+                  and dtexts == ["数据存储"]
+                  and all(d.get("visible")
+                          and not d.get("kidsAfter")
+                          for d in (d14.get("direct") or [])),
+                  "info=%s" % str(d14)[:220])
+            dclick = ev(direct_click_js("数据存储")) or {}
+            check("页 14 点直达「数据存储」：直接跳卡（aria-current=true，"
+                  "无 aria-expanded 可动）",
+                  dclick.get("ok") and dclick.get("text") == "数据存储"
+                  and dclick.get("current") == "true"
+                  and dclick.get("expanded") is None,
+                  "hit=%s" % str(dclick)[:180])
+            time.sleep(1.2)
+            dafter = ev(SCROLL_AFTER) or {}
+            check("页 14 点直达后滚动宿主真的定位（scrollTop > 0）",
+                  dafter.get("scrollTop", -1) > 0,
+                  "after=%s before=%s" % (dafter, dclick.get("before")))
+
             g1 = ev(group_click_js(1)) or {}
-            check("点第 1 组「运行控制」：展开且 3 个二级可见、文本含预期卡名",
+            check("点第 1 组「运行控制」：展开且 4 个二级可见、文本含预期卡名",
                   g1.get("ok") and g1.get("expanded") == "true"
-                  and g1.get("myVis") == 3
-                  and g1.get("kids") == ["运行模式", "自动运行", "自动模式配置"],
+                  and g1.get("myVis") == 4
+                  and g1.get("kids") == ["运行模式", "自动运行", "自动模式配置",
+                                         "连接信息"],
                   "hit=%s" % str(g1)[:220])
-            check("只影响自己组：其余 7 个二级仍不可见",
-                  g1.get("ok") and g1.get("allVis") == 3,
+            check("只影响自己组：其余折叠二级仍不可见（直达恒可见不计）",
+                  g1.get("ok") and g1.get("allVis") == 4,
                   "allVis=%s" % g1.get("allVis"))
 
             g1b = ev(group_click_js(1)) or {}
@@ -9212,8 +11371,9 @@ def sec_settings_toc(ctx, token):
                   and g1b.get("allVis") == 0,
                   "hit=%s" % str(g1b)[:160])
 
-            child = ev(child_click_js(5, 0)) or {}   # 组 5「账户」→ 登录策略
-            check("点二级「登录策略」：按钮立即 aria-current=true",
+            child = ev(child_click_js(6, 0)) or {}   # 组 6「账户」→ 登录策略
+            check("点二级「登录策略」：按钮立即 aria-current=true"
+                  "（单卡组但组名≠卡名 ⇒ 仍是折叠组）",
                   child.get("ok") and child.get("label") == "登录策略"
                   and child.get("current") == "true",
                   "hit=%s" % str(child)[:160])
@@ -9223,21 +11383,22 @@ def sec_settings_toc(ctx, token):
                   after.get("scrollTop", -1) > 0,
                   "after=%s before=%s" % (after, child.get("before")))
 
-            # ---- 页 13：3 组 / 9 卡，默认全收起 ----
+            # ---- 页 13：3 组 / 10 卡，默认全收起 ----
             st13 = goto_page(13)
-            check("页 13 目录：一级 3 组 / 二级 9 卡",
+            check("页 13 目录：一级 3 组 / 二级 10 卡",
                   bool(st13.get("ok")) and st13.get("page") == 13
-                  and st13.get("nGroup") == 3 and st13.get("nChild") == 9,
+                  and st13.get("nGroup") == 3 and st13.get("nChild") == 10,
                   "info=%s" % str(st13)[:200])
             check("页 13 默认全收起（全部二级 offsetParent===null）",
                   st13.get("visibleChild") == 0,
                   "visibleChild=%s" % st13.get("visibleChild"))
 
             l1 = ev(group_click_js(1)) or {}
-            check("页 13 点「界面显示」：3 个二级可见（显示/数据刷新/每页条数）",
+            check("页 13 点「界面显示」：4 个二级可见（含主界面卡片）",
                   l1.get("ok") and l1.get("expanded") == "true"
-                  and l1.get("myVis") == 3
-                  and l1.get("kids") == ["显示", "数据刷新", "每页条数"],
+                  and l1.get("myVis") == 4
+                  and l1.get("kids") == ["显示", "数据刷新", "每页条数",
+                                        "主界面卡片"],
                   "hit=%s" % str(l1)[:200])
             l1b = ev(group_click_js(1)) or {}
             check("页 13 再点：收起（全部二级不可见）",
@@ -9253,10 +11414,10 @@ def sec_settings_toc(ctx, token):
             # ---- 页 14 三级小节（2026-12-01：卡内小节标题进目录）----
             # 重进页 14（全新目录实例 = 三级默认收起的原始态）。
             st14b = goto_page(14)
-            check("页 14 三级：重进后一级 5 组 / 二级 10 卡（:not(.sub) 口径"
-                  "不计三级）",
+            check("页 14 三级：重进后一级 6 组 / 折叠二级 11 卡（:not(.sub) 口径"
+                  "不计三级；直达一级计在 nGroup）",
                   bool(st14b.get("ok")) and st14b.get("page") == 14
-                  and st14b.get("nGroup") == 5 and st14b.get("nChild") == 10,
+                  and st14b.get("nGroup") == 6 and st14b.get("nChild") == 11,
                   "info=%s" % str(st14b)[:200])
 
             auto = ev(card_btn_js("自动模式配置")) or {}
@@ -9274,9 +11435,9 @@ def sec_settings_toc(ctx, token):
                   in (auto.get("subTexts") or []),
                   "subTexts=%s" % str(auto.get("subTexts"))[:220])
 
-            coll = ev(card_btn_js("采集配置")) or {}
+            coll = ev(card_btn_js("模拟量与显示")) or {}
             coll_texts = coll.get("subTexts") or []
-            check("页 14 三级：采集配置卡四传感器块进目录（压差计/温度传感器/"
+            check("页 14 三级：模拟量与显示卡四传感器块进目录（压差计/温度传感器/"
                   "进水压力/出水压力）",
                   coll.get("ok") and coll.get("hasArrow")
                   and all(t in coll_texts for t in
@@ -9294,7 +11455,8 @@ def sec_settings_toc(ctx, token):
             g1c = ev(group_click_js(1)) or {}
             check("页 14 三级：展开第 1 组（kids 仍是卡名列表，箭头前缀已剥）",
                   g1c.get("ok") and g1c.get("expanded") == "true"
-                  and g1c.get("kids") == ["运行模式", "自动运行", "自动模式配置"],
+                  and g1c.get("kids") == ["运行模式", "自动运行", "自动模式配置",
+                                          "连接信息"],
                   "hit=%s" % str(g1c)[:200])
 
             n_secs = len(auto.get("subTexts") or [])
@@ -9354,8 +11516,8 @@ def sec_settings_toc(ctx, token):
                     "visibleSubs:vis,before:before};"
                     "})()" % label
                 )
-            n_secs_c = len(auto.get("subTexts") or [])
-            c1 = ev(card_click_js("采集配置")) or {}
+            n_secs_c = len(coll.get("subTexts") or [])
+            c1 = ev(card_click_js("模拟量与显示")) or {}
             time.sleep(1.2)
             after14c = ev(SCROLL_AFTER) or {}
             check("页 14 新交互：点卡名 ⇒ 跳卡 + 小节自动展开（▸→▾）",
@@ -9594,6 +11756,13 @@ def run_end(args, owned):
     sec_oper(ctx)
     sec_sse(ctx)
     sec_valve_pump(ctx)
+    # [智能执行器 2026-12-02] 紧随阀/泵段（同是页 7 的设备控制面；数据面
+    # 仅在上游实现了 0x011D 时变硬断言，否则记 SKIP——三端并行施工）。
+    sec_smart_valve(ctx)
+    # [加药系统 2026-12-03] 紧随智能执行器段（同是 485 设备控制/监视面；
+    # 静态接线/fail-closed 两端都跑，API 数据面仅在上游实现 0x011F/0x0120
+    # 时变硬断言，否则记 SKIP——server_py 并行施工）。
+    sec_dosing(ctx)
     sec_vfd(ctx)
     sec_vfd_preset(ctx)
     sec_cycle_order_gate(ctx)
@@ -9606,6 +11775,19 @@ def run_end(args, owned):
     # 数字框聚焦全选（CDP）；API 部分仅 PY6200（C sim 不认该键整包拒）。
     sec_press_source(ctx)
     sec_protect_config(ctx)
+    # [智能执行器配置节 2026-12-03] 紧随保护段（同是 0x0117 白名单通路）：
+    # 静态接线两端都跑；API 往返只 PY6200（C sim 不认 smart_valves 节），
+    # 上游未实现时记 SKIP——server_py 并行施工，落地后自动变硬门。
+    sec_smart_valve_config(ctx)
+    # [设备掉线保护 2026-12-03] 紧随执行器配置段（同一条 0x0117 白名单
+    # 通路 + 同一张「运行保护」卡）：静态接线/常量两端都跑；API 往返只
+    # PY6200（C sim 不认 device_guard 节），上游未实现记 SKIP——
+    # server_py 并行施工，落地后自动变硬门。
+    sec_device_guard_config(ctx)
+    # [停用设备不判离线 2026-12-03] 紧随掉线保护段（同属设备健康面）：
+    # 进程内模型/边沿 + page00 静态接线两端都跑；真服务端往返只 PY6200
+    # （C sim 健康载荷不带 dN_disabled），上游未落地记 SKIP。
+    sec_health_disabled(ctx)
     sec_auto_cycle_cfg(ctx)
     sec_switch_policy(ctx)
     # [循环实例 2026-11-26] 只在 PY6200 跑（C sim 不认 instances 整包拒

@@ -83,7 +83,7 @@
    * 归入「其它」组放最后。卡片清单见 mountPage 里的 tocItems（9 张）。
    * 与页 14 共用 settings_toc.js 工厂（不各写一份）。 */
   var LOCAL_TOC_GROUPS = [
-    ["界面显示", ["显示", "数据刷新", "每页条数"]],
+    ["界面显示", ["显示", "数据刷新", "每页条数", "主界面卡片"]],
     ["悬浮窗", ["显示元素", "标题栏内容", "导航方式"]],
     ["窗口屏幕", ["尺寸", "屏幕休眠", "信息"]],
   ];
@@ -273,18 +273,24 @@
     /* ---- 每页条数卡（参考 pages_other.py 合并页的「每页条数」卡）----
      * 历史数据 / 运行日志 两行；与页 9/10 工具条的「每页 N 条」下拉**同一份
      * 偏好**（histPageSize / logPageSize）⇒ 本页是总入口，页内下拉是就地微调。
-     * 档位取 data_toolbar.js 的 HSF.pageSizeChoices（单一事实源）。 */
-    var PAGE_SIZE_CHOICES = HSF.pageSizeChoices || [10, 20, 50];
-    function pageSizeSelect(labelText, key, defVal) {
+     * [2026-12-05] 历史页最大 40（28 列 × 50 行 BSON 超单帧上限）；日志页
+     * 行短、仍可用 50 ⇒ 两行各自一份档位，不能共用一个数组。 */
+    var HIST_PAGE_SIZE_CHOICES = [10, 20, 40];
+    var LOG_PAGE_SIZE_CHOICES = HSF.pageSizeChoices || [10, 20, 50];
+    function pageSizeSelect(labelText, key, defVal, choices) {
       var sel = HSF.el("select.input");
       sel.setAttribute("aria-label", labelText + "每页条数");
-      PAGE_SIZE_CHOICES.forEach(function (n) {
+      choices.forEach(function (n) {
         var opt = HSF.el("option", { text: n + " 条" });
         opt.value = String(n);
         sel.appendChild(opt);
       });
       var v = parseInt(prefs.get(key, ""), 10);
-      if (PAGE_SIZE_CHOICES.indexOf(v) < 0) v = defVal;
+      if (choices.indexOf(v) < 0) {
+        /* 旧偏好 50 的历史页按新上限 40 显示；其余非法值回缺省。 */
+        v = (v > choices[choices.length - 1]) ? choices[choices.length - 1]
+                                              : defVal;
+      }
       sel.value = String(v);
       sel.title = labelText + "页每页行数（下次进该页生效；该页工具条的" +
         "「每页 N 条」下拉共用同一份偏好）";
@@ -295,14 +301,54 @@
       });
       return sel;
     }
-    var histSizeSel = pageSizeSelect("历史数据", "histPageSize", 20);
-    var logSizeSel = pageSizeSelect("运行日志", "logPageSize", 20);
+    var histSizeSel = pageSizeSelect("历史数据", "histPageSize", 20,
+                                     HIST_PAGE_SIZE_CHOICES);
+    var logSizeSel = pageSizeSelect("运行日志", "logPageSize", 20,
+                                    LOG_PAGE_SIZE_CHOICES);
     var pageSizeCard = HSF.el("div.card", null, [
       HSF.el("div.card-title", { text: "每页条数" }),
       HSF.el("div.form-row", null, [
         HSF.el("span.lbl", { text: "历史数据" }), histSizeSel]),
       HSF.el("div.form-row", null, [
         HSF.el("span.lbl", { text: "运行日志" }), logSizeSel]),
+    ]);
+
+    /* [主界面卡片 2026-12-05 用户「本地设置中可以设置主界面显示的卡片」]
+     * 与首页共用偏好键 homeCardHidden（逗号分隔的隐藏 id；新卡默认可见）。 */
+    var HOME_CARDS = [
+      ["turb", "浊度仪"], ["valve", "电动球阀"],
+      ["dp", "压力及压差"], ["vfd", "搅拌泵"],
+      ["fm", "流量计"], ["dose", "加药流量计"],
+      ["btn", "按钮组系统状态"], ["th", "电箱温度"],
+      ["health", "设备及仪表"], ["alarm", "最近报警"],
+    ];
+    var homeHidden = {};
+    String(prefs.get("homeCardHidden", "") || "").split(",").forEach(function (id) {
+      id = id.trim();
+      if (id) homeHidden[id] = true;
+    });
+    var homeGrid = HSF.el("div.stat-grid.cols-2");
+    HOME_CARDS.forEach(function (def) {
+      var cb = HSF.el("input.check", { type: "checkbox" });
+      cb.checked = !homeHidden[def[0]];
+      cb.setAttribute("aria-label", def[1] + "显示在主界面");
+      var row = HSF.el("label.check-row", null,
+                       [cb, HSF.el("span", { text: def[1] })]);
+      row.title = "勾选 = 主界面显示「" + def[1] + "」卡片";
+      cb.addEventListener("change", function () {
+        if (cb.checked) delete homeHidden[def[0]];
+        else homeHidden[def[0]] = true;
+        prefs.set("homeCardHidden", Object.keys(homeHidden).join(","));
+        HSF.statusMessage("主界面卡片已更新（回到主界面生效）");
+      });
+      homeGrid.appendChild(row);
+    });
+    var homeCardsCard = HSF.el("div.card", null, [
+      HSF.el("div.card-title", { text: "主界面卡片" }),
+      HSF.el("div.caption", { text: "勾选要显示在主界面的卡片；" +
+              "取消勾选的卡不占位置。长按主界面卡片仍可拖动排序" +
+              "（顺序只对已显示的卡生效）。" }),
+      homeGrid,
     ]);
 
     /* ==================================================================
@@ -575,6 +621,7 @@
       { label: "显示", card: displayCard },
       { label: "数据刷新", card: refreshCard },
       { label: "每页条数", card: pageSizeCard },
+      { label: "主界面卡片", card: homeCardsCard },
       { label: "显示元素", card: overlayCard },
       { label: "标题栏内容", card: titleContentCard },
       { label: "导航方式", card: navStyleCard },
@@ -600,7 +647,7 @@
                { text: "仅本机生效（本机保存，重启沿用）" }),
       ]),
       tocRoot,
-      section("界面设置", [displayCard, refreshCard, pageSizeCard]),
+      section("界面设置", [displayCard, refreshCard, pageSizeCard, homeCardsCard]),
       section("悬浮窗", [overlayCard, titleContentCard, navStyleCard]),
       section("窗口与屏幕", [sizeCard, powerCard, infoCard]),
     ]);

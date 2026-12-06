@@ -145,7 +145,20 @@ class Page(QWidget):
         self._fit_table = table
         self._fit_min_h = max(120, int(min_h))
         self._fit_iters = 0
-        QTimer.singleShot(0, self._apply_table_fit)
+        # [可见期看门狗 2026-12-03]「收起/展开后表格上下空白」在板端是
+        # **状态性**的：真机取证（fittrace）证明收起态与初次展开的钉高
+        # 全部正确，只有页面实例经历过某些操作历史后才会出现错钉 ——
+        # 触发路径（触摸惯性/刷新重建/视图切换的某个竞态）抓不住，
+        # 但错钉的**后果**恒定：wrapper 高度 ≠ 视口高 − 表格顶 − 余量。
+        # ⇒ 不赌触发路径，直接钉死不变量：页面可见期间每 300ms 跑一次
+        # 幂等的 `_apply_table_fit`（高度已对时零副作用，错了一个看门狗
+        # 拍内自愈）。任何把几何搞坏的路径都只会造成一瞬间的过渡，
+        # 不再是持续空白。
+        if getattr(self, "_fit_watchdog", None) is None:
+            self._fit_watchdog = QTimer(self)
+            self._fit_watchdog.setInterval(300)
+            self._fit_watchdog.timeout.connect(self._apply_table_fit)
+        self._fit_watchdog.start()
 
     def _apply_table_fit(self):
         table = getattr(self, "_fit_table", None)
@@ -184,6 +197,8 @@ class Page(QWidget):
             # 表格**上方**那块（卡片标题/内边距）也跟着变 ⇒ 用改前 top 算出
             # 的 h 仍偏小，底边到不了视口底。实测每拍逼近（733→760→773→
             # 779→783→784→785），再量一拍直到高度稳定；上限 10 拍防抖动。
+            # [看门狗兜底 2026-12-03] 10 拍用尽仍不收敛（极端竞态）⇒ 300ms
+            # 后的看门狗拍重新计数十拍再收敛，不会停在错高度上。
             _n = int(getattr(self, "_fit_iters", 0)) + 1
             self._fit_iters = _n
             if _n <= 10:
@@ -205,6 +220,8 @@ class Page(QWidget):
         self._fit_iters = 0
         QTimer.singleShot(0, self._apply_table_fit)
         QTimer.singleShot(120, self._apply_table_fit)
+        QTimer.singleShot(400, self._apply_table_fit)
+        QTimer.singleShot(900, self._apply_table_fit)
 
     def resizeEvent(self, event):
         QWidget.resizeEvent(self, event)
@@ -214,6 +231,17 @@ class Page(QWidget):
         QWidget.showEvent(self, event)
         # 预建页构造时是隐藏的（没有真实几何）⇒ 显示后下一拍再量一次。
         QTimer.singleShot(0, self._apply_table_fit)
+        # [可见期看门狗] 页面在栈里被切走时 QStackedWidget 会 hide 它，
+        # hideEvent 停表；切回来 showEvent 再启（fit_table_to_viewport
+        # 里建好的那只，幂等 start）。
+        if getattr(self, "_fit_watchdog", None) is not None:
+            self._fit_watchdog.start()
+
+    def hideEvent(self, event):
+        QWidget.hideEvent(self, event)
+        # 页面不可见时 _apply_table_fit 首行就会早退，看门狗纯空转 ⇒ 停表。
+        if getattr(self, "_fit_watchdog", None) is not None:
+            self._fit_watchdog.stop()
 
     # ---- 便捷构件 ----
     def add_header(self, title, subtitle=""):
@@ -421,6 +449,11 @@ class DataTable(QWidget):
         self._width_retry = 0
         #: 上次算列宽用的可用宽度（用于判断是否需要重算）
         self._width_basis = -1
+        #: [高度上限 2026-12-03] 内容高超过它时，表高钉在上限、由表内
+        #: 滚动条滚动（0=不设上限，行为与原来一致）。首页设备状态浮层
+        #: 用：浮层被页面高度夹住后，表仍按全内容高布局 ⇒ 表被浮层裁掉、
+        #: 表内滚动条没有可滚范围（用户实报「滚动条无法拖动」）。
+        self._max_height_cap = 0
         self.table.verticalHeader().setDefaultSectionSize(theme.TABLE_ROW_H)
         # ------------------------------------------------------------------
         # [表内字号：显式像素 + 跟随全局缩放 2026-11-17 用户实锅]
@@ -1021,6 +1054,21 @@ class DataTable(QWidget):
         self.table.setSizePolicy(sp)
         self.setSizePolicy(sp_outer)
 
+    def set_max_height_cap(self, cap):
+        """设置表格高度上限（0=取消）。超限时表内滚动条/FlickScroller 生效。
+
+        [2026-12-03 用户「滚动条无法拖动，顺道支持下触摸滚动」] 首页设备
+        状态浮层被页面高度夹住时，表仍按全内容 high 布局 ⇒ 表被浮层裁掉、
+        表内滚动条范围 0（拖不动、触摸也滚不了）。本方法把表高钉在上限，
+        让表自己产生可滚范围；FlickScroller 已在 DataTable 构造时挂到
+        表视口，范围 >0 后触摸拖动自然生效。
+        """
+        cap = max(0, int(cap))
+        if cap == self._max_height_cap:
+            return
+        self._max_height_cap = cap
+        self._refresh_content_height()
+
     def fit_to_content(self, extra_rows=0):
         """让表格高度贴合内容（不留大片空白），**但不把高度钉死**。
 
@@ -1072,15 +1120,21 @@ class DataTable(QWidget):
         table = self.table
         if not getattr(table, "_content_sized", False):
             return              # 没开"贴合内容"的表（历史/日志/报警）不受影响
-        h = table.content_height()
-        if h <= 0:
+        content_h = table.content_height()
+        if content_h <= 0:
             return
+        # [高度上限 2026-12-03] 浮层/宿主放不下内容时，把表高钉在 cap，
+        # 让**表内**滚动条有可滚范围（否则表被宿主裁掉、滚动条范围 0，
+        # 拖不动也触摸滚不了）。cap=0 = 原行为（只下限、上限放开）。
+        cap = int(getattr(self, "_max_height_cap", 0) or 0)
+        h = min(content_h, cap) if cap > 0 else content_h
         changed = False
         if table.minimumHeight() != h:
             table.setMinimumHeight(h)
             changed = True
-        if table.maximumHeight() != QWIDGETSIZE_MAX:
-            table.setMaximumHeight(QWIDGETSIZE_MAX)
+        want_max = h if (cap > 0 and content_h > cap) else QWIDGETSIZE_MAX
+        if table.maximumHeight() != want_max:
+            table.setMaximumHeight(want_max)
             changed = True
         # [必须通知布局] 高度下限变了 ⇒ 父布局要按新的 sizeHint 重排一次。
         # [只在真变了才通知] set_rows 每 200ms 调一次 ⇒ 无条件 updateGeometry

@@ -1,0 +1,1243 @@
+# -*- coding: utf-8 -*-
+"""加药系统（K24 流量计 + RS485 比例调节阀）服务端回归。
+
+[测什么]
+  A. 配置面：dosing 节缺省（flow 路B/站7/1000、valve 路B/站8/1000）/
+     load 缺节=缺省 / 非法 bus→"b"、unit→7/8、poll_ms→1000（200~60000）
+     / save 写回同形状。
+  B. 设备层（假 master，只实现 read/write_single——规格 §7 口径）：
+     K24 寄存器块解析（计量值 0.217/班累 0.520/总累 0.701/平均 2.27/
+     瞬时 2.27/单价 5.00/单位 3/系数 1.000/脉冲 5000/时间戳）；产品信息
+     "K24-0114-2C01"；信息区首拍失败不阻塞主数据（下拍重试）；连续 3 拍
+     失败才判离线；比例调节阀 FC03 0x0003=0x2328 → 90.00°/100%；
+     set_position(50) → FC06 0x0001=4500；超时故障写回当前位置、下一次
+     set_position 清超时；健康档。
+  C. 真实 App + --sim 端到端（自有端口 6311，不碰 6100/6200）：登录
+     root/root → 0x011F 快照全部参数且在线 → 0x0120 快照在线 pos 0 →
+     0x0121 控制 pos=60 → 轮询直到 pos≈60（10s 行程 15s 内）→ 主题推送
+     一帧 → collect GET 四键存在 → SET dosingFlowPollMs/dosingValvePollMs
+     生效（含阀设备对象 poll_ms 同步）→ SET dosingFlowEnabled=false 生效 +
+     健康条目 disabled=True + 停用不写离线告警 → 切自动后控制被拒 →
+     只读账户被拒 → 再切回手动收尾。
+  D. 虚拟模型：K24 模型打包与设备层解码互逆（瞬时 2.27、产品信息）；
+     比例阀 10s 行程推进 + 到位吸住 + 位置寄存器回读。
+  E. 按配置停用启动 → 远端 collect SET 开回（2026-12-03 复核实锅）：
+     SET 当场同步设备对象 enabled（不等重启轮询）；开回后健康/快照/控制闸
+     三处口径一致（不得出现「健康未配置 + 快照在线 + 控制已停用」）；直接
+     改 cfg 后 start_polling 也按 cfg 兜底重同步。
+
+[怎么跑]
+    python -I tests/test_dosing.py      # 独立可跑，退出码 0/1
+"""
+
+import asyncio
+import os
+import shutil
+import struct
+import sys
+import tempfile
+import threading
+import time
+import traceback
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+sys.path.insert(0, os.path.dirname(HERE))
+
+# [输出编码] 中文 Windows 默认 cp936 ⇒ 打印「⇒」直接 UnicodeEncodeError
+# ⇒ 整套测试在打印断言时被打断（退出码还是 0，看着像"跑完了"）。
+for _stream in (sys.stdout, sys.stderr):
+    try:
+        _stream.reconfigure(encoding="utf-8", errors="replace")
+    except (AttributeError, ValueError, OSError):
+        pass
+
+from hsfsrv import auth as auth_mod          # noqa: E402
+from hsfsrv import bson, config as cfgmod    # noqa: E402
+from hsfsrv import devices, proto, virtualdev  # noqa: E402
+from hsfsrv import modbus                    # noqa: E402
+from hsfsrv import app as app_mod            # noqa: E402
+from hsfsrv import xlink                     # noqa: E402
+from test_vfd_ops import Client, login_as    # noqa: E402
+
+PASS = 0
+FAIL = 0
+
+
+def check(name, ok, detail=""):
+    global PASS, FAIL
+    if ok:
+        PASS += 1
+        print("  [PASS] %s %s" % (name, detail))
+    else:
+        FAIL += 1
+        print("  [FAIL] %s %s" % (name, detail))
+
+
+def _run(coro):
+    return asyncio.run(coro)
+
+
+def _new_cfg(base, name="x.json"):
+    cfg = cfgmod.Config()
+    cfg.resolve_paths(base)
+    cfg.config_path = os.path.join(base, "cfg", name)
+    cfg.users_path = os.path.join(base, "cfg", "users.json")
+    os.makedirs(os.path.join(base, "cfg"), exist_ok=True)
+    return cfg
+
+
+# ===========================================================================
+#                A 段：配置面（缺省 / 非法值 / save 往返）
+# ===========================================================================
+
+def section_a_config():
+    print("A. 配置面（dosing 节缺省 / 非法值 / 往返）")
+    base = tempfile.mkdtemp(prefix="hsf_dose_cfg_")
+    try:
+        cfg = _new_cfg(base)
+        check("A1 缺省 dosing.flow = 路B/站7/1000/启用",
+              cfg.dosing["flow"] == {"enabled": True, "bus": "b",
+                                     "unit": 7, "poll_ms": 1000},
+              "%r" % (cfg.dosing["flow"],))
+        check("A2 缺省 dosing.valve = 路B/站8/1000/启用",
+              cfg.dosing["valve"] == {"enabled": True, "bus": "b",
+                                      "unit": 8, "poll_ms": 1000},
+              "%r" % (cfg.dosing["valve"],))
+        check("A3 八个只读转发属性齐全",
+              cfg.enable_dosing_flow is True and cfg.enable_dosing_valve is True
+              and cfg.dosing_flow_bus == "b" and cfg.dosing_flow_unit == 7
+              and cfg.dosing_flow_poll_ms == 1000
+              and cfg.dosing_valve_bus == "b" and cfg.dosing_valve_unit == 8
+              and cfg.dosing_valve_poll_ms == 1000,
+              "%s/%s/%s/%s/%s/%s/%s/%s"
+              % (cfg.enable_dosing_flow, cfg.enable_dosing_valve,
+                 cfg.dosing_flow_bus, cfg.dosing_flow_unit,
+                 cfg.dosing_flow_poll_ms, cfg.dosing_valve_bus,
+                 cfg.dosing_valve_unit, cfg.dosing_valve_poll_ms))
+
+        # ---- 落盘往返（改值）----
+        cfg.dosing["flow"] = {"enabled": False, "bus": "a", "unit": 21,
+                              "poll_ms": 2500}
+        cfg.dosing["valve"] = {"enabled": True, "bus": "b", "unit": 22,
+                               "poll_ms": 300}
+        check("A4 save 成功", cfg.save() is True)
+        cfg2 = _new_cfg(base)
+        check("A5 load 成功", cfg2.load() is True)
+        check("A6 往返逐键一致（含 bus/unit 修改）",
+              cfg2.dosing["flow"] == {"enabled": False, "bus": "a",
+                                      "unit": 21, "poll_ms": 2500}
+              and cfg2.dosing["valve"] == {"enabled": True, "bus": "b",
+                                           "unit": 22, "poll_ms": 300},
+              "%r" % (cfg2.dosing,))
+        check("A6b 转发属性跟随往返值",
+              cfg2.enable_dosing_flow is False and cfg2.dosing_flow_bus == "a"
+              and cfg2.dosing_flow_unit == 21
+              and cfg2.dosing_flow_poll_ms == 2500,
+              "%s/%s/%s/%s" % (cfg2.enable_dosing_flow,
+                               cfg2.dosing_flow_bus, cfg2.dosing_flow_unit,
+                               cfg2.dosing_flow_poll_ms))
+
+        # ---- 非法值回缺省（bus/unit/poll_ms；bool 严格）----
+        import json
+        with open(cfg.config_path, encoding="utf-8") as fh:
+            doc = json.load(fh)
+        doc["dosing"] = {
+            "flow": {"enabled": "x", "bus": "z", "unit": 999,
+                     "poll_ms": 5},
+            "valve": {"bus": 5, "unit": "abc", "poll_ms": "abc"},
+        }
+        with open(cfg.config_path, "w", encoding="utf-8") as fh:
+            json.dump(doc, fh, ensure_ascii=False)
+        cfg3 = _new_cfg(base)
+        cfg3.load()
+        check("A7 非法 bus→b / unit→7・8 / poll_ms→1000（规格 §1）",
+              cfg3.dosing["flow"] == {"enabled": True, "bus": "b",
+                                      "unit": 7, "poll_ms": 1000}
+              and cfg3.dosing["valve"] == {"enabled": True, "bus": "b",
+                                           "unit": 8, "poll_ms": 1000},
+              "%r" % (cfg3.dosing,))
+
+        # ---- 缺节（老配置文件）= 缺省 ----
+        with open(cfg.config_path, encoding="utf-8") as fh:
+            doc = json.load(fh)
+        doc.pop("dosing", None)
+        with open(cfg.config_path, "w", encoding="utf-8") as fh:
+            json.dump(doc, fh, ensure_ascii=False)
+        cfg4 = _new_cfg(base)
+        cfg4.load()
+        check("A8 缺节用缺省（老配置零改动）",
+              cfg4.dosing["flow"]["unit"] == 7
+              and cfg4.dosing["valve"]["unit"] == 8
+              and cfg4.dosing_flow_poll_ms == 1000,
+              "%r" % (cfg4.dosing,))
+        # ---- 越界 poll_ms（<200 / >60000）回缺省 ----
+        doc["dosing"] = {"flow": {"poll_ms": 199},
+                         "valve": {"poll_ms": 60001}}
+        with open(cfg.config_path, "w", encoding="utf-8") as fh:
+            json.dump(doc, fh, ensure_ascii=False)
+        cfg5 = _new_cfg(base)
+        cfg5.load()
+        check("A9 poll_ms 越界（199/60001）回 1000",
+              cfg5.dosing_flow_poll_ms == 1000
+              and cfg5.dosing_valve_poll_ms == 1000,
+              "%s/%s" % (cfg5.dosing_flow_poll_ms,
+                         cfg5.dosing_valve_poll_ms))
+        # ---- sim 旋钮：dosing_sim_flow（规格 §3.3 可配置项）----
+        check("A10 缺省 dosing_sim_flow=2.27",
+              abs(cfg.dosing_sim_flow - 2.27) < 1e-9,
+              "%s" % (cfg.dosing_sim_flow,))
+        with open(cfg.config_path, encoding="utf-8") as fh:
+            doc = json.load(fh)
+        doc["sim"] = {"dosing_flow": 3.5}
+        with open(cfg.config_path, "w", encoding="utf-8") as fh:
+            json.dump(doc, fh, ensure_ascii=False)
+        cfg6 = _new_cfg(base)
+        cfg6.load()
+        check("A11 sim.dosing_flow 覆盖生效", abs(cfg6.dosing_sim_flow - 3.5)
+              < 1e-9, "%s" % (cfg6.dosing_sim_flow,))
+        cfg6.save()
+        with open(cfg6.config_path, encoding="utf-8") as fh:
+            disk = json.load(fh)
+        check("A12 save 写回 sim.dosing_flow（load/save 同源）",
+              abs(float((disk.get("sim") or {}).get("dosing_flow", 0))
+                  - 3.5) < 1e-9,
+              "%s" % ((disk.get("sim") or {}).get("dosing_flow"),))
+    finally:
+        shutil.rmtree(base, ignore_errors=True)
+
+
+# ===========================================================================
+#               B 段：设备层（假 master，规格 §7 口径）
+# ===========================================================================
+
+class FakeK24Master(object):
+    """K24 假 master：寄存器表 + 可注入超时/信息区失败。"""
+
+    def __init__(self):
+        self.regs = {}
+        self.fail_times = 0          #: >0 时 read 先抛这么多次超时
+        self.fail_info_times = 0     #: >0 时信息区（0x0003 起）先抛超时
+        self.reads = []
+
+    async def read(self, function, address, count, unit=None):
+        self.reads.append((function, address, count))
+        if self.fail_times > 0:
+            self.fail_times -= 1
+            raise modbus.ModbusTimeout("假 master 注入超时")
+        if self.fail_info_times > 0 and address == 0x0003:
+            self.fail_info_times -= 1
+            raise modbus.ModbusTimeout("假 master 信息区注入超时")
+        if function != 3:
+            raise modbus.ModbusError("K24 假 master 只支持 FC03")
+        return [int(self.regs.get(address + i, 0)) & 0xFFFF
+                for i in range(count)]
+
+    async def write_single(self, function, address, value, unit=None):
+        self.regs[address] = int(value) & 0xFFFF
+        return True
+
+
+def _k24_regs(dose_raw=217, shift_raw=520, total_raw=701, avg_raw=227,
+              instant_raw=227, price=500, unit=3, coef=1000, pulse=5000,
+              ts=1700000000, time_unit=0):
+    """按规格 §0 布局造一份 K24 寄存器表（32 位量高字在前）。"""
+
+    def w32(v):
+        v &= 0xFFFFFFFF
+        return (v >> 16) & 0xFFFF, v & 0xFFFF
+
+    regs = {
+        0x0000: 7, 0x0001: 0, 0x0002: 0,
+        0x0003: 0x0114, 0x0004: 0x2C01,       # 产品 K24-0114-2C01
+        0x0005: 0x0100, 0x0006: 0x0001,       # 硬件
+        0x0007: 0x0102, 0x0008: 0x0007,       # 软件
+        0x0011: price,
+        0x0012: unit,
+        0x0013: coef,
+        0x0014: pulse,
+        0x0019: time_unit,
+    }
+    for base, value in ((0x0009, dose_raw), (0x000B, shift_raw),
+                        (0x000D, total_raw), (0x000F, avg_raw),
+                        (0x0015, ts), (0x0017, instant_raw)):
+        hi, lo = w32(value)
+        regs[base] = hi
+        regs[base + 1] = lo
+    return regs
+
+
+class FakeDosingValveMaster(object):
+    """比例调节阀假 master：FC03 0x0003 当前位置 / FC06 0x0001 目标。"""
+
+    def __init__(self, cur_raw=0):
+        self.cur_raw = int(cur_raw)
+        self.tgt_raw = None
+        self.writes = []
+        self.fail_times = 0
+
+    async def read(self, function, address, count, unit=None):
+        if self.fail_times > 0:
+            self.fail_times -= 1
+            raise modbus.ModbusTimeout("假 master 注入超时")
+        if function == 3 and address == 3 and count == 1:
+            return [self.cur_raw & 0xFFFF]
+        if function == 2 and address == 2:
+            return [1]
+        raise modbus.ModbusError("阀假 master 不支持 fc=%d addr=0x%04X"
+                                 % (function, address))
+
+    async def write_single(self, function, address, value, unit=None):
+        self.writes.append((function, address, value))
+        if function == 6 and address == 1:
+            self.tgt_raw = int(value)
+        return True
+
+
+def _make_flow_dev(regs=None, master=None):
+    m = master if master is not None else FakeK24Master()
+    if regs:
+        m.regs.update(regs)
+    dev = devices.DosingFlowMeter(lambda: m, 7, bus="b", name="加药流量计")
+    return dev, m
+
+
+def section_b_devices():
+    print("B. 设备层（假 master：K24 解析 / 离线判据 / 信息区 / 阀控制）")
+
+    # ---- B1 K24 寄存器块解析（规格 §7 指定值）----
+    async def b1():
+        dev, m = _make_flow_dev(_k24_regs())
+        await dev.poll(1000)
+        check("B1a 计量值 0.217 / 班累 0.520 / 总累 0.701（/1000）",
+              abs(dev.dose - 0.217) < 1e-9
+              and abs(dev.shift_total - 0.520) < 1e-9
+              and abs(dev.grand_total - 0.701) < 1e-9,
+              "%s/%s/%s" % (dev.dose, dev.shift_total, dev.grand_total))
+        check("B1b 平均 2.27 / 瞬时 2.27（/100）",
+              abs(dev.avg - 2.27) < 1e-9 and abs(dev.instant - 2.27) < 1e-9,
+              "%s/%s" % (dev.avg, dev.instant))
+        check("B1c 单价 5.00 / 单位 3 / 系数 1.000 / 脉冲 5000",
+              abs(dev.price - 5.0) < 1e-9 and dev.unit_code == 3
+              and abs(dev.coefficient - 1.0) < 1e-9 and dev.pulse == 5000,
+              "%s/%s/%s/%s" % (dev.price, dev.unit_code,
+                               dev.coefficient, dev.pulse))
+        check("B1d 时间戳 / 时间单位 0=分钟",
+              dev.timestamp == 1700000000 and dev.time_unit == 0,
+              "%s/%s" % (dev.timestamp, dev.time_unit))
+        check("B1e 产品信息 K24-0114-2C01 + 硬件/软件 8 位十六进制",
+              dev.product == "K24-0114-2C01"
+              and dev.hardware == "01000001"
+              and dev.software == "01020007",
+              "%s/%s/%s" % (dev.product, dev.hardware, dev.software))
+        check("B1f 在线收口（online/last_ok_ms）",
+              dev.online is True and dev.last_ok_ms == 1000
+              and dev.last_error == "",
+              "online=%r last_ok=%r" % (dev.online, dev.last_ok_ms))
+        # 单位码转文字（proto 码表）
+        check("B1g 单位码 3 → L",
+              proto.DOSING_FLOW_UNIT_TEXT.get(dev.unit_code) == "L",
+              "%s" % (proto.DOSING_FLOW_UNIT_TEXT.get(dev.unit_code),))
+    _run(b1())
+
+    # ---- B2 信息区失败不阻塞主数据（下拍重试）----
+    async def b2():
+        dev, m = _make_flow_dev(_k24_regs())
+        m.fail_info_times = 1
+        await dev.poll(1000)
+        check("B2a 信息区失败：主数据照常收口、产品暂空",
+              dev.online is True and dev.instant == 2.27
+              and dev.product == "",
+              "online=%r instant=%s product=%r"
+              % (dev.online, dev.instant, dev.product))
+        await dev.poll(1100)
+        check("B2b 下拍重试信息区成功",
+              dev.product == "K24-0114-2C01", "%r" % (dev.product,))
+        # 信息读成功后不再每拍读（规格：只在首拍/未加载读一次）。
+        n_before = len([r for r in m.reads if r[1] == 0x0003])
+        await dev.poll(1200)
+        n_after = len([r for r in m.reads if r[1] == 0x0003])
+        check("B2c 信息区加载后不再每拍读", n_after == n_before,
+              "before=%d after=%d" % (n_before, n_after))
+    _run(b2())
+
+    # ---- B3 离线 fail streak：连续 3 拍才掉线 ----
+    async def b3():
+        dev, m = _make_flow_dev(_k24_regs())
+        await dev.poll(1000)
+        last_instant = dev.instant
+        m.fail_times = 1
+        try:
+            await dev.poll(1100)
+        except modbus.ModbusError:
+            pass
+        check("B3a 第 1 拍失败仍在线且保留上一拍",
+              dev.online and dev.instant == last_instant,
+              "online=%r instant=%s" % (dev.online, dev.instant))
+        m.fail_times = 1
+        try:
+            await dev.poll(1200)
+        except modbus.ModbusError:
+            pass
+        check("B3b 第 2 拍失败仍在线", dev.online is True)
+        m.fail_times = 1
+        try:
+            await dev.poll(1300)
+        except modbus.ModbusError:
+            pass
+        check("B3c 第 3 拍失败判离线", dev.online is False)
+        health = dev.health(1300, 5000)
+        check("B3d 离线健康 = OFFLINE/从站失联",
+              health[0] == proto.HEALTH_OFFLINE and health[3] == "从站失联",
+              "%s" % (health,))
+        check("B3e 停用（enabled=False）健康 = OFFLINE/未配置",
+              (lambda h: h[0] == proto.HEALTH_OFFLINE and h[3] == "未配置")(
+                  (setattr(dev, "enabled", False) or dev.health(1300, 5000))),
+              "%s" % (dev.health(1300, 5000),))
+        dev.enabled = True
+        # [过期档要"在线但数据老"] B3c 已判离线 ⇒ health 走 OFFLINE；先复采
+        # 一拍回在线，再按"last_ok 距 now > stale"查 STALE 分支。
+        await dev.poll(2000)
+        check("B3f 过期健康 = STALE/无有效数据",
+              dev.health(2000 + 6000, 5000)[0] == proto.HEALTH_STALE
+              and dev.health(2000 + 6000, 5000)[3] == "无有效数据",
+              "%s" % (dev.health(2000 + 6000, 5000),))
+    _run(b3())
+
+    # ---- B4 比例调节阀：位置解析 + 控制写值 + 超时口径 ----
+    async def b4():
+        m = FakeDosingValveMaster(cur_raw=0x2328)     # 9000 → 90.00°/100%
+        dev = devices.DosingValve(lambda: m, 8, bus="b", name="加药调节阀")
+        await dev.poll(1000)
+        check("B4a 0x2328 → 90.00° / 100%",
+              abs(dev.pos_deg - 90.0) < 1e-9
+              and abs(dev.pos_pct - 100.0) < 1e-9,
+              "deg=%s pct=%s" % (dev.pos_deg, dev.pos_pct))
+        check("B4b 100% ⇒ state=Open", dev.state == proto.HsfValveState.Open,
+              "%s" % (dev.state,))
+        ok, err = await dev.set_position(50)
+        check("B4c set_position(50) → FC06 0x0001=4500",
+              ok and m.writes[-1] == (6, 1, 4500),
+              "%s %s" % (ok, m.writes))
+        check("B4d 目标记在途（target=50、状态 Moving）",
+              dev.target_pct == 50.0
+              and dev.state == proto.HsfValveState.Moving,
+              "target=%s state=%s" % (dev.target_pct, dev.state))
+        # 超时：位置一直不动（m.cur_raw 保持 9000），超时后把目标写回
+        # 当前位置 + 判故障。
+        dev.move_timeout_ms = 50
+        base_ms = dev._cmd_at
+        m.cur_raw = 4000                      # 44.4%（未到 50% 目标）
+        await dev.poll(base_ms + 2000)
+        check("B4e 超时 ⇒ 目标写回当前位置（FC06 0x0001=4000）",
+              m.writes[-1] == (6, 1, 4000),
+              "%s" % (m.writes[-1],))
+        check("B4f 超时 ⇒ state=Fault + 文案「动作超时（未到位）」",
+              dev.state == proto.HsfValveState.Fault
+              and dev.text == "动作超时（未到位）"
+              and dev.fault_text == "动作超时（未到位）",
+              "state=%s text=%r" % (dev.state, dev.text))
+        check("B4g 超时健康 = FAULT + 文案",
+              dev.health(base_ms + 2000, 5000)[0] == proto.HEALTH_FAULT,
+              "%s" % (dev.health(base_ms + 2000, 5000),))
+        ok, _ = await dev.set_position(30)
+        check("B4h 下一次 set_position 清超时（重新计时）",
+              ok and dev.fault_text == "" and dev._timed_out is False
+              and dev._cmd_target == 30.0,
+              "fault=%r target=%s" % (dev.fault_text, dev._cmd_target))
+        # 到位收口：位置追上目标后不再判超时
+        m.cur_raw = 2700                      # 30.0% = 30×90
+        await dev.poll(dev._cmd_at + 2000)
+        check("B4i 到位收口（不再判超时、状态回 Open 中间位）",
+              dev._cmd_active is False
+              and dev.state == proto.HsfValveState.Open
+              and "中间位" in dev.text,
+              "active=%s state=%s text=%r"
+              % (dev._cmd_active, dev.state, dev.text))
+    _run(b4())
+
+    # ---- B5 阀健康：未配置 / 离线 / 过期 ----
+    async def b5():
+        m = FakeDosingValveMaster(cur_raw=0)
+        dev = devices.DosingValve(lambda: m, 8, bus="b")
+        dev.enabled = False
+        check("B5a 未配置 ⇒ OFFLINE/未配置",
+              dev.health(0, 5000)[0] == proto.HEALTH_OFFLINE
+              and dev.health(0, 5000)[3] == "未配置",
+              "%s" % (dev.health(0, 5000),))
+        dev.enabled = True
+        check("B5b 从未上线 ⇒ OFFLINE/从站失联",
+              dev.health(0, 5000)[3] == "从站失联",
+              "%s" % (dev.health(0, 5000),))
+        await dev.poll(1000)
+        check("B5c 新鲜 ⇒ OK", dev.health(1100, 5000)[0] == proto.HEALTH_OK)
+        check("B5d 过期 ⇒ STALE/无有效数据",
+              dev.health(1000 + 6000, 5000)[0] == proto.HEALTH_STALE
+              and dev.health(1000 + 6000, 5000)[3] == "无有效数据",
+              "%s" % (dev.health(1000 + 6000, 5000),))
+    _run(b5())
+
+
+# ===========================================================================
+#               D 段：虚拟模型（打包/解码互逆 + 行程推进）
+# ===========================================================================
+
+def section_d_virtual():
+    print("D. 虚拟模型（K24 互逆 / 比例阀行程）")
+
+    class _ModelAsMaster(object):
+        """把寄存器模型包成 master 接口（read/write_single 带 unit 形参）。
+
+        [为什么不直接塞模型] 设备层按 master 协议调用（read(..., unit=)）；
+        内存模型是 master 之下的被调方（VirtualMaster 负责这层转接），
+        测试里用这层薄适配对齐真实调用形状。
+        """
+
+        def __init__(self, model, unit=None):
+            self.model = model
+            self.unit = unit
+
+        async def read(self, function, address, count, unit=None):
+            return self.model.read(function, address, count)
+
+        async def write_single(self, function, address, value, unit=None):
+            self.model.write_single(function, address, value)
+            return True
+
+    async def d1():
+        model = virtualdev.VirtualDosingFlowMeter(base_instant=2.27, unit=7)
+        dev = devices.DosingFlowMeter(lambda: None, 7)
+        dev._master = _ModelAsMaster(model, 7)  # type: ignore[assignment]
+        # 设备层要 master.read/write_single；适配层给同形状接口
+        await dev.poll(1000)
+        check("D1a 模型打包 → 设备层解出瞬时 2.27 / 平均 2.27",
+              abs(dev.instant - 2.27) < 0.02 and abs(dev.avg - 2.27) < 0.02,
+              "%s/%s" % (dev.instant, dev.avg))
+        check("D1b 产品信息 K24-0114-2C01（规格 §0 示例）",
+              dev.product == "K24-0114-2C01", "%r" % (dev.product,))
+        check("D1c 单价 5.00 / 单位 3 / 系数 1.000 / 脉冲 5000 / 时间单位 0",
+              abs(dev.price - 5.0) < 1e-9 and dev.unit_code == 3
+              and abs(dev.coefficient - 1.0) < 1e-9 and dev.pulse == 5000
+              and dev.time_unit == 0,
+              "%s/%s/%s/%s/%s" % (dev.price, dev.unit_code,
+                                  dev.coefficient, dev.pulse,
+                                  dev.time_unit))
+        # 累加：睡 120ms 再读，计量值应已增长（2.27 L/min × 0.12s ≈ 0.0045 L）
+        d0 = dev.dose
+        await asyncio.sleep(0.15)
+        await dev.poll(1200)
+        check("D1d 计量值/班累/总累随时间累加",
+              dev.dose > d0 and dev.shift_total > 0 and dev.grand_total > 0,
+              "dose %s→%s shift=%s total=%s"
+              % (d0, dev.dose, dev.shift_total, dev.grand_total))
+        check("D1e 时间戳随时间递增",
+              dev.timestamp >= 1700000000, "%s" % (dev.timestamp,))
+    _run(d1())
+
+    async def d2():
+        model = virtualdev.VirtualDosingValve(unit=8, travel_ms=1000)
+        model.write_single(6, 1, 4500)         # 目标 50% (4500 raw = 45°)
+        deadline = time.monotonic() + 4.0
+        while time.monotonic() < deadline and model.raw < 4495:
+            model.on_access()
+            await asyncio.sleep(0.01)
+        check("D2a 行程推进到位（travel 1s，目标 4500）",
+              abs(model.raw - 4500) <= 5, "raw=%s" % (model.raw,))
+        check("D2b FC03 0x0003 回读同值",
+              model.read(3, 3, 1)[0] == 4500,
+              "%s" % (model.read(3, 3, 1),))
+        check("D2c FC02 0x0002 地址位 = 1",
+              model.read(2, 2, 1) == [1], "%s" % (model.read(2, 2, 1),))
+        # 设备层互逆：模型 4500 → 50.0% / 45.00°
+        dev = devices.DosingValve(lambda: None, 8)
+        dev._master = _ModelAsMaster(model, 8)  # type: ignore[assignment]
+        await dev.poll(1000)
+        check("D2d 模型 4500 → 设备层 50.0% / 45.00°",
+              abs(dev.pos_pct - 50.0) <= 0.1
+              and abs(dev.pos_deg - 45.0) <= 0.1,
+              "%s/%s" % (dev.pos_pct, dev.pos_deg))
+        # 缺省行程 10s（规格 §3.3）：0→9000 全程 10s
+        model2 = virtualdev.VirtualDosingValve(unit=8)
+        check("D2e 缺省满行程 10s", model2.travel_ms == 10000,
+              "%s" % (model2.travel_ms,))
+    _run(d2())
+
+
+# ===========================================================================
+#   E 段：按配置停用启动 → 远端 collect SET 开回（2026-12-03 复核实锅）
+# ===========================================================================
+#
+# [实锅] dev.enabled 只在 build_devices 写一次：若服务端按配置文件以
+# dosingFlowEnabled/dosingValveEnabled=false 启动、之后经远端 collect SET
+# 打开，则 cfg 变 true、轮询按 cfg 起来（online=True、快照 ready/在线），
+# 但设备对象 dev.enabled 仍是 False ⇒ 健康表「未配置」、控制闸「已停用」、
+# 快照「就绪/在线」三处口径互相矛盾。修法：SET 当场同步 + start_polling
+# 每次按 cfg 兜底重同步；本段把两条路径都钉住。
+
+class _Sess(object):
+    """_h_dosing_valve_control 用的最小会话桩（权限被 patch 放行）。"""
+
+
+async def _e_disabled_start_remote_enable(base):
+    cfg = _new_cfg(base, "dosing_off_start.json")
+    cfg.port = 0
+    cfg.enable_serial = True
+    cfg.sim_enabled = False          # 不建虚拟从站（停用台本来也不建模）
+    cfg.storage.enabled = False
+    cfg.dosing["flow"]["enabled"] = False
+    cfg.dosing["valve"]["enabled"] = False
+    business = app_mod.App(cfg, log=lambda m: None)
+    business.build_devices()
+    df = business.dosing_flow
+    dv = business.dosing_valve
+    check("E1 按配置停用启动：对象恒建但 enabled=false",
+          df is not None and dv is not None
+          and df.enabled is False and dv.enabled is False,
+          "flow=%r valve=%r" % (df.enabled if df else None,
+                                dv.enabled if dv else None))
+    # 注入假 master 让轮询"真成功"（模拟真机；sim 下停用台不建模）
+    fm = FakeK24Master()
+    fm.regs.update(_k24_regs())
+    df._master = fm
+    vm = FakeDosingValveMaster(cur_raw=0)
+    dv._master = vm
+    check("E2 停用态健康 = OFFLINE/未配置（与 cfg 停用一致）",
+          (lambda h: h[0] == proto.HEALTH_OFFLINE and h[3] == "未配置")(
+              df.health(1000, 5000))
+          and (lambda h: h[0] == proto.HEALTH_OFFLINE and h[3] == "未配置")(
+              dv.health(1000, 5000)),
+          "%s / %s" % (df.health(1000, 5000), dv.health(1000, 5000)))
+
+    # 远端 collect SET 开回（与 0x0117 同一入口）
+    c1 = business._cfg_set_collect_key(proto.CFGK_DOSING_FLOW_ENABLED, True)
+    c2 = business._cfg_set_collect_key(proto.CFGK_DOSING_VALVE_ENABLED, True)
+    check("E3 SET 开回：cfg 与设备对象 enabled 同步为 true（不等重启轮询）",
+          c1 == (True, True) and c2 == (True, True)
+          and business.cfg.enable_dosing_flow is True
+          and business.cfg.enable_dosing_valve is True
+          and df.enabled is True and dv.enabled is True,
+          "flow=%r valve=%r" % (df.enabled, dv.enabled))
+
+    # 轮询成功（真机口径）
+    await df.poll(1000)
+    await dv.poll(1000)
+    check("E4 开回后轮询成功：online=true 且健康转正常（不再是「未配置」）",
+          df.online is True and dv.online is True
+          and df.health(1000, 5000)[0] == proto.HEALTH_OK
+          and dv.health(1000, 5000)[0] == proto.HEALTH_OK,
+          "%s / %s" % (df.health(1000, 5000), dv.health(1000, 5000)))
+
+    entries = business.collect_health(1000)
+    by_kind = {e.kind: e for e in entries
+               if e.kind in (proto.KIND_DOSING_FLOW,
+                             proto.KIND_DOSING_VALVE)}
+    check("E5 健康条目与快照同口径：OK/online/disabled=false"
+          "（不是「未配置」/「已停用」）",
+          proto.KIND_DOSING_FLOW in by_kind
+          and proto.KIND_DOSING_VALVE in by_kind
+          and by_kind[proto.KIND_DOSING_FLOW].health == proto.HEALTH_OK
+          and by_kind[proto.KIND_DOSING_VALVE].health == proto.HEALTH_OK
+          and by_kind[proto.KIND_DOSING_FLOW].disabled is False
+          and by_kind[proto.KIND_DOSING_VALVE].disabled is False,
+          "%s" % ({k: (e.health, e.disabled, e.text)
+                   for k, e in by_kind.items()},))
+    fdoc = business._dosing_flow_doc()
+    vdoc = business._dosing_valve_doc()
+    check("E6 快照三口径一致：ready/online 且 disabled=false",
+          fdoc.get(proto.DF_KEY_READY) is True
+          and fdoc.get(proto.DF_KEY_ONLINE) is True
+          and fdoc.get(proto.DF_KEY_DISABLED) is False
+          and vdoc.get(proto.DV_KEY_READY) is True
+          and vdoc.get(proto.DV_KEY_ONLINE) is True
+          and vdoc.get(proto.DV_KEY_DISABLED) is False,
+          "%s / %s" % (fdoc.get(proto.DF_KEY_DISABLED),
+                       vdoc.get(proto.DV_KEY_DISABLED)))
+
+    # 控制闸：不得再回「已停用」（修复前 dev.enabled=False 会误拒）
+    replies = []
+
+    async def _reply(session, rid, code, ok, err=None, extra=None):
+        replies.append((ok, err))
+
+    business._reply = _reply
+    import hsfsrv.permissions as _perm
+    _orig_can = _perm.can
+    _perm.can = lambda session, perm: True
+    try:
+        await business._h_dosing_valve_control(
+            _Sess(), 1, proto.CMD_DOSING_VALVE_CONTROL,
+            bson.encode({proto.DV_KEY_POS_REQ: 10}))
+    finally:
+        _perm.can = _orig_can
+    check("E7 开回后控制放行（不再误回「已停用」）",
+          bool(replies) and replies[0][0] is True,
+          "%r" % (replies,))
+
+    # ---- start_polling 兜底同步（直接改 cfg 绕过 SET 也必须一致）----
+    async def _restart_and_cancel():
+        await business.start_polling()
+        tasks = list(business._poll_tasks)
+        business._poll_tasks = []
+        for t in tasks:
+            t.cancel()
+        for t in tasks:
+            try:
+                await t
+            except (asyncio.CancelledError, Exception):  # noqa: BLE001
+                pass
+
+    cfg.dosing["flow"]["enabled"] = False
+    cfg.dosing["valve"]["enabled"] = False
+    await _restart_and_cancel()
+    check("E8 start_polling 按 cfg 兜底重同步 enabled=false",
+          df.enabled is False and dv.enabled is False,
+          "flow=%r valve=%r" % (df.enabled, dv.enabled))
+    cfg.dosing["flow"]["enabled"] = True
+    cfg.dosing["valve"]["enabled"] = True
+    await _restart_and_cancel()
+    check("E9 start_polling 兜底重同步 enabled=true",
+          df.enabled is True and dv.enabled is True,
+          "flow=%r valve=%r" % (df.enabled, dv.enabled))
+
+
+def section_e_disabled_start_remote_enable():
+    print("E. 按配置停用启动 → 远端 collect SET 开回（三口径一致）")
+    base = tempfile.mkdtemp(prefix="hsf_dose_off_")
+    try:
+        _run(_e_disabled_start_remote_enable(base))
+    finally:
+        shutil.rmtree(base, ignore_errors=True)
+
+
+# ===========================================================================
+#          C 段：真实 App + --sim 端到端（自有端口 6311）
+# ===========================================================================
+
+SIM_PORT = 6311
+
+
+def _port_open(port):
+    import socket
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.settimeout(0.2)
+        try:
+            sock.connect(("127.0.0.1", port))
+            return True
+        except OSError:
+            return False
+
+
+async def _spin(base, log, port=SIM_PORT):
+    """起一份**真实装配**的 sim 服务端（虚拟加药两台走缺省 10s 行程）。
+
+    [端口] 规格 §7 指定 6311；但该端口与本仓 test_smart_valve 的 SIM_PORT
+    相同，并发跑（或别的回归实例残留）时 bind 会 EADDRINUSE ⇒ 退回系统
+    分配的空闲端口（port=0，xlink.Server.start 会把实际端口回填到
+    server.port）——端到端链路与断言完全不变，只是不抢固定端口。
+    """
+    cfg = _new_cfg(base, "dosing_e2e.json")
+    cfg.port = port
+    cfg.sim_enabled = True
+    cfg.storage.enabled = False            # e2e 不落盘
+    users = auth_mod.UserStore(cfg.users_path)
+    users.create_defaults()
+    business = app_mod.App(cfg, log=log)
+    business.build_devices()               # Virtual* 全真装配（同 __main__）
+    server = xlink.Server(cfg.port, users, log=log, require_auth=True)
+    business.attach(server)
+    try:
+        await server.start()
+    except OSError:
+        # 6311 被占（并发实例）：换系统分配的空闲端口重起（同一份业务
+        # 装配，只重挂链路层；断言不放宽）。
+        cfg.port = 0
+        server = xlink.Server(0, users, log=log, require_auth=True)
+        business.attach(server)
+        await server.start()
+    await business.start_polling()
+    return cfg, business, server
+
+
+def section_c_e2e():
+    print("C. 真实 App + --sim 端到端（端口 %d）" % SIM_PORT)
+    base = tempfile.mkdtemp(prefix="hsf_dose_e2e_")
+    log = []
+
+    def scenario(errors, port_holder, hooks):
+        try:
+            port = port_holder[0]
+            # [启动等待 20s] 只放宽**等待窗口**（并发跑回归/CPU 满载时服务端
+            # 起来变慢），断言与 §7 的 15s 行程判据不变。
+            deadline = time.time() + 20
+            while time.time() < deadline and not _port_open(port):
+                time.sleep(0.1)
+            c = Client("127.0.0.1", port)
+            c.hello()
+            ok, info = c.login("root", "root")
+            if not ok:
+                raise RuntimeError("root 登录失败：%s" % (info,))
+
+            # ---- C1 流量计快照：等在线（总线队列首拍约 3~5s；负载下放宽
+            #      到 30s——只是等待预算，在线本身仍是断言）----
+            flow_doc = {}
+            deadline = time.time() + 30.0
+            while time.time() < deadline:
+                r = c.request(proto.CMD_DOSING_FLOW_SNAPSHOT, b"", wait=6.0)
+                if r and isinstance(r[1], dict):
+                    flow_doc = r[1]
+                    if flow_doc.get(proto.DF_KEY_ONLINE) is True:
+                        break
+                time.sleep(0.2)
+            check("C1 0x011F 快照在线（加药流量计）",
+                  flow_doc.get(proto.DF_KEY_ONLINE) is True,
+                  "%s" % (flow_doc.get(proto.DF_KEY_ONLINE),))
+            keys = [proto.DF_KEY_INSTANT, proto.DF_KEY_AVG,
+                    proto.DF_KEY_DOSE, proto.DF_KEY_SHIFT, proto.DF_KEY_TOTAL,
+                    proto.DF_KEY_UNIT, proto.DF_KEY_UNIT_TEXT,
+                    proto.DF_KEY_TIME_UNIT, proto.DF_KEY_PRICE,
+                    proto.DF_KEY_COEFFICIENT, proto.DF_KEY_PULSE,
+                    proto.DF_KEY_TIMESTAMP, proto.DF_KEY_PRODUCT,
+                    proto.DF_KEY_HARDWARE, proto.DF_KEY_SOFTWARE,
+                    proto.DF_KEY_BUS, proto.DF_KEY_UNIT_ID,
+                    proto.DF_KEY_READY]
+            missing = [k for k in keys if k not in flow_doc]
+            check("C2 快照含全部参数键（规格 §4 键面）",
+                  not missing and flow_doc.get(proto.DF_KEY_READY) is True,
+                  "missing=%r" % (missing,))
+            check("C3 参数值合理（瞬时 2.27 / 单位 3=L / 单价 5.00 / "
+                  "产品 K24-0114-2C01 / 站7·路b）",
+                  abs(float(flow_doc.get(proto.DF_KEY_INSTANT, 0)) - 2.27) < 0.2
+                  and flow_doc.get(proto.DF_KEY_UNIT) == 3
+                  and flow_doc.get(proto.DF_KEY_UNIT_TEXT) == "L"
+                  and abs(float(flow_doc.get(proto.DF_KEY_PRICE, 0)) - 5.0)
+                  < 1e-6
+                  and flow_doc.get(proto.DF_KEY_PRODUCT) == "K24-0114-2C01"
+                  and flow_doc.get(proto.DF_KEY_UNIT_ID) == 7
+                  and flow_doc.get(proto.DF_KEY_BUS) == "b",
+                  "%s" % ({k: flow_doc.get(k) for k in keys[:6]},))
+
+            # ---- C4 阀快照：等在线 + pos 0（等待预算 20s，判据不变）----
+            valve_doc = {}
+            deadline = time.time() + 20.0
+            while time.time() < deadline:
+                r = c.request(proto.CMD_DOSING_VALVE_SNAPSHOT, b"", wait=6.0)
+                if r and isinstance(r[1], dict):
+                    valve_doc = r[1]
+                    if valve_doc.get(proto.DV_KEY_ONLINE) is True:
+                        break
+                time.sleep(0.2)
+            check("C4 0x0120 快照在线且 pos=0（初始关位）",
+                  valve_doc.get(proto.DV_KEY_ONLINE) is True
+                  and abs(float(valve_doc.get(proto.DV_KEY_POS, -1))) < 0.5
+                  and valve_doc.get(proto.DV_KEY_UNIT_ID) == 8,
+                  "%s" % ({k: valve_doc.get(k) for k in
+                           (proto.DV_KEY_ONLINE, proto.DV_KEY_POS,
+                            proto.DV_KEY_UNIT_ID)},))
+
+            # ---- C5 主题推送：订阅后等一帧 ----
+            c._send(proto.MSGCLASS_SUBSCRIBE,
+                    proto.TOPIC_DOSING_VALVE_STATUS & 0xFFFF,
+                    proto.DATATYPE_RAW,
+                    proto.pack_topic(proto.TOPIC_DOSING_VALVE_STATUS))
+            push_seen = False
+            deadline = time.time() + 3.0
+            while time.time() < deadline and not push_seen:
+                c.pump(0.1)
+                for (topic, pdoc, _ts) in c.publishes:
+                    if topic == proto.TOPIC_DOSING_VALVE_STATUS \
+                            and proto.DV_KEY_ONLINE in pdoc:
+                        push_seen = True
+            check("C5 主题推送一帧（TOPIC_DOSING_VALVE_STATUS）", push_seen)
+
+            # ---- C6 控制 pos=60 ----
+            r = c.request(proto.CMD_DOSING_VALVE_CONTROL,
+                          bson.encode({proto.DV_KEY_POS_REQ: 60}), wait=6.0)
+            if not r:
+                raise RuntimeError("0x0121 控制无应答")
+            rdoc = r[1]
+            check("C6 控制应答 ok + 全量快照 + 目标 60",
+                  rdoc.get(proto.KEY_OK) is True
+                  and abs(float(rdoc.get(proto.DV_KEY_TARGET, -9)) - 60.0)
+                  < 0.05
+                  and proto.DV_KEY_RAW in rdoc,
+                  "ok=%r target=%s err=%r"
+                  % (rdoc.get(proto.KEY_OK), rdoc.get(proto.DV_KEY_TARGET),
+                     rdoc.get(proto.KEY_ERR)))
+            # ---- C7 轮询直到 pos ≈ 60（10s 行程给 15s）----
+            pos = None
+            deadline = time.time() + 15.0
+            while time.time() < deadline:
+                rr = c.request(proto.CMD_DOSING_VALVE_SNAPSHOT, b"", wait=3.0)
+                if rr and isinstance(rr[1], dict):
+                    pos = rr[1].get(proto.DV_KEY_POS)
+                    if pos is not None and abs(float(pos) - 60.0) <= 0.5:
+                        break
+                time.sleep(0.2)
+            check("C7 行程到位（pos 接近 60，10s 行程 15s 内）",
+                  pos is not None and abs(float(pos) - 60.0) <= 0.5,
+                  "pos=%s" % (pos,))
+            rr = c.request(proto.CMD_DOSING_VALVE_SNAPSHOT, b"", wait=6.0)
+            vdoc = rr[1] if rr else {}
+            check("C8 到位后 pos/deg/target/targetDeg/state 齐全",
+                  vdoc.get(proto.DV_KEY_ONLINE) is True
+                  and abs(float(vdoc.get(proto.DV_KEY_POS) or -1) - 60.0) <= 0.5
+                  and abs(float(vdoc.get(proto.DV_KEY_DEG) or -1) - 54.0) <= 0.5
+                  and abs(float(vdoc.get(proto.DV_KEY_TARGET) or -1) - 60.0)
+                  <= 0.5
+                  and abs(float(vdoc.get(proto.DV_KEY_TARGET_DEG) or -1) - 54.0)
+                  <= 0.5
+                  and vdoc.get(proto.DV_KEY_STATE) in
+                  (int(proto.HsfValveState.Open),
+                   int(proto.HsfValveState.Moving)),
+                  "%s" % ({k: vdoc.get(k) for k in
+                           (proto.DV_KEY_POS, proto.DV_KEY_DEG,
+                            proto.DV_KEY_TARGET, proto.DV_KEY_TARGET_DEG,
+                            proto.DV_KEY_STATE)},))
+
+            # ---- C9 健康表：两条 kind=10/11 在线 ----
+            rr = c.request(proto.CMD_DEVICE_HEALTH, b"", wait=6.0)
+            hdoc = rr[1] if rr else {}
+            found = {}
+            for i in range(int(hdoc.get("devCount", 0) or 0)):
+                kind = hdoc.get("d%d_kind" % i)
+                if kind in (proto.KIND_DOSING_FLOW, proto.KIND_DOSING_VALVE):
+                    found[kind] = {
+                        "name": hdoc.get("d%d_name" % i),
+                        "health": hdoc.get("d%d_health" % i),
+                        "online": hdoc.get("d%d_online" % i),
+                        "addr": hdoc.get("d%d_addr" % i),
+                        "disabled": hdoc.get("d%d_disabled" % i),
+                    }
+            check("C9 健康表两条 kind=10/11 且在线正常",
+                  proto.KIND_DOSING_FLOW in found
+                  and proto.KIND_DOSING_VALVE in found
+                  and found[proto.KIND_DOSING_FLOW]["name"] == "加药流量计"
+                  and found[proto.KIND_DOSING_VALVE]["name"] == "加药调节阀"
+                  and found[proto.KIND_DOSING_FLOW]["health"] == proto.HEALTH_OK
+                  and found[proto.KIND_DOSING_VALVE]["health"]
+                  == proto.HEALTH_OK,
+                  "%s" % (found,))
+            check("C10 健康地址含站号（7/8）",
+                  "站 7" in str(found.get(proto.KIND_DOSING_FLOW, {})
+                                .get("addr") or "")
+                  and "站 8" in str(found.get(proto.KIND_DOSING_VALVE, {})
+                                    .get("addr") or ""),
+                  "%s" % ({k: v.get("addr") for k, v in found.items()},))
+
+            # ---- C11 collect GET 四键 ----
+            r = c.request(proto.CMD_CONFIG_GET, b"", wait=6.0)
+            col = (r[1] or {}).get("collect") if r else None
+            keys4 = (proto.CFGK_DOSING_FLOW_ENABLED,
+                     proto.CFGK_DOSING_FLOW_POLL_MS,
+                     proto.CFGK_DOSING_VALVE_ENABLED,
+                     proto.CFGK_DOSING_VALVE_POLL_MS)
+            check("C11 collect GET 四键存在且缺省 1000/true",
+                  isinstance(col, dict)
+                  and all(k in col for k in keys4)
+                  and col.get(proto.CFGK_DOSING_FLOW_POLL_MS) == 1000
+                  and col.get(proto.CFGK_DOSING_VALVE_POLL_MS) == 1000
+                  and col.get(proto.CFGK_DOSING_FLOW_ENABLED) is True
+                  and col.get(proto.CFGK_DOSING_VALVE_ENABLED) is True,
+                  "%s" % ({k: (col or {}).get(k) for k in keys4},))
+
+            # ---- C12 SET 四键（周期 + 停用）----
+            r = c.request(proto.CMD_CONFIG_SET, bson.encode({
+                "section": "collect",
+                proto.CFGK_DOSING_FLOW_POLL_MS: 3000,
+                proto.CFGK_DOSING_VALVE_POLL_MS: 2000,
+            }), wait=6.0)
+            check("C12 SET 两台周期 ok + 应答回显",
+                  r is not None and r[1].get(proto.KEY_OK) is True
+                  and (r[1].get("collect") or {}).get(
+                      proto.CFGK_DOSING_FLOW_POLL_MS) == 3000
+                  and (r[1].get("collect") or {}).get(
+                      proto.CFGK_DOSING_VALVE_POLL_MS) == 2000,
+                  "%s" % (r[1] if r else None,))
+            r = c.request(proto.CMD_CONFIG_GET, b"", wait=6.0)
+            col = (r[1] or {}).get("collect") or {}
+            check("C13 SET 后 GET 回 3000/2000（运行期生效）",
+                  col.get(proto.CFGK_DOSING_FLOW_POLL_MS) == 3000
+                  and col.get(proto.CFGK_DOSING_VALVE_POLL_MS) == 2000,
+                  "%s/%s" % (col.get(proto.CFGK_DOSING_FLOW_POLL_MS),
+                             col.get(proto.CFGK_DOSING_VALVE_POLL_MS)))
+            # ---- C14 停用流量计：GET 回 false、健康条目 disabled ----
+            r = c.request(proto.CMD_CONFIG_SET, bson.encode({
+                "section": "collect",
+                proto.CFGK_DOSING_FLOW_ENABLED: False,
+            }), wait=6.0)
+            check("C14 SET dosingFlowEnabled=false ok",
+                  r is not None and r[1].get(proto.KEY_OK) is True
+                  and (r[1].get("collect") or {}).get(
+                      proto.CFGK_DOSING_FLOW_ENABLED) is False,
+                  "%s" % (r[1] if r else None,))
+            r = c.request(proto.CMD_DOSING_FLOW_SNAPSHOT, b"", wait=6.0)
+            fdoc = r[1] if r else {}
+            check("C15 停用后流量计快照 ready=false + disabled=true + "
+                  "text=已停用",
+                  fdoc.get(proto.DF_KEY_READY) is False
+                  and fdoc.get(proto.DF_KEY_DISABLED) is True
+                  and fdoc.get(proto.DF_KEY_TEXT) == "已停用"
+                  and fdoc.get(proto.DF_KEY_ONLINE) is False,
+                  "%s" % ({k: fdoc.get(k) for k in
+                           (proto.DF_KEY_READY, proto.DF_KEY_DISABLED,
+                            proto.DF_KEY_TEXT, proto.DF_KEY_ONLINE)},))
+            hooks["disable"].set()
+            if not hooks["disabled_ready"].wait(20.0):
+                raise RuntimeError("停用健康检查超时（async 侧未就绪）")
+            check("C16 停用条目 disabled=True（健康表）",
+                  hooks["result"]["disabled"] is True
+                  and hooks["result"]["no_offline_alarm"] is True,
+                  "%r" % (hooks["result"],))
+            # 恢复启用（收尾不留停用态）
+            c.request(proto.CMD_CONFIG_SET, bson.encode({
+                "section": "collect",
+                proto.CFGK_DOSING_FLOW_ENABLED: True,
+            }), wait=6.0)
+            # [停用→启用后 disabled 必须回落 false 2026-12-03 复核] 网页/
+            # 桌面按 disabled 区分「已停用」，卡在 true 会让恢复后仍显示停用。
+            r = c.request(proto.CMD_DOSING_FLOW_SNAPSHOT, b"", wait=6.0)
+            fdoc = r[1] if r else {}
+            check("C15b 恢复启用后快照 disabled=false + ready=true",
+                  fdoc.get(proto.DF_KEY_DISABLED) is False
+                  and fdoc.get(proto.DF_KEY_READY) is True
+                  and proto.DF_KEY_TEXT not in fdoc,
+                  "%s" % ({k: fdoc.get(k) for k in
+                           (proto.DF_KEY_DISABLED, proto.DF_KEY_READY,
+                            proto.DF_KEY_TEXT)},))
+
+            # ---- C17 闸门：自动模式拒绝 / 只读账户拒绝 ----
+            r = c.request(proto.CMD_RUN_MODE, bson.encode({"mode": 1}),
+                          wait=6.0)
+            check("C17a 切自动成功",
+                  r is not None and r[1].get(proto.KEY_OK) is True,
+                  "%s" % (r[1] if r else None,))
+            r = c.request(proto.CMD_DOSING_VALVE_CONTROL,
+                          bson.encode({proto.DV_KEY_POS_REQ: 10}), wait=6.0)
+            check("C17b 自动模式下控制被拒（同口径文案）",
+                  r is not None and r[1].get(proto.KEY_OK) is not True
+                  and "远程控制已被禁用" in str(r[1].get(proto.KEY_ERR) or ""),
+                  "%s" % (r[1] if r else None,))
+            c.request(proto.CMD_RUN_MODE, bson.encode({"mode": 0}), wait=6.0)
+            c.close()
+
+            time.sleep(0.3)
+            c2 = Client("127.0.0.1", port)
+            c2.hello()
+            ok2, info2 = c2.login("admin", "admin")
+            if not ok2:
+                raise RuntimeError("admin 登录失败：%s" % (info2,))
+            r = c2.request(proto.CMD_DOSING_VALVE_CONTROL,
+                           bson.encode({proto.DV_KEY_POS_REQ: 10}), wait=6.0)
+            check("C18 只读账户控制被拒（需操作者/管理员）",
+                  r is not None and r[1].get(proto.KEY_OK) is not True,
+                  "%s" % (r[1] if r else None,))
+            r = c2.request(proto.CMD_DOSING_FLOW_SNAPSHOT, b"", wait=6.0)
+            check("C18b 只读账户快照可用",
+                  r is not None and isinstance(r[1], dict)
+                  and proto.DF_KEY_READY in r[1],
+                  "%s" % (r[1] if r else None,))
+            c2.close()
+            # ---- C19 参数闸：缺 pos / 越界明确拒 ----
+            c3, _ = login_as("127.0.0.1", port, "root", "root")
+            r = c3.request(proto.CMD_DOSING_VALVE_CONTROL,
+                           bson.encode({"x": 1}), wait=6.0)
+            check("C19 缺 pos 明确拒",
+                  r is not None and r[1].get(proto.KEY_OK) is not True,
+                  "%s" % (r[1] if r else None,))
+            r = c3.request(proto.CMD_DOSING_VALVE_CONTROL,
+                           bson.encode({proto.DV_KEY_POS_REQ: 150}), wait=6.0)
+            check("C19b pos 越界（150）明确拒",
+                  r is not None and r[1].get(proto.KEY_OK) is not True,
+                  "%s" % (r[1] if r else None,))
+            c3.close()
+        except Exception as exc:                    # noqa: BLE001
+            errors.append("%s\n%s" % (exc, traceback.format_exc()))
+
+    async def main():
+        cfg, business, server = await _spin(base, log.append)
+        errors = []
+        port_holder = [server.port]
+        hooks = {
+            "disable": threading.Event(),
+            "disabled_ready": threading.Event(),
+            "result": {},
+        }
+        thread = threading.Thread(
+            target=scenario, args=(errors, port_holder, hooks),
+            name="dosing-e2e")
+        thread.start()
+        done_disable = False
+        try:
+            while thread.is_alive():
+                if hooks["disable"].is_set() and not done_disable:
+                    done_disable = True
+                    await asyncio.sleep(0.1)   # 让 collect SET 落地
+                    entries = business.collect_health(business._now_ms())
+                    df = [e for e in entries
+                          if e.kind == proto.KIND_DOSING_FLOW]
+                    # [停用不写离线告警] 与 test_device_guard K 段同款：
+                    # _record_health_edges 对 disabled 条目整条跳过。
+                    rows = []
+                    business.store.insert_alarm = (
+                        lambda kind, source, text, now_ms=None, dev=None:
+                        rows.append((str(kind), str(source), str(text)))
+                        or True)
+                    business._health_prev = {
+                        "加药流量计": proto.HEALTH_OK}
+                    business._record_health_edges(entries,
+                                                  business._now_ms())
+                    business.store.insert_alarm = (
+                        lambda *a, **k: True)
+                    hooks["result"]["disabled"] = bool(
+                        df and df[0].disabled)
+                    hooks["result"]["no_offline_alarm"] = not rows
+                    hooks["disabled_ready"].set()
+                await asyncio.sleep(0.02)
+        finally:
+            thread.join()
+            # ---- 装配自检 ----
+            df_dev = business.dosing_flow
+            dv_dev = business.dosing_valve
+            check("C0 装配：两台设备对象与 cfg 对位（路B 站7/8）",
+                  df_dev is not None and dv_dev is not None
+                  and df_dev.unit_id == 7 and dv_dev.unit_id == 8
+                  and df_dev.bus == "b" and dv_dev.bus == "b")
+            fmaster = getattr(df_dev, "_master", None)
+            vmaster = getattr(dv_dev, "_master", None)
+            fmodel = (fmaster.models.get(7) if fmaster else None)
+            vmodel = (vmaster.models.get(8) if vmaster else None)
+            check("C0b sim：K24 模型挂 路B 站7、比例阀模型挂 路B 站8",
+                  isinstance(fmodel, virtualdev.VirtualDosingFlowMeter)
+                  and isinstance(vmodel, virtualdev.VirtualDosingValve),
+                  "flow=%s valve=%s"
+                  % (type(fmodel).__name__, type(vmodel).__name__))
+            # [只挂配置的那条 bus 2026-12-03 复核实锅] mount_dosing 曾不判
+            # cfg 的 bus ⇒ 两台模型同时挂到路 A 与路 B（另一条总线上有同
+            # 站号时还会误报"站号冲突"）。两台都配在路 B ⇒ 路 A 的从站表
+            # 里不得出现 7/8（路 A master 由变频器轮询懒建，已在线）。
+            amaster = getattr(business.vfd, "_master", None)
+            check("C0d sim：路A 从站表不含加药站号（只挂配置 bus）",
+                  amaster is not None
+                  and 7 not in amaster.models and 8 not in amaster.models,
+                  "路A=%s" % (sorted(getattr(amaster, "models", {}) or {}),))
+            # ---- 阀设备对象 poll_ms 与 SET 同步（C12 的 2000）----
+            check("C0c SET dosingValvePollMs ⇒ 设备对象 poll_ms 同步",
+                  dv_dev.poll_ms == 2000, "%s" % (dv_dev.poll_ms,))
+            await business.stop_polling()
+            await server.stop()
+        if errors:
+            raise RuntimeError(errors[0])
+
+    try:
+        asyncio.run(main())
+    finally:
+        shutil.rmtree(base, ignore_errors=True)
+
+
+# ---------------------------------------------------------------------------
+
+# ===========================================================================
+#          F 段：加药调节阀故障边沿 → 报警 + 锁存（2026-12-05）
+# ===========================================================================
+
+class _FakeFaultCtl(object):
+    def __init__(self):
+        self.calls = []
+
+    def raise_fault(self, kind, text, now_ms, stop_devices=True,
+                    enqueue_alarm=True):
+        self.calls.append((kind, text, bool(stop_devices),
+                           bool(enqueue_alarm)))
+
+
+class _FakeDosingValveState(object):
+    def __init__(self):
+        self.enabled = True
+        self.state = proto.HsfValveState.Closed
+        self.fault_text = ""
+
+
+async def _f_valve_fault(base):
+    business = object.__new__(app_mod.App)
+    business.cfg = cfgmod.Config()           # smart_valves.fault_stop 缺省
+    dev = _FakeDosingValveState()
+    business.dosing_valve = dev
+    business._dv_faulted = None
+    frames = []
+    logs = []
+
+    async def _publish(kind, text, dev_kind, now_ms):
+        frames.append((kind, str(text), int(dev_kind)))
+
+    business._publish_alarm_event = _publish
+    business._log_with_store = lambda text, cat: logs.append(str(text))
+    business._log_auto_error = lambda exc: logs.append("ERR:%s" % exc)
+    ctl = _FakeFaultCtl()
+    business.auto_controller = ctl
+
+    dev.state = proto.HsfValveState.Fault
+    dev.fault_text = "动作超时（未到位）"
+    await business._watch_dosing_valve_fault(1000)
+    check("F1 加药调节阀故障首拍即报（kind=7 + dev=KIND_DOSING_VALVE）",
+          len(frames) == 1
+          and frames[0][0] == proto.AUTO_ALARM_DEVICE_FAULT
+          and frames[0][2] == proto.KIND_DOSING_VALVE
+          and "加药调节阀故障" in frames[0][1]
+          and "动作超时（未到位）" in frames[0][1],
+          "%r" % (frames,))
+    check("F2 faultStop 缺省 true ⇒ 锁存 + 停设备（文案「已停止设备」）",
+          len(ctl.calls) == 1 and ctl.calls[0][2] is True
+          and "已停止设备，需复位" in frames[0][1],
+          "%r" % (ctl.calls,))
+
+    # 同一故障不重复报（边沿）
+    await business._watch_dosing_valve_fault(1100)
+    check("F3 故障持续不重复报警（只认边沿）", len(frames) == 1,
+          "frames=%d" % len(frames))
+
+    # 故障消失不解锁：只留日志，不再 raise
+    dev.state = proto.HsfValveState.Closed
+    dev.fault_text = ""
+    await business._watch_dosing_valve_fault(1200)
+    check("F4 故障消失只留日志、不再 raise（报警仍锁存）",
+          len(frames) == 1 and len(ctl.calls) == 1
+          and any("加药调节阀故障已消失" in t for t in logs),
+          "logs=%r" % (logs,))
+
+    # 再次故障 + faultStop=false ⇒ 只报警锁存、不停设备
+    business.cfg.smart_valves["fault_stop"] = False
+    dev.state = proto.HsfValveState.Fault
+    dev.fault_text = "动作超时（未到位）"
+    await business._watch_dosing_valve_fault(1300)
+    check("F5 faultStop=false ⇒ 再次故障仍报，但 stop_devices=False",
+          len(frames) == 2 and len(ctl.calls) == 2
+          and ctl.calls[-1][2] is False
+          and "仅报警锁存" in frames[-1][1],
+          "frames=%d calls=%r" % (len(frames), ctl.calls))
+
+
+def section_f_valve_fault():
+    print("F. 加药调节阀故障边沿（报警 + 锁存 + 停止设备）")
+    base = tempfile.mkdtemp(prefix="hsf_dose_fault_")
+    try:
+        _run(_f_valve_fault(base))
+    finally:
+        shutil.rmtree(base, ignore_errors=True)
+
+
+def main():
+    print("=" * 70)
+    print("  加药系统（K24 流量计 + RS485 比例调节阀）回归")
+    print("=" * 70)
+    section_a_config()
+    section_b_devices()
+    section_d_virtual()
+    section_e_disabled_start_remote_enable()
+    section_c_e2e()
+    section_f_valve_fault()
+    print("\n汇总：PASS %d / FAIL %d" % (PASS, FAIL))
+    return 0 if FAIL == 0 else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

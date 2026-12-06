@@ -9,6 +9,11 @@
  * 二级 hidden），展开态存内存 Set（不入偏好——目录展开是页内临时态，
  * 不该跨会话记）。
  *
+ * [一级直达 2026-12-03] 组**恰好一个卡**且组名==该卡去括号短名 ⇒ 该组
+ * 渲染成一级直达按钮（文本=组名，无 ▸/▾、无折叠、点击直接跳卡）；直达
+ * 按钮记进 childButtons[卡号] ⇒ scrollspy 照常点亮（它永远可见）。其它
+ * 单卡组（组名≠卡名）与全部多卡组保持折叠原样——两页既有组一个不变。
+ *
  * [三级小节 2026-12-01] 卡内小节标题元素（.sec-title = 自动模式配置卡的
  * 模式块（动态 modeName）/按钮灯闪烁/自动循环；.press-cfg-dev-title =
  * 采集配置卡的四传感器块）自动收**第三级**进目录：有小节的卡，二级
@@ -163,6 +168,38 @@
     }
 
     plan.forEach(function (g) {
+      /* [一级直达 2026-12-03] 恰好一个卡且组名==该卡短名 ⇒ 该组渲染成
+       * **直达按钮**：文本 = 组名（无 ▸/▾ 前缀）、无折叠容器、无隐藏二级
+       * 条目，点击直接走 onJump 跳卡；样式仍用 .settings-toc-group（与
+       * 折叠一级一致）。直达按钮仍记进 childButtons[卡号] ⇒ applyCurrent
+       * （scrollspy/点击收口）能点亮它——它直接挂在 root 上，永远可见
+       * （btnVisible 判 offsetParent，不进 hidden 容器）。识别口径（DOM）：
+       * 折叠一级带 aria-expanded，直达一级不带。只有这条规则命中才直达；
+       * 其它单卡组（组名≠卡名，如 账户→登录策略）保持折叠原样。 */
+      var directIdx = -1;
+      if (g.idxs.length === 1) {
+        var only = cards[g.idxs[0]];
+        if (String((only && only.label) || "").trim() === g.name) {
+          directIdx = g.idxs[0];
+        }
+      }
+      if (directIdx >= 0) {
+        var dIt = cards[directIdx];
+        var dBtn = HSF.el("button.settings-toc-group", {
+          type: "button",
+          "aria-label": "跳转到" + g.name,
+        });
+        dBtn.textContent = g.name;
+        dBtn.addEventListener("click", function () {
+          if (onJump) onJump(dIt.card, directIdx, dIt);
+        });
+        childButtons[directIdx] = dBtn;
+        root.appendChild(dBtn);
+        /* groups 条目：直达组没有 kids（无折叠容器可动）⇒ kids=null。 */
+        groups.push({ name: g.name, button: dBtn, kids: null,
+                      buttons: [dBtn], direct: true });
+        return;
+      }
       var button = HSF.el("button.settings-toc-group", {
         type: "button",
         "aria-expanded": "false",

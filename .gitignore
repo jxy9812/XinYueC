@@ -639,3 +639,9 @@ verify/*.csv
 # CAN/USB 探针运行日志与源码树误生成的安装脚本
 verify/can/*.log
 Library/*/cmake_install.cmake
+
+# HSF 运行时产物（sim 临时程序根/数据库/门禁缓存）
+HighSpeedFilter/verify/tmp/
+hsf_data.db
+hsf_data.db-shm
+hsf_data.db-wal

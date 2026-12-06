@@ -249,8 +249,38 @@ def main():
                                       "AUTO_ALARM 发布链路（一帧一条 + 入库）")))
     results.append(("双路485配置", run([py, "tests/test_dual_485.py"],
                                      "两路独立 485 配置 + 健康表地址文案")))
+    # [智能执行器 2026-12-02] 485 接入回归：配置面（smart_valves 节往返/
+    # 非法值回缺省）+ 设备类（FC01 紧凑块/FC06 停止语义/fail streak/故障位/
+    # 命令超时）+ 真 sim 端到端（0x011D/0x011E/主题推送/健康 kind=9）。
+    results.append(("智能执行器", run([py, "tests/test_smart_valve.py"],
+                                     "智能执行器 485 接入（配置/设备类/sim 端到端）",
+                                     timeout=300)))
     results.append(("历史分页存储层", run([py, "tests/test_store_page.py"],
                                       "历史分页存储层（query_history 锚点/beforeTs 口径）")))
+    # [设备禁用 + 掉线保护 2026-12-03] collect 节补齐阀组/泵组/按钮组/相机
+    # 开关 + smart itemsEnabled 逐台启停 + device_guard 节（掉线告警/停机/
+    # 禁启）+ 装配与启用解耦（装配恒建对象，开关运行期生效）。
+    results.append(("设备禁用掉线保护", run([py, "tests/test_device_guard.py"],
+                                        "设备禁用 + 掉线保护（device_guard + "
+                                        "watcher + 启动闸 + 装配解耦）",
+                                        timeout=300)))
+    # [加药系统 2026-12-03] K24 流量计 + RS485 比例调节阀：配置节往返 +
+    # 设备层（K24 寄存器解析/离线判据/阀控制与超时）+ 真 sim 端到端
+    # （0x011F/0x0120/0x0121/主题推送/collect 四键/健康 kind=10/11）。
+    results.append(("加药系统", run([py, "tests/test_dosing.py"],
+                                    "加药系统（K24 流量计 + 比例调节阀）",
+                                    timeout=300)))
+    # [采集连接参数 2026-12-04] 逐设备 485 串口/波特率 + TCP IP/端口：
+    # 配置层往返/冲突检测 + App 层逐键校验 + 真 sim 端到端（SET 后重建
+    # 采集栈生效、同口异速整包拒 + 回滚、同值回写不重建）。
+    results.append(("采集连接参数", run([py, "tests/test_serial_conn.py"],
+                                    "采集连接参数（485 串口/波特率 + TCP IP/端口）",
+                                    timeout=300)))
+    # [调节阀闭环 2026-12-05] 进水/加药调节阀进自动模式：固定开度 /
+    # 流量闭环 PID；同总线站号唯一、启动闸、SET/GET 往返。
+    results.append(("调节阀闭环", run([py, "tests/test_auto_valve_control.py"],
+                                  "自动模式调节阀（固定开度/流量 PID）",
+                                  timeout=300)))
     # [历史压力1/2 两列 2026-11-23] 模拟量按名字找通道 → 快照成品键 →
     # store 线上列（末尾追加）→ 显示表达式（NULL→"--"）整条链路。
     results.append(("历史压力两列", run([py, "tests/test_history_pressure_cols.py"],
@@ -259,6 +289,10 @@ def main():
     # 停止定格、历史两列落库一致、遥测带键、复位不清、重启从最新历史行恢复。
     results.append(("产水量清洗量统计E2E", run([py, "tests/test_stats_e2e.py"],
                                           "产水量/清洗量累计（真 sim + 重启恢复）")))
+    # [历史加药两列 2026-12-05] 快照成品键 → 线上列（末尾四列）→ 显示
+    # 表达式（末尾两列）；离线/停用不写键。
+    results.append(("历史加药两列", run([py, "tests/test_history_dosing.py"],
+                                     "历史加药瞬时流量/累计量（落库/显示/离线NULL）")))
     # 元门禁放最后：此时上面所有 test_*.py 都已注册，扫差集才能全绿。
     results.append(("孤儿测试元门禁", run([py, "tests/test_no_orphans.py"],
                                      "所有 test_*.py 都注册进 run_all（防静默腐化）")))

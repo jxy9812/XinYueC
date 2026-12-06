@@ -464,6 +464,16 @@ AUTO_ALARM_DEVICE_FAULT = 7
 #: 逐值同步。
 AUTO_ALARM_PRESS_HIGH = 8
 
+#: 自动运行告警类型：**设备离线**（设备掉线保护；2026-12-03 新增）。
+#:
+#: [号段] 8 压差过高 / 9 电箱超温 / 10 电机超温 / 11 进水压力过高 /
+#: 12 出水压力过高之后，**13 = 设备离线**（与现有 1~12 不冲突）。
+#: [语义] 设备"采不到数据"（离线或数据过期）的**边沿**（正常→掉线）推一条；
+#: 自动模式下配置了「掉线停机」的设备顺带**锁存 + 停设备**（需人工复位）；
+#: 非自动模式只告警不停不锁。帧带 dev 键（KIND_*），客户端报警页按它显示
+#: 设备类别。[两端同步点] 与 client_py / webui_py 的 proto.py 逐字同值。
+AUTO_ALARM_DEVICE_OFFLINE = 13
+
 #: 告警帧里的**设备类别**键（int；proto.KIND_*）。
 #:
 #: [为什么加这个键] 告警帧原本只有 {kind,atMs,text} ⇒ 客户端落表时设备
@@ -575,8 +585,119 @@ AUTO_DEVICES = (
     ("valve6", "顺洗出水阀(6)"),
     ("stirPump", "搅拌泵"),
     ("inletPump", "进水泵"),
+    # [调节阀 2026-12-05] 两台可配置固定开度/流量闭环的调节阀。
+    ("inletValve", "进水调节阀"),
+    ("dosingValve", "加药调节阀"),
 )
 AUTO_DEVICE_IDS = tuple(d for d, _t in AUTO_DEVICES)
+
+#: [调节阀闭环 2026-12-05 用户口径] 自动模式设备清单新增两台调节阀：
+#:   · inletValve  = 智能执行器1（已改名「进水调节阀」，485 阀位式）
+#:   · dosingValve = 加药调节阀（RS485 比例调节阀）
+#: 每个模式可分别给这两台配「固定开合度」或「流量闭环（PID）」。
+AUTO_VC_KEY = "valveControl"
+AUTO_VC_DEVICES = ("inletValve", "dosingValve")
+AUTO_VC_MODE = "mode"
+AUTO_VC_MODE_FIXED = "fixed"
+AUTO_VC_MODE_FLOW = "flow"
+AUTO_VC_MODES = ((AUTO_VC_MODE_FIXED, "固定开合度"),
+                 (AUTO_VC_MODE_FLOW, "流量闭环"))
+AUTO_VC_OPEN_PCT = "openPct"
+AUTO_VC_FLOW_SET = "flowSet"
+AUTO_VC_KP = "kp"
+AUTO_VC_KI = "ki"
+AUTO_VC_KD = "kd"
+AUTO_VC_OPEN_PCT_MIN = 0.0
+AUTO_VC_OPEN_PCT_MAX = 100.0
+AUTO_VC_OPEN_PCT_DEF = 50.0
+#: 流量设定上限（进水=滤速 m/h；加药=与加药流量计瞬时值同单位）。
+AUTO_VC_FLOW_SET_MIN = 0.0
+AUTO_VC_FLOW_SET_MAX = 100000.0
+#: 缺省流量设定：滤速 10 m/h / 加药 2.0（现场按工艺再调）。
+AUTO_VC_FLOW_SET_DEF = {"inletValve": 10.0, "dosingValve": 2.0}
+#: PID 增益（输出=开度 %；误差量纲 = 滤速 m/h 或加药流量）。
+#: 缺省按"1 个工程单位误差 ≈ 5% 开度"起步，现场可调。
+AUTO_VC_GAIN_MIN = 0.0
+AUTO_VC_GAIN_MAX = 1000.0
+AUTO_VC_KP_DEF = 5.0
+AUTO_VC_KI_DEF = 1.0
+AUTO_VC_KD_DEF = 0.0
+#: 闭环执行节拍/死区/单步限幅（服务端固定口径；不暴露给现场，防误配）。
+AUTO_VC_TICK_MS = 1000
+AUTO_VC_DEADBAND_PCT = 1.0
+AUTO_VC_MAX_STEP_PCT = 20.0
+
+
+def default_valve_control(dev):
+    """一台调节阀的缺省控制配置（GET 回显/配置缺键兜底共用）。"""
+    return {AUTO_VC_MODE: AUTO_VC_MODE_FIXED,
+            AUTO_VC_OPEN_PCT: AUTO_VC_OPEN_PCT_DEF,
+            AUTO_VC_FLOW_SET: float(AUTO_VC_FLOW_SET_DEF.get(dev, 0.0)),
+            AUTO_VC_KP: AUTO_VC_KP_DEF,
+            AUTO_VC_KI: AUTO_VC_KI_DEF,
+            AUTO_VC_KD: AUTO_VC_KD_DEF}
+
+
+def clamp_valve_control(dev, sub, base=None):
+    """一段阀控制参数 → 完整配置（宽松取；配置加载/运行期合并共用）。
+
+    [level] 越界钳位、坏类型当没写（保留 base 值）——与 config.load 的
+    模式级阀参数同口径；严格拒在 SET 入口（app.py）。
+    """
+    out = dict(base or default_valve_control(dev))
+    if not isinstance(sub, dict):
+        return out
+    vm = str(sub.get(AUTO_VC_MODE, out.get(AUTO_VC_MODE)) or "")
+    if vm in (AUTO_VC_MODE_FIXED, AUTO_VC_MODE_FLOW):
+        out[AUTO_VC_MODE] = vm
+    for key, lo, hi in ((AUTO_VC_OPEN_PCT, AUTO_VC_OPEN_PCT_MIN,
+                         AUTO_VC_OPEN_PCT_MAX),
+                        (AUTO_VC_FLOW_SET, AUTO_VC_FLOW_SET_MIN,
+                         AUTO_VC_FLOW_SET_MAX),
+                        (AUTO_VC_KP, AUTO_VC_GAIN_MIN, AUTO_VC_GAIN_MAX),
+                        (AUTO_VC_KI, AUTO_VC_GAIN_MIN, AUTO_VC_GAIN_MAX),
+                        (AUTO_VC_KD, AUTO_VC_GAIN_MIN, AUTO_VC_GAIN_MAX)):
+        if key not in sub:
+            continue
+        try:
+            val = float(sub.get(key))
+        except (TypeError, ValueError):
+            continue
+        out[key] = max(lo, min(hi, val))
+    return out
+
+
+def normalize_valve_control_override(raw):
+    """实例级 valveControl → **只含显式阀**的覆盖表（宽松取）。
+
+    [为什么只留显式阀] 实例级参数是**覆盖**：缺省空表 = 完全沿用该模式
+    （auto.modes[mode].valveControl）的配置 ⇒ 老配置/老客户端零迁移。
+    """
+    out = {}
+    if not isinstance(raw, dict):
+        return out
+    for dev in AUTO_VC_DEVICES:
+        sub = raw.get(dev)
+        if isinstance(sub, dict):
+            out[dev] = clamp_valve_control(dev, sub)
+    return out
+
+
+def merge_valve_control(base_doc, override_doc):
+    """模式级生效表 + 实例覆盖表 → 两台阀的完整生效表。
+
+    base_doc 缺某台 ⇒ 用该台缺省；override_doc 缺某台/某键 ⇒ 沿用 base。
+    """
+    base_doc = base_doc if isinstance(base_doc, dict) else {}
+    override_doc = override_doc if isinstance(override_doc, dict) else {}
+    out = {}
+    for dev in AUTO_VC_DEVICES:
+        base = base_doc.get(dev)
+        if not isinstance(base, dict):
+            base = default_valve_control(dev)
+        out[dev] = clamp_valve_control(dev, override_doc.get(dev), base=base)
+    return out
+
 
 #: 搅拌电机转速范围/缺省（rpm；铭牌额定点 50Hz≈1440rpm）。
 AUTO_STIR_RPM_MIN = 0
@@ -829,6 +950,24 @@ CFGK_TURBIDITY1_ENABLED = "turbidity1Enabled"
 CFGK_TURBIDITY2_ENABLED = "turbidity2Enabled"
 CFGK_ANALOG_ENABLED = "analogEnabled"
 CFGK_DIGITAL_ENABLED = "digitalEnabled"
+#: [设备禁用 2026-12-03 补齐] collect 节键：电动球阀组 / 进水泵 / 按钮组 /
+#: 相机的采集与远程控制总开关（bool）。此前只有 485/模拟量/数字量 8 键，
+#: 阀组/泵组/按钮组/相机**关不掉**（装配期建了就一直参与）。语义与其余
+#: enable_* 同款：停用 = 不参与轮询 + 拒绝远程控制 + 健康条目「已停用」。
+#: [两端同步点] client_py / webui_py 的 proto.py 逐字同值。
+#:
+#: [命名订正 2026-12-03 自检实锅] 规格写的 CFGK_CAMERA_ENABLED 在本文件
+#: 已被 **camera 节**的总开关占用（CFGK_CAMERA_ENABLED="enabled"，见
+#: CFG_SECTION_CAMERA 一节，模块级二次赋值会把先定义的 "cameraEnabled"
+#: **静默遮蔽**成 "enabled" ⇒ GET 发杂散键 enabled、SET 收 wire 键
+#: cameraEnabled 按「未知采集配置键」整包拒+回滚——自检实抓）。⇒
+#: 本枚取名 CFGK_CAMERA_COLLECT_ENABLED（与 client proto.py 的
+#: CFGK_CAMERA_COLLECT_ENABLED 同名），**线上键值仍是 "cameraEnabled"**
+#: （两端各按自己的常量名引用同一个字符串）。
+CFGK_VALVES_ENABLED = "valvesEnabled"
+CFGK_PUMP_ENABLED = "pumpEnabled"
+CFGK_BUTTONS_ENABLED = "buttonsEnabled"
+CFGK_CAMERA_COLLECT_ENABLED = "cameraEnabled"
 #: collect 节键：轮询周期（int 毫秒；服务端夹到 50~60000）。
 CFGK_VFD_POLL_MS = "vfdPollMs"
 CFGK_TEMPHUM_POLL_MS = "temphumPollMs"
@@ -841,6 +980,69 @@ CFGK_TURBIDITY2_POLL_MS = "turbidity2PollMs"
 CFGK_FLOWMETER_POLL_MS = "flowmeterPollMs"
 CFGK_ANALOG_POLL_MS = "analogPollMs"
 CFGK_DIGITAL_POLL_MS = "digitalPollMs"
+#: [采集连接参数 2026-12-04 用户口径「485设备可以设置串口号和波特率，
+#: tcp设备设置ip地址和端口」] collect 节再扩展一组**逐设备连接参数**：
+#:   · 485 设备：<dev>SerialPort（字符串，如 COM17 / /dev/ttyS3）+
+#:     <dev>Baudrate（int）
+#:   · TCP 设备：analogHost/analogPort、digitalHost/digitalPort
+#: 缺省 = 所属总线（vfd/temphum 路 A，turbidity*/flowmeter 路 B，加药两台
+#: 按各自 bus 配置）的串口/波特率；GET 报**生效值**（覆盖或总线缺省），
+#: SET 写覆盖。同一条 485 上多台设备设成同一个口+同一个波特率时它们自动
+#: 共用一个主站（app.make_rtu 按 (port, baudrate) 缓存）。
+#: SET 校验：**同一个串口不允许出现两种波特率**（否则两个主站抢同一个
+#: COM 口，第二个 open 直接失败——现场表现「改完之后整条线全离线」）。
+#: 智能执行器逐台：itemSerialPorts / itemBaudrates（与 items 等长数组）。
+#: C 端本批不同步（用户口径只做 Python HSF）⇒ test_server_alignment 的
+#: PY-only 白名单。
+CFGK_VFD_SERIAL_PORT = "vfdSerialPort"
+CFGK_VFD_BAUDRATE = "vfdBaudrate"
+CFGK_TEMPHUM_SERIAL_PORT = "temphumSerialPort"
+CFGK_TEMPHUM_BAUDRATE = "temphumBaudrate"
+CFGK_TURBIDITY1_SERIAL_PORT = "turbidity1SerialPort"
+CFGK_TURBIDITY1_BAUDRATE = "turbidity1Baudrate"
+CFGK_TURBIDITY2_SERIAL_PORT = "turbidity2SerialPort"
+CFGK_TURBIDITY2_BAUDRATE = "turbidity2Baudrate"
+CFGK_FLOWMETER_SERIAL_PORT = "flowmeterSerialPort"
+CFGK_FLOWMETER_BAUDRATE = "flowmeterBaudrate"
+CFGK_DOSING_FLOW_SERIAL_PORT = "dosingFlowSerialPort"
+CFGK_DOSING_FLOW_BAUDRATE = "dosingFlowBaudrate"
+CFGK_DOSING_VALVE_SERIAL_PORT = "dosingValveSerialPort"
+CFGK_DOSING_VALVE_BAUDRATE = "dosingValveBaudrate"
+CFGK_SMART_VALVE_ITEMS_SERIAL_PORT = "itemSerialPorts"
+CFGK_SMART_VALVE_ITEMS_BAUDRATE = "itemBaudrates"
+CFGK_ANALOG_HOST = "analogHost"
+CFGK_ANALOG_TCP_PORT = "analogPort"
+CFGK_DIGITAL_HOST = "digitalHost"
+CFGK_DIGITAL_TCP_PORT = "digitalPort"
+#: GET 便利键：服务端**本机可用串口**清单（客户端串口下拉用；枚举失败回
+#: 空数组 —— 不影响任何配置语义，客户端仍可手输）。
+CFGK_SERIAL_PORTS = "serialPorts"
+#: 串口号/波特率的合法界（SET 越界明确拒，不静默夹）。
+CFG_SERIAL_PORT_MAX_LEN = 64
+CFG_BAUDRATE_MIN = 1200
+CFG_BAUDRATE_MAX = 921600
+#: TCP 端口合法界（1~65535；0 无意义）。
+CFG_TCP_PORT_MIN = 1
+CFG_TCP_PORT_MAX = 65535
+
+#: [485 站号 2026-12-04 用户口径「485 站号设置没添加吗」+「站号在同一个
+#: 总线上不允许重复」] 逐设备 Modbus RTU 从站站号（1~247，缺省见配置文件
+#: 的 serial.unit_ids / dosing 节 / smart_valves.items[i].unit）。
+#: GET 报生效值；SET 改完重建采集栈（站号是设备对象/健康地址的一部分）。
+#: **同一串口（= 同一条总线）上的站号不允许重复** ⇒ 整包拒 + 回滚；
+#: 不同串口（路 A/路 B）可以重复。智能执行器逐台：itemUnits（等长数组）。
+CFGK_VFD_UNIT_ID = "vfdUnitId"
+CFGK_TEMPHUM_UNIT_ID = "temphumUnitId"
+CFGK_TURBIDITY1_UNIT_ID = "turbidity1UnitId"
+CFGK_TURBIDITY2_UNIT_ID = "turbidity2UnitId"
+CFGK_FLOWMETER_UNIT_ID = "flowmeterUnitId"
+CFGK_DOSING_FLOW_UNIT_ID = "dosingFlowUnitId"
+CFGK_DOSING_VALVE_UNIT_ID = "dosingValveUnitId"
+CFGK_SMART_VALVE_ITEMS_UNIT = "itemUnits"
+#: Modbus RTU 从站地址合法界（1~247；0=广播、248~255 保留）。
+CFG_UNIT_MIN = 1
+CFG_UNIT_MAX = 247
+
 #: collect 节键：**滤速计算面积**（m²；2026-11-25 用户口径「这里增加滤速
 #: 显示，单位 m/h，公式是瞬时流量/面积，面积在远端设置中设置一个固定值」）。
 #: 服务端在编码流量计快照时随帧下发 `filterVelocityMh = flow / area`；
@@ -1309,6 +1511,82 @@ CAMERA_RECONNECT_INTERVAL_S_MAX = 3600
 CAM_FRAME_FLAG_ES = 0x0004
 CAM_FRAME_FLAG_H265 = 0x0008
 
+# ---- 智能执行器配置（smart_valves 节；2026-12-03 故障报警补齐）----
+#
+#: [这一节是什么] 精小型智能一体化执行器（485 Modbus-RTU 阀位式）的远程
+#: 配置面。条目清单（items：name/bus/unit/enabled）由**配置文件**维护
+#: （装配按它建对象），远程设置里**只读回显**；可写的只有 faultStop 一个键。
+#:
+#: [PY 三端先行] 本节 C 端暂无对应宏（规格只做 Python 服务端/桌面客户端/
+#: 网页端三端）⇒ client_py / webui_py 的 proto.py 与这里**逐字同值**。
+CFG_SECTION_SMART_VALVES = "smart_valves"
+#: smart_valves 节键：**故障时停止设备**（bool；缺省 true）。
+#:
+#: [语义] 执行器故障（FC02 故障位 / 动作超时）⇒ 报警（具体 E 码进报警表
+#: + TOPIC_AUTO_ALARM）并**始终锁存**（故障消失不解锁，需人工复位）；
+#: 本键只控制"要不要顺带停设备"（与现场停止按钮同款：变频器停 +
+#: 进水泵关 + 阀按模式规则复位）。false = 只报警 + 锁存，不动设备。
+#: [2026-12-05 两台调节阀共用] 本键同时管进水调节阀（智能执行器）与
+#: 加药调节阀（RS485 比例阀）——两台牌子/协议不同，但「故障要不要停线」
+#: 是同一个运行保护决策；报警各自带 dev 键区分型号/来源。
+CFGK_SMART_VALVE_FAULT_STOP = "faultStop"
+SMART_VALVE_FAULT_STOP_DEF = True
+#: smart_valves 节键：**逐台启停**（bool 数组；2026-12-03 设备禁用补齐）。
+#:
+#: [语义] 长度必须等于 items 数（不等明确拒）；逐位写 items[i].enabled 并
+#: 落盘；SET 成功后 restart_polling ⇒ 停用的台立即停轮询、启用的台立即
+#: 恢复（装配期对象恒建，运行期开关只门控轮询/控制——与浊度逐台同口径）。
+#: GET 的 items[i].enabled 本就回显（单一事实源在 items 里，本键只是
+#: **写入口**）。[两端同步点] client_py / webui_py 的 proto.py 逐字同值。
+CFGK_SMART_VALVE_ITEMS_ENABLED = "itemsEnabled"
+#: smart_valves 节键：**逐台 485 轮询周期**（int 数组，毫秒；2026-12-03
+#: 逐台化——原全组 pollMs 键撤掉，不再往 0x0116 暴露）。
+#:
+#: [语义] 每台执行器一个自己的周期（items[i].poll_ms）。SET 必须 int 数组
+#: （bool 不算），长度等于 items 数、逐项 200~60000，长度/越界/坏类型
+#: 明确拒（fail-closed，文案含 itemPollMs）；合法 ⇒ 逐台写
+#: items[i]["poll_ms"] 并同步已存在设备对象的 poll_ms 属性（轮询循环按
+#: 对象属性每拍重读 ⇒ 改完下拍生效，不必重启任务）。GET 的 items[i].pollMs
+#: 本就逐台回显（单一事实源在 items 里，本键只是**写入口**）。
+#: cfg.smart_valves 的全组 "poll_ms" 仅为老 cfg 兼容保留在字典里，
+#: GET/SET 均不暴露（load 也不拿它逐台兜底——逐台缺/非法一律回缺省）。
+#: 未接线/停用的台建议放大以减少总线占用。
+#: [两端同步点] client_py / webui_py 的 proto.py 逐字同值；C 端暂无。
+CFGK_SMART_VALVE_ITEMS_POLL_MS = "itemPollMs"
+#: 逐台轮询周期缺省（毫秒）；load 逐台缺/非法回本值（不回落全组键）。
+SMART_VALVE_POLL_MS_DEF = 500
+#: 逐台轮询周期合法范围（毫秒，闭区间；load 与 SET 两端同范围）。
+SMART_VALVE_POLL_MS_MIN = 200
+SMART_VALVE_POLL_MS_MAX = 60000
+#: GET items[i] 里**逐台**周期回显键（写入口是上面的 itemPollMs 数组）。
+CFGK_SMART_VALVE_ITEM_POLL_MS = "pollMs"
+
+# ---- 设备掉线保护（device_guard 节；2026-12-03 新增）----
+#
+#: [这一节是什么] 逐设备配置「掉线了怎么办」：掉线 = **采不到数据**
+#: （从站离线或数据过期，即 health ∈ {HEALTH_STALE, HEALTH_OFFLINE}；
+#: **FAULT = 在线但故障，不算掉线**——故障走设备故障链 kind=7，
+#: 与 autocontrol._vfd_telemetry_valid 的既有口径一致）。两个动作各配各的：
+#:   · stop  = 自动模式下该设备掉线 ⇒ **立即停止设备并锁存**
+#:     （等价现场停止按钮 + 报警锁存，人工复位后才允许再启动）；
+#:   · block = 该设备掉线期间 **禁止启动自动模式**（远程 op=1、现场启动
+#:     按钮、启动灯 ready 三处同源 —— 都走 start_preconditions）。
+#: 缺省全部 false（保护不开；由现场按工艺决定哪些设备要保护）。
+#: 非自动模式只发告警边沿（kind=AUTO_ALARM_DEVICE_OFFLINE），不停不锁。
+#:
+#: [两端同步点] 与 client_py / webui_py 的 proto.py 逐字同值；C 端暂无。
+CFG_SECTION_DEVICE_GUARD = "device_guard"
+#: device_guard 节的**设备键**（12 个；未知键 fail-closed 拒）。
+#: [2026-12-05 扩展] 加药流量计/加药调节阀纳入掉线保护（新设备落地）；
+#: smart 的显示名由「智能执行器」改为现场配置名「进水调节阀」。
+DEVICE_GUARD_DEVICE_KEYS = (
+    "vfd", "temphum", "flowmeter", "turbidity1", "turbidity2",
+    "analog", "digital", "valves", "pump", "smart",
+    "dosing_flow", "dosing_valve",
+)
+#: device_guard 节每设备的**动作键**（bool；未知键拒）。
+DEVICE_GUARD_ACTION_KEYS = ("stop", "block")
+
 # ---- 自动循环（组合模式「自动」的配置；2026-11-12 用户定案）----
 #
 #: [循环顺序 · 2026-11-18 起可配] 缺省＝产水 →（压差或定时兜底触发）→
@@ -1601,6 +1879,13 @@ AUTO_STAT_MODE_KEYS = (AUTO_STAT_MODE_PRODUCE,
                        AUTO_STAT_MODE_CLEAN,
                        AUTO_STAT_MODE_NONE)
 
+#: **逐实例调节阀控制**（2026-12-05 用户「自动循环模式里面怎么没有这些」）：
+#: 键形与模式级 `AUTO_VC_KEY` 完全一样（两台阀的 mode/openPct/flowSet/
+#: kp/ki/kd）。实例级是**覆盖**：缺省 `{}` = 完全沿用该实例模式在
+#: auto.modes 里的 valveControl（老配置/老客户端零迁移）；显式给了某台阀
+#: 就按实例的跑（循环里同一模式多次出现可以配不同开度/流量目标）。
+CYCLE_INST_VALVE_CONTROL = AUTO_VC_KEY
+
 #: 实例条目的字段表：协议键(camelCase) / 配置键(snake_case) / 类型。
 #:
 #: [为什么列成一张表] 协议面（app.py 回显/收 SET）与配置面（config.py
@@ -1645,6 +1930,8 @@ AUTO_CYCLE_INSTANCE_FIELDS = (
     (CYCLE_INST_INLET_SWITCH, "inlet_switch_policy", "policy"),
     # [产量/清洗量累计归属 2026-12-01] 三值枚举；空串 = 按模式 id 推导。
     (CYCLE_INST_STAT_MODE, "stat_mode", "statmode"),
+    # [逐实例调节阀控制 2026-12-05] 与模式级同形；缺省空表 = 沿用模式级。
+    (CYCLE_INST_VALVE_CONTROL, "valve_control", "valvecontrol"),
 )
 
 #: 实例各字段的**缺省**（internal snake_case 键 → 值）。
@@ -1697,6 +1984,8 @@ CYCLE_INST_DEFAULTS = {
     # [产量/清洗量累计归属 2026-12-01] 空串 = 按模式 id 推导缺省
     # （produce→produce，backwash/rinse→clean，其余→none）⇒ 老配置零迁移。
     "stat_mode": "",
+    # [逐实例调节阀 2026-12-05] 空表 = 沿用模式级 valveControl。
+    "valve_control": {},
 }
 
 
@@ -1705,6 +1994,8 @@ def default_cycle_instance(mode):
     entry = dict(CYCLE_INST_DEFAULTS)
     entry["mode"] = str(mode or "")
     entry["devices"] = []
+    # 嵌套 dict 必须逐实例新建（浅拷贝会让所有实例共用同一份覆盖表）。
+    entry["valve_control"] = {}
     return entry
 
 
@@ -2133,6 +2424,12 @@ def _cycle_inst_field(src, kind, cur, kw_depth=0):
         # 空串（= 按模式 id 自动推导缺省），该项当没写但不报错。
         text = str(src or "").strip().lower()
         return (text, True) if text in AUTO_STAT_MODE_KEYS else ("", True)
+    if kind == "valvecontrol":
+        # [逐实例调节阀 2026-12-05] 宽松取：非对象当没写；只保留显式阀，
+        # 数值钳位/坏类型当没写（严格拒在 SET 入口，见 app.py）。
+        if not isinstance(src, dict):
+            return cur, False
+        return normalize_valve_control_override(src), True
     if kind == "devices":
         if not isinstance(src, (list, tuple)):
             return cur, False
@@ -2603,7 +2900,8 @@ CFG_LOGIN_MAX_SESSIONS_MAX = 256
 #: 载荷 = {"offset":int, "limit":int, "pageSizeMs":int?,  "beforeTs":int?,
 #:         "loTs":int?, "hiTs":int?}
 #:   offset      跳过多少行（0 = 最新），int
-#:   limit       本页最多多少行，由客户端决定（服务端夹到 1..HISTORY_PAGE_MAX）
+#:   limit       本页最多多少行，由客户端决定（服务端夹到 1..HISTORY_PAGE_FIT；
+#:               协议硬上限 HISTORY_PAGE_MAX=50 留给日志页与 C 头）
 #:   beforeTs    分页窗口锚点（epoch ms）：**首屏取数时客户端用自己的
 #:               "现在"发上来，之后翻页原样回传**，这样窗口固定，新入库的
 #:               行不会把 offset 顶偏（否则翻第 2 页会重复/漏行）。
@@ -2881,6 +3179,215 @@ def vfd_param_run_locked(run_word):
     return run_word in (1, 2)
 
 
+# ============================================================================
+#                  智能执行器（精小型一体化执行器，485 阀位式）
+# ============================================================================
+# 协议口径：docs/精小型智能执行器_485通讯整理_20261202.md（FC01 紧凑块 /
+# FC03 阀位 / FC02 故障位 / FC06 目标阀位）。客户端/网页端接入时按本节
+# 常量逐值同步（三端逐值一致铁律）。
+
+#: 智能执行器快照请求（Request 载荷空；Response = 全部 N 台快照 BSON）。
+CMD_SMART_VALVE_SNAPSHOT = 0x011D
+#: 智能执行器控制（Request 载荷 = {"index":int, "pos":0..100}；应答 ok/err
+#: + 与快照相同的全部 s{i}_* 键，客户端拿到即可立即刷新）。
+CMD_SMART_VALVE_CONTROL = 0x011E
+#: 智能执行器遥测周期推送主题（载荷 = 全部 N 台快照 BSON，一帧全量）。
+TOPIC_SMART_VALVE_STATUS = 0x0001000D
+
+# ---- 快照键（每台字段以 "s{index}_" 前缀，count 键给台数）----
+
+#: 台数（int）。每台字段键 = "s{i}_" + 下方字段名，i = 0..count-1。
+KEY_SV_COUNT = "count"
+#: 键前缀格式（"s%d_"）；字段名常量接在它后面（逐字如规格第 3 节）。
+SV_KEY_PREFIX_FMT = "s%d_"
+#: 设备名（utf8；配置名）。
+SV_KEY_NAME = "name"
+#: 是否在线（bool；连续 3 拍失败才判离线，之前保留上一拍数据）。
+SV_KEY_ONLINE = "online"
+#: 是否可用（bool；已配置且启用=true；未配置/停用=false）。
+SV_KEY_READY = "ready"
+#: 当前开度（float 0..100，保留 1 位小数）。
+SV_KEY_POS = "pos"
+#: 目标开度（float 0..100；**-1 = 未知/无目标**——设备报 <1999 即无目标）。
+SV_KEY_TARGET = "target"
+#: 执行器状态（int，复用 HsfValveState：0未知/1关位/2开位/3动作中/4故障）。
+SV_KEY_STATE = "state"
+#: 故障/状态说明（utf8；正常为空 ⇒ 缺键）。
+SV_KEY_TEXT = "text"
+#: 站号（int，1..254）。
+SV_KEY_UNIT = "unit"
+#: 挂在哪条 485（utf8 "a"/"b"）。
+SV_KEY_BUS = "bus"
+#: 当前阀位原始值（int 1999..2999；排查真相用）。
+SV_KEY_RAW = "raw"
+
+# ---- 控制载荷键（复用 "index"；开度键如下）----
+
+#: 目标开度（number 0..100；±0.5% 以内视为保持）。
+SV_KEY_POS_REQ = "pos"
+#: 开度比较余量（%）：锁存闸判"开度增大"、到位判定都用它。
+SV_POS_EPS = 0.5
+
+
+# ============================================================================
+#                     加药系统（K24 流量计 + RS485 比例调节阀）
+# ============================================================================
+# 协议口径：3806312842K24 Modbus 协议（流量计）+ MODBUS RTU 协议 V1.3（比例
+# 调节阀）。均为 Modbus-RTU 9600 8N1；FC03 读 / FC06 写单 / FC10 写多。
+# 本节常量与 client_py/hsfsrv_client/proto.py、webui_py/hsfweb/proto.py
+# 逐值一致（三端铁律）。**C 端本批不同步**（用户口径只做 Python HSF），
+# 不新开 C 头文件。
+
+#: 加药流量计（K24）快照请求（Request 载荷空；Response = 快照 BSON）。
+CMD_DOSING_FLOW_SNAPSHOT = 0x011F
+#: 加药调节阀快照请求（Request 载荷空；Response = 快照 BSON）。
+CMD_DOSING_VALVE_SNAPSHOT = 0x0120
+#: 加药调节阀控制（Request 载荷 = {"pos": 0..100}；应答 ok/err + 全量快照
+#: 键面，客户端拿到即可立即刷新）。
+CMD_DOSING_VALVE_CONTROL = 0x0121
+#: 加药流量计参数设置（2026-12-04；Request 载荷 = {"op": …, 参数键值}；
+#: 应答 ok/err + 全量快照键面）。op 见 DOSING_FLOW_OP_*；写寄存器真机
+#: 已逐项验证（FC06×5 可逆写 + FC16 校时差 0 秒）。
+CMD_DOSING_FLOW_CONTROL = 0x0122
+
+#: [调节阀 PID 自动整定 2026-12-05 用户口径「加自动整定按钮」] 阶跃响应
+#: 整定：手动模式下把阀开度阶跃 +15%（贴近 100% 时改为 -15%），等流量
+#: 稳定后用 Δ测量/Δ开度 估过程增益 g，按 Kp=0.5/g、Ki=Kp/15、Kd=0 给出
+#: 一组 PI 参数（只回给界面，用户按「应用自动配置」才落盘）。
+#: 载荷 {"device": "inletValve"|"dosingValve"}；约 10~15 秒。
+CMD_VALVE_AUTOTUNE = 0x0123
+
+#: 加药流量计参数设置 op：写单价（载荷 {"op":1,"price":元}）。
+DOSING_FLOW_OP_PRICE = 1
+#: op：写单位码（{"op":2,"unit":1..7}，码表 DOSING_FLOW_UNIT_TEXT）。
+DOSING_FLOW_OP_UNIT = 2
+#: op：写系数（{"op":3,"coefficient":0.001~65.535}）。
+DOSING_FLOW_OP_COEFFICIENT = 3
+#: op：写校正脉冲（{"op":4,"pulse":0~65535}）。
+DOSING_FLOW_OP_PULSE = 4
+#: op：写时间单位（{"op":5,"timeUnit":0 分钟/1 小时}）。
+DOSING_FLOW_OP_TIME_UNIT = 5
+#: op：校时（{"op":6}；服务端当前时间写 0x0015×2 FC16；真机验证差 0 秒）。
+DOSING_FLOW_OP_SYNC_TIME = 6
+#: op：总累清零（{"op":7}；**危险**——清总累计，客户端须二次确认）。
+DOSING_FLOW_OP_CLEAR_TOTAL = 7
+#: 加药流量计遥测周期推送主题（载荷 = 快照 BSON）。
+TOPIC_DOSING_FLOW_STATUS = 0x0001000E
+#: 加药调节阀遥测周期推送主题（载荷 = 快照 BSON）。
+TOPIC_DOSING_VALVE_STATUS = 0x0001000F
+
+# ---- 设备健康类别（KIND_*；客户端/网页 KIND_TEXT 同步加 10/11）----
+#: 加药流量计（K24，Modbus-RTU 从站；2026-12-03 接入）。
+KIND_DOSING_FLOW = 10
+#: RS485 比例调节阀（Modbus-RTU 角度控制；2026-12-03 接入）。
+KIND_DOSING_VALVE = 11
+
+# ---- 加药流量计快照键（flat，无前缀——单设备单帧）----
+#: 是否在线（bool；连续 FAILS_TO_OFFLINE 拍失败才判离线）。
+DF_KEY_ONLINE = "online"
+#: 数据就绪（bool；启用且在线=true；停用=false）。
+DF_KEY_READY = "ready"
+#: 是否被停用（bool；**恒发**——停用=true / 启用=false）。
+#:
+#: [为什么必须有 2026-12-03 复核实锅] 网页端 DosingFlowState.FIELDS 与
+#: page18 徽标按本键区分「已停用」（disabled）与「离线」（online=false）：
+#: 只发 online=false + text=已停用 时徽标恒走「离线」分支（用户可见的
+#: 口径错误）。服务端恒发本键（启用态也发 false），客户端不必猜缺键。
+DF_KEY_DISABLED = "disabled"
+#: 瞬时流速（float；寄存器 0x0017，/100）。
+DF_KEY_INSTANT = "instant"
+#: 平均流速（float；寄存器 0x000F，/100）。
+DF_KEY_AVG = "avg"
+#: 计量值（float；寄存器 0x0009，/1000）。
+DF_KEY_DOSE = "dose"
+#: 班累计（float；寄存器 0x000B，/1000）。
+DF_KEY_SHIFT = "shift"
+#: 总累计（float；寄存器 0x000D，/1000）。
+DF_KEY_TOTAL = "total"
+#: 单位码（int；寄存器 0x0012：1=QTS 2=PTS 3=L 4=GAL 5=PA 6=m³ 7=KG）。
+DF_KEY_UNIT = "unit"
+#: 单位文字（utf8；服务端按码表翻译，缺省 "--"）。
+DF_KEY_UNIT_TEXT = "unitText"
+#: 时间单位（int；寄存器 0x0019：0=分钟 1=小时）。
+DF_KEY_TIME_UNIT = "timeUnit"
+#: 单价（float；寄存器 0x0011，/100）。
+DF_KEY_PRICE = "price"
+#: 系数（float；寄存器 0x0013，/1000）。
+DF_KEY_COEFFICIENT = "coefficient"
+#: 校正脉冲（int；寄存器 0x0014）。
+DF_KEY_PULSE = "pulse"
+#: 时间戳（int；寄存器 0x0015，Unix 秒；客户端本地格式化显示）。
+DF_KEY_TIMESTAMP = "timestamp"
+#: 产品信息（utf8；寄存器 0x0003×2 → "K24-%04X-%04X"；未读到=空串缺键）。
+DF_KEY_PRODUCT = "product"
+#: 硬件信息（utf8；寄存器 0x0005×2 → 8 位十六进制原样；未读到=空串缺键）。
+DF_KEY_HARDWARE = "hardware"
+#: 软件信息（utf8；寄存器 0x0007×2 → 8 位十六进制原样；未读到=空串缺键）。
+DF_KEY_SOFTWARE = "software"
+#: 挂哪条 485（utf8 "a"/"b"；排查用）。
+DF_KEY_BUS = "bus"
+#: 站号（int 1..254；排查用）。
+DF_KEY_UNIT_ID = "unitId"
+#: 状态说明（utf8；停用=「已停用」；正常为空 ⇒ 缺键）。
+DF_KEY_TEXT = "text"
+
+#: K24 单位码 → 文字（手册口径；未知码显示原码文字 "--"）。
+DOSING_FLOW_UNIT_TEXT = {
+    1: "QTS",
+    2: "PTS",
+    3: "L",
+    4: "GAL",
+    5: "PA",
+    6: "m³",
+    7: "KG",
+}
+#: K24 时间单位码 → 文字。
+DOSING_FLOW_TIME_UNIT_TEXT = {0: "分钟", 1: "小时"}
+
+# ---- 加药调节阀快照键（flat；与智能执行器键名同族便于复用渲染）----
+#: 是否在线（bool；连续 FAILS_TO_OFFLINE 拍失败才判离线）。
+DV_KEY_ONLINE = "online"
+#: 数据就绪（bool；启用且在线=true；停用=false）。
+DV_KEY_READY = "ready"
+#: 是否被停用（bool；**恒发**，与 DF_KEY_DISABLED 同口径：停用=true /
+#: 启用=false；网页 page07/桌面按它区分「已停用」与「离线」）。
+DV_KEY_DISABLED = "disabled"
+#: 当前开度百分比（float 0..100；raw/90.0）。
+DV_KEY_POS = "pos"
+#: 当前角度（float 0..90；raw/100.0）。
+DV_KEY_DEG = "deg"
+#: 目标开度百分比（float 0..100；-1 = 未知/无目标）。
+DV_KEY_TARGET = "target"
+#: 目标角度（float 0..90；-1 = 未知/无目标）。
+DV_KEY_TARGET_DEG = "targetDeg"
+#: 状态（int，复用 HsfValveState：0未知/1关位/2开位/3动作中/4故障）。
+DV_KEY_STATE = "state"
+#: 状态/故障说明（utf8；正常为空 ⇒ 缺键）。
+DV_KEY_TEXT = "text"
+#: 挂哪条 485（utf8 "a"/"b"；排查用）。
+DV_KEY_BUS = "bus"
+#: 站号（int 1..254；排查用）。
+DV_KEY_UNIT_ID = "unitId"
+#: 当前位置原始值（int 0..9000；排查真相用）。
+DV_KEY_RAW = "raw"
+#: 控制载荷键：目标开度（number 0..100）。
+DV_KEY_POS_REQ = "pos"
+
+# ---- collect 节键（加药两台；GET/SET 双向）----
+#: 加药流量计采集开关（bool）。
+CFGK_DOSING_FLOW_ENABLED = "dosingFlowEnabled"
+#: 加药流量计轮询周期（int 毫秒；服务端夹到 200~60000）。
+CFGK_DOSING_FLOW_POLL_MS = "dosingFlowPollMs"
+#: 加药调节阀采集开关（bool）。
+CFGK_DOSING_VALVE_ENABLED = "dosingValveEnabled"
+#: 加药调节阀轮询周期（int 毫秒；服务端夹到 200~60000）。
+CFGK_DOSING_VALVE_POLL_MS = "dosingValvePollMs"
+#: 加药轮询周期范围（与规格 §1 一致：200~60000；非法回 1000）。
+DOSING_POLL_MS_MIN = 200
+DOSING_POLL_MS_MAX = 60000
+DOSING_POLL_MS_DEF = 1000
+
+
 # ==================== 运行日志类别（logs.category 列的字面） ====================
 #: [口径与 C 端一致] C 侧 server/HsfServerApp.c 的 hsfAppEventLog() 只用这
 #: 五个字面；C 客户端「类别」下拉（client/ui/pages/HsfDataLog.c 的
@@ -2907,6 +3414,14 @@ LOG_CATEGORIES = (LOG_CAT_CONN, LOG_CAT_CTRL, LOG_CAT_ALARM, LOG_CAT_AUTO,
 #: 留 4KB 给包络与异常大的字符串。客户端可以要得更少（板端小屏一次
 #: 20 行够用），但不能更多——超了会被服务端夹回而不是发不出去。
 HISTORY_PAGE_MAX = 50
+#: 单帧装得下的历史页行数（**Python 端实际使用的上限**）。
+#: [2026-12-05 加药两列后 50 行装不下] 线上列 24→28（数值+单位文本各
+#: 两列），实测 50 行 BSON 15.9~17.2KB，已顶到 16KB 单帧上限
+#: （`_reply_checked` 余量 512B）⇒ 历史分页回「本页数据过大」、导出/图表
+#: 首批批直接失败。40 行实测 12.4~12.9KB，留 3KB 余量。协议硬上限
+#: `HISTORY_PAGE_MAX=50` 保持不动（C 头同值、日志页仍用 50）；Python
+#: 历史页/图表/导出一律取本值，别把 50 再塞回历史请求。
+HISTORY_PAGE_FIT = 40
 #: 单页行数下限（0/负数按 1 处理：要了就该给一行，不能静默变成空页）。
 HISTORY_PAGE_MIN = 1
 #: 客户端缺省页大小（不传 limit 时）。
@@ -3064,6 +3579,9 @@ KIND_WATER = 7
 #: 网络相机（RTSP 取流；2026-11-20 进设备健康列表——动态 IP/断线也是
 #: 运维要盯的事，跟 485 设备一个待遇）。
 KIND_CAMERA = 8
+#: 精小型智能一体化执行器（485 Modbus-RTU 阀位式；2026-12-02 接入）。
+#: 客户端/网页端的类别文案 = 「智能执行器」（未知值应降级显示）。
+KIND_SMART_VALVE = 9
 
 # ============================================================================
 #                        点动手持时序（安全红线，勿随手改）

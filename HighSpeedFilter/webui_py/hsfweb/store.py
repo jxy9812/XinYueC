@@ -241,7 +241,15 @@ class AlarmLog(object):
 
     # ---- 健康边沿 ----
     def feed_health(self, snapshot):
-        """按健康快照做边沿检测，返回本次新增的记录列表。"""
+        """按健康快照做边沿检测，返回本次新增的记录列表。
+
+        [停用设备不进报警边沿 2026-12-03] 采集开关被关的设备（disabled，
+        服务端健康条目 health 仍按离线档、text="已停用"）**不判离线**——
+        用户口径「关闭采集后，不再检测是否离线」：关采集瞬间不写「离线」
+        告警、恢复采集时也不写「已恢复」（见 server_py app._record_health_edges
+        同款口径）。停用条目照常出现在健康快照里（界面要显示"有这台、被
+        关了"），只是不进报警档。
+        """
         added = []
         seen = set()
         for dev in snapshot.devices:
@@ -251,9 +259,17 @@ class AlarmLog(object):
             # 3(离线)/4(故障) 记 ⇒ 同一现场两页报警条数对不上。
             # [一个设备只记一段] 边沿键是 (来源, 设备名)（不含健康档），
             # ⇒ 「过期 → 离线」是同一段异常，**不会**记成两行。
-            abnormal = dev.health >= proto.HEALTH_STALE
+            # [停用跳过 2026-12-03] disabled 条目不判异常、**不写任何行**
+            #（含"恢复"）——用户口径「关闭采集后，不再检测是否离线」。
+            # 但**必须进 seen**（设备仍在上报，只是被关了）⇒ 其活动标记
+            # 不会被下面「消失的设备」清理循环误清；停用前已异常的设备
+            # ⇒ 活动标记保留（停用 ≠ 恢复），启用后若仍异常不重复记、
+            # 启用回正常时照既有语义写「已恢复」（那是真实异常段的收口）。
             key = ("health", dev.name)
             seen.add(key)
+            if dev.disabled:
+                continue
+            abnormal = dev.health >= proto.HEALTH_STALE
             if abnormal and key not in self._active:
                 self._active[key] = wall_ms()
                 added.append(self._append(
@@ -267,6 +283,8 @@ class AlarmLog(object):
                     "health", dev.name, "恢复正常", "clear",
                     "设备已恢复到%s" % dev.health_text(),
                     device_kind=dev.kind_text()))
+            # [停用条目不写行 2026-12-03] 见上：continue 已保证 disabled
+            # 不进异常/恢复两个分支。
         # 消失的设备（服务端不再上报）：视为恢复，清掉活动标记。
         for key in list(self._active.keys()):
             if key[0] == "health" and key not in seen:
@@ -287,15 +305,19 @@ class AlarmLog(object):
                             at=alarm.get("at"), device_kind=KIND_VALVE_TEXT)
 
     # ---- 自动运行告警（TOPIC_AUTO_ALARM）----
-    def feed_auto_alarm(self, label, text, at=0):
+    def feed_auto_alarm(self, label, text, at=0, device_kind=KIND_AUTO_TEXT):
         """把服务端推来的一条自动运行告警存档（阀超时/空管等）。
 
         [为什么存档] 自动告警是**事件**（不重复），AlarmLog 的边沿口径
         天然匹配：来一条存一条，AlarmPage 的类型下拉里就能按 kind 过滤。
+
+        [device_kind 2026-12-03] 服务端告警帧带 dev（设备类别）时传中文
+        类别名（hub 已按 model.KIND_TEXT 映射好）⇒ 报警页「类型」列显示
+        具体设备类别而不是「自动运行」；缺省不变（老服务端无 dev 键）。
         """
         return self._append("auto", text or label, label, "warn",
                             text or label, at=at or None,
-                            device_kind=KIND_AUTO_TEXT)
+                            device_kind=device_kind or KIND_AUTO_TEXT)
 
     # ---- 查询 ----
     def query(self, limit=200, level=None, kind=None):

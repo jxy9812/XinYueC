@@ -1029,6 +1029,122 @@ class VirtualTurbidity(object):
 
 
 # ============================================================================
+#                精小型智能一体化执行器寄存器模型
+# ============================================================================
+
+class VirtualSmartValve(object):
+    """精小型智能一体化执行器（485 Modbus-RTU 阀位式）的寄存器模型。
+
+    [寄存器口径] 与 devices.SmartValve 同源（docs/精小型智能执行器
+    _485通讯整理_20261202.md）：
+      FC01 读 0x0000 × 40 bit → **5 字节紧凑块**（当前阀位2B + 目标阀位2B
+      + 状态1B，16 位量大端）摊成 40 个位（bit i = 第 i//8 字节的 i%8 位）；
+      FC02 读 0x0000 × 24 → 故障位图（模型不建模故障，恒 0）；
+      FC03 读 0x0002 × 1 → 当前阀位；
+      FC06 写 0x0001 → 目标阀位 = 1999 + %×10；**<1999 = 立即停止**
+      （停在当前位置，不是走到 0%——1999 是 0% 目标不是停止）。
+
+    [为什么要行程时间] 真机满行程约 9s、服务端 20s 判超时。写完目标瞬间
+    到位的话，「开阀中/关阀中」与「动作超时」两条分支永远走不到（与
+    sim_valve_move_ms 对电磁阀的同款理由）。全程 0→100% 用 travel_ms。
+
+    [wants_poll_clock] 行程按**设备 poll 的墙钟**推进（VirtualVfd 同款），
+    不随总线事务走——一拍多帧会把"秒"缩水。
+    """
+
+    #: 声明走墙钟节拍（master 的事务 _tick 跳过本模型）。
+    wants_poll_clock = True
+
+    #: 0% 目标的原始值（与 devices.SmartValve.POS_BASE 同源口径）。
+    POS_BASE = 1999
+    #: 到位判定余量（%）：与目标差 ≤0.05 视为吸住（状态字节转"停止"）。
+    ARRIVED_EPS = 0.05
+
+    def __init__(self, unit=6, initial_pct=0.0, travel_ms=10000):
+        self.unit = int(unit)
+        self.pos = float(initial_pct)        #: 当前开度（%）
+        self.target = float(initial_pct)     #: 目标开度（%）
+        #: 满行程时间（毫秒；0→100% 全程）。≤0 = 瞬时到位（压联调时长用）。
+        self.travel_ms = max(0.0, float(travel_ms))
+        self._last_ms = time.monotonic()
+
+    def on_access(self):
+        """按真实经过的时间把 pos 向 target 推进（每 100ms 一拍，见
+        VirtualMultiMaster.advance_ms）。"""
+        now = time.monotonic()
+        dt_ms = max(0.0, (now - self._last_ms) * 1000.0)
+        self._last_ms = now
+        span = abs(self.target - self.pos)
+        if span <= self.ARRIVED_EPS:
+            self.pos = self.target
+            return
+        # 全程 travel_ms 的匀速步进；travel_ms<=0 = 瞬时到位
+        step = span if self.travel_ms <= 0.0 else \
+            100.0 * dt_ms / self.travel_ms
+        if self.pos < self.target:
+            self.pos = min(self.target, self.pos + step)
+        else:
+            self.pos = max(self.target, self.pos - step)
+        if abs(self.pos - self.target) <= self.ARRIVED_EPS:
+            self.pos = self.target            # 吸住，不无限逼近抖动
+
+    # ---- 状态字节 ----
+    def _status_byte(self):
+        """run 按目标与位置关系 1/2/3；control=1 远程；limit 按位置；type=0。"""
+        if self.target > self.pos + self.ARRIVED_EPS:
+            run = 1                           # 开阀中
+        elif self.target < self.pos - self.ARRIVED_EPS:
+            run = 2                           # 关阀中
+        else:
+            run = 3                           # 停止
+        control = 1                           # 远程
+        if self.pos >= 99.5:
+            limit = 1                         # 全开到位
+        elif self.pos <= 0.5:
+            limit = 2                         # 全关到位
+        else:
+            limit = 3                         # 中间位置
+        type_code = 0                         # 总线型
+        return (run << 6) | (control << 4) | (limit << 2) | type_code
+
+    def _raw_of(self, pct):
+        """开度 % → 原始阀位（1999 + %×10，夹 0..100）。"""
+        return self.POS_BASE + int(round(
+            max(0.0, min(100.0, float(pct))) * 10.0))
+
+    # ---- 寄存器读写 ----
+    def read(self, function, address, count):
+        if function == 1 and address == 0:
+            if count != 40:
+                raise KeyError("执行器 FC01 只支持 40 bit，收到 %d" % count)
+            packed = struct.pack(">HHB", self._raw_of(self.pos),
+                                 self._raw_of(self.target),
+                                 self._status_byte())
+            bits = []
+            for byte in packed:
+                for bit_i in range(8):
+                    bits.append((byte >> bit_i) & 1)
+            return bits
+        if function == 2 and address == 0:
+            return [0] * count                # 故障位图：模型恒无故障
+        if function == 3 and address == 2:
+            if count != 1:
+                raise KeyError("执行器 FC03 只支持 1 个寄存器，收到 %d"
+                               % count)
+            return [self._raw_of(self.pos)]
+        raise KeyError("执行器不支持 fc=%d addr=0x%04X" % (function, address))
+
+    def write_single(self, function, address, value):
+        if function != 6 or address != 1:
+            raise KeyError("执行器只支持 FC06 写 0x0001，收到 fc=%d addr=0x%04X"
+                           % (function, address))
+        if value < self.POS_BASE:
+            self.target = self.pos            # <1999 = 立即停止（停在当前位置）
+            return
+        self.target = max(0.0, min(100.0, (value - self.POS_BASE) / 10.0))
+
+
+# ============================================================================
 #                        模拟量寄存器模型
 # ============================================================================
 
@@ -1302,6 +1418,234 @@ class VirtualDigital(object):
         if self.no_feedback or self.move_ms == float("inf"):
             return 0.0
         return min(1.0, (self._now() - st["start_ms"]) / self.move_ms)
+
+
+# ============================================================================
+#             加药系统虚拟模型（K24 流量计 + RS485 比例调节阀）
+# ============================================================================
+# 寄存器口径与 devices.DosingFlowMeter / devices.DosingValve 同源（两份
+# PDF：3806312842K24 Modbus 协议 + MODBUS RTU 协议 V1.3）。sim 下挂
+# make_rtu 的对应 bus，业务层（真实设备类）原样跑。
+
+class VirtualDosingFlowMeter(object):
+    """K24 加药流量计的寄存器模型。
+
+    [寄存器映射] 0x0000~0x0019 按规格 §3.3 建模：
+        0x0000 地址(1)  0x0001 波特率(2)   0x0003 产品信息(2)
+        0x0005 硬件信息(2) 0x0007 软件信息(2) 0x0009 计量值(2)
+        0x000B 班累(2)  0x000D 总累(2)     0x000F 平均流速(2)
+        0x0011 单价(1)  0x0012 单位(1)     0x0013 系数(1)
+        0x0014 校正脉冲(1) 0x0015 时间戳(2) 0x0017 瞬时流速(2)
+        0x0019 时间单位(1)
+      32 位量**高字在前**（设备层 _long32 同款拼法）；产品信息按规格 §0
+      示例填 0x0114/0x2C01 → 设备层解出 "K24-0114-2C01"。
+
+    [累加口径] 计量值/班累/总累按时间累加（瞬时流速 L/min × 经过时间）；
+    每 60s 至少涨 0.001 L（防"恒 0 看不出在跳数"）。平均流速≈瞬时流速；
+    时间戳随时间递增（Unix 秒）。单价 500（=5.00）、单位 3（=L）、
+    系数 1000（=1.000）、校正脉冲 5000、时间单位 0（分钟）。
+
+    [瞬时流速基准] 缺省 2.27 L/min（规格 §3.3），可按配置 dosing_sim_flow
+    覆盖（app 装配处传 cfg）。
+
+    [wants_poll_clock] 累加按**设备 poll 的墙钟**推进（VirtualVfd/
+    VirtualSmartValve 同款，不随总线事务走——一拍多帧会把"秒"缩水）。
+    """
+
+    #: 声明走墙钟节拍（master 的事务 _tick 跳过本模型）。
+    wants_poll_clock = True
+
+    #: 瞬时流速基准（L/min）。规格 §3.3 口径。
+    BASE_INSTANT = 2.27
+    #: 单价/单位/系数/脉冲/时间单位的缺省寄存器值（§3.3）。
+    PRICE_RAW = 500
+    UNIT_CODE = 3
+    COEFFICIENT_RAW = 1000
+    PULSE_RAW = 5000
+    TIME_UNIT_MIN = 0
+    #: 产品/硬件/软件信息（产品 = 规格示例 0x01142C01）。
+    PRODUCT_WORDS = (0x0114, 0x2C01)
+    HARDWARE_WORDS = (0x0100, 0x0001)
+    SOFTWARE_WORDS = (0x0102, 0x0007)
+    #: 累加最小可见步进（L/60s）：长期零流量口径下保证"每分钟至少涨一格"。
+    MIN_DOSE_PER_MIN = 0.001
+    #: 累加精度吸住余量（L）：总累/班累保留 3 位小数（/1000 口径）。
+    _EPS = 1e-9
+
+    def __init__(self, base_instant=None, unit=7):
+        self.base_instant = (self.BASE_INSTANT if base_instant is None
+                             else max(0.0, float(base_instant)))
+        self.unit = int(unit)
+        self.instant = self.base_instant
+        self._dose = 0.0
+        self._shift = 0.0
+        self._total = 0.0
+        #: 时间戳基准（Unix 秒）：随墙钟递增（虚拟模型没有真实日历，
+        #: 用真实 time.time() 起步，读数时按流逝时间推进）。
+        self._ts0 = time.time()
+        self._elapsed_s = 0.0        #: 建模以来的累计秒（时间戳 = 基准 + 它）
+        self._last_ms = time.monotonic() * 1000.0
+
+    # ---- 时间推进（墙钟口径）----
+    def _advance(self):
+        now_ms = time.monotonic() * 1000.0
+        dt_min = max(0.0, (now_ms - self._last_ms) / 60000.0)
+        dt_s = max(0.0, (now_ms - self._last_ms) / 1000.0)
+        self._last_ms = now_ms
+        if dt_min <= 0.0:
+            return
+        self.instant = self.base_instant
+        # 累加量 = max(流速积分, 时间比例的最小步进)——"每 60s 至少涨
+        # 0.001 L"的规格口径（防恒 0 看不出在跳数）。
+        add = max(self.instant * dt_min, self.MIN_DOSE_PER_MIN * dt_min)
+        self._dose += add
+        self._shift += add
+        self._total += add
+        self._elapsed_s += dt_s
+
+    def on_access(self):
+        """被访问时推进累加（VirtualMultiMaster.advance_ms 的墙钟驱动）。"""
+        self._advance()
+
+    # ---- 寄存器视图 ----
+    def _regs(self):
+        """组装 0x0000~0x0019 全量寄存器视图（read 按地址截取）。"""
+        self._advance()
+        ts = int(self._ts0 + self._elapsed_s) & 0xFFFFFFFF
+        dose = int(round(self._dose * 1000.0)) & 0xFFFFFFFF
+        shift = int(round(self._shift * 1000.0)) & 0xFFFFFFFF
+        total = int(round(self._total * 1000.0)) & 0xFFFFFFFF
+        avg = int(round(self.instant * 100.0)) & 0xFFFFFFFF
+        inst = int(round(self.instant * 100.0)) & 0xFFFFFFFF
+
+        def w32(v):
+            return ((v >> 16) & 0xFFFF, v & 0xFFFF)
+
+        d_hi, d_lo = w32(dose)
+        s_hi, s_lo = w32(shift)
+        t_hi, t_lo = w32(total)
+        a_hi, a_lo = w32(avg)
+        i_hi, i_lo = w32(inst)
+        ts_hi, ts_lo = w32(ts)
+        p0, p1 = self.PRODUCT_WORDS
+        h0, h1 = self.HARDWARE_WORDS
+        w0, w1 = self.SOFTWARE_WORDS
+        return {
+            0x0000: self.unit & 0xFFFF,
+            0x0001: 9600 & 0xFFFF,          # 波特率高字（9600 < 65536）
+            0x0002: 0,
+            0x0003: p0 & 0xFFFF,
+            0x0004: p1 & 0xFFFF,
+            0x0005: h0 & 0xFFFF,
+            0x0006: h1 & 0xFFFF,
+            0x0007: w0 & 0xFFFF,
+            0x0008: w1 & 0xFFFF,
+            0x0009: d_hi, 0x000A: d_lo,     # 计量值 /1000
+            0x000B: s_hi, 0x000C: s_lo,     # 班累 /1000
+            0x000D: t_hi, 0x000E: t_lo,     # 总累 /1000
+            0x000F: a_hi, 0x0010: a_lo,     # 平均流速 /100
+            0x0011: self.PRICE_RAW,         # 单价 /100
+            0x0012: self.UNIT_CODE,         # 单位码
+            0x0013: self.COEFFICIENT_RAW,   # 系数 /1000
+            0x0014: self.PULSE_RAW,         # 校正脉冲
+            0x0015: ts_hi, 0x0016: ts_lo,   # 时间戳（Unix 秒）
+            0x0017: i_hi, 0x0018: i_lo,     # 瞬时流速 /100
+            0x0019: self.TIME_UNIT_MIN,     # 时间单位 0=分钟
+        }
+
+    # ---- 寄存器读写 ----
+    def read(self, function, address, count):
+        if function != 3:
+            raise KeyError("K24 只支持 FC03，收到 FC%02d" % function)
+        regs = self._regs()
+        out = []
+        for i in range(count):
+            addr = address + i
+            if not 0x0000 <= addr <= 0x0019:
+                # 变量表之外的地址回 0（真机对"有但不用"的寄存器也回 0；
+                # 抛异常会把整拍读失败，规格 §3.3 的信息区容错没法验证）。
+                out.append(0)
+            else:
+                out.append(regs.get(addr, 0))
+        return out
+
+    def write_single(self, function, address, value):
+        # 读为主（本批不暴露远程写）；单价/单位等 R/W 寄存器写进来只改
+        # 模型内存值，不落盘（真机口径：写非易失参数要掉电保存）。
+        if function != 6:
+            raise KeyError("K24 只支持 FC06 写单，收到 FC%02d" % function)
+        if not 0x0000 <= address <= 0x0019:
+            raise KeyError("K24 地址越界 0x%04X" % address)
+
+
+class VirtualDosingValve(object):
+    """RS485 比例调节阀的寄存器模型（0~90° 角度控制）。
+
+    [寄存器口径] 与 devices.DosingValve 同源（MODBUS RTU 协议 V1.3）：
+      FC03 读 0x0003 ×1 → 当前位置 raw（0~9000，变比 100）；
+      FC06 写 0x0001 → 目标位置 raw（0~9000 = 0~90.00°）；
+      FC02 读 0x0002 ×1 → 地址位（恒 1，协议的"站号回显"位）。
+
+    [行程时间] 按 10s 走完 90°（0.09°/ms 等价）：写完目标瞬间到位的话
+    「动作中」与「20s 超时」两条分支永远走不到（VirtualSmartValve 同款
+    理由）。on_access 按真实经过时间推进；到目标 0.05° 内吸住。
+    """
+
+    #: 声明走墙钟节拍（master 的事务 _tick 跳过本模型）。
+    wants_poll_clock = True
+
+    #: 满量程原始值（9000 = 90.00°）。
+    RAW_FULL = 9000
+    #: 到位判定余量（°）：与目标差 ≤0.05° 视为吸住。
+    ARRIVED_EPS_DEG = 0.05
+
+    def __init__(self, unit=8, travel_ms=10000):
+        self.unit = int(unit)
+        self.raw = 0                  #: 当前位置（0..9000）
+        self.target_raw = 0           #: 目标位置（0..9000）
+        #: 满行程时间（毫秒；0→9000 全程）。≤0 = 瞬时到位（压联调时长用）。
+        self.travel_ms = max(0.0, float(travel_ms))
+        self._last_ms = time.monotonic()
+
+    # ---- 行程推进 ----
+    def on_access(self):
+        """按真实经过的时间把 raw 向 target_raw 推进（每 100ms 一拍，
+        VirtualMultiMaster.advance_ms 驱动——wants_poll_clock 口径）。"""
+        now = time.monotonic()
+        dt_ms = max(0.0, (now - self._last_ms) * 1000.0)
+        self._last_ms = now
+        span = abs(self.target_raw - self.raw)
+        if span <= self.ARRIVED_EPS_DEG * 100.0:
+            self.raw = self.target_raw
+            return
+        # 全程 travel_ms 的匀速步进；travel_ms<=0 = 瞬时到位
+        step = span if self.travel_ms <= 0.0 else \
+            9000.0 * dt_ms / self.travel_ms
+        if self.raw < self.target_raw:
+            self.raw = min(self.target_raw, self.raw + step)
+        else:
+            self.raw = max(self.target_raw, self.raw - step)
+        if abs(self.raw - self.target_raw) <= self.ARRIVED_EPS_DEG * 100.0:
+            self.raw = self.target_raw            # 吸住，不无限逼近抖动
+
+    # ---- 寄存器读写 ----
+    def read(self, function, address, count):
+        if function == 2 and address == 2:
+            # FC02 0x0002 = 地址位（规格 §3.3：恒 1——"从站在位"指示）。
+            return [1] * max(1, count)
+        if function == 3 and address == 3:
+            if count != 1:
+                raise KeyError("调节阀 FC03 只支持 1 个寄存器，收到 %d"
+                               % count)
+            return [int(self.raw) & 0xFFFF]
+        raise KeyError("调节阀不支持 fc=%d addr=0x%04X" % (function, address))
+
+    def write_single(self, function, address, value):
+        if function != 6 or address != 1:
+            raise KeyError("调节阀只支持 FC06 写 0x0001，收到 fc=%d "
+                           "addr=0x%04X" % (function, address))
+        v = max(0, min(self.RAW_FULL, int(value)))
+        self.target_raw = v
 
 
 # ============================================================================

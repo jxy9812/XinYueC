@@ -219,7 +219,7 @@ if(EXISTS "${XLSX_BRIDGE_SRC}")
         COMMENT "拷贝 xlsx_bridge 动态库 -> client_py/hsfsrv_client/bin/")
 endif()
 
-# ==================== hsb_bridge（桌面客户端本机能力：WiFi + 屏幕电源）====================
+# ==================== hsb_bridge（桌面客户端本机能力：WiFi + 屏幕电源 + 关机/重启）====================
 # 高速过滤器 Python 客户端的「WiFi 网络设置」与「窗口设置·屏幕休眠」两块界面
 # 只在本机生效：WiFi 走框架的 XNetworkWiFi（值语义 + 无线会话），熄屏/唤醒
 # 走框架的 XPlatformPower（平台电源契约）。本目标把这两层的对象式 API 折成

@@ -119,10 +119,10 @@ class HealthEntry(object):
     """设备健康条目（值语义，可整体比对判断「是否变化」）。"""
 
     __slots__ = ("name", "kind", "side", "health", "error", "online",
-                 "run_state", "text", "addr")
+                 "run_state", "text", "addr", "disabled")
 
     def __init__(self, name, kind, side, health, error, online, run_state, text,
-                 addr=""):
+                 addr="", disabled=False):
         self.name = name
         self.kind = kind
         self.side = side
@@ -136,15 +136,24 @@ class HealthEntry(object):
         #: 第一件事就是确认"这台设备到底配在哪个口/哪个 IP"，原来只能翻
         #: 配置文件。空串表示该设备没有可报的连接参数。
         self.addr = addr
+        #: [停用标志 2026-12-03 用户口径「关闭采集后，不再检测是否离线，
+        #: 显示禁用」] True = 该设备被采集开关关掉（health 维持 OFFLINE、
+        #: text="已停用" 只为对外兼容；**disabled 才是"停用"的权威标志**）
+        #: ⇒ 健康边沿不写离线/恢复告警、客户端状态列显示「禁用」而非
+        #: 「离线」、离线计数不计它。未装配（非停用）条目保持 False。
+        self.disabled = bool(disabled)
 
     def key(self):
         """变化比对用的元组（避开对象身份，纯值比较）。
 
         [必须含 addr] 否则改了配置里的 IP/站号，健康快照的 seq 不变，
         客户端不会重绘 —— 界面会一直显示旧地址。
+        [必须含 disabled] 停用/启用切换要触发 seq 前进 ⇒ 客户端重绘
+        状态列（「离线」↔「禁用」）。
         """
         return (self.name, self.kind, self.side, self.health, self.error,
-                self.online, self.run_state, self.text, self.addr)
+                self.online, self.run_state, self.text, self.addr,
+                self.disabled)
 
 
 class JogWatch(object):
@@ -175,6 +184,78 @@ def turbidity_enabled(cfg, idx):
     if per is not None:
         return bool(per)
     return bool(getattr(cfg, "enable_turbidity", True))
+
+
+def _valid_host_text(text):
+    """IPv4/IPv6 字面量或合法主机名（RFC 1123 简化）。
+
+    [用户口径 2026-12-04「ip 和端口输入后要验证是否合法」] Modbus TCP
+    模块地址写错时表现为"设备一直离线"，很难和接线问题区分 ⇒ SET 时
+    fail-closed 明确拒（空白/带空格/拼音点/段值越界都不收）。主机名按
+    标签校验（字母数字与连字符，标签首尾不能是连字符）。
+    """
+    import ipaddress
+    t = str(text or "").strip()
+    if not t or len(t) > 253 or any(ch.isspace() for ch in t):
+        return False
+    try:
+        ipaddress.ip_address(t)
+        return True
+    except ValueError:
+        pass
+    if t.endswith("."):
+        t = t[:-1]
+    for lab in t.split("."):
+        if not (1 <= len(lab) <= 63):
+            return False
+        if not re.match(r"^[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?$", lab):
+            return False
+    return True
+
+
+def _parse_unit_id(value, key):
+    """站号必须是 1~247 的整数（bool 不算）；坏值抛 ValueError。"""
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValueError("%s 需要整数站号（%d~%d）"
+                         % (key, proto.CFG_UNIT_MIN, proto.CFG_UNIT_MAX))
+    if not (proto.CFG_UNIT_MIN <= value <= proto.CFG_UNIT_MAX):
+        raise ValueError("%s 超出范围（%d~%d）"
+                         % (key, proto.CFG_UNIT_MIN, proto.CFG_UNIT_MAX))
+    return int(value)
+
+
+def _auto_vc_view(mode_cfg, dev):
+    """一个模式里某台调节阀的**生效**控制配置（缺键/坏值回缺省）。
+
+    只做展示/运行期读取的归一化；SET 的校验在 _h_config_set 的 auto 分支
+    （失败要整包回滚，不能在这里悄悄夹）。
+    """
+    dflt = proto.default_valve_control(dev)
+    sub = ((mode_cfg or {}).get(proto.AUTO_VC_KEY) or {}).get(dev)
+    out = dict(dflt)
+    if not isinstance(sub, dict):
+        return out
+    mode = str(sub.get(proto.AUTO_VC_MODE, out[proto.AUTO_VC_MODE]) or "")
+    if mode not in (proto.AUTO_VC_MODE_FIXED, proto.AUTO_VC_MODE_FLOW):
+        mode = proto.AUTO_VC_MODE_FIXED
+    out[proto.AUTO_VC_MODE] = mode
+    for key, lo, hi in ((proto.AUTO_VC_OPEN_PCT,
+                         proto.AUTO_VC_OPEN_PCT_MIN,
+                         proto.AUTO_VC_OPEN_PCT_MAX),
+                        (proto.AUTO_VC_FLOW_SET,
+                         proto.AUTO_VC_FLOW_SET_MIN,
+                         proto.AUTO_VC_FLOW_SET_MAX),
+                        (proto.AUTO_VC_KP, proto.AUTO_VC_GAIN_MIN,
+                         proto.AUTO_VC_GAIN_MAX),
+                        (proto.AUTO_VC_KI, proto.AUTO_VC_GAIN_MIN,
+                         proto.AUTO_VC_GAIN_MAX),
+                        (proto.AUTO_VC_KD, proto.AUTO_VC_GAIN_MIN,
+                         proto.AUTO_VC_GAIN_MAX)):
+        try:
+            out[key] = max(lo, min(hi, float(sub.get(key, dflt[key]))))
+        except (TypeError, ValueError):
+            out[key] = dflt[key]
+    return out
 
 
 def _cfg_obj_snapshot(obj):
@@ -237,6 +318,21 @@ def strict_bool(value, key):
     if isinstance(value, int) and value in (0, 1):
         return bool(value)
     raise ValueError("%s 需要布尔值（true/false）" % key)
+
+
+def _sv_cfg_item_poll_ms(item):
+    """cfg 智能执行器条目的**逐台轮询周期**（int 毫秒；GET 回显用）。
+
+    正常路径 items 经 config.load 归一（恒带合法 poll_ms）；这里兜底
+    （缺/非法/越界回缺省 500），别让一份手改坏掉的 cfg 把 GET 弄炸。
+    """
+    poll = item.get("poll_ms") if isinstance(item, dict) else None
+    if isinstance(poll, bool) or not isinstance(poll, int):
+        return proto.SMART_VALVE_POLL_MS_DEF
+    if not proto.SMART_VALVE_POLL_MS_MIN <= poll \
+            <= proto.SMART_VALVE_POLL_MS_MAX:
+        return proto.SMART_VALVE_POLL_MS_DEF
+    return poll
 
 
 #: 「载荷里没带这个键」的哨兵（False/None 都是合法值，不能用它们判缺键）。
@@ -306,6 +402,10 @@ class App(object):
     #: 泵状态只在开关时变，500ms 一拍已远超需要。
     TURBIDITY_PUSH_MS = 500
     PUMP_PUSH_MS = 500
+    #: 智能执行器推送节拍：阀位是慢变量（真机满行程约 9s），500ms 足够。
+    SMART_VALVE_PUSH_MS = 500
+    #: 加药两台的推送节拍：流量/阀位都是慢变量，500ms 足够（与浊度/泵同档）。
+    DOSING_PUSH_MS = 500
     #: 数字量没有模拟量的「慢变量」特性，跟基准节拍即可。
 
     #: 陈旧阈值（毫秒）：超过即判数据失效。
@@ -324,6 +424,16 @@ class App(object):
         #: 业务日志入口 = 原始回调 + SQLite 落盘旁路（库未开时旁路为空操作）。
         self._log = self._log_with_store
         self.server = None
+        #: [采集连接参数 2026-12-04] 本包 SET 里改过 串口号/波特率/IP/端口？
+        #: handler 每包重置，应用后据此决定是否重建采集栈（stop→build→start）。
+        #: 构造期初始化：直接调 _cfg_set_collect_key 的路径（测试/脚本）也
+        #: 不会 AttributeError。
+        self._collect_conn_dirty = False
+        #: [PID 自动整定 2026-12-05] 整定进行中标记（禁切自动/禁启动）。
+        self._autotune_busy = False
+        self._autotune_dev = ""
+        #: 最近一次整定结果（按 device 存；status 查询用；服务端重启清空）。
+        self._autotune_result = {}
 
         # ---- 设备集合 ----
         self.vfd = None            # VfdM512 或 None
@@ -331,6 +441,15 @@ class App(object):
         self.flowmeter = None      # FlowMeter 或 None
         #: 浊度仪列表（[TurbidityMeter, ...]，共 2 台）
         self.turbidity = []
+        #: 智能执行器列表（**与 cfg.smart_valve_items 按下标一一对位**）：
+        #: 启用项 = devices.SmartValve；停用项 = **None 占位**（健康条目照出
+        #: 「已停用」、快照 ready=false，条目不消失也不错位）。2026-12-02。
+        self.smart_valves = []
+        #: 加药流量计（K24，485 Modbus-RTU；2026-12-03 接入）。装配恒建
+        #: 对象，enabled 只门控轮询与控制（与浊度/智能执行器同口径）。
+        self.dosing_flow = None
+        #: 加药调节阀（RS485 比例调节阀；同上口径）。
+        self.dosing_valve = None
         #: 进水泵组（数字量模块上的一路 DO，只有输出无反馈）
         self.pump_bank = None
         self.analog = None
@@ -348,16 +467,10 @@ class App(object):
         self._camera_status = {"online": False, "frames": 0, "error": ""}
 
         # ---- 推送闸 ----
-        self._gates = {
-            proto.TOPIC_VFD_STATUS: [],
-            proto.TOPIC_AI_STATUS: [PushGate(self.AI_PUSH_MS)],
-            proto.TOPIC_TEMPHUM_STATUS: [],
-            proto.TOPIC_FLOWMETER_STATUS: [],
-            proto.TOPIC_TURBIDITY_STATUS: [],
-            proto.TOPIC_PUMP_STATUS: [],
-            proto.TOPIC_DIGITAL_STATUS: [],
-            proto.TOPIC_VALVE_STATUS: [],
-        }
+        # [2026-12-04 抽出] 连接参数变更要走 rebuild_devices()（关连接→
+        # 重装配→起轮询）⇒ build_devices 必须**幂等**：append 类闸每组
+        # 重置一次，否则重建后同一设备攒两道闸、推送间隔被砍半。
+        self._reset_gates()
 
         # ---- 健康 ----
         self._health_seq = 0
@@ -396,6 +509,13 @@ class App(object):
         #: [为什么不用"已取过基线"标志] 启动就带着故障**也要报**（那是真故障，
         #:  设备带着故障上线必须让人看见）⇒ 首帧与后续同口径。
         self._vfd_faulted = False
+        #: 智能执行器故障状态（按 index 记上一拍是否故障；边沿判定用；
+        #: 2026-12-03）。首拍记基线——但启动就带着故障**也要报**（同 VFD
+        #: 口径：设备带着故障上线必须让人看见）。
+        self._sv_faulted = {}
+        #: 加药调节阀故障状态（上一拍；边沿判定用；2026-12-05 与进水
+        #: 调节阀同口径）。None = 还没看过（首拍记基线，带故障也报）。
+        self._dv_faulted = None
         #: 「进水泵开着且流量计报空管」这件事**成立**的时刻（单调毫秒；
         #: 0 = 当前不成立）。持续超过配置的超时 ⇒ 保护动作。
         self._protect_since_ms = 0
@@ -409,6 +529,21 @@ class App(object):
         #: [压力1/2 过高保护 2026-11-25] 各路压力**连续**超过上限的起始时刻。
         self._press1_high_since_ms = 0
         self._press2_high_since_ms = 0
+
+        # ---- 设备掉线保护（device_guard；2026-12-03 新增）----
+        #: 各设备上一拍是否"掉线"（键 = proto.DEVICE_GUARD_DEVICE_KEYS；
+        #: 值 = bool）⇒ **边沿**判定用（正常→掉线才发告警，掉线挂着不重发）。
+        self._dg_offline = {}
+        #: 掉线时触发了「停机 + 锁存」的设备键（恢复日志只对它们记——
+        #: 仅当之前因它锁过才说"报警仍锁存"；解锁仍只走人工复位）。
+        self._dg_latched = set()
+        #: 掉线保护**基线是否已建立**。首拍只记基线不发告警——服务端刚起
+        #: 时各设备普遍还没上报第一帧（health 恒 STALE/OFFLINE），那不是
+        #: "新发生的掉线"；每拍都当边沿会把每次重启灌成 N 条假告警（e2e
+        #: 实测抓到：alarm_history/home_overview 的报警表断言被启动噪音
+        #: 打红）。与 _health_tick / _flowmeter_alarm_step 的首拍基线口径
+        #: 一致：启动那一刻就异常的老状态不记事件，之后的**变化**才记。
+        self._dg_primed = False
 
         # ---- 采集任务 ----
         self._poll_tasks = []
@@ -437,6 +572,10 @@ class App(object):
         self.auto_controller = autocontrol.AutoController(
             self.auto_ctx, log=self._log_as(proto.LOG_CAT_AUTO),
             on_reset=self._on_field_reset)
+        # [设备掉线保护 2026-12-03] 启动闸注入：block=True 且当前掉线的
+        # 设备 ⇒ start_preconditions 拒启动（远程 op=1 / 现场启动按钮 /
+        # 启动灯 ready 三处同源，见 autocontrol.start_preconditions）。
+        self.auto_controller.set_offline_block_fn(self._offline_block_text)
 
     # ==================================================================
     #                          装配 / 拆除
@@ -487,6 +626,13 @@ class App(object):
         if sim:
             self._log("虚拟设备模式：master 换成内存寄存器模型"
                       "（真实设备不碰，业务层全为真实实现）")
+        # [幂等 2026-12-04] 连接参数变更后要 rebuild_devices()（本函数二次
+        # 调用）：设备列表/推送闸都必须先清 —— 否则 turbidity/smart_valves/
+        # digital 会越攒越多、推送闸被重复挂。
+        self.turbidity = []
+        self.smart_valves = []
+        self.digital = []
+        self._reset_gates()
 
         # [关键] 同一条 485 上的多个从站必须**共用一个主站**。
         # 串口是排他资源：每台设备各建一个 RtuMaster 就会互相抢口
@@ -517,19 +663,113 @@ class App(object):
         def turb_count(idx):
             return turb_counts[idx] if idx < len(turb_counts) else None
 
-        def make_rtu(unit_id, bus="a"):
+        def mount_smart_valves(models):
+            """把**启用的**智能执行器模型挂进该路虚拟总线的从站表（--sim）。
+
+            [为什么放 make_rtu 里] 执行器挂哪条 485 逐台可配（cfg 条目的
+            bus 键），装配在 make_rtu 建该路 master 时才知道——挂错路就
+            永远读不到（路 A 115200 / 路 B 9600，波特率对不上）。
+
+            [站号冲突明确记日志 + 跳过挂载] 同一条虚拟总线上两台从站同号
+            = 后挂的会把先挂的**静默覆盖**（老 sim 的浊度站2 覆盖变频器
+            站2 实锅同款）⇒ 绝不覆盖；但也不为配置冲突炸掉整个服务端
+            （现场可能先改了别的设备站号）——响亮记一条日志、跳过该台
+            挂载。后果是该执行器读不到（健康表「从站失联」+ 日志有记录），
+            与真机"两台从站同号互相踢"的表现一致，fail-closed 不装死。
+            """
+            if not bool((getattr(self.cfg, "smart_valves", None)
+                         or {}).get("enabled", False)):
+                return
+            travel = getattr(self.cfg, "sim_smart_valve_travel_ms", 10000)
+            for i, item in enumerate(self.cfg.smart_valve_items):
+                if not item.get("enabled", True):
+                    continue          # 停用的台不建模（读它只会超时，同浊度）
+                unit = item.get("unit")
+                if unit is None or unit in models:
+                    self._log(
+                        "智能执行器%d（%s）站号 %s 与该总线既有从站冲突"
+                        "（%s）：本台不建模（改 smart_valves 的 unit 后重启）"
+                        % (i + 1, item.get("name"), unit, sorted(models)))
+                    continue
+                models[unit] = virtualdev.VirtualSmartValve(
+                    unit=unit, travel_ms=travel)
+
+        def mount_dosing(models, bus):
+            """把**启用且配置在该 bus 上**的加药两台模型挂进该路虚拟总线。
+
+            [bus/unit 从 cfg.dosing 来] 缺省 路 B · 站 7（流量计）/ 站 8
+            （调节阀），只由配置文件改（规格 §1）。挂载与 smart_valves
+            同口径：站号冲突响亮记日志 + 跳过（绝不静默覆盖——老 sim 的
+            浊度站2 覆盖变频器站2 实锅同款），停用台不建模（读它只会超时，
+            与真机"没接"表现一致）。sim 瞬时流速基准走 cfg.dosing_sim_flow
+            （可配旋钮；缺省 2.27 L/min）。
+
+            [必须按 bus 过滤 2026-12-03 复核实锅] make_rtu 建**每一条**总线
+            时都会调用本函数；不比较 cfg 里的 bus ⇒ 两台模型会被同时挂到
+            路 A 与路 B（规格 §3.3 要求"挂到对应 bus"）——副作用是另一条
+            总线上若恰有同站号设备会误报"站号冲突"，且模型重复挂载。
+            设备侧 master 工厂本来就按 bus 取线（make_dosing_*_master），
+            模型侧必须与之一致。
+            """
+            dosing = getattr(self.cfg, "dosing", None) or {}
+            flow_cfg = dosing.get("flow") or {}
+            valve_cfg = dosing.get("valve") or {}
+            if bool(flow_cfg.get("enabled", True)) \
+                    and str(flow_cfg.get("bus") or "b") == bus:
+                unit = flow_cfg.get("unit", 7)
+                if unit is None or unit in models:
+                    self._log("加药流量计站号 %s 与该总线既有从站冲突"
+                              "（%s）：本台不建模（改 dosing.flow.unit 后重启）"
+                              % (unit, sorted(models)))
+                else:
+                    models[unit] = virtualdev.VirtualDosingFlowMeter(
+                        base_instant=getattr(self.cfg, "dosing_sim_flow",
+                                             None), unit=unit)
+            if bool(valve_cfg.get("enabled", True)) \
+                    and str(valve_cfg.get("bus") or "b") == bus:
+                unit = valve_cfg.get("unit", 8)
+                if unit is None or unit in models:
+                    self._log("加药调节阀站号 %s 与该总线既有从站冲突"
+                              "（%s）：本台不建模（改 dosing.valve.unit 后重启）"
+                              % (unit, sorted(models)))
+                else:
+                    models[unit] = virtualdev.VirtualDosingValve(
+                        unit=unit, travel_ms=getattr(
+                            self.cfg, "sim_dosing_valve_travel_ms", 10000))
+
+        def make_rtu(unit_id, bus="a", dev=None, port=None, baudrate=None):
             """取（必要时创建）该串口的主站。
 
             :param bus: "a"=变频器/温湿度那条（115200），
                         "b"=流量计/浊度仪那条（9600）。
+            :param dev: 485 设备键（vfd/temphum/turbidity1/turbidity2/
+                        flowmeter/dosing_flow/dosing_valve）。给了它 ⇒ 该设备
+                        **逐台连接覆盖**（cfg.device_serial）优先，缺键才用
+                        总线缺省 —— 远端设置改过串口/波特率的设备走这条。
+            :param port: 显式串口号（智能执行器逐台覆盖用；非 None 时优先于
+                        dev/bus 缺省）。
+            :param baudrate: 显式波特率（同上）。
 
             [为什么 bus 必须显式传] 两条线速率不同，共用一个 master 会让
             9600 的设备被按 115200 访问 —— 现象是"从站全不通"。
             cfg.serial / cfg.serial_b 各自带 port 与 baudrate，key 里带上
             它们，两条线就不会串。
+
+            [缓存键 = 生效的 (port, baudrate)]（2026-12-04 逐设备覆盖）
+            远端把两台设成同一个口+同一个波特率时它们**自动共用**一个
+            主站；设成不同口则各建一个（各自 open 自己的串口）。SET 侧
+            已拦「同口不同波特率」（否则第二个 open 直接失败）。
             """
             c = self.cfg.serial_b if bus == "b" else self.cfg.serial
-            key = (c.port, c.baudrate)
+            if port is not None:
+                port = str(port)
+                baudrate = int(baudrate if baudrate is not None
+                               else c.baudrate)
+            elif dev is not None:
+                port, baudrate = self.cfg.device_serial(dev)
+            else:
+                port, baudrate = c.port, c.baudrate
+            key = (port, baudrate)
             master = rtu_masters.get(key)
             if master is None:
                 if sim:
@@ -588,6 +828,12 @@ class App(object):
                                     temp_wobble_c=(sim_twob[idx]
                                                    if idx < len(sim_twob)
                                                    else None))
+                        # [智能执行器（路 B，缺省挂法）] bus="a" 的台走下方
+                        # else 支同款调用；站号冲突在挂载处明确报错。
+                        mount_smart_valves(models)
+                        # [加药两台（路 B）] 只挂 cfg 里 bus="b" 的台
+                        # （mount_dosing 内部按 bus 过滤，另一条线不重复挂）。
+                        mount_dosing(models, "b")
                         master = virtualdev.VirtualMultiMaster(
                             models, name="虚拟485路B", log=self._log,
                             min_tx_gap_ms=c.poll_gap_ms)
@@ -602,6 +848,12 @@ class App(object):
                             self.cfg.temphum_unit_id:
                                 virtualdev.VirtualTempHum(),
                         }
+                        # [智能执行器（路 A）] 逐台 bus 可配：配了 "a" 的台
+                        # 挂 115200 这条线（站号冲突同样明确报错）。
+                        mount_smart_valves(models)
+                        # [加药两台（路 A）] 只挂 cfg 里 bus="a" 的台
+                        # （mount_dosing 内部按 bus 过滤，另一条线不重复挂）。
+                        mount_dosing(models, "a")
                         master = virtualdev.VirtualMultiMaster(
                             models, name="虚拟485路A", log=self._log,
                             min_tx_gap_ms=c.poll_gap_ms)
@@ -615,7 +867,7 @@ class App(object):
                     # [数值从 cfg 来] serial_b 缺省 poll_gap_ms=200、serial
                     # 缺省 0（config.SerialConfig 注释有据）——与上面口径
                     # 同值，但现场可经配置文件/CLI 调，不必改代码。
-                    master = RtuMaster(c.port, c.baudrate, unit_id,
+                    master = RtuMaster(port, baudrate, unit_id,
                                        c.timeout_ms / 1000.0, c.retries,
                                        self._log,
                                        min_tx_gap_ms=c.poll_gap_ms)
@@ -623,40 +875,55 @@ class App(object):
             return master
 
         def make_vfd_master():
-            return make_rtu(self.cfg.vfd_unit_id, "a")
+            return make_rtu(self.cfg.vfd_unit_id, "a", "vfd")
 
         def make_th_master():
-            return make_rtu(self.cfg.temphum_unit_id, "a")
+            return make_rtu(self.cfg.temphum_unit_id, "a", "temphum")
 
         def make_flow_master():
-            return make_rtu(self.cfg.flowmeter_unit_id, "b")
+            return make_rtu(self.cfg.flowmeter_unit_id, "b", "flowmeter")
 
-        def make_turb_master(uid):
-            return make_rtu(uid, "b")
+        def make_turb_master(uid, idx=0):
+            return make_rtu(uid, "b",
+                            "turbidity1" if idx == 0 else "turbidity2")
+
+        def make_dosing_flow_master():
+            """加药流量计的 master 工厂（bus/unit 从 cfg.dosing.flow 来）。"""
+            return make_rtu(self.cfg.dosing_flow_unit,
+                            self.cfg.dosing_flow_bus, "dosing_flow")
+
+        def make_dosing_valve_master():
+            """加药调节阀的 master 工厂（bus/unit 从 cfg.dosing.valve 来）。"""
+            return make_rtu(self.cfg.dosing_valve_unit,
+                            self.cfg.dosing_valve_bus, "dosing_valve")
 
         if self.cfg.enable_serial:
-            if self.cfg.enable_vfd:
-                self.vfd = devices.VfdM512(make_vfd_master, self.cfg.vfd_unit_id,
+            # [装配与启用解耦 2026-12-03] 路上各设备**一律建对象**：
+            # enable_vfd/enable_temphum/enable_flowmeter 只门控**轮询**
+            # （start_polling 现读开关，远程改后 restart_polling 立即生效）
+            # 与健康表（停用报「已停用」）。装配只是建对象不开口子
+            # （RtuMaster 懒建，此刻不开串口）——否则关了再开要重启服务端。
+            # [enable_serial 仍是总闸] 串口被 Modbus 从站 demo 独占时必须
+            # 能整路关掉（板上口径，既有行为不动）。
+            self.vfd = devices.VfdM512(make_vfd_master, self.cfg.vfd_unit_id,
+                                       self._log)
+            # 铭牌额定点：Hz ↔ rpm 换算依据（现场实测 50Hz ≈ 1440rpm）。
+            self.vfd.rated_rpm = self.cfg.serial.vfd_rated_rpm
+            self.vfd.rated_hz = self.cfg.serial.vfd_rated_hz
+            self.vfd.max_freq_hz = self.cfg.serial.vfd_max_hz
+            self._jog["vfd"] = JogWatch()
+            self._gates[proto.TOPIC_VFD_STATUS].append(
+                PushGate(self.VFD_PUSH_MS))
+            self.temphum = devices.TempHum(make_th_master,
+                                           self.cfg.temphum_unit_id,
                                            self._log)
-                # 铭牌额定点：Hz ↔ rpm 换算依据（现场实测 50Hz ≈ 1440rpm）。
-                self.vfd.rated_rpm = self.cfg.serial.vfd_rated_rpm
-                self.vfd.rated_hz = self.cfg.serial.vfd_rated_hz
-                self.vfd.max_freq_hz = self.cfg.serial.vfd_max_hz
-                self._jog["vfd"] = JogWatch()
-                self._gates[proto.TOPIC_VFD_STATUS].append(
-                    PushGate(self.VFD_PUSH_MS))
-            if self.cfg.enable_temphum:
-                self.temphum = devices.TempHum(make_th_master,
-                                               self.cfg.temphum_unit_id,
+            self._gates[proto.TOPIC_TEMPHUM_STATUS].append(
+                PushGate(self.TEMPHUM_PUSH_MS))
+            self.flowmeter = devices.FlowMeter(make_flow_master,
+                                               self.cfg.flowmeter_unit_id,
                                                self._log)
-                self._gates[proto.TOPIC_TEMPHUM_STATUS].append(
-                    PushGate(self.TEMPHUM_PUSH_MS))
-            if self.cfg.enable_flowmeter:
-                self.flowmeter = devices.FlowMeter(make_flow_master,
-                                                   self.cfg.flowmeter_unit_id,
-                                                   self._log)
-                self._gates[proto.TOPIC_FLOWMETER_STATUS].append(
-                    PushGate(self.FLOWMETER_PUSH_MS))
+            self._gates[proto.TOPIC_FLOWMETER_STATUS].append(
+                PushGate(self.FLOWMETER_PUSH_MS))
             # [两台独立设备 2026-11-10] 不管开关都建对象：逐台开关只门控
             # **轮询**（运行期改开关后 restart_polling 立刻生效）；停采的台
             # 在健康表里显示"已停用"，而不是整组消失。
@@ -665,82 +932,162 @@ class App(object):
                 # 站2 DCBA×4 字（同刻快照带温度，实测文档 §5.2/§5.3）。
                 # 站号本身就是 uid——全从 cfg 来，代码不写死。
                 self.turbidity.append(devices.TurbidityMeter(
-                    (lambda u=uid: make_turb_master(u)), uid,
+                    (lambda u=uid, i=idx: make_turb_master(u, i)), uid,
                     name=("进水浊度仪" if (idx + 1) == 1 else "出水浊度仪"), log=self._log,
                     byte_order=turb_order(idx),
                     read_count=turb_count(idx)))
             self._gates[proto.TOPIC_TURBIDITY_STATUS].append(
                 PushGate(self.TURBIDITY_PUSH_MS))
 
-        if self.cfg.enable_analog:
-            ai = self.cfg.analog
-            if sim:
-                master = virtualdev.make_analog_master(ai.channels, self._log)
-            else:
-                master = TcpMaster(ai.host, ai.port, ai.unit_id,
-                                   timeout=2.0, log=self._log)
-            self.analog = devices.AnalogInput(master, ai.channels, self._log)
-
-        if self.cfg.enable_digital:
-            for i, dio_cfg in enumerate(self.cfg.digital_modules):
-                if sim:
-                    # [行程时间必须传下去] 虚拟阀若"写完 DO 立刻到位"，
-                    # 状态机的「动作中」与「20s 超时报警」两条分支永远走
-                    # 不到 —— 功能存在但无法观察/验证。故把现场节奏（10s）
-                    # 与"坏阀"开关一起交给虚拟模型。
-                    master = virtualdev.make_digital_master(
-                        dio_cfg.channels,
-                        flaky_rate=getattr(self.cfg, "sim_flaky_rate", 0.0),
-                        move_ms=getattr(self.cfg, "sim_valve_move_ms", None),
-                        no_feedback=getattr(self.cfg, "sim_valve_no_feedback",
-                                            False),
-                        log=self._log)
+            # ---- 智能执行器（精小型一体化执行器，485 阀位式；2026-12-02）----
+            # [与浊度同口径] 列表与 cfg.smart_valve_items **按下标一一对位**。
+            # [装配与启用解耦 2026-12-03] items **全部建对象**（停用项不再
+            # None 占位）：enabled 只门控**轮询**（start_polling 现读开关）
+            # 与控制/健康（「已停用」条目照出）——远程 itemsEnabled 开回来
+            # 后 restart_polling 立即生效，不必重启服务端。sim 虚拟从站仍
+            # 只挂**启用的**台（停用台读它只会超时，mount_smart_valves 口径
+            # 不动）。master 懒建——首次 poll 才拿总线，同一条 485 上的多台
+            # 从站共享同一个 master，见 make_rtu 的缓存。
+            if bool((self.cfg.smart_valves or {}).get("enabled", False)):
+                for sv_i, sv_item in enumerate(self.cfg.smart_valve_items):
+                    sv_unit = sv_item.get("unit")
+                    sv_bus = sv_item.get("bus") or "b"
+                    # [逐台连接覆盖 2026-12-04] 条目里显式 port/baudrate
+                    # （远端 itemSerialPorts/itemBaudrates 写入）优先。
+                    _sv_port = sv_item.get("port")
+                    _sv_baud = sv_item.get("baudrate")
+                    sv_dev = devices.SmartValve(
+                        (lambda u=sv_unit, b=sv_bus, p=_sv_port,
+                                bd=_sv_baud:
+                         make_rtu(u, b, port=p, baudrate=bd)),
+                        sv_unit, bus=sv_bus,
+                        name=sv_item.get("name") or "智能执行器",
+                        move_timeout_ms=self.cfg.smart_valve_move_timeout_ms,
+                        log=self._log,
+                        # [逐台周期 2026-12-03] 每台自己的轮询周期
+                        # （items[i]["poll_ms"]；缺键兜底 500）。
+                        poll_ms=sv_item.get("poll_ms",
+                                            proto.SMART_VALVE_POLL_MS_DEF))
+                    # 设备对象的 enabled 标志与配置条目同步（health() 的
+                    # 「未配置」分支与快照「已停用」占位共用它）。
+                    sv_dev.enabled = bool(sv_item.get("enabled", True))
+                    self.smart_valves.append(sv_dev)
+                ready_n = sum(1 for d in self.smart_valves
+                              if d is not None and d.enabled)
+                if ready_n:
+                    addrs = ["站%s/%s" % (it.get("unit"), it.get("bus"))
+                             for it, d in zip(self.cfg.smart_valve_items,
+                                              self.smart_valves)
+                             if d is not None and d.enabled]
+                    self._log("智能执行器：已装配 %d/%d 台（%s；stop=<1999 立即停）"
+                              % (ready_n, len(self.smart_valves),
+                                 "、".join(addrs)))
                 else:
-                    master = TcpMaster(dio_cfg.host, dio_cfg.port,
-                                       dio_cfg.unit_id,
-                                       timeout=dio_cfg.timeout_s,
-                                       log=self._log)
-                dev = devices.DigitalIo(master, dio_cfg.name,
-                                        channels=dio_cfg.channels,
-                                        publish=dio_cfg.publish,
-                                        log=self._log)
-                self.digital.append(dev)
-                self._gates[proto.TOPIC_DIGITAL_STATUS].append(
-                    PushGate(self.DIGITAL_PUSH_MS))
+                    self._log("智能执行器：全部停用（健康表保留「已停用」条目）")
+
+            # ---- 加药系统（K24 流量计 + 比例调节阀；2026-12-03）----
+            # [装配与启用解耦] 对象恒建（enabled 只门控轮询与控制，与浊度/
+            # 智能执行器同口径）：远程 collect SET 开回来后 restart_polling
+            # 立即生效，不必重启服务端。sim 下虚拟从站仍只挂**启用的**台
+            # （mount_dosing 口径）。master 懒建——首次 poll 才拿总线。
+            _df = self.cfg.dosing.get("flow") or {}
+            _dv = self.cfg.dosing.get("valve") or {}
+            self.dosing_flow = devices.DosingFlowMeter(
+                make_dosing_flow_master, self.cfg.dosing_flow_unit,
+                bus=self.cfg.dosing_flow_bus, name="加药流量计",
+                log=self._log)
+            self.dosing_flow.enabled = bool(_df.get("enabled", True))
+            self._gates[proto.TOPIC_DOSING_FLOW_STATUS] = [
+                PushGate(self.DOSING_PUSH_MS)]
+            self.dosing_valve = devices.DosingValve(
+                make_dosing_valve_master, self.cfg.dosing_valve_unit,
+                bus=self.cfg.dosing_valve_bus, name="加药调节阀",
+                move_timeout_ms=20000, log=self._log,
+                poll_ms=self.cfg.dosing_valve_poll_ms)
+            self.dosing_valve.enabled = bool(_dv.get("enabled", True))
+            self._gates[proto.TOPIC_DOSING_VALVE_STATUS] = [
+                PushGate(self.DOSING_PUSH_MS)]
+            if self.dosing_flow.enabled or self.dosing_valve.enabled:
+                self._log("加药系统：流量计 路%s·站%s%s / 调节阀 路%s·站%s%s"
+                          % (self.cfg.dosing_flow_bus.upper(),
+                             self.cfg.dosing_flow_unit,
+                             "" if self.dosing_flow.enabled else "（停用）",
+                             self.cfg.dosing_valve_bus.upper(),
+                             self.cfg.dosing_valve_unit,
+                             "" if self.dosing_valve.enabled else "（停用）"))
+            else:
+                self._log("加药系统：两台均停用（健康表保留「已停用」条目）")
+
+        # [装配与启用解耦 2026-12-03] 模拟量/数字量模块**一律建对象**：
+        # enable_analog/enable_digital 只门控轮询与健康表（TcpMaster 懒建，
+        # 装配不开连接）——远程改开关后 restart_polling 立即生效。
+        ai = self.cfg.analog
+        if sim:
+            master = virtualdev.make_analog_master(ai.channels, self._log)
+        else:
+            master = TcpMaster(ai.host, ai.port, ai.unit_id,
+                               timeout=2.0, log=self._log)
+        self.analog = devices.AnalogInput(master, ai.channels, self._log)
+
+        for i, dio_cfg in enumerate(self.cfg.digital_modules):
+            if sim:
+                # [行程时间必须传下去] 虚拟阀若"写完 DO 立刻到位"，
+                # 状态机的「动作中」与「20s 超时报警」两条分支永远走
+                # 不到 —— 功能存在但无法观察/验证。故把现场节奏（10s）
+                # 与"坏阀"开关一起交给虚拟模型。
+                master = virtualdev.make_digital_master(
+                    dio_cfg.channels,
+                    flaky_rate=getattr(self.cfg, "sim_flaky_rate", 0.0),
+                    move_ms=getattr(self.cfg, "sim_valve_move_ms", None),
+                    no_feedback=getattr(self.cfg, "sim_valve_no_feedback",
+                                        False),
+                    log=self._log)
+            else:
+                master = TcpMaster(dio_cfg.host, dio_cfg.port,
+                                   dio_cfg.unit_id,
+                                   timeout=dio_cfg.timeout_s,
+                                   log=self._log)
+            dev = devices.DigitalIo(master, dio_cfg.name,
+                                    channels=dio_cfg.channels,
+                                    publish=dio_cfg.publish,
+                                    log=self._log)
+            self.digital.append(dev)
+            self._gates[proto.TOPIC_DIGITAL_STATUS].append(
+                PushGate(self.DIGITAL_PUSH_MS))
 
         # ---- 电磁阀组（依赖数字量模块：DI 反馈来自它们的缓存）----
-        if self.cfg.enable_valves:
-            # 日志类别 = ctrl：本模块只记"阀命令下发/已到位/被外部改动"，
-            # 全部是控制受理事件（与 C 侧 ctrl 类的"控制受理/拒绝"同属性）。
-            self.valve_bank = valves.ValveBank(
-                self.digital, self.cfg.valve_items,
-                self._log_as(proto.LOG_CAT_CTRL),
-                move_timeout_ms=self.cfg.valve_move_timeout_ms)
-            self._gates[proto.TOPIC_VALVE_STATUS] = [
-                PushGate(self.VALVE_PUSH_MS)]
-            ready = self.valve_bank.ready_count()
-            if ready:
-                self._log("电磁阀：已装配 %d/%d 路（点位来自配置）"
-                          % (ready, proto.HSF_VALVE_COUNT))
-            else:
-                self._log("电磁阀：6 路均未配置点位（界面可见，控制不可用）")
+        # [装配与启用解耦 2026-12-03] 一律建组：enable_valves/enable_pump/
+        # enable_buttons 只门控**轮询参与与远程控制**（闸在控制 handler）、
+        # 健康表「已停用」条目；按钮组的运行期动作（按键受理/灯写）按
+        # enable_buttons 门控——见 _publish_telemetry 与 autoctx.button_station。
+        self.valve_bank = valves.ValveBank(
+            self.digital, self.cfg.valve_items,
+            self._log_as(proto.LOG_CAT_CTRL),
+            move_timeout_ms=self.cfg.valve_move_timeout_ms)
+        self._gates[proto.TOPIC_VALVE_STATUS] = [
+            PushGate(self.VALVE_PUSH_MS)]
+        ready = self.valve_bank.ready_count()
+        if ready:
+            self._log("电磁阀：已装配 %d/%d 路（点位来自配置）"
+                      % (ready, proto.HSF_VALVE_COUNT))
+        else:
+            self._log("电磁阀：6 路均未配置点位（界面可见，控制不可用）")
 
         # ---- 进水泵（同样依赖数字量模块的 DO 回显）----
-        if self.cfg.enable_pump:
-            # 日志类别 = ctrl（同电磁阀：只记泵命令下发/重复命令/外部改动）。
-            self.pump_bank = pumps_mod.PumpBank(
-                self.digital, self.cfg.pump_items,
-                self._log_as(proto.LOG_CAT_CTRL))
-            self._gates[proto.TOPIC_PUMP_STATUS] = [
-                PushGate(self.PUMP_PUSH_MS)]
-            ready = self.pump_bank.ready_count()
-            if ready:
-                self._log("进水泵：已装配 %d 台（%s，只有输出无反馈）"
-                          % (ready, "、".join(
-                              "DO%s" % it.do for it in self.pump_bank.items
-                              if it.ready)))
-            else:
-                self._log("进水泵：未配置点位（界面可见，控制不可用）")
+        # 日志类别 = ctrl（同电磁阀：只记泵命令下发/重复命令/外部改动）。
+        self.pump_bank = pumps_mod.PumpBank(
+            self.digital, self.cfg.pump_items,
+            self._log_as(proto.LOG_CAT_CTRL))
+        self._gates[proto.TOPIC_PUMP_STATUS] = [
+            PushGate(self.PUMP_PUSH_MS)]
+        ready = self.pump_bank.ready_count()
+        if ready:
+            self._log("进水泵：已装配 %d 台（%s，只有输出无反馈）"
+                      % (ready, "、".join(
+                          "DO%s" % it.do for it in self.pump_bank.items
+                          if it.ready)))
+        else:
+            self._log("进水泵：未配置点位（界面可见，控制不可用）")
 
         # ---- 按钮组（现场操作柱：4 DI 输入 + 3 DO 灯）----
         # [为什么放在阀门/泵之后] 它要读写同一批数字量缓存；顺序不影响
@@ -749,22 +1096,30 @@ class App(object):
         # [⚠ 按钮只是"请求" 2026-11-06] 灯跟的是**自动运行是否真在跑**，
         # 不是"按没按过启动"。故装配后立刻把控制器真实状态同步下去（首拍
         # 就能亮出正确的灯，不会先亮启动灯再熄灭）。
-        if getattr(self.cfg, "enable_buttons", False):
-            self.button_station = buttons.ButtonStation(
-                self.auto_ctx, self.cfg.button_items,
-                debounce_ms=getattr(self.cfg, "button_debounce_ms", 300),
-                # 日志类别 = ctrl：本模块记的是三盏灯（DO7~DO9）的写入状态，
-                # 属执行器输出控制；按键迁移由 app._on_button_state 记。
-                log=self._log_as(proto.LOG_CAT_CTRL))
-            self.button_station.on_state_change = self._on_button_state
-            self.button_station.set_running(
-                bool(getattr(self.auto_controller, "running", False)))
-            self.button_station.set_blink_config(self._auto_blink_config())
+        #
+        # [装配与启用解耦 2026-12-03] enable_buttons=false 也建对象（健康
+        # 表出「已停用」条目）；但**运行期动作按开关门控**（按键受理/急停
+        # 回路/灯写全部按"未装配"口径——2026-11-06「没装操作柱不能拦」的
+        # 口径不回退，见 autoctx.button_station 与 _publish_telemetry）。
+        self.button_station = buttons.ButtonStation(
+            self.auto_ctx, self.cfg.button_items,
+            debounce_ms=getattr(self.cfg, "button_debounce_ms", 300),
+            # 日志类别 = ctrl：本模块记的是三盏灯（DO7~DO9）的写入状态，
+            # 属执行器输出控制；按键迁移由 app._on_button_state 记。
+            log=self._log_as(proto.LOG_CAT_CTRL))
+        self.button_station.on_state_change = self._on_button_state
+        self.button_station.set_running(
+            bool(getattr(self.auto_controller, "running", False)))
+        self.button_station.set_blink_config(self._auto_blink_config())
+        if bool(getattr(self.cfg, "enable_buttons", True)):
             self._log("按钮组：已装配（DI%d~%d 输入 / DO%d~%d 灯）"
                       % (self.cfg.button_items.get("estop_di"),
                          self.cfg.button_items.get("reset_di"),
                          self.cfg.button_items.get("start_lamp_do"),
                          self.cfg.button_items.get("reset_lamp_do")))
+        else:
+            self._log("按钮组：已停用（enable_buttons=false，健康表保留"
+                      "「已停用」条目，按键/灯不参与）")
 
         # ---- 名字口径置脏（对齐 C 侧"改宏重新部署"后的主动补发）----
         # 数字量通道名由阀门/泵/按钮三处点位映射推导（见 _digital_channel_names
@@ -1161,6 +1516,30 @@ class App(object):
                                 tdev.name,
                                 "turbidity1_poll_ms" if idx == 0
                                 else "turbidity2_poll_ms")))
+        # ---- 智能执行器（启用项各一个采集任务；停用项不轮询）----
+        # [逐台开关 2026-12-03] 装配恒建对象，enabled 只在这里门控轮询：
+        # 远程 itemsEnabled 改完 restart_polling ⇒ 立即生效（与浊度同款）。
+        # [逐台周期 2026-12-03] 周期取**每台自己的** dev.poll_ms（装配时
+        # 来自 items[i]["poll_ms"]；远程 itemPollMs SET 后同步对象属性），
+        # _poll_loop 经 period_dev_attr 每拍重读 ⇒ 改完下拍生效，不依赖
+        # 重启；不退化为全组同周期。
+        # [必须 getattr] 半初始化实例（object.__new__ 的单测桩）没有本属性。
+        sv_items = getattr(self.cfg, "smart_valve_items", None) or []
+        for sv_i, sv_dev in enumerate(getattr(self, "smart_valves", None)
+                                      or []):
+            if sv_dev is None:
+                continue
+            if (sv_i < len(sv_items)
+                    and not bool(sv_items[sv_i].get("enabled", True))):
+                self._log("%s 采集已停用（smart_valves.items[%d].enabled=false）"
+                          % (getattr(sv_dev, "name", "智能执行器"), sv_i))
+                continue
+            self._poll_tasks.append(asyncio.ensure_future(
+                self._poll_loop(sv_dev,
+                                getattr(sv_dev, "poll_ms",
+                                        proto.SMART_VALVE_POLL_MS_DEF),
+                                sv_dev.name,
+                                period_dev_attr="poll_ms")))
         if self.analog is not None:
             if self.cfg.enable_analog:
                 self._poll_tasks.append(asyncio.ensure_future(
@@ -1175,6 +1554,43 @@ class App(object):
                                     "digital_poll_ms")))
             else:
                 self._log("%s 采集已停用（配置 digitalEnabled=false）" % dev.name)
+        # ---- 加药两台（2026-12-03）----
+        # [开关口径] 装配恒建对象；enabled 只在这里门控轮询（cfg.dosing 是
+        # 单一事实源，远程 collect SET 改 enabled 后 restart_polling 重读）。
+        # [设备对象 enabled 必须跟着 cfg 同步 2026-12-03 复核实锅] 该字段
+        # 参与设备层 health()（「未配置」档）与控制闸，只在 build_devices
+        # 写一次的话，"按配置停用启动 → 远端 collect SET 开回来"会出现
+        # cfg=true/dev.enabled=False 的三处口径矛盾：健康「未配置」、快照
+        # ready/在线、控制「已停用」。start_polling 是开关变更的唯一汇聚
+        # 点（SET→restart_polling→这里）⇒ 每次进本函数都按 cfg 重同步。
+        # [周期口径] 每台按 cfg 属性（period_attr 每拍重读 ⇒ 远程改周期下拍
+        # 生效，不必重启任务）；阀另有设备对象 poll_ms 同步口径（itemPollMs
+        # 同款），两者同源（cfg.dosing.valve.poll_ms）。
+        df_dev = getattr(self, "dosing_flow", None)
+        if df_dev is not None:
+            df_dev.enabled = bool(getattr(self.cfg, "enable_dosing_flow",
+                                          True))
+            if df_dev.enabled:
+                self._poll_tasks.append(asyncio.ensure_future(
+                    self._poll_loop(df_dev, self.cfg.dosing_flow_poll_ms,
+                                    df_dev.name, "dosing_flow_poll_ms")))
+            else:
+                self._log("%s 采集已停用（配置 dosingFlowEnabled=false）"
+                          % df_dev.name)
+        dv_dev = getattr(self, "dosing_valve", None)
+        if dv_dev is not None:
+            dv_dev.enabled = bool(getattr(self.cfg, "enable_dosing_valve",
+                                          True))
+            if dv_dev.enabled:
+                # [周期每拍重读] cfg 属性为准（period_attr）；设备对象
+                # poll_ms 同步自 cfg（SET 时），两处同源不漂移。
+                dv_dev.poll_ms = self.cfg.dosing_valve_poll_ms
+                self._poll_tasks.append(asyncio.ensure_future(
+                    self._poll_loop(dv_dev, self.cfg.dosing_valve_poll_ms,
+                                    dv_dev.name, "dosing_valve_poll_ms")))
+            else:
+                self._log("%s 采集已停用（配置 dosingValveEnabled=false）"
+                          % dv_dev.name)
 
     async def restart_polling(self):
         """仅取消并重启**轮询任务**（采集开关被远程改后调用）。
@@ -1201,7 +1617,43 @@ class App(object):
                           % len(pending))
         await self.start_polling()
 
-    async def _poll_loop(self, dev, period_ms, label, period_attr=None):
+    def _reset_gates(self):
+        """重建推送闸字典（build_devices 幂等的前提；2026-12-04 抽出）。"""
+        self._gates = {
+            proto.TOPIC_VFD_STATUS: [],
+            proto.TOPIC_AI_STATUS: [PushGate(self.AI_PUSH_MS)],
+            proto.TOPIC_TEMPHUM_STATUS: [],
+            proto.TOPIC_FLOWMETER_STATUS: [],
+            proto.TOPIC_TURBIDITY_STATUS: [],
+            proto.TOPIC_PUMP_STATUS: [],
+            proto.TOPIC_DIGITAL_STATUS: [],
+            proto.TOPIC_VALVE_STATUS: [],
+            # 智能执行器：全部 N 台**合一帧**推送，故只有一道闸（下标 0）。
+            proto.TOPIC_SMART_VALVE_STATUS: [PushGate(self.SMART_VALVE_PUSH_MS)],
+            # 加药两台：各一台一帧，各一道闸。
+            proto.TOPIC_DOSING_FLOW_STATUS: [PushGate(self.DOSING_PUSH_MS)],
+            proto.TOPIC_DOSING_VALVE_STATUS: [PushGate(self.DOSING_PUSH_MS)],
+        }
+
+    async def rebuild_devices(self):
+        """**重建采集栈**（连接参数变了：串口号/波特率/IP/端口）。
+
+        [和 restart_polling 的区别] restart_polling 只换轮询任务，master/连接
+        原样保留 —— 换串口就必须把旧 master 关掉重开（RtuMaster 的 open 在
+        构造时记了 (port, baudrate)，不重建就仍走旧口）。故本函数走
+        stop_polling()（关设备与连接）→ build_devices()（按新配置重装配）
+        → start_polling()（按新开关起轮询）。
+
+        [调用点] _h_config_set 的 collect 分支：SET 里出现连接参数键且
+        值真的变了才调（同值写回不折腾总线——远程设置每次「应用」都会
+        把全部键原样回写）。
+        """
+        await self.stop_polling()
+        self.build_devices()
+        await self.start_polling()
+
+    async def _poll_loop(self, dev, period_ms, label, period_attr=None,
+                         period_dev_attr=None):
         """单设备轮询：失败只记日志继续（设备恢复后自动跟上，不必重启）。
 
         失败退避：连续失败时把周期拉长到 1s，避免刷爆日志与总线——现场常见
@@ -1210,6 +1662,11 @@ class App(object):
 
         [period_attr] cfg 上的周期属性名。给了它就**每拍重读**：远程改
         采集频率下一拍直接生效，不必重启任务（周期是纯数字，现读无竞态）。
+
+        [period_dev_attr] 设备对象上的周期属性名（2026-12-03 智能执行器
+        **逐台周期**口径）：每拍重读 `dev.<属性>`，远程 itemPollMs SET 后
+        同步的是各设备对象自己的属性 ⇒ 每台各按各的周期跑，同口径下拍
+        生效。与 period_attr 二选一（都给时 cfg 键优先，现无这种用法）。
         """
         period = max(20, period_ms) / 1000.0
         backoff_period = max(period, 1.0)
@@ -1237,6 +1694,11 @@ class App(object):
                              int(getattr(self.cfg, period_attr,
                                          period_ms))) / 1000.0
                 backoff_period = max(period, 1.0)
+            elif period_dev_attr:
+                period = max(proto.CFG_POLL_MS_MIN,
+                             int(getattr(dev, period_dev_attr,
+                                         period_ms))) / 1000.0
+                backoff_period = max(period, 1.0)
             sleep_s = period if failures == 0 else backoff_period
             elapsed = (self._now_ms() - started) / 1000.0
             await asyncio.sleep(max(0.001, sleep_s - elapsed))
@@ -1261,6 +1723,22 @@ class App(object):
         for tm in self.turbidity:
             await tm.close()
         self.turbidity = []
+        # 智能执行器：close() 幂等（master None 直接返回），停用项 None 跳过。
+        # [必须 getattr] 同 start_polling：半初始化实例可能没有本属性。
+        sv_list = getattr(self, "smart_valves", None) or []
+        for sv_dev in sv_list:
+            if sv_dev is not None:
+                await sv_dev.close()
+        self.smart_valves = []
+        # 加药两台：close() 幂等；半初始化实例可能没有本属性（同上）。
+        df_dev = getattr(self, "dosing_flow", None)
+        if df_dev is not None:
+            await df_dev.close()
+            self.dosing_flow = None
+        dv_dev = getattr(self, "dosing_valve", None)
+        if dv_dev is not None:
+            await dv_dev.close()
+            self.dosing_valve = None
         self.pump_bank = None
         if self.vfd is not None:
             await self.vfd.close()
@@ -1602,6 +2080,24 @@ class App(object):
                 row["flow_total"] = float(fm.forward_total)
                 row["total_unit"] = self.TOTAL_UNIT_TEXT.get(
                     int(doc.get("totalUnit", 0xFF)), "?")
+        # ---- 加药流量计（K24；2026-12-05 用户「历史数据增加记录加药
+        #      流量计的瞬时流量、加药累计量」）----
+        # [读数口径] 与 K24 卡/遥测帧同源：瞬时 = dev.instant（L/min 或
+        # L/h，随单位码/时间单位）；累计 = dev.grand_total（总累）。
+        # [读不到 ≠ 0] 未装配/停用/离线 ⇒ 四列都不写（入库 NULL，界面
+        # "--"）；在线才写数值与单位文本。单位拆开存是为了显示时拼得对
+        # （K24 的单位码与时间单位都可配）。
+        df = getattr(self, "dosing_flow", None)
+        if (df is not None and bool(getattr(df, "enabled", True))
+                and bool(getattr(df, "online", False))):
+            _df_unit = proto.DOSING_FLOW_UNIT_TEXT.get(
+                int(getattr(df, "unit_code", 0) or 0), "--")
+            _df_time = ("h" if int(getattr(df, "time_unit", 0) or 0) == 1
+                        else "min")
+            row["dosing_flow"] = float(df.instant)
+            row["dosing_flow_unit"] = "%s/%s" % (_df_unit, _df_time)
+            row["dosing_total"] = float(df.grand_total)
+            row["dosing_total_unit"] = _df_unit
         # ---- 压差（按配置来源取数 + 越限说明）----
         # [按名查通道 2026-11-27 工作流] pressChannel 可远端改（CH0 只是缺省）
         # ⇒ 写死下标会在改通道后让历史压差永远 NULL。按名查表与压力1/2 同源。
@@ -1772,6 +2268,20 @@ class App(object):
         return max(proto.CFG_POLL_MS_MIN,
                    min(proto.CFG_POLL_MS_MAX, int(value)))
 
+    @staticmethod
+    def _serial_port_list():
+        """本机可用串口清单（客户端下拉用；枚举失败回空数组，不抛）。
+
+        [为什么不写死] 板端是 /dev/ttyS3、/dev/ttyS4，Windows 是 COM17…
+        同一份客户端要连两边 —— 清单必须由服务端按运行平台枚举。
+        pyserial 缺失/权限不足时回空（客户端下拉退化成可手输）。
+        """
+        try:
+            from serial.tools import list_ports
+            return sorted(str(p.device) for p in list_ports.comports())
+        except Exception:                                # noqa: BLE001
+            return []
+
     def _config_collect_doc(self):
         """采集配置快照（GET 应答用；键与 CMD_CONFIG_SET 一致）。"""
         c = self.cfg
@@ -1788,6 +2298,71 @@ class App(object):
             proto.CFGK_TURBIDITY2_ENABLED: turbidity_enabled(c, 1),
             proto.CFGK_ANALOG_ENABLED: bool(c.enable_analog),
             proto.CFGK_DIGITAL_ENABLED: bool(c.enable_digital),
+            # [设备禁用补齐 2026-12-03] 阀组/泵组/按钮组/相机开关（与上面
+            # 8 键同口径；缺什么补什么，客户端按缺键不误改纪律回显）。
+            # [相机键名 2026-12-03 自检实锅] collect 节的相机键是
+            # CFGK_CAMERA_COLLECT_ENABLED（wire "cameraEnabled"）；别用
+            # CFGK_CAMERA_ENABLED——那是 **camera 节**的总开关键
+            # （"enabled"），同名二次赋值遮蔽会把本键发成杂散键 enabled。
+            proto.CFGK_VALVES_ENABLED: bool(c.enable_valves),
+            proto.CFGK_PUMP_ENABLED: bool(c.enable_pump),
+            proto.CFGK_BUTTONS_ENABLED: bool(c.enable_buttons),
+            proto.CFGK_CAMERA_COLLECT_ENABLED: bool(
+                getattr(c, "camera_enabled", False)),
+            # [加药系统 2026-12-03] 巡回采集开关 + 周期（规格 §2：四键 GET/SET
+            # 双向；C 端本批不同步 ⇒ test_server_alignment 的 PY-only 白名单）。
+            proto.CFGK_DOSING_FLOW_ENABLED: bool(c.enable_dosing_flow),
+            proto.CFGK_DOSING_FLOW_POLL_MS: int(c.dosing_flow_poll_ms),
+            proto.CFGK_DOSING_VALVE_ENABLED: bool(c.enable_dosing_valve),
+            proto.CFGK_DOSING_VALVE_POLL_MS: int(c.dosing_valve_poll_ms),
+            # ---- 逐设备连接参数（2026-12-04 用户口径）----
+            # 485：生效的 (串口号, 波特率)（覆盖优先、缺键 = 总线缺省）；
+            # TCP：设备 IP/端口。客户端采集卡每行据此回显。
+            proto.CFGK_VFD_SERIAL_PORT:
+                c.device_serial("vfd")[0],
+            proto.CFGK_VFD_BAUDRATE:
+                c.device_serial("vfd")[1],
+            proto.CFGK_TEMPHUM_SERIAL_PORT:
+                c.device_serial("temphum")[0],
+            proto.CFGK_TEMPHUM_BAUDRATE:
+                c.device_serial("temphum")[1],
+            proto.CFGK_TURBIDITY1_SERIAL_PORT:
+                c.device_serial("turbidity1")[0],
+            proto.CFGK_TURBIDITY1_BAUDRATE:
+                c.device_serial("turbidity1")[1],
+            proto.CFGK_TURBIDITY2_SERIAL_PORT:
+                c.device_serial("turbidity2")[0],
+            proto.CFGK_TURBIDITY2_BAUDRATE:
+                c.device_serial("turbidity2")[1],
+            proto.CFGK_FLOWMETER_SERIAL_PORT:
+                c.device_serial("flowmeter")[0],
+            proto.CFGK_FLOWMETER_BAUDRATE:
+                c.device_serial("flowmeter")[1],
+            proto.CFGK_DOSING_FLOW_SERIAL_PORT:
+                c.device_serial("dosing_flow")[0],
+            proto.CFGK_DOSING_FLOW_BAUDRATE:
+                c.device_serial("dosing_flow")[1],
+            proto.CFGK_DOSING_VALVE_SERIAL_PORT:
+                c.device_serial("dosing_valve")[0],
+            proto.CFGK_DOSING_VALVE_BAUDRATE:
+                c.device_serial("dosing_valve")[1],
+            proto.CFGK_ANALOG_HOST: str(c.analog.host),
+            proto.CFGK_ANALOG_TCP_PORT: int(c.analog.port),
+            proto.CFGK_DIGITAL_HOST: str(
+                c.digital_modules[0].host if c.digital_modules else ""),
+            proto.CFGK_DIGITAL_TCP_PORT: int(
+                c.digital_modules[0].port if c.digital_modules else 502),
+            # [串口清单 2026-12-04] 服务端本机可用串口（客户端下拉用；
+            # 枚举失败回空数组，客户端下拉只留当前值）。
+            proto.CFGK_SERIAL_PORTS: self._serial_port_list(),
+            # [485 站号 2026-12-04] 逐设备生效站号（1~247）。
+            proto.CFGK_VFD_UNIT_ID: c.device_unit("vfd"),
+            proto.CFGK_TEMPHUM_UNIT_ID: c.device_unit("temphum"),
+            proto.CFGK_TURBIDITY1_UNIT_ID: c.device_unit("turbidity1"),
+            proto.CFGK_TURBIDITY2_UNIT_ID: c.device_unit("turbidity2"),
+            proto.CFGK_FLOWMETER_UNIT_ID: c.device_unit("flowmeter"),
+            proto.CFGK_DOSING_FLOW_UNIT_ID: c.device_unit("dosing_flow"),
+            proto.CFGK_DOSING_VALVE_UNIT_ID: c.device_unit("dosing_valve"),
             proto.CFGK_VFD_POLL_MS: int(c.vfd_poll_ms),
             proto.CFGK_TEMPHUM_POLL_MS: int(c.temphum_poll_ms),
             proto.CFGK_TURBIDITY_POLL_MS: int(c.turbidity_poll_ms),
@@ -1950,6 +2525,49 @@ class App(object):
         if self._camera_status.get("resolvedIp"):
             doc["resolvedIp"] = str(self._camera_status["resolvedIp"])
         return doc
+
+    def _config_smart_valve_doc(self):
+        """智能执行器配置快照（GET 应答用；smart_valves 节；2026-12-03）。
+
+        [items 只读] 条目清单（name/bus/unit/enabled/pollMs）由**配置文件**
+        维护（装配按它建设备对象），远程设置只回显（桌面/网页端拿它拼
+        「智能执行器1 · 路 B · 站 6」那种只读行）；SET 只接受
+        faultStop / itemPollMs / itemsEnabled 三个键，items 出现在 SET 载荷
+        里按未知键拒（fail-closed）。
+
+        [轮询周期逐台 2026-12-03] 每台的周期在 items[i].pollMs（=
+        cfg items[i]["poll_ms"]）；全组 pollMs 键**已撤**——不再出现在 GET
+        应答里，SET 载荷里出现按未知键拒（逐台写入口是 itemPollMs 数组）。
+        """
+        sv = self.cfg.smart_valves or {}
+        items = []
+        # [逐台连接参数回落 2026-12-04] 条目若没显式 port/baudrate，回落到
+        # **该台所在总线**（bus=b → serial_b，否则 serial）的缺省 ⇒ GET
+        # 回显的永远是"生效值"，客户端整包回写也不会把未覆盖的台写死成
+        # 某个具体口（SET 只写覆盖，配置落盘同一字段）。
+        ports = []
+        bauds = []
+        units = []
+        for item in (sv.get("items") or []):
+            row = dict(item)
+            row.pop("poll_ms", None)     # 内部键不上协议面
+            row[proto.CFGK_SMART_VALVE_ITEM_POLL_MS] = \
+                _sv_cfg_item_poll_ms(item)
+            items.append(row)
+            _bus = self.cfg.serial_b if (item.get("bus") or "b") == "b" \
+                else self.cfg.serial
+            ports.append(str(item.get("port") or _bus.port))
+            bauds.append(int(item.get("baudrate") or _bus.baudrate))
+            # [逐台站号 2026-12-04] 生效值（items[i].unit）。
+            units.append(int(item.get("unit")))
+        return {
+            proto.CFGK_SMART_VALVE_FAULT_STOP: bool(sv.get(
+                "fault_stop", proto.SMART_VALVE_FAULT_STOP_DEF)),
+            "items": items,
+            proto.CFGK_SMART_VALVE_ITEMS_SERIAL_PORT: ports,
+            proto.CFGK_SMART_VALVE_ITEMS_BAUDRATE: bauds,
+            proto.CFGK_SMART_VALVE_ITEMS_UNIT: units,
+        }
 
     def start_camera(self):
         """起相机采集（远端设置里启用后调用；改配置也走这里重启）。
@@ -2688,6 +3306,54 @@ class App(object):
         return ""
 
     @staticmethod
+    def _validate_valve_control(raw, where, cur=None):
+        """严格校验一段 valveControl（模式级/实例级共用）。
+
+        :return: (clean, err)；clean 为「只含本次显式给的阀」的完整子表
+            （与 cur 合并；空对象 = 不覆盖）。
+        [fail-closed] 未知阀键明确拒（拼错键不能静默存不上）；控制方式只认
+        fixed/flow；数值越界**钳位**、坏类型明确拒（与 stirRpm 同口径）。
+        """
+        if not isinstance(raw, dict):
+            return None, "%s 的 valveControl 必须是对象" % where
+        out = dict(cur or {})
+        for dev, sub in raw.items():
+            if dev not in proto.AUTO_VC_DEVICES:
+                return None, "%s 的未知调节阀：%s" % (where, dev)
+            if not isinstance(sub, dict):
+                return None, "%s 的 %s 配置必须是对象" % (where, dev)
+            c = dict(out.get(dev) or proto.default_valve_control(dev))
+            if proto.AUTO_VC_MODE in sub:
+                vm = str(sub.get(proto.AUTO_VC_MODE) or "")
+                if vm not in (proto.AUTO_VC_MODE_FIXED,
+                              proto.AUTO_VC_MODE_FLOW):
+                    return None, (
+                        "%s 的 %s 控制方式非法：%s（fixed/flow）"
+                        % (where, dev, vm))
+                c[proto.AUTO_VC_MODE] = vm
+            for key, lo, hi in (
+                    (proto.AUTO_VC_OPEN_PCT, proto.AUTO_VC_OPEN_PCT_MIN,
+                     proto.AUTO_VC_OPEN_PCT_MAX),
+                    (proto.AUTO_VC_FLOW_SET, proto.AUTO_VC_FLOW_SET_MIN,
+                     proto.AUTO_VC_FLOW_SET_MAX),
+                    (proto.AUTO_VC_KP, proto.AUTO_VC_GAIN_MIN,
+                     proto.AUTO_VC_GAIN_MAX),
+                    (proto.AUTO_VC_KI, proto.AUTO_VC_GAIN_MIN,
+                     proto.AUTO_VC_GAIN_MAX),
+                    (proto.AUTO_VC_KD, proto.AUTO_VC_GAIN_MIN,
+                     proto.AUTO_VC_GAIN_MAX)):
+                if key not in sub:
+                    continue
+                try:
+                    val = float(sub.get(key))
+                except (TypeError, ValueError):
+                    return None, ("%s 的 %s.%s 需要数字"
+                                  % (where, dev, key))
+                c[key] = max(lo, min(hi, val))
+            out[dev] = c
+        return out, ""
+
+    @staticmethod
     def _cycle_instance_entry_check(pos, item, depth=0):
         """严格校验一个实例对象的逐键值 ⇒ 返回 (inst, err)。
 
@@ -2815,6 +3481,15 @@ class App(object):
                     return None, ("%s.%s 只能是 produce/clean/none"
                                   % (label, proto_key))
                 inst[file_key] = src.strip().lower()
+            elif kind == "valvecontrol":
+                # [逐实例调节阀 2026-12-05] 与模式级同一套 fail-closed 校验：
+                # 未知阀/坏类型/非法控制方式明确拒；数值越界钳位。空对象
+                # 合法 = 不覆盖（沿用模式级配置）。
+                clean, err = App._validate_valve_control(
+                    src, "%s.%s" % (label, proto_key))
+                if err:
+                    return None, err
+                inst[file_key] = clean
             elif kind == "devices":
                 if not isinstance(src, (list, tuple)):
                     return None, ("%s.%s 需要数组（设备 id 列表）"
@@ -3267,6 +3942,11 @@ class App(object):
                 proto.AUTO_MODE_RESET_VALVES_ON_ESTOP: bool(
                     m.get(proto.AUTO_MODE_RESET_VALVES_ON_ESTOP,
                           proto.AUTO_MODE_RESET_VALVES_ON_ESTOP_DEF)),
+                # [调节阀 2026-12-05] 两台调节阀在本模式的固定开度/流量
+                # 闭环（PID）配置（生效值，缺键回缺省）。
+                proto.AUTO_VC_KEY: {
+                    dev: _auto_vc_view(m, dev)
+                    for dev in proto.AUTO_VC_DEVICES},
             }
         # [自动循环配置 2026-11-12；2026-11-26 实例化] 与 modes 平级的
         # cycle 子节。先刷一次实例/派生视图一致性（幂等、亚毫秒）。
@@ -3348,7 +4028,17 @@ class App(object):
                 "auto_cycle": copy.deepcopy(
                     getattr(cfg, "auto_cycle", {}) or {}),
                 "auto_lights": copy.deepcopy(
-                    getattr(cfg, "auto_lights", {}) or {})}
+                    getattr(cfg, "auto_lights", {}) or {}),
+                # [逐设备连接覆盖 2026-12-04] serial_overrides 与
+                # smart_valves.items[i] 都是**就地改的字典/列表**（浅拷贝
+                # 的 cfg.__dict__ 持有同一引用）⇒ 回滚必须深拷贝。
+                "serial_overrides": copy.deepcopy(
+                    getattr(cfg, "serial_overrides", {}) or {}),
+                "smart_valves": copy.deepcopy(
+                    getattr(cfg, "smart_valves", {}) or {}),
+                # [485 站号 2026-12-04] 加药两台的站号写在 dosing 子字典里
+                # （就地改）⇒ 回滚必须深拷贝，否则冲突整包拒后站号已被改掉。
+                "dosing": copy.deepcopy(getattr(cfg, "dosing", {}) or {})}
         for name in ("serial", "serial_b", "analog", "storage"):
             snap[name] = _cfg_obj_snapshot(getattr(cfg, name, None))
         return snap
@@ -3369,6 +4059,19 @@ class App(object):
         if isinstance(lights, dict):
             lights.clear()
             lights.update(snap.get("auto_lights", {}))
+        # [逐设备连接覆盖 2026-12-04] 就地改的容器 → 回滚时整体换内容。
+        ov = getattr(cfg, "serial_overrides", None)
+        if isinstance(ov, dict):
+            ov.clear()
+            ov.update(snap.get("serial_overrides", {}))
+        sv = getattr(cfg, "smart_valves", None)
+        if isinstance(sv, dict):
+            sv.clear()
+            sv.update(snap.get("smart_valves", {}))
+        dosing = getattr(cfg, "dosing", None)
+        if isinstance(dosing, dict):
+            dosing.clear()
+            dosing.update(snap.get("dosing", {}))
         for name in ("serial", "serial_b", "analog", "storage"):
             _cfg_obj_restore(getattr(cfg, name, None), snap.get(name))
 
@@ -3406,6 +4109,21 @@ class App(object):
             proto.CFGK_TURBIDITY2_ENABLED: "enable_turbidity2",
             proto.CFGK_ANALOG_ENABLED: "enable_analog",
             proto.CFGK_DIGITAL_ENABLED: "enable_digital",
+            # [设备禁用补齐 2026-12-03] 阀组/泵组/按钮组/相机此前**关不掉**
+            # （装配期建了就一直参与）；现在开关与 485 同口径：装配恒建、
+            # 运行期门控（轮询/控制/健康）。变化同样置 enables_changed ⇒
+            # restart_polling（相机的采集器重启在 handler 里另做）。
+            proto.CFGK_VALVES_ENABLED: "enable_valves",
+            proto.CFGK_PUMP_ENABLED: "enable_pump",
+            proto.CFGK_BUTTONS_ENABLED: "enable_buttons",
+            # [相机键名 2026-12-03 自检实锅] wire 键 "cameraEnabled" 的
+            # 常量是 CFGK_CAMERA_COLLECT_ENABLED（collect 节专用名）；
+            # CFGK_CAMERA_ENABLED 是 camera 节的 "enabled"，别混。
+            proto.CFGK_CAMERA_COLLECT_ENABLED: "camera_enabled",
+            # [加药系统 2026-12-03] 两台开关：cfg 侧属性带 setter（写回
+            # dosing 字典，单一事实源）；值变了才 restart_polling（同口径）。
+            proto.CFGK_DOSING_FLOW_ENABLED: "enable_dosing_flow",
+            proto.CFGK_DOSING_VALVE_ENABLED: "enable_dosing_valve",
         }
         if key in bool_keys:
             if not isinstance(value, bool):
@@ -3421,6 +4139,18 @@ class App(object):
             # 应用都走 restart_polling。板端一次应用后重启轮询卡在等待旧任务
             # 退出（见 restart_polling 修复），全设备数据过期。同值写回不
             # 需要重启轮询 ⇒ 返回 changed 而不是 True。
+            # [加药设备对象同步 2026-12-03 复核实锅] 装配/轮询以 cfg 为准，
+            # 但设备对象的 enabled 参与 health()（「未配置」档）与控制闸 ⇒
+            # SET 当场同步（不等 restart_polling，避免中间态三处口径矛盾；
+            # start_polling 里还会再按 cfg 重同步一次兜底）。
+            if key == proto.CFGK_DOSING_FLOW_ENABLED:
+                _dev = getattr(self, "dosing_flow", None)
+                if _dev is not None:
+                    _dev.enabled = bool(value)
+            elif key == proto.CFGK_DOSING_VALVE_ENABLED:
+                _dev = getattr(self, "dosing_valve", None)
+                if _dev is not None:
+                    _dev.enabled = bool(value)
             return changed, changed
         # [滤速 2026-11-25] 过滤面积（m²）：float，0=未设置；只影响显示换算。
         if key == proto.CFGK_FILTER_AREA_M2:
@@ -3446,15 +4176,43 @@ class App(object):
             proto.CFGK_FLOWMETER_POLL_MS: (None, "flowmeter_poll_ms"),
             proto.CFGK_ANALOG_POLL_MS: ("analog", "poll_ms"),
             proto.CFGK_DIGITAL_POLL_MS: (None, "digital_poll_ms"),
+            # [加药系统 2026-12-03] 两台周期：cfg 侧属性带 setter（写回
+            # dosing 字典）；范围由 setter 之外的本函数钳（下面按
+            # _clamp_dosing_poll_ms 口径，200~60000，规格 §1）。
+            proto.CFGK_DOSING_FLOW_POLL_MS: (None, "dosing_flow_poll_ms"),
+            proto.CFGK_DOSING_VALVE_POLL_MS: (None, "dosing_valve_poll_ms"),
         }
         if key in poll_keys:
             if isinstance(value, bool) or not isinstance(value, (int, float)):
                 raise ValueError("%s 需要 int 毫秒" % key)
-            ms = self._clamp_poll_ms(int(value))
+            # [加药周期范围 200~60000] 规格 §1 与 cfg.load 同界；其余轮询键
+            # 沿用既有 50~60000 的 _clamp_poll_ms 口径。
+            # [越界必须显式拒 2026-12-03 复核实锅] 原实现 max/min 静默夹到
+            # 200：网页验收要求 fail-closed（同批 smart_valves.itemPollMs
+            # 也是显式拒），夹取会让界面“输入 100 → 应用后变 200”，用户
+            # 以为设置成功。⇒ 加药两键越界 raise，由 _h_config_set 整包回滚。
+            if key in (proto.CFGK_DOSING_FLOW_POLL_MS,
+                       proto.CFGK_DOSING_VALVE_POLL_MS):
+                ms = int(value)
+                if not (proto.DOSING_POLL_MS_MIN
+                        <= ms <= proto.DOSING_POLL_MS_MAX):
+                    raise ValueError(
+                        "%s 超出范围（%d~%d ms）"
+                        % (key, proto.DOSING_POLL_MS_MIN,
+                           proto.DOSING_POLL_MS_MAX))
+            else:
+                ms = self._clamp_poll_ms(int(value))
             obj_name, attr = poll_keys[key]
             target = c if obj_name is None else getattr(c, obj_name)
             changed = getattr(target, attr) != ms
             setattr(target, attr, ms)
+            # [设备对象同步 2026-12-03] 阀的轮询循环走 period_attr（cfg 属性）
+            # 每拍重读，cfg 已是单一事实源；设备对象 poll_ms 仅供诊断/同口径
+            # 展示，这里顺手同步（SET 后 GET 与对象一致，测试可断言）。
+            if key == proto.CFGK_DOSING_VALVE_POLL_MS:
+                dv = getattr(self, "dosing_valve", None)
+                if dv is not None:
+                    dv.poll_ms = ms
             # [周期改了就重算新鲜度下限] 否则把周期调大后 stale 还停在旧值，
             # 又会出现「每拍之间必然过期」的周期闪烁（板端 2026-11-17 实锅）。
             try:
@@ -3504,10 +4262,186 @@ class App(object):
                                   proto.PRESS_SOURCE_DEF)) != value
             c.analog.press_source = value
             return changed, False
+        # ================= 逐设备连接参数（2026-12-04） =================
+        # 485：<dev>SerialPort / <dev>Baudrate；TCP：analogHost/analogPort、
+        # digitalHost/digitalPort；智能执行器逐台 itemSerialPorts/itemBaudrates。
+        # [为什么要重建采集栈] 串口/波特率/IP/端口都是 master 构造参数（
+        # RtuMaster 在构造时记 (port, baudrate)、TcpMaster 记 (host, port)）
+        # ⇒ 改完必须 stop→build→start。变化标记走 self._collect_conn_dirty，
+        # handler 在整包应用后统一触发一次 rebuild_devices()。
+        serial_port_keys = {
+            proto.CFGK_VFD_SERIAL_PORT: "vfd",
+            proto.CFGK_TEMPHUM_SERIAL_PORT: "temphum",
+            proto.CFGK_TURBIDITY1_SERIAL_PORT: "turbidity1",
+            proto.CFGK_TURBIDITY2_SERIAL_PORT: "turbidity2",
+            proto.CFGK_FLOWMETER_SERIAL_PORT: "flowmeter",
+            proto.CFGK_DOSING_FLOW_SERIAL_PORT: "dosing_flow",
+            proto.CFGK_DOSING_VALVE_SERIAL_PORT: "dosing_valve",
+        }
+        serial_baud_keys = {
+            proto.CFGK_VFD_BAUDRATE: "vfd",
+            proto.CFGK_TEMPHUM_BAUDRATE: "temphum",
+            proto.CFGK_TURBIDITY1_BAUDRATE: "turbidity1",
+            proto.CFGK_TURBIDITY2_BAUDRATE: "turbidity2",
+            proto.CFGK_FLOWMETER_BAUDRATE: "flowmeter",
+            proto.CFGK_DOSING_FLOW_BAUDRATE: "dosing_flow",
+            proto.CFGK_DOSING_VALVE_BAUDRATE: "dosing_valve",
+        }
+        if key in serial_port_keys:
+            if not isinstance(value, str) or not value.strip():
+                raise ValueError("%s 需要非空串口名（如 COM17 / /dev/ttyS3）"
+                                 % key)
+            port = value.strip()
+            if len(port) > proto.CFG_SERIAL_PORT_MAX_LEN:
+                raise ValueError("%s 串口名过长（上限 %d 字符）"
+                                 % (key, proto.CFG_SERIAL_PORT_MAX_LEN))
+            dev = serial_port_keys[key]
+            old_port, _old_baud = c.device_serial(dev)
+            changed = old_port != port
+            if changed:
+                c.set_device_serial(dev, port=port)
+                self._collect_conn_dirty = True
+            return changed, False
+        if key in serial_baud_keys:
+            if isinstance(value, bool) or not isinstance(value, (int, float)):
+                raise ValueError("%s 需要整数波特率（%d~%d）"
+                                 % (key, proto.CFG_BAUDRATE_MIN,
+                                    proto.CFG_BAUDRATE_MAX))
+            baud = int(value)
+            if not (proto.CFG_BAUDRATE_MIN <= baud
+                    <= proto.CFG_BAUDRATE_MAX):
+                raise ValueError("%s 超出范围（%d~%d）"
+                                 % (key, proto.CFG_BAUDRATE_MIN,
+                                    proto.CFG_BAUDRATE_MAX))
+            dev = serial_baud_keys[key]
+            _old_port, old_baud = c.device_serial(dev)
+            changed = old_baud != baud
+            if changed:
+                c.set_device_serial(dev, baudrate=baud)
+                self._collect_conn_dirty = True
+            return changed, False
+        # [485 站号 2026-12-04] 站号是设备对象/健康地址的一部分 ⇒ 改了要
+        # 重建采集栈；同总线重复由 handler 统一校验（fail-closed 回滚）。
+        serial_unit_keys = {
+            proto.CFGK_VFD_UNIT_ID: "vfd",
+            proto.CFGK_TEMPHUM_UNIT_ID: "temphum",
+            proto.CFGK_TURBIDITY1_UNIT_ID: "turbidity1",
+            proto.CFGK_TURBIDITY2_UNIT_ID: "turbidity2",
+            proto.CFGK_FLOWMETER_UNIT_ID: "flowmeter",
+            proto.CFGK_DOSING_FLOW_UNIT_ID: "dosing_flow",
+            proto.CFGK_DOSING_VALVE_UNIT_ID: "dosing_valve",
+        }
+        if key in serial_unit_keys:
+            unit = _parse_unit_id(value, key)
+            dev = serial_unit_keys[key]
+            changed = int(c.device_unit(dev)) != unit
+            if changed:
+                c.set_device_unit(dev, unit)
+                self._collect_conn_dirty = True
+            return changed, False
+        if key in (proto.CFGK_ANALOG_HOST, proto.CFGK_DIGITAL_HOST):
+            if not isinstance(value, str) or not value.strip():
+                raise ValueError("%s 需要非空 IP/主机名" % key)
+            host = value.strip()
+            # [地址合法性 2026-12-04 用户口径「ip 和端口输入后要验证是否
+            # 合法」] 写错 IP 现场只会看到"模块一直离线"⇒ 这里直接拒。
+            if not _valid_host_text(host):
+                raise ValueError("%s 不是合法的 IP/主机名：%r"
+                                 % (key, host))
+            if len(host) > proto.CFG_SERIAL_PORT_MAX_LEN:
+                raise ValueError("%s 主机名过长（上限 %d 字符）"
+                                 % (key, proto.CFG_SERIAL_PORT_MAX_LEN))
+            if key == proto.CFGK_ANALOG_HOST:
+                changed = str(c.analog.host) != host
+                c.analog.host = host
+            else:
+                if not c.digital_modules:
+                    raise ValueError("%s：未配置数字量模块" % key)
+                changed = any(str(m.host) != host
+                              for m in c.digital_modules)
+                for m in c.digital_modules:
+                    m.host = host
+            if changed:
+                self._collect_conn_dirty = True
+            return changed, False
+        if key in (proto.CFGK_ANALOG_TCP_PORT, proto.CFGK_DIGITAL_TCP_PORT):
+            if isinstance(value, bool) or not isinstance(value, (int, float)):
+                raise ValueError("%s 需要整数端口（%d~%d）"
+                                 % (key, proto.CFG_TCP_PORT_MIN,
+                                    proto.CFG_TCP_PORT_MAX))
+            port = int(value)
+            if not (proto.CFG_TCP_PORT_MIN <= port
+                    <= proto.CFG_TCP_PORT_MAX):
+                raise ValueError("%s 超出范围（%d~%d）"
+                                 % (key, proto.CFG_TCP_PORT_MIN,
+                                    proto.CFG_TCP_PORT_MAX))
+            if key == proto.CFGK_ANALOG_TCP_PORT:
+                changed = int(c.analog.port) != port
+                c.analog.port = port
+            else:
+                if not c.digital_modules:
+                    raise ValueError("%s：未配置数字量模块" % key)
+                changed = any(int(m.port) != port
+                              for m in c.digital_modules)
+                for m in c.digital_modules:
+                    m.port = port
+            if changed:
+                self._collect_conn_dirty = True
+            return changed, False
+        if key in (proto.CFGK_SMART_VALVE_ITEMS_SERIAL_PORT,
+                   proto.CFGK_SMART_VALVE_ITEMS_BAUDRATE,
+                   proto.CFGK_SMART_VALVE_ITEMS_UNIT):
+            items = c.smart_valve_items
+            if not isinstance(value, list):
+                raise ValueError("%s 需要数组（每台一项）" % key)
+            if len(value) != len(items):
+                raise ValueError("%s 长度 %d 与执行器台数 %d 不一致"
+                                 % (key, len(value), len(items)))
+            changed = False
+            for i, raw in enumerate(value):
+                it = items[i]
+                if key == proto.CFGK_SMART_VALVE_ITEMS_SERIAL_PORT:
+                    if not isinstance(raw, str) or not raw.strip():
+                        raise ValueError("%s[%d] 需要非空串口名"
+                                         % (key, i))
+                    v = raw.strip()
+                    if len(v) > proto.CFG_SERIAL_PORT_MAX_LEN:
+                        raise ValueError("%s[%d] 串口名过长（上限 %d）"
+                                         % (key, i,
+                                            proto.CFG_SERIAL_PORT_MAX_LEN))
+                    if it.get("port") != v:
+                        it["port"] = v
+                        changed = True
+                elif key == proto.CFGK_SMART_VALVE_ITEMS_UNIT:
+                    v = _parse_unit_id(raw, "%s[%d]" % (key, i))
+                    if int(it.get("unit") or 0) != v:
+                        it["unit"] = v
+                        changed = True
+                else:
+                    if isinstance(raw, bool) \
+                            or not isinstance(raw, (int, float)):
+                        raise ValueError("%s[%d] 需要整数波特率（%d~%d）"
+                                         % (key, i, proto.CFG_BAUDRATE_MIN,
+                                            proto.CFG_BAUDRATE_MAX))
+                    v = int(raw)
+                    if not (proto.CFG_BAUDRATE_MIN <= v
+                            <= proto.CFG_BAUDRATE_MAX):
+                        raise ValueError("%s[%d] 超出范围（%d~%d）"
+                                         % (key, i, proto.CFG_BAUDRATE_MIN,
+                                            proto.CFG_BAUDRATE_MAX))
+                    if it.get("baudrate") != v:
+                        it["baudrate"] = v
+                        changed = True
+            if changed:
+                self._collect_conn_dirty = True
+            return changed, False
         # [analogChannels 2026-11-20] GET 便利键（模块路数元数据）——
         # 客户端把 GET 应答**整包回写**（§4 同值写回/界面全量应用）时会带上
         # 它 ⇒ 精确匹配忽略（不算未知键）；别的拼错键仍然明确拒。
-        if key == "analogChannels":
+        # [serialPorts 2026-12-04] 同款只读便利键（服务端枚举的本机串口
+        # 候选，客户端下拉用）——整包回写时必须被忽略，否则同值写回会
+        # 被自己的 GET 应答打红。
+        if key in ("analogChannels", proto.CFGK_SERIAL_PORTS):
             return False, False
         analog_num = {
             proto.CFGK_ANALOG_PRESS_CHANNEL: ("press_channel", 0),
@@ -3820,6 +4754,13 @@ class App(object):
                 proto.CFG_SECTION_AUTO: self._config_auto_doc(),
                 proto.CFG_SECTION_PROTECT: self._config_protect_doc(),
                 proto.CFG_SECTION_CAMERA: self._config_camera_doc(),
+                # [智能执行器 2026-12-03] faultStop 可写 + items 只读回显
+                # （PY 三端先行，C 端暂无此节 ⇒ 对照测试按条件键口径放行）。
+                proto.CFG_SECTION_SMART_VALVES:
+                    self._config_smart_valve_doc(),
+                # [设备掉线保护 2026-12-03] 逐设备 {stop, block} 整节回显。
+                proto.CFG_SECTION_DEVICE_GUARD:
+                    self._config_device_guard_doc(),
                 "storageDbPath": self.store.db_path or "",
                 "storageStats": self._storage_stats_doc(),
             },
@@ -3850,6 +4791,9 @@ class App(object):
                                   "载荷里没有配置键")
                 return
             snap = self._cfg_take_snapshot()
+            # [连接参数变更标记 2026-12-04] 串口/波特率/IP/端口变化要走
+            # rebuild_devices（关连接→重装配）；整包应用后统一判。
+            self._collect_conn_dirty = False
             try:
                 enables_changed = self._cfg_apply_batch(
                     keys, doc,
@@ -3857,6 +4801,23 @@ class App(object):
                 # [显示范围成对校验 2026-11-24] 下限 >= 上限要整包拒并回滚
                 # （单键写时看不到同包里另一个新值，逐键校验会误拒平移）。
                 self._cfg_validate_display_ranges()
+                # [串口波特率冲突 2026-12-04] 同一个口出现两种波特率 =
+                # 两个主站抢同一 COM 口（第二个 open 必失败）⇒ 整包拒。
+                # 只在本包里出现连接键时才验（同值写回不打扰）。
+                if self._collect_conn_dirty:
+                    _conf = self.cfg.serial_baud_conflicts()
+                    if _conf:
+                        raise ValueError(
+                            "串口波特率冲突：%s（同一串口只能有一种波特率）"
+                            % "；".join(_conf))
+                    # [同总线站号唯一 2026-12-04 用户口径「站号在同一个总线
+                    # 上不允许重复」] 同串口两从站同站号 ⇒ 一问答两/互抢答，
+                    # 现场表现为两台都时好时坏 ⇒ 整包拒 + 回滚。
+                    _uconf = self.cfg.serial_unit_conflicts()
+                    if _uconf:
+                        raise ValueError(
+                            "站号冲突：%s（同一串口/总线上站号不允许重复）"
+                            % "；".join(_uconf))
                 # [旧共同键只在不带逐台键时扇出 2026-11-10] 旧客户端只有
                 # turbidityEnabled ⇒ 视作"两台一起"；新客户端同一条 SET 里
                 # 也带它（= 任一启用，兼容旧服务端），此时**以逐台键为准**，
@@ -3876,8 +4837,23 @@ class App(object):
                                   str(exc))
                 return
             self.cfg.save()
-            if enables_changed:
+            if self._collect_conn_dirty:
+                # [连接参数变了就重建采集栈 2026-12-04] 串口/波特率/IP/端口
+                # 是 master 构造参数 ⇒ 只重启轮询任务不够（仍走旧口），
+                # 必须关掉旧连接、按新配置重装配。它内含 start_polling，
+                # 所以不再叠加 restart_polling（否则白跑一轮）。
+                await self.rebuild_devices()
+                self._log("远程配置：采集连接参数已变更，采集栈已重建")
+            elif enables_changed:
                 await self.restart_polling()
+            # [cameraEnabled 经 collect 节改 2026-12-03] 相机不是轮询设备，
+            # restart_polling 管不到它 ⇒ 显式起/停采集器（start_camera 按
+            # cfg.camera_enabled 决定开还是关），否则勾选框撒谎。
+            # [键名 2026-12-03 自检实锅] 载荷里是 wire 键 "cameraEnabled"
+            # ⇒ 用 CFGK_CAMERA_COLLECT_ENABLED 判在不在（CFGK_CAMERA_
+            # ENABLED 求值是 "enabled"，判它永远不中）。
+            if proto.CFGK_CAMERA_COLLECT_ENABLED in doc:
+                self.start_camera()
             self._log("远程配置：采集节已更新（%s）" % ",".join(keys))
             # [成功文案进 err 键 2026-11-13 与 C 端对齐] C 客户端把 0x0117
             # 应答的 ok/err 回显到状态行（HsfLinkClient.c「写应答」分支），
@@ -4042,6 +5018,18 @@ class App(object):
                         except ValueError as exc:
                             await _fail(str(exc))
                             return
+                # [调节阀 2026-12-05] 逐阀控制参数（固定开度/流量闭环
+                # PID）：未知阀键明确拒（拼错键不能静默存不上）；数值
+                # 越界夹取、类型坏明确拒（与 stirRpm 同口径）。
+                _vc_in = m.get(proto.AUTO_VC_KEY)
+                if _vc_in is not None:
+                    _clean, _err = App._validate_valve_control(
+                        _vc_in, "模式 %s" % mid,
+                        target.get(proto.AUTO_VC_KEY))
+                    if _err:
+                        await _fail(_err)
+                        return
+                    target[proto.AUTO_VC_KEY] = _clean
                 # [换相策略 2026-11-26 实例化] 单模式 modes 的两策略键已删
                 # （策略逐实例配置，走 cycle.instances）⇒ SET 收到这两个
                 # 旧键**忽略不报错**（继续处理包内其它键——与未知键现状
@@ -4165,10 +5153,264 @@ class App(object):
                               "相机配置已保存（立即生效）", extra={
                                   proto.CFG_SECTION_CAMERA:
                                       self._config_camera_doc()})
+        elif section == proto.CFG_SECTION_SMART_VALVES:
+            # 智能执行器节（2026-12-03）：故障时是否停止设备（faultStop）
+            # + 逐台启停（itemsEnabled，2026-12-03 设备禁用补齐）
+            # + **逐台** 485 轮询周期（itemPollMs 数组，2026-12-03 逐台化
+            # ——原全组 pollMs 键已撤，载荷里出现按未知键拒）。
+            # 写入**立即生效**（faultStop：故障边沿 watcher 每拍读 cfg；
+            # itemsEnabled：写完 restart_polling ⇒ 轮询按新开关立即跑；
+            # itemPollMs：逐台写 cfg + 同步设备对象 poll_ms，轮询循环按
+            # 对象属性每拍重读 ⇒ 新周期下拍生效，不必重启任务）+ 落盘 cfg。
+            # [items 本体只读] 条目清单（name/bus/unit）由配置文件维护
+            # （装配按它建设备对象），远程设置只回显 ⇒ SET 载荷里出现
+            # items 一律按未知键拒；逐台开关/周期走 itemsEnabled /
+            # itemPollMs（与 items 等长的数组）。
+            keys = [k for k in doc if k != "section"]
+            if not keys:
+                await self._reply(session, request_id, msg_code, False,
+                                  "载荷里没有配置键")
+                return
+            # [逐台连接参数 2026-12-04] 数组键走与 collect 同一套写入/重建：
+            # 冲突包整节回滚，改了口就重建采集栈。
+            snap = self._cfg_take_snapshot()
+            self._collect_conn_dirty = False
+            allowed = (proto.CFGK_SMART_VALVE_FAULT_STOP,
+                       proto.CFGK_SMART_VALVE_ITEMS_ENABLED,
+                       proto.CFGK_SMART_VALVE_ITEMS_POLL_MS,
+                       proto.CFGK_SMART_VALVE_ITEMS_SERIAL_PORT,
+                       proto.CFGK_SMART_VALVE_ITEMS_BAUDRATE,
+                       proto.CFGK_SMART_VALVE_ITEMS_UNIT)
+            unknown = [k for k in keys if k not in allowed]
+            if unknown:
+                await self._reply(session, request_id, msg_code, False,
+                                  "未知配置键：%s（%s 节只接受 %s；"
+                                  "条目清单 items 在配置文件里维护，"
+                                  "只读不可远程改）"
+                                  % (",".join(sorted(unknown)),
+                                     proto.CFG_SECTION_SMART_VALVES,
+                                     "/".join(allowed)))
+                return
+            # [先校验后写入] faultStop / itemsEnabled / itemPollMs 同包时，
+            # 半截生效不允许（一台被停、文案却说成功是最难查的一种现场）。
+            try:
+                fault_stop = strict_bool(
+                    doc[proto.CFGK_SMART_VALVE_FAULT_STOP],
+                    proto.CFGK_SMART_VALVE_FAULT_STOP) \
+                    if proto.CFGK_SMART_VALVE_FAULT_STOP in doc else None
+                items_en = doc.get(proto.CFGK_SMART_VALVE_ITEMS_ENABLED)
+                if items_en is not None:
+                    if not isinstance(items_en, list):
+                        raise ValueError("%s 需要布尔数组" %
+                                         proto.CFGK_SMART_VALVE_ITEMS_ENABLED)
+                    n_items = len(self.cfg.smart_valve_items)
+                    if len(items_en) != n_items:
+                        raise ValueError(
+                            "%s 长度 %d 与条目数 %d 不一致"
+                            % (proto.CFGK_SMART_VALVE_ITEMS_ENABLED,
+                               len(items_en), n_items))
+                    flags = []
+                    for i, flag in enumerate(items_en):
+                        flags.append(strict_bool(
+                            flag, "%s[%d]"
+                            % (proto.CFGK_SMART_VALVE_ITEMS_ENABLED, i)))
+                item_polls = doc.get(proto.CFGK_SMART_VALVE_ITEMS_POLL_MS)
+                if item_polls is not None:
+                    # [逐台周期] 长度必须等于条目数（按台一一对位）；逐项
+                    # int（bool 不算）、范围 200~60000。isinstance(True, int)
+                    # 恒真 ⇒ 先排布尔；浮点/字符串这类坏类型同样明确拒——
+                    # 轮询周期给猜错了会把总线打满或把采集拖死，宁可报错
+                    # 让人看见。文案含 itemPollMs（客户端按键名提示）。
+                    if not isinstance(item_polls, list):
+                        raise ValueError(
+                            "%s 需要整数毫秒数组（每台一台一项，"
+                            "合法范围 200~60000）"
+                            % proto.CFGK_SMART_VALVE_ITEMS_POLL_MS)
+                    n_items = len(self.cfg.smart_valve_items)
+                    if len(item_polls) != n_items:
+                        raise ValueError(
+                            "%s 长度 %d 与条目数 %d 不一致"
+                            % (proto.CFGK_SMART_VALVE_ITEMS_POLL_MS,
+                               len(item_polls), n_items))
+                    for i, ms in enumerate(item_polls):
+                        if isinstance(ms, bool) or not isinstance(ms, int):
+                            raise ValueError(
+                                "%s[%d] 需要整数毫秒（合法范围 %d~%d）"
+                                % (proto.CFGK_SMART_VALVE_ITEMS_POLL_MS, i,
+                                   proto.SMART_VALVE_POLL_MS_MIN,
+                                   proto.SMART_VALVE_POLL_MS_MAX))
+                        if not proto.SMART_VALVE_POLL_MS_MIN <= ms \
+                                <= proto.SMART_VALVE_POLL_MS_MAX:
+                            raise ValueError(
+                                "%s[%d] 超出合法范围 %d~%d ms（收到 %d）"
+                                % (proto.CFGK_SMART_VALVE_ITEMS_POLL_MS, i,
+                                   proto.SMART_VALVE_POLL_MS_MIN,
+                                   proto.SMART_VALVE_POLL_MS_MAX, ms))
+                # [逐台连接参数 2026-12-04] 先整组校验（长度/类型/范围），
+                # 写阶段再落 cfg（走 _cfg_set_collect_key 置重建标记）。
+                sv_ports = doc.get(proto.CFGK_SMART_VALVE_ITEMS_SERIAL_PORT)
+                if sv_ports is not None:
+                    if not isinstance(sv_ports, list):
+                        raise ValueError(
+                            "%s 需要字符串数组（每台一项）"
+                            % proto.CFGK_SMART_VALVE_ITEMS_SERIAL_PORT)
+                    n_items = len(self.cfg.smart_valve_items)
+                    if len(sv_ports) != n_items:
+                        raise ValueError(
+                            "%s 长度 %d 与执行器台数 %d 不一致"
+                            % (proto.CFGK_SMART_VALVE_ITEMS_SERIAL_PORT,
+                               len(sv_ports), n_items))
+                    for i, p in enumerate(sv_ports):
+                        if not isinstance(p, str) or not p.strip():
+                            raise ValueError(
+                                "%s[%d] 需要非空串口名"
+                                % (proto.CFGK_SMART_VALVE_ITEMS_SERIAL_PORT,
+                                   i))
+                        if len(p.strip()) > proto.CFG_SERIAL_PORT_MAX_LEN:
+                            raise ValueError(
+                                "%s[%d] 串口名过长（上限 %d）"
+                                % (proto.CFGK_SMART_VALVE_ITEMS_SERIAL_PORT,
+                                   i, proto.CFG_SERIAL_PORT_MAX_LEN))
+                sv_bauds = doc.get(proto.CFGK_SMART_VALVE_ITEMS_BAUDRATE)
+                if sv_bauds is not None:
+                    if not isinstance(sv_bauds, list):
+                        raise ValueError(
+                            "%s 需要整数数组（每台一项）"
+                            % proto.CFGK_SMART_VALVE_ITEMS_BAUDRATE)
+                    n_items = len(self.cfg.smart_valve_items)
+                    if len(sv_bauds) != n_items:
+                        raise ValueError(
+                            "%s 长度 %d 与执行器台数 %d 不一致"
+                            % (proto.CFGK_SMART_VALVE_ITEMS_BAUDRATE,
+                               len(sv_bauds), n_items))
+                    for i, baud in enumerate(sv_bauds):
+                        if isinstance(baud, bool) \
+                                or not isinstance(baud, int) \
+                                or not (proto.CFG_BAUDRATE_MIN <= baud
+                                        <= proto.CFG_BAUDRATE_MAX):
+                            raise ValueError(
+                                "%s[%d] 需要整数波特率（%d~%d）"
+                                % (proto.CFGK_SMART_VALVE_ITEMS_BAUDRATE,
+                                   i, proto.CFG_BAUDRATE_MIN,
+                                   proto.CFG_BAUDRATE_MAX))
+                # [逐台站号 2026-12-04] 同款整组校验（1~247，bool 不算）。
+                sv_units = doc.get(proto.CFGK_SMART_VALVE_ITEMS_UNIT)
+                if sv_units is not None:
+                    if not isinstance(sv_units, list):
+                        raise ValueError(
+                            "%s 需要整数数组（每台一项）"
+                            % proto.CFGK_SMART_VALVE_ITEMS_UNIT)
+                    n_items = len(self.cfg.smart_valve_items)
+                    if len(sv_units) != n_items:
+                        raise ValueError(
+                            "%s 长度 %d 与执行器台数 %d 不一致"
+                            % (proto.CFGK_SMART_VALVE_ITEMS_UNIT,
+                               len(sv_units), n_items))
+                    for i, u in enumerate(sv_units):
+                        _parse_unit_id(
+                            u, "%s[%d]" % (proto.CFGK_SMART_VALVE_ITEMS_UNIT,
+                                           i))
+            except ValueError as exc:
+                # [严格布尔] "false" 字符串这类坏类型明确拒——faultStop
+                # 控制"要不要停设备"、itemsEnabled 控制设备参不参与、
+                # itemPollMs 控制各台总线占用节拍，静默猜都是安全语义。
+                # [整节回滚 2026-12-04] 连接数组与本节的开关同包时，半截
+                # 生效同样不允许 ⇒ 恢复到本节之前的快照。
+                self._cfg_restore_snapshot(snap)
+                await self._reply(session, request_id, msg_code, False,
+                                  str(exc))
+                return
+            changed_items = False
+            if fault_stop is not None:
+                self.cfg.smart_valves["fault_stop"] = bool(fault_stop)
+            if item_polls is not None:
+                # [逐台写 + 对象同步] cfg 条目是单一事实源；已存在的设备
+                # 对象同步 poll_ms（轮询循环 period_dev_attr 每拍重读 ⇒
+                # 改完下拍生效，不依赖重启）。
+                sv_devs = getattr(self, "smart_valves", None) or []
+                for i, ms in enumerate(item_polls):
+                    self.cfg.smart_valve_items[i]["poll_ms"] = int(ms)
+                    if i < len(sv_devs) and sv_devs[i] is not None:
+                        sv_devs[i].poll_ms = int(ms)
+            if items_en is not None:
+                sv_devs = getattr(self, "smart_valves", None) or []
+                for i, flag in enumerate(flags):
+                    item = self.cfg.smart_valve_items[i]
+                    if bool(item.get("enabled", True)) != flag:
+                        item["enabled"] = flag
+                        changed_items = True
+                    # [同步设备对象标志] health()/快照的「未配置」分支共用它
+                    # （装配处同款口径）。
+                    if i < len(sv_devs) and sv_devs[i] is not None:
+                        sv_devs[i].enabled = bool(flag)
+            # [逐台连接参数 2026-12-04] 写 cfg 条目 + 置重建标记（校验已在
+            # 上面整组做完；这里再走同一入口保证口径与 collect 一致）。
+            if sv_ports is not None:
+                self._cfg_set_collect_key(
+                    proto.CFGK_SMART_VALVE_ITEMS_SERIAL_PORT, sv_ports)
+            if sv_bauds is not None:
+                self._cfg_set_collect_key(
+                    proto.CFGK_SMART_VALVE_ITEMS_BAUDRATE, sv_bauds)
+            if sv_units is not None:
+                self._cfg_set_collect_key(
+                    proto.CFGK_SMART_VALVE_ITEMS_UNIT, sv_units)
+            # [同口异速 / 同总线同站号 2026-12-04] 与 collect 同一条闸：
+            # 冲突整节回滚。
+            if self._collect_conn_dirty:
+                _conf = self.cfg.serial_baud_conflicts()
+                if _conf:
+                    self._cfg_restore_snapshot(snap)
+                    await self._reply(
+                        session, request_id, msg_code, False,
+                        "串口波特率冲突：%s（同一串口只能有一种波特率）"
+                        % "；".join(_conf))
+                    return
+                _uconf = self.cfg.serial_unit_conflicts()
+                if _uconf:
+                    self._cfg_restore_snapshot(snap)
+                    await self._reply(
+                        session, request_id, msg_code, False,
+                        "站号冲突：%s（同一串口/总线上站号不允许重复）"
+                        % "；".join(_uconf))
+                    return
+            self.cfg.save()
+            if self._collect_conn_dirty:
+                # 连接参数是主站构造参数 ⇒ 关旧连接重新装配（内含
+                # start_polling，不再叠加 restart_polling）。
+                await self.rebuild_devices()
+                self._log("远程配置：执行器连接参数已变更，采集栈已重建")
+            elif changed_items:
+                # [立即生效] 轮询任务按新开关重建（启用的台马上开始采、
+                # 停用的台马上停采）。周期变更不走这里（对象属性每拍重读）。
+                await self.restart_polling()
+            self._log("远程配置：智能执行器已更新（%s）" % ",".join(keys))
+            await self._reply(session, request_id, msg_code, True,
+                              "执行器配置已应用（运行期立即生效）", extra={
+                                  proto.CFG_SECTION_SMART_VALVES:
+                                      self._config_smart_valve_doc()})
+        elif section == proto.CFG_SECTION_DEVICE_GUARD:
+            # 设备掉线保护节（2026-12-03）：逐设备 {stop, block}。整节校验
+            # （未知设备键/动作键拒、值必须 bool）后写回 + save；保护判定
+            # 每拍读 cfg ⇒ 运行期立即生效。
+            body = {k: v for k, v in doc.items() if k != "section"}
+            try:
+                self._cfg_set_device_guard_doc(body)
+            except ValueError as exc:
+                await self._reply(session, request_id, msg_code, False,
+                                  str(exc))
+                return
+            self.cfg.save()
+            self._log("远程配置：掉线保护已更新（%s）"
+                      % ",".join(sorted(body)))
+            await self._reply(session, request_id, msg_code, True,
+                              "掉线保护配置已应用（运行期立即生效）", extra={
+                                  proto.CFG_SECTION_DEVICE_GUARD:
+                                      self._config_device_guard_doc()})
         else:
             await self._reply(session, request_id, msg_code, False,
                               "未知配置节：%r（collect / storage / login /"
-                              " auto / protect / camera）" % section)
+                              " auto / protect / camera / smart_valves /"
+                              " device_guard）" % section)
 
     # ==================================================================
     #                       周期 tick（推送 + 健康 + 看门狗）
@@ -4217,6 +5459,14 @@ class App(object):
         # [设备故障边沿 2026-11-15] 变频器故障 ⇒ 报警（进报警历史表）+
         # 锁存 + 自动停设备。
         await _guard("设备故障", self._watch_vfd_fault(now_ms))
+        # [调节阀故障边沿 2026-12-03/2026-12-05] 进水调节阀（智能执行器）
+        # 与加药调节阀（RS485 比例阀）故障 ⇒ 报警（带 dev 键）+ 始终锁存；
+        # 是否顺带停设备由 smart_valves.faultStop 配置（两台共用一份策略）。
+        await _guard("进水调节阀故障", self._watch_smart_valve_faults(now_ms))
+        await _guard("加药调节阀故障", self._watch_dosing_valve_fault(now_ms))
+        # [设备掉线保护 2026-12-03] 掉线边沿 ⇒ 告警（kind=13 进报警表）；
+        # 自动模式且配了「掉线停机」的设备 ⇒ 锁存 + 停设备（需人工复位）。
+        await _guard("设备掉线保护", self._watch_device_offline(now_ms))
         if now_ms >= self._health_next_ms:
             self._health_next_ms = now_ms + self.HEALTH_TICK_MS
             await _guard("设备健康", self._health_tick(now_ms))
@@ -4283,6 +5533,12 @@ class App(object):
             proto.KIND_DIGITAL_IO: ("digital", "数字量"),
             proto.KIND_VALVE: ("valve", "电动球阀"),
             proto.KIND_WATER: ("device", "水"),
+            # [智能执行器 2026-12-03] 故障 E 码告警进表时 source 落
+            # "智能执行器"（不映射会落成 "其它"，报警表看不出是哪台设备）。
+            proto.KIND_SMART_VALVE: ("device", "进水调节阀"),
+            # [加药调节阀故障 2026-12-05] 与进水调节阀同链；报警表来源
+            # 显示「加药调节阀」，不能落成「其它」。
+            proto.KIND_DOSING_VALVE: ("device", "加药调节阀"),
         }
         if dev_kind is None:
             return ("auto", "自动运行")
@@ -4904,6 +6160,26 @@ class App(object):
                 proto.TOPIC_TURBIDITY_STATUS, 0, now_ms):
             await self.server.publish(proto.TOPIC_TURBIDITY_STATUS,
                                       self.encode_turbidity())
+        # ---- 智能执行器（全部 N 台一帧；停用项也随帧报 ready=false）----
+        # [按配置条目判而不是按设备对象判] 全部停用时帧里还有 N 条
+        # 「已停用」条目，客户端才知道"有这功能、当前关着"。
+        if self.cfg.smart_valve_items and self._gate_due(
+                proto.TOPIC_SMART_VALVE_STATUS, 0, now_ms):
+            await self.server.publish(proto.TOPIC_SMART_VALVE_STATUS,
+                                      self.encode_smart_valves())
+        # ---- 加药系统（K24 流量计 / 比例调节阀；2026-12-03）----
+        # [停用也推] 编码函数对停用/未在线出 ready=false / text 占位——
+        # 客户端才能区分"有这功能、当前关着"与"压根没有这台"。
+        df_dev = getattr(self, "dosing_flow", None)
+        if df_dev is not None and self._gate_due(
+                proto.TOPIC_DOSING_FLOW_STATUS, 0, now_ms):
+            await self.server.publish(proto.TOPIC_DOSING_FLOW_STATUS,
+                                      self.encode_dosing_flow())
+        dv_dev = getattr(self, "dosing_valve", None)
+        if dv_dev is not None and self._gate_due(
+                proto.TOPIC_DOSING_VALVE_STATUS, 0, now_ms):
+            await self.server.publish(proto.TOPIC_DOSING_VALVE_STATUS,
+                                      self.encode_dosing_valve())
         # ---- 进水泵 ----
         if self.pump_bank is not None:
             # 先刷新回显（可能被外部改动），再判推送闸
@@ -4963,7 +6239,9 @@ class App(object):
         # [放在数字量/阀推送之后] 它读的是 dev.di/dev.do 缓存；数字量那几帧
         # 刚推完，此刻的缓存就是本拍最新状态。灯的写入是异步投递，下一拍
         # 由回读校准，不影响本拍推送出去的数据自洽性。
-        if getattr(self, "button_station", None) is not None:
+        # [禁用=不参与 2026-12-03] enable_buttons=false 时整块跳过（旧口径
+        # 不建对象 ⇒ 按键/灯全无；装配解耦后对象恒建，门控移到这里）。
+        if self._active_button_station() is not None:
             try:
                 # [手动模式也写灯 2026-11-15] 启动灯在手动模式反映"现场还有
                 # 设备在动"（搅拌泵/进水泵/任一球阀）；自动模式仍跟随自动
@@ -5584,7 +6862,7 @@ class App(object):
         [名字措辞] 输入侧带**动作语义**（"急停"而不是"急停按钮"），因为
         该点表达的是"回路是否正常"；输出侧是灯，写成"启动按钮灯"。
         """
-        st = getattr(self, "button_station", None)
+        st = self._active_button_station()
         if st is None:
             return
         items = st.items
@@ -5671,6 +6949,157 @@ class App(object):
             return bson.encode({proto.KEY_VALVE_COUNT: 0})
         return bson.encode(self.valve_bank.to_doc())
 
+    def _smart_valve_doc(self):
+        """智能执行器快照字典（推送/快照/控制应答共用同一套键面）。
+
+        键表见 proto 第「智能执行器」节：count + 每台 "s{i}_" 前缀的
+        name/online/ready/pos/target/state/text/unit/bus/raw（逐字规格）。
+        [停用/未装配项也占位] ready=false、text=已停用——客户端要能区分
+        "有这功能、当前关着"和"压根没有这台"。
+        """
+        items = self.cfg.smart_valve_items
+        doc = {proto.KEY_SV_COUNT: len(items)}
+        for i, item in enumerate(items):
+            dev = (self.smart_valves[i] if i < len(self.smart_valves)
+                   else None)
+            prefix = proto.SV_KEY_PREFIX_FMT % i
+            doc[prefix + proto.SV_KEY_NAME] = str(
+                item.get("name") or ("智能执行器%d" % (i + 1)))
+            doc[prefix + proto.SV_KEY_UNIT] = int(item.get("unit") or 0)
+            doc[prefix + proto.SV_KEY_BUS] = str(item.get("bus") or "b")
+            # [停用判据 2026-12-03] items[i].enabled 为准（装配恒建对象，
+            # dev.enabled 同步自条目；None 只是旧数据/测试桩的防御分支）。
+            if dev is None or not bool(item.get("enabled", True)) \
+                    or not bool(getattr(dev, "enabled", True)):
+                doc[prefix + proto.SV_KEY_ONLINE] = False
+                doc[prefix + proto.SV_KEY_READY] = False
+                doc[prefix + proto.SV_KEY_POS] = 0.0
+                doc[prefix + proto.SV_KEY_TARGET] = -1.0
+                doc[prefix + proto.SV_KEY_STATE] = int(
+                    proto.HsfValveState.Unknown)
+                doc[prefix + proto.SV_KEY_TEXT] = "已停用"
+                doc[prefix + proto.SV_KEY_RAW] = int(devices.SmartValve.POS_BASE)
+                continue
+            doc[prefix + proto.SV_KEY_ONLINE] = bool(dev.online)
+            doc[prefix + proto.SV_KEY_READY] = True
+            # [保留 1 位小数] 开度只到 0.1%（raw 步进 10），再多是假精度。
+            doc[prefix + proto.SV_KEY_POS] = round(float(dev.pos_pct), 1)
+            doc[prefix + proto.SV_KEY_TARGET] = round(float(dev.target_pct), 1)
+            doc[prefix + proto.SV_KEY_STATE] = int(dev.state)
+            if dev.text:
+                doc[prefix + proto.SV_KEY_TEXT] = dev.text
+            doc[prefix + proto.SV_KEY_RAW] = int(dev.raw)
+        return doc
+
+    def encode_smart_valves(self):
+        """智能执行器快照 BSON（全部 N 台一帧；推送与快照命令共用）。"""
+        return bson.encode(self._smart_valve_doc())
+
+    # ---- 加药系统快照（2026-12-03）----
+    def _dosing_flow_doc(self):
+        """加药流量计（K24）快照字典。
+
+        键面见 proto 加药节（DF_KEY_*；规格 §4：online/ready/instant/avg/
+        dose/shift/total/unit/unitText/timeUnit/price/coefficient/pulse/
+        timestamp/product/hardware/software/bus/unitId/text）。
+        [停用/未装配也占位] ready=false、text=已停用——客户端要能区分
+        "有这功能、当前关着"和"压根没有这台"（与智能执行器同口径）。
+        [在线才有值键] 未在线不写值键：客户端据此显示 "--" 而不是 0
+        （0 是"真的没流量"，与 encode_flowmeter 同口径）。
+        """
+        doc = {}
+        dev = getattr(self, "dosing_flow", None)
+        cfg_en = bool(getattr(self.cfg, "enable_dosing_flow", True))
+        doc[proto.DF_KEY_UNIT_ID] = int(getattr(self.cfg, "dosing_flow_unit",
+                                                7) or 7)
+        doc[proto.DF_KEY_BUS] = str(getattr(self.cfg, "dosing_flow_bus", "b"))
+        if dev is None or not cfg_en:
+            doc[proto.DF_KEY_ONLINE] = False
+            doc[proto.DF_KEY_READY] = False
+            # [恒发 disabled 2026-12-03 复核] 网页/桌面按本键区分「已停用」
+            # 与「离线」；缺键会让停用徽标显示成"离线"。
+            doc[proto.DF_KEY_DISABLED] = True
+            doc[proto.DF_KEY_TEXT] = "已停用"
+            return doc
+        doc[proto.DF_KEY_ONLINE] = bool(dev.online)
+        doc[proto.DF_KEY_READY] = True
+        doc[proto.DF_KEY_DISABLED] = False
+        if not dev.online:
+            return doc
+        doc[proto.DF_KEY_INSTANT] = round(float(dev.instant), 3)
+        doc[proto.DF_KEY_AVG] = round(float(dev.avg), 3)
+        doc[proto.DF_KEY_DOSE] = round(float(dev.dose), 3)
+        doc[proto.DF_KEY_SHIFT] = round(float(dev.shift_total), 3)
+        doc[proto.DF_KEY_TOTAL] = round(float(dev.grand_total), 3)
+        doc[proto.DF_KEY_UNIT] = int(dev.unit_code)
+        doc[proto.DF_KEY_UNIT_TEXT] = proto.DOSING_FLOW_UNIT_TEXT.get(
+            int(dev.unit_code), "--")
+        doc[proto.DF_KEY_TIME_UNIT] = int(dev.time_unit)
+        doc[proto.DF_KEY_PRICE] = round(float(dev.price), 2)
+        doc[proto.DF_KEY_COEFFICIENT] = round(float(dev.coefficient), 3)
+        doc[proto.DF_KEY_PULSE] = int(dev.pulse)
+        doc[proto.DF_KEY_TIMESTAMP] = int(dev.timestamp)
+        # 设备信息：首拍读成功才有（未读到 = 缺键，界面 "--"，不编空串）。
+        if dev.product:
+            doc[proto.DF_KEY_PRODUCT] = dev.product
+        if dev.hardware:
+            doc[proto.DF_KEY_HARDWARE] = dev.hardware
+        if dev.software:
+            doc[proto.DF_KEY_SOFTWARE] = dev.software
+        return doc
+
+    def _dosing_valve_doc(self):
+        """加药调节阀快照字典（键面 proto.DV_KEY_*；规格 §4）。
+
+        [target 的 -1 口径] 无在途命令时上报 -1（未知/无目标）——与智能
+        执行器同款；有目标才给 0..100 的数值与角度。
+        """
+        doc = {}
+        dev = getattr(self, "dosing_valve", None)
+        cfg_en = bool(getattr(self.cfg, "enable_dosing_valve", True))
+        doc[proto.DV_KEY_UNIT_ID] = int(getattr(self.cfg, "dosing_valve_unit",
+                                                8) or 8)
+        doc[proto.DV_KEY_BUS] = str(getattr(self.cfg, "dosing_valve_bus",
+                                            "b"))
+        if dev is None or not cfg_en:
+            doc[proto.DV_KEY_ONLINE] = False
+            doc[proto.DV_KEY_READY] = False
+            # [恒发 disabled 2026-12-03 复核] 与流量计同口径：网页/桌面按
+            # 本键区分「已停用」与「离线」。
+            doc[proto.DV_KEY_DISABLED] = True
+            doc[proto.DV_KEY_POS] = 0.0
+            doc[proto.DV_KEY_DEG] = 0.0
+            doc[proto.DV_KEY_TARGET] = -1.0
+            doc[proto.DV_KEY_TARGET_DEG] = -1.0
+            doc[proto.DV_KEY_STATE] = int(proto.HsfValveState.Unknown)
+            doc[proto.DV_KEY_TEXT] = "已停用"
+            doc[proto.DV_KEY_RAW] = 0
+            return doc
+        doc[proto.DV_KEY_ONLINE] = bool(dev.online)
+        doc[proto.DV_KEY_READY] = True
+        doc[proto.DV_KEY_DISABLED] = False
+        doc[proto.DV_KEY_POS] = round(float(dev.pos_pct), 1)
+        doc[proto.DV_KEY_DEG] = round(float(dev.pos_deg), 2)
+        if dev.target_pct >= 0:
+            doc[proto.DV_KEY_TARGET] = round(float(dev.target_pct), 1)
+            doc[proto.DV_KEY_TARGET_DEG] = round(float(dev.target_deg), 2)
+        else:
+            doc[proto.DV_KEY_TARGET] = -1.0
+            doc[proto.DV_KEY_TARGET_DEG] = -1.0
+        doc[proto.DV_KEY_STATE] = int(dev.state)
+        if dev.text:
+            doc[proto.DV_KEY_TEXT] = dev.text
+        doc[proto.DV_KEY_RAW] = int(dev.raw)
+        return doc
+
+    def encode_dosing_flow(self):
+        """加药流量计快照 BSON（推送与快照命令共用同一套键面）。"""
+        return bson.encode(self._dosing_flow_doc())
+
+    def encode_dosing_valve(self):
+        """加药调节阀快照 BSON（推送/快照/控制应答共用同一套键面）。"""
+        return bson.encode(self._dosing_valve_doc())
+
     def encode_health(self):
         """设备健康快照：{"devCount","seq","ts","dN_*"}（键名与 C 侧逐字一致）。"""
         entries = self.collect_health(self._now_ms())
@@ -5693,10 +7122,15 @@ class App(object):
             # 汇总类条目发一个空字符串占位）
             if e.addr:
                 doc["d%d_addr" % i] = e.addr
+            # [停用标志 2026-12-03] 仅停用条目发 ⇒ 老客户端（不认这个键）
+            # 照旧按 health 档显示「离线」，不受影响；新客户端据它显示
+            # 「禁用」并把该台排除出离线计数。
+            if e.disabled:
+                doc["d%d_disabled" % i] = True
         return bson.encode(doc)
 
     # ---- 连接地址文案（给人看） ----
-    def _addr_rtu(self, unit_id, bus="a"):
+    def _addr_rtu(self, unit_id, bus="a", dev=None):
         """485 设备地址：``COM17 · 115200 · 站 2``（路 B 则是 9600 那个口）。
 
         [为什么三个都要写] 现场排故障时这三个缺一不可：口接错、波特率不匹配、
@@ -5709,9 +7143,31 @@ class App(object):
         路 A（变频器/温湿度）取 cfg.serial，路 B（流量计/浊度仪）取
         cfg.serial_b；之前所有设备都用 cfg.serial，界面上 5 台设备全是
         "COM17 · 115200"，与实际接线不符、排障时误导。
+
+        [逐设备覆盖 2026-12-04] 给了 ``dev`` 就按 cfg.device_serial 解析
+        **生效值**（远端改过串口/波特率的设备地址文案跟着变）——健康表
+        是现场排障第一入口，地址必须显示真实参数。
         """
-        c = self.cfg.serial_b if bus == "b" else self.cfg.serial
-        return "%s · %d · 站 %s" % (c.port, int(c.baudrate), unit_id)
+        if dev is not None:
+            port, baud = self.cfg.device_serial(dev)
+        else:
+            c = self.cfg.serial_b if bus == "b" else self.cfg.serial
+            port, baud = c.port, int(c.baudrate)
+        return "%s · %d · 站 %s" % (port, int(baud), unit_id)
+
+    def _addr_rtu_sv(self, unit_id, bus, item):
+        """智能执行器地址：条目里显式覆盖了 port/baudrate 就用它。
+
+        [单项覆盖 2026-12-04] smart_valves.items[i] 可带 port/baudrate
+        （远端 itemSerialPorts/itemBaudrates 写入）；缺键回落 bus 缺省。
+        """
+        try:
+            c = self.cfg.serial_b if bus == "b" else self.cfg.serial
+            port = str((item or {}).get("port") or c.port)
+            baud = int((item or {}).get("baudrate") or c.baudrate)
+        except (AttributeError, TypeError, ValueError):
+            return self._addr_rtu(unit_id, bus)
+        return "%s · %d · 站 %s" % (port, int(baud), unit_id)
 
     def _addr_tcp(self, host, port, unit_id=None):
         """TCP 设备地址：``192.168.0.13:502``（Modbus TCP 站号多为 1，不喧宾夺主）。
@@ -5765,6 +7221,72 @@ class App(object):
             return bool(ctl.ctx.manual_running())
         except Exception:                               # noqa: BLE001
             return False
+
+    def _active_button_station(self):
+        """按钮组对象；**enable_buttons=false 时按"未装配"口径返回 None**。
+
+        [为什么] 装配恒建对象（健康表「已停用」条目用），但运行期动作
+        （按键受理/急停回路/灯写/通道名登记）必须与旧口径逐字一致：
+        禁用 = 这个部件不在场。autoctx.button_station 同款门控（两个入口
+        共用一个判据：cfg.enable_buttons）。
+        [必须 getattr] 半初始化实例（App.__new__ 的单测桩）可能连 cfg 都
+        没布置——按"有站就用"处理（与旧口径一致）。
+        """
+        st = getattr(self, "button_station", None)
+        if st is None:
+            return None
+        cfg = getattr(self, "cfg", None)
+        if cfg is not None \
+                and not bool(getattr(cfg, "enable_buttons", True)):
+            return None
+        return st
+
+    def _addr_rtu_safe(self, unit_attr, bus="a", dev=None):
+        """485 地址文案（半初始化实例的假 cfg 缺字段 ⇒ getattr 兜底）。
+
+        [为什么] collect_health 会被 object.__new__ + 假 cfg 的单测桩调用
+        （只布置它用到的属性）——「已停用」分支在真 cfg 下与 `_addr_rtu`
+        逐字同文；假 cfg 缺串口字段时降级为只报站号（条目照出，不炸）。
+
+        [逐设备覆盖 2026-12-04] dev 非空且 cfg 有 device_serial 时按生效值
+        报；半初始化桩没有该方法 ⇒ 回落总线缺省（getattr 兜底）。
+        """
+        unit = getattr(self.cfg, unit_attr, "?")
+        c = getattr(self.cfg, "serial_b" if bus == "b" else "serial", None)
+        if c is None or getattr(c, "port", None) is None:
+            return "站 %s" % (unit,)
+        if dev is not None:
+            try:
+                port, baud = self.cfg.device_serial(dev)
+                return "%s · %d · 站 %s" % (port, int(baud), unit)
+            except (AttributeError, TypeError, ValueError):
+                pass
+        return "%s · %s · 站 %s" % (c.port,
+                                    int(getattr(c, "baudrate", 0)), unit)
+
+    def _dosing_stale_ms(self, dev):
+        """加药设备的新鲜度阈值（毫秒）。
+
+        [口径同 AGENTS 的 stale 联动] `max(设备基线 5000, 采集周期 × 3)`：
+        周期是 cfg 单一事实源（每台自己的 poll_ms），运行期改周期后阈值
+        自动跟着走——固定 5000 在周期调到 5s 以上时会"每拍之间必然过期"
+        （板端 2026-11-17 温湿度实锅同型）。半初始化实例缺属性时回基线。
+        """
+        base = 5000
+        try:
+            period = int(getattr(dev, "poll_ms", 0) or 0)
+        except (TypeError, ValueError):
+            period = 0
+        if period <= 0:
+            # 流量计没有设备对象 poll_ms（周期走 cfg 属性）。
+            try:
+                period = int(
+                    self.cfg.dosing_flow_poll_ms
+                    if dev is getattr(self, "dosing_flow", None)
+                    else self.cfg.dosing_valve_poll_ms)
+            except (AttributeError, TypeError, ValueError):
+                period = 0
+        return max(base, period * 3) if period > 0 else base
 
     def _button_addr(self):
         """按钮组的"地址"= 挂在哪个模块、占哪些 DI/DO。"""
@@ -5899,12 +7421,22 @@ class App(object):
         # 客户端"类型"列据此显示"变频器"。两者不能混：
         #   · 名字改成搅拌泵 → 操作员一眼找到要找的那台
         #   · 类别保持变频器 → 维修时知道该去查调速器，不是去拆泵体
-        if self.cfg.enable_vfd:
+        # [禁用=「已停用」条目 2026-12-03] 每类被禁用的设备**必须**有健康
+        # 条目（health=离线、text=已停用，与浊度逐台/相机同口径）——条目
+        # 消失会让现场分不清"没这功能"和"被关了"。getattr 兜底：本函数
+        # 会被 object.__new__ 的半初始化实例调用（单测桩的假 cfg 属性不全）。
+        if not bool(getattr(self.cfg, "enable_vfd", True)):
+            entries.append(HealthEntry("搅拌泵", proto.KIND_VFD, 0,
+                                       proto.HEALTH_OFFLINE, 0, False, 0,
+                                       "已停用",
+                                       self._addr_rtu_safe("vfd_unit_id", "a", "vfd"),
+                                       disabled=True))
+        else:
             if self.vfd is None:
                 entries.append(HealthEntry("搅拌泵", proto.KIND_VFD, 0,
                                            proto.HEALTH_OFFLINE, 0, False, 0,
                                            "未装配",
-                                           self._addr_rtu(self.cfg.vfd_unit_id)))
+                                           self._addr_rtu(self.cfg.vfd_unit_id, "a", "vfd")))
             else:
                 health, err, online, text = self.vfd.health(
                     now_ms, self.VFD_STALE_MS)
@@ -5912,35 +7444,50 @@ class App(object):
                                            err, online,
                                            self.vfd.run_state if online else 0,
                                            text,
-                                           self._addr_rtu(self.cfg.vfd_unit_id)))
+                                           self._addr_rtu(self.cfg.vfd_unit_id, "a", "vfd")))
         # ---- 温湿度 ----
-        if self.cfg.enable_temphum:
+        if not bool(getattr(self.cfg, "enable_temphum", True)):
+            entries.append(HealthEntry("温湿度", proto.KIND_TEMPHUM, 0,
+                                       proto.HEALTH_OFFLINE, 0, False, 0,
+                                       "已停用",
+                                       self._addr_rtu_safe("temphum_unit_id", "a", "temphum"),
+                                       disabled=True))
+        else:
             if self.temphum is None:
                 entries.append(HealthEntry("温湿度", proto.KIND_TEMPHUM, 0,
                                            proto.HEALTH_OFFLINE, 0, False, 0,
                                            "未装配",
-                                           self._addr_rtu(self.cfg.temphum_unit_id)))
+                                           self._addr_rtu(self.cfg.temphum_unit_id, "a", "temphum")))
             else:
                 health, err, online, text = self.temphum.health(
                     now_ms, self.cfg.temphum_stale_ms)
                 entries.append(HealthEntry("温湿度", proto.KIND_TEMPHUM, 0,
                                            health, err, online, 0, text,
-                                           self._addr_rtu(self.cfg.temphum_unit_id)))
+                                           self._addr_rtu(self.cfg.temphum_unit_id, "a", "temphum")))
         # ---- 流量计 ----
-        if self.cfg.enable_flowmeter:
+        if not bool(getattr(self.cfg, "enable_flowmeter", True)):
+            entries.append(HealthEntry("电磁流量计", proto.KIND_FLOWMETER,
+                                       0, proto.HEALTH_OFFLINE, 0, False,
+                                       0, "已停用",
+                                       self._addr_rtu_safe("flowmeter_unit_id",
+                                                           "b", "flowmeter"),
+                                       disabled=True))
+        else:
             if self.flowmeter is None:
                 entries.append(HealthEntry("电磁流量计", proto.KIND_FLOWMETER,
                                            0, proto.HEALTH_OFFLINE, 0, False,
                                            0, "未装配",
                                            self._addr_rtu(
-                                               self.cfg.flowmeter_unit_id, "b")))
+                                               self.cfg.flowmeter_unit_id, "b",
+                                               "flowmeter")))
             else:
                 health, err, online, text = self.flowmeter.health(
                     now_ms, self.cfg.flowmeter_stale_ms)
                 entries.append(HealthEntry("电磁流量计", proto.KIND_FLOWMETER,
                                            0, health, err, online, 0, text,
                                            self._addr_rtu(
-                                               self.cfg.flowmeter_unit_id, "b")))
+                                               self.cfg.flowmeter_unit_id, "b",
+                                               "flowmeter")))
         # ---- 浊度仪（逐台）----
         for idx, tm in enumerate(self.turbidity):
             # [类别必须是"水质"] 曾经误用 KIND_TEMPHUM，首页"类型"列把两台
@@ -5949,21 +7496,29 @@ class App(object):
                     if idx < len(self.cfg.turbidity_unit_ids) else "?")
             if not turbidity_enabled(self.cfg, idx):
                 # [逐台开关 2026-11-10] 停采的台明确报"已停用"，别伪装成
-                # 掉线（会误导现场去查接线）。
+                # 掉线（会误导现场去查接线）。disabled=True ⇒ 状态列显示
+                # 「禁用」、健康边沿不写离线/恢复告警（2026-12-03）。
                 entries.append(HealthEntry(("进水浊度仪" if (idx + 1) == 1 else "出水浊度仪"),
                                            proto.KIND_WATER, 0,
                                            proto.HEALTH_OFFLINE, 0, False, 0,
                                            "已停用",
-                                           self._addr_rtu(unit, "b")))
+                                           self._addr_rtu(unit, "b", "turbidity%d" % (idx + 1)),
+                                           disabled=True))
                 continue
             health, err, online, text = tm.health(
                 now_ms, self.cfg.turbidity_stale_ms)
             entries.append(HealthEntry(("进水浊度仪" if (idx + 1) == 1 else "出水浊度仪"),
                                        proto.KIND_WATER, 0,
                                        health, err, online, 0, text,
-                                       self._addr_rtu(unit, "b")))
+                                       self._addr_rtu(unit, "b", "turbidity%d" % (idx + 1))))
         # ---- 进水泵 ----
-        if self.pump_bank is not None:
+        if not bool(getattr(self.cfg, "enable_pump", True)):
+            # [禁用=「已停用」2026-12-03] 与浊度逐台停用同口径。
+            entries.append(HealthEntry("进水泵", proto.KIND_DIGITAL_IO, 0,
+                                       proto.HEALTH_OFFLINE, 0, False, 0,
+                                       "已停用", self._pump_addr(),
+                                       disabled=True))
+        elif self.pump_bank is not None:
             health, online, text = self.pump_bank.health_summary(
                 now_ms, self.cfg.pump_stale_ms)
             # 泵没有独立通讯口，是数字量模块上的一路 DO ⇒ 报模块地址 + 口
@@ -5973,10 +7528,24 @@ class App(object):
         # ---- 按钮组（现场操作柱）----
         # [必须 getattr] 单测/工具会用 object.__new__(App) 造"半初始化"
         # 实例来测 collect_health，那时 __init__ 没跑、属性不存在。
-        if getattr(self, "button_station", None) is not None:
+        # [禁用=「已停用」2026-12-03] 装配恒建对象，这里按开关出条目。
+        if not bool(getattr(self.cfg, "enable_buttons", True)):
+            entries.append(HealthEntry("按钮组", proto.KIND_DIGITAL_IO, 0,
+                                       proto.HEALTH_OFFLINE, 0, False, 0,
+                                       "已停用", self._button_addr(),
+                                       disabled=True))
+        elif getattr(self, "button_station", None) is not None:
             entries.append(self._button_health(now_ms))
         # ---- 模拟量 ----
-        if self.cfg.enable_analog:
+        if not bool(getattr(self.cfg, "enable_analog", True)):
+            ai_cfg = getattr(self.cfg, "analog", None)
+            ai_addr = (self._addr_tcp(ai_cfg.host, ai_cfg.port)
+                       if ai_cfg is not None else "")
+            entries.append(HealthEntry("模拟量模块", proto.KIND_ANALOG_IO, 0,
+                                       proto.HEALTH_OFFLINE, 0, False, 0,
+                                       "已停用", ai_addr,
+                                       disabled=True))
+        else:
             if self.analog is None:
                 entries.append(HealthEntry("模拟量模块", proto.KIND_ANALOG_IO, 0,
                                            proto.HEALTH_OFFLINE, 0, False, 0,
@@ -5998,21 +7567,120 @@ class App(object):
                 entries.extend(self._analog_channel_health(
                     now_ms, health, online))
         # ---- 数字量（逐模块）----
+        # [禁用=「已停用」2026-12-03] 逐模块各出一条已停用条目（对象恒建）。
+        _dio_on = bool(getattr(self.cfg, "enable_digital", True))
         for i, dev in enumerate(self.digital):
-            health, err, online, text = dev.health(now_ms,
-                                                   self.cfg.digital_stale_ms)
             mods = self.cfg.digital_modules
             mcfg = mods[i] if i < len(mods) else None
+            if not _dio_on:
+                entries.append(HealthEntry(
+                    dev.name, proto.KIND_DIGITAL_IO, i,
+                    proto.HEALTH_OFFLINE, 0, False, 0, "已停用",
+                    self._addr_tcp(mcfg.host, mcfg.port) if mcfg else "",
+                    disabled=True))
+                continue
+            health, err, online, text = dev.health(now_ms,
+                                                   self.cfg.digital_stale_ms)
             entries.append(HealthEntry(
                 dev.name, proto.KIND_DIGITAL_IO, i,
                 health, err, online, 0, text,
                 self._addr_tcp(mcfg.host, mcfg.port) if mcfg else ""))
         # ---- 电磁阀组（一个条目，含几路故障的摘要）----
-        if self.valve_bank is not None:
+        if not bool(getattr(self.cfg, "enable_valves", True)):
+            entries.append(HealthEntry("电动球阀组", proto.KIND_VALVE, 0,
+                                       proto.HEALTH_OFFLINE, 0, False, 0,
+                                       "已停用", self._valve_addr(),
+                                       disabled=True))
+        elif self.valve_bank is not None:
             health, online, text = self.valve_bank.health_summary(now_ms)
             entries.append(HealthEntry("电动球阀组", proto.KIND_VALVE, 0,
                                        health, 0, online, 0, text,
                                        self._valve_addr()))
+        # ---- 智能执行器（逐台；与 cfg.smart_valve_items 按下标对位）----
+        # [停用项明确报「已停用」] 别伪装成掉线（误导现场去查接线），
+        # 与浊度仪逐台停用同口径；地址栏报 口·波特率·站号（_addr_rtu），
+        # 现场排故障一眼看出挂在哪条 485 的哪个站。
+        # [逐台开关 2026-12-03] 判据 = items[i].enabled（装配恒建对象，
+        # None 只是旧数据/测试桩的防御分支）。
+        # [必须 getattr] 单测/工具会用 object.__new__(App) + 假 cfg 造
+        # "半初始化"实例来测 collect_health（同按钮组条目口径）——那时
+        # cfg.smart_valve_items 与 self.smart_valves 都可能不存在。
+        sv_devices = getattr(self, "smart_valves", None) or []
+        for sv_i, sv_item in enumerate(
+                getattr(self.cfg, "smart_valve_items", None) or []):
+            sv_dev = (sv_devices[sv_i]
+                      if sv_i < len(sv_devices) else None)
+            sv_name = str(sv_item.get("name") or ("智能执行器%d" % (sv_i + 1)))
+            sv_unit = sv_item.get("unit")
+            sv_bus = sv_item.get("bus") or "b"
+            if sv_dev is None or not bool(sv_item.get("enabled", True)) \
+                    or not bool(getattr(sv_dev, "enabled", True)):
+                entries.append(HealthEntry(
+                    sv_name, proto.KIND_SMART_VALVE, 0,
+                    proto.HEALTH_OFFLINE, 0, False, 0, "已停用",
+                    self._addr_rtu(sv_unit, sv_bus),
+                    disabled=True))
+                continue
+            sv_health, sv_err, sv_online, sv_text = sv_dev.health(
+                now_ms, self.cfg.smart_valve_stale_ms)
+            entries.append(HealthEntry(
+                sv_name, proto.KIND_SMART_VALVE, 0,
+                sv_health, sv_err, sv_online, 0, sv_text,
+                self._addr_rtu_sv(sv_unit, sv_bus,
+                                  self.cfg.smart_valve_items[sv_i])))
+        # ---- 加药系统（K24 流量计 / 比例调节阀；2026-12-03）----
+        # [停用=「已停用」+ disabled=True] 沿用上一批 disabled 语义：停用
+        # 条目不写任何离线/恢复告警（配置态不是故障态），重新启用不写
+        # 「已恢复正常」假告警（_record_health_edges 的 disabled 排除）。
+        # [必须 getattr] 同智能执行器：半初始化实例可能没有这些属性。
+        df_dev = getattr(self, "dosing_flow", None)
+        df_en = bool(getattr(self.cfg, "enable_dosing_flow", True))
+        df_bus = getattr(self.cfg, "dosing_flow_bus", "b") or "b"
+        # [地址用 _addr_rtu_safe] 与既有「已停用」分支同口径：假 cfg
+        # （object.__new__ 的单测桩）缺 serial/serial_b 时降级为只报站号，
+        # 条目照出、不炸（test_units 的相机健康桩踩过这个）。
+        if not df_en or df_dev is None:
+            entries.append(HealthEntry(
+                "加药流量计", proto.KIND_DOSING_FLOW, 0,
+                proto.HEALTH_OFFLINE, 0, False, 0,
+                "已停用" if not df_en else "未装配",
+                self._addr_rtu_safe("dosing_flow_unit", df_bus,
+                                    "dosing_flow"),
+                disabled=True))
+        else:
+            # [设备对象 enabled 与 cfg 对齐（防御性复查，2026-12-03）] 正常
+            # 路径由 collect SET 与 start_polling 同步；这里再对齐一次，保证
+            # 「健康条目」与「快照 ready/online」永不出现口径矛盾（半初始化
+            # 桩或直接改 cfg 的路径也不会冒出「未配置」+「在线」）。
+            df_dev.enabled = bool(df_en)
+            df_health, df_err, df_online, df_text = df_dev.health(
+                now_ms, self._dosing_stale_ms(df_dev))
+            entries.append(HealthEntry(
+                "加药流量计", proto.KIND_DOSING_FLOW, 0,
+                df_health, df_err, df_online, 0, df_text,
+                self._addr_rtu_safe("dosing_flow_unit", df_bus,
+                                    "dosing_flow")))
+        dv_dev = getattr(self, "dosing_valve", None)
+        dv_en = bool(getattr(self.cfg, "enable_dosing_valve", True))
+        dv_bus = getattr(self.cfg, "dosing_valve_bus", "b") or "b"
+        if not dv_en or dv_dev is None:
+            entries.append(HealthEntry(
+                "加药调节阀", proto.KIND_DOSING_VALVE, 0,
+                proto.HEALTH_OFFLINE, 0, False, 0,
+                "已停用" if not dv_en else "未装配",
+                self._addr_rtu_safe("dosing_valve_unit", dv_bus,
+                                    "dosing_valve"),
+                disabled=True))
+        else:
+            # [防御性复查] 同流量计：把设备对象 enabled 对齐 cfg（见上）。
+            dv_dev.enabled = bool(dv_en)
+            dv_health, dv_err, dv_online, dv_text = dv_dev.health(
+                now_ms, self._dosing_stale_ms(dv_dev))
+            entries.append(HealthEntry(
+                "加药调节阀", proto.KIND_DOSING_VALVE, 0,
+                dv_health, dv_err, dv_online, 0, dv_text,
+                self._addr_rtu_safe("dosing_valve_unit", dv_bus,
+                                    "dosing_valve")))
         # ---- 网络相机（2026-11-20 进健康：动态 IP/断线也是运维要盯的
         #      事，与 485 设备同待遇）——只读采集器缓存，不发 IO ----
         # [始终显示 2026-11-20 用户口径「相机的连接情况加进入也没做」]
@@ -6023,7 +7691,8 @@ class App(object):
         if not getattr(self.cfg, "camera_enabled", False):
             entries.append(HealthEntry("网络相机", proto.KIND_CAMERA, 0,
                                        proto.HEALTH_OFFLINE, 0, False, 0,
-                                       "已停用", ""))
+                                       "已停用", "",
+                                       disabled=True))
         else:
             if online:
                 health = proto.HEALTH_OK
@@ -6071,7 +7740,10 @@ class App(object):
             # 这份记录是给两端共用的历史，首拍就把"开机前就异常的老状态"记
             # 成事件会误导 ⇒ 首拍只留基线，不记行（与客户端 track_health_
             # alarms 的首拍口径一致：prev is None ⇒ 不记）。
-            self._health_prev = {e.name: e.health for e in entries}
+            # [停用排除 2026-12-03] disabled 条目不进基线 —— 重新启用时
+            # prev.get(name) 是 None ⇒ 不写「已恢复正常」假告警。
+            self._health_prev = {e.name: e.health for e in entries
+                                 if not e.disabled}
             return
         if keys == self._health_last:
             return
@@ -6085,10 +7757,13 @@ class App(object):
         # 刷新），但**日志只在健康档真的变了**时记，并带上台位与新旧档位
         # ⇒ 翻日志能直接看出"哪台设备什么时候掉线/恢复"。
         prev = getattr(self, "_health_prev", None) or {}
+        # [停用排除 2026-12-03] 停用/启用切换不算"健康档变化"（不写
+        # 「设备健康变化」日志；边沿告警在 _record_health_edges 里跳过）。
         grade_changes = [
             (e.name, int(prev[e.name]), int(e.health))
             for e in entries
-            if e.name in prev and int(prev[e.name]) != int(e.health)
+            if not e.disabled and e.name in prev
+            and int(prev[e.name]) != int(e.health)
         ]
         # [健康边沿入库 2026-11-17] 边沿（正常→异常 / 异常→正常）写 alarms 表
         # ⇒ 客户端与网页端按 0x011A 取**同一份**历史（客户端重启不丢）。
@@ -6117,9 +7792,17 @@ class App(object):
           · 正常 → 异常（health >= HEALTH_STALE）：记一条，状态 = 异常文案；
           · 异常 → 正常：记一条「已恢复正常」；
           · 异常 → 另一种异常（过期→离线）：**不记**（同一段异常）。
+        [停用条目整条跳过 2026-12-03 用户口径「关闭采集后，不再检测是否
+        离线」] disabled 条目不写任何 alarm 行（含"恢复"）：它压根不参与
+        采集，"离线"是配置态不是故障态。**末尾更新 _health_prev 时同样
+        排除 disabled 条目** —— 这样重新启用（回到正常/异常档）时
+        prev.get(name) 是 None ⇒ 不写「已恢复正常」假告警，只按"首见"建
+        基线（下拍起才有边沿）。
         """
         prev = getattr(self, "_health_prev", None) or {}
         for e in entries:
+            if e.disabled:
+                continue
             old = prev.get(e.name)
             cur = int(e.health)
             if old is None or int(old) == cur:
@@ -6149,7 +7832,10 @@ class App(object):
                 self._log_with_store("健康边沿入库失败：%s: %s"
                                      % (type(exc).__name__, exc),
                                      proto.LOG_CAT_ALARM)
-        self._health_prev = {e.name: int(e.health) for e in entries}
+        # [停用排除 2026-12-03] disabled 条目不更新基线 ⇒ 重新启用时按
+        # "首见"建基线，不写「已恢复正常」假告警。
+        self._health_prev = {e.name: int(e.health) for e in entries
+                             if not e.disabled}
 
     # ==================================================================
     #                       订阅 / 首连 补发
@@ -6177,6 +7863,20 @@ class App(object):
             if not self.turbidity:
                 return None, None
             return self.encode_turbidity(), proto.DATATYPE_BSON
+        if topic == proto.TOPIC_SMART_VALVE_STATUS:
+            # 订阅补发一拍全量快照（免等 500ms 周期闸；键面与周期帧一致）。
+            if not self.cfg.smart_valve_items:
+                return None, None
+            return self.encode_smart_valves(), proto.DATATYPE_BSON
+        if topic == proto.TOPIC_DOSING_FLOW_STATUS:
+            # 订阅即补发一拍（编码函数对停用/离线出占位/缺值键）。
+            if getattr(self, "dosing_flow", None) is None:
+                return None, None
+            return self.encode_dosing_flow(), proto.DATATYPE_BSON
+        if topic == proto.TOPIC_DOSING_VALVE_STATUS:
+            if getattr(self, "dosing_valve", None) is None:
+                return None, None
+            return self.encode_dosing_valve(), proto.DATATYPE_BSON
         if topic == proto.TOPIC_PUMP_STATUS:
             if self.pump_bank is None:
                 return None, None
@@ -6355,6 +8055,13 @@ class App(object):
             proto.CMD_TURBIDITY_SNAPSHOT: self._h_turbidity_snapshot,
             proto.CMD_PUMP_SNAPSHOT: self._h_pump_snapshot,
             proto.CMD_PUMP_CONTROL: self._h_pump_control,
+            proto.CMD_SMART_VALVE_SNAPSHOT: self._h_smart_valve_snapshot,
+            proto.CMD_SMART_VALVE_CONTROL: self._h_smart_valve_control,
+            # [加药系统 2026-12-03] K24 流量计 / 比例调节阀（0x011F~0x0121）。
+            proto.CMD_DOSING_FLOW_SNAPSHOT: self._h_dosing_flow_snapshot,
+            proto.CMD_DOSING_VALVE_SNAPSHOT: self._h_dosing_valve_snapshot,
+            proto.CMD_DOSING_VALVE_CONTROL: self._h_dosing_valve_control,
+            proto.CMD_DOSING_FLOW_CONTROL: self._h_dosing_flow_control,
             proto.CMD_AUTO_CONTROL: self._h_auto_control,
             proto.CMD_CONFIG_GET: self._h_config_get,
             proto.CMD_CONFIG_SET: self._h_config_set,
@@ -6363,6 +8070,7 @@ class App(object):
             proto.CMD_ALARM_PAGE: self._h_alarm_page,
             proto.CMD_VFD_PARAMS: self._h_vfd_params,
             proto.CMD_CAMERA_FRAME: self._h_camera_frame,
+            proto.CMD_VALVE_AUTOTUNE: self._h_valve_autotune,
         }.get(msg_code)
         if handler is None:
             # 未知命令必须回否定应答：不发则客户端空等到超时（观感「服务端死了」）。
@@ -6515,6 +8223,431 @@ class App(object):
         except Exception as exc:                        # noqa: BLE001
             self._log_auto_error(exc)
 
+    async def _watch_smart_valve_faults(self, now_ms):
+        """智能执行器故障**边沿** ⇒ 报警（具体 E 码，带 dev=9）+ 始终锁存；
+        是否顺带停设备由 smart_valves.faultStop 配置（2026-12-03）。
+
+        [与 _watch_vfd_fault 同构] 故障来自设备层（FC02 故障位 / 动作超时
+        解码成 state=Fault），"要不要停机/锁存"是业务决策 ⇒ app 把边沿转成
+        控制层的 raise_fault。
+        [为什么只认边沿] 故障挂着不动时每拍报一次会把报警表刷爆 ⇒ 只报
+        "新发生的故障"。逐台各自记基线（`_sv_faulted[index]`），首拍记基线
+        但**启动就带着故障也要报**（同 VFD 口径：设备带着故障上线必须让人
+        看见，否则"打开软件那一刻就已经故障"的设备永远没人知道）。
+        [锁存语义] faultStop=false 也调用 raise_fault（stop_devices=False）
+        ⇒ 只锁存 + 报警，不停设备；故障自己消失**不解锁**，必须人工复位
+        （op=4 / 设备故障复位）。stop=true 时停设备与现场停止按钮同款。
+        """
+        ctl = getattr(self, "auto_controller", None)
+        devs = getattr(self, "smart_valves", None) or []
+        sv_items = getattr(self.cfg, "smart_valve_items", None) or []
+        if not devs:
+            return
+        stop = bool((self.cfg.smart_valves or {}).get(
+            "fault_stop", proto.SMART_VALVE_FAULT_STOP_DEF))
+        for index, dev in enumerate(devs):
+            if dev is None:                     # 停用项占位（不建模）
+                continue
+            # [逐台停用 2026-12-03] 停用的台不再轮询 ⇒ 数据停更，不能拿
+            # 冻结的旧状态判故障边沿（也不该给停用台报故障）。
+            if (index < len(sv_items)
+                    and not bool(sv_items[index].get("enabled", True))):
+                continue
+            faulted = (getattr(dev, "state", None)
+                       == proto.HsfValveState.Fault)
+            if index not in self._sv_faulted:
+                # 首拍：记基线；faulted=True 也要报（同 VFD 口径）。
+                self._sv_faulted[index] = faulted
+                if not faulted:
+                    continue
+            elif faulted == self._sv_faulted[index]:
+                continue
+            else:
+                self._sv_faulted[index] = faulted
+            if not faulted:
+                # 故障消失**不解锁**（必须人工复位）——只留个日志。
+                self._log_with_store(
+                    "%s 故障已消失（报警仍锁存，需手动复位）"
+                    % (getattr(dev, "name", None) or "进水调节阀"),
+                    proto.LOG_CAT_ALARM)
+                continue
+            detail = str(getattr(dev, "fault_text", "") or "") \
+                or "执行器故障"
+            full = "%s故障：%s（%s）" % (
+                getattr(dev, "name", None) or "进水调节阀", detail,
+                "已停止设备，需复位" if stop else "仅报警锁存，需复位")
+            try:
+                # [自己发这条告警] 带 dev=9 ⇒ 报警表"类型"列显示
+                # "智能执行器"；控制器只负责锁存 + （按配置）停设备
+                # （enqueue_alarm=False ⇒ 别再排一条）。
+                await self._publish_alarm_event(
+                    proto.AUTO_ALARM_DEVICE_FAULT, full,
+                    proto.KIND_SMART_VALVE, now_ms)
+                if ctl is not None:
+                    ctl.raise_fault(proto.AUTO_ALARM_DEVICE_FAULT, full,
+                                    now_ms, stop_devices=stop,
+                                    enqueue_alarm=False)
+            except Exception as exc:                    # noqa: BLE001
+                self._log_auto_error(exc)
+
+    async def _watch_dosing_valve_fault(self, now_ms):
+        """加药调节阀（RS485 比例阀）故障边沿 ⇒ 报警 + 始终锁存。
+
+        [与智能执行器同口径 2026-12-05] 两台调节阀牌子不同、设备类不同
+        （KIND_SMART_VALVE=9 / KIND_DOSING_VALVE=11），但故障保护语义一致：
+        动作超时等设备层故障 ⇒ 一条 kind=7「设备故障」告警（带 dev 键，
+        报警表类型列显示「加药调节阀」）+ 报警锁存；是否顺带停设备与进水
+        调节阀共用 smart_valves.faultStop（一个开关管两台调节阀）。
+        [首拍带故障也报] 同 VFD/智能执行器：设备带着故障上线必须让人看见。
+        [故障消失不解锁] 只留日志，必须人工复位（op=4 / 设备故障复位）。
+        """
+        ctl = getattr(self, "auto_controller", None)
+        dev = getattr(self, "dosing_valve", None)
+        if dev is None or not bool(getattr(dev, "enabled", True)):
+            return
+        faulted = (getattr(dev, "state", None)
+                   == proto.HsfValveState.Fault)
+        if self._dv_faulted is None:
+            self._dv_faulted = faulted
+            if not faulted:
+                return
+        elif faulted == self._dv_faulted:
+            return
+        else:
+            self._dv_faulted = faulted
+        if not faulted:
+            self._log_with_store(
+                "加药调节阀故障已消失（报警仍锁存，需手动复位）",
+                proto.LOG_CAT_ALARM)
+            return
+        stop = bool((self.cfg.smart_valves or {}).get(
+            "fault_stop", proto.SMART_VALVE_FAULT_STOP_DEF))
+        detail = str(getattr(dev, "fault_text", "") or "") or "调节阀故障"
+        full = "加药调节阀故障：%s（%s）" % (
+            detail, "已停止设备，需复位" if stop else "仅报警锁存，需复位")
+        try:
+            # [自己发这条告警] 带 dev=KIND_DOSING_VALVE ⇒ 报警表“类型”列
+            # 显示「加药调节阀」；控制器只负责锁存 + 按配置停设备。
+            await self._publish_alarm_event(
+                proto.AUTO_ALARM_DEVICE_FAULT, full,
+                proto.KIND_DOSING_VALVE, now_ms)
+            if ctl is not None:
+                ctl.raise_fault(proto.AUTO_ALARM_DEVICE_FAULT, full,
+                                now_ms, stop_devices=stop,
+                                enqueue_alarm=False)
+        except Exception as exc:                        # noqa: BLE001
+            self._log_auto_error(exc)
+
+    # ==================================================================
+    #            设备掉线保护（device_guard；2026-12-03 新增）
+    # ==================================================================
+
+    #: 掉线保护的设备清单：键（cfg.device_guard / 协议）→ (显示名, KIND_*)。
+    #: [显示名] 与健康条目/界面叫法一致（vfd 叫"搅拌泵"不叫"变频器"）；
+    #: KIND_* 进告警帧 dev 键（客户端报警页"类型"列 + alarms 表来源映射）。
+    #: 顺序 = 协议键顺序（DEVICE_GUARD_DEVICE_KEYS）。
+    _DG_DEVICES = (
+        ("vfd", "搅拌泵", proto.KIND_VFD),
+        ("temphum", "温湿度", proto.KIND_TEMPHUM),
+        ("flowmeter", "电磁流量计", proto.KIND_FLOWMETER),
+        ("turbidity1", "进水浊度仪", proto.KIND_WATER),
+        ("turbidity2", "出水浊度仪", proto.KIND_WATER),
+        ("analog", "模拟量模块", proto.KIND_ANALOG_IO),
+        ("digital", "数字量", proto.KIND_DIGITAL_IO),
+        ("valves", "电动球阀组", proto.KIND_VALVE),
+        ("pump", "进水泵", proto.KIND_DIGITAL_IO),
+        # [2026-12-05] 显示名改用现场配置名（旧名「智能执行器」）；加药
+        # 流量计/调节阀纳入掉线保护（新设备落地后补齐）。
+        ("smart", "进水调节阀", proto.KIND_SMART_VALVE),
+        ("dosing_flow", "加药流量计", proto.KIND_DOSING_FLOW),
+        ("dosing_valve", "加药调节阀", proto.KIND_DOSING_VALVE),
+    )
+
+    @staticmethod
+    def _dg_health_is_disconnected(health):
+        """health() 的四元组首元 ∈ {HEALTH_STALE, HEALTH_OFFLINE} ⇒ 掉线。
+
+        [为什么不是 >= HEALTH_STALE 2026-12-03 复核实锅] HEALTH 档位
+        OK=0/WARNING=1/STALE=2/OFFLINE=3/**FAULT=4**——数值判会把
+        **在线、数据新鲜但故障**的设备（VFD 故障 health()=FAULT、阀组有
+        阀故障 health_summary()=FAULT）说成「掉线」：一次普通变频器故障
+        会叠加一条 kind=13「设备离线」+ 二次停机/入库，block 文本还会写
+        「有设备离线」（实际是故障）。掉线的语义是**采不到数据**（离线
+        或数据过期）；FAULT 档的 online/valid 都是 True——是有数据、
+        只是故障。与 autocontrol._vfd_telemetry_valid 的既有口径对齐
+        （health in (OK, FAULT) = 遥测新鲜有效）⇒ 故障走**设备故障链**
+        （_watch_vfd_fault / _watch_smart_valve_faults，kind=7），掉线
+        保护只管**采不到数据**，两链不重复报警/停机。
+        """
+        try:
+            return int(health[0]) in (proto.HEALTH_STALE,
+                                      proto.HEALTH_OFFLINE)
+        except Exception:                               # noqa: BLE001
+            return False
+
+    def _dg_offline_now(self, now_ms):
+        """各设备**当前**是否掉线（只读缓存，不发 IO）。
+
+        [先判禁用] 被禁用的设备**不算掉线**（它压根不参与——拿"被关了"
+        当"掉线了"会天天误报）。设备对象缺失（未装配/测试桩）同样不判。
+        [判据] health ∈ {HEALTH_STALE, HEALTH_OFFLINE}（离线与数据过期
+        都算"采不到了"；FAULT = 在线但故障，**不算掉线**——故障走设备
+        故障链，见 _dg_health_is_disconnected 的注释）；
+        digital/analog 是多模块/单模块对象：digital = **任一**模块掉线即掉线。
+        """
+        out = {}
+        cfg = self.cfg
+        # ---- vfd / temphum / flowmeter（485 单设备，enable_serial 管装配）----
+        for key, attr, stale in (
+                ("vfd", "vfd", None),
+                ("temphum", "temphum", None),
+                ("flowmeter", "flowmeter", None)):
+            out[key] = False
+            if not bool(getattr(cfg, "enable_%s" % key, True)):
+                continue
+            dev = getattr(self, attr, None)
+            if dev is None:
+                continue
+            try:
+                if key == "vfd":
+                    stale_ms = self.VFD_STALE_MS
+                else:
+                    stale_ms = int(getattr(cfg, "%s_stale_ms" % key, 5000))
+                out[key] = self._dg_health_is_disconnected(
+                    dev.health(now_ms, stale_ms))
+            except Exception:                           # noqa: BLE001
+                out[key] = False
+        # ---- 浊度两台（逐台开关）----
+        for idx in (1, 2):
+            key = "turbidity%d" % idx
+            out[key] = False
+            tm_list = getattr(self, "turbidity", None) or []
+            tm = tm_list[idx - 1] if idx - 1 < len(tm_list) else None
+            if tm is None or not turbidity_enabled(cfg, idx - 1):
+                continue
+            try:
+                out[key] = self._dg_health_is_disconnected(
+                    tm.health(now_ms, int(getattr(cfg, "turbidity_stale_ms",
+                                                  5000))))
+            except Exception:                           # noqa: BLE001
+                out[key] = False
+        # ---- 模拟量 / 数字量 ----
+        out["analog"] = False
+        if bool(getattr(cfg, "enable_analog", True)):
+            ai = getattr(self, "analog", None)
+            if ai is not None:
+                try:
+                    out["analog"] = self._dg_health_is_disconnected(
+                        ai.health(now_ms, self.AI_STALE_MS))
+                except Exception:                       # noqa: BLE001
+                    out["analog"] = False
+        out["digital"] = False
+        if bool(getattr(cfg, "enable_digital", True)):
+            for dev in (getattr(self, "digital", None) or []):
+                try:
+                    if self._dg_health_is_disconnected(
+                            dev.health(now_ms,
+                                       int(getattr(cfg, "digital_stale_ms",
+                                                   5000)))):
+                        out["digital"] = True       # 任一模块掉线即掉线
+                        break
+                except Exception:                       # noqa: BLE001
+                    continue
+        # ---- 阀组 / 泵组（health_summary 三元组）----
+        out["valves"] = False
+        if bool(getattr(cfg, "enable_valves", True)):
+            bank = getattr(self, "valve_bank", None)
+            if bank is not None:
+                try:
+                    # [FAULT 不是掉线 2026-12-03] 有阀故障时 summary=FAULT
+                    # 但在线——那走阀告警链，掉线保护不抢。
+                    out["valves"] = self._dg_health_is_disconnected(
+                        bank.health_summary(now_ms))
+                except Exception:                       # noqa: BLE001
+                    out["valves"] = False
+        out["pump"] = False
+        if bool(getattr(cfg, "enable_pump", True)):
+            bank = getattr(self, "pump_bank", None)
+            if bank is not None:
+                try:
+                    out["pump"] = self._dg_health_is_disconnected(
+                        bank.health_summary(
+                            now_ms,
+                            int(getattr(cfg, "pump_stale_ms", 5000))))
+                except Exception:                       # noqa: BLE001
+                    out["pump"] = False
+        # ---- 智能执行器（总开关 + 逐台 enabled，任一启用台掉线即掉线）----
+        out["smart"] = False
+        sv_cfg = getattr(cfg, "smart_valves", None) or {}
+        if bool(sv_cfg.get("enabled", False)):
+            items = getattr(cfg, "smart_valve_items", None) or []
+            sv_devs = getattr(self, "smart_valves", None) or []
+            for i, item in enumerate(items):
+                if not bool(item.get("enabled", True)):
+                    continue
+                dev = sv_devs[i] if i < len(sv_devs) else None
+                if dev is None:
+                    continue
+                try:
+                    if self._dg_health_is_disconnected(
+                            dev.health(now_ms,
+                                       int(getattr(cfg,
+                                                   "smart_valve_stale_ms",
+                                                   5000)))):
+                        out["smart"] = True
+                        break
+                except Exception:                       # noqa: BLE001
+                    continue
+        # ---- 加药流量计 / 加药调节阀（2026-12-05 掉线保护扩展）----
+        # 判据与其它 485 单设备一致：先看启用开关（停用不算掉线），再按
+        # 该台自己的采集周期联动新鲜度阈值（_dosing_stale_ms 单一事实源）。
+        for key, attr, en_attr in (
+                ("dosing_flow", "dosing_flow", "enable_dosing_flow"),
+                ("dosing_valve", "dosing_valve", "enable_dosing_valve")):
+            out[key] = False
+            if not bool(getattr(cfg, en_attr, True)):
+                continue
+            dev = getattr(self, attr, None)
+            if dev is None or not bool(getattr(dev, "enabled", True)):
+                continue
+            try:
+                out[key] = self._dg_health_is_disconnected(
+                    dev.health(now_ms, self._dosing_stale_ms(dev)))
+            except Exception:                           # noqa: BLE001
+                out[key] = False
+        return out
+
+    async def _watch_device_offline(self, now_ms):
+        """设备掉线保护一拍：掉线**边沿**（正常→掉线）⇒ 动作。
+
+        [判据] `_dg_offline_now`（只读缓存不发 IO；被禁用的设备不判）。
+        [首拍只记基线] 服务端刚起时设备普遍还没上报第一帧（health 恒
+        STALE/OFFLINE）⇒ 第一拍只建基线、不发告警（与 _health_tick /
+        _flowmeter_alarm_step 同口径：启动时就在的老状态不是"新事件"）。
+        [边沿] 掉线挂着时**不重发**（报警页不该被同一件事刷爆）；
+        恢复也不重报——只留日志。
+        [动作] 一律发告警（kind=AUTO_ALARM_DEVICE_OFFLINE=13，带 dev 键，
+        文本「设备离线：<显示名>（已停止设备，需复位 | 仅告警）」）；
+        自动模式下配置了 stop 的设备顺带 `raise_fault`（= **锁存** + 停
+        设备，人工复位后才允许再启动）；非自动模式**不停不锁**（手动模式
+        设备由人操作，保护不抢方向盘）。
+        [恢复] 掉线→正常：仅当之前因它锁过才记「设备恢复（报警仍锁存，
+        需手动复位）」；**不解锁**（人工复位才解）。
+        """
+        guard_cfg = getattr(self.cfg, "device_guard", None) or {}
+        ctl = getattr(self, "auto_controller", None)
+        prev = getattr(self, "_dg_offline", None)
+        if prev is None:
+            prev = self._dg_offline = {}
+        latched = getattr(self, "_dg_latched", None)
+        if latched is None:
+            latched = self._dg_latched = set()
+        try:
+            now_offline = self._dg_offline_now(now_ms)
+        except Exception as exc:                        # noqa: BLE001
+            self._log_auto_error(exc)
+            return
+        if not getattr(self, "_dg_primed", False):
+            # [首拍只记基线] 见 __init__._dg_primed 的注释：启动时设备普遍
+            # 还没上报，全表"数据过期"不是新发生的掉线 ⇒ 只建基线不告警。
+            self._dg_primed = True
+            for key, _name, _kind in self._DG_DEVICES:
+                prev[key] = bool(now_offline.get(key))
+            return
+        for key, name, kind in self._DG_DEVICES:
+            off = bool(now_offline.get(key))
+            was = bool(prev.get(key))
+            if off == was:
+                continue
+            prev[key] = off
+            if off:
+                stop = bool(self.is_auto()) and bool(
+                    (guard_cfg.get(key) or {}).get("stop", False))
+                suffix = "已停止设备，需复位" if stop else "仅告警"
+                full = "设备离线：%s（%s）" % (name, suffix)
+                self._log_with_store("掉线保护：%s" % full,
+                                     proto.LOG_CAT_ALARM)
+                try:
+                    await self._publish_alarm_event(
+                        proto.AUTO_ALARM_DEVICE_OFFLINE, full, kind, now_ms)
+                except Exception as exc:                # noqa: BLE001
+                    self._log_auto_error(exc)
+                if stop and ctl is not None:
+                    try:
+                        # [=锁存+停设备] 与设备故障同款：stop_devices=True、
+                        # 自己已发过告警 ⇒ enqueue_alarm=False 别再排一条。
+                        ctl.raise_fault(proto.AUTO_ALARM_DEVICE_OFFLINE,
+                                        full, now_ms, stop_devices=True,
+                                        enqueue_alarm=False)
+                    except Exception as exc:            # noqa: BLE001
+                        self._log_auto_error(exc)
+                    latched.add(key)
+            elif key in latched:
+                latched.discard(key)
+                self._log_with_store(
+                    "掉线保护：设备恢复（报警仍锁存，需手动复位）：%s" % name,
+                    proto.LOG_CAT_ALARM)
+
+    def _offline_block_text(self):
+        """启动闸文本：block=True 且当前掉线的设备清单（"" = 放行）。
+
+        [三处同源] 远程 op=1、现场启动按钮、启动灯 ready 都走
+        start_preconditions ⇒ 本回调一处注入全覆盖。只读缓存，不发 IO。
+        """
+        guard_cfg = getattr(self.cfg, "device_guard", None) or {}
+        names = []
+        try:
+            now_offline = self._dg_offline_now(self._now_ms())
+        except Exception:                               # noqa: BLE001
+            return ""
+        for key, name, _kind in self._DG_DEVICES:
+            if bool((guard_cfg.get(key) or {}).get("block", False)) \
+                    and now_offline.get(key):
+                names.append(name)
+        if not names:
+            return ""
+        return "有设备离线，禁止启动自动模式：%s" % "、".join(names)
+
+    def _config_device_guard_doc(self):
+        """掉线保护配置快照（GET/SET 应答用；device_guard 节）。"""
+        guard = getattr(self.cfg, "device_guard", None) or {}
+        return {key: dict(guard.get(key)
+                          or {"stop": False, "block": False})
+                for key in proto.DEVICE_GUARD_DEVICE_KEYS}
+
+    def _cfg_set_device_guard_doc(self, body):
+        """整节校验并写入 device_guard（非法抛 ValueError；合法返回是否变化）。
+
+        [整节校验] 未知设备键拒；每设备必须对象且只含 stop/block、值必须
+        bool（strict_bool）——这些都是"掉线要不要停线/禁启"的安全语义，
+        坏类型宁可报错不能猜。允许子集（只下发要改的设备），未带的键不动。
+        """
+        if not isinstance(body, dict) or not body:
+            raise ValueError("载荷里没有配置键")
+        guard = getattr(self.cfg, "device_guard", None)
+        if guard is None:
+            raise ValueError("配置缺少 device_guard 节")
+        changed = False
+        for key, sub in body.items():
+            if key not in proto.DEVICE_GUARD_DEVICE_KEYS:
+                raise ValueError(
+                    "未知设备键：%s（device_guard 节只认 %s）"
+                    % (key, "/".join(proto.DEVICE_GUARD_DEVICE_KEYS)))
+            if not isinstance(sub, dict):
+                raise ValueError("%s 的配置必须是对象" % key)
+            slot = dict(guard.get(key) or {"stop": False, "block": False})
+            for act, val in sub.items():
+                if act not in proto.DEVICE_GUARD_ACTION_KEYS:
+                    raise ValueError(
+                        "未知动作键：%s（%s 节只认 %s）"
+                        % (act, key, "/".join(proto.DEVICE_GUARD_ACTION_KEYS)))
+                flag = strict_bool(val, "%s.%s" % (key, act))
+                if slot.get(act) != flag:
+                    changed = True
+                slot[act] = flag
+            guard[key] = slot
+        return changed
+
     async def _h_vfd_control(self, session, request_id, msg_code, payload):
         # 1) 自动模式闸（最前置：连角色都不看）
         if self.is_auto():
@@ -6525,6 +8658,16 @@ class App(object):
                 % msg_code, proto.LOG_CAT_CTRL)
             await self._reply(session, request_id, msg_code, False,
                               "自动运行中：远程控制已被禁用（现场切换到手动后可用）")
+            return
+        # 1a-2) **设备禁用闸**（2026-12-03 设备禁用补齐）：搅拌泵被禁用
+        # （collect 节 vfdEnabled=false）⇒ 不参与远程控制（轮询与健康表
+        # 已由开关另行门控）。放在自动模式闸之后、任何 IO 之前。
+        if not bool(getattr(self.cfg, "enable_vfd", True)):
+            self._log_with_store(
+                "控制命令 0x%04X 被拒（搅拌泵已停用：vfdEnabled=false）"
+                % msg_code, proto.LOG_CAT_CTRL)
+            await self._reply(session, request_id, msg_code, False,
+                              "搅拌泵已停用（vfdEnabled=false）")
             return
         # 1b) **急停闸**（2026-11-06）：急停无信号时禁止一切"让设备动起来"的
         # 命令。放在角色门禁之前 —— 这是安全件，不依赖谁在操作。
@@ -7088,6 +9231,16 @@ class App(object):
             await self._reply(session, request_id, msg_code, False,
                               "自动运行中：远程控制已被禁用（现场切换到手动后可用）")
             return
+        # [设备禁用闸 2026-12-03] 数字量被禁用（digitalEnabled=false）⇒
+        # 整组写与单点写**都拒**（DO 是执行器输出；DO7~9 按钮灯也一并停——
+        # 禁用语义就是"这台设备不参与"）。
+        if not bool(getattr(self.cfg, "enable_digital", True)):
+            self._log_with_store(
+                "控制命令 0x%04X 被拒（数字量已停用：digitalEnabled=false）"
+                % msg_code, proto.LOG_CAT_CTRL)
+            await self._reply(session, request_id, msg_code, False,
+                              "数字量已停用（digitalEnabled=false）")
+            return
         if not permissions.can(session, proto.PERM_DEVICE_CONTROL):
             await self._reply(session, request_id, msg_code, False,
                               permissions.denied_text(
@@ -7187,6 +9340,15 @@ class App(object):
                 % msg_code, proto.LOG_CAT_CTRL)
             await self._reply(session, request_id, msg_code, False,
                               "自动运行中：远程控制已被禁用（现场切换到手动后可用）")
+            return
+        # [设备禁用闸 2026-12-03] 阀组被禁用（valvesEnabled=false）⇒ 拒。
+        # 自动序列（autocontrol）驱动阀不受本开关影响——那是现场工艺。
+        if not bool(getattr(self.cfg, "enable_valves", True)):
+            self._log_with_store(
+                "控制命令 0x%04X 被拒（电动球阀组已停用：valvesEnabled=false）"
+                % msg_code, proto.LOG_CAT_CTRL)
+            await self._reply(session, request_id, msg_code, False,
+                              "电动球阀组已停用（valvesEnabled=false）")
             return
         if not permissions.can(session, proto.PERM_DEVICE_CONTROL):
             await self._reply(session, request_id, msg_code, False,
@@ -7308,6 +9470,14 @@ class App(object):
             await self._reply(session, request_id, msg_code, False,
                               "自动运行中：远程控制已被禁用（现场切换到手动后可用）")
             return
+        # [设备禁用闸 2026-12-03] 泵组被禁用（pumpEnabled=false）⇒ 拒。
+        if not bool(getattr(self.cfg, "enable_pump", True)):
+            self._log_with_store(
+                "控制命令 0x%04X 被拒（进水泵已停用：pumpEnabled=false）"
+                % msg_code, proto.LOG_CAT_CTRL)
+            await self._reply(session, request_id, msg_code, False,
+                              "进水泵已停用（pumpEnabled=false）")
+            return
         if not permissions.can(session, proto.PERM_DEVICE_CONTROL):
             await self._reply(session, request_id, msg_code, False,
                               permissions.denied_text(
@@ -7361,6 +9531,509 @@ class App(object):
                 doc[prefix + proto.KEY_PUMP_TEXT] = item.text
         return doc
 
+    # ---- 智能执行器（快照 / 开度控制；2026-12-02）----
+    async def _h_smart_valve_snapshot(self, session, request_id, msg_code,
+                                      payload):
+        """智能执行器快照：逐台现读一次再回（失败不崩，回上一拍 + 离线态）。
+
+        [单台失败不拖垮整帧] 真实现场常有一台在修；read_fresh 内部已把
+        异常折成 (False, err)，这里只记日志、帧照回（online=false 如实报）。
+        """
+        if not self.cfg.smart_valve_items:
+            await self._reply(session, request_id, msg_code, False,
+                              "智能执行器未装配")
+            return
+        now = self._now_ms()
+        sv_items = self.cfg.smart_valve_items
+        for sv_i, sv_dev in enumerate(self.smart_valves):
+            if sv_dev is None:
+                continue
+            # [逐台停用 2026-12-03] 停用的台不现读（读它只会超时拖慢整帧），
+            # 快照按「已停用」占位回。
+            if (sv_i < len(sv_items)
+                    and not bool(sv_items[sv_i].get("enabled", True))):
+                continue
+            ok, err = await devices.read_fresh(sv_dev, now)
+            if not ok:
+                # 类别 = alarm：485 现读失败（通信故障），运维要在日志页看到。
+                self._log_with_store("%s 现读失败：%s" % (sv_dev.name, err),
+                                     proto.LOG_CAT_ALARM)
+        await session.send_response(request_id, msg_code,
+                                    self.encode_smart_valves())
+
+    async def _h_smart_valve_control(self, session, request_id, msg_code,
+                                     payload):
+        """智能执行器开度控制：载荷 {"index":int, "pos":0..100}。
+
+        [闸门顺序与电磁阀/泵同口径] 自动模式拒绝 → 设备控制权限 → 解析
+        → index 范围 → pos 数值 → 离线/停用 → 报警锁存（**仅开度增大**）
+        → 下发 → 现读一次 → 回 ok/err + 全量快照（客户端拿到即可立即刷新）。
+
+        [锁存只拦"开度增大"] 与既有阀「开阀被闸、关阀放行」同一精神：
+        报警/保护停了设备之后，人得能把执行器关小/停住（安全侧动作不许
+        被闸卡死）；开度增大=让它重新做功 ⇒ 锁存未解时拒绝。
+        ±0.5% 以内视为保持，放行（proto.SV_POS_EPS）。
+        """
+        if not self.cfg.smart_valve_items:
+            await self._reply(session, request_id, msg_code, False,
+                              "智能执行器未装配")
+            return
+        if self.is_auto():
+            # 类别 = ctrl（拒绝留痕，与其它控制命令同一口径）。
+            self._log_with_store(
+                "控制命令 0x%04X 被拒（自动运行中：远程控制已被禁用）"
+                % msg_code, proto.LOG_CAT_CTRL)
+            await self._reply(session, request_id, msg_code, False,
+                              "自动运行中：远程控制已被禁用（现场切换到手动后可用）")
+            return
+        if not permissions.can(session, proto.PERM_DEVICE_CONTROL):
+            await self._reply(session, request_id, msg_code, False,
+                              permissions.denied_text(
+                                  proto.PERM_DEVICE_CONTROL))
+            return
+        try:
+            doc = bson.decode(payload)
+        except ValueError as exc:
+            await self._reply(session, request_id, msg_code, False,
+                              "控制载荷解析失败：%s" % exc)
+            return
+        index = doc.get("index")
+        if not isinstance(index, int) or isinstance(index, bool):
+            await self._reply(session, request_id, msg_code, False,
+                              "控制载荷缺 index 字段（执行器号 0 起）")
+            return
+        pos = doc.get(proto.SV_KEY_POS_REQ)
+        if isinstance(pos, bool) or not isinstance(pos, (int, float)):
+            await self._reply(session, request_id, msg_code, False,
+                              "控制载荷缺 pos 字段（开度 0~100）")
+            return
+        items = self.cfg.smart_valve_items
+        if index < 0 or index >= len(items):
+            await self._reply(session, request_id, msg_code, False,
+                              "执行器号越界（0~%d）" % (len(items) - 1))
+            return
+        # [逐台停用 2026-12-03] 目标台 items[index].enabled=false ⇒ 拒
+        # （沿用停用拒文案；装配恒建对象，停用只断轮询与控制）。
+        if not bool(items[index].get("enabled", True)):
+            self._log_with_store(
+                "控制命令 0x%04X 被拒（智能执行器已停用：%s）"
+                % (msg_code, items[index].get("name") or ""),
+                proto.LOG_CAT_CTRL)
+            await self._reply(session, request_id, msg_code, False,
+                              "智能执行器已停用：%s"
+                              % (items[index].get("name") or ""))
+            return
+        dev = (self.smart_valves[index]
+               if index < len(self.smart_valves) else None)
+        if dev is None:
+            # 停用项：没有设备对象可发，fail-closed 明确拒（不假装成功）。
+            await self._reply(session, request_id, msg_code, False,
+                              "智能执行器已停用：%s"
+                              % (items[index].get("name") or ""))
+            return
+        if not dev.online:
+            await self._reply(session, request_id, msg_code, False,
+                              "智能执行器离线：%s" % dev.name)
+            return
+        # [报警锁存闸] 只有"开度增大"才查（关小/保持放行）。
+        if float(pos) > float(dev.pos_pct) + proto.SV_POS_EPS:
+            why = self._fault_gate_text()
+            if why:
+                self._log_with_store(
+                    "控制命令 0x%04X 被拒（%s）" % (msg_code, why),
+                    proto.LOG_CAT_CTRL)
+                await self._reply(session, request_id, msg_code, False, why)
+                return
+        ok, err = await dev.set_position(float(pos))
+        # 命令后强制现读，让应答带**命令之后**的回显（否则界面第一下不变）。
+        # 读失败不影响应答（命令本身已受理），状态按上一拍如实回。
+        await devices.read_fresh(dev, self._now_ms(), min_interval_ms=0)
+        await self._reply(session, request_id, msg_code, ok, err or None,
+                          extra=self._smart_valve_doc())
+
+    # ---- 加药系统（K24 流量计 / 比例调节阀；2026-12-03）----
+    async def _h_dosing_flow_snapshot(self, session, request_id, msg_code,
+                                      payload):
+        """加药流量计快照：现读一次再回（失败不崩，回上一拍 + 离线态）。
+
+        [停用也不拒] 停用时回 ready=false/text 占位（客户端据此显示
+        「已停用」而不是把连接判死）；只有对象未装配（enable_serial 关、
+        半初始化桩）才回否定应答——与智能执行器"未装配"口径一致。
+        """
+        dev = getattr(self, "dosing_flow", None)
+        if dev is None:
+            await self._reply(session, request_id, msg_code, False,
+                              "加药流量计未装配")
+            return
+        if bool(getattr(self.cfg, "enable_dosing_flow", True)):
+            ok, err = await devices.read_fresh(dev, self._now_ms())
+            if not ok:
+                # 类别 = alarm：485 现读失败（通信故障），运维要在日志页看到。
+                self._log_with_store("%s 现读失败：%s" % (dev.name, err),
+                                     proto.LOG_CAT_ALARM)
+        await session.send_response(request_id, msg_code,
+                                    self.encode_dosing_flow())
+
+    async def _h_valve_autotune(self, session, request_id, msg_code,
+                                payload):
+        """调节阀 PID 自动整定（启动/查询两步；后台任务执行）。
+
+        [为什么拆两步 2026-12-05] 整定要 10~15 秒（阶跃 + 等流量稳定），
+        超过 XLINK 的 6s 静默阈值；同步等会把会话挂死（客户端自己也会
+        判静默断链）。⇒ 启动立即回包，客户端 1s 一次用 action=status
+        轮询（轮询本身保活），完成后回 Kp/Ki/Kd。
+        载荷：{"device":..., "action":"start"|"status"}（缺省 start）。
+        """
+        if not permissions.can(session, proto.PERM_AUTO_CONTROL):
+            await self._reply(session, request_id, msg_code, False,
+                              permissions.denied_text(
+                                  proto.PERM_AUTO_CONTROL))
+            return
+        try:
+            doc = bson.decode(payload)
+        except ValueError as exc:
+            await self._reply(session, request_id, msg_code, False,
+                              "整定载荷解析失败：%s" % exc)
+            return
+        doc = doc or {}
+        dev_id = str(doc.get("device") or "")
+        if dev_id not in ("inletValve", "dosingValve"):
+            await self._reply(session, request_id, msg_code, False,
+                              "device 必须是 inletValve 或 dosingValve")
+            return
+        action = str(doc.get("action") or "start")
+        if action == "status":
+            _res = dict(self._autotune_result.get(dev_id) or {})
+            _running = bool(self._autotune_busy
+                            and self._autotune_dev == dev_id)
+            await self._reply(session, request_id, msg_code, True, None,
+                              extra={"device": dev_id,
+                                     "running": _running,
+                                     "done": bool(_res),
+                                     **_res})
+            return
+        if action != "start":
+            await self._reply(session, request_id, msg_code, False,
+                              "action 必须是 start 或 status")
+            return
+        if self.is_auto():
+            await self._reply(session, request_id, msg_code, False,
+                              "自动模式下不允许整定（先切换到手动）")
+            return
+        if getattr(self.auto_controller, "_running", False):
+            await self._reply(session, request_id, msg_code, False,
+                              "自动运行中不允许整定（先停止自动运行）")
+            return
+        if self._autotune_busy:
+            await self._reply(session, request_id, msg_code, False,
+                              "已有一轮自动整定在进行")
+            return
+        dev = self.auto_controller.ctx.regulator(dev_id)
+        if dev is None:
+            await self._reply(session, request_id, msg_code, False,
+                              "调节阀未启用/未装配")
+            return
+        self._autotune_busy = True
+        self._autotune_dev = dev_id
+        self._autotune_result.pop(dev_id, None)
+        asyncio.ensure_future(self._valve_autotune_task(dev_id, dev))
+        await self._reply(session, request_id, msg_code, True,
+                          "自动整定已开始（约 10~15 秒）",
+                          extra={"device": dev_id, "running": True,
+                                 "done": False})
+
+    async def _valve_autotune_task(self, dev_id, dev):
+        """阶跃响应整定（后台任务；结果写 _autotune_result）。"""
+        is_inlet = dev_id == "inletValve"
+
+        def measure_reason():
+            """测不到闭环量时给**具体**原因（用户能照着修，别只说"不可用"）。"""
+            if is_inlet:
+                fm = getattr(self, "flowmeter", None)
+                if fm is None:
+                    return "进水流量计未装配"
+                if not getattr(fm, "online", False):
+                    return "进水流量计离线"
+                area = float(getattr(self.cfg, "filter_area_m2", 0.0) or 0.0)
+                if area <= 0.0:
+                    return ("过滤面积未设置（请先到「采集配置 → "
+                            "滤速计算面积」填实际面积并应用）")
+                return "进水流量读数不可用"
+            df = getattr(self, "dosing_flow", None)
+            if df is None:
+                return "加药流量计未装配"
+            if not getattr(df, "online", False):
+                return "加药流量计离线"
+            return "加药流量读数不可用"
+
+        def measure():
+            if is_inlet:
+                fm = getattr(self, "flowmeter", None)
+                area = float(getattr(self.cfg, "filter_area_m2", 0.0) or 0.0)
+                if fm is None or not getattr(fm, "online", False) or area <= 0.0:
+                    return None
+                try:
+                    return float(fm.flow) / area
+                except (TypeError, ValueError):
+                    return None
+            df = getattr(self, "dosing_flow", None)
+            if df is None or not getattr(df, "online", False):
+                return None
+            try:
+                return float(df.instant)
+            except (TypeError, ValueError):
+                return None
+
+        async def avg(n=3, gap=0.4):
+            vals = []
+            for _ in range(n):
+                v = measure()
+                if v is not None:
+                    vals.append(v)
+                await asyncio.sleep(gap)
+            if not vals:
+                raise ValueError(measure_reason())
+            return sum(vals) / float(len(vals))
+
+        u0 = 0.0
+        try:
+            deadline = time.monotonic() + 6.0
+            while time.monotonic() < deadline:
+                if measure() is not None:
+                    break
+                await asyncio.sleep(0.2)
+            else:
+                raise ValueError(measure_reason())
+            u0 = round(max(0.0, min(100.0, float(
+                getattr(dev, "pos_pct", 0.0) or 0.0))), 1)
+            await dev.set_position(u0)
+            await asyncio.sleep(1.0)
+            y0 = await avg()
+            u1 = round(u0 + 15.0 if u0 <= 70.0 else u0 - 15.0, 1)
+            u1 = max(0.0, min(100.0, u1))
+            await dev.set_position(u1)
+            await asyncio.sleep(6.0 if is_inlet else 4.0)
+            y1 = await avg()
+            du = u1 - u0
+            dy = y1 - y0
+            if abs(du) < 5.0 or dy * du <= 0.0 or abs(dy) < 1e-4:
+                raise ValueError(
+                    "响应不足或方向异常（Δ开度 %.1f%%，Δ测量 %+.3f），"
+                    "请确认流量计在线且开阀能改变流量" % (du, dy))
+            g = dy / du
+            kp = max(0.05, min(50.0, 0.5 / g))
+            ki = max(0.001, min(20.0, kp / 15.0))
+            self._log("调节阀[%s] 自动整定：u %.1f→%.1f%%，测量 %.3f→%.3f，"
+                      "增益 %.4f ⇒ Kp=%.2f Ki=%.2f"
+                      % (dev_id, u0, u1, y0, y1, g, kp, ki))
+            self._autotune_result[dev_id] = {
+                "ok": True, "device": dev_id,
+                "kp": round(kp, 3), "ki": round(ki, 4), "kd": 0.0,
+                "gain": round(g, 6), "u0": u0, "u1": u1,
+                "y0": round(y0, 3), "y1": round(y1, 3),
+                "measure": "velocity" if is_inlet else "flow"}
+        except ValueError as exc:
+            self._autotune_result[dev_id] = {"ok": False, "device": dev_id,
+                                             "err": str(exc)}
+        except Exception as exc:                        # noqa: BLE001
+            self._log("调节阀整定异常：%s" % exc)
+            self._autotune_result[dev_id] = {
+                "ok": False, "device": dev_id,
+                "err": "整定异常：%s" % type(exc).__name__}
+        finally:
+            self._autotune_busy = False
+            self._autotune_dev = ""
+            try:
+                await dev.set_position(u0)
+            except Exception:                           # noqa: BLE001
+                pass
+
+
+    async def _h_dosing_valve_snapshot(self, session, request_id, msg_code,
+                                       payload):
+        """加药调节阀快照：现读一次再回（失败不崩，回上一拍 + 离线态）。"""
+        dev = getattr(self, "dosing_valve", None)
+        if dev is None:
+            await self._reply(session, request_id, msg_code, False,
+                              "加药调节阀未装配")
+            return
+        if bool(getattr(self.cfg, "enable_dosing_valve", True)):
+            ok, err = await devices.read_fresh(dev, self._now_ms())
+            if not ok:
+                self._log_with_store("%s 现读失败：%s" % (dev.name, err),
+                                     proto.LOG_CAT_ALARM)
+        await session.send_response(request_id, msg_code,
+                                    self.encode_dosing_valve())
+
+    async def _h_dosing_valve_control(self, session, request_id, msg_code,
+                                      payload):
+        """加药调节阀开度控制：载荷 {"pos": 0..100}。
+
+        [闸门顺序与智能执行器同口径] 自动模式拒绝 → 设备控制权限 → 解析
+        → 停用/离线 → 报警锁存（**仅开度增大**）→ 下发 → 现读一次 →
+        回 ok/err + 全量快照（客户端拿到即可立即刷新）。
+
+        [锁存只拦"开度增大"] 与既有阀「开阀被闸、关阀放行」同一精神：
+        报警/保护停了设备之后，人得能把调节阀关小/停住（安全侧动作不许
+        被闸卡死）；开度增大=让它重新做功 ⇒ 锁存未解时拒绝。
+        ±0.5% 以内视为保持，放行（proto.SV_POS_EPS）。
+        """
+        dev = getattr(self, "dosing_valve", None)
+        if dev is None:
+            await self._reply(session, request_id, msg_code, False,
+                              "加药调节阀未装配")
+            return
+        if self.is_auto():
+            # 类别 = ctrl（拒绝留痕，与其它控制命令同一口径）。
+            self._log_with_store(
+                "控制命令 0x%04X 被拒（自动运行中：远程控制已被禁用）"
+                % msg_code, proto.LOG_CAT_CTRL)
+            await self._reply(session, request_id, msg_code, False,
+                              "自动运行中：远程控制已被禁用（现场切换到手动后可用）")
+            return
+        if not permissions.can(session, proto.PERM_DEVICE_CONTROL):
+            await self._reply(session, request_id, msg_code, False,
+                              permissions.denied_text(proto.PERM_DEVICE_CONTROL))
+            return
+        try:
+            doc = bson.decode(payload)
+        except ValueError as exc:
+            await self._reply(session, request_id, msg_code, False,
+                              "控制载荷解析失败：%s" % exc)
+            return
+        pos = doc.get(proto.DV_KEY_POS_REQ)
+        if isinstance(pos, bool) or not isinstance(pos, (int, float)):
+            await self._reply(session, request_id, msg_code, False,
+                              "控制载荷缺 pos 字段（开度 0~100）")
+            return
+        if not float(0.0) <= float(pos) <= float(100.0):
+            await self._reply(session, request_id, msg_code, False,
+                              "开度越界：%s（0~100）" % (pos,))
+            return
+        # [停用/离线 fail-closed 明确拒] 与智能执行器同款文案；停用是配置态
+        # （不是故障），也必须让人看见"这台风关了"。
+        if not bool(getattr(self.cfg, "enable_dosing_valve", True)) \
+                or not bool(getattr(dev, "enabled", True)):
+            self._log_with_store(
+                "控制命令 0x%04X 被拒（加药调节阀已停用）" % msg_code,
+                proto.LOG_CAT_CTRL)
+            await self._reply(session, request_id, msg_code, False,
+                              "加药调节阀已停用（dosingValveEnabled=false）")
+            return
+        if not dev.online:
+            await self._reply(session, request_id, msg_code, False,
+                              "加药调节阀离线：%s" % dev.name)
+            return
+        # [报警锁存闸] 只有"开度增大"才查（关小/保持放行）。
+        if float(pos) > float(dev.pos_pct) + proto.SV_POS_EPS:
+            why = self._fault_gate_text()
+            if why:
+                self._log_with_store(
+                    "控制命令 0x%04X 被拒（%s）" % (msg_code, why),
+                    proto.LOG_CAT_CTRL)
+                await self._reply(session, request_id, msg_code, False, why)
+                return
+        ok, err = await dev.set_position(float(pos))
+        # 命令后强制现读，让应答带**命令之后**的回显（否则界面第一下不变）。
+        # 读失败不影响应答（命令本身已受理），状态按上一拍如实回。
+        await devices.read_fresh(dev, self._now_ms(), min_interval_ms=0)
+        await self._reply(session, request_id, msg_code, ok, err or None,
+                          extra=self._dosing_valve_doc())
+
+    async def _h_dosing_flow_control(self, session, request_id, msg_code,
+                                     payload):
+        """加药流量计参数设置（0x0122；2026-12-04 真机逐项验证）。
+
+        载荷 {"op": DOSING_FLOW_OP_*, ...参数}：
+            1 price=元（0x0011 /100）       2 unit=1..7（0x0012）
+            3 coefficient（0x0013 /1000）    4 pulse（0x0014）
+            5 timeUnit=0/1（0x0019）         6 校时（0x0015×2 FC16，服务端时间）
+            7 总累清零（0x000D 写任意值；**危险**——客户端已二次确认才发）
+
+        [闸门顺序] 设备装配 → 设备控制权限 → 解析 → 停用 → 离线 → 写 →
+        现读一次 → ok/err + 全量快照。
+        [为什么校时不要求在线] 校时本身就是修"设备时钟漂了"的手段
+        （现场 2026-12-04 实测表内时间停在 2025）；设备只要 RTU 应答得
+        上写就成立——写后现读失败只影响快照回显，不影响应答 ok。
+        """
+        dev = getattr(self, "dosing_flow", None)
+        if dev is None:
+            await self._reply(session, request_id, msg_code, False,
+                              "加药流量计未装配")
+            return
+        if not permissions.can(session, proto.PERM_DEVICE_CONTROL):
+            await self._reply(session, request_id, msg_code, False,
+                              permissions.denied_text(proto.PERM_DEVICE_CONTROL))
+            return
+        try:
+            doc = bson.decode(payload)
+        except ValueError as exc:
+            await self._reply(session, request_id, msg_code, False,
+                              "控制载荷解析失败：%s" % exc)
+            return
+        op = doc.get("op")
+        if isinstance(op, bool) or not isinstance(op, int):
+            await self._reply(session, request_id, msg_code, False,
+                              "控制载荷缺 op 字段（1~7）")
+            return
+        if not bool(getattr(self.cfg, "enable_dosing_flow", True)) \
+                or not bool(getattr(dev, "enabled", True)):
+            self._log_with_store(
+                "控制命令 0x%04X 被拒（加药流量计已停用）" % msg_code,
+                proto.LOG_CAT_CTRL)
+            await self._reply(session, request_id, msg_code, False,
+                              "加药流量计已停用（dosingFlowEnabled=false）")
+            return
+        # 参数写走与采集同一条 RTU；设备离线时写大概率超时，但**不下闸**
+        # （校时正是离线表的自救手段）——写失败会如实回 err。
+        table = {
+            proto.DOSING_FLOW_OP_PRICE: ("price", dev.write_price),
+            proto.DOSING_FLOW_OP_UNIT: ("unit", dev.write_unit_code),
+            proto.DOSING_FLOW_OP_COEFFICIENT: ("coefficient",
+                                               dev.write_coefficient),
+            proto.DOSING_FLOW_OP_PULSE: ("pulse", dev.write_pulse),
+            proto.DOSING_FLOW_OP_TIME_UNIT: ("timeUnit", dev.write_time_unit),
+        }
+        try:
+            if op == proto.DOSING_FLOW_OP_SYNC_TIME:
+                await dev.write_time()
+                await devices.read_fresh(dev, self._now_ms(),
+                                         min_interval_ms=0)
+                self._log_with_store("%s 485 校时完成（时间戳已写 %d）"
+                                     % (dev.name, dev.timestamp),
+                                     proto.LOG_CAT_CTRL)
+            elif op == proto.DOSING_FLOW_OP_CLEAR_TOTAL:
+                await dev.clear_total()
+                await devices.read_fresh(dev, self._now_ms(),
+                                         min_interval_ms=0)
+                self._log_with_store("%s 总累计已清零" % dev.name,
+                                     proto.LOG_CAT_CTRL)
+            elif op in table:
+                key, fn = table[op]
+                if key not in doc:
+                    await self._reply(session, request_id, msg_code, False,
+                                      "载荷缺 %s 字段（op=%d）" % (key, op))
+                    return
+                await fn(doc[key])
+                await devices.read_fresh(dev, self._now_ms(),
+                                         min_interval_ms=0)
+                self._log_with_store(
+                    "%s 参数写入成功（op=%d %s=%s）"
+                    % (dev.name, op, key, doc[key]), proto.LOG_CAT_CTRL)
+            else:
+                await self._reply(session, request_id, msg_code, False,
+                                  "未知 op（1单价/2单位/3系数/4脉冲/"
+                                  "5时间单位/6校时/7清总累）")
+                return
+        except (ValueError, modbus.ModbusError) as exc:
+            self._log_with_store("%s 参数写入失败（op=%d）：%s"
+                                 % (dev.name, op, exc), proto.LOG_CAT_ALARM)
+            await self._reply(session, request_id, msg_code, False,
+                              "参数写入失败：%s" % exc)
+            return
+        await self._reply(session, request_id, msg_code, True, None,
+                          extra=self._dosing_flow_doc())
+
     # ---- 运行模式 ----
     async def _h_run_mode(self, session, request_id, msg_code, payload):
         """载荷 {"mode":int} 有 mode=设置（需 root），无=查询（所有已认证角色）。"""
@@ -7392,6 +10065,11 @@ class App(object):
         if not permissions.can(session, proto.PERM_MODE_SWITCH):
             await self._reply(session, request_id, msg_code, False,
                               permissions.denied_text(proto.PERM_MODE_SWITCH),
+                              extra=state_extra)
+            return
+        if new_mode and self._autotune_busy:
+            await self._reply(session, request_id, msg_code, False,
+                              "自动整定进行中，禁止切换自动模式",
                               extra=state_extra)
             return
         if not self.set_run_mode(new_mode):
@@ -7460,6 +10138,10 @@ class App(object):
         #    AutoController.start_preconditions / mode_config_error —— 两处
         #    条件必须同源，否则"现场能启动、远程不能启动"这种分歧极难查）
         if op == proto.AUTO_OP_START:
+            if self._autotune_busy:
+                await self._reply(session, request_id, msg_code, False,
+                                  "自动整定进行中，禁止启动自动运行")
+                return
             ok, why = ctl.start_preconditions(self.is_auto())
             if not ok:
                 await self._reply(
@@ -7732,9 +10414,11 @@ class App(object):
             if 0 <= i < len(self.store.DISPLAY_EXPR):
                 kw_cols.append(i)
 
-        # 页大小夹取：客户端说了算，但不得突破载荷上限。
+        # 页大小夹取：客户端说了算，但不得突破**单帧装得下**的行数。
+        # [2026-12-05] 协议硬上限仍是 50，但 28 列 × 50 行 BSON 已超 16KB
+        # （`_reply_checked` 会把整页改成失败包）⇒ 历史页只给 40 行。
         limit = max(proto.HISTORY_PAGE_MIN,
-                    min(proto.HISTORY_PAGE_MAX, int(raw_limit or 0)))
+                    min(proto.HISTORY_PAGE_FIT, int(raw_limit or 0)))
         # [窗口锚点用**墙钟**] 库里的 ts 是 epoch 毫秒（见 _history_snapshot），
         # 这里若拿 _now_ms()（monotonic，开机计时）当上界，`ts <= 锚点` 会把
         # 全部行滤掉 —— 实测 total 恒 0、历史页永远空白。

@@ -81,6 +81,12 @@ TOPIC_KIND = {
     proto.TOPIC_DIGITAL_STATUS: "digital",
     proto.TOPIC_DEVICE_HEALTH: "health",
     proto.TOPIC_VALVE_STATUS: "valve",
+    # 智能执行器（2026-12-02 接入；全部 N 台合帧，页 7「智能执行器」区块）。
+    proto.TOPIC_SMART_VALVE_STATUS: "smartvalve",
+    # [加药系统 2026-12-03] 两台 485 设备（页 18「加药流量计」卡 /
+    # 页 7「加药调节阀」卡）；漏登记 = 整页静默（同一族实锅）。
+    proto.TOPIC_DOSING_FLOW_STATUS: "dosingflow",
+    proto.TOPIC_DOSING_VALVE_STATUS: "dosingvalve",
     proto.TOPIC_AUTO_ALARM: "alarm",      # 自动运行告警 → alarm 事件
     # 相机画面（2026-11-19）：**RAW 二进制**载荷（不是 BSON）⇒ 走单独的
     # 分片组帧分支，不进下面的 BSON 解码路径。
@@ -466,6 +472,24 @@ class WebHub(object):
             self.model.valve.apply(doc)
             self.broadcast("valve", self.model.valve.to_json())
             return
+        if kind == "smartvalve":
+            # 智能执行器（2026-12-02）：N 台合帧 → 落模 → smartvalve 事件。
+            #（页 7 的「智能执行器」区块消费；控制应答也经 api 层落模广播。）
+            self.model.smart_valve.apply(doc)
+            self.broadcast("smartvalve", self.model.smart_valve.to_json())
+            return
+        if kind == "dosingflow":
+            # [加药系统 2026-12-03] 加药流量计（K24）：单帧 → 落模 →
+            # dosingflow 事件（页 18「加药流量计 · K24」卡消费）。
+            self.model.dosing_flow.apply(doc)
+            self.broadcast("dosingflow", self.model.dosing_flow.to_json())
+            return
+        if kind == "dosingvalve":
+            # 加药调节阀：单帧 → 落模 → dosingvalve 事件（页 7「加药调节阀」
+            # 卡消费；控制应答也经 api 层落模广播）。
+            self.model.dosing_valve.apply(doc)
+            self.broadcast("dosingvalve", self.model.dosing_valve.to_json())
+            return
 
     def _feed_auto_alarm(self, doc):
         """TOPIC_AUTO_ALARM → AlarmLog 存档 + alarm 事件。"""
@@ -489,9 +513,25 @@ class WebHub(object):
                  proto.AUTO_ALARM_BOX_OVER_TEMP: "电箱超温",
                  proto.AUTO_ALARM_MOTOR_OVER_TEMP: "电机超温",
                  proto.AUTO_ALARM_PRESS1_HIGH: proto.PRESS1_LABEL + "过高",
-                 proto.AUTO_ALARM_PRESS2_HIGH: proto.PRESS2_LABEL + "过高"}.get(
+                 proto.AUTO_ALARM_PRESS2_HIGH: proto.PRESS2_LABEL + "过高",
+                 # [掉线保护 2026-12-03] 设备离线（采不到数据：离线或
+                 # 数据过期）。不给文案会落成「自动运行告警」，现场分不清。
+                 proto.AUTO_ALARM_DEVICE_OFFLINE: "设备离线"}.get(
             kind_code, "自动运行告警")
-        self.alarms.feed_auto_alarm(label, text, at)
+        # [dev 键透传 2026-12-03·对齐桌面客户端] 服务端告警帧带 dev
+        # （设备类别 proto.KIND_*，KEY_AUTOALARM_DEV）时，报警页「类型」列
+        # 显示**设备类别**（如 变频器/流量计）而不是「自动运行」——桌面端
+        # 「dev 键仍优先」同款口径；缺键（老服务端）保持「自动运行」不变。
+        dev_text = ""
+        dev_raw = doc.get(proto.KEY_AUTOALARM_DEV)
+        if dev_raw is not None:
+            try:
+                dev_text = model_mod.KIND_TEXT.get(int(dev_raw), "")
+            except (TypeError, ValueError):
+                dev_text = ""
+        self.alarms.feed_auto_alarm(label, text, at,
+                                    device_kind=dev_text
+                                    or store_mod.KIND_AUTO_TEXT)
         self.broadcast("alarm", {
             "kind": "auto",
             "source": "自动运行",
@@ -704,7 +744,7 @@ class WebHub(object):
         记进 alarms 表，两端都按本命令取同一份（单一数据源）。
 
         :param offset: 跳过多少行（0 = 最新一段；时间 DESC 取页、页内正序）。
-        :param limit:  本页行数（服务端夹到 1..50）。
+        :param limit:  本页行数（服务端历史页夹到 1..40：28 列 × 50 行超单帧）。
         :param before_ts: 分页窗口锚点（新查询发一次、翻页原样回传）。
         :param lo_ts/hi_ts: 时间窗（epoch 毫秒）。
         :param kw: 关键字（text/source/kind 三列 LIKE）。

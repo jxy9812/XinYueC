@@ -12,15 +12,18 @@
 * 拖拽结束的 350ms 内**吞掉点击**（卡片是"点开详情/跳页"的按钮，松手会
   被当点击）。
 
-[为什么不显示"跟随手指的卡片快照"2026-11-24 用户口径]
-"最近报警卡片有时候点击会弹出报警卡片悬浮窗，这个删掉吧，在触摸屏上不好
-用有时候不回关，还会无法切换界面。"
-—— 原实现用 **顶层 Qt.ToolTip 窗口**显示卡片截图跟随手指；而卡片点击是
-**按下即触发**（`_ClickableCard`），点「最近报警」卡会在按下当场跳报警页
-⇒ 首页被隐藏 ⇒ 若长按计时器恰好已启动，快照窗口照样弹出，而 TouchEnd
-落在新页面上、首页的过滤器不再收到 ⇒ **快照永不消失**（顶层窗口还盖在
-界面上）。⇒ 直接**取消这个悬浮快照**，拖拽反馈只保留页面内的虚线目标框
-（不会产生任何顶层窗口），并在跳页/开悬浮详情/离页时显式取消拖拽状态。
+[跟随手指的卡片快照（2026-12-03 恢复，但改成"页面内子控件"）]
+"拖拽动画怎么没有，记得要闭环验证"——原实现用**顶层 Qt.ToolTip 窗口**
+显示卡片截图跟随手指；而卡片点击曾是**按下即触发**，点「最近报警」卡会在
+按下当场跳页 ⇒ 首页隐藏后收不到松手 ⇒ 快照窗口永不消失（2026-11-24 用户
+实报「悬浮窗不回关、无法切换界面」）⇒ 当时把快照整个删了，只剩虚线目标框。
+
+现在改成 **挂在页面上的 QLabel 幽灵**（普通子控件，不是顶层窗口）：
+* 卡片按下仍不会跳页（`_ClickableCard` 已改为**松手才算点击**，见
+  `pages_other.py`）⇒ 长按期间页面不会被切走；
+* 幽灵随手指移动，原卡降到 35% 不透明度，松手/取消/离页/页面隐藏时
+  `_clear_visuals()` 一并删除并恢复原卡 ⇒ **不可能留下盖住界面的窗口**
+  （子控件随页面隐藏/销毁，且没有任何顶层窗口参与拖拽）。
 
 [为什么用全局事件过滤器]
 =========================
@@ -37,12 +40,16 @@
 import time
 
 from PyQt5.QtCore import QEvent, QObject, QPoint, QTimer, Qt
-from PyQt5.QtWidgets import QApplication, QFrame, QWidget
+from PyQt5.QtWidgets import (QApplication, QFrame, QGraphicsOpacityEffect,
+                             QLabel, QWidget)
 
-#: 长按进入拖拽的时长（ms）。太短会和"手指刚按下去想滚动"打架。
-LONG_PRESS_MS = 600
-#: 长按判定前允许的手抖位移（px）；超过即视为滚动/点击。
-MOVE_TOLERANCE_PX = 10
+#: 长按进入拖拽的时长（ms）。500ms 与标题栏元素一致；600ms 现场反馈
+#: "按住半天没反应"，且用户常在 500ms 左右就开始移动。
+LONG_PRESS_MS = 500
+#: 鼠标长按前允许的手抖位移（px）；超过即视为滚动/点击。
+MOVE_TOLERANCE_PX = 14
+#: 触摸长按前允许的抖动（px）。手指按住时 10px 太容易超（标题栏同款实锅）。
+TOUCH_TOLERANCE_PX = 28
 #: 拖拽结束后的点击抑制窗口（ms）。
 CLICK_SUPPRESS_MS = 350
 
@@ -67,8 +74,15 @@ class CardDragController(QObject):
         self._press_touch_id = None
         self._mouse_down = False
         self._dragging = False
+        self._cursor_set = False
         self._frame = None
         self._target = None
+        #: 跟随手指的卡片快照（页面内子控件，不是顶层窗口，见模块注释）。
+        self._ghost = None
+        #: 快照对应的原卡（拖拽期间降到 35% 不透明度，收口时恢复）。
+        self._ghost_card = None
+        #: 按下点相对卡片左上角的偏移（快照跟手时保持"抓在哪就从哪跟"）。
+        self._ghost_offset = QPoint()
         self._suppress_until = 0.0
         self._timer = QTimer(self)
         self._timer.setSingleShot(True)
@@ -233,6 +247,15 @@ class CardDragController(QObject):
             return
         self._dragging = True
         self._safety.start()
+        # 鼠标用户可见反馈：进入拖拽后显示"抓取"手型（触摸无光标无害）。
+        try:
+            if not self._cursor_set:
+                QApplication.setOverrideCursor(Qt.ClosedHandCursor)
+                self._cursor_set = True
+        except Exception:                            # noqa: BLE001
+            pass
+        # 卡片快照：长按一开始就"拿起来"（页面内子控件，不是顶层窗口）。
+        self._start_ghost(card)
         # 高亮框：目标卡的虚线边框（挂在页面控件上，透明背景）。
         frame = QFrame(self._host)
         frame.setAttribute(Qt.WA_TransparentForMouseEvents, True)
@@ -242,6 +265,81 @@ class CardDragController(QObject):
         self._frame = frame
         self._move(self._last_pos)
 
+    # ---- 拖拽动画（卡片快照跟手） ----
+    def _start_ghost(self, card):
+        """长按成立 ⇒ 抓一张卡片快照，原卡变淡，快照从原位置跟手。
+
+        [为什么用子控件而不是顶层窗口] 2026-11-24 的实锅是顶层 Qt.ToolTip
+        快照在页面切走后收不到松手 ⇒ 永不关闭。挂在 `_host` 上的 QLabel
+        随页面一起隐藏/销毁，且 `cancel()` 一定会删，没有任何顶层窗口。
+        """
+        self._clear_ghost()
+        try:
+            card_top = card.mapTo(self._host, QPoint(0, 0))
+            press_local = self._host.mapFromGlobal(self._press_pos)
+            pixmap = card.grab()
+        except RuntimeError:                         # 控件已销毁
+            return
+        self._ghost_offset = press_local - card_top
+        ghost = QLabel(self._host)
+        ghost.setAttribute(Qt.WA_TransparentForMouseEvents, True)
+        ghost.setPixmap(pixmap)
+        # 用卡片逻辑尺寸而不是 pixmap 像素尺寸：高 DPI 下 grab() 的
+        # devicePixelRatio 会把 2× 物理像素带回来，按像素设尺寸会大一倍。
+        ghost.setFixedSize(card.size())
+        ghost.setScaledContents(True)
+        ghost.setStyleSheet(
+            "QLabel { border: 2px solid #1976D2; border-radius: 10px;"
+            " background: #FFFFFF; }")
+        try:
+            effect = QGraphicsOpacityEffect(ghost)
+            effect.setOpacity(0.94)
+            ghost.setGraphicsEffect(effect)
+        except Exception:                            # noqa: BLE001
+            pass
+        ghost.move(card_top)
+        ghost.show()
+        ghost.raise_()
+        self._ghost = ghost
+        self._ghost_card = card
+        # 原卡变淡（快照盖在原位上 ⇒ "拿起来"的视觉反馈）。
+        try:
+            if card.graphicsEffect() is None:
+                dim = QGraphicsOpacityEffect(card)
+                dim.setOpacity(0.35)
+                card.setGraphicsEffect(dim)
+        except Exception:                            # noqa: BLE001
+            pass
+
+    def _place_ghost(self, pos):
+        ghost = self._ghost
+        if ghost is None:
+            return
+        try:
+            local = self._host.mapFromGlobal(pos) - self._ghost_offset
+            ghost.move(local)
+            ghost.raise_()
+        except RuntimeError:                         # 控件已销毁
+            self._ghost = None
+
+    def _clear_ghost(self):
+        ghost = self._ghost
+        self._ghost = None
+        if ghost is not None:
+            try:
+                ghost.hide()
+                ghost.deleteLater()
+            except RuntimeError:
+                pass
+        card = self._ghost_card
+        self._ghost_card = None
+        if card is not None:
+            try:
+                if card.graphicsEffect() is not None:
+                    card.setGraphicsEffect(None)
+            except RuntimeError:
+                pass
+
     def _move(self, pos):
         self._last_pos = QPoint(pos)
         if not self._dragging:
@@ -249,6 +347,7 @@ class CardDragController(QObject):
         if not self._visible():
             self.cancel()
             return
+        self._place_ghost(pos)
         target = self._card_at_global(pos, exclude=self._press_card)
         self._target = target
         if target is None:
@@ -268,11 +367,17 @@ class CardDragController(QObject):
     def _finish(self, pos):
         dragged = self._press_card
         target = self._card_at_global(pos, exclude=dragged)
+        was_dragging = self._dragging
         self._clear_visuals()
         self._reset_press()
         self._safety.stop()
+        # [点击抑制 2026-12-03] 只要真的起过拖拽（哪怕最后落在空白处），
+        # 松手都不能再被当成卡片点击 —— 否则"长按拖了一下又放回原位"
+        # 会顺手打开详情浮层（卡片点击已改到**松手**才触发）。
+        if was_dragging:
+            self._suppress_until = (
+                time.monotonic() + CLICK_SUPPRESS_MS / 1000.0)
         if dragged is not None and target is not None and target != dragged:
-            self._suppress_until = time.monotonic() + CLICK_SUPPRESS_MS / 1000.0
             try:
                 self._on_swap(dragged, target)
             except Exception:                        # noqa: BLE001
@@ -282,6 +387,13 @@ class CardDragController(QObject):
         self._dragging = False
         self._target = None
         self._safety.stop()
+        if getattr(self, "_cursor_set", False):
+            try:
+                QApplication.restoreOverrideCursor()
+            except Exception:                        # noqa: BLE001
+                pass
+            self._cursor_set = False
+        self._clear_ghost()
         if self._frame is not None:
             self._frame.hide()
             self._frame.deleteLater()
@@ -308,9 +420,15 @@ class CardDragController(QObject):
             return False
         if self._app is None or not self._visible():
             return False
-        if et in (QEvent.TouchCancel, QEvent.UngrabMouse):
+        if et == QEvent.TouchCancel:
             if self._press_card is not None or self._dragging:
                 self.cancel()
+            return False
+        # [不要因 UngrabMouse 取消 2026-12-04] 首页在滚动区里，鼠标按住时
+        # 滚动视口/提示框可能临时抓放鼠标并发 UngrabMouse；旧实现一见它就
+        # cancel ⇒ 用户"按住卡片轻轻晃一下就怎么都拖不动"（标题栏同款）。
+        # 松手/离页/Hide/TouchCancel 与 15s 兜底已足够收口。
+        if et == QEvent.UngrabMouse:
             return False
         if et == QEvent.MouseButtonPress:
             if event.button() == Qt.LeftButton:
@@ -360,7 +478,7 @@ class CardDragController(QObject):
             pos = pts[0].screenPos().toPoint()
             if not self._dragging:
                 if (pos - self._press_pos).manhattanLength() \
-                        > MOVE_TOLERANCE_PX:
+                        > TOUCH_TOLERANCE_PX:
                     self._reset_press()
                 return False
             self._move(pos)

@@ -483,7 +483,11 @@ def build_shape_cases():
          # [camera 条件键 2026-11-20] camera 节是 PY 先行（C 服务端暂不
          # 实现相机取流）⇒ PY 顶层多一个 camera 键属已知差异，走条件键
          # （剔出键集恒等、不判未知），对齐 drain 同款口径。
-         ("camera",), ()),
+         # [smart_valves 条件键 2026-12-03] 智能执行器配置节同样 PY 三端
+         # 先行（C 端暂无此节）⇒ 同 camera 口径。
+         # [device_guard 条件键 2026-12-03] 设备掉线保护节 PY 三端先行
+         # （C 端暂无此节）⇒ 同 camera 口径。
+         ("camera", "smart_valves", "device_guard"), ()),
     ]
     return cases
 
@@ -525,7 +529,31 @@ def nested_compare(name, c_doc, p_doc):
               "vfdMotorTempGradientEnabled", "pressGradientEnabled",
               "press1GradientEnabled", "press2GradientEnabled",
               # [滤速 2026-11-25] 过滤面积（PY 先行，C 端不使用）。
-              "filterAreaM2")),
+              "filterAreaM2",
+              # [设备禁用补齐 2026-12-03] collect 节四个新启停键 PY 三端
+              # 先行（C 端暂不使用）⇒ 条件键（剔键集恒等、不判未知）。
+              "valvesEnabled", "pumpEnabled", "buttonsEnabled",
+              "cameraEnabled",
+              # [加药系统 2026-12-03] 加药流量计/调节阀的开关与周期四键
+              # PY 三端先行（用户口径只做 Python HSF，C 端本批不同步）⇒
+              # 条件键（剔键集恒等、不判未知）。
+              "dosingFlowEnabled", "dosingFlowPollMs",
+              "dosingValveEnabled", "dosingValvePollMs",
+              # [采集连接参数 2026-12-04] 逐设备 485 串口号/波特率 + TCP
+              # IP/端口 + 服务端枚举的串口候选（PY 三端先行；C 端本批
+              # 不同步——用户口径只做 Python HSF）⇒ 条件键。
+              "vfdSerialPort", "vfdBaudrate",
+              "temphumSerialPort", "temphumBaudrate",
+              "turbidity1SerialPort", "turbidity1Baudrate",
+              "turbidity2SerialPort", "turbidity2Baudrate",
+              "flowmeterSerialPort", "flowmeterBaudrate",
+              "dosingFlowSerialPort", "dosingFlowBaudrate",
+              "dosingValveSerialPort", "dosingValveBaudrate",
+              "analogHost", "analogPort",
+              "digitalHost", "digitalPort", "serialPorts",
+              "vfdUnitId", "temphumUnitId", "turbidity1UnitId",
+              "turbidity2UnitId", "flowmeterUnitId",
+              "dosingFlowUnitId", "dosingValveUnitId")),
             ("storage",
              ["enabled", "path", "sampleMs", "maxMb", "fullPolicy",
               "keepFiles", "historyTrigger"], ()),
@@ -577,7 +605,31 @@ def nested_compare(name, c_doc, p_doc):
                         # [滤速 2026-11-25] PY 先行。
                         "filterAreaM2",
                         # [压差取值来源 2026-11-30] PY 先行，C 端暂不用。
-                        "pressSource"},
+                        "pressSource",
+                        # [设备禁用补齐 2026-12-03] collect 节四个新启停键
+                        # PY 三端先行（C 端暂不使用）。
+                        "valvesEnabled", "pumpEnabled", "buttonsEnabled",
+                        "cameraEnabled",
+                        # [加药系统 2026-12-03] 加药流量计/调节阀四键 PY 三端
+                        # 先行（用户口径只做 Python HSF，C 端本批不同步）。
+                        "dosingFlowEnabled", "dosingFlowPollMs",
+                        "dosingValveEnabled", "dosingValvePollMs",
+                        # [采集连接参数 2026-12-04] 逐设备串口号/波特率 +
+                        # TCP IP/端口 + 串口候选（PY 三端先行；C 端本批
+                        # 不同步——用户口径只做 Python HSF）。
+                        "vfdSerialPort", "vfdBaudrate",
+                        "temphumSerialPort", "temphumBaudrate",
+                        "turbidity1SerialPort", "turbidity1Baudrate",
+                        "turbidity2SerialPort", "turbidity2Baudrate",
+                        "flowmeterSerialPort", "flowmeterBaudrate",
+                        "dosingFlowSerialPort", "dosingFlowBaudrate",
+                        "dosingValveSerialPort", "dosingValveBaudrate",
+                        "analogHost", "analogPort",
+                        "digitalHost", "digitalPort", "serialPorts",
+                        "vfdUnitId", "temphumUnitId",
+                        "turbidity1UnitId", "turbidity2UnitId",
+                        "flowmeterUnitId", "dosingFlowUnitId",
+                        "dosingValveUnitId"},
             "protect": {"flowmeterAlarmDebounceMs",
                         "motorOverTempEnabled", "motorOverTempLimitC",
                         "motorOverTempStop",
@@ -621,6 +673,9 @@ def nested_compare(name, c_doc, p_doc):
                             ["devices", "stirRpm", "stirReverse",
                              "resetValvesOnStop", "resetValvesOnEstop"],
                             ("stirAccelRpmS",
+                             # [调节阀 2026-12-05] 两台调节阀的固定开度/
+                             # 流量闭环 PID 配置（C 端本批不同步）。
+                             proto.AUTO_VC_KEY,
                              "stirSwitchPolicy", "inletSwitchPolicy"))
         # auto.cycle：[2026-11-18 配置化 → 2026-11-26 实例化] PY 多出的键：
         # cycleModes / stageMinutes / stageCfg / **instances**（有序实例
@@ -1132,6 +1187,41 @@ def main():
                                  proto.CFGK_ANALOG_PRESS_GRADIENT_ENABLED,
                                  proto.CFGK_ANALOG_PRESS1_GRADIENT_ENABLED,
                                  proto.CFGK_ANALOG_PRESS2_GRADIENT_ENABLED,
+                                 # [加药系统 2026-12-03] 四键 PY 三端先行
+                                 # （C 端本批不同步）。
+                                 proto.CFGK_DOSING_FLOW_ENABLED,
+                                 proto.CFGK_DOSING_FLOW_POLL_MS,
+                                 proto.CFGK_DOSING_VALVE_ENABLED,
+                                 proto.CFGK_DOSING_VALVE_POLL_MS,
+                                 # [采集连接参数 2026-12-04] 逐设备串口号/
+                                 # 波特率 + TCP IP/端口 + 串口候选（PY 先行）。
+                                 proto.CFGK_VFD_SERIAL_PORT,
+                                 proto.CFGK_VFD_BAUDRATE,
+                                 proto.CFGK_TEMPHUM_SERIAL_PORT,
+                                 proto.CFGK_TEMPHUM_BAUDRATE,
+                                 proto.CFGK_TURBIDITY1_SERIAL_PORT,
+                                 proto.CFGK_TURBIDITY1_BAUDRATE,
+                                 proto.CFGK_TURBIDITY2_SERIAL_PORT,
+                                 proto.CFGK_TURBIDITY2_BAUDRATE,
+                                 proto.CFGK_FLOWMETER_SERIAL_PORT,
+                                 proto.CFGK_FLOWMETER_BAUDRATE,
+                                 proto.CFGK_DOSING_FLOW_SERIAL_PORT,
+                                 proto.CFGK_DOSING_FLOW_BAUDRATE,
+                                 proto.CFGK_DOSING_VALVE_SERIAL_PORT,
+                                 proto.CFGK_DOSING_VALVE_BAUDRATE,
+                                 proto.CFGK_ANALOG_HOST,
+                                 proto.CFGK_ANALOG_TCP_PORT,
+                                 proto.CFGK_DIGITAL_HOST,
+                                 proto.CFGK_DIGITAL_TCP_PORT,
+                                 proto.CFGK_SERIAL_PORTS,
+                                 # [485 站号 2026-12-04] PY 先行。
+                                 proto.CFGK_VFD_UNIT_ID,
+                                 proto.CFGK_TEMPHUM_UNIT_ID,
+                                 proto.CFGK_TURBIDITY1_UNIT_ID,
+                                 proto.CFGK_TURBIDITY2_UNIT_ID,
+                                 proto.CFGK_FLOWMETER_UNIT_ID,
+                                 proto.CFGK_DOSING_FLOW_UNIT_ID,
+                                 proto.CFGK_DOSING_VALVE_UNIT_ID,
                                  "analogChannels")                         if section == "collect" else ()
                         compare_doc("§4 SET %s 节回显" % section,
                                     c_set.get(section), p_set.get(section),

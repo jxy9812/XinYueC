@@ -143,6 +143,11 @@
     getMode: function () { return request("GET", "/api/mode"); },
     setMode: function (mode) { return request("POST", "/api/mode", { mode: mode }); },
     autoControl: function (payload) { return request("POST", "/api/auto/control", payload); },
+    /* 调节阀 PID 自动整定（0x0123 两步转发：start 立即回包 / status 轮询）。
+     * payload = {device:"inletValve"|"dosingValve", action:"start"|"status"} */
+    valveAutotune: function (payload) {
+      return request("POST", "/api/valve/autotune", payload);
+    },
     configGet: function () { return request("GET", "/api/config"); },
     configSet: function (payload) { return request("POST", "/api/config", payload); },
     /* 变频器参数读/写（0x011B 转发；远端设置页「变频器参数」区块）。
@@ -174,6 +179,18 @@
     digitalControl: function (payload) { return request("POST", "/api/digital/control", payload); },
     valveSnapshot: function () { return request("POST", "/api/valve/snapshot", {}); },
     valveControl: function (payload) { return request("POST", "/api/valve/control", payload); },
+    /* 智能执行器（2026-12-02；页 7「智能执行器（485 阀位控制）」区块）。
+     * snapshot = 0x011D 现读；control = 0x011E 写目标阀位
+     * （payload = {index, pos 0..100}；应答 ok/err + 全量 s{i}_* 快照）。 */
+    smartValveSnapshot: function () { return request("POST", "/api/smart-valve/snapshot", {}); },
+    smartValveControl: function (payload) { return request("POST", "/api/smart-valve/control", payload); },
+    /* 加药系统（2026-12-03）：流量页「加药流量计 · K24」卡 + 阀页
+     * 「加药调节阀（485 角度控制）」卡。snapshot = 0x011F/0x0120 现读；
+     * control = 0x0121 写目标开度（payload = {pos 0..100}；应答 ok/err +
+     * 全量快照）。 */
+    dosingFlowSnapshot: function () { return request("POST", "/api/dosing-flow/snapshot", {}); },
+    dosingValveSnapshot: function () { return request("POST", "/api/dosing-valve/snapshot", {}); },
+    dosingValveControl: function (payload) { return request("POST", "/api/dosing-valve/control", payload); },
     pumpSnapshot: function () { return request("POST", "/api/pump/snapshot", {}); },
     pumpControl: function (payload) { return request("POST", "/api/pump/control", payload); },
     turbiditySnapshot: function () { return request("POST", "/api/turbidity/snapshot", {}); },

@@ -11,6 +11,7 @@
 import asyncio
 import inspect
 import struct
+import time
 
 from . import modbus
 from . import proto
@@ -1680,4 +1681,828 @@ class TurbidityMeter(object):
             return proto.HEALTH_OFFLINE, 0, False, "从站失联"
         if now_ms - self.last_ok_ms > stale_ms:
             return proto.HEALTH_STALE, 0, True, "无有效数据"
+        return proto.HEALTH_OK, 0, True, ""
+
+
+# ============================================================================
+#          精小型智能一体化执行器（485 Modbus-RTU，阀位式）
+# ============================================================================
+
+def _sv_poll_ms(value):
+    """执行器**逐台轮询周期**归一（毫秒；缺/非法/越界回缺省 500）。
+
+    装配处与远程 itemPollMs SET 两条入口共用一个口径（cfg 侧 load 已归一
+    过，这里是设备对象自己的兜底）。
+    """
+    if isinstance(value, bool) or not isinstance(value, int):
+        return proto.SMART_VALVE_POLL_MS_DEF
+    if not proto.SMART_VALVE_POLL_MS_MIN <= value \
+            <= proto.SMART_VALVE_POLL_MS_MAX:
+        return proto.SMART_VALVE_POLL_MS_DEF
+    return value
+
+class SmartValve(object):
+    """精小型智能一体化执行器（Modbus-RTU 从站，阀位式）。
+
+    [协议口径 —— docs/精小型智能执行器_485通讯整理_20261202.md，厂家协议 v2.1]
+      * FC01 读 0x0000 × 40 bit：应答是 **5 字节紧凑块**（不是 40 个独立
+        线圈）：当前阀位 2B + 目标阀位 2B + 状态 1B。主轮询用它一次拿全。
+      * FC03 读 0x0002 × 1：当前阀位（备用；本类不主动轮询，留给诊断）。
+      * FC02 读 0x0000 × 24：故障位图。只在 control==3（状态字报故障）或
+        已知故障位非零时读一次取故障文字，平时不浪费总线。
+      * FC06 写 0x0001：目标阀位 = 1999 + 开度% × 10（0%→1999、100%→2999）。
+        **值 < 1999 = 立即停止**（停止写 1000）——1999 是 0% 目标不是停止，
+        两者混淆会把"想停"变成"关到全关"，现场多走 9 秒行程。
+      * 开度换算：pct = (raw - 1999) / 10.0，夹 0..100。
+      * 状态字节 s：run=(s>>6)&3（1开阀中/2关阀中/3停止）；
+        control=(s>>4)&3（1远程/2就地/3故障/0设置）；
+        limit=(s>>2)&3（1全开到位/2全关到位/3中间位）；type=s&3（0总线型）。
+
+    [字节序旋钮] 16 位量按**大端**（高字节在前）解析；现场实测若相反，
+    改 BIG_ENDIAN 一个常量即可，协议面（键名/换算）不动。
+
+    [在线判定] 连续失败 FAILS_TO_OFFLINE 拍才判离线，之前保留上一拍数据
+    （同 TempHum 口径：RTU 下"非法请求"大多表现为静默超时，偶发一拍
+    超时是常态，一失败就掉线会让健康表在「正常/失联」之间闪跳）。
+
+    [命令超时] 下发目标后若超 move_timeout_ms 仍未到位（|pos-target|>0.5），
+    写停止 + 判 Fault——真机行程约 9s、20s 是两倍余量；卡死的执行器不能
+    让它一直顶着力矩空转。下一次 set_position 清超时（重新计时）。
+    """
+
+    #: [字节序旋钮] True=大端（高字节在前，规格缺省）；现场实测相反改 False。
+    BIG_ENDIAN = True
+
+    #: 0% 目标的原始值（0.1%/步：1999→0.0%、2999→100.0%）。
+    POS_BASE = 1999
+    #: <1999 = 立即停止（协议明确口径；停止固定写 1000）。
+    STOP_RAW = 1000
+    #: FC06 写目标阀位的寄存器地址。
+    REG_TARGET = 0x0001
+    #: 连续失败多少拍才判离线（采集周期 500ms ⇒ 约 1.5s）。
+    FAILS_TO_OFFLINE = 3
+
+    # ---- 状态字节字段值（docs §3.2 原表）----
+    RUN_OPENING = 1                     # 开阀中
+    RUN_CLOSING = 2                     # 关阀中
+    RUN_STOPPED = 3                     # 停止
+    CTRL_REMOTE = 1                     # 远程
+    CTRL_LOCAL = 2                      # 就地
+    CTRL_FAULT = 3                      # 故障
+    LIMIT_OPEN = 1                      # 全开到位
+    LIMIT_CLOSED = 2                    # 全关到位
+    LIMIT_MID = 3                       # 中间位置
+
+    #: FC02 故障位表：(数据字节下标, 位掩码, 文字)。
+    #:
+    #: [数据字节下标] FC02 应答的 3 个数据字节 = 帧里的第 4/5/6 字节
+    #: （前 3 字节是站号/功能码/字节数）⇒ 下标 0/1/2。位定义与故障码
+    #: 一一来自 docs §3.3（第 4 字节 0x80=E16 … 第 6 字节 0x08=E04）。
+    FAULT_BITS = (
+        (0, 0x80, "E16 电压过低"),
+        (0, 0x04, "E03 缺相"),
+        (0, 0x02, "E02 转向错"),
+        (0, 0x01, "E01 堵转"),
+        (1, 0x80, "E15 过流"),
+        (1, 0x01, "E08 丢位"),
+        (2, 0x80, "ESD 报错"),
+        (2, 0x40, "电机过热"),
+        (2, 0x20, "E06 丢信"),
+        (2, 0x10, "E05 关过力矩"),
+        (2, 0x08, "E04 开过力矩"),
+    )
+
+    def __init__(self, master_factory, unit_id, bus="b", name="智能执行器",
+                 move_timeout_ms=20000, log=None, poll_ms=500):
+        self._master_factory = master_factory
+        self._master = None
+        self.unit_id = unit_id
+        #: 挂哪条 485（"a"/"b"；装配处从 cfg 条目传来，非法回落 "b"）。
+        self.bus = bus if bus in ("a", "b") else "b"
+        self.name = name
+        #: **本台自己的 485 轮询周期**（毫秒；2026-12-03 逐台化）。
+        #:
+        #: 装配处从 cfg 条目 items[i]["poll_ms"] 传来（缺/非法 load 已回
+        #: 500）；远程 itemPollMs SET 成功后同步本属性 ⇒ 轮询循环按对象
+        #: 属性每拍重读，改完下拍生效，不必重启任务（app._poll_loop 的
+        #: period_dev_attr="poll_ms" 口径）。
+        self.poll_ms = _sv_poll_ms(poll_ms)
+        #: 动作超时（毫秒）：下发目标后超时仍未到位 ⇒ 写停止 + 判故障。
+        self.move_timeout_ms = max(1000, int(move_timeout_ms))
+        self._log = log or (lambda msg: None)
+        # ---- 工程值（上一拍快照）----
+        self.pos_pct = 0.0        #: 当前开度（% 0..100，1 位小数）
+        self.target_pct = -1.0    #: 目标开度（%；**-1 = 未知/无目标**）
+        self.raw = self.POS_BASE  #: 当前阀位原始值（1999..2999）
+        self.state = proto.HsfValveState.Unknown
+        self.fault_text = ""      #: 故障文字（FC02 位表拼出；无故障为空）
+        self.text = ""            #: 快照说明（故障文字或"中间位 xx.x%"）
+        self.status_byte = 0      #: 状态字节原始值（排查用）
+        # ---- 通讯状态 ----
+        self.enabled = True       #: 装配处只对启用项建对象；留给"未配置"判定
+        self.online = False
+        self.last_ok_ms = 0
+        self.last_error = ""
+        #: 连续失败次数（偶发一拍超时不判离线，见类注释）。
+        self._fail_streak = 0
+        #: 最近一次 FC02 的故障位（0=无）。非零时每拍重读一次（看故障是否清除）。
+        self._fault_mask = 0
+        # ---- 命令跟踪（超时判据）----
+        self._cmd_target = None   #: 在途目标（%；None=无在途命令）
+        self._cmd_at = 0          #: 下发时刻（monotonic 毫秒）
+        self._cmd_active = False  #: 是否有在途命令要判超时
+
+    # ---- 连接 ----
+    def _master_get(self):
+        if self._master is None:
+            self._master = self._master_factory()
+        return self._master
+
+    async def close(self):
+        await close_master(self._master)
+        self._master = None
+
+    # ---- 解码 ----
+    @staticmethod
+    def _bytes_from_bits(bits, count=5):
+        """FC01 的位列表 → 紧凑块字节（bit i = 第 i//8 字节的第 i%8 位）。
+
+        master.read 对 FC01/FC02 返回的是**摊开的位列表**（0/1）；本设备
+        按 Modbus 位域标准排布（字节内 LSB 在前）重组出 5 字节紧凑块。
+        [协议警告] FC01 请求 40 个"线圈"，但应答不是 40 个独立位，而是
+        「当前阀位2B + 目标阀位2B + 状态1B」的打包结构（docs §3.1），
+        绝不能按 40 个独立线圈逐位解释。
+        """
+        out = []
+        for byte_i in range(count):
+            value = 0
+            for bit_i in range(8):
+                idx = byte_i * 8 + bit_i
+                if idx < len(bits) and bits[idx]:
+                    value |= 1 << bit_i
+            out.append(value)
+        return out
+
+    @classmethod
+    def _word(cls, b0, b1):
+        """紧凑块里两个字节 → 16 位量（按 BIG_ENDIAN 旋钮解析）。"""
+        if cls.BIG_ENDIAN:
+            return ((b0 & 0xFF) << 8) | (b1 & 0xFF)
+        return ((b1 & 0xFF) << 8) | (b0 & 0xFF)
+
+    @classmethod
+    def _pct_of(cls, raw):
+        """原始阀位 → 开度百分比（夹 0..100）。"""
+        pct = (int(raw) - cls.POS_BASE) / 10.0
+        return max(0.0, min(100.0, pct))
+
+    # ---- 采集 ----
+    async def poll(self, now_ms):
+        """读一拍：FC01 一次拿全（当前/目标/状态），故障时补一帧 FC02。
+
+        失败处理同 TempHum：偶发一拍失败保留上一拍数据继续推送，连续
+        FAILS_TO_OFFLINE 拍才判离线（失败沿调用链冒泡给 _poll_loop 记日志）。
+        """
+        master = self._master_get()
+        # [虚拟模型墙钟推进] 行程按真实时间走；挂总线事务上的推进会被一拍
+        # N 次事务放大（VfdM512.poll 同款；真 master 没有该方法，跳过）。
+        advance_ms = getattr(master, "advance_ms", None)
+        if advance_ms is not None:
+            advance_ms(now_ms)
+        try:
+            bits = await master.read(1, 0x0000, 40, unit=self.unit_id)
+        except modbus.ModbusError as exc:
+            self._fail_streak += 1
+            self.last_error = str(exc)
+            if self._fail_streak >= self.FAILS_TO_OFFLINE:
+                self.online = False
+            raise
+        b = self._bytes_from_bits(bits)
+        raw_cur = self._word(b[0], b[1])
+        raw_tgt = self._word(b[2], b[3])
+        status = b[4] & 0xFF
+        run = (status >> 6) & 0x03
+        control = (status >> 4) & 0x03
+
+        self.raw = raw_cur
+        self.pos_pct = self._pct_of(raw_cur)
+        # [目标 <1999 = 无目标] 那是"停止"码不是 0% 目标；按 -1 上报
+        # （载荷键 target 的"-1=未知/无目标"口径），不能解成 0%。
+        self.target_pct = (self._pct_of(raw_tgt) if raw_tgt >= self.POS_BASE
+                           else -1.0)
+        self.status_byte = status
+
+        # ---- 故障：control==3 或已知故障位非零 ⇒ 补一帧 FC02 取文字 ----
+        if control == self.CTRL_FAULT or self._fault_mask:
+            try:
+                await self._read_faults(master)
+            except modbus.ModbusError as exc:
+                # [故障详情读不到不吞主数据] FC01 主数据已经拿到手（当前/
+                # 目标/状态全有）；故障文字是补充信息，读失败只记日志、
+                # 状态仍按状态字判（control==3 ⇒ Fault），健康文字走兜底。
+                self._log("%s 故障位读取失败：%s" % (self.name, exc))
+
+        # ---- 状态判定（故障 > 动作中 > 到位）----
+        if control == self.CTRL_FAULT or self._fault_mask:
+            self.state = proto.HsfValveState.Fault
+            self.text = self.fault_text or "执行器故障"
+        elif run in (self.RUN_OPENING, self.RUN_CLOSING):
+            self.state = proto.HsfValveState.Moving
+            self.text = ""
+        elif self.pos_pct <= 0.5:
+            self.state = proto.HsfValveState.Closed
+            self.text = ""
+        elif self.pos_pct >= 99.5:
+            self.state = proto.HsfValveState.Open
+            self.text = ""
+        else:
+            # 停在中间位：状态仍算"开位"（开度在键里给，客户端自显），
+            # text 说明中间位百分比，让操作员一眼知道"没到头"。
+            self.state = proto.HsfValveState.Open
+            self.text = "中间位 %.1f%%" % self.pos_pct
+
+        # ---- 命令跟踪：到位收口 / 超时判故障 ----
+        if self._cmd_active and self._cmd_target is not None \
+                and abs(self.pos_pct - self._cmd_target) <= 0.5:
+            self._cmd_active = False       # 已到位，不再计时
+        if (self._cmd_active and self._cmd_target is not None
+                and (now_ms - self._cmd_at) > self.move_timeout_ms):
+            # [先取目标再 stop] stop() 自己会清 _cmd_target，日志要在
+            # 清掉之前把"卡在哪个目标"取出来（实锅：先 stop 后取 ⇒ None）。
+            timed_out_target = self._cmd_target
+            ok, err = await self.stop()
+            self._cmd_active = False
+            self.state = proto.HsfValveState.Fault
+            self.text = "动作超时（未到位）"
+            self.fault_text = self.text
+            self._log("%s：动作超时（目标 %.1f%% 当前 %.1f%%）已下发停止%s"
+                      % (self.name, timed_out_target, self.pos_pct,
+                         "" if ok else "（失败：%s）" % err))
+            self._cmd_target = None
+
+        # ---- 成功收口 ----
+        self._fail_streak = 0
+        self.online = True
+        self.last_ok_ms = now_ms
+        self.last_error = ""
+
+    async def _read_faults(self, master):
+        """FC02 读故障位图（0x0000 × 24）并拼故障文字。
+
+        [无故障也清文字] 上次报过故障、这次位全 0 ⇒ fault_text 清空
+        （设备侧故障已复位，不能把旧文字一直挂着）。
+        """
+        bits = await master.read(2, 0x0000, 24, unit=self.unit_id)
+        data = [self._bytes_from_bits(bits[i:i + 8], 1)[0] for i in
+                (0, 8, 16)]
+        self._fault_mask = (data[0] << 16) | (data[1] << 8) | data[2]
+        texts = [text for byte_idx, mask, text in self.FAULT_BITS
+                 if data[byte_idx] & mask]
+        self.fault_text = "、".join(texts)
+
+    # ---- 控制 ----
+    async def set_position(self, pos_pct):
+        """下发目标开度（FC06 写 0x0001，raw = 1999 + %×10）。
+
+        :returns: (ok, err)。成功记在途命令（超时判据启动）并清旧故障；
+                  失败返回 (False, 错误文字)，不动命令跟踪。
+        """
+        try:
+            pos = max(0.0, min(100.0, float(pos_pct)))
+        except (TypeError, ValueError):
+            return False, "开度不合法：%r" % (pos_pct,)
+        master = self._master_get()
+        raw = self.POS_BASE + int(round(pos * 10.0))
+        try:
+            await master.write_single(6, self.REG_TARGET, raw,
+                                      unit=self.unit_id)
+        except modbus.ModbusError as exc:
+            return False, "下发失败：%s" % exc
+        self._cmd_target = pos
+        self._cmd_at = int(time.monotonic() * 1000)
+        self._cmd_active = True
+        self.target_pct = pos
+        # [下一次 set_position 清超时] 重新计时：旧超时文字一并清掉。
+        self.fault_text = ""
+        self.text = ""
+        self.state = proto.HsfValveState.Moving
+        self._log("%s：下发目标开度 %.1f%%（raw=%d）"
+                  % (self.name, pos, raw))
+        return True, ""
+
+    async def stop(self):
+        """立即停止（FC06 写 1000——**<1999** 才是停止，1999 是 0% 目标）。"""
+        master = self._master_get()
+        try:
+            await master.write_single(6, self.REG_TARGET, self.STOP_RAW,
+                                      unit=self.unit_id)
+        except modbus.ModbusError as exc:
+            return False, "停止下发失败：%s" % exc
+        self._cmd_active = False
+        self._cmd_target = None
+        self._log("%s：已下发停止（raw=%d）" % (self.name, self.STOP_RAW))
+        return True, ""
+
+    # ---- 健康 ----
+    def health(self, now_ms, stale_ms):
+        if not self.enabled:
+            return proto.HEALTH_OFFLINE, 0, False, "未配置"
+        if not self.online:
+            return proto.HEALTH_OFFLINE, 0, False, "从站失联"
+        if now_ms - self.last_ok_ms > stale_ms:
+            return proto.HEALTH_STALE, 0, True, "无有效数据"
+        if self.state == proto.HsfValveState.Fault:
+            return proto.HEALTH_FAULT, 0, True, (self.fault_text or "执行器故障")
+        return proto.HEALTH_OK, 0, True, ""
+
+
+# ============================================================================
+#              加药系统：K24 流量计 + RS485 比例调节阀（2026-12-03）
+# ============================================================================
+# 协议口径（两份 PDF，逐条照做；键面/常量在 proto.py 加药节）：
+#   · K24 加药流量计（3806312842K24 Modbus 协议）：Modbus-RTU 9600 8N1；
+#     全 16 位字寄存器、**32 位量高字在前**（与 LD 电磁流量计的 float32
+#     高字在前同拼法，_long32 同款）。
+#   · RS485 比例调节阀（MODBUS RTU 协议 V1.3）：0x0001 目标位置、
+#     0x0003 当前位置，0~9000 = 0~90.00°（变比 100）；0~90° 对应
+#     0~100% 开度（pct = raw/90、raw = round(pct×90)）。
+# 两台都挂路 B（9600）缺省站 7/8，bus/unit 由 cfg.dosing 配。
+
+class DosingFlowMeter(object):
+    """K24 加药流量计（Modbus-RTU 从站，全 16 位字寄存器）。
+
+    [寄存器口径] 关键寄存器（全 16 位字；32 位量高字在前）：
+        0x0009 计量值(2字) /1000    0x000B 班累(2字) /1000
+        0x000D 总累(2字) /1000      0x000F 平均流速(2字) /100
+        0x0011 单价(1字) /100       0x0012 单位(1字，码表见 proto)
+        0x0013 系数(1字) /1000      0x0014 校正脉冲(1字)
+        0x0015 时间戳(2字，Unix秒)  0x0017 瞬时流速(2字) /100
+        0x0019 时间单位(1字：0=分钟 1=小时)
+        产品/硬件/软件信息 0x0003/0x0005/0x0007 各 2 字（R）。
+      产品信息 0x01142C01 → "K24-0114-2C01"（word0/word1 各 4 位十六进制，
+      拼 "K24-%04X-%04X"）；硬件/软件按 8 位十六进制原样显示。
+
+    [读法——避免超长帧] 每拍两帧：0x0009×14（0x0009~0x0016）+
+    0x0017×3（0x0017~0x0019）；产品/硬件/软件 0x0003×6 **只在首拍（或
+    info 未加载）读一次**——失败下拍重试，不阻塞主数据（信息区读不到
+    只影响"设备信息行"展示，主读数照常）。
+
+    [在线判定] 连续 FAILS_TO_OFFLINE 拍失败才判离线，之前保留上一拍数据
+    （同 SmartValve/TempHum 口径：RTU 下偶发一拍超时是常态，一失败就掉线
+    会让健康表在「正常/失联」之间闪跳）。
+
+    [只读] 本类不提供写控制（不暴露清零/改单价——单价/单位等 R/W 寄存器
+    属仪表标定参数，远程误写等于改表；需要时再开专用命令面）。
+    """
+
+    #: 主数据第一帧：0x0009 起 14 个寄存器（计量值/班累/总累/平均流速/
+    #: 单价/单位/系数/校正脉冲/时间戳，0x0009~0x0016）。
+    MAIN_ADDR = 0x0009
+    MAIN_COUNT = 14
+    #: 主数据第二帧：0x0017 起 3 个寄存器（瞬时流速 + 0x0018 保留 +
+    #: 时间单位，0x0017~0x0019）。
+    TAIL_ADDR = 0x0017
+    TAIL_COUNT = 3
+    #: 信息区：0x0003 起 6 个寄存器（产品 0x0003×2 / 硬件 0x0005×2 /
+    #: 软件 0x0007×2），首拍读一次。
+    INFO_ADDR = 0x0003
+    INFO_COUNT = 6
+    #: 连续失败多少拍才判离线（采集周期 1000ms ⇒ 约 3s）。
+    FAILS_TO_OFFLINE = 3
+
+    def __init__(self, master_factory, unit_id, bus="b", name="加药流量计",
+                 log=None):
+        self._master_factory = master_factory
+        self._master = None
+        self.unit_id = unit_id
+        #: 挂哪条 485（"a"/"b"；装配处从 cfg 条目传来，非法回落 "b"）。
+        self.bus = bus if bus in ("a", "b") else "b"
+        self.name = name
+        self._log = log or (lambda msg: None)
+        # ---- 工程值（上一拍快照）----
+        self.instant = 0.0        #: 瞬时流速（0x0017 /100）
+        self.avg = 0.0            #: 平均流速（0x000F /100）
+        self.dose = 0.0           #: 计量值（0x0009 /1000）
+        self.shift_total = 0.0    #: 班累（0x000B /1000）
+        self.grand_total = 0.0    #: 总累（0x000D /1000）
+        self.price = 0.0          #: 单价（0x0011 /100）
+        self.unit_code = 0        #: 单位码（0x0012）
+        self.coefficient = 0.0    #: 系数（0x0013 /1000）
+        self.pulse = 0            #: 校正脉冲（0x0014）
+        self.timestamp = 0        #: 时间戳（0x0015，Unix 秒）
+        self.time_unit = 0        #: 时间单位（0x0019：0=分钟 1=小时）
+        # ---- 设备信息（首拍读一次；未读到保持空串 ⇒ 快照缺键）----
+        self.product = ""
+        self.hardware = ""
+        self.software = ""
+        # ---- 通讯状态 ----
+        self.enabled = True       #: 装配处与 cfg 条目同步（停用只门控轮询）
+        self.online = False
+        self.last_ok_ms = 0
+        self.last_error = ""
+        self._fail_streak = 0
+
+    # ---- 连接 ----
+    def _master_get(self):
+        if self._master is None:
+            self._master = self._master_factory()
+        return self._master
+
+    async def close(self):
+        await close_master(self._master)
+        self._master = None
+
+    # ---- 32 位拼装（高字在前；FlowMeter._long32 同款）----
+    @staticmethod
+    def _long32(hi, lo):
+        """两个 uint16（高字在前）→ uint32。"""
+        return ((int(hi) & 0xFFFF) << 16) | (int(lo) & 0xFFFF)
+
+    @staticmethod
+    def _info_text(word0, word1):
+        """信息区两个字 → 显示文字。
+
+        产品信息示例 0x0114/0x2C01 → "K24-0114-2C01"；硬件/软件信息按
+        8 位十六进制原样（两字直接拼）。
+        """
+        return "%04X%04X" % (int(word0) & 0xFFFF, int(word1) & 0xFFFF)
+
+    def _decode_info(self, vals):
+        """0x0003×6 → 产品/硬件/软件三行。
+
+        产品信息示例 0x0114/0x2C01 → "K24-0114-2C01"（word0/word1 各 4 位
+        十六进制，中间连字符）；硬件/软件按 8 位十六进制原样（两字直拼）。
+        """
+        if len(vals) < self.INFO_COUNT:
+            return
+        self.product = "K24-%04X-%04X" % (int(vals[0]) & 0xFFFF,
+                                          int(vals[1]) & 0xFFFF)
+        self.hardware = self._info_text(vals[2], vals[3])
+        self.software = self._info_text(vals[4], vals[5])
+
+    # ---- 采集 ----
+    async def poll(self, now_ms):
+        """读一拍：主数据两帧 + （首拍/未加载）信息区一帧。
+
+        [失败语义] 任一帧失败按整拍失败计（fail streak）——主数据两帧是
+        同一刻快照，半帧成功会造成"计量值是这拍、瞬时流速是上拍"的错位；
+        连续 FAILS_TO_OFFLINE 拍才判离线，之前保留上一拍数据。信息区失败
+        **不**计失败（下拍重试，不阻塞主数据——规格 §3.1 口径）。
+        """
+        master = self._master_get()
+        try:
+            main_vals = await master.read(3, self.MAIN_ADDR, self.MAIN_COUNT,
+                                          unit=self.unit_id)
+            if len(main_vals) < self.MAIN_COUNT:
+                raise modbus.ModbusError(
+                    "主数据读回不足（%d/%d）" % (len(main_vals), self.MAIN_COUNT))
+            tail_vals = await master.read(3, self.TAIL_ADDR, self.TAIL_COUNT,
+                                          unit=self.unit_id)
+            if len(tail_vals) < self.TAIL_COUNT:
+                raise modbus.ModbusError(
+                    "流速读回不足（%d/%d）" % (len(tail_vals), self.TAIL_COUNT))
+        except modbus.ModbusError as exc:
+            self._fail_streak += 1
+            self.last_error = str(exc)
+            if self._fail_streak >= self.FAILS_TO_OFFLINE:
+                self.online = False
+            raise
+        v = main_vals
+        self.dose = self._long32(v[0], v[1]) / 1000.0       # 0x0009 ×2
+        self.shift_total = self._long32(v[2], v[3]) / 1000.0  # 0x000B ×2
+        self.grand_total = self._long32(v[4], v[5]) / 1000.0  # 0x000D ×2
+        self.avg = self._long32(v[6], v[7]) / 100.0          # 0x000F ×2
+        self.price = (int(v[8]) & 0xFFFF) / 100.0            # 0x0011
+        self.unit_code = int(v[9]) & 0xFFFF                  # 0x0012
+        self.coefficient = (int(v[10]) & 0xFFFF) / 1000.0    # 0x0013
+        self.pulse = int(v[11]) & 0xFFFF                     # 0x0014
+        self.timestamp = self._long32(v[12], v[13])          # 0x0015 ×2
+        t = tail_vals
+        # [0x0017~0x0019 三字] 寄存器表是**紧凑排布**（每个 2 字量占两个
+        # 连续地址：0x0015 时间戳×2 → 0x0017 瞬时流速×2 → 0x0019 时间
+        # 单位）：t[0]=流速高字、t[1]=流速低字（"0x0018 忽略"按低字随
+        # 拼装口径理解，不再单独解读）、t[2]=0x0019 时间单位。
+        self.instant = self._long32(t[0], t[1]) / 100.0      # 0x0017 ×2
+        self.time_unit = int(t[2]) & 0xFFFF                  # 0x0019
+        # 信息区只在首拍（或尚未加载成功）读一次；失败不冒泡（下拍重试）。
+        if not (self.product and self.hardware and self.software):
+            try:
+                info_vals = await master.read(3, self.INFO_ADDR,
+                                              self.INFO_COUNT,
+                                              unit=self.unit_id)
+                self._decode_info(info_vals)
+            except modbus.ModbusError as exc:
+                self._log("%s 设备信息读取失败（下拍重试）：%s"
+                          % (self.name, exc))
+        # ---- 成功收口 ----
+        self._fail_streak = 0
+        self.online = True
+        self.last_ok_ms = now_ms
+        self.last_error = ""
+
+    # ---- 健康 ----
+    def health(self, now_ms, stale_ms):
+        if not self.enabled:
+            return proto.HEALTH_OFFLINE, 0, False, "未配置"
+        if not self.online:
+            return proto.HEALTH_OFFLINE, 0, False, "从站失联"
+        if now_ms - self.last_ok_ms > stale_ms:
+            return proto.HEALTH_STALE, 0, True, "无有效数据"
+        return proto.HEALTH_OK, 0, True, ""
+
+    # ---- 参数写入（2026-12-04；PDF §4.2 写命令，真机已逐项验证）----
+    # [为什么放设备类] 写寄存器与读同一条 RTU 链路（同 master 同锁），
+    # 采集循环在跑时并发写由 master 的 _lock 串行化；工程换算（/100、
+    # /1000）与寄存器布局知识都在本类，装配层只传工程值。
+    # [写后同步] 写成功的字段立即更新本地工程值 ⇒ 下一拍 poll 会用真机
+    # 读数覆盖（同值），快照/界面无需等一轮。
+
+    async def write_price(self, price):
+        """写单价（元；寄存器 /100，0x0011 FC06）。
+
+        [真机行为 2026-12-04 实测] 这台 K24 的单价寄存器**写不进去**：
+        FC06 回显成功但回读恒 0（写 500/250/0 三个值都一样；同一时序下
+        0x0014 脉冲寄存器写→回读一致 ⇒ 链路没问题，是设备把单价锁了
+        ——疑似面板参数锁/出厂固定）。写后现读回显机制照常工作：界面
+        上单价显示回读值（0），操作员能看出"没写上"。保留本 API（别的
+        台/固件可能可写），但界面文案注明「以回读为准」。
+        """
+        raw = int(round(float(price) * 100))
+        if not 0 <= raw <= 0xFFFF:
+            raise ValueError("单价超范围（0~655.35）")
+        master = self._master_get()
+        await master.write_single(6, 0x0011, raw, unit=self.unit_id)
+        self.price = raw / 100.0
+
+    async def write_unit_code(self, unit_code):
+        """写单位码（0x0012 FC06；码表见 proto.DOSING_FLOW_UNIT_TEXT）。"""
+        code = int(unit_code)
+        if code not in proto.DOSING_FLOW_UNIT_TEXT:
+            raise ValueError("未知单位码 %d" % code)
+        master = self._master_get()
+        await master.write_single(6, 0x0012, code, unit=self.unit_id)
+        self.unit_code = code
+
+    async def write_coefficient(self, coefficient):
+        """写系数（寄存器 /1000，0x0013 FC06；PDF 系数表 980~2000）。"""
+        raw = int(round(float(coefficient) * 1000))
+        if not 1 <= raw <= 0xFFFF:
+            raise ValueError("系数超范围（0.001~65.535）")
+        master = self._master_get()
+        await master.write_single(6, 0x0013, raw, unit=self.unit_id)
+        self.coefficient = raw / 1000.0
+
+    async def write_pulse(self, pulse):
+        """写校正脉冲（0x0014 FC06，整数）。"""
+        raw = int(pulse)
+        if not 0 <= raw <= 0xFFFF:
+            raise ValueError("校正脉冲超范围（0~65535）")
+        master = self._master_get()
+        await master.write_single(6, 0x0014, raw, unit=self.unit_id)
+        self.pulse = raw
+
+    async def write_time_unit(self, time_unit):
+        """写时间单位（0x0019 FC06；0=分钟 1=小时）。"""
+        code = int(time_unit)
+        if code not in (0, 1):
+            raise ValueError("时间单位只能是 0（分钟）或 1（小时）")
+        master = self._master_get()
+        await master.write_single(6, 0x0019, code, unit=self.unit_id)
+        self.time_unit = code
+
+    async def write_time(self, unix_ts=None):
+        """校时：写时间戳（0x0015 FC16 连写 2 字；PDF §4.2.2.2）。
+
+        :param unix_ts: Unix 秒；None = 服务端当前时间（校时就是用它）。
+        [真机验证 2026-12-04] 写→回读差 0 秒。
+        """
+        ts = int(time.time() if unix_ts is None else unix_ts)
+        if not 0 <= ts <= 0xFFFFFFFF:
+            raise ValueError("时间戳超范围")
+        master = self._master_get()
+        await master.write_registers(0x0015, [(ts >> 16) & 0xFFFF,
+                                              ts & 0xFFFF],
+                                     unit=self.unit_id)
+        self.timestamp = ts
+
+    async def clear_total(self):
+        """总累清零（0x000D FC06 写任意值即清；PDF §4.2.1.6）。
+
+        [危险操作] 清的是**总累计**（班累/计量值不受影响）；调用方
+        （协议层）必须二次确认后才落到这里。
+        """
+        master = self._master_get()
+        await master.write_single(6, 0x000D, 0, unit=self.unit_id)
+        self.grand_total = 0.0
+
+
+class DosingValve(object):
+    """RS485 比例调节阀（Modbus-RTU，0~90° 角度控制）。
+
+    [协议口径] MODBUS RTU 协议 V1.3：Modbus-RTU 9600 8N1；
+        0x0001 = 目标位置（0~9000，9000 = 90.00°）；
+        0x0003 = 当前位置（0~9000，变比 100）。
+    0~90° 对应 0~100% 开度：pct = raw / 90.0；raw = round(pct × 90)。
+
+    [为什么没有停止命令] 协议无显式停止命令 ⇒ 超时判故障时把**目标写回
+    当前位置**并标故障（使电机停在原地不再顶目标）；下一次 set_position
+    清超时（重新计时，与 SmartValve 口径一致——那里写 1000 停止，这里
+    按协议补"目标=当前位置"的等价动作）。
+
+    [状态判定] |pos-target|>0.5（%）或超时 ⇒ Moving/Fault；否则按开度：
+    ≤0.5% Closed / ≥99.5% Open / 中间位 Open 带 text（与 SmartValve
+    状态面同构，客户端复用 HsfValveState 渲染）。
+    """
+
+    #: FC06 写目标位置的寄存器地址。
+    REG_TARGET = 0x0001
+    #: FC03 读当前位置的寄存器地址（1 个字，0~9000）。
+    REG_CURRENT = 0x0003
+    #: 满量程原始值（9000 = 90.00°）。
+    RAW_FULL = 9000
+    #: 连续失败多少拍才判离线（采集周期 1000ms ⇒ 约 3s）。
+    FAILS_TO_OFFLINE = 3
+
+    def __init__(self, master_factory, unit_id, bus="b", name="加药调节阀",
+                 move_timeout_ms=20000, log=None, poll_ms=1000):
+        self._master_factory = master_factory
+        self._master = None
+        self.unit_id = unit_id
+        self.bus = bus if bus in ("a", "b") else "b"
+        self.name = name
+        #: 本台的 485 轮询周期（毫秒；装配处从 cfg 传来；远程 collect SET
+        #: 成功后同步本属性 ⇒ 轮询循环 period_dev_attr 每拍重读，下拍生效）。
+        self.poll_ms = proto.DOSING_POLL_MS_DEF if not isinstance(
+            poll_ms, int) or isinstance(poll_ms, bool) or poll_ms <= 0 \
+            else poll_ms
+        #: 动作超时（毫秒）：下发目标后超时仍未到位 ⇒ 目标写回当前位置 +
+        #: 判故障。真机行程按阀体规格，20s 与电磁阀两倍余量同口径。
+        self.move_timeout_ms = max(1000, int(move_timeout_ms))
+        self._log = log or (lambda msg: None)
+        # ---- 工程值（上一拍快照）----
+        self.raw = 0              #: 当前位置原始值（0..9000）
+        self.pos_pct = 0.0        #: 当前开度（% 0..100，raw/90）
+        self.pos_deg = 0.0        #: 当前角度（° 0..90，raw/100）
+        self.target_pct = -1.0    #: 目标开度（%；-1 = 未知/无目标）
+        self.target_deg = -1.0    #: 目标角度（°；-1 = 未知/无目标）
+        self.state = proto.HsfValveState.Unknown
+        self.fault_text = ""
+        self.text = ""
+        # ---- 通讯状态 ----
+        self.enabled = True       #: 装配处与 cfg 条目同步
+        self.online = False
+        self.last_ok_ms = 0
+        self.last_error = ""
+        self._fail_streak = 0
+        # ---- 命令跟踪（超时判据）----
+        self._cmd_target = None   #: 在途目标（%；None=无在途命令）
+        self._cmd_at = 0          #: 下发时刻（monotonic 毫秒）
+        self._cmd_active = False  #: 是否有在途命令要判超时
+        self._timed_out = False   #: 超时已判（下一次 set_position 清）
+
+    # ---- 连接 ----
+    def _master_get(self):
+        if self._master is None:
+            self._master = self._master_factory()
+        return self._master
+
+    async def close(self):
+        await close_master(self._master)
+        self._master = None
+
+    # ---- 换算 ----
+    @classmethod
+    def raw_of(cls, pos_pct):
+        """开度 % → 原始位置（raw = round(pct × 90)，夹 0..100%）。"""
+        pct = max(0.0, min(100.0, float(pos_pct)))
+        return int(round(pct * 90.0))
+
+    @classmethod
+    def pct_of(cls, raw):
+        """原始位置 → 开度 %（raw/90，夹 0..100）。"""
+        return max(0.0, min(100.0, int(raw) / 90.0))
+
+    # ---- 采集 ----
+    async def poll(self, now_ms):
+        """读一拍：FC03 读 0x0003×1 → 当前位置；状态判定 + 命令超时收口。
+
+        [虚拟模型墙钟推进] 行程按真实时间走（master.advance_ms 推进
+        wants_poll_clock 模型；SmartValve.poll 同款；真 master 没有该方法，
+        getattr 跳过）。
+        """
+        master = self._master_get()
+        advance_ms = getattr(master, "advance_ms", None)
+        if advance_ms is not None:
+            advance_ms(now_ms)
+        try:
+            vals = await master.read(3, self.REG_CURRENT, 1,
+                                     unit=self.unit_id)
+        except modbus.ModbusError as exc:
+            self._fail_streak += 1
+            self.last_error = str(exc)
+            if self._fail_streak >= self.FAILS_TO_OFFLINE:
+                self.online = False
+            raise
+        if not vals:
+            self._fail_streak += 1
+            self.last_error = "位置读回为空"
+            raise modbus.ModbusError(self.last_error)
+        self.raw = int(vals[0]) & 0xFFFF
+        self.pos_pct = self.pct_of(self.raw)
+        self.pos_deg = self.raw / 100.0
+
+        # ---- 命令跟踪：到位收口 / 超时判故障 ----
+        if self._cmd_active and self._cmd_target is not None \
+                and abs(self.pos_pct - self._cmd_target) <= 0.5:
+            self._cmd_active = False       # 已到位，不再计时
+        if (self._cmd_active and self._cmd_target is not None
+                and (now_ms - self._cmd_at) > self.move_timeout_ms):
+            # [无显式停止命令] 超时把**目标写回当前位置**（电机停在原地，
+            # 不再被旧目标拉着走）+ 判故障；目标取值要在清 _cmd_target
+            # 之前（SmartValve 实锅同款顺序）。
+            timed_out_target = self._cmd_target
+            try:
+                await master.write_single(6, self.REG_TARGET,
+                                          int(self.raw), unit=self.unit_id)
+                ok, err = True, ""
+            except modbus.ModbusError as exc:
+                ok, err = False, str(exc)
+            self._cmd_active = False
+            self._cmd_target = None
+            self._timed_out = True
+            # [目标=当前位置] 写回动作的语义就是"目标改成现在的位置"⇒ 快照
+            # 的 target/targetDeg 同步成当前位置（不把旧目标挂在那里骗人）。
+            self.target_pct = self.pos_pct
+            self.target_deg = self.raw / 100.0
+            self.state = proto.HsfValveState.Fault
+            self.fault_text = "动作超时（未到位）"
+            self.text = self.fault_text
+            self._log("%s：动作超时（目标 %.1f%% 当前 %.1f%%）已写回当前位置%s"
+                      % (self.name, timed_out_target, self.pos_pct,
+                         "" if ok else "（失败：%s）" % err))
+
+        # ---- 状态判定（故障 > 动作中 > 到位）----
+        if self._timed_out:
+            pass                          # 超时态已定（上面刚判），不再覆盖
+        elif self._cmd_active and self._cmd_target is not None \
+                and abs(self.pos_pct - self._cmd_target) > 0.5:
+            self.state = proto.HsfValveState.Moving
+            self.text = ""
+        elif self.pos_pct <= 0.5:
+            self.state = proto.HsfValveState.Closed
+            self.text = ""
+        elif self.pos_pct >= 99.5:
+            self.state = proto.HsfValveState.Open
+            self.text = ""
+        else:
+            # 停在中间位：状态算"开位"，text 说明中间位百分比。
+            self.state = proto.HsfValveState.Open
+            self.text = "中间位 %.1f%%" % self.pos_pct
+
+        # ---- 成功收口 ----
+        self._fail_streak = 0
+        self.online = True
+        self.last_ok_ms = now_ms
+        self.last_error = ""
+
+    # ---- 控制 ----
+    async def set_position(self, pos_pct):
+        """下发目标开度（FC06 写 0x0001，raw = round(pct × 90)）。
+
+        :returns: (ok, err)。成功记在途命令（超时判据启动）并清旧超时；
+                  失败返回 (False, 错误文字)，不动命令跟踪。
+        """
+        try:
+            pos = max(0.0, min(100.0, float(pos_pct)))
+        except (TypeError, ValueError):
+            return False, "开度不合法：%r" % (pos_pct,)
+        master = self._master_get()
+        raw = self.raw_of(pos)
+        try:
+            await master.write_single(6, self.REG_TARGET, raw,
+                                      unit=self.unit_id)
+        except modbus.ModbusError as exc:
+            return False, "下发失败：%s" % exc
+        self._cmd_target = pos
+        self._cmd_at = int(time.monotonic() * 1000)
+        self._cmd_active = True
+        self._timed_out = False            # 下一次 set_position 清超时
+        self.target_pct = pos
+        self.target_deg = raw / 100.0
+        self.fault_text = ""
+        self.text = ""
+        self.state = proto.HsfValveState.Moving
+        self._log("%s：下发目标开度 %.1f%%（raw=%d）" % (self.name, pos, raw))
+        return True, ""
+
+    # ---- 健康 ----
+    def health(self, now_ms, stale_ms):
+        if not self.enabled:
+            return proto.HEALTH_OFFLINE, 0, False, "未配置"
+        if not self.online:
+            return proto.HEALTH_OFFLINE, 0, False, "从站失联"
+        if now_ms - self.last_ok_ms > stale_ms:
+            return proto.HEALTH_STALE, 0, True, "无有效数据"
+        if self.state == proto.HsfValveState.Fault:
+            return proto.HEALTH_FAULT, 0, True, (self.fault_text or "调节阀故障")
         return proto.HEALTH_OK, 0, True, ""

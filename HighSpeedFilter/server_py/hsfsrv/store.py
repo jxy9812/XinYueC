@@ -189,7 +189,13 @@ CREATE TABLE IF NOT EXISTS history (
     press1_mpa REAL,                 -- 压力1 MPa（模拟量「压力1」通道；未配/无读数 NULL）
     press2_mpa REAL,                 -- 压力2 MPa（模拟量「压力2」通道；未配/无读数 NULL）
     produce_total REAL,              -- 产水量累计 m³（按模式归属；长期累计）
-    clean_total   REAL               -- 清洗量累计 m³（反洗/顺洗归属；长期累计）
+    clean_total   REAL,              -- 清洗量累计 m³（反洗/顺洗归属；长期累计）
+    -- [加药流量计 2026-12-05 用户「历史数据增加记录加药流量计的瞬时流量、
+    -- 加药累计量」] K24 瞬时流量与总累计（+各自单位文本；离线/停用 NULL）。
+    dosing_flow REAL,                -- 加药瞬时流量（K24，数值）
+    dosing_flow_unit TEXT,           -- 加药瞬时流量单位（如 L/min）
+    dosing_total REAL,               -- 加药累计量（K24 总累）
+    dosing_total_unit TEXT           -- 加药累计量单位（如 L）
 );
 CREATE INDEX IF NOT EXISTS idx_history_ts ON history(ts);
 
@@ -505,6 +511,7 @@ class Store(object):
             self._migrate_history_motor_temp(conn)
             self._migrate_history_pressure_cols(conn)
             self._migrate_history_stat_totals(conn)
+            self._migrate_history_dosing_cols(conn)
             self._migrate_alarms_dev(conn)
             # [最近报警 2026-11-19] 开库后读一次最近一行 ⇒ 服务端重启后
             # 主页的「最近报警」卡显示的是**重启前**那条，不是"重启后还没
@@ -852,6 +859,36 @@ class Store(object):
                 conn.execute("ALTER TABLE history ADD COLUMN %s REAL" % col)
                 conn.commit()
                 self._log("数据落盘：history 表已补 %s 列（%s累计）"
+                          % (col, label))
+            except sqlite3.Error as exc:
+                self._log("数据落盘：history 表补 %s 列失败（%s）："
+                          "历史页可能取不到数据" % (col, exc))
+
+    def _migrate_history_dosing_cols(self, conn):
+        """老库补 history.dosing_* 四列（2026-12-05，加药流量计历史列）。
+
+        [为什么要迁移] 与 water_temp/... 完全同因：`CREATE TABLE IF NOT
+        EXISTS` 不动已有表，分页 SELECT 点名新列 ⇒ 老库整页查询失败。
+        """
+        try:
+            cols = [row[1] for row in
+                    conn.execute("PRAGMA table_info(history)").fetchall()]
+        except sqlite3.Error as exc:
+            self._log("数据落盘：history 表结构探测失败（%s）："
+                      "加药列不可用" % exc)
+            return
+        for col, kind, label in (
+                ("dosing_flow", "REAL", "加药瞬时流量"),
+                ("dosing_flow_unit", "TEXT", "加药瞬时流量单位"),
+                ("dosing_total", "REAL", "加药累计量"),
+                ("dosing_total_unit", "TEXT", "加药累计量单位")):
+            if col in cols:
+                continue
+            try:
+                conn.execute("ALTER TABLE history ADD COLUMN %s %s"
+                             % (col, kind))
+                conn.commit()
+                self._log("数据落盘：history 表已补 %s 列（%s）"
                           % (col, label))
             except sqlite3.Error as exc:
                 self._log("数据落盘：history 表补 %s 列失败（%s）："
@@ -1774,7 +1811,10 @@ class Store(object):
                 "press1_mpa", "press2_mpa",
                 # [产水量/清洗量累计 2026-12-01] 同样追加在末尾（线上列
                 # 22→24）：行值按位置发给 C 客户端，插中间会平移既有下标。
-                "produce_total", "clean_total")
+                "produce_total", "clean_total",
+                # [加药流量计 2026-12-05] 线上列 24→28。
+                "dosing_flow", "dosing_flow_unit",
+                "dosing_total", "dosing_total_unit")
         ts = int(row.get("ts") or time.time() * 1000)
         values = [ts] + [row.get(c) for c in cols]
         marks = ",".join("?" * (len(cols) + 1))
@@ -1819,7 +1859,10 @@ class Store(object):
         # 表格时三路压力相邻；其后 电箱温度/湿度/DI/DO 整体右移 2 位。
         # 线上列序另在 HISTORY_COLUMNS 末尾追加（C 端旧下标不受影响）。
         "压差(MPa)", "进水压力(MPa)", "出水压力(MPa)",
-        "电箱温度(℃)", "电箱湿度(%RH)", "DI(32位)", "DO(32位)")
+        "电箱温度(℃)", "电箱湿度(%RH)", "DI(32位)", "DO(32位)",
+        # [加药流量计 2026-12-05] 显示列追加在末尾（21→23）；线上列序另在
+        # HISTORY_COLUMNS 末尾追加，两套顺序互不影响。
+        "加药瞬时流量", "加药累计量")
 
     #: 每列的 SQLite 文本表达式 —— 与客户端 `_server_row_texts` 的
     #: 格式化规则逐字对齐（数值列两位小数、转速零位、位图 0x%08X、
@@ -1874,6 +1917,13 @@ class Store(object):
         "CASE WHEN hum IS NULL THEN '--' ELSE printf('%.1f', hum) END",
         "CASE WHEN di IS NULL THEN '--' ELSE printf('0x%08X', di & 0xFFFFFFFF) END",
         "CASE WHEN do IS NULL THEN '--' ELSE printf('0x%08X', do & 0xFFFFFFFF) END",
+        # [加药流量计 2026-12-05] 数值 + 单位文本（离线/停用 NULL ⇒ "--"）。
+        "CASE WHEN dosing_flow IS NULL THEN '--' "
+        "ELSE printf('%.2f', dosing_flow) || ' ' || "
+        "COALESCE(dosing_flow_unit, '') END",
+        "CASE WHEN dosing_total IS NULL THEN '--' "
+        "ELSE printf('%.3f', dosing_total) || ' ' || "
+        "COALESCE(dosing_total_unit, '') END",
     )
 
     # 时间列单独用 ts（本地时间格式化靠 strftime）；注意时区口径：
@@ -1974,7 +2024,10 @@ class Store(object):
         "water_temp", "motor_temp", "press1_mpa", "press2_mpa",
         # [产水量/清洗量累计 2026-12-01] 继续追加在**末尾**：线上列 22→24；
         # 客户端旧下标不动（按列名取值）。显示列序由 DISPLAY_COLUMNS 决定。
-        "produce_total", "clean_total")
+        "produce_total", "clean_total",
+        # [加药流量计 2026-12-05] 继续追加在末尾（线上列 24→28）：
+        # 数值 + 单位文本分开存，显示时拼「数值 单位」。
+        "dosing_flow", "dosing_flow_unit", "dosing_total", "dosing_total_unit")
 
     #: 合法的墙钟毫秒下界（2020-01-01）。比它小的 ts 一律是坏数据。
     #:

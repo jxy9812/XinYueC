@@ -649,7 +649,29 @@ class RtuMaster(object):
                     # [fail-closed] 形状像回显但内容与请求对不上 ⇒ 不能当成功
                     raise ModbusError("写应答与请求不符：%s" % raw.hex())
                 return frame[2:6]
-            raise ModbusError("写应答畸形：%s" % raw.hex())
+
+        if function == 16:
+            # FC16（多寄存器写）正常应答：[站号][0x10][起始地址2][数量2][CRC2]
+            # 共 8 字节。K24 加药流量计写时间戳（0x0015×2，PDF §4.2.2.2）
+            # 必须走它——FC06 只能写单字，时间戳是 2 字量。
+            # [对账口径同 FC06] 应答的「起始地址+数量」必须等于请求的
+            # 对应字段（pdu[1:5]）——不相等按错误帧/畸形 fail-closed。
+            if len(raw) >= 8:
+                frame = raw[:8]
+                if frame[2] == 0x80:
+                    # 标准异常应答（fc|0x80 形态被上面 function&0x80 分支
+                    # 拦不住——这里 function 是请求的 0x10，应答原样回 0x10
+                    # 的设备不存在；K24 失败回 0x90+异常码，走 _raise 语义）
+                    if check_crc(frame[:5]):
+                        raise ModbusException(frame[3], function)
+                    raise ModbusError("FC16 异常帧 CRC 错：%s" % raw.hex())
+                _echo = (len(pdu) >= 5 and bytes(frame[2:6]) == bytes(pdu[1:5]))
+                if not check_crc(frame):
+                    raise ModbusError("FC16 写应答 CRC 错：%s" % raw.hex())
+                if not _echo:
+                    raise ModbusError("FC16 写应答与请求不符：%s" % raw.hex())
+                return frame[2:6]
+            raise ModbusError("FC16 写应答畸形：%s" % raw.hex())
 
         raise ModbusError("不支持的功能码应答 0x%02X（%s）"
                           % (function, raw.hex()))
@@ -714,4 +736,20 @@ class RtuMaster(object):
         async with self._lock:
             await self._with_retry(struct.pack(">BHH", function, address,
                                                value & 0xFFFF), unit)
+        return True
+
+    async def write_registers(self, address, values, unit=None):
+        """写多个寄存器(FC16)。values：寄存器值列表（各 0~0xFFFF）。
+
+        [为什么需要] K24 加药流量计的时间戳是 2 字量（0x0015 连写，
+        PDF §4.2.2.2）；FC06 只写单字表达不了。
+        """
+        if not values or len(values) > 123:
+            raise ModbusError("FC16 写入数非法：%d" % (len(values),))
+        body = struct.pack(">BHHB", 16, address, len(values),
+                           len(values) * 2)
+        body += struct.pack(">%dH" % len(values),
+                            *(int(v) & 0xFFFF for v in values))
+        async with self._lock:
+            await self._with_retry(body, unit)
         return True

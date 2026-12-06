@@ -1254,6 +1254,235 @@ class ValveState(object):
         return sum(1 for i in self.items.values() if i.get("ready"))
 
 
+class SmartValveState(object):
+    """智能执行器（485 阀位式）快照（s{i}_ 前缀，与阀/泵同一风格）。
+
+    [来源帧] TOPIC_SMART_VALVE_STATUS 周期推送与
+    CMD_SMART_VALVE_SNAPSHOT / CMD_SMART_VALVE_CONTROL 应答是**同一键
+    空间**（全部 N 台一帧，count + s{i}_*）⇒ 三条路都汇进本对象
+    （bridge._apply_doc 与页面把控制应答也写回 model），model 是唯一
+    事实源，页面只从这里读。
+
+    [键的语义] 见 proto「智能执行器」节的逐键注释：pos/target 是服务端
+    已换算好的 0..100 百分数（保留 1 位小数），target=-1 = 无目标；
+    state 复用 HsfValveState（0 未知/1 已关/2 已开/3 动作中/4 故障）。
+    """
+
+    def __init__(self):
+        #: index -> dict(name/online/ready/pos/target/state/text/unit/bus/raw)
+        self.items = {}
+        self.count = 0
+        self.updated_ms = 0
+
+    def apply(self, doc):
+        count = int(doc.get("count", 0) or 0)
+        self.count = count
+        items = {}
+        for idx in range(count):
+            prefix = "s%d_" % idx
+            items[idx] = {
+                key[len(prefix):]: value
+                for key, value in doc.items() if key.startswith(prefix)
+            }
+        self.items = items
+        self.updated_ms = _now_ms()
+
+    def is_fresh(self, stale_ms=5000):
+        return (self.updated_ms > 0
+                and (_now_ms() - self.updated_ms) < stale_ms)
+
+    def _item(self, index):
+        return self.items.get(int(index), {})
+
+    def name_of(self, index):
+        return str(self._item(index).get("name") or "")
+
+    def online_of(self, index):
+        return bool(self._item(index).get("online"))
+
+    def ready_of(self, index):
+        return bool(self._item(index).get("ready"))
+
+    def pos_of(self, index):
+        """当前开度（0..100 float）；离线/未配置/坏值 → None（界面 "--"）。"""
+        item = self._item(index)
+        if not item:
+            return None
+        return _f_or_none(item.get("pos"))
+
+    def target_of(self, index):
+        """目标开度（0..100 float）；-1/坏值/缺键 → None（无目标）。"""
+        value = _f_or_none(self._item(index).get("target"))
+        if value is None or value < 0:
+            return None
+        return value
+
+    def state_of(self, index):
+        try:
+            return int(self._item(index).get("state", 0) or 0)
+        except (TypeError, ValueError):
+            return 0
+
+    def text_of(self, index):
+        return str(self._item(index).get("text") or "")
+
+    def unit_of(self, index):
+        try:
+            return int(self._item(index).get("unit", 0) or 0)
+        except (TypeError, ValueError):
+            return 0
+
+    def bus_of(self, index):
+        return str(self._item(index).get("bus") or "")
+
+
+class DosingFlowState(object):
+    """K24 加药流量计快照（2026-12-03；单台设备，键无前缀）。
+
+    [来源帧] TOPIC_DOSING_FLOW_STATUS 周期推送与 CMD_DOSING_FLOW_SNAPSHOT
+    应答是**同一键空间**（全量参数一帧）⇒ 两条路都汇进本对象（bridge 落
+    model，model 是唯一事实源，页面只从这里读）。键语义见 proto「加药系统」
+    节逐键注释。
+
+    [缺键 ≠ 0] info 类键（product/hardware/software）服务端首拍没读到时会
+    缺发 ⇒ None（界面显示 "--"），不是空串——"没读到"与"读到为空"分开。
+    数值键解析走 _f_or_none（bool 不算数值），坏值按"无数据"。
+    """
+
+    def __init__(self):
+        self.online = False
+        self.ready = False
+        self.instant = None          #: 瞬时流速（L/min）
+        self.avg = None              #: 平均流速
+        self.dose = None             #: 计量值
+        self.shift = None            #: 班累
+        self.total = None            #: 总累
+        self.unit = 0                #: 单位码（proto §0：1..7）
+        self.unit_text = ""          #: 单位文案（服务端转好）
+        self.time_unit = 0           #: 0=分钟 1=小时
+        self.price = None            #: 单价
+        self.coefficient = None      #: 系数
+        self.pulse = None            #: 校正脉冲
+        self.timestamp = None        #: Unix 秒（None=没读到）
+        self.product = None          #: 产品信息 "K24-xxxx-xxxx"
+        self.hardware = None
+        self.software = None
+        self.bus = ""
+        self.unit_id = 0
+        self.text = ""
+        self.updated_ms = 0
+        #: 是否收到过服务端数据（None 字段 ≠ 0：远端设置参数卡只在这个
+        #: 标志为 True 时才把服务端值铺进控件——0/缺省值是"没数据"不是"0"）。
+        self.known = False
+
+    @staticmethod
+    def _i_or_none(value):
+        """宽松取整数（bool 不算；坏值 None）。"""
+        if value is None or isinstance(value, bool):
+            return None
+        try:
+            return int(value)
+        except (TypeError, ValueError):
+            return None
+
+    def apply(self, doc):
+        self.online = bool(doc.get(proto.KEY_DF_ONLINE, False))
+        self.ready = bool(doc.get(proto.KEY_DF_READY, False))
+        self.known = True
+        for _key, _attr in (("instant", "instant"), ("avg", "avg"),
+                            ("dose", "dose"), ("shift", "shift"),
+                            ("total", "total"), ("price", "price"),
+                            ("coefficient", "coefficient")):
+            setattr(self, _attr, _f_or_none(doc.get(_key)))
+        self.unit = self._i_or_none(doc.get(proto.KEY_DF_UNIT)) or 0
+        self.unit_text = str(doc.get(proto.KEY_DF_UNIT_TEXT) or "")
+        self.time_unit = self._i_or_none(doc.get(proto.KEY_DF_TIME_UNIT)) or 0
+        self.pulse = self._i_or_none(doc.get(proto.KEY_DF_PULSE))
+        self.timestamp = self._i_or_none(doc.get(proto.KEY_DF_TIMESTAMP))
+        # [缺键 = None] info/文案键：服务端没给就保持"没数据"（不拿上一拍
+        # 旧值冒充——每帧整体重解析，与滤速同口径）。
+        for _key, _attr in (("product", "product"),
+                            ("hardware", "hardware"),
+                            ("software", "software")):
+            _val = doc.get(_key)
+            setattr(self, _attr, str(_val) if _val is not None else None)
+        self.bus = str(doc.get(proto.KEY_DF_BUS) or "")
+        self.unit_id = self._i_or_none(doc.get(proto.KEY_DF_UNIT_ID)) or 0
+        self.text = str(doc.get(proto.KEY_DF_TEXT) or "")
+        self.updated_ms = _now_ms()
+
+    def is_fresh(self, stale_ms=5000):
+        return (self.updated_ms > 0
+                and (_now_ms() - self.updated_ms) < stale_ms)
+
+    def time_unit_text(self):
+        """流速的时间口径（0=分钟 1=小时；缺省按分钟显示）。"""
+        return "h" if self.time_unit == 1 else "min"
+
+    def timestamp_text(self):
+        """时间戳 → 本地时刻文字（None/0 = "--"，不编造 1970）。"""
+        if not self.timestamp:
+            return "--"
+        try:
+            import time as _time
+            return _time.strftime("%Y-%m-%d %H:%M:%S",
+                                  _time.localtime(self.timestamp))
+        except (TypeError, ValueError, OverflowError, OSError):
+            return "--"
+
+    def unit_text_or(self, fallback=""):
+        """单位文案（服务端没给时回落 fallback；不按码猜——口径在服务端）。"""
+        return self.unit_text or fallback
+
+
+class DosingValveState(object):
+    """加药调节阀（RS485 角度控制）快照（2026-12-03；单台设备，键无前缀）。
+
+    [键语义] pos/target 是服务端已换算好的 0..100 百分数（raw/90.0）；
+    deg 是当前角度 raw/100.0；state 复用 HsfValveState（0..4）。来源帧 =
+    TOPIC_DOSING_VALVE_STATUS 推送与 0x0120/0x0121 两应答（同键空间）。
+    """
+
+    def __init__(self):
+        self.online = False
+        self.ready = False
+        self.pos = None              #: 当前开度 0..100
+        self.deg = None              #: 当前角度 0..90.00°
+        self.target = None           #: 目标开度（None/-1 = 无目标）
+        self.target_deg = None       #: 目标角度
+        self.state = 0               #: HsfValveState
+        self.text = ""
+        self.bus = ""
+        self.unit_id = 0
+        self.raw = None              #: 当前位置原始值 0..9000
+        self.updated_ms = 0
+
+    def apply(self, doc):
+        self.online = bool(doc.get(proto.KEY_DV_ONLINE, False))
+        self.ready = bool(doc.get(proto.KEY_DV_READY, False))
+        self.pos = _f_or_none(doc.get(proto.KEY_DV_POS))
+        self.deg = _f_or_none(doc.get(proto.KEY_DV_DEG))
+        target = _f_or_none(doc.get(proto.KEY_DV_TARGET))
+        self.target = None if (target is None or target < 0) else target
+        target_deg = _f_or_none(doc.get(proto.KEY_DV_TARGET_DEG))
+        self.target_deg = (None if (target_deg is None or target_deg < 0)
+                           else target_deg)
+        try:
+            self.state = int(doc.get(proto.KEY_DV_STATE, 0) or 0)
+        except (TypeError, ValueError):
+            self.state = 0
+        self.text = str(doc.get(proto.KEY_DV_TEXT) or "")
+        self.bus = str(doc.get(proto.KEY_DV_BUS) or "")
+        self.unit_id = DosingFlowState._i_or_none(
+            doc.get(proto.KEY_DV_UNIT_ID)) or 0
+        self.raw = DosingFlowState._i_or_none(doc.get(proto.KEY_DV_RAW))
+        self.updated_ms = _now_ms()
+
+    def is_fresh(self, stale_ms=5000):
+        return (self.updated_ms > 0
+                and (_now_ms() - self.updated_ms) < stale_ms)
+
+
 class DeviceHealth(object):
     """单条设备健康条目。"""
 
@@ -1269,8 +1498,18 @@ class DeviceHealth(object):
         #: 连接地址（服务端给的展示写法）：TCP = "ip:port"，
         #: 485 = "COM17 · 115200 · 站 2"。老服务端不发该键 ⇒ 空串，界面显示 "-"。
         self.addr = ""
+        #: [停用 2026-12-03] 采集开关被关的设备（服务端健康快照
+        #: d%d_disabled）。停用条目的 health 仍是 3（离线档，服务端对外
+        #: 兼容口径），但「停用」才是权威态：状态列显示「禁用」、不进
+        #: 故障/离线计数。老服务端不发该键 ⇒ False，行为不变。
+        self.disabled = False
 
     def health_text(self):
+        # [停用优先] 停用 ≠ 离线：关了采集就不许再判"离线"（用户口径
+        # 「关闭采集后，不再检测是否离线，显示禁用」）⇒ disabled 压过
+        # health 档位。老服务端不发 dN_disabled ⇒ False，走原 HEALTH_TEXT。
+        if self.disabled:
+            return "禁用"
         return HEALTH_TEXT.get(self.health, "未知")
 
     def kind_text(self):
@@ -1282,7 +1521,12 @@ HEALTH_TEXT = {0: "正常", 1: "告警", 2: "数据过期", 3: "离线", 4: "故
 #: [实锅] 加电磁阀组时忘了同步这张表，首页"类型"列直接显示"未知"。
 KIND_TEXT = {0: "变频器", 1: "温湿度", 2: "流量计", 3: "模拟量",
              4: "485总线", 5: "数字量", 6: "电动球阀组", 7: "水质",
-             8: "相机"}
+             8: "相机",
+             # [智能执行器 2026-12-02] 485 阀位式执行器（proto.KIND_SMART_VALVE）。
+             9: "进水调节阀",
+             # [加药 2026-12-03] K24 流量计 / RS485 比例调节阀
+             # （proto.KIND_DOSING_FLOW=10 / KIND_DOSING_VALVE=11）。
+             10: "加药流量计", 11: "加药调节阀"}
 
 #: 告警**来源类别**（服务端 alarms 表的 kind 列）→ 「类型」列文案。
 #:
@@ -1379,14 +1623,21 @@ class HealthSnapshot(object):
             d.run_state = int(doc.get("d%d_runState" % i, 0))
             d.text = doc.get("d%d_text" % i, "") or ""
             d.addr = doc.get("d%d_addr" % i, "") or ""
+            d.disabled = bool(doc.get("d%d_disabled" % i, False))
             devices.append(d)
         self.devices = devices
         self.updated_ms = _now_ms()
 
     def counts(self):
-        """(故障数, 离线数) —— 供标题栏显示「故障N/离线N」。"""
-        fault = sum(1 for d in self.devices if d.health == 4)
-        offline = sum(1 for d in self.devices if d.health == 3)
+        """(故障数, 离线数) —— 供标题栏显示「故障N/离线N」。
+
+        [停用不计 2026-12-03] 采集开关被关的设备（disabled）既不是故障
+        也不是离线（是有人主动关的）⇒ 跳过，不算进两个计数。
+        """
+        fault = sum(1 for d in self.devices
+                    if d.health == 4 and not d.disabled)
+        offline = sum(1 for d in self.devices
+                      if d.health == 3 and not d.disabled)
         return fault, offline
 
     def find(self, kind, side=0):
@@ -1451,6 +1702,14 @@ class AppModel(object):
         self.pump = PumpState()             # 进水泵（只有输出无反馈）
         self.digital = {}          # index -> DigitalState
         self.valve = ValveState()  # 6 路电磁阀
+        #: 智能执行器（485 阀位式，2026-12-02）。推送/快照/控制应答三路
+        #: 同键空间，全落这里（页面只读 model）。
+        self.smart_valve = SmartValveState()
+        #: K24 加药流量计（2026-12-03）。推送与快照应答同键空间，全落这里。
+        self.dosing_flow = DosingFlowState()
+        #: 加药调节阀（RS485 角度控制，2026-12-03）。推送/快照/控制应答
+        #: 同键空间，全落这里（页面把控制应答也写回来）。
+        self.dosing_valve = DosingValveState()
         self.camera = CameraState()   # 相机画面（最新一帧 JPEG + 元信息）
         self.health = HealthSnapshot()
         self.run_mode = 0          # 0=手动 1=自动
