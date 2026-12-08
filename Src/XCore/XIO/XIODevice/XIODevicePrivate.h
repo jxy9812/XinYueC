@@ -11,11 +11,14 @@ extern "C" {
 struct XIODevice;
 
 /**
- * @brief ungetChar 回退栈容量。
- * @details Qt 把放回的字符直接插回读缓冲（QRingBuffer::reserveFront），因此
- *          没有显式上限；本框架的环形缓冲没有「前端插入」原语，故用定容栈
- *          承载。64 字节覆盖实际解析器（回溯 1~2 个字符）的全部需要，超出时
- *          再退化为往环形缓冲前端回退（见 XIODevicePrivate_ungetChar）。
+ * @brief ungetChar 回退栈初始容量（满后按 2× 增长）。
+ * @details Qt 把放回的字符直接插回读缓冲（QRingBuffer::ungetChar，
+ *          qiodevice.cpp:1782-1799），**没有容量上限**——QRingBuffer 在
+ *          前端插入时按需扩容。本框架的环形缓冲没有「前端插入」原语，
+ *          故以**可增长的 LIFO 栈**承载：初始 64 字节，满后按 2× 扩容
+ *          （见 XIODevicePrivate_ungetChar）；仅分配失败时才退化为往
+ *          环形缓冲前端回退（再失败则按 Qt 契约丢弃——放回的字符必须
+ *          是刚读出的）。
  */
 #define XIODevice_UngetCapacity 64
 
@@ -50,9 +53,13 @@ typedef struct XIODevicePrivate {
     struct XString* errorString;        /**< @brief 存储最近一次 I/O 操作的错误信息（open 时清空，对齐 Qt）。 */
     struct XIODevice* q_ptr;            /**< @brief 反向指针，指向公有接口 XIODevice 实例。 */
 
-    /* unget 字符栈：逻辑上位于输入流最前端（LIFO，后放回的先读出） */
-    char ungetStack[XIODevice_UngetCapacity];
-    int ungetCount;
+    /* unget 字符栈：逻辑上位于输入流最前端（LIFO，后放回的先读出）。
+     * 2026-11-23 B26：定容数组 → **可增长缓冲**（Qt QRingBuffer::ungetChar
+     * 无上限，qiodevice.cpp:1796 ⇒ buffer.ungetChar(c)）。栈本身从
+     * ungetStack 起长；ungetCapacity 为当前容量（0 = 未分配）。 */
+    char* ungetStack;                   /**< @brief LIFO 栈存储（对象拥有；懒分配，容量 ungetCapacity）。 */
+    int ungetCount;                     /**< @brief 栈内字符数（逻辑流前端长度）。 */
+    int ungetCapacity;                  /**< @brief 栈容量（字节；满后按 2× 增长）。 */
 
     // --- 标志位（置于尾部，避免在 64 位指针前产生对齐空洞） ---
     bool transactionStarted;            /**< @brief 标志位，指示是否已调用 startTransaction()。 */

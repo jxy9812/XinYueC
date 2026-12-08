@@ -13,8 +13,22 @@
  *               `(*it).enabled`）；
  *             - 同键同上下文多命中 ⇒ 派发 activatedAmbiguously 而非
  *               activated（QShortcutMap::dispatch）；
- *             - 上下文过滤：Application 恒可达；Widget 仅父控件自身聚焦；
- *               WidgetWithChildren 含后代；Window 同顶层窗口。
+ *             - **ShortcutContext 全量门控（2026-11-28 shortcut-context 波次）**：
+ *               无父级 QShortcut 告警且不注册（qshortcut.cpp:122-128）；
+ *               顶层窗口未实现（从未 show）的宿主不再构造期预登记冒充可达
+ *               （correctWidgetContext 的 visible/活动窗闸恒 false）；
+ *               Application 走模态遮挡判定 tryModalHelper（:125-126）；
+ *               Window 走 Tool/Popup 活动窗父窗回退（:138-168，Popup 分支
+ *               要求活动窗带焦点代理）；
+ *               Widget/WidgetWithChildren 焦点口径同 :128-136；
+ *               父级非控件（裸 XObject）按 simpleContextMatcher 的
+ *               qobject_cast 失败形态不可达（qshortcut.cpp:99-115，
+ *               2026-11-29 收紧）；
+ *             - 助记键按钮/标签以 owner 控件为 parent 登记（对齐 Qt
+ *               QWidget::grabShortcut(owner)），不是无父级宽松口径；
+ *             - What's This 模式内激活 ⇒ 先走 handleWhatsThis 显示文本，
+ *               且**不发** activated/activatedAmbiguously
+ *               （qshortcut_widgets.cpp:312-321、qshortcut.cpp:566-574）。
  * @author     XinYueC 团队
  */
 #include "xq_align.h"
@@ -31,6 +45,15 @@
 #include "XClass.h"
 #include "XEvent.h"           /* XKeyEvent_init/setAutoRepeat（P3-33 事件形）。 */
 #include "XCoreApplication.h" /* sendEvent：把按键投给桥接窗口走派发。 */
+#include "XGuiApplication.h"  /* focusWindow：控件级闸的「活动窗口」事实源。 */
+#include "XApplication.h"     /* activeWindow/activePopupWidget/焦点控件登记。 */
+#include "XMessageHandler.h"  /* 无父级 QShortcut 的 qWarning 捕获。 */
+#include "XWidget_Protected.h"/* setApplicationModalWidget 模态登记注入。 */
+#include "XAbstractButton.h"  /* 助记键按钮的 owner-parent 登记锁。 */
+#include "XLabel.h"           /* 标签 buddy 助记键的 owner-parent 登记锁。 */
+#include "XWhatsThis.h"       /* handleWhatsThis 消费端（qshortcut_widgets.cpp）。 */
+#include <stdio.h>            /* snprintf：告警文本捕获。 */
+#include <string.h>           /* strstr：告警文本断言。 */
 
 /** @brief activated / activatedAmbiguously 计数。 */
 static int g_scActivated;
@@ -68,11 +91,30 @@ static void sc_connectAll(XShortcut* shortcut)
                       XConnectionType_Direct);
 }
 
+/**
+ * @brief 造一个满足 Qt 6.8 上下文闸的宿主：已 show（visible + 原生窗口句柄）
+ *        并已 activate（活动窗口）。
+ * @details 本波翻正后未实现的顶层窗口不再「构造期预登记冒充可达」
+ *         （correctWidgetContext 的 visible=false / 无活动窗闸恒 false），
+ *         故所有依赖 match/activate 的用例必须显式给出 live 宿主。X 的
+ *         XWidget_show 不请求激活（showFullScreen 例外），激活位只由
+ *         XWidget_activateWindow→XWindow_requestActivate 置位。
+ */
+static XWidget* sc_liveHost(void)
+{
+    XWidget* w = XWidget_create(NULL, 0);
+    if (!w) return NULL;
+    XWidget_resize(w, 200, 120);
+    XWidget_show(w);
+    XWidget_activateWindow(w);
+    return w;
+}
+
 /* ==================== ① 默认值 + 注册表 + 启用位 ==================== */
 
 XQ_TEST(XShortcut, defaultsRegistryAndEnabled)
 {
-    XWidget* host = XWidget_create(NULL, 0);
+    XWidget* host = sc_liveHost();
     XShortcut* shortcut;
 
     XQ_REQUIRE(host != NULL);
@@ -184,7 +226,7 @@ XQ_TEST(XShortcut, defaultsRegistryAndEnabled)
 
 XQ_TEST(XShortcut, activationAndAmbiguity)
 {
-    XWidget* host = XWidget_create(NULL, 0);
+    XWidget* host = sc_liveHost();
     XShortcut* s1;
     XShortcut* s2;
 
@@ -269,6 +311,7 @@ XQ_TEST(XShortcut, autoRepeatGuard)
     XQ_REQUIRE(top != NULL);
     XWidget_resize(top, 200, 120);
     XWidget_show(top); /* 惰性建桥接窗（内存对象；无平台后端时仅存储）。 */
+    XWidget_activateWindow(top); /* Qt 6.8 闸要求活动窗（本波严格化）。 */
     XQ_REQUIRE(XWidget_nativeWindow(top) != NULL);
 
     shortcut = XShortcut_create_2((int)XKey_F9, (XObject*)top);
@@ -314,6 +357,565 @@ XQ_TEST(XShortcut, autoRepeatGuard)
 
     XClassDelete((XClass*)shortcut);
     XClassDelete((XClass*)top);
+}
+
+/* ==================== ④ What's This 模式消费（不发 activated） ========= */
+
+/**
+ * @brief What's This 模式内激活快捷键 ⇒ 显示 whatsThis 文本且**不发**
+ *        activated；非模式 ⇒ 正常发 activated。
+ * @details 对齐 QtWidgetsShortcutPrivate::handleWhatsThis
+ *          （qshortcut_widgets.cpp:312-321：`if (QWhatsThis::inWhatsThisMode())
+ *          { QWhatsThis::showText(QCursor::pos(), sc_whatsthis); return true; }`）
+ *          与 QShortcut::event 的分支（qshortcut.cpp:566-574：handleWhatsThis
+ *          为真时只走 QObject::event，不 emit activated/activatedAmbiguously）。
+ *          键码用 F8（本测试套其它用例未占用，避免注册表歧义）。
+ */
+XQ_TEST(XShortcut, whatsThisConsumesActivation)
+{
+    XWidget* host = XWidget_create(NULL, 0);
+    XShortcut* shortcut;
+    XString* shown;
+    XQ_REQUIRE(host != NULL);
+    shortcut = XShortcut_create_2((int)XKey_F8, (XObject*)host);
+    XQ_REQUIRE(shortcut != NULL);
+    XShortcut_setContext(shortcut, XShortcutContext_ApplicationShortcut);
+    XShortcut_setWhatsThis_2(shortcut, "快捷帮助");
+    sc_reset();
+    sc_connectAll(shortcut);
+
+    /* 进入 What's This 模式：激活被消费，不发射 activated。 */
+    XWhatsThis_enterWhatsThisMode();
+    XQ_CHECK(XWhatsThis_inWhatsThisMode());
+    XShortcut_activate_2(shortcut, (int)XKey_F8,
+                         XKeyboardModifier_NoModifier);
+    XQ_EQ_I64(g_scActivated, 0);
+    XQ_EQ_I64(g_scAmbiguous, 0);
+    /* 文本确实被展示（XWhatsThis_showText 先退出模式，Qt 同：
+     * qwhatsthis.cpp showText 首句 leaveWhatsThisMode）。 */
+    XQ_CHECK(!XWhatsThis_inWhatsThisMode());
+    shown = XWhatsThis_text();
+    XQ_CHECK_PTR(shown);
+    if (shown) {
+        XQ_EQ_STR(XString_toUtf8(shown), "快捷帮助");
+        XClassDelete((XClass*)shown);
+    }
+    XQ_CHECK(XWhatsThis_isTextVisible());
+    XWhatsThis_hideText();
+    XQ_CHECK(!XWhatsThis_isTextVisible());
+    XWhatsThis_leaveWhatsThisMode(); /* 幂等收尾 */
+
+    /* 非 What's This 模式：正常发射 activated。 */
+    XShortcut_activate_2(shortcut, (int)XKey_F8,
+                         XKeyboardModifier_NoModifier);
+    XQ_EQ_I64(g_scActivated, 1);
+    XQ_EQ_I64(g_scAmbiguous, 0);
+
+    XClassDelete((XClass*)shortcut);
+    XClassDelete((XClass*)host);
+}
+
+/* ==================== ⑤ 控件级上下文闸（可见/启用/活动窗口） ========= */
+
+/**
+ * @brief 父级是控件的快捷键按 Qt 6.8 correctWidgetContext 判定：**活动窗口
+ *        存在** + 锚控件 visible + enabled，再按 context 比焦点。
+ * @details qWidgetShortcutContextMatcher（qshortcut_widgets.cpp:43-98）→
+ *          correctWidgetContext（:101-186）：`if (!active_window) return
+ *          false;`（:103-104）、`if (!visible || !w->isEnabled()) return
+ *          false;`（:106-123）、Widget ⇒ `w == focusWidget()`（:128-129）、
+ *          WidgetWithChildren ⇒ 焦点沿父链上溯到 w（:131-136）、Window ⇒
+ *          active_window == w->window()（:138-168）。
+ * @note    活动窗口用「另一顶层窗口激活 ⇒ 不可达；activateWindow 到锚窗 ⇒
+ *          可达」两向锁定（Qt 宿主只建 XCoreApplication，锁激活位事实源）。
+ *          键码 F13~F15。
+ */
+XQ_TEST(XShortcut, widgetContextGating)
+{
+    XWidget* top;
+    XWidget* page;
+    XWidget* child;
+    XWidget* other;
+    XShortcut* winSc;
+    XShortcut* widgetSc;
+    XShortcut* childrenSc;
+
+    top = XWidget_create(NULL, 0);
+    XQ_REQUIRE(top != NULL);
+    XWidget_resize(top, 240, 160);
+    XWidget_show(top);
+    XQ_REQUIRE(XWidget_nativeWindow(top) != NULL);
+    page = XWidget_create(top, 0);
+    XQ_REQUIRE(page != NULL);
+    XWidget_show(page);
+    child = XWidget_create(page, 0);
+    XQ_REQUIRE(child != NULL);
+    XWidget_show(child);
+    XQ_REQUIRE(XWidget_isVisible(page));
+    XQ_REQUIRE(XWidget_isEnabled(page));
+
+    winSc = XShortcut_create_2((int)XKey_F13, (XObject*)page);
+    widgetSc = XShortcut_create_2((int)XKey_F14, (XObject*)page);
+    childrenSc = XShortcut_create_2((int)XKey_F15, (XObject*)page);
+    XQ_REQUIRE(winSc != NULL && widgetSc != NULL && childrenSc != NULL);
+    XShortcut_setContext(winSc, XShortcutContext_WindowShortcut);
+    XShortcut_setContext(widgetSc, XShortcutContext_WidgetShortcut);
+    XShortcut_setContext(childrenSc,
+                         XShortcutContext_WidgetWithChildrenShortcut);
+
+    /* ① 锚控件所在顶层不是活动窗口 ⇒ 三类全不可达。 */
+    other = XWidget_create(NULL, 0);
+    XQ_REQUIRE(other != NULL);
+    XWidget_resize(other, 160, 100);
+    XWidget_show(other);
+    XQ_REQUIRE(XWidget_nativeWindow(other) != NULL);
+    XWidget_activateWindow(other);
+    XQ_CHECK(XWidget_isActiveWindow(other));
+    XQ_CHECK(!XWidget_isActiveWindow(top));
+    XQ_CHECK(XShortcut_match_2((int)XKey_F13, XKeyboardModifier_NoModifier,
+                               XShortcutContext_WindowShortcut,
+                               child) == NULL);
+    XQ_CHECK(XShortcut_match_2((int)XKey_F14, XKeyboardModifier_NoModifier,
+                               XShortcutContext_WidgetShortcut,
+                               page) == NULL);
+    XQ_CHECK(XShortcut_match_2((int)XKey_F15, XKeyboardModifier_NoModifier,
+                               XShortcutContext_WidgetWithChildrenShortcut,
+                               child) == NULL);
+
+    /* ② 激活锚窗 ⇒ 三类恢复可达，焦点口径与 Qt（:128-136）一致。 */
+    XWidget_activateWindow(top);
+    XQ_CHECK(XWidget_isActiveWindow(top));
+    XQ_CHECK(XShortcut_match_2((int)XKey_F13, XKeyboardModifier_NoModifier,
+                               XShortcutContext_WindowShortcut,
+                               child) == winSc);
+    XQ_CHECK(XShortcut_match_2((int)XKey_F14, XKeyboardModifier_NoModifier,
+                               XShortcutContext_WidgetShortcut,
+                               page) == widgetSc);
+    XQ_CHECK(XShortcut_match_2((int)XKey_F14, XKeyboardModifier_NoModifier,
+                               XShortcutContext_WidgetShortcut,
+                               child) == NULL);
+    XQ_CHECK(XShortcut_match_2((int)XKey_F15, XKeyboardModifier_NoModifier,
+                               XShortcutContext_WidgetWithChildrenShortcut,
+                               child) == childrenSc);
+    /* 焦点在锚控件兄弟（顶层自身，非 page 后代）⇒ 不可达。 */
+    XQ_CHECK(XShortcut_match_2((int)XKey_F15, XKeyboardModifier_NoModifier,
+                               XShortcutContext_WidgetWithChildrenShortcut,
+                               top) == NULL);
+
+    /* ③ 锚控件不可见 ⇒ 三类全不可达（:106-123）。 */
+    XWidget_hide(page);
+    XQ_CHECK(!XWidget_isVisible(page));
+    XQ_CHECK(XShortcut_match_2((int)XKey_F13, XKeyboardModifier_NoModifier,
+                               XShortcutContext_WindowShortcut,
+                               child) == NULL);
+    XQ_CHECK(XShortcut_match_2((int)XKey_F14, XKeyboardModifier_NoModifier,
+                               XShortcutContext_WidgetShortcut,
+                               page) == NULL);
+    XQ_CHECK(XShortcut_match_2((int)XKey_F15, XKeyboardModifier_NoModifier,
+                               XShortcutContext_WidgetWithChildrenShortcut,
+                               child) == NULL);
+    XWidget_show(page);
+    XQ_CHECK(XShortcut_match_2((int)XKey_F14, XKeyboardModifier_NoModifier,
+                               XShortcutContext_WidgetShortcut,
+                               page) == widgetSc);
+
+    /* ④ 锚控件禁用 ⇒ 三类全不可达（:106-123 的 `!w->isEnabled()`）。 */
+    XWidget_setEnabled(page, false);
+    XQ_CHECK(!XWidget_isEnabled(page));
+    XQ_CHECK(XShortcut_match_2((int)XKey_F13, XKeyboardModifier_NoModifier,
+                               XShortcutContext_WindowShortcut,
+                               child) == NULL);
+    XQ_CHECK(XShortcut_match_2((int)XKey_F15, XKeyboardModifier_NoModifier,
+                               XShortcutContext_WidgetWithChildrenShortcut,
+                               child) == NULL);
+    XWidget_setEnabled(page, true);
+    XQ_CHECK(XShortcut_match_2((int)XKey_F15, XKeyboardModifier_NoModifier,
+                               XShortcutContext_WidgetWithChildrenShortcut,
+                               child) == childrenSc);
+
+    XGuiApplication_setFocusWindow(NULL, NULL);
+    XClassDelete((XClass*)childrenSc);
+    XClassDelete((XClass*)widgetSc);
+    XClassDelete((XClass*)winSc);
+    XClassDelete((XClass*)other);
+    XClassDelete((XClass*)top);
+}
+
+/* ==================== ⑥ 无父级登记：告警且不注册 ==================== */
+
+/** @brief 捕获 XMessageHandler 的 warning（对标 qInstallMessageHandler）。 */
+static int g_scWarnCount;
+static XMessageHandlerType g_scWarnType;
+static char g_scWarnText[256];
+static XMessageHandlerFn g_scSavedHandler;
+static void* g_scSavedUserData;
+
+static void sc_warningCapture(XMessageHandlerType type,
+                              const XMessageHandlerContext* context,
+                              const char* message)
+{
+    (void)context;
+    ++g_scWarnCount;
+    g_scWarnType = type;
+    snprintf(g_scWarnText, sizeof(g_scWarnText), "%s", message ? message : "");
+}
+
+/**
+ * @brief 无父级 QShortcut 按 Qt 处理：告警且不注册（qshortcut.cpp:122-128）。
+ * @details `QShortcutPrivate::redoGrab` 在 `!parent` 时
+ *          `qWarning("QShortcut: No window parent defined"); return;`
+ *          ⇒ 不进 shortcutMap。X 侧 XShortcut_register 同口径：XMessageHandler
+ *          Warning + 不进全局表 ⇒ XShortcut_match 永不命中；原来「任意焦点」
+ *          的宽松口径作废。
+ *          键码 F18/F19（本套件未占用）。
+ */
+XQ_TEST(XShortcut, noParentWarnsAndDoesNotRegister)
+{
+    XShortcut* orphan;
+    XWidget* host = XWidget_create(NULL, 0);
+    XQ_REQUIRE(host != NULL);
+
+    g_scWarnCount = 0;
+    g_scWarnText[0] = '\0';
+    /* 先存旧 userData（install 会把它改成新 handler 的 userData）。 */
+    g_scSavedUserData = XMessageHandler_userData();
+    g_scSavedHandler = XMessageHandler_install(sc_warningCapture, NULL);
+
+    orphan = XShortcut_create_2((int)XKey_F18, NULL);
+    XQ_REQUIRE(orphan != NULL);
+    /* 告警一条、类型 Warning、文案含 No window parent defined。 */
+    XQ_EQ_I64(g_scWarnCount, 1);
+    XQ_EQ_I64((int)g_scWarnType, (int)XMessageHandlerType_Warning);
+    XQ_CHECK(strstr(g_scWarnText, "No window parent defined") != NULL);
+    /* 不进注册表：任意焦点都查不到。 */
+    XQ_CHECK(XShortcut_match((int)XKey_F18,
+                             XShortcutContext_WindowShortcut, host) == NULL);
+    XQ_CHECK(XShortcut_match((int)XKey_F18,
+                             XShortcutContext_ApplicationShortcut,
+                             NULL) == NULL);
+
+    /* 还原消息处理器，避免污染后续用例。 */
+    XMessageHandler_install(g_scSavedHandler, g_scSavedUserData);
+    XClassDelete((XClass*)orphan);
+    XClassDelete((XClass*)host);
+}
+
+/* ==================== ⑦ 顶层窗口尚未实现：不再构造期预登记冒充可达 ==== */
+
+/**
+ * @brief 顶层从未 show（无原生窗口句柄）时，快捷键照常登记，但
+ *        correctWidgetContext 的 visible=false / 无活动窗闸使匹配恒 false
+ *        （未显示的窗收不到按键，与 Qt 同口径）。
+ * @details 旧口径以「构造期预登记 + legacy 宽松」让未 show 的宿主仍命中，
+ *          本波翻正：XWidget_isVisible(top)==false ⇒ 四类上下文全不可达。
+ *          键码 F19。
+ */
+XQ_TEST(XShortcut, unrealizedTopLevelNotReachable)
+{
+    XWidget* bare = XWidget_create(NULL, 0);
+    XShortcut* sc;
+    XQ_REQUIRE(bare != NULL);
+    sc = XShortcut_create_2((int)XKey_F19, (XObject*)bare);
+    XQ_REQUIRE(sc != NULL);
+    XQ_CHECK(XWidget_nativeWindow(bare) == NULL);
+    XQ_CHECK(!XWidget_isVisible(bare));
+    /* 四类上下文全不可达（含 Application，锚控件不可见）。 */
+    XQ_CHECK(XShortcut_match_2((int)XKey_F19, XKeyboardModifier_NoModifier,
+                               XShortcutContext_WindowShortcut, bare) == NULL);
+    XQ_CHECK(XShortcut_match_2((int)XKey_F19, XKeyboardModifier_NoModifier,
+                               XShortcutContext_WidgetShortcut, bare) == NULL);
+    XQ_CHECK(XShortcut_match_2((int)XKey_F19, XKeyboardModifier_NoModifier,
+                               XShortcutContext_WidgetWithChildrenShortcut,
+                               bare) == NULL);
+    XQ_CHECK(XShortcut_match_2((int)XKey_F19, XKeyboardModifier_NoModifier,
+                               XShortcutContext_ApplicationShortcut,
+                               bare) == NULL);
+    XClassDelete((XClass*)sc);
+    XClassDelete((XClass*)bare);
+}
+
+/* ==================== ⑧ Application 模态遮挡判定 ==================== */
+
+/**
+ * @brief ApplicationShortcut 的锚控件可见启用，但若被模态窗遮挡则不可达
+ *        （qshortcut_widgets.cpp:125-126 的 tryModalHelper）；
+ *        弹层活动时放行（qapplication.cpp:2216-2218）。
+ * @details X 的模态阻断单源 XWidget_modalityBlockingTopFor；测试经
+ *          XApplication_setActiveModalWidget 注入应用模态（对标 QApplication
+ *          ::activeModalWidget）。键码 F20。
+ */
+XQ_TEST(XShortcut, applicationShortcutModalityGate)
+{
+    XWidget* top = XWidget_create(NULL, 0);
+    XWidget* modal = XWidget_create(NULL, XWindowType_Window);
+    XShortcut* sc;
+    XQ_REQUIRE(top != NULL && modal != NULL);
+    XWidget_resize(top, 200, 120);
+    XWidget_show(top);
+    XWidget_resize(modal, 120, 80);
+    XWidget_show(modal);
+    XWidget_activateWindow(top);
+    XQ_REQUIRE(XWidget_nativeWindow(top) != NULL);
+
+    sc = XShortcut_create_2((int)XKey_F20, (XObject*)top);
+    XQ_REQUIRE(sc != NULL);
+    XShortcut_setContext(sc, XShortcutContext_ApplicationShortcut);
+
+    /* 无模态：Application 可达（锚控件可见启用 + 无遮挡）。 */
+    XApplication_setActiveModalWidget(NULL);
+    XQ_CHECK(XShortcut_match_2((int)XKey_F20, XKeyboardModifier_NoModifier,
+                               XShortcutContext_ApplicationShortcut,
+                               top) == sc);
+    /* 应用模态登记且锚窗被遮挡 ⇒ 不可达（qapplication.cpp:2210-2221
+     * 的 tryModalHelper → isBlockedByModal）。 */
+    XApplication_setActiveModalWidget(modal);
+    XQ_CHECK(XShortcut_match_2((int)XKey_F20, XKeyboardModifier_NoModifier,
+                               XShortcutContext_ApplicationShortcut,
+                               top) == NULL);
+    /* 模态顶层自身不阻断自己（modalityBlockingTopFor 的 `amt != top` 判据）；
+     * 模态只遮挡「别的」顶层，不会把自身判成被遮。 */
+    XQ_CHECK(XWidget_modalityBlockingTopFor(top) == modal);
+    XQ_CHECK(XWidget_modalityBlockingTopFor(modal) == NULL);
+    XApplication_setActiveModalWidget(NULL);
+    XGuiApplication_setFocusWindow(NULL, NULL);
+    XClassDelete((XClass*)sc);
+    XClassDelete((XClass*)modal);
+    XClassDelete((XClass*)top);
+}
+
+/* ==================== ⑨ Tool/Popup 活动窗父窗回退 ==================== */
+
+/**
+ * @brief WindowShortcut：活动窗是带父窗的 Tool 时回退到父窗顶层
+ *        （qshortcut_widgets.cpp:149-157），快捷键仍可达。
+ * @details 场景：锚控件在 main 窗口；浮动工具窗（Tool）激活 ⇒ Qt 让
+ *          main 窗口的 WindowShortcut 继续工作。X 侧经
+ *          XWidget_setWindowFlags(..., XWindowType_Tool) + 设置 XObject 父
+ *          关系构造，XWidget_parentWidget 取到父窗。
+ *          键码 F21。
+ */
+XQ_TEST(XShortcut, windowShortcutToolPopupFallback)
+{
+    XWidget* main = XWidget_create(NULL, 0);
+    XWidget* tool;
+    XShortcut* sc;
+    XQ_REQUIRE(main != NULL);
+    XWidget_resize(main, 240, 160);
+    XWidget_show(main);
+    XQ_REQUIRE(XWidget_nativeWindow(main) != NULL);
+    tool = XWidget_create(main, XWindowType_Tool);
+    XQ_REQUIRE(tool != NULL);
+    XWidget_resize(tool, 120, 80);
+    XWidget_show(tool);
+    XQ_REQUIRE(XWidget_nativeWindow(tool) != NULL);
+    XQ_EQ_I64((int)XWidget_windowType(tool), (int)XWindowType_Tool);
+
+    sc = XShortcut_create_2((int)XKey_F21, (XObject*)main);
+    XQ_REQUIRE(sc != NULL);
+    XShortcut_setContext(sc, XShortcutContext_WindowShortcut);
+
+    /* 只激活工具窗（焦点在 tool 内）：锚窗 main 自身未激活 ⇒ Qt 的活动窗
+     * 回退到 tool 的父窗（main），main 的 WindowShortcut 仍可达。 */
+    XWidget_activateWindow(tool);
+    XQ_CHECK(XWidget_isActiveWindow(tool));
+    XQ_CHECK(!XWidget_isActiveWindow(main));
+    XQ_CHECK(XWidget_parentWidget(tool) == main);
+    XQ_CHECK(XWidget_topLevelWidget(XWidget_parentWidget(tool)) == main);
+    XQ_CHECK(XShortcut_match_2((int)XKey_F21, XKeyboardModifier_NoModifier,
+                               XShortcutContext_WindowShortcut,
+                               tool) == sc);
+
+    XGuiApplication_setFocusWindow(NULL, NULL);
+    XClassDelete((XClass*)sc);
+    XClassDelete((XClass*)tool);
+    XClassDelete((XClass*)main);
+}
+
+/**
+ * @brief WindowShortcut 的 **Popup 分支**：活动窗是带焦点代理的 Popup 时
+ *        回退到代理所在顶层（qshortcut_widgets.cpp:155-157）；无焦点代理
+ *        的 Popup 不回退 ⇒ 不可达。
+ * @details Qt 的 completer 弹层场景：popup 窗口的 focusProxy 指向主窗内
+ *          的行编辑控件，`active_window->focusProxy()->window()` 落回
+ *          主窗，主窗的 WindowShortcut 继续工作。X 的落点在
+ *          xshortcut_windowIsActive（XShortcut.c）：type==Popup 且
+ *          focusProxy 非空 ⇒ topLevelWidget(proxy)。与 Tool 分支的差别：
+ *          Tool 走 `parentWidget()->window()`，Popup 走 `focusProxy()->
+ *          window()`——没有焦点代理的 Popup 在 Qt 里不回退（else 分支
+ *          保持 active_window == popup ≠ tlw ⇒ false），X 同口径。
+ *          键码 F22（本套件未占用）。
+ */
+XQ_TEST(XShortcut, windowShortcutPopupFocusProxyFallback)
+{
+    XWidget* main = XWidget_create(NULL, 0);
+    XWidget* proxy;
+    XWidget* popup;
+    XShortcut* sc;
+    XQ_REQUIRE(main != NULL);
+    XWidget_resize(main, 240, 160);
+    XWidget_show(main);
+    XQ_REQUIRE(XWidget_nativeWindow(main) != NULL);
+    proxy = XWidget_create(main, 0);
+    XQ_REQUIRE(proxy != NULL);
+    XWidget_show(proxy);
+    popup = XWidget_create(main, XWindowType_Popup);
+    XQ_REQUIRE(popup != NULL);
+    XWidget_resize(popup, 120, 80);
+    XWidget_show(popup);
+    XQ_REQUIRE(XWidget_nativeWindow(popup) != NULL);
+    XQ_EQ_I64((int)XWidget_windowType(popup), (int)XWindowType_Popup);
+
+    sc = XShortcut_create_2((int)XKey_F22, (XObject*)main);
+    XQ_REQUIRE(sc != NULL);
+    XShortcut_setContext(sc, XShortcutContext_WindowShortcut);
+
+    /* ① popup 激活但**无焦点代理**：回退条件不成立 ⇒ active_window 停在
+     *    popup ≠ main ⇒ 不可达（qshortcut_widgets.cpp:155-157 else 形）。 */
+    XWidget_activateWindow(popup);
+    XQ_CHECK(XWidget_isActiveWindow(popup));
+    XQ_CHECK(!XWidget_isActiveWindow(main));
+    XQ_CHECK(XWidget_focusProxy(popup) == NULL);
+    XQ_CHECK(XShortcut_match_2((int)XKey_F22, XKeyboardModifier_NoModifier,
+                               XShortcutContext_WindowShortcut,
+                               popup) == NULL);
+
+    /* ② popup 以 main 内控件为焦点代理：回退到代理所在顶层（main）⇒
+     *    main 的 WindowShortcut 可达（completer 场景，:155-156）。 */
+    XWidget_setFocusProxy(popup, proxy);
+    XQ_CHECK(XWidget_focusProxy(popup) == proxy);
+    XQ_CHECK(XShortcut_match_2((int)XKey_F22, XKeyboardModifier_NoModifier,
+                               XShortcutContext_WindowShortcut,
+                               popup) == sc);
+
+    XGuiApplication_setFocusWindow(NULL, NULL);
+    XClassDelete((XClass*)sc);
+    XClassDelete((XClass*)popup);
+    XClassDelete((XClass*)proxy);
+    XClassDelete((XClass*)main);
+}
+
+/* ==================== ⑩ 助记键按钮/标签走 owner-parent 登记 ========= */
+
+/**
+ * @brief XAbstractButton/XLabel 的助记键绑定以 owner 控件为 XObject parent
+ *        登记（对齐 Qt QWidget::grabShortcut(owner)），不再是「无父级任意
+ *        焦点」宽松口径。按钮/标签绑定挂在父链上，XShortcut_parentWidget
+ *        即 owner；无父级注册闸仍告警不注册，故若回退旧口径会全哑。
+ */
+XQ_TEST(XShortcut, mnemonicBindingsUseOwnerParent)
+{
+    XAbstractButton* button = XAbstractButton_create(NULL, 0);
+    XLabel* label = XLabel_create(NULL, 0);
+    XWidget* buddy = XWidget_create(NULL, 0);
+    XQ_REQUIRE(button != NULL && label != NULL && buddy != NULL);
+
+    /* 严格的 Qt 闸要求宿主 live（show + activate）。 */
+    XWidget_resize((XWidget*)button, 160, 60);
+    XWidget_show((XWidget*)button);
+    XWidget_activateWindow((XWidget*)button);
+    XWidget_resize((XWidget*)label, 160, 60);
+    XWidget_show((XWidget*)label);
+    XWidget_activateWindow((XWidget*)label);
+
+    XAbstractButton_setShortcut_2(button, "F5");
+    XQ_CHECK(XShortcut_match_2((int)XKey_F5, XKeyboardModifier_NoModifier,
+                               XShortcutContext_WidgetShortcut,
+                               (XWidget*)button) != NULL);
+    /* 绑定的 parentWidget = 按钮自身（owner-parent 登记）。 */
+    {
+        XShortcut* b = XShortcut_match_2(
+            (int)XKey_F5, XKeyboardModifier_NoModifier,
+            XShortcutContext_WidgetShortcut, (XWidget*)button);
+        XQ_REQUIRE(b != NULL);
+        XQ_CHECK(XShortcut_parentWidget(b) == (XObject*)button);
+    }
+
+    XLabel_setBuddy(label, buddy);
+    XLabel_setText_2(label, "&P");
+    XQ_CHECK(XShortcut_match_2((int)XKey_P, XKeyboardModifier_NoModifier,
+                               XShortcutContext_WidgetShortcut,
+                               (XWidget*)label) != NULL);
+    {
+        XShortcut* b = XShortcut_match_2(
+            (int)XKey_P, XKeyboardModifier_NoModifier,
+            XShortcutContext_WidgetShortcut, (XWidget*)label);
+        XQ_REQUIRE(b != NULL);
+        XQ_CHECK(XShortcut_parentWidget(b) == (XObject*)label);
+    }
+
+    XGuiApplication_setFocusWindow(NULL, NULL);
+    XClassDelete((XClass*)buddy);
+    XClassDelete((XClass*)label);
+    XClassDelete((XClass*)button);
+}
+
+/* ==================== ⑪ 非控件父级：simpleContextMatcher 字面口径 ==== */
+
+/**
+ * @brief 父级是**非控件 XObject** 的快捷键走 simpleContextMatcher：
+ *        Qt 先 `qobject_cast<const QWindow*>(parent())`（qshortcut.cpp
+ *        :109-111），cast 失败 ⇒ Window/WidgetWithChildren/Widget 一律
+ *        false；Application 需应用活动（:102-105）。
+ * @details X 的非控件父级（此处以宿主常驻的 XCoreApplication 实例为父级，
+ *          真实生产路径全为控件父级）不携带窗口身份，与 cast 失败同形。
+ *          2026-11-29 收紧：此前「任意焦点控件即放行 Window/
+ *          WidgetWithChildren」是 legacy 宽松口径，已删；本用例把收紧
+ *          锁死——若回潮，Window/WidgetWithChildren 两查会红。
+ *          Application 分支：qt-align 宿主只建 XCoreApplication、无
+ *          XGuiApplication ⇒ 按「进程内」口径放行（XShortcut.c 函数注
+ *          披露的平台适配）；若宿主未来建了 XGuiApplication，此分支应
+ *          改断言 applicationState。
+ *          键码 F23（本套件未占用）。
+ */
+XQ_TEST(XShortcut, nonWidgetParentSimpleContext)
+{
+    XCoreApplication* app = XCoreApplication_instance();
+    XWidget* host = XWidget_create(NULL, 0);
+    XShortcut* sc;
+    XQ_REQUIRE(host != NULL);
+    XQ_REQUIRE(app != NULL); /* xq_align_run.c:302 宿主常驻。 */
+    XWidget_resize(host, 200, 120);
+    XWidget_show(host);
+    XWidget_activateWindow(host);
+    XQ_REQUIRE(XWidget_isActiveWindow(host));
+
+    sc = XShortcut_create_2((int)XKey_F23, (XObject*)app);
+    XQ_REQUIRE(sc != NULL);
+    XQ_CHECK(XShortcut_parentWidget(sc) == (XObject*)app);
+
+    /* Window/Widget/WidgetWithChildren：非窗口父级 ⇒ 恒不可达
+     * （qshortcut.cpp:109-111 cast 失败即 false；激活的 live 宿主
+     * 也不能救——宽松口径已删）。 */
+    XQ_CHECK(XShortcut_match_2((int)XKey_F23, XKeyboardModifier_NoModifier,
+                               XShortcutContext_WindowShortcut,
+                               host) == NULL);
+    XQ_CHECK(XShortcut_match_2((int)XKey_F23, XKeyboardModifier_NoModifier,
+                               XShortcutContext_WidgetShortcut,
+                               host) == NULL);
+    XQ_CHECK(XShortcut_match_2((int)XKey_F23, XKeyboardModifier_NoModifier,
+                               XShortcutContext_WidgetWithChildrenShortcut,
+                               host) == NULL);
+
+    /* Application：无 XGuiApplication 实例 ⇒「进程内」放行；有实例时
+     * 要求 applicationState==Active（qshortcut.cpp:102-105）。 */
+    XShortcut_setContext(sc, XShortcutContext_ApplicationShortcut);
+    if (XGuiApplication_instance())
+        XQ_CHECK(XShortcut_match_2(
+                     (int)XKey_F23, XKeyboardModifier_NoModifier,
+                     XShortcutContext_ApplicationShortcut,
+                     host) ==
+                 (XGuiApplication_applicationState() ==
+                          XGuiApplicationState_Active
+                      ? sc
+                      : NULL));
+    else
+        XQ_CHECK(XShortcut_match_2(
+                    (int)XKey_F23, XKeyboardModifier_NoModifier,
+                    XShortcutContext_ApplicationShortcut, host) == sc);
+
+    XGuiApplication_setFocusWindow(NULL, NULL);
+    XClassDelete((XClass*)sc);
+    XClassDelete((XClass*)host);
 }
 
 #endif /* XGUI_ON && XWIDGET_ON */

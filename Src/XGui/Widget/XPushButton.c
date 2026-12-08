@@ -62,6 +62,7 @@
 /* 菜单桥槽（定义在菜单节；copy/move/deinit 先行引用）。 */
 static void pushbutton_menuHideSlot(XObject* receiver, XVarList* args);
 static void pushbutton_popupPressedSlot(XObject* receiver, XVarList* args);
+static void pushbutton_menuDestroyedSlot(XObject* receiver, XVarList* args);
 
 /** @brief 从控件调色板读取颜色；调色板裁剪时回退黑色。 */
 static uint32_t pushbutton_color(const XPushButton* self,
@@ -243,6 +244,23 @@ static void VXPushButton_copy(XPushButton* self, const XPushButton* other)
     self->m_defaultButton = other->m_defaultButton;
     self->m_autoDefault = other->m_autoDefault;
     self->m_menu = other->m_menu;
+    /* [2026-11-21] 复制路径原先只搬指针、**不接任何菜单接线** ⇒ 复制出的按钮按
+       下不弹层、菜单收起不复位按下态（与 move 路径的不对称）。现与 move 路径对齐：
+       按 self 重连（aboutToHide + pressed→popupPressed + destroyed 自摘）。 */
+    if (self->m_menu) {
+        XObject_connect((XObject*)self->m_menu,
+                          XSignal(XMenu_aboutToHide_signal),
+                          (XObject*)self, pushbutton_menuHideSlot,
+                          XConnectionType_Direct);
+        XObject_connect((XObject*)self,
+                          XSignal(XAbstractButton_pressed_signal),
+                          (XObject*)self, pushbutton_popupPressedSlot,
+                          XConnectionType_Direct);
+        XObject_connect((XObject*)self->m_menu,
+                          XSignal(XObject_destroyed_signal),
+                          (XObject*)self, pushbutton_menuDestroyedSlot,
+                          XConnectionType_Direct);
+    }
 }
 
 static void VXPushButton_move(XPushButton* self, XPushButton* other)
@@ -262,6 +280,10 @@ static void VXPushButton_move(XPushButton* self, XPushButton* other)
         XObject_disconnect((XObject*)self,
                              XSignal(XAbstractButton_pressed_signal),
                              (XObject*)self, pushbutton_popupPressedSlot);
+        /* [2026-11-21] 摘 destroyed 自摘链。 */
+        XObject_disconnect((XObject*)self->m_menu,
+                             XSignal(XObject_destroyed_signal),
+                             (XObject*)self, pushbutton_menuDestroyedSlot);
     }
     if (other->m_menu) {
         XObject_disconnect((XObject*)other->m_menu,
@@ -270,6 +292,9 @@ static void VXPushButton_move(XPushButton* self, XPushButton* other)
         XObject_disconnect((XObject*)other,
                              XSignal(XAbstractButton_pressed_signal),
                              (XObject*)other, pushbutton_popupPressedSlot);
+        XObject_disconnect((XObject*)other->m_menu,
+                             XSignal(XObject_destroyed_signal),
+                             (XObject*)other, pushbutton_menuDestroyedSlot);
     }
     self->m_flat = other->m_flat;
     self->m_defaultButton = other->m_defaultButton;
@@ -284,6 +309,10 @@ static void VXPushButton_move(XPushButton* self, XPushButton* other)
         XObject_connect((XObject*)self,
                           XSignal(XAbstractButton_pressed_signal),
                           (XObject*)self, pushbutton_popupPressedSlot,
+                          XConnectionType_Direct);
+        XObject_connect((XObject*)self->m_menu,
+                          XSignal(XObject_destroyed_signal),
+                          (XObject*)self, pushbutton_menuDestroyedSlot,
                           XConnectionType_Direct);
     }
     other->m_flat = false;
@@ -301,6 +330,10 @@ static void VXPushButton_deinit(XPushButton* self)
         XObject_disconnect((XObject*)self,
                              XSignal(XAbstractButton_pressed_signal),
                              (XObject*)self, pushbutton_popupPressedSlot);
+        /* [2026-11-21] 摘 destroyed 自摘链。 */
+        XObject_disconnect((XObject*)self->m_menu,
+                             XSignal(XObject_destroyed_signal),
+                             (XObject*)self, pushbutton_menuDestroyedSlot);
     }
     self->m_menu = NULL;
     XClass_Deinit_Parent(XAbstractButton, (XAbstractButton*)self);
@@ -467,6 +500,23 @@ static void pushbutton_menuHideSlot(XObject* receiver, XVarList* args)
         XAbstractButton_setDown((XAbstractButton*)self, false);
 }
 
+/* 菜单 destroyed 自摘槽（对标 Qt 的 QPointer<QMenu>，qpushbutton_p.h:55）。
+   [2026-11-21 主线程] Qt 以 QPointer 持有菜单 ⇒ 菜单先销毁时自动置空；
+   X 侧原为裸借用指针且无自摘 ⇒ 菜单销毁后 m_menu 悬垂，而
+   pushbutton_popupPressedSlot 会解引用它弹层 ⇒ 用-after-free。
+   与 XLabel 的 buddy/movie 同款模式：destroyed 发射帧上清借用指针。 */
+static void pushbutton_menuDestroyedSlot(XObject* receiver, XVarList* args)
+{
+    XPushButton* self = (XPushButton*)receiver;
+    XObject* sender;
+
+    (void)args;
+    if (!self) return;
+    sender = XObject_sender(receiver);
+    if (!sender || (XMenu*)sender != self->m_menu) return;
+    self->m_menu = NULL;
+}
+
 /* pressed→弹层桥（对标 QPushButtonPrivate::popupPressed，qpushbutton.cpp
  * :569+：!down||!menu 早退后弹层；press 路径 down 已由输入链置位）。 */
 static void pushbutton_popupPressedSlot(XObject* receiver, XVarList* args)
@@ -497,6 +547,10 @@ void XPushButton_setMenu(XPushButton* self, XMenu* menu)
         XObject_disconnect((XObject*)self,
                              XSignal(XAbstractButton_pressed_signal),
                              (XObject*)self, pushbutton_popupPressedSlot);
+        /* [2026-11-21] 摘 destroyed 自摘链（换菜单时旧链必须断）。 */
+        XObject_disconnect((XObject*)self->m_menu,
+                             XSignal(XObject_destroyed_signal),
+                             (XObject*)self, pushbutton_menuDestroyedSlot);
     }
     self->m_menu = menu;
     if (menu) {
@@ -507,6 +561,11 @@ void XPushButton_setMenu(XPushButton* self, XMenu* menu)
         XObject_connect((XObject*)self,
                           XSignal(XAbstractButton_pressed_signal),
                           (XObject*)self, pushbutton_popupPressedSlot,
+                          XConnectionType_Direct);
+        /* [2026-11-21] 菜单 destroyed 自摘（= QPointer<QMenu> 语义）。 */
+        XObject_connect((XObject*)menu,
+                          XSignal(XObject_destroyed_signal),
+                          (XObject*)self, pushbutton_menuDestroyedSlot,
                           XConnectionType_Direct);
     }
     pushbutton_refreshSizeHint(self);

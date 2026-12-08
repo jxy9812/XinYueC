@@ -1372,12 +1372,14 @@ def section_data(d, db_path, win, n_auto, db_total):
 
     # 列名表（线上 19 列）
     cols = base.get("cols") or []
-    # [列序跟随 2026-11-24] 历史线上列 19→22（water_temp/motor_temp/
-    # press1_mpa/press2_mpa 追加在末尾）；直接与客户端 proto 的线上列逐值
-    # 比，避免下次加列又写死个数。
+    # [列序跟随 2026-12-03] 历史线上列已扩到 24（water_temp/motor_temp/
+    # press1_mpa/press2_mpa/produce_total/clean_total 等尾部增量）；直接与
+    # 客户端 proto 的线上列逐值比，**不再写死个数**（避免下次加列假红）。
     check("C10 cols = 服务端线上列序（与客户端 proto 一致）",
-          cols == list(proto.HISTORY_COLUMNS) and len(cols) == 22,
-          "cols=%s len=%d" % (cols[:3], len(cols)))
+          cols == list(proto.HISTORY_COLUMNS)
+          and len(cols) == len(proto.HISTORY_COLUMNS),
+          "cols=%s len=%d want=%d"
+          % (cols[:3], len(cols), len(proto.HISTORY_COLUMNS)))
 
     # 0x0119 日志分页
     r = d.req(proto.CMD_LOG_PAGE, {"offset": 0, "limit": 50,

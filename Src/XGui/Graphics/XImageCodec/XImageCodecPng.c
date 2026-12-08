@@ -477,7 +477,7 @@ static bool pngAppendPhysicalMetadata(const XImage* image, XByteArray* out)
     XPoint offset;
     int dpmX, dpmY;
     if (!image || !out) return false;
-    XImage_offset(image, &offset);
+    offset = XImage_offset(image);
     if (offset.x != 0 || offset.y != 0) {
         XImageCodecInternal_writeU32BE(payload, (uint32_t)(int32_t)offset.x);
         XImageCodecInternal_writeU32BE(payload + 4, (uint32_t)(int32_t)offset.y);

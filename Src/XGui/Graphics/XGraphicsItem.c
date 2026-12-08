@@ -1446,12 +1446,57 @@ float XGraphicsItem_opacity(const XGraphicsItem* self)
 
 void XGraphicsItem_setOpacity(XGraphicsItem* self, float opacity)
 {
+    float requested;
+    float newOpacity;
+    const void* vret;
+    const float* effective;
     if (!self) return;
-    /* 夹到 [0,1]（对标 setOpacity 的 qFuzzyBound(0., opacity, 1.)）。 */
-    if (opacity < 0.0f) opacity = 0.0f;
-    if (opacity > 1.0f) opacity = 1.0f;
-    if (self->m_opacity == opacity) return;
-    self->m_opacity = opacity;
+
+    /* ① 前置通知 ItemOpacityChange（无条件、无通知闸；qgraphicsitem.cpp:
+     * 2839 `itemChange(ItemOpacityChange, opacity)`）。值=原始请求值，
+     * **未夹取**（Qt 6.8.0 探针：set -1 前置收到 -1）。返回值可改写目标
+     * 值——缺省实现原样回传入参（VXGraphicsItem_itemChange）。 */
+    requested = opacity;
+    vret = XGraphicsItem_itemChange_base(
+        self, (int)XGraphicsItemChange_ItemOpacityChange, &requested);
+    /* 派生项可返回 NULL（非法改写）→ 回落到请求值，避免解引用 CRASH
+     * （Qt QVariant 无 NULL 形态；C 指针形态下取安全分支）。 */
+    effective = vret ? (const float*)vret : &requested;
+    newOpacity = *effective;
+
+    /* ② 夹到 [0,1]（对标 qBound(0., variant.toReal(), 1.)，:2842）。 */
+    if (newOpacity < 0.0f) newOpacity = 0.0f;
+    if (newOpacity > 1.0f) newOpacity = 1.0f;
+
+    /* ③ 同值早退（:2845）——在前置通知**之后**、后置通知**之前**，
+     * 故同值再设仍发前置但不发后置（Qt 6.8.0 探针 log=[25]）。 */
+    if (self->m_opacity == newOpacity) return;
+    self->m_opacity = newOpacity;
+
+    /* ⑤ 后置通知 ItemOpacityHasChanged（:2852）。值=改写后、未夹取的值
+     * （探针：set -1 ⇒ post 收 -1；前置改写 0.9→5.0 ⇒ post 收 5.0，
+     * 而实际 opacity 夹 1.0——此"通知未夹取"是 Qt 原文既有行为：
+     * `itemChange(ItemOpacityHasChanged, newOpacityVariant)` 复用前置变体）。 */
+    (void)XGraphicsItem_itemChange_base(
+        self, (int)XGraphicsItemChange_ItemOpacityHasChanged, effective);
+
+    /* ⑥ 标脏（:2854-2862 `scene->markDirty(..., invalidateChildren=true)`）。
+     * 透明度变化改变本项及子项的渲染态，按场景包围盒标脏；与所有兄弟
+     * setter（setPos/setVisible/setSelected/setParent）同口径。 */
+    if (self->m_scene) {
+        XRectF dirty = XGraphicsItem_sceneBoundingRect(self);
+        XGraphicsScene_updateRect(self->m_scene, &dirty);
+    }
+    /* Qt :2856-2859 的 invalidate{Parent,Child}GraphicsEffectsRecursively
+     * 是**效果内部缓存失效**优化（缓存当前透明度快照），其对外可见效果
+     * 已由上面的 markDirty 重绘完整覆盖。本框架 XGraphicsEffect_update
+     * 仅服务控件源（m_source），对图形项源（m_itemSource）无任何操作
+     * （源码 :284 `if (!self || !self->m_source) return`）——无真实消费端，
+     * 故不调用它（避免留下看着有用实则空转的调用）。图形项效果每帧经
+     * 绘制路径取当前 effectiveOpacity，无陈旧缓存可失效。
+     * 注：Qt 末尾 `emit opacityChanged()` 仅 QGraphicsObject（QObject 子类）
+     * 有——本框架无 XGraphicsObject 对应物，故无信号可发（与 setPos/
+     * setVisible 同）。 */
 }
 
 float XGraphicsItem_effectiveOpacity(const XGraphicsItem* self)

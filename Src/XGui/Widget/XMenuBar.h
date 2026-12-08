@@ -7,7 +7,13 @@
  *             - addSeparator/insertSeparator/insertMenu/clear；
  *             - addAction(text)/addAction_2(utf8)/insertAction/removeAction：
  *               便捷动作族（对标 QMenuBar::addAction/insertAction/
- *               removeAction）；
+ *               removeAction）；普通动作触发时转发菜单栏 triggered(action)
+ *               （对标 qmenubar.cpp:1239-1242 对每个 ActionAdded 的连接）；
+ *             - Alt 助记键：动作文本里的 `&X` 登记为窗口级快捷键
+ *               （XKeySequence_mnemonic + XWidget_grabShortcut，对标
+ *               QMenuBarPrivate::updateGeometries 的 grabShortcut 段，
+ *               qmenubar.cpp:167-179），命中后激活/弹出对应条目
+ *               （对标 qmenubar.cpp:1389-1398、1670-1691）；
  *             - activeAction/setActiveAction、setDefaultUp/isDefaultUp；
  *             - 信号 triggered(action)/hovered(action)（转发出组内动作）；
  *             - 绘制：横排菜单标题文本（简化实现，无快捷键下划线）；
@@ -49,6 +55,8 @@ extern "C" {
 #include "XWidget.h"
 #if XMENU_ON
 #include "XMenu.h"
+#include "XPlatformMenu.h"
+#include "XPlatformMenuBar.h"
 #endif
 
 #if XWIDGET_ON && XMENU_ON && XMENUBAR_ON
@@ -81,10 +89,18 @@ typedef struct XMenuBar
                                    [P3-25] 菜单栏接管：换父+贴角排版+让位。 */
     XWidget* m_cornerWidgetR; /**< 右上角控件（对标 cornerWidget(TopRight)；
                                    [P3-25] 同上。 */
+    XVector* m_mnemonicIds; /**< 与 m_actions 平行的 Alt 助记键登记 id 表
+                                 （`XWidget_grabShortcut` 返回值，int；0=文本
+                                 无 & 助记键）。对标 QMenuBarPrivate::
+                                 shortcutIndexMap（qmenubar.cpp:167-179）。 */
+    XPlatformMenuBar* m_platformMenuBar; /**< 平台菜单栏后端（对标
+                                 QMenuBarPrivate::platformMenuBar，XObject 派生）；
+                                 缺省 NULL（X 平台无原生菜单栏主题），经
+                                 XMenuBar_ensurePlatformMenuBar 惰性创建，
+                                 由本菜单栏拥有；增删菜单时真同步。 */
     /* ---- 4 字节组 ---- */
     XSize m_cachedHint;     /**< 尺寸提示缓存。 */
-    /* ---- 位域组（1 个布尔占 1 字节；[P3-27] m_nativeMenuBar 已删——
-         本库无平台菜单栏后端，set 无效果、读恒 false） ---- */
+    /* ---- 位域组（1 个布尔占 1 字节；[P3-27] m_nativeMenuBar 已删） ---- */
     uint8_t m_defaultUp : 1; /**< 弹出菜单默认向上（默认 false）。 */
 } XMenuBar;
 
@@ -124,6 +140,9 @@ XAction* XMenuBar_addSeparator(XMenuBar* self);
  *             新动作、加入菜单栏并返回该动作；XGui 中动作归菜单栏所有，
  *             该动作不关联子菜单（m_menus 不含对应项，与 addSeparator
  *             同一约定）。
+ *             动作触发时转发菜单栏 triggered(action)（对标 qmenubar.cpp:
+ *             1239-1242 的 ActionAdded 连接 + :496-502 sender() 发射）；
+ *             文本里的 `&X` 登记为 Alt 助记键（见文件头）。
  * @param      self 目标菜单栏。
  * @param      text 动作文本；可为 NULL（空文本）。
  * @return     新建动作借用指针（归菜单栏所有）；失败返回 NULL。
@@ -131,6 +150,7 @@ XAction* XMenuBar_addSeparator(XMenuBar* self);
 XAction* XMenuBar_addAction(XMenuBar* self, const XString* text);
 /**
  * @brief      以 UTF-8 文本创建动作并追加（对标 addAction 的字符串重载）。
+ * @details    triggered 转发与 Alt 助记键口径同 XMenuBar_addAction。
  * @param      self 目标菜单栏。
  * @param      utf8Text UTF-8 动作文本；可为 NULL（空文本）。
  * @return     新建动作借用指针（归菜单栏所有）；失败返回 NULL。
@@ -184,12 +204,20 @@ void XMenuBar_removeAction(XMenuBar* self, XAction* action);
 void XMenuBar_clear(XMenuBar* self);
 /** @brief 查询激活动作。 */
 XAction* XMenuBar_activeAction(const XMenuBar* self);
-/** @brief 设置激活动作。 */
+/** @brief 设置激活动作（高亮）。同值早退；变化时只重绘旧/新条目的
+ *         actionRect（对标 QMenuBarPrivate::setCurrentAction，
+ *         qmenubar.cpp:360-372），不整条重绘——结构面变化（增删/重排/
+ *         字体）仍由各自 setter 整块 update。 */
 void XMenuBar_setActiveAction(XMenuBar* self, XAction* action);
 /** @brief 查询弹出方向默认向上（默认 false）。
- * @details [P3-23/24] 方向真实生效：触发弹出桥按本方向落位——缺省在
- *          动作矩形下方；为真且上方放得下时菜单翻到动作矩形上方
- *          （对标 QMenuBarPrivate::popupAction 的 defaultUp 分支）。 */
+ * @details [P3-23/24][B17] 方向真实生效：触发弹出桥按
+ *          QMenuBarPrivate::popupAction 上翻段逐字落位（Qt 6.8.3
+ *          qmenubar.cpp:298/:307/:308/:309/:331-332）——缺省在动作
+ *          矩形下方；defaultUp=true **无条件**翻到动作矩形上方（上方
+ *          放不下时 y 钳到屏顶，菜单会盖住菜单栏）；defaultUp=false
+ *          仅在下方放不下且上方放得下（fitUp && !fitDown）时自动
+ *          上翻。m_defaultUp 存储位语义不变（Qt 侧为
+ *          defaultPopDown=!defaultUp，qmenubar.cpp:871）。 */
 bool XMenuBar_isDefaultUp(const XMenuBar* self);
 /** @brief 设置弹出方向默认向上。 */
 void XMenuBar_setDefaultUp(XMenuBar* self, bool up);
@@ -215,17 +243,26 @@ XRect XMenuBar_actionGeometry(const XMenuBar* self, XAction* action);
 /** @brief 查询角落控件（对标 QMenuBar::cornerWidget）。
  * @details [P3-25/26] 角件为菜单栏真实接管件：参与排版（贴左上/右上、
  *          sizeHint 让位），不再是只存不排的占位指针。
+ *          [corner 校验 2026-11-22 对标 qmenubar.cpp:1750-1767] 仅
+ *          TopLeft/TopRight 有槽位，其余角值告警并返回 NULL（旧实现
+ *          对任意非 TopLeft 值都返回右槽）。
  * @param self 目标菜单栏；可为 NULL。
  * @param corner 角落位置（XMenuBarCorner）。
- * @return 借用指针；未设置返回 NULL。
+ * @return 借用指针；未设置或角值非法返回 NULL。
  */
 XWidget* XMenuBar_cornerWidget(const XMenuBar* self, int corner);
 /** @brief 设置角落控件（对标 QMenuBar::setCornerWidget）。
- * @details [P3-25 对标 qmenubar.cpp:1716-1735] 菜单栏**接管**角件：
- *          换父到菜单栏（随菜单栏级联回收）+ 按 sizeHint 贴左上/右上 +
- *          show/raise；条目区起点与 sizeHint 让出角件宽度。被替换或清除
+ * @details [P3-25 对标 qmenubar.cpp:1716-1741] 菜单栏**接管**角件：
+ *          换父到菜单栏（随菜单栏级联回收）+ 按 Qt 公式贴左上/右上
+ *          （hmargin/vmargin + PanelWidth；不 show/raise，显隐由角件自身
+ *          状态决定，对齐 qmenubar.cpp:1716-1741）；条目区起点与 sizeHint
+ *          让出角件宽度。被替换或清除
  *          的旧角件与 Qt 同：不再管理、仍为菜单栏可见子件。仅
  *          TopLeft/TopRight 有槽位，其余角值告警并返回。
+ *          [角件显隐监视 2026-11-22] 角件安装 Show/Hide 事件过滤器
+ *          （对标 qmenubar.cpp:1441-1449）：显式隐藏的角件**不占条目区
+ *          宽度、也不会被菜单栏强制 show**（对标 QMenuBarPrivate::
+ *          updateGeometries 的 isVisible 闸）；重新显示时自动重排。
  * @param self 目标菜单栏；可为 NULL。
  * @param widget 角落控件；可为 NULL 表示清除该角。
  * @param corner 角落位置（XMenuBarCorner）。
@@ -249,30 +286,54 @@ int XMenuBar_heightForWidth(const XMenuBar* self, int width);
 #define XMenuBar_minimumSizeHint_base(self) \
     XWidget_minimumSizeHint_base((const XWidget*)(self))
 
-/** @brief 查询原生菜单栏开关（对标 QMenuBar::isNativeMenuBar）。
- * @details [P3-28 对齐 Qt] 本库无平台菜单栏后端，落在 Qt 文档口径
- *          （qmenubar.cpp:1781-1783）：「On other platforms, setting this
- *          attribute has no effect, and reading this attribute will always
- *          return false」——读恒 false。
+/** @brief 查询是否挂接真实平台菜单栏后端（对标 QMenuBar::isNativeMenuBar，
+ *         qmenubar.cpp:1808-1809：`return bool(d->platformMenuBar)`）。
+ * @details 未创建后端时返回 false（X 软件渲染缺省），经
+ *          XMenuBar_ensurePlatformMenuBar 创建后返回 true——与 Qt 的
+ *          「platformMenuBar 存在即原生」口径逐字一致。
  * @param self 目标菜单栏；可为 NULL。
- * @return 恒 false。
+ * @return 挂接真实后端返回 true，否则 false。
  */
 bool XMenuBar_isNativeMenuBar(const XMenuBar* self);
-/** @brief 设置原生菜单栏（对标 QMenuBar::setNativeMenuBar）。
- * @details [P3-27 对齐 Qt] 本项目为软件渲染控件树、无平台菜单栏后端 ⇒
- *          set **无效果**（空操作，不写任何存储位）；读经
- *          isNativeMenuBar 恒 false。头注不再自称「存储位」。
+/** @brief 设置原生菜单栏开关（对标 QMenuBar::setNativeMenuBar）。
+ * @details 本平台为非原生菜单栏：依 Qt 文档口径（qmenubar.cpp:1781-1783）
+ *          「setting this attribute has no effect」⇒ setter 空操作。
+ *          真实平台后端经 XMenuBar_ensurePlatformMenuBar 显式创建
+ *          （对应 Qt 平台主题在构造期调 createPlatformMenuBar，而非由本
+ *          属性设置器驱动）。
  * @param self 目标菜单栏；可为 NULL。
  * @param nativeMenuBar 任意值（被忽略）。
  * @return 无返回值。
  */
 void XMenuBar_setNativeMenuBar(XMenuBar* self, bool nativeMenuBar);
-/** @brief 查询平台菜单栏句柄（对标 QMenuBar::platformMenuBar）。
- * @note 本项目无平台菜单栏概念，恒返回 NULL。
- * @param self 目标菜单栏；可为 NULL。
- * @return NULL。
+/** @brief 查询平台菜单栏后端（对标 QMenuBar::platformMenuBar，
+ *         qmenubar.cpp:1814-1818）。
+ * @return 真实 XPlatformMenuBar*（XObject 派生）；未创建返回 NULL。
  */
 void* XMenuBar_platformMenuBar(const XMenuBar* self);
+/** @brief 类型化入口：与 XMenuBar_platformMenuBar 同源，返回真实后端指针。 */
+XPlatformMenuBar* XMenuBar_platformMenuBar_typed(const XMenuBar* self);
+
+/**
+ * @brief      确保菜单栏挂接真实平台后端（对标 QMenuBarPrivate::init 的
+ *             createPlatformMenuBar，qmenubar.cpp:677-680）。
+ * @details    缺省未创建时惰性创建 XPlatformMenuBar，由本菜单栏拥有；
+ *             并把当前已有的全部菜单同步进去（逐个创建平台子菜单）。
+ *             幂等：已存在直接返回。
+ * @param      self 目标菜单栏；可为 NULL。
+ * @return     真实后端借用指针；分配失败返回 NULL。
+ */
+XPlatformMenuBar* XMenuBar_ensurePlatformMenuBar(XMenuBar* self);
+
+/**
+ * @brief      把当前菜单表真同步进平台后端（增删菜单的收敛点）。
+ * @details    未创建后端时为无操作（不lazy创建，避免改变 isNativeMenuBar
+ *             缺省读回）；已创建则逐条重建平台子菜单镜像（数量/顺序与
+ *             m_menus 对齐）。一般由 addMenu/insertMenu/removeAction/clear
+ *             自动调用，特殊情况可手工调用。
+ * @param      self 目标菜单栏；可为 NULL。
+ */
+void XMenuBar_syncPlatformMenuBar(XMenuBar* self);
 
 /* ==================== 信号 ==================== */
 

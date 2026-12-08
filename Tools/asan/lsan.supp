@@ -1,0 +1,16 @@
+# LSan 抑制文件 —— 只抑制**第三方驱动全局态**，不抑制框架自身分配。
+#
+# 用法：
+#   LSAN_OPTIONS=suppressions=Tools/asan/lsan.supp:print_suppressions=1 \
+#   ASAN_OPTIONS=detect_leaks=1 ./bin-asan-*/XinYueC_Static --test qt-align
+#
+# libGLX_mesa：首次 GLX 调用（glXChooseFBConfig）即分配 __glXInitialize/vendor
+# 全局态，glXDestroyContext + glXDestroyPbuffer + XCloseDisplay 后仍不释放
+# （实测 604 B + 448 B 直接、99904 B / 446 块间接，合计 100956 B / 449 块）。
+# 证据：20 行独立探针（只用 Xlib+GLX，不链接本框架）复现**完全相同**的
+# 分配量与调用栈 ⇒ 驱动库行为，不是 XOffscreenSurface 的释放遗漏。
+leak:libGLX_mesa
+
+# 同一族噪声：EGL/GL 驱动在进程生命周期内的静态表（如后续切 EGL 后端出现
+# 同类「驱动库内部、销毁上下文后仍存」的分配，按同口径在此登记）。
+leak:libEGL_mesa

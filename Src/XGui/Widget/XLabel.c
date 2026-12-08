@@ -26,8 +26,10 @@
  *               激活时焦点转交伙伴（抽象按钮改 animateClick）；
  *             - 交互：LinksAccessibleByMouse 下悬停发 linkHovered、
  *               按下再释放于同一链接发 linkActivated；openExternalLinks
- *               置真时交平台服务外开（XPlatformServices_openUrl_2），
- *               打开失败仍兜底发 linkActivated；
+ *               置真时交平台服务外开（XPlatformServices_openUrlOnce），
+ *               外开被受理则**不再发 linkActivated**（对标 Qt
+ *               qwidgettextcontrol.cpp:2957-2962），打开失败（内嵌/无桌面
+ *               后端恒 false）仍兜底发 linkActivated；
  *             - 选择：setSelection 为程序化子集（UTF-16 码元偏移），并
  *               支持鼠标拖选、左键双击选词及方向键/Home/End/Ctrl+A
  *               键盘选择；选区状态机自 2026-09-19 审计对齐迁移起由
@@ -51,6 +53,7 @@
 #include "XTextUtf8.h"
 #include "XTextControl.h"
 #include "XShortcut.h"
+#include "XPlatformServices.h" /* 外链打开（openExternalLinks 路径） */
 #if XABSTRACTBUTTON_ON
 #include "XAbstractButton.h"
 #include "XAbstractButton_Protected.h" /* XAbstractButton_isInstance/animateClick */
@@ -93,6 +96,15 @@ static bool label_faceBitmapInfo(const XFont* font, XFontBitmapInfo* info)
 
 /* ==================== 内部类型与工具 ==================== */
 
+/**
+ * @brief 富文本图片占位符字符（U+FFFC OBJECT REPLACEMENT CHARACTER）。
+ * @details 对标 Qt QTextDocument 的对象占位字符用法（图片等对象在文档
+ *          文本流里以 U+FFFC 占位，排版时按对象尺寸占位）。本框架的
+ *          XLabel 富文本子集据此把 `<img src>` 落成一个占位字符，行内
+ *          宽度由图片实际显示尺寸替换（见 label_measureRange）。
+ */
+#define LABEL_IMG_PLACEHOLDER 0xFFFC
+
 /** @brief 一行文本的布局记录（UTF-8 字节区间 + 像素宽度）。 */
 typedef struct LabelLine
 {
@@ -115,6 +127,13 @@ static void label_updateLabel(XLabel* self);
 static void label_updateMouseTracking(XLabel* self);
 static XSize label_sizeForWidth(const XLabel* self, int w);
 static void label_freeLinks(XLabel* self);
+static void label_freeImageRuns(XLabel* self);
+static void label_addImageRun(XLabel* self, int offset, XString* url);
+static const XLabelImageRun* label_imageRunAt(const XLabel* self, int offset);
+static void label_resolveImages(XLabel* self);
+#if XTEXTDOCUMENT_ON
+static void label_forwardResourceProvider(XLabel* self);
+#endif
 static void label_rebuildDisplay(XLabel* self);
 static int label_hitLinkAt(const XLabel* self, const XPoint* pos);
 static int label_posToUtf16(const XLabel* self, const XPoint* pos);
@@ -674,6 +693,36 @@ static int label_glyphAdvance(const XFont* font, const char* utf8,
     return width > 0 ? width : (fallback > 0 ? fallback : 1);
 }
 
+/**
+ * @brief 测量一段文本的像素宽度（行内图片按其显示宽度计入）。
+ * @details 无图片运行时走 XPainter_textWidthRange 的整段快路径（与既有
+ *          行为逐像素一致）；**有图片运行**时逐字形步进，占位符位置用
+ *          图片显示宽替换字形宽——保证「行宽 = 绘制实际占宽」（绘制
+ *          路径同口径），否则图片会与后续文字重叠。
+ */
+static int label_measureRange(const XLabel* self, const XFont* font,
+                              const char* utf8, int start, int end)
+{
+    int p = start;
+    int w = 0;
+    int fallback;
+    if (!self || self->m_imageRunCount <= 0)
+        return XPainter_textWidthRange(font, utf8, start, end);
+    fallback = label_advance(self);
+    while (p < end) {
+        int len = label_utf8len(&utf8[p], end - p);
+        const XLabelImageRun* run;
+        if (len <= 0) break;
+        run = label_imageRunAt(self, p);
+        if (run)
+            w += run->m_width;
+        else
+            w += label_glyphAdvance(font, &utf8[p], len, fallback);
+        p += len;
+    }
+    return w;
+}
+
 /** @brief 缩放后行高（= 16 x scale）。 */
 static int label_lineHeight(const XLabel* self)
 {
@@ -731,6 +780,33 @@ static void label_emitHoverLeave(XLabel* self)
     if (!empty) return;
     label_emitLinkSignal(self, (size_t)XLabel_linkHovered_signal, empty);
     XClassDelete((XClass*)empty);
+}
+
+/**
+ * @brief      链接激活统一出口（外链开关 + 兜底）。
+ * @details    对标 Qt QWidgetTextControlPrivate::activateLinkUnderCursor
+ *             （qwidgettextcontrol.cpp:2957-2962）：openExternalLinks 为
+ *             真时交桌面服务外开（QDesktopServices::openUrl）**且不发
+ *             linkActivated**，为假时才发信号。X 的 P0-12 兜底口径：平台
+ *             外开**失败**（嵌入式/无桌面后端恒 false）仍发 linkActivated，
+ *             不静默丢信号——与 Qt 的 QT_NO_DESKTOPSERVICES 编译口径
+ *             （qwidgettextcontrol.cpp:2956 的 #ifndef QT_NO_DESKTOPSERVICES
+ *             把整段外开裁掉、恒发信号）等价。
+ * @note       壳的两条激活路径（鼠标释放命中链接、键盘回车命中选区）都
+ *             经本函数，标志语义与内持控制器（XTextControl 的同名开关，
+ *             xtc_activateLinkUnderCursor）保持一致。
+ */
+static void label_activateLink(XLabel* label, const XString* href)
+{
+    bool opened = false;
+    if (!label || !href) return;
+    if (label->m_openExternalLinks) {
+#if XPLATFORMINTEGRATION_ON
+        opened = XPlatformServices_openUrlOnce(XString_toUtf8(href));
+#endif /* XPLATFORMINTEGRATION_ON */
+        if (opened) return; /* 外开已受理 ⇒ 不再发 linkActivated。 */
+    }
+    label_emitLinkSignal(label, (size_t)XLabel_linkActivated_signal, href);
 }
 
 /**
@@ -905,6 +981,30 @@ static XString* label_extractHref(const char* tag)
     return XString_create_with_length_utf8(h, (size_t)(end - h));
 }
 
+/**
+ * @brief 从 <img ...> 标签文本中提取 src 属性值；无则返回 NULL。
+ * @details 与 label_extractHref 同款解析（属性名 + 可选空白 + '=' +
+ *          引号包裹的值），仅属性名不同（src vs href）。
+ */
+static XString* label_extractSrc(const char* tag)
+{
+    const char* s = XStrstr(tag, "src");
+    const char* end;
+    char quote;
+    if (!s) return NULL;
+    s += 3;
+    while (*s == ' ' || *s == '\t') ++s;
+    if (*s != '=') return NULL;
+    ++s;
+    while (*s == ' ' || *s == '\t') ++s;
+    quote = *s;
+    if (quote != '"' && quote != '\'') return NULL;
+    ++s;
+    end = XStrchr(s, quote);
+    if (!end) return NULL;
+    return XString_create_with_length_utf8(s, (size_t)(end - s));
+}
+
 /** @brief 解码 5 种 HTML 实体；返回消耗的字节数（含 ';'），0 表示非实体。 */
 static int label_decodeEntity(const char* p, XChar* out)
 {
@@ -972,6 +1072,7 @@ static void label_parseHtml(XLabel* self, const char* utf8)
     int linkStart = -1;
     const char* p = utf8;
     const char* srcEnd = utf8 ? utf8 + XStrlen(utf8) : NULL;
+    label_freeImageRuns(self); /* 图片运行随本次重建整体替换 */
     while (p && p < srcEnd) {
         if (*p == '<') {
             const char* gt = XStrchr(p + 1, '>');
@@ -995,6 +1096,19 @@ static void label_parseHtml(XLabel* self, const char* utf8)
                 if (h) {
                     href = h;
                     linkStart = label_displayByteLen(display);
+                }
+            } else if (label_tagIs(tag, "img")) {
+                /* [行内图片 2026-11-18] `<img src="URL">` 落成一个占位
+                   字符（U+FFFC），并登记图片运行（URL + 占位偏移）；
+                   资源解析与绘制见 label_resolveImages / 绘制路径。
+                   src 缺失或为空 ⇒ 按「无图片」处理（占位也不落，避免
+                   留下不可见的空占位）。 */
+                XString* src = label_extractSrc(tag);
+                if (src && !XString_isEmpty_base((const XContainer*)src)) {
+                    label_addImageRun(self, label_displayByteLen(display), src);
+                    XString_append_char(display, (XChar)LABEL_IMG_PLACEHOLDER);
+                } else if (src) {
+                    XClassDelete((XClass*)src);
                 }
             }
             /* 其余标签直接剥离，内容保留 */
@@ -1036,6 +1150,7 @@ static void label_parseMarkdown(XLabel* self, const char* utf8)
     const char* p = utf8;
     const char* srcEnd = utf8 ? utf8 + XStrlen(utf8) : NULL;
     bool atLineStart = true;
+    label_freeImageRuns(self); /* 图片运行随本次重建整体替换 */
     while (p && p < srcEnd) {
         if (*p == '\n') {
             XString_append_char(display, (XChar)'\n');
@@ -1053,6 +1168,29 @@ static void label_parseMarkdown(XLabel* self, const char* utf8)
                 if (*p == ' ' || *p == '\t') ++p;
                 atLineStart = false;
                 continue;
+            }
+        }
+        if (*p == '!' && p[1] == '[') {
+            /* [行内图片 2026-11-18] Markdown 图片语法 `![alt](URL)`：
+               替代文本不入正文，落成占位字符（U+FFFC）+ 图片运行。 */
+            const char* close = XStrchr(p + 2, ']');
+            if (close && close[1] == '(') {
+                const char* paren = XStrchr(close + 2, ')');
+                if (paren) {
+                    XString* url = XString_create_with_length_utf8(
+                        close + 2, (size_t)(paren - close - 2));
+                    if (url && !XString_isEmpty_base((const XContainer*)url)) {
+                        label_addImageRun(self, label_displayByteLen(display),
+                                          url);
+                        XString_append_char(display,
+                                            (XChar)LABEL_IMG_PLACEHOLDER);
+                    } else if (url) {
+                        XClassDelete((XClass*)url);
+                    }
+                    p = paren + 1;
+                    atLineStart = false;
+                    continue;
+                }
             }
         }
         if (*p == '[') {
@@ -1201,6 +1339,12 @@ static void label_applyMnemonic(XLabel* self)
         self->m_links[li].m_start = s;
         self->m_links[li].m_end = e;
     }
+    /* [行内图片 2026-11-18] '&' 改写会平移显示文本偏移：图片占位符
+       偏移必须同口径重映射，否则图片画在错误位置。 */
+    for (li = 0; li < self->m_imageRunCount; ++li) {
+        self->m_imageRuns[li].m_offset =
+            label_mnemonicMappedOffset(src, self->m_imageRuns[li].m_offset);
+    }
     XString_assign_utf8(self->m_displayText, out);
     XMemory_free(out, XMEMORY_TYPE_HYBRID);
 }
@@ -1299,9 +1443,15 @@ static int label_mnemonicKey(const XLabel* self)
  *             label_mnemonicKey 的「大写化 Unicode 码位」登记任意可打印
  *             助记符（ASCII 标点/数字/CJK 均已覆盖）；缺的只有 Qt 的
  *             Alt 前缀——那是 XShortcut 的修饰位缺口（见缺口台账），
- *             本层不伪造。绑定不挂父级对象（生命周期由本类管理，同
- *             XAbstractButton 的绑定口径），仅把 m_parentWidget 借位为
- *             标签自身，使 WindowShortcut 的匹配锚定到标签所在顶层窗口。
+ *             本层不伪造。
+ *             [2026-11-28 shortcut-context] Qt 6.8 对齐：助记键登记走
+ *             `QWidget::grabShortcut`（qwidget.cpp:11896-11903，qlabel.cpp
+ *             :1176 的 updateShortcut 同款），owner = 本标签。X 侧无父级
+ *             XShortcut 已被注册闸拒绝（qshortcut.cpp:125-128 告警不注册），
+ *             故创建时即把标签作为 XObject parent 传入——m_parentWidget 在
+ *             create 期就指向 owner（与 XAbstractButton 的绑定同款），注册
+ *             闸放行，WindowShortcut 匹配以标签所在顶层窗口为锚。生命周期
+ *             由本类管理（XWidget 析构自动回收子 XShortcut）。
  */
 static void label_syncBuddyShortcut(XLabel* self)
 {
@@ -1314,10 +1464,10 @@ static void label_syncBuddyShortcut(XLabel* self)
     key = label_mnemonicKey(self);
     if (key == 0)
         return;
-    binding = XShortcut_create_2_ex(XCLASS_DEFAULT_MEMORY_TYPE, key, NULL);
+    binding = XShortcut_create_2_ex(XCLASS_DEFAULT_MEMORY_TYPE, key,
+                                    (XObject*)self);
     if (!binding)
         return;
-    binding->m_parentWidget = (XObject*)self; /* 借用锚点，不接管所有权。 */
     XObject_connect((XObject*)binding,
                       XSignal(XShortcut_activated_signal),
                       (XObject*)self, label_buddyShortcutSlot,
@@ -1339,6 +1489,7 @@ static void label_rebuildDisplay(XLabel* self)
         if (self->m_displayText)
             XString_assign_utf8(self->m_displayText, "");
         label_freeLinks(self);
+        label_freeImageRuns(self);
         label_syncBuddyShortcut(self);
         label_syncTextControl(self);
         return;
@@ -1354,9 +1505,13 @@ static void label_rebuildDisplay(XLabel* self)
         if (self->m_displayText)
             XString_assign_utf8(self->m_displayText, src);
         label_freeLinks(self);
+        label_freeImageRuns(self);
     }
     /* 助记符改写：显示文本/链接偏移在同步控制器前落到同一坐标系。 */
     label_applyMnemonic(self);
+    /* [行内图片 2026-11-18] 显示文本定稿后解析图片资源（经内持文档的
+       loadResource 链路 ⇒ 文档级 provider 被调用），并算出显示尺寸。 */
+    label_resolveImages(self);
     /* 显示文本/链接表重建后同步控制器文档与锚点注册表（宿主接线）。 */
     label_syncBuddyShortcut(self);
     label_syncTextControl(self);
@@ -1390,6 +1545,29 @@ static void label_movieResizedSlot(XObject* receiver, XVarList* args)
     label_updateLabel(self);
 }
 
+/** @brief 影片 destroyed 自摘槽（对标 QLabelPrivate::movieDestroyed）。
+ * @details Qt 以 `QPointer<QMovie>` 持有影片（qlabel_p.h:94）⇒ 影片先销毁时
+ *          `QLabel::movie()` 返回 **nullptr**；本框架是**裸借用指针**
+ *          （XLabel.h:259），若不做自摘，影片销毁后 `movie()` 返回悬垂指针，
+ *          且 `label_sizeForWidth`（.c:2169-2178）会**解引用它**⇒ 用-after-free。
+ *          故按伙伴的同款模式（label_buddyDestroyedSlot，.c:4152）接线：
+ *          destroyed 发射帧上把借用指针清空并重排显示。
+ * @note 〔2026-11-21 主线程 Qt 对齐〕本槽与 `XLabel_setMovie` 的 destroyed 连接
+ *       是「一致」判定成立的必要条件（矩阵该行原记「一致」但缺 QPointer 语义）。
+ */
+static void label_movieDestroyedSlot(XObject* receiver, XVarList* args)
+{
+    XLabel* self = (XLabel*)receiver;
+    XObject* sender;
+    (void)args;
+    if (!self) return;
+    sender = XObject_sender(receiver);
+    if (!sender || (XMovie*)sender != self->m_movie) return;
+    self->m_movie = NULL;
+    /* 影片没了 ⇒ 内容回到「无内容」态（Qt 同款：movie 销毁后 QLabel 不再持有内容）。 */
+    label_updateLabel(self);
+}
+
 static void label_clearContents(XLabel* self)
 {
     if (!self) return;
@@ -1402,6 +1580,7 @@ static void label_clearContents(XLabel* self)
     if (self->m_text) XString_assign_utf8(self->m_text, "");
     if (self->m_displayText) XString_assign_utf8(self->m_displayText, "");
     label_freeLinks(self);
+    label_freeImageRuns(self);
     if (self->m_picture) {
         XClassDelete(self->m_picture);
         self->m_picture = NULL;
@@ -1419,11 +1598,15 @@ static void label_clearContents(XLabel* self)
      * 影片生命周期独立于标签，不断链则帧回调打入已清空的标签。 */
     if (self->m_movie) {
         XObject_disconnect((XObject*)self->m_movie,
-                             (size_t)XMovie_updated_signal(self->m_movie, NULL),
+                             XSignal(XMovie_updated_signal),
                              (XObject*)self, label_movieUpdatedSlot);
         XObject_disconnect((XObject*)self->m_movie,
-                             (size_t)XMovie_resized_signal(self->m_movie, NULL),
+                             XSignal(XMovie_resized_signal),
                              (XObject*)self, label_movieResizedSlot);
+        /* [2026-11-21 主线程] destroyed 自摘链一并摘（影片先销毁时不得留悬垂连接）。 */
+        XObject_disconnect((XObject*)self->m_movie,
+                             XSignal(XObject_destroyed_signal),
+                             (XObject*)self, label_movieDestroyedSlot);
     }
     self->m_movie = NULL;
     self->m_isTextLabel = false;
@@ -1456,6 +1639,191 @@ void label_freeLinks(XLabel* self)
     self->m_linkCapacity = 0;
 }
 
+/* ==================== 富文本图片运行（<img src> 解析与渲染） ==================== */
+
+/**
+ * @brief 释放图片运行表（URL 字符串与缩放后的图像）。
+ * @details 与链接表同款「拥有即释放」口径：URL 串与缩放图像都是标签
+ *          自己的副本（缩放图像由资源载荷拷贝而来，不借用外部生命周期）。
+ */
+static void label_freeImageRuns(XLabel* self)
+{
+    int i;
+    if (!self) return;
+    if (self->m_imageRuns) {
+        for (i = 0; i < self->m_imageRunCount; ++i) {
+            if (self->m_imageRuns[i].m_url)
+                XClassDelete((XClass*)self->m_imageRuns[i].m_url);
+            if (self->m_imageRuns[i].m_image)
+                XClassDelete((XClass*)self->m_imageRuns[i].m_image);
+        }
+        XMemory_free(self->m_imageRuns, XMEMORY_TYPE_MULTIPOOL);
+        self->m_imageRuns = NULL;
+    }
+    self->m_imageRunCount = 0;
+    self->m_imageRunCapacity = 0;
+}
+
+/**
+ * @brief 追加一条图片运行（接管 url 所有权）。
+ * @param offset 占位符在显示文本中的字节偏移。
+ * @param url    图片 URL（**所有权转移**给运行表；可为 NULL=忽略）。
+ */
+static void label_addImageRun(XLabel* self, int offset, XString* url)
+{
+    XLabelImageRun* arr;
+    int cap;
+    if (!self || !url) return;
+    if (self->m_imageRunCount >= self->m_imageRunCapacity) {
+        cap = self->m_imageRunCapacity ? self->m_imageRunCapacity * 2 : 4;
+        arr = (XLabelImageRun*)XMemory_realloc(
+            self->m_imageRuns, sizeof(XLabelImageRun) * (size_t)cap,
+            XMEMORY_TYPE_MULTIPOOL);
+        if (!arr) {
+            XClassDelete((XClass*)url);
+            return;
+        }
+        self->m_imageRuns = arr;
+        self->m_imageRunCapacity = cap;
+    }
+    if (self->m_imageRunCount < self->m_imageRunCapacity) {
+        XLabelImageRun* run = &self->m_imageRuns[self->m_imageRunCount];
+        run->m_offset = offset;
+        run->m_url = url;
+        run->m_image = NULL;
+        run->m_width = 0;
+        run->m_height = 0;
+        ++self->m_imageRunCount;
+    } else {
+        XClassDelete((XClass*)url);
+    }
+}
+
+/**
+ * @brief 查找起始于指定字节偏移的图片运行。
+ * @return 命中返回运行记录（借用）；未命中返回 NULL。
+ */
+static const XLabelImageRun* label_imageRunAt(const XLabel* self, int offset)
+{
+    int i;
+    if (!self || !self->m_imageRuns) return NULL;
+    for (i = 0; i < self->m_imageRunCount; ++i) {
+        if (self->m_imageRuns[i].m_offset == offset)
+            return &self->m_imageRuns[i];
+    }
+    return NULL;
+}
+
+/**
+ * @brief 把标签自存的资源提供者透传给内持文档（对标 Qt 的
+ *        `d->control->document()->setResourceProvider(provider)`，
+ *        qlabel.cpp:1363-1369；建控件时透传见 :1533-1534）。
+ * @details 解析链只认**文档侧**的 provider（label_resolveImageResource →
+ *          XTextDocument_loadResource → xtd_resourceAskProvider 读文档的
+ *          m_resourceProvider）⇒ 标签自存字段必须同步透传，否则「getter
+ *          返回提供者、解析却取不到资源」自相矛盾（拷贝路径尤其：副本
+ *          持有自己的控制器与文档）。
+ */
+#if XTEXTDOCUMENT_ON
+static void label_forwardResourceProvider(XLabel* self)
+{
+    XTextDocument* doc;
+    if (!self) return;
+    doc = self->m_textControl ? XTextControl_document(self->m_textControl)
+                              : NULL;
+    if (!doc) return;
+    XTextDocument_setResourceProvider(doc, self->m_resourceProvider,
+                                      self->m_resourceProviderUserData);
+}
+#endif /* XTEXTDOCUMENT_ON */
+
+/**
+ * @brief 经内持文档解析图片资源（对标 Qt 由控件文档解析富文本资源）。
+ * @details 走 XTextDocument_loadResource 的完整链路（文档级 provider →
+ *          进程级默认 provider → 抓取回调 → 本地文件）；标签自存的
+ *          provider 已由 label_forwardResourceProvider 透传到该文档
+ *          （对标 qlabel.cpp:1363-1369）。
+ * @return 命中的图像（**借用**：文档资源表或提供者载荷）；未命中 NULL。
+ */
+static const XImage* label_resolveImageResource(const XLabel* self,
+                                                 const char* url)
+{
+#if XTEXTDOCUMENT_ON
+    XTextDocument* doc;
+    const void* res;
+    if (!self || !url || !*url) return NULL;
+    doc = self->m_textControl ? XTextControl_document(self->m_textControl)
+                              : NULL;
+    if (!doc) return NULL;
+    res = XTextDocument_loadResource(doc, XTDResourceType_ImageResource, url);
+    return res ? (const XImage*)res : NULL;
+#else
+    (void)self;
+    (void)url;
+    return NULL;
+#endif
+}
+
+/**
+ * @brief 解析全部图片运行并算出显示尺寸（内容构建阶段调用）。
+ * @details 显示尺寸口径：等比缩放到**高度不超过行高**（行内图片不越过
+ *          行框），宽度上限 16 倍行高（超宽图片按比例再缩），**不放大小
+ *          图**（小图保持原始像素）。缩放结果存进标签**持有的 XImage**；
+ *          其像素缓冲与提供者载荷是**引用计数共享（COW）**而非深拷贝
+ *          （同尺寸时 XImage_scaled 走 XClassCopy 隐式共享，见
+ *          XImage.c:4591-4595 / VXImage_copy）——所有权安全（XImageData
+ *          原子引用计数，XImage.c:584），但**不是**独立副本。
+ */
+static void label_resolveImages(XLabel* self)
+{
+    int i;
+    int lineH;
+    int maxW;
+    if (!self || !self->m_imageRuns) return;
+    lineH = label_lineHeight(self);
+    if (lineH <= 0) lineH = 1;
+    maxW = lineH * 16;
+    for (i = 0; i < self->m_imageRunCount; ++i) {
+        XLabelImageRun* run = &self->m_imageRuns[i];
+        const XImage* src;
+        const char* url;
+        int sw, sh, tw, th;
+        if (run->m_image) {
+            XClassDelete((XClass*)run->m_image);
+            run->m_image = NULL;
+        }
+        run->m_width = 0;
+        run->m_height = 0;
+        url = run->m_url ? XString_toUtf8(run->m_url) : NULL;
+        if (!url || !*url) continue;
+        src = label_resolveImageResource(self, url);
+        if (!src) continue;
+        sw = XImage_width(src);
+        sh = XImage_height(src);
+        if (sw <= 0 || sh <= 0) continue;
+        tw = sw;
+        th = sh;
+        if (sh > lineH) {
+            /* 高度超行框：按比例缩（宽高同比例）。 */
+            tw = (int)((long long)sw * lineH / sh);
+            th = lineH;
+        }
+        if (tw > maxW) {
+            th = (int)((long long)th * maxW / tw);
+            tw = maxW;
+        }
+        if (tw <= 0 || th <= 0) continue;
+        {
+            XImage* scaled = XImage_create_ex(XCLASS_DEFAULT_MEMORY_TYPE);
+            if (!scaled) continue;
+            XImage_scaled(src, tw, th, 0 /*IgnoreAspectRatio*/, 1 /*Smooth*/, scaled);
+            run->m_image = scaled;
+            run->m_width = tw;
+            run->m_height = th;
+        }
+    }
+}
+
 /* ==================== 文本断行布局（复用 XPainter 区间测宽） ==================== */
 
 /** @brief 把一个单词按可用宽度硬切为多行，返回末行起始偏移（相对
@@ -1467,7 +1835,8 @@ void label_freeLinks(XLabel* self)
  *  内容（右缘裁字），且 m_width 记录仅为画宽一半 → 对齐偏移、命中
  *  测试越界（渲染维度审计 F1）。改为逐码点累加真实步进断行，行宽
  *  与绘制同源。 */
-static int label_emitHardBreak(const char* utf8, int start, int end,
+static int label_emitHardBreak(const XLabel* self, const char* utf8,
+                               int start, int end,
                                int availWidth, const XFont* font,
                                LabelLine* lines, int* count, int cap,
                                int* outLastStart, int* outLastWidth)
@@ -1480,7 +1849,7 @@ static int label_emitHardBreak(const char* utf8, int start, int end,
         int gl = label_utf8len(&utf8[p], end - p);
         int glyphW;
         if (gl <= 0) break;
-        glyphW = XPainter_textWidthRange(font, utf8, p, p + gl);
+        glyphW = label_measureRange(self, font, utf8, p, p + gl);
         if (lineWidth > 0 && lineWidth + glyphW > availWidth) {
             if (*count < cap) {
                 lines[*count].m_start = lineStart;
@@ -1501,7 +1870,7 @@ static int label_emitHardBreak(const char* utf8, int start, int end,
             lines[*count].m_start = start;
             lines[*count].m_end = end;
             lines[*count].m_width =
-                XPainter_textWidthRange(font, utf8, start, end);
+                label_measureRange(self, font, utf8, start, end);
             ++(*count);
         }
         if (outLastStart) *outLastStart = end;
@@ -1664,7 +2033,8 @@ static bool label_nextBreakUnit(const char* utf8, int from, int end,
 }
 
 /** @brief 对 [start,end) 段做贪心断行（按不可断单元；超宽单元硬切）。 */
-static void label_layoutSegment(const char* utf8, int start, int end,
+static void label_layoutSegment(const XLabel* self, const char* utf8,
+                                int start, int end,
                                 int availWidth, bool wrap, const XFont* font,
                                 LabelLine* lines, int* count, int cap)
 {
@@ -1681,14 +2051,14 @@ static void label_layoutSegment(const char* utf8, int start, int end,
             lines[*count].m_start = start;
             lines[*count].m_end = end;
             lines[*count].m_width =
-                XPainter_textWidthRange(font, utf8, start, end);
+                label_measureRange(self, font, utf8, start, end);
             ++(*count);
         }
         return;
     }
     while (label_nextBreakUnit(utf8, p, end, &unitStart, &unitEnd)) {
-        int unitWidth = XPainter_textWidthRange(font, utf8, unitStart,
-                                                unitEnd);
+        int unitWidth = label_measureRange(self, font, utf8, unitStart,
+                                           unitEnd);
         if (availWidth <= 0) {
             /* 宽度 0：每个不可断单元一行（Qt 在 sizeForWidth(0) 下按
              * 断行机会逐段：拉丁词=整词、CJK=单字，句读粘前字；本机
@@ -1713,7 +2083,8 @@ static void label_layoutSegment(const char* utf8, int start, int end,
                  * Qt 的贪心填充偏多——渲染维度审计 F8）。 */
                 int lastStart = unitStart;
                 int lastWidth = 0;
-                label_emitHardBreak(utf8, unitStart, unitEnd, availWidth,
+                label_emitHardBreak(self, utf8, unitStart, unitEnd,
+                                    availWidth,
                                     font, lines, count, cap,
                                     &lastStart, &lastWidth);
                 lastUnitEnd = unitEnd;
@@ -1729,8 +2100,8 @@ static void label_layoutSegment(const char* utf8, int start, int end,
         } else {
             /* 单元间隔宽度按文本实测（空格数×字宽的旧口径在比例字体
              * 下与绘制不同源；CJK 相邻单元间隔为 0）。 */
-            int gap = XPainter_textWidthRange(font, utf8, lastUnitEnd,
-                                              unitStart);
+            int gap = label_measureRange(self, font, utf8, lastUnitEnd,
+                                         unitStart);
             if (lineWidth + gap + unitWidth > availWidth) {
                 if (*count < cap) {
                     lines[*count].m_start = lineStart;
@@ -1769,7 +2140,8 @@ static void label_layoutSegment(const char* utf8, int start, int end,
 }
 
 /** @brief 按可用宽度把显示文本切分为行（分配行数组，调用方负责释放）。 */
-static int label_layout(const char* utf8, int availWidth, bool wrap,
+static int label_layout(const XLabel* self, const char* utf8, int availWidth,
+                        bool wrap,
                         const XFont* font, LabelLine** outLines)
 {
     int len = (int)XStrlen(utf8);
@@ -1785,7 +2157,7 @@ static int label_layout(const char* utf8, int availWidth, bool wrap,
     while (1) {
         int segEnd = segStart;
         while (segEnd < len && utf8[segEnd] != '\n') ++segEnd;
-        label_layoutSegment(utf8, segStart, segEnd, availWidth, wrap,
+        label_layoutSegment(self, utf8, segStart, segEnd, availWidth, wrap,
                             font, lines, &count, cap);
         if (segEnd >= len) break;
         segStart = segEnd + 1;
@@ -1815,7 +2187,7 @@ static void label_textBlockSize(const XLabel* self, int layoutWidth,
     utf8 = XString_toUtf8(self->m_displayText);
     {
         XFont font = XWidget_font((XWidget*)self);
-        n = label_layout(utf8, layoutWidth, wrap, &font, &lines);
+        n = label_layout(self, utf8, layoutWidth, wrap, &font, &lines);
         XClassDeinit(&font);
         /* 单次析构（2026-10-25 收敛）：此前同栈连析两次，正确性
        依赖 VXFont_deinit 幂等 + 空指针守护的脆弱组合（内容维度
@@ -1855,7 +2227,7 @@ static XSize label_sizeForWidth(const XLabel* self, int w)
         br.width = XPixmap_width(&self->m_pixmap);
         br.height = XPixmap_height(&self->m_pixmap);
     } else if (self->m_picture && !XPicture_isNull(self->m_picture)) {
-        XPicture_boundingRect(self->m_picture, &br);
+        br = XPicture_boundingRect(self->m_picture);
 #if XMOVIE_ON
     } else if (self->m_movie) {
         XPixmap pm;
@@ -1953,7 +2325,7 @@ static void label_computeLayout(const XLabel* self, const XRect* cr,
     if (availWidth < 0) availWidth = 0;
     {
         XFont font = XWidget_font((XWidget*)self);
-        out->m_lineCount = label_layout(utf8,
+        out->m_lineCount = label_layout(self, utf8,
                                         self->m_wordWrap ? availWidth : -1,
                                         self->m_wordWrap, &font,
                                         &out->m_lines);
@@ -2009,7 +2381,8 @@ static int label_lineX(const LabelLayout* layout, int index, XAlignments align)
  *  @details 助记字符画下划线（对齐 QLabel 以 TextShowMnemonic 绘制时的
  *           SH_UnderlineShortcut 外观；'&' 已在显示文本生成阶段移除，
  *           此处只负责下划线）。 */
-static void label_drawLine(XPainter* painter, const char* utf8,
+static void label_drawLine(const XLabel* self, XPainter* painter,
+                           const char* utf8,
                            int start, int end, int x, int baselineY,
                            int utf16Offset, int selStart, int selEnd,
                            const XLabelLinkRange* links, int linkCount,
@@ -2023,6 +2396,7 @@ static void label_drawLine(XPainter* painter, const char* utf8,
     int u16 = utf16Offset;
     float scale;
     int fallbackAdvance;
+    int descent;
     XFontBitmapInfo bitmapInfo;
     fnt = XPainter_font(painter);
     XMemset(&bitmapInfo, 0, sizeof(bitmapInfo));
@@ -2038,6 +2412,7 @@ static void label_drawLine(XPainter* painter, const char* utf8,
                     (float)(bitmapInfo.m_height > 0 ? bitmapInfo.m_height : 1) : 1);
     if (!(scale > 0.0f)) scale = 1.0f;
     fallbackAdvance = label_scaledMetricValue(bitmapInfo.m_width, scale);
+    descent = label_scaledMetricValue(bitmapInfo.m_descent, scale);
     while (p < end) {
         int glyphLen = label_utf8len(&utf8[p], end - p);
         int glyphAdvance;
@@ -2046,7 +2421,19 @@ static void label_drawLine(XPainter* painter, const char* utf8,
         bool selected;
         bool inLink;
         uint32_t color;
+        const XLabelImageRun* run;
         if (glyphLen <= 0) break;
+        /* [行内图片 2026-11-18] 占位符位置画图片（不画占位字符本身）：
+           底边与行的下沿对齐（= 基线 + 下沉量），高度不超过行高。 */
+        run = label_imageRunAt(self, p);
+        if (run && run->m_image) {
+            int iy = baselineY + descent - run->m_height;
+            XPainter_drawImage(painter, run->m_image, gx, iy);
+            gx += run->m_width;
+            u16 += label_utf16len(&utf8[p]);
+            p += glyphLen;
+            continue;
+        }
         glyphAdvance = label_glyphAdvance(fnt, &utf8[p], glyphLen,
                                           fallbackAdvance);
         u16len = label_utf16len(&utf8[p]);
@@ -2170,7 +2557,7 @@ static void label_drawTextContent(XLabel* self, XPainter* painter,
                 continue;
             }
         }
-        label_drawLine(painter, utf8,
+        label_drawLine(self, painter, utf8,
                        layout.m_lines[i].m_start, layout.m_lines[i].m_end,
                        x, baselineY, utf16pos, selStart, selEnd,
                        self->m_links, self->m_linkCount,
@@ -2239,9 +2626,15 @@ static int label_hitLinkAt(const XLabel* self, const XPoint* pos)
                     &utf8[byteAt],
                     layout.m_lines[lineIndex].m_end - byteAt);
                 int glyphWidth;
+                const XLabelImageRun* run;
                 if (glyphLen <= 0) break;
-                glyphWidth = label_glyphAdvance(
-                    &font, &utf8[byteAt], glyphLen, label_advance(self));
+                /* [行内图片 2026-11-18] 图片占位按其显示宽计入（与绘制
+                   同口径），否则命中位置会偏移。 */
+                run = label_imageRunAt(self, byteAt);
+                glyphWidth = run ? run->m_width
+                                 : label_glyphAdvance(
+                                       &font, &utf8[byteAt], glyphLen,
+                                       label_advance(self));
                 if (pos->x < cursor + glyphWidth / 2)
                     break;
                 cursor += glyphWidth;
@@ -2367,9 +2760,14 @@ static int label_posToUtf16(const XLabel* self, const XPoint* pos)
             int glyphLen = label_utf8len(
                 &utf8[p], layout.m_lines[lineIndex].m_end - p);
             int glyphWidth;
+            const XLabelImageRun* run;
             if (glyphLen <= 0) break;
-            glyphWidth = label_glyphAdvance(
-                &font, &utf8[p], glyphLen, label_advance(self));
+            /* [行内图片 2026-11-18] 图片占位按其显示宽计入（与绘制同源）。 */
+            run = label_imageRunAt(self, p);
+            glyphWidth = run ? run->m_width
+                             : label_glyphAdvance(
+                                   &font, &utf8[p], glyphLen,
+                                   label_advance(self));
             if (pos->x < cursor + glyphWidth / 2)
                 break;
             cursor += glyphWidth;
@@ -2738,8 +3136,7 @@ static void VXLabel_mouseReleaseEvent(XWidget* self, XEvent* event)
          XLabelTextInteraction_LinksAccessibleByMouse)) {
         link = label_hitLinkAt(label, &me->m_position);
         if (link == pressed && link >= 0 && link < label->m_linkCount) {
-            XLabel_linkActivated_signal(label,
-                                        label->m_links[link].m_href);
+            label_activateLink(label, label->m_links[link].m_href);
             XEvent_accept(event);
             return;
         }
@@ -2835,7 +3232,7 @@ static bool label_activateLinkAtCursor(XLabel* label)
     for (li = 0; li < label->m_linkCount; ++li) {
         if (start < label->m_links[li].m_end &&
             end > label->m_links[li].m_start) {
-            XLabel_linkActivated_signal(label, label->m_links[li].m_href);
+            label_activateLink(label, label->m_links[li].m_href);
             break;
         }
     }
@@ -3034,6 +3431,7 @@ static void VXLabel_copy(XLabel* self, const XLabel* other)
     if (self->m_text) { XClassDelete((XClass*)self->m_text); self->m_text = NULL; }
     if (self->m_displayText) { XClassDelete((XClass*)self->m_displayText); self->m_displayText = NULL; }
     label_freeLinks(self);
+    label_freeImageRuns(self);
     if (self->m_picture) {
         XClassDelete(self->m_picture);
         self->m_picture = NULL;
@@ -3054,6 +3452,19 @@ static void VXLabel_copy(XLabel* self, const XLabel* other)
     self->m_textInteractionFlags = other->m_textInteractionFlags;
     self->m_pressedLink = -1;
     self->m_textSelecting = false;
+#if XTEXTDOCUMENT_ON
+    /* 资源提供者（借用）随拷贝转移：必须在下方 label_rebuildDisplay
+       之前就位，否则重建时解析图片拿不到提供者的资源。
+       [复核修正 2026-11-18] 且必须**透传给副本自己的文档**——副本持有
+       独立的 XTextControl/文档（label_resolveImageResource 只读文档的
+       m_resourceProvider，标签自存字段从不参与解析），只复制标签字段
+       会让副本的富文本图片解析断链（getter 却返回提供者，自相矛盾）。
+       对标 Qt qlabel.cpp:1533-1534（控件建好时把 provider 透传给它的
+       文档）。 */
+    self->m_resourceProvider = other->m_resourceProvider;
+    self->m_resourceProviderUserData = other->m_resourceProviderUserData;
+    label_forwardResourceProvider(self);
+#endif /* XTEXTDOCUMENT_ON */
     if (other->m_picture)
         self->m_picture = XPicture_create_copy(other->m_picture,
                                                XCLASS_DEFAULT_MEMORY_TYPE);
@@ -3097,6 +3508,7 @@ static void VXLabel_move(XLabel* self, XLabel* other)
     if (self->m_text) { XClassDelete((XClass*)self->m_text); self->m_text = NULL; }
     if (self->m_displayText) { XClassDelete((XClass*)self->m_displayText); self->m_displayText = NULL; }
     label_freeLinks(self);
+    label_freeImageRuns(self);
     if (self->m_picture) {
         XClassDelete(self->m_picture);
         self->m_picture = NULL;
@@ -3139,6 +3551,19 @@ static void VXLabel_move(XLabel* self, XLabel* other)
     self->m_links = other->m_links; other->m_links = NULL;
     self->m_linkCount = other->m_linkCount; other->m_linkCount = 0;
     self->m_linkCapacity = other->m_linkCapacity; other->m_linkCapacity = 0;
+#if XTEXTDOCUMENT_ON
+    /* 资源提供者（借用）随移动转移（源置空，避免悬垂回调）。控制器与其
+       文档一并转移到目标 ⇒ 文档侧 provider 随控制器同源转移；仍显式
+       补一次透传，保证「目标文档 = 转移过来的控制器」时 provider 与
+       标签自存字段一致（对标 qlabel.cpp:1363-1369 / :1533-1534）。 */
+    self->m_resourceProvider = other->m_resourceProvider;
+    other->m_resourceProvider = NULL;
+    self->m_resourceProviderUserData = other->m_resourceProviderUserData;
+    other->m_resourceProviderUserData = NULL;
+#endif /* XTEXTDOCUMENT_ON */
+    /* 图片运行不整表转移：下方 label_rebuildDisplay 会按转移后的文本
+       重新解析并重建（源表在此释放，避免所有权悬空）。 */
+    label_freeImageRuns(other);
     /* 控制器所有权转移；接收者地址变更，重接控制器信号转发。目标已持有
        控制器时（对已初始化对象 move 赋值）先断开其转发连接并释放，与
        上方文本/链接/绘图记录的“先释放再覆盖”口径一致。 */
@@ -3157,6 +3582,11 @@ static void VXLabel_move(XLabel* self, XLabel* other)
                              (XObject*)other, label_linkHoveredForward);
         label_connectTextControl(self);
     }
+#if XTEXTDOCUMENT_ON
+    /* 控制器转移完成后补透传：保证「转移过来的控制器文档」与标签自存的
+       provider 一致（解析链只认文档侧 provider）。 */
+    label_forwardResourceProvider(self);
+#endif /* XTEXTDOCUMENT_ON */
     /* 显示文本/链接/助记符按"转移后的文本 + 目标伙伴"重建（控制器文档
        随之同步；光标由 label_syncTextControl 捕获后钳位恢复）。 */
     label_rebuildDisplay(self);
@@ -3177,6 +3607,12 @@ static void VXLabel_deinit(XLabel* self)
     label_detachBuddyShortcut(self); /* 幂等兜底：未清内容路径也保证注销 */
     if (self->m_text) { XClassDelete((XClass*)self->m_text); self->m_text = NULL; }
     if (self->m_displayText) { XClassDelete((XClass*)self->m_displayText); self->m_displayText = NULL; }
+    label_freeImageRuns(self);
+#if XTEXTDOCUMENT_ON
+    /* 资源提供者是借用回调：析构只清指针，不碰外部对象。 */
+    self->m_resourceProvider = NULL;
+    self->m_resourceProviderUserData = NULL;
+#endif /* XTEXTDOCUMENT_ON */
     if (self->m_textControl) {
         XClassDelete(self->m_textControl);
         self->m_textControl = NULL;
@@ -3495,6 +3931,56 @@ void XLabel_clear(XLabel* self)
     label_updateLabel(self);
 }
 
+/* ===== 富文本资源提供者（对标 QLabel resourceProvider/setResourceProvider，
+   qlabel.h:61-62） ===== */
+
+#if XTEXTDOCUMENT_ON
+void XLabel_setResourceProvider(XLabel* self,
+                                XTDResourceProviderFunc provider,
+                                void* userData)
+{
+    if (!self) return;
+    /* ① 标签自存（对标 QLabelPrivate::resourceProvider）。 */
+    self->m_resourceProvider = provider;
+    self->m_resourceProviderUserData = userData;
+    /* ② 透传内持文档（对标 qlabel.cpp:1363-1369 的
+     *    `d->control->document()->setResourceProvider(provider)`）。 */
+    label_forwardResourceProvider(self);
+    /* ③ 已有富文本中的图片按新提供者重新解析（新提供者可能给出不同
+     *    图像），并刷新尺寸提示/重绘。 */
+    if (self->m_imageRunCount > 0) {
+        label_resolveImages(self);
+        label_updateLabel(self);
+    }
+}
+
+XTDResourceProviderFunc XLabel_resourceProvider(const XLabel* self,
+                                                void** outUserData)
+{
+    XTextDocument* doc;
+    XTDResourceProviderFunc provider;
+    void* userData = NULL;
+    if (outUserData) *outUserData = NULL;
+    if (!self) return NULL;
+    /* 对标 Qt QLabel::resourceProvider（qlabel.cpp:1350-1354）：
+     *   `return d->control ? d->control->document()->resourceProvider()
+     *                       : d->resourceProvider;`
+     * ⇒ **控件文档存在时以文档侧的 provider 为准**（文档才是真正参与
+     * 资源解析的一方），控件文档缺失才回退标签自存值。
+     * [复核修正 2026-11-18] 此前恒返回标签自存值（与 Qt 取反），且头
+     * 注释自相矛盾，已按 Qt 原文改正。 */
+    doc = self->m_textControl ? XTextControl_document(self->m_textControl)
+                              : NULL;
+    if (doc) {
+        provider = XTextDocument_resourceProvider(doc, &userData);
+        if (outUserData) *outUserData = userData;
+        return provider;
+    }
+    if (outUserData) *outUserData = self->m_resourceProviderUserData;
+    return self->m_resourceProvider;
+}
+#endif /* XTEXTDOCUMENT_ON */
+
 /* ==================== 图像/绘图记录/影片（对标 QLabel） ==================== */
 
 XPixmap XLabel_pixmap(const XLabel* self)
@@ -3559,12 +4045,20 @@ void XLabel_setMovie(XLabel* self, XMovie* movie)
      * 时由 label_clearContents 统一摘链。 */
     if (movie) {
         XObject_connect((XObject*)movie,
-                          (size_t)XMovie_updated_signal(movie, NULL),
+                          XSignal(XMovie_updated_signal),
                           (XObject*)self, label_movieUpdatedSlot,
                           XConnectionType_Direct);
         XObject_connect((XObject*)movie,
-                          (size_t)XMovie_resized_signal(movie, NULL),
+                          XSignal(XMovie_resized_signal),
                           (XObject*)self, label_movieResizedSlot,
+                          XConnectionType_Direct);
+        /* [2026-11-21 主线程 Qt 对齐] destroyed 自摘：Qt 以 QPointer<QMovie>
+         * 持有影片（qlabel_p.h:94）⇒ 影片先销毁时 movie() 返 nullptr；本框架
+         * 是裸借用指针，不接线则 movie() 返悬垂指针且 label_sizeForWidth
+         * 会解引用它 ⇒ 用-after-free。按伙伴同款模式接线（label_movieDestroyedSlot）。 */
+        XObject_connect((XObject*)movie,
+                          XSignal(XObject_destroyed_signal),
+                          (XObject*)self, label_movieDestroyedSlot,
                           XConnectionType_Direct);
     }
     label_updateLabel(self);

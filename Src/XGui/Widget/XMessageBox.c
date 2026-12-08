@@ -17,6 +17,7 @@
 
 #include "XAlgorithm.h"
 #include "XStringUtils.h"
+#include "XPrintf.h"          /* L6362：拒加护栏告警（对标 qWarning）。 */
 #include "XWidget_Protected.h"
 #include "XObject.h"          /* XObject_deleteLater/XObject_children：
                                * 取消崩溃根修（2026-10-21，XFileDialog
@@ -471,6 +472,53 @@ static void xmsg_openCleanup(XMessageBox* box)
     box->m_openButtonPayload = false;
 }
 
+/* 〔FIX-MBX B2C 2026-12-08 弱引用〕m_clicked 按弱引用维护：按钮被外部
+ * delete 后 clickedButton() 必须返回 NULL 而不是悬垂指针。Qt 依据：
+ * QMessageBoxPrivate::clickedButton 是裸指针（qmessagebox.cpp:239、
+ * clickedButton() :1151-1155），Qt 自身在此场景同样悬垂（依赖按钮随盒
+ * 存活）；本任务书把 X 侧定为弱引用语义——记录时挂按钮 destroyed 直连，
+ * 析构即置空（超出 Qt 严格对等的有界健壮性收口，同仓内 QPointer 等价
+ * 惯例：XSizeGrip xsg_topLevelDestroyedSlot、XDialogButtonBox
+ * xdb_hiddenDestroyedSlot 同款）。安全窗口：destroyed 在 VXObject_deinit
+ * 顶部发射（XObject.c:82），彼时收发双方内存均有效，槽内只比对地址并
+ * 置空、不 disconnect（发送者连接表随其析构自行回收，接收者侧由
+ * XSignalSlot_deinit 摘除）。 */
+static void xmsg_clickedButtonDestroyedSlot(XObject* receiver,
+                                            XVarList* args)
+{
+    XMessageBox* box = (XMessageBox*)receiver;
+    XObject* dead = NULL;
+    if (!box) return;
+    if (args) {
+        XVarList_args_1(args, XObject*, o_);
+        dead = (XObject*)o_;
+    }
+    /* 防御：只清当前记录的那颗按钮（args 缺失=OOM 退化路径，仍清空）。 */
+    if (dead && (XAbstractButton*)dead != box->m_clicked) return;
+    box->m_clicked = NULL;
+}
+
+/** @brief 记录最近点击按钮并维护其 destroyed 弱引用连接。
+ *  @details 同指针幂等（连接已在位不叠连）；换按钮/清空时先断旧连接
+ *           （m_clicked 非 NULL 恒为活按钮——destroyed 槽已把析构者置空，
+ *           故 disconnect 不会触碰已释放内存）。 */
+static void xmsg_setClickedButton(XMessageBox* box, XAbstractButton* button)
+{
+    if (!box || box->m_clicked == button) return;
+    if (box->m_clicked) {
+        XObject_disconnect((XObject*)box->m_clicked,
+                           XSignal(XObject_destroyed_signal),
+                           (XObject*)box, xmsg_clickedButtonDestroyedSlot);
+    }
+    box->m_clicked = button;
+    if (button) {
+        (void)XObject_connect((XObject*)button,
+                              XSignal(XObject_destroyed_signal),
+                              (XObject*)box, xmsg_clickedButtonDestroyedSlot,
+                              XConnectionType_Direct);
+    }
+}
+
 /** @brief 子树输入侧登记摘除：先子后父逐控件显式隐藏（隐藏分支在
  *  各自 oldVisible=1 现场执行，清按钮按压靶/焦点/抓取/触点表）。
  *  取消崩溃根修（2026-10-21，XFileDialog xff_detachInputRecursive
@@ -514,7 +562,7 @@ static void xmsg_clickedSlot(XObject* receiver, XVarList* args)
         return;
     }
 #endif
-    box->m_clicked = (XAbstractButton*)button;
+    xmsg_setClickedButton(box, (XAbstractButton*)button);
     if (((XObject*)box)->m_signalSlot) {
         XVarList* out = XVarList_Create(XVar(XAbstractButton*, button));
         if (out) {
@@ -694,7 +742,9 @@ static void VXMessageBox_showEvent(XWidget* self, XEvent* event)
 {
     XMessageBox* box = (XMessageBox*)self;
     if (box && event && XEvent_type(event) == XEVENT_TYPE_SHOW) {
-        box->m_clicked = NULL; /* 对标 QMessageBox::showEvent。 */
+        /* 对标 QMessageBox::showEvent（qmessagebox.cpp:1706-1707 清
+           clickedButton）；经弱引用助手走，同步摘 destroyed 连接。 */
+        xmsg_setClickedButton(box, NULL);
         if (box->m_autoAddOkButton && box->m_buttonBox &&
             XContainer_isEmpty_base(
                 (const XContainer*)XDialogButtonBox_buttons(
@@ -728,7 +778,7 @@ static void VXMessageBox_closeEvent(XWidget* self, XEvent* event)
         XClass_Parent(XDialog, EXWidget_CloseEvent,
                       void (*)(XWidget*, XEvent*))(self, event);
         if (!box->m_clicked) {
-            box->m_clicked = escape;
+            xmsg_setClickedButton(box, escape);
             XDialog_setResult(&box->m_base,
                               xmsg_execReturnCode(box, escape));
         }
@@ -887,8 +937,7 @@ void XMessageBox_init(XMessageBox* self, XWidget* parent,
            clicked 自行收口 done(标准位值)；不经 accepted/rejected
            桥接（那只能产出 0/1，破坏 exec 返回标准按钮位值语义）。 */
         XObject_connect((XObject*)self->m_buttonBox,
-            (size_t)XDialogButtonBox_clicked_signal(
-                self->m_buttonBox, NULL),
+            XSignal(XDialogButtonBox_clicked_signal),
             (XObject*)self, xmsg_clickedSlot, XConnectionType_Direct);
     }
 #endif
@@ -968,6 +1017,12 @@ int XMessageBox_standardButtons(const XMessageBox* self)
     return XDialogButtonBox_standardButtons(self->m_buttonBox);
 }
 
+/* 〔FIX-MBX B2C 2026-12-08〕对标 QMessageBox::button（qmessagebox.cpp:
+   1029-1033，纯委托 buttonBox->button）。Qt 的 QDialogButtonBox::button
+   查 standardButtonMap，该表跨 HideEvent 存活（qdialogbuttonbox.cpp:
+   725-727、847-856）⇒ 隐藏不影响成员查询；X 侧同口径由
+   XDialogButtonBox_button 回查隐藏表实现（本函数保持纯委托），hide()
+   /收口隐藏后仍返回 addButton 登记的原按钮指针。 */
 XAbstractButton* XMessageBox_button(const XMessageBox* self,
                                     XDialogButtonBoxStandardButton which)
 {
@@ -1295,14 +1350,71 @@ const char* XMessageBox_informativeText(const XMessageBox* self)
 
 /* ==================== 按钮管理 ==================== */
 
-void XMessageBox_addButton(XMessageBox* self, XAbstractButton* button,
-                           int role)
+/* ---- L6362：addButton 空文本补齐 / 拒加（对标 qmessagebox.cpp:892-938）---- */
+
+/** @brief 角色 → 标准按钮文案（Qt QMessageBoxPrivate::standardButtonForRole
+ *         的 X 侧承载，qmessagebox.cpp:910-924）。
+ * @details 八角色映射：Accept→Ok / Reject→Cancel / Destructive→Discard /
+ *          Help / Apply / Yes / No / Reset；其余角色（ActionRole、
+ *          InvalidRole 等）返回 NULL = 无文案可补。文案取
+ *          XDialogButtonBox.c g_xdbStandards 的同源同值（Ok="确定"、
+ *          Cancel="取消"、Discard="放弃"、Help="帮助"、Apply="应用"、
+ *          Yes="是"、No="否"、Reset="重置"）。 */
+static const char* xmsg_standardTextForRole(int role)
+{
+    switch (role) {
+    case (int)XMessageBoxButtonRole_AcceptRole:      return "确定";
+    case (int)XMessageBoxButtonRole_RejectRole:      return "取消";
+    case (int)XMessageBoxButtonRole_DestructiveRole: return "放弃";
+    case (int)XMessageBoxButtonRole_HelpRole:        return "帮助";
+    case (int)XMessageBoxButtonRole_ApplyRole:       return "应用";
+    case (int)XMessageBoxButtonRole_YesRole:         return "是";
+    case (int)XMessageBoxButtonRole_NoRole:          return "否";
+    case (int)XMessageBoxButtonRole_ResetRole:       return "重置";
+    default: return NULL;
+    }
+}
+
+/** @brief 按钮文本是否为空（对标 Qt `button->text().isEmpty()`）。 */
+static bool xmsg_buttonTextEmpty(const XAbstractButton* button)
+{
+    const XString* text = button ? XAbstractButton_text(button) : NULL;
+    return !text || XString_length_base((const XContainer*)text) == 0;
+}
+
+/** @brief addButton 共享实现（按钮对象形态与文本形态统一走此路径）。
+ * @details 对标 QMessageBox::addButton(QAbstractButton*, role)
+ *          （qmessagebox.cpp:892-909）：
+ *          ① 空文本按钮先按角色补标准文案（:894-898）；
+ *          ② 仍空 → 告警日志（qWarning「Cannot add ... without title」
+ *             的 XPrintf 口径）+ **拒加**：不入盒、不登记，且**不清**
+ *             m_autoAddOkButton（Qt 的拒加 return 早退于 :906 入盒 /
+ *             :907 登记 / :908 autoAddOkButton=false 三步之前）。
+ *          拒加时按钮对象存活、所有权仍归调用方（XMessageBox_addButton_2
+ *          无条件返回按钮指针的语义基础，Qt :932-938 同）。 */
+static void xmsg_addButtonImpl(XMessageBox* self, XAbstractButton* button,
+                               int role)
 {
     if (!self || !self->m_buttonBox || !button) return;
+    if (xmsg_buttonTextEmpty(button)) {
+        const char* standardText = xmsg_standardTextForRole(role);
+        if (standardText)
+            XAbstractButton_setText_2(button, standardText);
+        if (xmsg_buttonTextEmpty(button)) {
+            XPrintf("[XMessageBox] Cannot add a button without title\n");
+            return;
+        }
+    }
     XDialogButtonBox_addButton(self->m_buttonBox, button, role);
     /* 对标 QMessageBox::addButton：显式加钮清除自动补 Ok 标志
        （qmessagebox.cpp:908）。 */
     self->m_autoAddOkButton = false;
+}
+
+void XMessageBox_addButton(XMessageBox* self, XAbstractButton* button,
+                           int role)
+{
+    xmsg_addButtonImpl(self, button, role);
 }
 
 XAbstractButton* XMessageBox_addButton_2(XMessageBox* self,
@@ -1310,8 +1422,15 @@ XAbstractButton* XMessageBox_addButton_2(XMessageBox* self,
 {
     XPushButton* btn;
     if (!self || !self->m_buttonBox || !text) return NULL;
-    btn = XDialogButtonBox_addButton_2(self->m_buttonBox, text, role);
-    self->m_autoAddOkButton = false;
+    /* 对标 Qt addButton(QString, role)（qmessagebox.cpp:932-938）：
+     * `new QPushButton(text)`（无父）→ 委托第一重载 → **无条件**返回
+     * 按钮指针。拒加时按钮对象存活但不在盒中（无父、调用方删除），
+     * 不是 NULL。 */
+    btn = XPushButton_create_ex(XCLASS_DEFAULT_MEMORY_TYPE, NULL, 0);
+    if (!btn) return NULL;
+    if (text[0])
+        XAbstractButton_setText_2((XAbstractButton*)btn, text);
+    xmsg_addButtonImpl(self, (XAbstractButton*)btn, role);
     return (XAbstractButton*)btn;
 }
 
@@ -1531,7 +1650,7 @@ void XMessageBox_removeButton(XMessageBox* self, XAbstractButton* button)
     XDialogButtonBox_removeButton(self->m_buttonBox, button);
     if (self->m_defaultButton == button) self->m_defaultButton = NULL;
     if (self->m_escapeButton == button) self->m_escapeButton = NULL;
-    if (self->m_clicked == button) self->m_clicked = NULL;
+    if (self->m_clicked == button) xmsg_setClickedButton(self, NULL);
 #if XPLAINTEXTEDIT_ON
     if (self->m_detailsButton == button) self->m_detailsButton = NULL;
 #endif

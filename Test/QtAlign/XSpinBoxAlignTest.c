@@ -483,3 +483,41 @@ XQ_TEST(XSpinBox, spinButtonPressRepeatAndAccelerate)
 }
 
 #endif /* XGUI_ON && XWIDGET_ON && XSPINBOX_ON && XLINEEDIT_ON && XABSTRACTSPINBOX_ON */
+
+/**
+ * @brief selectAll 的选区**排除前后缀**（对标 Qt QAbstractSpinBox::selectAll）。
+ * @details Qt `QAbstractSpinBox::selectAll`（qabstractspinbox.cpp:493-504）：非
+ *          specialValue 时选区 = **[prefix 长度, displayText 长度 - suffix 长度]**
+ *          （`setSelection(tmp, -(tmp - prefix.size()))`）；只有 specialValue 时
+ *          才整段全选。旧实现整段 `XLineEdit_selectAll` ⇒ 前缀/后缀被一并选中。
+ * @note 〔2026-11-21 主线程 Qt 对齐〕长度口径：本库选区按 UTF-8 字符数
+ *       （与 Home/End 分支同口径），Qt 按 UTF-16 码元。
+ */
+XQ_TEST(XSpinBox, selectAllExcludesPrefixAndSuffix)
+{
+    XSpinBox* spin = XSpinBox_create(NULL, 0);
+    XAbstractSpinBox* base;
+    XLineEdit* edit;
+    XQ_REQUIRE(spin != NULL);
+    base = (XAbstractSpinBox*)spin;
+    XSpinBox_setRange(spin, 0, 10);
+    XSpinBox_setPrefix(spin, "$");
+    XSpinBox_setSuffix(spin, " ms");
+    XSpinBox_setValue(spin, 3);
+    edit = XAbstractSpinBox_lineEdit(base);
+    XQ_REQUIRE(edit != NULL);
+
+    /* 显示文本 "$3 ms"（5 字符）：前缀 "$"(1) + 数值 "3"(1) + 后缀 " ms"(3)。 */
+    XAbstractSpinBox_selectAll(base);
+    XQ_EQ_I64(XLineEdit_selectionStart(edit), 1);   /* 起点 = 前缀长度 */
+    XQ_EQ_I64(XLineEdit_selectionEnd(edit), 2);     /* 终点 = 文本长 5 - 后缀 3 */
+
+    /* 无前后缀时选区覆盖全文（Qt 同口径）。 */
+    XSpinBox_setPrefix(spin, "");
+    XSpinBox_setSuffix(spin, "");
+    XAbstractSpinBox_selectAll(base);
+    XQ_EQ_I64(XLineEdit_selectionStart(edit), 0);
+    XQ_EQ_I64(XLineEdit_selectionEnd(edit), 1);     /* 文本 "3" 长 1 */
+
+    XClassDelete((XClass*)spin);
+}

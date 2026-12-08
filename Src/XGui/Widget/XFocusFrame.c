@@ -4,15 +4,17 @@
  * @details    环绕目标控件绘制焦点指示框：setWidget 后框体挂到目标的
  *             父控件上（对标 d->frameParent = widget->parentWidget() 的
  *             非 frameAbove 路径），并按样式 PM_FocusFrameHMargin/VMargin
- *             外扩贴合；随后以 installEventFilter(目标) 实现跟随——
+ *             外扩贴合、**压在目标之下**（qfocusframe.cpp:37-44
+ *             `q->stackUnder(widget)` + show）；随后以
+ *             installEventFilter(目标) 实现跟随——
  *             与 Qt 6.8 QFocusFrame::eventFilter（qfocusframe.cpp:243-300）
  *             逐事件对位：
- *               Move/Resize      → updateSize（只贴合几何）
+ *               Move/Resize      → updateSize（贴合几何 + SH_FocusFrame_Mask 环带遮罩）
  *               Hide/StyleChange → hide
  *               ParentChange     → update（重挂父级 + 贴合 + 显隐）
  *               Show             → update + show
  *               PaletteChange    → setPalette(目标调色板)
- *               ZOrderChange     → raise
+ *               ZOrderChange     → stackUnder(目标)（非 above 路径）
  *               Destroy          → setWidget(NULL)（本框架用 destroyed 信号）
  *             XWidget_sendEvent 已按 Qt QCoreApplication::notify 口径先跑
  *             事件过滤器，框架内部派发的 Move/Resize/Show/Hide/
@@ -65,6 +67,49 @@ static void xfocusframe_margins(const XFocusFrame* self, int* hmargin,
     if (vmargin) *vmargin = v;
 }
 
+/** @brief 应用焦点框环带遮罩（对标 Qt 缺省风格 SH_FocusFrame_Mask）。
+ * @details qfocusframe.cpp:68-72 在 setGeometry 之后按
+ *          `style()->styleHint(SH_FocusFrame_Mask, &opt, q, &mask)` 设
+ *          `q->setMask(mask.region)`；QCommonStyle 的实现
+ *          （qcommonstyle.cpp:5236-5243）是
+ *          `region = widget->rect() - widget->rect().adjusted(hmargin,
+ *          vmargin, -hmargin, -vmargin)` —— 即框体矩形减去内缩后的中心
+ *          矩形 = 2×hmargin / 2×vmargin 的环带。X 的风格族没有
+ *          FocusFrame 两条 styleHint（XStyleOption.h 无
+ *          SH_FocusFrame_Mask/AboveWidget，全库无 XStyleHintReturn），
+ *          与 Qt 缺省风格（QCommonStyle 返回环带、SH_FocusFrame_
+ *          AboveWidget=false）等价 ⇒ 直接按缺省公式落地。内缩后宽度或
+ *          高度非正（框体过小/边距过大）时不减——遮罩即整幅矩形，与 Qt
+ *          「QRect::adjusted 出来为空区域 ⇒ operator-= 不扣任何东西」同
+ *          口径。 */
+static void xfocusframe_applyMask(XFocusFrame* self, int width, int height,
+                                  int hmargin, int vmargin)
+{
+    XRegion ring;
+    XRegion inner;
+    XRect full;
+    XRect innerRect;
+    int innerW;
+    int innerH;
+    if (!self || width <= 0 || height <= 0) return;
+    XRegion_init(&ring);
+    XRegion_init(&inner);
+    XRect_init(&full, 0, 0, width, height);
+    XRegion_addRect(&ring, &full);
+    innerW = width - 2 * hmargin;
+    innerH = height - 2 * vmargin;
+    if (innerW > 0 && innerH > 0) {
+        XRect_init(&innerRect, hmargin, vmargin, innerW, innerH);
+        XRegion_addRect(&inner, &innerRect);
+        /* 结果写回 ring：XRegion_subtracted 先把 self 复制到内部 current
+           再提交 out，out==self 别名安全。 */
+        XRegion_subtracted(&ring, &inner, &ring);
+    }
+    XWidget_setMask((XWidget*)self, &ring);
+    XRegion_deinit(&inner);
+    XRegion_deinit(&ring);
+}
+
 /** @brief 按目标当前几何贴合（对标 QFocusFramePrivate::updateSize，
  *         qfocusframe.cpp:60-81：geom = widget 几何外扩样式边距）。 */
 static void xfocusframe_updateSize(XFocusFrame* self)
@@ -84,12 +129,14 @@ static void xfocusframe_updateSize(XFocusFrame* self)
     if (geom.height < 1) geom.height = 1;
     /* 几何不变即早退（qfocusframe.cpp:76-78 `if (q->geometry() == geom)
      * return;`）——Move/Resize 事件里本函数会被反复调用，同值
-     * setGeometry 会白白走一遍边界/事件流程。 */
+     * setGeometry 会白白走一遍边界/事件流程。遮罩只在几何变化时重算
+     * （Qt 同序：setMask 在早退之后）。 */
     cur = XWidget_geometry((const XWidget*)self);
     if (cur.x == geom.x && cur.y == geom.y &&
         cur.width == geom.width && cur.height == geom.height)
         return;
     XWidget_setGeometryRect((XWidget*)self, &geom);
+    xfocusframe_applyMask(self, geom.width, geom.height, hmargin, vmargin);
 }
 
 /** @brief 重挂父级并按目标几何/显隐同步（对标 QFocusFramePrivate::
@@ -119,9 +166,18 @@ static void xfocusframe_update(XFocusFrame* self)
         XRect frameGeom = XWidget_geometry((const XWidget*)self);
         showFrame = XRect_intersects(&parentRect, &frameGeom) != 0;
     }
-    if (showFrame)
-        XWidget_show((XWidget*)self); /* 框浮于目标上方（对标 raise）。 */
-    else
+    if (showFrame) {
+        /* 非 above 路径：框体压在**目标之下**（qfocusframe.cpp:37-44
+         * `q->setParent(frameParent); updateSize(); if (...) {
+         * if (showFrameAboveWidget) q->raise(); else q->stackUnder(widget);
+         * q->show(); }`）。X 无 above-widget 通道（SH_FocusFrame_Above
+         * Widget 缺省 false，且 X 的风格族无该 hint），按缺省非 above
+         * 路径 stackUnder——先压到目标之下再显示，避免焦点框盖住目标的
+         * 内容/焦点描边。stackUnder 只对本控件发 ZOrderChange（不会回灌
+         * 目标的过滤器）。 */
+        XWidget_stackUnder((XWidget*)self, self->m_widget);
+        XWidget_show((XWidget*)self);
+    } else
         XWidget_hide((XWidget*)self);
     XWidget_update((XWidget*)self);
 }
@@ -178,8 +234,13 @@ static bool VXFocusFrame_eventFilter(XObject* object, XObject* watched,
         }
         break;
     case XEVENT_TYPE_Z_ORDER_CHANGE:
-        /* qfocusframe.cpp:275-279：框体始终压在目标之上。 */
-        XWidget_raise((XWidget*)ff);
+        /* qfocusframe.cpp:275-279：
+         *   `if (style()->styleHint(SH_FocusFrame_AboveWidget, nullptr, this))
+         *        raise(); else stackUnder(d->widget);`
+         * X 的风格族无该 hint、缺省语义即非 above（QCommonStyle 返回
+         * false，qcommonstyle.cpp:5320-5322）⇒ 恒 stackUnder 目标，而不是
+         * 压在目标之上（此前恒 raise：焦点框会盖住目标内容）。 */
+        XWidget_stackUnder((XWidget*)ff, ff->m_widget);
         break;
     default:
         break;

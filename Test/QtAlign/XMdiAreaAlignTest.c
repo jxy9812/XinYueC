@@ -733,11 +733,17 @@ XQ_TEST(XMdiArea, tabbedViewBuildsTabBarAndSyncs)
     XQ_CHECK(XMdiArea_activeSubWindow(area) == sw2);
     before = XWidget_geometry((XWidget*)sw2);
 
-    /* 建条前的属性：装配时下发（Qt setViewMode 建条四连发）。 */
+    /* 建条前的属性：装配时下发（Qt setViewMode 建条四连发）。
+     * [2026-11-22 口径变更] setTabShape 存的是 QTabWidget::TabShape
+     * （0=Rounded / 1=Triangular），下发页签条前经
+     * XTabBar_shapeFromTabShapePosition(shape, position) 映射；旧断言
+     * setTabShape(4) 是直接把 QTabBar::Shape 喂进来的历史口径（新映射
+     * 会把它当非法 TabShape 回落 RoundedNorth=0）。此处改用
+     * Triangular(1) + 缺省 North ⇒ 期望 QTabBar::Shape=4。 */
     XMdiArea_setTabsClosable(area, true);
     XMdiArea_setTabsMovable(area, true);
     XMdiArea_setDocumentMode(area, true);
-    XMdiArea_setTabShape(area, 4);
+    XMdiArea_setTabShape(area, 1);
     XMdiArea_setViewMode(area, XMdiAreaViewMode_TabbedView);
     XQ_EQ_I64(XMdiArea_viewMode(area), XMdiAreaViewMode_TabbedView);
 
@@ -841,6 +847,195 @@ XQ_TEST(XMdiArea, tabbedViewBuildsTabBarAndSyncs)
 }
 #endif /* XTABBAR_ON */
 
+/* ==================== ⑫b Tabbed 视图最大化状态（6380） ================= */
+/* Qt 6.8.3 qmdiarea.cpp:1552-1570（setViewMode 的 Tabbed 分支）：进
+ * 页签视图时若当前子窗已最大化先 showNormal，置 viewMode 后按
+ * DontMaximizeSubWindowOnActivation 决定是否 showMaximized；
+ * qmdiarea.cpp:1587-1591（SubWindowView 分支）：切回子窗视图对最大化
+ * 的当前子窗 showNormal。页签激活转移由 qmdiarea.cpp:1017-1024 的
+ * showActiveWindowMaximized 语义覆盖。 */
+
+#if XTABBAR_ON
+XQ_TEST(XMdiArea, tabbedViewMaximizesCurrentSubWindow)
+{
+    XMdiArea* area = XMdiArea_create(NULL, 0);
+    XMdiSubWindow* sw1;
+    XMdiSubWindow* sw2;
+    XQ_REQUIRE(area != NULL);
+    XWidget_setGeometry((XWidget*)area, 0, 0, 640, 480);
+    sw1 = XMdiArea_addSubWindow(area, XWidget_create(NULL, 0));
+    sw2 = XMdiArea_addSubWindow(area, XWidget_create(NULL, 0));
+    XQ_REQUIRE(sw1 != NULL && sw2 != NULL);
+    XQ_CHECK(XMdiArea_activeSubWindow(area) == sw2);
+    XQ_CHECK(!XWidget_isMaximized((XWidget*)sw2));
+
+    /* 进 TabbedView：当前（活动）子窗 showMaximized。 */
+    XMdiArea_setViewMode(area, XMdiAreaViewMode_TabbedView);
+    XQ_CHECK(XWidget_isMaximized((XWidget*)sw2));
+    /* 非活动子窗不跟着升格（只有当前页铺满）。 */
+    XQ_CHECK(!XWidget_isMaximized((XWidget*)sw1));
+
+    /* 切回 SubWindowView：因此最大化的当前窗 showNormal。 */
+    XMdiArea_setViewMode(area, XMdiAreaViewMode_SubWindowView);
+    XQ_CHECK(!XWidget_isMaximized((XWidget*)sw2));
+    XQ_CHECK(!XWidget_isMaximized((XWidget*)sw1));
+    /* P3-53 几何快照回放仍生效（最大化期间几何未污染退出后的窗口）。 */
+    XQ_CHECK(XWidget_width((XWidget*)sw2) < 640);
+
+    XClassDelete((XClass*)area);
+}
+
+XQ_TEST(XMdiArea, tabbedViewRespectsDontMaximizeOption)
+{
+    XMdiArea* area = XMdiArea_create(NULL, 0);
+    XMdiSubWindow* sw1;
+    XMdiSubWindow* sw2;
+    XQ_REQUIRE(area != NULL);
+    XWidget_setGeometry((XWidget*)area, 0, 0, 640, 480);
+    sw1 = XMdiArea_addSubWindow(area, XWidget_create(NULL, 0));
+    sw2 = XMdiArea_addSubWindow(area, XWidget_create(NULL, 0));
+    XQ_REQUIRE(sw1 != NULL && sw2 != NULL);
+
+    /* 选项置位：进 Tabbed 不最大化（qmdiarea.cpp:1563-1565）。 */
+    XMdiArea_setOption(
+        area, XMdiAreaAreaOption_DontMaximizeSubWindowOnActivation, true);
+    XMdiArea_setViewMode(area, XMdiAreaViewMode_TabbedView);
+    XQ_EQ_I64(XMdiArea_viewMode(area), XMdiAreaViewMode_TabbedView);
+    XQ_CHECK(!XWidget_isMaximized((XWidget*)sw2));
+    XQ_CHECK(!XWidget_isMaximized((XWidget*)sw1));
+
+    /* 选项清除后，页签激活转移同样升格新活动窗（Qt
+     * showActiveWindowMaximized 语义；本实现补页签视图直接分支）。 */
+    XMdiArea_setOption(
+        area, XMdiAreaAreaOption_DontMaximizeSubWindowOnActivation, false);
+    XMdiArea_setActiveSubWindow(area, sw1);
+    XQ_CHECK(XMdiArea_activeSubWindow(area) == sw1);
+    XQ_CHECK(XWidget_isMaximized((XWidget*)sw1));
+    XQ_CHECK(!XWidget_isMaximized((XWidget*)sw2));
+
+    /* 退出页签视图恢复非最大化。 */
+    XMdiArea_setViewMode(area, XMdiAreaViewMode_SubWindowView);
+    XQ_CHECK(!XWidget_isMaximized((XWidget*)sw1));
+
+    XClassDelete((XClass*)area);
+}
+
+/* ==================== ⑫c 页签形状映射 + West/East 竖排（6388/6390） ==== */
+/* Qt 6.8.3 qtabwidget.cpp:1421-1435 `_q_tb_tabBarShapeFrom`：
+ * TabShape(0=Rounded/1=Triangular) × TabPosition(0=N/1=S/2=W/3=E)
+ * → QTabBar::Shape 0..7（Triangular 4..7），非法方位回落 0；
+ * qmdiarea.cpp:1540/1657-1667 在 setViewMode/setTabShape/setTabPosition
+ * 后都经该映射下发页签条并重算 updateTabBarGeometry
+ * （qmdiarea.cpp:1614-1658：West/East 为竖排条带，条厚 =
+ * tabBarSizeHint.width()）。 */
+
+XQ_TEST(XMdiArea, tabShapeMapsThroughTabPosition)
+{
+    XMdiArea* area = XMdiArea_create(NULL, 0);
+    XTabBar* bar;
+    XQ_REQUIRE(area != NULL);
+    XWidget_setGeometry((XWidget*)area, 0, 0, 640, 480);
+    XQ_REQUIRE(XMdiArea_addSubWindow(area, XWidget_create(NULL, 0)) != NULL);
+    XMdiArea_setViewMode(area, XMdiAreaViewMode_TabbedView);
+    bar = xmaTestFindTabBar((XWidget*)area);
+    XQ_CHECK_PTR(bar);
+    if (!bar) {
+        XClassDelete((XClass*)area);
+        return;
+    }
+
+    /* 缺省 Rounded + North ⇒ RoundedNorth=0。 */
+    XQ_EQ_I64(XTabBar_shape(bar), 0);
+    /* Triangular 不能直接当 QTabBar::Shape 下发（1 会变成 RoundedSouth）：
+     * 映射后 North=4、South=5、West=6、East=7。 */
+    XMdiArea_setTabShape(area, 1);
+    XQ_EQ_I64(XTabBar_shape(bar), 4);
+    XMdiArea_setTabPosition(area, 1);
+    XQ_EQ_I64(XTabBar_shape(bar), 5);
+    XMdiArea_setTabPosition(area, 2);
+    XQ_EQ_I64(XTabBar_shape(bar), 6);
+    XMdiArea_setTabPosition(area, 3);
+    XQ_EQ_I64(XTabBar_shape(bar), 7);
+    /* Rounded + East ⇒ RoundedEast=3。 */
+    XMdiArea_setTabShape(area, 0);
+    XQ_EQ_I64(XTabBar_shape(bar), 3);
+    /* 非法方位回落 RoundedNorth=0（即使 TabShape=Triangular，Qt 同）。 */
+    XMdiArea_setTabShape(area, 1);
+    XMdiArea_setTabPosition(area, 9);
+    XQ_EQ_I64(XTabBar_shape(bar), 0);
+    XQ_EQ_I64(XTabBar_shapeFromTabShapePosition(1, 9), 0);
+
+    XClassDelete((XClass*)area);
+}
+
+XQ_TEST(XMdiArea, tabPositionWestEastLaysVerticalBar)
+{
+    XMdiArea* area = XMdiArea_create(NULL, 0);
+    XMdiSubWindow* sw;
+    XTabBar* bar;
+    XRect contents;
+    XQ_REQUIRE(area != NULL);
+    XWidget_setGeometry((XWidget*)area, 0, 0, 640, 480);
+    sw = XMdiArea_addSubWindow(area, XWidget_create(NULL, 0));
+    XQ_REQUIRE(sw != NULL);
+    XMdiArea_setViewMode(area, XMdiAreaViewMode_TabbedView);
+    bar = xmaTestFindTabBar((XWidget*)area);
+    XQ_CHECK_PTR(bar);
+    if (!bar) {
+        XClassDelete((XClass*)area);
+        return;
+    }
+    contents = XWidget_contentsRect((XWidget*)area);
+
+    /* West：竖排形状 RoundedWest=2，条带贴左、视口左边距让位。 */
+    XMdiArea_setTabPosition(area, 2);
+    {
+        XMargins m = XAbstractScrollArea_viewportMargins(
+            (const XAbstractScrollArea*)area);
+        XRect g = XWidget_geometry((XWidget*)bar);
+        XQ_EQ_I64(XTabBar_shape(bar), 2);
+        XQ_CHECK_MSG(m.left > 0, "west left=%d", m.left);
+        XQ_EQ_I64(m.top, 0);
+        XQ_EQ_I64(g.x, contents.x);
+        XQ_EQ_I64(g.width, m.left);
+        XQ_EQ_I64(g.height, contents.height);
+        /* 活动子窗铺满让位后的视口（宽度随之收窄）。 */
+        {
+            XWidget* viewport = XAbstractScrollArea_viewport(
+                (XAbstractScrollArea*)area);
+            XQ_CHECK_PTR(viewport);
+            if (viewport)
+                XQ_EQ_I64(XWidget_width((XWidget*)sw),
+                          XWidget_width(viewport));
+        }
+    }
+
+    /* East：竖排形状 RoundedEast=3，条带贴右、视口右边距让位。 */
+    XMdiArea_setTabPosition(area, 3);
+    {
+        XMargins m = XAbstractScrollArea_viewportMargins(
+            (const XAbstractScrollArea*)area);
+        XRect g = XWidget_geometry((XWidget*)bar);
+        XQ_EQ_I64(XTabBar_shape(bar), 3);
+        XQ_CHECK_MSG(m.right > 0, "east right=%d", m.right);
+        XQ_EQ_I64(m.left, 0);
+        XQ_EQ_I64(g.x + g.width, contents.x + contents.width);
+        XQ_EQ_I64(g.width, m.right);
+        XQ_EQ_I64(g.height, contents.height);
+    }
+
+    /* Triangular 竖排：West=6 / East=7（同一映射，setTabShape 生效）。 */
+    XMdiArea_setTabShape(area, 1);
+    XQ_CHECK(XTabBar_shape(bar) == 7);
+    XMdiArea_setTabPosition(area, 2);
+    XQ_CHECK(XTabBar_shape(bar) == 6);
+    XMdiArea_setTabPosition(area, 3);
+    XQ_CHECK(XTabBar_shape(bar) == 7);
+
+    XClassDelete((XClass*)area);
+}
+#endif /* XTABBAR_ON */
+
 /* ==================== ⑬ 背景色/画刷（P3-54） =========================== */
 /* Qt setBackground(const QBrush&) + paintEvent `fillRect(exposedRect,
  * d->background)`（qmdiarea.cpp:2669-2675）。X：便捷 ARGB 视图 +
@@ -894,6 +1089,50 @@ XQ_TEST(XMdiArea, backgroundBrushAndColor)
     XWidget_repaint((XWidget*)area);
     XMdiArea_setBackground(area, 0);
     XWidget_repaint((XWidget*)area);
+
+    XClassDelete((XClass*)area);
+}
+
+/**
+ * @brief currentSubWindow 在无活动窗时回退到最近激活子窗。
+ * @details 对标 qmdiarea.cpp:1761-1779：`active` 为空时，若区域自身
+ *          处于激活态且未最小化 ⇒ NULL；否则返回激活历史首项。旧实现
+ *          与 activeSubWindow 完全同义（直接返 m_active），漏回退分支。
+ */
+XQ_TEST(XMdiArea, currentSubWindowFallsBackToHistory)
+{
+    XMdiArea* area = XMdiArea_create(NULL, 0);
+    XWidget* c1 = NULL;
+    XWidget* c2 = NULL;
+    XMdiSubWindow* sw1 = NULL;
+    XMdiSubWindow* sw2 = NULL;
+    XQ_REQUIRE(area != NULL);
+
+    /* 空区域：无活动窗 ⇒ NULL（Qt childWindows 为空分支）。 */
+    XQ_CHECK(XMdiArea_currentSubWindow(area) == NULL);
+
+    c1 = XWidget_create(NULL, 0);
+    c2 = XWidget_create(NULL, 0);
+    XQ_REQUIRE(c1 != NULL && c2 != NULL);
+    sw1 = XMdiArea_addSubWindow(area, c1);
+    sw2 = XMdiArea_addSubWindow(area, c2);
+    XQ_REQUIRE(sw1 != NULL && sw2 != NULL);
+
+    /* 有活动窗：current == active。 */
+    XQ_CHECK(XMdiArea_activeSubWindow(area) == sw2);
+    XQ_CHECK(XMdiArea_currentSubWindow(area) == sw2);
+
+    /* 取消活动：未 show 的区域 isActiveWindow=false ⇒ 按 Qt 回退到
+     * 最近激活子窗（历史首项 = sw2）。 */
+    XMdiArea_setActiveSubWindow(area, NULL);
+    XQ_CHECK(XMdiArea_activeSubWindow(area) == NULL);
+    XQ_CHECK(XMdiArea_currentSubWindow(area) == sw2);
+
+    /* 重新激活 sw1 再失活 ⇒ 回退目标随激活历史更新为 sw1。 */
+    XMdiArea_setActiveSubWindow(area, sw1);
+    XMdiArea_setActiveSubWindow(area, NULL);
+    XQ_CHECK(XMdiArea_activeSubWindow(area) == NULL);
+    XQ_CHECK(XMdiArea_currentSubWindow(area) == sw1);
 
     XClassDelete((XClass*)area);
 }

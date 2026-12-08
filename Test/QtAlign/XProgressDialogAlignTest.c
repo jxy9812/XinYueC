@@ -256,15 +256,17 @@ XQ_TEST(XProgressDialog, cancelAndReset)
     XQ_CHECK(!XProgressDialog_wasCanceled(pd));
     XQ_CHECK(!XWidget_isVisible((XWidget*)pd));
 
-    /* cancel：发射 canceled()、置 wasCanceled、复位（值 -1）并**无条件
-     * 隐藏**（Qt 实测 autoClose=false 时 cancel 仍隐藏——forceHide）。 */
+    /* cancel：**不发射 canceled()**（Qt qprogressdialog.cpp:580-587），
+     * 置 wasCanceled、复位（值 -1）并**无条件隐藏**（Qt 实测
+     * autoClose=false 时 cancel 仍隐藏——forceHide）。信号由取消按钮
+     * 点击 / Escape 快捷键发出（childWidgets 用例锁点击链路）。 */
     XProgressDialog_setAutoClose(pd, false);
     XProgressDialog_setValue(pd, 70);
     XWidget_show((XWidget*)pd);
     XQ_CHECK(XWidget_isVisible((XWidget*)pd));
     pd_canceled = 0;
     XProgressDialog_cancel(pd);
-    XQ_EQ_I64(pd_canceled, 1);
+    XQ_EQ_I64(pd_canceled, 0);
     XQ_CHECK(XProgressDialog_wasCanceled(pd));
     XQ_CHECK(!XWidget_isVisible((XWidget*)pd));
     XQ_EQ_I64(XProgressDialog_value(pd), -1);
@@ -439,8 +441,10 @@ XQ_TEST(XProgressDialog, setValueEarlyShowAndModalPump)
                           XSignal(XProgressDialog_canceled_signal),
                           (XObject*)pd, pd_queuedCanceledSlot,
                           XConnectionType_Queued);
-        /* 排队一枚 canceled（Queued 连接此刻不派发）。 */
-        XProgressDialog_cancel(pd);
+        /* 排队一枚 canceled（Queued 连接此刻不派发）。注意 2026-11-23 C1
+         * 起 cancel() 不再发射信号（对齐 Qt），这里直接经信号入口发射，
+         * 只测「Queued 事件在 setValue 泵队列时派发」这一条通路。 */
+        XProgressDialog_canceled_signal(pd);
         XQ_EQ_I64(pd_queuedCanceled, 0);
         /* forceShow 置 shownOnce（cancel 已复位）；隐藏态不影响泵。 */
         XProgressDialog_forceShow(pd);

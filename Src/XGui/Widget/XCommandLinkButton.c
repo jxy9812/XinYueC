@@ -343,12 +343,14 @@ static XSize VXCommandLinkButton_minimumSizeHint(const XWidget* self)
  *             借占位文本口径），m_icon 借 XAbstractButton 的 XIcon 值
  *             成员。@note Qt 的 menuOpen→Sunken 分支未承载：XPushButton
  *             无菜单打开镜像位（弹出路径只在按压置 down）。
- * @note       本库不公开本函数（XCommandLinkButton 无子类、无样式外
- *             消费方），供 drawContents 样式分支使用；对标 Qt protected
- *             initStyleOption 的形状（XFrame/XLineEdit/XProgressBar
- *             公开先例按「子类可覆写」裁剪）。
+ * @note       **本函数按 Qt 的可见性公开**（Qt 6.8
+ *             qcommandlinkbutton.h:36 的 initStyleOption 声明在 public
+ *             段内，Qt 的 QCommandLinkButton::initStyleOption 是
+ *             public virtual 覆写点，样式子类可覆写）。C 侧无虚表，
+ *             以具名公开函数表达（XFrame/XLineEdit/XProgressBar 的
+ *             X*_initStyleOption 同款公开先例）。
  */
-static void commandlink_initStyleOption(const XCommandLinkButton* self,
+void XCommandLinkButton_initStyleOption(const XCommandLinkButton* self,
                                         XStyleOptionButton* option)
 {
     const XAbstractButton* ab;
@@ -377,9 +379,13 @@ static void commandlink_initStyleOption(const XCommandLinkButton* self,
         option->m_base.m_state |= XStyleState_On;
     if (!self->m_base.m_flat && !ab->m_down)
         option->m_base.m_state |= XStyleState_Raised;
-    /* text/icon/iconSize（qpushbutton.cpp:406-408）。 */
+    /* text/icon/iconSize（qpushbutton.cpp:406-408）。
+       m_base.m_text 是扁平样式层（XStyleOption 通用文本槽）的消费入口，
+       派生 m_text 是 Qt QStyleOptionButton::text 的形状位（Qt 侧
+       QStyleOption 基类无 text 成员）；两者同源同值。 */
     option->m_base.m_text =
         ab->m_text ? XString_toUtf8(ab->m_text) : NULL;
+    option->m_text = option->m_base.m_text;
     option->m_icon = (XIcon*)&ab->m_icon;
     option->m_iconSize = commandlink_iconSize(self);
 }
@@ -433,17 +439,19 @@ void XCommandLinkButton_drawContents(XCommandLinkButton* self,
     if (XWidget_style((const XWidget*)self) != NULL) {
         /* Fusion/公共风格接管：面板走 CE_PushButton（xcs 内部画
          * PE_PanelButtonCommand 悬停渐变/按下反转 + 焦点框），标题/
-         * 描述/图标保留本控件绘制。选项经 commandlink_initStyleOption
-         * 填充（P3-02，对标 QCommandLinkButton::paintEvent 先
-         * initStyleOption 再绘制的调用序，qcommandlinkbutton.cpp:276-
-         * 282）；text/icon 置空由本控件自绘（Qt 同款
-         * option.text=QString(); option.icon=QIcon()）。 */
+         * 描述/图标保留本控件绘制。选项经
+         * XCommandLinkButton_initStyleOption 填充（P3-02，对标
+         * QCommandLinkButton::paintEvent 先 initStyleOption 再绘制的
+         * 调用序，qcommandlinkbutton.cpp:276-282）；text/icon 置空由
+         * 本控件自绘（Qt 同款 option.text=QString();
+         * option.icon=QIcon()，qcommandlinkbutton.cpp:328-329）。 */
         XStyle* style = XWidget_style((const XWidget*)self);
         XStyleOptionButton opt;
-        commandlink_initStyleOption(self, &opt);
+        XCommandLinkButton_initStyleOption(self, &opt);
         opt.m_base.m_text = NULL;
         opt.m_base.m_icon = NULL;
         opt.m_icon = NULL;
+        opt.m_text = NULL;
         XStyle_drawControl_base(style, XStyleCE_PushButton, &opt.m_base,
                                 painter, (XWidget*)self);
         goto xcl_style_label;

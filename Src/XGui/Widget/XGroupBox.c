@@ -14,6 +14,9 @@
  *               点击标题区切换勾选状态并发射 clicked/toggled，未勾选
  *               时递归禁用子控件（对标 _q_setChildrenEnabled）。
  *             标题对齐仅水平分量（Left/HCenter/Right）。
+ *             [局部刷新 2026-11-22] paintEvent 消费 PAINT 矩形（裁剪收口
+ *             + 按元素矩形相交跳过）；标题类 setter 的标脏收窄到标题带，
+ *             与整幅绘制的像素结果逐位一致。
  * @author     XinYueC 团队
  ******************************************************************************/
 #if XGUI_ON
@@ -30,6 +33,7 @@
 #include "XWidget_Protected.h"
 #include "XMemory.h"
 #include "XEvent.h"
+#include "XWindowEvent.h" /* [局部刷新 2026-11-22] XPaintEvent_rect（PAINT 矩形）。 */
 #include "XCoreApplication.h"
 #include "XColor.h"
 #include "XVector.h"
@@ -59,6 +63,10 @@
 #define XGROUPBOX_CHECKBOX_GAP 4
 /* 标题内容（勾选框/文本）相对控件左缘的起点（像素） */
 #define XGROUPBOX_CONTENT_LEFT 6
+/* 标题带墨迹外扩（像素）：标题文本按真实字体基线绘制，字形可能越过
+ * 14px 文本行 1~2px；标题带的「绘制门禁/标脏」范围据此外扩，保证局部
+ * 刷新不把越界字形留在脏区外（不参与绘制几何，只影响退化判断）。 */
+#define XGROUPBOX_TITLE_INK_SLOP 2
 
 /* ==================== 内部辅助 ==================== */
 
@@ -189,6 +197,90 @@ static XRect xgroupbox_titleTextRect(const XGroupBox* self)
     return r;
 }
 
+/** @brief 局部矩形是否与 dirty 相交（dirty=NULL 表示整幅绘制）。
+ *  @details 局部刷新的元素级跳过判据：**只有元素的完整墨迹矩形与 dirty
+ *           不相交时才允许跳过**；相交即整元素照旧落墨，由 PAINT 裁剪把
+ *           像素收口在脏区内。这样绘制顺序/参数与整幅路径完全相同，
+ *           脏区内像素必然逐位一致。 */
+static bool xgroupbox_rectHits(const XRect* rect, const XRect* dirty)
+{
+    if (!rect) return false;
+    return !dirty || XRect_intersects(rect, dirty);
+}
+
+/** @brief 标题带（含外扩）矩形：标题文本/勾选框/上框线所在横带。
+ *  @details 复用绘制几何（标题带高度 = xgroupbox_titleHeight，勾选框/
+ *           文本矩形都在其内），仅纵向加 XGROUPBOX_TITLE_INK_SLOP 覆盖
+ *           字形越界；宽度取控件全宽（标题可左/中/右对齐）。
+ *           标题类 setter 的标脏与绘制门禁经 xgroupbox_titleInkRect
+ *           在本带区基础上再并入文本实测墨迹。 */
+static XRect xgroupbox_titleBandRect(const XGroupBox* self)
+{
+    XRect r;
+    int titleH;
+    int w;
+
+    XMemset(&r, 0, sizeof(r));
+    if (!self) return r;
+    titleH = xgroupbox_titleHeight(self);
+    if (titleH <= 0) return r;
+    w = XWidget_width((XWidget*)self);
+    XRect_init(&r, 0, 0, w, titleH + XGROUPBOX_TITLE_INK_SLOP);
+    return r;
+}
+
+/** @brief 标题墨迹矩形：标题带 ∪ 标题文本实测墨迹（含字体基线外扩）。
+ *  @details 标题带高度是编译期常量（14px 文本行 + 2px 间距），字号放大
+ *           后字形会越出该带；局部刷新若只按带区判相交，越界字形会被
+ *           留在脏区外。这里用**绘制同源几何**（xgroupbox_titleTextRect
+ *           的基线 = tr.y + tr.height - 2）配 XPainter_textAscent/Descent
+ *           实测墨迹，与带区求并——常见字号并集仍只是顶部约 20px 的
+ *           横带，不退回整控件。 */
+static XRect xgroupbox_titleInkRect(const XGroupBox* self)
+{
+    XRect out;
+    const char* text;
+    if (!self) {
+        XMemset(&out, 0, sizeof(out));
+        return out;
+    }
+    out = xgroupbox_titleBandRect(self);
+    if (out.height <= 0) return out;
+    text = xgroupbox_titleText(self);
+    if (text[0] != '\0') {
+        XFont font = XWidget_font((XWidget*)self);
+        XRect tr = xgroupbox_titleTextRect(self);
+        int baseline = tr.y + tr.height - 2; /* 与 drawControl 的 drawText 同源。 */
+        int asc = XPainter_textAscent(&font);
+        int desc = XPainter_textDescent(&font);
+        int w = XPainter_textWidth(&font, text);
+        XRect ink;
+        if (asc + desc <= 0) { asc = 14; desc = 4; }
+        /* 左右/上下各留 1px 覆盖字形盒取整与抗锯齿溢出。 */
+        XRect_init(&ink, tr.x, baseline - asc - 1,
+                   (w > 0 ? w : tr.width) + 2, asc + desc + 2);
+        out = XRect_united(&out, &ink);
+        XClassDeinit(&font);
+    }
+    return out;
+}
+
+/** @brief 标题类 setter 脏区收窄：只标脏标题墨迹区；无标题带时回落整控件。
+ *  @details 标题类 setter（文本/对齐/勾选标记）只改变标题带内的墨迹；
+ *           框线几何只由 titleH/flat 决定（二者不变时框线像素不变）⇒
+ *           无需整控件重绘。标题带高度为 0（无标题且不可勾选）说明本
+ *           控件没有可见标题墨迹，回落 update() 保持既有语义。 */
+static void xgroupbox_updateTitleBand(XGroupBox* self)
+{
+    XRect band;
+    if (!self) return;
+    band = xgroupbox_titleInkRect(self);
+    if (band.width > 0 && band.height > 0)
+        XWidget_updateRect((XWidget*)self, &band);
+    else
+        XWidget_update((XWidget*)self);
+}
+
 /** @brief 判断局部坐标是否落在「可点击切换勾选」区。
  *  @details 对标 QGroupBox::mousePressEvent / mouseReleaseEvent
  *           （qgroupbox.cpp:667-729）：`hitTestComplexControl(CC_GroupBox)`
@@ -251,13 +343,17 @@ static void xgroupbox_emitBool(XGroupBox* self, size_t signal, bool value)
 
 /* ==================== 绘制 ==================== */
 
-/**
- * @brief      绘制边框 + 标题（标题以 Base 底色挖空边框线）。
- * @param      self    分组框对象。
- * @param      painter 画笔（已绑定绘制图像并应用平移/裁剪）。
- * @return     无返回值。
+/** @brief 绘制边框 + 标题（标题以 Base 底色挖空边框线）。
+ *  @param self    分组框对象。
+ *  @param painter 画笔（已绑定绘制图像并应用平移/裁剪）。
+ *  @param dirty   脏区矩形（局部坐标；NULL=整幅绘制，与旧路径逐位一致）。
+ *  @details 元素级跳过只改变「画不画」，不改变任何绘制参数与先后顺序；
+ *           相交元素整段照画、由调用方设置的 PAINT 裁剪收口。因此
+ *           脏区内像素与 dirty=NULL 的整幅绘制逐位相同。
  */
-void XGroupBox_drawControl(const XGroupBox* self, XPainter* painter)
+static void xgroupbox_drawControlDirty(const XGroupBox* self,
+                                       XPainter* painter,
+                                       const XRect* dirty)
 {
     XRect r = XWidget_rect((XWidget*)self);
     uint32_t base;
@@ -279,7 +375,11 @@ void XGroupBox_drawControl(const XGroupBox* self, XPainter* painter)
 #if XSTYLE_ON
     if (XWidget_style((const XWidget*)self) != NULL) {
         /* Fusion/公共风格接管：分组框整体走 CC_GroupBox（镂空边框 +
-         * 标题 + 勾选框完整复刻）。 */
+         * 标题 + 勾选框完整复刻）。**样式路径不做元素级跳过**——样式实现
+         * 可能不止边框/标题/指示器（QSS 样式会给整个 m_rect 画背景/边框，
+         * 见 VXStyleSheetStyle_drawComplexControl），按「边框带」门禁会漏
+         * 掉内容区墨迹；拆样式内部实现又会随样式漂移 ⇒ 整段绘制、由
+         * PAINT 裁剪收口（脏区内像素与整幅一致，脏区外不落墨）。 */
         XStyle* style = XWidget_style((const XWidget*)self);
         XStyleOption opt;
         XStyleOption_init(&opt, XStyleCC_GroupBox);
@@ -322,7 +422,8 @@ void XGroupBox_drawControl(const XGroupBox* self, XPainter* painter)
         int rightStart;
         if (text[0] == '\0') {
             XRect line = { r.x, midY, r.width, 1 };
-            XPainter_fillRect(painter, &line, dark);
+            if (xgroupbox_rectHits(&line, dirty))
+                XPainter_fillRect(painter, &line, dark);
         } else {
             XRect tr = xgroupbox_titleTextRect(self);
             /* 左侧短线止于勾选框（可勾选时）或文本前；右侧从文本后开始。 */
@@ -332,14 +433,16 @@ void XGroupBox_drawControl(const XGroupBox* self, XPainter* painter)
             {
                 XRect line = { r.x, midY,
                                (leftEnd > r.x) ? (leftEnd - r.x) : 0, 1 };
-                XPainter_fillRect(painter, &line, dark);
+                if (xgroupbox_rectHits(&line, dirty))
+                    XPainter_fillRect(painter, &line, dark);
             }
             rightStart = r.x + tr.x + tr.width + 2;
             {
                 XRect line = { rightStart, midY,
                                (rightStart < r.x + r.width)
                                    ? (r.x + r.width - rightStart) : 0, 1 };
-                XPainter_fillRect(painter, &line, dark);
+                if (xgroupbox_rectHits(&line, dirty))
+                    XPainter_fillRect(painter, &line, dark);
             }
         }
     } else {
@@ -347,72 +450,94 @@ void XGroupBox_drawControl(const XGroupBox* self, XPainter* painter)
          * 左/右/下三边整段 1px Dark；上边线在标题两侧（起于标题区中部）。 */
         int midY = r.y + titleH / 2;
         XRect left = { r.x, midY, 1, r.y + r.height - midY };
-        XPainter_fillRect(painter, &left, dark);
+        if (xgroupbox_rectHits(&left, dirty))
+            XPainter_fillRect(painter, &left, dark);
         {
             XRect right = { r.x + r.width - 1, midY, 1,
                             r.y + r.height - midY };
-            XPainter_fillRect(painter, &right, dark);
+            if (xgroupbox_rectHits(&right, dirty))
+                XPainter_fillRect(painter, &right, dark);
         }
         {
             XRect bottom = { r.x + 1, r.y + r.height - 1, r.width - 2, 1 };
-            XPainter_fillRect(painter, &bottom, dark);
+            if (xgroupbox_rectHits(&bottom, dirty))
+                XPainter_fillRect(painter, &bottom, dark);
         }
         {
             XRect innerL = { r.x + 1, midY + 1, 1, r.y + r.height - midY - 1 };
-            XPainter_fillRect(painter, &innerL, light);
+            if (xgroupbox_rectHits(&innerL, dirty))
+                XPainter_fillRect(painter, &innerL, light);
         }
         {
             XRect topSeg = { r.x, midY, r.width, 1 };
-            XPainter_fillRect(painter, &topSeg, dark);
+            if (xgroupbox_rectHits(&topSeg, dirty))
+                XPainter_fillRect(painter, &topSeg, dark);
         }
     }
 
     /* 勾选框（可勾选时）：标题带左侧自绘 12px 小勾选框；矩形与命中判定
-     * 同源（xgroupbox_indicatorRect）。画在边框之后，底矩形盖住边框线。 */
+     * 同源（xgroupbox_indicatorRect）。画在边框之后，底矩形盖住边框线。
+     * 指示器全部墨迹（底/四边/对勾线段）都落在 cb 矩形内 ⇒ 以 cb 作
+     * 整块门禁。 */
     if (self->m_checkable) {
         XRect cb = xgroupbox_indicatorRect(self);
         XRect edge;
         cb.x += r.x;
         cb.y += r.y;
-        edge = cb;
-        XPainter_fillRect(painter, &cb, base);          /* 底（覆盖边框线） */
-        edge = cb; edge.height = 1;                     /* 上 Dark */
-        XPainter_fillRect(painter, &edge, dark);
-        edge = cb; edge.width = 1;                      /* 左 Dark */
-        XPainter_fillRect(painter, &edge, dark);
-        edge = cb; edge.x = cb.x + cb.width - 1; edge.width = 1; /* 右 Light */
-        XPainter_fillRect(painter, &edge, light);
-        edge = cb; edge.y = cb.y + cb.height - 1; edge.height = 1; /* 下 Light */
-        XPainter_fillRect(painter, &edge, light);
-        if (self->m_checked) {
-            /* 勾选标记：两段斜线（近似对勾）。 */
-            XPainter_setPen(painter, windowText);
-            XPainter_drawLine(painter, cb.x + 2, cb.y + 6,
-                              cb.x + 5, cb.y + 9);
-            XPainter_drawLine(painter, cb.x + 5, cb.y + 9,
-                              cb.x + 10, cb.y + 3);
+        if (xgroupbox_rectHits(&cb, dirty)) {
+            edge = cb;
+            XPainter_fillRect(painter, &cb, base);      /* 底（覆盖边框线） */
+            edge = cb; edge.height = 1;                 /* 上 Dark */
+            XPainter_fillRect(painter, &edge, dark);
+            edge = cb; edge.width = 1;                  /* 左 Dark */
+            XPainter_fillRect(painter, &edge, dark);
+            edge = cb; edge.x = cb.x + cb.width - 1; edge.width = 1; /* 右 Light */
+            XPainter_fillRect(painter, &edge, light);
+            edge = cb; edge.y = cb.y + cb.height - 1; edge.height = 1; /* 下 Light */
+            XPainter_fillRect(painter, &edge, light);
+            if (self->m_checked) {
+                /* 勾选标记：两段斜线（近似对勾）。 */
+                XPainter_setPen(painter, windowText);
+                XPainter_drawLine(painter, cb.x + 2, cb.y + 6,
+                                  cb.x + 5, cb.y + 9);
+                XPainter_drawLine(painter, cb.x + 5, cb.y + 9,
+                                  cb.x + 10, cb.y + 3);
+            }
         }
     }
 
     /* 标题文本：Base 底色矩形挖空边框线 + WindowText 文本（几何与命中
-     * 判定同源：xgroupbox_titleTextRect）。无标题文本时整段跳过。 */
+     * 判定同源：xgroupbox_titleTextRect）。无标题文本时整段跳过。
+     * 门禁用「标题带（含外扩）」而非窄文本矩形：字形按真实字体基线
+     * 绘制，可能越过 14px 文本行 1~2px；用带区保证越界字形也参与重绘。 */
     if (text[0] != '\0') {
         XRect tr = xgroupbox_titleTextRect(self);
         int backX;
         int backW;
+        bool titleHit = !dirty;
         /* 挖空矩形：可勾选时从勾选框右缘起（覆盖间隔），否则文本左 2px。 */
         backX = self->m_checkable
             ? (r.x + XGROUPBOX_CONTENT_LEFT + XGROUPBOX_CHECKBOX_SIZE)
             : (r.x + tr.x - 2);
         backW = r.x + tr.x + tr.width + 2 - backX;
         if (backW < 0) backW = 0;
-        {
+        if (dirty) {
+            XRect band = xgroupbox_titleInkRect(self);
+            titleHit = XRect_intersects(&band, dirty);
+        }
+        if (titleHit) {
             XRect back = { backX, r.y + tr.y, backW, tr.height };
             XPainter_fillRect(painter, &back, base);
             XPainter_drawText(painter, r.x + tr.x,
                               back.y + tr.height - 2, text, windowText);
         }
     }
+}
+
+/** @brief 公共绘制入口（整幅语义；供既有调用方/调试路径使用）。 */
+void XGroupBox_drawControl(const XGroupBox* self, XPainter* painter)
+{
+    xgroupbox_drawControlDirty(self, painter, NULL);
 }
 
 /* ==================== 虚槽实现 ==================== */
@@ -623,12 +748,22 @@ static void VXGroupBox_keyReleaseEvent(XWidget* self, XEvent* event)
 }
 #endif /* XABSTRACTBUTTON_ON */
 
-/** @brief 绘制事件：在 paintDevice 上平移裁剪后调用 drawControl。 */
+/** @brief 绘制事件：消费 PAINT 矩形，在 paintDevice 上平移裁剪后按脏区
+ *         过滤元素并调用 drawControl。
+ *  @details [局部刷新 2026-11-22] 与框架范式（XFrame/XCheckBox/XLabel）
+ *           同式：`XPaintEvent_rect` 取脏区 → `XPainter_setClipRect`
+ *           （ReplaceClip）收口；元素级跳过只决定「画不画」，不改绘制
+ *           参数与顺序 ⇒ 脏区内像素与整幅绘制逐位一致（回归锁见
+ *           XGroupBoxAlignTest.partialPaintConsumesPaintRect）。 */
 static void VXGroupBox_paintEvent(XWidget* self, XEvent* event)
 {
     XImage* image;
     XPoint offset;
     XPainter painter;
+    XRect dirty;
+#if XPAINTER_CLIP_ON && XWINDOWEVENT_ON
+    XPaintEvent* pe;
+#endif
     if (!self || !event || XEvent_type(event) != XEVENT_TYPE_PAINT) return;
     image = XWidget_paintImage(self);
     if (!image) return;
@@ -640,7 +775,21 @@ static void VXGroupBox_paintEvent(XWidget* self, XEvent* event)
     offset = XWidget_paintOffset(self);
     if (offset.x != 0 || offset.y != 0)
         XPainter_translate(&painter, (float)offset.x, (float)offset.y);
-    XGroupBox_drawControl((XGroupBox*)self, &painter);
+    XMemset(&dirty, 0, sizeof(dirty));
+    {
+        /* dirty 恒为局部坐标（与下方绘制坐标同域）；XPAINTER_CLIP_ON=0
+         * 的裁剪关闭构建里元素级跳过一并关闭（dirty 宽高=0 ⇒ 不传）。 */
+        const XRect* dirtyPtr = NULL;
+#if XPAINTER_CLIP_ON && XWINDOWEVENT_ON
+        pe = (XPaintEvent*)event;
+        dirty = XPaintEvent_rect(pe);
+        XPainter_setClipRect(&painter, &dirty,
+                             XPainterClipOperation_ReplaceClip);
+        if (dirty.width > 0 && dirty.height > 0)
+            dirtyPtr = &dirty;
+#endif
+        xgroupbox_drawControlDirty((XGroupBox*)self, &painter, dirtyPtr);
+    }
     XPainter_end(&painter);
     XPainter_deinit(&painter);
 }
@@ -823,8 +972,21 @@ const char* XGroupBox_title(const XGroupBox* self)
 
 void XGroupBox_setTitle(XGroupBox* self, const char* title)
 {
+    int oldTitleH;
+    int newTitleH;
     if (!self) return;
     if (!title) title = "";
+    /* [Qt 对齐 2026-11-22] 同值早退（qgroupbox.cpp:190-194：
+     * `if (d->title == title) return;`）。文本相等时跳过
+     * calculateFrame/尺寸提示/updateGeometry/update 全套失效；
+     * 用 XString_equals_utf8（UTF-8 比较，不触碰内码缓冲）。 */
+    if (self->m_title &&
+        XString_equals_utf8(self->m_title, title, XChar_CaseSensitive))
+        return;
+    /* 标脏收窄（2026-11-22）：标题带高度不变 ⇒ 框线几何不变，墨迹只
+     * 落在标题带内；高度变了（空⇔非空）⇒ 上框线起点/内容边距整体换
+     * 轨，走整幅 update。 */
+    oldTitleH = xgroupbox_titleHeight(self);
     if (!self->m_title) self->m_title = XString_create();
     if (self->m_title)
         XString_assign_utf8(self->m_title, title ? title : "");
@@ -836,7 +998,11 @@ void XGroupBox_setTitle(XGroupBox* self, const char* title)
     xgroupbox_applyContentsMargins(self);
     xgroupbox_refreshSizeHints(self);
     XWidget_updateGeometry((XWidget*)self);
-    XWidget_update((XWidget*)self);
+    newTitleH = xgroupbox_titleHeight(self);
+    if (newTitleH == oldTitleH)
+        xgroupbox_updateTitleBand(self);
+    else
+        XWidget_update((XWidget*)self);
 }
 
 int XGroupBox_alignment(const XGroupBox* self)
@@ -856,7 +1022,8 @@ void XGroupBox_setAlignment(XGroupBox* self, int alignment)
      * 与 Qt 的存储语义不一致（既有回归用例按旧口径锁定，已登记迁移）。 */
     self->m_alignment = alignment;
     XWidget_updateGeometry((XWidget*)self);
-    XWidget_update((XWidget*)self);
+    /* 标题对齐只移动标题带内的文本/边框缺口 ⇒ 标脏收窄到标题带。 */
+    xgroupbox_updateTitleBand(self);
 }
 
 bool XGroupBox_isFlat(const XGroupBox* self)
@@ -937,10 +1104,12 @@ void XGroupBox_setChecked(XGroupBox* self, bool checked)
     if (!self || !self->m_checkable) return;
     if (self->m_checked == checked) return;
     self->m_checked = checked;
-    /* 子控件可用性随勾选状态同步（未勾选禁用、勾选恢复，递归传播）。 */
+    /* 子控件可用性随勾选状态同步（未勾选禁用、勾选恢复，递归传播）：
+     * 子控件各自随启用位变化标脏自己的矩形，不需要本控件整幅。 */
     xgroupbox_setChildrenEnabled(self, checked);
     XGroupBox_toggled_signal(self, checked);
-    XWidget_update((XWidget*)self);
+    /* 勾选标记/指示器底只落在标题带；框线与标题文本不变 ⇒ 收窄标脏。 */
+    xgroupbox_updateTitleBand(self);
 }
 
 /* ==================== 信号 ==================== */

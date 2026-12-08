@@ -105,6 +105,43 @@ static int g_failures;
     else { XPrintf("[FAIL] %s\n", (message)); ++g_failures; groupOk = false; } \
 } while (0)
 
+/**
+ * @brief 解析测试用临时根目录。
+ * @details
+ * 优先取环境变量 XYC_TEST_TMP：安卓等目标没有 /tmp，可用该变量指向可写目录
+ * （如 /data/local/tmp）。变量缺失或为空时回退 "/tmp"，桌面行为与改动前一致。
+ */
+static const char* XExcelExtendedTest_tmpRoot(void)
+{
+    const char* root = getenv("XYC_TEST_TMP");
+    if (root && root[0] != '\0') return root;
+    return "/tmp";
+}
+
+/**
+ * @brief 把临时根目录与文件名拼成完整路径并写入目标字符串。
+ * @details
+ * 根目录末尾若已带 '/' 则不重复补分隔符；文件名不含分隔符。
+ * 根目录必须在写文件前已存在——ZIP 写入器只在 close 时才落盘。
+ */
+static bool XExcelExtendedTest_assignTmpPath(XString* target, const char* fileName)
+{
+    const char* root = XExcelExtendedTest_tmpRoot();
+    size_t rootLength;
+    if (!target || !root || !fileName || fileName[0] == '\0') return false;
+    rootLength = strlen(root);
+    while (rootLength > 1u && root[rootLength - 1u] == '/') --rootLength;
+    if (!XString_assign_with_length_utf8(target, root, rootLength)) return false;
+    if (!XString_append_utf8(target, "/")) return false;
+    return XString_append_utf8(target, fileName);
+}
+
+/* 构造测试临时路径：语义与 XString_Init_Utf8 一致（栈上 XString，结尾 XClassDeinit）。 */
+#define XEXCEL_TMP_PATH(name, fileName) \
+    XString _##name, *name = &_##name; \
+    XString_init(name); \
+    CHECK(XExcelExtendedTest_assignTmpPath(name, fileName), "构造测试临时路径")
+
 typedef struct SaxResult {
     int count;
     int row[8];
@@ -325,7 +362,7 @@ static bool test_zip_roundtrip(void)
 {
     bool groupOk = true;
     XPrintf("[INFO] 扩展测试：ZIP 文件、内存读取与 CRC\n");
-    XString_Init_Utf8(path, "/tmp/xinyue_excel_extended.zip");
+    XEXCEL_TMP_PATH(path, "xinyue_excel_extended.zip");
     XString_Init_Utf8(directory, "folder/");
     XString_Init_Utf8(firstName, "first.txt");
     XString_Init_Utf8(secondName, "folder/second.bin");
@@ -375,7 +412,7 @@ static bool test_zip_roundtrip(void)
     if (memoryReader) XZipReader_delete(memoryReader);
     if (archive) XClassDelete(archive);
 
-    XString_Init_Utf8(autoPath, "/tmp/xinyue_excel_autoclose.zip");
+    XEXCEL_TMP_PATH(autoPath, "xinyue_excel_autoclose.zip");
     XZipWriter* autoWriter = XZipWriter_create(autoPath);
     CHECK(autoWriter && XZipWriter_addFile(autoWriter, firstName,
           firstData, sizeof(firstData) - 1), "创建自动关闭 ZIP");
@@ -489,7 +526,7 @@ static bool test_workbook_worksheet_roundtrip(void)
     XWorkbook_delete(managedWorkbook);
 
     XDocument* emptyDocument = XDocument_create();
-    XString_Init_Utf8(emptyDocumentPath, "/tmp/xinyue_empty_workbook.xlsx");
+    XEXCEL_TMP_PATH(emptyDocumentPath, "xinyue_empty_workbook.xlsx");
     CHECK(emptyDocument && XWorkbook_deleteSheet(emptyDocument->m_workbook, 0) &&
           !XDocument_saveAs(emptyDocument, emptyDocumentPath),
           "Document 拒绝保存没有工作表的无效 XLSX");
@@ -552,7 +589,7 @@ static bool test_chart_drawing_roundtrip(void)
 {
     bool groupOk = true;
     XPrintf("[INFO] 扩展测试：Chart 与 DrawingAnchor 往返\n");
-    XString_Init_Utf8(chartPath, "/tmp/xinyue_chart_extended.xml");
+    XEXCEL_TMP_PATH(chartPath, "xinyue_chart_extended.xml");
     XExcelChart* chart = XExcelChart_create(NULL, XAbstractOOXmlFile_F_NewFromScratch);
     XExcelChart_setChartType(chart, XExcelChart_BarChart);
     XExcelChart_setChartStyle(chart, 7);
@@ -654,7 +691,7 @@ static bool test_chart_drawing_roundtrip(void)
           drawingAnchor->m_row == 8 && drawingAnchor->m_col == 3 &&
           drawingAnchor->m_width == 609600 && drawingAnchor->m_height == 304800,
           "Drawing 数据往返保留锚点位置和尺寸");
-    XString_Init_Utf8(drawingPath, "/tmp/xinyue_drawing_extended.xml");
+    XEXCEL_TMP_PATH(drawingPath, "xinyue_drawing_extended.xml");
     XDrawing* fileDrawing = XDrawing_create(NULL, XAbstractOOXmlFile_F_LoadFromExists);
     CHECK(XDrawing_saveToXmlFile(drawing, drawingPath) &&
           XDrawing_loadFromXmlFile(fileDrawing, drawingPath) &&
@@ -1015,7 +1052,7 @@ static bool test_support_modules(void)
     CHECK(simple && XSimpleOOXmlFile_saveToXmlData(simple, &simpleData, &simpleLength) &&
           simpleLength == unicodeLength && memcmp(simpleData, unicodeXml, unicodeLength) == 0,
           "SimpleOOXmlFile 按 UTF-8 字节数完整保存中文 XML");
-    XString_Init_Utf8(simplePath, "/tmp/xinyue_simple_ooxml.xml");
+    XEXCEL_TMP_PATH(simplePath, "xinyue_simple_ooxml.xml");
     XSimpleOOXmlFile* simpleFromFile = XSimpleOOXmlFile_create(XAbstractOOXmlFile_F_LoadFromExists);
     CHECK(XSimpleOOXmlFile_saveToXmlFile(simple, simplePath) &&
           XSimpleOOXmlFile_loadFromXmlFile(simpleFromFile, simplePath) &&
@@ -1352,8 +1389,8 @@ static bool test_document_properties_roundtrip(void)
           loadedTitle && XString_equals(loadedTitle, partTitle, XChar_CaseSensitive),
           "标题对名称、数量和部件标题内容正确");
 
-    XString_Init_Utf8(corePath, "/tmp/xinyue_core_properties.xml");
-    XString_Init_Utf8(appPath, "/tmp/xinyue_app_properties.xml");
+    XEXCEL_TMP_PATH(corePath, "xinyue_core_properties.xml");
+    XEXCEL_TMP_PATH(appPath, "xinyue_app_properties.xml");
     CHECK(XDocPropsCore_saveToXmlFile(core, corePath) &&
           XDocPropsCore_loadFromXmlFile(loadedCore, corePath), "核心属性文件接口往返");
     CHECK(XDocPropsApp_saveToXmlFile(app, appPath) &&
@@ -1448,7 +1485,7 @@ static bool test_styles_roundtrip(void)
           XFormat_leftBorderStyle(loadedDxf) == XFormat_BorderMediumDashDot,
           "DXF 字体、填充和边框从 styles.xml 往返");
 
-    XString_Init_Utf8(stylePath, "/tmp/xinyue_styles.xml");
+    XEXCEL_TMP_PATH(stylePath, "xinyue_styles.xml");
     CHECK(XStyles_saveToXmlFile(styles, stylePath) && XStyles_loadFromXmlFile(loaded, stylePath),
           "样式文件接口往返");
     remove(XString_toUtf8(stylePath));
@@ -1465,7 +1502,7 @@ static bool test_document_charts_and_hyperlinks(void)
 {
     bool groupOk = true;
     XPrintf("[INFO] 扩展测试：工作表图表、Chartsheet 与超链接包往返\n");
-    XString_Init_Utf8(path, "/tmp/xinyue_chart_package.xlsx");
+    XEXCEL_TMP_PATH(path, "xinyue_chart_package.xlsx");
     XDocument* document = XDocument_create();
     XWorksheet* worksheet = XDocument_currentWorksheet(document);
     XWorksheet_writeNumeric(worksheet, 1, 1, 10.0, NULL);
@@ -1578,7 +1615,7 @@ static bool test_document_device_and_images(void)
 {
     bool groupOk = true;
     XPrintf("[INFO] 扩展测试：Document 设备与图片包往返\n");
-    XString_Init_Utf8(packagePath, "/tmp/xinyue_excel_device.xlsx");
+    XEXCEL_TMP_PATH(packagePath, "xinyue_excel_device.xlsx");
     XString_Init_Utf8(imagePath, xexcel_asset_path("配置cmake.png"));
     XDocument* document = XDocument_create();
     XDocument_setDocumentProperty_utf8(document, "title", "Device & image <roundtrip>");

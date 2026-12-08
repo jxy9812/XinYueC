@@ -17,13 +17,15 @@
  *             - 打开：open_2（对标经 using QDialog::open 再导出的
  *               open(receiver,member)：窗口模态非阻塞显示 + 关闭自动
  *               断开；无参 open 由基类 XDialog_open 承接）；
- *             - 信号：canceled()（空参；cancel() 触发时发射）。
+ *             - 信号：canceled()（空参；**取消按钮点击 / Escape 快捷键**
+ *               发射，与 Qt 的 clicked→canceled、QKeySequence::Cancel→
+ *               canceled 同源；`cancel()` 本身不发信号，对齐
+ *               qprogressdialog.cpp:580-587）。
  * @note       模块总开关 XDIALOG_ON（XWIDGET_ON && XDIALOG_ON 有效）。
  * @note       本实现不创建真实的子控件布局；setLabel/setCancelButton/
  *             setBar 建立的对象由对话框接管并参与尺寸/重排模型。
- *             项目有意偏差：cancel() 直接发射 canceled()（Qt 的
- *             cancel() 不发信号，是"canceled()→cancel()"内部连接；本库
- *             按既有公开契约保留 cancel() 发射，见 .c 注与 apitest 锁）。
+ *             〔2026-11-23 C1〕原「cancel() 直接发射 canceled()」的
+ *             项目有意偏差已撤销，恢复 Qt 语义。
  * @author     XinYueC 团队
  ******************************************************************************/
 #ifndef XPROGRESSDIALOG_H
@@ -316,16 +318,16 @@ XPushButton* XProgressDialog_cancelButton(const XProgressDialog* self);
  */
 void XProgressDialog_setBar(XProgressDialog* self, XProgressBar* bar);
 /**
- * @brief      请求取消（对标 QProgressDialog::cancel + 取消按钮链路）。
+ * @brief      请求取消（对标 QProgressDialog::cancel）。
  * @details    置 wasCanceled 为 true、复位进度（值到 `minimum-1`）、
  *             **无条件隐藏**（对标 Qt cancel() 的 forceHide：即使
- *             autoClose=false 也隐藏）。
- * @note       项目有意偏差：本函数**发射** canceled()（Qt 的 cancel()
- *             不发信号，而是构造时 `connect(canceled, SLOT(cancel()))`
- *             反向连接）。保留依据：XProgressDialog.h 的公开契约、
- *             Test/XGuiDemo/xgui_demo_apitest_dialogs.c:1900-1905 与
- *             Test/QtAlign/XProgressDialogAlignTest.c 的既有断言；可观察
- *             效果（点取消按钮 → canceled + wasCanceled + 隐藏）与 Qt 一致。
+ *             autoClose=false 也隐藏）。**不发射 canceled()**——逐字对齐
+ *             Qt 6.8 qprogressdialog.cpp:580-587（cancel 只做
+ *             forceHide/reset/cancellationFlag）；信号由取消按钮点击
+ *             （uic 的 clicked→canceled 连接）与 Escape 快捷键发出
+ *             （qprogressdialog.cpp:373/375），本库在同一两处路径发射。
+ *             〔2026-11-23 C1 起撤销原「cancel() 内主动发射」的 XGui
+ *             偏差，回归 Qt 语义〕
  * @param      self 目标对话框。
  * @return     无返回值。
  */

@@ -11,6 +11,10 @@
  *             区切换 checked 并发射 clicked(bool)/toggled(bool)；勾选
  *             关闭时递归禁用全部子控件、开启时恢复（对标 QGroupBox::
  *             isCheckable/isChecked/setChecked 与 _q_setChildrenEnabled）。
+ *             [局部刷新 2026-11-22] paintEvent 消费 PAINT 矩形：框线/
+ *             指示器/标题按各自矩形与脏区相交决定是否落墨（脏区外由
+ *             PAINT 裁剪收口，像素与整幅绘制逐位一致）；setTitle/
+ *             setAlignment/setChecked 的标脏收窄到标题带。
  * @note       模块总开关 XGROUPBOX_ON 定义于 XGuiConfig.h；
  *             XGROUPBOX_ON=0 时裁剪整个 XGroupBox 公共 API。
  *             依赖 XWIDGET_ON、XPALETTE_ON、XPAINTER_ON。

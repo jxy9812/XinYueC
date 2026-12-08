@@ -287,12 +287,65 @@ def part_e_metrics():
         check("E3 写入后内容增长", grown["contentBytes"] > empty["contentBytes"],
               "%d → %d KB" % (empty["contentBytes"] // 1024,
                               grown["contentBytes"] // 1024))
-        check("E4 两个体积口径同量级（差 ≤ 2 页；WAL 未 checkpoint 时"
-              "逻辑口径会略大于物理）",
-              abs(grown["usedBytes"] - grown["contentBytes"])
-              <= 2 * 4096,
-              "used=%d content=%d"
-              % (grown["usedBytes"], grown["contentBytes"]))
+        # [E4 口径订正 2026-12-07] 旧断言直接拿 usedBytes 与 contentBytes
+        # 比「差 ≤ 2 页」是**两个不同分母**混比，实测恒红（差 -12288 =
+        # 3 页）。两边的定义见 store.py 的 used_bytes()/_content_bytes()：
+        #   usedBytes    = 主库 + -wal + -shm（磁盘物理占用）
+        #   contentBytes = (page_count - freelist_count) × page_size + -wal
+        # 依据 AGENTS.md「事件循环时延」小节④「容量维护挪出写路径」：
+        # 「**限额判定口径**：保持**物理占用**（逻辑 + -wal 文件大小）——
+        # 限额是给现场守**磁盘**的 ⇒ 不能改成「内容」口径」：产品口径
+        # 一个字都不动，**只订正测试的比较方式**（本题纪律）。
+        # 两个失真项分别处理：
+        #   ① **WAL 未归并**：逻辑页数（12 页）> 主库实际页数（1 页）
+        #      ⇒ 先做 PASSIVE 归并（不阻塞写者；后台维护线程也在归并，
+        #      故按 (log, checkpointed) 收敛轮询，最多约 1s）；
+        #   ② **-shm 侧车**：它是 WAL 的共享内存索引（实测 32KB = 8 页），
+        #      **物理占盘但不属于"内容"** ⇒ usedBytes 含它、contentBytes
+        #      不含 ⇒ 只做 PASSIVE 归并还不够（差会从 3 页变成 8 页），
+        #      必须再扣掉**实测**的 -shm 大小。归并后主库页数 = 逻辑页数
+        #      （freelist 为 0 时）⇒ 剩下的是严格的等量比较，2 页容差
+        #      只吸收 PRAGMA 取值与 stat() 之间的并发窗口。
+        import time
+        merged_ok = False
+        for _ in range(20):
+            row = st._conn.execute(
+                "PRAGMA wal_checkpoint(PASSIVE)").fetchone()
+            if row is None or row[2] >= row[1]:
+                merged_ok = True
+                break
+            time.sleep(0.05)
+        # [取静默窗口 2026-12-07] 后台维护线程会定期做 TRUNCATE（把 -wal
+        # 收回 0 并写回主库）；若它恰好落在 stats() 两次 stat 之间，读到
+        # 的是「旧 used + 新 content」的撕裂快照（差一个大 WAL）⇒ 那不是
+        # 口径问题。取两次 stats + -shm 都一致的窗口再比（每轮 20ms，
+        # 最多约 1s；等不到就按最后一次比，真不一致照样红）。
+        merged = st.stats()
+        shm_bytes = 0
+        try:
+            shm_bytes = os.path.getsize(st.db_path + "-shm")
+        except OSError:
+            pass
+        for _ in range(50):
+            again = st.stats()
+            try:
+                shm_again = os.path.getsize(st.db_path + "-shm")
+            except OSError:
+                shm_again = 0
+            if (again["usedBytes"] == merged["usedBytes"]
+                    and again["contentBytes"] == merged["contentBytes"]
+                    and shm_again == shm_bytes):
+                break
+            merged = again
+            shm_bytes = shm_again
+            time.sleep(0.02)
+        check("E4 两个体积口径同量级（归并后扣掉 -shm 侧车，差 ≤ 2 页）",
+              abs(merged["usedBytes"] - shm_bytes
+                  - merged["contentBytes"]) <= 2 * 4096,
+              "used=%d -shm=%d content=%d（差 %d，归并%s）"
+              % (merged["usedBytes"], shm_bytes, merged["contentBytes"],
+                 merged["usedBytes"] - shm_bytes - merged["contentBytes"],
+                 "完成" if merged_ok else "超时"))
         check("E5 统计字段齐全",
               all(k in grown for k in (
                   "usedBytes", "usedMb", "contentBytes", "maxMb", "maxKb",

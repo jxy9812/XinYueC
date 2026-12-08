@@ -10,8 +10,10 @@
  *  - 信号断言经 XObject_event_base 直发合成事件（与真实输入同路径），
  *    或连接槽后驱动公开 API 的真实发射点（如 XAction_trigger → 菜单/
  *    工具栏转发），句柄型信号函数按头文件"发射"语义直发验证连接通路；
- *  - 无头语义：控件不 show 直接调 API（全程不进入窗口流程；XMenu_
- *    popup/exec 因弹顶层窗口/exec 阻塞不在本套件调用，见函数内注释）；
+ *  - 无头语义：控件不 show 直接调 API（XMenu_popup/exec 因弹顶层窗口/
+ *    exec 阻塞不在本套件调用，见函数内注释）；唯一例外是 XShortcut 段
+ *    ——[2026-11-28 shortcut-context] Qt 6.8 上下文闸要求活动窗口，该
+ *    段套件根 show + activateWindow 后才断言 match（见该段注）；
  *  - 每条断言中文注释标对标 Qt 的哪个行为；渲染/视觉效果不在断言职责。
  */
 #include "xgui_demo_apitest.h"
@@ -1157,14 +1159,12 @@ int xapi_menus_run(void)
                                           (int)XToolBarArea_Top |
                                           (int)XToolBarArea_Bottom);
 
-            /* ---- iconSize：变更才发射 + 非正值忽略（实现边界口径）。
+            /* ---- iconSize：变更才发射 + 无效尺寸走 Qt 回退链。
              * [2026-11-12 改断言，依据 Qt 6.8.3 源码 qtoolbar.cpp:698-704]
              * QToolBar::setIconSize 仅在 `if (d->iconSize != sz)` 分支内
              * emit iconSizeChanged——同值设置不发射（与 setMovable 的
-             * changed 判定同款）。旧断言在「缺省已 24」时设 24 还要求
-             * 发射计 1，与 Qt 冲突；实现（XToolBar.c 同值早退）与 Qt
-             * 一致，故改断言走真变更路径（24→32）再验同值不发射、
-             * 非正值忽略、复位缺省再发射。 ---- */
+             * changed 判定同款）。[2026-11-22] 无效入参改按 Qt 回退
+             * （见下方第二段断言），旧「非正值忽略」口径作废。 ---- */
             XToolBar_setIconSize(bar, 32);
             XAPI_EXPECT(XToolBar_iconSize(bar) == 32 &&
                         g_tbIconSizeChanged == 1,
@@ -1174,12 +1174,18 @@ int xapi_menus_run(void)
                         g_tbIconSizeChanged == 1,
                         "ToolBar setIconSize 同值不发射（Qt changed 判定，qtoolbar.cpp:698）");
             XToolBar_setIconSize(bar, 0);
-            XAPI_EXPECT(XToolBar_iconSize(bar) == 32,
-                        "ToolBar setIconSize(0) 非正值忽略（实现边界）");
+            /* [2026-11-22 改断言，依据 Qt 6.8.3 qtoolbar.cpp:678-699/712]
+             * 无效尺寸（任一轴 <= 0）不静默忽略：按 Qt 回退链重新解析
+             * （主窗 iconSize → 样式度量 PM_ToolBarIconSize → 24），且
+             * explicitIconSize 按**入参**置位（无效调用清显式位）。
+             * bar 无主窗父 ⇒ 32→24，属真变更 ⇒ 发射第 2 次。 */
+            XAPI_EXPECT(XToolBar_iconSize(bar) == 24 &&
+                        g_tbIconSizeChanged == 2,
+                        "ToolBar setIconSize(0) 回退样式度量 24 并发射（Qt 回退链）");
             XToolBar_setIconSize(bar, 24);
             XAPI_EXPECT(XToolBar_iconSize(bar) == 24 &&
                         g_tbIconSizeChanged == 2,
-                        "ToolBar setIconSize(24) 复位缺省并再发射");
+                        "ToolBar setIconSize(24) 与回退值相同不再发射");
 
             /* ---- toolButtonStyle 往返 + 变化信号 ---- */
             XToolBar_setToolButtonStyle(bar,
@@ -1246,13 +1252,21 @@ int xapi_menus_run(void)
             /* ---- actionAt/actionGeometry（QToolBar 同名几何 API） ---- */
             XAPI_EXPECT(XToolBar_actionAt(bar, NULL) == NULL,
                         "ToolBar actionAt(NULL 坐标)=NULL");
-            XPoint_init(&pos, 20, 10);
+            /* [2026-11-18 工具栏排布对齐 Qt 6.8] 条目主轴长度改取按钮
+             * 内在尺寸 sizeHint。本用例此前已把工具栏切到 TextOnly
+             * （上方 setToolButtonStyle），且动作无图标：sizeHint 宽 =
+             * 文本宽 + 两侧留白 8（VXToolButton_sizeHint 的 TextOnly
+             * 分支）——空文本分隔按钮实测 8、两字动作实测 40；间距 4、
+             * 起点 2（xtb_relayout 口径）。gdb 实测段位：
+             * 段0(分隔) [2,10) 段1(新建) [14,54) 段2(分隔) [58,66)
+             * 段3(外部) [70,110) 附加控件段 [114,174)（控件宽 60）。 */
+            XPoint_init(&pos, 6, 10);
             XAPI_EXPECT(XToolBar_actionAt(bar, &pos) == insSep,
                         "ToolBar actionAt(首段中心)=分隔动作");
-            XPoint_init(&pos, 70, 10);
+            XPoint_init(&pos, 50, 10);
             XAPI_EXPECT(XToolBar_actionAt(bar, &pos) == a1,
                         "ToolBar actionAt(第二段)=新建");
-            XPoint_init(&pos, 160, 10);
+            XPoint_init(&pos, 90, 10);
             XAPI_EXPECT(XToolBar_actionAt(bar, &pos) == ext,
                         "ToolBar actionAt(第四段)=外部动作");
             XPoint_init(&pos, 20, 40);
@@ -1472,13 +1486,14 @@ int xapi_menus_run(void)
              * QAction::isIconVisibleInMenu / isShortcutVisibleInContextMenu
              * 默认跟随应用属性 AA_DontShowIconsInMenus /
              * AA_DontShowShortcutsInContextMenus，属性未设时两者均返回
-             * true（qaction.cpp:1259-1262、1295-1297）。本库 XAction_init
-             * 保持 false（XCode 族 XActionTest.c 的默认断言锁定），故按
-             * 实现现状断言并把差异记 notes。 */
+             * true（qaction.cpp:1259-1262、1295-1297）。
+             * [L5909-B3-CLOSE ① 2026-12-08] shortcutVisibleInContextMenu
+             * 缺省已改 true 对齐 Qt（XAction.c XAction_init）；iconVisible-
+             * InMenu 仍保持 false（偏差记 notes，不在本批点名范围）。 */
             XAPI_EXPECT(!XAction_isIconVisibleInMenu(&a),
                         "Action 默认菜单不显示图标（实现缺省 false；Qt 默认跟随 AA_DontShowIconsInMenus、未设时 true——偏差记 notes）");
-            XAPI_EXPECT(!XAction_isShortcutVisibleInContextMenu(&a),
-                        "Action 默认上下文菜单不显示快捷键（实现缺省 false；Qt 默认跟随 AA_DontShowShortcutsInContextMenus、未设时 true——偏差记 notes）");
+            XAPI_EXPECT(XAction_isShortcutVisibleInContextMenu(&a),
+                        "Action 默认上下文菜单显示快捷键（缺省 true 对齐 Qt：AA_DontShowShortcutsInContextMenus 未设时回读 true）");
             XAPI_EXPECT(XAction_data(&a) == NULL,
                         "Action 默认 data=NULL");
             XAPI_EXPECT(XAction_menu(&a) == NULL,
@@ -1771,6 +1786,14 @@ int xapi_menus_run(void)
             XShortcut* scF2;
             XWidget* wFocus;
             XString* wt;
+
+            /* [2026-11-28 shortcut-context] Qt 6.8 correctWidgetContext 首闸
+             * `if (!active_window) return false;`（qshortcut_widgets.cpp
+             * :103-104）+ 锚控件 visible/enabled（:106-123）⇒ 本节的
+             * match 断言要命中，套件根必须先 show + activateWindow。
+             * 其余小节保持「不 show 直调 API」的无头口径。 */
+            XWidget_show(root);
+            XWidget_activateWindow(root);
 
             XShortcut_init(&sc, NULL);
             /* ---- 默认值（QShortcut 构造默认） ---- */

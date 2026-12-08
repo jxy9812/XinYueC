@@ -198,6 +198,21 @@ void XCursor_setHotSpot(XCursor* self, int x, int y);
 XPoint XCursor_pos(void);
 
 /**
+ * @brief      查询进程级当前光标位置（带成功标志；XCursor_pos 的可判别版）。
+ * @details    与 XCursor_pos 同一条平台查询路径：后端在位时查询真实系统
+ *             光标位置并同步进程级缓存，**查询成功才返回 true**（out 写入
+ *             全局坐标）；无后端/查询失败返回 false（out 不写、缓存不回填
+ *             ——XCursor_pos 的「静默回落 setPos 缓存」语义原样保留，本口
+ *             只是多给调用方一个可判别的成功标志）。消费方（拖放悬停自动
+ *             展开等）据此区分「真实光标位」与「未知」：false 时应回落
+ *             自己的事件位置缓存，而不是把 (0,0)/陈旧缓存误当光标位
+ *             （offscreen/无后端宿主 XCursor_pos 恒回落旧缓存）。
+ * @param      out 接收全局坐标的 XPoint；可为 NULL（只判成功与否）。
+ * @return     平台查询成功返回 true。
+ */
+bool XCursor_tryPos(XPoint* out);
+
+/**
  * @brief      设置进程级当前光标位置（对标 QCursor::setPos(int,int)）。
  * @details    平台后端已注册时转发原生光标定位（X11 XWarpPointer），
  *             同时更新进程级缓存；无后端/定位失败时仅记录坐标（静默，

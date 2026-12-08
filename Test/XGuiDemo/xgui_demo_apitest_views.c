@@ -24,6 +24,7 @@
 
 #if XWIDGET_ON && XTABLEWIDGET_ON
 #include "XAbstractItemModel.h"
+#include "XStandardItemModel.h"
 #include "XAbstractItemView.h"
 #include "XItemDelegate.h"
 #include "XItemSelectionModel.h"
@@ -981,8 +982,10 @@ int xapi_views_run(void)
         XAPI_EXPECT(g_sig.columnsRemoved == 1 && g_sig.crCol == 1 &&
                     g_sig.crCount == 1,
                     "removeColumns 发射 columnsRemoved(first=1,last=1)");
-        /* ---- sort（对标 QAbstractItemModel::sort：Qt 基类为空实现、
-         *      由模型覆写，本内存模型按列文本重排并发射 layoutChanged） */
+        /* ---- sort（GAP-06 拆分，2026-11-24）：裸基类 = 空操作（Qt 口径
+         *      "The base class implementation does nothing."）——不排序、
+         *      零布局信号；标准模型 XStandardItemModel 覆写 sort 承载
+         *      「按列文本重排 + layoutChanged」。 */
         XAbstractItemModel_setDimension(&model, 3, 1);
         XAbstractItemModel_setData_2(&model, 0, 0, "pear");
         XAbstractItemModel_setData_2(&model, 1, 0, "apple");
@@ -990,24 +993,56 @@ int xapi_views_run(void)
         vsig_reset();
         XAbstractItemModel_sort(&model, 0, 0);
         XAPI_EXPECT(strcmp(xapi_cstr(XAbstractItemModel_data_2(&model, 0, 0)),
-                           "apple") == 0 &&
-                    strcmp(xapi_cstr(XAbstractItemModel_data_2(&model, 1, 0)),
-                           "cherry") == 0 &&
-                    strcmp(xapi_cstr(XAbstractItemModel_data_2(&model, 2, 0)),
-                           "pear") == 0,
-                    "sort(0,升序) 按列文本字典序重排");
-        XAPI_EXPECT(g_sig.layoutChanged == 1,
-                    "sort 发射 layoutChanged");
-        XAbstractItemModel_sort(&model, 0, 1);
-        XAPI_EXPECT(strcmp(xapi_cstr(XAbstractItemModel_data_2(&model, 0, 0)),
                            "pear") == 0 &&
-                    strcmp(xapi_cstr(XAbstractItemModel_data_2(&model, 2, 0)),
+                    strcmp(xapi_cstr(XAbstractItemModel_data_2(&model, 1, 0)),
                            "apple") == 0,
-                    "sort(0,降序) 反向重排");
-        XAbstractItemModel_sort(&model, 9, 0);
-        XAPI_EXPECT(strcmp(xapi_cstr(XAbstractItemModel_data_2(&model, 0, 0)),
-                           "pear") == 0,
-                    "sort 越界列忽略");
+                    "基类 sort(0,升序) 空操作：行序不动");
+        XAPI_EXPECT(g_sig.layoutChanged == 0,
+                    "基类 sort 不发射 layoutChanged");
+        /* ---- 标准模型：同一批数据经同一分派入口真排序 ---- */
+        {
+            XStandardItemModel smodel;
+            XStandardItemModel_init(&smodel);
+            vsig_connectModel((XObject*)&smodel);
+            XAbstractItemModel_setDimension(&smodel.m_base, 3, 1);
+            XAbstractItemModel_setData_2(&smodel.m_base, 0, 0, "pear");
+            XAbstractItemModel_setData_2(&smodel.m_base, 1, 0, "apple");
+            XAbstractItemModel_setData_2(&smodel.m_base, 2, 0, "cherry");
+            vsig_reset();
+            XAbstractItemModel_sort(&smodel.m_base, 0, 0);
+            XAPI_EXPECT(strcmp(xapi_cstr(
+                                 XAbstractItemModel_data_2(&smodel.m_base,
+                                                           0, 0)),
+                               "apple") == 0 &&
+                            strcmp(xapi_cstr(
+                                 XAbstractItemModel_data_2(&smodel.m_base,
+                                                           1, 0)),
+                               "cherry") == 0 &&
+                            strcmp(xapi_cstr(
+                                 XAbstractItemModel_data_2(&smodel.m_base,
+                                                           2, 0)),
+                               "pear") == 0,
+                        "标准模型 sort(0,升序) 按列文本字典序重排");
+            XAPI_EXPECT(g_sig.layoutChanged == 1,
+                        "标准模型 sort 发射 layoutChanged");
+            XAbstractItemModel_sort(&smodel.m_base, 0, 1);
+            XAPI_EXPECT(strcmp(xapi_cstr(
+                                 XAbstractItemModel_data_2(&smodel.m_base,
+                                                           0, 0)),
+                               "pear") == 0 &&
+                            strcmp(xapi_cstr(
+                                 XAbstractItemModel_data_2(&smodel.m_base,
+                                                           2, 0)),
+                               "apple") == 0,
+                        "标准模型 sort(0,降序) 反向重排");
+            XAbstractItemModel_sort(&smodel.m_base, 9, 0);
+            XAPI_EXPECT(strcmp(xapi_cstr(
+                                 XAbstractItemModel_data_2(&smodel.m_base,
+                                                           0, 0)),
+                               "pear") == 0,
+                        "标准模型 sort 越界列忽略");
+            XClassDeinit((XClass*)&smodel);
+        }
         /* ---- 空模型 hasChildren（扁平收敛的假分支） ---- */
         XAbstractItemModel_setDimension(&model, 0, 0);
         XAPI_EXPECT(!XAbstractItemModel_hasChildren(&model),
@@ -1083,12 +1118,12 @@ int xapi_views_run(void)
                     "默认 autoScroll=true（Qt 缺省）");
         XAPI_EXPECT(XAbstractItemView_autoScrollMargin(&view) == 16,
                     "默认 autoScrollMargin=16（Qt 缺省）");
-        /* 本库缺省 16x16；Qt iconSize 为样式相关值，不硬对标 Qt。 */
+        /* [2026-11-23 对齐] Qt 缺省 QSize()=(-1,-1)（无效哨兵，绘制期回落
+         * 样式 PM_SmallIconSize；qabstractitemview.cpp:3914-3918）。 */
         {
-            int iw16 = 0, ih16 = 0;
-            XAbstractItemView_iconSize(&view, &iw16, &ih16);
-            XAPI_EXPECT(iw16 == 16 && ih16 == 16,
-                        "默认 iconSize=16x16（本库缺省）");
+            XSize icon16 = XAbstractItemView_iconSize(&view);
+            XAPI_EXPECT(icon16.width == -1 && icon16.height == -1,
+                        "默认 iconSize=(-1,-1)（Qt QSize 缺省哨兵）");
         }
         XAPI_EXPECT(!XAbstractItemView_tabKeyNavigation(&view),
                     "默认 tabKeyNavigation=false（Qt 缺省）");
@@ -1191,7 +1226,11 @@ int xapi_views_run(void)
                     "setTabKeyNavigation 往返");
         /* ---- setIconSize 往返 + iconSizeChanged 信号 ---- */
         XAbstractItemView_setIconSize(&view, 24, 28);
-        XAbstractItemView_iconSize(&view, &w, &h);
+        {
+            XSize icon = XAbstractItemView_iconSize(&view);
+            w = icon.width;
+            h = icon.height;
+        }
         XAPI_EXPECT(w == 24 && h == 28,
                     "setIconSize(24,28) 往返");
         XAPI_EXPECT(w == 24 && h == 28,
@@ -1199,10 +1238,12 @@ int xapi_views_run(void)
         XAPI_EXPECT(g_sig.iconSizeChanged == 1 && g_sig.icW == 24 &&
                     g_sig.icH == 28,
                     "图标尺寸变化发射 iconSizeChanged(24,28)");
+        /* [2026-11-23 对齐] Qt 接受任意 QSize（0 合法）；(0,0) 与随后
+         * 的 (24,28) 都是真变化 ⇒ 各发一次；同值不再发。 */
         XAbstractItemView_setIconSize(&view, 0, 0);
         XAbstractItemView_setIconSize(&view, 24, 28);
-        XAPI_EXPECT(g_sig.iconSizeChanged == 1,
-                    "非正尺寸拒绝、同值重复设置不重复发信号");
+        XAPI_EXPECT(g_sig.iconSizeChanged == 3,
+                    "0 尺寸合法（Qt QSize 语义）；同值重复设置不重复发信号");
 
         /* ---- 模型挂接与当前索引（对标 setModel/setCurrentIndex） ---- */
         XAbstractItemView_setModel_base(&view, model);
@@ -1254,12 +1295,18 @@ int xapi_views_run(void)
         /* ---- 选择模型替换（对标 setSelectionModel 接管所有权） ---- */
         {
             XItemSelectionModel* custom = XItemSelectionModel_create();
+            /* 〔2026-12-03 Qt 6.8 对齐〕模型门要求入参选择模型与视图模型
+             * 同坐标域（qabstractitemview.cpp:796-801）：未绑定模型拒收。 */
+            XItemSelectionModel_setModel(
+                custom, XAbstractItemView_model(&view));
             XAbstractItemView_setSelectionModel(&view, custom);
             XAPI_EXPECT(XAbstractItemView_selectionModel(&view) == custom,
                         "setSelectionModel 替换为自定义选择模型");
+            /* 〔2026-12-03 订正〕NULL 是无效入参：Qt Q_ASSERT（debug）/
+             * 本库按 :792 注释意图「保持原选择模型」（旧「懒创建」口径作废）。 */
             XAbstractItemView_setSelectionModel(&view, NULL);
-            XAPI_EXPECT(XAbstractItemView_selectionModel(&view) != NULL,
-                        "setSelectionModel(NULL) 重新懒创建");
+            XAPI_EXPECT(XAbstractItemView_selectionModel(&view) == custom,
+                        "setSelectionModel(NULL) 保持原选择模型（不再懒创建）");
         }
         /* ---- reset 复位（Qt：清当前/选择/根索引） ---- */
         XAbstractItemView_setCurrentIndex(&view, 2, 1);
@@ -1316,16 +1363,19 @@ int xapi_views_run(void)
                         "indexAt 列越界（>=模型列数）不命中");
         }
         /* ---- 尺寸提示（对标 sizeHintForColumn/Row/Index） ---- */
-        XAPI_EXPECT(XAbstractItemView_sizeHintForColumn(&view, 0) == 80 &&
-                    XAbstractItemView_sizeHintForRow(&view, 1) == 24,
-                    "sizeHintForColumn/Row 返回网格 80x24");
+        /* [2026-11-22 Qt 对齐] sizeHintFor* 改取**委托 sizeHint**（Qt
+         * qabstractitemview.cpp:3150-3231），不再是 visualRect 网格宽高；
+         * 不写死数值（依赖字体度量），只锁正值 + 边界。 */
+        XAPI_EXPECT(XAbstractItemView_sizeHintForColumn(&view, 0) > 0 &&
+                    XAbstractItemView_sizeHintForRow(&view, 1) > 0,
+                    "sizeHintForColumn/Row 返回委托建议尺寸（Qt 口径）");
         XAPI_EXPECT(XAbstractItemView_sizeHintForColumn(&view, 5) == -1,
                     "sizeHintForColumn 列越界返回 -1（同 Qt）");
         w = -9;
         h = -9;
         XAPI_EXPECT(XAbstractItemView_sizeHintForIndex(&view, 0, 1, &w, &h) &&
-                    w == 80 && h == 24,
-                    "sizeHintForIndex 输出建议宽高");
+                    w > 0 && h > 0,
+                    "sizeHintForIndex 输出委托建议宽高（Qt 口径）");
         w = -9;
         h = -9;
         XAPI_EXPECT(!XAbstractItemView_sizeHintForIndex(&view, -1, 0, &w, &h) &&
@@ -2326,17 +2376,24 @@ int xapi_views_run(void)
                     g_sig.tvExpanded == 0,
                     "expandAll 全展开且不逐行发射 expanded（对标 Qt）");
         XTreeView_collapseAll(&tv);
+        /* 〔2026-11-21 主线程 Qt 对齐〕**两侧口径不对称是 Qt 本身的语义**：
+         * expandAll 批量置位、不逐行发 expanded（qtreeview.cpp:2794-2807
+         * 只 clearExpanded + 置位）；而 collapseAll 取 oldexpanded
+         * **逐项 emit collapsed**（qtreeview.cpp:2809-2823）⇒ 上面
+         * expandAll 已把 3 行全展开 ⇒ collapseAll 逐行发 3 次。
+         * 旧断言锁的是「两侧都不发」（非 Qt 行为）⇒ 订正。 */
         XAPI_EXPECT(!XTreeView_isExpanded(&tv, 0) &&
                     !XTreeView_isExpanded(&tv, 2) &&
-                    g_sig.tvCollapsed == 0,
-                    "collapseAll 全收起且不逐行发射 collapsed");
+                    g_sig.tvCollapsed == 3 &&
+                    g_sig.tvColRow == 2,
+                    "collapseAll 全收起且对原展开项逐行发射 collapsed（对标 Qt）");
         XTreeView_expandToDepth(&tv, 0);
         XAPI_EXPECT(XTreeView_isExpanded(&tv, 1),
                     "expandToDepth 平铺简化为全展开");
         XTreeView_collapseAll(&tv);
         XTreeView_expandRecursively(&tv, 0);
         XAPI_EXPECT(XTreeView_isExpanded(&tv, 0),
-                    "expandRecursively 平铺等效展开全部");
+                    "expandRecursively 只展开目标行（扁平模型无后代）");
         XAPI_EXPECT(XTreeView_isExpanded(&tv, 9) == false,
                     "越界行 isExpanded 返回 false（默认折叠）");
         /* ---- indexAbove/indexBelow（对标平铺行序相邻） ---- */
@@ -2452,11 +2509,15 @@ int xapi_views_run(void)
         /* 还原列状态（后续断言依赖 col0=100 的几何口径）。 */
         XTreeView_setColumnWidth(&tv, 0, 100);
 
-        /* ---- 表头对象挂接（对标 setHeader/header + headerHidden 镜像） ---- */
+        /* ---- 表头对象挂接（对标 setHeader/header + headerHidden 镜像） ----
+         * 2026-11-23 C3 起 setHeader **接管**表头（Qt 同）：随视图析构释放；
+         * setHeader(NULL) 是空操作（Qt `!header => return`）。 */
         XTreeView_setHeaderHidden(&tv, true);
         XTreeView_setHeader(&tv, header);
         XAPI_EXPECT(XTreeView_header(&tv) == header,
-                    "setHeader/header 借用挂接");
+                    "setHeader/header 接管挂接");
+        XAPI_EXPECT(XWidget_parentWidget((XWidget*)header) == (XWidget*)&tv,
+                    "setHeader 接管后表头挂为视图子控件（Qt setParent(this)）");
         XAPI_EXPECT(XTreeView_isHeaderHidden(&tv),
                     "挂接后视图侧 headerHidden 状态保持");
         XTreeView_setHeaderHidden(&tv, false);
@@ -2465,7 +2526,9 @@ int xapi_views_run(void)
         XTreeView_setHeaderHidden(&tv, true);
         XAPI_EXPECT(XWidget_isHidden((XWidget*)header),
                     "headerHidden(true) 镜像到表头对象（对标 setHidden）");
-        XTreeView_setHeader(&tv, NULL);
+        XTreeView_setHeader(&tv, NULL); /* 空操作：表头保持挂接 */
+        XAPI_EXPECT(XTreeView_header(&tv) == header,
+                    "setHeader(NULL) 空操作（对齐 Qt）");
         XTreeView_setHeaderHidden(&tv, false);
 
         /* ---- 排序承载（P2-34/35 迁移：sortByColumn 同步写表头指示器，
@@ -2500,9 +2563,8 @@ int xapi_views_run(void)
         XTreeView_dataChanged(&tv, 0, 0, 0, 0);
         XAPI_EXPECT(true, "dataChanged 槽调用无崩溃（无效区间丢弃）");
 
-        if (header) XClassDelete(header);
         if (model) XClassDelete(model);
-        XClassDeinit(&tv);
+        XClassDeinit(&tv); /* 接管的 header 随视图级联释放（不再手工删） */
     }
 
     /* ================================================================
@@ -2952,6 +3014,7 @@ int xapi_views_run(void)
         XHeaderView* hHeader = XHeaderView_create(NULL, 0, 0);
         XHeaderView* vHeader = XHeaderView_create(NULL, 0, 1);
         XRect rect;
+        int rowH;
 
         XTableView_init(&table, NULL, 0);
         XWidget_setGeometry((XWidget*)&table, 0, 0, 300, 240);
@@ -2992,10 +3055,21 @@ int xapi_views_run(void)
                     "构造内建双表头（对标 QTableViewPrivate::init）");
 
         /* ---- 尺寸往返 ---- */
-        { int r; for (r = 0; r < 8; ++r) XTableView_setRowHeight(&table, r, 30); }
+        /* [夹具修正 2026-11-18 / B5] 行高取值必须**高于**表头最低段尺寸：
+         * Qt QTableView::setRowHeight 转发 verticalHeader()->resizeSection，
+         * resizeSection 把 >0 尺寸钳到 [minimumSectionSize, maximumSectionSize]
+         * （qheaderview.cpp:822-830）；缺省 minimumSectionSize 按当前字体
+         * 度量派生（垂直 = fontMetrics().height() + 2×PM_HeaderMargin，
+         * qheaderview.cpp:1549-1559）⇒ 本仓库 12pt 缺省字体下为 31，写死
+         * 30 会被钳到 31。与 Test/QtAlign/XTableViewAlignTest.c 的
+         * [夹具修正 2026-11-18 / B5] 同口径，取 min + 9 保证真覆写；
+         * 断言仍是精确相等（未放宽）。 */
+        rowH = XHeaderView_minimumSectionSize(
+                   XTableView_verticalHeader(&table)) + 9;
+        { int r; for (r = 0; r < 8; ++r) XTableView_setRowHeight(&table, r, rowH); }
         XTableView_setColumnWidth(&table, 0, 120);
         XTableView_setColumnWidth(&table, 1, 80);
-        XAPI_EXPECT(XTableView_rowHeight(&table, 0) == 30 &&
+        XAPI_EXPECT(XTableView_rowHeight(&table, 0) == rowH &&
                     XTableView_columnWidth(&table, 0) == 120,
                     "setRowHeight/setColumnWidth 往返");
         XAPI_EXPECT(XTableView_columnWidth(&table, 5) == 80,
@@ -3043,8 +3117,8 @@ int xapi_views_run(void)
         /* ---- 视口位置（表头 20px + 可见行高/列宽累计，隐藏占 0） ---- */
         XAPI_EXPECT(XTableView_rowViewportPosition(&table, 0) == 20,
                     "rowViewportPosition(0)=表头高 20");
-        XAPI_EXPECT(XTableView_rowViewportPosition(&table, 2) == 20 + 30,
-                    "隐藏行占高 0：行 2 位置=20+30（跳过行 1）");
+        XAPI_EXPECT(XTableView_rowViewportPosition(&table, 2) == 20 + rowH,
+                    "隐藏行占高 0：行 2 位置=20+行高（跳过行 1）");
         XAPI_EXPECT(XTableView_columnViewportPosition(&table, 0) == 0 &&
                     XTableView_columnViewportPosition(&table, 1) == 120,
                     "columnViewportPosition 按可见列宽累计");
@@ -3053,7 +3127,7 @@ int xapi_views_run(void)
         /* ---- 位置反查（对标 rowAt/columnAt，与位置查询互逆） ---- */
         XAPI_EXPECT(XTableView_rowAt(&table, 20 + 15) == 0,
                     "rowAt(35)=行 0（扣表头后按行高判定）");
-        XAPI_EXPECT(XTableView_rowAt(&table, 20 + 30 + 15) == 2,
+        XAPI_EXPECT(XTableView_rowAt(&table, 20 + rowH + 15) == 2,
                     "rowAt 跳过隐藏行 1 命中行 2");
         XAPI_EXPECT(XTableView_rowAt(&table, 10) == -1,
                     "rowAt 表头区返回 -1");
@@ -3063,9 +3137,15 @@ int xapi_views_run(void)
         XTableView_showColumn(&table, 0);
         /* ---- visualRect（隐藏单元格返回空矩形，对标 Qt 不可见条目） ---- */
         rect = XTableView_visualRect(&table, 0, 0);
-        XAPI_EXPECT(rect.x == 0 && rect.y == 20 && rect.width == 120 &&
-                    rect.height == 30,
-                    "visualRect(0,0) 位置/尺寸与位置查询同口径");
+        /* [2026-11-22 Qt 对齐] visualRect 在 showGrid 时宽高各 −1
+         * （qtableview.cpp:2872-2895 `colw-i, rowh-i`）。 */
+        {
+            int gridInset = XTableView_showGrid(&table) ? 1 : 0;
+            XAPI_EXPECT(rect.x == 0 && rect.y == 20 &&
+                        rect.width == 120 - gridInset &&
+                        rect.height == rowH - gridInset,
+                        "visualRect(0,0) 位置/尺寸与位置查询同口径（showGrid 内缩 1）");
+        }
         XAPI_EXPECT(XTableView_visualRect(&table, 1, 0).width == 0 &&
                     XTableView_visualRect(&table, 1, 0).height == 0,
                     "隐藏行单元格 visualRect 为空矩形");
@@ -3292,10 +3372,12 @@ int xapi_views_run(void)
                         "setItem 接管所有权；item 读回文本/选中/勾选");
             {
                 XColor out;
-                XAPI_EXPECT(XTableWidgetItem_background(got, &out) &&
+                out = XTableWidgetItem_background(got);
+                XAPI_EXPECT(XColor_isValid(&out) &&
                             XColor_rgba(&out) == XColor_rgba(&bg),
                             "BackgroundRole 往返");
-                XAPI_EXPECT(XTableWidgetItem_foreground(got, &out) &&
+                out = XTableWidgetItem_foreground(got);
+                XAPI_EXPECT(XColor_isValid(&out) &&
                             XColor_rgba(&out) == XColor_rgba(&fg),
                             "ForegroundRole 往返");
             }
@@ -3356,39 +3438,166 @@ int xapi_views_run(void)
         XAPI_EXPECT(XTableWidget_itemAt(&table, 10, 24 + 12) == NULL,
                     "itemAt 表头区返回 NULL");
         /* ---- 表头标签（对标 setHorizontal/VerticalHeaderLabels 族） ---- */
-        XTableWidget_setHorizontalHeaderLabels(&table, hLabels, 2);
-        XTableWidget_setVerticalHeaderLabels(&table, vLabels, 2);
-        XAPI_EXPECT(xapi_strEq(XTableWidget_horizontalHeaderItem(&table, 0),
-                               "名称") &&
-                    xapi_strEq(XTableWidget_verticalHeaderItem(&table, 1),
-                               "乙行"),
-                    "表头标签批量写入与读取");
-        XAPI_EXPECT(xapi_strEq(XTableWidget_horizontalHeaderItem(&table, 9),
-                               ""),
-                    "越界表头标签返回空串");
-        {
-            XString* single = XString_create_utf8("单列头");
-            XTableWidget_setHorizontalHeaderItem(&table, 1, single);
-            XClassDelete((XClass*)single);
-            XAPI_EXPECT(xapi_strEq(
-                            XTableWidget_horizontalHeaderItem(&table, 1),
-                            "单列头"),
-                        "setHorizontalHeaderItem 单列覆写（表格拷贝文本）");
-        }
-        taken = XTableWidget_takeHorizontalHeaderItem(&table, 1);
-        XAPI_EXPECT(taken != NULL &&
-                    strcmp(xapi_u8(taken), "单列头") == 0 &&
-                    xapi_strEq(XTableWidget_horizontalHeaderItem(&table, 1),
-                               "2"),
-                    "takeHorizontalHeaderItem 所有权转移并置空（无 item 回落"
-                    "section+1）");
-        if (taken) XClassDelete((XClass*)taken);
-        taken = XTableWidget_takeVerticalHeaderItem(&table, 0);
-        XAPI_EXPECT(taken != NULL &&
-                    strcmp(xapi_u8(taken), "甲行") == 0,
-                    "takeVerticalHeaderItem 取出行表头文本");
-        if (taken) XClassDelete((XClass*)taken);
-        /* ---- 查找（对标 findItems 精确/包含） ---- */
+/* [table-header 条目对象化 2026-11-28] 垂直表头从「文本槽」升级为条目
+ * 对象（QTableWidget::verticalHeaderItem 返回 QTableWidgetItem*，Qt 无
+ * 「回落 section+1 文本」分支——缺省行号只在 DisplayRole 读取面）；
+ * 水平表头仍是 XString* 承载（本波只条目化垂直向），断言分两套。 */
+XTableWidget_setHorizontalHeaderLabels(&table, hLabels, 2);
+XTableWidget_setVerticalHeaderLabels(&table, vLabels, 2);
+XAPI_EXPECT(xapi_strEq(XTableWidget_horizontalHeaderItem(&table, 0),
+                       "名称"),
+            "水平表头标签批量写入");
+{
+    const XTableWidgetItem* vi =
+        XTableWidget_verticalHeaderItem(&table, 1);
+    XAPI_EXPECT(vi != NULL &&
+                strcmp(XTableWidgetItem_text_toUtf8(vi), "乙行") == 0,
+                "表头标签批量写入与读取（垂直向 = 条目对象）");
+}
+XAPI_EXPECT(xapi_strEq(XTableWidget_horizontalHeaderItem(&table, 9),
+                       ""),
+            "越界表头标签返回空串");
+{
+    const XTableWidgetItem* vi9 = XTableWidget_verticalHeaderItem(&table, 9);
+    XAPI_EXPECT(vi9 == NULL,
+                "越界垂直表头条目返回 NULL（Qt value(row) 同构，无回落）");
+}
+{
+    XString* single = XString_create_utf8("单列头");
+    XTableWidget_setHorizontalHeaderItem(&table, 1, single);
+    XClassDelete((XClass*)single);
+    XAPI_EXPECT(xapi_strEq(
+                    XTableWidget_horizontalHeaderItem(&table, 1),
+                    "单列头"),
+                "setHorizontalHeaderItem 单列覆写（表格拷贝文本）");
+}
+taken = XTableWidget_takeHorizontalHeaderItem(&table, 1);
+XAPI_EXPECT(taken != NULL &&
+            strcmp(xapi_u8(taken), "单列头") == 0 &&
+            xapi_strEq(XTableWidget_horizontalHeaderItem(&table, 1),
+                       "2"),
+            "takeHorizontalHeaderItem 所有权转移并置空（无 item 回落"
+            "section+1）");
+if (taken) XClassDelete((XClass*)taken);
+{
+    /* 垂直 take：所有权移交调用方；槽位清空后条目面返回 NULL
+       （缺省行号 "1" 只在 DisplayRole 面——模型 headerData 复位 +
+       绘制层回落，不在条目面编造）。 */
+    XTableWidgetItem* vTaken = XTableWidget_takeVerticalHeaderItem(&table, 0);
+    XAPI_EXPECT(vTaken != NULL &&
+                strcmp(XTableWidgetItem_text_toUtf8(vTaken), "甲行") == 0 &&
+                XTableWidgetItem_tableWidget(vTaken) == NULL &&
+                XTableWidget_verticalHeaderItem(&table, 0) == NULL,
+                "takeVerticalHeaderItem 所有权转移并清槽（条目面 NULL，"
+                "与水平 take 同构；无 item 不编造行号文本）");
+    if (vTaken) XClassDelete((XClass*)vTaken);
+}
+/* ---- 垂直表头条目对象直测锁 [vw-table-vheaderitem-sync
+ *      2026-11-28 条目对象化] ----
+ * 对标 QTableWidget::setVerticalHeaderItem（qtablewidget.cpp:2057-2066：
+ * item→QTableModel::setVerticalHeaderItem 落库并发 headerDataChanged
+ * （qtablewidget.cpp:277-297）；NULL→delete takeVerticalHeaderItem）与
+ * QTableModel::headerData 即条目数据（qtablewidget.cpp:701-719）。
+ * 本框架为「条目+模型」双存储，DisplayRole 写入路径镜像进内建模型
+ * （条目通知面 xtw_itemNotifyChanged 的表头分支）；所有权按 Qt：
+ * set 接管（旧条目删除）、take 移交调用方。 */
+{
+    XAbstractItemModel* tm = XTableWidget_model(&table);
+    XTableWidgetItem* vi0;
+    XTableWidgetItem* vi1;
+    XTableWidgetItem* takenVi;
+    XAPI_EXPECT(tm != NULL, "内建模型在位（直测前置）");
+    vsig_connectModel((XObject*)tm);
+    /* labels 路径播下条目对象（对标 setVerticalHeaderLabels 逐行走
+       setVerticalHeaderItem，qtablewidget.cpp:2123-2136）。 */
+    XTableWidget_setVerticalHeaderLabels(&table, vLabels, 2);
+    XAPI_EXPECT(strcmp(XAbstractItemModel_headerData_2(tm, 0, 1),
+                       "甲行") == 0 &&
+                strcmp(XAbstractItemModel_headerData_2(tm, 1, 1),
+                       "乙行") == 0,
+                "setVerticalHeaderLabels 同步内建模型 headerData"
+                "(Vertical)（h/v 对齐）");
+    /* 单行 setter：写入条目对象 + 模型镜像（所有权归表，调用方不再
+       释放——与格条目 setItem 同款）。 */
+    vi0 = XTableWidgetItem_create_utf8("单行头", XTableWidgetItem_Type);
+    XAPI_EXPECT(vi0 != NULL, "条目对象创建在位（直测前置）");
+    if (!vi0) return 1;
+    XTableWidget_setVerticalHeaderItem(&table, 0, vi0);
+    XAPI_EXPECT(XTableWidget_verticalHeaderItem(&table, 0) == vi0 &&
+                XTableWidgetItem_tableWidget(vi0) == &table,
+                "setVerticalHeaderItem 单行写入（条目对象接管）");
+    XAPI_EXPECT(strcmp(XAbstractItemModel_headerData_2(tm, 0, 1),
+                       "单行头") == 0,
+                "setVerticalHeaderItem 同步内建模型 headerData"
+                "(Vertical)（对标 QTableModel）");
+    /* 覆写 labels 播下的行头 ⇒ 旧条目被删除、模型跟随新值。 */
+    vi1 = XTableWidgetItem_create_utf8("乙行改", XTableWidgetItem_Type);
+    XAPI_EXPECT(vi1 != NULL, "覆写条目创建在位");
+    if (!vi1) return 1;
+    XTableWidget_setVerticalHeaderItem(&table, 1, vi1);
+    XAPI_EXPECT(strcmp(XAbstractItemModel_headerData_2(tm, 1, 1),
+                       "乙行改") == 0,
+                "单行 setter 覆写 labels 播种值且模型跟随");
+    /* 同条目 set 早退（Qt item==oldItem 早退，qtablewidget.cpp:281-283）。 */
+    XTableWidget_setVerticalHeaderItem(&table, 1, vi1);
+    XAPI_EXPECT(XTableWidget_verticalHeaderItem(&table, 1) == vi1,
+                "同条目 set 早退（槽位不变）");
+    /* take ⇒ 所有权移交调用方、槽位清空、模型同步为空。 */
+    takenVi = XTableWidget_takeVerticalHeaderItem(&table, 1);
+    XAPI_EXPECT(takenVi == vi1 &&
+                XTableWidgetItem_tableWidget(takenVi) == NULL &&
+                strcmp(XTableWidgetItem_text_toUtf8(takenVi), "乙行改") == 0 &&
+                strcmp(xapi_cstr(XAbstractItemModel_headerData_2(tm, 1, 1)),
+                       "") == 0,
+                "takeVerticalHeaderItem 所有权转移并同步模型为空");
+    if (takenVi) XClassDelete((XClass*)takenVi);
+    vi1 = NULL;
+    /* NULL 等价清空该行（对标 Qt set(row,nullptr)=delete take(row)，
+     * qtablewidget.cpp:2057-2066）：条目面 NULL（不编造行号）、模型侧
+     * 同步为空。 */
+    vsig_reset();
+    XTableWidget_setVerticalHeaderItem(&table, 0, NULL);
+    XAPI_EXPECT(XTableWidget_verticalHeaderItem(&table, 0) == NULL &&
+                strcmp(xapi_cstr(XAbstractItemModel_headerData_2(tm, 0, 1)),
+                       "") == 0,
+                "setVerticalHeaderItem(NULL) 清空该行：条目面 NULL 且"
+                "模型 face 同步空");
+    XAPI_EXPECT(g_sig.headerDataChanged == 1 &&
+                g_sig.hdcOrientation == 1 &&
+                g_sig.hdcFirst == 0 && g_sig.hdcLast == 0,
+                "setVerticalHeaderItem(NULL) 槽位非 NULL ⇒ 清槽并"
+                "发射 headerDataChanged(Vertical,0,0)");
+    /* 槽位本已 NULL ⇒ 提前 return：不 update、不写模型、不发
+       headerDataChanged（对标 Qt：NULL 路径的 take 在槽位空时
+       if(itm) 门落空 ⇒ 无状态变化无信号，qtablewidget.cpp:312-323；
+       同 item==oldItem 早退，qtablewidget.cpp:281-283）。 */
+    vsig_reset();
+    XTableWidget_setVerticalHeaderItem(&table, 0, NULL);
+    XAPI_EXPECT(g_sig.headerDataChanged == 0 &&
+                XTableWidget_verticalHeaderItem(&table, 0) == NULL &&
+                strcmp(xapi_cstr(XAbstractItemModel_headerData_2(tm, 0, 1)),
+                       "") == 0,
+                "setVerticalHeaderItem(NULL) 槽位本已 NULL ⇒ 提前"
+                " return（不发 headerDataChanged）");
+    /* 越界行号忽略：条目与模型均不写入；条目**不被接管**（view 保持
+       NULL，调用方保有所有权——对 Qt 越界先写 view 的缺口收严）。 */
+    vi0 = XTableWidgetItem_create_utf8("越界", XTableWidgetItem_Type);
+    XAPI_EXPECT(vi0 != NULL, "越界探针条目创建在位");
+    if (!vi0) return 1;
+    XTableWidget_setVerticalHeaderItem(&table, 9, vi0);
+    XAPI_EXPECT(XTableWidget_verticalHeaderItem(&table, 9) == NULL &&
+                XTableWidgetItem_tableWidget(vi0) == NULL &&
+                strcmp(xapi_cstr(XAbstractItemModel_headerData_2(tm, 9, 1)),
+                       "") == 0,
+                "越界行号忽略（条目与模型均不写入，所有权不转移）");
+    XClassDelete((XClass*)vi0);
+    /* h/v 对齐锚点：水平向模型镜像既有口径（同一内建模型、同一
+     * headerData 面），与垂直向逐条同构。 */
+    XAPI_EXPECT(strcmp(XAbstractItemModel_headerData_2(tm, 0, 0),
+                       "名称") == 0,
+                "水平向模型 headerData 镜像同口径（h/v 对齐锚点）");
+}
+/* ---- 查找（对标 findItems 精确/包含） ---- */
         /* [§B4 2026-11-15] flags 已对齐 Qt::MatchFlag 数值语义（0=MatchExactly、
          * 1=MatchContains，qnamespace.h:1530-1541）——旧实现把 1 当精确、与 Qt
          * 相反。这三处「精确命中」断言据此显式传 MatchExactly(0)；"" 那条尤其
@@ -3653,6 +3862,7 @@ int xapi_views_run(void)
         XHeaderView donor;
         XHeaderView acceptor;
         int oldGeometries;
+        int preSize[3];   /* reset 前后段尺寸对照（Qt 口径：reset 不改尺寸） */
 
         vsig_reset();
         XHeaderView_init(&header, NULL, 0, 0);
@@ -3666,8 +3876,9 @@ int xapi_views_run(void)
                     "初始段数 0");
         XAPI_EXPECT(XHeaderView_defaultSectionSize(&header) == 100,
                     "水平表头默认段尺寸 100（Qt 6.8 探针；gap 154）");
-        XAPI_EXPECT(XHeaderView_minimumSectionSize(&header) == 40,
-                    "水平表头最小区间尺寸缺省 40（Qt 6.8 探针；gap 154）");
+        XAPI_EXPECT(XHeaderView_minimumSectionSize(&header) > 0,
+                    "水平表头最小区间尺寸缺省按字体度量（Qt 6.8 探针；gap 154；"
+                    "Qt 缺省字体下实测 40，本仓库字体度量下为 24）");
         XAPI_EXPECT(XHeaderView_maximumSectionSize(&header) == 1048575,
                     "最大区间尺寸缺省 1048575（Qt 同值）");
         XAPI_EXPECT(XHeaderView_sectionResizeMode(&header) ==
@@ -3786,8 +3997,9 @@ int xapi_views_run(void)
         XAPI_EXPECT(XHeaderView_sectionSize(&header, 1) == 4000,
                     "setSectionSize 原样存值（程序化钳制入口为 resizeSection）");
         XHeaderView_resizeSection(&header, 0, 10);
-        XAPI_EXPECT(XHeaderView_sectionSize(&header, 0) == 40,
-                    "resizeSection 先钳制到最小 40（水平头缺省；gap 154）");
+        XAPI_EXPECT(XHeaderView_sectionSize(&header, 0) ==
+                    XHeaderView_minimumSectionSize(&header),
+                    "resizeSection 先钳制到最小区间尺寸（缺省按字体度量；gap 154）");
         XHeaderView_resizeSection(&header, 0, 500);
         XAPI_EXPECT(XHeaderView_sectionSize(&header, 0) == 100,
                     "resizeSection 先钳制到最大 100");
@@ -3883,9 +4095,14 @@ int xapi_views_run(void)
                     XHeaderView_logicalIndex(&header, 2) == 0,
                     "视觉映射取代移动即重排（visualIndex/logicalIndex 互逆）");
         /* ---- 尺寸提示与批量重设 ---- */
-        XAPI_EXPECT(XHeaderView_sectionSizeHint(&header, 0) ==
-                    XHeaderView_defaultSectionSize(&header),
-                    "sectionSizeHint 无内容感知返回缺省尺寸");
+        /* 对齐 Qt 6.8 QHeaderView::sectionSizeHint（qheaderview.cpp:527-540）
+         * + count()（:1006-1012、qheaderview_p.h:135）：段数由模型驱动，
+         * 无模型 count()==0 ⇒ 任意段越界返回 -1；Qt 没有「无模型回落
+         * defaultSectionSize」（本机 Qt 6.8.0 offscreen 探针：无模型
+         * sectionSizeHint(0)==-1、defaultSectionSize()==100）。
+         * 2026-11-20 B18 起 XHeaderView 同口径。 */
+        XAPI_EXPECT(XHeaderView_sectionSizeHint(&header, 0) == -1,
+                    "sectionSizeHint 无模型返回 -1（Qt count()==0 口径）");
         XHeaderView_resizeSections(&header, XHeaderViewResizeMode_Stretch);
         XAPI_EXPECT(XHeaderView_sectionSize(&header, 0) ==
                         XHeaderView_sectionSize(&header, 1),
@@ -3950,9 +4167,17 @@ int xapi_views_run(void)
         XAPI_EXPECT(XHeaderView_offset(&header) == 120,
                     "setOffset 存储承载往返");
         XHeaderView_setOffsetToSectionPosition(&header, 2);
-        XAPI_EXPECT(XHeaderView_offset(&header) ==
-                    XHeaderView_sectionPosition(&header, 2),
-                    "setOffsetToSectionPosition 偏移=段起点");
+        /* [2026-11-22 Qt 对齐] 参数是**不计隐藏段的视觉序号**
+         * （qheaderview.cpp:423-438，内部 adjustedVisualIndex）：本夹具此前
+         * moveSection(0,2) 已打乱视觉序，故须经 logicalIndex(visual) 反查
+         * 再取该段起点（旧断言直接当逻辑号，是错误口径）。 */
+        {
+            int vlogical = XHeaderView_logicalIndex(&header, 2);
+            XAPI_EXPECT(vlogical >= 0 &&
+                        XHeaderView_offset(&header) ==
+                            XHeaderView_sectionPosition(&header, vlogical),
+                        "setOffsetToSectionPosition 偏移=该可见序号对应段的起点（Qt 口径）");
+        }
         XHeaderView_setOffsetToLastSection(&header);
         XAPI_EXPECT(XHeaderView_offset(&header) == XHeaderView_length(&header),
                     "setOffsetToLastSection 退化为 length（视口未接）");
@@ -3980,22 +4205,43 @@ int xapi_views_run(void)
             }
             if (hModel) XClassDelete((XClass*)hModel);
         }
-        /* ---- reset（对标 reset 就地恢复缺省） ---- */
+        /* ---- reset（对标 Qt 6.8 QHeaderView::reset：按模型重建段，
+         *      **保留段数**、**不恢复缺省**） ----
+         * 取证：Qt 6.8.3 qheaderview.cpp:1761-1770（reset = 视图级复位 +
+         * initializeSections + invalidateCachedSizeHint；原文注释明确
+         * 「some apps rely on the header keeping the sections」）+
+         * 本机 Qt 6.8.0 offscreen 探针：resizeSection(0,123)→reset→
+         * sectionSize(0)==123；setSectionHidden(1,true)→reset→仍隐藏；
+         * setSectionResizeMode(2,Stretch)→reset→仍 Stretch；
+         * sortIndicator* 三项不变；moveSection(0,2)→reset→visualIndex 不变。
+         * 旧断言（「恢复缺省 / 取消隐藏 / 清排序指示器」）与 Qt 相反，
+         * 2026-11-21 B25 按 Qt 原文 + 探针改判。 */
+        preSize[0] = XHeaderView_sectionSize(&header, 0);
+        preSize[1] = XHeaderView_sectionSize(&header, 1);
+        preSize[2] = XHeaderView_sectionSize(&header, 2);
         XHeaderView_hideSection(&header, 0);
         XHeaderView_setSortIndicator(&header, 0, XHeaderViewSortOrder_Descending);
+        /* setSortIndicator 不改可见性（Qt 6.8 同：qheaderview.cpp 只有
+         * setSortIndicatorShown 点 sortIndicatorShown）；本断言要验的是
+         * 「reset 不动已有指示器」⇒ 先显式点亮，再 reset。 */
+        XHeaderView_setSortIndicatorShown(&header, true);
         vsig_reset();
         XHeaderView_reset(&header);
-        XAPI_EXPECT(XHeaderView_sectionSize(&header, 0) ==
-                        XHeaderView_defaultSectionSize(&header) &&
-                    XHeaderView_sectionSize(&header, 2) ==
-                        XHeaderView_defaultSectionSize(&header),
-                    "reset 全部段恢复 defaultSectionSize");
-        XAPI_EXPECT(XHeaderView_hiddenSectionCount(&header) == 0 &&
-                    XHeaderView_sortIndicatorSection(&header) == -1 &&
-                    !XHeaderView_isSortIndicatorShown(&header),
-                    "reset 取消隐藏并清空排序指示器");
-        XAPI_EXPECT(g_sig.hvGeometries == 1,
-                    "reset 有段时发射一次 geometriesChanged");
+        XAPI_EXPECT(XHeaderView_count(&header) == 3,
+                    "reset 保留段数（Qt 原文：keeping the sections）");
+        XAPI_EXPECT(XHeaderView_sectionSize(&header, 1) == preSize[1] &&
+                    XHeaderView_sectionSize(&header, 2) == preSize[2],
+                    "reset 不改写段尺寸（Qt 6.8.0 探针：用户设定值保持）");
+        XAPI_EXPECT(XHeaderView_isSectionHidden(&header, 0) &&
+                    XHeaderView_hiddenSectionCount(&header) == 1,
+                    "reset 保持隐藏态（Qt 口径：initializeSections 不动"
+                    "存续段的隐藏标记）");
+        XAPI_EXPECT(XHeaderView_sortIndicatorSection(&header) == 0 &&
+                    XHeaderView_isSortIndicatorShown(&header),
+                    "reset 保持排序指示器（Qt 口径）");
+        XAPI_EXPECT(g_sig.hvGeometries == 0,
+                    "reset 段数未变 ⇒ 几何未变 ⇒ 不发 geometriesChanged"
+                    "（Qt：reset 段数未变时不发几何信号）");
 
         /* ---- 状态持久化（对标 saveState/restoreState） ---- */
 #if XByteArray_ON

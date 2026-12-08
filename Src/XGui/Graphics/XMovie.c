@@ -183,11 +183,11 @@ static XImageReader* XMovie_cloneReader(const XImageReader* source)
     XImageReader_setDecideFormatFromContent(copy,
                                              XImageReader_decideFormatFromContent(source));
     XImageReader_setQuality(copy, XImageReader_quality(source));
-    XImageReader_scaledSize(source, &size);
+    size = XImageReader_scaledSize(source);
     if (size.width || size.height) XImageReader_setScaledSize(copy, &size);
-    XImageReader_clipRect(source, &rect);
+    rect = XImageReader_clipRect(source);
     if (rect.width || rect.height) XImageReader_setClipRect(copy, &rect);
-    XImageReader_scaledClipRect(source, &rect);
+    rect = XImageReader_scaledClipRect(source);
     if (rect.width || rect.height) XImageReader_setScaledClipRect(copy, &rect);
     XImageReader_setAutoTransform(copy, XImageReader_autoTransform(source));
     return copy;
@@ -238,7 +238,7 @@ static bool XMovie_loadFrame(XMovie* self, int frameNumber, bool emitSignals)
        转出时为空操作），与上方失败路径的收尾保持成对。 */
     XClassDeinit(&image);
     XPixmap_fromImage(&data->m_currentImage, 0, &data->m_currentPixmap);
-    XImage_rect(&data->m_currentImage, &data->m_frameRect);
+    data->m_frameRect = XImage_rect(&data->m_currentImage);
     data->m_currentFrame = frameNumber;
     data->m_nextFrame = frameNumber == INT_MAX ? INT_MAX : frameNumber + 1;
     if (frameNumber > data->m_greatestFrame)
@@ -580,11 +580,15 @@ XColor XMovie_backgroundColor(const XMovie* self)
 { return self && self->m_data ? self->m_data->m_backgroundColor : XColor_create(); }
 XMovieState XMovie_state(const XMovie* self)
 { return self && self->m_data ? self->m_data->m_state : XMovieState_NotRunning; }
-void XMovie_frameRect(const XMovie* self, XRect* out)
+XRect XMovie_frameRect(const XMovie* self)
 {
-    if (!out) return;
-    if (!self || !self->m_data) XMemset(out, 0, sizeof(*out));
-    else *out = self->m_data->m_frameRect;
+    /* [按值返回 2026-11-25] 原 void(self, XRect* out)：NULL/无数据 ⇒ 零矩形。 */
+    XRect out;
+    if (!self || !self->m_data) {
+        XRect_init(&out, 0, 0, 0, 0);
+        return out;
+    }
+    return self->m_data->m_frameRect;
 }
 void XMovie_currentImage(const XMovie* self, XImage* out)
 {
@@ -654,11 +658,16 @@ void XMovie_setSpeed(XMovie* self, int percentSpeed)
        INT_MIN 和 INT_MAX（tst_qmovie.cpp:75-82），不能把负数归零。 */
     if (self && self->m_data) self->m_data->m_speed = percentSpeed;
 }
-void XMovie_scaledSize(const XMovie* self, XSize* out)
+XSize XMovie_scaledSize(const XMovie* self)
 {
-    if (!out) return;
-    if (!self || !self->m_data) XMemset(out, 0, sizeof(*out));
-    else *out = self->m_data->m_scaledSize;
+    /* [按值返回 2026-11-25] 原 void(self, XSize* out)：NULL/无数据 ⇒ (0,0)；
+     * 存储值（未设置时为 -1×-1）原样返回。 */
+    XSize out;
+    if (!self || !self->m_data) {
+        XSize_init(&out, 0, 0);
+        return out;
+    }
+    return self->m_data->m_scaledSize;
 }
 void XMovie_setScaledSize(XMovie* self, const XSize* size)
 {

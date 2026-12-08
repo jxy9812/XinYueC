@@ -50,8 +50,14 @@ bool XPlatformGraphicsDriver_createVulkan(void** nativeState,
 }
 void XPlatformGraphicsDriver_destroyVulkan(void* nativeState) { (void)nativeState; }
 bool XPlatformGraphicsDriver_createOffscreen(uint32_t width, uint32_t height,
-                                             void** nativeState)
-{ (void)width; (void)height; if (nativeState) *nativeState = NULL; return false; }
+                                             void** nativeState,
+                                             XPlatformSurfaceFormat* outFormat)
+{
+    (void)width; (void)height;
+    if (nativeState) *nativeState = NULL;
+    XPlatformSurfaceFormat_init(outFormat);
+    return false;
+}
 void XPlatformGraphicsDriver_destroyOffscreen(void* nativeState) { (void)nativeState; }
 bool XPlatformGraphicsDriver_makeCurrentOffscreen(void* nativeState)
 { (void)nativeState; return false; }

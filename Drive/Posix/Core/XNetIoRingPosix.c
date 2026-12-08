@@ -798,6 +798,28 @@ static unsigned xnetEpollDirection(unsigned opcode) {
     return XNET_EPOLL_WANT_IN;
 }
 
+/* [B26 epoll-wake 定位 2026-11-20] 扩展既有编译期开关 XNET_EPOLL_IO_DEBUG：
+ * 原实现只打 submit/exec 两处，打不出「兴趣重铸(MOD) 与 epoll_ctl 返回值」
+ * ⇒ 无法定位丢唤醒的确切一行。补齐 rearm(ADD/MOD/DEL + 返回值)、
+ * epoll_wait 返回的 fd/事件位、以及挂起链快照。仍受同一编译期宏门控
+ * （缺省 0 ⇒ 生产零开销）。 */
+#if XNET_EPOLL_IO_DEBUG
+static void epDbgPending(XNetIoRingPosix* posix, int fd, const char* tag) {
+    XNetPendingOp* op;
+    fprintf(stderr, "[XNET-EPOLL] %s fd=%d pending[", tag, fd);
+    for (op = posix->m_pendingHead; op; op = op->next) {
+        if (op->sqe.fd != fd) continue;
+        fprintf(stderr, " %d:%s", (int)op->sqe.opcode,
+                (xnetEpollDirection(op->sqe.opcode) == XNET_EPOLL_WANT_OUT)
+                    ? "OUT" : "IN");
+    }
+    fprintf(stderr, "]\n");
+}
+#define EPDBG(...) fprintf(stderr, "[XNET-EPOLL] " __VA_ARGS__)
+#else
+#define EPDBG(...) do {} while (0)
+#endif
+
 /** @brief 从挂起链中按 fd 与兴趣方向摘除一个请求（无则 NULL）。 */
 static XNetPendingOp* epTakePending(XNetIoRingPosix* posix, int fd,
                                     int wantOut) {
@@ -815,6 +837,24 @@ static XNetPendingOp* epTakePending(XNetIoRingPosix* posix, int fd,
     return NULL;
 }
 
+/** @brief 取挂起链上某 fd 的方向并集掩码（epoll 兴趣管理的**单一口径**）。
+ *  @note  [B26 epoll-wake 2026-11-21] 提交路径与重铸路径原先各算各的
+ *         掩码（提交路径只用「本条 op 的单向掩码」，重铸路径才算并集），
+ *         两套口径必然漂移。此处抽出唯一实现，两处共用。
+ *  @return 0=该 fd 无挂起请求；否则为 XNET_EPOLL_*_INTEREST 的并集。 */
+static uint32_t epPendingMask(XNetIoRingPosix* posix, int fd) {
+    XNetPendingOp* op;
+    uint32_t mask = 0;
+    for (op = posix->m_pendingHead; op; op = op->next) {
+        if (op->sqe.fd != fd) continue;
+        if (xnetEpollDirection(op->sqe.opcode) == XNET_EPOLL_WANT_OUT)
+            mask |= XNET_EPOLL_OUT_INTEREST;
+        else
+            mask |= XNET_EPOLL_IN_INTEREST;
+    }
+    return mask;
+}
+
 /** @brief [2026-10-03 互联测试指挥官修复归因] 按 fd 挂起请求方向重铸 epoll 兴趣。
  *  @details 缺陷实证(桌面 ulimit -l 8 强制 epoll 引擎复现; 设备真机 5.2.9
  *           内核同走 epoll 回退同症): 同 fd 同时挂异向请求时——服务端建
@@ -824,30 +864,37 @@ static XNetPendingOp* epTakePending(XNetIoRingPosix* posix, int fd,
  *           握手横幅; 完成路径无条件 DEL 也会饿死同 fd 其余方向挂起请求。
  *           本函数按挂起链方向并集重铸(MOD/DEL): 单请求场景行为不变
  *           (提交 ADD/完成 DEL), 多请求场景按并集。仅动 epoll 引擎兴趣
- *           管理, 不改 io_uring 路径与任何头文件声明。 */
+ *           管理, 不改 io_uring 路径与任何头文件声明。
+ *
+ *  [B26 epoll-wake 2026-11-21] 补 ENOENT 兜底：EPOLL_CTL_MOD 对「不在
+ *  epoll 集合里」的 fd 返回 ENOENT 且**什么也不做**（POSIX/Linux 语义），
+ *  原实现不检查返回值 ⇒ 该 fd 的挂起 op 永远收不到就绪事件 ⇒ **永久
+ *  丢唤醒**（挂起链非空 ⇒ 掩码非零 ⇒ 走 MOD 分支，fd 却不在集合里）。
+ *  现在 ENOENT 时回退 EPOLL_CTL_ADD（同掩码），把 fd 重新纳入等待集。
+ *  该分支在健康路径上不可达（fd 在集合里时 MOD 不会 ENOENT）⇒ 零副作用，
+ *  纯正确性加固。 */
 static void epRearmInterest(XNetIoRingPosix* posix, int fd) {
-    XNetPendingOp* op;
-    unsigned wantIn = 0;
-    unsigned wantOut = 0;
-    uint32_t mask = 0;
+    uint32_t mask = epPendingMask(posix, fd);
     struct epoll_event ev;
-    for (op = posix->m_pendingHead; op; op = op->next) {
-        if (op->sqe.fd != fd) continue;
-        if (xnetEpollDirection(op->sqe.opcode) == XNET_EPOLL_WANT_OUT)
-            wantOut = 1;
-        else
-            wantIn = 1;
-    }
-    if (wantIn) mask |= XNET_EPOLL_IN_INTEREST;
-    if (wantOut) mask |= XNET_EPOLL_OUT_INTEREST;
+    int rc;
     if (mask == 0u) {
-        epoll_ctl(posix->m_epollFd, EPOLL_CTL_DEL, fd, NULL);
+        rc = epoll_ctl(posix->m_epollFd, EPOLL_CTL_DEL, fd, NULL);
+        EPDBG("rearm fd=%d DEL rc=%d errno=%d\n", fd, rc, rc ? errno : 0);
         return;
     }
     memset(&ev, 0, sizeof(ev));
     ev.events = mask;
     ev.data.fd = fd;
-    epoll_ctl(posix->m_epollFd, EPOLL_CTL_MOD, fd, &ev);
+    rc = epoll_ctl(posix->m_epollFd, EPOLL_CTL_MOD, fd, &ev);
+    EPDBG("rearm fd=%d MOD mask=0x%x rc=%d errno=%d\n", fd, mask, rc,
+          rc ? errno : 0);
+    if (rc != 0 && errno == ENOENT) {
+        /* fd 不在 epoll 集合里 ⇒ MOD 什么也没做 ⇒ 挂起 op 永远等不到
+         * 就绪事件。回退 ADD 把 fd 重新纳入等待集（掩码与 MOD 同一口径）。 */
+        rc = epoll_ctl(posix->m_epollFd, EPOLL_CTL_ADD, fd, &ev);
+        EPDBG("rearm fd=%d ADD-fallback mask=0x%x rc=%d errno=%d\n", fd, mask,
+              rc, rc ? errno : 0);
+    }
 }
 
 /** @brief 执行挂起请求的 IO（fd 已就绪），完成推 CQ 条目。
@@ -910,6 +957,7 @@ static bool epExecutePending(XNetIoRingPosix* posix, XNetPendingOp* op,
             (int)sqe->opcode, sqe->fd, res, errno);
     XNET_AND_TRACE("epoll exec: op=%d fd=%d res=%zd errno=%d",
                    (int)sqe->opcode, sqe->fd, (ssize_t)res, errno);
+    epDbgPending(posix, sqe->fd, "exec-after");
 #endif
     if (res < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
         /* [2026-10-03 互联测试指挥官修复归因] 摘除后未完成必须挂回链头:
@@ -977,6 +1025,10 @@ static void epPollPlatform(XNetIoRingPosix* posix, XAbstractNetIoRing* self) {
     } while (n < 0 && errno == EINTR);
     for (i = 0; i < n; ++i) {
         int fd = events[i].data.fd;
+#if XNET_EPOLL_IO_DEBUG
+        fprintf(stderr, "[XNET-EPOLL] wait(poll) fd=%d ev=0x%x\n", fd,
+                events[i].events);
+#endif
         if (fd == posix->m_wakeFd) {
             uint64_t value;
             while (read(posix->m_wakeFd, &value, sizeof(value)) < 0 &&
@@ -1395,6 +1447,10 @@ static void VXNetIoRingPosix_waitForEvents(XAbstractNetIoRing* self,
         }
         for (i = 0; i < n; ++i) {
             int fd = events[i].data.fd;
+#if XNET_EPOLL_IO_DEBUG
+            fprintf(stderr, "[XNET-EPOLL] wait(block) fd=%d ev=0x%x\n", fd,
+                    events[i].events);
+#endif
             if (fd == posix->m_wakeFd) {
                 uint64_t value;
                 while (read(posix->m_wakeFd, &value, sizeof(value)) < 0 &&
@@ -1718,24 +1774,32 @@ void XNetIoRingPosix_submitSqe(XNetIoRingPosix* ring, int toSubmit) {
 #endif
 
         memset(&ev, 0, sizeof(ev));
-        ev.events = (xnetEpollDirection(sqe->opcode) == XNET_EPOLL_WANT_OUT)
-                        ? XNET_EPOLL_OUT_INTEREST
-                        : XNET_EPOLL_IN_INTEREST;
+        /* [B26 epoll-wake 2026-11-21] 兴趣掩码与 epRearmInterest **同口径**：
+         * 用挂起链方向并集（epPendingMask），不再用「本条 op 的单向掩码」。
+         * 本条 op 此刻已挂在链上（见上），故并集必含它的方向；并集比单向
+         * 更全 ⇒ 不会出现「窄掩码覆盖掉同 fd 另一方向挂起 op 的需要」。
+         * 单请求场景（当前实际路径）与旧口径逐值相同 ⇒ 行为不变。 */
+        ev.events = epPendingMask(ring, sqe->fd);
         ev.data.fd = sqe->fd;
-        if (epoll_ctl(ring->m_epollFd, EPOLL_CTL_ADD, sqe->fd, &ev) != 0) {
-            if (errno == EEXIST) {
-                /* [2026-10-03 互联测试指挥官] fd 已注册（多见：RECV 挂起
-                 * 中提交 SEND/CONNECT）——按挂起链方向并集重铸兴趣
-                 * （IN|OUT, 旧方向请求不被饿死），不再静默忽略。 */
-                epRearmInterest(ring, sqe->fd);
-                return;
+        {
+            int rc = epoll_ctl(ring->m_epollFd, EPOLL_CTL_ADD, sqe->fd, &ev);
+            EPDBG("submit op=%d fd=%d ADD mask=0x%x rc=%d errno=%d\n",
+                  (int)sqe->opcode, sqe->fd, ev.events, rc, rc ? errno : 0);
+            if (rc != 0) {
+                if (errno == EEXIST) {
+                    /* [2026-10-03 互联测试指挥官] fd 已注册（多见：RECV 挂起
+                     * 中提交 SEND/CONNECT）——按挂起链方向并集重铸兴趣
+                     * （IN|OUT, 旧方向请求不被饿死），不再静默忽略。 */
+                    epRearmInterest(ring, sqe->fd);
+                    return;
+                }
+                XNET_AND_TRACE("epoll ADD failed: op=%d fd=%d errno=%d",
+                               (int)sqe->opcode, sqe->fd, errno);
+                ring->m_pendingHead = op->next;
+                XFree_System(op);
+                processOneCompletion(self, -errno,
+                                     (void*)(uintptr_t)sqe->user_data);
             }
-            XNET_AND_TRACE("epoll ADD failed: op=%d fd=%d errno=%d",
-                           (int)sqe->opcode, sqe->fd, errno);
-            ring->m_pendingHead = op->next;
-            XFree_System(op);
-            processOneCompletion(self, -errno,
-                                 (void*)(uintptr_t)sqe->user_data);
         }
         (void)toSubmit; /* epoll 模式恒为单条提交 */
         return;

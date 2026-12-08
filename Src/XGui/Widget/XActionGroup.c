@@ -561,10 +561,9 @@ void XActionGroup_removeAction(XActionGroup* self, XAction* action)
     XVector_remove_base(self->m_actions, index, 1);
     if (self->m_checkedAction == action)
         self->m_checkedAction = NULL;
-    /* 对标 qactiongroup.cpp:193 `action->d_func()->group = nullptr`；
-     * 并恢复该动作被组强制修改前的启用态（XGui 扩展，见
-     * XAction_bindGroup 的 @details）。bind(NULL) 同步清 P0-38 的两个
-     * 反选守卫缓存位。 */
+    /* 对标 qactiongroup.cpp:193 `action->d_func()->group = nullptr`：
+     * 只清回指与 P0-38 反选守卫缓存位，**不改启用态**（Qt 6.8
+     * removeAction 不重算 enabled；2026-11-23 C1 撤销原 XGui 扩展）。 */
     XAction_bindGroup(action, NULL, true, false, false);
 }
 

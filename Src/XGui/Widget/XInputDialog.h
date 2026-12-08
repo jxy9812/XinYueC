@@ -14,8 +14,23 @@
  *               qinputdialog.cpp:190-240）：实例首次 show()/open() 时按
  *               inputMode 建提示标签 + 输入控件（行编辑/纯文本编辑/
  *               自旋框/下拉框）+ 标准按钮行并竖排，随后聚焦输入控件
- *               并全选（行编辑/纯文本/自旋框；下拉框只聚焦）。静态
- *               便捷路径自带布局与控件，不受影响；
+ *               并全选（行编辑/纯文本/自旋框；下拉框只聚焦）。**查询
+ *               类入口同样触发懒建**：sizeHint()/minimumSizeHint()
+ *               （qinputdialog.cpp:1040-1055）与 labelText()
+ *               （qinputdialog.cpp:569-573）先 ensureLayout 再取值，
+ *               与 Qt「show 前查询即建布局」一致；静态便捷路径自带
+ *               布局与控件，不受影响；
+ *             - 静态便捷函数带 Qt 6.8 非弃用的 `flags`（窗口标志）与
+ *               `inputMethodHints`（输入法提示）形参：新增后缀重载
+ *               getText_4/getMultiLineText_3/getInt_3/getDouble_3/
+ *               getItem_3 承载（旧签名保持不变、内部委托同一实现）；
+ *               flags 经 XInputDialog 构造传入，hints 落对话框本体并
+ *               按 Qt 的 inheritsInputMethodHints 等价口径落到输入控件
+ *               （见 .c 各便捷路径控件创建点）；
+ *             - getDouble_4 再补 Qt 6.8 的 `step` 尾参（qinputdialog.h:
+ *               143-146；qinputdialog.cpp:1289 在 range/value/decimals
+ *               之后 setDoubleStep(step)），step = 0 为「不设」哨兵
+ *               （旧入口即此口径，实例缺省 1.0 不变）；
  *             - 信号：textValueChanged(int)/intValueChanged(int)/
  *               doubleValueChanged(double)（P2-47：Qt 从无
  *               comboBoxTextChanged，已删）；
@@ -198,6 +213,10 @@ XInputDialogInputMode XInputDialog_inputMode(const XInputDialog* self);
 void XInputDialog_setLabelText(XInputDialog* self, const XString* text);
 /**
  * @brief      获取标签文本副本（对标 QInputDialog::labelText）。
+ * @details    对标 qinputdialog.cpp:569-573：先 `d->ensureLayout()` 再取
+ *             label->text()——实例路径在 show 前调用即完成懒建布局
+ *             （标签/输入控件/按钮行），此前只回读存储。值取本类存储
+ *             m_labelText（setLabelText 与懒建 QLabel 同源同步）。
  * @param      self 目标对话框；可为 NULL。
  * @return     新建的 XString 拷贝，调用方拥有，须 XClassDelete；
  *             无效时返回空串。
@@ -387,6 +406,37 @@ XString* XInputDialog_getText_3(XWidget* parent, const char* title,
                                 const char* text, const char* placeholder,
                                 bool* ok);
 /**
+ * @brief      弹出单行文本输入（UTF-8 重载，带 Qt 6.8 非弃用形参
+ *             flags + inputMethodHints）。
+ * @details    对标 QInputDialog::getText（qinputdialog.h:125-129：
+ *             `bool *ok = nullptr, Qt::WindowFlags flags = {},`
+ *             `Qt::InputMethodHints inputMethodHints = ImhNone`）——
+ *             flags 经 `new QInputDialog(parent, flags)` 兑现
+ *             （qinputdialog.cpp:1142），inputMethodHints 经
+ *             `dialog->setInputMethodHints(...)` 落对话框本体
+ *             （qinputdialog.cpp:1147）。Qt 另把输入控件置
+ *             `inheritsInputMethodHints=1`（qinputdialog.cpp:234/249/263），
+ *             查询取对话框值；XGui 无该继承位，在控件创建点显式落地
+ *             同一值（见 .c 各便捷路径）。
+ * @note       无 GUI 对话框环境：返回空串，*ok 置 false。
+ * @param      parent 父控件借用指针；可为 NULL。
+ * @param      title 对话框标题（UTF-8）；可为 NULL。
+ * @param      label 提示标签（UTF-8）；可为 NULL。
+ * @param      echo 回显模式（XLineEditEchoMode，P1-28 统一）。
+ * @param      text 初始文本（UTF-8）；可为 NULL。
+ * @param      ok 输出：是否确认（可为 NULL）。
+ * @param      flags 窗口标志（对标 Qt::WindowFlags）；0 = 仅补 Dialog
+ *             类型位（与旧口径一致）。
+ * @param      inputMethodHints 输入法提示位组合（XInputMethodHints，
+ *             对标 Qt::InputMethodHints）；0 = 不设置。
+ * @return     新建的 XString，调用方拥有，须 XClassDelete。
+ */
+XString* XInputDialog_getText_4(XWidget* parent, const char* title,
+                                const char* label, XLineEditEchoMode echo,
+                                const char* text, bool* ok,
+                                XWidgetFlags flags,
+                                XInputMethodHints inputMethodHints);
+/**
  * @brief      弹出多行文本输入（对标 QInputDialog::getMultiLineText）。
  * @note       无 GUI 对话框环境：返回空串，*ok 置 false。
  * @param      parent 父控件借用指针；可为 NULL。
@@ -412,6 +462,27 @@ XString* XInputDialog_getMultiLineText(XWidget* parent, const XString* title,
 XString* XInputDialog_getMultiLineText_2(XWidget* parent, const char* title,
                                          const char* label, const char* text,
                                          bool* ok);
+/**
+ * @brief      弹出多行文本输入（UTF-8 重载，带 Qt 6.8 非弃用形参
+ *             flags + inputMethodHints）。
+ * @details    对标 QInputDialog::getMultiLineText（qinputdialog.h:130-133：
+ *             `bool *ok = nullptr, Qt::WindowFlags flags = {},`
+ *             `Qt::InputMethodHints inputMethodHints = ImhNone`）；
+ *             兑现路径同 getText_4（qinputdialog.cpp:1186-1195）。
+ * @note       无 GUI 对话框环境：返回空串，*ok 置 false。
+ * @param      parent 父控件借用指针；可为 NULL。
+ * @param      title 对话框标题（UTF-8）；可为 NULL。
+ * @param      label 提示标签（UTF-8）；可为 NULL。
+ * @param      text 初始文本（UTF-8）；可为 NULL。
+ * @param      ok 输出：是否确认（可为 NULL）。
+ * @param      flags 窗口标志；0 = 仅补 Dialog 类型位。
+ * @param      inputMethodHints 输入法提示位组合；0 = 不设置。
+ * @return     新建的 XString，调用方拥有，须 XClassDelete。
+ */
+XString* XInputDialog_getMultiLineText_3(XWidget* parent, const char* title,
+                                         const char* label, const char* text,
+                                         bool* ok, XWidgetFlags flags,
+                                         XInputMethodHints inputMethodHints);
 /**
  * @brief      弹出整数输入（对标 QInputDialog::getInt）。
  * @note       无 GUI 对话框环境：返回 value，*ok 置 false。
@@ -444,6 +515,30 @@ int XInputDialog_getInt(XWidget* parent, const XString* title,
 int XInputDialog_getInt_2(XWidget* parent, const char* title, const char* label,
                           int value, int minValue, int maxValue, int step,
                           bool* ok);
+/**
+ * @brief      弹出整数输入（UTF-8 重载，带 Qt 6.8 非弃用形参 flags）。
+ * @details    对标 QInputDialog::getInt（qinputdialog.h:139-141：
+ *             `bool *ok = nullptr, Qt::WindowFlags flags = {}`）。
+ *             **该重载 Qt 没有 inputMethodHints 形参**（自旋框自带
+ *             ImhDigitsOnly，见 XSpinBox 构造内标注），故本函数同样
+ *             只收 flags（qinputdialog.cpp:1232-1240 的
+ *             `new QInputDialog(parent, flags)`）。
+ * @note       无 GUI 对话框环境：返回 value，*ok 置 false。
+ * @param      parent 父控件借用指针；可为 NULL。
+ * @param      title 对话框标题（UTF-8）；可为 NULL。
+ * @param      label 提示标签（UTF-8）；可为 NULL。
+ * @param      value 初始值。
+ * @param      minValue 最小值。
+ * @param      maxValue 最大值。
+ * @param      step 步进。
+ * @param      ok 输出：是否确认（可为 NULL）。
+ * @param      flags 窗口标志；0 = 仅补 Dialog 类型位。
+ * @return     输入的整数；无 GUI 环境返回 value。
+ */
+int XInputDialog_getInt_3(XWidget* parent, const char* title,
+                          const char* label, int value, int minValue,
+                          int maxValue, int step, bool* ok,
+                          XWidgetFlags flags);
 /**
  * @brief      弹出浮点输入（对标 QInputDialog::getDouble）。
  * @note       无 GUI 对话框环境：返回 value，*ok 置 false。
@@ -479,6 +574,66 @@ double XInputDialog_getDouble_2(XWidget* parent, const char* title,
                                 double minValue, double maxValue, int decimals,
                                 bool* ok);
 /**
+ * @brief      弹出浮点输入（UTF-8 重载，带 Qt 6.8 非弃用形参 flags）。
+ * @details    对标 QInputDialog::getDouble（qinputdialog.h:143-146：
+ *             `bool *ok = nullptr, Qt::WindowFlags flags = {},`
+ *             `double step = 1`）。**该重载 Qt 没有 inputMethodHints
+ *             形参**，故本函数只收 flags；尾参 step 由 getDouble_4 承载
+ *             （旧入口保持原行为：不设步进，实例缺省 1.0）。
+ * @note       无 GUI 对话框环境：返回 value，*ok 置 false。
+ * @param      parent 父控件借用指针；可为 NULL。
+ * @param      title 对话框标题（UTF-8）；可为 NULL。
+ * @param      label 提示标签（UTF-8）；可为 NULL。
+ * @param      value 初始值。
+ * @param      minValue 最小值。
+ * @param      maxValue 最大值。
+ * @param      decimals 小数位数。
+ * @param      ok 输出：是否确认（可为 NULL）。
+ * @param      flags 窗口标志；0 = 仅补 Dialog 类型位。
+ * @return     输入的浮点数；无 GUI 环境返回 value。
+ */
+double XInputDialog_getDouble_3(XWidget* parent, const char* title,
+                                const char* label, double value,
+                                double minValue, double maxValue, int decimals,
+                                bool* ok, XWidgetFlags flags);
+/**
+ * @brief      弹出浮点输入（UTF-8 重载，带 Qt 6.8 非弃用形参
+ *             flags + step）。
+ * @details    对标 QInputDialog::getDouble（qinputdialog.h:143-146：
+ *             `bool *ok = nullptr, Qt::WindowFlags flags = {},`
+ *             `double step = 1`）。Qt 的次序是
+ *             setDoubleDecimals（:1286）→ setDoubleRange（:1287）→
+ *             setDoubleValue（:1288）→ setDoubleStep（:1289），step 恒
+ *             **最后**落地；本实现沿用既有三参次序（range → value →
+ *             decimals，既有差异不在本函数内改动），step 紧随其后经
+ *             XInputDialog_setDoubleStep 落地（微调步进由
+ *             XInputDialog_doubleStep 回读）——相对其余三参的位置与 Qt
+ *             一致。
+ *             **step = 0 表示「不设步进」**（C 无缺省实参，取 0 作哨兵，
+ *             与 Qt 缺省实参 step = 1 的落地值一致）：实例保持缺省 1.0；
+ *             旧入口 getDouble/getDouble_2/getDouble_3 即按此口径委托
+ *             同一实现。要把步进显式设成 0 请用实例
+ *             XInputDialog_setDoubleStep（该 setter 保留 0，与
+ *             QDoubleSpinBox::setSingleStep 一致）。
+ * @note       无 GUI 对话框环境：返回 value，*ok 置 false。
+ * @param      parent 父控件借用指针；可为 NULL。
+ * @param      title 对话框标题（UTF-8）；可为 NULL。
+ * @param      label 提示标签（UTF-8）；可为 NULL。
+ * @param      value 初始值。
+ * @param      minValue 最小值。
+ * @param      maxValue 最大值。
+ * @param      decimals 小数位数。
+ * @param      ok 输出：是否确认（可为 NULL）。
+ * @param      flags 窗口标志；0 = 仅补 Dialog 类型位。
+ * @param      step 微调步进（负值按 QDoubleSpinBox::setSingleStep 钳 0）；
+ *             0 = 不设（保持实例缺省 1.0）。
+ * @return     输入的浮点数；无 GUI 环境返回 value。
+ */
+double XInputDialog_getDouble_4(XWidget* parent, const char* title,
+                                const char* label, double value,
+                                double minValue, double maxValue, int decimals,
+                                bool* ok, XWidgetFlags flags, double step);
+/**
  * @brief      弹出下拉选择（对标 QInputDialog::getItem）。
  * @note       无 GUI 对话框环境：返回 items[current]（越界返回空串），
  *             *ok 置 false。
@@ -511,6 +666,34 @@ XString* XInputDialog_getItem(XWidget* parent, const XString* title,
 XString* XInputDialog_getItem_2(XWidget* parent, const char* title,
                                 const char* label, const char* const* items,
                                 int count, int current, bool editable, bool* ok);
+/**
+ * @brief      弹出下拉选择（UTF-8 数组重载，带 Qt 6.8 非弃用形参
+ *             flags + inputMethodHints）。
+ * @details    对标 QInputDialog::getItem（qinputdialog.h:134-137：
+ *             `bool *ok = nullptr, Qt::WindowFlags flags = {},`
+ *             `Qt::InputMethodHints inputMethodHints = ImhNone`）；
+ *             兑现路径同 getText_4（qinputdialog.cpp:1330-1342）。
+ *             Qt 文档口径：hints 在**下拉框可编辑**且输入法激活时
+ *             生效（不可编辑时由选择器承载，不会被输入法消费）。
+ * @note       无 GUI 对话框环境：返回 items[current]（越界返回空串），
+ *             *ok 置 false。
+ * @param      parent 父控件借用指针；可为 NULL。
+ * @param      title 对话框标题（UTF-8）；可为 NULL。
+ * @param      label 提示标签（UTF-8）；可为 NULL。
+ * @param      items UTF-8 字符串数组。
+ * @param      count 数组元素个数。
+ * @param      current 当前选中下标（0 起）。
+ * @param      editable 是否可编辑。
+ * @param      ok 输出：是否确认（可为 NULL）。
+ * @param      flags 窗口标志；0 = 仅补 Dialog 类型位。
+ * @param      inputMethodHints 输入法提示位组合；0 = 不设置。
+ * @return     新建的 XString，调用方拥有，须 XClassDelete。
+ */
+XString* XInputDialog_getItem_3(XWidget* parent, const char* title,
+                                const char* label, const char* const* items,
+                                int count, int current, bool editable,
+                                bool* ok, XWidgetFlags flags,
+                                XInputMethodHints inputMethodHints);
 
 /* ==================== 非阻塞打开（对标 QInputDialog::open） ==================== */
 

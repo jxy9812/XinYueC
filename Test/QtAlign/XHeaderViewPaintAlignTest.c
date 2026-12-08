@@ -35,6 +35,8 @@
 
 #include "XHeaderView.h"
 #include "XHeaderView_Protected.h" /* setStretchViewportLength（K-64 视口宽复用）。 */
+#include "XTableWidget.h"      /* [L5257] 列头带消费宿主表头缺省对齐（等价自绘）。 */
+#include "XTableView.h"        /* XTableView_setColumnWidth / horizontalHeader。 */
 #include "XEvent.h"            /* XMouseEvent / XPoint 构造（拖拽事件注入）。 */
 #include "XEventType.h"        /* XEVENT_TYPE_MOUSE_BUTTON_PRESS/RELEASE/MOVE。 */
 #include "XWindowEvent.h"       /* XPaintEvent_create（独立摆放 PaintEvent 注入）。 */
@@ -82,30 +84,43 @@ static void xqp_mouse(XHeaderView* header, XEventType type, int x, int y)
     XObject_event_base((XObject*)header, (XEvent*)&me);
 }
 
-/* ==================== §B3 内容测算：无模型回落缺省 ==================== */
+/* ==================== §B3 内容测算：无模型一律 -1（Qt count()==0） ==================== */
 
-XQ_TEST(XHeaderViewPaint, sectionSizeHintNoModelFallsToDefault)
+XQ_TEST(XHeaderViewPaint, sectionSizeHintNoModelReturnsMinusOne)
 {
     XHeaderView* hh = XHeaderView_create(NULL, 0, 0);
     XQ_REQUIRE(hh != NULL);
     XHeaderView_setCount(hh, 3);
     XHeaderView_setDefaultSectionSize(hh, 88);
-    /* 无模型 ⇒ 内容测算回落缺省段尺寸（保持旧口径可用值）。 */
-    XQ_EQ_I64(XHeaderView_sectionSizeHint(hh, 0), 88);
-    XQ_EQ_I64(XHeaderView_sectionSizeHint(hh, 2), 88);
+    /* 对齐 Qt 6.8 QHeaderView::sectionSizeHint（qheaderview.cpp:527-540）
+     * + count()（:1006-1012、qheaderview_p.h:135）：段数由模型驱动，
+     * 无模型 count()==0 ⇒ 任意段越界返回 -1；Qt 没有「无模型回落
+     * defaultSectionSize」（本机 Qt 6.8.0 offscreen 探针：无模型
+     * sectionSizeHint(0)==-1、defaultSectionSize()==100）。 */
+    XQ_EQ_I64(XHeaderView_sectionSizeHint(hh, 0), -1);
+    XQ_EQ_I64(XHeaderView_sectionSizeHint(hh, 2), -1);
     /* 越界 ⇒ -1。 */
     XQ_EQ_I64(XHeaderView_sectionSizeHint(hh, 3), -1);
+    /* 缺省段尺寸只是几何事实源，不再被 sectionSizeHint 消费。 */
+    XQ_EQ_I64(XHeaderView_defaultSectionSize(hh), 88);
     XClassDelete((XClass*)hh);
 }
 
 XQ_TEST(XHeaderViewPaint, sectionSizeHintHiddenIsZero)
 {
     XHeaderView* hh = XHeaderView_create(NULL, 0, 0);
-    XQ_REQUIRE(hh != NULL);
+    XAbstractItemModel* model = XAbstractItemModel_create();
+    XQ_REQUIRE(hh != NULL && model != NULL);
+    /* 隐藏段语义以「段存在」为前提（Qt 段数由模型驱动）；无模型时
+     * sectionSizeHint 一律 -1（见上一条用例），故此处挂真模型。 */
+    XAbstractItemModel_setDimension(model, 1, 3);
     XHeaderView_setCount(hh, 3);
+    XHeaderView_setModel(hh, model);
     XHeaderView_hideSection(hh, 1);
     XQ_EQ_I64(XHeaderView_sectionSizeHint(hh, 1), 0);
+    XHeaderView_setModel(hh, NULL);
     XClassDelete((XClass*)hh);
+    XClassDelete((XClass*)model);
 }
 
 /* ==================== §B3 内容测算：有模型走内容 ==================== */
@@ -298,6 +313,360 @@ XQ_TEST(XHeaderViewPaint, paintSectionActuallyDrawsUnderGrab)
     }
     XClassDelete((XClass*)hh);
     if (model) XClassDelete((XClass*)model);
+}
+
+/* ==================== [L5257 2026-11-30] defaultAlignment 绘制消费 ====================
+ * 对齐依据（Qt 6.8.3 实证，/home/xinyue/Qt-src/6.8.3）：
+ *  - QHeaderViewPrivate::setDefaultValues 缺省对齐按方向取值
+ *    （qheaderview_p.h:151-153）：水平=AlignCenter、垂直=Left|VCenter；
+ *  - QHeaderView::initStyleOption 把对齐下发进样式选项
+ *    （qheaderview.cpp:2887-2891）：opt.textAlignment = 模型
+ *    TextAlignmentRole 有效 ? 模型值 : d->defaultAlignment；
+ *  - QCommonStyle CE_HeaderLabel 用 drawItemText 按 textAlignment 排版
+ *    （qcommonstyle.cpp:1699）⇒ 对齐位真实改变文本起笔位置；
+ *  - QStyleSheetStyle CE_HeaderLabel 转发底层样式（qstylesheetstyle.cpp:
+ *    4122-4152）⇒ 消费永远落在文本排版这一层。
+ * 本组锁的是「绘制真消费」：改 defaultAlignment 后 grab 出图必须变
+ * （对标 paintSectionActuallyDrawsUnderGrab 的孪生图对比法），并按
+ * HeaderMargin=4（XCommonStyle.c:4432）给出贴左/贴右的几何阈值。 */
+
+/** @brief 两图在矩形 [x0,x1)×[y0,y1) 内差异像素的最小 x（无差异 -1）。 */
+static int xqp_diffMinXInRect(const XImage* a, const XImage* b, int x0, int x1,
+                              int y0, int y1)
+{
+    int n = -1;
+    int x;
+    int y;
+    int w;
+    int h;
+    if (!a || !b) return -1;
+    w = XImage_width(a);
+    if (XImage_width(b) < w) w = XImage_width(b);
+    h = XImage_height(a);
+    if (XImage_height(b) < h) h = XImage_height(b);
+    if (x1 > w) x1 = w;
+    if (y1 > h) y1 = h;
+    for (y = y0; y < y1; ++y)
+        for (x = x0; x < x1; ++x)
+            if (XImage_pixel(a, x, y) != XImage_pixel(b, x, y) &&
+                (n < 0 || x < n))
+                n = x;
+    return n;
+}
+
+/** @brief 两图在列区间 [x0,x1) 内差异像素的最小 x（无差异返回 -1）。 */
+static int xqp_diffMinXInRange(const XImage* a, const XImage* b, int x0, int x1)
+{
+    return xqp_diffMinXInRect(a, b, x0, x1, 0, (1 << 30) / 2);
+}
+
+/** @brief 两图在列区间 [x0,x1) 内差异像素的右缘（最大 x+1；无差异 -1）。 */
+static int xqp_diffMaxXInRange(const XImage* a, const XImage* b, int x0, int x1)
+{
+    int n = -1;
+    int x;
+    int y;
+    int w;
+    int h;
+    if (!a || !b) return -1;
+    w = XImage_width(a);
+    if (XImage_width(b) < w) w = XImage_width(b);
+    h = XImage_height(a);
+    if (XImage_height(b) < h) h = XImage_height(b);
+    if (x1 > w) x1 = w;
+    for (y = 0; y < h; ++y)
+        for (x = x0; x < x1; ++x)
+            if (XImage_pixel(a, x, y) != XImage_pixel(b, x, y) && x + 1 > n)
+                n = x + 1;
+    return n;
+}
+
+/** @brief 两图在列区间 [x0,x1) 内差异像素的最小 y（无差异返回 -1）。 */
+static int xqp_diffMinYInRange(const XImage* a, const XImage* b, int x0, int x1)
+{
+    int n = -1;
+    int x;
+    int y;
+    int w;
+    int h;
+    if (!a || !b) return -1;
+    w = XImage_width(a);
+    if (XImage_width(b) < w) w = XImage_width(b);
+    h = XImage_height(a);
+    if (XImage_height(b) < h) h = XImage_height(b);
+    if (x1 > w) x1 = w;
+    for (y = 0; y < h; ++y)
+        for (x = x0; x < x1; ++x)
+            if (XImage_pixel(a, x, y) != XImage_pixel(b, x, y)) return y;
+    return n;
+}
+
+XQ_TEST(XHeaderViewPaint, defaultAlignmentDrivesSectionTextLayout)
+{
+    XHeaderView* hh = XHeaderView_create(NULL, 0, 0);
+    XHeaderView* bare;
+    XAbstractItemModel* model;
+    XImage* bareShot;
+    XImage* shotCenter;
+    XImage* shotLeft;
+    XImage* shotRight;
+    XImage* shotTop;
+    XImage* shotBack;
+    int centerMinX;
+    int leftMinX;
+    int rightMinX;
+    int rightMaxX;
+    int vcenterMinY;
+    int topMinY;
+    int diff;
+    XQ_REQUIRE(hh != NULL);
+    /* 段 0 宽 100 / 总高 40：居中与顶对齐的垂直落差放大到可判读
+     * （labelRect 高 = 40 − HeaderMargin×2 = 32，垂直居中起笔 ≈ 4 +
+     * (32 − textH)/2，顶对齐起笔 = 4）。 */
+    XHeaderView_setCount(hh, 4);
+    XHeaderView_setSectionSize(hh, 0, 100);
+    XHeaderView_setSectionSize(hh, 1, 150);
+    XHeaderView_setSectionSize(hh, 2, 200);
+    XHeaderView_setSectionSize(hh, 3, 100);
+    XWidget_setGeometry((XWidget*)hh, 0, 0, 550, 40);
+    model = XAbstractItemModel_create();
+    XQ_REQUIRE(model != NULL);
+    XAbstractItemModel_setDimension(model, 1, 4);
+    XAbstractItemModel_setHeaderData_2(model, 0, 0, "列一");
+    XAbstractItemModel_setHeaderData_2(model, 1, 0, "列二");
+    XAbstractItemModel_setHeaderData_2(model, 2, 0, "列三");
+    XAbstractItemModel_setHeaderData_2(model, 3, 0, "列四");
+    XHeaderView_setModel(hh, model);
+    /* 无文本孪生（同几何/同段宽/无模型）：与主图逐像素差异 = 段文本
+     * 字形本身（同 paintSectionActuallyDrawsUnderGrab ②′ 口径）。 */
+    bare = XHeaderView_create(NULL, 0, 0);
+    XQ_REQUIRE(bare != NULL);
+    XHeaderView_setCount(bare, 4);
+    XHeaderView_setSectionSize(bare, 0, 100);
+    XHeaderView_setSectionSize(bare, 1, 150);
+    XHeaderView_setSectionSize(bare, 2, 200);
+    XHeaderView_setSectionSize(bare, 3, 100);
+    XWidget_setGeometry((XWidget*)bare, 0, 0, 550, 40);
+    bareShot = XWidget_grab((XWidget*)bare);
+    XQ_REQUIRE(bareShot != NULL);
+
+    /* ① 缺省（水平头=AlignCenter，XHeaderView.c init 对标
+     *    qheaderview_p.h:151-153）：段 0 文本起笔在右半。 */
+    shotCenter = XWidget_grab((XWidget*)hh);
+    XQ_REQUIRE(shotCenter != NULL);
+    centerMinX = xqp_diffMinXInRange(shotCenter, bareShot, 0, 99);
+    XQ_CHECK_MSG(centerMinX > 20,
+                 "缺省居中：段 0 文本起笔应在右半（minX=%d）", centerMinX);
+
+    /* ② Left|VCenter：文本移到左缘（HeaderMargin=4 ⇒ 起笔 ≤12）。
+     *    未消费 defaultAlignment 时出图与居中完全相同 ⇒ 两条同时红。 */
+    XHeaderView_setDefaultAlignment(hh, (int)XAlignment_Left |
+                                        (int)XAlignment_VCenter);
+    shotLeft = XWidget_grab((XWidget*)hh);
+    XQ_REQUIRE(shotLeft != NULL);
+    diff = xqp_diffPixels(shotCenter, shotLeft);
+    XQ_CHECK_MSG(diff > 0,
+                 "Left 对齐未改变段文本排版（0 像素差异）⇒ "
+                 "defaultAlignment 绘制零消费");
+    leftMinX = xqp_diffMinXInRange(shotLeft, bareShot, 0, 99);
+    XQ_CHECK_MSG(leftMinX >= 0 && leftMinX < centerMinX,
+                 "左对齐起笔必须比居中更靠左（%d vs %d）", leftMinX,
+                 centerMinX);
+    XQ_CHECK_MSG(leftMinX <= 12,
+                 "左对齐起笔应贴段左缘（HeaderMargin=4，minX=%d）", leftMinX);
+
+    /* ③ Right|VCenter：文本贴右缘（段宽 100 − HeaderMargin ⇒ 右缘 ≈96）。 */
+    XHeaderView_setDefaultAlignment(hh, (int)XAlignment_Right |
+                                        (int)XAlignment_VCenter);
+    shotRight = XWidget_grab((XWidget*)hh);
+    XQ_REQUIRE(shotRight != NULL);
+    rightMinX = xqp_diffMinXInRange(shotRight, bareShot, 0, 99);
+    rightMaxX = xqp_diffMaxXInRange(shotRight, bareShot, 0, 99);
+    XQ_CHECK_MSG(rightMinX > centerMinX,
+                 "右对齐起笔必须比居中更靠右（%d vs %d）", rightMinX,
+                 centerMinX);
+    XQ_CHECK_MSG(rightMaxX >= 88,
+                 "右对齐文本应贴段右缘（≈96，maxX=%d）", rightMaxX);
+
+    /* ④ Top：垂直位消费——顶对齐起笔必须比垂直居中更靠上。 */
+    XHeaderView_setDefaultAlignment(hh, (int)XAlignment_Left |
+                                        (int)XAlignment_Top);
+    shotTop = XWidget_grab((XWidget*)hh);
+    XQ_REQUIRE(shotTop != NULL);
+    vcenterMinY = xqp_diffMinYInRange(shotLeft, bareShot, 0, 99);
+    topMinY = xqp_diffMinYInRange(shotTop, bareShot, 0, 99);
+    XQ_CHECK_MSG(vcenterMinY >= 0 && topMinY >= 0 && topMinY < vcenterMinY,
+                 "顶对齐文本必须比垂直居中更靠上（%d vs %d）", topMinY,
+                 vcenterMinY);
+
+    /* ⑤ setter 回 Center 后与最初缺省图逐像素一致（同值往返不变，
+     *    对标 Qt setDefaultAlignment 的 update 语义：状态真变才重绘）。 */
+    XHeaderView_setDefaultAlignment(hh, (int)XAlignment_Center);
+    shotBack = XWidget_grab((XWidget*)hh);
+    XQ_REQUIRE(shotBack != NULL);
+    diff = xqp_diffPixels(shotCenter, shotBack);
+    XQ_CHECK_MSG(diff == 0,
+                 "复位缺省对齐后应回到原排版（%d 像素差异）", diff);
+
+    XClassDelete((XClass*)shotCenter);
+    XClassDelete((XClass*)shotLeft);
+    XClassDelete((XClass*)shotRight);
+    XClassDelete((XClass*)shotTop);
+    XClassDelete((XClass*)shotBack);
+    XClassDelete((XClass*)bareShot);
+    XClassDelete((XClass*)bare);
+    XClassDelete((XClass*)hh);
+    XClassDelete((XClass*)model);
+}
+
+XQ_TEST(XHeaderViewPaint, verticalHeaderDefaultAlignmentPaintsLeft)
+{
+    XHeaderView* vh = XHeaderView_create(NULL, 0, 1);
+    XHeaderView* bare;
+    XAbstractItemModel* model;
+    XImage* bareShot;
+    XImage* shotDefault;
+    XImage* shotCenter;
+    XImage* shotBack;
+    int leftMinX;
+    int centerMinX;
+    int diff;
+    XQ_REQUIRE(vh != NULL);
+    /* 垂直头：3 段（每段高 30，缺省口径），视图加宽到 80 让 Left 与
+     * Center 的水平落差可判读（labelRect 宽 = 80 − HeaderMargin×2 = 72）。 */
+    XHeaderView_setCount(vh, 3);
+    XWidget_setGeometry((XWidget*)vh, 0, 0, 80, 90);
+    model = XAbstractItemModel_create();
+    XQ_REQUIRE(model != NULL);
+    XAbstractItemModel_setDimension(model, 3, 1);
+    XAbstractItemModel_setHeaderData_2(model, 0, 1, "行一");
+    XAbstractItemModel_setHeaderData_2(model, 1, 1, "行二");
+    XAbstractItemModel_setHeaderData_2(model, 2, 1, "行三");
+    XHeaderView_setModel(vh, model);
+    bare = XHeaderView_create(NULL, 0, 1);
+    XQ_REQUIRE(bare != NULL);
+    XHeaderView_setCount(bare, 3);
+    XWidget_setGeometry((XWidget*)bare, 0, 0, 80, 90);
+    bareShot = XWidget_grab((XWidget*)bare);
+    XQ_REQUIRE(bareShot != NULL);
+
+    /* ① 垂直头缺省 = Left|VCenter（qheaderview_p.h:151-153）⇒ 文本贴左。
+     *    旧绘制路径硬编码居中 ⇒ 缺省值完全不体现 ⇒ 本断言红。 */
+    shotDefault = XWidget_grab((XWidget*)vh);
+    XQ_REQUIRE(shotDefault != NULL);
+    leftMinX = xqp_diffMinXInRange(shotDefault, bareShot, 0, 79);
+    XQ_CHECK_MSG(leftMinX >= 0 && leftMinX <= 12,
+                 "垂直头缺省左对齐：文本起笔应贴左（minX=%d）", leftMinX);
+
+    /* ② 改 Center：文本明显右移（消费 defaultAlignment 的正证）。 */
+    XHeaderView_setDefaultAlignment(vh, (int)XAlignment_Center);
+    shotCenter = XWidget_grab((XWidget*)vh);
+    XQ_REQUIRE(shotCenter != NULL);
+    diff = xqp_diffPixels(shotDefault, shotCenter);
+    XQ_CHECK_MSG(diff > 0,
+                 "垂直头改 Center 未改变排版（0 像素差异）⇒ 零消费");
+    centerMinX = xqp_diffMinXInRange(shotCenter, bareShot, 0, 79);
+    XQ_CHECK_MSG(centerMinX > leftMinX + 8,
+                 "居中起笔必须明显比贴左靠右（%d vs %d）", centerMinX,
+                 leftMinX);
+
+    /* ③ 改回缺省：与最初出图一致（往返不变）。 */
+    XHeaderView_setDefaultAlignment(vh, (int)XAlignment_Left |
+                                        (int)XAlignment_VCenter);
+    shotBack = XWidget_grab((XWidget*)vh);
+    XQ_REQUIRE(shotBack != NULL);
+    diff = xqp_diffPixels(shotDefault, shotBack);
+    XQ_CHECK_MSG(diff == 0,
+                 "垂直头改回缺省后应回到原排版（%d 像素差异）", diff);
+
+    XClassDelete((XClass*)shotDefault);
+    XClassDelete((XClass*)shotCenter);
+    XClassDelete((XClass*)shotBack);
+    XClassDelete((XClass*)bareShot);
+    XClassDelete((XClass*)bare);
+    XClassDelete((XClass*)vh);
+    XClassDelete((XClass*)model);
+}
+
+/* ==================== [L5257] XTableWidget 列头带消费宿主表头缺省对齐 ====================
+ * XTableWidget 的列头带是 paintSection 的**等价自绘**（不走 XHeaderView
+ * 控件 paintEvent，直调 CE_HeaderSection + CE_HeaderLabel，
+ * XTableWidget.c）——Qt 的 QTableView 列头段全部由子 QHeaderView::
+ * paintSection 绘制（读 d->defaultAlignment，qheaderview.cpp:2887-2982）
+ * ⇒ 带文本对齐必须取宿主表头的 defaultAlignment，否则 setter 对应用
+ * 主表格视觉无效。 */
+
+XQ_TEST(XHeaderViewPaint, tableBandConsumesDefaultAlignment)
+{
+    static const char* labels[4] = { "列一", "", "", "" };
+    XTableWidget* tw = XTableWidget_create(NULL, 0);
+    XTableWidget* bare;
+    XHeaderView* hh;
+    XImage* bareShot;
+    XImage* shotCenter;
+    XImage* shotLeft;
+    XImage* shotBack;
+    int centerMinX;
+    int leftMinX;
+    int diff;
+    XQ_REQUIRE(tw != NULL);
+    XTableWidget_setColumnCount(tw, 4);
+    XTableView_setColumnWidth(&tw->m_base, 0, 100);
+    XTableWidget_setHorizontalHeaderLabels(tw, labels, 4);
+    XWidget_resize((XWidget*)tw, 400, 120);
+    hh = XTableView_horizontalHeader(&tw->m_base);
+    XQ_REQUIRE(hh != NULL);
+    /* 无标签孪生表（同列数/同列宽/同几何）：两图差异 = 列头带文本。 */
+    bare = XTableWidget_create(NULL, 0);
+    XQ_REQUIRE(bare != NULL);
+    XTableWidget_setColumnCount(bare, 4);
+    XTableView_setColumnWidth(&bare->m_base, 0, 100);
+    XWidget_resize((XWidget*)bare, 400, 120);
+    bareShot = XWidget_grab((XWidget*)bare);
+    XQ_REQUIRE(bareShot != NULL);
+
+    /* ① 缺省（表头缺省 Center，qheaderview_p.h:152）：列 0 文本起笔在
+     *    右半。扫描限列头带（y<30，缺省带高 ~22）。 */
+    shotCenter = XWidget_grab((XWidget*)tw);
+    XQ_REQUIRE(shotCenter != NULL);
+    centerMinX = xqp_diffMinXInRect(shotCenter, bareShot, 0, 99, 0, 30);
+    XQ_CHECK_MSG(centerMinX > 20,
+                 "列头带缺省居中：列 0 文本起笔应在右半（minX=%d）",
+                 centerMinX);
+
+    /* ② 改宿主表头 defaultAlignment=Left：带文本必须明显左移。
+     *    @note 表左侧有行头带（列区起点非 0，实测 ~40px）⇒ 不用「贴列
+     *    左缘 ≤12」的绝对阈值，改用相对位移：红态（零消费）位移=0，
+     *    绿态（真消费）位移 ≥ 文本宽的一半量级。 */
+    XHeaderView_setDefaultAlignment(hh, (int)XAlignment_Left |
+                                        (int)XAlignment_VCenter);
+    shotLeft = XWidget_grab((XWidget*)tw);
+    XQ_REQUIRE(shotLeft != NULL);
+    diff = xqp_diffPixels(shotCenter, shotLeft);
+    XQ_CHECK_MSG(diff > 0,
+                 "改宿主表头对齐未改变列头带排版（0 像素差异）⇒ 带零消费");
+    leftMinX = xqp_diffMinXInRect(shotLeft, bareShot, 0, 99, 0, 30);
+    XQ_CHECK_MSG(leftMinX >= 0 && leftMinX < centerMinX,
+                 "列头带左对齐起笔必须比居中靠左（%d vs %d）", leftMinX,
+                 centerMinX);
+    XQ_CHECK_MSG(centerMinX - leftMinX >= 15,
+                 "左对齐位移必须显著（红态=0）：≥15px（实测 %d）",
+                 centerMinX - leftMinX);
+
+    /* ③ 改回缺省：与最初出图一致（往返不变）。 */
+    XHeaderView_setDefaultAlignment(hh, (int)XAlignment_Center);
+    shotBack = XWidget_grab((XWidget*)tw);
+    XQ_REQUIRE(shotBack != NULL);
+    diff = xqp_diffPixels(shotCenter, shotBack);
+    XQ_CHECK_MSG(diff == 0,
+                 "列头带改回缺省后应回到原排版（%d 像素差异）", diff);
+
+    XClassDelete((XClass*)shotCenter);
+    XClassDelete((XClass*)shotLeft);
+    XClassDelete((XClass*)shotBack);
+    XClassDelete((XClass*)bareShot);
+    XClassDelete((XClass*)bare);
+    XClassDelete((XClass*)tw);
 }
 
 /* ==================== K-64 offset 联动 ==================== */

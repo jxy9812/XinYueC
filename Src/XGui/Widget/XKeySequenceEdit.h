@@ -13,8 +13,14 @@
  *               非捕获态不消费任何按键（Tab 走链、其余上抛）；
  *             - keySequence/setKeySequence/clear；
  *             - maximumSequenceLength/setMaximumSequenceLength；
- *             - finishingKey：Return/Enter 确认序列，Esc 清空并结束
- *               捕获，Backspace 删除最后一组（对标 Qt 行为）；
+ *             - finishingKey（**[项目有意偏差]**：Qt 6.8 只有 Tab/Backtab
+ *               收口，Return/Enter/Esc/Backspace 均被当普通键录进序列，
+ *               Backspace 仅在行编辑文本全选时才清空不录，
+ *               qkeysequenceedit.cpp:32/311-317/336-341 —— 详见
+ *               XKeySequenceEdit.c:347-360 与 :377-384 的偏差注记，权威锁
+ *               Test/QtAlign/XKeySequenceEditAlignTest.c:18-19/254-265）：
+ *               Return/Enter 确认序列，Esc 清空并结束捕获，Backspace 删除
+ *               最后一组；
  *             - 信号：keySequenceChanged(XKeySequence*)/
  *               editingFinished()——录制期（逐键/Backspace）**不发射**
  *               keySequenceChanged（对标 Qt 录制路径只刷新内嵌行编辑
@@ -52,7 +58,12 @@ extern "C" {
  *  @note  与 `XKEYSEQUENCE_MAX_LENGTH`（XKeySequence.h）同值；保留本名
  *         是为了让既有调用点（测试/演示）不因值类型上移而改字。 */
 #define XKEYSEQUENCEEDIT_MAX_LENGTH XKEYSEQUENCE_MAX_LENGTH
-/** @brief 结束键组合最大条目数（对标 Qt 默认 2 项：Tab/Backtab；留余量）。 */
+/** @brief 结束键组合的历史容量宏（**不再是上限**）。
+ *  @note  Qt 6.8 的 finishingKeyCombinations 是 QList<QKeyCombination>，
+ *         setFinishingKeyCombinations 直接整体赋值、**无条数上限**
+ *         （qkeysequenceedit.cpp:220-225）。X 已把存储改为 XVector 动态
+ *         容器（同 Qt 语义，超 8 条全部保留）；本宏仅为兼容旧调用点保留，
+ *         不再参与任何截断判定。 */
 #define XKEYSEQUENCEEDIT_MAX_FINISHING 8
 
 /* XKeyCombination / XKeySequence 已上移到 XKeySequence.h（单一事实源）：
@@ -69,8 +80,13 @@ typedef struct XKeySequenceEdit
     /* ---- 8 字节对齐组 ---- */
     XKeySequence m_sequence; /**< 当前快捷键序列。 */
     XKeySequence m_oldSequence; /**< 确认前的旧序列。 */
-    XKeyCombination m_finishing[XKEYSEQUENCEEDIT_MAX_FINISHING]; /**< 结束编辑的键组合
-                                  （对标 finishingKeyCombinations；默认 Tab/Backtab）。 */
+    /* 结束键组合（对标 finishingKeyCombinations；默认 Tab/Backtab）。
+     * Qt 6.8 是 QList<QKeyCombination>，条数**不设上限**
+     * （qkeysequenceedit.cpp:220-225 直接赋值）⇒ 此处同样用框架动态容器
+     * （XVector<XKeyCombination>，对象拥有），不再有固定数组/截断。
+     * [Qt6.8 对齐 2026-11-22：替换原 XKeyCombination[8] + uint8 计数]。 */
+    XVector* m_finishing;    /**< 结束编辑的键组合表（XVector<XKeyCombination>，
+                                  对象拥有；init 播种 Tab/Backtab）。 */
     XTimerId m_idleTimer;    /**< 捕获空闲超时定时器（XTIMER_INVALID_ID=未启动；
                                   捕获期间 X 毫秒无输入自动结束捕获，防键盘陷阱；
                                   与释放键收口定时器职责分离：5s=退捕获）。 */
@@ -85,7 +101,6 @@ typedef struct XKeySequenceEdit
                                   局部坐标；宽 0=不可命中；P3-35）。 */
     /* ---- 1 字节组 ---- */
     uint8_t m_maxLength;     /**< 序列最大长度（默认 4；setter 拒绝 <1 或 >4）。 */
-    uint8_t m_finishingCount;/**< 结束键组合数量（默认 2；setter 上限 8）。 */
     /* ---- 位域组（2 个布尔打包 1 字节） ---- */
     uint8_t m_clearButton : 1; /**< 清除按钮开关（默认 false）。 */
     uint8_t m_capturing : 1; /**< 捕获态机：true=捕获中（获得焦点发起，
@@ -191,13 +206,14 @@ int XKeySequenceEdit_finishingKeyCombinationCount(
 /**
  * @brief      获取结束键组合数组（对标 finishingKeyCombinations）。
  *
- * @details    XGui 无 QList：返回内部借用数组，元素个数由
- *             XKeySequenceEdit_finishingKeyCombinationCount 给出；默认
- *             为 Qt 的 {Tab, Backtab}（无修饰键）。任何命中该列表的组合
- *             按下时结束编辑并发射 editingFinished()。
+ * @details    XGui 无 QList：返回内部借用数组（XVector 连续元素），元素
+ *             个数由 XKeySequenceEdit_finishingKeyCombinationCount 给出；
+ *             默认为 Qt 的 {Tab, Backtab}（无修饰键）。任何命中该列表的
+ *             组合按下时结束编辑并发射 editingFinished()。
  *
  * @param      self 目标控件；可为 NULL。
- * @return     借用只读数组指针；self 为 NULL 时返回 NULL。不得释放。
+ * @return     借用只读数组指针（空表/NULL 时返回 NULL，与
+ *             XVector_constData 口径一致）；不得释放，容器修改后失效。
  */
 const XKeyCombination* XKeySequenceEdit_finishingKeyCombinations(
     const XKeySequenceEdit* self);
@@ -205,13 +221,16 @@ const XKeyCombination* XKeySequenceEdit_finishingKeyCombinations(
 /**
  * @brief      设置结束键组合（对标 setFinishingKeyCombinations）。
  *
- * @details    XGui 无 QList<QKeyCombination>：以 (数组, 数量) 承载，超出
- *             XKEYSEQUENCEEDIT_MAX_FINISHING 的条目被截断；count<=0 或
- *             combos 为 NULL 时清空（此后仅 Return/Enter 结束编辑）。
+ * @details    XGui 无 QList<QKeyCombination>：以 (数组, 数量) 承载，
+ *             内部存入动态容器（XVector）。与 Qt 6.8
+ *             qkeysequenceedit.cpp:220-225 直接整体赋 QList 同口径：
+ *             **不设条数上限**（旧实现超 8 条静默截断，已修）；count<=0
+ *             或 combos 为 NULL 时清空（此后仅 Return/Enter 结束编辑）。
  *
  * @param      self 目标控件。
  * @param      combos 组合数组（借用读取，不接管所有权）；可为 NULL。
- * @param      count 组合数量。
+ * @param      count 组合数量（任意非负值；不再受
+ *             XKEYSEQUENCEEDIT_MAX_FINISHING 限制）。
  * @return     无返回值。
  */
 void XKeySequenceEdit_setFinishingKeyCombinations(

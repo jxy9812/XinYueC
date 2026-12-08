@@ -124,6 +124,14 @@ typedef struct TpGestureSink
     int m_gestureDouble; /**< TouchDrag: DoubleTap 判定次数。 */
     int m_gestureLong;   /**< TouchDrag: LongPress 判定次数。 */
     int m_gestureDrag;   /**< TouchDrag: DragBegin 判定次数。 */
+    /* [2026-11-21 回归锁] 手势事件**入口**的接受位（1=已被接受）。
+     * 框架下发手势事件前必须先置忽略位（XWidget.c
+     * xwidget_touchGestureNotify 的 XEvent_ignore），否则「覆写
+     * touchDragEvent 槽但未显式 ignore」的控件会被误判为「已认领手势」
+     * （Qt 6.8 QEvent 缺省 m_accept=true，qcoreevent.h:344；Qt 控件事件
+     * 槽默认 ignore，qwidget.cpp:9532-9534）。本 sink 正是这种「覆写但
+     * 不 ignore」的控件 ⇒ 入口接受位必须为 0。 */
+    int m_gestureEntryAccepted;
     bool m_claimDrag;    /**< DragBegin 认领开关（true=接受→左键拖仿真）。 */
     bool m_claimLong;    /**< LongPress 认领开关（true=接受→免右键合成）。 */
     bool m_claimDouble;  /**< DoubleTap 认领开关（true=接受→免 DBL 合成）。 */
@@ -141,7 +149,15 @@ static void TpGestureSink_mousePress(XWidget* self, XEvent* event)
         ++sink->m_rightPress;
     else
         ++sink->m_press;
-    /* 有意忽略（不 accept）：右键未接受才触发框架 CONTEXT_MENU 合成。 */
+    /* 有意**忽略**（显式 XEvent_ignore）：右键未接受才触发框架
+     * CONTEXT_MENU 合成。
+     * [2026-11-21 修正] 原先只写「不 accept」——但 XEvent **缺省已接受**
+     * （对标 Qt 6.8 QEvent::m_accept = true，qcoreevent.h:344），不显式
+     * ignore ⇒ 事件仍停在「已接受」态 ⇒ 框架的「右键按下未被接受才合成
+     * CONTEXT_MENU」判据永不成立 ⇒ 4.4 长按右键弹菜单用例假红。
+     * 显式 ignore 与 Qt 默认实现同款（qwidget.cpp:9532-9534
+     * QWidget::mousePressEvent 首行 event->ignore()）。 */
+    XEvent_ignore(event);
 }
 
 static void TpGestureSink_mouseRelease(XWidget* self, XEvent* event)
@@ -188,6 +204,13 @@ static void TpGestureSink_touchDrag(XWidget* self, XEvent* event)
     TpGestureSink* sink = (TpGestureSink*)self;
     const XGestureEvent* drag;
     if (XEvent_type(event) != XEVENT_TYPE_TOUCH_DRAG) return;
+    /* [2026-11-21 回归锁] 入口接受位快照：框架下发手势事件前必须先置
+     * 忽略位（未认领），控件显式 accept 才算认领（Qt 6.8 QEvent 缺省
+     * m_accept=true，qcoreevent.h:344 ⇒ 发送方须先 ignore；Qt 控件事件
+     * 槽默认 ignore，qwidget.cpp:9532-9534）。本 sink 覆写槽但**不**
+     * ignore ⇒ 入口接受位必须为 0，否则框架会把本控件误判为「已认领」
+     * ⇒ 双击不合成 DBL_CLICK / 拖动走左键仿真而非滚轮 / 长按不合成右键。 */
+    sink->m_gestureEntryAccepted = XEvent_isAccepted(event) ? 1 : 0;
     /* [减负对齐 QTouchEvent 2026-10-29] 手势载荷改 XGestureEvent：拖动
        四类映射为平移手势的四个状态（Started/Updated/Finished/Canceled）。 */
     drag = (const XGestureEvent*)event;
@@ -411,6 +434,15 @@ int XTouchMultiPointTest_run(void)
                   "4.1 tap：press@BEGIN 且 release@END");
         tp_expect(gs.m_gestureTap == 1,
                   "4.1 tap：TouchDrag Tap 收口通知到达");
+        /* [2026-11-21 回归锁] 手势事件下发时**缺省未接受**（未认领）：
+         * 认领必须由控件**显式** XEvent_accept 表达。本 sink 覆写
+         * touchDragEvent 但在非认领分支不调用 ignore —— 若框架不再预置
+         * 忽略位（XEvent 缺省已接受，Qt 6.8 qcoreevent.h:344），控件会被
+         * 误判为「已认领」⇒ 4.2 不合成 DBL_CLICK / 4.3 走左键仿真而非
+         * 滚轮 / 4.4 长按不合成右键。此断言锁住发送方的 XEvent_ignore
+         * 前置（XWidget.c xwidget_touchGestureNotify）。 */
+        tp_expect(gs.m_gestureEntryAccepted == 0,
+                  "4.1 tap：手势事件入口缺省未接受（认领须显式 accept）");
         /* 组间 CANCEL：清手势单序列状态（序列已收口，此处应为空操作）。 */
         tp_gestureStep(xw, XEVENT_TYPE_TOUCH_CANCEL, 5, 100, 100,
                        XTOUCHPOINT_STATE_RELEASED, 1060);

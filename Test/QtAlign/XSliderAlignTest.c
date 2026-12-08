@@ -33,6 +33,17 @@
  *             - 凹槽按下的按键语义按样式提示分派：中键 = 绝对定位并继续
  *               拖动，左键 = PageStepAdd/Sub + 500/50 连发且不进拖动；
  *               tracking=false 拖动只动 position、释放才提交 value。
+ *             [2026-11-22 矩阵 2705] 追加悬停子控件对齐锁：
+ *             - QSlider::event 的 HoverEnter/HoverLeave/HoverMove →
+ *               QSliderPrivate::updateHoverControl（qslider.cpp:132-172）：
+ *               handle 优先、其次 groove，其余 SC_None；命中变化才两段
+ *               标脏，同命中重复调用早退；
+ *             - QSlider::initStyleOption 的 `activeSubControls =
+ *               d->hoverControl`（qslider.cpp:126-129）⇒ 本框架写入
+ *               XStyleOption::m_hoverSubControl，且不再凭 WA_UnderMouse
+ *               无条件置整控件 State_MouseOver；
+ *             - 绘制路径真消费：捕获 DrawComplexControl 的选项断言
+ *               m_hoverSubControl / MouseOver 位。
  * @author     XinYueC 团队
  */
 #include "xq_align.h"
@@ -49,10 +60,12 @@
 #include "XStyleOption.h"
 #include "XCommonStyle.h"
 #include "XEvent.h"
+#include "XHoverEvent.h"
 #include "XImage.h"
 #include "XPainter.h"
 #include "XPalette.h"
 #include "XColor.h"
+#include "XMemory.h"
 #include "XVarList.h"
 
 /* ==================== 信号探针 ==================== */
@@ -598,6 +611,303 @@ XQ_TEST(XSlider, trackingOffDragKeepsValue)
     XQ_CHECK(XAbstractSlider_value((XAbstractSlider*)s) > 70);
 
     XClassDelete((XClass*)s);
+}
+
+/* ==================== 悬停子控件（矩阵 2705） ==================== */
+
+/** @brief 注入一次悬停事件（局部坐标），返回事件是否被接受。
+ *  @note 断言口径用 XEvent_isAccepted：Qt 的 QSlider::event 处理完
+ *        Hover* 仍回落 QAbstractSlider::event（qslider.cpp:316），
+ *        「已处理」与「event() 返回 true」是两件事。 */
+static bool sl_hover(XWidget* w, XEventType type, int x, int y)
+{
+    XHoverEvent* he;
+    XPoint p;
+    XPoint g;
+    XPoint old;
+    bool accepted;
+    XPoint_init(&p, x, y);
+    XPoint_init(&g, 100 + x, 100 + y);
+    XPoint_init(&old, 0, 0);
+    he = XHoverEvent_create(type, &p, &g, &old, 0);
+    if (!he) return false;
+    (void)XObject_event_base((XObject*)w, (XEvent*)he);
+    accepted = XEvent_isAccepted((XEvent*)he);
+    XClassDelete((XClass*)he);
+    return accepted;
+}
+
+/** @brief 注入一次无按键 MOUSE_MOVE（悬停兜底路径，等价 Qt 的
+ *         qapplication.cpp:2790-2806 HoverMove 合成）。 */
+static void sl_mouseMoveNoButton(XWidget* w, int x, int y)
+{
+    XMouseEvent me;
+    XPoint p;
+    XPoint_init(&p, x, y);
+    XMouseEvent_init(&me, XEVENT_TYPE_MOUSE_MOVE, XMouseButton_NoButton, 0, p);
+    XObject_event_base((XObject*)w, (XEvent*)&me);
+}
+
+/** @brief 按样式层 subControlRect(CC_Slider) 取子控件矩形（与控件命中
+ *         同源：Qt QSliderPrivate::newHoverControl 也走 style()->subControlRect，
+ *         qslider.cpp:146-170）。 */
+static XRect sl_subControlRect(XSlider* s, int sc)
+{
+    XStyleOption opt;
+    XSlider_initStyleOption(s, &opt);
+    return XStyle_subControlRect_base(XWidget_style((const XWidget*)s),
+                                      XStyleCC_Slider, &opt, sc,
+                                      (const XWidget*)s);
+}
+
+/** @brief 悬停命中追踪（对标 QSliderPrivate::updateHoverControl /
+ *         newHoverControl，qslider.cpp:132-172）。
+ *  @details 覆盖：缺省 None、HoverEnter 命中 handle、同子控件内移动不
+ *           重复标脏（update 返回 false）、HoverMove 到 groove、离开
+ *           → None、控件外 → None、WA_Hover 关断时「仍更新命中但不
+ *           标脏、返回 true」、MOUSE_MOVE 兜底刷新。
+ *  @note 旧用例中**没有**对 XSlider 的 State_MouseOver 断言（全仓
+ *        grep 仅 XCommonStyleHoverAlignTest 的滚动条断言，与本控件
+ *        无关）⇒ 本批无旧断言需要迁移；新的「不再无条件置整控件
+ *        MouseOver」口径由 hoverOptionConsumedByPaint 锁定。 */
+XQ_TEST(XSlider, hoverControlTracking)
+{
+    XSlider* s = XSlider_create_2(XGuiOrientation_Horizontal, NULL, 0);
+    XRect handle;
+    int handleCx;
+    int handleCy;
+    XQ_REQUIRE(s != NULL);
+    /* 缺省无悬停（对标 QSliderPrivate::init 的 hoverControl=SC_None）。 */
+    XQ_EQ_I64(XSlider_hoverControl(s), (int)XStyleSC_None);
+    XWidget_resize((XWidget*)s, 100, 20);
+    XWidget_show((XWidget*)s);
+    XAbstractSlider_setRange((XAbstractSlider*)s, 0, 100);
+    XAbstractSlider_setValue((XAbstractSlider*)s, 50);
+
+    handle = sl_subControlRect(s, (int)XStyleSC_SliderHandle);
+    XQ_REQUIRE(handle.x > 0);
+    XQ_EQ_I64(handle.width, 16);
+    handleCx = handle.x + handle.width / 2;
+    handleCy = handle.y + handle.height / 2;
+
+    /* ① HoverEnter 落把手 ⇒ Handle（handle 优先于 groove）。 */
+    XQ_CHECK(sl_hover((XWidget*)s, XEVENT_TYPE_HOVER_ENTER,
+                      handleCx, handleCy));
+    XQ_EQ_I64(XSlider_hoverControl(s), (int)XStyleSC_SliderHandle);
+
+    /* ② 仍在把手内移动（另一坐标）⇒ 命中未变，不重复标脏
+     *    （Qt updateHoverControl 的 `lastHoverControl != new...` 早退）。 */
+    XQ_CHECK(!XSlider_updateHoverControl(s, handle.x + 1,
+                                         handle.y + handle.height - 2));
+    XQ_EQ_I64(XSlider_hoverControl(s), (int)XStyleSC_SliderHandle);
+
+    /* ③ HoverMove 到把手左侧凹槽 ⇒ Groove。 */
+    XQ_CHECK(sl_hover((XWidget*)s, XEVENT_TYPE_HOVER_MOVE,
+                      handle.x - 1, handleCy));
+    XQ_EQ_I64(XSlider_hoverControl(s), (int)XStyleSC_SliderGroove);
+
+    /* ④ 凹槽内移动 ⇒ 命中未变，不重复标脏。 */
+    XQ_CHECK(!XSlider_updateHoverControl(s, 2, handleCy));
+    XQ_EQ_I64(XSlider_hoverControl(s), (int)XStyleSC_SliderGroove);
+
+    /* ⑤ HoverLeave 的 (-1,-1) ⇒ None（Qt qapplication.cpp:2094-2095）。 */
+    XQ_CHECK(sl_hover((XWidget*)s, XEVENT_TYPE_HOVER_LEAVE, -1, -1));
+    XQ_EQ_I64(XSlider_hoverControl(s), (int)XStyleSC_None);
+
+    /* ⑥ 控件外坐标 ⇒ None。 */
+    XQ_CHECK(sl_hover((XWidget*)s, XEVENT_TYPE_HOVER_ENTER, 150, 10));
+    XQ_EQ_I64(XSlider_hoverControl(s), (int)XStyleSC_None);
+
+    /* ⑦ 未声明 WA_Hover：Qt 的 `last != newHoverControl(pos) && doesHover`
+     *    里 newHoverControl 在 && 左侧 ⇒ 命中**仍更新**，只是不标脏、
+     *    返回 `!doesHover`=true。 */
+    XWidget_setAttribute((XWidget*)s, XWidgetAttribute_Hover, false);
+    XQ_CHECK(XSlider_updateHoverControl(s, handleCx, handleCy));
+    XQ_EQ_I64(XSlider_hoverControl(s), (int)XStyleSC_SliderHandle);
+    XWidget_setAttribute((XWidget*)s, XWidgetAttribute_Hover, true);
+
+    /* ⑧ MOUSE_MOVE 兜底（无按键）同样刷新命中。 */
+    sl_mouseMoveNoButton((XWidget*)s, 2, handleCy);
+    XQ_EQ_I64(XSlider_hoverControl(s), (int)XStyleSC_SliderGroove);
+    sl_mouseMoveNoButton((XWidget*)s, handleCx, handleCy);
+    XQ_EQ_I64(XSlider_hoverControl(s), (int)XStyleSC_SliderHandle);
+
+    XClassDelete((XClass*)s);
+}
+
+/** @brief 垂直方向的命中同源（handle 中心 vs 凹槽带；
+ *         QSliderPrivate::newHoverControl 与方向无关）。 */
+XQ_TEST(XSlider, hoverControlVertical)
+{
+    XSlider* s = XSlider_create_2(XGuiOrientation_Vertical, NULL, 0);
+    XRect handle;
+    XQ_REQUIRE(s != NULL);
+    XWidget_resize((XWidget*)s, 20, 100);
+    XWidget_show((XWidget*)s);
+    XAbstractSlider_setRange((XAbstractSlider*)s, 0, 100);
+    XAbstractSlider_setValue((XAbstractSlider*)s, 50);
+
+    handle = sl_subControlRect(s, (int)XStyleSC_SliderHandle);
+    XQ_REQUIRE(handle.y > 0);
+    XQ_EQ_I64(XSlider_hoverControl(s), (int)XStyleSC_None);
+    XQ_CHECK(XSlider_updateHoverControl(
+        s, handle.x + handle.width / 2,
+        handle.y + handle.height / 2));
+    XQ_EQ_I64(XSlider_hoverControl(s), (int)XStyleSC_SliderHandle);
+    XQ_CHECK(XSlider_updateHoverControl(s, handle.x + handle.width / 2,
+                                        handle.y - 1));
+    XQ_EQ_I64(XSlider_hoverControl(s), (int)XStyleSC_SliderGroove);
+    XQ_CHECK(XSlider_updateHoverControl(s, -1, -1));
+    XQ_EQ_I64(XSlider_hoverControl(s), (int)XStyleSC_None);
+
+    XClassDelete((XClass*)s);
+}
+
+/* ---- 绘制路径捕获样式：CC_Slider 选项的悬停通道快照 ---- */
+
+XCLASS_DEFINE_BEGING(XSliderCaptureStyle)
+XCLASS_DEFINE_EXTEND_END(XSliderCaptureStyle, XCommonStyle)
+
+typedef struct XSliderCaptureStyle
+{
+    XCommonStyle m_base; /**< 基类；必须是第一个成员。 */
+} XSliderCaptureStyle;
+
+static int sl_captureCalls = 0;
+static int sl_captureHover = -1;
+static uint32_t sl_captureState = 0;
+
+/** @brief 只捕获、不改行为：记录到达样式层的 CC_Slider 选项。 */
+static void sl_captureStyleDrawComplex(
+    XStyle* self, int cc, const XStyleOption* option, XPainter* painter,
+    const XWidget* widget)
+{
+    if (cc == XStyleCC_Slider && option) {
+        ++sl_captureCalls;
+        sl_captureHover = (int)option->m_hoverSubControl;
+        sl_captureState = option->m_state;
+    }
+    XClass_Parent(XCommonStyle, EXStyle_DrawComplexControl,
+                  void (*)(XStyle*, int, const XStyleOption*, XPainter*,
+                           const XWidget*))(self, cc, option, painter, widget);
+}
+
+static void sl_captureStylePolish(XStyle* self, XWidget* widget)
+{
+    XClass_Parent(XCommonStyle, EXStyle_Polish, void (*)(XStyle*, XWidget*))
+        (self, widget);
+}
+
+static void sl_captureStyleUnpolish(XStyle* self, XWidget* widget)
+{
+    XClass_Parent(XCommonStyle, EXStyle_Unpolish, void (*)(XStyle*, XWidget*))
+        (self, widget);
+}
+
+static XVtable* XSliderCaptureStyle_class_init(void)
+{
+    XVTABLE_INIT_DEFAULT(XSliderCaptureStyle)
+    XVTABLE_INHERIT_XCLASS(XCommonStyle);
+    XVTABLE_OVERLOAD_DEFAULT(EXStyle_DrawComplexControl,
+                             sl_captureStyleDrawComplex);
+    XVTABLE_OVERLOAD_DEFAULT(EXStyle_Polish, sl_captureStylePolish);
+    XVTABLE_OVERLOAD_DEFAULT(EXStyle_Unpolish, sl_captureStyleUnpolish);
+    return XVTABLE_DEFAULT;
+}
+
+static XSliderCaptureStyle* sl_createCaptureStyle(void)
+{
+    XSliderCaptureStyle* style = (XSliderCaptureStyle*)XMemory_malloc(
+        sizeof(XSliderCaptureStyle), XCLASS_DEFAULT_MEMORY_TYPE);
+    if (!style) return NULL;
+    XMemset(style, 0, sizeof(*style));
+    XCommonStyle_init(&style->m_base);
+    XClassSetVtable(style, XSliderCaptureStyle);
+    Set_Class_Memory(style, XCLASS_DEFAULT_MEMORY_TYPE);
+    Set_Class_IsHeap(style, true);
+    return style;
+}
+
+/** @brief 捕获一次 grab 的 CC_Slider 选项；返回是否捕获到。 */
+static bool sl_grabCapture(XSlider* s)
+{
+    XImage* grab;
+    sl_captureCalls = 0;
+    sl_captureHover = -1;
+    sl_captureState = 0;
+    grab = XWidget_grab((XWidget*)s);
+    if (!grab) return false;
+    XClassDelete((XClass*)grab);
+    return sl_captureCalls > 0;
+}
+
+/** @brief 绘制路径真消费悬停通道（对标 QSlider::initStyleOption 的
+ *         `activeSubControls = d->hoverControl`，qslider.cpp:126-129）。
+ *  @details 2026-11-22 矩阵 2705 的另一半：仅状态位正确不够，必须
+ *           证明 paintEvent 构造的选项里 `m_hoverSubControl` 就是当前
+ *           命中值；同时锁定「不再无条件置整控件 State_MouseOver」
+ *           ——测试把 WA_UnderMouse 置真模拟指针在控件内，无子控件
+ *           命中时选项必须**不带** MouseOver（旧实现无条件置位）。 */
+XQ_TEST(XSlider, hoverOptionConsumedByPaint)
+{
+    XWidget* host = XWidget_create(NULL, 0);
+    XSlider* s;
+    XSliderCaptureStyle* style;
+    XRect handle;
+    int handleCx;
+    int handleCy;
+    XQ_REQUIRE(host != NULL);
+    XWidget_resize(host, 140, 40);
+    s = XSlider_create_2(XGuiOrientation_Horizontal, host, 0);
+    XQ_REQUIRE(s != NULL);
+    XWidget_setGeometry((XWidget*)s, 0, 0, 100, 20);
+    XWidget_show(host);
+    style = sl_createCaptureStyle();
+    XQ_REQUIRE(style != NULL);
+    XWidget_setStyle((XWidget*)s, (XStyle*)style);
+    XAbstractSlider_setRange((XAbstractSlider*)s, 0, 100);
+    XAbstractSlider_setValue((XAbstractSlider*)s, 50);
+    /* 模拟「指针在控件上」：XStyleOption_initFrom 会据此置 MouseOver，
+     * 新口径必须在没有子控件命中时把它撤掉。 */
+    XWidget_setAttribute((XWidget*)s, XWidgetAttribute_UnderMouse, true);
+
+    handle = sl_subControlRect(s, (int)XStyleSC_SliderHandle);
+    XQ_REQUIRE(handle.x > 0);
+    handleCx = handle.x + handle.width / 2;
+    handleCy = handle.y + handle.height / 2;
+
+    /* ① 无子控件命中：选项点名 None，且不得带整控件 MouseOver。 */
+    (void)XSlider_updateHoverControl(s, -1, -1);
+    XQ_CHECK(sl_grabCapture(s));
+    XQ_EQ_I64(sl_captureHover, (int)XStyleSC_None);
+    XQ_CHECK_MSG((sl_captureState & XStyleState_MouseOver) == 0,
+                 "无子控件命中时不得置 State_MouseOver（state=0x%x）",
+                 sl_captureState);
+
+    /* ② 命中 handle：选项点名 Handle + MouseOver 恢复（供样式层闸门）。 */
+    XQ_CHECK(XSlider_updateHoverControl(s, handleCx, handleCy));
+    XQ_CHECK(sl_grabCapture(s));
+    XQ_EQ_I64(sl_captureHover, (int)XStyleSC_SliderHandle);
+    XQ_CHECK_MSG((sl_captureState & XStyleState_MouseOver) != 0,
+                 "命中 handle 时状态位应带 MouseOver（state=0x%x）",
+                 sl_captureState);
+
+    /* ③ 命中 groove：选项点名 Groove。 */
+    XQ_CHECK(XSlider_updateHoverControl(s, handle.x - 1, handleCy));
+    XQ_CHECK(sl_grabCapture(s));
+    XQ_EQ_I64(sl_captureHover, (int)XStyleSC_SliderGroove);
+    XQ_CHECK((sl_captureState & XStyleState_MouseOver) != 0);
+
+    /* ④ 离开：回 None 且 MouseOver 撤除。 */
+    XQ_CHECK(XSlider_updateHoverControl(s, -1, -1));
+    XQ_CHECK(sl_grabCapture(s));
+    XQ_EQ_I64(sl_captureHover, (int)XStyleSC_None);
+    XQ_CHECK((sl_captureState & XStyleState_MouseOver) == 0);
+
+    XWidget_setStyle((XWidget*)s, NULL);
+    XClassDelete((XClass*)s);
+    XClassDelete((XClass*)host);
+    XClassDelete((XClass*)style);
 }
 
 #endif /* XGUI_ON && XWIDGET_ON && XABSTRACTSLIDER_ON && XSLIDER_ON */

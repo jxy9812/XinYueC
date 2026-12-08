@@ -281,6 +281,36 @@ def vfd_snapshot(cli, side=0):
     return doc or {}
 
 
+def auto_start_ready(cli, payload, tag, timeout_s=15.0):
+    """启动自动序列：DI 首帧未到（「急停状态未知（数字量模块离线）」）时重试。
+
+    [2026-12-03 实锅] 快照 `valid = diValid || doValid` ⇒ DO 已有效但 DI
+    仍无效时 `wait_digital_valid` 会提前返回；启动闸要求 **DI** 有效。
+    对"离线"这一种错误在时限内重试，其它错误（闸门/权限）立即返回。"""
+    deadline = time.time() + timeout_s
+    r = auto_control(cli, payload, tag)
+    while (not r.get(proto.KEY_OK)
+           and "数字量模块离线" in str(r.get(proto.KEY_ERR, ""))
+           and time.time() < deadline):
+        time.sleep(0.5)
+        r = auto_control(cli, payload, tag)
+    return r
+
+
+def wait_digital_valid(cli, timeout_s=12.0):
+    """等数字量模块首帧（`valid=True`）再启动自动序列。
+
+    [2026-12-03 实锅] 服务端刚起时数字量 Hub 尚未完成首拍 ⇒
+    `estopState` 为「未知（模块离线）」⇒ 启动四闸拒绝（S1/S2 起初误判为
+    产品缺陷；后跑的 S3/S4 均通过）。这里等首帧有效，超时只告警不阻断
+    （后续断言仍会给出真实原因）。"""
+    ok = wait_until(lambda: bool(digital_snapshot(cli).get(proto.KEY_VALID)),
+                    timeout_s)
+    if not ok:
+        print("  WARN 数字量首帧 %.0fs 未到（继续，后续断言判真因）" % timeout_s)
+    return ok
+
+
 def wait_until(fn, timeout_s, step=0.3):
     deadline = time.time() + timeout_s
     last = None
@@ -296,6 +326,7 @@ def wait_until(fn, timeout_s, step=0.3):
 
 def case_produce_full_cycle(cli):
     """S1：配置往返 / 手动拒 / 阀相 DO 面 / running / 泵面 / 停止全停 / 粘性。"""
+    wait_digital_valid(cli)
     # ---- ① auto 配置 SET/GET 往返一致（现场现状：只配已接线的阀1）----
     # [devices 按集合比较 2026-11-12] C 端回显按设备表规范序（valve1..6/
     # stirPump/inletPump 的下标序）规范化——功能行为只吃掩码、与顺序无关，
@@ -344,8 +375,8 @@ def case_produce_full_cycle(cli):
 
     # ---- ④ 切自动 → 带模式启动受理：autoMode=produce / autoPhase=valves ----
     check("S1 切自动受理", set_run_mode(cli, 1, "S1 切自动"))
-    r = auto_control(cli, {"op": 1, proto.KEY_AUTO_MODE: "produce"},
-                     "S1 启动")
+    r = auto_start_ready(cli, {"op": 1, proto.KEY_AUTO_MODE: "produce"},
+                       "S1 启动")
     check("S1 启动受理且回显 autoMode=produce / autoPhase=valves",
           r.get(proto.KEY_OK) and r.get(proto.KEY_AUTO_MODE) == "produce"
           and r.get(proto.KEY_AUTO_PHASE) == "valves",
@@ -427,6 +458,7 @@ def case_mode_switch_and_devices(cli):
     ⇒ 子集=只剩子集、空数组=清空；原 C 端「与现值合并只置 true」⇒ 取消
     勾选/清空被静默忽略，已对齐（§S12 逻辑层锁 + 此处协议面锁）。
     """
+    wait_digital_valid(cli)
     # ---- ① 切自动并启动（复用 S1 的 produce 配置：阀1 快行程 600ms）----
     check("S4 切自动受理", set_run_mode(cli, 1, "S4 切自动"))
     r = auto_control(cli, {"op": 1, proto.KEY_AUTO_MODE: "produce"}, "S4 启动")
@@ -493,6 +525,7 @@ def case_valve_timeout(cli):
     截止（保护，不是 bug）：kind=5 告警点名阀2、泵不被启动、报警锁存，
     复位后才能再启动。
     """
+    wait_digital_valid(cli)
     cli.subscribe(TOPIC_AUTO_ALARM)
     cfg = cli.request(proto.CMD_CONFIG_SET, {
         "section": proto.CFG_SECTION_AUTO,
@@ -505,7 +538,7 @@ def case_valve_timeout(cli):
           bool(cli.client and TOPIC_AUTO_ALARM in cli.client.subscriptions))
     check("S2 切自动受理", set_run_mode(cli, 1, "S2 切自动"))
     del cli.publishes[:]
-    r = auto_control(cli, {"op": 1, proto.KEY_AUTO_MODE: "backwash"}, "S2 启动")
+    r = auto_start_ready(cli, {"op": 1, proto.KEY_AUTO_MODE: "backwash"}, "S2 启动")
     check("S2 启动受理（进阀相）",
           r.get(proto.KEY_OK) and r.get(proto.KEY_AUTO_PHASE) == "valves",
           "应答=%s" % r)
@@ -553,6 +586,7 @@ def case_valve_timeout(cli):
 
 def case_estop_and_gates(cli):
     """S3：组合/未配置拒 / 急停全停 + estop 相位 / 锁存拒 / 复位解锁。"""
+    wait_digital_valid(cli)
     cfg = cli.request(proto.CMD_CONFIG_SET, {
         "section": proto.CFG_SECTION_AUTO,
         "modes": {"produce": {"devices": ["valve1", "stirPump"],

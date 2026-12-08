@@ -110,6 +110,13 @@ XQ_TEST(XDial, notchSize)
     /* 100x100、0..99、target 3.7 → 4（Qt 实测 4；公式见 qdial.cpp:346-363）。 */
     XQ_EQ_I64(XDial_notchSize(d), 4);
 
+    /* [2026-11-22] 零尺寸边界：Qt 无 r<=0 早退，r=0 时 l=0 →
+     * qMax(...,1)=1 → qRound(3.7/1)=4 ⇒ notchSize=4（Qt 6.8.3 探针
+     * resize(0,0)、singleStep=1 实测 4）。旧实现早退返回 1。 */
+    XWidget_resize((XWidget*)d, 0, 0);
+    XQ_EQ_I64(XDial_notchSize(d), 4);
+    XWidget_resize((XWidget*)d, 100, 100);
+
     /* setNotchTarget(0) 不校验、原值可见；notchSize 退化为 singleStep×1
      * （Qt 实测 notchSize=1）。 */
     XDial_setNotchTarget(d, 0.0);

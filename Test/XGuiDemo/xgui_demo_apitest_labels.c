@@ -15,9 +15,11 @@
  *               XToolTip 空文本隐藏与同文复用、XShortcut 同键歧义改派
  *               activatedAmbiguously、图形效果属性变化信号与 ChangeFlag
  *               位值对齐、XTimeEdit 带时间构造。
- *             全套件无头运行：所有控件栈上构造、从不 show（契约
+ *             全套件无头运行：控件直接构造、默认不 show（契约
  *             「控件不 show 也可调绝大多数 API」口径），坐标一律控件
- *             本地坐标。
+ *             本地坐标；唯一例外是 XShortcut 同键歧义段——[2026-11-28
+ *             shortcut-context] Qt 6.8 上下文闸要求活动窗口，该段宿主
+ *             show + activateWindow 后才断言（见该段注）。
  * @note       文件所有权：仅本翻译单元，不改契约头、主文件与 Src/。
  * @author     XinYueC 团队
  ******************************************************************************/
@@ -1277,6 +1279,13 @@ static int labels_batchFixups(void)
         XShortcut* sc2;
         g_lbl_scActivated = 0;
         g_lbl_scAmbiguous = 0;
+        /* [2026-11-28 shortcut-context] Qt 6.8 correctWidgetContext 首闸
+         * `if (!active_window) return false;`（qshortcut_widgets.cpp:103-104）
+         * + visible（:106-123）⇒ 同键歧义派发（activate 内部的
+         * xshortcut_countMatches 走同一 accept 闸）要求宿主 live：
+         * show + activateWindow。 */
+        XWidget_show(host);
+        XWidget_activateWindow(host);
         sc1 = XShortcut_create_2((int)XKey_F7, (XObject*)host);
         sc2 = XShortcut_create_2((int)XKey_F7, (XObject*)host);
         XShortcut_setContext(sc1, XShortcutContext_WidgetShortcut);

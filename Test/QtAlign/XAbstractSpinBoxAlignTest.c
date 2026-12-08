@@ -42,11 +42,16 @@
 #include "XObject_Protected.h"
 #include "XEvent.h"
 #include "XVarList.h"
+#include "XCoreApplication.h" /* 真实派发链：sendEvent 到桥接窗口 */
 
 /** @brief editingFinished 转发计数（静态单槽，用例内清零）。 */
 static int xq_asb_editingFinished = 0;
 /** @brief 内嵌编辑框 returnPressed 计数（Return 转发口径，用例内清零）。 */
 static int xq_asb_editReturnPressed = 0;
+/** @brief 内嵌编辑框**自身** editingFinished 计数（用于判明「谁结算了回车」：
+ *         过滤器生效时它必须为 0——键根本到不了编辑框；若为 1 说明键被编辑框
+ *         处理了（那就是双发路径的第一发）。 */
+static int xq_asb_editEditingFinished = 0;
 
 static void xq_asb_onEditingFinished(XObject* receiver, XVarList* args)
 {
@@ -60,6 +65,13 @@ static void xq_asb_onEditReturnPressed(XObject* receiver, XVarList* args)
     (void)receiver;
     (void)args;
     ++xq_asb_editReturnPressed;
+}
+
+static void xq_asb_onEditEditingFinished(XObject* receiver, XVarList* args)
+{
+    (void)receiver;
+    (void)args;
+    ++xq_asb_editEditingFinished;
 }
 
 /** @brief P3-04：inputMethodQuery 转发内嵌行编辑 + ImHints 按位或
@@ -342,6 +354,144 @@ XQ_TEST(XAbstractSpinBox, spinButtonPressNoStepWithoutRange)
     XQ_EQ_STR(XAbstractSpinBox_prefixText_base(spin), "");
     XQ_EQ_STR(XAbstractSpinBox_suffixText_base(spin), "");
     XClassDelete((XClass*)spin);
+}
+
+/**
+ * @brief      真实按键路径下回车**只结算一次**（编辑框→容器不双发）。
+ * @details    Qt 的焦点代理方向是 `d->edit->setFocusProxy(this)`
+ *             （qabstractspinbox.cpp:691）⇒ 焦点在**容器**上、回车直奔
+ *             `QAbstractSpinBox::keyPressEvent`（:1045-1053）⇒ 行编辑看不到
+ *             该键 ⇒ `editingFinished` / `edit->returnPressed` 各 **1** 次。
+ *             本库焦点代理方向相反（焦点落**编辑框**）⇒ 编辑框先发一次
+ *             （控制器 accepted → 壳 editingFinished → 转发槽），事件 ignore
+ *             上抛后容器 Return 分支**再发一次** ⇒ 双发（矩阵曾记偏差）。
+ *             **修法**：容器在编辑框上装事件过滤器
+ *             （`VXAbstractSpinBox_eventFilter`），把「交给编辑框那一次」
+ *             吃掉并 ignore ⇒ 只有容器的 Return 分支结算。
+ * @note       本用例走**真实派发链**（`XCoreApplication_sendEvent` 到桥接
+ *             窗口 → `XWidget_dispatchKeyEvent` → 焦点控件 → 父链上抛），
+ *             与上一个用例（直发 `XObject_event_base` 到容器、不过过滤器）
+ *             互补：**只有本用例能抓到双发回归**。
+ */
+XQ_TEST(XAbstractSpinBox, returnKeySingleEmitOnRealDispatch)
+{
+    XWidget* top = XWidget_create(NULL, 0);
+    XAbstractSpinBox* spin;
+    XLineEdit* edit;
+    XKeyEvent ke;
+    XQ_REQUIRE(top != NULL);
+    XWidget_resize(top, 220, 120);
+    XWidget_show(top);
+    spin = XAbstractSpinBox_create_ex(XCLASS_DEFAULT_MEMORY_TYPE,
+                                      (XWidget*)top, 0);
+    XQ_REQUIRE(spin != NULL);
+    edit = XAbstractSpinBox_lineEdit(spin);
+    XQ_REQUIRE(edit != NULL);
+    XQ_REQUIRE(XWidget_nativeWindow(top) != NULL);
+
+    XObject_connect((XObject*)spin,
+                    (size_t)XAbstractSpinBox_editingFinished_signal(spin),
+                    (XObject*)spin, xq_asb_onEditingFinished,
+                    XConnectionType_Direct);
+    XObject_connect((XObject*)edit,
+                    (size_t)XLineEdit_returnPressed_signal(edit),
+                    (XObject*)edit, xq_asb_onEditReturnPressed,
+                    XConnectionType_Direct);
+    XObject_connect((XObject*)edit,
+                    (size_t)XLineEdit_editingFinished_signal(edit),
+                    (XObject*)edit, xq_asb_onEditEditingFinished,
+                    XConnectionType_Direct);
+
+    /* 焦点落到内嵌编辑框（本库焦点代理方向：容器代理到编辑框）。 */
+    XWidget_setFocus((XWidget*)edit);
+    xq_asb_editingFinished = 0;
+    xq_asb_editReturnPressed = 0;
+    xq_asb_editEditingFinished = 0;
+    XKeyEvent_init(&ke, XEVENT_TYPE_KEY_PRESS, XKey_Return,
+                   XKeyboardModifier_NoModifier);
+    XCoreApplication_sendEvent((XObject*)XWidget_nativeWindow(top),
+                               (XEvent*)&ke);
+    /* **决定性断言**：编辑框自身 editingFinished == 0 —— 回车被过滤器吃掉、
+       根本没有落到编辑框（Qt 的「焦点在容器、编辑框看不到 Enter」同构）。
+       若这条不为 0，说明键走的是编辑框路径，那 counters 的 1/1 就是
+       「编辑框发一次」而不是「容器结算一次」，双发回归会漏检。 */
+    XQ_EQ_I64(xq_asb_editEditingFinished, 0);
+    /* 各恰 1 次（修复前这里是 2 / 2）。 */
+    XQ_EQ_I64(xq_asb_editingFinished, 1);
+    XQ_EQ_I64(xq_asb_editReturnPressed, 1);
+    XClassDeinit((XClass*)&ke);
+
+    XClassDelete((XClass*)top); /* spin 随父释放 */
+}
+
+/**
+ * @brief      失焦口径：**未编辑过**的失焦也要发 editingFinished（Qt 口径）。
+ * @details    对标 Qt：`QAbstractSpinBox::focusOutEvent`（qabstractspinbox.cpp:
+ *             1188-1196）末尾**无条件** `emit editingFinished();`——不检查
+ *             「用户是否编辑过」。而 `QLineEdit::focusOutEvent`
+ *             （qlineedit.cpp:1955-1960）则有 `d->edited` 门禁。
+ *             两者的区别正是本用例要锁的：**容器**口径无条件，
+ *             **内嵌行编辑**口径有条件。
+ *             本库的容器 `VXAbstractSpinBox_focusOutEvent` 也是无条件发，
+ *             但焦点在本库落在**内嵌编辑框**（焦点代理方向与 Qt 相反，
+ *             XAbstractSpinBox.c:482 已登记）⇒ 失焦事件先到编辑框；
+ *             编辑框的转发槽受 `d->edited` 门禁（XLineEdit.c:1225-1240）
+ *             ⇒ 未编辑时**整条链一发都不发**（容器收不到 FOCUS_OUT）。
+ * @note       本用例先按 Qt 口径断言（未编辑失焦 ⇒ 恰 1 次）。若当前实现
+ *             （容器收不到焦点事件 ⇒ 0 次）使它失败，即坐实矩阵该行
+ *             「失焦口径不同」的残留偏差，需在容器侧改由编辑框转发槽
+ *             之外的路径补发。
+ */
+XQ_TEST(XAbstractSpinBox, focusOutEmitsEvenWithoutEdit)
+{
+    XWidget* top = XWidget_create(NULL, 0);
+    XAbstractSpinBox* spin;
+    XLineEdit* edit;
+    XWidget* other;
+    XFocusEvent fe;
+    XQ_REQUIRE(top != NULL);
+    XWidget_resize(top, 240, 140);
+    XWidget_show(top);
+    spin = XAbstractSpinBox_create_ex(XCLASS_DEFAULT_MEMORY_TYPE,
+                                      (XWidget*)top, 0);
+    other = XWidget_create((XWidget*)top, 0);
+    XQ_REQUIRE(spin != NULL && other != NULL);
+    edit = XAbstractSpinBox_lineEdit(spin);
+    XQ_REQUIRE(edit != NULL);
+
+    XObject_connect((XObject*)spin,
+                    (size_t)XAbstractSpinBox_editingFinished_signal(spin),
+                    (XObject*)spin, xq_asb_onEditingFinished,
+                    XConnectionType_Direct);
+
+    /* 焦点在编辑框，且**从未编辑过**。 */
+    XWidget_setFocus((XWidget*)edit);
+    XQ_CHECK(XWidget_hasFocus((XWidget*)edit));
+    xq_asb_editingFinished = 0;
+    xq_asb_editEditingFinished = 0;
+
+    /* 直接把 FOCUS_OUT 派给控件自身（真实焦点切换在无 WM 的测试环境里
+     * 依赖平台窗口，此处按「事件到达容器」的契约断言）。 */
+    XFocusEvent_init(&fe, XEVENT_TYPE_FOCUS_OUT, XFocusReason_Other);
+    XObject_event_base((XObject*)spin, (XEvent*)&fe);
+    /* Qt：容器无条件发 1 次（qabstractspinbox.cpp:1196）。 */
+    XQ_EQ_I64(xq_asb_editingFinished, 1);
+    XClassDeinit((XClass*)&fe);
+
+    /* **真实路径**：焦点从内嵌编辑框移到别的控件（本库焦点落编辑框）
+     * ⇒ 容器是否也收到 FOCUS_OUT？若收不到，则「未编辑失焦不发」的
+     * 偏差在真实交互里成立（容器侧的无条件发射形同虚设）。 */
+    XWidget_setFocus((XWidget*)edit);
+    xq_asb_editingFinished = 0;
+    xq_asb_editEditingFinished = 0;
+    XWidget_setFocus((XWidget*)other);
+    XQ_CHECK(!XWidget_hasFocus((XWidget*)edit));
+    /* 编辑框自身：受「编辑过才提交」门禁 ⇒ 0 次（这是 QLineEdit 的正确口径）。
+       容器：Qt 口径要求 1 次。 */
+    XQ_EQ_I64(xq_asb_editEditingFinished, 0);
+    XQ_EQ_I64(xq_asb_editingFinished, 1);
+
+    XClassDelete((XClass*)top);
 }
 
 #endif /* XGUI_ON && XWIDGET_ON && XABSTRACTSPINBOX_ON && XLINEEDIT_ON */

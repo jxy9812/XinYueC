@@ -32,6 +32,12 @@
 #include "XImage.h"    /* grab 快照像素/dpr 标签断言。 */
 #include "XColor.h"    /* XColor_init_rgb / 分量读取。 */
 #include "XPalette.h"  /* 背景色装配（autoFillBackground 回填验证）。 */
+#include "XLabel.h"    /* grab_2 子区域回归锁的内容差异源（文本标签）。 */
+/* 场景图代理 / 窗口容器对齐（2026-11-23）：两条未实现 API 的真实补齐。 */
+#include "XGraphicsWidget.h"
+#include "XGraphicsProxyWidget.h"
+#include "XWindowContainer.h"
+#include "XWindow.h"
 
 /* ==================== 事件探针控件 ==================== */
 
@@ -47,6 +53,7 @@ typedef struct XqProbeWidget
 {
     XWidget m_base;      /**< 基类成员；必须是第一个。 */
     int m_titleChanges;  /**< WINDOW_TITLE_CHANGE 到达次数。 */
+    int m_iconTextChanges; /**< ICON_TEXT_CHANGE 到达次数。 */
     int m_totalEvents;   /**< 全部事件到达次数。 */
 } XqProbeWidget;
 
@@ -59,6 +66,8 @@ static bool XqProbeWidget_event(XObject* receiver, XEvent* event)
     ++self->m_totalEvents;
     if (XEvent_type(event) == XEVENT_TYPE_WINDOW_TITLE_CHANGE)
         ++self->m_titleChanges;
+    if (XEvent_type(event) == XEVENT_TYPE_ICON_TEXT_CHANGE)
+        ++self->m_iconTextChanges;
     /* 继续走 XWidget 基类分派（其余事件语义不变）。 */
     return XClass_Parent(XWidget, EXObject_Event,
                          bool (*)(XObject*, XEvent*))((XObject*)receiver,
@@ -147,6 +156,29 @@ static void xq_titleChangedSlot(XObject* receiver, XVarList* args)
     (void)receiver;
     (void)args;
     ++s_titleSignalCount;
+}
+
+static int s_iconTextSignalCount = 0;
+
+/** @brief windowIconTextChanged 槽：只计发射次数（参数不参与断言）。 */
+static void xq_iconTextChangedSlot(XObject* receiver, XVarList* args)
+{
+    (void)receiver;
+    (void)args;
+    ++s_iconTextSignalCount;
+}
+
+/** @brief 判断 XString 的 UTF-8 值是否等于给定 C 串（临时对象内部释放）。 */
+static bool xq_stringIsUtf8(const XString* s, const char* utf8)
+{
+    XString* expected;
+    bool eq;
+    if (!s || !utf8) return false;
+    expected = XString_create_utf8(utf8);
+    if (!expected) return false;
+    eq = XString_equals(s, expected, XChar_CaseSensitive);
+    XClassDelete((XClass*)expected);
+    return eq;
 }
 
 /* ==================== 用例 ==================== */
@@ -546,6 +578,143 @@ XQ_TEST(XWidget, eventFilterAndSignal)
     XClassDelete((XClass*)host); /* probe 随 host 析构。 */
 }
 
+/**
+ * @brief setWindowIconText 对齐契约（Qt 6.8 qwidget.cpp:6106-6118 +
+ *        6072-6090 + 1233-1234 + 11695-11696）。
+ * @details 断言三件事：
+ *          ① **同值早退**（qwidget.cpp:6108-6109 `if (QWidget::
+ *             windowIconText() == iconText) return;`）——同值不派发
+ *             IconTextChange、不发 windowIconTextChanged；比较是 QString
+ *             值语义 ⇒ null 与空串相等（QString()==QString("")），
+ *             「"" → NULL」也不得产生事件。
+ *          ② **[*] 占位符展开**：顶层控件有桥接窗口时，图标文本按
+ *             windowModified 把 "[*]" 换成 "*"/空后写入窗口
+ *             （qwidget.cpp:6072-6077 与标题共用
+ *             qt_setWindowTitle_helperHelper）；setWindowModified 翻转
+ *             后重推（qwidget.cpp:11695-11696）。
+ *          ③ **创建期补推**（qwidget.cpp:1233-1234）：先 setWindowIconText
+ *             再建窗，建窗后 XWindow 上必须是展开后的值。
+ * @note      旧实现无早退（同值也派发事件）、不展开 [*]、不落窗口
+ *            （头注自述「仅存储不推送」）。
+ */
+XQ_TEST(XWidget, windowIconTextSemantics)
+{
+    XWidget* top = XWidget_create(NULL, 0);
+    XqProbeWidget* probe = NULL;
+    XString* text = NULL;
+    XString* textEmpty = NULL;
+    XString* got = NULL;
+    XWindow* win;
+    XQ_REQUIRE(top != NULL);
+    XWidget_resize(top, 200, 120);
+    probe = XqProbe_create(NULL); /* 独立顶层：当作「窗口」测展开/落窗。 */
+    XQ_REQUIRE(probe != NULL);
+    XWidget_resize((XWidget*)probe, 200, 120);
+
+    {
+        XConnection* conn = XObject_connect(
+            (XObject*)probe,
+            (size_t)XWidget_windowIconTextChanged_signal(NULL, NULL),
+            (XObject*)probe, xq_iconTextChangedSlot, XConnectionType_Direct);
+        XQ_CHECK_PTR(conn);
+    }
+
+    text = XString_create_utf8("hsf-icon");
+    textEmpty = XString_create_utf8("");
+    XQ_REQUIRE(text != NULL && textEmpty != NULL);
+
+    /* ---- ① 同值早退（含 NULL/空串等值） ---- */
+    s_iconTextSignalCount = 0;
+    XWidget_setWindowIconText((XWidget*)probe, text);
+    XQ_EQ_I64(probe->m_iconTextChanges, 1);
+    XQ_EQ_I64(s_iconTextSignalCount, 1);
+    XWidget_setWindowIconText((XWidget*)probe, text);
+    XQ_CHECK_MSG(probe->m_iconTextChanges == 1,
+                 "同值 setWindowIconText 不得再派发 IconTextChange（Qt "
+                 "qwidget.cpp:6108-6109 早退）");
+    XQ_CHECK_MSG(s_iconTextSignalCount == 1,
+                 "同值 setWindowIconText 不得再发 windowIconTextChanged");
+    /* 变值（"hsf-icon" → ""）⇒ 事件 +1；此后 "" ↔ NULL 互为同值。 */
+    XWidget_setWindowIconText((XWidget*)probe, textEmpty);
+    XQ_EQ_I64(probe->m_iconTextChanges, 2);
+    XWidget_setWindowIconText((XWidget*)probe, NULL);
+    XQ_CHECK_MSG(probe->m_iconTextChanges == 2,
+                 "空串 → NULL 按 QString 值语义等值 ⇒ 不得派发事件"
+                 "（qwidget.cpp:6108 的比较不是指针比较）");
+    XWidget_setWindowIconText((XWidget*)probe, textEmpty);
+    XQ_CHECK_MSG(probe->m_iconTextChanges == 2,
+                 "NULL → 空串同样等值 ⇒ 不得派发事件");
+
+    /* ---- ② 运行期推送 + [*] 展开 + 修改标志联动 ---- */
+    XWidget_show((XWidget*)probe); /* 惰性建桥接窗（内存对象）。 */
+    win = XWidget_nativeWindow((const XWidget*)probe);
+    XQ_CHECK_MSG(win != NULL, "顶层 show 后必须存在桥接窗口");
+    if (win) {
+        XString* marked = XString_create_utf8("hsf [*]");
+        XQ_REQUIRE(marked != NULL);
+        XWidget_setWindowModified((XWidget*)probe, true);
+        XWidget_setWindowIconText((XWidget*)probe, marked);
+        got = XWindow_iconText(win);
+        XQ_REQUIRE(got != NULL);
+        XQ_CHECK_MSG(xq_stringIsUtf8(got, "hsf *"),
+                     "运行期推送须把 [*] 按 windowModified=true 展开为 *"
+                     "（实得 \"%s\"）",
+                     XString_toUtf8(got));
+        XClassDelete((XClass*)got);
+        got = NULL;
+        /* 修改标志翻转 ⇒ 图标文本重推（qwidget.cpp:11695-11696）。 */
+        XWidget_setWindowModified((XWidget*)probe, false);
+        got = XWindow_iconText(win);
+        XQ_REQUIRE(got != NULL);
+        XQ_CHECK_MSG(xq_stringIsUtf8(got, "hsf "),
+                     "windowModified 翻转后须重推并展开为空（实得 \"%s\"）",
+                     XString_toUtf8(got));
+        XClassDelete((XClass*)got);
+        got = NULL;
+        XClassDelete((XClass*)marked);
+    }
+
+    /* ---- ③ 创建期补推：先设文本再建窗 ⇒ 建窗后窗口侧拿到展开值 ---- */
+    {
+        XString* marked = XString_create_utf8("early [*]");
+        XQ_REQUIRE(marked != NULL);
+        XWidget_setWindowModified(top, true);
+        XWidget_setWindowIconText(top, marked);
+        XQ_CHECK_MSG(XWidget_nativeWindow((const XWidget*)top) == NULL,
+                     "建窗前不应存在桥接窗口（本段要验证补推路径）");
+        XWidget_show(top);
+        win = XWidget_nativeWindow((const XWidget*)top);
+        XQ_CHECK_MSG(win != NULL, "顶层 show 后必须存在桥接窗口");
+        if (win) {
+            got = XWindow_iconText(win);
+            XQ_REQUIRE(got != NULL);
+            XQ_CHECK_MSG(xq_stringIsUtf8(got, "early *"),
+                         "建窗期须补推并按 windowModified 展开 [*]（实得 "
+                         "\"%s\"）",
+                         XString_toUtf8(got));
+            XClassDelete((XClass*)got);
+            got = NULL;
+        }
+        /* 控件侧存的仍是原始文本（占位符不被改写，Qt 同口径：窗口侧是
+         * setWindowTitle_helper 的展开结果，QWidget 属性保持原文）。 */
+        {
+            const XString* cur = XWidget_windowIconText((const XWidget*)top);
+            XQ_REQUIRE(cur != NULL);
+            XQ_CHECK_MSG(xq_stringIsUtf8(cur, "early [*]"),
+                         "控件侧 windowIconText() 须保留原始 [*] 占位符"
+                         "（实得 \"%s\"；展开只发生在落窗口时）",
+                         XString_toUtf8(cur));
+        }
+        XClassDelete((XClass*)marked);
+    }
+
+    if (got) XClassDelete((XClass*)got);
+    XClassDelete((XClass*)textEmpty);
+    XClassDelete((XClass*)text);
+    XClassDelete((XClass*)probe);
+    XClassDelete((XClass*)top);
+}
+
 /** @brief 可见性/启用传播、坐标映射与屏幕归属（qwidget.h:472-520）。 */
 XQ_TEST(XWidget, visibleEnabledMappingAndScreen)
 {
@@ -706,7 +875,865 @@ XQ_TEST(XWidget, grabSnapshotDprContract)
     shot = XWidget_grab_2((const XWidget*)child, &sub);
     XQ_CHECK(shot == NULL);
 
+    /* ── 子区域抓图的 PAINT 矩形必须平移回**控件坐标**（2026-11-22 根修）──
+     * 回归背景：renderSubtree 的 region 曾是 {0,0,w,h}（控件左上角），
+     * 消费 PAINT 矩形的控件在非零原点子矩形抓图时只画左上角块 ⇒
+     * 空白/错位。修法 = region 反向平移 (-originX,-originY) = 源矩形左上角。
+     * 反证构造：宿主红色 autoFill 纯色 + 位于 (20,5) 的文本标签（内容与
+     * 左上角不同）；逐像素比较「全图 grab 的 (20,5)+区域」与
+     * 「grab_2{20,5,40,20}」——修复前 grab_2 画的是左上角块，必红。 */
+    {
+        XLabel* mark = XLabel_create(host, 0);
+        XImage* full;
+        int dx;
+        int dy;
+        int distinct = 0;
+        int mismatch = 0;
+        XQ_REQUIRE(mark != NULL);
+        XWidget_setGeometry((XWidget*)mark, 20, 5, 15, 10);
+        XLabel_setText_2(mark, "OO");
+        /* 子控件绘制以 m_visible（含父链）为闸 ⇒ 父与子都须 show，
+         * 否则 render 跳过 hidden 子树（Qt 同口径）。 */
+        XWidget_show(host);
+        XWidget_show((XWidget*)mark);
+
+        full = XWidget_grab((const XWidget*)host);
+        XQ_REQUIRE(full != NULL);
+        /* 区分力：该区域内容须与左上角同尺寸区域不同（文本存在）。 */
+        for (dy = 0; dy < 10; ++dy) {
+            for (dx = 0; dx < 15; ++dx) {
+                XColor a = XImage_pixelColor(full, 20 + dx, 5 + dy);
+                XColor b = XImage_pixelColor(full, dx, dy);
+                if (XColor_rgba(&a) != XColor_rgba(&b)) ++distinct;
+            }
+        }
+        XQ_CHECK_MSG(distinct > 0,
+                     "区分力前提：标签区域内容须与左上角不同（实得全同）");
+
+        XRect_init(&sub, 20, 5, 15, 10);
+        shot = XWidget_grab_2((const XWidget*)host, &sub);
+        XQ_REQUIRE(shot != NULL);
+        XQ_EQ_I64(XImage_width(shot), 15);
+        XQ_EQ_I64(XImage_height(shot), 10);
+        for (dy = 0; dy < 10; ++dy) {
+            for (dx = 0; dx < 15; ++dx) {
+                XColor a = XImage_pixelColor(full, 20 + dx, 5 + dy);
+                XColor b = XImage_pixelColor(shot, dx, dy);
+                if (XColor_rgba(&a) != XColor_rgba(&b)) ++mismatch;
+            }
+        }
+        XQ_CHECK_MSG(mismatch == 0,
+                     "grab_2 非零原点子矩形的 15x10 像素须与全图对应区域"
+                     "逐像素一致（实得 %d 像素不同；修复前会整块错位）",
+                     mismatch);
+        XClassDelete((XClass*)shot);
+        XClassDelete((XClass*)full);
+        XClassDelete((XClass*)mark);
+    }
+
     XClassDelete((XClass*)child); /* host 析构亦可带走；显式释放成对。 */
+    XClassDelete((XClass*)host);
+}
+
+/* ==================== render 源子区域 + 目标偏移（Qt QWidget::render 重载） ==================== */
+
+/**
+ * @brief 统计两张图像指定区域内的像素差异数（按非预乘 RGBA 比较）。
+ * @details 两张图可各自有独立原点（同尺寸矩形逐点比较）；越界坐标由
+ *          XImage_pixelColor 返回无效颜色，正常用例不构造越界。
+ * @return 不一致像素个数。
+ */
+static int xq_pixelDiffRect(const XImage* a, int ax, int ay,
+                            const XImage* b, int bx, int by,
+                            int width, int height)
+{
+    int dx;
+    int dy;
+    int diff = 0;
+    for (dy = 0; dy < height; ++dy) {
+        for (dx = 0; dx < width; ++dx) {
+            XColor ca = XImage_pixelColor(a, ax + dx, ay + dy);
+            XColor cb = XImage_pixelColor(b, bx + dx, by + dy);
+            if (XColor_rgba(&ca) != XColor_rgba(&cb)) ++diff;
+        }
+    }
+    return diff;
+}
+
+/**
+ * XWidget_render_2 对齐契约（Qt 6.8 QWidget::render(QPainter*, QPoint,
+ * QRegion, RenderFlags)，qwidget.cpp:5137-5205 / QWidgetPrivate::render
+ * qwidget.cpp:5670-5710）：
+ * - 源区域（控件自身坐标）左上角映射到 painter 坐标的 targetOffset
+ *   （Qt `offset = targetOffset; offset -= paintRegion.boundingRect()
+ *   .topLeft();`，qwidget.cpp:5700-5702）。
+ * - 源区域与控件矩形求交钳位，仅拒绝**交叠为空**（Qt QWidget::grab
+ *   qwidget.cpp:5257；render 对空 paintRegion 直接返回，qwidget.cpp:5158/
+ *   5682）。
+ * - NULL sourceRect = 整控件；NULL targetOffset = (0,0)。
+ * 断言口径：render_2 输出画到一张测试画布，与 XWidget_grab 全图对应
+ * 区域逐像素一致（内容差异源 = 非零原点的 XLabel，同
+ * grabSnapshotDprContract 的 2026-11-22 反证方案）。
+ */
+XQ_TEST(XWidget, renderSourceRegionTargetOffset)
+{
+    XWidget* host = XWidget_create(NULL, 0);
+    XLabel* mark;
+    XImage canvas;
+    XImage* full;
+    XPainter painter;
+    XPalette pal;
+    XColor red;
+    XColor corner;
+    XPoint offset;
+    XRect src;
+    bool ok;
+    int diff;
+    int distinct;
+
+    XQ_REQUIRE(host != NULL);
+    XWidget_setGeometry(host, 0, 0, 60, 40);
+    XColor_init_rgb(&red, 255, 0, 0, 255);
+    pal = XWidget_palette(host);
+    XPalette_setColor(&pal, XPaletteColorGroup_Active,
+                      XPaletteColorRole_Window, red);
+    XWidget_setPalette(host, &pal);
+    XWidget_setAutoFillBackground(host, true);
+
+    mark = XLabel_create(host, 0);
+    XQ_REQUIRE(mark != NULL);
+    XWidget_setGeometry((XWidget*)mark, 20, 5, 15, 10);
+    XLabel_setText_2(mark, "OO");
+    /* 子控件绘制以 m_visible（含父链）为闸（Qt 同口径）。 */
+    XWidget_show(host);
+    XWidget_show((XWidget*)mark);
+
+    full = XWidget_grab((const XWidget*)host);
+    XQ_REQUIRE(full != NULL);
+    distinct = xq_pixelDiffRect(full, 20, 5, full, 0, 0, 15, 10);
+    XQ_CHECK_MSG(distinct > 0,
+                 "区分力前提：源区域 (20,5,15,10) 内容须与左上角不同");
+
+    XImage_init_ex(&canvas, 80, 50, XImageFormat_ARGB32_Premultiplied);
+    XQ_REQUIRE(!XImage_isNull(&canvas));
+    XPainter_init(&painter, NULL);
+
+    /* ---- ① 非零原点源区域 + 非零目标偏移：源左上角 -> targetOffset ---- */
+    XQ_REQUIRE(XPainter_begin_image(&painter, &canvas));
+    XRect_init(&src, 20, 5, 15, 10);
+    XPoint_init(&offset, 30, 12);
+    ok = XWidget_render_2(host, &painter, &offset, &src);
+    XQ_CHECK_MSG(ok, "render_2 子区域 + 目标偏移应成功");
+    XPainter_end(&painter);
+    diff = xq_pixelDiffRect(&canvas, 30, 12, full, 20, 5, 15, 10);
+    XQ_CHECK_MSG(diff == 0,
+                 "render_2 在 targetOffset(30,12) 的 15x10 输出须与全图"
+                 "(20,5) 区域逐像素一致（实得 %d 像素不同）",
+                 diff);
+    corner = XImage_pixelColor(&canvas, 0, 0);
+    XQ_CHECK_MSG(XColor_alpha(&corner) == 0,
+                 "targetOffset 非零时画布 (0,0) 不得被绘制（实得 a=%d；"
+                 "若偏移被忽略会画到左上角）",
+                 XColor_alpha(&corner));
+
+    /* ---- ② 负原点源区域：与控件矩形求交钳位（Qt 只拒绝空交叠） ---- */
+    XImage_fill(&canvas, 0u);
+    XQ_REQUIRE(XPainter_begin_image(&painter, &canvas));
+    XRect_init(&src, -5, -3, 15, 12); /* ∩ (0,0,60,40) = (0,0,10,9) */
+    XPoint_init(&offset, 4, 3);
+    ok = XWidget_render_2(host, &painter, &offset, &src);
+    XQ_CHECK_MSG(ok, "负原点源区域须钳位后成功（不得整条拒绝）");
+    XPainter_end(&painter);
+    diff = xq_pixelDiffRect(&canvas, 4, 3, full, 0, 0, 10, 9);
+    XQ_CHECK_MSG(diff == 0,
+                 "钳位后的 (0,0,10,9) 须落在 targetOffset(4,3)（实得 %d "
+                 "像素不同；未钳位会整体偏移 (5,3)）",
+                 diff);
+    corner = XImage_pixelColor(&canvas, 3, 3);
+    XQ_CHECK_MSG(XColor_alpha(&corner) == 0,
+                 "targetOffset 左侧 1px 不得被绘制");
+    corner = XImage_pixelColor(&canvas, 4 + 10, 3);
+    XQ_CHECK_MSG(XColor_alpha(&corner) == 0,
+                 "钳位后宽度须为 10（右边界外 1px 不得被绘制）");
+
+    /* ---- ③ 右/下越界源区域：仍按求交钳位（不是拒绝） ---- */
+    XImage_fill(&canvas, 0u);
+    XQ_REQUIRE(XPainter_begin_image(&painter, &canvas));
+    XRect_init(&src, 55, 35, 100, 100); /* ∩ 60x40 = (55,35,5,5) */
+    XPoint_init(&offset, 70, 40);
+    ok = XWidget_render_2(host, &painter, &offset, &src);
+    XQ_CHECK_MSG(ok, "越界源区域须钳位而非拒绝（Qt 只拒绝空交叠）");
+    XPainter_end(&painter);
+    diff = xq_pixelDiffRect(&canvas, 70, 40, full, 55, 35, 5, 5);
+    XQ_CHECK_MSG(diff == 0,
+                 "钳位后的 5x5 须落在 targetOffset(70,40)（实得 %d 像素"
+                 "不同）",
+                 diff);
+    corner = XImage_pixelColor(&canvas, 70 + 5, 40);
+    XQ_CHECK_MSG(XColor_alpha(&corner) == 0,
+                 "右边界外 1px 不得被绘制（钳位宽度=5）");
+
+    /* ---- ④ 空交叠 -> false，且不得向画布输出 ---- */
+    XImage_fill(&canvas, 0u);
+    XQ_REQUIRE(XPainter_begin_image(&painter, &canvas));
+    XRect_init(&src, 100, 100, 5, 5);
+    ok = XWidget_render_2(host, &painter, &offset, &src);
+    XQ_CHECK_MSG(!ok, "空交叠源区域必须返回 false");
+    XPainter_end(&painter);
+    corner = XImage_pixelColor(&canvas, 0, 0);
+    XQ_CHECK_MSG(XColor_alpha(&corner) == 0, "失败时不得向画布输出像素");
+    /* 显式零尺寸源矩形按空处理（Qt 侧「空 QRegion = 整控件」由本 API 的
+       NULL sourceRect 表达，见 ⑤）。 */
+    XRect_init(&src, 10, 10, 0, 0);
+    XQ_CHECK_MSG(!XWidget_render_2(host, &painter, &offset, &src),
+                 "零尺寸源区域必须返回 false");
+
+    /* ---- ⑤ NULL sourceRect / NULL targetOffset = 整控件 @ (0,0) ---- */
+    XImage_fill(&canvas, 0u);
+    XQ_REQUIRE(XPainter_begin_image(&painter, &canvas));
+    ok = XWidget_render_2(host, &painter, NULL, NULL);
+    XQ_CHECK_MSG(ok, "NULL sourceRect/targetOffset 按整控件 @ (0,0) 成功");
+    XPainter_end(&painter);
+    diff = xq_pixelDiffRect(&canvas, 0, 0, full, 0, 0, 60, 40);
+    XQ_CHECK_MSG(diff == 0,
+                 "NULL/NULL 输出须与 XWidget_grab 全图逐像素一致（实得 %d "
+                 "像素不同）",
+                 diff);
+
+    /* ---- ⑥ NULL 参数兜底 ---- */
+    XQ_CHECK(!XWidget_render_2(NULL, &painter, NULL, NULL));
+    XQ_CHECK(!XWidget_render_2(host, NULL, NULL, NULL));
+
+    XPainter_deinit(&painter);
+    XClassDeinit((XClass*)&canvas);
+    XClassDelete((XClass*)full);
+    XClassDelete((XClass*)mark);
+    XClassDelete((XClass*)host);
+}
+
+/**
+ * RenderFlags 对齐契约（Qt 6.8 QWidget::RenderFlags）：
+ * - **重定向根自身**的遮罩只有 IgnoreMask 才跳过（QWidgetPrivate::
+ *   prepareToRender qwidget.cpp:5404-5405 `if (!(renderFlags &
+ *   QWidget::IgnoreMask) && extra && extra->hasMask) toBePainted &=
+ *   extra->mask;`）；**后代**遮罩恒生效（paintSiblingsRecursive
+ *   qwidget.cpp:5774/5791）。旧实现「离屏重定向生效（任意后代）即整段
+ *   跳过遮罩」⇒ render 缺省不按遮罩裁剪（与 Qt 相反）。
+ * - 缺 DrawChildren 时只画控件自身、不派发子控件（qwidget.cpp:
+ *   5724-5727 `else flags |= DontSubtractOpaqueChildren`）。
+ * 断言口径：环带遮罩（矩形减内缩 = QCommonStyle SH_FocusFrame_Mask 同式，
+ * qcommonstyle.cpp:5236-5243）产生多矩形 ⇒ 走 paintTree 的多矩形拆分
+ * （表面裁剪生效），遮罩外像素必须保持全透明；IgnoreMask 时整幅输出。
+ */
+XQ_TEST(XWidget, renderFlagsMaskAndChildren)
+{
+    XWidget* host = XWidget_create(NULL, 0);
+    XLabel* mark;
+    XImage canvas;
+    XPainter painter;
+    XPalette pal;
+    XColor red;
+    XColor px;
+    XRegion mask;
+    XRegion inner;
+    XRect full;
+    XRect innerRect;
+    int diff;
+
+    XQ_REQUIRE(host != NULL);
+    XWidget_setGeometry(host, 0, 0, 60, 40);
+    XColor_init_rgb(&red, 255, 0, 0, 255);
+    pal = XWidget_palette(host);
+    XPalette_setColor(&pal, XPaletteColorGroup_Active,
+                      XPaletteColorRole_Window, red);
+    XWidget_setPalette(host, &pal);
+    XWidget_setAutoFillBackground(host, true);
+
+    mark = XLabel_create(host, 0);
+    XQ_REQUIRE(mark != NULL);
+    XWidget_setGeometry((XWidget*)mark, 20, 5, 15, 10);
+    XLabel_setText_2(mark, "OO");
+    XWidget_show(host);
+    XWidget_show((XWidget*)mark);
+
+    XImage_init_ex(&canvas, 80, 50, XImageFormat_ARGB32_Premultiplied);
+    XQ_REQUIRE(!XImage_isNull(&canvas));
+    XPainter_init(&painter, NULL);
+
+    /* 环带遮罩：整幅 − 内缩 (4,4,52,32)（QCommonStyle SH_FocusFrame_Mask
+     * 公式同式；4 条矩形 ⇒ 多矩形拆分路径）。 */
+    XRegion_init(&mask);
+    XRegion_init(&inner);
+    XRect_init(&full, 0, 0, 60, 40);
+    XRect_init(&innerRect, 4, 4, 52, 32);
+    XRegion_addRect(&mask, &full);
+    XRegion_addRect(&inner, &innerRect);
+    XRegion_subtracted(&mask, &inner, &mask);
+    XQ_CHECK_MSG(mask.count >= 2, "环带遮罩须产生多矩形（实得 %d）",
+                 (int)mask.count);
+    XWidget_setMask(host, &mask);
+
+    /* ---- ① 缺省 flags（render_2）：根自身遮罩参与裁剪 ---- */
+    XImage_fill(&canvas, 0u);
+    XQ_REQUIRE(XPainter_begin_image(&painter, &canvas));
+    XQ_CHECK_MSG(XWidget_render_2(host, &painter, NULL, NULL),
+                 "render_2 缺省 flags 渲染须成功");
+    XPainter_end(&painter);
+    px = XImage_pixelColor(&canvas, 0, 0);
+    XQ_CHECK_MSG(XColor_alpha(&px) != 0,
+                 "遮罩环带内 (0,0) 必须被绘制（实得 a=%d）",
+                 XColor_alpha(&px));
+    px = XImage_pixelColor(&canvas, 30, 20);
+    XQ_CHECK_MSG(XColor_alpha(&px) == 0,
+                 "遮罩环带外 (30,20) 不得被绘制（缺省 flags 按遮罩裁剪；"
+                 "实得 a=%d，若为 255 说明离屏重定向又跳过了遮罩）",
+                 XColor_alpha(&px));
+
+    /* ---- ② IgnoreMask：整幅输出（grab 的口径，qwidget.cpp:5246） ---- */
+    XImage_fill(&canvas, 0u);
+    XQ_REQUIRE(XPainter_begin_image(&painter, &canvas));
+    XQ_CHECK(XWidget_render_3(host, &painter, NULL, NULL,
+                              XWidgetRenderFlag_DrawWindowBackground |
+                                  XWidgetRenderFlag_DrawChildren |
+                                  XWidgetRenderFlag_IgnoreMask));
+    XPainter_end(&painter);
+    px = XImage_pixelColor(&canvas, 30, 20);
+    XQ_CHECK_MSG(XColor_alpha(&px) != 0,
+                 "IgnoreMask 时遮罩外 (30,20) 必须被绘制（实得 a=%d）",
+                 XColor_alpha(&px));
+    px = XImage_pixelColor(&canvas, 0, 0);
+    XQ_CHECK_MSG(XColor_alpha(&px) != 0, "IgnoreMask 时环带内仍须绘制");
+
+    /* ---- ③ 缺 DrawChildren：只画自身，子控件像素不得进入 ---- */
+    XWidget_clearMask(host); /* 先摘遮罩：子控件落在内缩区，截图会被裁掉。 */
+    XImage_fill(&canvas, 0u);
+    XQ_REQUIRE(XPainter_begin_image(&painter, &canvas));
+    XQ_CHECK_MSG(XWidget_render_3(host, &painter, NULL, NULL,
+                                  XWidgetRenderFlag_DrawWindowBackground),
+                 "缺 DrawChildren 的渲染须成功");
+    XPainter_end(&painter);
+    /* 子控件矩形 = (20,5,15,10)；无子控件时该区应为纯背景。取同画布内
+     * 另一块纯背景区 (2,20,15,10) 作为参照逐像素比较。 */
+    diff = xq_pixelDiffRect(&canvas, 20, 5, &canvas, 2, 20, 15, 10);
+    XQ_CHECK_MSG(diff == 0,
+                 "缺 DrawChildren 时子控件矩形须与纯背景逐像素一致（实得 "
+                 "%d 像素不同；说明子控件被画进来了）",
+                 diff);
+    /* 对照：带 DrawChildren（render_2）时同一矩形必须有子控件内容。 */
+    XImage_fill(&canvas, 0u);
+    XQ_REQUIRE(XPainter_begin_image(&painter, &canvas));
+    XQ_CHECK(XWidget_render_2(host, &painter, NULL, NULL));
+    XPainter_end(&painter);
+    diff = xq_pixelDiffRect(&canvas, 20, 5, &canvas, 2, 20, 15, 10);
+    XQ_CHECK_MSG(diff > 0,
+                 "带 DrawChildren 时子控件矩形须出现内容（实得 %d 像素"
+                 "不同；对照断言，为 0 说明本用例没有区分力）",
+                 diff);
+
+    XPainter_deinit(&painter);
+    XRegion_deinit(&inner);
+    XRegion_deinit(&mask);
+    XClassDeinit((XClass*)&canvas);
+    XClassDelete((XClass*)host);
+}
+
+/**
+ * DrawWindowBackground 消费契约（Qt 6.8 QWidget::RenderFlags；
+ * 2026-11-26 render 工作流）。
+ * @details Qt 侧三条原文：
+ *          - 该位**缺省开启**，且含义是「控件背景被渲染进目标，即使没有
+ *            设 autoFillBackground」（qwidget.cpp:5084-5086 枚举文档）；
+ *          - QWidgetPrivate::render 把它映射为 DrawWidgetFlags::DrawAsRoot
+ *            （qwidget.cpp:5724-5725）；
+ *          - drawWidget 在派发 paintEvent 之前对根控件执行
+ *            paintBackground：DrawAsRoot 且非（autoFillBackground 且其刷
+ *            不透明）⇒ 用 palette Window 刷 fillRegion（qwidget.cpp:
+ *            2288-2303）；递归子控件时传 `flags & ~DrawAsRoot`
+ *            （qwidget.cpp:5655），回填只属于重定向根。
+ *          X 侧口径（2026-11-26）：
+ *            ① 公开 render 入口（XWidget_render/render_2/render_3/
+ *               render_device）消费该位 —— autoFillBackground=false +
+ *               缺省 flags ⇒ 目标背景不透明且为控件 palette Window 色
+ *               （用非缺省色证明确实取 palette，不是硬编码）；
+ *            ② 显式去掉该位（render_3 只传 DrawChildren）⇒ 仍全透明；
+ *            ③ 正锁：XWidget_grab/grab_2 的该位**已消费（2026-11-26 补齐）**
+ *               ——Qt 的 grab 显式带 DrawWindowBackground
+ *               （qwidget.cpp:5246），与 render 同一条 DrawAsRoot 回填链
+ *               （qwidget.cpp:5724-5725 → 2288-2303）⇒ 快照背景不透明且为
+ *               palette Window 色（autoFillBackground=false 亦然），整幅
+ *               覆盖、控件矩形外仍透明（grab 画布=控件矩形，无外域）；
+ *               grab 显式带 IgnoreMask（qwidget.cpp:5246）⇒ 根自身遮罩
+ *               不裁剪绘制区域，回填覆盖遮罩挖空区（语义不变）。
+ *               带启用中图形效果的根例外：效果分支在 paintBackground 前
+ *               返回（qwidget.cpp:5488-5521）⇒ 不回填外层目标（该对照
+ *               断言在 XGraphicsEffectDevice::widgetSourcePaintHints）。
+ *          回填范围须与重定向根同域：控件矩形外像素保持透明（不得整幅
+ *          铺满目标画布）。
+ */
+XQ_TEST(XWidget, renderDrawWindowBackground)
+{
+    XWidget* host = XWidget_create(NULL, 0);
+    XImage canvas;
+    XPainter painter;
+    XPalette pal;
+    XColor window;
+    XColor px;
+    XImage* shot;
+    int x;
+    int y;
+    int bad;
+
+    XQ_REQUIRE(host != NULL);
+    XWidget_setGeometry(host, 0, 0, 40, 30);
+    /* 非缺省色：证明回填取的是控件 palette 的 Window 角色而非硬编码。 */
+    XColor_init_rgb(&window, 17, 34, 51, 255);
+    pal = XWidget_palette(host);
+    XPalette_setColor(&pal, XPaletteColorGroup_Active,
+                      XPaletteColorRole_Window, window);
+    XWidget_setPalette(host, &pal);
+    XQ_CHECK_MSG(!XWidget_autoFillBackground(host),
+                 "前提：本用例的 autoFillBackground 必须为 false"
+                 "（DrawWindowBackground 与该属性无关，Qt 同）");
+
+    XImage_init_ex(&canvas, 60, 50, XImageFormat_ARGB32_Premultiplied);
+    XQ_REQUIRE(!XImage_isNull(&canvas));
+    XPainter_init(&painter, NULL);
+
+    /* ---- ① 缺省 flags（render_2）：背景不透明 = palette Window 色 ---- */
+    XImage_fill(&canvas, 0u);
+    XQ_REQUIRE(XPainter_begin_image(&painter, &canvas));
+    XQ_CHECK_MSG(XWidget_render_2(host, &painter, NULL, NULL),
+                 "render_2 缺省 flags 渲染须成功");
+    XPainter_end(&painter);
+    px = XImage_pixelColor(&canvas, 10, 10);
+    XQ_CHECK_MSG(XColor_alpha(&px) == 255 && XColor_red(&px) == 17 &&
+                     XColor_green(&px) == 34 && XColor_blue(&px) == 51,
+                 "autoFillBackground=false + 缺省 flags：背景须为不透明 "
+                 "Window 色（实得 a=%d r=%d g=%d b=%d）",
+                 XColor_alpha(&px), XColor_red(&px), XColor_green(&px),
+                 XColor_blue(&px));
+    px = XImage_pixelColor(&canvas, 39, 29); /* 控件右下角内 1px。 */
+    XQ_CHECK_MSG(XColor_alpha(&px) == 255,
+                 "回填须覆盖整个绘制区域（右下角实得 a=%d）",
+                 XColor_alpha(&px));
+    px = XImage_pixelColor(&canvas, 40, 10); /* 控件矩形外。 */
+    XQ_CHECK_MSG(XColor_alpha(&px) == 0,
+                 "回填不得越出控件矩形（(40,10) 实得 a=%d）",
+                 XColor_alpha(&px));
+
+    /* ---- ② 显式去掉 DrawWindowBackground：仍全透明 ---- */
+    XImage_fill(&canvas, 0u);
+    XQ_REQUIRE(XPainter_begin_image(&painter, &canvas));
+    XQ_CHECK_MSG(XWidget_render_3(host, &painter, NULL, NULL,
+                                  XWidgetRenderFlag_DrawChildren),
+                 "缺 DrawWindowBackground 的 render_3 须成功");
+    XPainter_end(&painter);
+    px = XImage_pixelColor(&canvas, 10, 10);
+    XQ_CHECK_MSG(XColor_alpha(&px) == 0,
+                 "显式去掉 DrawWindowBackground 不得回填（(10,10) 实得 "
+                 "a=%d）",
+                 XColor_alpha(&px));
+
+    /* ---- ③ 正锁：grab/grab_2 的该位已消费 = 不透明 palette Window 底 ---- */
+    shot = XWidget_grab((const XWidget*)host);
+    XQ_REQUIRE(shot != NULL);
+    /* autoFillBackground=false 且无 paintEvent ⇒ 整幅只应有 Window 回填。 */
+    bad = 0;
+    for (y = 0; y < XImage_height(shot); ++y) {
+        for (x = 0; x < XImage_width(shot); ++x) {
+            XColor c = XImage_pixelColor(shot, x, y);
+            if (XColor_alpha(&c) != 255 || XColor_red(&c) != 17 ||
+                XColor_green(&c) != 34 || XColor_blue(&c) != 51)
+                ++bad;
+        }
+    }
+    XQ_CHECK_MSG(bad == 0,
+                 "XWidget_grab 须消费 DrawWindowBackground（Qt qwidget.cpp:"
+                 "5246 → 5724-5725 → 2288-2303）：快照整幅应为不透明 "
+                 "palette Window 色（实得 %d 像素不符；修复前整幅 alpha=0）",
+                 bad);
+    px = XImage_pixelColor(shot, 0, 0);
+    XQ_CHECK_MSG(XColor_alpha(&px) == 255,
+                 "grab 回填须覆盖左上角（实得 a=%d）", XColor_alpha(&px));
+    px = XImage_pixelColor(shot, 39, 29);
+    XQ_CHECK_MSG(XColor_alpha(&px) == 255,
+                 "grab 回填须覆盖右下角（实得 a=%d）", XColor_alpha(&px));
+    XClassDelete((XClass*)shot);
+
+    /* grab_2 子矩形同口径：非零原点源区域同样先回填 Window 底（绘制偏移
+       反向平移后与全图对应区域一致）。 */
+    {
+        XRect sub;
+        XRect_init(&sub, 10, 5, 20, 15);
+        shot = XWidget_grab_2((const XWidget*)host, &sub);
+        XQ_REQUIRE(shot != NULL);
+        XQ_EQ_I64(XImage_width(shot), 20);
+        XQ_EQ_I64(XImage_height(shot), 15);
+        bad = 0;
+        for (y = 0; y < XImage_height(shot); ++y) {
+            for (x = 0; x < XImage_width(shot); ++x) {
+                XColor c = XImage_pixelColor(shot, x, y);
+                if (XColor_alpha(&c) != 255 || XColor_red(&c) != 17 ||
+                    XColor_green(&c) != 34 || XColor_blue(&c) != 51)
+                    ++bad;
+            }
+        }
+        XQ_CHECK_MSG(bad == 0,
+                     "XWidget_grab_2 子矩形须同样消费 DrawWindowBackground"
+                     "（实得 %d 像素不符）", bad);
+        XClassDelete((XClass*)shot);
+    }
+
+    /* IgnoreMask 语义不变：grab 显式带 IgnoreMask（qwidget.cpp:5246）⇒
+       重定向根自身遮罩不参与绘制区域求交（qwidget.cpp:5404-5405 只对
+       非 IgnoreMask 求交）⇒ Window 回填覆盖整幅，**含遮罩挖空区**。
+       若回填误按遮罩裁剪（或 IgnoreMask 被丢弃），挖空区会保持透明。 */
+    {
+        XRegion mask;
+        XRegion inner;
+        XRect fullRect;
+        XRect innerRect;
+        XRegion_init(&mask);
+        XRegion_init(&inner);
+        XRect_init(&fullRect, 0, 0, 40, 30);
+        XRect_init(&innerRect, 8, 6, 24, 18);
+        XRegion_addRect(&mask, &fullRect);
+        XRegion_addRect(&inner, &innerRect);
+        XRegion_subtracted(&mask, &inner, &mask);
+        XWidget_setMask(host, &mask);
+        shot = XWidget_grab((const XWidget*)host);
+        XQ_REQUIRE(shot != NULL);
+        px = XImage_pixelColor(shot, 20, 15); /* 遮罩挖空区中心。 */
+        XQ_CHECK_MSG(XColor_alpha(&px) == 255,
+                     "grab 带 IgnoreMask：根遮罩不参与裁剪，Window 回填须"
+                     "覆盖遮罩挖空区（实得 a=%d，若为 0 说明回填被遮罩"
+                     "裁掉或 IgnoreMask 失效）",
+                     XColor_alpha(&px));
+        px = XImage_pixelColor(shot, 2, 2); /* 环带内。 */
+        XQ_CHECK_MSG(XColor_alpha(&px) == 255,
+                     "grab 带 IgnoreMask：环带内同样回填（实得 a=%d）",
+                     XColor_alpha(&px));
+        XClassDelete((XClass*)shot);
+        XWidget_clearMask(host);
+        XRegion_deinit(&inner);
+        XRegion_deinit(&mask);
+    }
+
+    XPainter_deinit(&painter);
+    XClassDeinit((XClass*)&canvas);
+    XClassDelete((XClass*)host);
+}
+
+/**
+ * render(QPaintDevice*) 重载（Qt 6.8 qwidget.cpp:5117-5122：
+ * `QPainter p(target); render(&p, targetOffset, sourceRegion, renderFlags);`）：
+ * - 目标设备经 XPainter_begin 的设备入口（XImage_paintDevice 已注册
+ *   beginPainter）打开内部绘制器 ⇒ 输出与 XWidget_render_2 逐像素一致；
+ * - 控件自身的 XPaintDevice 未开放 begin（X 无 Qt 的 active shared
+ *   painter 模型）⇒ 如实返回 false（头注登记为不支持）。
+ */
+XQ_TEST(XWidget, renderPaintDevice)
+{
+    XWidget* host = XWidget_create(NULL, 0);
+    XLabel* mark;
+    XImage viaDevice;
+    XImage viaPainter;
+    XPainter painter;
+    XPalette pal;
+    XColor red;
+    XPoint offset;
+    XRect src;
+    XPaintDevice* widgetDev;
+    XImage* full;
+    int diff;
+
+    XQ_REQUIRE(host != NULL);
+    XWidget_setGeometry(host, 0, 0, 60, 40);
+    XColor_init_rgb(&red, 255, 0, 0, 255);
+    pal = XWidget_palette(host);
+    XPalette_setColor(&pal, XPaletteColorGroup_Active,
+                      XPaletteColorRole_Window, red);
+    XWidget_setPalette(host, &pal);
+    XWidget_setAutoFillBackground(host, true);
+    mark = XLabel_create(host, 0);
+    XQ_REQUIRE(mark != NULL);
+    XWidget_setGeometry((XWidget*)mark, 20, 5, 15, 10);
+    XLabel_setText_2(mark, "OO");
+    XWidget_show(host);
+    XWidget_show((XWidget*)mark);
+
+    XImage_init_ex(&viaDevice, 80, 50, XImageFormat_ARGB32_Premultiplied);
+    XImage_init_ex(&viaPainter, 80, 50, XImageFormat_ARGB32_Premultiplied);
+    XQ_REQUIRE(!XImage_isNull(&viaDevice) && !XImage_isNull(&viaPainter));
+    XRect_init(&src, 20, 5, 15, 10);
+    XPoint_init(&offset, 30, 12);
+
+    /* ---- ① 设备入口：与 render_2 同一源区域 + 偏移逐像素一致 ---- */
+    XQ_CHECK_MSG(XWidget_render_device(
+                     host, XImage_paintDevice(&viaDevice), &offset, &src,
+                     XWidgetRenderFlag_DrawWindowBackground |
+                         XWidgetRenderFlag_DrawChildren),
+                 "XPaintDevice 目标渲染须成功（XImage 设备已开放 begin）");
+    full = XWidget_grab((const XWidget*)host);
+    XQ_REQUIRE(full != NULL);
+    XPainter_init(&painter, NULL);
+    XQ_REQUIRE(XPainter_begin_image(&painter, &viaPainter));
+    XQ_CHECK(XWidget_render_2(host, &painter, &offset, &src));
+    XPainter_end(&painter);
+    diff = xq_pixelDiffRect(&viaDevice, 30, 12, &viaPainter, 30, 12,
+                            15, 10);
+    XQ_CHECK_MSG(diff == 0,
+                 "设备重载与 render_2 输出须逐像素一致（实得 %d 像素"
+                 "不同）",
+                 diff);
+    diff = xq_pixelDiffRect(&viaDevice, 30, 12, full, 20, 5, 15, 10);
+    XQ_CHECK_MSG(diff == 0,
+                 "设备重载输出须与 grab 对应区域一致（实得 %d 像素"
+                 "不同）",
+                 diff);
+
+    /* ---- ② 控件自身设备未开放 begin ⇒ false（不支持，非崩溃） ---- */
+    widgetDev = XWidget_paintDevice(host);
+    XQ_REQUIRE(widgetDev != NULL);
+    XQ_CHECK_MSG(!XWidget_render_device(host, widgetDev, NULL, NULL,
+                                        XWidgetRenderFlag_DrawChildren),
+                 "控件自身 XPaintDevice 未注册 beginPainter ⇒ 必须返回 "
+                 "false（X 无 active shared painter 模型）");
+
+    /* ---- ③ NULL 参数兜底 ---- */
+    XQ_CHECK(!XWidget_render_device(NULL, XImage_paintDevice(&viaDevice),
+                                    NULL, NULL, 0));
+    XQ_CHECK(!XWidget_render_device(host, NULL, NULL, NULL, 0));
+
+    XPainter_deinit(&painter);
+    XClassDelete((XClass*)full);
+    XClassDeinit((XClass*)&viaPainter);
+    XClassDeinit((XClass*)&viaDevice);
+    XClassDelete((XClass*)host);
+}
+
+/**
+ * @brief setAutoFillBackground / setSizePolicy 同值早退。
+ * @details Qt 6.8 原文：
+ *          - qwidget.cpp:332-345 setAutoFillBackground：
+ *            `if (d->extra->autoFillBackground == enabled) return;`
+ *            同值直接返回（不 updateIsOpaque、不 update）。
+ *          - qwidget.cpp:10380-10398 setSizePolicy：
+ *            **先** `setAttribute(Qt::WA_WState_OwnSizePolicy)`，**再**
+ *            `if (policy == d->size_policy) return;` ⇒ 同值不 updateGeometry
+ *            但 OwnSizePolicy 照置位。
+ *          断言口径：控件可见后脏区才入队（update 的可见性闸）；同值调用
+ *          后 `m_dirty` 必须保持空，变值调用必须重新标脏/使父布局失效。
+ *          旧实现两处都无条件标脏/updateGeometry ⇒ 每拍重放即脏区风暴。
+ */
+XQ_TEST(XWidget, displaySettersSameValueNoDirty)
+{
+    XWidget* host = XWidget_create(NULL, 0);
+    XWidget* child;
+    XBoxLayout* layout;
+    XWidgetSizePolicy policy;
+    XWidgetSizePolicy changed;
+
+    XQ_REQUIRE(host != NULL);
+    child = XWidget_create(host, 0);
+    XQ_REQUIRE(child != NULL);
+    layout = XBoxLayout_create(XBoxLayoutDirection_TopToBottom, NULL);
+    XQ_REQUIRE(layout != NULL);
+
+    XWidget_setGeometry(host, 0, 0, 100, 80);
+    XWidget_setGeometry(child, 0, 0, 40, 20);
+    XWidget_setLayout(host, (XLayout*)layout);
+    XWidget_show(host);
+    XWidget_show(child);
+
+    /* ---- setAutoFillBackground：缺省 false，同值不得标脏 ---- */
+    XQ_CHECK(!XWidget_autoFillBackground(host));
+    XRegion_clear(&host->m_dirty);
+    XWidget_setAutoFillBackground(host, false);
+    XQ_CHECK_MSG(XRegion_isEmpty(&host->m_dirty),
+                 "同值 setAutoFillBackground(false) 不得标脏（Qt 早退）");
+    XWidget_setAutoFillBackground(host, true);
+    XQ_CHECK_MSG(!XRegion_isEmpty(&host->m_dirty),
+                 "autoFillBackground 变值必须标脏（背景回填语义）");
+    XQ_CHECK(XWidget_autoFillBackground(host));
+    XRegion_clear(&host->m_dirty);
+    XWidget_setAutoFillBackground(host, true);
+    XQ_CHECK_MSG(XRegion_isEmpty(&host->m_dirty),
+                 "同值 setAutoFillBackground(true) 不得标脏（Qt 早退）");
+
+    /* ---- setSizePolicy：同值不动布局，但 OwnSizePolicy 必须置位 ---- */
+    policy = XWidget_sizePolicy(child);
+    layout->m_base.m_isDirty = 0;
+    XWidget_setSizePolicy(child, policy.m_horizontalPolicy,
+                          policy.m_verticalPolicy);
+    XQ_CHECK_MSG(layout->m_base.m_isDirty == 0,
+                 "同值 setSizePolicy 不得使父布局失效（Qt 早退）");
+    XQ_CHECK_MSG(XWidget_testAttribute(
+                     child, XWidgetAttribute_WState_OwnSizePolicy),
+                 "同值也必须置 OwnSizePolicy（Qt 先 setAttribute 再早退）");
+    layout->m_base.m_isDirty = 0;
+    XWidget_setSizePolicy(child, XWidgetSizePolicy_Expanding,
+                          policy.m_verticalPolicy);
+    XQ_CHECK_MSG(layout->m_base.m_isDirty != 0,
+                 "水平策略变化必须 updateGeometry 使父布局失效");
+    XQ_EQ_I64((long long)XWidget_sizePolicy(child).m_horizontalPolicy,
+              (long long)XWidgetSizePolicy_Expanding);
+
+    /* ---- setSizePolicyFull：逐字段比较，任一字段变化都要通知布局 ---- */
+    changed = XWidget_sizePolicy(child);
+    layout->m_base.m_isDirty = 0;
+    XWidget_setSizePolicyFull(child, &changed);
+    XQ_CHECK_MSG(layout->m_base.m_isDirty == 0,
+                 "完整策略同值不得使父布局失效（QSizePolicy::operator==）");
+    changed.m_horizontalStretch =
+        (uint8_t)(changed.m_horizontalStretch + 1);
+    layout->m_base.m_isDirty = 0;
+    XWidget_setSizePolicyFull(child, &changed);
+    XQ_CHECK_MSG(layout->m_base.m_isDirty != 0,
+                 "stretch 变化（完整策略不等）必须 updateGeometry");
+    XQ_EQ_I64((long long)XWidget_sizePolicy(child).m_horizontalStretch,
+              (long long)changed.m_horizontalStretch);
+
+    XClassDelete((XClass*)host); /* child 随 host 析构。 */
+    XClassDelete((XClass*)layout); /* 借用布局归调用方。 */
+}
+
+/* ==================== 场景图代理 / 窗口容器未实现 API（2026-11-23） ====================
+ * 对齐 Qt 6.8 原文：
+ *  - qwidget.cpp:12489-12496 QWidget::graphicsProxyWidget() 从
+ *    d->extra->proxyWidget 回读；
+ *  - qwindowcontainer.cpp:182-197 createWindowContainer()：window 若是
+ *    QWidgetWindow 直接返回原 widget，否则 new QWindowContainer 嵌入。
+ * 继承关系同样锁定（用户「对齐的同时要对齐继承关系」）：
+ *  - Qt：QGraphicsProxyWidget : QGraphicsWidget : QGraphicsObject :
+ *        (QObject, QGraphicsItem)；QWindowContainer : QWidget。
+ *  - X 有界映射：XGraphicsProxyWidget : XGraphicsWidget : XGraphicsItem(XObject)；
+ *    XWindowContainer : XWidget。XObject_inherits / XObject_isA_class 可观测。
+ */
+
+XQ_TEST(XWidget, graphicsProxyWidgetRoundTripAndInheritance)
+{
+    XGraphicsProxyWidget* proxy;
+    XGraphicsWidget* gw;
+    XWidget* embedded;
+    XWidget* other;
+    XSizeF pref;
+
+    /* ---- ① 继承链：代理 -> 图形控件 -> 图形项 -> XObject（Qt 对应链） ---- */
+    proxy = XGraphicsProxyWidget_create();
+    XQ_REQUIRE(proxy != NULL);
+    XQ_CHECK(XObject_inherits((XObject*)proxy, "XGraphicsProxyWidget"));
+    XQ_CHECK(XObject_inherits((XObject*)proxy, "XGraphicsWidget"));
+    XQ_CHECK(XObject_inherits((XObject*)proxy, "XGraphicsItem"));
+    XQ_CHECK(XObject_inherits((XObject*)proxy, "XObject"));
+    XQ_CHECK(!XObject_inherits((XObject*)proxy, "XWidget"));
+    /* 类表指针口径（等价 qobject_cast / QMetaObject::inherits）。 */
+    XQ_CHECK(XObject_isA_class((XObject*)proxy,
+                               XGraphicsWidget_class_init()));
+    XQ_CHECK(XObject_isA_class((XObject*)proxy,
+                               XGraphicsItem_class_init()));
+    XQ_CHECK(!XObject_isA_class((XObject*)proxy, XWidget_class_init()));
+
+    /* ---- ② XGraphicsWidget 尺寸提示（QGraphicsLayoutItem 有界映射） ---- */
+    gw = (XGraphicsWidget*)proxy;
+    pref = XGraphicsWidget_preferredSize(gw);
+    XQ_CHECK_MSG(pref.width < 0.0f && pref.height < 0.0f,
+                 "缺省首选尺寸须为 (-1,-1) 未设置哨兵");
+    XSizeF_init(&pref, 120.0f, 80.0f);
+    XGraphicsWidget_setPreferredSize(gw, &pref);
+    pref = XGraphicsWidget_preferredSize(gw);
+    XQ_EQ_I64((long long)pref.width, 120);
+    XQ_EQ_I64((long long)pref.height, 80);
+
+    /* ---- ③ 挂接前回读为空；setWidget 后从控件侧回读到非空代理 ---- */
+    embedded = XWidget_create(NULL, 0);
+    XQ_REQUIRE(embedded != NULL);
+    XQ_CHECK(XWidget_graphicsProxyWidget(embedded) == NULL);
+    XQ_CHECK(XGraphicsProxyWidget_widget(proxy) == NULL);
+    XGraphicsProxyWidget_setWidget(proxy, embedded);
+    XQ_CHECK_MSG(XGraphicsProxyWidget_widget(proxy) == embedded,
+                 "代理须真持有被嵌入控件");
+    XQ_CHECK_MSG(XWidget_graphicsProxyWidget(embedded) == (XGraphicsProxyWidget*)proxy,
+                 "被嵌入控件须回读到同一代理（对标 d->extra->proxyWidget）");
+    XQ_CHECK(XWidget_graphicsProxyWidget(NULL) == NULL);
+
+    /* ---- ④ 换装：旧控件回指被清、旧控件被释放；新控件回指新代理 ---- */
+    other = XWidget_create(NULL, 0);
+    XQ_REQUIRE(other != NULL);
+    XGraphicsProxyWidget_setWidget(proxy, other);
+    XQ_CHECK_MSG(XGraphicsProxyWidget_widget(proxy) == other, "换装须落新控件");
+    XQ_CHECK_MSG(XWidget_graphicsProxyWidget(other) == (XGraphicsProxyWidget*)proxy,
+                 "新控件须回读到代理");
+    /* 旧控件已由代理释放：其内存归框架堆，不在这里解引用；只验代理侧状态。 */
+    XQ_CHECK_MSG(XGraphicsProxyWidget_widget(proxy) != embedded,
+                 "换装后代理不得再指向旧控件");
+
+    /* ---- ⑤ 摘除：setWidget(NULL) 清持有；拥有权语义下旧控件同时被释放 ----
+     * [2026-12-03 ASan 实锅] 不得再解引用 `other`：本库 setWidget(NULL) 对
+     * 拥有控件是**立即 XClassDelete**（Qt 是 deleteLater，事件循环前仍可
+     * 访问 ⇒ 形状差异）。此前在释放后查 other 的回指 ⇒ UAF；只验代理侧。 */
+    XGraphicsProxyWidget_setWidget(proxy, NULL);
+    XQ_CHECK(XGraphicsProxyWidget_widget(proxy) == NULL);
+
+    /* ---- ⑥ 释放路径：销毁代理不泄漏（运行器统一零泄漏门） ---- */
+    XClassDelete((XClass*)proxy);
+}
+
+XQ_TEST(XWidget, windowContainerCreateReadbackAndOwnership)
+{
+    XWindowContainer* container;
+    XWindow* raw;
+    XWidget* host;
+    XWidget* byParent;
+    XWidget* reused;
+    XWindow* native;
+    XWindow* same;
+
+    /* ---- ① 新建分支：纯 XWindow 无归属 → 新建容器包装 ---- */
+    raw = XWindow_create();
+    XQ_REQUIRE(raw != NULL);
+    host = XWidget_create(NULL, 0);
+    XQ_REQUIRE(host != NULL);
+    container = (XWindowContainer*)XWidget_createWindowContainer(raw, host, 0);
+    XQ_REQUIRE(container != NULL);
+    XQ_CHECK_MSG(XWindowContainer_window(container) == raw,
+                 "容器须真持有传入的原生窗口");
+    XQ_CHECK_MSG(XWidget_parentWidget((XWidget*)container) == host,
+                 "容器须真挂到传入的宿主控件（父子关系）");
+
+    /* ---- ② 继承关系：XWindowContainer : XWidget（Qt QWindowContainer:QWidget） ---- */
+    XQ_CHECK(XObject_inherits((XObject*)container, "XWindowContainer"));
+    XQ_CHECK(XObject_inherits((XObject*)container, "XWidget"));
+    XQ_CHECK(XObject_inherits((XObject*)container, "XObject"));
+    XQ_CHECK(XObject_isA_class((XObject*)container, XWidget_class_init()));
+    XQ_CHECK(!XObject_isA_class((XObject*)container,
+                                XGraphicsWidget_class_init()));
+    /* 经 findChild 按类表命中（验证容器真在宿主子对象树里）。 */
+    byParent = (XWidget*)XObject_findChild_class(
+        (XObject*)host, NULL, XWindowContainer_class_init(),
+        XFindChildOption_DirectChildrenOnly);
+    XQ_CHECK_MSG(byParent == (XWidget*)container,
+                 "findChild 按类表须从宿主命中容器（真子对象）");
+
+    /* ---- ③ 换装窗口：旧窗口释放、回读新窗口 ---- */
+    same = XWindow_create();
+    XQ_REQUIRE(same != NULL);
+    XWindowContainer_setWindow(container, same);
+    XQ_CHECK_MSG(XWindowContainer_window(container) == same, "换装须回读新窗口");
+    XWindowContainer_setWindow(container, same); /* 同值早退，不应重复释放。 */
+    XQ_CHECK(XWindowContainer_window(container) == same);
+
+    /* ---- ④ 原控件分支：window 是某控件原生窗口 → 直接返回那个控件 ---- */
+    XWidget_createWinId(host); /* 强制建桥接窗口（QWidgetWindow 对应物）。 */
+    native = XWidget_nativeWindow(host);
+    XQ_REQUIRE(native != NULL);
+    reused = XWidget_createWindowContainer(native, NULL, 0);
+    XQ_CHECK_MSG(reused == host,
+                 "window 属某控件原生窗口时须直接返回该控件（不新建容器）");
+    XQ_CHECK_MSG(XWidget_createWindowContainer(NULL, NULL, 0) == NULL,
+                 "NULL window 须返回 NULL");
+
+    /* ---- ⑤ 释放路径：host 析构级联删容器（持有窗口一并释放），零泄漏 ---- */
     XClassDelete((XClass*)host);
 }
 

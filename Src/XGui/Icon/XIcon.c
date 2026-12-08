@@ -406,7 +406,7 @@ static void XIconPrivate_addFileEntries(XIconPrivate* d,
     if (hasSize) {
         /* Size 选项只查询当前帧的尺寸，不消费图像数据。 */
         do {
-            XImageReader_size(&reader, &size);
+            size = XImageReader_size(&reader);
             if (size.width > 0 && size.height > 0)
                 XIconPrivate_addFileEntry(d, fileName, size.width, size.height,
                                           mode, state);
@@ -727,11 +727,11 @@ static bool XIconPrivate_loadFileEntry(XIconPrivate* d, XIconEntry* entry,
     hasSize = XImageReader_supportsOption(&reader, XImageIOHandlerOption_Size);
     if (hasSize) {
         /* 尺寸查询本身不读取像素；对支持 Size 的处理器，先寻找精确帧。 */
-        XImageReader_size(&reader, &readerSize);
+        readerSize = XImageReader_size(&reader);
         if (readerSize.width == target.width && readerSize.height == target.height)
             exact = true;
         while (!exact && XImageReader_jumpToNextImage(&reader)) {
-            XImageReader_size(&reader, &readerSize);
+            readerSize = XImageReader_size(&reader);
             if (readerSize.width == target.width && readerSize.height == target.height)
                 exact = true;
         }
@@ -1283,17 +1283,21 @@ static void XIconPrivate_actualSizeNormalDpi(const XIcon* self, int width,
 
 /* 对标 Qt 6.8 QIcon::actualSize() 的高 DPI 路径：引擎收到物理请求，
  * 返回的物理尺寸再按实际像素量修正 DPR，最后还原为逻辑尺寸。 */
-void XIcon_actualSize(const XIcon* self, int width, int height,
-                       XIconMode mode, XIconState state, XSize* out)
+XSize XIcon_actualSize(const XIcon* self, int width, int height,
+                       XIconMode mode, XIconState state)
 {
     /* 对标 Qt 6.8 QIcon::actualSize(const QSize &, Mode, State)
        （qicon.cpp:968-979）：取**应用级** DPR（qApp->devicePixelRatio()，
        qicon.cpp:971）——DPR≤1 直接问引擎；DPR>1 按物理尺寸问引擎再按
        实际位图 DPR 回除。此前 X 固定 DPR=1（文档亦自述「内部按 DPR=1
-       搜索资源」），与 Qt 语义不符。 */
+       搜索资源」），与 Qt 语义不符。
+       [按值返回 2026-11-25] 原 void(..., XSize* out)：ratio 入口先清零，
+       故返回值恒已初始化，逐值不变。 */
+    XSize out;
     XIcon_actualSizeRatio(self, width, height,
                           XIconPrivate_applicationDpr(),
-                          mode, state, out);
+                          mode, state, &out);
+    return out;
 }
 
 void XIcon_actualSizeRatio(const XIcon* self, int width, int height,
@@ -1392,7 +1396,7 @@ void XIcon_paint(const XIcon* self, void* painter, int x, int y, int w, int h,
         alignment |= XAlignment_Absolute;
     }
 #endif /* XPAINTER_LAYOUT_DIRECTION_ON */
-    XIcon_actualSize(self, w, h, mode, state, &actual);
+    actual = XIcon_actualSize(self, w, h, mode, state);
     /* Qt 6.8 qicon.cpp:1017-1040 仍会把引擎的 actualSize() 结果传给
        paint()，即使请求矩形含有非正尺寸；只有无引擎的便携像素回退
        需要正尺寸才能生成图像。 */

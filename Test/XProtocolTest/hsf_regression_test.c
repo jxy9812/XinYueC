@@ -32,7 +32,7 @@
  *      D3 表头释放时翻转排序指示器（Qt mouseReleaseEvent 尾段口径）
  *      D4 setSortIndicator 之后指示器段号/方向可读
  *      D5 setSortingEnabled(true) ⇒ 单击表头按该列排序（Qt 口径：空值下沉）
- *      D6 setSortingEnabled(false) ⇒ 表头段不再可点（不再触发排序）
+ *      D6 setSortingEnabled(false) ⇒ 单击表头不再排序（仍可点：Qt 独立属性）
  *      D7 信号函数的 NULL 取 id 约定（不崩、不发射；今天这里崩过）
  *      D8 app 层三态策略（新列⇒降 / 同列⇒升 / 再点⇒取消）+ 指示器联动
  *
@@ -648,12 +648,19 @@ static XByteArray* buildHistoryPayload(void)
             row = NULL;                      /* 所有权交给值 */
             XBsonArray_append_move_base(rows, rv);
             XBsonValue_delete(rv);
+        } else {
+            /* 值壳创建失败 ⇒ row 未被接管，须由本函数释放（否则泄漏）。 */
+            XClassDelete((XClass*)row);
+            row = NULL;
         }
     }
     XBsonDocument_insert_keyUtf8_int32(doc, "offset", 0);
     XBsonDocument_insert_keyUtf8_int32(doc, "limit", 20);
     XBsonDocument_insert_keyUtf8_int32(doc, "total", 14342);
     XBsonDocument_insert_keyUtf8_array_move(doc, "rows", rows);
+    /* [2026-11-22] insert_*_array_move 只转移**内容**，源壳仍归调用方
+     * （AGENTS.md 三态）——此前漏删，每次调用泄漏一个 XBsonArray 壳。 */
+    XClassDelete((XClass*)rows);
     {
         XBsonArray* cols = XBsonArray_create();
         /* [跟协议走] 直接用 HSF_HISTORY_WIRE_COLS（19），不写死 18 —— 写死
@@ -664,6 +671,7 @@ static XByteArray* buildHistoryPayload(void)
             XBsonValue_delete(cv);
         }
         XBsonDocument_insert_keyUtf8_array_move(doc, "cols", cols);
+        XClassDelete((XClass*)cols);        /* move 后源壳仍归调用方 */
     }
     bytes = XBsonDocument_toBson(doc);
     XClassDelete((XClass*)doc);
@@ -1059,7 +1067,11 @@ static void testD3_sortIndicatorFlipsOnRelease(void)
     CHECK("D3 应用 setSortIndicatorShown(true) ⇒ 指示器可见",
           XHeaderView_isSortIndicatorShown(hh));
 
-    /* 再点同一段 ⇒ 翻转成降序（先出双击窗口，见 hdrClickGap 注）。 */
+    /* 再点同一段 ⇒ 翻转成降序。
+     * [2026-11-22 flaky 修复] 与上一次点击须间隔 > 双击窗口（400ms）：
+     * 否则第二次 press 被识别为双击并置 m_lastDblEmitMs ⇒ release 的
+     * afterDbl 门（2026-11-10 有意扩展）不翻转 ⇒ 时间敏感假红。
+     * （hdrClickGap 即该间隔的共用实现，见上方注。） */
     hdrClickGap();
     headerClickSection(hh, 0);
     CHECK("D4 同段再点指示器翻转=降序（1）",
@@ -1140,8 +1152,12 @@ static void testD5_sortingEnabledSortsByColumn(void)
         CHECK("D5 单击表头 ⇒ 末行=该列最大值 30.00",
               v && strcmp(v, "30.00") == 0, "末行=%s", v ? v : "-");
     }
-    /* 再点同一段 ⇒ 指示器翻转为降序 ⇒ 排序方向随之翻转。 */
-    hdrClickGap();   /* 出双击窗口（同段两按 <400ms 会被判为双击）。 */
+    /* 再点同一段 ⇒ 指示器翻转为降序 ⇒ 排序方向随之翻转。
+     * [2026-11-22 flaky 修复] 两次点击须间隔 > 双击窗口（400ms）：
+     * 否则第二次 press 被识别为双击并置 m_lastDblEmitMs ⇒ release 的
+     * afterDbl 门（2026-11-10 有意扩展：双击周期内不翻转）挡住翻转 ⇒
+     * 时间敏感假红（机器快时必现）。（hdrClickGap 即该间隔的共用实现。） */
+    hdrClickGap();
     headerClickSection(hh, 1);
     {
         const XTableWidgetItem* it = XTableWidget_item(table, 0, 1);
@@ -1183,7 +1199,9 @@ static void testD5_sortingEnabledSortsByColumn(void)
 }
 
 /**
- * @brief D6：setSortingEnabled(false) ⇒ 表头段不再可点（不再触发排序）。
+ * @brief D6：setSortingEnabled(false) ⇒ 单击表头不再排序（Qt 口径：
+ *        sectionsClickable 保持 true，只断开 sectionClicked→排序并改接
+ *        sectionPressed/Entered→选列）。
  */
 static void testD6_sortingDisabledStopsSorting(void)
 {
@@ -1212,7 +1230,14 @@ static void testD6_sortingDisabledStopsSorting(void)
 
     XTableWidget_setSortingEnabled(table, true);
     XTableWidget_setSortingEnabled(table, false);
-    CHECK("D6 关闭排序后表头段不可点", !XHeaderView_sectionsClickable(hh));
+    /* Qt 口径：sectionsClickable 是表头的独立属性，QTableView 构造时置
+     * true 后 setSortingEnabled 不再改动它（qtableview.cpp:583-588 与
+     * :2755-2775）——关闭排序只是把 sectionClicked→排序 断开、改接
+     * sectionPressed/Entered→选列（:2762-2767）。故此处断言「仍可点」，
+     * 行为面的证据由下面「单击不再重排行」承担；旧断言锁的是本库把
+     * 可点性绑在排序开关上的非 Qt 行为（2026-11-26 views-b 按 Qt 改线）。 */
+    CHECK("D6 关闭排序后表头仍可点（Qt 独立属性）",
+          XHeaderView_sectionsClickable(hh));
 
     for (r = 0; r < 3; ++r) {
         const XTableWidgetItem* it = XTableWidget_item(table, r, 1);
@@ -1247,6 +1272,7 @@ static void testD9_columnHiddenSkipsGeometry(void)
     XHeaderView* hh;
     int pos1;
     int pos2;
+    int vhWidth;
 
     XPrintf("--- D9 列隐藏（setColumnHidden ⇒ 表头段 + 几何跳过）---\n");
     table = XTableWidget_create_ex(XCLASS_DEFAULT_MEMORY_TYPE, NULL, 0);
@@ -1273,12 +1299,17 @@ static void testD9_columnHiddenSkipsGeometry(void)
           XTableView_columnAt(&table->m_base, 140) == 2,
           "col=%d", XTableView_columnAt(&table->m_base, 140));
 
-    /* 恢复显示 ⇒ 几何复位（列 2 右移回列宽 80 之后）。 */
+    /* 恢复显示 ⇒ 几何复位（列 2 右移回列宽 80 之后）。
+       [2026-11-23] 期望值必须计入行号列占宽：XTableWidget 缺省
+       垂直表头可见 + 40px（Qt QTableWidget 同款，B7 2026-11-18）；
+       裸 XTableView 缺省隐藏——旧断言写死「无行号列」的 180，
+       合并后 XTableWidget 缺省带行号列 ⇒ 实际 40+100+80=220。 */
     XTableView_setColumnHidden(&table->m_base, 1, false);
     CHECK("D9 表头段 1 恢复可见", !XHeaderView_isSectionHidden(hh, 1));
+    vhWidth = XTableView_verticalHeaderWidth(&table->m_base);
     pos2 = XTableView_columnViewportPosition(&table->m_base, 2);
-    CHECK("D9 恢复后列 2 起点 = 100+80", pos2 == 180,
-          "pos2=%d", pos2);
+    CHECK("D9 恢复后列 2 起点 = 行号列宽+100+80", pos2 == vhWidth + 180,
+          "pos2=%d vh=%d", pos2, vhWidth);
     XClassDelete((XClass*)table);
 }
 
@@ -3072,12 +3103,18 @@ static XByteArray* buildHistoryRowPayload(int64_t ts, double pressMpa,
             row = NULL;                   /* 所有权交给值 */
             XBsonArray_append_move_base(rows, rv);
             XBsonValue_delete(rv);
+        } else {
+            /* 值壳创建失败 ⇒ row 未被接管，须由本函数释放（否则泄漏）。 */
+            XClassDelete((XClass*)row);
+            row = NULL;
         }
     }
     XBsonDocument_insert_keyUtf8_int32(doc, "offset", 0);
     XBsonDocument_insert_keyUtf8_int32(doc, "limit", 1);
     XBsonDocument_insert_keyUtf8_int32(doc, "total", 1);
     XBsonDocument_insert_keyUtf8_array_move(doc, "rows", rows);
+    /* [2026-11-22] move 只转移内容，源壳仍归调用方（AGENTS.md 三态）。 */
+    XClassDelete((XClass*)rows);
     bytes = XBsonDocument_toBson(doc);
     XClassDelete((XClass*)doc);
     return bytes;
@@ -5729,7 +5766,11 @@ int HsfChartZoomTest_run(void)
 {
     /* [并入后不再自清计数] 原来这是独立入口，自己 g_pass/g_fail 清零并打一行
      * "专项结果"。并进本文件后它与 §A..§J 共用同一对计数器 ⇒ 清零会抹掉
-     * 前面所有段落的成绩；结果行也由本文件末尾统一出。 */
+     * 前面所有段落的成绩；结果行也由本文件末尾统一出。
+     * [2026-11-23 修连坐] 返回值必须是**本段增量**：旧实现直接返回全局
+     * g_fail ⇒ 前面任一段失败都会让本段汇总行误报「专项失败 N 项」
+     * （D9 红时 §H 子断言全 PASS 却报 1 项失败，即此）。 */
+    int failBefore = g_fail;
     XPrintf("--- §H 历史页图表缩放取数（子断言 Z1..Z11）---\n");
     XPrintf("--- §1 缩放取数的批次计划 ---\n");
     testZ1_windowPlanIsRowByRow();
@@ -5750,7 +5791,7 @@ int HsfChartZoomTest_run(void)
     testZ11_statusFollowsWindow();
     XPrintf("--- §5 泄漏自检 ---\n");
     testZ8_noLeak();
-    return g_fail;
+    return g_fail - failBefore;
 }
 
 /* ============================================================================
@@ -6669,6 +6710,21 @@ static int sCondPhaseRunning(void* ud)
     (void)ud;
     HsfServerAutoMode_phase(phase, (int)sizeof(phase));
     return strcmp(phase, "running") == 0;
+}
+
+/** @brief 条件谓词：某路阀已到开位（阀层 state==Open）。
+ *  @details S13「先到位再启动」用。到位分支已把 m_cmdAtMs 清零
+ *           （HsfServerIoValve.c 到位分支）⇒ 此时启动序列，阀相第一拍
+ *           即命中目标、无在途计时器可爆，通过与否不再依赖轮询节奏与
+ *           墙钟预算的竞速（S13 偶发红根修，2026-11-24）。 */
+static int sCondValveOpened(void* ud)
+{
+    const int index = (int)(intptr_t)ud;
+    const HsfServerIoValve* bank = HsfServerIo_valves();
+    const HsfServerIoValveItem* it =
+        bank ? HsfServerIoValve_item(bank, index) : NULL;
+    if (!it) return 0;
+    return it->m_state == (int)HsfValveState_Open ? 1 : 0;
 }
 
 static int sCondNotRunning(void* ud)
@@ -7898,6 +7954,23 @@ static void testS13_stopButtonValveReset(void)
           "do=0x%X",
           (HsfServerIo_digitalMasks(&di, &dO, &valid) && valid)
               ? (unsigned)dO : 0u);
+    /* [先到位再启动 2026-11-24] 上面的等待只认 **DO 输出位**——那是「命令
+     * 已受理」，不是「阀已闲」。全 §S 只有本用例是**带着在途阀命令启动序
+     * 列**的（其余用例要么阀先到位、要么由序列自己发命令）：DO0 一亮就
+     * start，此刻阀层 m_cmdAtMs 起算的 600ms 动作超时（§S 夹具口径）与
+     * 阀相截止（start+超时+2000ms 宽限）都还在走表，「进运行相」要通过，
+     * 依赖「到位反馈在被预算耗尽前被轮到」这条逐拍轮询链——与编译等重
+     * 载并发时轮询节奏被抢占拖垮，预算先爆即序列中止（判故障/超时中止
+     * 都不复位阀 ⇒ 后续断言全绿），只剩「进运行相」一条 FAIL。这正是
+     * 门禁偶发红的签名（verify/wf/full_cycle.bat 的旧口径同族定性：
+     * S3/S13 负载敏感、红 2/5 轮、单跑全绿，根修=测试侧等状态不等时间）。
+     * 修法：start 前等 m_state==Open（到位分支已清 m_cmdAtMs，无在途
+     * 计时器）——启动后阀相第一拍即命中目标、泵相无泵直通 running，
+     * 通过与否不再依赖轮询节奏对墙钟预算的竞速。
+     * [根因属夹具竞速非产品缺陷] 超时判故障是保护行为（2026-11-13 用户
+     * 定案）；夹具 600ms 不能放宽——S2/S5 卡死用例靠它快速判故障。 */
+    CHECK("S13 阀1 到位（state=Open）再启动",
+          sAutoWaitUntil(2500, true, sCondValveOpened, (void*)(intptr_t)0));
     /* [粘性模式必须先立起来] 阀复位开关按**当前模式**取（amCurCfg → s_mode；
      * Python 同口径 ctx.auto_mode_config(self.mode)）。从未选过模式时两
      * 端都回缺省 true——那不是本用例的场景。这里启动一次 backwash 再停止

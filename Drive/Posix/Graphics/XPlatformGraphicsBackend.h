@@ -68,7 +68,8 @@ void xpgraphics_glx_doneCurrentOpenGL(void* nativeState);
 bool xpgraphics_glx_swapBuffersOpenGL(void* nativeState);
 void* xpgraphics_glx_openGLProcAddress(void* nativeState, const char* name);
 bool xpgraphics_glx_createOffscreen(uint32_t width, uint32_t height,
-                                   void** nativeState);
+                                   void** nativeState,
+                                   XPlatformSurfaceFormat* outFormat);
 void xpgraphics_glx_destroyOffscreen(void* nativeState);
 bool xpgraphics_glx_makeCurrentOffscreen(void* nativeState);
 void xpgraphics_glx_doneCurrentOffscreen(void* nativeState);
@@ -83,7 +84,8 @@ void xpgraphics_egl_doneCurrentOpenGL(void* nativeState);
 bool xpgraphics_egl_swapBuffersOpenGL(void* nativeState);
 void* xpgraphics_egl_openGLProcAddress(void* nativeState, const char* name);
 bool xpgraphics_egl_createOffscreen(uint32_t width, uint32_t height,
-                                   void** nativeState);
+                                   void** nativeState,
+                                   XPlatformSurfaceFormat* outFormat);
 void xpgraphics_egl_destroyOffscreen(void* nativeState);
 bool xpgraphics_egl_makeCurrentOffscreen(void* nativeState);
 void xpgraphics_egl_doneCurrentOffscreen(void* nativeState);

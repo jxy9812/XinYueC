@@ -496,9 +496,13 @@ void HsfTitleBar_setAutoRunning(HsfTitleBar* self, bool known, bool running,
 {
     if (!self || !self->m_autoChip) return;
     if (!autoMode) {
-        /* 手动模式隐藏（此时"控制器在跑"无意义——远程控制才可用）。 */
+        /* 手动模式隐藏（此时"控制器在跑"无意义——远程控制才可用）。
+         * [同值早退 2026-11-22] setVisible 无同值早退：同态模式应答重复
+         * 到达时每调一次 setVisible(false) 都触发一次布局失效。只在显式
+         * 隐藏位需要翻转时调（isHidden 不含父链，口径见本文件用户标签段）。 */
         XLabel_setText_2(self->m_autoChip, " ");
-        XWidget_setVisible((XWidget*)self->m_autoChip, false);
+        if (!XWidget_isHidden((XWidget*)self->m_autoChip))
+            XWidget_setVisible((XWidget*)self->m_autoChip, false);
         hsfTitleRelayout(self);
         return;
     }
@@ -512,7 +516,8 @@ void HsfTitleBar_setAutoRunning(HsfTitleBar* self, bool known, bool running,
         XLabel_setText_2(self->m_autoChip,
                          "自动·已停止");
     }
-    XWidget_setVisible((XWidget*)self->m_autoChip, true);
+    if (XWidget_isHidden((XWidget*)self->m_autoChip))   /* 同值早退，见上。 */
+        XWidget_setVisible((XWidget*)self->m_autoChip, true);
     hsfTitleRelayout(self);
 }
 

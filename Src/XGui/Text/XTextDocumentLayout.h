@@ -71,6 +71,28 @@
  *               （色/粗斜下删/字号/族）在绘制段逐片段应用；**片段
  *               字号/族差异不改行宽**（XTextLayout 单字体度量——
  *               排版用基础字体，子集边界；图片片段按 0 宽占位跳绘）。
+ *             - **上下标与基线偏移消费**（Qt 6.8 原文 qtextlayout.cpp:
+ *               2731-2755）：绘制段对每个片段按
+ *               `verticalAlignment == AlignSuperScript/AlignSubScript`
+ *               位移基线——先 `-height*baselineOffset/100`（正上负下），
+ *               再下属 `+height*subScriptBaseline/100`、上属
+ *               `-height*superScriptBaseline/100`；`height =
+ *               ascent+descent` 取**片段生效字体**（上下标字号按
+ *               qtextengine.cpp:2249-2256 缩 2/3，故字高是缩小后的），
+ *               整数基线按 qRound 取整。**缩字号只作用于绘制/位移**：
+ *               行宽与字形推进仍按基础字体度量（本类单字体排版，
+ *               沿用上方「片段字号/族差异不改行宽」子集边界——
+ *               Qt 的 itemization 会按格式字体计推进，本子集不复刻）。文档级三标量
+ *               （XTextDocument_setSuperScriptBaseline/...）是缺省值，
+ *               **绘制时读取**（只影响基线、不影响行高 ⇒ setter 改值
+ *               无需重建行表）。**行高不变**：上下标不撑行，行表/y
+ *               累计与 `documentSize` 不受基线影响（Qt 同；探针
+ *               /tmp/b20_probe：super=0/100 的 blockBoundingRect 高恒
+ *               24.000、line ascent 恒 18.562）。背景色仍铺未位移的
+ *               行带（qtextlayout.cpp:2712）；下划线/删除线随位移基线
+ *               平移。超出本行矩形的上下标**不做额外裁剪**（Qt
+ *               QTextLine::draw 无行级 clip，超界由 painter/设备裁剪；
+ *               本类 drawPage 的页裁剪按既有口径由调用方管）。
  *             - **行距**：Qt 6.8 无文档级行距入口（QTextLayout/
  *               QAbstractTextDocumentLayout 均无 setLineSpacing；行距
  *               属 QTextBlockFormat::lineHeight，本子集块格式无该字
@@ -78,10 +100,26 @@
  *               取舍」的取证结论：不落地），行高恒 XTextLayout 字体
  *               行高（ascent+descent）。
  *             - 与 Qt 的登记差异：文本为 UTF-8 字节偏移（框架全树口
- *               径）；documentMargin（Qt 缺省 4px 的文档内边距）不在
- *               本类承载（页边距即排版区边界；探针已按
- *               setDocumentMargin(0) 干净配对）；表格/图片对象、
- *               浮动元素、惰性布局不在子集。
+ *               径）；表格/图片对象、浮动元素、惰性布局不在子集。
+ *               **[T1 2026-11-24] documentMargin 已真消费**：Qt 把
+ *               documentMargin 写成文档根 frame 的 margin，布局器据此
+ *               内缩内容区并按两侧各一次计入文档尺寸
+ *               （qtextdocumentlayout.cpp:2967-2968/:3005/:3023/:3053/
+ *               :3057）；本类无 frame 概念 ⇒ 在排版路径把它作为
+ *               **独立的内容区内边距**（与页边距 m_margin* 叠加，
+ *               不动页边距——那是打印边距层），见 .c 的
+ *               xtdl_documentMargin。**逐片段基线覆盖已接线〔基线六行簇
+ *               2026-11-30，原「不在子集」口径作废〕**：Qt 的
+ *               QTextCharFormat 可带
+ *               superScriptBaseline/subScriptBaseline/baselineOffset
+ *               属性覆盖文档缺省（qtextlayout.cpp:2735-2754 的
+ *               format.merge 优先级），本库 XTDCharFormat 现以三已设位
+ *               +值承载片段级基线（XTDCharFormat_setSuperScriptBaseline/
+ *               ...，属性键 0x2025/0x2026/0x2027 同 Qt qtextformat.h:
+ *               169-171），绘制段逐片段按「片段已设 ? 片段值 : 文档级
+ *               缺省」取数（xtdl_drawRow）——片段未显式设基线时与 Qt
+ *               逐值等价（Qt 缺省回落值 50.0 / 100.0÷6.0 / 0.0 与
+ *               XTextDocument getter 一致，qtextformat.h:547-559）。
  *
  * @note       模块依赖 XTEXTDOCUMENT_ON（文档模型类型）；随 XGUI_ON
  *             与 XTEXTDOCUMENT_ON 双开关裁剪（同 XTextEdit.h 口径）。
@@ -146,8 +184,11 @@ XCLASS_DEFINE_EXTEND_END(XTextDocumentLayout, XObject)
  * @brief      XTextDocumentLayout 类结构体。
  * @note       字段增删一律**尾部追加**并同步 init 清零（MSVC /RTC1，
  *             AGENTS.md 结构体铁律）；本结构 init 用 XMemset 整清。
+ * @note       **类型名 `XTextDocumentLayout` 的 typedef 在
+ *             XTextDocument.h**（唯一定义处）——本头只定义结构体本体，
+ *             避免 C99 下同名 typedef 二次定义。
  */
-typedef struct XTextDocumentLayout
+struct XTextDocumentLayout
 {
     XObject m_base;        /**< 继承 XObject。 */
 
@@ -185,7 +226,13 @@ typedef struct XTextDocumentLayout
     uint8_t m_dirty : 1;        /**< 行表脏标记（文档/字体/选项/页面参数
                                      变更或文档修订号前进后置位；
                                      ensureLayout 惰性重建）。 */
-} XTextDocumentLayout;
+    /* [B4 文档级入口 2026-11-18 尾部追加] 最宽行右缘（内容区坐标，
+     * 不含左右边距）——idealWidth 的取值来源（Qt
+     * qtextdocumentlayout.cpp:3041 idealWidth = max(子帧宽,
+     * contentsWidth) + marginWidth；contentsWidth 即各行
+     * line.x()+naturalTextWidth 的最大值，见 :3578-3579）。 */
+    int m_maxRightInner;
+};
 
 /* ========================================================================== */
 /*                       生命周期（对标构造/析构）                             */
@@ -311,6 +358,36 @@ const char* XTextDocumentLayout_footerText_const(
  *             为空，查询按空口径返回）。
  */
 bool XTextDocumentLayout_ensureLayout(XTextDocumentLayout* self);
+
+/**
+ * @brief      文档内容变更通知（对标 QAbstractTextDocumentLayout::
+ *             documentChanged，qabstracttextdocumentlayout.h:80 纯虚）。
+ * @details    文档侧任何块/片段变更（含 setPlainText/setHtml/setMarkdown/
+ *             撤销回放）经统一出口调用本函数 → 行表置脏、下次查询惰性
+ *             重建。本类另有「文档修订号前进即失效」的收敛兜底
+ *             （ensureLayout 比对 revision()），本函数是**显式**通知
+ *             通道（Qt 语义：documentChanged 后布局必须作废旧行表）。
+ * @param      self 目标对象；NULL 无操作。
+ * @param      from 变更起点（字符位置；Qt 同名参数，本类只用作诊断，
+ *             不参与行表计算）。
+ * @param      charsRemoved 移除字符数；charsAdded 新增字符数（同上）。
+ */
+void XTextDocumentLayout_documentChanged(XTextDocumentLayout* self, int from,
+                                         int charsRemoved, int charsAdded);
+
+/**
+ * @brief      理想宽（对标 QTextDocumentLayout::idealWidth，
+ *             qtextdocumentlayout.cpp:4188-4192）。
+ * @details    取值 = max(各行 line.x()+naturalTextWidth) + 左右边距
+ *             （Qt :3041 idealWidth = max(maxChildFrameWidth,
+ *             contentsWidth) + marginWidth；本类无子帧 ⇒ 只取
+ *             contentsWidth 一项，:3578-3579 的 contentsWidth 即各行
+ *             右缘最大值）。**恒 <= documentSize().width()**
+ *             （documentSize 另取 max(可用宽, 本值) —— Qt 同款：
+ *             qtextdocument.h:230 「always <= size().width()」）。
+ *             空文档返回 0。
+ */
+double XTextDocumentLayout_idealWidth(XTextDocumentLayout* self);
 
 /** @brief 页数 = ceil(文档高 / 页高)；页高 <=0 恒 1（Qt dynamicPageCount
  *         口径，含「行放不下一页高」时布局不换页而页数仍按除法的解耦

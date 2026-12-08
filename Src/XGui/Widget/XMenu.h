@@ -40,6 +40,7 @@ extern "C" {
 #include "XString.h"
 #include "XGeometry.h"
 #include "XPainter.h"
+#include "XPlatformMenu.h"
 
 #if XWIDGET_ON && XMENU_ON
 
@@ -83,7 +84,10 @@ typedef struct XMenu
     XAction*     m_activeAction;          /**< 当前高亮动作（对标 QMenu::activeAction）；借用指针。 */
     XAction*     m_execResult;            /**< exec() 返回的被选动作；仅供内部使用。 */
     XWidget*     m_noReplayFor;           /**< 不重放点击的目标控件（对标 setNoReplayFor）；借用。 */
-    void*        m_platformMenu;          /**< 平台菜单句柄（对标 setPlatformMenu）；不透明。 */
+    XPlatformMenu* m_platformMenu;        /**< 平台菜单后端（对标 setPlatformMenu）；
+                                               XObject 派生的真实对象，由本菜单拥有。
+                                               历史不透明句柄（外部传入的非本模块对象
+                                               地址）以位模式存入，永不解引用/释放。 */
     XTimerId     m_grabTimer;             /**< 弹出后延迟执行平台鼠标抓取的定时器；仅供内部使用。 */
     /* ---- 2 字节组 ---- */
     int16_t      m_actionHeight;          /**< 每个动作条目的渲染高度（像素，
@@ -320,19 +324,56 @@ XRect XMenu_actionGeometry(const XMenu* self, XAction* action);
  */
 void XMenu_setNoReplayFor(XMenu* self, XWidget* widget);
 /**
- * @brief      设置平台菜单句柄（对标 QMenu::setPlatformMenu）。
- * @note       本项目的平台菜单句柄为不透明存储，不参与渲染。
+ * @brief      设置平台菜单后端（对标 QMenu::setPlatformMenu，qmenu.cpp:3728-3732）。
+ * @details    真语义（对齐 Qt）：传入真实 XPlatformMenu（XObject 派生）时，
+ *             XMenu **取得其所有权**并立即 `syncFromMenu(actions)` 把当前
+ *             动作表同步进后端；替换旧后端时释放旧对象（对标
+ *             QMenuPrivate::setPlatformMenu「旧 platformMenu 无父则 delete」）；
+ *             此后动作增删经内部收敛点继续同步。传入 NULL 清除并释放旧后端。
+ *             兼容口径：历史调用方传入的任意不透明句柄（如 (void*)0x1234）
+ *             经 XPlatformMenu_isLive 鉴别后按位模式存储，不解引用/不释放，
+ *             getter 原样返回——与旧「不透明存储」语义零差异。
  * @param      self 目标菜单对象；可为 NULL。
- * @param      platformMenu 平台菜单句柄；可为 NULL 表示清除。
+ * @param      platformMenu 真实 XPlatformMenu* 或不透明句柄；NULL 清除。
  * @return     无返回值。
  */
 void XMenu_setPlatformMenu(XMenu* self, void* platformMenu);
 /**
- * @brief      查询平台菜单句柄（对标 QMenu::platformMenu）。
+ * @brief      查询平台菜单后端（对标 QMenu::platformMenu，qmenu.cpp:3720-3726）。
  * @param      self 目标菜单对象；可为 NULL。
- * @return     不透明句柄；未设置返回 NULL。
+ * @return     设置的后端/句柄；未设置返回 NULL。
  */
 void* XMenu_platformMenu(const XMenu* self);
+
+/**
+ * @brief      取真实平台菜单后端（类型化入口；本菜单没有真实后端时返回 NULL）。
+ * @details    与 XMenu_platformMenu 的区别：本入口只返回**经鉴别的真实
+ *             XPlatformMenu 对象**（历史不透明句柄一律返回 NULL），供需要
+ *             读写后端条目/可见性的调用方使用。对象的所有权归本菜单。
+ * @param      self 目标菜单对象；可为 NULL。
+ * @return     真实后端借用指针；无真实后端返回 NULL。
+ */
+XPlatformMenu* XMenu_platformMenu_typed(const XMenu* self);
+
+/**
+ * @brief      确保本菜单拥有真实平台菜单后端（惰性创建，对标 QMenuPrivate::
+ *             createPlatformMenu，qmenu.cpp:182-188）。
+ * @details    已挂真实后端时直接返回；当前只挂了历史不透明句柄时不覆盖它
+ *             （返回 NULL，避免破坏既有调用方的句柄往返）；未设置时创建
+ *             XPlatformMenu、取得所有权并同步当前动作表。
+ * @param      self 目标菜单对象；可为 NULL。
+ * @return     真实后端借用指针；失败/被历史句柄占用时返回 NULL。
+ */
+XPlatformMenu* XMenu_ensurePlatformMenu(XMenu* self);
+
+/**
+ * @brief      把当前动作表真同步进平台后端（增量变化收敛点）。
+ * @details    仅当本菜单挂有真实 XPlatformMenu 时生效；调用方一般无需手工
+ *             调用——动作增删（addAction/insertAction/removeAction/clear）
+ *             已自动收敛。供测试与特殊外部改动后的强制重合同步使用。
+ * @param      self 目标菜单对象；可为 NULL。
+ */
+void XMenu_syncPlatformMenu(XMenu* self);
 /**
  * @brief      设置为 Dock 菜单（对标 QMenu::setAsDockMenu；macOS 专用）。
  * @note       本项目为跨平台裁剪：无 macOS Dock 概念，函数仅记录。
@@ -535,7 +576,10 @@ XAction* XMenu_activeAction(const XMenu* self);
  * @brief      设置当前高亮动作（对标 QMenu::setActiveAction）。
  * @param      self 目标菜单对象；可为 NULL。
  * @param      action 目标动作借用指针；可为 NULL 表示清除。
- * @return     无返回值；高亮变化时重绘。
+ * @return     无返回值；高亮变化时**只重绘旧/新条目**的 actionRect
+ *             （对标 QMenuPrivate::setCurrentAction，qmenu.cpp:725-726/:742），
+ *             不整菜单重绘；结构面变化（增删/重排/字体/折叠开关）仍由
+ *             各自 setter 整块 update。
  */
 void XMenu_setActiveAction(XMenu* self, XAction* action);
 
@@ -595,6 +639,9 @@ bool XMenu_isTearOffEnabled(const XMenu* self);
  *             `if (!b) hideTearOffMenu()`）；启用后菜单顶部绘制撕离把手
  *             条（对标 PM_MenuTearoffHeight=10 的条带），条目区整体下移，
  *             点击把手弹出撕离窗口（Qt 把手 release 分支，qmenu.cpp:1354-1367）。
+ *             **可见中置位会立即 resize(sizeHint())**（Qt qmenu.cpp:2093-2094
+ *             原文）：菜单是 Popup 顶层窗、无父布局代劳，不真 resize 则
+ *             条带把末行挤出窗口（末行被裁）。隐藏时不重定尺（Qt 同）。
  * @param      self 目标菜单对象；可为 NULL。
  * @param      enable true 允许，false 禁止。
  * @return     无返回值。
@@ -636,6 +683,70 @@ void XMenu_popup(XMenu* self, const XPoint* pos);
  * @return     无返回值。
  */
 void XMenu_popup_2(XMenu* self, const XPoint* pos, XAction* at);
+
+/**
+ * @brief      查询菜单是否是「上下文菜单」（对标 QMenuPrivate::isContextMenu，
+ *             qmenu.cpp:324-330）。
+ * @details    Qt 私有判据：`topCausedWidget()` 不是 QMenuBar 即为上下文菜单
+ *             （topCausedWidget 沿 causedPopup.widget 穿过 QMenu 链上溯；
+ *             QMenuBar 弹出时把 causedPopup.widget 记为菜单栏本身，
+ *             qmenubar.cpp:285-286）。本库没有 causedPopup 子系统，改由
+ *             `XMenu_setCausedByMenuBar` 在菜单栏**弹出时**置位（关闭清位）；
+ *             子菜单沿 `m_parentMenu` 父菜单链继承同一判定，等价于 Qt 的
+ *             上溯。
+ *             该判定供快捷键列显示门控使用（qmenu.cpp:422/:1636 的
+ *             `isShortcutVisibleInContextMenu() || !isContextMenu()`）。
+ * @param      self 菜单对象借用指针；可为 NULL。
+ * @return     self 为 NULL 或当前未由菜单栏弹出返回 true（上下文菜单）；
+ *             菜单栏下拉弹出期间返回 false。
+ */
+bool XMenu_isContextMenu(const XMenu* self);
+
+/**
+ * @brief      标记/清除「本菜单当前由菜单栏弹出」（对标 QMenuBar 弹出时
+ *             写 `QMenuPrivate::causedPopup.widget = QMenuBar`，
+ *             qmenubar.cpp:285-286；关闭时清空，qmenu.cpp:619-622）。
+ * @details    Qt 把该状态放在 QMenuPrivate（私有），C 侧 XMenuBar 与 XMenu
+ *             同属 XGui 层、无 friend 机制，故公开最小设置点：XMenuBar 的
+ *             弹出桥在计算 sizeHint **之前**置 true（与 popupAction 同序），
+ *             `xmenu_close` 收起时清 false；右键/按钮等上下文菜单保持缺省
+ *             false（=上下文菜单）。
+ * @param      self 目标菜单对象；可为 NULL（不执行操作）。
+ * @param      caused true=菜单栏下拉中，false=恢复上下文菜单缺省。
+ * @return     无返回值。
+ */
+void XMenu_setCausedByMenuBar(XMenu* self, bool caused);
+
+/**
+ * @brief      登记/清除本菜单所属的菜单栏控件（动作快捷键可达锚）。
+ * @details    对标 Qt 的 `QMenuBar::addMenu(QMenu*)`：Qt 把菜单的
+ *             `menuAction()` 加入菜单栏动作表（qmenubar.cpp:768-775），
+ *             因而 `QAction` 快捷键的 ContextMatcher 能沿
+ *             `associatedObjects → QMenu → menuAction → QMenuBar` 链判定
+ *             可达（qshortcut_widgets.cpp:251-297）——菜单关闭时快捷键
+ *             仍随菜单栏所在窗口激活而可达；未挂菜单栏的 standalone 菜单
+ *             动作没有这条关联 ⇒ 快捷键不可达。
+ *             本库 XAction 无 associatedObjects，由 XMenu 用本入口记录
+ *             菜单栏控件，并把它作为该菜单（及其子菜单）动作快捷键
+ *             XShortcut 的 QObject 父/WindowShortcut 锚：锚控件销毁时
+ *             登记件随之析构并从全局注册表注销，不会留下悬垂锚。
+ *             `XMenuBar_addMenu/insertMenu` 置位、`removeAction/clear/
+ *             析构` 清 NULL；子菜单沿 `m_parentMenu` 链继承根菜单的锚。
+ * @param      self 目标菜单对象；可为 NULL（不执行操作）。
+ * @param      bar 菜单栏控件借用指针；NULL = 清空（动作快捷键登记随之
+ *             回收）。调用方保证 bar 存活期间先清空本登记（XMenuBar 已
+ *             在摘除/清空/析构路径成对调用）。
+ * @return     无返回值。
+ */
+void XMenu_setMenuBarWidget(XMenu* self, XWidget* bar);
+
+/**
+ * @brief      查询本菜单登记的菜单栏控件（XMenu_setMenuBarWidget 的设置值）。
+ * @param      self 菜单对象借用指针；可为 NULL。
+ * @return     菜单栏借用指针；未登记返回 NULL。
+ */
+XWidget* XMenu_menuBarWidget(const XMenu* self);
+
 
 /**
  * @brief      阻塞执行菜单并返回被选中的动作（对标 QMenu::exec）。

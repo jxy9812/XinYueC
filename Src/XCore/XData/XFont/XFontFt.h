@@ -123,6 +123,49 @@ bool XFontFt_fileLoadGlyphScaled(const XFont* font, float scale,
 const XFontFace* XFontFt_fileFace(const char* family);
 
 /**
+ * @brief 家族槽 FT face 的「最大字符步进」（整像素；Qt QFontMetrics::maxWidth
+ *        的引擎来源）。
+ * @details 对标链：QFontMetrics::maxWidth() = `qRound(engine->maxCharWidth())`
+ *          （qfontmetrics.cpp:366-371），而 FT 引擎的 maxCharWidth 就是
+ *          `QFixed::fromFixed(metrics.max_advance)`（qfontengine_ft.cpp:
+ *          2269-2275）；`metrics.max_advance` 由捆绑 FreeType 按
+ *          `FT_PIX_ROUND(face->max_advance_width × x_scale)` 算
+ *          （Library/freetype/src/base/ftobjs.c:3193），
+ *          `face->max_advance_width` 即 sfnt 装载自 hhea 的
+ *          `advanceWidthMax`（Library/freetype/src/sfnt/sfobjs.c:1412-1413）。
+ *          故本入口是 Qt 该属性的**真值通道**。
+ *
+ *          **为什么必须读 face 而不能扫字符样本（2026-11-26 实测，
+ *          捆绑字体 Library/XFont/XFontOutlineCommon.otf = Noto Sans
+ *          CJK SC，unitsPerEm = 1000）**：
+ *          - `hhea.advanceWidthMax` = **3000**（= 3em）；
+ *          - FT_Set_Char_Size 到 12px ⇒ `size->metrics.max_advance`
+ *            = 2304/64 = **36.000px**；32px ⇒ **96.000px**；
+ *          - 该 3em 字形（glyph 13607）**没有任何 Unicode 码点映射到它**
+ *            （FT_Get_Char_Index 全平面 0..0x10FFFF 扫描零命中，属 GSUB /
+ *            连字专用字形）⇒ 逐字符采样（ASCII/CJK 代表样本）最多只能
+ *            取到 1em，永远拿不到真值（差 3 倍）。
+ *          这正是 XHeaderView.minimumSectionSize 缺省必须走本入口的原因。
+ *
+ *          实现约束：字号切换复用家族槽既有字号点 XFontFt_slotFaceForSize
+ *          （与字形加载同一条 FT_Set_Char_Size，不另建一套）；不加全局
+ *          状态、不改既有一切函数行为（唯一副作用 = 家族槽当前字号被切到
+ *          pixelSize，等价于随后在该字号加载一个字形）。
+ *
+ * @param font 字体属性对象（只消费家族名/字重；NULL = 默认家族）。字号
+ *        **不**从 font 取：点/像素字号换算（含 DPI 守卫）是 XGui 的
+ *        XPainter 职责，XCore 字体模块不得反查 XGui。
+ * @param pixelSize 目标像素字号（调用方按 painter 的换算链给出；> 0，
+ *        上限 32767 = 26.6 安全域内）。
+ * @param outPx 输出：整像素最大步进（qRound 口径，同
+ *        QFontMetrics::maxWidth）。**失败时不写**（保持调用前值）。
+ * @return 家族槽 face 可用且度量读取成功返回 true；字号/outPx 非法、
+ *         家族落位图回退（非 FT 家族槽）或缺字体文件返回 false
+ *         （调用方回落自身度量通道）。
+ */
+bool XFontFt_fileMaxAdvance(const XFont* font, int pixelSize, int* outPx);
+
+/**
  * @brief 小字号 hint 分档阈值（XFONT_FT_HINT_MIN_PX，env 可覆写）。
  * @details XPainter SW-AA 网格对齐（sink X 吸附 + 塌缩竖笔修复遍）
  *          与 FT 加载档共用同一字号边界：< 阈值走免吸附/免 hint 的

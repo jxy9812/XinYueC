@@ -223,14 +223,27 @@ static void abstractbutton_setDownFromInput(XAbstractButton* self, bool down)
 
 /* ==================== 快捷键绑定（对标 Qt grabShortcut 登记） ==================== */
 
-/* 快捷键激活槽（Qt QEvent::Shortcut → animateClick 的等价路径；无头/
- * 无定时器循环环境退化为同步 click，见 setShortcut 处注释）。 */
+/*
+ * 快捷键激活槽（XShortcut activated → 按钮的等价投递点，对应 Qt
+ * QAbstractButton::event 的 QEvent::Shortcut 分支，
+ * qabstractbutton.cpp:916-932：非歧义且**动画未激活**时 animateClick()；
+ * 激活中的二次激活不重置 100ms 释放计时器——animateClick 本体对重复
+ * 调用是「重置计时器」（800-816），Shortcut 入口在 923 行明确加
+ * isActive 闸，两入口语义不同）。时序语义（down 置位 + pressed 立即
+ * 发射 + 100ms 计时器到点 click 收尾）全在 XAbstractButton_animateClick
+ * 与 timerEvent 分支，此处只做入口闸，不重写动画逻辑。
+ */
 static void abstractbutton_shortcutActivatedSlot(XObject* receiver,
                                                  XVarList* args)
 {
+    XAbstractButton* button;
+
     (void)args;
-    if (receiver)
-        XAbstractButton_click((XAbstractButton*)receiver);
+    if (!receiver)
+        return;
+    button = (XAbstractButton*)receiver;
+    if (button->m_animateTimer == XTIMER_INVALID_ID)
+        XAbstractButton_animateClick(button);
 }
 
 /** @brief 回收 setShortcut 注册的 XShortcut 绑定（断连后删除，删除路径
@@ -343,10 +356,16 @@ static void abstractbutton_shortcutAttach(XAbstractButton* self)
     }
     if (key == 0)
         return;
-    /* 无父级登记（不进 XObject 父子链，生命周期完全由按钮管理）；
-     * create 路径自动注册进全局注册表。 */
+    /* [2026-11-28 shortcut-context] Qt 6.8 对齐：助记键登记走
+     * `QWidget::grabShortcut`（qwidget.cpp:11896-11903），owner = 本按钮，
+     * 上下文匹配器 qWidgetShortcutContextMatcher 以 owner 为锚。X 侧无父级
+     * 的 XShortcut 已被注册闸拒绝（qshortcut.cpp:125-128 告警不注册），故
+     * 这里把按钮作为 XObject parent 传入——与 XWidget_grabShortcut
+     * （XWidget.c:11458）同款：m_parentWidget 在创建期即指向 owner，注册
+     * 闸放行；按钮析构时子树自动回收（detach 里的 XClassDelete 会先从父
+     * 的 children 表摘除，不会双重释放）。 */
     binding = XShortcut_create_4_ex(XCLASS_DEFAULT_MEMORY_TYPE, modifiers,
-                                    key, NULL);
+                                    key, (XObject*)self);
     if (!binding)
         return;
     XObject_connect((XObject*)binding,
@@ -809,10 +828,27 @@ static void abstractbutton_repeatTimeout(XAbstractButton* self)
         XAbstractButton_pressed_signal(self);
 }
 
+/**
+ * @brief      点击收尾（私有 click 语义：down 复位 + nextCheckState +
+ *             released + clicked）。
+ * @param      emitPressed true 时先重放 down=true + pressed（公有 click()
+ *             的口径，qabstractbutton.cpp:825-841）；false 用于输入释放/
+ *             动画收尾（已在前段发射 pressed）。
+ * @param      checkEnabled true 时入口判 isEnabled（Qt 公有 click() 开头
+ *             的 `if (!isEnabled()) return;`）；false 对齐
+ *             QAbstractButtonPrivate::click（qabstractbutton.cpp:344-375）
+ *             ——**私有 click 无 enabled 检查**，animateClick 的释放定时器
+ *             到点后即使按钮已禁用也照常收尾（QAbstractButton::timerEvent
+ *             的 animateTimer 分支 qabstractbutton.cpp:1116-1120 直接
+ *             d->click()，探针实测禁用后到点仍发射 toggled/released/
+ *             clicked；禁用瞬间的 down 清理与 released 由 changeEvent 的
+ *             EnabledChange 分支负责，不在这里补）。
+ */
 static void abstractbutton_clickInternal(XAbstractButton* self,
-                                         bool emitPressed)
+                                         bool emitPressed,
+                                         bool checkEnabled)
 {
-    if (!self || !XWidget_isEnabled((XWidget*)self))
+    if (!self || (checkEnabled && !XWidget_isEnabled((XWidget*)self)))
         return;
 
     if (emitPressed) {
@@ -1322,8 +1358,9 @@ void XAbstractButton_setShortcut(XAbstractButton* self,
     /*
      * 对标 Qt 6.8.3 qabstractbutton.cpp:536-545：setShortcut 同时
      * grabShortcut 注册全局快捷键，按键命中激活时触发按钮
-     * （qabstractbutton.cpp:917-929 走 animateClick；本实现 activated
-     * →同步 click()，适配无定时器循环的无头/嵌入式环境）。注册表为
+     * （qabstractbutton.cpp:916-932 的 QEvent::Shortcut 分支：动画未
+     * 激活时 animateClick()，激活中的二次激活不重置释放计时器——
+     * 见 abstractbutton_shortcutActivatedSlot）。注册表为
      * 单键码模型：**只有无修饰位的单键文本**（"S"/"F5"）才登记绑定；
      * 含修饰位的组合（"Ctrl+S"）只保存文本承载、不登记任何绑定——
      * 把末段当裸键登记会让普通 S 键误触按钮（见
@@ -1367,7 +1404,7 @@ void* XAbstractButton_group(const XAbstractButton* self)
 
 void XAbstractButton_click(XAbstractButton* self)
 {
-    abstractbutton_clickInternal(self, true);
+    abstractbutton_clickInternal(self, true, true);
 }
 
 void XAbstractButton_animateClick(XAbstractButton* self)
@@ -1631,9 +1668,11 @@ static void VXAbstractButton_mouseReleaseEvent(XWidget* self, XEvent* event)
     if (XAbstractButton_hitButton_base(button, &position)) {
         /*
          * 按下阶段已经发射 pressed；释放阶段只完成 nextCheckState、
-         * released 和 clicked。
+         * released 和 clicked。checkEnabled=true 与 Qt mouseReleaseEvent
+         * 路径同口径（禁用按钮的输入事件在 ignoreDisabledEvent 已被
+         * 吞掉，此处闸为防御性保留）。
          */
-        abstractbutton_clickInternal(button, false);
+        abstractbutton_clickInternal(button, false, true);
         XEvent_accept(event);
         return;
     }
@@ -1749,7 +1788,7 @@ static void VXAbstractButton_keyReleaseEvent(XWidget* self, XEvent* event)
     if (XAbstractButton_isButtonPressKey(XKeyEvent_key(keyEvent)) &&
         !XKeyEvent_autoRepeat(keyEvent) && button->m_down) {
         button->m_pressed = false;
-        abstractbutton_clickInternal(button, false);
+        abstractbutton_clickInternal(button, false, true);
         XEvent_accept(event);
         return;
     }
@@ -1943,9 +1982,13 @@ static void VXAbstractButton_timerEvent(XObject* object,
          * 对标 QAbstractButton::timerEvent（qabstractbutton.cpp:1119-1121）：
          * 动画释放定时器到点即 d->click()——同一次点击收尾（含独占组
          * changeState 闸、down 复位、released/clicked），不要在这里重复
-         * 一份收尾逻辑。
+         * 一份收尾逻辑。checkEnabled=false 对齐 QAbstractButtonPrivate::
+         * click 无 enabled 检查（qabstractbutton.cpp:344-375）：动画期间
+         * 按钮被禁用时，禁用瞬间已由 changeEvent 清 down 并发 released
+         * （探针实测），到点仍照常收尾（checkable 会翻转 checked 并发
+         * toggled/released/clicked），不发 pressed（emitPressed=false）。
          */
-        abstractbutton_clickInternal(self, false);
+        abstractbutton_clickInternal(self, false, false);
         XEvent_accept((XEvent*)event);
         return;
     }

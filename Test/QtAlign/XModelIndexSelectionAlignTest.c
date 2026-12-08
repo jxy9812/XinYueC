@@ -33,6 +33,7 @@
 #if XGUI_ON && XWIDGET_ON && XTABLEWIDGET_ON
 
 #include "XAbstractItemModel.h"
+#include "XStandardItemModel.h" /* [GAP-06] sort 跟随段挂标准模型（基类空操作）。 */
 #include "XModelIndex.h"
 #include "XItemSelection.h"
 #include "XItemSelectionModel.h"
@@ -601,7 +602,9 @@ XQ_TEST(XAbstractItemModel, dataRolesAndMime)
     XAbstractItemModel_setDimension(m, 1, 1);
     XQ_CHECK(XAbstractItemModel_setData_2(m, 0, 0, "cellA"));
 
-    /* dataRole：仅 Display/Edit 有承载，其余角色返回 NULL。 */
+    /* dataRole：Display/Edit 走 m_cells 主通道；其余角色查逐角色稀疏表
+       ——**未写**时返回 NULL（稀疏表空 ⇒ 等价 Qt 无效 QVariant；GAP-05
+       起写过即可读，见下方翻正段）。 */
     XQ_EQ_STR(XString_toUtf8(XAbstractItemModel_dataRole(
                   m, 0, 0, XItemDataRole_DisplayRole)),
               "cellA");
@@ -629,18 +632,49 @@ XQ_TEST(XAbstractItemModel, dataRolesAndMime)
     XQ_CHECK(XAbstractItemModel_setItemData(m, 0, 0, good));
     XClassDelete((XClass*)good);
 
+    /* 〔GAP-05 翻正〕原断言「含 ToolTipRole ⇒ setItemData 整体 false」
+       与逐角色稀疏表直接冲突：ToolTipRole 现已可承载 ⇒ true + dataRole
+       读回。真失败样例保留在下方（NULL map / 越界格 / 负 role）。 */
     XMap* bad = XMap_create(sizeof(int), sizeof(const XString*), Xint_compare);
     int role = XItemDataRole_ToolTipRole;
     XString* tip = XString_create_utf8("tip");
     XMap_insert_base((XMapBase*)bad, &role, &tip);
-    XQ_CHECK(!XAbstractItemModel_setItemData(m, 0, 0, bad));  /* 无承载 ⇒ false */
+    XQ_CHECK(XAbstractItemModel_setItemData(m, 0, 0, bad));
+    XQ_EQ_STR(XString_toUtf8(XAbstractItemModel_dataRole(
+                  m, 0, 0, XItemDataRole_ToolTipRole)),
+              "tip");
     XClassDelete((XClass*)tip);
     XClassDelete((XClass*)bad);
 
-    /* clearItemData：清单元格文本。 */
+    /* GAP-05 真失败样例：NULL map / 越界格 / 负 role 一律 false。 */
+    XQ_CHECK(!XAbstractItemModel_setItemData(m, 0, 0, NULL));
+    {
+        XMap* anyMap = XMap_create(sizeof(int), sizeof(const XString*),
+                                   Xint_compare);
+        int role0 = XItemDataRole_DisplayRole;
+        XString* v = XString_create_utf8("x");
+        XMap_insert_base((XMapBase*)anyMap, &role0, &v);
+        XQ_CHECK(!XAbstractItemModel_setItemData(m, 5, 0, anyMap));
+        XQ_CHECK(!XAbstractItemModel_setItemData(m, 0, 9, anyMap));
+        {
+            XMap* negMap = XMap_create(sizeof(int), sizeof(const XString*),
+                                       Xint_compare);
+            int negRole = -1;
+            XMap_insert_base((XMapBase*)negMap, &negRole, &v);
+            XQ_CHECK(!XAbstractItemModel_setItemData(m, 0, 0, negMap));
+            XClassDelete((XClass*)negMap);
+        }
+        XClassDelete((XClass*)v);
+        XClassDelete((XClass*)anyMap);
+    }
+
+    /* clearItemData：清单元格文本**并连带清该格逐角色条目**（GAP-05；
+       覆盖 XAbstractItemView.c 拖放 clearItemData 清格调用的不残留口径）。 */
     XQ_CHECK(XAbstractItemModel_clearItemData(m, 0, 0));
     XQ_CHECK(XString_toUtf8(XAbstractItemModel_data(m, 0, 0)) == NULL ||
              XString_toUtf8(XAbstractItemModel_data(m, 0, 0))[0] == '\0');
+    XQ_CHECK(XAbstractItemModel_dataRole(
+                 m, 0, 0, XItemDataRole_ToolTipRole) == NULL);
 
     /* mimeTypes：缺省单元素 application/x-qabstractitemmodeldatalist。 */
     XStringList* types = XAbstractItemModel_mimeTypes(m);
@@ -683,6 +717,221 @@ XQ_TEST(XAbstractItemModel, dataRolesAndMime)
     }
 
     XClassDelete((XClass*)m);
+}
+
+/** @brief 写单条角色数据的夹具（setItemData 单条 map；utf8==NULL 擦除）。 */
+static bool xqRoleWrite(XAbstractItemModel* m, int row, int col, int role,
+                        const char* utf8)
+{
+    XMap* map = XMap_create(sizeof(int), sizeof(const XString*), Xint_compare);
+    XString* v = utf8 ? XString_create_utf8(utf8) : NULL;
+    bool ok;
+    XMap_insert_base((XMapBase*)map, &role, &v);
+    ok = XAbstractItemModel_setItemData(m, row, col, map);
+    if (v) XClassDelete((XClass*)v);
+    XClassDelete((XClass*)map);
+    return ok;
+}
+
+/**
+ * @brief      GAP-05 边界与存储面：fail-closed 写入校验 + itemData ≥UserRole。
+ * @details    锁四件事（评审回归计划④）：
+ *             ① 真数据可写可读：role 5 / role 300（≥UserRole）经
+ *                setItemData 落逐角色稀疏表，dataRole 读回；
+ *             ② 边界 fail-closed：负 role / role≥2^16（打包边界）/ 越界格
+ *                一律 false（本仓定案非 Qt 口径，与 setData 的
+ *                xaim_cellSlot 越界口径一致）；
+ *             ③ 存储面定案：写 role=300 ⇒ itemData 含 300 条目（写进来的
+ *                任意角色可从 itemData 取回）；
+ *             ④ NULL 值擦除 + 覆盖写（旧值经登记析构释放，泄漏门兜底）。
+ */
+XQ_TEST(XAbstractItemModel, roleCellsWriteReadAndBounds)
+{
+    XAbstractItemModel* m = XAbstractItemModel_create();
+    XQ_REQUIRE(m != NULL);
+    XAbstractItemModel_setDimension(m, 2, 2);
+
+    /* ① 真数据：role 5 与 role 300（≥UserRole）可写可读。 */
+    XQ_CHECK(xqRoleWrite(m, 0, 0, 5, "R5"));
+    XQ_EQ_STR(XString_toUtf8(XAbstractItemModel_dataRole(m, 0, 0, 5)), "R5");
+    XQ_CHECK(xqRoleWrite(m, 1, 1, 300, "R300"));
+    XQ_EQ_STR(XString_toUtf8(XAbstractItemModel_dataRole(m, 1, 1, 300)),
+              "R300");
+    /* Display/Edit 主通道不受逐角色表影响。 */
+    XQ_CHECK(XAbstractItemModel_setData_2(m, 0, 0, "D0"));
+    XQ_EQ_STR(XAbstractItemModel_data_2(m, 0, 0), "D0");
+
+    /* ② 边界 fail-closed。 */
+    XQ_CHECK(!xqRoleWrite(m, 0, 0, -1, "neg"));       /* 负 role。 */
+    XQ_CHECK(!xqRoleWrite(m, 0, 0, 1 << 16, "over")); /* role≥2^16（打包边界）。 */
+    XQ_CHECK(!xqRoleWrite(m, 2, 0, 5, "row"));        /* 越界格。 */
+    XQ_CHECK(!xqRoleWrite(m, 0, 2, 5, "col"));        /* 越界格。 */
+    XQ_CHECK(XAbstractItemModel_dataRole(m, 0, 0, -1) == NULL);
+    XQ_CHECK(XAbstractItemModel_dataRole(m, 0, 0, 1 << 16) == NULL);
+
+    /* ③ 存储面：itemData 含 ≥UserRole 的已存角色（300）。 */
+    {
+        XMap* id = XAbstractItemModel_itemData(m, 1, 1);
+        const XString* const* v300;
+        int key300 = 300;
+        XQ_CHECK(id != NULL);
+        v300 = (const XString* const*)XMap_value_base((XMapBase*)id, &key300);
+        XQ_CHECK(v300 != NULL && *v300 != NULL);
+        XQ_EQ_STR(v300 ? XString_toUtf8(*v300) : NULL, "R300");
+        XClassDelete((XClass*)id);
+    }
+
+    /* ④ NULL 值擦除 + 覆盖写。 */
+    XQ_CHECK(xqRoleWrite(m, 0, 0, 5, NULL));  /* NULL ⇒ 擦除该角色条目。 */
+    XQ_CHECK(XAbstractItemModel_dataRole(m, 0, 0, 5) == NULL);
+    XQ_CHECK(xqRoleWrite(m, 1, 1, 300, "R300v2"));
+    XQ_EQ_STR(XString_toUtf8(XAbstractItemModel_dataRole(m, 1, 1, 300)),
+              "R300v2");
+
+    XClassDelete((XClass*)m);
+}
+
+/**
+ * @brief      GAP-05 平移对齐锁：结构操作后逐角色条目与 Display 同行同列。
+ * @details    直钉评审回归计划③的核心口径——行/列增删平移、setDimension
+ *             剪除、sort 跟随重排（**整行交换 ⇒ 比较列之外的列也跟随**，
+ *             评审「sort 定案」收口）、moveRows/moveColumns 跟随。结构
+ *             信号连着 Completer rebuild ⇒ 信号发射前必须收敛（实现与
+ *             m_cells 平移同窗口）。
+ */
+XQ_TEST(XAbstractItemModel, roleCellsFollowStructuralChanges)
+{
+    /* [GAP-06 2026-11-24] 挂标准模型：⑥ 段的 sort 跟随重排断言依赖
+     * 「模型实现 sort」——基类 sort 缺省已是空操作（Qt 口径），排序
+     * 本体在 XStandardItemModel。其余段（insert/remove/clip/move）走
+     * 基类路径，对标准模型同样成立（全部继承基类实现）。 */
+    XAbstractItemModel* m = (XAbstractItemModel*)XStandardItemModel_create();
+    XQ_REQUIRE(m != NULL);
+    XAbstractItemModel_setDimension(m, 3, 2);
+    XQ_CHECK(XAbstractItemModel_setData_2(m, 0, 0, "w0"));
+    XQ_CHECK(XAbstractItemModel_setData_2(m, 1, 0, "w1"));
+    XQ_CHECK(XAbstractItemModel_setData_2(m, 2, 0, "w2"));
+    /* role 数据挂在**非比较列**（列 1）⇒ sort 断言锁住其他列也跟随。 */
+    XQ_CHECK(xqRoleWrite(m, 1, 1, 5, "R1"));
+    XQ_CHECK(xqRoleWrite(m, 2, 1, 5, "R2"));
+
+    /* ① insertRows(0,1)：条目整体下移一行，与新行号对齐。 */
+    XQ_CHECK(XAbstractItemModel_insertRows(m, 0, 1));
+    XQ_CHECK(XAbstractItemModel_dataRole(m, 1, 1, 5) == NULL);  /* 旧位清。 */
+    XQ_EQ_STR(XString_toUtf8(XAbstractItemModel_dataRole(m, 2, 1, 5)), "R1");
+    XQ_EQ_STR(XString_toUtf8(XAbstractItemModel_dataRole(m, 3, 1, 5)), "R2");
+    XQ_EQ_STR(XAbstractItemModel_data_2(m, 2, 0), "w1");
+
+    /* ② removeRows(3,1)：删 R2 行 ⇒ 条目剪除；R1 行上移回 row2。 */
+    XQ_CHECK(XAbstractItemModel_removeRows(m, 3, 1));
+    XQ_EQ_STR(XString_toUtf8(XAbstractItemModel_dataRole(m, 2, 1, 5)), "R1");
+    XQ_EQ_I64(XAbstractItemModel_rowCount(m), 3);
+
+    /* ③ removeRows 删带数据行：条目随行释放。 */
+    XQ_CHECK(XAbstractItemModel_removeRows(m, 2, 1));
+    XQ_CHECK(XAbstractItemModel_dataRole(m, 2, 1, 5) == NULL);
+
+    /* ④ 列平移：insertColumns(0,1) ⇒ 数据从列 1 平移到列 2。 */
+    XAbstractItemModel_setDimension(m, 3, 2);
+    XQ_CHECK(xqRoleWrite(m, 1, 1, 5, "C1"));
+    XQ_CHECK(XAbstractItemModel_insertColumns(m, 0, 1));
+    XQ_CHECK(XAbstractItemModel_dataRole(m, 1, 1, 5) == NULL);
+    XQ_EQ_STR(XString_toUtf8(XAbstractItemModel_dataRole(m, 1, 2, 5)), "C1");
+    XQ_CHECK(XAbstractItemModel_removeColumns(m, 0, 1));
+    XQ_EQ_STR(XString_toUtf8(XAbstractItemModel_dataRole(m, 1, 1, 5)), "C1");
+
+    /* ⑤ setDimension 缩维：越界条目剪除（值释放），界内保留。 */
+    XQ_CHECK(xqRoleWrite(m, 2, 1, 5, "TAIL"));
+    XAbstractItemModel_setDimension(m, 2, 1);
+    XQ_CHECK(XAbstractItemModel_dataRole(m, 0, 1, 5) == NULL);  /* 列被裁。 */
+    XQ_CHECK(XAbstractItemModel_dataRole(m, 2, 0, 5) == NULL);  /* 行被裁。 */
+
+    /* ⑥ sort 跟随重排（整行交换 ⇒ 非比较列的条目也跟随新行位）。 */
+    XAbstractItemModel_setDimension(m, 3, 2);
+    XQ_CHECK(XAbstractItemModel_setData_2(m, 0, 0, "bbb"));
+    XQ_CHECK(XAbstractItemModel_setData_2(m, 1, 0, "aaa"));
+    XQ_CHECK(XAbstractItemModel_setData_2(m, 2, 0, "ccc"));
+    XQ_CHECK(xqRoleWrite(m, 0, 1, 5, "RB"));  /* bbb 行。 */
+    XQ_CHECK(xqRoleWrite(m, 1, 1, 5, "RA"));  /* aaa 行。 */
+    XQ_CHECK(xqRoleWrite(m, 2, 1, 5, "RC"));  /* ccc 行。 */
+    XAbstractItemModel_sort(m, 0, 0);         /* 升序：aaa/bbb/ccc。 */
+    XQ_EQ_STR(XAbstractItemModel_data_2(m, 0, 0), "aaa");
+    XQ_EQ_STR(XAbstractItemModel_data_2(m, 1, 0), "bbb");
+    XQ_EQ_STR(XAbstractItemModel_data_2(m, 2, 0), "ccc");
+    /* 列 1（非比较列）的逐角色条目跟随整行换位。 */
+    XQ_EQ_STR(XString_toUtf8(XAbstractItemModel_dataRole(m, 0, 1, 5)), "RA");
+    XQ_EQ_STR(XString_toUtf8(XAbstractItemModel_dataRole(m, 1, 1, 5)), "RB");
+    XQ_EQ_STR(XString_toUtf8(XAbstractItemModel_dataRole(m, 2, 1, 5)), "RC");
+
+    /* ⑦ moveRows：源块搬移后条目跟随（Qt destinationChild 移动前口径）。 */
+    XAbstractItemModel_setDimension(m, 3, 2);   /* 同维早退 ⇒ ⑥ 条目仍在表。 */
+    XQ_CHECK(XAbstractItemModel_setData_2(m, 0, 0, "m0"));
+    XQ_CHECK(XAbstractItemModel_setData_2(m, 1, 0, "m1"));
+    XQ_CHECK(XAbstractItemModel_setData_2(m, 2, 0, "m2"));
+    XQ_CHECK(xqRoleWrite(m, 0, 1, 5, "M0"));
+    XQ_CHECK(xqRoleWrite(m, 2, 1, 5, "M2"));
+    XQ_CHECK(xqRoleWrite(m, 1, 1, 5, NULL));  /* 清 ⑥ 残留，观测基线干净。 */
+    XQ_CHECK(XAbstractItemModel_moveRows(m, 0, 1, 3));  /* 行 0 → 行 2。 */
+    XQ_EQ_STR(XAbstractItemModel_data_2(m, 2, 0), "m0");
+    XQ_EQ_STR(XAbstractItemModel_data_2(m, 0, 0), "m1");
+    XQ_EQ_STR(XString_toUtf8(XAbstractItemModel_dataRole(m, 2, 1, 5)), "M0");
+    XQ_CHECK(XAbstractItemModel_dataRole(m, 0, 1, 5) == NULL);
+
+    /* ⑧ moveColumns：列块搬移后条目跟随。 */
+    XQ_CHECK(XAbstractItemModel_moveColumns(m, 0, 1, 2));  /* 列 0 → 列 1。 */
+    XQ_EQ_STR(XAbstractItemModel_data_2(m, 2, 1), "m0");
+    XQ_EQ_STR(XString_toUtf8(XAbstractItemModel_dataRole(m, 2, 0, 5)), "M0");
+
+    XClassDelete((XClass*)m);
+}
+
+/**
+ * @brief      GAP-05 生命周期锁：copy/move 深拷贝保全 + deinit 释放。
+ * @details    评审回归计划⑤：copy/move 保全逐角色数据（XAbstractItemModel
+ *             显式重载 EXClass_Copy/EXClass_Move ⇒ XClassCopy/XClassMove
+ *             在本类非空操作）；deinit 释放由运行器泄漏门兜底（零增长）。
+ */
+/**
+ * @brief      GAP-05 生命周期锁：copy/move 深拷贝保全 + deinit 释放。
+ * @details    评审回归计划⑤：copy/move 保全逐角色数据（XAbstractItemModel
+ *             显式重载 EXClass_Copy/EXClass_Move ⇒ XClassCopy/XClassMove
+ *             在本类非空操作）；deinit 释放由运行器泄漏门兜底（零增长）。
+ *             〔本锁实抓既有缺陷并已根修〕XAbstractItemModel_init 的
+ *             XMemset 清 Class_Memory/Class_IsHeap ⇒ 堆模型 copy/move 后
+ *             XClassDelete 漏释放结构体（480 B/次）——实现侧入口存身份
+ *             标志、init 后恢复。
+ */
+XQ_TEST(XAbstractItemModel, roleCellsLifecycleCopyMove)
+{
+    XAbstractItemModel* src = XAbstractItemModel_create();
+    XAbstractItemModel* dst;
+    XAbstractItemModel* moved;
+    XQ_REQUIRE(src != NULL);
+    XAbstractItemModel_setDimension(src, 2, 2);
+    XQ_CHECK(XAbstractItemModel_setData_2(src, 1, 0, "S1"));
+    XQ_CHECK(xqRoleWrite(src, 1, 0, 5, "SR5"));
+
+    /* copy：逐角色条目深拷贝（读侧借出，两模型各自拥有）。 */
+    dst = XAbstractItemModel_create();
+    XQ_REQUIRE(dst != NULL);
+    XClassCopy((XClass*)dst, (const XClass*)src);
+    XQ_EQ_STR(XString_toUtf8(XAbstractItemModel_dataRole(dst, 1, 0, 5)),
+              "SR5");
+    /* 源改写不影响副本（深拷贝证据）。 */
+    XQ_CHECK(xqRoleWrite(src, 1, 0, 5, "SR5b"));
+    XQ_EQ_STR(XString_toUtf8(XAbstractItemModel_dataRole(dst, 1, 0, 5)),
+              "SR5");
+    XClassDelete((XClass*)dst);
+
+    /* move：整表转移，other 留空。 */
+    moved = XAbstractItemModel_create();
+    XQ_REQUIRE(moved != NULL);
+    XClassMove((XClass*)moved, (XClass*)src);
+    XQ_EQ_STR(XString_toUtf8(XAbstractItemModel_dataRole(moved, 1, 0, 5)),
+              "SR5b");
+    XQ_CHECK(XAbstractItemModel_dataRole(src, 1, 0, 5) == NULL);
+    XClassDelete((XClass*)moved);
+    XClassDelete((XClass*)src);
 }
 
 XQ_TEST(XAbstractItemModel, mimeRoundTrip)

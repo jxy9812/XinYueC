@@ -32,10 +32,15 @@
 
 #if XWIDGET_ON
 /* 控件级悬停合成依赖控件域公共 API（命中测试/树遍历/属性查询）；
-   XWidget.c 不在本修复改动面内（N5-2 硬约束），仅经公共头引用。 */
+   XWidget.c 的派发路径配合本文件完成悬停上溯（HoverMove 父链扇出见
+   XWidget.c xwidget_dispatchHoverMove），其余仍仅经公共头引用。 */
 #include "XWidget.h"
 #include "XWidget_Protected.h"
 #include "XGuiApplication.h" /* 顶层控件注册表：windowHandle 反查顶层（回退⑤）。 */
+#include "XHoverEvent.h"     /* WA_Hover 控件的悬停伴生事件（Qt dispatchEnterLeave
+                              * 的 HoverEnter/HoverLeave，qapplication.cpp:2086-2120）。 */
+#include "XApplication.h"    /* XApplication_activePopupWidget：悬停伴生事件的弹层门
+                              * （Qt activePopupWidget 同款门）。 */
 #endif /* XWIDGET_ON */
 
 /** @brief 当前同步派发中的触摸事件时间戳（毫秒）；仅 handleTouchEvent(_ex)
@@ -64,6 +69,13 @@ static XWidget* g_hoverEnterWidget = NULL;
 /** @brief 悬停靶登记时其所属顶层控件：用于靶控件析构后按「顶层注册表
  *         在册 + 子树指针扫描」验活，全程不解引用失放对象（UAF 防护）。 */
 static XWidget* g_hoverEnterTop = NULL;
+/** @brief 最近一次指针事件的屏幕全局坐标（对标 Qt
+ *         QGuiApplicationPrivate::lastCursorPosition 的最小等价）：窗口
+ *         LEAVE 事件不带坐标，合成 HoverLeave 的全局/旧位置需要它
+ *         （qapplication.cpp:2094-2095 用 globalPosF 换算旧位置）。 */
+static XPoint g_hoverLastGlobal;
+/** @brief g_hoverLastGlobal 是否已由任一指针事件写入。 */
+static bool g_hoverLastGlobalValid = false;
 
 /** @brief 原生窗 → 顶层控件：主路径按顶层控件注册表经 windowHandle 反查
  *         （对标 Qt QWidgetWindow::m_widget 反向指针，qwidgetwindow.cpp——
@@ -210,6 +222,97 @@ static XWidget* XWindowSystemInterface_hoverPickTarget(XWidget* top, const XPoin
     return target;
 }
 
+/** @brief 悬停伴生事件的弹层门（对标 Qt 6.8.3 `qapplication.cpp:2091-2093`
+ *         / `:2112-2113`：`!QApplication::activePopupWidget() ||
+ *         QApplication::activePopupWidget() == w->window()`）。
+ * @details 弹层激活期间只有弹层自身窗口内的 WA_Hover 控件收悬停伴生
+ *          事件；底层窗口控件不得因指针扫过而点亮。ENTER/LEAVE 本体
+ *          不受此门约束（Qt 同款分层）。 */
+static bool XWindowSystemInterface_hoverPopupAllows(const XWidget* widget)
+{
+#if XAPPLICATION_ON && XGUIAPPLICATION_ON
+    XWidget* popup;
+    if (!widget) return true;
+    popup = XApplication_activePopupWidget();
+    if (!popup) return true;
+    return XWidget_topLevelWidget((const XWidget*)widget) ==
+           XWidget_topLevelWidget(popup);
+#else
+    (void)widget;
+    return true;
+#endif /* XAPPLICATION_ON && XGUIAPPLICATION_ON */
+}
+
+/** @brief 向单个控件投递一条悬停伴生事件（HoverEnter / HoverLeave）。
+ *  @details 事件所有权：创建→同步投递→立即释放（与 hoverSendEnter 同款）。
+ *           载荷口径逐字段对齐 Qt 6.8.3：
+ *           - HoverEnter（`qapplication.cpp:2114-2117`）：
+ *             `QHoverEvent he(HoverEnter, windowPos, QPointF(-1,-1),
+ *             globalPos, mods)` 后 `setPosition(localPos)` ⇒ globalPosition
+ *             =(-1,-1)、oldPosition=globalPos、position=控件局部坐标
+ *             （本机 Qt 6.8.0 offscreen 探针实测同值）；
+ *           - HoverLeave（`:2094-2095`）：position=(-1,-1)、
+ *             globalPosition=globalPos、oldPosition=mapFromGlobal(globalPos)。
+ *           调用方按类型传对应载荷。 */
+static void XWindowSystemInterface_hoverSendHover(XWidget* widget,
+                                                  XEventType type,
+                                                  const XPoint* position,
+                                                  const XPoint* globalPosition,
+                                                  const XPoint* oldPosition)
+{
+    XHoverEvent* event;
+    if (!widget) return;
+    event = XHoverEvent_create_ex(XCLASS_DEFAULT_MEMORY_TYPE, type, position,
+                                  globalPosition, oldPosition,
+                                  (XKeyboardModifiers)0);
+    if (!event) return;
+    XCoreApplication_sendEvent((XObject*)widget, (XEvent*)event);
+    XClassDelete((XEvent*)event);
+}
+
+/** @brief 旧靶父链逐级投递 LEAVE，并给链上 WA_Hover 控件补发 HoverLeave。
+ *  @details 链序判据与 hoverDispatchEnterLeave 一致：自旧靶上行直到
+ *           「同时是新靶祖先（含自身）」的第一个（不含）——新旧靶互不
+ *           为祖先时整链到根（Qt 的 !sameWindow 分支，
+ *           `qapplication.cpp:2043-2048`）。
+ *  @param leave         旧靶；NULL 无操作。
+ *  @param enter         新靶（链裁剪边界；可为 NULL）。
+ *  @param globalPosition 当前屏幕全局坐标；NULL 时按 (0,0) 退化。
+ *  @param stopAtWindow  true 时跳过顶层控件（m_isWindow）——窗口边界
+ *                       LEAVE 由 VXWidgetWindow_event 的 LEAVE 分支统一
+ *                       投递（含顶层自身的 HoverLeave），避免同一控件
+ *                       收两条 LEAVE（Qt 的 QPA Leave 只经一次
+ *                       dispatchEnterLeave，`qwidgetwindow.cpp:414-447`）。
+ */
+static void XWindowSystemInterface_hoverSendLeaveChain(XWidget* leave,
+                                                       XWidget* enter,
+                                                       const XPoint* globalPosition,
+                                                       bool stopAtWindow)
+{
+    XEvent leaveEvent;
+    XWidget* w;
+    XPoint zero;
+    if (!leave) return;
+    XPoint_init(&zero, 0, 0);
+    XEvent_init(&leaveEvent, XEVENT_TYPE_LEAVE);
+    for (w = leave; w && !XWidget_isAncestorOf(w, enter);
+         w = XWidget_parentWidget(w)) {
+        XPoint neg;
+        XPoint old;
+        if (stopAtWindow && w->m_isWindow) break;
+        XCoreApplication_sendEvent((XObject*)w, &leaveEvent);
+        if (!XWidget_testAttribute(w, XWidgetAttribute_Hover) ||
+            !XWindowSystemInterface_hoverPopupAllows(w))
+            continue;
+        XPoint_init(&neg, -1, -1);
+        old = globalPosition ? XWidget_mapFromGlobal(w, globalPosition) : zero;
+        XWindowSystemInterface_hoverSendHover(
+            w, XEVENT_TYPE_HOVER_LEAVE, &neg,
+            globalPosition ? globalPosition : &zero, &old);
+    }
+    XClassDeinit(&leaveEvent); /* 栈事件与 XEvent_init 成对收尾 */
+}
+
 /** @brief 向单个控件投递 ENTER（局部坐标按该控件相对顶层偏移换算）。 */
 static void XWindowSystemInterface_hoverSendEnter(XWidget* w, const XPoint* topLocalPos,
                                 const XPoint* globalPos)
@@ -236,25 +339,38 @@ static void XWindowSystemInterface_hoverDispatchEnterLeave(XWidget* enter, XWidg
                                          const XPoint* topLocalPos,
                                          const XPoint* globalPos)
 {
-    XEvent leaveEvent;
     XWidget* chain[64];
     XWidget* w;
     int depth = 0;
     int i;
     if (enter == leave) return;
-    if (leave) {
-        XEvent_init(&leaveEvent, XEVENT_TYPE_LEAVE);
-        for (w = leave; w && !XWidget_isAncestorOf(w, enter);
-             w = XWidget_parentWidget(w))
-            XCoreApplication_sendEvent((XObject*)w, &leaveEvent);
-        XClassDeinit(&leaveEvent);   /* 栈事件与 XEvent_init 成对收尾 */
-    }
+    XWindowSystemInterface_hoverSendLeaveChain(leave, enter, globalPos, false);
     if (enter) {
         for (w = enter; w && !XWidget_isAncestorOf(w, leave) && depth < 64;
              w = XWidget_parentWidget(w))
             chain[depth++] = w;
-        for (i = depth - 1; i >= 0; --i)
-            XWindowSystemInterface_hoverSendEnter(chain[i], topLocalPos, globalPos);
+        for (i = depth - 1; i >= 0; --i) {
+            XWidget* target = chain[i];
+            XWindowSystemInterface_hoverSendEnter(target, topLocalPos, globalPos);
+            /* HoverEnter 伴生（Qt qapplication.cpp:2106-2120：Enter 之后
+             * 对同一控件再发 HoverEnter；位置=控件局部、global=(-1,-1)、
+             * oldPos=globalPos，详见 hoverSendHover 注）。 */
+            if (!XWidget_testAttribute(target, XWidgetAttribute_Hover) ||
+                !XWindowSystemInterface_hoverPopupAllows(target))
+                continue;
+            {
+                XPoint local;
+                XPoint negGlobal;
+                XPoint zero;
+                XPoint_init(&negGlobal, -1, -1);
+                XPoint_init(&zero, 0, 0);
+                local = XWindowSystemInterface_hoverLocalPos(target,
+                                                            topLocalPos);
+                XWindowSystemInterface_hoverSendHover(
+                    target, XEVENT_TYPE_HOVER_ENTER, &local, &negGlobal,
+                    globalPos ? globalPos : &zero);
+            }
+        }
     }
 }
 
@@ -281,6 +397,12 @@ static void XWindowSystemInterface_hoverSynthesizeMouseMove(XWindow* window,
 
     XPoint_init(&topLocal, 0, 0);
     XPoint_init(&enterLocal, 0, 0);
+    /* 记录最近全局坐标（窗口 LEAVE 无坐标，HoverLeave 的旧位置/全局位置
+     * 依赖它；对标 Qt lastCursorPosition）。 */
+    if (global) {
+        g_hoverLastGlobal = *global;
+        g_hoverLastGlobalValid = true;
+    }
     leave = g_hoverEnterWidget;
     /* 析构验活：失放靶视同无靶（只清状态，不向失放对象投递）。 */
     if (leave && !XWindowSystemInterface_hoverTargetAlive(leave)) {
@@ -290,16 +412,18 @@ static void XWindowSystemInterface_hoverSynthesizeMouseMove(XWindow* window,
     }
     top = XWindowSystemInterface_hoverTopForWindow(window);
     if (top) {
-        /* ① 应用模态门（先于抓取重路由，与桥拦截同序）。 */
+        /* ① 模态门（应用/窗口级单源谓词；先于抓取重路由，与桥拦截同序）。 */
         {
-            XWidget* modal = XWidget_applicationModalWidget();
+            XWidget* modal = XWidget_modalityBlockingTopFor(top);
             if (modal) {
-                XWidget* modalTop = XWidget_topLevelWidget(modal);
                 XWindow* topWin = XWidget_windowHandle(top);
                 bool popupTop = topWin &&
                                 XWindow_type(topWin) == XWindowType_Popup;
-                if (modalTop && modalTop != top && !popupTop) {
-                    XWindowSystemInterface_hoverDispatchEnterLeave(NULL, leave, NULL, NULL);
+                if (!popupTop) {
+                    XWindowSystemInterface_hoverDispatchEnterLeave(
+                        NULL, leave,
+                        NULL, g_hoverLastGlobalValid ? &g_hoverLastGlobal
+                                                     : NULL);
                     g_hoverEnterWidget = NULL;
                     g_hoverEnterTop = NULL;
                     return;
@@ -897,8 +1021,15 @@ void XWindowSystemInterface_handleEnterEvent(XWindow* window,
                                              const XPoint* globalPosition)
 {
     XEnterEvent* event;
+#if XWIDGET_ON
+    XWidget* hoverTarget = NULL;
+#endif
     if (!window) return;
 #if XWIDGET_ON
+    if (globalPosition) {
+        g_hoverLastGlobal = *globalPosition;
+        g_hoverLastGlobalValid = true;
+    }
     /* 悬停合成器同步：原生窗边界 ENTER 的实投靶由桥接命中测试决定
        （首个非透明可用接收者），与 XWindowSystemInterface_hoverPickTarget 同口径。预置
        登记靶后，窗内首次移动若靶未变则零合成，避免对同一靶重复投递
@@ -906,7 +1037,8 @@ void XWindowSystemInterface_handleEnterEvent(XWindow* window,
     {
         XWidget* top = XWindowSystemInterface_hoverTopForWindow(window);
         if (top && !XWidget_mouseGrabber()) {
-            g_hoverEnterWidget = XWindowSystemInterface_hoverPickTarget(top, &position);
+            hoverTarget = XWindowSystemInterface_hoverPickTarget(top, &position);
+            g_hoverEnterWidget = hoverTarget;
             g_hoverEnterTop = g_hoverEnterWidget
                 ? XWidget_topLevelWidget(g_hoverEnterWidget) : NULL;
         }
@@ -918,6 +1050,43 @@ void XWindowSystemInterface_handleEnterEvent(XWindow* window,
     if (!event) return;
     XGuiApplication_sendSpontaneousEvent((XObject*)window, (XEvent*)event);
     XClassDelete((XEvent*)event);
+#if XWIDGET_ON
+    /* 窗口边界 ENTER 的悬停伴生事件（对标 Qt 6.8.3 QWidgetWindow::
+     * handleEnterLeaveEvent 的 Enter 分支：QWindowSystemInterfacePrivate::
+     * Enter 到达后 dispatchEnterLeave(receiver, nullptr)，enterList 自
+     * 窗口向下逐级 ENTER 并对每个 WA_Hover 控件补 HoverEnter，
+     * qwidgetwindow.cpp:449-460 + qapplication.cpp:2100-2120）。
+     * X 的控件级 ENTER 由桥接命中链自行投递（且只在首个接受者停下，
+     * 顶层带 toolTip 时向祖先补发 ENTER 会误触发工具提示），故这里只补
+     * HoverEnter 伴生事件——悬停数据面与 Qt 对齐，ENTER 语义面保持
+     * X 既有单接收者口径。链自靶上行到顶层（含顶层），与 Qt 的
+     * !sameWindow 分支同界（qapplication.cpp:2049-2054）。 */
+    if (hoverTarget) {
+        XWidget* chain[64];
+        int depth = 0;
+        int i;
+        XWidget* w;
+        XPoint zero;
+        XPoint_init(&zero, 0, 0);
+        for (w = hoverTarget; w && depth < 64; w = XWidget_parentWidget(w)) {
+            chain[depth++] = w;
+            if (w->m_isWindow) break;
+        }
+        for (i = depth - 1; i >= 0; --i) {
+            XWidget* target = chain[i];
+            XPoint local;
+            XPoint negGlobal;
+            if (!XWidget_testAttribute(target, XWidgetAttribute_Hover) ||
+                !XWindowSystemInterface_hoverPopupAllows(target))
+                continue;
+            XPoint_init(&negGlobal, -1, -1);
+            local = XWindowSystemInterface_hoverLocalPos(target, &position);
+            XWindowSystemInterface_hoverSendHover(
+                target, XEVENT_TYPE_HOVER_ENTER, &local, &negGlobal,
+                globalPosition ? globalPosition : &zero);
+        }
+    }
+#endif /* XWIDGET_ON */
 }
 
 void XWindowSystemInterface_handleLeaveEvent(XWindow* window)
@@ -925,8 +1094,19 @@ void XWindowSystemInterface_handleLeaveEvent(XWindow* window)
     XEvent event;
     if (!window) return;
 #if XWIDGET_ON
-    /* 指针离开原生窗边界：桥接层对该树递归清 UnderMouse；合成器登记靶
-       同步置空（防靶析构悬空，且再入时不向已清树重复投 LEAVE）。 */
+    /* 指针离开原生窗边界：旧靶父链逐级 LEAVE + WA_Hover 控件的
+       HoverLeave（对标 Qt 6.8.3 QWidgetWindow::handleEnterLeaveEvent 的
+       Leave 分支 dispatchEnterLeave(enter=null, leave=qt_last_mouse_receiver)，
+       qwidgetwindow.cpp:414-447）。stopAtWindow 跳顶层：顶层 LEAVE 由下方
+       窗事件路径（VXWidgetWindow_event 的 LEAVE 分支）统一投递，Qt 的
+       窗级 Leave 也只经这一条链，避免同控件收两条 LEAVE。
+       合成器登记靶随后置空（防靶析构悬空，且再入时不向已清树重复投
+       LEAVE）。 */
+    if (g_hoverEnterWidget &&
+        XWindowSystemInterface_hoverTargetAlive(g_hoverEnterWidget))
+        XWindowSystemInterface_hoverSendLeaveChain(
+            g_hoverEnterWidget, NULL,
+            g_hoverLastGlobalValid ? &g_hoverLastGlobal : NULL, true);
     g_hoverEnterWidget = NULL;
     g_hoverEnterTop = NULL;
 #endif /* XWIDGET_ON */

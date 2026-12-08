@@ -978,7 +978,7 @@ int xapi_input_run(void)
         XLineEdit_setFrame(&le, true);
         XLineEdit_setDragEnabled(&le, true);
         XAPI_EXPECT(XLineEdit_dragEnabled(&le),
-                    "LineEdit dragEnabled 往返（仅状态承载，交互为后续扩展）");
+                    "LineEdit dragEnabled 往返（拖出真消费：选区内按下布防 + 阈值/定时经 XPlatformDrag 发起）");
         XLineEdit_setDragEnabled(&le, false);
         XLineEdit_setCursorMoveStyle(
             &le, (int)XLineEditCursorMoveStyle_VisualMoveStyle);
@@ -2277,9 +2277,12 @@ int xapi_input_run(void)
                     "ComboBox 默认占位文本=空串");
         XAPI_EXPECT(XComboBox_maxCount(&cb) == 2147483647,
                     "ComboBox 默认 maxCount=2147483647（Qt INT_MAX 默认）");
+        /* [2026-11-22] Qt 构造期装默认 QComboBoxDelegate（qcombobox.cpp:
+         * 1764-1768），itemDelegate() 恒非 NULL；X 侧懒建同一缺省委托
+         * （XAbstractItemView 内建 defaultDelegate）。 */
         XAPI_EXPECT(XComboBox_validator(&cb) == NULL &&
-                    XComboBox_itemDelegate(&cb) == NULL,
-                    "ComboBox 默认无校验器/委托");
+                    XComboBox_itemDelegate(&cb) != NULL,
+                    "ComboBox 默认无校验器/委托非 NULL（Qt 默认委托口径）");
 
         /* ---- 条目管理：addItem 首项自动置当前（Qt 6.8 对齐 2026-11-03） ---- */
         /* Qt QComboBoxPrivate::rowsInserted（qcombobox.cpp:1146-1153）：
@@ -2511,8 +2514,20 @@ int xapi_input_run(void)
         XComboBox_setValidator(&cb, NULL);
         /* [P3-57 2026-11-11] 委托已转发弹层视图（qcombobox.cpp:2014-2019）：
          * view 按 XItemDelegate* 虚表分派，必须用真委托对象（旧断言传
-         * &s_dummyCarrier 不透明假指针）；NULL 按 Qt「cannot set a 0
-         * delegate」拒绝、不清除现委托。 */
+         * &s_dummyCarrier 不透明假指针）。
+         * [2026-11-26 改断言] **两级语义不同**（Qt 6.8.3 原文）：
+         * - QComboBox::setItemDelegate(NULL) = **拒绝并保留**：
+         *   qcombobox.cpp:2006-2013 `if (!delegate) {
+         *   qWarning("QComboBox::setItemDelegate: cannot set a 0
+         *   delegate"); return; } view()->setItemDelegate(delegate);`
+         *   ⇒ 早退，view 上仍是你装的自定义委托；
+         * - QAbstractItemView::setItemDelegate(NULL) = **接受并回落默认**：
+         *   qabstractitemview.cpp:856-874 无 NULL 早退
+         *   （`d->itemDelegate = delegate;` 可为 NULL），getter 再回落
+         *   默认委托。
+         * 故组合框级 NULL 断言「仍是自定义委托」，视图级清除断言「回落
+         * 默认委托（非 NULL、非旧委托）」。旧「combo 级 NULL 回落默认」
+         * 口径作废。 */
         {
             XItemDelegate* delegate = XItemDelegate_create();
             XAPI_EXPECT(delegate != NULL,
@@ -2523,11 +2538,12 @@ int xapi_input_run(void)
                             "ComboBox setItemDelegate 转发弹层视图并往返");
                 XComboBox_setItemDelegate(&cb, NULL);
                 XAPI_EXPECT(XComboBox_itemDelegate(&cb) == (void*)delegate,
-                            "ComboBox setItemDelegate(NULL) 拒绝（Qt cannot set a 0 delegate）");
+                            "ComboBox setItemDelegate(NULL) 被拒、保留自定义委托（Qt qcombobox.cpp:2006-2013）");
                 XAbstractItemView_setItemDelegate(
                     (XAbstractItemView*)XComboBox_view(&cb), NULL);
-                XAPI_EXPECT(XComboBox_itemDelegate(&cb) == NULL,
-                            "ComboBox itemDelegate 读视图（视图级清除后同空）");
+                XAPI_EXPECT(XComboBox_itemDelegate(&cb) != NULL &&
+                            XComboBox_itemDelegate(&cb) != (void*)delegate,
+                            "ComboBox 视图级清除后仍回落默认委托（非 NULL；Qt qabstractitemview.cpp:856-874）");
                 XClassDelete((XClass*)delegate);
             }
         }
@@ -2613,10 +2629,23 @@ int xapi_input_run(void)
         XAPI_EXPECT(XFontComboBox_writingSystem(&fcb) ==
                     (int)XFontComboBoxWritingSystem_SimplifiedChinese,
                     "FontComboBox setWritingSystem(25) 往返（Qt::WritingSystem 同值）");
+        /* [2026-11-22] WritingSystem 枚举已扩到 Qt 6.8 全集（qfontdatabase.h:
+         * 22-63）：7 原被当非法值，现为 Syriac；非法值改用越界 -1 与
+         * WritingSystemsCount(34) 哨兵。 */
         XFontComboBox_setWritingSystem(&fcb, 7);
+        XAPI_EXPECT(XFontComboBox_writingSystem(&fcb) == 7,
+                    "FontComboBox setWritingSystem(7)=Syriac 合法往返（Qt 全枚举）");
+        XFontComboBox_setWritingSystem(
+            &fcb, (int)XFontComboBoxWritingSystem_SimplifiedChinese);
+        XFontComboBox_setWritingSystem(&fcb, -1);
         XAPI_EXPECT(XFontComboBox_writingSystem(&fcb) ==
                     (int)XFontComboBoxWritingSystem_SimplifiedChinese,
-                    "FontComboBox 非法书写系统(7) 忽略保持原值（子集成员校验）");
+                    "FontComboBox 非法书写系统(-1) 忽略保持原值（值域校验）");
+        XFontComboBox_setWritingSystem(
+            &fcb, (int)XFontComboBoxWritingSystem_WritingSystemsCount);
+        XAPI_EXPECT(XFontComboBox_writingSystem(&fcb) ==
+                    (int)XFontComboBoxWritingSystem_SimplifiedChinese,
+                    "FontComboBox WritingSystemsCount 哨兵不可设置（保持原值）");
         XFontComboBox_setWritingSystem(&fcb,
                                        (int)XFontComboBoxWritingSystem_Any);
 
@@ -2681,12 +2710,17 @@ int xapi_input_run(void)
         XClassDeinit((XClass*)&gotFont);
         XClassDeinit((XClass*)&font);
 
-        /* ---- 样例文本（族名回退/自定义/移除） ---- */
+        /* ---- 样例文本（未设空串/自定义/移除） ----
+         * [2026-11-22 改断言] Qt 的 sampleTextForFont/System 未设置时返回
+         * QHash::value 的缺省值（空串，qfontcombobox.cpp:595-599/571-575），
+         * 旧「回退族名」口径作废；UTF-8 借用入口对未设归一为 ""。 */
         sample = XFontComboBox_sampleTextForFont(&fcb, "XApiTestFamily");
-        XAPI_EXPECT(sample != NULL &&
-                    strcmp(xapi_u8(sample), "XApiTestFamily") == 0,
-                    "FontComboBox 未采样时 sampleTextForFont 回退族名（头文件口径）");
+        XAPI_EXPECT(sample != NULL && strcmp(xapi_u8(sample), "") == 0,
+                    "FontComboBox 未采样时 sampleTextForFont 返回空串（Qt QHash 缺省）");
         XClassDelete((XClass*)sample);
+        XAPI_EXPECT(strcmp(xapi_cstr(XFontComboBox_sampleTextForFont_2(
+                                &fcb, "XApiTestFamily")), "") == 0,
+                    "FontComboBox 未采样时 sampleTextForFont_2 返回空串");
         XFontComboBox_setSampleTextForFont(&fcb, "XApiTestFamily",
                                            "ABC xyz");
         sample = XFontComboBox_sampleTextForFont(&fcb, "XApiTestFamily");
@@ -2695,18 +2729,15 @@ int xapi_input_run(void)
                     "FontComboBox 自定义族样例文本往返");
         XClassDelete((XClass*)sample);
         XFontComboBox_setSampleTextForFont(&fcb, "XApiTestFamily", NULL);
-        sample = XFontComboBox_sampleTextForFont(&fcb, "XApiTestFamily");
-        XAPI_EXPECT(sample != NULL &&
-                    strcmp(xapi_u8(sample), "XApiTestFamily") == 0,
-                    "FontComboBox sample=NULL 移除自定义回退默认");
-        XClassDelete((XClass*)sample);
+        XAPI_EXPECT(strcmp(xapi_cstr(XFontComboBox_sampleTextForFont_2(
+                                &fcb, "XApiTestFamily")), "") == 0,
+                    "FontComboBox sample=NULL 移除自定义回空串");
         XAPI_EXPECT(XFontComboBox_sampleTextForFont(&fcb, NULL) == NULL,
                     "FontComboBox sampleTextForFont(NULL 族名) 返回 NULL");
-        sample = XFontComboBox_sampleTextForSystem(
-            &fcb, (int)XFontComboBoxWritingSystem_Latin);
-        XAPI_EXPECT(sample != NULL,
-                    "FontComboBox 合法书写系统样例查询非空（回退当前族名）");
-        XClassDelete((XClass*)sample);
+        XAPI_EXPECT(strcmp(xapi_cstr(XFontComboBox_sampleTextForSystem_2(
+                                &fcb,
+                                (int)XFontComboBoxWritingSystem_Latin)), "") == 0,
+                    "FontComboBox 合法书写系统未采样返回空串（Qt QHash 缺省）");
         XAPI_EXPECT(XFontComboBox_sampleTextForSystem(&fcb, -1) == NULL,
                     "FontComboBox 非法书写系统样例查询返回 NULL");
 

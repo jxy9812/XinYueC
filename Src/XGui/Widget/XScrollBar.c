@@ -125,19 +125,28 @@ static void xsb_initOption(const XScrollBar* self, XStyleOption* opt)
     opt->m_scrollSubLine = self->m_showButtons ? 1 : 0;
     opt->m_scrollAddLine = self->m_showButtons ? 1 : 0;
     /* P0-67：m_scrollActiveSub/Dir **只承载按下**（0 无/1 SubLine/2
-     * AddLine）——样式层语义是「Sub+dir 决定哪个按钮画按下凹面」（
-     * XCommonStyle.c:2203-2213，dir=0 视为 SubLine 按下）。悬停**不得**
-     * 借这两个通道表达：Qt 用 activeSubControls 同一位掩码同时表达按下
-     * 与 hover 高亮（qscrollbar.cpp:301-306 `opt.activeSubControls =
-     * d->pressedControl; else = d->hoverControl`），而 Fusion 的 hover
-     * 走 highlightedGradient（qfusionstyle.cpp:2503-2504）——本框架样式
-     * 层没有 hover 高亮通道，把 hover 塞进按下通道会让「悬停滑块」把
-     * SubLine 画成按下（回归锁：hoverDoesNotDarkenButton）。hover 子控件
-     * 追踪由 m_hoverControl + XScrollBar_hoverControl 公开 API 承载，
-     * 高亮视觉待样式层补 hover 通道（登记 openNotes 独立批次）。 */
+     * AddLine）——样式层语义是「Sub+dir 决定哪个按钮画按下凹面」
+     * （XCommonStyle.c 的 xcs_drawScrollBar 按钮段：dir=0 视为 SubLine
+     * 按下）。悬停**不得**借这两个通道表达：Qt 用 activeSubControls
+     * 同一位掩码同时表达按下与 hover 高亮（qscrollbar.cpp:511-517
+     * `opt.activeSubControls = d->pressedControl; else = d->hoverControl`），
+     * 把 hover 塞进按下通道会让「悬停滑块」把 SubLine 画成按下
+     * （回归锁：hoverDoesNotDarkenButton）。
+     * 悬停子控件改由独立字段承载（2026-11-17 §B8 收口）：
+     * XStyleOption::m_hoverSubControl（XStyleSC_* 位掩码），样式层唯一
+     * 入口是 XCommonStyle 的 xcs_hoverSubHit —— 只认「该字段点名 +
+     * State_MouseOver + State_Enabled」，按下(Sunken) 优先于悬停、
+     * 禁用态不亮。 */
     opt->m_scrollActiveSub = self->m_activeSub ? 1 : 0;
     opt->m_scrollActiveDir = self->m_activeSub
         ? (uint8_t)(self->m_activeIsAdd ? 2 : 1) : 0;
+    /* 悬停点名（对标 QScrollBar::paintEvent 无按下时的
+     * `activeSubControls = d->hoverControl`，qscrollbar.cpp:511-517）：
+     * m_hoverControl 恒为 XStyleSC_* 位（xsb_hitTestComplex 经
+     * xsb_normalizeControl 规整；无命中 = SC_None = 0）。按下优先交给
+     * 样式层判 Sunken（与 Qt 的 `state & State_Sunken` 先判分支同构），
+     * 这里原样透传。 */
+    opt->m_hoverSubControl = self->m_hoverControl;
     /* transient flash 点亮 ⇒ State_On（对标 QScrollBar::initStyleOption
      * `if ((d->flashed || !d->transient) &&
      *  styleHint(SH_ScrollBar_Transient, option, this)) opt->state |= State_On`，
@@ -747,7 +756,50 @@ static void xsb_updateSizeHint(XScrollBar* self)
 
 /* ==================== 事件处理 ==================== */
 
-/** @brief paintEvent：槽体 + 滑块矩形（水平/垂直）。 */
+/** @brief 元素绘制矩形是否与 PAINT 脏区相交（局部刷新跳过不相交子元素）。
+ *  @details 脏区为 NULL 时（XPAINTER_CLIP_ON=0 的裁剪构建）恒真，保持
+ *           「整条重画」的旧行为。
+ *  @param rect  元素实际落墨矩形（控件局部坐标）。
+ *  @param dirty PAINT 事件矩形（控件局部坐标）；NULL=整幅。
+ *  @return 该元素需要绘制返回 true。 */
+static bool xsb_rectNeedsPaint(const XRect* rect, const XRect* dirty)
+{
+    return !dirty || XRect_intersects(rect, dirty);
+}
+
+/** @brief 两端按钮的落墨包络：填充矩形 ∪ 箭头折线端点包围盒，再外扩 2px。
+ *  @details 按钮箭头是 4 条 1px 线段（VXScrollBar_paintEvent 绘制；端点
+ *           在控件很小时可能略超出按钮填充矩形）。包络用于「是否需要
+ *           绘制」的保守判定：多算的像素会被 PAINT 裁剪丢弃（不改变像素
+ *           结果），少算才会漏墨，故按端点包围盒外扩 2px（1px 笔宽 + 方帽
+ *           + AA 覆盖）。
+ *  @param fill 按钮填充矩形（局部坐标）。
+ *  @param x0,y0,x1,y1 箭头折线端点包围盒（裸端点坐标）。
+ *  @return 外扩后的落墨包络。 */
+static XRect xsb_buttonInkRect(const XRect* fill, int x0, int y0,
+                               int x1, int y1)
+{
+    XRect ink = *fill;
+    int right = ink.x + ink.width;
+    int bottom = ink.y + ink.height;
+    if (x0 < ink.x) ink.x = x0;
+    if (y0 < ink.y) ink.y = y0;
+    if (x1 > right) right = x1;
+    if (y1 > bottom) bottom = y1;
+    ink.width = right - ink.x + 4;
+    ink.height = bottom - ink.y + 4;
+    ink.x -= 2;
+    ink.y -= 2;
+    return ink;
+}
+
+/** @brief paintEvent：槽体 + 滑块矩形（水平/垂直）。
+ *  @details 消费 PAINT 矩形（AGENTS.md「重绘/帧数」铁律第 6 条）：事件
+ *           矩形是控件局部坐标，translate 后设为 painter 裁剪，并按元素
+ *           矩形跳过与脏区不相交的子元素绘制。样式接管分支
+ *           （drawComplexControl）整段无法按子控件拆分，保留整段绘制、
+ *           由裁剪收口。非 PAINT 入口（直接调槽 / repaint / grab 直绘）
+ *           没有可信的事件矩形 ⇒ 按整控件兜底，行为与旧实现一致。 */
 static void VXScrollBar_paintEvent(XWidget* self, XEvent* event)
 {
     XScrollBar* sb = (XScrollBar*)self;
@@ -758,7 +810,10 @@ static void VXScrollBar_paintEvent(XWidget* self, XEvent* event)
     int h = XWidget_height(self);
     uint32_t groove;
     uint32_t handle;
-    XRect r;
+    const XRect* dirty = NULL; /* 非 NULL=按 PAINT 脏区裁剪/跳过元素。 */
+#if XPAINTER_CLIP_ON && XWINDOWEVENT_ON
+    XRect dirtyRect;
+#endif
     if (!sb || !event) return;
     if (w <= 2 || h <= 2) return;
     image = XWidget_paintImage(self);
@@ -771,10 +826,28 @@ static void VXScrollBar_paintEvent(XWidget* self, XEvent* event)
     offset = XWidget_paintOffset(self);
     if (offset.x != 0 || offset.y != 0)
         XPainter_translate(&painter, (float)offset.x, (float)offset.y);
+#if XPAINTER_CLIP_ON && XWINDOWEVENT_ON
+    /* [局部刷新 2026-11-22] 消费 PAINT 矩形（对标 Qt drawWidget 的
+     * systemClip；与 XMenuBar.c / XPushButton.c 同范式）：标脏侧已按子控件
+     * 矩形 XWidget_updateRect 局部刷新（悬停/按下/拖动），绘制侧此前整条
+     * 重画，局部标脏只省了光栅层。事件矩形是控件局部坐标，translate 之后
+     * 设置使裁剪与绘制同处 painter 坐标系。非 PAINT 入口没有可信的事件
+     * 矩形 ⇒ 按整控件兜底，保持旧行为。 */
+    if (XEvent_type(event) == XEVENT_TYPE_PAINT)
+        dirtyRect = XPaintEvent_rect((const XPaintEvent*)event);
+    else
+        XRect_init(&dirtyRect, 0, 0, w, h);
+    XPainter_setClipRect(&painter, &dirtyRect,
+                         XPainterClipOperation_ReplaceClip);
+    dirty = &dirtyRect;
+#endif /* XPAINTER_CLIP_ON && XWINDOWEVENT_ON */
 #if XSTYLE_ON
     if (XWidget_style((const XWidget*)self) != NULL) {
         /* Fusion/公共风格接管：渐变槽 + 渐变滑块 + 双层描边走
-         * CC_ScrollBar（完整对标 QFusionStyle 非 transient 路径）。 */
+         * CC_ScrollBar（完整对标 QFusionStyle 非 transient 路径）。
+         * [局部刷新] CC_ScrollBar 的槽/滑块/两端按钮由样式层一次成图，
+         * 控件侧无法按子元素拆分 ⇒ 保留整段绘制，由上面的 PAINT 裁剪
+         * 收口（脏区外像素丢弃；脏区内与整幅绘制逐像素一致）。 */
         XStyle* style = XWidget_style((const XWidget*)self);
         XStyleOption opt;
         /* 选项全量走 xsb_initOptionRect（含 rect/调色板/悬停与按下子控件），
@@ -811,58 +884,96 @@ static void VXScrollBar_paintEvent(XWidget* self, XEvent* event)
     groove = xsb_color(sb, XPaletteColorRole_Window);
     handle = xsb_color(sb, XPaletteColorRole_Mid);
     if (sb->m_showButtons) {
-        /* 按钮区（原路径：Button 底 + Mid 箭头）。 */
+        /* 按钮区（原路径：Button 底 + Mid 箭头）。两端按钮分别按落墨
+         * 包络与脏区求交跳过；填充仍先于全部箭头（保持原绘制顺序，
+         * 极小控件下箭头越界与填充重叠时像素与整幅绘制一致）。 */
         uint32_t btnC = xsb_color(sb, XPaletteColorRole_Button);
         int bw = xsb_buttonLenAt(sb, xsb_horizontal(sb) ? w : h);
         if (bw <= 0) bw = XSCROLLBAR_BUTTON_W;
         if (xsb_horizontal(sb)) {
-            XRect b1, b2;
+            XRect b1, b2, ink1, ink2;
+            bool doB1, doB2;
             XRect_init(&b1, 0, 0, bw, h);
             XRect_init(&b2, w - bw, 0, bw, h);
-            XPainter_fillRect(&painter, &b1, btnC);
-            XPainter_fillRect(&painter, &b2, btnC);
-            XPainter_setPen(&painter, handle);
-            XPainter_drawLine(&painter, bw / 2 + 3, h / 2,
-                              bw / 2 - 3, h / 2 - 3);
-            XPainter_drawLine(&painter, bw / 2 - 3, h / 2 - 3,
-                              bw / 2 - 3, h / 2 + 3);
-            XPainter_drawLine(&painter, w - bw / 2 - 3, h / 2,
-                              w - bw / 2 + 3, h / 2 - 3);
-            XPainter_drawLine(&painter, w - bw / 2 + 3, h / 2 - 3,
-                              w - bw / 2 + 3, h / 2 + 3);
+            /* 箭头端点包围盒：左箭头 x∈[bw/2-3,bw/2+3]、右箭头
+             * x∈[w-bw/2-3,w-bw/2+3]，y 同 ∈[h/2-3,h/2+3]。 */
+            ink1 = xsb_buttonInkRect(&b1, bw / 2 - 3, h / 2 - 3,
+                                     bw / 2 + 3, h / 2 + 3);
+            ink2 = xsb_buttonInkRect(&b2, w - bw / 2 - 3, h / 2 - 3,
+                                     w - bw / 2 + 3, h / 2 + 3);
+            doB1 = xsb_rectNeedsPaint(&ink1, dirty);
+            doB2 = xsb_rectNeedsPaint(&ink2, dirty);
+            if (doB1) XPainter_fillRect(&painter, &b1, btnC);
+            if (doB2) XPainter_fillRect(&painter, &b2, btnC);
+            if (doB1 || doB2) XPainter_setPen(&painter, handle);
+            if (doB1) {
+                XPainter_drawLine(&painter, bw / 2 + 3, h / 2,
+                                  bw / 2 - 3, h / 2 - 3);
+                XPainter_drawLine(&painter, bw / 2 - 3, h / 2 - 3,
+                                  bw / 2 - 3, h / 2 + 3);
+            }
+            if (doB2) {
+                XPainter_drawLine(&painter, w - bw / 2 - 3, h / 2,
+                                  w - bw / 2 + 3, h / 2 - 3);
+                XPainter_drawLine(&painter, w - bw / 2 + 3, h / 2 - 3,
+                                  w - bw / 2 + 3, h / 2 + 3);
+            }
         } else {
-            XRect b1, b2;
+            XRect b1, b2, ink1, ink2;
+            bool doB1, doB2;
             XRect_init(&b1, 0, 0, w, bw);
             XRect_init(&b2, 0, h - bw, w, bw);
-            XPainter_fillRect(&painter, &b1, btnC);
-            XPainter_fillRect(&painter, &b2, btnC);
-            XPainter_setPen(&painter, handle);
-            XPainter_drawLine(&painter, w / 2, bw / 2 + 3,
-                              w / 2 - 3, bw / 2 - 3);
-            XPainter_drawLine(&painter, w / 2 - 3, bw / 2 - 3,
-                              w / 2 + 3, bw / 2 - 3);
-            XPainter_drawLine(&painter, w / 2, h - bw / 2 - 3,
-                              w / 2 - 3, h - bw / 2 + 3);
-            XPainter_drawLine(&painter, w / 2 - 3, h - bw / 2 + 3,
-                              w / 2 + 3, h - bw / 2 + 3);
+            /* 箭头端点包围盒：上箭头 y∈[bw/2-3,bw/2+3]、下箭头
+             * y∈[h-bw/2-3,h-bw/2+3]，x 同 ∈[w/2-3,w/2+3]。 */
+            ink1 = xsb_buttonInkRect(&b1, w / 2 - 3, bw / 2 - 3,
+                                     w / 2 + 3, bw / 2 + 3);
+            ink2 = xsb_buttonInkRect(&b2, w / 2 - 3, h - bw / 2 - 3,
+                                     w / 2 + 3, h - bw / 2 + 3);
+            doB1 = xsb_rectNeedsPaint(&ink1, dirty);
+            doB2 = xsb_rectNeedsPaint(&ink2, dirty);
+            if (doB1) XPainter_fillRect(&painter, &b1, btnC);
+            if (doB2) XPainter_fillRect(&painter, &b2, btnC);
+            if (doB1 || doB2) XPainter_setPen(&painter, handle);
+            if (doB1) {
+                XPainter_drawLine(&painter, w / 2, bw / 2 + 3,
+                                  w / 2 - 3, bw / 2 - 3);
+                XPainter_drawLine(&painter, w / 2 - 3, bw / 2 - 3,
+                                  w / 2 + 3, bw / 2 - 3);
+            }
+            if (doB2) {
+                XPainter_drawLine(&painter, w / 2, h - bw / 2 - 3,
+                                  w / 2 - 3, h - bw / 2 + 3);
+                XPainter_drawLine(&painter, w / 2 - 3, h - bw / 2 + 3,
+                                  w / 2 + 3, h - bw / 2 + 3);
+            }
         }
     }
     if (xsb_horizontal(sb)) {
         int sliderLen = xsb_sliderLen(sb, w);
         int origin = xsb_sliderOrigin(sb, w);
-        XRect_init(&r, origin, (h - 8) / 2, sliderLen, 8);
-        XPainter_fillRect(&painter, &r, groove);
-        XRect_init(&r, origin + xsb_handlePos(sb, sliderLen),
+        XRect grooveR, handleR;
+        XRect_init(&grooveR, origin, (h - 8) / 2, sliderLen, 8);
+        /* 槽体覆盖整个滑轨（含两端页区与滑块下的底色）：页区不单独
+         * 绘制，脏区命中页区时在这里按槽体重画。 */
+        if (xsb_rectNeedsPaint(&grooveR, dirty))
+            XPainter_fillRect(&painter, &grooveR, groove);
+        XRect_init(&handleR, origin + xsb_handlePos(sb, sliderLen),
                    (h - 8) / 2, xsb_handleLength(sb, sliderLen), 8);
-        XPainter_fillRect(&painter, &r, handle);
+        /* 滑块恒在槽体内 ⇒ 滑块命中脏区时槽体必然也命中（上面已画）；
+         * 两者都按元素矩形求交，绘制顺序保持槽体→滑块。 */
+        if (xsb_rectNeedsPaint(&handleR, dirty))
+            XPainter_fillRect(&painter, &handleR, handle);
     } else {
         int sliderLen = xsb_sliderLen(sb, h);
         int origin = xsb_sliderOrigin(sb, h);
-        XRect_init(&r, (w - 8) / 2, origin, 8, sliderLen);
-        XPainter_fillRect(&painter, &r, groove);
-        XRect_init(&r, (w - 8) / 2, origin + xsb_handlePos(sb, sliderLen),
+        XRect grooveR, handleR;
+        XRect_init(&grooveR, (w - 8) / 2, origin, 8, sliderLen);
+        if (xsb_rectNeedsPaint(&grooveR, dirty))
+            XPainter_fillRect(&painter, &grooveR, groove);
+        XRect_init(&handleR, (w - 8) / 2, origin + xsb_handlePos(sb, sliderLen),
                    8, xsb_handleLength(sb, sliderLen));
-        XPainter_fillRect(&painter, &r, handle);
+        if (xsb_rectNeedsPaint(&handleR, dirty))
+            XPainter_fillRect(&painter, &handleR, handle);
     }
     XPainter_deinit(&painter);
 }

@@ -454,6 +454,14 @@ XQ_TEST(XGraphicsBlurEffect, kernelRadiusScaling)
  *          ⑤ XPALETTE_ON 下再经 XWidget_grab 走完整 paintTree 管线：
  *              r=1 时控件边缘 alpha=255（不模糊）、r=6 时 <255、r=-2 时
  *              四周 4px 透明（裁边）、r=-20 时整幅透明（整块裁剪）。
+ *              **grab 背景口径（2026-11-26 对齐）**：Qt 的 grab 显式带
+ *              DrawWindowBackground（qwidget.cpp:5246）⇒ 无效果基线快照
+ *              先回填 palette Window 底（整幅不透明，autoFillBackground
+ *              之外仍成立）；但带启用中图形效果的根走 drawWidget 的效果
+ *              分支、在 paintBackground 之前返回（qwidget.cpp:5488-5521），
+ *              效果源又按 pixmap() 口径只带 DrawChildren（qwidget.cpp:
+ *              5872-5873）⇒ 效果输出以外的像素保持透明，r=-2 的四角透明
+ *              正是该分支语义（不是"grab 从全透明起画"的旧缺口）。
  */
 XQ_TEST(XGraphicsBlurEffect, drawThresholdAndCrop)
 {
@@ -572,9 +580,33 @@ XQ_TEST(XGraphicsBlurEffect, drawThresholdAndCrop)
         XWidget_setPalette(widget, &pal);
         XWidget_setAutoFillBackground(widget, true);
 
-        /* 基线（无效果）：整幅不透明。 */
+        /* grab 的 DrawWindowBackground 回填（qwidget.cpp:5246 → 5724-5725
+           → 2288-2303）：关掉 autoFill 后控件自绘为零，快照仍必须是
+           不透明 palette Window 底（此前 grab 不消费该位 ⇒ 全透明）。 */
+        XWidget_setAutoFillBackground(widget, false);
         shot = XWidget_grab(widget);
         XQ_REQUIRE(shot != NULL);
+        XQ_CHECK_MSG(xq_blurAlphaAt(shot, 0, 0) == 255 &&
+                         xq_blurAlphaAt(shot, 29, 19) == 255,
+                     "autoFillBackground=false 的 grab 也须回填 Window 底"
+                     "（四角实得 %d/%d；修复前全透明）",
+                     xq_blurAlphaAt(shot, 0, 0),
+                     xq_blurAlphaAt(shot, 29, 19));
+        XClassDelete((XClass*)shot);
+        XWidget_setAutoFillBackground(widget, true);
+
+        /* 基线（无效果）：autoFillBackground=true 用 Window 刷铺满整幅；
+           grab 的 DrawWindowBackground 回填（qwidget.cpp:5246 → 5724-5725
+           → 2288-2303）在自绘之外也保证 Window 底 ⇒ 整幅不透明（四角
+           同样 255）。与下面带效果时「效果输出以外透明」形成对照。 */
+        shot = XWidget_grab(widget);
+        XQ_REQUIRE(shot != NULL);
+        XQ_CHECK_MSG(xq_blurAlphaAt(shot, 0, 0) == 255,
+                     "无效果 grab 的角像素须不透明（Window 底/autoFill；"
+                     "实得 %d）", xq_blurAlphaAt(shot, 0, 0));
+        XQ_CHECK_MSG(xq_blurAlphaAt(shot, 29, 19) == 255,
+                     "无效果 grab 的右下角须不透明（实得 %d）",
+                     xq_blurAlphaAt(shot, 29, 19));
         XQ_CHECK(xq_blurAlphaAt(shot, 10, 10) == 255);
         XClassDelete((XClass*)shot);
 
@@ -601,13 +633,19 @@ XQ_TEST(XGraphicsBlurEffect, drawThresholdAndCrop)
         }
         XClassDelete((XClass*)shot);
 
-        /* r=-2：包围盒收缩 ⇒ 四周 4px 被裁掉（透明），内部保留。 */
+        /* r=-2：包围盒收缩 ⇒ 四周 4px 被裁掉。带效果时外层 grab 不回填
+           Window 底（效果分支在 paintBackground 之前返回，qwidget.cpp:
+           5488-5521；效果源按 DrawChildren 取，qwidget.cpp:5872-5873）
+           ⇒ 四角透明；若为 255 说明效果分支被挪到了背景回填之后。 */
         XGraphicsBlurEffect_setBlurRadius(fx, -2.0f);
         shot = XWidget_grab(widget);
         XQ_REQUIRE(shot != NULL);
         XQ_CHECK_MSG(xq_blurAlphaAt(shot, 0, 0) == 0 &&
                          xq_blurAlphaAt(shot, 29, 19) == 0,
-                     "r=-2 包围盒收缩：四角必须被裁成透明");
+                     "r=-2 包围盒收缩 + 效果分支不回填 Window 底：四角必须"
+                     "透明（实得 (0,0)=%d (29,19)=%d）",
+                     xq_blurAlphaAt(shot, 0, 0),
+                     xq_blurAlphaAt(shot, 29, 19));
         XQ_CHECK_MSG(xq_blurAlphaAt(shot, 10, 10) == 255,
                      "r=-2 画布内部仍是源内容（实得 %d）",
                      xq_blurAlphaAt(shot, 10, 10));

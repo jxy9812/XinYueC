@@ -142,11 +142,12 @@ typedef enum XGraphicsItemFlag
  * @brief      状态变更通知枚举（对标 QGraphicsItem::GraphicsItemChange 的
  *             最小子集，**数值与 Qt 6.8 qgraphicsitem.h 逐值一致**——
  *             ItemVisibleChange=2 之后的枚举顺序连续、无显式值）。
- * @details    本轮只登记场景域需要的 6 项；后续扩展按 Qt 枚举顺序追加、
- *             不改既有值。变更通知由 setter/scene 在状态变化**之后**派发
- *             （Qt 的 HasChanged 系），ItemSceneChange 为**前置**通知：
- *             返回值可否决/改道（Qt addItem/removeItem 原文语义），缺省
- *             原样回传 value 即「不否决」。
+ * @details    已登记场景域/透明度域需要的 8 项；后续扩展按 Qt 枚举顺序
+ *             追加、不改既有值。变更通知由 setter/scene 在状态变化**之后**
+ *             派发（Qt 的 HasChanged 系），ItemSceneChange 与
+ *             ItemOpacityChange 为**前置**通知：返回值可否决/改道/改值
+ *             （Qt addItem/removeItem、setOpacity 原文语义），缺省原样回传
+ *             value 即「不否决/不改值」。
  */
 typedef enum XGraphicsItemChange
 {
@@ -169,9 +170,22 @@ typedef enum XGraphicsItemChange
         setParentItemHelper :1375 `if (newParentVariant)` 恒真——
         【复核修订 2026-11-16】勘误，此前版本误注「受
         ItemSendsGeometryChanges 闸控」）。 */
-    XGraphicsItemChange_ItemSceneHasChanged = 16     /**< 场景已变（后置；
+    XGraphicsItemChange_ItemSceneHasChanged = 16,    /**< 场景已变（后置；
         值=XGraphicsScene*（新场景，摘离为 NULL）。由 scene 在
         addItem/removeItem 收尾派发（Qt 同）。 */
+    /* ---- 以下按 Qt 枚举顺序尾部追加，不改既有值（25/26 之间有 Qt 的
+     * 17~24 未登项：Cursor/ToolTip/Flags/ZValue 系，本子集未用）。 ---- */
+    XGraphicsItemChange_ItemOpacityChange = 25,      /**< 不透明度将变（**前置**；
+        值=const float*（请求的原始不透明度，**未夹取**——Qt 6.8.0 探针
+        实测 pre 收到 -1/5.0 等越界值）。返回值=生效值指针：派生项可返回
+        另一 float 地址改写目标值（Qt setOpacity `itemChange()` 返回变体
+        被 qBound 后再赋值；探针 0.9→0.3 落 0.3、0.9→5.0 夹到 1.0）。
+        无条件派发（无通知闸；qgraphicsitem.cpp:2839）。 */
+    XGraphicsItemChange_ItemOpacityHasChanged = 26   /**< 不透明度已变（后置；
+        值=const float*（**改写后、未夹取**的值——探针 setOpacity(-1)
+        时 post 收到 -1；前置改写 0.9→5.0 时 post 收到 5.0，而实际
+        opacity 已夹到 1.0）。仅当夹取后的值真发生变化才派发（早退在
+        前置通知之后、后置通知之前；qgraphicsitem.cpp:2842-2855）。 */
 } XGraphicsItemChange;
 
 /** @brief 标志位集合（按位或组合；对标 GraphicsItemFlags）。 */
@@ -341,7 +355,9 @@ typedef bool (*XGraphicsItem_ContainsSlot)(const XGraphicsItem* self,
  *  @return       生效值指针：缺省实现原样回传 value（不否决/不改值，
  *                Qt 基类同口径）；ItemSceneChange 可返回 NULL 否决本次
  *                加入/摘离、或返回另一场景指针改道（Qt addItem/
- *                removeItem 原文语义）。 */
+ *                removeItem 原文语义）；ItemOpacityChange 可返回另一
+ *                float 地址改写目标不透明度（Qt setOpacity 的 itemChange
+ *                返回变体可改写语义；NULL 由调用方安全回落到请求值）。 */
 typedef const void* (*XGraphicsItem_ItemChangeSlot)(XGraphicsItem* self,
                                                     int change,
                                                     const void* value);
@@ -834,9 +850,20 @@ void XGraphicsItem_setSelected(XGraphicsItem* self, bool selected);
 float XGraphicsItem_opacity(const XGraphicsItem* self);
 
 /**
- * @brief      设置本项不透明度（对标 setOpacity；夹到 [0,1] 同 Qt）。
+ * @brief      设置本项不透明度（对标 setOpacity，qgraphicsitem.cpp:2837-2872）。
+ * @details    全流程严格同 Qt 顺序：① 无条件派发前置 ItemOpacityChange
+ *              （值=原始请求 float；返回值可改写目标值）；② 对生效值夹到
+ *              [0,1]；③ 夹取后与旧值相等则早退（前置已发、后置不发）；
+ *              ④ 赋值；⑤ 派发后置 ItemOpacityHasChanged（值=改写后未夹取值）；
+ *              ⑥ 有场景则用 sceneBoundingRect 标脏（Qt markDirty 同效；
+ *              Qt 的效果缓存失效是内部优化，对外可见部分已被标脏覆盖，
+ *              本框架图形项效果无缓存故无需对应调用）。本机 Qt 6.8.0
+ *              探针逐点核实：
+ *              set 0.5⇒[25,26]、同值再 set⇒[25]（无 26）、set -1⇒opacity 0
+ *              但 25/26 均 carry -1、前置改 0.9→0.3⇒opacity 0.3、改→5.0⇒
+ *              opacity 夹 1.0 而 26 carry 5.0。
  * @param      self 目标项；可为 NULL（空操作）。
- * @param      opacity 新不透明度。
+ * @param      opacity 新不透明度（越界夹取；可被前置通知改写）。
  */
 void XGraphicsItem_setOpacity(XGraphicsItem* self, float opacity);
 

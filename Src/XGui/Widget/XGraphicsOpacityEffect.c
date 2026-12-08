@@ -176,6 +176,19 @@ static void VXGraphicsOpacityEffect_draw(XGraphicsEffect* base,
 
 /* ==================== 类与实例生命周期 ==================== */
 
+/** @brief Deinit：撤销掩码画刷的纹理池所有者份额（B5 key=brushcontract）。
+ * @details 本效果是 m_opacityMask 的长寿命存储点（XBrush.h:45-48 台账
+ *          点名），setter 经 XBrush_copy 记入的所有者份额必须在这里用
+ *          XBrush_deinit 配对撤销（XBrush.h:49-54「存储点义务」），否则
+ *          该纹理条目永不被 Trim 回收。
+ *          之后回落基类 deinit（摘控件/图形项侧槽位）。 */
+static void VXGraphicsOpacityEffect_deinit(XGraphicsOpacityEffect* self)
+{
+    if (!self) return;
+    XBrush_deinit(&self->m_opacityMask);
+    XClass_Deinit_Parent(XGraphicsEffect, (XGraphicsEffect*)self);
+}
+
 XVtable* XGraphicsOpacityEffect_class_init(void)
 {
     XVTABLE_INIT_DEFAULT(XGraphicsOpacityEffect)
@@ -183,6 +196,7 @@ XVtable* XGraphicsOpacityEffect_class_init(void)
     /* 对标 Qt：opacity 效果覆盖 draw；boundingRectFor 沿用基类"原样
        返回"（不透明度不扩大包围盒），sourceChanged 转基类 update。 */
     XVTABLE_OVERLOAD_DEFAULT(EXGraphicsEffect_Draw, VXGraphicsOpacityEffect_draw);
+    XVTABLE_OVERLOAD_DEFAULT(EXClass_Deinit, VXGraphicsOpacityEffect_deinit);
     return XVTABLE_DEFAULT;
 }
 
@@ -254,7 +268,11 @@ void XGraphicsOpacityEffect_setOpacityMask(XGraphicsOpacityEffect* self,
      * 按 QBrush 值比较早退（本机实测同值不同实例不发射），实际变化才
      * 存值 + update + emit。 */
     if (XBrush_isEqual(&self->m_opacityMask, &mask)) return;
-    self->m_opacityMask = mask;
+    /* 纹理池记账（B5 key=brushcontract，跨域接线）：掩码是本效果的
+     * 长寿命存储点，按 XBrush.h:49-54「存储点义务」经 XBrush_copy 存入
+     * ——释放目标旧值份额 + 对源值 retain 一份；禁止裸赋值（借用句柄的
+     * 纹理条目随时可被 Trim 回收）。 */
+    XBrush_copy(&self->m_opacityMask, &mask);
     XGraphicsEffect_update(&self->m_base);
     xgraphicsopacityeffect_emitBrush(
         self, (size_t)XGraphicsOpacityEffect_opacityMaskChanged_signal, mask);

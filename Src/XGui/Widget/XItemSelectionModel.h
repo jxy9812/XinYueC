@@ -64,7 +64,75 @@ typedef enum XItemSelectionModelSelectionFlag
 
 /* ==================== 类定义 ==================== */
 XCLASS_DEFINE_BEGING(XItemSelectionModel)
-XCLASS_DEFINE_EXTEND_END(XItemSelectionModel, XObject)
+/**
+ * @brief      选择命令施加虚槽（对标 QItemSelectionModel::select
+ *             **virtual**，qitemselectionmodel.h:153）。
+ * @details    Qt 6.8 的 select（单索引重载）是 public slot 且带 virtual ⇒
+ *             派生选择模型可按 Qt 方式覆写选择策略。本框架 2026-11-21
+ *             把它从普通函数提为虚槽（此前不在虚表 ⇒ 派生类无法覆写，
+ *             矩阵 §2 登记的能力面缺口）。
+ *             @note  Qt 的**区间重载** `select(const QItemSelection&, flags)`
+ *             （qitemselectionmodel.h:154）对应 X 的
+ *             `XItemSelectionModel_selectSelection`，**本批未提为虚槽**
+ *             （不在本批清单内，仍是普通函数）。
+ *             - **Qt 缺省语义**：未绑定模型时为空操作（Qt 原文告警后
+ *               return，qitemselectionmodel.cpp:1284-1290）；command ==
+ *               NoUpdate 为空操作；Rows/Columns 先展开为整行/整列；
+ *               Clear 先清空既有选区；Select/Deselect/Toggle 逐格并入/
+ *               移出/翻转；仅集合实际变化时发射一次 selectionChanged。
+ *             - **派生如何回落**：槽内用
+ *               `XClass_Parent(XItemSelectionModel, EXItemSelectionModel_
+ *               Select, bool(*)(XItemSelectionModel*,int,int,int))` 调基类
+ *               缺省口径（查基类虚表槽，不经派生重载）。
+ *             - 对外入口 `XItemSelectionModel_select` 保持函数名与签名
+ *               不变，只把内部实现改为「查槽分派」。
+ * @note       槽位号**追加在虚表枚举末尾**（既有槽位序不变）。
+ */
+XCLASS_DEFINE_ENUM(XItemSelectionModel, Select) = XCLASS_VTABLE_GET_SIZE(XObject),
+/**
+ * @brief      设置当前索引虚槽（对标 QItemSelectionModel::setCurrentIndex
+ *             **virtual**，qitemselectionmodel.h:152）。
+ * @details    Qt 6.8 的 setCurrentIndex 是 public slot 且带 virtual ⇒
+ *             派生选择模型可覆写「当前项迁移」策略。本框架 2026-11-21
+ *             把它从普通函数提为虚槽（此前不在虚表 ⇒ 派生类无法覆写）。
+ *             - **Qt 缺省语义**：未绑定模型时为空操作（qitemselectionmodel.
+ *               cpp:1392-1395）；索引与当前索引相同时仍按 command 施加
+ *               选择命令、随后返回、**不发射** currentChanged 族；索引
+ *               变化时先写当前索引、再施加选择命令（其 selectionChanged
+ *               先于 currentChanged），最后发射 currentChanged 及行/列
+ *               分别变化时的 currentRowChanged/currentColumnChanged。
+ *             - **派生如何回落**：槽内用
+ *               `XClass_Parent(XItemSelectionModel,
+ *               EXItemSelectionModel_SetCurrentIndex,
+ *               void(*)(XItemSelectionModel*,int,int,int))` 调基类缺省。
+ *             - 对外入口 `XItemSelectionModel_setCurrentIndex` 保持函数名
+ *               与签名不变，只把内部实现改为「查槽分派」。
+ * @note       Qt 的 setCurrentIndex 内部调用的是**虚函数** select
+ *             （qitemselectionmodel.cpp:1398/1401）⇒ 本框架基类缺省
+ *             实现同样经分派入口 `XItemSelectionModel_select` 施加选择
+ *             命令（派生覆写 select 后同样被触发）。
+ */
+XCLASS_DEFINE_ENUM(XItemSelectionModel, SetCurrentIndex),
+/**
+ * @brief      区间选择虚槽（对标 QItemSelectionModel::select(const QItemSelection &,
+ *             SelectionFlags) **virtual**，qitemselectionmodel.h:154）。
+ * @details    Qt 6.8 的区间版 select 是 public slot 且带 virtual ⇒ 派生选择
+ *             模型可覆写「区间选择」策略。本框架 2026-11-21 把它从普通函数
+ *             提为虚槽（此前不在虚表 ⇒ 派生类无法覆写；且矩阵里 `select`
+ *             条目把**两个重载合在一行**，只提第一重载时该行只闭合一半）。
+ *             - **Qt 缺省语义**：未绑定模型时为空操作；`NoUpdate` 也空操作；
+ *               否则按区间逐格施加命令（Select/Deselect/Toggle/Clear/Rows/
+ *               Columns），集合真变化时单发 `selectionChanged`。
+ *             - 分派入口 `XItemSelectionModel_selectSelection` 保持函数名
+ *               与签名不变，只把内部实现改为「查槽分派」；基类缺省 =
+ *               `VXItemSelectionModel_selectSelection`（与提槽前逐条等价）；
+ *               派生可用
+ *               `XClass_Parent(XItemSelectionModel,
+ *               EXItemSelectionModel_SelectSelection,
+ *               bool(*)(XItemSelectionModel*,int,int,int,int,int))` 回落父类。
+ */
+XCLASS_DEFINE_ENUM(XItemSelectionModel, SelectSelection),
+XCLASS_DEFINE_END(XItemSelectionModel)
 
 /** @brief 选择模型对象；m_base 必须是第一个成员（嵌 XObject）。
  *  @note [§selrange 2026-11-16] 范围表改造：对齐 Qt 6.8
@@ -79,7 +147,7 @@ typedef struct XItemSelectionModel
 {
     XObject m_base;          /**< 基类成员；必须是第一个，由 XClass 管理。 */
     /* ---- 指针组（8 字节对齐，置顶） ---- */
-    XVector* m_selected;     /**< 选中索引集合（(row<<16)|col，拥有）；
+    XVector* m_selected;     /**< 选中索引集合（int64 键：row<<32 | col，拥有）；
                                *  §selrange：范围表的派生镜像（绘制/读热路径）。 */
     XAbstractItemModel* m_model; /**< 绑定模型（借用；对标
                                       QItemSelectionModel::model()；可 NULL）。 */
@@ -92,7 +160,24 @@ typedef struct XItemSelectionModel
     XItemSelection m_currentSelection;  /**< 当前命令的选区（未 finalize；
                                          *   对标 Qt d->currentSelection）。 */
     int m_currentCommand;              /**< 当前命令（对标 Qt d->currentCommand，
-                                         *   缺省 NoUpdate=0）。 */
+                                       *   缺省 NoUpdate=0）。 */
+    /* ---- 尾部追加（2026-11-21） ---- */
+    uint8_t m_quiet : 1;                /**< 静默窗口闸：批量迁移（排序后的
+                                       *   选区/当前索引重映射）期间**不发
+                                       *   射任何选择/当前信号**——对标 Qt
+                                       *   持久索引迁移的静默口径
+                                       *   （qitemselectionmodel.cpp:1005-1057
+                                       *   的 layoutChanged 只重排不发信号）。 */
+    /* ---- 尾部追加（2026-11-30 move 选区跟随） ---- */
+    int m_moveFirst;          /**< aboutTo 槽记录的源块首（rows/columns
+                               *   AboutToBeMoved 载荷 first；诊断用，
+                               *   映射以 moved 槽自身载荷为准）。 */
+    int m_moveLast;           /**< aboutTo 槽记录的源块末（闭区间）。 */
+    int m_moveDest;           /**< aboutTo 槽记录的目标插入位（移动前
+                               *   下标语义，与 moved 载荷同形）。 */
+    uint8_t m_movePending : 1; /**< aboutTo 已见、moved 未收口的在途标记
+                               *   （moved 槽收口时清零；异常时序下
+                               *   moved 无 pending 也照常映射）。 */
 } XItemSelectionModel;
 
 /* ==================== 生命周期 ==================== */
@@ -126,6 +211,11 @@ XItemSelectionModel* XItemSelectionModel_create_ex(XMemoryType memory);
  * @param col 列号（>=0）。
  * @param command XItemSelectionModelSelectionFlag 位组合。
  * @return 集合变化返回 true。
+ * @note 〔2026-11-21 开放〕本入口是**虚槽**的分派口（虚表槽
+ *       `EXItemSelectionModel_Select`，对标 Qt 的 virtual select，
+ *       qitemselectionmodel.h:153）：派生选择模型覆写该槽后，本入口
+ *       转发到派生实现；未覆写时走基类缺省（`VXItemSelectionModel_
+ *       select`，语义与提槽前逐条等价）。
  */
 bool XItemSelectionModel_select(XItemSelectionModel* self, int row, int col,
                                 int command);
@@ -202,6 +292,21 @@ bool XItemSelectionModel_clearSelection(XItemSelectionModel* self);
 bool XItemSelectionModel_rebuildSelection(XItemSelectionModel* self,
                                           const int* rows, const int* cols,
                                           int n);
+/**
+ * @brief 开关**静默窗口**（批量迁移期间不发射任何选择/当前信号）。
+ *
+ * @details 对标 Qt 持久索引迁移的静默口径：QItemSelectionModel 在
+ *          `_q_layoutChanged`（竖排提示分支 mergeRowLengths，
+ *          qitemselectionmodel.cpp:1005-1057）里**只重排 ranges 与
+ *          currentSelection、不发任何信号** ⇒ 排序（垂直重排）后
+ *          「选中的还是同一个条目」但监听者收不到选择变化。
+ *          本框架的排序迁移路径（列表/树控件 sortItems）在搬运选区与
+ *          当前索引期间置此闸 ⇒ 迁移静默、迁移完恢复。
+ *
+ * @param self  目标对象。
+ * @param quiet true=进入静默窗口；false=恢复发射。
+ */
+void XItemSelectionModel_setQuiet(XItemSelectionModel* self, bool quiet);
 /** @brief 清空选中与当前索引（对标 QItemSelectionModel::clear）。
  *
  *        语义（对齐 Qt 6.8 qitemselectionmodel.cpp:1335-1339）：
@@ -354,6 +459,15 @@ void XItemSelectionModel_reset(XItemSelectionModel* self);
  *        （XAbstractItemView）在 setModel/setSelectionModel 时负责
  *        同步两侧绑定（对标 Qt 视图创建选择模型时传入模型的链路）。
  *
+ *        [§4515 欠账② 2026-11-30] 换绑模型时同步接线 **move 族四信号**
+ *        （rows/columnsAboutToBeMoved + rows/columnsMoved，Direct）——
+ *        对标 Qt initModel 的四条连接（qitemselectionmodel.cpp:578-585，
+ *        转 triggerLayout 族私有槽）；槽内按信号载荷做选区/当前索引的
+ *        块映射迁移（Qt 由持久索引自动跟随 + layoutChanged 重建，X 无
+ *        QPersistentModelIndex 子系统 ⇒ 信号载荷驱动，通道差异登记矩
+ *        阵）。旧模型指针仍有效时先断开四条（Qt modelDestroyed /
+ *        换模型同款；deinit 亦断开）。
+ *
  *        @note 对齐 Qt 6.8.0 实测语义：**模型指针未变时为空操作**
  *        （不发射 modelChanged）；指针实际变化时先静默清空选区与当前
  *        索引（实测：setModel(nullptr) 后 hasSelection=false、
@@ -390,6 +504,11 @@ XAbstractItemModel* XItemSelectionModel_model(const XItemSelectionModel* self);
  * @param command XItemSelectionModelSelectionFlag 位组合
  *                （NoUpdate=仅改当前索引；SelectCurrent=设当前并选中）。
  * @return 无返回值。
+ * @note 〔2026-11-21 开放〕本入口是**虚槽**的分派口（虚表槽
+ *       `EXItemSelectionModel_SetCurrentIndex`，对标 Qt 的 virtual
+ *       setCurrentIndex，qitemselectionmodel.h:152）：派生选择模型覆写
+ *       该槽后，本入口转发到派生实现；未覆写时走基类缺省
+ *       （`VXItemSelectionModel_setCurrentIndex`，语义与提槽前逐条等价）。
  */
 void XItemSelectionModel_setCurrentIndex(XItemSelectionModel* self,
                                          int row, int col, int command);

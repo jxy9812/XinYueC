@@ -42,6 +42,7 @@
 #include "XObject_Protected.h"
 #include "XEvent.h"
 #include "XWindowEvent.h"
+#include "XCoreApplication.h"
 #include "XVarList.h"
 #include "XClass.h"
 #include "XContainer.h"
@@ -540,6 +541,57 @@ XQ_TEST(XDialog, parentOwnership)
     /* 父控件仍可用且几何未被对话框改动。 */
     XQ_EQ_I64(XWidget_width(parent), parentWidth);
     XClassDelete(parent);
+}
+
+/* ==================== 窗口模态阻断单源谓词（偏差收口批 2026-11-24） ======== */
+
+/** @brief XWidget_modalityBlockingTopFor 的 WindowModal 口径锁（表 A
+ *         「XDialog::open 应用模态门」偏差翻正的正面证据）：
+ *         ① 父窗被阻断；② 模态窗自身豁免；③ 异根孤窗不阻断；
+ *         ④ 可见期间改档走 setWindowModality 维护路径双向生效；
+ *         ⑤ 应用模态在册时优先且阻断一切他窗（原口径不变）；
+ *         ⑥ 隐藏出册。 */
+XQ_TEST(XDialog, windowModalBlockingPredicate)
+{
+    XWidget* a = XWidget_create(NULL, 0);  /* 父窗 */
+    XWidget* b = XWidget_create(NULL, 0);  /* 异根孤窗 */
+    XDialog* d = XDialog_create(a, 0);     /* 窗形态（init 自动叠 Dialog 位） */
+    int i;
+    XQ_REQUIRE(a != NULL && b != NULL && d != NULL);
+
+    XWidget_setWindowModality((XWidget*)d, XWindowModality_WindowModal);
+    XWidget_show((XWidget*)d);
+    for (i = 0; i < 4; ++i)
+        (void)XCoreApplication_processEvents(XEventLoop_AllEvents);
+
+    /* ①②③ 阻断矩阵 */
+    XQ_CHECK(XWidget_modalityBlockingTopFor(a) == (XWidget*)d);
+    XQ_CHECK(XWidget_modalityBlockingTopFor((XWidget*)d) == NULL);
+    XQ_CHECK(XWidget_modalityBlockingTopFor(b) == NULL);
+
+    /* ④ 可见期间改档（setVisible 同值早退不经此处 ⇒ 走 setWindowModality）。 */
+    XWidget_setWindowModality((XWidget*)d, XWindowModality_NonModal);
+    XQ_CHECK(XWidget_modalityBlockingTopFor(a) == NULL);
+    XWidget_setWindowModality((XWidget*)d, XWindowModality_WindowModal);
+    XQ_CHECK(XWidget_modalityBlockingTopFor(a) == (XWidget*)d);
+
+    /* ⑤ 应用模态优先（阻断一切他窗，原口径不变）。 */
+    XWidget_setApplicationModalWidget(b);
+    XQ_CHECK(XWidget_modalityBlockingTopFor(a) == b);
+    XQ_CHECK(XWidget_modalityBlockingTopFor((XWidget*)d) == b);
+    XWidget_setApplicationModalWidget(NULL);
+    XQ_CHECK(XWidget_modalityBlockingTopFor(a) == (XWidget*)d);
+
+    /* ⑥ 隐藏出册。 */
+    XWidget_hide((XWidget*)d);
+    for (i = 0; i < 2; ++i)
+        (void)XCoreApplication_processEvents(XEventLoop_AllEvents);
+    XQ_CHECK(XWidget_modalityBlockingTopFor(a) == NULL);
+    XQ_CHECK(XWidget_modalityBlockingTopFor(b) == NULL);
+
+    XClassDelete((XClass*)d);
+    XClassDelete(a);
+    XClassDelete(b);
 }
 
 #endif /* XGUI_ON && XWIDGET_ON && XDIALOG_ON */

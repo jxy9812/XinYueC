@@ -7,8 +7,8 @@
  *             - 状态属性：checkable/checked、down、autoRepeat、
  *               autoExclusive；
  *             - 快捷键与按钮组：setShortcut/shortcut（文本承载 + 经
- *               XShortcut 注册表登记单键绑定，激活时触发 click）、group
- *               （按钮组不透明承载）；
+ *               XShortcut 注册表登记单键绑定，激活时触发 animateClick
+ *               动画）、group（按钮组不透明承载）；
  *             - 激活行为：click、animateClick，以及鼠标/键盘按下与释放期间
  *               的状态和信号联动；
  *             - 保护虚函数：checkStateSet、nextCheckState、hitButton、以及
@@ -398,8 +398,9 @@ bool XAbstractButton_isButtonPressKey(int key);
  * @details    函数深拷贝 shortcut，不取得调用方字符串所有权；对标 Qt
  *             qabstractbutton.cpp:536-545，setShortcut 同时向 XShortcut
  *             全局注册表登记单键绑定，按键匹配命中并激活时触发本按钮
- *             click()（Qt 走 animateClick，见 qabstractbutton.cpp:917-929；
- *             本实现为同步 click，适配无定时器循环的无头/嵌入式环境）。
+ *             animateClick()（对齐 Qt 6.8.3 qabstractbutton.cpp:916-932
+ *             的 QEvent::Shortcut 分支：动画未激活时 animateClick，
+ *             即按钮被短暂按下、约 100ms 后经事件循环收尾）。
  *             只有**无修饰位的单键文本**（单字节 ASCII 字符或 "F1".."F12"）
  *             才登记绑定；含修饰位的组合（"Ctrl+S"）只保存文本承载。
  * @note       完整 QKeySequence 组合（Ctrl/Alt/Shift/Meta 修饰位）尚未
@@ -484,7 +485,11 @@ void XAbstractButton_click(XAbstractButton* self);
  * @brief      以短暂按下状态执行动画点击（对标 QAbstractButton::animateClick）。
  * @details    启用按钮会立即进入 down 状态并发射一次 pressed，随后由事件
  *             循环在约 100 毫秒后完成释放、状态切换和 clicked；重复调用
- *             会重置释放定时器，不会重复发射 pressed。
+ *             会重置释放定时器，不会重复发射 pressed。动画期间按钮被
+ *             禁用时，changeEvent 立即清 down 并发射 released（Qt
+ *             changeEvent 的 EnabledChange 分支），释放定时器到点仍按
+ *             QAbstractButtonPrivate::click 收尾（该路径无 enabled 检查，
+ *             qabstractbutton.cpp:1101-1121 → 344-375，探针实测）。
  * @param      self 待点击的按钮对象；可为 NULL，NULL 时不执行操作。
  * @return     无返回值；按钮禁用或定时器无法创建时不启动动画。
  */

@@ -41,6 +41,20 @@ bool XPlatformServices_openUrl_2(XPlatformServices* self, const char* url)
     XClassDelete(tmp);
     return ok;
 }
+bool XPlatformServices_openUrlOnce(const char* url)
+{
+    XPlatformServices* svc;
+    bool ok;
+    if (!url) return false;
+    svc = XPlatformServices_create();
+    if (!svc) return false;
+    ok = XPlatformServices_openUrl_2(svc, url);
+    /* 平台服务是**非 XClass 裸结构体**（无 vtable/m_is_heap 头），
+       走 XClass_delete_base 读越界堆标记后不释放 ⇒ 泄漏；
+       必须用 create 配对的 XPlatformServices_destroy。 */
+    XPlatformServices_destroy(svc);
+    return ok;
+}
 #endif
 
 #endif /* XGUI_ON */

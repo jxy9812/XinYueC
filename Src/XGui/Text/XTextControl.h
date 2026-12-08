@@ -15,8 +15,11 @@
  *             绝对 UTF-8 字节偏移（行内容 + 行间 '\n' 各占 1 字节），
  *             对标 QTextCursor 的绝对位置。
  *             与 Qt 的已知差异（平铺行 vs 文档模型的边界）：
- *             - 无富文本格式：QTextCharFormat 以 int 位值承载，无逐字符
- *               格式存储；HTML 走"剥标签 + 提取 <a href> 锚点"的子集；
+ *             - 无**逐字符**格式存储：QTextCharFormat 只在「当前插入格式」
+ *               上以值对象承载（setCurrentCharFormatEx /
+ *               mergeCurrentCharFormatEx，2026-11-27，逐属性 hasProperty
+ *               合并）；旧 int 位集口保留为 Bold/Italic/Underline 便捷
+ *               映射。HTML 走"剥标签 + 提取 <a href> 锚点"的子集；
  *             - Markdown（setMarkdown）经 XMarkdownParser 真解析落内部文档
  *               镜像、行模型取解析后的纯文本（= Qt 的 toPlainText 口径）；
  *               toMarkdown 无写出器，承载 setMarkdown 原文（内容变更后回退
@@ -59,6 +62,12 @@ extern "C" {
 #include "XWindowEvent.h"
 #include "XPalette.h"
 #include "XFont.h"
+/* 当前插入字符格式的值承载（XTextCharFormat，对标 QTextCharFormat）：
+   mergeCurrentCharFormat 的逐属性合并需要属性表载体（族名/字号/前景/
+   背景/显式缺省值），int 位集表达不了。内容随 XTEXTDOCUMENT_ON 裁剪
+   （XTextFormat.h 同开关）；裁剪档保留旧 int 位集口径（见 API 声明处
+   的 #if XTEXTDOCUMENT_ON）。 */
+#include "XTextFormat.h"
 
 /* XVariant 前置声明（loadResource 返回载体；定义见 XData/XVariant）。 */
 typedef struct XVariant XVariant;
@@ -159,12 +168,30 @@ typedef enum XTextControlHitTestAccuracy
 } XTextControlHitTestAccuracy;
 
 /**
- * @brief      换行开关（对标 QPlainTextEdit::LineWrapMode，数值一致）。
+ * @brief      换行模式（四值，数值与 Qt 6.8 QTextEdit::LineWrapMode 一致）。
+ * @details    Qt 6.8.3 原文：qtextedit.h:54-59
+ *             `enum LineWrapMode { NoWrap, WidgetWidth, FixedPixelWidth,
+ *             FixedColumnWidth };`
+ *             - NoWrap(0)：不折行（长行水平滚动/裁剪）。
+ *             - WidgetWidth(1)：按控件（页面）宽折行。
+ *             - FixedPixelWidth(2)：按 lineWrapColumnOrWidth 给定的**像素**
+ *               折行（对标 qtextedit.cpp:1539-1541：页面宽 =
+ *               lineWrapColumnOrWidth）。
+ *             - FixedColumnWidth(3)：按 lineWrapColumnOrWidth 给定的**字符
+ *               列数**折行（对标 qtextdocumentlayout.cpp:3507-3508 →
+ *               QTextLine::setNumColumns，qtextlayout.cpp:1652-1659：以
+ *               **字形数**为界，**不是**像素折算——本框架按同一口径实现）。
+ * @note       Qt 6.8 的 QPlainTextEdit::LineWrapMode 只有 NoWrap/WidgetWidth
+ *             两值（qplaintextedit.h:51-55，纯文本控件不提供定宽换行）；
+ *             本控制器是 XTextEdit（壳内嵌本控制器）的换行承载，故取
+ *             QTextEdit 的四值超集。
  */
 typedef enum XTextControlLineWrapMode
 {
     XTextControlLineWrap_NoWrap = 0,      /**< 不换行（长行水平滚动/裁剪）。 */
-    XTextControlLineWrap_WidgetWidth = 1  /**< 按定宽（textWidth）软换行。 */
+    XTextControlLineWrap_WidgetWidth = 1, /**< 按定宽（textWidth）软换行。 */
+    XTextControlLineWrap_FixedPixelWidth = 2, /**< 按给定像素宽折行。 */
+    XTextControlLineWrap_FixedColumnWidth = 3 /**< 按给定字符列数折行。 */
 } XTextControlLineWrapMode;
 
 /**
@@ -183,7 +210,11 @@ typedef enum XTextControlWrapMode
 /**
  * @brief      行对齐标志（数值与 Qt::AlignmentFlag 的水平子集逐一对应，
  *             可位或）。
- * @details    XTextEdit::setAlignment（Qt::Alignment）的值直接下发本控制器：
+ * @details    m_alignment 是**整篇缺省**行对齐（XTextControl_setAlignment
+ *             写入，XLineEdit 等直接使用）。Qt 的块对齐是逐块属性 ⇒
+ *             XTextEdit 壳经 XTextControl_setLineAlignmentProvider 注入
+ *             **逐行**对齐（壳侧数组，行号 = 逻辑行），几何读点按
+ *             row->line 查询；provider 缺省（NULL）时回落 m_alignment。
  *             绘制按可视行 x 偏移（Right/HCenter），光标矩形/命中/
  *             选区矩形同源消费（对齐不是"只画不动"的观感层）。
  * @note       Justify 按词间距分摊兑现两端对齐（P0-26：非末行撑满、
@@ -203,6 +234,22 @@ typedef enum XTextControlAlignmentFlag
                                              ::AlignHorizontal_Mask 同名
                                              同义，本枚举水平子集四位）。 */
 } XTextControlAlignmentFlag;
+
+/**
+ * @brief      逐行对齐 provider（可选；XTextEdit 编辑态逐行对齐的数据源）。
+ * @details    Qt 的块对齐是**块（段落）级**属性（QTextEdit::setAlignment →
+ *             QTextCursor::mergeBlockFormat，qtextedit.cpp:750-760），同一
+ *             文档不同行可以不同对齐。本控制器承载 XTextEdit 的内嵌编辑
+ *             面，单字体平铺模型没有逐块格式 ⇒ 由壳（XTextEdit）以本回调
+ *             按**逻辑行号**提供对齐值（壳侧逐行数组，见 XTextEdit.c）。
+ *             provider 为 NULL 时所有行走 m_alignment（XPlainTextEdit/
+ *             XLineEdit 等既有调用方零感知，行为逐字节不变）。
+ *             返回值为 XTextControlAlignmentFlag 位组合（Qt::Alignment 同值）。
+ * @param      ud  注册时透传的用户数据（壳传自身指针）。
+ * @param      line 逻辑行号（0 起，对标 QTextBlock 索引）。
+ * @return     该行的对齐位组合（0 视同未设，按 m_alignment 落位）。
+ */
+typedef int (*XTextControlLineAlignmentFunc)(void* ud, int line);
 
 /* ========================================================================== */
 /*                          平铺行模型数据结构                                */
@@ -234,7 +281,20 @@ typedef struct XTextControlVisualRow
     int start;  /**< 逻辑行视觉文本内起始字节（含）。 */
     int len;    /**< 可视行字节长（不含行间 '\n'/软断点占用）。 */
     int width;  /**< 可视行像素宽（与 XPainter_textWidthRange 同源度量）。 */
+    /* [SP-02B 2026-12-05 尾部追加] 行盒度量（逐可视行；对标 QTextLine
+       的 ascent/descent）：覆盖段字号大于基字体时行高按该行段内最大
+       ascent/descent 增高（Qt 逐 item 取最大值，qtextlayout.cpp:
+       1942-1965 的字体度量口径）。height/ascent 为 0 时回落 m_lineHeight/
+       m_lineAscent（未设行保持旧口径）；y 为行顶内容坐标缓存（-1=未
+       计算，重建/增量布局收尾统一赋值）。 */
+    int height; /**< 行高（像素；0=未设回落 m_lineHeight）。 */
+    int ascent; /**< 行内基线偏移（像素；0=未设回落 m_lineAscent）。 */
+    int y;      /**< 行顶内容坐标 y（-1=未计算，按行高前缀和赋值）。 */
 } XTextControlVisualRow;
+
+#if XTEXTDOCUMENT_ON
+struct XTextControlFormatSpan; /* 前向：撤销命令的段快照（定义见下）。 */
+#endif
 
 /**
  * @brief      撤销/重做命令（差量承载，对标 QTextDocument 的 undo 命令）。
@@ -242,6 +302,10 @@ typedef struct XTextControlVisualRow
  *             再插入 inserted；同 group 的命令在撤销/重做时整体回滚
  *             （对标 QTextCursor 的 edit block）。group==0 表示自动分组
  *             （连续键入/连续删除按相邻位置合并，对标 Qt 的键入分组）。
+ *             [SP-02B 2026-12-05] 另存被删/被插区间的覆盖段快照（相对
+ *             区间起点），供撤销/重做重放插入时重建格式段——Qt 的 undo
+ *             命令携带片段格式（qtextdocument_p.cpp 的 undo 项按 format
+ *             重放 insert），本子集以段快照等价承载。
  */
 typedef struct XTextControlUndoCommand
 {
@@ -249,6 +313,12 @@ typedef struct XTextControlUndoCommand
     char* inserted; /**< 插入文本（堆拷贝；无插入为 NULL）。 */
     int pos;        /**< 作用起点（文档绝对 UTF-8 字节位置）。 */
     int group;      /**< 撤销组号；0 = 自动分组。 */
+#if XTEXTDOCUMENT_ON
+    struct XTextControlFormatSpan* removedSpans; /**< 被删区段快照（拥有）。 */
+    int removedSpanCount;                        /**< 被删区段数。 */
+    struct XTextControlFormatSpan* insertedSpans; /**< 插入区段快照（拥有）。 */
+    int insertedSpanCount;                        /**< 插入区段数。 */
+#endif
 } XTextControlUndoCommand;
 
 /**
@@ -292,6 +362,77 @@ typedef struct XTextControlImValue
     char* text;     /**< 类别 3 时的 UTF-8 文本（堆拷贝，调用方释放）。 */
     XRect rect;     /**< 类别 4 时的矩形（内容坐标）。 */
 } XTextControlImValue;
+
+#if XTEXTDOCUMENT_ON
+/**
+ * @brief      编辑态字符格式覆盖段（族/号；SP-02 2026-12-05）。
+ * @details    Qt 的字符格式是**逐片段**承载（QTextCharFormat 存在文档
+ *             片段上）；QTextCursor::insertText 全量取 cursor.charFormat()
+ *             （qtextcursor.cpp:1385-1390），无选区 mergeCharFormat 只改
+ *             cursor 的插入格式（qtextcursor.cpp:1916-1929）⇒ 之后键入的
+ *             字符带该格式、既有字符一字不动。本控制器平铺行模型只有
+ *             纯 UTF-8 字节、无逐字符格式 ⇒ 以按**文档绝对字节区间**的
+ *             覆盖表承载「键入时携带的插入格式」的可见子集：
+ *             - 键入时在 xtc_editInsert 记录（当前插入格式取
+ *               m_charFormatSpec，即 Qt cursor.charFormat() 的承载）；
+ *             - setHtml/setDocument/setMarkdown 从镜像文档 fragment 派生
+ *               段（既有文档片段同样按段渲染）；
+ *             - 删除/撤销/重做在 xtc_rawRemove/xtc_rawInsert 同步平移/
+ *               裁剪；撤销命令保存段快照，重放插入时重建被撤销删除的段；
+ *             - 绘制/度量/命中按段切分字体；行高按该行段内最大字号增高
+ *               （SP-02B）。
+ *             区间 [start, start+len) 互不重叠、按 start 升序；相邻同
+ *             格式段合并。family 为堆拷贝（NULL/空 = 不覆盖）；
+ *             pointSize <= 0 = 不覆盖；weight <= 0 = 不覆盖；
+ *             italic/underline/strikeOut/overline 采用三态：0=不覆盖、
+ *             1=显式关、2=显式开（对齐 Qt QTextCharFormat 的属性
+ *             「已设/未设」，qtextformat.cpp:942-965 的 merge 只并已设键）；
+ *             前景/背景色用「has 位 + ARGB」承载（颜色 0 = 无效色 =
+ *             Qt 的 NoBrush 口径，故须独立 has 位区分「未设」与透明黑；
+ *             对齐 QTextCharFormat::setForeground/setBackground 的
+ *             ForegroundBrush/BackgroundBrush 属性，qtextformat.h:351-361、
+ *             qtextformat.cpp:811-841）。
+ */
+typedef struct XTextControlFormatSpan
+{
+    int start;        /**< 起始文档绝对 UTF-8 字节位置（含）。 */
+    int len;          /**< 区间字节长（>0）。 */
+    char* family;     /**< 字体族（堆拷贝；NULL/空 = 不覆盖）。 */
+    double pointSize; /**< 字号（磅；<=0 = 不覆盖）。 */
+    int weight;       /**< 字重（0 = 不覆盖；400/700 等 Qt QFont 权重）。 */
+    int italic;       /**< 斜体三态（0=不覆盖/1=显式关/2=显式开）。 */
+    int underline;    /**< 下划线三态（0=不覆盖/1=显式关/2=显式开）。 */
+    /* [B6 2026-12-07 尾部追加] 颜色/删除线/上划线属性面：尾部追加，
+       既有字段偏移不变（结构体布局纯尾部扩展）。 */
+    int foregroundSet;   /**< 前景色已设位（0=不覆盖 / 1=已设）。 */
+    uint32_t foreground; /**< 前景色（ARGB32；仅 foregroundSet=1 有效）。 */
+    int backgroundSet;   /**< 背景色已设位（0=不覆盖 / 1=已设）。 */
+    uint32_t background; /**< 背景色（ARGB32；仅 backgroundSet=1 有效）。 */
+    int strikeOut;       /**< 删除线三态（0=不覆盖/1=显式关/2=显式开）。 */
+    int overline;        /**< 上划线三态（0=不覆盖/1=显式关/2=显式开）。 */
+} XTextControlFormatSpan;
+
+/**
+ * @brief      格式覆盖段查询结果（回归观测/内部消费）。
+ */
+typedef struct XTextControlFormatSpanInfo
+{
+    int start;        /**< 段起始（文档绝对字节位置，含）。 */
+    int end;          /**< 段结束（排他）。 */
+    char family[64];  /**< 族名（空串 = 不覆盖）。 */
+    double pointSize; /**< 字号（<=0 = 不覆盖）。 */
+    int weight;       /**< 字重（0 = 不覆盖）。 */
+    int italic;       /**< 斜体三态（0=不覆盖/1=显式关/2=显式开）。 */
+    int underline;    /**< 下划线三态（0=不覆盖/1=显式关/2=显式开）。 */
+    /* [B6 2026-12-07] 颜色/删除线/上划线观测面（与段结构同口径）。 */
+    int foregroundSet;   /**< 前景色已设位（0=不覆盖 / 1=已设）。 */
+    uint32_t foreground; /**< 前景色 ARGB32（仅 foregroundSet=1 有效）。 */
+    int backgroundSet;   /**< 背景色已设位（0=不覆盖 / 1=已设）。 */
+    uint32_t background; /**< 背景色 ARGB32（仅 backgroundSet=1 有效）。 */
+    int strikeOut;       /**< 删除线三态（0=不覆盖/1=显式关/2=显式开）。 */
+    int overline;        /**< 上划线三态（0=不覆盖/1=显式关/2=显式开）。 */
+} XTextControlFormatSpanInfo;
+#endif /* XTEXTDOCUMENT_ON */
 
 /** @brief 声明 XTextControl 类虚函数枚举：继承 XObject（无新增虚槽）。 */
 XCLASS_DEFINE_BEGING(XTextControl)
@@ -361,8 +502,15 @@ typedef struct XTextControl
     /* ---- 软换行布局缓存（对标 QTextDocumentLayout 的可视行布局） ---- */
     int m_visualCount;           /**< 可视行数（NoWrap 时 == m_lineCount）。 */
     int m_visualCap;             /**< 可视行数组容量。 */
-    int m_lineWrapMode;          /**< 换行开关（XTextControlLineWrapMode；
-                                      默认 WidgetWidth，对标 QPlainTextEdit）。 */
+    int m_lineWrapMode;          /**< 换行模式（XTextControlLineWrapMode 0..3；
+                                      默认 WidgetWidth，对标 Qt 6.8
+                                      QTextEdit::LineWrapMode 四值
+                                      qtextedit.h:54-59——注意事实源是
+                                      QTextEdit 而非 QPlainTextEdit（后者
+                                      仅 NoWrap/WidgetWidth 两值，
+                                      qplaintextedit.h:51-55）；本控制器是
+                                      XTextEdit 壳内嵌的换行承载，故取
+                                      QTextEdit 四值超集）。 */
     int m_wordWrapMode;          /**< 断行规则（XTextControlWrapMode；默认
                                       WordWrap，对标 QTextOption::WrapMode）。 */
 
@@ -404,8 +552,9 @@ typedef struct XTextControl
     uint32_t m_textBackgroundColorOverride; /**< 文本底色覆盖（ARGB32；0=无。
                                          叠加顺序：控件背景 → 文本底色 →
                                          选区/额外选择集高亮 → 文字）。 */
-    int m_alignment;             /**< 行对齐（XTextControlAlignmentFlag 位组合；
-                                      默认 Left）。 */
+    int m_alignment;             /**< 整篇缺省行对齐（XTextControlAlignmentFlag
+                                      位组合；默认 Left）；逐行 provider 返回
+                                      0 的行按本值落位。 */
 
     /* ---- 标志位域组：原 22 个散布 bool 合并为 1 位位域（全库逐名扫描
      *      确认均无 & 取址使用，符合"位域不可取址"红线；仅 0/1 赋值与
@@ -435,15 +584,40 @@ typedef struct XTextControl
     uint8_t m_undoAvailable : 1;        /**< 上次通知的 undoAvailable 态。 */
     uint8_t m_redoAvailable : 1;        /**< 上次通知的 redoAvailable 态。 */
     uint8_t m_modified : 1;             /**< 修改标志（对标 QTextDocument::modified）。 */
+    /* [B21 定宽换行 2026-11-20 尾部追加] 换行宽度/列数（对标
+       QTextEdit::lineWrapColumnOrWidth，缺省 0）：FixedPixelWidth 模式下
+       为折行像素宽、FixedColumnWidth 模式下为每行字符列数。尾部追加，
+       不影响既有字段偏移。 */
+    int m_lineWrapColumnOrWidth;
+#if XTEXTDOCUMENT_ON
+    /* [merge-charformat 2026-11-27 尾部追加] 当前插入字符格式（对标
+       QWidgetTextControlPrivate::cursor.charFormat() 的显式状态承载）：
+       set/merge 逐属性写入（**仅状态**，不落文档/选区）。`m_charFormat`
+       仍是旧 int 口与 currentCharFormatChanged 的位集载荷：set/merge 后
+       按本字段投影更新（merge 只覆盖本次触及的键），光标移动/内容变化
+       时由文档片段派生（xtc_updateCurrentCharFormat 旧口径）。
+       持有属性表堆载荷 ⇒ init 时 XTextCharFormat_init、deinit 时
+       XTextFormat_deinit。 */
+    XTextCharFormat m_charFormatSpec;
+#endif
+    /* [text-align 2026-11-29 尾部追加] 逐行对齐 provider（可选）：非 NULL
+       时几何读点按 row->line 取该行对齐，NULL 时回落 m_alignment（既有
+       XPlainTextEdit/XLineEdit 行为零变化）。字段尾部追加，不影响既有
+       字段偏移；init 的 XMemset 已清零（缺省无 provider）。 */
+    XTextControlLineAlignmentFunc m_lineAlignFn; /**< 逐行对齐回调。 */
+    void* m_lineAlignUd; /**< provider 透传用户数据（壳指针）。 */
 
-    /* ---- Markdown 原文承载（2026-11-17 尾部追加；init 由 XMemset 整清，
-     *      另在 init 显式置 NULL 防 MSVC /RTC1 未初始化检查） ---- */
-    char* m_markdownSrc;         /**< setMarkdown 写入的原文（拥有，堆 UTF-8）。
-                                      toMarkdown 直出该原文（Qt 由文档重生成，
-                                      本框架无 Markdown 写出器）；内容任何
-                                      变更即失效（xtc_syncDocumentMirror 清），
-                                      失效后退化为纯文本导出——与
-                                      XTextEdit_setMarkdown/toMarkdown 同口径。 */
+#if XTEXTDOCUMENT_ON
+    /* [SP-02 2026-12-05 尾部追加 / SP-02B 扩面] 编辑态字符格式覆盖段表
+       （族/号/字重/斜体/下划线/前景/背景色/删除线/上划线；见
+       XTextControlFormatSpan）。内容变更与
+       撤销/重做路径维护平移/裁剪（撤销命令保存段快照，重放插入恢复）；
+       setHtml/setDocument/setMarkdown 从镜像文档 fragment 派生既有段。
+       绘制/度量/命中按段切分字体，行高按段内最大字号增高（逐行行盒）。 */
+    XTextControlFormatSpan* m_formatSpans; /**< 覆盖段数组（拥有）。 */
+    int m_formatSpanCount;                 /**< 段数。 */
+    int m_formatSpanCap;                   /**< 段数组容量。 */
+#endif
 } XTextControl;
 
 /* ========================================================================== */
@@ -527,18 +701,146 @@ void XTextControl_textCursor(const XTextControl* self, int* position, int* ancho
 
 void XTextControl_setTextInteractionFlags(XTextControl* self, int flags);
 int XTextControl_textInteractionFlags(const XTextControl* self);
+/**
+ * @brief      旧 int 位集口（**Bold/Italic/Underline 便捷映射**，
+ *             位值 0x01/0x02/0x04）。
+ * @details    历史入口：位集不是 Qt 的原生承载（Qt 收 QTextCharFormat）。
+ *             现由带 XTextCharFormat 的 Ex 三入口承载真格式合并，本组
+ *             保留为兼容映射——merge 把置位位翻译成「显式该属性为真」
+ *             并入当前格式（未置位位不动，保持原按位或语义）；set 整体
+ *             替换并把三位翻译成显式真/假；current 返回当前格式三位的
+ *             投影。族名/字号/前景背景等富属性请用 Ex 入口。
+ */
 void XTextControl_mergeCurrentCharFormat(XTextControl* self, int modifier);
 void XTextControl_setCurrentCharFormat(XTextControl* self, int format);
 int XTextControl_currentCharFormat(const XTextControl* self);
 
+#if XTEXTDOCUMENT_ON
+/**
+ * @brief      合并字符格式（对标 QWidgetTextControl::mergeCurrentCharFormat
+ *             的 QTextCharFormat 重载，qwidgettextcontrol.cpp:3082-3086
+ *             → QTextCursor::mergeCharFormat）。
+ * @details    只把 modifier 中 **hasProperty 为真**的键并入当前插入格式
+ *             （XTextFormat_merge，qtextformat.cpp:940-965：冲突 modifier
+ *             优先、无效值清键），未置键保持不变；空格式 merge 恒不改
+ *             状态。显式写入缺省值（如 fontWeight=Normal=400）也算「已
+ *             置」⇒ 可覆盖此前的粗体（Qt 同口径：属性表存在该键即已设）。
+ * @note       **选区口径（SP-05 2026-12-05 起）**：有选区时按 Qt 走
+ *             「选区落格式」——modifier 合并进选区覆盖的镜像文档片段
+ *             （XTextDocument_setCharFormatRange merge；对标
+ *             QTextCursor::mergeCharFormat 的 setCharFormat(MergeFormat)，
+ *             qtextcursor.cpp:1917-1932），随后按光标处文档格式派生位集并
+ *             通知（updateCurrentCharFormat 口径）。**有界差异**：本控制器
+ *             的平铺行模型无逐字符格式，镜像文档在内容变更时会按纯文本
+ *             重建（xtc_syncDocumentMirror）⇒ 落下的格式只在下一次内容
+ *             变更前可查，且平铺视图不渲染它；无选区仍只改当前插入格式。
+ *             modifier 的类型位不是 CharFormat 时按 Qt QTextFormat::merge
+ *             的「type 不同直接返回」处理（qtextformat.cpp:942-943：
+ *             不改状态）。
+ * @param      self 目标控件；NULL 无操作。
+ * @param      modifier 待合并格式（借用；NULL 无操作）。
+ */
+void XTextControl_mergeCurrentCharFormatEx(XTextControl* self,
+                                           const XTextCharFormat* modifier);
+
+/**
+ * @brief      设置当前插入字符格式（对标 setCurrentCharFormat(
+ *             const QTextCharFormat&)，qwidgettextcontrol.cpp:3089-3093）。
+ * @details    整体替换状态（非逐属性合并）：旧格式的全部属性键被丢弃；
+ *             `m_charFormat` 位集随之按新格式重算。
+ * @param      self 目标控件；NULL 无操作。
+ * @param      format 新格式（借用；NULL 无操作）。
+ */
+void XTextControl_setCurrentCharFormatEx(XTextControl* self,
+                                         const XTextCharFormat* format);
+
+/**
+ * @brief      取当前插入字符格式（对标 currentCharFormat()：
+ *             `cursor.charFormat()` 的副本，qwidgettextcontrol.cpp:
+ *             3096-3100）。
+ * @warning    out 必须是**已初始化**的格式（XTextCharFormat_make /
+ *             XTextCharFormat_init）；返回值拷贝进 out 后由调用方
+ *             XTextFormat_deinit 释放。out 为 NULL 时无操作。
+ * @param      self 目标控件；NULL 时把 out 置为空字符格式。
+ * @param      out 输出格式。
+ */
+void XTextControl_currentCharFormatEx(const XTextControl* self,
+                                      XTextCharFormat* out);
+
+/**
+ * @brief      只合并**插入格式**（不落选区；SP-02 2026-12-05）。
+ * @details    QWidgetTextControl::mergeCurrentCharFormat 在**无选区**时走
+ *             QTextCursor::mergeCharFormat 的空选区分支，只写 cursor 的
+ *             currentCharFormat（qtextcursor.cpp:1916-1929）——它决定**后续
+ *             键入**携带的格式。本入口是 mergeCurrentCharFormatEx 的
+ *             「恒无选区」版本：无论当前有无选区都只并入 m_charFormatSpec，
+ *             供壳在无选区 setFontFamily/setFontPointSize 时把族/号写进
+ *             插入格式（XTextEdit 的编辑态单字体镜像不得整篇改既有文本）。
+ * @param      self 目标控件；NULL 无操作。
+ * @param      modifier 待合并格式（借用；NULL/非 CharFormat/空属性无操作）。
+ */
+void XTextControl_mergeInsertCharFormatEx(XTextControl* self,
+                                          const XTextCharFormat* modifier);
+
+/**
+ * @brief      查询 position 所在编辑态格式覆盖段（族/号/字重/斜体/
+ *             下划线；回归观测）。
+ * @details    position 为文档绝对 UTF-8 字节偏移；仅当该字节落在某覆盖段
+ *             的 [start, end) 内返回 true，并（out 非 NULL 时）填出段区间
+ *             与格式属性（族/号/字重 0=未覆盖、斜体/下划线三态 0/1/2）。
+ *             用于验证「无选区 setFontFamily/setFontPointSize/setFontWeight
+ *             后键入字符按新格式渲染」与「setHtml/setDocument 的既有文档
+ *             片段按段渲染」的内部格式段（离屏像素之外的观测点）。
+ * @param      self 目标控件；NULL 返回 false。
+ * @param      position 文档绝对字节位置。
+ * @param      out 输出（借用，调用方提供栈存储；NULL 允许）。
+ * @return     true=position 在覆盖段内。
+ */
+bool XTextControl_formatSpanAt(const XTextControl* self, int position,
+                               XTextControlFormatSpanInfo* out);
+
+/**
+ * @brief      当前编辑态格式覆盖段条数（回归观测）。
+ * @param      self 目标控件；NULL 返回 0。
+ */
+int XTextControl_formatSpanCount(const XTextControl* self);
+#endif /* XTEXTDOCUMENT_ON */
+
 /**
  * @brief      从光标处查找（对标 find(exp, options)）。
  * @details    支持 FindBackward/FindCaseSensitively/FindWholeWords；命中后
- *             选区即命中串并移动光标（Qt 语义）。正则版 find(QRegularExpression)
- *             无 XGui 对应类型，见差异清单。
+ *             选区即命中串并移动光标（Qt 语义）。正则版见
+ *             XTextControl_findRegex（对应 QTextDocument::find 的
+ *             QRegularExpression 重载）。
  * @return     命中返回 true（选区已置为命中串）。
  */
 bool XTextControl_find(XTextControl* self, const char* exp, int options);
+
+/**
+ * @brief      从光标处按正则查找（对标 QTextDocument::find(
+ *             const QRegularExpression&, int, FindFlags) 的控制器层承载）。
+ * @details    pattern 为 UTF-8 正则（PCRE2 语法，框架 XRegularExpression）；
+ *             flags 与 XTextControl_find 同义。大小写口径逐字对齐 Qt 6.8.3
+ *             qtextdocument.cpp:1521-1525：**flags 覆盖 pattern 自带选项**
+ *             ——未置 FindCaseSensitively 时并上 CaseInsensitiveOption，
+ *             置位时剥掉该选项（Qt 源码 `expression.setPatternOptions(
+ *             expr.patternOptions() |/-~ CaseInsensitiveOption)`）。
+ *             FindWholeWords 按命中两侧字符判词边界；FindBackward 取
+ *             「起点严格小于 from 的最后一个匹配」（Qt 反向入口先 --pos
+ *             再 lastIndexOf，等价口径）。
+ *             内部位置空间是控制器 UTF-8 字节（正则匹配偏移按 UTF-16
+ *             码元换算，BMP 1/补充平面 2，与 Qt 的 QString 下标同单位）；
+ *             命中后与 XTextControl_find 同款落选区 + ensureCursorVisible
+ *             + 旧/新选区重绘。非法 pattern 恒不命中（Qt
+ *             `if (!expr.isValid()) return QTextCursor();`）
+ * @param      self 目标控件；NULL 返回 false。
+ * @param      pattern UTF-8 正则；NULL/空串返回 false。
+ * @param      options XTextControlFindFlag 位组合。
+ * @return     命中返回 true（选区已置为命中串）；未命中/正则子系统裁剪
+ *             （XRegularExpression_ON=0）返回 false。
+ */
+bool XTextControl_findRegex(XTextControl* self, const char* pattern,
+                            int options);
 
 char* XTextControl_toPlainText(const XTextControl* self);
 char* XTextControl_toHtml(const XTextControl* self);
@@ -547,10 +849,12 @@ char* XTextControl_toHtml(const XTextControl* self);
  * @details    Qt 侧为 `document()->toMarkdown(features)`，缺省档
  *             MarkdownDialectGitHub（`qwidgettextcontrol.cpp:3188-3190`、
  *             声明 `qwidgettextcontrol_p.h:95`）——按文档结构**重生成**标记。
- *             本框架无 Markdown 写出器（XMarkdownParser 只有导入半程），
- *             按 `XTextEdit_toMarkdown` 的既有项目口径承载：setMarkdown
- *             记下的原文直出；内容经编辑/重置后原文失效，退化为纯文本
- *             导出（纯文本本身是合法 Markdown 文档）。
+ *             本实现同口径：委托 `XTextDocument_toMarkdown`（真序列化，
+ *             GitHub 档输出形态，已与本机 Qt 6.8.0 探针逐字节对拍，见
+ *             XTextDocumentApiAlignTest.c markdownRoundTrip）。setMarkdown
+ *             后文档承载解析结果 ⇒ 序列化带标记；内容经编辑/重置后
+ *             xtc_syncDocumentMirror 按纯文本重建文档 ⇒ 序列化退化为
+ *             纯文本块形态（块间/尾部双换行，与 Qt「文档即真源」同构）。
  * @param      self 目标控件；可为 NULL。
  * @return     堆分配 UTF-8；调用方 `XFree_System` 释放（self 为 NULL 时空串）。
  */
@@ -676,6 +980,22 @@ void XTextControl_setLineWrapMode(XTextControl* self, int mode);
  */
 int XTextControl_lineWrapMode(const XTextControl* self);
 /**
+ * @brief      设置换行宽度/列数（对标 QTextEdit::setLineWrapColumnOrWidth）。
+ * @details    语义随换行模式：FixedPixelWidth 下为折行像素宽、
+ *             FixedColumnWidth 下为每行字符列数；其余模式仅存储不参与
+ *             折行计算（对标 Qt：值只被 relayoutDocument 消费）。
+ *             变更后失效布局缓存并发射 documentSizeChanged/updateRequest
+ *             （对标 qtextedit.cpp:2551-2557 的 relayoutDocument）。
+ * @param      self 目标控制器；NULL 直接返回。
+ * @param      w    像素宽或列数（可为负，Qt 原样保存）。
+ */
+void XTextControl_setLineWrapColumnOrWidth(XTextControl* self, int w);
+/**
+ * @brief      读取换行宽度/列数（对标 QTextEdit::lineWrapColumnOrWidth）。
+ * @return     存储值（缺省 0）。
+ */
+int XTextControl_lineWrapColumnOrWidth(const XTextControl* self);
+/**
  * @brief      设置断行规则（对标 QTextOption::setWrapMode）。
  * @details    WordWrap（默认）/Anywhere/WordBoundaryOrAnywhere 生效；
  *             NoWrap/ManualWrap 等同关闭软换行。通知路径同 setLineWrapMode。
@@ -771,7 +1091,7 @@ void XTextControl_setTextBackgroundColor(XTextControl* self, uint32_t color);
 /** @brief 读取文本底色覆盖（0 = 无）。 */
 uint32_t XTextControl_textBackgroundColor(const XTextControl* self);
 /**
- * @brief      设置行对齐（XTextEdit::setAlignment 下发；数值同 Qt::Alignment）。
+ * @brief      设置行对齐（数值同 Qt::Alignment；整篇缺省对齐）。
  * @details    仅水平子集参与绘制：Left（默认）/Right/HCenter 按可视行宽与
  *             textWidth 的余量做 x 偏移；光标矩形、命中测试、选区矩形
  *             同源消费（对齐后点击/光标位置仍与所见一致）。
@@ -781,13 +1101,45 @@ uint32_t XTextControl_textBackgroundColor(const XTextControl* self);
  *             paragraph"；且仅在水平位恰为 AlignJustify 时分摊
  *             （:2443 恰等比较，Right|Justify 等组合位按其它位落位）；
  *             绘制/光标/命中/选区同源消费。
+ *             **逐行 provider 存在时本值为回退缺省**（provider 返回 0 的
+ *             行按本值落位），逐行值优先（Qt 的块级对齐在 XTextEdit 壳
+ *             侧由逐行数组承载，见 XTextEdit_setAlignment）。
  * @param      self 目标控件；NULL 无操作。
  * @param      alignment XTextControlAlignmentFlag 位组合（Qt::Alignment 同值）。
  * @return     无返回值。
  */
 void XTextControl_setAlignment(XTextControl* self, int alignment);
-/** @brief 读取行对齐（默认 XTextControlAlign_Left）。 */
+/** @brief 读取整篇缺省行对齐（默认 XTextControlAlign_Left）。 */
 int XTextControl_alignment(const XTextControl* self);
+
+/**
+ * @brief      注册/注销逐行对齐 provider（XTextEdit 编辑态逐行对齐）。
+ * @details    回调按**逻辑行号**返回该行对齐（XTextControlLineAlignmentFunc）。
+ *             provider 非 NULL 时 4 个几何读点（行起笔偏移 / justify 行
+ *             判定 / 覆盖模式光标字胞 / 上述读点的全部几何消费方：绘制
+ *             推进、光标矩形、命中、选区矩形）一律按 row->line 查询；返回
+ *             0 或行号越界时回落 m_alignment。fn 为 NULL 即注销（回落
+ *             m_alignment，行为与注册前逐字节一致）。
+ *             注册/注销只影响行起笔 x，布局缓存（折行宽/行高）不失效，
+ *             发一次重绘请求 + microFocusChanged（与 setAlignment 同拍）。
+ * @param      self 目标控件；NULL 无操作。
+ * @param      fn   逐行对齐回调；NULL = 注销。
+ * @param      ud   回调透传用户数据（借用，生命周期由注册方保证）。
+ * @return     无返回值。
+ */
+void XTextControl_setLineAlignmentProvider(XTextControl* self,
+                                           XTextControlLineAlignmentFunc fn,
+                                           void* ud);
+
+/**
+ * @brief      读取第 line 行的**有效**对齐（provider 优先，回落 m_alignment）。
+ * @details    与几何读点同一判定（xtc_lineAlignmentOf），供测试/调用方
+ *             核对逐行对齐而不反推像素。越界行按 m_alignment 返回。
+ * @param      self 目标控件；NULL 返回 AlignLeft。
+ * @param      line 逻辑行号（0 起）。
+ * @return     该行对齐位组合（恒非 0，至少 Left）。
+ */
+int XTextControl_lineAlignment(const XTextControl* self, int line);
 
 /* ========================================================================== */
 /*                          编辑槽（对标 public slots）                       */
@@ -869,7 +1221,8 @@ void XTextControl_processEvent(XTextControl* control, XEvent* event);
  *             → 选区高亮（Highlight 背景 + HighlightedText 前景两段式文本）
  *             → 额外选择集 → 正文（m_textColorOverride 优先，锚点 Link 色
  *             与选区 HighlightedText 仍按语义色）→ 锚点下划线 / IME preedit
- *             下划线 / 闪烁光标。行 x 偏移由 m_alignment 决定（Left/Right/
+ *             下划线 / 闪烁光标。行 x 偏移按**所属逻辑行**的对齐决定
+ *             （逐行 provider 优先，NULL 时回落 m_alignment；Left/Right/
  *             HCenter；Justify 非末行按词距分摊撑满）。rect 非 NULL 时先做交集裁剪。
  * @param      self 目标控件；NULL 时无操作。
  * @param      painter 绘制器（XGui XPainter 体系）；NULL 时无操作。

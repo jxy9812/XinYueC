@@ -40,8 +40,13 @@
 #include "XLineEdit.h"
 #include "XDateTime.h"
 #include "XWidget.h"
+#include "XWidget_Protected.h" /* [局部刷新 2026-11-22] 离屏重定向注入。 */
 #include "XObject.h"
 #include "XString.h"
+#include "XImage.h"            /* 部分 PAINT 像素比对画布。 */
+#if XWINDOWEVENT_ON
+#include "XWindowEvent.h"      /* XPaintEvent 注入。 */
+#endif
 
 #include <stdio.h>
 
@@ -671,6 +676,266 @@ XQ_TEST(XDateTimeEdit, stepBySectionDigits)
               XAbstractSpinBoxStepEnabledFlag_StepUpEnabled |
               XAbstractSpinBoxStepEnabledFlag_StepDownEnabled);
     XAbstractSpinBox_setWrapping((XAbstractSpinBox*)e, false);
+
+    XClassDelete((XClass*)e);
+}
+
+/* ==================== 局部刷新：PAINT 矩形消费 ==================== */
+
+#if XWINDOWEVENT_ON && XPAINTER_CLIP_ON
+
+/** @brief 把日期时间编辑的一帧画到调用方画布（dirty=NULL 表示整控件）。
+ *  @details 与 XTreeWidgetAlignTest.c / XScrollBarAlignTest.c 的
+ *           `*_testPaintInto` 同式：把画布挂成控件的离屏重定向目标后
+ *           直派 paintEvent。 */
+static void xqdt_testPaintInto(XDateTimeEdit* edit, XImage* image,
+                               const XRect* dirty)
+{
+    XWidget* w = (XWidget*)edit;
+    XImage* savedTarget;
+    XPoint savedOrigin;
+    XRect full;
+    XRegion region;
+    XPaintEvent pe;
+    if (!edit || !image) return;
+    XRect_init(&full, 0, 0, XWidget_width(w), XWidget_height(w));
+    XRegion_init(&region);
+    XRegion_addRect(&region, dirty ? dirty : &full);
+    XPaintEvent_init(&pe, XEVENT_TYPE_PAINT, &region);
+    savedTarget = w->m_offscreenTarget;
+    savedOrigin = w->m_offscreenOrigin;
+    w->m_offscreenTarget = image;
+    w->m_offscreenOrigin.x = 0;
+    w->m_offscreenOrigin.y = 0;
+    XWidget_paintEvent_base(w, (XEvent*)&pe);
+    w->m_offscreenTarget = savedTarget;
+    w->m_offscreenOrigin = savedOrigin;
+    XClassDeinit((XClass*)&pe);
+    XRegion_deinit(&region);
+}
+
+/** @brief 新建画布并整体填底色（ARGB32 预乘）。 */
+static XImage* xqdt_testCanvas(int w, int h, uint32_t fill)
+{
+    XImage* img;
+    if (w <= 0 || h <= 0) return NULL;
+    img = XImage_create_ex(XCLASS_DEFAULT_MEMORY_TYPE);
+    if (!img) return NULL;
+    if (!XImage_reinit_ex(img, w, h, XImageFormat_ARGB32_Premultiplied)) {
+        XClassDelete((XClass*)img);
+        return NULL;
+    }
+    XImage_fillRect(img, NULL, fill);
+    return img;
+}
+
+/** @brief 两画布同尺寸时，rect 内逐像素差异数（越界部分按裁剪计）。 */
+static int xqdt_testDiffInRect(const XImage* a, const XImage* b,
+                               const XRect* rect)
+{
+    int x;
+    int y;
+    int x0;
+    int y0;
+    int x1;
+    int y1;
+    int diff = 0;
+    if (!a || !b || !rect) return -1;
+    if (XImage_width(a) != XImage_width(b) ||
+        XImage_height(a) != XImage_height(b))
+        return -1;
+    x0 = rect->x < 0 ? 0 : rect->x;
+    y0 = rect->y < 0 ? 0 : rect->y;
+    x1 = rect->x + rect->width;
+    y1 = rect->y + rect->height;
+    if (x1 > XImage_width(a)) x1 = XImage_width(a);
+    if (y1 > XImage_height(a)) y1 = XImage_height(a);
+    for (y = y0; y < y1; ++y) {
+        for (x = x0; x < x1; ++x) {
+            if (XImage_pixel(a, x, y) != XImage_pixel(b, x, y)) ++diff;
+        }
+    }
+    return diff;
+}
+
+/** @brief rect 外与底色 fill 不同的像素数（脏区外不落墨的判据）。 */
+static int xqdt_testPixelsOutside(const XImage* img, const XRect* rect,
+                                  uint32_t fill)
+{
+    int x;
+    int y;
+    int diff = 0;
+    if (!img || !rect) return -1;
+    for (y = 0; y < XImage_height(img); ++y) {
+        for (x = 0; x < XImage_width(img); ++x) {
+            if (rect->x <= x && x < rect->x + rect->width &&
+                rect->y <= y && y < rect->y + rect->height)
+                continue;
+            if (XImage_pixel(img, x, y) != fill) ++diff;
+        }
+    }
+    return diff;
+}
+
+/** @brief 部分 PAINT 矩形 == 整幅绘制（脏区内逐像素、脏区外不落墨）。
+ *  @details 锁定弹层态（calendarPopup=true，本控件 paintEvent 自绘
+ *           框/编辑区/箭头）的 PAINT 矩形契约：
+ *           ① 箭头列（箭头线 + 右框线）整条脏；
+ *           ② 上/下/左框线窄脏区；
+ *           ③ 编辑区中心小块（样式路径 CC_ComboBox 填编辑区底）；
+ *           ④ 整幅全脏。
+ *           分段文本与分段选中高亮由内嵌 XLineEdit 子件自绘（各自
+ *           收自己的 PAINT 区域），不在本控件 paintEvent 内；上下双箭头
+ *           只在非弹层态（Base 绘制路径）。缺省样式下走样式整段分支，
+ *           无样式回退分支按同一「参数/顺序不变 + 裁剪收口」契约实现。 */
+XQ_TEST(XDateTimeEdit, partialPaintConsumesPaintRect)
+{
+    const uint32_t kSentinel = 0xFF123456u;
+    const int W = 220;
+    const int H = 28;
+    XDateTimeEdit* edit = XDateTimeEdit_create(NULL, 0);
+    XImage* full;
+    XImage* part;
+    XRect dirty;
+    XRect sub;
+
+    XQ_REQUIRE(edit != NULL);
+    XWidget_resize((XWidget*)edit, W, H);
+    XDateTimeEdit_setCalendarPopup(edit, true);
+    XQ_CHECK(XDateTimeEdit_calendarPopup(edit));
+
+    /* ① 基线：整幅绘制（dirty=NULL）。 */
+    full = xqdt_testCanvas(W, H, kSentinel);
+    XQ_REQUIRE(full != NULL);
+    xqdt_testPaintInto(edit, full, NULL);
+
+    /* ② 右侧箭头列整条（箭头线 + 右框线所在列）。 */
+    XRect_init(&dirty, W - 16, 0, 16, H);
+    part = xqdt_testCanvas(W, H, kSentinel);
+    XQ_REQUIRE(part != NULL);
+    xqdt_testPaintInto(edit, part, &dirty);
+    XQ_EQ_I64(xqdt_testDiffInRect(full, part, &dirty), 0);
+    XQ_EQ_I64(xqdt_testPixelsOutside(part, &dirty, kSentinel), 0);
+    XClassDelete((XClass*)part);
+
+    /* ③ 上框线整条。 */
+    XRect_init(&sub, 0, 0, W, 1);
+    part = xqdt_testCanvas(W, H, kSentinel);
+    XQ_REQUIRE(part != NULL);
+    xqdt_testPaintInto(edit, part, &sub);
+    XQ_EQ_I64(xqdt_testDiffInRect(full, part, &sub), 0);
+    XQ_EQ_I64(xqdt_testPixelsOutside(part, &sub, kSentinel), 0);
+    XClassDelete((XClass*)part);
+
+    /* ④ 编辑区中心小块（样式 CC_ComboBox 的编辑区底；无样式回退为 Base
+     *    底填充）。 */
+    XRect_init(&sub, 50, 8, 60, 12);
+    part = xqdt_testCanvas(W, H, kSentinel);
+    XQ_REQUIRE(part != NULL);
+    xqdt_testPaintInto(edit, part, &sub);
+    XQ_EQ_I64(xqdt_testDiffInRect(full, part, &sub), 0);
+    XQ_EQ_I64(xqdt_testPixelsOutside(part, &sub, kSentinel), 0);
+    XClassDelete((XClass*)part);
+
+    /* ⑤ 左下角跨界小块（左框线 + 下框线）。 */
+    XRect_init(&sub, 0, H - 4, 10, 4);
+    part = xqdt_testCanvas(W, H, kSentinel);
+    XQ_REQUIRE(part != NULL);
+    xqdt_testPaintInto(edit, part, &sub);
+    XQ_EQ_I64(xqdt_testDiffInRect(full, part, &sub), 0);
+    XQ_EQ_I64(xqdt_testPixelsOutside(part, &sub, kSentinel), 0);
+    XClassDelete((XClass*)part);
+
+    /* ⑥ 左框线整条（1px 宽窄脏区）。 */
+    XRect_init(&sub, 0, 0, 1, H);
+    part = xqdt_testCanvas(W, H, kSentinel);
+    XQ_REQUIRE(part != NULL);
+    xqdt_testPaintInto(edit, part, &sub);
+    XQ_EQ_I64(xqdt_testDiffInRect(full, part, &sub), 0);
+    XQ_EQ_I64(xqdt_testPixelsOutside(part, &sub, kSentinel), 0);
+    XClassDelete((XClass*)part);
+
+    /* ⑦ 整幅全脏：与基线逐像素一致（裁剪到整控件不改变结果）。 */
+    XRect_init(&dirty, 0, 0, W, H);
+    part = xqdt_testCanvas(W, H, kSentinel);
+    XQ_REQUIRE(part != NULL);
+    xqdt_testPaintInto(edit, part, &dirty);
+    XQ_EQ_I64(xqdt_testDiffInRect(full, part, &dirty), 0);
+    XQ_EQ_I64(xqdt_testPixelsOutside(part, &dirty, kSentinel), 0);
+    XClassDelete((XClass*)part);
+
+    XClassDelete((XClass*)full);
+    XClassDelete((XClass*)edit);
+}
+
+#endif /* XWINDOWEVENT_ON && XPAINTER_CLIP_ON */
+
+/** @brief Jalali（波斯历 / Solar Hijri）驱动 setCalendar 的渲染/解析/步进
+ *         （2026-11-27，对齐 QDateTimeEdit::setCalendar + QDateTimeParser
+ *         的 calendar 口径，qdatetimeedit.cpp:326-338/:1452-1456，
+ *         qdatetimeparser.cpp:60-69/127-210/227-263）。
+ * @details 期望值全部取自本机 Qt 6.8.0 offscreen 探针（QDateTimeEdit，
+ *          displayFormat "yyyy/M/d HH:mm"，值 = 公历 2024-01-15 12:00）：
+ *          - setCalendar(Jalali) ⇒ "1402/10/25 12:00"
+ *            （QCalendar Jalali：2024-01-15 = 1402-10-25）；
+ *          - 月段 stepBy(+1) ⇒ "1402/11/25 12:00"；
+ *          - 年段 stepBy(+1) ⇒ "1403/11/25 12:00"；
+ *          - 日段 stepBy(+10) ⇒ 1403-11 只有 30 天 ⇒ "1403/11/30 12:00"；
+ *          - 切回公历 ⇒ "2025/2/18 12:00"（1403-11-30 的绝对日）。
+ *          这些数字只能由「按该历法取段值 + 按该历法折回」得到：仍按公历
+ *          解释时上面每一条都会显示 2024/1/15 一类的原值。 */
+XQ_TEST(XDateTimeEdit, calendarJalaliPipeline)
+{
+    XDateTimeEdit* e = XDateTimeEdit_create(NULL, 0);
+    XDateTime v = XDateTime_create();
+    XCalendar jal = XCalendar_create_system(XCalendarSystem_Jalali);
+    XCalendar back;
+    char buf[16];
+    XQ_REQUIRE(e != NULL);
+    XQ_REQUIRE(XCalendar_isValid(&jal));
+
+    XQ_CHECK(XDateTime_setDate(&v, XDate_create_date(2024, 1, 15)));
+    XQ_CHECK(XDateTime_setTime(&v, XTime_create_time(12, 0, 0, 0)));
+    XDateTimeEdit_setDateTime(e, &v);
+    XQ_EQ_STR(XAbstractSpinBox_text((XAbstractSpinBox*)e), "2024/1/15 12:00");
+
+    /* setCalendar(Jalali)：落值 + calendar() 读回 + 按新历法重渲染。 */
+    XDateTimeEdit_setCalendar(e, &jal);
+    back = XDateTimeEdit_calendar(e);
+    XQ_CHECK(XCalendar_isValid(&back));
+    XQ_EQ_I64(XCalendar_system(&back), (int)XCalendarSystem_Jalali);
+    XQ_EQ_STR(XAbstractSpinBox_text((XAbstractSpinBox*)e), "1402/10/25 12:00");
+
+    /* 分段文本同源：年/月/日都取 Jalali 字段（getDigit 的 calendar 口径）。 */
+    xq_dt_sectionText(e, (int)XDateTimeEditSection_YearSection, buf, sizeof(buf));
+    XQ_EQ_STR(buf, "1402");
+    xq_dt_sectionText(e, (int)XDateTimeEditSection_MonthSection, buf, sizeof(buf));
+    XQ_EQ_STR(buf, "10");
+    xq_dt_sectionText(e, (int)XDateTimeEditSection_DaySection, buf, sizeof(buf));
+    XQ_EQ_STR(buf, "25");
+
+    /* 月段步进：1402-10-25 +1 月 ⇒ 1402-11-25（Qt 探针）。 */
+    XDateTimeEdit_setCurrentSection(e, (int)XDateTimeEditSection_MonthSection);
+    XAbstractSpinBox_stepBy_base((XAbstractSpinBox*)e, 1);
+    XQ_EQ_STR(XAbstractSpinBox_text((XAbstractSpinBox*)e), "1402/11/25 12:00");
+
+    /* 年段步进：+1 年 ⇒ 1403-11-25（Qt 探针；1403 闰年不影响该日）。 */
+    XDateTimeEdit_setCurrentSection(e, (int)XDateTimeEditSection_YearSection);
+    XAbstractSpinBox_stepBy_base((XAbstractSpinBox*)e, 1);
+    XQ_EQ_STR(XAbstractSpinBox_text((XAbstractSpinBox*)e), "1403/11/25 12:00");
+
+    /* 日段绝对上限取**该历法当月天数**：1403-11 只有 30 天 ⇒ 25+10 钳到
+     * 30（Qt 探针 "1403/11/30 12:00"；按公历 31 天会落 1403-11-31 无效）。 */
+    XDateTimeEdit_setCurrentSection(e, (int)XDateTimeEditSection_DaySection);
+    XAbstractSpinBox_stepBy_base((XAbstractSpinBox*)e, 10);
+    XQ_EQ_STR(XAbstractSpinBox_text((XAbstractSpinBox*)e), "1403/11/30 12:00");
+
+    /* 换历法不改儒略日承载：切回公历同一绝对日 = 2025-02-18（Qt 探针）。 */
+    {
+        XCalendar g = XCalendar_create();
+        XDateTimeEdit_setCalendar(e, &g);
+    }
+    XQ_EQ_STR(XAbstractSpinBox_text((XAbstractSpinBox*)e), "2025/2/18 12:00");
 
     XClassDelete((XClass*)e);
 }

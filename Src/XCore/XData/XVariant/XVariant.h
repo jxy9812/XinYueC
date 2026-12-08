@@ -66,6 +66,27 @@ XVariant* XVariant_create_move(XVariant* move);
 * @param data: 初始化数据（会被拷贝）
 * @param dataSize: 数据大小
 * @param type: 数据类型（XVariantType）
+*
+* @par 栈对象守卫（2026-11-17 B3 批，与 XTextFormat 的类型白名单同型）
+* 判据（三条**同时**成立才认定 var 是本类已初始化对象，旧 m_data 归本类
+* 托管、可以释放）：
+*   ① `m_class.m_vtable` 精确等于 `XVariant_class_init()` 的虚表；
+*   ② `m_type` 在类型白名单 `0..XVariantType_User`（含 User=37）内；
+*   ③ `m_data == NULL || m_dataSize > 0`（「有大小无指针」不是正常形态：
+*      init 分配失败会把 dataSize 归零，deinit 会留下 m_data==NULL/
+*      dataSize>0，两者都满足本式）。
+* 任一条不成立（未清零的栈变量、同址复用的其它结构残值、0xA5/0xFF 填充、
+* 伪造的「虚表真 + m_type/dataSize 垃圾」毒对象）⇒ 先整块
+* `memset(var, 0, sizeof(XVariant))` 再按全新对象初始化，**不释放任何
+* 指针**。三条都成立（正常对象重复 init、分配失败后重试、deinit 后重 init）
+* ⇒ 先 `XFree_System` 旧 `m_data` 再初始化（防泄漏契约不变）。
+*
+* **不做的事**：不校验 `m_data` 指向的内存是否合法——`m_data` 非 NULL 且
+* `m_dataSize > 0` 但地址非法的形态，在不引入未定义行为的前提下无法识别；
+* 守卫只按「虚表 + 类型 + 指针/大小一致性」挡住栈垃圾被当成已初始化对象
+* 而误 free，不做地址合法性校验、也不接管/改写调用方传入的 data。
+* @note User 类型（37）合法可用：它没有 XVariantTypeOps 表，按裸字节
+*       memcpy / XFree_System；38 及以上判无效（守卫按全新对象处理）。
 */
 void XVariant_init(XVariant* var, void* data, size_t dataSize, int type);
 /**
@@ -493,6 +514,24 @@ void* XVariant_data(XVariant* var);
 size_t XVariant_dataSize(XVariant* var);
 /**
  * @brief 将外部数据对象直接交给 Variant 管理。
+ * @details **接管语义**（成功后由 Variant 负责外部数据的生命周期：不复制、
+ *          不再释放外部块）。目标状态分三种（2026-11-18 B4 批根修，判据与
+ *          `XVariant_init`/`XVariant_copy`/`XVariant_move` 同源的
+ *          `xvariant_isInited` 三条件：虚表精确等于 XVariant 虚表 +
+ *          m_type 在白名单 0..User(=37) 内 + (m_data==NULL || m_dataSize>0)）：
+ *          ① **未初始化**（全新栈对象 / 毒对象 / 同址残值）⇒ 整块清零后
+ *             直接接管，**不释放任何指针**（m_data 可能是栈垃圾或野指针）；
+ *             但**类头位按「虚表身份」保全**——目标虚表就是 XVariant 虚表
+ *             时保留 `m_is_heap`（堆壳归属位）与 `m_memory`（内存方法），
+ *             免得整块清零把「谁负责释放这个壳」也抹掉（比照
+ *             `XImage_init` 的同款保全写法）；
+ *          ② **已初始化** ⇒ 先按旧载荷释放（旧类型 ops->deinit + 释放托管
+ *             块），再接管外部数据；
+ *          ③ **同一指针自接管**（m_data == data）⇒ 只更新大小与类型，
+ *             不释放也不重取。
+ * @note ① 支路不释放旧载荷（该形态的载荷大小不可知 ⇒ 不可安全释放），
+ *       与 init/copy/move 的同形态处理一致；库内已不再产生该形态
+ *       （`XVariant_setValue_null` 现会释放旧载荷并归零）。
  * @param var 目标 Variant；不能为 NULL。
  * @param data 外部数据对象；成功后由 Variant 负责其生命周期。
  * @param dataSize 数据大小，单位为字节。

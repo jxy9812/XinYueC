@@ -93,6 +93,17 @@ XImage* XImage_create_ex(XMemoryType memory);
 
 /**
  * @brief      初始化 XImage 实例（创建空图像）
+ * @details    **就地重置语义**：本函数清空像素数据并重置虚表，但**不改变
+ *             「谁负责释放这个壳」**——目标若已经是一个本类已初始化对象
+ *             （虚表精确等于 XImage 虚表），保留它的堆壳归属位
+ *             （`Class_IsHeap`）与内存方法（`Class_Memory`）；全新栈对象
+ *             或未初始化存储（虚表是垃圾）则照旧整块清零（归属位归 0）。
+ *             旧实现无条件整块清零，把归属位一并抹掉 ⇒ 任何「在调用方对象
+ *             上重置数据」的转换（如 `XPixmap_toImage`）都会让**堆** XImage
+ *             的归属位归零 ⇒ 调用方 `XClassDelete` 只析构不释放壳 ⇒
+ *             每次转换净漏 40 字节（sizeof(XImage)=32，
+ *             malloc_usable_size(32)=40）。根修见 XImage.c 的 `XImage_init`
+ *             注释，对标 `XPixmap_init`（XPixmap.c:252-272）的同款实现。
  * @param self 待初始化的 XImage 对象指针
  */
 void XImage_init(XImage* self);
@@ -207,18 +218,21 @@ int XImage_width(const XImage* self);
 int XImage_height(const XImage* self);
 
 /**
- * @brief      获取图像尺寸
- * @param self 目标 XImage 对象指针
- * @param out  输出尺寸结构体指针
+ * @brief      获取图像尺寸（按值返回）
+ * @param self 目标 XImage 对象指针；NULL 或无数据时两轴 0
+ * @return 尺寸（宽/高）
+ * @note [按值返回 2026-11-25] 原 `void(self, XSize* out)` 出参入口已删除；
+ *       NULL 自守卫口径与原出参逐值一致。
  */
-void XImage_size(const XImage* self, XSize* out);
+XSize XImage_size(const XImage* self);
 
 /**
- * @brief      获取图像矩形区域
- * @param self 目标 XImage 对象指针
- * @param out  输出矩形结构体指针
+ * @brief      获取图像矩形区域（按值返回；`{0,0,宽,高}`）
+ * @param self 目标 XImage 对象指针；NULL 或无数据时零矩形
+ * @return 矩形（原点恒 (0,0)）
+ * @note [按值返回 2026-11-25] 原 `void(self, XRect* out)` 出参入口已删除。
  */
-void XImage_rect(const XImage* self, XRect* out);
+XRect XImage_rect(const XImage* self);
 
 /**
  * @brief      比较两幅图像的内容是否相等（对标 Qt 6.8 QImage::operator==）。
@@ -1052,12 +1066,15 @@ void XImage_setDotsPerMeterY(XImage* self, int val);
 float XImage_devicePixelRatio(const XImage* self);
 
 /**
- * @brief 获取图像的设备无关尺寸（对标 QImage::deviceIndependentSize）。
- * @param self 目标图像对象指针。
- * @param out 输出浮点尺寸；空图像输出 (0,0)，输出指针可为 NULL。
+ * @brief 获取图像的设备无关尺寸（对标 QImage::deviceIndependentSize，
+ *        按值返回）。
+ * @param self 目标图像对象指针；NULL/空图像返回 (0,0)。
+ * @return 浮点逻辑尺寸（像素尺寸 ÷ devicePixelRatio）。
  * @note 结果等于像素尺寸除以 devicePixelRatio；比例为零时遵循 C 浮点除法语义。
+ * @note [按值返回 2026-11-25] 原 `void(self, XSizeF* out)` 出参入口已删除
+ *       （返回类型是 **XSizeF**，不是 XSize）。
  */
-void XImage_deviceIndependentSize(const XImage* self, XSizeF* out);
+XSizeF XImage_deviceIndependentSize(const XImage* self);
 
 /**
  * @brief      设置设备像素比
@@ -1067,11 +1084,12 @@ void XImage_deviceIndependentSize(const XImage* self, XSizeF* out);
 void XImage_setDevicePixelRatio(XImage* self, float scaleFactor);
 
 /**
- * @brief      获取图像偏移
- * @param self 目标 XImage 对象指针
- * @param out  输出偏移坐标
+ * @brief      获取图像偏移（按值返回）
+ * @param self 目标 XImage 对象指针；NULL 或无数据时 (0,0)
+ * @return 偏移坐标
+ * @note [按值返回 2026-11-25] 原 `void(self, XPoint* out)` 出参入口已删除。
  */
-void XImage_offset(const XImage* self, XPoint* out);
+XPoint XImage_offset(const XImage* self);
 
 /**
  * @brief      设置图像偏移

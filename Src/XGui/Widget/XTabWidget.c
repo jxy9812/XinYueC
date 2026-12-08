@@ -3,9 +3,10 @@
  * @brief      XTabWidget 选项卡容器实现（对标 Qt 6.8 QTabWidget 子集）。
  * @details    页签条随 tabPosition 摆放（North/South/West/East，高
  *             XTABBAR_TAB_H），页容器占其余区域；每页是一个内部
- *             XWidget（页内容控件以它为 parent 放入，借用记录于
- *             m_clients 便于 indexOf；removeTab 时摘还调用方，页容器
- *             延迟销毁）。切页 = 显示当前页容器 + 隐藏其余。
+ *             XWidget（页内容控件以它为 parent 放入，**接管**记录于
+ *             m_clients 便于 indexOf；removeTab 时页仍以本容器为父、
+ *             只隐藏，页面容器延迟销毁）。切页 = 显示当前页容器 +
+ *             隐藏其余。
  * @author     XinYueC 团队
  ******************************************************************************/
 #if XGUI_ON
@@ -19,6 +20,10 @@
 #include "XTabWidget_Protected.h"
 #include "XAbstractItemView.h" /* [对齐 Qt 2026-11-03] elide 枚举缺省值。 */
 #include "XWidget_Protected.h"
+#include "XStyle.h"           /* [2026-11-18] PE_FrameTabWidget 容器边框。 */
+#include "XStyleOption.h"     /* XStyleOptionTabWidgetFrame（QTabWidget 同款选项）。 */
+#include "XPainter.h"
+#include "XImage.h"
 #include "XMemory.h"
 #include "XEvent.h"
 #include "XCoreApplication.h"
@@ -29,6 +34,11 @@
 #define XTABWIDGET_BAR_HINT_LIMIT 200
 
 /* ==================== 前向声明 ==================== */
+static void VXTabWidget_paintEvent(XWidget* self, XEvent* event);
+#if XSTYLE_ON
+static void xtabwidget_drawCornerBases(XTabWidget* self, XStyle* style,
+                                       XPainter* painter);
+#endif
 static void VXTabWidget_resizeEvent(XWidget* self, XEvent* event);
 static void VXTabWidget_changeEvent(XWidget* self, XEvent* event);
 static void VXTabWidget_copy(XTabWidget* self, const XTabWidget* other);
@@ -45,33 +55,134 @@ static void xtabwidget_updateTabBarPosition(XTabWidget* self); /* [P0-01] */
 
 /* ==================== 内部辅助 ==================== */
 
-/** @brief 分配页容器与页签几何（随 tabPosition 摆放，对标
- *  QTabWidgetPrivate::updateTabBarPosition → setUpLayout）。 */
-static void xtabwidget_layout(XTabWidget* self)
+/** @brief 容器边框厚度（PM_DefaultFrameWidth；页区绘制与客户区内缩共用）。
+ * @details Qt 的 QTabWidget 在 !documentMode 时以
+ *          `pixelMetric(PM_DefaultFrameWidth)` 作为边框线宽
+ *          （qtabwidget.cpp:244-248），页栈 contents 再按同一 lineWidth
+ *          内缩（qcommonstyle.cpp:2800-2830）。本库把它同时用作
+ *          PE_FrameTabWidget 的描边厚度与页容器客户区内缩量，保证不透明
+ *          页内容不会覆盖边框。默认样式 XCommonStyle = 2、XFusionStyle = 1。
+ * @param self 目标容器。
+ * @return 边框厚度（>=1；无样式引擎时返回 0——不画边框也不内缩）。 */
+static int xtabwidget_frameWidth(const XTabWidget* self)
+{
+#if XSTYLE_ON
+    XStyle* style;
+    int width;
+    if (!self) return 1;
+    style = XWidget_style((const XWidget*)self);
+    width = style ? XStyle_pixelMetric_base(style,
+                                            XStylePM_DefaultFrameWidth, NULL)
+                  : 1;
+    return width > 0 ? width : 1;
+#else
+    (void)self;
+    return 0;
+#endif
+}
+
+#if XSTYLE_ON
+/** @brief 构造与 QTabWidgetPrivate::initBasicStyleOption 等价的选项
+ *         （qtabwidget.cpp:239-270），供 CT_TabWidget 度量消费。
+ * @details 关键字段：documentMode ⇒ lineWidth=0（`initBasicStyleOption`
+ *          qtabwidget.cpp:244-248），否则 PM_DefaultFrameWidth；shape 随
+ *          tabPosition 映射；tabBarRect 取页签条几何。palette/state 与
+ *          QStyleOption::initFrom 同口径（CT_TabWidget 的 padding 虽不读
+ *          这些字段，但样式层其它消费点会读，保持与 paintEvent 同源）。
+ * @param self 目标容器。
+ * @param opt 输出选项（调用方栈存储）。 */
+static void xtabwidget_initBasicStyleOption(const XTabWidget* self,
+                                            XStyleOptionTabWidgetFrame* opt)
+{
+    if (!self || !opt) return;
+    XStyleOptionTabWidgetFrame_init(opt, XStylePE_FrameTabWidget);
+    opt->m_base.m_rect = XWidget_geometry((const XWidget*)self);
+    opt->m_base.m_state = XWidget_isEnabled((const XWidget*)self)
+        ? XStyleState_Enabled : 0;
+    opt->m_lineWidth = XTabWidget_documentMode(self)
+        ? 0 : xtabwidget_frameWidth(self);
+    opt->m_shape = self->m_tabBarActive ? (int)self->m_tabBarActive->m_shape
+                                        : 0;
+    if (self->m_tabBarActive)
+        opt->m_tabBarRect = XWidget_geometry((XWidget*)self->m_tabBarActive);
+#if XPALETTE_ON
+    opt->m_base.m_palette = XWidget_palette((const XWidget*)self);
+#endif
+}
+#endif /* XSTYLE_ON */
+
+/** @brief 末尾叠加 CT_TabWidget 的 padding。
+ * @details Qt 的 sizeHint/minimumSizeHint 都以
+ *          `style()->sizeFromContents(QStyle::CT_TabWidget, &opt, sz, this)`
+ *          收尾（qtabwidget.cpp:871 / :904）；QCommonStyle 对 CT_TabWidget
+ *          统一 +4×4（qcommonstyle.cpp:5008-5010，探针已确认 QCommonStyle/
+ *          应用样式均为 4×4——旧注释「Fusion padding=0」被证伪）。
+ *          无样式引擎时原样返回内容尺寸。
+ * @param self 目标容器。
+ * @param size basicSize 的结果。
+ * @return 加 padding 后的尺寸。 */
+static XSize xtabwidget_sizeFromContents(const XTabWidget* self, XSize size)
+{
+#if XSTYLE_ON
+    XStyle* style;
+    XStyleOptionTabWidgetFrame opt;
+    if (!self) return size;
+    style = XWidget_style((const XWidget*)self);
+    if (!style) return size;
+    xtabwidget_initBasicStyleOption(self, &opt);
+    return XStyle_sizeFromContents_base(style, XStyleCT_TabWidget,
+                                        &opt.m_base, size);
+#else
+    (void)self;
+    return size;
+#endif /* XSTYLE_ON */
+}
+
+/** @brief CT_TabWidget 的 padding 增量（QSize(0,0) 过一遍同一入口）。
+ * @details 与 QTabWidget::heightForWidth 的 `const QSize padding =
+ *          style()->sizeFromContents(CT_TabWidget, &opt, zero, this)` 同式
+ *          （qtabwidget.cpp:917-918）。无样式时 (0,0)。 */
+static XSize xtabwidget_ctPadding(const XTabWidget* self)
+{
+    XSize zero;
+    XSize_init(&zero, 0, 0);
+    return xtabwidget_sizeFromContents(self, zero);
+}
+
+/** @brief 计算页签条与页区几何（布局与 PE_FrameTabWidget 绘制**同源同参**）。
+ * @details 抽成单一函数的原因（2026-11-18）：容器边框画在页区矩形上，
+ *          若绘制端另写一份公式，任何一侧改动都会让边框与页容器错位
+ *          （本项目「卡片矩形计算必须与绘制公式同源同参」纪律）。
+ *          `barH` 由 XTabBar 统一提供：溢出滚动模式恒单行(24)，否则按
+ *          换行布局行数计；autoHide 且页数 ≤1 时条隐藏、页区占满全高
+ *          （对标 Qt setUpLayout 随条显隐重算，qtabwidget.cpp:160-167）。
+ * @param self 目标容器。
+ * @param barX 输出页签条 x（可 NULL）。
+ * @param barY 输出页签条 y（可 NULL）。
+ * @param barW 输出页签条宽（可 NULL）。
+ * @param barH 输出页签条高（可 NULL）。
+ * @param pageRect 输出页区矩形（可 NULL）。 */
+static void xtabwidget_geometry(const XTabWidget* self,
+                                int* barX, int* barY, int* barW, int* barH,
+                                XRect* pageRect)
 {
     int w = XWidget_width((XWidget*)self);
     int h = XWidget_height((XWidget*)self);
-    int barH;
-    int barX = 0;
-    int barY = 0;
-    int barW;
-    int pageX = 0;
-    int pageY = 0;
-    int pageW;
-    int pageH;
-    int i;
-    {   /* 页签条高度由 XTabBar 统一提供：溢出滚动模式恒单行(24)，
-           否则按换行布局行数计（此前本地复算与滚动模式会漂移）。
-           autoHide 且单页时条已隐藏（xtabbar_autoHideTabs），页面区
-           占满全高（对标 Qt setUpLayout 随条显隐重算）。 */
-        barH = XTabBar_barHeightHint(self->m_tabBarActive, w);
-        if (barH < 1) barH = 24; /* 24 = XTABBAR_TAB_H 兜底。 */
-        if (self->m_tabBarActive->m_autoHide && self->m_tabBarActive->m_count <= 1)
-            barH = 0;
-    }
-    barW = w;
-    pageW = w;
-    pageH = h;
+    int bh;
+    int bx = 0;
+    int by = 0;
+    int bw;
+    int px = 0;
+    int py = 0;
+    int pw;
+    int ph;
+    bh = XTabBar_barHeightHint(self->m_tabBarActive, w);
+    if (bh < 1) bh = 24; /* 24 = XTABBAR_TAB_H 兜底。 */
+    if (self->m_tabBarActive->m_autoHide && self->m_tabBarActive->m_count <= 1)
+        bh = 0;
+    bw = w;
+    pw = w;
+    ph = h;
     /* 页签条四向摆放（North/South 横条占行；West/East 竖条贴缘占全高，
      * [P0-01 2026-11-12] 此前条几何高只取条高提示 24（水平绘制时代的
      * 简化承载），竖排页签自第 2 页起全部越出条外——现在条几何 =
@@ -81,41 +192,82 @@ static void xtabwidget_layout(XTabWidget* self)
      * West/East 分支与 updateTabBarPosition（qtabwidget.cpp:960-982）。 */
     switch (self->m_tabPosition) {
     case 1: /* South：条在底，页占上余。 */
-        barY = h - barH;
-        pageH = h - barH;
+        by = h - bh;
+        ph = h - bh;
         break;
     case 2: /* West：条贴左缘竖条（厚=barHeightHint，高=全高），页占右余。 */
-        barW = barH;
-        pageX = barH;
-        pageW = w - barH;
+        bw = bh;
+        px = bh;
+        pw = w - bh;
         break;
     case 3: /* East：条贴右缘竖条（厚=barHeightHint，高=全高），页占左余。 */
-        barX = w - barH;
-        barW = barH;
-        pageW = w - barH;
+        bx = w - bh;
+        bw = bh;
+        pw = w - bh;
         break;
     default: /* North：条在顶，页占下余。 */
         /* [根修 2026-10-17] pageY 必须=barH：此前漏置（pageY 恒 0），
          * 页容器从条下 0 位起排=与页签条重叠（对标 Qt setUpLayout
          * North 的 QRect(0, barH, w, h-barH)；目验：日历签月头嵌进
          * 条行、滚动签白底整块盖条）。South/West/East 三分支本就正确。 */
-        pageY = barH;
-        pageH = h - barH;
+        py = bh;
+        ph = h - bh;
         break;
     }
-    if (pageW < 1) pageW = 1;
-    if (pageH < 1) pageH = 1;
+    if (pw < 1) pw = 1;
+    if (ph < 1) ph = 1;
+    if (barX) *barX = bx;
+    if (barY) *barY = by;
+    if (barW) *barW = bw;
+    if (barH) *barH = bh;
+    if (pageRect) XRect_init(pageRect, px, py, pw, ph);
+}
+
+/** @brief 分配页容器与页签几何（随 tabPosition 摆放，对标
+ *  QTabWidgetPrivate::updateTabBarPosition → setUpLayout）。 */
+static void xtabwidget_layout(XTabWidget* self)
+{
+    int barX = 0;
+    int barY = 0;
+    int barW = 0;
+    int barH = 0;
+    int frameWidth;
+    int inset;
+    XRect pageRect;
+    int i;
+    xtabwidget_geometry(self, &barX, &barY, &barW, &barH, &pageRect);
     /* West/East 的条高 = 容器全高（竖条）；North/South 保持条行高。 */
     XWidget_setGeometry((XWidget*)self->m_tabBarActive, barX, barY, barW,
-                        (self->m_tabPosition >= 2) ? h : barH);
+                        (self->m_tabPosition >= 2)
+                            ? XWidget_height((XWidget*)self) : barH);
+    frameWidth = xtabwidget_frameWidth(self);
+    /* [2026-11-22 Qt 对齐] Qt 的 initBasicStyleOption 在 documentMode 把
+     * lineWidth 置 0（qtabwidget.cpp:244-248）⇒ SE_TabWidgetTabContents
+     * 不内缩；普通模式按 PM_DefaultFrameWidth 内缩（qcommonstyle.cpp:
+     * 2828-2829）。本库等价落地：documentMode 时页容器客户区 margins=0，
+     * 否则按边框厚度内缩（页容器自身几何不随模式改变，验收口径保留）。 */
+    inset = XTabWidget_documentMode(self) ? 0 : frameWidth;
     for (i = 0; i < self->m_count; ++i) {
-        if (self->m_pages[i])
-            XWidget_setGeometry(self->m_pages[i], pageX, pageY, pageW, pageH);
+        if (self->m_pages[i]) {
+            XWidget_setGeometry(self->m_pages[i], pageRect.x, pageRect.y,
+                                pageRect.width, pageRect.height);
+            /* [复核 2026-11-18] 普通模式页容器客户区按边框厚度内缩：容器先画
+             * 边框、子控件后画（XWidget.c 的父先子后派发），页内容若铺满
+             * 页容器会整块盖掉四边。内缩页容器的 contentsRect（不改页容器
+             * 自身几何 ⇒ 页区几何与 documentMode 切换无关）后，页内容的
+             * 绘制被父内容区裁剪，边框始终可见。Qt 的等价物是
+             * SE_TabWidgetTabContents 按 lineWidth 内缩
+             * （qcommonstyle.cpp:2828-2829）；documentMode 时 Qt 的
+             * lineWidth=0（qtabwidget.cpp:244-248）⇒ 本库 margins=0。 */
+            XWidget_setContentsMargins(self->m_pages[i], inset, inset,
+                                       inset, inset);
+        }
         /* 用户内容控件（client）必须铺满页容器，否则停留在默认几何
            (0,0,100,30)，子控件坐标越界导致 childAt 命中失败、鼠标
            事件永远到不了内容（对标 QStackedLayout 填满几何语义）。 */
         if (self->m_clients[i])
-            XWidget_setGeometry(self->m_clients[i], 0, 0, pageW, pageH);
+            XWidget_setGeometry(self->m_clients[i], 0, 0,
+                                pageRect.width, pageRect.height);
     }
     /* 角部件（对标 QTabWidget 角部件）：两槽位（左/右）置于页签条行内，按
        其当前尺寸放置（超出时截断），高度以页签条高为上限；Qt 以
@@ -126,6 +278,7 @@ static void xtabwidget_layout(XTabWidget* self)
     {
         XWidget* left = self->m_cornerWidgetLeft;
         XWidget* right = self->m_cornerWidgetRight;
+        int w = XWidget_width((XWidget*)self);
         int cornerY = (self->m_tabPosition == 1) ? barY : 0;
         int cw;
         int ch;
@@ -146,6 +299,9 @@ static void xtabwidget_layout(XTabWidget* self)
             XWidget_setGeometry(right, w - cw, cornerY, cw, ch);
         }
     }
+    /* [2026-11-18] 容器边框画在页区矩形上：任何重排（改方位/文档模式/
+     * 增删页/角部件）都要让边框跟随新页区重画，故统一在此标脏容器。 */
+    XWidget_update((XWidget*)self);
 }
 
 /** @brief 切页：仅显示当前页容器。 */
@@ -189,8 +345,7 @@ static void xtabwidget_emitIntForward(XTabWidget* self)
     if (!arguments) return;
     if (((XObject*)self)->m_signalSlot) {
         XObject_emitSignal((XObject*)self,
-                           (size_t)XTabWidget_currentChanged_signal(
-                               self, self->m_currentIndex),
+                           XSignal(XTabWidget_currentChanged_signal),
                            arguments, NULL, NULL, XEVENT_PRIORITY_NORMAL);
     } else {
         XVarList_delete(arguments);
@@ -324,6 +479,186 @@ static void xtabwidget_tabCloseRequestedForward(void* sender, XVarList* args)
 
 /* ==================== 虚槽实现 ==================== */
 
+#if XSTYLE_ON
+/** @brief documentMode 下可见角部件的 PE_FrameTabBarBase 基底线。
+ * @details Qt 的 documentMode 分支并非「什么都不画」：它先对可见的
+ *          TopLeft/TopRight 角部件各画一次 PE_FrameTabBarBase，再 return
+ *          （qtabwidget.cpp:1258-1276）；基座矩形由
+ *          QTabBarPrivate::initStyleBaseOption（qtabbar_p.h:211-242）按
+ *          PM_TabBarBaseOverlap 取角部件贴 pane 一侧的条带，QCommonStyle
+ *          再按页签形状画亮/暗线（qcommonstyle.cpp:378-409）。
+ *          本库角部件几何由 xtabwidget_layout 给出（与 Qt 的
+ *          「角件行 + 条带」同口径），此处复用同一矩形补齐基底线。
+ * @param self 目标容器。
+ * @param style 当前样式（非 NULL 才调用）。
+ * @param painter 绘制器（已 translate 到容器坐标）。 */
+static void xtabwidget_drawCornerBases(XTabWidget* self, XStyle* style,
+                                       XPainter* painter)
+{
+    XWidget* corners[2];
+    XRect barRect;
+    const XWidget* paletteWidget;
+    int overlap;
+    int shape;
+    int i;
+    if (!self || !style || !painter || !self->m_tabBarActive) return;
+    overlap = XStyle_pixelMetric_base(style, XStylePM_TabBarBaseOverlap, NULL);
+    if (overlap <= 0) return;
+    shape = (int)self->m_tabBarActive->m_shape;
+    barRect = XWidget_geometry((XWidget*)self->m_tabBarActive);
+    /* 调色板来源与页签选项同口径：页签条显式设过就用自己的，否则用容器
+     * 的（XWidget_palette 不沿父链继承，这里在消费点补 Qt 的继承语义）。 */
+    paletteWidget = self->m_tabBarActive->m_base.m_paletteSet
+        ? (const XWidget*)self->m_tabBarActive : (const XWidget*)self;
+    corners[0] = self->m_cornerWidgetLeft;
+    corners[1] = self->m_cornerWidgetRight;
+    for (i = 0; i < 2; ++i) {
+        XWidget* corner = corners[i];
+        XRect cornerRect;
+        XRect strip;
+        XStyleOptionTabBarBase opt;
+        if (!corner || !XWidget_isVisible(corner)) continue;
+        cornerRect = XWidget_geometry(corner);
+        if (cornerRect.width <= 0 || cornerRect.height <= 0) continue;
+        switch (shape) {
+        case 1: /* South：条在页下，基座在角件顶缘。 */
+        case 5:
+            XRect_init(&strip, cornerRect.x, cornerRect.y,
+                       cornerRect.width, overlap);
+            break;
+        case 2: /* West：条贴左，基座在角件右缘。 */
+        case 6:
+            XRect_init(&strip, cornerRect.x + cornerRect.width - overlap,
+                       cornerRect.y, overlap, cornerRect.height);
+            break;
+        case 3: /* East：条贴右，基座在角件左缘。 */
+        case 7:
+            XRect_init(&strip, cornerRect.x, cornerRect.y,
+                       overlap, cornerRect.height);
+            break;
+        default: /* North：基座在角件底缘。 */
+            XRect_init(&strip, cornerRect.x,
+                       cornerRect.y + cornerRect.height - overlap,
+                       cornerRect.width, overlap);
+            break;
+        }
+        XStyleOptionTabBarBase_init(&opt, XStylePE_FrameTabBarBase);
+        opt.m_base.m_rect = strip;
+        opt.m_base.m_state = XWidget_isEnabled(self)
+            ? XStyleState_Enabled : 0;
+        opt.m_shape = shape;
+        opt.m_documentMode = true;
+        opt.m_tabBarRect = barRect;
+#if XPALETTE_ON
+        opt.m_base.m_palette = XWidget_palette(paletteWidget);
+#endif
+        XStyle_drawPrimitive_base(style, XStylePE_FrameTabBarBase,
+                                  &opt.m_base, painter, self);
+    }
+}
+#endif /* XSTYLE_ON */
+
+/** @brief 容器绘制（对标 QTabWidget::paintEvent，qtabwidget.cpp:1254-1280）。
+ * @details Qt 口径逐条：
+ *          ① `documentMode()` 为真时先对可见角部件画 PE_FrameTabBarBase
+ *             基底线（qtabwidget.cpp:1258-1275，本库由
+ *             xtabwidget_drawCornerBases 补齐），随后 return——文档模式
+ *             **不画** PE_FrameTabWidget 容器边框；页签条 base 线由
+ *             drawBase 联动承接（B5 已落地）；
+ *          ② 否则 `QStyleOptionTabWidgetFrame opt; initStyleOption(&opt);
+ *             opt.rect = d->panelRect; p.drawPrimitive(PE_FrameTabWidget,
+ *             opt);`（qtabwidget.cpp:1277-1280）。
+ *          本实现把 ② 的 panelRect 取为**页区矩形**（xtabwidget_geometry
+ *          的 pageRect，与页容器几何同源同参）；边框厚度取
+ *          PM_DefaultFrameWidth（XCommonStyle=2 / XFusionStyle=1，
+ *          与 qtabwidget.cpp:244-248 的 lineWidth 同源），页容器客户区按
+ *          同一厚度常驻内缩（见 xtabwidget_layout）⇒ 不透明页内容不会
+ *          盖住边框。Qt 的 panelRect 还会与页签条重叠
+ *          PM_TabBarBaseOverlap(2px)（qcommonstyle.cpp:2800-2830），本库
+ *          保持不重叠（已登记差异，见 XTabWidget.h 的 @note）。
+ * @note 本控件此前没有 PaintEvent 槽 ⇒ 普通模式没有容器边框可省
+ *       （矩阵偏差）；本槽补齐后，普通模式画 Mid 描边 + Window 填充的
+ *       页区边框，文档模式不画但补角部件基底线。 */
+static void VXTabWidget_paintEvent(XWidget* self, XEvent* event)
+{
+#if !XPALETTE_ON || !XWINDOWEVENT_ON || !XSTYLE_ON
+    (void)self;
+    (void)event;
+    return;
+#else
+    XTabWidget* tw = (XTabWidget*)self;
+    XImage* image;
+    XPoint offset;
+    XPainter painter;
+    XStyle* style;
+    XStyleOptionTabWidgetFrame opt;
+    XRect pageRect;
+    XRect barRect;
+    XRect tabRect;
+    bool documentMode;
+    if (!tw || !event || XEvent_type(event) != XEVENT_TYPE_PAINT) return;
+    /* 页区几何以生效页签条为输入（生命周期内恒非 NULL；防御性早退）。 */
+    if (!tw->m_tabBarActive) return;
+    documentMode = XTabWidget_documentMode(tw);
+    image = XWidget_paintImage(self);
+    if (!image) return; /* 未上屏/未创建后备存储时无绘制目标。 */
+    XPainter_init(&painter, NULL);
+    if (!XPainter_begin_image(&painter, image)) {
+        XPainter_deinit(&painter);
+        return;
+    }
+    offset = XWidget_paintOffset(self);
+    if (offset.x != 0 || offset.y != 0)
+        XPainter_translate(&painter, (float)offset.x, (float)offset.y);
+#if XPAINTER_CLIP_ON
+    {
+        /* 只画事件脏区（同 XFrame/XGroupBox 的自绘口径）。 */
+        XPaintEvent* pe = (XPaintEvent*)event;
+        XRect clip = XPaintEvent_rect(pe);
+        XPainter_setClipRect(&painter, &clip,
+                             XPainterClipOperation_ReplaceClip);
+    }
+#endif
+    style = XWidget_style(self);
+    if (documentMode) {
+        /* ① 文档模式：Qt 只为可见角部件补基底线后 return
+         * （qtabwidget.cpp:1258-1276），容器边框不画。 */
+        xtabwidget_drawCornerBases(tw, style, &painter);
+    } else if (style) {
+        /* ② 选项按 QTabWidget::initStyleOption 的可用字段填充
+         * （qtabwidget.cpp:263-318）：rect=页区、shape=页签条当前形状、
+         * tabBarRect/tabBarSize/selectedTabRect 均给样式侧可用的几何。
+         * lineWidth 取 PM_DefaultFrameWidth（qtabwidget.cpp:244-248）。 */
+        xtabwidget_geometry(tw, NULL, NULL, NULL, NULL, &pageRect);
+        XStyleOptionTabWidgetFrame_init(&opt, XStylePE_FrameTabWidget);
+        opt.m_base.m_rect = pageRect;
+        /* 状态位与 QWidget 的 initFrom 同口径：禁用态让样式层取 Disabled
+         * 组的窗口底色（xcs_fillWithBrush 的组选择即以此为据）。 */
+        opt.m_base.m_state = XWidget_isEnabled(self)
+            ? XStyleState_Enabled : 0;
+        opt.m_lineWidth = xtabwidget_frameWidth(tw);
+        opt.m_shape = (int)tw->m_tabBarActive->m_shape;
+        barRect = XWidget_geometry((XWidget*)tw->m_tabBarActive);
+        opt.m_tabBarRect = barRect;
+        XSize_init(&opt.m_tabBarSize, barRect.width, barRect.height);
+        tabRect = XTabBar_tabRect(tw->m_tabBarActive,
+                                  tw->m_tabBarActive->m_currentIndex);
+        if (!XRect_isNull(&tabRect)) {
+            tabRect.x += barRect.x;
+            tabRect.y += barRect.y;
+            opt.m_selectedTabRect = tabRect;
+        }
+#if XPALETTE_ON
+        opt.m_base.m_palette = XWidget_palette(self);
+#endif
+        XStyle_drawPrimitive_base(style, XStylePE_FrameTabWidget,
+                                  &opt.m_base, &painter, self);
+    }
+    XPainter_end(&painter);
+    XPainter_deinit(&painter);
+#endif /* XPALETTE_ON && XWINDOWEVENT_ON && XSTYLE_ON */
+}
+
 static void VXTabWidget_resizeEvent(XWidget* self, XEvent* event)
 {
     XTabWidget* tw = (XTabWidget*)self;
@@ -439,6 +774,9 @@ XVtable* XTabWidget_class_init(void)
     XVTABLE_INHERIT_XCLASS(XWidget);
     XVTABLE_OVERLOAD_DEFAULT(EXWidget_SizeHint, VXTabWidget_sizeHintSlot);
     XVTABLE_OVERLOAD_DEFAULT(EXWidget_MinimumSizeHint, VXTabWidget_minimumSizeHintSlot);
+    /* [Qt 6.8 对齐 2026-11-18] 容器边框：普通模式画 PE_FrameTabWidget、
+     * documentMode 跳过（QTabWidget::paintEvent，qtabwidget.cpp:1254-1280）。 */
+    XVTABLE_OVERLOAD_DEFAULT(EXWidget_PaintEvent, VXTabWidget_paintEvent);
 
     XVTABLE_OVERLOAD_DEFAULT(EXWidget_ResizeEvent, VXTabWidget_resizeEvent);
     XVTABLE_OVERLOAD_DEFAULT(EXWidget_ChangeEvent, VXTabWidget_changeEvent);
@@ -613,7 +951,9 @@ static XSize xtabwidget_computeSizeHint(const XTabWidget* self)
     t = xtabwidget_barHint(self);
     out = xtabwidget_basicSize(xtabwidget_barIsHorizontal(self), &lc, &rc,
                               &s, &t);
-    return out;
+    /* qtabwidget.cpp:871：`return style()->sizeFromContents(CT_TabWidget,
+     * &opt, sz, this);`（QCommonStyle +4×4）。 */
+    return xtabwidget_sizeFromContents(self, out);
 }
 
 /** @brief 最小尺寸提示（对标 QTabWidget::minimumSizeHint，
@@ -649,7 +989,9 @@ static XSize xtabwidget_computeMinimumSizeHint(const XTabWidget* self)
     }
     out = xtabwidget_basicSize(xtabwidget_barIsHorizontal(self), &lc, &rc,
                               &s, &t);
-    return out;
+    /* qtabwidget.cpp:904：minimumSizeHint 同样以 CT_TabWidget
+     * sizeFromContents 收尾（padding 与 sizeHint 同根）。 */
+    return xtabwidget_sizeFromContents(self, out);
 }
 
 /** @brief 首选项/最小项缓存刷新（页增删、属性变更后调用；查询槽直接
@@ -669,8 +1011,12 @@ static void xtabwidget_updateSizeHint(XTabWidget* self)
  * @details 页签条横放时内容宽 = 整宽；竖放时先扣页签条/角部件占宽，
  *          再把该宽交给各页的 heightForWidth 取大（QStackedLayout::
  *          heightForWidth 同口径：逐页直问控件、再与最小高取大）。
- *          Qt 侧 CT_TabWidget 的 padding 在 Fusion 为 0，X 无样式内缩，
- *          故 padding 一律按 0。 */
+ *          [2026-11-22 Qt 对齐] 与 Qt 原文同式：padding 由
+ *          `sizeFromContents(CT_TabWidget, &opt, QSize(0,0))` 求得
+ *          （qtabwidget.cpp:917-918），内容宽 = width − padding.width()，
+ *          返回值再 + padding.height()。XCommonStyle/应用样式均为 +4×4
+ *          （qcommonstyle.cpp:5008-5010；旧注释「Fusion padding=0」被
+ *          探针证伪）。 */
 static int xtabwidget_heightForWidth(XTabWidget* self, int width)
 {
     XSize lc;
@@ -678,17 +1024,23 @@ static int xtabwidget_heightForWidth(XTabWidget* self, int width)
     XSize t;
     XSize s;
     XSize content;
+    XSize padding;
+    int contentsWidth;
     int stackWidth;
     int stackHeight = 0;
     int minHeight = 0;
     int i;
     bool horizontal;
     if (!self) return -1;
+    padding = xtabwidget_ctPadding(self);
     lc = xtabwidget_cornerHint(self, XTABWIDGET_CORNER_TOPLEFT, false);
     rc = xtabwidget_cornerHint(self, XTABWIDGET_CORNER_TOPRIGHT, false);
     t = xtabwidget_barHint(self);
     horizontal = xtabwidget_barIsHorizontal(self);
-    stackWidth = width;
+    /* qtabwidget.cpp:939：contentsWidth = width - padding.width()。 */
+    contentsWidth = width - padding.width;
+    if (contentsWidth < 0) contentsWidth = 0;
+    stackWidth = contentsWidth;
     if (!horizontal)
         stackWidth -= xtabwidget_max3(t.width, lc.width, rc.width);
     if (stackWidth < 0) stackWidth = 0;
@@ -704,7 +1056,8 @@ static int xtabwidget_heightForWidth(XTabWidget* self, int width)
     if (stackHeight < minHeight) stackHeight = minHeight;
     XSize_init(&s, stackWidth, stackHeight);
     content = xtabwidget_basicSize(horizontal, &lc, &rc, &s, &t);
-    return content.height;
+    /* qtabwidget.cpp:948：`return (contentSize + padding).height();`。 */
+    return content.height + padding.height;
 }
 
 /** @brief heightForWidth 虚槽桥接（XWidgetHeightForWidthHandler 签名）。 */
@@ -821,6 +1174,13 @@ void XTabWidget_init(XTabWidget* self, XWidget* parent, XWidgetFlags flags)
      * 指向当前生效条，见 setTabBar）。 */
     self->m_tabBarActive = &self->m_tabBar;
     XTabBar_init(&self->m_tabBar, (XWidget*)self, 0);
+    /* [2026-11-18 Qt 6.8 订正] QTabWidget 构造时对自建页签条
+     * `tabBar->setDrawBase(false)`（qtabwidget.cpp:203）——普通模式靠容器
+     * 边框（PE_FrameTabWidget）分隔，**不画**页签条基底横条；只有文档模式
+     * 才由 setDocumentMode 打开 drawBase（:1372 `setDrawBase(enabled)`）。
+     * QTabBar 自身的缺省 drawBase 仍是 true（qtabbar_p.h:56），故这里只
+     * 调容器内嵌条，不动 XTabBar_init 的缺省。 */
+    XTabBar_setDrawBase(&self->m_tabBar, false);
     XWidget_show((XWidget*)self->m_tabBarActive);
     xtabwidget_updateSizeHint(self);
     /* 空容器无 hfw 页 ⇒ 不挂回调（与 Qt「页栈有 hfw 才支持」同口径）。 */
@@ -920,27 +1280,31 @@ void XTabWidget_removeTab(XTabWidget* self, int index)
 {
     if (!self || index < 0 || index >= self->m_count) return;
     if (self->m_pages[index]) {
-        /* 对标 QTabWidget::removeTab（qtabwidget.cpp:627-632）→
-           QStackedWidget::removeWidget（qstackedwidget.cpp:149-163）：
-           页内容控件"not deleted but simply removed … causing it to
-           be hidden"——先经 XWidget_setParent(NULL) 把调用方页控件
-           摘出页容器（转独立顶层并隐藏，所有权归还调用方），否则
-           页容器析构经 XObject 基类级联会连带销毁调用方控件，页指针
-           即成悬垂（与本头文件"页控件不销毁，由调用方管理"契约相
-           反）。页容器本体仍延迟回收：删除可能处于对象自身事件/信号
-           发射帧（如页签信号槽内调本函数或 clear），同步 deinit+free
-           即 UAF（对标 Qt deleteLater 语义）；创建时已按堆登记分配
-           器（见 insertTab），延迟删除经 XClass_delete_base 归还堆
-           存储。 */
+        /* [2026-11-18 Qt 6.8 对齐：removeTab 保持父关系] Qt 的
+           QTabWidget::removeTab（qtabwidget.cpp:627-632）只调
+           `d->stack->removeWidget(w)`；QStackedLayout::takeAt
+           （qstackedlayout.cpp:231-252）对取出的项**只 hide、不动父关系**
+           ——页仍以页栈（QTabWidget 的子控件）为父 ⇒ 页不被提前析构，
+           随容器析构。此前本实现 `XWidget_setParent(..., NULL)` 把页摘成
+           独立顶层、所有权归还调用方，与 Qt 相反（矩阵偏差 3）。
+           本库没有单一页栈控件（逐页容器 m_pages），故把页 reparent 到
+           **本容器**（= Qt 里「页栈的父」这一层级的等价物）：页保持存活、
+           显式隐藏、随本容器析构。调用方若想继续使用该页，须自行
+           reparent 走（Qt 同：页仍挂在页栈上）。 */
         if (self->m_clients[index]) {
-            XWidget_setParent(self->m_clients[index], NULL, 0);
-            /* [Qt 对齐 2026-11-05] "causing it to be hidden"：Qt 摘父经
-             * setParent_sys（qwidget.cpp:11017-11018，newparent==NULL）
-             * 置回 Hidden 位=交还调用方即隐藏。本库 setParent 无同款
-             * 置位，此处显式补齐——显式 hide 也同步 m_explicitShow，
-             * 调用方下次 setParent/show 语义不受构造位污染。 */
+            if (XWidget_parentWidget(self->m_clients[index]) !=
+                (XWidget*)self)
+                XWidget_setParent(self->m_clients[index], (XWidget*)self, 0);
+            /* "causing it to be hidden"（QStackedLayout::takeAt 尾部
+             * `item->widget()->hide()`）：显式隐藏位，调用方 reparent 后
+             * 需自行 show。 */
             XWidget_setVisible(self->m_clients[index], false);
         }
+        /* 页容器本体仍延迟回收：删除可能处于对象自身事件/信号发射帧
+         * （如页签信号槽内调本函数或 clear），同步 deinit+free 即 UAF
+         * （对标 Qt deleteLater 语义）；创建时已按堆登记分配器（见
+         * insertTab），延迟删除经 XClass_delete_base 归还堆存储。
+         * 页内容控件已先 reparent 走 ⇒ 页容器析构不再级联销毁它。 */
         XWidget_setParent(self->m_pages[index], NULL, 0);
         XObject_deleteLater((XObject*)self->m_pages[index]);
     }
@@ -1008,12 +1372,23 @@ const char* XTabWidget_tabText_2(const XTabWidget* self, int index)
 
 void XTabWidget_setTabText(XTabWidget* self, int index, const XString* text)
 {
-    if (self) XTabBar_setTabText(self->m_tabBarActive, index, text);
+    if (!self || !self->m_tabBarActive) return;
+    XTabBar_setTabText(self->m_tabBarActive, index, text);
+    /* [2026-11-22 Qt 对齐] QTabWidget::setTabText（qtabwidget.cpp:461-466）
+     * 转发后 `setUpLayout()`；setUpLayout 尾部 updateGeometry
+     * （qtabwidget.cpp:816-818）。页签文本宽变化会改变容器首选尺寸，
+     * 必须刷缓存并通知父布局。 */
+    xtabwidget_updateSizeHint(self);
+    XWidget_updateGeometry((XWidget*)self);
 }
 
 void XTabWidget_setTabText_2(XTabWidget* self, int index, const char* text)
 {
-    if (self) XTabBar_setTabText_2(self->m_tabBarActive, index, text);
+    if (!self || !self->m_tabBarActive) return;
+    XTabBar_setTabText_2(self->m_tabBarActive, index, text);
+    /* 同主版本：QTabWidget::setTabText → setUpLayout → updateGeometry。 */
+    xtabwidget_updateSizeHint(self);
+    XWidget_updateGeometry((XWidget*)self);
 }
 
 bool XTabWidget_isTabEnabled(const XTabWidget* self, int index)
@@ -1096,7 +1471,7 @@ void XTabWidget_setWidget(XTabWidget* self, XWidget* widget)
     old = self->m_clients[idx];
     /* 同指针幂等：重设现有内容为无操作（对标 Qt setWidget 家族）。 */
     if (old == widget) return;
-    /* 新控件已登记在其它页：仅解除那条借用记录（控件本体随下方
+    /* 新控件已登记在其它页：仅解除那条登记（控件本体随下方
        reparent 归入当前页容器，原页转为无内容——对标 Qt 同一子控件
        挂到新父即随迁）。 */
     if (widget) {
@@ -1123,11 +1498,22 @@ void XTabWidget_setWidget(XTabWidget* self, XWidget* widget)
 
 void XTabWidget_setTabIcon(XTabWidget* self, int index, const XString* path)
 {
-    if (self) XTabBar_setTabIcon(self->m_tabBarActive, index, path);
+    if (!self || !self->m_tabBarActive) return;
+    XTabBar_setTabIcon(self->m_tabBarActive, index, path);
+    /* [2026-11-22 Qt 对齐] QTabWidget::setTabIcon（qtabwidget.cpp:481-486）
+     * 转发后**无条件** setUpLayout（页签条侧对「新旧都非空」只重画页签
+     * 矩形，但容器层仍要按 Qt 刷首选尺寸并 updateGeometry：
+     * qtabwidget.cpp:816-818）。 */
+    xtabwidget_updateSizeHint(self);
+    XWidget_updateGeometry((XWidget*)self);
 }
 void XTabWidget_setTabIcon_2(XTabWidget* self, int index, const char* path)
 {
-    if (self) XTabBar_setTabIcon_2(self->m_tabBarActive, index, path);
+    if (!self || !self->m_tabBarActive) return;
+    XTabBar_setTabIcon_2(self->m_tabBarActive, index, path);
+    /* 同主版本：QTabWidget::setTabIcon → setUpLayout → updateGeometry。 */
+    xtabwidget_updateSizeHint(self);
+    XWidget_updateGeometry((XWidget*)self);
 }
 const XString* XTabWidget_tabIcon(const XTabWidget* self, int index)
 {
@@ -1256,7 +1642,40 @@ void XTabWidget_clear(XTabWidget* self)
 
 void XTabWidget_setDocumentMode(XTabWidget* self, bool enable)
 {
-    if (self) XTabBar_setDocumentMode(self->m_tabBarActive, enable);
+    if (!self || !self->m_tabBarActive) return;
+    /* [2026-11-18 Qt 6.8 对齐：documentMode 的视觉消费]
+     * Qt 的 QTabWidget::setDocumentMode（qtabwidget.cpp:1367-1374）是
+     * **四联动**——不只把开关存进页签条：
+     *   ① d->tabs->setDocumentMode(enabled);
+     *   ② d->tabs->setExpanding(!enabled);   ⇒ 文档模式页签按自然宽平铺、
+     *      不再均分拉满（本机 Qt 6.8.0 + Fusion offscreen 探针：仅
+     *      expanding 一项就让 420×24 页签条差 9807 像素）；
+     *   ③ d->tabs->setDrawBase(enabled);     ⇒ 文档模式**画**基底横条
+     *      （注意方向：Qt 原文是 `setDrawBase(enabled)`，
+     *      qtabwidget.cpp:1372；普通模式 drawBase=false 由构造期
+     *      `tabBar->setDrawBase(false)` 设定，qtabwidget.cpp:203）；
+     *   ④ setUpLayout()                     ⇒ 几何重算（展开态改变页签
+     *      宽度 ⇒ 需重排）。
+     * 样式层本身不消费 documentMode（探针：独立 QTabBar 只改该标志
+     * **0 像素差**），视觉差异全部由 ②③ 两条联动产生。此前只做了 ①，
+     * "documentMode 只存不用"（矩阵偏差 2）的实质就在这里。
+     * @note [2026-11-18 B6 补齐 + 复核修订] Qt 的**普通模式**由
+     *       QTabWidget::paintEvent 画 PE_FrameTabWidget 容器边框；
+     *       文档模式不画容器边框，只对可见角部件补 PE_FrameTabBarBase
+     *       基底线后 return（qtabwidget.cpp:1254-1280）。本库现由
+     *       XTabWidget 的 EXWidget_PaintEvent 槽同口径落地（普通模式画
+     *       Mid 描边 + Window 填充的页区边框，documentMode 画角件基底线）。
+     *       页容器客户区按边框厚度（PM_DefaultFrameWidth）内缩，页内容
+     *       不会盖住边框；documentMode 时按 Qt 的 lineWidth=0 口径把客户区
+     *       margins 归零（qtabwidget.cpp:244-248）；页容器自身几何不随模式
+     *       切换改变。
+     *       仍存的差异（登记，不冒充逐像素对齐）：页签条未与容器边框做
+     *       PM_TabBarBaseOverlap 重叠（qcommonstyle.cpp:2800-2830）。 */
+    XTabBar_setDocumentMode(self->m_tabBarActive, enable);
+    XTabBar_setExpanding(self->m_tabBarActive, !enable);
+    XTabBar_setDrawBase(self->m_tabBarActive, enable);
+    /* setUpLayout 的等价：页签条宽度/几何随页区重排。 */
+    xtabwidget_layout(self);
 }
 bool XTabWidget_documentMode(const XTabWidget* self)
 {
@@ -1277,11 +1696,40 @@ int XTabWidget_elideMode(const XTabWidget* self)
 
 void XTabWidget_setTabShape(XTabWidget* self, int shape)
 {
-    if (self) XTabBar_setShape(self->m_tabBarActive, shape);
+    int barShape;
+    /* 对标 QTabWidget::setTabShape（qtabwidget.cpp:1074-1081）：Qt 存
+     * 家族档（Rounded=0/Triangular=1）到 d->shape 后**立即**
+     * updateTabBarPosition 按「家族档 × 页签位置」合成页签条形状
+     * （qtabwidget.cpp:960-982；_q_tb_tabBarShapeFrom，:1421-1435）。
+     * 本容器不另存家族字段（XTabWidget.h 的位域无该位，不动公共头布局）
+     * ⇒ 入参取家族档：QTabWidget::TabShape 的 Triangular=1 与 QTabBar 8
+     * 值码的 4..7（Triangular 家族）都归 Triangular；0/2/3 归 Rounded。
+     * 方向分量一律由 m_tabPosition 决定——与
+     * xtabwidget_updateTabBarPosition 的「家族位 = m_shape & ~3」
+     * 同一合成规则（先例 XMainWindow.c 的 m_tabShape × 逐区 position）。
+     * 旧实现把入参原样透传 ⇒ setTabPosition(West) 后 setTabShape(Rounded)
+     * 得到条形状 0（横排）而容器按竖条摆几何（本文件 West 分支 bw=bh），
+     * 页签在约 24px 竖槽里横排越界；Qt 同序列得 RoundedWest=2。
+     * 家族判定不能只写 `shape >= 4`：Qt 的 Triangular 枚举值是 1，漏掉
+     * 它会把 setTabShape(Triangular) 误当 Rounded（XTabWidget.
+     * tabShapeFamilyIndependentOfPosition 的 675/676 断言即此）。 */
+    if (!self || !self->m_tabBarActive || shape < 0 || shape > 7) return;
+    barShape = XTabBar_shapeFromTabShapePosition(
+        (shape == 1 || shape >= 4) ? 1 : 0, (int)self->m_tabPosition);
+    if (XTabBar_shape(self->m_tabBarActive) == barShape) return; /* Qt 同值早退。 */
+    XTabBar_setShape(self->m_tabBarActive, barShape);
+    xtabwidget_layout(self);
 }
 int XTabWidget_tabShape(const XTabWidget* self)
 {
-    return self ? XTabBar_shape(self->m_tabBarActive) : 0;
+    /* 对标 QTabWidget::tabShape（qtabwidget.cpp:1068-1072）：只回读容器
+     * 的 Rounded/Triangular 家族档（0/1），**不含**页签位置分量（位置
+     * 由 tabPosition 单独回读）。页签条存的是 8 值合成码（XTabBar_shape，
+     * 0..7）⇒ 家族位即「码 >= 4」，与 xtabwidget_updateTabBarPosition 的
+     * `m_shape & ~3` 同源。旧实现直接回读合成码 ⇒ setTabPosition(West=2)
+     * 后 getter 返回 2（位置位泄漏进 getter），Qt 同序列返回 0。 */
+    if (!self || !self->m_tabBarActive) return 0;
+    return XTabBar_shape(self->m_tabBarActive) >= 4 ? 1 : 0;
 }
 
 void XTabWidget_setUsesScrollButtons(XTabWidget* self, bool enable)

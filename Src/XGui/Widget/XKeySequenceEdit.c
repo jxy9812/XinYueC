@@ -13,6 +13,7 @@
 #include "XEvent.h"
 #include "XVarList.h"
 #include "XPainter.h"
+#include "XVector.h"  /* finishingKeyCombinations 动态容器（对标 QList）。 */
 #include "XGuiConfig.h"
 #include "XPrintf.h" /* setKeySequence 超长截断告警（对标 Qt qWarning）。 */
 
@@ -333,10 +334,15 @@ static void VXKeySequenceEdit_keyPressEvent(XWidget* self, XEvent* event)
      * editingFinished()；捕获态保持（聚焦期间可反复 finish，退出捕获
      * 走 Esc/失焦/空闲超时——见 xkse_finishEditing）。 */
     {
-        int fi;
-        for (fi = 0; fi < edit->m_finishingCount; ++fi) {
-            if (edit->m_finishing[fi].key == key &&
-                edit->m_finishing[fi].modifiers == mods) {
+        int64_t fi;
+        int64_t fn = edit->m_finishing
+                         ? (int64_t)XVector_size_base(
+                               (const XContainer*)edit->m_finishing)
+                         : 0;
+        for (fi = 0; fi < fn; ++fi) {
+            const XKeyCombination* combo =
+                (const XKeyCombination*)XVector_at_base(edit->m_finishing, fi);
+            if (combo && combo->key == key && combo->modifiers == mods) {
                 xkse_finishEditing(edit);
                 xkse_rearmIdleTimer(edit);
                 XEvent_accept(event);
@@ -344,8 +350,19 @@ static void VXKeySequenceEdit_keyPressEvent(XWidget* self, XEvent* event)
             }
         }
     }
-    /* 对标 Qt：Return/Enter 确认序列（发射 editingFinished，捕获态
-     * 保持，可继续补录）。与结束键组合同属「收口键」，置于 prevKey
+    /* [项目有意偏差 2026-11-21 复核订正] Return/Enter 作为「确认键」收口
+     * （成对发射 keySequenceChanged + editingFinished，捕获态保持，可继续
+     * 补录）。Qt 6.8 **没有** Return/Enter 分支：结束键组只有 Tab/Backtab
+     * （qkeysequenceedit.cpp:32 `finishingKeyCombinations = {Qt::Key_Tab,
+     * Qt::Key_Backtab}`；keyPressEvent 仅命中该集合才 finishEditing，
+     * :311-317；全文件 grep 'Return|Enter' 零命中）——Qt 把 Return 当普通键
+     * **录进序列**（本机 Qt 6.8 探针：按 A 后按 Return ⇒ keySequence=
+     * "A, Return"、keySequenceChanged=0、editingFinished=0；再按 Tab 才
+     * 收口 changed+1/finished+1）。此前本处注释写「对标 Qt：Return/Enter
+     * 确认序列」是**错误引用**（Qt 无此分支），已按同文件 Esc 分支
+     * （:377-384）的偏差写法订正；本扩展的权威锁见
+     * Test/QtAlign/XKeySequenceEditAlignTest.c:18-19/254-265（Return 确认
+     * → finished+1 且 changed+1）。与结束键组合同属「收口键」，置于 prevKey
      * 记账之前——确认不触发「先 clear 再录」。 */
     if (key == (int)XKey_Return || key == (int)XKey_Enter) {
         xkse_finishEditing(edit);
@@ -535,6 +552,10 @@ static void VXKeySequenceEdit_deinit(XKeySequenceEdit* self)
     if (!self) return;
     xkse_disarmIdleTimer(self);
     xkse_disarmReleaseTimer(self);
+    if (self->m_finishing) {
+        XClassDelete((XClass*)self->m_finishing);
+        self->m_finishing = NULL;
+    }
     XClass_Deinit_Parent(XWidget, (XWidget*)self);
 }
 
@@ -572,12 +593,18 @@ void XKeySequenceEdit_init(XKeySequenceEdit* self, XWidget* parent,
     self->m_releaseTimer = XTIMER_INVALID_ID;
     self->m_prevKey = -1;
     XMemset(&self->m_clearButtonRect, 0, sizeof(self->m_clearButtonRect));
-    /* 对标 Qt 6.8：默认结束键组合 {Qt::Key_Tab, Qt::Key_Backtab}。 */
-    self->m_finishingCount = 2;
-    self->m_finishing[0].modifiers = XKeyboardModifier_NoModifier;
-    self->m_finishing[0].key = (int)XKey_Tab;
-    self->m_finishing[1].modifiers = XKeyboardModifier_NoModifier;
-    self->m_finishing[1].key = (int)XKey_Backtab;
+    /* 对标 Qt 6.8：默认结束键组合 {Qt::Key_Tab, Qt::Key_Backtab}。
+     * [Qt6.8 对齐 2026-11-22] 动态容器承载（对标 QList，无条数上限）。 */
+    self->m_finishing = XVector_Create(XKeyCombination);
+    if (self->m_finishing) {
+        XKeyCombination combo;
+        XMemset(&combo, 0, sizeof(combo));
+        combo.modifiers = XKeyboardModifier_NoModifier;
+        combo.key = (int)XKey_Tab;
+        XVector_push_back_1_base(self->m_finishing, &combo);
+        combo.key = (int)XKey_Backtab;
+        XVector_push_back_1_base(self->m_finishing, &combo);
+    }
     /* 对标 QKeySequenceEditPrivate::init 的 setFocusPolicy(Qt::StrongFocus)：
      * 可经 Tab 与点击取得焦点（night #31：默认 NoFocus 使点击/Tab 均
      * 无法聚焦，捕获功能整体不可用）。 */
@@ -729,13 +756,17 @@ bool XKeySequenceEdit_isCapturing(const XKeySequenceEdit* self)
 int XKeySequenceEdit_finishingKeyCombinationCount(
     const XKeySequenceEdit* self)
 {
-    return self ? self->m_finishingCount : 0;
+    if (!self || !self->m_finishing) return 0;
+    return (int)XVector_size_base((const XContainer*)self->m_finishing);
 }
 
 const XKeyCombination* XKeySequenceEdit_finishingKeyCombinations(
     const XKeySequenceEdit* self)
 {
-    return self ? self->m_finishing : NULL;
+    if (!self || !self->m_finishing) return NULL;
+    if (XVector_size_base((const XContainer*)self->m_finishing) == 0)
+        return NULL;
+    return (const XKeyCombination*)XVector_constData(self->m_finishing);
 }
 
 void XKeySequenceEdit_setFinishingKeyCombinations(
@@ -743,16 +774,17 @@ void XKeySequenceEdit_setFinishingKeyCombinations(
 {
     int i;
     if (!self) return;
-    if (!combos || count <= 0) {
-        self->m_finishingCount = 0;
-        XMemset(self->m_finishing, 0, sizeof(self->m_finishing));
-        return;
+    if (!self->m_finishing) {
+        self->m_finishing = XVector_Create(XKeyCombination);
+        if (!self->m_finishing) return;
     }
-    if (count > XKEYSEQUENCEEDIT_MAX_FINISHING)
-        count = XKEYSEQUENCEEDIT_MAX_FINISHING;
+    /* 对标 qkeysequenceedit.cpp:220-225：`d->finishingKeyCombinations =
+     * finishingKeyCombinations;` —— 整体替换、**无条数上限**（旧实现
+     * 在 8 条处静默截断，已修）。 */
+    XVector_clear_base((XContainer*)self->m_finishing);
+    if (!combos || count <= 0) return;
     for (i = 0; i < count; ++i)
-        self->m_finishing[i] = combos[i];
-    self->m_finishingCount = count;
+        XVector_push_back_1_base(self->m_finishing, (void*)&combos[i]);
 }
 
 /* ==================== 信号 ==================== */

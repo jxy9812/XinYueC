@@ -147,10 +147,13 @@ static void storeEnsureHistoryWaterTemp(HsfServerStore* st)
                 XSqlRecord* rec = XSqlQuery_record(q);
                 const XVariant* var;
                 if (!rec) break;
-                /* 列 1 = 列名（PRAGMA table_info: cid,name,type,...）。 */
+                /* 列 1 = 列名（PRAGMA table_info: cid,name,type,...）。
+                 * [2026-11-22 泄漏根修] 用借用版：XVariant_toString 是
+                 * XString_fromVariant 的**深拷贝**（每列漏一个 XString，
+                 * 启动迁移约 19 列），`_const` 才是借用。 */
                 var = XSqlRecord_value_const(rec, 1);
                 if (var && XVariant_isValid(var)) {
-                    const XString* name = XVariant_toString(var);
+                    const XString* name = XVariant_toString_const(var);
                     const char* u8 = name ? XString_toUtf8(name) : NULL;
                     if (u8 && strcmp(u8, "water_temp") == 0) has = true;
                 }

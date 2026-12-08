@@ -159,14 +159,20 @@ static bool xpgraphics_egl_chooseConfig(EGLDisplay edpy, EGLint surfaceType,
  *          回退 ES2（驱动按别名探测降级）。
  */
 static EGLContext xpgraphics_egl_createContext(EGLDisplay edpy,
-                                                EGLConfig config)
+                                                EGLConfig config,
+                                                int* outClientVersion)
 {
     EGLContext ctx;
     EGLint attr3[] = { EGL_CONTEXT_CLIENT_VERSION, 3, EGL_NONE };
     EGLint attr2[] = { EGL_CONTEXT_CLIENT_VERSION, 2, EGL_NONE };
     ctx = eglCreateContext(edpy, config, EGL_NO_CONTEXT, attr3);
-    if (ctx != EGL_NO_CONTEXT) return ctx;
-    return eglCreateContext(edpy, config, EGL_NO_CONTEXT, attr2);
+    if (ctx != EGL_NO_CONTEXT) {
+        if (outClientVersion) *outClientVersion = 3;
+        return ctx;
+    }
+    ctx = eglCreateContext(edpy, config, EGL_NO_CONTEXT, attr2);
+    if (ctx != EGL_NO_CONTEXT && outClientVersion) *outClientVersion = 2;
+    return ctx;
 }
 
 /* ==================== 窗口会话 ==================== */
@@ -219,7 +225,7 @@ bool xpgraphics_egl_createOpenGL(XWindow* window, void** nativeState)
         XFree_System(state);
         return false;
     }
-    state->m_context = xpgraphics_egl_createContext(edpy, config);
+    state->m_context = xpgraphics_egl_createContext(edpy, config, NULL);
     if (state->m_context == EGL_NO_CONTEXT) {
         eglDestroySurface(edpy, state->m_surface);
         if (ownsDisplay) eglTerminate(edpy);
@@ -289,20 +295,69 @@ void* xpgraphics_egl_openGLProcAddress(void* nativeState, const char* name)
 
 /* ==================== 离屏会话（pbuffer） ==================== */
 
+/* 从已选 EGLConfig 回读平台实际格式（QPlatformOffscreenSurface::format 的
+   EGL 等价物）。eglGetConfigAttrib 失败统一置「未知」。 */
+static int xpgraphics_egl_configAttrib(EGLDisplay edpy, EGLConfig config,
+                                       EGLint attribute)
+{
+    EGLint value = 0;
+    if (!eglGetConfigAttrib(edpy, config, attribute, &value)) return -1;
+    return (int)value;
+}
+
+static void xpgraphics_egl_fillFormat(EGLDisplay edpy, EGLConfig config,
+                                      int clientVersion,
+                                      XPlatformSurfaceFormat* outFormat)
+{
+    int renderable = 0;
+    int sampleBuffers = -1;
+    if (!outFormat) return;
+    XPlatformSurfaceFormat_init(outFormat);
+    outFormat->redBufferSize =
+        xpgraphics_egl_configAttrib(edpy, config, EGL_RED_SIZE);
+    outFormat->greenBufferSize =
+        xpgraphics_egl_configAttrib(edpy, config, EGL_GREEN_SIZE);
+    outFormat->blueBufferSize =
+        xpgraphics_egl_configAttrib(edpy, config, EGL_BLUE_SIZE);
+    outFormat->alphaBufferSize =
+        xpgraphics_egl_configAttrib(edpy, config, EGL_ALPHA_SIZE);
+    outFormat->depthBufferSize =
+        xpgraphics_egl_configAttrib(edpy, config, EGL_DEPTH_SIZE);
+    outFormat->stencilBufferSize =
+        xpgraphics_egl_configAttrib(edpy, config, EGL_STENCIL_SIZE);
+    sampleBuffers = xpgraphics_egl_configAttrib(edpy, config,
+                                                EGL_SAMPLE_BUFFERS);
+    outFormat->samples = sampleBuffers > 0 ?
+        xpgraphics_egl_configAttrib(edpy, config, EGL_SAMPLES) : 0;
+    renderable = xpgraphics_egl_configAttrib(edpy, config,
+                                             EGL_RENDERABLE_TYPE);
+    /* 与高层枚举同值：1=OpenGL / 2=OpenGLES。本后端建的是 GLES 上下文。 */
+    if (renderable & (EGL_OPENGL_ES2_BIT | EGL_OPENGL_ES3_BIT))
+        outFormat->renderableType = 2;
+    else if (renderable & EGL_OPENGL_BIT)
+        outFormat->renderableType = 1;
+    outFormat->majorVersion = clientVersion; /* 实际拿到的 ES 主版本。 */
+    outFormat->minorVersion = 0; /* ES 上下文按 client version 只报主版本。 */
+    /* pbuffer 无交换语义 ⇒ swapBehavior 保持 0（未知）。 */
+}
+
 bool xpgraphics_egl_createOffscreen(uint32_t width, uint32_t height,
-                                    void** nativeState)
+                                    void** nativeState,
+                                    XPlatformSurfaceFormat* outFormat)
 {
     XPosixEglOffscreenState* state;
     Display* xdpy;
     EGLDisplay edpy = EGL_NO_DISPLAY;
     bool ownsDisplay = false;
     EGLConfig config = 0;
+    int clientVersion = 0;
     EGLint pbufferAttr[] = {
         EGL_WIDTH, (EGLint)width,
         EGL_HEIGHT, (EGLint)height,
         EGL_NONE
     };
     if (nativeState) *nativeState = NULL;
+    XPlatformSurfaceFormat_init(outFormat);
     if (!nativeState || width <= 0 || height <= 0) return false;
     xdpy = xpgraphics_egl_xdisplay();
     if (!xpgraphics_egl_acquire(xdpy, &edpy, &ownsDisplay)) return false;
@@ -328,13 +383,15 @@ bool xpgraphics_egl_createOffscreen(uint32_t width, uint32_t height,
         XFree_System(state);
         return false;
     }
-    state->m_context = xpgraphics_egl_createContext(edpy, config);
+    state->m_context = xpgraphics_egl_createContext(edpy, config,
+                                                    &clientVersion);
     if (state->m_context == EGL_NO_CONTEXT) {
         eglDestroySurface(edpy, state->m_surface);
         if (ownsDisplay) eglTerminate(edpy);
         XFree_System(state);
         return false;
     }
+    xpgraphics_egl_fillFormat(edpy, config, clientVersion, outFormat);
     *nativeState = state;
     return true;
 }

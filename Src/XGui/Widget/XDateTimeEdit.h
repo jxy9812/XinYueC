@@ -40,14 +40,55 @@
  *               弹层容器、贴边翻转、外部点击/Esc 关闭、选中回写）。
  *             - calendar/setCalendar/timeZone/setTimeZone（对标
  *               qdatetimeedit.cpp:313/329/1055/1061）：calendar 返回
- *               XCalendar 值对象、setCalendar 落值并下发到内置日历；
+ *               XCalendar 值对象、setCalendar 落值 + 下发到内置日历 +
+ *               **按新历法重解释重绘**（渲染/解析/步进三条管线同步换轨）；
  *               timeZone 借用返回内部 XTimeZone*、setTimeZone 取**内容
  *               拷贝**（调用方所有权不转移）并联动 m_timeSpec。
- *               [已登记偏差] displayFormat 的 't' 时区记号**未实现**
- *               （xdt_tokenize 记号集不含 't'；Qt 的 t/tt/ttt/tttt 四档
- *               见 qlocale.cpp:3736-3790）。补它需改记号表、分段宽度表、
- *               光标导航与键入解析四处，回归面大且与本次存取链路正交，
- *               故单独留作后续专项。
+ *               **[2026-11-29 Qt 6.8 对齐] setTimeZone = 瞬时重表达**：
+ *               Qt 的 QDateTimeEditPrivate::updateTimeZone 按
+ *               minimum → maximum → value 逐个
+ *               `toTimeZone(timeZone)`（qdatetimeedit.cpp:1775-1789）⇒
+ *               同一瞬时的另一种墙上钟。本库 XDateTime 只承载墙上钟 ⇒
+ *               赋值前先用**旧** m_timeZone 把墙上钟折成 UTC 毫秒、赋值后
+ *               用**新** tz 拉回墙上钟（minimum/maximum 同法先后换算）；
+ *               纯时间段格式（无日期段）下换算后
+ *               minimum.toTime() >= maximum.toTime() 时范围重置为当前值
+ *               当日 00:00:00.000/23:59:59.999（同 Qt 护栏）。
+ *               [有界偏差 2026-11-29] XDate 承载上界 9999-12-31（JD
+ *               5373484），而 Qt 在正偏移下会产出公元 10000 年
+ *               （9999-12-31 23:59:59.999Z → UTC+08:00）⇒ 本库把换算
+ *               结果**饱和**到 9999-12-31 23:59:59.999，偏差等于目标时区
+ *               偏移（现实时区 ≤14h）；该边界附近反复换区会按偏移量累积
+ *               漂移，正常年份区间不受影响。〔2026-12-04 Batch7 订正〕
+ *               **LocalTime 系统时区后端已接线**：POSIX 从 TZ 环境变量 /
+ *               `/etc/localtime` 解析 TZif（`XTimeZone_createSystemLocal`），
+ *               LocalTime 的偏移/缩写与首次换区的旧时区均按系统本地时区
+ *               （Qt 同语义）；解析失败 fail-closed 零偏移。**Windows
+ *               动态 DST 后端未接线**（GetTimeZoneInformation 需动态偏移
+ *               承载，现 fail-closed 零偏移，见 XTimeZone.h openNotes）；
+ *               裸 POSIX TZ 规则串（如 TZ=CST-8）不解析、回落 /etc/localtime。
+ *               [B4 批补齐] displayFormat 的 **'t' 时区记号**已落地
+ *               （对标 Qt 6.8：QDateTimeParser::parseFormat 的 't' 分支
+ *               qdatetimeparser.cpp:554-563 + QLocale::toString 的 't'
+ *               显示分支 qlocale.cpp:3736-3790）：连续 't' 计档、最多
+ *               4 档（1=短名/缩写、2=偏移无冒号 "+0800"、3=偏移带冒号
+ *               "+08:00"、4=长名）；4 档长名在框架无 XLocale/CLDR ⇒
+ *               取近似（IANA 给时区 ID），1~3 档与 Qt C locale 逐值
+ *               一致。时区段**不进公开 Section 枚举**（Qt 的
+ *               QDateTimeEdit::Section 也没有时区段：convertToPublic
+ *               对 TimeZoneSection 返回 NoSection）⇒ sectionCount
+ *               计入它、sectionAt/currentSection/displayedSections
+ *               一律回落 NoSection/不含该位。**键入解析口径**：时区段的
+ *               文本在解释文本时**跳过**（Qt 的时区段解析出的是「时区
+ *               偏移」并可改写时区；本库的时区由 timeZone/setTimeZone
+ *               属性单独承载，不从文本反解），故该段不接受数字键入、
+ *               步进亦被拒（xdt_applySectionValue 的 default 分支）。
+ *             [局部刷新 2026-11-22] 弹层态 paintEvent 与日历弹层容器
+ *             paintEvent 消费 PAINT 矩形：边框/箭头/时间行各元素按矩形
+ *             相交跳过（时间行含分段标签、▲▼ 按钮、段值框与选中段
+ *             Highlight 描边），脏区外由 PAINT 裁剪收口；分段文本与
+ *             分段选中高亮由内嵌 XLineEdit 子件自绘（各自的 PAINT 区域），
+ *             像素与整幅绘制逐位一致。
  * @note       模块总开关 XDATETIMEEDIT_ON 定义于 XGuiConfig.h。
  * @author     XinYueC 团队
  */
@@ -269,8 +310,13 @@ XCalendar XDateTimeEdit_calendar(const XDateTimeEdit* self);
  * @brief      设置历法（对标 QDateTimeEdit::setCalendar，qdatetimeedit.cpp:329）。
  * @details    Qt 的实现是「存旧值 → setDateTime(无效) → 换历法 → 恢复旧值」
  *             （防止换历法时旧值在新历法下非法导致崩溃）。本库 XDateTime 只
- *             承载公历儒略日，换历法不改变值的内部表示，故等价实现为
- *             「校验有效性 + 落存储值」；无效历法忽略（保持原值）。
+ *             承载儒略日，换历法不改变值的内部表示，故等价实现为
+ *             「校验有效性 + 落存储值 + 按新历法重新解释并重绘」：
+ *             渲染（textFromDateTime 的 calendar 口径，qdatetimeedit.cpp:1452-1456）、
+ *             键入解析、分段步进（QDateTimeParser 的 getDigit/setDigit/
+ *             absoluteMax 全部走 calendar，qdatetimeparser.cpp:60-69/127-210/
+ *             227-263）三条管线同步换轨，显示与值不再自相矛盾。
+ *             无效历法忽略（保持原值）。
  * @param      self 目标控件；NULL 时不执行任何操作。
  * @param      calendar 历法值；无效时忽略。
  * @return     无。
@@ -292,8 +338,13 @@ const XTimeZone* XDateTimeEdit_timeZone(const XDateTimeEdit* self);
  * @details    取**内容拷贝**：堆资源（IANA 解析数据）由本控件内部复制持有，
  *             调用方传入的 zone 仍归调用方，需自行 XTimeZone_release
  *             （Qt 的值语义同款）。同值早退（spec 与偏移/id 一致时不重设）。
- *             设置后同步把 m_timeSpec 置为 zone 的 spec（对齐 Qt
- *             updateTimeZone 的 timeSpec 联动）。
+ *             **[2026-11-29] 瞬时重表达**：对齐 Qt
+ *             QDateTimeEditPrivate::updateTimeZone（qdatetimeedit.cpp:1775-1789）
+ *             ——minimum/maximum/value 逐个换算到新时区，**瞬时不变、墙上钟
+ *             变**（如 UTC 12:00 换 UTC+08:00 得 20:00）；纯时间段格式下
+ *             换算后时间范围倒置时重置为当前值当日全天。9999 年界饱和
+ *             （有界偏差，见文件头 @details）。设置后同步把 m_timeSpec 置为
+ *             zone 的 spec（对齐 Qt updateTimeZone 的 timeSpec 联动）。
  * @param      self 目标控件；NULL 时不执行任何操作。
  * @param      zone 时区值；NULL 视为 LocalTime。
  * @return     无。

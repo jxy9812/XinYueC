@@ -82,7 +82,10 @@ typedef struct {
     int64_t uni_offset;             /**< Unicode表起始偏移 */
 } XChar_FileGlobal;
 
-static XChar_FileGlobal s_files = { NULL, false, 0, 0, 0 };
+static XChar_FileGlobal s_files = {
+    .file = NULL, .file_opened = false, .entry_count = 0,
+    .gbk_offset = 0, .uni_offset = 0
+};
 
 #endif /* XCHAR_FILE_THREAD_SAFE */
 

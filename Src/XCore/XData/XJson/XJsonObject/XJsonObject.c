@@ -157,30 +157,43 @@ static bool XJsonObject_insertRefValue(XJsonObject* object, const char* key,
 bool XJsonObject_insert_keyUtf8_string_ref(XJsonObject* object, const char* key,
                                            XString* strValue)
 {
-    if (object == NULL || key == NULL || strValue == NULL)
-        return false;
+    if (strValue == NULL)
+        return false;   /* NULL 入参不接管（AGENTS.md set/insert*_ref 三态） */
     XJsonValue_Init(value, XJsonValue_String);
     value->data.string = strValue;   /* 指针接管：零分配 */
+    if (object == NULL || key == NULL) {
+        /* 接管即失所有权 ⇒ 参数非法时的失败也由被调方释放（头注契约）。 */
+        XJsonValue_deinit(value);
+        return false;
+    }
     return XJsonObject_insertRefValue(object, key, value);
 }
 
 bool XJsonObject_insert_keyUtf8_array_ref(XJsonObject* object, const char* key,
                                           XJsonArray* array)
 {
-    if (object == NULL || key == NULL || array == NULL)
+    if (array == NULL)
         return false;
     XJsonValue_Init(value, XJsonValue_Array);
     value->data.array = array;       /* 指针接管：零分配 */
+    if (object == NULL || key == NULL) {
+        XJsonValue_deinit(value);
+        return false;
+    }
     return XJsonObject_insertRefValue(object, key, value);
 }
 
 bool XJsonObject_insert_keyUtf8_object_ref(XJsonObject* object, const char* key,
                                            XJsonObject* valueObj)
 {
-    if (object == NULL || key == NULL || valueObj == NULL)
+    if (valueObj == NULL)
         return false;
     XJsonValue_Init(value, XJsonValue_Object);
     value->data.object = valueObj;   /* 指针接管：零分配 */
+    if (object == NULL || key == NULL) {
+        XJsonValue_deinit(value);
+        return false;
+    }
     return XJsonObject_insertRefValue(object, key, value);
 }
 

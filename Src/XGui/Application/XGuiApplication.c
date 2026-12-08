@@ -251,6 +251,33 @@ static XPlatformInputContext* XGuiApplication_activeInputContext(
 /** @brief notify 虚槽：按键派发前先经输入上下文过滤（Qt4 遗产语义）。 */
 static bool VXGuiApplication_notify(XObject* receiver, XEvent* event)
 {
+    /* 对标 Qt 的修饰键状态维护：QGuiApplicationPrivate::processMouseEvent
+     * 以 `modifier_buttons = mouse->modifiers()` 更新、processKeyEvent
+     * 同样更新键盘修饰键；本仓此前后者只有 setter 无派发侧写入 ⇒
+     * selectionCommand(index, nullptr) 读到的 XGuiApplication_
+     * keyboardModifiers 永远为 0（qabstractitemview.cpp:4233-4234 的
+     * 无事件回落失效）。此处只写状态、不改任何派发结果。 */
+    if (event) {
+        XGuiApplication* appState = XGuiApplication_instance();
+        if (appState) {
+            switch (event->m_type) {
+            case XEVENT_TYPE_MOUSE_BUTTON_PRESS:
+            case XEVENT_TYPE_MOUSE_BUTTON_RELEASE:
+            case XEVENT_TYPE_MOUSE_BUTTON_DBL_CLICK:
+            case XEVENT_TYPE_MOUSE_MOVE:
+                appState->m_keyboardModifiers =
+                    XMouseEvent_modifiers((const XMouseEvent*)event);
+                break;
+            case XEVENT_TYPE_KEY_PRESS:
+            case XEVENT_TYPE_KEY_RELEASE:
+                appState->m_keyboardModifiers =
+                    XKeyEvent_modifiers((const XKeyEvent*)event);
+                break;
+            default:
+                break;
+            }
+        }
+    }
 #if XINPUTMETHOD_ON || (XPLATFORMINTEGRATION_ON && XPLATFORMINPUTCTX_ON)
     /* 对标 Qt4 QApplication::notify 的 QInputContext::filterEvent 遗产语义
      * （Qt6 由 platformContext 过滤承接）：KEY_PRESS/KEY_RELEASE 在派发到
@@ -1476,10 +1503,22 @@ void XGuiApplication_setPaletteColorSchemeFollowEnabled(bool on)
 
 /* ==================== 输入状态 ==================== */
 
+/** @brief 无 GUI 应用实例时的键盘修饰键缓存（有界差异）。
+ *  @details 正常 GUI 程序在 VXGuiApplication_notify 里按事件维护应用对象
+ *           的 m_keyboardModifiers；但纯 XCoreApplication 宿主（QtAlign
+ *           测试宿主、无 GUI 的裁剪档）没有 XGuiApplication 实例 ⇒ 旧实现
+ *           的 setter 静默丢弃、getter 恒 0，修饰键派生（Qt selectionCommand
+ *           (index, nullptr) 的回落，qabstractitemview.cpp:4233-4234）
+ *           在这种宿主里永远不可达也无法回归。此处保留一个进程级缓存：
+ *           有 GUI 应用时仍以应用对象字段为事实源（本缓存同步写入，保证
+ *           应用销毁后读值不跳变）；无 GUI 应用时由 setter 写入本缓存。 */
+static XKeyboardModifiers g_keyboardModifiersFallback =
+    XKeyboardModifier_NoModifier;
+
 XKeyboardModifiers XGuiApplication_keyboardModifiers(void)
 {
     XGuiApplication* app = XGuiApplication_instance();
-    return app ? app->m_keyboardModifiers : XKeyboardModifier_NoModifier;
+    return app ? app->m_keyboardModifiers : g_keyboardModifiersFallback;
 }
 
 XKeyboardModifiers XGuiApplication_queryKeyboardModifiers(void)
@@ -1490,12 +1529,13 @@ XKeyboardModifiers XGuiApplication_queryKeyboardModifiers(void)
         return XPlatformIntegration_queryKeyboardModifiers(
             app->m_platformIntegration);
 #endif /* XPLATFORMINTEGRATION_ON */
-    return app ? app->m_keyboardModifiers : XKeyboardModifier_NoModifier;
+    return app ? app->m_keyboardModifiers : g_keyboardModifiersFallback;
 }
 
 void XGuiApplication_setKeyboardModifiers(XKeyboardModifiers modifiers)
 {
     XGuiApplication* app = XGuiApplication_instance();
+    g_keyboardModifiersFallback = modifiers;
     if (app) app->m_keyboardModifiers = modifiers;
 }
 

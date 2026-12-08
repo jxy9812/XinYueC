@@ -54,6 +54,18 @@
 
 #include "XFileDialog.h"
 #include "XWidget_Protected.h"
+/* [B3 filedlg] List/Detail 双视图：两视图常驻同一 XStackedWidget（对标
+ * Qt qFileDialogUi->stackedWidget 双页，qfiledialog.ui:180-236：page
+ * 184-209 载 listView、page_2 210-235 载 treeView）。
+ * XSTACKEDWIDGET_ON 与 XDIALOG_ON 的裁剪条件同源（XGuiConfig.h:861-871
+ * 与 :916 同在「!XWIDGET_ON || !XGUIAPPLICATION_ON || !XWINDOW_ON」块内
+ * ⇒ 本文件门控（XWIDGET_ON && XDIALOG_ON）成立时该开关恒为 1）。 */
+#include "XStackedWidget.h"
+#include "XImage.h"              /* List 视图条目装饰图（XStyle 标准位图转存） */
+#include "XPixmap.h"             /* XStyle_standardPixmap_base 产物 → XImage */
+#include "XIcon.h"               /* 图标提供者产物（XIcon → 装饰 XImage） */
+#include "XStyle.h"              /* XStyleSP_DirClosedIcon/XStyleSP_FileIcon */
+#include "XItemSelectionModel.h" /* 双视图选中集合按路径同步 */
 /* accept 校验的 itemNotFound/itemAlreadyExists 提示弹窗（对标 Qt
  * QFileDialogPrivate 的 QMessageBox 用法）：依赖与 XMessageBox.h 同款
  * 门（缺一裁剪配置时静默跳过弹窗，仅保留「不关窗」语义）。 */
@@ -108,9 +120,13 @@ static XString* xfiledialog_dupString(const XString* src)
 #define XFF_NAME_SEARCH   "qt_file_dialog_search_box"
 #define XFF_NAME_NAMELABEL "qt_file_dialog_name_label"
 #define XFF_NAME_TYPELABEL "qt_file_dialog_type_label"
+/* [B3 filedlg] 双视图容器与 List 视图（对标 Qt qFileDialogUi->stackedWidget
+ * / listView 的子对象命名；两视图均在容器内 ⇒ 取回入口递归查找）。 */
+#define XFF_NAME_VIEWSTACK "qt_file_dialog_view_stack"
+#define XFF_NAME_LISTVIEW  "qt_file_dialog_list_view"
 
 /* 前置声明（定义在文件后部装配区/收尾区）：
- * - xff_childByName：按 objectName 查直接子控件；
+ * - xff_childByName：按 objectName 查子控件（递归）；
  * - xff_sortViewUninstall：树实例虚表接管回收（deinit 属主核对）；
  * - xff_buildInto：控件树装配体（P3-37 拆分；showEvent 首显装配与
  *   静态便捷路径共用同一份装配体与回收纪律），其 XFFLayouts 形参待
@@ -126,15 +142,59 @@ static void xff_showEnsureBuilt(XFileDialog* dlg);
 /* 已装配的文件列表树借用查询（未建树 NULL；setFilter/
  * setItemDelegate/restoreState/saveState 共用）。 */
 static XTreeWidget* xff_viewOf(const XFileDialog* dlg);
+/* [B3 filedlg] 双视图查询/切换（定义见文件末视图区）：
+ * - xff_stackOf：双视图容器借用查询（未装配 NULL）；
+ * - xff_listViewOf：List 视图借用查询（未装配 NULL）；
+ * - xff_activeView：当前页对应的视图（Detail 树 / List 列表；未装配
+ *   回落树）；
+ * - xff_applyViewMode：按 m_viewMode 切页（含两视图选中集合同步）。 */
+static XStackedWidget* xff_stackOf(const XFileDialog* dlg);
+static XListView* xff_listViewOf(const XFileDialog* dlg);
+static XAbstractItemView* xff_activeView(const XFileDialog* dlg);
+static void xff_applyViewMode(XFileDialog* dlg);
+/* 视图行数/行名/选中行的通用读取（树与列表双口径，见视图区）。 */
+static int xff_viewRowCount(const XFileDialog* dlg,
+                            const XAbstractItemView* view);
+static const char* xff_viewRowName(const XFileDialog* dlg,
+                                   const XAbstractItemView* view, int row);
+static int xff_collectSelectedRowsOf(const XFileDialog* dlg,
+                                     const XAbstractItemView* view,
+                                     int** outRows);
 /* 按 fileMode 应用视图选择模式（P0-31：ExistingFiles→ExtendedSelection、
- * 其余→SingleSelection；setFileMode 与装配体收尾共用）。 */
+ * 其余→SingleSelection；setFileMode 与装配体收尾共用；双视图同设）。 */
 static void xff_applySelectionMode(XFileDialog* dlg);
 /* 按当前目录/过滤器/搜索前缀/排序态重填文件列表（setDirectory 后
  * 视图随动；定义见目录枚举区）。 */
 static void xff_refresh(XFileDialog* dlg);
+/* [实例路径属性兑现 2026-11-17] 已装配控件树的属性同步助手（定义见
+ * 目录枚举区末）：Qt 的 setDirectory/setNameFilter(s)/selectNameFilter/
+ * setHistory/setSidebarUrls/setLabelText/setFileMode 在非原生对话框建树
+ * 后都直接改对应控件（qfiledialog.cpp:923-958 setDirectory→setRootIndex、
+ * :1415-1438 setNameFilters→fileTypeCombo 重建+useNameFilter(0)、
+ * :1455-1475 selectNameFilter→combo 选中+useNameFilter、
+ * :401-406 setSidebarUrls→sidebar->setUrls、
+ * :2001-2006 setLabelText→setLabelTextControl(:1967-1995)、
+ * :1686-1714 setFileMode→选择模式(:1696-1702)/标签与按钮文案(:1711-1712)）。
+ * 未装配时均为纯状态写入，由 xff_buildInto 首装配
+ * 兑现——两条路径不得各造一套文案规则。 */
+static void xff_refreshFilterUi(XFileDialog* dlg, bool rebuildItems);
+static void xff_rebuildDirCombo(XFileDialog* dlg);
+static void xff_syncDirCombo(XFileDialog* dlg);
+static void xff_rebuildNav(XFileDialog* dlg);
+static void xff_applyModeUi(XFileDialog* dlg);
+/* [Options 消费 2026-11-26] 已装配控件树按选项位刷新（对标 Qt
+ * QFileDialog::setOptions 的 usingWidgets() 分支，qfiledialog.cpp:768-805：
+ * ReadOnly ⇒ 模型只读 + 禁 newFolder/rename/delete，**文件名输入框仍可
+ * 编辑**；本仓前三面均无对应物，见 xff_applyOptionsUi 注记）。
+ * HideNameFilterDetails 由过滤器下拉显示文本消费，见 xff_filterDisplayText）。 */
+static void xff_applyOptionsUi(XFileDialog* dlg);
+static void xff_applyLabelTextUi(XFileDialog* dlg, XFileDialogDialogLabel label);
 #endif
 /* showEvent 槽自身无门（class_init 无条件注册虚表槽）。 */
 static void VXFileDialog_showEvent(XWidget* self, XEvent* event);
+/* keyPress 收口槽（[B23 base-keys 连带]）：侧栏 Return/Enter 消费，
+ * class_init 无条件注册虚表槽。 */
+static void VXFileDialog_keyPressEvent(XWidget* self, XEvent* event);
 
 /* 不透明借用登记（delegate/proxy，定义在文件尾）：xff_buildInto 装配
  * 体（文件中部）需要回读登记值接入视图（P3-46），前置声明。 */
@@ -182,8 +242,8 @@ static XString* xff_effectiveDirectory(const XFileDialog* self)
  *  此处前置声明供 selectFile 复用，避免两套拼接口径。 */
 static XString* xff_joinPath(const XString* dir, const char* name);
 
-/** @brief 绝对路径的父目录（QFileInfo::path；qfiledialog.cpp:1071-1075
- *  `QFileInfo(filename).absoluteDir().path()`）。
+/** @brief 绝对路径的父目录（QFileInfo::path；qfiledialog.cpp:1086-1092
+ *  `QFileInfo(filename).absoluteDir().path()` + setDirectory）。
  *  @return 新建 XString，调用方拥有；失败返回 NULL。 */
 static XString* xff_absoluteParentDir(const XString* filename)
 {
@@ -438,6 +498,42 @@ static void VXFileDialog_showEvent(XWidget* self, XEvent* event)
                   void (*)(XWidget*, XEvent*))(self, event);
 }
 
+/** @brief 对话框级键收口：侧栏导航列表内的 Return/Enter 在此消费。
+ *  @details [B23 base-keys 连带，用户已授权对齐 Qt] 视图基类 Return/Enter
+ *           已改 Qt 非 macOS 口径「发 activated + event->ignore()」
+ *           （qabstractitemview.cpp:2544-2554，原「accept 消费」口径废止）
+ *           ⇒ 键沿父链上抛（XWidget.c:3422-3437 父链传播）。裸 XListView
+ *           承载的侧栏（XFF_NAME_NAV，无专属 keyPress 覆写）里的回车
+ *           会落进 XDialog 的默认按钮分支（XDialog.c Return→default
+ *           button）⇒ 「侧栏跳转 + 默认按钮点击」双动作。
+ *           Qt 的文件对话框两视图 keyPressEvent 一律 `e->accept()` 收口
+ *           （QFileDialogListView/QFileDialogTreeView，qfiledialog.cpp
+ *           :4106-4118/:4137-4149——防键到对话框默认按钮）。文件列表
+ *           XTreeWidget 已在自身 keyPress 内 accept（XTreeWidget B22
+ *           收口），侧栏在此补齐同一口径：焦点在侧栏列表（含其子控件）
+ *           内时接受 Return/Enter，其余键交 XDialog 缺省分支（Esc
+ *           reject / Tab 遍历 / 默认按钮点击）。 */
+static void VXFileDialog_keyPressEvent(XWidget* self, XEvent* event)
+{
+    XFileDialog* dlg = (XFileDialog*)self;
+    if (dlg && event && XEvent_type(event) == XEVENT_TYPE_KEY_PRESS &&
+        (XKeyEvent_key((XKeyEvent*)event) == XKey_Return ||
+         XKeyEvent_key((XKeyEvent*)event) == XKey_Enter)) {
+        XWidget* nav = xff_childByName(&dlg->m_base, XFF_NAME_NAV);
+        XWidget* focus = XWidget_focusWidget(self);
+        while (focus) {
+            if (focus == nav) {
+                XEvent_accept(event);
+                return;
+            }
+            if (focus == (XWidget*)dlg) break;
+            focus = XWidget_parentWidget(focus);
+        }
+    }
+    XClass_Parent(XDialog, EXWidget_KeyPressEvent,
+                  void (*)(XWidget*, XEvent*))(self, event);
+}
+
 /** @brief 释放对话框自有拥有字段，再委托父类。 */
 static void VXFileDialog_deinit(XFileDialog* self)
 {
@@ -502,7 +598,40 @@ static void VXFileDialog_deinit(XFileDialog* self)
      * 不变）。时序：无在册对话框时清零条目对任何存活者零影响。 */
     xff_backStackReleaseIfIdle();
 #endif
-    XClass_Deinit_Parent(XDialog, (XDialog*)self);
+    {
+        /* [B3 filedlg] 析构帧的两笔资源，次序各有硬约束：
+         * ① List 视图模型**晚于子树**释放（视图按借用持有模型，子树析构
+         *    帧不触碰该指针）——先摘出、交基类帧销毁子树、最后删模型；
+         * ② 两枚条目装饰图**必须活到子树之后**：装饰经
+         *    XAbstractItemView_setItemDecoration 以**借用指针**存进视图
+         *    role 表，视图析构时不释放它 ⇒ 图在子树析构后再删。
+         * [iconProvider] provider 生成的逐行装饰图同一约束（m_entryIcons
+         * 向量里的每个 XImage 也被视图借用）⇒ 与两枚固定图同批、在子树
+         * 析构后释放。
+         * 字段先摘出并清零，防重入二次释放。 */
+        XAbstractItemModel* listModel =
+            (XAbstractItemModel*)self->m_listModel;
+        XImage* dirIcon = (XImage*)self->m_listIconDir;
+        XImage* fileIcon = (XImage*)self->m_listIconFile;
+        XVector* entryIcons = (XVector*)self->m_entryIcons;
+        self->m_listModel = NULL;
+        self->m_listIconDir = NULL;
+        self->m_listIconFile = NULL;
+        self->m_entryIcons = NULL;
+        XClass_Deinit_Parent(XDialog, (XDialog*)self);
+        if (listModel) XClassDelete((XClass*)listModel);
+        if (dirIcon) XClassDelete((XClass*)dirIcon);
+        if (fileIcon) XClassDelete((XClass*)fileIcon);
+        if (entryIcons) {
+            int64_t i, n = (int64_t)XContainer_size_base(
+                (const XContainer*)entryIcons);
+            for (i = 0; i < n; ++i) {
+                XImage** slot = (XImage**)XVector_at_base(entryIcons, i);
+                if (slot && *slot) XClassDelete((XClass*)*slot);
+            }
+            XClassDelete((XClass*)entryIcons);
+        }
+    }
 }
 
 XVtable* XFileDialog_class_init(void)
@@ -510,6 +639,8 @@ XVtable* XFileDialog_class_init(void)
     XVTABLE_INIT_DEFAULT(XFileDialog)
     XVTABLE_INHERIT_XCLASS(XDialog);
     XVTABLE_OVERLOAD_DEFAULT(EXWidget_ShowEvent, VXFileDialog_showEvent);
+    XVTABLE_OVERLOAD_DEFAULT(EXWidget_KeyPressEvent,
+                             VXFileDialog_keyPressEvent);
     XVTABLE_OVERLOAD_DEFAULT(EXClass_Deinit, VXFileDialog_deinit);
     return XVTABLE_DEFAULT;
 }
@@ -530,7 +661,15 @@ void XFileDialog_init(XFileDialog* self, XWidget* parent, XWidgetFlags flags)
     self->m_acceptMode = XFileDialog_AcceptOpen;
     self->m_viewMode = XFileDialogViewMode_Detail;
     self->m_options = 0;
-    self->m_directory = NULL;
+    /* Qt QFileDialogArgs 构造即把空 URL 落为 lastVisited 或
+     * QDir::currentPath（qfiledialog.cpp:2628-2642）⇒ 构造后 directory()/
+     * history() 至少是 cwd，不是空。本仓无 lastVisited 持久化 ⇒ 取 cwd
+     * （2026-11-27 T 批复核；旧实现到首显 xff_buildInto 才补）。 */
+    {
+        XDir* cwd = XDir_create_1();
+        self->m_directory = cwd ? XDir_absolutePath(cwd) : NULL;
+        if (cwd) XClassDelete((XClass*)cwd);
+    }
     /* 缺省名称过滤器 = "All Files (*)"（qplatformdialoghelper.cpp:
      * 587-591 nameFilters() 在 useDefaultNameFilters 时返回该串；
      * qfiledialog.cpp:653 retranslateStrings 调 setNameFilter(缺省)）。
@@ -554,6 +693,18 @@ void XFileDialog_init(XFileDialog* self, XWidget* parent, XWidgetFlags flags)
         int i;
         for (i = 0; i < 5; ++i) self->m_labelTexts[i] = NULL;
     }
+    /* [B3 filedlg] 双视图外部资源显式清零（XMemset 已清零，此处按
+     * 「结构体新增字段 init 显式清零」纪律点名，MSVC /RTC1 下不留
+     * 依赖 memset 的隐性假设）：List 模型与两枚装饰图由装配体创建、
+     * 析构帧回收，未装配时恒 NULL。 */
+    self->m_listModel = NULL;
+    self->m_listIconDir = NULL;
+    self->m_listIconFile = NULL;
+    /* [iconProvider/proxyModel] 追加字段同纪律显式清零：provider 装饰图
+     * 缓存与代理登记未使用时不持有任何资源。 */
+    self->m_iconProvider = NULL;
+    self->m_entryIcons = NULL;
+    self->m_proxyModel = NULL;
 }
 
 XFileDialog* XFileDialog_create_ex(XMemoryType memory, XWidget* parent,
@@ -562,6 +713,54 @@ XFileDialog* XFileDialog_create_ex(XMemoryType memory, XWidget* parent,
     XFileDialog* self = (XFileDialog*)XMemory_malloc(sizeof(*self), memory);
     if (!self) return NULL;
     XFileDialog_init(self, parent, flags);
+    Set_Class_Memory(self, memory);
+    Set_Class_IsHeap(self, true);
+    return self;
+}
+
+void XFileDialog_init_2(XFileDialog* self, XWidget* parent, XWidgetFlags flags,
+                        const char* caption, const char* directory,
+                        const char* filter)
+{
+    if (!self) return;
+    /* 对标 Qt 6.8 QFileDialog(parent, caption, directory, filter)
+     * （qfiledialog.cpp:345-356）：构造即应用三项。次序照
+     * QFileDialogPrivate::init（qfiledialog.cpp:2911-2924）：
+     * 标题(:2911-2915) → 过滤器(:2922-2923) → 目录(:2924)。
+     * 空串口径也照 Qt：
+     *  - caption 空 ⇒ `if (!args.caption.isEmpty())` 跳过，保留缺省标题；
+     *  - filter 空 ⇒ `if (!args.filter.isEmpty())` 跳过，保留缺省
+     *    "All Files (*)"（本 init 已装该缺省）；
+     *  - directory 空 ⇒ QUrl::fromLocalFile("") 为无效 URL，
+     *    setDirectoryUrl 在 `if (!directory.isValid()) return;`
+     *    （qfiledialog.cpp:991-994）早退 ⇒ 保持本库缺省当前目录口径。 */
+    XFileDialog_init(self, parent, flags);
+    if (caption && caption[0])
+        XWidget_setWindowTitle_2((XWidget*)self, caption);
+    if (filter && filter[0]) {
+        XString* f = XString_create_utf8(filter);
+        if (f) {
+            XFileDialog_setNameFilter(self, f);
+            XClassDelete((XClass*)f);
+        }
+    }
+    if (directory && directory[0]) {
+        XString* d = XString_create_utf8(directory);
+        if (d) {
+            XFileDialog_setDirectory(self, d);
+            XClassDelete((XClass*)d);
+        }
+    }
+}
+
+XFileDialog* XFileDialog_create_ex_2(XMemoryType memory, XWidget* parent,
+                                     XWidgetFlags flags, const char* caption,
+                                     const char* directory,
+                                     const char* filter)
+{
+    XFileDialog* self = (XFileDialog*)XMemory_malloc(sizeof(*self), memory);
+    if (!self) return NULL;
+    XFileDialog_init_2(self, parent, flags, caption, directory, filter);
     Set_Class_Memory(self, memory);
     Set_Class_IsHeap(self, true);
     return self;
@@ -579,8 +778,13 @@ void XFileDialog_setFileMode(XFileDialog* self, XFileDialogFileMode mode)
      * 视图同设——本库收拢为单一 XTreeWidget 文件列表视图）。未装配
      * （实例路径 create→setFileMode→首显）时由装配体 xff_buildInto
      * 收尾统一应用（xff_applySelectionMode），不落「设了不兑现」。 */
-    if (self->m_ffBuilt)
+    if (self->m_ffBuilt) {
         xff_applySelectionMode(self);
+        /* [实例路径属性兑现] 模式相关文案/只读态随动（Qt setFileMode →
+         * 选择模式(:1696-1702) + 标签/按钮文案(:1711-1712)，
+         * qfiledialog.cpp:1686-1714）。 */
+        xff_applyModeUi(self);
+    }
 #endif
 }
 
@@ -594,10 +798,44 @@ XFileDialogAcceptMode XFileDialog_acceptMode(const XFileDialog* self)
 { return self ? self->m_acceptMode : XFileDialog_AcceptOpen; }
 
 void XFileDialog_setViewMode(XFileDialog* self, XFileDialogViewMode mode)
-{ if (self) self->m_viewMode = mode; }
+{
+    if (!self) return;
+    if (mode != XFileDialogViewMode_List &&
+        mode != XFileDialogViewMode_Detail)
+        return;
+    /* 对标 Qt 6.8 QFileDialog::setViewMode（qfiledialog.cpp:1651-1661）：
+     * 先记选项（`d->options->setViewMode(...)`），widgets 路径随即
+     * showListView()/showDetailsView() 切页。未装配（实例路径
+     * create→setViewMode→首显）只记值，由 xff_buildInto 收尾按当前页
+     * 兑现——与 Qt options 先记、createWidgets 后应用的时序一致。
+     * 切页不重列目录、不丢选择（xff_applyViewMode 内按条目路径同步
+     * 两视图的选中集合/当前行）。 */
+    self->m_viewMode = (uint8_t)mode;
+#if XFILE_ON && XDIR_ON
+    if (self->m_ffBuilt)
+        xff_applyViewMode(self);
+#endif
+}
 
 XFileDialogViewMode XFileDialog_viewMode(const XFileDialog* self)
-{ return self ? self->m_viewMode : XFileDialogViewMode_Detail; }
+{
+    if (!self) return XFileDialogViewMode_Detail;
+#if XFILE_ON && XDIR_ON
+    /* 对标 Qt 6.8 QFileDialog::viewMode（qfiledialog.cpp:1663-1669）：
+     * widgets 路径由当前页派生（Qt 判 `stackedWidget->currentWidget() ==
+     * listView->parent()`；本库两视图直接是容器页 ⇒ 页序 0=List、
+     * 1=Detail，同 qfiledialog.ui page/page_2）。未装配回读选项值。 */
+    {
+        const XStackedWidget* stack = xff_stackOf(self);
+        if (stack && XStackedWidget_count(stack) == 2) {
+            return (XStackedWidget_currentIndex(stack) == 0)
+                       ? XFileDialogViewMode_List
+                       : XFileDialogViewMode_Detail;
+        }
+    }
+#endif
+    return (XFileDialogViewMode)self->m_viewMode;
+}
 
 void XFileDialog_setNameFilter(XFileDialog* self, const XString* filter)
 {
@@ -653,6 +891,14 @@ void XFileDialog_setNameFilter(XFileDialog* self, const XString* filter)
         if (first)
             self->m_selectedNameFilter = xfiledialog_dupString(first);
     }
+#if XFILE_ON && XDIR_ON
+    /* 已装配：过滤器下拉重建 + 列表重列（Qt setNameFilter →
+     * setNameFilters → fileTypeCombo 重建 + useNameFilter(0)，
+     * qfiledialog.cpp:1415-1438（useNameFilter(0) 在 :1437））。
+     * 未装配由 xff_buildInto 首装配兑现。 */
+    if (self->m_ffBuilt)
+        xff_refreshFilterUi(self, true);
+#endif
 }
 
 void XFileDialog_setNameFilters(XFileDialog* self, const XStringList* filters)
@@ -676,10 +922,10 @@ void XFileDialog_setNameFilters(XFileDialog* self, const XStringList* filters)
             copy = NULL;
         }
     }
-    /* 对标 QFileDialog::setNameFilters（qfiledialog.cpp:1409-1436）：
-     * 列表整体替换后无条件 `d->useNameFilter(0)`——当前选中过滤器取
-     * 首条；列表为空则选中清空（本机 Qt 6.8 实测：setNameFilters 后
-     * selectedNameFilter()==首条，空列表后为 ""）。 */
+    /* 对标 QFileDialog::setNameFilters（qfiledialog.cpp:1415-1438）：
+     * 列表整体替换后无条件 `d->useNameFilter(0)`（:1437）——当前选中
+     * 过滤器取首条；列表为空则选中清空（本机 Qt 6.8 实测：
+     * setNameFilters 后 selectedNameFilter()==首条，空列表后为 ""）。 */
     xfiledialog_freeString(&self->m_selectedNameFilter);
     if (XStringList_size_base((const XContainer*)self->m_nameFilters) > 0) {
         const XString* first = (const XString*)(const void*)
@@ -687,6 +933,12 @@ void XFileDialog_setNameFilters(XFileDialog* self, const XStringList* filters)
         if (first)
             self->m_selectedNameFilter = xfiledialog_dupString(first);
     }
+#if XFILE_ON && XDIR_ON
+    /* 已装配：过滤器下拉重建 + 列表重列（同 setNameFilter 的
+     * useNameFilter(0) 效果，qfiledialog.cpp:1415-1438）。 */
+    if (self->m_ffBuilt)
+        xff_refreshFilterUi(self, true);
+#endif
 }
 
 XStringList* XFileDialog_nameFilters(const XFileDialog* self)
@@ -718,7 +970,7 @@ void XFileDialog_selectNameFilter(XFileDialog* self, const XString* filter)
 {
     int64_t i, n;
     if (!self) return;
-    /* 对标 QFileDialog::selectNameFilter（qfiledialog.cpp:1449-1475）：
+    /* 对标 QFileDialog::selectNameFilter（qfiledialog.cpp:1455-1475）：
      * 只有过滤器**在列表内**（findText 命中）才切换当前选中；不在列表
      * 的字符串不改变状态（本机 Qt 6.8 实测：selectNameFilter("Nope
      * (*.zzz)") 后 selectedNameFilter 仍为首条）。 */
@@ -730,6 +982,13 @@ void XFileDialog_selectNameFilter(XFileDialog* self, const XString* filter)
         if (f && XString_compare(f, filter) == 0) {
             xfiledialog_freeString(&self->m_selectedNameFilter);
             self->m_selectedNameFilter = xfiledialog_dupString(filter);
+#if XFILE_ON && XDIR_ON
+            /* 已装配：下拉选中跟随 + 列表重列（Qt selectNameFilter →
+             * combo 选中(:1472) + useNameFilter(:1473)，
+             * qfiledialog.cpp:1455-1475）。 */
+            if (self->m_ffBuilt)
+                xff_refreshFilterUi(self, false);
+#endif
             return;
         }
     }
@@ -752,7 +1011,12 @@ void XFileDialog_setDirectory(XFileDialog* self, const XString* directory)
      * 用户显式 setDirectory 不落成「改了不兑现」。 */
     if (self->m_ffBuilt) {
         XTreeWidget* view = xff_viewOf(self);
-        if (view) xff_refresh(self);
+        if (view) {
+            /* 地址下拉同步当前目录（Qt lookInCombo 与视图根联动，
+             * qfiledialog.cpp:923-958）。 */
+            xff_syncDirCombo(self);
+            xff_refresh(self);
+        }
     }
 #endif
 }
@@ -769,14 +1033,14 @@ void XFileDialog_selectFile(XFileDialog* self, const XString* filename)
     XString* chosen = NULL;
     if (!self || !filename) return;
     nameUtf8 = XString_toUtf8(filename);
-    if (!nameUtf8 || !nameUtf8[0]) return; /* Qt：空串忽略（qfiledialog.cpp:1060）。 */
+    if (!nameUtf8 || !nameUtf8[0]) return; /* Qt：空串忽略（qfiledialog.cpp:1067-1068）。 */
 #if XFILE_ON && XDIR_ON
     absolute = XDir_isAbsolutePath(filename);
 #else
     absolute = nameUtf8[0] == '/';
 #endif
     if (absolute) {
-        /* 绝对名：目录切到其父目录（qfiledialog.cpp:1069-1075
+        /* 绝对名：目录切到其父目录（qfiledialog.cpp:1086-1092
          * `if (d->model->rootPath() != filenamePath) setDirectory`）。 */
         XString* parent = xff_absoluteParentDir(filename);
         if (parent) {
@@ -795,7 +1059,7 @@ void XFileDialog_selectFile(XFileDialog* self, const XString* filename)
     }
     if (!chosen) return;
     /* Qt 用行编辑承载单选文件名：每次 selectFile 替换选择而不是累积
-     * （qfiledialog.cpp:1088 `selectionModel()->clear()` + setText；
+     * （qfiledialog.cpp:1095 `selectionModel()->clear()` + :1097 setText；
      * 探针 F7：两次 selectFile 后 selectedFiles()==1 条）。 */
     if (!self->m_selectedFiles)
         self->m_selectedFiles =
@@ -807,6 +1071,23 @@ void XFileDialog_selectFile(XFileDialog* self, const XString* filename)
     XStringList_clear_base((XContainer*)self->m_selectedFiles);
     XStringList_push_back_move_base(self->m_selectedFiles, chosen);
     XClassDelete((XClass*)chosen);
+#if XFILE_ON && XDIR_ON
+    /* Qt 口径：selectFile 同时回填文件名编辑（qfiledialog.cpp:1094-1097：
+     * `if (!isVisible() || !d->lineEdit()->hasFocus())
+     *      d->lineEdit()->setText(...)`；视图目录切换在 :1086-1092）
+     * ——实例路径下 selectedFile() 与
+     * 底部文件名框同源，双击/单击回填与程序化选中不脱节。 */
+    if (self->m_ffBuilt) {
+        XLineEdit* edit = (XLineEdit*)xff_childByName(&self->m_base,
+                                                      XFF_NAME_NAMEEDIT);
+        const XString* first = (const XString*)(const void*)
+            XStringList_at_base((const XVector*)self->m_selectedFiles, 0);
+        if (edit && first &&
+            (!XWidget_isVisible((XWidget*)self) ||
+             !XWidget_hasFocus((XWidget*)edit)))
+            XLineEdit_setText(edit, XString_toUtf8(first));
+    }
+#endif
 }
 
 XStringList* XFileDialog_selectedFiles(const XFileDialog* self)
@@ -879,9 +1160,15 @@ XString* XFileDialog_defaultSuffix(const XFileDialog* self)
 
 void XFileDialog_setOption(XFileDialog* self, XFileDialogOption option, bool on)
 {
+    XFileDialogOptions next;
     if (!self) return;
-    if (on) self->m_options |= (XFileDialogOptions)option;
-    else self->m_options &= (XFileDialogOptions)~option;
+    /* [Options 消费 2026-11-26] 与 Qt setOption 同构（qfiledialog.cpp:
+     * 731-737）：单选项写入经 setOptions 统一走「变更位 → 已装配控件树
+     * 即时兑现」漏斗，避免 setOption 绕过 ReadOnly 等消费点。 */
+    next = self->m_options;
+    if (on) next |= (XFileDialogOptions)option;
+    else next &= (XFileDialogOptions)~option;
+    XFileDialog_setOptions(self, next);
 }
 
 bool XFileDialog_testOption(const XFileDialog* self, XFileDialogOption option)
@@ -890,7 +1177,22 @@ bool XFileDialog_testOption(const XFileDialog* self, XFileDialogOption option)
 }
 
 void XFileDialog_setOptions(XFileDialog* self, XFileDialogOptions options)
-{ if (self) self->m_options = options; }
+{
+    if (!self) return;
+    self->m_options = options;
+#if XFILE_ON && XDIR_ON
+    /* [Options 消费 2026-11-26] 对标 Qt QFileDialog::setOptions 的
+     * `if (d->usingWidgets())` 分支（qfiledialog.cpp:768-805）：选项在
+     * 控件树已装配时立即兑现。本仓可落地面见 xff_applyOptionsUi
+     * （ReadOnly 只禁 model/newFolder/rename/delete，**不**设文件名框
+     * 只读；HideNameFilterDetails 重刷过滤器下拉）。未装配时纯状态写入，
+     * 由 xff_buildInto 首装配兑现（Directory 模式的文件夹回显只读）。
+     * [ReadOnly 终审修正] 此前 ReadOnly 被错误映射为「文件名输入只读」，
+     * 与 Qt qfiledialog.cpp:786-792 相反——见 xff_applyOptionsUi 注记。 */
+    if (self->m_ffBuilt)
+        xff_applyOptionsUi(self);
+#endif
+}
 
 XFileDialogOptions XFileDialog_options(const XFileDialog* self)
 { return self ? self->m_options : 0; }
@@ -903,6 +1205,13 @@ void XFileDialog_setLabelText(XFileDialog* self, XFileDialogDialogLabel label,
         return;
     xfiledialog_freeString(&self->m_labelTexts[(int)label]);
     self->m_labelTexts[(int)label] = xfiledialog_dupString(text);
+#if XFILE_ON && XDIR_ON
+    /* 已装配：即时落到对应控件（Qt setLabelText(:2001-2006) →
+     * setLabelTextControl(:1967-1995)）。未装配由 xff_buildInto
+     * 首装配兑现。 */
+    if (self->m_ffBuilt)
+        xff_applyLabelTextUi(self, label);
+#endif
 }
 
 XString* XFileDialog_labelText(const XFileDialog* self,
@@ -912,6 +1221,145 @@ XString* XFileDialog_labelText(const XFileDialog* self,
         label > XFileDialogDialogLabel_Reject)
         return XString_create();
     return xfiledialog_dupString(self->m_labelTexts[(int)label]);
+}
+
+/* ==================== 文件图标提供者（对标 QAbstractFileIconProvider） ====================
+ * Qt 6.8.3 qtbase/src/gui/image/qabstractfileiconprovider.h:16-40 与
+ * qabstractfileiconprovider.cpp：
+ *   - 四个虚函数：icon(IconType) / icon(const QFileInfo&) /
+ *     setOptions(Options) / options()；options 缺省 0（cpp:198-215 文档
+ *     "By default, all options are disabled"）。
+ *   - 缺省 icon(IconType) 取平台主题标准图标（cpp:36-108），缺省
+ *     icon(QFileInfo) 同源（cpp:115-126：root→Drive / dir→Folder /
+ *     其余按 MIME 主题名）。
+ *   - QFileDialog::setIconProvider 交给 QFileSystemModel
+ *     （qfiledialog.cpp:1946-1956），条目 DecorationRole 即 provider 产物。
+ * 本库映射：
+ *   - 无平台主题单例 ⇒ 缺省取图标虚槽**留空**（out 由调用方 XIcon_init），
+ *     消费端（xff_providerEntryIcon）在空图标时回落 XStyle 标准位图 ⇒
+ *     缺省 provider 净效果与 Qt 一致；
+ *   - 虚槽出参 XIcon*（本库所有权风格，避免跨 ABI 返回值）。
+ * 同文件内 XFileDialog 的条目装饰是唯一消费点（xff_fillListView），
+ * 见那里的 provider 优先/回落注释。 */
+
+/** @brief 缺省 icon(IconType)：无平台主题 ⇒ 留空（消费端回落 XStyle）。 */
+static void VXAbstractFileIconProvider_defaultIcon(
+    XAbstractFileIconProvider* self, int iconType, XIcon* out)
+{
+    (void)self;
+    (void)iconType;
+    (void)out;
+}
+
+/** @brief 缺省 icon(const XFileInfo&)：按 Qt 缺省分类转 icon(IconType)
+ *  （root→Drive / dir→Folder / 其余→File，qabstractfileiconprovider.cpp:
+ *  118-127 的同一分类）。 */
+static void VXAbstractFileIconProvider_defaultIconInfo(
+    XAbstractFileIconProvider* self, const XFileInfo* info, XIcon* out)
+{
+    int type = XAbstractFileIconProvider_File;
+#if XFILE_ON && XFILEINFO_ON
+    if (info) {
+        if (XFileInfo_isRoot(info))
+            type = XAbstractFileIconProvider_Drive;
+        else if (XFileInfo_isDir(info))
+            type = XAbstractFileIconProvider_Folder;
+    }
+#else
+    /* 文件信息系统裁剪（XFILEINFO_ON=0）：XFileInfo 只剩前向声明 ⇒ 不能
+     * 取字段，按普通文件分类（与 Qt "其余→File" 兜底同向）。 */
+    (void)info;
+#endif
+    XAbstractFileIconProvider_icon_base(self, type, out);
+}
+
+/** @brief 缺省 setOptions：写入 m_options（对标 QAbstractFileIconProvider::
+ *  setOptions 的 `d->options = options`，cpp:198-203）。 */
+static void VXAbstractFileIconProvider_defaultSetOptions(
+    XAbstractFileIconProvider* self, XAbstractFileIconProviderOptions options)
+{
+    if (self) self->m_options = (uint32_t)options;
+}
+
+/** @brief 缺省 options：回读 m_options（对标 cpp:210-215）。 */
+static XAbstractFileIconProviderOptions VXAbstractFileIconProvider_defaultOptions(
+    XAbstractFileIconProvider* self)
+{
+    return self ? (XAbstractFileIconProviderOptions)self->m_options : 0;
+}
+
+XVtable* XAbstractFileIconProvider_class_init(void)
+{
+    XVTABLE_INIT_DEFAULT(XAbstractFileIconProvider)
+    XVTABLE_INHERIT_XCLASS(XObject);
+    XVTABLE_OVERLOAD_DEFAULT(EXAbstractFileIconProvider_Icon,
+                             VXAbstractFileIconProvider_defaultIcon);
+    XVTABLE_OVERLOAD_DEFAULT(EXAbstractFileIconProvider_IconInfo,
+                             VXAbstractFileIconProvider_defaultIconInfo);
+    XVTABLE_OVERLOAD_DEFAULT(EXAbstractFileIconProvider_SetOptions,
+                             VXAbstractFileIconProvider_defaultSetOptions);
+    XVTABLE_OVERLOAD_DEFAULT(EXAbstractFileIconProvider_Options,
+                             VXAbstractFileIconProvider_defaultOptions);
+    return XVTABLE_DEFAULT;
+}
+
+void XAbstractFileIconProvider_init(XAbstractFileIconProvider* self)
+{
+    if (!self) return;
+    XMemset(self, 0, sizeof(*self));
+    XObject_init((XObject*)self);
+    XClassSetVtable(self, XAbstractFileIconProvider);
+    Set_Class_Memory(self, XCLASS_DEFAULT_MEMORY_TYPE);
+    Set_Class_IsHeap(self, false);
+    /* 对标 Qt options 缺省 0（qabstractfileiconprovider.cpp:210-215）。 */
+    self->m_options = 0;
+}
+
+XAbstractFileIconProvider* XAbstractFileIconProvider_create_ex(
+    XMemoryType memory)
+{
+    XAbstractFileIconProvider* self =
+        (XAbstractFileIconProvider*)XMemory_malloc(sizeof(*self), memory);
+    if (!self) return NULL;
+    XAbstractFileIconProvider_init(self);
+    Set_Class_Memory(self, memory);
+    Set_Class_IsHeap(self, true);
+    return self;
+}
+
+void XAbstractFileIconProvider_icon_base(XAbstractFileIconProvider* self,
+                                         int iconType, XIcon* out)
+{
+    if (!self || !out) return;
+    XClassGetVirtualFunc(self, EXAbstractFileIconProvider_Icon,
+                         XAbstractFileIconProvider_IconFunc)(
+        self, iconType, out);
+}
+
+void XAbstractFileIconProvider_iconInfo_base(XAbstractFileIconProvider* self,
+                                             const XFileInfo* info, XIcon* out)
+{
+    if (!self || !out) return;
+    XClassGetVirtualFunc(self, EXAbstractFileIconProvider_IconInfo,
+                         XAbstractFileIconProvider_IconInfoFunc)(self, info,
+                                                                 out);
+}
+
+void XAbstractFileIconProvider_setOptions_base(
+    XAbstractFileIconProvider* self, XAbstractFileIconProviderOptions options)
+{
+    if (!self) return;
+    XClassGetVirtualFunc(self, EXAbstractFileIconProvider_SetOptions,
+                         XAbstractFileIconProvider_SetOptionsFunc)(self,
+                                                                   options);
+}
+
+XAbstractFileIconProviderOptions XAbstractFileIconProvider_options_base(
+    XAbstractFileIconProvider* self)
+{
+    if (!self) return 0;
+    return XClassGetVirtualFunc(self, EXAbstractFileIconProvider_Options,
+                                XAbstractFileIconProvider_OptionsFunc)(self);
 }
 
 /* ==================== 静态便捷函数（真实弹窗） ====================
@@ -972,6 +1420,10 @@ static void xff_setName(XObject* obj, const char* name)
 #define XFF_NAME_SEARCH   "qt_file_dialog_search_box"
 #define XFF_NAME_NAMELABEL "qt_file_dialog_name_label"
 #define XFF_NAME_TYPELABEL "qt_file_dialog_type_label"
+/* [B3 filedlg] 双视图容器与 List 视图（对标 Qt qFileDialogUi->stackedWidget
+ * / listView 的子对象命名；两视图均在容器内 ⇒ 取回入口递归查找）。 */
+#define XFF_NAME_VIEWSTACK "qt_file_dialog_view_stack"
+#define XFF_NAME_LISTVIEW  "qt_file_dialog_list_view"
 
 /* Win10 视觉保真口径（对照 Windows 10 文件对话框实测观感）：
  * - 标题栏行高 28：与 XDialog 标题栏带（XDLG_TB_HEIGHT，#F9F9F9 底 +
@@ -992,7 +1444,13 @@ static void xff_setName(XObject* obj, const char* name)
 #define XFF_LABEL_COL_WIDTH  96 /**< 底部标签列等宽（两行左对齐） */
 #define XFF_WIN10_WHITE      0xFFFFFFFFu /**< Win10 白底 */
 
-/** @brief 按 objectName 查找对话框直接子控件（对标 QObject::findChild）。 */
+/** @brief 按 objectName 查找对话框子控件（对标 QObject::findChild 缺省
+ *  递归语义，qobject.h findChild 的 `Qt::FindChildrenRecursively` 缺省）。
+ *  @details [B3 filedlg] 改用递归：两件文件视图自本批起挂在双视图容器
+ *  `XStackedWidget` 内（对标 Qt qFileDialogUi->stackedWidget 的 page/
+ *  page_2 父子层级，qfiledialog.ui:180-236），不再是对话框的直接子控件；
+ *  其余子控件（导航窗格/按钮/下拉/编辑框）仍为直接子控件，名字全局唯一
+ *  ⇒ 递归查找不改变它们的命中结果（前序扫描，首个命中即返回）。 */
 static XWidget* xff_childByName(XDialog* dlg, const char* name)
 {
     XString tmp;
@@ -1001,7 +1459,7 @@ static XWidget* xff_childByName(XDialog* dlg, const char* name)
     XString_init(&tmp);
     XString_assign_utf8(&tmp, name);
     w = (XWidget*)XObject_findChild((XObject*)dlg, &tmp,
-                                    XFindChildOption_DirectChildrenOnly);
+                                    XFindChildOption_ChildrenRecursively);
     XClassDeinit((XClass*)&tmp);
     return w;
 }
@@ -1197,6 +1655,24 @@ static void xff_centerOnScreen(XWidget* w)
         XWidget_move(w, g.x + (g.width - XWidget_width(w)) / 2,
                         g.y + (g.height - XWidget_height(w)) / 2);
     }
+}
+
+/** @brief 当前选中过滤器在其列表中的下标（未命中返回 0）。
+ *  @note 纯状态计算（只读 m_nameFilters/m_selectedNameFilter），不受
+ *  XFILE/XDIR 裁剪影响：静态便捷入口在无 GUI 桩路径也要回填下标
+ *  （_3 的初始选中过滤器），故定义在目录枚举门控之外。 */
+static int xff_selectedFilterIndex(const XFileDialog* dlg)
+{
+    int64_t i, n;
+    if (!dlg || !dlg->m_selectedNameFilter || !dlg->m_nameFilters) return 0;
+    n = XStringList_size_base((const XContainer*)dlg->m_nameFilters);
+    for (i = 0; i < n; ++i) {
+        const XString* f = (const XString*)(const void*)
+            XStringList_at_base((const XVector*)dlg->m_nameFilters, i);
+        if (f && XString_compare(f, dlg->m_selectedNameFilter) == 0)
+            return (int)i;
+    }
+    return 0;
 }
 
 #if XFILE_ON && XDIR_ON
@@ -2197,8 +2673,511 @@ static void xff_syncViewScroll(XTreeWidget* view)
         XScrollBar_setValue(vbar, 0);
 }
 
+/* ==================== List/Detail 双视图（B3 filedlg） ====================
+ * 对标 Qt QFileDialog 的 widgets 双视图结构（qfiledialog.cpp：
+ * - qFileDialogUi->stackedWidget 双页（qfiledialog.ui:180-236）：page
+ *   184-209 载 QFileDialogListView、page_2 210-235 载 QFileDialogTreeView；
+ * - QFileDialogListView::setFileDialogPrivate（:4087-4098：SelectRows +
+ *   Wrapping(true) + ResizeMode(Adjust) + ListMode 单列图标+文本）；
+ * - QFileDialogTreeView::setFileDialogPrivate（:4120-4135：SelectRows +
+ *   rootIsDecorated(false) + 排序 + ElideMiddle 多列）；
+ * - showListView/showDetailsView（:3480-3498）：切页即 hide/show +
+ *   setCurrentWidget，**不重建模型/不重列目录**；
+ * - 选择模型两视图共享（:3075 `treeView->setSelectionModel(
+ *   listView->selectionModel())`）。
+ * 本库口径：两视图各持自己的选择模型——〔2026-11-27 view-base 权属整改后
+ * 原因收窄〕`XAbstractItemView_setSelectionModel` 对入参**只借用、不删**
+ * （Qt 口径），共享本身不再被所有权挡住；挡住的仍是**绑定**：一个选择模型
+ * 只能绑一个 item model（`XItemSelectionModel_setModel` 换绑即清选区/当前），
+ * 而本库树视图与列表视图底部是两份不同的模型（XTreeWidget 条目树 /
+ * XListView 平铺模型，与 Qt 两视图共享同一 QFileSystemModel 不同）⇒ 基类
+ * 「模型不符拒收」会把同一实例的第二次挂载拒掉。切页时因此按**条目路径**
+ * 在源/目标视图间重建选中集合（多选同量），语义等价于 Qt 的共享选择模型
+ * 「切页不丢选择」；目录/过滤器刷新由 xff_refresh 一次产出两视图同序同名的
+ * 行（同 Qt 两视图共享同一 QFileSystemModel）。 */
+
+/** @brief 双视图容器借用查询（XStackedWidget；未装配返回 NULL）。 */
+static XStackedWidget* xff_stackOf(const XFileDialog* dlg)
+{
+    if (!dlg) return NULL;
+    return (XStackedWidget*)xff_childByName(&((XFileDialog*)dlg)->m_base,
+                                            XFF_NAME_VIEWSTACK);
+}
+
+/** @brief List 视图借用查询（XListView；未装配返回 NULL）。 */
+static XListView* xff_listViewOf(const XFileDialog* dlg)
+{
+    if (!dlg) return NULL;
+    return (XListView*)xff_childByName(&((XFileDialog*)dlg)->m_base,
+                                       XFF_NAME_LISTVIEW);
+}
+
+/** @brief 当前页对应的文件视图（Detail=树 / List=列表；未装配回落树）。
+ *  @details 所有「读当前选中/当前行/回填名称」的入口统一经此取视图，
+ *  保证两视图行为一致（同 Qt 的 currentView() 口径：qfiledialog.cpp:
+ *  3358 附近按 viewMode 取 listView/treeView）。 */
+static XAbstractItemView* xff_activeView(const XFileDialog* dlg)
+{
+    XStackedWidget* stack;
+    if (!dlg) return NULL;
+    stack = xff_stackOf(dlg);
+    if (stack && XStackedWidget_currentIndex(stack) == 0) {
+        XListView* list = xff_listViewOf(dlg);
+        if (list) return (XAbstractItemView*)list;
+    }
+    return (XAbstractItemView*)xff_viewOf(dlg);
+}
+
+/** @brief 视图行数（树=顶层条目数；列表=模型行数）。 */
+static int xff_viewRowCount(const XFileDialog* dlg,
+                            const XAbstractItemView* view)
+{
+    if (!view) return 0;
+    if ((const XAbstractItemView*)xff_listViewOf(dlg) == view) {
+        const XAbstractItemModel* model = XAbstractItemView_model(
+            (XAbstractItemView*)view);
+        return model ? XAbstractItemModel_rowCount(model) : 0;
+    }
+    if ((const XAbstractItemView*)xff_viewOf(dlg) == view)
+        return XTreeWidget_topLevelItemCount((const XTreeWidget*)view);
+    return 0;
+}
+
+/** @brief 视图第 row 行的条目名（列 0；借用指针，越界 NULL）。 */
+static const char* xff_viewRowName(const XFileDialog* dlg,
+                                   const XAbstractItemView* view, int row)
+{
+    if (!view || row < 0) return NULL;
+    if ((const XAbstractItemView*)xff_listViewOf(dlg) == view) {
+        const XAbstractItemModel* model = XAbstractItemView_model(
+            (XAbstractItemView*)view);
+        return model ? XAbstractItemModel_data_2(model, row, 0) : NULL;
+    }
+    if ((const XAbstractItemView*)xff_viewOf(dlg) == view) {
+        XTreeWidgetItem* item =
+            XTreeWidget_topLevelItem((const XTreeWidget*)view, row);
+        return item ? XTreeWidgetItem_textAt_2(item, 0) : NULL;
+    }
+    return NULL;
+}
+
+/* 树的选中行收集实现定义在后（激活/结算区），此处前置声明供本函数
+ * 与 xff_collectSelectedRowsOf 双向复用（定义见「收集文件列表树的
+ * 全部选中行号」段）。 */
+static int xff_collectSelectedRows(const XTreeWidget* view, int** outRows);
+
+/** @brief 收集视图全部选中行号（树走 XTreeWidget_selectedItems，列表
+ *  按选择模型逐行判定）。输出数组调用方 XFree_System 释放。 */
+static int xff_collectSelectedRowsOf(const XFileDialog* dlg,
+                                     const XAbstractItemView* view,
+                                     int** outRows)
+{
+    int* buf;
+    int n = 0;
+    int i;
+    int count;
+    if (outRows) *outRows = NULL;
+    if (!view) return 0;
+    if ((const XAbstractItemView*)xff_listViewOf(dlg) == view) {
+        XItemSelectionModel* sm = XAbstractItemView_selectionModel(
+            (XAbstractItemView*)view);
+        count = xff_viewRowCount(dlg, view);
+        if (!sm || count <= 0) return 0;
+        buf = (int*)XMemory_malloc(sizeof(int) * (size_t)count,
+                                   XCLASS_DEFAULT_MEMORY_TYPE);
+        if (!buf) return 0;
+        for (i = 0; i < count; ++i) {
+            if (XItemSelectionModel_isSelected(sm, i, 0))
+                buf[n++] = i;
+        }
+        if (n <= 0 || !outRows) {
+            XFree_System(buf);
+            return 0;
+        }
+        *outRows = buf;
+        return n;
+    }
+    return xff_collectSelectedRows((const XTreeWidget*)view, outRows);
+}
+
+/** @brief 切页时把源视图的选中集合按**条目名**同步到目标视图（多选同
+ *  量；当前行按位置同口径同步但不动选区）。
+ *  @details Qt 两视图共享同一 selectionModel（qfiledialog.cpp:3075）⇒
+ *  切页选择自然一致；本库选择模型与视图模型一对一（选择模型只能绑一个
+ *  item model，第二个视图挂同一实例会被基类「模型不符拒收」拒掉——
+ *  〔2026-11-27 view-base〕入参只借用、不删，但绑定仍是一对一），故在切页
+ *  瞬间按条目名重建目标视图的选中集合。两视图行序由 xff_refresh 单次产出
+ *  保证同名同序，按名匹配不依赖行号巧合；目标视图无同名行（目录刚变）时
+ *  该项跳过。 */
+static void xff_syncSelectionBetween(XFileDialog* dlg,
+                                     XAbstractItemView* from,
+                                     XAbstractItemView* to)
+{
+    XItemSelectionModel* sm;
+    int* rows = NULL;
+    int* targets = NULL;
+    int* cols = NULL;
+    int n;
+    int nTo;
+    int i;
+    int j;
+    int k = 0;
+    int curRow;
+    if (!dlg || !to) return;
+    n = xff_collectSelectedRowsOf(dlg, from, &rows);
+    nTo = xff_viewRowCount(dlg, to);
+    sm = XAbstractItemView_selectionModel(to);
+    if (!sm) {
+        if (rows) XFree_System(rows);
+        return;
+    }
+    if (n > 0 && nTo > 0) {
+        targets = (int*)XMemory_malloc(sizeof(int) * (size_t)n,
+                                       XCLASS_DEFAULT_MEMORY_TYPE);
+        cols = (int*)XMemory_malloc(sizeof(int) * (size_t)n,
+                                    XCLASS_DEFAULT_MEMORY_TYPE);
+        if (targets && cols) {
+            for (i = 0; i < n; ++i) {
+                const char* name = xff_viewRowName(dlg, from, rows[i]);
+                if (!name) continue;
+                for (j = 0; j < nTo; ++j) {
+                    const char* tn = xff_viewRowName(dlg, to, j);
+                    if (tn && XStrcmp(tn, name) == 0) {
+                        targets[k] = j;
+                        cols[k] = 0;
+                        ++k;
+                        break;
+                    }
+                }
+            }
+        }
+        if (targets && cols && k > 0)
+            (void)XItemSelectionModel_rebuildSelection(sm, targets, cols, k);
+        else
+            (void)XItemSelectionModel_clearSelection(sm);
+        if (targets) XFree_System(targets);
+        if (cols) XFree_System(cols);
+    } else {
+        (void)XItemSelectionModel_clearSelection(sm);
+    }
+    if (rows) XFree_System(rows);
+    /* 当前行同口径落位：必须走**视图级**当前行入口（NoUpdate 只设
+     * current、不碰刚重建的选区）。键盘 Return 的激活行与方向键起点读
+     * 的是视图自身 m_currentRow（XAbstractItemView.c 键盘槽），只调
+     * XItemSelectionModel_setCurrentIndex 会让选择模型 current 与视图
+     * current 分叉 ⇒ 切页后回车激活错误行/无动作
+     * （XAbstractItemView_setCurrentIndex_2 为公开承载，
+     * 见 Src/XGui/Widget/XAbstractItemView.h）。源视图无当前行时清除目标
+     * 当前行，避免残留旧行。 */
+    curRow = from ? XAbstractItemView_currentRow(from) : -1;
+    if (curRow >= 0 && nTo > 0) {
+        const char* name = xff_viewRowName(dlg, from, curRow);
+        int mapped = -1;
+        if (name) {
+            for (j = 0; j < nTo; ++j) {
+                const char* tn = xff_viewRowName(dlg, to, j);
+                if (tn && XStrcmp(tn, name) == 0) {
+                    mapped = j;
+                    break;
+                }
+            }
+        }
+        XAbstractItemView_setCurrentIndex_2(
+            to, mapped, mapped >= 0 ? 0 : -1,
+            XItemSelectionModelSelectionFlag_NoUpdate);
+    } else {
+        XAbstractItemView_setCurrentIndex_2(
+            to, -1, -1, XItemSelectionModelSelectionFlag_NoUpdate);
+    }
+}
+
+/** @brief 按 m_viewMode 切到对应页（对标 showListView/showDetailsView，
+ *  qfiledialog.cpp:3480-3498）：只切页 + 同步选择，不重建目录。
+ *  @details 页序同 qfiledialog.ui：0=List、1=Detail。切页前后选中集合
+ *  按条目名互相同步（见 xff_syncSelectionBetween）。 */
+static void xff_applyViewMode(XFileDialog* dlg)
+{
+    XStackedWidget* stack;
+    int target;
+    int old;
+    if (!dlg) return;
+    stack = xff_stackOf(dlg);
+    if (!stack) return;
+    /* 两页齐备才切：任一视图创建失败（内存/裁剪）时保持现页，
+     * viewMode() 同步回落到选项值（见 XFileDialog_viewMode）。 */
+    if (XStackedWidget_count(stack) != 2) return;
+    target = (dlg->m_viewMode == XFileDialogViewMode_List) ? 0 : 1;
+    old = XStackedWidget_currentIndex(stack);
+    if (old == target) return;
+    if (old >= 0 && target >= 0) {
+        XAbstractItemView* from =
+            (old == 0) ? (XAbstractItemView*)xff_listViewOf(dlg)
+                       : (XAbstractItemView*)xff_viewOf(dlg);
+        XAbstractItemView* to =
+            (target == 0) ? (XAbstractItemView*)xff_listViewOf(dlg)
+                          : (XAbstractItemView*)xff_viewOf(dlg);
+        xff_syncSelectionBetween(dlg, from, to);
+    }
+    XStackedWidget_setCurrentIndex(stack, target);
+}
+
+/* ---- [iconProvider] 条目装饰：provider 优先，空图标回落 XStyle ---- */
+
+/** @brief provider 产物 XIcon → 16x16 装饰 XImage（新堆对象；失败 NULL）。
+ *  @details 复用 xff_makeStandardIcon 的「栈临时 + XClassCopy」口径（不把
+ *  堆对象喂给 XPixmap_toImage，见其注记）。XIcon_pixmap 按请求尺寸取图
+ *  （缩放/取最接近条目，Qt QIcon::pixmap 同款）⇒ 结果尺寸恒 16×16，
+ *  内容由 provider 决定。 */
+static XImage* xff_imageFromProviderIcon(const XIcon* icon)
+{
+    XPixmap pixmap;
+    XImage tmp;
+    XImage* image;
+    if (!icon || XIcon_isNull(icon)) return NULL;
+    XIcon_pixmap(icon, 16, 16, XIconMode_Normal, XIconState_Off, &pixmap);
+    if (XPixmap_isNull(&pixmap)) {
+        XClassDeinit((XClass*)&pixmap);
+        return NULL;
+    }
+    XImage_init(&tmp);
+    XPixmap_toImage(&pixmap, &tmp);
+    XClassDeinit((XClass*)&pixmap);
+    if (XImage_isNull(&tmp)) {
+        XClassDeinit((XClass*)&tmp);
+        return NULL;
+    }
+    image = XImage_create();
+    if (!image) {
+        XClassDeinit((XClass*)&tmp);
+        return NULL;
+    }
+    /* 数据按引用计数共享：copy 后 tmp 与 image 各持一份引用（同
+     * xff_makeStandardIcon 的所有权口径）。 */
+    XClassCopy((XClass*)image, (XClass*)&tmp);
+    XClassDeinit((XClass*)&tmp);
+    return image;
+}
+
+/** @brief 清空 provider 逐行装饰图缓存（释放每张 XImage，容器保留）。
+ *  @note 只在 xff_fillListView 重建前调用——视图 role 表按借用持有旧图，
+ *        此刻即将逐行覆写，无中间绘制。 */
+static void xff_clearEntryIcons(XFileDialog* dlg)
+{
+    XVector* vec;
+    int64_t i, n;
+    if (!dlg || !dlg->m_entryIcons) return;
+    vec = (XVector*)dlg->m_entryIcons;
+    n = (int64_t)XContainer_size_base((const XContainer*)vec);
+    for (i = 0; i < n; ++i) {
+        XImage** slot = (XImage**)XVector_at_base(vec, i);
+        if (slot && *slot) XClassDelete((XClass*)*slot);
+    }
+    XContainer_clear_base((XContainer*)vec);
+}
+
+/** @brief 接管一张 provider 装饰图（成功即归对话框所有；失败调用方释放）。 */
+static bool xff_trackEntryIcon(XFileDialog* dlg, XImage* image)
+{
+    XVector* vec;
+    if (!dlg || !image) return false;
+    if (!dlg->m_entryIcons) {
+        vec = XVector_create_ex(XCLASS_DEFAULT_MEMORY_TYPE, sizeof(XImage*),
+                                false);
+        if (!vec) return false;
+        dlg->m_entryIcons = vec;
+    }
+    return XVector_push_back_1_base((XVector*)dlg->m_entryIcons, &image);
+}
+
+/** @brief 取一行的 provider 图标（空图标/失败返回 NULL，调用方回落
+ *  XStyle）。
+ *  @details 上行目录行不带文件信息（按 Folder/File 类别取），其余行按
+ *  「当前目录 + 条目名」构造 XFileInfo 走 icon(const XFileInfo*)。对标
+ *  Qt 的 QFileSystemModel::icon(index)：目录/文件都经 provider 的
+ *  QFileInfo 分支取图（qfilesystemmodel.cpp 的 DecorationRole），
+ *  缺省实现再按 root→Drive / dir→Folder / 其余→File 分类
+ *  （QAbstractFileIconProvider 缺省实现）。
+ *  @param name 条目显示名（上行目录行按类别取）。
+ *  @param isDir 该行是否目录行。 */
+static XImage* xff_providerEntryIcon(XFileDialog* dlg, const char* name,
+                                     bool isDir)
+{
+    XIcon icon;
+    XImage* image;
+    if (!dlg || !dlg->m_iconProvider) return NULL;
+    XIcon_init(&icon);
+    if (!name || !name[0] || XStrcmp(name, XFF_UPDIR_ROW_TEXT) == 0) {
+        XAbstractFileIconProvider_icon_base(
+            dlg->m_iconProvider,
+            isDir ? XAbstractFileIconProvider_Folder
+                  : XAbstractFileIconProvider_File,
+            &icon);
+    } else {
+        XFileInfo* info = NULL;
+        XString* path = xff_joinPath(dlg->m_directory, name);
+        if (path) {
+            info = XFileInfo_create_2(path);
+            XClassDelete((XClass*)path);
+        }
+        if (info) {
+            XAbstractFileIconProvider_iconInfo_base(dlg->m_iconProvider, info,
+                                                   &icon);
+            XClassDelete((XClass*)info);
+        } else {
+            XAbstractFileIconProvider_icon_base(
+                dlg->m_iconProvider,
+                isDir ? XAbstractFileIconProvider_Folder
+                      : XAbstractFileIconProvider_File,
+                &icon);
+        }
+    }
+    image = xff_imageFromProviderIcon(&icon);
+    XClassDeinit((XClass*)&icon);
+    return image;
+}
+
+/** @brief 由样式标准位图派生 16x16 条目装饰图（对标 QCommonStyle::
+ *  standardPixmap 的 16x16 口径，qcommonstyle.cpp:5527-5560；provider
+ *  为空图标时本函数即条目装饰的**回落**口径，见 xff_providerEntryIcon）。
+ *  @details 【2026-11-18 B4 批框架根修后更新】该框架缺陷已根修：
+ *  `XImage_init` 现按「虚表身份」判据**保留**已初始化对象的堆标志与内存
+ *  方法（对标 `XPixmap_init` 的同款实现，XPixmap.c:252-272），不再整块
+ *  清零 ⇒ 直接对堆 XImage 调 XPixmap_toImage 不再漏结构体（回归锁见
+ *  Test/QtAlign/XImageConvertAlignTest.c 的
+ *  XImageConvert.pixmapToImageRepeatedNoLeak：同一像素图转 100 次第二轮
+ *  堆计数 +0）。本函数仍保留「栈临时 + XClassCopy」写法（行为不变、无
+ *  额外风险），下述历史实测仅作取证留档——旧实现下：
+ *  `XClassDeinit(out); XImage_init(out);` 以
+ *  `XMemset(self, 0, sizeof(XImage))` 重建对象，会抹掉 XClass 头的
+ *  **堆标志** ⇒ 之后 XClassDelete 只反初始化、不 free 结构体 ⇒ 每次调用
+ *  净漏一个 XImage 结构体。实测（链接当时 build 库的独立探针
+ *  /tmp/xfd_probe2/probe.c，20 次一圈、systemBytes 口径）：
+ *    堆对象 + toImage + delete  = +800 字节（40/次 = sizeof(XImage)=32
+ *                                            + 分配器开销）
+ *    栈对象 + toImage + deinit  = 0
+ *    栈转换 → XClassCopy 进堆对象 = 0
+ *    仅堆对象建/删             = 0
+ *  故本函数先转到**栈** XImage（临时），再用 XClassCopy 取一份堆所有权
+ *  （XImage 数据按引用计数共享），全程不把堆对象喂给 XPixmap_toImage。
+ *  同批已在交付 openNotes 登记该框架缺陷（Src/XGui/Graphics/XImage.c，
+ *  非本域属主）。
+ *  @return 新建堆 XImage（调用方 XClassDelete 释放；失败 NULL）。 */
+static XImage* xff_makeStandardIcon(XFileDialog* dlg, int sp)
+{
+    XStyle* style;
+    XPixmap* pixmap;
+    XImage tmp;
+    XImage* image;
+    if (!dlg) return NULL;
+    style = XWidget_style((const XWidget*)dlg);
+    if (!style) return NULL;
+    pixmap = XStyle_standardPixmap_base(style, sp, NULL,
+                                        (const XWidget*)dlg);
+    if (!pixmap) return NULL;
+    XImage_init(&tmp);
+    XPixmap_toImage(pixmap, &tmp);
+    XClassDelete((XClass*)pixmap);
+    if (XImage_isNull(&tmp)) {
+        XClassDeinit((XClass*)&tmp);
+        return NULL;
+    }
+    image = XImage_create();
+    if (!image) {
+        XClassDeinit((XClass*)&tmp);
+        return NULL;
+    }
+    /* 数据按引用计数共享：copy 后 tmp 与 image 各持一份引用，tmp 反初始
+     * 化把引用让给 image（不复制像素，无额外分配）。 */
+    XClassCopy((XClass*)image, (XClass*)&tmp);
+    XClassDeinit((XClass*)&tmp);
+    return image;
+}
+
+/** @brief 用同一份行名序列重填 List 视图（单列图标+文本；对标
+ *  QFileDialogListView 的 ListMode 单列，qfiledialog.ui:202 未定义任何
+ *  列；图标经 DecorationRole 承载，与 Qt 的 QFileSystemModel 同位置）。
+ *  @param names 显示序行名（与树行严格同序同名，含行 0 上级目录）。
+ *  @param ndirRows 前若干行按目录/上级行取目录图标（其余取文件图标）。 */
+static void xff_fillListView(XFileDialog* dlg, const XStringList* names,
+                             int ndirRows)
+{
+    XListView* list;
+    XAbstractItemModel* model;
+    int64_t i;
+    int64_t n;
+    bool wasBlocked;
+    if (!dlg || !names) return;
+    list = xff_listViewOf(dlg);
+    model = (XAbstractItemModel*)dlg->m_listModel;
+    if (!list || !model) return;
+    n = XStringList_size_base((const XContainer*)names);
+    XAbstractItemModel_setDimension(model, (int)n, 1);
+    /* [iconProvider] 上一轮 provider 逐行图先释放（容器保留）：视图 role
+     * 表按借用持有旧图，本循环会逐行覆写，无中间绘制。未设 provider 时
+     * 全程走两枚固定 XStyle 图（既有零分配口径）；缓存若因 provider 被
+     * 撤销而残留，也在此释放（不再等析构帧）。 */
+    if (dlg->m_entryIcons) xff_clearEntryIcons(dlg);
+    /* [2026-12-06 死点根修] 逐行 setData ⇒ 逐行 dataChanged ⇒ List 视图
+     * 每个 dataChanged 都置脏 + 全量重排一趟（xlv_dataChangedSlot 的
+     * xlv_invalidateRows 置 m_layoutDirty，同槽基类路径 visualRect 即
+     * xlv_ensureLayout 全趟逐行测宽）⇒ 装载成本 O(n²)。万级目录一次刷新
+     * 要 ~2 分钟（现场宿主 /tmp 1.16 万条实锤：三条 XFileDialog 用例各
+     * 123s，单用例直接撞 120s 门）。对标 Qt：QFileSystemModel 目录装载
+     * 按**批**补 dataChanged（qfilesystemmodel.cpp insertFiles 每批一次
+     * 区间 dataChanged + rowsInserted），不逐文件发。故装载期阻塞模型
+     * 信号，收尾按 0..n-1 补**一次**区间 dataChanged——视图最后一次
+     * 全量重排的终态与逐行版完全一致，每轮刷新的重排趟数 n → 1。
+     * 注意：blockSignals 是布尔位（XObject.h:323-326），须先记旧值、
+     * 收尾原样还原。setDimension 在阻塞**之前**调，结构信号（rowsInserted/
+     * rowsRemoved）保持既有通路不变（空目录 n==0 时视图也照旧收到
+     * rowsRemoved 置脏，不落「改了不兑现」）。 */
+    wasBlocked = XObject_signalsBlocked((XObject*)model);
+    XObject_blockSignals((XObject*)model, true);
+    for (i = 0; i < n; ++i) {
+        const XString* item = (const XString*)(const void*)
+            XStringList_at_base((const XVector*)names, i);
+        const void* deco;
+        if (!item) continue;
+        XAbstractItemModel_setData_2(model, (int)i, 0,
+                                     XString_toUtf8(item));
+        /* 装饰借用到视图 role 表：provider 图归对话框的 m_entryIcons 缓存
+         * （逐行，生命周期覆盖视图，见 VXFileDialog_deinit）；
+         * 无 provider / provider 返回空图标 ⇒ 回落两枚固定图（归对话框，
+         * m_listIconDir/File，同一生命周期口径）。 */
+        deco = (i < (int64_t)ndirRows) ? dlg->m_listIconDir
+                                       : dlg->m_listIconFile;
+        if (dlg->m_iconProvider) {
+            XImage* owned = xff_providerEntryIcon(
+                dlg, XString_toUtf8(item), i < (int64_t)ndirRows);
+            if (owned) {
+                if (xff_trackEntryIcon(dlg, owned))
+                    deco = owned;
+                else
+                    XClassDelete((XClass*)owned); /* 接管失败：自行释放。 */
+            }
+        }
+        XAbstractItemView_setItemDecoration((XAbstractItemView*)list,
+                                            (int)i, 0, deco);
+    }
+    XObject_blockSignals((XObject*)model, wasBlocked);
+    /* 批式收口：走公共信号入口 XAbstractItemModel_dataChanged_signal
+     * （XAbstractItemModel.h:1562 五参数形状，内转 xaim_emitDataChanged
+     * 同一发射点）——左上(0,0)~右下(n-1,0)，roles=Display|Edit=0x5 与
+     * 逐格 setData 完全同参；视图两侧槽（xlv_dataChangedSlot 置脏 + 基类
+     * dataChanged 窄化重绘/全量重排）各跑一趟，逐行语义的终态不变。
+     * n==0 无单元格变化，不补发。 */
+    if (n > 0)
+        XAbstractItemModel_dataChanged_signal(model, 0, 0, (int)n - 1, 0, 0x5);
+    XWidget_update((XWidget*)list);
+}
+
 /** @brief 按当前目录/过滤/搜索前缀重建文件列表（.." 行恒在；排序映射
- *  装载；完成后立即同步滚动状态，见 xff_syncViewScroll）。 */
+ *  装载；完成后立即同步滚动状态，见 xff_syncViewScroll）。
+ *  @details [B3 filedlg] 同一遍装载同时产出 List 视图的行（同序同名，
+ *  对标 Qt 两视图共享同一 QFileSystemModel）：树列 0 条目名逐行收集到
+ *  rowNames，装载结束交 xff_fillListView 一次性写入 List 模型（条目装饰
+ *  缺口见 xff_fillListView 注记）；ndirRows = 行 0（上级目录）+ 通过
+ *  搜索过滤的目录行数。 */
 static void xff_refresh(XFileDialog* dlg)
 {
     XTreeWidget* view;
@@ -2207,13 +3186,19 @@ static void xff_refresh(XFileDialog* dlg)
     XStringList* files = NULL;
     XStringList* sizes = NULL;
     XStringList* types = NULL;
+    XStringList* rowNames = NULL;
     bool dirsOnly;
+    XAbstractItemModel* bridge;   /* 树桥模型（视图 model），批式收口用。 */
+    bool wasBlockedTree;
     int64_t i, nd, nf;
+    int64_t ndAccepted = 0;
     int64_t* orderD = NULL;
     int64_t* orderF = NULL;
     if (!dlg) return;
     view = (XTreeWidget*)xff_childByName(&dlg->m_base, XFF_NAME_VIEW);
     if (!view) return;
+    rowNames = XStringList_create_ex(XCLASS_DEFAULT_MEMORY_TYPE);
+    if (!rowNames) return;
     patterns = dlg->m_selectedNameFilter
         ? xff_filterPatterns(dlg->m_selectedNameFilter) : NULL;
     dirsOnly = (dlg->m_options & (XFileDialogOptions)XFileDialog_ShowDirsOnly)
@@ -2222,6 +3207,7 @@ static void xff_refresh(XFileDialog* dlg)
                 &sizes, &types, &orderD, &orderF);
     XClassDelete((XClass*)patterns);
     if (!dirs || !files || !sizes || !types) {
+        XClassDelete((XClass*)rowNames);
         if (dirs) XClassDelete((XClass*)dirs);
         if (files) XClassDelete((XClass*)files);
         if (sizes) XClassDelete((XClass*)sizes);
@@ -2233,17 +3219,34 @@ static void xff_refresh(XFileDialog* dlg)
     nd = XStringList_size_base((const XContainer*)dirs);
     nf = XStringList_size_base((const XContainer*)files);
     XTreeWidget_clear(view);
+    /* [2026-12-06 死点根修②] 树侧同源 O(n²)：xtw_bridgeSyncAppendedRow
+     * （XTreeWidget.c:222-241）每追加一行对桥模型逐列 setData ⇒ 每行一次
+     * dataChanged ⇒ 基类 dataChanged 槽 visualRect 两角 ⇒ xtw_topRowY 从
+     * 行 0 走累计高（XTreeWidget.c:1288-1300 线性走）⇒ 追加 N 行仍是
+     * O(n²)（/tmp 1.16 万条实测一轮刷新 ~24s）。修法与 List 侧同款：装载
+     * 期阻塞**桥模型**（即视图 model，XTreeWidget.c:1689-1692 自建自持）
+     * 信号，收尾补一次整表区间 dataChanged——行/列维与单元格由
+     * setDimension/setData 照常写入（信号抑制不拦写入），终态与逐行版
+     * 一致；写入回查槽 xtw_modelDataChangedSlot（XTreeWidget.c:505）对
+     * 区间信号只取首格且同值早退，无回环。 */
+    bridge = XAbstractItemView_model((const XAbstractItemView*)view);
+    wasBlockedTree = bridge ? XObject_signalsBlocked((XObject*)bridge) : false;
+    if (bridge) XObject_blockSignals((XObject*)bridge, true);
     /* 行 0：上级目录（不参与搜索过滤，恒显示；大小列留空）。 */
     xff_addTreeRow(view, XFF_UPDIR_ROW_TEXT, "", "文件夹");
+    XStringList_push_back_utf8(rowNames, XFF_UPDIR_ROW_TEXT);
     for (i = 0; i < nd; ++i) {
         int64_t src = orderD ? orderD[i] : i;
         XString* item = (XString*)(void*)XStringList_at_base(dirs, src);
         XString* sz = (XString*)(void*)XStringList_at_base(sizes, src);
         XString* tp = (XString*)(void*)XStringList_at_base(types, src);
-        if (!item || !xff_searchAccept(XString_toUtf8(item))) continue;
+        if (!item || !xff_searchAccept(XString_toUtf8(item)))
+            continue;
         xff_addTreeRow(view, XString_toUtf8(item),
                        sz ? XString_toUtf8(sz) : "",
                        tp ? XString_toUtf8(tp) : "");
+        XStringList_push_back_utf8(rowNames, XString_toUtf8(item));
+        ++ndAccepted;
     }
     for (i = 0; i < nf; ++i) {
         int64_t src = orderF ? orderF[i] : i;
@@ -2256,6 +3259,15 @@ static void xff_refresh(XFileDialog* dlg)
         xff_addTreeRow(view, XString_toUtf8(item),
                        sz ? XString_toUtf8(sz) : "",
                        tp ? XString_toUtf8(tp) : "");
+        XStringList_push_back_utf8(rowNames, XString_toUtf8(item));
+    }
+    if (bridge) XObject_blockSignals((XObject*)bridge, wasBlockedTree);
+    if (bridge) {
+        int rows = XTreeWidget_topLevelItemCount(view);
+        int cols = XTreeWidget_columnCount(view);
+        if (rows > 0 && cols > 0)
+            XAbstractItemModel_dataChanged_signal(
+                bridge, 0, 0, rows - 1, cols - 1, 0x5);
     }
     if (orderD) XFree_System(orderD);
     if (orderF) XFree_System(orderF);
@@ -2263,6 +3275,9 @@ static void xff_refresh(XFileDialog* dlg)
     XClassDelete((XClass*)files);
     XClassDelete((XClass*)sizes);
     XClassDelete((XClass*)types);
+    /* List 视图同源重填（同序同名；行 0 上级目录计入目录行）。 */
+    xff_fillListView(dlg, rowNames, (int)(ndAccepted + 1));
+    XClassDelete((XClass*)rowNames);
     /* 填充完成即同步滚动状态（D 路根修：可滚性与滚动条按需出现不再
      * 依赖下一帧 paint；换目录滚动值回顶见 xff_syncViewScroll）。 */
     xff_syncViewScroll(view);
@@ -2298,8 +3313,438 @@ static void xff_syncDirBox(XFileDialog* dlg)
     if (buf[0]) XLineEdit_setText(edit, buf);
 }
 
+/* ---------- [实例路径属性兑现 2026-11-17] 已装配控件树同步助手 ----------
+ * 背景（矩阵 XFileDialog 族「实例控件树」旧缺口栏与 setVisible 行——B2 批已在
+ * 矩阵就地翻正）：P3-37 起实例首显经
+ * xff_buildInto 建树；但 setDirectory/setNameFilter(s)/selectNameFilter/
+ * setHistory/setSidebarUrls/setLabelText/setFileMode 此前只在装配时被读取
+ * ⇒ 建树后调用这些 setter 是「改了不兑现」（列表/下拉/按钮停在旧态）。
+ * Qt 非原生路径的对应实现：setDirectory → model->setRootPath
+ * （qfiledialog.cpp:923-958）、setNameFilters → fileTypeCombo 重建 +
+ * useNameFilter(0)（:1415-1438，useNameFilter(0) 在 :1437）、
+ * selectNameFilter → combo 选中(:1472) + useNameFilter(:1473)
+ * （:1455-1475）、setSidebarUrls → sidebar->setUrls（:401-406）、
+ * setLabelText → setLabelTextControl（setLabelText :2001-2006，
+ * control :1967-1995）、setFileMode → 选择模式(:1696-1702)/标签与按钮
+ * 文案(:1711-1712)（:1686-1714）。以下助手为两条装配
+ * 路径（静态便捷与实例 show）共用的单一实现；调用方负责判 m_ffBuilt
+ * （buildInto 装配期也要用，故助手自身不判）。 */
+
+/** @brief 文件名/文件夹标签文案：显式 FileName 标签优先，否则按模式取
+ *  Win10 缺省（qfiledialog.cpp:1696-1702 同款模式分支）。返回借用串。 */
+static const char* xff_nameLabelText(const XFileDialog* dlg)
+{
+    XString* lt;
+    const char* utf8;
+    if (!dlg) return "文件名(N):";
+    lt = dlg->m_labelTexts[XFileDialogDialogLabel_FileName];
+    utf8 = lt ? XString_toUtf8(lt) : NULL;
+    if (utf8 && utf8[0]) return utf8;
+    return (dlg->m_fileMode == XFileDialog_Directory) ? "文件夹:"
+                                                      : "文件名(N):";
+}
+
+/** @brief 文件类型标签文案：显式 FileType 标签优先，否则缺省。返回借用串。 */
+static const char* xff_typeLabelText(const XFileDialog* dlg)
+{
+    XString* lt;
+    const char* utf8;
+    if (!dlg) return "文件类型(T):";
+    lt = dlg->m_labelTexts[XFileDialogDialogLabel_FileType];
+    utf8 = lt ? XString_toUtf8(lt) : NULL;
+    if (utf8 && utf8[0]) return utf8;
+    return "文件类型(T):";
+}
+
+/** @brief 确定按钮文案：显式 Accept 标签优先，否则按模式取 Win10 口径
+ *  （目录模式「选择文件夹」，其余「确定」）。返回借用串。 */
+static const char* xff_acceptLabelText(const XFileDialog* dlg)
+{
+    XString* lt;
+    const char* utf8;
+    if (!dlg) return "确定";
+    lt = dlg->m_labelTexts[XFileDialogDialogLabel_Accept];
+    utf8 = lt ? XString_toUtf8(lt) : NULL;
+    if (utf8 && utf8[0]) return utf8;
+    return (dlg->m_fileMode == XFileDialog_Directory) ? "选择文件夹"
+                                                      : "确定";
+}
+
+/** @brief 取消按钮文案：显式 Reject 标签优先，否则「取消」。返回借用串。 */
+static const char* xff_rejectLabelText(const XFileDialog* dlg)
+{
+    XString* lt;
+    const char* utf8;
+    if (!dlg) return "取消";
+    lt = dlg->m_labelTexts[XFileDialogDialogLabel_Reject];
+    utf8 = lt ? XString_toUtf8(lt) : NULL;
+    if (utf8 && utf8[0]) return utf8;
+    return "取消";
+}
+
+/** @brief 过滤器下拉显示文本（[Options 消费 2026-11-26]
+ *         HideNameFilterDetails 的显示面兑现）。
+ *  @details 对标 Qt `QFileDialog::setNameFilters`/`selectNameFilter` 的
+ *           `testOption(HideNameFilterDetails)` 分支（qfiledialog.cpp:
+ *           1432/1464-1468）：显示文本经 `qt_strip_filters` 去掉 "(...)"
+ *           细节，只留过滤器描述；无括号/描述为空时回落原文（Qt 对无描述
+ *           过滤器保留原串）。**存储与回报仍是完整过滤器原文**
+ *           （`m_selectedNameFilter`/`m_nameFilters` 不动，同 Qt
+ *           selectedNameFilter 在 :1488-1495 返回 options 里的全串）。
+ *  @param dlg 目标对话框（选项位读取）。
+ *  @param filter 名称过滤器（完整串）。
+ *  @param buf 描述文本缓冲（选项命中时使用）。
+ *  @param cap 缓冲容量。
+ *  @return 显示文本（借用 filter 原文或 buf；filter 无效返回 NULL）。
+ */
+static const char* xff_filterDisplayText(const XFileDialog* dlg,
+                                         const XString* filter, char* buf,
+                                         size_t cap)
+{
+    const char* s;
+    const char* lparen;
+    size_t n;
+    if (!filter) return NULL;
+    s = XString_toUtf8(filter);
+    if (!s) return NULL;
+    if (!dlg ||
+        !XFileDialog_testOption(dlg, XFileDialog_HideNameFilterDetails))
+        return s;
+    lparen = XStrchr(s, '(');
+    if (!lparen) return s;
+    n = (size_t)(lparen - s);
+    while (n > 0 && (s[n - 1] == ' ' || s[n - 1] == '\t'))
+        --n;
+    if (n == 0) return s; /* 无描述（"(*.txt)"）：不产生空条目。 */
+    if (cap == 0) return s;
+    if (n >= cap) n = cap - 1;
+    XSnprintf(buf, cap, "%.*s", (int)n, s);
+    return buf;
+}
+
+/** @brief 过滤器在 m_nameFilters 中的源下标（无列表/未命中返回 -1）。
+ *  @details HideNameFilterDetails 下 combo 显示文本是去细节的描述串，
+ *           不能按显示文本反查；此入口按**完整过滤器原文**逐项比较
+ *           （对标 Qt `useNameFilter(index)` 直接取
+ *           `options->nameFilters().at(index)`，qfiledialog.cpp:3827-3836）。 */
+static int xff_filterListIndex(const XFileDialog* dlg, const XString* filter)
+{
+    int64_t i, n;
+    if (!dlg || !dlg->m_nameFilters || !filter) return -1;
+    n = XStringList_size_base((const XContainer*)dlg->m_nameFilters);
+    for (i = 0; i < n; ++i) {
+        const XString* f = (const XString*)(const void*)XStringList_at_base(
+            (const XVector*)dlg->m_nameFilters, i);
+        if (f && XString_compare(f, filter) == 0)
+            return (int)i;
+    }
+    return -1;
+}
+
+/** @brief 重建过滤器下拉条目（不刷新文件列表；buildInto 装配期与
+ *  setNameFilter(s) 运行期共用）。选中项按 m_selectedNameFilter 命中，
+ *  未命中回落 -1（Qt fileTypeCombo 空列表的 currentIndex 口径）。
+ *  [Options 消费 2026-11-26] 条目显示文本经 xff_filterDisplayText 消费
+ *  HideNameFilterDetails；选中定位先按**源列表下标**（显示文本被去细节
+ *  后 findText 不能反查），再兜底按显示文本 findText。 */
+static void xff_rebuildFilterComboItems(XFileDialog* dlg)
+{
+    XComboBox* combo;
+    int64_t i, n;
+    if (!dlg) return;
+    combo = (XComboBox*)xff_childByName(&dlg->m_base, XFF_NAME_FILTERCOMBO);
+    if (!combo) return;
+    XComboBox_clear(combo);
+    if (dlg->m_nameFilters) {
+        n = XStringList_size_base((const XContainer*)dlg->m_nameFilters);
+        for (i = 0; i < n; ++i) {
+            XString* f = (XString*)(void*)XStringList_at_base(
+                (const XVector*)dlg->m_nameFilters, i);
+            if (f) {
+                char dbuf[256];
+                const char* shown =
+                    xff_filterDisplayText(dlg, f, dbuf, sizeof(dbuf));
+                if (shown) XComboBox_insertItem_2(combo, (int)i, shown);
+            }
+        }
+    }
+    if (dlg->m_selectedNameFilter) {
+        const char* sel = XString_toUtf8(dlg->m_selectedNameFilter);
+        if (sel && sel[0]) {
+            int idx = xff_filterListIndex(dlg, dlg->m_selectedNameFilter);
+            if (idx < 0) idx = XComboBox_findText_2(combo, sel);
+            XComboBox_setCurrentIndex(combo, idx);
+            return;
+        }
+    }
+    XComboBox_setCurrentIndex(combo, -1);
+}
+
+/** @brief 过滤器 setter 的实例路径兑现：可选重建下拉条目 + 同步选中 +
+ *  重列文件（Qt setNameFilters(:1415-1438)/selectNameFilter(:1455-1475)
+ *  的 useNameFilter 效果）。过滤器行未装配（装配前列表被清空）时
+ *  仅重列文件——列表过滤态仍然生效。 */
+static void xff_refreshFilterUi(XFileDialog* dlg, bool rebuildItems)
+{
+    XComboBox* combo;
+    if (!dlg) return;
+    combo = (XComboBox*)xff_childByName(&dlg->m_base, XFF_NAME_FILTERCOMBO);
+    if (combo) {
+        if (rebuildItems) {
+            xff_rebuildFilterComboItems(dlg);
+        } else if (dlg->m_selectedNameFilter) {
+            const char* sel = XString_toUtf8(dlg->m_selectedNameFilter);
+            if (sel && sel[0]) {
+                /* HideNameFilterDetails 下 combo 显示文本已去细节 ⇒ 先按
+                 * 源列表下标定位（xff_filterListIndex），兜底 findText。 */
+                int idx = xff_filterListIndex(dlg, dlg->m_selectedNameFilter);
+                if (idx < 0) idx = XComboBox_findText_2(combo, sel);
+                XComboBox_setCurrentIndex(combo, idx);
+            }
+        }
+    }
+    xff_refresh(dlg);
+}
+
+/** @brief 重建地址下拉：历史条目（m_history）逐项 + 当前目录置顶选中
+ *  （buildInto 首装配与 setHistory 运行期共用）。 */
+static void xff_rebuildDirCombo(XFileDialog* dlg)
+{
+    XComboBox* combo;
+    int64_t i, n;
+    if (!dlg) return;
+    combo = (XComboBox*)xff_childByName(&dlg->m_base, XFF_NAME_DIRCOMBO);
+    if (!combo) return;
+    XComboBox_clear(combo);
+    if (dlg->m_history) {
+        n = XStringList_size_base((const XContainer*)dlg->m_history);
+        for (i = 0; i < n; ++i) {
+            XString* h = (XString*)(void*)XStringList_at_base(
+                (const XVector*)dlg->m_history, i);
+            const char* hUtf8 = h ? XString_toUtf8(h) : NULL;
+            if (hUtf8 && hUtf8[0] &&
+                XComboBox_findText_2(combo, hUtf8) < 0)
+                XComboBox_insertItem_2(combo, XComboBox_count(combo), hUtf8);
+        }
+    }
+    if (dlg->m_directory) {
+        const char* dir = XString_toUtf8(dlg->m_directory);
+        if (dir && dir[0]) {
+            int idx = XComboBox_findText_2(combo, dir);
+            if (idx < 0) {
+                XComboBox_insertItem_2(combo, 0, dir);
+                idx = 0;
+            }
+            XComboBox_setCurrentIndex(combo, idx);
+            return;
+        }
+    }
+    XComboBox_setCurrentIndex(combo, XComboBox_count(combo) > 0 ? 0 : -1);
+}
+
+/** @brief 地址下拉随当前目录（setDirectory 运行期兑现；Qt 侧
+ *  lookInCombo 与视图根联动，qfiledialog.cpp:923-958）。 */
+static void xff_syncDirCombo(XFileDialog* dlg)
+{
+    XComboBox* combo;
+    const char* dir;
+    int idx;
+    if (!dlg || !dlg->m_directory) return;
+    combo = (XComboBox*)xff_childByName(&dlg->m_base, XFF_NAME_DIRCOMBO);
+    if (!combo) return;
+    dir = XString_toUtf8(dlg->m_directory);
+    if (!dir || !dir[0]) return;
+    idx = XComboBox_findText_2(combo, dir);
+    if (idx < 0) {
+        XComboBox_insertItem_2(combo, XComboBox_count(combo), dir);
+        idx = XComboBox_count(combo) - 1;
+    }
+    XComboBox_setCurrentIndex(combo, idx);
+}
+
+/** @brief 按 m_sidebarUrls 重建导航窗格模型（Qt setSidebarUrls →
+ *  QFileDialogUi::sidebar->setUrls，qfiledialog.cpp:401-406；运行期与
+ *  restoreState 共用）。条目源与点击解析同源（xff_navEntries）。 */
+static void xff_rebuildNav(XFileDialog* dlg)
+{
+    XListView* nav;
+    XAbstractItemModel* navModel;
+    XStringList* names = NULL;
+    XStringList* paths = NULL;
+    if (!dlg) return;
+    nav = (XListView*)xff_childByName(&dlg->m_base, XFF_NAME_NAV);
+    if (!nav) return;
+    navModel = XAbstractItemView_model((XAbstractItemView*)nav);
+    if (!navModel) return;
+    xff_navEntries(dlg, &names, &paths);
+    if (names && paths) {
+        int64_t i, n = XStringList_size_base((const XContainer*)names);
+        XAbstractItemModel_setDimension(navModel, (int)n, 1);
+        for (i = 0; i < n; ++i) {
+            XString* nm = (XString*)(void*)XStringList_at_base(
+                (const XVector*)names, i);
+            if (nm)
+                XAbstractItemModel_setData_2(navModel, (int)i, 0,
+                                             XString_toUtf8(nm));
+        }
+    }
+    if (names) XClassDelete((XClass*)names);
+    if (paths) XClassDelete((XClass*)paths);
+    xff_syncNavSelection(dlg);
+}
+
+/** @brief 按选项位刷新已装配控件树（[Options 消费 2026-11-26]）。
+ *  @details 对标 Qt `QFileDialog::setOptions` 的 `usingWidgets()` 分支
+ *           （qfiledialog.cpp:768-805）：
+ *           - **ReadOnly**（:786-792）：Qt 只做三件事——`d->model->
+ *             setReadOnly(ro)`、`newFolderButton->setEnabled(!ro)`、
+ *             `renameAction/deleteAction->setEnabled(!ro)`。**文件名输入框
+ *             不参与**（Qt 全文无 fileNameEdit 的 setReadOnly/setEnabled，
+ *             该框在只读对话框里仍可键入）。本仓三个禁用面均无对应物：
+ *             · newFolderButton / renameAction / deleteAction：对话框没有
+ *               新建目录/重命名/删除的按钮或动作（无 XAction、无上下文
+ *               菜单）；
+ *             · 模型只读：文件列表模型条目 flags 恒为
+ *               Selectable|Enabled（XAbstractItemModel 缺省；本对话框从不
+ *               写 ItemIsEditable），两视图 itemsEditable 也恒为缺省
+ *               false ⇒ 模型面**本就只读**，无写回入口可禁。
+ *             ⇒ ReadOnly 在本对话框不触碰文件名输入框；唯一保留的只读态
+ *             是 Directory 模式的「文件夹回显」（Win10 FOS_PICKFOLDERS
+ *             口径，由 xff_applyModeUi 按模式单源下发），与 ReadOnly
+ *             选项无关。
+ *           - **HideNameFilterDetails**（:802-803）：由过滤器下拉显示文本
+ *             消费（xff_filterDisplayText 只显示 "(" 前的描述，等价
+ *             qt_strip_filters）；`selectedNameFilter` 仍回报完整过滤器
+ *             原文（同 Qt :1488-1495）。
+ *           - **DontResolveSymlinks**（:784-785）：**结算漏斗两态接线
+ *             [2026-11-30]**——XFileDialog_accept 对结算名单逐条按本位
+ *             选 XDeviceFile_resolvePath 分支：缺省 Canonical（realpath，
+ *             解析符号链接，Qt 模型侧缺省 m_resolveSymlinks=true，
+ *             qfileinfogatherer_p.h:193）；设位 Absolute（只归一化 . /
+ *             .. 段，Drive/Posix/Device/File/XDeviceFile_posix_api.c:
+ *             706-719），见 xff_settleResolvePath。Qt 侧该位的解析落点
+ *             是「取文件名」（qfilesystemmodel.cpp:1392-1412
+ *             canonicalFilePath），且文档注明「仅 Windows 相关」
+ *             （qfilesystemmodel.cpp:1645-1655）。
+ *           - **DontUseCustomDirectoryIcons**（:794-799）：已设 provider 时
+ *             把该位推进 `provider->setOptions`（xff_syncProviderOptions，
+ *             同 Qt 的 providerOptions.setFlag）；未设 provider 时无操作
+ *             （Qt 恒有缺省 QFileIconProvider；本库缺省走 XStyle 标准位图
+ *             XStyleSP_DirClosedIcon/XStyleSP_FileIcon ⇒ 无位可下发）。
+ *           - ShowDirsOnly / DontConfirmOverwrite / DontUseNativeDialog
+ *             的既有消费点不在此处：xff_refresh 的 dirsOnly、accept 覆盖
+ *             确认分支、本库恒 widget 对话框（无原生对话框面）。
+ *  @param dlg 目标对话框；未装配时早退（首装配由 xff_buildInto 兑现）。 */
+/** @brief 把对话框的 DontUseCustomDirectoryIcons 选项推给 provider
+ *  （对标 Qt setOptions 的 `changed & DontUseCustomDirectoryIcons` 分支，
+ *  qfiledialog.cpp:794-799：`providerOptions.setFlag(..., options &
+ *  DontUseCustomDirectoryIcons); iconProvider()->setOptions(...)`）。
+ *  @note 未设 provider 时无操作（Qt 侧 provider 恒有——缺省
+ *        QFileIconProvider；本库无等价单例，缺省走 XStyle 回落 ⇒ 无位可
+ *        下发）。provider 自有选项位的其它位原样保留（只改本选项位）。 */
+static void xff_syncProviderOptions(XFileDialog* dlg)
+{
+    XAbstractFileIconProviderOptions options;
+    if (!dlg || !dlg->m_iconProvider) return;
+    options = XAbstractFileIconProvider_options_base(dlg->m_iconProvider);
+    if (dlg->m_options & (XFileDialogOptions)
+            XFileDialog_DontUseCustomDirectoryIcons)
+        options |= (XAbstractFileIconProviderOptions)
+            XAbstractFileIconProvider_DontUseCustomDirectoryIcons;
+    else
+        options &= (XAbstractFileIconProviderOptions)
+            ~XAbstractFileIconProvider_DontUseCustomDirectoryIcons;
+    XAbstractFileIconProvider_setOptions_base(dlg->m_iconProvider, options);
+}
+
+static void xff_applyOptionsUi(XFileDialog* dlg)
+{
+    if (!dlg || !dlg->m_ffBuilt) return;
+    /* ReadOnly 不设文件名框只读（Qt :786-792 只动 model/newFolder/rename/
+     * delete）。Directory 模式的回显只读由 xff_applyModeUi 按模式单源
+     * 下发，此处不碰文件名框。 */
+    /* HideNameFilterDetails 变更即时重刷过滤器下拉显示（Qt setOptions 的
+     * `if (changed & HideNameFilterDetails) setNameFilters(...)` 重建同义，
+     * qfiledialog.cpp:802-803）；显示文本由 xff_filterDisplayText 消费，
+     * 源过滤器串与选中态不变。 */
+    xff_rebuildFilterComboItems(dlg);
+    /* [iconProvider] DontUseCustomDirectoryIcons 下发（qfiledialog.cpp:
+     * 794-799）。Qt 只在位变更时写；此处幂等写入（同值 setOptions 对
+     * 提供者是纯赋值，无副作用）。 */
+    xff_syncProviderOptions(dlg);
+}
+
+/** @brief 按当前 fileMode 刷新模式相关控件文案/态（Qt setFileMode →
+ *  选择模式(:1696-1702) + 标签/按钮文案(:1711-1712)，
+ *  qfiledialog.cpp:1686-1714）：名称标签、确定
+ *  按钮、文件名框只读态（**仅** Directory 模式 Win10 文件夹回显口径）。 */
+static void xff_applyModeUi(XFileDialog* dlg)
+{
+    XWidget* w;
+    if (!dlg) return;
+    w = xff_childByName(&dlg->m_base, XFF_NAME_NAMELABEL);
+    if (w) XLabel_setText_2((XLabel*)w, xff_nameLabelText(dlg));
+    w = xff_childByName(&dlg->m_base, XFF_NAME_OK);
+    if (w) XAbstractButton_setText_2((XAbstractButton*)w,
+                                     xff_acceptLabelText(dlg));
+    /* 文件名框只读态单源 = Directory 模式（文件夹回显）。ReadOnly 选项
+     * **不**设只读——Qt qfiledialog.cpp:786-792 只禁 model/newFolder/
+     * rename/delete，文件名框仍可编辑。 */
+    w = xff_childByName(&dlg->m_base, XFF_NAME_NAMEEDIT);
+    if (w)
+        XLineEdit_setReadOnly((XLineEdit*)w,
+                              dlg->m_fileMode == XFileDialog_Directory);
+    xff_applyOptionsUi(dlg);
+    /* 进入目录模式：底部框回显当前目录名（buildInto 首装配同口径）。 */
+    if (dlg->m_fileMode == XFileDialog_Directory)
+        xff_syncDirBox(dlg);
+}
+
+/** @brief 按 DialogLabel 角色刷新已装配控件（Qt setLabelText(:2001-2006)
+ *  → setLabelTextControl(:1967-1995)；LookIn 无对应控件，
+ *  仅存取）。 */
+static void xff_applyLabelTextUi(XFileDialog* dlg, XFileDialogDialogLabel label)
+{
+    XWidget* w;
+    if (!dlg) return;
+    switch (label) {
+    case XFileDialogDialogLabel_FileName:
+        w = xff_childByName(&dlg->m_base, XFF_NAME_NAMELABEL);
+        if (w) XLabel_setText_2((XLabel*)w, xff_nameLabelText(dlg));
+        break;
+    case XFileDialogDialogLabel_FileType:
+        w = xff_childByName(&dlg->m_base, XFF_NAME_TYPELABEL);
+        if (w) XLabel_setText_2((XLabel*)w, xff_typeLabelText(dlg));
+        break;
+    case XFileDialogDialogLabel_Accept:
+        w = xff_childByName(&dlg->m_base, XFF_NAME_OK);
+        if (w) XAbstractButton_setText_2((XAbstractButton*)w,
+                                         xff_acceptLabelText(dlg));
+        break;
+    case XFileDialogDialogLabel_Reject:
+        w = xff_childByName(&dlg->m_base, XFF_NAME_CANCEL);
+        if (w) XAbstractButton_setText_2((XAbstractButton*)w,
+                                         xff_rejectLabelText(dlg));
+        break;
+    default:
+        break; /* LookIn：Win10 地址行无「目录:」标签，仅存取。 */
+    }
+}
+
 /** @brief 相对路径 → 绝对路径（对标 QDir::absolutePath：相对段相对
  *  进程 CWD 解释；不可得/空串返回 NULL，调用方按原路径降级）。
+ *  [Options 消费 2026-11-26 / 2026-11-30 订正] 本函数走
+ *  `XDir_absolutePath` → `XDeviceFile_resolvePath(..., XPathStyle_Absolute)`，
+ *  只归一化 "."/".." 段、**不做 realpath/canonical**（realpath 只在
+ *  XPathStyle_Canonical 分支，见 Drive/Posix/Device/File/
+ *  XDeviceFile_posix_api.c:706-718）。旧注「符号链接不会被解析掉，
+ *  DontResolveSymlinks 语义已是本仓默认」**作废**：Qt 缺省是
+ *  ResolveSymlinks（qfileinfogatherer_p.h:193 `m_resolveSymlinks =
+ *  true`），缺省态不解析是行为差距不是等价；两态接线见
+ *  xff_settleResolvePath（结算漏斗按选项选 Canonical/Absolute 分支）。
+ *  目录态的绝对化（本函数消费点）仍只归一化——对标 Qt
+ *  QFileSystemModel::setRootPath 的 QDir::cleanPath 口径
+ *  （qfilesystemmodel.cpp:1930-1940 Unix 分支无 canonical 化）。
  *  返回值调用方拥有。 */
 static XString* xff_absPath(const XString* p)
 {
@@ -2314,6 +3759,49 @@ static XString* xff_absPath(const XString* p)
         return NULL;
     }
     return abs;
+}
+
+/** @brief 结算路径的符号链接两态解析（[DontResolveSymlinks 接线
+ *  2026-11-30]）。**缺省（未设 DontResolveSymlinks = Qt
+ *  ResolveSymlinks 缺省）**走 XPathStyle_Canonical（realpath，
+ *  XDeviceFile_posix_api.c:713）；**设 DontResolveSymlinks** 走
+ *  XPathStyle_Absolute（只归一化 "."/".." 段，:716-719），符号链接
+ *  保持原样——选项选分支，对标 Qt `setOptions` 的
+ *  `d->model->setResolveSymlinks(!(options & DontResolveSymlinks))`
+ *  （qfiledialog.cpp:784-785；模型侧缺省 = 解析，
+ *  qfileinfogatherer_p.h:193 / 属性文档 qfilesystemmodel.cpp:1646-1653）。
+ *  Qt 的解析落点是「取文件名」：selectedFiles → FilePathRole →
+ *  QFileSystemModel::filePath 对符号链接条目换 canonicalFilePath
+ *  （qfilesystemmodel.cpp:743-744 / :1392-1412；入口
+ *  qfiledialog.cpp:1222-1238 userSelectedFiles）⇒ 本仓对应物即结算
+ *  名单（XFileDialog_accept 漏斗），目录态绝对化不在此列（Qt
+ *  rootPath 只 cleanPath，见 xff_absPath 注）。
+ *  Canonical 失败（保存新名等**不存在**路径 realpath 报错）回落
+ *  Absolute 归一结果——解析不得把「尚不存在的合法新名」弄丢
+ *  （AcceptSave 口径）。返回值调用方拥有；NULL 时调用方保持原条目。 */
+static XString* xff_settleResolvePath(const XFileDialog* dlg,
+                                      const XString* path)
+{
+    XString* abs;
+    XDir d;
+    XString* canonical;
+    if (!dlg || !path) return NULL;
+    abs = xff_absPath(path);
+    if (!abs) return NULL;
+    if (dlg->m_options & (XFileDialogOptions)
+            XFileDialog_DontResolveSymlinks)
+        return abs; /* 设位：仅归一化，符号链接原样。 */
+    if (!XString_toUtf8(abs) || !XString_toUtf8(abs)[0]) return abs;
+    XDir_init_2(&d, abs);
+    canonical = XDir_canonicalPath(&d);
+    XClassDeinit((XClass*)&d);
+    if (!canonical) return abs; /* realpath 失败：回落归一绝对路径。 */
+    if (!XString_toUtf8(canonical) || !XString_toUtf8(canonical)[0]) {
+        XClassDelete((XClass*)canonical);
+        return abs;
+    }
+    XClassDelete((XClass*)abs);
+    return canonical;
 }
 
 /** @brief 切换当前目录：更新目录下拉历史、发射 directoryEntered、刷新
@@ -2496,7 +3984,6 @@ static void xff_navClicked(XObject* receiver, XVarList* args)
  *  对标 Qt QAbstractItemView 键盘激活路径）共用。 */
 static void xff_viewRowActivated(XFileDialog* dlg, int row)
 {
-    XTreeWidget* view;
     XStringList* patterns;
     XStringList* dirs = NULL;
     XStringList* files = NULL;
@@ -2528,8 +4015,10 @@ static void xff_viewRowActivated(XFileDialog* dlg, int row)
         }
         xff_lastActivateMs = now;
     }
-    view = (XTreeWidget*)xff_childByName(&dlg->m_base, XFF_NAME_VIEW);
-    if (!view) return;
+    /* [B3 filedlg] 行号映射与视图无关（按 xff_listDir 显示序重算），
+     * 故 Detail 树与 List 列表共用本激活体；只校验「至少一个视图已
+     * 装配」（未装配无行可激活）。 */
+    if (!xff_viewOf(dlg) && !xff_listViewOf(dlg)) return;
     patterns = dlg->m_selectedNameFilter
         ? xff_filterPatterns(dlg->m_selectedNameFilter) : NULL;
     dirsOnly = (dlg->m_options & (XFileDialogOptions)XFileDialog_ShowDirsOnly)
@@ -2630,19 +4119,102 @@ static void xff_viewActivated(XObject* receiver, XVarList* args)
     if (r >= 0) xff_viewRowActivated(dlg, r);
 }
 
-/** @brief 树行名称回填底部编辑/只读框（单击选中与键盘 current 行
+/** @brief 收集文件列表树的全部选中行号（两遍式：按顶层行数预分配缓冲）。
+ *  @details `XTreeWidget_selectedItems` 的实现要求 outRows 非 NULL 且
+ *  maxCount>0（Src/XGui/Widget/XTreeWidget.c:1532-1533 对
+ *  `outRows == NULL || maxCount <= 0` 直接 return 0），而头注
+ *  XTreeWidget.h:563-566 写的是「NULL/<=0 只统计」——契约与实现相反
+ *  （框架侧接口注释偏差，已在交付 openNotes 单列）。故不能以
+ *  `selectedItems(view, NULL, 0)` 取行数：先按
+ *  `XTreeWidget_topLevelItemCount` 定容，再一次收集。
+ *  @param view 文件列表树（借用）。
+ *  @param outRows 输出：新分配的 int 行号数组（调用方 XFree_System
+ *         释放）；无选中或分配失败置 NULL。
+ *  @return 选中行数；0 表示无选中。 */
+static int xff_collectSelectedRows(const XTreeWidget* view, int** outRows)
+{
+    int cap;
+    int n;
+    int* buf;
+    if (outRows) *outRows = NULL;
+    if (!view) return 0;
+    cap = XTreeWidget_topLevelItemCount(view);
+    if (cap <= 0) return 0;
+    buf = (int*)XMemory_malloc(sizeof(int) * (size_t)cap,
+                               XCLASS_DEFAULT_MEMORY_TYPE);
+    if (!buf) return 0;
+    n = XTreeWidget_selectedItems(view, buf, cap);
+    if (n <= 0 || !outRows) {
+        XFree_System(buf);
+        return 0;
+    }
+    *outRows = buf;
+    return n;
+}
+
+/** @brief 选择集回写 m_selectedFiles（Qt selectedFiles 由选择模型/行编辑
+ *  派生，qfiledialog.cpp:1222-1242 userSelectedFiles + :1297-1313）：
+ *  - ExistingFiles：收集**当前视图全部**选中行（多选集合不因最后单击行
+ *    收窄；Detail 树与 List 列表同口径，见 xff_collectSelectedRowsOf）；
+ *  - 其余：只记被回填的那一行（单选族 selectedFiles 恒为首/唯一项）。
+ *  行 0「.. (上级目录)」跳过；目录行同样计入（Qt 选中目录时
+ *  selectedFiles() 即该目录路径，accept 分支再转入）。 */
+static void xff_recordTreeSelection(XFileDialog* dlg, int row)
+{
+    XAbstractItemView* view;
+    const char* name;
+    XString* full;
+    if (!dlg) return;
+    view = xff_activeView(dlg);
+    if (!view || !dlg->m_directory) return;
+    if (!dlg->m_selectedFiles)
+        dlg->m_selectedFiles =
+            XStringList_create_ex(XCLASS_DEFAULT_MEMORY_TYPE);
+    if (!dlg->m_selectedFiles) return;
+    if (dlg->m_fileMode == XFileDialog_ExistingFiles) {
+        int* buf = NULL;
+        int n = xff_collectSelectedRowsOf(dlg, view, &buf);
+        if (n > 0) {
+            int i;
+            XStringList_clear_base((XContainer*)dlg->m_selectedFiles);
+            for (i = 0; i < n; ++i) {
+                const char* nm = xff_viewRowName(dlg, view, buf[i]);
+                if (!nm || !nm[0] ||
+                    XStrcmp(nm, XFF_UPDIR_ROW_TEXT) == 0)
+                    continue;
+                full = xff_joinPath(dlg->m_directory, nm);
+                if (full) {
+                    XStringList_push_back_move_base(
+                        (XVector*)dlg->m_selectedFiles, full);
+                    XClassDelete((XClass*)full);
+                }
+            }
+            XFree_System(buf);
+            return;
+        }
+    }
+    name = xff_viewRowName(dlg, view, row);
+    if (!name || !name[0] || XStrcmp(name, XFF_UPDIR_ROW_TEXT) == 0)
+        return;
+    full = xff_joinPath(dlg->m_directory, name);
+    if (!full) return;
+    XStringList_clear_base((XContainer*)dlg->m_selectedFiles);
+    XStringList_push_back_move_base((XVector*)dlg->m_selectedFiles, full);
+    XClassDelete((XClass*)full);
+}
+
+/** @brief 视图行名称回填底部编辑/只读框（单击选中与键盘 current 行
  *  变化共用；行 0 ".. (上级目录)" 与越界不回填，同单击口径）。
- *  名称读树行条目列 0 文本——搜索过滤下与显示行严格一致。 */
+ *  名称读当前视图（Detail 树 / List 列表）条目列 0 文本——搜索过滤下
+ *  与显示行严格一致（两视图行序同源，见 xff_refresh）。 */
 static void xff_echoTreeRow(XFileDialog* dlg, int row)
 {
-    XTreeWidget* view;
-    XTreeWidgetItem* item;
+    XAbstractItemView* view;
     const char* name;
     if (!dlg || row <= 0) return; /* 行 0 为 ".. (上级目录)" 行，非文件。 */
-    view = (XTreeWidget*)xff_childByName(&dlg->m_base, XFF_NAME_VIEW);
+    view = xff_activeView(dlg);
     if (!view) return;
-    item = XTreeWidget_topLevelItem(view, row);
-    name = item ? XTreeWidgetItem_textAt_2(item, 0) : NULL;
+    name = xff_viewRowName(dlg, view, row);
     if (name && name[0] && dlg->m_directory) {
         XLineEdit* nameEdit = (XLineEdit*)xff_childByName(
             &dlg->m_base, XFF_NAME_NAMEEDIT);
@@ -2653,6 +4225,9 @@ static void xff_echoTreeRow(XFileDialog* dlg, int row)
                 XClassDelete((XClass*)full);
             }
         }
+        /* 选择即选中（Qt selectedFiles 派生自选择/行编辑，见助手注）：
+         * 单击与键盘 current 变化都让 selectedFile()/accept() 跟随。 */
+        xff_recordTreeSelection(dlg, row);
     }
 }
 
@@ -2722,10 +4297,28 @@ static void xff_filterActivated(XObject* receiver, XVarList* args)
     if (!combo || index < 0) return;
     {
         const char* text = XComboBox_itemText_2(combo, index);
+        XString* sel = NULL;
+        /* [Options 消费 2026-11-26] 选中用**原始过滤器**：HideNameFilter
+         * Details 下 combo 显示文本是去细节的描述串，按文本反查
+         * m_nameFilters 必不命中（Qt useNameFilter(index) 直接取
+         * options->nameFilters().at(index)，qfiledialog.cpp:3827-3836）。
+         * filterSelected 信号仍按 Qt 的 textActivated 口径发**显示文本**
+         * （qcombo 的信号源即显示串，qfiledialog.cpp:3032-3033）。 */
+        if (dlg->m_nameFilters &&
+            index < (int)XStringList_size_base(
+                        (const XContainer*)dlg->m_nameFilters)) {
+            const XString* src = (const XString*)(const void*)
+                XStringList_at_base((const XVector*)dlg->m_nameFilters, index);
+            if (src) sel = XString_create_copy(src);
+        }
+        if (!sel && text) sel = XString_create_utf8(text);
+        if (sel) {
+            XFileDialog_selectNameFilter(dlg, sel);
+            XClassDelete((XClass*)sel);
+        }
         if (text) {
             XString* f = XString_create_utf8(text);
             if (f) {
-                XFileDialog_selectNameFilter(dlg, f);
                 XFileDialog_filterSelected_signal(dlg, f);
                 XClassDelete((XClass*)f);
             }
@@ -3017,10 +4610,27 @@ void XFileDialog_accept(XFileDialog* self)
 {
     XStringList* files;
     int64_t n;
+    int64_t i;
     if (!self) return;
     files = self->m_selectedFiles;
     n = files ? XStringList_size_base((const XContainer*)files) : 0;
     if (n <= 0) return; /* 对标 Qt：files.isEmpty() → return 不收口。 */
+    /* [DontResolveSymlinks 接线 2026-11-30] 结算名单逐条两态解析：
+     * 缺省（ResolveSymlinks）走 Canonical（realpath）、设位
+     * （DontResolveSymlinks）走 Absolute（只归一化点段），Canonical
+     * 失败（保存新名）回落归一绝对路径（xff_settleResolvePath，Qt
+     * 语义落点见该函数注）。就地覆写原条目（selectedFiles/filesSelected
+     * 载荷与静态入口回读同源同值）。 */
+    for (i = 0; i < n; ++i) {
+        XString* entry =
+            (XString*)XStringList_at_base((const XVector*)files, i);
+        XString* resolved = xff_settleResolvePath(self, entry);
+        if (resolved && entry) {
+            if (XString_compare(resolved, entry) != 0)
+                XString_assign(entry, resolved);
+        }
+        if (resolved) XClassDelete((XClass*)resolved);
+    }
     if (self->m_fileMode == XFileDialog_Directory) {
         XString* fn = (XString*)XStringList_at_base((const XVector*)files, 0);
         /* 对标 Qt Directory 分支（qfiledialog.cpp:2729-2743）：不存在
@@ -3052,8 +4662,13 @@ void XFileDialog_accept(XFileDialog* self)
             single = XStringList_create_ex(XCLASS_DEFAULT_MEMORY_TYPE);
             if (single) {
                 XString* copy = xfiledialog_dupString(fn);
-                if (copy)
+                if (copy) {
                     XStringList_push_back_move_base((XVector*)single, copy);
+                    /* `_move` 只转移内容，源壳仍归调用方（本文件其余
+                     * push_back_move 站点同一纪律）；漏删即每次 accept
+                     * 漏一个 XString（复核意见实测 +104 字节/轮）。 */
+                    XClassDelete((XClass*)copy);
+                }
                 xff_emitAndAccept(self, single);
                 XClassDelete((XClass*)single);
             }
@@ -3064,8 +4679,10 @@ void XFileDialog_accept(XFileDialog* self)
             single = XStringList_create_ex(XCLASS_DEFAULT_MEMORY_TYPE);
             if (single) {
                 XString* copy = xfiledialog_dupString(fn);
-                if (copy)
+                if (copy) {
                     XStringList_push_back_move_base((XVector*)single, copy);
+                    XClassDelete((XClass*)copy); /* 同上游：_move 后删源壳。 */
+                }
                 xff_emitAndAccept(self, single);
                 XClassDelete((XClass*)single);
             }
@@ -3143,46 +4760,39 @@ static void xff_acceptSlot(XObject* receiver, XVarList* args)
         XFileDialog_accept(dlg);
         return;
     }
-    /* [P3-39] ExistingFiles 多选确认：收集文件列表树的选中行（树为
-     * ExtendedSelection——此前只取名称框、多选被丢弃，看得见的不兑现），
-     * 逐行按「当前目录 + 条目名」拼全路径填入 m_selectedFiles →
-     * accept 漏斗（其 ExistingFiles 分支已实现逐个存在性校验与
-     * filesSelected）。行 0 ".. (上级目录)" 跳过；无选中（树未建/
-     * 纯手输名）回落下方名称框路径（Qt 手输名同样可确认）。 */
+    /* [P3-39] ExistingFiles 多选确认：收集**当前视图**（Detail 树 / List
+     * 列表，两视图 ExtendedSelection 同设）的选中行——此前只取名称框、
+     * 多选被丢弃，看得见的不兑现；逐行按「当前目录 + 条目名」拼全路径
+     * 填入 m_selectedFiles → accept 漏斗（其 ExistingFiles 分支已实现
+     * 逐个存在性校验与 filesSelected）。行 0 ".. (上级目录)" 跳过；
+     * 无选中（视图未建/纯手输名）回落下方名称框路径（Qt 手输名同样
+     * 可确认）。 */
     if (dlg->m_fileMode == XFileDialog_ExistingFiles) {
-        XTreeWidget* view = (XTreeWidget*)xff_childByName(
-            &dlg->m_base, XFF_NAME_VIEW);
-        int rows = view ? XTreeWidget_selectedItems(view, NULL, 0) : 0;
-        if (rows > 0) {
-            int* buf = (int*)XMemory_malloc(sizeof(int) * (size_t)rows,
-                                            XCLASS_DEFAULT_MEMORY_TYPE);
-            if (buf) {
-                int n = XTreeWidget_selectedItems(view, buf, rows);
-                int i;
-                if (!dlg->m_selectedFiles)
-                    dlg->m_selectedFiles =
-                        XStringList_create_ex(XCLASS_DEFAULT_MEMORY_TYPE);
-                if (dlg->m_selectedFiles)
-                    XStringList_clear_base(
-                        (XContainer*)dlg->m_selectedFiles);
-                for (i = 0; i < n && dlg->m_selectedFiles; ++i) {
-                    XTreeWidgetItem* item =
-                        XTreeWidget_topLevelItem(view, buf[i]);
-                    const char* nm =
-                        item ? XTreeWidgetItem_textAt_2(item, 0) : NULL;
-                    XString* full;
-                    if (!nm || !nm[0] ||
-                        XStrcmp(nm, XFF_UPDIR_ROW_TEXT) == 0)
-                        continue;
-                    full = xff_joinPath(dlg->m_directory, nm);
-                    if (full) {
-                        XStringList_push_back_move_base(
-                            (XVector*)dlg->m_selectedFiles, full);
-                        XClassDelete((XClass*)full);
-                    }
+        XAbstractItemView* view = xff_activeView(dlg);
+        int* buf = NULL;
+        int n = xff_collectSelectedRowsOf(dlg, view, &buf);
+        if (n > 0) {
+            int i;
+            if (!dlg->m_selectedFiles)
+                dlg->m_selectedFiles =
+                    XStringList_create_ex(XCLASS_DEFAULT_MEMORY_TYPE);
+            if (dlg->m_selectedFiles)
+                XStringList_clear_base(
+                    (XContainer*)dlg->m_selectedFiles);
+            for (i = 0; i < n && dlg->m_selectedFiles; ++i) {
+                const char* nm = xff_viewRowName(dlg, view, buf[i]);
+                XString* full;
+                if (!nm || !nm[0] ||
+                    XStrcmp(nm, XFF_UPDIR_ROW_TEXT) == 0)
+                    continue;
+                full = xff_joinPath(dlg->m_directory, nm);
+                if (full) {
+                    XStringList_push_back_move_base(
+                        (XVector*)dlg->m_selectedFiles, full);
+                    XClassDelete((XClass*)full);
                 }
-                XFree_System(buf);
             }
+            XFree_System(buf);
             /* 选中行已收集：校验+信号+收口统一走 accept 漏斗。 */
             XFileDialog_accept(dlg);
             return;
@@ -3444,9 +5054,13 @@ static bool xff_buildInto(XFileDialog* dlg, const char* prefillName,
             XBoxLayout_addLayout(ls->root, (XLayout*)ls->navRow);
         }
     }
-    /* 行 2：主体行（左导航窗格 + 文件列表树；Win10 详情视图三列
+    /* 行 2：主体行（左导航窗格 + 文件视图容器；Win10 详情视图三列
      * 名称/大小/类型 + 表头，对标 detailMode。目录行大小列留空、
      * 类型列「文件夹」，Qt/Win10 口径）。
+     * [B3 filedlg] 文件视图改由 XStackedWidget 双页承载（对标 Qt
+     * qFileDialogUi->stackedWidget：page=QFileDialogListView、
+     * page_2=QFileDialogTreeView，qfiledialog.ui:180-236）：页序固定
+     * 0=List、1=Detail，setViewMode 只切页（qfiledialog.cpp:1651-1661）。
      * 导航窗格固定宽 ~120px，条目为用户可读名，数据侧路径由
      * xff_navEntries 映射，单击即跳转——CWD 无子目录/无匹配文件
      * 时用户仍可经此去桌面/文档/下载等常驻目录）。 */
@@ -3477,6 +5091,8 @@ static bool xff_buildInto(XFileDialog* dlg, const char* prefillName,
     }
     {
         XListView* nav = XListView_create((XWidget*)dlg, 0);
+        XStackedWidget* viewStack = NULL;
+        XListView* listView = NULL;
         if (nav) {
             XAbstractItemModel* navModel = XAbstractItemModel_create();
             xff_setName((XObject*)nav, XFF_NAME_NAV);
@@ -3511,7 +5127,60 @@ static bool xff_buildInto(XFileDialog* dlg, const char* prefillName,
         ls->bodyRow = XBoxLayout_create(XBoxLayoutDirection_LeftToRight, NULL);
         if (ls->bodyRow) {
             if (nav) XBoxLayout_addWidget(ls->bodyRow, (XWidget*)nav);
-            if (view)
+            /* [B3 filedlg] List 视图（对标 QFileDialogListView：
+             * 单列图标+文本、SelectRows、Wrapping(true)、ResizeMode(Adjust)，
+             * qfiledialog.cpp:4087-4098 + qfiledialog.ui:202 无列定义）。
+             * 模型由对话框持有（视图不拥有 model，同导航窗格口径），
+             * 按 objectName 取回视图本体。 */
+            listView = XListView_create((XWidget*)dlg, 0);
+            if (listView) {
+                XAbstractItemModel* listModel = XAbstractItemModel_create();
+                xff_setName((XObject*)listView, XFF_NAME_LISTVIEW);
+                XWidget_setMinimumSize((XWidget*)listView,
+                                       g_ffPortrait ? 260 : 360, 220);
+                XListView_setViewMode(listView, XListViewViewMode_ListMode);
+                XListView_setWrapping(listView, true);
+                XListView_setResizeMode(listView, XListViewResizeMode_Adjust);
+                XAbstractItemView_setSelectionBehavior(
+                    (XAbstractItemView*)listView,
+                    XAbstractItemViewSelectionBehavior_SelectRows);
+                XAbstractItemView_setEditTriggers(
+                    (XAbstractItemView*)listView,
+                    XAbstractItemViewEditTrigger_EditKeyPressed);
+                if (listModel) {
+                    XAbstractItemView_setModel_base(
+                        (XAbstractItemView*)listView, listModel);
+                    dlg->m_listModel = listModel;
+                }
+                /* 条目装饰图（目录/文件）：这是**无 provider 时的回落**
+                 * 口径——取样式标准位图的 16x16（见 xff_makeStandardIcon，
+                 * 含"不得对堆 XImage 调 XPixmap_toImage"的框架缺陷注记）；
+                 * 设了 provider 时由 xff_fillListView 优先取 provider 图
+                 * （xff_providerEntryIcon）。 */
+                if (!dlg->m_listIconDir)
+                    dlg->m_listIconDir = xff_makeStandardIcon(
+                        dlg, XStyleSP_DirClosedIcon);
+                if (!dlg->m_listIconFile)
+                    dlg->m_listIconFile = xff_makeStandardIcon(
+                        dlg, XStyleSP_FileIcon);
+            }
+            /* 双视图容器：先加 List（页 0）再加 Detail 树（页 1）——
+             * 页序与 qfiledialog.ui page/page_2 一致，viewMode() 由当前
+             * 页派生（qfiledialog.cpp:1663-1669）。容器创建失败时回落
+             * 单视图（树直接进主体行，等于旧行为）。 */
+            viewStack = XStackedWidget_create((XWidget*)dlg, 0);
+            if (viewStack) {
+                xff_setName((XObject*)viewStack, XFF_NAME_VIEWSTACK);
+                XWidget_setMinimumSize((XWidget*)viewStack,
+                                       g_ffPortrait ? 260 : 360, 220);
+                if (listView)
+                    XStackedWidget_addWidget(viewStack, (XWidget*)listView);
+                if (view)
+                    XStackedWidget_addWidget(viewStack, (XWidget*)view);
+            }
+            if (viewStack)
+                XBoxLayout_addWidgetEx(ls->bodyRow, (XWidget*)viewStack, 1, 0);
+            else if (view)
                 XBoxLayout_addWidgetEx(ls->bodyRow, (XWidget*)view, 1, 0);
             /* 主体行伸展因子 1：垂直多余空间全部归文件列表（Win10 口
              * 径：列表吸高、底部两行保持紧凑；否则空间均摊、文件名框
@@ -3531,15 +5200,9 @@ static bool xff_buildInto(XFileDialog* dlg, const char* prefillName,
                                                                   : false;
         /* [P3-47] FileName 角色 → 名称标签（显式 setLabelText 优先）；
          * LookIn 角色无对应控件（Win10 地址行无「目录:」标签），保持
-         * 只存取。 */
-        const char* nameLabelText = dirMode ? "文件夹:" : "文件名(N):";
-        {
-            XString* lt =
-                dlg->m_labelTexts[XFileDialogDialogLabel_FileName];
-            const char* ltUtf8 = lt ? XString_toUtf8(lt) : NULL;
-            if (ltUtf8 && ltUtf8[0]) nameLabelText = ltUtf8;
-        }
-        XLabel_setText_2(lb, nameLabelText);
+         * 只存取。文案规则单一定义在 xff_nameLabelText（运行期
+         * setFileMode/setLabelText 复用同一函数）。 */
+        XLabel_setText_2(lb, xff_nameLabelText(dlg));
         /* [P3-47 断言可查] 显式 objectName：对齐用例经 findChild 取回，
          * 与其余命名子控件同一口径（Qt 私有子对象命名）。 */
         if (lb) xff_setName((XObject*)lb, XFF_NAME_NAMELABEL);
@@ -3555,6 +5218,10 @@ static bool xff_buildInto(XFileDialog* dlg, const char* prefillName,
                              XFF_WIN10_WHITE);
             if (dirMode) {
                 char dbuf[256];
+                /* 仅目录模式（Win10 文件夹回显）设只读：文件名框回显当前
+                 * 选中目录。ReadOnly 选项**不**设只读——Qt qfiledialog.cpp:
+                 * 786-792 只禁 model/newFolder/rename/delete，文件名框
+                 * 仍可编辑。 */
                 XLineEdit_setReadOnly(edit, true);
                 xff_dirDisplayName(dlg->m_directory, dbuf, sizeof(dbuf));
                 if (dbuf[0]) XLineEdit_setText(edit, dbuf);
@@ -3577,15 +5244,9 @@ static bool xff_buildInto(XFileDialog* dlg, const char* prefillName,
         XStringList_size_base((const XContainer*)dlg->m_nameFilters) > 0) {
         XLabel* lb = XLabel_create((XWidget*)dlg, 0);
         XComboBox* combo;
-        /* [P3-47] FileType 角色 → 类型标签（显式 setLabelText 优先）。 */
-        const char* filterLabelText = "文件类型(T):";
-        {
-            XString* ft =
-                dlg->m_labelTexts[XFileDialogDialogLabel_FileType];
-            const char* ftUtf8 = ft ? XString_toUtf8(ft) : NULL;
-            if (ftUtf8 && ftUtf8[0]) filterLabelText = ftUtf8;
-        }
-        XLabel_setText_2(lb, filterLabelText);
+        /* [P3-47] FileType 角色 → 类型标签（显式 setLabelText 优先；
+         * 文案规则单一定义在 xff_typeLabelText）。 */
+        XLabel_setText_2(lb, xff_typeLabelText(dlg));
         /* [P3-47 断言可查] 显式 objectName（同名称标签口径）。 */
         if (lb) xff_setName((XObject*)lb, XFF_NAME_TYPELABEL);
         /* 与上行「文件名(N):」标签等宽（Win10 底部两行左对齐口径）；
@@ -3601,19 +5262,9 @@ static bool xff_buildInto(XFileDialog* dlg, const char* prefillName,
             /* 同地址栏：NoFocus 基线改 StrongFocus，Tab 链可达。 */
             XWidget_setFocusPolicy((XWidget*)combo,
                                    XWidgetFocusPolicy_StrongFocus);
-            {
-                int64_t i, n =
-                    XStringList_size_base(
-                        (const XContainer*)dlg->m_nameFilters);
-                for (i = 0; i < n; ++i) {
-                    XString* f = (XString*)(void*)XStringList_at_base(
-                        (const XVector*)dlg->m_nameFilters, i);
-                    if (f)
-                        XComboBox_insertItem_2(combo, (int)i,
-                                               XString_toUtf8(f));
-                }
-                XComboBox_setCurrentIndex(combo, 0);
-            }
+            /* 条目与选中项统一经 xff_rebuildFilterComboItems 落地
+             * （setNameFilters/selectNameFilter 运行期复用同一实现）。 */
+            xff_rebuildFilterComboItems(dlg);
         }
         ls->filterRow =
             XBoxLayout_create(XBoxLayoutDirection_LeftToRight, NULL);
@@ -3633,16 +5284,11 @@ static bool xff_buildInto(XFileDialog* dlg, const char* prefillName,
             if (ok) {
                 /* 目录模式确认钮「选择文件夹」（对标 Win10
                  * FOS_PICKFOLDERS 与 Qt getExistingDirectory 的 Accept
-                 * 标签口径）；应用 setLabelText(Accept) 显式设置优先。 */
-                const char* okText = "确定";
-                XString* acceptLabel =
-                    dlg->m_labelTexts[XFileDialogDialogLabel_Accept];
-                if (acceptLabel && XString_toUtf8(acceptLabel) &&
-                    XString_toUtf8(acceptLabel)[0])
-                    okText = XString_toUtf8(acceptLabel);
-                else if (dlg->m_fileMode == XFileDialog_Directory)
-                    okText = "选择文件夹";
-                XAbstractButton_setText_2((XAbstractButton*)ok, okText);
+                 * 标签口径）；应用 setLabelText(Accept) 显式设置优先。
+                 * 文案规则单一定义在 xff_acceptLabelText（运行期
+                 * setFileMode/setLabelText 复用）。 */
+                XAbstractButton_setText_2((XAbstractButton*)ok,
+                                          xff_acceptLabelText(dlg));
                 XWidget_setMinimumSize((XWidget*)ok, 88, 28);
                 xff_setName((XObject*)ok, XFF_NAME_OK);
                 /* 确定钮 = 显式默认按钮（对标 QFileDialog 的 Accept 钮
@@ -3657,15 +5303,10 @@ static bool xff_buildInto(XFileDialog* dlg, const char* prefillName,
             }
             if (cancel) {
                 /* [P3-47] Reject 角色 → 取消按钮文本（显式 setLabelText
-                 * 优先；空串回落缺省「取消」——Qt 空串显示原标签）。 */
-                const char* cancelText = "取消";
-                {
-                    XString* rt =
-                        dlg->m_labelTexts[XFileDialogDialogLabel_Reject];
-                    const char* rtUtf8 = rt ? XString_toUtf8(rt) : NULL;
-                    if (rtUtf8 && rtUtf8[0]) cancelText = rtUtf8;
-                }
-                XAbstractButton_setText_2((XAbstractButton*)cancel, cancelText);
+                 * 优先；空串回落缺省「取消」——Qt 空串显示原标签；
+                 * 规则单一定义在 xff_rejectLabelText）。 */
+                XAbstractButton_setText_2((XAbstractButton*)cancel,
+                                          xff_rejectLabelText(dlg));
                 XWidget_setMinimumSize((XWidget*)cancel, 88, 28);
                 xff_setName((XObject*)cancel, XFF_NAME_CANCEL);
                 XBoxLayout_addWidget(ls->bar, (XWidget*)cancel);
@@ -3690,7 +5331,10 @@ static bool xff_buildInto(XFileDialog* dlg, const char* prefillName,
      * 文件名框→文件类型→确定→取消→回后退）。组合框基线 NoFocus 已
      * 上调 StrongFocus，setTabOrder 要求双端非 NoFocus（XWidget.c
      * :4384 门禁）故置于策略设置之后。单端为 NULL（裁剪/创建失败）
-     * 时 setTabOrder 自身返回，链退化文档序。 */
+     * 时 setTabOrder 自身返回，链退化文档序。
+     * [B3 filedlg] 链中并入 List 视图（隐藏页由焦点候选的显示性过滤
+     * 跳过，见 XWidget.c:10047-10076，故两视图同时入链不会把 Tab 送进
+     * 不可见页）。 */
     {
         XWidget* back = xff_childByName(&dlg->m_base, XFF_NAME_BACKBTN);
         XWidget* up = xff_childByName(&dlg->m_base, XFF_NAME_UPBTN);
@@ -3698,6 +5342,7 @@ static bool xff_buildInto(XFileDialog* dlg, const char* prefillName,
         XWidget* search = xff_childByName(&dlg->m_base, XFF_NAME_SEARCH);
         XWidget* nav = xff_childByName(&dlg->m_base, XFF_NAME_NAV);
         XWidget* fileList = xff_childByName(&dlg->m_base, XFF_NAME_VIEW);
+        XWidget* listView = xff_childByName(&dlg->m_base, XFF_NAME_LISTVIEW);
         XWidget* nameEdit = xff_childByName(&dlg->m_base, XFF_NAME_NAMEEDIT);
         XWidget* filterCombo =
             xff_childByName(&dlg->m_base, XFF_NAME_FILTERCOMBO);
@@ -3707,7 +5352,9 @@ static bool xff_buildInto(XFileDialog* dlg, const char* prefillName,
         XWidget_setTabOrder(up, dirCombo);
         XWidget_setTabOrder(dirCombo, search);
         XWidget_setTabOrder(search, nav);
-        XWidget_setTabOrder(nav, fileList);
+        XWidget_setTabOrder(nav, listView ? listView : fileList);
+        if (listView)
+            XWidget_setTabOrder(listView, fileList);
         XWidget_setTabOrder(fileList, nameEdit);
         XWidget_setTabOrder(nameEdit, filterCombo);
         XWidget_setTabOrder(filterCombo, ok);
@@ -3723,11 +5370,11 @@ static bool xff_buildInto(XFileDialog* dlg, const char* prefillName,
     if (view) {
         xff_sortViewInstall(dlg, view);
         XObject_connect((XObject*)view,
-                          (size_t)XTreeWidget_itemDoubleClicked_signal(NULL, 0),
+                          XSignal(XTreeWidget_itemDoubleClicked_signal),
                           (XObject*)dlg, xff_viewDoubleClicked,
                           XConnectionType_Direct);
         XObject_connect((XObject*)view,
-                          (size_t)XTreeWidget_itemClicked_signal(NULL, 0),
+                          XSignal(XTreeWidget_itemClicked_signal),
                           (XObject*)dlg, xff_viewClicked,
                           XConnectionType_Direct);
         /* 基类按压配对锚点：只记时间不动作（见 xff_viewBaseClicked）。 */
@@ -3739,17 +5386,51 @@ static bool xff_buildInto(XFileDialog* dlg, const char* prefillName,
          * 树键盘路径 xtw_setCurrentRow 内发射，单击选中路径经同一
          * 信号重复回填同值，无副作用）。 */
         XObject_connect((XObject*)view,
-                          (size_t)XTreeWidget_currentItemChanged_signal(NULL, 0, 0),
+                          XSignal(XTreeWidget_currentItemChanged_signal),
                           (XObject*)dlg, xff_viewCurrentChanged,
                           XConnectionType_Direct);
         /* 键盘激活（Return/Enter）：基类 keyPress 在当前行上发射
-         * activated(row,col) 并 accept（XAbstractItemView.c:1854-1873）
-         * ——事件被消费、不再沿父链到对话框默认按钮路径，故必须在此
-         * 接线才能键盘进目录/选文件（对标 Qt activated→QFileDialog）。 */
+         * activated(row,col) 后 **ignore**（[B23 base-keys] Qt 非 macOS
+         * 口径，qabstractitemview.cpp:2544-2554；文件列表树 XTreeWidget
+         * 在自身 keyPress 内 accept 收口——qfiledialog.cpp:4148 同款，
+         * 事件不再沿父链到对话框默认按钮路径），故必须在此接线才能
+         * 键盘进目录/选文件（对标 Qt activated→QFileDialog）。 */
         XObject_connect((XObject*)view,
-                          (size_t)XAbstractItemView_activated_signal(NULL, 0, 0),
+                          XSignal(XAbstractItemView_activated_signal),
                           (XObject*)dlg, xff_viewActivated,
                           XConnectionType_Direct);
+    }
+    /* [B3 filedlg] List 视图信号（XListView 走基类 clicked/doubleClicked/
+     * activated，载荷均为 (row,col)）：单击回填、双击激活、Return 激活
+     * 与 Detail 树共用同一组槽（qfiledialog.cpp:3037/:3077 两视图各自
+     * connect activated→enterDirectory 同口径）。当前行变化经选择模型的
+     * currentChanged 回填（列表无 XTreeWidget 式 currentItemChanged 信号）。 */
+    {
+        XListView* listView = xff_listViewOf(dlg);
+        if (listView) {
+            XObject_connect((XObject*)listView,
+                              XSignal(XAbstractItemView_doubleClicked_signal),
+                              (XObject*)dlg, xff_viewDoubleClicked,
+                              XConnectionType_Direct);
+            XObject_connect((XObject*)listView,
+                              XSignal(XAbstractItemView_clicked_signal),
+                              (XObject*)dlg, xff_viewClicked,
+                              XConnectionType_Direct);
+            XObject_connect((XObject*)listView,
+                              XSignal(XAbstractItemView_activated_signal),
+                              (XObject*)dlg, xff_viewActivated,
+                              XConnectionType_Direct);
+            {
+                XItemSelectionModel* sm = XAbstractItemView_selectionModel(
+                    (XAbstractItemView*)listView);
+                if (sm)
+                    XObject_connect(
+                        (XObject*)sm,
+                        XSignal(XItemSelectionModel_currentChanged_signal),
+                        (XObject*)dlg, xff_viewCurrentChanged,
+                        XConnectionType_Direct);
+            }
+        }
     }
     {
         XListView* nav = (XListView*)xff_childByName(&dlg->m_base,
@@ -3762,7 +5443,7 @@ static bool xff_buildInto(XFileDialog* dlg, const char* prefillName,
             /* 导航窗格 Return 激活：同 clicked 槽（载荷同为 行,列，
              * xff_navClicked 已按 args_2 解析），键达侧栏跳转对标 Qt。 */
             XObject_connect((XObject*)nav,
-                              (size_t)XAbstractItemView_activated_signal(NULL, 0, 0),
+                              XSignal(XAbstractItemView_activated_signal),
                               (XObject*)dlg, xff_navClicked,
                               XConnectionType_Direct);
         }
@@ -3813,52 +5494,41 @@ static bool xff_buildInto(XFileDialog* dlg, const char* prefillName,
                               XConnectionType_Direct);
     }
     /* 首次填充：地址下拉历史（P3-45：先按 m_history 逐项插入）+ 当前
-     * 目录置顶选中 + 文件列表。 */
-    {
-        XComboBox* combo = (XComboBox*)xff_childByName(&dlg->m_base,
-                                                       XFF_NAME_DIRCOMBO);
-        if (combo) {
-            if (dlg->m_history) {
-                int64_t i, hn = XStringList_size_base(
-                    (const XContainer*)dlg->m_history);
-                for (i = 0; i < hn; ++i) {
-                    XString* h = (XString*)(void*)XStringList_at_base(
-                        (const XVector*)dlg->m_history, i);
-                    if (h && XString_toUtf8(h) && XString_toUtf8(h)[0] &&
-                        XComboBox_findText_2(combo, XString_toUtf8(h)) < 0)
-                        XComboBox_insertItem_2(combo, XComboBox_count(combo),
-                                               XString_toUtf8(h));
-                }
-            }
-            if (dlg->m_directory) {
-                int idx = XComboBox_findText_2(
-                    combo, XString_toUtf8(dlg->m_directory));
-                if (idx < 0) {
-                    XComboBox_insertItem_2(
-                        combo, 0, XString_toUtf8(dlg->m_directory));
-                    idx = 0;
-                }
-                XComboBox_setCurrentIndex(combo, idx);
-            } else {
-                XComboBox_setCurrentIndex(combo, 0);
-            }
-        }
-    }
-    /* [P3-46] 装配后把登记的委托接入文件列表视图（编辑路径；此前经
-     * setItemDelegate 登记但未建树的值在此生效）。 */
+     * 目录置顶选中 + 文件列表。条目填充与运行期 setHistory 共用
+     * xff_rebuildDirCombo（同一份历史+当前目录口径）。 */
+    xff_rebuildDirCombo(dlg);
+    /* [P3-46] 装配后把登记的委托接入文件视图（[delegate-gate 2026-11-28]
+     * 起同时是**绘制路径**的渲染器：条目内容一律走生效委托，缺省槽亦
+     * 消费——委托不再需要覆写 Paint 才参与渲染；此前经 setItemDelegate
+     * 登记但未建树的值在此生效）。对标 Qt QFileDialog::setItemDelegate
+     * （qfiledialog.cpp:1923-1930）：委托**两视图同设**（listView +
+     * treeView，:1928-1929）。 */
     {
         XTreeWidget* view2 = (XTreeWidget*)xff_childByName(&dlg->m_base,
                                                            XFF_NAME_VIEW);
+        XListView* list2 = xff_listViewOf(dlg);
         void* reg = xfiledialog_opaqueRecord(dlg, "xgui.itemDelegate");
         if (view2 && reg)
             XAbstractItemView_setItemDelegate((XAbstractItemView*)view2,
                                               reg);
+        if (list2 && reg)
+            XAbstractItemView_setItemDelegate((XAbstractItemView*)list2,
+                                              reg);
     }
+    /* [iconProvider] 首装配把 DontUseCustomDirectoryIcons 推给已登记的
+     * provider（Qt setOptions 在 usingWidgets() 恒成立的构造期口径，
+     * qfiledialog.cpp:794-799）——首轮 xff_refresh 的装饰即按该选项取图。 */
+    xff_syncProviderOptions(dlg);
     xff_refresh(dlg);
     /* P0-31：装配完成按当前 fileMode 兑现视图选择模式（实例路径
      * create→setFileMode→首显的兑现点；Qt 首显 createWidgets 后同由
      * setFileMode 调用链应用）。置于置位前执行（本函数按未建树取视图）。 */
     xff_applySelectionMode(dlg);
+    /* [B3 filedlg] 装配收尾按当前视图模式落当前页（对标 Qt 首显
+     * createWidgets 后 `q->setViewMode(options->viewMode())`，
+     * qfiledialog.cpp:3110）。须在 xff_refresh 之后：切页时的选中集合
+     * 同步需要两视图已有行。 */
+    xff_applyViewMode(dlg);
     /* 幂等闸置位：静态路径与实例路径共用（重复 SHOW/二次装配早退）。 */
     dlg->m_ffBuilt = true;
     return true;
@@ -3866,7 +5536,8 @@ static bool xff_buildInto(XFileDialog* dlg, const char* prefillName,
 
 /** @brief 实例路径首显装配（[P3-37] 2026-11-12）：首次 SHOW 经共享
  *  装配体 xff_buildInto 懒建控件树（对标 Qt QFileDialogPrivate::
- *  setVisible 在首次显示时 createWidgets()，qfiledialog.cpp:858-876）。
+ *  setVisible 在首次显示时 createWidgets()，qfiledialog.cpp:858-881，
+ *  createWidgets 调用点 :873）。
  *  @details 实例路径（XFileDialog_create + show/exec）此前只显示空壳
  *  （init 只置状态不建树）。首次 SHOW 装配后布局句柄经
  *  xff_pendingRegister 登记排空后回收（与静态便捷 teardown **同一
@@ -3918,21 +5589,6 @@ static void xff_teardown(XFileDialog* dlg, XFFLayouts* ls)
     /* 浏览会话态即时清空（原同步删除路径同位清空，语义不变；不再
      * 依赖对话框消亡时机）。 */
     xff_browsingStateReset();
-}
-
-/** @brief 当前选中过滤器在其列表中的下标（未命中返回 0）。 */
-static int xff_selectedFilterIndex(const XFileDialog* dlg)
-{
-    int64_t i, n;
-    if (!dlg || !dlg->m_selectedNameFilter || !dlg->m_nameFilters) return 0;
-    n = XStringList_size_base((const XContainer*)dlg->m_nameFilters);
-    for (i = 0; i < n; ++i) {
-        const XString* f = (const XString*)(const void*)
-            XStringList_at_base((const XVector*)dlg->m_nameFilters, i);
-        if (f && XString_compare(f, dlg->m_selectedNameFilter) == 0)
-            return (int)i;
-    }
-    return 0;
 }
 
 /** @brief 模态执行并回收：返回是否接受。 */
@@ -4020,6 +5676,7 @@ static XString* xff_firstSelected(const XFileDialog* dlg)
 static bool xff_runDialog(XWidget* parent, const XString* caption,
                           const XString* dir, const XString* filter,
                           XFileDialogOptions options,
+                          const XString* initialFilter,
                           XFileDialogFileMode fileMode,
                           XFileDialogAcceptMode acceptMode,
                           const char* prefillName, XFileDialog** outDlg,
@@ -4037,6 +5694,18 @@ static bool xff_runDialog(XWidget* parent, const XString* caption,
     dlg = xff_buildDialog(parent, caption, dir, filter, options, fileMode,
                           acceptMode, prefillName, outLs);
     if (!dlg) return false;
+    /* Qt 静态便捷入口在对话框构造后、exec 前应用非空初始过滤器
+     * （qfiledialog.cpp:2143-2144 getOpenFileUrl / :2255-2256
+     * getOpenFileUrls / :2486-2487 getSaveFileUrl：
+     * `if (selectedFilter && !selectedFilter->isEmpty())
+     *      dialog->selectNameFilter(*selectedFilter);`）。
+     * 此时控件树已装配，selectNameFilter 内部会同步过滤器下拉并对
+     * 列表重滤（xff_refreshFilterUi），与 Qt 的 useNameFilter 等价。 */
+    if (initialFilter) {
+        const char* initialUtf8 = XString_toUtf8(initialFilter);
+        if (initialUtf8 && initialUtf8[0])
+            XFileDialog_selectNameFilter(dlg, initialFilter);
+    }
     *outDlg = dlg;
     xff_execActive = true;
     accepted = xff_exec(dlg);
@@ -4046,12 +5715,15 @@ static bool xff_runDialog(XWidget* parent, const XString* caption,
 
 #endif /* XFILE_ON && XDIR_ON */
 
-/** @brief 创建临时实例并按静态参数应用存储 setter（无模态执行）。 */
+/** @brief 创建临时实例并按静态参数应用存储 setter（无模态执行）。
+ *  @param initialFilter 初始选中过滤器（Qt 静态入口 `selectedFilter`
+ *         输入语义：非空才 selectNameFilter；NULL/空串不改变首条缺省）。 */
 static XFileDialog* xfiledialog_tempSetup(XWidget* parent,
                                           const XString* caption,
                                           const XString* dir,
                                           const XString* filter,
-                                          XFileDialogOptions options)
+                                          XFileDialogOptions options,
+                                          const XString* initialFilter)
 {
     XFileDialog* dlg = XFileDialog_create(parent, 0);
     if (!dlg) return NULL;
@@ -4059,25 +5731,54 @@ static XFileDialog* xfiledialog_tempSetup(XWidget* parent,
         XWidget_setWindowTitle((XWidget*)dlg, caption);
     XFileDialog_setDirectory(dlg, dir);
     XFileDialog_setNameFilter(dlg, filter);
+    /* 对标 Qt 静态入口：构造后、exec 前应用初始 selectedFilter
+     * （qfiledialog.cpp:2143-2144/:2255-2256/:2486-2487）。 */
+    if (initialFilter) {
+        const char* initialUtf8 = XString_toUtf8(initialFilter);
+        if (initialUtf8 && initialUtf8[0])
+            XFileDialog_selectNameFilter(dlg, initialFilter);
+    }
     XFileDialog_setOptions(dlg, options);
     return dlg;
 }
 
-XString* XFileDialog_getOpenFileName(XWidget* parent, const XString* caption,
-                                     const XString* dir, const XString* filter,
-                                     int* selectedFilterIndex)
+/** @brief getOpenFileName/_3 公共体：GUI 路径建框→（初始过滤器）→exec→
+ *  回收；无 GUI 桩路径建临时实例、应用存储 setter 后按桩约定返回默认值。
+ *  @param initialFilter Qt 静态入口 `selectedFilter` 的输入选中；NULL 不选。
+ *  @param options 选项位集（旧入口传 0；_3 由调用方给）。
+ *  @param outDialog 可选回执：仅无 GUI 桩路径回传临时实例（未 exec、未
+ *         装配；归调用方，须 XClassDelete）；GUI 路径恒 NULL。
+ *  @return 新建路径串（无 GUI/取消为空串），调用方拥有。
+ *  @note **出参口径按 Qt 6.8 分两条路**（不许混）：
+ *        - GUI 路径：`*selectedFilterIndex` **只在 Accepted 写出**
+ *          （qfiledialog.cpp:2146-2148 / :2258-2260 / :2489-2491 的赋值
+ *          全在 `if (execResult == QDialog::Accepted)` 内）⇒ 取消/嵌套
+ *          重入早退（accepted=false）时**调用方传入值原样保留**；入口处
+ *          不再无条件清零（旧实现清零 ⇒ 取消也丢传入值）。
+ *        - 无 GUI 桩路径：维持本库自有约定（`_3`/`_4` 回填初始过滤器
+ *          在列表中的下标，未命中/未给/建实例失败为 0；旧入口恒 0）。
+ *          Qt 的 selectedFilter 是「输入选中 + 输出回填」同一形参，桩
+ *          路径没有「用户取消」面，故不套用 Accepted 门。 */
+static XString* xfiledialog_getOpenFileNameCore(
+    XWidget* parent, const XString* caption, const XString* dir,
+    const XString* filter, const XString* initialFilter,
+    XFileDialogOptions options, int* selectedFilterIndex,
+    XFileDialog** outDialog)
 {
-    if (selectedFilterIndex) *selectedFilterIndex = 0;
+    if (outDialog) *outDialog = NULL;
     if (xff_guiReady()) {
 #if XFILE_ON && XDIR_ON
         XFileDialog* dlg = NULL;
         XFFLayouts ls;
-        bool accepted = xff_runDialog(parent, caption, dir, filter, 0,
+        bool accepted = xff_runDialog(parent, caption, dir, filter, options,
+                                      initialFilter,
                                       XFileDialog_ExistingFile,
                                       XFileDialog_AcceptOpen, NULL,
                                       &dlg, &ls);
         XString* result;
-        if (selectedFilterIndex)
+        /* 仅 Accepted 写出（Qt 6.8 同构；取消/嵌套早退 dlg 可为 NULL，
+         * 连 xff_selectedFilterIndex 的读取也不发生）。 */
+        if (accepted && selectedFilterIndex)
             *selectedFilterIndex = xff_selectedFilterIndex(dlg);
         result = accepted ? xff_firstSelected(dlg) : XString_create();
         xff_teardown(dlg, &ls);
@@ -4086,56 +5787,63 @@ XString* XFileDialog_getOpenFileName(XWidget* parent, const XString* caption,
         return XString_create(); /* 无 XDir 模块：无法浏览目录。 */
 #endif
     }
-    /* 无 GUI 环境（无头测试）：返回空串，*selectedFilterIndex=0（桩约定）。 */
+    /* 无 GUI 环境（无头测试）：返回空串（桩约定）；*selectedFilterIndex
+     * 回填初始过滤器在列表中的下标（未命中/未给 0）——桩路径自有约定，
+     * 与 GUI 路径的 Accepted 门无关（见函数注）。 */
     {
-        XFileDialog* dlg;
+        XFileDialog* dlg = xfiledialog_tempSetup(parent, caption, dir, filter,
+                                                 options, initialFilter);
         XString* result;
-        dlg = xfiledialog_tempSetup(parent, caption, dir, filter, 0);
-        if (!dlg) return XString_create();
+        if (!dlg) {
+            /* 桩约定：建实例失败按「未给过滤器」写 0（旧入口恒 0 口径），
+             * 不静默保留调用方值。 */
+            if (selectedFilterIndex) *selectedFilterIndex = 0;
+            return XString_create();
+        }
+        /* 静态入口模式口径与 GUI 路径一致（getOpenFileUrl args.mode =
+         * ExistingFile，qfiledialog.cpp:2138）；桩路径旧实现未设（无树
+         * 无观察面），_3 的 outDialog 回执需要它。 */
+        XFileDialog_setFileMode(dlg, XFileDialog_ExistingFile);
+        if (selectedFilterIndex)
+            *selectedFilterIndex = xff_selectedFilterIndex(dlg);
+        if (outDialog) {
+            *outDialog = dlg; /* 调用方拥有并回收（测试/诊断回执）。 */
+            return XString_create();
+        }
         result = XString_create();
         XClassDelete(dlg);
         return result;
     }
 }
 
-XString* XFileDialog_getOpenFileName_2(XWidget* parent, const char* caption,
-                                       const char* dir, const char* filter,
-                                       int* selectedFilterIndex)
+/** @brief getOpenFileNames/_3 公共体（与 getOpenFileName 公共体同构；
+ *  结果收集走 ExistingFiles 的 m_selectedFiles）。
+ *  @param initialFilter Qt 静态入口 `selectedFilter` 的输入选中；NULL 不选。
+ *  @param options 选项位集（旧入口传 0；_3 由调用方给）。
+ *  @param outDialog 可选回执：仅无 GUI 桩路径回传临时实例（归调用方）。
+ *  @return 新建 XStringList（无 GUI/取消为空列表），调用方拥有。
+ *  @note 出参两条路同 getOpenFileName 公共体注：GUI 路径仅 Accepted 写
+ *        `*selectedFilterIndex`（qfiledialog.cpp:2258-2260），取消保留
+ *        调用方传入值；无 GUI 桩路径维持自有约定（回填初始过滤器下标）。 */
+static XStringList* xfiledialog_getOpenFileNamesCore(
+    XWidget* parent, const XString* caption, const XString* dir,
+    const XString* filter, const XString* initialFilter,
+    XFileDialogOptions options, int* selectedFilterIndex,
+    XFileDialog** outDialog)
 {
-    XString* c = caption ? XString_create_utf8(caption) : NULL;
-    XString* d = dir ? XString_create_utf8(dir) : NULL;
-    XString* f = filter ? XString_create_utf8(filter) : NULL;
-    XString* result = XFileDialog_getOpenFileName(parent, c, d, f,
-                                                  selectedFilterIndex);
-    xfiledialog_freeString(&c);
-    xfiledialog_freeString(&d);
-    xfiledialog_freeString(&f);
-    return result;
-}
-
-XStringList* XFileDialog_getOpenFileNames(XWidget* parent,
-                                          const XString* caption,
-                                          const XString* dir,
-                                          const XString* filter,
-                                          int* selectedFilterIndex)
-{
-    if (selectedFilterIndex) *selectedFilterIndex = 0;
-    /* [P3-39 实化 2026-11-12] 装配 ExistingFiles 真弹窗（对标 Qt
-     * getOpenFileNames）：确认时收集树选中行（xff_acceptSlot 的
-     * ExistingFiles 分支）→ 逐行「当前目录 + 条目名」拼全路径 →
-     * accept 漏斗（逐个存在性校验 + filesSelected）→ 结算进
-     * m_selectedFiles。无 GUI 环境仍走桩约定：返回空列表、
-     * *selectedFilterIndex=0。 */
+    if (outDialog) *outDialog = NULL;
     if (xff_guiReady()) {
 #if XFILE_ON && XDIR_ON
         XFileDialog* dlg = NULL;
         XFFLayouts ls;
-        bool accepted = xff_runDialog(parent, caption, dir, filter, 0,
+        bool accepted = xff_runDialog(parent, caption, dir, filter, options,
+                                      initialFilter,
                                       XFileDialog_ExistingFiles,
                                       XFileDialog_AcceptOpen, NULL,
                                       &dlg, &ls);
         XStringList* result;
-        if (selectedFilterIndex)
+        /* 仅 Accepted 写出（Qt 6.8 同构；取消/嵌套早退 dlg 可为 NULL）。 */
+        if (accepted && selectedFilterIndex)
             *selectedFilterIndex = xff_selectedFilterIndex(dlg);
         result = XStringList_create_ex(XCLASS_DEFAULT_MEMORY_TYPE);
         if (accepted && dlg && result && dlg->m_selectedFiles) {
@@ -4157,39 +5865,48 @@ XStringList* XFileDialog_getOpenFileNames(XWidget* parent,
         return XStringList_create_ex(XCLASS_DEFAULT_MEMORY_TYPE);
 #endif
     }
-    /* 无 GUI 环境（无头测试）：返回空列表，*selectedFilterIndex=0（桩约定）。 */
+    /* 无 GUI 环境（无头测试）：返回空列表（桩约定）；下标回填同单选
+     * （桩路径自有约定，与 GUI 路径的 Accepted 门无关）。 */
     {
-        XFileDialog* dlg =
-            xfiledialog_tempSetup(parent, caption, dir, filter, 0);
+        XFileDialog* dlg = xfiledialog_tempSetup(parent, caption, dir, filter,
+                                                 options, initialFilter);
         XStringList* result =
             XStringList_create_ex(XCLASS_DEFAULT_MEMORY_TYPE);
-        if (dlg) XClassDelete(dlg);
+        if (dlg) {
+            /* 同上：Qt getOpenFileUrls args.mode = ExistingFiles
+             * （qfiledialog.cpp:2250）。 */
+            XFileDialog_setFileMode(dlg, XFileDialog_ExistingFiles);
+            if (selectedFilterIndex)
+                *selectedFilterIndex = xff_selectedFilterIndex(dlg);
+            if (outDialog) {
+                *outDialog = dlg; /* 调用方拥有并回收（测试/诊断回执）。 */
+                return result;
+            }
+            XClassDelete(dlg);
+        } else if (selectedFilterIndex) {
+            /* 桩约定：建实例失败写 0（同公共体 inception 口径）。 */
+            *selectedFilterIndex = 0;
+        }
         return result;
     }
 }
 
-XStringList* XFileDialog_getOpenFileNames_2(XWidget* parent,
-                                            const char* caption,
-                                            const char* dir,
-                                            const char* filter,
-                                            int* selectedFilterIndex)
+/** @brief getSaveFileName/_3 公共体：保存模式的 dir 可含文件名（非现存
+ *  路径按「父目录 + 预填名」拆分）；其余与打开公共体同构。
+ *  @param initialFilter Qt 静态入口 `selectedFilter` 的输入选中；NULL 不选。
+ *  @param options 选项位集（DontConfirmOverwrite 由 accept 消费）。
+ *  @param outDialog 可选回执：仅无 GUI 桩路径回传临时实例（归调用方）。
+ *  @return 新建路径串（无 GUI/取消为空串），调用方拥有。
+ *  @note 出参两条路同 getOpenFileName 公共体注：GUI 路径仅 Accepted 写
+ *        `*selectedFilterIndex`（qfiledialog.cpp:2489-2491），取消保留
+ *        调用方传入值；无 GUI 桩路径维持自有约定（回填初始过滤器下标）。 */
+static XString* xfiledialog_getSaveFileNameCore(
+    XWidget* parent, const XString* caption, const XString* dir,
+    const XString* filter, const XString* initialFilter,
+    XFileDialogOptions options, int* selectedFilterIndex,
+    XFileDialog** outDialog)
 {
-    XString* c = caption ? XString_create_utf8(caption) : NULL;
-    XString* d = dir ? XString_create_utf8(dir) : NULL;
-    XString* f = filter ? XString_create_utf8(filter) : NULL;
-    XStringList* result = XFileDialog_getOpenFileNames(parent, c, d, f,
-                                                       selectedFilterIndex);
-    xfiledialog_freeString(&c);
-    xfiledialog_freeString(&d);
-    xfiledialog_freeString(&f);
-    return result;
-}
-
-XString* XFileDialog_getSaveFileName(XWidget* parent, const XString* caption,
-                                     const XString* dir, const XString* filter,
-                                     int* selectedFilterIndex)
-{
-    if (selectedFilterIndex) *selectedFilterIndex = 0;
+    if (outDialog) *outDialog = NULL;
     if (xff_guiReady()) {
 #if XFILE_ON && XDIR_ON
         /* 对标 Qt：保存模式下 dir 可含文件名（路径不存在则按
@@ -4223,12 +5940,14 @@ XString* XFileDialog_getSaveFileName(XWidget* parent, const XString* caption,
         if (!startDir && dir) {
             startDir = xfiledialog_dupString(dir);
         }
-        accepted = xff_runDialog(parent, caption, startDir, filter, 0,
+        accepted = xff_runDialog(parent, caption, startDir, filter, options,
+                                 initialFilter,
                                  XFileDialog_AnyFile,
                                  XFileDialog_AcceptSave,
                                  prefill ? XString_toUtf8(prefill) : NULL,
                                  &dlg, &ls);
-        if (selectedFilterIndex)
+        /* 仅 Accepted 写出（Qt 6.8 同构；取消/嵌套早退 dlg 可为 NULL）。 */
+        if (accepted && selectedFilterIndex)
             *selectedFilterIndex = xff_selectedFilterIndex(dlg);
         result = accepted ? xff_firstSelected(dlg) : XString_create();
         if (startDir) XClassDelete((XClass*)startDir);
@@ -4239,17 +5958,146 @@ XString* XFileDialog_getSaveFileName(XWidget* parent, const XString* caption,
         return XString_create(); /* 无 XDir 模块：无法浏览目录。 */
 #endif
     }
-    /* 无 GUI 环境（无头测试）：返回空串，*selectedFilterIndex=0（桩约定）。 */
+    /* 无 GUI 环境（无头测试）：返回空串（桩约定）；下标回填初始过滤器
+     * （桩路径自有约定，与 GUI 路径的 Accepted 门无关）。 */
     {
-        XFileDialog* dlg;
+        XFileDialog* dlg = xfiledialog_tempSetup(parent, caption, dir, filter,
+                                                 options, initialFilter);
         XString* result;
-        dlg = xfiledialog_tempSetup(parent, caption, dir, filter, 0);
-        if (!dlg) return XString_create();
-        if (dlg) XFileDialog_setAcceptMode(dlg, XFileDialog_AcceptSave);
+        if (!dlg) {
+            /* 桩约定：建实例失败写 0（同公共体 inception 口径）。 */
+            if (selectedFilterIndex) *selectedFilterIndex = 0;
+            return XString_create();
+        }
+        /* Qt getSaveFileUrl args.mode = AnyFile（qfiledialog.cpp:2480）；
+         * init 缺省同为 AnyFile，显式点名防缺省漂移。 */
+        XFileDialog_setFileMode(dlg, XFileDialog_AnyFile);
+        XFileDialog_setAcceptMode(dlg, XFileDialog_AcceptSave);
+        if (selectedFilterIndex)
+            *selectedFilterIndex = xff_selectedFilterIndex(dlg);
+        if (outDialog) {
+            *outDialog = dlg; /* 调用方拥有并回收（测试/诊断回执）。 */
+            return XString_create();
+        }
         result = XString_create();
         XClassDelete(dlg);
         return result;
     }
+}
+
+XString* XFileDialog_getOpenFileName(XWidget* parent, const XString* caption,
+                                     const XString* dir, const XString* filter,
+                                     int* selectedFilterIndex)
+{
+    return xfiledialog_getOpenFileNameCore(parent, caption, dir, filter,
+                                           NULL, 0, selectedFilterIndex, NULL);
+}
+
+XString* XFileDialog_getOpenFileName_3(XWidget* parent, const XString* caption,
+                                       const XString* dir, const XString* filter,
+                                       const XString* initialFilter,
+                                       int* selectedFilterIndex,
+                                       XFileDialog** outDialog)
+{
+    return xfiledialog_getOpenFileNameCore(parent, caption, dir, filter,
+                                           initialFilter, 0,
+                                           selectedFilterIndex, outDialog);
+}
+
+XString* XFileDialog_getOpenFileName_4(XWidget* parent, const XString* caption,
+                                       const XString* dir, const XString* filter,
+                                       const XString* initialFilter,
+                                       XFileDialogOptions options,
+                                       int* selectedFilterIndex,
+                                       XFileDialog** outDialog)
+{
+    /* 纯增量重载：options 原样进公共体（GUI 路径 xff_runDialog →
+     * xff_buildDialog 在 :4219 落实；无 GUI 桩路径 xfiledialog_tempSetup
+     * 在 :5055 落实）。_3 仍硬传 0，签名/行为不变。 */
+    return xfiledialog_getOpenFileNameCore(parent, caption, dir, filter,
+                                           initialFilter, options,
+                                           selectedFilterIndex, outDialog);
+}
+
+XString* XFileDialog_getOpenFileName_2(XWidget* parent, const char* caption,
+                                       const char* dir, const char* filter,
+                                       int* selectedFilterIndex)
+{
+    XString* c = caption ? XString_create_utf8(caption) : NULL;
+    XString* d = dir ? XString_create_utf8(dir) : NULL;
+    XString* f = filter ? XString_create_utf8(filter) : NULL;
+    XString* result = XFileDialog_getOpenFileName(parent, c, d, f,
+                                                  selectedFilterIndex);
+    xfiledialog_freeString(&c);
+    xfiledialog_freeString(&d);
+    xfiledialog_freeString(&f);
+    return result;
+}
+
+XStringList* XFileDialog_getOpenFileNames(XWidget* parent,
+                                          const XString* caption,
+                                          const XString* dir,
+                                          const XString* filter,
+                                          int* selectedFilterIndex)
+{
+    /* [P3-39 实化 2026-11-12] 装配 ExistingFiles 真弹窗（对标 Qt
+     * getOpenFileNames）：确认时收集树选中行（xff_acceptSlot 的
+     * ExistingFiles 分支）→ 逐行「当前目录 + 条目名」拼全路径 →
+     * accept 漏斗（逐个存在性校验 + filesSelected）→ 结算进
+     * m_selectedFiles。无 GUI 环境仍走桩约定：返回空列表。
+     * 公共体见 xfiledialog_getOpenFileNamesCore（_3 复用同一路径）。 */
+    return xfiledialog_getOpenFileNamesCore(parent, caption, dir, filter,
+                                            NULL, 0, selectedFilterIndex, NULL);
+}
+
+XStringList* XFileDialog_getOpenFileNames_3(XWidget* parent,
+                                            const XString* caption,
+                                            const XString* dir,
+                                            const XString* filter,
+                                            const XString* initialFilter,
+                                            int* selectedFilterIndex,
+                                            XFileDialog** outDialog)
+{
+    return xfiledialog_getOpenFileNamesCore(parent, caption, dir, filter,
+                                            initialFilter, 0,
+                                            selectedFilterIndex, outDialog);
+}
+
+XStringList* XFileDialog_getOpenFileNames_2(XWidget* parent,
+                                            const char* caption,
+                                            const char* dir,
+                                            const char* filter,
+                                            int* selectedFilterIndex)
+{
+    XString* c = caption ? XString_create_utf8(caption) : NULL;
+    XString* d = dir ? XString_create_utf8(dir) : NULL;
+    XString* f = filter ? XString_create_utf8(filter) : NULL;
+    XStringList* result = XFileDialog_getOpenFileNames(parent, c, d, f,
+                                                       selectedFilterIndex);
+    xfiledialog_freeString(&c);
+    xfiledialog_freeString(&d);
+    xfiledialog_freeString(&f);
+    return result;
+}
+
+XString* XFileDialog_getSaveFileName(XWidget* parent, const XString* caption,
+                                     const XString* dir, const XString* filter,
+                                     int* selectedFilterIndex)
+{
+    return xfiledialog_getSaveFileNameCore(parent, caption, dir, filter,
+                                           NULL, 0, selectedFilterIndex, NULL);
+}
+
+XString* XFileDialog_getSaveFileName_3(XWidget* parent, const XString* caption,
+                                       const XString* dir, const XString* filter,
+                                       const XString* initialFilter,
+                                       XFileDialogOptions options,
+                                       int* selectedFilterIndex,
+                                       XFileDialog** outDialog)
+{
+    return xfiledialog_getSaveFileNameCore(parent, caption, dir, filter,
+                                           initialFilter, options,
+                                           selectedFilterIndex, outDialog);
 }
 
 XString* XFileDialog_getSaveFileName_2(XWidget* parent, const char* caption,
@@ -4281,6 +6129,7 @@ XString* XFileDialog_getExistingDirectory(XWidget* parent,
         XFFLayouts ls;
         bool accepted = xff_runDialog(parent, caption, dir, NULL,
                                       (XFileDialogOptions)XFileDialog_ShowDirsOnly,
+                                      NULL,
                                       XFileDialog_Directory,
                                       XFileDialog_AcceptOpen, NULL,
                                       &dlg, &ls);
@@ -4310,7 +6159,8 @@ XString* XFileDialog_getExistingDirectory(XWidget* parent,
         XFileDialog* dlg;
         XString* result;
         dlg = xfiledialog_tempSetup(parent, caption, dir, NULL,
-                                    (XFileDialogOptions)XFileDialog_ShowDirsOnly);
+                                    (XFileDialogOptions)XFileDialog_ShowDirsOnly,
+                                    NULL);
         if (!dlg) return XString_create();
         result = XString_create();
         XClassDelete(dlg);
@@ -4473,6 +6323,7 @@ void XFileDialog_getOpenFileContent(const XString* nameFilter,
         XFileDialog* dlg = NULL;
         XFFLayouts ls;
         bool accepted = xff_runDialog(parent, NULL, NULL, nameFilter, 0,
+                                      NULL,
                                       XFileDialog_ExistingFile,
                                       XFileDialog_AcceptOpen, NULL,
                                       &dlg, &ls);
@@ -4512,6 +6363,7 @@ void XFileDialog_saveFileContent(const XByteArray* content,
         bool accepted;
         xff_splitSaveHint(fileNameHint, &startDir, &prefill);
         accepted = xff_runDialog(parent, NULL, startDir, NULL, 0,
+                                 NULL,
                                  XFileDialog_AnyFile,
                                  XFileDialog_AcceptSave,
                                  prefill ? XString_toUtf8(prefill) : NULL,
@@ -4762,10 +6614,119 @@ int XFileDialog_filter(const XFileDialog* self)
     return self ? self->m_dirFilters : 0;
 }
 
+/* ==================== MIME 过滤器（内置表，对标 QMimeDatabase） ====================
+ * Qt 6.8.3 qfiledialog.cpp:1531-1544 的 nameFilterForMime：
+ *   QMimeType mime = QMimeDatabase().mimeTypeForName(mimeType);
+ *   - 无效 MIME        → 空串（调用方 setMimeTypeFilters :1567-1570 丢弃）；
+ *   - mime.isDefault() → tr("All files (*)")（application/octet-stream，
+ *                        :1536-1537）；
+ *   - 其余             → comment() + " (" + globPatterns().join(' ') + ")"。
+ * 本库无 QMimeDatabase ⇒ 内置「MIME → 注释 + 通配」表（任务口径至少
+ * image/*、text/html、application/octet-stream；image/* 是 Qt 的
+ * QMimeDatabase 不认的分组写法，本表按分组条目承载）。表外 MIME 生成空串
+ * ⇒ 与 Qt 的 invalid 分支同款（不进 nameFilters，但原列表仍登记进
+ * mimeTypeFilters()）。通配串空格分隔，与 Qt globPatterns().join(' ')
+ * 同形（xff_filterPatterns 按 " ;," 切分，两侧兼容）。
+ * 注：本节函数在 XFILE_ON/XDIR_ON 门之外（头文件 API 无该门）⇒ 不复用
+ * 门内的 xff_filterDisplayText/xff_asciiLower，去细节与大小写归一在本节
+ * 就地实现（口径逐条引 Qt 行号）。 */
+typedef struct XFFMimeFilterEntry
+{
+    const char* mime;      /**< MIME 名（小写）。 */
+    const char* comment;   /**< 过滤器描述（Qt QMimeType::comment()）。 */
+    const char* patterns;  /**< 通配模式（空格分隔，Qt globPatterns()）。 */
+} XFFMimeFilterEntry;
+
+static const XFFMimeFilterEntry xff_mimeTable[] =
+{
+    { "text/plain", "Text files", "*.txt *.text" },
+    { "text/html", "HTML files", "*.html *.htm" },
+    { "text/css", "CSS files", "*.css" },
+    { "text/xml", "XML files", "*.xml" },
+    { "application/json", "JSON files", "*.json" },
+    { "application/pdf", "PDF files", "*.pdf" },
+    { "application/zip", "ZIP files", "*.zip" },
+    { "image/*", "Images", "*.png *.jpg *.jpeg *.bmp *.gif *.webp *.svg" },
+    { "image/png", "PNG images", "*.png" },
+    { "image/jpeg", "JPEG images", "*.jpg *.jpeg" },
+    { "image/gif", "GIF images", "*.gif" },
+    { "image/bmp", "BMP images", "*.bmp" },
+    { "image/svg+xml", "SVG images", "*.svg" },
+    { "application/octet-stream", "All files", "*" }
+};
+
+/** @brief ASCII 小写（MIME 名大小写不敏感；QMimeDatabase 同款归一）。 */
+static char xff_mimeLower(char c)
+{
+    return (c >= 'A' && c <= 'Z') ? (char)(c - 'A' + 'a') : c;
+}
+
+/** @brief 内置表查 MIME（大小写不敏感；未命中 NULL）。 */
+static const XFFMimeFilterEntry* xff_mimeEntry(const char* mimeUtf8)
+{
+    size_t i, n = sizeof(xff_mimeTable) / sizeof(xff_mimeTable[0]);
+    if (!mimeUtf8 || !mimeUtf8[0]) return NULL;
+    for (i = 0; i < n; ++i) {
+        const char* a = xff_mimeTable[i].mime;
+        const char* b = mimeUtf8;
+        while (*a && *b && xff_mimeLower(*a) == xff_mimeLower(*b)) {
+            ++a;
+            ++b;
+        }
+        if (*a == '\0' && *b == '\0') return &xff_mimeTable[i];
+    }
+    return NULL;
+}
+
+/** @brief 按 MIME 生成名称过滤器串（对标 nameFilterForMime，
+ *  qfiledialog.cpp:1531-1544）。未识别 MIME 返回空 XString（调用方按首
+ *  字符判空），与 Qt 返回空 QString 同款。 */
+static XString* xff_nameFilterForMime(const XString* mime)
+{
+    const XFFMimeFilterEntry* entry;
+    char buf[256];
+    if (!mime) return XString_create();
+    entry = xff_mimeEntry(XString_toUtf8(mime));
+    if (!entry) return XString_create();
+    XSnprintf(buf, sizeof(buf), "%s (%s)", entry->comment, entry->patterns);
+    return XString_create_utf8(buf);
+}
+
 void XFileDialog_setMimeTypeFilters(XFileDialog* self,
                                     const XStringList* filters)
 {
+    XStringList* nameFilters;
+    int64_t i, n;
     if (!self) return;
+    /* 对标 qfiledialog.cpp:1563-1574：逐 MIME 生成名称过滤器 → setNameFilters
+     * （整体替换并选中首条，:1437）→ 再把**原 MIME 列表**记进 options
+     * （:1573 在 setNameFilters 之后 ⇒ 表外 MIME 仍留在 mimeTypeFilters()，
+     * 只是不产生名称过滤器）。 */
+    nameFilters = XStringList_create_ex(XCLASS_DEFAULT_MEMORY_TYPE);
+    n = filters ? XStringList_size_base((const XContainer*)filters) : 0;
+    for (i = 0; i < n; ++i) {
+        const XString* mime = (const XString*)(const void*)
+            XStringList_at_base((const XVector*)filters, i);
+        XString* text;
+        if (!mime) continue;
+        text = xff_nameFilterForMime(mime);
+        if (text) {
+            const char* utf8 = XString_toUtf8(text);
+            if (utf8 && utf8[0]) {
+                XString* copy = XString_create_copy(text);
+                if (copy) {
+                    XStringList_push_back_move_base((XVector*)nameFilters,
+                                                    copy);
+                    XClassDelete((XClass*)copy);
+                }
+            }
+            XClassDelete((XClass*)text);
+        }
+    }
+    if (nameFilters) {
+        XFileDialog_setNameFilters(self, nameFilters);
+        XClassDelete((XClass*)nameFilters);
+    }
     if (self->m_mimeTypeFilters)
         XClassDelete((XClass*)self->m_mimeTypeFilters);
     self->m_mimeTypeFilters = filters
@@ -4782,15 +6743,69 @@ XStringList* XFileDialog_mimeTypeFilters(const XFileDialog* self)
 void XFileDialog_selectMimeTypeFilter(XFileDialog* self,
                                       const XString* filter)
 {
+    XString* text;
     if (!self) return;
-    xfiledialog_freeString(&self->m_selectedMimeTypeFilter); self->m_selectedMimeTypeFilter = xfiledialog_dupString(filter);
+    /* 对标 qfiledialog.cpp:1593-1610：先记 options->setInitiallySelected
+     * MimeTypeFilter(filter)，随后仅在 nameFilterForMime 非空时
+     * selectNameFilter（未知 MIME 不改当前名称过滤器）。 */
+    xfiledialog_freeString(&self->m_selectedMimeTypeFilter);
+    self->m_selectedMimeTypeFilter = xfiledialog_dupString(filter);
+    text = xff_nameFilterForMime(filter);
+    if (!text) return;
+    {
+        const char* utf8 = XString_toUtf8(text);
+        if (utf8 && utf8[0])
+            XFileDialog_selectNameFilter(self, text);
+    }
+    XClassDelete((XClass*)text);
 }
 
 XString* XFileDialog_selectedMimeTypeFilter(const XFileDialog* self)
 {
-    return self
-        ? xfiledialog_dupString(self->m_selectedMimeTypeFilter)
-        : XString_create();
+    int64_t i, n;
+    const char* sel;
+    if (!self || !self->m_mimeTypeFilters || !self->m_selectedNameFilter)
+        return XString_create();
+    n = XStringList_size_base((const XContainer*)self->m_mimeTypeFilters);
+    if (n <= 0) return XString_create();
+    sel = XString_toUtf8(self->m_selectedNameFilter);
+    if (!sel || !sel[0]) return XString_create();
+    /* 对标 qfiledialog.cpp:1616-1635：由当前选中名称过滤器反推 MIME——
+     * 逐条重生成候选串；HideNameFilterDetails 置位时按 qt_strip_filters
+     * 去细节后再比较（:1627-1630）。未命中返回空串（Qt null QString）。 */
+    for (i = 0; i < n; ++i) {
+        const XString* mime = (const XString*)(const void*)
+            XStringList_at_base((const XVector*)self->m_mimeTypeFilters, i);
+        XString* text;
+        const char* shown;
+        char dbuf[256];
+        if (!mime) continue;
+        text = xff_nameFilterForMime(mime);
+        if (!text) continue;
+        shown = XString_toUtf8(text);
+        if (shown && XFileDialog_testOption(
+                         self, XFileDialog_HideNameFilterDetails)) {
+            const char* lparen = XStrchr(shown, '(');
+            if (lparen) {
+                size_t len = (size_t)(lparen - shown);
+                while (len > 0 &&
+                       (shown[len - 1] == ' ' || shown[len - 1] == '\t'))
+                    --len;
+                if (len > 0 && len < sizeof(dbuf)) {
+                    XMemcpy(dbuf, shown, len);
+                    dbuf[len] = '\0';
+                    shown = dbuf;
+                }
+            }
+        }
+        if (shown && XStrcmp(shown, sel) == 0) {
+            XString* out = XString_create_copy(mime);
+            XClassDelete((XClass*)text);
+            return out ? out : XString_create();
+        }
+        XClassDelete((XClass*)text);
+    }
+    return XString_create();
 }
 
 void XFileDialog_setHistory(XFileDialog* self, const XStringList* history)
@@ -4800,13 +6815,45 @@ void XFileDialog_setHistory(XFileDialog* self, const XStringList* history)
         XClassDelete((XClass*)self->m_history);
     self->m_history = history
         ? XStringList_create_copy(history) : NULL;
+#if XFILE_ON && XDIR_ON
+    /* 已装配：地址下拉重建（Qt setHistory :1867-1872 →
+     * QFileDialogComboBox::setHistory :1874-1887；history() 读 combo
+     * 历史 :1897，再按 :1899-1902 补当前根目录）。 */
+    if (self->m_ffBuilt)
+        xff_rebuildDirCombo(self);
+#endif
 }
 
 XStringList* XFileDialog_history(const XFileDialog* self)
 {
-    if (!self || !self->m_history)
+    XStringList* out;
+    const char* dirUtf8;
+    if (!self)
         return XStringList_create_ex(XCLASS_DEFAULT_MEMORY_TYPE);
-    return XStringList_create_copy(self->m_history);
+    /* 对标 QFileDialog::history（qfiledialog.cpp:1892-1903）：
+     *   currentHistory = lookInCombo->history();
+     *   newHistory = <当前根目录>;
+     *   if (!currentHistory.contains(newHistory))
+     *       currentHistory << newHistory;
+     * 前置门是 Qt 的 `if (!d->usingWidgets()) return QStringList();`，而
+     * usingWidgets() = `!nativeDialogInUse && qFileDialogUi`
+     * （qfiledialog.cpp:710-713）。**本库恒走控件路径**（无原生对话框：
+     * DontUseNativeDialog 位仅承载，见 xff_applyOptionsUi 注记）⇒ 该门
+     * 恒真，本函数不再按 m_ffBuilt 分叉（旧实现未首显时只回读 m_history
+     * 而不追加当前目录，与「无原生路径 ⇒ usingWidgets() 恒真」相悖）。
+     * 单一事实源：`m_history` 即 lookInCombo->history() 的存储面，
+     * `m_directory` 即 rootIndex 路径（X 路径串统一 '/'，不做
+     * QDir::toNativeSeparators 转换）。
+     * 追加按值判重（QStringList::contains 语义，大小写敏感）。 */
+    out = self->m_history
+        ? XStringList_create_copy(self->m_history)
+        : XStringList_create_ex(XCLASS_DEFAULT_MEMORY_TYPE);
+    if (!out) return out;
+    dirUtf8 = self->m_directory ? XString_toUtf8(self->m_directory) : NULL;
+    if (dirUtf8 && dirUtf8[0] &&
+        !XStringList_contains_utf8(out, dirUtf8, XChar_CaseSensitive))
+        XStringList_push_back_utf8(out, dirUtf8);
+    return out;
 }
 
 void XFileDialog_setSidebarUrls(XFileDialog* self, const XStringList* urls)
@@ -4816,6 +6863,13 @@ void XFileDialog_setSidebarUrls(XFileDialog* self, const XStringList* urls)
         XClassDelete((XClass*)self->m_sidebarUrls);
     self->m_sidebarUrls = urls
         ? XStringList_create_copy(urls) : NULL;
+#if XFILE_ON && XDIR_ON
+    /* 已装配：导航窗格模型重建（Qt setSidebarUrls →
+     * QFileDialogUi::sidebar->setUrls，qfiledialog.cpp:401-406；
+     * restoreState 也经本 setter 兑现）。 */
+    if (self->m_ffBuilt)
+        xff_rebuildNav(self);
+#endif
 }
 
 XStringList* XFileDialog_sidebarUrls(const XFileDialog* self)
@@ -4874,24 +6928,29 @@ static XTreeWidget* xff_viewOf(const XFileDialog* dlg)
 /** @brief 按 fileMode 应用视图选择模式（P0-31，2026-11-13）。
  *  对标 Qt setFileMode 的选择模式分支（qfiledialog.cpp:1694-1702）：
  *  ExistingFiles→QAbstractItemView::ExtendedSelection，其余
- *  （AnyFile/ExistingFile/Directory）→SingleSelection。此前树缺省
- *  SelectRows+SingleSelection（P0-31 前置，qtreeview.cpp:3125-3133）
- *  后 ExistingFiles 多选退化为单选。调用点两处：setFileMode（视图
- *  已装配时随动）与装配体 xff_buildInto 收尾（先设模式后建视图的
- *  实例路径首显兑现）。 */
+ *  （AnyFile/ExistingFile/Directory）→SingleSelection；Qt 原文对
+ *  listView/treeView **双视图同设**（:1698-1701）——本库同样两视图都设
+ *  （List 视图此前无此路径，多选在 List 模式下同样生效）。
+ *  调用点两处：setFileMode（视图已装配时随动）与装配体 xff_buildInto
+ *  收尾（先设模式后建视图的实例路径首显兑现）。 */
 static void xff_applySelectionMode(XFileDialog* dlg)
 {
-    XTreeWidget* view;
+    XTreeWidget* tree;
+    XListView* list;
     int selectionMode;
     if (!dlg) return;
-    view = xff_viewOf(dlg);
-    if (!view) return;
     selectionMode =
         (dlg->m_fileMode == XFileDialog_ExistingFiles)
             ? XAbstractItemViewSelectionMode_ExtendedSelection
             : XAbstractItemViewSelectionMode_SingleSelection;
-    XAbstractItemView_setSelectionMode((XAbstractItemView*)view,
-                                       selectionMode);
+    tree = xff_viewOf(dlg);
+    if (tree)
+        XAbstractItemView_setSelectionMode((XAbstractItemView*)tree,
+                                           selectionMode);
+    list = xff_listViewOf(dlg);
+    if (list)
+        XAbstractItemView_setSelectionMode((XAbstractItemView*)list,
+                                           selectionMode);
 }
 #endif /* XFILE_ON && XDIR_ON */
 
@@ -5042,20 +7101,35 @@ bool XFileDialog_restoreState(XFileDialog* self, const XByteArray* state)
     return true;
 }
 
-void XFileDialog_setIconProvider(XFileDialog* self, void* provider)
+void XFileDialog_setIconProvider(XFileDialog* self,
+                                 XAbstractFileIconProvider* provider)
 {
-    if (self) self->m_iconProvider = provider;
+    if (!self) return;
+    if (self->m_iconProvider == provider) return;
+    self->m_iconProvider = provider;
+    /* 对标 Qt 6.8 qfiledialog.cpp:1946-1956：provider 交给文件模型后
+     * `sidebar->setUrls(sidebar->urls())` 强制全量刷新。本库的装饰消费点
+     * 是 List 视图（provider 优先/空图标回落 XStyle，见 xff_fillListView）
+     * ⇒ 已装配即重列；未装配由首装配的 xff_refresh 兑现。同时把对话框
+     * 的 DontUseCustomDirectoryIcons 选项推给 provider
+     * （qfiledialog.cpp:794-799）。 */
+#if XFILE_ON && XDIR_ON
+    xff_syncProviderOptions(self);
+    if (self->m_ffBuilt)
+        xff_refresh(self);
+#endif
 }
 
-void* XFileDialog_iconProvider(const XFileDialog* self)
+XAbstractFileIconProvider* XFileDialog_iconProvider(const XFileDialog* self)
 {
     return self ? self->m_iconProvider : NULL;
 }
 
-/* ---- 不透明借用登记（delegate/proxy）：结构体无专用槽位（XFileDialog.h
- * 归属主线头文件批次），经对象动态属性（XObject_setProperty，XVariant
- * Ptr 变体）承载，随对象析构自动释放；对标 Qt setItemDelegate/
- * setProxyModel 的"记录"语义（类型不映射，仅保存指针供回读）。 ---- */
+/* ---- 不透明借用登记（delegate）：结构体无专用槽位，经对象动态属性
+ * （XObject_setProperty，XVariant Ptr 变体）承载，随对象析构自动释放；
+ * 对标 Qt setItemDelegate 的"记录"语义（装配前登记、装配时接入视图）。
+ * 注：proxyModel 自 2026-11-27 起走专用字段 m_proxyModel（getter 以视图
+ * 实际模型为准，见 XFileDialog_proxyModel），不再经本通道。 ---- */
 
 /** @brief 写入一条不透明借用登记；指针为 NULL 时撤销登记。 */
 static void xfiledialog_setOpaqueRecord(XFileDialog* self,
@@ -5096,14 +7170,27 @@ static void* xfiledialog_opaqueRecord(const XFileDialog* self,
     return out;
 }
 
-/* [P3-46 接线 2026-11-12；绘制面 2026-11-15 §B5 复核订正] setItemDelegate/
- * itemDelegate：控件树已装配时委托接到文件列表视图
- * （XAbstractItemView_setItemDelegate），参与**编辑路径**（编辑器创建/取值
- * 回写）。**绘制面暂不消费**：文件列表视图是 XTreeWidget，而 §B5/P3-46
- * 的绘制面消费点目前只落在 XTableView / XTableWidget 的 paintEvent（全库
- * grep `paint_base` 仅这三处：两者 + XItemDelegate.c 自身），
- * XTreeWidget/XTreeView/XListView 尚未接 resolveDelegate → paint_base ⇒
- * 本对话框的自定义委托覆写 Paint 暂时不改变文件列表条目绘制。
+/* [P3-46 接线 2026-11-12；绘制面 2026-11-15 §B5 复核订正；
+ *  绘制面订正 2026-11-26 详情树委托接线；
+ *  [delegate-gate 2026-11-28] 渲染链打通——缺省委托 paint 消费闸拆除]
+ * setItemDelegate/itemDelegate：控件树已装配时委托接到**两个**视图
+ * （XAbstractItemView_setItemDelegate），同时参与编辑路径（编辑器创建/
+ * 取值回写）与**绘制路径**。绘制链现状（随 delegate-gate 收敛）：
+ *   - List 视图 = XListView：paintEvent 逐行
+ *     XAbstractItemView_resolveDelegate（XListView.c）后**一律**经
+ *     XItemDelegate_paint_base 绘制该行（XListView.c 分派点）——设置的
+ *     委托就是行内容的唯一渲染器（覆写 Paint 用其实现；未覆写经缺省
+ *     槽绘制，视图自绘已拆除）；
+ *   - Detail 视图（缺省）= XTreeWidget：行体逐列分派委托——
+ *     xtw_drawRowBody 的 xtw_paintCellByDelegate（XTreeWidget.c）解析
+ *     生效委托，**一律**经 XItemDelegate_paint_base 绘制该列内容
+ *     ⇒ 委托 Paint 两视图都生效（不再要求覆写 Paint 才参与）。
+ * 对标 Qt：QFileDialog::setItemDelegate 把委托设到 listView/treeView
+ * 两个条目视图（qfiledialog.cpp:1923-1930），条目渲染一律走
+ * `itemDelegateForIndex(index)->paint(...)`（qlistview.cpp:1078 /
+ * qtreeview.cpp:1852）——委托（含缺省实现）是条目内容的唯一渲染器。
+ * 全库 paint_base 调用点：XListView / XTableView / XTableWidget /
+ * XTreeWidget 的 paintEvent（另 XItemDelegate.c 自身定义）。
  * 未装配时仅登记、装配体（xff_buildInto）把登记值接入新视图。
  * getter：有视图回读视图委托、无视图回落登记值。 */
 
@@ -5113,10 +7200,16 @@ void XFileDialog_setItemDelegate(XFileDialog* self, void* delegate)
     /* 登记值保留（装配前 getter 回读口径；装配体按登记值接入视图）。 */
     xfiledialog_setOpaqueRecord(self, "xgui.itemDelegate", delegate);
 #if XFILE_ON && XDIR_ON
+    /* 对标 Qt QFileDialog::setItemDelegate（qfiledialog.cpp:1923-1930）：
+     * 委托两视图同设（listView :1928 + treeView :1929）。 */
     {
         XTreeWidget* view = xff_viewOf(self);
+        XListView* list = xff_listViewOf(self);
         if (view)
             XAbstractItemView_setItemDelegate((XAbstractItemView*)view,
+                                              delegate);
+        if (list)
+            XAbstractItemView_setItemDelegate((XAbstractItemView*)list,
                                               delegate);
     }
 #endif
@@ -5137,12 +7230,38 @@ void* XFileDialog_itemDelegate(const XFileDialog* self)
 
 void XFileDialog_setProxyModel(XFileDialog* self, void* model)
 {
-    xfiledialog_setOpaqueRecord(self, "xgui.proxyModel", model);
+    if (!self) return;
+    /* 对标 Qt 6.8 qfiledialog.cpp:3156-3164：同值/双 NULL 早退，否则记录。
+     * **本库不换视图模型**：XGui 无 XAbstractProxyModel 类型，文件列表是
+     * 条目式填充；把外观未知的 void* 交给 XAbstractItemView_setModel_base
+     * 会按 XObject 解引用（vfptr 解引用即崩）⇒ 只做登记。见
+     * XFileDialog_proxyModel 的读取顺序注记。 */
+    if (self->m_proxyModel == model) return;
+    self->m_proxyModel = model;
 }
 
 void* XFileDialog_proxyModel(const XFileDialog* self)
 {
-    return xfiledialog_opaqueRecord(self, "xgui.proxyModel");
+    if (!self) return NULL;
+#if XFILE_ON && XDIR_ON
+    /* ① 控件树已装配：以**视图实际使用的模型**为准——List 视图的模型若
+     * 不是对话框自己填行的源模型（m_listModel），即视为代理（任何外部
+     * 装配路径换进来的模型都读得到）。Qt qfiledialog.cpp:3215-3219 直接
+     * 回 d->proxyModel；本库把「换入视图」当作代理的定义面，view 侧优先。 */
+    {
+        XListView* list = xff_listViewOf(self);
+        if (list) {
+            void* used = (void*)XAbstractItemView_model(
+                (const XAbstractItemView*)list);
+            if (used && used != self->m_listModel)
+                return used;
+        }
+    }
+#endif
+    /* ② 未换模：回落 setProxyModel 登记值（未装配期间的等价态）。
+     * 两者皆无 ⇒ NULL（Qt 构造期 d->proxyModel 缺省 nullptr，
+     * qfiledialog.cpp:517）。 */
+    return self->m_proxyModel;
 }
 
 #endif /* XWIDGET_ON && XDIALOG_ON */

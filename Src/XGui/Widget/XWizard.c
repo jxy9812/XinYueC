@@ -2,6 +2,7 @@
 
 #include "XWizard.h"
 #include "XStringList.h"
+#include "XVector.h" /* 默认属性登记表（setDefaultProperty）的动态数组承载。 */
 #include "XStringUtils.h"
 #include "XMemory.h"
 #include "XEvent.h"
@@ -13,6 +14,7 @@
 
 #include "XAlgorithm.h"
 #include "XWidget_Protected.h"
+#include "XObject.h" /* 侧件 destroyed 自摘链（XSignal/XObject_disconnect）。 */
 #if XWINDOW_ON && XSTYLE_ON && XWINDOWEVENT_ON && XDIALOG_ON
 #include "XDialog.h" /* CSD 装饰条让位查询（同 XMessageBox 先例）。 */
 #define XWIZ_CSD_QUERY_ON 1
@@ -585,6 +587,68 @@ const XString* XWizardPage_pixmap(const XWizardPage* self, int which)
     return NULL;
 }
 
+/** @brief 控件到 className 的继承距离（0=自身类；-1=不在继承链上）。
+ *  @details 对标 Qt 的 objectInheritsXAndXIsCloserThanY
+ *           （qwizard.cpp:85-97）：Qt 从 object->metaObject() 沿
+ *           superClass() 逐级比对类名；本库的同构链是 vtable 的
+ *           XClassGetVtable + XVtable_parent（见 XObject_inherits 注，
+ *           XObject.c:1964-1982），类名取 XVTABLE_GET_NAME。
+ *           「距离」就是 Qt 语义里「谁更近」的可比值：0 是自身，越大越靠
+ *           基类，-1 表示根本不是它的基类（Qt 返回 false 的分支）。
+ *  @param obj 目标对象；NULL 返回 -1。
+ *  @param className 待查类名（UTF-8）；NULL/空串返回 -1。
+ *  @return 继承距离；不在链上返回 -1。 */
+static int xwiz_classDistance(const XObject* obj, const char* className)
+{
+    const XVtable* vtable;
+    int depth = 0;
+    if (!obj || !className || !className[0]) return -1;
+    vtable = (const XVtable*)XClassGetVtable((XObject*)obj);
+    for (; vtable; vtable = XVtable_parent((XVtable*)vtable)) {
+        const char* name = XVTABLE_GET_NAME((XVtable*)vtable);
+        if (name && XStrcmp(name, className) == 0)
+            return depth;
+        ++depth;
+    }
+    return -1;
+}
+
+/** @brief 在默认属性登记表里挑「离控件最近」的条目（未命中返回 -1）。
+ *  @details 对标 QWizardField::findProperty（qwizard.cpp:186-197）：逐条
+ *           问 objectInheritsXAndXIsCloserThanY，命中就覆盖当前候选 ⇒
+ *           最终结果是**离控件最近的已登记类**，与登记顺序无关。
+ *           同距离时后登记者胜（Qt 的 className 同值会被判 true ⇒
+ *           覆盖；本库 setDefaultProperty 已保证同类名唯一，此分支只是
+ *           与 Qt 的判定式逐点同构）。
+ *  @param wiz 向导；NULL 或无登记表返回 -1。
+ *  @param widget 待解析控件（借用）；NULL 返回 -1。
+ *  @return 命中条目在 m_defaultProps 中的下标；未命中返回 -1。 */
+static int xwiz_defaultPropertyFind(const XWizard* wiz, const XWidget* widget)
+{
+    int best = -1;
+    int bestDepth = 0;
+    int64_t i;
+    int64_t n;
+    if (!wiz || !wiz->m_defaultProps || !widget) return -1;
+    n = (int64_t)XVector_size_base((const XContainer*)wiz->m_defaultProps);
+    for (i = 0; i < n; ++i) {
+        const XWizardDefaultProperty* dp = (const XWizardDefaultProperty*)
+            XVector_at_base(wiz->m_defaultProps, i);
+        const char* cn;
+        int depth;
+        if (!dp || !dp->className || !dp->property) continue;
+        cn = XString_toUtf8(dp->className);
+        if (!cn || !cn[0]) continue;
+        depth = xwiz_classDistance((const XObject*)widget, cn);
+        if (depth < 0) continue; /* 不是该控件的基类（Qt 返回 false）。 */
+        if (best < 0 || depth <= bestDepth) {
+            best = (int)i;
+            bestDepth = depth;
+        }
+    }
+    return best;
+}
+
 void XWizardPage_registerField(XWizardPage* self, const char* name,
                                XWidget* widget, const char* property,
                                size_t changedSignal)
@@ -617,18 +681,18 @@ void XWizardPage_registerField(XWizardPage* self, const char* name,
     f->mandatory = mandatory;
     f->changedSignal = changedSignal;
     if (property && property[0]) f->property = XString_create_utf8(property);
-    /* 解析缺省属性（对标 QWizardField::resolve：property 为空时按类名
-     * 查 defaultPropertyTable，qwizard.cpp:179-197）。 */
+    /* 解析缺省属性（对标 QWizardField::resolve/findProperty：property
+     * 为空时按类名查 defaultPropertyTable，qwizard.cpp:179-197）——
+     * 取**离控件最近的已登记类**（自身 > 基类 > 更远基类），不是「表里
+     * 第一条命中」（Qt 的 objectInheritsXAndXIsCloserThanY 逐条覆盖）。 */
     if (!f->property && widget) {
-        int i;
-        for (i = 0; i < wiz->m_defaultPropCount; ++i) {
-            XWizardDefaultProperty* dp = &wiz->m_defaultProps[i];
-            const char* cn = dp->className ? XString_toUtf8(dp->className) : NULL;
-            if (!cn || !dp->property) continue;
-            if (XObject_inherits((const XObject*)widget, cn)) {
+        int idx = xwiz_defaultPropertyFind(wiz, widget);
+        if (idx >= 0) {
+            const XWizardDefaultProperty* dp = (const XWizardDefaultProperty*)
+                XVector_at_base(wiz->m_defaultProps, idx);
+            if (dp && dp->property) {
                 f->property = XString_create_copy(dp->property);
                 if (!f->changedSignal) f->changedSignal = dp->changedSignal;
-                break;
             }
         }
     }
@@ -890,14 +954,17 @@ static void xwiz_applySlot(XWizard* self, XWizardButton which, bool shown,
     XWidget* active;
     const char* txt;
     bool haveText = false;
-    if (!btn) return;
+    /* [C5] 预建按钮可能已被 setButton 删除（Qt 同：旧按钮 delete）——
+     * 此时仍有登记按钮作为活动按钮，后续 enabled/文本必须照发。 */
     active = (XWidget*)xwiz_slotButton(self, (int)which);
-    if (self->m_customButtons[which]) {
-        xwiz_setShown(btn, false);
-        XWidget_setEnabled(btn, enabled);
-    } else {
-        xwiz_setShown(btn, shown);
-        XWidget_setEnabled(btn, enabled);
+    if (btn) {
+        if (self->m_customButtons[which]) {
+            xwiz_setShown(btn, false);
+            XWidget_setEnabled(btn, enabled);
+        } else {
+            xwiz_setShown(btn, shown);
+            XWidget_setEnabled(btn, enabled);
+        }
     }
     if (!active) return;
     XWidget_setEnabled(active, enabled);
@@ -1209,7 +1276,7 @@ static void xwiz_customButtonDisconnect(XWizard* self,
     if (!self || !btn) return;
     XObject_disconnect(
         (XObject*)btn,
-        (size_t)XAbstractButton_clicked_signal((XAbstractButton*)btn, false),
+        XSignal(XAbstractButton_clicked_signal),
         (XObject*)self, xwiz_customButtonClickedSlot);
 }
 #endif /* XABSTRACTBUTTON_ON */
@@ -1234,6 +1301,75 @@ static void xwiz_prebuiltCustomSlot(XObject* receiver, XVarList* args)
     }
 }
 #endif /* XPUSHBUTTON_ON && XABSTRACTBUTTON_ON */
+
+#if XPUSHBUTTON_ON
+/** @brief 按槽位重建预建按钮（对标 QWizardPrivate::ensureButton）。
+ *  @details 2026-11-23 C5：setButton 改为 Qt 接管语义后，旧按钮（含预建）
+ *           会被 delete；`setButton(which, NULL)` 时经本入口重建该槽的
+ *           内建按钮，并恢复槽位语义接线与标准缺省文本（qwizard.cpp:2710-
+ *           2711 `d->ensureButton(which)`）。构造期九槽预建也复用本入口。 */
+static struct XAbstractButton* xwiz_ensureButton(XWizard* self, int which)
+{
+    XPushButton* btn;
+    if (!self || which < 0 || which >= XWizardButton_NButtons) return NULL;
+    btn = XPushButton_create_ex(XCLASS_DEFAULT_MEMORY_TYPE,
+                                (XWidget*)self, 0);
+    if (!btn) return NULL;
+    self->m_buttons[which] = (struct XAbstractButton*)btn;
+    if (which < XWizardButton_NStandardButtons)
+        XAbstractButton_setText_2((XAbstractButton*)btn,
+                                  xwiz_defaultButtonText(
+                                      (XWizardButton)which,
+                                      (int)self->m_style));
+    XWidget_hide((XWidget*)btn);
+    switch (which) {
+    case XWizardButton_BackButton:
+        XObject_connect((XObject*)btn,
+                          XSignal(XAbstractButton_clicked_signal),
+                          (XObject*)self, xwiz_btnBackSlot,
+                          XConnectionType_Direct);
+        break;
+    case XWizardButton_NextButton:
+        XObject_connect((XObject*)btn,
+                          XSignal(XAbstractButton_clicked_signal),
+                          (XObject*)self, xwiz_btnNextSlot,
+                          XConnectionType_Direct);
+        break;
+    case XWizardButton_CommitButton:
+        XObject_connect((XObject*)btn,
+                          XSignal(XAbstractButton_clicked_signal),
+                          (XObject*)self, xwiz_btnNextSlot,
+                          XConnectionType_Direct);
+        break;
+    case XWizardButton_FinishButton:
+        XObject_connect((XObject*)btn,
+                          XSignal(XAbstractButton_clicked_signal),
+                          (XObject*)self, xwiz_btnFinishSlot,
+                          XConnectionType_Direct);
+        break;
+    case XWizardButton_CancelButton:
+        XObject_connect((XObject*)btn,
+                          XSignal(XAbstractButton_clicked_signal),
+                          (XObject*)self, xwiz_btnCancelSlot,
+                          XConnectionType_Direct);
+        break;
+    case XWizardButton_HelpButton:
+        XObject_connect((XObject*)btn,
+                          XSignal(XAbstractButton_clicked_signal),
+                          (XObject*)self, xwiz_btnHelpSlot,
+                          XConnectionType_Direct);
+        break;
+    default:
+        /* CustomButton1..3：点击发射 customButtonClicked(which)。 */
+        XObject_connect((XObject*)btn,
+                          XSignal(XAbstractButton_clicked_signal),
+                          (XObject*)self, xwiz_prebuiltCustomSlot,
+                          XConnectionType_Direct);
+        break;
+    }
+    return self->m_buttons[which];
+}
+#endif /* XPUSHBUTTON_ON */
 
 /* ==================== XWizard 生命周期与虚表 ==================== */
 
@@ -1322,13 +1458,16 @@ static void xwiz_bannerLogoSize(const XWizard* self, int bannerH,
     }
 }
 
-/** @brief 水印侧列宽（有效 Classic/Modern 且当前页水印可载才占列）。
+/** @brief 水印/侧件侧列宽（水印可载或设了侧件才占列）。
  *  @details 对标 QWatermarkLabel：自然尺寸、不缩放（qwizard.cpp:416-420
- *           minimumSizeHint = pixmap 尺寸；setAlignment Left|Top），
- *           info.watermark 仅 Classic/Modern 为真（qwizard.cpp:909-910；
- *           Aero 已折算 Modern，Mac 不显水印）。列宽取自然宽、上限窗宽
- *           2/5（极端宽图不吞页区；Qt 的布局给自然宽，本库定容防护）。
- *           布局（页区让位）与绘制（同矩形）共用本函数，同源同参。
+ *           minimumSizeHint = pixmap 尺寸；设侧件时列宽取侧件布局项宽度，
+ *           qwizard.cpp:1099-1108 的 QWatermarkLabel 内 QVBoxLayout）。
+ *           水印仅在 Classic/Modern 有效（Aero 已折算 Modern，Mac 不显
+ *           水印）；**侧件不限样式**（Qt 的 info.sideWidget 同样不限样式，
+ *           见 qwizard.cpp:905-910/953-958）。列宽取自然宽、上限窗宽
+ *           2/5（极端宽图/超宽侧件不吞页区；Qt 的布局给自然宽，本库
+ *           定容防护）。布局（页区让位 + 侧件矩形）与绘制（同矩形）共用
+ *           本函数，同源同参。
  *  @param self 目标向导。
  *  @param pageH 页区可用高度（等比参考；<=0 返回 0）。 */
 static int xwiz_watermarkWidth(const XWizard* self, int pageH)
@@ -1339,24 +1478,34 @@ static int xwiz_watermarkWidth(const XWizard* self, int pageH)
     int wmW = 0;
     if (!self || pageH <= 0) return 0;
     style = xwiz_renderStyle(self);
-    if (style != (int)XWizardStyle_ClassicStyle &&
-        style != (int)XWizardStyle_ModernStyle)
-        return 0;
     page = XWizard_currentPage(self);
-    if (!page) return 0;
-    if (xwiz_loadPixmap(XWizardPage_pixmap(page,
+    if (page &&
+        (style == (int)XWizardStyle_ClassicStyle ||
+         style == (int)XWizardStyle_ModernStyle) &&
+        xwiz_loadPixmap(XWizardPage_pixmap(page,
                                           (int)XWizardPixmap_WatermarkPixmap),
                         &img)) {
         int w = XImage_width(&img);
         int h = XImage_height(&img);
         XClassDeinit(&img);
-        if (w > 0 && h > 0) {
-            int cap = XWidget_width((XWidget*)self) * 2 / 5;
-            if (cap < 0) cap = 0;
+        if (w > 0 && h > 0)
             wmW = w;
-            if (wmW > cap) wmW = cap;
-            if (wmW > pageH) wmW = pageH;
-        }
+    }
+    /* 侧件与 Qt 的 QWatermarkLabel 同列（X 侧列在右，既有水印布局约定）：
+     * 列宽至少容下侧件的 sizeHint（无效时回落 minimumSizeHint，等价
+     * Qt 布局对无效 sizeHint 的回退）。 */
+    if (self->m_sideWidget) {
+        XSize hint = XWidget_sizeHint(self->m_sideWidget);
+        int sideW = hint.width;
+        if (sideW <= 0)
+            sideW = XWidget_minimumSizeHint(self->m_sideWidget).width;
+        if (sideW > wmW) wmW = sideW;
+    }
+    if (wmW > 0) {
+        int cap = XWidget_width((XWidget*)self) * 2 / 5;
+        if (cap < 0) cap = 0;
+        if (wmW > cap) wmW = cap;
+        if (wmW > pageH) wmW = pageH;
     }
     return wmW;
 }
@@ -1419,6 +1568,14 @@ static void xwiz_layoutCurrentPage(XWizard* self)
     XRect_init(&r, 0, bannerH, pageW, pageH);
     XWidget_setGeometryRect((XWidget*)self->m_pages[self->m_currentIndex],
                             &r);
+    /* 侧件（对标 QWatermarkLabel 内的 QVBoxLayout：侧件占水印列）。
+     * 2026-11-23 C8b：setSideWidget 已把侧件 reparent 到向导（所有权
+     * 归向导），这里只负责几何；无列（wmW==0）时不占用页区。 */
+    if (self->m_sideWidget && wmW > 0) {
+        XRect sr;
+        XRect_init(&sr, pageW, bannerH, wmW, pageH);
+        XWidget_setGeometryRect(self->m_sideWidget, &sr);
+    }
 #if XFRAME_ON && XLABEL_ON
     xwiz_layoutBanner(self);
 #endif
@@ -1713,10 +1870,20 @@ static void VX_wizard_paintEvent(XWidget* self, XEvent* event)
     XPainter_deinit(&painter);
 }
 
+/* [2026-11-21 主线程 Qt 对齐] 侧件 destroyed 自摘槽（定义在 setSideWidget 附近）。 */
+static void wizard_sideWidgetDestroyedSlot(XObject* receiver, XVarList* args);
+
 static void VX_wizard_deinit(XWizard* self)
 {
     int bi;
     if (!self) return;
+    /* [2026-11-21 主线程] 摘侧件的 destroyed 自摘链。 */
+    if (self->m_sideWidget) {
+        XObject_disconnect((XObject*)self->m_sideWidget,
+                             XSignal(XObject_destroyed_signal),
+                             (XObject*)self, wizard_sideWidgetDestroyedSlot);
+        self->m_sideWidget = NULL;
+    }
     /* 修正：原先字段表/横幅图清理块误嵌在按钮文本 if 体内（且在 for
        循环内），全部按钮文本为 NULL 时会漏释放；现提到循环外统一清理。
        P0-43：九槽（0..8）与 init 的创建范围一致。 */
@@ -1754,18 +1921,26 @@ static void VX_wizard_deinit(XWizard* self)
         }
     }
     {
-        /* 默认属性登记表（className/property 拥有；信号为标识不释放）。 */
-        int di;
-        for (di = 0; di < self->m_defaultPropCount; ++di) {
-            if (self->m_defaultProps[di].className)
-                XClassDelete(self->m_defaultProps[di].className);
-            if (self->m_defaultProps[di].property)
-                XClassDelete(self->m_defaultProps[di].property);
-            self->m_defaultProps[di].className = NULL;
-            self->m_defaultProps[di].property = NULL;
-            self->m_defaultProps[di].changedSignal = 0;
+        /* 默认属性登记表（className/property 拥有；信号为标识不释放）。
+         * 容器与元素同属本类：逐项删两个 XString 后再删数组本身
+         * （元素是 POD，XVector 不替我们释放内部指针）。 */
+        if (self->m_defaultProps) {
+            int64_t di;
+            int64_t dn = (int64_t)XVector_size_base(
+                (const XContainer*)self->m_defaultProps);
+            for (di = 0; di < dn; ++di) {
+                XWizardDefaultProperty* dp = (XWizardDefaultProperty*)
+                    XVector_at_base(self->m_defaultProps, di);
+                if (!dp) continue;
+                if (dp->className) XClassDelete(dp->className);
+                if (dp->property) XClassDelete(dp->property);
+                dp->className = NULL;
+                dp->property = NULL;
+                dp->changedSignal = 0;
+            }
+            XClassDelete(self->m_defaultProps);
+            self->m_defaultProps = NULL;
         }
-        self->m_defaultPropCount = 0;
     }
 #if XABSTRACTBUTTON_ON
     {
@@ -1963,14 +2138,18 @@ static void xwiz_syncOptionButtons(XWizard* self)
     XWidget_update((XWidget*)self);
 }
 
-/** @brief 首选尺寸虚槽（对标 QWizard::sizeHint，qwizard.cpp）。
+/** @brief 首选尺寸虚槽（对标 QWizard::sizeHint，qwizard.cpp:2914-2936）。
  *  @details 按内容模型求首选尺寸：当前页 XWidget_sizeHint + 左右 16
  *           边距 + 横幅高（含 CSD 让位）+ 底部按钮带 40 + 下边距 12，
- *           再 expandedTo 到 (500, 360)（Qt 同款下限，经
- *           XWIZARD_SIZEHINT_MIN_* 宏），写入 m_sizeHint 缓存后回读
- *           基类——查询即重算，等价 Qt「sizeHint 是虚函数、每次查询
- *           按内容求值」。先例 VXProgressDialog_sizeHintSlot /
- *           VX_errMsg_sizeHintSlot；expandedTo 先例 XTabWidget.c。 */
+ *           再 expandedTo 到下限——非 Mac 为 (500, 360)
+ *           （XWIZARD_SIZEHINT_MIN_* 宏）；**MacStyle 且有当前页**时下限
+ *           改为 extra.width=616，当前页背景图（BackgroundPixmap）可载时
+ *           extra.height=图高、且图宽≥图高时 extra.width=图宽
+ *           （qwizard.cpp:2919-2933 原文分支；矩阵 6179，2026-11-22）。
+ *           写入 m_sizeHint 缓存后回读基类——查询即重算，等价 Qt
+ *           「sizeHint 是虚函数、每次查询按内容求值」。先例
+ *           VXProgressDialog_sizeHintSlot / VX_errMsg_sizeHintSlot；
+ *           expandedTo 先例 XTabWidget.c。 */
 static XSize VX_wizard_sizeHintSlot(const XWidget* self)
 {
     XSize out;
@@ -1991,15 +2170,58 @@ static XSize VX_wizard_sizeHintSlot(const XWidget* self)
         }
     }
     {
+        /* Qt 的 extra 初值 (500, 360)（qwizard.cpp:2918），MacStyle 分支
+         * 就地改写后统一 expandedTo。 */
         XSize floorSize;
-        XSize_init(&floorSize, XWIZARD_SIZEHINT_MIN_WIDTH,
-                   XWIZARD_SIZEHINT_MIN_HEIGHT);
+        int floorW = XWIZARD_SIZEHINT_MIN_WIDTH;
+        int floorH = XWIZARD_SIZEHINT_MIN_HEIGHT;
+        XWizardPage* page = XWizard_currentPage(wiz);
+        if (page && XWizard_wizardStyle(wiz) == XWizardStyle_MacStyle) {
+            /* qwizard.cpp:2919-2921：MacStyle 且 current != -1 ⇒ 宽先定
+             * 616（无论背景图是否可载）。 */
+            floorW = 616;
+            {
+                XImage bg;
+                bool loaded = xwiz_loadPixmap(
+                    XWizardPage_pixmap(page,
+                                       (int)XWizardPixmap_BackgroundPixmap),
+                    &bg);
+                int bgW = loaded ? XImage_width(&bg) : 0;
+                int bgH = loaded ? XImage_height(&bg) : 0;
+                /* 载入失败也 deinit（与绘制路径同纪律：*out 总被 init）。 */
+                XClassDeinit(&bg);
+                /* qwizard.cpp:2922-2933：背景图非 null ⇒ 高取图高；
+                 * 宽≥高时宽取图宽（宽不可靠的经验规则：窄于高的
+                 * 背景图只覆盖左侧区域）。 */
+                if (bgW > 0 && bgH > 0) {
+                    floorH = bgH;
+                    if (bgW >= bgH) floorW = bgW;
+                }
+            }
+        }
+        XSize_init(&floorSize, floorW, floorH);
         hint = XSize_expandedTo(&hint, &floorSize);
     }
     XWidget_setSizeHint((XWidget*)self, &hint);
     out = XClass_Parent(XWidget, EXWidget_SizeHint,
                         XSize (*)(const XWidget*))(self);
     return out;
+}
+
+/** @brief setVisible 虚槽覆写（对标 QWizard::setVisible，
+ *         qwizard.cpp:2901-2909）。
+ *  @details Qt：`if (visible) { if (d->current == -1) restart(); }
+ *           QDialog::setVisible(visible);` —— addPage 不再进入页面，
+ *           首次显示才 restart() 进入起始页。2026-11-23 C4 起同口径。 */
+static void VX_wizard_setVisible(XWidget* self, bool visible)
+{
+    XWizard* wiz = (XWizard*)self;
+    if (wiz && visible && wiz->m_currentIndex == -1 &&
+        wiz->m_pageCount > 0) {
+        XWizard_restart(wiz);
+    }
+    XClass_Parent(XDialog, EXWidget_SetVisible,
+                  void (*)(XWidget*, bool))(self, visible);
 }
 
 XVtable* XWizard_class_init(void)
@@ -2015,6 +2237,8 @@ XVtable* XWizard_class_init(void)
     XVTABLE_OVERLOAD_DEFAULT(EXWizard_InitializePage,
                              VXWizard_initializePage);
     XVTABLE_OVERLOAD_DEFAULT(EXWizard_CleanupPage, VXWizard_cleanupPage);
+    /* [2026-11-23 C4] Qt QWizard::setVisible 覆写：首显进入起始页。 */
+    XVTABLE_OVERLOAD_DEFAULT(EXWidget_SetVisible, VX_wizard_setVisible);
 #if XWIZ_CSD_QUERY_ON
     XVTABLE_OVERLOAD_DEFAULT(EXWidget_ShowEvent, VX_wizard_showEvent);
 #endif
@@ -2034,6 +2258,11 @@ void XWizard_init(XWizard* self, XWidget* parent, XWidgetFlags flags)
         for (pi = 0; pi < XWizardPixmap_NPixmaps; ++pi)
             self->m_pixmaps[pi] = XString_create();
     }
+    /* 默认属性登记表：动态数组（对标 Qt 的 QList<QWizardDefaultProperty>
+     * defaultPropertyTable，qwizard.cpp:679-686 的 reserve+append 无固定
+     * 容量）。分配失败置 NULL，setDefaultProperty 与 registerField 的解析
+     * 都按「表为空」防御（不崩、只是没有缺省属性可解析）。 */
+    self->m_defaultProps = XVector_Create(XWizardDefaultProperty);
     /* 标题/子标题格式缺省 AutoText==2（Qt::TextFormat：PlainText=0、
      * RichText=1、AutoText=2；本机 Qt 6.8.3 实测 titleFormat()==2；
      * r2 对齐，账本 240）。 */
@@ -2065,78 +2294,11 @@ void XWizard_init(XWizard* self, XWidget* parent, XWidgetFlags flags)
          * setButtonLayout 会对序列里每个槽位 ensureButton——Help 与
          * CustomButton1..3 因此也在构造时存在、默认隐藏；本机 6.8.3
          * 实测 button(HelpButton)/button(CustomButton1) 非空；账本 242/243）。
-         * 全部隐藏，由 xwiz_updateButtons 按选项/页态决定显隐。 */
+         * 2026-11-23 C5 起统一走 xwiz_ensureButton（与 setButton(which,NULL)
+         * 的重建路径同源：槽位语义接线/标准缺省文本/隐藏全在一处）。 */
         int i;
-        for (i = 0; i < XWizardButton_NButtons; ++i) {
-            XPushButton* btn = XPushButton_create_ex(
-                XCLASS_DEFAULT_MEMORY_TYPE, (XWidget*)self, 0);
-            if (!btn) continue;
-            self->m_buttons[i] = (struct XAbstractButton*)btn;
-            if (i < XWizardButton_NStandardButtons)
-                XAbstractButton_setText_2((XAbstractButton*)btn,
-                                          xwiz_defaultButtonText(
-                                              (XWizardButton)i,
-                                              (int)self->m_style));
-            XWidget_hide((XWidget*)btn);
-        }
-        self->m_btnBack = (XPushButton*)self->m_buttons[XWizardButton_BackButton];
-        self->m_btnNext = (XPushButton*)self->m_buttons[XWizardButton_NextButton];
-        self->m_btnCommit =
-            (XPushButton*)self->m_buttons[XWizardButton_CommitButton];
-        self->m_btnFinish =
-            (XPushButton*)self->m_buttons[XWizardButton_FinishButton];
-        self->m_btnCancel =
-            (XPushButton*)self->m_buttons[XWizardButton_CancelButton];
-        self->m_btnHelp =
-            (XPushButton*)self->m_buttons[XWizardButton_HelpButton];
-        /* 槽位语义接线（对标 QWizardPrivate::connectButton 的
-         * buttonSlots 表）：Back→back、Next/Commit→next、
-         * Finish→accept、Cancel→reject、Help→helpRequested；
-         * Custom1..3 的点击由 customButtonClicked 承载（预建自定义按钮
-         * 也发该信号，Qt 同：_q_emitCustomButtonClicked）。 */
-        if (self->m_btnBack)
-            XObject_connect((XObject*)self->m_btnBack,
-                              XSignal(XAbstractButton_clicked_signal),
-                              (XObject*)self, xwiz_btnBackSlot,
-                              XConnectionType_Direct);
-        if (self->m_btnNext)
-            XObject_connect((XObject*)self->m_btnNext,
-                              XSignal(XAbstractButton_clicked_signal),
-                              (XObject*)self, xwiz_btnNextSlot,
-                              XConnectionType_Direct);
-        if (self->m_btnCommit)
-            XObject_connect((XObject*)self->m_btnCommit,
-                              XSignal(XAbstractButton_clicked_signal),
-                              (XObject*)self, xwiz_btnNextSlot,
-                              XConnectionType_Direct);
-        if (self->m_btnFinish)
-            XObject_connect((XObject*)self->m_btnFinish,
-                              XSignal(XAbstractButton_clicked_signal),
-                              (XObject*)self, xwiz_btnFinishSlot,
-                              XConnectionType_Direct);
-        if (self->m_btnCancel)
-            XObject_connect((XObject*)self->m_btnCancel,
-                              XSignal(XAbstractButton_clicked_signal),
-                              (XObject*)self, xwiz_btnCancelSlot,
-                              XConnectionType_Direct);
-        if (self->m_btnHelp)
-            XObject_connect((XObject*)self->m_btnHelp,
-                              XSignal(XAbstractButton_clicked_signal),
-                              (XObject*)self, xwiz_btnHelpSlot,
-                              XConnectionType_Direct);
-        /* 预建自定义按钮：点击发射 customButtonClicked(which)。 */
-        {
-            int ci;
-            for (ci = XWizardButton_CustomButton1;
-                 ci < XWizardButton_NButtons; ++ci) {
-                XObject* cb = (XObject*)self->m_buttons[ci];
-                if (!cb) continue;
-                XObject_connect(cb, XSignal(XAbstractButton_clicked_signal),
-                                  (XObject*)self,
-                                  xwiz_prebuiltCustomSlot,
-                                  XConnectionType_Direct);
-            }
-        }
+        for (i = 0; i < XWizardButton_NButtons; ++i)
+            (void)xwiz_ensureButton(self, i);
         /* 统一布局 + 按钮态（按当前控件尺寸/选项推导）。 */
         xwiz_syncOptionButtons(self);
     }
@@ -2176,8 +2338,10 @@ XWizard* XWizard_create_ex(XMemoryType memory, XWidget* parent, XWidgetFlags fla
 /* ==================== 公共 API ==================== */
 
 /** @brief 登记页并接线（addPage/setPage 共用）。
- *  @details `m_nextPageId` 单调分配新 id（Qt：`id = 末项键 + 1`，不回收），
- *           页表按插入序排列；id 与下标从此**分离**（账本 236）。 */
+ *  @details id 分配对标 Qt `pageMap.lastKey() + 1`（qwizard.cpp:2144-2151）：
+ *           **已删最高 id 会被下一次 addPage 复用**（removePage 把键
+ *           take 出 map，qwizard.cpp:2241-2264）；页表按插入序排列，
+ *           id 与下标**分离**（账本 236）。旧注「不回收」是误读。 */
 static void xwiz_registerPage(XWizard* self, int idx, int id,
                               XWizardPage* page)
 {
@@ -2190,7 +2354,7 @@ static void xwiz_registerPage(XWizard* self, int idx, int id,
     /* 页完备性变化 → 按钮使能实时刷新（对标 Qt 内部 completeChanged
        到 QWizardPrivate::updateButtonLayout 的联动）。 */
     XObject_connect((XObject*)page,
-                      (size_t)XWizardPage_completeChanged_signal(page),
+                      XSignal(XWizardPage_completeChanged_signal),
                       (XObject*)self, xwizard_pageCompleteChanged,
                       XConnectionType_Direct);
 }
@@ -2202,7 +2366,17 @@ int XWizard_addPage(XWizard* self, XWizardPage* page)
     if (!self || !page) return -1;
     if (self->m_pageCount >= XWIZARD_MAX_PAGES) return -1;
     idx = self->m_pageCount;
-    id = self->m_nextPageId++;
+    /* id = 现有页 id 最大值 + 1（Qt pageMap.lastKey()+1；空表从 0 起）。
+     * 删除最高 id 后下次 addPage 复用该 id —— 与旧 m_nextPageId 单调
+     * 分配不同（2026-11-22 Qt 原文+探针复核）。 */
+    {
+        int i;
+        int maxId = -1;
+        for (i = 0; i < (int)self->m_pageCount; ++i) {
+            if (self->m_pageIds[i] > maxId) maxId = self->m_pageIds[i];
+        }
+        id = maxId + 1;
+    }
     self->m_pageCount++;
     xwiz_registerPage(self, idx, id, page);
     /* 起始页：缺省（未显式 setStartId）且新 id 成为最小 id 时更新
@@ -2212,21 +2386,15 @@ int XWizard_addPage(XWizard* self, XWizardPage* page)
         (self->m_startId == -1 || id < self->m_startId))
         self->m_startId = id;
     if (idx == 0) {
-        XWidget_setVisible((XWidget*)page, true);
-        self->m_visited[0] = true;
-        /* 首页挂载即成为当前页（本库便利语义：对标 QWizard::showEvent →
-         * restart() 进入起始页；项目有意偏差，见头文件/apitest 锁）。
-         * 显式置 0 以覆盖"移除全部页后重加"时 m_currentIndex == -1 的
-         * 现场；统一走 xwiz_layoutCurrentPage（横幅之下、按钮带之上）。 */
-        self->m_currentIndex = 0;
-        xwiz_layoutCurrentPage(self);
-#if XFRAME_ON && XLABEL_ON
-        xwiz_syncBannerTexts(self); /* 首页挂载即进入：横幅文本随之。 */
-#endif
-        if (!page->m_initialized) {
-            page->m_initialized = true;
-            XWizard_initializePage_base(self, id);
-        }
+        /* [2026-11-23 C4] 对齐 Qt：addPage **不**进入页面——Qt 的
+         * currentId 在 show 之前恒为 -1（本机 Qt 6.8.3 探针：addPage×2
+         * 后 currentId()==-1、startId()==0、页均不可见、next 按钮
+         * disabled），进入起始页发生在首次 setVisible(true)
+         * （QWizard::setVisible → restart()，qwizard.cpp:2901-2909）。
+         * 原「首页挂载即置 currentIndex=0 + initializePage」为项目偏差，
+         * 现撤销。 */
+        self->m_visited[0] = false;
+        XWidget_setVisible((XWidget*)page, false);
     } else {
         XWidget_setVisible((XWidget*)page, false);
     }
@@ -2677,29 +2845,32 @@ struct XAbstractButton* XWizard_button(const XWizard* self, int which)
 
 void XWizard_setButton(XWizard* self, int which, struct XAbstractButton* btn)
 {
-    struct XAbstractButton* old;
+    struct XAbstractButton* oldActive;
     if (!self || which < 0 || which >= XWizardButton_NButtons) return;
-    old = self->m_customButtons[which];
-    if (old == (struct XAbstractButton*)btn) return;
+    /* 对齐 QWizard::setButton（qwizard.cpp:2692-2723）：比较的是
+     * **槽位当前活动按钮**（btns[which]，含预建），不是仅登记指针。 */
+    oldActive = (struct XAbstractButton*)xwiz_slotButton(self, which);
+    if (oldActive == (struct XAbstractButton*)btn) return;
 #if XABSTRACTBUTTON_ON
-    if (old) {
-        /* 借用承载（头文件契约）：旧登记按钮不删除；断开点击转发，
-         * 曾代挂到本向导的摘父链归还调用方（Qt 此处 delete 旧按钮，
-         * 本库偏差已登记）。 */
-        xwiz_customButtonDisconnect(self, old);
-        if (XWidget_parentWidget((XWidget*)old) == (XWidget*)self)
-            XWidget_setParent((XWidget*)old, NULL, 0);
+    if (oldActive) {
+        /* Qt：`d->buttonLayout->removeWidget(oldButton); delete oldButton;`
+         * ——旧按钮**无条件 delete**（无论预建/登记、无论父是否是向导；
+         * 2026-11-23 C5 撤销原「借用不删」扩展）。 */
+        if (self->m_customButtons[which] == oldActive) {
+            xwiz_customButtonDisconnect(self, oldActive);
+            self->m_customButtons[which] = NULL;
+        } else if (self->m_buttons[which] == oldActive) {
+            /* 预建槽位：清 m_buttons 槽位引用，之后由 ensureButton
+             * 按需重建。 */
+            self->m_buttons[which] = NULL;
+        }
+        XClassDelete((XClass*)oldActive);
     }
     self->m_customButtons[which] = btn;
     if (btn) {
-        /* 对标 QWizard::setButton（qwizard.cpp:2695-2723）：登记按钮接管
-         * 呈现——挂为向导子控件、入按钮行布局、点击按槽位语义接线
-         * （标准槽执行导航动作，自定义槽发 customButtonClicked）。
-         * qwizard.cpp:2707：登记按钮的**自身文本**登记为该槽向导级文本
-         * （buttonCustomTexts.insert(which, button->text())）——此后
-         * buttonText 读回同值，本库 m_buttonTextCustom 位 + 文本串同义
-         * 承载（先置 m_customButtons 再写，updateButtons 的文本下发
-         * 才落在新登记按钮上、对本按钮是同值幂等）。 */
+        /* Qt：新按钮 setParent(antiFlickerWidget)（等价本向导）+ 自身文本
+         * 登记为槽位自定义文本（buttonCustomTexts.insert）+ connectButton
+         * 槽位语义接线。 */
         XWizard_setButtonText(self, (XWizardButton)which,
                               XAbstractButton_text(btn)
                                   ? XString_toUtf8(
@@ -2709,34 +2880,19 @@ void XWizard_setButton(XWizard* self, int which, struct XAbstractButton* btn)
         XWidget_show((XWidget*)btn);
         XObject_connect(
             (XObject*)btn,
-            (size_t)XAbstractButton_clicked_signal(
-                (XAbstractButton*)btn, false),
+            XSignal(XAbstractButton_clicked_signal),
             (XObject*)self, xwiz_customButtonClickedSlot,
             XConnectionType_Direct);
     } else {
-        /* 对标 qwizard.cpp:2710-2711：摘除登记即**移除**该槽自定义文本
-         * 条目（buttonCustomTexts.remove；不能设成空串——那会阻断
-         * button() 后续的缺省/按钮文本回落）+ ensureButton 重建全新
-         * 预建按钮（标准槽带缺省文本、自定义槽空文本）。本库预建按钮
-         * 常驻借用（偏差已登记），登记期收到的文本下发残留须就地复位，
-         * 否则 buttonText 回落分支读到登记期的旧文案。 */
+        /* Qt：buttonCustomTexts.remove(which) + ensureButton(which) 重建该槽
+         * 的**全新**内建按钮（旧按钮已在上面 delete）。 */
         if (self->m_buttonTexts[which]) {
             XClassDelete(self->m_buttonTexts[which]);
             self->m_buttonTexts[which] = NULL;
         }
         self->m_buttonTextCustom[which] = false;
-        {
-            XAbstractButton* prebuilt = self->m_buttons[which];
-            if (prebuilt) {
-                if (which < XWizardButton_NStandardButtons)
-                    XAbstractButton_setText_2(
-                        prebuilt, xwiz_defaultButtonText(
-                                      (XWizardButton)which,
-                                      (int)self->m_style));
-                else
-                    XAbstractButton_setText_2(prebuilt, "");
-            }
-        }
+        if (!self->m_buttons[which])
+            (void)xwiz_ensureButton(self, which);
     }
 #else
     /* 无按钮子系统：保留原登记语义（仅 button() 查询可见）。 */
@@ -2750,43 +2906,49 @@ void XWizard_setButton(XWizard* self, int which, struct XAbstractButton* btn)
 void XWizard_setDefaultProperty(XWizard* self, const char* className,
                                 const char* property, size_t changedSignal)
 {
-    int i;
+    XWizardDefaultProperty entry;
+    int64_t i;
+    int64_t n;
     if (!self || !className || !className[0] || !property || !property[0])
         return;
-    /* 同 (className, property) 重复登记覆盖旧信号（对标 Qt 的按类注册
-     * 覆盖语义）。 */
-    for (i = 0; i < self->m_defaultPropCount; ++i) {
-        const char* cn;
-        const char* pn;
-        if (!self->m_defaultProps[i].className ||
-            !self->m_defaultProps[i].property)
-            continue;
-        cn = XString_toUtf8(self->m_defaultProps[i].className);
-        pn = XString_toUtf8(self->m_defaultProps[i].property);
-        if (cn && pn && XStrcmp(cn, className) == 0 &&
-            XStrcmp(pn, property) == 0) {
-            self->m_defaultProps[i].changedSignal = changedSignal;
-            return;
-        }
+    if (!self->m_defaultProps) return; /* init 分配失败：表为空，登记不生效。 */
+    /* 对标 QWizard::setDefaultProperty（qwizard.cpp:2840-2851）：
+     *   ① 从表尾往前找**第一条 className 相同**的旧条目并移除
+     *      （Qt 的 `for (i = size-1; i >= 0; --i) { if (qstrcmp(className)
+     *      == 0) { remove(i); break; } }`）——覆盖键只有 className，
+     *      不是 (className, property)；
+     *   ② 再把新条目 append 到末尾。
+     * 表是动态数组，**没有容量上限**（Qt 的 QList）。 */
+    n = (int64_t)XVector_size_base((const XContainer*)self->m_defaultProps);
+    for (i = n - 1; i >= 0; --i) {
+        XWizardDefaultProperty* old = (XWizardDefaultProperty*)
+            XVector_at_base(self->m_defaultProps, i);
+        const char* oldName;
+        if (!old || !old->className) continue;
+        oldName = XString_toUtf8(old->className);
+        if (!oldName || XStrcmp(oldName, className) != 0) continue;
+        /* 元素是 POD：先手工释放其拥有的两个 XString，再从数组摘除。 */
+        if (old->className) XClassDelete(old->className);
+        if (old->property) XClassDelete(old->property);
+        old->className = NULL;
+        old->property = NULL;
+        old->changedSignal = 0;
+        XVector_remove_base(self->m_defaultProps, i, 1);
+        break;
     }
-    if (self->m_defaultPropCount >= XWIZARD_MAX_DEFAULT_PROPERTIES) return;
-    self->m_defaultProps[self->m_defaultPropCount].className =
-        XString_create_utf8(className);
-    self->m_defaultProps[self->m_defaultPropCount].property =
-        XString_create_utf8(property);
-    if (!self->m_defaultProps[self->m_defaultPropCount].className ||
-        !self->m_defaultProps[self->m_defaultPropCount].property) {
-        if (self->m_defaultProps[self->m_defaultPropCount].className)
-            XClassDelete(self->m_defaultProps[self->m_defaultPropCount].className);
-        if (self->m_defaultProps[self->m_defaultPropCount].property)
-            XClassDelete(self->m_defaultProps[self->m_defaultPropCount].property);
-        self->m_defaultProps[self->m_defaultPropCount].className = NULL;
-        self->m_defaultProps[self->m_defaultPropCount].property = NULL;
+    /* 先建好两项再入表：任何一步分配失败都不留下半条脏记录。 */
+    entry.className = XString_create_utf8(className);
+    entry.property = entry.className ? XString_create_utf8(property) : NULL;
+    entry.changedSignal = changedSignal;
+    if (!entry.className || !entry.property) {
+        if (entry.className) XClassDelete(entry.className);
+        if (entry.property) XClassDelete(entry.property);
         return;
     }
-    self->m_defaultProps[self->m_defaultPropCount].changedSignal =
-        changedSignal;
-    self->m_defaultPropCount++;
+    if (!XVector_push_back_1_base(self->m_defaultProps, &entry)) {
+        XClassDelete(entry.className);
+        XClassDelete(entry.property);
+    }
 }
 
 /* ==================== 信号 ==================== */
@@ -2885,8 +3047,17 @@ void XWizard_setPixmap_2(XWizard* self, int which, const char* path)
 
 const XString* XWizard_pixmap(const XWizard* self, int which)
 {
+    const XString* path;
     if (!self || which < 0 || which >= XWizardPixmap_NPixmaps) return NULL;
-    return self->m_pixmaps[which];
+    path = self->m_pixmaps[which];
+    /* 对齐 QWizard::pixmap（qwizard.cpp:2804-2812）：返回
+     * d->defaultPixmaps[which] 的 QPixmap 副本，**未设置即 null QPixmap**。
+     * 本库以 XString 路径承载四槽、槽对象 init 时全部预建 ⇒ 不能用
+     * "指针非 NULL"判"已设置"：路径为空（未设，或 setPixmap(which,NULL/
+     * 空串) 清除）一律返回 NULL，与 Qt 的 isNull() 同观感
+     * （矩阵 6174，2026-11-22；Qt 原文本槽默认值即 null pixmap）。 */
+    if (!path || XString_size((const XContainer*)path) == 0) return NULL;
+    return path;
 }
 
 const XString* XWizard_field(const XWizard* self, const XString* name)
@@ -2966,8 +3137,50 @@ void XWizard_setField_2(XWizard* self, const char* name, const char* value)
     if (tn) XClassDelete(tn);
 }
 
+/** @brief 侧件 destroyed 自摘槽（所有权归向导；本槽作防御性兜底）。
+ * @details Qt 6.8 的 `QWizard::setSideWidget`（qwizard.cpp:2875-2884）经
+ *          `QWatermarkLabel::setSideWidget`（qwizard.cpp:422-432）把侧件
+ *          **加入布局 ⇒ reparent 到向导 ⇒ Qt 拥有它**（旧侧件只 hide、不删；
+ *          文档明写「由向导在析构时删除，除非调用方另行 reparent」）。
+ *          2026-11-23 C8b 起 X 侧同口径：`XWizard_setSideWidget` 把侧件
+ *          reparent 到向导（XObject 子对象 ⇒ 向导析构删除），旧侧件只 hide。
+ *          本槽保留作防御：若持有方违反契约先销毁侧件，清 m_sideWidget
+ *          防悬垂（正常路径由本类拥有，删除帧上槽已摘链）。 */
+static void wizard_sideWidgetDestroyedSlot(XObject* receiver, XVarList* args)
+{
+    XWizard* self = (XWizard*)receiver;
+    XObject* sender = XObject_sender(receiver);
+
+    (void)args;
+    if (!self || sender != (XObject*)self->m_sideWidget) return;
+    self->m_sideWidget = NULL;
+}
+
 void XWizard_setSideWidget(XWizard* self, XWidget* widget)
-{ if (self) self->m_sideWidget = widget; }
+{
+    if (!self) return;
+    /* Qt：QWatermarkLabel::setSideWidget 同值早退（qwizard.cpp:423-425）。 */
+    if (self->m_sideWidget == widget) return;
+    /* 对标 QWatermarkLabel::setSideWidget（qwizard.cpp:426-432）：
+     * 旧侧件 removeWidget + hide（**不删**，仍是向导子对象；Qt 文档：
+     * 向导析构时删除，除非调用方另行 reparent）⇒ 这里只隐藏。 */
+    if (self->m_sideWidget)
+        XWidget_hide(self->m_sideWidget);
+    self->m_sideWidget = widget;
+    if (widget) {
+        /* addWidget ⇒ reparent 到向导（Qt 拥有；XObject 子对象由向导
+         * 析构删除）。布局激活负责显示；X 无布局引擎 ⇒ 先显式 show，
+         * 几何由 xwiz_layoutCurrentPage 按水印列下发。 */
+        XWidget_setParent(widget, (XWidget*)self, 0);
+        XWidget_show(widget);
+        XObject_connect((XObject*)widget,
+                          XSignal(XObject_destroyed_signal),
+                          (XObject*)self, wizard_sideWidgetDestroyedSlot,
+                          XConnectionType_Direct);
+    }
+    xwiz_layoutCurrentPage(self);
+    XWidget_update((XWidget*)self);
+}
 XWidget* XWizard_sideWidget(const XWizard* self)
 { return self ? self->m_sideWidget : NULL; }
 

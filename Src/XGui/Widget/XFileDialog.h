@@ -4,15 +4,33 @@
  * @details    继承 XDialog，提供文件选择对话框的公共 API 面：
  *             - 静态便捷函数 getOpenFileName/getOpenFileNames/
  *               getSaveFileName/getExistingDirectory（每个均带 _2 UTF-8
- *               重载；无 GUI 对话框环境时按 @note 约定返回默认值）；
+ *               重载；打开/保存三族另带 _3「初始选中过滤器」重载，
+ *               getSaveFileName_3 同时暴露 options；单文件打开另有
+ *               getOpenFileName_4 = 初始过滤器 + options——对齐 Qt 静态
+ *               入口的 `QString *selectedFilter` 输入选中与 `Options`
+ *               形参；无 GUI 对话框环境时按 @note 约定返回默认值）；
  *               及 URL 对应族 getOpenFileUrl/getOpenFileUrls/
  *               getSaveFileUrl/getExistingDirectoryUrl（URL 以路径
  *               字符串承载，与 selectedUrls/directoryUrl 同一口径）；
  *             - 文件内容便捷函数 getOpenFileContent/saveFileContent
  *               （选文件读写全部字节；回调为 函数指针+userData 惯例）；
+ *             - 构造：init/create（Qt 两参 QFileDialog(QWidget*,
+ *               Qt::WindowFlags)）与 _2 变体 init_2/create_2（Qt 四参
+ *               QFileDialog(parent, caption, directory, filter)：构造即应用
+ *               标题/过滤器/目录，见各函数注记）；
  *             - 实例属性：fileMode/acceptMode/nameFilter/nameFilters/
  *               directory/selectedFiles/selectedFile/defaultSuffix/
  *               option 位集/labelText/viewMode/selectFile/selectNameFilter；
+ *             - MIME 过滤器族：setMimeTypeFilters/mimeTypeFilters/
+ *               selectMimeTypeFilter/selectedMimeTypeFilter（内置 MIME 表
+ *               生成名称过滤器；selectedMimeTypeFilter 由当前名称过滤器
+ *               反推，同 Qt qfiledialog.cpp:1616-1635）；
+ *             - XAbstractFileIconProvider（对标 QAbstractFileIconProvider；
+ *               XObject 派生、icon(IconType)/icon(const XFileInfo*)/options
+ *               虚槽）+ setIconProvider/iconProvider：条目装饰 **provider
+ *               优先、空图标回落 XStyle**；
+ *             - setProxyModel/proxyModel（proxyModel 以视图实际模型优先，
+ *               无代理返回 NULL，同 Qt qfiledialog.cpp:3215-3219）；
  *             - 非阻塞打开 open_2(receiver,member,urlPayload)：按
  *               fileMode 选连接信号（ExistingFiles→filesSelected 族，
  *               否则 fileSelected 族；urlPayload 选 URL 变体），
@@ -25,6 +43,19 @@
  *             枚举 FileMode/AcceptMode/Option 数值与 Qt 6.8.3
  *             qtbase/src/widgets/dialogs/qfiledialog.h 完全一致。
  * @note       模块总开关 XDIALOG_ON（XWIDGET_ON && XDIALOG_ON 有效）。
+ * @note       **实例路径**（XFileDialog_create + 显示/执行）：控件树在**首次
+ *             显示**时懒装配（XWidget_show / XWidget_setVisible(true) /
+ *             XDialog_open / XDialog_exec 都会先发 SHOW 事件 ⇒ 装配；对标
+ *             Qt QFileDialogPrivate::setVisible 首次 createWidgets，
+ *             qfiledialog.cpp:858-881（createWidgets 调用点 :873）），此后重复显示复用同一棵树（m_ffBuilt
+ *             幂等闸）；建树后再调 setDirectory/setNameFilter(s)/
+ *             selectNameFilter/setFileMode/setLabelText/setHistory/
+ *             setSidebarUrls 会即时刷新对应控件与文件列表（Qt 同名 setter
+ *             的非原生实现）。show 语义 = XWidget_show（非阻塞，立即返回）；
+ *             exec = 继承的 **XDialog_exec**（阻塞事件循环，exec 期间应用
+ *             模态，与 Qt QDialog::exec 缺省同口径）；open 的窗口模态是
+ *             应用级门（Qt 只阻父窗）属 XDialog 层既有已登记偏差，见
+ *             XDialog.h 注记与 docs/XQt68_API对齐矩阵_20261111.md 偏差栏。
  * @note       getOpenFileName/getSaveFileName（及 getExistingDirectory）
  *             有 XCoreApplication 实例时构造真实对话框并 exec 阻塞执行：
  *             目录下拉 + XListView 文件列表（双击进入目录 / 回上级、
@@ -32,8 +63,12 @@
  *             Escape→reject；目录列举依赖 XFILE_ON && XDIR_ON。
  *             无 GUI 对话框环境：静态函数创建临时实例、应用存储 setter，
  *             但不执行模态对话框循环，一律返回默认值（字符串类返回空串、
- *             列表类返回空列表），*selectedFilterIndex 保持 0；信号可由
- *             应用手动触发供测试。
+ *             列表类返回空列表）；旧入口 *selectedFilterIndex 保持 0，
+ *             `_3` 入口回填初始过滤器在列表中的下标（未命中/未给为 0）
+ *             ——即「无头桩路径维持自有约定」；GUI 路径则按 Qt 6.8
+ *             只在 Accepted 写出该出参（取消保留调用方传入值，见静态
+ *             便捷函数节首注与 qfiledialog.cpp:2146-2148/:2258-2260/
+ *             :2489-2491）；信号可由应用手动触发供测试。
  * @author     XinYueC 团队
  ******************************************************************************/
 #ifndef XFILEDIALOG_H
@@ -52,6 +87,10 @@ extern "C" {
 #include "XStringList.h"
 
 typedef struct XByteArray XByteArray; /* 前向声明。 */
+/* 图标提供者虚槽的出参/入参类型前向声明（借用；定义见 XIcon.h /
+ * XFileInfo.h）。重复 typedef 同型在本仓既有惯例（XStyle.h:21）。 */
+typedef struct XIcon XIcon;
+typedef struct XFileInfo XFileInfo;
 #if XDIALOG_ON
 #include "XDialog.h"
 #endif /* XDIALOG_ON */
@@ -91,7 +130,11 @@ typedef enum XFileDialogOption
     XFileDialog_DontResolveSymlinks         = 0x00000002, /**< 不解析符号链接。 */
     XFileDialog_DontConfirmOverwrite        = 0x00000004, /**< 覆盖前不确认。 */
     XFileDialog_DontUseNativeDialog         = 0x00000008, /**< 不使用原生对话框。 */
-    XFileDialog_ReadOnly                    = 0x00000010, /**< 只读。 */
+    XFileDialog_ReadOnly                    = 0x00000010, /**< 只读（对标
+                                        Qt QFileDialog::ReadOnly）：仅模型
+                                        只读 + 禁用新建目录/改名/删除，
+                                        **文件名输入框仍可编辑**
+                                        （qfiledialog.cpp:786-792）。 */
     XFileDialog_HideNameFilterDetails       = 0x00000020, /**< 隐藏过滤器细节。 */
     XFileDialog_DontUseCustomDirectoryIcons = 0x00000040  /**< 不使用自定义目录图标。 */
 } XFileDialogOption;
@@ -105,6 +148,139 @@ typedef enum XFileDialogViewMode
     XFileDialogViewMode_Detail = 0, /**< 详细信息视图。 */
     XFileDialogViewMode_List = 1    /**< 列表视图。 */
 } XFileDialogViewMode;
+
+/* ==================== 文件图标提供者（对标 QAbstractFileIconProvider） ====================
+ * Qt 依据（Qt 6.8.3 qtbase/src/gui/image/qabstractfileiconprovider.h:16-40
+ * 与 qabstractfileiconprovider.cpp）：QAbstractFileIconProvider 是
+ * QFileSystemModel 取条目图标的抽象基座——icon(IconType)/icon(const QFileInfo&)
+ * 两个取图标虚函数 + setOptions/options 一对选项虚函数；options 缺省 0
+ * （cpp:198-215 "By default, all options are disabled"）。QFileDialog::
+ * setIconProvider 把它交给 QFileSystemModel（qfiledialog.cpp:1946-1956），
+ * 条目的 DecorationRole 即 provider 产物。
+ *
+ * 本库映射：
+ *   - 类型放 XGui（本仓无 QtGui 层），随本头文件声明（Qt 的独立头
+ *     qabstractfileiconprovider.h 在本仓无对应文件，不新增文件）；
+ *   - **无平台主题单例** ⇒ 缺省虚槽返回空 XIcon，消费端（XFileDialog
+ *     条目装饰）在空图标时回落 XStyle 标准位图
+ *     （XStyleSP_DirClosedIcon/XStyleSP_FileIcon）⇒ 缺省 provider 的净
+ *     效果与 Qt 相同（图标仍来自当前样式）；
+ *   - 虚槽用出参 `XIcon* out`（调用方先 XIcon_init；本库虚槽不返回对象
+ *     值），对标 Qt 的 QIcon 返回值语义。
+ * 派生类在自身 XVTABLE 里用与下方 `*Func` typedef 同签名的 static 函数
+ * 覆写；分派入口一律 `_base`。 */
+
+/** @brief 文件图标类别（对标 QAbstractFileIconProvider::IconType，数值一致）。 */
+typedef enum XAbstractFileIconProviderIconType
+{
+    XAbstractFileIconProvider_Computer = 0, /**< 整机（Computer）。 */
+    XAbstractFileIconProvider_Desktop = 1,  /**< 用户桌面目录（Desktop）。 */
+    XAbstractFileIconProvider_Trashcan = 2, /**< 回收站（Trashcan）。 */
+    XAbstractFileIconProvider_Network = 3,  /**< 网络位置（Network）。 */
+    XAbstractFileIconProvider_Drive = 4,    /**< 磁盘驱动器（Drive）。 */
+    XAbstractFileIconProvider_Folder = 5,   /**< 目录（Folder）。 */
+    XAbstractFileIconProvider_File = 6      /**< 普通文件（File）。 */
+} XAbstractFileIconProviderIconType;
+
+/** @brief 文件图标提供者选项位（对标 QAbstractFileIconProvider::Option，
+ *         数值一致：DontUseCustomDirectoryIcons = 0x00000001）。 */
+typedef enum XAbstractFileIconProviderOption
+{
+    XAbstractFileIconProvider_DontUseCustomDirectoryIcons = 0x00000001
+} XAbstractFileIconProviderOption;
+/** @brief 选项位集（对标 QAbstractFileIconProvider::Options）。 */
+typedef uint32_t XAbstractFileIconProviderOptions;
+
+/* 虚槽：Icon（icon(IconType)）/ IconInfo（icon(const XFileInfo&)）/
+ * SetOptions / Options（对标同名虚函数）。 */
+XCLASS_DEFINE_BEGING(XAbstractFileIconProvider)
+XCLASS_DEFINE_ENUM(XAbstractFileIconProvider, Icon) = XCLASS_VTABLE_GET_SIZE(XObject),
+XCLASS_DEFINE_ENUM(XAbstractFileIconProvider, IconInfo),
+XCLASS_DEFINE_ENUM(XAbstractFileIconProvider, SetOptions),
+XCLASS_DEFINE_ENUM(XAbstractFileIconProvider, Options),
+XCLASS_DEFINE_END(XAbstractFileIconProvider)
+
+/**
+ * @brief      文件图标提供者（对标 QAbstractFileIconProvider；XObject 派生）。
+ * @note       借用承载：XFileDialog 只记录指针、不取得所有权（同 Qt
+ *             setIconProvider 的 provider 生命周期归调用方）。
+ */
+typedef struct XAbstractFileIconProvider
+{
+    XObject m_base;      /**< 基类成员；必须是第一个。 */
+    uint32_t m_options;  /**< 选项位集（缺省 0，同 Qt options() 缺省）。 */
+} XAbstractFileIconProvider;
+
+/** @brief 按类别取图标虚槽签名（对标 icon(IconType)；out 必须已 XIcon_init）。 */
+typedef void (*XAbstractFileIconProvider_IconFunc)(
+    XAbstractFileIconProvider* self, int iconType, XIcon* out);
+/** @brief 按文件信息取图标虚槽签名（对标 icon(const QFileInfo&)；out 必须已 XIcon_init）。 */
+typedef void (*XAbstractFileIconProvider_IconInfoFunc)(
+    XAbstractFileIconProvider* self, const XFileInfo* info, XIcon* out);
+/** @brief 选项写入虚槽签名（对标 setOptions）。 */
+typedef void (*XAbstractFileIconProvider_SetOptionsFunc)(
+    XAbstractFileIconProvider* self, XAbstractFileIconProviderOptions options);
+/** @brief 选项读取虚槽签名（对标 options）。 */
+typedef XAbstractFileIconProviderOptions (*XAbstractFileIconProvider_OptionsFunc)(
+    XAbstractFileIconProvider* self);
+
+/**
+ * @brief      初始化文件图标提供者类虚函数表（对标 Qt 类构造）。
+ * @return     共享 XVtable 指针。
+ */
+XVtable* XAbstractFileIconProvider_class_init(void);
+/**
+ * @brief      初始化文件图标提供者（对标 QAbstractFileIconProvider 构造；
+ *             options 缺省 0）。
+ * @param      self 目标对象；不可为 NULL。
+ * @return     无返回值。
+ */
+void XAbstractFileIconProvider_init(XAbstractFileIconProvider* self);
+/**
+ * @brief      以指定内存类型创建堆对象。
+ * @param      memory 内存类型。
+ * @return     新对象（调用方拥有，须 XClassDelete）；失败 NULL。
+ */
+XAbstractFileIconProvider* XAbstractFileIconProvider_create_ex(XMemoryType memory);
+/** @brief 以默认内存池创建堆对象（转发 _create_ex）。 */
+#define XAbstractFileIconProvider_create() \
+    XAbstractFileIconProvider_create_ex(XCLASS_DEFAULT_MEMORY_TYPE)
+/**
+ * @brief      按类别取图标（对标 icon(IconType)；虚槽分派）。
+ * @param      self 目标提供者；NULL 时无操作。
+ * @param      iconType XAbstractFileIconProviderIconType 值。
+ * @param      out 输出图标（调用方已 XIcon_init；失败/缺省实现保持空图标）。
+ * @return     无返回值。
+ */
+void XAbstractFileIconProvider_icon_base(XAbstractFileIconProvider* self,
+                                         int iconType, XIcon* out);
+/**
+ * @brief      按文件信息取图标（对标 icon(const QFileInfo&)；虚槽分派）。
+ * @details    缺省实现按 `isRoot → Drive / isDir → Folder / 其余 → File`
+ *             走 icon(IconType)（对标 Qt 缺省经平台主题的同一分类，
+ *             qabstractfileiconprovider.cpp:115-126）。
+ * @param      self 目标提供者；NULL 时无操作。
+ * @param      info 文件信息（借用；NULL 按普通文件）。
+ * @param      out 输出图标（调用方已 XIcon_init）。
+ * @return     无返回值。
+ */
+void XAbstractFileIconProvider_iconInfo_base(XAbstractFileIconProvider* self,
+                                             const XFileInfo* info, XIcon* out);
+/**
+ * @brief      写入选项（对标 setOptions；虚槽分派）。
+ * @param      self 目标提供者；NULL 时无操作。
+ * @param      options 选项位集。
+ * @return     无返回值。
+ */
+void XAbstractFileIconProvider_setOptions_base(
+    XAbstractFileIconProvider* self, XAbstractFileIconProviderOptions options);
+/**
+ * @brief      读取选项（对标 options；虚槽分派）。
+ * @param      self 目标提供者；NULL 返回 0。
+ * @return     当前选项位集。
+ */
+XAbstractFileIconProviderOptions XAbstractFileIconProvider_options_base(
+    XAbstractFileIconProvider* self);
 
 XCLASS_DEFINE_BEGING(XFileDialog)
 XCLASS_DEFINE_EXTEND_END(XFileDialog, XDialog)
@@ -143,13 +319,43 @@ typedef struct XFileDialog
                                         关闭断开的正确性）。 */
     bool m_ffBuilt;                /**< 内部：控件树已装配（P3-37 幂等
                                         闸；init 清零，静态便捷路径与
-                                        实例路径 showEvent 共用）。 */
+                                        实例路径 showEvent 共用；置位后
+                                        二次 show 复用同一棵树，属性
+                                        setter 即时刷新对应控件）。 */
     XStringList* m_mimeTypeFilters;/**< MIME 过滤器列表（拥有）。 */
-    XString* m_selectedMimeTypeFilter; /**< 当前选中 MIME 过滤器（拥有）。 */
+    XString* m_selectedMimeTypeFilter; /**< 最近一次 selectMimeTypeFilter 的
+                                参数（拥有；对标 Qt options 的
+                                initiallySelectedMimeTypeFilter——**读取面**
+                                selectedMimeTypeFilter 由当前名称过滤器反推，
+                                不直接回读本字段）。 */
     XStringList* m_history;        /**< 历史目录列表（拥有）。 */
     XStringList* m_sidebarUrls;    /**< 侧栏 URL 列表（拥有）。 */
     XStringList* m_supportedSchemes; /**< 支持协议列表（拥有）。 */
-    void* m_iconProvider;          /**< 图标提供者（借用；类型不映射，恒 NULL）。 */
+    XAbstractFileIconProvider* m_iconProvider; /**< 图标提供者（借用；条目装饰
+                                **provider 优先**，空图标/未设置回落 XStyle
+                                标准位图，见 xff_fillListView/xff_providerEntryIcon）。 */
+    /* ---- [B3 filedlg] List/Detail 双视图（尾部追加，既有字段偏移不变） ----
+     * 对标 Qt QFileDialog 的 qFileDialogUi->stackedWidget 双页结构
+     * （qfiledialog.ui:180-236：page 184-209 载 QFileDialogListView、
+     * page_2 210-235 载 QFileDialogTreeView；setViewMode 切页
+     * qfiledialog.cpp:1651-1661，showListView/showDetailsView :3480-3498）。
+     * 两个视图控件本身按 objectName 取回（qt_file_dialog_list_view /
+     * qt_file_dialog_view），此字段只承载「视图不拥有」的 List 模型
+     * （XAbstractItemView 不拥有 model ⇒ 归对话框所有，析构帧回收）。 */
+    void* m_listModel;    /**< List 视图模型（XAbstractItemModel*，拥有）。
+                               以 void* 承载免头文件引入模型类型依赖。 */
+    void* m_listIconDir;  /**< List 视图目录/上级行装饰图（XImage*，拥有；
+                               条目装饰按借用指针存进视图 role 表 ⇒ 本图
+                               生命周期须覆盖视图，析构帧晚于子树释放）。 */
+    void* m_listIconFile; /**< List 视图文件行装饰图（XImage*，拥有；同
+                               m_listIconDir 的生命周期口径）。 */
+    void* m_entryIcons;   /**< provider 条目装饰图缓存（XVector*，拥有
+                               XImage*；provider 存在时每轮 xff_fillListView
+                               重建，装饰经借用指针存进视图 ⇒ 析构帧须晚于
+                               子树释放，同 m_listIconDir 口径）。 */
+    void* m_proxyModel;   /**< 代理模型登记（借用；对标 Qt d->proxyModel。
+                               XGui 无 XAbstractProxyModel 类型 ⇒ 不换视图
+                               模型，见 XFileDialog_proxyModel 注记）。 */
 } XFileDialog;
 
 /**
@@ -182,6 +388,60 @@ void XFileDialog_init(XFileDialog* self, XWidget* parent, XWidgetFlags flags);
  * @return     新对象指针；失败返回 NULL。
  */
 XFileDialog* XFileDialog_create_ex(XMemoryType memory, XWidget* parent, XWidgetFlags flags);
+
+/**
+ * @brief      带初始标题/目录/过滤器初始化 XFileDialog（对标 Qt
+ *             QFileDialog(parent, caption, directory, filter)，
+ *             qfiledialog.cpp:345-356）。
+ * @details    构造即应用三项，次序照 QFileDialogPrivate::init
+ *             （qfiledialog.cpp:2911-2924）：
+ *             ① caption → setWindowTitle（:2911-2915；空串跳过，保留
+ *                缺省标题）；
+ *             ② filter → setNameFilter（:2922-2923；空串跳过，保留缺省
+ *                "All Files (*)"）；
+ *             ③ directory → setDirectory（:2924；空串=不指定，保持本库
+ *                缺省当前目录口径）。
+ *             字符串按 UTF-8 解码（本文件 `_2` 后缀沿用「UTF-8 重载」惯例，
+ *             同 XFileDialog_getOpenFileName_2 / XLabel_init_2）。
+ * @param      self 目标对象指针；不可为 NULL。
+ * @param      parent 父控件借用指针；可为 NULL。
+ * @param      flags 窗口标志位组合。
+ * @param      caption 对话框标题（UTF-8）；NULL/空串=不设置。
+ * @param      directory 起始目录（UTF-8）；NULL/空串=不指定。
+ * @param      filter 名称过滤器（UTF-8，";;" 分隔多段）；NULL/空串=不设置。
+ * @return     无返回值。
+ */
+void XFileDialog_init_2(XFileDialog* self, XWidget* parent, XWidgetFlags flags,
+                        const char* caption, const char* directory,
+                        const char* filter);
+/**
+ * @brief      以默认内存类型创建带初始标题/目录/过滤器的 XFileDialog
+ *             （转发 XFileDialog_create_ex_2）。
+ * @param      parent 父控件借用指针；可为 NULL。
+ * @param      flags 窗口标志位组合。
+ * @param      caption 对话框标题（UTF-8）；NULL/空串=不设置。
+ * @param      directory 起始目录（UTF-8）；NULL/空串=不指定。
+ * @param      filter 名称过滤器（UTF-8）；NULL/空串=不设置。
+ * @return     新对象指针，调用方拥有，须 XClassDelete；失败返回 NULL。
+ */
+#define XFileDialog_create_2(parent, flags, caption, directory, filter) \
+    XFileDialog_create_ex_2(XCLASS_DEFAULT_MEMORY_TYPE, (parent), (flags), \
+                            (caption), (directory), (filter))
+/**
+ * @brief      使用指定内存类型创建带初始标题/目录/过滤器的 XFileDialog
+ *             （对标 Qt QFileDialog(parent, caption, directory, filter)）。
+ * @param      memory 对象内存类型。
+ * @param      parent 父控件借用指针；可为 NULL。
+ * @param      flags 窗口标志位组合。
+ * @param      caption 对话框标题（UTF-8）；NULL/空串=不设置。
+ * @param      directory 起始目录（UTF-8）；NULL/空串=不指定。
+ * @param      filter 名称过滤器（UTF-8）；NULL/空串=不设置。
+ * @return     新对象指针；失败返回 NULL。
+ */
+XFileDialog* XFileDialog_create_ex_2(XMemoryType memory, XWidget* parent,
+                                     XWidgetFlags flags, const char* caption,
+                                     const char* directory,
+                                     const char* filter);
 
 /* ==================== 实例属性（对标 QFileDialog） ==================== */
 
@@ -250,6 +510,15 @@ void XFileDialog_setAcceptMode(XFileDialog* self, XFileDialogAcceptMode mode);
 XFileDialogAcceptMode XFileDialog_acceptMode(const XFileDialog* self);
 /**
  * @brief      设置视图模式（对标 QFileDialog::setViewMode）。
+ * @details    行为对齐 Qt 6.8 `QFileDialog::setViewMode`（qfiledialog.cpp
+ *             :1651-1661）：先记选项，widgets 路径随即切页——Detail →
+ *             `showDetailsView()`（:3490-3497：细节树为当前页），List →
+ *             `showListView()`（:3480-3487：列表视图为当前页）。
+ *             本库两视图常驻同一 `XStackedWidget`（首显装配时建齐，
+ *             页序 0=List、1=Detail，同 qfiledialog.ui 的 page/page_2），
+ *             切页**不重列目录**、**不丢选择**（切页时按条目路径在两视图
+ *             间同步选中集合，多选同样同步）；未装配只记值，由首显装配
+ *             收尾兑现（同 Qt options 先记、createWidgets 后应用的时序）。
  * @param      self 目标对话框。
  * @param      mode 视图模式（XFileDialogViewMode）。
  * @return     无返回值。
@@ -257,6 +526,10 @@ XFileDialogAcceptMode XFileDialog_acceptMode(const XFileDialog* self);
 void XFileDialog_setViewMode(XFileDialog* self, XFileDialogViewMode mode);
 /**
  * @brief      获取视图模式（对标 QFileDialog::viewMode）。
+ * @details    语义同 Qt 6.8 `QFileDialog::viewMode`（qfiledialog.cpp:
+ *             1663-1669）：widgets 路径下**由当前页面派生**
+ *             （`stackedWidget->currentWidget() == listView->parent()`），
+ *             未装配时回读选项值。
  * @param      self 目标对话框；可为 NULL。
  * @return     当前视图模式；无效时返回 XFileDialogViewMode_Detail。
  */
@@ -271,8 +544,8 @@ void XFileDialog_setNameFilter(XFileDialog* self, const XString* filter);
 /**
  * @brief      设置名称过滤器列表（对标 QFileDialog::setNameFilters）。
  * @details    列表整体替换后当前选中过滤器取**首条**（对标
- *             qfiledialog.cpp:1409-1436 的 `useNameFilter(0)`）；列表
- *             为空则选中清空（本机 Qt 6.8 实测同口径）。
+ *             qfiledialog.cpp:1415-1438 的 `useNameFilter(0)`（:1437））；
+ *             列表为空则选中清空（本机 Qt 6.8 实测同口径）。
  * @param      self 目标对话框。
  * @param      filters 过滤器列表（深拷贝）；可为 NULL 清空。
  * @return     无返回值。
@@ -291,7 +564,7 @@ XStringList* XFileDialog_nameFilters(const XFileDialog* self);
 /**
  * @brief      选中指定名称过滤器（对标 QFileDialog::selectNameFilter）。
  * @details    仅当 filter 存在于当前过滤器列表时才切换选中（对标
- *             qfiledialog.cpp:1449-1475 的 findText 命中判定）；不在
+ *             qfiledialog.cpp:1455-1475 的 findText 命中判定）；不在
  *             列表内的字符串不改变状态（本机 Qt 6.8 实测）。
  * @param      self 目标对话框。
  * @param      filter 要选中的过滤器文本；NULL 或不在列表内时不改变。
@@ -345,6 +618,10 @@ XStringList* XFileDialog_selectedFiles(const XFileDialog* self);
 /**
  * @brief      获取第一个已选文件副本（对标 QFileDialog::selectedFiles 首项）。
  * @details    与 selectedFiles() 同一回落口径（无选择时返回当前目录）。
+ *             实例路径控件树已装配时，文件列表的单击/键盘选中会即时记入
+ *             选择（对标 Qt selectedFiles 派生自 selectionModel/行编辑，
+ *             qfiledialog.cpp:1222-1242），selectFile 同时回填文件名编辑
+ *             （qfiledialog.cpp:1094-1097）。
  * @param      self 目标对话框；可为 NULL。
  * @return     新建的 XString 拷贝，调用方拥有，须 XClassDelete；
  *             无选中或无效时返回空串。
@@ -418,9 +695,20 @@ void XFileDialog_setFilter(XFileDialog* self, int filters);
 int XFileDialog_filter(const XFileDialog* self);
 /**
  * @brief      设置 MIME 过滤器列表（对标 setMimeTypeFilters）。
+ * @details    对齐 Qt 6.8 qfiledialog.cpp:1563-1574：逐 MIME 生成一条名称
+ *             过滤器串（`注释 (通配…)`，application/octet-stream 特例为
+ *             "All files (*)"，:1531-1544），**整体替换** nameFilters 并把
+ *             当前选中落为首条（setNameFilters 的 useNameFilter(0)，
+ *             qfiledialog.cpp:1437）；无法识别的 MIME 不产生名称过滤器
+ *             （Qt `if (!text.isEmpty())` 同款），但**仍登记进
+ *             mimeTypeFilters()**（:1573 在 setNameFilters 之后写入原列表）。
+ *             Qt 用 QMimeDatabase 查表；本库内置「MIME 名 → 注释+通配」
+ *             表（至少 image/*、text/html、application/octet-stream；
+ *             image/* 是 Qt 的 QMimeDatabase 不认的分组写法，按任务口径
+ *             内置为分组条目）。
  * @param      self 目标对话框；传入 NULL 时函数不执行任何操作。
  * @param      filters MIME 过滤器列表；借用、深拷贝存储；可为 NULL
- *             清空。
+ *             清空（同时把名称过滤器清空，Qt 空列表同款）。
  * @return     无返回值。
  */
 void XFileDialog_setMimeTypeFilters(XFileDialog* self,
@@ -434,18 +722,25 @@ void XFileDialog_setMimeTypeFilters(XFileDialog* self,
 XStringList* XFileDialog_mimeTypeFilters(const XFileDialog* self);
 /**
  * @brief      选择 MIME 过滤器（对标 selectMimeTypeFilter）。
+ * @details    对齐 Qt 6.8 qfiledialog.cpp:1593-1610：先按该 MIME 生成名称
+ *             过滤器串（未知 MIME 生成空串 ⇒ **不改**当前名称过滤器），
+ *             再经 selectNameFilter 切换——只有该串**在 nameFilters 内**
+ *             才生效（qfiledialog.cpp:1455-1475）。
  * @param      self 目标对话框；传入 NULL 时函数不执行任何操作。
- * @param      filter 要选中的 MIME 过滤器；借用、深拷贝存储；可为 NULL
- *             清空。
+ * @param      filter 要选中的 MIME 过滤器；借用（不要求已在列表中）。
  * @return     无返回值。
  */
 void XFileDialog_selectMimeTypeFilter(XFileDialog* self,
                                       const XString* filter);
 /**
  * @brief      获取当前选中 MIME 过滤器副本（对标 selectedMimeTypeFilter）。
+ * @details    对齐 Qt 6.8 qfiledialog.cpp:1616-1635：**由当前选中名称过滤器
+ *             反推**——逐条重生成 mimeTypeFilters() 里各项的名称过滤器串
+ *             （HideNameFilterDetails 置位时按 qt_strip_filters 去细节后
+ *             比较，同 Qt :1627-1630），命中即返回该 MIME 名。
+ *             未命中/无 MIME 列表返回空串（Qt 返回 null QString）。
  * @param      self 目标对话框；可为 NULL。
- * @return     新建的 XString 拷贝，调用方拥有，须 XClassDelete；
- *             未设置时返回空串。
+ * @return     新建的 XString 拷贝，调用方拥有，须 XClassDelete。
  */
 XString* XFileDialog_selectedMimeTypeFilter(const XFileDialog* self);
 /**
@@ -461,10 +756,24 @@ XString* XFileDialog_selectedMimeTypeFilter(const XFileDialog* self);
  */
 void XFileDialog_setHistory(XFileDialog* self, const XStringList* history);
 /**
- * @brief      获取历史目录列表副本（对标 history）。
+ * @brief      获取历史目录列表副本（对标 QFileDialog::history）。
+ * @details    对齐 Qt 6.8 qfiledialog.cpp:1892-1903：先取地址下拉历史，
+ *             再把**当前根目录**按「缺则追加」补进列表（Qt 用
+ *             `currentHistory.contains(newHistory)` 判重后 append）。
+ *             X 侧单一事实源为 `m_history` + `m_directory`（`m_history`
+ *             即 lookInCombo->history() 的存储面）。Qt 的前置门
+ *             `usingWidgets()`（qfiledialog.cpp:710-713 =
+ *             `!nativeDialogInUse && qFileDialogUi`）在本库**恒真**：
+ *             本库没有原生对话框路径（DontUseNativeDialog 位仅承载），
+ *             也不存在「对话框对象在、控件树永不可建」的对外可见态
+ *             ⇒ 恒按「存储历史 + 当前目录判重追加」产出，**不以
+ *             `m_ffBuilt` 分叉**（旧实现在未首显时只回读存储历史、不
+ *             追加当前目录，属已清除的有界差异）。
+ *             分隔符不做 QDir::toNativeSeparators 转换（X 路径串统一
+ *             '/'，见有界差异注）。
  * @param      self 目标对话框；可为 NULL。
  * @return     新建的 XStringList 深拷贝，调用方拥有，须 XClassDelete；
- *             未设置时返回空列表。
+ *             未设置历史且无当前目录时返回空列表。
  */
 XStringList* XFileDialog_history(const XFileDialog* self);
 /**
@@ -529,19 +838,28 @@ void XFileDialog_saveState(const XFileDialog* self, XByteArray* out);
  */
 bool XFileDialog_restoreState(XFileDialog* self, const XByteArray* state);
 /**
- * @brief      设置图标提供者（对标 setIconProvider；类型不映射，仅记录）。
+ * @brief      设置图标提供者（对标 setIconProvider）。
+ * @details    对齐 Qt 6.8 qfiledialog.cpp:1946-1956：provider 交给文件模型，
+ *             条目装饰（DecorationRole）即 provider 产物。本库的条目装饰
+ *             消费点是 List 视图（xff_fillListView）：**provider 优先**，
+ *             provider 返回空图标时回落 XStyle 标准位图（等价 Qt 缺省
+ *             provider 的平台主题产物，见 XAbstractFileIconProvider 注记）。
+ *             已装配时立即重列（Qt setSidebarUrls(同值) 的刷新效果）。
+ *             同时把对话框的 DontUseCustomDirectoryIcons 选项推给
+ *             provider（qfiledialog.cpp:794-799）。
  * @param      self 目标对话框；传入 NULL 时函数不执行任何操作。
- * @param      provider 提供者指针；借用、不取得所有权；可为 NULL。
+ * @param      provider 提供者指针；借用、不取得所有权；可为 NULL 回落
+ *             XStyle 缺省图标。
  * @return     无返回值。
- * @note       XGui 无 QFileIconProvider 对应物。
  */
-void XFileDialog_setIconProvider(XFileDialog* self, void* provider);
+void XFileDialog_setIconProvider(XFileDialog* self,
+                                 XAbstractFileIconProvider* provider);
 /**
- * @brief      图标提供者（对标 iconProvider；恒 NULL）。
+ * @brief      图标提供者（对标 iconProvider）。
  * @param      self 目标对话框；可为 NULL。
  * @return     先前记录的借用指针；未设置返回 NULL。
  */
-void* XFileDialog_iconProvider(const XFileDialog* self);
+XAbstractFileIconProvider* XFileDialog_iconProvider(const XFileDialog* self);
 /**
  * @brief      设置条目代理（对标 setItemDelegate）。
  * @details    **接线语义**：控件树已装配时把委托接到文件列表视图
@@ -569,16 +887,28 @@ void XFileDialog_setItemDelegate(XFileDialog* self, void* delegate);
  */
 void* XFileDialog_itemDelegate(const XFileDialog* self);
 /**
- * @brief      设置代理模型（对标 setProxyModel；类型不映射，仅记录）。
+ * @brief      设置代理模型（对标 setProxyModel；登记语义见 proxyModel）。
+ * @details    对齐 Qt 6.8 qfiledialog.cpp:3156-3200 的登记面：同值/双 NULL
+ *             早退，否则记录借用指针。**本库不换视图模型**（XGui 无
+ *             XAbstractProxyModel 类型；文件列表是条目式填充，换入外观
+ *             未知的 void* 模型会在视图 setModel 里按 XObject 解引用 ⇒
+ *             崩溃面）。
  * @param      self 目标对话框；传入 NULL 时函数不执行任何操作。
- * @param      model 模型指针；借用、不取得所有权；可为 NULL。
+ * @param      model 模型指针；借用、不取得所有权；可为 NULL 撤销登记。
  * @return     无返回值。
  */
 void XFileDialog_setProxyModel(XFileDialog* self, void* model);
 /**
- * @brief      代理模型（对标 proxyModel；恒 NULL）。
+ * @brief      代理模型（对标 proxyModel）。
+ * @details    对齐 Qt 6.8 qfiledialog.cpp:3215-3219（`return d->proxyModel`；
+ *             构造期缺省 nullptr，qfiledialog.cpp:517）。本库读取顺序：
+ *             ① 控件树已装配时以**视图实际使用的模型**为准——List 视图的
+ *             模型若不是对话框自己填行的源模型，即视为代理（任何外部
+ *             装配路径换进来的模型都能被读到）；否则
+ *             ② 回落 setProxyModel 的登记值（未装配期间的 Qt d->proxyModel
+ *             等价态）。两者皆无 ⇒ **NULL**（Qt 缺省同值）。
  * @param      self 目标对话框；可为 NULL。
- * @return     先前记录的借用指针；未设置返回 NULL。
+ * @return     代理模型借用指针；无代理返回 NULL。
  */
 void* XFileDialog_proxyModel(const XFileDialog* self);
 /**
@@ -645,16 +975,32 @@ void XFileDialog_setLabelText(XFileDialog* self, XFileDialogDialogLabel label,
  */
 XString* XFileDialog_labelText(const XFileDialog* self, XFileDialogDialogLabel label);
 
-/* ==================== 静态便捷函数（对标 QFileDialog） ==================== */
+/* ==================== 静态便捷函数（对标 QFileDialog） ====================
+ * 出参 `selectedFilterIndex` 的**两条路**（Qt 6.8 语义，不许混写）：
+ *  - **GUI 路径**：只有 Accepted 才写出（qfiledialog.cpp:2146-2148
+ *    getOpenFileUrl / :2258-2260 getOpenFileUrls / :2489-2491
+ *    getSaveFileUrl 的 `*selectedFilter = ...` 全在
+ *    `if (execResult == QDialog::Accepted)` 内）⇒ **取消时调用方传入值
+ *    原样保留**（旧实现入口处无条件清零，取消即丢传入值，已根修）。
+ *    Qt 的 `QString *selectedFilter` 是「输入选中 + 输出回填」同一形参；
+ *    X 侧拆成 initialFilter 入参 + int* 下标出参（形状差异），输入语义
+ *    在构造后、exec 前应用（同 :2143-2144 / :2255-2256 / :2486-2487）。
+ *  - **无 GUI 桩路径**（无 XGuiApplication，见 .c 的 xff_guiReady）：
+ *    维持本库自有约定——返回空串/空列表，`selectedFilterIndex` 回填
+ *    （旧入口置 0；`_3`/`_4` 回填初始过滤器下标，未命中/未给 0）。桩路径
+ *    没有「用户取消」面，故不套用 Accepted 门。 */
 
 /**
  * @brief      获取单个打开文件名（对标 QFileDialog::getOpenFileName）。
- * @note       无 GUI 对话框环境：返回空串，selectedFilterIndex 置 0。
+ * @note       无 GUI 桩路径：返回空串，selectedFilterIndex 按桩约定置 0
+ *             （GUI 路径仅 Accepted 写出，取消保留调用方传入值；见节首注）。
  * @param      parent 父控件借用指针；可为 NULL。
  * @param      caption 对话框标题；可为 NULL。
  * @param      dir 起始目录；可为 NULL。
  * @param      filter 名称过滤器；可为 NULL。
- * @param      selectedFilterIndex 输出：选中的过滤器下标（可为 NULL）。
+ * @param      selectedFilterIndex 输出：选中的过滤器下标（**仅 GUI 路径
+ *             Accepted 写出**；取消保留调用方传入值；无 GUI 桩路径按节首
+ *             桩约定回填；可为 NULL）。
  * @return     新建的 XString，调用方拥有，须 XClassDelete。
  */
 XString* XFileDialog_getOpenFileName(XWidget* parent, const XString* caption,
@@ -662,25 +1008,100 @@ XString* XFileDialog_getOpenFileName(XWidget* parent, const XString* caption,
                                      int* selectedFilterIndex);
 /**
  * @brief      获取单个打开文件名（UTF-8 重载）。
- * @note       无 GUI 对话框环境：返回空串，selectedFilterIndex 置 0。
+ * @note       无 GUI 桩路径：返回空串，selectedFilterIndex 按桩约定置 0
+ *             （GUI 路径仅 Accepted 写出，取消保留调用方传入值；见节首注）。
  * @param      parent 父控件借用指针；可为 NULL。
  * @param      caption 对话框标题（UTF-8）；可为 NULL。
  * @param      dir 起始目录（UTF-8）；可为 NULL。
  * @param      filter 名称过滤器（UTF-8）；可为 NULL。
- * @param      selectedFilterIndex 输出：选中的过滤器下标（可为 NULL）。
+ * @param      selectedFilterIndex 输出：选中的过滤器下标（**仅 GUI 路径
+ *             Accepted 写出**；取消保留调用方传入值；无 GUI 桩路径按节首
+ *             桩约定回填；可为 NULL）。
  * @return     新建的 XString，调用方拥有，须 XClassDelete。
  */
 XString* XFileDialog_getOpenFileName_2(XWidget* parent, const char* caption,
                                        const char* dir, const char* filter,
                                        int* selectedFilterIndex);
 /**
- * @brief      获取多个打开文件名（对标 QFileDialog::getOpenFileNames）。
- * @note       无 GUI 对话框环境：返回空列表，selectedFilterIndex 置 0。
+ * @brief      获取单个打开文件名（带初始选中过滤器重载）。
+ * @details    补齐 Qt 静态入口 `QString *selectedFilter` 的**输入**语义
+ *             （qfiledialog.cpp:2143-2144：非空即
+ *             `dialog->selectNameFilter(*selectedFilter)`，建框后、exec
+ *             前应用）：旧 `_2` 只能回填下标、不能指定初始选中。
+ *             initialFilter 不在 filter 拆分列表内时不改变选中（同
+ *             `XFileDialog_selectNameFilter` 的 findText 判定）。
+ * @note       `outDialog` 为可选回执（**非 Qt API**，对齐测试/诊断用）：
+ *             **仅无 GUI 桩路径**（无 XGuiApplication，见 .c 的
+ *             xff_guiReady）回传按本入口参数构建的临时实例——未 exec、
+ *             未装配控件树，调用方拥有，须 XClassDelete；GUI 路径实例
+ *             已在 exec 后回收，`*outDialog` 恒 NULL。可为 NULL（不关心）。
+ *             无 GUI 桩路径：返回空串，selectedFilterIndex 回填初始过滤器
+ *             在列表中的下标（未命中 0）——桩路径自有约定；GUI 路径仅
+ *             Accepted 写出，**取消保留调用方传入值**。
  * @param      parent 父控件借用指针；可为 NULL。
  * @param      caption 对话框标题；可为 NULL。
  * @param      dir 起始目录；可为 NULL。
  * @param      filter 名称过滤器；可为 NULL。
- * @param      selectedFilterIndex 输出：选中的过滤器下标（可为 NULL）。
+ * @param      initialFilter 初始选中过滤器；NULL/空串不改变首条缺省。
+ * @param      selectedFilterIndex 输出：选中的过滤器下标（**仅 GUI 路径
+ *             Accepted 写出**；取消保留调用方传入值；无 GUI 桩路径按节首
+ *             桩约定回填；可为 NULL）。
+ * @param      outDialog 可选：无 GUI 桩路径临时实例回执（见 @note）。
+ * @return     新建的 XString，调用方拥有，须 XClassDelete。
+ */
+XString* XFileDialog_getOpenFileName_3(XWidget* parent, const XString* caption,
+                                       const XString* dir, const XString* filter,
+                                       const XString* initialFilter,
+                                       int* selectedFilterIndex,
+                                       XFileDialog** outDialog);
+/**
+ * @brief      获取单个打开文件名（带初始过滤器与选项重载）。
+ * @details    补齐 Qt 静态入口 `Options` 形参：Qt `getOpenFileName` /
+ *             `getOpenFileUrl` 收 `options` 后填入 `QFileDialogArgs`
+ *             （qfiledialog.cpp:2083-2100 / :2129-2150，args.options 在
+ *             :361-369 落实），旧 X 静态打开入口把 options 硬编码 0 ⇒
+ *             `ReadOnly`/`HideNameFilterDetails`/`DontUseNativeDialog`
+ *             无法从便捷函数下发。本重载把 options 原样交给对话框
+ *             （GUI 路径 `xff_buildDialog`、无 GUI 桩路径
+ *             `xfiledialog_tempSetup` 均走 `XFileDialog_setOptions`，
+ *             建框后、exec 前生效），与已带 options 的
+ *             `XFileDialog_getSaveFileName_3` 对称。
+ * @note       `_3` 签名与行为不变（继续硬传 0）；本重载是纯增量入口。
+ *             其余口径同 `XFileDialog_getOpenFileName_3`：无 GUI 桩路径
+ *             返回空串，selectedFilterIndex 回填初始过滤器在列表中的
+ *             下标（未命中/未给 0）；GUI 路径仅 Accepted 写出（取消保留
+ *             调用方传入值）。`outDialog` 仅无 GUI 桩路径回传临时
+ *             实例（调用方拥有，须 XClassDelete），GUI 路径恒 NULL，可为
+ *             NULL。
+ * @param      parent 父控件借用指针；可为 NULL。
+ * @param      caption 对话框标题；可为 NULL。
+ * @param      dir 起始目录；可为 NULL。
+ * @param      filter 名称过滤器；可为 NULL。
+ * @param      initialFilter 初始选中过滤器；NULL/空串不改变首条缺省。
+ * @param      options 选项位集（如 ReadOnly/DontUseNativeDialog）；exec 前生效。
+ * @param      selectedFilterIndex 输出：选中的过滤器下标（**仅 GUI 路径
+ *             Accepted 写出**；取消保留调用方传入值；无 GUI 桩路径按节首
+ *             桩约定回填；可为 NULL）。
+ * @param      outDialog 可选：无 GUI 桩路径临时实例回执（见 @note）。
+ * @return     新建的 XString，调用方拥有，须 XClassDelete。
+ */
+XString* XFileDialog_getOpenFileName_4(XWidget* parent, const XString* caption,
+                                       const XString* dir, const XString* filter,
+                                       const XString* initialFilter,
+                                       XFileDialogOptions options,
+                                       int* selectedFilterIndex,
+                                       XFileDialog** outDialog);
+/**
+ * @brief      获取多个打开文件名（对标 QFileDialog::getOpenFileNames）。
+ * @note       无 GUI 桩路径：返回空列表，selectedFilterIndex 按桩约定置 0
+ *             （GUI 路径仅 Accepted 写出，取消保留调用方传入值；见节首注）。
+ * @param      parent 父控件借用指针；可为 NULL。
+ * @param      caption 对话框标题；可为 NULL。
+ * @param      dir 起始目录；可为 NULL。
+ * @param      filter 名称过滤器；可为 NULL。
+ * @param      selectedFilterIndex 输出：选中的过滤器下标（**仅 GUI 路径
+ *             Accepted 写出**；取消保留调用方传入值；无 GUI 桩路径按节首
+ *             桩约定回填；可为 NULL）。
  * @return     新建的 XStringList，调用方拥有，须 XClassDelete。
  */
 XStringList* XFileDialog_getOpenFileNames(XWidget* parent, const XString* caption,
@@ -688,25 +1109,59 @@ XStringList* XFileDialog_getOpenFileNames(XWidget* parent, const XString* captio
                                           int* selectedFilterIndex);
 /**
  * @brief      获取多个打开文件名（UTF-8 重载）。
- * @note       无 GUI 对话框环境：返回空列表，selectedFilterIndex 置 0。
+ * @note       无 GUI 桩路径：返回空列表，selectedFilterIndex 按桩约定置 0
+ *             （GUI 路径仅 Accepted 写出，取消保留调用方传入值；见节首注）。
  * @param      parent 父控件借用指针；可为 NULL。
  * @param      caption 对话框标题（UTF-8）；可为 NULL。
  * @param      dir 起始目录（UTF-8）；可为 NULL。
  * @param      filter 名称过滤器（UTF-8）；可为 NULL。
- * @param      selectedFilterIndex 输出：选中的过滤器下标（可为 NULL）。
+ * @param      selectedFilterIndex 输出：选中的过滤器下标（**仅 GUI 路径
+ *             Accepted 写出**；取消保留调用方传入值；无 GUI 桩路径按节首
+ *             桩约定回填；可为 NULL）。
  * @return     新建的 XStringList，调用方拥有，须 XClassDelete。
  */
 XStringList* XFileDialog_getOpenFileNames_2(XWidget* parent, const char* caption,
                                             const char* dir, const char* filter,
                                             int* selectedFilterIndex);
 /**
- * @brief      获取保存文件名（对标 QFileDialog::getSaveFileName）。
- * @note       无 GUI 对话框环境：返回空串，selectedFilterIndex 置 0。
+ * @brief      获取多个打开文件名（带初始选中过滤器重载）。
+ * @details    补齐 Qt 静态入口 `QString *selectedFilter` 的输入语义
+ *             （qfiledialog.cpp:2255-2256：建框后、exec 前非空即
+ *             `selectNameFilter`）。其余行为与
+ *             `XFileDialog_getOpenFileNames` 完全一致（ExistingFiles 真
+ *             多选弹窗；无 GUI 环境返回空列表）。
+ * @note       `outDialog` 语义与 `XFileDialog_getOpenFileName_3` 同
+ *             （仅无 GUI 桩路径回传临时实例，调用方拥有须 XClassDelete；
+ *             GUI 路径恒 NULL）；可为 NULL。
  * @param      parent 父控件借用指针；可为 NULL。
  * @param      caption 对话框标题；可为 NULL。
  * @param      dir 起始目录；可为 NULL。
  * @param      filter 名称过滤器；可为 NULL。
- * @param      selectedFilterIndex 输出：选中的过滤器下标（可为 NULL）。
+ * @param      initialFilter 初始选中过滤器；NULL/空串不改变首条缺省。
+ * @param      selectedFilterIndex 输出：选中的过滤器下标（**仅 GUI 路径
+ *             Accepted 写出**；取消保留调用方传入值；无 GUI 桩路径按节首
+ *             桩约定回填；可为 NULL）。
+ * @param      outDialog 可选：无 GUI 桩路径临时实例回执（见 @note）。
+ * @return     新建的 XStringList，调用方拥有，须 XClassDelete。
+ */
+XStringList* XFileDialog_getOpenFileNames_3(XWidget* parent,
+                                            const XString* caption,
+                                            const XString* dir,
+                                            const XString* filter,
+                                            const XString* initialFilter,
+                                            int* selectedFilterIndex,
+                                            XFileDialog** outDialog);
+/**
+ * @brief      获取保存文件名（对标 QFileDialog::getSaveFileName）。
+ * @note       无 GUI 桩路径：返回空串，selectedFilterIndex 按桩约定置 0
+ *             （GUI 路径仅 Accepted 写出，取消保留调用方传入值；见节首注）。
+ * @param      parent 父控件借用指针；可为 NULL。
+ * @param      caption 对话框标题；可为 NULL。
+ * @param      dir 起始目录；可为 NULL。
+ * @param      filter 名称过滤器；可为 NULL。
+ * @param      selectedFilterIndex 输出：选中的过滤器下标（**仅 GUI 路径
+ *             Accepted 写出**；取消保留调用方传入值；无 GUI 桩路径按节首
+ *             桩约定回填；可为 NULL）。
  * @return     新建的 XString，调用方拥有，须 XClassDelete。
  */
 XString* XFileDialog_getSaveFileName(XWidget* parent, const XString* caption,
@@ -714,17 +1169,59 @@ XString* XFileDialog_getSaveFileName(XWidget* parent, const XString* caption,
                                      int* selectedFilterIndex);
 /**
  * @brief      获取保存文件名（UTF-8 重载）。
- * @note       无 GUI 对话框环境：返回空串，selectedFilterIndex 置 0。
+ * @note       无 GUI 桩路径：返回空串，selectedFilterIndex 按桩约定置 0
+ *             （GUI 路径仅 Accepted 写出，取消保留调用方传入值；见节首注）。
  * @param      parent 父控件借用指针；可为 NULL。
  * @param      caption 对话框标题（UTF-8）；可为 NULL。
  * @param      dir 起始目录（UTF-8）；可为 NULL。
  * @param      filter 名称过滤器（UTF-8）；可为 NULL。
- * @param      selectedFilterIndex 输出：选中的过滤器下标（可为 NULL）。
+ * @param      selectedFilterIndex 输出：选中的过滤器下标（**仅 GUI 路径
+ *             Accepted 写出**；取消保留调用方传入值；无 GUI 桩路径按节首
+ *             桩约定回填；可为 NULL）。
  * @return     新建的 XString，调用方拥有，须 XClassDelete。
  */
 XString* XFileDialog_getSaveFileName_2(XWidget* parent, const char* caption,
                                        const char* dir, const char* filter,
                                        int* selectedFilterIndex);
+/**
+ * @brief      获取保存文件名（带初始过滤器与选项重载）。
+ * @details    对齐 Qt 6.8 `getSaveFileUrl` 的静态装配顺序
+ *             （qfiledialog.cpp:2468-2495：构造时 `args.options=options`、
+ *             建框后 `setAcceptMode(AcceptSave)`，再对非空 selectedFilter
+ *             调 `selectNameFilter`，最后 exec）：
+ *             - `initialFilter` 补齐 `QString *selectedFilter` 的**输入**
+ *               选中（旧 `_2` 仅回填下标）；
+ *             - `options` 补齐 Qt `Options` 形参——其中
+ *               `XFileDialog_DontConfirmOverwrite` 已被 accept 消费
+ *               （.c 的 XFileDialog_accept AnyFile 分支），旧静态入口
+ *               硬编码 0 ⇒ 无法从便捷函数关闭覆盖确认；本重载原样传给
+ *               对话框（exec 前生效）。
+ * @note       其余口径同 `XFileDialog_getSaveFileName`（dir 可含文件名：
+ *             非现存路径按「父目录 + 预填名」拆分）。无 GUI 桩路径：
+ *             返回空串，selectedFilterIndex 回填初始过滤器在列表
+ *             中的下标（未命中/未给 0）；GUI 路径仅 Accepted 写出
+ *             （**取消保留调用方传入值**）。
+ *             `outDialog` 语义与 `XFileDialog_getOpenFileName_3` 同（仅
+ *             无 GUI 桩路径回传临时实例，调用方拥有须 XClassDelete；
+ *             GUI 路径恒 NULL）；可为 NULL。
+ * @param      parent 父控件借用指针；可为 NULL。
+ * @param      caption 对话框标题；可为 NULL。
+ * @param      dir 起始目录或完整保存路径；可为 NULL。
+ * @param      filter 名称过滤器；可为 NULL。
+ * @param      initialFilter 初始选中过滤器；NULL/空串不改变首条缺省。
+ * @param      options 选项位集（如 DontConfirmOverwrite）；exec 前生效。
+ * @param      selectedFilterIndex 输出：选中的过滤器下标（**仅 GUI 路径
+ *             Accepted 写出**；取消保留调用方传入值；无 GUI 桩路径按节首
+ *             桩约定回填；可为 NULL）。
+ * @param      outDialog 可选：无 GUI 桩路径临时实例回执（见 @note）。
+ * @return     新建的 XString，调用方拥有，须 XClassDelete。
+ */
+XString* XFileDialog_getSaveFileName_3(XWidget* parent, const XString* caption,
+                                       const XString* dir, const XString* filter,
+                                       const XString* initialFilter,
+                                       XFileDialogOptions options,
+                                       int* selectedFilterIndex,
+                                       XFileDialog** outDialog);
 /**
  * @brief      获取已存在目录（对标 QFileDialog::getExistingDirectory）。
  * @note       无 GUI 对话框环境：返回空串。
@@ -756,7 +1253,9 @@ XString* XFileDialog_getExistingDirectory_2(XWidget* parent, const char* caption
  * @param      caption 对话框标题；可为 NULL。
  * @param      dir 起始目录；可为 NULL。
  * @param      filter 名称过滤器；可为 NULL。
- * @param      selectedFilterIndex 输出：选中的过滤器下标（可为 NULL）。
+ * @param      selectedFilterIndex 输出：选中的过滤器下标（**仅 GUI 路径
+ *             Accepted 写出**；取消保留调用方传入值；无 GUI 桩路径按节首
+ *             桩约定回填；可为 NULL）。
  * @return     新建的 XString，调用方拥有，须 XClassDelete。
  */
 XString* XFileDialog_getOpenFileUrl(XWidget* parent, const XString* caption,
@@ -769,7 +1268,9 @@ XString* XFileDialog_getOpenFileUrl(XWidget* parent, const XString* caption,
  * @param      caption 对话框标题（UTF-8）；可为 NULL。
  * @param      dir 起始目录（UTF-8）；可为 NULL。
  * @param      filter 名称过滤器（UTF-8）；可为 NULL。
- * @param      selectedFilterIndex 输出：选中的过滤器下标（可为 NULL）。
+ * @param      selectedFilterIndex 输出：选中的过滤器下标（**仅 GUI 路径
+ *             Accepted 写出**；取消保留调用方传入值；无 GUI 桩路径按节首
+ *             桩约定回填；可为 NULL）。
  * @return     新建的 XString，调用方拥有，须 XClassDelete。
  */
 XString* XFileDialog_getOpenFileUrl_2(XWidget* parent, const char* caption,
@@ -784,7 +1285,9 @@ XString* XFileDialog_getOpenFileUrl_2(XWidget* parent, const char* caption,
  * @param      caption 对话框标题；可为 NULL。
  * @param      dir 起始目录或完整保存路径；可为 NULL。
  * @param      filter 名称过滤器；可为 NULL。
- * @param      selectedFilterIndex 输出：选中的过滤器下标（可为 NULL）。
+ * @param      selectedFilterIndex 输出：选中的过滤器下标（**仅 GUI 路径
+ *             Accepted 写出**；取消保留调用方传入值；无 GUI 桩路径按节首
+ *             桩约定回填；可为 NULL）。
  * @return     新建的 XString，调用方拥有，须 XClassDelete。
  */
 XString* XFileDialog_getSaveFileUrl(XWidget* parent, const XString* caption,
@@ -797,7 +1300,9 @@ XString* XFileDialog_getSaveFileUrl(XWidget* parent, const XString* caption,
  * @param      caption 对话框标题（UTF-8）；可为 NULL。
  * @param      dir 起始目录或完整保存路径（UTF-8）；可为 NULL。
  * @param      filter 名称过滤器（UTF-8）；可为 NULL。
- * @param      selectedFilterIndex 输出：选中的过滤器下标（可为 NULL）。
+ * @param      selectedFilterIndex 输出：选中的过滤器下标（**仅 GUI 路径
+ *             Accepted 写出**；取消保留调用方传入值；无 GUI 桩路径按节首
+ *             桩约定回填；可为 NULL）。
  * @return     新建的 XString，调用方拥有，须 XClassDelete。
  */
 XString* XFileDialog_getSaveFileUrl_2(XWidget* parent, const char* caption,
@@ -836,7 +1341,9 @@ XString* XFileDialog_getExistingDirectoryUrl_2(XWidget* parent,
  * @param      caption 对话框标题；可为 NULL。
  * @param      dir 起始目录；可为 NULL。
  * @param      filter 名称过滤器；可为 NULL。
- * @param      selectedFilterIndex 输出：选中的过滤器下标（可为 NULL）。
+ * @param      selectedFilterIndex 输出：选中的过滤器下标（**仅 GUI 路径
+ *             Accepted 写出**；取消保留调用方传入值；无 GUI 桩路径按节首
+ *             桩约定回填；可为 NULL）。
  * @return     新建的 XStringList，调用方拥有，须 XClassDelete。
  */
 XStringList* XFileDialog_getOpenFileUrls(XWidget* parent,
@@ -851,7 +1358,9 @@ XStringList* XFileDialog_getOpenFileUrls(XWidget* parent,
  * @param      caption 对话框标题（UTF-8）；可为 NULL。
  * @param      dir 起始目录（UTF-8）；可为 NULL。
  * @param      filter 名称过滤器（UTF-8）；可为 NULL。
- * @param      selectedFilterIndex 输出：选中的过滤器下标（可为 NULL）。
+ * @param      selectedFilterIndex 输出：选中的过滤器下标（**仅 GUI 路径
+ *             Accepted 写出**；取消保留调用方传入值；无 GUI 桩路径按节首
+ *             桩约定回填；可为 NULL）。
  * @return     新建的 XStringList，调用方拥有，须 XClassDelete。
  */
 XStringList* XFileDialog_getOpenFileUrls_2(XWidget* parent,

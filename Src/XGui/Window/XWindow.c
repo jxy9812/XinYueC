@@ -80,6 +80,11 @@
 struct XWindowPrivate
 {
     XString* m_title;                   /**< 窗口标题；对象拥有。 */
+    XString* m_iconText;                /**< 窗口图标文本（EWMH
+                                             _NET_WM_ICON_NAME 的 XWindow 侧
+                                             镜像，对标 QXcbWindow::
+                                             setWindowIconText 的平台属性；
+                                             对象拥有；NULL=未设置）。 */
     XString* m_filePath;                /**< 文件路径；对象拥有。 */
     XIcon* m_icon;                      /**< 窗口图标；对象拥有，可为 NULL。 */
 #if XCURSOR_ON
@@ -362,6 +367,10 @@ static void XWindow_releasePrivateData(XWindow* self, bool keepAccessibleRoot)
     if (data->m_title) {
         XClassDelete((XClass*)data->m_title);
         data->m_title = NULL;
+    }
+    if (data->m_iconText) {
+        XClassDelete((XClass*)data->m_iconText);
+        data->m_iconText = NULL;
     }
     if (data->m_filePath) {
         XClassDelete((XClass*)data->m_filePath);
@@ -695,6 +704,7 @@ static void VXWindow_copy(XWindow* self, const XWindow* other)
     XWindowPrivate* source;
     XRegion copiedMask;
     XString* copiedTitle = NULL;
+    XString* copiedIconText = NULL;
     XString* copiedFilePath = NULL;
     XIcon* copiedIcon = NULL;
 #if XCURSOR_ON
@@ -714,6 +724,8 @@ static void VXWindow_copy(XWindow* self, const XWindow* other)
     XRegion_init(&copiedMask);
     copiedTitle = XWindow_copyString(source->m_title);
     if (source->m_title && !copiedTitle) goto copy_failed;
+    copiedIconText = XWindow_copyString(source->m_iconText);
+    if (source->m_iconText && !copiedIconText) goto copy_failed;
     copiedFilePath = XWindow_copyString(source->m_filePath);
     if (source->m_filePath && !copiedFilePath) goto copy_failed;
     copiedIcon = XWindow_copyIcon(source->m_icon);
@@ -736,6 +748,8 @@ static void VXWindow_copy(XWindow* self, const XWindow* other)
     target->m_mask = copiedMask;
     target->m_title = copiedTitle;
     copiedTitle = NULL;
+    target->m_iconText = copiedIconText;
+    copiedIconText = NULL;
     target->m_filePath = copiedFilePath;
     copiedFilePath = NULL;
     target->m_icon = copiedIcon;
@@ -795,6 +809,7 @@ static void VXWindow_copy(XWindow* self, const XWindow* other)
 
 copy_failed:
     if (copiedTitle) XClassDelete((XClass*)copiedTitle);
+    if (copiedIconText) XClassDelete((XClass*)copiedIconText);
     if (copiedFilePath) XClassDelete((XClass*)copiedFilePath);
     if (copiedIcon) XClassDelete(copiedIcon);
 #if XCURSOR_ON
@@ -947,6 +962,12 @@ void XWindow_createHandle(XWindow* self)
             /* 初始标题同步（后端 create 内已兜底，这里按公共层状态再同步，
                保证 create 之后用户先 setTitle 的时序正确）。 */
             XPlatformNativeWindow_setTitle(self, data->m_title);
+            /* 初始图标文本同步（对标 Qt qwidget.cpp:1233-1234
+               QWidgetPrivate::create 在平台窗创建后补推已存 iconText）：
+               create 之前 setWindowIconText 的调用只存值，此处补落地。 */
+            if (data->m_iconText)
+                XPlatformNativeWindow_setWindowIconText(self,
+                                                        data->m_iconText);
             /* 初始图标同步（同 setTitle 时序口径：create 之前已 setIcon
                的在此补落地，供 WM 任务栏/Alt-Tab 取用；无图标跳过免
                属性 churn——清属性语义由 setIcon(NULL) 显式触发）。 */
@@ -1267,6 +1288,45 @@ void XWindow_setTitle_2(XWindow* self, const char* title)
     XString* value = title ? XString_create_utf8(title) : NULL;
     if (title && !value) return;
     XWindow_setTitle(self, value);
+    if (value) XClassDelete((XClass*)value);
+}
+
+/* ==================== 图标文本（EWMH _NET_WM_ICON_NAME） ==================== */
+
+XString* XWindow_iconText(const XWindow* self)
+{
+    const XString* value = self && self->m_data
+                               ? self->m_data->m_iconText : NULL;
+    return value ? XString_create_copy(value) : XString_create();
+}
+
+void XWindow_setIconText(XWindow* self, const XString* iconText)
+{
+    XWindowPrivate* data;
+    const XString* old;
+    if (!self || !(data = self->m_data)) return;
+    old = data->m_iconText;
+    /* 同 setTitle：null 与空串按「都未设置」对待早退（值与旧值相等即
+       不重复下发）。 */
+    if ((old == NULL) == (iconText == NULL)) {
+        if (!old) return;
+        if (XString_equals(old, iconText, XChar_CaseSensitive)) return;
+    }
+    if (!XWindow_setString(&data->m_iconText, iconText)) return;
+#if XPLATFORMNATIVEWINDOW_ON
+    /* 对标 QXcbWindow::setWindowIconText（qxcbwindow.cpp:1339-1349）：窗口
+       已创建时把图标文本写平台属性 _NET_WM_ICON_NAME（UTF8_STRING）。
+       非 xcb 后端 no-op（Qt 非 xcb 构建同款）。 */
+    if (data->m_created && data->m_nativeWindowAttached)
+        XPlatformNativeWindow_setWindowIconText(self, data->m_iconText);
+#endif /* XPLATFORMNATIVEWINDOW_ON */
+}
+
+void XWindow_setIconText_2(XWindow* self, const char* iconText)
+{
+    XString* value = iconText ? XString_create_utf8(iconText) : NULL;
+    if (iconText && !value) return;
+    XWindow_setIconText(self, value);
     if (value) XClassDelete((XClass*)value);
 }
 

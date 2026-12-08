@@ -43,6 +43,7 @@
 #include "XStyle.h"
 #include "XStyleOption.h"
 #include "XMemory.h"
+#include "XMenu.h" /* 菜单 destroyed 自摘用例（借用指针生命周期）。 */
 
 #include <string.h>
 
@@ -405,3 +406,31 @@ XQ_TEST(XPushButton, mnemonicDisplayAndSizeHint)
 }
 
 #endif /* XGUI_ON && XWIDGET_ON && XABSTRACTBUTTON_ON && XPUSHBUTTON_ON */
+
+/**
+ * @brief 菜单先销毁 ⇒ 借用指针自摘（= Qt 的 QPointer<QMenu> 语义）。
+ * @details Qt 以 `QPointer<QMenu> menu;`（qpushbutton_p.h:55）持有菜单 ⇒ 菜单
+ *          先销毁时指针**自动置空**。X 侧原为裸借用指针且无自摘 ⇒ 菜单销毁后
+ *          `menu()` 返**悬垂指针**，且按下弹层路径
+ *          （`pushbutton_popupPressedSlot`）会解引用它 ⇒ 用-after-free。
+ * @note 〔2026-11-21 主线程 Qt 对齐〕新增 `pushbutton_menuDestroyedSlot` +
+ *       `XPushButton_setMenu` 的 destroyed 连接后，本用例锁住该语义。
+ */
+XQ_TEST(XPushButton, menuDestroyedSelfClears)
+{
+    XWidget* host = XWidget_create(NULL, 0);
+    XPushButton* button;
+    XMenu* menu;
+
+    XQ_REQUIRE(host != NULL);
+    button = XPushButton_create(host, 0);
+    XQ_REQUIRE(button != NULL);
+    menu = XMenu_create();
+    XQ_REQUIRE(menu != NULL);
+    XPushButton_setMenu(button, menu);
+    XQ_CHECK(XPushButton_menu(button) == menu);
+    /* 菜单先销毁 ⇒ 借用指针必须自摘（Qt QPointer 语义）。 */
+    XClassDelete((XClass*)menu);
+    XQ_CHECK(XPushButton_menu(button) == NULL);
+    XClassDelete((XClass*)host);
+}

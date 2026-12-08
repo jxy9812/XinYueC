@@ -32,7 +32,12 @@
  *             快捷键表只在 VXWidgetWindow_event → XWidget_dispatchKeyEvent
  *             这一段参与，直投控件（XObject_event_base）不经过它
  *             （与 XShortcutAlignTest.autoRepeatGuard 同一取证路径）。
- *             上下文用 ApplicationShortcut，不依赖焦点控件。
+ *             上下文用 ApplicationShortcut，不依赖焦点控件；但
+ *             **[2026-11-28 shortcut-context] Qt 6.8 correctWidgetContext
+ *             首闸是 `if (!active_window) return false;`
+ *             （qshortcut_widgets.cpp:103-104）**——宿主只 show 不够，
+ *             必须 activateWindow 让锚顶层带激活位，否则 match 恒 NULL、
+ *             派发链根本不进入快捷键分支（ws_createTop 已统一处理）。
  * @author     XinYueC 团队
  */
 
@@ -108,13 +113,20 @@ static XWidgetShortcutProbe* XWidgetShortcutProbe_create(void)
 
 /* ==================== 公共夹具 ==================== */
 
-/** @brief 建顶层控件并 show（惰性建桥接窗，按键要经它进快捷键派发）。 */
+/** @brief 建顶层控件并 show + activate（按键要经桥接窗进快捷键派发）。
+ *  @details [2026-11-28 shortcut-context] show 只建桥接窗；Qt 6.8
+ *           correctWidgetContext 先判 `if (!active_window) return false;`
+ *           （qshortcut_widgets.cpp:103-104）⇒ 还要 activateWindow 让锚
+ *           顶层带激活位。裸 qt-align 宿主无 XApplication/XGuiApplication
+ *           实例，活动窗事实源退到 XWidget_isActiveWindow(top)
+ *           （XShortcut.c 的 xshortcut_widgetContextAccepts 兜底同口径）。 */
 static XWidget* ws_createTop(void)
 {
     XWidget* top = XWidget_create(NULL, 0);
     if (!top) return NULL;
     XWidget_resize(top, 200, 120);
     XWidget_show(top);
+    XWidget_activateWindow(top);
     return top;
 }
 

@@ -106,20 +106,25 @@ static void demoUnsubscribe(void* userData, void* page)
    崩，App 起不来）。改为可写静态表；对外出口仍返回 const 指针
    （HsfVfdProvider_demo 的 const 契约不变）。 */
 static HsfVfdProvider kDemoProvider = {
-    /* m_userData */ NULL,               /* 懒创建后回填模拟源指针 */
-    demoDevice,
-    demoFaultText,
-    demoControlEnabled,
-    demoSetControlEnabled,
-    demoStart,
-    demoStop,
-    demoFreeStop,
-    demoJog,
-    NULL,          /* jogRelease：本地模拟回落 stop()。 */
-    demoSetFrequency,
-    demoResetFault,
-    demoSubscribe,
-    demoUnsubscribe
+    .m_userData = NULL,                /* 懒创建后回填模拟源指针 */
+    .device = demoDevice,
+    .faultText = demoFaultText,
+    .controlEnabled = demoControlEnabled,
+    .setControlEnabled = demoSetControlEnabled,
+    .start = demoStart,
+    .stop = demoStop,
+    .freeStop = demoFreeStop,
+    .jog = demoJog,
+    .jogRelease = NULL,     /* jogRelease：本地模拟回落 stop()。 */
+    .setFrequency = demoSetFrequency,
+    .resetFault = demoResetFault,
+    .subscribe = demoSubscribe,
+    .unsubscribe = demoUnsubscribe,
+    /* 远端扩展槽：本地模拟后端无此概念，恒 NULL（页面回落 device() 路径；
+     * 原位置初始化省略这三个尾字段，语义等同补零）。 */
+    .snapshot = NULL,
+    .caps = NULL,
+    .commandError = NULL
 };
 
 const HsfVfdProvider* HsfVfdProvider_demo(void)

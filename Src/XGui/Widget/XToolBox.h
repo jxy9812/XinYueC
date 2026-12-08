@@ -21,6 +21,11 @@
  *               Disabled 色组），与 Qt 的
  *               `enabled ? QIcon::Normal : QIcon::Disabled` 及
  *               `drawItemText(..., enabled, ...)` 同口径。
+ *               **局部刷新**（2026-11-22）：paintEvent 消费 PAINT 脏区
+ *               （页头行级跳过、内容区由子控件自绘），`setCurrentIndex`
+ *               只标新旧页头 + 两页内容区 + 其间页头位移带，
+ *               `setItemText/setItemIcon/setItemEnabled` 只标对应页头行；
+ *               增删页等结构变化仍整板标脏。
  *             页面控件所有权：addItem 后控件装进**本条目专属的 XScrollArea**
  *             （对标 qtoolbox.cpp:322-336 每页一只 QScrollArea ⇒ 页的
  *             parentWidget() 是滚动区 viewport，页内容超高时页内滚动），

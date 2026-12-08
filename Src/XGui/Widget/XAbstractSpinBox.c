@@ -44,6 +44,9 @@
 #include "XStyle.h"
 #include "XStyleOption.h"
 #include <limits.h>
+#include "XHoverEvent.h" /* 悬停事件族：QAbstractSpinBox::event 的 Hover*
+                          * 分支（qabstractspinbox.cpp:763-766）；不随
+                          * XWINDOWEVENT_ON 裁剪（Event 槽恒编译）。 */
 #if XWINDOWEVENT_ON
 #include "XWindowEvent.h"
 #endif /* XWINDOWEVENT_ON */
@@ -55,6 +58,9 @@
 #define XABSTRACTSPINBOX_REPEAT_RATE_MS 150
 /** @brief 加速连发间隔下限（Qt `effectiveSpinRepeatRate - acceleration >= 10`）。 */
 #define XABSTRACTSPINBOX_REPEAT_MIN_MS 10
+/** @brief 步进按钮列缺省宽度（无样式回退口径；与 XSpinBox.c 的
+ *         XSPINBOX_BUTTON_W 同值，非样式绘制几何同源）。 */
+#define XABSTRACTSPINBOX_BUTTON_W 16
 
 /* ==================== 前向声明 ==================== */
 static void  VXAbstractSpinBox_deinit(XClass* obj);
@@ -85,6 +91,8 @@ static void  VXAbstractSpinBox_closeEvent(XWidget* self, XEvent* event);
 static void  VXAbstractSpinBox_hideEvent(XWidget* self, XEvent* event);
 static void  VXAbstractSpinBox_showEvent(XWidget* self, XEvent* event);
 static void  VXAbstractSpinBox_mouseMoveEvent(XWidget* self, XEvent* event);
+static void  VXAbstractSpinBox_enterEvent(XWidget* self, XEvent* event);
+static void  VXAbstractSpinBox_leaveEvent(XWidget* self, XEvent* event);
 static void  VXAbstractSpinBox_timerEvent(XObject* self, XTimerEvent* event);
 
 /* ==================== 内部辅助 ==================== */
@@ -247,6 +255,103 @@ static int spinbox_styleHint(XAbstractSpinBox* self, int hint, int fallback)
 }
 #endif /* XSTYLE_ON */
 
+/* ==================== 悬停子控件（§B3） ==================== */
+
+/** @brief 按本地坐标刷新悬停子控件（实现见头文件契约）。
+ *  @details Qt 原文链路（6.8.3）：
+ *           - `QAbstractSpinBox::mouseMoveEvent` → `d->updateHoverControl(
+ *             pos)`（qabstractspinbox.cpp:1334），mousePressEvent 同
+ *             （:1362）；
+ *           - `updateHoverControl` = `style()->hitTestComplexControl(
+ *             CC_SpinBox, &opt, pos, q)`（qabstractspinbox.cpp:1415-1427 的
+ *             私有实现）；
+ *           - `initStyleOption` 未按下时 `option->activeSubControls =
+ *             d->hoverControl`（:1691-1695）——样式侧据此给被悬停的半步
+ *             提亮（styles/qfusionstyle.cpp:1928-1939）。
+ *           本框架的样式命中测试 VXCommonStyle_hitTestComplexControl 对
+ *           CC_SpinBox 的子控件序是 Up→Down→Frame→EditField
+ *           （XCommonStyle.c，与 qcommonstyle.cpp:3991-4004 的
+ *           hitTestComplexControl CC_SpinBox 分支同序——`while (ctrl <=
+ *           SC_SpinBoxEditField) { ... ctrl <<= 1; }`）；Qt 的
+ *           SC_SpinBoxFrame 矩形是**整个 rect**（qcommonstyle.cpp:4203-
+ *           4238），故 Frame 之后永远命中，EditField 到不了——这里在
+ *           「样式给出 Frame/None」时再按 SC_SpinBoxEditField 矩形补判
+ *           一次，把编辑区也跟踪起来（编辑区**只跟踪不画**：Qt 6.8
+ *           Fusion 没有编辑区悬停视觉）。 */
+void XAbstractSpinBox_updateHoverControl(XAbstractSpinBox* self, int x, int y)
+{
+    uint32_t hover = 0;
+    int w;
+    int h;
+    if (!self) return;
+    w = XWidget_width((XWidget*)self);
+    h = XWidget_height((XWidget*)self);
+    if (w > 0 && h > 0 && x >= 0 && y >= 0 && x < w && y < h) {
+        bool styled = false;
+        bool buttons = self->m_buttonSymbols !=
+                       (uint8_t)XAbstractSpinBoxButtonSymbols_NoButtons;
+        XRect field;
+        XRect_init(&field, 0, 0, 0, 0);
+#if XSTYLE_ON
+        {
+            XStyle* st = XWidget_style((const XWidget*)self);
+            if (st) {
+                XStyleOption opt;
+                int hit;
+                styled = true;
+                XStyleOption_init(&opt, XStyleCC_SpinBox);
+                XRect_init(&opt.m_rect, 0, 0, w, h);
+                opt.m_state = XWidget_isEnabled((XWidget*)self)
+                    ? (uint32_t)XStyleState_Enabled : 0;
+                opt.m_spinFrame = self->m_frame;
+                opt.m_spinSymbols = self->m_buttonSymbols;
+                hit = XStyle_hitTestComplexControl_base(
+                    st, XStyleCC_SpinBox, &opt, x, y, (const XWidget*)self);
+                if (hit == (int)XStyleSC_SpinBoxUp)
+                    hover = (uint32_t)XStyleSC_SpinBoxUp;
+                else if (hit == (int)XStyleSC_SpinBoxDown)
+                    hover = (uint32_t)XStyleSC_SpinBoxDown;
+                else if (buttons) {
+                    field = XStyle_subControlRect_base(
+                        st, XStyleCC_SpinBox, &opt,
+                        XStyleSC_SpinBoxEditField, (const XWidget*)self);
+                }
+            }
+        }
+#endif /* XSTYLE_ON */
+        if (!styled) {
+            /* 无样式回退：与 XSpinBox 非样式绘制几何一致（右端 16px
+             * 步进列、上下各半；其余为编辑区）。 */
+            if (buttons && x >= w - XABSTRACTSPINBOX_BUTTON_W)
+                hover = (y < h / 2) ? (uint32_t)XStyleSC_SpinBoxUp
+                                    : (uint32_t)XStyleSC_SpinBoxDown;
+            else
+                hover = (uint32_t)XStyleSC_SpinBoxEditField;
+        } else if (hover == 0 && buttons &&
+                   field.width > 0 && field.height > 0 &&
+                   XRect_contains(&field, x, y)) {
+            hover = (uint32_t)XStyleSC_SpinBoxEditField;
+        }
+    }
+    if (hover != self->m_hoverSubControl) {
+        self->m_hoverSubControl = hover;
+        XWidget_update((XWidget*)self);
+    }
+}
+
+uint32_t XAbstractSpinBox_hoverControl(const XAbstractSpinBox* self)
+{
+    if (!self) return 0;
+    /* 悬停子控件完全由悬停事件族驱动（VXAbstractSpinBox_event 的 HOVER_*
+     * 分支，与 Qt QAbstractSpinBox::event 同构，qabstractspinbox.cpp:
+     * 763-766）。B3 批的「内嵌行编辑 UnderMouse」权宜闸已撤除：框架在
+     * 指针移动派发路径上按 WA_Hover 父链扇出 HoverMove（XWidget.c
+     * xwidget_dispatchHoverMove，对标 qapplication.cpp:2788-2806），指针
+     * 落在内嵌编辑框上时微调框照样收到带坐标的悬停更新，不再需要借用
+     * 子编辑框的 UnderMouse 推断「微调框是否仍被悬停」。 */
+    return self->m_hoverSubControl;
+}
+
 /** @brief 连发重复间隔（ms；样式 SH_SpinBox_ClickAutoRepeatRate）。 */
 static int spinbox_repeatRate(XAbstractSpinBox* self)
 {
@@ -367,6 +472,9 @@ static XLineEdit* spinbox_createDefaultLineEdit(XAbstractSpinBox* self)
     XObject_connect_2((XObject*)edit,
                       (size_t)XLineEdit_editingFinished_signal(edit),
                       spinbox_forwardEditingFinished);
+    /* 〔2026-11-21 主线程 Qt 对齐〕装事件过滤器，让 **Return/Enter 只由容器
+     * 结算一次**（详见 VXAbstractSpinBox_eventFilter 的说明）。 */
+    XObject_installEventFilter((XObject*)edit, (XObject*)self);
     /* 对标 Qt QAbstractSpinBoxPrivate::init 的
        d->edit->setFocusProxy(q)（qabstractspinbox.cpp:691）：容器注册
        焦点代理指向内嵌编辑框。修复「SpinBox 聚焦无可见指示」第一段：
@@ -390,13 +498,80 @@ static void spinbox_forwardEditingFinished(XObject* sender, XVarList* args)
     if (!sender) return;
     self = (XAbstractSpinBox*)XWidget_parentWidget((XWidget*)sender);
     /* sender 即内嵌编辑框；parent 即本控件 */
-    if (self)
-        spinbox_emitVoidSignal(
-            self, (size_t)XAbstractSpinBox_editingFinished_signal(self));
+    if (!self) return;
+    /* 〔2026-11-21〕失焦路径的一次性抑制：事件过滤器已在 FOCUS_OUT 时按
+       Qt 口径（qabstractspinbox.cpp:1188-1196）结算并发过 editingFinished
+       ⇒ 这里若再发就是双发（编辑框自身的失焦门禁是「编辑过才提交」，
+       编辑过时会走到这里）。每次只抑制紧接着的那一发。 */
+    if (self->m_suppressForwardFinished) {
+        self->m_suppressForwardFinished = 0;
+        return;
+    }
+    spinbox_emitVoidSignal(
+        self, (size_t)XAbstractSpinBox_editingFinished_signal(self));
 }
 
 /* [死码清理] spinbox_strdup/spinbox_strfree 已删除：与 XSpinBox.c 活本
  * 同体而本文件零调用（审计清单）。 */
+
+/**
+ * @brief      内嵌编辑框事件过滤器：让 **Return/Enter 只由容器结算一次**。
+ * @details    对标 Qt 的结构：Qt 的焦点代理方向是
+ *             `d->edit->setFocusProxy(this)`（qabstractspinbox.cpp:691）
+ *             ⇒ **焦点停在容器上**，回车直奔 `QAbstractSpinBox::keyPressEvent`
+ *             （:1045-1053：clearUndo → interpret → selectAll →
+ *             `event->ignore()` → `emit editingFinished()` →
+ *             `emit d->edit->returnPressed()`）⇒ 行编辑**根本看不到该键**
+ *             ⇒ 各信号恰 1 次。
+ *             本库的焦点代理方向相反（容器代理到编辑框、焦点落编辑框，
+ *             XAbstractSpinBox.c:482 已登记）⇒ 编辑框先拿到回车 ⇒ 控制器
+ *             accepted → 壳 editingFinished → 转发槽发**第 1 次**；随后
+ *             事件 ignore 沿父链上抛 ⇒ 容器 Return 分支再发**第 2 次**。
+ *             **修法**：在这里把「交给编辑框的那一次投递」吃掉（返回 true）
+ *             并**显式 ignore**（不置 accepted）⇒ 编辑框不处理、不发射，
+ *             而 `XWidget_dispatchKeyEvent` 的父链上抛（判据是
+ *             `XEvent_isAccepted`）继续把事件送到容器 ⇒ 容器的 Return 分支
+ *             做完整结算，各信号恰 1 次；容器那边同样 ignore ⇒ 继续上抛
+ *             （对话框默认按钮等依赖该传播，与 Qt 一致）。
+ * @note   只拦 KEY_PRESS 的 Return/Enter，其余键一律放行（返回 false）。
+ */
+static bool VXAbstractSpinBox_eventFilter(XObject* self, XObject* watched,
+                                          XEvent* event)
+{
+    XAbstractSpinBox* spin = (XAbstractSpinBox*)self;
+    if (!spin || !watched || !event) return false;
+    if (watched != (XObject*)spin->m_lineEdit) return false;
+    /* 〔2026-11-21 追加：失焦口径〕本库焦点落在**内嵌编辑框** ⇒ 焦点切走时
+       FOCUS_OUT 只到编辑框、**容器收不到**（实测：容器 focusOutEvent 的
+       无条件发射形同虚设 ⇒ 未编辑过时一发都不发）。Qt 是在
+       `QAbstractSpinBox::focusOutEvent`（qabstractspinbox.cpp:1188-1196）
+       里**无条件** `emit editingFinished()`，而 QLineEdit 自己的失焦发射
+       有 `d->edited` 门禁（qlineedit.cpp:1955-1960）——两者口径不同正是
+       矩阵该行残留偏差的实质。
+       修法：在过滤器里按 Qt 容器口径做完整结算并发**一发**，置一次性
+       抑制位挡住编辑框转发槽紧随其后的那一发（编辑过时才会出现），
+       然后**不消费**事件（返回 false）让编辑框仍做自己的 UI 收尾
+       （取消选择、停光标闪烁）。 */
+    if (XEvent_type(event) == XEVENT_TYPE_FOCUS_OUT) {
+        spinbox_resetButtons(spin);
+        XAbstractSpinBox_interpretText(spin);
+        XAbstractSpinBox_updateEdit_base(spin);
+        spin->m_suppressForwardFinished = 1;
+        spinbox_emitVoidSignal(
+            spin, (size_t)XAbstractSpinBox_editingFinished_signal(spin));
+        return false;
+    }
+    if (XEvent_type(event) != XEVENT_TYPE_KEY_PRESS) return false;
+    {
+        int key = XKeyEvent_key((const XKeyEvent*)event);
+        if (key != XKey_Return && key != XKey_Enter) return false;
+    }
+    /* 吃掉「编辑框这一次」：返回 true 让 XWidget_sendEvent 不再投给编辑框；
+       ignore 保证父链上抛继续（否则事件的缺省 accepted 会截断传播）。 */
+    XEvent_ignore(event);
+    return true;
+}
+
 
 /* ==================== 虚槽实现 ==================== */
 
@@ -410,6 +585,9 @@ static void VXAbstractSpinBox_resizeEvent(XWidget* self, XEvent* event)
         XEvent_type(event) != XEVENT_TYPE_RESIZE) return;
     if (spin->m_lineEdit)
         spinbox_syncEditFieldGeometry(spin);
+    /* §B3：悬停命中几何（步进列 = f(高度、宽度)）随尺寸变化 ⇒ 旧点名
+     * 作废，等下一次 enter/move 重算。 */
+    spin->m_hoverSubControl = 0;
     XClass_Parent(XWidget, EXWidget_ResizeEvent,
                   void(*)(XWidget*, XEvent*))((XWidget*)self, event);
 }
@@ -643,7 +821,7 @@ static void VXAbstractSpinBox_keyPressEvent(XWidget* self, XEvent* event)
                 if (((XObject*)spin->m_lineEdit)->m_signalSlot) {
                     XObject_emitSignal(
                         (XObject*)spin->m_lineEdit,
-                        (size_t)XLineEdit_returnPressed_signal(spin->m_lineEdit),
+                        XSignal(XLineEdit_returnPressed_signal),
                         args, NULL, NULL, XEVENT_PRIORITY_NORMAL);
                 } else {
                     XVarList_delete(args);
@@ -796,6 +974,9 @@ static void VXAbstractSpinBox_showEvent(XWidget* self, XEvent* event)
     XAbstractSpinBox* spin = (XAbstractSpinBox*)self;
     if (!spin || !event) return;
     XAbstractSpinBox_updateEdit_base(spin);
+    /* §B3：重新显示时指针位置未知 ⇒ 悬停点名作废（防隐藏前的半步提亮
+     * 在重现后滞留到下一次 enter/move）。 */
+    spin->m_hoverSubControl = 0;
     XClass_Parent(XWidget, EXWidget_ShowEvent,
                   void(*)(XWidget*, XEvent*))((XWidget*)self, event);
 }
@@ -805,9 +986,76 @@ static void VXAbstractSpinBox_showEvent(XWidget* self, XEvent* event)
 static void VXAbstractSpinBox_mouseMoveEvent(XWidget* self, XEvent* event)
 {
     if (self && event) {
+        /* §B3 悬停子控件：未按住的移动刷新命中（对标 Qt
+         * QAbstractSpinBox::mouseMoveEvent 的 d->updateHoverControl，
+         * qabstractspinbox.cpp:1334）。XSpinBox 有自己的 mouseMove
+         * 重载（按下期间的连发方向切换），故那条路径在本槽之外另调
+         * 同一入口（XSpinBox.c）。 */
+        if (XEvent_type(event) == XEVENT_TYPE_MOUSE_MOVE) {
+            XPoint p = XMouseEvent_position((const XMouseEvent*)event);
+            XAbstractSpinBox_updateHoverControl((XAbstractSpinBox*)self,
+                                                p.x, p.y);
+        }
         XClass_Parent(XWidget, EXWidget_MouseMoveEvent,
                       void(*)(XWidget*, XEvent*))((XWidget*)self, event);
     }
+}
+
+/** @brief 指针进入：按 ENTER 携带的局部坐标刷新悬停子控件（§B3）。
+ *  @details 悬停主路径是悬停事件族（见 VXAbstractSpinBox_event 的 HOVER_*
+ *           分支；Qt QAbstractSpinBox::event 同口径，qabstractspinbox.cpp:
+ *           763-766）。本槽保留为**兜底**：直接注入 ENTER 的旧测试与未
+ *           合成 hover 事件的平台路径仍能更新命中（ENTER 带坐标，语义
+ *           等价 Qt dispatchEnterLeave 给 WA_Hover 控件补发的 HoverEnter）。 */
+static void VXAbstractSpinBox_enterEvent(XWidget* self, XEvent* event)
+{
+    if (!self || !event) return;
+#if XWINDOWEVENT_ON
+    if (XEvent_type(event) == XEVENT_TYPE_ENTER) {
+        XPoint p = XEnterEvent_position((const XEnterEvent*)event);
+        XAbstractSpinBox_updateHoverControl((XAbstractSpinBox*)self,
+                                            p.x, p.y);
+    }
+#else
+    (void)event;
+#endif /* XWINDOWEVENT_ON */
+}
+
+/** @brief 指针离开：清悬停子控件（Qt 侧 HoverLeave 的 (-1,-1) 落 SC_None）。 */
+static void VXAbstractSpinBox_leaveEvent(XWidget* self, XEvent* event)
+{
+    (void)event;
+    if (!self) return;
+    XAbstractSpinBox_updateHoverControl((XAbstractSpinBox*)self, -1, -1);
+}
+
+/** @brief 事件总入口：悬停事件族 → 悬停子控件（对标 QAbstractSpinBox::event
+ *         的 HoverEnter/HoverLeave/HoverMove 分支，qabstractspinbox.cpp:
+ *         763-766：`d->updateHoverControl(static_cast<const QHoverEvent *>
+ *         (event)->position().toPoint());`）。
+ *  @details Qt 的悬停子控件由 hover 事件族驱动（mouseMoveEvent 只在按下
+ *           拖动时调用 :1334）；本框架的悬停合成器在指针移动派发上按
+ *           WA_Hover 父链扇出 HoverMove（XWidget.c
+ *           xwidget_dispatchHoverMove，Qt qapplication.cpp:2788-2806），
+ *           ENTER/LEAVE 链上补 HoverEnter/HoverLeave
+ *           （XWindowSystemInterface.c），故指针进入内嵌编辑框后本控件
+ *           仍持续收到带坐标的悬停更新。MOUSE_MOVE/ENTER 兜底槽保留
+ *           （见 VXAbstractSpinBox_enterEvent 注）。 */
+static bool VXAbstractSpinBox_event(XWidget* self, XEvent* event)
+{
+    if (self && event) {
+        XEventType type = XEvent_type(event);
+        if (type == XEVENT_TYPE_HOVER_ENTER ||
+            type == XEVENT_TYPE_HOVER_LEAVE ||
+            type == XEVENT_TYPE_HOVER_MOVE) {
+            XPoint pos = XHoverEvent_position((const XHoverEvent*)event);
+            XAbstractSpinBox_updateHoverControl((XAbstractSpinBox*)self,
+                                                pos.x, pos.y);
+            XEvent_accept(event);
+        }
+    }
+    return XClass_Parent(XWidget, EXObject_Event,
+                         bool(*)(XObject*, XEvent*))((XObject*)self, event);
 }
 
 /** @brief 定时器事件：消费长按阈值/重复两枚定时器，其余转发父类。
@@ -896,6 +1144,8 @@ static void VXAbstractSpinBox_copy(XAbstractSpinBox* self,
     self->m_effectiveSpinRepeatRate = XABSTRACTSPINBOX_REPEAT_RATE_MS;
     self->m_acceleration = 0;
     self->m_stepModifierDown = false;
+    /* §B3 悬停子控件为瞬态：不随拷贝/移动继承（同滚动条口径）。 */
+    self->m_hoverSubControl = 0;
     /* 尺寸缓存不随拷贝迁移（新对象属性域未定，置未缓存待重算）。 */
     XSize_init(&self->m_cachedSizeHint, -1, -1);
     XSize_init(&self->m_cachedMinimumSizeHint, -1, -1);
@@ -965,6 +1215,9 @@ static void VXAbstractSpinBox_move(XAbstractSpinBox* self,
     self->m_effectiveSpinRepeatRate = other->m_effectiveSpinRepeatRate;
     self->m_acceleration = other->m_acceleration;
     self->m_stepModifierDown = other->m_stepModifierDown;
+    /* §B3 悬停子控件为瞬态：不随迁，两侧都归零。 */
+    self->m_hoverSubControl = 0;
+    other->m_hoverSubControl = 0;
     /* 尺寸缓存随值域一起转移（值域/前后缀域同属内容域；Qt 无此语义，
        本库 move 惯例=内容整体搬家，缓存与内容保持一致）。 */
     self->m_cachedSizeHint = other->m_cachedSizeHint;
@@ -1085,6 +1338,15 @@ XVtable* XAbstractSpinBox_class_init(void)
     XVTABLE_OVERLOAD_DEFAULT(EXWidget_HideEvent, VXAbstractSpinBox_hideEvent);
     XVTABLE_OVERLOAD_DEFAULT(EXWidget_ShowEvent, VXAbstractSpinBox_showEvent);
     XVTABLE_OVERLOAD_DEFAULT(EXWidget_MouseMoveEvent, VXAbstractSpinBox_mouseMoveEvent);
+    /* §B3 悬停子控件：悬停事件族是主路径（Qt QAbstractSpinBox::event 的
+     * HoverEnter/Leave/Move 分支，qabstractspinbox.cpp:763-766）；
+     * ENTER/LEAVE 为无 hover 合成平台的兜底。 */
+    XVTABLE_OVERLOAD_DEFAULT(EXObject_Event, VXAbstractSpinBox_event);
+    /* 〔2026-11-21〕Return 只由容器结算一次（见 VXAbstractSpinBox_eventFilter）。 */
+    XVTABLE_OVERLOAD_DEFAULT(EXObject_EventFilter,
+                             VXAbstractSpinBox_eventFilter);
+    XVTABLE_OVERLOAD_DEFAULT(EXWidget_EnterEvent, VXAbstractSpinBox_enterEvent);
+    XVTABLE_OVERLOAD_DEFAULT(EXWidget_LeaveEvent, VXAbstractSpinBox_leaveEvent);
     XVTABLE_OVERLOAD_DEFAULT(EXObject_TimerEvent, VXAbstractSpinBox_timerEvent);
     XVTABLE_OVERLOAD_DEFAULT(EXAbstractSpinBox_StepBy, VXAbstractSpinBox_stepBy);
     XVTABLE_OVERLOAD_DEFAULT(EXAbstractSpinBox_Validate, VXAbstractSpinBox_validate);
@@ -1148,6 +1410,8 @@ void XAbstractSpinBox_init(XAbstractSpinBox* self, XWidget* parent,
     self->m_effectiveSpinRepeatRate = XABSTRACTSPINBOX_REPEAT_RATE_MS;
     self->m_acceleration = 0;
     self->m_stepModifierDown = false;
+    self->m_hoverSubControl = 0;     /* §B3 悬停子控件，init 显式清零。 */
+    self->m_suppressForwardFinished = 0; /* 2026-11-21 尾部字段，init 显式清零。 */
     /* 尺寸缓存置「未缓存」（width<0 哨兵；Qt 构造态缓存即空 QSize）。 */
     XSize_init(&self->m_cachedSizeHint, -1, -1);
     XSize_init(&self->m_cachedMinimumSizeHint, -1, -1);
@@ -1214,6 +1478,10 @@ void XAbstractSpinBox_setLineEdit(XAbstractSpinBox* self, XLineEdit* lineEdit)
            spinbox_createDefaultLineEdit 注册点同口径）。 */
         spinbox_syncEditFieldGeometry(self);
         XWidget_setFocusProxy((XWidget*)self, (XWidget*)self->m_lineEdit);
+        /* 〔2026-11-21〕换框后重装「Return 只由容器结算」的过滤器
+           （旧框已 deleteLater，新框需同款接线，见 createDefaultLineEdit）。 */
+        XObject_installEventFilter((XObject*)self->m_lineEdit,
+                                   (XObject*)self);
         /* §validator：换框后把持有的类型化校验器重挂到新框（对标 Qt
          * setLineEdit 的 `if (!d->edit->validator())
          * d->edit->setValidator(d->validator)`，qabstractspinbox.cpp:684-685）。
@@ -1443,8 +1711,36 @@ void XAbstractSpinBox_stepDown(XAbstractSpinBox* self)
 
 void XAbstractSpinBox_selectAll(XAbstractSpinBox* self)
 {
-    if (self && self->m_lineEdit)
-        XLineEdit_selectAll(self->m_lineEdit);
+    /* 〔2026-11-21 主线程 Qt 对齐〕对标 Qt `QAbstractSpinBox::selectAll`
+     * （qabstractspinbox.cpp:493-504）：非 specialValue 时选区 =
+     * **[prefix 长度, displayText 长度 - suffix 长度]**——**排除前后缀**
+     * （`setSelection(tmp, -(tmp - prefix.size()))`）；只有 specialValue
+     * 时才整段全选。X 无 specialValue 开关（只有 specialValueText）⇒
+     * 走非特殊分支。
+     * 旧实现整段 `XLineEdit_selectAll` ⇒ 前缀/后缀被一并选中（可观察差异）。
+     * 长度口径：本库选区按 UTF-8 字符数（spinbox_utf8Chars，与上方
+     * Home/End 分支同口径），Qt 按 UTF-16 码元。 */
+    const char* prefix;
+    const char* suffix;
+    int prefixChars;
+    int suffixChars;
+    int totalChars;
+    int end;
+    if (!self) return;
+    if (!self->m_lineEdit) return;
+    prefix = XAbstractSpinBox_prefixText_base(self);
+    suffix = XAbstractSpinBox_suffixText_base(self);
+    prefixChars = spinbox_utf8Chars(prefix);
+    suffixChars = spinbox_utf8Chars(suffix);
+    totalChars = spinbox_utf8Chars(XLineEdit_text(self->m_lineEdit));
+    end = totalChars - suffixChars;
+    if (end > prefixChars) {
+        XLineEdit_setSelection(self->m_lineEdit, prefixChars,
+                               end - prefixChars);
+        return;
+    }
+    /* 无正文可选（end <= prefixChars）⇒ 回落整段全选（等同 Qt specialValue 分支效果）。 */
+    XLineEdit_selectAll(self->m_lineEdit);
 }
 
 /* ==================== 步进按钮长按连发 ==================== */

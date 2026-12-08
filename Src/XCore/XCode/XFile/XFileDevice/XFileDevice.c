@@ -131,7 +131,13 @@ static bool VXFileDevice_seek(XFileDevice* device, int64_t pos)
     }
     
     result = XDeviceFile_seek(XIODevice_fd(&device->m_parent), pos, XSeekSet) >= 0;
-    if (!result) return false;
+    if (!result) {
+        /* Qt QFileDevice::seek（qfiledevice.cpp:411-430）：引擎 seek 失败 ⇒
+         * `PositionError` + 引擎错误文案。 */
+        XFileDevice_setError(device, XFileDevice_PositionError,
+                             "Input/output error");
+        return false;
+    }
     if (device->m_parent.m_d) {
         /* 描述符已移动：seek() invalidates QIODevice's read-ahead buffer.
            Keeping bytes prefetched by peek() after moving the file descriptor
@@ -154,7 +160,16 @@ static bool VXFileDevice_seek(XFileDevice* device, int64_t pos)
      * 读写 d->pos 的路径会看到陈旧位置（对齐台账 gaps #26）。
      * 注意必须调**非虚**的 XIODevice_seek——`XIODevice_seek_base` 是虚表
      * 派发，会回到本函数造成无限递归。 */
-    return XIODevice_seek(&device->m_parent, pos);
+    if (!XIODevice_seek(&device->m_parent, pos)) {
+        /* Qt 同处（qfiledevice.cpp:424-430）：引擎 seek 成功但基类 seek
+         * 拒绝（顺序设备/负位置）同样落 PositionError。 */
+        XFileDevice_setError(device, XFileDevice_PositionError,
+                             "Input/output error");
+        return false;
+    }
+    /* Qt seek 成功路径 `unsetError()`（qfiledevice.cpp:429）。 */
+    XFileDevice_unsetError(device);
+    return true;
 }
 
 /**
@@ -228,9 +243,15 @@ static int64_t VXFileDevice_bytesToWrite(const XFileDevice* device)
 
 /**
  * @brief 虚函数：读取数据
+ * @note 对齐 Qt 6.8 `QFileDevice::readData`（qfiledevice.cpp:462-483）：
+ *       开头 `unsetError()`（清错误码与文案），底层读失败（<0）落
+ *       `ReadError` + 引擎错误文案 ⇒ `XIODevice_errorString()` 有真实来源。
+ *       `maxlen==0` 是基类读缓冲的「读后钩子」（XIODevice.c:315/447），
+ *       Qt 对 len==0 直接返回 0、不涉错误，故本函数对 0 也保持早退。
  */
 static int64_t VXFileDevice_readData(XFileDevice* device, char* data, int64_t maxlen)
 {
+    int64_t ret;
     if (!device || !data || maxlen <= 0) {
         return -1;
     }
@@ -243,14 +264,24 @@ static int64_t VXFileDevice_readData(XFileDevice* device, char* data, int64_t ma
         return -1;
     }
 
-    return XDeviceFile_read(XIODevice_fd(&device->m_parent), data, maxlen);
+    XFileDevice_unsetError(device);
+    ret = XDeviceFile_read(XIODevice_fd(&device->m_parent), data, maxlen);
+    if (ret < 0) {
+        /* Qt 取 `fileEngine->errorString()`（errno 文本）；XDeviceFile 只回
+         * 负值，系统级文案按通用 I/O 错误落（与 strerror(EIO) 同字）。 */
+        XFileDevice_setError(device, XFileDevice_ReadError, "Input/output error");
+    }
+    return ret;
 }
 
 /**
  * @brief 虚函数：写入数据
+ * @note 对齐 Qt 6.8 `QFileDevice::writeData`（qfiledevice.cpp:547-577）：
+ *       开头 `unsetError()`，底层写失败（<0）落 `WriteError` + 文案。
  */
 static int64_t VXFileDevice_writeData(XFileDevice* device, const char* data, int64_t len)
 {
+    int64_t ret;
     if (!device || !data || len <= 0) {
         return -1;
     }
@@ -263,11 +294,18 @@ static int64_t VXFileDevice_writeData(XFileDevice* device, const char* data, int
         return -1;
     }
     
-    return XDeviceFile_write(XIODevice_fd(&device->m_parent), data, len);
+    XFileDevice_unsetError(device);
+    ret = XDeviceFile_write(XIODevice_fd(&device->m_parent), data, len);
+    if (ret < 0) {
+        XFileDevice_setError(device, XFileDevice_WriteError, "Input/output error");
+    }
+    return ret;
 }
 
 /**
  * @brief 虚函数：读取一行数据
+ * @note 底层读失败（<0）落 `ReadError` + 文案（Qt 的 readLineData 经
+ *       readData 路径，错误文案同源）。
  */
 static int64_t VXFileDevice_readLineData(XFileDevice* device, char* data, int64_t maxlen)
 {
@@ -282,10 +320,15 @@ static int64_t VXFileDevice_readLineData(XFileDevice* device, char* data, int64_
     // 逐字节读取直到遇到换行符或达到最大长度
         int64_t bytesRead = 0;  // 声明并初始化
         char c;
-    
+
+        XFileDevice_unsetError(device);
         while (bytesRead < maxlen - 1) {
         int64_t n = XDeviceFile_read(XIODevice_fd(&device->m_parent), &c, 1);
-        if (n <= 0) {
+        if (n < 0) {
+            XFileDevice_setError(device, XFileDevice_ReadError, "Input/output error");
+            break;
+        }
+        if (n == 0) {
             break;
         }
         data[bytesRead++] = c;
@@ -319,12 +362,19 @@ static int64_t VXFileDevice_skipData(XFileDevice* device, int64_t maxSize)
         char temp[4096];
         int64_t skipped = 0;
         
+        XFileDevice_unsetError(device);
         while (skipped < maxSize) {
             int64_t remaining = maxSize - skipped;
             int64_t toRead = (remaining > (int64_t)sizeof(temp)) ? (int64_t)sizeof(temp) : remaining;
 
             int64_t n = XDeviceFile_read(XIODevice_fd(&device->m_parent), temp, toRead);
-            if (n <= 0) break;
+            if (n < 0) {
+                /* 底层读失败：与 readData 同口径落 ReadError + 文案。 */
+                XFileDevice_setError(device, XFileDevice_ReadError,
+                                     "Input/output error");
+                break;
+            }
+            if (n == 0) break;
             skipped += n;
         }
         
@@ -554,7 +604,22 @@ void XFileDevice_unsetError(XFileDevice* device)
 {
     if (device) {
         device->m_error = XFileDevice_NoError;
+        /* Qt 6.8 `QFileDevicePrivate::setError(QFileDevice::NoError)`
+         * （qfiledevice.cpp:35-39）同时 `errorString.clear()`。 */
+        XIODevice_setErrorString(&device->m_parent, NULL);
     }
+}
+
+/* 对标 Qt 6.8 protected `QFileDevice::setError(err, errStr)` 的落点
+ * （QFileDevicePrivate::setError，qfiledevice.cpp:41-45）：错误码与
+ * QIODevice 错误文案**同时**写。文件类失败路径统一经此，使
+ * `XIODevice_errorString()` 有真实来源（矩阵 §2 X1 缺口）。 */
+void XFileDevice_setError(XFileDevice* device, XFileDeviceError error,
+                          const char* errorString)
+{
+    if (!device) return;
+    device->m_error = error;
+    XIODevice_setErrorString(&device->m_parent, errorString);
 }
 
 /* ============================================================================

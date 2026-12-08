@@ -1285,7 +1285,9 @@ int demo_page_views_autotest(XWidget* page)
     {
         XTableWidget* table = &g_views.table;
         int rowH = XTableView_rowHeight((XTableView*)table, 0);
-        int x = table->m_headerWidth +
+        /* [B7 2026-11-18] 行号列宽事实源迁到基类（XTableWidget 不再有
+         * m_headerWidth 镜像字段）：走公开 getter。 */
+        int x = XTableView_verticalHeaderWidth((XTableView*)table) +
                 XTableView_columnWidth((XTableView*)table, 0) +
                 XTableView_columnWidth((XTableView*)table, 1) / 2;
         int y = table->m_headerHeight + rowH + rowH / 2;

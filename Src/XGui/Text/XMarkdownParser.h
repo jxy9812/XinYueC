@@ -124,10 +124,67 @@
  *               qtextmarkdownimporter_p.h:49；本机 Qt 6.8.0 探针
  *               /tmp/qtprobe_w3a.cpp 打印 feat=0x104F0C；本文件枚举同值）。
  *             两档差异至少覆盖：删除线、下划线、任务列表标记、前置元材料、
- *             宽容自动链接。**不做**（登记为子集边界，不落代码）：表格
- *             （MD_FLAG_TABLES——块模型无表格，GitHub 档位里虽置位但不解
- *               析，管道行按普通段落落）、HTML 块/行内（无 HTML 解析，
- *               原样落文本）、CollapseWhitespace 档（两缺省档都不含）。
+ *             宽容自动链接。**不做**（登记为子集边界，不落代码）：HTML
+ *             块/行内（无 HTML 解析，原样落文本）、CollapseWhitespace 档
+ *             （两缺省档都不含）。
+ *
+ *             **GFM 管道表格（2026-11-17，B2 实现）**：**仅在 features 置位
+ *             XMarkdownFeature_Tables（MD_FLAG_TABLES=0x0100）时解析**——
+ *             Qt 6.8.3 内嵌 md4c（md4c.c:6173-6181）只在
+ *             `parser.flags & MD_FLAG_TABLES` 且 pivot 行为 MD_LINE_TEXT 时
+ *             识别分隔行；GitHub 档含该位，CommonMark 档（=0）管道行按
+ *             普通段落落（Qt 6.8.0 探针 MarkdownDialectCommonMark ⇒
+ *             blocks=1 table=no）。表头行必须是非空普通段落行：列表标记/
+ *             ATX/围栏/水平线/引用行开头都不是 pivot（md4c 同），不得被
+ *             当表头（否则列表项首行会被顶层表吞掉）。
+ *             解析表头行 + 分隔行 + 表体行。
+ *             文档承载与 Qt QTextMarkdownImporter 同形——**一单元格一块**
+ *             （qtmi.cpp:292-296 `m_cursor.insertTable(1,1)` 后每个 TD/TH
+ *             进独立 cell 块；本机 Qt 6.8.0 探针 /tmp/mdextprobe/probe.cpp：
+ *             3×2 表 ⇒ blocks=8 = 前导空块 + 6 单元格 + 尾随空块，
+ *             toPlainText 单元之间是 '\n' 而**不是** '\t'）。行列号落
+ *             XTDBlock 保留位（isTable/tableRow/tableCol，不改块结构大
+ *             小）；toHtml 把同组块序列化成 `<table><tr><td>`（Qt 导出的
+ *             子集）。列数取**分隔行**：表头多出的列截断、少则补空列
+ *             （探针 hdr3-delim2/hdr2-delim3）；表体行同样补空/截断
+ *             （short-row/long-row）。对齐三档按 `:---`/`:---:`/`---:` 落
+ *             body 单元格的 BlockAlignment（探针 body 0x81/0x84/0x82）；
+ *             **表头单元格 Qt 不设列对齐**（TH 分支只设 cell 粗体，
+ *             qtmi.cpp:270-282；探针 header align=0x1）——本实现表头块恒
+ *             Left + 片段 Bold，body 按列对齐。
+ *             行内代码里的 `|` 不切分、`\|` 转义（探针 escaped-pipe）。
+ *             分隔单元规则照 6.8.3 内嵌 md4c（md4c.c:5289-5343）：可选
+ *             ':' + ≥1 个 '-' + 可选 ':'，且分隔行必须出现过管道
+ *             （`a` + `---` 仍是 Setext）。**与 6.8.0 二进制的已知差异**：
+ *             6.8.0 的老版 md4c 要求分隔单元总宽 ≥3（`|--|--|` 不建表），
+ *             6.8.3 原文只要求 ≥1 个 '-'；验收用的 `|:--|:-:|--:|` 两侧
+ *             一致建表。
+ *             **子集边界**：仅在顶层解析——列表项内的管道行按该列表项的
+ *             续行文本落（内容不丢），引用内的管道行按普通段落落；表格
+ *             不打断段落（探针 para-noblank-before 同）。表体行必须含
+ *             顶层 `|`，无管道行结束表格；表头/表体单元格的行内格式照常
+ *             解析（粗体/斜体/代码/链接/图片）。
+ *
+ *             **图片 `![alt](url)`（2026-11-17，B2 实现；B3 阶段 2 接加载器）**：
+ *             Qt 落 QTextImageFormat（name=url）+ insertImage
+ *             （qtextmarkdownimporter.cpp:409-413/:536-543）。本实现：
+ *             - 像素取用走**文档级资源加载入口**
+ *               `XTextDocument_loadResource`（对标 Qt：导入器只发
+ *               insertImage，像素由文档层的 `QTextDocument::loadResource`
+ *               取，qtextdocument.cpp:2275-2352）——链 = 资源表 → 资源
+ *               提供者（文档级/进程默认）→ 抓取回调 → 本地文件
+ *               （file:// / 绝对 / 相对），命中即写回资源表（同 URL 只
+ *               加载一次）；
+ *             - 命中 ⇒ `XTextDocument_insertImageName` 落图片片段并记
+ *               imageName（对标 QTextImageFormat::name；渲染层复用既有
+ *               图片片段原尺寸绘制）；
+ *             - 未命中/解码失败 ⇒ **URL 原文文本占位**（不吞内容、不崩）；
+ *             - 空目的地 `![](alt)` ⇒ 有 alt 落 alt 原文；
+ *             - alt/title 只参与语法消费，不落文档（QTextImageFormat 的
+ *               ImageAltText/ImageTitle 属性在片段模型无槽位——子集边界）。
+ *             纯文本形态与 Qt 的已知差异：Qt 出 U+FFFC 占位符，本模型
+ *             图片片段文本为空（既有 insertImage 口径），资源缺失时出
+ *             URL 原文（占位语义，非 Qt 形态）。
  *
  *             **标题字号与内联格式**（Qt 原文 + 探针逐片对拍）：
  *             - 字号：Qt importer 在标题上写 FontSizeAdjustment(4-level)
@@ -169,10 +226,10 @@
  *               Qt 落 BlockCodeLanguage/BlockCodeFence/NonBreakableLines
  *               （探针 code-fence/fence-indent2 均可见），块模型无对应槽位 ⇒
  *               只落空块/等宽片段（纯文本形态两侧一致）；
- *             - 图片 `![](...)`：文档模型无按名取图资源体系（XTDFragment
- *               .image 只收编程接口的 XImage 深拷贝），Qt 落 QTextImageFormat
- *               + toPlainText 出 U+FFFC（探针 image）；本类整体跳过图片
- *               （不落 alt 文本——Qt 的纯文本里也没有 alt）；
+ *             - 图片 `![](...)`：**已实现（2026-11-17，B2；B3 阶段 2 接加载器）**
+ *               ——像素经 `XTextDocument_loadResource` 取（资源表 → provider
+ *               → 抓取回调 → 本地文件），命中落图片片段 + imageName，未命中/
+ *               解码失败落 URL 原文占位（见上方「GFM 管道表格/图片」段）；
  *             - **空 href 锚点**：`[x]()` 在 Qt 是「文本 x + A:（isAnchor 且
  *               href 空）」（探针 link-empty）。内联模型只有 anchorHref 一个
  *               锚点槽位、且空串 XString 的 toUtf8 返回 NULL ⇒ 空 href 锚点
@@ -200,7 +257,31 @@
  * @note       模块无独立开关宏：随 XGUI_ON / XTEXTDOCUMENT_ON 裁剪
  *             （XTextCursor.h 同款）。纯函数族，无状态残留。C99。
  *             段缓冲复用框架 XByteArray（铁律「框架有的绝不手搓」）。
- * @warning    **XTextControl 侧入口已接线（2026-11-17）**：`Src/XGui/Text/
+ * @warning    **Markdown 图片的加载通道（2026-11-17 B3 阶段 2 接线，
+ *             2026-11-18 B5 补齐 data: 与缓存分离）**：
+ *             Qt 的 `QTextDocument::loadResource`（qtextdocument.cpp:
+ *             2275-2352）在 `resource()` 查表未命中后走父对象 override /
+ *             data: URL / 本地文件；本框架的对应实现是
+ *             `XTextDocument_loadResource`：资源表 → **加载缓存**（与
+ *             addResource 的资源表分立、无上限）→ 资源提供者（文档级/
+ *             进程默认）→ **可注册的抓取回调**
+ *             （`XTextDocument_setResourceFetcher`，远程/自定义 scheme 的
+ *             字节来源）→ **`data:` URL 解码**（`data:[<mime>][;base64],…`，
+ *             图片按 `XImage_loadFromData` 解码、文本型按 UTF-8 入缓存；
+ *             不引入网络）→ 本地文件（file:///绝对/相对）。
+ *             解析器只经该入口取像素、**绝不手搓 HTTP 栈**（应用层把自备
+ *             网络栈的字节塞进抓取回调即可；未注册时远程 URL 维持 URL
+ *             原文占位）。
+ *             **缓存口径**：加载结果只写独立的加载缓存（clear 时随文档
+ *             清空、clone 不拷贝，对齐 Qt 的 cachedResources /
+ *             qtextdocument_p.cpp:239、qtextdocument.cpp:348），
+ *             `XTD_MAX_RESOURCES`=16 只约束 addResource 的**用户登记表**
+ *             （既有有界子集契约不变），表满**不再**影响图片加载——同
+ *             URL 不会因表满而反复加载。
+ *             另：图片片段写在**块尾**（QTextCursor 语义的最小等价），
+ *             表格块被文本编辑拆块时不继承 isTable 位（编辑产生的新块按
+ *             普通块处理——表格是导入只读形态的子集边界）。
+ *             **XTextControl 侧入口已接线（2026-11-17）**：`Src/XGui/Text/
  *             XTextControl.c` 的 `XTextControl_setMarkdown` 走本解析器真解析
  *             落内部文档镜像（GitHub 档，同 Qt 缺省），行模型取文档纯文本；
  *             `XTextControl_toMarkdown` 按 `XTextEdit_toMarkdown` 同口径承载
@@ -246,9 +327,9 @@ typedef enum XMarkdownFeature
     XMarkdownFeature_PermissiveURLAutoLinks  = 0x0004,   /**< 裸 http(s):// URL 自动链接。 */
     XMarkdownFeature_PermissiveMailAutoLinks = 0x0008,   /**< 裸邮箱自动链接（mailto: 补全）。 */
     XMarkdownFeature_NoIndentedCodeBlocks    = 0x0010,   /**< 禁用 4 空格缩进代码块。 */
-    XMarkdownFeature_NoHTMLBlocks            = 0x0020,   /**< 无效应（本子集恒不解析 HTML，原样落文本）。 */
-    XMarkdownFeature_NoHTMLSpans             = 0x0040,   /**< 无效应（同上）。 */
-    XMarkdownFeature_Tables                  = 0x0100,   /**< 不做（块模型无表格；管道行按普通段落落）。 */
+    XMarkdownFeature_NoHTMLBlocks            = 0x0020,   /**< **置位**：HTML 块行按普通 Markdown 落（md4c MD_FLAG_NOHTMLBLOCKS 闸 md4c.c:6151）；**清位**：有界识别——起识条件 md4c.c:5454-5537 的可用档（型 1 t1 标签 + 型 2-5 构造 + 通用标签块），闭合 md4c.c:5562-5606（型 1-5 构造串、型 6/7 空行），原文经 HTML 渲染子集导入富文本块（残差见下方 NoHTML 注）。 */
+    XMarkdownFeature_NoHTMLSpans             = 0x0040,   /**< **置位**：行内原始 HTML 原样落文本（md4c MD_FLAG_NOHTMLSPANS 闸 md4c.c:3147）；**清位**：有界识别 + 富导入——注释/处理指令/声明/自闭合/完整元素 `<tag>…</tag>` 走 HTML 渲染子集（Qt MD_TEXT_HTML → insertHtml 口径 qtextmarkdownimporter.cpp:490-514）。 */
+    XMarkdownFeature_Tables                  = 0x0100,   /**< GFM 管道表格（B2 已实现；须置位本特性，GitHub 档含；CommonMark 档不解析；仅顶层、一单元格一块承载）。 */
     XMarkdownFeature_StrikeThrough           = 0x0200,   /**< `~~x~~` 删除线（MD_FLAG_STRIKETHROUGH）。 */
     XMarkdownFeature_PermissiveWWWAutoLinks  = 0x0400,   /**< 裸 www. 域名自动链接（href 补 http://）。 */
     XMarkdownFeature_Tasklists               = 0x0800,   /**< `- [ ] `/`- [x] ` 任务标记剥除（标记本身无模型槽位，Qt 落 BlockMarker）。 */
@@ -256,12 +337,12 @@ typedef enum XMarkdownFeature
     XMarkdownFeature_FrontMatter             = 0x100000, /**< 文首 `---` 元材料段 → setMetaInformation(FrontMatter)。 */
     XMarkdownFeature_PermissiveAutoLinks =
         0x0004 | 0x0008 | 0x0400,                       /**< 三种宽容自动链接合成（Qt 同名合成位）。 */
-    XMarkdownFeature_NoHTML = 0x0020 | 0x0040,          /**< HTML 双禁合成（Qt 同名；本子集恒等效）。 */
+    XMarkdownFeature_NoHTML = 0x0020 | 0x0040,          /**< HTML 双禁合成（Qt 同名 qtextdocument.h:117）。**[NoHTML 位消费 2026-11-30] 两方向均已消费**（原「无效应」注记作废）；有界子集残差：① 行内只识别完整元素，独立开/闭标签不识别（Qt 跨 chunk 配平深度的启发式会把后续文本吞进 HTML 累积器，不走该路）；② HTML span 含块级标签（临时文档 >1 块）或临时文档承载缺失 ⇒ 原样落文本（fail-closed）；③ HTML 块起识限顶层（引用/列表/围栏内不识别），型 6/7 合并取严侧（通用标签块打不断段）；④ markdown 行内格式内不识别 HTML（格式叠加不可表达）；⑤ 文档级入口位透传见 XTextDocument_setMarkdown（AC15 L4302 分野锁：XTextDocumentApi.markdownNoHtmlInlineSpanDivide / markdownNoHtmlBlockDivide / markdownFeatureBitsPassThrough）。 */
 
     XMarkdownDialect_CommonMark = 0,                    /**< 纯 CommonMark 档（=0）。 */
     XMarkdownDialect_GitHub = 0x0004u | 0x0008u | 0x0400u |
                               0x0100u | 0x0200u | 0x0800u |
-                              0x4000u | 0x100000u       /**< GitHub 档（QTextDocument::MarkdownDialectGitHub 同值；表格位虽含但不做）。 */
+                              0x4000u | 0x100000u       /**< GitHub 档（QTextDocument::MarkdownDialectGitHub 同值；表格位已实现，见上）。 */
 } XMarkdownFeature;
 
 /**

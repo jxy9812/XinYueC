@@ -386,10 +386,11 @@ XVtable* XSizeGrip_class_init(void)
  *          QFusionStyle=17x17（QFusionStyle::sizeFromContents 对
  *          CT_SizeGrip 加 QSize(4,4)，qfusionstyle.cpp:3102-3104）、
  *          QWindowsStyle=13x13。
- *          本函数按同一公式向当前样式查询；XCommonStyle 无 CT_SizeGrip
- *          分支时返回入参 13x13——与 Qt QCommonStyle 的 13x13 逐值一致。
- *          （XFusionStyle 的 CT_SizeGrip 分支尚缺，属 XStyle 侧待补；
- *          补上后本控件自动得到 17x17，无需再改这里。） */
+ *          本函数按同一公式向当前样式查询；**XCommonStyle 现已有
+ *          CT_SizeGrip 分支**（XCommonStyle.c:4476-4492，按 Fusion 口径
+ *          加 QSize(4,4)）⇒ 缺省样式下实际返回 **17x17**（与 Qt 的
+ *          Fusion 口径一致；与 QCommonStyle 的 13x13 有别——用户
+ *          2026-11-11 定案 17x17，刻意保留该偏差）。 */
 static XSize xsg_sizeHintOf(XSizeGrip* self)
 {
     XSize hint;

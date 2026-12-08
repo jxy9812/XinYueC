@@ -34,6 +34,8 @@ static bool xsavefile_finishOpen(XSaveFile* file, XFd fd, XIODeviceBaseMode mode
     if (!XIODevice_open(io, mode)) {
         XDeviceFile_close(fd);
         XIODevice_setFd(io, XFD_INVALID);
+        XFileDevice_setError(&file->m_parent, XFileDevice_OpenError,
+                             "Input/output error");
         return false;
     }
     XFileDevice_registerAsync(&file->m_parent);
@@ -233,6 +235,10 @@ static bool VXSaveFile_open(XIODevice* device, XIODeviceBaseMode mode)
     file->m_committed = false;
     file->m_writeError = false;
     file->m_useTempFile = true;
+
+    /* 对齐 QSaveFile::open 的 `unsetError()`（qsavefile.cpp:164）：尝试前
+     * 清错误码与 QIODevice 错误文案。 */
+    XFileDevice_unsetError(&file->m_parent);
     
     // 尝试创建临时文件
     if (!file->m_directWriteFallback) {
@@ -255,6 +261,10 @@ static bool VXSaveFile_open(XIODevice* device, XIODeviceBaseMode mode)
         XFd fd = xsavefile_open_file(file->m_tempFileName, fsMode, &error);
         
         if (fd < 0) {
+            /* Qt：引擎失败落 `OpenError` + 引擎文案（qsavefile.cpp:243-258；
+             * UnspecifiedError 折成 OpenError）。 */
+            XFileDevice_setError(&file->m_parent, XFileDevice_OpenError,
+                                 "Input/output error");
             XClassDelete(file->m_tempFileName);
             file->m_tempFileName = NULL;
             return false;
@@ -288,6 +298,8 @@ static bool VXSaveFile_open(XIODevice* device, XIODeviceBaseMode mode)
         fd = xsavefile_open_file(file->m_tempFileName, fsMode, &error);
         
         if (fd < 0) {
+            XFileDevice_setError(&file->m_parent, XFileDevice_OpenError,
+                                 "Input/output error");
             XClassDelete(file->m_tempFileName);
             file->m_tempFileName = NULL;
             return false;
@@ -325,7 +337,10 @@ static int64_t VXSaveFile_writeData(XFileDevice* device, const char* data, int64
     // 检测写入错误（如磁盘满）
     if (written < 0 || written < len) {
         file->m_writeError = true;
-        file->m_parent.m_error = XFileDevice_WriteError;
+        /* Qt：写失败落 `WriteError` + 引擎文案（qfiledevice.cpp:547-577
+         * 的 writeData 同口径），文案写进 QIODevice::errorString。 */
+        XFileDevice_setError(device, XFileDevice_WriteError,
+                             "Input/output error");
     }
     
     return written;
@@ -442,6 +457,9 @@ bool XSaveFile_commit(XSaveFile* file)
     // 写入过程中有错误
     if (file->m_writeError) {
         xsavefile_discard_temp_file(file);
+        /* Qt QSaveFile::commit：`if (d->error == NoError) d->error =
+         * d->writeError;`（qsavefile.cpp:308-310）。文案在写失败时已由
+         * VXSaveFile_writeData 落好，此处只保持错误码（不覆盖已有文案）。 */
         file->m_parent.m_error = XFileDevice_WriteError;
         return false;
     }
@@ -479,7 +497,10 @@ bool XSaveFile_commit(XSaveFile* file)
         if (result) {
             tempGone = XDeviceFile_removePermanent(file->m_tempFileName);
         }
-        file->m_parent.m_error = XFileDevice_RenameError;
+        /* Qt QSaveFile::commit：`d->setError(fe->error(), fe->errorString())`
+         * （qsavefile.cpp:320-323）——错误码 + 文案一并落。 */
+        XFileDevice_setError(&file->m_parent, XFileDevice_RenameError,
+                             "Input/output error");
     }
 
     // 清理临时文件名

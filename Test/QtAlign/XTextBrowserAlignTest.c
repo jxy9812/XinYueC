@@ -12,6 +12,9 @@
  *             - **sourceType 逐条记录 ResourceType**（扩展名推断 .md ⇒
  *               Markdown，其余 Html；setSource_2 显式类型；后退/前进恢复）
  *               与 loadResource 的绝对路径/searchPaths 文件读取；
+ *             - **loadResource >4 MiB 大资源全量读取**（旧 4 MiB 上限偏差
+ *               回归锁：4 MiB+4 KiB 文件，浏览器与文档级入口均读到完整
+ *               字节；Qt QFile::readAll 无业务上限）；
  *             - backward/forward/clearHistory 与 available 信号状态；
  *             - setHtml 自动进入只读富文本预览（浏览器正文为富文本视图）；
  *             - openLinks/openExternalLinks/searchPaths 往返；
@@ -23,6 +26,8 @@
 #include "xq_align.h"
 
 #include "XTextBrowser.h"
+#include "XTextDocument.h"
+#include "XGuiConfig.h"
 #include "XTextEdit.h"
 #include "XStringList.h"
 #include "XWidget.h"
@@ -93,7 +98,10 @@ XQ_TEST(XTextBrowser, defaultsAndNavigation)
     /* 相对下标：0=当前、-1=上一条（Qt historyUrl 表格语义）。 */
     XQ_EQ_STR(XTextBrowser_historyUrl(b, 0), "b.html");
     XQ_EQ_STR(XTextBrowser_historyUrl(b, -1), "a.html");
-    XQ_EQ_STR(XTextBrowser_historyTitle(b, 0), "b.html");
+    /* [B7] historyTitle = documentTitle()（qtextbrowser.cpp:832-836/
+     * 1240-1245）：两个源都读不到文件 ⇒ 文档无 <title> ⇒ 空串
+     * （本机 Qt 6.8.0 探针：无 title 文档 historyTitle(0)=""，不回退 URL）。 */
+    XQ_EQ_STR(XTextBrowser_historyTitle(b, 0), "");
 
     XTextBrowser_backward(b);
     XQ_EQ_STR(XTextBrowser_source(b), "a.html");
@@ -332,6 +340,101 @@ XQ_TEST(XTextBrowser, loadResourceReadsFile)
 }
 #endif /* XDEVICE_ON && XDEVICE_FILE_ON */
 
+/* ==================== loadResource 大资源（旧 4 MiB 上限回归锁） =========
+ * 背景（矩阵偏差）：旧版 XTD_RESOURCE_MAX_BYTES / XTB_RESOURCE_MAX_BYTES
+ * = 4 MiB，>4 MiB 的资源被直接拒绝；Qt 的 QFile::readAll 无业务上限
+ * （qtextbrowser.cpp:1146 / qtextdocument.cpp:2328 / qiodevice.cpp:1226-1271，
+ * 唯一 guard 是 QByteArray::maxSize()≈qsizetype max）。现上限提到 512 MiB，
+ * 本用例构造一个「仅比旧 4 MiB 上限多 4 KiB」的文件，验证浏览器与文档级
+ * 两个入口都能读到完整字节（旧实现会返回 NULL ⇒ 精确锁住该偏差）。
+ * 取 4 MiB+4 KiB 而非更大：刚好越界、内存/耗时最小。 */
+#if XDEVICE_ON && XDEVICE_FILE_ON
+/** @brief 写 size 字节：前 size-1 个 'A'，末字节 'Z'（便于验尾）。 */
+static bool xtb_writeLargeFile(const char* path, size_t size)
+{
+    XDeviceOpenOptions opts;
+    XString* target;
+    XFd fd;
+    int err = 0;
+    char chunk[8192];
+    size_t left = size;
+    bool ok = true;
+    size_t i;
+    if (!path || size == 0) return false;
+    for (i = 0; i < sizeof(chunk); ++i) chunk[i] = 'A';
+    target = XString_create_utf8(path);
+    if (!target) return false;
+    XMemset(&opts, 0, sizeof(opts));
+    opts.m_openMode = (uint32_t)(XIODevice_WriteOnly | XIODevice_Truncate);
+    opts.m_target = target;
+    fd = XDevice_open(XDeviceType_File, &opts, &err);
+    XClassDelete((XClass*)target);
+    if (fd == XFD_INVALID) return false;
+    while (left > 0) {
+        int64_t n = (int64_t)(left < sizeof(chunk) ? left : sizeof(chunk));
+        if ((size_t)n == left)
+            chunk[n - 1] = 'Z'; /* 最后一段的末字节：免写模式 seek。 */
+        if (XDevice_write(fd, chunk, n) != n) { ok = false; break; }
+        left -= (size_t)n;
+    }
+    XDevice_close(fd);
+    return ok;
+}
+
+XQ_TEST(XTextBrowser, loadResourceLargeResource)
+{
+    static const char* const kPath = "/tmp/xq_align_textbrowser_large.html";
+    const size_t kSize = (size_t)(4u * 1024u * 1024u) + 4096u; /* 旧上限+4 KiB。 */
+    XTextBrowser* b = XTextBrowser_create(NULL, 0);
+    XVariant* res;
+    XQ_REQUIRE(b != NULL);
+
+    if (!xtb_writeLargeFile(kPath, kSize)) {
+        XQ_CHECK_MSG(false, "无法创建大临时文件 %s（环境限制）", kPath);
+        XClassDelete((XClass*)b);
+        return;
+    }
+
+    /* 浏览器入口：>4 MiB 也能完整读到（旧实现在此返回 NULL）。 */
+    res = XTextBrowser_loadResource(b, XTextBrowserSourceType_Html, kPath);
+    XQ_REQUIRE(res != NULL);
+    {
+        const XString* text = XString_fromVariant_const(res);
+        const char* u8;
+        XQ_REQUIRE(text != NULL);
+        u8 = XString_toUtf8(text);
+        XQ_REQUIRE(u8 != NULL);
+        XQ_EQ_SIZE(XString_toUtf8_length(text), kSize);   /* 全量字节数。 */
+        XQ_EQ_I64((unsigned char)u8[kSize - 1], (unsigned char)'Z'); /* 尾字节。 */
+    }
+    XClassDelete((XClass*)res);
+
+#if XTEXTDOCUMENT_ON
+    /* 文档级入口：同样能读 >4 MiB（XTD_RESOURCE_MAX_BYTES 已随之上调）。 */
+    {
+        XTextDocument* doc = XTextDocument_create();
+        const void* raw;
+        XQ_REQUIRE(doc != NULL);
+        raw = XTextDocument_loadResource(doc, XTDResourceType_HtmlResource,
+                                         kPath);
+        XQ_REQUIRE(raw != NULL);
+        XQ_EQ_SIZE(XStrlen((const char*)raw), kSize);
+        XQ_EQ_I64((unsigned char)((const char*)raw)[kSize - 1],
+                  (unsigned char)'Z');
+        XClassDelete((XClass*)doc);
+    }
+#endif /* XTEXTDOCUMENT_ON */
+
+    {
+        XString* target = XString_create_utf8(kPath);
+        XQ_REQUIRE(target != NULL);
+        (void)XDeviceFile_removePermanent(target);
+        XClassDelete((XClass*)target);
+    }
+    XClassDelete((XClass*)b);
+}
+#endif /* XDEVICE_ON && XDEVICE_FILE_ON */
+
 XQ_TEST(XTextBrowser, parentChild)
 {
     XWidget* parent = XWidget_create(NULL, 0);
@@ -342,6 +445,124 @@ XQ_TEST(XTextBrowser, parentChild)
     XQ_CHECK(XWidget_parentWidget((XWidget*)b) == parent);
     XQ_CHECK(XTextEdit_isReadOnly((const XTextEdit*)b));
     XClassDelete((XClass*)parent);
+}
+
+/* ==================== loadResource 虚槽（2026-11-21 开放） ================ */
+
+/* 派生浏览器：重载 loadResource 虚槽（对标 Qt
+ * `virtual QVariant loadResource(int, const QUrl &name) override`，
+ * qtextbrowser.h:40）。〔2026-11-21 开放〕此前该入口是普通函数、不在虚表
+ * ⇒ 派生浏览器无法自定义资源来源（矩阵 §2「能力面缺口」）。 */
+XCLASS_DEFINE_BEGING(XQResourceTextBrowser)
+XCLASS_DEFINE_EXTEND_END(XQResourceTextBrowser, XTextBrowser)
+
+typedef struct XQResourceTextBrowser
+{
+    XTextBrowser m_base;
+} XQResourceTextBrowser;
+
+/** @brief 派生实现被调次数（证明分派真的落到派生实现）。 */
+static int g_xqTbResCalls;
+/** @brief 派生实现是否回落父类口径（true ⇒ 走 XClass_Parent）。 */
+static bool g_xqTbResFallback;
+
+static XVariant* xqResourceTextBrowser_loadResource(const XTextBrowser* self,
+                                                     int type,
+                                                     const char* name)
+{
+    (void)type;
+    (void)name;
+    ++g_xqTbResCalls;
+    if (g_xqTbResFallback) {
+        /* 父类回落：XClass_Parent 查**基类虚表槽**（不经对象虚表）。 */
+        return XClass_Parent(
+            XTextBrowser, EXTextBrowser_LoadResource,
+            XVariant* (*)(const XTextBrowser*, int, const char*))(self, type,
+                                                                 name);
+    }
+    return XString_toVariant_utf8("xq-resource");
+}
+
+static void xqResourceTextBrowser_deinit(XQResourceTextBrowser* self)
+{
+    if (!self) return;
+    XClass_Parent(XTextBrowser, EXClass_Deinit,
+                  void (*)(XTextBrowser*))(&self->m_base);
+}
+
+/* 命名必须与 XClassSetVtable(XQResourceTextBrowser) 展开的符号逐字一致。 */
+static XVtable* XQResourceTextBrowser_class_init(void)
+{
+    XVTABLE_INIT_DEFAULT(XQResourceTextBrowser)
+    XVTABLE_INHERIT_XCLASS(XTextBrowser);
+    XVTABLE_OVERLOAD_DEFAULT(EXClass_Deinit, xqResourceTextBrowser_deinit);
+    XVTABLE_OVERLOAD_DEFAULT(EXTextBrowser_LoadResource,
+                             xqResourceTextBrowser_loadResource);
+    return XVTABLE_DEFAULT;
+}
+
+static void xqResourceTextBrowser_init(XQResourceTextBrowser* self)
+{
+    if (!self) return;
+    XTextBrowser_init(&self->m_base, NULL, 0);
+    XClassSetVtable(self, XQResourceTextBrowser);
+}
+
+/**
+ * @brief      loadResource 是**虚槽**（派生浏览器可覆写）且缺省口径不变。
+ * @details    对标 Qt `virtual QVariant loadResource(int, const QUrl &name)
+ *             override`（qtextbrowser.h:40；Qt 把 URL 解析成本地文件名后
+ *             读出字节，读不到返回无效 QVariant，qtextbrowser.cpp:1138-1155）：
+ *             - 基类缺省：findFile 次序 + 文档级入口读取/缓存（**单文件
+ *               上限 512 MiB**；旧版 4 MiB 是 X 自加偏差，Qt 无业务上限）；
+ *               不可读 ⇒ NULL；
+ *             - 派生覆写后经 `XTextBrowser_loadResource` 分派**生效**
+ *               （返回值与副作用可观测）。
+ * @note       〔2026-11-21 开放〕本用例锁住「槽已注册 + 覆写生效 +
+ *               父类回落可用 + 缺省不变」四件事。
+ */
+XQ_TEST(XTextBrowser, loadResourceIsVirtual)
+{
+    XTextBrowser* base = XTextBrowser_create(NULL, 0);
+    XQResourceTextBrowser derived;
+    XVariant* res;
+    XQ_REQUIRE(base != NULL);
+
+    /* ① 槽已注册（能力面：派生可覆写）。 */
+    XQ_CHECK(XClassGetVirtualFunc(base, EXTextBrowser_LoadResource,
+                                  XVariant*) != NULL);
+    /* ② 基类缺省口径不变：不可读资源 ⇒ NULL（等价 Qt 的无效 QVariant）。 */
+    XQ_CHECK(XTextBrowser_loadResource(
+                 base, XTextBrowserSourceType_Html,
+                 "/tmp/xq_align_textbrowser_virtual_missing.html") == NULL);
+
+    /* ③ 派生覆写经公开入口分派生效：返回自己的资源变体 + 计数递增。 */
+    xqResourceTextBrowser_init(&derived);
+    g_xqTbResCalls = 0;
+    g_xqTbResFallback = false;
+    res = XTextBrowser_loadResource(&derived.m_base,
+                                    XTextBrowserSourceType_Html, "res.html");
+    XQ_CHECK(res != NULL);
+    XQ_EQ_I64(g_xqTbResCalls, 1);
+    if (res) {
+        const XString* text = XString_fromVariant_const(res);
+        XQ_CHECK(text != NULL);
+        if (text) XQ_EQ_STR(XString_toUtf8(text), "xq-resource");
+        XClassDelete((XClass*)res);
+    }
+
+    /* ④ 父类回落可用：派生槽内 XClass_Parent 回到基类缺省（不可读 ⇒
+     *    NULL，且确实读了文件 ⇒ 与基类口径一致）。 */
+    g_xqTbResFallback = true;
+    res = XTextBrowser_loadResource(
+        &derived.m_base, XTextBrowserSourceType_Html,
+        "/tmp/xq_align_textbrowser_virtual_missing.html");
+    XQ_EQ_I64(g_xqTbResCalls, 2);
+    XQ_CHECK(res == NULL);
+    if (res) XClassDelete((XClass*)res);
+    XClassDeinit((XClass*)&derived);
+
+    XClassDelete((XClass*)base);
 }
 
 #endif /* XWIDGET_ON && XABSTRACTSCROLLAREA_ON && XPLAINTEXTEDIT_ON && XTEXTBROWSER_ON */

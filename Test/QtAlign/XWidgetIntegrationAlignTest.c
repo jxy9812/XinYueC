@@ -494,15 +494,17 @@ XQ_TEST(XWidgetIntegration, layoutTakeoverAndReparent)
 /* ==================== ③ XTabWidget 页生命周期 ==================== */
 
 /**
- * @brief 页增删与当前页切换后的生命周期（Qt qtabwidget.cpp:627-632 /
- *        qstackedwidget.cpp:149-163：「页控件 not deleted but simply
- *        removed … causing it to be hidden」）。
+ * @brief 页增删与当前页切换后的生命周期（Qt qtabwidget.cpp:627-632 →
+ *        QStackedLayout::takeAt，qstackedlayout.cpp:231-252：取出项只
+ *        `hide()`、父关系不变）。
  * @details 契约分三段：
  *          ① addTab 把页控件 reparent 进内部页容器 ⇒ 页随容器（=随本控件）
- *             析构释放；
- *          ② removeTab 先摘父链（`setParent(NULL)`）再隐藏——页控件交还
- *             调用方且**不得**被容器析构连带释放；
- *          ③ clear 等价逐页 removeTab（Qt clear 只摘页不删页）。
+ *             析构释放（Qt「Ownership of page is passed on to the
+ *             QTabWidget」，qtabwidget.cpp:429-430）；
+ *          ② removeTab 把页 reparent 到**容器本体**（= Qt「页栈的父」这一
+ *             层级的等价物）并隐藏——页控件仍存活、仍归容器，
+ *             **不得**被提前释放；容器析构时才一并释放；
+ *          ③ clear 等价逐页 removeTab（Qt clear 只摘页不删页，父关系同上）。
  */
 XQ_TEST(XWidgetIntegration, tabWidgetPageLifecycle)
 {
@@ -534,24 +536,25 @@ XQ_TEST(XWidgetIntegration, tabWidgetPageLifecycle)
     XQ_EQ_I64(XTabWidget_currentIndex(tw), 1);
     XQ_CHECK(XTabWidget_currentWidget(tw) == pageB);
 
-    /* removeTab(0)：页 A 交还调用方（摘父 + 隐藏），不销毁；
-     * 当前页顺延到唯一剩下的页 B。 */
+    /* removeTab(0)：页 A **仍以容器为父、只隐藏**（Qt QStackedLayout::takeAt
+     * 只 hide 不动父关系，qstackedlayout.cpp:231-252），不销毁；当前页顺延到
+     * 唯一剩下的页 B。 */
     XTabWidget_removeTab(tw, 0);
     XQ_EQ_I64(XTabWidget_count(tw), 1);
     XQ_EQ_I64(XTabWidget_indexOf(tw, pageA), -1);
-    XQ_CHECK(XWidget_parentWidget(pageA) == NULL);
+    XQ_CHECK_MSG(XWidget_parentWidget(pageA) == (XWidget*)tw,
+                 "removeTab 后页仍须以容器为父（Qt 页栈父关系语义）");
     XQ_CHECK(XWidget_isHidden(pageA));
     XQ_EQ_I64(xqiCounterHits(cA), 0);
     XQ_EQ_I64(XTabWidget_currentIndex(tw), 0);
     XQ_CHECK(XTabWidget_currentWidget(tw) == pageB);
 
-    /* 控件析构：仍在页里的 B 被带走；已交还的 A 不归它。 */
+    /* 控件析构：页里的 B 与已移除但仍挂父的 A 都随容器释放
+     * （Qt：页是页栈的子控件 ⇒ 页栈被删时一并删）。 */
     XClassDelete((XClass*)tw);
     XQ_EQ_I64(xqiCounterHits(cB), 1);
-    XQ_EQ_I64(xqiCounterHits(cA), 0);
-
-    XClassDelete((XClass*)pageA); /* 调用方收尾：此时才释放 A。 */
     XQ_EQ_I64(xqiCounterHits(cA), 1);
+    pageA = NULL; /* 已随容器释放，调用方不得再删。 */
 
     /* 页容器走 deleteLater（XTabWidget.c:930），冲刷一拍让泄漏门看到回收。 */
     xqiFlushDeferredDeletes();

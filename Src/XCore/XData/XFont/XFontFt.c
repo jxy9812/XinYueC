@@ -1477,6 +1477,38 @@ const XFontFace* XFontFt_fileFace(const char* family)
     return &slot->m_face.m_class;
 }
 
+bool XFontFt_fileMaxAdvance(const XFont* font, int pixelSize, int* outPx)
+{
+    XFontFtFamilySlot* slot;
+    FT_Face face;
+    uint32_t px26_6;
+    FT_Pos maxAdvance;
+    /* 入参守卫：字体空 = 默认家族（XFontFt_familyOf 同款口径）；字号必须
+       由调用方按 painter 的 DPI 规则算成像素（XCore 不反查 XGui），且落在
+       26.6 安全域内（XFontFt_slotLoadGlyph 的上界 2^27 的整数部分）。 */
+    if (!outPx || pixelSize <= 0 || pixelSize > 32767)
+        return false;
+    slot = XFontFt_ensureFamilyWeighted(font, NULL, 0);
+    if (!slot || !slot->m_ftFace)
+        return false; /* 家族落位图回退/缺字体文件：调用方走自身通道。 */
+    /* 字号换算与 XFontFt_slotLoadGlyph 同式（§1.2：px26_6 =
+       round(upem*scale*64)；此处 scale = pixelSize/upem ⇒ 恒等
+       pixelSize<<6），并复用同一字号切换点 XFontFt_slotFaceForSize——
+       全后端只有这一处 FT_Set_Char_Size（复用而非另建一套）。 */
+    px26_6 = (uint32_t)pixelSize << 6;
+    face = XFontFt_slotFaceForSize(slot, px26_6);
+    if (!face || !face->size)
+        return false;
+    maxAdvance = face->size->metrics.max_advance;
+    if (maxAdvance < 0)
+        return false;
+    /* 26.6 → 整像素，qRound 口径（floor(v/64 + 0.5)；v >= 0 时等价
+       (v + 32) >> 6），与 QFontMetrics::maxWidth 的 qRound
+       （qfontmetrics.cpp:366-371）同值。 */
+    *outPx = (int)((maxAdvance + 32) >> 6);
+    return true;
+}
+
 #else /* !XFONT_FT_FACE_ON：face 面桩（接线代码任意档可编译） */
 
 void XFontFt_stats(XFontFtStats* out)
@@ -1512,6 +1544,13 @@ const XFontFace* XFontFt_fileFace(const char* family)
 {
     (void)family;
     return NULL;
+}
+
+bool XFontFt_fileMaxAdvance(const XFont* font, int pixelSize, int* outPx)
+{
+    (void)font; (void)pixelSize; (void)outPx;
+    /* face 全关档：无家族槽 face，调用方回落自身度量通道。 */
+    return false;
 }
 
 void XFontFt_setHintMinPxOverride(long minPx)
@@ -1583,6 +1622,13 @@ const XFontFace* XFontFt_fileFace(const char* family)
 {
     (void)family;
     return NULL;
+}
+
+bool XFontFt_fileMaxAdvance(const XFont* font, int pixelSize, int* outPx)
+{
+    (void)font; (void)pixelSize; (void)outPx;
+    /* FT 全关档：无家族槽 face，调用方回落自身度量通道。 */
+    return false;
 }
 
 #endif /* XFONT_FT_ON */

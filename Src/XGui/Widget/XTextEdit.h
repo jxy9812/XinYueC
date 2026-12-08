@@ -8,6 +8,18 @@
  *             嵌套上限一层；编辑类接口自动退出预览）。另含逐块字符
  *             格式状态、toHtml 导出、anchor 悬停/点击信号（对标 QLabel
  *             链接模式）；信号 textChanged/selectionChanged。
+ * @note       **表格（B3）**：预览态按文档表格容器（XTDTable）行列聚合绘制；
+ *             编辑态下光标落在表格单元格内时，Tab/Shift+Tab 走格间导航
+ *             （内嵌编辑器事件过滤器 → XTextCursor NextCell/PreviousCell，
+ *             落点=目标格首、边界不动）。Qt 6.8 的 QTextEdit 本身未把 Tab
+ *             接格间导航（qwidgettextcontrol.cpp:339-356 的
+ *             gotoNextTableCell 是死代码，Tab 走 isAcceptableInput 插入
+ *             '\t'）——本层按任务书要求接线，属**有意的行为偏差**；无表格/
+ *             不在格内时维持编辑器原有 Tab 行为（空消费、不插入）。
+ *             **限制**：格间导航要求内嵌编辑器全文与文档纯文本逐字节一致
+ *             （编辑缓冲是纯文本镜像，普通键入不刷新文档）——用户自由编辑后
+ *             结构可能过期，此时 Tab 不做导航（安全回落，不按过期文档跳错格）。
+ *             tabChangesFocus=true 或只读时同样不导航。
  * @note       模块总开关 XTEXTEDIT_ON。依赖 XPLAINTEXTEDIT_ON。
  * @author     XinYueC 团队
  */
@@ -31,7 +43,23 @@ extern "C" {
 #if XWIDGET_ON && XABSTRACTSCROLLAREA_ON && XPLAINTEXTEDIT_ON && XTEXTEDIT_ON
 
 XCLASS_DEFINE_BEGING(XTextEdit)
-XCLASS_DEFINE_EXTEND_END(XTextEdit, XAbstractScrollArea)
+/** @brief 资源加载虚槽（对标 QTextEdit::loadResource **virtual**，
+ *         qtextedit.h:145；〔2026-11-21 开放〕）。
+ *  @details Qt 里它是 `QTextDocument::loadResource` 的扩展点：文档解析
+ *           遇到外部资源（图片/样式表等）时回调本函数取资源；Qt 缺省
+ *           实现**返回无效 QVariant**（qtextedit.cpp:1481-1487），派生
+ *           控件可重实现以提供自己的资源来源。
+ *           本框架基类缺省同样恒返回 NULL（等价无效 QVariant：平铺模型
+ *           未建资源缓存体系，资源不参与富文本布局）。
+ *           〔2026-11-21 开放〕此前本入口是普通函数、不在虚表 ⇒ 派生控件
+ *           无法覆写 ⇒ 矩阵 §2 登记的「能力面缺口」。现提为虚槽，派生类
+ *           在 `XVTABLE_OVERLOAD_DEFAULT(EXTextEdit_LoadResource, …)` 挂
+ *           自己的实现即可；槽内要回落基类口径用
+ *           `XClass_Parent(XTextEdit, EXTextEdit_LoadResource,
+ *           XVariant*(*)(XTextEdit*, int, const char*))`。
+ *  @note    槽号追加在父类（XAbstractScrollArea）之后、既有槽位序不变。 */
+XCLASS_DEFINE_ENUM(XTextEdit, LoadResource) = XCLASS_VTABLE_GET_SIZE(XAbstractScrollArea),
+XCLASS_DEFINE_END(XTextEdit)
 
 /** @brief 平铺字符格式位集（对标 QTextCharFormat 可承载子集的扁平化，
  *         供 setCurrentCharFormat/mergeCurrentCharFormat 使用）。 */
@@ -54,7 +82,10 @@ typedef struct XTextEdit
     /* 指针组（8B 对齐）。 */
     XPlainTextEdit* m_editor;   /**< 内嵌多行编辑器（拥有）。 */
     XString* m_fontFamily;  /**< 当前字体族（对象拥有）。 */
-    XString* m_documentTitle; /**< 文档标题（对象拥有）。 */
+    XString* m_documentTitle; /**< 文档标题兜底字段（对象拥有）。有
+                                  m_textDoc 时权威是文档元信息
+                                  （XTDMetaInformation_DocumentTitle）；
+                                  本字段仅在无文档承载路径使用。 */
     XString* m_markdown;    /**< Markdown 原文（对象拥有；setMarkdown
                                   写入、内容被替换接口清除）。 */
     XString* m_hoverAnchor; /**< 预览态悬停链接 URL（对象拥有；NULL=无；
@@ -70,7 +101,10 @@ typedef struct XTextEdit
     double m_tabStopDistance; /**< 制表位距（默认 80）。 */
     uint32_t m_textColor;   /**< 当前文字颜色（ARGB）。 */
     uint32_t m_textBackgroundColor; /**< 文本背景色（ARGB；0=默认）。 */
-    int m_alignment;        /**< 当前对齐（位组合，setter/getter 往返任意值，保守保留 int）。 */
+    int m_alignment;        /**< 缺省/回退对齐（逐行数组未设时回落；恒 1 =
+                                 AlignLeft，对标 Qt 缺省 QTextBlockFormat
+                                 的 AlignLeft。Qt 无"整篇对齐"粘性状态 ⇒
+                                 setAlignment 只写目标行范围，不再改写本值）。 */
     int m_autoFormatting;   /**< 自动格式化位集（默认 0；位组合保守保留 int）。 */
     /* [内存治理 2026-10-11] 标志位字（对标 XObject uint32_t 位域风格）：
        5 个 bool 位（含 m_docRichSource）+ 2 个小值域模式枚举（换行模式
@@ -94,15 +128,53 @@ typedef struct XTextEdit
                                   保留格式，Qt 同语义）；编辑器一旦
                                   textChanged 即清位，toHtml 回落「以编辑器
                                   纯文本重建文档」的平铺模型口径。 */
-    uint32_t m_lineWrapMode : 2; /**< 换行模式（XPlainTextEditMode 0..1；默认 WidgetWidth）。 */
+    uint32_t m_lineWrapMode : 2; /**< 换行模式（XPlainTextEditMode 0..3；默认
+                                   WidgetWidth；四值与 Qt QTextEdit::LineWrapMode
+                                   对齐，见 XPlainTextEdit.h 枚举注释）。 */
     uint32_t m_wordWrapMode : 3; /**< 单词换行策略（XTextControlWrap 0..4；默认 WordBoundaryOrAnywhere）。 */
     uint32_t m_textEditFlagsUnused : 22; /**< 保留位（5+2+3+22 = 32 位整字）。 */
     /* [内存治理 2026-10-11] 短整型值：字重 0..65535（默认 400）、光标宽
-       小 px 值、换行列宽/像素宽（int16 承载负值余量）。 */
+       小 px 值、换行列宽/像素宽。
+       [B21 2026-11-20] 换行列宽/像素宽由 int16 放宽为 int32：Qt 的
+       lineWrapColumnOrWidth 是 int（qtextedit.h:124），读回值须与 Qt
+       同口径（不能因 int16 截断而回读不等）。布局中性——本块三字段
+       合计仍为 8B（2+2+4），其后指针字段偏移不变（32/64 位同）。 */
     uint16_t m_fontWeight;  /**< 当前字重（默认 400）。 */
     uint16_t m_cursorWidth; /**< 光标宽（像素；默认 1）。 */
-    int16_t m_lineWrapColumnOrWidth; /**< 换行列宽/像素宽（默认 0；对标
+    int32_t m_lineWrapColumnOrWidth; /**< 换行列宽/像素宽（默认 0；对标
                                       lineWrapColumnOrWidth 属性承载）。 */
+    /* [B7 选区字符格式 2026-11-18 尾部追加] 选区格式操作的撤销/重做
+       记录栈（元素 XTeFmtOp*，指针经 XVector 承载、元素载荷由实现自持；
+       记录 = 变更前/后的「全文档格式快照」：逐片段字符格式 + 逐块对齐）。
+       **为什么不走 XTextDocument 的快照制撤销**：文档快照只回放纯文本
+       （XTextDocument.c xtd_restoreSnapshot「格式不回放」）——用它撤格式
+       既撤不回格式，又会抹掉文档里无关的富格式（setHtml 的粗体等）；
+       故格式操作在本层记双向快照，文本/选区/光标一律不动。记录在编辑
+       缓冲文本变化或文档重建时整体失效（位置空间已变）。 */
+    XVector* m_fmtUndo; /**< 格式操作撤销栈（对象拥有；NULL=未初始化）。 */
+    XVector* m_fmtRedo; /**< 格式操作重做栈（对象拥有；NULL=未初始化）。 */
+    /* [text-align 2026-11-29 尾部追加] 编辑态**逐行对齐数组**（元素 int，
+       XTextControlAlignmentFlag 位组合；0=未设 ⇒ 回落 m_alignment=Left）。
+       下标 = 内嵌编辑器逻辑行号（对标 QTextBlock 索引）。Qt 的块对齐是
+       逐块属性（QTextEdit::setAlignment → QTextCursor::mergeBlockFormat，
+       qtextedit.cpp:750-760）⇒ 编辑态渲染不再整篇下发控制器，改由本数组
+       经 XTextControl 的逐行 provider 消费（绘制/光标/命中/选区同源）。
+       文本变更按行粒度差量调和（键入拆行继承原行对齐，见
+       xte_lineAlignsReconcile）；预览/导出平铺重建后回灌文档块
+       （xte_lineAlignsToDoc）；格式快照恢复后从文档块刷新
+       （xte_lineAlignsFromDoc）。 */
+    XVector* m_lineAligns; /**< 逐行对齐数组（对象拥有；NULL=未初始化）。 */
+    XString* m_lineAlignText; /**< 上次调和的编辑缓冲纯文本快照（对象拥有；
+                                   行粒度差量求差的基线，textChanged 更新）。 */
+    /* [B21 自动项目符号 2026-11-20] 尾部追加（结构体初值铁律：init 整块
+       XMemset 清零，位置初始化器禁止使用本结构）。**增量镜像对齐位**：
+       true = 富文本文档与内嵌编辑缓冲**同文**且文档富结构（列表项）为
+       权威 ⇒ 编辑缓冲的文本变更可按差量搬进文档（拆块继承列表标志 ⇒
+       列表结构在键入过程中不丢）。
+       false = 二者不同文（setHtml 的「缓冲剥标签降级」、富文本 append 等
+       口径）⇒ 不得搬运，文档回落「按编辑缓冲重建」口径（既有行为）。
+       仅在 autoFormatting 含 AutoBulletList 时为 true。 */
+    bool m_autoBulletDocSync; /**< 增量镜像对齐位（见上）。 */
 } XTextEdit;
 
 /** @brief X文本Editclassinit（对标 Qt 同名接口）。
@@ -129,9 +201,13 @@ XTextEdit* XTextEdit_create_ex(XMemoryType memory, XWidget* parent, XWidgetFlags
 /**
  * @brief      设置粗体格式（对标 QTextEdit::setFontWeight 的便捷入口）。
  * @details    P0-E2：粗体即字重——本函数等价 setFontWeight(bold ? 700 :
- *             400)，写 m_fontWeight 并下发内嵌编辑器字体；currentFont()/
- *             currentCharFormat()/isBold() 全部与 setFontWeight 同源
- *             （不再有独立的 m_bold 字段）。
+ *             400)，写 m_fontWeight；currentFont()/currentCharFormat()/
+ *             isBold() 全部与 setFontWeight 同源（不再有独立的 m_bold
+ *             字段）。
+ *             **选区口径与 setFontWeight 同路**（B7）：有选区时只把字重
+ *             合并进选区覆盖的字符（文档片段格式，Qt
+ *             mergeCurrentCharFormat 选区语义），无选区时才把字重同步到
+ *             内嵌编辑器字体（= 后续输入用粗体）。
  */
 void XTextEdit_setBold(XTextEdit* self, bool bold);
 /**
@@ -140,8 +216,14 @@ void XTextEdit_setBold(XTextEdit* self, bool bold);
  */
 bool XTextEdit_isBold(const XTextEdit* self);
 /**
- * @brief      设置斜体格式（写 m_italic 并下发内嵌编辑器字体，
- *             渲染可见；宏别名 setFontItalic 走本函数）。
+ * @brief      设置斜体格式（宏别名 setFontItalic 走本函数）。
+ * @details    B7 选区口径（Qt QTextEdit::setFontItalic →
+ *             mergeCurrentCharFormat，qtextedit.cpp:917-926）：
+ *             - **有选区**：斜体合并进选区覆盖的字符（文档片段格式，
+ *               XTextCursor_mergeCharFormat），其余文本不变；
+ *             - **无选区**：只改「当前格式」——写 m_italic 并下发内嵌
+ *               编辑器字体（后续输入为斜体；整篇当前可见文本随单字体
+ *               编辑器呈现，属纯文本镜像架构的既有近似）。
  */
 void XTextEdit_setItalic(XTextEdit* self, bool italic);
 /**
@@ -149,8 +231,10 @@ void XTextEdit_setItalic(XTextEdit* self, bool italic);
  */
 bool XTextEdit_isItalic(const XTextEdit* self);
 /**
- * @brief      设置下划线格式（写 m_underline 并下发内嵌编辑器字体；
- *             宏别名 setFontUnderline 走本函数）。
+ * @brief      设置下划线格式（宏别名 setFontUnderline 走本函数）。
+ * @details    B7 选区口径同 setItalic（Qt QTextEdit::setFontUnderline，
+ *             qtextedit.cpp:904-915）：有选区只落选区字符，无选区只改
+ *             当前格式并下发内嵌编辑器字体。
  */
 void XTextEdit_setUnderline(XTextEdit* self, bool underline);
 /**
@@ -162,25 +246,32 @@ bool XTextEdit_isUnderline(const XTextEdit* self);
  *         XTextEdit_isItalic）。 */
 #define XTextEdit_fontItalic(self) XTextEdit_isItalic((self))
 /** @brief 设置斜体（对标 QTextEdit::setFontItalic；宏别名复用
- *         XTextEdit_setItalic——斜体写入 m_italic 并下发内嵌编辑器字体，
- *         渲染可见，P0-70）。 */
+ *         XTextEdit_setItalic——B7 起选区落选区字符、无选区落当前格式，
+ *         见 setItalic 注释，P0-70）。 */
 #define XTextEdit_setFontItalic(self, italic) \
     XTextEdit_setItalic((self), (italic))
 /** @brief 查询下划线（对标 QTextEdit::fontUnderline 属性 READ；宏别名
  *         复用 XTextEdit_isUnderline）。 */
 #define XTextEdit_fontUnderline(self) XTextEdit_isUnderline((self))
 /** @brief 设置下划线（对标 QTextEdit::setFontUnderline；宏别名复用
- *         XTextEdit_setUnderline——下划线写入 m_underline 并下发内嵌
- *         编辑器字体，渲染可见，P0-71）。 */
+ *         XTextEdit_setUnderline——B7 起选区落选区字符、无选区落当前
+ *         格式，见 setUnderline 注释，P0-71）。 */
 #define XTextEdit_setFontUnderline(self, underline) \
     XTextEdit_setUnderline((self), (underline))
 /**
- * @brief      设置文字颜色（P0-24：真实下发控制器绘制）。
- * @details    非 0 色下发内嵌编辑器控制器作为正文色覆盖（draw 的正文/
- *             组合下划线/光标取该色）；0 清除覆盖回落调色板 Text 角色。
+ * @brief      设置文字颜色（P0-24：真实下发控制器绘制；B7 选区落选区）。
+ * @details    Qt 语义（qtextedit.cpp:929-953）：`setTextColor` 走
+ *             mergeCurrentCharFormat(fmt.setForeground(...)) —— 有选区只
+ *             改选区字符前景，无选区只改当前格式。
+ *             本库两分支：
+ *             - 有选区：前景合并进选区片段格式（富文本预览/导出按
+ *               XTDFragment.fmt.fgColor 消费，Qt 同源可见）；
+ *             - 无选区：写 m_textColor 并下发内嵌编辑器控制器的正文色覆盖
+ *               （draw 的正文/组合下划线/光标取该色）；0 清除覆盖回落
+ *               调色板 Text 角色。
  *             选区前景与超链接色是语义色（HighlightedText/Link），不随
- *             此覆盖；富文本预览的字色来自 XTDFragment.fgColor，与本
- *             属性互不影响（P0-24 台账口径）。
+ *             控制器覆盖；富文本预览的字色来自片段格式，与控制器的
+ *             覆盖互不影响（P0-24 台账口径）。
  */
 void XTextEdit_setTextColor(XTextEdit* self, uint32_t color);
 /**
@@ -188,31 +279,58 @@ void XTextEdit_setTextColor(XTextEdit* self, uint32_t color);
  */
 uint32_t XTextEdit_textColor(const XTextEdit* self);
 /**
- * @brief      设置对齐方式（P0-26：整篇对齐，按可视行 x 偏移兑现）。
+ * @brief      设置对齐方式（B7：块级属性，落选区覆盖的块/当前块）。
  * @details    数值口径同 Qt::Alignment（AlignLeft=1 / AlignRight=2 /
- *             AlignHCenter=4 / AlignJustify=8），直接下发控制器；绘制、
- *             光标矩形、命中测试、选区矩形同源消费。Justify 按词距分摊
- *             撑满（非末行；末行不拉伸，水平位恰为 Justify 才分摊——
- *             Qt qtextengine.cpp:2443 恰等比较，P0-26 已实现）。
- *             编辑态与预览态同源兑现：编辑态走控制器；预览态逐块写入
- *             文档块对齐（XTextDocument_setBlockAlignment，对标
- *             QTextEdit::setAlignment 落文档块 blockFormat）并请求
- *             重绘——整篇对齐语义，两态界面均有反应。
+ *             AlignHCenter=4 / AlignJustify=8）。Qt 6.8 语义
+ *             （qtextedit.cpp:750-760）：QTextEdit::setAlignment 构造
+ *             QTextBlockFormat 后 `cursor.mergeBlockFormat(fmt)`——有选区
+ *             时作用于**选区覆盖的全部块**、无选区只作用于光标所在块；
+ *             **只改对齐、保留缩进/标题级**（merge 而非替换）。本机 Qt
+ *             6.8.0 offscreen 探针：四块 "aa/bb/cc/dd" 选 pos 0..6 设
+ *             AlignHCenter ⇒ 块 0/1/2 变 4、块 3 保持 1，一步撤销复原。
+ *             - 选区块范围：按块号 [blocksFind(start), blocksFind(end)] 逐块
+ *               `XTextDocument_setBlockFormatRange(对齐, 保留 indent/heading)`
+ *               ——**块外不变**（旧实现写整篇全部块，B7 按 Qt 收窄）；
+ *             - 无选区：当前块（Qt 光标块口径）；
+ *             - **编辑态逐行兑现**（text-align，2026-11-29）：Qt 的块对齐
+ *               在可见编辑面上逐段生效。本控件把目标行范围写入壳侧逐行
+ *               对齐数组（`m_lineAligns`，下标=内嵌编辑器逻辑行号），经
+ *               `XTextControl_setLineAlignmentProvider` 由控制器的绘制/
+ *               光标/命中/选区几何按 row->line 消费——**不再整篇下发**
+ *               `XTextControl_setAlignment`（整篇近似已删除），块外行保持
+ *               原对齐（默认 Left=1）；
+ *             - 预览态逐块按文档块对齐绘制（文档为 Qt 语义真值）；两者在
+ *               `xte_syncDocFromEditor` 平铺重建时由逐行数组回灌文档块，
+ *               保证导出/预览保留逐行对齐。
+ *             选区覆盖块全部同值时不入撤销记录（沿用
+ *             XTextDocument_setBlockFormatRange 的既有同值早退；Qt 6.8
+ *             探针实测同值仍入一步撤销——本条按框架既有语义、登记为子集
+ *             差异）。
  */
 void XTextEdit_setAlignment(XTextEdit* self, int alignment);
 /**
- * @brief      获取对齐方式。
+ * @brief      获取对齐方式（对标 QTextEdit::alignment，qtextedit.cpp:766-770
+ *             = `textCursor().blockFormat().alignment()`）。
+ * @details    **光标所在行（块）口径**：取内嵌编辑器光标所在逻辑行的对齐
+ *             （壳侧逐行数组；文档已同步/预览态时回落文档块对齐），空文档
+ *             或该行未设时回落 m_alignment（缺省 1 = AlignLeft，与 Qt 缺省
+ *             QTextBlockFormat 的 AlignLeft 同值）。不再返回"最后一次
+ *             setAlignment 的整篇值"。
  */
 int XTextEdit_alignment(const XTextEdit* self);
 
 /* 撤销 / 重做 */
-/** @brief 撤销上一次编辑（对标 QTextEdit::undo；委托内嵌编辑器快照栈）。
+/** @brief 撤销上一次编辑（对标 QTextEdit::undo）。
+ * @details 两栈按时间序：**选区格式操作**（B7 起）记在本控件的格式
+ *          撤销栈——有记录时先撤销格式（一步一条、文本/选区/光标不动）；
+ *          无格式记录时委托内嵌编辑器的文本快照栈。
+ *          编辑缓冲文本一变，格式记录即失效（位置空间已变）。
  * @param self 目标控件指针。
  * @return 无返回值。
  */
 void XTextEdit_undo(XTextEdit* self);
-/** @brief 重做上一次被撤销的编辑（对标 QTextEdit::redo；委托内嵌编辑器
- *         快照栈）。
+/** @brief 重做上一次被撤销的编辑（对标 QTextEdit::redo）。
+ * @details 与 undo 对称：先重做格式操作，再委托内嵌编辑器文本栈。
  * @param self 目标控件指针。
  * @return 无返回值。
  */
@@ -220,13 +338,13 @@ void XTextEdit_redo(XTextEdit* self);
 /** @brief 查询当前是否可撤销（对标 QTextEdit::canUndo；与
  *         undoAvailable 信号同源的直接查询接口）。
  * @param self 目标控件指针。
- * @return 撤销快照栈非空返回 true，否则返回 false。
+ * @return 格式撤销栈或文本快照栈非空返回 true，否则返回 false。
  */
 bool XTextEdit_canUndo(const XTextEdit* self);
 /** @brief 查询当前是否可重做（对标 QTextEdit::canRedo；与
  *         redoAvailable 信号同源的直接查询接口）。
  * @param self 目标控件指针。
- * @return 重做快照栈非空返回 true，否则返回 false。
+ * @return 格式重做栈或文本快照栈非空返回 true，否则返回 false。
  */
 bool XTextEdit_canRedo(const XTextEdit* self);
 
@@ -293,8 +411,14 @@ void XTextEdit_setText(XTextEdit* self, const char* text);
  */
 void* XTextEdit_textChanged_signal(XTextEdit* self);
 
-/** @brief currentCharFormatChanged() 信号（对标 QTextEdit::currentCharFormatChanged；
- *         光标格式变化时触发，Task 2.3 接线）。 */
+/** @brief currentCharFormatChanged(const XTextCharFormat&) 信号
+ *         （对标 QTextEdit::currentCharFormatChanged；光标格式变化时触发）。
+ * @details 载荷 = 壳的当前格式（字体族/字号/字重/斜体/下划线/前景/背景
+ *          构造的栈上 XTextCharFormat），以**借用指针**进参数表
+ *          （`XVar(const XTextCharFormat*, …)`，同 XScreen* / XWidget*
+ *          指针载荷先例）；直接连接槽在发射返回前读取，Qt 侧同为 const
+ *          引用借出。零参数连接的既有接线不受影响（XVarList 多出的参数
+ *          槽不读即可）。 */
 void* XTextEdit_currentCharFormatChanged_signal(XTextEdit* self);
 
 /** @brief linkHovered(const char*) 信号（对标 QLabel::linkHovered）。
@@ -373,7 +497,11 @@ void XTextEdit_copy(XTextEdit* self);
  * @return 无返回值。
  */
 void XTextEdit_cut(XTextEdit* self);
-/** @brief X文本Editpaste（对标 Qt 同名接口）。
+/** @brief 粘贴（对标 QTextEdit::paste；qtextedit.cpp:1038-1042 →
+ *         QWidgetTextControl::paste，qwidgettextcontrol.cpp:949-954）。
+ * @details 取 XGuiApplication_clipboard() 的 mimeData 后走
+ *          insertFromMimeData（HTML 视图落富文本）；无 MIME（剪贴板/
+ *          应用子系统裁剪或应用未创建）回落内嵌编辑器纯文本通道。
  * @param self 目标控件指针。
  * @return 无返回值。
  */
@@ -435,7 +563,8 @@ bool XTextEdit_canInsertFromMimeData(const XTextEdit* self,
  * @brief      把 MIME 数据插入当前光标处（对标 QTextEdit::insertFromMimeData；
  *             qwidgettextcontrol.cpp:2712-2751）。
  * @details    只读或无数据时无操作；acceptRichText 且带 HTML 时按 HTML
- *             插入（XTextEdit_insertHtml 的渲染子集），否则插入纯文本。
+ *             片段插入（XTextEdit_insertHtml 同语义：解析为富文本片段
+ *             在光标位落格式），否则插入纯文本。
  *             Qt 还优先 text/markdown —— 本库 XMimeData 无 markdown 视图
  *             （Markdown 解析器已建于 Text/XMarkdownParser，缺的是 MIME
  *             侧 markdown 视图；该分支仍 absent，按纯文本回落）。
@@ -445,11 +574,17 @@ bool XTextEdit_canInsertFromMimeData(const XTextEdit* self,
  */
 void XTextEdit_insertFromMimeData(XTextEdit* self, const XMimeData* source);
 #endif /* XMIMEDATA_ON */
-/** @brief X文本Editset文本背景颜色（对标 Qt 同名接口；P0-25 真实下发）。
- * @details 非 0 色下发控制器作为文本底色覆盖：每可视行文字带（行宽 ×
- *          行高）铺底后再画选区/文字。叠加顺序 = 控件背景（壳负责）→
- *          文本底色 → 选区/额外选择集高亮 → 文字；与 setBackgroundVisible
- *          （编辑器底色开关，壳负责）互不覆盖。0 = 无文本底色。
+/** @brief X文本Editset文本背景颜色（对标 Qt 同名接口；P0-25 真实下发，
+ *         B7 选区落选区）。
+ * @details Qt 语义（qtextedit.cpp:943-953）：setTextBackgroundColor 走
+ *          mergeCurrentCharFormat(fmt.setBackground(...))。本库：
+ *          - **有选区**：底色合并进选区片段格式（富文本预览/导出按片段
+ *            bgColor 铺底）；
+ *          - **无选区**：非 0 色下发控制器作为整篇文本底色覆盖——每可视
+ *            行文字带（行宽 × 行高）铺底后再画选区/文字。叠加顺序 =
+ *            控件背景（壳负责）→ 文本底色 → 选区/额外选择集高亮 → 文字；
+ *            与 setBackgroundVisible（编辑器底色开关，壳负责）互不覆盖。
+ *            0 = 无文本底色（选区路径写显式 0 色 = 清除该段底色）。
  * @param self 目标控件指针。
  * @param color ARGB 颜色值。
  * @return 无返回值。
@@ -460,11 +595,23 @@ void XTextEdit_setTextBackgroundColor(XTextEdit* self, uint32_t color);
  * @return 返回对应值。
  */
 uint32_t XTextEdit_textBackgroundColor(const XTextEdit* self);
-/** @brief X文本Editset字体Family（对标 Qt 同名接口；P0-22 真实下发）。
- * @details 族名写入 m_fontFamily 后**下发内嵌编辑器字体**（与
- *          setFontPointSize 的 xte_applyFontDelta 同路：改字体即改行高/
- *          光标度量，XWidget_setFont 同拍触发 updateGeometry/update）。
- *          族名 NULL/空串按「回落当前字体」处理（不改编辑器字体）。
+/** @brief X文本Editset字体Family（对标 Qt 同名接口；P0-22 真实下发，
+ *         B7 选区落选区）。
+ * @details Qt 语义（qtextedit.cpp:860-873）：setFontFamily 走
+ *          mergeCurrentCharFormat(fmt.setFontFamily(...))；空选区分支只写
+ *          光标 currentCharFormat（qtextcursor.cpp:1917-1929）＝后续输入
+ *          格式，**既有字符一字不动**。本库：
+ *          - **有选区**：族名合并进选区覆盖字符的片段格式，其余文本不变
+ *            （Qt 只改被选字符；本库编辑态可见文本由内嵌编辑器单字体
+ *            呈现，选区格式在富文本预览/导出兑现）；
+ *          - **无选区**：族名只写入 m_fontFamily（currentFont()/
+ *            currentCharFormat()/currentCharFormatChanged 载荷同源）＝
+ *            后续输入用新族；**不下发内嵌编辑器字体** ⇒ 既有可见文本的
+ *            字族不变（已在文本上的整篇改族是 Qt 不做的事）。空文档例外：
+ *            没有既有可见文本可破坏，族名同拍下发编辑器字体，兑现「后续
+ *            键入即按新族渲染」（单字体编辑器的近似）。
+ *          - 族名 NULL/空串按「回落当前字体」处理（两分支都不改；Qt 传空
+ *            QString 会落空族名，本库按既有口径显式登记为子集边界）。
  * @param self 目标控件指针。
  * @param family 字体族。
  * @return 无返回值。
@@ -475,9 +622,13 @@ void XTextEdit_setFontFamily(XTextEdit* self, const char* family);
  * @return 返回 UTF-8 文本；无效时返回空串。
  */
 const char* XTextEdit_fontFamily(const XTextEdit* self);
-/** @brief X文本Editset字体Weight（对标 Qt 同名接口；P0-23/P0-E2 真实下发）。
- * @details 字重写入 m_fontWeight（>0 才生效）并下发内嵌编辑器字体；
- *          setBold/isBold/currentFont()/currentCharFormat() 与本接口同源。
+/** @brief X文本Editset字体Weight（对标 Qt 同名接口；P0-23/P0-E2 真实下发，
+ *         B7 选区落选区）。
+ * @details Qt 语义（qtextedit.cpp:891-902）：setFontWeight 走
+ *          mergeCurrentCharFormat(fmt.setFontWeight(w))。本库：有选区只把
+ *          字重合并进选区字符片段格式；无选区写 m_fontWeight（>0 才生效）
+ *          并下发内嵌编辑器字体。setBold/isBold/currentFont()/
+ *          currentCharFormat() 与本接口同源。
  * @param self 目标控件指针。
  * @param weight 字重（QFont::Weight 数值，如 400 Normal / 700 Bold）。
  * @return 无返回值。
@@ -488,9 +639,24 @@ void XTextEdit_setFontWeight(XTextEdit* self, int weight);
  * @return 返回对应数值；无效时返回 0 或 -1（视接口语义）。
  */
 int XTextEdit_fontWeight(const XTextEdit* self);
-/** @brief X文本Editset字体Point尺寸（对标 Qt 同名接口）。
+/** @brief X文本Editset字体Point尺寸（对标 QTextEdit::setFontPointSize；
+ *         B7 选区落选区）。
+ * @details Qt 语义（qtextedit.cpp:875-881）：走
+ *          mergeCurrentCharFormat(fmt.setFontPointSize(s))；空选区分支只写
+ *          光标 currentCharFormat（qtextcursor.cpp:1917-1929）＝后续输入
+ *          格式，**既有字符的字号不动**。本库：
+ *          - **有选区**：字号合并进选区字符片段格式（预览渲染按片段
+ *            像素字号重算行高，导出同源），其余文本字号不变；
+ *          - **无选区**：只改当前插入格式 m_fontPointSize（currentFont()/
+ *            currentCharFormat()/信号载荷同源）＝后续输入用新字号；
+ *            **不下发内嵌编辑器字体** ⇒ 既有文本的片段字号与可见字号不变
+ *            （单字体镜像编辑器会把整篇改字号，Qt 不做）。空文档例外同
+ *            setFontFamily（没有既有文本，下发编辑字体兑现后续键入渲染）。
+ *            zoomIn/zoomOut 是 Qt zoomInF 的整篇基础字号缩放，仍按绝对
+ *            磅值同步编辑器字体。
+ *          - size <= 0 忽略（Qt 文档注：非正值行为未定义）。
  * @param self 目标控件指针。
- * @param size 尺寸（像素）。
+ * @param size 字号（磅）。
  * @return 无返回值。
  */
 void XTextEdit_setFontPointSize(XTextEdit* self, double size);
@@ -499,7 +665,11 @@ void XTextEdit_setFontPointSize(XTextEdit* self, double size);
  * @return 返回对应值。
  */
 double XTextEdit_fontPointSize(const XTextEdit* self);
-/** @brief X文本Editset当前字体（对标 Qt 同名接口）。
+/** @brief X文本Editset当前字体（对标 QTextEdit::setCurrentFont 的族名子集）。
+ * @details Qt 的 setCurrentFont(const QFont&) 会整体设置族/字号/字重/斜体/
+ *          下划线（qtextedit.cpp:955-961）；本库签名只承载族名 ⇒ 等价
+ *          setFontFamily（有选区落选区；无选区只改当前插入格式，既有
+ *          可见文本不变，见 setFontFamily）。字号/字重等仍走各自 setter。
  * @param self 目标控件指针。
  * @param family 字体族。
  * @return 无返回值。
@@ -538,9 +708,41 @@ void XTextEdit_setTabStopDistance(XTextEdit* self, double distance);
  * @return 返回对应值。
  */
 double XTextEdit_tabStopDistance(const XTextEdit* self);
+/** @brief 自动格式化位集（对标 QTextEdit::AutoFormatting，qtextedit.h:62-67）。
+ * @details Qt 6.8 的 AutoFormattingFlag **只有三项**（qtextedit.h:62-67）：
+ *          AutoNone = 0、AutoBulletList = 0x00000001、AutoAll = 0xffffffff
+ *          （AutoTextReplacement / AutoBlockReplacement 在 Qt 6 已删）。
+ *          本枚举与 Qt **逐项 1:1**（含 AutoNone = 0）：缺省 0 即 AutoNone。 */
+typedef enum XTextEditAutoFormatting
+{
+    XTextEditAutoFormatting_AutoNone       = 0x00000000, /**< 无自动格式化（Qt AutoNone = 0）。 */
+    XTextEditAutoFormatting_AutoBulletList = 0x00000001, /**< 自动项目符号列表。 */
+    XTextEditAutoFormatting_AutoAll       = 0xffffffff  /**< 全部（Qt 6.8 仅 AutoBulletList 一项可实现）。 */
+} XTextEditAutoFormatting;
 /** @brief X文本Editset自动Formatting（对标 Qt 同名接口）。
+ * @details **消费点**（B21）：开启 AutoBulletList 后，回车/键入按 Qt 6.8
+ *          规则在**富文本文档**里维护列表结构：
+ *          ① 块首键入 '-' 或 '*' ⇒ 建列表项（qtextedit.cpp:1390-1405
+ *             `createAutoBulletList`：ListDisc、列表缩进=块缩进+1、块自身
+ *             缩进归零；键入的字符被吞掉不进正文）；
+ *          ② 列表项内回车 ⇒ 续行（下一块继承列表格式）；
+ *          ③ **空**列表项回车 ⇒ 结束列表（该块退回普通段落，且**不插入
+ *             新块**——qwidgettextcontrol.cpp:3194-3241 insertParagraphSeparator
+ *             「空块复位块格式，格式变化则不插新块」）。
+ *          列表状态落在富文本文档的块列表属性（XTextDocument 的
+ *          isListItem/listStyle/indentLevel），由既有渲染层画标记、
+ *          toHtml 导出 `<ul>/<ol>/<li>`——**不新造列表体系**。
+ * @note  **本 setter 是纯位写，不改写富文本文档**（对齐 Qt 6.8
+ *          qtextedit.cpp:2326-2331 `d->autoFormatting = features;`）：
+ *          开关本身既不重建文档也不清 m_docRichSource。
+ * @note  **生效前提**：自动项目符号的列表状态落在**富文本文档**的块属性
+ *          上，而编辑缓冲是纯文本子控件 ⇒ 只有「文档与编辑缓冲同文」
+ *          时编辑缓冲的块坐标才与文档块坐标一一对应，特性才生效。
+ *          不同文时（如 setHtml 的「剥标签降级」缓冲与文档正文不同文）
+ *          本特性**整体停用**（键入的 '-' 照常进正文，不被吞掉），
+ *          文档富结构原样保留；待文档按既有口径与缓冲对齐后特性自动恢复。
  * @param self 目标控件指针。
- * @param features int 参数。
+ * @param features int 参数（XTextEditAutoFormatting 位集）。
  * @return 无返回值。
  */
 void XTextEdit_setAutoFormatting(XTextEdit* self, int features);
@@ -560,26 +762,36 @@ void XTextEdit_setTabChangesFocus(XTextEdit* self, bool b);
  * @return 条件成立返回 true，否则返回 false。
  */
 bool XTextEdit_tabChangesFocus(const XTextEdit* self);
-/** @brief X文本Editset文档标题（对标 Qt 同名接口）。
+/** @brief 设置文档标题（对标 QTextEdit::setDocumentTitle；qtextedit.h:111-112
+ *         inline 写 document()->setMetaInformation(DocumentTitle, title)）。
+ * @details 标题是**文档元信息**：本接口写 m_textDoc 的
+ *          XTDMetaInformation_DocumentTitle（XTextDocument.h:951）。
+ *          无文档承载（XTEXTDOCUMENT_ON=0）时写壳字段兜底。
  * @param self 目标控件指针。
- * @param title 标题文本。
+ * @param title 标题文本（UTF-8；NULL 等同空串）。
  * @return 无返回值。
  */
 void XTextEdit_setDocumentTitle(XTextEdit* self, const char* title);
-/** @brief X文本Editdocument标题（对标 Qt 同名接口）。
+/** @brief 读取文档标题（对标 QTextEdit::documentTitle；qtextedit.h:113-114
+ *         inline 读 document()->metaInformation(DocumentTitle)）。
+ * @details setHtml 的 `<title>` 解析结果因此对该 API 可见。
  * @param self 目标控件指针。
- * @return 返回 UTF-8 文本；无效时返回空串。
+ * @return 借用 UTF-8 文本；永不 NULL（无标题/无效时返回空串）。
  */
 const char* XTextEdit_documentTitle(const XTextEdit* self);
-/** @brief X文本Editset撤销重做启用（对标 Qt 同名接口）。
+/** @brief 启用/禁用撤销重做（对标 QTextEdit::setUndoRedoEnabled；
+ *         qtextedit.h:118-119 inline 委托 document()->setUndoRedoEnabled）。
+ * @details 文档为权威；maximumBlockCount>0 期间 set(true) 被文档拒绝
+ *          （XTextDocument.c:3007-3015），内嵌编辑器镜像生效值。
  * @param self 目标控件指针。
  * @param enable bool 开关：true 启用。
  * @return 无返回值。
  */
 void XTextEdit_setUndoRedoEnabled(XTextEdit* self, bool enable);
-/** @brief X文本Editis撤销重做启用（对标 Qt 同名接口）。
+/** @brief 查询撤销重做是否启用（对标 QTextEdit::isUndoRedoEnabled；
+ *         qtextedit.h:116-117 inline 读 document()->isUndoRedoEnabled()）。
  * @param self 目标控件指针。
- * @return 条件成立返回 true，否则返回 false。
+ * @return 文档启用撤销重做返回 true。
  */
 bool XTextEdit_isUndoRedoEnabled(const XTextEdit* self);
 /** @brief X文本Editset行换行模式（对标 Qt 同名接口）。
@@ -692,20 +904,35 @@ void XTextEdit_setCursorWidth(XTextEdit* self, int width);
  * @return 返回对应数值；无效时返回 0 或 -1（视接口语义）。
  */
 int XTextEdit_cursorWidth(const XTextEdit* self);
-/** @brief 从当前光标处查找文本（对标 QTextEdit::find；实现既有空桩）。
+/** @brief 从当前光标处查找文本（对标 QTextEdit::find）。
  * @details 委托内嵌编辑器 XPlainTextEdit_find：按 UTF-8 字节偏移逐行
- *          匹配；flags 仅支持最低位，与
- *          QTextDocument::FindFlag::FindBackward 数值一致。
+ *          匹配；flags 数值与 QTextDocument::FindFlag 逐位一致，控制器
+ *          三种标志（FindBackward=1 / FindCaseSensitively=2 /
+ *          FindWholeWords=4）都消费。
  *          命中后将内嵌编辑器光标置于命中处并请求重绘（向前查找光标
  *          落在命中结束处，向后查找落在命中起始处，便于连续查找），
  *          同时刷新外层控件；未命中保持原位。
  * @param self 目标控件指针；NULL 或内嵌编辑器缺失时返回 false。
  * @param exp UTF-8 查找串；NULL 或空串返回 false。
- * @param flags 查找方向标志：1 = FindBackward（向后查找），
- *        0 = 向前查找。
+ * @param flags XTextDocument::FindFlag 位组合（默认 0 = 向前、
+ *        不区分大小写、非整词）。
  * @return 命中返回 true；未命中返回 false。
  */
 bool XTextEdit_find(XTextEdit* self, const char* exp, int flags);
+
+/** @brief 从当前光标处按正则查找（对标 QTextEdit::find(
+ *        const QRegularExpression&, FindFlags)，qtextedit.h:132）。
+ * @details 委托内嵌编辑器 XPlainTextEdit_findRegex → 控制器
+ *          XTextControl_findRegex：pattern 为 UTF-8 正则；flags 三标志
+ *          同布尔 find；大小写由 flags 覆盖 pattern 自带选项（Qt 6.8.3
+ *          qtextdocument.cpp:1521-1525）。命中后选区即命中串并刷新
+ *          外层控件；非法 pattern 恒不命中。
+ * @param self 目标控件指针；NULL 或内嵌编辑器缺失时返回 false。
+ * @param pattern UTF-8 正则；NULL/空串返回 false。
+ * @param flags XTextDocument::FindFlag 位组合。
+ * @return 命中返回 true；未命中返回 false。
+ */
+bool XTextEdit_findRegex(XTextEdit* self, const char* pattern, int flags);
 
 /* ==================== 光标几何与查找（对标 QPlainTextEdit 同组 API） ==== */
 
@@ -777,25 +1004,70 @@ XPoint XTextEdit_cursorForPosition(const XTextEdit* self, const XPoint* pos);
 
 /** @brief 在当前光标处插入纯文本（对标 QTextEdit::insertPlainText）。
  * @details 委托内嵌编辑器 XPlainTextEdit_insertPlainText（支持 \n 跨行
- *          插入，插入后光标落在插入文本之后）；随后以编辑器当前文本
- *          刷新富文本文档并请求重绘，保持文档与显示一致。
- * @note       格式承载差异：新插入文本不携带当前字符格式（Qt 会套用
- *             currentCharFormat）；富文本文档按纯文本口径同步，原文档
- *             片段格式会被重建。
+ *          插入，插入后光标落在插入文本之后）；文档镜像同步插入同一段
+ *          文本并请求重绘。
+ * @note       携带当前字符格式（Qt 真语义：qwidgettextcontrol.cpp:3102-3105
+ *             → QTextCursor::insertText(text) 无格式重载，
+ *             qtextcursor.cpp:1385-1390 取 cursor.charFormat()——新文本
+ *             套用壳层粗体/斜体/下划线三位状态，与 XTextEdit_setBold/
+ *             setItalic/setUnderline 的无选区路径同源）；有选区时先删
+ *             选区再插入（插入点在选区头）。**纯文本入口**：不解析
+ *             Markdown/HTML 标记，标记原样落入文本（富文本入口是
+ *             setHtml/insertHtml；XTextEdit_toMarkdown 才做序列化）。
  * @param self 目标控件指针；NULL、内嵌编辑器缺失或 text 为 NULL 时无操作。
  * @param text UTF-8 文本（可含 \n）；空串无效果。
  * @return 无返回值。
  */
 void XTextEdit_insertPlainText(XTextEdit* self, const char* text);
 
-/** @brief 在当前光标处插入 HTML（对标 QTextEdit::insertHtml 的平铺降级）。
- * @details 复用 setHtml 的标签剥离口径（b/i/u/br/p 子集，其余标签整体
- *          丢弃、实体不展开）得到纯文本后，按 XTextEdit_insertPlainText
- *          语义在光标处插入。
- * @note       格式差异：Qt 保留 HTML 内联格式插入；平铺模型剥离全部
- *             标记仅插纯文本，当前字符格式状态保持不变。
- * @param self 目标控件指针；NULL 或 html 为 NULL 时无操作。
- * @param html UTF-8 HTML 片段。
+/** @brief 在当前光标处插入 HTML（对标 QTextEdit::insertHtml 的片段解析插入）。
+ * @details Qt 语义（qtextedit.cpp:2361-2366 → qwidgettextcontrol.cpp
+ *          :3109-3113 → QTextCursor::insertHtml = QTextDocumentFragment::
+ *          fromHtml(html, doc) 后 insertFragment，qtextcursor.cpp:2245-2251
+ *          与 2217-2227）：解析 HTML 为富文本片段（**内联格式** b/i/u/
+ *          strong/em/span 样式、**块结构** p/br/h1-h6/ul/ol/li）在光标位
+ *          插入；有选区先替换选区（插入点在选区头）；不改变光标位之后的
+ *          内容格式。
+ * @note       实现口径：复用 XTextDocument 既有 HTML 渲染子集解析
+ *             （xtd_parseHtml，setHtml 同源单一定义点）把片段解析进临时
+ *             文档，再按块边界合并进当前文档光标位（对标 Qt QTextCopyHelper
+ *             的块边界插入 qtextdocumentfragment.cpp:25-115；本机 Qt 6.8.0
+ *             offscreen 探针同构取证）：
+ *             - 片段**首块并入插入点所在块**（只落行内格式，当前块的段
+ *               属性不动）；插入位为文档 0 时目标首块整值继承源首块段
+ *               属性（Qt `pos == 0 && insertPos == 0` 特例，
+ *               qtextdocumentfragment.cpp:81-90）；片段后续块经块分隔符
+ *               携带各自段属性（标题级/对齐/缩进/列表归属）。
+ *             - 内联格式逐片段落 XTDCharFormat（xtd_parseHtml 渲染子集：
+ *               b/i/u/strong/em、s/strike/del、sup/sub、font(color/size)、
+ *               span(style background-color)、a(href)）。
+ *             - 当前字符格式状态**随片段尾字符格式走**（探针 A/B/D：
+ *               insertFragment 后 cursor.charFormat() = 光标前一个字符 =
+ *               片段尾字符格式——"<b>X</b>普通" 后粗体位复位）；纯文本
+ *               片段不继承壳层当前格式（探针 C：bold 当前态下
+ *               insertHtml("abc") 片段不带粗体——与 insertPlainText 相反，
+ *               HTML 导入走文档缺省格式基线）。
+ *             - 编辑态/预览态双路径与 insertPlainText 同编排
+ *               （xte_exitPreview、xte_ensureDocText 新鲜化、
+ *               beginEditBlock 单撤销步、m_docRichSource 置位）。
+ * @note       有界子集（与 Qt QTextHtmlParser 全量的差距，逐条登记）：
+ *             - 解析面 = xtd_parseHtml 渲染子集（见 XTextDocument.c 解析
+ *               核心注）：表格/图片/CSS 全量（margin/padding 等）/内联
+ *               嵌套超两层/span 背景色以外样式不做——相应标签按子集口径
+ *               丢弃或部分承载（setHtml 同边界，解析层单一定义点）；
+ *             - br 是块界（平铺模型无块内软换行 U+2028 承载；Qt br 是块内
+ *               行分隔符）——合并后纯文本同形，块数与 Qt 不同（setHtml
+ *               同边界）；
+ *             - 片段按零格式基线解析（Qt fromHtml 的第二参只是
+ *               resourceProvider——仅用于 CSS 声明解析与背景/图片资源
+ *               查找，qtexthtmlparser.cpp:676/:1523；片段文档是独立
+ *               `new QTextDocument`（qtextdocumentfragment.cpp:191-193
+ *               唯一构造、:1287 调用），基线是解析器内置缺省格式，
+ *               **不继承目标文档 defaultFormat**——本库零格式基线与该
+ *               内置缺省的差距同此登记，setHtml 同边界）。
+ * @param self 目标控件指针；NULL、html 为 NULL 或内嵌编辑器缺失时无操作。
+ * @param html UTF-8 HTML 片段；空串/纯标签无文本时无操作（Qt
+ *             fragment.isEmpty() 同口径）。
  * @return 无返回值。
  */
 void XTextEdit_insertHtml(XTextEdit* self, const char* html);
@@ -821,16 +1093,24 @@ int XTextEdit_lineWrapColumnOrWidth(const XTextEdit* self);
  */
 void XTextEdit_setLineWrapColumnOrWidth(XTextEdit* self, int w);
 
-/** @brief 加载指定类型与名称的资源（对标 QTextEdit::loadResource）。
+/** @brief 加载指定类型与名称的资源（对标 QTextEdit::loadResource
+ *         **virtual**，qtextedit.h:145）。
  * @details Qt 中该函数是 QTextDocument::loadResource 的扩展，默认实现
  *          返回无效 QVariant；平铺模型未建立资源缓存体系（图片等资源
  *          不参与富文本布局），故恒返回 NULL 承载"无效 QVariant"语义。
+ *          〔2026-11-21 开放〕本入口现为**虚槽分派入口**：派生控件在
+ *          `XVTABLE_OVERLOAD_DEFAULT(EXTextEdit_LoadResource, …)` 挂自己
+ *          的实现即可接管；未挂表时走基类缺省（VXTextEdit_loadResource，
+ *          行为与改造前逐条一致）。派生槽内要回落基类口径用
+ *          `XClass_Parent(XTextEdit, EXTextEdit_LoadResource,
+ *          XVariant*(*)(XTextEdit*, int, const char*))`。
  * @note       资源体系未建：type/name 仅保持签名一致，不被使用；资源
  *             加载请在上层自行缓存实现。
  * @param self 目标控件指针；可为 NULL。
  * @param type 资源类型（QTextDocument::ResourceType 数值承载）。
  * @param name 资源名称（QUrl 的 UTF-8 字符串承载）；可为 NULL。
- * @return 恒返回 NULL（资源未建立，调用方无需释放）。
+ * @return 基类缺省恒返回 NULL（资源未建立，调用方无需释放）；派生实现
+ *         可返回自有资源变体（调用方 XClassDelete 释放）。
  */
 XVariant* XTextEdit_loadResource(XTextEdit* self, int type, const char* name);
 
@@ -843,6 +1123,10 @@ XVariant* XTextEdit_loadResource(XTextEdit* self, int type, const char* name);
  *             置位方向（对标 QTextCharFormat 仅携带已置属性再合并的
  *             语义）；颜色/字体族等富格式不在位集承载范围，经
  *             setTextColor/setFontFamily 等独立属性接口承载。
+ *             **选区口径（B7 登记）**：本 X 独有位集入口只改当前格式
+ *             状态，**不落选区**；Qt 同名 QTextCharFormat 版有选区时改
+ *             选区。需要「选区落格式」请用 setFontWeight/setFontItalic/
+ *             setFontUnderline（同屏 Qt 逐 setter 口径）。
  * @param self 目标控件指针；NULL 无操作。
  * @param format XTextEditCharFormatProp 位组合。
  * @return 无返回值。
@@ -857,6 +1141,8 @@ void XTextEdit_mergeCurrentCharFormat(XTextEdit* self, int format);
  * @note       承载差异：Qt 的 QTextCharFormat 还含颜色/字号/字体族等，
  *             平铺模型以位集承载粗体/斜体/下划线三属性，其余经
  *             setTextColor/setFontFamily/setFontPointSize 等接口承载。
+ *             与 mergeCurrentCharFormat 同为位集状态入口，**不落选区**
+ *             （B7 登记）。
  * @param self 目标控件指针；NULL 无操作。
  * @param format XTextEditCharFormatProp 位组合。
  * @return 无返回值。
@@ -879,13 +1165,33 @@ void XTextEdit_setCurrentCharFormat(XTextEdit* self, int format);
  */
 int XTextEdit_currentCharFormat(const XTextEdit* self);
 
-/** @brief 滚动到指定锚点（对标 QTextEdit::scrollToAnchor 的子集降级）。
- * @details 渲染子集仅承载 <a href> 链接锚（不解析 <a name> 目标锚），
- *          无目标锚几何可定位；本函数保持接口存在性，当前为无操作。
- * @note       子集边界：name 目标锚不在渲染子集内；anchor 仅保持签名
- *             一致，不被使用。
+/** @brief 滚动到指定锚点（对标 QTextEdit::scrollToAnchor，
+ *         qtextedit.cpp:2368-2389）。
+ * @details B6 起为**真实现**：锚点来自 XTextDocument 的文档锚点表——HTML
+ *          导入（setHtml/appendHtml）在 `<a name="x">` 与任意起始标签的
+ *          `id="x"` 处登记「名称 → 文档字符位置」（Qt 口径：
+ *          qtexthtmlparser.cpp:1759-1761 的 Html_a 的 name、
+ *          :1907-1910 的通用 id；同名取首个，对齐
+ *          QWidgetTextControl::anchorPosition 的文档顺序扫描）。命中后用
+ *          **与预览绘制/命中共用**的逐可视行几何（xte_walkRich）求目标行
+ *          顶 y 并设垂直滚动条：预览态写壳的滚动条、编辑态写内嵌编辑器
+ *          滚动条。滚动范围为既有入口（xte_updatePreviewScroll /
+ *          XPlainTextEdit 自身），不手搓范围公式。
+ *          行为对齐 Qt：不改变光标、不聚焦、不发控件信号（textChanged/
+ *          selectionChanged/cursorPositionChanged 均不发射）。
+ * @note       ① 未命中行为按 Qt 6.8 **实文**：QTextEdit::scrollToAnchor
+ *             在 anchorPosition 返回 QPointF() 后无条件 setValue(0)，即
+ *             滚回文档顶（Qt 自身 doc 注释称 "does nothing" 与实文不符；
+ *             本机 Qt 6.8.0 offscreen 探针实测 100 → 0）。**不是**无操作。
+ *             ② 空 anchor 串按 Qt 早退（无操作）。
+ *             ③ 承载差异：锚点存在文档侧表而非 QTextCharFormat，故
+ *             toHtml 不重写 `<a name>`；Markdown 标题不自动建锚点（Qt
+ *             6.8.0 探针：setMarkdown("# Title") 的 toHtml 无 `<a name`，
+ *             scrollToAnchor("Title") 按未命中处理）。
+ *             ④ 未实现 Qt 的「控件不可见时暂存锚点、showEvent 再滚」
+ *             （qtextedit.cpp:1895-1898）：本层调用即按当前滚动条生效。
  * @param self 目标控件指针；可为 NULL。
- * @param anchor 锚点名称；可为 NULL，不被使用。
+ * @param anchor 锚点名称（UTF-8）；NULL/空串无操作。
  * @return 无返回值。
  */
 void XTextEdit_scrollToAnchor(XTextEdit* self, const char* anchor);
@@ -916,8 +1222,9 @@ XTextDocument* XTextEdit_document(const XTextEdit* self);
 #endif /* XTEXTDOCUMENT_ON */
 
 /** @brief 设置 Markdown 内容（对标 QTextEdit::setMarkdown）。
- * @details 原文承载：完整保存 md 原文（markdown()/toMarkdown() 返回的
- *          即该原文）。真解析落文档（W3-a）：XMarkdownParser 按 GitHub 档
+ * @details 原文承载：完整保存 md 原文（markdown() 返回的即该原文，
+ *          任务书定案；toMarkdown 已改 Qt 真语义——由文档重生成序列化，
+ *          见 XTextEdit_toMarkdown）。真解析落文档（W3-a）：XMarkdownParser 按 GitHub 档
  *          解析写入富文本文档（标题/列表/引用/代码块/行内格式，语义契约
  *          见 XMarkdownParser.h）；内嵌编辑器写入解析后的纯文本（Qt
  *          QTextEdit::toPlainText 委托 document()->toPlainText——
@@ -934,15 +1241,32 @@ XTextDocument* XTextEdit_document(const XTextEdit* self);
  */
 void XTextEdit_setMarkdown(XTextEdit* self, const char* md);
 
-/** @brief 导出 Markdown 文本（对标 QTextEdit::toMarkdown 的平铺降级）。
- * @details 若内容经 setMarkdown 写入则返回其原文堆拷贝；否则以当前
- *          纯文本降级导出（纯文本本身是合法 Markdown）。
- * @note       Markdown 生成未建：不按文档结构生成标记语法。
- * @param self 目标控件指针；NULL 返回 NULL。
- * @return 堆上新建的 UTF-8 文本（调用方以 XFree_System 释放）；内存
+/** @brief 导出 Markdown 文本（对标 QTextEdit::toMarkdown，GitHub 缺省档）。
+ * @details Qt 真语义（qtextedit.h:140 缺省参数 MarkdownDialectGitHub →
+ *          qwidgettextcontrol.cpp:3188-3190 → qtextdocument.cpp:3683-3692
+ *          QTextMarkdownWriter）：**恒由文档重生成**标记语法——标题
+ *          （#×级）、列表、引用、行内粗体/斜体等按文档结构序列化
+ *          （委托 XTextDocument_toMarkdown，已与本机 Qt 6.8.0 探针
+ *          逐字节对拍，见 XTextDocumentApiAlignTest.c）。编辑态先把
+ *          文档镜像按编辑器纯文本新鲜化；预览态文档即真源直通。
+ *          markdown() 读 setMarkdown 原文（任务书定案保留）与本导出
+ *          口径独立。
+ * @param self 目标控件指针；NULL 返回空串（堆分配）。
+ * @return 堆上新建的 UTF-8 Markdown（调用方以 XFree_System 释放）；内存
  *         分配失败返回 NULL。
  */
 char* XTextEdit_toMarkdown(const XTextEdit* self);
+
+/** @brief 导出 Markdown 文本（toMarkdown 的档位重载，对标
+ *         QTextEdit::toMarkdown(MarkdownFeatures features)）。
+ * @param self 目标控件指针；NULL 返回空串（堆分配）。
+ * @param features XTextDocumentMarkdownFeature 位组合（数值 = Qt
+ *         QTextDocument::MarkdownFeatures 枚举值：GitHub 档 0x104F0C /
+ *         CommonMark 档 0；当前文档级序列化恒按 GitHub 档输出，档位
+ *         差异由 XTextDocument_toMarkdown 登记的子集边界承载）。
+ * @return 同 XTextEdit_toMarkdown。
+ */
+char* XTextEdit_toMarkdown_2(const XTextEdit* self, int features);
 
 /** @brief 查询 Markdown 原文（markdown 属性 READ 承载）。
  * @param self 目标控件指针；NULL 或未经 setMarkdown 写入时返回空串。
@@ -963,12 +1287,20 @@ const char* XTextEdit_markdown(const XTextEdit* self);
 void XTextEdit_setPlainText(XTextEdit* self, const char* text);
 
 /**
- * @brief      X文本Editprint（对标 Qt 同名接口）。
- * @param self 目标控件指针。
- * @param printer 打印机指针。
- * @return 无返回值。
- * @note       子集边界：本库未建 QPagedPaintDevice/分页打印基础设施，
- *             当前为空承载（接口存在性对齐 Qt QTextEdit::print）。
+ * @brief      打印文档（对标 Qt QTextEdit::print，qtextedit.h:158）。
+ * @details    2026-11-18 B4：由「空承载」改为**真打印**——把本控件的
+ *             文档（富文本预览档用富文本文档；纯文本档用内嵌编辑器的
+ *             文档）经文档级 `XTextDocument_print` 排版输出到打印设备：
+ *             逐页分页绘制 + 页码（纸内右下角）。
+ * @note       **设备类型差异**：框架无 QPagedPaintDevice ⇒ 设备参数是
+ *             通用 `XPaintDevice*`（如 `XImage_paintDevice(img)`）。
+ *             本层有一道**尽力而为**的设备守卫：它**读取**设备字段做
+ *             判别，**不是类型安全的**（非设备指针可能被误放行）——不
+ *             放行时**不调用设备的绘制入口**，但不可依赖它挡野指针；
+ *             调用方必须传入真实 XPaintDevice*。
+ * @param      self 目标控件指针；NULL 无操作。
+ * @param      printer 打印设备指针（XPaintDevice*，借用）；NULL 无操作。
+ * @return     无返回值。
  */
 void XTextEdit_print(XTextEdit* self, void* printer);
 

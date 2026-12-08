@@ -407,15 +407,11 @@ static bool xq_ic_availableSizeHas(const XIcon* icon, int size)
     return found;
 }
 
-/** @brief actualSize 正方形便捷查询（Normal/Off）。 */
+/** @brief actualSize 正方形便捷查询（Normal/Off；按值返回）。 */
 static XSize xq_ic_actualSize(const XIcon* icon, int size)
 {
-    XSize result;
-    result.width = 0;
-    result.height = 0;
-    XIcon_actualSize(icon, size, size, XIconMode_Normal, XIconState_Off,
-                     &result);
-    return result;
+    return XIcon_actualSize(icon, size, size, XIconMode_Normal,
+                            XIconState_Off);
 }
 
 /* ==================== ① fromTheme 命中自造主题 ==================== */

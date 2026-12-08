@@ -62,9 +62,13 @@ typedef enum XItemFlag
  *             大小写，不受 MatchCaseSensitive 影响）；
  *             ② 其余文本模式按 cs 比较，缺省**不区分大小写**；
  *             ③ 只扫描 start 所在**列**的各行，MatchWrap 从尾回绕；
- *             ④ MatchRegularExpression/MatchWildcard 需要正则子系统，
- *             本库无 XRegularExpression（对应 Qt QRegularExpression）
- *             ⇒ 传入时返回 0 条（不降级成子串匹配，避免给出错答案）。
+ *             ④ MatchRegularExpression 把 value 当 QRegularExpression
+ *             pattern、按**部分匹配**（Qt `t.contains(rx)`）判定，无效
+ *             pattern ⇒ 0 条；MatchWildcard 走
+ *             `wildcardToRegularExpression(value, NonPathWildcardConversion)`
+ *             （**完整锚定**、`*`/`?`/`[]` 字符类/元字符转义，见 Qt 6.8
+ *             qregularexpression.cpp:1930-2033）再匹配。两者均受
+ *             MatchCaseSensitive 位控制（无该位 ⇒ CaseInsensitiveOption）。
  */
 typedef enum XMatchFlag
 {
@@ -72,8 +76,8 @@ typedef enum XMatchFlag
     XMatchFlag_MatchContains = 1,         /**< 包含（对标 MatchContains）。 */
     XMatchFlag_MatchStartsWith = 2,       /**< 前缀（对标 MatchStartsWith）。 */
     XMatchFlag_MatchEndsWith = 3,         /**< 后缀（对标 MatchEndsWith）。 */
-    XMatchFlag_MatchRegularExpression = 4,/**< 正则（需正则子系统，未建）。 */
-    XMatchFlag_MatchWildcard = 5,         /**< 通配（需正则子系统，未建）。 */
+    XMatchFlag_MatchRegularExpression = 4,/**< 正则（QRegularExpression 语义）。 */
+    XMatchFlag_MatchWildcard = 5,         /**< 通配（fromWildcard 语义）。 */
     XMatchFlag_MatchFixedString = 8,      /**< 定长串（对标 MatchFixedString）。 */
     XMatchFlag_MatchTypeMask = 0x0F,      /**< 匹配方式掩码（对标 MatchTypeMask）。 */
     XMatchFlag_MatchCaseSensitive = 0x10, /**< 区分大小写（位）。 */
@@ -146,6 +150,276 @@ XCLASS_DEFINE_ENUM(XAbstractItemModel, SupportedDropActions),
  *         SupportedDropActions 槽，由本类挂表的
  *         VXAbstractItemModel_supportedDragActions 承载）。 */
 XCLASS_DEFINE_ENUM(XAbstractItemModel, SupportedDragActions),
+/** @brief 提交虚槽（对标 QAbstractItemModel::submit **virtual**，
+ *         qabstractitemmodel.h:384）。
+ *  @details Qt 里由视图消费：`QAbstractItemView::closeEditor` 在
+ *           EndEditHint == SubmitModelCache 时调 `d->model->submit()`
+ *           （qabstractitemview.cpp:3014-3016）。
+ *           〔2026-11-21 开放〕此前是普通函数、不在虚表 ⇒ ① 派生模型无法
+ *           覆写；② X 的 closeEditor 从不调用它 ⇒ 全仓零生产消费端
+ *           （矩阵 §2 把本条列为能力面缺口）。追加在尾部，既有槽位序不变。 */
+XCLASS_DEFINE_ENUM(XAbstractItemModel, Submit),
+/** @brief 回滚虚槽（对标 QAbstractItemModel::revert **virtual**，
+ *         qabstractitemmodel.h:385）；视图在 EndEditHint == RevertModelCache
+ *         时调 `d->model->revert()`（qabstractitemview.cpp:3018-3020）
+ *         〔2026-11-21 开放〕。 */
+XCLASS_DEFINE_ENUM(XAbstractItemModel, Revert),
+/* ---- 〔2026-11-21 Lane A1〕模型族虚函数面缺口闭合 ----------------------
+   Qt 把下面这批成员声明为 **virtual**，而本框架的同名 X 入口此前是
+   **普通函数**（不在虚表）⇒ 派生模型无法按 Qt 方式重载（对齐矩阵 §2
+   「虚函数面」登记的能力面缺口）。本批把它们提为**虚槽**：槽位号一律
+   **追加在既有槽之后**（既有槽位序不变、不平移）。
+
+   契约（与既有 Flags / SupportedDropActions / SupportedDragActions /
+   Submit / Revert 五个同款槽一致）：
+   - 对外入口仍是原来的公开函数名与签名（调用方遍布全仓，一律不改）；
+   - 入口内部只做「空/虚表守卫 → 查虚表槽 → 有则调派生实现、无则调本类
+     挂表的基类缺省」，**不转发给另一个公开函数**；
+   - 基类缺省实现写在同文件的 static VXAbstractItemModel_<Slot>，由
+     XVTABLE_OVERLOAD_DEFAULT 挂表；
+   - 派生模型槽内回落父类口径统一用
+     `XClass_Parent(XAbstractItemModel, EXAbstractItemModel_<Slot>, <sig>)`
+     （查基类虚表槽，不经对象虚表）。
+   ------------------------------------------------------------------ */
+/** @brief 伙伴索引虚槽（对标 QAbstractItemModel::buddy **virtual**，
+ *         qabstractitemmodel.h:323）。Qt 缺省语义是「**每个条目是自己
+ *         的伙伴**」（qabstractitemmodel.cpp:2487-2490：文档原文 "The
+ *         default implementation of this function has each item as its own
+ *         buddy."，实现 `return index;`）；本框架基类缺省同口径（有效索引
+ *         原样回传、无效索引原样透传为无效索引）。派生模型可重载给出
+ *         「成对编辑伙伴」。槽内回落父类口径用
+ *         XClass_Parent(XAbstractItemModel, EXAbstractItemModel_Buddy,
+ *         bool(*)(const XAbstractItemModel*, int, int, int*, int*))。 */
+XCLASS_DEFINE_ENUM(XAbstractItemModel, Buddy),
+/** @brief 是否还有更多数据可取虚槽（对标 QAbstractItemModel::canFetchMore
+ *         **virtual**，qabstractitemmodel.h:320）。Qt 缺省实现恒返回
+ *         false（qabstractitemmodel.cpp:2443-2448，文档原文 "The default
+ *         implementation always returns false."）；本框架基类缺省同口径。
+ *         派生模型可重载给出增量取数条件。槽内回落父类口径用
+ *         XClass_Parent(XAbstractItemModel,
+ *         EXAbstractItemModel_CanFetchMore,
+ *         bool(*)(const XAbstractItemModel*, int, int))。 */
+XCLASS_DEFINE_ENUM(XAbstractItemModel, CanFetchMore),
+/** @brief 清除全部角色数据虚槽（对标 QAbstractItemModel::clearItemData
+ *         **virtual**，qabstractitemmodel.h:290，Qt 6.0 起）。Qt 缺省
+ *         实现**不做任何事并返回 false**（qabstractitemmodel.cpp:2058-
+ *         2062）；本框架基类缺省**清空单元格文本并返回 true**（既有
+ *         语义，本批只开「可覆写」能力、不改语义）。派生模型可重载。
+ *         槽内回落父类口径用 XClass_Parent(XAbstractItemModel,
+ *         EXAbstractItemModel_ClearItemData,
+ *         bool(*)(XAbstractItemModel*, int, int))。 */
+XCLASS_DEFINE_ENUM(XAbstractItemModel, ClearItemData),
+/** @brief 列数虚槽（对标 QAbstractItemModel::columnCount **virtual（纯
+ *         虚）**，qabstractitemmodel.h:277）。Qt 侧是纯虚函数（`= 0`）、
+ *         无基类缺省；本框架基类缺省给出内存模型的 m_cols（派生模型
+ *         覆写后可给出别的列数口径）。槽内回落父类口径用
+ *         XClass_Parent(XAbstractItemModel,
+ *         EXAbstractItemModel_ColumnCount,
+ *         int(*)(const XAbstractItemModel*))。 */
+XCLASS_DEFINE_ENUM(XAbstractItemModel, ColumnCount),
+/** @brief 取更多数据虚槽（对标 QAbstractItemModel::fetchMore **virtual**，
+ *         qabstractitemmodel.h:319）。Qt 缺省实现是**空操作**
+ *         （qabstractitemmodel.cpp:2427-2430）；本框架基类缺省同口径。
+ *         派生模型可重载实现增量取数。槽内回落父类口径用
+ *         XClass_Parent(XAbstractItemModel, EXAbstractItemModel_FetchMore,
+ *         void(*)(XAbstractItemModel*, int, int))。 */
+XCLASS_DEFINE_ENUM(XAbstractItemModel, FetchMore),
+/** @brief 是否有子条目虚槽（对标 QAbstractItemModel::hasChildren
+ *         **virtual**，qabstractitemmodel.h:278）。Qt 缺省实现是
+ *         `(rowCount(parent) > 0) && (columnCount(parent) > 0)`
+ *         （qabstractitemmodel.cpp:1983-1986）——即**经由 rowCount /
+ *         columnCount 两个虚函数**求值；本框架基类缺省同口径（经本类
+ *         的 RowCount / ColumnCount 虚槽求值 ⇒ 派生模型覆写行/列数后
+ *         hasChildren 同步跟随）。派生模型可重载。槽内回落父类口径用
+ *         XClass_Parent(XAbstractItemModel,
+ *         EXAbstractItemModel_HasChildren,
+ *         bool(*)(const XAbstractItemModel*))。 */
+XCLASS_DEFINE_ENUM(XAbstractItemModel, HasChildren),
+/** @brief 插入列虚槽（对标 QAbstractItemModel::insertColumns **virtual**，
+ *         qabstractitemmodel.h:302）。Qt 缺省实现**不做任何事并返回
+ *         false**（qabstractitemmodel.cpp:2328-2331）；本框架基类缺省
+ *         **真的插入列**（既有语义，本批不改）。派生模型可重载。槽内
+ *         回落父类口径用 XClass_Parent(XAbstractItemModel,
+ *         EXAbstractItemModel_InsertColumns,
+ *         bool(*)(XAbstractItemModel*, int, int))。 */
+XCLASS_DEFINE_ENUM(XAbstractItemModel, InsertColumns),
+/** @brief 插入行虚槽（对标 QAbstractItemModel::insertRows **virtual**，
+ *         qabstractitemmodel.h:301）。Qt 缺省实现**不做任何事并返回
+ *         false**（qabstractitemmodel.cpp:2299-2302）；本框架基类缺省
+ *         **真的插入行**（既有语义，本批不改）。派生模型可重载。槽内
+ *         回落父类口径用 XClass_Parent(XAbstractItemModel,
+ *         EXAbstractItemModel_InsertRows,
+ *         bool(*)(XAbstractItemModel*, int, int))。 */
+XCLASS_DEFINE_ENUM(XAbstractItemModel, InsertRows),
+/** @brief 取全部预定义角色数据虚槽（对标 QAbstractItemModel::itemData
+ *         **virtual**，qabstractitemmodel.h:288）。Qt 缺省实现遍历
+ *         `role < Qt::UserRole` 逐个取 data()、有效者入表
+ *         （qabstractitemmodel.cpp:2017-2028）；本框架基类缺省同口径
+ *         （本模型只有 Display/Edit 同通道有效）。派生模型可重载。槽内
+ *         回落父类口径用 XClass_Parent(XAbstractItemModel,
+ *         EXAbstractItemModel_ItemData,
+ *         XMap*(*)(const XAbstractItemModel*, int, int))。 */
+XCLASS_DEFINE_ENUM(XAbstractItemModel, ItemData),
+/** @brief 生成拖放载荷虚槽（对标 QAbstractItemModel::mimeData
+ *         **virtual**，qabstractitemmodel.h:293）。Qt 缺省实现：索引
+ *         列表为空或 mimeTypes() 为空 ⇒ 返回 nullptr，否则按
+ *         mimeTypes() 的**首个**格式编码（qabstractitemmodel.cpp:2136-
+ *         2153）；本框架基类缺省同口径（按 XDataStream 编码进
+ *         application/x-qabstractitemmodeldatalist）。派生模型可重载
+ *         给出别的格式。槽内回落父类口径用 XClass_Parent(
+ *         XAbstractItemModel, EXAbstractItemModel_MimeData,
+ *         XMimeData*(*)(const XAbstractItemModel*, const int*, const int*,
+ *         int))。
+ *  @note 本槽的挂表与缺省实现随 XMIMEDATA_ON 裁剪（枚举槽位恒在）。 */
+XCLASS_DEFINE_ENUM(XAbstractItemModel, MimeData),
+/** @brief 支持的 MIME 类型虚槽（对标 QAbstractItemModel::mimeTypes
+ *         **virtual**，qabstractitemmodel.h:292）。Qt 缺省实现返回单
+ *         元素 `application/x-qabstractitemmodeldatalist`
+ *         （qabstractitemmodel.cpp:2116-2121）；本框架基类缺省同口径。
+ *         派生模型可重载扩展格式（Qt 文档要求同时重载 mimeData /
+ *         dropMimeData）。槽内回落父类口径用 XClass_Parent(
+ *         XAbstractItemModel, EXAbstractItemModel_MimeTypes,
+ *         XStringList*(*)(const XAbstractItemModel*))。 */
+XCLASS_DEFINE_ENUM(XAbstractItemModel, MimeTypes),
+/** @brief 移除列虚槽（对标 QAbstractItemModel::removeColumns **virtual**，
+ *         qabstractitemmodel.h:304）。Qt 缺省实现**不做任何事并返回
+ *         false**（qabstractitemmodel.cpp:2370-2373）；本框架基类缺省
+ *         **真的移除列**（既有语义，本批不改）。派生模型可重载。槽内
+ *         回落父类口径用 XClass_Parent(XAbstractItemModel,
+ *         EXAbstractItemModel_RemoveColumns,
+ *         bool(*)(XAbstractItemModel*, int, int))。 */
+XCLASS_DEFINE_ENUM(XAbstractItemModel, RemoveColumns),
+/** @brief 移除行虚槽（对标 QAbstractItemModel::removeRows **virtual**，
+ *         qabstractitemmodel.h:303）。Qt 缺省实现**不做任何事并返回
+ *         false**（qabstractitemmodel.cpp:2349-2352）；本框架基类缺省
+ *         **真的移除行**（既有语义，本批不改）。派生模型可重载。槽内
+ *         回落父类口径用 XClass_Parent(XAbstractItemModel,
+ *         EXAbstractItemModel_RemoveRows,
+ *         bool(*)(XAbstractItemModel*, int, int))。 */
+XCLASS_DEFINE_ENUM(XAbstractItemModel, RemoveRows),
+/** @brief 角色名虚槽（对标 QAbstractItemModel::roleNames **virtual**，
+ *         qabstractitemmodel.h:330）。Qt 缺省实现返回 Qt 的 6 个默认角色
+ *         名（qabstractitemmodel.cpp:2655-2657 → defaultRoleNames:738-
+ *         752：display/decoration/edit/toolTip/statusTip/whatsThis）；
+ *         本框架基类缺省同口径。派生模型可重载。槽内回落父类口径用
+ *         XClass_Parent(XAbstractItemModel, EXAbstractItemModel_RoleNames,
+ *         XMap*(*)(const XAbstractItemModel*))。 */
+XCLASS_DEFINE_ENUM(XAbstractItemModel, RoleNames),
+/** @brief 行数虚槽（对标 QAbstractItemModel::rowCount **virtual（纯虚）**，
+ *         qabstractitemmodel.h:276）。Qt 侧是纯虚函数（`= 0`）、无基类
+ *         缺省；本框架基类缺省给出内存模型的 m_rows（派生模型覆写后可
+ *         给出别的行数口径）。槽内回落父类口径用 XClass_Parent(
+ *         XAbstractItemModel, EXAbstractItemModel_RowCount,
+ *         int(*)(const XAbstractItemModel*))。 */
+XCLASS_DEFINE_ENUM(XAbstractItemModel, RowCount),
+/** @brief 写单元格虚槽（对标 QAbstractItemModel::setData **virtual**，
+ *         qabstractitemmodel.h:281）。Qt 缺省实现**不做任何事并返回
+ *         false**（qabstractitemmodel.cpp:2041-2047）；本框架基类缺省
+ *         **真的写单元格**（既有语义，本批不改）。派生模型可重载给出
+ *         自己的数据通路。槽内回落父类口径用 XClass_Parent(
+ *         XAbstractItemModel, EXAbstractItemModel_SetData,
+ *         bool(*)(XAbstractItemModel*, int, int, const XString*))。 */
+XCLASS_DEFINE_ENUM(XAbstractItemModel, SetData),
+/** @brief 写多角色数据虚槽（对标 QAbstractItemModel::setItemData
+ *         **virtual**，qabstractitemmodel.h:289）。Qt 缺省实现遍历
+ *         roles 逐个 setData、**任一失败即返回 false**
+ *         （qabstractitemmodel.cpp:2086-2103）；本框架基类缺省同口径
+ *         （且经本类的 SetData 虚槽写入 ⇒ 派生模型覆写 setData 后
+ *         setItemData 同步跟随）。派生模型可重载。槽内回落父类口径用
+ *         XClass_Parent(XAbstractItemModel,
+ *         EXAbstractItemModel_SetItemData,
+ *         bool(*)(XAbstractItemModel*, int, int, const XMap*))。 */
+XCLASS_DEFINE_ENUM(XAbstractItemModel, SetItemData),
+/** @brief 排序虚槽（对标 QAbstractItemModel::sort **virtual**，
+ *         qabstractitemmodel.h:322）。Qt 缺省实现**什么都不做**
+ *         （qabstractitemmodel.cpp:2471-2476，文档原文 "The base class
+ *         implementation does nothing."）；本框架基类缺省同口径
+ *         （**GAP-06 已拆分（2026-11-24）**：基类不再代排序——「设上
+ *         就能排」是 QStandardItemModel 一族的职责位，落
+ *         XStandardItemModel（覆写本槽给出现成的按列稳定排序）；
+ *         此前基类缺省真的按列排序（稳定交换 + layoutChanged），矩阵
+ *         表 B 登记的结构性偏差已收口）。派生模型可重载给出自己的
+ *         排序。槽内回落父类口径（= 基类空操作）用 XClass_Parent(
+ *         XAbstractItemModel, EXAbstractItemModel_Sort,
+ *         void(*)(XAbstractItemModel*, int, int))。 */
+XCLASS_DEFINE_ENUM(XAbstractItemModel, Sort),
+/** @brief 跨行跨列尺寸虚槽（对标 QAbstractItemModel::span **virtual**，
+ *         qabstractitemmodel.h:328）。Qt 缺省实现恒返回 QSize(1,1)
+ *         （qabstractitemmodel.cpp:2619-2622，对**无效**索引也是 1,1）；
+ *         本框架基类缺省的**跨度输出**同口径（恒 1,1），但额外用返回
+ *         值表达「索引是否有效」（既有语义，本批不改）。派生模型可
+ *         重载给出合并单元格跨度。槽内回落父类口径用 XClass_Parent(
+ *         XAbstractItemModel, EXAbstractItemModel_Span,
+ *         bool(*)(const XAbstractItemModel*, int, int, int*, int*))。 */
+XCLASS_DEFINE_ENUM(XAbstractItemModel, Span),
+/** @brief 执行拖放虚槽（对标 QAbstractItemModel::dropMimeData
+ *         **virtual**，qabstractitemmodel.h:296；QListWidget 的同名
+ *         覆写点 qlistwidget.h:251 走的正是本槽）。Qt 缺省实现只受理
+ *         Copy/Move 动作并按 decodeData 回写（qabstractitemmodel.cpp:
+ *         2213-2249）；本框架基类缺省同口径（XDataStream 解码 +
+ *         insertRows/setItemData 落盘）。派生模型可重载。槽内回落父类
+ *         口径用 XClass_Parent(XAbstractItemModel,
+ *         EXAbstractItemModel_DropMimeData, bool(*)(XAbstractItemModel*,
+ *         const XMimeData*, int, int, int, const XModelIndex*))。
+ *  @note 本槽的挂表与缺省实现随 XMIMEDATA_ON 裁剪（枚举槽位恒在）。 */
+XCLASS_DEFINE_ENUM(XAbstractItemModel, DropMimeData),
+/** @brief 兄弟索引虚槽（对标 QAbstractItemModel::sibling **virtual**，
+ *         qabstractitemmodel.h:275
+ *         `Q_INVOKABLE virtual QModelIndex sibling(int row, int column,
+ *         const QModelIndex &idx) const;`）。
+ *  @details 〔2026-11-25 G2 提槽〕此前 `XAbstractItemModel_sibling` 是
+ *           **普通函数**、不在虚表 ⇒ 派生模型无法改写「同父兄弟解析」
+ *           （Qt 侧 QTableView/QTreeView/QTreeWidget 真消费：视图侧
+ *           键盘搜索的禁用命中跳过用 `firstMatch.sibling(row,
+ *           firstMatch.column())`，qabstractitemview.cpp:3133；
+ *           QTreeView 的 Left/Right 换列用
+ *           `current.sibling(current.row(), newColumn)`，
+ *           qtreeview.cpp:2309 / :2345）。
+ *           槽签名（QModelIndex 以 from/out 的 (row,col) 平面承载，
+ *           与 `XAbstractItemModel_index` 同款出参口径）：
+ *           `bool (*)(const XAbstractItemModel* self, int row, int column,
+ *           int fromRow, int fromCol, int* outRow, int* outCol)`。
+ *           缺省实现 = 原函数体（Qt 缺省 qabstractitemmodel.cpp:
+ *           2002-2005：`(row == idx.row() && column == idx.column()) ? idx
+ *           : index(row, column, parent(idx))`；本库平面模型父恒为根 ⇒
+ *           等价 index(row,column)，from* 仅作来源说明）。
+ *           公开入口 `XAbstractItemModel_sibling` 保留原名与签名，改为经
+ *           本槽分派。追加在尾部，既有槽位序不变。 */
+XCLASS_DEFINE_ENUM(XAbstractItemModel, Sibling),
+/** @brief 移动一段行虚槽（对标 QAbstractItemModel::moveRows
+ *         **virtual**，qabstractitemmodel.h:305-306
+ *         `Q_INVOKABLE Q_REVISION(6,4) virtual bool moveRows(...)`；
+ *         moveColumns :307-308 同形——两者 Qt 均可被派生模型覆写）。
+ *  @details 〔2026-11-30 提槽〕此前 `XAbstractItemModel_moveRows` 是
+ *           **普通函数**、不在虚表 ⇒ 派生模型无法改写「行块搬移」
+ *           （Qt 侧 QmlListModel/自定义树模型的拖放重排都覆写 moveRows；
+ *           视图 InternalMove 逐行重排 qabstractitemview.cpp 亦经虚分派）。
+ *           槽签名（平铺模型两 parent 恒根已省，矩阵 :4515 形状注记）：
+ *           `bool (*)(XAbstractItemModel*, int sourceRow, int count,
+ *           int destinationChild)`。
+ *           缺省实现 = 原函数体（Qt allowMove 校验 + 整块搬移 +
+ *           rowsAboutToBeMoved/rowsMoved 成对发射，XAbstractItemModel.c
+ *           原实现逐条等价）。
+ *           **派生契约**：覆写槽必须自带与 beginMoveRows/endMoveRows
+ *           等价的信号成对发射（rowsAboutToBeMoved/rowsMoved），否则
+ *           选区跟随（XItemSelectionModel 的 move 信号通道）与视图刷新
+ *           都瞎——Qt 契约同款（beginMoveRows 是 moveRows 实现的义务）。
+ *           公开入口 `XAbstractItemModel_moveRows` 保留原名与签名，改为
+ *           经本槽分派。追加在尾部，既有槽位序不变。
+ *           槽内回落父类口径用 XClass_Parent(XAbstractItemModel,
+ *           EXAbstractItemModel_MoveRows,
+ *           bool(*)(XAbstractItemModel*, int, int, int))。 */
+XCLASS_DEFINE_ENUM(XAbstractItemModel, MoveRows),
+/** @brief 移动一段列虚槽（对标 QAbstractItemModel::moveColumns
+ *         **virtual**，qabstractitemmodel.h:307-308；与 MoveRows 同批
+ *         提槽）。槽签名：
+ *         `bool (*)(XAbstractItemModel*, int sourceColumn, int count,
+ *         int destinationChild)`。缺省实现 = 原函数体（Qt allowMove
+ *         校验 + 逐行列块搬移 + columnsAboutToBeMoved/columnsMoved 成对
+ *         发射）。派生契约与回落方式同 MoveRows。公开入口
+ *         `XAbstractItemModel_moveColumns` 保留原名与签名，改为经本槽
+ *         分派。追加在尾部，既有槽位序不变。 */
+XCLASS_DEFINE_ENUM(XAbstractItemModel, MoveColumns),
 XCLASS_DEFINE_END(XAbstractItemModel)
 
 /**
@@ -171,6 +445,20 @@ typedef struct XAbstractItemModel
     /* ---- §B2 树形层级（尾部追加字段，铁律 2：位置初始化器同步） ---- */
     XVector m_nodes;    /**< 树节点表（元素 XAbstractItemNode，对象拥有；
                               平铺模型恒空，parent()/child() 退化为单根）。 */
+    /* ---- GAP-05 逐角色数据槽（尾部追加，铁律 2：位置初始化器同步） ----
+       逐角色单元格稀疏表（对象拥有；key=int64 打包
+       ((row<<40)|(col<<16)|role)，value=XString* 对象拥有，经登记的
+       值侧析构回调释放）。Display(0)/Edit(2) 仍走 m_cells 主通道；
+       其余角色写经 setItemData、读经 dataRole，未写条目等价 Qt 无效
+       QVariant（NULL）。 */
+    XMap*   m_roleCells;
+    /* ---- §SP-03 树节点逐角色数据槽（尾部追加，铁律 2：位置初始化器同步） ----
+       仅**子节点索引**（parentId>=0）使用：key=int64 打包
+       ((internalId<<16)|role)，value=XString* 对象拥有（值侧析构回调释放）。
+       顶层节点/未登记坐标的索引仍回落 m_cells/m_roleCells 平面通道
+       （平面 (row,col) API 兼容）；子节点的 data()/setData() 一律按
+       internalId 解析本表，不再读父内行号对应的平面格。 */
+    XMap*   m_nodeCells;
 } XAbstractItemModel;
 
 /* ==================== §B2 树形层级（对标 QModelIndex 内部树） ==================== */
@@ -205,12 +493,14 @@ XAbstractItemModel* XAbstractItemModel_create_ex(XMemoryType memory);
 
 /* ==================== 维度 ==================== */
 
-/** @brief 查询行数（对标 QAbstractItemModel::rowCount）。
+/** @brief 查询行数（对标 QAbstractItemModel::rowCount；**虚槽分派入口**，
+ *         见虚表槽 EXAbstractItemModel_RowCount）。
  * @param self 目标模型；可为 NULL。
  * @return 当前行数；self 为 NULL 返回 0。
  */
 int XAbstractItemModel_rowCount(const XAbstractItemModel* self);
-/** @brief 查询列数（对标 columnCount）。
+/** @brief 查询列数（对标 columnCount；**虚槽分派入口**，见虚表槽
+ *         EXAbstractItemModel_ColumnCount）。
  * @param self 目标模型；可为 NULL。
  * @return 当前列数；self 为 NULL 返回 0。
  */
@@ -288,6 +578,19 @@ bool XAbstractItemModel_index(const XAbstractItemModel* self, int row,
  * @param outRow 输出行号（可空；无效置 -1）。
  * @param outCol 输出列号（可空；无效置 -1）。
  * @return 兄弟索引有效返回 true。
+ *
+ * @note 〔2026-11-25 G2 提槽〕本入口**按虚槽
+ *       `EXAbstractItemModel_Sibling` 分派**（对标 Qt 的
+ *       `Q_INVOKABLE virtual QModelIndex sibling(int row, int column,
+ *       const QModelIndex &idx) const`，qabstractitemmodel.h:275；Qt 缺省
+ *       qabstractitemmodel.cpp:2002-2005）。派生模型覆写用
+ *       `XClass_Parent(XAbstractItemModel, EXAbstractItemModel_Sibling,
+ *       bool (*)(const XAbstractItemModel*, int, int, int, int, int*,
+ *       int*))` 回落基类（平面模型：父恒为根 ⇒ 与 index(row,column) 同源）。
+ *       视图侧消费点：`XAbstractItemView` 键盘搜索的「命中但禁用 ⇒
+ *       经 sibling 取同行列下一行继续」（qabstractitemview.cpp:3119-3135，
+ *       sibling 调用在 :3133）与 `XTreeView` Left/Right 换列
+ *       （qtreeview.cpp:2309 / :2345）。
  */
 bool XAbstractItemModel_sibling(const XAbstractItemModel* self, int row,
                                 int column, int fromRow, int fromCol,
@@ -337,7 +640,8 @@ const XString* XAbstractItemModel_data(const XAbstractItemModel* self,
  */
 const char* XAbstractItemModel_data_2(const XAbstractItemModel* self,
                                       int row, int col);
-/** @brief 写入单元格文本（XString 主版本；对标 QAbstractItemModel::setData）。
+/** @brief 写入单元格文本（XString 主版本；对标 QAbstractItemModel::setData；
+ *         **虚槽分派入口**，见虚表槽 EXAbstractItemModel_SetData）。
  * @param self 目标模型。
  * @param row 行（越界返回 false）。
  * @param col 列（越界返回 false）。
@@ -435,6 +739,42 @@ XModelIndex XAbstractItemModel_parentIndex(const XAbstractItemModel* self,
  */
 XModelIndex XAbstractItemModel_indexTree(const XAbstractItemModel* self, int row,
                                          int column, const XModelIndex* parent);
+/** @brief 按**父内位置**取子索引（§SP-03 根数据通道的「第 i 可见行」助手）。
+ *
+ *         indexTree(row,column,parent) 按子节点的 m_row 精确匹配；当子节点
+ *         行号不连续（例如根下子行从 (5,0) 起）时，视图可见行 0..n-1 与
+ *         m_row 对不上。本入口按 m_row 升序（同值按 internalId 升序）取该
+ *         父下**第 position 个**列号匹配的子节点，返回它的 XModelIndex
+ *         （internalId 为节点下标）⇒ dataRoleIndex 按 internalId 解析节点
+ *         数据。position 越界/无子节点返回无效索引。
+ *
+ * @param self 目标模型；可为 NULL（无效索引）。
+ * @param parent 父索引值（借用；NULL 按根处理，即顶层节点）。
+ * @param position 父内位置（0 起；视图可见行号）。
+ * @param column 子列号。
+ * @return 子 XModelIndex 值；无命中返回 XModelIndex_invalid。
+ * @warning 返回值 m_model 借用 self，禁止释放。
+ */
+XModelIndex XAbstractItemModel_childIndexAt(const XAbstractItemModel* self,
+                                            const XModelIndex* parent,
+                                            int position, int column);
+/** @brief 子索引在父内的位置（`childIndexAt` 的逆查询）。
+ *
+ *        索引的 internalId 命中 m_nodes 且其父恰为 parent、列号参与父内
+ *        排序 ⇒ 返回该节点在同父同列子节点中的位置（m_row 升序、同值
+ *        internalId 升序，0 起）；否则返回 -1。视图助手用它校验
+ *        `indexTree(row,col,root)` 命中的子节点**位置确实是 row**——子行号
+ *        不从 0 连续（如从 (1,0) 起）时，indexTree(1,…) 会命中第二个
+ *        子节点却被误当成可见行 1，必须回退到 childIndexAt 按位置取。
+ *
+ * @param self 目标模型；可为 NULL（-1）。
+ * @param parent 父索引值（借用；NULL 按根处理）。
+ * @param index 子索引值（借用）。
+ * @return 父内位置（>=0）；非该父的子/非法/无模型返回 -1。
+ */
+int XAbstractItemModel_childPosition(const XAbstractItemModel* self,
+                                     const XModelIndex* parent,
+                                     const XModelIndex* index);
 /** @brief 树形父行号（对标 QAbstractItemModel::parent(index) 的整型口径，
  *         qabstractitemmodel.h:273；保留 (row,col) 平面入口给旧调用方）。
  *
@@ -530,22 +870,102 @@ int XAbstractItemModel_removeTreeNode(XAbstractItemModel* self,
 /** @brief 取指定角色数据（对标 XModelIndex::data(role) 经 model->data(index,role)；
  *         QModelIndex::data 经本入口，qabstractitemmodel.h:517-518）。
  *
- *         本内存模型 Display(0)/Edit(2) 同通道走 m_cells；其余角色无承载
- *         返回 NULL（对齐 Qt 未实现角色 ⇒ QVariant()）。
+ *         本内存模型 Display(0)/Edit(2) 同通道走 m_cells；其余角色查
+ *         m_roleCells 逐角色稀疏表（GAP-05，经 setItemData 写入），无
+ *         条目返回 NULL（对齐 Qt 未实现角色 ⇒ QVariant()；稀疏表未写
+ *         仍 NULL ⇒ XItemDelegate.c 的 SizeHintRole(13) 依赖非破坏）。
  *
  * @param self 目标模型；可为 NULL（NULL）。
  * @param row 行号。 @param col 列号。 @param role XItemDataRole 编号。
  * @return 借用 `const XString*`；无数据/越界/无模型返回 NULL。
- * @warning 借用指针，禁止释放；随单元格下次修改失效。
+ * @warning 借用指针（模型拥有），禁止释放；随该角色下次写入/结构变化失效。
  */
 const XString* XAbstractItemModel_dataRole(const XAbstractItemModel* self,
                                           int row, int col, int role);
-/** @brief 取全部预定义角色数据映射（对标 QAbstractItemModel::itemData(index)，
+
+/* ---- §SP-03 internalId 索引数据通道（对标 model->data(index,role)） ----
+ *  2026-12-05：此前 XModelIndex_data 忽略 m_internalId 直接按 (row,col)
+ *  平面格取数 ⇒ 根下子节点行号不落在 0..n-1 时读到的是顶层同号行。
+ *  下列入口按索引的 internalId 解析树节点：
+ *  - 子节点（parentId>=0）⇒ m_nodeCells（internalId→角色映射，对象拥有）；
+ *  - 顶层节点/未登记坐标 ⇒ 回落既有平面 dataRole/setData/setItemData
+ *    （平面 (row,col) API 兼容不变）。 */
+
+/** @brief 按索引取角色数据（对标 `model->data(index, role)`；QModelIndex::data
+ *         经本入口，qabstractitemmodel.h:517-518）。
+ *
+ *         索引的 internalId 命中 m_nodes 中同 (row,col) 的**子节点** ⇒ 查
+ *         m_nodeCells 逐角色稀疏表（未写 ⇒ NULL，等价 Qt 无效 QVariant）；
+ *         否则（顶层节点/未登记坐标/无节点表）⇒ 回落
+ *         XAbstractItemModel_dataRole(row,col,role) 平面通道。
+ *
+ * @param self 目标模型；可为 NULL（NULL）。
+ * @param index 索引值（借用；可为 NULL ⇒ NULL）。
+ * @param role XItemDataRole 编号。
+ * @return 借用 `const XString*`；无数据/越界/无模型返回 NULL。
+ * @warning 借用指针（模型拥有），禁止释放；随该角色下次写入/结构变化失效。
+ */
+const XString* XAbstractItemModel_dataRoleIndex(
+    const XAbstractItemModel* self, const XModelIndex* index, int role);
+
+/** @brief 按索引取条目标志（对标 `model->flags(index)`）。
+ *
+ *         internalId 命中树节点（任意层级）⇒ 基类缺省
+ *         Selectable|Enabled（节点存在即可选可用）；未登记坐标 ⇒ 回落
+ *         XAbstractItemModel_flags_base(row,col) 平面口径。
+ *
+ * @param self 目标模型；可为 NULL（NoItemFlags）。
+ * @param index 索引值（借用）。
+ * @return XItemFlag 位组合。
+ */
+int XAbstractItemModel_flagsIndex(const XAbstractItemModel* self,
+                                  const XModelIndex* index);
+
+/** @brief 按索引写单角色数据（对标 `model->setData(index, value, role)`）。
+ *
+ *         子节点索引 ⇒ 深拷贝入 m_nodeCells（value==NULL 擦除该角色）；
+ *         其余索引 ⇒ Display/Edit 走虚槽 setData、其余角色走 m_roleCells
+ *         平面通道（与 setItemData/setData 既有口径一致）。成功后发射
+ *         dataChanged（行/列取索引的 row/column；角色位=该 role）。
+ *
+ * @param self 目标模型；NULL 返回 false。
+ * @param index 索引值（借用）。
+ * @param role XItemDataRole 编号（负值/超打包边界 fail-closed）。
+ * @param value 借用值；NULL 擦除。
+ * @return 成功 true；无效索引/越界角色/分配失败 false。
+ * @warning value 借用，返回后调用方仍可释放或修改源指针。
+ */
+bool XAbstractItemModel_setDataRoleIndex(XAbstractItemModel* self,
+                                         const XModelIndex* index, int role,
+                                         const XString* value);
+
+/** @brief 按索引写多角色数据（对标 `QAbstractItemModel::setItemData(index, roles)`，
+ *         qabstractitemmodel.cpp:2086-2103）。
+ *
+ *         子节点索引 ⇒ 逐角色深拷贝入 m_nodeCells；其余索引 ⇒ 转发既有
+ *         XAbstractItemModel_setItemData(row,col,map)（虚槽分派）。任一角色
+ *         失败即返回 false（Qt 基类缺省口径）。
+ *
+ * @param self 目标模型；NULL 返回 false。
+ * @param index 索引值（借用）。
+ * @param map XMap<int,const XString*>（借用）。
+ * @return 全部角色写入成功 true。
+ */
+bool XAbstractItemModel_setItemDataIndex(XAbstractItemModel* self,
+                                         const XModelIndex* index,
+                                         const XMap* map);
+
+/** @brief 取全部预定义角色数据映射（对标 QAbstractItemModel::itemData(index)；
+ *         **虚槽分派入口**，见虚表槽 EXAbstractItemModel_ItemData；
  *         qabstractitemmodel.cpp:2017-2031；QModelIndex 不承载、经 model）。
  *
  *         Qt 遍历 role < UserRole 逐一 data(index,i)，有效者入表。本库映射为
  *         XMap<int, const XString*>（value 为借用指针，禁止释放；map 由调用方
- *         XClassDelete）。本内存模型只有 Display/Edit 同通道有效。
+ *         XClassDelete）。枚举口径（GAP-05 存储面定案，纯存储面、未对本机
+ *         Qt 实测——本机无 Qt 探针，不冒充 Qt 对齐）：0..UserRole-1 经
+ *         dataRole 统一取（m_cells 与 m_roleCells 两通道天然合并），再追加
+ *         m_roleCells 中该格 ≥UserRole 的已存角色去重后入表 ⇒ 写进来的
+ *         任意角色可从 itemData 取回。
  *
  * @param self 目标模型；可为 NULL（返回空 map）。
  * @param row 行号。 @param col 列号。
@@ -570,28 +990,35 @@ XMap* XAbstractItemModel_itemData(const XAbstractItemModel* self, int row,
  */
 void XAbstractItemModel_multiData(const XAbstractItemModel* self, int row,
                                   int col, XModelRoleData* span, int count);
-/** @brief 写多角色数据（对标 QAbstractItemModel::setItemData(index,roles)，
+/** @brief 写多角色数据（对标 QAbstractItemModel::setItemData(index,roles)；
+ *         **虚槽分派入口**，见虚表槽 EXAbstractItemModel_SetItemData；
  *         qabstractitemmodel.cpp:2086-2103）。
  *
  *         Qt 遍历 roles 逐一 setData(index,val,key)，任一失败即返回 false。
- *         本内存模型只有 Display/Edit 同通道有效（role 0/2 写 m_cells），其余
- *         角色无承载 ⇒ 返回 false（对齐 Qt 基类缺省 setItemData 逐 setData
- *         失败即 false 的语义）。成功后并发射 dataChanged（role 位掩码=Display|Edit）。
+ *         本内存模型（GAP-05 起）：Display/Edit(0/2) 仍走 setData 既有同
+ *         对象守卫写 m_cells；其余角色深拷贝入 m_roleCells 逐角色稀疏表
+ *         （value==NULL 擦除该角色条目）。写入校验 fail-closed：越界格、
+ *         负值、超打包边界（row≥2^23/col≥2^24/role≥2^16）一律拒（本仓
+ *         定案非 Qt 口径）。成功后发射 dataChanged（role 位掩码=Display|Edit
+ *         或对应角色位）。
  *
  * @param self 目标模型。**非 const**（对标 Qt 6.8 qabstractitemmodel.h:289
  *        的非 const setItemData；写 m_cells 必须持可写指针——2026-11-15
  *        返工收口：旧签名误取 const 又经强转写格，-Wdiscarded-qualifiers）。
  * @param row 行号。 @param col 列号。
  * @param map XMap<int,const XString*>（借用；value 为借用 XString*）。
- * @return 全部角色写入成功返回 true；越界/无模型/含无承载角色返回 false。
+ * @return 全部角色写入成功返回 true；越界/无模型/非法角色/分配失败返回 false。
  */
 bool XAbstractItemModel_setItemData(XAbstractItemModel* self, int row,
                                     int col, const XMap* map);
-/** @brief 清除全部角色数据（对标 QAbstractItemModel::clearItemData(index)，
+/** @brief 清除全部角色数据（对标 QAbstractItemModel::clearItemData(index)；
+ *         **虚槽分派入口**，见虚表槽 EXAbstractItemModel_ClearItemData；
  *         qabstractitemmodel.cpp:2058-2070；6.0 起）。
  *
- *         本内存模型无多角色存储，等价于 setData 清单元格文本（m_cells 置
- *         NULL）；成功后发射 dataChanged（role 位掩码=Display|Edit）。
+ *         清单元格文本（m_cells 置 NULL）**并连带清该格 m_roleCells 逐角色
+ *         条目**（GAP-05；覆盖 XAbstractItemView.c 拖放 clearItemData 清格
+ *         调用，逐角色数据不残留）；成功后发射 dataChanged（role 位掩码=
+ *         Display|Edit）。
  *
  * @param self 目标模型。**非 const**（对标 Qt 6.8 qabstractitemmodel.h:290
  *        的非 const clearItemData；写 m_cells 必须持可写指针——2026-11-15
@@ -610,7 +1037,8 @@ bool XAbstractItemModel_clearItemData(XAbstractItemModel* self, int row,
    `unknown type name 'XMimeData'` 直接编译失败。 */
 #if XMIMEDATA_ON
 
-/** @brief 支持的 MIME 类型（对标 QAbstractItemModel::mimeTypes()，
+/** @brief 支持的 MIME 类型（对标 QAbstractItemModel::mimeTypes()；
+ *         **虚槽分派入口**，见虚表槽 EXAbstractItemModel_MimeTypes；
  *         qabstractitemmodel.cpp:2116-2122）。
  *
  *         基类缺省返回单元素 { application/x-qabstractitemmodeldatalist }
@@ -621,7 +1049,8 @@ bool XAbstractItemModel_clearItemData(XAbstractItemModel* self, int row,
  * @warning XStringList 元素为新建 XString*，调用方逐个释放或整体 delete。
  */
 XStringList* XAbstractItemModel_mimeTypes(const XAbstractItemModel* self);
-/** @brief 生成拖放载荷（对标 QAbstractItemModel::mimeData(indexes)，
+/** @brief 生成拖放载荷（对标 QAbstractItemModel::mimeData(indexes)；
+ *         **虚槽分派入口**，见虚表槽 EXAbstractItemModel_MimeData；
  *         qabstractitemmodel.cpp:2136-2154 + encodeData:2756-2763）。
  *
  *         以 XDataStream（框架已有，对标 Qt QDataStream）按
@@ -658,7 +1087,8 @@ bool XAbstractItemModel_canDropMimeData(const XAbstractItemModel* self,
                                         const XMimeData* data, int action,
                                         int row, int column,
                                         const XModelIndex* parent);
-/** @brief 执行拖放（对标 QAbstractItemModel::dropMimeData(data,action,row,column,parent)，
+/** @brief 执行拖放（对标 QAbstractItemModel::dropMimeData(data,action,row,column,parent)；
+ *         **虚槽分派入口**，见虚表槽 EXAbstractItemModel_DropMimeData；
  *         qabstractitemmodel.cpp:2213-2249 + decodeData:2765-2878）。
  *
  *         基类解码 `application/x-qabstractitemmodeldatalist` 的 XDataStream
@@ -709,7 +1139,8 @@ int XAbstractItemModel_supportedDropActions_base(const XAbstractItemModel* self)
  */
 int XAbstractItemModel_supportedDragActions_base(const XAbstractItemModel* self);
 #endif /* XMIMEDATA_ON —— 以下 roleNames 不涉 XMimeData，恒定可用 */
-/** @brief 角色名（对标 QAbstractItemModel::roleNames()，
+/** @brief 角色名（对标 QAbstractItemModel::roleNames()；
+ *         **虚槽分派入口**，见虚表槽 EXAbstractItemModel_RoleNames；
  *         qabstractitemmodel.cpp:2655-2657 + defaultRoleNames:738-752）。
  *
  *         基类缺省返回 Qt 同款 5 个角色名（display/decoration/edit/toolTip/
@@ -753,7 +1184,8 @@ XMap* XAbstractItemModel_roleNames(const XAbstractItemModel* self);
 int XAbstractItemModel_flags_base(const XAbstractItemModel* self, int row,
                                   int col);
 /** @brief 查询模型是否有条目（对标 QAbstractItemModel::hasChildren 的
- *        扁平收敛：根索引下 行数、列数均大于 0 即有子级）。
+ *        扁平收敛：根索引下 行数、列数均大于 0 即有子级；**虚槽分派入口**，
+ *        见虚表槽 EXAbstractItemModel_HasChildren）。
  * @param self 目标模型；可为 NULL。
  * @return 有条目返回 true。
  */
@@ -774,7 +1206,8 @@ bool XAbstractItemModel_hasChildren(const XAbstractItemModel* self);
 bool XAbstractItemModel_hasChildrenAt(const XAbstractItemModel* self,
                                       int row, int col);
 /** @brief 在 row 前插入 count 行（对标 QAbstractItemModel::insertRows；
- *        扁平模型的真实现，非虚占位）。
+ *        扁平模型的真实现，非虚占位；**虚槽分派入口**，见虚表槽
+ *        EXAbstractItemModel_InsertRows）。
  *
  *        新行为空行；row 及其后行整体后移，单元格文本/表头随之搬移。
  *        成功后发射 rowsAboutToBeInserted/rowsInserted(first,last)（闭区间）。
@@ -786,7 +1219,8 @@ bool XAbstractItemModel_hasChildrenAt(const XAbstractItemModel* self,
  */
 bool XAbstractItemModel_insertRows(XAbstractItemModel* self, int row,
                                    int count);
-/** @brief 自 row 起移除 count 行（对标 QAbstractItemModel::removeRows）。
+/** @brief 自 row 起移除 count 行（对标 QAbstractItemModel::removeRows；
+ *        **虚槽分派入口**，见虚表槽 EXAbstractItemModel_RemoveRows）。
  *
  *        越界部分收敛为移除至模型末尾（本库收敛口径）；成功后发射
  *        rowsAboutToBeRemoved/rowsRemoved(first,last)（闭区间）。
@@ -800,7 +1234,8 @@ bool XAbstractItemModel_removeRows(XAbstractItemModel* self, int row,
                                    int count);
 /** @brief 在 column 前插入 count 列（对标 insertColumns；行为同
  *        insertRows，成功后发射 columnsAboutToBeInserted/columnsInserted
- *        (first,last) 闭区间）。
+ *        (first,last) 闭区间；**虚槽分派入口**，见虚表槽
+ *        EXAbstractItemModel_InsertColumns）。
  * @param self 目标模型。
  * @param column 插入位置（0..columnCount；越界或 count<=0 返回 false）。
  * @param count 插入列数。
@@ -810,7 +1245,8 @@ bool XAbstractItemModel_insertColumns(XAbstractItemModel* self, int column,
                                       int count);
 /** @brief 自 column 起移除 count 列（对标 removeColumns；行为同
  *        removeRows，成功后发射 columnsAboutToBeRemoved/columnsRemoved
- *        (first,last) 闭区间）。
+ *        (first,last) 闭区间；**虚槽分派入口**，见虚表槽
+ *        EXAbstractItemModel_RemoveColumns）。
  * @param self 目标模型。
  * @param column 起始列号。
  * @param count 移除列数（<=0 返回 false）。
@@ -847,16 +1283,20 @@ bool XAbstractItemModel_insertColumn(XAbstractItemModel* self, int column);
  * @return 实际移除成功返回 true。
  */
 bool XAbstractItemModel_removeColumn(XAbstractItemModel* self, int column);
-/** @brief 按列文本排序行（对标 QAbstractItemModel::sort；Qt 基类为空
- *        实现、由模型覆写，本内存模型给出现成排序）。
+/** @brief 按列文本排序行（对标 QAbstractItemModel::sort；**虚槽分派
+ *        入口**，见虚表槽 EXAbstractItemModel_Sort）。
  *
- *        语义：按 column 列单元格文本（UTF-8，XStrcmp 字典序）对全部
- *        行重排（稳定交换排序，同 XTableWidget_sortItems 口径）；order
- *        0=升序（AscOrder）、非 0=降序。空单元格按空串参与比较。重排
- *        后发射 layoutChanged。
+ *        语义（**GAP-06 拆分后，2026-11-24**）：本入口只按虚表槽分派
+ *        ——基类缺省**空操作**（Qt 同款，qabstractitemmodel.cpp:
+ *        2471-2476 "The base class implementation does nothing."）；
+ *        「设上就能排」的标准排序由 XStandardItemModel 覆写本槽承载
+ *        （按 column 列文本稳定重排整行、GAP-05 逐角色条目跟随、发射
+ *        layoutAboutToBeChanged/layoutChanged，hint=VerticalSortHint）。
+ *        视图 sortByColumn/表头点击即走本入口 ⇒ 模型是否有序由模型
+ *        决定（Qt 契约：setSortingEnabled 要求模型实现 sort）。
  *
- * @param self 目标模型。
- * @param column 排序列（越界忽略）。
+ * @param self 目标模型；可为 NULL（空操作）。
+ * @param column 排序列（越界由模型实现自行忽略）。
  * @param order 0=升序，非 0=降序（对标 Qt::SortOrder 数值）。
  * @return 无返回值。
  */
@@ -865,7 +1305,8 @@ void XAbstractItemModel_sort(XAbstractItemModel* self, int column, int order);
 /* ==================== 增量取数（对标 QAbstractItemModel::canFetchMore/
  *      fetchMore，qabstractitemmodel.h:325-326） ==================== */
 
-/** @brief 是否还有更多数据可取（对标 canFetchMore(parent)）。
+/** @brief 是否还有更多数据可取（对标 canFetchMore(parent)；**虚槽分派
+ *        入口**，见虚表槽 EXAbstractItemModel_CanFetchMore）。
  *
  *        基类缺省返回 false（Qt 的 QAbstractItemModel::canFetchMore 缺省
  *        亦 false，qabstractitemmodel.cpp）；本内存模型一次性持有全部
@@ -878,7 +1319,8 @@ void XAbstractItemModel_sort(XAbstractItemModel* self, int column, int order);
  */
 bool XAbstractItemModel_canFetchMore(const XAbstractItemModel* self,
                                      int row, int col);
-/** @brief 取更多数据（对标 fetchMore(parent)）。
+/** @brief 取更多数据（对标 fetchMore(parent)；**虚槽分派入口**，见虚表槽
+ *        EXAbstractItemModel_FetchMore）。
  *
  *        基类缺省为空操作（Qt 缺省实现不做任何事）；本内存模型无增量
  *        来源，恒空操作。
@@ -893,28 +1335,45 @@ void XAbstractItemModel_fetchMore(XAbstractItemModel* self, int row, int col);
 /* ==================== 行/列移动（对标 moveRows/moveColumns） ==================== */
 
 /** @brief 在模型内移动一段行（对标 QAbstractItemModel::moveRows，
- *        qabstractitemmodel.h:329）。
+ *        qabstractitemmodel.h:305-306；**虚槽分派入口**，见虚表槽
+ *        EXAbstractItemModel_MoveRows〔2026-11-30 提槽〕——派生模型可
+ *        覆写自己的行块搬移；未覆写走基类缺省 = 原实现）。
  *
- *        语义（对齐 Qt 6.8 基类实现）：源区间 [sourceRow, sourceRow+count)
- *        整体搬到 destinationChild 之前；destinationChild 的下标按**移动前**
- *        的模型解释（Qt 同款）。destinationChild == sourceRow 或
- *        sourceRow+count 是空操作 ⇒ 返回 false（Qt 返回 false 且不发信号）。
- *        成功后发射 rowsAboutToBeMoved/rowsMoved（first,last,destinationRow）。
+ *        语义（对齐 Qt 6.8）：源区间 [sourceRow, sourceRow+count) 整体搬到
+ *        destinationChild 之前；destinationChild 的下标按**移动前**的模型
+ *        解释（Qt 同款）。合法目标位只能是源块**之前**（< sourceRow）或
+ *        **之后**（> sourceRow+count）：两端点（== sourceRow /
+ *        == sourceRow+count）是空操作，**[sourceRow, sourceRow+count]
+ *        区间内部的任何目标位均非法**，三者一律返回 false 且模型不变、
+ *        不发信号（Qt `QAbstractItemModelPrivate::allowMove`，
+ *        qabstractitemmodel.cpp:2979-2983；文档 :3040-3045 "you must
+ *        ensure that the destinationChild is not within the range of
+ *        sourceFirst and sourceLast + 1 ... This method returns false"）。
+ *        成功后发射 rowsAboutToBeMoved/rowsMoved（first,last,destinationRow）
+ *        ——**只此两个信号，不发布局族**（layoutAboutToBeChanged/
+ *        layoutChanged 只在 sort 路径；Qt beginMoveRows/endMoveRows 同，
+ *        qabstractitemmodel.cpp:3120 / :3155）。Qt 的 sourceParent/
+ *        destinationParent 在本库平铺模型下恒为根 ⇒ **跨父移动 N/A**，
+ *        形参省去。派生覆写槽必须自带 beginMoveRows/endMoveRows 等价的
+ *        两信号成对发射（否则选区跟随与视图刷新都瞎，见虚表槽注释）。
  *
  * @param self 目标模型。
  * @param sourceRow 源起始行（>=0）。
  * @param count 移动行数（>0）。
- * @param destinationChild 目标位置（0..rowCount）。
- * @return 实际移动返回 true；越界/空操作返回 false。
+ * @param destinationChild 目标位置（0..rowCount；不得落在
+ *        [sourceRow, sourceRow+count] 内）。
+ * @return 实际移动返回 true；越界/空操作/目标位落在源区间内返回 false。
  */
 bool XAbstractItemModel_moveRows(XAbstractItemModel* self, int sourceRow,
                                  int count, int destinationChild);
 /** @brief 移动一行（对标 QAbstractItemModel::moveRow(sourceRow,
  *        destinationChild)：等价 moveRows(sourceRow, 1, destinationChild)，
- *        qabstractitemmodel.h:329）。
+ *        qabstractitemmodel.h:314-315）。
  *
  *        目标位按**移动前**下标解释（Qt 同款）；目标 == 源行或源行+1
- *        为空操作 ⇒ false。成功后发射 rowsAboutToBeMoved/rowsMoved
+ *        为空操作 ⇒ false（单行移动无"区间内部"，Qt allowMove 同父判定
+ *        qabstractitemmodel.cpp:2979-2983 在 count==1 时等价于这两个端点）。
+ *        成功后发射 rowsAboutToBeMoved/rowsMoved
  *        (sourceRow, sourceRow, destinationChild)。Qt 形参里的
  *        sourceParent/destinationParent 在本库平铺模型下恒为根，故省去
  *        （与 moveRows 省父索引同一口径）。
@@ -926,25 +1385,37 @@ bool XAbstractItemModel_moveRows(XAbstractItemModel* self, int sourceRow,
  */
 bool XAbstractItemModel_moveRow(XAbstractItemModel* self, int sourceRow,
                                 int destinationChild);
-/** @brief 在模型内移动一段列（对标 moveColumns，语义同 moveRows）。
+/** @brief 在模型内移动一段列（对标 moveColumns，语义同 moveRows，
+ *        qabstractitemmodel.h:307-308；**虚槽分派入口**，见虚表槽
+ *        EXAbstractItemModel_MoveColumns〔2026-11-30 提槽〕）。
  *
  *        平铺模型按行主序存储：逐行把列块搬到新列位（整列数据随动）。
+ *        合法目标位与 moveRows 同（Qt allowMove 同父判定，
+ *        qabstractitemmodel.cpp:2979-2983）：只能在源块之前（<
+ *        sourceColumn）或之后（> sourceColumn+count）；两端点空操作、
+ *        [sourceColumn, sourceColumn+count] 区间内部非法 ⇒ false 且不发
+ *        信号。成功后只发 columnsAboutToBeMoved/columnsMoved（不发布局族）；
+ *        Qt 的 sourceParent/destinationParent 在平铺模型下恒为根（跨父
+ *        N/A），形参省去。派生契约与回落方式同 MoveRows 槽。
  *
  * @param self 目标模型。
  * @param sourceColumn 源起始列（>=0）。
  * @param count 移动列数（>0）。
- * @param destinationChild 目标位置（0..columnCount）。
- * @return 实际移动返回 true；越界/空操作返回 false。
+ * @param destinationChild 目标位置（0..columnCount；不得落在
+ *        [sourceColumn, sourceColumn+count] 内）。
+ * @return 实际移动返回 true；越界/空操作/目标位落在源区间内返回 false。
  */
 bool XAbstractItemModel_moveColumns(XAbstractItemModel* self, int sourceColumn,
                                     int count, int destinationChild);
 /** @brief 移动一列（对标 QAbstractItemModel::moveColumn(sourceColumn,
  *        destinationChild)：等价 moveColumns(sourceColumn, 1,
- *        destinationChild)，qabstractitemmodel.h:331；Qt 形参的
+ *        destinationChild)，qabstractitemmodel.h:316-317；Qt 形参的
  *        sourceParent/destinationParent 在平铺模型下恒为根，故省去）。
  *
  *        成功后发射 columnsAboutToBeMoved/columnsMoved(sourceColumn,
- *        sourceColumn, destinationChild)；空操作/越界返回 false。
+ *        sourceColumn, destinationChild)；空操作/越界返回 false（单列
+ *        移动无"区间内部"，Qt allowMove 同父判定
+ *        qabstractitemmodel.cpp:2979-2983 在 count==1 时等价于这两个端点）。
  *
  * @param self 目标模型。
  * @param sourceColumn 源列（>=0）。
@@ -965,16 +1436,23 @@ bool XAbstractItemModel_moveColumn(XAbstractItemModel* self,
  *        后从第 0 行继续到 startRow-1（不跨列；平铺模型无子树，
  *        MatchRecursive 恒等）。
  *
- *        role 语义：DisplayRole(0)/EditRole(2) 走单元格文本（本模型
- *        Display/Edit 同通道，同 Qt 缺省模型）；其余 role 本模型无承载，
- *        返回 0 条（不伪造空匹配）。
+ *        role 语义：经 dataRole 统一取数（GAP-05 收尾，2026-11-24）——
+ *        DisplayRole(0)/EditRole(2) 走单元格文本（本模型 Display/Edit
+ *        同通道，同 Qt 缺省模型），其余 role 走逐角色稀疏表
+ *        （setItemData 写入）；未写角色等价无效值（空单元格口径：
+ *        非 Exactly 模式空 needle 命中、Exactly 不命中，同 Qt 无效
+ *        QVariant 语义）。
  *
  *        匹配方式取 flags & MatchTypeMask(0x0F)：MatchExactly 按值相等
  *        （**区分大小写**，Qt 用 QVariant::operator==）；MatchContains/
  *        MatchStartsWith/MatchEndsWith/MatchFixedString 按 cs 比较，缺省
  *        不区分大小写（flags & MatchCaseSensitive 才区分）。
- *        MatchRegularExpression/MatchWildcard 需要正则子系统（本库无
- *        QRegularExpression 对应物）⇒ 返回 0 条。
+ *        MatchRegularExpression 以 value 为 QRegularExpression pattern
+ *        做**部分匹配**（Qt `t.contains(rx)`），MatchWildcard 以
+ *        `QRegularExpression::fromWildcard(value, cs,
+ *        NonPathWildcardConversion)` 的**完整锚定**语义匹配；两者缺省
+ *        不区分大小写，MatchCaseSensitive 位生效；无效 pattern ⇒ 0 条
+ *        （不降级成子串匹配）。
  *
  * @param self 目标模型；可为 NULL（0）。
  * @param startRow 起始行（越界按 0 收敛）。
@@ -994,7 +1472,8 @@ int XAbstractItemModel_match(const XAbstractItemModel* self, int startRow,
 
 /* ==================== 其它基类缺省（对标 QAbstractItemModel 基类实现） ==================== */
 
-/** @brief 条目跨行跨列尺寸（对标 QAbstractItemModel::span，缺省 (1,1)）。
+/** @brief 条目跨行跨列尺寸（对标 QAbstractItemModel::span，缺省 (1,1)；
+ *        **虚槽分派入口**，见虚表槽 EXAbstractItemModel_Span）。
  * @param self 目标模型；可为 NULL（输出 1,1 并返回 false）。
  * @param row 行号。
  * @param col 列号。
@@ -1018,7 +1497,8 @@ bool XAbstractItemModel_submit(XAbstractItemModel* self);
  * @return 无返回值。
  */
 void XAbstractItemModel_revert(XAbstractItemModel* self);
-/** @brief 伙伴索引（对标 QAbstractItemModel::buddy，缺省无效索引）。
+/** @brief 伙伴索引（对标 QAbstractItemModel::buddy，缺省无效索引；
+ *         **虚槽分派入口**，见虚表槽 EXAbstractItemModel_Buddy）。
  *
  *        Qt 缺省返回无效 QModelIndex；本库以 (row,column) 双输出承载，
  *        无效时输出 (-1,-1) 并返回 false（同 XAbstractItemModel_index
@@ -1093,9 +1573,11 @@ void* XAbstractItemModel_modelAboutToBeReset_signal(XAbstractItemModel* self);
  *
  *        载荷为单 int：XLayoutChangeHint（Qt 的 parents 列表形参在本库
  *        无持久索引承载，省去；hint 即 Qt 的末位形参）。发射点：
- *        XAbstractItemModel_sort（NoLayoutChangeHint）、move 族
- *        （同传 NoLayoutChangeHint——Qt 的 moveRows/moveColumns 只发
- *        rowsMoved/columnsMoved，不发布局族信号，本库同）。
+ *        XStandardItemModel 的排序（VerticalSortHint，GAP-06 拆分后
+ *        sort 本体在标准模型）、基类 move 族之外的布局段（同传
+ *        VerticalSortHint 或 NoLayoutChangeHint——Qt 的 moveRows/
+ *        moveColumns 只发 rowsMoved/columnsMoved，不发布局族信号，
+ *        本库同）。
  *
  * @param self 目标模型；可为 NULL，NULL 时不发射、仅返回信号标识
  *        （**不读取 hint**，XSignal 以单参 NULL 调用的既有契约）。

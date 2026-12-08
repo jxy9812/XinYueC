@@ -8,9 +8,10 @@
  *             - 外观：font/setFont、palette/setPalette（XGui 使用
  *               XPalette 值类型，可用时直接存储与应用到提示控件）；
  *             - 实现为模块级静态状态：当前文本（XString* 拥有）、可见
- *               标志、位置、关联控件（借用）；首次 showText 时惰性创建
- *               全局顶层提示控件（XLabel 优先，XLABEL_ON=0 时退化为
- *               仅存储不显示），无窗口环境安全退化。
+ *               标志、位置、关联控件（借用）、已存锚定矩形（值，
+ *               tipChanged 判重）；首次 showText 时惰性创建全局顶层
+ *               提示控件（XLabel 优先，XLABEL_ON=0 时退化为仅存储不
+ *               显示），无窗口环境安全退化。
  * @note       模块沿用 XGuiConfig.h 既有控件开关模式：无新开关，直接
  *             在 XWIDGET_ON 下编译。msecShowTime 与 Qt 同口径接入自动
  *             隐藏定时（QTipLabel::restartExpireTimer，qtooltip.cpp:167-176：
@@ -47,19 +48,47 @@ extern "C" {
 
 /**
  * @brief      显示工具提示（对标 QToolTip::showText）。
- * @details    保存文本（深拷贝）与位置，更新可见状态，创建/复用全局
- *             顶层提示控件并移动到 (x,y) 后显示；关联控件仅借用存储，
- *             不取得所有权。无窗口环境（XWIDGET_ON=0 或平台无窗口）下
- *             安全退化：仅存储状态不显示。
- * @param      x 提示框左上角 X 坐标（屏幕/窗口坐标由控件体系解释）。
- * @param      y 提示框左上角 Y 坐标。
+ * @details    保存文本（深拷贝）、关联控件与锚定矩形，更新可见状态，
+ *             创建/复用全局顶层提示控件并移动到落位点后显示；关联控件
+ *             仅借用存储，不取得所有权。落位逐条对齐 Qt
+ *             QTipLabel::placeTip（qtooltip.cpp:369-400）：**提示左上角 =
+ *             兴趣点 + 光标偏移 (2, 光标尺寸高)**，再按目标屏**屏幕几何**
+ *             （`screen->geometry()`，含任务栏）越右/下缘回退、逐边钳入；
+ *             **rect 只用于判重与移出隐藏，
+ *             不参与落位**（placeTip 全文不读 rect）。无窗口环境
+ *             （XWIDGET_ON=0 或平台无窗口）下安全退化：仅存储状态不显示。
+ * @param      x 兴趣点 X 坐标（全局/屏幕坐标；对标 Qt 的 pos 参数）。
+ *             提示左上角 = x + 2，再按 placeTip 收边（见 rect 说明）；
+ *             **不因 rect 改变而改变落位**。
+ * @param      y 兴趣点 Y 坐标。提示左上角 = y + 光标尺寸高（Qt：
+ *             `platformScreen->cursor()->size().height()`，
+ *             qtooltip.cpp:373-378；本框架 `XCursorPlatformBackend` 无尺寸
+ *             查询钩子 ⇒ 取内建箭头精灵高 19，XCURSOR_ON=0 时回落 Qt
+ *             通用缺省 16；与 Qt/xcb 缺省 24 的 5px 差额属已知边界，见
+ *             XToolTip.c 的 xtooltip_cursorSize），越底时
+ *             `-= 24 + 提示高` 上翻，再钳进**屏幕几何**（含任务栏）。
  * @param      text 提示文本借用指针；NULL 或零长度 XString 均视为空
  *             文本（等价 hideText 语义，对标 Qt text.isEmpty() 分支）。
- *             与当前已显示提示文本相同且关联控件未变时不移动不重摆
- *             （对标 QTipLabel::tipChanged 复用判定）。
+ *             复用判重逐条对齐 QTipLabel::tipChanged（qtooltip.cpp:402-414）：
+ *             文本相同 且 关联控件相同 且 新兴趣点 (x,y) 仍落在**已存**
+ *             锚定矩形内（已存矩形为空时只看前两项）⇒ 不移动不重摆、不
+ *             重启到期计时。注意传入的新 rect 不参与该比较，只在确认
+ *             变化/新建提示时落库（setTipRect，qtooltip.cpp:453）。
  * @param      widget 关联控件借用指针；可为 NULL（对标 QToolTip 的
- *             QWidget* w 默认 nullptr）。
- * @param      rect 屏幕矩形借用指针（用于放置策略）；可为 NULL。
+ *             QWidget* w 默认 nullptr）。为 NULL 时 rect 按「未提供」
+ *             处理（对标 QTipLabel::setTipRect 的告警忽略分支）。
+ * @param      rect 锚定矩形**借用**指针（全局/屏幕坐标）；可为 NULL。
+ *             落库后**只参与 tipChanged 判重**（contains 新兴趣点）与
+ *             移出隐藏（QTipLabel::mouseMoveEvent，qtooltip.cpp:329-332），
+ *             **不再作落位锚**：Qt 的 placeTip 恒以 pos 落位、全文不读
+ *             rect（qtooltip.cpp:346-400），故落位与 rect 的坐标/尺寸无关。
+ *             NULL 与零宽零高矩形等价（QRect::isNull 口径，qrect.h:164-165）。
+ *             落位收边依据 (x,y) 所在屏的**屏幕几何**（XScreen_geometry，
+ *             对标 Qt 的 `screen->geometry()`，qtooltip.cpp:385）——**含
+ *             任务栏/面板区域，不被可用几何抬高**：越右缘
+ *             `p.x -= 4 + 宽`、越下缘 `p.y -= 24 + 高`，再钳左/上缘，最后
+ *             越下/右缘贴缘。找不到屏（无窗口系统/离屏宿主）时不做收边
+ *             ——光标偏移照加，(x,y)+偏移即提示左上角。
  * @param      msecShowTime 显示时长（毫秒）；<=0 表示按 Qt 缺省公式
  *             `10000 + 40 * max(0, 文本长度 - 100)` 计算（QTipLabel::
  *             restartExpireTimer，qtooltip.cpp:167-176）。到期立即隐藏。
@@ -70,12 +99,12 @@ void XToolTip_showText(int x, int y, const XString* text, XWidget* widget,
 
 /**
  * @brief      显示工具提示（UTF-8 兼容重载，转发主版本）。
- * @param      x 提示框左上角 X 坐标。
- * @param      y 提示框左上角 Y 坐标。
+ * @param      x 兴趣点 X 坐标（落位 = x + 2，见主版本）。
+ * @param      y 兴趣点 Y 坐标（落位 = y + 光标高，见主版本）。
  * @param      utf8 以 '\0' 结尾的 UTF-8 提示文本；NULL 或空串均视为
  *             空文本（等价 hideText 语义）。
  * @param      widget 关联控件借用指针；可为 NULL。
- * @param      rect 屏幕矩形借用指针；可为 NULL。
+ * @param      rect 锚定矩形借用指针（只做判重/移出隐藏，不作落位锚）；可为 NULL。
  * @param      msecShowTime 显示时长（毫秒）；<=0 表示按 Qt 缺省公式
  *             计算（同 showText 主版本）。
  * @return     无返回值。
@@ -143,6 +172,22 @@ XPalette XToolTip_palette(void);
  * @return     无返回值。
  */
 void XToolTip_setPalette(const XPalette* palette);
+
+/* ==================== X 扩展（QToolTip 无对应 API） ==================== */
+
+/**
+ * @brief      获取全局提示控件的借用指针（X 扩展，非 Qt 对齐面）。
+ * @details    QToolTip 不暴露提示控件；Qt 的对齐测试经
+ *             `QApplication::topLevelWidgets()` 找 `qtooltip_label`。本框架
+ *             的顶层控件注册表挂在 XGuiApplication 实例上，而 qt-align
+ *             宿主只建 XCoreApplication（无 GUI 应用实例）⇒ 注册表不可用，
+ *             故提供本观察面（对齐测试读 XWidget_geometry/XWidget_x/y，
+ *             诊断工具亦可）。没有对应 Qt 语义，**不计入 Qt 6.8 API 对齐
+ *             矩阵的 Qt 项**（属 X 独有扩展，需在矩阵中单独登记）。
+ * @return     全局提示控件的借用指针；尚未惰性创建时返回 NULL。
+ *             控件归 XToolTip 模块所有，**调用方不得释放、隐藏或移动**。
+ */
+XWidget* XToolTip_tipWidget(void);
 
 #ifdef __cplusplus
 }

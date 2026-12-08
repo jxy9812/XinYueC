@@ -23,13 +23,14 @@
 #include "XGuiConfig.h"
 
 #if XGUI_ON && XWIDGET_ON && XFRAME_ON && XSCROLLBAR_ON && \
-    XABSTRACTSCROLLAREA_ON && XSCROLLAREA_ON
+    XABSTRACTSCROLLAREA_ON && XSCROLLAREA_ON && XLABEL_ON
 
 #include "XScrollArea.h"
 #include "XAbstractScrollArea.h"
 #include "XWidget.h"
 #include "XWidget_Protected.h"
 #include "XScrollBar.h"
+#include "XLabel.h"
 #include "XPainter.h"
 #include "XClass.h"
 #include "XObject.h"
@@ -281,4 +282,69 @@ XQ_TEST(XScrollArea, ensureVisibleArithmetic)
     XClassDelete((XClass*)sa);
 }
 
-#endif /* XGUI_ON && XWIDGET_ON && XFRAME_ON && XSCROLLBAR_ON && XABSTRACTSCROLLAREA_ON && XSCROLLAREA_ON */
+/* ==================== ④ 提示增高自发收敛（GAP 收尾批 2026-11-24） ======== */
+
+/** @brief 内容 sizeHint 增高后**不经任何 setVisible**、纯投递链收敛到
+ *         竖条范围；同值 setVisible（XWidget.setVisible 的同值早退闸）
+ *         此后必须是无操作、不破坏已收敛状态。
+ *  @details 「XWidget.setVisible 不复刻 Qt 同值早退」偏差的正面锁：
+ *           2026-11-05 实验曾因「hint 文本增高后靠冗余 setVisible 充当
+ *           重排触发器」被回退；此后链路已齐（XLabel 内容变更 →
+ *           XWidget_updateGeometry → 无布局父链 postLayoutRequest →
+ *           VXScrollArea_event 的 LayoutRequest 分支 →
+ *           xsa_updateWidgetGeometry，XScrollArea.c:260-296 两条通知环）。
+ *           本用例锁三件事：① 变更点投递链**自发收敛**（ setText 增高
+ *           后只泵事件，竖条范围必须放大）；② 同值 setVisible 走早退
+ *           后已收敛状态原样保持（早退安全性）；③ 收敛由投递链驱动而
+ *           非 setVisible（先断言增长、再断言同值调用零变化）。 */
+XQ_TEST(XScrollArea, hintGrowthConvergesWithoutVisibleNudge)
+{
+    static const char* const kShort = "short";
+    static const char* const kLong =
+        "long hint text that wraps into many lines 0123456789 "
+        "abcdefghijklmnopqrstuvwxyz 0123456789 abcdefghijklmnopqrstuvwxyz "
+        "0123456789 abcdefghijklmnopqrstuvwxyz 0123456789 abcdefghijklmno";
+    XScrollArea* sa = XScrollArea_create(NULL, 0);
+    XLabel* lbl;
+    XScrollBar* vsb;
+    int vmax0;
+    int vmax1;
+    int i;
+    XQ_REQUIRE(sa != NULL);
+
+    lbl = XLabel_create(NULL, 0);
+    XQ_REQUIRE(lbl != NULL);
+    XLabel_setWordWrap(lbl, true);
+    /* sizeForWidth(-1) 的启发式换行宽受 maximumWidth 钳（XLabel.c
+       label_sizeForWidth wrap 分支）⇒ sizeHint 高随文本长度真增高。 */
+    XWidget_setMaximumWidth((XWidget*)lbl, 180);
+    XLabel_setText_2(lbl, kShort);
+    XScrollArea_setWidget(sa, (XWidget*)lbl); /* 接管所有权 */
+    XScrollArea_setWidgetResizable(sa, true);
+    XWidget_resize((XWidget*)sa, 200, 60);
+    XWidget_show((XWidget*)sa);
+    for (i = 0; i < 8; ++i) /* 消化首显布局/范围链 */
+        (void)XCoreApplication_processEvents(XEventLoop_AllEvents);
+    vsb = XAbstractScrollArea_verticalScrollBar(
+        (const XAbstractScrollArea*)sa);
+    XQ_REQUIRE(vsb != NULL);
+    vmax0 = XScrollBar_maximum(vsb);
+
+    /* ① 提示增高：只改文本 + 泵事件（无 setVisible）⇒ 竖条范围放大。 */
+    XLabel_setText_2(lbl, kLong);
+    for (i = 0; i < 8; ++i) /* 投递链（posted LayoutRequest）在此收敛 */
+        (void)XCoreApplication_processEvents(XEventLoop_AllEvents);
+    vmax1 = XScrollBar_maximum(vsb);
+    XQ_CHECK(vmax1 > vmax0);
+
+    /* ②③ 同值 setVisible：早退后已收敛状态原样保持。 */
+    XWidget_setVisible((XWidget*)lbl, true);
+    for (i = 0; i < 4; ++i)
+        (void)XCoreApplication_processEvents(XEventLoop_AllEvents);
+    XQ_EQ_I64(XScrollBar_maximum(vsb), vmax1);
+    XQ_CHECK(!XWidget_isHidden((XWidget*)lbl));
+
+    XClassDelete((XClass*)sa); /* lbl 随接管所有权一并释放 */
+}
+
+#endif /* XGUI_ON && XWIDGET_ON && XFRAME_ON && XSCROLLBAR_ON && XABSTRACTSCROLLAREA_ON && XSCROLLAREA_ON && XLABEL_ON */

@@ -11,8 +11,15 @@
  *                 崩溃时最后一行即肇事动作名——`--resume N` 可跳过前 N
  *                 项续跑，用于逐项定位；
  *               - 输出体积按动作统计（XPrintf 重定向捕获），暴露
- *                 「零输出」的动作（printf 旁路 / 静默失败两类线索）。
- *             退出码：0=全量跑完；非 0=扫描被中止（崩溃则无退出码）。
+ *                 「零输出」的动作（printf 旁路 / 静默失败两类线索）；
+ *               - [2026-12-08 内容级判据补强] 每动作输出另留前 256KB
+ *                 扫描失败标记「[FAIL]」并判 FAIL-OUT——此前 OK 判据只看
+ *                 字节数，同长度的 [FAIL] 文案也会被标 OK（复核发现：
+ *                 XMemory realloc isMalloc fail-closed 回归锁的无人值守
+ *                 入口因此没有判失败能力；37 个测试族源文件以同一标记
+ *                 上报自身断言失败，ASCII 串 strstr 无编码歧义）。
+ *             退出码：0=全量跑完且无动作输出 [FAIL]；1=有动作输出含
+ *             [FAIL]（FAIL-OUT）；2=启动失败；探针自身崩溃则无退出码。
  *             本文件刻意不复用 GUI 页状态：GUI 页只管展示，覆盖交给本探针。
  * @author     XinYueC 团队
  ******************************************************************************/
@@ -107,6 +114,7 @@ static int  g_skipRemain;    /**< 还需跳过多少项才开跑。 */
 static const char* g_onlyFilter; /* --only substring filter */
 static int  g_maxRun;        /**< --max 本次最多执行多少项（0=不限）。 */
 static int  g_emptyOutput;   /**< 输出零字节的动作数。 */
+static int  g_failOut;       /**< 输出含 [FAIL] 失败标记的动作数（FAIL-OUT）。 */
 static int  g_maxDepth;      /**< 递归深度上限（防环）。 */
 static long long g_bytesTotal; /**< 捕获输出总字节。 */
 
@@ -115,14 +123,41 @@ static char  g_curPath[512];   /**< 当前动作的可读路径（面包屑）�
 static size_t g_curBytes;      /**< 当前动作捕获字节数。 */
 static FILE* g_outFile;        /**< 捕获正文落盘（可选，便于逐项复盘）。 */
 
-/** @brief XPrintf 重定向回调：累计字节数并按需落盘。 */
+/* [2026-12-08 内容级判据] 每动作输出留档（只留前 256KB）：动作结束扫
+ * 「[FAIL]」。静态缓冲免每动作 malloc/free；超限仍计数不占内存。失败
+ * 标记按测试族约定出现在摘要行（首/尾），尾部截断不影响判定。 */
+#define SWEEP_KEEP_CAP (256u * 1024u)
+static char   g_curBuf[SWEEP_KEEP_CAP]; /**< 当前动作输出前缀留档。 */
+static size_t g_curLen;                 /**< g_curBuf 有效字节数。 */
+
+/** @brief XPrintf 重定向回调：累计字节数、留档前缀并按需落盘。 */
 static int64_t sweep_capture(void* userData, const char* data, int64_t length)
 {
     (void)userData;
     if (!data || length <= 0) return length;
     g_curBytes += (size_t)length;
+    if (g_curLen < SWEEP_KEEP_CAP) {
+        size_t room = SWEEP_KEEP_CAP - g_curLen;
+        size_t take = ((size_t)length < room) ? (size_t)length : room;
+        memcpy(g_curBuf + g_curLen, data, take);
+        g_curLen += take;
+    }
     if (g_outFile) fwrite(data, 1, (size_t)length, g_outFile);
     return length;
+}
+
+/** @brief 在留档缓冲中找首个「[FAIL]」标记，命中返回标记所在行首指针。 */
+static const char* sweep_findFailLine(void)
+{
+    static const char kMarker[] = "[FAIL]";
+    const size_t kMarkLen = sizeof(kMarker) - 1;
+    size_t i;
+    if (g_curLen < kMarkLen) return NULL;
+    for (i = 0; i + kMarkLen <= g_curLen; ++i) {
+        if (memcmp(g_curBuf + i, kMarker, kMarkLen) == 0)
+            return g_curBuf + i;
+    }
+    return NULL;
 }
 
 /** @brief 追加一段面包屑（子菜单下行时调用）。 */
@@ -184,6 +219,7 @@ static void sweep_runAction(XAction* action)
     const XString* text = action ? XAction_text_const(action) : NULL;
     const char* name = text ? XString_toUtf8(text) : "?";
     XPrintfOutputScope scope;
+    const char* failLine;
     int di;
     for (di = 0; di < g_knownDefectCount; ++di) {
         if ((name && strstr(name, g_knownDefects[di])) ||
@@ -214,17 +250,35 @@ static void sweep_runAction(XAction* action)
         fprintf(stderr, "[SWEEP] --max %d reached, stopping cleanly\n", g_maxRun);
         fflush(stderr);
         --g_runCount;
-        exit(0);
+        /* [2026-12-08] 提前收口同样服从内容级判据：已发生的 FAIL-OUT
+         * 不被 --max 的 exit(0) 掩盖。 */
+        exit(g_failOut > 0 ? 1 : 0);
     }
     g_curBytes = 0;
+    g_curLen = 0;
     XPrintf_outputPush(&scope, sweep_capture, NULL);
     XAction_trigger(action);
     XPrintf_outputPop(&scope);
     g_bytesTotal += (long long)g_curBytes;
+    failLine = sweep_findFailLine();
     if (g_curBytes == 0) {
         ++g_emptyOutput;
         fprintf(stderr, "[SWEEP %d] OK(zero-output) %s :: %s\n",
                 g_runCount, g_curPath, name);
+    } else if (failLine != NULL) {
+        /* [2026-12-08 内容级判据] 输出含失败标记 ⇒ FAIL-OUT（判失败），
+         * 并摘首个命中行（截到换行、最长 159 字节）供无人值守定位。 */
+        char snap[160];
+        const char* bufEnd = g_curBuf + g_curLen;
+        const char* eol = memchr(failLine, '\n', (size_t)(bufEnd - failLine));
+        size_t n = (size_t)((eol != NULL ? eol : bufEnd) - failLine);
+        ++g_failOut;
+        if (n >= sizeof(snap)) n = sizeof(snap) - 1;
+        memcpy(snap, failLine, n);
+        snap[n] = '\0';
+        fprintf(stderr, "[SWEEP %d] FAIL-OUT(%zu bytes) %s :: %s\n"
+                        "[SWEEP %d] FAIL-OUT 首行: %s\n",
+                g_runCount, g_curBytes, g_curPath, name, g_runCount, snap);
     } else {
         fprintf(stderr, "[SWEEP %d] OK(%zu bytes) %s :: %s\n",
                 g_runCount, g_curBytes, g_curPath, name);
@@ -320,10 +374,13 @@ int main(int argc, char** argv)
     XCoreApplication_processEvents(XEventLoop_AllEvents);
 
     fprintf(stderr,
-            "[SWEEP] done: actions=%d skipped=%d zero-output=%d bytes=%lld\n",
-            g_runCount, g_skipCount, g_emptyOutput, g_bytesTotal);
+            "[SWEEP] done: actions=%d skipped=%d zero-output=%d "
+            "fail-output=%d bytes=%lld\n",
+            g_runCount, g_skipCount, g_emptyOutput, g_failOut, g_bytesTotal);
     fflush(stderr);
     if (g_outFile) fclose(g_outFile);
     XTestMenu_delete(root);
-    return 0;
+    /* 退出码语义（2026-12-08 收紧，见文件头）：0=跑完且无 [FAIL] 输出；
+     * 1=有动作输出含 [FAIL]（FAIL-OUT）；2=启动失败（原语义保留）。 */
+    return (g_failOut > 0) ? 1 : 0;
 }

@@ -73,7 +73,10 @@ typedef struct XChartViewProfile
     int frames;           /**< 采样窗内帧数。 */
 } XChartViewProfile;
 
-static XChartViewProfile g_xcvProfile = { -1, 0, 0, 0, 0, 0, 0, 0 };
+static XChartViewProfile g_xcvProfile = {
+    .gate = -1, .windowStart = 0, .fpUs = 0, .blitUs = 0,
+    .rebuildUs = 0, .seriesUs = 0, .legendUs = 0, .frames = 0
+};
 
 /** @brief 运行期门控：XCHARTVIEW_PROFILE 环境变量非空且非 "0" 才计时
  *         输出（一次探测缓存；关闭时五段探针零输出、近零开销，不污染
@@ -548,6 +551,30 @@ struct XcvLegendLayout
     XFont m_font;   /**< 排版/绘制字体（含 XLegend 字体覆盖；用后须 XClassDeinit）。 */
 };
 
+/** @brief 取柱状变体序列的**显式柱色**（0 = 未设，调用方回落下一环）。
+ *  @details `XChart::m_barSeries[]` 里同时装 **Bar / StackedBar / PercentBar /
+ *           HorizontalBar / HorizontalStackedBar / HorizontalPercentBar**
+ *           六个变体（XChart.c:801-808 一律按 `XAbstractBarSeries*` 归类），
+ *           但**只有 `XBarSeries` 多一个 `uint32_t m_color`**
+ *           （XBarSeries.h:30-34 vs XStackedBarSeries.h:28-31 只有基类）。
+ *           此前三处（图例采集 / 分块指纹 / 不透明判定）直接
+ *           `(const XBarSeries*)` 强转读 `m_color` ⇒ 对栈式/百分比/横向变体
+ *           读出**对象末尾之后 4 字节**。ASan 实测：216 字节的
+ *           `XStackedBarSeries` 报「READ of size 4 … 0 bytes after
+ *           216-byte region」，落在 `xcv_legendCollect` 取色处。
+ *           ⇒ 统一按**虚表判型**后再读（与本库 `XClassGetVtable(x) ==
+ *           XFoo_class_init()` 的既有判型惯例一致）。
+ *  @note   基类字段（`m_base`、柱组、name）不受影响：基类一律是首成员，
+ *           偏移 0 起，强转读基类部分不越界——**只有这个派生字段危险**。
+ */
+static uint32_t xcv_barSeriesColor(const XAbstractBarSeries* s)
+{
+    if (!s) return 0;
+    if (XClassGetVtable((const XObject*)s) != XBarSeries_class_init())
+        return 0;   /* 非普通 Bar 变体：没有 m_color 字段，不得读。 */
+    return ((const XBarSeries*)s)->m_color;
+}
+
 /** @brief 收集图例条目（顺序=绘制顺序：线/柱/散点/面积/样条/盒须/K线/饼）。
  *  @details 取色链与原 xcv_paintLegend 的各分支逐环一致（序列色 →
  *           柱组画刷 → 主题渐变/主题色），此处只做"条目化"，不改变颜色
@@ -567,19 +594,24 @@ static int xcv_legendCollect(const XChartView* self, XcvLegendItem* out,
         ++n;
     }
     for (i = 0; i < chart->m_barCount && n < cap; ++i) {
-        const XBarSeries* b = chart->m_barSeries[i];
+        /* 注：本数组装六个柱状变体（只有 XBarSeries 有 m_color）⇒ 取柱色
+           必须经 xcv_barSeriesColor 判型，**不得直接强转读 m_color**
+           （越界读，见该函数说明）。基类部分（m_base/柱组/name）是首成员，
+           偏移 0 起，强转安全。 */
+        const XAbstractBarSeries* b = chart->m_barSeries[i];
         uint32_t color = 0;
         if (b) {
             /* 柱图例取第一个柱组的实际填充色（对标 QLegendMarker 取
              * BarSet brush），与 xcv_paintBars 的取色链对齐。 */
-            const XBarSet* set0 = XAbstractBarSeries_barSetAt(&b->m_base, 0);
+            const XBarSet* set0 = XAbstractBarSeries_barSetAt(b, 0);
             const uint32_t setBrush = set0 ? XBarSet_brush(set0) : 0;
-            color = b->m_color != 0
-                ? b->m_color
+            const uint32_t seriesColor = xcv_barSeriesColor(b);
+            color = seriesColor != 0
+                ? seriesColor
                 : (setBrush != 0 ? setBrush
                                  : XChart_themeGradientColor(chart, i, 0.5));
         }
-        out[n].m_text = b ? XAbstractSeries_name_2(&b->m_base.m_base) : NULL;
+        out[n].m_text = b ? XAbstractSeries_name_2(&b->m_base) : NULL;
         out[n].m_color = color;
         ++n;
     }
@@ -1473,16 +1505,18 @@ static uint64_t xcv_staticFingerprint(const XChartView* cv)
     }
     h = xcv_fnv1aInt(h, chart->m_barCount);
     for (i = 0; i < chart->m_barCount && chart->m_barSeries[i]; ++i) {
-        const XBarSeries* s = chart->m_barSeries[i];
-        h = xcv_fnv1aU32(h, s->m_color);
-        h = xcv_fnv1aStr(h, XAbstractSeries_name_2(&s->m_base.m_base));
+        /* 六个柱状变体混装 ⇒ 柱色经判型取（越界读防护，见
+           xcv_barSeriesColor）；基类部分是首成员、偏移 0，强转安全。 */
+        const XAbstractBarSeries* s = chart->m_barSeries[i];
+        h = xcv_fnv1aU32(h, xcv_barSeriesColor(s));
+        h = xcv_fnv1aStr(h, XAbstractSeries_name_2(&s->m_base));
         /* [F-wave root fix] Legend swatch color chain (xcv_paintLegend bar
          * branch) resolves to the first bar set's brush when the series
          * color is 0; hash it so a brush-only change invalidates the tile
          * (and keeps the xcv_legendTileContentOpaque alpha verdict in sync
          * with what the cached tile actually holds). */
         if (xcv_tileFpCompleteEnabled()) {
-            const XBarSet* set0 = XAbstractBarSeries_barSetAt(&s->m_base, 0);
+            const XBarSet* set0 = XAbstractBarSeries_barSetAt(s, 0);
             h = xcv_fnv1aU32(h, set0 ? XBarSet_brush(set0) : 0);
         }
     }
@@ -1702,12 +1736,13 @@ static bool xcv_legendTileContentOpaque(const XChartView* cv)
         if ((color >> 24) != 0xFFu) return false;
     }
     for (k = 0; k < chart->m_barCount; ++k) {
-        const XBarSeries* b = chart->m_barSeries[k];
-        const XBarSet* set0 = b ? XAbstractBarSeries_barSetAt(&b->m_base, 0)
-                                : NULL;
+        /* 柱色经判型取（六个变体混装、只有 XBarSeries 有 m_color）。 */
+        const XAbstractBarSeries* b = chart->m_barSeries[k];
+        const XBarSet* set0 = b ? XAbstractBarSeries_barSetAt(b, 0) : NULL;
         uint32_t setBrush = set0 ? XBarSet_brush(set0) : 0;
-        uint32_t color = (b && b->m_color != 0)
-            ? b->m_color
+        uint32_t seriesColor = xcv_barSeriesColor(b);
+        uint32_t color = seriesColor != 0
+            ? seriesColor
             : (setBrush != 0
                    ? setBrush
                    : XChart_themeGradientColor(cv->m_chart, k, 0.5));
@@ -3301,7 +3336,7 @@ static void xcv_emitViewportChanged(XChartView* self, int reason)
     args = XVarList_Create(XVar(int, reason));
     if (!args) return;
     XObject_emitSignal((XObject*)self,
-                       (size_t)XChartView_viewportChanged_signal(self, reason),
+                       XSignal(XChartView_viewportChanged_signal),
                        args, NULL, NULL, XEVENT_PRIORITY_NORMAL);
 }
 

@@ -503,4 +503,132 @@ XQ_TEST(XSaveFile, commitClosesBaseState)
     XClassDelete((XClass*)path);
 }
 
+/* ==================== 错误文案（矩阵 §2 X1 回归锁） ==================== */
+
+/** @brief 取 XIODevice 错误文案的 UTF-8 文本（调用方负责 delete 返回的
+ *         XString 副本；本辅助只做断言期取值，返回值借用其内部串）。 */
+static const char* xf_errorTextUtf8(XIODevice* io, XString** ownedOut)
+{
+    XString* err = XIODevice_errorString(io);
+    if (ownedOut) *ownedOut = err;
+    return err ? XString_toUtf8(err) : NULL;
+}
+
+/**
+ * @brief open 失败必须把**系统原因**写进 QIODevice::errorString
+ *        （矩阵 §2「XIODevice errorString 生产恒 Unknown error」的 X1 回归锁）。
+ * @details Qt 6.8 口径：`QFile::open` 失败走
+ *          `d->setError(err, fileEngine->errorString())`（qfile.cpp:924-931），
+ *          而 `QFileDevicePrivate::setError(err, errStr)` 把文案写进
+ *          **QIODevice 的 errorString**（qfiledevice.cpp:41-45；
+ *          `QIODevice::errorString()` 见 qiodevice.cpp:2129-2135）⇒
+ *          `QFile::errorString()` 给出 "No such file or directory" 这类
+ *          strerror 文本。X 侧由 XFile/XFileDevice 的失败路径写
+ *          `XIODevice_setErrorString`，本用例锁三条：
+ *          ① 打开不存在的文件 ⇒ `XFileDevice_error()`==OpenError 且文案为
+ *             "No such file or directory"；
+ *          ② 打开目录做写入 ⇒ 文案为 "Is a directory"（跨平台稳定的失败
+ *             形态：POSIX 是 EISDIR、Win32 同样拒绝目录写句柄）；
+ *          ③ 失败后紧接一次**成功** open ⇒ 文案回落 "Unknown error"
+ *             （Qt 的 `unsetError()`/`QIODevice::open` 都清文案）。
+ * @note 本用例不依赖平台 errno 文本：X 的引擎层只回框架错误码，框架按
+ *       失败现场的文件系统事实还原 Qt/strerror 同字文案（见
+ *       XFile.c 的 xfile_openErrorText 注释）。
+ */
+XQ_TEST(XFile, errorStringFromOpenFailure)
+{
+    XString* missing = xf_makePath("noent");
+    XString* tempDir = XDir_tempPath();
+    XFile* f;
+    XString* owned = NULL;
+    const char* text;
+    XQ_REQUIRE(missing != NULL);
+
+    /* ① 目标不存在（ReadOnly，不隐含创建）⇒ ENOENT 文案。 */
+    f = XFile_create_2(missing);
+    XQ_REQUIRE(f != NULL);
+    XQ_CHECK(!XFile_open_2(f, XIODevice_ReadOnly, 0));
+    XQ_EQ_I64((long long)XFileDevice_error((XFileDevice*)f),
+              (long long)XFileDevice_OpenError);
+    text = xf_errorTextUtf8((XIODevice*)f, &owned);
+    XQ_CHECK_MSG(text != NULL && strstr(text, "No such file or directory") != NULL,
+                 "open(missing) errorString=%s", text ? text : "(null)");
+    if (owned) XClassDelete((XClass*)owned);
+    owned = NULL;
+    XClassDelete((XClass*)f);
+
+    /* ② 目录当作文件写 ⇒ "Is a directory" 文案。 */
+    if (tempDir) {
+        f = XFile_create_2(tempDir);
+        XQ_REQUIRE(f != NULL);
+        XQ_CHECK(!XFile_open_2(f, XIODevice_WriteOnly, 0));
+        XQ_EQ_I64((long long)XFileDevice_error((XFileDevice*)f),
+                  (long long)XFileDevice_OpenError);
+        text = xf_errorTextUtf8((XIODevice*)f, &owned);
+        XQ_CHECK_MSG(text != NULL && strstr(text, "Is a directory") != NULL,
+                     "open(dir,WriteOnly) errorString=%s", text ? text : "(null)");
+        if (owned) XClassDelete((XClass*)owned);
+        owned = NULL;
+
+        /* ③ 同一对象紧接一次成功 open（已有可读目录不行）⇒ 改用真实文件。 */
+        {
+            XString* real = xf_makePath("clearerr");
+            if (real && xf_writeFile(real, "x", 1)) {
+                XFile_setFileName(f, real);
+                XQ_CHECK(XFile_open_2(f, XIODevice_ReadOnly, 0));
+                text = xf_errorTextUtf8((XIODevice*)f, &owned);
+                XQ_CHECK_MSG(text != NULL && strcmp(text, "Unknown error") == 0,
+                             "open(success) errorString=%s", text ? text : "(null)");
+                if (owned) XClassDelete((XClass*)owned);
+                owned = NULL;
+                XIODevice_close_base((XIODevice*)f);
+                XFile_remove_static(real);
+            }
+            if (real) XClassDelete((XClass*)real);
+        }
+        XClassDelete((XClass*)f);
+    }
+
+    XClassDelete((XClass*)tempDir);
+    XClassDelete((XClass*)missing);
+}
+
+/**
+ * @brief 底层 I/O 失败同样落 errorString（resize 只读 fd 失败）。
+ * @details Qt `QFileDevice::resize` 失败落 `ResizeError` +
+ *          引擎文案（qfiledevice.cpp:630-648）——X 侧由
+ *          `XFileDevice_setError` 同步写 `m_error` 与 QIODevice 文案。
+ *          用「只读打开后 resize」构造真实失败（POSIX ftruncate 对
+ *          O_RDONLY 返回 EINVAL；Win32 SetEndOfFile 对只读句柄同样失败），
+ *          不依赖磁盘满等不可控条件。
+ */
+XQ_TEST(XFile, errorStringFromResizeFailure)
+{
+    XString* path = xf_makePath("resize_err");
+    XFile* f;
+    XString* owned = NULL;
+    const char* text;
+    XQ_REQUIRE(path != NULL);
+    XQ_REQUIRE(xf_writeFile(path, "abcdef", 6));
+
+    f = XFile_create_2(path);
+    XQ_REQUIRE(f != NULL);
+    XQ_REQUIRE(XFile_open_2(f, XIODevice_ReadOnly, 0));
+
+    /* 先制造一个旧错误文案，验证成功路径/失败路径都会刷新它。 */
+    XIODevice_setErrorString((XIODevice*)f, "stale marker");
+    XQ_CHECK(!XFileDevice_resize_base((XFileDevice*)f, 3));
+    XQ_EQ_I64((long long)XFileDevice_error((XFileDevice*)f),
+              (long long)XFileDevice_ResizeError);
+    text = xf_errorTextUtf8((XIODevice*)f, &owned);
+    XQ_CHECK_MSG(text != NULL && strcmp(text, "stale marker") != 0 && text[0] != '\0',
+                 "resize failure errorString=%s", text ? text : "(null)");
+    if (owned) XClassDelete((XClass*)owned);
+
+    XIODevice_close_base((XIODevice*)f);
+    XClassDelete((XClass*)f);
+    XFile_remove_static(path);
+    XClassDelete((XClass*)path);
+}
+
 #endif /* XFILE_ON && XFILE_OBJECT_ON && XSAVEFILE_ON */

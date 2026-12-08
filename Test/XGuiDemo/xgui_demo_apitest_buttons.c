@@ -9,7 +9,9 @@
  *    写注释不硬断言（防误报）；
  *  - 信号断言经 XObject_event_base 直发合成鼠标/键盘事件（与真实输入
  *    同路径，坐标为控件本地坐标），或直连公开信号函数计数；
- *  - 无头语义：控件不 show 直接调 API（全程未调用 XWidget_show）；
+ *  - 无头语义：控件不 show 直接调 API；唯一例外是 shortcut 段
+ *    （[2026-11-28 shortcut-context] Qt 6.8 上下文闸要求活动窗口，
+ *    setShortcut 的 match/激活断言前 show + activateWindow，见该段注）；
  *  - 每条断言中文注释标对标 Qt 的哪个行为；渲染/视觉效果不在断言职责。
  */
 #include "xgui_demo_apitest.h"
@@ -23,6 +25,7 @@
 #include "XAbstractButton.h"
 #include "XShortcut.h"
 #include "XVector.h"
+#include "XCoreApplication.h" /* processEventsWithMaxTime：animateClick 100ms 定时器 */
 #endif
 #if XWIDGET_ON && XABSTRACTBUTTON_ON && XPUSHBUTTON_ON
 #include "XPushButton.h"
@@ -588,10 +591,35 @@ int xapi_buttons_run(void)
          * 环境定时器体系不保证已起，此处不断言 pressed 计数（防误报）。 */
         XAPI_EXPECT(XAbstractButton_isDown(&b),
                     "AbstractButton 重复 animateClick 保持按下态");
+        /* 前段 animateClick 的 100ms 释放定时器在无头套件里不会被自动泵
+         * （本套件无事件循环）。先泵到动画收尾：否则残留的 m_animateTimer
+         * 会让 Qt Shortcut 分支的 isActive 闸（qabstractbutton.cpp:922-923
+         * `if (!d->animateTimer.isActive()) d->animateClick();`）吞掉下面
+         * 的快捷键激活，断言就会误判成「快捷键不触发」。 */
+        {
+            int waitedMs = 0;
+            while (g_btnSig.clicked == 0 && waitedMs < 1000) {
+                XCoreApplication_processEventsWithMaxTime(
+                    XEventLoop_AllEvents, 50);
+                waitedMs += 50;
+            }
+        }
+        XAPI_EXPECT(g_btnSig.clicked == 1 && !XAbstractButton_isDown(&b),
+                    "AbstractButton animateClick 100ms 到点收尾 click()");
+
+        /* [2026-11-28 shortcut-context] Qt 6.8 correctWidgetContext 首闸是
+         * `if (!active_window) return false;`（qshortcut_widgets.cpp:103-104），
+         * 随后还有锚控件 visible/enabled 闸（:106-123）⇒ setShortcut 的
+         * 绑定要能被 XShortcut_match 命中，控件必须先 show + activateWindow
+         * （与 qt-align 的 live 宿主同口径）。本套件其余小节仍保持
+         * 「不 show 直调 API」的无头语义，只有本条依赖窗口上下文。 */
+        XWidget_show((XWidget*)&b);
+        XWidget_activateWindow((XWidget*)&b);
 
         /* ---- shortcut：文本承载往返 + XShortcut 注册/触发（对标
-         *      qabstractbutton.cpp:536-556 grabShortcut + :917-929
-         *      Shortcut 事件触发按钮；激活经 activated→click）
+         *      qabstractbutton.cpp:536-556 grabShortcut + :916-932
+         *      Shortcut 事件触发按钮；激活经 activated→animateClick，
+         *      100ms 释放定时器到点才 click）
          *
          * [P0-63 口径变更 2026-11-11] 含修饰位的文本（"Ctrl+S"）**只保存
          * 承载、不登记裸键**：XShortcut 注册表只按单键码匹配、没有修饰位
@@ -617,6 +645,21 @@ int xapi_buttons_run(void)
                         "AbstractButton setShortcut(\"F5\") 注册全局快捷键（XShortcut_match 命中）");
             if (sc2)
                 XShortcut_activate(sc2);
+            /* Qt QAbstractButton::event 的 Shortcut 分支调 animateClick
+             * （qabstractbutton.cpp:916-932）：down+pressed 同步，clicked
+             * 要等 100ms 释放定时器到点（qabstractbutton.cpp:800-812、
+             * 1119-1121）。先锁同步半程，再泵定时器锁收尾。 */
+            XAPI_EXPECT(XAbstractButton_isDown(&b) && g_btnSig.pressed == 1 &&
+                            g_btnSig.clicked == 0,
+                        "AbstractButton 快捷键激活立即 down+pressed（Qt animateClick 语义）");
+            {
+                int waitedMs = 0;
+                while (g_btnSig.clicked == 0 && waitedMs < 1000) {
+                    XCoreApplication_processEventsWithMaxTime(
+                        XEventLoop_AllEvents, 50);
+                    waitedMs += 50;
+                }
+            }
             XAPI_EXPECT(g_btnSig.clicked == 1,
                         "AbstractButton 快捷键激活触发按钮 click()");
         }

@@ -38,6 +38,9 @@
 #include "XAbstractEventDispatcher.h"   /* timersForObject / 定时器迁移断言 */
 #include "XFileDescriptor.h"            /* XFd 槽位状态（id 未归还池子） */
 #include "XRegularExpression.h"
+#include "XMessageHandler.h"            /* killTimer「静默」语义：捕获告警消息 */
+
+#include <string.h>                     /* strstr：匹配告警原文 */
 
 /* ==================== 信号/槽探针 ==================== */
 
@@ -1770,6 +1773,149 @@ XQ_TEST(XObject, killTimerOwnershipGuard)
 
     XClassDelete((XClass*)owner);
     XClassDelete((XClass*)intruder);
+    XClassDelete((XClass*)loop);
+}
+
+/* ==================== killTimer 告警捕获（静默语义） ==================== */
+
+/** @brief killTimer 无效 id 告警的原文标记（与 XObject.c:1025 的文案同源）。 */
+#define XQ_KILLTIMER_WARN_MARKER "is not valid for object"
+
+/** @brief 捕获到的「无效 id」告警条数（用例内计数，进入即清零）。 */
+static int g_killTimerWarnCount;
+
+/**
+ * @brief 消息处理器探针：统计 killTimer 的「无效 id」告警条数。
+ * @note  测试宿主不捕获 stdout（告警走 XPrintf → stdout），框架的
+ *        XMessageHandler 旁路镜像（XPrintf.c:559）是唯一可断言的出口。
+ *        只读借用 message，不分配（不污染本目录的零泄漏门）。
+ */
+static void xqCaptureKillTimerWarn(XMessageHandlerType type,
+                                   const XMessageHandlerContext* context,
+                                   const char* message)
+{
+    (void)type;
+    (void)context;
+    if (message && strstr(message, XQ_KILLTIMER_WARN_MARKER) != NULL)
+        ++g_killTimerWarnCount;
+}
+
+/**
+ * @brief killTimer 的非正值门 + 不误删他人定时器（Qt 6.8 qobject.cpp:1926）。
+ * @details Qt 的门是 `if (id > Qt::TimerId::Invalid)`（Invalid = 0，
+ *          qnamespace.h:1682-1684）⇒ **0 与负数一律静默忽略**：不查
+ *          runningTimers、不打 "not valid for object" 告警。XtimerId 是
+ *          有符号的 intptr_t，旧实现只挡 `timerId == XTIMER_INVALID_ID`
+ *          ⇒ killTimer(-1) 会一路走到 unregisterTimerForObject（XFd_get 的
+ *          `fd <= 0` 兜住不崩，但要白打一条无效 id 告警），与 Qt 口径不符。
+ *          本用例锁：① 0 / -1 / 大负值 / 越界正值都不崩、不改表；
+ *          ② 本对象与**别的对象**的活定时器都毫发无损（不误删他人定时器）；
+ *          ③ 被忽略之后定时器照常触发、正常 id 仍能注销。
+ *  @note      2026-11-26 终审补充（真锁「静默」）：本仓测试宿主不捕获 stdout，
+ *             告警走 XPrintf → stdout 看不出差别 ⇒ 旧版把守卫改回 `==` 仍
+ *             全绿。现改为临时安装 XMessageHandler 处理器，统计含
+ *             "is not valid for object" 的消息条数：① 0/-1/-4096 必须**0 条**；
+ *             ② 对照组「别人的活 id」必须**1 条**（证明捕获通道真的有效，
+ *             否则①的 0 就是假绿）；③ 越界正值同样 1 条（拒绝语义的对照）。
+ *             守卫若从 `<=` 改回 `==`，killTimer(-1)/-4096 会各打一条 ⇒
+ *             ① 立刻变红。处理器用完即还原，不外泄给其它用例。
+ */
+XQ_TEST(XObject, killTimerIgnoresNonPositiveIds)
+{
+    XEventLoop* loop = XEventLoop_create();
+    XQAlignProbe* owner = XQAlignProbe_create();
+    XQAlignProbe* bystander = XQAlignProbe_create();
+    XAbstractEventDispatcher* disp;
+    XTimerId ownerId;
+    XTimerId otherId;
+    XVector* timers;
+    XMessageHandlerFn savedHandler;
+    void* savedUserData;
+
+    XQ_REQUIRE(loop != NULL && owner != NULL && bystander != NULL);
+    owner->m_loop = loop;
+    owner->m_quitAfterHits = 1;
+    ownerId = XObject_startTimer((XObject*)owner, 20, XTimerType_CoarseTimer);
+    otherId = XObject_startTimer((XObject*)bystander, 100000,
+                                 XTimerType_CoarseTimer);
+    XQ_REQUIRE(ownerId != XTIMER_INVALID_ID);
+    XQ_REQUIRE(otherId != XTIMER_INVALID_ID);
+    XQ_CHECK(otherId != ownerId);
+    disp = XObject_eventDispatcher((XObject*)owner);
+    XQ_REQUIRE(disp != NULL);
+
+    /* ⓪ 装捕获器：临时接住 XPrintf 的告警镜像（上一代处理器成对保存，
+     *    收尾原样还原）。这一段之后不许 XQ_REQUIRE 提前返回——否则处理器
+     *    会漏还原、串到后续用例。 */
+    savedHandler = XMessageHandler_handler();
+    savedUserData = XMessageHandler_userData();
+    g_killTimerWarnCount = 0;
+    XMessageHandler_install(xqCaptureKillTimerWarn, NULL);
+    XQ_CHECK(XMessageHandler_handler() == xqCaptureKillTimerWarn);
+
+    /* ① 0 与负数：Qt 的 `id > Invalid` 不进归属校验 ⇒ 不得崩溃、不得
+     *    改动本对象表、不得动别的对象的定时器，且必须**一条告警都不打**
+     *    （守卫必须是 `timerId <= XTIMER_INVALID_ID`）。 */
+    XObject_killTimer((XObject*)owner, XTIMER_INVALID_ID);      /* 0 */
+    XObject_killTimer((XObject*)owner, (XTimerId)-1);           /* -1 */
+    XObject_killTimer((XObject*)owner, (XTimerId)-4096);        /* 大负值 */
+    XQ_EQ_I64((long long)g_killTimerWarnCount, 0);   /* 静默：0 条无效 id 告警 */
+
+    /* ② 对照（正值但"不是本对象的 id"）：另一个对象的活 id —— Qt 打一条
+     *    "is not valid for object" 告警。这里必须**恰好 1 条**：既证明拒绝
+     *    语义，也证明捕获通道真的能收到这类告警（若为 0，① 的 0 条就是
+     *    假绿）。绝不许把别人的定时器杀掉。 */
+    g_killTimerWarnCount = 0;
+    XObject_killTimer((XObject*)owner, otherId);
+    XQ_EQ_I64((long long)g_killTimerWarnCount, 1);
+
+    /* ②-2 越过表宽的正值（XFd_get 的 `fd > XFD_TABLE_SIZE` 兜住）：同样
+     *    「一条告警 + 拒绝」。 */
+    g_killTimerWarnCount = 0;
+    XObject_killTimer((XObject*)owner, (XTimerId)(XFD_TABLE_SIZE + 7));
+    XQ_EQ_I64((long long)g_killTimerWarnCount, 1);
+
+    /* 捕获完毕：还原上一代处理器（成对还原，含 userData）。 */
+    XMessageHandler_install(savedHandler, savedUserData);
+    XQ_CHECK(XMessageHandler_handler() == savedHandler);
+
+    /* ③ 两个对象的登记都还在，XFd 归属也没被改写。 */
+    timers = XAbstractEventDispatcher_timersForObject_base(disp, (XObject*)owner);
+    XQ_CHECK(timers != NULL);
+    if (timers) {
+        XQ_EQ_SIZE(XContainer_size_base((const XContainer*)timers), 1);
+        XClassDelete(timers);
+    }
+    timers = XAbstractEventDispatcher_timersForObject_base(disp, (XObject*)bystander);
+    XQ_CHECK(timers != NULL);
+    if (timers) {
+        XQ_EQ_SIZE(XContainer_size_base((const XContainer*)timers), 1);
+        XClassDelete(timers);
+    }
+    XQ_EQ_I64((long long)XFd_type(ownerId), (long long)XFD_TYPE_TIMER);
+    XQ_CHECK(XFd_object(ownerId) == (XObject*)owner);
+    XQ_EQ_I64((long long)XFd_type(otherId), (long long)XFD_TYPE_TIMER);
+    XQ_CHECK(XFd_object(otherId) == (XObject*)bystander);
+
+    /* ④ 被忽略不等于被破坏：owner 的 20ms 定时器照常触发（它负责退出循环）。 */
+    owner->m_anyTimerHits = 0;
+    (void)XEventLoop_exec(loop, XEventLoop_AllEvents);
+    XQ_CHECK(owner->m_anyTimerHits >= 1);
+
+    /* ⑤ 正常 id 仍能注销；别人的定时器依旧在世（本用例收尾自己清）。 */
+    XObject_killTimer((XObject*)owner, ownerId);
+    timers = XAbstractEventDispatcher_timersForObject_base(disp, (XObject*)owner);
+    XQ_CHECK(timers == NULL
+             || XContainer_size_base((const XContainer*)timers) == 0);
+    if (timers) XClassDelete(timers);
+    timers = XAbstractEventDispatcher_timersForObject_base(disp, (XObject*)bystander);
+    XQ_CHECK(timers != NULL
+             && XContainer_size_base((const XContainer*)timers) == 1);
+    if (timers) XClassDelete(timers);
+
+    XObject_killTimer((XObject*)bystander, otherId);
+    XClassDelete((XClass*)owner);
+    XClassDelete((XClass*)bystander);
     XClassDelete((XClass*)loop);
 }
 

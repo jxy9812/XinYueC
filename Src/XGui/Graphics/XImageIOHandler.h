@@ -321,11 +321,16 @@ int XImageIOHandler_nextImageDelay_base(const XImageIOHandler* self);
 int XImageIOHandler_currentImageNumber_base(const XImageIOHandler* self);
 
 /**
- * @brief      虚函数：获取当前帧矩形
+ * @brief      虚函数：获取当前帧矩形（按值返回）
  * @param self 目标 XImageIOHandler 对象指针
- * @param out  输出矩形指针
+ * @return 当前帧矩形；`self`/虚表无效时返回零矩形（等价原「不写 out」+
+ *         调用方预清零口径）
+ * @note [按值返回 2026-11-25] 原 `void(self, XRect* out)` 出参入口已删除；
+ *       虚表槽 `EXImageIOHandler_CurrentImageRect` 本身仍为
+ *       `void(const XImageIOHandler*, XRect*)`（派生实现不变），本入口在
+ *       内部预置零矩形后经槽分派并返回。
  */
-void XImageIOHandler_currentImageRect_base(const XImageIOHandler* self, XRect* out);
+XRect XImageIOHandler_currentImageRect_base(const XImageIOHandler* self);
 
 /* ========== 静态工具 ========== */
 

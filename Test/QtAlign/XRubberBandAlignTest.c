@@ -69,6 +69,52 @@ XQ_TEST(XRubberBand, constructorAttributes)
     XClassDelete((XClass*)host); /* rect/line 随 host 析构。 */
 }
 
+/**
+ * @brief 无父/Desktop 父构造 ⇒ ToolTip 顶层窗（qrubberband.cpp:97-99）。
+ * @details Qt 构造第三参：`(p && p->windowType() != Qt::Desktop) ?
+ *          Qt::Widget : RUBBERBAND_WINDOW_TYPE`，其中
+ *          `RUBBERBAND_WINDOW_TYPE = Qt::ToolTip`。同时锁定
+ *          XWindowType 组合值与 Qt qnamespace.h:207-219 逐位一致
+ *          （旧值 ToolTip/SplashScreen/Desktop 为错误推导）。
+ */
+XQ_TEST(XRubberBand, constructorWindowTypeByParent)
+{
+    XWidget* desktop = XWidget_create(NULL,
+                                      (XWidgetFlags)XWindowType_Desktop);
+    XRubberBand* noParent = NULL;
+    XRubberBand* desktopChild = NULL;
+    XQ_REQUIRE(desktop != NULL);
+
+    noParent = XRubberBand_create(XRubberBandShape_Rectangle, NULL);
+    desktopChild = XRubberBand_create(XRubberBandShape_Rectangle, desktop);
+    XQ_REQUIRE(noParent != NULL && desktopChild != NULL);
+
+    /* 枚举组合值锁（Qt：Popup|Sheet=0xd、ToolTip|Dialog=0xf、
+     * 0x10|Window=0x11）。 */
+    XQ_EQ_I64((long long)XWindowType_ToolTip, 0x0000000dLL);
+    XQ_EQ_I64((long long)XWindowType_SplashScreen, 0x0000000fLL);
+    XQ_EQ_I64((long long)XWindowType_Desktop, 0x00000011LL);
+
+    XQ_CHECK(XWidget_isWindow((XWidget*)noParent));
+    XQ_EQ_I64((long long)XWidget_windowType((XWidget*)noParent),
+              (long long)XWindowType_ToolTip);
+    XQ_CHECK(XWidget_isWindow((XWidget*)desktopChild));
+    XQ_EQ_I64((long long)XWidget_windowType((XWidget*)desktopChild),
+              (long long)XWindowType_ToolTip);
+    XQ_CHECK(XWidget_isHidden((XWidget*)noParent));
+    XQ_CHECK(XWidget_isHidden((XWidget*)desktopChild));
+    /* 构造末尾 setVisible(false) 同时置显式显隐位（Qt
+     * WA_WState_ExplicitShowHide 等价位 69，XWidget.c:8905-8912）。 */
+    XQ_CHECK(XWidget_testAttribute((XWidget*)noParent,
+                                   XWidgetAttribute_ExplicitShowHide));
+    XQ_CHECK(XWidget_testAttribute((XWidget*)desktopChild,
+                                   XWidgetAttribute_ExplicitShowHide));
+
+    XWidget_hide((XWidget*)desktop);
+    XClassDelete((XClass*)noParent);
+    XClassDelete((XClass*)desktop); /* desktopChild 随 desktop 析构。 */
+}
+
 /** @brief move/resize 语义（qrubberband.h:30-37 inline 语义）。 */
 XQ_TEST(XRubberBand, moveResizeSemantics)
 {

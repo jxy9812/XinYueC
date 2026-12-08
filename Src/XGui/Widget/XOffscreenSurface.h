@@ -11,27 +11,22 @@
  *             Raster=0/OpenGL=1）、screenChanged(XScreen*) 信号。
  * @note       模块总开关 XWINDOW_ON && XSCREEN_ON && XSURFACEFORMAT_ON
  *             有效（依赖 XWindow/XScreen/XSurfaceFormat 类型）。
- * @note       无真实离屏渲染：create() 仅置 isValid 标志，destroy() 清除；
- *             平台离屏资源与 OpenGL 上下文接入为后续扩展。默认值与 Qt
+ * @note       离屏表面在 createSurface() 时**尝试**向平台层申请真实离屏
+ *             表面（XPlatformOffscreenSurface，pbuffer/隐藏窗 + GL 上下文）；
+ *             拿到后 format() 返回平台**实际**格式（对标 Qt 三分支的
+ *             第一支），destroy() 释放。无显示/无 GL 的环境里平台申请
+ *             失败：isValid 仍置真（本框架保留「逻辑有效」语义，与 Qt 的
+ *             isValid=平台表面有效不同——该差异不在 format() 条目内），
+ *             format() 回落请求格式（等价 Qt 第三分支）。默认值与 Qt
  *             6.8.3 qoffscreensurface_p.h 对齐：surfaceType=OpenGL、
  *             size=(1,1)、requestedFormat 以**进程默认格式**播种
  *             （`requestedFormat(QSurfaceFormat::defaultFormat())`，本机
  *             Qt 6.8.3 探针实测）、screen=NULL。
- * @note       已登记差异（需平台离屏表面子系统，当前 deferred）：
- *             ① Qt 的 format() 在 create() 后返回**平台实际格式**（可能
- *                被改写，qoffscreensurface.cpp format() 三分支；本机探针
- *                create 后 depth -1 vs 请求 24）。本框架平台层无格式回读
- *                通道（XPlatformOffscreenSurface 只有 nativeState/width/
- *                height/valid，XPlatformGraphics.c:27-34；createOffscreen
- *                签名无格式出参，XPlatformGraphics.h:238-241），且绑定
- *                需改 create()/destroy() 产品语义（§B18④ 不擅自改）⇒
- *                format() 恒走 Qt 第三分支 `return d->requestedFormat`；
- *             ② Qt 暴露 handle()（QPlatformOffscreenSurface*）与
- *                nativeInterface()（qoffscreensurface.h:45-47），本框架
- *                无平台表面对象可暴露，故不伪造这两个接口；
- *             ③ 创建/销毁命名为 createSurface()/destroy()（Qt 为
- *                create()/destroy()）：create 已被对象工厂宏
- *                XOffscreenSurface_create 占用，属仓库构造命名规矩。
+ * @note       仍不伪造 handle()/nativeInterface()（Qt 暴露平台表面对象，
+ *             本框架的平台表面是实现细节，不作为公共 API 面）。
+ * @note       创建/销毁命名为 createSurface()/destroy()（Qt 为
+ *             create()/destroy()）：create 已被对象工厂宏
+ *             XOffscreenSurface_create 占用，属仓库构造命名规矩。
  * @author     XinYueC 团队
  ******************************************************************************/
 #ifndef XOFFSCREENSURFACE_H
@@ -66,14 +61,18 @@ XCLASS_DEFINE_EXTEND_END(XOffscreenSurface, XObject)
 /**
  * @brief      XOffscreenSurface 离屏表面对象；m_class 必须是第一个成员。
  * @details    全部为值/借用字段：m_format（值）、m_size（值）、
- *             m_screen（借用）、m_isValid（create 置真/destroy 置假）。
+ *             m_screen（借用）、m_platform（平台表面，自持，void* 以免
+ *             公共头反向依赖平台头；createSurface 申请、destroy 释放）、
+ *             m_isValid（create 置真/destroy 置假）。
  */
 typedef struct XOffscreenSurface
 {
     XObject m_class;          /**< 基类成员；必须是第一个。 */
     XScreen* m_screen;        /**< 屏幕（借用；对标 screen）。 */
-    XSurfaceFormat m_format;  /**< 表面格式（值类型；≥64B，专项设计后再动）。 */
+    XSurfaceFormat m_format;  /**< 请求格式（值；requestedFormat 来源）。 */
     XSize m_size;             /**< 表面尺寸（值类型）。 */
+    void* m_platform;         /**< 平台离屏表面（XPlatformOffscreenSurface*，
+                                   自持；无平台/创建失败为 NULL）。 */
     /* [内存治理 2026-10-11] 标志位字：单 bool 位域。 */
     uint32_t m_isValid : 1;   /**< 是否已创建（对标 isValid）。 */
     uint32_t m_offscreenFlagsUnused : 31; /**< 保留位。 */
@@ -102,9 +101,8 @@ XOffscreenSurface* XOffscreenSurface_create_ex(XMemoryType memory);
 /**
  * @brief      设置表面格式（对标 QOffscreenSurface::setFormat）。
  * @details    Qt 语义（qoffscreensurface.cpp:189-195）：本函数**只记请求
- *             格式**（requestedFormat），真实格式在 create() 时由平台解析；
- *             create 之后调用不会重新解析（本框架无平台表面，故 format()
- *             恒等于 requestedFormat()）。
+ *             格式**（requestedFormat），真实格式在 createSurface() 时由
+ *             平台解析；create 之后调用不会重新解析（Qt 同款）。
  * @param      self 目标表面。
  * @param      format 表面格式（值拷贝）。
  * @return     无返回值。
@@ -112,10 +110,14 @@ XOffscreenSurface* XOffscreenSurface_create_ex(XMemoryType memory);
 void XOffscreenSurface_setFormat(XOffscreenSurface* self, XSurfaceFormat format);
 /**
  * @brief      获取表面格式（对标 QOffscreenSurface::format）。
- * @details    Qt 返回**实际**格式（创建后由平台解析，可能不同于请求
- *             格式，qoffscreensurface.cpp:222-233）；本框架没有真实平台
- *             表面，故恒返回 setFormat 的请求格式（与 requestedFormat
- *             同值）——这是已知差异，见交付 gaps。
+ * @details    Qt 6.8 三分支（qoffscreensurface.cpp format()）：
+ *             ① 有平台离屏表面 ⇒ 返回**平台实际格式**（可能不同于请求值，
+ *                例如请求 depth=24 而平台配置是 0）；
+ *             ② 有离屏窗口（本框架无）⇒ 窗口格式；
+ *             ③ 都没有 ⇒ 返回 requestedFormat。
+ *             本实现：createSurface() 成功拿到 XPlatformOffscreenSurface
+ *             时走①（格式由 Driver 在创建期从 EGL/GLX/WGL 已选配置回读），
+ *             否则走③。
  * @param      self 目标表面；可为 NULL。
  * @return     表面格式值；无效时返回默认格式。
  */
@@ -144,8 +146,8 @@ XSize XOffscreenSurface_size(const XOffscreenSurface* self);
  *             主屏（`newScreen = QGuiApplication::primaryScreen()`）；
  *             屏幕**实际变化**时发射 screenChanged(screen)（同屏重复设置
  *             不发射，本机 Qt 6.8.0 实测）。已创建时 Qt 会 destroy+create
- *             重建平台表面——本框架无平台表面，仅改记录并更新 isValid
- *             不变。
+ *             重建平台表面——本实现同款（平台表面随之重建，isValid 保持
+ *             原态）。
  * @param      self 目标表面。
  * @param      screen 屏幕借用指针；可为 NULL（回落主屏）。
  * @return     无返回值。
@@ -163,14 +165,19 @@ void XOffscreenSurface_setScreen(XOffscreenSurface* self, XScreen* screen);
 XScreen* XOffscreenSurface_screen(const XOffscreenSurface* self);
 /**
  * @brief      创建离屏表面（对标 QOffscreenSurface::create）。
- * @note       无真实离屏渲染：仅置 isValid 标志。
+ * @details    尝试向平台层申请真实离屏表面（pbuffer/隐藏窗 + GL 上下文），
+ *             成功则 format() 返回平台实际格式；失败（无显示/无 GL/裁剪
+ *             构建）时保留「逻辑有效」：isValid 仍为 true，format() 回落
+ *             请求格式。**幂等**：已有平台表面直接返回（Qt create 同款
+ *             early-return），重建只经 destroy() 或 setScreen() 的
+ *             destroy→create 路径。
  * @param      self 目标表面。
  * @return     无返回值。
  */
 void XOffscreenSurface_createSurface(XOffscreenSurface* self);
 /**
  * @brief      销毁离屏表面（对标 QOffscreenSurface::destroy）。
- * @note       无真实离屏渲染：仅清除 isValid 标志。
+ * @details    释放 createSurface() 申请的平台表面（若有），清除 isValid。
  * @param      self 目标表面。
  * @return     无返回值。
  */

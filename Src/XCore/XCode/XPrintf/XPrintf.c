@@ -7,6 +7,7 @@
 #include"XStringUtils.h" /* strlen 直出改经 XStrlen（外部依赖约束） */
 #include"XString.h"
 #include"XByteArray.h"
+#include"XMessageHandler.h" /* 框架消息处理器镜像（对标 qInstallMessageHandler）。 */
 
 /* XPrintf 是统一输出入口，底层控制台写出必须使用 fwrite，避免递归调用自身。 */
 static int xprintf_write_stdout(const char* data, size_t size)
@@ -386,11 +387,73 @@ extern void XPrintf_platformInitConsole(void);
 #endif /* _WIN32 */
 
 /* ========================================================================== */
+/*                   已格式化 UTF-8 文本的统一输出收口                          */
+/* ========================================================================== */
+/** @brief 输出一段已格式化的 UTF-8 文本（XPrintf / XPrintf_3 /
+ *         XPrintf_context 共用）。
+ *  @details 三条路径与重构前逐字一致：输出重定向作用域 → Windows 控制台
+ *           编码 → stdout。XPrintf_string 不走本函数——它在 Windows 下用
+ *           XString_toLocal 转换（与这里的 XChar_utf8ToGbkStream 不同源），
+ *           保留原实现以免默认输出变化。
+ *  @param utf8_buf UTF-8 文本；NULL 返回 0。
+ *  @return 同原实现的写出字节数。
+ */
+static int xprintf_outputUtf8(const char* utf8_buf)
+{
+    int result;
+    if (!utf8_buf) return 0;
+#if XPRINTF_OUTPUT_REDIRECT_ON
+    if (g_xprintf_output_write)
+        return xprintf_write_redirect(utf8_buf, XStrlen(utf8_buf));
+#endif
+    result = 0;
+#ifdef _WIN32
+    XPrintf_platformInitConsole();
+#if XPRINTF_UTF8_CONSOLE
+    result = xprintf_write_stdout(utf8_buf, XStrlen(utf8_buf));
+#else
+    {
+        int gbk_len = XChar_utf8ToGbkStream(utf8_buf, 0, NULL, 0);
+        if (gbk_len <= 0) return 0;
+        {
+            char* gbk_buf = (char*)XMalloc_System(gbk_len + 1);
+            if (!gbk_buf) return 0;
+            if (XChar_utf8ToGbkStream(utf8_buf, 0, gbk_buf, gbk_len + 1) > 0)
+                result = xprintf_write_stdout(gbk_buf, XStrlen(gbk_buf));
+            XFree_System(gbk_buf);
+        }
+    }
+#endif
+#else
+    result = xprintf_write_stdout(utf8_buf, XStrlen(utf8_buf));
+#endif
+    return result;
+}
+
+/** @brief XPrintf_context 标签 → 消息类型。
+ *  @details Qt 无同名映射（qDebug/qWarning 由调用点区分）；本库既有标签
+ *           口径：XERROR_PRINTF 打 "XError" ⇒ Critical，XDEBUG_PRINTF 打
+ *           "Debug"/空 ⇒ Debug。未知标签按 Debug 处理（不臆造类型）。
+ *  @param label 标签；NULL/空串视为 Debug。
+ *  @return 对应消息类型。
+ */
+static XMessageHandlerType xprintf_messageTypeFromLabel(const char* label)
+{
+    if (!label || !label[0]) return XMessageHandlerType_Debug;
+    if (XStrcmp(label, "XError") == 0) return XMessageHandlerType_Critical;
+    if (XStrcmp(label, "Warning") == 0) return XMessageHandlerType_Warning;
+    if (XStrcmp(label, "Fatal") == 0) return XMessageHandlerType_Fatal;
+    if (XStrcmp(label, "Info") == 0) return XMessageHandlerType_Info;
+    return XMessageHandlerType_Debug;
+}
+
+/* ========================================================================== */
 /*                            XPrintf_string                                   */
 /* ========================================================================== */
 int XPrintf_string(const XString* str)
 {
     const char* utf8;
+    int result;
     if (str == NULL)
         return 0;
     utf8 = XString_toUtf8(str);
@@ -398,20 +461,28 @@ int XPrintf_string(const XString* str)
         return 0;
 #if XPRINTF_OUTPUT_REDIRECT_ON
     if (g_xprintf_output_write) {
-        return xprintf_write_redirect(utf8, XStrlen(utf8));
+        result = xprintf_write_redirect(utf8, XStrlen(utf8));
+        /* 原输出写完再镜像给处理器（旁路观察者；未安装时 no-op）。 */
+        XMessageHandler_notify(XMessageHandlerType_Debug, NULL, utf8);
+        return result;
     }
 #endif
 #ifdef _WIN32
     XPrintf_platformInitConsole();
 #if XPRINTF_UTF8_CONSOLE
-    return xprintf_write_stdout(utf8, XStrlen(utf8));
+    result = xprintf_write_stdout(utf8, XStrlen(utf8));
 #else
-    const char* local = XString_toLocal(str);
-    return local ? xprintf_write_stdout(local, XStrlen(local)) : 0;
+    {
+        const char* local = XString_toLocal(str);
+        result = local ? xprintf_write_stdout(local, XStrlen(local)) : 0;
+    }
 #endif
 #else
-    return xprintf_write_stdout(utf8, XStrlen(utf8));
+    result = xprintf_write_stdout(utf8, XStrlen(utf8));
 #endif
+    /* 处理器拿 UTF-8 原文（不是控制台本地编码副本）。 */
+    XMessageHandler_notify(XMessageHandlerType_Debug, NULL, utf8);
+    return result;
 }
 
 /* ========================================================================== */
@@ -419,37 +490,13 @@ int XPrintf_string(const XString* str)
 /* ========================================================================== */
 int XPrintf_3(const char* utf8_str)
 {
+    int result;
     if (!utf8_str) return 0;
-#if XPRINTF_OUTPUT_REDIRECT_ON
-    if (g_xprintf_output_write)
-        return xprintf_write_redirect(utf8_str, XStrlen(utf8_str));
-#endif
-
-#ifdef _WIN32
-    XPrintf_platformInitConsole();
-#if XPRINTF_UTF8_CONSOLE
-    /* UTF-8模式：直接输出 */
-    return xprintf_write_stdout(utf8_str, XStrlen(utf8_str));
-#else
-    /* GBK模式：UTF-8 -> GBK 转换后输出 */
-    int64_t gbk_len = XChar_utf8ToGbkStream(utf8_str, 0, NULL, 0);
-    if (gbk_len <= 0) return 0;
-
-    char* gbk_buf = (char*)XMalloc_System(gbk_len + 1);
-    if (!gbk_buf) return 0;
-
-    if (XChar_utf8ToGbkStream(utf8_str, 0, gbk_buf, gbk_len + 1) <= 0) {
-        XFree_System(gbk_buf);
-        return 0;
-    }
-
-    int result = xprintf_write_stdout(gbk_buf, XStrlen(gbk_buf));
-    XFree_System(gbk_buf);
+    /* 重定向 / Windows 控制台编码两条路径收口到 xprintf_outputUtf8，
+     * 写出字节与重构前逐字相同；随后镜像给消息处理器。 */
+    result = xprintf_outputUtf8(utf8_str);
+    XMessageHandler_notify(XMessageHandlerType_Debug, NULL, utf8_str);
     return result;
-#endif
-#else
-    return xprintf_write_stdout(utf8_str, XStrlen(utf8_str));
-#endif
 }
 
 /* ========================================================================== */
@@ -458,6 +505,9 @@ int XPrintf_3(const char* utf8_str)
 int XPrintf_4(const XByteArray* array)
 {
     size_t len;
+    /* 字节数组按原始字节输出，可能含 NUL / 非 UTF-8 序列，**不做**消息
+     * 处理器镜像（处理器消息是 NUL 结尾 UTF-8 文本；逐字节派发只会产出
+     * 半截消息）。文本镜像走 XPrintf/XPrintf_3/XPrintf_string。 */
     if(!array||XByteArray_isEmpty_base((const XContainer*)array))
         return 0;
     len = XByteArray_size_base((const XContainer*)array);
@@ -502,53 +552,20 @@ int XPrintf(const char* format, ...)
     vsnprintf(utf8_buf, utf8_len, format, args);
     va_end(args);
 
-#if XPRINTF_OUTPUT_REDIRECT_ON
-    if (g_xprintf_output_write) {
-        result = xprintf_write_redirect(utf8_buf, XStrlen(utf8_buf));
-        XFree_System(utf8_buf);
-        return result;
-    }
-#endif
-
-    /* 步骤3：根据模式输出 */
-    result = 0;
-#ifdef _WIN32
-    XPrintf_platformInitConsole();
-#if XPRINTF_UTF8_CONSOLE
-    /* UTF-8模式：直接输出 */
-    result = xprintf_write_stdout(utf8_buf, XStrlen(utf8_buf));
-#else
-    /* GBK模式：UTF-8 -> GBK 转换后输出 */
-    int gbk_len = XChar_utf8ToGbkStream(utf8_buf, 0, NULL, 0);
-    if (gbk_len <= 0)
-    {
-        XFree_System(utf8_buf);
-        return 0;
-    }
-
-    char* gbk_buf = (char*)XMalloc_System(gbk_len + 1);
-    if (!gbk_buf)
-    {
-        XFree_System(utf8_buf);
-        return 0;
-    }
-
-    if (XChar_utf8ToGbkStream(utf8_buf, 0, gbk_buf, gbk_len + 1) > 0)
-    {
-        result = xprintf_write_stdout(gbk_buf, XStrlen(gbk_buf));
-    }
-    XFree_System(gbk_buf);
-#endif
-#else
-    /* Linux/macOS：直接输出UTF-8 */
-    result = xprintf_write_stdout(utf8_buf, XStrlen(utf8_buf));
-#endif
+    /* 步骤3：统一输出（重定向 / Windows 控制台编码 / stdout 三路径收口），
+     * 随后把同一份 UTF-8 文本镜像给消息处理器。未安装处理器时 notify 是
+     * no-op ⇒ 默认输出与重构前逐字相同。 */
+    result = xprintf_outputUtf8(utf8_buf);
+    XMessageHandler_notify(XMessageHandlerType_Debug, NULL, utf8_buf);
 
     XFree_System(utf8_buf);
     return result;
 }
 
-/* 先格式化用户参数，再由 XPrintf 统一处理平台输出编码和换行。 */
+/* 先格式化用户参数，再由统一输出收口处理平台输出编码和换行。
+ * 消息处理器拿**正文 + 文件/函数/行号上下文**（Qt 把 file/line/function
+ * 放在 QMessageLogContext 里，而不是消息文本里）；控制台仍是原来那一行
+ * 带 [FILE:...][FUNC:...][LINE:...] 的装饰文本，字节不变。 */
 int XPrintf_context(const char* label, const char* file, const char* function,
                     int line, const char* format, ...)
 {
@@ -556,7 +573,10 @@ int XPrintf_context(const char* label, const char* file, const char* function,
     va_list args_copy;
     int body_len;
     char* body;
+    char* line_buf;
+    int line_len;
     int result;
+    XMessageHandlerContext context;
 
     if (!format) return 0;
     va_start(args, format);
@@ -574,13 +594,37 @@ int XPrintf_context(const char* label, const char* file, const char* function,
     }
     vsnprintf(body, (size_t)body_len + 1u, format, args);
     va_end(args);
+    /* 装饰串与旧实现（委托 XPrintf 打印的格式串）逐字相同，含结尾换行。 */
     if (label && label[0]) {
-        result = XPrintf("%s [FILE:%s][FUNC:%s][LINE:%d]\n->%s\n",
-                         label, file, function, line, body);
+        line_len = snprintf(NULL, 0, "%s [FILE:%s][FUNC:%s][LINE:%d]\n->%s\n",
+                            label, file, function, line, body);
     } else {
-        result = XPrintf("[FILE:%s][FUNC:%s][LINE:%d]\n->%s\n",
-                         file, function, line, body);
+        line_len = snprintf(NULL, 0, "[FILE:%s][FUNC:%s][LINE:%d]\n->%s\n",
+                            file, function, line, body);
     }
+    if (line_len < 0) {
+        XFree_System(body);
+        return 0;
+    }
+    line_buf = (char*)XMalloc_System((size_t)line_len + 1u);
+    if (!line_buf) {
+        XFree_System(body);
+        return 0;
+    }
+    if (label && label[0])
+        snprintf(line_buf, (size_t)line_len + 1u,
+                 "%s [FILE:%s][FUNC:%s][LINE:%d]\n->%s\n",
+                 label, file, function, line, body);
+    else
+        snprintf(line_buf, (size_t)line_len + 1u,
+                 "[FILE:%s][FUNC:%s][LINE:%d]\n->%s\n",
+                 file, function, line, body);
+    result = xprintf_outputUtf8(line_buf);
+    /* 既有标签口径：XERROR_PRINTF 打 "XError" ⇒ Critical；
+     * XDEBUG_PRINTF 打 "Debug"/空 ⇒ Debug（映射见上方辅助函数）。 */
+    XMessageHandlerContext_init(&context, file, line, function, "default");
+    XMessageHandler_notify(xprintf_messageTypeFromLabel(label), &context, body);
+    XFree_System(line_buf);
     XFree_System(body);
     return result;
 }
@@ -619,6 +663,9 @@ int XPrintf_line(const char* prefix, const char* format, ...)
 /* ========================================================================== */
 int XPrintf_5(XChar* ch)
 {
+    /* 单字符入口是 XDebug 流式输出的原语：逐字符派发会把一条日志拆成
+     * N 条单字消息，**不做**消息处理器镜像（整段文本镜像走 XPrintf /
+     * XPrintf_3 / XPrintf_string）。 */
     if (!ch) return 0;
 
 #ifdef _WIN32

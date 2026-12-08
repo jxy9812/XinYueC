@@ -18,6 +18,7 @@
 #include "XCssValue.h" /* palette(role)/渐变类型化解析（值解析线合同 API）。 */
 #include "XPalette.h" /* palette 角色色解析设施（XPalette_color）。 */
 #include "XCommonStyle.h" /* XCommonStyle_elideText（表头标签省略号收口）。 */
+#include "XAlignment.h" /* [L5257] 表头标签按 m_textAlignment 对齐排版。 */
 #include "XStyleOption.h" /* XStyleOptionHeader（表头标签省略模式）+ 规范枚举
                            * XAbstractItemViewTextElideMode（省略编号唯一来源）。 */
 
@@ -2994,20 +2995,30 @@ static void VXStyleSheetStyle_drawPrimitive(XStyle* self, int pe,
 {
     XStyleSheetStyle* ss = (XStyleSheetStyle*)self;
     XStyle* src = xsss_source(ss);
-    XStyleOption opt;
+    XStyleOptionAny optAny;
+    XStyleOption* opt = &optAny.m_base;
     if (option) {
         XCssLengthContext ctx =
             xsss_lengthContext(painter, &option->m_rect);
-        opt = *option;
-        xsss_applyTextColor(ss, (const XObject*)widget, &opt);
-        xsss_applyFont(ss, (const XObject*)widget, &opt, painter);
-        xsss_applyTextDecoration(ss, (const XObject*)widget, &opt, painter);
+        /* 〔2026-11-21 根修：对象切片**通用化**〕原先这里是 `opt = *option;`
+         * 再对 FocusRect **单独**补一份整拷（下面的 focOpt 分支）——
+         * 只堵了 PE_FrameFocusRect 一个入口，其余派生选项（Header/Tab/
+         * TabWidgetFrame/ViewItem/TitleBar…）照样被切片 ⇒ 下游按
+         * m_optionType 强转读派生字段即越界读（ASan 实锤 CE_Header 读 928 B
+         * 越过 872 B 基类对象）。
+         * 现在统一走 `XStyleOption_copyAny`（按类型整份拷贝）：
+         * opt 指向联合体基类视图（同址），派生字段完整保留，
+         * 后续 xsss_apply* 只改基类字段 ⇒ 一个入口覆盖全部 23 个类型。 */
+        XStyleOption_copyAny(&optAny, option);
+        xsss_applyTextColor(ss, (const XObject*)widget, opt);
+        xsss_applyFont(ss, (const XObject*)widget, opt, painter);
+        xsss_applyTextDecoration(ss, (const XObject*)widget, opt, painter);
         /* G4：text-transform（option->m_text 通道纯字符串变换，见
          * xsss_applyTextTransform 注释的消费面与不接入面登记）。 */
-        xsss_applyTextTransform(ss, (const XObject*)widget, &opt);
-        xsss_applyBoxModel(ss, (const XObject*)widget, &opt, &ctx);
+        xsss_applyTextTransform(ss, (const XObject*)widget, opt);
+        xsss_applyBoxModel(ss, (const XObject*)widget, opt, &ctx);
         if (src && src != self)
-            XStyle_drawPrimitive_base(src, pe, &opt, painter, widget);
+            XStyle_drawPrimitive_base(src, pe, opt, painter, widget);
         {
             XRect box = xsss_boxRect(ss, (const XObject*)widget,
                                      option->m_state, &option->m_rect,
@@ -3038,7 +3049,9 @@ static void VXStyleSheetStyle_drawControl(XStyle* self, int ce,
 {
     XStyleSheetStyle* ss = (XStyleSheetStyle*)self;
     XStyle* src = xsss_source(ss);
-    XStyleOption opt;
+    /* 全类型联合缓冲：见下方「对象切片」根修说明（XStyleOptionAny）。 */
+    XStyleOptionAny optAny;
+    XStyleOption* opt = &optAny.m_base;
     /* 表头段：QSS `...::section` 规则优先（对标 Qt
      * QStyleSheetStyle::drawControl 的 CE_HeaderSection 分支，
      * qstylesheetstyle.cpp:4103-4120）。命中即由该分支自绘背景/四边
@@ -3057,16 +3070,20 @@ static void VXStyleSheetStyle_drawControl(XStyle* self, int ce,
     if (option) {
         XCssLengthContext ctx =
             xsss_lengthContext(painter, &option->m_rect);
-        opt = *option;
-        xsss_applyTextColor(ss, (const XObject*)widget, &opt);
-        xsss_applyFont(ss, (const XObject*)widget, &opt, painter);
-        xsss_applyTextDecoration(ss, (const XObject*)widget, &opt, painter);
+        /* 〔2026-11-21 根修：对象切片〕原为 `opt = *option;`（基类 872 B
+         * 接派生选项 ⇒ 派生字段丢失、m_optionType 仍写派生类型 ⇒ 下游强转
+         * 越界读，ASan 实锤 xcs_drawHeader 读 928 B 越过 872 B 栈对象）。
+         * 改按类型整份拷贝；opt 指向联合体基类视图（同址，派生字段完整）。 */
+        XStyleOption_copyAny(&optAny, option);
+        xsss_applyTextColor(ss, (const XObject*)widget, opt);
+        xsss_applyFont(ss, (const XObject*)widget, opt, painter);
+        xsss_applyTextDecoration(ss, (const XObject*)widget, opt, painter);
         /* G4：text-transform（option->m_text 通道纯字符串变换，见
          * xsss_applyTextTransform 注释的消费面与不接入面登记）。 */
-        xsss_applyTextTransform(ss, (const XObject*)widget, &opt);
-        xsss_applyBoxModel(ss, (const XObject*)widget, &opt, &ctx);
+        xsss_applyTextTransform(ss, (const XObject*)widget, opt);
+        xsss_applyBoxModel(ss, (const XObject*)widget, opt, &ctx);
         if (src && src != self)
-            XStyle_drawControl_base(src, ce, &opt, painter, widget);
+            XStyle_drawControl_base(src, ce, opt, painter, widget);
         {
             XRect box = xsss_boxRect(ss, (const XObject*)widget,
                                      option->m_state, &option->m_rect,
@@ -4735,7 +4752,14 @@ static bool xsssHdr_drawSectionHeader(XStyleSheetStyle* self,
                                       const XWidget* widget)
 {
     const XStyleOptionHeader* hdr = NULL;
-    XStyleOption opt;
+    /* 〔2026-11-21 根修：对象切片〕原为 `XStyleOption opt; ... opt = *option;`
+     * ——基类 872 B 接 928 B 的 XStyleOptionHeader ⇒ 派生字段（m_position /
+     * m_textElideMode / m_sortIndicator …）全丢。本函数自身在切片**之前**
+     * 就读了 hdr->m_position（用的还是原指针，侥幸没错），但切片后转发给
+     * xsssHdr_drawSection/drawLabel 的 `opt` 仍带 m_optionType=Header ⇒
+     * 下游按 Header 强转再读派生字段即越界。改整份拷贝。 */
+    XStyleOptionAny optAny;
+    XStyleOption* opt = &optAny.m_base;
     XRect labelRect;
     uint32_t extraPseudos;
     uint32_t textColor = 0;
@@ -4768,10 +4792,10 @@ static bool xsssHdr_drawSectionHeader(XStyleSheetStyle* self,
         }
     }
     extraPseudos = xsssHdr_positionPseudoClass(section, count);
-    opt = *option;
+    XStyleOption_copyAny(&optAny, option);
     if (ce == XStyleCE_HeaderSection) {
         /* 段 chrome：背景 + 四边边框。 */
-        return xsssHdr_drawSection(self, &opt, painter, widget, "section",
+        return xsssHdr_drawSection(self, opt, painter, widget, "section",
                                    extraPseudos);
     }
     /* 标签：字体 + 颜色 + padding 内缩 + 居中文本（Qt CE_HeaderLabel）。
@@ -4784,7 +4808,7 @@ static bool xsssHdr_drawSectionHeader(XStyleSheetStyle* self,
     if (!XPainter_save(painter)) return false;
     (void)xsssHdr_applyLabelFont(self, option, painter, widget, "section",
                                  extraPseudos, &textColor);
-    if (textColor) opt.m_textColor = textColor;
+    if (textColor) opt->m_textColor = textColor;
     if (option->m_text && option->m_text[0]) {
         char elideBuf[256];
         const char* shown = option->m_text;
@@ -4792,14 +4816,14 @@ static bool xsssHdr_drawSectionHeader(XStyleSheetStyle* self,
         textW = XPainter_textWidth(XPainter_font(painter), option->m_text);
         textH = XPainter_textHeight(XPainter_font(painter));
         if (textH < 14) textH = 14;
-        if (!opt.m_textColor) {
+        if (!opt->m_textColor) {
 #if XPALETTE_ON
             XColor c = XPalette_color((XPalette*)&option->m_palette,
                                       XPaletteColorGroup_Current,
                                       XPaletteColorRole_ButtonText);
-            opt.m_textColor = XColor_rgba(&c);
+            opt->m_textColor = XColor_rgba(&c);
 #endif
-            if (!opt.m_textColor) opt.m_textColor = 0xFF000000u;
+            if (!opt->m_textColor) opt->m_textColor = 0xFF000000u;
         }
         /* [Qt 6.8 对齐 2026-11-10] 放不下时**省略号收口**，绝不整段
          * 不画（Qt 6.8 QCommonStyle::drawControl(CE_HeaderLabel) 用
@@ -4832,11 +4856,25 @@ static bool xsssHdr_drawSectionHeader(XStyleSheetStyle* self,
                                            XPainter_font(painter));
             textW = XPainter_textWidth(XPainter_font(painter), shown);
         }
-        XPainter_drawText(painter,
-                          labelRect.x + (labelRect.width - textW) / 2,
-                          labelRect.y + (labelRect.height - textH) / 2 +
-                              textH - 4,
-                          shown, opt.m_textColor);
+        /* [L5257 2026-11-30] 标签文本对齐消费：Qt 的 QSS 分支把
+         * CE_HeaderLabel 原样转发底层样式（qstylesheetstyle.cpp:
+         * 4122-4152）⇒ 排版语义与 xcs_drawHeaderLabel 同一——按
+         * XStyleOptionHeader::m_textAlignment 对齐（QHeaderView::
+         * initStyleOption 下发，qheaderview.cpp:2887-2891；非表头选项
+         * 或 0 位 ⇒ AlignCenter 保持既有口径）。 */
+        {
+            int ta = hdr ? (int)hdr->m_textAlignment : 0;
+            XSize tsz;
+            XRect tr;
+            if ((ta & XAlignment_HorizontalMask) == 0)
+                ta |= (int)XAlignment_HCenter;
+            if ((ta & XAlignment_VerticalMask) == 0)
+                ta |= (int)XAlignment_VCenter;
+            XSize_init(&tsz, textW, textH);
+            tr = XStyle_alignedRect(0, ta, &tsz, &labelRect);
+            XPainter_drawText(painter, tr.x, tr.y + textH - 4,
+                              shown, opt->m_textColor);
+        }
     }
     XPainter_restore(painter);
     return true;

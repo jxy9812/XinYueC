@@ -49,9 +49,13 @@ typedef struct XGraphicsOpacityEffect
     XGraphicsEffect m_base; /**< 基类成员；必须是第一个。 */
     float m_opacity;        /**< 不透明度 0~1（对标 opacity；Qt 缺省 0.7）。 */
     XBrush m_opacityMask;   /**< 不透明度掩码（对标 opacityMask；Qt 缺省
-                                 QBrush()=NoBrush）。值为 8 字节驻留池句柄，
-                                 按值拷贝安全、无需释放；仅其 alpha 参与
-                                 合成（RGB 被忽略）。 */
+                                 QBrush()=NoBrush）。值为 8 字节驻留池句柄。
+                                 **长寿命存储点（B5 key=brushcontract）**：
+                                 setOpacityMask 经 XBrush_copy 对新值 retain、
+                                 释放旧值份额；deinit 经 XBrush_deinit 撤销本
+                                 份额，纹理条目计数归零后由 XBrush_texturePoolTrim
+                                 回收；禁止裸赋值。init 用 XBrush_init 起手。
+                                 仅其 alpha 参与合成（RGB 被忽略）。 */
 } XGraphicsOpacityEffect;
 
 /**

@@ -424,9 +424,12 @@ void XWizardPage_setField(XWizardPage* self, const char* name,
  *          - widget/property 非空时字段值**实时读写该控件的动态属性**
  *            （XObject_setProperty/XObject_property_const + XString 型
  *            XVariant），等价 Qt 的 QObject::property/setProperty；
- *          - property 为 NULL 时退化为向导字段表内的值（Qt 此时按
- *            className 查 setDefaultProperty 缺省属性表，本库无
- *            QMetaObject 类名反射，需显式给属性名，见 deferred 记录）；
+ *          - property 为 NULL 时按控件类名查 setDefaultProperty 缺省属性
+ *            表（对标 Qt 的 QWizardField::resolve/findProperty，
+ *            qwizard.cpp:186-197）：本库用 vtable 类名链
+ *            （XClassGetVtable + XVtable_parent + XVTABLE_GET_NAME）作
+ *            QMetaObject 继承链的等价物，**取离控件最近的已登记类**
+ *            （自己 > 基类 > 更远基类）；都查不到才退化为字段表内的值；
  *          - changedSignal 传信号标识（`XSignal(...)`，0=不连接）。Qt
  *            的 changedSignal 是信号**名**字符串、经元对象连接；C 无
  *            反射，以信号标识等价表达：必填字段的连接用于值变化时
@@ -464,8 +467,6 @@ XCLASS_DEFINE_END(XWizard)
  *         `size.expandedTo(QSize(500, 360))`，qwizard.cpp）。 */
 #define XWIZARD_SIZEHINT_MIN_WIDTH 500
 #define XWIZARD_SIZEHINT_MIN_HEIGHT 360
-/** @brief 默认属性登记表容量上限（setDefaultProperty；满后新登记忽略）。 */
-#define XWIZARD_MAX_DEFAULT_PROPERTIES 16
 /** @brief 字段表容量上限（registerField/setField 登记）。 */
 #define XWIZARD_MAX_FIELDS 32
 /** @brief 自定义按钮布局序列容量上限（setButtonLayout；Qt 的
@@ -493,7 +494,9 @@ typedef struct XWizardFieldEntry
 /** @brief 默认属性登记项（对标 QWizardDefaultProperty）。
  *  @details Qt 用 (className, property, changedSignal) 供 registerField
  *           在不给属性名时按对象类名（含子类）解析；本库 className 用
- *           XObject_className/XObject_inherits 匹配（C 侧等价物），
+ *           vtable 类名链（XClassGetVtable + XVtable_parent +
+ *           XVTABLE_GET_NAME）匹配（对标 QObject::inherits 的
+ *           QMetaObject::superClass 链，见 XObject_inherits），
  *           changedSignal 存信号标识。 */
 typedef struct XWizardDefaultProperty
 {
@@ -543,10 +546,17 @@ typedef struct XWizard
                                     （Watermark/Logo/Banner/Background；
                                     对象拥有；对标 QWizard::setPixmap 的
                                     defaultPixmaps[NPixmaps]）。 */
-    XWizardDefaultProperty m_defaultProps[XWIZARD_MAX_DEFAULT_PROPERTIES];
-                                /**< 默认属性登记表（setDefaultProperty
-                                     写入；固定容量，满后忽略新登记）。 */
-    XWidget* m_sideWidget;      /**< 侧边控件（借用）。 */
+    struct XVector* m_defaultProps;
+                                /**< 默认属性登记表（元素
+                                     XWizardDefaultProperty；本类拥有，
+                                     init 建/deinit 删）。对标 Qt 的
+                                     QList<QWizardDefaultProperty>
+                                     defaultPropertyTable——**无固定容量**
+                                     （qwizard.cpp:2840-2851 的 append），
+                                     setDefaultProperty 按 className 覆盖。 */
+    XWidget* m_sideWidget;      /**< 侧边控件（**本类拥有**：setSideWidget 经 reparent
+                                     接管（Qt QWatermarkLabel 同口径）；替换/置空时旧
+                                     侧件只隐藏不删，向导析构时作为子对象删除）。 */
 #if XFRAME_ON && XLABEL_ON
     XLabel* m_titleLabel;       /**< 内建标题标签（子控件，向导拥有；
                                      对标 QWizardHeader::titleLabel；
@@ -560,12 +570,10 @@ typedef struct XWizard
                                      P0-47：格式随 m_subTitleFormat）。 */
 #endif
 #if XPUSHBUTTON_ON
-    XPushButton* m_btnBack;     /**< 上一页按钮（预建）。 */
-    XPushButton* m_btnNext;     /**< 下一页按钮（预建）。 */
-    XPushButton* m_btnCommit;   /**< 提交按钮（预建；提交页时替代 Next）。 */
-    XPushButton* m_btnFinish;   /**< 完成按钮（预建）。 */
-    XPushButton* m_btnCancel;   /**< 取消按钮（预建）。 */
-    XPushButton* m_btnHelp;     /**< 帮助按钮（预建；HaveHelpButton 控制显隐）。 */
+    /* 2026-11-23 C5：原 m_btnBack/m_btnNext/m_btnCommit/m_btnFinish/
+     * m_btnCancel/m_btnHelp 六个「预建按钮缓存」字段已删除——setButton
+     * 改为 Qt 接管语义后九槽统一经 m_buttons[] + xwiz_ensureButton 管理，
+     * 这六个字段沦为只写不读（审计 ③ 仅状态承载）。 */
 #endif
     int m_options;              /**< 选项位标志（XWizardOption 位集至
                                    0x00010000，setter 往返任意组合，保留 int）。 */
@@ -594,7 +602,6 @@ typedef struct XWizard
     int m_nextPageId;           /**< 下一个 addPage 分配的页 id（单调递增、
                                     不回收；对标 Qt 的 id 分配）。 */
     uint8_t m_fieldCount;       /**< 字段数。 */
-    uint8_t m_defaultPropCount; /**< 默认属性表已用条数（0=空）。 */
     uint8_t m_style;            /**< 向导样式（XWizardStyle 0..3）。 */
     uint8_t m_historyCount;     /**< 历史栈深度（0..XWIZARD_MAX_PAGES）。 */
 } XWizard;
@@ -624,6 +631,9 @@ XWizard* XWizard_create_ex(XMemoryType memory, XWidget* parent, XWidgetFlags fla
  *          id + 1（首个 0），**removePage 不回收 id、页表不左移**
  *          （本机 6.8.3 实测 0,1,2 删 1 后再 addPage 得 3；r2 对齐，
  *          账本 236）。
+ *          〔2026-11-23 C4〕**addPage 不进入页面**：Qt 的 currentId 在
+ *          show 之前恒为 -1（窗口未显示），首显 setVisible(true) 经
+ *          QWizard::setVisible → restart() 才进入 startId；本类同口径。
  * @param self 目标控件指针。
  * @param page XWizardPage 参数。
  * @return 新页 id；失败（满/空指针）返回 -1。
@@ -832,18 +842,19 @@ const char* XWizard_buttonText(const XWizard* self, XWizardButton which);
  */
 struct XAbstractButton* XWizard_button(const XWizard* self, int which);
 /** @brief 设置按钮控件（对标 QWizard::setButton）。
- * @details which 槽位改用调用方按钮：槽内预建按钮隐藏，登记按钮入
- *          按钮行布局；标准槽的点击按槽位语义接线（Back→back、
- *          Next/Commit→next、Finish→accept、Cancel→reject、
- *          Help→helpRequested），自定义槽发射 customButtonClicked(which)。
- *          传入 NULL 清除登记（恢复使用预建按钮）。
- * @note    项目有意偏差：Qt 的 setButton **接管按钮所有权**并在替换时
- *          删除旧按钮；本库沿用**借用承载**（向导不删除登记按钮；
- *          依据：XWizard.h 既有契约、Test/XGuiDemo/xgui_demo_apitest_dialogs.c
- *          的 setButton→NULL→XClassDelete 序列与 Test/QtAlign 用例）。
+ * @details which 槽位改用调用方按钮：槽内预建按钮**被删除**，登记按钮
+ *          接管（setParent 到向导）并入按钮行布局；标准槽的点击按槽位
+ *          语义接线（Back→back、Next/Commit→next、Finish→accept、
+ *          Cancel→reject、Help→helpRequested），自定义槽发射
+ *          customButtonClicked(which)。传入 NULL 清除登记：旧按钮删除 +
+ *          重建该槽的全新预建按钮（等价 qwizard.cpp:2710-2711
+ *          `buttonCustomTexts.remove + ensureButton`）。
+ * @note    **所有权同 Qt（2026-11-23 C5 起）**：旧按钮（含预建/登记、
+ *          无论父是谁）在替换/清除时一律 delete；登记按钮归向导所有，
+ *          调用方不得再手工释放（旧「借用承载」契约已撤销）。
  * @param self 目标向导指针；传入 NULL 或 which 越界时忽略。
  * @param which 按钮枚举（XWizardButton）。
- * @param btn 按钮控件借用指针；NULL 清除登记。
+ * @param btn 按钮控件；NULL 清除登记并重建预建按钮。
  * @return 无返回值。
  */
 void XWizard_setButton(XWizard* self, int which,
@@ -852,16 +863,28 @@ void XWizard_setButton(XWizard* self, int which,
  * @details Qt 原型 `setDefaultProperty(const char *className,
  *          const char *property, const char *changedSignal)`，用于
  *          registerField 未给属性名时按对象类名（含子类）解析属性。
- *          C 无元对象类名/信号名反射，映射为：className 用
- *          XObject_className/XObject_inherits 匹配（C 侧等价物），
- *          changedSignal 传信号标识（0=无）。同名（类名+属性）重复登记
- *          覆盖旧信号。
+ *          C 无元对象类名/信号名反射，映射为：className 用 vtable 类名链
+ *          （XClassGetVtable + XVtable_parent + XVTABLE_GET_NAME）匹配
+ *          （C 侧 XObject_inherits 的等价物），changedSignal 传信号标识
+ *          （0=无）。
+ *
+ *          **覆盖语义照 Qt（qwizard.cpp:2840-2851）**：登记表是
+ *          `QList<QWizardDefaultProperty>`（**无固定容量**），先按
+ *          **className** 删掉已登记的同类条目（从尾往前找第一条），
+ *          再 append 新条目——即「一个类名只保留最后一次登记」，同类的
+ *          property/changedSignal 都被后一次覆盖。**不是**按
+ *          (className, property) 重复登记才覆盖：同类两次不同 property
+ *          登记后表里只剩后一条。
+ *
+ *          解析（XWizardPage_registerField 的 property==NULL）取
+ *          **离控件最近的已登记类**（qwizard.cpp:186-197 的
+ *          objectInheritsXAndXIsCloserThanY：自身类 > 基类 > 更远基类）。
  * @param self 目标向导指针；传入 NULL 或 className/property 为空时忽略。
  * @param className 类名（UTF-8 借用；内部深拷贝）。
  * @param property 属性名（UTF-8 借用；内部深拷贝）。
  * @param changedSignal 变化信号标识（`XSignal(...)`；0=不连接）。
  * @return 无返回值。
- * @note 容量上限 XWIZARD_MAX_DEFAULT_PROPERTIES（16）条；表满后忽略。
+ * @note 无容量上限（动态数组；分配失败时本次登记不生效）。
  */
 void XWizard_setDefaultProperty(XWizard* self, const char* className,
                                 const char* property, size_t changedSignal);
@@ -905,10 +928,13 @@ void* XWizard_pageRemoved_signal(XWizard* self, int index);
 void XWizard_setPixmap(XWizard* self, int which, const XString* path);
 /** @brief 设置向导图片（UTF-8 兼容重载）。 */
 void XWizard_setPixmap_2(XWizard* self, int which, const char* path);
-/** @brief 查询向导图片路径（对标 QWizard::pixmap）。
+/** @brief 查询向导图片路径（对标 QWizard::pixmap，qwizard.cpp:2804-2812）。
  * @param self 目标向导；传入 NULL 时返回 NULL。
  * @param which 图类型码（XWizardPixmap；越界返回 NULL）。
- * @return 借用内部 XString 指针；该槽未设置返回 NULL；禁止释放或修改。
+ * @return 借用内部 XString 指针；**该槽未设置或路径为空（含
+ *         setPixmap(which,NULL/空串) 清除后）返回 NULL**，对齐 Qt 返回
+ *         null QPixmap 的 isNull() 语义（矩阵 6174，2026-11-22）；
+ *         禁止释放或修改。
  */
 const XString* XWizard_pixmap(const XWizard* self, int which);
 /** @brief 读取字段值（对标 QWizard::field；XString 借用）。
@@ -930,13 +956,19 @@ void XWizard_setField(XWizard* self, const XString* name,
 /** @brief 设置字段值（UTF-8 兼容重载）。 */
 void XWizard_setField_2(XWizard* self, const char* name,
                         const char* value);
-/** @brief 设置侧边控件（对标 setSideWidget；借用）。
+/** @brief 设置侧边控件（对标 QWizard::setSideWidget；**所有权转移**）。
+ * @details 2026-11-23 C8b 对齐 Qt：经 QWatermarkLabel::setSideWidget
+ *          （qwizard.cpp:422-432）把侧件加入布局 ⇒ reparent 到向导 ⇒
+ *          **向导拥有侧件**（向导析构时删除）。旧侧件只隐藏、不删
+ *          （仍为向导子对象；调用方若要收回须自行 reparent）。同值设置
+ *          早退。侧件占用向导的水印列（X 侧列在右；列宽取侧件
+ *          sizeHint，部署与水印同源）。
  * @param self 目标向导。
- * @param widget 控件借用指针；可为 NULL（清除）。
+ * @param widget 侧边控件（所有权转移给向导）；可为 NULL（隐藏旧侧件）。
  * @return 无返回值。
  */
 void XWizard_setSideWidget(XWizard* self, XWidget* widget);
-/** @brief 查询侧边控件。 @param self 目标向导。 @return 借用指针。 */
+/** @brief 查询侧边控件。 @param self 目标向导。 @return 侧件指针（归向导所有）；未设 NULL。 */
 XWidget* XWizard_sideWidget(const XWizard* self);
 /** @brief 设置按钮布局（对标 QWizard::setButtonLayout）。
  * @details Qt 签名是 `QList<WizardButton>`（qwizard.cpp:2658-2684）：

@@ -675,7 +675,26 @@ static void XStateMachine_applyPropertyAssignments(XStateMachine* machine,
                                               assignment->m_propertyName)) {
                 /* 旧值优先取更外层被退出状态登记的记录，否则取对象当前值。 */
                 XVariant* saved = NULL;
-                for (int64_t j = (int64_t)XVector_size_base((const XContainer*)exitedStates) - 1;
+                /* [B25-① 2026-11-21 同批根修] `exitedStates` **可能为
+                 * NULL**：初次进入（无退出状态）时，`XStateMachine_process`
+                 * 的首入分支调用的是
+                 * `XStateMachine_enterStates(machine, &nullEvent, entries,
+                 * NULL, NULL)`（末两参为 NULL）。此前这里直接
+                 * `XVector_size_base((const XContainer*)exitedStates)` ⇒
+                 * 命中 `XContainer_size_base(NULL)` 的空指针报告
+                 * （XContainer.h:303-317 打印「参数:object是NULL」后
+                 * return 0）。
+                 * 口径澄清（复核订正）：该路径**仅在**全局恢复策略为
+                 * `XState_RestoreProperties`（本函数的
+                 * `m_globalRestorePolicy == XState_RestoreProperties`
+                 * 分支）**且**该状态登记了属性赋值时才会到达（缺省
+                 * `XState_DontRestoreProperties` 不走这段）；而
+                 * `XContainer_size_base(NULL)` 返回 0 ⇒ 循环下标 j = -1
+                 * ⇒ **循环体不执行、无实际解引用**，只是空指针报告噪声。
+                 * 判空后噪声消除、行为不变。 */
+                for (int64_t j = exitedStates
+                         ? (int64_t)XVector_size_base((const XContainer*)exitedStates) - 1
+                         : -1;
                      j >= 0 && !saved; --j) {
                     XAbstractState* exited = XVector_At_Base(exitedStates, j, XAbstractState*);
                     XStateMachine_RestorableEntry* entry = XStateMachine_findRestorable(
@@ -684,11 +703,20 @@ static void XStateMachine_applyPropertyAssignments(XStateMachine* machine,
                         saved = XVariant_create_copy(entry->m_value);
                 }
                 if (!saved) {
+                    /* [B25-① 2026-11-21] 走公开的**按值**读取入口
+                     * `XObject_property_copy`（XObject.h:741；对标 Qt 6.8
+                     * `QObject::property` 的按值返回语义，qobject.h:336）——
+                     * 此前是手搓的「借一份再拷一份」
+                     * （`XObject_property_const` + `XVariant_create_copy`），
+                     * 与该 API **完全同义**，等于让公开入口生产零消费。
+                     * 所有权不变：返回**堆副本**（调用方拥有），下面的
+                     * `XClassDelete(saved)` 释放路径原样保留 ⇒ 无泄漏、
+                     * 无双释放（`XStateMachine_registerRestorable_internal`
+                     * 内部另存一份拷贝，:469）。 */
                     XString* key = XString_create_utf8(assignment->m_propertyName);
-                    XVariant* current = key
-                        ? XObject_property_const(assignment->m_object, key)
+                    saved = key
+                        ? XObject_property_copy(assignment->m_object, key)
                         : NULL;
-                    saved = current ? XVariant_create_copy(current) : NULL;
                     if (key)
                         XClassDelete((XClass*)key);
                 }

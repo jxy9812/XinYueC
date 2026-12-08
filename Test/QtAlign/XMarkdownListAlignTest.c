@@ -475,8 +475,17 @@ typedef struct XmlInk
 /**
  * @brief 抓取控件并统计列表标记带的墨点。
  * @param bandRight 逻辑坐标右边界（正文起笔列 = XTE_RICH_LEFT(2) +
- *        等级 × XTE_LIST_INDENT(24)；带内只有标记，左让 1px 视口边框）。
+ *        等级 × **文档 indentWidth**；Qt 缺省 indentWidth=40 ⇒ 等级 1 的
+ *        正文起笔列 = 2+40 = 42；带内只有标记，左让 1px 视口边框）。
  * @details 图像按 dpr 缩放后逐像素统计物理坐标。
+ *
+ *         [B25-④ 2026-11-21] 缩进口径变更：列表缩进此前写死常量
+ *         `XTE_LIST_INDENT(24)`，现按 Qt 6.8
+ *         `QTextDocumentLayoutPrivate::blockIndent`
+ *         （qtextdocumentlayout.cpp:842-858：`indent * scale *
+ *         document->indentWidth()`）取「等级 × indentWidth」⇒ 等级 1 的
+ *         正文起笔列由 26 变为 42（本文件内所有 bandRight=26 一并改为
+ *         42，语义不变：带内仍**只有标记**，正文从 42 起笔）。
  */
 static void xml_scanMarkerBand(XTextEdit* te, int bandRight, XmlInk* ink)
 {
@@ -546,7 +555,7 @@ XQ_TEST(XMarkdownList, bulletShapePixels)
        Square=实心方块（四角实）。 */
     te = xml_makeEditor("- a");
     XQ_REQUIRE(te != NULL);
-    xml_scanMarkerBand(te, 26, &ink); /* 等级 1：正文起笔列 = 2+24。 */
+    xml_scanMarkerBand(te, 42, &ink); /* 等级 1：正文起笔列 = 2+indentWidth(40)。 */
     XQ_CHECK_MSG(ink.count > 0, "Disc 标记未上墨（count=%d）", ink.count);
     XQ_CHECK_MSG(!ink.cornerInk, "Disc 应为圆形：外接框四角不得上墨");
     XQ_CHECK_MSG(ink.centerInk, "Disc 应为实心：外接框中心须上墨");
@@ -554,7 +563,7 @@ XQ_TEST(XMarkdownList, bulletShapePixels)
 
     te = xml_makeEditor("* a");
     XQ_REQUIRE(te != NULL);
-    xml_scanMarkerBand(te, 26, &ink); /* 等级 1：正文起笔列 = 2+24。 */
+    xml_scanMarkerBand(te, 42, &ink); /* 等级 1：正文起笔列 = 2+indentWidth(40)。 */
     XQ_CHECK_MSG(ink.count > 0, "Circle 标记未上墨（count=%d）", ink.count);
     XQ_CHECK_MSG(!ink.cornerInk, "Circle 应为圆形：外接框四角不得上墨");
     XQ_CHECK_MSG(!ink.centerInk, "Circle 应为空心：外接框中心不得上墨");
@@ -562,7 +571,7 @@ XQ_TEST(XMarkdownList, bulletShapePixels)
 
     te = xml_makeEditor("+ a");
     XQ_REQUIRE(te != NULL);
-    xml_scanMarkerBand(te, 26, &ink); /* 等级 1：正文起笔列 = 2+24。 */
+    xml_scanMarkerBand(te, 42, &ink); /* 等级 1：正文起笔列 = 2+indentWidth(40)。 */
     XQ_CHECK_MSG(ink.count > 0, "Square 标记未上墨（count=%d）", ink.count);
     XQ_CHECK_MSG(ink.cornerInk, "Square 应为实心方块：外接框四角须上墨");
     XQ_CHECK_MSG(ink.centerInk, "Square 应为实心：外接框中心须上墨");
@@ -581,20 +590,23 @@ XQ_TEST(XMarkdownList, orderedMarkerRendersStart)
 
     /* 像素证据：不同 start ⇒ 标记带墨点分布不同（渲染层真的取了 start，
        不是恒定画「1.」）；两位数（10.）的标记更宽 ⇒ 更靠左。
-       标记右缘贴内容盒左缘、左缘受视口左留白钳位 ⇒ 等级 1（缩进 24px）
-       时两位数会顶到钳位、宽度差被吃掉；故本用例把块缩进抬到等级 2
-       （xLeft=2+48）再量宽度差。 */
+       标记右缘贴内容盒左缘、左缘受视口左留白钳位 ⇒ 等级 1（缩进 =
+       1 × indentWidth = 40px）时两位数会顶到钳位、宽度差被吃掉；故本
+       用例把块缩进抬到等级 2（xLeft = 2 + 2×40 = 82）再量宽度差。
+       [B25-④ 2026-11-21] 缩进由写死常量 24 改为「等级 × 文档
+       indentWidth」（Qt blockIndent，qtextdocumentlayout.cpp:842-858），
+       故等级 2 的正文起笔列由 2+48=50 变为 2+80=82，带右缘同步改。 */
     te = xml_makeEditor("1. a");
     XQ_REQUIRE(te != NULL);
     doc = XTextEdit_document(te);
     XQ_REQUIRE(doc != NULL);
     XTextDocument_setBlockIndentLevel(doc, 0, 2);
 
-    xml_scanMarkerBand(te, 50, &one); /* 等级 2：正文起笔列 = 2+2×24。 */
+    xml_scanMarkerBand(te, 82, &one); /* 等级 2：正文起笔列 = 2+2×40。 */
     XTextDocument_setBlockListStart(doc, 0, 5);
-    xml_scanMarkerBand(te, 50, &five);
+    xml_scanMarkerBand(te, 82, &five);
     XTextDocument_setBlockListStart(doc, 0, 10);
-    xml_scanMarkerBand(te, 50, &ten);
+    xml_scanMarkerBand(te, 82, &ten);
     XClassDelete((XClass*)te);
 
     XQ_CHECK_MSG(one.count > 0 && five.count > 0 && ten.count > 0,
@@ -634,7 +646,7 @@ XQ_TEST(XMarkdownList, undefinedStyleHasNoMarker)
         XQ_REQUIRE(d != NULL);
         XTextDocument_setBlockListStyle(d, 0, (int)XTDListStyle_Undefined);
     }
-    xml_scanMarkerBand(te, 26, &ink); /* 等级 1：正文起笔列 = 2+24。 */
+    xml_scanMarkerBand(te, 42, &ink); /* 等级 1：正文起笔列 = 2+indentWidth(40)。 */
     XQ_CHECK_MSG(ink.count == 0, "显式 Undefined 不应画标记（墨点 %d）",
                  ink.count);
     XClassDelete((XClass*)te);
@@ -896,8 +908,8 @@ XQ_TEST(XMarkdownList, looseListRendering)
     imgOutside = XWidget_grab((XWidget*)teOutside);
     XQ_REQUIRE(imgInside != NULL && imgOutside != NULL);
     width = XImage_width(imgInside);
-    diffMarker = xml_diffColumns(imgInside, imgOutside, 1, 26);
-    diffBody = xml_diffColumns(imgInside, imgOutside, 26, width);
+    diffMarker = xml_diffColumns(imgInside, imgOutside, 1, 42);
+    diffBody = xml_diffColumns(imgInside, imgOutside, 42, width);
     XQ_CHECK_MSG(diffMarker > 0,
                  "内部续段应续号（2.）、外层段落应重起（1.）：标记带无差异"
                  "（diffMarker=%d）", diffMarker);

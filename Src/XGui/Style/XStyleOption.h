@@ -722,8 +722,12 @@ typedef enum XStyleOptionTabBarShape
 {
     XStyleOptionTabBarShape_RoundedNorth = 0,
     XStyleOptionTabBarShape_RoundedSouth = 1,
-    XStyleOptionTabBarShape_TriangularNorth = 2,
-    XStyleOptionTabBarShape_TriangularSouth = 3
+    XStyleOptionTabBarShape_RoundedWest = 2,
+    XStyleOptionTabBarShape_RoundedEast = 3,
+    XStyleOptionTabBarShape_TriangularNorth = 4,
+    XStyleOptionTabBarShape_TriangularSouth = 5,
+    XStyleOptionTabBarShape_TriangularWest = 6,
+    XStyleOptionTabBarShape_TriangularEast = 7
 } XStyleOptionTabBarShape;
 
 /**
@@ -1027,6 +1031,14 @@ typedef struct XStyleOption
     uint8_t m_movable : 1; /**< 可移动。 */
     uint8_t m_floatable : 1; /**< 可浮动。 */
     uint8_t m_showDecorationSelected : 1; /**< 装饰随选中高亮。 */
+    /* [B11 editable 感知 2026-11-19] 组合框可编辑位（对标
+     * QStyleOptionComboBox::editable；QComboBox::initStyleOption
+     * `option->editable = isEditable()`，qcombobox.cpp:1239）。
+     * 派生结构 XStyleOptionComboBox 已有同名 m_editable（Qt 形状载体），
+     * 但缺省样式层收**扁平基类**（xcs_drawComboBox 只见基类），故在
+     * 本位域组**尾部追加**扁平承载，由 VXComboBox_paintEvent 与
+     * m_spinFrame 并排下发。init 的 memset 清零即 Qt 缺省 false。 */
+    uint8_t m_comboEditable : 1; /**< 组合框可编辑（对标 editable）。 */
     bool m_checkable;     /**< 可勾选（GroupBox/按钮）。 */
     bool m_checked;       /**< 已勾选。 */
     /* ---- 按钮/复选/单选 ---- */
@@ -1049,6 +1061,50 @@ typedef struct XStyleOption
      * Qt 的 QStyleOptionTab（qstyleoption.h:241-268）**没有** elide 字段：
      * QTabBar::initStyleOption 在交给样式层之前就已经把
      * option->text 换成 elidedText 结果。样式层只负责用它。 */
+    /* ---- 悬停子控件（2026-11-17 §B8 hover 视觉通道；**尾部追加**） ----
+     * XStyleSubControl 位组合（可多位，命中语义与 Qt activeSubControls 一致）。
+     * 不属 Qt QStyleOption 字段：Qt 用 activeSubControls **兼表**悬停——
+     * QScrollBar::paintEvent 无按下控件时 `opt.activeSubControls =
+     * d->hoverControl`（qscrollbar.cpp:511-517），Fusion 侧凭
+     * `option->state & State_MouseOver && activeSubControls & SC_xxx`
+     * 决定高亮（qfusionstyle.cpp:2471-2474 / :2498-2504 / :2528-2534）。
+     * X 的按下通道另有 m_scrollActiveSub/m_scrollActiveDir（只承载按下，
+     * P0-67），悬停必须走本字段——借按下通道表达会让「悬停滑块」把
+     * SubLine 按钮画成按下（回归锁 XScrollBar.hoverDoesNotDarkenButton）。
+     *
+     * 取值契约（XCommonStyle 的 xcs_hoverSubHit 是唯一消费入口）：
+     *  - 0 = 未点名：旧调用点/手搓选项的兜底，**子控件选择口径**与
+     *    本字段落地前一致（`State_MouseOver` ⇒ 视为滑块悬停，按钮/页区
+     *    不亮）；**高亮颜色已改**为本轮的近似口径
+     *    （merged(Button, Highlight, 50)，理由见 XCommonStyle.c 的
+     *    xcs_drawScrollBar 函数头），即旧调用点的悬停像素会变，这是本批
+     *    刻意的视觉变更，不是「逐位不变」；
+     *  - 非 0 = 点名到具体子控件：只有被点名的子控件画悬停，
+     *    其余子控件（含滑块）一律常态；
+     *  - 任何取值都要求 `State_Enabled` 且 `State_MouseOver`，且
+     *    `State_Sunken`（按下）优先——禁用态/按下态不画悬停。
+     *
+     * 2026-11-17 §B3 起，本字段同时承载组合框/微调框的子控件悬停（同一
+     * 入口、同一闸门，**常量按控件各自取**，跨控件的同值位互不混淆——
+     * 消费方是各控件自己的绘制函数）：
+     *  - `XStyleSC_ComboBoxArrow`：箭头块提亮（Qt PE_PanelButtonCommand
+     *    悬停面，qfusionstyle.cpp:2636-2646 的非可编辑分支 + :806）；
+     *  - `XStyleSC_ComboBoxEditField`：编辑区（非箭头区）提亮（Qt 非
+     *    可编辑分支的整块面板悬停面；可编辑组合框不点名此位，
+     *    qfusionstyle.cpp:2608-2614）；
+     *  - `XStyleSC_SpinBoxUp` / `XStyleSC_SpinBoxDown`：被悬停的步进
+     *    半步提亮（qfusionstyle.cpp:1928-1939；Qt 原文在该处叠
+     *    `innerContrastLine()`=白 alpha 30，本框架按同一 :806 的相对
+     *    104% 取悬停面 `xcs_hoverFace`，理由见 XCommonStyle.c 该函数注）。
+     *    微调框的编辑区（`XStyleSC_SpinBoxEditField`）只做跟踪、不画
+     *    （Qt 6.8 Fusion 无编辑区悬停视觉）。
+     * 生产者为 XScrollBar / XComboBox / XAbstractSpinBox（各自在
+     * enter/leave/move 上做命中测试后写入；组合框/微调框另经
+     * `<控件>_hoverControl` 读取面暴露当前值）。
+     *
+     * 尾部追加 + XStyleOption_init 的 XMemset 全量清零 ⇒ 既有字段偏移
+     * 与旧调用点初值均不变（全库无位置式初始化，grep 核实）。 */
+    uint32_t m_hoverSubControl;
 } XStyleOption;
 
 /**
@@ -1079,10 +1135,17 @@ typedef enum XStyleOptionButtonFeature
 
 /**
  * @brief 按钮选项（对标 QStyleOptionButton）。
- * @note  文本/图标在基类承载：m_text ⇔ Qt text（借用，调用方保证同步
- *        使用期存活）、m_base.m_icon ⇔ Qt icon（XPushButton 存 XIcon 值
- *        语义，填充时取控件图标）。m_features 取
+ * @note  文本/图标在基类承载：m_base.m_text ⇔ 扁平样式层消费的通用文本
+ *        槽（借用，调用方保证同步使用期存活）、m_base.m_icon ⇔ Qt icon
+ *        （XPushButton 存 XIcon 值语义，填充时取控件图标）。m_features 取
  *        XStyleOptionButtonFeature 位组合。
+ * @note  **本结构自有的 m_text ⇔ Qt `QStyleOptionButton::text`**
+ *        （qstyleoption.h:225）：Qt 的 QStyleOption 基类**没有** text 成员，
+ *        每个带文本的派生选项各自声明一份；X 的基类 XStyleOption 有通用
+ *        m_text 槽（扁平样式层按基类读），故按钮选项另带一份
+ *        `m_text` 表达「本控件的按钮文本」，与 XStyleOptionProgressBar
+ *        自带 m_text 的做法一致（Qt 侧 QStyleOptionProgressBar 同样自带
+ *        QString text，qstyleoption.h:266）。
  */
 typedef struct XStyleOptionButton
 {
@@ -1094,9 +1157,32 @@ typedef struct XStyleOptionButton
                                        0x8 自动默认」位序与 Qt 相反，
                                        且无 CommandLinkButton 位——
                                        以枚举单一编号为准；该字段此前
-                                       无写入方，改序无存量依赖。 */
+                                       无写入方，改序无存量依赖。
+                                       [位序核对 2026-11-18] 枚举现值
+                                       与 Qt 6.8 qstyleoption.h:219-222
+                                       逐位一致：Flat=0x01/
+                                       HasMenu=0x02/DefaultButton=0x04/
+                                       AutoDefaultButton=0x08/
+                                       CommandLinkButton=0x10。 */
     XIcon* m_icon;                /**< 按钮图标（借用；可空）。 */
     XSize m_iconSize;             /**< 图标尺寸。 */
+    const char* m_text;           /**< 按钮文本（借用；可空；对标 Qt
+                                       QStyleOptionButton::text）。
+                                       借用控件自身的 UTF-8 文本缓冲，
+                                       生命周期随控件文本（调用方保证
+                                       使用期文本不变）。
+                                       【映射位·当前无生产读取方】
+                                       扁平样式层消费的是**基类**文本槽
+                                       m_base.m_text（XCommonStyle.c 的
+                                       CE_PushButton/CE_CheckBox 等绘制
+                                       路径读 option->m_text），本派生
+                                       成员目前只被填充（XCommandLinkButton
+                                       _initStyleOption）而无生产读取方，
+                                       与框架既有的 XStyleOptionProgressBar
+                                       ::m_text 同款「形状位」用法；登记
+                                       见缺口台账（待主线程决定：给
+                                       XPushButton 补填 / 让样式层优先读
+                                       派生位 / 或删除该派生成员）。 */
 } XStyleOptionButton;
 
 /**
@@ -1426,6 +1512,64 @@ typedef struct XStyleOptionSizeGrip
     XStyleOptionComplex m_base; /**< 基类选项；必须是第一个。 */
     int m_corner;           /**< 角位（XStyleOptionCorner 值；对标 corner）。 */
 } XStyleOptionSizeGrip;
+
+/**
+ * @brief      全类型选项缓冲（**按类型整份拷贝**用，避免「基类切片」）。
+ * @details    `XStyleOption` 基体 872 B，而派生结构体最大 952 B（Tab /
+ *             ViewItem）、Header 928 B。样式层若用一个 `XStyleOption` 栈变量
+ *             去接上层传来的派生选项再向下转发（`opt = *option;`），就发生
+ *             **对象切片**：派生字段全部丢失，而 `m_optionType` 仍写着派生
+ *             类型 ⇒ 下游按类型强转读派生字段时**越界读**。
+ *             真实事故（2026-11-21，ASan 跑遗留回归套件时首现）：
+ *             `VXStyleSheetStyle_drawControl` 用 `XStyleOption opt` 接
+ *             `XStyleOptionHeader`（928 B）并转发 ⇒ `xcs_drawHeader` 的
+ *             `sub = *(const XStyleOptionHeader*)option` 一次读 928 B
+ *             ⇒ 越过栈对象（ASan：`unknown-crash … READ of size 928`
+ *             落在 XStyleSheetStyle 的栈帧内），并把相邻栈垃圾当作
+ *             m_position 等派生字段使用（**像素级正确性也受影响**）。
+ * @note       用法：`XStyleOptionAny any; XStyleOption_copyAny(&any, option);`
+ *             之后把 `&any.m_base` 当基类指针改字段/转发——联合体所有成员
+ *             同址，且容量已覆盖全部具体类型 ⇒ 派生字段始终有效。
+ *             **新增派生选项结构体时必须把成员加进本联合体**（否则它又会
+ *             被切片；本联合体本身就是「哪些类型参与整份拷贝」的清单）。
+ */
+typedef union XStyleOptionAny
+{
+    XStyleOption m_base;                    /**< 基类（SO_Default 等）。 */
+    XStyleOptionComplex m_complex;          /**< 复杂控件基类。 */
+    XStyleOptionButton m_button;            /**< 按钮。 */
+    XStyleOptionProgressBar m_progressBar;  /**< 进度条。 */
+    XStyleOptionSlider m_slider;            /**< 滑块。 */
+    XStyleOptionSpinBox m_spinBox;          /**< 微调框。 */
+    XStyleOptionComboBox m_comboBox;        /**< 组合框。 */
+    XStyleOptionToolButton m_toolButton;    /**< 工具按钮。 */
+    XStyleOptionTitleBar m_titleBar;        /**< 标题栏。 */
+    XStyleOptionFocusRect m_focusRect;      /**< 焦点框。 */
+    XStyleOptionFrame m_frame;              /**< 边框。 */
+    XStyleOptionTabWidgetFrame m_tabWidgetFrame; /**< 页签容器边框。 */
+    XStyleOptionTabBarBase m_tabBarBase;    /**< 页签条基座。 */
+    XStyleOptionHeader m_header;            /**< 表头。 */
+    XStyleOptionTab m_tab;                  /**< 页签。 */
+    XStyleOptionToolBar m_toolBar;          /**< 工具栏。 */
+    XStyleOptionMenuItem m_menuItem;        /**< 菜单项。 */
+    XStyleOptionDockWidget m_dockWidget;    /**< 停靠窗。 */
+    XStyleOptionViewItem m_viewItem;        /**< 条目视图项。 */
+    XStyleOptionToolBox m_toolBox;          /**< 工具箱。 */
+    XStyleOptionRubberBand m_rubberBand;    /**< 橡皮筋。 */
+    XStyleOptionGroupBox m_groupBox;        /**< 分组框。 */
+    XStyleOptionSizeGrip m_sizeGrip;        /**< 尺寸手柄。 */
+} XStyleOptionAny;
+
+/**
+ * @brief      按 `src->m_optionType` 把具体选项**整份**拷贝进 `dst`。
+ * @details    未知类型按基类拷贝（并保留 src 的 m_optionType，交由下游
+ *             自行判断——此时不得强转读派生字段）。这是「不切片」的唯一
+ *             正确入口：样式层转发选项前必须先过本函数。
+ * @param      dst 目标缓冲（`XStyleOptionAny`），容量天然覆盖全部类型。
+ * @param      src 源选项（借用，不接管）。
+ * @return     无返回值。
+ */
+void XStyleOption_copyAny(XStyleOptionAny* dst, const XStyleOption* src);
 
 /**
  * @brief 初始化样式选项（QStyleOption 等价默认）。

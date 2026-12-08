@@ -34,9 +34,25 @@
 #include "XToolTip.h"        /* [P3-61] 逐页提示悬停弹出（对标 QToolTip）。 */
 #include "XWhatsThis.h"      /* [§B13] 页签级帮助浮层（对标 QTabBar::event）。 */
 #include "XWhatsThisEvent.h" /* [§B13] XHelpEvent 载荷（pos/globalPos）。 */
+#include <string.h>          /* [页签无障碍 2026-11-28] strlen（剥离 & 用）。 */
+#include "XPlatformAccessibility.h" /* [页签无障碍 2026-11-28] per-tab 事件
+                                       （NameChanged/Selection/Focus 的子槽位）
+                                       与控件内子对象提供者契约。 */
 #if XPALETTE_ON
 #include "XPalette.h"
 #endif /* XPALETTE_ON */
+
+#if XTABWIDGET_ON
+/* [2026-11-18] XTabWidget 类表前向声明：只用于「父控件是否为 XTabWidget」
+ * 的**类身份**判定（XObject_isA_class 沿 vtable 父链比对类表指针，与
+ * `qobject_cast<const QTabWidget*>` 的「含派生类」语义一致，且不依赖
+ * XCLASS_VTABLE_NAME_ON 编译开关）。**不包含** XTabWidget.h —— 它包含
+ * XTabBar.h，包含进来会形成头文件环。
+ * [复核 2026-11-18] XTABWIDGET_ON=0 而 XTABBAR_ON=1 的裁剪档下
+ * XTabWidget.c 整文件不编译（其文件守卫含 XTABWIDGET_ON），本声明与
+ * HasFrame 判定必须同闸，否则该配置链接期缺 XTabWidget_class_init。 */
+XVtable* XTabWidget_class_init(void);
+#endif /* XTABWIDGET_ON */
 
 #define XTABBAR_TAB_H 24
 /** @brief 页签自然宽的左右留白（Qt Fusion 实测：文字宽 + ≈24px；
@@ -60,6 +76,9 @@
 #define XTABBAR_TEXT_H 8
 /** @brief 溢出态端部滚动按钮命中/绘制区宽（对标 Qt 16-20px 区间）。 */
 #define XTABBAR_SCROLL_BTN_W 18
+/** @brief 圆角页签的圆角半径（Qt Fusion 实测 2.0，
+ *         qfusionstyle.cpp:1740/1745 `drawRoundedRect(..., 2.0, 2.0)`）。 */
+#define XTABBAR_ROUND_RADIUS 2
 
 /* ==================== 前向声明 ==================== */
 static void  VXTabBar_paintEvent(XWidget* self, XEvent* event);
@@ -76,9 +95,36 @@ static void  xtabbar_emitInt(XTabBar* self, size_t signal, int value);
 static void  VXTabBar_wheelEvent(XWidget* self, XEvent* event);
 static void  VXTabBar_leaveEvent(XWidget* self, XEvent* event); /* [P3-61] */
 static void  xtabbar_hoverReset(XTabBar* bar); /* [P3-61] 悬停复位。 */
+#if XWINDOWEVENT_ON
+static void  VXTabBar_dragEnterEvent(XWidget* self, XEvent* event);
+static void  VXTabBar_dragMoveEvent(XWidget* self, XEvent* event);
+static void  VXTabBar_dragLeaveEvent(XWidget* self, XEvent* event);
+static void  VXTabBar_dropEvent(XWidget* self, XEvent* event);
+static void  xtabbar_switchTabTimerStop(XTabBar* bar);
+#endif /* XWINDOWEVENT_ON */
+/* [2026-11-18 形状绘制消费 / 2026-11-26 10 点多边形] Rounded/Triangular 轮廓
+ * 判据与三角 10 点多边形顶点。 */
+static bool  xtabbar_isRoundedShape(const XTabBar* self);
+static int   xtabbar_triangularPolygon(const XTabBar* self, const XRect* tab,
+                                       bool selected, XPoint pts[10]);
+/* [2026-11-22 Qt 对齐] 双击在按压主体之前定义（Qt 尾部复派 press），
+ * 这两个辅助体在文件后段，先置前向声明。 */
+static bool  xtabbar_isInScrollButtons(const XTabBar* self, const XPoint* pos);
+static bool  xtabbar_pressLogic(XTabBar* bar, XMouseEvent* me);
+/* [页签无障碍 2026-11-28] 无障碍名 raw 写入（不发事件）：定义在
+ * setAccessibleTabName 处，拷贝构造（VXTabBar_copy）先用故前向声明。 */
+static void  xtabbar_setAccessibleTabNameRaw(XTabBar* self, int index,
+                                             const XString* name);
+#if XWINDOW_ON && XACCESSIBLE_ON
+/* [页签无障碍 2026-11-28] 子对象提供者注册（定义在文件后段，init 先调）。 */
+static void  xtabbar_a11yInstall(void);
+#endif
 
-/** @brief 双击：命中页签时发射 tabBarDoubleClicked(int)（对标
- *         QTabBar::tabBarDoubleClicked）。 */
+/** @brief 双击（对标 QTabBar::mouseDoubleClickEvent，qtabbar.cpp:2350-2360）。
+ * @details Qt 口径：滚动按钮区之外**任意鼠标键**都发
+ *          `tabBarDoubleClicked(tabAt(pos))`（空白处载荷 -1），随后尾部
+ *          **复派 `mousePressEvent(event)`**——所以双击同时会走
+ *          tabBarClicked/切页/拖拽起手那一整条按压路径（`:2359`）。 */
 static void VXTabBar_mouseDoubleClickEvent(XWidget* self, XEvent* event)
 {
     XTabBar* bar = (XTabBar*)self;
@@ -89,19 +135,20 @@ static void VXTabBar_mouseDoubleClickEvent(XWidget* self, XEvent* event)
     if (!bar || !event ||
         XEvent_type(event) != XEVENT_TYPE_MOUSE_BUTTON_DBL_CLICK) return;
     me = (XMouseEvent*)event;
-    if (XMouseEvent_button(me) != XMouseButton_LeftButton) {
-        XEvent_ignore(event);
-        return;
-    }
     pos = XMouseEvent_position(me);
-    idx = xtabbar_tabAt(bar, &pos);
-    if (idx < 0) {
-        XEvent_ignore(event);
-        return;
+    /* ① 先发双击（可 -1；滚动按钮区除外，qtabbar.cpp:2354-2358）。 */
+    if (!xtabbar_isInScrollButtons(bar, &pos)) {
+        idx = xtabbar_tabAt(bar, &pos);
+        xtabbar_emitInt(bar,
+                        (size_t)XTabBar_tabBarDoubleClicked_signal(bar, idx),
+                        idx);
     }
-    xtabbar_emitInt(bar, (size_t)XTabBar_tabBarDoubleClicked_signal(bar, idx),
-                    idx);
-    XEvent_accept(event);
+    /* ② 复派按压主体（qtabbar.cpp:2359）：任意键语义、滚动按钮/空白判定
+     *    与 tabBarClicked 发射全部沿用同一条路径。 */
+    if (xtabbar_pressLogic(bar, me))
+        XEvent_accept(event);
+    else
+        XEvent_ignore(event);
 }
 
 /* ==================== 内部辅助 ==================== */
@@ -813,7 +860,7 @@ static XAbstractButton* xtabbar_createCloseButton(XTabBar* self, int index)
     XWidget_setFixedSize((XWidget*)btn, XTABBAR_CLOSE_BTN_PX,
                          XTABBAR_CLOSE_BTN_PX);
     XObject_connect((XObject*)btn,
-                      (size_t)XAbstractButton_clicked_signal(btn, false),
+                      XSignal(XAbstractButton_clicked_signal),
                       (XObject*)self, xtabbar_closeButtonClickedSlot,
                       XConnectionType_Direct);
     XWidget_show((XWidget*)btn); /* 显式 show 语义：子控件须显式显示。 */
@@ -865,7 +912,8 @@ static void xtabbar_layoutButtons(XTabBar* self)
         XRect tab;
         bool want;
         if (!btn) continue;
-        want = XTabBar_tabRect(self, i, &tab) && tab.width > 0;
+        tab = XTabBar_tabRect(self, i);
+        want = !XRect_isNull(&tab) && tab.width > 0;
         /* 滚动模式下只显示视口内页签的按钮（否则会压到端部滚动按钮上）。 */
         if (want && scrollMode)
             want = (tab.x + tab.width > viewX) && (tab.x < viewX + viewW);
@@ -937,17 +985,128 @@ static void xtabbar_drawVerticalText(XPainter* painter, const XTabBar* bar,
     XPainter_setTransform(painter, &saved, false);
 }
 
-/** @brief 单页贴边基线（P0-34 形状方位 + P3-59 drawBase 闸 + P3-60
- *  documentMode 闸；对标 PE_FrameTabBarBase 画在页签贴 pane 侧）。
+/** @brief 圆角档判定（m_shape 0..3 = RoundedNorth/South/West/East）。
+ * @details 形状编号即 Qt QTabBar::Shape（XTabBar_setShape 的取值域 0..7，
+ *          见 XTabBar.c 的 isVertical 判据），4..7 为 Triangular 档。 */
+static bool xtabbar_isRoundedShape(const XTabBar* self)
+{
+    return self && (int)self->m_shape < 4;
+}
+
+/** @brief 三角页签的 Qt **10 点**多边形（无样式回退路径；与样式层
+ *         XCommonStyle.c 的 xcs_tabPolygon 同源同序、逐点一致）。
+ * @details Qt 6.8 QCommonStyle 的 CE_TabBarTabShape 对 Triangular* 四档用
+ *          `QPolygon a(10)`（qcommonstyle.cpp:1894-1948），不是 4 点梯形：
+ *          - N/S 族（:1896-1922）：`p0=(0,-1) p1=(0,0)`；
+ *            `y=height-2`、`x=y/3`；`p2=(x++, y-1)`；`++x`；
+ *            `p3=(x++, y++)`；`p4=(x,y)`；以 `right=width-1` 镜像出后 5 点
+ *            （:1908-1910）；North 再把 y 翻成 `height-1-y`（:1911-1914）。
+ *          - E/W 族（:1923-1946）：`x=width-2`、`y=x/3`；
+ *            `p2=(x-1, y++)`；`++y`；`p3=(x++, y++)`；`p4=(x,y)`；
+ *            以 `bottom=height-1` 镜像（:1934-1936）；West 再把 x 翻成
+ *            `width-1-x`（:1937-1940）。
+ *          - 未选中档先按 Qt 三边内缩 1px（qcommonstyle.cpp:1855-1884 的
+ *            `rect.adjust(1,1,-1,0)` / `(1,0,-1,-1)` / `(0,1,-1,-1)` /
+ *            `(1,1,0,-1)`）；tabOverlap 取 0（本库页签布局不重叠，理由同
+ *            样式层函数头注）。
+ *          - Rounded 档（0..3）不产生多边形（Qt 的 switch 只列 Triangular）。
+ * @param self 页签条（取 m_shape）。
+ * @param tab 页签矩形（本函数内部做 !selected 的 1px 内缩）。
+ * @param selected 该页签是否当前页（决定是否内缩）。
+ * @param pts 输出 10 点（已平移到绝对坐标）。
+ * @return 写入点数（10）；非三角档、参数无效或矩形过小时返回 0。
+ */
+static int xtabbar_triangularPolygon(const XTabBar* self, const XRect* tab,
+                                     bool selected, XPoint pts[10])
+{
+    XPoint a[10];
+    XRect r;
+    int sh, w, h, x0, y0, right, bottom, i;
+    if (!self || !tab || !pts) return 0;
+    sh = (int)self->m_shape;
+    if (sh < 4 || sh > 7) return 0; /* 圆角档不产生多边形。 */
+    r = *tab;
+    if (!selected) {
+        switch (sh) {
+        case 4: /* TriangularNorth */
+            r.x += 1; r.y += 1; r.width -= 2; r.height -= 1;
+            break;
+        case 5: /* TriangularSouth */
+            r.x += 1; r.width -= 2; r.height -= 1;
+            break;
+        case 6: /* TriangularWest */
+            r.x += 1; r.y += 1; r.width -= 1; r.height -= 2;
+            break;
+        default: /* 7 = TriangularEast */
+            r.y += 1; r.width -= 1; r.height -= 2;
+            break;
+        }
+    }
+    w = r.width;
+    h = r.height;
+    if (w < 2 || h < 2) return 0;
+    if (sh == 4 || sh == 5) {                /* TriangularNorth / South */
+        right = w - 1;
+        y0 = h - 2;
+        x0 = y0 / 3;                         /* Qt：x = y / 3 */
+        a[0].x = 0;       a[0].y = -1;
+        a[1].x = 0;       a[1].y = 0;
+        a[2].x = x0;      a[2].y = y0 - 1;   /* setPoint(2, x++, y-1) */
+        a[3].x = x0 + 2;  a[3].y = y0;       /* ++x; setPoint(3, x++, y++) */
+        a[4].x = x0 + 3;  a[4].y = y0 + 1;
+        for (i = 0; i < 5; ++i) {
+            a[9 - i].x = right - a[i].x;
+            a[9 - i].y = a[i].y;
+        }
+        if (sh == 4) {                       /* North：y 翻转 */
+            for (i = 0; i < 10; ++i)
+                a[i].y = h - 1 - a[i].y;
+        }
+    } else {                                 /* TriangularWest / East */
+        bottom = h - 1;
+        x0 = w - 2;                          /* Qt：x = width - 2 */
+        y0 = x0 / 3;                         /* Qt：y = x / 3 */
+        a[0].x = -1;      a[0].y = 0;
+        a[1].x = 0;       a[1].y = 0;
+        a[2].x = x0 - 1;  a[2].y = y0;       /* setPoint(2, x-1, y++) */
+        a[3].x = x0;      a[3].y = y0 + 2;   /* ++y; setPoint(3, x++, y++) */
+        a[4].x = x0 + 1;  a[4].y = y0 + 3;
+        for (i = 0; i < 5; ++i) {
+            a[9 - i].x = a[i].x;
+            a[9 - i].y = bottom - a[i].y;
+        }
+        if (sh == 6) {                       /* TriangularWest：x 翻转
+                                              * （Qt 只对 West 翻；East 不翻） */
+            for (i = 0; i < 10; ++i)
+                a[i].x = w - 1 - a[i].x;
+        }
+    }
+    for (i = 0; i < 10; ++i) {
+        pts[i].x = a[i].x + r.x;
+        pts[i].y = a[i].y + r.y;
+    }
+    return 10;
+}
+
+/** @brief 单页贴边基线（P0-34 形状方位 + P3-59 drawBase 闸；对标
+ *  PE_FrameTabBarBase 画在页签贴 pane 侧）。
  * @details North 族(0,4)=底边、South 族(1,5)=顶边、West 族(2,6)=右缘、
- *          East 族(3,7)=左缘；drawBase 关闭或 documentMode 开启时不画
- *          （Qt 文档模式无基底横条，qtabbar.cpp drawBase 分支）。 */
+ *          East 族(3,7)=左缘。
+ * @note    [2026-11-18 Qt 6.8 复核] 闸只认 m_drawBase，**不再**直闸
+ *          m_documentMode——Qt 的 paintEvent 只判 `if (d->drawBase)`
+ *          （qtabbar.cpp:1825）；样式层同样不读 documentMode
+ *          （QCommonStyle/QFusionStyle 的 CE_TabBarTabShape 均无该分支）。
+ *          容器侧的方向是**文档模式才画基线**：QTabWidget 构造期
+ *          `tabBar->setDrawBase(false)`（qtabwidget.cpp:203），
+ *          setDocumentMode 再 `setDrawBase(enabled)`（qtabwidget.cpp:1372）。
+ *          本机 Qt 6.8.0 + Fusion offscreen 探针实测：独立 QTabBar 只开
+ *          documentMode 前后 **0 像素差**（基线照画）。 */
 static void xtabbar_drawTabBaseLine(XPainter* painter, const XTabBar* bar,
                                     const XRect* tab, uint32_t color)
 {
     int sh;
     if (!painter || !bar || !tab) return;
-    if (!bar->m_drawBase || bar->m_documentMode) return;
+    if (!bar->m_drawBase) return;
     sh = (int)bar->m_shape;
     XPainter_setPen(painter, color);
     switch (sh) {
@@ -974,17 +1133,27 @@ static void xtabbar_drawTabBaseLine(XPainter* painter, const XTabBar* bar,
 }
 
 /** @brief 单页形状贴边亮线（P0-34 无样式回退的形状表达；样式分支由
- *  B2 按 Rounded/Triangular × N/S/W/E 八值交付）。亮线画在页签「朝
- *  外」的贴边：North=顶边、South=底边、West=左缘、East=右缘（Qt
- *  CE_TabBarTabShape 按形状翻转高亮边）。 */
+ *  XCommonStyle 的 CE_TabBarTabShape 按 Rounded/Triangular × N/S/W/E
+ *  八值绘制）。亮线画在页签「朝外」的贴边：North=顶边、South=底边、
+ *  West=左缘、East=右缘（Qt CE_TabBarTabShape 按形状翻转高亮边）。
+ * @note [2026-11-26] 三角档改用 Qt 的 10 点多边形后，朝外的那条边就是
+ *       **p4→p5**（N/S 的平顶/平底、E/W 的平直侧边）：其余 8 点是两侧的
+ *       斜边与肩部台阶，亮线只画 p4→p5，不横穿台阶与斜角区。 */
 static void xtabbar_drawShapeAccentEdge(XPainter* painter,
                                         const XTabBar* bar,
-                                        const XRect* tab, uint32_t color)
+                                        const XRect* tab, bool selected,
+                                        uint32_t color)
 {
     int sh;
+    XPoint pts[10];
     if (!painter || !bar || !tab) return;
     sh = (int)bar->m_shape;
     XPainter_setPen(painter, color);
+    if (sh >= 4 && xtabbar_triangularPolygon(bar, tab, selected, pts) == 10) {
+        /* p4→p5：背离 pane 的那条平边（见函数头注）。 */
+        XPainter_drawLine(painter, pts[4].x, pts[4].y, pts[5].x, pts[5].y);
+        return;
+    }
     switch (sh) {
     case 1: /* South 族：亮边在底边。 */
     case 5:
@@ -1014,7 +1183,6 @@ static void VXTabBar_paintEvent(XWidget* self, XEvent* event)
     XPainter painter;
     XImage* image;
     XPoint offset;
-    uint32_t base;
     uint32_t dark;
     uint32_t button;
     uint32_t highlight;
@@ -1024,7 +1192,6 @@ static void VXTabBar_paintEvent(XWidget* self, XEvent* event)
     uint32_t light;
     int i;
     if (!bar || !event || XEvent_type(event) != XEVENT_TYPE_PAINT) return;
-    base     = xtabbar_color(bar, XPaletteColorRole_Base);
     dark     = xtabbar_color(bar, XPaletteColorRole_Dark);
     light    = xtabbar_color(bar, XPaletteColorRole_Light);
     button   = xtabbar_color(bar, XPaletteColorRole_Button);
@@ -1054,6 +1221,8 @@ static void VXTabBar_paintEvent(XWidget* self, XEvent* event)
         bool vertical = xtabbar_isVertical(bar);
         bool scrollMode;
         int x;
+        int firstVisible;
+        int lastVisible;
         XStyle* style = NULL;
 #if XSTYLE_ON
         style = XWidget_style((const XWidget*)self);
@@ -1074,11 +1243,23 @@ static void VXTabBar_paintEvent(XWidget* self, XEvent* event)
                                  XPainterClipOperation_ReplaceClip);
         }
         x = scrollMode ? viewX - off : 0;
+        /* 可见页签首/末索引（Qt initBasicStyleOption 的 paintBeginning/
+         * paintEnd 口径，qtabbar.cpp:166-171：position=Beginning/End/
+         * OnlyOneTab/Middle 下发给样式选项）。 */
+        firstVisible = -1;
+        lastVisible = -1;
+        for (i = 0; i < bar->m_count; ++i) {
+            if (!bar->m_tabVisible || bar->m_tabVisible[i]) {
+                if (firstVisible < 0) firstVisible = i;
+                lastVisible = i;
+            }
+        }
         for (i = 0; i < bar->m_count; ++i) {
             XRect tab;
             int tw;
             bool isCur;
             bool hasIcon;
+            uint32_t tabColor;
             if (!bar->m_tabWidths) break;
             tw = (int)bar->m_tabWidths[i];
             if (tw <= 0) continue; /* 隐藏页签不占布局（Qt layoutTabs 跳过）。 */
@@ -1102,30 +1283,113 @@ static void VXTabBar_paintEvent(XWidget* self, XEvent* event)
             hasIcon = bar->m_tabIcons && bar->m_tabIcons[i] &&
                       XString_toUtf8(bar->m_tabIcons[i]) &&
                       XString_toUtf8(bar->m_tabIcons[i])[0];
+            /* 本页已设的逐页文本色（0=未设，保持调色板派生）。 */
+            tabColor = bar->m_tabTextColors ? bar->m_tabTextColors[i] : 0;
 #if XSTYLE_ON
             if (style != NULL) {
-                /* Fusion/公共风格接管：页签形状 + 标签由样式引擎绘制。 */
-                XStyleOption opt;
+                /* Fusion/公共风格接管：页签形状 + 标签由样式引擎绘制。
+                 * [2026-11-18 Qt 6.8 对齐] 选项从**基类** XStyleOption 升级为
+                 * 派生 XStyleOptionTab（对标 Qt `qstyleoption_cast<
+                 * const QStyleOptionTab*>` 的输入类型，qcommonstyle.cpp:
+                 * 1847-1849 / qfusionstyle.cpp:1661-1663）：m_shape /
+                 * m_documentMode / m_position 是本形状绘制的消费字段，
+                 * 基类没有它们 ⇒ 此前 m_shape/m_documentMode 只存不画
+                 * （矩阵偏差 1、2）。派生选项经 m_base 传给样式层
+                 * （XHeaderView.c:1433 同款写法），样式侧按
+                 * m_optionType==XStyleOptionType_Tab 下转守卫。 */
+                XStyleOptionTab opt;
                 char tabElideBuf[256]; /* [对齐 Qt] 页签文本省略缓冲。 */
                 const char* shown;
-                XStyleOption_init(&opt, XStyleCE_TabBarTabShape);
-                opt.m_rect = tab;
-                opt.m_state = bar->m_enabled[i] && XWidget_isEnabled(self)
+                /* 选项调色板来源：默认页签条自身；在 XTabWidget 内且页签条
+                 * 未显式设过调色板时取容器调色板（见下方 HasFrame 块）。
+                 * XWidget_palette 不沿父链继承，而 Qt 的 QPalette 默认继承
+                 * 父控件调色板（容器单独 setPalette 时页签必须同色，
+                 * 否则「页签接地」处出现色阶断层）。 */
+                const XWidget* paletteWidget = self;
+                XStyleOptionTab_init(&opt, XStyleCE_TabBarTabShape);
+                opt.m_base.m_rect = tab;
+                /* 形状按 Qt QTabBar::Shape 编号 0..7（与 XTabBar_setShape
+                 * 的取值域、以及 XStyleOptionTabBarShape 枚举逐值一致；
+                 * 2026-11-18 已把该枚举补齐为 8 值并对齐 Qt 编号）。 */
+                opt.m_shape = (int)bar->m_shape;
+                opt.m_documentMode = bar->m_documentMode != 0;
+                /* 首/末可见页签 → 位置枚举（对标 initBasicStyleOption 的
+                 * paintBeginning/paintEnd，qtabbar.cpp:166-181）。 */
+                if (firstVisible >= 0 && firstVisible == lastVisible)
+                    opt.m_position = XStyleOptionTabPosition_OnlyOneTab;
+                else if (i == firstVisible)
+                    opt.m_position = XStyleOptionTabPosition_Beginning;
+                else if (i == lastVisible)
+                    opt.m_position = XStyleOptionTabPosition_End;
+                else
+                    opt.m_position = XStyleOptionTabPosition_Middle;
+                /* 相邻页签是否选中（qtabbar.cpp:163-170）。 */
+                if (i > 0 && i - 1 == (int)bar->m_currentIndex)
+                    opt.m_selectedPosition =
+                        XStyleOptionTabSelectedPosition_PreviousIsSelected;
+                else if (i + 1 < bar->m_count &&
+                         i + 1 == (int)bar->m_currentIndex)
+                    opt.m_selectedPosition =
+                        XStyleOptionTabSelectedPosition_NextIsSelected;
+                /* [Qt 6.8 对齐 2026-11-18] 页签接地位（对标
+                 * QTabBar::initBasicStyleOption 的
+                 * `qobject_cast<const QTabWidget *>(q->parentWidget())`：
+                 * 父控件是 QTabWidget ⇒ `features |= HasFrame`，
+                 * qtabbar.cpp:183-186）。样式层据此把页签底/贴边换成
+                 * 容器边框色（XCommonStyle.c 的 xcs_drawTabShape /
+                 * xcs_drawTabGroundStrip）。
+                 * 类型判定走 XObject_isA_class（沿 vtable 父链比对**类表
+                 * 指针**，与 qobject_cast 的「含派生类」语义一致，也不受
+                 * XCLASS_VTABLE_NAME_ON 开关影响）——**不包含**
+                 * XTabWidget.h，避免 XTabWidget.h → XTabBar.h 的头文件环；
+                 * XTabWidget_class_init 的声明见本文件顶部。
+                 * [复核 2026-11-18] 同块顺带补齐 Qt 的调色板继承：页签条
+                 * 未显式设调色板时，页签改用容器调色板（否则容器单独
+                 * setPalette 后，页签仍取应用缺省调色板，与容器边框的
+                 * Window 接地色不同源）。显式设过调色板的页签条保持自身
+                 * 调色板（Qt 显式调色板优先于父继承）。 */
+#if XTABWIDGET_ON
+                {
+                    XWidget* parent = XWidget_parentWidget(self);
+                    if (parent &&
+                        XObject_isA_class((XObject*)parent,
+                                          XTabWidget_class_init())) {
+                        opt.m_features |=
+                            XStyleOptionTabFeature_HasFrame;
+                        if (!self->m_paletteSet)
+                            paletteWidget = parent;
+                    }
+                }
+#endif /* XTABWIDGET_ON */
+                {
+                    XSize isz;
+                    XSize_init(&isz, xtabbar_iconWidth(bar),
+                               xtabbar_iconHeight(bar));
+                    opt.m_iconSize = isz;
+                }
+                opt.m_base.m_state = bar->m_enabled[i] && XWidget_isEnabled(self)
                     ? XStyleState_Enabled : 0;
-                if (isCur) opt.m_state |= XStyleState_Selected;
+                if (isCur) opt.m_base.m_state |= XStyleState_Selected;
                 if (XWidget_underMouse(self) &&
                     XWidget_isEnabled(self))
-                    opt.m_state |= XStyleState_MouseOver;
+                    opt.m_base.m_state |= XStyleState_MouseOver;
                 if (XWidget_hasFocus(self) && isCur)
-                    opt.m_state |= XStyleState_HasFocus;
-                opt.m_tabSelected = isCur;
-                opt.m_tabIndex = i;
-                /* [P3-58] 逐页文本色下发样式选项（扁平字段已在，0=调色板
-                 * 决定；XCommonStyle 的按钮/单选绘制已消费同名字段）。
-                 * 口径按台账：颜色只覆盖**普通态**——选中页签仍走样式
-                 * 的常规文本色，故当前页不填（保持 0）。 */
+                    opt.m_base.m_state |= XStyleState_HasFocus;
+                opt.m_base.m_tabSelected = isCur;
+                opt.m_base.m_tabIndex = (uint16_t)i;
+                /* [P3-58 / Qt 6.8 对齐 2026-11-22] 逐页文本色下发样式选项。
+                 * 扁平字段 m_textColor 沿用既有口径**只给非当前页**（样式
+                 * 层的标签绘制优先消费它）；**当前选中页/禁用页**的逐页色
+                 * 由下方按 Qt 原文写进选项调色板（palette WindowText role）：
+                 * QTabBar::initBasicStyleOption 对已设色项执行
+                 * `option->palette.setColor(q->foregroundRole(),
+                 * tab.textColor)`（qtabbar.cpp:154-155），foregroundRole()
+                 * 对 QTabBar 即 QPalette::WindowText（qwidget.cpp:4436-4442）
+                 * ——不按状态分叉，选中/禁用页签同样带该项色；未设色项完全
+                 * 不动选项调色板（保持派生色）。QPalette::setColor(role,
+                 * color) 写**所有颜色组**（qpalette.cpp:129-137）。 */
                 if (!isCur && bar->m_tabTextColors)
-                    opt.m_textColor = bar->m_tabTextColors[i];
+                    opt.m_base.m_textColor = bar->m_tabTextColors[i];
                 /* 对齐 Qt：QTabBar::initStyleOption（qtabbar.cpp:202-210）
                  * 在**填充样式选项时**就按 `d->elideMode` 完成 elidedText，
                  * QStyleOptionTab 本身没有 elideMode 字段。
@@ -1153,12 +1417,40 @@ static void VXTabBar_paintEvent(XWidget* self, XEvent* event)
                             raw = elided;
                     }
                     opt.m_text = raw;
+                    /* 基类同名字段也写：样式层 CE_TabBarTabLabel 读的是
+                     * **基类** m_text（XCommonStyle.c 的 xcs_drawTabLabel），
+                     * 只写派生字段会「底画了、字一个没有」
+                     * （XHeaderView.c:1330-1338 同款双写注记）。 */
+                    opt.m_base.m_text = raw;
                 }
 #if XPALETTE_ON
-                opt.m_palette = XWidget_palette(self);
+                opt.m_base.m_palette = XWidget_palette(paletteWidget);
+                /* [Qt 6.8 对齐 2026-11-22] 已设逐页色的项按 Qt 原文把该项色
+                 * 写进选项调色板的 **WindowText** role（qtabbar.cpp:154-155
+                 * 的 foregroundRole()）；Qt 的 QPalette::setColor(role,
+                 * color) 写全部颜色组（qpalette.cpp:129-137）⇒ Active /
+                 * Inactive / Disabled 三组都覆盖——这样选中页（Active 组）
+                 * 与禁用页（Disabled 组）都取该项色。不写 HighlightedText：
+                 * Qt 原文只写 foregroundRole()，探针实测 HighlightedText
+                 * 保持缺省（选中页签文本在 QCommonStyle/QFusionStyle 里仍按
+                 * WindowText 绘制，qcommonstyle.cpp:2042-2043）。未设色项
+                 * 不触碰调色板（保持派生色）。 */
+                if (tabColor != 0) {
+                    XColor tabText;
+                    XColor_setRgba(&tabText, tabColor);
+                    XPalette_setColor(&opt.m_base.m_palette,
+                                      XPaletteColorGroup_Active,
+                                      XPaletteColorRole_WindowText, tabText);
+                    XPalette_setColor(&opt.m_base.m_palette,
+                                      XPaletteColorGroup_Inactive,
+                                      XPaletteColorRole_WindowText, tabText);
+                    XPalette_setColor(&opt.m_base.m_palette,
+                                      XPaletteColorGroup_Disabled,
+                                      XPaletteColorRole_WindowText, tabText);
+                }
 #endif
                 XStyle_drawControl_base(style, XStyleCE_TabBarTabShape,
-                                        &opt, &painter, self);
+                                        &opt.m_base, &painter, self);
                 shown = opt.m_text ? opt.m_text : "";
                 if (vertical) {
                     /* [P0-01] 竖排：样式层 CE_TabBarTabLabel 无旋转支持，
@@ -1169,11 +1461,14 @@ static void VXTabBar_paintEvent(XWidget* self, XEvent* event)
                     int cx = tab.x + tabH / 2;
                     int cy = tab.y + tab.height / 2;
                     uint32_t textColor = windowText;
-                    if (!bar->m_enabled[i] || !XWidget_isEnabled(self))
+                    /* [Qt 6.8 对齐 2026-11-22] 逐页色覆盖**全部状态**：
+                     * 设色项在选中/禁用时同样取该项色（Qt 把该项色写进
+                     * WindowText 的所有颜色组，qtabbar.cpp:154-155）。未设色
+                     * 项保持既有派生：禁用 Mid、其余 WindowText。 */
+                    if (tabColor != 0)
+                        textColor = tabColor;
+                    else if (!bar->m_enabled[i] || !XWidget_isEnabled(self))
                         textColor = disabled;
-                    else if (!isCur && bar->m_tabTextColors &&
-                             bar->m_tabTextColors[i] != 0)
-                        textColor = bar->m_tabTextColors[i]; /* [P3-58] */
                     if (hasIcon) {
                         int iconW = xtabbar_iconWidth(bar);
                         int iconH = xtabbar_iconHeight(bar);
@@ -1196,11 +1491,12 @@ static void VXTabBar_paintEvent(XWidget* self, XEvent* event)
                     int groupW = iconW + XTABBAR_ICON_GAP + textW;
                     int gx = tab.x + (tab.width - groupW) / 2;
                     uint32_t textColor = windowText;
-                    if (!bar->m_enabled[i] || !XWidget_isEnabled(self))
+                    /* [Qt 6.8 对齐 2026-11-22] 同竖排分支：已设逐页色的
+                     * 页签在选中/禁用时也用该项色（qtabbar.cpp:154-155）。 */
+                    if (tabColor != 0)
+                        textColor = tabColor;
+                    else if (!bar->m_enabled[i] || !XWidget_isEnabled(self))
                         textColor = disabled;
-                    else if (!isCur && bar->m_tabTextColors &&
-                             bar->m_tabTextColors[i] != 0)
-                        textColor = bar->m_tabTextColors[i]; /* [P3-58] */
                     /* 垂直居中按图标**高**（非方边时高≠宽）。 */
                     xtabbar_drawTabIcon(&painter, bar, i, gx,
                                         tab.y + (tabH - iconH) / 2);
@@ -1208,36 +1504,76 @@ static void VXTabBar_paintEvent(XWidget* self, XEvent* event)
                                       tab.y + (tabH + XTABBAR_TEXT_H) / 2,
                                       shown, textColor);
                 } else {
-                    opt.m_type = XStyleCE_TabBarTabLabel;
+                    opt.m_base.m_type = XStyleCE_TabBarTabLabel;
                     XStyle_drawControl_base(style, XStyleCE_TabBarTabLabel,
-                                            &opt, &painter, self);
+                                            &opt.m_base, &painter, self);
                 }
-                /* [P3-59/P3-60] 基线：drawBase 闸 + documentMode 不画 +
-                 * 形状定贴边方位（P0-34）。 */
+                /* 基线：drawBase 闸（Qt qtabbar.cpp paintEvent 只判
+                 * d->drawBase）+ 形状定贴边方位（P0-34）。 */
                 xtabbar_drawTabBaseLine(&painter, bar, &tab, dark);
                 /* tabsClosable 的关闭按钮是真实子控件（见
                  * xtabbar_syncCloseButtons），此处不再画 X 记号。 */
                 continue;
             }
 #endif /* XSTYLE_ON */
-            /* 无样式回退：documentMode 用 Base 底（Qt 文档模式淡底口径，
-             * P3-60），常规用 Button；当前页保持 Highlight。 */
-            XPainter_fillRect(&painter, &tab,
-                              isCur ? highlight
-                                    : (bar->m_documentMode ? base : button));
+            /* 无样式回退：形状也在此消费（与样式分支同口径，矩阵偏差 1）
+             * ——Rounded 档画圆角矩形（Qt Fusion 半径 2，
+             * qfusionstyle.cpp:1740/1745 `drawRoundedRect(..., 2.0, 2.0)`）、
+             * Triangular 档画 **Qt 的 10 点多边形**（qcommonstyle.cpp:
+             * 1894-1948 逐点复刻，见 xtabbar_triangularPolygon；含台阶点序、
+             * Antialiasing 与 N/S 的 0.5 竖移 / E/W 的 0.5 横移）。
+             * 底色**不按 documentMode 分档**：Qt 的样式/绘制层不消费该标志
+             * （独立 QTabBar 开关前后实测 0 像素差），视觉差异来自容器联动
+             * 的 expanding/drawBase。当前页保持 Highlight、其余用 Button。 */
+            {
+                uint32_t fill = isCur ? highlight : button;
+                if (xtabbar_isRoundedShape(bar)) {
+                    XPainter_setBrush(&painter, fill);
+                    XPainter_setPen(&painter, fill); /* 描边同色：只取填充轮廓。 */
+                    XPainter_drawRoundedRect(&painter, &tab,
+                                             XTABBAR_ROUND_RADIUS,
+                                             XTABBAR_ROUND_RADIUS);
+                } else {
+                    XPoint pts[10];
+                    if (xtabbar_triangularPolygon(bar, &tab, isCur, pts) == 10) {
+                        XPainter_save(&painter);
+                        XPainter_setBrush(&painter, fill);
+                        XPainter_setPen(&painter, fill);
+#if XPAINTER_RENDERHINT_ON
+                        XPainter_setRenderHint(&painter,
+                            XPainterRenderHint_Antialiasing, true);
+#endif /* XPAINTER_RENDERHINT_ON */
+                        /* Qt 在这里另有 `translate(0, 0.5)`（N/S）/
+                         * `translate(0.5, 0)`（E/W）（qcommonstyle.cpp:
+                         * 1917/1942）：那是 Qt 光栅器「描边坐标 = 像素
+                         * 中心」约定的补偿。本库整数光栅的坐标就是像素行
+                         * 的上边界（painterRound + 整数描边），0.5 平移是
+                         * 恒等映射，照抄反会把横/竖边多推一行 ⇒ 按
+                         * XFusionStyle.c:174-178 的既定口径以坐标本身等价
+                         * 承担（不调 XPainter_translate）。 */
+                        XPainter_drawPolygon(&painter, pts, 10,
+                                            XPainterFillRule_OddEven);
+                        XPainter_restore(&painter);
+                    } else {
+                        XPainter_fillRect(&painter, &tab, fill);
+                    }
+                }
+            }
             /* [P0-34] 形状贴边亮线（无样式回退按形状画「顶边」）。 */
-            xtabbar_drawShapeAccentEdge(&painter, bar, &tab, light);
+            xtabbar_drawShapeAccentEdge(&painter, bar, &tab, isCur, light);
             {
                 const char* rawText = bar->m_titles[i]
                     ? XString_toUtf8(bar->m_titles[i]) : NULL;
                 uint32_t textColor =
                     isCur ? highlightedText
                           : (bar->m_enabled[i] ? windowText : disabled);
-                /* [P3-58] 存了逐页文本色的普通页签用它（选中仍用
-                 * HighlightedText，禁用仍用 Disabled）。 */
-                if (!isCur && bar->m_enabled[i] && bar->m_tabTextColors &&
-                    bar->m_tabTextColors[i] != 0)
-                    textColor = bar->m_tabTextColors[i];
+                /* [Qt 6.8 对齐 2026-11-22] 已设逐页色的页签在**所有状态**
+                 * （含选中/禁用）都用该项色：Qt 把它写进 WindowText 的全部
+                 * 颜色组（qtabbar.cpp:154-155 / qpalette.cpp:129-137）。
+                 * 未设色页签保持上面的既有派生（选中 HighlightedText、
+                 * 禁用 Mid、普通 WindowText）。 */
+                if (tabColor != 0)
+                    textColor = tabColor;
                 if (vertical) {
                     /* [P0-01] 竖排 ±90° 旋转文本。 */
                     int cx = tab.x + tabH / 2;
@@ -1268,8 +1604,8 @@ static void VXTabBar_paintEvent(XWidget* self, XEvent* event)
                                           rawText, textColor);
                 }
             }
-            /* [P3-59/P3-60] 基线：drawBase 闸 + documentMode 不画 +
-             * 形状定贴边方位（P0-34）。 */
+            /* 基线：只由 drawBase 闸决定（形状定贴边方位，P0-34）；
+             * documentMode 不在绘制层消费（见 xtabbar_drawTabBaseLine 注）。 */
             xtabbar_drawTabBaseLine(&painter, bar, &tab, dark);
         }
         if (scrollMode) {
@@ -1357,6 +1693,20 @@ static void VXTabBar_timerEvent(XObject* object, XTimerEvent* event)
         XEvent_accept((XEvent*)event);
         return;
     }
+#if XWINDOWEVENT_ON
+    /* changeCurrentOnDrag 延迟切页（对标 qtabbar.cpp:2475-2482）：单发到期
+     * 即注销（本框架定时器为重复型，触发即 kill 防空转），把当前页切到
+     * DragMove 记录的悬停页签。 */
+    if (bar->m_switchTabTimerId != XTIMER_INVALID_ID &&
+        XTimerEvent_timerId(event) == bar->m_switchTabTimerId) {
+        int target = bar->m_switchTabCurrentIndex;
+        xtabbar_switchTabTimerStop(bar);
+        if (target >= 0 && target < bar->m_count)
+            XTabBar_setCurrentIndex(bar, target);
+        XEvent_accept((XEvent*)event);
+        return;
+    }
+#endif /* XWINDOWEVENT_ON */
     XEvent_ignore((XEvent*)event);
 }
 
@@ -1412,20 +1762,47 @@ static bool VXTabBar_event(XWidget* self, XEvent* event)
     return XWhatsThis_handleWidgetEvent(self, event);
 }
 
-static void VXTabBar_mousePressEvent(XWidget* self, XEvent* event)
+/** @brief 位置是否落在溢出态端部滚动按钮上（对标 QTabBar::mousePressEvent
+ *         的 isEventInCornerButtons，qtabbar.cpp:2125-2127：滚动按钮只有
+ *         在可见时才把命中区算作角按钮）。 */
+static bool xtabbar_isInScrollButtons(const XTabBar* self, const XPoint* pos)
 {
-    XTabBar* bar = (XTabBar*)self;
-    XMouseEvent* me;
+    int tW, cW, btnW, viewX, viewW, maxOff;
+    int primary;
+    if (!self || !pos ||
+        !xtabbar_scrollLayout(self, &tW, &cW, &btnW, &viewX, &viewW,
+                              &maxOff))
+        return false;
+    primary = xtabbar_isVertical(self) ? pos->y : pos->x;
+    return primary < btnW || primary >= viewX + viewW;
+}
+
+/** @brief 按压主体（对标 QTabBar::mousePressEvent，qtabbar.cpp:2122-2156）。
+ * @details 发射顺序与 Qt 逐条同构：
+ *          ① 滚动按钮区之外——**任意鼠标键**先发
+ *             `tabBarClicked(tabAt(pos))`（空白处 -1，qtabbar.cpp:2129-2132）；
+ *          ② 非左键到此为止（ignore，qtabbar.cpp:2134-2137）；
+ *          ③ 左键在滚动按钮区 → 步进 + 长按连发；
+ *          ④ 左键命中启用页签 → 移焦/拖拽起手/切页/露出。
+ *          双击路径复派本函数，正是 Qt `mouseDoubleClickEvent` 尾部
+ *          `mousePressEvent(event)` 的同构（qtabbar.cpp:2359）。
+ * @param bar 目标页签条。
+ * @param me 鼠标事件（按压或双击）。
+ * @return true = 事件应被接受；false = 忽略。 */
+static bool xtabbar_pressLogic(XTabBar* bar, XMouseEvent* me)
+{
     XPoint pos;
     int idx;
-    if (!bar || !event ||
-        XEvent_type(event) != XEVENT_TYPE_MOUSE_BUTTON_PRESS) return;
-    me = (XMouseEvent*)event;
-    if (XMouseEvent_button(me) != XMouseButton_LeftButton) {
-        XEvent_ignore(event);
-        return;
-    }
+    if (!bar || !me) return false;
     pos = XMouseEvent_position(me);
+    /* ① 任意键：滚动按钮区之外一律先发 tabBarClicked（可 -1）。 */
+    if (!xtabbar_isInScrollButtons(bar, &pos)) {
+        idx = xtabbar_tabAt(bar, &pos);
+        xtabbar_emitInt(bar, (size_t)XTabBar_tabBarClicked_signal(bar, idx),
+                        idx);
+    }
+    /* ② 非左键不参与按压/切页（Qt 先发信号后 ignore）。 */
+    if (XMouseEvent_button(me) != XMouseButton_LeftButton) return false;
     {
         /* 溢出态端部滚动按钮命中区（各 XTABBAR_SCROLL_BTN_W px）：
            按下先步进一个页签长；按住 350ms 后连发（§8.0g11，对标
@@ -1438,25 +1815,22 @@ static void VXTabBar_mousePressEvent(XWidget* self, XEvent* event)
             if (primary < btnW) {
                 xtabbar_scrollBy(bar, -xtabbar_scrollStep(bar));
                 xtabbar_scrollRepeatStart(bar, -1);
-                XEvent_accept(event);
-                return;
+                return true;
             }
             if (primary >= viewX + viewW) {
                 xtabbar_scrollBy(bar, xtabbar_scrollStep(bar));
                 xtabbar_scrollRepeatStart(bar, 1);
-                XEvent_accept(event);
-                return;
+                return true;
             }
         }
     }
     idx = xtabbar_tabAt(bar, &pos);
-    if (idx < 0) { XEvent_ignore(event); return; }
+    if (idx < 0) return false;
     /* [Qt 对齐 2026-11-11] tabsClosable 的关闭动作由每页真实 CloseButton
      * 子控件处理（Qt 同：QTabBarPrivate 经 setTabButton(RightSide, closeButton)
      * 挂真按钮，按钮点击发 tabCloseRequested 且不改当前页）；此处不再做
      * 「页签右侧 12px 命中区」判定——按钮子控件的命中先于本控件事件。 */
-    xtabbar_emitInt(bar, (size_t)XTabBar_tabBarClicked_signal(bar, idx), idx);
-    if (!bar->m_enabled[idx]) { XEvent_ignore(event); return; }
+    if (!bar->m_enabled[idx]) return false;
     /*
      * 点击移焦（隔夜台账猎获④：此前点击页签焦点原位）。对标 Qt
      * 通用点击移焦：QApplicationPrivate::giveFocusAccordingToFocusPolicy
@@ -1467,8 +1841,8 @@ static void VXTabBar_mousePressEvent(XWidget* self, XEvent* event)
      * NoFocus 子控件（qtabbar.cpp:380-382 CloseButton 同款）与
      * 非命中区，禁用控件不收鼠标事件。
      */
-    if (XWidget_focusPolicy(self) != XWidgetFocusPolicy_NoFocus)
-        XWidget_setFocus_2(self, XFocusReason_Mouse);
+    if (XWidget_focusPolicy((XWidget*)bar) != XWidgetFocusPolicy_NoFocus)
+        XWidget_setFocus_2((XWidget*)bar, XFocusReason_Mouse);
     if (bar->m_movable) {
         /* 拖拽换位起手：记录起始页签与按下位置（move 阶段跨页签即换位）。
          * [P3-61] 拖拽期收逐页提示（对标 Qt 拖动隐藏 tooltip）。 */
@@ -1484,8 +1858,19 @@ static void VXTabBar_mousePressEvent(XWidget* self, XEvent* event)
         (void)old;
     }
     xtabbar_ensureVisible(bar, idx); /* 点击切换后自动露出目标页签。 */
-    XWidget_update(self);
-    XEvent_accept(event);
+    XWidget_update((XWidget*)bar);
+    return true;
+}
+
+static void VXTabBar_mousePressEvent(XWidget* self, XEvent* event)
+{
+    XTabBar* bar = (XTabBar*)self;
+    if (!bar || !event ||
+        XEvent_type(event) != XEVENT_TYPE_MOUSE_BUTTON_PRESS) return;
+    if (xtabbar_pressLogic(bar, (XMouseEvent*)event))
+        XEvent_accept(event);
+    else
+        XEvent_ignore(event);
 }
 
 /* ==================== 逐页提示悬停弹出（P3-61 / P0-35 消费端） ========== */
@@ -1515,7 +1900,8 @@ static void xtabbar_hoverUpdate(XTabBar* bar, int index)
         XToolTip_hideText(); /* 换到无提示页：收起旧提示。 */
         return;
     }
-    if (!XTabBar_tabRect(bar, index, &tab)) return;
+    tab = XTabBar_tabRect(bar, index);
+    if (XRect_isNull(&tab)) return;
     origin.x = tab.x;
     origin.y = tab.y;
     origin = XWidget_mapToGlobal((XWidget*)bar, &origin);
@@ -1569,6 +1955,88 @@ static void VXTabBar_leaveEvent(XWidget* self, XEvent* event)
     if (bar) xtabbar_hoverReset(bar);
     if (event) XEvent_accept(event);
 }
+
+#if XWINDOWEVENT_ON
+/* ==================== changeCurrentOnDrag：拖放悬停切页 ====================
+ * 对标 Qt 6.8 QTabBar::event 的 DragEnter/DragMove/DragLeave/Drop 分支
+ * （qtabbar.cpp:1750-1771）与 timerEvent 的 switchTabTimerId 分支
+ * （:2475-2482）。Qt 口径：
+ *   - DragEnter：changeCurrentOnDrag 开 ⇒ accept（表明愿作拖放靶）；
+ *   - DragMove：命中启用页签且与待切不同 ⇒ 重置延迟定时器；随后 event->
+ *     ignore()（本视图不接拖放内容，只借拖动切当前页）；
+ *   - DragLeave/Drop：撤销待切（kill 定时器）；
+ *   - 定时器到期（SH_TabBar_ChangeCurrentDelay，Qt Fusion=500ms）⇒
+ *     setCurrentIndex(待切页)。
+ * 注意 Qt 的 note：须另置 acceptDrops=true 才生效（拖放事件才会投到本条）。
+ * 本框架 XWidget_dispatchDragDropEvent 沿父链找 m_acceptDrops 靶，同口径。
+ */
+
+/** @brief 撤销 changeCurrentOnDrag 待切（幂等；对标 killSwitchTabTimer）。 */
+static void xtabbar_switchTabTimerStop(XTabBar* bar)
+{
+    if (!bar || bar->m_switchTabTimerId == XTIMER_INVALID_ID) return;
+    XObject_killTimer((XObject*)bar, bar->m_switchTabTimerId);
+    bar->m_switchTabTimerId = XTIMER_INVALID_ID;
+    bar->m_switchTabCurrentIndex = -1;
+}
+
+static void VXTabBar_dragEnterEvent(XWidget* self, XEvent* event)
+{
+    XTabBar* bar = (XTabBar*)self;
+    if (!bar || !event) return;
+    if (bar->m_changeCurrentOnDrag)
+        XEvent_accept(event);
+    else
+        XEvent_ignore(event);
+}
+
+static void VXTabBar_dragMoveEvent(XWidget* self, XEvent* event)
+{
+    XTabBar* bar = (XTabBar*)self;
+    XPoint pos;
+    int tabIndex;
+    if (!bar || !event || XEvent_type(event) != XEVENT_TYPE_DRAG_MOVE) return;
+    if (bar->m_changeCurrentOnDrag) {
+        pos = XDropEvent_position((const XDropEvent*)event);
+        tabIndex = xtabbar_tabAt(bar, &pos);
+        if (XTabBar_isTabEnabled(bar, tabIndex) &&
+            bar->m_switchTabCurrentIndex != tabIndex) {
+            XStyle* style;
+            int delay;
+            xtabbar_switchTabTimerStop(bar); /* 撤旧表（重置待切索引）。 */
+            bar->m_switchTabCurrentIndex = tabIndex;
+            style = XWidget_style((const XWidget*)bar);
+            delay = style ? XStyle_styleHint_base(
+                                style, XStyleSH_TabBar_ChangeCurrentDelay,
+                                NULL, (const XWidget*)bar) : 0;
+            if (delay < 0) delay = 0;
+            bar->m_switchTabTimerId = XObject_startTimer(
+                (XObject*)bar, (uint64_t)delay, XTimerType_CoarseTimer);
+            if (bar->m_switchTabTimerId == XTIMER_INVALID_ID)
+                bar->m_switchTabCurrentIndex = -1; /* 注册失败不留悬空待切。 */
+        }
+        XEvent_ignore(event); /* Qt 同：只借拖动切页，不接拖放内容。 */
+    } else {
+        XEvent_ignore(event);
+    }
+}
+
+static void VXTabBar_dragLeaveEvent(XWidget* self, XEvent* event)
+{
+    XTabBar* bar = (XTabBar*)self;
+    if (!bar || !event) return;
+    xtabbar_switchTabTimerStop(bar);
+    XEvent_ignore(event); /* Qt 同：DragLeave 不 accept。 */
+}
+
+static void VXTabBar_dropEvent(XWidget* self, XEvent* event)
+{
+    XTabBar* bar = (XTabBar*)self;
+    if (!bar || !event) return;
+    xtabbar_switchTabTimerStop(bar);
+    XEvent_ignore(event); /* Qt 同：Drop 不接内容，撤销待切。 */
+}
+#endif /* XWINDOWEVENT_ON */
 
 static void VXTabBar_mouseReleaseEvent(XWidget* self, XEvent* event)
 {
@@ -1640,17 +2108,20 @@ static void VXTabBar_copy(XTabBar* self, const XTabBar* other)
                                                      (const XWidget*)other);
     for (i = 0; i < other->m_count; ++i)
         XTabBar_addTab(self, other->m_titles[i]);
-    /* 逐项文本承载字段随 copy 同步（init 已置空，此处按源填充）。 */
+    /* 逐项文本承载字段随 copy 同步（init 已置空，此处按源填充）。
+     * 无障碍名走 raw 写入：拷贝不是 QTabBar 语义（Qt 的 QTabBar 不可拷贝），
+     * 不该对新建对象派发 NameChanged 事件。 */
     for (i = 0; i < other->m_count; ++i) {
         if (other->m_tabAccessibleNames && other->m_tabAccessibleNames[i])
-            XTabBar_setAccessibleTabName(self, i,
-                                         other->m_tabAccessibleNames[i]);
+            xtabbar_setAccessibleTabNameRaw(self, i,
+                                            other->m_tabAccessibleNames[i]);
         if (other->m_tabWhatsThis && other->m_tabWhatsThis[i])
             XTabBar_setTabWhatsThis(self, i, other->m_tabWhatsThis[i]);
     }
     self->m_currentIndex = other->m_currentIndex;
     self->m_tabsClosable = other->m_tabsClosable;
     self->m_movable = other->m_movable;
+    self->m_changeCurrentOnDrag = other->m_changeCurrentOnDrag;
     self->m_usesScrollButtons = other->m_usesScrollButtons;
     self->m_scrollOffset = other->m_scrollOffset;
     /* 图标尺寸（QSize 两轴）随 copy 同步（此前单值口径亦未搬）。 */
@@ -1805,6 +2276,7 @@ static void VXTabBar_move(XTabBar* self, XTabBar* other)
     other->m_currentIndex = -1;
     self->m_tabsClosable = other->m_tabsClosable;
     self->m_movable = other->m_movable;
+    self->m_changeCurrentOnDrag = other->m_changeCurrentOnDrag;
     self->m_usesScrollButtons = other->m_usesScrollButtons;
     self->m_scrollOffset = other->m_scrollOffset;
     /* 图标尺寸（QSize 两轴）随 move 转移，源侧归零（默认 16×16）。 */
@@ -1814,6 +2286,7 @@ static void VXTabBar_move(XTabBar* self, XTabBar* other)
     other->m_iconSizeH = 0;
     other->m_tabsClosable = false;
     other->m_movable = false;
+    other->m_changeCurrentOnDrag = false;
     other->m_scrollOffset = 0;
     /* 悬停索引是瞬态交互态：接管侧复位为无（源侧随 releaseTabs 收尾）。 */
     self->m_hoverIndex = -1;
@@ -1827,6 +2300,9 @@ static void VXTabBar_deinit(XTabBar* self)
 {
     if (!self) return;
     xtabbar_scrollRepeatStop(self); /* §8.0g11：析构停连发定时器。 */
+#if XWINDOWEVENT_ON
+    xtabbar_switchTabTimerStop(self); /* changeCurrentOnDrag：析构撤待切表。 */
+#endif
     xtabbar_hoverReset(self); /* [P3-61] 析构收悬停提示（载荷已深拷贝）。 */
     xtabbar_releaseTabs(self);
     XClass_Deinit_Parent(XWidget, (XWidget*)self);
@@ -1911,6 +2387,13 @@ XVtable* XTabBar_class_init(void)
     XVTABLE_OVERLOAD_DEFAULT(EXWidget_MouseDoubleClickEvent, VXTabBar_mouseDoubleClickEvent);
     XVTABLE_OVERLOAD_DEFAULT(EXWidget_LeaveEvent, VXTabBar_leaveEvent);
     XVTABLE_OVERLOAD_DEFAULT(EXWidget_WheelEvent, VXTabBar_wheelEvent);
+#if XWINDOWEVENT_ON
+    /* changeCurrentOnDrag：拖放悬停切页（对标 qtabbar.cpp:1750-1771）。 */
+    XVTABLE_OVERLOAD_DEFAULT(EXWidget_DragEnterEvent, VXTabBar_dragEnterEvent);
+    XVTABLE_OVERLOAD_DEFAULT(EXWidget_DragMoveEvent, VXTabBar_dragMoveEvent);
+    XVTABLE_OVERLOAD_DEFAULT(EXWidget_DragLeaveEvent, VXTabBar_dragLeaveEvent);
+    XVTABLE_OVERLOAD_DEFAULT(EXWidget_DropEvent, VXTabBar_dropEvent);
+#endif
     XVTABLE_OVERLOAD_DEFAULT(EXWidget_ChangeEvent, VXTabBar_changeEvent);
     /* [§B13] 页签级帮助事件（QueryWhatsThis/WhatsThis → 页签文本）。 */
     XVTABLE_OVERLOAD_DEFAULT(EXObject_Event, VXTabBar_event);
@@ -2003,6 +2486,8 @@ void XTabBar_init(XTabBar* self, XWidget* parent, XWidgetFlags flags)
     self->m_iconSizeW = 0; /* 0 = 默认宽（getter 返回 16，样式 PM 口径） */
     self->m_iconSizeH = 0; /* 0 = 默认高（同上；QSize 逐轴缺省） */
     self->m_changeCurrentOnDrag = false;
+    self->m_switchTabTimerId = XTIMER_INVALID_ID;
+    self->m_switchTabCurrentIndex = -1;
     self->m_usesScrollButtons = true; /* 对标 QTabBar 默认 true。 */
     self->m_scrollOffset = 0;
     self->m_scrollRepeatDir = 0;     /* §8.0g11 连发状态显式复位。 */
@@ -2023,6 +2508,11 @@ void XTabBar_init(XTabBar* self, XWidget* parent, XWidgetFlags flags)
     /* 悬停外观 opt-in：页签绘制按 State_MouseOver 出悬停高亮，
      * ENTER/LEAVE 须标脏自矩形（对标 Qt polish 的 WA_Hover 收口）。 */
     XWidget_setAttribute((XWidget*)self, XWidgetAttribute_Hover, true);
+#if XWINDOW_ON && XACCESSIBLE_ON
+    /* [页签无障碍 2026-11-28] 注册页签子对象提供者（类型级、幂等）：
+     * 平台后端据此把每页当子对象公开（详见本文件「页签无障碍子对象」段）。 */
+    xtabbar_a11yInstall();
+#endif
 }
 
 XTabBar* XTabBar_create_ex(XMemoryType memory, XWidget* parent,
@@ -2327,6 +2817,25 @@ void XTabBar_setCurrentIndex(XTabBar* self, int index)
     if (self->m_lastTabs && old >= 0 && old < self->m_capacity)
         self->m_lastTabs[index] = (int16_t)old;
     xtabbar_ensureVisible(self, index); /* 切换后自动露出（对标 ensureVisible）。 */
+#if XWINDOW_ON && XACCESSIBLE_ON
+    /* [页签无障碍 2026-11-28][isActive 闸 2026-11-29] 对标 QTabBar::
+     * setCurrentIndex 的无障碍块（qtabbar.cpp:1428-1438）：
+     * `if (QAccessible::isActive()) { if (hasFocus()) {…Focus} …Selection }`
+     * —— 整块先过 QAccessible::isActive() 闸（本框架
+     * XPlatformAccessibility_isDispatchActive，qaccessible.cpp:859-863 的
+     * 调用口径），未激活（无读屏器/测试未显式激活）**零派发**；激活时：
+     *   ① 有焦点时先发 Focus（`focusEvent.setChild(index)`）；
+     *   ② 再发 Selection（`selectionEvent.setChild(index)`）。
+     * 两条事件都必须带 per-tab 子槽位——只发控件自身的全局事件时，读屏器
+     * 无法把「选中变了」落到具体页签上。 */
+    if (XPlatformAccessibility_isDispatchActive()) {
+        if (XWidget_hasFocus((XWidget*)self))
+            XPlatformAccessibility_notifyWidgetChild(XAccessibleEvent_Focus,
+                                                     (XWidget*)self, index);
+        XPlatformAccessibility_notifyWidgetChild(XAccessibleEvent_Selection,
+                                                 (XWidget*)self, index);
+    }
+#endif
     xtabbar_emitInt(self, (size_t)XTabBar_currentChanged_signal(self, index), index);
     XWidget_update((XWidget*)self);
 }
@@ -2354,6 +2863,11 @@ void XTabBar_setTabText(XTabBar* self, int index, const XString* text)
     xtabbar_layoutButtons(self);
     XTabBar_tabLayoutChange_base(self);
     XWidget_update((XWidget*)self);
+    /* [2026-11-22 Qt 对齐] QTabBar::setTabText → QTabBarPrivate::refresh()
+     * （qtabbar.cpp:1189-1201 → :823-843）尾部 `q->updateGeometry()`：
+     * 页签宽变化必须通知父布局重算（此前只 update ⇒ 容器/外部布局
+     * 仍按旧首选尺寸）。 */
+    XWidget_updateGeometry((XWidget*)self);
 }
 void XTabBar_setTabText_2(XTabBar* self, int index, const char* text)
 {
@@ -2364,6 +2878,8 @@ void XTabBar_setTabText_2(XTabBar* self, int index, const char* text)
     xtabbar_layoutButtons(self);
     XTabBar_tabLayoutChange_base(self);
     XWidget_update((XWidget*)self);
+    /* 同主版本：refresh() 尾部 updateGeometry（qtabbar.cpp:842）。 */
+    XWidget_updateGeometry((XWidget*)self);
 }
 
 bool XTabBar_isTabEnabled(const XTabBar* self, int index)
@@ -2489,15 +3005,19 @@ void* XTabBar_tabMoved_signal(XTabBar* self, int from, int to)
 /* ==================== Task 2.2：外观/几何/项属性 ==================== */
 
 /** @brief 设置文档模式（对标 QTabBar::setDocumentMode；缺省 false）。
- * @details [P3-60] 开启后无样式回退路径按文档模式绘制：不画每页基线、
- *          非当前页底填充用 Base（Qt 文档模式淡底口径）；样式路径的
- *          documentMode 选项目前由 B2 串行交付（XStyleOption 扁平位 +
- *          XCommonStyle 分支）。 */
+ * @details [2026-11-18 Qt 6.8 订正] 页签条的**绘制层不消费**该标志：
+ *          Qt 的 QTabBar::paintEvent 只判 `d->drawBase`（qtabbar.cpp:1825），
+ *          QCommonStyle/QFusionStyle 的 CE_TabBarTabShape 也没有 documentMode
+ *          分支；本机 Qt 6.8.0 + Fusion offscreen 探针实测独立 QTabBar
+ *          开关前后 **0 像素差**。该属性只作为样式选项字段下发
+ *          （`option->documentMode = documentMode`，qtabbar.cpp:161，供
+ *          QSS 伪状态/派生样式消费），视觉差异由容器
+ *          XTabWidget_setDocumentMode 的 expanding/drawBase 联动产生。 */
 void XTabBar_setDocumentMode(XTabBar* self, bool enable)
 {
     if (!self || self->m_documentMode == (enable ? 1u : 0u)) return;
     self->m_documentMode = enable ? 1u : 0u;
-    XWidget_update((XWidget*)self); /* [P3-60] 纯绘制开关 ⇒ 标脏。 */
+    XWidget_update((XWidget*)self); /* 选项字段变化 ⇒ 标脏（样式/派生可能消费）。 */
 }
 bool XTabBar_documentMode(const XTabBar* self)
 { return self ? self->m_documentMode : false; }
@@ -2610,6 +3130,26 @@ void XTabBar_setShape(XTabBar* self, int shape)
 int XTabBar_shape(const XTabBar* self)
 { return self ? self->m_shape : 0; }
 
+int XTabBar_shapeFromTabShapePosition(int tabShape, int tabPosition)
+{
+    /* 对标 Qt 6.8.3 qtabwidget.cpp:1421-1435
+     * `_q_tb_tabBarShapeFrom(QTabWidget::TabShape, QTabWidget::TabPosition)`：
+     *   rounded = (shape == Rounded)
+     *   North/South/West/East → Rounded/Triangular + 方位；非法方位 →
+     *   RoundedNorth（即使 shape=Triangular 也回落 0，Qt 原文如此）。
+     * 编号：QTabBar::Shape RoundedNorth=0..TriangularEast=7；
+     * QTabWidget::TabShape Rounded=0/Triangular=1；
+     * QTabWidget::TabPosition North=0/South=1/West=2/East=3。 */
+    int base = (tabShape == 1) ? 4 : 0; /* Triangular : Rounded */
+    switch (tabPosition) {
+    case 0: return base;     /* North */
+    case 1: return base + 1; /* South */
+    case 2: return base + 2; /* West */
+    case 3: return base + 3; /* East */
+    default: return 0;       /* 非法方位 → RoundedNorth（Qt 同）。 */
+    }
+}
+
 void XTabBar_setIconSize(XTabBar* self, int size)
 {
     /* 旧单值入口：方边语义（宽=高）委托二维重载。 */
@@ -2681,18 +3221,28 @@ int XTabBar_selectionBehaviorOnRemove(const XTabBar* self)
 }
 
 void XTabBar_setChangeCurrentOnDrag(XTabBar* self, bool enable)
-{ if (self) self->m_changeCurrentOnDrag = enable; }
+{
+    if (!self) return;
+    self->m_changeCurrentOnDrag = enable;
+#if XWINDOWEVENT_ON
+    if (!enable) xtabbar_switchTabTimerStop(self); /* Qt :2774 同款撤销。 */
+#endif
+}
 bool XTabBar_changeCurrentOnDrag(const XTabBar* self)
 { return self ? self->m_changeCurrentOnDrag : false; }
 
-bool XTabBar_tabRect(const XTabBar* self, int index, XRect* out)
+XRect XTabBar_tabRect(const XTabBar* self, int index)
 {
     int tW, cW, btnW, viewX, viewW, maxOff;
     int w;
     int x;
-    if (!self || !out || index < 0 || index >= self->m_count) return false;
+    XRect out;
+    /* [按值返回 2026-11-25] 无效（self/索引/布局缓存）⇒ 零矩形；调用方以
+     * !XRect_isNull 判「取得几何」（合法页签高恒 >= 24，不会混淆）。 */
+    XRect_init(&out, 0, 0, 0, 0);
+    if (!self || index < 0 || index >= self->m_count) return out;
     xtabbar_ensureLayout((XTabBar*)self);
-    if (!self->m_tabWidths) return false;
+    if (!self->m_tabWidths) return out;
     w = (int)self->m_tabWidths[index];
     if (xtabbar_isVertical(self)) {
         /* [P0-01] 竖排：沿 y 累计（含滚动偏移），截面宽 = 页签厚
@@ -2701,24 +3251,24 @@ bool XTabBar_tabRect(const XTabBar* self, int index, XRect* out)
                                  &maxOff)) {
             x = xtabbar_tabScreenX(self, index, viewX,
                                    xtabbar_effOffset(self, maxOff));
-            XRect_init(out, 0, x, xtabbar_tabHeight(self), w);
-            return true;
+            XRect_init(&out, 0, x, xtabbar_tabHeight(self), w);
+            return out;
         }
         x = xtabbar_tabLeftAt(self, index);
-        XRect_init(out, 0, x, xtabbar_tabHeight(self), w);
-        return true;
+        XRect_init(&out, 0, x, xtabbar_tabHeight(self), w);
+        return out;
     }
     if (xtabbar_scrollLayout(self, &tW, &cW, &btnW, &viewX, &viewW,
                              &maxOff)) {
         /* 滚动模式：返回视口内实际矩形（含偏移；越界页签可为负 x）。 */
         x = xtabbar_tabScreenX(self, index, viewX,
                                xtabbar_effOffset(self, maxOff));
-        XRect_init(out, x, 0, w, xtabbar_tabHeight(self));
-        return true;
+        XRect_init(&out, x, 0, w, xtabbar_tabHeight(self));
+        return out;
     }
     x = xtabbar_tabLeftAt(self, index);
-    XRect_init(out, x, 0, w, xtabbar_tabHeight(self));
-    return true;
+    XRect_init(&out, x, 0, w, xtabbar_tabHeight(self));
+    return out;
 }
 
 int XTabBar_tabAt(const XTabBar* self, const XPoint* pos)
@@ -2727,7 +3277,7 @@ int XTabBar_tabAt(const XTabBar* self, const XPoint* pos)
 }
 
 /* [P2-54] XTabBar_tabWidth 已删（X 扩展、Qt 无公共对应）：等价
- * XTabBar_tabRect(self,0,&r) → r.width，调用点见 XTabBar.h 过渡别名注。 */
+ * XTabBar_tabRect(self,0).width，调用点见 XTabBar.h 过渡别名注。 */
 
 int XTabBar_tabHeight(const XTabBar* self)
 {
@@ -2739,21 +3289,54 @@ int XTabBar_tabHeight(const XTabBar* self)
  * [P2-56] XTabBar_isEmpty 已删：与 XTabBar_count(self)==0 完全等价
  * （NULL 时 count 返回 0，同判空）。 */
 
+/** @brief 页签当前是否真有图标占位。
+ * @details 判据与 tabSizeHint 同源（qtabbar.cpp:1594-1600：`tab->icon`
+ *          非空才加图标宽）——本库以「非 NULL 且非空路径」为有图标；
+ *          空路径与 NULL 同样视为无图标（不占宽）。 */
+static bool xtabbar_tabIconPresent(const XTabBar* self, int index)
+{
+    const char* path;
+    if (!self || index < 0 || index >= self->m_count || !self->m_tabIcons ||
+        !self->m_tabIcons[index])
+        return false;
+    path = XString_toUtf8(self->m_tabIcons[index]);
+    return path && path[0] != '\0';
+}
+
 void XTabBar_setTabIcon(XTabBar* self, int index, const XString* path)
 {
     XString* repl;
+    bool hadIcon;
+    bool hasIcon;
+    XRect tabRect;
     if (!self || index < 0 || index >= self->m_count || !self->m_tabIcons)
         return;
+    hadIcon = xtabbar_tabIconPresent(self, index);
     repl = path ? XString_create_copy(path) : NULL;
     if (path && !repl) return;
     if (self->m_tabIcons[index]) XClassDelete(self->m_tabIcons[index]);
     self->m_tabIcons[index] = repl;
-    /* 图标占位影响自然宽 ⇒ 重排（Qt setTabIcon → refresh/layoutTabs）。 */
+    hasIcon = xtabbar_tabIconPresent(self, index);
+    /* [2026-11-22 Qt 对齐] QTabBar::setTabIcon 的 simpleIconChange
+     * （qtabbar.cpp:1249-1260）：**新旧都非空** ⇒ 图标占位宽不变，只
+     * `update(tabRect(index))` 重画该页签；不重排、不刷尺寸提示、不
+     * updateGeometry。 */
+    if (hadIcon && hasIcon) {
+        tabRect = XTabBar_tabRect(self, index);
+        if (!XRect_isNull(&tabRect))
+            XWidget_updateRect((XWidget*)self, &tabRect);
+        else
+            XWidget_update((XWidget*)self);
+        return;
+    }
+    /* 图标有无发生变化 ⇒ refresh()：重排 + 尺寸提示 + update +
+     * updateGeometry（qtabbar.cpp:1255-1257 → :823-843）。 */
     xtabbar_invalidateLayout(self);
     xtabbar_updateSizeHint((XTabBar*)self);
     xtabbar_layoutButtons(self);
     XTabBar_tabLayoutChange_base(self);
     XWidget_update((XWidget*)self);
+    XWidget_updateGeometry((XWidget*)self);
 }
 
 void XTabBar_setTabIcon_2(XTabBar* self, int index, const char* path)
@@ -2782,9 +3365,14 @@ const char* XTabBar_tabIcon_2(const XTabBar* self, int index)
 }
 
 /** @brief 设置页签文本色（对标 QTabBar::setTabTextColor）。
- * @details [P3-58] 存色即生效：绘制路径（样式选项 m_textColor 与无样式
- *          回退）在**普通态**用它（选中页签仍用常规选中文本色，禁用仍
- *          用 Disabled 色）；0=恢复调色板决定。 */
+ * @details [P3-58 / Qt 6.8 对齐 2026-11-22] 存色即生效，且**对所有状态**
+ *          生效：普通/选中/禁用页签都取该项色（Qt 的 initBasicStyleOption
+ *          把 tab.textColor 写进 palette 的 foregroundRole() = WindowText，
+ *          且 setColor 覆盖全部颜色组，qtabbar.cpp:154-155 /
+ *          qpalette.cpp:129-137）。绘制路径：非当前页照旧下发扁平
+ *          m_textColor（XCommonStyle 标签绘制优先消费），所有已设色页按
+ *          Qt 原文把该项色写进选项 palette 的 WindowText role（覆盖全部
+ *          颜色组）；0=恢复调色板派生（未设色项不被覆盖）。 */
 void XTabBar_setTabTextColor(XTabBar* self, int index, uint32_t color)
 {
     if (!self || index < 0 || index >= self->m_count || !self->m_tabTextColors)
@@ -2878,8 +3466,279 @@ const char* XTabBar_tabWhatsThis_2(const XTabBar* self, int index)
     return s ? XString_toUtf8(s) : "";
 }
 
-void XTabBar_setAccessibleTabName(XTabBar* self, int index,
-                                  const XString* name)
+/* ==================== 页签无障碍子对象（对标 Qt 6.8 QAccessibleTabBar） ======
+ * Qt 6.8 的页签条无障碍模型（widgets/accessible/complexwidgets.cpp:48-270）：
+ *   · 页签条自身是 PageTabList，childCount() = count + 2（页签 + 左右滚动
+ *     按钮，:250-254；两个按钮是构造期就建好的 QToolButton，只在溢出时
+ *     show，:366-388）；
+ *   · 第 i 个页签是 QAccessibleTabButton（:57-160）：role=PageTab、
+ *     text(Name)=accessibleTabName(i)，为空则回落 qt_accStripAmp(tabText(i))
+ *     （:110-124）、text(Description)=tabToolTip(i)、text(Help)=
+ *     tabWhatsThis(i)、rect=页签全局矩形（mapToGlobal(tabRect(i))，:89-94）、
+ *     state=父状态 + selectable + (focused=selected=「是当前页」，:79-86）、
+ *     press 动作 ⇒ setCurrentIndex(i)（:152-157）；
+ *   · 页签条自身的 text(Name) = 当前页的 accessibleName（空则剥离 & 的
+ *     tabText，:256-269）。
+ * 本框架的可访问节点（XAccessible）只覆盖「应用根→窗口→控件」三层
+ * （XAccessible.h 不在本波改动范围），控件内子对象改由本文件实现
+ * XAccessibleChildProvider 契约（XPlatformAccessibility.h 的
+ * childCount/childInfo/pressChild）：平台后端拿到控件节点后把页签当
+ * **子对象**公开（posix 的 AT-SPI 会为每个页签发独立的对象路径与
+ * PropertyChange:accessible-name 信号），而不是「只存一个字符串」。
+ * ========================================================================= */
+#if XWINDOW_ON && XACCESSIBLE_ON
+
+/** @brief 第一个助记符 '&' 的下标（对标 qt_accAmpIndex，
+ *         qaccessiblewidget.cpp:66-92）：跳过 "&&"，尾部孤立 '&' 不算。 */
+static int xtabbar_a11yAmpIndex(const char* text, size_t length)
+{
+    size_t fa = 0;
+    if (!text) return -1;
+    while (fa < length) {
+        if (text[fa] != '&') { ++fa; continue; }
+        ++fa;
+        if (fa < length && text[fa] == '&') { ++fa; continue; }
+        if (fa < length) return (int)(fa - 1);
+        return -1;
+    }
+    return -1;
+}
+
+/** @brief 剥离助记符（对标 qt_accStripAmp，qaccessiblewidget.cpp:95-103）：
+ *  去掉一个助记符 '&'，再把 "&&" 折成 '&'。返回**新建** XString（调用方
+ *  XClassDelete）；入参 NULL 返回 NULL。 */
+static XString* xtabbar_a11yStripAmp(const XString* text)
+{
+    const char* src;
+    char* buf;
+    size_t length;
+    size_t i;
+    size_t out = 0;
+    int ampIndex;
+    XString* result;
+    if (!text) return NULL;
+    src = XString_toUtf8(text);
+    if (!src) return NULL;
+    length = strlen(src);
+    ampIndex = xtabbar_a11yAmpIndex(src, length);
+    buf = (char*)XMalloc_System(length + 1);
+    if (!buf) return NULL;
+    for (i = 0; i < length; ++i) {
+        if ((int)i == ampIndex) continue;               /* 助记符标记：去掉。 */
+        if (src[i] == '&' && i + 1 < length && src[i + 1] == '&') {
+            buf[out++] = '&';                           /* "&&" 折成 '&'。 */
+            ++i;
+            continue;
+        }
+        buf[out++] = src[i];
+    }
+    buf[out] = '\0';
+    result = XString_create_utf8(buf);
+    XFree_System(buf);
+    return result;
+}
+
+/** @brief 本控件是否由页签子对象提供者建模（qobject_cast 语义：含派生类）。 */
+static bool xtabbar_a11ySupports(const XWidget* widget)
+{
+    return widget && XObject_isA_class((const XObject*)widget,
+                                       XTabBar_class_init());
+}
+
+/** @brief 子槽位数（对标 QAccessibleTabBar::childCount：页签 + 2 个滚动按钮）。 */
+static int xtabbar_a11yChildCount(const XWidget* widget)
+{
+    const XTabBar* self = (const XTabBar*)widget;
+    if (!self) return 0;
+    return self->m_count + 2;
+}
+
+/** @brief 页签的全局矩形（对标 QAccessibleTabButton::rect：mapToGlobal(tabRect)）。 */
+static bool xtabbar_a11yTabRect(const XTabBar* self, int index, XRect* out)
+{
+    XRect local;
+    XPoint origin;
+    if (!self || !out) return false;
+    local = XTabBar_tabRect(self, index);
+    if (XRect_isNull(&local)) return false;
+    origin.x = local.x;
+    origin.y = local.y;
+    origin = XWidget_mapToGlobal((XWidget*)self, &origin);
+    out->x = origin.x;
+    out->y = origin.y;
+    out->width = local.width;
+    out->height = local.height;
+    return true;
+}
+
+/** @brief 滚动按钮子槽位的全局矩形（Qt 的 leftB/rightB 各占条的一端，
+ *         主轴 XTABBAR_SCROLL_BTN_W、全截面；未溢出时与 Qt 一样「存在但
+ *         隐藏」，几何仍按端部按钮区给出）。 */
+static bool xtabbar_a11yScrollRect(const XTabBar* self, bool left, XRect* out)
+{
+    int tW, cW, btnW, viewX, viewW, maxOff;
+    int barLen;
+    int crossLen;
+    XPoint origin;
+    if (!self || !out) return false;
+    barLen = xtabbar_isVertical(self) ? XWidget_height((const XWidget*)self)
+                                      : XWidget_width((const XWidget*)self);
+    crossLen = xtabbar_isVertical(self) ? XWidget_width((const XWidget*)self)
+                                        : XWidget_height((const XWidget*)self);
+    if (barLen < 1) barLen = 1;
+    btnW = XTABBAR_SCROLL_BTN_W;
+    if (xtabbar_scrollLayout(self, &tW, &cW, &btnW, &viewX, &viewW, &maxOff)) {
+        (void)tW; (void)cW; (void)viewX; (void)viewW; (void)maxOff;
+        /* 溢出态：按钮区宽由布局给出（端部 btnW 宽，与绘制同源）。 */
+    }
+    if (xtabbar_isVertical(self)) {
+        XRect_init(out, 0, left ? 0 : barLen - btnW, crossLen, btnW);
+    } else {
+        XRect_init(out, left ? 0 : barLen - btnW, 0, btnW, crossLen);
+    }
+    origin.x = out->x;
+    origin.y = out->y;
+    origin = XWidget_mapToGlobal((XWidget*)self, &origin);
+    out->x = origin.x;
+    out->y = origin.y;
+    return true;
+}
+
+/** @brief 滚动按钮当前是否可步进（未溢出 ⇒ 不可用，对应 Qt 的 hide）。 */
+static bool xtabbar_a11yScrollUsable(const XTabBar* self, bool left)
+{
+    int tW, cW, btnW, viewX, viewW, maxOff;
+    int offset;
+    if (!self) return false;
+    if (!xtabbar_scrollLayout(self, &tW, &cW, &btnW, &viewX, &viewW, &maxOff))
+        return false;
+    offset = xtabbar_effOffset(self, maxOff);
+    return left ? (offset > 0) : (offset < maxOff);
+}
+
+/** @brief 子槽位快照（对标 QAccessibleTabButton 的 text/rect/state 三面）。 */
+static bool xtabbar_a11yChildInfo(const XWidget* widget, int index,
+                                  XAccessibleChildInfo* info)
+{
+    const XTabBar* self = (const XTabBar*)widget;
+    XAccessibleState base = 0;
+    XRect rect;
+    if (!self || !info || index < 0) return false;
+    XMemset(info, 0, sizeof(*info));
+    info->index = index;
+    info->role = XAccessibleChildRole_None;
+    if (self->m_base.m_accessible)
+        base = XAccessible_state(self->m_base.m_accessible);
+    if (index < self->m_count) {
+        const XString* name = XTabBar_accessibleTabName(self, index);
+        info->role = XAccessibleChildRole_PageTab;
+        if (name) info->name = XString_create_copy(name);
+        else if (self->m_titles && self->m_titles[index])
+            info->name = xtabbar_a11yStripAmp(self->m_titles[index]);
+        if (self->m_tabToolTips && self->m_tabToolTips[index])
+            info->description =
+                XString_create_copy(self->m_tabToolTips[index]);
+        if (self->m_tabWhatsThis && self->m_tabWhatsThis[index])
+            info->help = XString_create_copy(self->m_tabWhatsThis[index]);
+        if (xtabbar_a11yTabRect(self, index, &rect)) {
+            info->x = rect.x;
+            info->y = rect.y;
+            info->width = rect.width;
+            info->height = rect.height;
+        }
+        /* 对标 QAccessibleTabButton::state：父状态 + selectable +
+         * focused=selected=（index == 当前页）。 */
+        info->state = base | XACCESSIBLE_STATE_SELECTABLE;
+        if (index == self->m_currentIndex)
+            info->state |= XACCESSIBLE_STATE_FOCUSED |
+                           XACCESSIBLE_STATE_SELECTED;
+        info->actionable = true;
+        return true;
+    }
+    if (index == self->m_count || index == self->m_count + 1) {
+        bool left = (index == self->m_count);
+        info->role = XAccessibleChildRole_Button;
+        info->name = XString_create_utf8(left ? "Scroll Left"
+                                             : "Scroll Right");
+        if (xtabbar_a11yScrollRect(self, left, &rect)) {
+            info->x = rect.x;
+            info->y = rect.y;
+            info->width = rect.width;
+            info->height = rect.height;
+        }
+        info->state = base;
+        if (xtabbar_a11yScrollUsable(self, left)) {
+            info->state |= XACCESSIBLE_STATE_VISIBLE |
+                           XACCESSIBLE_STATE_SHOWING |
+                           XACCESSIBLE_STATE_ENABLED;
+            info->actionable = true;
+        } else {
+            info->state &= ~(XACCESSIBLE_STATE_VISIBLE |
+                             XACCESSIBLE_STATE_SHOWING);
+        }
+        return true;
+    }
+    return false;
+}
+
+/** @brief press 动作（对标 QAccessibleActionInterface::doAction：
+ *         页签 ⇒ setCurrentIndex(index)（complexwidgets.cpp:152-157），
+ *         滚动按钮 ⇒ 步进一个页签宽（同 Qt 按钮的 autoRepeat clicked））。 */
+static bool xtabbar_a11yPressChild(XWidget* widget, int index)
+{
+    XTabBar* self = (XTabBar*)widget;
+    if (!self || index < 0) return false;
+    if (index < self->m_count) {
+        /* Qt 的页签 press 不做「启用态」闸（Tab 的 enabled 只影响鼠标
+         * 交互，不影响 a11y 动作）。 */
+        XTabBar_setCurrentIndex(self, index);
+        return true;
+    }
+    if (index == self->m_count || index == self->m_count + 1) {
+        bool left = (index == self->m_count);
+        if (!xtabbar_a11yScrollUsable(self, left)) return false;
+        xtabbar_scrollBy(self, left ? -xtabbar_scrollStep(self)
+                                    : xtabbar_scrollStep(self));
+        return true;
+    }
+    return false;
+}
+
+/** @brief 容器角色（对标 QAccessibleTabBar 构造传 QAccessible::PageTabList，
+ *         complexwidgets.cpp:174-178）。 */
+static int xtabbar_a11yContainerRole(const XWidget* widget)
+{
+    return xtabbar_a11ySupports(widget)
+               ? (int)XAccessibleChildRole_PageTabList : 0;
+}
+
+/** @brief 页签子对象提供者（类型级常驻；回调按控件指针分派）。 */
+static const XAccessibleChildProvider g_xtabbarA11yProvider = {
+    xtabbar_a11ySupports,
+    xtabbar_a11yChildCount,
+    xtabbar_a11yChildInfo,
+    xtabbar_a11yPressChild,
+    xtabbar_a11yContainerRole
+};
+
+static bool g_xtabbarA11yProviderInstalled;
+
+/** @brief 首次创建页签条时注册提供者（幂等；控件只在 UI 线程创建）。 */
+static void xtabbar_a11yInstall(void)
+{
+    if (g_xtabbarA11yProviderInstalled) return;
+    g_xtabbarA11yProviderInstalled =
+        XPlatformAccessibility_registerChildProvider(&g_xtabbarA11yProvider);
+}
+
+#endif /* XWINDOW_ON && XACCESSIBLE_ON */
+
+/** @brief 写入页签无障碍名称槽位（**不发事件**）。
+ * @details 供拷贝构造等「内部搬运」路径使用：Qt 的 QTabBar 不可拷贝，故
+ *          拷贝不是 QTabBar 语义的一部分，不该对外派发 NameChanged
+ *          （新建对象的读屏器尚未挂接，事件只会是噪音）。 */
+static void xtabbar_setAccessibleTabNameRaw(XTabBar* self, int index,
+                                            const XString* name)
 {
     XString* repl;
     if (!self || index < 0 || index >= self->m_count ||
@@ -2890,6 +3749,25 @@ void XTabBar_setAccessibleTabName(XTabBar* self, int index,
     if (self->m_tabAccessibleNames[index])
         XClassDelete(self->m_tabAccessibleNames[index]);
     self->m_tabAccessibleNames[index] = repl;
+}
+
+void XTabBar_setAccessibleTabName(XTabBar* self, int index,
+                                  const XString* name)
+{
+    if (!self || index < 0 || index >= self->m_count ||
+        !self->m_tabAccessibleNames)
+        return;
+    xtabbar_setAccessibleTabNameRaw(self, index, name);
+#if XWINDOW_ON && XACCESSIBLE_ON
+    /* [Qt 6.8 对齐 2026-11-28] 对标 QTabBar::setAccessibleTabName
+     * （qtabbar.cpp:2835-2844）：写入后**无条件**派发 NameChanged，且
+     * `event.setChild(index)` —— 事件必须带 per-tab 子槽位，否则读屏器只
+     * 知道「页签条变了」而不知道变了哪一页。Qt 该函数**没有**同值早退
+     * （与 setTabText 等 setter 不同），同值再设也必须再发一次，否则
+     * 读屏器的陈旧缓存不会被刷新。 */
+    XPlatformAccessibility_notifyWidgetChild(XAccessibleEvent_NameChanged,
+                                             (XWidget*)self, index);
+#endif
 }
 
 void XTabBar_setAccessibleTabName_2(XTabBar* self, int index, const char* name)

@@ -208,7 +208,7 @@ XTableWidget {
 | 表头排序指示器 | XGui 无列排序模型，`::section` 不含指示器区域（Qt CE_HeaderLabel :4131-4140 的箭头让位逻辑不适用） |
 | `::section :hover` | Qt 悬停段有 State_MouseOver；XGui 表格无悬停重绘机制，暂不接 |
 | span 绘制 | `setSpan` 在 XTableWidget paintEvent 不被消费（仅 clear 语义） |
-| corner button | 左上角按钮（`QTableCornerButton::section`）无对应物 |
+| corner button | 左上角按钮（`QTableCornerButton::section`）已由 `XTableView_drawCornerButtonEx` 提供最小子集（2026-11-18 B7；矩阵记「映射」：内建最小行号列 vs Qt 独立 QHeaderView） |
 | 垂直表头 QSS | 行号列不参与 QSS（`::section` 仅水平表头） |
 | 伪元素特异度 | 伪元素不计入级联特异度（XCssStyleSheet.h:306-309 已登记，与 Qt 偏差保持现状） |
 

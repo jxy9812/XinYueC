@@ -28,8 +28,11 @@
 #include "XAlgorithm.h"
 #include "XStyle.h"
 #include "XStyleOption.h"
+#include "XCommonStyle.h" /* SP-07：标题省略复用公共样式 elidedText（ElideMiddle）。 */
+#include "XFusionStyle.h" /* SP-07③：Fusion CT_MenuItem 120px 最小条宽判定。 */
 #include "XWidget_Protected.h"
 #include "XWindow.h"
+#include "XWindowEvent.h" /* [局部刷新 2026-11-22] XPaintEvent_rect（PAINT 区域裁剪）。 */
 #include "XGuiApplication.h"
 #include "XMemory.h"
 #include "XVector.h"
@@ -41,9 +44,13 @@
 #include "XVariant.h"
 #include "XIcon.h"      /* P3-18：菜单条目图标列绘制（对标 action->icon()）。 */
 #include "XPixmap.h"    /* P3-18：XIcon_pixmap → XPixmap_toImage 解码链。 */
+#include "XActionGroup.h" /* L5903：Exclusive 勾选类型判组（XAction_actionGroup）。 */
 #include "XToolTip.h"   /* P3-20：条目悬停提示（对标 QToolTip::showText）。 */
 #include "XCursor.h"    /* 撕离菜单缺位重载定位（showTearOffMenu →
                          * QCursor::pos 对应物）。 */
+#include "XShortcut.h"  /* SP-07④：动作快捷键激活复用 QShortcutMap 等价物
+                         * （XShortcut 全局注册表：匹配/歧义/启用位）。 */
+#include "XStringUtils.h" /* XStrchr：条目文本 '\t' 拆分（qmenu.cpp:417）。 */
 
 
 #if XWIDGET_ON && XMENU_ON
@@ -76,6 +83,576 @@ static void xmenu_emitAction(XMenu* self, size_t signal, XAction* action)
     } else {
         XVarList_delete(args);
     }
+}
+
+/* 平台后端同步收敛点（定义见文件后段「平台菜单后端」节；动作增删处调用）。 */
+static void xmenu_syncPlatformBackend(XMenu* self);
+
+/* 尺寸/更新前向声明：changed 订阅槽与快捷键激活助手在文件前段定义，
+ * 用到后段的尺寸槽/尺寸缓存刷新。 */
+static void xmenu_updateSizeHint(XMenu* self);
+static XSize VXMenu_sizeHint(const XWidget* self);
+static void xmenu_actionChangedSlot(XObject* receiver, XVarList* args);
+
+/* ==================== 通用动态属性助手（菜单/动作共用） ====================
+ * 本批的上下文菜单标记、动作快捷键登记走 XObject 动态属性（XVarList 随
+ * 对象析构自动释放），**不新增结构体字段**（XMenu.h 的结构布局保持稳定；
+ * 既有弹出状态 hoverTimer/openSub 同款先例）。 */
+
+static void xmenu_objRemoveProp(XObject* obj, const char* keyUtf8)
+{
+    XString key;
+
+    if (!obj || !keyUtf8)
+        return;
+    XString_init(&key);
+    XString_assign_utf8(&key, keyUtf8);
+    /* Qt 6.8 删除动态属性的唯一入口是 setProperty(name, QVariant())； */
+    (void)XObject_setProperty(obj, &key, NULL);
+    XClassDeinit(&key);
+}
+
+static void xmenu_objSetInt64Prop(XObject* obj, const char* keyUtf8,
+                                  int64_t value)
+{
+    XString key;
+    XVariant* v;
+
+    if (!obj || !keyUtf8)
+        return;
+    v = XVariant_create_int64(value);
+    if (!v)
+        return;
+    XString_init(&key);
+    XString_assign_utf8(&key, keyUtf8);
+    (void)XObject_setProperty(obj, &key, v); /* 总是接管 v */
+    XClassDeinit(&key);
+}
+
+static int64_t xmenu_objInt64Prop(const XObject* obj, const char* keyUtf8,
+                                  int64_t fallback)
+{
+    XString key;
+    XVariant* v;
+
+    if (!obj || !keyUtf8)
+        return fallback;
+    XString_init(&key);
+    XString_assign_utf8(&key, keyUtf8);
+    v = XObject_property_const(obj, &key);
+    XClassDeinit(&key);
+    return v ? XVariant_toInt64(v) : fallback;
+}
+
+static void xmenu_objSetPtrProp(XObject* obj, const char* keyUtf8, void* value)
+{
+    XString key;
+    XVariant* v;
+
+    if (!obj || !keyUtf8)
+        return;
+    v = XVariant_create_ptr(value);
+    if (!v)
+        return;
+    XString_init(&key);
+    XString_assign_utf8(&key, keyUtf8);
+    (void)XObject_setProperty(obj, &key, v); /* 总是接管 v */
+    XClassDeinit(&key);
+}
+
+static void* xmenu_objPtrProp(const XObject* obj, const char* keyUtf8)
+{
+    XString key;
+    XVariant* v;
+
+    if (!obj || !keyUtf8)
+        return NULL;
+    XString_init(&key);
+    XString_assign_utf8(&key, keyUtf8);
+    v = XObject_property_const(obj, &key);
+    XClassDeinit(&key);
+    return v ? XVariant_toPtr(v) : NULL;
+}
+
+/* ==================== 上下文菜单判定（SP-07 残差②） ====================
+ * Qt：`QMenuPrivate::isContextMenu() = topCausedWidget() 非 QMenuBar`
+ * （qmenu.cpp:324-330）；菜单栏弹出时把 causedPopup.widget 记成菜单栏
+ * （qmenubar.cpp:285-286）。本库用动态属性承载「菜单栏注册」标记，
+ * 子菜单沿 m_parentMenu 链上溯继承（等价 topCausedWidget 穿过 QMenu 链）。 */
+#define XMENU_PROP_MENU_BAR_POPUP "xgui.menu.menuBarPopup"
+
+bool XMenu_isContextMenu(const XMenu* self)
+{
+    const XMenu* cur = self;
+
+    if (!self)
+        return true;
+    while (cur) {
+        if (xmenu_objInt64Prop((const XObject*)cur,
+                               XMENU_PROP_MENU_BAR_POPUP, 0) != 0)
+            return false;
+        cur = cur->m_parentMenu;
+    }
+    return true;
+}
+
+void XMenu_setCausedByMenuBar(XMenu* self, bool caused)
+{
+    if (!self)
+        return;
+    if (caused)
+        xmenu_objSetInt64Prop((XObject*)self, XMENU_PROP_MENU_BAR_POPUP, 1);
+    else
+        xmenu_objRemoveProp((XObject*)self, XMENU_PROP_MENU_BAR_POPUP);
+}
+
+/* ==================== 动作快捷键激活（SP-07 残差④） ====================
+ * 对标 Qt：
+ *  - QActionPrivate::redoGrab 把 shortcuts() 逐条登记进 QShortcutMap
+ *    （qaction.cpp:81-108），context 缺省 Qt::WindowShortcut；
+ *  - 可达性由 QShortcutMap 的 ContextMatcher 决定：QAction 分支遍历
+ *    action->associatedObjects（菜单/控件），QMenu 再沿其 menuAction 递归
+ *    （qshortcut_widgets.cpp:251-297）——菜单栏注册的菜单，其 menuAction
+ *    关联到菜单栏控件 ⇒ 菜单关闭时快捷键仍随菜单栏所在窗口激活而可达；
+ *    **未挂菜单栏的 standalone/上下文菜单动作没有这条关联 ⇒ 不可达**；
+ *  - 同键多命中只派发 activatedAmbiguously、不 activate（QAction::event
+ *    对 ambiguous 只告警，qaction.cpp:1038-1049）；禁用动作
+ *    setShortcutEnabled(false)（qaction.cpp:940-956）⇒ 禁用条目不参与
+ *    匹配与歧义计数。
+ * 本库对应物是 XShortcut（全局注册表 + correctWidgetContext）。XAction 无
+ * associatedObjects，故由 XMenu 侧按「菜单是否挂在菜单栏、挂在哪个菜单栏」
+ * 计算可达锚：
+ *  - 锚 = 根菜单登记的菜单栏控件（XMenu_setMenuBarWidget；子菜单沿
+ *    m_parentMenu 链继承）；
+ *  - 每个 (动作, 锚) 只登记一个 XShortcut：同一菜单栏下多菜单共享同一
+ *    动作不制造假歧义；不同窗口的菜单栏各登记一个，只有活动窗口的锚通过
+ *    上下文闸（对标 associatedObjects 多关联的逐对象可达性判定）；
+ *  - XShortcut 以**锚控件为 QObject 父**（XShortcut_create_3 的 parent 同时
+ *    是 m_parentWidget）⇒ 锚窗口销毁时登记件随之析构并自动从全局注册表
+ *    摘除，m_parentWidget 不可能悬垂；显式摘除路径先摘链再销毁共享件；
+ *  - 动作的快捷键显示文本（XAction_shortcutText）用
+ *    XKeySequence_fromString 解析；Tab 内嵌文本只作显示，不是 QAction
+ *    shortcut()（Qt 不在 QShortcutMap 登记文本 tab）。
+ * 注：XAction.h 的「显示文本」契约已随本批更新——XCore 仍不依赖 XGui，
+ * 但 XGui 的 XMenu 会把该文本作为动作快捷键声明解析/登记/触发。 */
+#define XMENU_PROP_MENU_BAR_WIDGET "xgui.menu.menuBarWidget"
+
+/** @brief 单条动作快捷键登记（模块静态链表；GUI 线程访问，同 XShortcut
+ *         全局表口径）。 */
+typedef struct XMenuShortcutReg
+{
+    struct XMenuShortcutReg* m_next; /**< 下一条登记。 */
+    XAction* m_action;      /**< 动作借用指针。 */
+    XMenu*   m_menu;        /**< 登记归属菜单借用指针。 */
+    XWidget* m_anchor;      /**< 可达锚（菜单栏控件）借用指针；锚销毁后清 NULL。 */
+    XShortcut* m_shortcut;  /**< 按 (动作, 锚) 共享的登记件借用指针；锚销毁后清 NULL。 */
+} XMenuShortcutReg;
+
+static XMenuShortcutReg* s_xmenuShortcutRegs = NULL;
+
+/** @brief 若没有任何登记再引用 sc，则销毁登记件（同步从全局表注销）。 */
+static void xmenu_shortcutRegDestroyIfUnused(XShortcut* sc)
+{
+    XMenuShortcutReg* it;
+
+    if (!sc)
+        return;
+    for (it = s_xmenuShortcutRegs; it; it = it->m_next) {
+        if (it->m_shortcut == sc)
+            return;
+    }
+    XClassDelete((XClass*)sc);
+}
+
+/** @brief XShortcut destroyed 槽：锚窗口级联析构登记件时清空登记表里的
+ *         悬垂引用（析构已自动从 XShortcut 全局注册表摘除，不再重复删）。 */
+static void xmenu_shortcutDestroyedSlot(XObject* sender, XVarList* args)
+{
+    XMenuShortcutReg* it;
+
+    (void)args;
+    if (!sender)
+        return;
+    for (it = s_xmenuShortcutRegs; it; it = it->m_next) {
+        if (it->m_shortcut == (XShortcut*)sender) {
+            it->m_shortcut = NULL;
+            it->m_anchor = NULL; /* 锚与登记件同寿，防后续误用。 */
+        }
+    }
+}
+
+/** @brief 按 (菜单, 动作) 查找登记。 */
+static XMenuShortcutReg* xmenu_shortcutRegFind(const XMenu* menu,
+                                               const XAction* action)
+{
+    XMenuShortcutReg* it;
+
+    for (it = s_xmenuShortcutRegs; it; it = it->m_next) {
+        if (it->m_menu == menu && it->m_action == action)
+            return it;
+    }
+    return NULL;
+}
+
+/** @brief 按 (动作, 锚) 查找可共享的登记（同一动作同一菜单栏只登记一次）。 */
+static XMenuShortcutReg* xmenu_shortcutRegFindShared(const XAction* action,
+                                                     const XWidget* anchor)
+{
+    XMenuShortcutReg* it;
+
+    for (it = s_xmenuShortcutRegs; it; it = it->m_next) {
+        if (it->m_action == action && it->m_anchor == anchor &&
+            it->m_shortcut)
+            return it;
+    }
+    return NULL;
+}
+
+/** @brief 摘除一条登记；共享登记件已无引用则销毁（锚为其 QObject 父，
+ *         销毁即自动从 XShortcut 全局注册表注销，m_parentWidget 不悬垂）。 */
+static void xmenu_shortcutRegRelease(XMenuShortcutReg* reg)
+{
+    XMenuShortcutReg** pp;
+    XShortcut* sc;
+
+    if (!reg)
+        return;
+    pp = &s_xmenuShortcutRegs;
+    while (*pp && *pp != reg)
+        pp = &(*pp)->m_next;
+    if (!*pp)
+        return;
+    *pp = reg->m_next;
+    sc = reg->m_shortcut;
+    reg->m_shortcut = NULL;
+    /* 先摘链再判占用：剩余登记仍引用 sc 则保留。 */
+    xmenu_shortcutRegDestroyIfUnused(sc);
+    XMemory_free(reg, XCLASS_DEFAULT_MEMORY_TYPE);
+}
+
+/** @brief 归还某菜单的全部快捷键登记（clear/析构路径）。 */
+static void xmenu_actionShortcutDetachAll(XMenu* self)
+{
+    XMenuShortcutReg** pp;
+
+    if (!self)
+        return;
+    pp = &s_xmenuShortcutRegs;
+    while (*pp) {
+        XMenuShortcutReg* reg = *pp;
+
+        if (reg->m_menu == self) {
+            XShortcut* sc;
+
+            *pp = reg->m_next;
+            sc = reg->m_shortcut;
+            reg->m_shortcut = NULL;
+            xmenu_shortcutRegDestroyIfUnused(sc);
+            XMemory_free(reg, XCLASS_DEFAULT_MEMORY_TYPE);
+        } else {
+            pp = &reg->m_next;
+        }
+    }
+}
+
+/** @brief 动作快捷键的可达锚：根菜单登记的菜单栏控件（无菜单栏 ⇒ NULL）。
+ *  @details 对标 QAction associatedObjects 的菜单栏链：子菜单沿 m_parentMenu
+ *           上溯到根菜单，根菜单经 XMenu_setMenuBarWidget 记录菜单栏；
+ *           未挂菜单栏的 standalone 菜单无锚 ⇒ 不登记（Qt 同：菜单动作只经
+ *           menuAction→菜单栏 的关联可达，qshortcut_widgets.cpp:251-297）。 */
+static XWidget* xmenu_shortcutAnchor(const XMenu* self)
+{
+    const XMenu* cur = self;
+
+    if (!self)
+        return NULL;
+    while (cur && cur->m_parentMenu)
+        cur = cur->m_parentMenu;
+    if (!cur)
+        return NULL;
+    return (XWidget*)xmenu_objPtrProp((const XObject*)cur,
+                                      XMENU_PROP_MENU_BAR_WIDGET);
+}
+
+/** @brief XShortcut activated 槽：触发对应动作（禁用/歧义门已被
+ *         XShortcut 的注册表过滤：禁用条目不匹配、歧义只发
+ *         activatedAmbiguously ⇒ 本槽收不到）。 */
+static void xmenu_actionShortcutActivatedSlot(XObject* receiver,
+                                              XVarList* args)
+{
+    XAction* action = (XAction*)receiver;
+
+    (void)args;
+    if (!action)
+        return;
+    if (!XAction_isEnabled(action))
+        return;
+    /* Qt：QAction::event(Shortcut) 非歧义分支 → activate(Trigger)
+     * （qaction.cpp:1038-1049）⇒ triggered(checked)，可选中动作先翻转。 */
+    XAction_trigger(action);
+}
+
+/** @brief 解析动作快捷键显示文本，并为本菜单登记/更新可达快捷键。
+ *  @details 无菜单栏锚（standalone/上下文菜单）、分隔条、空文本或解析失败
+ *           ⇒ 撤销本菜单的登记（fail-closed，不误触）；锚变化（菜单移入/
+ *           移出菜单栏）⇒ 先归还旧登记再按新锚登记；同 (动作, 锚) 已有登记
+ *           则共享同一 XShortcut（Qt 每个动作一组 shortcutIds，重复登记会
+ *           制造假歧义）。 */
+static void xmenu_actionShortcutSync(XMenu* self, XAction* action)
+{
+    XMenuShortcutReg* reg;
+    XMenuShortcutReg* shared;
+    XWidget* anchor;
+    XShortcut* sc;
+    XKeySequence seq;
+    const XString* text;
+    const char* utf8;
+    bool ok;
+
+    if (!self || !action)
+        return;
+    /* [L5909-B3-CLOSE ③] 撕离镜像菜单 fail-closed（显式拒绝，不静默）：
+     * m_tearOffTorn 的镜像与主菜单共享同一批 XAction，主菜单侧的登记已
+     * 覆盖其全部动作（触发仍走原动作，qmenu.cpp:114-118 借用注入同款）；
+     * 镜像若再登记同 (动作, 锚) 的 XShortcut，同键两件同时可达 ⇒ 全局表
+     * 判歧义、只发 activatedAmbiguously 不激活（QShortcutMap 同口径），
+     * 快捷键反而失效。镜像无菜单栏锚本就满足不了登记前提（锚恒 NULL），
+     * 此处升级为显式闸，防将来镜像获得锚时静默双登记。 */
+    if (self->m_tearOffTorn)
+        return;
+    anchor = xmenu_shortcutAnchor(self);
+    text = XAction_shortcutText_const(action);
+    utf8 = text ? XString_toUtf8((XString*)text) : NULL;
+    ok = anchor && !XAction_isSeparator(action) && utf8 && utf8[0] &&
+         XKeySequence_fromString(utf8, &seq) && !XKeySequence_isEmpty(&seq);
+    reg = xmenu_shortcutRegFind(self, action);
+    if (!ok) {
+        if (reg)
+            xmenu_shortcutRegRelease(reg);
+        return;
+    }
+    if (reg && reg->m_anchor == anchor && reg->m_shortcut) {
+        XShortcut_setKeySequence(reg->m_shortcut, &seq);
+        XShortcut_setEnabled(reg->m_shortcut, XAction_isEnabled(action));
+        return;
+    }
+    if (reg)
+        xmenu_shortcutRegRelease(reg); /* 旧锚/失效登记件先归还 */
+    shared = xmenu_shortcutRegFindShared(action, anchor);
+    if (shared) {
+        sc = shared->m_shortcut;
+        XShortcut_setKeySequence(sc, &seq);
+    } else {
+        sc = XShortcut_create_3(&seq, (XObject*)anchor);
+        if (!sc)
+            return;
+        XShortcut_setContext(sc, XShortcutContext_WindowShortcut);
+        /* 锚控件即 QObject 父：锚销毁 ⇒ 登记件析构并自动注销（m_parentWidget
+         * 与父同寿，不出现悬垂锚）。 */
+        XObject_connect((XObject*)sc,
+                          (size_t)XShortcut_activated_signal(NULL),
+                          (XObject*)action,
+                          xmenu_actionShortcutActivatedSlot,
+                          XConnectionType_Direct);
+        (void)XObject_connect_2((XObject*)sc,
+                                  XSignal(XObject_destroyed_signal),
+                                  xmenu_shortcutDestroyedSlot);
+    }
+    /* 与 QActionPrivate::setEnabled 的 setShortcutEnabled 同口径：
+     * 禁用条目不参与匹配/歧义计数。 */
+    XShortcut_setEnabled(sc, XAction_isEnabled(action));
+    reg = (XMenuShortcutReg*)XMemory_malloc(sizeof(*reg),
+                                            XCLASS_DEFAULT_MEMORY_TYPE);
+    if (!reg) {
+        /* 分配失败：新建的共享件无任何登记引用 ⇒ 回滚销毁；复用 shared 时
+         * 保留原登记件（仍被其它菜单引用）。 */
+        if (!shared)
+            xmenu_shortcutRegDestroyIfUnused(sc);
+        return;
+    }
+    XMemset(reg, 0, sizeof(*reg));
+    reg->m_action = action;
+    reg->m_menu = self;
+    reg->m_anchor = anchor;
+    reg->m_shortcut = sc;
+    reg->m_next = s_xmenuShortcutRegs;
+    s_xmenuShortcutRegs = reg;
+}
+
+/** @brief 刷新菜单（含其全部子菜单）内各动作的快捷键登记。
+ *  @details 菜单挂入/摘出菜单栏、子菜单挂到父菜单、批量增删动作后调用：
+ *           按当前锚重新收敛（锚变化 ⇒ 旧登记归还 + 新锚登记）。 */
+static void xmenu_actionShortcutsRefresh(XMenu* self, int depth)
+{
+    int64_t i;
+    int64_t n;
+
+    if (!self || !self->m_actions || depth > 32)
+        return;
+    n = (int64_t)XContainer_size_base((const XContainer*)self->m_actions);
+    for (i = 0; i < n; ++i) {
+        XAction** item = (XAction**)XVector_at_base(
+            self->m_actions, i);
+        XAction* action = item ? *item : NULL;
+        XMenu* child;
+
+        if (!action)
+            continue;
+        xmenu_actionShortcutSync(self, action);
+        child = XAction_menu(action);
+        if (child)
+            xmenu_actionShortcutsRefresh(child, depth + 1);
+    }
+}
+
+void XMenu_setMenuBarWidget(XMenu* self, XWidget* bar)
+{
+    if (!self)
+        return;
+    if (bar)
+        xmenu_objSetPtrProp((XObject*)self, XMENU_PROP_MENU_BAR_WIDGET, bar);
+    else
+        xmenu_objRemoveProp((XObject*)self, XMENU_PROP_MENU_BAR_WIDGET);
+    /* 子树一起收敛：子菜单动作的锚经 m_parentMenu 链指向本菜单栏。 */
+    xmenu_actionShortcutsRefresh(self, 0);
+}
+
+XWidget* XMenu_menuBarWidget(const XMenu* self)
+{
+    if (!self)
+        return NULL;
+    return (XWidget*)xmenu_objPtrProp((const XObject*)self,
+                                      XMENU_PROP_MENU_BAR_WIDGET);
+}
+
+/** @brief 动作挂入菜单时登记快捷键（无锚自动跳过）。 */
+static void xmenu_actionShortcutAttach(XMenu* self, XAction* action)
+{
+    xmenu_actionShortcutSync(self, action);
+}
+
+/** @brief 动作摘出菜单时归还本菜单的快捷键登记（共享件按引用销毁）。 */
+static void xmenu_actionShortcutDetach(XMenu* self, XAction* action)
+{
+    xmenu_shortcutRegRelease(xmenu_shortcutRegFind(self, action));
+}
+
+/** @brief 动作属性变化槽（订阅 XAction_changed_signal，SP-07 ⑥）。
+ *  @details Qt `QMenu::actionEvent` 收尾：`if (isVisible()) {
+ *           resize(sizeHint()); update(); }`（qmenu.cpp:3533-3618）——
+ *           菜单打开期间改快捷键文本/上下文显示门 ⇒ 即时 resize/重绘。
+ *           同时按最新显示文本重同步快捷键激活登记与平台菜单后端镜像
+ *           （按键序列/平台条目跟文本走）。 */
+static void xmenu_actionChangedSlot(XObject* receiver, XVarList* args)
+{
+    XMenu* self = (XMenu*)receiver;
+    XObject* sender = XObject_sender(receiver);
+
+    (void)args;
+    if (!self || !sender)
+        return;
+    xmenu_actionShortcutSync(self, (XAction*)sender);
+    /* SP-07⑤：对标 QMenu::actionEvent(ActionChanged) 的平台后端更新
+     * （qmenu.cpp:3596-3600：copyActionToPlatformItem + syncMenuItem）。 */
+    xmenu_syncPlatformBackend(self);
+    xmenu_updateSizeHint(self);
+    if (XWidget_isVisible((const XWidget*)self)) {
+        XSize hint = VXMenu_sizeHint((const XWidget*)self);
+        XWidget_resize((XWidget*)self, hint.width, hint.height);
+    }
+    XWidget_updateGeometry((XWidget*)self);
+    XWidget_update((XWidget*)self);
+}
+
+/* ==================== 条目显示面：正文/内嵌 '\t' 快捷键拆分 ====================
+ * Qt qmenu.cpp:417-420（updateActionRects）与 :1636-1640（initStyleOption）：
+ *  - action->text() 含 '\t' ⇒ tab 后为快捷键显示文本、tab 前为条目标题；
+ *    该分支先于 action->shortcut()（if/else-if），且 initStyleOption 的
+ *    `textAndAccel.indexOf('\t') == -1` 门保证显式 shortcut 不再附加；
+ *  - 无 tab 且 `isShortcutVisibleInContextMenu() || !isContextMenu()` ⇒
+ *    快捷键文本取显式 shortcutText；
+ *  - context-menu 门控只作用于显式 shortcut 分支，tab 内嵌分支不受门控
+ *    （qmenu.cpp:417-420 无 isContextMenu 判定）。 */
+
+/** @brief 条目显示面（正文 + 快捷键列文本）。 */
+typedef struct XMenuActionView
+{
+    char m_textBuf[1024];   /**< tab 前正文副本（仅 text 含 '\t' 时使用）。 */
+    const char* m_text;     /**< 正文 UTF-8（借用或指向 m_textBuf）。 */
+    const char* m_shortcut; /**< 快捷键列文本（借用；NULL=无）。 */
+    bool m_hasTextAccel;    /**< text 自身含 '\t'（Qt 的 contains('\t') 判据）。 */
+} XMenuActionView;
+
+/** @brief 快捷键列显示门（qmenu.cpp:422/:1636）。 */
+static bool xmenu_actionShortcutVisible(const XMenu* self,
+                                        const XAction* action)
+{
+    if (!action)
+        return false;
+    return XAction_isShortcutVisibleInContextMenu(action) ||
+           !XMenu_isContextMenu(self);
+}
+
+static void xmenu_actionView(const XMenu* self, const XAction* action,
+                             XMenuActionView* view)
+{
+    const XString* text;
+    const char* utf8;
+    const char* tab;
+
+    if (!view)
+        return;
+    view->m_text = "";
+    view->m_shortcut = NULL;
+    view->m_hasTextAccel = false;
+    if (!action)
+        return;
+    text = XAction_text_const(action);
+    utf8 = text ? XString_toUtf8((XString*)text) : NULL;
+    if (!utf8)
+        utf8 = "";
+    view->m_text = utf8;
+    tab = XStrchr(utf8, '\t');
+    if (tab) {
+        size_t n = (size_t)(tab - utf8);
+        if (n >= sizeof(view->m_textBuf))
+            n = sizeof(view->m_textBuf) - 1;
+        XMemcpy(view->m_textBuf, utf8, n);
+        view->m_textBuf[n] = '\0';
+        view->m_text = view->m_textBuf;
+        view->m_hasTextAccel = true;
+        if (tab[1])
+            view->m_shortcut = tab + 1;
+        return;
+    }
+    if (xmenu_actionShortcutVisible(self, action)) {
+        const XString* st = XAction_shortcutText_const(action);
+        const char* su = st ? XString_toUtf8((XString*)st) : NULL;
+        if (su && su[0])
+            view->m_shortcut = su;
+    }
+}
+
+/** @brief 当前有效样式是否为 Fusion（QFusionStyle 的 CT_MenuItem 才有
+ *         120px 最小条宽，qfusionstyle.cpp:3087）。样式表包装按 Qt 的
+ *         QStyleSheetStyle 代理语义解析到末端源样式。 */
+static bool xmenu_styleIsFusion(const XMenu* self)
+{
+#if XSTYLE_ON
+    XStyle* style;
+
+    if (!self)
+        return false;
+    style = XWidget_style((const XWidget*)self);
+    if (!style)
+        return false;
+    style = XStyle_proxy(style);
+    return style &&
+           XObject_isA_class((const XObject*)style, XFusionStyle_class_init());
+#else
+    (void)self;
+    return false;
+#endif
 }
 
 /* ==================== 动作管理 ==================== */
@@ -113,6 +690,9 @@ static void xmenu_actionDestroyedSlot(XObject* receiver, XVarList* args)
         XAction** item = (XAction**)XVector_at_base(
             (XContainer*)self->m_actions, index);
         if (item && *item == (XAction*)sender) {
+            /* SP-07④：动作被外部释放 ⇒ 归还本菜单的快捷键登记（共享件按
+             * 引用销毁；不触碰正在析构的动作对象）。 */
+            xmenu_actionShortcutDetach(self, (XAction*)sender);
             /* 所有权标记与动作列表同位收缩，保持索引对齐。 */
             if (self->m_actionOwned &&
                 XVector_size_base(
@@ -120,6 +700,7 @@ static void xmenu_actionDestroyedSlot(XObject* receiver, XVarList* args)
                 XVector_remove_base((XContainer*)self->m_actionOwned,
                                     index, 1);
             XVector_remove_base((XContainer*)self->m_actions, index, 1);
+            xmenu_syncPlatformBackend(self); /* 平台后端镜像：动作销毁自摘 */
             break;
         }
     }
@@ -186,6 +767,9 @@ static void xmenu_disconnectAction(XMenu* self, XAction* action)
                          (XObject*)self, xmenu_actionTriggeredSlot);
     XObject_disconnect((XObject*)action, XSignal(XObject_destroyed_signal),
                          (XObject*)self, xmenu_actionDestroyedSlot);
+    /* SP-07⑥：动作属性变化订阅（width 重算/重绘 + 快捷键登记重同步）。 */
+    XObject_disconnect((XObject*)action, XSignal(XAction_changed_signal),
+                         (XObject*)self, xmenu_actionChangedSlot);
 }
 
 /** @brief 纯分隔条判定（对标 qmenu.cpp:394-397 的 isPlainSeparator）。
@@ -349,13 +933,20 @@ static XAction* xmenu_addActionInternal(XMenu* self, XAction* action)
     XObject_connect((XObject*)action, XSignal(XObject_destroyed_signal),
                       (XObject*)self, xmenu_actionDestroyedSlot,
                       XConnectionType_Direct);
+    /* SP-07⑥：订阅 changed（菜单打开期间改快捷键文本 ⇒ resize/重绘）。 */
+    XObject_connect((XObject*)action, XSignal(XAction_changed_signal),
+                      (XObject*)self, xmenu_actionChangedSlot,
+                      XConnectionType_Direct);
     XVector_push_back_1_base(self->m_actions, &action);
     xmenu_pushOwnedFlag(self, true); /* 便捷路径自建：菜单拥有。 */
+    /* SP-07④：登记动作快捷键（按动作所属窗口；Qt QAction 的 shortcutIds）。 */
+    xmenu_actionShortcutAttach(self, action);
     XWidget_updateGeometry((XWidget*)self);
     XWidget_update((XWidget*)self);
     /* 便捷追加路径同样要收敛到撕离窗镜像（本路径不经 placeAction/
      * insertActionInternal——漏挂即 addAction 后撕离窗缺新条目）。 */
     xmenu_tornSyncInsert(self, NULL, action);
+    xmenu_syncPlatformBackend(self); /* 平台后端镜像：动作新增 */
     return action;
 }
 
@@ -383,8 +974,11 @@ static void xmenu_placeAction(XMenu* self, XAction* before,
             break;
         }
     }
-    if (wasMember)
+    if (wasMember) {
+        /* SP-07④：先从本菜单注销快捷键，再断信号（重插会重新登记）。 */
+        xmenu_actionShortcutDetach(self, action);
         xmenu_disconnectAction(self, action);
+    }
     index = -1;
     n = XVector_size_base((const XContainer*)self->m_actions);
     if (before) {
@@ -404,6 +998,10 @@ static void xmenu_placeAction(XMenu* self, XAction* before,
     XObject_connect((XObject*)action, XSignal(XObject_destroyed_signal),
                       (XObject*)self, xmenu_actionDestroyedSlot,
                       XConnectionType_Direct);
+    /* SP-07⑥：订阅 changed。 */
+    XObject_connect((XObject*)action, XSignal(XAction_changed_signal),
+                      (XObject*)self, xmenu_actionChangedSlot,
+                      XConnectionType_Direct);
     if (index < 0) {
         XVector_push_back_1_base(self->m_actions, &action);
         xmenu_pushOwnedFlag(self, owned);
@@ -411,11 +1009,14 @@ static void xmenu_placeAction(XMenu* self, XAction* before,
         XVector_insert_1_base(self->m_actions, index, &action, 1);
         xmenu_insertOwnedFlag(self, index, owned);
     }
+    /* SP-07④：登记快捷键（按动作所属窗口）。 */
+    xmenu_actionShortcutAttach(self, action);
     XWidget_updateGeometry((XWidget*)self);
     XWidget_update((XWidget*)self);
     /* 撕离窗镜像（syncWithMenu ActionAdded；镜像再走本函数时
      * m_tarnPopup 恒 NULL ⇒ 天然无递归）。 */
     xmenu_tornSyncInsert(self, before, action);
+    xmenu_syncPlatformBackend(self); /* 平台后端镜像：动作插入/移动 */
 }
 
 /* ==================== 动作容器（对标 QMenu） ==================== */
@@ -605,6 +1206,9 @@ XAction* XMenu_addMenu(XMenu* self, XMenu* menu)
     /* 子菜单登记为本菜单的子控件，父菜单释放时级联释放。 */
     XWidget_setParent((XWidget*)menu, (XWidget*)self, 0);
     menu->m_parentMenu = self;
+    /* SP-07④：子菜单动作的可达锚经父菜单链指向根菜单的菜单栏；挂上父
+     * 菜单后立即刷新（覆盖「先在无父状态创建、后挂父」的路径）。 */
+    xmenu_actionShortcutsRefresh(menu, 0);
 
     /* menuAction 由子菜单拥有（Qt 同：QAction 以 QMenu 为父）；父菜单
        仅借用登记，析构/clear 不删除它（menu->menuAction 随子菜单消亡，
@@ -641,6 +1245,10 @@ void XMenu_clear(XMenu* self)
        syncWithMenu 逐条移除，时序同为先摘后删）。 */
     if (self->m_tarnPopup)
         XMenu_clear(self->m_tarnPopup);
+    /* SP-07④：先归还本菜单的全部快捷键登记（共享件按引用销毁；拥有动作
+     * 先删时锚定登记件已不在动作子链里，必须在此显式注销），再进入销毁/
+     * 摘除循环。 */
+    xmenu_actionShortcutDetachAll(self);
     /* 对标 QWidget::clear 语义：只销毁菜单拥有的动作；insertAction
        注入的外部动作仅随列表摘除（所有权归调用方）。逐头摘除：
        动作析构经 destroyed 自摘会收缩列表（不可按索引正序迭代）。 */
@@ -675,6 +1283,7 @@ void XMenu_clear(XMenu* self)
     self->m_activeAction = NULL;
     XWidget_updateGeometry((XWidget*)self);
     XWidget_update((XWidget*)self);
+    xmenu_syncPlatformBackend(self); /* 平台后端镜像：clear 清空动作表 */
 }
 
 bool XMenu_isEmpty(const XMenu* self)
@@ -908,10 +1517,32 @@ XAction* XMenu_activeAction(const XMenu* self)
 
 void XMenu_setActiveAction(XMenu* self, XAction* action)
 {
+    XAction* previous;
+
     if (!self || self->m_activeAction == action)
         return;
+    previous = self->m_activeAction;
     self->m_activeAction = action;
-    XWidget_update((XWidget*)self);
+    /* [局部刷新 2026-11-22] 对标 QMenuPrivate::setCurrentAction
+     * （qmenu.cpp:725-726 对旧 currentAction 的 actionRect 调
+     * `q->update(actionRect(currentAction))`；:742 再更新新高亮条目的
+     * actionRect）：高亮换条目只重绘**旧/新两条**，不再整菜单 update。
+     * 隐藏/被折叠/不在本菜单的动作 actionGeometry 为空矩形，按空跳过
+     * （Qt 对空 QRect 的 update 同样是 no-op）。整菜单重绘只留给结构面
+     * （条目增删/重排/字体/折叠开关等）——那些路径在各自 setter 里显式
+     * XWidget_update，勿改。 */
+    if (previous) {
+        XRect rect = XMenu_actionGeometry(self, previous);
+
+        if (!XRect_isEmpty(&rect))
+            XWidget_updateRect((XWidget*)self, &rect);
+    }
+    if (action) {
+        XRect rect = XMenu_actionGeometry(self, action);
+
+        if (!XRect_isEmpty(&rect))
+            XWidget_updateRect((XWidget*)self, &rect);
+    }
 }
 
 bool XMenu_separatorsCollapsible(const XMenu* self)
@@ -945,16 +1576,28 @@ bool XMenu_isTearOffEnabled(const XMenu* self)
 
 void XMenu_setTearOffEnabled(XMenu* self, bool enable)
 {
-    /* 对标 QMenu::setTearOffEnabled（qmenu.cpp:2083-2093）：同值早退；
-     * 关闭时先强制隐藏撕离菜单（`if (!b) hideTearOffMenu()`）；可见中
-     * 重定尺（Qt resize(sizeHint())，X 绘制即时现算 sizeHint，改为
-     * 重绘即可）。 */
+    /* 对标 QMenu::setTearOffEnabled（qmenu.cpp:2083-2096 原文）：
+     *   :2086-2087  if (d->tearoff == b) return;
+     *   :2088-2089  if (!b) hideTearOffMenu();
+     *   :2091       d->itemsDirty = true;
+     *   :2093-2094  if (isVisible()) resize(sizeHint());
+     * 可见中**必须真 resize**：撕离把手条带（XMENU_TEAROFF_HEIGHT）令
+     * sizeHint 长高，而菜单是 Popup 顶层窗、无父布局代劳——只
+     * updateGeometry/update 时窗口尺寸不变，末行被挤出窗口/被裁。
+     * 该 resize 在启用/关闭**两分支**都执行（qmenu.cpp:2093 不在
+     * `if (b)` 内）：关闭时按无条带的 sizeHint 收缩回去。 */
     if (!self || self->m_tearOffEnabled == enable)
         return;
     if (!enable)
         XMenu_hideTearOffMenu(self);
     self->m_tearOffEnabled = enable;
     XWidget_updateGeometry((XWidget*)self);
+    if (XWidget_isVisible((const XWidget*)self)) {
+        /* sizeHint 已含条带（VXMenu_sizeHint 的 xmenu_tearoffHeight 项）。 */
+        XSize hint = XWidget_sizeHint_base((const XWidget*)self);
+        if (hint.width >= 0 && hint.height >= 0)
+            XWidget_resize((XWidget*)self, hint.width, hint.height);
+    }
     XWidget_update((XWidget*)self);
 }
 
@@ -975,82 +1618,33 @@ void XMenu_setTearOffEnabled(XMenu* self, bool enable)
  *         SH_Menu_SubMenuPopupDelay 缺省 300ms）。 */
 #define XMENU_SUBMENU_POPUP_DELAY_MS 300
 
+/* 菜单对象上的属性存取：口径与 xmenu_obj* 通用助手一致（后者同时服务
+ * 动作对象，见文件前段「通用动态属性助手」）。 */
 static void xmenu_removeProp(XMenu* self, const char* keyUtf8)
 {
-    XString key;
-
-    if (!self || !keyUtf8)
-        return;
-    XString_init(&key);
-    XString_assign_utf8(&key, keyUtf8);
-    /* Qt 6.8 删除动态属性的唯一入口是 setProperty(name, QVariant())；
-     * XObject_removeProperty 已于 2026-11-11 删除（Qt 无此名）。 */
-    (void)XObject_setProperty((XObject*)self, &key, NULL);
-    XClassDeinit(&key);
+    xmenu_objRemoveProp((XObject*)self, keyUtf8);
 }
 
 static void xmenu_setInt64Prop(XMenu* self, const char* keyUtf8,
                                int64_t value)
 {
-    XString key;
-    XVariant* v;
-
-    if (!self || !keyUtf8)
-        return;
-    v = XVariant_create_int64(value);
-    if (!v)
-        return;
-    XString_init(&key);
-    XString_assign_utf8(&key, keyUtf8);
-    /* 2026-11-11 口径：setProperty **总是**接管 value（Qt 按值语义），
-     * 返回值改为「是否命中静态属性」（动态写入恒 false）⇒ 不再按返回值释放。 */
-    (void)XObject_setProperty((XObject*)self, &key, v);
-    XClassDeinit(&key);
+    xmenu_objSetInt64Prop((XObject*)self, keyUtf8, value);
 }
 
 static int64_t xmenu_int64Prop(const XMenu* self, const char* keyUtf8,
                                int64_t fallback)
 {
-    XString key;
-    XVariant* v;
-
-    if (!self || !keyUtf8)
-        return fallback;
-    XString_init(&key);
-    XString_assign_utf8(&key, keyUtf8);
-    v = XObject_property_const((const XObject*)self, &key);
-    XClassDeinit(&key);
-    return v ? XVariant_toInt64(v) : fallback;
+    return xmenu_objInt64Prop((const XObject*)self, keyUtf8, fallback);
 }
 
 static void xmenu_setPtrProp(XMenu* self, const char* keyUtf8, void* value)
 {
-    XString key;
-    XVariant* v;
-
-    if (!self || !keyUtf8)
-        return;
-    v = XVariant_create_ptr(value);
-    if (!v)
-        return;
-    XString_init(&key);
-    XString_assign_utf8(&key, keyUtf8);
-    (void)XObject_setProperty((XObject*)self, &key, v);   /* 总是接管 v */
-    XClassDeinit(&key);
+    xmenu_objSetPtrProp((XObject*)self, keyUtf8, value);
 }
 
 static void* xmenu_ptrProp(const XMenu* self, const char* keyUtf8)
 {
-    XString key;
-    XVariant* v;
-
-    if (!self || !keyUtf8)
-        return NULL;
-    XString_init(&key);
-    XString_assign_utf8(&key, keyUtf8);
-    v = XObject_property_const((const XObject*)self, &key);
-    XClassDeinit(&key);
-    return v ? XVariant_toPtr(v) : NULL;
+    return xmenu_objPtrProp((const XObject*)self, keyUtf8);
 }
 
 /** @brief 取消未决的悬停弹出定时器（无未决时为幂等）。 */
@@ -1178,6 +1772,10 @@ static void xmenu_close(XMenu* self)
     if (self->m_parentMenu &&
         xmenu_ptrProp(self->m_parentMenu, XMENU_PROP_OPEN_SUB) == self)
         xmenu_removeProp(self->m_parentMenu, XMENU_PROP_OPEN_SUB);
+    /* SP-07②：对标 QMenuPrivate::hideMenu 的
+     * `menu->d_func()->causedPopup.widget = nullptr;`（qmenu.cpp:619-622）：
+     * 菜单收起即恢复「上下文菜单」缺省（下次菜单栏弹出会重新置位）。 */
+    XMenu_setCausedByMenuBar(self, false);
     xmenu_emitVoid(self, (size_t)XMenu_aboutToHide_signal);
     XWidget_hide((XWidget*)self);
     /* 焦点回交（对标 Qt closePopup 的焦点还原，qapplication.cpp:
@@ -1427,6 +2025,195 @@ static int xmenu_iconColumnWidth(const XMenu* self)
     return 0;
 }
 
+/* L5903 勾选列（对标 QStyleOptionMenuItem 的 checkable 列宽公式
+ * qcommonstyle.cpp:4936-4962：`if (checkable && maxpmw < 20)
+ * width += 20 - maxpmw`——勾选列与图标列合计封顶 20）。 */
+#define XMENU_CHECK_COLUMN_WIDTH 20
+
+/** @brief 菜单是否含可见可勾选条目（对标 QMenuPrivate::hasCheckableItems）。
+ * @details L5903：预扫门与 maxIconWidth 同款（qmenu.cpp:371-373——
+ *          `if (action->isSeparator() || !action->isVisible()) continue;
+ *          hasCheckableItems |= action->isCheckable();`）。菜单级旗标：
+ *          任一条目可勾选 ⇒ 所有条目文本起点统一右移（勾选列对所有行
+ *          生效，同图标列口径）。 */
+static bool xmenu_hasCheckableItems(const XMenu* self)
+{
+    int64_t i;
+    int64_t n;
+
+    if (!self || !self->m_actions)
+        return false;
+    n = XVector_size_base((const XContainer*)self->m_actions);
+    for (i = 0; i < n; ++i) {
+        XAction** item = (XAction**)XVector_at_base(
+            (const XVector*)self->m_actions, i);
+        XAction* action = item ? *item : NULL;
+
+        if (!action || !XAction_isVisible(action) ||
+            XAction_isSeparator(action))
+            continue;
+        if (XAction_isCheckable(action))
+            return true;
+    }
+    return false;
+}
+
+/** @brief 勾选列宽：菜单含可见可勾选条目且图标列不足 20 时返回
+ *         20−图标列宽，否则 0。
+ * @details 对标 qcommonstyle.cpp:4957-4958 的
+ *          `if (checkable && maxpmw < 20) width += 20 - maxpmw`——
+ *          勾选列与图标列共享 20px 预算（图标列满 20 时勾选列折算为 0，
+ *          Qt 以图标替代勾选指示，qfusionstyle.cpp:1491 的 icon.isNull()
+ *          分支同口径）。 */
+static int xmenu_checkColumnWidth(const XMenu* self)
+{
+    int iconCol = xmenu_iconColumnWidth(self);
+
+    if (!xmenu_hasCheckableItems(self))
+        return 0;
+    return iconCol < XMENU_CHECK_COLUMN_WIDTH
+        ? XMENU_CHECK_COLUMN_WIDTH - iconCol : 0;
+}
+
+/* ==================== 快捷键列（对标 QMenu 的 tabWidth / reservedShortcutWidth） ==================== */
+
+/* 条目左右内边距：sizeHint 宽 = 文本列 + 快捷键列 + 左 6 + 右 18
+ * （原公式的 `+ 24` 即 6 + 18，数值不变）。快捷键列右对齐到条目右缘
+ * 减 XMENU_ITEM_RIGHT_MARGIN（= 文本区右缘），见 xmenu_drawShortcut。 */
+#define XMENU_ITEM_LEFT_MARGIN  6
+#define XMENU_ITEM_RIGHT_MARGIN 18
+
+/** @brief 动作快捷键显示文本的实测宽（无快捷键/NULL/空文本返回 0）。
+ * @details 度量字体取菜单字体（对标 Qt 的 qfm = q->fontMetrics()，
+ *          qmenu.cpp:417-426 的 `horizontalAdvance(seq.toString(...))`）。
+ *          显示文本按 Qt 口径解析：text 内嵌 '\t' 后缀优先于显式
+ *          shortcutText（xmenu_actionView；qmenu.cpp:417-420/:1636-1640）。
+ * @param self 菜单对象（上下文门控判定）；可为 NULL。
+ * @param action 动作借用指针；可为 NULL。
+ * @param font 度量字体（借用）；可为 NULL。
+ * @return 文本宽（像素）；无快捷键返回 0。 */
+static int xmenu_actionShortcutWidth(const XMenu* self,
+                                     const XAction* action,
+                                     const XFont* font)
+{
+    XMenuActionView view;
+
+    if (!action || !font)
+        return 0;
+    xmenu_actionView(self, action, &view);
+    if (!view.m_shortcut || !view.m_shortcut[0])
+        return 0;
+    return XPainter_textWidth(font, view.m_shortcut);
+}
+
+/** @brief 菜单级快捷键列宽（对标 QMenuPrivate::tabWidth 的最终值：
+ *         可见普通条目快捷键显示文本实测宽的最大值）。
+ * @details 整列宽在 sizeHint 末尾再加（qmenu.cpp:456
+ *          `max_column_width += tabWidth`）；绘制路径用本函数取列宽作
+ *          是否预留的开关，见 xmenu_drawShortcut。空文本/隐藏条目/
+ *          分隔条不贡献列宽。
+ * @param self 菜单对象；可为 NULL。
+ * @param font 度量字体（借用）；可为 NULL。
+ * @return 快捷键列宽（像素）；无快捷键条目返回 0。 */
+static int xmenu_shortcutColumnWidth(const XMenu* self, const XFont* font)
+{
+    int64_t i;
+    int64_t n;
+    int maxWidth = 0;
+
+    if (!self || !self->m_actions || !font)
+        return 0;
+    n = XVector_size_base((const XContainer*)self->m_actions);
+    for (i = 0; i < n; ++i) {
+        XAction** item = (XAction**)XVector_at_base(self->m_actions, i);
+        XAction* action = item ? *item : NULL;
+        int width;
+
+        if (!action || !XAction_isVisible(action) ||
+            XAction_isSeparator(action))
+            continue;
+        width = xmenu_actionShortcutWidth(self, action, font);
+        if (width > maxWidth)
+            maxWidth = width;
+    }
+    return maxWidth;
+}
+
+/** @brief 快捷键文本颜色（对齐样式层条目标题色：选中 HighlightedText、
+ *         否则 WindowText；禁用取 Mid）。
+ * @details 与 XCommonStyle.c:3632-3636 的标题取色同源（selected →
+ *          HighlightedText，否则 WindowText，!enabled → Mid），对齐
+ *          qfusionstyle.cpp:1548-1551 先按 selected 选 pen、:1589 用同一
+ *          pen 画快捷键。深色调色板下 WindowText=(240,240,240)
+ *          （XPalette.c:217），不会出现黑字落深底不可见。
+ * @param self 菜单对象（取调色板）；可为 NULL。
+ * @param action 条目动作（取 enabled）；可为 NULL。
+ * @param selected 条目是否高亮/选中。
+ * @return ARGB 颜色；调色板无该色时回退白（选中）/黑（未选中）。 */
+static uint32_t xmenu_shortcutColor(const XMenu* self, const XAction* action,
+                                    bool selected)
+{
+    uint32_t color = 0;
+
+    if (!self || !action)
+        return selected ? 0xFFFFFFFFu : 0xFF000000u;
+#if XPALETTE_ON
+    {
+        XPalette palette = XWidget_palette((const XWidget*)self);
+        XPaletteColorRole role = selected ? XPaletteColorRole_HighlightedText
+                                          : XPaletteColorRole_WindowText;
+        XColor c;
+
+        if (!XAction_isEnabled(action))
+            role = XPaletteColorRole_Mid;
+        c = XPalette_color(&palette, XPaletteColorGroup_Current, role);
+        color = XColor_rgba(&c);
+    }
+#endif
+    if (color == 0)
+        color = selected ? 0xFFFFFFFFu : 0xFF000000u;
+    return color;
+}
+
+/**
+ * @brief 在条目右侧预留的快捷键列内右对齐绘制快捷键文本（空则不画）。
+ * @details 对齐 qfusionstyle.cpp:1567-1589：文本矩形宽度扣除
+ *          reservedShortcutWidth，快捷键画在文本区右侧的预留列，且与
+ *          标题同一 pen（调用方按调色板/选中态算好 color）。列右缘 =
+ *          条目右缘 − XMENU_ITEM_RIGHT_MARGIN，与 VXMenu_sizeHint 的
+ *          加宽公式同源。
+ * @param painter 目标绘制器；可为 NULL。
+ * @param shortcutUtf8 快捷键显示文本（借用；由 xmenu_actionView 解析
+ *                     tab 内嵌/上下文门控后的结果）；可为 NULL/空。
+ * @param cell 条目行矩形；可为 NULL。
+ * @param shortcutColumn 菜单级快捷键列宽；≤0 表示无快捷键列，不画。
+ * @param font 菜单字体（借用，度量/基线用）。
+ * @param color 文本颜色（ARGB）。
+ */
+static void xmenu_drawShortcut(XPainter* painter, const char* shortcutUtf8,
+                               const XRect* cell, int shortcutColumn,
+                               const XFont* font, uint32_t color)
+{
+    const char* utf8 = shortcutUtf8;
+    int width;
+    int x;
+    int y;
+
+    if (!painter || !cell || !font || shortcutColumn <= 0)
+        return;
+    if (!utf8 || !utf8[0])
+        return;
+    width = XPainter_textWidth(font, utf8);
+    if (width <= 0)
+        return;
+    x = cell->x + cell->width - XMENU_ITEM_RIGHT_MARGIN - width;
+    if (x < cell->x + XMENU_ITEM_LEFT_MARGIN)
+        x = cell->x + XMENU_ITEM_LEFT_MARGIN;
+    y = cell->y + (cell->height - XPainter_textHeight(font)) / 2 +
+        XPainter_textAscent(font);
+    XPainter_drawText(painter, x, y, utf8, color);
+}
+
 /** @brief 在 (x, 行内垂直居中) 画动作图标（P3-18②）。
  * @details 解码链与 XTabBar 页签图标同款：XIcon_init_file_2 →
  *          XIcon_pixmap → XPixmap_toImage → XPainter_drawImage；
@@ -1471,6 +2258,26 @@ static void xmenu_drawActionIcon(const XAction* action, XPainter* painter,
     XClassDeinit((XClass*)&icon);
 }
 
+/** @brief 条目行是否与 PAINT 脏区相交（局部刷新的行级跳过）。
+ *  @details dirty 为 NULL 时（公开 XMenu_drawContents 整幅绘制 / 裁剪
+ *          编译开关关闭）恒真，绘制路径与引入局部刷新前完全一致。
+ *          探测矩形在行下缘外再放一档图标高：条目图标垂直居中后可能
+ *          越过行底（xmenu_drawActionIcon 的 iy 只钳上界），不放会漏画
+ *          脏区紧贴行底外的图标像素。
+ *  @param cell 条目行矩形（控件局部坐标）。
+ *  @param dirty PAINT 事件矩形（控件局部坐标；NULL=整幅）。
+ *  @return 该行需要绘制返回 true。 */
+static bool xmenu_cellNeedsPaint(const XRect* cell, const XRect* dirty)
+{
+    XRect probe;
+
+    if (!dirty)
+        return true;
+    probe = *cell;
+    probe.height += XMENU_ICON_PAINT_SIZE;
+    return XRect_intersects(&probe, dirty);
+}
+
 /* ==================== 尺寸（对标 QMenu::sizeHint） ==================== */
 
 /* SizeHint 虚槽体（对标 QMenu::sizeHint；《api命名风格》`*_base` 契约：
@@ -1484,6 +2291,7 @@ static XSize VXMenu_sizeHint(const XWidget* self)
     int64_t count;
     int64_t i;
     int maxWidth;
+    int shortcutCol = 0;
 
     XSize_init(&out, 0, 0);
     if (!menu)
@@ -1496,9 +2304,15 @@ static XSize VXMenu_sizeHint(const XWidget* self)
     maxWidth = 0;
     /* P3-18③：有「菜单中可见」图标的条目存在时整列右移（Qt 的
      * sizeFromContents(CT_MenuItem) 把 maxIconWidth 计入每条宽度，
-     * qmenu.cpp:435-466）。 */
+     * qmenu.cpp:435-466）。L5903：菜单含可见可勾选条目时勾选列同样
+     * 计入每条宽度（qcommonstyle.cpp:4957-4958 的 20−maxIconWidth
+     * 折算——与图标列共享 20px 预算，不叠加）。 */
     {
         int iconCol = xmenu_iconColumnWidth(menu);
+        int checkCol = xmenu_checkColumnWidth(menu);
+        /* SP-07：快捷键列宽按菜单字体实测，且按 Qt 的**逐条累计**口径
+         * 参与每条宽度（见循环内注释）；shortcutCol 在循环中累计成
+         * 最终 tabWidth，末尾整列加宽（qmenu.cpp:456）。 */
         for (i = 0; i < count; ++i) {
             XAction** item = (XAction**)XVector_at_base(
                 (XContainer*)menu->m_actions, i);
@@ -1513,22 +2327,64 @@ static XSize VXMenu_sizeHint(const XWidget* self)
                 (!label || XString_length_base(label) == 0))
                 continue;
             {
-                const char* text = label ? XString_toUtf8((XString*)label)
-                                         : NULL;
+                XMenuActionView view;
                 int width;
+                int scWidth;
 
-                if (!text)
-                    text = "";
-                width = XPainter_textWidth(&font, text) + iconCol;
-                if (XAction_menu(*item))
-                    width += 16; /* 子菜单箭头预留。 */
+                /* SP-07：正文/快捷键列按 Qt 口径拆分——text 内嵌 '\t'
+                 * 后缀优先于显式 shortcutText（qmenu.cpp:417-420/:1636）。 */
+                xmenu_actionView(menu, *item, &view);
+                scWidth = (view.m_shortcut && view.m_shortcut[0])
+                              ? XPainter_textWidth(&font, view.m_shortcut)
+                              : 0;
+                width = XPainter_textWidth(&font, view.m_text) + iconCol +
+                        checkCol;
+                if (scWidth > 0 || view.m_hasTextAccel) {
+                    /* Qt 的 per-item partial reservedShortcutWidth：
+                     * initStyleOption 在 qmenu.cpp:405 早于本条快捷键的
+                     * 累计（:419/:425），故本条只拿到**上一条为止**的
+                     * tabWidth；本条快捷键在本条之后才并入累计。CT_MenuItem
+                     * 对带快捷文本的条目加该 partial 值
+                     * （qfusionstyle.cpp:3056-3057），最后整列再加最终
+                     * tabWidth（qmenu.cpp:456）⇒ 菜单宽随动作顺序变化。
+                     * `view.m_hasTextAccel`：text 含 tab 但后缀为空时 Qt 仍走
+                     * 「contains('\t')」分支（不叠子菜单箭头宽，:3056）。 */
+                    width += shortcutCol;
+                    if (scWidth > shortcutCol)
+                        shortcutCol = scWidth;
+                } else if (XAction_menu(*item)) {
+                    /* 子菜单箭头与快捷列二选一：带快捷文本的条目按快捷列
+                     * 计，不再叠加 16px 箭头宽（qfusionstyle.cpp:3056-3059
+                     * 的 `if (text.contains('\t')) ... else if (SubMenu)`）。 */
+                    width += 16;
+                }
                 if (width > maxWidth)
                     maxWidth = width;
             }
         }
     }
     XClassDeinit(&font);
-    out.width = maxWidth + 24;
+    /* SP-07：宽度 = 文本列 + 快捷键列 + 左 6 + 右 18。快捷键列整列加宽，
+     * 与 Qt `max_column_width += tabWidth`（qmenu.cpp:456）同口径。 */
+    out.width = maxWidth + shortcutCol +
+                XMENU_ITEM_LEFT_MARGIN + XMENU_ITEM_RIGHT_MARGIN;
+    /* SP-07③：Fusion `QFusionStyle::sizeFromContents(CT_MenuItem)` 对每个
+     * 条目钳 `newSize.setWidth(qMax:int(newSize.width(),
+     * QStyleHelper::dpiScaled(120, dpi)))`（qfusionstyle.cpp:3087），随后
+     * QMenu 才 `max_column_width += tabWidth`（qmenu.cpp:456）。X 的菜单级
+     * 列宽 = maxItem + tabWidth ⇒ 在**加 tabWidth 之前**把列宽下限钳到
+     * dpiScaled(120)；空菜单（无布局行）不钳（Qt 空 actionRects 无下限）。
+     * 只对 Fusion 生效：QCommonStyle 的 CT_MenuItem 无该分支。 */
+#if XSTYLE_ON
+    if (xmenu_styleIsFusion(menu) && xmenu_layoutRowCount(menu) > 0) {
+        int minColumn = XStyle_dpiScaled(120, NULL);
+        int column = maxWidth + XMENU_ITEM_LEFT_MARGIN +
+                     XMENU_ITEM_RIGHT_MARGIN;
+        if (column < minColumn)
+            column = minColumn;
+        out.width = column + shortcutCol;
+    }
+#endif
     /* 高 = 撕离把手条带 + 参与布局的视觉行数 × 条目高：折叠的分隔条/
      * 隐藏动作不占行（QMenu::sizeHint 取 actionRects 并集——tearoff 条
      * 带计入 actionRects 高度预算，qmenu.cpp:2260-2276 + 457）。 */
@@ -1577,13 +2433,24 @@ static void xmenu_drawSeparator(const XMenu* self, XPainter* painter,
     }
 }
 
-void XMenu_drawContents(XMenu* self, XPainter* painter)
+/** @brief 菜单绘制体（可带 PAINT 脏区；公开整幅入口为
+ *         XMenu_drawContents）。
+ *  @details dirty 非 NULL 时跳过与脏区不相交的条目行（行级跳过，配合
+ *          paintEvent 的 XPainter_setClipRect 把悬停高亮重绘收敛到脏区）；
+ *          dirty 为 NULL 时逐像素按整幅绘制（离屏渲染/测试口径不变）。
+ *  @param self 菜单对象；可为 NULL。
+ *  @param painter 目标绘制器；可为 NULL。
+ *  @param dirty PAINT 事件矩形借用（控件局部坐标）；NULL 表示整幅。 */
+static void xmenu_drawContentsClipped(XMenu* self, XPainter* painter,
+                                      const XRect* dirty)
 {
     XRect rect;
     XFont font;
     int64_t count;
     int64_t i;
     int iconColumn;
+    int checkColumn; /* L5903：勾选列宽（自绘回退分支）。 */
+    int shortcutColumn; /* SP-07：快捷键列宽（自绘回退分支）。 */
 
     if (!self || !painter)
         return;
@@ -1597,6 +2464,9 @@ void XMenu_drawContents(XMenu* self, XPainter* painter)
         int64_t n;
         int64_t k;
         int iconCol;
+        int checkCol;
+        int shortcutCol;
+        bool menuHasCheckable;
         int tearH = xmenu_tearoffHeight(self);
         XStyleOption_init(&panel, XStylePE_PanelMenu);
         panel.m_rect = rect;
@@ -1613,6 +2483,12 @@ void XMenu_drawContents(XMenu* self, XPainter* painter)
         font = XWidget_font((XWidget*)self);
         XPainter_setFont(painter, &font);
         iconCol = xmenu_iconColumnWidth(self);
+        /* L5903：菜单级旗标（任一可见条目可勾选）随条目选项下发，
+         * 供样式层 CT_MenuItem 同款列宽/勾选指示消费。 */
+        menuHasCheckable = xmenu_hasCheckableItems(self);
+        checkCol = xmenu_checkColumnWidth(self);
+        /* SP-07：菜单级快捷键列宽（与 VXMenu_sizeHint 同源同参）。 */
+        shortcutCol = xmenu_shortcutColumnWidth(self, &font);
         n = self->m_actions
                 ? (int64_t)XVector_size_base((const XContainer*)self->m_actions)
                 : 0;
@@ -1630,6 +2506,12 @@ void XMenu_drawContents(XMenu* self, XPainter* painter)
             XRect_init(&cell, rect.x,
                        rect.y + tearH + row * self->m_actionHeight,
                        rect.width, self->m_actionHeight);
+            /* [局部刷新 2026-11-22] 行级跳过：与 PAINT 脏区不相交的条目
+             * 不画（文字整形/省略号计算的开销裁剪兜不住）。cell 是全宽
+             * 行矩形，条目绘制（背景/文本/箭头/图标）均落在该行内或
+             * 行下一档图标高内，跳过不影响脏区内像素。 */
+            if (!xmenu_cellNeedsPaint(&cell, dirty))
+                continue;
             if (XAction_isSeparator(act)) {
                 xmenu_drawSeparator(self, painter, act, &cell);
                 continue;
@@ -1641,22 +2523,59 @@ void XMenu_drawContents(XMenu* self, XPainter* painter)
                  * m_maxIconWidth（图标列有效值：无可见图标为 0，样式层
                  * 按此右移文本，qfusionstyle 同口径）。 */
                 XStyleOptionMenuItem mi;
+                XMenuActionView view;
+                const char* label;
+                char elided[1024];
+                bool selected = (act == self->m_activeAction);
+                /* SP-07：正文/快捷键列按 Qt 口径拆分（tab 内嵌优先于显式
+                 * shortcutText，qmenu.cpp:417-420/:1636-1640）。 */
+                xmenu_actionView(self, act, &view);
+                label = view.m_text;
                 XStyleOptionMenuItem_init(&mi, XStyleCE_MenuItem);
                 mi.m_base.m_rect = cell;
                 mi.m_base.m_state = XAction_isEnabled(act)
                     ? XStyleState_Enabled : 0;
-                if (act == self->m_activeAction) {
+                if (selected) {
                     mi.m_base.m_state |= XStyleState_Selected;
                     mi.m_base.m_selected = true;
                 }
-                mi.m_base.m_text = XString_toUtf8(
-                    XAction_text_const(act) ? XAction_text_const(act) : NULL);
+                mi.m_base.m_text = label;
+                /* SP-07：标题按预留的快捷键列收窄并 ElideMiddle（Qt
+                 * qfusionstyle.cpp:1567-1569 的 textRect 扣除
+                 * reservedShortcutWidth、:1605-1607 的 elidedText）——
+                 * 屏幕钳窄/运行期文本变长时标题不压到快捷键列上。 */
+                if (shortcutCol > 0 && label && label[0]) {
+                    int avail = cell.width - iconCol - 4 - checkCol -
+                                shortcutCol - XMENU_ITEM_RIGHT_MARGIN;
+                    if (avail < 0)
+                        avail = 0;
+                    mi.m_base.m_text = XCommonStyle_elideText(
+                        elided, (int)sizeof(elided), label,
+                        (int)XAbstractItemViewTextElideMode_ElideMiddle,
+                        avail, &font);
+                }
                 if (XAction_menu(act))
                     mi.m_menuItemType = XStyleOptionMenuItemType_SubMenu;
                 else if (act == self->m_defaultAction)
                     mi.m_menuItemType =
                         XStyleOptionMenuItemType_DefaultItem;
                 mi.m_maxIconWidth = iconCol;
+                mi.m_menuHasCheckableItems = menuHasCheckable;
+                /* SP-07：快捷键列宽随选项下发（对标 option->reservedShortcutWidth，
+                 * qmenu.cpp:1644）；文本区收窄与绘制由菜单侧承载。 */
+                mi.m_reservedShortcutWidth = shortcutCol;
+                if (!XAction_isCheckable(act)) {
+                    mi.m_checkType =
+                        XStyleOptionMenuItemCheckType_NotCheckable;
+                } else {
+                    const XActionGroup* group =
+                        (const XActionGroup*)XAction_actionGroup(act);
+                    mi.m_checkType =
+                        (group && XActionGroup_isExclusive(group))
+                            ? XStyleOptionMenuItemCheckType_Exclusive
+                            : XStyleOptionMenuItemCheckType_NonExclusive;
+                    mi.m_checked = XAction_isChecked(act);
+                }
                 /* P3-18③：图标列在菜单侧承载——传给样式的条目矩形收窄
                  * 到图标列右侧（样式在此起点画文本），图标本体由本函数在
                  * 收窄区外侧自画（见 drawControl 之后）。 */
@@ -1674,6 +2593,12 @@ void XMenu_drawContents(XMenu* self, XPainter* painter)
                 if (iconCol > 0)
                     xmenu_drawActionIcon(act, painter, rect.x + 6, cell.y,
                                          self->m_actionHeight);
+                /* SP-07：快捷键文本右对齐画在预留列（空则不画），颜色与
+                 * 样式层标题同源（选中 HighlightedText / 否则 WindowText）。
+                 * 文本由 xmenu_actionView 按 tab/上下文门控解析。 */
+                xmenu_drawShortcut(painter, view.m_shortcut, &cell,
+                                   shortcutCol, &font,
+                                   xmenu_shortcutColor(self, act, selected));
             }
         }
         XClassDeinit(&font);
@@ -1691,6 +2616,10 @@ void XMenu_drawContents(XMenu* self, XPainter* painter)
                       (const XContainer*)self->m_actions)
                 : 0;
     iconColumn = xmenu_iconColumnWidth(self);
+    /* L5903：勾选列宽（20−图标列折算；样式分支同源公式）。 */
+    checkColumn = xmenu_checkColumnWidth(self);
+    /* SP-07：菜单级快捷键列宽（与 VXMenu_sizeHint 同源同参）。 */
+    shortcutColumn = xmenu_shortcutColumnWidth(self, &font);
     for (i = 0; i < count; ++i) {
         XAction** item = (XAction**)XVector_at_base(
             (XContainer*)self->m_actions, i);
@@ -1709,6 +2638,10 @@ void XMenu_drawContents(XMenu* self, XPainter* painter)
         y = rect.y + xmenu_tearoffHeight(self) +
             row * self->m_actionHeight;
         XRect_init(&cell, rect.x, y, rect.width, self->m_actionHeight);
+        /* [局部刷新 2026-11-22] 同行级跳过（自绘回退分支）：脏区外的
+         * 条目整行不画，脏区内的像素由 clip + 未跳过行保证。 */
+        if (!xmenu_cellNeedsPaint(&cell, dirty))
+            continue;
         if (XAction_isSeparator(action)) {
             xmenu_drawSeparator(self, painter, action, &cell);
             continue;
@@ -1716,22 +2649,75 @@ void XMenu_drawContents(XMenu* self, XPainter* painter)
         if (action == self->m_activeAction)
             XPainter_fillRect(painter, &cell, 0xFFB0C4DEu);
         {
-            const char* text = XString_toUtf8(
-                XAction_text_const(action) ? XAction_text_const(action)
-                                           : NULL);
+            XMenuActionView view;
+            const char* text;
             const XFont* drawFont = &font;
             XFont boldFont;
+            char elided[1024];
             bool bold = (action == self->m_defaultAction);
             int ascent;
             int textX;
             uint32_t color;
 
-            if (!text)
-                text = "";
+            /* SP-07：正文/快捷键列按 Qt 口径拆分（tab 内嵌优先于显式
+             * shortcutText，qmenu.cpp:417-420/:1636-1640）。 */
+            xmenu_actionView(self, action, &view);
+            text = view.m_text;
             /* P3-18②：图标列在文本起点左侧（列宽内垂直居中）。 */
             if (iconColumn > 0)
                 xmenu_drawActionIcon(action, painter, rect.x + 6, y,
                                      self->m_actionHeight);
+            /* L5903：勾选指示（自绘回退分支；语义与样式层 xcs_drawMenuItem
+             * 勾选分支同口径——Exclusive 选中实心圆点 / 非独占空框+对勾，
+             * qfusionstyle.cpp:1447-1500）。 */
+            if (checkColumn > 0 && XAction_isCheckable(action)) {
+                const XActionGroup* group =
+                    (const XActionGroup*)XAction_actionGroup(action);
+                bool exclusive = group && XActionGroup_isExclusive(group);
+                bool checked = XAction_isChecked(action);
+                uint32_t fg = XAction_isEnabled(action)
+                    ? 0xFF000000u : 0xFF808080u;
+                XRect box;
+                XRect_init(&box, rect.x + 6 + 3,
+                           y + (self->m_actionHeight - 13) / 2, 13, 13);
+                if (box.y < y) box.y = y;
+                if (exclusive) {
+                    if (checked) {
+                        /* 实心圆点（逐行收窄填充，无形状层回退同款）。 */
+                        int cx = box.x + box.width / 2;
+                        int cy = box.y + box.height / 2;
+                        int rad = box.height * 7 / 10 / 2;
+                        int r2;
+                        if (rad < 2) rad = 2;
+                        for (r2 = 0; r2 < rad * 2; ++r2) {
+                            int hw = (int)(0.8 * (rad - r2));
+                            if (hw < 1) hw = 1;
+                            XPainter_fillRect(painter,
+                                &(XRect){cx - hw, cy - rad + r2,
+                                         hw * 2 + 1, 1}, fg);
+                        }
+                    }
+                } else {
+                    /* 空框；选中补对勾（与 xcs_drawIndicatorCheckBox 同形）。 */
+                    XPainter_fillRect(painter,
+                        &(XRect){box.x, box.y, box.width, 1}, fg);
+                    XPainter_fillRect(painter,
+                        &(XRect){box.x, box.y, 1, box.height}, fg);
+                    XPainter_fillRect(painter,
+                        &(XRect){box.x, box.y + box.height - 1,
+                                 box.width, 1}, fg);
+                    XPainter_fillRect(painter,
+                        &(XRect){box.x + box.width - 1, box.y, 1,
+                                 box.height}, fg);
+                    if (checked) {
+                        XPainter_setPen(painter, fg);
+                        XPainter_drawLine(painter, box.x + 3, box.y + 7,
+                                          box.x + 6, box.y + 10);
+                        XPainter_drawLine(painter, box.x + 6, box.y + 10,
+                                          box.x + 10, box.y + 3);
+                    }
+                }
+            }
             /* P3-16 自绘分支：缺省动作用粗体（对标 Fusion CE_MenuItem
              * 的 DefaultItem 分支 qfusionstyle.cpp:1502-1512
              * `QFont f = opt->font; f.setBold(true)`）。 */
@@ -1741,7 +2727,24 @@ void XMenu_drawContents(XMenu* self, XPainter* painter)
                 XPainter_setFont(painter, &boldFont);
                 drawFont = &boldFont;
             }
-            textX = rect.x + 6 + iconColumn; /* P3-18③ 文本起点右移。 */
+            /* SP-07：标题按预留的快捷键列收窄并 ElideMiddle（同样式分支，
+             * Qt qfusionstyle.cpp:1567-1569 + :1605-1607）——窗口被屏幕
+             * 钳窄或运行期文本变长时标题不压到快捷键列上。样式关闭的
+             * 构建没有公共省略设施，保持旧口径不省略。 */
+#if XSTYLE_ON
+            if (shortcutColumn > 0 && text[0]) {
+                int avail = cell.width - (6 + iconColumn + checkColumn) -
+                            shortcutColumn - XMENU_ITEM_RIGHT_MARGIN;
+                if (avail < 0)
+                    avail = 0;
+                text = XCommonStyle_elideText(
+                    elided, (int)sizeof(elided), text,
+                    (int)XAbstractItemViewTextElideMode_ElideMiddle, avail,
+                    drawFont);
+            }
+#endif
+            /* L5903：文本起点随勾选列右移（同 P3-18③ 图标列口径）。 */
+            textX = rect.x + 6 + iconColumn + checkColumn;
             ascent = XPainter_textAscent(drawFont);
             color = XAction_isEnabled(action) ? 0xFF000000u : 0xFF808080u;
             XPainter_drawText(painter, textX,
@@ -1755,6 +2758,19 @@ void XMenu_drawContents(XMenu* self, XPainter* painter)
                 XPainter_setFont(painter, &font);
                 XClassDeinit(&boldFont);
             }
+        }
+        /* SP-07：快捷键文本右对齐画在预留列（空则不画；子菜单箭头的
+         * 5px 三角形在右缘 −14..−9，列右缘 −18 留 4px 间隙不重叠）。
+         * 回退分支背景是固定浅色（本函数自绘口径），快捷键保持黑/灰，
+         * 与同分支标题色一致；样式分支走调色板（见上方）。 */
+        {
+            XMenuActionView scView;
+
+            xmenu_actionView(self, action, &scView);
+            xmenu_drawShortcut(painter, scView.m_shortcut, &cell,
+                               shortcutColumn, &font,
+                               XAction_isEnabled(action)
+                                   ? 0xFF000000u : 0xFF808080u);
         }
         if (XAction_menu(action)) {
             int arrowX = rect.x + rect.width - 14;
@@ -1775,6 +2791,14 @@ void XMenu_drawContents(XMenu* self, XPainter* painter)
     XClassDeinit(&font);
 }
 
+void XMenu_drawContents(XMenu* self, XPainter* painter)
+{
+    /* 公开离屏绘制入口：不带 PAINT 脏区，整幅绘制（行为与局部刷新前
+     * 逐像素一致）；带脏区的局部刷新路径在 VXMenu_paintEvent 内走
+     * xmenu_drawContentsClipped。 */
+    xmenu_drawContentsClipped(self, painter, NULL);
+}
+
 static void VXMenu_paintEvent(XWidget* self, XEvent* event)
 {
 #if !XWINDOWEVENT_ON
@@ -1786,6 +2810,9 @@ static void VXMenu_paintEvent(XWidget* self, XEvent* event)
     XImage* image;
     XPoint offset;
     XPainter painter;
+#if XPAINTER_CLIP_ON
+    XRect dirty;
+#endif
 
     if (!menu || !event || XEvent_type(event) != XEVENT_TYPE_PAINT)
         return;
@@ -1800,7 +2827,21 @@ static void VXMenu_paintEvent(XWidget* self, XEvent* event)
     offset = XWidget_paintOffset(self);
     if (offset.x != 0 || offset.y != 0)
         XPainter_translate(&painter, (float)offset.x, (float)offset.y);
+#if XPAINTER_CLIP_ON
+    /* [局部刷新 2026-11-22] 消费 PAINT 矩形（对标 Qt drawWidget 的
+     * systemClip；与 XPushButton.c:847-850、XTreeView.c:2750-2756
+     * 同范式）：先裁剪到脏区，再按行跳过不相交条目。事件矩形是控件
+     * 局部坐标，在 translate 之后设置使裁剪与绘制同处 painter 坐标系
+     * （与上述两处先例同序）。 */
+    dirty = XPaintEvent_rect((const XPaintEvent*)event);
+    XPainter_setClipRect(&painter, &dirty,
+                         XPainterClipOperation_ReplaceClip);
+    xmenu_drawContentsClipped(menu, &painter, &dirty);
+#else
+    /* 裁剪构建（XPAINTER_CLIP_ON=0）：无裁剪时保留整幅重绘，行级跳过
+     * 一并关闭（否则整幅背景填充会抹掉被跳过行的像素）。 */
     XMenu_drawContents(menu, &painter);
+#endif
     XPainter_end(&painter);
     XPainter_deinit(&painter);
 #endif /* XWINDOWEVENT_ON */
@@ -2262,6 +3303,11 @@ static void VXMenu_copy(XMenu* self, const XMenu* other)
     }
     self->m_defaultAction = NULL;
     self->m_activeAction = NULL;
+    /* 平台后端不共享：源有真实后端时，拷贝也建自己的后端并同步拷贝后的
+     * 动作表（对标 QObject 不可拷贝——这里仅泛型拷贝槽的防御语义）。 */
+    self->m_platformMenu = NULL;
+    if (XMenu_platformMenu_typed(other))
+        XMenu_ensurePlatformMenu(self);
 }
 
 static void VXMenu_move(XMenu* self, XMenu* other)
@@ -2308,6 +3354,9 @@ static void VXMenu_move(XMenu* self, XMenu* other)
     other->m_tarnPopup = NULL;
     self->m_tearOffTorn = other->m_tearOffTorn;
     other->m_tearOffTorn = false;
+    /* 平台后端所有权随移动转手（历史不透明句柄按位一并转手）。 */
+    self->m_platformMenu = other->m_platformMenu;
+    other->m_platformMenu = NULL;
 }
 
 static void VXMenu_deinit(XMenu* self)
@@ -2330,6 +3379,10 @@ static void VXMenu_deinit(XMenu* self)
     self->m_defaultAction = NULL;
     self->m_activeAction = NULL;
     self->m_execResult = NULL;
+    /* SP-07④：析构前归还本菜单的全部快捷键登记（共享件按引用销毁）。
+     * 登记件以菜单栏为 QObject 父，不随动作子链；借用动作可存活到菜单
+     * 之后，必须在此归还，否则会留下无效锚。 */
+    xmenu_actionShortcutDetachAll(self);
     if (self->m_actions) {
         while (XVector_size_base((XContainer*)self->m_actions) > 0) {
             int64_t sizeBefore =
@@ -2377,6 +3430,16 @@ static void VXMenu_deinit(XMenu* self)
     if (self->m_icon) {
         XClassDelete((XClass*)self->m_icon);
         self->m_icon = NULL;
+    }
+    /* 平台后端由本菜单拥有（对标 QMenu 析构释放 platformMenu）；
+     * 历史不透明句柄非本模块对象，绝不释放。XPlatformMenu 的析构
+     * 会级联释放其全部菜单项。 */
+    {
+        XPlatformMenu* backend = XMenu_platformMenu_typed(self);
+        if (backend) {
+            self->m_platformMenu = NULL;
+            XClassDelete((XClass*)backend);
+        }
     }
     XClass_Deinit_Parent(XWidget, (XWidget*)self);
 }
@@ -2565,6 +3628,10 @@ static XAction* xmenu_insertActionInternal(XMenu* self, XAction* action,
     XObject_connect((XObject*)action, XSignal(XObject_destroyed_signal),
                       (XObject*)self, xmenu_actionDestroyedSlot,
                       XConnectionType_Direct);
+    /* SP-07⑥：订阅 changed。 */
+    XObject_connect((XObject*)action, XSignal(XAction_changed_signal),
+                      (XObject*)self, xmenu_actionChangedSlot,
+                      XConnectionType_Direct);
     n = XVector_size_base((const XContainer*)self->m_actions);
     if (index < 0 || index >= (int)n) {
         XVector_push_back_1_base(self->m_actions, &action);
@@ -2574,6 +3641,8 @@ static XAction* xmenu_insertActionInternal(XMenu* self, XAction* action,
         XVector_Insert(self->m_actions, index, XAction*, action);
         xmenu_insertOwnedFlag(self, index, true);
     }
+    /* SP-07④：登记快捷键（按动作所属窗口）。 */
+    xmenu_actionShortcutAttach(self, action);
     XWidget_updateGeometry((XWidget*)self);
     XWidget_update((XWidget*)self);
     {
@@ -2597,6 +3666,7 @@ static XAction* xmenu_insertActionInternal(XMenu* self, XAction* action,
         }
         xmenu_tornSyncInsert(self, prev, action);
     }
+    xmenu_syncPlatformBackend(self); /* 平台后端镜像：insert* 便捷路径新增 */
     return action;
 }
 
@@ -2655,6 +3725,9 @@ void XMenu_removeAction(XMenu* self, XAction* action)
         if (item && *item == action) {
             xmenu_removeOwnedFlagAt(self, index, count);
             XVector_remove_base((XContainer*)self->m_actions, index, 1);
+            /* SP-07④：先从本菜单注销快捷键（引用计数归零即销毁登记件），
+             * 再断信号（动作归还调用方后仍可加入其它菜单重新登记）。 */
+            xmenu_actionShortcutDetach(self, action);
             /* 摘除即断连：动作归还调用方后再加入不重复转发。 */
             xmenu_disconnectAction(self, action);
             /* 摘除的是当前默认/激活动作时清空引用，避免悬挂。 */
@@ -2669,6 +3742,7 @@ void XMenu_removeAction(XMenu* self, XAction* action)
             /* 撕离窗镜像（syncWithMenu ActionRemoved）：借用条目从撕离窗
              * 摘除归还，动作对象不动。 */
             xmenu_tornSyncRemove(self, action);
+            xmenu_syncPlatformBackend(self); /* 平台后端镜像：动作摘除 */
             return;
         }
     }
@@ -2696,6 +3770,8 @@ XAction* XMenu_insertMenu(XMenu* self, XAction* before, XMenu* menu)
        ——复用子菜单自己的 menuAction（标题联动同 addMenu，gaps 194）。 */
     XWidget_setParent((XWidget*)menu, (XWidget*)self, 0);
     menu->m_parentMenu = self;
+    /* SP-07④：子菜单动作的可达锚随父链；挂上后立即刷新。 */
+    xmenu_actionShortcutsRefresh(menu, 0);
     action = XMenu_menuAction(menu);
     if (!action) return NULL;
     /* before 不在表内时等价追加（placeAction 的 before=NULL 分支）。 */
@@ -2771,20 +3847,94 @@ void XMenu_setNoReplayFor(XMenu* self, XWidget* widget)
     if (self) self->m_noReplayFor = widget;
 }
 
+/* ==================== 平台菜单后端（对标 QPlatformMenu / QMenu::setPlatformMenu） ==================== */
+
+/** @brief 动作树变化后的平台后端同步收敛助手（供各增删点调用）。 */
+static void xmenu_syncPlatformBackend(XMenu* self)
+{
+    XMenu_syncPlatformMenu(self);
+}
+
+void XMenu_syncPlatformMenu(XMenu* self)
+{
+    XPlatformMenu* backend;
+    if (!self)
+        return;
+    backend = XMenu_platformMenu_typed(self);
+    if (backend)
+        XPlatformMenu_syncFromMenu(backend, self->m_actions);
+}
+
+XPlatformMenu* XMenu_platformMenu_typed(const XMenu* self)
+{
+    XPlatformMenu* p;
+    if (!self)
+        return NULL;
+    p = self->m_platformMenu;
+    /* 只有**当前存活**的真实后端才是类型化对象；历史不透明句柄
+     * （含任意整数位模式）按位存储，绝不解引用。 */
+    return XPlatformMenu_isLive(p) ? p : NULL;
+}
+
+XPlatformMenu* XMenu_ensurePlatformMenu(XMenu* self)
+{
+    XPlatformMenu* backend;
+
+    if (!self)
+        return NULL;
+    backend = XMenu_platformMenu_typed(self);
+    if (backend)
+        return backend;
+    /* 历史不透明句柄占用时不覆盖（保持既有调用方往返语义）。 */
+    if (self->m_platformMenu && !XPlatformMenu_isLive(self->m_platformMenu))
+        return NULL;
+    backend = XPlatformMenu_create_ex(XCLASS_DEFAULT_MEMORY_TYPE, NULL);
+    if (!backend)
+        return NULL;
+    self->m_platformMenu = backend;
+    XMenu_syncPlatformMenu(self);
+    return backend;
+}
+
 void XMenu_setPlatformMenu(XMenu* self, void* platformMenu)
 {
-    if (self) self->m_platformMenu = platformMenu;
+    XPlatformMenu* incoming;
+    XPlatformMenu* old;
+
+    if (!self)
+        return;
+    incoming = XPlatformMenu_isLive((XPlatformMenu*)platformMenu)
+                   ? (XPlatformMenu*)platformMenu
+                   : NULL;
+    old = XMenu_platformMenu_typed(self);
+    /* 位模式相同即幂等（涵盖「同一真实后端」与「同一历史不透明句柄」
+     * 两种情形）——不能只比 typed 结果，否则 0x1234 这类不透明句柄
+     * 会被误判为「前后都 NULL」而跳过写入，破坏既有往返语义。 */
+    if (self->m_platformMenu == (XPlatformMenu*)platformMenu)
+        return;
+    /* 旧真实后端由本菜单拥有：替换前释放（对标 QMenuPrivate::
+     * setPlatformMenu 的「旧 platformMenu 无父则 delete」）。
+     * 历史不透明句柄不是本模块对象，绝不释放。 */
+    if (old)
+        XClassDelete((XClass*)old);
+    self->m_platformMenu = incoming ? incoming : (XPlatformMenu*)platformMenu;
+    /* 新真实后端：立即真同步当前动作表（qmenu.cpp:3728-3731 的
+     * syncPlatformMenu 语义）。 */
+    if (incoming)
+        XMenu_syncPlatformMenu(self);
 }
 
 void* XMenu_platformMenu(const XMenu* self)
 {
-    return self ? self->m_platformMenu : NULL;
+    return self ? (void*)self->m_platformMenu : NULL;
 }
 
 void XMenu_setAsDockMenu(XMenu* self)
 {
-    /* 跨平台裁剪：无 macOS Dock 概念，仅记录调用。 */
-    if (self) self->m_platformMenu = (void*)(size_t)1;
+    /* 跨平台裁剪：无 macOS Dock 概念；沿用历史不透明哨兵记录调用
+     * （非本模块对象，永不被当作真实后端解引用/释放）。 */
+    if (self && !XMenu_platformMenu_typed(self))
+        self->m_platformMenu = (XPlatformMenu*)(size_t)1;
 }
 
 void XMenu_showTearOffMenu(XMenu* self)

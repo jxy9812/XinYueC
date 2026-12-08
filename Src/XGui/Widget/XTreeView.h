@@ -2,9 +2,15 @@
  * @file       XTreeView.h
  * @brief      XTreeView 树视图（对标 Qt 6.8 QTreeView）。
  * @details    以 m_base 组合继承 XAbstractItemView；当前模型为扁平表格，
- *             树渲染按第一列绘制（层次缩进预留 indentation）；支持表头
- *             隐藏、缩进宽度、树展开族（expand/collapse 状态以平行数组
- *             按行承载）、列隐藏/列宽状态。树条目由 XTreeWidget 提供扩展。
+ *             行内文本按第一列绘制；分支带（展开指示器）画在**树列**
+ *             （setTreePosition，缺省第 0 列）单元格左缘起 indentation 处，
+ *             树列文本左缘预留缩进。支持表头隐藏、缩进宽度、树展开族
+ *             （expand/collapse 状态以平行数组按行承载；expandToDepth 按
+ *             行层级判定 depth）、列隐藏/列宽状态。wordWrap 真换行 + 逐行
+ *             行高自适应；allColumnsShowFocus 真画跨全列焦点框（两项的
+ *             Qt 口径与登记差异见 XTreeView_setWordWrap/setAllColumnsShowFocus
+ *             的 @note）。可见行 = 模型根级行，层级恒 0（模型 §B2 树节点表
+ *             尚未接入视图扁平化）。树条目由 XTreeWidget 提供扩展。
  * @note       模块总开关 XTABLEWIDGET_ON；XTreeView→XAbstractItemView。
  * @author     XinYueC 团队
  ******************************************************************************/
@@ -55,9 +61,22 @@ typedef struct XTreeView
                                               2026-11-13 P2-37/38：读写 API 已删
                                               （状态仅存无消费、Qt 属 QListView），
                                               位保留避免中段布局平移；现无读写方。 */
-    uint32_t m_allColumnsShowFocus : 1; /**< 焦点框横贯全部列（默认 false）。 */
-    uint32_t m_animated : 1;            /**< 展开/收起动画开关（默认 false）。 */
-    uint32_t m_wordWrap : 1;            /**< 条目文本自动换行（默认 false）。 */
+    uint32_t m_allColumnsShowFocus : 1; /**< 焦点框横贯全部列（默认 false）。
+                                            [B18 2026-11-20] 真消费：paintEvent 在
+                                            持焦且当前行可见时画跨视口宽整行焦点框
+                                            （XStylePE_FrameFocusRect，对标
+                                            qtreeview.cpp:1855-1876 drawRow 尾段）。 */
+    uint32_t m_animated : 1;            /**< 展开/收起动画开关（默认 false）。
+                                            [B25 2026-11-27] 真消费：expand/
+                                            collapse/setExpanded 启动动画窗口，
+                                            paintEvent 按缓动进度插值分支带指示器
+                                            竖笔画（见 setAnimated @note；尾部队
+                                            段 m_anim* 承载窗口状态）。 */
+    uint32_t m_wordWrap : 1;            /**< 条目文本自动换行（默认 false）。
+                                            [B18 2026-11-20] 真消费：paintEvent 按列宽
+                                            经 XItemDelegate_drawText 的 WrapText 分支
+                                            换行；行高由 xtv_rowHeightAt 按内容自适应
+                                            （见结构体尾部的逐行测高缓存）。 */
     uint32_t m_treeViewFlagsUnused : 22; /**< 保留位。 */
     /* [内存治理 2026-10-11] 短整型值：状态表长度/排序索引/树位置列收
        int16_t（-1/-2 哨兵依赖有符号语义：sortColumn=-1、treePosition=-1、
@@ -68,9 +87,56 @@ typedef struct XTreeView
     int16_t m_sortOrder;        /**< 排序方向（0=升序，1=降序；默认 0）。 */
     int16_t m_treePosition;     /**< 树位置列（-1=跟随视觉第 0 列；默认 0）。 */
     int16_t m_rowHiddenCount;   /**< 行隐藏状态表长度（随模型行数同步）。 */
-    int16_t m_autoExpandDelay;  /**< 悬停自动展开延时（毫秒；-1=禁用；默认 -1）。 */
+    int16_t m_autoExpandDelay;  /**< 拖放悬停自动展开延时（毫秒；-1=禁用；默认
+                                     -1）。Qt 语义是**拖放**悬停展开（见
+                                     setAutoExpandDelay @note），非指针悬停。 */
     uint16_t m_indentation;     /**< 缩进宽度（像素，默认 20）。 */
     uint16_t m_rowHeight;       /**< 行高（像素，默认 24）。 */
+    /* [B18 2026-11-20] wordWrap 逐行测高缓存（**尾部追加**；init 整清）。
+     * 规则：结构体新增字段一律尾部追加（AGENTS.md 结构体初值铁律），
+     * 本批通过文件级负数组布局断言锁死「追加在 m_rowHeight 之后」。
+     * 语义：wordWrap=true 且本视图为**裸 XTreeView**（非 XTreeWidget 等
+     * 派生宿主）时，xtv_rowHeightAt 对每一行按列宽换行内容测高并缓存；
+     * XTreeWidget 自 B19 起有自己的一套逐行测高（xtw_itemHeightAt，
+     * 算法同口径、服务条目树几何），不读本缓存；
+     * 生成号 = epoch（列宽/列隐藏/字体/委托/数据/模型变化时 +1）+ 视图
+     * 宽度/缩进/树列/字体签名/委托签名 + 本行 role 签名，命中即返回，
+     * 绘制每帧只测新行。0 生成号是「永不命中」哨兵。 */
+    int16_t* m_autoHeights;     /**< 逐行测高缓存（像素；对象拥有）。 */
+    uint32_t* m_autoStamps;     /**< 逐行缓存生成号（对象拥有；0=无效）。 */
+    int16_t m_autoHeightCount;  /**< 测高缓存逻辑长度。 */
+    int16_t m_autoHeightCapacity; /**< 测高缓存容量。 */
+    uint32_t m_autoHeightEpoch; /**< 置脏代数（测高相关输入变化即 +1）。 */
+    /* [B23 2026-11-20] 拖放悬停自动展开定时器（**尾部追加**；init 显式
+     * 置 XTIMER_INVALID_ID）。对齐 Qt QTreeViewPrivate::openTimer
+     * （qtreeview_p.h:247 QBasicTimer；Qt 是单发，本框架定时器为重复型
+     * ⇒ 到期即 kill，见 XTreeView.c xtvw_openTimerStop）。 */
+    XTimerId m_autoExpandTimerId; /**< 展开定时器 id（XTIMER_INVALID_ID=未挂）。 */
+    /* [B25 2026-11-27] 展开/收起动画（**尾部追加**；init 显式初始化，见
+     * XTreeView.c 布局断言 xtv_assert_animTail）。对齐 Qt
+     * QTreeViewPrivate::AnimatedOperation（qtreeview_p.h:78-89）的时序：
+     * 生命周期 = prepare(3271-3291) → layout 同步(3176) → emit(3182) →
+     * begin(3293-3315) → 逐帧 updateCurrentValue(3317-3327 绘制) →
+     * end(3369-3375 endAnimatedOperation)。
+     * **登记差异**：Qt 合成子项带的离屏快照 pixmap
+     * （renderTreeToPixmapForAnimation :3329 起）；本框架没有绘制中途的
+     * **区域级**离屏快照合成（paintEvent 直绘目标图像），
+     * 且可见行集是**扁平**的（xtv_rowLevel 恒 0 / 未做 viewItems 扁平化）
+     * ⇒ Qt 那条子项带恒为空矩形、Qt 本尊在空矩形下**不启动动画**
+     * （beginAnimatedOperation 的 `if (!rect.isEmpty())`，:3309）⇒
+     * 本库把「展开/折叠的唯一可见差异」——分支带指示器的竖笔画——按同一
+     * 250ms/InOutQuad 时序插值（见 XTreeView_setAnimated @note）。 */
+    int64_t m_animStartMs;      /**< 动画起始时刻（毫秒纪元；m_animActive=0 时无意义）。 */
+    int16_t m_animRow;          /**< 动画所属行号（-1=无）。 */
+    uint16_t m_animDurationMs;  /**< 动画时长（毫秒；缺省 250，
+                                     qvariantanimation.cpp:152 QVariantAnimation
+                                     缺省 duration=250）。 */
+    uint16_t m_animIndicator;   /**< 竖笔画占空 0..1000（1000=收起全笔画、
+                                     0=展开无笔画；缓动后值，逐帧更新）。 */
+    uint32_t m_animActive : 1;  /**< 动画窗口进行中（paint 按 m_animIndicator 插值）。 */
+    uint32_t m_animForward : 1; /**< true=展开（Forward）／false=收起（Backward）。 */
+    uint32_t m_animUnused : 30; /**< 保留位（后续动画字段续用，避免再动布局）。 */
+    XTimerId m_animTimerId;     /**< 动画帧定时器 id（XTIMER_INVALID_ID=未挂）。 */
 } XTreeView;
 
 /* ==================== 生命周期 ==================== */
@@ -128,9 +194,17 @@ bool XTreeView_isHeaderHidden(const XTreeView* self);
  * @param self 目标视图。
  * @param height 行高（像素；>0）。
  * @return 无返回值。
+ * @note [B18 2026-11-20] 该值是**缺省/下限行高**：wordWrap=true 的裸
+ *       XTreeView 中，内容换行更高的行按内容高显示（见 XTreeView_setWordWrap
+ *       的 @note）；逐行有效行高经 XTreeView_visualRect(row,0).height 查询。
  */
 void XTreeView_setRowHeight(XTreeView* self, int height);
-/** @brief 查询行高。 @param self 目标视图。 @return 行高。 */
+/** @brief 查询统一行高（缺省/下限；对标 QTreeView 的 defaultItemHeight）。
+ * @param self 目标视图。 @return 行高。
+ * @note 本接口返回的是 `m_rowHeight` 统一值，不是 wordWrap 自适应后的
+ *       逐行有效高（Qt 的 rowHeight(index) 是逐索引值，本库对应查询为
+ *       `XTreeView_visualRect(self, row, 0).height`）。
+ */
 int XTreeView_rowHeight(const XTreeView* self);
 
 /* ==================== 树展开族（对标 QTreeView） ==================== */
@@ -170,19 +244,30 @@ void XTreeView_expandAll(XTreeView* self);
  * @return 无返回值。
  */
 void XTreeView_collapseAll(XTreeView* self);
-/** @brief 展开到指定深度（对标 expandToDepth）。
+/** @brief 展开到指定深度（对标 expandToDepth，qtreeview.h:128）。
  * @param self 目标视图。
- * @param depth 目标深度（本参数在行模型下不参与计算）。
+ * @param depth 目标深度；**<0 展开全部**，>=0 只展开层级 <= depth 的行
+ *        （顶层行层级 0 ⇒ depth=0 展开顶层）。先前展开且层级更深的行会被
+ *        收起（对标 Qt 清空 expandedIndexes 后重展开），状态真正变化时
+ *        发射 expanded/collapsed（expandAll/collapseAll 则批量置位不发射）。
  * @return 无返回值。
- * @note 当前为扁平行模型、无父子层次，语义简化为全部行置为展开。
+ * @note **模型边界**：本视图可见行集 = 模型根级行，行层级恒 0
+ *       （XAbstractItemModel 的 §B2 树节点表只服务索引类 API、无逐节点
+ *       数据，视图未做 Qt viewItems 式扁平化）⇒ 扁平模型下 depth>=0 的
+ *       可观察结果是展开全部行——与 Qt 6.8.0 offscreen 探针在扁平模型上
+ *       的逐行结果一致（depth 0/1/2/-1/-2 全为 expanded）。实现仍逐行按
+ *       `层级 <= depth` 判定，不忽略 depth；接入层级扁平化后语义自动生效。
  */
 void XTreeView_expandToDepth(XTreeView* self, int depth);
-/** @brief 递归展开指定行及其全部子层级（对标 expandRecursively）。
+/** @brief 递归展开指定行及其全部子层级（对标 expandRecursively，
+ *        qtreeview.h:126；本库入口缺 Qt 的 depth 形参 ⇒ 按 Qt 缺省
+ *        depth=-1 = 展开该行及全部后代）。
  * @param self 目标视图。
- * @param row 目标行号（本参数在平铺模型下不参与计算）。
+ * @param row 目标行号（越界忽略）。
  * @return 无返回值。
- * @note 当前为扁平行模型、无父子层次，任意行递归展开等效于展开全部行
- *       （expandAll）；批量置位不逐行发射 expanded，对标 Qt。
+ * @note 可见行无后代（见 expandToDepth 的模型边界）⇒ 等效只展开该行；
+ *       Qt 6.8.0 探针：扁平模型 expandRecursively(row) 只置该行 expanded。
+ *       状态由折叠变展开时发射一次 expanded(row)，与 expand 同口径。
  */
 void XTreeView_expandRecursively(XTreeView* self, int row);
 /** @brief 设置双击切换展开（对标 setExpandsOnDoubleClick；默认 true）。
@@ -224,7 +309,9 @@ bool XTreeView_rootIsDecorated(const XTreeView* self);
  * @param self 目标视图。
  * @param enable true 使能。
  * @return 无返回值。
- * @note 当前扁平行模型未接表头点击排序，本接口为状态存取。
+ * @note Qt 对齐（B13）：点亮表头排序指示器+段可点击，启用时按当前指示段
+ *       先排模型再接 sortIndicatorChanged，关闭时断开；点表头改指示器经
+ *       信号触发模型排序。
  */
 void XTreeView_setSortingEnabled(XTreeView* self, bool enable);
 /** @brief 查询排序使能（对标 isSortingEnabled）。
@@ -236,7 +323,13 @@ bool XTreeView_isSortingEnabled(const XTreeView* self);
  * @param self 目标视图。
  * @param uniform true 声明全部行等高。
  * @return 无返回值。
- * @note 本库渲染恒为统一行高（m_rowHeight），本接口为状态存取。
+ * @note 〔2026-11-26 真消费〕true 时**全部行取首项测高**（Qt
+ *       QTreeViewPrivate::itemHeight → defaultItemHeight，qtreeview.cpp:
+ *       3583-3589；defaultItemHeight 取首项 indexRowSizeHint，:3462-3466）
+ *       ——首项测高 = 单行/勾选/装饰/生效委托 SizeHint 的最大（非换行
+ *       口径）；非 wrap 且委托未覆写 SizeHint 时即槽位高（默认配置像素
+ *       不变）。首行 dataChanged 经测高缓存置脏 ⇒ 全行随之变化。
+ *       改前本接口只是状态存取（行高恒为 m_rowHeight）。
  */
 void XTreeView_setUniformRowHeights(XTreeView* self, bool uniform);
 /** @brief 查询等高行优化（对标 uniformRowHeights）。
@@ -312,7 +405,22 @@ void XTreeView_showColumn(XTreeView* self, int column);
  *       最大值；列 0 左缘计入 indentation+12（展开控件列+文本起点，与
  *       绘制同源）、其余列左缘 4，右内边距 4，算得新宽走
  *       XTreeView_setColumnWidth 同一入口。测算源与绘制源同走桥模型
- *       （XAbstractItemModel_data_2）。不含自动换行与最小区间尺寸钳制。
+ *       （XAbstractItemModel_data_2）。
+ *       [Qt 对齐 2026-11-22] 与 Qt QTreeView::resizeColumnToContents
+ *       （qtreeview.cpp:2652-2660）对齐后追加三项：
+ *       ① 委托 SizeHint 参与取最大（QAbstractItemView::sizeHintForColumn，
+ *          qabstractitemview.cpp:3208-3229；逐行咨询上限 1000 同
+ *          XTableView 的 resizeContentsPrecision 口径）；
+ *       ② 表头文本宽参与取最大：`headerHidden == false` 时取
+ *          XHeaderView_sectionSizeHint(column)（对标 Qt 的
+ *          `qMax(sizeHintForColumn, header->sectionSizeHint)`；
+ *          表头对象无模型时该值 -1，自然不参与）；
+ *       ③ 最终宽度按 XHeaderView_minimumSectionSize 钳下限（对标
+ *          QHeaderView::resizeSection 的 qBound，qheaderview.cpp:829-830）。
+ *       **有界差异**：① XTreeWidget 的表头标签存于 m_headerLabels（不在
+ *       桥模型 headerData）⇒ 其表头文本不进入本测算（Qt QTreeWidget 经
+ *       QTreeModel::headerData 会计入）；② 自动换行（wordWrap）不做列宽
+ *       反算，与改前一致。
  */
 void XTreeView_resizeColumnToContents(XTreeView* self, int column);
 
@@ -327,7 +435,9 @@ void XTreeView_resizeColumnToContents(XTreeView* self, int column);
  *       同步写表头排序指示器（header->setSortIndicator，同 Qt
  *       QTreeView::sortByColumn 的承载），排序状态经
  *       XHeaderView_sortIndicatorSection/Order(XTreeView_header(tv))
- *       可观察（模型排序本体仍未接，不发射任何信号）。
+ *       可观察。B13 补齐排序本体消费（原「模型排序本体仍未接」口径作废）：
+ *       按 Qt 条件调 XAbstractItemModel_sort（未使能或同段同序时立即排，
+ *       否则由 setSortingEnabled 接的 sortIndicatorChanged 信号链排）。
  */
 void XTreeView_sortByColumn(XTreeView* self, int column, int order);
 /* 注：排序状态读取口 XTreeView_sortColumn / XTreeView_sortIndicatorOrder
@@ -375,6 +485,18 @@ int XTreeView_columnAt(const XTreeView* self, int x);
  * @param self 目标视图。
  * @param enable true 焦点框横贯全部列，否则仅单列。
  * @return 无返回值。
+ * @note [B18 2026-11-20] 已真消费（两条路径都画）：
+ *       ① true：paintEvent 在视图持焦（`XWidget_hasFocus`）且当前索引属于
+ *          **绘制列集合**（非隐藏且在 [left,right] 内），或落在绘制区间
+ *          [left,right) **之外**（含隐藏首/末列——Qt drawRow :1713-1726 的
+ *          预扫描同义）时，于当前行矩形画跨越**视口宽**的 1px 焦点框
+ *          （`XStylePE_FrameFocusRect`，与 QPushButton/XLineEdit 同原语）；
+ *       ② false：同一 PRIMITIVE 画 current **单格**焦点框（Qt 委托
+ *          CE_ItemViewItem 的 SE_ItemViewItemFocusRect = 条目显示矩形；
+ *          current 列不在绘制集合时不画）。
+ *       探针（3 列×100、视口 298）：false current=(0,1) → x=100..199；
+ *       true current=(0,1) → x=0..297；true 隐藏 col0/col2 的 current 仍
+ *       整行、隐藏中间 col1 的 current 无框。
  */
 void XTreeView_setAllColumnsShowFocus(XTreeView* self, bool enable);
 /** @brief 查询焦点框横贯全部列（对标 allColumnsShowFocus）。
@@ -382,12 +504,22 @@ void XTreeView_setAllColumnsShowFocus(XTreeView* self, bool enable);
  * @return 横贯全部列返回 true。
  */
 bool XTreeView_allColumnsShowFocus(const XTreeView* self);
-/** @brief 设置树位置列（对标 setTreePosition；默认 0，-1=跟随视觉第 0 列）。
+/** @brief 设置树位置列（对标 setTreePosition，qtreeview.h:96；默认 0，
+ *        -1=跟随视觉第 0 列）。
  * @param self 目标视图。
- * @param column 树位置列号（可为 -1，语义对标 Qt）。
+ * @param column 树位置逻辑列号（负数一律解析为视觉第 0 列；列号越界时
+ *        不绘制分支，Qt 同义）。
  * @return 无返回值。
- * @note 树位置绘制未接：当前扁平行模型树结构恒按第 0 列绘制，本接口为
- *       状态存取，供派生 XTreeWidget 接线使用。
+ * @note 已接消费（不再只是状态）：
+ *       ① paintEvent —— 分支带（展开指示器）画在树列单元格左缘 +
+ *          indentation；**树列**文本左缘 = 列 x + indentation + 12，
+ *          非树列文本左缘 = 列 x + 4；
+ *       ② 指示器命中 —— 必须落在树列单元格带内（对标 Qt
+ *          itemDecorationAt 的 logicalIndexAt(pos.x)==树列 前置）；
+ *       ③ resizeColumnToContents —— 树列按 indentation+12 预留左缘。
+ *       **扁平模型边界**：可见行层级恒 0 ⇒ 缩进量不随行变化，树列非 0
+ *       时可见差异是整条分支带的**列偏移**，不是逐行缩进；行内文本仍只
+ *       渲染第 0 列（本视图既有单列渲染口径）。
  */
 void XTreeView_setTreePosition(XTreeView* self, int column);
 /** @brief 查询树位置列（对标 treePosition；返回 -1 表示跟随视觉第 0 列）。
@@ -399,7 +531,41 @@ int XTreeView_treePosition(const XTreeView* self);
  * @param self 目标视图。
  * @param enable true 启用动画。
  * @return 无返回值。
- * @note 当前渲染无动画管线，本接口为状态存取。
+ * @note [B25 2026-11-27] 已真消费（此前「当前渲染无动画管线，本接口为
+ *       状态存取」= 只存不消费）：
+ *       ① **展开/折叠路径**：`XTreeView_expand` / `XTreeView_collapse` /
+ *          `XTreeView_setExpanded` 三个 emitSignal 路径读到本标志后启动/
+ *          重启动画窗口（Qt 的 `if (emitSignal && animationsEnabled)
+ *          prepareAnimatedOperation(...)`，qtreeview.cpp:3168 / :3244）；
+ *          `XTreeView_expandRecursively` 经 `XTreeView_expand` 同享动画
+ *          （Qt `expandRecursively` 调 `expand(index)`，:2778）；
+ *          `expandAll` / `collapseAll` / `expandToDepth` **不启动**
+ *          （Qt 三者直接置 `viewItems[i].expanded` / `clearExpanded`，
+ *          不经 beginAnimatedOperation：expandAll :2744-2754、
+ *          collapseAll :2809-2833、expandToDepth :2835-2878）。
+ *       ② **绘制**：paintEvent 在动画窗口内按缓动进度插值该行分支带指示器
+ *          的**竖笔画**占空（0..3px），终态回到 `+`/`-` 的静止笔画。
+ *       ③ **关闭即收口**：`setAnimated(false)` 与 `reset()` 取消在途动画
+ *          （X 扩展：Qt 只存位，在途 QVariantAnimation 会跑完）。
+ *       **Qt 依据与时序**：`QTreeView::setAnimated`（qtreeview.cpp:873-878）
+ *       只置 `animationsEnabled`；动画对象缺省 250ms
+ *       （qvariantanimation.cpp:152）、`QEasingCurve::InOutQuad`
+ *       （qtreeview_p.h:84）；layout 在动画前**同步**完成
+ *       （expand 的 `d->layout(item)` 在 :3176；collapse 走 `removeViewItems`
+ *       :3260，同样同步完成）⇒ 本库同样不阻塞布局。
+ *       **登记差异（非同口径）**：Qt 把子项带的渲染结果抓成前后两张 pixmap
+ *       并做纵向滑动合成（`renderTreeToPixmapForAnimation` :3329 起、
+ *       `drawAnimatedOperation` :3317-3327）。本框架**没有绘制中途的区域级
+ *       离屏快照合成管线**（paintEvent 直接绘到目标图像；`XWidget_grab` /
+ *       `XWidget_grab_2` 是独立的整控件/区域**重绘**入口，不能在 paintEvent
+ *       内当滚动带快照用），且可见行集扁平（`xtv_rowLevel` 恒 0，未做 Qt
+ *       viewItems 扁平化）⇒
+ *       Qt 的动画带（`sum(itemHeight(child))`）在本视图恒为空矩形，
+ *       `beginAnimatedOperation` 的 `if (!rect.isEmpty())`（:3309）
+ *       会让 Qt **自己也不播动画**。故本库按「最小语义」把展开/折叠在
+ *       本视图的**唯一可见差异**（分支带指示器的收起竖笔画）按同一
+ *       250ms/InOutQuad 插值——叶子行（无子条目）不启动动画，与 Qt 的空
+ *       带短路一致。
  */
 void XTreeView_setAnimated(XTreeView* self, bool enable);
 /** @brief 查询展开/收起动画开关（对标 isAnimated）。
@@ -411,7 +577,23 @@ bool XTreeView_isAnimated(const XTreeView* self);
  * @param self 目标视图。
  * @param on true 换行。
  * @return 无返回值。
- * @note 当前绘制为单行省略文本，本接口为状态存取，供派生控件读取生效。
+ * @note [B18 2026-11-20] 已真消费（两项）：
+ *       ① **绘制**：paintEvent 对第 0 列文本走 `XItemDelegate_drawText`
+ *          的 `WrapText` 分支（XTextLayout 按列宽逐行排布；行数超出行高
+ *          时按行矩形裁剪，不画到下一行）；
+ *       ② **行高自适应**：`XTreeView_visualRect`/indexAt/绘制/滚动范围
+ *          统一经 `xtv_rowHeightAt` 取行高——wrap 时按各可见列宽经
+ *          `XItemDelegate_textHeight` 测内容高（逐行缓存 + 生成号失效）。
+ *       **与 Qt 6.8 的登记差异**：Qt `QTreeView::wordWrap` 只换行、**不增高
+ *       行**（qtreeview.cpp:912-923 文档明写 "the cell will not be expanded
+ *       to fit all text"；indexRowSizeHint :3022 起（换行 TODO 注释
+ *       :3057-3060）把 option.rect 宽置 -1
+ *       并留 TODO「若要做换行需逐列设置列宽」；本机 Qt 6.8.0 探针：列宽 80
+ *       时长文本行 wrap on/off 的 rowHeight/visualRect 高均 18）。本框架按
+ *       任务书口径补齐该 TODO（与 XTableView 的 heightHintForIndex 口径同源，
+ *       见 XTableView.h 的 setWordWrap @note），属**超集**：wrap=false 或
+ *       uniformRowHeights=true 时回落统一行高（Qt 的 uniformRowHeights
+ *       分支 itemHeight :3586-3587 同义）。
  */
 void XTreeView_setWordWrap(XTreeView* self, bool on);
 /** @brief 查询条目文本自动换行（对标 wordWrap）。
@@ -419,16 +601,36 @@ void XTreeView_setWordWrap(XTreeView* self, bool on);
  * @return 换行返回 true。
  */
 bool XTreeView_wordWrap(const XTreeView* self);
-/** @brief 设置悬停自动展开延时（对标 setAutoExpandDelay；默认 -1=禁用）。
+/** @brief 设置拖放悬停自动展开延时（对标 setAutoExpandDelay；默认 -1=禁用）。
  * @param self 目标视图。
- * @param delay 延时（毫秒；-1 禁用）。
+ * @param delay 延时（毫秒；<0 禁用，0=尽快）。
  * @return 无返回值。
- * @note 拖拽悬停展开交互未接（无拖放事件路径），本接口为状态存取。
+ * @note [B23 2026-11-20] **真消费**（此前仅状态存取）。Qt 6.8 的
+ *       autoExpandDelay 是**拖放**悬停展开，不是指针悬停：
+ *       - 属性文档（qtreeview.cpp:306-315）："The delay time before items
+ *         in a tree are opened **during a drag and drop operation**"；<0
+ *         不激活，缺省 -1。
+ *       - 启表：QTreeView::dragMoveEvent（qtreeview.cpp:1292-1299），
+ *         `autoExpandDelay >= 0` 即 `openTimer.start(autoExpandDelay, this)`
+ *         （每条 DragMove 重启；单发 QBasicTimer，qtreeview_p.h:247）。
+ *       - 到期：QTreeView::timerEvent（:1276-1284）——`state()==DraggingState`
+ *         且光标仍在视口内才 `expand(indexAt(pos))`，随后停表。
+ *       - HoverEnter/Leave/Move（:1305-1326 viewportEvent）**只更新
+ *         hoverBranch 供绘制**，不启任何展开定时器（本机 Qt 6.8.0 offscreen
+ *         探针：delay=200 合成 HoverEnter/HoverMove 到折叠行，400ms 后不展开；
+ *         DragMove+DraggingState 同参数 450ms 内展开）。
+ *       本实现同口径：dragMove 槽启表、timerEvent 到期按 DraggingState+
+ *       视口内判定展开（复用 XTreeView_expand，行号取 indexAt）。
+ * @note **登记差异**：Qt 到期读 `QCursor::pos()`（qtreeview.cpp:1277 实时
+ *       光标），本框架无全局光标查询 API，改读**最近一条 DragMove 位置**
+ *       （基类 dragMoveEvent 已缓存 m_dragPosX/Y，XAbstractItemView.h:243）；
+ *       DragLeave 即复位 NoState（XAbstractItemView.c:3495），到期守卫的
+ *       「拖放已离开视口」分支由状态位覆盖，与 Qt 的 contains 判定同效。
  */
 void XTreeView_setAutoExpandDelay(XTreeView* self, int delay);
-/** @brief 查询悬停自动展开延时（对标 autoExpandDelay）。
+/** @brief 查询拖放悬停自动展开延时（对标 autoExpandDelay）。
  * @param self 目标视图。
- * @return 延时（毫秒；-1=禁用）；self 为 NULL 返回 -1。
+ * @return 延时（毫秒；<0=禁用）；self 为 NULL 返回 -1。
  */
 int XTreeView_autoExpandDelay(const XTreeView* self);
 
@@ -468,32 +670,31 @@ bool XTreeView_isFirstColumnSpanned(const XTreeView* self, int row);
 
 /* ==================== 表头对象挂接（对标 QTreeView setHeader/header） ==================== */
 
-/** @brief 挂接水平表头对象（对标 setHeader；**借用**语义——见 @note）。
+/** @brief 挂接水平表头对象（对标 setHeader；**接管**语义——见 @note）。
  * @param self 目标视图。
- * @param header 表头对象借用指针；可为 NULL（恢复内建缺省表头）；方向
- *               非水平（0）忽略（对标 Qt 断言语义的收敛）。
+ * @param header 表头对象；NULL 为空操作（Qt `if (header == d->header ||
+ *               !header) return;`）；方向非水平（0）忽略（对标 Qt 断言语义）。
  * @return 无返回值（挂接后请求一次重绘）。
  *
- * @note 对齐 Qt 6.8.0 实测（qtreeview.cpp:272-304）：
+ * @note 对齐 Qt 6.8.0（qtreeview.cpp:272-304）：
  *       ① 构造即持有 header()——Qt 的 QTreeViewPrivate::initialize 建
  *       `new QHeaderView(Qt::Horizontal, q)`；本库同样在 init 内建
  *       m_defaultHeader（以视图为父、隐藏），XTreeView_header 恒非空；
- *       ② `setHeader(nullptr)` 是空操作（Qt 源码 `if (header == d->header
- *       || !header) return;`）——本库 C 借用模型下改为**恢复内建缺省
- *       表头**（调用方释放外部表头后视图不悬垂，header() 仍非空，与 Qt
- *       可观察结果一致）；
- *       ③ **所有权差异（保留）**：Qt 取得表头所有权并把旧表头 setParent(this)；
- *       本库外部表头一律借用（不 reparent、不删除），只有 m_defaultHeader
- *       归视图所有——既有接入（演示页/回归）按借用口径在 setHeader 后
- *       自行释放表头，改成接管理论上会让这些调用点双删。
+ *       ② `setHeader(nullptr)` 是**空操作**（同 Qt）；
+ *       ③ **所有权同 Qt**：新表头 setParent(this) 由视图接管（随视图析构
+ *       释放）；旧表头若父为本视图则 delete，父不是本视图时只解除挂接；
+ *       ④ 新表头尚无模型时挂视图模型 + 视图选择模型；随后按当前
+ *       sortingEnabled 重建排序指示器接线。
  *       与 headerHidden 机制对接：挂接外部表头时以视图侧隐藏状态镜像
  *       其可见性；内建缺省表头恒隐藏（视图自绘表头带）。
+ *       〔2026-11-23 C3 起由「借用」改为 Qt 接管语义，原借用扩展撤销〕
  */
 void XTreeView_setHeader(XTreeView* self, XHeaderView* header);
 /** @brief 查询挂接的表头对象（对标 header；**恒非空**）。
  * @param self 目标视图。
  * @return 表头对象借用指针；未挂接外部表头时返回内建缺省表头（对象
- *         归视图所有，不得释放）；self 为 NULL 返回 NULL。
+ *         归视图所有，不得释放；接管后的外部表头同样归视图所有）；
+ *         self 为 NULL 返回 NULL。
  */
 XHeaderView* XTreeView_header(const XTreeView* self);
 

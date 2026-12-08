@@ -764,6 +764,21 @@ static void net_updateHint(void)
                          /* 当前平台未接配置通路，本页仅展示与校验 */
 }
 
+/** @brief 周期回填守卫：文本相同则不调 setText。
+ *  @details 2026-11-23 C3：框架层 `XLineEdit_setText` 已对齐 Qt（同值也
+ *           清撤销史并挪光标到末尾），而本页会在刷新/换网卡/应用后逐字段
+ *           回填——若用户在编辑途中被周期回填，光标会被弹到末尾、撤销
+ *           不可用。按「调用点守卫」保留现场体验（不再由框架层破坏 Qt
+ *           语义）：同值直接跳过。 */
+static void net_setTextIfChanged(XLineEdit* edit, const char* text)
+{
+    const char* cur;
+    if (!edit) return;
+    cur = XLineEdit_text(edit);
+    if (cur && strcmp(cur, text ? text : "") == 0) return;
+    XLineEdit_setText(edit, text ? text : "");
+}
+
 /** @brief 查询当前选中网卡并回填信息区/模式/编辑框。 */
 static void net_refreshSelection(void)
 {
@@ -844,43 +859,43 @@ static void net_refreshSelection(void)
     net_setV4EditsEnabled(!config->m_dhcpEnabled);
     if (s_net.m_ipEdit) {
         if (!XHostAddress_isNull(&config->m_ipv4Address))
-            XLineEdit_setText(s_net.m_ipEdit, ip);
+            net_setTextIfChanged(s_net.m_ipEdit, ip);
         else
-            XLineEdit_setText(s_net.m_ipEdit, "");
+            net_setTextIfChanged(s_net.m_ipEdit, "");
     }
     if (s_net.m_maskEdit) {
         if (!XHostAddress_isNull(&config->m_ipv4Netmask))
-            XLineEdit_setText(s_net.m_maskEdit, mask);
+            net_setTextIfChanged(s_net.m_maskEdit, mask);
         else
-            XLineEdit_setText(s_net.m_maskEdit, "");
+            net_setTextIfChanged(s_net.m_maskEdit, "");
     }
     if (s_net.m_gwEdit) {
         if (!XHostAddress_isNull(&config->m_ipv4Gateway))
-            XLineEdit_setText(s_net.m_gwEdit, gw);
+            net_setTextIfChanged(s_net.m_gwEdit, gw);
         else
-            XLineEdit_setText(s_net.m_gwEdit, "");
+            net_setTextIfChanged(s_net.m_gwEdit, "");
     }
     if (s_net.m_dns1Edit) {
         if (!XHostAddress_isNull(&config->m_dnsPrimary))
-            XLineEdit_setText(s_net.m_dns1Edit, dns1);
+            net_setTextIfChanged(s_net.m_dns1Edit, dns1);
         else
-            XLineEdit_setText(s_net.m_dns1Edit, "");
+            net_setTextIfChanged(s_net.m_dns1Edit, "");
     }
     if (s_net.m_dns2Edit) {
         if (!XHostAddress_isNull(&config->m_dnsSecondary))
-            XLineEdit_setText(s_net.m_dns2Edit, dns2);
+            net_setTextIfChanged(s_net.m_dns2Edit, dns2);
         else
-            XLineEdit_setText(s_net.m_dns2Edit, "");
+            net_setTextIfChanged(s_net.m_dns2Edit, "");
     }
     /* IPv6 编辑行预填（首个单播 + 前缀 + 网关；无则留空）。 */
     if (s_net.m_v6AddrEdit) {
         if (!XHostAddress_isNull(&config->m_ipv6Address)) {
             XString* text = XHostAddress_toString(&config->m_ipv6Address);
-            XLineEdit_setText(s_net.m_v6AddrEdit,
+            net_setTextIfChanged(s_net.m_v6AddrEdit,
                               text ? XString_toUtf8(text) : "");
             if (text) XClassDelete(text);
         } else {
-            XLineEdit_setText(s_net.m_v6AddrEdit, "");
+            net_setTextIfChanged(s_net.m_v6AddrEdit, "");
         }
     }
     if (s_net.m_v6PrefixEdit) {
@@ -888,25 +903,25 @@ static void net_refreshSelection(void)
         snprintf(prefixText, sizeof(prefixText), "%d",
                  config->m_ipv6PrefixLength > 0
                      ? config->m_ipv6PrefixLength : 64);
-        XLineEdit_setText(s_net.m_v6PrefixEdit, prefixText);
+        net_setTextIfChanged(s_net.m_v6PrefixEdit, prefixText);
     }
     if (s_net.m_v6GwEdit) {
         if (!XHostAddress_isNull(&config->m_ipv6Gateway)) {
             XString* text = XHostAddress_toString(&config->m_ipv6Gateway);
-            XLineEdit_setText(s_net.m_v6GwEdit,
+            net_setTextIfChanged(s_net.m_v6GwEdit,
                               text ? XString_toUtf8(text) : "");
             if (text) XClassDelete(text);
         } else {
-            XLineEdit_setText(s_net.m_v6GwEdit, "");
+            net_setTextIfChanged(s_net.m_v6GwEdit, "");
         }
     }
     /* IPv6 DNS 回填（系统下发值，只读展示）。 */
     if (s_net.m_v6Dns1Edit)
-        XLineEdit_setText(s_net.m_v6Dns1Edit,
+        net_setTextIfChanged(s_net.m_v6Dns1Edit,
                           XHostAddress_isNull(&config->m_dnsV6Primary)
                               ? "" : v6dns1);
     if (s_net.m_v6Dns2Edit)
-        XLineEdit_setText(s_net.m_v6Dns2Edit,
+        net_setTextIfChanged(s_net.m_v6Dns2Edit,
                           XHostAddress_isNull(&config->m_dnsV6Secondary)
                               ? "" : v6dns2);
     XClassDelete(config);

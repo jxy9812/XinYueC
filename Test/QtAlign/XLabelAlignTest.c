@@ -20,6 +20,8 @@
  *               编辑结果回写**显示文本**而 text() 保持原串（P0-13）；
  *             - 焦点链（Tab 顺序）与事件过滤器登记；
  *             - linkActivated 信号经真实鼠标按下/释放路径发射；
+ *             - openExternalLinks 外开路由：外开被受理⇒不发 linkActivated，
+ *               外开失败（无桌面后端）⇒兜底仍发（Qt 口径 + P0-12 兜底）；
  *             - 父子析构（父析构带走标签，泄漏门由运行器判定）。
  *
  *             对齐依据：/opt/Qt/6.8.3/gcc_64/include/QtWidgets/qlabel.h 与
@@ -41,6 +43,7 @@
 #include "XImage.h"
 #include "XPixmap.h"
 #include "XMemory.h"
+#include "XMovie.h"
 #if XLAYOUT_ON
 #include "XLayout.h"
 #include "XBoxLayout.h"
@@ -387,6 +390,12 @@ XQ_TEST(XLabel, mnemonicBuddy)
     XWidget_setFocusPolicy(other, XWidgetFocusPolicy_StrongFocus);
     XWidget_show(buddy);
     XWidget_show(other);
+    /* [2026-11-28 shortcut-context] Qt 6.8 correctWidgetContext 先判
+     * `if (!active_window) return false;`（qshortcut_widgets.cpp:103-104），
+     * 再判锚控件 visible（:106-123）⇒ 伙伴助记键的宿主 top 必须
+     * show + activateWindow 后 XShortcut_match 才可达。 */
+    XWidget_show(top);
+    XWidget_activateWindow(top);
 
     XLabel_setText_2(label, "&Name");
     withAmp = XWidget_sizeHint_base((const XWidget*)label);
@@ -481,6 +490,11 @@ XQ_TEST(XLabel, mnemonicPrintableKeys)
                other != NULL);
     XWidget_setFocusPolicy(other, XWidgetFocusPolicy_StrongFocus);
     XWidget_show(other);
+    /* [2026-11-28 shortcut-context] Qt 6.8 上下文闸要求活动窗口
+     * （qshortcut_widgets.cpp:103-104）+ 锚控件可见（:106-123）：
+     * 助记键登记在标签上，宿主 top 必须 show + activateWindow。 */
+    XWidget_show(top);
+    XWidget_activateWindow(top);
     XWidget_setFocus(other);
     XQ_CHECK(XWidget_hasFocus(other));
 
@@ -1057,4 +1071,127 @@ XQ_TEST(XLabel, signalAndOwnership)
     XClassDelete((XClass*)top); /* label 随父释放（泄漏门判定） */
 }
 
+/* ==================== ⑨ openExternalLinks 外开路由 ==================== */
+
+#if defined(__linux__) && !defined(__ANDROID__)
+#include <stdlib.h> /* setenv/unsetenv：控制 posix 桌面后端可用性 */
+#endif
+
+/**
+ * @brief      openExternalLinks 开关：外开被受理则不发 linkActivated，
+ *             外开失败仍兜底发（Qt 口径 + X 的 P0-12 兜底）。
+ * @details    对标 Qt：QWidgetTextControlPrivate::activateLinkUnderCursor
+ *             （qwidgettextcontrol.cpp:2957-2962）——openExternalLinks 为
+ *             真时交 QDesktopServices::openUrl(href) 且**不发
+ *             linkActivated**；Qt 的 QT_NO_DESKTOPSERVICES 编译口径
+ *             （该段被 #ifndef QT_NO_DESKTOPSERVICES 裁掉 ⇒ 恒发信号）
+ *             等价于 X 的「外开失败兜底发信号」。
+ *             X 侧此前**两条激活路径都不看开关**（鼠标释放、键盘回车直
+ *             接发信号），文件头注释却声称已接外开 ⇒ 文档骗人；本用例
+ *             锁住修正后的路由语义。
+ * @note  posix 桌面后端可用性由 DISPLAY/WAYLAND_DISPLAY 决定
+ *        （Drive/Posix/Graphics/XPlatformServices_posix.c）：测试摘/挂
+ *        环境变量来分别命中「外开被受理」与「外开失败」两支。挂假
+ *        DISPLAY 时父进程 fork+execlp 后**不等待子进程**即返回「已受理」
+ *        ⇒ 外开支确定成立（子进程即便找不到 xdg-open 也只 _exit(127)）。
+ */
+XQ_TEST(XLabel, openExternalLinksRouting)
+{
+    XLabel* label = XLabel_create(NULL, 0);
+    XQ_REQUIRE(label != NULL);
+    XWidget_setGeometry((XWidget*)label, 0, 0, 160, 32);
+    XLabel_setText_2(label, "<a href=\"xq://ext\">CLICK</a>");
+    XQ_EQ_I64(label->m_linkCount, 1);
+
+    g_xqlLinkActivated = 0;
+    g_xqlLastLink[0] = '\0';
+    XObject_connect((XObject*)label,
+                      (size_t)XLabel_linkActivated_signal(NULL, NULL),
+                      (XObject*)label, xql_linkActivatedSlot,
+                      XConnectionType_Direct);
+
+    /* ① 缺省（开关关）⇒ 激活必发 linkActivated。 */
+    XQ_CHECK(!XLabel_openExternalLinks(label));
+    xql_mouse((XWidget*)label, XEVENT_TYPE_MOUSE_BUTTON_PRESS, 4, 16);
+    xql_mouse((XWidget*)label, XEVENT_TYPE_MOUSE_BUTTON_RELEASE, 4, 16);
+    XQ_EQ_I64(g_xqlLinkActivated, 1);
+    XQ_EQ_STR(g_xqlLastLink, "xq://ext");
+
+    /* ② 开关开 ⇒ 路由到平台外开（对标 qlabel.cpp:1536 同步下发控制器）。 */
+    XLabel_setOpenExternalLinks(label, true);
+    XQ_CHECK(XLabel_openExternalLinks(label));
+#if defined(__linux__) && !defined(__ANDROID__)
+    {
+        const char* oldDisplay = getenv("DISPLAY");
+        const char* oldWayland = getenv("WAYLAND_DISPLAY");
+        char displayBuf[256];
+        char waylandBuf[256];
+        displayBuf[0] = '\0';
+        waylandBuf[0] = '\0';
+        if (oldDisplay) {
+            strncpy(displayBuf, oldDisplay, sizeof(displayBuf) - 1u);
+            displayBuf[sizeof(displayBuf) - 1u] = '\0';
+        }
+        if (oldWayland) {
+            strncpy(waylandBuf, oldWayland, sizeof(waylandBuf) - 1u);
+            waylandBuf[sizeof(waylandBuf) - 1u] = '\0';
+        }
+        /* 外开被受理 ⇒ 不发 linkActivated（Qt 口径）。 */
+        setenv("DISPLAY", ":0", 1);
+        unsetenv("WAYLAND_DISPLAY");
+        g_xqlLinkActivated = 0;
+        g_xqlLastLink[0] = '\0';
+        xql_mouse((XWidget*)label, XEVENT_TYPE_MOUSE_BUTTON_PRESS, 4, 16);
+        xql_mouse((XWidget*)label, XEVENT_TYPE_MOUSE_BUTTON_RELEASE, 4, 16);
+        XQ_EQ_I64(g_xqlLinkActivated, 0);
+        /* 外开失败（无桌面后端）⇒ 兜底仍发 linkActivated，不静默丢信号。 */
+        unsetenv("DISPLAY");
+        unsetenv("WAYLAND_DISPLAY");
+        g_xqlLinkActivated = 0;
+        g_xqlLastLink[0] = '\0';
+        xql_mouse((XWidget*)label, XEVENT_TYPE_MOUSE_BUTTON_PRESS, 4, 16);
+        xql_mouse((XWidget*)label, XEVENT_TYPE_MOUSE_BUTTON_RELEASE, 4, 16);
+        XQ_EQ_I64(g_xqlLinkActivated, 1);
+        XQ_EQ_STR(g_xqlLastLink, "xq://ext");
+        if (displayBuf[0] != '\0') setenv("DISPLAY", displayBuf, 1);
+        else unsetenv("DISPLAY");
+        if (waylandBuf[0] != '\0') setenv("WAYLAND_DISPLAY", waylandBuf, 1);
+        else unsetenv("WAYLAND_DISPLAY");
+    }
+#else
+    /* 非 posix 桌面：Windows 后端恒可用且会真开浏览器 ⇒ 此处只覆盖开关
+       往返与事件路径不崩，激活分支断言仅在 posix 平台执行。 */
+    g_xqlLinkActivated = 0;
+    xql_mouse((XWidget*)label, XEVENT_TYPE_MOUSE_BUTTON_PRESS, 4, 16);
+    xql_mouse((XWidget*)label, XEVENT_TYPE_MOUSE_BUTTON_RELEASE, 4, 16);
+#endif
+
+    XClassDelete((XClass*)label);
+}
+
 #endif /* XWIDGET_ON && XFRAME_ON && XLABEL_ON */
+
+/**
+ * @brief 影片先销毁 ⇒ 借用指针自摘（对标 Qt 的 QPointer<QMovie> 持有）。
+ * @details Qt 以 `QPointer<QMovie>` 持有影片（qlabel_p.h:94）⇒ 影片先销毁时
+ *          `QLabel::movie()` 返回 **nullptr**。X 侧是**裸借用指针**
+ *          （XLabel.h:259），若不做自摘，影片销毁后 `movie()` 返回悬垂指针，
+ *          且 `label_sizeForWidth`（XLabel.c:2169-2178）会**解引用它**
+ *          ⇒ 用-after-free。
+ * @note 〔2026-11-21 主线程 Qt 对齐〕新增 `label_movieDestroyedSlot` +
+ *       `XLabel_setMovie` 的 destroyed 连接后，本用例锁住该语义。
+ */
+XQ_TEST(XLabel, movieDestroyedSelfClears)
+{
+    XLabel* label = XLabel_create(NULL, 0);
+    XMovie* movie;
+    XQ_REQUIRE(label != NULL);
+    movie = XMovie_create_ex(XCLASS_DEFAULT_MEMORY_TYPE);
+    XQ_REQUIRE(movie != NULL);
+    XLabel_setMovie(label, movie);
+    XQ_CHECK(XLabel_movie(label) == movie);
+    /* 影片先销毁 ⇒ 借用指针必须自摘（Qt QPointer 语义）。 */
+    XClassDelete((XClass*)movie);
+    XQ_CHECK(XLabel_movie(label) == NULL);
+    XClassDelete((XClass*)label);
+}

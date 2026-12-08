@@ -30,6 +30,9 @@ static void xcs_drawComboBox(XStyle* self, const XStyleOption* option,
                              XPainter* painter, const XWidget* widget);
 static void xcs_drawArrow(XStyle* self, const XStyleOption* option,
                           XPainter* painter, int dir);
+/* 悬停子控件命中（§B8 定义在 CC_ScrollBar 段之前；CC_SpinBox 段在它
+ * 之前就要用，故此处前置声明）。 */
+static bool xcs_hoverSubHit(const XStyleOption* option, int sc);
 static XIcon* xcs_standardIcon(XStyle* self, int sp,
                                const XStyleOption* option,
                                const XWidget* widget);
@@ -134,6 +137,40 @@ static uint32_t xcs_darker(uint32_t c, int factor)
     r = r * 100 / factor;
     g = g * 100 / factor;
     b = b * 100 / factor;
+    return ((uint32_t)a << 24) | ((uint32_t)r << 16) |
+           ((uint32_t)g << 8) | (uint32_t)b;
+}
+
+/** @brief 悬停面（相对常态 +4%：Qt 的 hover/normal 比）。
+ *
+ *  Qt 6.8.3 的 PE_PanelButtonCommand 悬停口径就是**相对提亮 104%**：
+ *  `qt_fusion_gradient(rect, (isEnabled && option->state & State_MouseOver)
+ *   ? buttonColor : buttonColor.darker(104))`（qfusionstyle.cpp:806）——
+ *  常态基色是 `buttonColor.darker(104)`（每通道 `c*100/104`），悬停回到
+ *  `buttonColor`，故 hover/normal = **104/100**。本函数逐通道按
+ *  `c*104/100` 抬升（钳到 255），与 Qt 的比值逐值一致（`QColor::
+ *  darker(104)` 的逆运算；Qt 侧 darker 自身带整数截断，逆运算取整后
+ *  允许 ±1 落到同一值，测试调色板下同值）。
+ *
+ *  @note 为什么**不用** `xcs_lighter(c, 104)`（同文件命令按钮的既有悬停
+ *        写法）：xcs_lighter 是 per-channel `c+(255-c)*f/100`，f=104 时
+ *        任一输入都饱和到**纯白**（本文件 P0-67 偏差注已登记）。悬停面
+ *        变纯白在深色主题下会把箭头/文字色压成不可读（箭头取
+ *        buttonText、闭态文本取 Text，深色主题都是浅色），且第二步进
+ *        半步之间也无从区分。这里按 Qt 原文的**相对**比值取色，任何
+ *        主题下都只抬 4%，不改变可读性。
+ *  @param c 常态面色（非预乘 ARGB32）。
+ *  @return 悬停面色（alpha 保持）。
+ */
+static uint32_t xcs_hoverFace(uint32_t c)
+{
+    int r = ((c >> 16) & 0xFF) * 104 / 100;
+    int g = ((c >> 8) & 0xFF) * 104 / 100;
+    int b = (c & 0xFF) * 104 / 100;
+    int a = (c >> 24) & 0xFF;
+    if (r > 255) r = 255;
+    if (g > 255) g = 255;
+    if (b > 255) b = 255;
     return ((uint32_t)a << 24) | ((uint32_t)r << 16) |
            ((uint32_t)g << 8) | (uint32_t)b;
 }
@@ -343,6 +380,7 @@ static void xcs_drawPanelButtonCommand(XStyle* self,
     uint32_t dark;
     XRect r;
     bool sunken;
+    bool hover;
     (void)self;
     if (!option || !painter) return;
     r = option->m_rect;
@@ -350,6 +388,19 @@ static void xcs_drawPanelButtonCommand(XStyle* self,
     base = xcs_color(option, XPaletteColorRole_Button);
     if (base == 0) base = 0xFFCFCFCFu;
     sunken = (option->m_state & XStyleState_Sunken) != 0;
+    /* 悬停提亮（Qt 6.8.3：Fusion 命令按钮的面渐变基底在悬停时由
+     * `buttonColor.darker(104)` 换回 `buttonColor`——
+     * `qt_fusion_gradient(rect, (isEnabled && option->state &
+     * State_MouseOver) ? buttonColor : buttonColor.darker(104))`，
+     * styles/qfusionstyle.cpp:806；同一守卫在 SpinBox 步进列 :1913。
+     * 相对差值约 104%。本基类的常态底就是 Button 本色（XFusionStyle
+     * 才画 Fusion 渐变，见 XFusionStyle.c 的 xfs_drawPanelButtonCommand），
+     * 故悬停取 `lighter(base, 104)` 复现同一相对差值。
+     * 两道闸：**按下(Sunken) 优先于悬停**、**禁用态不亮**
+     * （Qt 同一行的 `isEnabled &&`）。 */
+    hover = (option->m_state & XStyleState_Enabled) != 0 && !sunken &&
+            (option->m_state & XStyleState_MouseOver) != 0;
+    if (hover) base = xcs_lighter(base, 104);
     light = xcs_color(option, XPaletteColorRole_Light);
     dark = xcs_color(option, XPaletteColorRole_Dark);
     if (light == 0) light = 0xFFE0E0E0u;
@@ -421,6 +472,69 @@ static void xcs_drawIndicatorCheckBox(XStyle* self,
                               r.x + 10, r.y + 3);
         }
     }
+}
+
+/** @brief 对勾折线本体（qcommonstyle.cpp:238-250 的列循环逐步同序）。
+ *  @details markW 列、每列一条 3px 竖线：前半（markW/2 条）逐列下移，
+ *           衔接列先 `yy -= 2`（Qt 在两段循环之间执行），后半逐列上移。
+ *  @param pen 画笔色（阴影遍传 Light、本体遍传 Text/HighlightedText）。 */
+static void xcs_menuCheckLines(XPainter* painter, int posX, int posY,
+                               int markW, uint32_t pen)
+{
+    int xx = posX;
+    int yy = 3 + posY;
+    int i;
+
+    XPainter_setPen(painter, pen);
+    for (i = 0; i < markW; ++i) {
+        if (i == markW / 2)
+            yy -= 2; /* Qt 两段循环衔接处（qcommonstyle.cpp:246）。 */
+        XPainter_drawLine(painter, xx, yy, xx, yy + 2);
+        if (i < markW / 2) {
+            ++xx;
+            ++yy;
+        } else {
+            ++xx;
+            --yy;
+        }
+    }
+}
+
+/** @brief 菜单对勾指示（PE_IndicatorMenuCheckMark；L5903）。
+ *  @details 对标 QCommonStyle::drawPrimitive 的
+ *           PE_IndicatorMenuCheckMark（qcommonstyle.cpp:232-257）：
+ *           markW=7（rect 更窄取 rect 宽），两段折线成「对勾」形；
+ *           画笔色 = State_On ? HighlightedText : Text；禁用且非 On
+ *           先画 (1,1) 偏移的 Light 阴影再画本体（Qt :251-255）。
+ *           前置条件由调用方保证：rect 已是勾选列内的指示子矩形。 */
+static void xcs_drawMenuCheckMark(XStyle* self, const XStyleOption* option,
+                                  XPainter* painter)
+{
+    XRect r;
+    int markW;
+    int posX;
+    int posY;
+    uint32_t pen;
+    (void)self;
+    if (!option || !painter) return;
+    r = option->m_rect;
+    if (r.width <= 0 || r.height <= 0) return;
+    markW = r.width > 7 ? 7 : r.width;
+    posX = r.x + (r.width - markW) / 2 + 1;
+    posY = r.y + (r.height - markW) / 2;
+    pen = (option->m_state & XStyleState_On)
+        ? xcs_color(option, XPaletteColorRole_HighlightedText)
+        : xcs_color(option, XPaletteColorRole_Text);
+    if (pen == 0) pen = (option->m_state & XStyleState_On)
+        ? 0xFFFFFFFFu : 0xFF000000u;
+    if (!(option->m_state & XStyleState_Enabled) &&
+        !(option->m_state & XStyleState_On)) {
+        /* 禁用且非 On：Qt 先画 (1,1) 偏移的 Light 阴影（:251-255）。 */
+        uint32_t shadow = xcs_color(option, XPaletteColorRole_Light);
+        if (shadow == 0) shadow = 0xFFFFFFFFu;
+        xcs_menuCheckLines(painter, posX + 1, posY + 1, markW, shadow);
+    }
+    xcs_menuCheckLines(painter, posX, posY, markW, pen);
 }
 
 /** @brief 绘制单选指示器（PE_IndicatorRadioButton）。 */
@@ -539,6 +653,12 @@ static void xcs_drawArrow(XStyle* self, const XStyleOption* option,
         tri[2].x = cx + hw; tri[2].y = cy;
     }
 #if XPAINTER_POLYGON_ON
+    /* Qt 6.8 qcommonstyle.cpp:803-804（PE_IndicatorArrow*）：
+       `setPen(palette.buttonText().color())` + `setBrush(palette.buttonText())`。
+       drawPolygon 的填充色来自 brush，描边来自 pen ⇒ 两样都要设，
+       否则三角形沿用调用方遗留的画笔/画刷（颜色不可控）。 */
+    XPainter_setPen(painter, fg);
+    XPainter_setBrush(painter, fg);
     XPainter_drawPolygon(painter, tri, 3, true);
 #else
     /* POLYGON 裁剪时按填充行近似（与关闭形状时的既有裁剪行为一致）。 */
@@ -564,7 +684,53 @@ static void xcs_drawArrow(XStyle* self, const XStyleOption* option,
 #endif /* XPAINTER_POLYGON_ON */
 }
 
-/** @brief 绘制焦点框（PE_FrameFocusRect：虚线矩形）。 */
+/** @brief 焦点框颜色（PE_FrameFocusRect 的 Qt 6.8 口径）。
+ *
+ *  Qt 6.8 `QCommonStyle::drawPrimitive(PE_FrameFocusRect)`
+ *  （qcommonstyle.cpp:214-232）的取色顺序：
+ *  - `QStyleOptionFocusRect::backgroundColor` 有效（qstyleoption.h:80）
+ *    ⇒ 按 HSV 明度取黑/白：`v >= 128` 为黑，否则白；
+ *  - 否则 `opt->palette.windowText().color()`。
+ *
+ *  **不是** ButtonText，也不是 Text。本机 Qt 6.8.0 offscreen 探针
+ *  （QCommonStyle 直画，palette WindowText=红 / ButtonText=绿 / Text=蓝）
+ *  实测焦点线像素为 `#FF0000`（WindowText）。X 侧没有 QColor 的
+ *  “invalid” 态，`m_backgroundColor == 0` 即视为未设置（`*_init` 清零），
+ *  且仅当 `m_optionType` 确为 SO_FocusRect 时才读取派生字段——Qt 侧
+ *  `qstyleoption_cast` 做的正是同一类型闸。
+ *
+ *  @param option 非 NULL 的样式选项（调用方保证）。
+ *  @return ARGB32 焦点框色；调色板缺省/透明时回落不透明黑。
+ */
+static uint32_t xcs_focusRectColor(const XStyleOption* option)
+{
+    uint32_t bg = 0;
+    if (option->m_optionType == XStyleOptionType_FocusRect) {
+        bg = ((const XStyleOptionFocusRect*)option)->m_backgroundColor;
+    }
+    if (bg != 0) {
+        /* HSV 的 V 分量 = RGB 最大通道（Qt QColor::getHsv 的 v，0..255）。 */
+        uint32_t r = (bg >> 16) & 0xFFu;
+        uint32_t g = (bg >> 8) & 0xFFu;
+        uint32_t b = bg & 0xFFu;
+        uint32_t v = r > g ? r : g;
+        if (b > v) v = b;
+        return v >= 128u ? 0xFF000000u : 0xFFFFFFFFu;
+    }
+    {
+        uint32_t c = xcs_color(option, XPaletteColorRole_WindowText);
+        return c ? c : 0xFF000000u;
+    }
+}
+
+/** @brief 绘制焦点框（PE_FrameFocusRect：虚线矩形）。
+ *
+ *  @note 画笔必须在绘制前显式设置：Qt 的焦点框色取自选项调色板
+ *        （见 `xcs_focusRectColor`），不能沿用调用方遗留的画笔颜色
+ *        （否则框色取决于最后一次 setPen，可能不是焦点色甚至不可见）。
+ *        虚线节奏（每 4px 画 2px 段）沿用既有实现；Qt QCommonStyle 用
+ *        `qDrawPlainRect` 实线且内缩 1px，属本框架既有的视觉取舍，
+ *        不在本轮颜色修复范围内。 */
 static void xcs_drawFocusRect(XStyle* self, const XStyleOption* option,
                               XPainter* painter)
 {
@@ -574,8 +740,9 @@ static void xcs_drawFocusRect(XStyle* self, const XStyleOption* option,
     (void)self;
     if (!option || !painter) return;
     r = option->m_rect;
-    fg = xcs_buttonText(option);
+    fg = xcs_focusRectColor(option);
     if (r.width < 2 || r.height < 2) return;
+    XPainter_setPen(painter, fg);
     /* 四边虚线（drawLine 逐段，对标 Qt dotted 焦点框）。 */
     for (i = 0; i < r.width; i += 4) {
         int seg = (i + 2 <= r.width) ? 2 : (r.width - i);
@@ -770,42 +937,386 @@ static void xcs_drawCheckable(XStyle* self, int ce,
     }
 }
 
-/** @brief 绘制页签形状（CE_TabBarTabShape）。 */
+/** @brief 页签形状码（Qt QTabBar::Shape 编号 0..7）。
+ * @details 选项是派生 XStyleOptionTab 时取 m_shape（对标 Qt
+ *          `qstyleoption_cast<const QStyleOptionTab*>`，qcommonstyle.cpp:
+ *          1847 / qfusionstyle.cpp:1661）；否则按缺省 RoundedNorth。
+ *          下转守卫口径同本文件标题栏/复杂选项的既有写法
+ *          （XCommonStyle.c:2602-2611：非目标类型不得越界读派生字段）。 */
+static int xcs_tabShapeOf(const XStyleOption* option)
+{
+    if (option && option->m_optionType == XStyleOptionType_Tab)
+        return ((const XStyleOptionTab*)option)->m_shape;
+    return 0; /* RoundedNorth。 */
+}
+
+/** @brief 页签特性位（对标 QStyleOptionTab::features）。
+ * @details 只在派生 XStyleOptionTab 上读取（`qstyleoption_cast<
+ *          const QStyleOptionTab*>` 的下转守卫同 xcs_tabShapeOf）；非页签选项
+ *          返回 0。当前唯一被样式层消费的位是 HasFrame：XTabBar 按父控件
+ *          是否为 XTabWidget 置位（qtabbar.cpp:183-186），Fusion 用它选择
+ *          「贴容器边框的页签底色」（qfusionstyle.cpp:1713-1715）。 */
+static uint32_t xcs_tabFeaturesOf(const XStyleOption* option)
+{
+    if (option && option->m_optionType == XStyleOptionType_Tab)
+        return ((const XStyleOptionTab*)option)->m_features;
+    return 0;
+}
+
+/** @brief 页签段位置（对标 QStyleOptionTab::position）。
+ * @details 样式层只消费**唯一可见页签**这一档：Qt 的
+ *          `int tabOverlap = onlyOne ? 0 : proxy()->pixelMetric(
+ *           PM_TabBarTabOverlap, ...)`（qcommonstyle.cpp:1851-1853）。
+ *          XTabBar 按「首/末可见页签」置 Beginning/End/Middle/
+ *          OnlyOneTab（XTabBar.c:1306-1313，对标 qtabbar.cpp:166-181）。
+ *          下转守卫同 xcs_tabShapeOf（非页签选项不得越界读派生字段）；
+ *          非页签选项返回 -1 —— 既不是 OnlyOneTab，也不与合法值 0..4
+ *          混淆（XStyleOptionTabPosition_Moving=4）。 */
+static int xcs_tabPositionOf(const XStyleOption* option)
+{
+    if (option && option->m_optionType == XStyleOptionType_Tab)
+        return ((const XStyleOptionTab*)option)->m_position;
+    return -1;
+}
+
+/** @brief 三角页签的 Qt **10 点**多边形（qcommonstyle.cpp:1894-1948 逐步同序）。
+ *
+ * @details [Qt 6.8 对齐 2026-11-26] 此前这里是「背离 pane 一侧斜切」的 4 点
+ *          近似；Qt 的 QCommonStyle 对 Triangular* 四档实际用的是
+ *          `QPolygon a(10)`（qcommonstyle.cpp:1894），点序/坐标分两族构造：
+ *          - **N/S 族**（qcommonstyle.cpp:1896-1922）：
+ *            `p0=(0,-1) p1=(0,0)`；`y = rect.height()-2`、`x = y/3`；
+ *            `p2=(x++, y-1)`；`++x`；`p3=(x++, y++)`；`p4=(x, y)`
+ *            —— 两个后自增使 p3/p4 比 p2 多走 2/3 px，形成
+ *            「2px 竖壁 + 1px 台阶」的肩部（这就是 4 点近似唯一画不出的部分）；
+ *            再以 `right = rect.width()-1` 镜像前 5 点为后 5 点
+ *            （`p[9-i] = (right-p[i].x, p[i].y)`，:1908-1910）；
+ *            TriangularNorth 最后把全部 y 翻成 `height-1-y`（:1911-1914），
+ *            使台阶落在背离 pane 的顶边。
+ *          - **E/W 族**（qcommonstyle.cpp:1923-1946）：同法，但
+ *            `x = rect.width()-2`、`y = x/3`（:1927-1928），镜像轴换成
+ *            `bottom = rect.height()-1`（:1934-1936），TriangularWest 再把
+ *            x 翻成 `width-1-x`（:1937-1940）。
+ *          - `p0/p1`（N/S 的 y=-1、E/W 的 x=-1）与镜像出的最后一点天然
+ *            **越出页签矩形 1px**，压在 pane 一侧——Qt 靠这 1px 让页签与
+ *            容器边无缝，**不是**笔误（见 :1896 的 `-1`）。
+ *          - Rounded*（0..3）**不产生多边形**：Qt 的 switch 只列 Triangular
+ *            四档（:1896/:1923 的 case 标签），圆角档由 Fusion 的
+ *            `drawRoundedRect(..., 2.0, 2.0)` 绘制（qfusionstyle.cpp:1740/1745）。
+ * @param shape 页签形状（Qt QTabBar::Shape，仅 4..7 有效）。
+ * @param r 页签矩形（**已按 Qt 的 !selected 预处理**：先收 tabOverlap、
+ *          再三边内缩 1px，见 xcs_drawTabShape；本函数不再动矩形）。
+ * @param pts 输出 10 点（已平移到绝对坐标：`a.translate(rect.left(),
+ *            rect.top())`，:1915/1940；Qt 在 :1917/:1942 还做 0.5 设备
+ *            平移，本库由整数光栅的边界约定等价承担——见 xcs_drawTabShape
+ *            绘制块注）。
+ * @return 写入点数（10）；非三角档、参数无效或矩形过小时返回 0。
+ */
+static int xcs_tabPolygon(int shape, const XRect* r, XPoint pts[10])
+{
+    XPoint a[10];
+    int w, h, x0, y0, right, bottom, i;
+    if (!r || !pts || shape < 4 || shape > 7) return 0;
+    w = r->width;
+    h = r->height;
+    if (w < 2 || h < 2) return 0;
+    if (shape == 4 || shape == 5) {          /* TriangularNorth / South */
+        right = w - 1;
+        y0 = h - 2;
+        x0 = y0 / 3;                         /* Qt：x = y / 3（整数除法）。 */
+        a[0].x = 0;       a[0].y = -1;       /* a.setPoint(0, 0, -1) */
+        a[1].x = 0;       a[1].y = 0;
+        a[2].x = x0;      a[2].y = y0 - 1;   /* a.setPoint(2, x++, y - 1) */
+        a[3].x = x0 + 2;  a[3].y = y0;       /* ++x; a.setPoint(3, x++, y++) */
+        a[4].x = x0 + 3;  a[4].y = y0 + 1;   /* p3 的 y++ 落到 p4 */
+        for (i = 0; i < 5; ++i) {            /* :1908-1910 右侧镜像 */
+            a[9 - i].x = right - a[i].x;
+            a[9 - i].y = a[i].y;
+        }
+        if (shape == 4) {                    /* :1911-1914 North 翻转 y */
+            for (i = 0; i < 10; ++i)
+                a[i].y = h - 1 - a[i].y;
+        }
+    } else {                                 /* TriangularWest / East */
+        bottom = h - 1;
+        x0 = w - 2;                          /* Qt：x = rect.width() - 2 */
+        y0 = x0 / 3;                         /* Qt：y = x / 3 */
+        a[0].x = -1;      a[0].y = 0;        /* a.setPoint(0, -1, 0) */
+        a[1].x = 0;       a[1].y = 0;
+        a[2].x = x0 - 1;  a[2].y = y0;       /* a.setPoint(2, x-1, y++) */
+        a[3].x = x0;      a[3].y = y0 + 2;   /* ++y; a.setPoint(3, x++, y++) */
+        a[4].x = x0 + 1;  a[4].y = y0 + 3;
+        for (i = 0; i < 5; ++i) {            /* :1934-1936 下侧镜像 */
+            a[9 - i].x = a[i].x;
+            a[9 - i].y = bottom - a[i].y;
+        }
+        if (shape == 6) {                    /* :1937-1940 TriangularWest 翻转 x
+                                              * （Qt 原文只对 West 翻转；East 不翻，
+                                              *  故 East 的页面侧出血在左、West 在右） */
+            for (i = 0; i < 10; ++i)
+                a[i].x = w - 1 - a[i].x;
+        }
+    }
+    for (i = 0; i < 10; ++i) {               /* a.translate(rect.left(), top()) */
+        pts[i].x = a[i].x + r->x;
+        pts[i].y = a[i].y + r->y;
+    }
+    return 10;
+}
+
+/** @brief 选中页签的「接地面」（HasFrame 时把贴 pane 一侧的 1px 画成
+ *         容器底色，使页签与容器边框连成一体）。
+ * @details Qt 6.8 的依据链：
+ *          - `QTabBar::initStyleOption` 在父控件是 QTabWidget 时置
+ *            `QStyleOptionTab::HasFrame`（qtabbar.cpp:183-186）；
+ *          - QFusionStyle 的 CE_TabBarTabShape 用该位选页签底色
+ *            `tabFrameColor`（否则 `palette.window()`，qfusionstyle.cpp:
+ *            1713-1715），并在选中页签的贴 pane 边补一条 `tabFrameColor`
+ *            （qfusionstyle.cpp:1752-1757：North 的底边）。
+ *          本库的容器边框取 Mid 描边 + Window 填充（见
+ *          xcs_drawFrameTabWidget），故「接地色」= Window：未选中页签在
+ *          xcs_drawTabShape 里直接用 Window 作底，选中页签保留 Base 底、
+ *          只把贴 pane 的 1px 换成 Window —— 页签与容器边框之间不再出现
+ *          色阶断层（QCommonStyle 本身不消费该位，Fusion 才消费）。
+ * @param painter 绘制器。
+ * @param shape 页签形状（Qt QTabBar::Shape 0..7），决定 pane 在哪一侧：
+ *        North 族底、South 族顶、West 族右、East 族左。
+ * @param r 页签矩形。
+ * @param color 接地色（调色板 Window）。 */
+static void xcs_drawTabGroundStrip(XPainter* painter, int shape,
+                                   const XRect* r, uint32_t color)
+{
+    int x0, y0, x1, y1;
+    if (!painter || !r || r->width < 3 || r->height < 3) return;
+    x0 = r->x;
+    y0 = r->y;
+    x1 = r->x + r->width - 1;
+    y1 = r->y + r->height - 1;
+    switch (shape) {
+    case 1: /* RoundedSouth */
+    case 5: /* TriangularSouth：pane 在顶。 */
+        XPainter_fillRect(painter, &(XRect){x0 + 1, y0, r->width - 2, 1},
+                          color);
+        break;
+    case 2: /* RoundedWest */
+    case 6: /* TriangularWest：pane 在右。 */
+        XPainter_fillRect(painter, &(XRect){x1, y0 + 1, 1, r->height - 2},
+                          color);
+        break;
+    case 3: /* RoundedEast */
+    case 7: /* TriangularEast：pane 在左。 */
+        XPainter_fillRect(painter, &(XRect){x0, y0 + 1, 1, r->height - 2},
+                          color);
+        break;
+    default: /* RoundedNorth / TriangularNorth：pane 在底。 */
+        XPainter_fillRect(painter, &(XRect){x0 + 1, y1, r->width - 2, 1},
+                          color);
+        break;
+    }
+}
+
+/** @brief 绘制页签形状（CE_TabBarTabShape）。
+ * @details [2026-11-18 Qt 6.8 对齐：tabShape 绘制消费] 形状此前未消费
+ *          （Rounded/Triangular 画法完全一致）。现按 Qt 口径分档：
+ *          - **Rounded 档**（0..3）：圆角矩形，半径 2 —— Qt Fusion 的
+ *            `drawRoundedRect(drawRect.adjusted(0,0,-1,-1), 2.0, 2.0)`
+ *            （qfusionstyle.cpp:1740/1745，四种朝向由旋转矩阵统一成同一
+ *            圆角矩形，qfusionstyle.cpp:1684-1705）；
+ *          - **Triangular 档**（4..7）：Qt QCommonStyle 的 **10 点多边形**
+ *            （qcommonstyle.cpp:1894-1948：`QPolygon a(10)` + 右侧/下侧
+ *            镜像 + North 翻 y / West 翻 x；Fusion 对三角档回落
+ *            `QCommonStyle::drawControl`，qfusionstyle.cpp:1703-1707）。
+ *            [2026-11-26] 由 4 点梯形近似改为**逐点复刻**：台阶点序
+ *            （2px 竖壁 + 1px 台阶）与 Antialiasing（qcommonstyle.cpp:
+ *            1916-1917 / 1941-1942）全部按原文；Qt 在这两处还配了
+ *            `translate(0, 0.5)`（N/S）/ `translate(0.5, 0)`（E/W），
+ *            本库以其整数光栅的边界约定等价承担（见下方绘制块注，
+ *            与 XFusionStyle.c:174-178 同口径）。
+ *            [2026-11-27 补齐 tabOverlap 预调整] 未选中三角页签先按
+ *            Qt 的 `rect.adjust(0,0,0,-tabOverlap)` 等把 tabOverlap
+ *            （相邻页签互相压盖量）从**贴 pane 的一侧**收进来，再按
+ *            `rect.adjust(1,1,-1,0)` 等三边内缩 1px
+ *            （qcommonstyle.cpp:1851-1880）。tabOverlap 取
+ *            `onlyOne ? 0 : pixelMetric(PM_TabBarTabOverlap)`（:1851-1853）：
+ *            本样式自报 3（本文件 XStylePM_TabBarTabOverlap，XCommonStyle.c:
+ *            4397，对标 qcommonstyle.cpp:4695），Fusion 覆盖层自报 1
+ *            （XFusionStyle.c:419 对标 qfusionstyle.cpp:2977；三角档经
+ *            Fusion 绘制时回落到本函数，故实际取 1，与 Qt 的
+ *            QFusionStyle→QCommonStyle 回落同口径）。选中档按 Qt 原文
+ *            **整块不执行**（`if (!selected)` 把两段都包住，:1855）——
+ *            本机 Qt 6.8.0 offscreen 探针实测选中档在 position 四值下
+ *            像素完全一致 ⇒ tabOverlap 对选中档恒不生效。矩形/圆角档
+ *            不消费该度量（Qt 的预调整只在三角 switch 内）；
+ *          - 非派生选项（缺省 RoundedNorth）：沿用原矩形画法。
+ *          贴边亮/暗线随之只画在形状的实际边上（三角档不横穿斜角）。 */
 static void xcs_drawTabShape(XStyle* self, const XStyleOption* option,
                              XPainter* painter)
 {
     uint32_t base;
     uint32_t dark;
     uint32_t light;
+    uint32_t window;
     XRect r;
+    XRect polyRect;
     bool selected;
-    (void)self;
+    bool hasFrame;
+    int shape;
+    int insetV = 0;
+    int insetH = 0;
+    XPoint pts[10];
+    int pointCount;
     if (!option || !painter) return;
     r = option->m_rect;
     selected = option->m_tabSelected;
+    /* [Qt 6.8 对齐 2026-11-18] 页签接地位（HasFrame）由 XTabBar 按父控件
+     * 是否 XTabWidget 置位（qtabbar.cpp:183-186）。消费口径按
+     * QFusionStyle 的 HasFrame 分支（qfusionstyle.cpp:1713-1715）：
+     * 有边框 ⇒ 未选中页签以容器底色（本库边框颜色口径的 Window）作底，
+     * 与容器连成一体；无边框（独立页签条）⇒ 维持原 Button 底。
+     * 选中页签仍用 Base 底（页区前景色），贴 pane 的 1px 由
+     * xcs_drawTabGroundStrip 换成挤接色。 */
+    hasFrame = (xcs_tabFeaturesOf(option) &
+                XStyleOptionTabFeature_HasFrame) != 0;
+    window = xcs_color(option, XPaletteColorRole_Window);
+    if (window == 0) window = 0xFFEFEFEFu;
     base = selected
         ? xcs_color(option, XPaletteColorRole_Base)
-        : xcs_color(option, XPaletteColorRole_Button);
+        : (hasFrame ? window : xcs_color(option, XPaletteColorRole_Button));
     dark = xcs_color(option, XPaletteColorRole_Dark);
     light = xcs_color(option, XPaletteColorRole_Light);
     if (base == 0) base = 0xFFCFCFCFu;
     if (dark == 0) dark = 0xFF808080u;
     if (light == 0) light = 0xFFE0E0E0u;
     if (r.width < 2 || r.height < 2) return;
-    if (!xcs_fillWithBrush(painter, option, XPaletteColorRole_Base, &r))
-        XPainter_fillRect(painter, &r, base);
-    if (selected) {
-        /* 选中页签：上/左/右亮边，下边融入容器。 */
-        XPainter_fillRect(painter, &(XRect){r.x, r.y, r.width, 1}, light);
-        XPainter_fillRect(painter, &(XRect){r.x, r.y, 1, r.height}, light);
-        XPainter_fillRect(painter, &(XRect){r.x + r.width - 1, r.y,
-                                            1, r.height}, light);
-    } else {
-        XPainter_fillRect(painter, &(XRect){r.x, r.y, r.width, 1}, light);
-        XPainter_fillRect(painter, &(XRect){r.x, r.y, 1, r.height}, dark);
-        XPainter_fillRect(painter, &(XRect){r.x + r.width - 1, r.y,
-                                            1, r.height}, dark);
+    shape = xcs_tabShapeOf(option);
+    /* Qt 的矩形预处理（qcommonstyle.cpp:1851-1880），两段**按原文顺序**
+     * 叠加：
+     * ① 相邻页签互相压盖量（:1851-1853）：
+     *    `int tabOverlap = onlyOne ? 0 : proxy()->pixelMetric(
+     *     PM_TabBarTabOverlap, opt, widget);` —— 唯一可见页签
+     *    （position == OnlyOneTab）时取 0；其余（含非页签选项）取本样式
+     *    上报值（本类 3 / Fusion 覆盖层 1，见函数头注）。
+     * ② 未选中页签的预调整（:1855-1880）：先把 tabOverlap 从**贴 pane
+     *    的一侧**收进来（North 收底、South 收顶、West 收右、East 收左），
+     *    再按形状做 1px 三边内缩（故意让轮廓与邻页签/基线之间留缝）。
+     *    选中档整块不执行（Qt 的 `if (!selected)` 把①的压盖量预调整与
+     *    ②的内缩一起包住，:1855；本机 Qt 6.8.0 offscreen 探针实测选中档在
+     *    position=Beginning/Middle/End/OnlyOneTab 下像素一致）⇒ 两档取
+     *    **同一个度量来源**，但只有未选中档落预调整。
+     * 度量为 3 时的净落位（相对页签矩形，Qt 6.8.0 探针实测，见
+     * Test/QtAlign/XTabBarAlignTest.c 的 triangularShapeQtTenPointPolygon）：
+     * North 底边收 3、South 顶边收 3、West 右边收 3、East 左边收 3；
+     * 背离 pane 的一侧只受 1px 内缩影响（与改前一致）。 */
+    polyRect = r;
+    if (shape >= 4 && shape <= 7 && !selected) {
+        int tabOverlap = 0;
+        if (xcs_tabPositionOf(option) != XStyleOptionTabPosition_OnlyOneTab)
+            tabOverlap = XStyle_pixelMetric_base(self,
+                XStylePM_TabBarTabOverlap, option);
+        switch (shape) {
+        case 4: /* TriangularNorth：adjust(0,0,0,-tabOverlap)+(1,1,-1,0) */
+            polyRect.height -= tabOverlap;
+            polyRect.x += 1;
+            polyRect.y += 1;
+            polyRect.width -= 2;
+            polyRect.height -= 1;
+            break;
+        case 5: /* TriangularSouth：adjust(0,tabOverlap,0,0)+(1,0,-1,-1) */
+            polyRect.y += tabOverlap;
+            polyRect.height -= tabOverlap;
+            polyRect.x += 1;
+            polyRect.width -= 2;
+            polyRect.height -= 1;
+            break;
+        case 6: /* TriangularWest：adjust(0,0,-tabOverlap,0)+(1,1,0,-1) */
+            polyRect.width -= tabOverlap;
+            polyRect.x += 1;
+            polyRect.y += 1;
+            polyRect.width -= 1;
+            polyRect.height -= 2;
+            break;
+        default: /* 7 = TriangularEast：adjust(tabOverlap,0,0,0)+(0,1,-1,-1) */
+            polyRect.x += tabOverlap;
+            polyRect.width -= tabOverlap;
+            polyRect.y += 1;
+            polyRect.width -= 1;
+            polyRect.height -= 2;
+            break;
+        }
     }
+    pointCount = xcs_tabPolygon(shape, &polyRect, pts);
+    if (pointCount == 10) {
+        /* 三角档：Qt QCommonStyle 的单一轮廓绘制 ——
+         * `p->setPen(QPen(tab->palette.windowText(), 0))` 后
+         * `path.addPolygon(a); p->drawPath(path)`（qcommonstyle.cpp:
+         * 1886-1948），一次 drawPath 同时填充与描边。渐变刷对非矩形无
+         * 裁剪路径，故仍用实色（与 Qt 的单色 drawPath 同观感；笔色沿用
+         * 本库既有的「选中亮/普通暗」口径，不改调色板语义）。 */
+        XPainter_save(painter);
+        XPainter_setBrush(painter, base);
+        XPainter_setPen(painter, selected ? light : dark);
+#if XPAINTER_RENDERHINT_ON
+        /* qcommonstyle.cpp:1916 / 1941：`p->setRenderHint(
+         * QPainter::Antialiasing)` —— 台阶与斜边按覆盖率混合。 */
+        XPainter_setRenderHint(painter, XPainterRenderHint_Antialiasing, true);
+#endif /* XPAINTER_RENDERHINT_ON */
+        /* [半像素平移的等价落法] Qt 在 AA 之后还做了
+         * `p->translate(0, 0.5)`（N/S，qcommonstyle.cpp:1917）/
+         * `p->translate(0.5, 0)`（E/W，:1942），目的是把 Qt 光栅器
+         * **中心约定**的 1px cosmetic 描边挪进像素行内（描边带落在
+         * `[c, c+1]`，而不是 `[c-0.5, c+0.5]` 跨两行各半）。
+         * **本库的整数光栅没有半像素平移**：多边形顶点先经 painterRound
+         * 取整（XPainter.c 的 painterDrawPolyLineFloat），横/竖边再走
+         * Bresenham 直写第 c 行 —— 即 1px 描边本来就整行落在第 c 行上
+         * （与填充在 c 处半覆盖的那一行重合，见
+         * painterGlyphContoursAlphaCoverage 的 yc = py±0.375 采样）。
+         * 因此 Qt 的 `translate(0.5)` 在这里是**恒等映射**：照抄只会把
+         * 横/竖描边多推一行、与斜边的 AA 位置错开 1px（角上留台阶）。
+         * 这条口径与 XFusionStyle.c:174-178 已经落地的
+         * 「整数光栅没有半像素平移，QFusion 的 translate(0.5,-0.5) 用
+         * 坐标内缩等价」同一处理。 */
+        XPainter_drawPolygon(painter, pts, pointCount,
+                             XPainterFillRule_OddEven);
+        XPainter_restore(painter);
+        if (hasFrame && selected)
+            xcs_drawTabGroundStrip(painter, shape, &r, window);
+        return;
+    }
+    if (option->m_optionType == XStyleOptionType_Tab) {
+        /* 圆角档：Qt Fusion 的圆角矩形（半径 2）。描边同色，轮廓只来自
+         * 填充；贴边线两端各让出半径，不越过圆角。 */
+        XPainter_setBrush(painter, base);
+        XPainter_setPen(painter, base);
+        XPainter_drawRoundedRect(painter, &r, 2, 2);
+        insetV = 2;
+        insetH = 2;
+    } else {
+        if (!xcs_fillWithBrush(painter, option, XPaletteColorRole_Base, &r))
+            XPainter_fillRect(painter, &r, base);
+    }
+    /* 贴边线：选中=上/左/右亮边（下边融入容器）；普通=顶亮、左右暗。
+     * 圆角档四角让出圆角半径（insetV/insetH=2），否则直角页签取 0。 */
+    {
+        int lx = r.x + insetH;
+        int rx = r.x + r.width - 1 - insetH;
+        int ty = r.y + insetV;
+        int by = r.y + r.height - 1 - insetV;
+        if (rx < lx) rx = lx;
+        if (by < ty) by = ty;
+        if (selected) {
+            XPainter_fillRect(painter, &(XRect){lx, ty, rx - lx + 1, 1}, light);
+            XPainter_fillRect(painter, &(XRect){r.x, ty, 1, by - ty + 1}, light);
+            XPainter_fillRect(painter, &(XRect){r.x + r.width - 1, ty, 1,
+                                                by - ty + 1}, light);
+        } else {
+            XPainter_fillRect(painter, &(XRect){lx, ty, rx - lx + 1, 1}, light);
+            XPainter_fillRect(painter, &(XRect){r.x, ty, 1, by - ty + 1}, dark);
+            XPainter_fillRect(painter, &(XRect){r.x + r.width - 1, ty, 1,
+                                                by - ty + 1}, dark);
+        }
+    }
+    if (hasFrame && selected)
+        xcs_drawTabGroundStrip(painter, shape, &r, window);
 }
 
 /** @brief 绘制进度块（PE_IndicatorProgressChunk：Highlight 色填充，
@@ -1004,7 +1515,40 @@ static void xcs_drawBranch(XStyle* self, const XStyleOption* option,
 #endif
 }
 
-/** @brief 绘制条目视图项面板（PE_PanelItemViewItem：选中高亮）。 */
+/** @brief 读「装饰随选中高亮」位（`showDecorationSelected`）。
+ *  @details 〔2026-11-25 G4〕字段有两个承载位，本函数按选项类型选源：
+ *          ① **条目视图项选项**（`m_optionType == XStyleOptionType_ViewItem`）
+ *             读 `XStyleOptionViewItem::m_showDecorationSelected`（Qt 形状位，
+ *             qstyleoption.h:398）——`XStyleOptionViewItem_init` 置 false
+ *             （XStyleOption.c:324），`QAbstractItemView::initViewItemOption`
+ *             按样式 hint 写它（XAbstractItemView.c:4595-4599），
+ *             `QTableView::initViewItemOption` 强置 true
+ *             （XTableView.c 的 VXTableView_initViewItemOption）。
+ *          ② 其余选项读扁平基类位 `XStyleOption::m_showDecorationSelected`
+ *             （XStyleOption.h 位域组）——扁平样式层的既有承载。
+ *          **修复前只有 ② 被消费**，而生产端（视图/委托）写的是 ① ⇒
+ *          该位对真实条目绘制恒 false（PE_PanelItemViewItem 只铺
+ *          `SE_ItemViewItemText` 子矩形，装饰/勾选区不高亮）。
+ *          `XStyleOptionAny` 整份拷贝（XStyleSheetStyle.c:3076 的
+ *          `XStyleOption_copyAny`）保留派生字段与 m_optionType ⇒ 经
+ *          样式表转发后本函数同样读到真值。
+ *  @param option 样式选项（可空）。
+ *  @return 该位为真返回 true。 */
+static bool xcs_showDecorationSelected(const XStyleOption* option)
+{
+    if (!option) return false;
+    if (option->m_optionType == XStyleOptionType_ViewItem)
+        return ((const XStyleOptionViewItem*)option)->m_showDecorationSelected;
+    return option->m_showDecorationSelected != 0;
+}
+
+/** @brief 绘制条目视图项面板（PE_PanelItemViewItem：选中高亮）。
+ *  @details 对标 Qt 6.8 QCommonStyle::drawPrimitive(PE_PanelItemViewItem)
+ *           （qcommonstyle.cpp:723-733）：`showDecorationSelected ∧ 选中` ⇒
+ *           铺满 `option->rect`（含装饰/勾选区），否则只铺
+ *           `SE_ItemViewItemText` 子矩形。位读入口见
+ *           `xcs_showDecorationSelected`（〔G4〕修复：此前读错承载位 ⇒
+ *           视图写的是派生位、样式读的是扁平位，恒 false）。 */
 static void xcs_drawPanelItemViewItem(XStyle* self,
                                       const XStyleOption* option,
                                       XPainter* painter,
@@ -1018,7 +1562,7 @@ static void xcs_drawPanelItemViewItem(XStyle* self,
     hl = xcs_color(option, XPaletteColorRole_Highlight);
     if (hl == 0) hl = 0xFF2A82DAu;
     selected = (option->m_state & XStyleState_Selected) != 0;
-    if (option->m_showDecorationSelected && selected) {
+    if (xcs_showDecorationSelected(option) && selected) {
         XPainter_fillRect(painter, &option->m_rect, hl);
     } else if (selected) {
         XRect textRect = XStyle_subElementRect_base((XStyle*)self,
@@ -1069,6 +1613,126 @@ static void xcs_drawFrameGroupBox(XStyle* self,
     }
 }
 
+/** @brief 绘制页签容器边框（PE_FrameTabWidget）。
+ * @details Qt 6.8 取证：
+ *          - QCommonStyle 对该基元画「凸起 2px 面板」：
+ *            `qDrawWinPanel(p, opt->rect, opt->palette, false, nullptr)`
+ *            （qcommonstyle.cpp:430-434 → qdrawutil.cpp:538-550 与
+ *            qDrawWinShades :426-471，四角色 Light/Shadow/Midlight/Dark）；
+ *          - QFusionStyle 同分支为「tabFrameColor 填充 + outline 双层描边」
+ *            （qfusionstyle.cpp:822-849，边框落在 option->rect 四周）。
+ *          本库按任务口径取**调色板 Mid 描边 + Window 填充**：既保留
+ *          「普通模式有容器边框、documentMode 不画」这一可观测语义
+ *          （QTabWidget::paintEvent，qtabwidget.cpp:1254-1280），又与本框架
+ *          页签的接地色同源（XTabBar 的 HasFrame 分支用 Window 作页签底，
+ *          见 xcs_drawTabShape/xcs_drawTabGroundStrip）。**非逐像素复刻**
+ *          Qt 的 2px 凹凸面板，属已登记的口径简化。
+ * @param self 样式对象（未使用）。
+ * @param option 选项；m_rect 为页区矩形（QTabWidget 的 panelRect 等价物）。
+ * @param painter 绘制器。 */
+static void xcs_drawFrameTabWidget(XStyle* self,
+                                   const XStyleOption* option,
+                                   XPainter* painter)
+{
+    uint32_t window;
+    uint32_t mid;
+    XRect r;
+    int lineWidth;
+    int i;
+    (void)self;
+    if (!option || !painter) return;
+    r = option->m_rect;
+    /* 厚度取选项的 lineWidth（XTabWidget 依 PM_DefaultFrameWidth 下发：
+     * QCommonStyle=2 / XFusionStyle=1，与 Qt initBasicStyleOption 同源），
+     * 且页容器客户区按同一厚度内缩 ⇒ 边框不会被不透明页内容遮住。 */
+    lineWidth = 1;
+    if (option->m_optionType == XStyleOptionType_TabWidgetFrame)
+        lineWidth = ((const XStyleOptionTabWidgetFrame*)option)->m_lineWidth;
+    if (lineWidth < 1) lineWidth = 1;
+    if (lineWidth * 2 >= r.width || lineWidth * 2 >= r.height) lineWidth = 1;
+    if (r.width < 2 || r.height < 2) return;
+    window = xcs_color(option, XPaletteColorRole_Window);
+    mid = xcs_color(option, XPaletteColorRole_Mid);
+    if (window == 0) window = 0xFFEFEFEFu;
+    if (mid == 0) mid = 0xFFB8B8B8u;
+    /* 页区底色：容器不靠 autoFillBackground 铺底（XTabWidget 自行绘制），
+     * 且 Qt Fusion 同分支确实填 panelRect（qfusionstyle.cpp:824）。 */
+    if (!xcs_fillWithBrush(painter, option, XPaletteColorRole_Window, &r))
+        XPainter_fillRect(painter, &r, window);
+    /* Mid 边框（上/下/左/右，厚度 lineWidth）。 */
+    for (i = 0; i < lineWidth; ++i) {
+        XPainter_fillRect(painter,
+            &(XRect){r.x + i, r.y + i, r.width - i * 2, 1}, mid);
+        XPainter_fillRect(painter,
+            &(XRect){r.x + i, r.y + r.height - 1 - i,
+                     r.width - i * 2, 1}, mid);
+        XPainter_fillRect(painter,
+            &(XRect){r.x + i, r.y + i + 1, 1, r.height - (i + 1) * 2}, mid);
+        XPainter_fillRect(painter,
+            &(XRect){r.x + r.width - 1 - i, r.y + i + 1,
+                     1, r.height - (i + 1) * 2}, mid);
+    }
+}
+
+/** @brief 绘制页签条基座（PE_FrameTabBarBase）。
+ * @details Qt 6.8 QCommonStyle 原文（qcommonstyle.cpp:378-409）：
+ *          - Rounded/TriangularNorth ⇒ `palette.light()` 画矩形顶边；
+ *          - West ⇒ `palette.light()` 画矩形左边；
+ *          - South ⇒ `palette.shadow()` 画底边、`palette.dark()` 画底边
+ *            上一行；
+ *          - East ⇒ `palette.dark()` 画矩形右边。
+ *          本库仅由 XTabWidget 的 documentMode 分支在**可见角部件**区域
+ *          调用（对标 qtabwidget.cpp:1258-1275），普通模式的容器边框
+ *          取代了这条基底线。 */
+static void xcs_drawFrameTabBarBase(XStyle* self,
+                                    const XStyleOption* option,
+                                    XPainter* painter)
+{
+    uint32_t light;
+    uint32_t shadow;
+    uint32_t dark;
+    XRect r;
+    int shape = 0;
+    (void)self;
+    if (!option || !painter) return;
+    r = option->m_rect;
+    if (r.width < 1 || r.height < 1) return;
+    if (option->m_optionType == XStyleOptionType_TabBarBase)
+        shape = ((const XStyleOptionTabBarBase*)option)->m_shape;
+    light = xcs_color(option, XPaletteColorRole_Light);
+    shadow = xcs_color(option, XPaletteColorRole_Shadow);
+    dark = xcs_color(option, XPaletteColorRole_Dark);
+    if (light == 0) light = 0xFFE0E0E0u;
+    if (shadow == 0) shadow = 0xFF808080u;
+    if (dark == 0) dark = 0xFF606060u;
+    switch (shape) {
+    case 1: /* RoundedSouth */
+    case 5: /* TriangularSouth */
+        XPainter_setPen(painter, shadow);
+        XPainter_drawLine(painter, r.x, r.y + r.height - 1,
+                          r.x + r.width - 1, r.y + r.height - 1);
+        XPainter_setPen(painter, dark);
+        XPainter_drawLine(painter, r.x, r.y + r.height - 2,
+                          r.x + r.width - 2, r.y + r.height - 2);
+        break;
+    case 2: /* RoundedWest */
+    case 6: /* TriangularWest */
+        XPainter_setPen(painter, light);
+        XPainter_drawLine(painter, r.x, r.y, r.x, r.y + r.height - 1);
+        break;
+    case 3: /* RoundedEast */
+    case 7: /* TriangularEast */
+        XPainter_setPen(painter, dark);
+        XPainter_drawLine(painter, r.x + r.width - 1, r.y,
+                          r.x + r.width - 1, r.y + r.height - 1);
+        break;
+    default: /* RoundedNorth / TriangularNorth */
+        XPainter_setPen(painter, light);
+        XPainter_drawLine(painter, r.x, r.y, r.x + r.width - 1, r.y);
+        break;
+    }
+}
+
 static void VXCommonStyle_drawPrimitive(XStyle* self, int pe,
                                         const XStyleOption* option,
                                         XPainter* painter,
@@ -1083,6 +1747,12 @@ static void VXCommonStyle_drawPrimitive(XStyle* self, int pe,
     case XStylePE_FrameGroupBox:
         xcs_drawFrameGroupBox(self, option, painter);
         break;
+    case XStylePE_FrameTabWidget:
+        xcs_drawFrameTabWidget(self, option, painter);
+        break;
+    case XStylePE_FrameTabBarBase:
+        xcs_drawFrameTabBarBase(self, option, painter);
+        break;
     case XStylePE_PanelButtonCommand:
     case XStylePE_PanelButtonBevel:
     case XStylePE_PanelButtonTool:
@@ -1093,6 +1763,9 @@ static void VXCommonStyle_drawPrimitive(XStyle* self, int pe,
         break;
     case XStylePE_IndicatorItemViewItemCheck:
         xcs_drawItemViewItemCheck(self, option, painter);
+        break;
+    case XStylePE_IndicatorMenuCheckMark:
+        xcs_drawMenuCheckMark(self, option, painter);
         break;
     case XStylePE_IndicatorRadioButton:
         xcs_drawIndicatorRadioButton(self, option, painter);
@@ -1348,6 +2021,10 @@ static void xcs_drawSpinArrow(XStyle* self, const XStyleOption* option,
     cx = r.x + r.width / 2;
     cy = r.y + r.height / 2;
     s = 4;
+    /* Qt 6.8 qcommonstyle.cpp:584-585（PE_IndicatorSpinUp/Down）：
+       pen/brush 均取 palette.buttonText()。X 侧以折线画箭头 ⇒ 设画笔即可
+       （勿沿用调用方遗留画笔，否则箭头颜色取决于绘制顺序）。 */
+    XPainter_setPen(painter, fg);
     if (up) {
         XPainter_drawLine(painter, cx - s, cy + 1, cx + s, cy + 1);
         XPainter_drawLine(painter, cx - s, cy + 1, cx, cy - s);
@@ -1375,6 +2052,9 @@ static void xcs_drawSpinSign(XStyle* self, const XStyleOption* option,
     cx = r.x + r.width / 2;
     cy = r.y + r.height / 2;
     s = 4;
+    /* Qt 6.8 qcommonstyle.cpp:506-541（PE_IndicatorSpinPlus/Minus）：
+       加减号以 palette.buttonText() 填充/落墨（:539-540）。 */
+    XPainter_setPen(painter, fg);
     XPainter_drawLine(painter, cx - s, cy, cx + s, cy);
     if (plus)
         XPainter_drawLine(painter, cx, cy - s, cx, cy + s);
@@ -1390,17 +2070,75 @@ static void xcs_drawSpinSign(XStyle* self, const XStyleOption* option,
 static void xcs_drawSpinBox(XStyle* self, const XStyleOption* option,
                             XPainter* painter, const XWidget* widget)
 {
-    XStyleOption copy = *option;
-    XRect r = option->m_rect;
+    XStyleOption copy;
+    XRect r;
     int fw;
     int bw;
     int bh;
     int bx;
     int by;
-    bool upEnabled = (option->m_spinStepEnabled & 0x01) != 0;
-    bool downEnabled = (option->m_spinStepEnabled & 0x02) != 0;
+    bool upEnabled;
+    bool downEnabled;
+    bool sunken;
+    bool upHover = false;
+    bool downHover = false;
+    uint32_t buttonC;
+    uint32_t hoverC;
     if (!option || !painter) return;
+    copy = *option;
+    r = option->m_rect;
+    upEnabled = (option->m_spinStepEnabled & 0x01) != 0;
+    downEnabled = (option->m_spinStepEnabled & 0x02) != 0;
     if (r.width <= 2 || r.height <= 2) return;
+    /* ---- 悬停半步提亮（§B3 子控件悬停；Qt 6.8.3 原文口径） ----
+     * Qt Fusion 在整列渐变之后按 activeSubControls 给**被悬停的半边**
+     * 叠一层 `innerContrastLine()`：
+     *   `if ((stepEnabled & StepUpEnabled) && upIsActive) {
+     *        if (sunken) fillRect(upRect.adjusted(0,-1,0,0),
+     *                            gradientStopColor.darker(110));
+     *        else if (hover) fillRect(upRect.adjusted(0,-1,0,0),
+     *                            d->innerContrastLine()); }`
+     *   下端同构（:1935-1939 = 同一对 fillRect 的下按钮分支；上按钮分支
+     *   在 :1928-1932）。`upIsActive = (activeSubControls ==
+     *   SC_SpinBoxUp)`、`hover = isEnabled && (state & State_MouseOver)`
+     *   （:1884-1887；Qt 的 hoverControl 由 QAbstractSpinBoxPrivate::
+     *   updateHoverControl 命中测试写入，qabstractspinbox.cpp:1415-1427；
+     *   initStyleOption 在未按下时 `activeSubControls = d->hoverControl`，
+     *   qabstractspinbox.cpp:1691-1695）。`innerContrastLine()` =
+     *   QColor(255,255,255,30)（styles/qfusionstyle_p_p.h:47-49）。
+     *
+     * 本框架的落法（与 Qt 的差异逐条登记）：
+     *  - **色值取 Qt 的相对提亮 104%** `xcs_hoverFace(Button)`（= 常态
+     *    `darker(104)` 的逆比值 `c*104/100`，即 :806 的 hover/normal 比）。
+     *    不用 Qt 的 white@30：一层是 `xcs_lighter` 在 f=104 时任一输入都
+     *    饱和到纯白（本文件 P0-67 偏差注），半步已白就再无可叠；更要紧
+     *    的是纯白面在深色主题下压住浅色箭头/文字（不可读）。同一函数
+     *    也被组合框箭头/编辑区复用（悬停面同色同公式）。
+     *  - **只亮被点名的半步**：`State_MouseOver` 不透给半步的 bevel 原语
+     *    （下面 `up.m_state` 显式清该位）——否则 MouseOver 会把两半一起
+     *    提亮，「上/下按钮各自独立」就无从表达。代价是 Qt 的「整列随
+     *    MouseOver 抬回 buttonColor」（:1913 的
+     *    `(isEnabled && State_MouseOver) ? buttonColor :
+     *    buttonColor.darker(104)`）不落地：X 的半步常态面本就是 Button
+     *    本色（无 darker(104) 基线），整列抬升会改变既有常态观感。
+     *  - **范围**：只铺半步的**面**（内缩 1px），1px 斜角边保持
+     *    xcs_drawPanelButtonCommand 的常态明暗 ⇒ 常态/按下像素零变化
+     *    （任务书「既有常态/按下像素不变」）。
+     *  - **闸门**：`xcs_hoverSubHit` 已含 State_Enabled + State_MouseOver
+     *    + 点名；此处再按 Qt 的先判分支压一层 —— **按下(Sunken) 优先**
+     *    （按下半步由 xcs_drawPanelButtonCommand 的 darker(110) 与
+     *    Sunken 斜面表达，悬停不再叠加）、**步进不可用的方向不亮**
+     *    （Qt 的 `stepEnabled & StepUpEnabled` 条件）。 */
+    sunken = (option->m_state & XStyleState_Sunken) != 0;
+    buttonC = xcs_color(option, XPaletteColorRole_Button);
+    if (buttonC == 0) buttonC = 0xFFCFCFCFu;
+    hoverC = xcs_hoverFace(buttonC);
+    if (!sunken) {
+        if (upEnabled)
+            upHover = xcs_hoverSubHit(option, XStyleSC_SpinBoxUp);
+        if (downEnabled)
+            downHover = xcs_hoverSubHit(option, XStyleSC_SpinBoxDown);
+    }
     /* 步进列几何取自唯一真值源 xcs_spinBoxColumn（与样式几何
      * VXCommonStyle_subControlRect(CC_SpinBox) 同源）。此前本函数
      * 写死 16px 列 + h/2 均分 + 右缘齐平，与样式侧公式分叉：绘制
@@ -1469,7 +2207,9 @@ static void xcs_drawSpinBox(XStyle* self, const XStyleOption* option,
         up.m_rect.width = bw;
         up.m_rect.height = bh;
         up.m_type = XStylePE_PanelButtonBevel;
-        up.m_state = option->m_state & ~(uint32_t)XStyleState_Sunken;
+        /* 悬停位不透给 bevel 原语（见函数头：只亮被点名的半步）。 */
+        up.m_state = option->m_state &
+                     ~(uint32_t)(XStyleState_Sunken | XStyleState_MouseOver);
         if (option->m_spinActiveUp &&
             (option->m_state & XStyleState_Sunken)) {
             up.m_state |= XStyleState_On | XStyleState_Sunken;
@@ -1478,6 +2218,12 @@ static void xcs_drawSpinBox(XStyle* self, const XStyleOption* option,
         }
         if (!upEnabled) up.m_state &= ~(uint32_t)XStyleState_Enabled;
         xcs_drawPanelButtonCommand(self, &up, painter);
+        /* 悬停半步提亮（见函数头；斜角边内缩 1px 保住）。 */
+        if (upHover && bw > 2 && bh > 2) {
+            XRect face;
+            XRect_init(&face, bx + 1, by + 1, bw - 2, bh - 2);
+            XPainter_fillRect(painter, &face, hoverC);
+        }
         {
             XStyleOption ind = up;
             ind.m_type = option->m_spinSymbols == 1
@@ -1494,8 +2240,9 @@ static void xcs_drawSpinBox(XStyle* self, const XStyleOption* option,
             down.m_rect.width = bw;
             down.m_rect.height = bh;
             down.m_type = XStylePE_PanelButtonBevel;
+            /* 悬停位不透给 bevel 原语（见函数头）。 */
             down.m_state = option->m_state &
-                ~(uint32_t)XStyleState_Sunken;
+                ~(uint32_t)(XStyleState_Sunken | XStyleState_MouseOver);
             if (option->m_spinActiveDown &&
                 (option->m_state & XStyleState_Sunken)) {
                 down.m_state |= XStyleState_On | XStyleState_Sunken;
@@ -1504,6 +2251,12 @@ static void xcs_drawSpinBox(XStyle* self, const XStyleOption* option,
             }
             if (!downEnabled) down.m_state &= ~(uint32_t)XStyleState_Enabled;
             xcs_drawPanelButtonCommand(self, &down, painter);
+            /* 悬停半步提亮（见函数头；斜角边内缩 1px 保住）。 */
+            if (downHover && bw > 2 && bh > 2) {
+                XRect face;
+                XRect_init(&face, bx + 1, by + bh + 1, bw - 2, bh - 2);
+                XPainter_fillRect(painter, &face, hoverC);
+            }
             {
                 XStyleOption ind = down;
                 ind.m_type = option->m_spinSymbols == 1
@@ -2015,15 +2768,78 @@ static void xcs_drawSlider(XStyle* self, const XStyleOption* option,
 }
 
 
+/** @brief 悬停子控件命中判定（样式层 hover 高亮的**唯一**入口）。
+ *
+ *  Qt 口径（Qt 6.8.3，路径相对 `qtbase/src/widgets/`）：
+ *  - Fusion 的每一处 hover 高亮都要求 **State_MouseOver 且 State_Enabled**：
+ *    PE_PanelButtonCommand `(isEnabled && option->state & State_MouseOver)`，
+ *    styles/qfusionstyle.cpp:806；SpinBox 步进列同一守卫，:1884 + :1913；
+ *  - 滚动条再按 `activeSubControls & SC_xxx` 限定到具体子控件：
+ *    Slider :2471-2474、SubLine :2498-2504、AddLine :2528-2534；
+ *  - QCommonStyle 侧同义：`if (!(activeSubControls & SC_xxx))
+ *    state &= ~(State_Sunken | State_MouseOver)`，styles/qcommonstyle.cpp:
+ *    3336-3410——即「没被点名到该子控件的，不许带悬停位」。
+ *
+ *  X 的按下通道（m_scrollActiveSub/m_scrollActiveDir）只承载按下，悬停由
+ *  `XStyleOption::m_hoverSubControl` 位掩码点名（见 XStyleOption.h）。
+ *
+ *  @param option 样式选项（读 m_state / m_hoverSubControl）。
+ *  @param sc     被询问的子控件位（XStyleSC_*）。
+ *  @return true 表示该子控件**当前应画悬停高亮**。
+ *  @note 兼容口径：`m_hoverSubControl == 0`（本字段落地前的旧调用点）
+ *        时，只把 `XStyleSC_ScrollBarSlider` 视为悬停命中——**子控件选择
+ *        口径**（哪一块亮）与落地前一致；**高亮色已改**为本轮的近似口径
+ *        `merged(Button, Highlight, 50)`（旧色是 highlightedGradient，而
+ *        gradStart/gradStop 恒为白 ⇒ 旧悬停像素其实 ≈ 常态，见
+ *        xcs_drawScrollBar 函数头）。即旧调用点的悬停像素会变，这是本批
+ *        刻意的视觉变更。一旦点名了子控件，未点名的子控件（含滑块）
+ *        一律不高亮，这才满足 Qt「悬停按钮不点亮滑块」。
+ */
+static bool xcs_hoverSubHit(const XStyleOption* option, int sc)
+{
+    if (!option) return false;
+    if ((option->m_state & XStyleState_Enabled) == 0) return false;
+    if ((option->m_state & XStyleState_MouseOver) == 0) return false;
+    if (option->m_hoverSubControl == 0)
+        return sc == (int)XStyleSC_ScrollBarSlider;
+    return (option->m_hoverSubControl & (uint32_t)sc) != 0;
+}
+
 /** @brief 绘制滚动条（CC_ScrollBar：完整对标 QFusionStyle 非 transient 路径）。
  *
  *  groove：buttonColor.darker(107/105/105/107) 四点垂直渐变 +
  *  alphaOutline 顶边线 + subtleEdge(alpha 40) 内框；
  *  slider：gradientStart(lighter 124)→gradientStop(lighter 102) 渐变、
- *  hover highlightedGradient（start.darker(102)/stop.lighter(102)）、
- *  sunken midColor2(merged 40)、alphaOutline 外框 + innerContrastLine
- *  (白 alpha 30) 内框。滑块几何由 min/max/pageStep/value 推算（同
- *  XScrollBar 公式）。
+ *  hover 高亮（见下「悬停通道」）、sunken midColor2(merged 40)、
+ *  alphaOutline 外框 + innerContrastLine (白 alpha 30) 内框。滑块几何由
+ *  min/max/pageStep/value 推算（同 XScrollBar 公式）。
+ *
+ *  **悬停通道（2026-11-17 §B8 补齐）**：五个可悬停子控件
+ *  （Slider/SubLine/AddLine/SubPage/AddPage）各自独立判定，入口是
+ *  xcs_hoverSubHit（State_Enabled + State_MouseOver + m_hoverSubControl
+ *  点名）。优先级：**按下(Sunken) > 悬停 > 常态**，禁用态一律不亮。
+ *
+ *  高亮色的取证与取舍（Qt 6.8.3 `styles/qfusionstyle.cpp`）：
+ *  - 滑块：`State_MouseOver && activeSubControls & SC_ScrollBarSlider`
+ *    ⇒ `highlightedGradient`（:2471-2474），其两端为
+ *    `gradientStartColor.darker(102)` / `gradientStopColor.lighter(102)`
+ *    （:2453-2454；gradientStartColor=buttonColor.lighter(118)、
+ *    gradientStopColor=buttonColor，:1788-1791）；
+ *  - SubLine：`activeSubControls & SC_ScrollBarSubLine` ⇒ 同样
+ *    highlightedGradient（:2498-2504）；AddLine ⇒ `midColor2`
+ *    = merged(gradientStartColor, gradientStopColor, 40)（:2528-2534）；
+ *  - **但本框架的 gradStart/gradStop 是 per-channel lighter（见本文件
+ *    P0-67 的偏差注），而 xcs_buttonColor 的 lighter 系数恒 ≥101
+ *    （`lift = 100 + (180-g)/6; if (lift < 101) lift = 101`）⇒ 任一通道
+ *    c + (255-c)*101/100 ≥ 255 ⇒ 恒被钳到白：gradStart/gradStop **恒为
+ *    #FFFFFF**。照抄 highlightedGradient 会与常态**逐像素相同**（正是
+ *    §B8 登记「视觉上无高亮」的机理）。
+ *    故按任务口径改取**近似**：Highlight 与 Button 各半
+ *    （`xcs_merged(Button, Highlight, 50)`），两主题下均有可辨差值；
+ *  - 页区：Qt Fusion 不画页区 hover（:2400-2554 只有 Groove/Slider/
+ *    SubLine/AddLine），QCommonStyle 把 CE_ScrollBarSubPage/AddPage 交给
+ *    样式实现（:3336-3410 只负责清悬停位）。本框架仍按同一近似色给页区
+ *    一个可辨反馈，属**近似**（非 Qt 取值）。
  */
 static void xcs_drawScrollBar(XStyle* self, const XStyleOption* option,
                               XPainter* painter, const XWidget* widget)
@@ -2032,6 +2848,8 @@ static void xcs_drawScrollBar(XStyle* self, const XStyleOption* option,
     uint32_t buttonColor;
     uint32_t gradStart;
     uint32_t gradStop;
+    uint32_t highlightC;
+    uint32_t hoverFill;
     uint32_t windowC;
     uint32_t outline;
     uint32_t alphaOutline;
@@ -2049,14 +2867,15 @@ static void xcs_drawScrollBar(XStyle* self, const XStyleOption* option,
     int i;
     bool horizontal;
     bool sunken;
-    bool hover;
+    bool sliderHover;
     (void)widget;
     if (!option || !painter) return;
     rect = option->m_rect;
     if (rect.width <= 2 || rect.height <= 2) return;
     horizontal = option->m_horizontal;
     sunken = (option->m_state & XStyleState_Sunken) != 0;
-    hover = (option->m_state & XStyleState_MouseOver) != 0;
+    /* 悬停命中（逐子控件；按下优先 ⇒ 有 Sunken 时全部清掉）。 */
+    sliderHover = !sunken && xcs_hoverSubHit(option, XStyleSC_ScrollBarSlider);
     buttonC    = xcs_color(option, XPaletteColorRole_Button);
     windowC    = xcs_color(option, XPaletteColorRole_Window);
     if (buttonC == 0) buttonC = 0xFFCFCFCFu;
@@ -2064,6 +2883,12 @@ static void xcs_drawScrollBar(XStyle* self, const XStyleOption* option,
     buttonColor = xcs_buttonColor(buttonC);
     gradStart = xcs_lighter(buttonColor, 124);
     gradStop = xcs_lighter(buttonColor, 102);
+    highlightC = xcs_color(option, XPaletteColorRole_Highlight);
+    if (highlightC == 0) highlightC = 0xFF308CC6u; /* Qt 缺省 highlight。 */
+    /* 悬停高亮色（近似口径，详见函数头「悬停通道」段）：Highlight 与
+     * Button 各半——Qt 的 highlightedGradient 在本框架的 per-channel
+     * lighter 口径下会饱和到与常态同色，改取可辨的固定比例混合。 */
+    hoverFill = xcs_merged(buttonC, highlightC, 50);
     outline = xcs_darker(windowC, 140);
     alphaOutline = (outline & 0x00FFFFFFu) | (180u << 24);
     subtleEdge = (outline & 0x00FFFFFFu) | (40u << 24);
@@ -2125,14 +2950,55 @@ static void xcs_drawScrollBar(XStyle* self, const XStyleOption* option,
             XPainter_fillRect(painter, &(XRect){groove.x + i, groove.y,
                                                 1, groove.height}, c);
     }
-    /* 2) alphaOutline 顶/左边线。 */
+    /* 1b) 页区悬停高亮（近似：Qt Fusion 的 CC_ScrollBar 只画
+     *     Groove/Slider/SubLine/AddLine 的底色（qfusionstyle.cpp:2400-2554），
+     *     页区没有 hover 分支；QCommonStyle 把 CE_ScrollBarSubPage/AddPage
+     *     交给样式实现（qcommonstyle.cpp:3336-3410 只负责给未命中的子控件
+     *     清悬停位）。本框架按任务口径给页区一个可辨反馈：与滑块/按钮同一
+     *     近似色（Highlight 与 Button 各半），画在槽渐变之上、描边之下。 */
+    if (!sunken) {
+        bool subPageHover = xcs_hoverSubHit(option, XStyleSC_ScrollBarSubPage);
+        bool addPageHover = xcs_hoverSubHit(option, XStyleSC_ScrollBarAddPage);
+        if (subPageHover || addPageHover) {
+            int pageLen;
+            XRect pg;
+            if (subPageHover && handlePos > 0) {
+                pageLen = handlePos;
+                if (horizontal)
+                    XRect_init(&pg, groove.x, groove.y, pageLen, groove.height);
+                else
+                    XRect_init(&pg, groove.x, groove.y, groove.width, pageLen);
+                XPainter_fillRect(painter, &pg, hoverFill);
+            }
+            if (addPageHover) {
+                pageLen = (horizontal ? groove.width : groove.height)
+                          - handlePos - handleLen;
+                if (pageLen > 0) {
+                    if (horizontal)
+                        XRect_init(&pg, groove.x + handlePos + handleLen,
+                                   groove.y, pageLen, groove.height);
+                    else
+                        XRect_init(&pg, groove.x,
+                                   groove.y + handlePos + handleLen,
+                                   groove.width, pageLen);
+                    XPainter_fillRect(painter, &pg, hoverFill);
+                }
+            }
+        }
+    }
+    /* 2) alphaOutline 顶/左边线。
+     *    Qt 6.8 qfusionstyle.cpp:2426-2430：`painter->setPen(alphaOutline)`。 */
+    XPainter_setPen(painter, alphaOutline);
     if (horizontal)
         XPainter_drawLine(painter, groove.x, groove.y,
                           groove.x + groove.width - 1, groove.y);
     else
         XPainter_drawLine(painter, groove.x, groove.y,
                           groove.x, groove.y + groove.height - 1);
-    /* 3) subtleEdge 内框（groove adjusted(1,0,-1,-1)）。 */
+    /* 3) subtleEdge 内框（groove adjusted(1,0,-1,-1)）。
+     *    Qt 6.8 qfusionstyle.cpp:2432-2436：`subtleEdge = alphaOutline;`
+     *    `subtleEdge.setAlpha(40); setPen(subtleEdge); drawRect(...)`。 */
+    XPainter_setPen(painter, subtleEdge);
     XPainter_drawLine(painter, groove.x + 1, groove.y,
                       groove.x + groove.width - 2, groove.y);
     XPainter_drawLine(painter, groove.x + 1,
@@ -2146,17 +3012,16 @@ static void xcs_drawScrollBar(XStyle* self, const XStyleOption* option,
     else
         XRect_init(&slider, groove.x, groove.y + handlePos,
                    groove.width, handleLen);
-    /* 5) slider 填充：渐变/悬停/按下。 */
+    /* 5) slider 填充：渐变/悬停/按下（按下优先于悬停，禁用态不画悬停——
+     *    悬停命中已由 xcs_hoverSubHit 过 Enabled+MouseOver 闸）。 */
     for (i = 0; i < (horizontal ? slider.height : slider.width); ++i) {
         double t = (double)i / (double)((horizontal ? slider.height
                                         : slider.width) - 1);
         uint32_t c;
         if (sunken)
             c = xcs_merged(gradStart, gradStop, 40);
-        else if (hover)
-            c = xcs_merged(xcs_darker(gradStart, 102),
-                           xcs_lighter(gradStop, 102),
-                           (int)(t * 100));
+        else if (sliderHover)
+            c = hoverFill;
         else
             c = xcs_merged(gradStart, gradStop, (int)(t * 100));
         if (horizontal)
@@ -2166,7 +3031,10 @@ static void xcs_drawScrollBar(XStyle* self, const XStyleOption* option,
             XPainter_fillRect(painter, &(XRect){slider.x + i, slider.y,
                                                 1, slider.height}, c);
     }
-    /* 6) alphaOutline 外框。 */
+    /* 6) alphaOutline 外框。
+     *    Qt 6.8 qfusionstyle.cpp:2470：`painter->setPen(QPen(alphaOutline));`
+     *    随后 drawRect(slider 外扩矩形)。 */
+    XPainter_setPen(painter, alphaOutline);
     XPainter_drawLine(painter, slider.x, slider.y,
                       slider.x + slider.width - 1, slider.y);
     XPainter_drawLine(painter, slider.x + slider.width - 1, slider.y,
@@ -2189,17 +3057,22 @@ static void xcs_drawScrollBar(XStyle* self, const XStyleOption* option,
      *     这里取 `gradStop.darker(115)` 作为按下色（比常态明显暗一档，
      *     与 Qt「按下比常态暗」的方向一致）。
      *     m_scrollActiveDir 未填（0）时保留旧口径（SubLine 变色），
-     *     兼容手搓选项。 */
+     *     兼容手搓选项。
+     *     悬停（2026-11-17 §B8）：Qt Fusion 的两端按钮在
+     *     `activeSubControls & SC_ScrollBarSubLine/AddLine` 时画高亮
+     *     （SubLine 用 highlightedGradient :2498-2504、AddLine 用
+     *     midColor2 :2528-2534）；本框架按同一近似口径填 hoverFill，
+     *     优先级 **按下 > 悬停 > 常态**（Sunken 时悬停不生效）。 */
     if (option->m_scrollSubLine || option->m_scrollAddLine) {
         int bw = 16;
         XRect grow = option->m_rect;
         XRect b1;
         XRect b2;
-        uint32_t btnFillSub;
-        uint32_t btnFillAdd;
         uint32_t btnFillDown = xcs_darker(gradStop, 115);
         bool subPressed;
         bool addPressed;
+        bool subHover;
+        bool addHover;
         if (option->m_scrollActiveDir == 1)
             subPressed = true, addPressed = false;
         else if (option->m_scrollActiveDir == 2)
@@ -2213,8 +3086,10 @@ static void xcs_drawScrollBar(XStyle* self, const XStyleOption* option,
             subPressed = false;
             addPressed = false;
         }
-        btnFillSub = subPressed ? btnFillDown : gradStop;
-        btnFillAdd = addPressed ? btnFillDown : gradStop;
+        subHover = !sunken &&
+                   xcs_hoverSubHit(option, XStyleSC_ScrollBarSubLine);
+        addHover = !sunken &&
+                   xcs_hoverSubHit(option, XStyleSC_ScrollBarAddLine);
         if (horizontal) {
             XRect_init(&b1, grow.x, grow.y, bw, grow.height);
             XRect_init(&b2, grow.x + grow.width - bw, grow.y, bw,
@@ -2226,7 +3101,12 @@ static void xcs_drawScrollBar(XStyle* self, const XStyleOption* option,
         }
         if (option->m_scrollSubLine) {
             XStyleOption arrow = *option;
-            XPainter_fillRect(painter, &b1, btnFillSub);
+            if (subPressed)
+                XPainter_fillRect(painter, &b1, btnFillDown);
+            else if (subHover)
+                XPainter_fillRect(painter, &b1, hoverFill);
+            else
+                XPainter_fillRect(painter, &b1, gradStop);
             XPainter_setPen(painter, alphaOutline);
             XPainter_drawLine(painter, b1.x, b1.y,
                               b1.x + b1.width - 1, b1.y);
@@ -2238,7 +3118,12 @@ static void xcs_drawScrollBar(XStyle* self, const XStyleOption* option,
         }
         if (option->m_scrollAddLine) {
             XStyleOption arrow = *option;
-            XPainter_fillRect(painter, &b2, btnFillAdd);
+            if (addPressed)
+                XPainter_fillRect(painter, &b2, btnFillDown);
+            else if (addHover)
+                XPainter_fillRect(painter, &b2, hoverFill);
+            else
+                XPainter_fillRect(painter, &b2, gradStop);
             XPainter_setPen(painter, alphaOutline);
             XPainter_drawLine(painter, b2.x, b2.y,
                               b2.x + b2.width - 1, b2.y);
@@ -2249,7 +3134,10 @@ static void xcs_drawScrollBar(XStyle* self, const XStyleOption* option,
                           horizontal ? 3 : 0);
         }
     }
-    /* 7) innerContrastLine 内框（adjusted(1,1,-1,-1)）。 */
+    /* 7) innerContrastLine 内框（adjusted(1,1,-1,-1)）。
+     *    Qt 6.8 qfusionstyle.cpp:2482：`painter->setPen(d->innerContrastLine());`
+     *    （qfusionstyle_p_p.h:47-49：QColor(255,255,255,30)，即 contrastLine）。 */
+    XPainter_setPen(painter, contrastLine);
     XPainter_drawLine(painter, slider.x + 1, slider.y + 1,
                       slider.x + slider.width - 2, slider.y + 1);
     XPainter_drawLine(painter, slider.x + slider.width - 2,
@@ -2276,13 +3164,18 @@ static void xcs_drawToolButton(XStyle* self, const XStyleOption* option,
     bool autoRaise = false;
     bool sunken;
     bool hover;
+    bool enabled;
     if (!option || !painter) return;
     autoRaise = (option->m_state & XStyleState_AutoRaise) != 0;
     sunken = (option->m_state & XStyleState_Sunken) != 0;
     hover = (option->m_state & XStyleState_MouseOver) != 0;
+    /* 禁用态不画悬停（Qt `if (!(bflags & State_MouseOver) ||
+     * !(bflags & State_Enabled)) bflags &= ~State_Raised;`，
+     * styles/qcommonstyle.cpp:3492-3496——悬停抬升同样要求 Enabled）。 */
+    enabled = (option->m_state & XStyleState_Enabled) != 0;
     bevel.m_type = XStylePE_PanelButtonTool;
     bevel.m_rect = option->m_rect;
-    if (!autoRaise || sunken || (hover && !sunken)) {
+    if (!autoRaise || sunken || (hover && !sunken && enabled)) {
         xcs_drawBarPanel(self, &bevel, painter);
     }
     /* 箭头（SP_ArrowLeft/Right 等价）：居中绘制。 */
@@ -2690,7 +3583,29 @@ static void xcs_drawMenuBarItem(XStyle* self, const XStyleOption* option,
     }
 }
 
-/** @brief 弹出菜单项（CE_MenuItem：选中 highlight 填充 + 文本）。 */
+/** @brief 菜单项勾选列宽（L5903；对标 qcommonstyle.cpp:4936-4958 的
+ *         `if (checkable && maxpmw < 20) width += 20 - maxpmw`）。
+ *  @details 下转守卫同 xcs_tabShapeOf（非菜单项选项不得越界读派生字段）。
+ *           非菜单项选项 / 菜单无可勾选条目 / 图标列满 20 返回 0。 */
+static int xcs_menuCheckColOf(const XStyleOption* option)
+{
+    if (option && option->m_optionType == XStyleOptionType_MenuItem) {
+        const XStyleOptionMenuItem* mi = (const XStyleOptionMenuItem*)option;
+        if (mi->m_menuHasCheckableItems && mi->m_maxIconWidth < 20)
+            return 20 - mi->m_maxIconWidth;
+    }
+    return 0;
+}
+
+/** @brief 弹出菜单项（CE_MenuItem：选中 highlight 填充 + 勾选指示 + 文本）。
+ *  @details L5903 勾选分支对标 QFusionStyle::drawControl 的 CE_MenuItem
+ *           勾选段（qfusionstyle.cpp:1447-1500）：checkType==Exclusive 且
+ *           选中 → 实心圆点（未选中不画，:1476-1489 仅 On/checked/sunken
+ *           才画椭圆）；非独占 → PE_IndicatorCheckBox（未选中空框
+ *           State_Off / 选中对勾 State_On，:1491-1498 的 icon.isNull()
+ *           门在 X 侧由菜单级 20−maxIconWidth 折算承载——图标列在位时
+ *           勾选列为 0，本函数不画）。文本起点随勾选列右移（Qt
+ *           :1549-1551 `xpos = rect.x() + xm`，xm 含 checkcol）。 */
 static void xcs_drawMenuItem(XStyle* self, const XStyleOption* option,
                              XPainter* painter, const XWidget* widget)
 {
@@ -2700,6 +3615,8 @@ static void xcs_drawMenuItem(XStyle* self, const XStyleOption* option,
     XRect r;
     bool selected;
     bool enabled;
+    int checkCol;
+    const XStyleOptionMenuItem* mi;
     (void)widget;
     if (!option || !painter) return;
     r = option->m_rect;
@@ -2717,43 +3634,180 @@ static void xcs_drawMenuItem(XStyle* self, const XStyleOption* option,
         : xcs_color(option, XPaletteColorRole_WindowText);
     if (textColor == 0) textColor = selected ? 0xFFFFFFFFu : 0xFF000000u;
     if (!enabled) textColor = xcs_color(option, XPaletteColorRole_Mid);
+    /* 勾选指示（列宽内左对齐、13px 方框垂直居中：Fusion boxMargin=3.5、
+     * boxWidth=checkcol−7 ≈ 13 的 X 侧整数化）。 */
+    mi = (option->m_optionType == XStyleOptionType_MenuItem)
+        ? (const XStyleOptionMenuItem*)option : NULL;
+    checkCol = xcs_menuCheckColOf(option);
+    if (mi && checkCol > 0 &&
+        mi->m_checkType != XStyleOptionMenuItemCheckType_NotCheckable) {
+        XRect box;
+        XRect_init(&box, r.x + 4 + 3, r.y + (r.height - 13) / 2, 13, 13);
+        if (box.y < r.y) box.y = r.y;
+        if (mi->m_checkType == XStyleOptionMenuItemCheckType_Exclusive) {
+            if (mi->m_checked) {
+                /* Fusion：选中实心圆点（NoPen + textRole 色填充，
+                 * :1476-1489；adjustment=checkRect 高 30% 内缩）。 */
+                int cx = box.x + box.width / 2;
+                int cy = box.y + box.height / 2;
+                int rad = box.height * 7 / 10 / 2;
+                if (rad < 2) rad = 2;
+#if XPAINTER_SHAPE_ON
+                {
+                    XRect circle;
+                    XRect_init(&circle, cx - rad, cy - rad, rad * 2,
+                               rad * 2);
+                    XPainter_setPen(painter, textColor);
+                    XPainter_setBrush(painter, textColor);
+                    XPainter_drawEllipse(painter, &circle);
+                    XPainter_setBrush(painter, 0u);
+                }
+#else
+                {
+                    /* 逐行填充回退（xcs_drawIndicatorRadioButton 的
+                     * #else 分支同款：直径行数逐行收窄）。 */
+                    int i;
+                    for (i = 0; i < rad * 2; ++i) {
+                        int hw = (int)(0.8 * (rad - i));
+                        if (hw < 1) hw = 1;
+                        XPainter_fillRect(painter,
+                            &(XRect){cx - hw, cy - rad + i, hw * 2 + 1, 1},
+                            textColor);
+                    }
+                }
+#endif
+            }
+            /* 未选中：Exclusive 不画（Fusion 同）。 */
+        } else {
+            /* 非独占：PE_IndicatorCheckBox，选中态经 State_On 对勾。 */
+            XStyleOption ind = *option;
+            ind.m_type = XStylePE_IndicatorCheckBox;
+            ind.m_rect = box;
+            if (mi->m_checked)
+                ind.m_state |= XStyleState_On;
+            xcs_drawIndicatorCheckBox(self, &ind, painter);
+        }
+    }
     if (option->m_text && option->m_text[0]) {
         int textH = XPainter_textHeight(XPainter_font(painter));
         if (textH < 14) textH = 14;
-        XPainter_drawText(painter, r.x + 4,
+        XPainter_drawText(painter, r.x + 4 + checkCol,
                           r.y + (r.height - textH) / 2 + textH - 4,
                           option->m_text, textColor);
     }
 }
 
-/** @brief 组合框（CC_ComboBox：面板 + 下拉箭头，完整对标
- *         QCommonStyle 的 PE_PanelLineEdit + PE_IndicatorArrowDown 组合）。 */
+/** @brief 组合框（CC_ComboBox：面板 + 下拉箭头，常态完整对标
+ *         Fusion 的分支矩阵：非可编辑整块 PE_PanelButtonCommand、
+ *         可编辑 PE_FrameLineEdit（frame 闸）+ 裁剪按钮面板。
+ *         [B11 订正] QCommonStyle::drawComplexControl **没有**
+ *         CC_ComboBox case（qcommonstyle.cpp:3269-3940 的 case 全表：
+ *         Slider/ScrollBar/SpinBox/ToolButton/TitleBar/Dial/GroupBox/
+ *         MdiControls）→ default 仅 qCWarning（:3930-3933）——普通样式
+ *         下组合框连箭头/面板都不画（本机 Qt 6.8.0 offscreen 探针实拍：
+ *         `Control 1 not handled` 警告 ×4；四组合中三组合边缘差为 0，
+ *         ed=0 frame=0 左缘有 5 像素差 = CE_ComboBoxLabel 文本残迹，
+ *         并非 CC_ComboBox 绘制），不存在
+ *         「QCommonStyle 的面板分支」可对；Qt 唯一真实的 CC_ComboBox
+ *         绘制语义在 Fusion（qfusionstyle.cpp:2560-2647），本函数的
+ *         面板/箭头映射即按其分支矩阵落码）。
+ *
+ *  **悬停通道（2026-11-17 §B3 子控件悬停）**：X 的组合框是「frame +
+ *  独立箭头块」结构，Qt 6.8.3 的 Fusion CC_ComboBox 也按子控件分区绘制：
+ *  - **箭头块**：非可编辑分支把整个面板交给 PE_PanelButtonCommand
+ *    （styles/qfusionstyle.cpp:2636-2646：
+ *    `buttonOption.state = comboBox->state & (State_Enabled |
+ *    State_MouseOver | State_HasFocus | State_KeyboardFocusChange);`
+ *    （:2640）且 `if (sunken) { buttonOption.state |= State_Sunken;
+ *    buttonOption.state &= ~State_MouseOver; }`（:2641-2644）——按下把
+ *    悬停位清掉，即**按下优先于悬停**；`drawPrimitive(...)` 在 :2645）。
+ *    该原语的悬停面取
+ *    `qt_fusion_gradient(..., (isEnabled && option->state & State_MouseOver)
+ *    ? buttonColor : buttonColor.darker(104))`（:806）。
+ *    本函数按**同一相对比值**取悬停面：`xcs_hoverFace(Button)`
+ *    （常态 `darker(104)` 的逆比值 `c*104/100`，见 xcs_hoverFace 注）；
+ *    只换面、不动 1px 斜面（任务书「既有常态/按下像素不变」）。**不**复用
+ *    同文件命令按钮的 `xcs_lighter(c, 104)`：该式任一输入都饱和到纯白
+ *    （P0-67 注），深色主题下会把箭头（buttonText）压成不可读。
+ *  - **编辑区**：Qt 的**可编辑**分支只把面板按钮裁到箭头块
+ *    （`cachePainter.setClipRect(downArrowRect.adjusted(0,0,1,0))` 在
+ *    :2610、`drawPrimitive` 在 :2613，整块 :2608-2614），编辑区不画悬停；
+ *    非可编辑分支则整块面板提亮。
+ *    本框架的组合框恒为「行编辑式」外观，故编辑区（非箭头区）按非
+ *    可编辑分支的口径给同一 PE_PanelButtonCommand 悬停面（任务口径
+ *    「在编辑区→编辑区亮」）；**可编辑组合框**由控件侧不点名
+ *    SC_ComboBoxEditField 关掉这条（XComboBox_paintEvent 的可编辑闸，
+ *    与 Qt 可编辑分支一致）。
+ *
+ *  闸门：`xcs_hoverSubHit`（State_Enabled + State_MouseOver +
+ *  `m_hoverSubControl` 点名）+ 本函数先判的 `State_Sunken`
+ *  （弹层打开/按压时悬停一律不画，对齐 qfusionstyle.cpp:2640-2644 的
+ *  `state &= ~State_MouseOver`）。
+ *  @note 箭头块几何与实绘同源（右端 16px 整列、满高）；样式侧
+ *        `subControlRect(SC_ComboBoxArrow)` 用的是 Qt 的 bmarg/frame
+ *        margin 内缩口径（VXCommonStyle_subControlRect），与实绘不是
+ *        同一块——控件侧命中判定按本函数的 16px 整列算（与 XSpinBox
+ *        「命中区恒等于实绘区」同一纪律）。 */
 static void xcs_drawComboBox(XStyle* self, const XStyleOption* option,
                              XPainter* painter, const XWidget* widget)
 {
     XRect r;
     XRect arrowR;
+    XRect fieldR;
     int arrowW = 16;
+    uint32_t buttonC;
+    uint32_t hoverC;
+    bool sunken;
+    bool arrowHover = false;
+    bool fieldHover = false;
     (void)widget;
     if (!option || !painter) return;
     r = option->m_rect;
     if (r.width <= 2 || r.height <= 2) return;
-    {
+    /* [B11 editable 感知 frame 闸（Fusion 分支矩阵）]：
+     * - **非可编辑分支**（qfusionstyle.cpp:2637-2647）：整块
+     *   PE_PanelButtonCommand **无条件**绘制（:2645），frame 不改变
+     *   外框——本机 Qt 6.8.0 offscreen 探针实拍：非可编辑 frame 两态
+     *   外框四边像素完全相同（edges 140/140/28/27 逐值一致）。X 映射 =
+     *   恒画既有 1px 斜面框（常态像素不变，见函数头订正）。
+     * - **可编辑分支**（qfusionstyle.cpp:2584-2636）：仅
+     *   `if (comboBox->frame)`（:2597）画 PE_FrameLineEdit；frame=false
+     *   时整条外框不画，箭头块按钮面板（:2608-2614 裁剪绘制）照画。
+     * editable 位经扁平选项 m_comboEditable 下发（XComboBox.c，
+     * qcombobox.cpp:1239 `option->editable = isEditable()`）。 */
+    if (!option->m_comboEditable || option->m_spinFrame) {
         XStyleOption frame = *option;
         frame.m_type = XStylePE_PanelLineEdit;
         frame.m_rect = r;
         xcs_drawFrame(self, &frame, painter);
     }
-    /* 下拉箭头区（右端 16px，Button 面板 + 下箭头）。 */
-    if (r.width > arrowW + 4) {
+    /* 下拉箭头区（右端 16px，Button 面板 + 下箭头）。太窄时整块不画
+     * （与既有口径一致：无箭头块也就没有箭头/编辑区悬停）。 */
+    if (r.width <= arrowW + 4) return;
+    XRect_init(&arrowR, r.x + r.width - arrowW, r.y, arrowW, r.height);
+    buttonC = xcs_color(option, XPaletteColorRole_Button);
+    /* 悬停面 = Qt 的相对提亮 104%（xcs_hoverFace；理由与深色主题可读性
+     * 见函数头与 xcs_hoverFace 注）。取不到 Button 时用同一兜底底色，
+     * 避免零色算成近黑。 */
+    hoverC = xcs_hoverFace(buttonC ? buttonC : 0xFFCFCFCFu);
+    sunken = (option->m_state & XStyleState_Sunken) != 0;
+    if (!sunken) {
+        arrowHover = xcs_hoverSubHit(option, XStyleSC_ComboBoxArrow);
+        fieldHover = xcs_hoverSubHit(option, XStyleSC_ComboBoxEditField);
+    }
+    /* 编辑区（含 frame 内圈，但保住 1px 斜面）：整块换成命令按钮悬停面。 */
+    if (fieldHover) {
+        XRect_init(&fieldR, r.x + 1, r.y + 1,
+                   arrowR.x - r.x - 1, r.height - 2);
+        if (fieldR.width > 0 && fieldR.height > 0)
+            XPainter_fillRect(painter, &fieldR, hoverC);
+    }
+    {
         XStyleOption arrow;
-        XRect_init(&arrowR, r.x + r.width - arrowW, r.y,
-                   arrowW, r.height);
         arrow = *option;
         arrow.m_type = XStylePE_IndicatorArrowDown;
         arrow.m_rect = arrowR;
-        XPainter_fillRect(painter, &arrowR,
-                          xcs_color(option, XPaletteColorRole_Button));
+        XPainter_fillRect(painter, &arrowR, arrowHover ? hoverC : buttonC);
         xcs_drawArrow(self, &arrow, painter, 0);
     }
 }
@@ -3082,6 +4136,9 @@ static void xcs_drawHeaderLabel(XStyle* self, const XStyleOption* option,
 {
     uint32_t textColor;
     XRect r;
+    XSize tsz;
+    XRect tr;
+    int ta = 0;
     int textW;
     int textH;
     (void)widget;
@@ -3103,8 +4160,24 @@ static void xcs_drawHeaderLabel(XStyle* self, const XStyleOption* option,
                                            r.width, font);
             textW = XPainter_textWidth(font, shown);
         }
-        XPainter_drawText(painter, r.x + (r.width - textW) / 2,
-                          r.y + (r.height - textH) / 2 + textH - 4,
+        /* [L5257 2026-11-30] 文本对齐消费（对标 QCommonStyle
+         * CE_HeaderLabel 的 drawItemText(p, rect, header->textAlignment,
+         * …)，qcommonstyle.cpp:1699）：对齐由 QHeaderView::initStyleOption
+         * 下发（qheaderview.cpp:2887-2891），X 侧经
+         * XHeaderView_setDefaultAlignment → xhv_initSectionOption →
+         * XStyleOptionHeader::m_textAlignment（XHeaderView.c）。非表头
+         * 选项直调（无派生字段可读）或 0 位 ⇒ AlignCenter 保持既有口径。
+         * 框架定位复用 XStyle_alignedRect，基线 y 沿「顶部 + textH − 4」
+         * 惯例，缺省 Center 时坐标与旧公式逐位相同。 */
+        if (option->m_optionType == XStyleOptionType_Header)
+            ta = (int)((const XStyleOptionHeader*)option)->m_textAlignment;
+        if ((ta & XAlignment_HorizontalMask) == 0)
+            ta |= (int)XAlignment_HCenter;
+        if ((ta & XAlignment_VerticalMask) == 0)
+            ta |= (int)XAlignment_VCenter;
+        XSize_init(&tsz, textW, textH);
+        tr = XStyle_alignedRect(0, ta, &tsz, &r);
+        XPainter_drawText(painter, tr.x, tr.y + textH - 4,
                           shown, textColor);
     }
 }
@@ -3281,14 +4354,38 @@ static void xcs_drawItemViewItem(XStyle* self, const XStyleOption* option,
                               textH - 4,
                           option->m_text, textColor);
     }
-    /* 焦点框。 */
+    /* 焦点框。Qt 6.8 qcommonstyle.cpp:2362-2373（CE_ItemViewItem）：
+     * 焦点选项是完整 QStyleOptionFocusRect，`o.QStyleOption::operator=(*vopt)`
+     * 后再置 rect/state/backgroundColor；backgroundColor 取
+     * `cg = enabled ? Normal : Disabled` 下
+     * `selected ? Highlight : Window`，QCommonStyle 据此按明度选黑/白
+     * （qcommonstyle.cpp:216-227）。X 侧必须走派生结构体（m_optionType
+     * 置 SO_FocusRect），否则样式层无从取得 m_backgroundColor。 */
     if (option->m_state & XStyleState_HasFocus) {
-        XStyleOption foc = *option;
-        foc.m_type = XStylePE_FrameFocusRect;
-        foc.m_rect = XStyle_subElementRect_base((XStyle*)self,
-                                           XStyleSE_ItemViewItemFocusRect,
-                                           option, widget);
-        xcs_drawFocusRect(self, &foc, painter);
+        XStyleOptionFocusRect foc;
+        XStyleOptionFocusRect_init(&foc, XStylePE_FrameFocusRect);
+        foc.m_base = *option; /* 对标 o.QStyleOption::operator=(*vopt)。 */
+        foc.m_base.m_type = XStylePE_FrameFocusRect;
+        foc.m_base.m_optionType = XStyleOptionType_FocusRect;
+        foc.m_base.m_rect = XStyle_subElementRect_base(
+            (XStyle*)self, XStyleSE_ItemViewItemFocusRect, option, widget);
+        foc.m_base.m_state |= XStyleState_KeyboardFocusChange |
+                              XStyleState_Item;
+#if XPALETTE_ON
+        {
+            XPaletteColorGroup cg =
+                (option->m_state & XStyleState_Enabled)
+                    ? XPaletteColorGroup_Active
+                    : XPaletteColorGroup_Disabled;
+            XColor bg = XPalette_color(
+                &option->m_palette, cg,
+                (option->m_state & XStyleState_Selected)
+                    ? XPaletteColorRole_Highlight
+                    : XPaletteColorRole_Window);
+            foc.m_backgroundColor = XColor_rgba(&bg);
+        }
+#endif
+        xcs_drawFocusRect(self, (const XStyleOption*)&foc, painter);
     }
 }
 
@@ -3321,6 +4418,20 @@ static void VXCommonStyle_drawControl(XStyle* self, int ce,
         xcs_drawProgressBarLabel(self, option, painter);
         break;
     case XStyleCE_TabBarTabShape:
+        /* 页签**不做** hover 高亮（2026-11-17 §B8 核对结论）：Qt 6.8 的两层
+         * 实现都只判 `State_Selected`，没有 State_MouseOver 分支——
+         *  · QCommonStyle::drawControl CE_TabBarTabShape：
+         *    styles/qcommonstyle.cpp:1847-1851
+         *    `bool selected = tab->state & State_Selected;`；
+         *  · QFusionStyle::drawControl（:872 起）**同样覆盖**该元素：
+         *    styles/qfusionstyle.cpp:1661 `case CE_TabBarTabShape:`，
+         *    :1668 `bool selected = tab->state & State_Selected;`，
+         *    该 case 到 :1759 结束（:1760 `#endif //QT_CONFIG(tabbar)`）
+         *    通篇无 State_MouseOver。
+         * ⇒ 页签没有 hover 分支可对齐（结论与「Fusion 不实现页签」的旧说法
+         * 不同：Fusion 实现了形状，只是也没做悬停）。
+         * XTabBar 仍会下发 MouseOver 位（供样式表 :hover 伪状态消费），
+         * 本函数的形状绘制按 Qt 忽略它。 */
         xcs_drawTabShape(self, option, painter);
         break;
     case XStyleCE_TabBarTabLabel:
@@ -3668,10 +4779,26 @@ static XSize VXCommonStyle_sizeFromContents(XStyle* self, int ct,
                     (const unsigned char*)option->m_text;
                 int acw = option->m_fontMetrics.m_averageCharWidth;
                 int cw = acw > 0 ? acw : 8;   /* 指标缺省回落旧近似基。 */
-                int units = 0;
+                int units = 0;     /* 当前行码点单位（CJK 计 2）。 */
+                int maxUnits = 0;  /* 最宽行单位数。 */
                 while (*p) {
                     unsigned int ch = *p;
                     int adv;
+                    if (ch == 0x0A) {
+                        /* [L5071 2026-12-01] 对齐 Qt：QFontMetrics::size
+                         * (TextFlags=0) 把 \n 当换行（qfontmetrics.cpp:744/
+                         * :791 文档明写 Newline characters are processed
+                         * as linebreaks）⇒ 宽 = 最大行宽，不是全串累加
+                         * （旧口径 \n 计 1 单位、两行相加 ⇒ 含 \n 的表头
+                         * 比 Qt 显著偏宽；安全：最大行宽 ≥ 自家绘制层
+                         * XPainter 的首行宽，不引入裁字）。height 侧维持
+                         * 单行行高口径（X 绘制层遇 \n 即停，只画首行，
+                         * XPainter.c:16348-16349/:16427）。 */
+                        if (units > maxUnits) maxUnits = units;
+                        units = 0;
+                        p += 1;
+                        continue;
+                    }
                     if (ch < 0x80) { p += 1; adv = 1; }
                     else if ((ch & 0xE0) == 0xC0) { p += 2; adv = 2; }
                     else if ((ch & 0xF0) == 0xE0) { p += 3; adv = 2; }
@@ -3679,7 +4806,8 @@ static XSize VXCommonStyle_sizeFromContents(XStyle* self, int ct,
                     else { p += 1; adv = 1; }
                     units += adv;
                 }
-                textW = units * cw;
+                if (units > maxUnits) maxUnits = units;
+                textW = maxUnits * cw;
             }
             int textH = option->m_fontMetrics.m_height > 0
                 ? option->m_fontMetrics.m_height : 14;
@@ -3866,6 +4994,17 @@ static int VXCommonStyle_styleHint(XStyle* self, int sh,
         return 0;
     case XStyleSH_ItemView_ActivateItemOnSingleClick:
         return 0;
+    case XStyleSH_ItemView_ScrollMode:
+        /* Qt QCommonStyle 缺省 ScrollPerItem（qcommonstyle.cpp:5414-5416，
+         * 数值 0 == XAbstractItemViewScrollMode_ScrollPerItem，枚举首元
+         * XAbstractItemView.h）。〔L4596〕此前全仓对该 hint 只有枚举定义
+         * （XStyleOption.h:541）而无任何 case/消费方 ⇒ 视图 reset 只能
+         * 写死缺省；本 case 落地后 XAbstractItemView 的
+         * reset{Vertical,Horizontal}ScrollMode 经样式取缺省（Qt 构造
+         * 缺省同源 qabstractitemview.cpp:119-120）。未实现该 hint 的
+         * 样式经本 switch default 与 XStyle_styleHint_base（XStyle.c
+         * 无实现回 0）同样得 0 == ScrollPerItem ⇒ 零回归垫。 */
+        return 0; /* ScrollPerItem。 */
     case XStyleSH_ScrollBar_RollBetweenButtons:
         return 0;
     case XStyleSH_Menu_SelectionWrap:

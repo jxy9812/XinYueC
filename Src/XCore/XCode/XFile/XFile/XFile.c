@@ -7,6 +7,69 @@
 #if XFILE_OBJECT_ON
 
 /* ============================================================================
+ * 打开失败的**系统原因文案**（对标 Qt 引擎的 errorString）
+ * ============================================================================
+ * Qt 6.8 `QFile::open` 失败走 `d->setError(err, fileEngine->errorString())`
+ * （qfile.cpp:924-931），而 QFileDevicePrivate::setError 把文案写进
+ * **QIODevice 的 errorString**（qfiledevice.cpp:41-45；`errorString()`
+ * 由 QIODevice 继承，qiodevice.cpp:2129-2135）——所以 QFile::errorString()
+ * 给出的是引擎的 strerror(errno) 文本（"No such file or directory" 等）。
+ *
+ * X 的引擎层（XDeviceFile）open 失败只回框架错误码，不把平台 errno 带上来
+ * ⇒ 本层按**失败现场的文件系统事实**还原 Qt 的同款系统文案（与 POSIX
+ * strerror 同字）：
+ *   - 不存在，且创建路径的父目录也不存在/不可写 → ENOENT/EACCES 文案
+ *   - 目标是目录                                → "Is a directory"  (EISDIR)
+ *   - 存在但不可写（写模式）/不可读（只读模式）  → "Permission denied"(EACCES)
+ *   - 其余                                      → "Input/output error"(EIO)
+ * 只在失败路径调用（一次 XFileInfo 探测），不影响成功路径。
+ */
+static const char* xfile_openErrorText(const XString* name, XIODeviceBaseMode mode)
+{
+    XFileInfo* info;
+    bool exists;
+    bool writeWanted;
+
+    if (!name) return "No such file or directory";
+    writeWanted = (mode & XIODevice_WriteOnly) != 0;
+    info = XFileInfo_create_2(name);
+    if (!info) return "Input/output error";
+    exists = XFileInfo_exists(info);
+    if (!exists) {
+        if (writeWanted) {
+            /* 写模式隐含创建：创建失败的原因通常在父目录（不存在/不可写）。 */
+            XString* dirPath = XFileInfo_path(info);
+            XFileInfo* dirInfo = dirPath ? XFileInfo_create_2(dirPath) : NULL;
+            const char* text = NULL;
+            if (!dirInfo || !XFileInfo_exists(dirInfo))
+                text = "No such file or directory";
+            else if (!XFileInfo_isWritable(dirInfo))
+                text = "Permission denied";
+            if (dirInfo) XClassDelete((XClass*)dirInfo);
+            if (dirPath) XClassDelete((XClass*)dirPath);
+            XClassDelete((XClass*)info);
+            return text ? text : "Input/output error";
+        }
+        XClassDelete((XClass*)info);
+        return "No such file or directory";
+    }
+    if (XFileInfo_isDir(info)) {
+        XClassDelete((XClass*)info);
+        return "Is a directory";
+    }
+    if (writeWanted && !XFileInfo_isWritable(info)) {
+        XClassDelete((XClass*)info);
+        return "Permission denied";
+    }
+    if (!writeWanted && !XFileInfo_isReadable(info)) {
+        XClassDelete((XClass*)info);
+        return "Permission denied";
+    }
+    XClassDelete((XClass*)info);
+    return "Input/output error";
+}
+
+/* ============================================================================
  * 虚函数实现（重写父类虚函数）
  * ============================================================================ */
 
@@ -47,13 +110,21 @@ static bool VXFile_open(XIODevice* device, XIODeviceBaseMode mode)
     if ((mode & (XIODevice_ReadOnly | XIODevice_WriteOnly)) == 0)
         return false;
 
+    /* 对齐 QFile::open 的 `unsetError()`（qfile.cpp:914）：尝试前清掉上一次
+     * 的错误码与**文案**（QFileDevicePrivate::setError(NoError) 会
+     * errorString.clear()，qfiledevice.cpp:35-39）。 */
+    XFileDevice_unsetError(&file->m_parent);
+
     memset(&options, 0, sizeof(options));
     options.m_openMode = (int)mode;
     options.m_target = file->m_fileName;
     fd = XDevice_open(XDeviceType_File, &options, &error);
 
     if (fd < 0) {
-        file->m_parent.m_error = error;
+        /* Qt：`d->setError(err, fileEngine->errorString())`，err 为
+         * UnspecifiedError 时折成 OpenError（qfile.cpp:924-931）。 */
+        XFileDevice_setError(&file->m_parent, XFileDevice_OpenError,
+                             xfile_openErrorText(file->m_fileName, mode));
         return false;
     }
 
@@ -70,6 +141,8 @@ static bool VXFile_open(XIODevice* device, XIODeviceBaseMode mode)
          * 句柄，不留「fd 有效但设备未打开」的半开态。 */
         XDeviceFile_close(fd);
         XIODevice_setFd(device, XFD_INVALID);
+        XFileDevice_setError(&file->m_parent, XFileDevice_OpenError,
+                             "Input/output error");
         return false;
     }
     /* 对齐 QFile::open：Append ⇒ seek(size())（qfile.cpp:923-924）。本机
@@ -109,8 +182,17 @@ static void VXFile_close(XIODevice* device)
 
 static bool VXFile_resize(XFileDevice* device, int64_t sz)
 {
+    bool ok;
     if (!device || XIODevice_fd(&device->m_parent) < 0) return false;
-    return XDeviceFile_resize(XIODevice_fd(&device->m_parent), sz);
+    ok = XDeviceFile_resize(XIODevice_fd(&device->m_parent), sz);
+    /* Qt QFileDevice::resize（qfiledevice.cpp:630-648）：失败落
+     * ResizeError + 引擎文案，成功 unsetError。 */
+    if (!ok)
+        XFileDevice_setError(device, XFileDevice_ResizeError,
+                             "Input/output error");
+    else
+        XFileDevice_unsetError(device);
+    return ok;
 }
 
 static XFilePermissions VXFile_permissions(const XFileDevice* device)
@@ -126,9 +208,18 @@ static XFilePermissions VXFile_permissions(const XFileDevice* device)
 static bool VXFile_setPermissions(XFileDevice* device, XFilePermissions permissions)
 {
     const XFile* file = (const XFile*)device;
+    bool ok;
     if (!file || !file->m_fileName) return false;
     
-    return XDeviceFile_setPermissions(file->m_fileName, permissions);
+    ok = XDeviceFile_setPermissions(file->m_fileName, permissions);
+    /* Qt QFileDevice::setPermissions（qfiledevice.cpp:673-684）：失败落
+     * PermissionsError + 引擎文案，成功 unsetError。 */
+    if (!ok)
+        XFileDevice_setError(device, XFileDevice_PermissionsError,
+                             "Permission denied");
+    else
+        XFileDevice_unsetError(device);
+    return ok;
 }
 
 static void VXFile_deinit(XFile* file)

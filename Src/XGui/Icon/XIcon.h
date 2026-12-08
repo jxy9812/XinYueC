@@ -434,9 +434,11 @@ void XIcon_pixmap_dpr(const XIcon* self, int width, int height, float devicePixe
  * @param height 目标高度
  * @param mode   图标模式
  * @param state  图标状态
- * @param out    输出尺寸结构体指针
+ * @return 实际逻辑尺寸（应用级 DPR 口径）；无效请求/自守卫失效时 (0,0)
+ * @note [按值返回 2026-11-25] 原 `void(..., XSize* out)` 出参入口已删除；
+ *       输出口径（`XIcon_actualSizeRatio` 先清零）逐值不变。
  */
-void XIcon_actualSize(const XIcon* self, int width, int height, XIconMode mode, XIconState state, XSize* out);
+XSize XIcon_actualSize(const XIcon* self, int width, int height, XIconMode mode, XIconState state);
 
 /**
  * @brief      获取指定设备像素比下的图标实际逻辑尺寸

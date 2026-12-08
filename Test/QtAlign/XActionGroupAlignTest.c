@@ -22,7 +22,7 @@
  *               生效，组启用时显式设置过启用态的成员按显式值裁决；
  *             - 动作持有组回指（QActionPrivate::group 的 QPointer，
  *               qaction_p.h:55/77），removeAction/组析构清空回指；
- *               removeAction 另恢复被组强制的启用态（XGui 扩展）。
+ *               removeAction **不改启用态**（qactiongroup.cpp:184-195）。
  *             本机 Qt 6.8 探针（QGuiApplication，offscreen）实测：
  *             - 默认 policy=1、exclusive=1、enabled/visible=1、无选中；
  *             - 非互斥组同时选中 A/B 后 checkedAction()==NULL；
@@ -34,8 +34,8 @@
  *             - 组禁用时成员 trigger() 不发射 triggered；
  *             - addAction 到禁用组：成员禁用；组恢复启用后启用；
  *             - 动作从禁用组 addAction 到启用组：旧组失去成员、新组启用；
- *             - removeAction 后 Qt 保持成员被组写入的禁用态（本库有意
- *               扩展为恢复，见 XAction_bindGroup @details）；
+ *             - removeAction 后 Qt 保持成员被组写入的禁用态（本库
+ *               2026-11-23 C1 起同口径，原「恢复」扩展已撤销）；
  *             - setExclusionPolicy(ExclusiveOptional) 后 isExclusive()==true。
  * @author     XinYueC 团队
  */
@@ -353,7 +353,7 @@ XQ_TEST(XActionGroup, enabledRespectsExplicit)
 
 /* ==================== ④ 组回指 + 移除恢复启用态 ==================== */
 
-XQ_TEST(XActionGroup, groupBackPointerAndRemoveRestores)
+XQ_TEST(XActionGroup, groupBackPointerAndRemoveKeepsEnabled)
 {
     XActionGroup* group = XActionGroup_create(NULL);
     XActionGroup* other = XActionGroup_create(NULL);
@@ -374,12 +374,13 @@ XQ_TEST(XActionGroup, groupBackPointerAndRemoveRestores)
     XActionGroup_addAction(group, borrowed);
     XQ_CHECK(XAction_actionGroup(borrowed) == group);
 
-    /* 组禁用 → 成员被强制禁用；removeAction：清回指并恢复启用态。 */
+    /* 组禁用 → 成员被强制禁用；removeAction：只清回指、**不改启用态**
+     * （Qt 6.8 qactiongroup.cpp:184-195；本机探针实测成员保持禁用）。 */
     XActionGroup_setEnabled(group, false);
     XQ_CHECK(!XAction_isEnabled(borrowed));
     XActionGroup_removeAction(group, borrowed);
     XQ_CHECK(XAction_actionGroup(borrowed) == NULL);
-    XQ_CHECK(XAction_isEnabled(borrowed)); /* XGui 扩展：恢复默认启用 */
+    XQ_CHECK(!XAction_isEnabled(borrowed)); /* 对齐 Qt：保持组写入的禁用态 */
     /* 重复移除/非成员移除是无操作，不破坏已清空的回指。 */
     XActionGroup_removeAction(group, borrowed);
     XQ_CHECK(XAction_actionGroup(borrowed) == NULL);

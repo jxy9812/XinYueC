@@ -125,6 +125,9 @@ XSpinBox* XSpinBox_create_ex(XMemoryType memory, XWidget* parent, XWidgetFlags f
 #define XSpinBox_setGroupSeparatorShown(self, s) XAbstractSpinBox_setGroupSeparatorShown((XAbstractSpinBox*)(self), (s))
 #define XSpinBox_isGroupSeparatorShown(self) XAbstractSpinBox_isGroupSeparatorShown((const XAbstractSpinBox*)(self))
 #define XSpinBox_interpretText(self) XAbstractSpinBox_interpretText((XAbstractSpinBox*)(self))
+/* §B3 悬停子控件：命中刷新与读取面统一走基类（微调族共用一套跟踪）。 */
+#define XSpinBox_updateHoverControl(self, x, y) XAbstractSpinBox_updateHoverControl((XAbstractSpinBox*)(self), (x), (y))
+#define XSpinBox_hoverControl(self) XAbstractSpinBox_hoverControl((const XAbstractSpinBox*)(self))
 #define XSpinBox_stepUp(self) XAbstractSpinBox_stepUp((XAbstractSpinBox*)(self))
 #define XSpinBox_stepDown(self) XAbstractSpinBox_stepDown((XAbstractSpinBox*)(self))
 #define XSpinBox_selectAll(self) XAbstractSpinBox_selectAll((XAbstractSpinBox*)(self))

@@ -26,6 +26,15 @@
  *             - **print 空承载**（本轮补齐的 API，qplaintextedit.h:148；
  *               无 QPagedPaintDevice 基础设施，调用不产生副作用）；
  *             - 光标行列往返与 cursorRect/cursorForPosition 一致性；
+ *             - **appendHtml 的文档层字符格式保留**（对标 Qt
+ *               QPlainTextEdit::appendHtml 的 insertHtml 语义；矩阵偏差项，
+ *               2026-11-22：多次追加格式不丢、maximumBlockCount 裁剪后
+ *               存活块保格式、显示仍纯文本）；
+ *             - **文档标题的真源＝文档元信息**（setDocumentTitle 写
+ *               document()->setMetaInformation、documentTitle 读
+ *               document()->metaInformation，qplaintextedit.h:83-86；
+ *               2026-11-22：setHtml 的 `<title>` 直接经 getter 可见，
+ *               壳字段 m_documentTitle 仅作无文档裁剪档的回落镜像）；
  *             - 父子析构。
  * @author     XinYueC 团队
  */
@@ -38,8 +47,12 @@
 #include "XMemory.h"
 #include "XAbstractScrollArea.h"
 #include "XScrollBar.h"
+#include "XString.h"
+#include "XVariant.h" /* loadResource 虚槽回归：资源变体载体。 */
 #if XTEXTDOCUMENT_ON
 #include "XTextDocument.h"
+#include "XTextDocumentLayout.h" /* tabStopDistance 落文档选项的转推锁。 */
+#include "XTextFormat.h" /* mergeCurrentCharFormat 的 XTextCharFormat 载体。 */
 #endif
 #if XINPUTMETHOD_ON
 #include "XInputMethod.h"
@@ -164,6 +177,397 @@ XQ_TEST(XPlainTextEdit, tabStopDistanceIsReal)
     XQ_CHECK(XPlainTextEdit_tabStopDistance(pte) == 64.5);
     XClassDelete((XClass*)pte);
 }
+
+/* ==================== tabStopDistance → 文档缺省选项落地（2026-11-21） ===== */
+
+#if XTEXTDOCUMENT_ON
+/**
+ * @brief      setTabStopDistance 必须把值写进控制器文档的 defaultTextOption。
+ * @details    Qt QPlainTextEdit::setTabStopDistance（qplaintextedit.cpp:
+ *             2494-2501）的真消费端是 document()->setDefaultTextOption，
+ *             制表位展开由 QTextLayout 读该选项兑现。旧实现只写壳字段
+ *             m_tabStopDistance ⇒ 改了没反应（state-only 死属性）。
+ *             回归锁：壳字段往返 + 文档选项跟随 + 布局器选项跟随 +
+ *             负值忽略不改文档 + 同值不重排。
+ */
+XQ_TEST(XPlainTextEdit, tabStopDistanceReachesDocumentOption)
+{
+    XPlainTextEdit* pte = XPlainTextEdit_create(NULL, 0);
+    XTextDocument* doc;
+    XTextDocumentLayout* layout;
+    XTextOption option;
+    XQ_REQUIRE(pte != NULL);
+
+    doc = XPlainTextEdit_document(pte);
+    XQ_REQUIRE(doc != NULL);
+    layout = XTextDocument_documentLayout(doc);
+    XQ_REQUIRE(layout != NULL);
+
+    /* 初值：文档/布局器 tab=80（qtextdocument_p.cpp:173 缺省）。 */
+    option = XTextDocument_defaultTextOption(doc);
+    XQ_CHECK(option.m_tabStopDistance == 80.0);
+
+    /* 改壳属性 ⇒ 文档选项 + 布局器选项必须跟随（旧实现这里不动）。 */
+    XPlainTextEdit_setTabStopDistance(pte, 48.0);
+    XQ_CHECK(XPlainTextEdit_tabStopDistance(pte) == 48.0);
+    option = XTextDocument_defaultTextOption(doc);
+    XQ_CHECK_MSG(option.m_tabStopDistance == 48.0,
+                 "文档缺省选项的 tab 应随壳 setter 更新（实得 %f）",
+                 (double)option.m_tabStopDistance);
+    XTextDocumentLayout_textOption(layout, &option);
+    XQ_CHECK_MSG(option.m_tabStopDistance == 48.0,
+                 "布局器选项的 tab 应随文档转推更新（实得 %f）",
+                 (double)option.m_tabStopDistance);
+
+    /* 负值忽略：壳字段与文档选项都不变。 */
+    XPlainTextEdit_setTabStopDistance(pte, -5.0);
+    XQ_CHECK(XPlainTextEdit_tabStopDistance(pte) == 48.0);
+    option = XTextDocument_defaultTextOption(doc);
+    XQ_CHECK(option.m_tabStopDistance == 48.0);
+
+    XClassDelete((XClass*)pte);
+}
+#endif /* XTEXTDOCUMENT_ON */
+
+/* ============ 文档标题 = 文档 meta（2026-11-22） ============ */
+
+#if XTEXTDOCUMENT_ON
+/**
+ * @brief      setDocumentTitle 写文档 meta、documentTitle 读文档 meta。
+ * @details    对标 Qt 6.8 QPlainTextEdit 的两处 inline（qplaintextedit.h:
+ *             83-86）：
+ *             - `setDocumentTitle` ⇒ `document()->setMetaInformation(
+ *               DocumentTitle, title)`；
+ *             - `documentTitle` ⇒ `document()->metaInformation(DocumentTitle)`。
+ *             旧实现只写/只读壳字段 m_documentTitle ⇒ 文档层（setHtml 的
+ *             `<title>`、setDocument 换入的外部文档）与控件 getter 两张皮。
+ *             回归锁：
+ *             ① UTF-8 setter ⇒ 文档 meta 可见且 getter 一致；
+ *             ② XString setter 同口径（NULL ⇒ 空串，Qt 传空 QString）；
+ *             ③ 文档层 setHtml 的 `<title>` 直接经 getter 可见（真源不是
+ *                壳字段被同步）。
+ * @note      壳字段保留为镜像：文档缺席/无标题时 getter 回落它
+ *            （XTEXTDOCUMENT_ON=0 裁剪档不破）。
+ */
+XQ_TEST(XPlainTextEdit, documentTitleReadsDocumentMeta)
+{
+    XPlainTextEdit* pte = XPlainTextEdit_create(NULL, 0);
+    XTextDocument* doc;
+    XString* title;
+    XString* arg;
+    const char* meta;
+    XQ_REQUIRE(pte != NULL);
+    doc = XPlainTextEdit_document(pte);
+    XQ_REQUIRE(doc != NULL);
+
+    /* ① UTF-8 setter：写进文档 DocumentTitle（Qt inline 口径）。 */
+    XPlainTextEdit_setDocumentTitle_2(pte, "Meta标题");
+    meta = XTextDocument_metaInformation(
+        doc, (int)XTDMetaInformation_DocumentTitle);
+    XQ_REQUIRE(meta != NULL);
+    XQ_EQ_STR(meta, "Meta标题");
+    title = XPlainTextEdit_documentTitle(pte);
+    XQ_REQUIRE(title != NULL);
+    XQ_EQ_STR(XString_toUtf8(title), "Meta标题");
+    XClassDelete((XClass*)title);
+
+    /* ② XString setter 同口径；NULL ⇒ 清空（Qt 传空 QString）。 */
+    arg = XString_create();
+    XQ_REQUIRE(arg != NULL);
+    XString_assign_utf8(arg, "XString标题");
+    XPlainTextEdit_setDocumentTitle(pte, arg);
+    XQ_EQ_STR(XTextDocument_metaInformation(
+                  doc, (int)XTDMetaInformation_DocumentTitle),
+              "XString标题");
+    title = XPlainTextEdit_documentTitle(pte);
+    XQ_REQUIRE(title != NULL);
+    XQ_EQ_STR(XString_toUtf8(title), "XString标题");
+    XClassDelete((XClass*)title);
+    XPlainTextEdit_setDocumentTitle(pte, NULL);
+    XQ_EQ_STR(XTextDocument_metaInformation(
+                  doc, (int)XTDMetaInformation_DocumentTitle),
+              "");
+    title = XPlainTextEdit_documentTitle(pte);
+    XQ_REQUIRE(title != NULL);
+    /* XString 空串的 XString_toUtf8 返回 NULL ⇒ 用长度断言空。 */
+    XQ_EQ_SIZE(XString_toUtf8_length(title), 0);
+    XClassDelete((XClass*)title);
+    XClassDelete((XClass*)arg);
+
+    /* ③ 文档层 setHtml 的 <title> 直接可见（getter 真源＝文档 meta，
+       不依赖壳字段被同步）。 */
+    XTextDocument_setHtml(
+        doc,
+        "<html><head><title>DocT</title></head><body>body</body></html>");
+    XQ_EQ_STR(XTextDocument_metaInformation(
+                  doc, (int)XTDMetaInformation_DocumentTitle),
+              "DocT");
+    title = XPlainTextEdit_documentTitle(pte);
+    XQ_REQUIRE(title != NULL);
+    XQ_EQ_STR(XString_toUtf8(title), "DocT");
+    XClassDelete((XClass*)title);
+
+    /* ④ 有文档 ⇒ 只读文档 meta：setDocumentTitle 之后 setPlainText 清掉
+       文档标题（XTextDocument 私有 clear 清 m_title，qtextdocument_p.cpp
+       的 init/clear 同口径），getter 必须随之为空——**不得**回看壳字段
+       镜像（Qt qplaintextedit.h:85-86 无镜像规则；改前回读旧标题 "T"）。 */
+    XPlainTextEdit_setDocumentTitle_2(pte, "T");
+    XQ_EQ_STR(XTextDocument_metaInformation(
+                  doc, (int)XTDMetaInformation_DocumentTitle),
+              "T");
+    XPlainTextEdit_setPlainText(pte, "reset");
+    XQ_EQ_STR(XTextDocument_metaInformation(
+                  doc, (int)XTDMetaInformation_DocumentTitle),
+              "");
+    title = XPlainTextEdit_documentTitle(pte);
+    XQ_REQUIRE(title != NULL);
+    XQ_EQ_SIZE(XString_toUtf8_length(title), 0);
+    XClassDelete((XClass*)title);
+    XTextDocument_clear(doc); /* clear 同样清标题（公开 clear 口径）。 */
+    title = XPlainTextEdit_documentTitle(pte);
+    XQ_REQUIRE(title != NULL);
+    XQ_EQ_SIZE(XString_toUtf8_length(title), 0);
+    XClassDelete((XClass*)title);
+
+    XClassDelete((XClass*)pte);
+}
+#endif /* XTEXTDOCUMENT_ON */
+
+/* ============ appendHtml 文档层字符格式保留（2026-11-22） ============ */
+
+#if XTEXTDOCUMENT_ON
+/**
+ * @brief      appendHtml 必须把字符格式解析进**文档**（显示仍纯文本）。
+ * @details    矩阵偏差残留：X 原走 XTextControl_appendHtml，只做「剥标签 +
+ *             锚点提取」、字符格式全丢；Qt QPlainTextEdit::appendHtml
+ *             （qplaintextedit.cpp:3068-3072 → QPlainTextEditPrivate::append
+ *             :2985-3045 → QWidgetTextControlPrivate::append :3237-3265）是
+ *             `tmp.insertHtml` **保留字符格式**（本机探针 `<b>bold</b>` ⇒
+ *             文档 fontWeight=700），显示由 QPlainTextDocumentLayout 按纯
+ *             文本画（QPlainTextEdit 的真语义：文档层保格式、显示纯文本）。
+ *             回归锁：
+ *             ① 单次 appendHtml ⇒ 文档片段 bold 置位、显示剥标签；
+ *             ② 多次 appendHtml ⇒ **既有格式不丢**（第二段 italic 不得抹掉
+ *                第一段 bold）；
+ *             ③ 下划线/删除线/描色同一次解析逐片段落地；
+ *             ④ 文档 toPlainText 与控件 toPlainText 同文（投影一致）；
+ *             ⑤ 文档 toHtml 能导出格式（切换控件/导出不丢）；
+ *             ⑥ 锚点提取保持（既有控制器路径未换）；
+ *             ⑦ **已知有界差异**：appendHtml 之后任一明文编辑 ⇒ 控制器
+ *                镜像按纯文本重建文档，格式退化为纯文本（XTextControl 的
+ *                既有模型口径，本用例锁住防止误以为会跨编辑存活）。
+ */
+XQ_TEST(XPlainTextEdit, appendHtmlKeepsDocumentCharFormat)
+{
+    XPlainTextEdit* pte = XPlainTextEdit_create(NULL, 0);
+    XTextDocument* doc;
+    const XTDFragment* frag;
+    char* text;
+    char* html;
+    XQ_REQUIRE(pte != NULL);
+    doc = XPlainTextEdit_document(pte);
+    XQ_REQUIRE(doc != NULL);
+
+    /* ① 首段 <b>：显示剥标签、文档片段保粗体（Qt 探针 fontWeight=700）。 */
+    XPlainTextEdit_appendHtml(pte, "<b>bold</b>");
+    text = XPlainTextEdit_toPlainText(pte);
+    XQ_REQUIRE(text != NULL);
+    XQ_EQ_STR(text, "bold");
+    XFree_System(text);
+    XQ_EQ_I64(XTextDocument_blockCount(doc), 1);
+    frag = XTextDocument_fragment(doc, 0, 0);
+    XQ_REQUIRE(frag != NULL);
+    XQ_CHECK_MSG(frag->fmt.bold, "appendHtml 的 <b> 必须在文档层保留粗体");
+    XQ_EQ_STR(XString_toUtf8(frag->text), "bold");
+
+    /* ② 再追加 <i>：第一段格式不被抹掉（Qt 是文档追加，非纯文本重建）。 */
+    XPlainTextEdit_appendHtml(pte, "<i>italic</i>");
+    XQ_EQ_I64(XTextDocument_blockCount(doc), 2);
+    frag = XTextDocument_fragment(doc, 0, 0);
+    XQ_REQUIRE(frag != NULL);
+    XQ_CHECK_MSG(frag->fmt.bold, "第二次 appendHtml 不得抹掉既有粗体");
+    frag = XTextDocument_fragment(doc, 1, 0);
+    XQ_REQUIRE(frag != NULL);
+    XQ_CHECK(frag->fmt.italic);
+    XQ_CHECK(!frag->fmt.bold);
+
+    /* ③ 同段多内联格式：u / s / font color 逐片段落地。 */
+    XPlainTextEdit_appendHtml(
+        pte, "<u>u</u><s>s</s><font color=\"#ff0000\">r</font>");
+    XQ_EQ_I64(XTextDocument_blockCount(doc), 3);
+    frag = XTextDocument_fragment(doc, 2, 0);
+    XQ_REQUIRE(frag != NULL);
+    XQ_CHECK(frag->fmt.underline);
+    frag = XTextDocument_fragment(doc, 2, 1);
+    XQ_REQUIRE(frag != NULL);
+    XQ_CHECK(frag->fmt.strikeOut);
+    frag = XTextDocument_fragment(doc, 2, 2);
+    XQ_REQUIRE(frag != NULL);
+    XQ_CHECK_MSG(frag->fmt.fgColor == 0xFFFF0000u,
+                 "font color=#ff0000 应落 ARGB 不透明红（实得 0x%08x）",
+                 (unsigned)frag->fmt.fgColor);
+
+    /* ④ 文档层投影与控件纯文本同文。 */
+    text = XPlainTextEdit_toPlainText(pte);
+    html = XTextDocument_toPlainText(doc);
+    XQ_REQUIRE(text != NULL && html != NULL);
+    XQ_EQ_STR(text, html);
+    XFree_System(text);
+    XFree_System(html);
+
+    /* ⑤ toHtml 导出保留字符格式（QTextDocumentFragment::toHtml 同口径）。 */
+    html = XTextDocument_toHtml(doc);
+    XQ_REQUIRE(html != NULL);
+    XQ_CHECK_MSG(strstr(html, "<b>") != NULL, "toHtml 应导出粗体标签");
+    XQ_CHECK_MSG(strstr(html, "<i>") != NULL, "toHtml 应导出斜体标签");
+    XFree_System(html);
+
+    /* ⑥ 锚点提取保持（既有控制器路径）。用独立控件，先铺一行非空文本，
+       避开「空文档锚点 base 偏移」的既有边界。 */
+    {
+        XPlainTextEdit* pe2 = XPlainTextEdit_create(NULL, 0);
+        XTextControl* ctl;
+        XString* href;
+        XQ_REQUIRE(pe2 != NULL);
+        XPlainTextEdit_setPlainText(pe2, "head");
+        XPlainTextEdit_appendHtml(pe2, "<a href=\"http://example.com\">link</a>");
+        ctl = pe2->m_control;
+        XQ_REQUIRE(ctl != NULL);
+        /* 当前文本 "head\nlink"：link 占 [5, 9)，选中后查光标处锚点。 */
+        XTextControl_setTextCursor(ctl, 9, 5, false);
+        href = XTextControl_anchorAtCursor(ctl);
+        XQ_REQUIRE(href != NULL);
+        XQ_EQ_STR(XString_toUtf8(href), "http://example.com");
+        XClassDelete((XClass*)href);
+        XClassDelete((XClass*)pe2);
+    }
+
+    /* ⑦ 有界差异：随后明文追加 ⇒ 控制器镜像按纯文本重建文档，格式不再
+       保留（XTextControl 的既有镜像口径，非 appendHtml 自身行为）。 */
+    XPlainTextEdit_appendPlainText(pte, "plain");
+    XQ_EQ_I64(XTextDocument_blockCount(doc), 4);
+    frag = XTextDocument_fragment(doc, 3, 0);
+    XQ_REQUIRE(frag != NULL);
+    XQ_CHECK_MSG(!frag->fmt.bold,
+                 "明文编辑后文档镜像应为纯文本（有界差异口径）");
+
+    /* ⑧ maximumBlockCount：追加后裁掉最旧块（Qt QPlainTextEditPrivate::
+       append 的「临时关上限 → 追加 → 裁首块」口径），存活块格式保留。 */
+    {
+        XPlainTextEdit* pe3 = XPlainTextEdit_create(NULL, 0);
+        XTextDocument* d3;
+        XQ_REQUIRE(pe3 != NULL);
+        XPlainTextEdit_setMaximumBlockCount(pe3, 2); /* 同时关闭撤销（Qt）。 */
+        XPlainTextEdit_appendHtml(pe3, "<b>one</b>");
+        XPlainTextEdit_appendHtml(pe3, "<i>two</i>");
+        XPlainTextEdit_appendHtml(pe3, "<u>three</u>");
+        XQ_EQ_I64(XPlainTextEdit_blockCount(pe3), 2);
+        d3 = XPlainTextEdit_document(pe3);
+        XQ_REQUIRE(d3 != NULL);
+        XQ_EQ_I64(XTextDocument_blockCount(d3), 2);
+        frag = XTextDocument_fragment(d3, 0, 0);
+        XQ_REQUIRE(frag != NULL);
+        XQ_CHECK_MSG(frag->fmt.italic, "裁剪后首块应是上一条（italic）");
+        frag = XTextDocument_fragment(d3, 1, 0);
+        XQ_REQUIRE(frag != NULL);
+        XQ_CHECK_MSG(frag->fmt.underline, "末块应保留本次追加的下划线");
+        XClassDelete((XClass*)pe3);
+    }
+
+    /* ⑨ 文档以空段结尾（setPlainText("a\n")）时 appendHtml 仍须新起一段
+       （Qt QWidgetTextControlPrivate::append 的 `!doc->isEmpty()` 判据，
+       qwidgettextcontrol.cpp:3240-3243；XTextDocument_appendHtml 只在末块
+       非空时才另起新段 ⇒ 壳层补块边界）。 */
+    {
+        XPlainTextEdit* pe4 = XPlainTextEdit_create(NULL, 0);
+        XTextDocument* d4;
+        XQ_REQUIRE(pe4 != NULL);
+        XPlainTextEdit_setPlainText(pe4, "a\n");
+        XPlainTextEdit_appendHtml(pe4, "<b>b</b>");
+        XQ_EQ_I64(XPlainTextEdit_blockCount(pe4), 3);
+        d4 = XPlainTextEdit_document(pe4);
+        XQ_REQUIRE(d4 != NULL);
+        XQ_EQ_I64(XTextDocument_blockCount(d4), 3);
+        frag = XTextDocument_fragment(d4, 2, 0);
+        XQ_REQUIRE(frag != NULL);
+        XQ_CHECK_MSG(frag->fmt.bold,
+                     "空段结尾后追加的片段应在新段且保格式");
+        XClassDelete((XClass*)pe4);
+    }
+
+    XClassDelete((XClass*)pte);
+}
+#endif /* XTEXTDOCUMENT_ON */
+
+#if XTEXTDOCUMENT_ON
+/**
+ * [SP-04 2026-12-05] appendHtml 的表格结构与基础属性（矩阵 L4206；
+ * 文档层真源=既有真解析器 XTextDocument_appendHtml）。
+ *
+ * 口径：
+ *   - 文档层：表格**结构**（行列/合并）与基础属性（border/cellspacing/
+ *     cellpadding/align、td bgcolor、colspan）保留——此前 appendHtml 的
+ *     文档快照只保证字符格式，表格属性同样随真解析器落容器；
+ *   - 显示层：仍走 XTextControl_appendHtml 的纯文本投影（Qt 的
+ *     QPlainTextDocumentLayout 同样只按纯文本渲染，qplaintextedit.cpp:
+ *     3068-3072 → qwidgettextcontrol.cpp:3237-3265）。
+ * Qt 依据：qtexthtmlparser.cpp:1789-1834 + qtextdocumentfragment.cpp:
+ * 990-1002/1044-1048；期望值经本机 Qt 6.8.0 offscreen 探针
+ * （/tmp/qt68_html_probe）实测。
+ * 子集边界（登记）：多次 appendHtml 的旧文档快照仍走 toHtml；表级
+ * 基础属性/对齐/单元格底色 alpha/片段字距词距已按容器与片段真值导出
+ * （B4A/B4B/B4C 2026-12-07），但导出面仍是 Qt HTML 子集（width/height、
+ * thead/headerRowCount 等未导出）⇒ 子集外属性在后续追加时仍会退化——
+ * 矩阵 L4206 注释②已登记同族差异。
+ */
+XQ_TEST(XPlainTextEdit, appendHtmlTableKeepsStructureAndAttributes)
+{
+    XPlainTextEdit* pte = XPlainTextEdit_create(NULL, 0);
+    XTextDocument* doc;
+    XTDTableFormat tf;
+    XTDCharFormat cf;
+    char* text;
+
+    XQ_REQUIRE(pte != NULL);
+    doc = XPlainTextEdit_document(pte);
+    XQ_REQUIRE(doc != NULL);
+    XPlainTextEdit_setPlainText(pte, "head");
+    XPlainTextEdit_appendHtml(
+        pte,
+        "<table border=\"2\" cellspacing=\"3\" cellpadding=\"5\""
+        " align=\"center\"><tr><td bgcolor=\"#ff0000\" colspan=\"2\">A"
+        "</td></tr><tr><td>B</td><td>C</td></tr></table>");
+    XQ_EQ_I64(XTextDocument_tableCount(doc), 1);
+    XQ_EQ_I64(XTextDocument_tableRows(doc, 0), 2);
+    XQ_EQ_I64(XTextDocument_tableColumns(doc, 0), 2);
+    XQ_CHECK(XTextDocument_tableFormat(doc, 0, &tf));
+    XQ_EQ_I64(tf.border, 2);
+    XQ_EQ_I64(tf.cellSpacing, 3);
+    XQ_EQ_I64(tf.cellPadding, 5);
+    XQ_EQ_I64(tf.alignment, (int)XTDAlignment_HCenter);
+    XQ_CHECK(!XTextDocument_tableBorderCollapse(doc, 0));
+    XQ_EQ_I64(XTextDocument_tableCellColumnSpan(doc, 0, 0, 0), 2);
+    XQ_CHECK(XTextDocument_tableCellContinued(doc, 0, 0, 1));
+    XQ_CHECK(XTextDocument_tableCellFormat(doc, 0, 0, 0, &cf));
+    XQ_EQ_I64((int)cf.bgColor, (int)0xFFFF0000u);
+
+    /* 显示投影：纯文本（不出现标签），表格文本在。 */
+    text = XPlainTextEdit_toPlainText(pte);
+    XQ_REQUIRE(text != NULL);
+    XQ_CHECK(strstr(text, "A") != NULL && strstr(text, "B") != NULL &&
+             strstr(text, "C") != NULL);
+    XQ_CHECK_MSG(strstr(text, "<table") == NULL,
+                 "显示层应剥离标签（纯文本投影），实际=[%s]", text);
+    XFree_System(text);
+    text = XTextDocument_toPlainText(doc);
+    XQ_REQUIRE(text != NULL);
+    XQ_CHECK(strstr(text, "A") != NULL && strstr(text, "B") != NULL &&
+             strstr(text, "C") != NULL);
+    XFree_System(text);
+
+    XClassDelete((XClass*)pte);
+}
+#endif /* XTEXTDOCUMENT_ON */
 
 /* ==================== 块数上限裁剪的 blockCountChanged ==================== */
 
@@ -298,6 +702,60 @@ XQ_TEST(XPlainTextEdit, undoRedoReadOnlyAndFind)
     XQ_CHECK(XPlainTextEdit_find(pte, "world", 0));
     XQ_CHECK(XPlainTextEdit_hasSelectedText(pte));
     XQ_CHECK(!XPlainTextEdit_find(pte, "zzz", 0));
+
+    XClassDelete((XClass*)pte);
+}
+
+/**
+ * @brief 正则版 find（对标 QPlainTextEdit 继承的 QTextEdit::find(
+ *        const QRegularExpression&, FindFlags)，qtextedit.h:132）。
+ * @details 语义同 XTextEdit 用例（Qt 6.8.3 qtextdocument.cpp:1517-1560）：
+ *          数字串正向/反向、FindCaseSensitively 覆盖 pattern 选项、
+ *          FindWholeWords 两侧边界、非法 pattern 不命中。
+ */
+XQ_TEST(XPlainTextEdit, findRegexMatchesQtSemantics)
+{
+    XPlainTextEdit* pte = XPlainTextEdit_create(NULL, 0);
+    XPoint cur;
+    XQ_REQUIRE(pte != NULL);
+
+    XPlainTextEdit_setPlainText(pte, "a1 b22 c333");
+    XPlainTextEdit_setTextCursor(pte, 0, 0);
+    XQ_CHECK(XPlainTextEdit_findRegex(pte, "\\d+", 0));
+    cur = XPlainTextEdit_textCursor(pte);
+    XQ_EQ_I64(cur.x, 0);
+    XQ_EQ_I64(cur.y, 2); /* "a1" */
+    XQ_CHECK(XPlainTextEdit_findRegex(pte, "\\d+", 0));
+    XQ_EQ_I64(XPlainTextEdit_textCursor(pte).y, 6); /* "b22" */
+    /* 反向：自选区头（6）取起点 <6 的最后一个 ⇒ 1..2。 */
+    XQ_CHECK(XPlainTextEdit_findRegex(pte, "\\d+",
+                                      (int)XTDFindFlag_Backward));
+    XQ_EQ_I64(XPlainTextEdit_textCursor(pte).y, 2);
+    XQ_CHECK(!XPlainTextEdit_findRegex(pte, "\\d+",
+                                       (int)XTDFindFlag_Backward));
+
+    XPlainTextEdit_setPlainText(pte, "Ab ab");
+    XPlainTextEdit_setTextCursor(pte, 0, 0);
+    XQ_CHECK(XPlainTextEdit_findRegex(pte, "ab", 0)); /* 默认不区分。 */
+    XQ_EQ_I64(XPlainTextEdit_textCursor(pte).y, 2);
+    XPlainTextEdit_setTextCursor(pte, 0, 0);
+    XQ_CHECK(XPlainTextEdit_findRegex(pte, "ab",
+                                      (int)XTDFindFlag_CaseSensitively));
+    XQ_EQ_I64(XPlainTextEdit_textCursor(pte).y, 5);
+
+    XPlainTextEdit_setPlainText(pte, "cat scatter cat");
+    XPlainTextEdit_setTextCursor(pte, 0, 0);
+    XQ_CHECK(XPlainTextEdit_findRegex(pte, "cat",
+                                      (int)XTDFindFlag_WholeWords));
+    XQ_EQ_I64(XPlainTextEdit_textCursor(pte).y, 3);
+    XQ_CHECK(XPlainTextEdit_findRegex(pte, "cat",
+                                      (int)XTDFindFlag_WholeWords));
+    XQ_EQ_I64(XPlainTextEdit_textCursor(pte).y, 15);
+
+    XPlainTextEdit_setTextCursor(pte, 0, 0);
+    XQ_CHECK(!XPlainTextEdit_findRegex(pte, "(", 0));
+    XQ_CHECK(!XPlainTextEdit_findRegex(pte, "", 0));
+    XQ_CHECK(!XPlainTextEdit_findRegex(NULL, "cat", 0));
 
     XClassDelete((XClass*)pte);
 }
@@ -531,5 +989,363 @@ XQ_TEST(XPlainTextEdit, parentChild)
     XQ_EQ_I64(XPlainTextEdit_blockCount(pte), 1);
     XClassDelete((XClass*)parent);
 }
+
+/**
+ * @brief      交互标志与只读互锁（Qt 口径：标志是唯一事实源）。
+ * @details    对标 Qt 6.8：
+ *             - 缺省 `Qt::TextEditorInteraction`（qwidgettextcontrol.cpp:98）
+ *               ⇒ 可编辑 + 可选；本库对应组合 = TextEditorInteraction |
+ *               TextEditable（**X 的 TextEditorInteraction 位组合含 Links
+ *               位**，与 Qt 的 19 不同 ⇒ 本库缺省 0x1B）。
+ *             - `setTextInteractionFlags` **原样存**（qplaintextedit.cpp:
+ *               2633-2637）⇒ 显式 `Qt::NoTextInteraction`(0) 生效（零交互）、
+ *               且因缺 TextEditable 位 ⇒ isReadOnly 变 true。
+ *             - `setReadOnly` **改写标志**（只读 ⇒ TextSelectableByMouse；
+ *               否则 ⇒ 可编辑组合，qplaintextedit.cpp:2606-2618）⇒ getter
+ *               回读得到的是改写后的值。
+ * @note       〔2026-11-21 主线程 Qt 对齐〕此前本库把 flags==0 回落成默认
+ *             组合、并由「非只读补 TextEditable」维持可编辑 ⇒ 显式
+ *             NoTextInteraction 无效、只读形同虚设。
+ */
+XQ_TEST(XPlainTextEdit, interactionFlagsCoupleWithReadOnly)
+{
+    XPlainTextEdit* pte = XPlainTextEdit_create(NULL, 0);
+    XQ_REQUIRE(pte != NULL);
+
+    /* 缺省：可编辑 + 可选（TextEditorInteraction|TextEditable = 0x1B）。 */
+    XQ_EQ_I64(XPlainTextEdit_textInteractionFlags(pte), 0x1B);
+    XQ_CHECK(!XPlainTextEdit_isReadOnly(pte));
+
+    /* 显式 NoTextInteraction(0) ⇒ 原样生效（此前被「回落默认组合」吞掉）。 */
+    XPlainTextEdit_setTextInteractionFlags(pte, 0);
+    XQ_EQ_I64(XPlainTextEdit_textInteractionFlags(pte), 0);
+    XQ_CHECK(XPlainTextEdit_isReadOnly(pte));
+
+    /* 只选不可编辑（TextSelectableByMouse=1）⇒ 缺 TextEditable ⇒ 只读。 */
+    XPlainTextEdit_setTextInteractionFlags(pte, 1);
+    XQ_EQ_I64(XPlainTextEdit_textInteractionFlags(pte), 1);
+    XQ_CHECK(XPlainTextEdit_isReadOnly(pte));
+
+    /* setReadOnly 改写标志：只读 ⇒ 1（只可选）；解除 ⇒ 可编辑组合。 */
+    XPlainTextEdit_setTextInteractionFlags(pte, 0x1B);
+    XPlainTextEdit_setReadOnly(pte, true);
+    XQ_EQ_I64(XPlainTextEdit_textInteractionFlags(pte), 1);
+    XQ_CHECK(XPlainTextEdit_isReadOnly(pte));
+    XPlainTextEdit_setReadOnly(pte, false);
+    XQ_EQ_I64(XPlainTextEdit_textInteractionFlags(pte), 0x1B);
+    XQ_CHECK(!XPlainTextEdit_isReadOnly(pte));
+
+    XClassDelete((XClass*)pte);
+}
+
+/**
+ * @brief      appendPlainText 在底部时追加后滚到底（Qt 的「日志窗口」语义）。
+ * @details    对标 Qt QPlainTextEdit::appendPlainText（qplaintextedit.cpp:
+ *             2985-3045 → QPlainTextEditPrivate::append）：追加前若**已在
+ *             底部**（atBottom）则追加后 `d->vbar->setValue(
+ *             d->vbar->maximum())` ⇒ 新追加的行始终可见（Qt 文档明说这是
+ *             日志窗口的用法，:1073-1076）。此前本库只插入不滚动 ⇒ 追加的
+ *             内容落在视口外看不见。
+ */
+XQ_TEST(XPlainTextEdit, appendPlainTextScrollsToBottomWhenAtBottom)
+{
+    XPlainTextEdit* pte = XPlainTextEdit_create(NULL, 0);
+    XScrollBar* vsb;
+    XQ_REQUIRE(pte != NULL);
+    XWidget_setGeometry((XWidget*)pte, 0, 0, 120, 40);
+    vsb = XAbstractScrollArea_verticalScrollBar((XAbstractScrollArea*)pte);
+    XQ_REQUIRE(vsb != NULL);
+
+    /* 20 行 ⇒ 内容溢出视口（滚动范围 > 0）。 */
+    XPlainTextEdit_setPlainText(pte, "l0\nl1\nl2\nl3\nl4\nl5\nl6\nl7\nl8\nl9\n"
+                                    "l10\nl11\nl12\nl13\nl14\nl15\nl16\nl17\nl18\nl19");
+    XQ_CHECK(XScrollBar_maximum(vsb) > 0);
+
+    /* 已在底部 ⇒ 追加后仍停在底部（值 == 最大值）。 */
+    XScrollBar_setValue(vsb, XScrollBar_maximum(vsb));
+    XPlainTextEdit_appendPlainText(pte, "tail\n");
+    XQ_EQ_I64(XScrollBar_value(vsb), XScrollBar_maximum(vsb));
+
+    /* 不在底部（滚到顶）⇒ 追加**不**抢滚动位置。 */
+    XScrollBar_setValue(vsb, 0);
+    XPlainTextEdit_appendPlainText(pte, "more\n");
+    XQ_EQ_I64(XScrollBar_value(vsb), 0);
+
+    /* 追加内容确实进了文档（块数增加）。 */
+    XQ_CHECK(XPlainTextEdit_blockCount(pte) > 20);
+    XClassDelete((XClass*)pte);
+}
+
+/**
+ * @brief      zoomIn/zoomOut 的零值/负值/越界口径（Qt 口径）。
+ * @details    对标 Qt QPlainTextEdit::zoomInF（qplaintextedit.cpp:2366-2376）
+ *             与 QTextEdit::zoomInF（qtextedit.cpp:2418-2428）：
+ *             `if (range == 0) return; newSize = pointSizeF + range;
+ *             if (newSize <= 0) return;` ⇒ ① range=0 **不动**；② 负值照加
+ *             （zoomIn(-2) 是**缩小**）；③ 结果 ≤0 ⇒ **整体不动**（不是钳到
+ *             1pt）。zoomOut(range) 走 zoomInF(-range)。
+ *             此前本库把 range≤0 一律当 1 ⇒ zoomIn(0) 反而放大 1pt、
+ *             zoomIn(-5) 也放大；XPlainTextEdit 侧则是减到 ≤0 钳成 1pt。
+ */
+XQ_TEST(XPlainTextEdit, zoomSemanticsMatchQt)
+{
+    XPlainTextEdit* pte = XPlainTextEdit_create(NULL, 0);
+    XFont font;
+    int base;
+    XQ_REQUIRE(pte != NULL);
+    font = XWidget_font((XWidget*)pte);
+    base = XFont_pointSize(&font);
+    if (base <= 0) base = 10;
+
+    /* range=0 ⇒ 不动。 */
+    XPlainTextEdit_zoomIn(pte, 0);
+    font = XWidget_font((XWidget*)pte);
+    XQ_EQ_I64(XFont_pointSize(&font), base);
+
+    /* 负值 ⇒ 缩小（Qt：pointSizeF + range）。 */
+    XPlainTextEdit_zoomIn(pte, -2);
+    font = XWidget_font((XWidget*)pte);
+    XQ_EQ_I64(XFont_pointSize(&font), base - 2);
+
+    /* 正值 ⇒ 放大。 */
+    XPlainTextEdit_zoomIn(pte, 3);
+    font = XWidget_font((XWidget*)pte);
+    XQ_EQ_I64(XFont_pointSize(&font), base + 1);
+
+    /* 减到 ≤0 ⇒ 整体不动（保持原值，不是钳到 1pt）。 */
+    XPlainTextEdit_zoomOut(pte, base + 100);
+    font = XWidget_font((XWidget*)pte);
+    XQ_EQ_I64(XFont_pointSize(&font), base + 1);
+
+    XClassDelete((XClass*)pte);
+}
+
+/* ==================== loadResource 虚槽（2026-11-21 开放） ================ */
+
+/* 派生纯文本编辑器：重载 loadResource 虚槽（对标 Qt
+ * `virtual QVariant loadResource(int, const QUrl&)`，
+ * qplaintextedit.h:121）。〔2026-11-21 开放〕此前该入口是普通函数、不在
+ * 虚表 ⇒ 派生编辑器无法提供自己的资源来源（矩阵 §2「能力面缺口」）。 */
+XCLASS_DEFINE_BEGING(XQResourcePlainTextEdit)
+XCLASS_DEFINE_EXTEND_END(XQResourcePlainTextEdit, XPlainTextEdit)
+
+typedef struct XQResourcePlainTextEdit
+{
+    XPlainTextEdit m_base;
+} XQResourcePlainTextEdit;
+
+/** @brief 派生实现被调次数（证明分派真的落到派生实现）。 */
+static int g_xqPteResCalls;
+/** @brief 派生实现是否回落父类口径（true ⇒ 走 XClass_Parent）。 */
+static bool g_xqPteResFallback;
+
+static XVariant* xqResourcePlainTextEdit_loadResource(XPlainTextEdit* self,
+                                                       int type,
+                                                       const char* name)
+{
+    (void)type;
+    (void)name;
+    ++g_xqPteResCalls;
+    if (g_xqPteResFallback) {
+        /* 父类回落：XClass_Parent 查**基类虚表槽**（不经对象虚表）。 */
+        return XClass_Parent(
+            XPlainTextEdit, EXPlainTextEdit_LoadResource,
+            XVariant* (*)(XPlainTextEdit*, int, const char*))(self, type,
+                                                             name);
+    }
+    return XString_toVariant_utf8("xq-resource");
+}
+
+static void xqResourcePlainTextEdit_deinit(XQResourcePlainTextEdit* self)
+{
+    if (!self) return;
+    XClass_Parent(XPlainTextEdit, EXClass_Deinit,
+                  void (*)(XPlainTextEdit*))(&self->m_base);
+}
+
+/* 命名必须与 XClassSetVtable(XQResourcePlainTextEdit) 展开的符号逐字一致。 */
+static XVtable* XQResourcePlainTextEdit_class_init(void)
+{
+    XVTABLE_INIT_DEFAULT(XQResourcePlainTextEdit)
+    XVTABLE_INHERIT_XCLASS(XPlainTextEdit);
+    XVTABLE_OVERLOAD_DEFAULT(EXClass_Deinit,
+                             xqResourcePlainTextEdit_deinit);
+    XVTABLE_OVERLOAD_DEFAULT(EXPlainTextEdit_LoadResource,
+                             xqResourcePlainTextEdit_loadResource);
+    return XVTABLE_DEFAULT;
+}
+
+static void xqResourcePlainTextEdit_init(XQResourcePlainTextEdit* self)
+{
+    if (!self) return;
+    XPlainTextEdit_init(&self->m_base, NULL, 0);
+    XClassSetVtable(self, XQResourcePlainTextEdit);
+}
+
+/**
+ * @brief      loadResource 是**虚槽**（派生编辑器可覆写）且缺省口径不变。
+ * @details    对标 Qt `virtual QVariant loadResource(int, const QUrl&)`
+ *             （qplaintextedit.h:121；Qt 缺省恒返回无效 QVariant，
+ *             qplaintextedit.cpp:1832-1837）：
+ *             - 基类缺省：委托控制器 loadResource，恒返回 NULL（平铺模型
+ *               无资源存储，等价 Qt 的无效 QVariant）；
+ *             - 派生覆写后经 `XPlainTextEdit_loadResource` 分派**生效**
+ *               （返回值与副作用可观测）。
+ * @note       〔2026-11-21 开放〕本用例锁住「槽已注册 + 覆写生效 +
+ *               父类回落可用 + 缺省不变」四件事。
+ */
+XQ_TEST(XPlainTextEdit, loadResourceIsVirtual)
+{
+    XPlainTextEdit* base = XPlainTextEdit_create(NULL, 0);
+    XQResourcePlainTextEdit derived;
+    XVariant* res;
+    XQ_REQUIRE(base != NULL);
+
+    /* ① 槽已注册（能力面：派生可覆写）。 */
+    XQ_CHECK(XClassGetVirtualFunc(base, EXPlainTextEdit_LoadResource,
+                                  XVariant*) != NULL);
+    /* ② 基类缺省口径不变：恒 NULL（等价 Qt 的无效 QVariant）。 */
+    XQ_CHECK(XPlainTextEdit_loadResource(base, 0, "r") == NULL);
+
+    /* ③ 派生覆写经公开入口分派生效：返回自己的资源变体 + 计数递增。 */
+    xqResourcePlainTextEdit_init(&derived);
+    g_xqPteResCalls = 0;
+    g_xqPteResFallback = false;
+    res = XPlainTextEdit_loadResource(&derived.m_base, 0, "r");
+    XQ_CHECK(res != NULL);
+    XQ_EQ_I64(g_xqPteResCalls, 1);
+    if (res) {
+        const XString* text = XString_fromVariant_const(res);
+        XQ_CHECK(text != NULL);
+        if (text) XQ_EQ_STR(XString_toUtf8(text), "xq-resource");
+        XClassDelete((XClass*)res);
+    }
+
+    /* ④ 父类回落可用：派生槽内 XClass_Parent 回到基类缺省（恒 NULL）。 */
+    g_xqPteResFallback = true;
+    res = XPlainTextEdit_loadResource(&derived.m_base, 0, "r");
+    XQ_EQ_I64(g_xqPteResCalls, 2);
+    XQ_CHECK(res == NULL);
+    if (res) XClassDelete((XClass*)res);
+    XClassDeinit((XClass*)&derived);
+
+    XClassDelete((XClass*)base);
+}
+
+#if XTEXTDOCUMENT_ON
+/* 与 XTextEditCharFormatProp 同值（0x01/0x02/0x04）：本用例不引 Widget 层
+   XTextEdit.h，按已登记契约值断言位集投影。 */
+#define XQ_PTE_FMT_BOLD      0x01
+#define XQ_PTE_FMT_ITALIC    0x02
+#define XQ_PTE_FMT_UNDERLINE 0x04
+
+/**
+ * @brief      mergeCurrentCharFormat 的真格式合并（对标 Qt 逐属性
+ *             hasProperty 合并）。
+ * @details    Qt：QPlainTextEdit::mergeCurrentCharFormat(const QTextCharFormat&)
+ *             （qplaintextedit.cpp:2653-2657）→ QWidgetTextControl::
+ *             mergeCurrentCharFormat（qwidgettextcontrol.cpp:3082-3086）→
+ *             QTextFormat::merge（qtextformat.cpp:940-965：只遍历 modifier
+ *             已置属性［= hasProperty 为真，XTextFormat.h:337］，冲突
+ *             modifier 优先）。本锁五件事：
+ *             ① merge({family, pointSize, foreground}) 后三属性回读同值，
+ *                未置键（weight/italic/underline）不出现；
+ *             ② 空格式 merge 不改状态（属性条数与全部取值不变）；
+ *             ③ Bold 可被显式 Normal 覆盖（显式缺省值也是「已置属性」），
+ *                且覆盖过程不清掉族名/字号/前景等无关键；
+ *             ④ setCurrentCharFormatEx 是**整体替换**（旧键清空）；
+ *             ⑤ 旧 int 口仍是 Bold/Italic/Underline 便捷映射（合并方向 +
+ *                投影与格式状态同源）。
+ */
+XQ_TEST(XPlainTextEdit, mergeCurrentCharFormatProperties)
+{
+    XPlainTextEdit* pte = XPlainTextEdit_create(NULL, 0);
+    XTextCharFormat modifier = XTextCharFormat_make();
+    XTextCharFormat bold = XTextCharFormat_make();
+    XTextCharFormat read = XTextCharFormat_make();
+    XQ_REQUIRE(pte != NULL);
+
+    /* 初态：空字符格式（无任何属性键），位集 0。 */
+    XPlainTextEdit_currentCharFormatEx(pte, &read);
+    XQ_EQ_I64(XTextFormat_propertyCount(&read), 0);
+    XQ_EQ_I64(XPlainTextEdit_currentCharFormat(pte), 0);
+
+    /* ① merge({family, pointSize, foreground}) → 三属性回读同值。 */
+    XTextCharFormat_setFontFamily(&modifier, "DejaVu Sans");
+    XTextCharFormat_setFontPointSize(&modifier, 14.0);
+    XTextCharFormat_setForeground(&modifier, 0xFF112233u);
+    XPlainTextEdit_mergeCurrentCharFormatEx(pte, &modifier);
+    XPlainTextEdit_currentCharFormatEx(pte, &read);
+    XQ_EQ_STR(XTextCharFormat_fontFamily(&read), "DejaVu Sans");
+    XQ_CHECK(XTextCharFormat_fontPointSize(&read) == 14.0);
+    XQ_EQ_I64((long long)XTextCharFormat_foreground(&read), 0xFF112233);
+    /* 未置键不出现（只复制 hasProperty 为真的键）。 */
+    XQ_CHECK(!XTextFormat_hasProperty(&read, XTextFormatProperty_FontWeight));
+    XQ_CHECK(!XTextFormat_hasProperty(&read, XTextFormatProperty_FontItalic));
+    XQ_CHECK(!XTextFormat_hasProperty(
+        &read, XTextFormatProperty_TextUnderlineStyle));
+    XQ_EQ_I64(XPlainTextEdit_currentCharFormat(pte), 0);
+
+    /* ② 空格式 merge 不改状态（属性条数与取值均不变）。 */
+    {
+        XTextCharFormat empty = XTextCharFormat_make();
+        XPlainTextEdit_mergeCurrentCharFormatEx(pte, &empty);
+        XPlainTextEdit_currentCharFormatEx(pte, &read);
+        XQ_EQ_I64(XTextFormat_propertyCount(&read), 3);
+        XQ_EQ_STR(XTextCharFormat_fontFamily(&read), "DejaVu Sans");
+        XQ_CHECK(XTextCharFormat_fontPointSize(&read) == 14.0);
+        XQ_EQ_I64((long long)XTextCharFormat_foreground(&read), 0xFF112233);
+        XTextFormat_deinit(&empty);
+    }
+
+    /* ③ Bold 可被显式 Normal 覆盖（显式缺省值算已置属性）。 */
+    XTextCharFormat_setFontWeight(&bold, (int)XFont_Bold);
+    XPlainTextEdit_mergeCurrentCharFormatEx(pte, &bold);
+    XPlainTextEdit_currentCharFormatEx(pte, &read);
+    XQ_EQ_I64(XTextCharFormat_fontWeight(&read), (int)XFont_Bold);
+    XQ_EQ_I64(XPlainTextEdit_currentCharFormat(pte), XQ_PTE_FMT_BOLD);
+    XTextCharFormat_setFontWeight(&bold, (int)XFont_Normal);
+    XPlainTextEdit_mergeCurrentCharFormatEx(pte, &bold);
+    XPlainTextEdit_currentCharFormatEx(pte, &read);
+    XQ_EQ_I64(XTextCharFormat_fontWeight(&read), (int)XFont_Normal);
+    XQ_EQ_I64(XPlainTextEdit_currentCharFormat(pte), 0);
+    /* 覆盖只碰 weight：族名/字号/前景保持。 */
+    XQ_EQ_STR(XTextCharFormat_fontFamily(&read), "DejaVu Sans");
+    XQ_CHECK(XTextCharFormat_fontPointSize(&read) == 14.0);
+    XQ_EQ_I64((long long)XTextCharFormat_foreground(&read), 0xFF112233);
+
+    /* ④ setCurrentCharFormatEx 是替换：只留新格式的键。 */
+    {
+        XTextCharFormat italicOnly = XTextCharFormat_make();
+        XTextCharFormat_setFontItalic(&italicOnly, true);
+        XPlainTextEdit_setCurrentCharFormatEx(pte, &italicOnly);
+        XPlainTextEdit_currentCharFormatEx(pte, &read);
+        XQ_EQ_I64(XTextFormat_propertyCount(&read), 1);
+        XQ_CHECK(!XTextFormat_hasProperty(
+            &read, XTextFormatProperty_FontFamilies));
+        XQ_CHECK(XTextCharFormat_fontItalic(&read));
+        XQ_EQ_I64(XPlainTextEdit_currentCharFormat(pte), XQ_PTE_FMT_ITALIC);
+        XTextFormat_deinit(&italicOnly);
+    }
+
+    /* ⑤ 旧 int 口是三位便捷映射（合并方向 + 投影与格式状态同源）。 */
+    XPlainTextEdit_setCurrentCharFormat(pte, 0);
+    XPlainTextEdit_mergeCurrentCharFormat(pte, XQ_PTE_FMT_BOLD);
+    XQ_EQ_I64(XPlainTextEdit_currentCharFormat(pte), XQ_PTE_FMT_BOLD);
+    XPlainTextEdit_currentCharFormatEx(pte, &read);
+    XQ_EQ_I64(XTextCharFormat_fontWeight(&read), (int)XFont_Bold);
+    XPlainTextEdit_mergeCurrentCharFormat(pte, XQ_PTE_FMT_UNDERLINE);
+    XQ_EQ_I64(XPlainTextEdit_currentCharFormat(pte),
+              XQ_PTE_FMT_BOLD | XQ_PTE_FMT_UNDERLINE);
+    XPlainTextEdit_currentCharFormatEx(pte, &read);
+    XQ_CHECK(XTextCharFormat_fontUnderline(&read));
+    XQ_EQ_I64(XTextCharFormat_fontWeight(&read), (int)XFont_Bold);
+
+    XTextFormat_deinit(&read);
+    XTextFormat_deinit(&modifier);
+    XTextFormat_deinit(&bold);
+    XClassDelete((XClass*)pte);
+}
+#endif /* XTEXTDOCUMENT_ON */
 
 #endif /* XWIDGET_ON && XABSTRACTSCROLLAREA_ON && XPLAINTEXTEDIT_ON */

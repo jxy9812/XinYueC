@@ -731,9 +731,11 @@ static int containers_tabbar(void)
     XTabBar_addTab_2(&bar3, "甲");
     XTabBar_addTab_2(&bar3, "乙");
     XTabBar_addTab_2(&bar3, "丙");
-    XAPI_EXPECT(XTabBar_tabRect(&bar3, 0, &r0) &&
-                    XTabBar_tabRect(&bar3, 1, &r1) &&
-                    XTabBar_tabRect(&bar3, 2, &r2),
+    r0 = XTabBar_tabRect(&bar3, 0);
+    r1 = XTabBar_tabRect(&bar3, 1);
+    r2 = XTabBar_tabRect(&bar3, 2);
+    XAPI_EXPECT(!XRect_isNull(&r0) && !XRect_isNull(&r1) &&
+                    !XRect_isNull(&r2),
                 "XTabBar 三签矩形均可读");
     XAPI_EXPECT(r0.y == 0 && r0.height == 24 &&
                     r1.x == r0.x + r0.width &&
@@ -774,6 +776,12 @@ static int containers_tabbar(void)
                     r2.x + r2.width / 2, r2.y + r2.height / 2);
     XAPI_EXPECT(g_tbDoubleClicked == 1,
                 "XTabBar 双击签发射 tabBarDoubleClicked");
+    /* [2026-11-22 Qt 对齐] 双击后**复派 mousePressEvent**（qtabbar.cpp:2359）
+     * ⇒ 当前页切到双击签；旧的后续「禁用签不迁移」用例隐含依赖
+     * 「双击不切页」，这里按 Qt 语义显式锁住并复位。 */
+    XAPI_EXPECT(XTabBar_currentIndex(&bar3) == 2,
+                "双击复派 press ⇒ 当前页切到双击签（Qt 同）");
+    XTabBar_setCurrentIndex(&bar3, 1);
     /* 禁用签：点击仍发 tabBarClicked 但不迁移当前页（Qt 同）。 */
     XTabBar_setTabEnabled(&bar3, 2, false);
     ctb_tbReset();
@@ -1009,8 +1017,9 @@ static int containers_tabbar(void)
     XTabBar_moveTab(&bar2, -1, 5);
     XAPI_EXPECT(g_tbMoved == 1 && XTabBar_count(&bar2) == 2,
                 "XTabBar moveTab 越界参数为无操作（边界）");
-    XAPI_EXPECT(!XTabBar_tabRect(&bar2, 9, &rect),
-                "XTabBar tabRect 越界索引返回 false（边界）");
+    rect = XTabBar_tabRect(&bar2, 9);
+    XAPI_EXPECT(XRect_isNull(&rect),
+                "XTabBar tabRect 越界索引返回零矩形（边界）");
 
     /* autoHide 显隐随增删重算（对标 QTabBarPrivate::autoHideTabs，
      * qtabbar.cpp:762-768；调用点 insertTab:999/removeTab:1082/
@@ -1236,7 +1245,7 @@ static int containers_tabwidget(void)
      * ================================================================ */
     ctb_twReset();
     if (tabBar) {
-        XTabBar_tabRect(tabBar, 2, &rect);
+        rect = XTabBar_tabRect(tabBar, 2);
         ctb_injectMouse((XWidget*)tabBar, XEVENT_TYPE_MOUSE_BUTTON_PRESS,
                         rect.x + rect.width / 2, rect.y + rect.height / 2);
     }
@@ -1349,33 +1358,34 @@ static int containers_tabwidget(void)
 
     /* ================================================================
      * G. 移除与清空（对标 QTabWidget::removeTab：页内容控件不销毁、
-     *    隐藏并归还调用方）。Qt 只隐藏、页父对象仍是内部 QStackedWidget
-     *    （qtabwidget.cpp:627-632 → qstackedwidget.cpp:160-163；本机
-     *    Qt 6.8 探针：removeTab 后 parent 不变、isHidden=1）。本库页容器
-     *    随 removeTab 延迟销毁，须先摘父链防级联删除调用方控件，故此处
-     *    额外断言 parent==NULL（XTabWidget_removeTab 头注释已记该有意
-     *    偏离；XStackedWidget::removeWidget 不走页容器，仍保留父对象）。 */
-    XTabWidget_removeTab(&tw, 1); /* 页容器销毁，page3 归还调用方。 */
+     *    隐藏、**仍以容器为父**）。Qt 只隐藏、页父对象仍是内部 QStackedWidget
+     *    （qtabwidget.cpp:627-632 → qstackedlayout.cpp:231-252；本机
+     *    Qt 6.8 探针：removeTab 后 parent 不变、isHidden=1），页随容器析构。
+     *    [2026-11-18 Qt 对齐] 本库页容器逐页延迟销毁，故 removeTab 把页
+     *    reparent 到**容器本体**（= Qt 里「页栈的父」这一层级的等价物），
+     *    不再是旧口径的「摘父归还调用方」。 */
+    XTabWidget_removeTab(&tw, 1); /* 页容器销毁；page3 仍挂容器并隐藏。 */
     XAPI_EXPECT(XTabWidget_count(&tw) == 2 && XTabWidget_widget(&tw, 1) == page2,
                 "XTabWidget removeTab 后右侧页面顺移");
-    XAPI_EXPECT(XWidget_parentWidget(page3) == NULL &&
-                    !XWidget_isVisible(page3),
-                "XTabWidget removeTab 页内容控件摘父链归还调用方并隐藏"
-                "（Qt 仅隐藏、父留内部 stack；摘链为本库页容器延迟销毁的"
-                "所有权契约，详见 XTabWidget_removeTab 注释）");
+    XAPI_EXPECT(XWidget_parentWidget(page3) == (XWidget*)&tw &&
+                    XWidget_isHidden(page3),
+                "XTabWidget removeTab 页内容控件仍以容器为父并隐藏"
+                "（Qt：页留在内部页栈上、只 hide ⇒ 随容器析构；"
+                "qtabwidget.cpp:627-632 + qstackedlayout.cpp:231-252）");
     XTabWidget_removeTab(&tw, 99);
     XAPI_EXPECT(XTabWidget_count(&tw) == 2,
                 "XTabWidget removeTab 越界为无操作（边界）");
     XTabWidget_clear(&tw);
     XAPI_EXPECT(XTabWidget_count(&tw) == 0 && XTabWidget_currentIndex(&tw) == -1,
                 "XTabWidget clear 清空全部页（Qt clear 对标）");
-    XAPI_EXPECT(XWidget_parentWidget(page1) == NULL &&
-                    XWidget_parentWidget(page2) == NULL &&
-                    !XWidget_isVisible(page1) && !XWidget_isVisible(page2),
-                "XTabWidget clear 页内容控件全部摘父链归还（Qt clear 同不删页）");
+    XAPI_EXPECT(XWidget_parentWidget(page1) == (XWidget*)&tw &&
+                    XWidget_parentWidget(page2) == (XWidget*)&tw &&
+                    XWidget_isHidden(page1) && XWidget_isHidden(page2),
+                "XTabWidget clear 页内容控件全部保持挂在容器上并隐藏"
+                "（Qt clear 同：不删页、只 hide）");
     /* removeTab/clear 的页容器走 deleteLater 延迟删除；显式冲刷
-     * DeferredDelete 让页容器经 XClass_delete_base 归还堆存储。已
-     * 归还的页内容控件由调用方（本测试）释放。 */
+     * DeferredDelete 让页容器经 XClass_delete_base 归还堆存储。页内容
+     * 控件已无页容器承载，由调用方（本测试）释放（删除时自动摘父链）。 */
     XCoreApplication_sendPostedEvents(NULL, XEVENT_TYPE_DEFERRED_DELETE);
     XClassDelete((XClass*)page1);
     XClassDelete((XClass*)page2);
@@ -1744,10 +1754,15 @@ static int containers_splitter(void)
     XWidget_setVisible(&w3, true);
     XSplitter_refresh(&sp);
     saved = XSplitter_saveState(&sp);
+    /* [Qt QDataStream 字节流 2026-11-20] saveState 已产 Qt 流（qsplitter.
+     * cpp:1655-1679）：前 4 字节 = 大端 qint32 magic 0xff（本机 Qt 6.8.0
+     * offscreen 探针逐字节 dump 实证）。 */
     XAPI_EXPECT(saved != NULL &&
-                    strncmp((const char*)XByteArray_constData(saved), "XSP",
-                            3) == 0,
-                "XSplitter saveState 快照带 XSP 魔数头");
+                    ((const uint8_t*)XByteArray_constData(saved))[0] == 0x00 &&
+                    ((const uint8_t*)XByteArray_constData(saved))[1] == 0x00 &&
+                    ((const uint8_t*)XByteArray_constData(saved))[2] == 0x00 &&
+                    ((const uint8_t*)XByteArray_constData(saved))[3] == 0xff,
+                "XSplitter saveState 快照为 Qt QDataStream 流（大端 magic 0xff）");
     XSplitter_setOrientation(&sp, 2);
     XAPI_EXPECT(XSplitter_restoreState(&sp, saved),
                 "XSplitter restoreState 接受自身快照");
@@ -1766,10 +1781,20 @@ static int containers_splitter(void)
     XAPI_EXPECT(!XSplitter_restoreState(&sp, &garbage),
                 "XSplitter restoreState 损坏快照返回 false（Qt 同）");
     XClassDeinit(&garbage);
-    /* [Qt 对齐 2026-10-18] 截断快照（魔数对但长度不足）返回 false，
-       不越界读（此前仅凭 3 字节魔数即按下标读满头+页尺寸）。 */
+    /* [Qt 对齐 2026-10-18 / Qt 流 2026-11-20] 截断快照返回 false，不越界
+       读：喂 Qt 流前 16 字节（magic+version+count=2+首个尺寸，缺第 2 页
+       尺寸与全部尾字段）。X 比 Qt 严——Qt 对截断流不查 stream 状态、
+       零值填充后仍返回 true（探针实测），X 按长度全检拒绝。 */
     XByteArray_init(&garbage, false);
-    XByteArray_append_utf8(&garbage, "XSP001002");
+    {
+        static const uint8_t truncated[] = {0x00, 0x00, 0x00, 0xff, 0x00,
+                                            0x00, 0x00, 0x01, 0x00, 0x00,
+                                            0x00, 0x02, 0x00, 0x00, 0x00,
+                                            0x32};
+        size_t bi;
+        for (bi = 0; bi < sizeof(truncated); ++bi)
+            XByteArray_push_back_1(&garbage, truncated[bi]);
+    }
     XAPI_EXPECT(!XSplitter_restoreState(&sp, &garbage),
                 "XSplitter restoreState 截断快照返回 false（长度校验）");
     XClassDeinit(&garbage);
@@ -3303,17 +3328,20 @@ static int containers_mainwindow(void)
     XWidget_setGeometry((XWidget*)&mw, 0, 0, 800, 600);
 
     /* ================================================================
-     * A. 默认值（Qt QMainWindow 构造默认；dockOptions 本库仅
-     *    AnimatedDocks——Qt 默认 AnimatedDocks|AllowTabbedDocks，差异
-     *    记入备注不按 Qt 硬断言）。
+     * A. 默认值（Qt QMainWindow 构造默认）。
+     * [2026-11-22 改断言] Qt QMainWindowPrivate::init 取样式度量
+     * PM_ToolBarIconSize（qmainwindow.cpp:123-125，缺省 24），旧「本库
+     * 基准 16」作废；dockOptions 缺省补齐 AllowTabbedDocks=0x05
+     * （qmainwindowlayout.cpp:2687）。
      * ================================================================ */
-    XAPI_EXPECT(XMainWindow_iconSize(&mw) == 16,
-                "XMainWindow 默认 iconSize=16（本库基准值）");
+    XAPI_EXPECT(XMainWindow_iconSize(&mw) == 24,
+                "XMainWindow 默认 iconSize=24（样式 PM_ToolBarIconSize）");
     XAPI_EXPECT(XMainWindow_toolButtonStyle(&mw) == 0,
                 "XMainWindow 默认 toolButtonStyle=IconOnly(0)（Qt 同）");
     XAPI_EXPECT(XMainWindow_dockOptions(&mw) ==
-                    (int)XMainWindowDockOption_AnimatedDocks,
-                "XMainWindow 默认 dockOptions=AnimatedDocks（本库口径）");
+                    ((int)XMainWindowDockOption_AnimatedDocks |
+                     (int)XMainWindowDockOption_AllowTabbedDocks),
+                "XMainWindow 默认 dockOptions=AnimatedDocks|AllowTabbedDocks（Qt 同）");
     XAPI_EXPECT(XMainWindow_isAnimated(&mw),
                 "XMainWindow 默认 animated=true（Qt 同）");
     XAPI_EXPECT(!XMainWindow_isDockNestingEnabled(&mw),
@@ -3322,11 +3350,11 @@ static int containers_mainwindow(void)
                 "XMainWindow 默认 documentMode=false（Qt 同）");
     XAPI_EXPECT(XMainWindow_isUnifiedTitleAndToolBarOnMac(&mw) == false &&
                     !XMainWindow_unifiedTitleAndToolBarOnMac(&mw),
-                "XMainWindow 默认统一标题栏=false（属性存储位）");
+                "XMainWindow 统一标题栏非 macOS 恒 false（Qt 编译期裁剪）");
     XAPI_EXPECT(XMainWindow_centralWidget(&mw) == NULL,
                 "XMainWindow 默认无中央控件");
-    XAPI_EXPECT(XMainWindow_iconSize(NULL) == 16,
-                "XMainWindow NULL 查询 iconSize 返回 16（头文件口径）");
+    XAPI_EXPECT(XMainWindow_iconSize(NULL) == 24,
+                "XMainWindow NULL 查询 iconSize 返回 24（样式缺省口径）");
 
     /* ================================================================
      * B. 中央控件（setCentralWidget/centralWidget/takeCentralWidget）。
@@ -3388,17 +3416,23 @@ static int containers_mainwindow(void)
     tb3 = NULL;
 #endif /* XTOOLBAR_ON && XACTION_ON && XTOOLBUTTON_ON */
     ctb_mwReset();
-    XMainWindow_setIconSize(&mw, 24);
-    XAPI_EXPECT(XMainWindow_iconSize(&mw) == 24 && g_mwIconSizeChanged == 1 &&
-                    g_mwLastIconSize == 24,
-                "XMainWindow setIconSize 迁移并发射 iconSizeChanged(24,24)");
-    XMainWindow_setIconSize(&mw, 24);
+    /* [2026-11-22 改断言] 缺省已是 24 ⇒ 用 32 走真变更路径；无效尺寸
+     * 按 Qt qmainwindow.cpp:410-422 回退样式缺省（24）并发射。 */
+    XMainWindow_setIconSize(&mw, 32);
+    XAPI_EXPECT(XMainWindow_iconSize(&mw) == 32 && g_mwIconSizeChanged == 1 &&
+                    g_mwLastIconSize == 32,
+                "XMainWindow setIconSize 迁移并发射 iconSizeChanged(32,32)");
+    XMainWindow_setIconSize(&mw, 32);
     XAPI_EXPECT(g_mwIconSizeChanged == 1,
                 "XMainWindow setIconSize 同值不重发信号");
     XMainWindow_setIconSize(&mw, 0);
+    XAPI_EXPECT(XMainWindow_iconSize(&mw) == 24 &&
+                    g_mwIconSizeChanged == 2 && g_mwLastIconSize == 24,
+                "XMainWindow setIconSize(0) 回退样式缺省 24 并发射（Qt 口径）");
     XMainWindow_setIconSize(&mw, -5);
-    XAPI_EXPECT(XMainWindow_iconSize(&mw) == 24,
-                "XMainWindow setIconSize(<=0) 忽略（本库口径；Qt 回退样式默认）");
+    XAPI_EXPECT(XMainWindow_iconSize(&mw) == 24 &&
+                    g_mwIconSizeChanged == 2,
+                "XMainWindow setIconSize(-5) 回退同值不重发（Qt 口径）");
     XMainWindow_setToolButtonStyle(&mw, 2 /* TextBesideIcon */);
     XAPI_EXPECT(XMainWindow_toolButtonStyle(&mw) == 2 &&
                     g_mwStyleChanged == 1 && g_mwLastStyle == 2,
@@ -3498,8 +3532,10 @@ static int containers_mainwindow(void)
     XAPI_EXPECT(XMainWindow_dockWidgetArea(&mw, (XWidget*)&dock1) ==
                     (int)XDockWidgetArea_Left,
                 "XMainWindow restoreState 恢复 dock1 原区域（Qt 同）");
-    XAPI_EXPECT(XMainWindow_restoreState(&mw, NULL, 0),
-                "XMainWindow restoreState(NULL) 视为重置返回 true（头文件口径）");
+    /* [Qt 6.8 对齐 2026-11-26] 空快照（NULL）返回 false 且不动布局
+     * （qmainwindow.cpp:1232-1233 `if (state.isEmpty()) return false;`）。 */
+    XAPI_EXPECT(!XMainWindow_restoreState(&mw, NULL, 0),
+                "XMainWindow restoreState(NULL) 返回 false（Qt 同：空快照即失败）");
     {
         XString* junk = XString_create_utf8("junk-state");
         XAPI_EXPECT(junk && !XMainWindow_restoreState(&mw, junk, 0),
@@ -3529,30 +3565,35 @@ static int containers_mainwindow(void)
                 "XMainWindow setDockNestingEnabled 往返");
     XMainWindow_setDockNestingEnabled(&mw, false);
     XMainWindow_setUnifiedTitleAndToolBarOnMac(&mw, true);
-    XAPI_EXPECT(XMainWindow_unifiedTitleAndToolBarOnMac(&mw),
-                "XMainWindow setUnifiedTitleAndToolBarOnMac 存储位往返");
+    XAPI_EXPECT(!XMainWindow_unifiedTitleAndToolBarOnMac(&mw),
+                "XMainWindow setUnifiedTitleAndToolBarOnMac 非 macOS 不生效（Qt 编译期裁剪：setter 无操作、getter 恒 false）");
     XMainWindow_setUnifiedTitleAndToolBarOnMac(&mw, false);
     XMainWindow_setDocumentMode(&mw, true);
     XAPI_EXPECT(XMainWindow_documentMode(&mw),
                 "XMainWindow setDocumentMode 往返");
     XMainWindow_setDocumentMode(&mw, false);
     /* setTabPosition/tabPosition 逐区语义（对标 Qt：按停靠区掩码写入、
-       按区读取）。 */
+       按区读取）。[2026-11-22 改断言] 四区缺省 South=1
+       （qmainwindowlayout.cpp:2711），旧「未写区=North 0」作废。 */
     XMainWindow_setTabPosition(&mw, (int)XDockWidgetArea_Left, 1);
     XAPI_EXPECT(XMainWindow_tabPosition(&mw, (int)XDockWidgetArea_Left) == 1 &&
-                    XMainWindow_tabPosition(&mw, (int)XDockWidgetArea_Right) == 0,
-                "XMainWindow setTabPosition 逐区写入/读取往返");
+                    XMainWindow_tabPosition(&mw, (int)XDockWidgetArea_Right) == 1,
+                "XMainWindow setTabPosition 逐区写入/读取往返（未写区缺省 South）");
     XMainWindow_setTabPosition(&mw, (int)XDockWidgetArea_Left, 0);
     XMainWindow_setTabShape(&mw, 1);
     XAPI_EXPECT(XMainWindow_tabShape(&mw) == 1,
                 "XMainWindow setTabShape 往返");
     XMainWindow_setTabShape(&mw, 0);
-    /* [Qt 行为对标 2026-10-31] Qt setCorner 校验角位×区域组合，非法组合
-     * 忽略（qmainwindow.cpp:setCorner：TopLeft 只接 Top/Left、TopRight
-     * 只接 Top/Right、BottomLeft 只接 Bottom/Left、BottomRight 只接
-     * Bottom/Right，非法即告警不改布局）。 */
+    /* [Qt 行为对标 2026-10-31 / 缺省改 2026-11-26] Qt setCorner 校验角位×
+     * 区域组合，非法组合忽略（qmainwindow.cpp:setCorner：TopLeft 只接
+     * Top/Left、TopRight 只接 Top/Right、BottomLeft 只接 Bottom/Left、
+     * BottomRight 只接 Bottom/Right，非法即告警不改布局）。新窗缺省角
+     * 为 Top/Top/Bottom/Bottom（qdockarealayout.cpp:2374-2377）⇒ 本段
+     * 以「缺省 Top」为基线断言非法组合不改值。 */
+    XAPI_EXPECT(XMainWindow_corner(&mw, 0) == (int)XDockWidgetArea_Top,
+                "XMainWindow corner 缺省 Top（qdockarealayout.cpp:2374-2377）");
     XMainWindow_setCorner(&mw, 0 /* TopLeft */, (int)XDockWidgetArea_Bottom);
-    XAPI_EXPECT(XMainWindow_corner(&mw, 0) == 0,
+    XAPI_EXPECT(XMainWindow_corner(&mw, 0) == (int)XDockWidgetArea_Top,
                 "XMainWindow setCorner 非法角位×区域组合被忽略（Qt 同）");
     XMainWindow_setCorner(&mw, 0 /* TopLeft */, (int)XDockWidgetArea_Left);
     XAPI_EXPECT(XMainWindow_corner(&mw, 0) == (int)XDockWidgetArea_Left,

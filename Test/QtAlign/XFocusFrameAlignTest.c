@@ -17,10 +17,12 @@
  *
  *             跟随机制与 Qt 同构：`installEventFilter(目标)` 后由
  *             QFocusFrame::eventFilter（qfocusframe.cpp:243-300）处理
- *             Move/Resize（贴合）、Show（update+show）、Hide（hide）、
- *             ParentChange（update）、PaletteChange（setPalette）、
- *             ZOrderChange（raise）。本框架 XWidget_sendEvent 先跑过滤器，
- *             故这些事件同步生效（无轮询定时器）。
+ *             Move/Resize（贴合 + SH_FocusFrame_Mask 环带遮罩）、Show
+ *             （update+show）、Hide（hide）、ParentChange（update）、
+ *             PaletteChange（setPalette）、ZOrderChange（非 above 路径 ⇒
+ *             stackUnder(目标)，qfocusframe.cpp:272-278）。本框架
+ *             XWidget_sendEvent 先跑过滤器，故这些事件同步生效（无轮询
+ *             定时器）。
  * @author     XinYueC 团队
  */
 #include "xq_align.h"
@@ -32,6 +34,27 @@
 #include "XFocusFrame.h"
 #include "XWidget.h"
 #include "XObject.h"
+#include "XVector.h"
+#include "XGeometry.h"
+#include "XEvent.h" /* ZOrderChange 派发（XCoreApplication_sendEvent）。 */
+#include "XCoreApplication.h"
+
+/** @brief 兄弟 Z 序下标（X 的 Z 序 = 父 children 向量下标，越大越靠上）。 */
+static int64_t xq_focusChildIndex(const XWidget* parent, const XWidget* child)
+{
+    const XVector* children;
+    size_t n;
+    size_t i;
+    if (!parent || !child) return -1;
+    children = XObject_children((const XObject*)parent);
+    n = children ? (size_t)XContainer_size_base((const XContainer*)children)
+                 : 0;
+    for (i = 0; i < n; ++i) {
+        XObject* slot = *(XObject**)XVector_at_base(children, (int64_t)i);
+        if ((const XWidget*)slot == child) return (int64_t)i;
+    }
+    return -1;
+}
 
 /** @brief 构造期属性（qfocusframe.cpp:124-129）。 */
 XQ_TEST(XFocusFrame, constructorAttributes)
@@ -76,6 +99,47 @@ XQ_TEST(XFocusFrame, tracksChildWidget)
     XQ_EQ_I64(XWidget_height((XWidget*)frame), 34);
     /* 目标可见且框体落在父控件矩形内 ⇒ 框体显示（不显式隐藏）。 */
     XQ_CHECK(!XWidget_isHidden((XWidget*)frame));
+    /* 非 above 路径：框体压在**目标之下**（qfocusframe.cpp:37-44
+     * `q->stackUnder(widget); q->show();`）——X 的 Z 序 = 父 children
+     * 向量下标（越大越靠上）⇒ frame 下标必须小于 target。 */
+    {
+        int64_t frameIdx = xq_focusChildIndex(host, (const XWidget*)frame);
+        int64_t targetIdx = xq_focusChildIndex(host, target);
+        XQ_CHECK_MSG(frameIdx >= 0 && targetIdx >= 0,
+                     "框体与目标须同为 host 的子控件（frame=%lld target=%lld）",
+                     (long long)frameIdx, (long long)targetIdx);
+        XQ_CHECK_MSG(frameIdx < targetIdx,
+                     "setWidget 后框体须 stackUnder 目标（frame=%lld 应小于 "
+                     "target=%lld；否则框体压在目标之上）",
+                     (long long)frameIdx, (long long)targetIdx);
+    }
+    /* SH_FocusFrame_Mask 环带遮罩（qfocusframe.cpp:68-72 +
+     * qcommonstyle.cpp:5236-5243）：框体矩形 − 内缩 (h,v,w−2h,h−2v)。 */
+    {
+        XRegion got;
+        XQ_CHECK_MSG(XWidget_hasMask((XWidget*)frame),
+                     "updateSize 后框体须带环带遮罩（SH_FocusFrame_Mask）");
+        got = XWidget_mask((XWidget*)frame);
+        XQ_CHECK_MSG(XRegion_contains(&got, 0, 0),
+                     "遮罩须含左上角 (0,0)（框体边带）");
+        XQ_CHECK_MSG(XRegion_contains(&got, 103, 0),
+                     "遮罩须含右上角 (103,0)（框体边带）");
+        XQ_CHECK_MSG(!XRegion_contains(&got, 52, 17),
+                     "遮罩不得含中心点 (52,17)（内缩区被挖空）");
+        XRegion_deinit(&got);
+    }
+    /* 向目标发 ZOrderChange：非 above 路径仍 stackUnder（qfocusframe.cpp:
+     * 272-278），框体保持在目标之下。派发走 XCoreApplication_sendEvent
+     * （先跑事件过滤器，与 Qt QCoreApplication::sendEvent 同口径）。 */
+    {
+        XEvent zev;
+        XEvent_init(&zev, XEVENT_TYPE_Z_ORDER_CHANGE);
+        (void)XCoreApplication_sendEvent((XObject*)target, &zev);
+        XQ_CHECK_MSG(
+            xq_focusChildIndex(host, (const XWidget*)frame) <
+                xq_focusChildIndex(host, target),
+            "ZOrderChange 后框体仍须在目标之下（非 above ⇒ stackUnder）");
+    }
 
     XClassDelete((XClass*)host); /* target 与 frame（已挂到 host）随之释放。 */
 }

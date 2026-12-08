@@ -246,7 +246,13 @@ typedef struct XGraphicsEffectDrawContext
                                QPainter::TextAntialiasing)`（qgraphicsitem.cpp:
                                11114）：否则视图开 Antialiasing/
                                SmoothPixmapTransform 时，挂效果项的源内容与
-                               无效果路径渲染不一致（锯齿/像素化）。 */
+                               无效果路径渲染不一致（锯齿/像素化）。
+                               **填充口径**：图形项源 = `XGraphicsScene_render`
+                               取外层绘制器 `XPainter_renderHints`（W4 起）；
+                               控件源 = `XGraphicsEffect_drawWidget` 取宿主
+                               控件的 `XWidget_paintHints`（2026-11-17 fxhints
+                               补齐——Qt 控件源无控件级 hint API，见 XWidget.h
+                               「绘制渲染提示」段取证）。 */
     float m_devicePixelRatio;  /**< 绘制设备的像素比（对标 Qt
                                QGraphicsItemEffectSourcePrivate::pixmap 里的
                                `info->painter->device()->devicePixelRatio()`，
@@ -699,6 +705,10 @@ void XGraphicsEffect_drawSource(XGraphicsEffect* self, XPainter* painter);
  *                 生长为 sourceRect/destRect；
  *              3. 创建 destRect 尺寸的透明画布，经 Draw 槽位虚分派完成
  *                 效果处理（对标 source→pixmap→draw 管线的 draw 步）；
+ *                 上下文同时携带**宿主控件的绘制提示**
+ *                 （`ctx->m_renderHints = XWidget_paintHints(widget)`，
+ *                 0=不干预），供 `XGraphicsEffect_sourcePixmap_2` 的源
+ *                 位图绘制逐位继承（fxhints 2026-11-17）；
  *              4. 经 XPainter_drawImage 把画布回贴到绘制目标。
  *             任一步无法完成（无绘制目标/源无效/画布分配失败）返回
  *             false，调用方回退常规绘制路径。

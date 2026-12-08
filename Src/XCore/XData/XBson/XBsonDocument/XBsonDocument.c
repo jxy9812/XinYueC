@@ -206,11 +206,16 @@ bool XBsonDocument_insert_keyUtf8_string_ref(XBsonDocument* doc,
                                              XString* strValue)
 {
 	XBsonValue value;
-	if (!doc || !key || !strValue)
-		return false;
+	if (!strValue)
+		return false;   /* NULL 入参不接管（AGENTS.md set/insert*_ref 三态） */
 	memset(&value, 0, sizeof(value));
 	value.type = XBSON_TYPE_STRING;
 	value.data.str = strValue;   /* 指针接管：零分配 */
+	if (!doc || !key) {
+		/* 接管即失所有权 ⇒ 参数非法时的失败也由被调方释放（头注契约）。 */
+		XBsonValue_deinit(&value);
+		return false;
+	}
 	return XBsonDocument_appendRefValue(doc, key, &value);
 }
 
@@ -219,11 +224,15 @@ bool XBsonDocument_insert_keyUtf8_array_ref(XBsonDocument* doc,
                                             XBsonArray* array)
 {
 	XBsonValue value;
-	if (!doc || !key || !array)
-		return false;
+	if (!array)
+		return false;   /* NULL 入参不接管 */
 	memset(&value, 0, sizeof(value));
 	value.type = XBSON_TYPE_ARRAY;
 	value.data.arr = array;      /* 指针接管：零分配 */
+	if (!doc || !key) {
+		XBsonValue_deinit(&value);
+		return false;
+	}
 	return XBsonDocument_appendRefValue(doc, key, &value);
 }
 
@@ -232,11 +241,15 @@ bool XBsonDocument_insert_keyUtf8_document_ref(XBsonDocument* doc,
                                                XBsonDocument* newDoc)
 {
 	XBsonValue value;
-	if (!doc || !key || !newDoc)
-		return false;
+	if (!newDoc)
+		return false;   /* NULL 入参不接管 */
 	memset(&value, 0, sizeof(value));
 	value.type = XBSON_TYPE_DOCUMENT;
 	value.data.doc = newDoc;     /* 指针接管：零分配 */
+	if (!doc || !key) {
+		XBsonValue_deinit(&value);
+		return false;
+	}
 	return XBsonDocument_appendRefValue(doc, key, &value);
 }
 

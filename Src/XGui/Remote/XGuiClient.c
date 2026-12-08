@@ -3674,14 +3674,16 @@ void XGuiClient_setInputForwardingEnabled(XGuiClient* self, bool pointer,
 
 /* ==================== 查询 ==================== */
 
-void XGuiClient_remoteSize(const XGuiClient* self, XSize* out)
+XSize XGuiClient_remoteSize(const XGuiClient* self)
 {
+    /* [按值返回 2026-11-25] 原 void(self, XSize* out)：未连接 ⇒ 0×0。 */
     const XGuiClientPrivate* d;
-    if (!out) return;
-    XSize_init(out, 0, 0);
-    if (!self || !self->m_d) return;
+    XSize out;
+    XSize_init(&out, 0, 0);
+    if (!self || !self->m_d) return out;
     d = (const XGuiClientPrivate*)self->m_d;
-    XSize_init(out, (int)d->m_fbWidth, (int)d->m_fbHeight);
+    XSize_init(&out, (int)d->m_fbWidth, (int)d->m_fbHeight);
+    return out;
 }
 
 int XGuiClient_remoteTitle(const XGuiClient* self, char* buffer, int cap)

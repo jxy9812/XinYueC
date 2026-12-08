@@ -55,9 +55,20 @@
 #if XGUI_ON
 
 #include <stdio.h>
+#include <string.h> /* strncmp：_q_platform_ 动态属性前缀判定（对标 Qt qstrncmp） */
 #include <math.h> /* DPR 逻辑↔设备矩形映射的 floorf（XBackingStore.c 同款） */
 #include "XWidget.h"
 #include "XMemory.h"
+/* 场景图代理回读 / 原生窗口嵌入容器（2026-11-23）：
+ * 仅本 .c 内部 include 完整类型，公共头 XWidget.h 只前向声明，避免头文件互含。 */
+#include "XVariant.h"
+#include "XString.h"
+#if XPAINTER_PATH_ON
+#include "XGraphicsProxyWidget.h" /* 控件析构时反通知代理清悬空回指（自愈）。 */
+#endif /* XPAINTER_PATH_ON */
+#if XWINDOW_ON
+#include "XWindowContainer.h"
+#endif /* XWINDOW_ON */
 
 #include "XAlgorithm.h"
 #include "XWidget_Protected.h"
@@ -84,6 +95,10 @@
 #include "XByteArray.h"
 #endif /* XByteArray_ON */
 #include "XStringUtils.h"
+#include "XHoverEvent.h" /* 悬停事件族（HoverEnter/Leave/Move）：指针移动的
+                          * WA_Hover 父链扇出与顶层 LEAVE 伴生事件。
+                          * 不随 XWINDOWEVENT_ON 裁剪——桥接窗口的 LEAVE
+                          * 分支（VXWidgetWindow_event）恒编译。 */
 #if XSCREEN_ON
 #include "XScreen.h"      /* 屏幕归属（对标 QWidget::screen 的主屏幕回落）。 */
 #endif /* XSCREEN_ON */
@@ -206,6 +221,20 @@ static int g_paintDispatching = 0;
  * 之外）一律按「像素可能已陈旧」保守处理，见 addDirtyRegion 的抑制分支与
  * g_paintCoveredDirty 注。 */
 static const XWidget* g_paintDispatchWidget = NULL;
+
+/* [effect 源提示继承 2026-11-17 / fxhints] paintTree 派发某控件 paintEvent
+ * 期间置为该控件的 m_paintHints（0=不干预），派发返回即复原（同帧嵌套
+ * 派发栈式保存）。消费方：
+ *   ① 框架自有绘制器（XWidget_drawContentCached 的缓存绘制器）经
+ *      XWidget_applyPaintHints 逐位应用；
+ *   ② 控件自建绘制器经 XWidget_currentPaintHints 取值后同一助手应用
+ *      （Qt 无 QWidget 级提示，控件在 paintEvent 内就地设定——本环境
+ *      变量把"声明集合"变成绘制期可读事实，控件无需自存副本）；
+ *   ③ 效果控件源取源：XGraphicsEffect_drawWidget 读 m_paintHints 填
+ *      ctx->m_renderHints（与图形项源 qgraphicsitem.cpp:11114 同口径）。
+ * 不用线程局部：XGui 的绘制闭环单线程（paintTree 同步派发），与
+ * g_paintDispatchWidget/g_paintTargetImage 同款全局。 */
+static uint32_t g_paintHints = 0u;
 
 /* [绘制期抑制的重投计数 2026-10-26 回归根修] 上游 2026-10-25 的绘制期
  * 抑制门与 flush 尾部的重投条件互相抵消，导致绘制期产生的脏区**永久
@@ -432,6 +461,85 @@ static int g_touchLastTapEndY = 0;
 /* 应用模态控件（对标 QApplication 模态登记；经 XWidget_Protected.h
  * 供 XDialog/XApplication 读写，VXWidgetWindow_event 做输入拦截）。 */
 static XWidget* g_applicationModalWidget = NULL;
+/* 【WindowModal 在册表 2026-11-24 偏差收口批】窗形态控件生效可见且
+ * windowModality==WindowModal 时在册（对标 Qt
+ * QGuiApplicationPrivate::modalWindowList）。消费方只有
+ * XWidget_modalityBlockingTopFor 单源谓词——应用模态缺位时按 Qt
+ * isWindowBlocked 的 WindowModal 口径给输入门（VXWidgetWindow_event /
+ * XWindowSystemInterface 悬停门）供阻断窗口。 */
+#define XWIDGET_WINDOW_MODAL_MAX 16
+static XWidget* g_windowModalWidgets[XWIDGET_WINDOW_MODAL_MAX];
+static int g_windowModalCount = 0;
+
+/** @brief WindowModal 窗入册（幂等；满员静默拒——16 个并发窗口模态
+ *         对话框远超真实场景，满员时新对话框退化为不阻断的旧口径）。 */
+static void xwidget_windowModalRegister(XWidget* w)
+{
+    int i;
+    if (!w) return;
+    for (i = 0; i < g_windowModalCount; ++i)
+        if (g_windowModalWidgets[i] == w) return;
+    if (g_windowModalCount >= XWIDGET_WINDOW_MODAL_MAX) return;
+    g_windowModalWidgets[g_windowModalCount++] = w;
+}
+
+/** @brief WindowModal 突出册（幂等；析构/隐藏/模态改档共用）。 */
+static void xwidget_windowModalUnregister(XWidget* w)
+{
+    int i;
+    int j;
+    if (!w) return;
+    for (i = 0; i < g_windowModalCount; ++i) {
+        if (g_windowModalWidgets[i] == w) {
+            for (j = i; j < g_windowModalCount - 1; ++j)
+                g_windowModalWidgets[j] = g_windowModalWidgets[j + 1];
+            g_windowModalWidgets[--g_windowModalCount] = NULL;
+            return;
+        }
+    }
+}
+
+/** @brief 模态阻断单源谓词（对标 QGuiApplicationPrivate::isWindowBlocked
+ *         的 blockingWindow 返回形态）。
+ *  @details 返回阻断 top 的模态窗口，不阻断返回 NULL。应用模态优先
+ *           （Qt 同序：modalWindowList 首个 ApplicationModal 压一切）；
+ *           缺位时按 WindowModal 口径——阻断窗口 = m 的父窗子树内但
+ *           非 m 子树（Qt 文档：「blocks its parent window, all its
+ *           ancestors, and all their children」；m 自身与 m 的后代
+ *           不阻断，异根孤窗不阻断）。Popup 豁免与既有门序留在各门
+ *           调用点（历史口径不动）。2026-11-24 GAP 收口：此前
+ *           WindowModal 只是存储位，open()/setModal 全靠应用模态门
+ *           兜底 ⇒ 无关顶层窗一并被堵（表 A「XDialog::open」偏差）。 */
+XWidget* XWidget_modalityBlockingTopFor(XWidget* top)
+{
+    XWidget* am;
+    XWidget* amt;
+    int i;
+    if (!top) return NULL;
+    /* 应用模态优先：阻断除模态顶层自身外的一切（既有口径不变）。 */
+    am = g_applicationModalWidget;
+    if (am) {
+        amt = am->m_isWindow ? am : XWidget_topLevelWidget(am);
+        return (amt && amt != top) ? amt : NULL;
+    }
+    for (i = g_windowModalCount - 1; i >= 0; --i) {
+        XWidget* m = g_windowModalWidgets[i];
+        XWidget* pw;
+        XWidget* mp;
+        bool inParent;
+        bool inModal;
+        if (!m || m == top) continue;
+        pw = XWidget_parentWidget(m);
+        mp = pw ? XWidget_topLevelWidget(pw) : NULL;
+        if (!mp) continue; /* 无父窗可断 ⇒ 不阻断任何窗（Qt 同：根窗的
+                              WindowModal 只挡自身子树外——空集）。 */
+        inParent = (mp == top) || XWidget_isAncestorOf(mp, top);
+        inModal = XWidget_isAncestorOf(m, top);
+        if (inParent && !inModal) return m;
+    }
+    return NULL;
+}
+
 /** @brief 模块静态键盘抓取控件（对标 QApplication::keyboardGrabber）。 */
 static XWidget* g_keyboardGrabWidget = NULL;
 
@@ -530,14 +638,22 @@ static void XWidget_paintTree(XWidget* top, const XRegion* topRegion);
 static void xwidget_paintTreeRec(XWidget* widget, const XRegion* region);
 /* 子树离屏绘制核（定义见「控件快照与离屏渲染」段）：静态层重建复用其
    重定向语义（paintEvent 经 XWidget_paintImage/paintOffset 自动落到目标
-   画布），声明提前供 paintTreeRec 的静态层路径使用。 */
+   画布），声明提前供 paintTreeRec 的静态层路径使用。flags 为 Qt
+   RenderFlags 位组合，登记到重定向根控件的 m_offscreenFlags；
+   windowBackgroundFill 区分「公开 render 入口」（true，DrawWindowBackground
+   可回填 Window 底）与「内部取图」（false：静态层画布/效果源快照不得
+   把窗口背景烘进中间画布）。 */
 static bool xwidget_renderSubtree(XWidget* self, XImage* target,
-                                  int originX, int originY);
+                                  int originX, int originY,
+                                  XWidgetRenderFlags flags,
+                                  bool windowBackgroundFill);
 /* 带目标设备裁剪的变体（静态层增量重建：只重画失效矩形，矩形外像素不得
    被触碰；定义见「控件快照与离屏渲染」段）。 */
 static bool xwidget_renderSubtreeRegion(XWidget* self, XImage* target,
                                         int originX, int originY,
-                                        const XRect* deviceClip);
+                                        const XRect* deviceClip,
+                                        XWidgetRenderFlags flags,
+                                        bool windowBackgroundFill);
 static bool xwidget_drawWithGraphicsEffect(XWidget* widget,
                                            const XRegion* paintRegion);
 static bool xwidget_focusNextPrevChild(XWidget* self, bool next);
@@ -863,6 +979,11 @@ static void XWidget_freeString(XString** slot)
         *slot = NULL;
     }
 }
+
+/** @brief 标题/图标文本的 "[*]" 占位符展开（定义见 setWindowTitle 前；
+ *         建窗期图标文本补推（XWidget_createWindow）先行使用）。 */
+static XString* xwidget_applyModifiedMarker(XWidget* self,
+                                            const XString* title);
 
 /** @brief 判断控件是否真正可见（对标 QWidget::isVisible 的生效语义）。 */
 static bool XWidget_effectiveVisible(const XWidget* self)
@@ -1335,6 +1456,47 @@ static const XWidget* xwidget_redirectRoot(const XWidget* self)
 }
 
 /**
+ * @brief 取重定向根的 RenderFlags（XWidget_render_3/device 的显式 flags；
+ *        其余入口按 Qt 缺省）。
+ * @details 由 xwidget_paintTreeRec 在已取到 xwidget_redirectRoot 后读取，
+ *          供其区分「本控件是重定向根（自身遮罩按 IgnoreMask、子控件按
+ *          DrawChildren）」与「本控件是重定向根的后代（遮罩恒生效）」。
+ *          嵌套 render/grab 时内层 flags 生效——与 m_offscreenTarget 的
+ *          嵌套保存/恢复语义一致。
+ * @param      redirectRoot xwidget_redirectRoot 的返回值；可为 NULL。
+ * @return     重定向根的 flags；无重定向返回 0（无绘制影响：无重定向时
+ *             paintTreeRec 不走这些分支）。
+ */
+static XWidgetRenderFlags xwidget_redirectFlags(const XWidget* redirectRoot)
+{
+    return redirectRoot ? redirectRoot->m_offscreenFlags : 0u;
+}
+
+/** @brief Qt QWidget::render/grab 的缺省 RenderFlags（DrawWindowBackground
+ *         | DrawChildren；qwidget.cpp:5724-5727 只在这些位置位时分别映射
+ *         DrawAsRoot / DrawRecursive）。 */
+#define XWIDGET_RENDER_FLAGS_DEFAULT \
+    ((XWidgetRenderFlags)(XWidgetRenderFlag_DrawWindowBackground | \
+                          XWidgetRenderFlag_DrawChildren))
+/** @brief Qt QWidget::grab 的 RenderFlags（qwidget.cpp:5246：缺省三件套 +
+ *         IgnoreMask）。 */
+#define XWIDGET_RENDER_FLAGS_GRAB \
+    ((XWidgetRenderFlags)(XWIDGET_RENDER_FLAGS_DEFAULT | \
+                          XWidgetRenderFlag_IgnoreMask))
+/** @brief 内部位：本次离屏重定向**允许**按 DrawWindowBackground 回填
+ *         Window 底（只写进 m_offscreenFlags，无公开 getter）。
+ * @details 对标 Qt QWidgetPrivate::drawWidget 的 paintBackground 调用点
+ *          （qwidget.cpp:2288-2303）：只有 render/grab 这类**公开入口**才把
+ *          DrawWindowBackground 映射为 DrawAsRoot（qwidget.cpp:5724-5725），
+ *          且只对传入的根控件生效（递归子控件时 `flags & ~DrawAsRoot`，
+ *          qwidget.cpp:5655）。X 侧由此位区分「公开 render 入口的重定向根」
+ *          与内部取图（静态层画布=子树输出 over 透明、效果源快照=Qt
+ *          pixmap() 口径）——后者不置位，语义同 Qt 的 DrawChildren-only
+ *          取源，不受 DrawWindowBackground 影响。
+ *          0x80000000 不在公开 XWidgetRenderFlag 值域（0x01/0x02/0x04）内。 */
+#define XWIDGET_RENDER_FLAG_INTERNAL_FILL_WINDOW 0x80000000u
+
+/**
  * @brief 经典后备存储绘制偏移（accumulateOffset 减去后备存储绘制原点）。
  * @details XWidget_paintOffset 的历史语义。XWidget_render/XWidget_grab
  *          引入离屏重定向后，绘制期取偏移须走重定向分支；而 update() 折算
@@ -1458,6 +1620,97 @@ static void xwidget_adjustPositionOnFirstShow(XWidget* top)
 #endif
 }
 
+/* ==================== _q_platform_ 动态属性转发 ==================== */
+
+/** @brief 平台属性前缀（对标 Qt 6.8 qwidget.cpp:1297 / :9405 的
+ *         "`_q_platform_`"，qstrncmp 比较前 12 字节）。 */
+#define XWIDGET_PLATFORM_PROPERTY_PREFIX "_q_platform_"
+/** @brief 平台属性前缀比较长度（Qt 两处硬编码 12）。 */
+#define XWIDGET_PLATFORM_PROPERTY_PREFIX_LEN 12
+
+/** @brief 是否为平台属性名（对标 Qt `!qstrncmp(name, "_q_platform_", 12)`）。
+ *  @param nameUtf8 UTF-8 属性名；NULL（含 XString 空串经 toUtf8 归一成
+ *         NULL 的情形）返回 false。 */
+static bool xwidget_isPlatformPropertyName(const char* nameUtf8)
+{
+    return nameUtf8 != NULL &&
+           strncmp(nameUtf8, XWIDGET_PLATFORM_PROPERTY_PREFIX,
+                   XWIDGET_PLATFORM_PROPERTY_PREFIX_LEN) == 0;
+}
+
+/** @brief 把控件上的一条 `_q_platform_*` 动态属性同步到原生窗口对象。
+ *  @param self     源控件（动态属性的持有者）。
+ *  @param window   目标窗口对象（XWidgetWindow，XWindow→XObject 派生，
+ *                  动态属性表即 Qt 的 QWindow::setProperty 落点）。
+ *  @param nameUtf8 属性名（UTF-8）；非平台前缀直接返回。
+ *
+ *  @details 对标 Qt 6.8 qwidget.cpp:9406 `windowHandle()->setProperty(
+ *           propName, property(propName))`：
+ *           - 控件侧**有值**⇒ 造一份值副本写到窗口对象（`XObject_setProperty`
+ *             无条件接管 value 所有权，直接交出控件借用的 XVariant* 会双释放
+ *             ——XObject.h「所有权与返回值解耦」契约）；
+ *           - 控件侧**无值**（`setProperty(name, NULL)` 删除后的事件）⇒
+ *             传 NULL 删除窗口对象上的同名属性（Qt 侧 `property()` 返回
+ *             无效 QVariant，QObject::setProperty 语义即删除）。
+ *          调用点只在本文件的建窗/事件两处，属内部工具，故 static。 */
+static void xwidget_forwardPlatformProperty(XWidget* self, XWindow* window,
+                                            const char* nameUtf8)
+{
+    XString key;
+    XVariant* borrowed = NULL;
+    XVariant* value = NULL;
+    if (!self || !window || !xwidget_isPlatformPropertyName(nameUtf8))
+        return;
+    XString_init(&key);
+    if (!XString_assign_utf8(&key, nameUtf8)) {
+        XClassDeinit((XClass*)&key);
+        return;
+    }
+    borrowed = XObject_property_const((const XObject*)self, &key);
+    if (borrowed) {
+        value = XVariant_create_copy(borrowed);
+        /* 值副本分配失败（OOM）⇒ 跳过本条，**不得**把「拷贝失败」退化
+         * 成「删除窗口对象上的属性」（value==NULL 是删除语义）。 */
+        if (!value) {
+            XClassDeinit((XClass*)&key);
+            return;
+        }
+    }
+    /* value 为 NULL 时即「删除窗口对象上的同名属性」；所有权总由
+     * XObject_setProperty 接管，本函数不再释放。 */
+    (void)XObject_setProperty((XObject*)window, &key, value);
+    XClassDeinit((XClass*)&key);
+}
+
+/** @brief 建窗时批量转发 `_q_platform_*` 动态属性（Qt create() 的同款循环）。
+ *  @param top   顶层控件。
+ *  @param window 新建的桥接窗口对象。
+ *  @note 取借用名表（`_const`）而非 Qt 的按值 `dynamicPropertyNames()`：
+ *        循环体只写**窗口对象**的属性表，源控件的名表不会被改动，
+ *        借用遍历无迭代器失效风险。 */
+static void xwidget_forwardPlatformPropertiesOnCreate(XWidget* top,
+                                                      XWindow* window)
+{
+    const XVector* names;
+    size_t i;
+    size_t n;
+    if (!top || !window)
+        return;
+    names = XObject_dynamicPropertyNames_const((const XObject*)top);
+    if (!names)
+        return;
+    n = XContainer_size_base((const XContainer*)names);
+    for (i = 0; i < n; ++i) {
+        XString** namePtr = (XString**)XContainerDataAddr(names);
+        const char* nameUtf8;
+        if (!namePtr[i])
+            continue;
+        nameUtf8 = XString_toUtf8(namePtr[i]);
+        if (xwidget_isPlatformPropertyName(nameUtf8))
+            xwidget_forwardPlatformProperty(top, window, nameUtf8);
+    }
+}
+
 /** @brief 创建并登记顶层桥接窗口（惰性；窗口对象由本控件拥有）。 */
 static XWidgetWindow* XWidget_createWindow(XWidget* top)
 {
@@ -1475,6 +1728,14 @@ static XWidgetWindow* XWidget_createWindow(XWidget* top)
     win->m_widget = top;
     top->m_windowHandle = win;
 
+    /* 对标 Qt 6.8 QWidgetPrivate::create()（qwidget.cpp:1296-1299）：原生
+     * 窗口对象就绪后，把控件上所有 `_q_platform_` 前缀的动态属性逐个拷到
+     * 窗口对象（`win->setProperty(name, q->property(name))`）。Qt 在建平台
+     * 窗（win->create()）之前做；本框架对标同序——建窗函数内尚未调用
+     * XWindow_winId，平台后端首次创建原生窗时属性已就位。值由窗口对象
+     * 另行接管（副本），控件侧属性保持原样。 */
+    xwidget_forwardPlatformPropertiesOnCreate(top, (XWindow*)win);
+
     window = (XWindow*)win;
     XWindow_setFlags(window, (XWindowFlags)top->m_windowFlags);
 #if XWIDGET_ON && XWINDOW_ON && XSTYLE_ON && XWINDOWEVENT_ON
@@ -1486,6 +1747,17 @@ static XWidgetWindow* XWidget_createWindow(XWidget* top)
 #endif
     if (top->m_windowTitle)
         XWindow_setTitle(window, top->m_windowTitle);
+    /* 图标文本补推（对标 Qt 6.8 qwidget.cpp:1233-1234：create 时把已存的
+       iconText 经 setWindowIconText_helper 展开 [*] 后落平台）。展开与
+       标题同源（xwidget_applyModifiedMarker 对标 qt_setWindowTitle_
+       helperHelper，qwidget.cpp:6072-6077）。空文本跳过——清空语义由
+       显式 setWindowIconText 触发。 */
+    if (top->m_windowIconText) {
+        XString* marked = xwidget_applyModifiedMarker(top,
+                                                      top->m_windowIconText);
+        XWindow_setIconText(window, marked ? marked : top->m_windowIconText);
+        XWidget_freeString(&marked);
+    }
     XWindow_setIcon(window, &top->m_icon);
     if (top->m_windowFilePath)
         XWindow_setFilePath(window, top->m_windowFilePath);
@@ -1668,7 +1940,20 @@ static void XWidget_clearFocusBase(XWidget* self, XFocusReason reason)
         XWidget_sendEvent(self, &aboutToChange);
     }
     XFocusEvent_init(&event, XEVENT_TYPE_FOCUS_OUT, reason);
-    XWidget_event_base(self, (XEvent*)&event);
+    /* 〔2026-11-21 对齐 Qt〕焦点事件也走 `XWidget_sendEvent`（**过滤器链先生效**），
+     * 不再直投 `XWidget_event_base`。Qt 里所有事件都经
+     * `QCoreApplication::notify` ⇒ 事件过滤器**先于**控件自身处理看到 FocusIn/
+     * FocusOut（qcoreapplication.cpp 的 notify 派发次序）；本框架此前焦点事件
+     * 绕过过滤器，导致两个真实后果：
+     *   ① 焦点代理的**宿主**看不见代理的失焦 ⇒ 无法在失焦时结算
+     *      （`XAbstractSpinBox` 的「未编辑失焦也要发 editingFinished」正是靠
+     *      过滤器实现——直投实现时该分支全不可达，实测 0 次）；
+     *   ② `XDateTimeEdit` 事件过滤器里的 `FOCUS_IN` 分支（程序性/Tab 获焦时
+     *      全选 + 弹数字键盘）**是死代码**，从未执行。
+     * 安全性：现有过滤器对焦点事件一律返回 false（XDateTimeEdit 与
+     * XAbstractSpinBox 均在处理完后放行），故控件自身的 focusOutEvent 仍照常执行。
+     * 同批把上面的 FOCUS_IN 派发点也一并改（见 XWidget_setFocus 路径）。 */
+    XWidget_sendEvent(self, (XEvent*)&event);
     XClassDeinit(&event);
 #else
     if (!self || g_focusWidget != self) return;
@@ -2904,6 +3189,116 @@ static bool XWidget_dispatchDragDropEvent(XWidget* top, XEvent* event)
     return false;
 }
 
+/* ==================== 悬停上溯（指针移动的 WA_Hover 父链扇出） ==================== */
+
+/**
+ * @brief 悬停事件族的弹层门（对标 Qt 6.8.3 `qapplication.cpp:2091-2093` /
+ *        `:2112-2113` / `:2796-2797` 的
+ *        `!QApplication::activePopupWidget() ||
+ *         QApplication::activePopupWidget() == w->window()`）。
+ * @details 存在激活弹层时，悬停事件只投给弹层自身窗口内的控件——弹层
+ *          之下窗口的控件不得因指针扫过而点亮（Qt 同款门；ENTER/LEAVE
+ *          本身不受此门约束，门只加在 Hover* 伴生事件上）。
+ * @param  self 目标控件；NULL 返回 true（无门可加）。
+ * @return 允许投递悬停事件返回 true。
+ */
+static bool xwidget_hoverPopupAllows(const XWidget* self)
+{
+#if XAPPLICATION_ON && XGUIAPPLICATION_ON
+    XWidget* popup;
+    if (!self) return true;
+    popup = XApplication_activePopupWidget();
+    if (!popup) return true;
+    return XWidget_topLevelWidget((const XWidget*)self) ==
+           XWidget_topLevelWidget(popup);
+#else
+    (void)self;
+    return true;
+#endif /* XAPPLICATION_ON && XGUIAPPLICATION_ON */
+}
+
+/**
+ * @brief 指针移动后沿接收者父链向声明 WA_Hover 的控件扇出 HoverMove。
+ * @details 对齐 Qt 6.8 的悬停上溯唯一生成点——`QApplicationPrivate::
+ *          processMouseEvent` 在 MouseMove 投递之后、以**同一接收者链**
+ *          为范围再走一趟（`qapplication.cpp:2788-2806`）：
+ *          `w = receiver; while (w) { if (w->testAttribute(Qt::WA_Hover) &&
+ *          popupOk) notify_helper(w, QHoverEvent(HoverMove, ..., local));
+ *          if (w->isWindow() || w->testAttribute(Qt::WA_NoMousePropagation))
+ *          break; relpos += w->pos(); w = w->parentWidget(); }`。
+ *          本框架此前只在控件的 ENTER/MOUSE_MOVE 槽里各自取坐标（组合框/
+ *          微调框/滚动条的兜底口径），指针进入内嵌行编辑后父控件收不到
+ *          任何带坐标通知 ⇒ 祖先的悬停子控件高亮滞留（B3 批登记的框架级
+ *          缺口）。此处按 Qt 原文补齐：**单趟**父链走查（O(深度)，每链
+ *          元素只做一次属性判定与一次事件投递，不做任何子树扫描，与 Qt
+ *          同构；不存在按控件重复扫描的 O(深树) 路径）。
+ *          局部坐标按父链**增量**换算（`local += child->m_windowRect`，
+ *          与 Qt 的 `relpos += w->pos()` 同构），不在每级重算累计偏移。
+ * @param target  本次移动的命中靶（childAt 结果；可为透明靶，需先上溯）。
+ * @param top     派发顶层（局部坐标原点）。
+ * @param topLocal 指针的顶层局部坐标（与 MOUSE_MOVE 派发同一份）。
+ * @param source  源 MOUSE_MOVE 事件（取全局坐标与修饰键）。
+ * @note 与 Qt 的接收者口径差异：Qt 的 receiver 已由命中测试跳过
+ *       WA_TransparentForMouseEvents（`qwidgetwindow.cpp` 接收者循环），
+ *       X 的 childAt 返回透明靶后由派发循环跳过投递，故这里同样先上溯到
+ *       首个非透明控件再开始扇出。
+ */
+static void xwidget_dispatchHoverMove(XWidget* target, XWidget* top,
+                                      const XPoint* topLocal,
+                                      const XEvent* source)
+{
+    XWidget* w = target;
+    XPoint local;
+    XPoint receiverLocal;
+    XPoint global;
+    XPoint oldOffset;
+    XKeyboardModifiers modifiers;
+    if (!top || !topLocal || !source) return;
+    /* 与派发循环同口径：透明靶不接收指针事件，首个非透明接收者才是
+     * Qt 意义上的 receiver。 */
+    while (w && XWidget_attrTest(&w->m_attributes,
+                                 XWidgetAttribute_TransparentForMouseEvents)) {
+        if (w == top) return;
+        w = XWidget_parentWidget(w);
+    }
+    if (!w) return;
+    modifiers = XMouseEvent_modifiers((const XMouseEvent*)source);
+    global = XMouseEvent_globalPosition((const XMouseEvent*)source);
+    oldOffset = XWidget_accumulateOffset(w);
+    local.x = topLocal->x - oldOffset.x;
+    local.y = topLocal->y - oldOffset.y;
+    /* Qt 的 oldPos 槽传 `relpos - diff`（= receiver 局部坐标）且对链上
+     * 每个控件都相同（qapplication.cpp:2794/2799），此处同口径。 */
+    receiverLocal = local;
+    while (w) {
+        if (XWidget_attrTest(&w->m_attributes, XWidgetAttribute_Hover) &&
+            xwidget_hoverPopupAllows(w)) {
+            XHoverEvent* hover = XHoverEvent_create_ex(
+                XCLASS_DEFAULT_MEMORY_TYPE, XEVENT_TYPE_HOVER_MOVE, &local,
+                &global, &receiverLocal, modifiers);
+            if (hover) {
+                XWidget_sendEvent(w, (XEvent*)hover);
+                XClassDelete((XEvent*)hover);
+            }
+        }
+        /* Qt：处理完当前控件后遇到窗口或不向父传播位即停（窗口自身已
+         * 收到 HoverMove）。 */
+        if (w->m_isWindow ||
+            XWidget_attrTest(&w->m_attributes,
+                             XWidgetAttribute_NoMousePropagation))
+            break;
+        {
+            XWidget* child = w;
+            w = XWidget_parentWidget(w);
+            if (!w) break;
+            /* 父链增量换算（子矩形原点即子在父系中的位置，与
+             * XWidget_accumulateOffset 的逐级求和同源）。 */
+            local.x += child->m_windowRect.x;
+            local.y += child->m_windowRect.y;
+        }
+    }
+}
+
 static bool XWidget_dispatchPointerEvent(XWidget* top, XEvent* event)
 {
     XWidget* target;
@@ -2912,6 +3307,7 @@ static bool XWidget_dispatchPointerEvent(XWidget* top, XEvent* event)
     XPoint logical;
 #endif
     XWidget* w;
+    bool accepted = false;
     if (!top || !event) return false;
     if (XWidget_attrTest(&top->m_attributes, XWidgetAttribute_TransparentForMouseEvents))
         return false;
@@ -2922,15 +3318,15 @@ static bool XWidget_dispatchPointerEvent(XWidget* top, XEvent* event)
      * 映射回逻辑窗口坐标再进入命中，与渲染正变换 painterViewTransform
      * 共用 XPainter 的同一比例存储与公式（mapViewportToWindow_static，
      * XPainter_setViewTransform_static 喂入）。鼠标/滚轮/ENTER 及悬停
-     * 合成均经本入口，一处改动覆盖全通道；未激活时本调用恒等返回
-     * false，pos 原样保留（与既有 1:1 链逐位一致）。逆映射只在顶层
-     * 入口做一次：子控件局部坐标仍由下方父链纯减法得到，沿父链不再
-     * 重复除法。置回事件位置供装饰拦截（XWindowDecoration_handlePointer）
-     * 与抓取改道读取同一逻辑坐标。 */
-    if (XPainter_mapViewportToWindow_static(&pos, &logical)) {
-        pos = logical;
-        XWidget_eventSetPosition(event, &pos);
-    }
+     * 合成均经本入口，一处改动覆盖全通道；未激活时本调用返回**恒等点**
+     * （返回值 == 输入）——[按值返回 2026-11-25] 原 bool 已随出参入口删除，
+     * 这里无条件置回，取到的仍是同一逻辑坐标（恒等即原值，逐位一致）。
+     * 逆映射只在顶层入口做一次：子控件局部坐标仍由下方父链纯减法得到，
+     * 沿父链不再重复除法。置回事件位置供装饰拦截
+     * （XWindowDecoration_handlePointer）与抓取改道读取同一逻辑坐标。 */
+    logical = XPainter_mapViewportToWindow_static(&pos);
+    pos = logical;
+    XWidget_eventSetPosition(event, &pos);
 #endif
     {
         /* 跨顶层改道的生效抓取者：控件级抓取优先（Qt grabMouse 语义），
@@ -3119,12 +3515,24 @@ static bool XWidget_dispatchPointerEvent(XWidget* top, XEvent* event)
             if (XEvent_type(event) == XEVENT_TYPE_ENTER && w == target)
                 XWindowSystemInterface_setHoverTarget(w);
 #endif
-            if (XEvent_isAccepted(event)) return true;
+            if (XEvent_isAccepted(event)) {
+                accepted = true;
+                break;
+            }
             if (XWidget_attrTest(&w->m_attributes, XWidgetAttribute_NoMousePropagation)) break;
         }
         if (w == top) break;
         w = XWidget_parentWidget(w);
     }
+    /* 悬停上溯（对标 Qt 6.8.3 qapplication.cpp:2788-2806）：MouseMove
+     * 投递之后沿同一接收者父链，给每个声明 WA_Hover 的控件补发带坐标的
+     * HoverMove——指针落在内嵌行编辑等深层子控件上时，组合框/微调框/
+     * 滚动条等祖先仍能拿到悬停更新（详见 xwidget_dispatchHoverMove 注）。
+     * 只对 MOUSE_MOVE 生效（Qt 同款）；不受事件接受位影响（Qt 亦然——
+     * hover 扇出在接收者循环之外，按链投递）。 */
+    if (XEvent_type(event) == XEVENT_TYPE_MOUSE_MOVE)
+        xwidget_dispatchHoverMove(target, top, &pos, event);
+    if (accepted) return true;
 #if XWINDOWEVENT_ON
     /* 对标 Qt：右键按下未被接受时合成上下文菜单事件，发给命中控件
        （QGuiApplicationPrivate::processMouseEvent 在 press 未接受且
@@ -3514,6 +3922,19 @@ static bool xwidget_touchGestureNotify(XWidget* top, int gestureType,
     drag->m_lastPosition = *topLocal;
     drag->m_startPosition = *topLocal;
     if (globalPos) drag->m_globalPosition = *globalPos;
+    /* 【认领判定根修 2026-11-21】缺省「**未认领**」：XEvent 缺省已接受
+     *   （对标 Qt 6.8 QEvent::m_accept = true，qcoreevent.h:344），若不
+     *   先置忽略位，则命中控件只要**覆写** TouchDragEvent 槽而未显式
+     *   ignore（生产控件普遍如此：XAbstractScrollArea 的非认领分支直接
+     *   return、XVirtualKeyboard 的非认领分支同样），事件仍停在「已接受」
+     *   态 ⇒ dispatchPointerEvent 首个命中控件即 break ⇒ 判定为「已认领」
+     *   ⇒ 双击不合成 DBL_CLICK、拖动走左键按住仿真而非滚轮、长按不合成
+     *   右键（2026-11-21 实测：多点触摸 4.2/4.3/4.4 与虚拟键盘 ⑦.9 二拍
+     *   全灭）。
+     *   先 ignore ⇒ 只有控件**显式 accept** 才算认领——与 Qt「控件事件
+     *   槽默认 ignore、认领方显式 accept」同款（qwidget.cpp:9532-9534
+     *   QWidget::mousePressEvent 首行 event->ignore()）。 */
+    XEvent_ignore((XEvent*)drag);
     accepted = XWidget_dispatchPointerEvent(top, (XEvent*)drag);
     if (accepted && dragModeOut)
         *dragModeOut = XGestureEvent_dragMode(drag);
@@ -4751,7 +5172,7 @@ static bool VXWidgetWindow_event(XWidgetWindow* self, XEvent* event)
        且点击外部无法收层（弹层僵尸化，实测 :120 页6 复现）。弹层关闭
        经 hidePopup 焦点回交宿主（XComboBox_hidePopup_base），模态语义
        不受损。 */
-    if (g_applicationModalWidget) {
+    if (g_applicationModalWidget || g_windowModalCount > 0) {
         static const XEventType inputTypes[] = {
             XEVENT_TYPE_MOUSE_BUTTON_PRESS, XEVENT_TYPE_MOUSE_BUTTON_RELEASE,
             XEVENT_TYPE_MOUSE_BUTTON_DBL_CLICK, XEVENT_TYPE_MOUSE_MOVE,
@@ -4767,9 +5188,11 @@ static bool VXWidgetWindow_event(XWidgetWindow* self, XEvent* event)
         size_t ti;
         for (ti = 0; ti < sizeof(inputTypes) / sizeof(inputTypes[0]); ++ti) {
             if (type == inputTypes[ti]) {
-                XWidget* modalTop =
-                    XWidget_topLevel(g_applicationModalWidget);
-                if (modalTop != top && !XWidget_topIsPopup(top)) {
+                /* 【2026-11-24 窗口模态收口】阻断单源谓词：应用模态
+                   优先（原口径不变），缺位时按 WindowModal 在册表
+                   （阻断父窗子树内非模态子树；自身/后代/异根豁免）。 */
+                XWidget* modalTop = XWidget_modalityBlockingTopFor(top);
+                if (modalTop && !XWidget_topIsPopup(top)) {
                     XEvent_accept(event);
                     return true;
                 }
@@ -4874,6 +5297,25 @@ static bool VXWidgetWindow_event(XWidgetWindow* self, XEvent* event)
          * 消失——见 XWidget_clearUnderMouseRepaintHover 注）。 */
         XWidget_clearUnderMouseRepaintHover(top);
         XWidget_sendEvent(top, event);
+        /* HoverLeave 伴生（对标 Qt 6.8.3 qapplication.cpp:2086-2098：
+         * dispatchEnterLeave 对链上每个 WA_Hover 控件在 LEAVE 之后补发
+         * HoverLeave，位置 (-1,-1)、旧位置为离开点局部坐标）。链内
+         * 其它控件由 XWindowSystemInterface_handleLeaveEvent 的旧靶链
+         * 派发（含各自 HoverLeave，且 stopAtWindow 跳过顶层避免重复
+         * LEAVE）；顶层自身的 HoverLeave 由本分支补齐。全局坐标未知
+         * （窗口 LEAVE 事件无负载），按 (0,0) 退化——消费者只读局部
+         * 坐标 (-1,-1)，与 Qt 的语义一致。 */
+        if (XWidget_attrTest(&top->m_attributes, XWidgetAttribute_Hover)) {
+            XHoverEvent hoverLeave;
+            XPoint neg;
+            XPoint zero;
+            XPoint_init(&neg, -1, -1);
+            XPoint_init(&zero, 0, 0);
+            XHoverEvent_init(&hoverLeave, XEVENT_TYPE_HOVER_LEAVE, &neg,
+                             &zero, &zero, (XKeyboardModifiers)0);
+            XWidget_sendEvent(top, (XEvent*)&hoverLeave);
+            XClassDeinit((XClass*)&hoverLeave);
+        }
         return XEvent_isAccepted(event);
     case XEVENT_TYPE_KEY_PRESS:
     case XEVENT_TYPE_KEY_RELEASE:
@@ -4946,6 +5388,48 @@ XWidget* XWidget_find(const XWindow* window)
         return NULL;
     return ((const XWidgetWindow*)window)->m_widget;
 }
+
+/* ==================== 场景图代理回读 / 原生窗口嵌入容器（2026-11-23） ====================
+ * 对齐 Qt 6.8：qwidget.cpp:12489-12496（graphicsProxyWidget 从
+ * d->extra->proxyWidget 回读）、qwindowcontainer.cpp:182-197
+ * （createWindowContainer 若 window 是 QWidgetWindow 直接返回原 widget，
+ * 否则 new QWindowContainer 嵌入）。回指键与 XGraphicsProxyWidget.c 同源。
+ */
+
+/** @brief 代理回指动态属性键（与 XGraphicsProxyWidget.c 字面量逐字一致）。 */
+#define XWIDGET_PROXY_BACKREF_KEY "__xgui_proxy_widget__"
+
+XGraphicsProxyWidget* XWidget_graphicsProxyWidget(const XWidget* self)
+{
+    XString key;
+    XVariant* v;
+    void* p;
+    if (!self) return NULL;
+    XString_init(&key);
+    XString_assign_utf8(&key, XWIDGET_PROXY_BACKREF_KEY);
+    v = XObject_property_const((const XObject*)self, &key);
+    XClassDeinit((XClass*)&key);
+    if (!v || XVariant_type(v) != XVariantType_Ptr) return NULL;
+    p = XVariant_toPtr(v);
+    return (XGraphicsProxyWidget*)p;
+}
+
+#if XWINDOW_ON
+XWidget* XWidget_createWindowContainer(XWindow* window, XWidget* parent,
+                                       XWidgetFlags flags)
+{
+    XWidget* existing;
+    XWindowContainer* container;
+    if (!window) return NULL;
+    /* Qt 分支①：window 是 QWidget 的原生窗口 → 直接返回归属控件，
+     * 不取得所有权、不新建容器（qwindowcontainer.cpp:182-197）。 */
+    existing = XWidget_find(window);
+    if (existing) return existing;
+    /* Qt 分支②：纯 XWindow（无控件归属）→ new 容器包装并持有它。 */
+    container = XWindowContainer_create(parent, flags, window);
+    return (XWidget*)container;
+}
+#endif /* XWINDOW_ON */
 
 bool XWidget_replayPressAtGlobal(const XMouseEvent* src, const XPoint* global)
 {
@@ -5206,6 +5690,10 @@ void XWidget_init(XWidget* self, XWidget* parent, XWidgetFlags flags)
     self->m_staticLayerDirty = true;
     self->m_staticLayerBuilding = false;
     XRegion_init(&self->m_staticLayerDirtyRegion);
+    /* [fxhints 2026-11-17] 控件级渲染提示镜像：0=不干预（绘制器保持
+       QPainter::TextAntialiasing 缺省，qpainter.cpp:1830）。显式清零，
+       不依赖上面的 XMemset（MSVC /RTC1 纪律：交给框架的结构体逐字段点名）。 */
+    self->m_paintHints = 0u;
     XRegion_init(&self->m_mask);
 #if XPAINTDEVICE_ON
     XPaintDevice_init(&self->m_paintDevice, XPaintDeviceType_Widget, self,
@@ -5460,6 +5948,8 @@ static void VXWidget_releaseResources(XWidget* self)
         (g_applicationModalWidget == self ||
          XWidget_isAncestorOf(self, g_applicationModalWidget)))
         XWidget_setApplicationModalWidget(NULL);
+    /* WindowModal 在册表同步摘除（与上方应用模态门同一析构纪律）。 */
+    xwidget_windowModalUnregister(self);
     /* 析构路径：窗口结构体同步归还（defer=false）。 */
     XWidget_destroyWindow(self, false);
 #if XAPPLICATION_ON && XGUIAPPLICATION_ON
@@ -5571,7 +6061,10 @@ static void VXWidget_releaseResources(XWidget* self)
     /* 显式区域设置名称（本控件拥有，深拷贝）：不释放则泄漏一个 XString。
      * [Qt 对齐补实现 2026-10-30] */
     if (self->m_locale) {
-        XClassDeinit(self->m_locale);
+        /* [2026-11-22 泄漏根修] XString_create_copy 分配**堆壳** ⇒ 必须
+         * XClassDelete；此前误用 XClassDeinit（只反初始化内容）⇒ 每控件/
+         * 每次换值漏一个 XString 外壳。 */
+        XClassDelete((XClass*)self->m_locale);
         self->m_locale = NULL;
     }
     self->m_localeSet = 0;
@@ -5627,7 +6120,19 @@ static void xwidget_releaseRegions(XWidget* self)
 /** @brief 析构：归控件级资源 → XObject 基类（子树/父登记/信号槽）→ 区域缓冲。 */
 static void VXWidget_deinit(XWidget* self)
 {
+#if XPAINTER_PATH_ON
+    XGraphicsProxyWidget* proxy;
+#endif
     if (!self) return;
+    /* 场景图代理自愈（2026-11-23）：控件先于代理析构时，清掉代理侧对
+     * 本控件的悬空引用（否则代理 widget() 返回野指针）。取回指发生在
+     * 任何资源释放之前——此刻动态属性表还完好；只清代理侧，不删控件、不
+     * 回写本控件（正在析构）。代理主动解除/自身析构路径会先清回指，届时
+     * 本查询返回 NULL，零额外开销。 */
+#if XPAINTER_PATH_ON
+    proxy = XWidget_graphicsProxyWidget(self);
+    if (proxy) XGraphicsProxyWidget_widgetDestroyed(proxy, self);
+#endif
     VXWidget_releaseResources(self);
     XClass_Deinit_Parent(XObject, (XObject*)self);
     /* [泄漏修复] 脏区/静态内容/蒙版区域的后释放必须晚于 destroyed 信号：
@@ -5777,6 +6282,8 @@ static void VXWidget_copy(XWidget* self, const XWidget* other)
         self->m_sssStyleCache = NULL;
     }
     self->m_inputMethodHints = other->m_inputMethodHints;
+    /* [fxhints 2026-11-17] 控件级渲染提示是值语义状态，拷贝件逐位继承。 */
+    self->m_paintHints = other->m_paintHints;
     /* 惰性调色板拷贝：源有自定义调色板才深拷贝，否则保持 NULL 回落全局
        （copy 构造路径 self 恒 NULL 起步，store 内自管分配；XPALETTE_OFF
        时 helper 整体裁剪、槽位随指针拷贝恒 NULL）。 */
@@ -5864,6 +6371,9 @@ static void VXWidget_move(XWidget* self, XWidget* other)
     self->m_sssStyleCache = other->m_sssStyleCache;
     other->m_sssStyleCache = NULL;
     self->m_inputMethodHints = other->m_inputMethodHints; other->m_inputMethodHints = 0;
+    /* [fxhints 2026-11-17] 渲染提示随"控件级状态整体转移"（move 语义）；源
+       归零后其绘制回到缺省 TextAntialiasing。 */
+    self->m_paintHints = other->m_paintHints; other->m_paintHints = 0u;
     XFocusProxy_unregisterOwner(other);
     self->m_focusProxy = other->m_focusProxy; other->m_focusProxy = NULL;
     XFocusProxy_register(self);
@@ -6057,6 +6567,27 @@ static bool VXWidget_event(XWidget* self, XEvent* event)
         }
     }
     switch (type) {
+    case XEVENT_TYPE_DYNAMIC_PROPERTY_CHANGE:
+    {
+        /* [2026-11-24 X2 收口] 运行期转发（对标 Qt 6.8 qwidget.cpp:9405-9406
+         * QWidget::event 的 DynamicPropertyChange 分支：`if (windowHandle()
+         * && !qstrncmp(propName, "_q_platform_", 12))
+         * windowHandle()->setProperty(propName, property(propName));`）。
+         * 建窗期由 xwidget_forwardPlatformPropertiesOnCreate 一次铺齐，本分支
+         * 覆盖「已建窗后又改/删平台属性」的场景；非平台前缀不转发（区分度
+         * 与 Qt 同）。Qt 在该分支末尾 Q_FALLTHROUGH 到 QObject::event ⇒
+         * 本实现同样回退 XObject 默认 Event 并返回其结果（不能用 break：
+         * switch 之后没有 return，会落到函数尾 → 返回未定义值）。 */
+        const char* propName =
+            XDynamicPropertyChangeEvent_propertyName(event);
+        if (propName && xwidget_isPlatformPropertyName(propName) &&
+            self->m_windowHandle)
+            xwidget_forwardPlatformProperty(self,
+                                            (XWindow*)self->m_windowHandle,
+                                            propName);
+        return XClass_Parent(XObject, EXObject_Event,
+                             bool(*)(XObject*, XEvent*))((XObject*)self, event);
+    }
     case XEVENT_TYPE_PAINT:
         XWidget_paintEvent_base(self, event);
         return true;
@@ -6381,6 +6912,22 @@ static bool VXWidget_event(XWidget* self, XEvent* event)
         xwidget_shortcutOverrideDelegate(self, (XKeyEvent*)event);
 #endif /* XTEXTCONTROL_ON && XPLAINTEXTEDIT_ON */
         return XEvent_isAccepted(event);
+    case XEVENT_TYPE_HOVER_ENTER:
+    case XEVENT_TYPE_HOVER_LEAVE:
+    case XEVENT_TYPE_HOVER_MOVE:
+        /* 悬停事件在接收控件**终结**，不上抛父对象。
+         * Qt 6.8 的悬停派发本身就是「按链逐控件、各用自局部坐标」
+         * （qapplication.cpp:2086-2120 / :2788-2806），父控件的悬停
+         * 更新由派发方另发一条带父局部坐标的 Hover 事件；
+         * 而本框架的 XCoreApplication notify 对 event() 返回 false 的
+         * 事件会沿父对象继续派发（XCoreApplication.c:1010-1012，Qt 的
+         * notify 无此行为）。若悬停事件落 default 分支，它会带着**子控件
+         * 局部坐标**冒泡到 WA_Hover 父控件（组合框/微调框会拿行编辑的
+         * 局部坐标去命中，真实实测：一次 HoverLeave 被父链重复处理）。
+         * 故此处以「已识别」收口（返回 true，不再上抛）；父链的悬停
+         * 数据由 XWidget_dispatchHoverMove 与悬停合成器按各自局部坐标
+         * 独立投递。 */
+        return true;
     default:
         /* 未识别事件回退 XObject 默认 Event 实现（对标 QWidget::event 尾部）。 */
         return XClass_Parent(XObject, EXObject_Event,
@@ -7181,8 +7728,9 @@ XByteArray* XWidget_saveGeometry(const XWidget* self)
        m_windowRect；normalGeometry 在未进入特殊状态时回退当前几何。 */
     frame = self->m_windowRect;
     normal = XWidget_normalGeometry(self);
-    /* 序列化格式沿用仓库惯例（参照 XSplitter_saveState 的 XByteArray 文本
-       承载）：魔数 "XWG1" + 9 个空格分隔的十进制字段——
+    /* 序列化格式沿用仓库惯例（XByteArray 承载，参照 XSplitter_saveState
+       ——后者已对齐 Qt QDataStream 字节流；本处仍为文本格式）：魔数
+       "XWG1" + 9 个空格分隔的十进制字段——
        [0..3] 当前 frameGeometry x/y/w/h；[4..7] 正常态几何 x/y/w/h；
        [8] 窗口状态标志（仅 Maximized|FullScreen，对标 Qt savedState，
        最小化是瞬态不保存）。x/y 允许负值，故用带符号十进制而非定宽数字。 */
@@ -7752,6 +8300,13 @@ void XWidget_setSizePolicy(XWidget* self,
     /* 显式调用 setSizePolicy 标记 OwnSizePolicy（对标 Qt WA_WState_OwnSizePolicy）；
      * XFrame::setFrameStyle 据此判断是否需要按形状接管尺寸策略。 */
     XWidget_setAttribute(self, XWidgetAttribute_WState_OwnSizePolicy, true);
+    /* [Qt 对齐 2026-11-22] 同值早退（qwidget.cpp:10383-10385）：
+     * Qt 先 `setAttribute(WA_WState_OwnSizePolicy)` 再比较策略，
+     * 同值直接 return（不再 updateGeometry）。本接口只改两轴，
+     * 故按这两轴的字段比较；其余字段保持不变的既有语义不受影响。 */
+    if (self->m_sizePolicy.m_horizontalPolicy == (uint8_t)horizontal &&
+        self->m_sizePolicy.m_verticalPolicy == (uint8_t)vertical)
+        return;
     self->m_sizePolicy.m_horizontalPolicy = (uint8_t)horizontal;
     self->m_sizePolicy.m_verticalPolicy = (uint8_t)vertical;
     /* [Qt 对齐 2026-10-31 setSizePolicy→updateGeometry（qwidget.cpp:10390）]
@@ -7764,6 +8319,13 @@ void XWidget_setSizePolicyFull(XWidget* self, const XWidgetSizePolicy* policy)
     bool retainChanged;
     if (!self || !policy) return;
     XWidget_setAttribute(self, XWidgetAttribute_WState_OwnSizePolicy, true);
+    /* [Qt 对齐 2026-11-22] 完整策略同值早退（qwidget.cpp:10383-10385：
+     * `setAttribute(Qt::WA_WState_OwnSizePolicy); if (policy ==
+     * d->size_policy) return;`）。QSizePolicy::operator== 逐字段比较
+     * （horizontal/vertical policy、controlType、两轴 stretch、
+     * hasHeightForWidth/hasWidthForHeight、retainSizeWhenHidden），
+     * XWidgetSizePolicy_isEqual 为同口径实现。 */
+    if (XWidgetSizePolicy_isEqual(&self->m_sizePolicy, policy)) return;
     /* [Qt 对齐 2026-10-31 retainSizeWhenHiddenChanged 口径（qwidget.cpp:
      * 10379-10392）]：retain 位翻转期间置内部标志，让**隐藏**控件的
      * updateGeometry 三合取守卫（isHidden && !retain && !retainChanged）
@@ -8281,7 +8843,8 @@ static void XWidget_emitZOrderChange(XWidget* self)
     XEvent_init(&event, XEVENT_TYPE_Z_ORDER_CHANGE);
     /* 经 sendEvent 派发（先跑事件过滤器）：Qt 的 raise/lower/stackUnder
      * 同样走 QCoreApplication::sendEvent(QEvent::ZOrderChange)，
-     * QFocusFrame::eventFilter 靠它把自己重新置顶（qfocusframe.cpp:275-279）。 */
+     * QFocusFrame::eventFilter 靠它把自己重新压在目标之下（非 above 路径
+     * `stackUnder(d->widget)`，qfocusframe.cpp:275-279）。 */
     XWidget_sendEvent(self, &event);
 }
 
@@ -8529,6 +9092,47 @@ XWindowId XWidget_effectiveWinId(const XWidget* self)
     XWindow* window = XWidget_nativeWindow(self);
     if (!window) return 0;
     /* 只读变体：窗口未创建时返回 0，不产生建窗副作用。 */
+    return XWindow_winIdIfCreated(window);
+}
+
+void XWidget_createWinId(XWidget* self)
+{
+    XWidget* top;
+    XWindow* window;
+    if (!self) return;
+    /* 对标 Qt QWidget::createWinId（qwidget.cpp:2461 → QWidgetPrivate::
+       createWinId，:2390-2460）：确保控件被窗口系统认识（拿到窗口系统
+       标识）。Qt 侧对 alien 子控件会把它变成 native 子窗口；X 架构
+       **一棵树只有一个原生窗口**（子控件画在顶层的后备存储里，平台层
+       没有「子控件自有原生窗口」这层抽象）⇒ 子控件只能确保其**所在
+       顶层**的原生窗口存在（其自有标识仍为 0，见 XWidget_internalWinId）。 */
+    top = self->m_isWindow ? self : XWidget_topLevel(self);
+    if (!top) return;
+    if (!top->m_windowHandle) {
+        /* 顶层：建桥接窗口（与显示/绘制路径同一入口，不另起一套建窗逻辑）。 */
+        (void)XWidget_createWindow(top);
+    }
+    window = (XWindow*)top->m_windowHandle;
+    if (!window) return;
+    /* 建原生句柄：平台后端创建真实窗口（posix = X11 Window id、
+       win32 = HWND）；无平台后端时框架回落自增虚拟 WId（XWindow 层既有
+       降级口径，见 XWindow.c:973）。 */
+    (void)XWindow_winId(window);
+}
+
+XWindowId XWidget_internalWinId(const XWidget* self)
+{
+    XWindow* window;
+    if (!self) return 0;
+    /* 对标 Qt QWidget::internalWinId（qwidget.h:220 行内实现
+       `return data->winid;`）：返回控件**自有**的窗口系统标识，未创建
+       时为 0。X 架构下只有顶层控件拥有自有原生窗口 ⇒ 子控件恒返回 0
+       （与 Qt 的 alien 子控件 data->winid==0 同构；平台层无「子控件
+       自有原生窗口」抽象，属平台层缺口，见缺口台账）。 */
+    if (!self->m_isWindow) return 0;
+    window = (XWindow*)self->m_windowHandle;
+    if (!window) return 0;
+    /* 只读：窗口未建柄时返回 0，不产生建窗副作用（对标 Qt 语义）。 */
     return XWindow_winIdIfCreated(window);
 }
 
@@ -8829,12 +9433,15 @@ static void XWidget_setVisibleImpl(XWidget* self, bool visible)
     bool wasHidden;
     if (!self) return;
     if (self->m_inShow) return;
+    /* 【同值早退实验 2026-11-24 A/B】复刻 Qt qwidget.cpp:8300-8301——
+     * 显式状态未变即返回（WState_Hidden=true=显式隐藏，:1156 写入口
+     * ⇒ 已隐藏再求隐、已显示再求显 ⇒ 可观察无操作）。首轮 A/B 曾把
+     * 极性写成 ==，吞掉「隐藏后重新 show」——滚动条显隐全红，已订正。 */
+    if (XWidget_testAttribute(self, XWidgetAttribute_ExplicitShowHide) &&
+        XWidget_testAttribute(self, XWidgetAttribute_WState_Hidden) != visible)
+        return;
     /* 【显式显隐位 2026-11-05】置 WA_WState_ExplicitShowHide 等价位：
-     * 记录"setVisible 已被显式调用过"。本实现**不**复刻 Qt 的同值早退
-     * （qwidget.cpp:8300-8301）——X 的显隐流程承载布局激活与脏区补画，
-     * 同值重复调用仍需重跑（实测：早退后 hint 文本增高触发的
-     * LayoutRequest 链不重排，竖条范围未随文本增高放大——回归红）。
-     * Qt 的早退成立前提是其 show/hide 路径不含 X 这套布局联动。 */
+     * 记录"setVisible 已被显式调用过"。 */
     XWidget_attrSet(&self->m_attributes, XWidgetAttribute_ExplicitShowHide,
                     true);
     wasVisible = self->m_visible != 0;
@@ -8871,6 +9478,16 @@ static void XWidget_setVisibleImpl(XWidget* self, bool visible)
         }
     }
     XWidget_setExplicitVisibleRecursive(self, visible, self->m_isWindow);
+    /* 【WindowModal 在册表 2026-11-24】窗形态生效可见性翻转时维护
+     * （对标 Qt modalWindowList）；同值早退不经过此处——模态在可见
+     * 期间改档走 XWidget_setWindowModality 的独立维护路径。 */
+    if (self->m_isWindow) {
+        if (XWidget_isVisible(self) &&
+            XWidget_windowModality(self) == XWindowModality_WindowModal)
+            xwidget_windowModalRegister(self);
+        else
+            xwidget_windowModalUnregister(self);
+    }
     if (!self->m_isWindow && wasVisible != visible) {
         /* 子控件显隐同样驱动顶层脏区合成（对标 Qt show/hide 后的重绘
          * 语义）：parent+flags=0 的子控件形态对话框 show/hide 不标脏时，
@@ -9320,6 +9937,14 @@ void XWidget_setWindowModality(XWidget* self, XWindowModality modality)
                     true);
     if (self->m_isWindow && self->m_windowHandle)
         XWindow_setModality((XWindow*)self->m_windowHandle, modality);
+    /* 【WindowModal 在册表 2026-11-24】可见窗在模态改档时同步维护
+     * （显/隐路径由 setVisibleImpl 维护，此补可见期间改档的缺口）。 */
+    if (self->m_isWindow && XWidget_isVisible(self)) {
+        if (modality == XWindowModality_WindowModal)
+            xwidget_windowModalRegister(self);
+        else
+            xwidget_windowModalUnregister(self);
+    }
 }
 
 void XWidget_activateWindow(XWidget* self)
@@ -9513,6 +10138,24 @@ static void xwidget_applyTitleToWindow(XWidget* self)
     XWidget_freeString(&marked);
 }
 
+/** @brief 图标文本落平台统一入口：展开 "[*]" 占位符后写桥接窗口图标文本。
+ * @details 对标 Qt 6.8 QWidgetPrivate::setWindowIconText_helper
+ *          （qwidget.cpp:6072-6077）——与标题共用
+ *          qt_setWindowTitle_helperHelper 的 "[*]" 展开，再经
+ *          setWindowIconText_sys 落平台（xcb 写 _NET_WM_ICON_NAME）。
+ *          setWindowIconText 与 setWindowModified 两条联动路径共用本入口
+ *          （后者对标 qwidget.cpp:11695-11696 `setWindowIconText_helper(
+ *          q->windowIconText())` 的重推）。 */
+static void xwidget_applyIconTextToWindow(XWidget* self)
+{
+    XString* marked;
+    if (!self || !self->m_isWindow || !self->m_windowHandle) return;
+    marked = xwidget_applyModifiedMarker(self, self->m_windowIconText);
+    XWindow_setIconText((XWindow*)self->m_windowHandle,
+                        marked ? marked : self->m_windowIconText);
+    XWidget_freeString(&marked);
+}
+
 void XWidget_setWindowTitle(XWidget* self, const XString* title)
 {
     XString* old;
@@ -9568,26 +10211,48 @@ void XWidget_setWindowIconText(XWidget* self, const XString* text)
 {
     XString* old;
     XString* copy;
-    bool changed;
     if (!self) return;
     copy = XWidget_copyString(text);
     old = self->m_windowIconText;
-    if (old && copy)
-        changed = !XString_equals(old, copy, XChar_CaseSensitive);
-    else
-        changed = (old != copy); /* 一个为 NULL、一个非 NULL 视为变化。 */
+    /* 同值早退（对标 Qt 6.8 qwidget.cpp:6108-6109 `if (QWidget::
+     * windowIconText() == iconText) return;`）：本入口的比较是 QString
+     * **值语义**——null 与空串相等（QString() == QString("") 为真）⇒
+     * 「一个 NULL、一个空串」也算同值，不派发事件、不发信号。
+     * 注意不能先比「是否同为 NULL」再比内容：NULL ↔ 空串落在
+     * 「一空一非空」分支会漏判成变化（XWidget.windowIconTextSemantics
+     * 的 641/645 断言即此）。 */
+    {
+        bool oldEmpty = (old == NULL) ||
+                        XString_isEmpty_base((const XContainer*)old);
+        bool newEmpty = (copy == NULL) ||
+                        XString_isEmpty_base((const XContainer*)copy);
+        if (oldEmpty && newEmpty) {
+            XWidget_freeString(&copy);
+            return;
+        }
+        if (old && copy && XString_equals(old, copy, XChar_CaseSensitive)) {
+            XWidget_freeString(&copy);
+            return;
+        }
+    }
     self->m_windowIconText = copy;
     XWidget_freeString(&old); /* 替换旧值后释放原字符串，避免 setter 重复赋值泄漏。 */
-    /* 对标 Qt 6.8（qwidget.cpp:6115）：向控件派发 QEvent::IconTextChange
-     * （XEVENT_TYPE_ICON_TEXT_CHANGE，XEventType.h:96 已定义却全库零
-     * 派发点）——应用层经 changeEvent 感知图标文本变更。 */
+    /* 平台落点（对标 qwidget.cpp:6072-6090 setWindowIconText_helper）：
+     * 仅在窗口已创建（有桥接窗口）后把 "[*]" 按当前修改状态展开再下发
+     * ——与标题共用 xwidget_applyModifiedMarker（Qt 走同一个
+     * qt_setWindowTitle_helperHelper）。未创建时只存原值，创建期由
+     * XWidget_createWindow 补推（Qt qwidget.cpp:1233-1234 同序）。 */
+    xwidget_applyIconTextToWindow(self);
+    /* 对标 Qt 6.8（qwidget.cpp:6115-6118）：早退之后必然变化——派发
+     * QEvent::IconTextChange（XEVENT_TYPE_ICON_TEXT_CHANGE，
+     * XEventType.h:96 已定义却全库零派发点）——应用层经 changeEvent
+     * 感知图标文本变更——随后发 windowIconTextChanged 信号。 */
     {
         XEvent event;
         XEvent_init(&event, XEVENT_TYPE_ICON_TEXT_CHANGE);
         XWidget_sendEvent(self, &event);
     }
-    if (changed)
-        XWidget_windowIconTextChanged_signal(self, self->m_windowIconText);
+    XWidget_windowIconTextChanged_signal(self, self->m_windowIconText);
 }
 
 XIcon XWidget_windowIcon(const XWidget* self)
@@ -9753,6 +10418,10 @@ void XWidget_setWindowModified(XWidget* self, bool modified)
      * 【批5 fix-verify#7】去掉 m_windowTitle 非空门：filePath 派生
      * 标题同样含 "[*]"，统一经 xwidget_applyTitleToWindow 落地。 */
     xwidget_applyTitleToWindow(self);
+    /* 图标文本同样重推（对标 qwidget.cpp:11695-11696
+     * `setWindowIconText_helper(q->windowIconText());`：标题与图标文本
+     * 共用 "[*]" 展开，修改标志翻转后两者都要重新落平台）。 */
+    xwidget_applyIconTextToWindow(self);
 }
 
 /* ==================== 控件级自定义标题条（XGUI_CUSTOM_TITLEBAR_ON） ==================== */
@@ -10081,7 +10750,11 @@ void XWidget_setFocus_2(XWidget* self, XFocusReason reason)
 #endif /* XAPPLICATION_ON */
 #if XWINDOWEVENT_ON
     XFocusEvent_init(&event, XEVENT_TYPE_FOCUS_IN, reason);
-    XWidget_event_base(focusTarget, (XEvent*)&event);
+    /* 〔2026-11-21 对齐 Qt〕见 XWidget_clearFocusBase 的 FOCUS_OUT 说明：
+     * 焦点事件必须经 `XWidget_sendEvent`，让事件过滤器先看到（Qt 的
+     * QCoreApplication::notify 次序）。此前直投 `XWidget_event_base` ⇒
+     * XDateTimeEdit 过滤器里的 FOCUS_IN 分支（全选+弹数字键盘）是死代码。 */
+    XWidget_sendEvent(focusTarget, (XEvent*)&event);
     XClassDeinit(&event);
 #endif /* XWINDOWEVENT_ON */
     /* 复合控件容器补 update（持焦侧）：同失焦侧口径——焦点靶是代理
@@ -11385,7 +12058,10 @@ void XWidget_setLocale(XWidget* self, const XString* locale)
         XString_equals(self->m_locale, locale, XChar_CaseSensitive))
         return;
     if (self->m_locale) {
-        XClassDeinit(self->m_locale);
+        /* [2026-11-22 泄漏根修] XString_create_copy 分配**堆壳** ⇒ 必须
+         * XClassDelete；此前误用 XClassDeinit（只反初始化内容）⇒ 每控件/
+         * 每次换值漏一个 XString 外壳。 */
+        XClassDelete((XClass*)self->m_locale);
         self->m_locale = NULL;
     }
     self->m_locale = XString_create_copy(locale);
@@ -11406,7 +12082,10 @@ void XWidget_unsetLocale(XWidget* self)
     if (!self->m_localeSet) return; /* 未显式设置过：不动作。 */
     resolved = XWidget_locale(self);
     if (self->m_locale) {
-        XClassDeinit(self->m_locale);
+        /* [2026-11-22 泄漏根修] XString_create_copy 分配**堆壳** ⇒ 必须
+         * XClassDelete；此前误用 XClassDeinit（只反初始化内容）⇒ 每控件/
+         * 每次换值漏一个 XString 外壳。 */
+        XClassDelete((XClass*)self->m_locale);
         self->m_locale = NULL;
     }
     self->m_localeSet = 0;
@@ -12269,6 +12948,10 @@ XFont XWidget_font(const XWidget* self)
         XFont* appFont = XGuiApplication_font();
         if (appFont) {
             XClassCopy(&out, appFont);
+            /* [2026-11-22 泄漏根修] XGuiApplication_font 返回**新堆副本**
+             * （XGuiApplication.c:1323-1332：XFont_create_ex + copy）⇒
+             * 调用方必须释放；此前漏删，每次回退应用字体即漏一个 XFont。 */
+            XClassDelete((XClass*)appFont);
             return out;
         }
     }
@@ -12613,6 +13296,12 @@ bool XWidget_autoFillBackground(const XWidget* self)
 void XWidget_setAutoFillBackground(XWidget* self, bool enable)
 {
     if (!self) return;
+    /* [Qt 对齐 2026-11-22] 同值早退（qwidget.cpp:337-338：
+     * `if (d->extra->autoFillBackground == enabled) return;`）。
+     * autoFill 参与不透明判定，同值重复设置会白算一次
+     * updateIsOpaque 并整控件标脏；每拍调用 setter 的纪律要求
+     * 显示型 setter 自己判同值（AGENTS.md 重绘脏源红线 8）。 */
+    if ((self->m_autoFillBackground != 0) == enable) return;
     self->m_autoFillBackground = enable ? 1 : 0;
     xwidget_updateIsOpaque(self); /* autoFill 是 Qt 不透明判据的一支。 */
     XWidget_update(self);
@@ -13046,6 +13735,63 @@ void XWidget_invalidateContentCache(XWidget* self)
     if (self) self->m_contentCacheDirty = true;
 }
 
+/* ==================== 绘制渲染提示（QPainter::renderHints 的控件级镜像） ==================== */
+
+#if XPAINTER_RENDERHINT_ON
+/* C99 编译期断言（MSVC 不认 _Static_assert，AGENTS.md 纪律：负数组长度
+ * typedef 两家编译器都生效）：位值必须与 Qt 6.8 QPainter::RenderHint
+ * 逐项相同（qpainter.h:51-58），本镜像与 XPainterRenderHints 之间因此
+ * 是**零转换的逐位对应**——若任一侧改号，此处编译失败。 */
+typedef char xwidget_assert_paintHintBits[
+    (XPainterRenderHint_Antialiasing == 0x01u &&
+     XPainterRenderHint_TextAntialiasing == 0x02u &&
+     XPainterRenderHint_SmoothPixmapTransform == 0x04u &&
+     XPainterRenderHint_VerticalSubpixelPositioning == 0x08u &&
+     XPainterRenderHint_LosslessImageRendering == 0x40u &&
+     XPainterRenderHint_NonCosmeticBrushPatterns == 0x80u) ? 1 : -1];
+#endif /* XPAINTER_RENDERHINT_ON */
+
+uint32_t XWidget_paintHints(const XWidget* self)
+{
+    return self ? self->m_paintHints : 0u;
+}
+
+void XWidget_setPaintHints(XWidget* self, uint32_t hints)
+{
+    if (!self) return;
+    /* 同值早退（AGENTS.md §8：推送里每拍都调的 setter 必须自己判同值）。 */
+    if (self->m_paintHints == hints) return;
+    self->m_paintHints = hints;
+    /* 提示直接影响像素（抗锯齿/平滑缩放）：必须标脏，否则画面停在旧
+     * 提示渲染结果。隐藏控件上 update 按 Qt 闸不入脏区（无帧可画），
+     * show 时整树重绘自然取新提示。 */
+    XWidget_update(self);
+}
+
+uint32_t XWidget_currentPaintHints(void)
+{
+    return g_paintHints;
+}
+
+void XWidget_applyPaintHints(uint32_t hints, XPainter* painter)
+{
+    /* 0 = 不干预：保留绘制器缺省 QPainter::TextAntialiasing
+       （Qt 6.8 qpainter.cpp:1830 `state->renderHints = TextAntialiasing`）。 */
+    if (!painter || hints == 0u) return;
+#if XPAINTER_RENDERHINT_ON
+    /* 精确集合语义，等价 Qt 的两步位运算
+       `setRenderHints(~0, false)` + `setRenderHints(hints, true)`
+       （qpainter.cpp:6866-6878：on=true 时 |=、false 时 &= ~）。
+       先清全位是关键：只置位时绘制器缺省 TextAntialiasing 会残留，
+       声明 {Antialiasing} 实际得到 {Antialiasing|TextAntialiasing}——
+       与"控件声明集合 = 控件绘制所用集合"的契约不符。 */
+    XPainter_setRenderHints(painter, (XPainterRenderHints)~0u, false);
+    XPainter_setRenderHints(painter, (XPainterRenderHints)hints, true);
+#else
+    (void)painter;
+#endif /* XPAINTER_RENDERHINT_ON */
+}
+
 bool XWidget_contentCacheUsable(const XWidget* self, int width, int height)
 {
     if (!self || !self->m_contentCache || self->m_contentCacheDirty)
@@ -13131,6 +13877,11 @@ bool XWidget_drawContentCached(XWidget* self, XPainter* target,
         XPainter_init(&cachePainter, NULL);
         if (XPainter_begin_image(&cachePainter, cache))
         {
+            /* [fxhints 2026-11-17] 内容缓存是框架在 paintTree 路径自建的
+               控件绘制器：控件声明的渲染提示必须先于内容绘制落定（0=不干预），
+               否则缓存内容与控件自绘内容的提示集合不一致（同一控件两套
+               渲染口径）。 */
+            XWidget_applyPaintHints(self->m_paintHints, &cachePainter);
             drawn = drawContent(self, &cachePainter, userData);
             XPainter_end(&cachePainter);
             XPainter_deinit(&cachePainter);
@@ -13332,7 +14083,18 @@ static bool xwidget_staticLayerRebuild(XWidget* self)
        CPU 画布」。作用域严格配对，弹出后窗口帧保持原状态。 */
     XGpuRenderBackend_pushSoftwareOnly();
 #endif
-    drawn = xwidget_renderSubtree(self, self->m_staticLayer, 0, 0);
+    /* 层画布是「整棵可见子树」的缓存 ⇒ 渲染含子控件；重定向根的自身遮罩
+       参与求交（层内容与回贴同口径被遮罩裁剪）。
+       【DrawWindowBackground 2026-11-26】层画布是**子树输出 over 透明**
+       （增量重建先清透明再逐矩形重画），不能把窗口背景烘进缓存——否则
+       回贴会把「父级/顶层已铺的底」覆盖成本控件 Window 色（透明子控件
+       在异色父容器上变窗色）。故内部取图不带 DrawWindowBackground 位，
+       与 Qt 效果源 pixmap() 的 `render(..., DrawChildren)` 同口径
+       （qwidget.cpp:5872-5873）。 */
+    drawn = xwidget_renderSubtree(self, self->m_staticLayer, 0, 0,
+                                  (XWidgetRenderFlags)
+                                      XWidgetRenderFlag_DrawChildren,
+                                  false);
 #if XPLATFORMINTEGRATION_ON && XGPU_ON
     XGpuRenderBackend_popSoftwareOnly();
 #endif
@@ -13381,9 +14143,13 @@ static bool xwidget_staticLayerRebuildIncremental(XWidget* self)
         r = XRect_intersected(&r, &bounds);
         if (r.width <= 0 || r.height <= 0) continue;
         /* 清透明再重画：层是子树输出 over 透明，局限重画必须从透明底起，
-           否则半透明外观会叠在旧内容上（同全量重建的清理口径）。 */
+           否则半透明外观会叠在旧内容上（同全量重建的清理口径）。
+           flags/回填与全量重建同款（层画布不烘窗口背景）。 */
         XImage_fillRect(self->m_staticLayer, &r, 0u);
-        if (!xwidget_renderSubtreeRegion(self, self->m_staticLayer, 0, 0, &r))
+        if (!xwidget_renderSubtreeRegion(self, self->m_staticLayer, 0, 0, &r,
+                                         (XWidgetRenderFlags)
+                                             XWidgetRenderFlag_DrawChildren,
+                                         false))
         {
             ok = false;
             break;
@@ -13607,6 +14373,67 @@ int64_t XWidget_lastPaintTreeUsecs(const XWidget* self)
 }
 
 /**
+ * @brief 离屏重定向根的窗口背景回填（对标 Qt
+ *        QWidgetPrivate::paintBackground 的 DrawAsRoot 分支，
+ *        qwidget.cpp:2288-2303）。
+ * @details Qt 的 render/grab 把 QWidget::DrawWindowBackground 映射为
+ *          DrawWidgetFlags::DrawAsRoot（qwidget.cpp:5724-5725），drawWidget
+ *          在派发 paintEvent **之前**对该根控件用 palette Window 刷
+ *          fillRegion(toBePainted)（qwidget.cpp:2288-2303）——与
+ *          autoFillBackground 无关，autoFillBackground=false 时同样生效
+ *          （qwidget.cpp:5084-5086 的枚举文档）。X 侧把填充放在
+ *          paintTreeRec 的 paintEvent 派发点，`region` 已经过重定向根的
+ *          遮罩求交（IgnoreMask 例外）与多矩形拆分 ⇒ 填充范围与 Qt 的
+ *          toBePainted 同域。
+ * @param      self 重定向根控件；不可为 NULL。
+ * @param      region 控件本地坐标的本次绘制区域（paintRegion）。
+ * @note       只对**重定向根**调用：Qt 递归子控件时传 `flags & ~DrawAsRoot`
+ *             （qwidget.cpp:5655），子控件不参与该回填；效果分支在
+ *             paintBackground 之前返回（qwidget.cpp:5488-5521），因此带启用
+ *             中效果的根不走到本函数（与 Qt 同域）。
+ *             Qt 在 autoFillBackground 且 backgroundRole 刷不透明时跳过
+ *             Window 回填（随后 autoFill 填充铺满同一区域，qwidget.cpp:
+ *             2288-2293）；跳过判定由调用点按同一条件做。
+ *             X 调色板存纯色（无 QBrush 纹理），等价于 Qt 的纯色刷。
+ */
+static void xwidget_fillRedirectWindowBackground(XWidget* self,
+                                                 const XRegion* region)
+{
+#if !XPALETTE_ON
+    (void)self;
+    (void)region;
+#else
+    XImage* image;
+    XPalette palette;
+    XColor color;
+    XPoint offset;
+    float fillDpr;
+    int i;
+    if (!self || !region || region->count <= 0) return;
+    image = XWidget_paintImage(self);
+    if (!image || XImage_isNull(image)) return;
+    palette = XWidget_palette(self);
+    color = XPalette_color(&palette, XPaletteColorGroup_Active,
+                           XPaletteColorRole_Window);
+    /* 与默认绘制槽/顶层预填底同源：paintOffset 把控件局部坐标换算到
+       绘制目标（离屏期间 = m_offscreenOrigin），DPR 感知画布再 ×dpr 映射到
+       物理像素（dpr=1 的公开 render 画布逐位不变）。 */
+    offset = XWidget_paintOffset(self);
+    fillDpr = XImage_devicePixelRatio(image);
+    if (!(isfinite((double)fillDpr) && fillDpr > 0.0f)) fillDpr = 1.0f;
+    for (i = 0; i < region->count; ++i)
+    {
+        XRect r = region->rects[i];
+        r.x += offset.x;
+        r.y += offset.y;
+        if (fillDpr != 1.0f)
+            r = xwidget_mapRectToDevice(&r, fillDpr);
+        XImage_fillRect(image, &r, XColor_rgba(&color));
+    }
+#endif /* XPALETTE_ON */
+}
+
+/**
  * @brief 递归绘制控件树：region 为控件本地坐标脏区，裁剪后平移递归子控件。
  * @details Qt 语义根修（14.122）：PAINT 事件携带的矩形 R 是脏区外接框
  *          （XPaintEvent_init 取 boundingRect），凡按自身 paint rect 涂写
@@ -13621,19 +14448,31 @@ static void xwidget_paintTreeRec(XWidget* widget, const XRegion* region)
     XRegion maskClipped;
     XRegion clipped;
     const XRegion* paintRegion;
+    const XWidget* redirectRoot;
+    XWidgetRenderFlags redirectFlags;
+    bool isRedirectRoot;
     size_t n;
     size_t i;
     if (!widget || !region || region->count <= 0) return;
     /* 控件自身遮罩参与所有绘制裁剪：遮罩外像素不进入 paintEvent 与后代。
-     * 【抓取例外 2026-11-05】对标 Qt 6.8（qwidget.cpp:5246/5404-5405）：
-     * grab/render 显式 IgnoreMask——带遮罩控件的抓图**不**按遮罩裁剪
-     * （Qt 截图预期为整幅矩形）。离屏重定向生效时（grab/render 路径）
-     * 跳过遮罩求交。 */
+     * 【RenderFlags 2026-11-26】对标 Qt 6.8 的触发面是**重定向根自身**
+     * 的 IgnoreMask（qwidget.cpp:5404-5405 `if (!(renderFlags &
+     * QWidget::IgnoreMask) && extra && extra->hasMask) toBePainted &=
+     * extra->mask;` —— prepareToRender 只对传入的控件求交一次）；**后代**
+     * 遮罩恒生效（QWidgetPrivate::paintSiblingsRecursive qwidget.cpp:
+     * 5774/5791 每次 `wRegion &= wd->extra->mask`；效果源 qwidget.cpp:
+     * 5824 同款）。此前实现「离屏重定向生效（任意后代）即跳过遮罩」既
+     * 漏掉 render 缺省按遮罩裁剪，又让 grab 连后代遮罩一起忽略。
+     * grab/grab_2 显式传 IgnoreMask（qwidget.cpp:5246）⇒ 抓图仍是整幅。 */
+    redirectRoot = xwidget_redirectRoot(widget);
+    isRedirectRoot = (redirectRoot == widget);
+    redirectFlags = xwidget_redirectFlags(redirectRoot);
     paintRegion = region;
     XRegion_init(&maskClipped);
     XRegion_init(&clipped);
     if (widget->m_mask.count > 0 && widget->m_mask.rects &&
-        !xwidget_redirectRoot(widget)) {
+        !(isRedirectRoot &&
+          (redirectFlags & (XWidgetRenderFlags)XWidgetRenderFlag_IgnoreMask))) {
         XRegion_intersectInto(region, &widget->m_mask, &maskClipped);
         if (maskClipped.count <= 0) {
             XRegion_deinit(&maskClipped);
@@ -13666,6 +14505,15 @@ static void xwidget_paintTreeRec(XWidget* widget, const XRegion* region)
            碰 ⇒ 「绘制像素集 == 提交像素集」恒等（提交亦按 region 逐块
            提交），双缓冲两块内容不分叉。 */
         clipImg = g_paintTargetImage;
+        /* [RenderFlags 2026-11-26] 离屏渲染也要按区域收窄表面裁剪：重定向
+           根的遮罩求交（或后代遮罩）产生多矩形时，若仍按「上屏派发」取
+           g_paintTargetImage（离屏期间为空）就不装裁剪 ⇒ 越界自绘的控件
+           会把遮罩外像素写进快照（Qt 的 systemClip=toBePainted 语义缺
+           失）。回落到重定向目标图像（XWidget_paintImage 对重定向根与后代
+           都返回它，devOff 同源于 XWidget_paintOffset，dpr 取该图像标签）
+           ——非重定向的非上屏派发保持原样（clipImg 仍为空 ⇒ 不装裁剪）。 */
+        if (!clipImg && xwidget_redirectRoot(widget))
+            clipImg = XWidget_paintImage(widget);
         /* 保存调用方的表面裁剪并原样恢复（不重算包围盒：重算会丢掉
            调用方更紧的裁剪，且旧口径在深层拆分时用的是**局部坐标**的
            包围盒，与表面裁剪的设备坐标口径不同源）。 */
@@ -13750,13 +14598,54 @@ static void xwidget_paintTreeRec(XWidget* widget, const XRegion* region)
     /* 效果挂接渲染段（对标 Qt drawWidget 的 graphics effect 分支）：控件
        携带启用中的效果时，本控件+可见子树改走离屏效果管线（source 快照
        →效果处理→回贴），成功即完成本子树绘制并跳过常规派发；失败（无
-       绘制目标/快照失败等）回退常规路径。 */
+       绘制目标/快照失败等）回退常规路径。
+       【RenderFlags 2026-11-26】重定向根缺 DrawChildren 时**绕开**本快
+       路径：效果源快照按 DrawChildren 渲染整棵子树（含子控件），回贴会把
+       子控件一并带入，与「只画控件自身」矛盾（与静态层回贴在
+       xwidget_staticLayerApplicable 的 `xwidget_redirectRoot` 早退同款
+       理由）。仅本控件 paintEvent 的常规派发保留。 */
     if (widget->m_updatesEnabled && !widget->m_inPaintEvent &&
         widget->m_graphicsEffect &&
+        !(isRedirectRoot &&
+          !(redirectFlags &
+            (XWidgetRenderFlags)XWidgetRenderFlag_DrawChildren)) &&
         xwidget_drawWithGraphicsEffect(widget, paintRegion)) {
         XRegion_deinit(&clipped);
         XRegion_deinit(&maskClipped);
         return;
+    }
+    /* 【DrawWindowBackground 2026-11-26】对标 Qt drawWidget 的 paintBackground
+     * 调用（qwidget.cpp:2288-2303）：重定向根在 paintEvent **之前**按
+     * DrawAsRoot 用 palette Window 刷回填本次绘制区域。触发链与 Qt 同源：
+     *   - DrawWindowBackground 位由公开 render 入口映射（qwidget.cpp:
+     *     5724-5725；缺省开启，qwidget.cpp:5084-5086）；
+     *   - 只有重定向根参与（Qt 递归子控件时 `flags & ~DrawAsRoot`，
+     *     qwidget.cpp:5655；此处 isRedirectRoot 判据同域）；
+     *   - 内部取图（grab 快照/静态层/效果源）不带内部位 ⇒ 不回填
+     *     （见 XWIDGET_RENDER_FLAG_INTERNAL_FILL_WINDOW 注）；
+     *   - 效果分支已在上面 return（Qt 同：效果分支在 paintBackground 前
+     *     返回），静态层为 X 独有的子树缓存且对重定向根早退；
+     *   - Qt 的跳过条件同式：autoFillBackground 且 backgroundRole 刷不透明
+     *     时不再铺 Window 底（autoFill 填充随后铺满同一区域，qwidget.cpp:
+     *     2288-2293）；WA_OpaquePaintEvent / WA_NoSystemBackground 同样
+     *     不铺底（drawWidget 的 paintBackground 调用闸，qwidget.cpp:5562）。
+     * 填充范围用 paintRegion（已按重定向根遮罩求交/多矩形拆分）⇒ 遮罩外
+     * 像素与 IgnoreMask 语义保持既有 render 用例的断言口径。 */
+    if (isRedirectRoot &&
+        (redirectFlags &
+         (XWidgetRenderFlags)XWIDGET_RENDER_FLAG_INTERNAL_FILL_WINDOW) &&
+        (redirectFlags &
+         (XWidgetRenderFlags)XWidgetRenderFlag_DrawWindowBackground) &&
+        widget->m_updatesEnabled && !widget->m_inPaintEvent &&
+        !XWidget_attrTest(&widget->m_attributes,
+                          XWidgetAttribute_OpaquePaintEvent) &&
+        !XWidget_attrTest(&widget->m_attributes,
+                          XWidgetAttribute_NoSystemBackground)) {
+        if (!(widget->m_autoFillBackground &&
+              xwidget_roleColorOpaque(widget,
+                                      XWidget_backgroundRole(widget)))) {
+            xwidget_fillRedirectWindowBackground(widget, paintRegion);
+        }
     }
     if (widget->m_updatesEnabled && !widget->m_inPaintEvent) {
         XPaintEvent event;
@@ -13775,10 +14664,19 @@ static void xwidget_paintTreeRec(XWidget* widget, const XRegion* region)
         {
             static int s_ptTrace = -1;
             int64_t t0 = 0;
+            /* [effect 源提示继承 2026-11-17 / fxhints] 本控件声明集合成为
+             * 绘制期环境提示（0=不干预）：控件自建绘制器可经
+             * XWidget_currentPaintHints 取值并 XWidget_applyPaintHints
+             * 应用；效果源快照重绘走同一 paintTree 派发，故源内容的提示
+             * 与控件自身绘制一致。栈式保存/复原支持嵌套派发（父 paintEvent
+             * 内 render 子控件）。 */
+            uint32_t outerPaintHints = g_paintHints;
+            g_paintHints = widget->m_paintHints;
             if (s_ptTrace < 0)
                 s_ptTrace = XSystem_environment("XHSF_PTREE_TRACE") ? 1 : 0;
             if (s_ptTrace) t0 = XDateTime_currentMSecsSinceEpoch();
             XWidget_paintEvent_base(widget, (XEvent*)&event);
+            g_paintHints = outerPaintHints;
             if (s_ptTrace) {
                 int64_t dt = XDateTime_currentMSecsSinceEpoch() - t0;
                 if (dt >= 5) {
@@ -13797,6 +14695,17 @@ static void xwidget_paintTreeRec(XWidget* widget, const XRegion* region)
         XClassDeinit(&event);
         g_paintDispatchWidget = outerDispatch;
         widget->m_inPaintEvent = 0;
+    }
+    /* 对标 Qt 6.8 drawWidget（qwidget.cpp:5724-5727）：`if (renderFlags &
+       QWidget::DrawChildren) flags |= DrawRecursive; else flags |=
+       DontSubtractOpaqueChildren;` —— 缺 DrawChildren 时**不递归**子控件，
+       只画控件自身 paintEvent。只对重定向根生效（后代在缺位时根本不会
+       被走到；缺位不改变正常上屏绘制的行为）。 */
+    if (isRedirectRoot &&
+        !(redirectFlags & (XWidgetRenderFlags)XWidgetRenderFlag_DrawChildren)) {
+        XRegion_deinit(&clipped);
+        XRegion_deinit(&maskClipped);
+        return;
     }
     children = XObject_children((XObject*)widget);
     n = children ? XVector_size_base((const XContainer*)children) : 0;
@@ -13960,9 +14869,22 @@ static void xwidget_paintTreeRec(XWidget* widget, const XRegion* region)
  * @brief 创建指定尺寸的全透明快照画布（ARGB32_Premultiplied）。
  * @details grab/render 的临时目标图像统一走此入口：ARGB32_Premultiplied
  *          与后备存储内部缓冲同格式，软件光栅与 XPainter_drawImage 混合
- *          无需转换。画布从全透明开始——只含控件自身与可见子树内容，
- *          未覆盖像素保持 0（与 Qt grab 的透明底语义一致，控件背景由
- *          autoFillBackground/paintEvent 自行负责）。
+ *          无需转换。画布从全透明开始——只含控件自身与可见子树内容；
+ *          未覆盖像素保持 0（autoFillBackground/paintEvent 未涂写的区域）。
+ *          DrawWindowBackground 的回填**不在此处**做：公开 render/grab 入口在
+ *          xwidget_paintTreeRec 的 paintEvent 派发点按 DrawAsRoot 语义用
+ *          palette Window 刷铺底（xwidget_fillRedirectWindowBackground，对标
+ *          Qt qwidget.cpp:2288-2303），因此：
+ *            - XWidget_render/render_2/render_3/render_device 的缺省 flags
+ *              产物背景不透明（autoFillBackground=false 亦然）；
+ *            - XWidget_grab/grab_2 的 flags 含 DrawWindowBackground
+ *              （qwidget.cpp:5246）⇒ 同样先回填 palette Window 底（2026-11-26
+ *              补齐；此前登记为缺口、快照全透明）；
+ *            - 两族的带启用中图形效果的根都不回填外层目标：效果分支在
+ *              paintBackground 之前返回（Qt qwidget.cpp:5488-5521；X 侧
+ *              xwidget_paintTreeRec 的效果分支同域），效果源快照按 Qt
+ *              pixmap() 口径只带 DrawChildren（qwidget.cpp:5872-5873）
+ *              ⇒ 效果输出以外的像素保持透明（与 Qt 实测同）。
  * @param      width 画布宽度；须大于 0。
  * @param      height 画布高度；须大于 0。
  * @return     新建 XImage（堆对象，调用方 XClassDelete 释放）；
@@ -14034,11 +14956,28 @@ static XImage* xwidget_createSnapshotImageDpr(int width, int height,
  * @param      target 目标图像；须为已初始化的有效图像。
  * @param      originX self 局部 (0,0) 在 target 中的映射横坐标（逻辑域）。
  * @param      originY self 局部 (0,0) 在 target 中的映射纵坐标（逻辑域）。
+ * @param      deviceClip 目标设备坐标裁剪矩形（局部重建用）；可为 NULL。
+ * @param      flags Qt RenderFlags 位组合（XWidgetRenderFlag_*）。登记到
+ *             self->m_offscreenFlags 供 xwidget_paintTreeRec 消费：重定向
+ *             根自身遮罩按 IgnoreMask 决定是否求交、子控件按 DrawChildren
+ *             决定是否递归。嵌套重定向保存/恢复（与 m_offscreenTarget
+ *             同款，内层 flags 生效）。
+ * @param      windowBackgroundFill 本次重定向是否由**公开入口**发起（true
+ *             时把内部位 XWIDGET_RENDER_FLAG_INTERNAL_FILL_WINDOW 并入登记
+ *             的 flags，paintTreeRec 据此对重定向根按 DrawWindowBackground
+ *             回填 Window 底）。公开 render 入口（XWidget_render/render_2/
+ *             render_3/render_device）与 grab 入口（XWidget_grab/grab_2 的
+ *             flags 显式含 DrawWindowBackground，qwidget.cpp:5246）一律传
+ *             true；内部取图——静态层画布（子树输出 over 透明）与效果源
+ *             快照（Qt pixmap() 取源口径，qwidget.cpp:5872-5873）一律传
+ *             false，内部取图不得把窗口背景烘进中间画布。
  * @return     派发成功返回 true；参数非法返回 false。
  */
 static bool xwidget_renderSubtreeCore(XWidget* self, XImage* target,
                                       int originX, int originY,
-                                      const XRect* deviceClip)
+                                      const XRect* deviceClip,
+                                      XWidgetRenderFlags flags,
+                                      bool windowBackgroundFill)
 {
     XRegion region;
     XRect rect;
@@ -14046,6 +14985,7 @@ static bool xwidget_renderSubtreeCore(XWidget* self, XImage* target,
     float targetDpr;
     XImage* savedTarget;
     XPoint savedOrigin;
+    XWidgetRenderFlags savedFlags;
     XRect savedClip;
     XImage* savedClipTarget = NULL;
     int hadSavedClip = 0;
@@ -14066,6 +15006,16 @@ static bool xwidget_renderSubtreeCore(XWidget* self, XImage* target,
     }
     rect = xwidget_mapRectFromDevice(&devRect, targetDpr);
     if (rect.width <= 0 || rect.height <= 0) return false;
+    /* 【2026-11-22 根修】region 是**控件本地坐标**脏区（见
+     * xwidget_paintTreeRec 头注）。grab_2 按子矩形抓图时传
+     * origin=(-source.x,-source.y)（绘制侧 XWidget_paintOffset 用它把
+     * 控件坐标 (source.x,source.y) 平移到画布 (0,0)），脏区必须反向平移
+     * 回控件坐标 = 源矩形左上角；此前恒用 {0,0,w,h}（控件左上角）⇒
+     * 凡是**消费 PAINT 矩形**的控件（XTreeView/XTableView/XListView/
+     * XTreeWidget 等自绘视图）在非零原点子矩形抓图时只画左上角块
+     * ⇒ 空白/错位。整控件抓图（origin=0,0）与旧行为逐位一致。 */
+    rect.x -= originX;
+    rect.y -= originY;
     XRegion_init(&region);
     XRegion_addRect(&region, &rect);
     /* 局部重建（deviceClip 非空）必须在绘制期间把表面裁剪收窄到该矩形：
@@ -14092,12 +15042,18 @@ static bool xwidget_renderSubtreeCore(XWidget* self, XImage* target,
      * 基线正常）。保存/恢复与 QWidget::render 可重入语义一致。 */
     savedTarget = self->m_offscreenTarget;
     savedOrigin = self->m_offscreenOrigin;
+    savedFlags = self->m_offscreenFlags;
     self->m_offscreenTarget = target;
     self->m_offscreenOrigin.x = originX;
     self->m_offscreenOrigin.y = originY;
+    self->m_offscreenFlags = flags;
+    if (windowBackgroundFill)
+        self->m_offscreenFlags |=
+            (XWidgetRenderFlags)XWIDGET_RENDER_FLAG_INTERNAL_FILL_WINDOW;
     XWidget_paintTree(self, &region);
     self->m_offscreenTarget = savedTarget;
     self->m_offscreenOrigin = savedOrigin;
+    self->m_offscreenFlags = savedFlags;
     if (deviceClip)
     {
         if (hadSavedClip)
@@ -14110,17 +15066,22 @@ static bool xwidget_renderSubtreeCore(XWidget* self, XImage* target,
 }
 
 static bool xwidget_renderSubtree(XWidget* self, XImage* target,
-                                  int originX, int originY)
+                                  int originX, int originY,
+                                  XWidgetRenderFlags flags,
+                                  bool windowBackgroundFill)
 {
-    return xwidget_renderSubtreeCore(self, target, originX, originY, NULL);
+    return xwidget_renderSubtreeCore(self, target, originX, originY, NULL,
+                                     flags, windowBackgroundFill);
 }
 
 static bool xwidget_renderSubtreeRegion(XWidget* self, XImage* target,
                                         int originX, int originY,
-                                        const XRect* deviceClip)
+                                        const XRect* deviceClip,
+                                        XWidgetRenderFlags flags,
+                                        bool windowBackgroundFill)
 {
     return xwidget_renderSubtreeCore(self, target, originX, originY,
-                                     deviceClip);
+                                     deviceClip, flags, windowBackgroundFill);
 }
 
 double g_xgui_paintTreeMs = 0.0;
@@ -15475,10 +16436,10 @@ void XWidget_flushBackingStore(XWidget* self, const XRegion* region)
  * 与控件一致（消费侧 XPainter_drawImage 按 dpr 约定 1:1 物理落图）。
  * dpr 单源 = 绘制目标图像标签（XBackingStore_paintImage 挂载；dpr=1 时
  * 两路径与旧实现逐位一致——qt-align 既有 grab 用例的像素口径不变）。
- * XWidget_render 与效果源快照仍为逻辑画布（恒 1.0）：前者输出交给调用方
- * painter 合成（其状态 dpr 负责缩放），后者在控件本地逻辑域内完成效果
- * 管线（XGraphicsEffect_drawWidget 的源/垫边/回贴全链逻辑域），两者
- * 非本清单条目，维持现状并在此立此存照。 */
+ * XWidget_render / XWidget_render_2 与效果源快照仍为逻辑画布（恒 1.0）：
+ * 两个 render 入口的输出交给调用方 painter 合成（其状态 dpr 负责缩放），
+ * 效果源快照在控件本地逻辑域内完成效果管线（XGraphicsEffect_drawWidget
+ * 的源/垫边/回贴全链逻辑域），均非本清单条目，维持现状并在此立此存照。 */
 
 bool XWidget_render(XWidget* self, XPainter* painter, const XRect* targetRect)
 {
@@ -15505,7 +16466,12 @@ bool XWidget_render(XWidget* self, XPainter* painter, const XRect* targetRect)
        在 drawImage 合成时接管（见本段头注释「XWidget_render」条）。 */
     image = xwidget_createSnapshotImage(width, height);
     if (!image) return false;
-    if (!xwidget_renderSubtree(self, image, 0, 0)) {
+    /* 本入口不接 flags ⇒ 按 Qt 缺省 DrawWindowBackground|DrawChildren 走
+       同一条离屏路径（遮罩按 Qt render 口径生效：根自身遮罩参与求交；
+       DrawWindowBackground 由公开 render 入口消费 ⇒ 重定向根先回填
+       palette Window 底，autoFillBackground=false 时同样生效）。 */
+    if (!xwidget_renderSubtree(self, image, 0, 0,
+                               XWIDGET_RENDER_FLAGS_DEFAULT, true)) {
         XClassDelete(image);
         return false;
     }
@@ -15514,6 +16480,105 @@ bool XWidget_render(XWidget* self, XPainter* painter, const XRect* targetRect)
     drawn = XPainter_drawImage(painter, image, target.x, target.y);
     XClassDelete(image);
     return drawn;
+}
+
+bool XWidget_render_3(XWidget* self, XPainter* painter,
+                      const XPoint* targetOffset, const XRect* sourceRect,
+                      XWidgetRenderFlags flags)
+{
+    XRect source;
+    XImage* image;
+    bool drawn;
+    int width;
+    int height;
+    int offsetX;
+    int offsetY;
+    int64_t x1;
+    int64_t y1;
+    int64_t x2;
+    int64_t y2;
+    if (!self || !painter) return false;
+    width = XWidget_width(self);
+    height = XWidget_height(self);
+    if (width <= 0 || height <= 0) return false;
+    if (sourceRect)
+        source = *sourceRect;
+    else
+        XRect_init(&source, 0, 0, width, height);
+    if (source.width <= 0 || source.height <= 0) return false;
+    /* 源区域先与控件矩形求交钳位（Qt 只拒绝**交叠为空**的源矩形：
+       QWidget::grab qwidget.cpp:5257 `if (!r.intersects(rect()))
+       return QPixmap();`；QWidget::render 对空 paintRegion 同样直接返回，
+       qwidget.cpp:5158/5682）。越界/负原点一律钳到 [0,w)×[0,h)，交叠
+       为空才 false——与 XWidget_grab_2 的钳位口径一致。中间量用 int64
+       防止 x+width 溢出（Qt 侧 QRect 相交用 qint64 比较，同式）。 */
+    x1 = source.x;
+    y1 = source.y;
+    x2 = x1 + (int64_t)source.width;
+    y2 = y1 + (int64_t)source.height;
+    if (x1 < 0) x1 = 0;
+    if (y1 < 0) y1 = 0;
+    if (x2 > width) x2 = width;
+    if (y2 > height) y2 = height;
+    if (x1 >= x2 || y1 >= y2) return false;
+    XRect_init(&source, (int)x1, (int)y1, (int)(x2 - x1), (int)(y2 - y1));
+    offsetX = targetOffset ? targetOffset->x : 0;
+    offsetY = targetOffset ? targetOffset->y : 0;
+    /* 快照画布 = 钳位后源区域尺寸（逻辑画布 dpr=1，与 XWidget_render
+       同规格：输出交给调用方 painter 的 dpr 状态合成）。origin 取
+       (-source.x,-source.y) ⇒ 源区域左上角映射到画布 (0,0)，与
+       XWidget_grab_2 的抓取路径同源；renderSubtree 内部把脏区反向平移
+       回控件坐标（2026-11-22 根修），消费 PAINT 矩形的控件在非零原点
+       源区域下同样正确。 */
+    image = xwidget_createSnapshotImage(source.width, source.height);
+    if (!image) return false;
+    /* 公开 render 入口 ⇒ 允许按 flags 消费 DrawWindowBackground（重定向根
+       先回填 palette Window 底；显式缺该位时仍从全透明起画）。 */
+    if (!xwidget_renderSubtree(self, image, -source.x, -source.y, flags,
+                               true)) {
+        XClassDelete(image);
+        return false;
+    }
+    /* 源区域左上角落在 painter 坐标的 targetOffset——Qt
+       qwidget.cpp:5700-5702 `offset = targetOffset; offset -=
+       paintRegion.boundingRect().topLeft();` 同式（源的包围框左上角
+       对应 targetOffset，随后整棵子树按该偏移绘制）。 */
+    drawn = XPainter_drawImage(painter, image, offsetX, offsetY);
+    XClassDelete(image);
+    return drawn;
+}
+
+bool XWidget_render_2(XWidget* self, XPainter* painter,
+                      const XPoint* targetOffset, const XRect* sourceRect)
+{
+    /* Qt 缺省 RenderFlags = DrawWindowBackground|DrawChildren
+       （qwidget.cpp:5112 `render(painter, targetOffset, sourceRegion,
+       RenderFlags(DrawWindowBackground | DrawChildren))`）。 */
+    return XWidget_render_3(self, painter, targetOffset, sourceRect,
+                            XWIDGET_RENDER_FLAGS_DEFAULT);
+}
+
+bool XWidget_render_device(XWidget* self, XPaintDevice* target,
+                           const XPoint* targetOffset, const XRect* sourceRect,
+                           XWidgetRenderFlags flags)
+{
+    XPainter painter;
+    bool ok;
+    if (!self || !target) return false;
+    /* 对标 QWidget::render(QPaintDevice*)（qwidget.cpp:5119-5122）：
+       `QPainter p(target); render(&p, targetOffset, sourceRegion,
+       renderFlags);`。设备未开放 begin（未注册 beginPainter）时如实失败
+       ——XWidget 自身的设备属于该情形（X 无 Qt 的 active shared painter
+       模型，头注已登记为不支持）。 */
+    XPainter_init(&painter, NULL);
+    if (!XPainter_begin(&painter, target)) {
+        XPainter_deinit(&painter);
+        return false;
+    }
+    ok = XWidget_render_3(self, &painter, targetOffset, sourceRect, flags);
+    XPainter_end(&painter);
+    XPainter_deinit(&painter);
+    return ok;
 }
 
 XImage* XWidget_grab(const XWidget* self)
@@ -15612,7 +16677,20 @@ XImage* XWidget_grab(const XWidget* self)
        两条路径的输出规格分叉。dpr=1 时与旧实现逐位一致。 */
     image = xwidget_createSnapshotImageDpr(width, height, grabDpr);
     if (!image) return NULL;
-    if (!xwidget_renderSubtree(widget, image, 0, 0)) {
+    /* Qt QWidget::grab 显式传 DrawWindowBackground|DrawChildren|IgnoreMask
+       （qwidget.cpp:5246）：本控件自身遮罩不参与裁剪（整幅矩形快照），
+       后代遮罩恒生效（qwidget.cpp:5774/5791）。
+       【DrawWindowBackground 2026-11-26】grab 快照**先回填 palette Window
+       底**——Qt 的 grab 走 render 的 DrawAsRoot 分支（qwidget.cpp:5246 →
+       5724-5725 → 2288-2303），autoFillBackground=false 亦然；X 侧由
+       windowBackgroundFill=true 置内部位，paintTreeRec 在重定向根
+       paintEvent 之前按同一条件回填（xwidget_fillRedirectWindowBackground）。
+       边界：带启用中图形效果的根走效果分支（在 paintBackground 之前返回，
+       qwidget.cpp:5488-5521）⇒ 外层快照不回填，效果输出以外保持透明；
+       效果源快照自身按 Qt pixmap() 口径只带 DrawChildren（qwidget.cpp:
+       5872-5873），两处均与 Qt 同域。 */
+    if (!xwidget_renderSubtree(widget, image, 0, 0,
+                               XWIDGET_RENDER_FLAGS_GRAB, true)) {
         XClassDelete(image);
         return NULL;
     }
@@ -15668,7 +16746,13 @@ XImage* XWidget_grab_2(const XWidget* self, const XRect* rect)
     image = xwidget_createSnapshotImageDpr(source.width, source.height,
                                            grabDpr);
     if (!image) return NULL;
-    if (!xwidget_renderSubtree(widget, image, -source.x, -source.y)) {
+    /* 同 XWidget_grab：IgnoreMask（qwidget.cpp:5246）——子区域抓图同样
+       不受本控件自身遮罩裁剪（祖先遮罩仍由各自层的 paintTree 施加）；
+       DrawWindowBackground 同 grab 口径**消费**（windowBackgroundFill=true：
+       重定向根先回填 palette Window 底；带启用中效果的根走效果分支、
+       不回填，与 Qt qwidget.cpp:5488-5521 同域）。 */
+    if (!xwidget_renderSubtree(widget, image, -source.x, -source.y,
+                               XWIDGET_RENDER_FLAGS_GRAB, true)) {
         XClassDelete(image);
         return NULL;
     }
@@ -15873,7 +16957,18 @@ static bool xwidget_drawWithGraphicsEffect(XWidget* widget,
         XRect keep;
         if (savedClip) keep = *savedClip;
         XPainter_clearSurfaceClipRect();
-        rendered = xwidget_renderSubtree(widget, snapshot, 0, 0);
+        /* 效果源快照是本控件+可见子树的离屏输出。取源 flags 按 Qt
+           QWidgetEffectSourcePrivate::pixmap 的口径（qwidget.cpp:5872-5873）：
+           `pixmap.fill(Qt::transparent); m_widget->render(&pixmap, ...,
+           QWidget::DrawChildren);` —— **不带 DrawWindowBackground**
+           （pixmap 已先清透明；窗口背景由效果回贴落在外层目标上，源里不烘
+           窗口底色；本框架的效果管线即该 pixmap 形态）。重定向根自身遮罩
+           照常参与求交（IgnoreMask 未置位，qwidget.cpp:5404-5405），后代
+           遮罩也被逐层施加（qwidget.cpp:5774/5791）。 */
+        rendered = xwidget_renderSubtree(widget, snapshot, 0, 0,
+                                         (XWidgetRenderFlags)
+                                             XWidgetRenderFlag_DrawChildren,
+                                         false);
         if (savedClip)
             XPainter_setSurfaceClipRect(&keep, savedTarget);
         else

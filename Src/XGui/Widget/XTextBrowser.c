@@ -30,6 +30,7 @@
  * XTEXTDOCUMENT_ON，故用本地字面量，见 XTextBrowserSourceType 注释）。 */
 #define XTB_RES_UNKNOWN   0  /**< UnknownResource。 */
 #define XTB_RES_HTML      1  /**< HtmlResource。 */
+#define XTB_RES_IMAGE     2  /**< ImageResource。 */
 #define XTB_RES_MARKDOWN  4  /**< MarkdownResource。 */
 
 static void xtb_emitStr(XTextBrowser* self, size_t signal, const char* text);
@@ -45,6 +46,9 @@ static bool xtb_history_alloc(XTextBrowser* self);
 static XString* xtb_history_entry(const XTextBrowser* self, int logical);
 static void xtb_history_set(XTextBrowser* self, int logical, XString* value);
 static const XString* xtb_history_relative(const XTextBrowser* self, int index);
+static int xtb_history_logical(const XTextBrowser* self, int index);
+static const XString* xtb_history_titleAt(const XTextBrowser* self, int logical);
+static void xtb_history_setTitle(XTextBrowser* self, int logical, XString* value);
 static void xtb_linkActivatedForward(XObject* receiver, XVarList* args);
 static void xtb_linkHoveredForward(XObject* receiver, XVarList* args);
 
@@ -70,9 +74,21 @@ static bool xtb_history_alloc(XTextBrowser* self)
         XFree_System(slots);
         return false;
     }
-    for (i = 0; i < XTB_HISTORY_MAX; ++i) {
-        slots[i] = NULL;
-        types[i] = 0; /* UnknownResource */
+    {
+        XString** titles = (XString**)XMemory_malloc(
+            sizeof(XString*) * (size_t)XTB_HISTORY_MAX,
+            XCLASS_DEFAULT_MEMORY_TYPE);
+        if (!titles) {
+            XFree_System(types);
+            XFree_System(slots);
+            return false;
+        }
+        for (i = 0; i < XTB_HISTORY_MAX; ++i) {
+            slots[i] = NULL;
+            types[i] = 0; /* UnknownResource */
+            titles[i] = NULL;
+        }
+        self->m_historyTitles = titles;
     }
     self->m_history = slots;
     self->m_historyTypes = types;
@@ -132,6 +148,45 @@ static void xtb_history_setType(XTextBrowser* self, int logical, int type)
         [(self->m_historyStart + logical) % self->m_historyCapacity] = type;
 }
 
+/** @brief 读取某逻辑下标条目的标题（未分配/越界 NULL；借用指针）。 */
+static const XString* xtb_history_titleAt(const XTextBrowser* self, int logical)
+{
+    if (!self || !self->m_historyTitles || self->m_historyCapacity <= 0 ||
+        logical < 0 || logical >= self->m_historyCount)
+        return NULL;
+    return self->m_historyTitles
+        [(self->m_historyStart + logical) % self->m_historyCapacity];
+}
+
+/** @brief 写入某逻辑下标的标题（所有权转移给历史栈；同环形映射）。 */
+static void xtb_history_setTitle(XTextBrowser* self, int logical, XString* value)
+{
+    if (!self || !self->m_historyTitles || self->m_historyCapacity <= 0 ||
+        logical < 0 || logical >= self->m_historyCapacity)
+        return;
+    self->m_historyTitles
+        [(self->m_historyStart + logical) % self->m_historyCapacity] = value;
+}
+
+/**
+ * @brief      相对偏移 → 逻辑下标（逻辑 0 = 最老条目）。
+ * @details    Qt 6.8 的 QTextBrowserPrivate::history(i)（qtextbrowser.cpp:
+ *             69-81）：i<=0 取 stack[size+i-1]（当前条目的逻辑下标 c 满足
+ *             c+i），i>0 取 forwardStack[size-i]（同样映射到 c+i）——两种
+ *             情况的逻辑下标都等于 `当前逻辑下标 + i`，越界返回空条目。
+ * @param      self 目标控件；可为 NULL。
+ * @param      index 相对当前条目的偏移（0 当前、负后退、正前进）。
+ * @return     有效逻辑下标；无历史/越界返回 -1。
+ */
+static int xtb_history_logical(const XTextBrowser* self, int index)
+{
+    int logical;
+    if (!self || self->m_historyIndex < 0) return -1;
+    logical = self->m_historyIndex + index;
+    if (logical < 0 || logical >= self->m_historyCount) return -1;
+    return logical;
+}
+
 /**
  * @brief      按相对偏移解析历史条目（对标 Qt history(i) 语义）。
  * @param      self 目标控件；可为 NULL。
@@ -140,10 +195,8 @@ static void xtb_history_setType(XTextBrowser* self, int logical, int type)
  */
 static const XString* xtb_history_relative(const XTextBrowser* self, int index)
 {
-    int logical;
-    if (!self || self->m_historyIndex < 0) return NULL;
-    logical = self->m_historyIndex + index;
-    if (logical < 0 || logical >= self->m_historyCount) return NULL;
+    int logical = xtb_history_logical(self, index);
+    if (logical < 0) return NULL;
     return xtb_history_entry(self, logical);
 }
 
@@ -240,7 +293,9 @@ static void VXTextBrowser_deinit(XTextBrowser* self)
     /* 历史环形数组：按逻辑下标遍历释放全部条目后释放槽位数组。 */
     for (i = 0; i < self->m_historyCount; ++i) {
         XString* entry = xtb_history_entry(self, i);
+        XString* title = (XString*)xtb_history_titleAt(self, i);
         if (entry) XClassDelete((XClass*)entry);
+        if (title) XClassDelete((XClass*)title);
     }
     if (self->m_history) {
         XFree_System(self->m_history);
@@ -249,6 +304,10 @@ static void VXTextBrowser_deinit(XTextBrowser* self)
     if (self->m_historyTypes) {
         XFree_System(self->m_historyTypes);
         self->m_historyTypes = NULL;
+    }
+    if (self->m_historyTitles) {
+        XFree_System(self->m_historyTitles);
+        self->m_historyTitles = NULL;
     }
     self->m_historyCount = 0;
     self->m_historyIndex = -1;
@@ -292,13 +351,7 @@ static void xtb_linkActivatedForward(XObject* receiver, XVarList* args)
     xtb_emitText(browser, (size_t)XTextBrowser_anchorClicked_signal, url);
     if (!browser->m_openLinks) return; /* Qt：!openLinks 发完即返回。 */
     if (browser->m_openExternalLinks) {
-        XPlatformServices* svc = XPlatformServices_create();
-        if (svc) {
-            XPlatformServices_openUrl_2(svc, url);
-            /* 非 XClass 裸结构体：XClassDelete 读越界堆标记后不释放 ⇒
-               泄漏；用 create 配对的 XPlatformServices_destroy。 */
-            XPlatformServices_destroy(svc);
-        }
+        XPlatformServices_openUrlOnce(url);
     } else {
         XTextBrowser_setSource(browser, url);
     }
@@ -338,18 +391,12 @@ static bool VX_browser_eventFilter(XObject* self, XObject* watched,
              * 202-213）：anchorClicked 与导航解耦——openLinks=false 时仍
              * 发射 anchorClicked 后返回，不丢弃观察点。 */
             xtb_emitText(browser,
-                         (size_t)XTextBrowser_anchorClicked_signal(browser,
-                                                                   url),
+                         XSignal(XTextBrowser_anchorClicked_signal),
                          url);
             if (browser->m_openLinks) {
                 if (browser->m_openExternalLinks) {
                     /* 外链开关：交平台服务按桌面方式打开（不作为源导航）。 */
-                    XPlatformServices* svc = XPlatformServices_create();
-                    if (svc) {
-                        XPlatformServices_openUrl_2(svc, url);
-                        /* 非 XClass 裸结构体：必须用配对 destroy（同上）。 */
-                        XPlatformServices_destroy(svc);
-                    }
+                    XPlatformServices_openUrlOnce(url);
                 } else {
                     /* 对标 openLinks 默认：链接作为浏览源触发导航。 */
                     XTextBrowser_setSource(browser, url);
@@ -379,8 +426,7 @@ static bool VX_browser_eventFilter(XObject* self, XObject* watched,
             if (hasUrl)
                 browser->m_hoverAnchor = XString_create_utf8(url);
             xtb_emitText(browser,
-                         (size_t)XTextBrowser_highlighted_signal(browser,
-                                                                 url),
+                         XSignal(XTextBrowser_highlighted_signal),
                          hasUrl ? url : "");
         }
         if (anchor) XClassDelete(anchor);
@@ -388,12 +434,26 @@ static bool VX_browser_eventFilter(XObject* self, XObject* watched,
     return false;
 }
 
+/* 资源加载虚槽的**基类缺省实现**（对标 QTextBrowser::loadResource，
+ * qtextbrowser.cpp:1138-1155）；挂表见 class_init，定义见本文件后段
+ * 「XTextBrowser_loadResource」处。 */
+static XVariant* VXTextBrowser_loadResource(const XTextBrowser* self,
+                                            int type, const char* name);
+
 XVtable* XTextBrowser_class_init(void)
 {
     XVTABLE_INIT_DEFAULT(XTextBrowser)
     XVTABLE_INHERIT_XCLASS(XTextEdit);
     XVTABLE_OVERLOAD_DEFAULT(EXClass_Deinit, VXTextBrowser_deinit);
     XVTABLE_OVERLOAD_DEFAULT(EXObject_EventFilter, VX_browser_eventFilter);
+    /* 〔2026-11-21 开放〕loadResource 由普通函数提为**虚槽**（Qt 侧即
+     * virtual override，qtextbrowser.h:40）⇒ 派生浏览器可自定义资源来源。
+     * 此前普通函数 ⇒ 派生类无法覆写 ⇒ 矩阵 §2 登记的「能力面缺口」。
+     * 缺省行为逐条不变（findFile 次序 + 文档级入口读取/缓存）；单文件
+     * 上限由 4 MiB 提高到 512 MiB（旧 4 MiB 是 X 自加偏差，Qt 的
+     * QFile::readAll 无业务上限，仅受 QByteArray::maxSize() 约束）。 */
+    XVTABLE_OVERLOAD_DEFAULT(EXTextBrowser_LoadResource,
+                             VXTextBrowser_loadResource);
     return XVTABLE_DEFAULT;
 }
 
@@ -419,6 +479,12 @@ void XTextBrowser_init(XTextBrowser* self, XWidget* parent, XWidgetFlags flags)
         self->m_base.m_textDoc = NULL;
     }
     self->m_base.m_textDoc = XTextDocument_create_ex(XCLASS_DEFAULT_MEMORY_TYPE);
+    /* [2026-11-22 顺序修复] 上面 475 行的 setUndoRedoEnabled(false) 作用在
+     * **旧**文档上；此处重建的新文档缺省 undoRedo=true，而 XTextEdit 的
+     * getter 现已按 Qt 读文档（qtextedit.h:116-119）⇒ 必须对新文档再关一次，
+     * 否则 XTextBrowser「恒只读、撤销重做关闭」的既有语义丢失。 */
+    if (self->m_base.m_textDoc)
+        XTextDocument_setUndoRedoEnabled(self->m_base.m_textDoc, false);
 #endif
     self->m_historyCount = 0;
     self->m_historyIndex = -1;
@@ -466,10 +532,75 @@ XTextBrowser* XTextBrowser_create_ex(XMemoryType memory, XWidget* parent, XWidge
     return self;
 }
 
-/** @brief 资源文件读取上限（4 MiB；Qt 无上限，见 gaps）。 */
-#define XTB_RESOURCE_MAX_BYTES (4u * 1024u * 1024u)
+/** @brief 资源文件读取上限（512 MiB；Qt 的 QFile::readAll 无业务上限，
+ *         仅 QByteArray::maxSize()≈qsizetype 上限——qtextbrowser.cpp:1146）。
+ *         旧版 4 MiB 是 X 自加偏差（Qt 无此限制），现提高到 512 MiB 对齐
+ *         Qt「可读大资源」语义，同时留出防 OOM/整数溢出的有界护栏
+ *         （与文档级入口的 XTD_RESOURCE_MAX_BYTES 同口径）。 */
+#define XTB_RESOURCE_MAX_BYTES (512u * 1024u * 1024u)
 
+#if XTEXTDOCUMENT_ON
+/** @brief 判断路径是否绝对（POSIX '/' 与 Windows 盘符）。
+ *  @note  只用于决定 findFile 的「绝对路径直接用」分支
+ *         （qtextbrowser.cpp:141-172）。 */
+static bool xtb_pathIsAbsolute(const char* path)
+{
+    if (!path || !path[0]) return false;
+    if (path[0] == '/' || path[0] == '\\') return true;
+    if (((path[0] >= 'A' && path[0] <= 'Z') ||
+         (path[0] >= 'a' && path[0] <= 'z')) && path[1] == ':')
+        return true;
+    return false;
+}
+
+/** @brief 委托**文档级资源加载入口**取资源（浏览器不复制第二条文件读取/
+ *         解码链，只保留 Qt 的 findFile 路径解析职责）。
+ *  @details 解析次序（qtextbrowser.cpp:141-172 的 findFile / resolveUrl）：
+ *           ① 绝对路径 ⇒ 直接交给 XTextDocument_loadResource；
+ *           ② 相对名 ⇒ 依次试 `searchPath + "/" + 名称`；
+ *           ③ 再试原样名称（当前工作目录 / 文档 baseUrl）。
+ *           字节读取、图像解码与**缓存**（同 URL 只读一次）全在文档入口。
+ *  @return 文档资源表的借用载荷（ImageResource 为 const XImage*，文本型
+ *          为 const char*）；不可读返回 NULL。 */
+static const void* xtb_delegateLoad(const XTextBrowser* self, int type,
+                                    const char* name)
+{
+    XTextDocument* doc;
+    if (!self || !name || !name[0]) return NULL;
+    doc = self->m_base.m_textDoc;
+    if (!doc) return NULL;
+    if (xtb_pathIsAbsolute(name))
+        return XTextDocument_loadResource(doc, type, name);
+    if (self->m_searchPaths) {
+        size_t count = XStringList_size_base(
+            (const XContainer*)self->m_searchPaths);
+        size_t i;
+        for (i = 0; i < count; ++i) {
+            const XString* path = (const XString*)XStringList_at_base(
+                (const XVector*)self->m_searchPaths, i);
+            const char* base = path ? XString_toUtf8(path) : NULL;
+            size_t len;
+            char* joined;
+            const void* hit;
+            if (!base || !base[0]) continue;
+            len = XStrlen(base) + XStrlen(name) + 2;
+            joined = (char*)XMalloc_System(len);
+            if (!joined) continue;
+            XSnprintf(joined, len, "%s%s%s", base,
+                      (base[XStrlen(base) - 1] == '/') ? "" : "/", name);
+            hit = XTextDocument_loadResource(doc, type, joined);
+            XFree_System(joined);
+            if (hit) return hit;
+        }
+    }
+    return XTextDocument_loadResource(doc, type, name);
+}
+#endif /* XTEXTDOCUMENT_ON */
+
+#if !XTEXTDOCUMENT_ON
 /** @brief 读取整个文件为 NUL 结尾的堆文本（调用方 XFree_System）。
+ *  @note  仅在 XTEXTDOCUMENT_ON=0 的裁剪构型下使用：此时没有文档对象，
+ *         浏览器只能自带最小文件读取（有文档时一律走 xtb_delegateLoad）。
  *  @return 读取成功返回缓冲区；不可读/空/超限返回 NULL。 */
 static char* xtb_readFile(const char* path)
 {
@@ -548,6 +679,7 @@ static char* xtb_resolveFile(const XTextBrowser* self, const char* name)
     text = xtb_readFile(name); /* 相对当前工作目录。 */
     return text;
 }
+#endif /* !XTEXTDOCUMENT_ON */
 
 /** @brief 按扩展名推断资源类型（qtextbrowser.cpp:277-287）。 */
 static int xtb_guessType(const char* name)
@@ -585,18 +717,72 @@ const char* XTextBrowser_source(const XTextBrowser* self)
     return text ? text : "";
 }
 
+/** @brief 资源加载虚槽的**基类缺省实现**（对标 QTextBrowser::loadResource，
+ *         qtextbrowser.cpp:1138-1155）。
+ *  @details 既有行为逐条不变：绝对路径直接用、相对名依次拼 searchPaths
+ *           （Qt 的 findFile 次序，qtextbrowser.cpp:141-172），字节读取/
+ *           解码/**缓存**全在文档级入口 `XTextDocument_loadResource`，
+ *           本函数只做「字节 → XVariant」的返回形态适配；**单文件上限
+ *           512 MiB**（`XTB_RESOURCE_MAX_BYTES`；旧版 4 MiB 是登记的有意
+ *           偏差，Qt 的 QFile::readAll 无业务上限，仅 QByteArray::maxSize()
+ *           理论约束——qtextbrowser.cpp:1146/qiodevice.cpp:1226-1271）。
+ *           〔2026-11-21 开放〕本函数此前是公开入口
+ *           `XTextBrowser_loadResource` 的唯一实现；现拆成「static 缺省
+ *           实现（挂表）+ 公开分派入口」，**行为逐条不变**。 */
+static XVariant* VXTextBrowser_loadResource(const XTextBrowser* self,
+                                            int type, const char* name)
+{
+    XVariant* var = NULL;
+    if (!self || !name || !name[0]) return NULL;
+#if XTEXTDOCUMENT_ON
+    /* 收口：与文档级入口**同一实现**（字节读取/解码/缓存全在
+     * XTextDocument_loadResource，本函数只做 Qt 的 findFile 解析与
+     * 「QByteArray → QVariant」的返回形态适配）。既有的 HtmlResource
+     * 行为（读到文件 ⇒ 文本变体；不可读 ⇒ NULL）逐项不变。 */
+    {
+        const void* hit = xtb_delegateLoad(self, type, name);
+        if (!hit) return NULL;
+        if (type == (int)XTB_RES_IMAGE)
+            return XImage_toVariant((const XImage*)hit);
+        return XString_toVariant_utf8((const char*)hit);
+    }
+#else
+    {
+        char* text;
+        (void)type; /* 无文档构型下 Qt 的 override 亦不使用 type。 */
+        text = xtb_resolveFile(self, name);
+        if (!text) return NULL;
+        var = XString_toVariant_utf8(text);
+        XFree_System(text);
+    }
+#endif
+    return var;
+}
+
+/** @brief 资源加载的**对外入口**：按虚表槽分派（对标 virtual loadResource，
+ *         qtextbrowser.h:40）。
+ *  @details 派生浏览器在 `XVTABLE_OVERLOAD_DEFAULT(EXTextBrowser_LoadResource,
+ *           …)` 挂自己的实现即可接管本入口；未挂表时走基类缺省
+ *           （VXTextBrowser_loadResource，行为与改造前逐条一致）。派生槽内
+ *           要回落基类口径用 `XClass_Parent(XTextBrowser,
+ *           EXTextBrowser_LoadResource,
+ *           XVariant*(*)(const XTextBrowser*, int, const char*))`。
+ *  @param self 目标浏览器；可为 NULL。
+ *  @param type XTDResourceType。
+ *  @param name 资源名（UTF-8 URL/路径）；可为 NULL。
+ *  @return 基类缺省返回资源变体（调用方 XClassDelete 释放）；不可读返回
+ *         NULL（等价无效 QVariant）。 */
 XVariant* XTextBrowser_loadResource(const XTextBrowser* self, int type,
                                     const char* name)
 {
-    char* text;
-    XVariant* var;
-    (void)type; /* Qt 的 override 亦不使用 type（qtextbrowser.cpp:1138）。 */
-    if (!self || !name || !name[0]) return NULL;
-    text = xtb_resolveFile(self, name);
-    if (!text) return NULL;
-    var = XString_toVariant_utf8(text);
-    XFree_System(text);
-    return var;
+    if (ISNULL(self, "")) return NULL;
+    if (ISNULL(XClassGetVtable(self), "")) return NULL;
+    if (!XClassGetVirtualFunc(self, EXTextBrowser_LoadResource, XVariant*))
+        return VXTextBrowser_loadResource(self, type, name);
+    return XClassGetVirtualFunc(
+        self, EXTextBrowser_LoadResource,
+        XVariant* (*)(const XTextBrowser*, int, const char*))(self, type,
+                                                              name);
 }
 
 XTextBrowserSourceType XTextBrowser_sourceType(const XTextBrowser* self)
@@ -615,6 +801,7 @@ void XTextBrowser_setOpenLinks(XTextBrowser* self, bool open)
     if (!self) return;
     self->m_openLinks = open;
 }
+
 
 void XTextBrowser_setHtml(XTextBrowser* self, const char* html)
 {
@@ -654,6 +841,7 @@ static void xtb_setSourceInternal(XTextBrowser* self, const char* url,
                                   int type, bool addHistory)
 {
     XString* copy;
+    XString* prevTitle = NULL;
     int li;
 
     if (!self) return;
@@ -662,6 +850,13 @@ static void xtb_setSourceInternal(XTextBrowser* self, const char* url,
     if (!self->m_source) self->m_source = XString_create();
     if (self->m_source)
         XString_assign_utf8(self->m_source, url ? url : "");
+    /* 导航前旧条目的标题快照（Qt doSetSource 先 createHistoryEntry() 捕获
+     * 旧文档的 documentTitle()，加载后 `d->stack.top() = historyEntry`，
+     * qtextbrowser.cpp:816-830）——旧条目在停留期间标题可变，离场时刷新。 */
+    if (addHistory && self->m_historyIndex >= 0) {
+        const char* prev = XTextEdit_documentTitle(&self->m_base);
+        prevTitle = XString_create_utf8(prev ? prev : "");
+    }
     /* 加载资源并呈现（对标 qtextbrowser.cpp:289-341：HtmlResource ⇒
        setHtml、MarkdownResource ⇒ setMarkdown）。读不到资源时保留正文。 */
     {
@@ -676,6 +871,8 @@ static void xtb_setSourceInternal(XTextBrowser* self, const char* url,
                     XTextBrowser_setHtml(self, text);
             }
             XClassDelete((XClass*)resource);
+            /* Markdown 路径不经 XTextBrowser_setHtml ⇒ 统一在此同步文档
+             * 标题（无 title 同步为空串；HTML 路径重复同步为幂等）。 */
         }
     }
     xtb_emitStr(self, (size_t)XTextBrowser_sourceChanged_signal,
@@ -704,16 +901,34 @@ static void xtb_setSourceInternal(XTextBrowser* self, const char* url,
     if (self->m_historyIndex >= 0) {
         const XString* top = xtb_history_entry(self, self->m_historyIndex);
         if (top && XString_equals(top, self->m_source, XChar_CaseSensitive)) {
+            /* Qt 同源早退在 `stack.top() = historyEntry` 之前返回 ⇒ 旧条目
+             * 标题不刷新（qtextbrowser.cpp:825-827）。 */
+            if (prevTitle) XClassDelete((XClass*)prevTitle);
             xtb_updateNavigationState(self);
             return;
         }
+    }
+    /* 旧当前条目离场：标题刷新为导航前捕获的 documentTitle()（Qt：
+     * `d->stack.top() = historyEntry`，qtextbrowser.cpp:829-830）。 */
+    if (prevTitle && self->m_historyIndex >= 0) {
+        XString* stale = (XString*)xtb_history_titleAt(self, self->m_historyIndex);
+        if (stale) XClassDelete((XClass*)stale);
+        xtb_history_setTitle(self, self->m_historyIndex, prevTitle);
+        prevTitle = NULL;
+    }
+    if (prevTitle) {
+        XClassDelete((XClass*)prevTitle);
+        prevTitle = NULL;
     }
     /* 新导航清掉 forward 历史（对标 Qt：重新访问旧地址时
        forward 条目被截断并释放，避免环形覆盖泄漏）。 */
     for (li = self->m_historyIndex + 1; li < self->m_historyCount; ++li) {
         XString* stale = xtb_history_entry(self, li);
+        XString* staleTitle = (XString*)xtb_history_titleAt(self, li);
         if (stale) XClassDelete((XClass*)stale);
+        if (staleTitle) XClassDelete((XClass*)staleTitle);
         xtb_history_set(self, li, NULL);
+        xtb_history_setTitle(self, li, NULL);
     }
     if (self->m_historyCount > self->m_historyIndex + 1)
         self->m_historyCount = self->m_historyIndex + 1;
@@ -727,11 +942,14 @@ static void xtb_setSourceInternal(XTextBrowser* self, const char* url,
         xtb_updateNavigationState(self);
         return;
     }
-    /* 容量已满：环形覆盖最老条目（逻辑第 0 条）。 */
+    /* 容量已满：环形覆盖最老条目（逻辑第 0 条；URL/类型/标题三组同环）。 */
     if (self->m_historyCount >= self->m_historyCapacity) {
         XString* oldest = xtb_history_entry(self, 0);
+        XString* oldestTitle = (XString*)xtb_history_titleAt(self, 0);
         if (oldest) XClassDelete((XClass*)oldest);
+        if (oldestTitle) XClassDelete((XClass*)oldestTitle);
         xtb_history_set(self, 0, NULL);
+        xtb_history_setTitle(self, 0, NULL);
         self->m_historyStart =
             (self->m_historyStart + 1) % self->m_historyCapacity;
         self->m_historyCount--;
@@ -739,10 +957,48 @@ static void xtb_setSourceInternal(XTextBrowser* self, const char* url,
     }
     xtb_history_set(self, self->m_historyCount, copy);
     xtb_history_setType(self, self->m_historyCount, type);
+    {
+        /* 条目入栈时快照当前文档标题（Qt：entry.title = documentTitle()，
+         * qtextbrowser.cpp:832-836）；分配失败留空 ⇒ historyTitle 返回
+         * 空串（与「无 title 文档」同口径，不冒用 URL）。 */
+        const char* title = XTextEdit_documentTitle(&self->m_base);
+        XString* titleCopy = XString_create_utf8(title ? title : "");
+        xtb_history_setTitle(self, self->m_historyCount, titleCopy);
+    }
     self->m_historyIndex = self->m_historyCount;
     self->m_historyCount++;
     xtb_emitVoid(self, (size_t)XTextBrowser_historyChanged_signal);
     xtb_updateNavigationState(self);
+}
+
+/**
+ * @brief      把当前条目的标题刷新为实时 documentTitle()（离场快照）。
+ * @details    Qt 的 backward() 先 `d->forwardStack.push(
+ *             d->createHistoryEntry())`（qtextbrowser.cpp:915-925），
+ *             forward() 先 `d->stack.top() = d->createHistoryEntry()`
+ *             （:934-947）；createHistoryEntry 取当前文档的
+ *             documentTitle()（:559-564）——即**离开当前条目时**其标题按
+ *             实时文档刷新，随后才恢复目标条目。home() 走公共
+ *             setSource（:957-962），由 addHistory 分支完成同一刷新
+ *             （见 xtb_setSourceInternal 的 prevTitle）。
+ *             本机 Qt 6.8.0 offscreen 探针：A→B 后把当前文档标题改为
+ *             TitleB2，backward 后 historyTitle(+1)=TitleB2，forward 后
+ *             historyTitle(0)=TitleB2。
+ * @param      self 目标控件；NULL/无历史/标题数组未分配时无操作。
+ * @return     无返回值。
+ */
+static void xtb_refreshCurrentTitle(XTextBrowser* self)
+{
+    const char* title;
+    XString* copy;
+    XString* stale;
+    if (!self || self->m_historyIndex < 0 || !self->m_historyTitles) return;
+    title = XTextEdit_documentTitle(&self->m_base);
+    copy = XString_create_utf8(title ? title : "");
+    if (!copy) return;
+    stale = (XString*)xtb_history_titleAt(self, self->m_historyIndex);
+    xtb_history_setTitle(self, self->m_historyIndex, copy);
+    if (stale) XClassDelete((XClass*)stale);
 }
 
 void XTextBrowser_backward(XTextBrowser* self)
@@ -753,6 +1009,9 @@ void XTextBrowser_backward(XTextBrowser* self)
     entry = xtb_history_entry(self, self->m_historyIndex - 1);
     if (!entry) return;
     type = xtb_history_type(self, self->m_historyIndex - 1);
+    /* 离场前刷新当前条目标题（Qt createHistoryEntry → forwardStack push，
+     * qtextbrowser.cpp:915-925）。目标条目槽位不受影响。 */
+    xtb_refreshCurrentTitle(self);
     self->m_historyIndex--;
     xtb_setSourceInternal(self, XString_toUtf8(entry), type, false);
 }
@@ -764,19 +1023,31 @@ void XTextBrowser_forward(XTextBrowser* self)
     entry = xtb_history_entry(self, self->m_historyIndex + 1);
     if (!entry) return;
     type = xtb_history_type(self, self->m_historyIndex + 1);
+    /* 离场前刷新当前条目标题（Qt `stack.top() = createHistoryEntry()`，
+     * qtextbrowser.cpp:934-947）。 */
+    xtb_refreshCurrentTitle(self);
     self->m_historyIndex++;
     xtb_setSourceInternal(self, XString_toUtf8(entry), type, false);
 }
 void XTextBrowser_home(XTextBrowser* self)
 {
     XString* entry;
+    XString* urlCopy;
     int type;
     if (!self || self->m_historyCount <= 0) return;
     entry = xtb_history_entry(self, 0);
     if (!entry) return;
     type = xtb_history_type(self, 0);
-    self->m_historyIndex = 0;
-    xtb_setSourceInternal(self, XString_toUtf8(entry), type, false);
+    /* home 是**新导航**不是历史内跳转：Qt `home()` =
+     * `setSource(d->home)`（qtextbrowser.cpp:957-962）⇒ 压入新历史条目并
+     * 清空 forward 分支。本机 Qt 6.8.0 offscreen 探针（A→B→C 后 home）：
+     * backwardHistoryCount=3、forwardHistoryCount=0、historyUrl(-1)=C、
+     * historyUrl(+1) 为空。先拷贝 URL：xtb_setSourceInternal 的
+     * forward 截断/环形覆盖会移动/覆盖原槽位。 */
+    urlCopy = XString_create_copy(entry);
+    if (!urlCopy) return;
+    xtb_setSourceInternal(self, XString_toUtf8(urlCopy), type, true);
+    XClassDelete((XClass*)urlCopy);
 }
 void XTextBrowser_reload(XTextBrowser* self)
 {
@@ -873,10 +1144,14 @@ void XTextBrowser_clearHistory(XTextBrowser* self)
         keepLogical = self->m_historyIndex;
         for (li = 0; li < self->m_historyCount; ++li) {
             XString* stale;
+            XString* staleTitle;
             if (li == keepLogical) continue;
             stale = xtb_history_entry(self, li);
+            staleTitle = (XString*)xtb_history_titleAt(self, li);
             if (stale) XClassDelete((XClass*)stale);
+            if (staleTitle) XClassDelete((XClass*)staleTitle);
             xtb_history_set(self, li, NULL);
+            xtb_history_setTitle(self, li, NULL);
         }
         /* 重设环形起点，使保留的当前条目成为逻辑第 0 条。 */
         self->m_historyStart =
@@ -914,9 +1189,12 @@ int XTextBrowser_forwardHistoryCount(const XTextBrowser* self)
 
 /**
  * @brief      按相对偏移取历史项源 URL（对标 QTextBrowser::historyUrl）。
+ * @details    index 是**相对当前条目**的偏移（Qt 6.8
+ *             qtextbrowser.cpp:69-81 的 QTextBrowserPrivate::history(i)：
+ *             i<=0 取 stack[size+i-1]、i>0 取 forwardStack[size-i]，两种
+ *             情况的逻辑下标均为「当前 + i」）——不是历史绝对下标。
  * @param      self 目标控件；可为 NULL。
- * @param      index 相对当前条目的偏移（项目简化语义，对齐 Qt：0 为
- *             当前条目，-1 为上一条，+1 为下一条，依此类推）。
+ * @param      index 相对当前条目的偏移（0 当前、-1 上一条、+1 下一条）。
  * @return     对应条目 URL 的内部缓存指针（条目变化前有效）；无历史、
  *             越界或转换失败时返回空串。
  */
@@ -931,15 +1209,30 @@ const char* XTextBrowser_historyUrl(const XTextBrowser* self, int index)
 
 /**
  * @brief      按相对偏移取历史项标题（对标 QTextBrowser::historyTitle）。
+ * @details    Qt 6.8：historyTitle(i) 返回 HistoryItem.title
+ *             （qtextbrowser.cpp:1240-1245），该标题在导航时取
+ *             `documentTitle()`（qtextbrowser.cpp:832-836）——文档无
+ *             `<title>` 时为空串，**不回退 URL**（本机 Qt 6.8.0 offscreen
+ *             探针：无 title 文件 ⇒ historyTitle(0)==""）。
+ *             标题在条目入栈时快照；旧当前条目在离场时刷新（Qt
+ *             backward :915-925 / forward :934-947 的 createHistoryEntry；
+ *             home 走 setSource 的 :957-962，均取离场时的实时
+ *             documentTitle()）。
  * @param      self 目标控件；可为 NULL。
  * @param      index 语义同 XTextBrowser_historyUrl。
- * @return     对应条目标题；无历史或越界时返回空串。
- * @note       项目简化：第一版不解析文档，历史条目未记录文档标题，
- *             标题返回对应条目的源 URL 字符串。
+ * @return     对应条目标题；无历史/越界/无标题时返回空串；返回内部
+ *             缓存指针，条目变化前有效。
  */
 const char* XTextBrowser_historyTitle(const XTextBrowser* self, int index)
 {
-    return XTextBrowser_historyUrl(self, index);
+    int logical = xtb_history_logical(self, index);
+    const XString* title;
+    const char* text;
+    if (logical < 0) return "";
+    title = xtb_history_titleAt(self, logical);
+    if (!title) return "";
+    text = XString_toUtf8(title);
+    return text ? text : "";
 }
 
 /**

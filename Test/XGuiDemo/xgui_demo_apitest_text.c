@@ -68,6 +68,7 @@
 #include "XCompleter.h"
 #include "XAbstractItemModel.h"
 #include "XListWidget.h"
+#include "XWidget.h"
 #if XLINEEDIT_ON
 #include "XLineEdit.h"
 #endif
@@ -329,8 +330,11 @@ static int ttxt_run_text_edit(void)
     XAPI_EXPECT(XTextEdit_fontPointSize(te) == 10.0,
                 "XTextEdit: zoomOut(2) 字号 12→10（往返还原）");
     XTextEdit_zoomOut(te, 99);
-    XAPI_EXPECT(XTextEdit_fontPointSize(te) == 1.0,
-                "XTextEdit: zoomOut 下限钳位 1 磅");
+    /* 〔2026-11-21 主线程 Qt 对齐〕Qt QTextEdit::zoomInF（qtextedit.cpp:
+     * 2418-2428）：`newSize = pointSizeF + range; if (newSize <= 0) return;`
+     * ⇒ 减到**非正就整体不动**（保持原字体），**不是钳到 1 磅**。 */
+    XAPI_EXPECT(XTextEdit_fontPointSize(te) == 10.0,
+                "XTextEdit: zoomOut 减到非正保持原字号（Qt 口径，不钳 1 磅）");
     XTextEdit_zoomIn(te, 500);
     XAPI_EXPECT(XTextEdit_fontPointSize(te) == 100.0,
                 "XTextEdit: zoomIn 上限钳位 100 磅（极大值边界）");
@@ -384,8 +388,22 @@ static int ttxt_run_text_edit(void)
 
     /* ---- 6. setHtml 渲染子集 + setRichPreview 预览态。 ---- */
     XTextEdit_setHtml(te, "<i>italic-open");
-    XAPI_EXPECT(XTextEdit_isItalic(te),
-                "XTextEdit: setHtml 未闭合 <i> 行内格式终态=斜体");
+    {
+        /* 〔B2C/FIX-SETHTML 2026-12-08 订正〕旧断言「行内格式终态写当前
+         * 格式 ⇒ isItalic」随产品翻正失效（Qt setContent 在文档替换前抓
+         * charFormatForInsertion、装载完恢复，qwidgettextcontrol.cpp:410/
+         * :488 ⇒ setHtml 不改 currentCharFormat）；斜体的真观测点改为
+         * **文档片段格式**（文档即真源，与 xgui_regression 的文档位置
+         * 断言同款）。 */
+        XTextDocument* doc = XTextEdit_document(te);
+        XTDCharFormat f;
+        XMemset(&f, 0, sizeof(f)); /* 栈值先清零（MSVC /RTC1）。 */
+        XTextDocument_charFormatAt(doc, 0, &f);
+        XAPI_EXPECT(f.italic != 0,
+                    "XTextEdit: setHtml <i> 正文片段斜体（文档口径）");
+        if (f.fontFamily) XClassDelete((XClass*)f.fontFamily);
+        if (f.anchorHref) XClassDelete((XClass*)f.anchorHref);
+    }
     XTextEdit_setHtml(te, "<b>B</b><i>I</i>");
     {
         XString* plain = XTextEdit_toPlainText(te);
@@ -569,14 +587,18 @@ static int ttxt_run_text_edit(void)
                 "XTextEdit: mergeCurrentCharFormat 仅置位方向合并");
     XTextEdit_setCurrentCharFormat(te, (int)XTextEditCharFormat_None);
 
-    /* ---- 12. Markdown 平铺降级（原文承载 + 显示降级）。 ---- */
+    /* ---- 12. Markdown 导出（markdown() 原文承载 + toMarkdown 文档序列化）。 ---- */
     XTextEdit_setMarkdown(te, "# 标题");
     XAPI_EXPECT(strcmp(xapi_cstr(XTextEdit_markdown(te)), "# 标题") == 0,
                 "XTextEdit: setMarkdown 原文承载 markdown() 读回");
     {
         char* md = XTextEdit_toMarkdown(te);
-        XAPI_EXPECT(md && strcmp(md, "# 标题") == 0,
-                    "XTextEdit: toMarkdown 返回 setMarkdown 原文拷贝");
+        /* Qt 6.8.0 offscreen 探针：单块标题文档 toMarkdown = "# 标题\n\n"
+           （qtextdocument.cpp:3683 QTextMarkdownWriter 块尾双换行口径）；
+           旧断言「原文拷贝无尾换行」按 Qt 真语义改判（toMarkdown 委托
+           XTextDocument_toMarkdown 由文档重生成）。 */
+        XAPI_EXPECT(md && strcmp(md, "# 标题\n\n") == 0,
+                    "XTextEdit: toMarkdown 文档序列化（标题+块尾双换行）");
         if (md) XFree_System(md);
     }
     XTextEdit_setPlainText(te, "now plain");
@@ -584,8 +606,10 @@ static int ttxt_run_text_edit(void)
                 "XTextEdit: 内容替换清除 Markdown 原文（文档口径）");
     {
         char* md = XTextEdit_toMarkdown(te);
-        XAPI_EXPECT(md && strcmp(md, "now plain") == 0,
-                    "XTextEdit: 原文清除后 toMarkdown 回退纯文本导出");
+        /* Qt 6.8.0 offscreen 探针：setPlainText("now plain") ⇒ toMarkdown
+           "now plain\n\n"（编辑态文档镜像按纯文本序列化）。 */
+        XAPI_EXPECT(md && strcmp(md, "now plain\n\n") == 0,
+                    "XTextEdit: 原文清除后 toMarkdown 纯文本块序列化");
         if (md) XFree_System(md);
     }
 
@@ -620,6 +644,34 @@ static int ttxt_run_text_edit(void)
     /* ---- 14. loadResource（对标 Qt 默认返回无效 QVariant）。 ---- */
     XAPI_EXPECT(XTextEdit_loadResource(te, 0, "res") == NULL,
                 "XTextEdit: loadResource 恒 NULL（资源未建，Qt 无效载荷）");
+
+    /* ---- 15. text-align：对齐逐行兑现（Qt 块级语义，2026-11-29）。 ----
+       Qt 依据：QTextEdit::setAlignment → QTextCursor::mergeBlockFormat
+       （qtextedit.cpp:750-760，无选区只作用光标所在块）；alignment() →
+       textCursor().blockFormat().alignment()（qtextedit.cpp:766-770）。 */
+    {
+        XTextControl* ctl = te->m_editor ? te->m_editor->m_control : NULL;
+        XAPI_EXPECT(ctl != NULL, "XTextEdit: 内嵌控制器可用（逐行对齐承载）");
+        if (ctl) {
+            XTextEdit_setPlainText(te, "aa\nbb\ncc");
+            XTextControl_setTextCursor(ctl, 0, 0, false);
+            XTextEdit_setAlignment(te, 4);
+            XAPI_EXPECT(XTextEdit_alignment(te) == 4,
+                        "XTextEdit: 对齐 getter=光标块口径（行 0=4）");
+            XAPI_EXPECT(XTextControl_lineAlignment(ctl, 0) == 4,
+                        "XTextEdit: 逐行对齐 provider 行 0=4（编辑态兑现）");
+            XAPI_EXPECT(XTextControl_lineAlignment(ctl, 1) == 1,
+                        "XTextEdit: 块外行 1 保持 Left=1（块级语义）");
+            XAPI_EXPECT(XTextControl_alignment(ctl) == 1,
+                        "XTextEdit: 不再整篇下发控制器（controller 缺省 Left）");
+            XTextControl_setTextCursor(ctl, 3, 3, false);
+            XAPI_EXPECT(XTextEdit_alignment(te) == 1,
+                        "XTextEdit: 对齐 getter 随光标换行（行 1 未设 ⇒ 1）");
+            XTextEdit_setPlainText(te, "");
+            XAPI_EXPECT(XTextEdit_alignment(te) == 1,
+                        "XTextEdit: 空文档对齐回落 m_alignment=1");
+        }
+    }
 
     (void)g_xteTextChanged;
     XClassDelete((XClass*)te);
@@ -691,8 +743,13 @@ static int ttxt_run_plain_text_edit(void)
      * 缺省制表宽度 80 像素；本机探针 80.0）。 */
     XAPI_EXPECT(XPlainTextEdit_tabStopDistance(pte) == 80.0,
                 "XPlainTextEdit: 默认 Tab 步进 80.0（Qt 6.8 缺省）");
-    XAPI_EXPECT(XPlainTextEdit_textInteractionFlags(pte) == 0,
-                "XPlainTextEdit: 交互标志壳镜像缺省 0（编辑器默认组合）");
+    /* 〔2026-11-21 主线程 Qt 对齐〕交互标志缺省 = 可编辑的编辑器组合：
+     * Qt 缺省 Qt::TextEditorInteraction（qwidgettextcontrol.cpp:98）=
+     * Mouse|Keyboard|Editable = 0x13；本库的 XTextControlInteraction_
+     * TextEditorInteraction 位组合**含 Links 位**（= 0x0B）⇒ 对应的
+     * 「可编辑」组合 = 0x0B|0x10 = **0x1B**（形状差异登记在矩阵）。 */
+    XAPI_EXPECT(XPlainTextEdit_textInteractionFlags(pte) == 0x1B,
+                "XPlainTextEdit: 交互标志缺省 0x1B（可编辑组合，Qt 19 口径）");
     XAPI_EXPECT(XPlainTextEdit_blockCount(pte) == 1,
                 "XPlainTextEdit: 空文档 1 个空块（Qt blockCount 口径）");
     XAPI_EXPECT(XPlainTextEdit_lineCount(pte) == 1,
@@ -759,7 +816,12 @@ static int ttxt_run_plain_text_edit(void)
     XPlainTextEdit_setTextInteractionFlags(pte, 2);
     XAPI_EXPECT(XPlainTextEdit_textInteractionFlags(pte) == 2,
                 "XPlainTextEdit: setTextInteractionFlags 壳镜像往返");
+    /* 0 = Qt::NoTextInteraction（qplaintextedit.cpp:2633-2637 原样存）⇒
+     * 控件**零交互**（不可编辑）⇒ 后续剪贴板用例需要可编辑 ⇒ 用完即恢复
+     * 可编辑组合（Qt 缺省 TextEditorInteraction；本库对应组合 0x1B，见
+     * qt-align 的 XPlainTextEdit.interactionFlagsCoupleWithReadOnly）。 */
     XPlainTextEdit_setTextInteractionFlags(pte, 0);
+    XPlainTextEdit_setTextInteractionFlags(pte, 0x1B);
     XPlainTextEdit_setDocumentTitle_2(pte, "T1");
     {
         XString* title = XPlainTextEdit_documentTitle(pte);
@@ -1114,8 +1176,11 @@ static int ttxt_run_text_browser(void)
                 "XTextBrowser: sourceChanged 载荷为新源 URL");
     XAPI_EXPECT(g_xtbHistChanged == 1,
                 "XTextBrowser: setSource 追加历史发射 historyChanged");
-    XAPI_EXPECT(strcmp(xapi_cstr(XTextBrowser_historyTitle(b, 0)), "xtb://q1") == 0,
-                "XTextBrowser: historyTitle(0)=当前条目（简化=URL）");
+    /* [B7] historyTitle = 文档 documentTitle()（Qt qtextbrowser.cpp:
+     * 832-836/1240-1245）：xtb:// 源读不到、文档无 <title> ⇒ 空串
+     * （Qt 探针：无标题文档返回空串，不回退 URL）。 */
+    XAPI_EXPECT(xapi_cstr(XTextBrowser_historyTitle(b, 0))[0] == '\0',
+                "XTextBrowser: historyTitle(0)=documentTitle（无标题=空串）");
     XAPI_EXPECT(strcmp(xapi_cstr(XTextBrowser_historyUrl(b, 0)), "xtb://q1") == 0,
                 "XTextBrowser: historyUrl(0)=当前条目 URL");
     XTextBrowser_setSource(b, "xtb://q2");
@@ -1141,11 +1206,14 @@ static int ttxt_run_text_browser(void)
     XAPI_EXPECT(strcmp(xapi_cstr(XTextBrowser_source(b)), "xtb://q3") == 0,
                 "XTextBrowser: forward 回到 q3");
     XTextBrowser_home(b);
+    /* [B7] Qt home() = setSource(d->home)（qtextbrowser.cpp:957-962）：
+     * 压入一条新历史（q1 成为当前，前一条为 q3）并清空 forward，故
+     * home 后仍可后退（探针 A→B→C 后 home ⇒ back=3、fwd=0、url(-1)=C）。 */
     XAPI_EXPECT(strcmp(xapi_cstr(XTextBrowser_source(b)), "xtb://q1") == 0 &&
-                !XTextBrowser_isBackwardAvailable(b),
-                "XTextBrowser: home 回首条且不可再后退");
-    XAPI_EXPECT(xapi_cstr(XTextBrowser_historyUrl(b, -1))[0] == '\0',
-                "XTextBrowser: historyUrl(-1) 越界返回空串");
+                XTextBrowser_isBackwardAvailable(b),
+                "XTextBrowser: home 回首条（新导航压栈，可后退到 q3）");
+    XAPI_EXPECT(strcmp(xapi_cstr(XTextBrowser_historyUrl(b, -1)), "xtb://q3") == 0,
+                "XTextBrowser: home 后 historyUrl(-1)=上一导航 q3");
     g_xtbSrcChanged = 0;
     XTextBrowser_reload(b);
     /* 对标 QTextBrowser::reload（qtextbrowser.cpp:785-791）：重走 setSource
@@ -1156,16 +1224,18 @@ static int ttxt_run_text_browser(void)
                 "XTextBrowser: reload 载荷为当前源 q1");
     /* 对标 doSetSource 同源早退（qtextbrowser.cpp:748-751）：栈顶同 URL
      * 不重复压历史条目。 */
-    XAPI_EXPECT(g_xtbHistChanged == 3,
+    /* [B7] home 走新导航 ⇒ 已发射第 4 条 historyChanged；reload 同源早退
+     * 不追加（保持 4）。 */
+    XAPI_EXPECT(g_xtbHistChanged == 4,
                 "XTextBrowser: reload 同源不重复压历史（栈顶早退）");
     XTextBrowser_clearHistory(b);
     XAPI_EXPECT(XTextBrowser_backwardHistoryCount(b) == 0 &&
                 XTextBrowser_forwardHistoryCount(b) == 0,
                 "XTextBrowser: clearHistory 清前后条目保留当前");
-    XAPI_EXPECT(g_xtbHistChanged == 4,
-                "XTextBrowser: historyChanged 共 4 次"
-                "（3 次 setSource 追加 + clearHistory；backward/forward/"
-                "home 历史内移动不追加不发射；reload 同源不追加）");
+    XAPI_EXPECT(g_xtbHistChanged == 5,
+                "XTextBrowser: historyChanged 共 5 次"
+                "（3 次 setSource 追加 + home 新导航 + clearHistory；"
+                "backward/forward 历史内移动不追加；reload 同源不追加）");
     /* reload 历史稳定性回归：新源压栈后 reload 保持历史计数不变。 */
     g_xtbHistChanged = 0;
     XTextBrowser_setSource(b, "xtb://r1");
@@ -1690,21 +1760,41 @@ static int ttxt_run_completer(void)
     XAPI_EXPECT(XCompleter_completionRole(c) == 2,
                 "XCompleter: 补全角色默认 2（Qt::EditRole）");
 
-    /* ---- 2. 模型/控件/弹出借用挂接。 ---- */
+    /* ---- 2. 模型/控件借用挂接 + 弹层接管。 ---- */
     XCompleter_setModel(c, model);
     XAPI_EXPECT(XCompleter_model(c) == model,
                 "XCompleter: setModel/model 借用往返");
-    XAPI_EXPECT(XCompleter_completionModel(c) == model,
-                "XCompleter: completionModel 返回底层模型（无代理简化）");
-    /* m_widget/m_popup 为 XWidget* 借用指针，仅验证存取（哨兵语义）。 */
+    /* C11：completionModel 返回**过滤代理模型**（Qt qcompleter.cpp:
+     * 1792-1795 的 d->proxy 口径），不是源模型。 */
+    {
+        XAbstractItemModel* cm = XCompleter_completionModel(c);
+        XAPI_EXPECT(cm != NULL && cm != model,
+                    "XCompleter: completionModel 返回过滤代理模型（Qt 口径）");
+        XAPI_EXPECT(XAbstractItemModel_rowCount(cm) ==
+                    XCompleter_completionCount(c),
+                    "XCompleter: 代理行数 = completionCount");
+        XAPI_EXPECT(XAbstractItemModel_columnCount(cm) == 1,
+                    "XCompleter: 代理单列（completionColumn 口径）");
+        XAPI_EXPECT(XCompleter_completionCount(c) > 0 &&
+                    XAbstractItemModel_data_2(cm, 0, 0) &&
+                    strcmp(XAbstractItemModel_data_2(cm, 0, 0),
+                           "Open File") == 0,
+                    "XCompleter: 代理首行文本 = 补全列文本");
+    }
+    /* m_widget 为借用指针；m_popup 为**接管**指针（Qt setPopup 所有权）。 */
     XCompleter_setWidget(c, (XWidget*)c);
     XAPI_EXPECT(XCompleter_widget(c) == (XWidget*)c,
                 "XCompleter: setWidget/widget 借用往返");
     XCompleter_setWidget(c, NULL);
-    XCompleter_setPopup(c, (XWidget*)c);
-    XAPI_EXPECT(XCompleter_popup(c) == (XWidget*)c,
-                "XCompleter: setPopup/popup 借用往返（不部件化接管）");
-    XCompleter_setPopup(c, NULL);
+    {
+        XWidget* fakePopup = XWidget_create(NULL, 0);
+        XAPI_EXPECT(fakePopup != NULL, "XCompleter: 外部弹层构造成功");
+        XCompleter_setPopup(c, fakePopup);
+        XAPI_EXPECT(XCompleter_popup(c) == fakePopup,
+                    "XCompleter: setPopup/popup 接管往返（Qt 所有权转移）");
+        /* 接管语义：传 NULL 即删除被接管弹层（X 显式清理扩展）。 */
+        XCompleter_setPopup(c, NULL);
+    }
 
     /* ---- 3. 前缀过滤结果（Qt 前缀补全语义）。 ---- */
     XCompleter_setCompletionPrefix_2(c, "Ope");

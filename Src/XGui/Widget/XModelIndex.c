@@ -141,20 +141,23 @@ XModelIndex XModelIndex_siblingAtRow(const XModelIndex* self, int row)
 const XString* XModelIndex_data(const XModelIndex* self, int role)
 {
     /* 对标 QModelIndex::data(role)：`m ? m->data(*this, role) : QVariant()`
-       （qabstractitemmodel.h:517-518）；本库返回借用 XString*。 */
+       （qabstractitemmodel.h:517-518）；本库返回借用 XString*。
+       〔2026-12-05 SP-03〕按索引**整体**委托（含 m_internalId）：模型的
+       dataRoleIndex 在 internalId 命中子节点时读节点数据，不再把父内行号
+       当平面格行号（qabstractitemmodel.h:517 的 *this 即含内部指针）。 */
     if (!XModelIndex_isValid(self)) return NULL;
-    return XAbstractItemModel_dataRole(
-        (const XAbstractItemModel*)self->m_model, self->m_row,
-        self->m_column, role);
+    return XAbstractItemModel_dataRoleIndex(
+        (const XAbstractItemModel*)self->m_model, self, role);
 }
 
 int XModelIndex_flags(const XModelIndex* self)
 {
-    /* 对标 QModelIndex::flags（qabstractitemmodel.h:523-524）。 */
+    /* 对标 QModelIndex::flags（qabstractitemmodel.h:523-524）。
+       〔2026-12-05 SP-03〕按索引整体委托：节点索引不再因父内行号越出
+       平面维度被误判为不可用。 */
     if (!XModelIndex_isValid(self)) return XItemFlag_NoItemFlags;
-    return XAbstractItemModel_flags_base(
-        (const XAbstractItemModel*)self->m_model, self->m_row,
-        self->m_column);
+    return XAbstractItemModel_flagsIndex(
+        (const XAbstractItemModel*)self->m_model, self);
 }
 
 void XModelIndex_multiData(const XModelIndex* self, XModelRoleData* span,
@@ -167,9 +170,13 @@ void XModelIndex_multiData(const XModelIndex* self, XModelRoleData* span,
         for (i = 0; i < count; ++i) span[i].m_data = NULL;
     }
     if (!XModelIndex_isValid(self) || !span || count <= 0) return;
-    XAbstractItemModel_multiData(
-        (const XAbstractItemModel*)self->m_model, self->m_row,
-        self->m_column, span, count);
+    /* 〔2026-12-05 SP-03〕逐槽走索引级 dataRoleIndex（含 internalId），与
+       QModelIndex::multiData 委托 `m->multiData(*this, span)` 的口径一致
+       （qabstractitemmodel.h:520-521；Qt 的 multiData 拿到的也是完整索引）。 */
+    for (i = 0; i < count; ++i)
+        span[i].m_data = XAbstractItemModel_dataRoleIndex(
+            (const XAbstractItemModel*)self->m_model, self,
+            span[i].m_role);
 }
 
 /* ==================== 值操作 ==================== */

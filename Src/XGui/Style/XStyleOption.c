@@ -65,6 +65,7 @@ void XStyleOptionButton_init(XStyleOptionButton* option, int type)
     option->m_features = 0;
     option->m_icon = NULL;
     XSize_init(&option->m_iconSize, -1, -1);
+    option->m_text = NULL;
 }
 
 void XStyleOptionProgressBar_init(XStyleOptionProgressBar* option, int type)
@@ -461,6 +462,78 @@ void XStyleOption_setFontMetrics(XStyleOption* option,
     if (!option) return;
     if (metrics) option->m_fontMetrics = *metrics;
     else XStyleFontMetrics_init(&option->m_fontMetrics);
+}
+
+/**
+ * @brief      按 m_optionType 整份拷贝（**不切片**）。
+ * @details    必须逐类型写：基类 `XStyleOption`（872 B）比多数派生结构体
+ *             （最大 952 B：Tab/ViewItem；Header 928 B）小 ⇒ 用基类赋值
+ *             `*dst = *src` 会截断派生字段，而 m_optionType 仍写着派生类型
+ *             ⇒ 下游按类型强转即越界读（2026-11-21 ASan 实锤：
+ *             XStyleSheetStyle 切片 XStyleOptionHeader 后 xcs_drawHeader
+ *             一次读 928 B 越过栈对象）。
+ *             未知类型退化为基类整份拷贝：**保留 src->m_optionType 之外
+ *             不做任何派生假设**，调用方仍不得强转读派生字段。
+ */
+void XStyleOption_copyAny(XStyleOptionAny* dst, const XStyleOption* src)
+{
+    if (!dst) return;
+    if (!src) {
+        XMemset(dst, 0, sizeof(*dst));
+        XStyleOption_init(&dst->m_base, 0);
+        return;
+    }
+    switch (src->m_optionType) {
+    case XStyleOptionType_Button:
+        dst->m_button = *(const XStyleOptionButton*)src; break;
+    case XStyleOptionType_ProgressBar:
+        dst->m_progressBar = *(const XStyleOptionProgressBar*)src; break;
+    case XStyleOptionType_Complex:
+        dst->m_complex = *(const XStyleOptionComplex*)src; break;
+    case XStyleOptionType_Slider:
+        dst->m_slider = *(const XStyleOptionSlider*)src; break;
+    case XStyleOptionType_SpinBox:
+        dst->m_spinBox = *(const XStyleOptionSpinBox*)src; break;
+    case XStyleOptionType_ComboBox:
+        dst->m_comboBox = *(const XStyleOptionComboBox*)src; break;
+    case XStyleOptionType_ToolButton:
+        dst->m_toolButton = *(const XStyleOptionToolButton*)src; break;
+    case XStyleOptionType_TitleBar:
+        dst->m_titleBar = *(const XStyleOptionTitleBar*)src; break;
+    case XStyleOptionType_FocusRect:
+        dst->m_focusRect = *(const XStyleOptionFocusRect*)src; break;
+    case XStyleOptionType_Frame:
+        dst->m_frame = *(const XStyleOptionFrame*)src; break;
+    case XStyleOptionType_TabWidgetFrame:
+        dst->m_tabWidgetFrame = *(const XStyleOptionTabWidgetFrame*)src; break;
+    case XStyleOptionType_TabBarBase:
+        dst->m_tabBarBase = *(const XStyleOptionTabBarBase*)src; break;
+    case XStyleOptionType_Header:
+        dst->m_header = *(const XStyleOptionHeader*)src; break;
+    case XStyleOptionType_Tab:
+        dst->m_tab = *(const XStyleOptionTab*)src; break;
+    case XStyleOptionType_ToolBar:
+        dst->m_toolBar = *(const XStyleOptionToolBar*)src; break;
+    case XStyleOptionType_MenuItem:
+        dst->m_menuItem = *(const XStyleOptionMenuItem*)src; break;
+    case XStyleOptionType_DockWidget:
+        dst->m_dockWidget = *(const XStyleOptionDockWidget*)src; break;
+    case XStyleOptionType_ViewItem:
+        dst->m_viewItem = *(const XStyleOptionViewItem*)src; break;
+    case XStyleOptionType_ToolBox:
+        dst->m_toolBox = *(const XStyleOptionToolBox*)src; break;
+    case XStyleOptionType_RubberBand:
+        dst->m_rubberBand = *(const XStyleOptionRubberBand*)src; break;
+    case XStyleOptionType_GroupBox:
+        dst->m_groupBox = *(const XStyleOptionGroupBox*)src; break;
+    case XStyleOptionType_SizeGrip:
+        dst->m_sizeGrip = *(const XStyleOptionSizeGrip*)src; break;
+    default:
+        /* 基类（Default）与未知/自定义类型：只拷基类部分，m_optionType
+           随之带过去（下游不得强转读派生字段）。 */
+        dst->m_base = *src;
+        break;
+    }
 }
 
 #endif /* XSTYLE_ON */

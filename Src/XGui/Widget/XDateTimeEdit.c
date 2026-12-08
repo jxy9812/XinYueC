@@ -45,6 +45,15 @@
  *         "yyyy-MM-dd HH:mm:ss.zzz dddd AP" 记 9 段，取 16 覆盖常用格式）。 */
 #define XDT_SECTION_MAX 16
 
+/** @brief 时区段码（**内部**；数值对齐 Qt QDateTimeParser::TimeZoneSection
+ *         = 0x00040，qdatetimeparser_p.h:77）。
+ * @note  **不进公开的 XDateTimeEditSection 枚举**——Qt 的公开
+ *         QDateTimeEdit::Section 也没有时区段：convertToPublic 对
+ *         TimeZoneSection 返回 NoSection（qdatetimeedit.cpp:2397-2416），
+ *         convertSections 也不把它并入公开掩码（:2419-2447）。本库照此：
+ *         段**存在**（计入 sectionCount）、但公开查询一律回落 NoSection。 */
+#define XDT_SECTION_TZ 0x00040
+
 /** @brief 日期段/时间段掩码（parserType 滤段、setDisplayFormat 收窄、
  *         弹层三态判定共用；对标 Qt DateSections_Mask/TimeSections_Mask）。 */
 #define XDT_DATE_SECTION_MASK                                \
@@ -57,6 +66,48 @@
      (int)XDateTimeEditSection_SecondSection |               \
      (int)XDateTimeEditSection_MSecSection |                 \
      (int)XDateTimeEditSection_AmPmSection)
+
+/** @brief 局部矩形是否与 dirty 相交（dirty=NULL 表示整幅绘制）。
+ *  @details 局部刷新的元素级跳过判据：**只有元素完整墨迹矩形与 dirty
+ *           不相交才允许跳过**；相交即整元素照旧落墨，由 PAINT 裁剪收口。
+ *           绘制参数/顺序不变 ⇒ 脏区内像素与整幅绘制逐位一致。
+ *  @note  局部刷新助手放在这里（而非弹层节内）：主控件弹层态
+ *         paintEvent（XCALENDARWIDGET_ON=0 时同样编译）与弹层容器
+ *         paintEvent 共用。 */
+static bool xdt_rectHits(const XRect* rect, const XRect* dirty)
+{
+    if (!rect) return false;
+    return !dirty || XRect_intersects(rect, dirty);
+}
+
+#if XCALENDARWIDGET_ON
+/** @brief 文字元素的墨迹矩形是否与 dirty 相交。
+ *  @details 按**字体实测** ascent/descent 与文本宽度构造墨迹矩形（不
+ *           用「布局矩形 + 常数外扩」），字号缩放后仍覆盖完整字形；
+ *           字体度量不可得（零表/无字库）时回退 maxW 与 14/4 的度量。
+ *           纯色块（bevel/三角/边框条）用 xdt_rectHits。
+ *  @param x         文本绘制起点 x（与 drawText 同源）。
+ *  @param baselineY 文本基线 y（与 drawText 同源）。
+ *  @param text      待绘文本；NULL/空串时按 maxW 占位。
+ *  @param maxW      文本宽不可得时的兜底宽度（通常取布局矩形宽）。 */
+static bool xdt_textInkHits(int x, int baselineY, const char* text,
+                            int maxW, const XFont* font, const XRect* dirty)
+{
+    XRect ink;
+    int w;
+    int asc;
+    int desc;
+    if (!dirty) return true;
+    w = (text && text[0] && font) ? XPainter_textWidth(font, text) : 0;
+    if (w <= 0) w = maxW;
+    asc = font ? XPainter_textAscent(font) : 0;
+    desc = font ? XPainter_textDescent(font) : 0;
+    if (asc + desc <= 0) { asc = 14; desc = 4; }
+    /* 各方向 1px 覆盖字形盒取整与抗锯齿溢出。 */
+    XRect_init(&ink, x - 1, baselineY - asc - 1, w + 2, asc + desc + 2);
+    return XRect_intersects(&ink, dirty);
+}
+#endif /* XCALENDARWIDGET_ON */
 
 /** @brief 分段记号（内部解析产物，渲染/掩码/查询共用一份解析）。 */
 typedef struct XdtSectionTok
@@ -194,6 +245,21 @@ static int xdt_tokenize(const char* fmt, XdtSectionTok* out, int max)
             out[n].width = 1;
             out[n].spec = 'A';
             out[n++].pos = i++;
+        } else if (c == 't') {
+            /* 时区段（对标 Qt QDateTimeParser::parseFormat 的 't' 分支，
+             * qdatetimeparser.cpp:554-563）：连续 't' 计档，最多 4 档
+             * （countRepeat 上限 4）；第 5 个及以后的 't' 落回字面文本
+             * （Qt 同款：i += count-1 后余下字符并入 separators）。
+             * 档位语义（qlocale.cpp:3736-3790）：
+             *   1 档 = 短名（缩写）、2 档 = 偏移无冒号（+0800）、
+             *   3 档 = 偏移带冒号（+08:00）、4 档 = 长名。 */
+            int cnt = 0;
+            while (fmt[i + cnt] == 't' && cnt < 4) ++cnt;
+            out[n].code = XDT_SECTION_TZ;
+            out[n].width = cnt;
+            out[n].spec = 't';
+            out[n++].pos = i;
+            i += (size_t)cnt;
         } else {
             ++i;
         }
@@ -261,6 +327,189 @@ static const char* const xdt_dayLongNames[7] = {
 static const char* const xdt_amText = "上午";
 static const char* const xdt_pmText = "下午";
 
+/** @brief 取控件**生效时区**：spec=LocalTime/NULL ⇒ 系统本地时区。
+ * @details [2026-12-04 Qt 6.8 对齐 L3704 残差①] Qt 的 QDateTimeEdit 默认
+ *          timeZone 是 `QTimeZone(QTimeZone::LocalTime)`——一个**有效**的
+ *          短数据时区，偏移/缩写/id 由系统时区库解析（qtimezoneprivate.cpp
+ *          的 systemTimeZoneId；本机探针：id=Asia/Shanghai、+28800、CST）。
+ *          本库以 spec=LocalTime 的**无效**值对象承载「未显式设区」，
+ *          故这里把它解析成具体时区（XTimeZone_createSystemLocal，对标
+ *          QTimeZone::systemTimeZone()）再参与换算；解析失败返回无效值，
+ *          调用方按零偏移 fail-closed（与接线前口径一致）。
+ * @param zone 调用方时区；NULL 视为 LocalTime。
+ * @param holder 调用方提供的空位，**进入前必须已 XTimeZone_createInvalid()
+ *        初始化**；若曾解析系统时区，返回后调用方须 XTimeZone_release。
+ * @return 生效时区的借用指针（可能是 holder，也可能是 zone 本身）。
+ */
+static const XTimeZone* xdt_effectiveZone(const XTimeZone* zone,
+                                          XTimeZone* holder)
+{
+    if (zone && XTimeZone_spec(zone) != XTimeSpec_LocalTime) return zone;
+    *holder = XTimeZone_createSystemLocal();
+    return holder;
+}
+
+/** @brief 取控件生效时区在「当前值」时刻的 UTC 瞬时（毫秒）。
+ * @details 控件值是**墙上钟**（XDateTime 不携带时区瞬时），Qt 的显示
+ *          语义是「该时刻在 QDateTime 所属时区中的偏移」⇒ 先用墙上钟
+ *          求一次偏移，再折算成 UTC 瞬时（一次迭代即收敛：偏移范围
+ *          ±16h，远小于年尺度）。spec=LocalTime 走系统本地时区后端
+ *          （xdt_effectiveZone），解析失败按 UTC 零偏移 fail-closed。
+ * @param self 目标控件；NULL 返回 0。
+ * @return UTC 毫秒；系统时区不可解析时按 UTC 零偏移折算。
+ */
+static int64_t xdt_zoneUtcMs(const XDateTimeEdit* self)
+{
+    XTimeZone sysZone;
+    const XTimeZone* tz;
+    int64_t localMs, utcMs;
+    int off;
+    if (!self) return 0;
+    sysZone = XTimeZone_createInvalid();
+    tz = xdt_effectiveZone(&self->m_timeZone, &sysZone);
+    localMs = XDateTime_toMSecsSinceEpoch(&self->m_dateTime);
+    if (!XTimeZone_isValid(tz)) {
+        XTimeZone_release(&sysZone);
+        return localMs; /* 系统时区不可解析：零偏移 fail-closed */
+    }
+    off = XTimeZone_offsetFromUtc(tz, localMs);
+    utcMs = localMs - (int64_t)off * 1000;
+    XTimeZone_release(&sysZone);
+    return utcMs;
+}
+
+/** @brief 从偏移名（"UTC±hh:mm[:ss]"）剥出偏移串（对标 Qt
+ *         QLocale 私有 offsetFromAbbreviation，qlocale.cpp:3532-3546）：
+ *         去掉 "UTC"/"GMT" 前缀；空 ⇒ "+00:00"；长度 ≤3 ⇒ 补 ":00"；
+ *         否则原样。
+ * @param src 源串（UTF-8）。
+ * @param buf 输出缓冲（至少 16 字节）。
+ * @param cap 输出缓冲容量。
+ * @return buf。
+ */
+static const char* xdt_offsetFromName(const char* src, char* buf, size_t cap)
+{
+    const char* tail = src ? src : "";
+    size_t len;
+    if (XStrncmp(tail, "UTC", 3) == 0 || XStrncmp(tail, "GMT", 3) == 0)
+        tail += 3;
+    len = XStrlen(tail);
+    if (len == 0) {
+        XSnprintf(buf, cap, "+00:00");
+    } else if (len <= 3) {
+        XSnprintf(buf, cap, "%s:00", tail);
+    } else {
+        XSnprintf(buf, cap, "%s", tail);
+    }
+    return buf;
+}
+
+/* ==================== 历法（XCalendar）接线 ====================
+ * 存储面只记历法系统码（XDateTimeEdit.h 的 m_calendarSystem），本组
+ * 辅助把它还原成值对象并接到「渲染 / 解析 / 步进」三条管线：
+ * 对标 QDateTimeEdit::textFromDateTime（qdatetimeedit.cpp:1452-1456
+ * `locale().toString(dateTime, displayFormat, d->calendar)`）与
+ * QDateTimeParser 按 calendar 取段值/写段值/取段上限
+ * （qdatetimeparser.cpp:66-69、127-210、246-251）。 */
+
+/** @brief 取控件当前生效历法（无效码回落 Gregorian，对齐 Qt 的 QCalendar()）。
+ * @param self 目标控件；NULL 按 Gregorian。
+ * @return 有效 XCalendar 值（值对象，无堆资源）。 */
+static XCalendar xdt_calendarOf(const XDateTimeEdit* self)
+{
+    int sys = self ? self->m_calendarSystem : (int)XCalendarSystem_Gregorian;
+    XCalendar cal = XCalendar_create_system(sys);
+    if (!XCalendar_isValid(&cal))
+        cal = XCalendar_create();  /* 缺省 Gregorian（Qt 构造即 QCalendar()） */
+    return cal;
+}
+
+/** @brief 取 dt 在该历法下的年月日（对标 QCalendar::partsFromDate）。
+ * @details 拆解失败（历法/日期无效）时回填公历字段——本库 XDate 承载
+ *          公历 1..9999，公历拆解恒成功 ⇒ 调用方拿到的数字始终可用。
+ * @param cal   历法（NULL/无效 ⇒ 公历口径）。
+ * @param dt    日期时间（NULL ⇒ 各出参写 0）。
+ * @param y/m/d 出参；可传 NULL 表示不关心该字段。 */
+static void xdt_calParts(const XCalendar* cal, const XDateTime* dt,
+                         int* y, int* m, int* d)
+{
+    XCalendarYearMonthDay p;
+    if (!dt) {
+        if (y) *y = 0;
+        if (m) *m = 0;
+        if (d) *d = 0;
+        return;
+    }
+    if (!cal || !XCalendar_isValid(cal)) {
+        if (y) *y = XDate_year(&dt->m_date);
+        if (m) *m = XDate_month(&dt->m_date);
+        if (d) *d = XDate_day(&dt->m_date);
+        return;
+    }
+    p = XCalendar_partsFromDate(cal, &dt->m_date);
+    if (!p.m_isValid) {
+        p.year = XDate_year(&dt->m_date);
+        p.month = XDate_month(&dt->m_date);
+        p.day = XDate_day(&dt->m_date);
+    }
+    if (y) *y = p.year;
+    if (m) *m = p.month;
+    if (d) *d = p.day;
+}
+
+/** @brief 把该历法的年月日折回本库的 XDate（儒略日承载）。
+ * @details 对标 QDateTimeParser::setDigit 的终检（qdatetimeparser.cpp:
+ *          207-210 `const QDate newDate = calendar.dateFromParts(date);
+ *          if (!newDate.isValid()) return false;`）：历法/年月日非法或
+ *          JDN 越出 XDate 承载区间 ⇒ false 且不改 out（调用方保持原值）。
+ * @param out 成功时写入；NULL 表示只验合法性。 */
+static bool xdt_calApply(const XCalendar* cal, int y, int m, int d,
+                         XDate* out)
+{
+    XDate date;
+    if (!cal || !XCalendar_isValid(cal)) return false;
+    date = XCalendar_dateFromParts(cal, y, m, d);
+    if (!XDate_isValid(&date)) return false;
+    if (out) *out = date;
+    return true;
+}
+
+/** @brief 取当前值在该历法下的年月日（渲染/解析共用的便捷入口）。 */
+static void xdt_dateParts(const XDateTimeEdit* self,
+                          int* y, int* m, int* d)
+{
+    XCalendar cal = xdt_calendarOf(self);
+    xdt_calParts(&cal, self ? &self->m_dateTime : NULL, y, m, d);
+}
+
+/** @brief 该历法下本库可承载的最大年（YearSection 段上限）。
+ * @details 取「1 月 1 日能折成有效 XDate 的最大年」：XCalendar 的 JDN
+ *          上限与 XDate 承载区间（公历 1..9999 / JDN ≤ 5373484）同口径，
+ *          故伊斯兰历等纪年更长的历法其可表示年小于 9999。有效性随年
+ *          单调（JDN 随年递增、上限是最大 JDN）⇒ 二分即可。
+ * @note  Qt 的 absoluteMax(YearSection) 硬编码 9999
+ *        （qdatetimeparser.cpp:246-247）；本库因 XDate 承载区间对非公历
+ *        更窄而取可表示最大年——可观察差异只在「步进逼近承载边界」时
+ *        显现（超出可表示范围时 setDigit 同样拒绝改值，Qt 亦然）。 */
+static int xdt_calMaxYear(const XCalendar* cal)
+{
+    int lo = 1;
+    int hi = 9999;
+    int best = 1;
+    if (!cal || !XCalendar_isValid(cal)) return 9999;
+    while (lo <= hi) {
+        int mid = lo + (hi - lo) / 2;
+        XDate probe;
+        if (xdt_calApply(cal, mid, 1, 1, &probe)) {
+            best = mid;
+            lo = mid + 1;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    return best;
+}
+
 /** @brief 按单个记号渲染当前值到 buf；返回写入字节数（渲染与
  *         sectionText 共用，保证两路输出一致）。
  * @note  上下午/星期文案固定中文（框架无完整 locale，与库内既有中文化
@@ -271,29 +520,37 @@ static int xdt_renderToken(const XDateTimeEdit* self,
                            char* buf, size_t cap)
 {
     switch (tok->spec) {
-    case 'y':
-        return XSnprintf(buf, cap, "%04d",
-                         XDate_year(&self->m_dateTime.m_date));
-    case 'M':
+    case 'y': {
+        /* 历法年（对标 textFromDateTime 的 calendar 参数；公历下同旧值）。 */
+        int y = 0;
+        xdt_dateParts(self, &y, NULL, NULL);
+        return XSnprintf(buf, cap, "%04d", y);
+    }
+    case 'M': {
+        int m = 0;
+        xdt_dateParts(self, NULL, &m, NULL);
+        /* [残留] MMM/MMMM 月名需 XLocale 月名数据（XCalendar 无 monthName，
+         * 本库无 locale 层）⇒ width≥3 档仍按数字渲染，见分诊残留条目。 */
         if (tok->width < 2)
-            return XSnprintf(buf, cap, "%d",
-                             XDate_month(&self->m_dateTime.m_date));
-        return XSnprintf(buf, cap, "%02d",
-                         XDate_month(&self->m_dateTime.m_date));
-    case 'd':
+            return XSnprintf(buf, cap, "%d", m);
+        return XSnprintf(buf, cap, "%02d", m);
+    }
+    case 'd': {
+        int d = 0;
         if (tok->width >= 3) {
-            /* XDate_dayOfWeek 1=周一..7=周日；无星期文案起始日偏移。 */
+            /* XDate_dayOfWeek 1=周一..7=周日；无星期文案起始日偏移
+             * （星期几是绝对日属性，与历法无关，XCalendar_dayOfWeek 同源）。 */
             int dow = XDate_dayOfWeek(&self->m_dateTime.m_date);
             int idx = (dow >= 1 && dow <= 7) ? dow - 1 : 0;
             return XSnprintf(buf, cap, "%s",
                              (tok->width >= 4 ? xdt_dayLongNames
                                               : xdt_dayShortNames)[idx]);
         }
+        xdt_dateParts(self, NULL, NULL, &d);
         if (tok->width < 2)
-            return XSnprintf(buf, cap, "%d",
-                             XDate_day(&self->m_dateTime.m_date));
-        return XSnprintf(buf, cap, "%02d",
-                         XDate_day(&self->m_dateTime.m_date));
+            return XSnprintf(buf, cap, "%d", d);
+        return XSnprintf(buf, cap, "%02d", d);
+    }
     case 'H':
         return XSnprintf(buf, cap, "%02d",
                          XTime_hour(&self->m_dateTime.m_time));
@@ -326,6 +583,76 @@ static int xdt_renderToken(const XDateTimeEdit* self,
     case 'A': {
         int h = XTime_hour(&self->m_dateTime.m_time);
         return XSnprintf(buf, cap, "%s", (h < 12) ? xdt_amText : xdt_pmText);
+    }
+    case 't': {
+        /* 时区段（对标 QLocale::toString 的 't' 分支，qlocale.cpp:3736-3790）：
+         *   1 档 → 短名（缩写，"EST"/"UTC"）；2 档 → 偏移无冒号（"+0800"）；
+         *   3 档 → 偏移带冒号（"+08:00"）；4 档 → 长名。
+         * Qt 的 2/3 档由 zoneOffsetFormat → offsetFromAbbreviation 得到
+         * （剥 "UTC"/"GMT" 前缀）；4 档走 CLDR 长名，框架无 XLocale/CLDR
+         * ⇒ 取近似（IANA 给时区 ID，UTC/固定偏移给与 Qt 一致的串）。
+         * spec=LocalTime 走系统本地时区（xdt_effectiveZone，2026-12-04
+         * L3704 残差①接线）：Qt 的默认 QDateTimeEdit 是
+         * QTimeZone(QTimeZone::LocalTime)，'t' 显示系统时区缩写/偏移
+         * （本机探针 TZ=Asia/Shanghai 时为 "CST"/"+0800"）。系统时区不可
+         * 解析时才回落 UTC 文案（fail-closed）。 */
+        XTimeZone sysZone = XTimeZone_createInvalid();
+        const XTimeZone* tz = xdt_effectiveZone(&self->m_timeZone, &sysZone);
+        int64_t utcMs = xdt_zoneUtcMs(self);
+        XString* name = NULL;
+        const char* utf8 = NULL;
+        char off[24];
+        int k;
+        if (XTimeZone_isValid(tz)) {
+            switch (tok->width) {
+            case 1:
+                name = XTimeZone_displayName(tz, utcMs,
+                            (int)XTimeZoneNameType_ShortName);
+                break;
+            case 2:
+            case 3:
+                name = XTimeZone_displayName(tz, utcMs,
+                            (int)XTimeZoneNameType_OffsetName);
+                break;
+            default:
+                name = XTimeZone_displayName(tz, utcMs,
+                            (int)XTimeZoneNameType_LongName);
+                break;
+            }
+        }
+        if (name) utf8 = XString_toUtf8(name);
+        if (!utf8 || utf8[0] == '\0') {
+            /* 系统时区不可解析：按 UTC 口径渲染（fail-closed）。 */
+            if (tok->width == 1) {
+                k = XSnprintf(buf, cap, "%s", "UTC");
+            } else if (tok->width == 2) {
+                k = XSnprintf(buf, cap, "%s", "+0000");
+            } else if (tok->width == 3) {
+                k = XSnprintf(buf, cap, "%s", "+00:00");
+            } else {
+                k = XSnprintf(buf, cap, "%s", "UTC");
+            }
+            if (name) XClassDelete(name);
+            XTimeZone_release(&sysZone);
+            return k;
+        }
+        if (tok->width == 2 || tok->width == 3) {
+            xdt_offsetFromName(utf8, off, sizeof(off));
+            if (tok->width == 2) {
+                /* 去冒号（Qt：repeat==2 时 text.remove(u':')——去掉**全部**
+                 * 冒号，如 "+08:00" → "+0800"）。 */
+                char* r = off;
+                char* w = off;
+                for (; *r; ++r) if (*r != ':') *w++ = *r;
+                *w = '\0';
+            }
+            k = XSnprintf(buf, cap, "%s", off);
+        } else {
+            k = XSnprintf(buf, cap, "%s", utf8);
+        }
+        XClassDelete(name);
+        XTimeZone_release(&sysZone);
+        return k;
     }
     default:
         break;
@@ -361,7 +688,7 @@ static void xdt_render(XDateTimeEdit* self, char* buf, size_t cap,
     while (fmt[i] != '\0' && o < cap - 1) {
         if (ti < n && i == toks[ti].pos) {
             /* 命中分段记号：整段渲染并记录选区（字符索引）。 */
-            char piece[32];
+            char piece[64];
             int k = xdt_renderToken(self, &toks[ti], piece, sizeof(piece));
             int j;
             if (k < 0) k = 0;
@@ -672,27 +999,35 @@ static void xdt_showTypingBuffer(XDateTimeEdit* self)
     XLineEdit_setSelection(edit, ranges[index].start, selW);
 }
 
-/** @brief 把键入累积值写回当前值的一个分段（提交落账）。日期段经
- *         XDate_setDate 合法性校验，月切换致天数溢出时日逐位回退
- *         （如 2-29 换非闰年→2-28）；时间段经 XTime_setHMS 校验；
- *         'z' 段按位宽折算毫秒（z 键入 5 → 500ms）。 */
+/** @brief 把键入累积值写回当前值的一个分段（提交落账）。日期段按控件
+ *         历法取当前年月日、按该历法的 dateFromParts 折回（XDate 承载儒略
+ *         日），月切换致天数溢出时日逐位回退（如 2-29 换非闰年→2-28）；
+ *         时间段经 XTime_setHMS 校验；'z' 段按位宽折算毫秒（z 键入 5 →
+ *         500ms）。 */
 static bool xdt_applySectionValue(XDateTimeEdit* self,
                                   const XdtSectionTok* tok, int value)
 {
-    int y = XDate_year(&self->m_dateTime.m_date);
-    int m = XDate_month(&self->m_dateTime.m_date);
-    int d = XDate_day(&self->m_dateTime.m_date);
+    XCalendar cal = xdt_calendarOf(self);
+    int y = 0;
+    int m = 0;
+    int d = 0;
     int h = XTime_hour(&self->m_dateTime.m_time);
     int mi = XTime_minute(&self->m_dateTime.m_time);
     int s = XTime_second(&self->m_dateTime.m_time);
     int ms = XTime_msec(&self->m_dateTime.m_time);
+    xdt_calParts(&cal, &self->m_dateTime, &y, &m, &d);
     switch (tok->spec) {
     case 'y':
         y = (value < 1) ? 1 : value;
         break;
-    case 'M':
-        m = (value < 1) ? 1 : ((value > 12) ? 12 : value);
+    case 'M': {
+        /* 月上限按历法（对标 absoluteMax(MonthSection) →
+         * calendar.maximumMonthsInYear()，qdatetimeparser.cpp:248-249）。 */
+        int months = XCalendar_monthsInYear(&cal, y);
+        if (months <= 0) months = 12;
+        m = (value < 1) ? 1 : ((value > months) ? months : value);
         break;
+    }
     case 'd':
         d = (value < 1) ? 1 : value;
         break;
@@ -719,11 +1054,13 @@ static bool xdt_applySectionValue(XDateTimeEdit* self,
         return false;
     }
     if (tok->spec == 'y' || tok->spec == 'M' || tok->spec == 'd') {
-        XDate probe;
+        /* 按控件历法折回儒略日（非法年月日/越承载 ⇒ 逐位回退日）。 */
         int tryDay = d;
-        while (tryDay >= 1 && !XDate_setDate(&probe, y, m, tryDay)) --tryDay;
+        while (tryDay >= 1 && !xdt_calApply(&cal, y, m, tryDay, NULL))
+            --tryDay;
         if (tryDay < 1) return false;
-        self->m_dateTime.m_date = probe;
+        if (!xdt_calApply(&cal, y, m, tryDay, &self->m_dateTime.m_date))
+            return false;
     } else {
         XTime tm;
         if (!XTime_setHMS(&tm, h, mi, s, ms)) return false;
@@ -733,17 +1070,25 @@ static bool xdt_applySectionValue(XDateTimeEdit* self,
 }
 
 /** @brief 取日期时间指定段的现值（键入撤销快照读数，G3 退格回归；
- *         上下午/星期文案段不接受数字键入无需承载，返回 -1）。 */
-static int xdt_sectionValueOf(const XDateTime* dt, int code)
+ *         上下午/星期文案段不接受数字键入无需承载，返回 -1）。
+ * @param cal 控件历法（日期段按该历法取年/月/日，时间段与历法无关）。 */
+static int xdt_sectionValueOf(const XCalendar* cal, const XDateTime* dt,
+                              int code)
 {
+    int y = 0;
+    int m = 0;
+    int d = 0;
     if (!dt) return -1;
     switch (code) {
     case (int)XDateTimeEditSection_YearSection:
-        return XDate_year(&dt->m_date);
+        xdt_calParts(cal, dt, &y, NULL, NULL);
+        return y;
     case (int)XDateTimeEditSection_MonthSection:
-        return XDate_month(&dt->m_date);
+        xdt_calParts(cal, dt, NULL, &m, NULL);
+        return m;
     case (int)XDateTimeEditSection_DaySection:
-        return XDate_day(&dt->m_date);
+        xdt_calParts(cal, dt, NULL, NULL, &d);
+        return d;
     case (int)XDateTimeEditSection_HourSection:
         return XTime_hour(&dt->m_time);
     case (int)XDateTimeEditSection_MinuteSection:
@@ -786,10 +1131,11 @@ static void xdt_commitTyping(XDateTimeEdit* self, bool advance)
     {
         XdtSectionTok tok = toks[index];
         int value = self->m_typingValue;
+        XCalendar cal = xdt_calendarOf(self);
         xdt_resetTyping(self);
         old = self->m_dateTime;
         committedCode = tok.code;
-        committedPrev = xdt_sectionValueOf(&old, tok.code);
+        committedPrev = xdt_sectionValueOf(&cal, &old, tok.code);
         if (!xdt_applySectionValue(self, &tok, value)) {
             /* 非法组合：放弃中间态，重渲染回当前值。 */
             xdt_refreshText(self);
@@ -898,7 +1244,9 @@ static void xdt_typeDigit(XDateTimeEdit* edit, int digit)
     if (index < 0 || index >= n) return;
     width = toks[index].width;
     if ((toks[index].spec == 'd' && width >= 3) ||
-        toks[index].spec == 'A') {
+        toks[index].spec == 'A' || toks[index].spec == 't') {
+        /* 星期文案节/上下午节/时区节都不接受数字键入（对标 Qt：这三类
+         * 段的 sectionMaxSize 不参与数字累积；时区节在 Qt 里是文本段）。 */
         return;
     }
     maxv = xdt_sectionDigitMax(toks[index].spec, width);
@@ -1024,20 +1372,35 @@ static int xdt_sectionAbsMin(int section)
 }
 
 /** @brief 分段绝对最大值（对标 QDateTimeParser::absoluteMax，
- *         qdatetimeparser.cpp:227-266）。
- *  @details Year=9999；Month=12；Day=**当前值的当月天数**；
- *           Hour=23；Minute/Second=59；MSec=999；AmPm=1（UpperCase）。
+ *         qdatetimeparser.cpp:227-263）。
+ *  @details Year=该历法下可承载的最大年；Month=该历法该年的月数；
+ *           Day=**当前值在该历法下的当月天数**；Hour=23；Minute/Second=59；
+ *           MSec=999；AmPm=1（UpperCase）。
  *           Day 取当月天数是 Qt 的「23:59 分 +1 仍 59」同源口径——
- *           段内数字只在本段绝对范围内钳/绕，不跨段进位。 */
-static int xdt_sectionAbsMax(const XDateTime* v, int section)
+ *           段内数字只在本段绝对范围内钳/绕，不跨段进位。
+ *           月/日上限按 Qt 原文取历法值（qdatetimeparser.cpp:248-251
+ *           `MonthSection → calendar.maximumMonthsInYear()`、
+ *           `DaySection → cur.date().daysInMonth(calendar)`）。 */
+static int xdt_sectionAbsMax(const XCalendar* cal, const XDateTime* v,
+                             int section)
 {
+    int y = 0;
+    int m = 0;
     switch (section) {
     case XDateTimeEditSection_YearSection:
-        return 9999;
+        return xdt_calMaxYear(cal);
     case XDateTimeEditSection_MonthSection:
-        return 12;
+        xdt_calParts(cal, v, &y, NULL, NULL);
+        {
+            int months = XCalendar_monthsInYear(cal, y);
+            return (months > 0) ? months : 12;
+        }
     case XDateTimeEditSection_DaySection:
-        return XDate_daysInMonth(&v->m_date);
+        xdt_calParts(cal, v, &y, &m, NULL);
+        {
+            int dim = XCalendar_daysInMonth(cal, m, y);
+            return (dim > 0) ? dim : XDate_daysInMonth(&v->m_date);
+        }
     case XDateTimeEditSection_HourSection:
         return 23;
     case XDateTimeEditSection_MinuteSection:
@@ -1052,16 +1415,24 @@ static int xdt_sectionAbsMax(const XDateTime* v, int section)
     }
 }
 
-/** @brief 取分段数字（对标 QDateTimeParser::getDigit）。 */
-static int xdt_sectionDigit(const XDateTime* v, int section)
+/** @brief 取分段数字（对标 QDateTimeParser::getDigit，qdatetimeparser.cpp:
+ *         60-69：年/月/日取 `t.date().year(calendar)` 等历法字段）。 */
+static int xdt_sectionDigit(const XCalendar* cal, const XDateTime* v,
+                            int section)
 {
+    int y = 0;
+    int m = 0;
+    int d = 0;
     switch (section) {
     case XDateTimeEditSection_YearSection:
-        return XDate_year(&v->m_date);
+        xdt_calParts(cal, v, &y, NULL, NULL);
+        return y;
     case XDateTimeEditSection_MonthSection:
-        return XDate_month(&v->m_date);
+        xdt_calParts(cal, v, NULL, &m, NULL);
+        return m;
     case XDateTimeEditSection_DaySection:
-        return XDate_day(&v->m_date);
+        xdt_calParts(cal, v, NULL, NULL, &d);
+        return d;
     case XDateTimeEditSection_HourSection:
         return XTime_hour(&v->m_time);
     case XDateTimeEditSection_MinuteSection:
@@ -1077,32 +1448,34 @@ static int xdt_sectionDigit(const XDateTime* v, int section)
     }
 }
 
-/** @brief 写分段数字（对标 QDateTimeParser::setDigit 的「只改本段」）。
- *  @details 改年/月时按 `QDate::setDate` 语义把越界日降到新月份天数
- *           （2024-01-31 月 +1 → 2024-02-29 的实测口径）；AmPm 段按
- *           上/下午重排 12 小时制的小时（保留分秒毫秒）。 */
-static void xdt_setSectionDigit(XDateTime* v, int section, int val)
+/** @brief 写分段数字（对标 QDateTimeParser::setDigit 的「只改本段」，
+ *         qdatetimeparser.cpp:127-210：先把值拆成 `calendar.partsFromDate`、
+ *         改本段字段后经 `calendar.dateFromParts` 折回，非法即拒绝）。
+ *  @details 改年/月时把越界日降到新月份天数（2024-01-31 月 +1 →
+ *           2024-02-29 的实测口径）；AmPm 段按上/下午重排 12 小时制的
+ *           小时（保留分秒毫秒）。 */
+static void xdt_setSectionDigit(const XCalendar* cal, XDateTime* v,
+                                int section, int val)
 {
+    int y = 0;
+    int m = 0;
+    int d = 0;
     switch (section) {
     case XDateTimeEditSection_YearSection:
     case XDateTimeEditSection_MonthSection: {
-        int y = XDate_year(&v->m_date);
-        int m = XDate_month(&v->m_date);
-        int d = XDate_day(&v->m_date);
-        XDate probe;
         int dim;
+        xdt_calParts(cal, v, &y, &m, &d);
         if (section == XDateTimeEditSection_YearSection) y = val;
         else m = val;
-        probe = XDate_create_date(y, m, 1);
-        if (!XDate_isValid(&probe)) return; /* 无效年月：保持原值 */
-        dim = XDate_daysInMonth(&probe);
+        dim = XCalendar_daysInMonth(cal, m, y);
+        if (dim <= 0) return; /* 无效年月：保持原值 */
         if (d > dim) d = dim;
-        XDate_setDate(&v->m_date, y, m, d);
+        (void)xdt_calApply(cal, y, m, d, &v->m_date);
         break;
     }
     case XDateTimeEditSection_DaySection:
-        XDate_setDate(&v->m_date, XDate_year(&v->m_date),
-                      XDate_month(&v->m_date), val);
+        xdt_calParts(cal, v, &y, &m, NULL);
+        (void)xdt_calApply(cal, y, m, val, &v->m_date);
         break;
     case XDateTimeEditSection_HourSection:
         XTime_setHMS(&v->m_time, val, XTime_minute(&v->m_time),
@@ -1196,6 +1569,7 @@ static XDateTime xdt_bound(const XDateTimeEdit* edit, const XDateTime* val,
 static bool xdt_stepCandidate(const XDateTimeEdit* edit, int steps,
                               XDateTime* out)
 {
+    XCalendar cal;
     XDateTime v;
     int section;
     int val;
@@ -1203,45 +1577,48 @@ static bool xdt_stepCandidate(const XDateTimeEdit* edit, int steps,
     int vmax;
     int span;
     if (!edit || !out) return false;
+    cal = xdt_calendarOf(edit);
     section = edit->m_currentSection;
     if (section == (int)XDateTimeEditSection_NoSection) return false;
     v = edit->m_dateTime;
     vmin = xdt_sectionAbsMin(section);
-    vmax = xdt_sectionAbsMax(&v, section);
+    vmax = xdt_sectionAbsMax(&cal, &v, section);
     if (vmax < vmin) return false;
-    val = xdt_sectionDigit(&v, section) + steps;
+    val = xdt_sectionDigit(&cal, &v, section) + steps;
     span = vmax - vmin + 1;
     if (val < vmin)
         val = (((const XAbstractSpinBox*)edit)->m_wrapping) ? val + span : vmin;
     else if (val > vmax)
         val = (((const XAbstractSpinBox*)edit)->m_wrapping) ? val - span : vmax;
-    xdt_setSectionDigit(&v, section, val);
+    xdt_setSectionDigit(&cal, &v, section, val);
     /* ③ 越出范围：改本段数字到边界值的对应段数字（Qt 的
      * localmin/localmax 分支）。 */
     if (XDateTime_compare(&v, &edit->m_minimum) < 0 ||
         XDateTime_compare(&v, &edit->m_maximum) > 0) {
-        const int localmin = xdt_sectionDigit(&edit->m_minimum, section);
-        const int localmax = xdt_sectionDigit(&edit->m_maximum, section);
+        const int localmin = xdt_sectionDigit(&cal, &edit->m_minimum,
+                                              section);
+        const int localmax = xdt_sectionDigit(&cal, &edit->m_maximum,
+                                              section);
         if (((const XAbstractSpinBox*)edit)->m_wrapping) {
             if (steps > 0) {
-                xdt_setSectionDigit(&v, section, vmin);
+                xdt_setSectionDigit(&cal, &v, section, vmin);
                 if (XDateTime_compare(&v, &edit->m_minimum) < 0) {
-                    xdt_setSectionDigit(&v, section, localmin);
+                    xdt_setSectionDigit(&cal, &v, section, localmin);
                     if (XDateTime_compare(&v, &edit->m_minimum) < 0 &&
                         localmin + 1 <= vmax)
-                        xdt_setSectionDigit(&v, section, localmin + 1);
+                        xdt_setSectionDigit(&cal, &v, section, localmin + 1);
                 }
             } else {
-                xdt_setSectionDigit(&v, section, vmax);
+                xdt_setSectionDigit(&cal, &v, section, vmax);
                 if (XDateTime_compare(&v, &edit->m_maximum) > 0) {
-                    xdt_setSectionDigit(&v, section, localmax);
+                    xdt_setSectionDigit(&cal, &v, section, localmax);
                     if (XDateTime_compare(&v, &edit->m_maximum) > 0 &&
                         localmax - 1 >= vmin)
-                        xdt_setSectionDigit(&v, section, localmax - 1);
+                        xdt_setSectionDigit(&cal, &v, section, localmax - 1);
                 }
             }
         } else {
-            xdt_setSectionDigit(&v, section,
+            xdt_setSectionDigit(&cal, &v, section,
                                 steps > 0 ? localmax : localmin);
         }
     }
@@ -1403,16 +1780,19 @@ static int xdt_matchDayName(const char* text, int pos)
  *         的解析核心，对标 QDateTimeEdit 私有 parse/interpret 路径：
  *         格式串与编辑文本并行游走——数字节截数字串、AmPm 节识别
  *         「上午/下午」、星期节为展示档跳过、字面字符宽松对齐）。
- * @details 各节初值取自当前值，未键入的节保持不变（对标 Qt 分段独立
- *          编辑语义）；12 小时制 'h' 节配合上下午文案折算回 24 小时制
- *          （13→下午1，0→上午12）；最终经 XDate_setDate/XTime_setHMS
- *          合法性校验。
+ * @details 各节初值取自当前值在该历法下的年月日（未键入的日期节保持不变
+ *          ——对标 Qt 分段独立编辑语义与 QDateTimeParser 的
+ *         `calendar.partsFromDate` 取初值，qdatetimeparser.cpp:127-133）；
+ *          12 小时制 'h' 节配合上下午文案折算回 24 小时制（13→下午1，
+ *          0→上午12）；最终日期经该历法的 dateFromParts 折回、时间经
+ *          XTime_setHMS 校验。
  * @retval true  out 写入解析结果。
  * @retval false 非法输入（越界/非法组合），调用方回退旧值。 */
 static bool xdt_parseEditText(const XDateTimeEdit* self, const char* text,
                               XDateTime* out)
 {
     XdtSectionTok toks[XDT_SECTION_MAX];
+    XCalendar cal;
     const char* fmt;
     int textLen;
     int ti = 0;
@@ -1424,13 +1804,14 @@ static bool xdt_parseEditText(const XDateTimeEdit* self, const char* text,
     bool pmSeen = false;
     bool has12h = false;
     if (!self || !text || !out) return false;
+    cal = xdt_calendarOf(self);
     fmt = xdt_effectiveFormat(self);
     n = xdt_tokenizeTyped(fmt, toks, XDT_SECTION_MAX,
                           xdt_tokenParserType(self));
     textLen = (int)XStrlen(text);
-    year = XDate_year(&out->m_date);
-    month = XDate_month(&out->m_date);
-    day = XDate_day(&out->m_date);
+    /* 日期节初值按控件历法取（对标 Qt 的 year/month/day 取自
+     * calendar.partsFromDate(oldDate)，qdatetimeparser.cpp:127-133）。 */
+    xdt_calParts(&cal, out, &year, &month, &day);
     hour = XTime_hour(&out->m_time);
     minute = XTime_minute(&out->m_time);
     second = XTime_second(&out->m_time);
@@ -1485,6 +1866,27 @@ static bool xdt_parseEditText(const XDateTimeEdit* self, const char* text,
                 }
                 break;
             }
+            case 't': {
+                /* 时区节：文本不参与数值解析（Qt 的时区节解析出的是
+                 * 「时区偏移」，本库的时区由 timeZone 属性单独承载）⇒
+                 * 跳过该段文本。字符集照 Qt findTimeZoneName 的
+                 * 「字母/数字/+-./:_」口径（qdatetimeparser.cpp:1809-1817），
+                 * 长度上限 32 字节防跑飞。 */
+                int len = 0;
+                while (t + len < textLen && len < 32) {
+                    char c = text[t + len];
+                    if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+                        (c >= '0' && c <= '9') ||
+                        c == '+' || c == '-' || c == '.' || c == '/' ||
+                        c == ':' || c == '_') {
+                        ++len;
+                    } else {
+                        break;
+                    }
+                }
+                t += len;
+                break;
+            }
             default:
                 break;
             }
@@ -1514,9 +1916,10 @@ static bool xdt_parseEditText(const XDateTimeEdit* self, const char* text,
     {
         XDate d;
         XTime tm;
-        /* 合法性终检（对标 QDateTimeEdit 非法文本拒绝提交）：日期经
-         * 闰年/月天数校验，时间经时分秒毫秒范围校验。 */
-        if (!XDate_setDate(&d, year, month, day)) return false;
+        /* 合法性终检（对标 QDateTimeEdit 非法文本拒绝提交）：日期按控件
+         * 历法折回儒略日（闰年/月天数/承载区间同 XCalendar 口径），时间
+         * 经时分秒毫秒范围校验。 */
+        if (!xdt_calApply(&cal, year, month, day, &d)) return false;
         if (!XTime_setHMS(&tm, hour, minute, second, msec)) return false;
         out->m_date = d;
         out->m_time = tm;
@@ -1907,7 +2310,7 @@ static void VXDateTimePopup_keyPressEvent(XWidget* self, XEvent* event);
 /* 时间行绘制/命中（实现见「弹层时间设定行」节；paintEvent 先于此引用）。 */
 static int xdtp_groupAt(const XDateTimePopup* popup, int x, int y, int* part);
 static void xdtp_drawTimeRow(XDateTimePopup* popup, XPainter* painter,
-                             const XFont* font);
+                             const XFont* font, const XRect* dirty);
 /* 时间行真实编辑器（修复 G：三段值=XLineEdit 子件，DigitsOnly 数字键盘；
  * 懒创建/摆放/同步与提交槽实现见「弹层时间设定行」节）。 */
 static void xdtp_timeRowSyncEditors(XDateTimePopup* popup);
@@ -1935,6 +2338,8 @@ static void VXDateTimePopup_paintEvent(XWidget* self, XEvent* event)
     XImage* image;
     XPoint offset;
     XRect r;
+    XRect dirty;
+    const XRect* dirtyPtr = NULL;
     uint32_t base;
     uint32_t mid;
     int w;
@@ -1957,6 +2362,20 @@ static void VXDateTimePopup_paintEvent(XWidget* self, XEvent* event)
     offset = XWidget_paintOffset(self);
     if (offset.x != 0 || offset.y != 0)
         XPainter_translate(&painter, (float)offset.x, (float)offset.y);
+    XMemset(&dirty, 0, sizeof(dirty));
+#if XPAINTER_CLIP_ON && XWINDOWEVENT_ON
+    /* [局部刷新 2026-11-22] 消费 PAINT 矩形：裁剪收口 + 元素级相交跳过。
+     * 弹层背景/边框/时间行都是本容器自绘；日历与时间行三段真实编辑器
+     * 是**子控件**（各自收自己的 PAINT 区域），不参与本函数。 */
+    dirty = XPaintEvent_rect((const XPaintEvent*)event);
+    XPainter_setClipRect(&painter, &dirty,
+                         XPainterClipOperation_ReplaceClip);
+    if (dirty.width <= 0 || dirty.height <= 0) {
+        XPainter_deinit(&painter);
+        return;
+    }
+    dirtyPtr = &dirty;
+#endif
 #if XPALETTE_ON
     {
         XPalette palette = XWidget_palette(self);
@@ -1972,28 +2391,42 @@ static void VXDateTimePopup_paintEvent(XWidget* self, XEvent* event)
     base = 0xFFFFFFFFu; mid = 0xFF808080u;
 #endif /* XPALETTE_ON */
     XRect_init(&r, 0, 0, w, h);
+    /* 底/边框全部由裁剪收口；四条边框带再按「是否与脏区相交」跳过：
+     * 纯内容区脏（例如仅时间行按钮悬停）不再为空边框付绘制调用。 */
     XPainter_fillRect(&painter, &r, base);
-    /* 四边 1px 边框带（日历子件从 (1,1) 铺设，边框带不被覆盖）。 */
     XRect_init(&r, 0, 0, w, 1);
-    XPainter_fillRect(&painter, &r, mid);
+    if (xdt_rectHits(&r, dirtyPtr))
+        XPainter_fillRect(&painter, &r, mid);
     XRect_init(&r, 0, h - 1, w, 1);
-    XPainter_fillRect(&painter, &r, mid);
+    if (xdt_rectHits(&r, dirtyPtr))
+        XPainter_fillRect(&painter, &r, mid);
     XRect_init(&r, 0, 0, 1, h);
-    XPainter_fillRect(&painter, &r, mid);
+    if (xdt_rectHits(&r, dirtyPtr))
+        XPainter_fillRect(&painter, &r, mid);
     XRect_init(&r, w - 1, 0, 1, h);
-    XPainter_fillRect(&painter, &r, mid);
+    if (xdt_rectHits(&r, dirtyPtr))
+        XPainter_fillRect(&painter, &r, mid);
     /* 时间设定行承载态：组合态先画日历/行之间 1px 分隔线，再整排
-     * 绘制「[段] ▲ 值 ▼」组（控件字体与日历文字同源）。 */
+     * 绘制「[段] ▲ 值 ▼」组（控件字体与日历文字同源）。
+     * 行带整体门禁：脏区不碰「分隔线 + 时间行」时连字体获取与整排
+     * 绘制都跳过；行内再按标签/▲/值框/▼逐元素相交跳（见
+     * xdtp_drawTimeRow 的 dirty 参数）。 */
     if (popup->m_hasTimeRow) {
-        XFont font = XWidget_font(self);
-        XPainter_setFont(&painter, &font);
-        if (popup->m_hasCalendar) {
-            XRect sr;
-            XRect_init(&sr, 0, popup->m_rowY - 1, w, 1);
-            XPainter_fillRect(&painter, &sr, mid);
+        XRect rowBand;
+        XRect_init(&rowBand, 0, popup->m_rowY - 1, w,
+                   XDT_TIMEROW_H + 1);
+        if (xdt_rectHits(&rowBand, dirtyPtr)) {
+            XFont font = XWidget_font(self);
+            XPainter_setFont(&painter, &font);
+            if (popup->m_hasCalendar) {
+                XRect sr;
+                XRect_init(&sr, 0, popup->m_rowY - 1, w, 1);
+                if (xdt_rectHits(&sr, dirtyPtr))
+                    XPainter_fillRect(&painter, &sr, mid);
+            }
+            xdtp_drawTimeRow(popup, &painter, &font, dirtyPtr);
+            XClassDeinit((XClass*)&font);
         }
-        xdtp_drawTimeRow(popup, &painter, &font);
-        XClassDeinit((XClass*)&font);
     }
     XPainter_deinit(&painter);
 }
@@ -2228,7 +2661,7 @@ static void xdt_fieldKeyboardArm(XDateTimeEdit* edit)
         xdt_kbReadyConn = NULL;
     }
     xdt_kbReadyConn = XObject_connect(
-        (XObject*)kb, (size_t)XVirtualKeyboard_ready_signal(NULL),
+        (XObject*)kb, XSignal(XVirtualKeyboard_ready_signal),
         (XObject*)edit, xdt_fieldKeyboardConfirmSlot,
         XConnectionType_Direct);
 }
@@ -2285,7 +2718,7 @@ static void xdt_timeRowPopupKeyboard(XDateTimeEdit* edit, int gi)
         xdt_kbReadyConn = NULL;
     }
     xdt_kbReadyConn = XObject_connect(
-        (XObject*)kb, (size_t)XVirtualKeyboard_ready_signal(NULL),
+        (XObject*)kb, XSignal(XVirtualKeyboard_ready_signal),
         (XObject*)edit, xdt_timeRowKeyboardConfirmSlot,
         XConnectionType_Direct);
     /* 数字布局显式定版先于 popup：首帧按 Digits 渲染上屏（缺陷⑤）。 */
@@ -2482,9 +2915,13 @@ static void xdtp_drawTri(XPainter* painter, const XRect* r, bool up,
  *                     路径保点击可达）。日历点选/翻页与年份就地编辑的
  *                     弹层内嵌键盘链路不受本节影响。 ==== */
 /** @brief 绘制整排时间设定行（paintEvent 专用；段值实时取自属主当前
- *         值，属主当前编辑段对应的段值框以 Highlight 描边提示）。 */
+ *         值，属主当前编辑段对应的段值框以 Highlight 描边提示）。
+ *  @param dirty 脏区（弹层本地坐标；NULL=整幅绘制）。元素级跳过只决定
+ *         「画不画」，不改参数/顺序；文字元素用外扩墨迹矩形判定。
+ *  @note  值框上还叠着三段真实 XLineEdit 编辑器（子控件，各自重绘）；
+ *         本函数手绘的值框是编辑器缺席时的兜底底稿，二者互不影响。 */
 static void xdtp_drawTimeRow(XDateTimePopup* popup, XPainter* painter,
-                             const XFont* font)
+                             const XFont* font, const XRect* dirty)
 {
     XWidget* self = (XWidget*)popup;
     XDateTimeEdit* owner = popup->m_owner;
@@ -2533,43 +2970,55 @@ static void xdtp_drawTimeRow(XDateTimePopup* popup, XPainter* painter,
         int v = xdtp_groupValue(owner, codes[i]);
         int tw;
         xdtp_groupRects(popup, n, i, &label, &up, &value, &down);
-        /* 段标签（时/分/秒）。 */
-        XPainter_drawText(painter, label.x + 1, label.y + 13,
-                          xdtp_groupLabels[i], windowText);
-        /* 上箭头按钮：按钮底+实心上三角。 */
-        xdtp_drawBevel(painter, &up, base, light, dark);
-        xdtp_drawTri(painter, &up, true, windowText);
+        /* 段标签（时/分/秒）：文字元素，按字体实测墨迹判相交（字号缩放
+         * 后字形越出标签矩形也能覆盖）。 */
+        if (xdt_textInkHits(label.x + 1, label.y + 13, xdtp_groupLabels[i],
+                            XDT_TG_LABEL_W, font, dirty))
+            XPainter_drawText(painter, label.x + 1, label.y + 13,
+                              xdtp_groupLabels[i], windowText);
+        /* 上箭头按钮：按钮底+实心上三角（墨迹全在按钮矩形内）。 */
+        if (xdt_rectHits(&up, dirty)) {
+            xdtp_drawBevel(painter, &up, base, light, dark);
+            xdtp_drawTri(painter, &up, true, windowText);
+        }
         /* 段值框：Base 底+1px 边框（当前编辑段用 Highlight 提示），
          * 两位数字居中。定版=真实编辑器方案（本文件「弹层时间设定行」
          * 节）：编辑器就位时被其精确覆盖（同源 xdtp_groupRects 几何）
          * 不可见，本手绘值框仅为其底层兜底；编辑器缺席/未生效时裸露
          * 呈现（旧「无行编辑器子件、无屏幕键盘界面」口径已废，两套
-         * 表述并存曾误导演练排障——F4 回归根因排查耗时点）。 */
-        XPainter_fillRect(painter, &value, base);
-        {
-            XRect e;
-            uint32_t border =
-                (owner && owner->m_currentSection == codes[i])
-                    ? highlight : mid;
-            XRect_init(&e, value.x, value.y, value.width, 1);
-            XPainter_fillRect(painter, &e, border);
-            XRect_init(&e, value.x, value.y + value.height - 1,
-                       value.width, 1);
-            XPainter_fillRect(painter, &e, border);
-            XRect_init(&e, value.x, value.y, 1, value.height);
-            XPainter_fillRect(painter, &e, border);
-            XRect_init(&e, value.x + value.width - 1, value.y, 1,
-                       value.height);
-            XPainter_fillRect(painter, &e, border);
-        }
+         * 表述并存曾误导演练排障——F4 回归根因排查耗时点）。
+         * 值框含居中数字文字 ⇒ 盒子矩形 ∪ 数字实测墨迹判相交。 */
         XSnprintf(buf, sizeof(buf), "%02d", v);
         tw = XPainter_textWidth(font, buf);
-        XPainter_drawText(painter,
-                          value.x + (value.width - (tw > 0 ? tw : 0)) / 2,
-                          value.y + 13, buf, windowText);
-        /* 下箭头按钮：按钮底+实心下三角。 */
-        xdtp_drawBevel(painter, &down, base, light, dark);
-        xdtp_drawTri(painter, &down, false, windowText);
+        if (xdt_rectHits(&value, dirty) ||
+            xdt_textInkHits(value.x + (value.width - (tw > 0 ? tw : 0)) / 2,
+                            value.y + 13, buf, value.width, font, dirty)) {
+            XPainter_fillRect(painter, &value, base);
+            {
+                XRect e;
+                uint32_t border =
+                    (owner && owner->m_currentSection == codes[i])
+                        ? highlight : mid;
+                XRect_init(&e, value.x, value.y, value.width, 1);
+                XPainter_fillRect(painter, &e, border);
+                XRect_init(&e, value.x, value.y + value.height - 1,
+                           value.width, 1);
+                XPainter_fillRect(painter, &e, border);
+                XRect_init(&e, value.x, value.y, 1, value.height);
+                XPainter_fillRect(painter, &e, border);
+                XRect_init(&e, value.x + value.width - 1, value.y, 1,
+                           value.height);
+                XPainter_fillRect(painter, &e, border);
+            }
+            XPainter_drawText(painter,
+                              value.x + (value.width - (tw > 0 ? tw : 0)) / 2,
+                              value.y + 13, buf, windowText);
+        }
+        /* 下箭头按钮：按钮底+实心下三角（墨迹全在按钮矩形内）。 */
+        if (xdt_rectHits(&down, dirty)) {
+            xdtp_drawBevel(painter, &down, base, light, dark);
+            xdtp_drawTri(painter, &down, false, windowText);
+        }
     }
 }
 
@@ -3288,7 +3737,12 @@ static void VXDateTimeEdit_timerEvent(XObject* object, XTimerEvent* event)
  *         普通态=SpinBox 观感，命中判定按 Qt 同款借用 ComboBox 箭头矩形，
  *         见 xdt_arrowRect）。文本由内嵌行编辑子件自绘。
  *         calendarPopup=false 走默认绘制路径（与未引入本功能前逐像素
- *         一致）。 */
+ *         一致）。
+ *         [局部刷新 2026-11-22] 消费 PAINT 矩形：裁剪收口 + 回退路径按
+ *         「边框条/箭头列」矩形相交跳过；样式路径（CC_ComboBox 整段）由
+ *         裁剪收口。**分段文本与分段选中高亮归内嵌 XLineEdit 子件**
+ *         （它有自己的 paintEvent/PAINT 区域与文本导航器覆盖层），本函数
+ *         不画文本；上下双箭头只存在于非弹层态（Base 路径，不在本文件）。 */
 static void VXDateTimeEdit_paintEvent(XWidget* self, XEvent* event)
 {
     XDateTimeEdit* edit = (XDateTimeEdit*)self;
@@ -3303,6 +3757,8 @@ static void VXDateTimeEdit_paintEvent(XWidget* self, XEvent* event)
         XImage* image;
         XPoint offset;
         XRect r;
+        XRect dirty;
+        const XRect* dirtyPtr = NULL;
         int w = XWidget_width(self);
         int h = XWidget_height(self);
         image = XWidget_paintImage(self);
@@ -3315,9 +3771,22 @@ static void VXDateTimeEdit_paintEvent(XWidget* self, XEvent* event)
         offset = XWidget_paintOffset(self);
         if (offset.x != 0 || offset.y != 0)
             XPainter_translate(&painter, (float)offset.x, (float)offset.y);
+        XMemset(&dirty, 0, sizeof(dirty));
+#if XPAINTER_CLIP_ON && XWINDOWEVENT_ON
+        dirty = XPaintEvent_rect((const XPaintEvent*)event);
+        XPainter_setClipRect(&painter, &dirty,
+                             XPainterClipOperation_ReplaceClip);
+        if (dirty.width <= 0 || dirty.height <= 0) {
+            XPainter_deinit(&painter);
+            return;
+        }
+        dirtyPtr = &dirty;
+#endif
         XRect_init(&r, 0, 0, w, h);
 #if XSTYLE_ON
         if (XWidget_style((const XWidget*)self) != NULL) {
+            /* 样式整段绘制（框/编辑区/箭头由 CC_ComboBox 一次完成），
+             * 无逐元素拆分点 ⇒ 直接由 PAINT 裁剪收口。 */
             XStyle* style = XWidget_style((const XWidget*)self);
             XStyleOption opt;
             XStyleOption_init(&opt, XStyleCC_ComboBox);
@@ -3340,7 +3809,8 @@ static void VXDateTimeEdit_paintEvent(XWidget* self, XEvent* event)
 #endif /* XSTYLE_ON */
         {
             /* 无样式回退：边框+右缘 16px 箭头列（与回退命中/几何同源）。
-             * 单枚下箭头（combo 口径，见函数头 Qt 6.8.3 对齐说明）。 */
+             * 单枚下箭头（combo 口径，见函数头 Qt 6.8.3 对齐说明）。
+             * 底填充由裁剪收口；四条边框与箭头列/箭头线按矩形相交跳。 */
             uint32_t base = 0xFFFFFFFFu;
             uint32_t dark = 0xFF606060u;
 #if XPALETTE_ON
@@ -3355,22 +3825,29 @@ static void VXDateTimeEdit_paintEvent(XWidget* self, XEvent* event)
 #endif
             XPainter_fillRect(&painter, &r, base);
             XRect_init(&r, 0, 0, w, 1);
-            XPainter_fillRect(&painter, &r, dark);
+            if (xdt_rectHits(&r, dirtyPtr))
+                XPainter_fillRect(&painter, &r, dark);
             XRect_init(&r, 0, h - 1, w, 1);
-            XPainter_fillRect(&painter, &r, dark);
+            if (xdt_rectHits(&r, dirtyPtr))
+                XPainter_fillRect(&painter, &r, dark);
             XRect_init(&r, 0, 0, 1, h);
-            XPainter_fillRect(&painter, &r, dark);
+            if (xdt_rectHits(&r, dirtyPtr))
+                XPainter_fillRect(&painter, &r, dark);
             XRect_init(&r, w - 1, 0, 1, h);
-            XPainter_fillRect(&painter, &r, dark);
+            if (xdt_rectHits(&r, dirtyPtr))
+                XPainter_fillRect(&painter, &r, dark);
             XRect_init(&r, w - 16, 0, 16, h);
-            XPainter_fillRect(&painter, &r, base);
-            {
-                int cx = w - 8;
-                int cy = h / 2;
-                XPainter_setPen(&painter, dark);
-                XPainter_drawLine(&painter, cx - 4, cy - 2, cx + 4, cy - 2);
-                XPainter_drawLine(&painter, cx - 4, cy - 2, cx, cy + 3);
-                XPainter_drawLine(&painter, cx + 4, cy - 2, cx, cy + 3);
+            if (xdt_rectHits(&r, dirtyPtr)) {
+                XPainter_fillRect(&painter, &r, base);
+                {
+                    int cx = w - 8;
+                    int cy = h / 2;
+                    XPainter_setPen(&painter, dark);
+                    XPainter_drawLine(&painter, cx - 4, cy - 2,
+                                      cx + 4, cy - 2);
+                    XPainter_drawLine(&painter, cx - 4, cy - 2, cx, cy + 3);
+                    XPainter_drawLine(&painter, cx + 4, cy - 2, cx, cy + 3);
+                }
             }
             XRect_init(&r, 0, 0, w, h);
         }
@@ -3759,9 +4236,15 @@ void XDateTimeEdit_init(XDateTimeEdit* self, XWidget* parent,
      * 范围 [1752-09-14 00:00:00.000, 9999-12-31 23:59:59.999]
      * （qdatetimeedit.cpp 私有构造 QDATETIMEEDIT_COMPAT_DATE_MIN/
      * DATE_MIN/DATE_MAX），displayFormat = locale 短日期 + " " + 短时间
-     * （本机 C/zh_CN 实测 'yyyy/M/d HH:mm'）。此前本库取当前时刻、
-     * 范围 1900..2999、固定 'yyyy-MM-dd HH:mm:ss'（与 Qt 三项全不同）。
-     * 本库无 XLocale，缺省取 Qt 缺省区域（C locale）的短格式口径。 */
+     * （qlocale.cpp:2452 = dateFormat(Short) + ' ' + timeFormat(Short)，
+     * **取值随区域变**）。此前本库取当前时刻、范围 1900..2999、固定
+     * 'yyyy-MM-dd HH:mm:ss'（与 Qt 三项全不同）。
+     * 本库无 XLocale，故取**本机系统区域**的短格式口径并固化：zh_CN 实测
+     * 'yyyy/M/d HH:mm'（QLocale().dateTimeFormat(ShortFormat)，本机
+     * QLocale().name()="zh_CN"）；**不是 C locale**——C locale 实测为
+     * 'd MMM yyyy HH:mm:ss'（QLocale::c().dateFormat(Short)='d MMM yyyy'、
+     * timeFormat(Short)='HH:mm:ss'，本机 Qt 6.8 探针）。换区域不会跟随
+     * （已知取舍：本库无区域抽象，缺省按构建机区域固化）。 */
     self->m_dateTime = XDateTime_create();
     XDate_setDate(&self->m_dateTime.m_date, 2000, 1, 1);
     XTime_setHMS(&self->m_dateTime.m_time, 0, 0, 0, 0);
@@ -4315,7 +4798,12 @@ const char* XDateTimeEdit_displayFormat(const XDateTimeEdit* self)
 
 int XDateTimeEdit_currentSection(const XDateTimeEdit* self)
 {
-    return self ? self->m_currentSection : 0;
+    if (!self) return 0;
+    /* 时区段在 Qt 的公开 Section 枚举里没有对应项（convertToPublic 对
+     * TimeZoneSection 返回 NoSection）⇒ 同款回落。 */
+    if (self->m_currentSection == XDT_SECTION_TZ)
+        return (int)XDateTimeEditSection_NoSection;
+    return self->m_currentSection;
 }
 
 void XDateTimeEdit_setCurrentSection(XDateTimeEdit* self, int section)
@@ -4342,7 +4830,12 @@ int XDateTimeEdit_displayedSections(const XDateTimeEdit* self)
     if (!self) return 0;
     n = xdt_tokenizeTyped(xdt_effectiveFormat(self), toks, XDT_SECTION_MAX,
                       xdt_tokenParserType(self));
-    for (i = 0; i < n; ++i) mask |= toks[i].code;
+    for (i = 0; i < n; ++i) {
+        /* 时区段不并入公开掩码（对标 Qt convertSections：
+         * qdatetimeedit.cpp:2419-2447 不映射 TimeZoneSection）。 */
+        if (toks[i].code == XDT_SECTION_TZ) continue;
+        mask |= toks[i].code;
+    }
     return mask;
 }
 
@@ -4460,12 +4953,12 @@ XCalendarWidget* XDateTimeEdit_calendarWidget(const XDateTimeEdit* self)
     }
     /* 连接日历选中信号 → setDate 联动槽。 */
     XObject_connect((XObject*)cal,
-        (size_t)XCalendarWidget_selectionChanged_signal(cal),
+        XSignal(XCalendarWidget_selectionChanged_signal),
         (XObject*)edit, xdt_calendarSelectionSlot,
         XConnectionType_Direct);
     /* 连接点击信号 → 收层槽（对标 Qt 点日期即选中并收起弹层）。 */
     XObject_connect((XObject*)cal,
-        (size_t)XCalendarWidget_clicked_signal(cal, NULL),
+        XSignal(XCalendarWidget_clicked_signal),
         (XObject*)edit, xdt_calendarClickedSlot,
         XConnectionType_Direct);
     return cal;
@@ -4487,11 +4980,11 @@ void XDateTimeEdit_setCalendarWidget(XDateTimeEdit* self,
         XDateTimeEdit_setDate(self, &d);
         /* 连接选中/点击信号 → 联动槽（写回+收层）。 */
         XObject_connect((XObject*)calendar,
-            (size_t)XCalendarWidget_selectionChanged_signal(calendar),
+            XSignal(XCalendarWidget_selectionChanged_signal),
             (XObject*)self, xdt_calendarSelectionSlot,
             XConnectionType_Direct);
         XObject_connect((XObject*)calendar,
-            (size_t)XCalendarWidget_clicked_signal(calendar, NULL),
+            XSignal(XCalendarWidget_clicked_signal),
             (XObject*)self, xdt_calendarClickedSlot,
             XConnectionType_Direct);
         /* 对标 initCalendarPopup → syncCalendarWidget：外部日历接管后
@@ -4527,19 +5020,18 @@ int XDateTimeEdit_timeSpec(const XDateTimeEdit* self)
 
 XCalendar XDateTimeEdit_calendar(const XDateTimeEdit* self)
 {
-    int sys = self ? self->m_calendarSystem : (int)XCalendarSystem_Gregorian;
-    XCalendar cal = XCalendar_create_system(sys);
-    if (!XCalendar_isValid(&cal))
-        cal = XCalendar_create();  /* 缺省 Gregorian（Qt 构造即 QCalendar()） */
-    return cal;
+    /* 与内部管线同源（xdt_calendarOf 是渲染/解析/步进三条路径的取值入口）。 */
+    return xdt_calendarOf(self);
 }
 
 void XDateTimeEdit_setCalendar(XDateTimeEdit* self, const XCalendar* calendar)
 {
     if (!self || !calendar) return;
     /* 无效历法忽略（对齐 Qt 只接受有效 QCalendar 的口径）。Qt 的实现先
-     * setDateTime(QDateTime()) 再换历法再恢复，是为防止旧值在新历法下非法；
-     * 本库 XDateTime 只承载公历儒略日，换历法不改内部表示，故等价为落值。 */
+     * setDateTime(QDateTime()) 再换历法再恢复（qdatetimeedit.cpp:326-334），
+     * 是为防止旧值在新历法下非法；本库 XDateTime 只承载儒略日、换历法
+     * 不改内部表示，故等价为「落值 + 按新历法重新解释并重绘」——
+     * 显示/解析/步进三条管线都经 xdt_calendarOf 读这里落的系统码。 */
     if (!XCalendar_isValid(calendar)) return;
     self->m_calendarSystem = XCalendar_system(calendar);
     /* 同步下发到已存在的内置/接管日历（对标 qdatetimeedit.cpp:2744 的
@@ -4549,6 +5041,15 @@ void XDateTimeEdit_setCalendar(XDateTimeEdit* self, const XCalendar* calendar)
     if (self->m_calendar)
         XCalendarWidget_setCalendar(self->m_calendar, calendar);
 #endif
+    /* 换历法即换显示：同一值（儒略日）按新历法重新解释后重渲染
+     * （对标 setCalendar 回填后 setDateTime 的 updateEdit，
+     * qdatetimeedit.cpp:329-338 + 1454-1456）。未满位键入的中间态随旧
+     * 显示的文本一起作废（否则重渲染后仍留旧累积值，下一次提交会把它
+     * 落到新历法的段上）。 */
+    xdt_resetTyping(self);
+    self->m_undoSection = (int)XDateTimeEditSection_NoSection;
+    xdt_refreshText(self);
+    XWidget_update((XWidget*)self);
 }
 
 /* NULL 时的借用回落值（spec=LocalTime ⇒ isValid=false，对齐 Qt 默认 QTimeZone()）。 */
@@ -4578,9 +5079,16 @@ static void xdt_timeZoneAssign(XTimeZone* dst, const XTimeZone* src)
         /* 用 id 重新解析（XTimeZone 的 TimeZone 规格持堆资源，直接按字节
          * 拷贝会产生双重释放 ⇒ 必须走 createIana 重建一份）。本机无该
          * zoneinfo 时 createIana 返回 Invalid（spec=LocalTime），按真实
-         * 结果落地，不伪造零偏移成功。 */
+         * 结果落地，不伪造零偏移成功。
+         * **绝对路径 id**（XTimeZone_createSystemLocal 从
+         * /etc/localtime 的非 zoneinfo 目标或显式 TZif 路径得到，id 即
+         * 文件路径）⇒ 按路径重开（同源数据已验证是 TZif）。 */
         const char* id = XTimeZone_id(src);
         *dst = id ? XTimeZone_createIana(id) : XTimeZone_createInvalid();
+        if (!XTimeZone_isValid(dst) && id && id[0] == '/') {
+            XTimeZone_release(dst);
+            *dst = XTimeZone_createIanaPath(id);
+        }
         return;
     }
     default:
@@ -4589,8 +5097,67 @@ static void xdt_timeZoneAssign(XTimeZone* dst, const XTimeZone* src)
     }
 }
 
+/* XDate 可承载的墙上钟上界：9999-12-31 23:59:59.999 的 Unix 毫秒
+ * （JD 5373484 − Unix 纪元 JD 2440588 = 2932896 天；2932896×86400000 +
+ * 86399999）。XDate 的 fromJulianDay 不拒绝更大 JD，但年段只承载 4 位、
+ * 且 XDate_isValidDate 的上界是 9999 ⇒ 换算在此饱和（见下一注释）。 */
+#define XDT_WALL_MS_MAX 253402300799999LL
+
+/** @brief 同一瞬时换一个时区表达（对标 Qt
+ *         QDateTimeEditPrivate::updateTimeZone 的
+ *         `value.toDateTime().toTimeZone(timeZone)`，qdatetimeedit.cpp:1775-1789）。
+ * @details XDateTime 只承载**墙上钟** ⇒ 分两步：先用**旧**时区把墙上钟
+ *          折成 UTC 毫秒（XTimeZone_localMsToUtcMs），再用**新**时区拉回
+ *          墙上钟（XTimeZone_utcMsToLocalMs）。spec=LocalTime（含 NULL）
+ *          的旧/新时区走**系统本地时区**（xdt_effectiveZone →
+ *          XTimeZone_createSystemLocal，对标 Qt 6.8 的
+ *          QTimeZone(QTimeZone::LocalTime) 短数据时区）；系统时区不可解析
+ *          时按零偏移 fail-closed（与接线前口径一致）。
+ *          **[有界偏差] 9999 年界饱和**：Qt 在正偏移下会产出公元 10000 年
+ *          （9999-12-31 23:59:59.999Z → UTC+08:00 = 10000-01-01
+ *          07:59:59.999）；本库把结果钳到 9999-12-31 23:59:59.999，偏差
+ *          等于目标时区偏移（现实时区 ≤14h），已登记于头文件。该边界附近
+ *          **反复换区会累积漂移**（每次饱和后再折回少一个偏移量），正常
+ *          年份区间不受影响（min/max 只在 year 9999 触顶）。
+ * @param from 旧时区（NULL/LocalTime 走系统本地时区）。
+ * @param to   新时区（NULL/LocalTime 走系统本地时区）。
+ * @param wall 待换算的墙上钟；无效或换算失败时原样返回。
+ * @return 同一瞬时在新时区中的墙上钟。
+ */
+static XDateTime xdt_rezoneWall(const XTimeZone* from, const XTimeZone* to,
+                                const XDateTime* wall)
+{
+    XDateTime out;
+    XTimeZone sysFrom;
+    XTimeZone sysTo;
+    const XTimeZone* effFrom;
+    const XTimeZone* effTo;
+    int64_t utcMs;
+    int64_t newWallMs;
+    if (!wall) return XDateTime_create();
+    out = *wall;
+    if (!XDateTime_isValid(wall)) return out;
+    sysFrom = XTimeZone_createInvalid();
+    sysTo = XTimeZone_createInvalid();
+    effFrom = xdt_effectiveZone(from, &sysFrom);
+    effTo = xdt_effectiveZone(to, &sysTo);
+    utcMs = XTimeZone_localMsToUtcMs(effFrom,
+                                     XDateTime_toMSecsSinceEpoch(wall));
+    newWallMs = XTimeZone_utcMsToLocalMs(effTo, utcMs);
+    XTimeZone_release(&sysFrom);
+    XTimeZone_release(&sysTo);
+    if (newWallMs > XDT_WALL_MS_MAX)
+        newWallMs = XDT_WALL_MS_MAX;   /* 上界饱和（Qt 此处产出公元 10000） */
+    if (!XDateTime_setMSecsSinceEpoch(&out, newWallMs))
+        return *wall;                  /* 换算失败不破坏原值（fail-closed） */
+    return out;
+}
+
 void XDateTimeEdit_setTimeZone(XDateTimeEdit* self, const XTimeZone* zone)
 {
+    XDateTime newMin;
+    XDateTime newMax;
+    XDateTime newValue;
     if (!self) return;
     /* 同值早退：spec 相同且（Offset 比偏移 / TimeZone 比 id）一致时不重设，
      * 避免每拍下发导致 layout/脏区风暴（AGENTS.md 重绘铁律 8）。 */
@@ -4602,6 +5169,10 @@ void XDateTimeEdit_setTimeZone(XDateTimeEdit* self, const XTimeZone* zone)
                 return;
             if (zs == XTimeSpec_UTC)
                 return;
+            /* 无效 zone（spec=LocalTime）彼此同值：对齐 Qt 的
+             * `QTimeZone() == QTimeZone()` 早退（否则每拍下发会白刷一遍）。 */
+            if (zs == XTimeSpec_LocalTime)
+                return;
             if (zs == XTimeSpec_TimeZone && XTimeZone_id(zone) && self->m_timeZone.m_id &&
                 XStrcmp(XTimeZone_id(zone), self->m_timeZone.m_id) == 0)
                 return;
@@ -4609,11 +5180,35 @@ void XDateTimeEdit_setTimeZone(XDateTimeEdit* self, const XTimeZone* zone)
     } else if (XTimeZone_spec(&self->m_timeZone) == XTimeSpec_LocalTime) {
         return;
     }
+    /* [Qt 6.8 对齐 2026-11-29] setTimeZone = **瞬时重表达**：Qt 的
+     * updateTimeZone 按 minimum → maximum → value 的顺序逐个
+     * `toTimeZone(newZone)`（qdatetimeedit.cpp:1775-1789）⇒ 同一瞬时在新
+     * 时区里的墙上钟。**必须在改写 m_timeZone 之前**用旧时区折叠（否则
+     * 旧偏移丢失、值被当成新时区的墙上钟，等于保留墙上钟的旧语义）。 */
+    newMin = xdt_rezoneWall(&self->m_timeZone, zone, &self->m_minimum);
+    newMax = xdt_rezoneWall(&self->m_timeZone, zone, &self->m_maximum);
+    newValue = xdt_rezoneWall(&self->m_timeZone, zone, &self->m_dateTime);
     xdt_timeZoneAssign(&self->m_timeZone, zone);
     /* 时区规格联动（对齐 Qt updateTimeZone 对 timeSpec 的同步）：
      * 有值时取该 zone 的 spec；NULL 回落 LocalTime。 */
     self->m_timeSpec = zone ? XTimeZone_spec(zone) : (int)XTimeSpec_LocalTime;
-    /* 时区变化影响显示文本：刷新一次（'t' 时区记号本身未实现，见头注释）。 */
+    self->m_minimum = newMin;
+    self->m_maximum = newMax;
+    self->m_dateTime = newValue;
+    /* 纯时间护栏（同 Qt updateTimeZone 尾段）：无日期段时，换区可能让
+     * 00:00:00 变成 01:00:00、23:59:59 变成 00:59:59 ⇒ 时间范围倒置。
+     * 此时范围重置为**当前值当日**的全天（value.date().startOfDay/endOfDay
+     * 的墙上钟口径）。 */
+    if (!(XDateTimeEdit_displayedSections(self) & XDT_DATE_SECTION_MASK)) {
+        if (XTime_compare(&self->m_minimum.m_time,
+                          &self->m_maximum.m_time) >= 0) {
+            self->m_minimum = self->m_dateTime;
+            XTime_setHMS(&self->m_minimum.m_time, 0, 0, 0, 0);
+            self->m_maximum = self->m_dateTime;
+            XTime_setHMS(&self->m_maximum.m_time, 23, 59, 59, 999);
+        }
+    }
+    /* 时区变化影响显示文本：刷新一次（'t' 时区后缀随新时区重渲染）。 */
     xdt_refreshText(self);
     XWidget_update((XWidget*)self);
 }
@@ -4659,6 +5254,10 @@ int XDateTimeEdit_sectionAt(const XDateTimeEdit* self, int index)
     n = xdt_tokenizeTyped(xdt_effectiveFormat(self), toks, XDT_SECTION_MAX,
                       xdt_tokenParserType(self));
     if (index >= n) return (int)XDateTimeEditSection_NoSection;
+    /* 时区段在 Qt 的公开 Section 枚举里没有对应项（convertToPublic 对
+     * TimeZoneSection 返回 NoSection，qdatetimeedit.cpp:2397-2416）⇒ 同款。 */
+    if (toks[index].code == XDT_SECTION_TZ)
+        return (int)XDateTimeEditSection_NoSection;
     return toks[index].code;
 }
 
@@ -4670,7 +5269,7 @@ XString* XDateTimeEdit_sectionText(const XDateTimeEdit* self, int section)
     int i;
     bool found = false;
     XdtSectionTok hit;
-    char buf[32];
+    char buf[64];
     out = XString_create();
     if (!out) return NULL;
     if (!self) {

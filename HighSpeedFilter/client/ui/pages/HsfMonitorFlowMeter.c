@@ -792,75 +792,139 @@ static void fmMakeCard(XLabel* card, XWidget* parent, const char* text)
  * @brief 把 provider 快照刷到全部控件。
  * @param p 页上下文。
  * @note  无效数据全部显 "--"，横幅转灰；有效则按报警位取色。
+ * @note  [数据推进与 UI 回填分离 2026-11-22] 本函数由 Home 页的流量计主题
+ *        订阅驱动（本页隐藏时照样收到推送）：趋势点必须隐藏时也追加
+ *        （否则切回时曲线缺段），标签回填/画布标脏则过可见性闸。
+ *        横幅与两枚仪表是自绘件，XWidget_update 没有同值判定 ⇒ 另加
+ *        快照同值早退（标签本身 XLabel_setText 已有同值早退）。
  */
 static void fmRefresh(HsfFmPage* p)
 {
+    HsfFlowMeterSnapshot prev;
+    HsfFlowMeterSnapshot cur;
     const HsfFlowMeterSnapshot* src;
     char buf[128];
     char alarmBuf[96];
+    bool changed;
+    bool bannerChanged;
+    bool gaugeFlowChanged;
+    bool gaugeSignalChanged;
 
     if (!p) return;
-    memset(&p->m_snap, 0, sizeof(p->m_snap));
-    p->m_snap.m_flowUnit = 0xFF;
-    p->m_snap.m_totalUnit = 0xFF;
+    memset(&cur, 0, sizeof(cur));
+    cur.m_flowUnit = 0xFF;
+    cur.m_totalUnit = 0xFF;
     if (p->m_prov && p->m_prov->snapshot) {
         src = p->m_prov->snapshot(p->m_prov->m_userData);
-        if (src) p->m_snap = *src;      /* 值语义拷贝：不持有借用指针。 */
+        if (src) cur = *src;            /* 值语义拷贝：不持有借用指针。 */
     }
 
-    /* ---- 横幅 ---- */
-    if (!p->m_snap.m_valid) {
-        XLabel_setText_2(&p->m_bannerLabel, FM_TXT_NO_DATA);
-    } else if (p->m_snap.m_alarms != 0) {
-        fmAlarmText(p->m_snap.m_alarms, alarmBuf, sizeof(alarmBuf));
-        snprintf(buf, sizeof(buf), "%s: %s", FM_TXT_ALARM, alarmBuf);
-        XLabel_setText_2(&p->m_bannerLabel, buf);
-    } else {
-        XLabel_setText_2(&p->m_bannerLabel, FM_TXT_NORMAL);
+    /* ---- 趋势：只有有效数据才推点，避免断流时画出假的 0 值 ----
+     * [数据推进先于可见性闸] 追加点/滚动窗是模型推进，隐藏页也必须做；
+     * 画布标脏在下方的可见路径里。 */
+    if (cur.m_valid) {
+        p->m_trendT = fmNowSeconds(p);
+        if (p->m_trendSeries) {
+            XXYSeries_append((XXYSeries*)p->m_trendSeries, p->m_trendT,
+                             cur.m_flow);
+            /* 滚动窗：超量从头部删（与变频器页同款口径）。 */
+            if (XXYSeries_count((XXYSeries*)p->m_trendSeries) > FM_TREND_POINTS) {
+                XXYSeries_removePoints((XXYSeries*)p->m_trendSeries, 0,
+                    XXYSeries_count((XXYSeries*)p->m_trendSeries) - FM_TREND_POINTS);
+            }
+        }
     }
-    XWidget_update((XWidget*)&p->m_banner.m_base);
+
+    /* [隐藏页只推进数据 2026-11-22] Home 页的页面主题掩码含流量计主题
+     * （hsf_pageTopicMask 的 HSF_PAGE_HOME），本页隐藏时推送仍会回调本
+     * 函数。隐藏页的标签回填与画布标脏不产生可见像素，却要付 setText
+     * 文本重建 + 布局失效 + 自绘弧重画的代价。隐藏期**不提交 m_snap**
+     * ⇒ 可见后第一拍必被判为"有变化"，界面由下一拍补齐（切页时 HsfUi
+     * 还会整窗重绘；与变频器页 vfdPageNotify 同口径）。 */
+    if (!XWidget_isVisible((XWidget*)&p->m_root)) return;
+
+    /* 旧快照（同值早退比对）；隐藏期未提交，故拿到的仍是上次可见值。 */
+    prev = p->m_snap;
+    p->m_snap = cur;
+
+    changed = (prev.m_flow != cur.m_flow ||
+               prev.m_speed != cur.m_speed ||
+               prev.m_forwardTotal != cur.m_forwardTotal ||
+               prev.m_reverseTotal != cur.m_reverseTotal ||
+               prev.m_flowUnit != cur.m_flowUnit ||
+               prev.m_totalUnit != cur.m_totalUnit ||
+               prev.m_alarms != cur.m_alarms ||
+               prev.m_valid != cur.m_valid);
+    bannerChanged = (prev.m_valid != cur.m_valid ||
+                     prev.m_alarms != cur.m_alarms);
+    gaugeFlowChanged = (prev.m_valid != cur.m_valid ||
+                        prev.m_flow != cur.m_flow);
+    gaugeSignalChanged = (prev.m_valid != cur.m_valid);
+
+    /* 趋势画布：X 轴已前进（新点），值是否变都要重画。 */
+    if (cur.m_valid) XChartView_updateChart(&p->m_trendView);
+
+    /* 快照各字段全同 ⇒ 文本与画布都与上次一致，直接收工。 */
+    if (!changed) return;
+
+    /* ---- 横幅（自绘胶囊：只由 valid/alarms 决定） ---- */
+    if (bannerChanged) {
+        if (!cur.m_valid) {
+            XLabel_setText_2(&p->m_bannerLabel, FM_TXT_NO_DATA);
+        } else if (cur.m_alarms != 0) {
+            fmAlarmText(cur.m_alarms, alarmBuf, sizeof(alarmBuf));
+            snprintf(buf, sizeof(buf), "%s: %s", FM_TXT_ALARM, alarmBuf);
+            XLabel_setText_2(&p->m_bannerLabel, buf);
+        } else {
+            XLabel_setText_2(&p->m_bannerLabel, FM_TXT_NORMAL);
+        }
+        XWidget_update((XWidget*)&p->m_banner.m_base);
+    }
 
     /* ---- 主读数 ---- */
-    if (p->m_snap.m_valid) {
-        const char* un = fmFlowUnitText(p->m_snap.m_flowUnit);
-        snprintf(buf, sizeof(buf), "%.3f", p->m_snap.m_flow);
+    if (cur.m_valid) {
+        const char* un = fmFlowUnitText(cur.m_flowUnit);
+        snprintf(buf, sizeof(buf), "%.3f", cur.m_flow);
         XLabel_setText_2(&p->m_mainValue, buf);
         snprintf(buf, sizeof(buf), "%s   %s %.3f m/s", un, FM_TXT_SPEED,
-                 p->m_snap.m_speed);
+                 cur.m_speed);
         XLabel_setText_2(&p->m_mainSub, buf);
     } else {
         XLabel_setText_2(&p->m_mainValue, "--");
         XLabel_setText_2(&p->m_mainSub, "");
     }
 
-    /* ---- 仪表 ---- */
-    if (p->m_snap.m_valid) {
-        snprintf(buf, sizeof(buf), "%.1f%%",
-                 fmGaugeRatio(p, 0) * 100.0);
-        XLabel_setText_2(&p->m_gaugeFlow.m_value, buf);
-        XLabel_setText_2(&p->m_gaugeSignal.m_value,
-                         p->m_snap.m_valid ? "OK" : "--");
-    } else {
-        XLabel_setText_2(&p->m_gaugeFlow.m_value, "--");
-        XLabel_setText_2(&p->m_gaugeSignal.m_value, "--");
+    /* ---- 仪表（画布同值早退：流量弧看 flow/valid，信号弧只看 valid） ---- */
+    if (gaugeFlowChanged || gaugeSignalChanged) {
+        if (cur.m_valid) {
+            snprintf(buf, sizeof(buf), "%.1f%%",
+                     fmGaugeRatio(p, 0) * 100.0);
+            XLabel_setText_2(&p->m_gaugeFlow.m_value, buf);
+            XLabel_setText_2(&p->m_gaugeSignal.m_value, "OK");
+        } else {
+            XLabel_setText_2(&p->m_gaugeFlow.m_value, "--");
+            XLabel_setText_2(&p->m_gaugeSignal.m_value, "--");
+        }
+        if (gaugeFlowChanged)
+            XWidget_update(&p->m_gaugeFlow.m_canvas);
+        if (gaugeSignalChanged)
+            XWidget_update(&p->m_gaugeSignal.m_canvas);
     }
-    XWidget_update(&p->m_gaugeFlow.m_canvas);
-    XWidget_update(&p->m_gaugeSignal.m_canvas);
 
     /* ---- 数值卡 ---- */
     {
-        const char* tun = fmTotalUnitText(p->m_snap.m_totalUnit);
-        if (p->m_snap.m_valid) {
+        const char* tun = fmTotalUnitText(cur.m_totalUnit);
+        if (cur.m_valid) {
             snprintf(buf, sizeof(buf), "%s\n%.3f m/s", FM_TXT_SPEED,
-                     p->m_snap.m_speed);
+                     cur.m_speed);
             XLabel_setText_2(&p->m_cardSpeed, buf);
             snprintf(buf, sizeof(buf), "%s\n%.3f %s", FM_TXT_FWD_TOTAL,
-                     p->m_snap.m_forwardTotal, tun);
+                     cur.m_forwardTotal, tun);
             XLabel_setText_2(&p->m_cardForward, buf);
             snprintf(buf, sizeof(buf), "%s\n%.3f %s", FM_TXT_REV_TOTAL,
-                     p->m_snap.m_reverseTotal, tun);
+                     cur.m_reverseTotal, tun);
             XLabel_setText_2(&p->m_cardReverse, buf);
-            fmAlarmText(p->m_snap.m_alarms, alarmBuf, sizeof(alarmBuf));
+            fmAlarmText(cur.m_alarms, alarmBuf, sizeof(alarmBuf));
             snprintf(buf, sizeof(buf), "%s\n%s", FM_TXT_ALARM, alarmBuf);
             XLabel_setText_2(&p->m_cardAlarm, buf);
         } else {
@@ -869,21 +933,6 @@ static void fmRefresh(HsfFmPage* p)
             XLabel_setText_2(&p->m_cardReverse, FM_TXT_REV_TOTAL "\n--");
             XLabel_setText_2(&p->m_cardAlarm, FM_TXT_ALARM "\n--");
         }
-    }
-
-    /* ---- 趋势：只有有效数据才推点，避免断流时画出假的 0 值 ---- */
-    if (p->m_snap.m_valid) {
-        p->m_trendT = fmNowSeconds(p);
-        if (p->m_trendSeries) {
-            XXYSeries_append((XXYSeries*)p->m_trendSeries, p->m_trendT,
-                             p->m_snap.m_flow);
-            /* 滚动窗：超量从头部删（与变频器页同款口径）。 */
-            if (XXYSeries_count((XXYSeries*)p->m_trendSeries) > FM_TREND_POINTS) {
-                XXYSeries_removePoints((XXYSeries*)p->m_trendSeries, 0,
-                    XXYSeries_count((XXYSeries*)p->m_trendSeries) - FM_TREND_POINTS);
-            }
-        }
-        XChartView_updateChart(&p->m_trendView);
     }
 }
 
@@ -1275,6 +1324,10 @@ void HsfMonitorFlowMeter_setTurbidity(int index, const char* name,
     char buf[96];
 
     if (!p || index < 0 || index >= HSF_TURBIDITY_COUNT) return;
+    /* [不加隐藏闸 2026-11-22] 本函数是 HsfUi 的跨页数据桥（Home 订阅浊度
+     * 主题，本页隐藏时也会回调），但浊度轮询是低频（≥500ms）且只写两台
+     * 各一个标签；加闸会让切页后先显示旧值到下一次轮询补齐，收益远小于
+     * 观感代价。本页的高频刷新路径（fmRefresh）才是闸的对象。 */
     if (!online) {
         snprintf(buf, sizeof(buf), "%s  --",
                  (name && name[0]) ? name : "浊度仪");
@@ -1330,6 +1383,10 @@ void HsfMonitorFlowMeter_setPump(const char* name, bool on, bool ready,
      * HsfMonitorFlowMeter_setControlEnabled）。 */
     p->m_pumpOn = on;
     p->m_pumpReady = ready;
+    /* [隐藏页只存模型 2026-11-22] 上面两字段是按钮使能重算的模型值，隐藏
+     * 也必须更新（切页时 setControlEnabled 要用）；状态行文字与按钮使能
+     * 属 UI 回填，隐藏即跳过（下一拍推送补齐）。 */
+    if (!XWidget_isVisible((XWidget*)&p->m_root)) return;
     /* [状态行不再重复泵名] 泵名由上方独立的 m_pumpTitle 标签承担；这里原先
      * 又在状态文案前拼一遍 name，界面上显示成「进水泵  进水泵 停止（输出
      * 已关）」（实测截图）。状态行只留状态本身。 */
@@ -1373,6 +1430,10 @@ void HsfMonitorFlowMeter_setControlEnabled(bool enabled,
         snprintf(p->m_ctrlReason, sizeof(p->m_ctrlReason), "%s", blockedReason);
     else
         p->m_ctrlReason[0] = '\0';
+    /* [隐藏页只存闸门 2026-11-22] ctrlEnabled/ctrlReason 是模型，必须落；
+     * 状态行与按钮使能是 UI，隐藏就跳过（切页时 hsfWinApplyPumpGate 会
+     * 在页可见后重跑一次本函数）。 */
+    if (!XWidget_isVisible((XWidget*)&p->m_root)) return;
     if (!enabled && p->m_ctrlReason[0])
         XLabel_setText_2(&p->m_pumpState, p->m_ctrlReason);
     XWidget_setEnabled((XWidget*)&p->m_pumpStart,

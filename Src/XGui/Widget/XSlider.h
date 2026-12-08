@@ -6,6 +6,10 @@
  *               绘制；interval=0 时自动回退 pageStep/singleStep 间隔）；
  *             - paintEvent：凹陷凹槽 + Raised 立体 handle + 刻度短线
  *               （水平在上/下、垂直在左/右）；
+ *             - HoverEnter/HoverLeave/HoverMove（对标 QSlider::event 的
+ *               悬停分支，qslider.cpp:300-318）：命中 handle/groove 记入
+ *               m_hoverSubControl，绘制经 XStyleOption::m_hoverSubControl
+ *               点名悬停子控件（对齐 Qt QSliderPrivate::hoverControl）；
  *             - mousePressEvent（[P0-19] 对标 QSlider::mousePressEvent）：
  *               读 `SH_Slider_AbsoluteSetButtons`（缺省 MiddleButton）与
  *               `SH_Slider_PageSetButtons`（缺省 LeftButton）——
@@ -125,6 +129,18 @@ typedef struct XSlider
                                         setTickPosition(9) 读回 9），绘制/
                                         尺寸提示按位判定（&TicksAbove/
                                         &TicksBelow）而非等值匹配。 */
+    /* [2026-11-22 矩阵 2705] 尾部追加（指定语义，字段插位零影响）：
+     * 悬停子控件追踪（对标 QSliderPrivate::hoverControl/hoverRect，
+     * qslider.cpp:35；命中的写入见 newHoverControl :146-170）。悬停为
+     * 瞬态，copy/move 不搬运。 */
+    uint32_t m_hoverSubControl;    /**< 悬停命中的子控件（XStyleSubControl
+                                        位；0=XStyleSC_None）。对标
+                                        QSliderPrivate::hoverControl；
+                                        由 HoverEnter/HoverLeave/HoverMove
+                                        经 XSlider_updateHoverControl 更新。 */
+    XRect m_hoverRect;             /**< 上次悬停子控件矩形（对标
+                                        QSliderPrivate::hoverRect；空矩形
+                                        ＝上次无命中）。 */
 } XSlider;
 
 /* ==================== 生命周期 ==================== */
@@ -186,6 +202,43 @@ int XSlider_tickInterval(const XSlider* self);
 /** @brief 设置刻度值间隔并重绘（负值按 0 处理；0=自动，对标
  *         QSlider::setTickInterval）。 */
 void XSlider_setTickInterval(XSlider* self, int interval);
+
+/* ==================== 子控件悬停（对标 QSliderPrivate） ==================== */
+
+/**
+ * @brief      查询当前悬停命中的子控件（对标 QSliderPrivate::hoverControl，
+ *             qslider.cpp:35）。
+ * @details    由 HoverEnter/HoverLeave/HoverMove 事件经
+ *             XSlider_updateHoverControl 更新；绘制时写入
+ *             XStyleOption::m_hoverSubControl 点名悬停子控件
+ *             （Qt 用 activeSubControls 兼表，qslider.cpp:126-129）。
+ * @param      self 滑块对象；可为 NULL。
+ * @return     XStyleSubControl 位标志（XStyleSC_SliderHandle /
+ *             XStyleSC_SliderGroove / XStyleSC_None）；self 为 NULL 时
+ *             返回 XStyleSC_None。
+ */
+int XSlider_hoverControl(const XSlider* self);
+
+/**
+ * @brief      按给定局部坐标重算悬停子控件（对标
+ *             QSliderPrivate::updateHoverControl，qslider.cpp:132-144）。
+ * @details    命中与上次不同且控件声明了 XWidgetAttribute_Hover 时，按
+ *             「旧矩形 ∪ 新矩形」两段标脏并返回 true；未声明 Hover 属性
+ *             时不动标脏、返回 true（Qt 的 `return !doesHover` 语义——
+ *             注意 Qt 的 `newHoverControl(pos)` 在 `&&` 左侧，短路求值
+ *             下命中状态**仍会更新**，只是不标脏）。
+ *             命中顺序照 Qt QSliderPrivate::newHoverControl
+ *             （qslider.cpp:146-170）：先 handle 后 groove，其余 SC_None；
+ *             几何走样式层 subControlRect(CC_Slider)，与绘制同源。
+ *             本函数是公开入口，供悬停事件槽与无窗口系统测试直接驱动
+ *             （Qt 侧为 private 成员）。
+ * @param      self 滑块对象；可为 NULL。
+ * @param      x    控件局部坐标 X。
+ * @param      y    控件局部坐标 Y。
+ * @return     true 表示「命中已处理/无需再处理」；self 为 NULL 时返回
+ *             false。
+ */
+bool XSlider_updateHoverControl(XSlider* self, int x, int y);
 
 #if XSTYLE_ON
 /**

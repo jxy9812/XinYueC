@@ -328,13 +328,18 @@ static XSize VXProgressDialog_sizeHintSlot(const XWidget* self)
 }
 
 #if XABSTRACTBUTTON_ON && XPUSHBUTTON_ON
-/** @brief 自定义取消按钮 clicked → cancel()（对标 Qt 的
- *         clicked→canceled→cancel 链路，XGui 合并为一次 cancel 调用）。 */
+/** @brief 自定义取消按钮 clicked → 发 canceled() → cancel()（对标 Qt
+ *         构造期 `connect(d->cancel, clicked, this, canceled)` 与
+ *         `connect(canceled, cancel())` 两段链路，qprogressdialog.cpp:
+ *         80/373）。2026-11-23 C1 起 cancel() 自身不再发射信号，故本槽
+ *         按 Qt 次序先发射再收口。 */
 static void xprogressdialog_cancelClickedSlot(XObject* receiver, XVarList* args)
 {
     XProgressDialog* self = (XProgressDialog*)receiver;
     (void)args;
-    if (self) XProgressDialog_cancel(self);
+    if (!self) return;
+    xprogressdialog_emitVoid(self, (size_t)XProgressDialog_canceled_signal);
+    XProgressDialog_cancel(self);
 }
 #endif
 
@@ -848,9 +853,12 @@ void XProgressDialog_setBar(XProgressDialog* self, XProgressBar* bar)
 void XProgressDialog_cancel(XProgressDialog* self)
 {
     if (!self) return;
-    /* Qt 可观察效果：canceled() 发射 → cancel() → 复位 + wasCanceled=true；
-     * Qt 经 forceHide 保证取消时无条件隐藏（即使 autoClose=false）。 */
-    xprogressdialog_emitVoid(self, (size_t)XProgressDialog_canceled_signal);
+    /* 逐字对齐 Qt 6.8 QProgressDialog::cancel（qprogressdialog.cpp:580-587）：
+     * forceHide → reset() → forceHide=false → cancellationFlag=true；
+     * **不发射 canceled()**（该信号在 Qt 由取消按钮 clicked 与
+     * QKeySequence::Cancel 快捷键发出，qprogressdialog.cpp:373/375；本库
+     * 对应路径见 xprogressdialog_cancelClickedSlot）。
+     * 〔2026-11-23 C1 撤销原「cancel() 内发射」偏差〕 */
     XProgressDialog_reset(self);
     XWidget_setVisible((XWidget*)self, false);
     /* 无条件隐藏后标脏原矩形，清除屏幕残影（同 XDialog_done 注）。 */

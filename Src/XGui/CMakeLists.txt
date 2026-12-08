@@ -26,6 +26,14 @@
 # （§B16/W3-a Markdown 解析落文档，对标 Qt 6.8 QTextMarkdownImporter；
 # 消费方 XTextEdit_setMarkdown 真解析接线 + Test/QtAlign/
 # XMarkdownAlignTest.c 自动收编——机制同上方 W2-b 注）。
+# [2026-11-24 触发重新配置·GAP-06] Widget/XStandardItemModel.c/.h 新增
+# （XAbstractItemModel::sort 基类/标准模型拆分：基类 sort 虚槽改空实现
+# ——Qt 口径 qabstractitemmodel.cpp:2471-2476 "does nothing"——排序本体
+# （稳定交换 + GAP-05 逐角色条目跟随 + VerticalSortHint 布局信号）落
+# 标准模型 XStandardItemModel（覆写 EXAbstractItemModel_Sort）；配套新增
+# Widget/XAbstractItemModel_Protected.h（基类内部工具跨 TU 导出，无新
+# 目标）。回归锁 XAbstractItemModel.sortBaseNoopStandardItemSorts；
+# 视图/补全/选择/逐角色四个既有用例族的模型换挂标准模型保行为。
 #
 # 头文件目录在本文件内自采（FIND_INCLUDE_DIR 宏由根
 # include(CMake_Config.cmake) 定义，add_subdirectory 前已全局可用；
@@ -105,3 +113,16 @@ endif()
 # 满足快照语义）。落地的只有模块根目录（XGuiConfig.h / XAlignment.h 两
 # 个顶层头），叶子目录仍由本模块 PUBLIC 接口传给消费目标，不全局扩散。
 # 详见 Src/XGui/XGuiHeaders.cmake 头注。
+# [2026-11-23 触发重新配置·对齐施工] 新增 XPlatformMenu/Bar、XGraphicsWidget/ProxyWidget、XWindowContainer、XAbstractUndoItem（如落盘）——重扫 GLOB_RECURSE。
+# [2026-11-23 触发重新配置] XAbstractUndoItem.c 新增（命令式撤销项）
+# [2026-11-24 触发重新配置·工厂族] Widget/XItemEditorFactory.c/.h 新增
+# （QItemEditorFactory 家族：XItemEditorCreatorBase 抽象基类 +
+#  XItemEditorCreator 函数指针具体子类 + XItemEditorFactory 虚槽工厂 +
+#  XDefaultItemEditorFactory 缺省映射；XItemDelegate 真消费）
+# [2026-11-24 触发重新配置·停靠 GAP-08] Widget/XDockAreaLayout.c/.h 新增
+# （停靠区布局内核：QDockAreaLayout 的 C 等价物——XDockAreaItem 树
+# （普通叶/组叶/嵌套 CELL）+ xdl_fit 单实现（含探针只读模式）+
+# xdl_separatorRectAt/xdl_findDockPath/xdl_split/xdl_removeDock/
+# xdl_appendDock/xdl_reconcile；内部头仅 XMainWindow.c 与 QtAlign 回归
+# 白盒驱动包含。回归锁 XMainWindowAlignTest.
+# isSeparatorTabbedAreaEmptyNestedSeparatorHit。）

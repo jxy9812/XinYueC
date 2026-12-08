@@ -40,6 +40,9 @@ extern "C" {
 #include "XPushButton.h"
 #include "XPainter.h"
 #include "XString.h"
+#include "XStyleOption.h" /* XStyleOptionButton：XCommandLinkButton_initStyleOption
+                           * 的产出选项类型（与 XFrame/XLineEdit/XProgressBar
+                           * 同款公开先例）。 */
 
 #if XWIDGET_ON && XABSTRACTBUTTON_ON && XPUSHBUTTON_ON && XCOMMANDLINKBUTTON_ON
 
@@ -257,8 +260,35 @@ void XCommandLinkButton_setDescription_2(XCommandLinkButton* self,
 int XCommandLinkButton_heightForWidth(const XCommandLinkButton* self,
                                       int width);
 
-/* ==================== 离屏绘制入口（对标 QCommandLinkButton::paintEvent 内容） ==================== */
+/* ==================== 样式选项填充（对标 QCommandLinkButton::initStyleOption） ==================== */
 
+/**
+ * @brief      填充按钮样式选项（对标 QCommandLinkButton::initStyleOption，
+ *             qcommandlinkbutton.h:36 / qcommandlinkbutton.cpp:232-236）。
+ * @details    Qt 的 initStyleOption 声明在 **public** 段（Qt 6.8
+ *             qcommandlinkbutton.h:36），是样式子类可覆写的公开虚函数；
+ *             C 侧无虚表，以具名公开函数表达（XFrame/XLineEdit/
+ *             XProgressBar 的 X*_initStyleOption 同款公开先例）。
+ *             填充内容：initFrom 承载 state/rect/palette/字体度量；
+ *             features 按 XStyleOptionButtonFeature 位序
+ *             （qstyleoption.h:219-222）落 Flat/HasMenu/
+ *             AutoDefaultButton/DefaultButton，末尾置 CommandLinkButton
+ *             位（Qt 的 QCommandLinkButton::initStyleOption 只做
+ *             「QPushButton::initStyleOption + |= CommandLinkButton」，
+ *             qcommandlinkbutton.cpp:232-236）；Sunken/On/Raised 三分支
+ *             按 Qt 逐条拆开（qpushbutton.cpp:400-403）。
+ * @note       m_text 与 m_base.m_text 同源同值（按钮文本 UTF-8 借用
+ *             指针，生命周期随控件文本）；m_icon 借 XAbstractButton 的
+ *             XIcon 值成员；m_iconSize 取控件图标尺寸。
+ * @note       Qt 的 menuOpen→Sunken 分支未承载：XPushButton 无菜单
+ *             打开镜像位（弹出路径只在按压置 down）。
+ * @param      self   命令链接按钮对象；NULL 无操作。
+ * @param      option 目标选项；NULL 无操作。
+ */
+void XCommandLinkButton_initStyleOption(const XCommandLinkButton* self,
+                                        XStyleOptionButton* option);
+
+/* ==================== 离屏绘制入口（对标 QCommandLinkButton::paintEvent 内容） ==================== */
 /**
  * @brief      把命令链接按钮内容绘制到给定绘制器。
  * @details    与重绘事件中的绘制路径一致：填充 Window 背景色、绘制左侧

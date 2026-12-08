@@ -245,6 +245,12 @@ static XWidget* xid_childByName(XDialog* dlg, const char* name)
 static void VXInputDialog_showEvent(XWidget* self, XEvent* event);
 static void VXInputDialog_setVisible(XWidget* self, bool visible);
 static void VXInputDialog_closeEvent(XWidget* self, XEvent* event);
+static XSize VXInputDialog_sizeHint(const XWidget* self);
+static XSize VXInputDialog_minimumSizeHint(const XWidget* self);
+/* 浮点步进消费（对标 doubleStep → QDoubleSpinBox::setSingleStep；
+ * 实现见 xid_spinValueSlot 之后的区块）。 */
+static bool VXInputDialog_eventFilter(XObject* self, XObject* watched,
+                                      XEvent* event);
 static void xid_openCleanup(XInputDialog* dlg);
 /* 实例级懒建布局（对标 qinputdialog.cpp:190-240；实现见静态便捷函数
  * 区块之后，setter 在文件前段即需调用）。 */
@@ -253,6 +259,7 @@ static void xid_applyInputMode(XInputDialog* self);
 static void xid_syncInputWidget(XInputDialog* self);
 static void xid_settleFromInputWidget(XInputDialog* self);
 static void xid_applyNoButtons(XInputDialog* self);
+static XWidget* xid_inputWidget(XInputDialog* self);
 
 /** @brief 释放对话框自有拥有字段，再委托父类。 */
 static void VXInputDialog_deinit(XInputDialog* self)
@@ -282,6 +289,14 @@ XVtable* XInputDialog_class_init(void)
     XVTABLE_OVERLOAD_DEFAULT(EXWidget_ShowEvent, VXInputDialog_showEvent);
     XVTABLE_OVERLOAD_DEFAULT(EXWidget_SetVisible, VXInputDialog_setVisible);
     XVTABLE_OVERLOAD_DEFAULT(EXWidget_CloseEvent, VXInputDialog_closeEvent);
+    /* 尺寸查询虚槽（对标 QInputDialog::sizeHint/minimumSizeHint 覆写，
+     * qinputdialog.cpp:1040-1055：先 ensureLayout 再取 QDialog 基类值）。 */
+    XVTABLE_OVERLOAD_DEFAULT(EXWidget_SizeHint, VXInputDialog_sizeHint);
+    XVTABLE_OVERLOAD_DEFAULT(EXWidget_MinimumSizeHint,
+                             VXInputDialog_minimumSizeHint);
+    /* doubleStep 浮点步进消费：对话框作 DoubleInput 行编辑的事件过滤器
+     * （实现见 xid_spinValueSlot 之后的区块注）。 */
+    XVTABLE_OVERLOAD_DEFAULT(EXObject_EventFilter, VXInputDialog_eventFilter);
     XVTABLE_OVERLOAD_DEFAULT(EXClass_Deinit, VXInputDialog_deinit);
     return XVTABLE_DEFAULT;
 }
@@ -366,7 +381,15 @@ void XInputDialog_setLabelText(XInputDialog* self, const XString* text)
 
 XString* XInputDialog_labelText(const XInputDialog* self)
 {
-    return self ? xinputdialog_dupString(self->m_labelText) : XString_create();
+    if (!self) return XString_create();
+    /* 对标 QInputDialog::labelText（qinputdialog.cpp:569-573）：
+     * `Q_D(const QInputDialog); d->ensureLayout(); return
+     * d->label->text();`——**查询即建布局/标签**。此前只回读存储文本，
+     * 与 Qt 在 show 前查询就完成懒建的行为不同（labelText 之后
+     * d->label 必已存在）。const 指针经强转仅为兑现 Qt 经 d-pointer
+     * 修改缓存布局的同一语义。 */
+    xid_ensureLayout((XInputDialog*)(void*)self);
+    return xinputdialog_dupString(self->m_labelText);
 }
 
 void XInputDialog_setTextValue(XInputDialog* self, const XString* text)
@@ -753,6 +776,177 @@ static void xid_spinValueSlot(XObject* receiver, XVarList* args)
                          (size_t)XInputDialog_intValueChanged_signal, value);
 }
 
+/* ==================== doubleStep 浮点步进消费 ====================
+ * Qt 的 doubleStep 属性语义（qinputdialog.cpp:1355-1374）：setDoubleStep
+ * 落到 doubleSpinBox->setSingleStep——「the step by which the double
+ * value is increased and decreased」，只在 DoubleInput 模式相关。IntInput
+ * 的步进由 XSpinBox 自身消费（xid_ensureIntSpinBox 的 setSingleStep）；
+ * 浮点承载是行编辑（差异②，无 QDoubleSpinBox 等价物），m_doubleStep
+ * 此前只落存储、零消费。现由**对话框自身作行编辑的事件过滤器**（对标
+ * Qt 的结构归属：Qt 焦点代理让自旋框壳消费步进键，行编辑根本看不到；
+ * 本库焦点落在行编辑 ⇒ 用过滤器在键到达行编辑前消费），DoubleInput
+ * 模式拦步进键按 QAbstractSpinBox 语义改值：
+ * - Up/Down：stepBy(±(Ctrl?10:1))，事件先 accept（qabstractspinbox.cpp:
+ *   995-1025；stepModifier=Ctrl ×10 只作用于普通 Up/Down）；
+ * - PageUp/PageDown：stepBy(±10)（:999-1002）；
+ * - 步进先解释未结算编辑文本（stepBy 的 pendingEmit 段 :620-627，
+ *   interpret(NeverEmit) 静默落值），文本不可解析 = validate 非
+ *   Acceptable ⇒ dontstep（值不变不发信号）；
+ * - bound 非循环分支：越界钳到 min/max（:1712-1740，wrapping=false 时
+ *   old/steps 的回绕分支不生效）；
+ * - QDoubleSpinBoxPrivate::round 按 decimals 文本化舍入（qspinbox.cpp:
+ *   1219-1223 QString::number(value,'f',decimals).toDouble()）；dec 窗口
+ *   与显示路径同钳 [0,10]（xid_syncInputWidget），保证存储值与显示文本
+ *   不漂移；
+ * - 发射口径：setDoubleValue（变化才发）一发最终值；唯一例外是「解释
+ *   改了值、步进又落回同值」——Qt 此时 e=AlwaysEmit 仍发一发
+ *   （qabstractspinbox.cpp:626-627/:640），补一发对齐。 */
+
+/** @brief 按 decimals 文本化舍入（同 QDoubleSpinBoxPrivate::round；
+ *  snprintf("%.*f")+strtod 与 QString::number('f')→toDouble 同口径）。 */
+static double xid_roundDoubleToDecimals(const XInputDialog* self, double v)
+{
+    int dec = self ? self->m_doubleDecimals : 2;
+    XString* txt;
+    double out = v;
+    if (dec < 0) dec = 0;
+    if (dec > 10) dec = 10;
+    txt = XString_create_fmt_utf8("%.*f", dec, v);
+    if (txt) {
+        bool ok = false;
+        double r = XString_toDouble(txt, &ok);
+        if (ok) out = r;
+        XClassDelete((XClass*)txt);
+    }
+    return out;
+}
+
+/** @brief DoubleInput 步进一步（steps 可负；对标 QAbstractSpinBox::stepBy，
+ *  qabstractspinbox.cpp:612-641）。
+ *  @note 实例路径经 XInputDialog_setDoubleValue 的同步把新文本回灌行
+ *        编辑；静态便捷路径的行编辑不在 m_inputWidget（sync 空转，
+ *        xid_setInputWidget 只在实例布局装配），此处按同一 dec 口径
+ *        直写行编辑，让步进在便捷路径同样可见。 */
+static void xid_stepDouble(XInputDialog* self, int steps)
+{
+    XWidget* w;
+    XLineEdit* edit;
+    const char* txt;
+    XString* parsed;
+    bool ok = false;
+    double base;
+    double v;
+    double stored;
+    bool pendingChanged;
+    bool changed;
+    if (!self || steps == 0) return;
+    if (self->m_inputMode != XInputDialog_DoubleInput) return;
+    w = xid_inputWidget(self);
+    if (!w || XClassGetVtable((XObject*)w) != XLineEdit_class_init()) return;
+    edit = (XLineEdit*)w;
+    /* 未结算文本先解释（qabstractspinbox.cpp:620-627）；解析失败 =
+     * validate 非 Acceptable ⇒ 不步进（值不变）。DoubleInput 的行编辑
+     * 文本不进 textValue 通道（xid_editTextSlot 忽略），存储值只在
+     * 这里/accept 结算。 */
+    txt = XLineEdit_text(edit);
+    parsed = txt ? XString_create_utf8(txt) : NULL;
+    if (parsed) {
+        base = XString_toDouble(parsed, &ok);
+        XClassDelete((XClass*)parsed);
+    } else {
+        base = self->m_doubleValue;
+    }
+    if (!ok) return;
+    /* 解释钳位（Qt interpret 经 validateAndInterpret 钳界）+ 静默落值
+     * （interpret(NeverEmit)）。 */
+    if (base < self->m_doubleMinimum) base = self->m_doubleMinimum;
+    if (base > self->m_doubleMaximum) base = self->m_doubleMaximum;
+    pendingChanged = (base != self->m_doubleValue);
+    if (pendingChanged) self->m_doubleValue = base;
+    /* value + singleStep*steps → bound（非循环钳位）→ round。 */
+    v = base + (double)steps * self->m_doubleStep;
+    if (v < self->m_doubleMinimum) v = self->m_doubleMinimum;
+    if (v > self->m_doubleMaximum) v = self->m_doubleMaximum;
+    v = xid_roundDoubleToDecimals(self, v);
+    stored = self->m_doubleValue;
+    changed = (v != stored);
+    XInputDialog_setDoubleValue(self, v); /* 钳位+存储+实例路径回灌+变化才发。 */
+    if (pendingChanged && !changed) {
+        /* Qt：pendingEmit 时 e=AlwaysEmit——解释改值且步进落回同值仍
+         * 发一发（qabstractspinbox.cpp:626-627、:640 setValue(e)）。 */
+        xinputdialog_emitDouble(
+            self, (size_t)XInputDialog_doubleValueChanged_signal,
+            self->m_doubleValue);
+    }
+    /* 静态便捷路径：行编辑不在 m_inputWidget，setDoubleValue 的同步不
+     * 回灌 ⇒ 按显示口径直写（xid_syncInputWidget DoubleInput 分支同款
+     * 格式；DoubleInput 下该槽对 textChanged 不回写，无回环）。 */
+    if (!self->m_inputWidget) {
+        int dec = self->m_doubleDecimals;
+        XString* t;
+        if (dec < 0) dec = 0;
+        if (dec > 10) dec = 10;
+        t = XString_create_fmt_utf8("%.*f", dec, self->m_doubleValue);
+        XLineEdit_setText(edit, t ? XString_toUtf8(t) : "");
+        if (t) XClassDelete((XClass*)t);
+    }
+}
+
+/** @brief DoubleInput 行编辑上的步进键消费（对话框自身作过滤器）。
+ *  @details 只拦 DoubleInput 模式行编辑的 Up/Down/PageUp/PageDown；
+ *           其余模式/其余键一律放行（返回 false）——doubleStep 属性
+ *           「只在 DoubleInput 模式相关」（qinputdialog.cpp:1358-1361），
+ *           文本/下拉模式的承载不得被步进语义污染。事件先 accept 再
+ *           步进（qabstractspinbox.cpp:1006-1010），返回 true 消费——
+ *           行编辑不再把这批键当光标移动处理。 */
+static bool VXInputDialog_eventFilter(XObject* self, XObject* watched,
+                                      XEvent* event)
+{
+    XInputDialog* dlg = (XInputDialog*)self;
+    int key;
+    int mods;
+    int steps;
+    bool up;
+    bool pg;
+    if (!dlg || !watched || !event) return false;
+    if (XEvent_type(event) != XEVENT_TYPE_KEY_PRESS) return false;
+    if (dlg->m_inputMode != XInputDialog_DoubleInput) return false;
+    if (XClassGetVtable(watched) != XLineEdit_class_init()) return false;
+    key = XKeyEvent_key((const XKeyEvent*)event);
+    switch (key) {
+    case XKey_Up:
+    case XKey_Down:
+    case XKey_PageUp:
+    case XKey_PageDown:
+        break;
+    default:
+        return false;
+    }
+    /* Qt：事件先 accept（qabstractspinbox.cpp:1006），步进使能判在
+     * 其后——本承载的使能等价物是「找到行编辑」（xid_stepDouble 自带
+     * 模式/控件守卫）。 */
+    XEvent_accept(event);
+    up = (key == XKey_Up || key == XKey_PageUp);
+    pg = (key == XKey_PageUp || key == XKey_PageDown);
+    steps = pg ? 10 : 1;
+    mods = (int)XKeyEvent_modifiers((const XKeyEvent*)event);
+    if (!pg && (mods & (int)XKeyboardModifier_ControlModifier))
+        steps *= 10;
+    xid_stepDouble(dlg, up ? steps : -steps);
+    /* 消费：Qt 的行编辑看不到这些键（焦点代理在自旋框壳），等价口径
+     * 是行编辑不把它们当光标键处理。 */
+    return true;
+}
+
+/** @brief 给浮点承载行编辑装配步进过滤器（实例懒建与静态便捷路径共用；
+ *  过滤器是对话框自身，析构时框架对账摘除——XObject_deinit 从被观察
+ *  对象的 m_filters 移除自己，无悬垂）。 */
+static void xid_armDoubleStepFilter(XInputDialog* self, XLineEdit* edit)
+{
+    if (!self || !edit) return;
+    XObject_installEventFilter((XObject*)edit, (XObject*)self);
+}
+
 /** @brief 建/取行编辑（对标 ensureLineEdit，qinputdialog.cpp:218-232）。
  *  文本与浮点模式共用同一行编辑（浮点模式按 decimals 显示）。 */
 static XLineEdit* xid_ensureLineEdit(XInputDialog* self)
@@ -762,11 +956,23 @@ static XLineEdit* xid_ensureLineEdit(XInputDialog* self)
     if (edit) return edit;
     edit = XLineEdit_create((XWidget*)self, 0);
     if (!edit) return NULL;
+    /* 对标 QInputDialogPrivate::ensureLineEdit（qinputdialog.cpp:229-234）：
+     * Qt 给编辑框置 inheritsInputMethodHints=1 ⇒ 其
+     * inputMethodHints() 取对话框本体值（忽略自身显式位）。XGui 无
+     * 该继承位，等价做法：建控件时把对话框生效提示显式落地。 */
+    {
+        XInputMethodHints hints = XWidget_inputMethodHints((XWidget*)self);
+        if (hints)
+            XWidget_setInputMethodHints((XWidget*)edit, hints);
+    }
     xid_setName((XObject*)edit, XID_NAME_EDIT);
     XWidget_hide((XWidget*)edit);   /* 同 Qt：先隐藏，装配时再 show。 */
     XObject_connect((XObject*)edit, XSignal(XLineEdit_textChanged_signal),
                       (XObject*)self, xid_editTextSlot,
                       XConnectionType_Direct);
+    /* 浮点承载的步进消费（doubleStep）挂同点装配：过滤器按当前
+     * inputMode 动态判别（文本模式共用本行编辑，不拦步进键）。 */
+    xid_armDoubleStepFilter(self, edit);
     return edit;
 }
 
@@ -778,6 +984,13 @@ static XPlainTextEdit* xid_ensurePlainTextEdit(XInputDialog* self)
     if (plain) return plain;
     plain = XPlainTextEdit_create((XWidget*)self, 0);
     if (!plain) return NULL;
+    /* 对标 QInputDialogPrivate::ensurePlainTextEdit（qinputdialog.cpp:
+     * 244-249）：Qt 置 inheritsInputMethodHints=1 ⇒ inputMethodHints()
+     * 取对话框值、**覆盖 QPlainTextEdit 构造时的 ImhMultiLine**（默认
+     * 对话框值为 0 时同样覆盖——Qt 实测口径）。XGui 无该继承位，建
+     * 控件时把对话框生效提示显式落地（含 0）。 */
+    XWidget_setInputMethodHints((XWidget*)plain,
+                                XWidget_inputMethodHints((XWidget*)self));
     xid_setName((XObject*)plain, XID_NAME_PLAIN);
     /* 同 Qt：setLineWrapMode(NoWrap)。 */
     XPlainTextEdit_setLineWrapMode(plain, XPlainTextEditMode_NoWrap);
@@ -796,6 +1009,13 @@ static XComboBox* xid_ensureComboBox(XInputDialog* self)
     if (combo) return combo;
     combo = XComboBox_create((XWidget*)self, 0);
     if (!combo) return NULL;
+    /* 对标 QInputDialogPrivate::ensureComboBox（qinputdialog.cpp:258-263）：
+     * 同上，把对话框提示显式落到下拉框（其内嵌行编辑经父链继承）。 */
+    {
+        XInputMethodHints hints = XWidget_inputMethodHints((XWidget*)self);
+        if (hints)
+            XWidget_setInputMethodHints((XWidget*)combo, hints);
+    }
     xid_setName((XObject*)combo, XID_NAME_COMBO);
     XWidget_hide((XWidget*)combo);
     XObject_connect((XObject*)combo,
@@ -1097,6 +1317,41 @@ static void xid_ensureLayout(XInputDialog* self)
     xid_applyNoButtons(self);
 }
 
+/** @brief 首选尺寸虚槽（对标 QInputDialog::sizeHint 覆写，
+ *  qinputdialog.cpp:1050-1055）。
+ *  @details Qt 的实现是 `Q_D(const QInputDialog); d->ensureLayout();
+ *           return QDialog::sizeHint();`——**show 前查询 sizeHint 也会
+ *           先懒建布局**。此前本类未装 SizeHint 槽：实例路径 show 前
+ *           查询读到基类缓存的 (-1,-1)，与 Qt「查询即布局」的尺寸不同；
+ *           现在先 ensureLayout 再回落父槽（XDialog 未覆写该槽，落到
+ *           XWidget 的默认实现：有布局取 totalSizeHint）。
+ *           静态便捷路径自带布局，xid_ensureLayout 以「已有布局即早退」
+ *           兜底，行为不变。
+ *           回落父类必须用 XClass_Parent：XWidget_sizeHint_base 是分派
+ *           入口，槽内直接调用会经自身虚表再入（XWidget.h:1204-1211）。
+ *  @note  const 入参经强转只为兑现 Qt `Q_D(const ...)` 的懒建语义
+ *           （布局是查询期缓存，不改变对外可见属性）。 */
+static XSize VXInputDialog_sizeHint(const XWidget* self)
+{
+    XSize out;
+    if (!self) { XSize_init(&out, -1, -1); return out; }
+    xid_ensureLayout((XInputDialog*)(void*)self);
+    return XClass_Parent(XWidget, EXWidget_SizeHint,
+                         XSize (*)(const XWidget*))(self);
+}
+
+/** @brief 最小尺寸虚槽（对标 QInputDialog::minimumSizeHint 覆写，
+ *  qinputdialog.cpp:1040-1048：`ensureLayout()` 后回落
+ *  QDialog::minimumSizeHint()；语义与 sizeHint 槽同源）。 */
+static XSize VXInputDialog_minimumSizeHint(const XWidget* self)
+{
+    XSize out;
+    if (!self) { XSize_init(&out, -1, -1); return out; }
+    xid_ensureLayout((XInputDialog*)(void*)self);
+    return XClass_Parent(XWidget, EXWidget_MinimumSizeHint,
+                         XSize (*)(const XWidget*))(self);
+}
+
 /** @brief 结算输入控件当前值进存储（确认前调用；对标 Qt 由控件持有
  *  值、accept 时读控件的路径）。静态便捷路径的控件按私有名查找，
  *  实例路径直接用 m_inputWidget。 */
@@ -1199,10 +1454,18 @@ static void xid_settleFromInputWidget(XInputDialog* self)
 }
 
 /** @brief 组装对话框骨架：Dialog 窗口标志 + 标题 + 垂直布局 + 可选标签。
+ * @param flags 窗口标志（静态便捷函数的 flags 形参，Qt 6.8
+ *              qinputdialog.h:125-137 的非弃用重载；0 = 仅补 Dialog
+ *              类型位，与旧口径一致）。
+ * @param inputMethodHints 输入法提示（Qt 静态函数落在对话框本体；
+ *              各输入控件按 Qt 的 inheritsInputMethodHints 等价口径
+ *              显式落地同一值，见各便捷路径的控件创建点）；0 = 不设置。
  * @param outRoot 输出顶层布局；调用方在对话框删除后负责
  *                XClassDelete（布局不随控件析构释放）。 */
 static XInputDialog* xid_buildDialog(XWidget* parent, const XString* title,
                                      const XString* label,
+                                     XWidgetFlags flags,
+                                     XInputMethodHints inputMethodHints,
                                      XBoxLayout** outRoot)
 {
     XInputDialog* dlg;
@@ -1214,8 +1477,15 @@ static XInputDialog* xid_buildDialog(XWidget* parent, const XString* title,
      * ——用户实测输入/文件/颜色便捷路径全部命中）。便捷路径统一以
      * 子控件形态挂 parent（与 demo 消息框同款已验证路径），模态语义
      * 由 XDialog_exec 的应用模态承载。 */
-    dlg = XInputDialog_create_ex(XCLASS_DEFAULT_MEMORY_TYPE, parent, 0);
+    dlg = XInputDialog_create_ex(XCLASS_DEFAULT_MEMORY_TYPE, parent, flags);
     if (!dlg) return NULL;
+    /* 对标 Qt 静态便捷函数的 `new QInputDialog(parent, flags)` 与
+     * `dialog->setInputMethodHints(inputMethodHints)`（qinputdialog.cpp:
+     * 1142-1147/1190-1195/1336-1342）：hints 落**对话框本体**；各输入
+     * 控件按 Qt 的「inheritsInputMethodHints=1」等价做法显式落地同一
+     * 值（见各便捷路径的控件创建点）。 */
+    if (inputMethodHints)
+        XWidget_setInputMethodHints((XWidget*)dlg, inputMethodHints);
     if (title)
         XWidget_setWindowTitle((XWidget*)dlg, title);
     /* 对标 QInputDialog 静态便捷函数：一律 dialog.setLabelText(label)
@@ -1630,13 +1900,19 @@ void XInputDialog_done(XInputDialog* self, int result)
     }
 }
 
-/** @brief 创建临时实例并按静态参数应用存储 setter（无模态执行）。 */
+/** @brief 创建临时实例并按静态参数应用存储 setter（无模态执行）。
+ * @param flags 窗口标志（新重载的 flags 形参；0 = 旧口径）。
+ * @param inputMethodHints 输入法提示（落对话框本体；0 = 不设置）。 */
 static XInputDialog* xinputdialog_tempSetup(XWidget* parent,
                                             const XString* title,
-                                            const XString* label)
+                                            const XString* label,
+                                            XWidgetFlags flags,
+                                            XInputMethodHints inputMethodHints)
 {
-    XInputDialog* dlg = XInputDialog_create(parent, 0);
+    XInputDialog* dlg = XInputDialog_create(parent, flags);
     if (!dlg) return NULL;
+    if (inputMethodHints)
+        XWidget_setInputMethodHints((XWidget*)dlg, inputMethodHints);
     if (title)
         XWidget_setWindowTitle((XWidget*)dlg, title);
     XInputDialog_setLabelText(dlg, label);
@@ -1647,12 +1923,17 @@ static XInputDialog* xinputdialog_tempSetup(XWidget* parent,
  *  @param placeholder 占位提示（可为 NULL）：仅空文本时在内部行编辑灰显
  *         （XLineEdit 占位绘制契约：PlaceholderText 调色色，输入即消失，
  *         不进入 accept 结算值）。本库扩展——Qt 6.8 qinputdialog.h 无
- *         placeholder 族（全文件 grep 0 命中）。 */
+ *         placeholder 族（全文件 grep 0 命中）。
+ *  @param flags 窗口标志（Qt 6.8 getText 的 flags 形参；0 = 旧口径）。
+ *  @param inputMethodHints 输入法提示（Qt 6.8 getText 的
+ *         inputMethodHints 形参；0 = 不设置）。 */
 static XString* xid_getTextImpl(XWidget* parent, const XString* title,
                                 const XString* label,
                                 XLineEditEchoMode echo,
                                 const XString* text,
-                                const XString* placeholder, bool* ok)
+                                const XString* placeholder,
+                                XWidgetFlags flags,
+                                XInputMethodHints inputMethodHints, bool* ok)
 {
     XInputDialog* dlg;
     XBoxLayout* root = NULL;
@@ -1662,7 +1943,8 @@ static XString* xid_getTextImpl(XWidget* parent, const XString* title,
     if (ok) *ok = false;
     if (!xid_guiReady()) {
         /* 无 GUI 环境（无头测试）：返回空串，*ok=false（桩约定）。 */
-        dlg = xinputdialog_tempSetup(parent, title, label);
+        dlg = xinputdialog_tempSetup(parent, title, label, flags,
+                                     inputMethodHints);
         if (!dlg) return XString_create();
         XInputDialog_setInputMode(dlg, XInputDialog_TextInput);
         XInputDialog_setTextValue(dlg, text);
@@ -1670,13 +1952,20 @@ static XString* xid_getTextImpl(XWidget* parent, const XString* title,
         XClassDelete(dlg);
         return result;
     }
-    dlg = xid_buildDialog(parent, title, label, &root);
+    dlg = xid_buildDialog(parent, title, label, flags, inputMethodHints,
+                          &root);
     if (!dlg) return XString_create();
     XInputDialog_setInputMode(dlg, XInputDialog_TextInput);
     XInputDialog_setTextEchoMode(dlg, echo);
     {
         XLineEdit* edit = XLineEdit_create((XWidget*)dlg, 0);
         if (edit) {
+            /* 对标 qinputdialog.cpp:229-234（inheritsInputMethodHints=1）：
+             * 编辑框查询取对话框提示；XGui 显式落地同一值（先于
+             * setEchoMode，使密码回显的掩码位按同一基值合成）。 */
+            if (inputMethodHints)
+                XWidget_setInputMethodHints((XWidget*)edit,
+                                            inputMethodHints);
             XLineEdit_setEchoMode(edit, (int)echo);
             if (text)
                 XLineEdit_setText(edit, XString_toUtf8(text));
@@ -1706,7 +1995,7 @@ XString* XInputDialog_getText(XWidget* parent, const XString* title,
                               const XString* label, XLineEditEchoMode echo,
                               const XString* text, bool* ok)
 {
-    return xid_getTextImpl(parent, title, label, echo, text, NULL, ok);
+    return xid_getTextImpl(parent, title, label, echo, text, NULL, 0, 0, ok);
 }
 
 XString* XInputDialog_getText_2(XWidget* parent, const char* title,
@@ -1732,7 +2021,7 @@ XString* XInputDialog_getText_3(XWidget* parent, const char* title,
     XString* l = label ? XString_create_utf8(label) : NULL;
     XString* v = text ? XString_create_utf8(text) : NULL;
     XString* ph = placeholder ? XString_create_utf8(placeholder) : NULL;
-    XString* result = xid_getTextImpl(parent, t, l, echo, v, ph, ok);
+    XString* result = xid_getTextImpl(parent, t, l, echo, v, ph, 0, 0, ok);
     if (t) XClassDelete((XClass*)t);
     if (l) XClassDelete((XClass*)l);
     if (v) XClassDelete((XClass*)v);
@@ -1740,9 +2029,34 @@ XString* XInputDialog_getText_3(XWidget* parent, const char* title,
     return result;
 }
 
-XString* XInputDialog_getMultiLineText(XWidget* parent, const XString* title,
-                                       const XString* label, const XString* text,
-                                       bool* ok)
+XString* XInputDialog_getText_4(XWidget* parent, const char* title,
+                                const char* label, XLineEditEchoMode echo,
+                                const char* text, bool* ok,
+                                XWidgetFlags flags,
+                                XInputMethodHints inputMethodHints)
+{
+    XString* t = title ? XString_create_utf8(title) : NULL;
+    XString* l = label ? XString_create_utf8(label) : NULL;
+    XString* v = text ? XString_create_utf8(text) : NULL;
+    XString* result = xid_getTextImpl(parent, t, l, echo, v, NULL, flags,
+                                      inputMethodHints, ok);
+    if (t) XClassDelete((XClass*)t);
+    if (l) XClassDelete((XClass*)l);
+    if (v) XClassDelete((XClass*)v);
+    return result;
+}
+
+/** @brief getMultiLineText 共同实现（对标 QInputDialog::getMultiLineText）。
+ *  @param flags 窗口标志（Qt 6.8 该重载的 flags 形参；0 = 旧口径）。
+ *  @param inputMethodHints 输入法提示（落对话框本体，并按 Qt 的
+ *         inheritsInputMethodHints 等价口径落到纯文本编辑；0 覆盖控件
+ *         自身 ImhMultiLine，与 Qt 默认口径一致）。 */
+static XString* xid_getMultiLineTextImpl(XWidget* parent,
+                                         const XString* title,
+                                         const XString* label,
+                                         const XString* text, bool* ok,
+                                         XWidgetFlags flags,
+                                         XInputMethodHints inputMethodHints)
 {
     XInputDialog* dlg;
     XBoxLayout* root = NULL;
@@ -1752,7 +2066,8 @@ XString* XInputDialog_getMultiLineText(XWidget* parent, const XString* title,
     if (ok) *ok = false;
     if (!xid_guiReady()) {
         /* 无 GUI 环境（无头测试）：返回空串，*ok=false（桩约定）。 */
-        dlg = xinputdialog_tempSetup(parent, title, label);
+        dlg = xinputdialog_tempSetup(parent, title, label, flags,
+                                     inputMethodHints);
         if (!dlg) return XString_create();
         XInputDialog_setInputMode(dlg, XInputDialog_TextInput);
         XInputDialog_setTextValue(dlg, text);
@@ -1760,12 +2075,18 @@ XString* XInputDialog_getMultiLineText(XWidget* parent, const XString* title,
         XClassDelete(dlg);
         return result;
     }
-    dlg = xid_buildDialog(parent, title, label, &root);
+    dlg = xid_buildDialog(parent, title, label, flags, inputMethodHints,
+                          &root);
     if (!dlg) return XString_create();
     XInputDialog_setInputMode(dlg, XInputDialog_TextInput);
     {
         XPlainTextEdit* plain = XPlainTextEdit_create((XWidget*)dlg, 0);
         if (plain) {
+            /* 对标 qinputdialog.cpp:244-249：QInputDialog 的纯文本编辑
+             * 置 inheritsInputMethodHints=1 ⇒ 其 inputMethodHints() 取
+             * 对话框值、**覆盖控件自身的 ImhMultiLine**。XGui 显式落地
+             * 同一值（含 0：与 Qt 的默认覆盖口径一致）。 */
+            XWidget_setInputMethodHints((XWidget*)plain, inputMethodHints);
             if (text)
                 XPlainTextEdit_setPlainText(plain, XString_toUtf8(text));
             XWidget_setMinimumSize((XWidget*)plain, 260, 120);
@@ -1800,6 +2121,13 @@ XString* XInputDialog_getMultiLineText(XWidget* parent, const XString* title,
     return result;
 }
 
+XString* XInputDialog_getMultiLineText(XWidget* parent, const XString* title,
+                                       const XString* label, const XString* text,
+                                       bool* ok)
+{
+    return xid_getMultiLineTextImpl(parent, title, label, text, ok, 0, 0);
+}
+
 XString* XInputDialog_getMultiLineText_2(XWidget* parent, const char* title,
                                          const char* label, const char* text,
                                          bool* ok)
@@ -1814,9 +2142,28 @@ XString* XInputDialog_getMultiLineText_2(XWidget* parent, const char* title,
     return result;
 }
 
-int XInputDialog_getInt(XWidget* parent, const XString* title,
-                        const XString* label, int value, int minValue,
-                        int maxValue, int step, bool* ok)
+XString* XInputDialog_getMultiLineText_3(XWidget* parent, const char* title,
+                                         const char* label, const char* text,
+                                         bool* ok, XWidgetFlags flags,
+                                         XInputMethodHints inputMethodHints)
+{
+    XString* t = title ? XString_create_utf8(title) : NULL;
+    XString* l = label ? XString_create_utf8(label) : NULL;
+    XString* v = text ? XString_create_utf8(text) : NULL;
+    XString* result = xid_getMultiLineTextImpl(parent, t, l, v, ok, flags,
+                                               inputMethodHints);
+    if (t) XClassDelete((XClass*)t);
+    if (l) XClassDelete((XClass*)l);
+    if (v) XClassDelete((XClass*)v);
+    return result;
+}
+
+/** @brief getInt 共同实现（对标 QInputDialog::getInt）。
+ *  @param flags 窗口标志（Qt 6.8 该重载的 flags 形参；0 = 旧口径）。 */
+static int xid_getIntImpl(XWidget* parent, const XString* title,
+                          const XString* label, int value, int minValue,
+                          int maxValue, int step, bool* ok,
+                          XWidgetFlags flags)
 {
     XInputDialog* dlg;
     XBoxLayout* root = NULL;
@@ -1826,14 +2173,14 @@ int XInputDialog_getInt(XWidget* parent, const XString* title,
     if (ok) *ok = false;
     if (!xid_guiReady()) {
         /* 无 GUI 环境（无头测试）：返回入参 value，*ok=false（桩约定）。 */
-        dlg = xinputdialog_tempSetup(parent, title, label);
+        dlg = xinputdialog_tempSetup(parent, title, label, flags, 0);
         if (!dlg) return value;
         XInputDialog_setInputMode(dlg, XInputDialog_IntInput);
         XInputDialog_setIntValue(dlg, value);
         XClassDelete(dlg);
         return value;
     }
-    dlg = xid_buildDialog(parent, title, label, &root);
+    dlg = xid_buildDialog(parent, title, label, flags, 0, &root);
     if (!dlg) return value;
     XInputDialog_setInputMode(dlg, XInputDialog_IntInput);
     /* 对标 QInputDialog::getInt（qinputdialog.cpp:1237-1244）：
@@ -1869,6 +2216,14 @@ int XInputDialog_getInt(XWidget* parent, const XString* title,
     return result;
 }
 
+int XInputDialog_getInt(XWidget* parent, const XString* title,
+                        const XString* label, int value, int minValue,
+                        int maxValue, int step, bool* ok)
+{
+    return xid_getIntImpl(parent, title, label, value, minValue, maxValue,
+                          step, ok, 0);
+}
+
 int XInputDialog_getInt_2(XWidget* parent, const char* title, const char* label,
                           int value, int minValue, int maxValue, int step,
                           bool* ok)
@@ -1882,10 +2237,28 @@ int XInputDialog_getInt_2(XWidget* parent, const char* title, const char* label,
     return result;
 }
 
-double XInputDialog_getDouble(XWidget* parent, const XString* title,
-                              const XString* label, double value,
-                              double minValue, double maxValue, int decimals,
-                              bool* ok)
+int XInputDialog_getInt_3(XWidget* parent, const char* title,
+                          const char* label, int value, int minValue,
+                          int maxValue, int step, bool* ok, XWidgetFlags flags)
+{
+    XString* t = title ? XString_create_utf8(title) : NULL;
+    XString* l = label ? XString_create_utf8(label) : NULL;
+    int result = xid_getIntImpl(parent, t, l, value, minValue, maxValue,
+                                step, ok, flags);
+    if (t) XClassDelete((XClass*)t);
+    if (l) XClassDelete((XClass*)l);
+    return result;
+}
+
+/** @brief getDouble 共同实现（对标 QInputDialog::getDouble）。
+ *  @param flags 窗口标志（Qt 6.8 该重载的 flags 形参；0 = 旧口径）。
+ *  @param step 微调步进（Qt 6.8 该重载的尾参；0 = 不设，保持实例缺省
+ *         1.0——C 无缺省实参，以 0 作「未给」哨兵，与 Qt 缺省实参
+ *         step = 1 的落地值一致）。 */
+static double xid_getDoubleImpl(XWidget* parent, const XString* title,
+                                const XString* label, double value,
+                                double minValue, double maxValue, int decimals,
+                                bool* ok, XWidgetFlags flags, double step)
 {
     XInputDialog* dlg;
     XBoxLayout* root = NULL;
@@ -1895,14 +2268,19 @@ double XInputDialog_getDouble(XWidget* parent, const XString* title,
     if (ok) *ok = false;
     if (!xid_guiReady()) {
         /* 无 GUI 环境（无头测试）：返回入参 value，*ok=false（桩约定）。 */
-        dlg = xinputdialog_tempSetup(parent, title, label);
+        dlg = xinputdialog_tempSetup(parent, title, label, flags, 0);
         if (!dlg) return value;
         XInputDialog_setInputMode(dlg, XInputDialog_DoubleInput);
         XInputDialog_setDoubleValue(dlg, value);
+        /* Qt 的静态函数**无条件** setDoubleStep(step)（qinputdialog.cpp:1287-1289）：
+         * step=0 也照写（QDoubleSpinBox::setSingleStep 接受 0）；负值由
+         * setDoubleStep 按 Qt「忽略」语义处理（保原值）。旧入口显式传 1.0
+         * （Qt 的 C++ 缺省实参 step=1）。 */
+        XInputDialog_setDoubleStep(dlg, step);
         XClassDelete(dlg);
         return value;
     }
-    dlg = xid_buildDialog(parent, title, label, &root);
+    dlg = xid_buildDialog(parent, title, label, flags, 0, &root);
     if (!dlg) return value;
     XInputDialog_setInputMode(dlg, XInputDialog_DoubleInput);
     {
@@ -1922,20 +2300,36 @@ double XInputDialog_getDouble(XWidget* parent, const XString* title,
             xid_setName((XObject*)edit, XID_NAME_EDIT);
             if (root)
                 XBoxLayout_addWidget(root, (XWidget*)edit);
+            /* 与实例路径同点装配 doubleStep 步进过滤器（便捷路径同样
+             * 可被 Up/Down 步进，消费实现共用 xid_stepDouble）。 */
+            xid_armDoubleStepFilter(dlg, edit);
         }
     }
-    /* 对标 QInputDialog::getDouble（qinputdialog.cpp:1305-1313）：
-     * setDoubleRange(min,max) → setDoubleValue(value) →
-     * setDoubleDecimals(decimals)。 */
+    /* 对标 QInputDialog::getDouble（qinputdialog.cpp:1286-1289）：Qt 的
+     * 次序是 setDoubleDecimals → setDoubleRange → setDoubleValue →
+     * setDoubleStep（step 恒最后一项）。本实现沿用既有三参次序
+     * （range → value → decimals，既有差异不动），step 紧随其后落地。
+     * step 无条件落地：0 照写（Qt 同）；负值被 setDoubleStep 忽略（保原值
+     * 1.0，Qt QDoubleSpinBox 口径）。旧入口 getDouble/_2/_3 显式传 1.0。 */
     XInputDialog_setDoubleRange(dlg, minValue, maxValue);
     XInputDialog_setDoubleValue(dlg, value);
     XInputDialog_setDoubleDecimals(dlg, decimals);
+    XInputDialog_setDoubleStep(dlg, step);
     xid_addButtons(dlg, root, &bar);
     accepted = xid_execDialog(dlg, 360, 140);
     if (ok) *ok = accepted;
     result = XInputDialog_doubleValue(dlg);
     xid_teardown(dlg, root, bar);
     return result;
+}
+
+double XInputDialog_getDouble(XWidget* parent, const XString* title,
+                              const XString* label, double value,
+                              double minValue, double maxValue, int decimals,
+                              bool* ok)
+{
+    return xid_getDoubleImpl(parent, title, label, value, minValue, maxValue,
+                             decimals, ok, 0, 1.0);
 }
 
 double XInputDialog_getDouble_2(XWidget* parent, const char* title,
@@ -1952,9 +2346,43 @@ double XInputDialog_getDouble_2(XWidget* parent, const char* title,
     return result;
 }
 
-XString* XInputDialog_getItem(XWidget* parent, const XString* title,
-                              const XString* label, const XStringList* items,
-                              int current, bool editable, bool* ok)
+double XInputDialog_getDouble_3(XWidget* parent, const char* title,
+                                const char* label, double value,
+                                double minValue, double maxValue, int decimals,
+                                bool* ok, XWidgetFlags flags)
+{
+    XString* t = title ? XString_create_utf8(title) : NULL;
+    XString* l = label ? XString_create_utf8(label) : NULL;
+    double result = xid_getDoubleImpl(parent, t, l, value, minValue, maxValue,
+                                      decimals, ok, flags, 1.0);
+    if (t) XClassDelete((XClass*)t);
+    if (l) XClassDelete((XClass*)l);
+    return result;
+}
+
+double XInputDialog_getDouble_4(XWidget* parent, const char* title,
+                                const char* label, double value,
+                                double minValue, double maxValue, int decimals,
+                                bool* ok, XWidgetFlags flags, double step)
+{
+    XString* t = title ? XString_create_utf8(title) : NULL;
+    XString* l = label ? XString_create_utf8(label) : NULL;
+    double result = xid_getDoubleImpl(parent, t, l, value, minValue, maxValue,
+                                      decimals, ok, flags, step);
+    if (t) XClassDelete((XClass*)t);
+    if (l) XClassDelete((XClass*)l);
+    return result;
+}
+
+/** @brief getItem 共同实现（对标 QInputDialog::getItem）。
+ *  @param flags 窗口标志（Qt 6.8 该重载的 flags 形参；0 = 旧口径）。
+ *  @param inputMethodHints 输入法提示（落对话框本体，并按 Qt 的
+ *         inheritsInputMethodHints 等价口径显式落到下拉框；0 = 不设置）。 */
+static XString* xid_getItemImpl(XWidget* parent, const XString* title,
+                                const XString* label,
+                                const XStringList* items, int current,
+                                bool editable, bool* ok, XWidgetFlags flags,
+                                XInputMethodHints inputMethodHints)
 {
     XInputDialog* dlg;
     XBoxLayout* root = NULL;
@@ -1966,7 +2394,8 @@ XString* XInputDialog_getItem(XWidget* parent, const XString* title,
         /* 无 GUI 环境（无头测试）：返回 items[current]（越界空串），
          * *ok=false（桩约定）。 */
         XString* item = NULL;
-        dlg = xinputdialog_tempSetup(parent, title, label);
+        dlg = xinputdialog_tempSetup(parent, title, label, flags,
+                                     inputMethodHints);
         if (!dlg) return XString_create();
         XInputDialog_setInputMode(dlg, XInputDialog_ComboBoxInput);
         XInputDialog_setComboBoxItems(dlg, items);
@@ -1980,12 +2409,18 @@ XString* XInputDialog_getItem(XWidget* parent, const XString* title,
         XClassDelete(dlg);
         return result;
     }
-    dlg = xid_buildDialog(parent, title, label, &root);
+    dlg = xid_buildDialog(parent, title, label, flags, inputMethodHints,
+                          &root);
     if (!dlg) return XString_create();
     XInputDialog_setInputMode(dlg, XInputDialog_ComboBoxInput);
     {
         XComboBox* combo = XComboBox_create((XWidget*)dlg, 0);
         if (combo) {
+            /* 对标 qinputdialog.cpp:258-263（inheritsInputMethodHints=1）：
+             * 下拉框查询取对话框提示；XGui 显式落地同一值。 */
+            if (inputMethodHints)
+                XWidget_setInputMethodHints((XWidget*)combo,
+                                            inputMethodHints);
             XComboBox_setEditable(combo, editable);
             if (items) {
                 int64_t i, n =
@@ -2015,6 +2450,14 @@ XString* XInputDialog_getItem(XWidget* parent, const XString* title,
     return result;
 }
 
+XString* XInputDialog_getItem(XWidget* parent, const XString* title,
+                              const XString* label, const XStringList* items,
+                              int current, bool editable, bool* ok)
+{
+    return xid_getItemImpl(parent, title, label, items, current, editable,
+                           ok, 0, 0);
+}
+
 XString* XInputDialog_getItem_2(XWidget* parent, const char* title,
                                 const char* label, const char* const* items,
                                 int count, int current, bool editable, bool* ok)
@@ -2039,6 +2482,38 @@ XString* XInputDialog_getItem_2(XWidget* parent, const char* title,
     }
     /* 对标 Qt：UTF-8 重载与 XString 重载等价（修正此前标题/标签丢失）。 */
     result = XInputDialog_getItem(parent, t, l, list, current, editable, ok);
+    XClassDelete((XClass*)list);
+    if (t) XClassDelete((XClass*)t);
+    if (l) XClassDelete((XClass*)l);
+    return result;
+}
+
+XString* XInputDialog_getItem_3(XWidget* parent, const char* title,
+                                const char* label, const char* const* items,
+                                int count, int current, bool editable,
+                                bool* ok, XWidgetFlags flags,
+                                XInputMethodHints inputMethodHints)
+{
+    XStringList* list;
+    XString* t = title ? XString_create_utf8(title) : NULL;
+    XString* l = label ? XString_create_utf8(label) : NULL;
+    XString* result;
+    int i;
+    if (ok) *ok = false;
+    list = XStringList_create_ex(XCLASS_DEFAULT_MEMORY_TYPE);
+    if (!list) {
+        if (t) XClassDelete((XClass*)t);
+        if (l) XClassDelete((XClass*)l);
+        return XString_create();
+    }
+    for (i = 0; i < count; ++i) {
+        if (items && items[i])
+            XStringList_push_back_utf8(list, items[i]);
+        else
+            XStringList_push_back_utf8(list, "");
+    }
+    result = xid_getItemImpl(parent, t, l, list, current, editable, ok,
+                             flags, inputMethodHints);
     XClassDelete((XClass*)list);
     if (t) XClassDelete((XClass*)t);
     if (l) XClassDelete((XClass*)l);
@@ -2231,10 +2706,13 @@ double XInputDialog_doubleStep(const XInputDialog* self)
 
 void XInputDialog_setDoubleStep(XInputDialog* self, double step)
 {
-    /* 同 setIntStep：Qt 6.8 QDoubleSpinBox::setSingleStep 负值钳 0、0 原样
-     * 保存。本机探针：setSingleStep(-2.5)→0、setSingleStep(0.0)→0。 */
+    /* Qt 6.8 QDoubleSpinBox::setSingleStep（qspinbox.cpp:774-782）：
+     * **负值直接忽略**（保持原值，缺省 1.0），0 原样保存。
+     * 旧注释「负值钳 0、探针 setSingleStep(-2.5)→0」是错的（Qt 实测
+     * setSingleStep(-2.5)=1，2026-11-27 T 批复核）。 */
     if (self) {
-        self->m_doubleStep = step < 0.0 ? 0.0 : step;
+        if (step < 0.0) return;
+        self->m_doubleStep = step;
         /* 浮点承载是行编辑（无步进语义），仍回灌一次保持幂等口径。 */
         xid_syncInputWidget(self);
     }

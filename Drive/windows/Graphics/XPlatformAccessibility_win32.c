@@ -19,6 +19,8 @@
 
 typedef struct XPlatformAccessibilityWin32
 {
+    XPlatformAccessibility* bridge; /**< 事件子槽位通道（借用；
+                                         XPlatformAccessibility_eventChild）。 */
     bool comInitialized;
     bool active;
 } XPlatformAccessibilityWin32;
@@ -28,12 +30,14 @@ bool XPlatformAccessibilityDriver_start(XPlatformAccessibility* bridge,
 {
     HRESULT result;
     XPlatformAccessibilityWin32* state;
-    (void)bridge;
     if (nativeState) *nativeState = NULL;
     if (!nativeState) return false;
     state = (XPlatformAccessibilityWin32*)XMalloc_System(sizeof(*state));
     if (!state) return false;
     memset(state, 0, sizeof(*state));
+    /* [页签无障碍 2026-11-28] 保存 bridge：UIA 事件要读 per-tab 子槽位
+     * （XPlatformAccessibility_eventChild，对标 QAccessibleEvent::child）。 */
+    state->bridge = bridge;
     result = CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
     if (result == S_OK || result == S_FALSE) {
         state->comInitialized = true;
@@ -64,12 +68,25 @@ void XPlatformAccessibilityDriver_notify(void* nativeState,
                                          XAccessibleEvent event,
                                          XAccessible* accessible)
 {
+    XPlatformAccessibilityWin32* state = (XPlatformAccessibilityWin32*)nativeState;
     XWindow* window;
     HWND hwnd;
     IRawElementProviderSimple* provider;
-    (void)event;
+    int childIndex;
     if (!XPlatformAccessibilityDriver_isActive(nativeState) || !accessible)
         return;
+    /* [页签无障碍 2026-11-28] per-tab 子槽位（对标 QAccessibleEvent::child）：
+     * 读出来是为了**明确不丢**这条信息——本后端的事件粒度是窗口级
+     * （UiaHostProviderFromHwnd），UIA 侧没有「子对象 provider」，无法把
+     * NameChanged 定位到具体页签；因此子槽位事件按「所属窗口需重读结构」
+     * 上报（LayoutInvalidated 与控件自身事件同款）。要真正做到 per-tab，
+     * 需要为页签实现 IRawElementProviderSimple + IInvokeProvider 片段树
+     * （Qt 的 Windows 桥正是每个可访问接口一个 provider，
+     * qwindowsaccessibility.cpp）；本波**未覆盖**这一层，缺口在交付结果里
+     * 显式上报，不在此处弱化为「已对接」。 */
+    childIndex = state ? XPlatformAccessibility_eventChild(state->bridge) : -1;
+    (void)event;
+    (void)childIndex;
     window = XAccessible_window(accessible);
     if (!window) return;
     hwnd = (HWND)(uintptr_t)XWindow_winId(window);

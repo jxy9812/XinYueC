@@ -83,6 +83,27 @@ static void b12_connectAll(XShortcut* shortcut)
                     XConnectionType_Direct);
 }
 
+/**
+ * @brief 造一个满足 Qt 6.8 上下文闸的宿主：已 show（visible + 原生窗口句柄）
+ *        并已 activate（活动窗口）。
+ * @details [2026-11-28 shortcut-context 波次] setContext 的可达性按 Qt 6.8
+ *          qWidgetShortcutContextMatcher → correctWidgetContext 全量门控：
+ *          未 show 的宿主 visible=false / 无活动窗 ⇒ match_2 的四类上下文
+ *          （含 ApplicationShortcut）全部不可达。故本文件所有依赖
+ *          match/activate 的用例必须显式给出 live 宿主——这是**测试锁升级到
+ *          Qt 6.8 口径**，不是放宽产品语义（XShortcutAlignTest.c 的
+ *          sc_liveHost 同款口径）。
+ */
+static XWidget* b12_liveHost(void)
+{
+    XWidget* w = XWidget_create(NULL, 0);
+    if (!w) return NULL;
+    XWidget_resize(w, 200, 120);
+    XWidget_show(w);
+    XWidget_activateWindow(w);
+    return w;
+}
+
 /* ==================== ① XKeySequence 值类型：匹配三态 ==================== */
 
 /**
@@ -293,7 +314,7 @@ XQ_TEST(XKeySequence, mnemonicAltModifier)
  */
 XQ_TEST(XShortcut, modifierAwareKeyAndMatch)
 {
-    XWidget* host = XWidget_create(NULL, 0);
+    XWidget* host = b12_liveHost();
     XShortcut* ctrlS;
     XShortcut* plainS;
     const XKeySequence* key;
@@ -381,7 +402,7 @@ XQ_TEST(XShortcut, modifierAwareKeyAndMatch)
  */
 XQ_TEST(XShortcut, ambiguityRequiresSameModifiers)
 {
-    XWidget* host = XWidget_create(NULL, 0);
+    XWidget* host = b12_liveHost();
     XShortcut* ctrlS;
     XShortcut* altS;
     XShortcut* ctrlS2;
@@ -455,7 +476,7 @@ XQ_TEST(XShortcut, ambiguityRequiresSameModifiers)
  */
 XQ_TEST(XShortcut, sequencesIdsAndParentWidget)
 {
-    XWidget* host = XWidget_create(NULL, 0);
+    XWidget* host = b12_liveHost();
     XShortcut* sc;
     XKeySequence seqs[2];
     int id0;
@@ -519,6 +540,107 @@ XQ_TEST(XShortcut, sequencesIdsAndParentWidget)
     XClassDelete((XClass*)host);
 }
 
+/* ==================== ⑥b sequenceAt：序列视图单一事实源 ==================== */
+
+/**
+ * @brief `XShortcut_sequenceAt` 是序列视图的单一事实源——按键映射路径经它
+ *        按下标取序列（矩阵 §2「仅状态承载」XShortcut sequenceAt 的回归锁，
+ *        [2026-11-24 X3]）。
+ * @details 旧实现在模块内另有一份静态 `xshortcut_sequenceAtInternal`，映射/
+ *          抓键/变更路径都读它 ⇒ 公开入口生产零消费。收敛后锁四件事：
+ *          ① **下标契约**：0..count-1 返回非 NULL 且键码/修饰位与登记一致，
+ *             越界与负下标返回 NULL；`keySequence()` 与 `sequenceAt(0)` 同指针；
+ *          ② **映射路径**：`XShortcut_match_2` 对**每一条**备选序列都命中
+ *             （映射核心 `xshortcut_hasKey` 现经 `sequenceCount`/`sequenceAt`
+ *             逐条比较——Qt `QShortcutMap` 逐条序列匹配同构，
+ *             qshortcutmap.cpp:373-412）；
+ *          ③ **空序列不占下标**：`setSequences` 传 `[空, Ctrl+M]` ⇒
+ *             count==1、`sequenceAt(0)` 即 Ctrl+M（下标与映射对齐、无空洞）；
+ *          ④ **变更即时生效**：重设后旧序列不再命中、新序列命中；清空后
+ *             count==0、`sequenceAt(0)==NULL`、`keySequence()==NULL`。
+ */
+XQ_TEST(XShortcut, sequenceAtIndexAndMapPath)
+{
+    XWidget* host = b12_liveHost();
+    XShortcut* sc;
+    XKeySequence seqs[2];
+    XKeySequence sparse[2];
+    const XKeySequence* at0;
+    const XKeySequence* at1;
+
+    XQ_REQUIRE(host != NULL);
+    sc = XShortcut_create((XObject*)host);
+    XQ_REQUIRE(sc != NULL);
+    /* Application 上下文：match_2 的焦点过滤恒放行（focusWidget 传 NULL）。 */
+    XShortcut_setContext(sc, XShortcutContext_ApplicationShortcut);
+
+    seqs[0] = XKeySequence_fromKey(XKeyboardModifier_ControlModifier,
+                                   (int)XKey_K);
+    seqs[1] = XKeySequence_fromKey(XKeyboardModifier_ControlModifier,
+                                   (int)XKey_L);
+    XShortcut_setSequences(sc, seqs, 2);
+
+    /* ① 下标契约 + 借用指针稳定性。 */
+    XQ_EQ_I64(XShortcut_sequenceCount(sc), 2);
+    at0 = XShortcut_sequenceAt(sc, 0);
+    at1 = XShortcut_sequenceAt(sc, 1);
+    XQ_CHECK_PTR(at0);
+    XQ_CHECK_PTR(at1);
+    if (at0) {
+        XQ_EQ_I64(XKeySequence_firstKey(at0), (int)XKey_K);
+        XQ_EQ_I64((int)(at0->combos[0].modifiers & XKeyboardModifier_ControlModifier),
+                  (int)XKeyboardModifier_ControlModifier);
+    }
+    if (at1) XQ_EQ_I64(XKeySequence_firstKey(at1), (int)XKey_L);
+    /* 借用：同一对象同一下标返回同一内部指针（不新建）。 */
+    XQ_CHECK(XShortcut_sequenceAt(sc, 0) == at0);
+    XQ_CHECK(XShortcut_keySequence(sc) == at0);
+    XQ_EQ_I64(XShortcut_key(sc), (int)XKey_K);
+    XQ_EQ_I64(XShortcut_keyAt(sc, 1), (int)XKey_L);
+    XQ_EQ_I64((int)XShortcut_keyModifiers(sc),
+              (int)XKeyboardModifier_ControlModifier);
+    /* 越界 / 负下标 = NULL（映射路径据此判「没有更多序列」）。 */
+    XQ_CHECK(XShortcut_sequenceAt(sc, 2) == NULL);
+    XQ_CHECK(XShortcut_sequenceAt(sc, -1) == NULL);
+
+    /* ② 映射路径逐条取序列：两条备选都命中。 */
+    XQ_CHECK(XShortcut_match_2((int)XKey_K, XKeyboardModifier_ControlModifier,
+                               XShortcutContext_ApplicationShortcut, NULL) == sc);
+    XQ_CHECK(XShortcut_match_2((int)XKey_L, XKeyboardModifier_ControlModifier,
+                               XShortcutContext_ApplicationShortcut, NULL) == sc);
+
+    /* ③ 空序列被 setSequences 跳过：不产生空洞下标。 */
+    sparse[0] = XKeySequence_empty();
+    sparse[1] = XKeySequence_fromKey(XKeyboardModifier_ControlModifier,
+                                     (int)XKey_M);
+    XShortcut_setSequences(sc, sparse, 2);
+    XQ_EQ_I64(XShortcut_sequenceCount(sc), 1);
+    XQ_CHECK(XShortcut_sequenceAt(sc, 0) != NULL);
+    if (XShortcut_sequenceAt(sc, 0))
+        XQ_EQ_I64(XKeySequence_firstKey(XShortcut_sequenceAt(sc, 0)),
+                  (int)XKey_M);
+    XQ_CHECK(XShortcut_sequenceAt(sc, 1) == NULL);
+
+    /* ④ 变更即时生效：Ctrl+M 命中、旧 Ctrl+K/Ctrl+L 不再命中。 */
+    XQ_CHECK(XShortcut_match_2((int)XKey_M, XKeyboardModifier_ControlModifier,
+                               XShortcutContext_ApplicationShortcut, NULL) == sc);
+    XQ_CHECK(XShortcut_match_2((int)XKey_K, XKeyboardModifier_ControlModifier,
+                               XShortcutContext_ApplicationShortcut, NULL) == NULL);
+    XQ_CHECK(XShortcut_match_2((int)XKey_L, XKeyboardModifier_ControlModifier,
+                               XShortcutContext_ApplicationShortcut, NULL) == NULL);
+
+    /* 清空：count/At/keySequence 一致归零，映射不再命中。 */
+    XShortcut_setSequences(sc, NULL, 0);
+    XQ_EQ_I64(XShortcut_sequenceCount(sc), 0);
+    XQ_CHECK(XShortcut_sequenceAt(sc, 0) == NULL);
+    XQ_CHECK(XShortcut_keySequence(sc) == NULL);
+    XQ_CHECK(XShortcut_match_2((int)XKey_M, XKeyboardModifier_ControlModifier,
+                               XShortcutContext_ApplicationShortcut, NULL) == NULL);
+
+    XClassDelete((XClass*)sc);
+    XClassDelete((XClass*)host);
+}
+
 /* ==================== ⑦ 平台原生抓键降级语义 ==================== */
 
 /**
@@ -532,7 +654,7 @@ XQ_TEST(XShortcut, sequencesIdsAndParentWidget)
  */
 XQ_TEST(XShortcut, globalGrabFallsBackToInProcess)
 {
-    XWidget* host = XWidget_create(NULL, 0);
+    XWidget* host = b12_liveHost();
     XShortcut* sc;
     bool grabbed;
 
@@ -578,7 +700,7 @@ XQ_TEST(XShortcut, globalGrabFallsBackToInProcess)
  */
 XQ_TEST(XShortcut, multiComboSequenceDisclosure)
 {
-    XWidget* host = XWidget_create(NULL, 0);
+    XWidget* host = b12_liveHost();
     XShortcut* multi;
     XShortcut* plain;
     XKeySequence seqs[1];

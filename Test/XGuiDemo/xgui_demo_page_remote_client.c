@@ -362,7 +362,7 @@ static void rc_refreshStatsLabel(void)
         XGuiRemoteStatsExtended st;
         XSize rsz;
         XGuiClient_statisticsExtended(cli, &st);
-        XGuiClient_remoteSize(cli, &rsz);
+        rsz = XGuiClient_remoteSize(cli);
         snprintf(buf, sizeof(buf),
                  "状态: %s | UDP: %s\n远端画面: %ux%u | 档位: %s\n"
                  "帧数: %u | tile: %u | 实际刷新率: %u.%02u fps\n"
@@ -542,7 +542,7 @@ static void rc_touchSlot(XObject* sender, XVarList* args)
     int cx, cy;
     (void)sender; (void)args;
     if (!s_rc.m_ready || !s_rc.m_client) return;
-    XGuiClient_remoteSize(s_rc.m_client, &rsz);
+    rsz = XGuiClient_remoteSize(s_rc.m_client);
     cx = 114; /* 服务器页 RemotePing 中心: 页内 (102,215)+页根 (12,108)。 */
     cy = 323;
     if (cx >= (int)rsz.width) cx = (int)rsz.width / 2;   /* 防远端异常尺寸。 */

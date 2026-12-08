@@ -189,7 +189,7 @@ void XSplashScreen_setPixmap(XSplashScreen* self, const XPixmap* pixmap)
         XPixmap* copy = XPixmap_create_ex(XCLASS_DEFAULT_MEMORY_TYPE);
         XSize size;
         XRect full;
-        XPixmap_size(pixmap, &size);
+        size = XPixmap_size(pixmap);
         if (copy) {
             XRect_init(&full, 0, 0, size.width, size.height);
             XPixmap_copyRect(pixmap, &full, copy);

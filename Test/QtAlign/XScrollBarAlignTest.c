@@ -36,6 +36,9 @@
  *               sliderPosition 与 upsideDown（= invertedAppearance）定位；
  *             - 两端步进按钮的按下态按 m_activeIsAdd 分按钮加深（只有被
  *               按下的那个变色，两端「按下色」一致）。
+ *             [2026-11-22] 追加：
+ *             - paintEvent 消费 PAINT 矩形（局部刷新）：部分 PAINT 与整幅
+ *               绘制逐像素一致、脏区外不落墨（partialPaintConsumesPaintRect）。
  * @author     XinYueC 团队
  */
 #include "xq_align.h"
@@ -581,6 +584,193 @@ XQ_TEST(XScrollBar, pressedButtonDirection)
                  "两端常态色应一致：addIdle=0x%08x subIdle=0x%08x",
                  addIdle, subIdle);
 
+    XClassDelete((XClass*)sb);
+    XClassDelete((XClass*)host);
+}
+
+/* ==================== 局部刷新：PAINT 矩形消费 ==================== */
+
+/** @brief 把滚动条的一帧画到调用方画布（dirty=NULL 表示整控件）。
+ *  @details 与 XTreeWidgetAlignTest.c 的 xtw_testPaintInto 同式：把画布
+ *           挂成本控件的离屏重定向目标后直派 paintEvent，PAINT 事件携带
+ *           指定脏区（生产路径的 paintTree 保证单矩形）。 */
+static void xsb_testPaintInto(XScrollBar* sb, XImage* image,
+                              const XRect* dirty)
+{
+    XWidget* w = (XWidget*)sb;
+    XImage* savedTarget;
+    XPoint savedOrigin;
+    XRect full;
+    XRegion region;
+    XPaintEvent pe;
+    if (!sb || !image) return;
+    XRect_init(&full, 0, 0, XWidget_width(w), XWidget_height(w));
+    XRegion_init(&region);
+    XRegion_addRect(&region, dirty ? dirty : &full);
+    XPaintEvent_init(&pe, XEVENT_TYPE_PAINT, &region);
+    savedTarget = w->m_offscreenTarget;
+    savedOrigin = w->m_offscreenOrigin;
+    w->m_offscreenTarget = image;
+    w->m_offscreenOrigin.x = 0;
+    w->m_offscreenOrigin.y = 0;
+    XWidget_paintEvent_base(w, (XEvent*)&pe);
+    w->m_offscreenTarget = savedTarget;
+    w->m_offscreenOrigin = savedOrigin;
+    XClassDeinit((XClass*)&pe);
+    XRegion_deinit(&region);
+}
+
+/** @brief 新建画布并整体填底色（ARGB32 预乘）。 */
+static XImage* xsb_testCanvas(int w, int h, uint32_t fill)
+{
+    XImage* img;
+    if (w <= 0 || h <= 0) return NULL;
+    img = XImage_create_ex(XCLASS_DEFAULT_MEMORY_TYPE);
+    if (!img) return NULL;
+    if (!XImage_reinit_ex(img, w, h, XImageFormat_ARGB32_Premultiplied)) {
+        XClassDelete((XClass*)img);
+        return NULL;
+    }
+    XImage_fillRect(img, NULL, fill);
+    return img;
+}
+
+/** @brief 两画布同尺寸时，rect 内逐像素差异数（越界部分按裁剪计）。 */
+static int xsb_testDiffInRect(const XImage* a, const XImage* b,
+                              const XRect* rect)
+{
+    int x;
+    int y;
+    int x0;
+    int y0;
+    int x1;
+    int y1;
+    int diff = 0;
+    if (!a || !b || !rect) return -1;
+    if (XImage_width(a) != XImage_width(b) ||
+        XImage_height(a) != XImage_height(b))
+        return -1;
+    x0 = rect->x < 0 ? 0 : rect->x;
+    y0 = rect->y < 0 ? 0 : rect->y;
+    x1 = rect->x + rect->width;
+    y1 = rect->y + rect->height;
+    if (x1 > XImage_width(a)) x1 = XImage_width(a);
+    if (y1 > XImage_height(a)) y1 = XImage_height(a);
+    for (y = y0; y < y1; ++y) {
+        for (x = x0; x < x1; ++x) {
+            if (XImage_pixel(a, x, y) != XImage_pixel(b, x, y)) ++diff;
+        }
+    }
+    return diff;
+}
+
+/** @brief rect 外与底色 fill 不同的像素数（脏区外不落墨的判据）。 */
+static int xsb_testPixelsOutside(const XImage* img, const XRect* rect,
+                                 uint32_t fill)
+{
+    int x;
+    int y;
+    int diff = 0;
+    if (!img || !rect) return -1;
+    for (y = 0; y < XImage_height(img); ++y) {
+        for (x = 0; x < XImage_width(img); ++x) {
+            if (rect->x <= x && x < rect->x + rect->width &&
+                rect->y <= y && y < rect->y + rect->height)
+                continue;
+            if (XImage_pixel(img, x, y) != fill) ++diff;
+        }
+    }
+    return diff;
+}
+
+/** @brief 部分 PAINT 矩形 == 整幅绘制（脏区内逐像素、脏区外不落墨）。
+ *  @details 标脏侧已按子控件矩形局部刷新（悬停/按下/拖动共 7 处
+ *           XWidget_updateRect），绘制侧此前每次整条重画。本锁锁定
+ *           paintEvent 消费 PAINT 矩形后的像素契约：
+ *           ① 脏区内与整幅绘制逐像素相同；
+ *           ② 脏区外保持底稿（PAINT 裁剪收口，不越界落墨）；
+ *           ③ 按钮 / 滑块 / 槽体 / 跨界小块多档脏区同口径。
+ *           缺省样式（XCommonStyle）下走 drawComplexControl 整段绘制 +
+ *           裁剪收口。XSTYLE_ON=0 的回退路径（逐元素跳过）在缺省构建里
+ *           是编译期分支、本锁跑不到——它按同一像素契约实现（绘制顺序
+ *           不变 + 裁剪收口），本锁锁定的是两路共用的 PAINT 裁剪/像素
+ *           不变契约。 */
+XQ_TEST(XScrollBar, partialPaintConsumesPaintRect)
+{
+    const uint32_t kSentinel = 0xFF123456u;
+    const int kCanvasW = 16;
+    const int kCanvasH = 100;
+    XWidget* host = XWidget_create(NULL, 0);
+    XScrollBar* sb;
+    XImage* full;
+    XImage* part;
+    XRect dirty;
+    XRect sub;
+    int extent = 0;
+    int sliderMin = 0;
+    XQ_REQUIRE(host != NULL);
+    sb = XScrollBar_create(host, 0);
+    XQ_REQUIRE(sb != NULL);
+    XWidget_resize((XWidget*)host, kCanvasW + 4, kCanvasH);
+    XWidget_setGeometry((XWidget*)sb, 0, 0, kCanvasW, kCanvasH);
+    XWidget_show((XWidget*)host);
+    XScrollBar_setRange(sb, 0, 99);
+    XScrollBar_setValue(sb, 40);
+    sb_metrics(sb, &extent, &sliderMin);
+
+    /* 基线：整幅绘制。 */
+    full = xsb_testCanvas(kCanvasW, kCanvasH, kSentinel);
+    XQ_REQUIRE(full != NULL);
+    xsb_testPaintInto(sb, full, NULL);
+
+    /* ① 顶部按钮整条（悬停/按下的标脏来源）。 */
+    XRect_init(&dirty, 0, 0, kCanvasW, extent);
+    part = xsb_testCanvas(kCanvasW, kCanvasH, kSentinel);
+    XQ_REQUIRE(part != NULL);
+    xsb_testPaintInto(sb, part, &dirty);
+    XQ_EQ_I64(xsb_testDiffInRect(full, part, &dirty), 0);
+    XQ_EQ_I64(xsb_testPixelsOutside(part, &dirty, kSentinel), 0);
+    XClassDelete((XClass*)part);
+
+    /* ② 底部按钮整条。 */
+    XRect_init(&dirty, 0, kCanvasH - extent, kCanvasW, extent);
+    part = xsb_testCanvas(kCanvasW, kCanvasH, kSentinel);
+    XQ_REQUIRE(part != NULL);
+    xsb_testPaintInto(sb, part, &dirty);
+    XQ_EQ_I64(xsb_testDiffInRect(full, part, &dirty), 0);
+    XQ_EQ_I64(xsb_testPixelsOutside(part, &dirty, kSentinel), 0);
+    XClassDelete((XClass*)part);
+
+    /* ③ 槽体 + 滑块带整条（拖动时标脏滑块矩形的放大版）。 */
+    XRect_init(&dirty, 0, extent, kCanvasW, kCanvasH - extent * 2);
+    part = xsb_testCanvas(kCanvasW, kCanvasH, kSentinel);
+    XQ_REQUIRE(part != NULL);
+    xsb_testPaintInto(sb, part, &dirty);
+    XQ_EQ_I64(xsb_testDiffInRect(full, part, &dirty), 0);
+    XQ_EQ_I64(xsb_testPixelsOutside(part, &dirty, kSentinel), 0);
+    XClassDelete((XClass*)part);
+
+    /* ④ 跨元素小块（槽体/滑块边界上的一小片，含只命中槽体的情形）。 */
+    sub.x = 4;
+    sub.y = 46;
+    sub.width = 8;
+    sub.height = 9;
+    part = xsb_testCanvas(kCanvasW, kCanvasH, kSentinel);
+    XQ_REQUIRE(part != NULL);
+    xsb_testPaintInto(sb, part, &sub);
+    XQ_EQ_I64(xsb_testDiffInRect(full, part, &sub), 0);
+    XQ_EQ_I64(xsb_testPixelsOutside(part, &sub, kSentinel), 0);
+    XClassDelete((XClass*)part);
+
+    /* ⑤ 整条全脏：与基线逐像素一致（裁剪到整控件不改变结果）。 */
+    XRect_init(&dirty, 0, 0, kCanvasW, kCanvasH);
+    part = xsb_testCanvas(kCanvasW, kCanvasH, kSentinel);
+    XQ_REQUIRE(part != NULL);
+    xsb_testPaintInto(sb, part, &dirty);
+    XQ_EQ_I64(xsb_testDiffInRect(full, part, &dirty), 0);
+
+    XClassDelete((XClass*)part);
+    XClassDelete((XClass*)full);
     XClassDelete((XClass*)sb);
     XClassDelete((XClass*)host);
 }

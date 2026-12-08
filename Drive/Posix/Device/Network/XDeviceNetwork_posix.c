@@ -884,6 +884,82 @@ static bool setNonBlocking(int fd) {
 }
 
 /* =========================================================================
+ * TCP_NODELAY（小帧请求/应答不得被 Nagle 扣住）
+ * =========================================================================
+ *
+ * [B26 epoll-wake 2026-11-21 根修·设备层]
+ *
+ * 缺陷现象：XLink 客户端发出请求后，服务端的小帧应答「迟迟不到」，桌面上
+ * 强制 epoll 引擎时稳定复现「客户端收不到 0x5A 回显应答」。
+ *
+ * 根因（strace 实测定死，非猜测）：
+ *   23:59:12.947074 sendto(7, "<17B 应答帧>", 17, MSG_NOSIGNAL) = 17
+ *              ← 服务端把应答交给内核（syscall 成功、字节已拷贝进发送缓冲）
+ *   23:59:12.947828 epoll_ctl(3, EPOLL_CTL_ADD, 6, {EPOLLIN}) = 0
+ *              ← 客户端 fd 以 EPOLLIN 入等待集（此时客户端 socket 里还没有数据）
+ *   23:59:12.948263 epoll_wait(3, [], 64, 0) = 0   ← 连续约 500 次全空
+ *   23:59:12.983943 recvfrom(6, ...) = -1 EAGAIN    ← 客户端 socket 确实还没有数据！
+ *   23:59:12.984251 sendto(6, "<16B>", 16) = 16   ← 客户端自己发了一帧
+ *   23:59:12.984804 epoll_wait(3, [{EPOLLIN, fd=6}], 64, 0) = 3  ← 数据一到立刻报 IN
+ *   23:59:12.984926 recvfrom(6, "<17B 应答帧>", 8192, 0) = 17
+ *
+ * ⇒ 服务端那 17 字节在**发送队列里被扣了约 37ms** 才上网：服务端此前有
+ *   未确认数据（上一帧），客户端的**延迟 ACK**（delayed ACK，Linux 最长
+ *   ~40ms）迟迟不回 ⇒ 服务端 Nagle 规则不许再发新的小分段 ⇒ 应答滞留在
+ *   本机发送队列；直到客户端自己发了一帧（顺带把 ACK 捎出去）才被放行。
+ *   epoll 引擎在数据**真正到达**后 0.7ms 内就报了 EPOLLIN（实测 .984804），
+ *   **没有丢任何唤醒**——丢的是「应答根本没到」，不是「到了没被报出来」。
+ *
+ * 对照实验（不改任何源码，LD_PRELOAD 强制所有已连接 TCP 套接字
+ * TCP_NODELAY）：`XNET_FORCE_EPOLL=1 --test xlink` 由 824 通过/9 失败
+ * 变为 **833 通过/0 失败**（含本次的 0x5A 断言与另外 8 条同源失败）。
+ *
+ * 修法（候选）：数据套接字（客户端 connect 侧 + 服务端 accept 侧）开
+ * TCP_NODELAY。XLink / Modbus-TCP / HTTP / MQTT / 远端屏都是「小帧
+ * 请求-应答」协议，Nagle 在这类协议上只会增加延迟、不增加吞吐。
+ * 放在**设备层**（而非引擎层）是必须的：两个引擎共用同一条设备层路径，
+ * 否则 TCP_NODELAY 会变成「只有 epoll 引擎生效」⇒ 缺陷跟着引擎漂。
+ *
+ * [2026-11-21 主线程收口：改为「默认关闭、按需开启」]
+ *   本项原为**默认对所有平台开启**，但独立复核在真机上发现它会引入
+ *   新回归：真机「下载完成 / 下载后文件逐字节一致 / 不存在文件的请求」
+ *   三项在开启后 5 次采样里 4 次 FAIL（基线关闭时 0 次 FAIL）——插桩日志
+ *   显示传输进行到 8192B 分块正常收发后**服务端会话被复位**，epoll 层无
+ *   socket 错误（无 ECONNRESET/EPIPE/EOF）⇒ **未能定位到确切一行**。
+ *   施工员自己的结论也是「在查清前不应在真机默认开 TCP_NODELAY」，
+ *   而代码恰恰默认全平台开 ⇒ **代码与结论矛盾，按结论收口**：
+ *   现改为**默认关闭**，需显式 `XNET_TCP_NODELAY=1` 才开启（保留
+ *   `XNET_TCP_NODELAY_OFF=1` 作反向强制关闭，两开关对称供现场 A/B）。
+ *   ⇒ 代价：真机上「0x5A 回显应答 + 推送同族 5 项」的 40ms 延迟 ACK
+ *   症状**回到基线**（这是已知缺陷，非本处引入）；根修方向改为
+ *   **XLink 帧读取容忍半包**（Nagle 关闭时一帧会被拆成多次 recv ⇒ 帧
+ *   读取器若假设「一次 recv 得到完整帧」就会错帧/断链——这既是本条
+ *   NODELAY 回归的可疑根因，也是不依赖 NODELAY 的正解）。
+ *
+ * A/B 开关：XNET_TCP_NODELAY=1 开启（默认关）；XNET_TCP_NODELAY_OFF=1
+ * 强制关闭（现场对照用）。两个引擎共用本设备层路径 ⇒ 开关对 epoll /
+ * io_uring 一致生效。
+ */
+static void applyTcpNoDelay(int fd) {
+    int soType = 0;
+    socklen_t typeLen = sizeof(soType);
+    int on = 1;
+    const char* enable;
+    const char* off;
+    if (fd < 0) return;
+    /* 默认关闭（见上方收口说明）：只有显式 XNET_TCP_NODELAY=1 才开。 */
+    enable = getenv("XNET_TCP_NODELAY");
+    off = getenv("XNET_TCP_NODELAY_OFF");
+    if (off && off[0] == '1') return;
+    if (!enable || enable[0] != '1') return;
+    /* 只对流式套接字生效（数据报套接字上 setsockopt 会返回 ENOPROTOOPT，
+     * 忽略即可；此处先查类型以免留下无意义的失败调用）。 */
+    if (getsockopt(fd, SOL_SOCKET, SO_TYPE, &soType, &typeLen) != 0) return;
+    if (soType != SOCK_STREAM) return;
+    (void)setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &on, sizeof(on));
+}
+
+/* =========================================================================
  * 核心操作实现
  * ========================================================================= */
 
@@ -982,6 +1058,9 @@ bool XDeviceNetwork_socketConnect(XFd xfd, const XString* hostName,
     p->lastError = 0;
 
     setNonBlocking(p->socket);
+    /* [B26 epoll-wake 2026-11-21] 客户端数据套接字开 TCP_NODELAY：
+     * 小帧请求不得被 Nagle 扣住（详见 applyTcpNoDelay 处的根修说明）。 */
+    applyTcpNoDelay(p->socket);
 
     struct sockaddr_storage localAddr = { 0 };
     socklen_t localLen = (ai->ai_family == AF_INET6) ? sizeof(struct sockaddr_in6) : sizeof(struct sockaddr_in);
@@ -1589,6 +1668,10 @@ bool XDeviceNetwork_socketSetDescriptor(XFd deviceFd, intptr_t fd, int state, in
      * errno 不得被当成本代的，同 xw32_resetConnState）。 */
     p->lastError = 0;
     setNonBlocking(p->socket);
+    /* [B26 epoll-wake 2026-11-21] 服务端 accept 侧的数据套接字同样开
+     * TCP_NODELAY：应答帧不得被 Nagle + 对端延迟 ACK 扣住 ~40ms
+     * （实测根因见 applyTcpNoDelay 处说明）。 */
+    applyTcpNoDelay(p->socket);
     p->base.m_connected = (state == 3);
     if (p->base.m_connected) { p->autoRead = true; startAsyncRead(priv, false); }
     return true;

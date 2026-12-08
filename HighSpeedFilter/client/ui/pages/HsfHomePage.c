@@ -1392,6 +1392,10 @@ typedef struct HsfHomePage
     uint64_t      m_dpLastMs;      /**< 最近一拍 AI 帧到达时刻（压差新鲜度）。 */
     HsfMenuNavFn m_navFn;      /**< 导航回调。 */
     void*        m_navUserData;/**< 回调令牌。 */
+    /* [设备表同值早退 2026-11-22] 上屏字段签名：签名没变就不重写单元格、
+     * 不整表标脏（原实现每 200ms 无条件 update 整表 = 5Hz 空转脏源）。 */
+    uint64_t     m_devTableSig;    /**< 最近一次上屏的设备表内容签名。 */
+    bool         m_devTableSigValid; /**< 签名是否已建立（首拍必刷）。 */
 } HsfHomePage;
 
 /* ---- 中文常量（UTF-8 转义；源文件按既有口径避免编码问题） ---- */
@@ -2225,6 +2229,98 @@ static void hsfHomeAutoModeSelectSlot(XObject* receiver, XVarList* args)
     }
 }
 
+/** @brief 设备表上屏内容签名（FNV-1a 64；覆盖行数与每行**显示字段**）。
+ *  @details [同值早退 2026-11-22] 设备表原实现每 200ms 无条件重写全部
+ *           单元格 + XWidget_update 整表：内容没变时也在 5Hz 造脏（与
+ *           "setText 之后又显式 update"同族的空转源）。签名涵盖行数 /
+ *           名称 / 类型 / 健康 / 地址 / 错误码或说明——任一可见变化才
+ *           走重写；前景色由健康档派生，故也随签名变化。 */
+static uint64_t hsfHomeDevTableSig(const HsfLinkDeviceHealth* devs, int n)
+{
+    uint64_t h = 1469598103934665603ULL;
+    int i;
+    if (!devs || n < 0) n = 0;
+    h ^= (uint64_t)(uint32_t)n;
+    h *= 1099511628211ULL;
+    for (i = 0; i < n; ++i) {
+        const char* strs[3];
+        int k;
+        strs[0] = devs[i].m_name;
+        strs[1] = devs[i].m_addr;
+        strs[2] = devs[i].m_text;
+        for (k = 0; k < 3; ++k) {
+            const char* s = strs[k];
+            while (s && *s) {
+                h ^= (uint64_t)(uint8_t)(*s++);
+                h *= 1099511628211ULL;
+            }
+            /* 末尾混一次乘子当分隔符（空串也参与，防 "ab"+"c" 与
+             * "a"+"bc" 同签名）。 */
+            h *= 1099511628211ULL;
+        }
+        h ^= (uint64_t)(uint32_t)devs[i].m_kind;
+        h *= 1099511628211ULL;
+        h ^= (uint64_t)(uint32_t)devs[i].m_health;
+        h *= 1099511628211ULL;
+        h ^= (uint64_t)(uint32_t)devs[i].m_error;
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
+/** @brief 把设备健康快照写到设备表（只在签名变化时调用）。
+ *  @note  文本写入走 item 的同值早退 + 模型 dataChanged 的**单元格**标脏；
+ *         末尾整表 update 兜的是前景色变化（非 DisplayRole 不触发视图
+ *         失效）与行重建后的几何联动。 */
+static void hsfHomeDevTableSync(HsfHomePage* self,
+                                const HsfLinkDeviceHealth* devs, int n)
+{
+    int i;
+    for (i = 0; i < n; ++i) {
+        XTableWidgetItem* it;
+        it = XTableWidget_item(&self->m_table, i, 0);
+        XTableWidgetItem_setText_utf8(it, devs[i].m_name[0] ? devs[i].m_name : "-");
+        it = XTableWidget_item(&self->m_table, i, 1);
+        XTableWidgetItem_setText_utf8(it, HsfLinkClient_kindText(devs[i].m_kind));
+        it = XTableWidget_item(&self->m_table, i, 2);
+        XTableWidgetItem_setText_utf8(it, HsfLinkClient_healthText(devs[i].m_health));
+        /* [状态上色] 对齐 Python：状态格按健康色着色
+         * （0 正常绿 / 1,2 告警橙 / 3 离线灰 / 4 故障红）。 */
+        {
+            uint32_t clr = HOME_CLR_TEXT;
+            if (devs[i].m_health == 0) clr = HOME_CLR_OK;
+            else if (devs[i].m_health == 1 || devs[i].m_health == 2) clr = HOME_CLR_WARN;
+            else if (devs[i].m_health == 3) clr = HOME_CLR_OFFLINE;
+            else if (devs[i].m_health == 4) clr = HOME_CLR_FAULT;
+            if (it) {
+                XColor fg;
+                /* [0xAARRGGBB 取色] 这批常量是 0xAARRGGBB（alpha 在最高
+                 * 字节），取 rgb 要 >>16 / >>8 / >>0——早先按 >>24 取红，
+                 * 结果"正常"显示成粉色（0xFF,0x2E,0x7D）。 */
+                XColor_init_rgb(&fg, (int)((clr >> 16) & 0xFFu),
+                                (int)((clr >> 8) & 0xFFu),
+                                (int)(clr & 0xFFu), 0xFF);
+                XTableWidgetItem_setForeground(it, &fg);
+            }
+        }
+        it = XTableWidget_item(&self->m_table, i, 3);
+        /* 地址（服务端下发；空显示 "-"）。 */
+        XTableWidgetItem_setText_utf8(it, devs[i].m_addr[0] ? devs[i].m_addr : "-");
+        it = XTableWidget_item(&self->m_table, i, 4);
+        /* 错误信息（Python 同款：一列装"错误码 或 说明文字"）。 */
+        if (devs[i].m_text[0]) {
+            XTableWidgetItem_setText_utf8(it, devs[i].m_text);
+        } else if (devs[i].m_error != 0) {
+            char eb[32];
+            snprintf(eb, sizeof(eb), "0x%04X", devs[i].m_error);
+            XTableWidgetItem_setText_utf8(it, eb);
+        } else {
+            XTableWidgetItem_setText_utf8(it, "-");
+        }
+    }
+    XWidget_update((XWidget*)&self->m_table);
+}
+
 /**
  * @brief 周期刷新三卡 + 设备表（遥控每拍调用）。
  * @details 无数据一律 "--"：0 与"没数据"是两种含义，不能混。
@@ -2910,49 +3006,20 @@ static void hsfHomeRefresh(HsfHomePage* self)
             XWidget_setFixedHeight((XWidget*)&self->m_table,
                                    HOME_HEAD_H + n * HOME_ROW_H);
         }
-        for (i = 0; i < n; ++i) {
-            XTableWidgetItem* it;
-            it = XTableWidget_item(&self->m_table, i, 0);
-            XTableWidgetItem_setText_utf8(it, devs[i].m_name[0] ? devs[i].m_name : "-");
-            it = XTableWidget_item(&self->m_table, i, 1);
-            XTableWidgetItem_setText_utf8(it, HsfLinkClient_kindText(devs[i].m_kind));
-            it = XTableWidget_item(&self->m_table, i, 2);
-            XTableWidgetItem_setText_utf8(it, HsfLinkClient_healthText(devs[i].m_health));
-            /* [状态上色] 对齐 Python：状态格按健康色着色
-             * （0 正常绿 / 1,2 告警橙 / 3 离线灰 / 4 故障红）。 */
-            {
-                uint32_t clr = HOME_CLR_TEXT;
-                if (devs[i].m_health == 0) clr = HOME_CLR_OK;
-                else if (devs[i].m_health == 1 || devs[i].m_health == 2) clr = HOME_CLR_WARN;
-                else if (devs[i].m_health == 3) clr = HOME_CLR_OFFLINE;
-                else if (devs[i].m_health == 4) clr = HOME_CLR_FAULT;
-                if (it) {
-                    XColor fg;
-                    /* [0xAARRGGBB 取色] 这批常量是 0xAARRGGBB（alpha 在最高
-                     * 字节），取 rgb 要 >>16 / >>8 / >>0——早先按 >>24 取红，
-                     * 结果"正常"显示成粉色（0xFF,0x2E,0x7D）。 */
-                    XColor_init_rgb(&fg, (int)((clr >> 16) & 0xFFu),
-                                    (int)((clr >> 8) & 0xFFu),
-                                    (int)(clr & 0xFFu), 0xFF);
-                    XTableWidgetItem_setForeground(it, &fg);
-                }
-            }
-            it = XTableWidget_item(&self->m_table, i, 3);
-            /* 地址（服务端下发；空显示 "-"）。 */
-            XTableWidgetItem_setText_utf8(it, devs[i].m_addr[0] ? devs[i].m_addr : "-");
-            it = XTableWidget_item(&self->m_table, i, 4);
-            /* 错误信息（Python 同款：一列装"错误码 或 说明文字"）。 */
-            if (devs[i].m_text[0]) {
-                XTableWidgetItem_setText_utf8(it, devs[i].m_text);
-            } else if (devs[i].m_error != 0) {
-                char eb[32];
-                snprintf(eb, sizeof(eb), "0x%04X", devs[i].m_error);
-                XTableWidgetItem_setText_utf8(it, eb);
-            } else {
-                XTableWidgetItem_setText_utf8(it, "-");
+        /* [表格同值早退 2026-11-22] 行数/名称/类型/健康/地址/错误全同 ⇒
+         * 上屏内容没变：不重写单元格、不整表标脏。原实现每 200ms 无条件
+         * 重写 + XWidget_update（5Hz 空转脏源）；签名覆盖全部显示字段，
+         * 文本/颜色/行数任一变化才走 hsfHomeDevTableSync。 */
+        {
+            const uint64_t sig = hsfHomeDevTableSig(devs, n);
+            const bool tableDirty = !self->m_devTableSigValid ||
+                                    sig != self->m_devTableSig;
+            if (tableDirty) {
+                self->m_devTableSig = sig;
+                self->m_devTableSigValid = true;
+                hsfHomeDevTableSync(self, devs, n);
             }
         }
-        XWidget_update((XWidget*)&self->m_table);
     }
 
     /* [浮层跟随页面尺寸] 弹出期间每拍校正居中/遮罩覆盖（窗口缩放 200ms 内
@@ -3993,6 +4060,12 @@ XWidget* HsfHomePage_create(XWidget* parent, HsfMenuNavFn navFn,
 
 void HsfHomePage_refresh(XWidget* page)
 {
+    /* [隐藏页不刷 2026-11-22] 本函数是帧泵的 200ms 周期入口（HsfUi 已先判
+     * 当前页 == HOME，这里再补显式可见性闸：主窗最小化/整页被显式隐藏时
+     * 不再回填 15 个数值块与设备表）。数据全部来自 HsfLinkClient 快照
+     * （拉取式，无连续性要求），不发脏区也不会丢数据——恢复可见后的下一
+     * 拍（≤200ms）整体补齐。建页首拍走 hsfHomeRefresh 本身，不走本闸。 */
+    if (!page || !XWidget_isVisible(page)) return;
     hsfHomeRefresh((HsfHomePage*)page);
 }
 

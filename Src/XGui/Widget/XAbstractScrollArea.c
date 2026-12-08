@@ -174,17 +174,16 @@ static void xasa_connectBar(XAbstractScrollArea* self, XScrollBar* bar,
     if (!self || !bar) return;
     if (horizontal)
         XObject_connect((XObject*)bar,
-                          (size_t)XScrollBar_valueChanged_signal(bar, 0),
+                          XSignal(XAbstractSlider_valueChanged_signal),
                           (XObject*)self, xasa_hScrollChangedSlot,
                           XConnectionType_Direct);
     else
         XObject_connect((XObject*)bar,
-                          (size_t)XScrollBar_valueChanged_signal(bar, 0),
+                          XSignal(XAbstractSlider_valueChanged_signal),
                           (XObject*)self, xasa_vScrollChangedSlot,
                           XConnectionType_Direct);
     XObject_connect((XObject*)bar,
-                      (size_t)XAbstractSlider_sliderPressed_signal(
-                          (XAbstractSlider*)bar),
+                      XSignal(XAbstractSlider_sliderPressed_signal),
                       (XObject*)self, xasa_sliderPressKillSlot,
                       XConnectionType_Direct);
 }
@@ -195,13 +194,12 @@ static void xasa_disconnectBar(XAbstractScrollArea* self, XScrollBar* bar,
 {
     if (!self || !bar) return;
     XObject_disconnect((XObject*)bar,
-                         (size_t)XScrollBar_valueChanged_signal(bar, 0),
+                         XSignal(XAbstractSlider_valueChanged_signal),
                          (XObject*)self,
                          horizontal ? xasa_hScrollChangedSlot
                                     : xasa_vScrollChangedSlot);
     XObject_disconnect((XObject*)bar,
-                         (size_t)XAbstractSlider_sliderPressed_signal(
-                             (XAbstractSlider*)bar),
+                         XSignal(XAbstractSlider_sliderPressed_signal),
                          (XObject*)self, xasa_sliderPressKillSlot);
 }
 
@@ -750,6 +748,7 @@ static void xasa_updateScrollBars(XAbstractScrollArea* self)
         int oldVh;
         bool showV;
         bool showH;
+        bool barShown;
         int range;
         int ml, mt, mr, mb;
         int cw, ch;
@@ -783,8 +782,19 @@ static void xasa_updateScrollBars(XAbstractScrollArea* self)
         if (finalVh < 0) finalVh = 0;
         XScrollBar_setPageStep(self->m_vScrollBar, finalVh > 0 ? finalVh : 1);
         XScrollBar_setPageStep(self->m_hScrollBar, finalVw > 0 ? finalVw : 1);
-        XWidget_setVisible((XWidget*)self->m_vScrollBar, showV);
-        XWidget_setVisible((XWidget*)self->m_hScrollBar, showH);
+        /* 判同值再下发：XWidget_setVisible 框架刻意保留同值重跑语义
+           （显隐流程承载布局激活/脏区补画，见 XWidget.c 的
+           XWidget_setVisibleImpl 注释），而本函数在 resizeEvent/
+           setContentSize 热路径上逐拍调用——显隐未翻转时再下发只会
+           反复失效父布局/标脏。范式同 xasa_layout 里 addScrollBarWidget
+           的 shown != bandVisible；条的初始隐藏态已在 init 中显式落位，
+           判据取显式隐藏位。 */
+        barShown = !XWidget_isHidden((XWidget*)self->m_vScrollBar);
+        if (barShown != showV)
+            XWidget_setVisible((XWidget*)self->m_vScrollBar, showV);
+        barShown = !XWidget_isHidden((XWidget*)self->m_hScrollBar);
+        if (barShown != showH)
+            XWidget_setVisible((XWidget*)self->m_hScrollBar, showH);
         if (showV) {
             range = self->m_contentHeight > finalVh
                         ? self->m_contentHeight - finalVh
@@ -831,6 +841,8 @@ static void xasa_layout(XAbstractScrollArea* self)
     int hsbExt = xasa_barExtent(self, true);
     bool showV;
     bool showH;
+    bool cornerVisible;
+    bool cornerShown;
     XRect r;
     int ml, mt, mr, mb;
     int ox;
@@ -867,15 +879,20 @@ static void xasa_layout(XAbstractScrollArea* self)
         XWidget_setGeometryRect((XWidget*)self->m_hScrollBar, &r);
     }
     /* 右下角控件：仅当两个滚动条都显示时可见。 */
+    cornerVisible = showV && showH;
     if (self->m_cornerWidget) {
-        if (showV && showH) {
+        if (cornerVisible) {
             XRect_init(&r, ox + w - vsbExt, oy + h - hsbExt,
                        vsbExt, hsbExt);
             XWidget_setGeometryRect(self->m_cornerWidget, &r);
-            XWidget_setVisible(self->m_cornerWidget, true);
-        } else {
-            XWidget_setVisible(self->m_cornerWidget, false);
         }
+        /* 判同值再下发（角件按「双条齐显」的期望态收敛）：本函数由
+           xasa_updateScrollBars 每拍调用，显隐未翻转时的重复 setVisible
+           只会带出布局失效/标脏（XWidget_setVisible 无同值早退，范式
+           同下方 addScrollBarWidget 的 shown != bandVisible）。 */
+        cornerShown = !XWidget_isHidden(self->m_cornerWidget);
+        if (cornerShown != cornerVisible)
+            XWidget_setVisible(self->m_cornerWidget, cornerVisible);
     }
     /* 附加滚动条控件（addScrollBarWidget）：按 Qt 容器模型落在
      * 「滚动条条带」内，与条共用同一条行/列、不额外侵占视口

@@ -68,6 +68,21 @@ typedef struct XListWidget
                                        前移/排序写回等批量 setData 期间
                                        置位，抑制 itemChanged 桥接转发
                                        （对标 Qt 内部路径不发 itemChanged）。 */
+    /* ---- 尾部追加（2026-11-21；init 显式清零） ---- */
+    XConnection* m_selChangedConn; /**< 选择模型 selectionChanged → 本控件
+                                        itemSelectionChanged 的桥（借用连接对象，
+                                        由连接管理器拥有）；NULL=未接。 */
+    XConnection* m_curChangedConn; /**< 选择模型 currentChanged → 本控件
+                                        currentItemChanged/currentRowChanged 的桥；
+                                        NULL=未接。 */
+    XItemSelectionModel* m_selArmed; /**< 已挂桥的选择模型（借用；析构/
+                                        换模型时据此注销桥。**必须在模型释放前
+                                        使用**：对已释放模型 XObject_disconnect
+                                        即 UAF）。NULL=无桥。 */
+    uint8_t m_selGuard : 1;        /**< 内部选择改写闸：setCurrentRow/takeItem/
+                                        clear 三处**手工发射**期间置位，抑制
+                                        选择模型桥的重复转发（否则同一次改选
+                                        会发两遍）——与 m_dataGuard 同款语义。 */
 } XListWidget;
 
 /* ==================== 生命周期 ==================== */
@@ -232,6 +247,34 @@ void XListWidget_scrollToItem(XListWidget* self, int row);
  */
 int XListWidget_selectedItems(const XListWidget* self, int* outRows,
                               int maxCount);
+
+#if XMIMEDATA_ON
+/**
+ * @brief 从 MIME 载荷取回条目候选（对标 QListWidget::items(QMimeData*)，
+ *        qlistwidget.h:219）。**恒返回空**（= Qt 6.8 真语义）。
+ *
+ *        Qt 6.8 的实现（qlistwidget.cpp:1871-1877）把条目指针存在内部私有
+ *        子类 `QListWidgetMimeData` 里，而该子类（qlistwidget.cpp:14-20）在
+ *        qtbase 6.8.3 **从不被实例化**（grep 仅命中声明与那一处
+ *        qobject_cast）⇒ `qobject_cast` 恒失败 ⇒ Qt 的 `items(任何载荷)`
+ *        **恒返回空列表**。本框架按此真语义对齐：**无条件返回 0**，不解码
+ *        任何载荷（含模型侧 `application/x-qabstractitemmodeldatalist`）。
+ *        注意：可放置内容请走模型侧 `XAbstractItemModel_mimeData` 的编码与
+ *        拖放路径，不要用本入口反查条目。
+ *
+ * @param self 目标列表（借用）；可为 NULL（返回 0）。
+ * @param data MIME 载荷（借用）；不参与判定；可为 NULL。
+ * @param out 条目候选输出数组（借用；调用方分配）；可为 NULL（只计数）。
+ * @param maxCount 输出数组容量（<=0 不写 out）。
+ * @return 恒 0。
+ * @warning 本入口**先把 out[0..maxCount-1] 全部清零**（m_row/m_column=0、
+ *          m_text=NULL）再返回 ⇒ 调用方**无需**自行清零数组即可按统一契约
+ *          逐槽释放；调用方不得在调用前往该数组放置需保留的 XString*
+ *          （会被覆盖 ⇒ 泄漏）。
+ */
+int XListWidget_items(const XListWidget* self, const XMimeData* data,
+                       XMimeItemEntry* out, int maxCount);
+#endif /* XMIMEDATA_ON */
 
 /* ==================== 查找/排序/几何（对标 QListWidget） ==================== */
 

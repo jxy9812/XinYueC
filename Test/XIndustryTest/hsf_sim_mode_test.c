@@ -22,7 +22,10 @@
  *
  *          ④ **32 位量的低字不能是 0**。12.5f = 0x41480000，低字恰为 0，
  *             与点初值相同 ⇒ 该字永远不被喂 ⇒ 设备层整拍重算时缺低字。
- *             模型缺省值改用 12.53f（0x41487AE1）。
+ *             [2026-11-09 波动口径后不再靠选值躲坑] 模型瞬时流量按基准
+ *             ±2% 正弦波动（Src/Industry/XModbus/XModbusVirtualModels.c
+ *             flowNow），两字每拍都被喂，旧缓解「缺省改 12.53f
+ *             （0x41487AE1）」已随之退役（模型文件注记同口径）。
  *
  *          另有阀控端到端：写 DO 经虚拟数字量模型联动行程开关，阀状态
  *          由"已关"变"已开"再变回"已关"——这是"模拟联调等于真联调"的
@@ -243,15 +246,24 @@ static void testFlowMeterHeartbeat(void)
     check("总线启动", HsfServerBus_start(&bus, map, HSF_BUS_B_SCAN_MS), NULL);
 
     spinMs(800);
-    /* 首拍：模型缺省 36.5 m3/h ±2% 正弦波动（Python VirtualFlowMeter 口径）。
-     * [不能再用恒 12.53] 恒值是旧口径；波动使 32 位量的两字每拍都被喂，
+    /* 首拍：基准 3.6 m3/h ±2% 正弦微波动（周期 60s）。
+     * [2026-11-09 板端 ttyS4 实测口径] AGENTS「docs/HSF板端ttyS4三设备取数
+     * 实测总表_20261109.md」：流量计站 5 约 3.6 m³/h ±2%，取代旧基线
+     * 12.5/3.2/36.5（该表记录的 0.0000 是空管态，灌水后 ~3.6 为可用工况）。
+     * sim 装配 HsfServerIoSim.c 的 setBaseFlow(3.6)（装配横幅「流量
+     * 3.6m3/h ±2%波动」同口径），Python VirtualFlowMeter.BASE_FLOW=3.6
+     * 两端一致——本用例走生产装配 createBusClient，看到的就是 3.6。
+     * [不能再用恒 12.53] 恒值是更旧口径；波动使 32 位量的两字每拍都被喂，
      * "低字恰为 0 不被喂"的旧坑随波动消失。 */
     {
         bool ok = HsfServerIoFlowMeter_values(&fm, &flow, NULL, NULL, NULL,
                                               NULL, NULL, NULL, NULL);
         check("首拍流量有效", ok, NULL);
-        check("瞬时流量 = 36.5±2%（波动基线，Python 同口径）",
-              ok && flow > 35.7 && flow < 37.3, NULL);
+        /* [边界] 真值域 [3.528, 3.672]（=3.6×(1∓2%)），正弦峰值恰在 3.672
+         * 且瞬时流量走 float32 线上编码 ⇒ 断言取 ±2% 外少量保护带
+         * （3.52~3.68）防峰值撞线；旧基线 12.5/36.5/3.2 均落在界外。 */
+        check("瞬时流量 = 3.6±2%（波动基线，ttyS4 实测口径）",
+              ok && flow > 3.52 && flow < 3.68, NULL);
         valid0 = ok ? 1 : 0;
     }
 
@@ -259,13 +271,17 @@ static void testFlowMeterHeartbeat(void)
      * [窗口必须 > staleMs] 缺陷（用 feedRole 而非 feedRoleRefresh）的表现是
      * "最后一次值变化超过 staleMs 之后才判陈旧"——窗口短于 staleMs 时缺陷
      * 也会通过（实测 2.4s 窗口 A/B 不红）。这里连采 14 次 × 500ms ≈ 7s，
-     * 必然跨过 HSF_FLOWMETER_STALE_MS(5000) 阈值。 */
+     * 必然跨过 HSF_FLOWMETER_STALE_MS(5000) 阈值。
+     * [口径] 产品语义 = Hub 级新鲜度（XModbusHub_pointValid 按 lastOkMs，
+     * 轮询持续成功就持续有效）+ 心跳拍 feedRoleRefresh 值未变也续 Fresh
+     * （HsfServerIoFlowMeter.c flowMeterSampleFromHub 注记）⇒ 只要轮询
+     * 在跑，跨过 staleMs 也应 14/14 有效；有效计数按 3.6±2% 同一区间。 */
     for (i = 0; i < 14; ++i) {
         bool ok;
         spinMs(500);
         ok = HsfServerIoFlowMeter_values(&fm, &flow, NULL, NULL, NULL,
                                          NULL, NULL, NULL, NULL);
-        if (ok && flow > 35.7 && flow < 37.3) ++validN;
+        if (ok && flow > 3.52 && flow < 3.68) ++validN;
     }
     {
         char detail[96];

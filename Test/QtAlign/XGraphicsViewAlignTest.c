@@ -56,12 +56,14 @@
 #include "XMemory.h"
 #include "XPainter.h"
 #include "XImage.h"
+#include "XPixmap.h"         /* ③b 纹理槽：XBrush_setTexture 的归属副本。 */
 #include "XBrush.h"
 #include "XGradient.h"       /* XGradient_setColorAt（背景渐变用例）。 */
 #include "XLinearGradient.h" /* XLinearGradient_init_ex（背景渐变用例）。 */
 #include "XVector.h"
 #include "XAlignment.h"
 #include "XWidget.h"
+#include "XPalette.h"        /* grab 的 DrawWindowBackground 回填色断言。 */
 #include "XScrollBar.h"
 #include "XCoreApplication.h"
 
@@ -1849,6 +1851,7 @@ XQ_TEST(XGraphicsView, paintEventGrab)
     XPointF pos;
     XRectF r;
     uint32_t px;
+    uint32_t windowBg;
 
     xqv_caseBegin();
     XQ_REQUIRE(scene != NULL && view != NULL);
@@ -1882,15 +1885,38 @@ XQ_TEST(XGraphicsView, paintEventGrab)
     XQ_REQUIRE(shot != NULL);
     XQ_EQ_I64(XImage_width(shot), 100);
     XQ_EQ_I64(XImage_height(shot), 100);
-    /* 项设备盒 (10..30,10..30)（同 ⑥b 的映射）；四邻域对照证明落位。 */
+    /* 项设备盒 (10..30,10..30)（同 ⑥b 的映射）；四邻域对照证明落位。
+       背景邻域（9,9)/(31,31) 的口径：XWidget_grab 的 DrawWindowBackground
+       已消费（Qt qwidget.cpp:5246 → 5724-5725 → 2288-2303），重定向根先
+       用 palette Window 刷铺底 ⇒ 抓图背景下不透明且为 palette Window 色
+       （此前 grab 不消费该位、画布全透明，故此两点旧断言为 px==0）。
+       注：视口自身的 Base autoFill 是 XAbstractScrollArea 的**既有登记
+       分歧**（XAbstractScrollArea.c:1109-1114 定版注：视口维持透明，
+       底色由内容控件承担），故这两点取到的是根控件的 Window 底而不是
+       Qt 的 Base 白；本用例锁的是「项不越出自身盒 + grab 背景 = Window
+       底」两件事。 */
     px = XImage_pixel(shot, 11, 11);
     XQ_EQ_I64((px >> 8) & 0xFF, 0x22);
     px = XImage_pixel(shot, 29, 29);
     XQ_EQ_I64((px >> 8) & 0xFF, 0x22);
+    {
+        XPalette pal = XWidget_palette((XWidget*)view);
+        XColor wc = XPalette_color(&pal, XPaletteColorGroup_Active,
+                                   XPaletteColorRole_Window);
+        windowBg = XColor_rgba(&wc);
+    }
+    XQ_CHECK_MSG(windowBg != 0u && (windowBg >> 24) == 0xFFu,
+                 "前提：palette Window 须为不透明色（实得 0x%08X）",
+                 windowBg);
     px = XImage_pixel(shot, 9, 9);
-    XQ_EQ_I64(px, 0u);
+    XQ_CHECK_MSG(px == windowBg,
+                 "项盒外 (9,9) 须为 grab 的 Window 回填底（实得 0x%08X，"
+                 "期望 0x%08X；旧断言 alpha=0 与 Qt grab 语义相反）",
+                 px, windowBg);
     px = XImage_pixel(shot, 31, 31);
-    XQ_EQ_I64(px, 0u);
+    XQ_CHECK_MSG(px == windowBg,
+                 "项盒外 (31,31) 须为 grab 的 Window 回填底（实得 0x%08X，"
+                 "期望 0x%08X）", px, windowBg);
     XClassDelete((XClass*)shot);
 
     XGraphicsScene_clear(scene);
@@ -2308,13 +2334,44 @@ XQ_TEST(XGraphicsView, backgroundBrushes)
     XQ_EQ_I64(XImage_pixel(&img, 5, 5), XImage_pixel(&img, 1, 1));
     XQ_EQ_I64(XImage_pixel(&img, 63, 63), XImage_pixel(&img, 3, 3));
 
-    /* 注：背景纹理的 **XPixmap 纹理槽**（XBrush_setTexture → 走框架平铺
-     * 原语 XPainter_drawTiledPixmap）不并入本零泄漏用例——XBrush_setTexture
-     * 每次调用都无条件在画刷驻留池堆拷一份 XPixmap（XBrush.c:64-72
-     * xbrush_own_texture；池去重按**指针**比 texture，XBrush.c:131-151
-     * xbrush_intern）⇒ 每次调用永久 +约 10.7KB，与 --leak-tolerance=0
-     * 冲突。该路径实测可用（临时并入时 35 项断言全绿，像素相位与本用例
-     * ③ 逐格一致），缺口已登记 openNotes。 */
+    /* ---- ③b TexturePattern（**XPixmap 纹理槽**）：XBrush_setTexture →
+     * 走框架平铺原语 XPainter_drawTiledPixmap，像素相位与 ③ 的 XImage
+     * 纹理槽逐格一致。归属副本按「来源身份 + 内容指纹」去重
+     * （XBrushPoolAlignTest 锁定同纹理 100 次第二轮 +0），故本槽同样
+     * 并入零泄漏用例（首遍池填充由运行器判 [INIT]）；源像素图释放后
+     * 池内副本仍按同相位出图。 ---- */
+    {
+        XPixmap pm;
+        XMemset(&pm, 0, sizeof(pm));
+        XPixmap_fromImage(&tile, 0, &pm);
+        XQ_REQUIRE(!XPixmap_isNull(&pm));
+        XBrush_init(&brush);
+        XBrush_setTexture(&brush, &pm);
+        XQ_EQ_I64(XBrush_style(&brush), XBrushStyle_TexturePattern);
+        XGraphicsView_setBackgroundBrush(view, &brush);
+        XImage_fill(&img, 0u);
+        XPainter_init(&painter, NULL);
+        XQ_REQUIRE(XPainter_begin_image(&painter, &img));
+        XGraphicsView_renderViewport(view, &painter, NULL);
+        XPainter_deinit(&painter);
+        XQ_EQ_I64(XImage_pixel(&img, 0, 0), 0xFFFF0000u); /* tile(0,0) 红。 */
+        XQ_EQ_I64(XImage_pixel(&img, 1, 1), 0xFFFF0000u);
+        XQ_EQ_I64(XImage_pixel(&img, 2, 0), 0xFF0000FFu); /* tile(2,0) 蓝。 */
+        XQ_EQ_I64(XImage_pixel(&img, 3, 1), 0xFF0000FFu);
+        XQ_EQ_I64(XImage_pixel(&img, 0, 2), 0xFF0000FFu); /* tile(0,2) 蓝。 */
+        XQ_EQ_I64(XImage_pixel(&img, 2, 2), 0xFFFF0000u); /* tile(2,2) 红。 */
+        XQ_EQ_I64(XImage_pixel(&img, 4, 0), XImage_pixel(&img, 0, 0));
+        XQ_EQ_I64(XImage_pixel(&img, 0, 4), XImage_pixel(&img, 0, 0));
+        XQ_EQ_I64(XImage_pixel(&img, 63, 63), XImage_pixel(&img, 3, 3));
+        XClassDeinit((XClass*)&pm); /* 源释放：池内归属副本继续持有像素。 */
+        XImage_fill(&img, 0u);
+        XPainter_init(&painter, NULL);
+        XQ_REQUIRE(XPainter_begin_image(&painter, &img));
+        XGraphicsView_renderViewport(view, &painter, NULL);
+        XPainter_deinit(&painter);
+        XQ_EQ_I64(XImage_pixel(&img, 2, 0), 0xFF0000FFu);
+        XQ_EQ_I64(XImage_pixel(&img, 2, 2), 0xFFFF0000u);
+    }
 
     /* ---- ④ 标准图案（HorPattern）：Qt 8×8 位表的空行必须真空 ----
      * 图案位表（XPainter.c kBrushPatterns）：HorPattern = 行 3 全 0 ⇒

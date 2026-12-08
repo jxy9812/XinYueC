@@ -50,6 +50,11 @@
 
 #if XNETWORK_ON && XNETWORK_ABSTRACT_SOCKET_ON
 #include "XTcpSocket.h"
+#include "XTcpServer.h"       /* 断开时序用例：真实回环连接对（端口由系统分配） */
+#include "XCoreApplication.h" /* processEvents/sendPostedEvents：驱动平台套接字事件 */
+#include "XEventLoop.h"
+#include "XDateTime.h"
+#include "XThread.h"
 #define XIO_ALIGN_HAS_SOCKET 1
 #else
 #define XIO_ALIGN_HAS_SOCKET 0
@@ -720,6 +725,47 @@ XQ_TEST(XIODevice, ungetCharContract)
     XClassDelete((XClass*)dev);
 }
 
+/** @brief ungetChar 无容量上限（对齐 Qt QRingBuffer::ungetChar）。
+ *  @details Qt `QIODevice::ungetChar`（/tmp/qiodevice.cpp:1782-1799）走
+ *           `d->buffer.ungetChar(c)` = QRingBuffer 前端插入并按需扩容，
+ *           **没有 64 字节之类的上限**。本框架此前的定容 64 字节栈在第
+ *           65 个字符起改走环形缓冲前端 ⇒ 读回顺序与 Qt 的纯 LIFO 不同
+ *           （矩阵 XIODevice 偏差项之一）。翻正后：120 个字符全部压在
+ *           同一 LIFO 栈上（64→128 扩容一次），读回顺序等于放回顺序的
+ *           严格逆序。
+ *  @note 放回的字符按 Qt 契约是「刚读出的」——本用例先读满再用**逆序**
+ *        放回，于是读回即原文顺序。 */
+XQ_TEST(XIODevice, ungetCharGrowsWithoutCap)
+{
+    char src[120];
+    char out[120];
+    XAlignMemDevice* dev;
+    int i;
+    for (i = 0; i < 120; ++i) src[i] = (char)('A' + (i % 26));
+    dev = XAlignMem_create(src, 120, false);
+    XQ_REQUIRE(dev != NULL);
+    XQ_CHECK(XIODevice_open_base((XIODevice*)dev, XIODevice_ReadOnly));
+    XQ_EQ_I64(XIODevice_read_1((XIODevice*)dev, out, 120), 120);
+    XQ_CHECK(memcmp(out, src, 120) == 0);
+    XQ_EQ_I64(XIODevice_pos_base((XIODevice*)dev), 120);
+
+    /* 逆序放回 120 个（超过旧 64 上限近一倍）。 */
+    for (i = 119; i >= 0; --i)
+        XIODevice_ungetChar((XIODevice*)dev, src[i]);
+    XQ_EQ_I64(XIODevice_bytesAvailable_base((XIODevice*)dev), 120);
+    XQ_EQ_I64(XIODevice_pos_base((XIODevice*)dev), 0);
+
+    /* 全部从 LIFO 栈读出 ⇒ 顺序等于放回顺序的逆序 = 原文顺序。 */
+    memset(out, 0, sizeof(out));
+    XQ_EQ_I64(XIODevice_read_1((XIODevice*)dev, out, 120), 120);
+    XQ_CHECK_MSG(memcmp(out, src, 120) == 0,
+                 "无上限 LIFO：第 65+ 个放回字符也必须先于更早的字符读出");
+    XQ_EQ_I64(XIODevice_pos_base((XIODevice*)dev), 120);
+    XQ_EQ_I64(XIODevice_bytesAvailable_base((XIODevice*)dev), 0);
+
+    XClassDelete((XClass*)dev);
+}
+
 /** @brief 写契约：0 长度合法、负长度/只读拒绝、只写设备读接口一律 -1。 */
 XQ_TEST(XIODevice, writeContract)
 {
@@ -954,8 +1000,12 @@ XQ_TEST(XIODevice, textModeWriteExpansion)
     XClassDelete((XClass*)dev);
 }
 
-/** @brief readChannelFinished：读通道随 close 结束（gaps #32 的基类发射点）。 */
-XQ_TEST(XIODevice, readChannelFinishedOnClose)
+/** @brief close 不发 readChannelFinished（对齐 Qt QIODevice::close）。
+ *  @details Qt 6.8 `QIODevice::close`（qiodevice.cpp:779-799）只发
+ *           `aboutToClose`；`readChannelFinished` 由子类在通道 EOF 时发
+ *           （QProcess::processFinished，qprocess.cpp）。本框架 2026-11-23
+ *           C2 起撤销基类代发，XProcess 仍自行发射（XProcess.c:972-977）。 */
+XQ_TEST(XIODevice, closeDoesNotEmitReadChannelFinished)
 {
     XObject* receiver;
     XAlignMemDevice* dev = XAlignMem_create("abc", 3, false);
@@ -969,14 +1019,14 @@ XQ_TEST(XIODevice, readChannelFinishedOnClose)
     XQ_CHECK(XIODevice_open_base((XIODevice*)dev, XIODevice_ReadOnly));
     XQ_EQ_I64(XIODevice_readChannelCount((XIODevice*)dev), 1);
     XIODevice_close_base((XIODevice*)dev);
-    XQ_EQ_I64(s_readChannelFinished, 1);
-    XIODevice_close_base((XIODevice*)dev);          /* 已关闭：不重复发 */
-    XQ_EQ_I64(s_readChannelFinished, 1);
+    XQ_EQ_I64(s_readChannelFinished, 0);          /* Qt 语义：基类 close 不发 */
+    XIODevice_close_base((XIODevice*)dev);
+    XQ_EQ_I64(s_readChannelFinished, 0);
 
-    /* 只写设备打开时没有读通道 ⇒ close 不发 */
+    /* 只写设备打开时同样不发（关闭路径完全不发该信号）。 */
     XQ_CHECK(XIODevice_open_base((XIODevice*)dev, XIODevice_WriteOnly));
     XIODevice_close_base((XIODevice*)dev);
-    XQ_EQ_I64(s_readChannelFinished, 1);
+    XQ_EQ_I64(s_readChannelFinished, 0);
 
     XClassDelete((XClass*)receiver);
     XClassDelete((XClass*)dev);
@@ -1086,6 +1136,299 @@ XQ_TEST(XIODevice, socketVtableStructure)
 
     XClassDelete((XClass*)sock);
     XClassDelete((XClass*)plain);
+}
+#endif /* XIO_ALIGN_HAS_SOCKET */
+
+/* ==================== 套接字断开：readChannelFinished 时序 ==================== */
+#if XIO_ALIGN_HAS_SOCKET
+/*
+ * Qt 6.8 口径（qabstractsocket.cpp:2678-2684，`disconnectFromHost`）：
+ *     d->state = UnconnectedState;
+ *     emit stateChanged(d->state);
+ *     emit readChannelFinished();          // we got an EOF
+ *     if (previousState == Connected || previousState == Closing)
+ *         emit disconnected();
+ * 即 **readChannelFinished 先于 disconnected，且每条断开路径恰好一次**。
+ * 本仓的显式 `disconnectFromHost`/`close`/`abort` 与远端 FIN（读 0 字节、
+ * SOCK_CLOSE 事件）都收口在 `XAbstractSocket_setSocketState` 的
+ * UnconnectedState 分支（XAbstractSocket.c:653-684），因此两条路径各用一条
+ * 真回环连接的用例分别锁定，判据是**计数 + 顺序**（不是「发过就算」）。
+ */
+
+static int s_sockRcfCount = 0;              /**< 客户端 readChannelFinished 计数。 */
+static int s_sockDiscCount = 0;             /**< 客户端 disconnected 计数。 */
+static char s_sockSignalOrder[8];           /**< 信号顺序日志（'R'=readChannelFinished，'D'=disconnected）。 */
+
+static void xio_resetSockSignalLog(void)
+{
+    s_sockRcfCount = 0;
+    s_sockDiscCount = 0;
+    s_sockSignalOrder[0] = '\0';
+}
+
+static void xio_appendSockSignalLog(char c)
+{
+    size_t n = strlen(s_sockSignalOrder);
+    if (n + 1 < sizeof(s_sockSignalOrder)) {
+        s_sockSignalOrder[n] = c;
+        s_sockSignalOrder[n + 1] = '\0';
+    }
+}
+
+static void xio_onSockReadChannelFinished(XObject* receiver, XVarList* args)
+{
+    (void)receiver; (void)args;
+    ++s_sockRcfCount;
+    xio_appendSockSignalLog('R');
+}
+
+static void xio_onSockDisconnected(XObject* receiver, XVarList* args)
+{
+    (void)receiver; (void)args;
+    ++s_sockDiscCount;
+    xio_appendSockSignalLog('D');
+}
+
+/** @brief 抽事件 ms 毫秒（真实套接字事件由平台后端投递）。 */
+static void xio_pumpEvents(int ms)
+{
+    uint64_t start = XDateTime_currentMSecsSinceEpoch();
+    while (XDateTime_currentMSecsSinceEpoch() - start < (uint64_t)ms) {
+        (void)XCoreApplication_processEvents(XEventLoop_AllEvents);
+        XThread_msleep(2);
+    }
+}
+
+/** @brief 收尾：关两端 + 延迟释放 + 抽事件（失败路径也必须调用，避免残留污染下一条用例）。 */
+static void xio_teardownPair(XTcpServer* server, XTcpSocket* cli, XTcpSocket* srv)
+{
+    if (srv) {
+        XIODevice_close_base((XIODevice*)srv);
+        XTcpSocket_deleteLater((XObject*)srv);
+    }
+    if (cli) {
+        if (XAbstractSocket_state((XAbstractSocket*)cli) != XAbstractSocket_UnconnectedState)
+            XAbstractSocket_disconnectFromHost_base((XAbstractSocket*)cli);
+        XTcpSocket_deleteLater((XObject*)cli);
+    }
+    if (server) {
+        XTcpServer_close(server);
+        XTcpServer_deleteLater((XObject*)server);
+    }
+    xio_pumpEvents(50);
+    (void)XCoreApplication_sendPostedEvents(NULL, XEVENT_TYPE_DEFERRED_DELETE);
+}
+
+/** @brief 建立一对真回环连接：本机监听（端口系统分配，禁写死）+ 连上 + accept。
+ *  @return 成功 true；失败时出参可能是部分有效指针，统一交给 xio_teardownPair。 */
+static bool xio_makePair(XTcpServer** outServer, XTcpSocket** outCli, XTcpSocket** outSrv)
+{
+    XTcpServer* server;
+    XTcpSocket* cli;
+    uint64_t start;
+
+    *outServer = NULL;
+    *outCli = NULL;
+    *outSrv = NULL;
+
+    server = XTcpServer_create();
+    if (!server) return false;
+    *outServer = server;
+    if (!XTcpServer_listen(server, NULL, 0)) return false;
+
+    cli = XTcpSocket_create();
+    if (!cli) return false;
+    *outCli = cli;
+    XTcpSocket_connectToHost_base((XAbstractSocket*)cli, "127.0.0.1",
+                                  XTcpServer_serverPort(server),
+                                  XIODevice_ReadWrite,
+                                  XAbstractSocket_AnyIPProtocol);
+    start = XDateTime_currentMSecsSinceEpoch();
+    while (XAbstractSocket_state((XAbstractSocket*)cli) != XAbstractSocket_ConnectedState
+           && XDateTime_currentMSecsSinceEpoch() - start < 3000) {
+        (void)XCoreApplication_processEvents(XEventLoop_AllEvents);
+        XThread_msleep(2);
+    }
+    if (XAbstractSocket_state((XAbstractSocket*)cli) != XAbstractSocket_ConnectedState)
+        return false;
+
+    start = XDateTime_currentMSecsSinceEpoch();
+    while (!XTcpServer_hasPendingConnections_base(server)
+           && XDateTime_currentMSecsSinceEpoch() - start < 2000) {
+        (void)XCoreApplication_processEvents(XEventLoop_AllEvents);
+        XThread_msleep(2);
+    }
+    *outSrv = XTcpServer_nextPendingConnection_base(server);
+    return (*outSrv != NULL);
+}
+
+/**
+ * @brief 显式 disconnectFromHost：readChannelFinished 先于 disconnected 且各一次。
+ * @details Qt 6.8 `QAbstractSocket::disconnectFromHost`（qabstractsocket.cpp:2678-2684）：
+ *          置 UnconnectedState 并发 stateChanged 后，**先** `emit readChannelFinished()`
+ *          （源码原注 "we got an EOF"），**再** `emit disconnected()`。
+ *          修复前本仓只在 Unconnected 分支发 disconnected，readChannelFinished
+ *          在套接字上永不发射（`XAbstractSocket.c:1030`/`:1994` 的注释只是设计意图）。
+ *          「已 Unconnected 再断不得重发」同时锁幂等（Qt 在该状态直接 return）。
+ */
+XQ_TEST(XAbstractSocket, readChannelFinishedOnDisconnectFromHost)
+{
+    XTcpServer* server = NULL;
+    XTcpSocket* cli = NULL;
+    XTcpSocket* srv = NULL;
+    XObject* receiver;
+
+    if (!xio_makePair(&server, &cli, &srv)) {
+        xq_fail_simple("xio_makePair() == true", __FILE__, __LINE__);
+        xio_teardownPair(server, cli, srv);
+        return;
+    }
+    receiver = XObject_create();
+    XQ_REQUIRE(receiver != NULL);
+
+    xio_resetSockSignalLog();
+    XQ_CHECK_PTR(XObject_connect((XObject*)cli,
+                                 XSignal(XIODevice_readChannelFinished_signal),
+                                 receiver, xio_onSockReadChannelFinished,
+                                 XConnectionType_Direct));
+    XQ_CHECK_PTR(XObject_connect((XObject*)cli,
+                                 XSignal(XAbstractSocket_disconnected_signal),
+                                 receiver, xio_onSockDisconnected,
+                                 XConnectionType_Direct));
+
+    XAbstractSocket_disconnectFromHost_base((XAbstractSocket*)cli);
+    /* Qt：无待写数据 ⇒ 立即断开（状态同步落到 Unconnected）。后端若把连接
+     * 握手算作在途写而走延迟断开，用 waitForDisconnected 收尾——断言口径
+     * 不变（仍只允许一次发射，且顺序 RD）。 */
+    if (XAbstractSocket_state((XAbstractSocket*)cli) != XAbstractSocket_UnconnectedState)
+        (void)XAbstractSocket_waitForDisconnected_base((XAbstractSocket*)cli, 1000);
+
+    XQ_EQ_I64(XAbstractSocket_state((XAbstractSocket*)cli),
+              XAbstractSocket_UnconnectedState);
+    XQ_EQ_I64(s_sockRcfCount, 1);          /* 恰好一次（不漏、不重） */
+    XQ_EQ_I64(s_sockDiscCount, 1);
+    /* 顺序锁：readChannelFinished 必须早于 disconnected（"RD"，Qt 原文顺序）。 */
+    XQ_CHECK_MSG(strcmp(s_sockSignalOrder, "RD") == 0,
+                 "信号顺序应为 \"RD\"，实测 \"%s\"", s_sockSignalOrder);
+
+    /* 幂等：已 Unconnected 再断不得重发（Qt: state==Unconnected 直接 return）。 */
+    XAbstractSocket_disconnectFromHost_base((XAbstractSocket*)cli);
+    XQ_EQ_I64(s_sockRcfCount, 1);
+    XQ_EQ_I64(s_sockDiscCount, 1);
+
+    xio_teardownPair(server, cli, srv);
+    XClassDelete((XClass*)receiver);
+}
+
+/**
+ * @brief 远端 FIN：对端优雅关闭时同样恰好一次 readChannelFinished，且在 disconnected 之前。
+ * @details Qt 的远端关闭链：`QAbstractSocketPrivate::readFromSocket()` 读到 0 字节
+ *          ⇒ 报 RemoteHostClosedError 且 `resetSocketLayer()` 返回 false
+ *          ⇒ `canReadNotification()` 调 `q->disconnectFromHost()`
+ *          （qabstractsocket.cpp:615-620 / :1195-1201），因此最终仍走
+ *          qabstractsocket.cpp:2678-2684 的顺序（readChannelFinished → disconnected）。
+ *          本仓对应路径是 SOCK_ACT 的「0 字节读完成」分支
+ *          （XAbstractSocket.c:1389-1416）与 SOCK_CLOSE 事件分支（:1501-1544），
+ *          两者都 `XAbstractSocket_setSocketState(Unconnected)` 收口。
+ * @note 服务端**一个字节都不发**就关（无未读数据 ⇒ 真 FIN，非 RST），
+ *       与 XSocketStallTest 的 T1 优雅 FIN 用例同构造。
+ */
+XQ_TEST(XAbstractSocket, readChannelFinishedOnRemoteFin)
+{
+    XTcpServer* server = NULL;
+    XTcpSocket* cli = NULL;
+    XTcpSocket* srv = NULL;
+    XObject* receiver;
+    uint64_t start;
+
+    if (!xio_makePair(&server, &cli, &srv)) {
+        xq_fail_simple("xio_makePair() == true", __FILE__, __LINE__);
+        xio_teardownPair(server, cli, srv);
+        return;
+    }
+    receiver = XObject_create();
+    XQ_REQUIRE(receiver != NULL);
+
+    xio_resetSockSignalLog();
+    XQ_CHECK_PTR(XObject_connect((XObject*)cli,
+                                 XSignal(XIODevice_readChannelFinished_signal),
+                                 receiver, xio_onSockReadChannelFinished,
+                                 XConnectionType_Direct));
+    XQ_CHECK_PTR(XObject_connect((XObject*)cli,
+                                 XSignal(XAbstractSocket_disconnected_signal),
+                                 receiver, xio_onSockDisconnected,
+                                 XConnectionType_Direct));
+
+    /* 对端优雅关闭（FIN）：客户端应读到 0 字节并转 Unconnected。 */
+    XIODevice_close_base((XIODevice*)srv);
+    XTcpSocket_deleteLater((XObject*)srv);
+    srv = NULL;
+
+    start = XDateTime_currentMSecsSinceEpoch();
+    while (XAbstractSocket_state((XAbstractSocket*)cli) != XAbstractSocket_UnconnectedState
+           && XDateTime_currentMSecsSinceEpoch() - start < 1500) {
+        (void)XCoreApplication_processEvents(XEventLoop_AllEvents);
+        XThread_msleep(2);
+    }
+
+    XQ_EQ_I64(XAbstractSocket_state((XAbstractSocket*)cli),
+              XAbstractSocket_UnconnectedState);
+    XQ_EQ_I64(s_sockRcfCount, 1);
+    XQ_EQ_I64(s_sockDiscCount, 1);
+    XQ_CHECK_MSG(strcmp(s_sockSignalOrder, "RD") == 0,
+                 "信号顺序应为 \"RD\"，实测 \"%s\"", s_sockSignalOrder);
+
+    xio_teardownPair(server, cli, srv);
+    XClassDelete((XClass*)receiver);
+}
+
+/**
+ * @brief 连接失败/解析失败不得发 readChannelFinished（只真实断开才发）。
+ * @details Qt 全文件唯一发射点在 disconnectFromHost 收尾块
+ *          （qabstractsocket.cpp:2678-2684）；连接失败分支 :1004-1023 只发
+ *          stateChanged + errorOccurred，不读通道、不发该信号。
+ *          S 批初版把发射放在「任意非 Unconnected → Unconnected」统一收口，
+ *          连接失败/主机解析失败也发（终审 high 发现）；本用例按 oldState
+ *          门控锁住：HostLookup/Connecting 直落 Unconnected ⇒ 0 次；
+ *          Connected 再断 ⇒ 1 次。
+ */
+XQ_TEST(XAbstractSocket, readChannelFinishedOnlyAfterConnected)
+{
+    XTcpSocket* sock = XTcpSocket_create();
+    XObject* receiver;
+    XQ_REQUIRE(sock != NULL);
+    receiver = XObject_create();
+    XQ_REQUIRE(receiver != NULL);
+
+    xio_resetSockSignalLog();
+    XQ_CHECK_PTR(XObject_connect((XObject*)sock,
+                                 XSignal(XIODevice_readChannelFinished_signal),
+                                 receiver, xio_onSockReadChannelFinished,
+                                 XConnectionType_Direct));
+
+    /* 主机解析失败：HostLookup → Unconnected（Qt 不发）。 */
+    XAbstractSocket_setSocketState((XAbstractSocket*)sock,
+                                   XAbstractSocket_HostLookupState);
+    XAbstractSocket_setSocketState((XAbstractSocket*)sock,
+                                   XAbstractSocket_UnconnectedState);
+    XQ_EQ_I64(s_sockRcfCount, 0);
+
+    /* 连接失败：Connecting → Unconnected（Qt 不发）。 */
+    XAbstractSocket_setSocketState((XAbstractSocket*)sock,
+                                   XAbstractSocket_ConnectingState);
+    XAbstractSocket_setSocketState((XAbstractSocket*)sock,
+                                   XAbstractSocket_UnconnectedState);
+    XQ_EQ_I64(s_sockRcfCount, 0);
+
+    /* 真实断开：Connected → Unconnected（Qt 发一次）。 */
+    XAbstractSocket_setSocketState((XAbstractSocket*)sock,
+                                   XAbstractSocket_ConnectedState);
+    XAbstractSocket_setSocketState((XAbstractSocket*)sock,
+                                   XAbstractSocket_UnconnectedState);
+    XQ_EQ_I64(s_sockRcfCount, 1);
+
+    XClassDelete((XClass*)sock);
+    XClassDelete((XClass*)receiver);
 }
 #endif /* XIO_ALIGN_HAS_SOCKET */
 
@@ -1349,6 +1692,10 @@ XQ_TEST(XIODevice, emptyByteArrayContracts)
  * @details Qt 的 `QIODevice::open(OpenMode)` 没有 NotOpen 早退：它把
  *          `openMode = NotOpen` 照写并返回 true，`isOpen()` 随之为 false。
  *          修复前 X 返回 false，调用方会误判为「打开失败」。
+ * @note 〔2026-11-21 主线程订正〕本用例针对**从未打开**的设备；Qt 对**已打开**的
+ *        设备调 open(NotOpen) 同样照写状态（等于「顺手关掉」），X 此前保留
+ *        「NotOpen 时不写状态」的早退 ⇒ 已打开时 isOpen() 仍为 true，与 Qt 不同。
+ *        该分支另立用例 `openNotOpenClosesOpenDevice` 锁定。
  */
 XQ_TEST(XIODevice, openNotOpenAccepted)
 {
@@ -1361,5 +1708,95 @@ XQ_TEST(XIODevice, openNotOpenAccepted)
     XQ_EQ_I64(XIODevice_writeChannelCount((XIODevice*)dev), 0);
     /* 状态不得被部分改写（回退早退保留：NotOpen 时不碰 pos/通道数/缓冲）。 */
     XQ_EQ_I64(XIODevice_pos_base((XIODevice*)dev), 0);
+    XClassDelete((XClass*)dev);
+}
+
+/**
+ * @brief open(NotOpen) 对**已打开**的设备照写状态（Qt 同口径：等于「顺手关掉」）。
+ * @details Qt 的 `QIODevice::open(OpenMode)`（qiodevice.cpp:756-771）没有 NotOpen
+ *          早退：它把 `openMode = NotOpen` 照写、随后 `pos = 0`、清读写缓冲、
+ *          通道数归零、清 errorString ⇒ 对已打开的设备调用它等于关闭。
+ *          本机 Qt 6.8.0 探针实测（已打开 → open(NotOpen)）：返回值 true、
+ *          isOpen() 1→0、openMode()→0x0、pos()→0。
+ * @note 〔2026-11-21 主线程 Qt 对齐〕X 此前保留「NotOpen 时不写状态」的早退
+ *        （XIODevice_virtual.c:89），可观察结果与 Qt 不同 ⇒ 已删除该早退。
+ */
+XQ_TEST(XIODevice, openNotOpenClosesOpenDevice)
+{
+    XAlignMemDevice* dev = XAlignMem_create("abcdef", 6, false);
+    XQ_REQUIRE(dev != NULL);
+    XQ_CHECK(XIODevice_open_base((XIODevice*)dev, XIODevice_ReadOnly));
+    XQ_CHECK(XIODevice_isOpen((XIODevice*)dev));
+    XQ_EQ_I64(XIODevice_readChannelCount((XIODevice*)dev), 1);
+
+    XQ_CHECK(XIODevice_open_base((XIODevice*)dev, XIODevice_NotOpen));
+    XQ_CHECK(!XIODevice_isOpen((XIODevice*)dev));
+    XQ_EQ_I64(XIODevice_openMode((XIODevice*)dev), XIODevice_NotOpen);
+    XQ_EQ_I64(XIODevice_pos_base((XIODevice*)dev), 0);
+    XQ_EQ_I64(XIODevice_readChannelCount((XIODevice*)dev), 0);
+    XQ_EQ_I64(XIODevice_writeChannelCount((XIODevice*)dev), 0);
+    XClassDelete((XClass*)dev);
+}
+
+/**
+ * @brief atEnd：顺序设备事务中「已被事务消费、仍留在环里」的字节视为空（Qt 同口径）。
+ * @details Qt 的 `QIODevice::atEnd()`（qiodevice.cpp:910-920）= `openMode==NotOpen ||
+ *          (d->isBufferEmpty() && bytesAvailable()==0)`，而 `isBufferEmpty()`
+ *          （qiodevice_p.h:125-129）带**顺序设备事务分支**：`transactionStarted &&
+ *          isSequential() && transactionPos == buffer.size()` ⇒ 视为空。
+ * @note 〔2026-11-21 主线程 Qt 对齐〕X 此前只看 `bufferedBytes > 0`，事务中会把
+ *        已消费字节算成有缓冲 ⇒ atEnd 返回 false（Qt 此时为 true）；框架内已有同口径的
+ *        `XIODevicePrivate_isBufferEmpty`（XIODevicePrivate.c:395-406）却未被 atEnd 使用。
+ */
+XQ_TEST(XIODevice, atEndSequentialTransaction)
+{
+    char b[8];
+    XAlignMemDevice* dev = XAlignMem_create("abcdef", 6, true);
+    XQ_REQUIRE(dev != NULL);
+    XQ_CHECK(XIODevice_open_base((XIODevice*)dev, XIODevice_ReadOnly));
+
+    XIODevice_startTransaction((XIODevice*)dev);
+    XQ_EQ_I64(XIODevice_read_1((XIODevice*)dev, b, 6), 6);
+    XQ_CHECK(memcmp(b, "abcdef", 6) == 0);
+    /* 事务中已读满：Qt 判 atEnd 为 true（事务分支视残留为已消费） */
+    XQ_CHECK(XIODevice_atEnd_base((XIODevice*)dev));
+    XIODevice_commitTransaction((XIODevice*)dev);
+    XQ_CHECK(XIODevice_atEnd_base((XIODevice*)dev));
+    XClassDelete((XClass*)dev);
+}
+
+/**
+ * @brief ungetChar 的位置回退每次只退一格（Qt 同口径），且 pos 为 0 时仍照退。
+ * @details Qt 的 `QIODevice::ungetChar`（qiodevice.cpp:1786-1803）在非顺序设备上
+ *          **无条件** `--d->pos`（pos 为 0 时退到 -1；Qt 6.8 探针：pos() 返回 -1、
+ *          bytesAvailable() 返回 1）。
+ * @note 〔2026-11-21 主线程 Qt 对齐〕两处偏差已修：① 旧实现的 `d->pos > 0` 闸让
+ *        pos 停在 0（pos() 可观察值与 Qt 不同）；② 旧实现「unget 栈满退到环首」分支
+ *        与调用方**各退一次** ⇒ 位置双减。本用例用「栈满(64) + pos>0」构造双减场景。
+ */
+XQ_TEST(XIODevice, ungetCharPositionParity)
+{
+    char b[80];
+    int i;
+    /* 72 字节：读满 → 退 64 次填满 unget 栈 → 第 65 次走「退到环首」分支，
+       此时 pos 仍为 8（>0）⇒ 旧实现会双减。 */
+    XAlignMemDevice* dev = XAlignMem_create(
+        "0123456789abcdefghijklmnopqrstuvwxyz"
+        "0123456789abcdefghijklmnopqrstuvwxyz"
+        "0123456789abcdefghijklmnopqrstuvwxyz", 72, false);
+    XQ_REQUIRE(dev != NULL);
+    XQ_CHECK(XIODevice_open_base((XIODevice*)dev, XIODevice_ReadOnly));
+    XQ_EQ_I64(XIODevice_read_1((XIODevice*)dev, b, 72), 72);
+    XQ_EQ_I64(XIODevice_pos_base((XIODevice*)dev), 72);
+
+    for (i = 0; i < 64; ++i)
+        XIODevice_ungetChar((XIODevice*)dev, b[i]);
+    XQ_EQ_I64(XIODevice_pos_base((XIODevice*)dev), 8);      /* 64 次各退一格 */
+
+    /* 第 65 次：unget 栈已满（XIODevice_UngetCapacity=64）⇒ 走「退到环首」分支，
+       位置**仍只退一格**（旧实现两处各退一次 ⇒ pos=6）。 */
+    XIODevice_ungetChar((XIODevice*)dev, b[0]);
+    XQ_EQ_I64(XIODevice_pos_base((XIODevice*)dev), 7);
+
     XClassDelete((XClass*)dev);
 }

@@ -448,9 +448,9 @@ void XSignalBlocker_dtor(XSignalBlocker* self);
  * @param self 目标对象指针
  * @param interval 定时器间隔（毫秒）；0 合法，表示"尽快触发"
  * @param timerType 定时器精度类型
- * @return 定时器 ID；失败返回 XTIMER_INVALID_ID（即 **-1**：XTimerId 就是
- *         XFd，fd 池索引从 0 起、0 是合法定时器 id，XFD_INVALID 同为 -1；
- *         Qt 的 TimerId::Invalid=0 无法照搬，除非给 fd 表永久保留 0 号槽）
+ * @return 定时器 ID；失败返回 XTIMER_INVALID_ID（**0**，对齐 Qt
+ *         QObject::startTimer 的失败哨兵 0；2026-11-23 C7 起 XFd 句柄从 1
+ *         起，0 不再可能是合法 id——fd 表 0 号槽永久不用）
  * @note 对齐 Qt 6.8（本机实测）：
  *       ① `startTimer(0)` 返回**合法 ID**（Qt 实测 id=1）；X 的调度器以纳秒
  *          为单位且拒绝 0（`XAbstractEventDispatcher.c` 的
@@ -470,7 +470,7 @@ XTimerId XObject_startTimer(XObject* self, uint64_t interval, XTimerType timerTy
  * @param self 目标对象指针
  * @param interval_ns 定时器间隔（纳秒）；0 合法，表示"尽快触发"
  * @param timerType 定时器精度类型
- * @return 定时器 ID；失败返回 XTIMER_INVALID_ID（即 -1，口径同
+ * @return 定时器 ID；失败返回 XTIMER_INVALID_ID（0，口径同
  *         XObject_startTimer）
  * @note 跨线程调用与 0 间隔语义同 XObject_startTimer（见其说明）。
  */

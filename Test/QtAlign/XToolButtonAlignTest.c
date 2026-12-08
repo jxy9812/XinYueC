@@ -12,6 +12,12 @@
  *             - setDefaultAction 把动作的 text/checkable/checked/enabled
  *               镜像到按钮（qtoolbutton.cpp:913-955；探针 e0：
  *               checkable=1、checked=0）；
+ *             - triggered(XAction*) 对按钮动作列表中的**任意**动作转发
+ *               （不限于默认动作）：actionEvent 在 ActionAdded 时为每个
+ *               动作连 QAction::triggered（qtoolbutton.cpp:430-445），
+ *               onActionTriggered 发按钮 triggered(action)
+ *               （qtoolbutton.cpp:486-491）；探针：addAction(extra) 后
+ *               extra.trigger() 发 QToolButton::triggered(&extra)；
  *             - 点击时由 nextCheckState 触发动作（qtoolbutton.cpp:983-990），
  *               动作承担状态翻转；信号顺序（探针 e）：
  *               button.pressed → button.toggled → action.toggled →
@@ -49,6 +55,8 @@
 #include "XStyle.h"
 #include "XStyleOption.h"
 #include "XMenu.h"
+#include "XVector.h" /* [2026-11-22 矩阵 2536] XWidget_actions 值拷贝遍历。 */
+#include "XFont.h"   /* QAction::font / QToolButton 字体镜像（qtoolbutton.cpp:952）。 */
 #if XTOOLBAR_ON
 #include "XToolBar.h" /* P0-64：工具栏内的构造缺省值断言。 */
 #endif
@@ -61,6 +69,8 @@ static int g_xtbOrderLen;
 static int g_xtbTriggered;
 static const XAction* g_xtbLastAction;
 static int g_xtbActionToggled;
+/** @brief 动作 changed 计数（QAction::setFont 的唯一的 changed 通知点）。 */
+static int g_xtbActionChanged;
 
 static void xtb_reset(void)
 {
@@ -69,6 +79,7 @@ static void xtb_reset(void)
     g_xtbTriggered = 0;
     g_xtbLastAction = NULL;
     g_xtbActionToggled = 0;
+    g_xtbActionChanged = 0;
 }
 
 static void xtb_push(char tag)
@@ -125,6 +136,13 @@ static void xtb_actionToggledSlot(XObject* receiver, XVarList* args)
     xtb_push('o');
 }
 
+static void xtb_actionChangedSlot(XObject* receiver, XVarList* args)
+{
+    (void)receiver;
+    (void)args;
+    ++g_xtbActionChanged;
+}
+
 /** @brief 接满按钮四路信号 + triggered 转发 + 动作 toggled。 */
 static void xtb_hook(XToolButton* button, XAction* action)
 {
@@ -162,6 +180,30 @@ static const char* xtb_text(const XToolButton* button)
     const char* utf8 = text ? XString_toUtf8(text) : NULL;
 
     return utf8 ? utf8 : "";
+}
+
+/** @brief 动作是否在按钮自身动作列表中（XWidget_actions 返回新建值拷贝）。 */
+static bool xtb_hasAction(const XToolButton* button, const XAction* action)
+{
+    XVector* actions;
+    size_t i;
+    size_t n;
+    bool found = false;
+
+    if (!button || !action)
+        return false;
+    actions = XWidget_actions((const XWidget*)button);
+    if (!actions)
+        return false;
+    n = XVector_size(actions);
+    for (i = 0; i < n; ++i) {
+        if (XVector_At_Base(actions, (int64_t)i, XAction*) == action) {
+            found = true;
+            break;
+        }
+    }
+    XClassDelete((XClass*)actions);
+    return found;
 }
 
 /* ==================== ① 构造默认值 + 属性往返 ==================== */
@@ -533,4 +575,326 @@ XQ_TEST(XToolButton, defaultActionMirrorsIconTextTipsAndPopupMode)
     XClassDelete((XClass*)host); /* button 随父释放。 */
 }
 
+/* ==================== ⑥ 任意动作 triggered 转发（矩阵 2536） ==========
+ * Qt 6.8 QToolButton::actionEvent（qtoolbutton.cpp:430-445）在 ActionAdded
+ * 时对**每个**加入按钮的动作连接 QAction::triggered，
+ * QToolButtonPrivate::onActionTriggered（qtoolbutton.cpp:486-491）再发
+ * QToolButton::triggered(action)。本机 Qt 6.8 探针实测：addAction(extra)
+ * 后 extra.trigger() 发出 QToolButton::triggered(&extra)。
+ * 旧口径「只转发默认动作」由本用例迁移（XToolButton.c 原
+ * toolbutton_actionTriggeredSlot 只看 m_defaultAction）。
+ */
+XQ_TEST(XToolButton, forwardsTriggeredForAnyActionInList)
+{
+    XWidget* host = XWidget_create(NULL, 0);
+    XToolButton* button;
+    XAction* defaultAction;
+    XAction* extra;
+    XAction* removedDefault;
+
+    XQ_REQUIRE(host != NULL);
+    XWidget_resize(host, 240, 160);
+    button = XToolButton_create(host, 0);
+    XQ_REQUIRE(button != NULL);
+    XWidget_setGeometry((XWidget*)button, 0, 0, 80, 24);
+    defaultAction = XAction_create();
+    extra = XAction_create();
+    removedDefault = XAction_create();
+    XQ_REQUIRE(defaultAction != NULL && extra != NULL &&
+               removedDefault != NULL);
+    XAction_setText_2(defaultAction, "默认");
+    XAction_setText_2(extra, "附加");
+    XAction_setText_2(removedDefault, "待移除默认");
+    xtb_hook(button, NULL);
+
+    /* setDefaultAction 把默认动作加入按钮动作列表
+     * （qtoolbutton.cpp:923-924 `if (!actions().contains(action)) addAction`）。 */
+    XToolButton_setDefaultAction(button, defaultAction);
+    XQ_CHECK_MSG(xtb_hasAction(button, defaultAction),
+                 "setDefaultAction 把动作放进 XWidget_actions");
+
+    /* 非默认动作同样转发：ACTION_ADDED 时为任意动作连 triggered。 */
+    XWidget_addAction((XWidget*)button, extra);
+    XQ_CHECK(xtb_hasAction(button, extra));
+    xtb_reset();
+    XAction_trigger(extra);
+    XQ_EQ_I64(g_xtbTriggered, 1);
+    XQ_CHECK(g_xtbLastAction == extra);
+
+    /* 默认动作触发仍 +1（不因新增动作被顶掉）。 */
+    xtb_reset();
+    XAction_trigger(defaultAction);
+    XQ_EQ_I64(g_xtbTriggered, 1);
+    XQ_CHECK(g_xtbLastAction == defaultAction);
+
+    /* removeAction 后旧连接必须断开：触发不再轮到。 */
+    XWidget_removeAction((XWidget*)button, extra);
+    XQ_CHECK(!xtb_hasAction(button, extra));
+    xtb_reset();
+    XAction_trigger(extra);
+    XQ_EQ_I64(g_xtbTriggered, 0);
+    XQ_CHECK(g_xtbLastAction == NULL);
+
+    /* 重插后仅 +1（Unique 去重锁：不得残留双连接）。 */
+    XWidget_addAction((XWidget*)button, extra);
+    xtb_reset();
+    XAction_trigger(extra);
+    XQ_EQ_I64(g_xtbTriggered, 1);
+    XQ_CHECK(g_xtbLastAction == extra);
+    xtb_reset();
+    XAction_trigger(extra);
+    XQ_EQ_I64(g_xtbTriggered, 1);
+
+    /* 默认动作被移除 ⇒ defaultAction 置空、连接断开（qtoolbutton.cpp:
+     * 437-443 `if (d->defaultAction == action) d->defaultAction = nullptr;
+     * action->disconnect(this);`）。 */
+    XToolButton_setDefaultAction(button, removedDefault);
+    XQ_CHECK(XToolButton_defaultAction(button) == removedDefault);
+    XWidget_removeAction((XWidget*)button, removedDefault);
+    XQ_CHECK_MSG(XToolButton_defaultAction(button) == NULL,
+                 "默认动作被移除 ⇒ defaultAction 置空");
+    xtb_reset();
+    XAction_trigger(removedDefault);
+    XQ_EQ_I64(g_xtbTriggered, 0);
+
+    XClassDelete((XClass*)removedDefault);
+    XClassDelete((XClass*)extra);
+    XClassDelete((XClass*)defaultAction);
+    XClassDelete((XClass*)host);
+}
+
+/* ==================== ⑦ 动作字体属性（QAction::font / fontSet） ==========
+ * Qt 6.8 依据：
+ *   - `Q_PROPERTY(QFont font READ font WRITE setFont NOTIFY changed)`
+ *     （qaction.h:44）、`void setFont(const QFont &font); QFont font() const;`
+ *     （qaction.h:160-161）；
+ *   - `QAction::setFont`：`if (d->font == font) return;` **先于**
+ *     `d->fontSet = true;`，随后 `sendDataChanged()`（qaction.cpp:426-435）；
+ *   - `QAction::font` 返回 `d->font` 值拷贝（qaction.cpp:437-441）；
+ *   - `fontSet` 是私有位（qaction_p.h:82），QToolButton 据此决定镜像
+ *     （qtoolbutton.cpp:952-953）⇒ 本库以 XAction_isFontSet 公开同一判据。
+ */
+XQ_TEST(XAction, fontPropertySemantics)
+{
+    XAction* action = XAction_create();
+    XAction* copy;
+    XAction* moved;
+    XFont def;
+    XFont probe;
+    XFont got;
+    XFont zero;
+
+    XQ_REQUIRE(action != NULL);
+    XObject_connect((XObject*)action, XSignal(XAction_changed_signal),
+                      (XObject*)action, xtb_actionChangedSlot,
+                      XConnectionType_Direct);
+    xtb_reset();
+
+    /* 缺省：未显式设置；font() 与缺省构造字体等价（qaction.cpp:422
+     * 「By default, this property contains the application's default font」）。 */
+    XQ_CHECK_MSG(!XAction_isFontSet(action), "新动作 fontSet 为 false");
+    XFont_init(&def);
+    got = XAction_font(action);
+    XQ_CHECK_MSG(XFont_equals(&got, &def), "未 setFont 时 font() 是缺省构造");
+    XClassDeinit((XClass*)&got);
+    XClassDeinit((XClass*)&def);
+
+    /* 同值早退（Qt 怪癖）：传入与当前值相同的字体 ⇒ **不置** fontSet、
+     * 不发 changed——因为 qaction.cpp:429-430 的早退在 `fontSet = true`
+     * 之前。此前实现若先置显式位再比较，工具栏按钮会被「缺省字体的
+     * 动作」无意义地覆盖一次。 */
+    XFont_init(&probe);
+    XAction_setFont(action, &probe);
+    XQ_CHECK_MSG(!XAction_isFontSet(action), "同值 setFont 不置 fontSet");
+    XQ_EQ_I64(g_xtbActionChanged, 0);
+
+    /* 真正变化：置 fontSet + 恰一次 changed + font() 反映新值。 */
+    XFont_setFamily(&probe, "XTbActionFontFamily");
+    XFont_setPointSize(&probe, 33);
+    XAction_setFont(action, &probe);
+    XQ_CHECK_MSG(XAction_isFontSet(action), "变化后 fontSet 置位");
+    XQ_EQ_I64(g_xtbActionChanged, 1);
+    got = XAction_font(action);
+    XQ_EQ_STR(XFont_family(&got), "XTbActionFontFamily");
+    XQ_EQ_I64(XFont_pointSize(&got), 33);
+    /* 深拷贝契约（同 XWidget_font）：改副本不得回写动作。 */
+    XFont_setPointSize(&got, 7);
+    XClassDeinit((XClass*)&got);
+    got = XAction_font(action);
+    XQ_EQ_I64(XFont_pointSize(&got), 33);
+    XClassDeinit((XClass*)&got);
+
+    /* 再设同值：早退，changed 不再涨，fontSet 保持。 */
+    XAction_setFont(action, &probe);
+    XQ_EQ_I64(g_xtbActionChanged, 1);
+    XQ_CHECK(XAction_isFontSet(action));
+    /* NULL 入口防御性早退（Qt 无此重载；本库 const XFont* 形态需要）。 */
+    XAction_setFont(action, NULL);
+    XQ_EQ_I64(g_xtbActionChanged, 1);
+
+    /* 拷贝：字体与显式位都属属性值域（XAction_create_copy）。 */
+    copy = XAction_create_copy(action);
+    XQ_REQUIRE(copy != NULL);
+    XQ_CHECK_MSG(XAction_isFontSet(copy), "拷贝保留 fontSet");
+    got = XAction_font(copy);
+    XQ_EQ_STR(XFont_family(&got), "XTbActionFontFamily");
+    XQ_EQ_I64(XFont_pointSize(&got), 33);
+    XClassDeinit((XClass*)&got);
+
+    /* 移动：资源转移，源复位为缺省字体且 fontSet 清位。 */
+    moved = XAction_create_move(action);
+    XQ_REQUIRE(moved != NULL);
+    XQ_CHECK(XAction_isFontSet(moved));
+    XQ_CHECK_MSG(!XAction_isFontSet(action), "移动后源 fontSet 复位");
+    got = XAction_font(moved);
+    XQ_EQ_STR(XFont_family(&got), "XTbActionFontFamily");
+    XQ_EQ_I64(XFont_pointSize(&got), 33);
+    XClassDeinit((XClass*)&got);
+    XFont_init(&zero);
+    got = XAction_font(action);
+    XQ_CHECK_MSG(XFont_equals(&got, &zero), "移动后源字体复位为缺省");
+    XClassDeinit((XClass*)&got);
+    XClassDeinit((XClass*)&zero);
+
+    XClassDeinit((XClass*)&probe);
+    XClassDelete((XClass*)moved);
+    XClassDelete((XClass*)copy);
+    XClassDelete((XClass*)action); /* create_move 不释放源，调用方拥有。 */
+}
+
+/* ==================== ⑧ 默认动作字体镜像（QToolButton::setDefaultAction） ==
+ * Qt 6.8 依据（qtoolbutton.cpp:952-953）：
+ *   `if (action->d_func()->fontSet)`
+ *   `    setFont(action->font());`
+ * ——① 动作**显式** setFont 过 ⇒ 按钮字体跟随；
+ *    ② 动作没有 font（fontSet=false）⇒ **不动**按钮自有字体（Qt 没有
+ *       「恢复缺省字体」分支）；
+ *    ③ 解除默认动作（setDefaultAction(nullptr)）在 `if (!action) return;`
+ *       处提前返回，字体同样不动；
+ *    ④ 动作后设 setFont 也生效：QAction::setFont 发 changed ⇒
+ *       ActionChanged ⇒ Qt 重跑 setDefaultAction（qtoolbutton.cpp:435-437），
+ *       本库对应 toolbutton_actionChangedSlot 重调镜像函数。
+ */
+XQ_TEST(XToolButton, defaultActionFontMirror)
+{
+    XWidget* host = XWidget_create(NULL, 0);
+    XToolButton* button;
+    XAction* noFont;
+    XAction* withFont;
+    XAction* anotherNoFont;
+    XFont own;
+    XFont actionFont;
+    XFont secondFont;
+    XFont got;
+
+    XQ_REQUIRE(host != NULL);
+    XWidget_resize(host, 240, 160);
+    button = XToolButton_create(host, 0);
+    XQ_REQUIRE(button != NULL);
+    XWidget_setGeometry((XWidget*)button, 0, 0, 96, 32);
+
+    /* 按钮自有字体（动作无 font 时必须原样保留）。 */
+    XFont_init(&own);
+    XFont_setFamily(&own, "XTbOwnFontFamily");
+    XFont_setPointSize(&own, 11);
+    XWidget_setFont((XWidget*)button, &own);
+
+    /* ① 动作**无** font ⇒ 不覆盖按钮自有字体。 */
+    noFont = XAction_create();
+    XQ_REQUIRE(noFont != NULL);
+    XAction_setText_2(noFont, "无字体动作");
+    XQ_CHECK(!XAction_isFontSet(noFont));
+    XToolButton_setDefaultAction(button, noFont);
+    got = XWidget_font((const XWidget*)button);
+    XQ_CHECK_MSG(XFont_equals(&got, &own),
+                 "动作无 font 时按钮自有字体不被覆盖");
+    XQ_EQ_STR(XFont_family(&got), "XTbOwnFontFamily");
+    XQ_EQ_I64(XFont_pointSize(&got), 11);
+    XClassDeinit((XClass*)&got);
+
+    /* ② 绑定后再给动作 setFont ⇒ changed 重镜像，按钮字体跟随。 */
+    XFont_init(&actionFont);
+    XFont_setFamily(&actionFont, "XTbActionFontFamily");
+    XFont_setPointSize(&actionFont, 33);
+    XAction_setFont(noFont, &actionFont);
+    got = XWidget_font((const XWidget*)button);
+    XQ_CHECK_MSG(XFont_equals(&got, &actionFont),
+                 "动作 setFont 的 changed 触发重镜像");
+    XQ_EQ_STR(XFont_family(&got), "XTbActionFontFamily");
+    XQ_EQ_I64(XFont_pointSize(&got), 33);
+    XClassDeinit((XClass*)&got);
+
+    /* ③ 动作**先**设字体再 setDefaultAction ⇒ 立即镜像
+     *    （qtoolbutton.cpp:952 的同步 setFont）。 */
+    withFont = XAction_create();
+    XQ_REQUIRE(withFont != NULL);
+    XAction_setText_2(withFont, "带字体动作");
+    XFont_init(&secondFont);
+    XFont_setFamily(&secondFont, "XTbSecondFontFamily");
+    XFont_setPointSize(&secondFont, 22);
+    XAction_setFont(withFont, &secondFont);
+    XQ_CHECK(XAction_isFontSet(withFont));
+    XToolButton_setDefaultAction(button, withFont);
+    got = XWidget_font((const XWidget*)button);
+    XQ_CHECK_MSG(XFont_equals(&got, &secondFont),
+                 "setDefaultAction 同步镜像动作字体");
+    XQ_EQ_STR(XFont_family(&got), "XTbSecondFontFamily");
+    XQ_EQ_I64(XFont_pointSize(&got), 22);
+    XClassDeinit((XClass*)&got);
+
+    /* ④ 换成**无** font 的另一个动作 ⇒ 字体保持现状（不回落、不清空）。 */
+    anotherNoFont = XAction_create();
+    XQ_REQUIRE(anotherNoFont != NULL);
+    XAction_setText_2(anotherNoFont, "又一个无字体动作");
+    XToolButton_setDefaultAction(button, anotherNoFont);
+    got = XWidget_font((const XWidget*)button);
+    XQ_CHECK_MSG(XFont_equals(&got, &secondFont),
+                 "换成无 font 的动作不覆盖/不重置按钮字体");
+    XClassDeinit((XClass*)&got);
+
+    /* ⑤ 解除默认动作 ⇒ 字体仍不变（Qt `if (!action) return;`）。 */
+    XToolButton_setDefaultAction(button, NULL);
+    XQ_CHECK(XToolButton_defaultAction(button) == NULL);
+    got = XWidget_font((const XWidget*)button);
+    XQ_CHECK_MSG(XFont_equals(&got, &secondFont),
+                 "解除默认动作不重置按钮字体");
+    XClassDeinit((XClass*)&got);
+
+    XClassDeinit((XClass*)&own);
+    XClassDeinit((XClass*)&actionFont);
+    XClassDeinit((XClass*)&secondFont);
+    XClassDelete((XClass*)anotherNoFont);
+    XClassDelete((XClass*)withFont);
+    XClassDelete((XClass*)noFont);
+    XClassDelete((XClass*)host); /* button 随父释放。 */
+}
+
 #endif /* XGUI_ON && XWIDGET_ON && XABSTRACTBUTTON_ON && XTOOLBUTTON_ON */
+
+/**
+ * @brief 菜单先销毁 ⇒ 借用指针自摘（= Qt 的 QPointer<QAction> 语义）。
+ * @details Qt 以 `QPointer<QAction> menuAction;`（qtoolbutton.cpp:53）持有
+ *          菜单动作 ⇒ 菜单先销毁时指针**自动置空**。X 侧原为裸借用指针且
+ *          无自摘 ⇒ 菜单销毁后 `menu()` 返**悬垂指针**，而弹层路径
+ *          （showMenu / 尺寸测算）会解引用它 ⇒ 用-after-free。
+ * @note 〔2026-11-21 主线程 Qt 对齐〕新增 `toolbutton_menuDestroyedSlot` +
+ *       `XToolButton_setMenu` 的 destroyed 连接后，本用例锁住该语义。
+ */
+XQ_TEST(XToolButton, menuDestroyedSelfClears)
+{
+    XWidget* host = XWidget_create(NULL, 0);
+    XToolButton* button;
+    XMenu* menu;
+
+    XQ_REQUIRE(host != NULL);
+    button = XToolButton_create(host, 0);
+    XQ_REQUIRE(button != NULL);
+    menu = XMenu_create();
+    XQ_REQUIRE(menu != NULL);
+    XToolButton_setMenu(button, menu);
+    XQ_CHECK(XToolButton_menu(button) == menu);
+    /* 菜单先销毁 ⇒ 借用指针必须自摘（Qt QPointer 语义）。 */
+    XClassDelete((XClass*)menu);
+    XQ_CHECK(XToolButton_menu(button) == NULL);
+    XClassDelete((XClass*)host);
+}

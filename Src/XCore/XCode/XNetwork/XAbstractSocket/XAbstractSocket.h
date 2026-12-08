@@ -495,6 +495,22 @@ void XAbstractSocket_setLocalAddress(XAbstractSocket* sock, const XHostAddress* 
 void XAbstractSocket_setPeerPort(XAbstractSocket* sock, uint16_t port);
 void XAbstractSocket_setPeerAddress(XAbstractSocket* sock, const XHostAddress* address);
 void XAbstractSocket_setPeerName(XAbstractSocket* sock, const char* name);
+/**
+ * @brief 写套接字状态（受保护 setter）并按状态转换发射配套信号。
+ * @details 对齐 Qt `QAbstractSocket` 的状态机：进入 ConnectedState 发
+ *          connected；进入 UnconnectedState（非自 Unconnected）的收口顺序为
+ *          **stateChanged → readChannelFinished → disconnected**——Qt 的
+ *          `disconnectFromHost`（qabstractsocket.cpp:2678-2684）在置
+ *          UnconnectedState 后先发 `readChannelFinished()`（"we got an EOF"）
+ *          再发 `disconnected()`。显式 `disconnectFromHost`/`close`/`abort`
+ *          与远端 FIN（读 0 字节/SOCK_CLOSE 事件）都经此处，故
+ *          `readChannelFinished` 对每条断开路径恰好发一次。
+ * @note 基类 `XIODevice_close` **不**发 readChannelFinished（Qt 的
+ *       `QIODevice::close` 只发 aboutToClose）；该信号由能感知 EOF 的子类
+ *       （本类与 XProcess）发射。
+ * @param sock 套接字实例（NULL 时无操作；状态未变化时直接返回）
+ * @param state 目标状态
+ */
 void XAbstractSocket_setSocketState(XAbstractSocket* sock, XAbstractSocket_SocketState state);
 /**
  * @brief 只写错误字段，不发 errorOccurred 信号。
@@ -549,6 +565,9 @@ void* XAbstractSocket_connected_signal(XAbstractSocket* sock);
  * @param sock 套接字实例（可为 NULL，此时不 emit）
  * @return 函数指针自身
  * @emits 当连接被对端关闭、本地 abort 或正常 disconnect 时触发
+ * @note Qt 6.8 的发射顺序是 `stateChanged(UnconnectedState)` →
+ *       `readChannelFinished` → `disconnected`（qabstractsocket.cpp:2678-2684）：
+ *       本信号**晚于**读通道结束信号，消费方在槽里读到的状态已是 Unconnected。
  */
 void* XAbstractSocket_disconnected_signal(XAbstractSocket* sock);
 

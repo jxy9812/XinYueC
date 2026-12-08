@@ -104,9 +104,17 @@ XVtable* XRubberBand_class_init(void)
 void XRubberBand_init(XRubberBand* self, XRubberBandShape shape,
                       XWidget* parent)
 {
+    XWidgetFlags flags = (XWidgetFlags)0;
     if (!self) return;
     XMemset(self, 0, sizeof(*self));
-    XWidget_init(&self->m_base, parent, 0);
+    /* 构造窗口类别对齐 qrubberband.cpp:97-99 第三参：
+     *   (p && p->windowType() != Qt::Desktop) ? Qt::Widget
+     *                                         : RUBBERBAND_WINDOW_TYPE
+     * RUBBERBAND_WINDOW_TYPE = Qt::ToolTip。无父（或 Desktop 父）⇒
+     * ToolTip 顶层窗；否则普通子控件（X 子件模型，与带父实测同口径）。 */
+    if (!parent || XWidget_windowType(parent) == XWindowType_Desktop)
+        flags = (XWidgetFlags)XWindowType_ToolTip;
+    XWidget_init(&self->m_base, parent, flags);
     XClassSetVtable(self, XRubberBand);
     Set_Class_Memory(self, XCLASS_DEFAULT_MEMORY_TYPE);
     Set_Class_IsHeap(self, false);

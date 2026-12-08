@@ -7,8 +7,10 @@
  *             - 持有 XTextDocument*（**借用，不拥有**——Qt 的 d->priv 同位；
  *               文档析构后光标不得再使用，isNull 防不了这一手，见 @warning）；
  *             - m_position / m_anchor：文档绝对 UTF-8 字节位置（文档口径：
- *               每块文本字节 + 1 个块分隔符；合法区间 [0, characterCount-1]，
- *               Qt length()-1 同口径）；
+ *               每块文本字节 + 1 个块分隔符；合法区间
+ *               [0, characterCountBytes-1]——B7 起公开 characterCount 改为
+ *               Qt 的 UTF-16 码元口径，位置空间口径由
+ *               XTextDocument_characterCountBytes 承载；Qt length()-1 同构）；
  *             - m_insertFormat：插入格式缓存（Qt currentCharFormat 索引的
  *               C 承载——**按值存内联 XTDCharFormat**，勘察结论：插入格式要
  *               直接落到片段内联字段，池索引属片段层去重、光标层持有索引
@@ -67,12 +69,13 @@
  *               m_cursorPosition 承载（XTextDocument_cursorPosition），本
  *               光标对象自身的 position 不被外部编辑自动修正——需要 Qt 的
  *               「活光标」语义时重读文档活动光标再 setPosition；
- *             - 表格（hasComplexSelection/selectedTableCells）不在子集：
- *               hasComplexSelection 恒 false（无表格时这是 Qt 的真值，
- *               非占位）；
- *             - 撤销为快照制：undo/redo 恢复纯文本（格式不回放，既有
- *               xtd_restoreSnapshot 口径）；相邻同类编辑 Qt 会 tryMerge
- *               成一命令（qtextdocument_p.cpp:1050-1061），快照制不合并
+ *             - 表格：**格间移动在子集**（B3 起 NextCell/PreviousCell/
+ *               NextRow/PreviousRow，见 MoveOperation 表）；但
+ *               hasComplexSelection/selectedTableCells 仍不在子集——
+ *               hasComplexSelection 恒 false（本层无跨格复杂选区）；
+ *             - 撤销为快照制：undo/redo 恢复纯文本 + 表格结构载荷（格式不回放，
+ *               见 xtd_restoreSnapshot/xtd_tablesRestore）；相邻同类编辑 Qt 会
+ *               tryMerge 成一命令（qtextdocument_p.cpp:1050-1061），快照制不合并
  *               ——一步撤销粒度为单编辑/单编辑块（台账既有偏差）。
  * @note       模块无独立开关宏：随 XGUI_ON / XTEXTDOCUMENT_ON 裁剪
  *             （XTextFormat.h 同款）。C99。
@@ -98,8 +101,9 @@ extern "C" {
 
 /**
  * @brief 移动操作（对标 QTextCursor::MoveOperation，数值逐一对齐；
- *        qtextcursor.h:61-90）。表格族（NextCell/PreviousCell/NextRow/
- *        PreviousRow）与逻辑/视觉分设的 WordLeft/WordRight 不在子集。
+ *        qtextcursor.h:61-90）。**表格族 NextCell/PreviousCell/NextRow/
+ *        PreviousRow 自 B3 起在子集内**（21..24，qtextcursor.cpp:558-597）；
+ *        逻辑/视觉分设的 WordLeft/WordRight（10/20）仍不在子集。
  */
 typedef enum XTextCursorMoveOperation
 {
@@ -121,7 +125,17 @@ typedef enum XTextCursorMoveOperation
     XTextCursorMove_NextBlock          = 16, /**< 下一块块首。 */
     XTextCursorMove_NextCharacter      = 17, /**< 后一字符（跨块界）。 */
     XTextCursorMove_NextWord           = 18, /**< 下一词首。 */
-    XTextCursorMove_Right              = 19  /**< 逻辑右（有选区时折叠到选区端）。 */
+    XTextCursorMove_Right              = 19, /**< 逻辑右（有选区时折叠到选区端）。 */
+    /* [B3 表格容器 2026-11-17] 表格族（Qt 原值 21..24；10/20 的
+     * WordLeft/WordRight 不在子集）。光标须在表格单元格内，否则不移动
+     * （返回 false）；落点是目标格的 firstCursorPosition——本层即承载块
+     * 块首（Qt 单元格 firstPosition 与块位置同口径，本机探针
+     * insertTable(2,2) 的格首位置=1/2/3/4）。 */
+    XTextCursorMove_NextCell           = 21, /**< 下一格（行尾折到下一行首格）。 */
+    XTextCursorMove_PreviousCell       = 22, /**< 上一格（行首折到上一行末格）。 */
+    XTextCursorMove_NextRow            = 23, /**< 下一行**首格**（Qt 探针 (1,c) ⇒ (2,0)）。 */
+    XTextCursorMove_PreviousRow        = 24  /**< 上一行**末格**（Qt 探针 (2,1) ⇒ (1,2)；
+                                                  qtextcursor.cpp:584-597 反向走格循环）。 */
 } XTextCursorMoveOperation;
 
 /** @brief 移动模式（对标 QTextCursor::MoveMode，数值一致；qtextcursor.h:47-50）。 */
@@ -193,8 +207,54 @@ int XTextCursor_anchor(const XTextCursor* self);
 int XTextCursor_blockNumber(const XTextCursor* self);
 
 /**
+ * @brief      光标是否位于文档首（对标 QTextCursor::atStart）。
+ * @details    Qt qtextcursor.cpp:1965-1973：position==0；null 光标 false
+ *             （!d||!d->priv 分支）。空文档单光标在 0 ⇒ atStart 与 atEnd
+ *             同真（本机 Qt 6.8.0 offscreen 探针：空文档 p0 s=1/e=1）。
+ */
+bool XTextCursor_atStart(const XTextCursor* self);
+
+/**
+ * @brief      光标是否位于文档尾（对标 QTextCursor::atEnd）。
+ * @details    Qt qtextcursor.cpp:1981-1989：position==length()-1；本库位置
+ *             空间为 UTF-8 字节 ⇒ 等价于 position==characterCountBytes-1
+ *             （与 XTextCursor_movePosition 的 End 落点同口径）；null 光标
+ *             false。
+ */
+bool XTextCursor_atEnd(const XTextCursor* self);
+
+/**
+ * @brief      光标是否位于所在块首（对标 QTextCursor::atBlockStart）。
+ * @details    Qt qtextcursor.cpp:1937-1945：position==block().position()；
+ *             本库即块内偏移==0；null 光标 false。
+ */
+bool XTextCursor_atBlockStart(const XTextCursor* self);
+
+/**
+ * @brief      光标是否位于所在块尾（对标 QTextCursor::atBlockEnd）。
+ * @details    Qt qtextcursor.cpp:1951-1959：position==block().position()+
+ *             block().length()-1（分隔符位）；本库即块内偏移==块文本字节长
+ *             （xtc_atBlockEndPos 同口径）；null 光标 false。
+ */
+bool XTextCursor_atBlockEnd(const XTextCursor* self);
+
+/**
+ * @brief      光标在其所在块内的相对位置（对标
+ *             QTextCursor::positionInBlock）。
+ * @details    Qt qtextcursor.cpp:1182-1196：position()-block().position()，
+ *             **UTF-16 码元**口径（QChar：BMP/中文 1、4 字节 emoji 代理对 2）。
+ *             本库位置空间是 UTF-8 字节 ⇒ 按块内 [0, off) 的码点前导字节换算
+ *             （0xF0+ 记 2、其余前导记 1、续字节跳过），与
+ *             XTextDocument_characterCount 的 UTF-16 口径同源。null 光标 0。
+ * @note       X 字节位置可落在码点中部（setPosition 接受任意字节位），此时按
+ *             已越过的前导字节计码元；无法表达 Qt「代理对中间」的码元位置
+ *             （Qt p1 emoji），属有界子集差异，位置取码点边界时逐值对齐。
+ */
+int XTextCursor_positionInBlock(const XTextCursor* self);
+
+/**
  * @brief      设置光标位置（对标 setPosition(pos, mode)）。
- * @details    越界（pos<0 或 pos>=characterCount）**忽略并保持原位**
+ * @details    越界（pos<0 或 pos>=characterCountBytes）**忽略并保持原位**
  *             （qtextcursor.cpp:1126-1129 qWarning 后 return；本机探针
  *             P10：set 3/set -1 均不动）。MoveAnchor 折叠选区；KeepAnchor
  *             只动 position（探针 P1/P6/N6）。移动使插入格式缓存与 sticky x

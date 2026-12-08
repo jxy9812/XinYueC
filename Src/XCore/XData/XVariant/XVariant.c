@@ -48,6 +48,48 @@ XVtable* XVariant_class_init()
 	return XVTABLE_DEFAULT;
 }
 
+/* ==================== 内部工具：栈对象守卫 ==================== */
+
+/** @brief 类型编号白名单：0..XVariantType_User 是 XVariantType 的全部
+ *         合法取值（XVariantTypeOps.h:16-55，NULL=0 … User=37）。
+ * @details 扩展类型的操作表按 [ExtensionFirst, User) 线性索引
+ *          （XVariantTypeOps.c:48-53）；User 本身没有操作表 ⇒ 按裸字节
+ *          深拷贝/释放（memcpy + XFree_System），仍然可用。
+ *          白名单只回答「这个整数是不是本枚举的合法取值」，**不**用于
+ *          判断 m_data 指向的内存是否可释放。 */
+static bool xvariant_typeKnown(int type)
+{
+	return type >= (int)XVariantType_NULL && type <= (int)XVariantType_User;
+}
+
+/* 编译期断言：白名单上界 User=37 与 XVariantTypeOps 表容量绑定在一起
+ * （C99；MSVC 默认 C 模式不认 _Static_assert，用负数组长度 typedef）。 */
+typedef char xvariant_assert_user_is_37[(XVariantType_User == 37) ? 1 : -1];
+
+/** @brief 「本类已初始化对象」判据（栈对象守卫的唯一入口）。
+ * @details 三条同时成立才算已初始化：
+ *          ① 虚表精确等于 XVariant 虚表；
+ *          ② m_type 在类型白名单内（0..User=37）；
+ *          ③ (m_data==NULL || m_dataSize>0)——「有大小无指针」不是正常
+ *             形态：init 分配失败会把 dataSize 归零，deinit 会留下
+ *             m_data==NULL/dataSize>0，两者都满足本式。
+ *          只比虚表会误判：栈上同址复用上一轮对象、别的结构体首字段恰
+ *          残留同一个 XVariant 虚表指针时，m_type/m_dataSize/m_data 仍是
+ *          垃圾 ⇒ 被当成已初始化并 free（与 XTextFormat 的 xtf_typeKnown
+ *          同型缺陷，2026-11-17 B3 批在 XVariant 侧根修）。
+ * @note **不校验指针合法性**：m_data 非 NULL 且 m_dataSize>0 但指向非法
+ *       地址的形态，在不引入未定义行为的前提下无法识别；白名单只负责
+ *       挡住「m_type 是别的结构体首字段」这一类（0xA5/0xFF 填充、清零）。
+ * @warning 判据内的 XVariant_class_init() 是懒建单例（首次调用才建表），
+ *          不要把它挪到任何 static 初值里。 */
+static bool xvariant_isInited(const XVariant* var)
+{
+	return var != NULL
+		&& XClassGetVtable((XClass*)var) == XVariant_class_init()
+		&& xvariant_typeKnown(var->m_type)
+		&& (var->m_data == NULL || var->m_dataSize > 0);
+}
+
 XVariant* XVariant_create_ex(XMemoryType memory, void* data, size_t dataSize, int type)
 {
 	XVariant* var = (XVariant*)XMemory_malloc(sizeof(XVariant), memory);
@@ -80,12 +122,13 @@ void XVariant_init(XVariant* var, void* data, size_t dataSize, int type)
 {
 	if (var == NULL)
 		return;
-	/* 0) 库层防呆（根修未清零栈结构误 free）：仅当本结构已是本类初始化对象
-	 *    （vtable 精确等于 XVariant 虚表）时，旧 m_data 才属于本类托管、可安全释放；
-	 *    未清零栈结构（XVariant_Init 宏声明的裸栈变量等）vtable/m_data 均为栈垃圾，
-	 *    先整体清零，杜绝下方防御性释放路径对陈旧 m_data 的误 free。
+	/* 0) 库层防呆（根修未清零栈结构误 free）：仅当 xvariant_isInited 的三条
+	 *    判据同时成立（虚表精确相等 + m_type 在白名单内 + (m_data==NULL ||
+	 *    m_dataSize>0)），旧 m_data 才属于本类托管、可安全释放；任一条不
+	 *    成立（未清零栈结构、同址复用的别类残值、0xA5/0xFF 填充）⇒ 先整块
+	 *    清零，**不释放任何指针**（m_data 可能是栈垃圾/野指针）。
 	 *    语义不变：已初始化对象重复 init 仍先释放旧数据（防泄漏契约保持）。 */
-	if (XClassGetVtable(var) != XVariant_class_init())
+	if (!xvariant_isInited(var))
 	{
 		memset(var, 0, sizeof(XVariant));
 	}
@@ -437,6 +480,30 @@ static void setValue(XVariant* var, void* data, size_t size, int type)
 	{
 		XClassDeinit(var);
 	}
+	if (size == 0 && var->m_data)
+	{
+		/* 目标值**无载荷**（置 NULL）：必须**释放旧载荷并归零**。
+		 * 改前此路径只把 m_dataSize 归零、保留 m_data ⇒ 产出「有指针
+		 * 无大小」的畸形态（m_data!=NULL && m_dataSize==0）⇒ 后续
+		 * xvariant_isInited 的条件③不成立 ⇒ `XVariant_setDataRef` 走
+		 * 「未初始化」支路 ⇒ 旧载荷被整块清零**丢弃**（旧代码会
+		 * XClassDeinit 释放它 ⇒ 改后反而漏）。复核意见（B4 批第三条）
+		 * 实测：畸形态下 setDataRef 净漏 +24 字节（4 字节载荷的
+		 * usable 大小）⇒ 修在此处：畸形态不再由库内产生。
+		 * 注：size==0 的唯一调用点是 `XVariant_setValue_null`
+		 * （本文件 setValue_null）⇒ 语义即「置空」。
+		 * 释放前提：**目标确是一个 XVariant**（虚表即 XVariant 虚表）
+		 * ⇒ 旧载荷是库内托管块，可安全释放；否则（未初始化栈对象 /
+		 * 别类残留，虚表是垃圾）**只清指针、绝不 free**（沿用本文件
+		 * 栈对象守卫的一贯口径）。 */
+		if (XClassGetVtable((XClass*)var) == XVariant_class_init())
+			XClassDeinit(var);
+		else
+			var->m_data = NULL;
+		var->m_dataSize = 0;
+		var->m_type = type;
+		return;
+	}
 	if (var->m_data == NULL || var->m_dataSize != size)
 	{
 		if(size>0&& var->m_data==NULL)
@@ -551,7 +618,11 @@ void VXVariant_copy(XVariant* var, const XVariant* src)
 	const XVariantTypeOps* ops;
 	if (var == NULL || src == NULL)
 		return;
-	if (XClassIsVtableNull(var))
+	/* 目标未初始化（XCalloc/栈裸存储/上一轮同址残值）一律按全新对象处理：
+	 * 判据与 init 同源（xvariant_isInited 三条件）⇒ 「虚表残留相等 + m_type
+	 * 是垃圾」的毒对象也走 init（整块清零、不 free 垃圾指针），不会被下面
+	 * 按 m_type/m_dataSize 分支的 XClassDeinit 误释放。 */
+	if (!xvariant_isInited(var))
 	{
 		XVariant_init(var, NULL,0, XVariantType_NULL);
 		/* 【2026-11-02 根修】未初始化目标（XCalloc/栈裸存储）经 init 后
@@ -598,7 +669,9 @@ void VXVariant_move(XVariant* var, XVariant* src)
 		return;
 	if (var == src)
 		return;
-	if (XClassIsVtableNull(var))
+	/* 目标未初始化/残值对象与 copy 同口径：按 init 的三条判据识别，
+	 * 非本类已初始化对象先整块清零（不 XClassDeinit 野 m_data）。 */
+	if (!xvariant_isInited(var))
 	{
 		XVariant_init(var, NULL, 0, XVariantType_NULL);
 	}
@@ -618,6 +691,11 @@ void VXVariant_move(XVariant* var, XVariant* src)
 void VXVariant_deinit(XVariant* var)
 {
 	const XVariantTypeOps* ops;
+	/* 畸形态「m_dataSize>0 且 m_data==NULL」（init 分配失败、已 deinit、
+	 * 或伪造的「有大小无指针」）没有可释放的载荷 ⇒ 这里直接返回，不做任何
+	 * free；ops->deinit 也不会被喂 NULL 载荷。
+	 * 其余语义保持：本函数只在正常对象上调用（XClass_deinit_base 已确认
+	 * 虚表非 NULL），先按类型操作表析构载荷，再释放托管块。 */
 	if (var == NULL|| XVariant_DataPtr(var)==NULL)
 		return;
 	ops = XVariantTypeOps_forType(var->m_type);
@@ -639,6 +717,9 @@ bool XVariant_isValid(const XVariant* var)
 void XVariant_clear(XVariant* var)
 {
 	const XVariantTypeOps* ops;
+	/* 只就地清零载荷，不释放任何内存；畸形态「m_dataSize>0 且
+	 * m_data==NULL」（以及 m_data 非 NULL 但 dataSize==0）在这里直接返回，
+	 * 不触碰任何指针。 */
 	if (var == NULL || XVariant_DataPtr(var) == NULL || var->m_dataSize == 0)
 		return;
 	ops = XVariantTypeOps_forType(var->m_type);
@@ -746,8 +827,60 @@ size_t XVariant_dataSize(XVariant* var)
 
 void XVariant_setDataRef(XVariant* var, void* data, size_t dataSize, int type)
 {
+	bool wasInited;
 	if (!var)
 		return;
+	/* 【毒目标守卫，2026-11-18 B4 批根修】判据与 init/copy/move **同源**：
+	 * xvariant_isInited 的三条同时成立（虚表精确等于 XVariant 虚表 +
+	 * m_type 在白名单 0..User(=37) 内 + (m_data==NULL || m_dataSize>0)）。
+	 * 旧实现只判 `if (var->m_data) XClassDeinit(var);` ⇒ 毒对象（虚表真 +
+	 * 垃圾 m_type + 垃圾 m_data）上 m_data 非 NULL 就走 deinit ⇒
+	 * VXVariant_deinit 按**垃圾 m_type** 查类型操作表、把 ops->deinit 喂给
+	 * 垃圾指针，最后 XFree_System(垃圾指针) ⇒ **误 free 野指针**。
+	 *
+	 * 语义（本接口是「接管」语义，见 XVariant.h 的接口契约：成功后由
+	 * Variant 负责外部数据的生命周期——不复制、不再释放外部块）：
+	 *   - 目标**未初始化**（全新栈对象 / 毒对象 / 同址残值）：整块清零后
+	 *     **直接接管**外部数据，**不释放任何指针**（m_data 可能是栈垃圾
+	 *     或野指针）——与 XVariant_init 的「非已初始化分支」同款处理。
+	 *   - 目标**已初始化**：先按**旧载荷**释放（XClassDeinit：旧类型的
+	 *     ops->deinit + 释放托管块），再接管外部数据。
+	 *   - 「同一指针自接管」（m_data == data）：只更新大小与类型，不释放
+	 *     也不重取（否则会先释放自己再指向已释放的块）。
+	 */
+	wasInited = xvariant_isInited(var);
+	if (!wasInited)
+	{
+		/* 类头位保全：目标若**虚表就是 XVariant 虚表**（是本类对象，
+		   只是载荷三元组被毒化/畸变），整块清零**不得改变「谁负责释放
+		   这个壳」**——保留 m_is_heap（堆壳归属位）与 m_memory（内存
+		   方法），比照 Src/XGui/Graphics/XImage.c:802-816 的同款保全
+		   写法。虚表不是本类的（全新栈对象 / 别的类残留）⇒ 不保留
+		   （归属位归 0）。不保全的后果：堆 XVariant 经一次接管后
+		   XClassDelete 只析构不释放壳 ⇒ 每次漏 sizeof(XVariant)=48
+		   （usable 56）字节（复核意见实测 +56 字节）。 */
+		XMemory* memory = NULL;
+		bool isHeap = false;
+		bool isOurClass =
+			(XClassGetVtable((XClass*)var) == XVariant_class_init());
+		if (isOurClass)
+		{
+			memory = Class_Memory(var);
+			isHeap = Class_IsHeap(var) != 0;
+		}
+		memset(var, 0, sizeof(XVariant));
+		XClass_init((XClass*)var);
+		XClassGetVtable(var) = XVariant_class_init();
+		if (isOurClass)
+		{
+			if (memory) Class_Memory(var) = memory;
+			Class_IsHeap(var) = isHeap;
+		}
+		var->m_data = data;
+		var->m_dataSize = data ? dataSize : 0;
+		var->m_type = type;
+		return;
+	}
 	if (var->m_data == data) {
 		var->m_dataSize = data ? dataSize : 0;
 		var->m_type = type;

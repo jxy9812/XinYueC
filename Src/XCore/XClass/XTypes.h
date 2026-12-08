@@ -110,7 +110,10 @@ typedef enum XFuncReturnType
  * @brief 定时器标识符类型
  */
 typedef XFd XTimerId;
-#define  XTIMER_INVALID_ID  ((XTimerId)(-1))   /**< 无效定时器标识符 */
+/* [2026-11-23 C7] 失败哨兵与 Qt 6.8 QObject::startTimer 一致为 **0**
+ * （qobject.cpp:1873-1899 失败 `return 0`）。XFd 句柄自本批起从 1 起
+ * （XFd_alloc 永不返回 0，见 XFileDescriptor.c），故 0 不会被误当有效 id。 */
+#define  XTIMER_INVALID_ID  ((XTimerId)0)      /**< 无效定时器标识符（Qt 口径 0） */
 /**
  * @brief 时长类型(Duration)。
  */

@@ -3045,6 +3045,13 @@ static uint64_t xvkl_acquire_timeout_ns(void)
     if (cached < 0)
     {
         const char* v = XSystem_environment("XGPU_VK_ACQUIRE_TIMEOUT_MS");
+        /* [2026-11-23 根修 · 合并保留] 缺省**有限** 1000ms（旧实现缺省
+           UINT64_MAX = 无限等待）。窗口会话在无可见/未呈现交换链图像时
+           vkAcquireNextImageKHR 会永久阻塞 ⇒ 无 env GUI 回归在 XFileDialog
+           等顶层窗首帧挂死（lavapipe 实测：15 分钟 CPU 5s、栈停在
+           begin_frame 的 acquire）。超时返回 false ⇒ XPainter 按既有失败
+           分支回退软件光栅，画面正确性优先、不挂死。
+           env 可显式覆盖（含 0=立即非阻塞轮询）。 */
         cached = 1000;
         if (v && *v)
         {
@@ -3053,7 +3060,7 @@ static uint64_t xvkl_acquire_timeout_ns(void)
             cached = (int64_t)ms;
         }
     }
-    return cached > 0 ? (uint64_t)cached * 1000000ull : UINT64_MAX;
+    return cached > 0 ? (uint64_t)cached * 1000000ull : 0u;
 }
 
 static bool xvkl_begin_frame_impl(XGpuRenderDriverSession* self,
@@ -5884,7 +5891,11 @@ static bool xvkl_draw_image_uv_colors(XGpuRenderDriverSession* self,
            传 null sampler，Intel 驱动 vkUpdateDescriptorSets 内直接解引用
            空指针（cdb：igvk64 ← vulkan_1 ← 本函数 @旧5717）。改走统一
            helper 写最近邻采样器；平滑通道的线性集指向同一视图，一并重写
-           （三段式已在 suspend 中等到先前绘制执行完，更新合法）。 */
+           （三段式已在 suspend 中等到先前绘制执行完，更新合法）。
+           [2026-11-23 根修 · 合并保留] 同 region 路径的描述符由
+           ensure_source_image 在创建时绑定，同尺寸复用的 view/sampler
+           不变；**不得在录制中更新**被 pending command buffer 引用的
+           描述符集（Vulkan 非法用法）——故本重绑只走非内联腿。 */
         xvkl_update_texture_descriptor(self, self->m_sourceSet,
                                        self->m_sourceView);
         xvkl_update_texture_descriptor_sampler(
@@ -5952,16 +5963,17 @@ static bool xvkl_draw_image(XGpuRenderDriverSession* self, const XImage* image,
  *             批量脏区通道热路径——操作表此前缺本入口，882 次/5s 全部
  *             走整幅回退（XPainter painterGpuBatchFlush 的
  *             drawImageRegion→false→drawImage 整幅链路）。
- * @details    staging 行距=整幅宽×4（源内存序镜像，免紧凑重排）：
- *             行 row 写入 baseOffset+row×整幅宽×4，baseOffset=
- *             srcY×整幅宽×4+srcX×4（每行只 memcpy 子矩形 srcW×4 字节）；
- *             vkCmdCopyBufferToImage 用 bufferOffset=baseOffset、
- *             bufferRowLength=整幅宽（buffer 行距以纹素表达）、
- *             imageOffset/extent=子矩形。baseOffset 恒为 4 的倍数
- *             （整幅宽×4 与 srcX×4 均 4 对齐），满足 Vulkan 对
- *             texel block size 的对齐要求；异常布局（bits 为空或
- *             行宽<整幅宽×4）按行重排进紧凑 staging（bufferOffset=0、
- *             紧凑行距），对标 GL 逐像素回退。BGRA 内存序直拷不变
+ * @details    staging **恒紧凑**（行距=子矩形宽×4、baseOffset=0）：
+ *             行 row 写入 row×srcW×4；vkCmdCopyBufferToImage 用
+ *             bufferOffset=0、bufferRowLength=0（紧排）、
+ *             imageOffset=(srcX,srcY)、extent=(srcW,srcH)。
+ *             [2026-11-23 根修] 旧实现镜像源整幅行距并配
+ *             bufferRowLength/非零 bufferOffset——跨驱动差异高发；
+ *             且逐行调用 xvkl_copy_rows_for_upload 时传 stride 0/0，
+ *             被该函数 2026-11-23 的防御门（stride ≥ width×4）静默
+ *             拒绝 ⇒ staging 全零 ⇒ 高 DPI 图标/九宫格整块不出现
+ *             （lavapipe 实测）。异常布局（bits 为空或行宽<整幅宽×4）
+ *             仍按逐像素重排进同一紧凑 staging。BGRA 内存序直拷不变
  *             （P0-3 语义）。上传走 transferCmd 三段式（同
  *             drawImageUv：suspend→transfer→resume）；屏障用
  *             UNDEFINED→TRANSFER_DST 丢弃语义——增量上传只承诺本次
@@ -6002,6 +6014,12 @@ static bool xvkl_draw_image_region(XGpuRenderDriverSession* self,
     if (!regionDirect) return false;
     if (!self || !self->m_recording || !image || srcW <= 0 || srcH <= 0)
         return false;
+    /* [2026-11-23 根修] 与 drawImageUv 同款：上传源纹理前先落盘已录的
+       solid/纹理批。纹理批里挂起的 quad 会在其后统一上传，同样复用
+       m_sourceImage；若不先冲批，它们会在本函数上传之后覆盖源纹理，
+       本次 quad 采样到别人的内容（lavapipe 上表现为整块不出现/错图）。 */
+    xvkl_solid_batch_flush(self);
+    xvkl_tex_batch_flush(self);
     /* [2026-11-23] 非 32 位源（24 位 BMP 等）先转 ARGB32：区域上传的
        行距/偏移按 4 字节/像素计算，直接拷 RGB888 会错位并越界。 */
     srcImage = xvkl_upload_source(self, image);
@@ -6017,19 +6035,14 @@ static bool xvkl_draw_image_region(XGpuRenderDriverSession* self,
     src = XImage_constBits(srcImage);
     bpl = XImage_bytesPerLine(srcImage);
     compact = !src || bpl < iw * 4;
-    if (compact)
-    {
-        baseOffset = 0;
-        dstPitch = (size_t)srcW * 4u;
-        stageBytes = dstPitch * (size_t)srcH;
-    }
-    else
-    {
-        baseOffset = (size_t)srcY * (size_t)iw * 4u + (size_t)srcX * 4u;
-        dstPitch = (size_t)iw * 4u;
-        stageBytes = baseOffset + dstPitch * (size_t)(srcH - 1) +
-                     (size_t)srcW * 4u;
-    }
+    /* [2026-11-23 根修] staging 恒紧凑（行距=子矩形宽×4、baseOffset=0），
+       与同文件 drawImageUv 的已验证上传布局一致。旧实现镜像源整幅行距
+       并配 bufferRowLength/非零 imageOffset，在 lavapipe 上 vkCmdCopy
+       BufferToImage 后采样不到内容（高 DPI 图标/九宫格整块不出现）；
+       bufferRowLength 路径属跨驱动差异高发区，统一收紧更稳。 */
+    baseOffset = 0;
+    dstPitch = (size_t)srcW * 4u;
+    stageBytes = dstPitch * (size_t)srcH;
     /* 内联守卫（同 drawImageUv）：尺寸匹配才内联，避免 pending 绘制
        引用的源图像被销毁重建。 */
     /* 窗口会话强制走内联：三段式的 suspend 腿在窗口会话恒拒绝
@@ -6082,14 +6095,16 @@ static bool xvkl_draw_image_region(XGpuRenderDriverSession* self,
         {
             /* XImage 小端 ARGB32 内存字节序 B,G,R,A 与 B8G8R8A8_UNORM
                一致：逐行直拷（源 stride=整幅宽），不做 R/B 交换。
-               [2026-11-23 实锅] 本调用原先给 dstStride/srcStride 传 0
-               （「单行无步进」旧约定），而 xvkl_copy_rows_for_upload 当日
+               [2026-11-23 实锅 · 合并保留] 本调用原先给 dstStride/srcStride
+               传 0（「单行无步进」旧约定），而 xvkl_copy_rows_for_upload 当日
                新加的防御守卫把 stride < width*4 判为非法布局**直接
                return**（守卫本意是拦 24 位源的错误行距）⇒ 整段区域上传
                拷了零字节：离屏 VK 下缩放图/九宫 border-image 的画布内容
                全丢（XGuiRegression_Test 的 theme high-DPI + G3 四条红，
                画布侧 nz=1728 而 staged nzA=0 实证）。行距必须显式传真实
-               值；rows=1 时步进不参与寻址，但必须通过守卫。 */
+               值；rows=1 时步进不参与寻址，但必须通过守卫。
+               （合并口径：dstStride 取 staging 真实行距 dstPitch；本地
+               分支原写 srcW*4——单行下二者等值，取真实行距更稳。） */
             xvkl_copy_rows_for_upload(
                 drow, dstPitch,
                 src + (size_t)(srcY + row) * (size_t)bpl + (size_t)srcX * 4u,
@@ -6154,18 +6169,19 @@ static bool xvkl_draw_image_region(XGpuRenderDriverSession* self,
                     stageBytes, self->m_frameStageCursor, nzA, nzAll);
         }
     }
+
     if (inlineUp)
     {
         /* 内联合批（XGPU_VK_UPLOAD_BATCH=1 显式启用，默认关）：零额外
            提交/零等待，子矩形 region 与三段式逐位一致，仅 bufferOffset
-           改指帧私有 staging 的本笔游标处（非紧凑模式 bufferRowLength
-           保留）。 */
+           改指帧私有 staging 的本笔游标处（staging 紧凑布局，buffer
+           RowLength=0）。源纹理在此前 inlineUp 表达式里已确保（NULL 时
+           创建）；同尺寸复用无需动作。 */
+        if (!xvkl_ensure_source_image(self, iw, ih)) return false;
         XMemset(&region, 0, sizeof(region));
         region.imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
         region.imageSubresource.layerCount = 1;
         region.bufferOffset = (VkDeviceSize)(frameOffset + baseOffset);
-        if (!compact)
-            region.bufferRowLength = (uint32_t)iw;
         region.imageOffset.x = srcX;
         region.imageOffset.y = srcY;
         region.imageExtent.width = (uint32_t)srcW;
@@ -6177,8 +6193,18 @@ static bool xvkl_draw_image_region(XGpuRenderDriverSession* self,
     else
     {
         /* transferCmd 三段式（同 drawImageUv）：suspend 提交已录绘制，
-           transferCmd 上传子矩形，resume 重开渲染通道继续录制。 */
+           transferCmd 上传子矩形，resume 重开渲染通道继续录制。
+           [2026-11-23 根修] ensure **必须在 suspend 之后**（同
+           drawImageUv 的 M4-2 注释）：尺寸变化时 ensure 销毁重建源图，
+           若先做，当前 m_cmd 里已录但未提交的绘制仍引用旧图，且会在
+           pending 期更新描述符集（Vulkan 非法用法）⇒ 高 DPI 图标/
+           九宫格整块不出现（lavapipe 实测）。 */
         if (!xvkl_suspend_for_transfer(self)) return false;
+        if (!xvkl_ensure_source_image(self, iw, ih))
+        {
+            xvkl_resume_after_transfer(self);
+            return false;
+        }
         if (!xvkl_begin_transfer(self)) return false;
         {
             VkImageMemoryBarrier barrier;
@@ -6202,21 +6228,11 @@ static bool xvkl_draw_image_region(XGpuRenderDriverSession* self,
         XMemset(&region, 0, sizeof(region));
         region.imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
         region.imageSubresource.layerCount = 1;
-        if (compact)
-        {
-            region.imageOffset.x = srcX;
-            region.imageOffset.y = srcY;
-        }
-        else
-        {
-            /* 非紧凑：staging 镜像源布局（行距=整幅宽×4），子矩形起点由
-               bufferOffset 寻址（恒 4 对齐），bufferRowLength 以纹素表达
-               buffer 行距。 */
-            region.bufferOffset = (VkDeviceSize)baseOffset;
-            region.bufferRowLength = (uint32_t)iw;
-            region.imageOffset.x = srcX;
-            region.imageOffset.y = srcY;
-        }
+        /* staging 恒紧凑：bufferOffset=0、bufferRowLength=0（紧排），
+           子矩形只由 imageOffset 定位。 */
+        region.bufferOffset = 0;
+        region.imageOffset.x = srcX;
+        region.imageOffset.y = srcY;
         region.imageExtent.width = (uint32_t)srcW;
         region.imageExtent.height = (uint32_t)srcH;
         region.imageExtent.depth = 1;
@@ -6251,7 +6267,12 @@ static bool xvkl_draw_image_region(XGpuRenderDriverSession* self,
         /* 重新绑定源纹理描述符（同 drawImageUv，视图内容已更新）。内联
            路径跳过：等值重写且 pending 期更新非法（同 drawImageUv）。
            [2026-11-23] 同源缺陷根修：sampler 不能写 0（null 句柄），
-           统一走 helper 写最近邻采样器。 */
+           统一走 helper 写最近邻采样器。
+           [2026-11-23 根修 · 合并保留] 本地分支曾整段删除本重绑并改由
+           ensure_source_image 创建时写入两套描述符；合并口径取上游的
+           受控重绑：**只在非内联腿**执行（pending 期更新非法的问题由上
+           游的 !inlineUp 守卫覆盖），并保留「不得在录制中更新被 pending
+           command buffer 引用的描述符集」这一约束为代码注释。 */
         xvkl_update_texture_descriptor(self, self->m_sourceSet,
                                        self->m_sourceView);
     }

@@ -202,24 +202,24 @@ static void remoteUnsubscribe(void* userData, void* page)
 
 /* 可写静态表（懒接线回填 m_userData/表指针；对外出口仍 const）。 */
 static HsfVfdProvider kRemoteProvider = {
-    /* m_userData */ NULL,
-    remoteDevice,
-    remoteFaultText,
-    remoteControlEnabled,
-    remoteSetControlEnabled,
-    remoteStart,
-    remoteStop,
-    remoteFreeStop,
-    remoteJog,
-    remoteJogRelease,
-    remoteSetFrequency,
-    remoteResetFault,
-    remoteSubscribe,
-    remoteUnsubscribe,
+    .m_userData = NULL,
+    .device = remoteDevice,
+    .faultText = remoteFaultText,
+    .controlEnabled = remoteControlEnabled,
+    .setControlEnabled = remoteSetControlEnabled,
+    .start = remoteStart,
+    .stop = remoteStop,
+    .freeStop = remoteFreeStop,
+    .jog = remoteJog,
+    .jogRelease = remoteJogRelease,
+    .setFrequency = remoteSetFrequency,
+    .resetFault = remoteResetFault,
+    .subscribe = remoteSubscribe,
+    .unsubscribe = remoteUnsubscribe,
     /* 远端扩展槽：快照 + 能力 + 控制应答观测（页面优先消费）。 */
-    remoteSnapshot,
-    remoteCaps,
-    remoteCommandError
+    .snapshot = remoteSnapshot,
+    .caps = remoteCaps,
+    .commandError = remoteCommandError
 };
 
 const HsfVfdProvider* HsfVfdProvider_remote(void)

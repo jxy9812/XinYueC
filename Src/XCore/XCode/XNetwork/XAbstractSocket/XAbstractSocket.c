@@ -662,6 +662,29 @@ void XAbstractSocket_setSocketState(XAbstractSocket* sock, XAbstractSocket_Socke
          * 应用侧看到空应答（实测 DDNS 15 项失败、XLink 文件传输全断）。
          * 显式关闭路径由 `VXAbstractSocket_close` → 基类 `XIODevice_close` 负责。 */
         sock->isValidFlag = false;
+        /* [2026-11-26 Qt 6.8 对齐] 读通道随连接结束而结束 ⇒ **先发
+         * readChannelFinished，再发 disconnected**。Qt 的
+         * `QAbstractSocket::disconnectFromHost`（qabstractsocket.cpp:2678-2684）
+         * 顺序为：`state = UnconnectedState` → `emit stateChanged(...)` →
+         * `emit readChannelFinished()`（源码原注 "we got an EOF"）→ 仅在
+         * previousState 为 Connected/Closing 时 `emit disconnected()`。
+         * 原实现只发 disconnected ⇒ 以 readChannelFinished 收尾读侧的调用方
+         * （QProcess 等子类的既有消费口径）永远等不到 EOF。
+         * 本仓的断开路径——显式 `disconnectFromHost`/`close`/`abort` 与远端
+         * FIN（SOCK_ACT 0 字节读、SOCK_CLOSE 事件）——**全部经本分支落到
+         * Unconnected**，故在此单一收口点补发，天然满足「每条断开路径恰好
+         * 一次」。基类 `XIODevice_close` 不发该信号（Qt 的 `QIODevice::close`
+         * 只发 aboutToClose，qiodevice.cpp:779-799），信号归能感知 EOF 的
+         * 子类发射（XProcess.c:972-977 同口径）。
+         * 〔2026-11-26 S 批复核〕只对**真实断开**发该信号：Qt 全文件唯一
+         * 发射点在 disconnectFromHost 收尾块（qabstractsocket.cpp:2678-2684），
+         * 连接失败/主机解析失败/代理失败（oldState=Connecting/HostLookup）
+         * 不发（连接失败分支 :1004-1023 只发 stateChanged + errorOccurred）。
+         * 经本分支的路径一律收口到 Unconnected，故按 oldState 门控。 */
+        if (oldState == XAbstractSocket_ConnectedState ||
+            oldState == XAbstractSocket_ClosingState) {
+            XIODevice_readChannelFinished_signal((XIODevice*)sock);
+        }
         XAbstractSocket_disconnected_signal(sock);
         if (sock->autoDeleteOnDisconnect) {
             XAbstractSocket_deleteLater(sock);

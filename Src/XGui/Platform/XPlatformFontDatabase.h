@@ -74,7 +74,51 @@ bool XPlatformFontDatabase_hasFamily(const XPlatformFontDatabase* self,
  */
 bool XPlatformFontDatabase_hasFamily_2(const XPlatformFontDatabase* self,
                                        const char* family);
-
+/**
+ * @brief      将请求族名解析为平台真实族名（对标 Qt 6.8 QFontInfo::family
+ *              的「未知族→真实族」解析；QFontComboBoxPrivate::updateModel
+ *              用它做 foundry 子串比对，qfontcombobox.cpp:306/321）。
+ * @details    Qt 的 QFontInfo::family() 返回匹配到的**窗口系统字体的族名**
+ *              （qfont.cpp:3102-3106），不是请求原文；未知族名经字体数据库
+ *              替换/匹配收敛为应用缺省族。本接口复用同一平台数据源：
+ *              Linux 桌面走 fontconfig 的 FcFontMatch（取代 FcConfigSubstitute
+ *              ——探针实测 substitute 对未知族**原样回显**、match 才收敛到
+ *              缺省族，与 QFontInfo 口径一致），Windows 走 GDI
+ *              CreateFontIndirectW + GetTextFaceW 的真实 face 族名，无字体
+ *              API 的嵌入式后端返回 false（调用方保留请求族名，不臆造）。
+ *              匹配是**只读**的：Linux 档沿用 XFontComboBox.c 的
+ *              FcConfigGetCurrent 只读单例口径，不自建 FcInit/FcFini。
+ * @param      family 请求族名（UTF-8）；可为 NULL/空串（空串=查平台缺省族）。
+ * @param      out 输出缓冲（UTF-8）；非 NULL 时至少 1 字节。
+ * @param      outCap 输出缓冲字节容量。
+ * @return     解析成功且写入 out 返回 true；平台无解析能力/失败返回 false。
+ */
+bool XPlatformFontDatabase_resolveFamily(const char* family, char* out,
+                                         size_t outCap);
+/**
+ * @brief      判断字体家族是否为等宽（对标 Qt 6.8
+ *             QFontDatabase::isFixedPitch 的族级口径）。
+ * @details    Qt 的等宽判定取平台字体元数据（FT face 的
+ *             FT_FACE_FLAG_FIXED_WIDTH）。本接口同源：
+ *             - Linux/fontconfig：经 FcFontMatch 解析请求族后取
+ *               FC_SPACING 整数——FC_MONO(100)/FC_CHARCELL(110) 判等宽，
+ *               FC_PROPORTIONAL(0)/FC_DUAL(90) 判比例（FC_DUAL 为半宽，
+ *               按 Qt 口径不算等宽）；命中的不是请求族本身（未知族被
+ *               fontconfig 替换成缺省族）时**不采信替换族的元数据**；
+ *             - Windows：GDI CreateFontIndirectW + GetTextMetricsW 的
+ *               TMPF_FIXED_PITCH 位（**该位语义是反的**：置位表示
+ *               **非**等宽，清零才是等宽，与 Qt/Windows 惯例一致），
+ *               face 经 GetTextFaceW 复核为请求族本身才采信；
+ *             - 查不到 FC_SPACING / 无字体 API 的平台：回落度量探测
+ *               （解析成轮廓 face 后比较 'i'/'W' 推进宽，相等即等宽），
+ *               未知族保守判非等宽。
+ *               fontconfig 档沿用 resolveFamily 的**只读**单例口径
+ *              （FcFontMatch 单次查询，不自建 FcInit/FcFini，理由见
+ *              XPlatformFontDatabase.c 与 Drive 的 collect 头注）。
+ * @param      family 家族名（UTF-8 编码）；可为 NULL/空串（返回 false）。
+ * @return     等宽返回 true；比例字体、未知族或无字体元数据返回 false。
+ */
+bool XPlatformFontDatabase_isFixedPitch(const char* family);
 /* Drive 后端入口；不得在 Src 中包含平台字体头文件。 */
 /**
  * @brief      枚举平台字体家族并写入输出向量（Drive 后端实现）。

@@ -1949,8 +1949,24 @@ static void xkb_compactFloatEnter(XVirtualKeyboard* self)
     /* 转独立顶层 Popup（popup() 悬浮分支同款转换路径）。子→顶层重挂
        会同步走一拍 HIDE（hideEvent 复位弹层位/面板/紧凑位/按压态并弃
        组串草稿——与收层链同口径），运行态在 show 之后统一回填（popup
-       同款：m_popped 在 show 后置位）。 */
-    XWidget_setParent((XWidget*)self, NULL, 0);
+       同款：m_popped 在 show 后置位）。
+       [B27 根修 2026-11-21] 换父必须**带着最终窗口类型**一起做：平台
+       层的 override_redirect 决策只在建窗时刻取一次（Drive/Posix/
+       Graphics/XPlatformNativeWindow_posix.c 建窗分支按窗口类型判
+       Popup/ToolTip/SplashScreen ⇒ override_redirect；框架无 re-create，
+       事后改 flags 不重建原生窗）。原写法「先 setParent(NULL,0) 建窗
+       （类型=Window ⇒ WM 托管 ⇒ WM 按 _MOTIF_WM_HINTS=DECOR_ALL 加
+       装饰）→ 再 setWindowFlags(Popup)」使弹层被 WM 加系统标题栏，且
+       ConfigureNotify 回打把客户区推到「请求位 + WM 装饰内缩」（实测
+       (1,41)）⇒ 紧凑浮动态偏离宿主右下角 41px（XKeyboardTest ⑦.8
+       「紧凑几何：落位宿主右下角」红）。
+       对标 Qt 6.8：QWidgetPrivate::setWindowFlags（qwidget.cpp:10604）
+       以 `q->setParent(q->parentWidget(), flags)` 把改类型与换父**原子**
+       化——原生窗带着最终类型创建；QXcbWindow::create
+       （qxcbwindow.cpp:340）据此对 Qt::Popup 置 XCB_CW_OVERRIDE_REDIRECT
+       ⇒ 弹层不归 WM 管、无装饰、客户区精确落在请求位。 */
+    XWidget_setParent((XWidget*)self, NULL,
+                      (XWidgetFlags)XWindowType_Popup);
     XWidget_setWindowFlags((XWidget*)self, (XWidgetFlags)XWindowType_Popup);
     XWidget_show((XWidget*)self);
     self->m_popped = true;
@@ -3982,7 +3998,7 @@ static bool xkb_activateButton(XVirtualKeyboard* self, uint32_t buttonId)
     if (args) {
         if (((XObject*)self)->m_signalSlot)
             XObject_emitSignal((XObject*)self,
-                               (size_t)XVirtualKeyboard_buttonActivated_signal(NULL, 0),
+                               XSignal(XVirtualKeyboard_buttonActivated_signal),
                                args, NULL, NULL, XEVENT_PRIORITY_NORMAL);
         else
             XVarList_delete(args);
@@ -4126,7 +4142,7 @@ static bool xkb_activateButton(XVirtualKeyboard* self, uint32_t buttonId)
         if (empty) {
             if (((XObject*)self)->m_signalSlot)
                 XObject_emitSignal((XObject*)self,
-                                   (size_t)XVirtualKeyboard_ready_signal(NULL),
+                                   XSignal(XVirtualKeyboard_ready_signal),
                                    empty, NULL, NULL,
                                    XEVENT_PRIORITY_NORMAL);
             else
@@ -4154,7 +4170,7 @@ static bool xkb_activateButton(XVirtualKeyboard* self, uint32_t buttonId)
         if (empty) {
             if (((XObject*)self)->m_signalSlot)
                 XObject_emitSignal((XObject*)self,
-                                   (size_t)XVirtualKeyboard_cancel_signal(NULL),
+                                   XSignal(XVirtualKeyboard_cancel_signal),
                                    empty, NULL, NULL,
                                    XEVENT_PRIORITY_NORMAL);
             else
@@ -5138,7 +5154,8 @@ static void VXKeyboard_mouseMoveEvent(XWidget* self, XEvent* event)
         oldG = XWidget_geometry(self);
         nx = g.x - kb->m_dragOffX;
         ny = g.y - kb->m_dragOffY;
-        if (XWindowDecoration_fbdevPanelRect(&panel)) {
+        panel = XWindowDecoration_fbdevPanelRect();
+        if (!XRect_isNull(&panel)) {
             if (nx < panel.x) nx = panel.x;
             if (ny < panel.y) ny = panel.y;
             if (nx + oldG.width > panel.x + panel.width)
@@ -5984,20 +6001,17 @@ static void xkb_bindContextConns(XVirtualKeyboard* self, bool bind)
     if (!self->m_commitConn)
         self->m_commitConn = XObject_connect(
             (XObject*)ctx,
-            (size_t)XVirtualKeyboardInputContext_commitRequested_signal(
-                NULL, NULL),
+            XSignal(XVirtualKeyboardInputContext_commitRequested_signal),
             (XObject*)self, xkb_commitSlot, XConnectionType_Direct);
     if (!self->m_keyEventConn)
         self->m_keyEventConn = XObject_connect(
             (XObject*)ctx,
-            (size_t)XVirtualKeyboardInputContext_keyEventRequested_signal(
-                NULL, 0, NULL, 0),
+            XSignal(XVirtualKeyboardInputContext_keyEventRequested_signal),
             (XObject*)self, xkb_keyEventSlot, XConnectionType_Direct);
     if (!self->m_preeditConn)
         self->m_preeditConn = XObject_connect(
             (XObject*)ctx,
-            (size_t)XVirtualKeyboardInputContext_preeditTextChanged_signal(
-                NULL),
+            XSignal(XVirtualKeyboardInputContext_preeditTextChanged_signal),
             (XObject*)self, xkb_preeditSlot, XConnectionType_Direct);
 }
 

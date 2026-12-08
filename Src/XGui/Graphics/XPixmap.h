@@ -173,18 +173,21 @@ int XPixmap_width(const XPixmap* self);
 int XPixmap_height(const XPixmap* self);
 
 /**
- * @brief      获取像素图尺寸
- * @param self 目标 XPixmap 对象指针
- * @param out  输出尺寸结构体指针
+ * @brief      获取像素图尺寸（按值返回）
+ * @param self 目标 XPixmap 对象指针；NULL 或无数据时两轴 0
+ * @return 尺寸（宽/高）
+ * @note [按值返回 2026-11-25] 原 `void(self, XSize* out)` 出参入口已删除；
+ *       NULL 自守卫口径与原出参逐值一致。
  */
-void XPixmap_size(const XPixmap* self, XSize* out);
+XSize XPixmap_size(const XPixmap* self);
 
 /**
- * @brief      获取像素图矩形区域
- * @param self 目标 XPixmap 对象指针
- * @param out  输出矩形结构体指针
+ * @brief      获取像素图矩形区域（按值返回；`{0,0,宽,高}`）
+ * @param self 目标 XPixmap 对象指针；NULL 或无数据时零矩形
+ * @return 矩形（原点恒 (0,0)）
+ * @note [按值返回 2026-11-25] 原 `void(self, XRect* out)` 出参入口已删除。
  */
-void XPixmap_rect(const XPixmap* self, XRect* out);
+XRect XPixmap_rect(const XPixmap* self);
 
 /**
  * @brief      获取像素图位深度

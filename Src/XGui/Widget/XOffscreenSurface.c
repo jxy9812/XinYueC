@@ -15,15 +15,103 @@
 #include "XGuiConfig.h"
 #include "XMemory.h"
 #include "XGeometry.h"
+#if XPLATFORMINTEGRATION_ON
+#include "XPlatformGraphics.h"
+#endif
 
 #if XWINDOW_ON && XSCREEN_ON && XSURFACEFORMAT_ON
 
+/* ==================== 平台格式映射 ==================== */
+
+#if XPLATFORMINTEGRATION_ON
+/* 把平台层回读值映射为公共 XSurfaceFormat：只覆盖「已知」字段，其余保持
+   XSurfaceFormat_create() 的 Qt 2.0 缺省（Qt 的 QSurfaceFormat 平台格式
+   同样只填平台能报出来的项）。⚠ 枚举数值口径在两端逐值约定
+   （平台头 XPlatformSurfaceFormat 注释 ↔ XSurfaceFormat 枚举）。 */
+static XSurfaceFormat xoffscr_formatFromPlatform(
+        const XPlatformSurfaceFormat* platform)
+{
+    XSurfaceFormat format = XSurfaceFormat_create();
+    if (!platform) return format;
+    if (platform->redBufferSize >= 0)
+        XSurfaceFormat_setRedBufferSize(&format, platform->redBufferSize);
+    if (platform->greenBufferSize >= 0)
+        XSurfaceFormat_setGreenBufferSize(&format, platform->greenBufferSize);
+    if (platform->blueBufferSize >= 0)
+        XSurfaceFormat_setBlueBufferSize(&format, platform->blueBufferSize);
+    if (platform->alphaBufferSize >= 0)
+        XSurfaceFormat_setAlphaBufferSize(&format, platform->alphaBufferSize);
+    if (platform->depthBufferSize >= 0)
+        XSurfaceFormat_setDepthBufferSize(&format, platform->depthBufferSize);
+    if (platform->stencilBufferSize >= 0)
+        XSurfaceFormat_setStencilBufferSize(&format,
+                                            platform->stencilBufferSize);
+    if (platform->samples >= 0)
+        XSurfaceFormat_setSamples(&format, platform->samples);
+    if (platform->renderableType > 0) {
+        XSurfaceFormat_setRenderableType(&format,
+            (XSurfaceFormatRenderableType)platform->renderableType);
+    }
+    if (platform->majorVersion > 0) {
+        XSurfaceFormat_setVersion(&format, platform->majorVersion,
+                                  platform->minorVersion > 0 ?
+                                  platform->minorVersion : 0);
+    }
+    if (platform->profile > 0)
+        XSurfaceFormat_setProfile(&format,
+            (XSurfaceFormatProfile)platform->profile);
+    if (platform->swapBehavior > 0) {
+        XSurfaceFormat_setSwapBehavior(&format,
+            (XSurfaceFormatSwapBehavior)platform->swapBehavior);
+    }
+    return format;
+}
+#endif /* XPLATFORMINTEGRATION_ON */
+
+/* 释放平台表面（自持）。m_platform 用 void* 存以保持公共头不反向依赖
+   平台头（见头文件字段注释）。 */
+static void xoffscr_releasePlatform(XOffscreenSurface* self)
+{
+    if (!self || !self->m_platform) return;
+#if XPLATFORMINTEGRATION_ON
+    XPlatformOffscreenSurface_destroy(
+        (XPlatformOffscreenSurface*)self->m_platform);
+#endif
+    self->m_platform = NULL;
+}
+
+/* 申请平台表面（失败为 NULL，不报错：无显示/无 GL/裁剪构建是正常环境）。 */
+static void* xoffscr_createPlatform(const XOffscreenSurface* self)
+{
+    if (!self) return NULL;
+#if XPLATFORMINTEGRATION_ON
+    return (void*)XPlatformOffscreenSurface_create(
+        self->m_size.width > 0 ? (uint32_t)self->m_size.width : 1u,
+        self->m_size.height > 0 ? (uint32_t)self->m_size.height : 1u);
+#else
+    (void)self;
+    return NULL;
+#endif
+}
+
 /* ==================== 类与实例生命周期 ==================== */
+
+/* 对标 QOffscreenSurface 析构：Qt 的 ~QOffscreenSurface() 调 destroy() ⇒
+   平台表面随对象释放（qoffscreensurface.cpp:88-92）。m_platform 为对象
+   自有资源，此处必须显式释放（框架无平台表面级联回收）。 */
+static void VXOffscreenSurface_deinit(XOffscreenSurface* self)
+{
+    if (!self) return;
+    xoffscr_releasePlatform(self);
+    self->m_isValid = false;
+    XClass_Deinit_Parent(XObject, (XObject*)self);
+}
 
 XVtable* XOffscreenSurface_class_init(void)
 {
     XVTABLE_INIT_DEFAULT(XOffscreenSurface)
     XVTABLE_INHERIT_XCLASS(XObject);
+    XVTABLE_OVERLOAD_DEFAULT(EXClass_Deinit, VXOffscreenSurface_deinit);
     return XVTABLE_DEFAULT;
 }
 
@@ -75,14 +163,23 @@ XSurfaceFormat XOffscreenSurface_format(const XOffscreenSurface* self)
      *   if (platformOffscreenSurface) return platform->format();
      *   if (offscreenWindow)          return window->format();
      *   return d->requestedFormat;
-     * 本框架平台层无离屏表面格式回读通道：XPlatformOffscreenSurface 结构只有
-     * nativeState/memory/width/height/valid（XPlatformGraphics.c:27-34），
-     * XPlatformGraphicsDriver_createOffscreen 签名亦无格式出参
-     * （XPlatformGraphics.h:238-241）；而绑定平台表面需改 create()/destroy()
-     * 产品语义（本轮 §B18④ 明确不擅自改）⇒ 恒走第三分支 return requested。
-     * 该「created 后返回平台实际格式」的剩余偏差登记于台账 §B18；平台层补出
-     * 格式回读后，本函数应改为：created && 平台格式已解析 ⇒ 返回平台值。 */
-    return self ? self->m_format : XSurfaceFormat_create();
+     * 本框架无离屏窗口 ⇒ 只可能走①或③：
+     *   ① createSurface() 拿到平台表面 ⇒ 返回**平台实际格式**（Driver 在
+     *      创建期从 EGL/GLX/WGL 已选配置回读；可能不同于请求值，例如
+     *      请求 depth=24 而实测配置 depth=0）；
+     *   ③ 无平台表面（无显示/无 GL/裁剪构建）⇒ 回落 requestedFormat
+     *      —— 与 Qt「平台表面创建失败时走第三分支」同口径。 */
+    if (!self) return XSurfaceFormat_create();
+#if XPLATFORMINTEGRATION_ON
+    if (self->m_platform) {
+        XPlatformSurfaceFormat platform;
+        if (XPlatformOffscreenSurface_format(
+                (const XPlatformOffscreenSurface*)self->m_platform,
+                &platform))
+            return xoffscr_formatFromPlatform(&platform);
+    }
+#endif
+    return self->m_format;
 }
 
 XSurfaceFormat XOffscreenSurface_requestedFormat(
@@ -105,12 +202,18 @@ void XOffscreenSurface_setScreen(XOffscreenSurface* self, XScreen* screen)
     XScreen* target;
     XScreen* previous;
     XVarList* args;
+    bool wasCreated;
     if (!self) return;
     /* 对标 qoffscreensurface.cpp:259-262：传 NULL 回落主屏。 */
     target = screen ? screen : XScreen_primaryScreen();
     previous = self->m_screen;
     if (target == previous) return; /* 同屏幂等：Qt 不发射 screenChanged */
+    /* 对标 qoffscreensurface.cpp:264-277：已创建时 destroy → 记新屏 →
+       create 重建平台表面（屏幕可能决定平台格式/上下文配置）。 */
+    wasCreated = self->m_isValid != 0;
+    if (wasCreated) XOffscreenSurface_destroy(self);
     self->m_screen = target;
+    if (wasCreated) XOffscreenSurface_createSurface(self);
     /* 对标 qoffscreensurface.cpp:276 `emit screenChanged(newScreen)`。
      * XVar 宏对表达式取址 ⇒ 载荷先落局部再取址。 */
     if (((XObject*)self)->m_signalSlot) {
@@ -130,10 +233,28 @@ XScreen* XOffscreenSurface_screen(const XOffscreenSurface* self)
 }
 
 void XOffscreenSurface_createSurface(XOffscreenSurface* self)
-{ if (self) self->m_isValid = true; }
+{
+    if (!self) return;
+    /* Qt create() 幂等：已有平台表面直接返回（qoffscreensurface.cpp 的
+       `if (d->platformOffscreenSurface) return;`）。重复创建只在 destroy/
+       setScreen 之后发生（setScreen 内部先 destroy 再 create）。 */
+    if (self->m_platform) {
+        self->m_isValid = true;
+        return;
+    }
+    self->m_platform = xoffscr_createPlatform(self);
+    /* 本框架保留「逻辑有效」语义：平台申请失败不把 isValid 打成 false
+       （无 GL/无显示的裁剪环境下 create 仍算成功，format 走请求格式分支）。
+       与 Qt 的 isValid=平台表面有效的差异不在 format() 条目内，另行登记。 */
+    self->m_isValid = true;
+}
 
 void XOffscreenSurface_destroy(XOffscreenSurface* self)
-{ if (self) self->m_isValid = false; }
+{
+    if (!self) return;
+    xoffscr_releasePlatform(self);
+    self->m_isValid = false;
+}
 
 bool XOffscreenSurface_isValid(const XOffscreenSurface* self)
 { return self ? self->m_isValid : false; }

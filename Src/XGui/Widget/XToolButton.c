@@ -2,9 +2,11 @@
  * @file       XToolButton.c
  * @brief      XToolButton 工具按钮实现（对标 Qt 6.8 QToolButton）。
  * @details    对齐 QToolButton 的核心语义：
- *             - 默认动作：setDefaultAction 把动作的文本/可选中/选中/启用
- *               镜像到按钮，按钮点击触发动作，动作 triggered 转发为按钮
- *               triggered(XAction*) 信号；
+ *             - 默认动作：setDefaultAction 把动作的文本/可选中/选中/启用/
+ *               字体（动作显式 setFont 时，qtoolbutton.cpp:952-953）
+ *               镜像到按钮，按钮点击触发动作；按钮动作列表中的任意动作
+ *               触发（triggered）都转发为按钮 triggered(XAction*) 信号
+ *               （qtoolbutton.cpp:430-445 / 486-491）；
  *             - 外观：toolButtonStyle（四种排布 + FollowStyle）、
  *               autoRaise、arrowType；
  *             - 菜单：setMenu/popupMode/showMenu，弹出 XMenu 并在关闭时
@@ -33,6 +35,8 @@
 #include "XPainter.h"
 #include "XFont.h"
 #include "XVarList.h"
+#include "XVector.h"    /* [2026-11-22 矩阵 2536] 已挂 triggered 转发的
+                         * 动作集合（m_triggeredActions）与动作列表差集同步。 */
 #include "XToolBar.h"   /* P0-64：构造期判定父是否为工具栏（Qt
                          * QToolButtonPrivate::init 的 qobject_cast<QToolBar*>；
                          * XToolBar_class_init 的声明在此头）。 */
@@ -44,6 +48,15 @@
 
 static void toolbutton_refresh(XToolButton* self);
 static void toolbutton_mirrorFromAction(XToolButton* self);
+/* [2026-11-22 矩阵 2536] 动作列表 × triggered 转发（定义见“动作/菜单
+ * 联动槽”段之后）：槽在前、实现在后，故先声明。 */
+static bool toolbutton_actionInList(const XToolButton* self,
+                                    const XAction* action);
+static int64_t toolbutton_triggeredIndex(const XToolButton* self,
+                                         const XAction* action);
+static void toolbutton_forgetTrackedAction(XToolButton* self,
+                                           XAction* action);
+static void toolbutton_syncTrackedActions(XToolButton* self);
 
 /* DelayedPopup 按住延时弹层的定时器记账（对标 Qt SH_ToolButton_PopupDelay
  * 的按住弹出）。定时器 ID 存动态属性，避免改动公开契约头（同 XMenu.c
@@ -171,27 +184,43 @@ static void toolbutton_actionEnabledSlot(XObject* receiver, XVarList* args)
     XWidget_setEnabled((XWidget*)self, enabled);
 }
 
-/* 动作 destroyed：解除默认动作关联。 */
+/* 动作 destroyed：解除默认动作关联 + 摘除 triggered 转发记账。 */
 static void toolbutton_actionDestroyedSlot(XObject* receiver, XVarList* args)
 {
     XToolButton* self = (XToolButton*)receiver;
     XObject* sender = XObject_sender(receiver);
 
     (void)args;
-    if (self && sender && self->m_defaultAction == (XAction*)sender) {
+    if (!self || !sender)
+        return;
+    if (self->m_defaultAction == (XAction*)sender) {
         self->m_defaultAction = NULL;
         toolbutton_refresh(self);
     }
+    /* [2026-11-22 矩阵 2536] 非默认动作也挂本槽（动作销毁时摘记账）。
+     * 动作正在析构：其连接由信号槽系统自行回收，这里只删记账指针，
+     * 不得再对垂死对象调 XObject_disconnect。 */
+    toolbutton_forgetTrackedAction(self, (XAction*)sender);
 }
 
-/* 动作 triggered：转发为按钮 triggered(action)。 */
+/* 动作 triggered：按钮动作列表内**任一**动作触发 ⇒ 转发 triggered(action)。
+ * 对标 Qt 6.8 QToolButtonPrivate::onActionTriggered（qtoolbutton.cpp:486-491：
+ * sender 是动作即 emit q->triggered(action)）；actionEvent 在 ActionAdded
+ * 时对每个动作建立该连接（qtoolbutton.cpp:430-445），不再只认默认动作。
+ * 闸：sender 必须仍在按钮自身动作列表内——默认动作被移除后残留的旧连接
+ * （或动作销毁顺序边角）不得再发 triggered。 */
 static void toolbutton_actionTriggeredSlot(XObject* receiver, XVarList* args)
 {
     XToolButton* self = (XToolButton*)receiver;
+    XObject* sender;
 
     (void)args;
-    if (self && self->m_defaultAction)
-        XToolButton_triggered_signal(self, self->m_defaultAction);
+    if (!self)
+        return;
+    sender = XObject_sender(receiver);
+    if (!sender || !toolbutton_actionInList(self, (const XAction*)sender))
+        return;
+    XToolButton_triggered_signal(self, (XAction*)sender);
 }
 
 /* 按钮点击对默认动作的联动改由 nextCheckState 保护槽承担（对标
@@ -212,30 +241,55 @@ static void toolbutton_menuHideSlot(XObject* receiver, XVarList* args)
         XAbstractButton_setDown((XAbstractButton*)self, false);
 }
 
+/* 菜单 destroyed 自摘槽（= Qt 的 QPointer<QAction> menuAction 语义，
+   qtoolbutton.cpp:53）。[2026-11-21 主线程] Qt 侧菜单先销毁时指针自动置空；
+   X 侧原为裸借用指针且无自摘 ⇒ 菜单销毁后 m_menu 悬垂，弹层路径
+   （showMenu / 尺寸测算）会解引用它 ⇒ 用-after-free。 */
+static void toolbutton_menuDestroyedSlot(XObject* receiver, XVarList* args)
+{
+    XToolButton* self = (XToolButton*)receiver;
+    XObject* sender;
+
+    (void)args;
+    if (!self) return;
+    sender = XObject_sender(receiver);
+    if (!sender || (XMenu*)sender != self->m_menu) return;
+    self->m_menu = NULL;
+    toolbutton_refresh(self);
+}
+
 static void toolbutton_connectAction(XToolButton* self, XAction* action)
 {
+    /* 全部连接带 Unique：destroyed 与动作列表记账（toolbutton_trackAction）
+     * 共用同一槽，Unique（XSignalSlot_connect1 按 receiver/signal/slot
+     * 比对）保证同一条只建一次，换默认动作/重插不会双发。
+     * triggered 转发不在这里连——它对**任意**动作生效，由 ACTION_ADDED
+     * 事件统一挂接（qtoolbutton.cpp:430-445）。 */
     XObject_connect((XObject*)action, XSignal(XAction_changed_signal),
                       (XObject*)self, toolbutton_actionChangedSlot,
-                      XConnectionType_Direct);
+                      (XConnectionType)(XConnectionType_Direct |
+                                        XConnectionType_Unique));
     XObject_connect((XObject*)action, XSignal(XAction_toggled_signal),
                       (XObject*)self, toolbutton_actionToggledSlot,
-                      XConnectionType_Direct);
+                      (XConnectionType)(XConnectionType_Direct |
+                                        XConnectionType_Unique));
     XObject_connect((XObject*)action,
                       XSignal(XAction_enabledChanged_signal),
                       (XObject*)self, toolbutton_actionEnabledSlot,
-                      XConnectionType_Direct);
+                      (XConnectionType)(XConnectionType_Direct |
+                                        XConnectionType_Unique));
     XObject_connect((XObject*)action, XSignal(XObject_destroyed_signal),
                       (XObject*)self, toolbutton_actionDestroyedSlot,
-                      XConnectionType_Direct);
-    XObject_connect((XObject*)action, XSignal(XAction_triggered_signal),
-                      (XObject*)self, toolbutton_actionTriggeredSlot,
-                      XConnectionType_Direct);
+                      (XConnectionType)(XConnectionType_Direct |
+                                        XConnectionType_Unique));
 }
 
 static void toolbutton_disconnectAction(XToolButton* self, XAction* action)
 {
     if (!action)
         return;
+    /* triggered 转发由动作列表记账单独收口（toolbutton_untrackAction）：
+     * 换默认动作时旧动作仍留在动作列表里，其 triggered 转发必须保留。 */
     XObject_disconnect((XObject*)action, XSignal(XAction_changed_signal),
                          (XObject*)self, toolbutton_actionChangedSlot);
     XObject_disconnect((XObject*)action, XSignal(XAction_toggled_signal),
@@ -243,10 +297,196 @@ static void toolbutton_disconnectAction(XToolButton* self, XAction* action)
     XObject_disconnect((XObject*)action,
                          XSignal(XAction_enabledChanged_signal),
                          (XObject*)self, toolbutton_actionEnabledSlot);
-    XObject_disconnect((XObject*)action, XSignal(XObject_destroyed_signal),
-                         (XObject*)self, toolbutton_actionDestroyedSlot);
+    /* destroyed 连接与动作列表记账共用：动作仍在记账集合里时（例如换默认
+     * 动作、旧动作仍留在动作列表）必须保留——否则动作后销毁时记账摘不掉，
+     * 集合里留悬垂指针，下一次差集同步会 XObject_disconnect 已释放对象。
+     * 只有「未挂接记账」的默认动作（如拷贝路径）才在此摘镜像自摘连接。 */
+    if (toolbutton_triggeredIndex(self, action) < 0)
+        XObject_disconnect((XObject*)action,
+                             XSignal(XObject_destroyed_signal),
+                             (XObject*)self, toolbutton_actionDestroyedSlot);
+}
+
+/* ==================== 动作列表 × triggered 转发（矩阵 2536） ====================
+ * Qt 6.8 QToolButton::actionEvent（qtoolbutton.cpp:430-445）：
+ *   ActionAdded   → connect(action, &QAction::triggered, d,
+ *                           &QToolButtonPrivate::onActionTriggered)
+ *   ActionRemoved → if (d->defaultAction == action) d->defaultAction = nullptr;
+ *                   action->disconnect(this)
+ * onActionTriggered 直接 emit triggered(sender)（qtoolbutton.cpp:486-491）。
+ * X 的 XEVENT_TYPE_ACTION_ADDED / ACTION_REMOVED **不携带动作载荷**
+ * （XWidget.h「事件只携带类型」注释），故本组函数以 XWidget_actions 当前
+ * 列表与已挂接集合 m_triggeredActions 做差集同步：新增项连接、消失项断开。
+ * 集合元素为借用 XAction*，容器归按钮所有。 */
+
+/* 动作是否在按钮自身的动作列表中。
+ * @note XWidget_actions 返回**新建值拷贝**（Qt QList 语义），必须释放。 */
+static bool toolbutton_actionInList(const XToolButton* self,
+                                    const XAction* action)
+{
+    XVector* actions;
+    size_t i;
+    size_t n;
+    bool found = false;
+
+    if (!self || !action)
+        return false;
+    actions = XWidget_actions((const XWidget*)self);
+    if (!actions)
+        return false;
+    n = XVector_size(actions);
+    for (i = 0; i < n; ++i) {
+        if (XVector_At_Base(actions, (int64_t)i, XAction*) == action) {
+            found = true;
+            break;
+        }
+    }
+    XClassDelete((XClass*)actions);
+    return found;
+}
+
+/* 已挂接动作在集合中的下标；未挂接返回 -1。 */
+static int64_t toolbutton_triggeredIndex(const XToolButton* self,
+                                         const XAction* action)
+{
+    size_t i;
+    size_t n;
+
+    if (!self || !action || !self->m_triggeredActions)
+        return -1;
+    n = XVector_size(self->m_triggeredActions);
+    for (i = 0; i < n; ++i) {
+        if (XVector_At_Base(self->m_triggeredActions, (int64_t)i, XAction*) ==
+            action)
+            return (int64_t)i;
+    }
+    return -1;
+}
+
+/* 已挂接动作集合惰性创建（元素借用，容器持有）。 */
+static bool toolbutton_triggeredListEnsure(XToolButton* self)
+{
+    if (!self)
+        return false;
+    if (!self->m_triggeredActions) {
+        self->m_triggeredActions =
+            XVector_create_ex(XCLASS_DEFAULT_MEMORY_TYPE, sizeof(void*), true);
+        if (!self->m_triggeredActions)
+            return false;
+    }
+    return true;
+}
+
+/* 只摘记账（动作正在析构时用：连接由信号槽系统回收，不碰连接）。 */
+static void toolbutton_forgetTrackedAction(XToolButton* self, XAction* action)
+{
+    int64_t pos = toolbutton_triggeredIndex(self, action);
+
+    if (pos >= 0)
+        XVector_remove_base(self->m_triggeredActions, pos, 1);
+}
+
+/* 为一个动作挂 triggered 转发 + destroyed 记账（幂等）。
+ * 已在记账集合里也重连一次：Unique 会对已存在的同 (receiver, signal, slot)
+ * 返回 NULL，而对被外部断开的连接则重建（自愈）。 */
+static void toolbutton_trackAction(XToolButton* self, XAction* action)
+{
+    void* elem;
+
+    if (!self || !action)
+        return;
+    if (toolbutton_triggeredIndex(self, action) < 0) {
+        if (!toolbutton_triggeredListEnsure(self))
+            return;
+        elem = (void*)action;
+        if (!XVector_push_back_1_base(self->m_triggeredActions, &elem))
+            return;
+    }
+    /* destroyed 先连：动作先于按钮销毁时把记账指针摘掉（否则集合里留
+     * 悬垂指针，后续差集同步会把它交给 XObject_disconnect 解引用）。
+     * 与默认动作的镜像连接共用同槽，Unique 收敛为一条。 */
+    XObject_connect((XObject*)action, XSignal(XObject_destroyed_signal),
+                      (XObject*)self, toolbutton_actionDestroyedSlot,
+                      (XConnectionType)(XConnectionType_Direct |
+                                        XConnectionType_Unique));
+    XObject_connect((XObject*)action, XSignal(XAction_triggered_signal),
+                      (XObject*)self, toolbutton_actionTriggeredSlot,
+                      (XConnectionType)(XConnectionType_Direct |
+                                        XConnectionType_Unique));
+}
+
+/* 摘除一个动作的 triggered 转发（动作仍在、只是离开动作列表时用）。 */
+static void toolbutton_untrackAction(XToolButton* self, XAction* action)
+{
+    int64_t pos;
+
+    if (!self || !action)
+        return;
+    pos = toolbutton_triggeredIndex(self, action);
+    if (pos < 0)
+        return;
     XObject_disconnect((XObject*)action, XSignal(XAction_triggered_signal),
                          (XObject*)self, toolbutton_actionTriggeredSlot);
+    /* 默认动作仍需 destroyed 镜像自摘（connectAction 里有同槽连接，Unique
+     * 下与记账共用一条）⇒ 只在非默认动作上断开。 */
+    if (action != self->m_defaultAction)
+        XObject_disconnect((XObject*)action,
+                             XSignal(XObject_destroyed_signal),
+                             (XObject*)self, toolbutton_actionDestroyedSlot);
+    XVector_remove_base(self->m_triggeredActions, pos, 1);
+}
+
+/* 按当前动作列表同步（ACTION_ADDED / ACTION_REMOVED 的唯一入口）。 */
+static void toolbutton_syncTrackedActions(XToolButton* self)
+{
+    XVector* actions;
+    size_t i;
+    size_t listCount;
+
+    if (!self)
+        return;
+    actions = XWidget_actions((const XWidget*)self);
+    if (!actions)
+        return;
+    listCount = XVector_size(actions);
+    /* ① 清掉已离开列表的动作（倒序删记账，避免下标搬移）。 */
+    if (self->m_triggeredActions) {
+        for (i = XVector_size(self->m_triggeredActions); i > 0; --i) {
+            XAction* action = XVector_At_Base(self->m_triggeredActions,
+                                              (int64_t)(i - 1), XAction*);
+            bool present = false;
+            size_t j;
+
+            if (!action) {
+                XVector_remove_base(self->m_triggeredActions,
+                                    (int64_t)(i - 1), 1);
+                continue;
+            }
+            for (j = 0; j < listCount; ++j) {
+                if (XVector_At_Base(actions, (int64_t)j, XAction*) == action) {
+                    present = true;
+                    break;
+                }
+            }
+            if (present)
+                continue;
+            /* Qt qtoolbutton.cpp:437-443：默认动作被移除 ⇒ defaultAction
+             * 置空，并断开该动作到按钮的全部镜像连接。 */
+            if (self->m_defaultAction == action) {
+                self->m_defaultAction = NULL;
+                toolbutton_disconnectAction(self, action);
+            }
+            toolbutton_untrackAction(self, action);
+        }
+    }
+    /* ② 为新加入列表的动作挂 triggered 转发。 */
+    for (i = 0; i < listCount; ++i) {
+        XAction* action = XVector_At_Base(actions, (int64_t)i, XAction*);
+
+        if (action)
+            toolbutton_trackAction(self, action);
+    }
+    XClassDelete((XClass*)actions);
 }
 
 /* 把默认动作属性镜像到按钮。 */
@@ -313,6 +553,37 @@ static void toolbutton_mirrorFromAction(XToolButton* self)
                                action ? XAction_isChecked(action) : false);
     XWidget_setEnabled((XWidget*)self,
                        action ? XAction_isEnabled(action) : true);
+    /*
+     * 字体镜像（对标 QToolButton::setDefaultAction，qtoolbutton.cpp:952-953）：
+     *   `if (action->d_func()->fontSet) setFont(action->font());`
+     * ——只有动作**显式** setFont 过才把动作字体覆盖到按钮；动作无 font
+     * （fontSet=false）时**不动**按钮自有字体（Qt 没有「恢复缺省字体」的
+     * 分支，解除默认动作同理）。Qt 的 ActionChanged 会重跑 setDefaultAction
+     * （qtoolbutton.cpp:435-437），本库对应 toolbutton_actionChangedSlot
+     * 重调本函数 ⇒ setFont 后（changed 发出）按钮字体立即跟随。
+     */
+    if (action && XAction_isFontSet(action)) {
+        XWidget* widget = (XWidget*)self;
+        XFont actionFont;
+        XFont currentFont;
+
+        actionFont = XAction_font(action);
+        /*
+         * 同字体跳过（对标 QWidget::setFont → setFont_helper 的早退，
+         * qwidget_p.h:274-277：`if (directFontResolveMask == font.resolveMask()
+         * && data.fnt == font) return;` —— 比的是**控件自己的直接字体**，
+         * 不是父链解析结果）。Qt 的 ActionChanged 会为**任何**属性变化重跑
+         * setDefaultAction（qtoolbutton.cpp:435-437），而本库
+         * XWidget_setFont 的早退暂时撤除（XWidget.c:12961 A/B 注释）⇒ 镜像
+         * 侧必须自己挡住冗余：否则每次勾选/文本变化都触发一次
+         * updateGeometry + 全量 FontChange 传播。
+         */
+        currentFont = XWidget_font((const XWidget*)self);
+        if (!widget->m_fontSet || !XFont_equals(&currentFont, &actionFont))
+            XWidget_setFont(widget, &actionFont);
+        XClassDeinit((XClass*)&currentFont);
+        XClassDeinit((XClass*)&actionFont);
+    }
     toolbutton_refresh(self);
 }
 
@@ -457,8 +728,16 @@ void XToolButton_setDefaultAction(XToolButton* self, XAction* action)
     hadMenu = toolbutton_hasMenu(self);
     toolbutton_disconnectAction(self, self->m_defaultAction);
     self->m_defaultAction = action;
-    if (action)
+    if (action) {
+        /* 对标 Qt 6.8 QToolButton::setDefaultAction（qtoolbutton.cpp:923-924）：
+         *   `if (!actions().contains(action)) addAction(action);`
+         * ——默认动作必须进入按钮自身动作列表，triggered 转发才有列表
+         * 依据（按钮动作列表是「哪些动作触发 forwarded」的唯一事实源）。
+         * XWidget_addAction 是**借用**：失败/成功都不改变动作所有权。 */
+        if (!toolbutton_actionInList(self, action))
+            XWidget_addAction((XWidget*)self, action);
         toolbutton_connectAction(self, action);
+    }
     /*
      * 对标 QToolButton::setDefaultAction（qtoolbutton.cpp:941-947）：
      *   `if (action->menu() && !hadMenu) setPopupMode(MenuButtonPopup);`
@@ -527,8 +806,22 @@ void XToolButton_setMenu(XToolButton* self, XMenu* menu)
         XObject_disconnect((XObject*)self->m_menu,
                              XSignal(XMenu_aboutToHide_signal),
                              (XObject*)self, toolbutton_menuHideSlot);
+        /* [2026-11-21 主线程] 摘 destroyed 自摘链。 */
+        XObject_disconnect((XObject*)self->m_menu,
+                             XSignal(XObject_destroyed_signal),
+                             (XObject*)self, toolbutton_menuDestroyedSlot);
     }
     self->m_menu = menu;
+    if (menu) {
+        /* [2026-11-21 主线程] 菜单 destroyed 自摘（= Qt 的 QPointer<QAction>
+         * 语义，qtoolbutton.cpp:53 `QPointer<QAction> menuAction`）：Qt 侧菜单
+         * 先销毁时指针自动置空；X 侧原为裸借用指针 ⇒ 菜单销毁后 m_menu 悬垂，
+         * 弹层路径（showMenu / 尺寸测算）会解引用它 ⇒ 用-after-free。 */
+        XObject_connect((XObject*)menu,
+                          XSignal(XObject_destroyed_signal),
+                          (XObject*)self, toolbutton_menuDestroyedSlot,
+                          XConnectionType_Direct);
+    }
     toolbutton_refresh(self);
 }
 
@@ -1016,6 +1309,24 @@ static void VXToolButton_timerEvent(XObject* object, XTimerEvent* event)
                   void(*)(XObject*, XTimerEvent*))(object, event);
 }
 
+/* 事件入口：动作列表变化（ACTION_ADDED / ACTION_REMOVED）同步 triggered
+ * 转发连接，其余交基类。对标 Qt 6.8 QToolButton::actionEvent 的
+ * ActionAdded / ActionRemoved 两支（qtoolbutton.cpp:430-445）；X 的事件
+ * 无动作载荷，同步逻辑见 toolbutton_syncTrackedActions。 */
+static bool VXToolButton_event(XWidget* self, XEvent* event)
+{
+    XEventType type;
+
+    if (!self || !event)
+        return false;
+    type = XEvent_type(event);
+    if (type == XEVENT_TYPE_ACTION_ADDED ||
+        type == XEVENT_TYPE_ACTION_REMOVED)
+        toolbutton_syncTrackedActions((XToolButton*)self);
+    return XClass_Parent(XAbstractButton, EXObject_Event,
+                         bool(*)(XWidget*, XEvent*))((XWidget*)self, event);
+}
+
 /* ==================== 选中状态与默认动作（对标 QToolButton 保护槽） ==================== */
 
 /**
@@ -1087,8 +1398,16 @@ static void VXToolButton_copy(XToolButton* self, const XToolButton* other)
     self->m_arrowType = other->m_arrowType;
     self->m_popupMode = other->m_popupMode;
     self->m_autoRaise = other->m_autoRaise;
-    if (self->m_defaultAction)
+    if (self->m_defaultAction) {
+        /* 维持 Qt 不变量：默认动作必在按钮动作列表内（qtoolbutton.cpp:
+         * 923-924），triggered 转发的列表闸才成立。 */
+        if (!toolbutton_actionInList(self, self->m_defaultAction))
+            XWidget_addAction((XWidget*)self, self->m_defaultAction);
         toolbutton_connectAction(self, self->m_defaultAction);
+    }
+    /* [2026-11-22 矩阵 2536] 动作列表不随父类拷贝继承；按目标自身现有
+     * 列表重建 triggered 转发记账（无列表则空操作）。 */
+    toolbutton_syncTrackedActions(self);
     toolbutton_refresh(self);
 }
 
@@ -1115,8 +1434,15 @@ static void VXToolButton_move(XToolButton* self, XToolButton* other)
     other->m_popupMode = XToolButtonPopupMode_DelayedPopup;
     self->m_autoRaise = other->m_autoRaise;
     other->m_autoRaise = false;
-    if (self->m_defaultAction)
+    if (self->m_defaultAction) {
+        /* 同拷贝路径：默认动作必须落在目标自身动作列表内。 */
+        if (!toolbutton_actionInList(self, self->m_defaultAction))
+            XWidget_addAction((XWidget*)self, self->m_defaultAction);
         toolbutton_connectAction(self, self->m_defaultAction);
+    }
+    /* [2026-11-22 矩阵 2536] 按目标自身动作列表重建 triggered 转发记账；
+     * 被搬空对象的列表/记账留在 other，由 other 的析构统一收口。 */
+    toolbutton_syncTrackedActions(self);
     toolbutton_refresh(self);
 }
 
@@ -1124,12 +1450,28 @@ static void VXToolButton_deinit(XToolButton* self)
 {
     if (!self)
         return;
+    /* [2026-11-22 矩阵 2536] 先摘全部动作的 triggered 转发与记账
+     * （默认动作的 destroyed 镜像随下方 disconnectAction 收口）。 */
+    if (self->m_triggeredActions) {
+        size_t i;
+        for (i = XVector_size(self->m_triggeredActions); i > 0; --i) {
+            XAction* action = XVector_At_Base(self->m_triggeredActions,
+                                              (int64_t)(i - 1), XAction*);
+            toolbutton_untrackAction(self, action);
+        }
+        XClassDelete((XClass*)self->m_triggeredActions);
+        self->m_triggeredActions = NULL;
+    }
     toolbutton_disconnectAction(self, self->m_defaultAction);
     self->m_defaultAction = NULL;
     if (self->m_menu) {
         XObject_disconnect((XObject*)self->m_menu,
                              XSignal(XMenu_aboutToHide_signal),
                              (XObject*)self, toolbutton_menuHideSlot);
+        /* [2026-11-21] 摘 destroyed 自摘链。 */
+        XObject_disconnect((XObject*)self->m_menu,
+                             XSignal(XObject_destroyed_signal),
+                             (XObject*)self, toolbutton_menuDestroyedSlot);
         self->m_menu = NULL;
     }
     XClass_Deinit_Parent(XAbstractButton, (XAbstractButton*)self);
@@ -1157,6 +1499,9 @@ XVtable* XToolButton_class_init(void)
     XVTABLE_OVERLOAD_DEFAULT(EXWidget_MouseReleaseEvent,
                              VXToolButton_mouseReleaseEvent);
     XVTABLE_OVERLOAD_DEFAULT(EXObject_TimerEvent, VXToolButton_timerEvent);
+    /* [2026-11-22 矩阵 2536] ACTION_ADDED/ACTION_REMOVED 接线（对标
+       QToolButton::actionEvent，qtoolbutton.cpp:430-445）。 */
+    XVTABLE_OVERLOAD_DEFAULT(EXObject_Event, VXToolButton_event);
     XVTABLE_OVERLOAD_DEFAULT(EXClass_Copy, VXToolButton_copy);
     XVTABLE_OVERLOAD_DEFAULT(EXClass_Move, VXToolButton_move);
     XVTABLE_OVERLOAD_DEFAULT(EXClass_Deinit, VXToolButton_deinit);

@@ -45,7 +45,9 @@ void HsfHomePage_adapt(XWidget* page, bool compact);
  * @brief      刷新看板数据（三卡数值 + 设备状态表）。
  * @param page 页根控件（HsfHomePage_create 返回值；NULL 安全）。
  * @note       由主窗帧泵在首页可见时按 200ms 节流调用；页自身不开定时器
- *             （避免页面销毁时的注销时序问题）。
+ *             （避免页面销毁时的注销时序问题）。函数内另有显式可见性闸
+ *             （2026-11-22）：主窗最小化/整页隐藏时直接跳过回填，恢复后
+ *             下一拍整体补齐。
  */
 void HsfHomePage_refresh(XWidget* page);
 

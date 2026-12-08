@@ -4126,9 +4126,16 @@ static void hsfAppHandlePumpControl(XLinkSession* session,
                 if (!el) continue;
                 k = XBsonElement_key_const(el);
                 val = XBsonElement_value_const(el);
-                if (k && val)
-                    XBsonDocument_insert_keyUtf8_value(
-                        resp, XString_constData(k), (XBsonValue*)val);
+                /* [2026-11-22 根修] 键是 XString（内码缓冲）⇒ 必须经
+                 * XString_toUtf8 取 UTF-8 字节，不能把 constData（内码
+                 * 缓冲指针）直接当 char* 传；当前键均为 ASCII 未显形，
+                 * 非 ASCII 键会取错字节（AGENTS.md「XString 是内码缓冲」）。 */
+                if (k && val) {
+                    const char* kUtf8 = XString_toUtf8(k);
+                    if (kUtf8)
+                        XBsonDocument_insert_keyUtf8_value(resp, kUtf8,
+                                                           (XBsonValue*)val);
+                }
             }
             respBytes = XBsonDocument_toBson(resp);
             XClassDelete((XClass*)resp);

@@ -207,8 +207,29 @@ XFileDeviceError XFileDevice_error(const XFileDevice* device);
 /**
  * @brief 清除错误状态
  * @param device XFileDevice 对象指针
+ * @note 对齐 Qt 6.8 `QFileDevice::unsetError()`（qfiledevice.cpp:598-603 →
+ *       `QFileDevicePrivate::setError(NoError)`，qfiledevice.cpp:35-39）：
+ *       **错误码归 NoError 的同时清空 QIODevice 的错误文案**
+ *       （`errorString.clear()`）——否则上一次失败的文案会一直挂在
+ *       `XIODevice_errorString()` 上。
  */
 void XFileDevice_unsetError(XFileDevice* device);
+
+/**
+ * @brief 设置文件错误码与错误文案（对标 Qt protected `QFileDevice::setError`）
+ * @details Qt 6.8 的 `QFileDevicePrivate::setError(err, errStr)` 把两者写进
+ *          **同一份** QFileDevicePrivate（继承 QIODevicePrivate）的 `error` /
+ *          `errorString`（qfiledevice.cpp:41-45；`errorString()` 由
+ *          QIODevice 继承，qiodevice.cpp:2129-2135）——X 侧对应
+ *          `m_error` + `XIODevice_setErrorString`。所有文件失败路径
+ *          （open/read/write/seek/resize/permissions）经本函数落文案，
+ *          使 `XIODevice_errorString()` 有真实来源（不再恒 "Unknown error"）。
+ * @param device XFileDevice 对象指针；NULL 无操作。
+ * @param error 错误码。
+ * @param errorString UTF-8 文案；NULL 等同清空文案（Qt 的 errStr 为空串）。
+ */
+void XFileDevice_setError(XFileDevice* device, XFileDeviceError error,
+                          const char* errorString);
 
 /* ============================================================================
  * 文件特有操作（非虚函数）

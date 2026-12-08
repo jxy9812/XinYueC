@@ -425,7 +425,7 @@ static void cli_refreshStatus(const char* note)
         XSize rsz;
         char buf[256];
         XGuiClient_statistics(g_client, &st);
-        XGuiClient_remoteSize(g_client, &rsz);
+        rsz = XGuiClient_remoteSize(g_client);
         snprintf(buf, sizeof(buf),
                  "客户端: %s\n状态=%d 远端=%ux%u 档位=%s\n"
                  "帧=%u tile=%u 收=%llu B 发=%llu B rtt=%ums",
@@ -512,7 +512,7 @@ static void cli_statsPoll(void* user)
     if (g_lastStatsMs != 0 && now - g_lastStatsMs < 2000) return;
     g_lastStatsMs = now;
     XGuiClient_statistics(g_client, &st);
-    XGuiClient_remoteSize(g_client, &rsz);
+    rsz = XGuiClient_remoteSize(g_client);
     XPrintf("XGuiRemoteDemo: stats state=%d frames=%u tiles=%u "
             "fps=%u.%02u rx=%llu tx=%llu rtt=%ums remote=%ux%u profile=%s "
             "udp=%d\n",

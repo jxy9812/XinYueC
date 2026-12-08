@@ -1248,12 +1248,13 @@ XString* XImageReader_fileName(const XImageReader* self)
 const char* XImageReader_fileName_2(const XImageReader* self)
 { return XString_toUtf8(XImageReader_fileName_const(self)); }
 
-void XImageReader_size(const XImageReader* self, XSize* out)
+XSize XImageReader_size(const XImageReader* self)
 {
-    if (!out) return;
-    out->width = 0;
-    out->height = 0;
-    if (!self || !self->m_data) return;
+    /* [按值返回 2026-11-25] 原 void(self, XSize* out)：先清零再按处理器
+     * 支持情况回填（未支持 ⇒ 保持 0），逐值不变。 */
+    XSize out;
+    XSize_init(&out, 0, 0);
+    if (!self || !self->m_data) return out;
     XImageReader_ensureHandler((XImageReader*)self);
     if (self->m_data->m_handler) {
         /* Qt 只在处理器声明支持 Size 时查询该选项；处理器已经存在但
@@ -1261,18 +1262,19 @@ void XImageReader_size(const XImageReader* self, XSize* out)
         if (XImageIOHandler_supportsOption_base(self->m_data->m_handler,
                                                  XImageIOHandlerOption_Size))
             (void)XImageIOHandler_option_base(self->m_data->m_handler,
-                                              XImageIOHandlerOption_Size, out);
-        return;
+                                              XImageIOHandlerOption_Size, &out);
+        return out;
     }
 #if !XIMAGEIOPLUGIN_ON
     /* 插件发现开启时，Qt 的 supportsOption(Size) 在处理器创建失败后
        直接返回 false；不能绕过处理器再按裸文件头推导尺寸。插件裁剪
        关闭时保留 XImageCodec 的嵌入式读取路径。 */
     if (XImageReader_probeSize((XImageReader*)self)) {
-        out->width = self->m_data->m_sizeW;
-        out->height = self->m_data->m_sizeH;
+        out.width = self->m_data->m_sizeW;
+        out.height = self->m_data->m_sizeH;
     }
 #endif
+    return out;
 }
 
 XImageFormat XImageReader_imageFormatValue(const XImageReader* self)
@@ -1360,15 +1362,15 @@ void XImageReader_setClipRect(XImageReader* self, const XRect* rect)
     self->m_data->m_hasClipRect = true;
 }
 
-void XImageReader_clipRect(const XImageReader* self, XRect* out)
+XRect XImageReader_clipRect(const XImageReader* self)
 {
-    if (out)
-    {
-        out->x = (self && self->m_data) ? self->m_data->m_clipX : 0;
-        out->y = (self && self->m_data) ? self->m_data->m_clipY : 0;
-        out->width = (self && self->m_data) ? self->m_data->m_clipW : 0;
-        out->height = (self && self->m_data) ? self->m_data->m_clipH : 0;
-    }
+    /* [按值返回 2026-11-25] 原 void(self, XRect* out)：逐字段口径不变。 */
+    XRect out;
+    out.x = (self && self->m_data) ? self->m_data->m_clipX : 0;
+    out.y = (self && self->m_data) ? self->m_data->m_clipY : 0;
+    out.width = (self && self->m_data) ? self->m_data->m_clipW : 0;
+    out.height = (self && self->m_data) ? self->m_data->m_clipH : 0;
+    return out;
 }
 
 void XImageReader_setScaledSize(XImageReader* self, const XSize* size)
@@ -1379,13 +1381,13 @@ void XImageReader_setScaledSize(XImageReader* self, const XSize* size)
     self->m_data->m_hasScaledSize = true;
 }
 
-void XImageReader_scaledSize(const XImageReader* self, XSize* out)
+XSize XImageReader_scaledSize(const XImageReader* self)
 {
-    if (out)
-    {
-        out->width = (self && self->m_data) ? self->m_data->m_scaledW : 0;
-        out->height = (self && self->m_data) ? self->m_data->m_scaledH : 0;
-    }
+    /* [按值返回 2026-11-25] 原 void(self, XSize* out)：逐值不变。 */
+    XSize out;
+    out.width = (self && self->m_data) ? self->m_data->m_scaledW : 0;
+    out.height = (self && self->m_data) ? self->m_data->m_scaledH : 0;
+    return out;
 }
 
 void XImageReader_setQuality(XImageReader* self, int quality)
@@ -1404,15 +1406,15 @@ void XImageReader_setScaledClipRect(XImageReader* self, const XRect* rect)
     self->m_data->m_hasScaledClipRect = true;
 }
 
-void XImageReader_scaledClipRect(const XImageReader* self, XRect* out)
+XRect XImageReader_scaledClipRect(const XImageReader* self)
 {
-    if (out)
-    {
-        out->x = (self && self->m_data) ? self->m_data->m_scaledClipX : 0;
-        out->y = (self && self->m_data) ? self->m_data->m_scaledClipY : 0;
-        out->width = (self && self->m_data) ? self->m_data->m_scaledClipW : 0;
-        out->height = (self && self->m_data) ? self->m_data->m_scaledClipH : 0;
-    }
+    /* [按值返回 2026-11-25] 原 void(self, XRect* out)：逐字段口径不变。 */
+    XRect out;
+    out.x = (self && self->m_data) ? self->m_data->m_scaledClipX : 0;
+    out.y = (self && self->m_data) ? self->m_data->m_scaledClipY : 0;
+    out.width = (self && self->m_data) ? self->m_data->m_scaledClipW : 0;
+    out.height = (self && self->m_data) ? self->m_data->m_scaledClipH : 0;
+    return out;
 }
 
 void XImageReader_setBackgroundColor(XImageReader* self, uint32_t color)
@@ -1706,7 +1708,7 @@ bool XImageReader_read(XImageReader* self, XImage* out)
     if ((scaledSize.width <= 0 && scaledSize.height > 0) ||
         (scaledSize.height <= 0 && scaledSize.width > 0) ||
         (!XIMAGEIOPLUGIN_ON && !self->m_data->m_handler))
-        XImageReader_size(self, &requestedSize);
+        requestedSize = XImageReader_size(self);
     {
         int allocationLimitMb = XImageReader_effectiveAllocationLimit();
         if (allocationLimitMb > 0 && requestedSize.width > 0 &&
@@ -2092,27 +2094,29 @@ int XImageReader_currentImageNumber(const XImageReader* self)
     return XImageIOHandler_currentImageNumber_base(self->m_data->m_handler);
 }
 
-void XImageReader_currentImageRect(const XImageReader* self, XRect* out)
+XRect XImageReader_currentImageRect(const XImageReader* self)
 {
-    if (!out) return;
-    XMemset(out, 0, sizeof(XRect));
+    /* [按值返回 2026-11-25] 原 void(self, XRect* out)：先清零，再按动画帧
+     * 或处理器回填（取不到 ⇒ 保持零矩形），逐值不变。 */
+    XRect out;
+    XRect_init(&out, 0, 0, 0, 0);
 #if XIMAGECODEC_ON && XIMAGECODEC_GIF_ON && XIMAGECODEC_GIF_ANIM_ON
     if (self && self->m_data && XImageReader_prepareAnimation((XImageReader*)self) &&
         self->m_data->m_animation) {
         int frame = self->m_data->m_currentImageNumber;
         if (frame >= 0 && frame < self->m_data->m_animation->frameCount) {
             const XImageCodecFrame* value = &self->m_data->m_animation->frames[frame];
-            out->x = value->left;
-            out->y = value->top;
-            out->width = value->width;
-            out->height = value->height;
-            return;
+            out.x = value->left;
+            out.y = value->top;
+            out.width = value->width;
+            out.height = value->height;
+            return out;
         }
     }
 #endif
     if (!self || !self->m_data || !XImageReader_ensureHandler((XImageReader*)self))
-        return;
-    XImageIOHandler_currentImageRect_base(self->m_data->m_handler, out);
+        return out;
+    return XImageIOHandler_currentImageRect_base(self->m_data->m_handler);
 }
 
 XImageReaderError XImageReader_error(const XImageReader* self)

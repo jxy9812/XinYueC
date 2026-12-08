@@ -30,8 +30,26 @@ struct XPlatformOffscreenSurface
     XMemoryType m_memory;
     uint32_t m_width;
     uint32_t m_height;
+    XPlatformSurfaceFormat m_format; /**< 创建期平台实际格式快照。 */
     bool m_valid;
 };
+
+void XPlatformSurfaceFormat_init(XPlatformSurfaceFormat* self)
+{
+    if (!self) return;
+    self->redBufferSize = -1;
+    self->greenBufferSize = -1;
+    self->blueBufferSize = -1;
+    self->alphaBufferSize = -1;
+    self->depthBufferSize = -1;
+    self->stencilBufferSize = -1;
+    self->samples = -1;
+    self->renderableType = 0;
+    self->majorVersion = 0;
+    self->minorVersion = 0;
+    self->profile = 0;
+    self->swapBehavior = 0;
+}
 
 bool XPlatformGraphics_isOpenGLAvailable(void)
 {
@@ -152,9 +170,12 @@ XPlatformOffscreenSurface* XPlatformOffscreenSurface_create_ex(
 {
     XPlatformOffscreenSurface* self;
     void* nativeState = NULL;
+    XPlatformSurfaceFormat format;
     if (width == 0) width = 1;
     if (height == 0) height = 1;
-    if (!XPlatformGraphicsDriver_createOffscreen(width, height, &nativeState) ||
+    XPlatformSurfaceFormat_init(&format);
+    if (!XPlatformGraphicsDriver_createOffscreen(width, height, &nativeState,
+                                                 &format) ||
         !nativeState)
         return NULL;
     self = (XPlatformOffscreenSurface*)XMemory_malloc(sizeof(*self), memory);
@@ -166,6 +187,7 @@ XPlatformOffscreenSurface* XPlatformOffscreenSurface_create_ex(
     self->m_memory = memory;
     self->m_width = width;
     self->m_height = height;
+    self->m_format = format;
     self->m_valid = true;
     return self;
 }
@@ -203,6 +225,15 @@ uint32_t XPlatformOffscreenSurface_width(const XPlatformOffscreenSurface* self)
 uint32_t XPlatformOffscreenSurface_height(const XPlatformOffscreenSurface* self)
 {
     return self ? self->m_height : 0;
+}
+
+bool XPlatformOffscreenSurface_format(const XPlatformOffscreenSurface* self,
+                                      XPlatformSurfaceFormat* outFormat)
+{
+    if (outFormat) XPlatformSurfaceFormat_init(outFormat);
+    if (!XPlatformOffscreenSurface_isValid(self)) return false;
+    if (outFormat) *outFormat = self->m_format;
+    return true;
 }
 
 void* XPlatformOffscreenSurface_getProcAddress(

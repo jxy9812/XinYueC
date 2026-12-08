@@ -27,11 +27,40 @@
  *         qtextformat.h:451）。 */
 #define XTF_FONT_WEIGHT_NORMAL 400
 
-/** @brief 属性表有效判定（init 过的 XVector 才可操作）。 */
+/** @brief 格式类型白名单（对标 QTextFormat::FormatType 的全部合法值，
+ *         qtextformat.h:93-101：InvalidFormat=-1 / BlockFormat=1 /
+ *         CharFormat=2 / ListFormat=3 / FrameFormat=5 / UserFormat=100）。
+ *         Qt 6.8 **没有**独立的 TableFormat 类型：表格式是
+ *         FrameFormat+TableObject、单元格是 CharFormat+TableCellObject
+ *         （qtextformat.h:331-332 isTableFormat/isTableCellFormat）。 */
+static bool xtf_typeKnown(int type)
+{
+    switch (type) {
+    case XTextFormatType_InvalidFormat:
+    case XTextFormatType_BlockFormat:
+    case XTextFormatType_CharFormat:
+    case XTextFormatType_ListFormat:
+    case XTextFormatType_FrameFormat:
+    case XTextFormatType_UserFormat:
+        return true;
+    default:
+        return false;
+    }
+}
+
+/** @brief 属性表有效判定（类型白名单 **且** 内嵌 XVector 虚表已建，两者
+ *         同时成立才算 init 过）。
+ * @details 只比虚表会误判：栈上同址的上一轮对象恰为 XVector/格式对象时，
+ *         虚表指针残留相等 ⇒ 把垃圾当已初始化 ⇒ init/deinit 按野计数遍历
+ *         野属性表 ⇒ 段错误（2026-11-17 B5 复核：XMarkdownParser 增大 32
+ *         字节改变栈布局后 XMarkdown.codeBlocks 稳定复现）。类型白名单
+ *         这道闸对「虚表恰巧残留相等、m_type 是别的结构体首字段」的栈垃圾
+ *         判无效；非法 m_type（含清零后的 0、0xA5 填充、0xFF 填充的非 -1
+ *         值）一律无效——无效对象**不 deinit** 其属性表（野指针不可释放）。 */
 static bool xtf_propsValid(const XTextFormat* self)
 {
-    return self && XClassGetVtable((XClass*)&self->m_props) ==
-                       XVector_class_init();
+    return self && xtf_typeKnown(self->m_type) &&
+           XClassGetVtable((XClass*)&self->m_props) == XVector_class_init();
 }
 
 /** @brief 属性条数（XVector→XContainer 跨结构体强转统一在此）。 */
@@ -117,10 +146,16 @@ static void xtf_propDeinitCb(void* data)
 /** @brief 标量载体构造（XVariant_init 正路：虚表有效 + 堆载荷深拷贝；
  *         裸 memset 载体虚表为 NULL，XClassCopy 按 src 虚表分发会静默
  *         不拷——2026-11-16 实锅，勿改回）。调用方消费后须
- *         XClassDeinit 释放 init 的载荷。 */
+ *         XClassDeinit 释放 init 的载荷。
+ * @warning **先整清载体**：XVariant_init 的库层防呆只在「虚表 != XVariant
+ *          虚表」时才整清；未清零的栈载体若残留上一轮同址 XVariant 的虚表
+ *          （同址栈布局复用），库层会把陈旧 m_data 当本类托管而 free ——
+ *          释放栈/已释放指针（2026-11-17 实测：XTextImageFormat_init 路径
+ *          free(0x7fff…) 直接 abort）。与属性表守卫同一类栈垃圾缺陷。 */
 static void xtf_makeScalar(XVariant* v, int type, const void* data,
                            size_t size)
 {
+    memset(v, 0, sizeof(*v));
     XVariant_init(v, (void*)data, size, type);
 }
 
@@ -155,6 +190,19 @@ static void xtf_storeString(XVariant* slotVar, const char* utf8)
 
 /* ==================== 生命周期 ==================== */
 
+/** @brief 在空壳上建空属性表并注册元素三件回调（m_props 必须已不持有
+ *         载荷：未初始化字节或 deinit 后的清零壳）。
+ * @details 单点收敛「建表 + 挂回调」三处（init / copy / move 的源重建），
+ *          避免三份重复手抄漏项。 */
+static void xtf_initProps(XTextFormat* self)
+{
+    /* useCow=false：元素含堆载荷，COW 浅共享必然踩双重释放。 */
+    XVector_init(&self->m_props, sizeof(XTextFormatProperty), false);
+    XContainerSetDataCopyMethod(&self->m_props, xtf_propCopyCb);
+    XContainerSetDataMoveMethod(&self->m_props, xtf_propMoveCb);
+    XContainerSetDataDeinitMethod(&self->m_props, xtf_propDeinitCb);
+}
+
 void XTextFormat_init(XTextFormat* self, int type)
 {
     if (!self) return;
@@ -163,11 +211,7 @@ void XTextFormat_init(XTextFormat* self, int type)
     else
         memset(self, 0, sizeof(*self)); /* 未清零栈实例防呆（对齐 XVariant_init） */
     self->m_type = type;
-    /* useCow=false：元素含堆载荷，COW 浅共享必然踩双重释放。 */
-    XVector_init(&self->m_props, sizeof(XTextFormatProperty), false);
-    XContainerSetDataCopyMethod(&self->m_props, xtf_propCopyCb);
-    XContainerSetDataMoveMethod(&self->m_props, xtf_propMoveCb);
-    XContainerSetDataDeinitMethod(&self->m_props, xtf_propDeinitCb);
+    xtf_initProps(self);
 }
 
 void XTextFormat_deinit(XTextFormat* self)
@@ -176,7 +220,11 @@ void XTextFormat_deinit(XTextFormat* self)
     int n;
     if (!self) return;
     if (!xtf_propsValid(self)) {
+        /* 无效对象（未初始化/垃圾 m_type）：属性表可能正是野指针，
+         * **不碰**（deinit 野表必崩）；只清壳并落 Invalid 类型——否则
+         * memset 后 type=0 会让 XTextFormat_isValid 误报 true。 */
         memset(self, 0, sizeof(*self));
+        self->m_type = XTextFormatType_InvalidFormat;
         return;
     }
     /* 手动逐条析构（容器回调同款动作的显式一次）——即便容器 remove/clear
@@ -197,9 +245,14 @@ void XTextFormat_copy(XTextFormat* dst, const XTextFormat* src)
 {
     if (!dst || dst == src) return;
     XTextFormat_deinit(dst);
-    if (!src) return;
-    dst->m_type = src->m_type;
-    if (!xtf_propsValid(src)) return;
+    /* 目标恒建好属性表：源为空表/无效时 dst 仍是「可继续 setProperty 的
+     * 空格式」——旧实现直接 return 会留下「无属性表的死壳」⇒ 后续写入
+     * 静默丢弃（Qt 的 QTextFormat 拷贝不区分「空表」与「无表」）。 */
+    dst->m_type = (src && xtf_propsValid(src))
+                      ? src->m_type
+                      : XTextFormatType_InvalidFormat;
+    xtf_initProps(dst);
+    if (!src || !xtf_propsValid(src)) return;
     if (xtf_propCount(src) == 0) return;
     /* XVector 多态深拷贝（VXClass_copy 非 COW 分支）：目标先释放旧资源，
      * 逐元素经注册的 DataCopyMethod 深拷贝（XVector.c:223-244）。 */
@@ -210,8 +263,11 @@ void XTextFormat_move(XTextFormat* dst, XTextFormat* src)
 {
     if (!dst || !src || dst == src) return;
     XTextFormat_deinit(dst);
+    xtf_initProps(dst); /* 目标恒为可用的空格式（与 copy 同口径） */
     if (!xtf_propsValid(src)) {
+        /* 无效源：不清野属性表，只把壳复位为 Invalid（可复用空格式）。 */
         memset(src, 0, sizeof(*src));
+        src->m_type = XTextFormatType_InvalidFormat;
         return;
     }
     dst->m_type = src->m_type;
@@ -219,10 +275,7 @@ void XTextFormat_move(XTextFormat* dst, XTextFormat* src)
     XClassMove(&dst->m_props, (XClass*)&src->m_props);
     src->m_type = XTextFormatType_InvalidFormat;
     /* 源重建立空属性表：保持「合法空格式」状态（虚表/回调齐备）。 */
-    XVector_init(&src->m_props, sizeof(XTextFormatProperty), false);
-    XContainerSetDataCopyMethod(&src->m_props, xtf_propCopyCb);
-    XContainerSetDataMoveMethod(&src->m_props, xtf_propMoveCb);
-    XContainerSetDataDeinitMethod(&src->m_props, xtf_propDeinitCb);
+    xtf_initProps(src);
 }
 
 XTextFormat XTextFormat_make(int type)
@@ -312,7 +365,7 @@ void XTextFormat_setProperty_value(XTextFormat* self, int propertyId,
         } else {
             /* 无效值照存（Qt 无条件存 QVariant() 同口径）；载体走 init
              * 正路保证虚表有效（XClassCopy 按 src 虚表分发） */
-            XVariant_init(&nullValue, NULL, 0, XVariantType_NULL);
+            xtf_makeScalar(&nullValue, XVariantType_NULL, NULL, 0);
             XClassCopy(&slot->value, (const XClass*)&nullValue);
             XClassDeinit((XClass*)&nullValue);
         }
@@ -325,7 +378,7 @@ void XTextFormat_setProperty_value(XTextFormat* self, int propertyId,
         memset(&tmp.value, 0, sizeof(tmp.value));
         XClassCopy(&tmp.value, (const XClass*)value);
     } else {
-        XVariant_init(&tmp.value, NULL, 0, XVariantType_NULL);
+        xtf_makeScalar(&tmp.value, XVariantType_NULL, NULL, 0);
     }
     XVector_push_back_1_base(&self->m_props, &tmp);
     XClassDeinit((XClass*)&tmp.value); /* 临时载体载荷回收（槽内为深拷贝） */

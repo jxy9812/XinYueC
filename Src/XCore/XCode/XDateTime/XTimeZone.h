@@ -19,8 +19,13 @@
  *             - IANA 时区（spec=TimeZone，读 /usr/share/zoneinfo 或内建 UTC
  *               表）为**拥有堆资源**的句柄：由 XTimeZone_create_iana /
  *               XTimeZone_create_iana_path 创建，**必须** XTimeZone_release
- *               释放（对应类型带 _ref/_move 三态）。LocalTime 本库无系统
- *               后端，降级为 UTC 同口径（零偏移、abbr="Local"，见 openNotes）。
+ *               释放（对应类型带 _ref/_move 三态）。spec=LocalTime 的值对象
+ *               仍按**无效时区**口径（Qt 默认 QTimeZone()：isValid=false、
+ *               偏移查询 0）；需要「系统本地时区」时走
+ *               **XTimeZone_createSystemLocal**（对标 Qt
+ *               QTimeZone::systemTimeZone()/QTimeZone(QTimeZone::LocalTime)，
+ *               2026-12-04 接线：POSIX 读 TZ + /etc/localtime 的 TZif，
+ *               Windows 后端未接线，见 openNotes）。
  *
  *             【本轮交付的最小可信子集，且完整可用、有断言、不破坏既有
  *             XDateTime 行为】
@@ -31,15 +36,35 @@
  *                6.8.0 实跑对拍）；
  *             ③ 控件联动所需查询 API（offsetData/abbreviation 按 UTC 时刻）。
  *
- *             【未落地 / 范围外，见 openNotes】（不塞空壳）：hasTransitions/
- *             nextTransition/previousTransition/transitions 全表枚举、
- *             displayName(NameType/LongName/OffsetName 本地化文案)、
+ *             【B4 批补齐（时区/历法残余域）】
+ *             ④ displayName（对标 QTimeZone::displayName）：框架无 XLocale/
+ *                CLDR ⇒ ShortName/OffsetName 两档与 Qt C locale **逐值一致**，
+ *                DefaultName/LongName 走**可解释近似**（IANA 给时区 ID，
+ *                UTC/固定偏移给与 Qt 一致的串）——近似口径见
+ *                XTimeZone_displayName 的 @details 与本文件 @note。
+ *             ⑤ 过渡点族：hasTransitions / nextTransition /
+ *                previousTransition / transitions(from,to)（对标 Qt 6.8 的
+ *                transitions 双参签名，见下 @note）。
+ *
+ * @note     【与任务书的一处签名差异（按 Qt 实现）】任务书写
+ *           `QTimeZone::transitions(QDateTime from)`（qtimezone.h:82），
+ *           但 Qt 6.8.3 原文（qtimezone.h:198 / qtimezone.cpp:1345）为
+ *           **双参** `transitions(const QDateTime &fromDateTime,
+ *           const QDateTime &toDateTime)`（两端含），本库按 Qt 双参落地
+ *           （XTimeZone_transitions(tz, fromUtcMs, toUtcMs, out, max)）。
+ *
+ *             【未落地 / 范围外，见 openNotes】（不塞空壳）：
  *             comment/territory、asBackendZone、availableTimeZoneIds 全量枚举、
- *             fromSecondsAheadOfUtc 别名、systemTimeZoneId 系统后端、
- *             isTimeZoneIdAvailable 全库扫描（需遍历 zoneinfo 目录）。
+ *             fromSecondsAheadOfUtc 别名、**Windows 系统本地时区后端**
+ *             （QWinTimeZonePrivate 的 GetTimeZoneInformation + 注册表 TZI
+ *             动态 DST；本库只有固定偏移/TZif 两种承载，硬接会跨 DST 错一小时
+ *             ⇒ 现 fail-closed 为零偏移，不假称已对齐）、
+ *             isTimeZoneIdAvailable 全库扫描（需遍历 zoneinfo 目录）、
+ *             CLDR 本地化长名（displayName 的 Default/Long 档，需 XLocale）。
  * @warning    spec=TimeZone 的对象由 XTimeZone_create_iana* 创建，调用方
  *             必须 XTimeZone_release 释放；UTC/固定偏移对象禁止 XTimeZone_release
- *             （无堆资源）。
+ *             （无堆资源）。XTimeZone_createSystemLocal 成功时同样返回
+ *             spec=TimeZone 的句柄，**必须** XTimeZone_release。
  * @author     XinYueC 团队
  */
 #ifndef XTIMEZONE_H
@@ -56,13 +81,27 @@ extern "C" {
 /** @brief 时区规格（数值对齐 Qt::TimeSpec，qnamespace.h:1239-1244）。 */
 typedef enum XTimeSpec
 {
-    XTimeSpec_LocalTime    = 0, /**< 本地时区（本库无系统后端，降级为 UTC 同口径）。 */
+    XTimeSpec_LocalTime    = 0, /**< 本地时区（值对象此 spec=**无效时区**，Qt 默认
+                                 *   QTimeZone() 口径：isValid=false、偏移 0；系统本地
+                                 *   时区请用 XTimeZone_createSystemLocal）。 */
     XTimeSpec_UTC          = 1, /**< UTC（零偏移）。 */
     XTimeSpec_OffsetFromUTC = 2,/**< 固定 UTC 偏移（秒）。 */
     XTimeSpec_TimeZone     = 3  /**< IANA 时区（读 TZif，拥有堆资源）。 */
 } XTimeSpec;
 
-/** @brief 偏移数据（对标 QTimeZone::OffsetData）。 */
+/** @brief 显示名类型（对标 QTimeZone::NameType，数值一致：
+ *         qtimezone.h:153-158 DefaultName=0/LongName=1/ShortName=2/OffsetName=3）。 */
+typedef enum XTimeZoneNameType
+{
+    XTimeZoneNameType_DefaultName = 0, /**< 缺省名（Qt 走 CLDR 长名）。 */
+    XTimeZoneNameType_LongName    = 1, /**< 长名（Qt 走 CLDR 长名）。 */
+    XTimeZoneNameType_ShortName   = 2, /**< 短名/缩写（TZif 缩写，如 "EST"）。 */
+    XTimeZoneNameType_OffsetName  = 3  /**< 偏移名（"UTC±hh:mm[:ss]"）。 */
+} XTimeZoneNameType;
+
+/** @brief 偏移数据（对标 QTimeZone::OffsetData）。
+ * @note   m_abbreviation 为**借用**指针（尾部追加字段，见下）。
+ */
 typedef struct XTimeZoneOffsetData
 {
     int64_t m_atUtcMs;        /**< 该偏移生效的 UTC 时刻（毫秒）。 */
@@ -70,6 +109,12 @@ typedef struct XTimeZoneOffsetData
     int     m_standardTimeOffset; /**< 标准时偏移（秒）。 */
     int     m_daylightTimeOffset;  /**< 夏令时偏移（秒，0=非夏令时）。 */
     bool    m_isValid;        /**< 数据是否有效（IANA 解析成功）。 */
+    /* ---- 尾部追加（避免插位打乱既有初值/字段偏移） ---- */
+    const char* m_abbreviation; /**< 该时刻生效的缩写（**借用**，禁止释放）。
+                                 * IANA：指向 TZif 缩写池（随 XTimeZone_release 失效）；
+                                 * UTC：静态字面量 "UTC"；
+                                 * 固定偏移：函数内静态缓冲（与 XTimeZone_id 同款
+                                 * 零分配口径，线程不安全、连续调用会被覆盖）。 */
 } XTimeZoneOffsetData;
 
 /**
@@ -97,6 +142,38 @@ XTimeZone XTimeZone_createOffset(int offsetSeconds);
 XTimeZone XTimeZone_createIana(const char* ianaId);
 /** @brief 按显式 TZif 文件路径构造（无系统路径/板端裁剪时用；失败返回无效）。 */
 XTimeZone XTimeZone_createIanaPath(const char* tzFilePath);
+/**
+ * @brief 解析**系统本地时区**（对标 Qt 6.8 QTimeZone::systemTimeZone() /
+ *        QTimeZone(QTimeZone::LocalTime) 的系统解析口径）。
+ * @details 解析顺序（2026-12-04 接线；POSIX 直读 TZif，**不依赖 libc
+ *          tzset/localtime_r**——本库的偏移查询由自身 TZif 解析承担）：
+ *          ① `TZ` 环境变量（XSystem_environment，非 getenv）：
+ *             - 存在且为空 ⇒ UTC（POSIX：`TZ=""` 即 UTC）；
+ *             - 以 ':' 开头 ⇒ 去掉 ':' 再按下面两档处理（POSIX `TZ=:...`）；
+ *             - 绝对路径（`/usr/...`，Windows 盘符 `C:/...`）⇒ 直接按
+ *               TZif 文件读（XTimeZone_createIanaPath）；
+ *             - 其余 `Area/City` ⇒ zoneinfo 相对路径（XTimeZone_createIana）；
+ *             - 值恰为 `UTC`/`GMT`/`UTC0`/`GMT0` 且 zoneinfo 里没有该文件
+ *               （最小系统/Windows）⇒ 固定零偏移的 UTC 时区；
+ *             值不可解析时**继续**走 ②（按「全部失败才降级」口径处理）。
+ *          ② `readlink("/etc/localtime")`：目标里 `zoneinfo/` 之后的段即
+ *             IANA id ⇒ ②-a 用 XTimeZone_createIana 解析；目标本身是绝对
+ *             路径但不在 zoneinfo 下 ⇒ ②-b 直接按 TZif 读；
+ *          ③ ② 读不到链路时直接 `XTimeZone_createIanaPath("/etc/localtime")`
+ *             （glibc 允许直接读该文件；发行版常把它做成符号链接，stat/open
+ *             自动跟随）。
+ *          ④ **全部失败 ⇒ 返回无效时区（fail-closed）**：调用方按既有
+ *             零偏移口径处理，不伪造「本地=UTC」的成功（与
+ *             XTimeZone_createIana 的失败口径一致）。
+ * @note Windows 后端**未接线**（本库无注册表 TZI 动态 DST 承载，硬接会在
+ *       DST 边界错一小时）⇒ Windows 上通常返回无效（零偏移），已在文件头
+ *       openNotes 登记；TZ 为绝对 TZif 路径时 Windows 亦可解析。
+ * @return 成功返回 spec=TimeZone 的**拥有堆资源**句柄（**调用方必须
+ *         XTimeZone_release**；TZ 为 UTC 别名且无 zoneinfo 时为 spec=UTC
+ *         值对象，release 为 no-op）；失败返回 spec=LocalTime 的无效值
+ *         （isValid=false，offset 查询 0）。
+ */
+XTimeZone XTimeZone_createSystemLocal(void);
 /** @brief 释放 IANA 时区拥有的堆资源（id + data）；UTC/固定偏移为 no-op（无堆资源）。 */
 void XTimeZone_release(XTimeZone* tz);
 
@@ -148,6 +225,85 @@ XString* XTimeZone_abbreviation(const XTimeZone* tz, int64_t atUtcMs);
  * @return XTimeZoneOffsetData；无效/解析失败返回 m_isValid=false。
  */
 XTimeZoneOffsetData XTimeZone_offsetData(const XTimeZone* tz, int64_t atUtcMs);
+
+/* ==================== 显示名（对标 QTimeZone::displayName，qtimezone.h:178-183） ==================== */
+
+/**
+ * @brief 取时区在给定时刻的显示名（对标 QTimeZone::displayName(QDateTime,
+ *        QTimeZone::NameType, const QLocale&)）。
+ * @details **近似实现（框架无 XLocale/CLDR）**——按 Qt 6.8.0 本机探针
+ *          （qtimezoneprivate.cpp:179-199 / 1022-1038 / 1072-1092）逐档对齐：
+ *          - ShortName：**缩写**（TZif 缩写 "EST"/"EDT"；UTC 为 "UTC"；
+ *            固定偏移为 "UTC+08:00"）——与 Qt C locale **逐值一致**；
+ *          - OffsetName：**偏移串** "UTC±hh:mm[:ss]"（零偏移恒带 ":00"，
+ *            如 "UTC-05:00"）——与 Qt C locale **逐值一致**；
+ *          - DefaultName / LongName：Qt 走 CLDR 本地化长名（如
+ *            "Eastern Standard Time"），**本库无 XLocale 与 CLDR 数据**
+ *            ⇒ 取**可解释近似**：IANA 时区给 **时区 ID**（如
+ *            "America/New_York"）、UTC 给 "UTC"、固定偏移给 "UTC±hh:mm[:ss]"
+ *            （后两者与 Qt 逐值一致）。此差异**已登记**，不冒充一致。
+ * @param tz 时区（NULL/无效返回空串）。
+ * @param atUtcMs 该时刻的 UTC 毫秒。
+ * @param nameType XTimeZoneNameType 枚举码；越界按 DefaultName 处理。
+ * @return 新建 XString*（**调用方 XClassDelete**）；失败/无效返回空串对象。
+ */
+XString* XTimeZone_displayName(const XTimeZone* tz, int64_t atUtcMs,
+                               int nameType);
+
+/* ==================== 过渡点（对标 QTimeZone::transitions 族，
+ *                     qtimezone.h:195-198） ==================== */
+
+/**
+ * @brief 该时区是否有过渡点（对标 QTimeZone::hasTransitions）。
+ * @details Qt 口径（qtimezone.cpp:1243-1260）：UTC 与固定偏移恒 false；
+ *          IANA 时区（TZ 后端）恒 true（qtimezoneprivate_tz.cpp:1183-1186
+ *          无条件返回 true，即便该区无 DST 规则）；spec=LocalTime 的**无效**
+ *          值对象（Qt 默认 QTimeZone()）返回 false；系统本地时区经
+ *          XTimeZone_createSystemLocal 解析成 TimeZone 规格后再查。
+ * @param tz 时区；NULL 返回 false。
+ * @return 有过渡点返回 true。
+ */
+bool XTimeZone_hasTransitions(const XTimeZone* tz);
+
+/**
+ * @brief 严格晚于给定时刻的**第一个**过渡点（对标 QTimeZone::nextTransition）。
+ * @details 过渡点取自 TZif 过渡表；表外（2037 之后）按 POSIX 规则外推
+ *          （对标 Qt getPosixTransitions / calculatePosixTransitions，
+ *          qtimezoneprivate_tz.cpp:1084-1090 / 644-760）。
+ * @param tz 时区（NULL/无效/无过渡点返回 m_isValid=false 的结果）。
+ * @param afterUtcMs 基准 UTC 毫秒（**排他**：严格晚于该时刻）。
+ * @return XTimeZoneOffsetData；无后继过渡点时 m_isValid=false。
+ */
+XTimeZoneOffsetData XTimeZone_nextTransition(const XTimeZone* tz,
+                                             int64_t afterUtcMs);
+
+/**
+ * @brief 严格早于给定时刻的**最后一个**过渡点（对标
+ *        QTimeZone::previousTransition）。
+ * @param tz 时区（NULL/无效/无过渡点返回 m_isValid=false 的结果）。
+ * @param beforeUtcMs 基准 UTC 毫秒（**排他**：严格早于该时刻）。
+ * @return XTimeZoneOffsetData；无前驱过渡点时 m_isValid=false。
+ */
+XTimeZoneOffsetData XTimeZone_previousTransition(const XTimeZone* tz,
+                                                 int64_t beforeUtcMs);
+
+/**
+ * @brief 枚举 [from, to] 区间内的全部过渡点（对标
+ *        QTimeZone::transitions(QDateTime from, QDateTime to)）。
+ * @details Qt 口径（qtimezone.cpp:1345-1368 + qtimezoneprivate.cpp:582-599）：
+ *          区间**两端都含**；结果按时刻升序；表外部分按 POSIX 规则外推。
+ * @param tz 时区；NULL/无效返回 0。
+ * @param fromUtcMs 起始 UTC 毫秒（含）。
+ * @param toUtcMs 结束 UTC 毫秒（含）；小于 from 时返回 0（空区间）。
+ * @param out 输出数组（可为 NULL ⇒ 只回计数）；调用方提供存储。
+ * @param maxCount out 的容量（条）。
+ * @return 区间内的过渡点**总条数**（按时刻升序）；out 非 NULL 且容量不足
+ *         时只写入前 maxCount 条（其余丢弃），返回值仍是总条数
+ *         ⇒ 调用方按「返回值 > maxCount」判断需要扩容重查。
+ */
+int XTimeZone_transitions(const XTimeZone* tz, int64_t fromUtcMs,
+                          int64_t toUtcMs, XTimeZoneOffsetData* out,
+                          int maxCount);
 
 /* ==================== 便捷：本地时间 ↔ UTC 换算（控件联动核心） ==================== */
 

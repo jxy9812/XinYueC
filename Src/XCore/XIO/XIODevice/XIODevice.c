@@ -1096,7 +1096,13 @@ void XIODevice_ungetChar(XIODevice* self, char c)
 	d = self->m_d;
 	if (d->transactionStarted) return;                /* 对齐 Qt：事务中拒绝 */
 	XIODevicePrivate_ungetChar(d, c);
-	if (!XIODevice_isSequential_base(self) && d->pos > 0)
+	/* [2026-11-21 主线程 Qt 对齐] 位置回退改为**无条件**（去掉 `d->pos > 0` 闸）：
+	 * Qt 的 ungetChar（qiodevice.cpp:1786-1803）在非顺序设备上**无条件** `--d->pos`，
+	 * pos 为 0 时会退到 -1（Qt 6.8 探针：pos() 返回 -1、bytesAvailable() 返回 1）。
+	 * 旧实现的 `pos > 0` 闸让 pos 停在 0 ⇒ pos() 可观察值与 Qt 不同。
+	 * 另：位置回退**只在此处发生一次**——XIODevicePrivate_ungetChar 的「栈满退到环首」
+	 * 分支原先也 --d->pos，与此处叠加成**位置双减**（已改为只由本处减一次）。 */
+	if (!XIODevice_isSequential_base(self))
 		--d->pos;                                     /* 对齐 Qt：位置回退一格 */
 }
 

@@ -12244,9 +12244,17 @@ static PainterBitmapFontTable painterBitmapFontBuild(const XFont* font)
     return table;
 }
 
-/** @brief 由 XFont_setPixelSize() 计算实际位图缩放因子。 */
-static float painterBitmapScaleForTable(const XFont* font,
-                                        const PainterBitmapFontTable* table)
+/** @brief 字体「目标像素字号」的唯一换算点（缩放因子与字体度量共用）。
+ *  @details 轮廓表：XFont 的像素字号；未设（<=0）时按点字号经
+ *           XPainter_fontPixelSize 换算（DPI 守卫在彼处），再兜底 upem；
+ *           点阵表：像素字号，未设取表行高。XPainter_maxCharAdvance 需要
+ *           同一像素字号交给 XFontFt 的家族槽（XCore 字体模块不反查
+ *           XGui 的 pt→px 换算）。
+ *  @param font  字体属性对象。
+ *  @param table 已经 painterBitmapFont 解析的度量表（可 NULL）。
+ *  @return 目标像素字号（>0；无字体时可能 0）。 */
+static int painterTargetPixelSize(const XFont* font,
+                                  const PainterBitmapFontTable* table)
 {
     int target = XFont_pixelSize(font);
 #if XFONT_OUTLINE_ON && XPAINTER_PATH_ON
@@ -12263,10 +12271,22 @@ static float painterBitmapScaleForTable(const XFont* font,
         }
         if (target <= 0)
             target = table->m_unitsPerEm;
-        return (float)target / (float)table->m_unitsPerEm;
+        return target;
     }
 #endif /* XFONT_OUTLINE_ON && XPAINTER_PATH_ON */
     if (target <= 0) target = table ? table->m_height : 0;
+    return target;
+}
+
+/** @brief 由 XFont_setPixelSize() 计算实际位图缩放因子。 */
+static float painterBitmapScaleForTable(const XFont* font,
+                                        const PainterBitmapFontTable* table)
+{
+    int target = painterTargetPixelSize(font, table);
+#if XFONT_OUTLINE_ON && XPAINTER_PATH_ON
+    if (table && table->m_bpp == 0 && table->m_unitsPerEm > 0)
+        return (float)target / (float)table->m_unitsPerEm;
+#endif /* XFONT_OUTLINE_ON && XPAINTER_PATH_ON */
     return (float)target / (float)(table && table->m_height > 0
                                        ? table->m_height : 1);
 }
@@ -16524,6 +16544,73 @@ int XPainter_textWidth(const XFont* font, const char* utf8)
     return width;
 }
 
+/** @brief 轮廓 face 的代表字形采样最大步进（FT 家族槽不可用时的回退通道）。
+ *  @details 口径 = 既有 XHeaderView 采样集（ASCII 可见字符 + 全角/宽字形
+ *           样本）；仅用于静态 provider 轮廓 face（无 FT 家族槽，取不到
+ *           hhea 的 advanceWidthMax）。**不能**冒充 QFontMetrics::maxWidth：
+ *           捆绑缺省字体里 hhea 上界是 3em 而所有 Unicode 码点最多 1em
+ *           （见 XPainter_maxCharAdvance 头注），采样永远取不到真值。
+ *  @param font  字体属性对象。
+ *  @param table 度量表（painterBitmapFont 结果）。
+ *  @param scale 当前缩放因子。
+ *  @return 采集中最大单字步进（像素；无字形 0）。 */
+static int painterSampledMaxAdvance(const XFont* font,
+                                    const PainterBitmapFontTable* table,
+                                    float scale)
+{
+    static const char* const kWideSamples[] = {
+        "W", "M", "@",
+        "\xE6\xB1\x89",   /* 汉（全角） */
+        "\xE5\x9B\xBD",   /* 国 */
+        "\xE9\xBB\x8C",   /* 黌 */
+        "\xE2\x88\x9A",   /* √ */
+        "\xE2\x80\xA6",   /* … */
+        NULL
+    };
+    int best = 0;
+    int ch;
+    int i;
+    for (ch = 33; ch <= 126; ++ch)
+    {
+        int w = painterCodepointAdvance(font, table, scale, (uint32_t)ch);
+        if (w > best) best = w;
+    }
+    for (i = 0; kWideSamples[i] != NULL; ++i)
+    {
+        const char* p = kWideSamples[i];
+        uint32_t cp = painter8x16DecodeNext(&p);
+        int w = painterCodepointAdvance(font, table, scale, cp);
+        if (w > best) best = w;
+    }
+    return best;
+}
+
+int XPainter_maxCharAdvance(const XFont* font)
+{
+    PainterBitmapFontTable table = painterBitmapFont(font);
+    float scale = painterBitmapScaleForTable(font, &table);
+    int px = painterTargetPixelSize(font, &table);
+    if (table.m_bpp != 0)
+    {
+        /* 点阵 face：等宽单元格宽（位图引擎的 maxCharWidth 同口径：字库
+           无更宽字形，逐字形解码的步进上限就是单元格宽）。 */
+        return painter8x16Metric(table.m_width, scale);
+    }
+#if XFONT_FT_ON && XFONT_OUTLINE_ON && XPAINTER_PATH_ON
+    {
+        /* FT 家族槽真值（Qt maxWidth 的引擎来源）：XFontFt.h
+           XFontFt_fileMaxAdvance 头注列了实测口径（捆绑字体 3em / 12px
+           ⇒ 36px、32px ⇒ 96px）与「采样必然取不到」的证据。字号用本模块
+           唯一换算点 painterTargetPixelSize（XCore 不反查 XGui）。 */
+        int ftPx = 0;
+        if (px > 0 && XFontFt_fileMaxAdvance(font, px, &ftPx) && ftPx > 0)
+            return ftPx;
+    }
+#endif /* XFONT_FT_ON && XFONT_OUTLINE_ON && XPAINTER_PATH_ON */
+    /* 无 FT 家族槽（静态 provider 轮廓 face / FT 关闭档）：采样回退。 */
+    return painterSampledMaxAdvance(font, &table, scale);
+}
+
 int XPainter_textHeight(const XFont* font)
 {
     PainterBitmapFontTable table = painterBitmapFont(font);
@@ -20021,20 +20108,20 @@ void XPainter_setBrushOrigin(XPainter* self, float x, float y)
     painterRecord_brushOrigin(self);
 }
 
-void XPainter_brushOrigin(const XPainter* self, XPoint* out)
+XPoint XPainter_brushOrigin(const XPainter* self)
 {
     XPointF origin;
-    if (!out)
-        return;
-    out->x = 0;
-    out->y = 0;
+    XPoint out;
+    /* [按值返回 2026-11-25] 原 void(self, XPoint* out)：未激活/为空 ⇒ (0,0)。 */
+    out.x = 0;
+    out.y = 0;
     if (!self || self->m_deviceKind == XPainterDevice_None)
-        return;
+        return out;
     origin.x = self->m_state.m_brushOriginX;
     origin.y = self->m_state.m_brushOriginY;
     /* XPointF_toPoint 与 Qt QPointF::toPoint 一样，对负数也采用对称
        四舍五入；painterRound() 的正数优化不适用于这里。 */
-    *out = XPointF_toPoint(&origin);
+    return XPointF_toPoint(&origin);
 }
 #endif /* XPAINTER_BRUSH_ORIGIN_ON */
 
@@ -20159,7 +20246,7 @@ void XPainter_setClipping(XPainter* self, bool enable)
     painterRecord_clipEnabled(self);
 }
 
-void XPainter_clipBoundingRect(const XPainter* self, XRect* out)
+XRect XPainter_clipBoundingRect(const XPainter* self)
 {
     XImageTransform transform;
     XImageTransform inverse;
@@ -20173,26 +20260,29 @@ void XPainter_clipBoundingRect(const XPainter* self, XRect* out)
     int bottom;
     int64_t width;
     int64_t height;
-    if (!out) return;
-    XMemset(out, 0, sizeof(*out));
+    XRect out;
+    /* [按值返回 2026-11-25] 原 void(self, XRect* out)：先清零，未设置裁剪或
+     * 变换不可逆 ⇒ 保持零矩形，逐值不变。 */
+    XRect_init(&out, 0, 0, 0, 0);
     if (!self || self->m_deviceKind == XPainterDevice_None ||
         !self->m_state.m_hasClipRect)
-        return;
+        return out;
     if (!painterEffectiveTransform(&self->m_state, &transform) ||
         !painterMatrixInvert(&transform, &inverse) ||
         !painterMapRectCorners(&inverse, &self->m_state.m_clipRect,
                                &minX, &minY, &maxX, &maxY))
-        return;
+        return out;
     left = painterFloorInt(minX);
     top = painterFloorInt(minY);
     right = painterCeilInt(maxX);
     bottom = painterCeilInt(maxY);
     width = (int64_t)right - (int64_t)left;
     height = (int64_t)bottom - (int64_t)top;
-    out->x = left;
-    out->y = top;
-    out->width = width > INT_MAX ? INT_MAX : (width > 0 ? (int)width : 0);
-    out->height = height > INT_MAX ? INT_MAX : (height > 0 ? (int)height : 0);
+    out.x = left;
+    out.y = top;
+    out.width = width > INT_MAX ? INT_MAX : (width > 0 ? (int)width : 0);
+    out.height = height > INT_MAX ? INT_MAX : (height > 0 ? (int)height : 0);
+    return out;
 }
 
 #if XPAINTER_CLIP_REGION_ON
@@ -20457,16 +20547,16 @@ void XPainter_setWindow(XPainter* self, const XRect* window)
     painterRecord_viewport(self);
 }
 
-void XPainter_window(const XPainter* self, XRect* out)
+XRect XPainter_window(const XPainter* self)
 {
-    if (!out)
-        return;
+    /* [按值返回 2026-11-25] 原 void(self, XRect* out)：未激活 ⇒ 零矩形。 */
     if (!self || self->m_deviceKind == XPainterDevice_None)
     {
-        XMemset(out, 0, sizeof(*out));
-        return;
+        XRect zero;
+        XRect_init(&zero, 0, 0, 0, 0);
+        return zero;
     }
-    *out = self->m_state.m_window;
+    return self->m_state.m_window;
 }
 
 void XPainter_setViewport(XPainter* self, const XRect* viewport)
@@ -20481,16 +20571,16 @@ void XPainter_setViewport(XPainter* self, const XRect* viewport)
     painterRecord_window(self);
 }
 
-void XPainter_viewport(const XPainter* self, XRect* out)
+XRect XPainter_viewport(const XPainter* self)
 {
-    if (!out)
-        return;
+    /* [按值返回 2026-11-25] 原 void(self, XRect* out)：未激活 ⇒ 零矩形。 */
     if (!self || self->m_deviceKind == XPainterDevice_None)
     {
-        XMemset(out, 0, sizeof(*out));
-        return;
+        XRect zero;
+        XRect_init(&zero, 0, 0, 0, 0);
+        return zero;
     }
-    *out = self->m_state.m_viewport;
+    return self->m_state.m_viewport;
 }
 
 void XPainter_setViewTransformEnabled(XPainter* self, bool enabled)
@@ -20509,48 +20599,50 @@ bool XPainter_viewTransformEnabled(const XPainter* self)
            self->m_state.m_viewTransformEnabled;
 }
 
-bool XPainter_mapWindowToViewport(XPainter* self, const XPoint* pos,
-                                  XPoint* out)
+XPoint XPainter_mapWindowToViewport(XPainter* self, const XPoint* pos)
 {
-    if (!out)
-        return false;
+    /* [按值返回 2026-11-25] 原 bool(self, pos, XPoint* out)：输出在任何失败
+     * 路径都恒等于输入（恒等契约），故直接返回该点；原 bool「是否真的应用
+     * 了变换」不再暴露。 */
+    XPoint out;
     if (pos)
-        *out = *pos;
+        out = *pos;
     else
     {
-        out->x = 0;
-        out->y = 0;
+        out.x = 0;
+        out.y = 0;
     }
     if (!self || self->m_deviceKind == XPainterDevice_None || !pos)
-        return false;
+        return out;
     /* 视图变换停用时的恒等语义与 painterViewTransform 同口径：
-     * 输出等于输入并返回 true（未应用缩放是正确结果，非失败）。 */
+     * 输出等于输入（未应用缩放是正确结果，非失败）。 */
     if (!self->m_state.m_viewTransformEnabled)
-        return true;
-    return painterMapPointViewTransform(&self->m_state.m_window,
-                                        &self->m_state.m_viewport,
-                                        pos, out, true);
+        return out;
+    (void)painterMapPointViewTransform(&self->m_state.m_window,
+                                       &self->m_state.m_viewport,
+                                       pos, &out, true);
+    return out;
 }
 
-bool XPainter_mapViewportToWindow(XPainter* self, const XPoint* pos,
-                                  XPoint* out)
+XPoint XPainter_mapViewportToWindow(XPainter* self, const XPoint* pos)
 {
-    if (!out)
-        return false;
+    /* [按值返回 2026-11-25] 口径同 XPainter_mapWindowToViewport。 */
+    XPoint out;
     if (pos)
-        *out = *pos;
+        out = *pos;
     else
     {
-        out->x = 0;
-        out->y = 0;
+        out.x = 0;
+        out.y = 0;
     }
     if (!self || self->m_deviceKind == XPainterDevice_None || !pos)
-        return false;
+        return out;
     if (!self->m_state.m_viewTransformEnabled)
-        return true;
-    return painterMapPointViewTransform(&self->m_state.m_window,
-                                        &self->m_state.m_viewport,
-                                        pos, out, false);
+        return out;
+    (void)painterMapPointViewTransform(&self->m_state.m_window,
+                                       &self->m_state.m_viewport,
+                                       pos, &out, false);
+    return out;
 }
 
 void XPainter_setViewTransform_static(const XRect* window,
@@ -20584,40 +20676,43 @@ void XPainter_refreshViewTransformViewportSize_static(int width, int height)
     g_xpainterViewViewport.height = height;
 }
 
-bool XPainter_mapWindowToViewport_static(const XPoint* pos, XPoint* out)
+XPoint XPainter_mapWindowToViewport_static(const XPoint* pos)
 {
-    if (!out)
-        return false;
+    /* [按值返回 2026-11-25] 原 bool(pos, XPoint* out)：未激活输出本就等于
+     * 输入（恒等），故直接返回该点。 */
+    XPoint out;
     if (pos)
-        *out = *pos;
+        out = *pos;
     else
     {
-        out->x = 0;
-        out->y = 0;
+        out.x = 0;
+        out.y = 0;
     }
     if (!pos || !painterClassViewTransformActive())
-        return false;
-    return painterMapPointViewTransform(&g_xpainterViewWindow,
-                                        &g_xpainterViewViewport,
-                                        pos, out, true);
+        return out;
+    (void)painterMapPointViewTransform(&g_xpainterViewWindow,
+                                       &g_xpainterViewViewport,
+                                       pos, &out, true);
+    return out;
 }
 
-bool XPainter_mapViewportToWindow_static(const XPoint* pos, XPoint* out)
+XPoint XPainter_mapViewportToWindow_static(const XPoint* pos)
 {
-    if (!out)
-        return false;
+    /* [按值返回 2026-11-25] 口径同上（恒等契约）。 */
+    XPoint out;
     if (pos)
-        *out = *pos;
+        out = *pos;
     else
     {
-        out->x = 0;
-        out->y = 0;
+        out.x = 0;
+        out.y = 0;
     }
     if (!pos || !painterClassViewTransformActive())
-        return false;
-    return painterMapPointViewTransform(&g_xpainterViewWindow,
-                                        &g_xpainterViewViewport,
-                                        pos, out, false);
+        return out;
+    (void)painterMapPointViewTransform(&g_xpainterViewWindow,
+                                       &g_xpainterViewViewport,
+                                       pos, &out, false);
+    return out;
 }
 #endif /* XPAINTER_VIEW_TRANSFORM_ON */
 

@@ -367,13 +367,14 @@ static void valveCardApply(ValveCard* card)
      * ×2 侧 ⇒ 20 次/秒），六张卡各 4 个自绘件。原实现无条件
      * XWidget_update ⇒ 6×4×20 = 480 笔脏区/秒，实测阀页 FPS 95.7。
      * 三个自绘件（徽标/状态点/两个到位点）的值没变就不必重画：
-     *   · 徽标：XLabel_setText 同值已早退，这里只补 update —— 比较文本；
+     *   · 徽标：先比文本，变了才 setText —— XLabel_setText 同值已早退，
+     *     且 label_updateLabel 末尾已 updateGeometry+update，故**不再**
+     *     手动补 XWidget_update（否则真变化时双倍标脏）；
      *   · 圆点：比较 m_state/m_ready/m_on 三元组。 */
     if (XLabel_text(&card->m_badge) == NULL ||
         strcmp(XString_toUtf8(XLabel_text(&card->m_badge)),
                stext ? stext : "") != 0) {
         XLabel_setText_2(&card->m_badge, stext);
-        XWidget_update((XWidget*)&card->m_badge);
     }
     /* [双编码] 颜色由卡头圆点承担（XLabel 无设色接口），文字承担语义
      * ——色弱/黑白屏也能读出状态。 */
@@ -705,6 +706,21 @@ typedef struct HsfMonitorValvePage
 /** @brief 已建页借用指针（模块单例里保存；未建 NULL）。 */
 static HsfMonitorValvePage* s_valvePage = NULL;
 
+/** @brief 页可见才回填（模型更新不在此判：setter 先写模型再调本闸）。
+ *  @note  [隐藏页不回填 2026-11-22] Home 页的页面主题掩码含阀主题
+ *         （hsf_pageTopicMask 的 HSF_PAGE_HOME）⇒ 本页隐藏时 HsfUi 仍
+ *         每拍调 refresh/setControlEnabled/setAlarmBanner。隐藏页的标签
+ *         写入与自绘圆点标脏不产生可见像素，只付布局失效与重绘代价。
+ *         模型（s_valve，静态、与页面解耦）隐藏期照常推进；切回时 HsfUi
+ *         整窗重绘 + 服务端补发首帧补齐界面（与变频器页同口径）。
+ *         建页首次填充走 valveRefreshAll 本身（不走本闸），否则新页在
+ *         主窗显示前会被判隐藏、卡片停在占位文本。 */
+static bool valvePageVisible(void)
+{
+    return s_valvePage &&
+           XWidget_isVisible((XWidget*)&s_valvePage->m_base);
+}
+
 /** @brief 按当前模型重建卡片网格（路数变化/首次建页时调用）。 */
 static void valveRebuildCards(HsfMonitorValvePage* page)
 {
@@ -786,6 +802,15 @@ static void valveRefreshAll(void)
         if (page->m_cards[i]) valveCardApply(page->m_cards[i]);
     }
     valveRefreshBanner(page);
+}
+
+/** @brief 推送/闸门驱动的回填入口：隐藏页只推进模型，不写 UI。
+ *  @note  与 valveRefreshAll 分开：建页首次填充必须无条件跑（那时主窗
+ *         还没 show，可见性判据必然为假），推送路径才需要隐藏闸。 */
+static void valveRefreshIfVisible(void)
+{
+    if (!valvePageVisible()) return;
+    valveRefreshAll();
 }
 
 /* ==================== 公开 API ==================== */
@@ -1074,14 +1099,18 @@ void HsfMonitorValve_setCount(int count)
     if (count == s_valve.m_count) return;
     s_valve.m_count = count;
     /* 路数变化：卡片数量要变。运行期极少发生（服务端配置定死），
-     * 这里只刷已有卡片 + 标记新增卡片在下次建页时补齐。 */
-    valveRefreshAll();
+     * 这里只刷已有卡片 + 标记新增卡片在下次建页时补齐。
+     * [隐藏页只推模型 2026-11-22] 页可见才回填。 */
+    valveRefreshIfVisible();
 }
 
 void HsfMonitorValve_setName(int index, const char* name)
 {
     if (index < 0 || index >= HSF_VALVE_COUNT) return;
     if (!name || !name[0]) return;
+    /* [同值早退 2026-11-22] 每拍 10Hz×6 路重放同名（服务端快照全量下发）
+     * ⇒ 名字没变就不必 snprintf（对齐 Digital/Analog 已先 strcmp 的口径）。 */
+    if (strcmp(s_valve.m_items[index].m_name, name) == 0) return;
     snprintf(s_valve.m_items[index].m_name,
              sizeof(s_valve.m_items[index].m_name), "%s", name);
 }
@@ -1115,13 +1144,17 @@ void HsfMonitorValve_setText(int index, const char* text)
 {
     if (index < 0 || index >= HSF_VALVE_COUNT) return;
     if (!text) text = "";
+    /* [同值早退 2026-11-22] 同 setName：每拍全量重放，值没变不 snprintf。 */
+    if (strcmp(s_valve.m_items[index].m_text, text) == 0) return;
     snprintf(s_valve.m_items[index].m_text,
              sizeof(s_valve.m_items[index].m_text), "%s", text);
 }
 
 void HsfMonitorValve_refresh(void)
 {
-    valveRefreshAll();
+    /* [隐藏页不回填 2026-11-22] 本函数是阀推送的 UI 入口（HsfUi 的
+     * hsfWinValveSync 每拍调）：模型已由 setXxx 先行更新，这里只回填。 */
+    valveRefreshIfVisible();
 }
 
 /* ---- 控制闸 ---- */
@@ -1140,7 +1173,9 @@ void HsfMonitorValve_setControlEnabled(bool enabled, const char* blockedReason)
         snprintf(s_valve.m_blockedReason, sizeof(s_valve.m_blockedReason),
                  "%s", blockedReason);
     }
-    valveRefreshAll();
+    /* [隐藏页只存闸门 2026-11-22] 闸门值已落模型；隐藏页不标脏，
+     * 切页时 hsfWinApplyControlGates 会在页可见后重算一次。 */
+    valveRefreshIfVisible();
 }
 
 bool HsfMonitorValve_controlEnabled(void)
@@ -1157,7 +1192,9 @@ void HsfMonitorValve_setAlarmBanner(const char* text)
     } else {
         snprintf(s_valve.m_alarmText, sizeof(s_valve.m_alarmText), "%s", text);
     }
-    valveRefreshAll();
+    /* [隐藏页只存横幅 2026-11-22] 告警原文已落模型；隐藏页不回填，
+     * 下一条推送/切页补发首帧时再上屏。 */
+    valveRefreshIfVisible();
 }
 
 void HsfMonitorValve_setWriteHandler(HsfValveWriteFn fn, void* userData)

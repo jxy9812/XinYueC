@@ -57,17 +57,43 @@ extern "C" {
    控制器指针恒空，全部编辑 API 无操作。 */
 typedef struct XTextControl XTextControl;
 #endif
+#if XTEXTDOCUMENT_ON
+/* XTextCharFormat（merge/set/current 的 Ex 重载载体；内容随
+   XTEXTDOCUMENT_ON 裁剪，与上方 XTextControl.h 的引入同源）。 */
+#include "XTextFormat.h"
+#endif
 
 #if XWIDGET_ON && XABSTRACTSCROLLAREA_ON && XPLAINTEXTEDIT_ON
 
 /* XVariant 前置声明（loadResource 返回载体；定义见 XData/XVariant）。 */
 typedef struct XVariant XVariant;
 
-/** @brief 换行模式（对标 QPlainTextEdit::LineWrapMode，数值一致）。 */
+/**
+ * @brief      换行模式（四值，数值与 Qt 6.8 QTextEdit::LineWrapMode 一致）。
+ * @details    Qt 6.8.3 原文：qtextedit.h:54-59
+ *             `enum LineWrapMode { NoWrap, WidgetWidth, FixedPixelWidth,
+ *             FixedColumnWidth };`
+ *             - NoWrap(0)：不换行。
+ *             - WidgetWidth(1)：按控件（页面）宽度换行。
+ *             - FixedPixelWidth(2)：按 lineWrapColumnOrWidth 给定的**像素**
+ *               换行（对标 qtextedit.cpp:1539-1541：页面宽 =
+ *               lineWrapColumnOrWidth）。
+ *             - FixedColumnWidth(3)：按 lineWrapColumnOrWidth 给定的**字符
+ *               列数**换行（对标 qtextdocumentlayout.cpp:3507-3508 →
+ *               QTextLine::setNumColumns，qtextlayout.cpp:1652-1659：以
+ *               字形数为界，**不做**平均字符宽的像素折算）。
+ * @note       Qt 6.8 的 QPlainTextEdit::LineWrapMode 只有 NoWrap/
+ *             WidgetWidth 两值（qplaintextedit.h:51-55，纯文本控件不提供
+ *             定宽换行）；本枚举是 XTextEdit（壳内嵌本控件）与
+ *             XPlainTextEdit 共用的换行承载，故取 QTextEdit 的四值超集
+ *             ——多出的两值在纯文本场景同样可用（Qt 无对应项）。
+ */
 typedef enum XPlainTextEditMode
 {
     XPlainTextEditMode_NoWrap = 0,      /**< 不换行。 */
-    XPlainTextEditMode_WidgetWidth = 1  /**< 按控件宽度换行。 */
+    XPlainTextEditMode_WidgetWidth = 1, /**< 按控件宽度换行。 */
+    XPlainTextEditMode_FixedPixelWidth = 2, /**< 按给定像素宽换行。 */
+    XPlainTextEditMode_FixedColumnWidth = 3 /**< 按给定字符列数换行。 */
 } XPlainTextEditMode;
 
 /**
@@ -89,7 +115,23 @@ typedef struct XPlainTextEditExtraSelection
 } XPlainTextEditExtraSelection;
 
 XCLASS_DEFINE_BEGING(XPlainTextEdit)
-XCLASS_DEFINE_EXTEND_END(XPlainTextEdit, XAbstractScrollArea)
+/** @brief 资源加载虚槽（对标 QPlainTextEdit::loadResource **virtual**，
+ *         qplaintextedit.h:121；〔2026-11-21 开放〕）。
+ *  @details Qt 里它是 `QTextDocument::loadResource` 的扩展点：文档解析
+ *           遇到外部资源时回调本函数取资源；Qt 缺省实现**返回无效
+ *           QVariant**（qplaintextedit.cpp:1832-1837），派生控件可重实现
+ *           以提供自己的资源来源。
+ *           本框架基类缺省同样恒返回 NULL（等价无效 QVariant：平铺模型
+ *           无资源存储，走控制器的 loadResource 亦恒 NULL）。
+ *           〔2026-11-21 开放〕此前本入口是普通函数、不在虚表 ⇒ 派生控件
+ *           无法覆写 ⇒ 矩阵 §2 登记的「能力面缺口」。现提为虚槽，派生类
+ *           在 `XVTABLE_OVERLOAD_DEFAULT(EXPlainTextEdit_LoadResource, …)`
+ *           挂自己的实现即可；槽内要回落基类口径用
+ *           `XClass_Parent(XPlainTextEdit, EXPlainTextEdit_LoadResource,
+ *           XVariant*(*)(XPlainTextEdit*, int, const char*))`。
+ *  @note    槽号追加在父类（XAbstractScrollArea）之后、既有槽位序不变。 */
+XCLASS_DEFINE_ENUM(XPlainTextEdit, LoadResource) = XCLASS_VTABLE_GET_SIZE(XAbstractScrollArea),
+XCLASS_DEFINE_END(XPlainTextEdit)
 
 /**
  * @brief      XPlainTextEdit 控件对象；m_base 必须是第一个成员。
@@ -113,7 +155,12 @@ typedef struct XPlainTextEdit
                                      空/非空镜像控制器 undoAvailable，
                                      内容不访问）。仅供 XTextEdit 查询。 */
     XVector* m_redoStack;       /**< @compat 重做可用哨兵栈（同上）。 */
-    XString* m_documentTitle;   /**< 文档标题（对象拥有）。 */
+    XString* m_documentTitle;   /**< 文档标题**镜像**（对象拥有）。权威在
+                                     文档 DocumentTitle 元信息（Qt 同源：
+                                     qplaintextedit.h:83-86 直写/直读
+                                     document()->…MetaInformation）；仅
+                                     XTEXTDOCUMENT_ON=0 裁剪档/文档缺席或
+                                     无标题时由 getter 回落本字段。 */
     XTimerId m_autoScrollTimer; /**< 拖选边缘自动滚动定时器（intptr_t；
                                      100ms 启动；XTIMER_INVALID_ID = 未启动）。 */
     XVector* m_extraSelCache;   /**< 额外选择集 (行,列,长度) 换算缓存
@@ -129,10 +176,18 @@ typedef struct XPlainTextEdit
     uint32_t m_centerOnScroll : 1; /**< 滚动跟随光标。 */
     uint32_t m_tabChangesFocus : 1; /**< Tab 切焦点（默认 false）。 */
     uint32_t m_inTrim : 1;      /**< 块数上限裁剪进行中（防重入）。 */
-    uint32_t m_wrapMode : 3;    /**< 换行模式（XPlainTextEditMode 0..1；默认 WidgetWidth）。 */
+    uint32_t m_docRichSource : 1; /**< 文档层当前承载富文本格式（appendHtml
+                                      置位）。控制器任一文本变更会经
+                                      xtc_syncDocumentMirror 按纯文本重建
+                                      文档 ⇒ textChanged 转发处清零。 */
+    uint32_t m_wrapMode : 3;    /**< 换行模式（XPlainTextEditMode 0..3；默认
+                                   WidgetWidth；四值与 Qt QTextEdit::LineWrapMode
+                                   对齐——Qt 的 QPlainTextEdit::LineWrapMode
+                                   只有 NoWrap/WidgetWidth 两值，本枚举取
+                                   QTextEdit 四值超集，见本文件枚举注释）。 */
     uint32_t m_wordWrapMode : 3;/**< 断行规则（XTextControlWrap 0..4；对标
                                      QTextOption::WrapMode，下发控制器承载）。 */
-    uint32_t m_plainTextEditFlagsUnused : 20; /**< 保留位。 */
+    uint32_t m_plainTextEditFlagsUnused : 19; /**< 保留位。 */
     /* [内存治理 2026-10-11] 窄整型：交互标志位集 ≤0x1F 收 uint8_t；
        块数上限（0=无限制）/Tab 步进 px 收 uint16_t；自动滚动方向
        -1/0/+1 收 int8_t（保留符号，>=0 判断依赖有符号）。 */
@@ -144,6 +199,11 @@ typedef struct XPlainTextEdit
                                      为 qreal；默认 80，本机 Qt 6.8 探针实测
                                      QPlainTextEdit/QTextEdit 均 80）。 */
     int8_t  m_autoScrollDir;    /**< 自动滚动方向（+1 向下 / -1 向上 / 0 无）。 */
+    /* [B21 定宽换行 2026-11-20 尾部追加] 换行宽度/列数（对标
+       QTextEdit::lineWrapColumnOrWidth，缺省 0）：FixedPixelWidth 模式下
+       为折行像素宽、FixedColumnWidth 模式下为每行字符列数。尾部追加，
+       不影响既有字段偏移。 */
+    int m_lineWrapColumnOrWidth;
 } XPlainTextEdit;
 
 /** @brief XPlain文本Editclassinit（对标 Qt 同名接口）。
@@ -196,8 +256,28 @@ void XPlainTextEdit_setReadOnly(XPlainTextEdit* self, bool readOnly);
 int XPlainTextEdit_lineWrapMode(const XPlainTextEdit* self);
 /**
  * @brief      设置换行模式。
+ * @details    NoWrap 整行不拆；WidgetWidth 按视口文本区宽折行；
+ *             FixedPixelWidth / FixedColumnWidth 按
+ *             lineWrapColumnOrWidth 给定的像素宽 / 字符列数折行
+ *             （对标 QTextEdit::setLineWrapMode，qtextedit.cpp:2519-2526：
+ *             切模式即重排文档）。变更后重排并刷新。
  */
 void XPlainTextEdit_setLineWrapMode(XPlainTextEdit* self, int mode);
+/**
+ * @brief      获取换行宽度/列数（对标 QTextEdit::lineWrapColumnOrWidth）。
+ * @return     存储值（缺省 0）。
+ */
+int XPlainTextEdit_lineWrapColumnOrWidth(const XPlainTextEdit* self);
+/**
+ * @brief      设置换行宽度/列数（对标 QTextEdit::setLineWrapColumnOrWidth）。
+ * @details    语义随换行模式：FixedPixelWidth 下为折行像素宽、
+ *             FixedColumnWidth 下为每行字符列数；其余模式仅存储
+ *             （对标 Qt：值只被 relayoutDocument 消费）。变更后立即
+ *             重排（下发控制器）并刷新。
+ * @param      self 目标控件；NULL 直接返回。
+ * @param      w    像素宽或列数（Qt 原样保存，可为负）。
+ */
+void XPlainTextEdit_setLineWrapColumnOrWidth(XPlainTextEdit* self, int w);
 /**
  * @brief      获取最大块数（对标 QPlainTextEdit::maximumBlockCount）。
  * @details    Qt 把值原样保存在文档上（含 0 与负值；负值探针返回 -4），
@@ -262,17 +342,34 @@ XString* XPlainTextEdit_anchorAt(const XPlainTextEdit* self,
 
 /**
  * @brief      从当前光标处查找文本（对标 QPlainTextEdit::find）。
- * @details    委托控制器 find：flags 支持 FindBackward（最低位，与
- *             QTextDocument::FindFlag 数值一致），控制器另支持区分
- *             大小写/全词标志。命中后选区即命中串（Qt 语义），未命中
- *             保持原位。
+ * @details    委托控制器 find：flags 支持 FindBackward（1）、
+ *             FindCaseSensitively（2）、FindWholeWords（4）——数值与
+ *             QTextDocument::FindFlag 逐位一致，控制器三种标志都消费。
+ *             命中后选区即命中串（Qt 语义），未命中保持原位。
  * @param      self 目标控件指针；NULL 时直接返回 false。
  * @param      text UTF-8 查找串；NULL 或空串返回 false。
- * @param      flags 查找方向标志：1 = FindBackward（向后查找），
- *             0 = 向前查找。
+ * @param      flags XTextDocument::FindFlag 位组合（默认 0 = 向前、
+ *             不区分大小写、非整词）。
  * @return     命中返回 true；未命中返回 false。
  */
 bool XPlainTextEdit_find(XPlainTextEdit* self, const char* text, int flags);
+
+/**
+ * @brief      从当前光标处按正则查找（对标 QPlainTextEdit 继承的
+ *             QTextEdit::find(const QRegularExpression&, FindFlags) 重载；
+ *             qtextedit.h:132）。
+ * @details    委托控制器 XTextControl_findRegex：pattern 为 UTF-8 正则，
+ *             flags 三标志同布尔 find；大小写由 flags 覆盖 pattern 自带
+ *             选项（对齐 Qt 6.8.3 qtextdocument.cpp:1521-1525）。命中后
+ *             选区即命中串、控制器重绘；本层再刷新控件。非法 pattern
+ *             恒不命中。
+ * @param      self 目标控件指针；NULL 时返回 false。
+ * @param      pattern UTF-8 正则；NULL/空串返回 false。
+ * @param      flags XTextDocument::FindFlag 位组合。
+ * @return     命中返回 true；未命中返回 false。
+ */
+bool XPlainTextEdit_findRegex(XPlainTextEdit* self, const char* pattern,
+                              int flags);
 
 /**
  * @brief      设置光标位置（对标 QPlainTextEdit::setTextCursor 的行列简化）。
@@ -380,19 +477,82 @@ int XPlainTextEdit_textInteractionFlags(const XPlainTextEdit* self);
 XVariant* XPlainTextEdit_inputMethodQuery_2(const XPlainTextEdit* self,
                                             int property,
                                             const XVariant* argument);
+/**
+ * @brief      设置文档标题（对标 QPlainTextEdit::setDocumentTitle）。
+ * @details    Qt 的实现在头文件里是 inline（qplaintextedit.h:83-84）：
+ *             `document()->setMetaInformation(DocumentTitle, title)` ⇒
+ *             **标题属于文档元信息，不是控件属性**。本函数经
+ *             XPlainTextEdit_document() 调
+ *             XTextDocument_setMetaInformation（XTextDocument.h:951）；
+ *             壳字段 m_documentTitle 仅保留为镜像（XTEXTDOCUMENT_ON=0
+ *             裁剪档/文档不可用时由 getter 回落，保持旧行为）。
+ *             标题不参与格式化、不改变正文，也不触发重绘（Qt 的
+ *             setMetaInformation 无信号）。
+ * @param      self 目标控件；NULL 无操作。
+ * @param      title 标题；NULL 等价空串（Qt 传空 QString）。
+ */
 void XPlainTextEdit_setDocumentTitle(XPlainTextEdit* self, const XString* title);
+/** @brief 同 setDocumentTitle 的 UTF-8 形态（对标 QString 入参）。 */
 void XPlainTextEdit_setDocumentTitle_2(XPlainTextEdit* self, const char* utf8);
+/**
+ * @brief      查询文档标题（对标 QPlainTextEdit::documentTitle）。
+ * @details    Qt 在头文件里是 inline（qplaintextedit.h:85-86）：
+ *             `document()->metaInformation(DocumentTitle)` ⇒ 真源是**文档
+ *             元信息**（setHtml 从 `<title>` 导入的值、setDocumentTitle
+ *             写入的值都在这里，也就是 setDocument 换入外部文档后读新
+ *             文档的标题）。本函数**有文档就只读文档 meta**（空就是空串：
+ *             setPlainText/clear 清掉文档标题后 getter 随之为空，Qt
+ *             qplaintextedit.h:85-86 无镜像回看规则）；只有文档缺席
+ *             （XTEXTDOCUMENT_ON=0 裁剪档/创建失败）才回落壳字段镜像。
+ * @param      self 目标控件；可为 NULL（返回空串的新建对象）。
+ * @return     新建 XString 拷贝（调用方 XClassDelete 释放）；分配失败
+ *             NULL。
+ */
 XString* XPlainTextEdit_documentTitle(const XPlainTextEdit* self);
 void XPlainTextEdit_moveCursor(XPlainTextEdit* self, int operation, int mode);
+/**
+ * @brief      在文档尾部追加一段 HTML（对标 QPlainTextEdit::appendHtml）。
+ * @details    Qt 语义（qplaintextedit.cpp:3068-3072 →
+ *             QPlainTextEditPrivate::append :2985-3045 →
+ *             QWidgetTextControlPrivate::append :3237-3265）：文末新起一段，
+ *             `QTextCursor::insertHtml` 把片段**按字符格式解析进文档**
+ *             （rich 保留 b/i/u/s/font/… 与锚点），显示仍由
+ *             QPlainTextDocumentLayout 按纯文本画——即「文档层保格式、
+ *             显示纯文本」。本实现同口径：
+ *             - 文档层：复用 XTextDocument 的真 HTML 解析器
+ *               （XTextDocument_appendHtml → xtd_parseHtml，与 setHtml/
+ *               XTextEdit_insertHtml 同源单一定义点）追加格式片段；此前
+ *               已由 appendHtml 建立的格式跨多次追加保留；
+ *             - 显示层：仍走 XTextControl_appendHtml（剥标签 + 锚点提取 +
+ *               行模型），逐字保持既有显示行为；
+ *             - maximumBlockCount>0 时与 Qt 一致：追加后裁掉最旧块
+ *               （QPlainTextEditPrivate::append 的「临时关上限 → 追加 →
+ *               裁首块」口径）。
+ * @note       **有界差异**：① 文档镜像由控制器文本变更按纯文本重建
+ *             （xtc_syncDocumentMirror）⇒ appendHtml 之后任一明文编辑会
+ *             让既有格式退化为纯文本（与 Qt「文档即真源」不同）；② 多次
+ *             追加的旧格式经文档 HTML 往返（toHtml→setHtml）承载，文档级
+ *             `<a name>` 命名锚点不在导出子集内（控件层 anchorAt 的 href
+ *             锚点仍由控制器另行登记，不受影响）；③ 文档层受
+ *             XTD_MAX_BLOCKS 块数上限约束。
+ * @param      self 目标控件；可为 NULL。
+ * @param      html UTF-8 HTML 源；NULL 无操作（空串按 Qt：非空文档追加
+ *             一个空段，空文档无变化）。
+ */
 void XPlainTextEdit_appendHtml(XPlainTextEdit* self, const char* html);
 /**
  * @brief      打印文档（对标 QPlainTextEdit::print，qplaintextedit.h:148）。
- * @details    Qt 语义：把文档排版输出到 QPagedPaintDevice（分页打印）。
- * @note       子集边界：本库未建 QPagedPaintDevice/分页打印基础设施
- *             （与 XTextEdit_print 同口径），当前为空承载——只保证接口
- *             存在性与签名一致，不产生任何输出。printer 指针不被解引用。
+ * @details    Qt 语义：把文档排版输出到分页打印设备。2026-11-18 B4：由
+ *             「空承载」改为**真打印**——经文档级 `XTextDocument_print`
+ *             （分页 + 页码）把本控件的文档输出到打印设备。
+ * @note       **设备类型差异**：框架无 QPagedPaintDevice ⇒ 设备参数是
+ *             通用 `XPaintDevice*`（如 `XImage_paintDevice(img)`）。
+ *             本层有一道**尽力而为**的设备守卫：它**读取**设备字段做
+ *             判别，**不是类型安全的**（非设备指针可能被误放行）——不
+ *             放行时**不调用设备的绘制入口**、不改文档内容、不崩，
+ *             但不可依赖它挡野指针；调用方必须传入真实 XPaintDevice*。
  * @param      self 目标控件指针；可为 NULL。
- * @param      printer 打印设备指针（不透明；本版不使用）。
+ * @param      printer 打印设备指针（XPaintDevice*，借用）；可为 NULL。
  * @return     无返回值。
  */
 void XPlainTextEdit_print(XPlainTextEdit* self, void* printer);
@@ -458,16 +618,20 @@ XMenu* XPlainTextEdit_createStandardContextMenu(XPlainTextEdit* self);
 #endif /* XMENU_ON */
 
 /**
- * @brief      获取当前字符格式（对标 QPlainTextEdit::currentCharFormat）。
- * @details    委托控制器：平铺模型以 int 位值承载字符格式。
+ * @brief      获取当前字符格式位集（Bold/Italic/Underline 便捷映射；
+ *             对标 QPlainTextEdit::currentCharFormat 的 int 简化口）。
+ * @details    委托控制器：返回当前插入格式三位的投影
+ *             （XTextEditCharFormatProp 位值 0x01/0x02/0x04）。族名/字号/
+ *             前景背景等富属性用 XPlainTextEdit_currentCharFormatEx 读取。
  * @param      self 目标控件指针；NULL 时返回 0。
  * @return     当前字符格式位值。
  */
 int XPlainTextEdit_currentCharFormat(const XPlainTextEdit* self);
 
 /**
- * @brief      设置当前字符格式（对标 QPlainTextEdit::setCurrentCharFormat）。
- * @details    委托控制器：格式位值作为后续插入文本的格式约定。
+ * @brief      设置当前字符格式位集（替换语义；int 简化口）。
+ * @details    委托控制器：三位翻译成显式属性整体替换当前插入格式
+ *             （未置位 = 显式假），族名/字号等富属性随之清空。
  * @param      self 目标控件指针；NULL 时无操作。
  * @param      format 字符格式位值。
  * @return     无返回值。
@@ -475,14 +639,67 @@ int XPlainTextEdit_currentCharFormat(const XPlainTextEdit* self);
 void XPlainTextEdit_setCurrentCharFormat(XPlainTextEdit* self, int format);
 
 /**
- * @brief      合并字符格式到当前格式（对标 QPlainTextEdit::mergeCurrentCharFormat）。
- * @note       简化承载：Qt 按属性粒度合并 QTextCharFormat（仅覆盖修饰
- *             中显式置位的属性），此处简化为位值按位或覆盖。
+ * @brief      合并字符格式位集（仅置位方向；int 简化口）。
+ * @note       旧简化承载：位值是 Bold/Italic/Underline 的便捷映射，按
+ *             置位方向并入当前格式（未置位位不动）。Qt 的真语义是
+ *             QTextCharFormat 逐属性合并 ⇒ 见
+ *             XPlainTextEdit_mergeCurrentCharFormatEx。
  * @param      self 目标控件指针；NULL 时无操作。
  * @param      format 待合并的格式位值。
  * @return     无返回值。
  */
 void XPlainTextEdit_mergeCurrentCharFormat(XPlainTextEdit* self, int format);
+
+#if XTEXTDOCUMENT_ON
+/**
+ * @brief      合并字符格式（对标 QPlainTextEdit::mergeCurrentCharFormat(
+ *             const QTextCharFormat&)，qplaintextedit.cpp:2653-2657）。
+ * @details    委托控制器 XTextControl_mergeCurrentCharFormatEx：只把
+ *             modifier 中 **hasProperty 为真**的键并入当前插入格式
+ *             （XTextFormat.h:337 的口径；冲突 modifier 优先），未置键
+ *             保持不变；空格式 merge 不改状态。显式写入缺省值（如
+ *             fontWeight=Normal）同样覆盖既有粗体。
+ * @note       **选区口径（SP-05 2026-12-05 起）**：有选区时按 Qt 落选区
+ *             ——modifier 合并进选区覆盖的镜像文档片段
+ *             （XTextDocument_setCharFormatRange merge；对标
+ *             QTextCursor::mergeCharFormat 的 setCharFormat(MergeFormat)，
+ *             qtextcursor.cpp:1917-1932），可经 XPlainTextEdit_document() +
+ *             XTextDocument_charFormatAt 查回。**有界差异**：本控制器是
+ *             平铺纯文本模型（无逐字符格式、也不渲染富格式），内容变更时
+ *             镜像文档按纯文本重建（xtc_syncDocumentMirror）⇒ 落下的格式
+ *             在下次内容变更后丢失；无选区仍只改当前插入格式（后续输入的
+ *             格式状态）。
+ * @param      self 目标控件指针；NULL 时无操作。
+ * @param      modifier 待合并格式（借用；NULL 时无操作）。
+ * @return     无返回值。
+ */
+void XPlainTextEdit_mergeCurrentCharFormatEx(XPlainTextEdit* self,
+                                             const XTextCharFormat* modifier);
+
+/**
+ * @brief      设置当前字符格式（对标 QPlainTextEdit::setCurrentCharFormat(
+ *             const QTextCharFormat&)，qplaintextedit.cpp:2665-2669）。
+ * @details    委托控制器：**整体替换**当前插入格式（不是逐属性合并）。
+ * @param      self 目标控件指针；NULL 时无操作。
+ * @param      format 新格式（借用；NULL 时无操作）。
+ * @return     无返回值。
+ */
+void XPlainTextEdit_setCurrentCharFormatEx(XPlainTextEdit* self,
+                                           const XTextCharFormat* format);
+
+/**
+ * @brief      取当前插入字符格式（对标 QPlainTextEdit::currentCharFormat()
+ *             的 QTextCharFormat 版，qplaintextedit.cpp:2674-2678）。
+ * @warning    out 必须是**已初始化**的格式（XTextCharFormat_make /
+ *             XTextCharFormat_init）；拷贝进 out 后由调用方
+ *             XTextFormat_deinit 释放。out 为 NULL 时无操作。
+ * @param      self 目标控件指针；NULL 时把 out 置为空字符格式。
+ * @param      out 输出格式。
+ * @return     无返回值。
+ */
+void XPlainTextEdit_currentCharFormatEx(const XPlainTextEdit* self,
+                                        XTextCharFormat* out);
+#endif /* XTEXTDOCUMENT_ON */
 
 #if XTEXTDOCUMENT_ON
 /**
@@ -540,12 +757,21 @@ void XPlainTextEdit_setExtraSelections(XPlainTextEdit* self,
                                        int count);
 
 /**
- * @brief      载入资源（对标 QPlainTextEdit::loadResource 简化版）。
+ * @brief      载入资源（对标 QPlainTextEdit::loadResource **virtual**，
+ *             qplaintextedit.h:121）。
  * @details    委托控制器 loadResource：平铺模型无资源存储，与 Qt
  *             默认实现"找不到返回无效 QVariant"对齐，恒返回 NULL。
+ *             〔2026-11-21 开放〕本入口现为**虚槽分派入口**：派生控件在
+ *             `XVTABLE_OVERLOAD_DEFAULT(EXPlainTextEdit_LoadResource, …)`
+ *             挂自己的实现即可接管；未挂表时走基类缺省
+ *             （VXPlainTextEdit_loadResource，行为与改造前逐条一致）。
+ *             派生槽内要回落基类口径用 `XClass_Parent(XPlainTextEdit,
+ *             EXPlainTextEdit_LoadResource,
+ *             XVariant*(*)(XPlainTextEdit*, int, const char*))`。
  * @param      self 目标控件指针；可为 NULL。
  * @param      name 资源名称；可为 NULL。
- * @return     恒返回 NULL（未找到）。
+ * @return     基类缺省恒返回 NULL（未找到）；派生实现可返回自有资源变体
+ *             （调用方 XClassDelete 释放）。
  */
 XVariant* XPlainTextEdit_loadResource(XPlainTextEdit* self, int type,
                                       const char* name);

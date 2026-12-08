@@ -284,8 +284,38 @@ bool XPlatformGraphicsDriver_createVulkan(void** nativeState,
 void XPlatformGraphicsDriver_destroyVulkan(void* nativeState) { (void)nativeState; }
 #endif /* XINYUE_C_HAS_VULKAN */
 
+/* 从已 SetPixelFormat 的 DC 回读平台实际格式（WGL 等价物：
+   QPlatformOffscreenSurface::format）。DescribePixelFormat 拿到的是驱动
+   实际兑现的像素格式，而不是请求值。 */
+static void xpgraphics_win32_fillFormat(HDC dc, int format,
+                                        XPlatformSurfaceFormat* outFormat)
+{
+    PIXELFORMATDESCRIPTOR actual;
+    int got;
+    if (!outFormat) return;
+    XPlatformSurfaceFormat_init(outFormat);
+    if (!dc || format <= 0) return;
+    memset(&actual, 0, sizeof(actual));
+    got = DescribePixelFormat(dc, format, sizeof(actual), &actual);
+    if (got <= 0) return;
+    outFormat->redBufferSize = (int)actual.cRedBits;
+    outFormat->greenBufferSize = (int)actual.cGreenBits;
+    outFormat->blueBufferSize = (int)actual.cBlueBits;
+    outFormat->alphaBufferSize = (int)actual.cAlphaBits;
+    outFormat->depthBufferSize = (int)actual.cDepthBits;
+    outFormat->stencilBufferSize = (int)actual.cStencilBits;
+    outFormat->samples = 0; /* WGL 基础像素格式无多重采样声明。 */
+    outFormat->renderableType = 1; /* OpenGL（WGL 只建桌面 GL 上下文）。 */
+    /* WGL 上下文版本需 current 后 glGetString；create 期不切上下文 ⇒
+       保持 0=未知。 */
+    outFormat->swapBehavior =
+        (actual.dwFlags & PFD_DOUBLEBUFFER) ? 2 :
+        ((actual.dwFlags & PFD_SUPPORT_GDI) ? 1 : 0);
+}
+
 bool XPlatformGraphicsDriver_createOffscreen(uint32_t width, uint32_t height,
-                                             void** nativeState)
+                                             void** nativeState,
+                                             XPlatformSurfaceFormat* outFormat)
 {
     XWin32OffscreenState* state;
     PIXELFORMATDESCRIPTOR descriptor;
@@ -293,6 +323,7 @@ bool XPlatformGraphicsDriver_createOffscreen(uint32_t width, uint32_t height,
     int w;
     int h;
     if (nativeState) *nativeState = NULL;
+    XPlatformSurfaceFormat_init(outFormat);
     if (!nativeState) return false;
     /* R19 感知时序契约：本函数的离屏 STATIC 窗 + GetDC 是全部 HWND/DC
        创建点之一（GPU/离屏渲染链）——GPU 应用离屏窗先建场景下，进程
@@ -328,6 +359,7 @@ bool XPlatformGraphicsDriver_createOffscreen(uint32_t width, uint32_t height,
     if (!format || !SetPixelFormat(state->m_dc, format, &descriptor)) goto failed;
     state->m_context = wglCreateContext(state->m_dc);
     if (!state->m_context) goto failed;
+    xpgraphics_win32_fillFormat(state->m_dc, format, outFormat);
     *nativeState = state;
     return true;
 failed:

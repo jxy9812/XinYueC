@@ -718,6 +718,27 @@ XPoint XCursor_pos(void)
     return g_cursorPos;
 }
 
+bool XCursor_tryPos(XPoint* out)
+{
+    int x, y;
+    /* 与 XCursor_pos 同一条平台查询路径（真实系统光标 + 同步进程级缓存），
+       仅多一个可判别成功标志：查询失败/无后端返回 false 且**不写 out、
+       不回落缓存**——「静默回落 setPos 缓存」的语义留在 XCursor_pos，
+       回落决策由调用方按 false 自持（如树视图拖放悬停自动展开回落
+       拖动事件位置缓存，XTreeView.c VXTreeView_timerEvent）。 */
+    if (g_cursorBackend && g_cursorBackend->m_queryPos &&
+        g_cursorBackend->m_queryPos(&x, &y)) {
+        g_cursorPos.x = x;
+        g_cursorPos.y = y;
+        if (out) {
+            out->x = x;
+            out->y = y;
+        }
+        return true;
+    }
+    return false;
+}
+
 void XCursor_setPos(int x, int y)
 {
     g_cursorPos.x = x;

@@ -209,6 +209,23 @@ bool XPlatformNativeWindow_setWindowFlags(XWindow* window, uint32_t flags);
 bool XPlatformNativeWindow_setTitle(XWindow* window, const XString* title);
 
 /**
+ * @brief      同步窗口图标文本到真实原生窗口（对标
+ *             QXcbWindow::setWindowIconText，qxcbwindow.cpp:1339-1349）。
+ * @details    图标文本是 EWMH 的 `_NET_WM_ICON_NAME`（WM/任务栏在
+ *             图标模式下显示的短名，与 _NET_WM_NAME 独立）：
+ *             X11 以 UTF8_STRING 类型写该属性（原子缓存，连接期 Intern）；
+ *             **非 xcb 构建一律 no-op 返回 false**——Qt 6.8 的
+ *             QWidgetPrivate::setWindowIconText_sys 只在 QT_CONFIG(xcb)
+ *             下落到平台（qwidget.cpp:6080-6092），Win32/Android 没有
+ *             对应通道。未创建窗口/无后端时安全 no-op。
+ * @param      window   目标窗口借用指针；可为 NULL。
+ * @param      iconText 新图标文本（UTF-8）；可为 NULL 视为空文本。
+ * @return     true 已请求平台同步；false 入参非法、未创建窗口或平台不支持。
+ */
+bool XPlatformNativeWindow_setWindowIconText(XWindow* window,
+                                             const XString* iconText);
+
+/**
  * @brief      同步窗口图标到真实原生窗口。
  * @details    对标 QPlatformWindow::setIcon（QWindow::setIcon 句柄存在
  *             即转发平台落地）：X11 写 EWMH _NET_WM_ICON（CARD32 数组，

@@ -411,9 +411,22 @@ static void xwd_ensureBar(XWindowDecorationState* st)
      * 与抑制账：建条期宿主已是全屏（如 restoreGeometry 携 FullScreen
      * 态先于建窗、自定义条在全屏中挂载）时，条以隐藏态出生且账本置位
      * ——否则后续「退出全屏」通知因账同（false==false）短路，条永不
-     * 再现。常态同值幂等零开销（setVisible 同值短路）。 */
+     * 再现。
+     * 【同值早退在调用点 2026-11-22】上一版注释写「setVisible 同值短
+     * 路」与框架事实相反：XWidget_setVisible **刻意不做**同值早退
+     * （XWidget.c:8888-8893，显隐承载布局激活与脏区补画，同值重复调用
+     * 仍需重跑），每次都会全子树遍历（setExplicitVisibleRecursive）并
+     * 激活条自身与可见父链布局。本函数在 XWindowDecoration_handlePointer
+     * 开头兜底，拖动/改尺寸期每个指针事件都跑；故按显式隐藏位先比再
+     * 调——XWidget_isHidden 只读 WState_Hidden（与「从未显式 show」解
+     * 耦，XWidget.c:8843），同值跳过，异值照旧下发，可见行为与无条件
+     * 调用完全一致。 */
     st->m_fullBarSuppressed = xwd_hostFullScreen(st->m_top);
-    XWidget_setVisible(st->m_bar, !st->m_fullBarSuppressed);
+    {
+        bool want = !st->m_fullBarSuppressed;
+        if (st->m_bar && (!XWidget_isHidden(st->m_bar)) != want)
+            XWidget_setVisible(st->m_bar, want);
+    }
     xwd_pinBarGeometry(st);
 }
 
@@ -1026,14 +1039,16 @@ static void xwd_restoreExposeStrips(const XRect* oldG, const XRect* newG,
         XPlatformBackingStore_fillPanelRects(work, wn, XWD_DESKTOP_PIXEL);
 }
 
-bool XWindowDecoration_fbdevPanelRect(XRect* outPanel)
+XRect XWindowDecoration_fbdevPanelRect(void)
 {
     XRect panel;
+    XRect out;
     /* 与装饰内部 xwd_panelRect(NULL,·) 同语义：仅 fbdev 显示驱动在位时
-     * 成立（桌面 WM 环境 XScreen 回退需窗口上下文，NULL 恒 false）。 */
-    if (!xwd_panelRect(NULL, &panel)) return false;
-    if (outPanel) *outPanel = panel;
-    return true;
+     * 成立（桌面 WM 环境 XScreen 回退需窗口上下文，NULL 恒 false）。
+     * [按值返回 2026-11-25] 不在位 ⇒ 零矩形（原 bool false 的等价判定）。 */
+    XRect_init(&out, 0, 0, 0, 0);
+    if (!xwd_panelRect(NULL, &panel)) return out;
+    return panel;
 }
 
 void XWindowDecoration_restoreExposeStrips(const XRect* oldG,

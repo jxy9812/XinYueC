@@ -191,7 +191,8 @@ void XIODevicePrivate_init(XIODevicePrivate* d, struct XIODevice* q)
     d->readChannelCount = 0;
     d->writeChannelCount = 0;
     d->ungetCount = 0;
-    memset(d->ungetStack, 0, sizeof(d->ungetStack));
+    d->ungetCapacity = 0;
+    d->ungetStack = NULL;
     d->baseReadLineDataCalled = false;
 }
 
@@ -225,6 +226,14 @@ void XIODevicePrivate_deinit(XIODevicePrivate* d)
         XClassDelete(d->errorString);
         d->errorString = NULL;
     }
+
+    /* unget LIFO 栈（2026-11-23 起为可增长堆缓冲，对象拥有）。 */
+    if (d->ungetStack) {
+        XFree_System(d->ungetStack);
+        d->ungetStack = NULL;
+    }
+    d->ungetCount = 0;
+    d->ungetCapacity = 0;
 }
 
 XIODevicePrivate* XIODevicePrivate_create(XIODevice* q) {
@@ -427,11 +436,25 @@ void XIODevicePrivate_ungetChar(XIODevicePrivate* d, char c)
     struct XRingBuffer* ring;
     XRingChunk* chunk;
     if (!d) return;
-    if (d->ungetCount < XIODevice_UngetCapacity) {
+    /* 2026-11-23 B26：对齐 Qt QRingBuffer::ungetChar 的**无上限**语义
+     * （qiodevice.cpp:1796 → buffer.ungetChar(c)；QRingBuffer 在前端插入
+     * 时按需扩容）——栈满即按 2× 增长，不再有 64 字节固定上限。 */
+    if (d->ungetCount >= d->ungetCapacity) {
+        int newCapacity = (d->ungetCapacity > 0) ? (d->ungetCapacity * 2)
+                                                 : XIODevice_UngetCapacity;
+        char* grown = (char*)XRealloc_System(d->ungetStack,
+                                             (size_t)newCapacity);
+        if (grown) {
+            d->ungetStack = grown;
+            d->ungetCapacity = newCapacity;
+        }
+    }
+    if (d->ungetCount < d->ungetCapacity) {
         d->ungetStack[d->ungetCount++] = c;
         return;
     }
-    /* 栈满：退回环形缓冲前端（要求队首 chunk 前一字节刚被消费过）。 */
+    /* 扩容失败（内存耗尽）才退化：退回环形缓冲前端（要求队首 chunk
+     * 前一字节刚被消费过）。 */
     ring = readRing(d, d->q_ptr ? d->q_ptr->m_currentReadChannel : 0);
     if (ring && ring->m_currentReadChunk < XVector_size_base(ring->m_chunks)) {
         XRingChunk** chunkPtr = (XRingChunk**)XVector_at_base(ring->m_chunks, ring->m_currentReadChunk);
@@ -441,8 +464,9 @@ void XIODevicePrivate_ungetChar(XIODevicePrivate* d, char c)
             chunk = NULL;
         if (chunk && XRingChunk_unget(chunk, &c, 1) == 1) {
             XContainerSize(ring) += 1;
-            if (d->q_ptr && !XIODevice_isSequential_base(d->q_ptr))
-                --d->pos;
+            /* [2026-11-21 主线程 Qt 对齐] 位置回退只由调用方
+             * XIODevice_ungetChar 统一做一次（QIODevice.c:1098 之后）——此处原先
+             * 也 --d->pos，与调用方叠加成**位置双减**（一次 ungetChar 退了两格）。 */
             return;
         }
     }

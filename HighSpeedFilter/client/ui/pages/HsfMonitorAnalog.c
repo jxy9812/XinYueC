@@ -434,6 +434,11 @@ static void analog_invalidateCard(int index)
 {
     XRect rect;
     if (!s_analog.m_board) return;
+    /* [隐藏页不标脏 2026-11-22] 模型已在各 setter 里先行更新（Home 页订阅
+     * Ai 主题 ⇒ 本页隐藏时仍每拍回调）。隐藏页的标脏不产生可见像素，只付
+     * 局部/整板重绘与布局代价；切回时 HsfUi 切页整窗重绘（hsf_fullRepaint）
+     * 会按当前模型重画整块看板，不会漏补隐藏期的变化。 */
+    if (!XWidget_isVisible((XWidget*)s_analog.m_board)) return;
     if (analog_cardRect(index, &rect))
         XWidget_updateRect((XWidget*)s_analog.m_board, &rect);
     else
@@ -1181,10 +1186,13 @@ static XSize VAnalogBoard_minimumSizeHintSlot(const XWidget* self)
 /** @brief 状态/点数/宽度变化统一走 update（轻量重绘）。 */
 static void analog_boardRefresh(void)
 {
-    if (s_analog.m_board) {
-        XWidget_update((XWidget*)s_analog.m_board);
-        XWidget_updateGeometry((XWidget*)s_analog.m_board);
-    }
+    if (!s_analog.m_board) return;
+    /* [隐藏页不标脏 2026-11-22] 结构/字号变化照常写模型与控件属性，但隐藏
+     * 页不必标脏；页可见时 adapt/字体重放路径（HsfUi 切页后必经）会再跑
+     * 一次，几何与画面自会补齐。 */
+    if (!XWidget_isVisible((XWidget*)s_analog.m_board)) return;
+    XWidget_update((XWidget*)s_analog.m_board);
+    XWidget_updateGeometry((XWidget*)s_analog.m_board);
 }
 
 /* ---- XCLASS 虚表：PaintEvent/Mouse/SizeHint 覆盖，其余继承 XWidget ---- */

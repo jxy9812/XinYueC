@@ -2624,6 +2624,9 @@ static void VX_mdiArea_paintEvent(XWidget* self, XEvent* event)
 static void VX_mdiArea_deinit(XMdiArea* self)
 {
     if (!self) return;
+    /* 背景笔刷是纹理池存储点（B5 key=brushcontract）：析构侧撤销本区域
+     * 持有的所有者份额（未占用则空操作）。 */
+    XBrush_deinit(&self->m_backgroundBrush);
     if (self->m_subWindows) {
         int64_t i;
         int64_t n = XVector_size_base(
@@ -2689,7 +2692,7 @@ void XMdiArea_init(XMdiArea* self, XWidget* parent, XWidgetFlags flags)
     self->m_tabbedRestore = NULL; /* 退出几何快照：进 Tabbed 时创建。 */
     self->m_viewMode = (int)XMdiAreaViewMode_SubWindowView;
     self->m_background = 0;
-    self->m_backgroundBrush = XBrush_create(); /* NoBrush（P3-54）。 */
+    XBrush_init(&self->m_backgroundBrush); /* NoBrush（P3-54；copy/release 构造侧）。 */
     self->m_tabPosition = 0;
     self->m_tabShape = 0;
     self->m_tabsMovable = false;
@@ -2989,7 +2992,20 @@ void XMdiArea_setActiveSubWindow(XMdiArea* self, XMdiSubWindow* window)
          * （XWidget_raise 把子件移到父 children 末尾），StackingOrder 因此
          * 反映最近激活的窗口在最上层。 */
         XWidget_raise((XWidget*)window);
-        if (carryMaximized && !XWidget_isMaximized((const XWidget*)window))
+        /* 页签视图的激活同样把新活动窗升为最大化（Qt 6.8.3
+         * qmdiarea.cpp:1017-1024：`if (showActiveWindowMaximized) { if
+         * (!activeWindow->isMaximized()) activeWindow->showMaximized(); }`
+         * ——setup 阶段 setViewMode 已保证当前页最大化，激活转移时由
+         * _q_deactivateAllWindows 的 showActiveWindowMaximized 捕获；
+         * 本实现另补页签视图下的直接分支，覆盖「首个活动窗/上一窗未处于
+         * 最大化」等 carryMaximized 捕获不到的情形）。
+         * DontMaximizeSubWindowOnActivation 置位时不再升格。 */
+        if (!XMdiArea_testOption(
+                self,
+                XMdiAreaAreaOption_DontMaximizeSubWindowOnActivation) &&
+            (carryMaximized ||
+             (int)self->m_viewMode == (int)XMdiAreaViewMode_TabbedView) &&
+            !XWidget_isMaximized((const XWidget*)window))
             XWidget_showMaximized((XWidget*)window);
     }
     xmdi_emitStateChanged(window, 0, window->m_state);
@@ -3273,6 +3289,7 @@ void XMdiArea_setViewMode(XMdiArea* self, XMdiAreaViewMode mode)
     if ((int)mode == self->m_viewMode)
         return; /* 同值早退（Qt d->setViewMode 首判同款）。 */
     if (mode == XMdiAreaViewMode_TabbedView) {
+        XMdiSubWindow* current = self->m_active;
         /* 【P3-53 进 Tabbed】捕获当前几何：Tabbed 期间活动子窗被布局
          * 成铺满视口（对标 Qt showMaximized），退出时按本快照回放
          * （对标 Qt 切回子窗视图对最大化子窗 showNormal 的还原语义）。
@@ -3296,7 +3313,23 @@ void XMdiArea_setViewMode(XMdiArea* self, XMdiAreaViewMode mode)
             if (self->m_tabbedRestore)
                 XVector_push_back_1_base(self->m_tabbedRestore, &entry);
         }
+        /* 对标 Qt 6.8.3 qmdiarea.cpp:1552-1570（setViewMode 的 Tabbed
+         * 分支）：先取当前子窗；若它已处于最大化呈现则 showNormal
+         * （清掉旧的最大化按钮/标题态），置 viewMode 之后按
+         * DontMaximizeSubWindowOnActivation 决定是否 showMaximized
+         * （原文 `if (!q->testOption(DontMaximizeSubWindowOnActivation))
+         * current->showMaximized();`）。
+         * showMaximized 必须**先于** xmdi_tabBarSync：此刻父视口尚未给
+         * 页签条让位，xmdi_enterMaximized 记录的还原几何 = 入页签视图前
+         * 的真实窗口几何；页签条让位后的铺满几何由 sync 随之修正。 */
+        if (current && XWidget_isMaximized((const XWidget*)current))
+            XWidget_showNormal((XWidget*)current);
         self->m_viewMode = (int)mode;
+        if (current &&
+            !XMdiArea_testOption(
+                self,
+                XMdiAreaAreaOption_DontMaximizeSubWindowOnActivation))
+            XWidget_showMaximized((XWidget*)current);
         xmdi_tabBarSync(self);
         return;
     }
@@ -3306,6 +3339,14 @@ void XMdiArea_setViewMode(XMdiArea* self, XMdiAreaViewMode mode)
      * 承担，平铺视图不存在「登记但隐藏」的常态。 */
     self->m_viewMode = (int)mode;
     xmdi_tabBarSync(self);
+    /* 对标 Qt 6.8.3 qmdiarea.cpp:1587-1591（SubWindowView 分支）：
+     * `if (current && current->isMaximized()) current->showNormal();`
+     * ——只还原当前窗（页签视图里也只有当前页会处于最大化呈现）；随后
+     * P3-53 快照回放把入页签视图前的几何精确还原。 */
+    if (self->m_active &&
+        (XWidget_isMaximized((const XWidget*)self->m_active) ||
+         self->m_active->m_maximizedMode))
+        XWidget_showNormal((XWidget*)self->m_active);
     if (self->m_tabbedRestore) {
         int64_t i;
         int64_t rn = XVector_size_base(
@@ -3371,12 +3412,36 @@ void* XMdiSubWindow_windowStateChanged_signal(XMdiSubWindow* self,
 /* ==================== Task 2.7：MdiArea 补充 API ==================== */
 
 XMdiSubWindow* XMdiArea_currentSubWindow(const XMdiArea* self)
-{ return self ? self->m_active : NULL; }
+{
+    /* 对标 qmdiarea.cpp:1761-1779：无活动窗时，区域自身处于激活态且
+     * 未最小化 ⇒ NULL；否则返回**最近激活过**的子窗（激活历史首项）。
+     * 旧实现与 activeSubWindow 完全同义，漏了「区域未激活回退到最近
+     * 激活子窗」分支（2026-11-22 复核）。 */
+    if (!self) return NULL;
+    if (self->m_active) return self->m_active;
+    if (!self->m_subWindows ||
+        XVector_size_base((const XContainer*)self->m_subWindows) == 0)
+        return NULL;
+    if (XWidget_isActiveWindow((const XWidget*)self) &&
+        !XWidget_isMinimized((const XWidget*)self))
+        return NULL;
+    if (self->m_activationHistory &&
+        XVector_size_base((const XContainer*)self->m_activationHistory) > 0) {
+        XMdiSubWindow* const* slot =
+            (XMdiSubWindow* const*)XVector_at_base(
+                (const XVector*)self->m_activationHistory, 0);
+        if (slot && *slot) return *slot;
+    }
+    return NULL;
+}
 
 void XMdiArea_setBackground(XMdiArea* self, uint32_t color)
 {
     if (!self) return;
     self->m_background = color;
+    /* copy/release 契约（B5 key=brushcontract）：先释放旧笔刷的所有者份额，
+     * 再写入新值（纯色刷无纹理条目，无需记账）。 */
+    XBrush_deinit(&self->m_backgroundBrush);
     /* 【P3-54】便捷色与画刷保持单一事实源：非 0 色即纯色刷（绘制期
      * 走刷路径）；0 = 未设（NoBrush，回退调色板 Base）。 */
     if (color != 0) {
@@ -3387,7 +3452,7 @@ void XMdiArea_setBackground(XMdiArea* self, uint32_t color)
         self->m_backgroundBrush = XBrush_create_color(
             c, XBrushStyle_SolidPattern);
     } else {
-        self->m_backgroundBrush = XBrush_create();
+        XBrush_init(&self->m_backgroundBrush);
     }
     XWidget_update((XWidget*)self);
 }
@@ -3398,11 +3463,14 @@ void XMdiArea_setBackground_2(XMdiArea* self, const XBrush* brush)
     /* 【P3-54 对标 setBackground(const QBrush&)】画刷为事实源：非
      * NoBrush 存刷并把便捷色视图同步为刷色（纯色）或归 0（渐变/纹理
      * 无单色视图）；NoBrush 等价 setBackground(0)。 */
+    /* copy/release 契约（B5 key=brushcontract）：XBrush_copy 先释放旧值
+     * 份额再对入参 retain（自赋值按 Qt 早退）；三属性判定用入参本身。 */
     if (!brush || XBrush_style(brush) == XBrushStyle_NoBrush) {
-        self->m_backgroundBrush = XBrush_create();
+        XBrush_deinit(&self->m_backgroundBrush);
+        XBrush_init(&self->m_backgroundBrush);
         self->m_background = 0;
     } else {
-        self->m_backgroundBrush = *brush;
+        XBrush_copy(&self->m_backgroundBrush, brush);
         if (XBrush_style(brush) == XBrushStyle_SolidPattern) {
             XColor c = XBrush_color(brush);
             self->m_background = XColor_rgba(&c);
@@ -3423,8 +3491,11 @@ void XMdiArea_setTabPosition(XMdiArea* self, int position)
 {
     if (!self) return;
     self->m_tabPosition = (uint8_t)position;
-    /* Tabbed 视图（P3-53）：页签条位置随 setter 生效（North/South 有
-     * 几何口径；West/East 的水平页签条退化北向，见 xmdi_tabBarSync）。 */
+    /* Tabbed 视图（P3-53）：页签条位置随 setter 生效。四方位均实现
+     * （对标 Qt 6.8.3 qmdiarea.cpp:1614-1658 updateTabBarGeometry）：
+     * North/South 为水平条带，West/East 为竖排条带（形状经
+     * XTabBar_shapeFromTabShapePosition 映射为 2/3 或 6/7，条厚取
+     * 页签条竖排 sizeHint 宽，视口左/右让位）。 */
     if ((int)self->m_viewMode == (int)XMdiAreaViewMode_TabbedView)
         xmdi_tabBarSync(self);
 }
@@ -3707,12 +3778,14 @@ void XMdiArea_setTabShape(XMdiArea* self, int shape)
 {
     if (!self) return;
     self->m_tabShape = (uint8_t)shape;
-    /* 【P3-53】Tabbed 视图下同步下发页签条（形状绘制消费由 XTabBar
-     * 承载；越界值由 XTabBar_setShape 忽略）。 */
-#if XTABBAR_ON
-    if (self->m_tabBar)
-        XTabBar_setShape((XTabBar*)self->m_tabBar, shape);
-#endif
+    /* Tabbed 视图下经 xmdi_tabBarSync 重新映射形状并重算几何（对标
+     * Qt 6.8.3 setTabShape → refreshTabBar：`tabBar->setShape(
+     * _q_tb_tabBarShapeFrom(tabShape, tabPosition)); updateTabBarGeometry();`，
+     * qmdiarea.cpp:2219-2226、1657-1667）。**不能**把 TabShape 码直接
+     * 喂 XTabBar_setShape——Triangular(1) 会被当成 RoundedSouth(1) 画成
+     * 南向圆角（本批修复）。SubWindowView 下 sync 直接短路，无副作用。 */
+    if ((int)self->m_viewMode == (int)XMdiAreaViewMode_TabbedView)
+        xmdi_tabBarSync(self);
 }
 
 int XMdiArea_tabShape(const XMdiArea* self)
@@ -4074,10 +4147,11 @@ static void xmdi_tabBarMoved(XObject* sender, XVarList* args)
  *           currentChanged → setActiveSubWindow、tabCloseRequested →
  *           关闭对应子窗；仅活动子窗可见（其余隐藏，对标 Qt 页签视图
  *           一页一窗）。布局对标 updateTabBarGeometry：页签条占
- *           contentsRect 顶/底条带 + setViewportMargins 让位，活动子窗
- *           铺满让位后的视口（对标 showMaximized-in-area）；South 时
- *           条带在底，West/East 因页签条为水平单行（P0-01 前置）退化
- *           北向。SubWindowView：撤条 + 还边距（子窗可见性恢复在
+ *           contentsRect 的顶/底/左/右条带 + setViewportMargins 让位，
+ *           活动子窗铺满让位后的视口（对标 showMaximized-in-area）；
+ *           South 条带在底，West/East 按竖排形状（Rounded 2/3、
+ *           Triangular 6/7）置于左侧/右侧（Qt qmdiarea.cpp:1640-1657）。
+ *           SubWindowView：撤条 + 还边距（子窗可见性恢复在
  *           setViewMode 切换分支，避免覆盖 closeAll 的隐藏语义）。
  *           XTABBAR_ON=0：页签条不可用，视图模式退化为属性存储（与
  *           本批前行为一致）。 */
@@ -4132,7 +4206,15 @@ static void xmdi_tabBarSync(XMdiArea* self)
         XTabBar_setTabsClosable(bar, self->m_tabsClosable != 0);
         XTabBar_setMovable(bar, self->m_tabsMovable != 0);
         XTabBar_setDocumentMode(bar, self->m_documentMode != 0);
-        XTabBar_setShape(bar, (int)self->m_tabShape);
+        /* 形状映射（对标 Qt 6.8.3 qmdiarea.cpp:1540 `tabBar->setShape(
+         * _q_tb_tabBarShapeFrom(tabShape, tabPosition))` 与
+         * qtabwidget.cpp:1421-1435）：TabShape(0=Rounded/1=Triangular) ×
+         * TabPosition(0=N/1=S/2=W/3=E) → QTabBar::Shape 0..7，非法方位
+         * 回落 RoundedNorth=0。**不能**直接下发 m_tabShape——旧实现把
+         * Triangular(1) 当成 RoundedSouth(1) 画成南向圆角。 */
+        XTabBar_setShape(bar, XTabBar_shapeFromTabShapePosition(
+                                  (int)self->m_tabShape,
+                                  (int)self->m_tabPosition));
         /* 页签回填：子窗数量变化时重建；数量一致时按差异刷新标题
          * （对标 tabTextFor；setTabText 无同值早退，先比较再写避免
          * 每次同步都触发页签条布局失效）。 */
@@ -4160,21 +4242,43 @@ static void xmdi_tabBarSync(XMdiArea* self)
         want = (activeIdx >= 0 && activeIdx < n) ? (int)activeIdx : 0;
         if (n > 0 && XTabBar_currentIndex(bar) != want)
             XTabBar_setCurrentIndex(bar, want);
-        /* 视口边距 + 页签条几何（对标 updateTabBarGeometry）。 */
+        /* 视口边距 + 页签条几何（对标 updateTabBarGeometry，
+         * qmdiarea.cpp:1614-1658）。 */
         {
             XRect contents = XWidget_contentsRect((XWidget*)self);
             XRect barRect;
+            int pos = (int)self->m_tabPosition;
             int h = XTabBar_barHeightHint(
                 bar, contents.width > 0 ? contents.width : 0);
             if (h <= 0) h = XMDI_AREA_TABBAR_H;
-            if (self->m_tabPosition == 1 /* South（QTabWidget::South）*/) {
+            if (pos == 1 /* South（QTabWidget::South）*/) {
                 XAbstractScrollArea_setViewportMargins(
                     (XAbstractScrollArea*)self, 0, 0, 0, h);
                 XRect_init(&barRect, contents.x,
                            contents.y + contents.height - h,
                            contents.width, h);
+            } else if (pos == 2 || pos == 3) {
+                /* West/East：竖排页签条（形状 2/3=Rounded、6/7=Triangular，
+                 * 见上方映射）。条厚取 XTabBar 竖排转置后的 sizeHint 宽
+                 * （Qt 原文取 tabBarSizeHint.width()；本库竖排 sizeHint
+                 * 宽 = 页签截面厚，见 xtabbar_updateSizeHint）。 */
+                XSize bh = XWidget_sizeHint_base((const XWidget*)bar);
+                int w = bh.width;
+                if (w <= 0) w = XMDI_AREA_TABBAR_H;
+                if (pos == 2 /* West */) {
+                    XAbstractScrollArea_setViewportMargins(
+                        (XAbstractScrollArea*)self, w, 0, 0, 0);
+                    XRect_init(&barRect, contents.x, contents.y,
+                               w, contents.height);
+                } else { /* East */
+                    XAbstractScrollArea_setViewportMargins(
+                        (XAbstractScrollArea*)self, 0, 0, w, 0);
+                    XRect_init(&barRect,
+                               contents.x + contents.width - w,
+                               contents.y, w, contents.height);
+                }
             } else {
-                /* North 缺省；West/East 水平条退化北向（P0-01 前置）。 */
+                /* North 缺省（含非法方位回落）。 */
                 XAbstractScrollArea_setViewportMargins(
                     (XAbstractScrollArea*)self, 0, h, 0, 0);
                 XRect_init(&barRect, contents.x, contents.y,

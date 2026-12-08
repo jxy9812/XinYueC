@@ -42,12 +42,48 @@
  *             按键「修饰位 + 键码」完全匹配即候选（XKeySequence_matches
  *             == ExactMatch）；比较前两侧都剥掉 KeypadModifier（对齐
  *             QShortcutMap::nextState 的 `find(e, Qt::KeypadModifier)`
- *             回退：NumLock 开时小键盘键多带 Keypad 位）。context 过滤——
- *             ApplicationShortcut 恒匹配；WindowShortcut 与
- *             WidgetWithChildrenShortcut 要求 focusWidget 非 NULL 且与
- *             快捷键父级同顶层；WidgetShortcut 要求 focusWidget 非 NULL
- *             且等于创建时传入的 parent（parent 为 NULL 时等价任意焦点
- *             控件）。
+ *             回退：NumLock 开时小键盘键多带 Keypad 位）。context 过滤
+ *             分两层，见下一条 @note。
+ * @note       **上下文闸（[2026-11-28 shortcut-context 波次] 按 Qt 6.8 全量门控）**：
+ *             Qt 的上下文判定实现是 qWidgetShortcutContextMatcher
+ *             （qshortcut_widgets.cpp:43-98）→ correctWidgetContext
+ *             （同文件 101-186）；X 的落点是 XShortcut.c 的
+ *             xshortcut_widgetContextAccepts，逐条移植：
+ *             - **无父级登记**（parent==NULL）按 Qt 处理：QShortcutPrivate::
+ *               redoGrab（qshortcut.cpp:122-128）在 parent 缺失时
+ *               `qWarning("QShortcut: No window parent defined"); return;`
+ *               ⇒ XShortcut_register 告警（XMessageHandler_dispatch Warning）
+ *              且**不注册**进全局表，不再走 legacy「任意焦点」宽松口径。
+ *              按钮/标签助记键改以 owner 控件为 parent 登记（见
+ *               XAbstractButton.c/XLabel.c 的 shortcutAttach / syncBuddyShortcut），
+ *               对齐 Qt 的 QWidget::grabShortcut(owner)（qwidget.cpp:11896-11903）。
+ *             - **顶层窗口尚未实现**（从未 show）不再构造期预登记冒充可达：
+ *               快捷键照常登记，但 correctWidgetContext 的 visible=false /
+ *               无活动窗闸使匹配恒 false（未显示的窗收不到按键，与 Qt 同口径）。
+ *             - **活动窗口**（active_window）取 ActiveWindow → activePopupWidget
+ *               顶替 → focusWindow（qshortcut_widgets.cpp:47-66）；无活动窗
+ *               ⇒ 四类上下文全不可达（:103-104）。
+ *             - **锚控件** visible ∧ enabled 闸（:106-123）；焦点控件为 NULL
+ *               时 Widget/WidgetWithChildren/Window 一律不可达。
+ *             - **ApplicationShortcut** = 锚控件可见启用 + `tryModalHelper`
+ *               （:125-126）：应用模态/窗口模态遮挡时不可达，弹层活动放行。
+ *             - **WidgetShortcut** = 焦点即锚控件（:128-129）；
+ *               **WidgetWithChildrenShortcut** = 焦点沿父链上溯到锚控件，只跨
+ *               普通控件/弹层/子窗口（:131-136）。
+ *             - **WindowShortcut** = Tool/Popup 活动窗父窗回退（:138-168）+
+ *               MDI 子窗活跃判定（:170-180）+ `tryModalHelper`（:185）。
+ *             - **父级非控件**走 simpleContextMatcher（qshortcut.cpp:99-115）：
+ *               Qt 先 `qobject_cast<const QWindow*>(parent)`（:109-111），
+ *               cast 失败即 false；X 的非控件父级（裸 XObject）不携带窗口
+ *               身份，同形 ⇒ Window/WidgetWithChildren/Widget 一律不可达
+ *               （2026-11-29 收紧：不再有「任意焦点即放行」的宽松口径）；
+ *               Application 需应用活动（:102-105，无 XGuiApplication 实例
+ *               的宿主按「进程内」口径放行，见 XShortcut.c 同名函数注）。
+ *             「活动窗口」的激活位取法见 xshortcut_appActiveWindow /
+ *             xshortcut_windowIsActive：激活位（XWidget_isActiveWindow）**或**
+ *             应用焦点窗口（XGuiApplication_focusWindow == 顶层原生窗口）——控件级
+ *             窗口的事件入口只把 FOCUS_IN/OUT 转给控件，不翻转 XWindow 激活位，
+ *             单看激活位会把 WM 焦点带来的活动态永久判假。
  * @note       按键侧的修饰位来自 XKeyEvent::m_modifiers（平台后端已端到端
  *             携带，见 XPlatformNativeWindow_posix.c 的
  *             xpwn_translateModifiers）。
@@ -345,6 +381,15 @@ int XShortcut_sequenceCount(const XShortcut* self);
 
 /**
  * @brief      按索引查询序列（对标 QShortcut::keys().value(index)）。
+ * @details    序列视图的**单一事实源**：本模块的按键映射/抓键/序列变更
+ *             路径（`xshortcut_hasKey`、`XShortcut_setEnabled`、
+ *             `XShortcut_setGlobal`、`XShortcut_setSequences`）与
+ *             `XShortcut_keySequence`/`key`/`keyAt`/`keyModifiers`/
+ *             `XShortcut_activate` 全部经本入口按下标取序列，不再各自
+ *             直读内部容器（[2026-11-24 §2 X3] 删除了重复的静态访问器）。
+ *             行为口径同 `QShortcutMap` 对候选序列的逐条比较
+ *             （qshortcutmap.cpp:373-412；序列来源 `QShortcut::keys()`
+ *             qshortcut.cpp:409-413）。
  * @param      self 目标快捷键对象；可为 NULL。
  * @param      index 索引（0 起）。
  * @return     序列的**借用**指针；越界/self 为 NULL 返回 NULL。
@@ -439,6 +484,12 @@ bool XShortcut_autoRepeat(const XShortcut* self);
 
 /**
  * @brief      设置 What's This 帮助文本（对标 QShortcut::setWhatsThis）。
+ * @details    文本在 **What's This 模式**（XWhatsThis_inWhatsThisMode）内的
+ *             激活路径被消费：XShortcut_activate/_2 先按
+ *             QtWidgetsShortcutPrivate::handleWhatsThis
+ *             （qshortcut_widgets.cpp:312-321）在光标位置显示本文本，并
+ *             **抑制** activated/activatedAmbiguously（等价
+ *             qshortcut.cpp:566-574 只走 QObject::event 的分支）。
  * @param      self 目标快捷键对象；可为 NULL。
  * @param      text 源文本借用指针；可为 NULL 表示空文本。
  * @return     无返回值。
@@ -563,6 +614,11 @@ void XShortcut_activate(XShortcut* self);
  *             （而不是首组键码）：同一个键码配不同修饰位不算歧义
  *             （Ctrl+S 与 S 是两条互不干扰的快捷键）。这正是 Qt
  *             QShortcutMap 以 keySequence 为键的行为。
+ * @note       两个 activate 入口都是 X 扩展的「显式触发」：只按 enabled /
+ *             What's This / 歧义数处置，**不**再重跑上下文闸（可达性判定
+ *             是按键派发路径的 XShortcut_match_2 的职责——见头注「上下文
+ *             闸」段）。按键路径只在 match 命中后才调本入口，故真实派发
+ *             不会绕过闸。
  * @param      self 目标快捷键对象；可为 NULL。
  * @param      key 按下的键码。
  * @param      modifiers 按下的修饰位。

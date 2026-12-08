@@ -25,15 +25,43 @@
  *             的兑现口径在本文件锁三件事：
  *             ① `XItemDelegate_paintOverridden` 精确判定「是否覆写 Paint」
  *                （缺省委托 false；仅覆写 createEditor 的子类仍 false；
- *                覆写 Paint 的子类 true）；
+ *                覆写 Paint 的子类 true）——[delegate-gate 2026-11-28]
+ *                起判定保留为信息性查询，不再是视图的消费闸；
  *             ② 视图绘制面经 `XAbstractItemView_resolveDelegate` 解析生效
- *                委托并按上述判定分流——两视图接入形态不同（2026-11-15
- *                复核订正）：XTableView 覆写者**接管内容自绘**（跳过
- *                xtv_drawCellContent，底色/网格线仍视图画）、XTableWidget
- *                覆写者在视图既有 item role 自绘上**叠加**（非完全接管），
- *                缺省者两视图均回落自绘（像素零漂移）；
+ *                委托并**一律**走 `XItemDelegate_paint_base`（[delegate-gate
+ *                2026-11-28] 打开缺省委托 paint 消费闸，对标 Qt「视图只画
+ *                行底/网格/分支，条目内容一律 itemDelegateForIndex->
+ *                paint」的统一调用，qtableview.cpp:1054 / qlistview.cpp:1078
+ *                / qtreeview.cpp:1852）：XTableView 覆写者与**缺省者**都由
+ *                委托绘制条目内容（选中/交替行底色与网格线仍由视图画），
+ *                XTableWidget 的叠加路径改统一——item role（bg/fg/勾选/
+ *                装饰/文本）桥接进 option 由生效委托绘制，视图不再自绘
+ *                条目内容（无双画）；
  *             ③ `paint_base` 的裁剪确实按 `hasClipping()` 生效，且
- *                restore 后不留残影（Qt 的 save/restore 语义）。
+ *                restore 后不留残影（Qt 的 save/restore 语义）；
+ *             ④（2026-11-18 §B4 viewmime 域新增）**缺省 Paint 槽本身是
+ *                「最小真实绘制」**——Qt 6.8 `QItemDelegate::paint`
+ *                （qitemdelegate.cpp:366-436）真绘制 drawBackground/
+ *                drawDecoration/drawDisplay，**不是**空操作；本框架基类
+ *                槽按 option 落墨（背景/选中态 + 图标 + 文本），
+ *                离屏取证「真出墨」（defaultDelegatePaintsMinimum）。
+ *                [delegate-gate 2026-11-28] 起该缺省实现**被四视图消费**
+ *                （视图条目内容自绘已拆除，缺省槽 = 裸视图的统一渲染器）。
+ *             ⑤（2026-11-28 drawCheck/drawFocus 接线 + delegate-gate 消费）
+ *                **缺省 Paint 补齐 Qt 序列的勾选框与焦点框两段**
+ *                （qitemdelegate.cpp:730-767 drawCheck / :703-722 drawFocus，
+ *                顺序 = 背景 → 勾选 → 装饰 → 文本 → 焦点）：派生委托链
+ *                （Paint 槽继承缺省）与**缺省委托**经 paint_base 分派时
+ *                drawCheck/drawFocus **真出墨**
+ *                （defaultPaintDerivedChainDrawsCheckAndFocus）；四视图
+ *                的 option 构造点按 Qt 口径转发——XTableView/XTableWidget
+ *                转发 CheckStateRole（特征位 + m_checkState）与
+ *                State_HasFocus（tableViewCheckStateFlowsIntoDelegateOption /
+ *                tableWidgetUnifiedPathForwardsFocusAndCheckState），
+ *                XListView 同款（自身 option 构造段）；缺省委托路径的
+ *                勾选框签名色取证翻转：视图自绘的 0xFF207F20 绿勾线
+ *                **不再出现**（自绘已拆除，勾选框统一由生效委托经样式
+ *                PE_IndicatorItemViewItemCheck 绘制）。
  *
  * @note       C99；所有对象释放，漏删即运行器判 `[LEAK]`。绘制一律走
  *             `XImage_init_ex` + `XPainter_begin_image` 离屏路径，不依赖
@@ -49,9 +77,13 @@
 #include "XItemDelegate.h"
 #include "XTableView.h"
 #include "XTableWidget.h"
+#include "XTreeView.h"   /* [L5342] treeViewPaintConsultsDelegate。 */
 #include "XAbstractItemModel.h"
 #include "XAbstractItemView.h"
 #include "XStyleOption.h"
+#include "XStyle.h"      /* ⑪ 与缺省 Paint 同源取勾选框矩形
+                          * （XStyle_defaultStyle/subElementRect_base）。 */
+#include "XFont.h"       /* ⑪ 文本绘制选项的字体（XFont_init 缺省字体）。 */
 #include "XImage.h"
 #include "XPainter.h"
 #include "XClass.h"
@@ -77,6 +109,13 @@ typedef struct XQIdPaintProbe
                                   取证定位 (0,0) 格用）。尾部追加。 */
     bool hasFirstRect;       /**< firstRect 是否有效（paintCalls≥1 且 option
                                   非 NULL 后置位；XMemset 清零即复位）。 */
+    uint32_t lastFeatures;   /**< [⑪⑫⑬ 尾部追加] 最近一次的 option
+                                  m_features（HasCheckIndicator/WrapText
+                                  转发取证）。 */
+    int lastCheckState;      /**< [⑪⑫⑬ 尾部追加] 最近一次的 option
+                                  m_checkState（0/1/2 原样字节）。 */
+    bool lastHasFocus;       /**< [⑪⑬ 尾部追加] 最近一次的 state 是否带
+                                  XStyleState_HasFocus。 */
 } XQIdPaintProbe;
 
 static XQIdPaintProbe g_idProbe;
@@ -117,6 +156,11 @@ static void xqId_probePaint(XItemDelegate* self, XPainter* painter,
     if (option) {
         g_idProbe.lastRect = option->m_base.m_rect;
         g_idProbe.lastState = option->m_base.m_state;
+        /* [⑪⑫⑬] 特征位/勾选态/焦点位原样记录（尾部追加字段）。 */
+        g_idProbe.lastFeatures = option->m_features;
+        g_idProbe.lastCheckState = option->m_checkState;
+        g_idProbe.lastHasFocus =
+            (option->m_base.m_state & XStyleState_HasFocus) ? true : false;
         /* 第一格（左上，通常即 (0,0)）的条目矩形：⑦ 叠加像素取证要按格
          * 坐标取像素，lastRect 是最后一格不可用。 */
         if (g_idProbe.paintCalls == 1) {
@@ -129,7 +173,7 @@ static void xqId_probePaint(XItemDelegate* self, XPainter* painter,
     if (painter) {
         g_idProbe.clipAtEntry = XPainter_hasClipping(painter);
         if (g_idProbe.clipAtEntry)
-            XPainter_clipBoundingRect(painter, &g_idProbe.clipAtEntryRect);
+            g_idProbe.clipAtEntryRect = XPainter_clipBoundingRect(painter);
         if (probe && probe->m_paint && g_idProbe.fillPixel && option) {
             /* 条目矩形**左半**填黑（不盖满整格）：⑥ 用它验证落笔必在
              * 条目矩形内（裁剪生效则必然落在图内）；⑦ 用它做「叠加」像素
@@ -215,6 +259,45 @@ static bool xqId_beginImage(XPainter* painter, XImage* image,
     return true;
 }
 
+/* ==================== 像素取证助手（⑥⑦⑪⑫⑬ 共用；定义提前到首个
+   消费用例之前） ==================== */
+
+/** @brief 数图内某精确 ARGB 颜色的像素数（视图自绘勾选框的
+ *         0xFF207F20 勾线是「旧视图自绘路径」的独有签名色——
+ *         [delegate-gate 2026-11-28] 起该色**不得再出现**：勾选框统一
+ *         由生效委托经样式 PE_IndicatorItemViewItemCheck 绘制）。 */
+static int xqId_countColor(const XImage* img, uint32_t color)
+{
+    int x;
+    int y;
+    int n = 0;
+    if (!img) return 0;
+    for (y = 0; y < XImage_height(img); ++y)
+        for (x = 0; x < XImage_width(img); ++x)
+            if (XImage_pixel(img, x, y) == color) ++n;
+    return n;
+}
+
+/** @brief 数矩形内与给定底色不同的像素数（条目内容出墨取证：白底上
+ *         「有字/有勾选框」⇔ 非底色像素 > 0）。 */
+static int xqId_countInkInRect(const XImage* img, XRect r, uint32_t bg)
+{
+    int x;
+    int y;
+    int n = 0;
+    if (!img) return 0;
+    if (r.x < 0) { r.width += r.x; r.x = 0; }
+    if (r.y < 0) { r.height += r.y; r.y = 0; }
+    if (r.x + r.width > XImage_width(img))
+        r.width = XImage_width(img) - r.x;
+    if (r.y + r.height > XImage_height(img))
+        r.height = XImage_height(img) - r.y;
+    for (y = r.y; y < r.y + r.height; ++y)
+        for (x = r.x; x < r.x + r.width; ++x)
+            if (XImage_pixel(img, x, y) != bg) ++n;
+    return n;
+}
+
 /* ==================== ① hasClipping / setClipping（qitemdelegate.cpp:325-334） ==================== */
 
 /** @brief 裁剪开关缺省 true、可写回、空参安全。 */
@@ -283,10 +366,13 @@ XQ_TEST(XItemDelegatePaint, itemEditorFactoryRoundTrip)
     XMemory_free(factory, XCLASS_DEFAULT_MEMORY_TYPE);
 }
 
-/* ==================== ③ 缺省 Paint/SizeHint 是「无意见」哨兵 ==================== */
+/* ==================== ③ 缺省 Paint 是「最小真实绘制」/ 缺省 SizeHint 的口径 ==================== */
 
-/** @brief 缺省委托：paintOverridden=false、paint_base 无操作、sizeHint 0×0。 */
-XQ_TEST(XItemDelegatePaint, defaultDelegateIsNoOp)
+/** @brief 缺省委托：paintOverridden=false（绘制归属仍归视图）、
+ *        paint_base = **最小真实绘制**（真出墨）、sizeHint 在**无字体**
+ *        时 0×0（有字体时按 Qt 口径返回真实尺寸，见 B25 改判与
+ *        XItemDelegateAlignTest.c 的 defaultSizeHintIsRealSize）。 */
+XQ_TEST(XItemDelegatePaint, defaultDelegatePaintsMinimum)
 {
     XItemDelegate* d = XItemDelegate_create();
     XImage image;
@@ -294,9 +380,11 @@ XQ_TEST(XItemDelegatePaint, defaultDelegateIsNoOp)
     XStyleOptionViewItem opt;
     XSize sh;
     bool began;
+    int ink;
 
     XQ_REQUIRE(d != NULL);
-    /* 缺省委托未覆写 Paint ⇒ 绘制归属仍归视图（P3-46 的零漂移前提）。 */
+    /* 缺省委托未覆写 Paint ⇒ 绘制归属仍归视图（P3-46 的零漂移前提：
+     * 两视图仍自绘条目内容，委托不接管）。 */
     XQ_CHECK(!XItemDelegate_paintOverridden(d));
 
     xqId_probeReset();
@@ -306,22 +394,43 @@ XQ_TEST(XItemDelegatePaint, defaultDelegateIsNoOp)
         XStyleOptionViewItem_init(&opt, XStyleCE_ItemViewItem);
         opt.m_base.m_rect = (XRect){ 2, 3, 20, 10 };
         opt.m_base.m_state = XStyleState_Enabled | XStyleState_Item;
-        /* 缺省 Paint 无操作：不改裁剪、不绘制（对比 Qt 缺省实现会画整套
-         * 条目——本框架缺省槽是「无意见」哨兵，视图自绘承担，见头文件
-         * 的有意偏离说明）。 */
+        /* 缺省 Paint = **最小真实绘制**（Qt 6.8 qitemdelegate.cpp:366-436：
+         * 基类 paint 真绘制 drawBackground/drawDecoration/drawDisplay，
+         * 不是空操作）：BackgroundRole 纯色通道 ⇒ 条目矩形被铺底。 */
+        opt.m_backgroundColor = 0xFF102030u;
         XItemDelegate_paint_base(d, &painter, &opt, NULL, 0, 0);
+        /* 绘制结束不留裁剪（Qt 的 save/restore 语义）。 */
         XQ_CHECK(!XPainter_hasClipping(&painter));
         XPainter_end(&painter);
         XPainter_deinit(&painter);
     } else {
         XStyleOptionViewItem_init(&opt, XStyleCE_ItemViewItem);
     }
+    /* 真出墨：条目矩形内的像素非零（背景通道落墨）。 */
+    ink = 0;
+    {
+        int x;
+        int y;
+        for (y = 3; y < 13; ++y)
+            for (x = 2; x < 22; ++x)
+                if (XImage_pixel(&image, x, y) != 0u) ++ink;
+    }
+    XQ_CHECK_MSG(ink > 0, "缺省 Paint 未落墨（非零像素数=%d）", ink);
     /* XImage 是本类对象（XImage_init_ex 分配 XImageData + 像素缓冲），
      * XPainter_end/deinit 只收绘制器自身状态、不释放目标图 ⇒ 必须
      * XClassDeinit（同 XLabelAlignTest.c:363 写法）。 */
     XClassDeinit((XClass*)&image);
 
-    /* 缺省 SizeHint = 0×0 ⇒ 视图侧 `if (sh.width > content)` 不干预。 */
+    /* [B25 2026-11-21] 缺省 SizeHint 的口径已改：不再是「恒 0×0 无意见
+     * 哨兵」，按 Qt 6.8 `QItemDelegate::sizeHint`（qitemdelegate.cpp:448-462）
+     * 返回真实尺寸。本用例的 option **未带字体**（m_font 为空）⇒ 度量
+     * 接口无从测尺寸（XPainter 的度量不接受空字体：无字体对象时量的是
+     * 字体单位而非像素）⇒ 仍返回 0×0「无意见」，视图侧
+     * `if (sh.width > content)` 不干预。带字体的真实尺寸由
+     * Test/QtAlign/XItemDelegateAlignTest.c 的 defaultSizeHintIsRealSize
+     * 锁定（Qt 依据同 qitemdelegate.cpp:448-462；本机 Qt 6.8.0 探针：
+     * QItemDelegate 对 "Hello" 返回 42×18、QStyledItemDelegate 36×18，
+     * 都非 0×0）。 */
     sh = XItemDelegate_sizeHint_base(d, &opt, NULL, 0, 0);
     XQ_EQ_I64(sh.width, 0);
     XQ_EQ_I64(sh.height, 0);
@@ -436,18 +545,21 @@ XQ_TEST(XItemDelegatePaint, paintBaseAppliesClippingScope)
     XClassDeinit((XClass*)&probe);
 }
 
-/* ==================== ⑥ P3-46：视图绘制面真的查委托（XTableView） ==================== */
+/* ==================== ⑥ delegate-gate：视图绘制面一律走委托（XTableView） ==================== */
 
 /**
- * @brief 覆写 Paint 的委托接管 XTableView 的单元格**内容**自绘
- *        （P3-46 接线取证；选中/交替行底色与网格线仍由视图画，
- *        见 paintOverridden @note——不是像素级完全接管）。
+ * @brief XTableView 的条目内容**一律**由生效委托绘制（[delegate-gate
+ *        2026-11-28] 打开缺省委托 paint 消费闸；选中/交替行底色与网格线
+ *        仍由视图画，对标 Qt QTableViewPrivate::drawCell 的
+ *        itemDelegateForIndex->paint 统一调用）。
  *
- * 取证方式：离屏 `XWidget_grab` 触发一次真实 paintEvent，断言委托 Paint
- * 被实际调用（次数 > 0）、收到的条目矩形非空、显示文本来自模型（模型 →
- * 视图 → 委托三段贯通）；随后把视图委托置 NULL（回落内建缺省委托）再
- * 渲染一次，Paint 调用数归零 ⇒ 绘制归属确实由委托解析结果决定，而非
- * 无条件调用。
+ * 取证方式：离屏 `XWidget_grab` 触发一次真实 paintEvent，断言覆写 Paint
+ * 的委托被实际调用（次数 > 0）、收到的条目矩形非空、显示文本来自模型
+ * （模型 → 视图 → 委托三段贯通）；随后把视图委托置 NULL（内建缺省委托）
+ * 再渲染一次——**缺省委托同样被消费**：探针 Paint 归零（未被解析到），
+ * 但 (0,0) 格显式勾选后，旧视图自绘勾选框的 0xFF207F20 绿勾线签名色
+ * **不再出现**（自绘已拆除），且格内有内容墨迹（缺省 Paint 绘制的样式
+ * 勾选框 + 文本）⇒ 条目内容唯一渲染器就是生效委托。
  */
 XQ_TEST(XItemDelegatePaint, tableViewPaintConsultsDelegate)
 {
@@ -505,7 +617,12 @@ XQ_TEST(XItemDelegatePaint, tableViewPaintConsultsDelegate)
     }
     if (shot) XClassDelete((XClass*)shot);
 
-    /* 第二轮：换回缺省委托（无覆写）渲染 → Paint 不再被调用。 */
+    /* 第二轮：换回缺省委托（无覆写）渲染 → 探针 Paint 不再被调用，
+     * 但**缺省委托同样被消费**（[delegate-gate 2026-11-28] 像素锁升级）：
+     * (0,0) 显式勾选后 grab——旧视图自绘勾选框的 0xFF207F20 绿勾线签名
+     * 色归零（视图自绘已拆除，无双画），且 (0,0) 格内有内容墨迹（缺省
+     * Paint 画的样式勾选框 + 文本；视图不再自绘 ⇒ 墨迹唯一来源就是缺省
+     * 委托）。 */
     XAbstractItemView_setItemDelegate(&view->m_base, NULL);
     {
         XItemDelegate* dflt = XAbstractItemView_resolveDelegate(&view->m_base,
@@ -515,9 +632,26 @@ XQ_TEST(XItemDelegatePaint, tableViewPaintConsultsDelegate)
         XQ_CHECK_PTR(dflt);
         if (dflt) XQ_CHECK(!XItemDelegate_paintOverridden(dflt));
     }
+    XAbstractItemView_setItemCheckState(&view->m_base, 0, 0,
+                                        (int)XItemCheckState_Checked);
     g_idProbe.paintCalls = 0;
     shot = XWidget_grab((const XWidget*)view);
     XQ_EQ_I64(g_idProbe.paintCalls, 0);
+    XQ_CHECK(shot != NULL);
+    if (shot) {
+        /* 表头带 20px（XTV_HEADER_H）+ 缺省行高 24（XTV_DEFAULT_ROW_
+         * HEIGHT）+ 缺省列宽 80 ⇒ (0,0) 格 = [0,80)x[20,44)；网格线在
+         * x=79/y=43（m_gridVisible 缺省开），墨迹盒再内缩 2px 避开——
+         * 盒内墨迹只能来自内容（样式勾选框/文本），网格与底色都不算。 */
+        XRect cell00 = { 2, 22, 75, 19 };
+        int green = xqId_countColor(shot, 0xFF207F20u);
+        int cellInk = xqId_countInkInRect(shot, cell00, 0xFFFFFFFFu);
+        XQ_CHECK_MSG(green == 0,
+                     "缺省路径仍见视图自绘绿勾线（像素=%d）——自绘未拆除",
+                     green);
+        XQ_CHECK_MSG(cellInk > 0,
+                     "缺省委托未渲染 (0,0) 格内容（格内墨迹=%d）", cellInk);
+    }
     if (shot) XClassDelete((XClass*)shot);
 
     XClassDeinit((XClass*)&probe);
@@ -525,19 +659,25 @@ XQ_TEST(XItemDelegatePaint, tableViewPaintConsultsDelegate)
     XClassDelete((XClass*)host);   /* 级联释放 view。 */
 }
 
-/* ==================== ⑦ P3-46：XTableWidget 绘制面查委托（叠加口径） ==================== */
+/* ==================== ⑦ delegate-gate：XTableWidget 叠加改统一 ==================== */
 
 /**
- * @brief XTableWidget 的绘制面解析并调用生效委托的 Paint，且**不**替换
- *        视图自绘——委托叠加在 item role 自绘之上（非完全接管；
- *        完全接管需先把 XTableWidgetItem role 桥接进 XStyleOptionViewItem，
- *        登记专项未落，见 XItemDelegate.h 文件头 @details）。
+ * @brief XTableWidget 的条目内容**一律**由生效委托绘制（[delegate-gate
+ *        2026-11-28] 叠加改统一，对标 Qt QTableViewPrivate::drawCell 的
+ *        itemDelegateForIndex->paint）：item 级 role（bg/fg/勾选/装饰/
+ *        文本）桥接进 option 交给生效委托，视图不再自绘条目内容——
+ *        不存在「自绘 + 委托」双画。
  *
- * 叠加像素取证：item(0,0) 设红背景（走视图自绘路径），委托只画条目矩形
- * **左半**黑（探针 fillPixel）⇒ 同一张 grab 图里左半 = 委托黑（委托执行）、
- * 右下 = 视图画的红背景（视图自绘未被委托替换）——两件事实并存即叠加
- * 口径；若哪天视图改成「覆写者接管」（跳过 item role 自绘），右下红背景
- * 断言会立刻变红。
+ * 像素取证（三段）：
+ * ① 覆写 Paint 的探针（fillPixel 只画左半黑）= 该格唯一渲染器：左半 =
+ *    委托黑；**右下不再是红背景**（视图自绘已拆除、探针没画右半）——
+ *    覆写者完全接管（Qt 语义：覆写 Paint 的委托对整格内容负责）；
+ * ② 换缺省委托（未覆写）渲染：右下 = 红背景——item BackgroundRole 经
+ *    option（m_backgroundColor）由**缺省 Paint** 真消费（默认路径统一）；
+ * ③ 只覆写 SizeHint 的派生委托（Paint 槽继承缺省）渲染：右下仍 = 红背景
+ *    ——未覆写 Paint 的委托同样被消费（缺省槽渲染；[delegate-gate] 闸
+ *    拆除后不再有「只付 SizeHint 不进 paint_base」的短路，选项构造与
+ *    Qt QStyledItemDelegate::initStyleOption 的逐条目成本同口径）。
  */
 XQ_TEST(XItemDelegatePaint, tableWidgetPaintConsultsDelegate)
 {
@@ -572,7 +712,7 @@ XQ_TEST(XItemDelegatePaint, tableWidgetPaintConsultsDelegate)
 
     xqId_probeReset();
     xqId_probeInit(&probe, true, false);
-    g_idProbe.fillPixel = true;   /* 委托画条目矩形左半（叠加取证）。 */
+    g_idProbe.fillPixel = true;   /* 委托画条目矩形左半（接管取证）。 */
     /* XTableWidget.m_base 是 XTableView，再取其 m_base 才是 XAbstractItemView。 */
     XAbstractItemView_setItemDelegate(&view->m_base.m_base, &probe.m_base);
 
@@ -585,29 +725,44 @@ XQ_TEST(XItemDelegatePaint, tableWidgetPaintConsultsDelegate)
     XQ_CHECK(g_idProbe.lastRow >= 0);
     XQ_CHECK(g_idProbe.lastCol >= 0);
     XQ_CHECK(g_idProbe.lastRect.width > 0);
-    /* 叠加像素取证（见 doc）：(0,0) 格左半 = 委托黑；右下 = 视图红背景。
-     * 取点在格底部 2px（避开文本区）、距格边 2px（避开网格线）。 */
+    /* ① 统一路径取证（见 doc）：(0,0) 格左半 = 委托黑；右下**不再是**
+     * 红背景（视图自绘已拆除 + 探针没画右半 ⇒ 覆写者完全接管条目内容，
+     * 无双画）。取点在格底部 2px、距格边 2px（避开网格线）。 */
     XQ_CHECK(shot != NULL);
     XQ_CHECK(g_idProbe.hasFirstRect);
     if (shot && g_idProbe.hasFirstRect && cell00) {
         XRect r = g_idProbe.firstRect;
         XQ_EQ_I64(XImage_pixel(shot, r.x + r.width / 4,
                                r.y + r.height - 2), (long long)0xFF000000u);
-        XQ_EQ_I64(XImage_pixel(shot, r.x + r.width - 2,
-                               r.y + r.height - 2), (long long)bgPixel);
+        XQ_CHECK_MSG(XImage_pixel(shot, r.x + r.width - 2,
+                                  r.y + r.height - 2) != (uint32_t)bgPixel,
+                     "右下像素仍为 item 红背景（0x%llx）——视图自绘未拆除",
+                     (unsigned long long)XImage_pixel(
+                         shot, r.x + r.width - 2, r.y + r.height - 2));
     }
     if (shot) XClassDelete((XClass*)shot);
 
-    /* 缺省委托回落：Paint 不再被调用（视图自绘仍照常）。 */
+    /* ② 缺省委托（未覆写）渲染：item BackgroundRole 经 option 由缺省
+     * Paint 真消费 ⇒ 右下回到红背景（默认路径统一的像素锁）。 */
     XAbstractItemView_setItemDelegate(&view->m_base.m_base, NULL);
     g_idProbe.paintCalls = 0;
     shot = XWidget_grab((const XWidget*)view);
     XQ_EQ_I64(g_idProbe.paintCalls, 0);
+    XQ_CHECK(shot != NULL);
+    XQ_CHECK(g_idProbe.hasFirstRect);
+    if (shot && g_idProbe.hasFirstRect && cell00) {
+        XRect r = g_idProbe.firstRect;
+        XQ_CHECK_MSG(XImage_pixel(shot, r.x + r.width - 2,
+                                  r.y + r.height - 2) == (uint32_t)bgPixel,
+                     "缺省委托未消费 item 背景角色（右下=0x%llx）",
+                     (unsigned long long)XImage_pixel(
+                         shot, r.x + r.width - 2, r.y + r.height - 2));
+    }
     if (shot) XClassDelete((XClass*)shot);
 
-    /* paintOverridden 闸（性能契约）：只覆写 SizeHint 的子类**不得**进入
-     * paint_base ——否则每格都要白付一次 952 字节选项清零 + 712 字节调色板
-     * 拷贝（AGENTS.md「帧耗时 0.0x~2ms」口径）。 */
+    /* ③ 只覆写 SizeHint 的派生委托（Paint 槽继承缺省）：同样被消费——
+     * 缺省槽渲染 item 背景（右下红背景保持）。探针 Paint 记录为 0
+     * （它没覆写 Paint，记录器在 Paint 覆写里）。 */
     {
         XQIdProbeDelegate hintOnly;
         xqId_probeInit(&hintOnly, false, true);
@@ -617,6 +772,17 @@ XQ_TEST(XItemDelegatePaint, tableWidgetPaintConsultsDelegate)
         g_idProbe.paintCalls = 0;
         shot = XWidget_grab((const XWidget*)view);
         XQ_EQ_I64(g_idProbe.paintCalls, 0);
+        XQ_CHECK(shot != NULL);
+        XQ_CHECK(g_idProbe.hasFirstRect);
+        if (shot && g_idProbe.hasFirstRect && cell00) {
+            XRect r = g_idProbe.firstRect;
+            XQ_CHECK_MSG(XImage_pixel(shot, r.x + r.width - 2,
+                                      r.y + r.height - 2) ==
+                             (uint32_t)bgPixel,
+                         "派生链（继承缺省 Paint）未渲染 item 背景（0x%llx）",
+                         (unsigned long long)XImage_pixel(
+                             shot, r.x + r.width - 2, r.y + r.height - 2));
+        }
         if (shot) XClassDelete((XClass*)shot);
         XAbstractItemView_setItemDelegate(&view->m_base.m_base, NULL);
         XClassDeinit((XClass*)&hintOnly);
@@ -765,6 +931,517 @@ XQ_TEST(XItemDelegatePaint, resolveDelegatePrecedence)
     XClassDeinit((XClass*)&colDelegate);
     XClassDeinit((XClass*)&defaultDelegate);
     XClassDelete((XClass*)view);
+}
+
+/* ==================== ⑪ 缺省 Paint 补段：drawCheck / drawFocus 真出墨
+   （qitemdelegate.cpp:730-767 drawCheck / :703-722 drawFocus；
+   派生委托链经 paint_base 分派到继承的缺省 Paint 槽） ==================== */
+
+/** @brief [⑪] 离屏执行一次 paint_base 并把结果留在 out（全零底图，
+ *         任何非零像素都是本次落墨）。
+ *  @return false = 初始化失败（out 已回收，调用方跳过即可）。 */
+static bool xqId_paintDelegateTo(XImage* out, XItemDelegate* d,
+                                 XStyleOptionViewItem* opt,
+                                 XAbstractItemView* view,
+                                 int row, int col, int w, int h)
+{
+    XPainter painter;
+    bool began;
+    if (!out || !d || !opt) return false;
+    XImage_init_ex(out, w, h, XImageFormat_ARGB32);
+    if (XImage_isNull(out)) return false;
+    XImage_fill(out, 0u);
+    XPainter_init(&painter, NULL);
+    began = XPainter_begin_image(&painter, out);
+    if (began) {
+        XItemDelegate_paint_base(d, &painter, opt, view, row, col);
+        XPainter_end(&painter);
+    }
+    XPainter_deinit(&painter);
+    if (!began) XClassDeinit((XClass*)out);
+    return began;
+}
+
+/** @brief [⑪⑫⑬] 数图内非零像素数（任何落墨）。 */
+static int xqId_countInk(const XImage* img)
+{
+    int x;
+    int y;
+    int n = 0;
+    if (!img) return 0;
+    for (y = 0; y < XImage_height(img); ++y)
+        for (x = 0; x < XImage_width(img); ++x)
+            if (XImage_pixel(img, x, y) != 0u) ++n;
+    return n;
+}
+
+/** @brief [⑪] 数矩形**内部**（排除 1px 外框）黑色像素数——勾选框
+ *         取证：白底填充与灰色不算，黑 = 勾线/半选线（m_checkState
+ *         2→State_On / 1→State_NoChange 的可见后果）；外框黑像素被
+ *         1px 收缩排除。 */
+static int xqId_countBlackInRect(const XImage* img, XRect r)
+{
+    int x;
+    int y;
+    int n = 0;
+    if (!img || r.width < 3 || r.height < 3) return 0;
+    for (y = r.y + 1; y < r.y + r.height - 1; ++y)
+        for (x = r.x + 1; x < r.x + r.width - 1; ++x)
+            if (XImage_pixel(img, x, y) == 0xFF000000u) ++n;
+    return n;
+}
+
+/**
+ * @brief 只覆写 SizeHint 的派生委托（Paint 槽**继承缺省**）经 paint_base
+ *        分派到缺省 Paint 时，drawCheck 与 drawFocus 真出墨；特征位/状态
+ *        门与 Qt 一致。
+ *
+ * 像素取证（全零底图）：
+ * ① HasCheckIndicator + Checked：勾选框矩形（与缺省 Paint **同源**取
+ *    SE_ItemViewItemCheckIndicator）内出墨（白底 + 外框），**内部**有黑
+ *    （勾线 = m_checkState 2→State_On 映射生效）；
+ * ② 同框 Unchecked：矩形仍出墨（框常画），内部**无黑**（0→State_Off
+ *    不画勾线）；
+ * ③ 特征位去掉（m_checkState 保留 2）：全图零墨——**特征位是唯一闸**，
+ *    不是 m_checkState 单独生效（Qt `features & HasCheckIndicator`
+ *    同款，qcommonstyle.cpp CE_ItemViewItem 同构）；
+ * ④ HasFocus + 文本：墨量**严格大于**同选项无 HasFocus 的文本（焦点框
+ *    PE_FrameFocusRect 虚线框出墨），且显示矩形右缘顶点有墨（短文本
+ *    起笔在最左列，碰不到右缘竖列 i=0 段）；
+ * ⑤ HasFocus + 无文本：全图零墨——显示矩形无效（Qt `!rect.isValid()`
+ *    早退的同款门禁；本实现无文本 ⇒ displayRect 全零）。
+ */
+XQ_TEST(XItemDelegatePaint, defaultPaintDerivedChainDrawsCheckAndFocus)
+{
+    XQIdProbeDelegate probe;
+    XFont font;
+    XStyle* style;
+    /* 视图路径同款调色板（XWidget_palette(NULL) = Fusion 缺省：Base 白、
+     * Text 黑）——零值调色板的全部角色经 XBrush_color 落成不透明黑
+     * （XBrush.c xbrush_valid(NULL)→XColor_create_argb(0xFF000000)），
+     * 会让勾选框内部整块变黑、勾线取证失效，故必须给真调色板。 */
+    XPalette palette = XWidget_palette(NULL);
+
+    xqId_probeReset();
+    /* m_paint=false ⇒ 虚表 Paint 槽继承 XItemDelegate 的缺省槽——
+     * paint_base 查虚表分派到的就是缺省 Paint（派生委托链）。 */
+    xqId_probeInit(&probe, false, true);
+    xqId_probeHintOnly(&probe);
+    XFont_init(&font);
+    style = XStyle_defaultStyle();
+    XQ_REQUIRE(style != NULL);
+
+    /* ---- ①②③ drawCheck（勾选框段）---- */
+    {
+        XStyleOptionViewItem opt;
+        XImage image;
+        XRect checkRect;
+        int inkBox;
+        int blackInterior;
+
+        XStyleOptionViewItem_init(&opt, XStyleCE_ItemViewItem);
+        opt.m_base.m_rect = (XRect){ 4, 4, 24, 12 };
+        opt.m_base.m_state = XStyleState_Enabled | XStyleState_Item;
+        opt.m_base.m_palette = palette;
+        opt.m_features = XStyleOptionViewItemFeature_HasCheckIndicator;
+        opt.m_checkState = (uint8_t)XItemCheckState_Checked;
+        /* 与缺省 Paint 同源取矩形（缺省 Paint 传同一份 &option->m_base）。 */
+        checkRect = XStyle_subElementRect_base(
+            style, XStyleSE_ItemViewItemCheckIndicator, &opt.m_base, NULL);
+        XQ_REQUIRE(checkRect.width >= 4 && checkRect.height >= 4);
+
+        /* ① Checked：框出墨 + 内部勾线黑墨（2→On）。 */
+        if (xqId_paintDelegateTo(&image, &probe.m_base, &opt, NULL, 0, 0,
+                                 40, 20)) {
+            inkBox = xqId_countInk(&image);
+            XQ_CHECK_MSG(inkBox > 0, "① drawCheck 未出墨（非零像素=%d）",
+                         inkBox);
+            blackInterior = xqId_countBlackInRect(&image, checkRect);
+            XQ_CHECK_MSG(blackInterior > 0,
+                         "① Checked 内部无勾线黑墨（黑像素=%d）",
+                         blackInterior);
+            XClassDeinit((XClass*)&image);
+        }
+
+        /* ② Unchecked：框仍出墨（框常画），内部无黑（0→Off）。 */
+        opt.m_checkState = (uint8_t)XItemCheckState_Unchecked;
+        if (xqId_paintDelegateTo(&image, &probe.m_base, &opt, NULL, 0, 0,
+                                 40, 20)) {
+            inkBox = xqId_countInk(&image);
+            XQ_CHECK_MSG(inkBox > 0, "② Unchecked 框未出墨（非零像素=%d）",
+                         inkBox);
+            XQ_EQ_I64(xqId_countBlackInRect(&image, checkRect), 0);
+            XClassDeinit((XClass*)&image);
+        }
+
+        /* ③ 特征位去掉（m_checkState 保留 2）：全图零墨。 */
+        opt.m_checkState = (uint8_t)XItemCheckState_Checked;
+        opt.m_features = XStyleOptionViewItemFeature_None;
+        if (xqId_paintDelegateTo(&image, &probe.m_base, &opt, NULL, 0, 0,
+                                 40, 20)) {
+            XQ_EQ_I64(xqId_countInk(&image), 0);
+            XClassDeinit((XClass*)&image);
+        }
+    }
+
+    /* ---- ④⑤ drawFocus（焦点框段）---- */
+    {
+        XStyleOptionViewItem opt;
+        XImage withFocus;
+        XImage noFocus;
+        int inkWith;
+        int inkNo;
+        int dispW;
+        int dxRight;
+        int dyTop;
+
+        XStyleOptionViewItem_init(&opt, XStyleCE_ItemViewItem);
+        opt.m_base.m_rect = (XRect){ 4, 4, 56, 16 };
+        opt.m_base.m_state = XStyleState_Enabled | XStyleState_Item |
+                             XStyleState_HasFocus;
+        opt.m_base.m_palette = palette;
+        opt.m_base.m_text = "A";
+        opt.m_font = &font;
+        /* 单行路径显示矩形与缺省 Paint 同参（contentX=rect.x——无装饰
+         * 无勾选；右缘内缩 XITEMDELEGATE_TEXT_HMARGIN）。右缘顶点：
+         * (rect.x + dispW - 1, rect.y)，短文本起笔在 contentX=rect.x，
+         * 碰不到右缘竖列。 */
+        XQ_REQUIRE(XITEMDELEGATE_TEXT_HMARGIN == 4);
+        dispW = 4 + 56 - 4 - 4;               /* rect.x + w - contentX - margin */
+        dxRight = 4 + dispW - 1;
+        dyTop = 4;
+
+        /* ④ 有 HasFocus：文本墨 + 焦点框墨 ⇒ 墨量严格大于无 HasFocus。 */
+        if (xqId_paintDelegateTo(&withFocus, &probe.m_base, &opt, NULL,
+                                 0, 0, 64, 24)) {
+            opt.m_base.m_state = XStyleState_Enabled | XStyleState_Item;
+            if (xqId_paintDelegateTo(&noFocus, &probe.m_base, &opt, NULL,
+                                     0, 0, 64, 24)) {
+                inkWith = xqId_countInk(&withFocus);
+                inkNo = xqId_countInk(&noFocus);
+                XQ_CHECK_MSG(inkNo > 0, "④ 前提：文本应出墨（非零像素=%d）",
+                             inkNo);
+                XQ_CHECK_MSG(inkWith > inkNo,
+                             "④ 焦点框未出墨（带焦点=%d 无焦点=%d）",
+                             inkWith, inkNo);
+                XQ_CHECK_MSG(XImage_pixel(&withFocus, dxRight, dyTop) != 0u,
+                             "④ 显示矩形右缘顶点 (%d,%d) 无墨",
+                             dxRight, dyTop);
+                XClassDeinit((XClass*)&noFocus);
+            }
+            XClassDeinit((XClass*)&withFocus);
+        }
+
+        /* ⑤ HasFocus 但无文本：全图零墨（显示矩形无效早退）。 */
+        opt.m_base.m_state = XStyleState_Enabled | XStyleState_Item |
+                             XStyleState_HasFocus;
+        opt.m_base.m_text = NULL;
+        if (xqId_paintDelegateTo(&withFocus, &probe.m_base, &opt, NULL,
+                                 0, 0, 64, 24)) {
+            XQ_EQ_I64(xqId_countInk(&withFocus), 0);
+            XClassDeinit((XClass*)&withFocus);
+        }
+    }
+
+    XClassDeinit((XClass*)&probe);
+}
+
+/* ==================== ⑫ XTableView 统一路径转发 CheckStateRole（缺省委托亦消费） ==================== */
+
+/**
+ * @brief XTableView 的委托 option 构造点把**显式设置的 CheckStateRole**
+ *        转发给生效委托（特征位 HasCheckIndicator + m_checkState）；
+ *        清除后不再转发；缺省委托路径同样经过构造点并被消费
+ *        （[delegate-gate 2026-11-28] 拆闸后的统一口径）——勾选框统一由
+ *        生效委托经样式绘制，旧视图自绘的 0xFF207F20 绿勾线签名色不再
+ *        出现。
+ *
+ * 对标 Qt：QTableViewPrivate::drawCell 传给委托的 option 携带
+ * CheckStateRole 数据（qstyleditemdelegate.cpp:280-282 转成
+ * HasCheckIndicator + checkState；qtableview.cpp:1054 委托 paint）。
+ */
+XQ_TEST(XItemDelegatePaint, tableViewCheckStateFlowsIntoDelegateOption)
+{
+    XWidget* host = XWidget_create(NULL, 0);
+    XTableView* view;
+    XAbstractItemModel* model;
+    XQIdProbeDelegate probe;
+    XImage* shot = NULL;
+    int green;
+
+    XQ_REQUIRE(host != NULL);
+    XWidget_resize(host, 200, 100);
+    view = XTableView_create(host, 0);
+    XQ_REQUIRE(view != NULL);
+    XWidget_setGeometry((XWidget*)view, 0, 0, 160, 60);
+    model = XAbstractItemModel_create();
+    XQ_REQUIRE(model != NULL);
+    XAbstractItemModel_setDimension(model, 1, 1);
+    XAbstractItemModel_setData_2(model, 0, 0, "A");
+    XAbstractItemView_setModel_base(&view->m_base, model);
+    /* 1x1 单格显式勾选（role 叠加存储；-1=未设置）。 */
+    XAbstractItemView_setItemCheckState(&view->m_base, 0, 0,
+                                        (int)XItemCheckState_Checked);
+
+    /* 第一轮：覆写 Paint 的探针接管 → option 必须携带勾选态。 */
+    xqId_probeReset();
+    xqId_probeInit(&probe, true, false);
+    XAbstractItemView_setItemDelegate(&view->m_base, &probe.m_base);
+    shot = XWidget_grab((const XWidget*)view);
+    XQ_CHECK(g_idProbe.paintCalls > 0);
+    XQ_CHECK_MSG((g_idProbe.lastFeatures &
+                  XStyleOptionViewItemFeature_HasCheckIndicator) != 0,
+                 "接管委托未收到 HasCheckIndicator 特征位（features=0x%x）",
+                 (unsigned)g_idProbe.lastFeatures);
+    XQ_EQ_I64(g_idProbe.lastCheckState, (int)XItemCheckState_Checked);
+    /* 接管路径跳过视图自绘 ⇒ 无绿勾线（内容确实归委托）。 */
+    XQ_CHECK(shot != NULL);
+    green = xqId_countColor(shot, 0xFF207F20u);
+    XQ_EQ_I64(green, 0);
+    if (shot) XClassDelete((XClass*)shot);
+
+    /* 清除勾选（-1）⇒ 不再转发特征位。 */
+    XAbstractItemView_setItemCheckState(&view->m_base, 0, 0, -1);
+    g_idProbe.paintCalls = 0;
+    shot = XWidget_grab((const XWidget*)view);
+    XQ_CHECK(g_idProbe.paintCalls > 0);
+    XQ_EQ_I64((long long)(g_idProbe.lastFeatures &
+                          XStyleOptionViewItemFeature_HasCheckIndicator), 0);
+    if (shot) XClassDelete((XClass*)shot);
+
+    /* 第二轮：缺省委托（不覆写）→ 探针 paintCalls==0（未被解析到），
+     * 但缺省委托**同样消费**该 option 构造点（[delegate-gate 2026-11-28]
+     * 像素锁翻转）：显式勾选 ⇒ 勾选框由缺省 Paint 经样式
+     * PE_IndicatorItemViewItemCheck 绘制——旧视图自绘的 0xFF207F20 绿勾
+     * 线签名色**归零**（自绘已拆除，无双画），且格内出墨（样式勾选框 +
+     * 文本；视图不再自绘 ⇒ 墨迹唯一来源是缺省委托）。 */
+    XAbstractItemView_setItemDelegate(&view->m_base, NULL);
+    XAbstractItemView_setItemCheckState(&view->m_base, 0, 0,
+                                        (int)XItemCheckState_Checked);
+    g_idProbe.paintCalls = 0;
+    shot = XWidget_grab((const XWidget*)view);
+    XQ_EQ_I64(g_idProbe.paintCalls, 0);
+    XQ_CHECK(shot != NULL);
+    {
+        /* 表头 20 + 行高 24 + 列宽 80；墨迹盒内缩 2px 避开网格线
+         * （x=79/y=43，m_gridVisible 缺省开）。 */
+        XRect cell00 = { 2, 22, 75, 19 };
+        green = xqId_countColor(shot, 0xFF207F20u);
+        XQ_CHECK_MSG(green == 0,
+                     "缺省路径仍见视图自绘绿勾线（像素=%d）——自绘未拆除",
+                     green);
+        XQ_CHECK_MSG(xqId_countInkInRect(shot, cell00, 0xFFFFFFFFu) > 0,
+                     "缺省委托未渲染勾选格内容");
+    }
+    if (shot) XClassDelete((XClass*)shot);
+
+    XClassDeinit((XClass*)&probe);
+    XClassDelete((XClass*)model);
+    XClassDelete((XClass*)host);   /* 级联释放 view。 */
+}
+
+/* ==================== ⑬ XTableWidget 统一路径转发 HasFocus + CheckStateRole ==================== */
+
+/**
+ * @brief XTableWidget 的统一委托路径（[delegate-gate 2026-11-28] 叠加改
+ *        统一）把 State_HasFocus（当前格 + 视图持焦点，对标
+ *        QTableViewPrivate::drawCell qtableview.cpp:1047-1052）与
+ *        CheckStateRole（item 显式设置 ⇒ HasCheckIndicator + m_checkState，
+ *        qstyleditemdelegate.cpp:280-282）**都**转发给生效委托——item
+ *        勾选框由委托绘制（缺省 Paint 经样式 PE_IndicatorItemViewItemCheck），
+ *        视图自绘已拆除 ⇒ 转发是唯一画勾选的通道，无双画。
+ *
+ * 取证：item(0,0) 显式勾选 + 当前格 + 视图聚焦 ⇒ 探针收到 HasFocus 位 +
+ * HasCheckIndicator 特征位 + m_checkState == Checked；旧视图自绘勾选框
+ * 的 0xFF207F20 绿勾线签名色**归零**（自绘拆除的像素锁）。
+ */
+XQ_TEST(XItemDelegatePaint, tableWidgetUnifiedPathForwardsFocusAndCheckState)
+{
+    XWidget* host = XWidget_create(NULL, 0);
+    XTableWidget* view;
+    XQIdProbeDelegate probe;
+    XImage* shot = NULL;
+    XTableWidgetItem* cell = NULL;
+    int green;
+
+    XQ_REQUIRE(host != NULL);
+    XWidget_resize(host, 200, 100);
+    view = XTableWidget_create(host, 0);
+    XQ_REQUIRE(view != NULL);
+    XWidget_setGeometry((XWidget*)view, 0, 0, 160, 60);
+    XTableWidget_setColumnCount(view, 1);
+    XTableWidget_setRowCount(view, 1);
+    cell = XTableWidgetItem_create_utf8("格", 0);
+    XQ_REQUIRE(cell != NULL);
+    XTableWidget_setItem(view, 0, 0, cell);
+    /* item 显式勾选（仅显式设置才转发特征位，同 Qt CheckStateRole 口径）。 */
+    XTableWidgetItem_setCheckState(cell, (int)XItemCheckState_Checked);
+
+    xqId_probeReset();
+    xqId_probeInit(&probe, true, false);
+    XAbstractItemView_setItemDelegate(&view->m_base.m_base, &probe.m_base);
+    /* 当前格 = (0,0)；聚焦视图（离屏 show 后焦点可落，同
+     * XAbstractItemViewAlignTest tabKeyNavigationFocusChain 的前提）。 */
+    XTableWidget_setCurrentCell(view, 0, 0);
+    XWidget_show(host);
+    XWidget_show((XWidget*)view);
+    XWidget_setFocus((XWidget*)view);
+    XQ_REQUIRE(XWidget_hasFocus((XWidget*)view));
+
+    shot = XWidget_grab((const XWidget*)view);
+    XQ_CHECK(g_idProbe.paintCalls > 0);
+    /* HasFocus 转发（Qt drawCell 的当前格口径）。 */
+    XQ_CHECK_MSG(g_idProbe.lastHasFocus,
+                 "统一路径委托未收到 State_HasFocus（state=0x%x）",
+                 (unsigned)g_idProbe.lastState);
+    /* CheckStateRole 转发（委托是勾选框的唯一绘制者）。 */
+    XQ_CHECK_MSG((g_idProbe.lastFeatures &
+                  XStyleOptionViewItemFeature_HasCheckIndicator) != 0,
+                 "统一路径委托未收到 HasCheckIndicator（features=0x%x）",
+                 (unsigned)g_idProbe.lastFeatures);
+    XQ_EQ_I64(g_idProbe.lastCheckState, (int)XItemCheckState_Checked);
+    /* 视图自绘勾选框签名色归零（自绘拆除 ⇒ 无双画的像素锁）。 */
+    XQ_CHECK(shot != NULL);
+    green = xqId_countColor(shot, 0xFF207F20u);
+    XQ_CHECK_MSG(green == 0,
+                 "统一路径仍见视图自绘绿勾线（像素=%d）——自绘未拆除",
+                 green);
+    if (shot) XClassDelete((XClass*)shot);
+
+    XClassDeinit((XClass*)&probe);
+    XClassDelete((XClass*)host);   /* 级联释放 view；cell 归 item 表管。 */
+}
+
+/* ==================== [L5342] delegate-gate：XTreeView 条目内容经委托 ==================== */
+
+/**
+ * @brief XTreeView 的条目内容（列 0 文本/勾选）**一律**由生效委托绘制
+ *        （[L5342 2026-12-01] 消费端接线，对标 Qt QTreeView::drawRow 的
+ *        逐格 `itemDelegateForIndex(modelIndex)->paint`，qtreeview.cpp:1852
+ *        ——四视图同形状的最后一格）。
+ *
+ * 像素/调用取证（三段）：
+ * ① 覆写 Paint 的探针 = 该行内容唯一渲染器：paintCalls>0、lastText 落在
+ *    模型列 0 的取值（树只画列 0）、lastCol==0、option 矩形 = 行带内
+ *    文本格（y = 表头带 20、高 = 行高、x = 缩进 + 12 的树列文本缘）；
+ * ② 选中态走 option（State_Selected）：选中行 1（绘制序最后一行）后
+ *    lastState 带 Selected——反色取色归缺省 Paint 的调色板段；
+ * ③ 缺省委托（未覆写 Paint）同样被消费（paintOverridden 闸拆除）：
+ *    probe 不再被调，且 (0,0) 显式勾选前后行带像素**发生变化**（勾选框
+ *    由缺省 Paint 经样式 PE_IndicatorItemViewItemCheck 绘制；接线前视图
+ *    忽略勾选态 ⇒ 两帧逐位相同 = 红）。
+ */
+XQ_TEST(XItemDelegatePaint, treeViewPaintConsultsDelegate)
+{
+    /* 同 tableViewPaintConsultsDelegate：挂宿主下强制走同步重绘路径。 */
+    XWidget* host = XWidget_create(NULL, 0);
+    XTreeView* view;
+    XAbstractItemModel* model = NULL;
+    XQIdProbeDelegate probe;
+    XImage* shot = NULL;
+    int indent;
+    int rowH;
+
+    XQ_REQUIRE(host != NULL);
+    XWidget_resize(host, 200, 100);
+    view = XTreeView_create(host, 0);
+    XQ_REQUIRE(view != NULL);
+    XWidget_setGeometry((XWidget*)view, 0, 0, 160, 80);
+    indent = XTreeView_indentation(&view->m_base);
+    rowH = XTreeView_rowHeight(&view->m_base);
+    XQ_CHECK(indent >= 0);
+    XQ_CHECK(rowH > 0);
+    model = XAbstractItemModel_create();
+    if (model) {
+        XAbstractItemModel_setDimension(model, 2, 2);
+        XAbstractItemModel_setData_2(model, 0, 0, "A");
+        XAbstractItemModel_setData_2(model, 0, 1, "B");
+        XAbstractItemModel_setData_2(model, 1, 0, "C");
+        XAbstractItemModel_setData_2(model, 1, 1, "D");
+        XAbstractItemView_setModel_base(&view->m_base, model);
+    }
+
+    /* ① 覆写探针 = 内容唯一渲染器。 */
+    xqId_probeReset();
+    xqId_probeInit(&probe, true, false);
+    g_idProbe.fillPixel = true;
+    XAbstractItemView_setItemDelegate(&view->m_base, &probe.m_base);
+    XQ_CHECK(XAbstractItemView_resolveDelegate(&view->m_base, 0, 0) ==
+             &probe.m_base);
+    shot = XWidget_grab((const XWidget*)view);
+    XQ_CHECK_MSG(g_idProbe.paintCalls > 0,
+                 "XTreeView 绘制面未咨询委托（paintCalls=%d）",
+                 g_idProbe.paintCalls);
+    /* 树只画列 0 ⇒ lastCol==0、文本 ∈ {A, C}。 */
+    XQ_EQ_I64(g_idProbe.lastCol, 0);
+    XQ_CHECK(g_idProbe.lastText != NULL);
+    if (g_idProbe.lastText) {
+        const char* t = g_idProbe.lastText;
+        XQ_CHECK_MSG((t[0] == 'A' && t[1] == 0) || (t[0] == 'C' && t[1] == 0),
+                     "委托收到的显示文本 = \"%s\"（应为 A/C 之一）", t);
+    }
+    /* option 矩形 = 行带内文本格：首格 y = 表头带（20）、高 = 行高、
+     * x = 缩进 + 12（树列文本缘，paintEvent 的 textX 同式）。 */
+    if (g_idProbe.hasFirstRect) {
+        XQ_EQ_I64(g_idProbe.firstRect.y, 20);
+        XQ_EQ_I64(g_idProbe.firstRect.height, rowH);
+        XQ_EQ_I64(g_idProbe.firstRect.x, indent + 12);
+    }
+    if (shot) XClassDelete((XClass*)shot);
+
+    /* ② 选中态经 option：选中最后一行（绘制序末格 (1,0)）⇒ lastState
+     *    带 State_Selected（视图侧行带填充仍在，反色归缺省 Paint）。 */
+    XItemSelectionModel_select(
+        XAbstractItemView_selectionModel(&view->m_base), 1, 0,
+        XItemSelectionModelSelectionFlag_ClearAndSelect);
+    shot = XWidget_grab((const XWidget*)view);
+    XQ_CHECK_MSG((g_idProbe.lastState &
+                  (int32_t)XStyleState_Selected) != 0,
+                 "选中行未走 option State_Selected（state=0x%x）",
+                 (unsigned)g_idProbe.lastState);
+    if (shot) XClassDelete((XClass*)shot);
+    XItemSelectionModel_select(
+        XAbstractItemView_selectionModel(&view->m_base), 1, 0,
+        XItemSelectionModelSelectionFlag_Clear);
+
+    /* ③ 缺省委托（未覆写）同样被消费 + 勾选态像素翻转。 */
+    XAbstractItemView_setItemDelegate(&view->m_base, NULL);
+    {
+        XItemDelegate* dflt = XAbstractItemView_resolveDelegate(&view->m_base,
+                                                                0, 0);
+        XQ_CHECK_PTR(dflt);
+        if (dflt) XQ_CHECK(!XItemDelegate_paintOverridden(dflt));
+    }
+    g_idProbe.paintCalls = 0;
+    shot = XWidget_grab((const XWidget*)view); /* 未勾选基线帧。 */
+    XQ_EQ_I64(g_idProbe.paintCalls, 0);
+    XAbstractItemView_setItemCheckState(&view->m_base, 0, 0,
+                                        (int)XItemCheckState_Checked);
+    {
+        XImage* shot2 = XWidget_grab((const XWidget*)view);
+        int x;
+        int y;
+        int diff = 0;
+        /* (0,0) 行带（表头 20 + 行高 24）内逐像素比对：勾选框由缺省
+         * Paint 绘制 ⇒ 两帧必有差异；接线前视图忽略勾选态 ⇒ 恒等 = 红。 */
+        XQ_CHECK(shot != NULL && shot2 != NULL);
+        for (y = 21; y < 20 + rowH - 1 && shot && shot2; ++y) {
+            for (x = 2; x < 150; ++x) {
+                if (XImage_pixel(shot, x, y) != XImage_pixel(shot2, x, y)) {
+                    ++diff;
+                }
+            }
+        }
+        XQ_CHECK_MSG(diff > 0,
+                     "缺省委托未消费勾选态（两帧逐位相同，diff=0）"
+                     "——视图未接委托 paint 分派");
+        if (shot2) XClassDelete((XClass*)shot2);
+    }
+    if (shot) XClassDelete((XClass*)shot);
+
+    XClassDeinit((XClass*)&probe);
+    if (model) XClassDelete((XClass*)model);
+    XClassDelete((XClass*)host);   /* 级联释放 view。 */
 }
 
 #endif /* XGUI_ON && XWIDGET_ON && XTABLEWIDGET_ON */

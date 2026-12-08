@@ -16,6 +16,7 @@
 #include "XString.h"
 #include "XMemory.h"
 #include "XPrintf.h"
+#include "XStringUtils.h"
 #include "XDateTime.h"
 #if XTUI_ON && XTUI_WIDGET_ON && XTUI_VIM_ON
 #include "XTuiVim.h"
@@ -47,6 +48,7 @@
 #if XCONSOLE_SHELL_XTCPSERVER_BACKEND_ON
 #include "XConsoleShell_XTcpServer.h"
 #endif
+#include <stdlib.h>
 #include <string.h>
 
 static XFd xcs_test_open_file(const XString* path, int mode, int* error)
@@ -56,6 +58,60 @@ static XFd xcs_test_open_file(const XString* path, int mode, int* error)
     options.m_openMode = mode;
     options.m_target = path;
     return XDevice_open(XDeviceType_File, &options, error);
+}
+
+/* 测试用路径缓冲长度：临时根目录 + 文件名 + 分隔符 + 命令前后缀。 */
+#define XCS_TEST_PATH_MAX 512
+
+/**
+ * @brief 解析测试用临时根目录。
+ * @details
+ * 优先取环境变量 XYC_TEST_TMP：安卓等目标没有 /tmp，可用该变量指向可写目录
+ * （如 /data/local/tmp）。变量缺失或为空时回退 "/tmp"，桌面行为与改动前一致。
+ */
+static const char* XConsoleShellTest_tmpRoot(void)
+{
+    const char* root = getenv("XYC_TEST_TMP");
+    if (root && root[0] != '\0') return root;
+    return "/tmp";
+}
+
+/**
+ * @brief 取临时根目录文本（去掉末尾重复的 '/'）写入缓冲区。
+ * @return 写入长度（不含结尾 '\0'）；参数非法或缓冲区不足返回 -1。
+ */
+static int XConsoleShellTest_tmpRootText(char* buffer, size_t size)
+{
+    const char* root = XConsoleShellTest_tmpRoot();
+    size_t rootLength;
+    int written;
+    if (!buffer || size == 0u || !root) return -1;
+    rootLength = strlen(root);
+    while (rootLength > 1u && root[rootLength - 1u] == '/') --rootLength;
+    written = XSnprintf(buffer, size, "%.*s", (int)rootLength, root);
+    if (written < 0 || (size_t)written >= size) return -1;
+    return written;
+}
+
+/**
+ * @brief 把临时根目录与文件名拼成完整路径写入缓冲区。
+ * @details
+ * 根目录末尾若已带 '/' 则不重复补分隔符；文件名不含分隔符。
+ * @return 写入长度（不含结尾 '\0'）；参数非法或缓冲区不足返回 -1。
+ */
+static int XConsoleShellTest_tmpPath(char* buffer, size_t size, const char* fileName)
+{
+    const char* root = XConsoleShellTest_tmpRoot();
+    const char* separator;
+    size_t rootLength;
+    int written;
+    if (!buffer || size == 0u || !root || !fileName || fileName[0] == '\0') return -1;
+    rootLength = strlen(root);
+    while (rootLength > 1u && root[rootLength - 1u] == '/') --rootLength;
+    separator = (rootLength > 0u && root[rootLength - 1u] == '/') ? "" : "/";
+    written = XSnprintf(buffer, size, "%.*s%s%s", (int)rootLength, root, separator, fileName);
+    if (written < 0 || (size_t)written >= size) return -1;
+    return written;
 }
 
 typedef struct XConsoleShellTestTransport {
@@ -1975,6 +2031,16 @@ static bool XConsoleShellTest_runCrlfLoginFlow(void)
 static bool XConsoleShellTest_runCompletion(XConsoleShell* shell,
                                             XConsoleShellTestTransport* transport)
 {
+    /* 路径补全用例统一以测试临时根目录为基准（默认 /tmp，可用 XYC_TEST_TMP 覆盖）。 */
+    char tmpRoot[XCS_TEST_PATH_MAX];
+    char dirPrefix[XCS_TEST_PATH_MAX];      /* "<根>/xcs_complete_dir_" */
+    char dirAWithSlash[XCS_TEST_PATH_MAX];  /* "<根>/xcs_complete_dir_a/" */
+    if (XConsoleShellTest_tmpRootText(tmpRoot, sizeof(tmpRoot)) < 0) return false;
+    if (XConsoleShellTest_tmpPath(dirPrefix, sizeof(dirPrefix), "xcs_complete_dir_") < 0)
+        return false;
+    if (XConsoleShellTest_tmpPath(dirAWithSlash, sizeof(dirAWithSlash),
+                                  "xcs_complete_dir_a/") < 0)
+        return false;
     /* 1. 命令名唯一补全：ec<Tab> -> echo，随后 hello 作为参数执行 */
     memset(transport->output, 0, sizeof(transport->output));
     transport->length = 0;
@@ -2017,10 +2083,14 @@ static bool XConsoleShellTest_runCompletion(XConsoleShell* shell,
 #endif
     }
 #if XCONSOLE_SHELL_FILESYSTEM_ON && XCONSOLE_SHELL_FS_CAT_ON
-    /* 3. 文件路径补全：cat /tmp/xcs_complete_t<Tab> -> 完整路径并执行 */
+    /* 3. 文件路径补全：cat <临时根>/xcs_complete_t<Tab> -> 完整路径并执行 */
     {
-        const char* pathText = "/tmp/xcs_complete_test_file.txt";
-        XString* testPath = XString_create_utf8(pathText);
+        char pathText[XCS_TEST_PATH_MAX];
+        XString* testPath;
+        if (XConsoleShellTest_tmpPath(pathText, sizeof(pathText),
+                                      "xcs_complete_test_file.txt") < 0)
+            return false;
+        testPath = XString_create_utf8(pathText);
         XFd wfd;
         int error = 0;
         bool ok = false;
@@ -2037,8 +2107,14 @@ static bool XConsoleShellTest_runCompletion(XConsoleShell* shell,
     }
     memset(transport->output, 0, sizeof(transport->output));
     transport->length = 0;
-    if (XConsoleShell_feedData(shell, "cat /tmp/xcs_complete_t\t\n", 25) != XConsoleResult_Ok)
-        return false;
+    {
+        char command[XCS_TEST_PATH_MAX];
+        int written = XSnprintf(command, sizeof(command), "cat %s/xcs_complete_t\t\n",
+                                tmpRoot);
+        if (written < 0 || (size_t)written >= sizeof(command)) return false;
+        if (XConsoleShell_feedData(shell, command, (size_t)written) != XConsoleResult_Ok)
+            return false;
+    }
 #if XCONSOLE_SHELL_ASYNC_OUTPUT_ON
     if (!XConsoleShell_flushOutput(shell)) return false;
 #endif
@@ -2047,7 +2123,12 @@ static bool XConsoleShellTest_runCompletion(XConsoleShell* shell,
         return false;
     }
     {
-        XString* cleanupPath = XString_create_utf8("/tmp/xcs_complete_test_file.txt");
+        char cleanupText[XCS_TEST_PATH_MAX];
+        XString* cleanupPath;
+        if (XConsoleShellTest_tmpPath(cleanupText, sizeof(cleanupText),
+                                      "xcs_complete_test_file.txt") < 0)
+            return false;
+        cleanupPath = XString_create_utf8(cleanupText);
         if (cleanupPath) {
             XDeviceFile_removePermanent(cleanupPath);
             XClassDelete(cleanupPath);
@@ -2058,10 +2139,23 @@ static bool XConsoleShellTest_runCompletion(XConsoleShell* shell,
     XCONSOLE_SHELL_FS_CD_ON && XCONSOLE_SHELL_SUBCOMMAND_ON
     /* 4. cd 目录专用补全：只列出目录，不列出同名前缀的文件 */
     {
-        XString* dirA = XString_create_utf8("/tmp/xcs_complete_dir_a");
-        XString* dirB = XString_create_utf8("/tmp/xcs_complete_dir_b");
-        XString* fileN = XString_create_utf8("/tmp/xcs_complete_file_note.txt");
+        char dirAText[XCS_TEST_PATH_MAX];
+        char dirBText[XCS_TEST_PATH_MAX];
+        char fileNText[XCS_TEST_PATH_MAX];
+        XString* dirA;
+        XString* dirB;
+        XString* fileN;
         bool ok = true;
+        if (XConsoleShellTest_tmpPath(dirAText, sizeof(dirAText),
+                                      "xcs_complete_dir_a") < 0 ||
+            XConsoleShellTest_tmpPath(dirBText, sizeof(dirBText),
+                                      "xcs_complete_dir_b") < 0 ||
+            XConsoleShellTest_tmpPath(fileNText, sizeof(fileNText),
+                                      "xcs_complete_file_note.txt") < 0)
+            return false;
+        dirA = XString_create_utf8(dirAText);
+        dirB = XString_create_utf8(dirBText);
+        fileN = XString_create_utf8(fileNText);
         if (!dirA || !dirB || !fileN) { ok = false; }
         else {
             XDeviceFile_mkdir(dirA, false);
@@ -2079,14 +2173,18 @@ static bool XConsoleShellTest_runCompletion(XConsoleShell* shell,
             }
         }
         if (ok) {
+            char command[XCS_TEST_PATH_MAX];
+            int written = XSnprintf(command, sizeof(command), "cd %s/xcs_complete_d\t",
+                                    tmpRoot);
             memset(transport->output, 0, sizeof(transport->output));
             transport->length = 0;
-            if (XConsoleShell_feedData(shell, "cd /tmp/xcs_complete_d\t", 23) != XConsoleResult_Ok)
+            if (written < 0 || (size_t)written >= sizeof(command) ||
+                XConsoleShell_feedData(shell, command, (size_t)written) != XConsoleResult_Ok)
                 ok = false;
 #if XCONSOLE_SHELL_ASYNC_OUTPUT_ON
             else if (!XConsoleShell_flushOutput(shell)) ok = false;
 #endif
-            else if (!strstr(transport->output, "/tmp/xcs_complete_dir_") ||
+            else if (!strstr(transport->output, dirPrefix) ||
                      strstr(transport->output, "xcs_complete_file_note")) {
                 XPrintf("cd dir-only common prefix missing: [%s]\n", transport->output);
                 ok = false;
@@ -2100,14 +2198,18 @@ static bool XConsoleShellTest_runCompletion(XConsoleShell* shell,
                 ok = false;
         }
         if (ok) {
+            char command[XCS_TEST_PATH_MAX];
+            int written = XSnprintf(command, sizeof(command), "cd %s/xcs_complete_dir_a\t",
+                                    tmpRoot);
             memset(transport->output, 0, sizeof(transport->output));
             transport->length = 0;
-            if (XConsoleShell_feedData(shell, "cd /tmp/xcs_complete_dir_a\t", 27) != XConsoleResult_Ok)
+            if (written < 0 || (size_t)written >= sizeof(command) ||
+                XConsoleShell_feedData(shell, command, (size_t)written) != XConsoleResult_Ok)
                 ok = false;
 #if XCONSOLE_SHELL_ASYNC_OUTPUT_ON
             else if (!XConsoleShell_flushOutput(shell)) ok = false;
 #endif
-            else if (!strstr(transport->output, "/tmp/xcs_complete_dir_a/")) {
+            else if (!strstr(transport->output, dirAWithSlash)) {
                 XPrintf("cd unique dir slash missing: [%s]\n", transport->output);
                 ok = false;
             }
@@ -2133,11 +2235,15 @@ static bool XConsoleShellTest_runCompletion(XConsoleShell* shell,
        只在 POSIX 语义下成立，Windows 走下面的引号补全分支。 */
 #ifndef _WIN32
     {
-        const char* spacedPath = "/tmp/xcs complete file.txt";
-        XString* spaced = XString_create_utf8(spacedPath);
+        char spacedText[XCS_TEST_PATH_MAX];
+        XString* spaced;
         XFd wfd;
         int error = 0;
         bool ok = false;
+        if (XConsoleShellTest_tmpPath(spacedText, sizeof(spacedText),
+                                      "xcs complete file.txt") < 0)
+            return false;
+        spaced = XString_create_utf8(spacedText);
         if (!spaced) return false;
         XDeviceFile_removePermanent(spaced);
         wfd = xcs_test_open_file(spaced, XDeviceFile_WriteOnly |
@@ -2152,10 +2258,16 @@ static bool XConsoleShellTest_runCompletion(XConsoleShell* shell,
         }
         memset(transport->output, 0, sizeof(transport->output));
         transport->length = 0;
-        if (XConsoleShell_feedData(shell, "cat /tmp/xcs\\ compl\t\n", 21) != XConsoleResult_Ok) {
-            XDeviceFile_removePermanent(spaced);
-            XClassDelete(spaced);
-            return false;
+        {
+            char command[XCS_TEST_PATH_MAX];
+            int written = XSnprintf(command, sizeof(command), "cat %s/xcs\\ compl\t\n",
+                                    tmpRoot);
+            if (written < 0 || (size_t)written >= sizeof(command) ||
+                XConsoleShell_feedData(shell, command, (size_t)written) != XConsoleResult_Ok) {
+                XDeviceFile_removePermanent(spaced);
+                XClassDelete(spaced);
+                return false;
+            }
         }
 #if XCONSOLE_SHELL_ASYNC_OUTPUT_ON
         if (!XConsoleShell_flushOutput(shell)) {
@@ -2175,13 +2287,17 @@ static bool XConsoleShellTest_runCompletion(XConsoleShell* shell,
     }
 #else
     /* 5'. Windows 等价覆盖：反斜杠是路径分隔符，含空格的文件名改用引号
-       表达（`cat "/tmp/xcs complete file.txt"`），补全后仍能正确读出内容。 */
+       表达（`cat "<临时根>/xcs complete file.txt"`），补全后仍能正确读出内容。 */
     {
-        const char* spacedPath = "/tmp/xcs complete file.txt";
-        XString* spaced = XString_create_utf8(spacedPath);
+        char spacedText[XCS_TEST_PATH_MAX];
+        XString* spaced;
         XFd wfd;
         int error = 0;
         bool ok = false;
+        if (XConsoleShellTest_tmpPath(spacedText, sizeof(spacedText),
+                                      "xcs complete file.txt") < 0)
+            return false;
+        spaced = XString_create_utf8(spacedText);
         if (!spaced) return false;
         XDeviceFile_removePermanent(spaced);
         wfd = xcs_test_open_file(spaced, XDeviceFile_WriteOnly |
@@ -2196,11 +2312,16 @@ static bool XConsoleShellTest_runCompletion(XConsoleShell* shell,
         }
         memset(transport->output, 0, sizeof(transport->output));
         transport->length = 0;
-        if (XConsoleShell_feedData(shell, "cat \"/tmp/xcs compl\t\n", 21) !=
-            XConsoleResult_Ok) {
-            XDeviceFile_removePermanent(spaced);
-            XClassDelete(spaced);
-            return false;
+        {
+            char command[XCS_TEST_PATH_MAX];
+            int written = XSnprintf(command, sizeof(command), "cat \"%s/xcs compl\t\n",
+                                    tmpRoot);
+            if (written < 0 || (size_t)written >= sizeof(command) ||
+                XConsoleShell_feedData(shell, command, (size_t)written) != XConsoleResult_Ok) {
+                XDeviceFile_removePermanent(spaced);
+                XClassDelete(spaced);
+                return false;
+            }
         }
 #if XCONSOLE_SHELL_ASYNC_OUTPUT_ON
         if (!XConsoleShell_flushOutput(shell)) {
@@ -2221,19 +2342,29 @@ static bool XConsoleShellTest_runCompletion(XConsoleShell* shell,
 #endif
     /* 6. fs cd 子命令参数目录补全 */
     {
-        XString* subDir = XString_create_utf8("/tmp/xcs_complete_dir_a");
+        char subDirText[XCS_TEST_PATH_MAX];
+        char command[XCS_TEST_PATH_MAX];
+        XString* subDir;
         bool ok = true;
         XConsoleResult r6;
+        int written;
+        if (XConsoleShellTest_tmpPath(subDirText, sizeof(subDirText),
+                                      "xcs_complete_dir_a") < 0)
+            return false;
+        written = XSnprintf(command, sizeof(command), "fs cd %s/xcs_complete_dir_a\t",
+                            tmpRoot);
+        if (written < 0 || (size_t)written >= sizeof(command)) return false;
+        subDir = XString_create_utf8(subDirText);
         if (!subDir) return false;
         XDeviceFile_mkdir(subDir, false);
         memset(transport->output, 0, sizeof(transport->output));
         transport->length = 0;
-        r6 = XConsoleShell_feedData(shell, "fs cd /tmp/xcs_complete_dir_a\t", 30);
+        r6 = XConsoleShell_feedData(shell, command, (size_t)written);
         if (r6 != XConsoleResult_Ok) ok = false;
 #if XCONSOLE_SHELL_ASYNC_OUTPUT_ON
         if (ok && !XConsoleShell_flushOutput(shell)) ok = false;
 #endif
-        if (ok && !strstr(transport->output, "/tmp/xcs_complete_dir_a/")) {
+        if (ok && !strstr(transport->output, dirAWithSlash)) {
             XPrintf("fs cd dir slash missing: [%s]\n", transport->output);
             ok = false;
         }
@@ -2300,10 +2431,15 @@ static bool XConsoleShellTest_runCompletion(XConsoleShell* shell,
     }
     /* 7. 命令词路径补全：./ 前缀补全可执行脚本路径 */
     {
-        XString* script = XString_create_utf8("/tmp/xcs_complete_script.sh");
+        char scriptText[XCS_TEST_PATH_MAX];
+        XString* script;
         XFd wfd;
         int error = 0;
         bool ok = false;
+        if (XConsoleShellTest_tmpPath(scriptText, sizeof(scriptText),
+                                      "xcs_complete_script.sh") < 0)
+            return false;
+        script = XString_create_utf8(scriptText);
         if (!script) return false;
         XDeviceFile_removePermanent(script);
         wfd = xcs_test_open_file(script, XDeviceFile_WriteOnly |
@@ -2318,10 +2454,16 @@ static bool XConsoleShellTest_runCompletion(XConsoleShell* shell,
         }
         memset(transport->output, 0, sizeof(transport->output));
         transport->length = 0;
-        if (XConsoleShell_feedData(shell, "cd /tmp\n", 8) != XConsoleResult_Ok) {
-            XDeviceFile_removePermanent(script);
-            XClassDelete(script);
-            return false;
+        {
+            /* 相对路径补全依赖当前目录：先切到测试临时根目录。 */
+            char command[XCS_TEST_PATH_MAX];
+            int written = XSnprintf(command, sizeof(command), "cd %s\n", tmpRoot);
+            if (written < 0 || (size_t)written >= sizeof(command) ||
+                XConsoleShell_feedData(shell, command, (size_t)written) != XConsoleResult_Ok) {
+                XDeviceFile_removePermanent(script);
+                XClassDelete(script);
+                return false;
+            }
         }
 #if XCONSOLE_SHELL_ASYNC_OUTPUT_ON
         if (!XConsoleShell_flushOutput(shell)) {
@@ -2364,13 +2506,17 @@ static bool XConsoleShellTest_runCompletion(XConsoleShell* shell,
 #endif
         }
     }
-    /* 8. 引号内路径补全：`cat "/tmp/xcs compl<Tab>` 保留引号并正确执行 */
+    /* 8. 引号内路径补全：`cat "<临时根>/xcs compl<Tab>` 保留引号并正确执行 */
     {
-        const char* qPath = "/tmp/xcs complete file.txt";
-        XString* q = XString_create_utf8(qPath);
+        char qText[XCS_TEST_PATH_MAX];
+        XString* q;
         XFd wfd;
         int error = 0;
         bool ok = false;
+        if (XConsoleShellTest_tmpPath(qText, sizeof(qText),
+                                      "xcs complete file.txt") < 0)
+            return false;
+        q = XString_create_utf8(qText);
         if (!q) return false;
         XDeviceFile_removePermanent(q);
         wfd = xcs_test_open_file(q, XDeviceFile_WriteOnly |
@@ -2386,11 +2532,21 @@ static bool XConsoleShellTest_runCompletion(XConsoleShell* shell,
         memset(transport->output, 0, sizeof(transport->output));
         transport->length = 0;
         {
-            XConsoleResult rq = XConsoleShell_feedData(shell, "cat \"/tmp/xcs compl\t\n", 21);
-            if (rq != XConsoleResult_Ok) {
+            char command[XCS_TEST_PATH_MAX];
+            int written = XSnprintf(command, sizeof(command), "cat \"%s/xcs compl\t\n",
+                                    tmpRoot);
+            if (written < 0 || (size_t)written >= sizeof(command)) {
                 XDeviceFile_removePermanent(q);
                 XClassDelete(q);
                 return false;
+            }
+            {
+                XConsoleResult rq = XConsoleShell_feedData(shell, command, (size_t)written);
+                if (rq != XConsoleResult_Ok) {
+                    XDeviceFile_removePermanent(q);
+                    XClassDelete(q);
+                    return false;
+                }
             }
         }
 #if XCONSOLE_SHELL_ASYNC_OUTPUT_ON
@@ -2424,9 +2580,13 @@ bool XConsoleShellTest_runAll(void)
     XFd fd;
     int error = 0;
     const char fileText[] = "shell-cat";
+    /* 测试临时根目录（默认 /tmp，可用 XYC_TEST_TMP 覆盖）：路径类断言的基准。 */
+    char tmpRootText[XCS_TEST_PATH_MAX];
 #if XCONSOLE_SHELL_FS_CAT_ON
     bool result;
 #endif
+    XCS_TEST_CHECK(XConsoleShellTest_tmpRootText(tmpRootText, sizeof(tmpRootText)) >= 0,
+                   "resolve test temp root");
     memset(&transport, 0, sizeof(transport));
     transport.inputEchoEnabled = true;
     transport.terminalColumns = 80;
@@ -2869,10 +3029,23 @@ bool XConsoleShellTest_runAll(void)
                            "async output failure unregister");
         }
 #endif
-        strcpy(secondary->currentPath, "/tmp");
-        XCS_TEST_CHECK(strcmp(XConsoleShell_session_const(shell)->currentPath,
-                              secondary->currentPath) != 0,
-                       "session path isolation");
+        /* 会话路径隔离：改写次会话路径不得影响主会话路径。
+           断言口径不依赖 cwd：改写前先快照主会话路径，改写后要求其逐字不变
+           （若两会话共享同一路径缓冲，此处立即失败）；同时要求次会话路径
+           确实被写成期望值，防止用例空转。 */
+        {
+            const char* primaryPath = XConsoleShell_session_const(shell)->currentPath;
+            char primaryBefore[sizeof(secondary->currentPath)];
+            char expectedSecondary[sizeof(secondary->currentPath)];
+            XSnprintf(primaryBefore, sizeof(primaryBefore), "%s", primaryPath);
+            XSnprintf(expectedSecondary, sizeof(expectedSecondary), "%s", tmpRootText);
+            XSnprintf(secondary->currentPath, sizeof(secondary->currentPath), "%s",
+                      tmpRootText);
+            XCS_TEST_CHECK(strcmp(secondary->currentPath, expectedSecondary) == 0,
+                           "secondary session path write");
+            XCS_TEST_CHECK(strcmp(primaryBefore, primaryPath) == 0,
+                           "session path isolation");
+        }
         XCS_TEST_CHECK(XConsoleShell_closeSession(shell, secondary) &&
                            XConsoleShell_sessionCount(shell) == 1,
                        "close secondary session");
@@ -4108,14 +4281,28 @@ bool XConsoleShellTest_runAll(void)
                    "cmp command");
 #endif
 #if XCONSOLE_SHELL_FS_BASENAME_ON
-    XCS_TEST_CHECK(XConsoleShellTest_runLine(shell, &transport, "basename /tmp/xin-shell-file",
-                                             XConsoleResult_Ok, "xin-shell-file"),
-                   "basename command");
+    {
+        char command[XCS_TEST_PATH_MAX];
+        int written = XSnprintf(command, sizeof(command), "basename %s/xin-shell-file",
+                                tmpRootText);
+        XCS_TEST_CHECK(written > 0 && (size_t)written < sizeof(command),
+                       "basename command line");
+        XCS_TEST_CHECK(XConsoleShellTest_runLine(shell, &transport, command,
+                                                 XConsoleResult_Ok, "xin-shell-file"),
+                       "basename command");
+    }
 #endif
 #if XCONSOLE_SHELL_FS_DIRNAME_ON
-    XCS_TEST_CHECK(XConsoleShellTest_runLine(shell, &transport, "dirname /tmp/xin-shell-file",
-                                             XConsoleResult_Ok, "/tmp"),
-                   "dirname command");
+    {
+        char command[XCS_TEST_PATH_MAX];
+        int written = XSnprintf(command, sizeof(command), "dirname %s/xin-shell-file",
+                                tmpRootText);
+        XCS_TEST_CHECK(written > 0 && (size_t)written < sizeof(command),
+                       "dirname command line");
+        XCS_TEST_CHECK(XConsoleShellTest_runLine(shell, &transport, command,
+                                                 XConsoleResult_Ok, tmpRootText),
+                       "dirname command");
+    }
 #endif
 #if XCONSOLE_SHELL_EXTERNAL_PROCESS_ON && XProcess_ON
     XCS_TEST_CHECK(XConsoleShell_processLine(shell, "exec sh -c 'printf exec'", 24) ==

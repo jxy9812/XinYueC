@@ -596,6 +596,11 @@ bool XGuiApplication_paletteColorSchemeFollowEnabled(void);
 
 /**
  * @brief      获取当前键盘修饰键（对标 QGuiApplication::keyboardModifiers）。
+ * @details    GUI 应用实例存在时读应用对象字段（VXGuiApplication_notify
+ *             在鼠标/键盘事件派发时更新，同 Qt QGuiApplicationPrivate 的
+ *             modifier 状态）；纯 XCoreApplication 宿主没有该字段 ⇒ 回退到
+ *             进程级缓存（由 setKeyboardModifiers 写入，保证无 GUI 应用
+ *             的宿主/回归也能表达修饰键状态）。
  * @return     修饰键位掩码。
  */
 XKeyboardModifiers XGuiApplication_keyboardModifiers(void);
@@ -603,13 +608,17 @@ XKeyboardModifiers XGuiApplication_keyboardModifiers(void);
 /**
  * @brief      查询键盘修饰键（对标 QGuiApplication::queryKeyboardModifiers）。
  * @details    经 XPlatformIntegration 查询原生输入设备的即时状态；无原生
- *             后端或后端不可用时回退到最后一个已派发事件的程序化状态。
+ *             后端或后端不可用时回退到最后一个已派发事件的程序化状态
+ *             （无 GUI 应用时回退到进程级缓存，见 keyboardModifiers）。
  * @return     修饰键位掩码。
  */
 XKeyboardModifiers XGuiApplication_queryKeyboardModifiers(void);
 
 /**
  * @brief      设置键盘修饰键（平台注入接口，无对应 Qt 公开 setter）。
+ * @details    有 GUI 应用实例时写应用对象字段，同时写进程级缓存（无 GUI
+ *             应用的宿主由缓存承载）；非平台注入场景也可作为回归/测试的
+ *             状态注入点（Qt 无对应公开 setter）。
  * @param      modifiers 修饰键位掩码。
  */
 void XGuiApplication_setKeyboardModifiers(XKeyboardModifiers modifiers);

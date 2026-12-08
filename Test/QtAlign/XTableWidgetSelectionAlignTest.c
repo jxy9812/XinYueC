@@ -856,12 +856,14 @@ XQ_TEST(XTableWidgetSelection, setSelectionModelRearmsBridge)
     /* 换成全新的选择模型：新模型的选区变化必须仍能驱动条目镜像与信号。 */
     fresh = XItemSelectionModel_create();
     XQ_REQUIRE(fresh != NULL);
+    /* 〔2026-12-03 Qt 6.8 对齐〕模型门要求入参选择模型的坐标域与视图模型
+     * 一致（qabstractitemview.cpp:796-801）：未绑定模型一律拒收 ⇒ 先绑。 */
+    XItemSelectionModel_setModel(fresh,
+        XAbstractItemView_model(&tw->m_base.m_base));
     XAbstractItemView_setSelectionModel(&tw->m_base.m_base, fresh);
     XQ_CHECK(XAbstractItemView_selectionModel(&tw->m_base.m_base) == fresh);
-    /* 换模型后先做一次表格侧查询，触发桥惰性重挂（本库 setSelectionModel
-     * 不是虚槽、在基类文件里，重挂由 xtw_selModel 的指针比对自愈完成；
-     * Qt 则在 setSelectionModel 内部直接 connect，qabstractitemview.cpp:
-     * 790-860）。 */
+    /* 换模型后先做一次表格侧查询（覆盖「惰性自愈路径仍可用」；正路是
+     * VXTableWidget_setSelectionModel 覆写当场拆旧/挂新）。 */
     (void)XTableWidget_selectedItems(tw, NULL, 0);
 
     xqTwSel_resetProbes();
@@ -871,18 +873,110 @@ XQ_TEST(XTableWidgetSelection, setSelectionModelRearmsBridge)
     XQ_CHECK_MSG(XTableWidgetItem_isSelected(XTableWidget_item(tw, 2, 1)),
                  "新选择模型的选区要镜像进条目位");
 
-    /* 换回 NULL（懒重建）后仍工作。 */
+    /* 换回 NULL = **无效入参** ⇒ 保持原模型 fresh（〔2026-11-27 view-base〕
+     * 对齐 Qt qabstractitemview.cpp:792-793 的 Q_ASSERT 与 :792 意图；
+     * 旧「NULL ⇒ 懒重建」语义已作废）⇒ 桥照旧可用。 */
     XAbstractItemView_setSelectionModel(&tw->m_base.m_base, NULL);
-    XQ_CHECK(XAbstractItemView_selectionModel(&tw->m_base.m_base) != NULL);
+    XQ_CHECK_MSG(XAbstractItemView_selectionModel(&tw->m_base.m_base) == fresh,
+                 "setSelectionModel(NULL) 保持原选择模型（不再懒创建）");
     (void)XTableWidget_selectedItems(tw, NULL, 0); /* 触发重挂。 */
     xqTwSel_resetProbes();
     XQ_CHECK(XItemSelectionModel_select(
-        XAbstractItemView_selectionModel(&tw->m_base.m_base), 0, 2,
-        XItemSelectionModelSelectionFlag_ClearAndSelect));
+        fresh, 0, 2, XItemSelectionModelSelectionFlag_ClearAndSelect));
     XQ_EQ_I64(g_twselSelHits, 1);
     XQ_CHECK(XTableWidgetItem_isSelected(XTableWidget_item(tw, 0, 2)));
 
     XClassDelete((XClass*)tw);
+    /* 〔2026-11-27 view-base 所有权〕fresh 是**借用**（Qt
+     * qabstractitemview.cpp:782-786：由应用删除）⇒ 视图析构不删，用例
+     * 自删；否则每跑一遍漏一个 XItemSelectionModel（该用例实测堆增
+     * +2688 字节，含本控件为它登记的信号连接）。 */
+    XClassDelete((XClass*)fresh);
+}
+
+/**
+ * @brief 〔2026-11-25 G 批终审 H0a〕换选择模型：旧模型的桥必须在**其被
+ *        释放之前**拆除，新模型当场重挂；换模型后不碰任何表格 API 直接
+ *        析构不得崩（ASan 下即 heap-use-after-free 的复现/回归锁）。
+ * @details 旧实现的 UAF 路径：基类收口
+ *          `VXAbstractItemView_setSelectionModel` 在 XClassDelete 旧模型
+ *          （XAbstractItemView.c:3709），而本表的桥簿记仍指向旧模型 ⇒
+ *          析构时 `xtw_selDisarm` 调
+ *          `XObject_disconnect((XObject*)旧模型, …)`，首行解引用
+ *          `object->m_signalSlot`（XObject.c:1144）= heap-use-after-free
+ *          （ASan 实测 free 栈在 XAbstractItemView.c:3710）。
+ *          Qt 语义（qabstractitemview.cpp:790-828）：setSelectionModel 在
+ *          同一函数里 disconnect 旧模型 / connect 新模型 ⇒ 换模型后
+ *          itemSelectionChanged 立即恢复，无需任何惰性触发。
+ *          〔2026-12-03〕基类换挂已不删旧模型（Qt :806-812），本条仍以
+ *          「桥必须指向新模型」为判据（旧模型存活但不得再驱动本表）。
+ *          〔本用例第 ⑤ 步是本条的核心：**不调任何表格 API** 直接析构。〕
+ */
+XQ_TEST(XTableWidgetSelection, setSelectionModelDisarmsOldBridgeBeforeDelete)
+{
+    XTableWidget* tw = xqTwSel_make3x3();
+    XItemSelectionModel* oldSm;
+    XItemSelectionModel* fresh;
+    XQ_REQUIRE(tw != NULL);
+    xqTwSel_attach(tw);
+
+    /* ① init 已挂桥（xtw_selArm），簿记指向视图选择模型。 */
+    oldSm = XAbstractItemView_selectionModel(&tw->m_base.m_base);
+    XQ_REQUIRE(oldSm != NULL);
+    XQ_CHECK_MSG(tw->m_smArmed == oldSm,
+                 "init 后桥簿记应指向视图选择模型");
+
+    /* ② 造一份非空选区快照（旧模型的选中集合口径）。 */
+    XQ_REQUIRE(XItemSelectionModel_select(
+        oldSm, 1, 1, XItemSelectionModelSelectionFlag_ClearAndSelect));
+    XQ_CHECK_MSG(tw->m_selSnapshot != NULL,
+                 "选中后应已建立选区快照");
+
+    /* ③ 换模型：当场拆旧桥（旧模型仍存活）、清旧快照、挂新桥。 */
+    fresh = XItemSelectionModel_create();
+    XQ_REQUIRE(fresh != NULL);
+    /* 〔2026-12-03 Qt 6.8 对齐〕入参须与视图模型同坐标域（模型门）。 */
+    XItemSelectionModel_setModel(fresh,
+        XAbstractItemView_model(&tw->m_base.m_base));
+    /* 〔2026-12-03 Qt 6.8 对齐〕换挂**不删**旧选择模型（Qt
+     * qabstractitemview.cpp:806-812：旧模型可能被多视图共享，由应用删除）
+     * ⇒ oldSm 仍存活，可继续读写；只是不再驱动本表桥。 */
+    XAbstractItemView_setSelectionModel(&tw->m_base.m_base, fresh);
+    XQ_CHECK(XAbstractItemView_selectionModel(&tw->m_base.m_base) == fresh);
+    XQ_CHECK_MSG(tw->m_smArmed == fresh,
+                 "换模型后桥簿记必须指向新模型（否则析构会碰已释放旧模型）");
+    XQ_CHECK_MSG(tw->m_selSnapshot == NULL,
+                 "换模型后旧选区快照必须重置（否则新模型首个选区变化会漏发）");
+    /* 覆写必须链 XTableView（不是直落 XAbstractItemView）：双表头的借用
+     * 选择模型指针要跟着换，否则表头 highlightSections 会读已释放旧模型。 */
+    {
+        XHeaderView* hh = XTableView_horizontalHeader(&tw->m_base);
+        XHeaderView* vh = XTableView_verticalHeader(&tw->m_base);
+        XQ_REQUIRE(hh != NULL && vh != NULL);
+        XQ_CHECK_MSG(XHeaderView_selectionModel(hh) == fresh,
+                     "换模型后水平表头应持新选择模型");
+        XQ_CHECK_MSG(XHeaderView_selectionModel(vh) == fresh,
+                     "换模型后垂直表头应持新选择模型");
+    }
+
+    /* ④ 只经选择模型改选（**不调任何表格 API**）；itemSelectionChanged 必须
+     *    仍发。注：本步的「发信号」不足以单独证明覆写已挂桥（桥槽内部的
+     *    xtw_selModel 有惰性兜底），**权威判据是第 ③ 步的 `m_smArmed`
+     *    字段断言**（换模型后立即读，中间没有任何表格 API）与第 ⑤ 步
+     *    析构（ASan 下直接暴露旧模型 dangling）。 */
+    xqTwSel_resetProbes();
+    XQ_REQUIRE(XItemSelectionModel_select(
+        fresh, 0, 2, XItemSelectionModelSelectionFlag_ClearAndSelect));
+    XQ_EQ_I64(g_twselSelHits, 1);
+
+    /* ⑤ 不碰任何表格 API 直接析构（修复前：对已释放旧模型 disconnect
+     *    ⇒ ASan heap-use-after-free；A/B 实测报告见本条提交说明）。 */
+    XClassDelete((XClass*)tw);
+    /* 〔2026-11-27 view-base 所有权〕fresh 是**借用**（Qt
+     * qabstractitemview.cpp:782-786：由应用删除）⇒ 视图析构不删，用例
+     * 自删；否则每跑一遍漏一个 XItemSelectionModel（该用例实测堆增
+     * +2688 字节，含本控件为它登记的信号连接）。 */
+    XClassDelete((XClass*)fresh);
 }
 
 /** @brief selectedRanges 不过滤隐藏行列（Qt 只有 selectedItems 才过滤）。 */

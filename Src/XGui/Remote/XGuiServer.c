@@ -4551,7 +4551,7 @@ bool XGuiServer_listen_2(XGuiServer* self, const char* addressUtf8,
     if (ok) {
         /* newConnection → GUI 线程建会话。 */
         (void)XObject_connect((XObject*)d->tcpServer,
-                                (size_t)XTcpServer_newConnection_signal(NULL),
+                                XSignal(XTcpServer_newConnection_signal),
                                 (XObject*)self, xgs_slotNewConnection,
                                 XConnectionType_Direct);
         /* UDP 旁路通道(TCP 端口+1 起顺延试绑; 失败静默纯 TCP)。 */

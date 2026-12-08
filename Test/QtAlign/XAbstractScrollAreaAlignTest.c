@@ -525,4 +525,66 @@ XQ_TEST(XAbstractScrollArea, scrollBarWidgetInMinimumSizeHint)
     XClassDelete((XClass*)area);
 }
 
+/* ==================== ⑨ 条/角件显隐：判同值下发的状态收敛 ============ */
+
+XQ_TEST(XAbstractScrollArea, scrollBarVisibilityConverges)
+{
+    XAbstractScrollArea* area = XAbstractScrollArea_create(NULL, 0);
+    XWidget* vbar;
+    XWidget* hbar;
+    XWidget* corner;
+
+    XQ_REQUIRE(area != NULL);
+    XWidget_resize((XWidget*)area, 200, 200);
+    vbar = (XWidget*)XAbstractScrollArea_verticalScrollBar(area);
+    hbar = (XWidget*)XAbstractScrollArea_horizontalScrollBar(area);
+    XQ_REQUIRE(vbar != NULL && hbar != NULL);
+
+    /* 无内容 ⇒ 双条缺省显式隐藏（init 落位）。 */
+    XQ_CHECK(XWidget_isHidden(vbar));
+    XQ_CHECK(XWidget_isHidden(hbar));
+
+    /* 内容超出视口 ⇒ 双条显示；热路径（resizeEvent/setContentSize）同值
+     * 重放若干拍，显式隐藏位必须稳定（updateScrollBars 对条显隐判同值
+     * 跳过后，状态仍与实际期望一致）。 */
+    XAbstractScrollArea_setContentSize(area, 400, 400);
+    XQ_CHECK(!XWidget_isHidden(vbar));
+    XQ_CHECK(!XWidget_isHidden(hbar));
+    XAbstractScrollArea_resizeEvent_base(area);
+    XAbstractScrollArea_resizeEvent_base(area);
+    XQ_CHECK(!XWidget_isHidden(vbar));
+    XQ_CHECK(!XWidget_isHidden(hbar));
+
+    /* 内容回缩 ⇒ 双条隐藏；再重放仍隐藏，再放大能重新显示（显隐位
+     * 不得因判同值跳过而脱钩）。 */
+    XAbstractScrollArea_setContentSize(area, 10, 10);
+    XQ_CHECK(XWidget_isHidden(vbar));
+    XQ_CHECK(XWidget_isHidden(hbar));
+    XAbstractScrollArea_resizeEvent_base(area);
+    XQ_CHECK(XWidget_isHidden(vbar));
+    XQ_CHECK(XWidget_isHidden(hbar));
+    XAbstractScrollArea_setContentSize(area, 400, 400);
+    XQ_CHECK(!XWidget_isHidden(vbar));
+    XQ_CHECK(!XWidget_isHidden(hbar));
+
+    /* 角件随「双条齐显」收敛：齐显 ⇒ 可见；单条隐去 ⇒ 隐藏；恢复 ⇒
+     * 可见（xasa_layout 的判同值分支与显隐翻转路径同终态）。 */
+    corner = XWidget_create(NULL, 0);
+    XQ_REQUIRE(corner != NULL);
+    XAbstractScrollArea_setCornerWidget(area, corner);
+    XQ_CHECK(!XWidget_isHidden(corner));
+    XAbstractScrollArea_setVerticalScrollBarPolicy(
+        area, XScrollBarPolicy_AlwaysOff);
+    XQ_CHECK(XWidget_isHidden(vbar));
+    XQ_CHECK(!XWidget_isHidden(hbar));
+    XQ_CHECK(XWidget_isHidden(corner));
+    XAbstractScrollArea_setVerticalScrollBarPolicy(
+        area, XScrollBarPolicy_AsNeeded);
+    XQ_CHECK(!XWidget_isHidden(vbar));
+    XQ_CHECK(!XWidget_isHidden(hbar));
+    XQ_CHECK(!XWidget_isHidden(corner));
+
+    XClassDelete((XClass*)area);
+}
+
 #endif /* XGUI_ON && XWIDGET_ON && XFRAME_ON && XSCROLLBAR_ON && XABSTRACTSCROLLAREA_ON */

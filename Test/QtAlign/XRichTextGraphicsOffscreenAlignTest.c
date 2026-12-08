@@ -50,6 +50,7 @@
 
 #include "XTextOption.h"
 #include "XTextDocument.h"
+#include "XTextDocumentLayout.h" /* 布局器侧选项读取（转推断言）。 */
 #include "XClass.h"
 #include "XMemory.h"
 
@@ -286,6 +287,53 @@ XQ_TEST(XTextDocument, defaultTextOptionCoupling)
     XQ_EQ_I64(option.m_wrapMode, (int)XTextOptionWrap_WordWrap);
     XTextDocument_setDefaultTextOption(NULL, &option);
     XTextDocument_setDefaultTextOption(doc, NULL);
+
+    XClassDelete((XClass*)doc);
+}
+
+/* ==================== 缺省文本选项 → 布局器转推（2026-11-21） ==================== */
+
+/**
+ * @brief      缺省文本选项改动必须**转推给布局器**（此前只写文档字段 ⇒
+ *             改了没反应）。
+ * @details    布局器自持 option 副本（`XTextDocumentLayout.m_option`，
+ *             从不回读文档）⇒ 文档侧改选项必须显式
+ *             `XTextDocumentLayout_setTextOption`，否则运行期改
+ *             tabStopDistance / useDesignMetrics 对排版无影响。
+ *             对标 Qt 6.8 `QTextDocument::setDefaultTextOption`
+ *             （qtextdocument.cpp:544-550）：写 `d->defaultTextOption` 后
+ *             `if (d->lout) d->lout->documentChanged(0, 0, d->length());`
+ *             ——**转推 + 整篇重排**；`setUseDesignMetrics`
+ *             （qtextdocument.cpp）走同一路径。
+ */
+XQ_TEST(XTextDocument, defaultTextOptionPropagatesToLayout)
+{
+    XTextDocument* doc = XTextDocument_create();
+    XTextDocumentLayout* layout;
+    XTextOption option;
+    XQ_REQUIRE(doc != NULL);
+
+    layout = XTextDocument_documentLayout(doc);
+    XQ_REQUIRE(layout != NULL);
+
+    /* 初值：布局器与文档同源（tab=80）。 */
+    XTextDocumentLayout_textOption(layout, &option);
+    XQ_CHECK(option.m_tabStopDistance == 80.0);
+    XQ_CHECK(!option.m_useDesignMetrics);
+
+    /* 改文档的缺省选项 ⇒ 布局器的选项**必须跟着变**（此前不变）。 */
+    option = XTextOption_create();
+    option.m_tabStopDistance = 42.0;
+    option.m_useDesignMetrics = 1;
+    XTextDocument_setDefaultTextOption(doc, &option);
+    XTextDocumentLayout_textOption(layout, &option);
+    XQ_CHECK(option.m_tabStopDistance == 42.0);
+    XQ_CHECK(option.m_useDesignMetrics);
+
+    /* setUseDesignMetrics 同样要转推（此前只写文档字段）。 */
+    XTextDocument_setUseDesignMetrics(doc, false);
+    XTextDocumentLayout_textOption(layout, &option);
+    XQ_CHECK(!option.m_useDesignMetrics);
 
     XClassDelete((XClass*)doc);
 }

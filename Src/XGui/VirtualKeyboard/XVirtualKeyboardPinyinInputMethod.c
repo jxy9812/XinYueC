@@ -40,9 +40,7 @@ static void xvkpy_emitListChanged(XVirtualKeyboardAbstractInputMethod* base)
     if (!base || !object->m_signalSlot) return;
     args = XVarList_Create(XVar(int, listType));
     if (args) {
-        XObject_emitSignal(object, (size_t)
-                           XVirtualKeyboardAbstractInputMethod_selectionListChanged_signal(
-                               NULL, 0),
+        XObject_emitSignal(object, XSignal(XVirtualKeyboardAbstractInputMethod_selectionListChanged_signal),
                            args, NULL, NULL, XEVENT_PRIORITY_NORMAL);
     }
 }

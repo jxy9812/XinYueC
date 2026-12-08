@@ -188,9 +188,14 @@ typedef enum XWindowType
     XWindowType_Drawer                      = 0x00000007, /**< 抽屉窗口（macOS）。 */
     XWindowType_Popup                       = 0x00000009, /**< 弹出窗口。 */
     XWindowType_Tool                        = 0x0000000b, /**< 工具窗口。 */
-    XWindowType_ToolTip                     = 0x00000013, /**< 工具提示窗口。 */
-    XWindowType_SplashScreen                = 0x00000017, /**< 启动画面窗口。 */
-    XWindowType_Desktop                     = 0x00000019, /**< 桌面窗口。 */
+    /* 组合值按 Qt 6.8.3 qnamespace.h:207-219 逐位推导复核（2026-11-22）：
+     * ToolTip = Popup|Sheet = 0x9|0x5 = 0xd；SplashScreen =
+     * ToolTip|Dialog = 0xd|0x3 = 0xf；Desktop = 0x10|Window = 0x11。
+     * 旧值 0x13/0x17/0x19 是错误推导（把 0x10 当基位再或上 Dialog/
+     * Sheet/Popup），与本节「数值完全一致」的承诺不符。 */
+    XWindowType_ToolTip                     = 0x0000000d, /**< 工具提示窗口。 */
+    XWindowType_SplashScreen                = 0x0000000f, /**< 启动画面窗口。 */
+    XWindowType_Desktop                     = 0x00000011, /**< 桌面窗口。 */
     XWindowType_SubWindow                   = 0x00000012, /**< 子窗口。 */
     XWindowType_ForeignWindow               = 0x00000021, /**< 外部窗口（由外来窗口系统管理）。 */
     XWindowType_CoverWindow                 = 0x00000041, /**< 覆盖窗口。 */
@@ -590,6 +595,37 @@ void XWindow_setTitle(XWindow* self, const XString* title);
  * @param      title UTF-8 编码标题；NULL 视为清空。
  */
 void XWindow_setTitle_2(XWindow* self, const char* title);
+
+/**
+ * @brief      返回窗口图标文本（返回深拷贝，调用方负责释放）。
+ * @details    图标文本镜像 EWMH `_NET_WM_ICON_NAME`（QXcbWindow::
+ *             setWindowIconText 写入的属性）；QWindow 本身没有该属性，
+ *             本接口是 X 的平台通道下沉：XWidget::windowIconText 的值在
+ *             窗口已创建时展开 "[*]" 后经 XWindow_setIconText 落地，创建
+ *             前只存值、由 create 补推（对标 Qt qwidget.cpp:1233-1234）。
+ * @param      self 目标窗口；可为 NULL。
+ * @return     新 XString；未设置/入参非法返回空字符串对象，调用方用
+ *             XClassDelete 释放。
+ */
+XString* XWindow_iconText(const XWindow* self);
+
+/**
+ * @brief      设置窗口图标文本（X 扩展；对标 QXcbWindow::setWindowIconText）。
+ * @details    值变化时存值；窗口已创建且有原生后端时下发平台：
+ *             X11 写 `_NET_WM_ICON_NAME`（UTF8_STRING，qxcbwindow.cpp:
+ *             1339-1349）；Win32/Unsupported/Android 无该通道（Qt 非 xcb
+ *             构建同款 no-op）。未创建时只存值，create 期补推。
+ * @param      self 目标窗口；可为 NULL。
+ * @param      iconText 新图标文本；NULL 视为清空。
+ */
+void XWindow_setIconText(XWindow* self, const XString* iconText);
+
+/**
+ * @brief      以 UTF-8 字符串设置窗口图标文本（兼容重载）。
+ * @param      self 目标窗口；可为 NULL。
+ * @param      iconText UTF-8 编码图标文本；NULL 视为清空。
+ */
+void XWindow_setIconText_2(XWindow* self, const char* iconText);
 
 /* ==================== 透明度与遮罩 ==================== */
 

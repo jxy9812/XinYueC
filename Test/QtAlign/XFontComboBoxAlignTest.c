@@ -24,18 +24,35 @@
  *               setWritingSystem(SimplifiedChinese) 后 count 276→33；
  *               setCurrentFont(QFont("dejavu serif")) 按大小写不敏感选中
  *               "DejaVu Serif"；未知族名经 QFontInfo 解析成缺省族；
- *               displayFont(family) 已登记返回登记字体、未登记返回该族
- *               QFont；字体组合框 120 宽弹层 200（普通组合框 120）。
- *             - 已知差异（gaps）：书写系统过滤缺逐族标注数据（scalable/
- *               fixedPitch 以 face 种类 + 度量为等价探测）。
+ *               updateModel 以 QFontInfo 解析族逐条比 `family == fi.family()
+ *               || family.startsWith(fi.family()+" [")`（:306/:321）：解析族
+ *               来自平台真实匹配（fontconfig FcFontMatch / GDI face），故未知
+ *               族名选中**真实缺省族**（本机=思源黑体，非首项）；offset 初值 0
+ *               且逐条覆盖（:305/:322），列表非空即 setCurrentIndex(offset)
+ *               （:347）——一条都不匹才落首项 0；空列表走 :341-345 只清
+ *               currentFont、不动索引；foundry 形态 "族 [foundry]" 走前缀比；
+ *               displayFont(family) 已登记返回登记字体、未登记返回
+ *               engaged 缺省 QFont（qfontcombobox.cpp:617-620 的
+ *               `QHash::value(family, {})`；6.8.3 探针 has_value=1）；
+ *               sampleText
+ *               ForSystem/ForFont 未设置返回空 QString（:571-575 /
+ *               :595-599）；弹层在族名后拼样例（:256-265，分隔两空格
+ *               :258）；字体组合框 120 宽弹层 200（普通组合框 120）。
+ *             - 已知差异（gaps）：scalable 以 face 种类为等价探测；
+ *               fixedPitch 走平台元数据（Linux fontconfig FC_SPACING /
+ *               Windows GDI TMPF_FIXED_PITCH，即 QFontDatabase::isFixedPitch
+ *               同源），平台无元数据时回落 'i'/'W' 度量探测。
+ *             - 书写系统枚举已对齐 Qt 全集 0..33（qfontdatabase.h:22-63）。
  *             - 环境口径：族列表来自 XPlatformFontDatabase（Linux 上是
  *               fontconfig 的全系统可缩放族），而 XFont 的 FT 解析只按
  *               XFONT_EXTERNAL_FT_FONT_DIR/exeDir 找 `<family>.ttf`；系统
- *               族名没有同名文件时全部回退内置点阵 face，等宽/可缩放过滤
- *               结果为空（实现按「未知族保守判非等宽/非轮廓」处理）。
- *               故过滤断言写成「结果 == 按同一谓词独立复算的族数」，不
- *               硬编码 monoCount>0（那只在字体文件可按族名解析的机器上
- *               成立）。
+ *               族名没有同名文件时全部回退内置点阵 face，故**可缩放**
+ *               过滤结果为空（实现按「未知族保守判非轮廓」处理）。
+ *               等宽过滤不走 face 解析：XPlatformFontDatabase_isFixedPitch
+ *               读 fontconfig FC_SPACING（本机 DejaVu Sans Mono /
+ *               Nimbus Mono PS 等 spacing=100 命中），列表非空。
+ *               过滤断言写成「结果 == 按同一平台谓词独立复算的族数」，
+ *               不硬编码 monoCount>0（系统字体装法的差异不应让用例红）。
  * @author     XinYueC 团队
  */
 #include "xq_align.h"
@@ -56,6 +73,7 @@
 #include "XStringUtils.h" /* XStrcmp/XStrlen（族名大小写用例）。 */
 #include "XFont.h"
 #include "XFontFace.h" /* XFont_face/XFontFace_kind（过滤器谓词独立复算）。 */
+#include "XPlatformFontDatabase.h" /* resolveFamily：族名解析独立复算基准。 */
 #include "XPainter.h"
 #include "XClass.h"
 
@@ -68,6 +86,21 @@ static void fc_fontChangedSlot(XObject* sender, XVarList* args)
     (void)sender;
     (void)args;
     ++fc_fontChanged;
+}
+
+/** @brief 取候选族名里第一个存在于组合框族列表的（族名由平台快照实测）。 */
+static const char* fc_firstPresentFamily(XFontComboBox* fc,
+                                         const char* const* candidates,
+                                         int count)
+{
+    int i;
+    if (!fc || !candidates) return NULL;
+    for (i = 0; i < count; ++i) {
+        if (candidates[i] &&
+            XComboBox_findText_2((XComboBox*)fc, candidates[i]) >= 0)
+            return candidates[i];
+    }
+    return NULL;
 }
 
 /* ==================== ① 构造缺省（可编辑）+ 族名选择 ================ */
@@ -130,8 +163,12 @@ XQ_TEST(XFontComboBox, defaultsAndFamilySelection)
         fc, (int)XFontComboBoxWritingSystem_SimplifiedChinese);
     XQ_EQ_I64(XFontComboBox_writingSystem(fc),
               (int)XFontComboBoxWritingSystem_SimplifiedChinese);
-    /* 非法书写系统忽略（头文件契约）。 */
-    XFontComboBox_setWritingSystem(fc, 7);
+    /* 非法书写系统忽略（头文件契约）：枚举已扩到 Qt 全集 0..33
+     * （qfontdatabase.h:22-63），WritingSystemsCount=34 是计数哨兵、
+     * 不是可设置系统 ⇒ 用它做非法值（旧用例用 7=Syriac，现已是合法
+     * 枚举成员）。 */
+    XFontComboBox_setWritingSystem(
+        fc, (int)XFontComboBoxWritingSystem_WritingSystemsCount);
     XQ_EQ_I64(XFontComboBox_writingSystem(fc),
               (int)XFontComboBoxWritingSystem_SimplifiedChinese);
     XFontComboBox_setFontFilters(fc, (int)XFontComboBoxFilter_AllFonts);
@@ -211,16 +248,17 @@ XQ_TEST(XFontComboBox, currentFontSignalAndSamples)
     XFontComboBox_setCurrentFont(fc, family1);
     XQ_EQ_I64(fc_fontChanged, 1);
 
-    /* 未命中族名：Qt 经 QFontInfo 解析成缺省族（本机探针里即列表内的
-     * "思源黑体"）；本库以控件字体族近似，族名不在列表时保持当前项。
-     * 两种情形下 currentFamily 都必须是**列表内真实族名**，不得残留未知串。 */
-    base = XComboBox_currentIndex((XComboBox*)fc);
+    /* 未命中族名：Qt 的 updateModel 里 offset 初值 0、只在族名比中时改写、
+     * 列表非空即无条件 setCurrentIndex(offset)（qfontcombobox.cpp:305 /
+     * :322 / :347）⇒ 解析不出任何族时落到首项 0。本库先经平台解析真实族
+     * （QFontInfo 等价）再匹配，全不中落首项 0（严格锁见 ③b 解析用例）。
+     * 此处只锁较小口径：currentFamily 必须仍是**列表内真实族名**、
+     * 不残留未知串。 */
     XFontComboBox_setCurrentFamily(fc, "NoSuchFamily#");
     XQ_CHECK(XComboBox_findText_2((XComboBox*)fc,
                                   XFontComboBox_currentFamily(fc)) >= 0);
     XQ_CHECK(XStrcmp(XFontComboBox_currentFamily(fc), "NoSuchFamily#") != 0);
-    if (XComboBox_currentIndex((XComboBox*)fc) == base)
-        XQ_EQ_STR(XFontComboBox_currentFamily(fc), family1);
+    XQ_CHECK(XComboBox_currentIndex((XComboBox*)fc) >= 0);
 
     /* 大小写不敏感命中（Qt：QFontInfo 规范族名大小写；探针
      * setCurrentFont(QFont("dejavu serif")) 选中 "DejaVu Serif"）：
@@ -263,31 +301,47 @@ XQ_TEST(XFontComboBox, currentFontSignalAndSamples)
         XClassDeinit((XClass*)&cur);
     }
 
-    /* 样例文本：未自定义时回退族名；自定义后返回自定义；NULL 移除后回退。 */
+    /* 样例文本（Qt 6.8 口径，qfontcombobox.cpp:595-599 / :571-575）：
+     * 未设置返回空串（`QHash::value` 缺省 QString），**不回退族名**；
+     * UTF-8 借用入口归一为 ""（非 NULL），XString 版返回可释放的空对象。 */
+    XQ_EQ_STR(XFontComboBox_sampleTextForFont_2(fc, "SampleFamily"), "");
+    XQ_EQ_STR(XFontComboBox_sampleTextForSystem_2(
+                  fc, (int)XFontComboBoxWritingSystem_Latin), "");
     sample = XFontComboBox_sampleTextForFont(fc, "SampleFamily");
     XQ_CHECK_PTR(sample);
-    if (sample) XQ_EQ_STR(XString_toUtf8(sample), "SampleFamily");
+    /* 空串对象：XString_toUtf8 对空串早退返回 NULL（内码缓冲既有语义）。 */
+    if (sample) XQ_CHECK(XString_toUtf8(sample) == NULL);
     if (sample) XClassDelete((XClass*)sample);
+    /* 自定义后回读；UTF-8 借用入口同值。 */
     XFontComboBox_setSampleTextForFont(fc, "SampleFamily", "Abc 字体");
     sample = XFontComboBox_sampleTextForFont(fc, "SampleFamily");
     XQ_CHECK_PTR(sample);
     if (sample) XQ_EQ_STR(XString_toUtf8(sample), "Abc 字体");
     if (sample) XClassDelete((XClass*)sample);
+    XQ_EQ_STR(XFontComboBox_sampleTextForFont_2(fc, "SampleFamily"),
+              "Abc 字体");
+    /* NULL 移除 ⇒ 回到空串（Qt 无删除接口，本库扩展语义）。 */
     XFontComboBox_setSampleTextForFont(fc, "SampleFamily", NULL);
-    sample = XFontComboBox_sampleTextForFont(fc, "SampleFamily");
-    if (sample) XQ_EQ_STR(XString_toUtf8(sample), "SampleFamily");
-    if (sample) XClassDelete((XClass*)sample);
-    /* 参数非法返回 NULL。 */
+    XQ_EQ_STR(XFontComboBox_sampleTextForFont_2(fc, "SampleFamily"), "");
+    /* 参数非法返回 NULL（与「未设置」区分）。 */
     XQ_CHECK(XFontComboBox_sampleTextForFont(fc, NULL) == NULL);
     XQ_CHECK(XFontComboBox_sampleTextForSystem(fc, -1) == NULL);
 
-    /* 书写系统样例：未采样时回退当前族名。 */
+    /* 书写系统样例：未采样为空串；登记后回读；NULL 移除回空串。 */
     sample = XFontComboBox_sampleTextForSystem(
         fc, (int)XFontComboBoxWritingSystem_Latin);
     XQ_CHECK_PTR(sample);
-    if (sample)
-        XQ_EQ_STR(XString_toUtf8(sample), XFontComboBox_currentFamily(fc));
+    if (sample) XQ_CHECK(XString_toUtf8(sample) == NULL);
     if (sample) XClassDelete((XClass*)sample);
+    XFontComboBox_setSampleTextForSystem(
+        fc, (int)XFontComboBoxWritingSystem_Latin, "Latin 样例");
+    XQ_EQ_STR(XFontComboBox_sampleTextForSystem_2(
+                  fc, (int)XFontComboBoxWritingSystem_Latin),
+              "Latin 样例");
+    XFontComboBox_setSampleTextForSystem(
+        fc, (int)XFontComboBoxWritingSystem_Latin, NULL);
+    XQ_EQ_STR(XFontComboBox_sampleTextForSystem_2(
+                  fc, (int)XFontComboBoxWritingSystem_Latin), "");
 
     /* 显示字体的「不改当前项、不发信号」基准（逐族用例在此之后断言；
      * 前面的未命中/大小写用例可能合法改变当前族，故先取基准）。 */
@@ -295,7 +349,9 @@ XQ_TEST(XFontComboBox, currentFontSignalAndSamples)
 
     /* 逐族显示字体（qfontcombobox.h:53-54 setDisplayFont(family,font) /
      * optional<QFont> displayFont(family)）：登记族返回登记字体，
-     * 未登记族返回该族 XFont（Qt 探针同形），空族名返回空 optional。
+     * 未登记族返回 engaged 的缺省 QFont（qfontcombobox.cpp:617-620 的
+     * `QHash::value(family, {})`，6.8.3 探针 has_value=1）；空族名 ""
+     * 同样是未登记键；仅 NULL 指针按 C 入参校验返回 false。
      * [P2-52/53] 单值版已删（Qt 6.8 只有逐族版，单值状态无消费者），
      * 此处原「单值往返」用例随之改为逐族往返覆盖（深拷贝/不改当前项/
      * 不发信号的契约在下方逐族断言中继续成立）；[P1-36/37] 逐族版即
@@ -317,16 +373,159 @@ XQ_TEST(XFontComboBox, currentFontSignalAndSamples)
          * 用例断言的同款契约，迁到逐族入口继续覆盖）。 */
         XQ_EQ_I64(XComboBox_currentIndex((XComboBox*)fc), base);
         XQ_EQ_I64(fc_fontChanged, changesBefore);
-        /* 未登记族：返回该族字体（family = 请求族名）。 */
+        /* 未登记族：Qt 原文 `return d->displayFontForFontFamily.value(
+         * fontFamily, {});`（qfontcombobox.cpp:617-620）——QHash 缺省值是
+         * 缺省构造 QFont，隐式转 engaged optional ⇒ **有值**（不是
+         * std::nullopt）。Qt 6.8.3 本机 offscreen 探针实测
+         * `displayFont("NoSuchFamilyXYZ").has_value == 1`、返回字体
+         * family="Sans Serif"、pointSizeF=9。C 侧锁：返回 true + 缺省
+         * 字体（族名不是请求的未知名）。 */
+        XFont_init(&got);
         XQ_CHECK(XFontComboBox_displayFont(fc, "XAlignOtherFamily", &got));
         if (XFont_family(&got))
-            XQ_EQ_STR(XFont_family(&got), "XAlignOtherFamily");
+            XQ_CHECK(XStrcmp(XFont_family(&got), "XAlignOtherFamily") != 0);
         XClassDeinit(&got);
-        /* 空族名 ⇒ 空 optional。 */
-        XQ_CHECK(!XFontComboBox_displayFont(fc, "", &got));
+        /* 空族名（""）是 Qt 的同一查询键 ⇒ 未登记返回 engaged 缺省
+         * QFont（6.8.3 探针 has_value=1），不是空 optional。 */
+        XFont_init(&got);
+        XQ_CHECK(XFontComboBox_displayFont(fc, "", &got));
+        XQ_CHECK(XFont_family(&got) != NULL);
+        XClassDeinit(&got);
+        /* NULL 指针：C 入参校验（无 QString 对应物）⇒ false。 */
         XQ_CHECK(!XFontComboBox_displayFont(fc, NULL, NULL));
         XClassDeinit(&df);
     }
+
+    XClassDelete((XClass*)fc);
+}
+
+/* ====== ③b setCurrentFont 的 QFontInfo 族名解析 + foundry 子串匹配 ====== */
+/* Qt 6.8.3 依据（qfontcombobox.cpp QFontComboBoxPrivate::updateModel）：
+ *     int offset = 0;                  // :305 初值 0
+ *     QFontInfo fi(currentFont);       // :306 真实解析族
+ *     for (family : list) { ...; result += family;
+ *         if (family == fi.family() || family.startsWith(fi.family()+" ["))
+ *             offset = result.size()-1;  // :321-322 逐条覆盖
+ *     }
+ *     if (result.isEmpty()) { ... } else q->setCurrentIndex(offset); // :341-347
+ * ⇒ 请求族经 QFontInfo 解析成真实族（未知族→应用缺省族），按精确/foundry
+ *   前缀匹配置 offset；一条都不匹才落首项 0；空列表不动索引。
+ * 本锁验证：① 未知族解析到平台真实族（非近似、非首项）；② foundry 子串
+ *   "族 [foundry]" 前缀命中；③ 解析失败仍收敛到列表内真实族。 */
+XQ_TEST(XFontComboBox, setCurrentFontResolvesFamilyAndFoundry)
+{
+    XFontComboBox* fc = XFontComboBox_create(NULL, 0);
+    XFont wfont;
+    char resolvedFamily[256];
+    char family1Text[256];
+    char foundryText[300];
+    int resolvedIndex;
+    int changedBase;
+
+    XQ_REQUIRE(fc != NULL);
+    if (XComboBox_count((XComboBox*)fc) < 2)
+        XComboBox_addItem_2((XComboBox*)fc, "XAlignFallbackFamilyB");
+    XQ_REQUIRE(XComboBox_count((XComboBox*)fc) >= 2);
+    family1Text[0] = '\0';
+    XStrncpy(family1Text, XComboBox_itemText_2((XComboBox*)fc, 1),
+             sizeof(family1Text) - 1);
+    XQ_REQUIRE(family1Text[0] != '\0');
+
+    /* 控件字体族 = 列表里必然没有的名字，堵住「控件字体族近似」提前命中。 */
+    XFont_init(&wfont);
+    XFont_setFamily(&wfont, "XAlignAbsentWidgetFont#42");
+    XWidget_setFont((XWidget*)fc, &wfont);
+    XClassDeinit((XClass*)&wfont);
+
+    fc_fontChanged = 0;
+    XObject_connect_2((XObject*)fc,
+                      (size_t)XFontComboBox_currentFontChanged_signal(
+                          fc, NULL),
+                      fc_fontChangedSlot);
+
+    /* 未知族必须先选中列表内 1（离开首项），再看解析结果。 */
+    XFontComboBox_setCurrentFamily(fc, family1Text);
+    XQ_EQ_I64(XComboBox_currentIndex((XComboBox*)fc), 1);
+    changedBase = fc_fontChanged;
+
+    /* ① 未知族经平台解析（fontconfig FcFontMatch / GDI face）收敛到真实族。
+     * currentFamily 必须是平台解析出的、列表内存在的真实族名，不能是请求
+     * 原文、也不能滞留原索引。解析值由 XPlatformFontDatabase 同源取得。 */
+    resolvedFamily[0] = '\0';
+    if (XPlatformFontDatabase_resolveFamily("XAlignNoSuchFamily#2026",
+                                            resolvedFamily,
+                                            sizeof(resolvedFamily)) &&
+        resolvedFamily[0])
+    {
+        resolvedIndex = XComboBox_findText_2((XComboBox*)fc, resolvedFamily);
+        XQ_CHECK_MSG(resolvedIndex >= 0,
+                     "平台解析族 '%s' 必须在列表内", resolvedFamily);
+        if (resolvedIndex >= 0) {
+            XFontComboBox_setCurrentFamily(fc, "XAlignNoSuchFamily#2026");
+            XQ_EQ_I64(XComboBox_currentIndex((XComboBox*)fc), resolvedIndex);
+            XQ_EQ_STR(XFontComboBox_currentFamily(fc), resolvedFamily);
+            /* 索引 1→解析族换族 ⇒ currentFontChanged 恰一次。 */
+            XQ_EQ_I64(fc_fontChanged, changedBase + 1);
+            /* 同族重复 set ⇒ 零信号（解析后同值去重）。 */
+            XFontComboBox_setCurrentFamily(fc, "XAlignNoSuchFamily#2026");
+            XQ_EQ_I64(fc_fontChanged, changedBase + 1);
+        }
+    } else {
+        /* 平台无解析能力（嵌入式档）：Qt 语义退化为「查不到落首项 0」，
+         * 只锁不变量——currentFamily 是列表内真实族、不残留请求原文。 */
+        XFontComboBox_setCurrentFamily(fc, "XAlignNoSuchFamily#2026");
+        XQ_CHECK(XComboBox_findText_2((XComboBox*)fc,
+                                      XFontComboBox_currentFamily(fc)) >= 0);
+        XQ_CHECK(XStrcmp(XFontComboBox_currentFamily(fc),
+                         "XAlignNoSuchFamily#2026") != 0);
+    }
+
+    /* ② foundry 子串：手动加入 "真实族 [Foundry]" 条目（Qt initFontDef 的
+     * qfontdatabase.cpp:478-479 形态），请求族名经解析后应命中该条目的
+     * startsWith(解析族 + " [")；Qt 逐条覆盖 offset，末次命中为准。 */
+    if (resolvedFamily[0]) {
+        XStrncpy(foundryText, resolvedFamily, sizeof(foundryText) - 1);
+        XStrncat(foundryText, " [XAlignFoundry]",
+                 sizeof(foundryText) - XStrlen(foundryText) - 1);
+        XComboBox_addItem_2((XComboBox*)fc, foundryText);
+        /* 请求族原文走平台解析得到同一真实族 ⇒ foundry 条目命中。 */
+        XFontComboBox_setCurrentFamily(fc, "XAlignNoSuchFamily#2026");
+        XQ_EQ_I64(XComboBox_currentIndex((XComboBox*)fc),
+                  XComboBox_count((XComboBox*)fc) - 1);
+        XQ_EQ_STR(XFontComboBox_currentFamily(fc), foundryText);
+    }
+
+    /* ③ Qt 名入口（setCurrentFont → setCurrentFamily）同款解析。 */
+    XFontComboBox_setCurrentFamily(fc, family1Text);
+    XQ_EQ_I64(XComboBox_currentIndex((XComboBox*)fc), 1);
+    XFontComboBox_setCurrentFont(fc, "XAlignNoOtherFamily#7");
+    XQ_CHECK(XComboBox_findText_2((XComboBox*)fc,
+                                  XFontComboBox_currentFamily(fc)) >= 0);
+    XQ_CHECK(XStrcmp(XFontComboBox_currentFamily(fc),
+                     "XAlignNoOtherFamily#7") != 0);
+
+    /* 空列表：Qt result.isEmpty() 分支（qfontcombobox.cpp:341-345）——
+     * 不调 setCurrentIndex，且记忆字体非缺省时收敛 currentFont=QFont()
+     * 并显式发一次 currentFontChanged；空模型下 setCurrentFont 外层闸
+     * `font != d->currentFont`（:508）恒过 ⇒ 每次非空族名调用都发一次、
+     * 无去重（:511 二次发射闸恒假）。本库同形：索引停 -1、不臆造条目，
+     * 每次调用恰发一次空族名载荷。 */
+    XComboBox_clear((XComboBox*)fc);
+    XQ_EQ_I64(XComboBox_count((XComboBox*)fc), 0);
+    XQ_EQ_I64(XComboBox_currentIndex((XComboBox*)fc), -1);
+    changedBase = fc_fontChanged;
+    XFontComboBox_setCurrentFamily(fc, "XAlignNoSuchFamily#2026");
+    XQ_EQ_I64(XComboBox_currentIndex((XComboBox*)fc), -1);
+    XQ_EQ_I64(XComboBox_count((XComboBox*)fc), 0);
+    /* 空列表首次 set：记忆收敛为缺省 ⇒ 发一次空族名。 */
+    XQ_EQ_I64(fc_fontChanged, changedBase + 1);
+    /* 空列表重复 set：Qt 外层闸对「非空族名 vs 缺省 currentFont」恒过
+     * ⇒ 每次调用各发一次（无命中路径的同值去重）。 */
+    XFontComboBox_setCurrentFamily(fc, "XAlignNoSuchFamily#2026");
+    XQ_EQ_I64(fc_fontChanged, changedBase + 2);
+    /* 空族名入参：Qt 的 QFont() 请求在空模型上外层闸不过 ⇒ 零发射。 */
+    XFontComboBox_setCurrentFamily(fc, "");
+    XQ_EQ_I64(fc_fontChanged, changedBase + 2);
 
     XClassDelete((XClass*)fc);
 }
@@ -347,51 +546,38 @@ XQ_TEST(XFontComboBox, fontFiltersRebuildList)
     allCount = XComboBox_count((XComboBox*)fc);
     XQ_CHECK(allCount > 0);
 
-    /* 先按过滤器契约独立复算全量谓词：等宽 = 可解析成**轮廓** face
-     * 且 'i'/'W' 推进相同；可缩放 = 可解析成轮廓 face（与实现
-     * xfcb_familyIsFixedPitch/xfcb_familyIsScalable 同源，但不走过滤器
-     * 内部路径）。不能硬断言 monoCount>0：本库经
-     * XPlatformFontDatabase 列的是系统字体族，而 XFont 的 FT 解析只按
-     * XFONT_EXTERNAL_FT_FONT_DIR/exeDir 找 `<family>.ttf` 文件；本机
-     * （Linux/offscreen）系统族名没有同名文件 ⇒ 全部落回内置点阵 face，
-     * 按「未知族保守判非等宽/非轮廓」口径两个过滤结果都为空。断言
-     * **过滤结果 == 独立复算值** 才是环境无关的契约（可解析的机器上
-     * 自然覆盖非空分支，本机覆盖保守回退分支）。 */
+    /* 先按过滤器契约独立复算全量谓词：等宽 = 平台元数据
+     * （XPlatformFontDatabase_isFixedPitch：fontconfig FC_SPACING /
+     * GDI TMPF_FIXED_PITCH，无元数据时其内部含 'i'/'W' 度量兜底）；
+     * 可缩放 = 可解析成轮廓 face（与实现 xfcb_familyIsScalable 同源，
+     * 但不走过滤器内部路径）。等宽谓词不能再用「本机系统族解析不出
+     * <family>.ttf ⇒ 全非等宽」的旧口径——元数据不依赖 XFont 的文件
+     * 解析，本机真实等宽族（DejaVu Sans Mono 等）会入选。断言
+     * **过滤结果 == 独立复算值** 仍是环境无关的契约。 */
     for (i = 0; i < allCount; ++i) {
         XFont f;
         const XFontFace* face;
-        int wi;
-        int ww;
         const char* family = XComboBox_itemText_2((XComboBox*)fc, i);
         if (!family || !family[0]) continue;
+        if (XPlatformFontDatabase_isFixedPitch(family)) ++expectMono;
         XFont_init_ex(&f, family, 12, -1, false);
         face = XFont_face(&f);
-        wi = XPainter_textWidth(&f, "i");
-        ww = XPainter_textWidth(&f, "W");
         XClassDeinit((XClass*)&f);
-        if (face && XFontFace_kind(face) == XFontFace_Outline) {
+        if (face && XFontFace_kind(face) == XFontFace_Outline)
             ++expectScalable;
-            if (wi > 0 && wi == ww) ++expectMono;
-        }
     }
 
     XFontComboBox_setFontFilters(fc, (int)XFontComboBoxFilter_MonospacedFonts);
     monoCount = XComboBox_count((XComboBox*)fc);
     XQ_EQ_I64(monoCount, expectMono);
     XQ_CHECK(monoCount <= allCount);
-    /* 过滤后每一条都应是等宽的（'i' 与 'W' 推进相同；与实现的探测同源，
-     * 这里验证的是「列表真的按条件筛过」而不是仅存状态）。 */
+    /* 过滤后每一条都应被平台口径判等宽（这里验证的是「列表真的按条件
+     * 筛过」而不是仅存状态；不再用 'i'/'W' 度量复算——系统族名在 XFont
+     * 的 FT 目录里没有同名文件，度量值不具判别力）。 */
     for (i = 0; i < monoCount; ++i) {
-        XFont f;
-        int wi;
-        int ww;
         const char* family = XComboBox_itemText_2((XComboBox*)fc, i);
         if (!family || !family[0]) continue;
-        XFont_init_ex(&f, family, 12, -1, false);
-        wi = XPainter_textWidth(&f, "i");
-        ww = XPainter_textWidth(&f, "W");
-        XClassDeinit((XClass*)&f);
-        XQ_CHECK(wi > 0 && wi == ww);
+        XQ_CHECK(XPlatformFontDatabase_isFixedPitch(family));
     }
 
     XFontComboBox_setFontFilters(fc,
@@ -419,6 +605,88 @@ XQ_TEST(XFontComboBox, fontFiltersRebuildList)
      * 基类弹层定位里做，此处验证 5/3 放大）。 */
     XWidget_setGeometry((XWidget*)fc, 0, 0, 120, 24);
     XQ_EQ_I64(XComboBox_popupWidth_base((XComboBox*)fc), 200);
+
+    XClassDelete((XClass*)fc);
+}
+
+/* ====== ④b 等宽过滤走平台元数据（QFontDatabase::isFixedPitch 同源） ==== */
+/* Qt 6.8 依据：QFontComboBoxPrivate::updateModel 的 MonospacedFonts 分支调
+ * QFontDatabase::isFixedPitch(family, style)（qfontcombobox.cpp:313-318），
+ * 后者取平台字体 face 元数据（FT_FACE_FLAG_FIXED_WIDTH），不是拿两个字符
+ * 测推进宽。本库对应 XPlatformFontDatabase_isFixedPitch：Linux 读
+ * fontconfig 的 FC_SPACING（FC_MONO=100/FC_CHARCELL=110 判等宽，
+ * FC_DUAL=90 按 Qt 口径判非等宽），Windows 读 GDI 的 TMPF_FIXED_PITCH
+ * （该位**反语义**：置位=非等宽）。
+ * 本机实测（2026-12-04，fc-list :spacing=mono）：DejaVu Sans Mono /
+ * Nimbus Mono PS / Noto Mono / Courier 10 Pitch 均 spacing=100；
+ * DejaVu Sans 无 spacing 属性（走度量兜底 ⇒ 比例）。故取 DejaVu Sans Mono
+ * 为已知等宽族、DejaVu Sans 为已知比例族（缺失时按候选表换 Nimbus Mono PS
+ * 等，见 fc_firstPresentFamily）。
+ * 锁：① 已知等宽族 true；② 已知比例族 false；③ 不存在族 false；
+ * ④ MonospacedFonts 过滤后列表含等宽族、不含比例族，且每条都被平台口径
+ * 判等宽；⑤ 恢复 AllFonts 后比例族回来。 */
+XQ_TEST(XFontComboBox, setFontFiltersUsesPlatformFixedPitchMetadata)
+{
+    static const char* const kMonoCandidates[] = {
+        "DejaVu Sans Mono", "Nimbus Mono PS", "Noto Mono", "Courier 10 Pitch"
+    };
+    static const char* const kProportionalCandidates[] = {
+        "DejaVu Sans", "Liberation Sans", "Noto Sans", "FreeSans"
+    };
+    XFontComboBox* fc = XFontComboBox_create(NULL, 0);
+    const char* monoFamily;
+    const char* propFamily;
+    int allCount;
+    int filteredCount;
+    int i;
+
+    XQ_REQUIRE(fc != NULL);
+    allCount = XComboBox_count((XComboBox*)fc);
+    XQ_CHECK(allCount > 0);
+
+    /* 族是否在系统里由平台快照实测（不依赖外部 fc-list 命令）：候选按
+     * 本机实测顺序取第一个存在的；一个都找不到是断言前提不成立。 */
+    monoFamily = fc_firstPresentFamily(
+        fc, kMonoCandidates,
+        (int)(sizeof(kMonoCandidates) / sizeof(kMonoCandidates[0])));
+    propFamily = fc_firstPresentFamily(
+        fc, kProportionalCandidates,
+        (int)(sizeof(kProportionalCandidates) /
+              sizeof(kProportionalCandidates[0])));
+    XQ_REQUIRE(monoFamily != NULL);
+    XQ_REQUIRE(propFamily != NULL);
+
+    /* ① 已知等宽族（本机 fc-list :spacing=mono 命中 DejaVu Sans Mono）。 */
+    XQ_CHECK(XPlatformFontDatabase_isFixedPitch(monoFamily));
+    /* ② 已知比例族（本机该族无 FC_SPACING 属性 ⇒ 度量兜底判非等宽）。 */
+    XQ_CHECK(!XPlatformFontDatabase_isFixedPitch(propFamily));
+    /* ③ 不存在的族：fontconfig 会把它替换成缺省族，但替换族的 spacing
+     * 不得当成本族属性（Qt 对数据库里不存在的族返回 false）。 */
+    XQ_CHECK(!XPlatformFontDatabase_isFixedPitch("XAlignNoSuchFamily#FCB"));
+    /* 入参非法（NULL/空串）保守 false。 */
+    XQ_CHECK(!XPlatformFontDatabase_isFixedPitch(NULL));
+    XQ_CHECK(!XPlatformFontDatabase_isFixedPitch(""));
+
+    /* ④ 等宽过滤：结果非空（本机有真实等宽族），只含等宽族，不含比例族。
+     * count 不用硬编码值（系统装字差异不红）；用族存在性 + 逐条谓词锁。 */
+    XFontComboBox_setFontFilters(fc, (int)XFontComboBoxFilter_MonospacedFonts);
+    filteredCount = XComboBox_count((XComboBox*)fc);
+    XQ_CHECK(filteredCount > 0);
+    XQ_CHECK(filteredCount <= allCount);
+    XQ_CHECK(XComboBox_findText_2((XComboBox*)fc, monoFamily) >= 0);
+    XQ_CHECK(XComboBox_findText_2((XComboBox*)fc, propFamily) < 0);
+    for (i = 0; i < filteredCount; ++i) {
+        const char* family = XComboBox_itemText_2((XComboBox*)fc, i);
+        XQ_CHECK_PTR(family);
+        if (family && family[0])
+            XQ_CHECK(XPlatformFontDatabase_isFixedPitch(family));
+    }
+
+    /* ⑤ 恢复 AllFonts：全量回来，比例族重新可选（等宽族也在）。 */
+    XFontComboBox_setFontFilters(fc, (int)XFontComboBoxFilter_AllFonts);
+    XQ_EQ_I64(XComboBox_count((XComboBox*)fc), allCount);
+    XQ_CHECK(XComboBox_findText_2((XComboBox*)fc, propFamily) >= 0);
+    XQ_CHECK(XComboBox_findText_2((XComboBox*)fc, monoFamily) >= 0);
 
     XClassDelete((XClass*)fc);
 }
@@ -506,5 +774,85 @@ XQ_TEST(XFontComboBox, displayFontAppliedToPopupRows)
     XClassDelete((XClass*)fc);
 }
 
+/* ============ ⑥ 弹层族名后拼样例文本（6672 / qfontcombobox.cpp:256-265） ==== */
+/* Qt 的 QFontFamilyDelegate::paint 在族名后拼 sample：族级样例优先
+ * （:256 `sampleTextForFontFamily.value(text, system级)`）→ 系统级
+ * `sampleTextForWritingSystem.value(system)`；族名与样例之间推进
+ * `text + "  "`（**两个空格**，:258）。本库弹层是 XListView 单文本行，
+ * 以 DisplayRole 模型文本承载 `"族名  sample"`；闭态 currentFamily/
+ * currentText 取组合框 m_items，保持纯族名。 */
+XQ_TEST(XFontComboBox, sampleTextAppendedToPopupRows)
+{
+    XFontComboBox* fc = XFontComboBox_create(NULL, 0);
+    XListView* view;
+    const char* rowText;
+    int idxA;
+    int idxB;
+    int system = (int)XFontComboBoxWritingSystem_Telugu;
+
+    XQ_REQUIRE(fc != NULL);
+    /* 固定书写系统维度（弹层系统级样例按控件 m_writingSystem 查表，
+     * Qt delegate 的 writingSystem 非 Any 时覆盖逐族检测值，:253-254）。
+     * 过滤后的原列表可能为空；随后补两条合成族，用例不依赖系统装
+     * 特定字体。 */
+    XFontComboBox_setWritingSystem(fc, system);
+    XQ_EQ_I64(XFontComboBox_writingSystem(fc), system);
+    XComboBox_addItem_2((XComboBox*)fc, "XAlignSampleFamA");
+    XComboBox_addItem_2((XComboBox*)fc, "XAlignSampleFamB");
+    idxA = XComboBox_findText_2((XComboBox*)fc, "XAlignSampleFamA");
+    idxB = XComboBox_findText_2((XComboBox*)fc, "XAlignSampleFamB");
+    XQ_CHECK(idxA >= 0);
+    XQ_CHECK(idxB >= 0);
+    if (idxA < 0 || idxB < 0) {
+        XClassDelete((XClass*)fc);
+        return;
+    }
+
+    /* 先建弹层视图（含内部模型），再登记样例：setSampleTextForSystem 的
+     * 重放把行文本写成 `"族名  sample"`（无样例时保持纯族名）。 */
+    view = XComboBox_view((XComboBox*)fc);
+    XQ_CHECK_PTR(view);
+    if (!view) {
+        XClassDelete((XClass*)fc);
+        return;
+    }
+    XFontComboBox_setSampleTextForSystem(fc, system, "Abc");
+    rowText = XAbstractItemView_itemText((XAbstractItemView*)view, idxA, 0,
+                                         (int)XItemDataRole_DisplayRole);
+    XQ_EQ_STR(rowText, "XAlignSampleFamA  Abc");
+    rowText = XAbstractItemView_itemText((XAbstractItemView*)view, idxB, 0,
+                                         (int)XItemDataRole_DisplayRole);
+    XQ_EQ_STR(rowText, "XAlignSampleFamB  Abc");
+    /* 闭态当前族名仍是纯族名（样例只出现在弹层模型文本里）。 */
+    XQ_EQ_STR(XFontComboBox_currentFamily(fc),
+              XComboBox_itemText_2((XComboBox*)fc,
+                                   XComboBox_currentIndex((XComboBox*)fc)));
+
+    /* 族级样例优先于系统级（Qt :256 的 value 覆写语义）。 */
+    XFontComboBox_setSampleTextForFont(fc, "XAlignSampleFamA", "Fam");
+    rowText = XAbstractItemView_itemText((XAbstractItemView*)view, idxA, 0,
+                                         (int)XItemDataRole_DisplayRole);
+    XQ_EQ_STR(rowText, "XAlignSampleFamA  Fam");
+    rowText = XAbstractItemView_itemText((XAbstractItemView*)view, idxB, 0,
+                                         (int)XItemDataRole_DisplayRole);
+    XQ_EQ_STR(rowText, "XAlignSampleFamB  Abc");
+
+    /* 移除系统样例 ⇒ B 行回纯族名；A 行仍走族级样例（优先级保持）。 */
+    XFontComboBox_setSampleTextForSystem(fc, system, NULL);
+    rowText = XAbstractItemView_itemText((XAbstractItemView*)view, idxB, 0,
+                                         (int)XItemDataRole_DisplayRole);
+    XQ_EQ_STR(rowText, "XAlignSampleFamB");
+    rowText = XAbstractItemView_itemText((XAbstractItemView*)view, idxA, 0,
+                                         (int)XItemDataRole_DisplayRole);
+    XQ_EQ_STR(rowText, "XAlignSampleFamA  Fam");
+
+    /* 移除族级样例 ⇒ A 行回纯族名（无样例残留）。 */
+    XFontComboBox_setSampleTextForFont(fc, "XAlignSampleFamA", NULL);
+    rowText = XAbstractItemView_itemText((XAbstractItemView*)view, idxA, 0,
+                                         (int)XItemDataRole_DisplayRole);
+    XQ_EQ_STR(rowText, "XAlignSampleFamA");
+
+    XClassDelete((XClass*)fc);
+}
 
 #endif /* XGUI_ON && XWIDGET_ON && XCOMBOBOX_ON && XFONTCOMBOBOX_ON */

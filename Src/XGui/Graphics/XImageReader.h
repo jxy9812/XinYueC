@@ -210,11 +210,13 @@ const char* XImageReader_fileName_2(const XImageReader* self);
 /* ========== 图像信息 ========== */
 
 /**
- * @brief      获取图像尺寸
- * @param self 目标 XImageReader 对象指针
- * @param out  输出尺寸指针
+ * @brief      获取图像尺寸（按值返回）
+ * @param self 目标 XImageReader 对象指针；NULL/无数据/处理器未报告时两轴 0
+ * @return 尺寸（宽/高）
+ * @note [按值返回 2026-11-25] 原 `void(self, XSize* out)` 出参入口已删除；
+ *       原实现先清零再按处理器支持情况回填，「未支持 ⇒ 保持 0」口径不变。
  */
-void XImageReader_size(const XImageReader* self, XSize* out);
+XSize XImageReader_size(const XImageReader* self);
 
 /**
  * @brief 获取处理器报告的图像像素格式。
@@ -257,11 +259,12 @@ const char* XImageReader_text_2(const XImageReader* self, const char* key);
 void XImageReader_setClipRect(XImageReader* self, const XRect* rect);
 
 /**
- * @brief      获取裁剪矩形
- * @param self 目标 XImageReader 对象指针
- * @param out  输出矩形指针
+ * @brief      获取裁剪矩形（按值返回）
+ * @param self 目标 XImageReader 对象指针；NULL/无数据时零矩形
+ * @return 裁剪矩形
+ * @note [按值返回 2026-11-25] 原 `void(self, XRect* out)` 出参入口已删除。
  */
-void XImageReader_clipRect(const XImageReader* self, XRect* out);
+XRect XImageReader_clipRect(const XImageReader* self);
 
 /**
  * @brief      设置缩放尺寸
@@ -271,11 +274,12 @@ void XImageReader_clipRect(const XImageReader* self, XRect* out);
 void XImageReader_setScaledSize(XImageReader* self, const XSize* size);
 
 /**
- * @brief      获取缩放尺寸
- * @param self 目标 XImageReader 对象指针
- * @param out  输出尺寸指针
+ * @brief      获取缩放尺寸（按值返回）
+ * @param self 目标 XImageReader 对象指针；NULL/无数据时两轴 0
+ * @return 缩放尺寸
+ * @note [按值返回 2026-11-25] 原 `void(self, XSize* out)` 出参入口已删除。
  */
-void XImageReader_scaledSize(const XImageReader* self, XSize* out);
+XSize XImageReader_scaledSize(const XImageReader* self);
 
 /**
  * @brief      设置质量参数
@@ -299,11 +303,12 @@ int XImageReader_quality(const XImageReader* self);
 void XImageReader_setScaledClipRect(XImageReader* self, const XRect* rect);
 
 /**
- * @brief      获取缩放裁剪矩形
- * @param self 目标 XImageReader 对象指针
- * @param out  输出矩形指针
+ * @brief      获取缩放裁剪矩形（按值返回）
+ * @param self 目标 XImageReader 对象指针；NULL/无数据时零矩形
+ * @return 缩放裁剪矩形
+ * @note [按值返回 2026-11-25] 原 `void(self, XRect* out)` 出参入口已删除。
  */
-void XImageReader_scaledClipRect(const XImageReader* self, XRect* out);
+XRect XImageReader_scaledClipRect(const XImageReader* self);
 
 /**
  * @brief 设置图像处理器读取时使用的背景色。
@@ -433,11 +438,13 @@ int XImageReader_nextImageDelay(const XImageReader* self);
 int XImageReader_currentImageNumber(const XImageReader* self);
 
 /**
- * @brief      获取当前帧矩形
- * @param self 目标 XImageReader 对象指针
- * @param out  输出矩形指针
+ * @brief      获取当前帧矩形（按值返回）
+ * @param self 目标 XImageReader 对象指针；NULL/无数据/处理器未报告时零矩形
+ * @return 当前帧矩形
+ * @note [按值返回 2026-11-25] 原 `void(self, XRect* out)` 出参入口已删除；
+ *       原实现先清零再按动画/处理器回填，「未取到 ⇒ 零矩形」口径不变。
  */
-void XImageReader_currentImageRect(const XImageReader* self, XRect* out);
+XRect XImageReader_currentImageRect(const XImageReader* self);
 
 /* ========== 错误处理 ========== */
 

@@ -334,6 +334,9 @@ void XPalette_setColor(XPalette* self, XPaletteColorGroup group, XPaletteColorRo
         role == XPaletteColorRole_NoRole)
         return;
     g = palette_normalize_group(group);
+    /* copy/release 契约：换色即替换该格画刷，先撤销旧值份额（纯色格无
+     * 纹理条目，空操作）。 */
+    XBrush_deinit(&self->m_colors[g][role]);
     self->m_colors[g][role] = xpal_pack(color);
     self->m_resolveMask |= (uint64_t)1 << (unsigned)role;
 }
@@ -373,10 +376,19 @@ void XPalette_setBrush(XPalette* self, XPaletteColorGroup group, XPaletteColorRo
         role == XPaletteColorRole_NoRole)
         return;
     g = palette_normalize_group(group);
-    if (brush)
-        self->m_colors[g][role] = *brush;
-    else
-        self->m_colors[g][role] = XBrush_create();
+    /* 纹理池 copy/release 契约（B5 key=brushcontract）：本矩阵是**值语义**
+     * 容器（XPalette 随 XStyleOption 整体结构体拷贝，没有可挂的析构钩子
+     * ⇒ 析构侧 release 无法闭合），故对纹理画刷采用「XBrush_copy 记账 +
+     * XBrush_texturePoolPinBrush 钉住」：调色板及其任意值副本持有的纹理
+     * 条目免于 Trim 回收（不会退化），代价是该条目常驻（钉住不可撤销）。
+     * 生产调色板只存纯色刷（xpal_pack 及各主题初始化），零额外开销。 */
+    if (brush) {
+        XBrush_copy(&self->m_colors[g][role], brush);
+        (void)XBrush_texturePoolPinBrush(&self->m_colors[g][role]);
+    } else {
+        XBrush_deinit(&self->m_colors[g][role]);
+        XBrush_init(&self->m_colors[g][role]);
+    }
     self->m_resolveMask |= (uint64_t)1 << (unsigned)role;
 }
 

@@ -38,6 +38,8 @@ static void VX_completer_timerEvent(XObject* object, XTimerEvent* event);
 static void xc_defaultPopupDestroy(XCompleter* self);
 static XListWidget* xc_defaultPopupEnsure(XCompleter* self, XWidget* top);
 static const XString* xc_cellText(const XCompleter* self, int row);
+static void xc_widgetDestroyedSlot(XObject* receiver, XVarList* args);
+static void xc_popupDestroyedSlot(XObject* receiver, XVarList* args);
 
 /** @brief 发射带 XString* 参数的信号（无连接时释放参数，防泄漏）。 */
 static void xcompleter_emitTextSignal(XCompleter* self, size_t signal,
@@ -93,6 +95,13 @@ static bool xcompleter_matchText(const XCompleter* self,
     const XString* prefix;
     XChar_CaseSensitivity cs;
     if (!text) return false;
+    /* 对标 Qt QCompleter::setCompletionMode（util/qcompleter.cpp:1121-1138）：
+     * `d->proxy->setFiltered(mode != UnfilteredPopupCompletion);` ⇒
+     * **UnfilteredPopupCompletion 下代理不过滤**，弹层列出模型全部行。
+     * 此前本库三种模式同一条路径（恒按前缀过滤）⇒ 该枚举值是**死值**。 */
+    if (self->m_completionMode ==
+        XCompleterCompletionMode_UnfilteredPopupCompletion)
+        return true;
     if (!self->m_prefix) return true; /* 空前缀命中全部非空单元格（Qt 语义）。 */
     prefix = self->m_prefix;
     if (XString_size_base((const XContainer*)prefix) == 0)
@@ -209,6 +218,71 @@ static void xcompleter_applyCurrentRow(XCompleter* self, int row)
 }
 
 /** @brief 重建完成列表；命中首项变化时发射 highlighted 系列信号。 */
+/* ==================== 完成候选代理模型（C11） ==================== */
+
+XCLASS_DEFINE_BEGING(XCompleterProxyModel)
+XCLASS_DEFINE_EXTEND_END(XCompleterProxyModel, XAbstractItemModel)
+
+/** @brief 完成候选代理模型（对标 Qt QCompletionModel 的有界等价）。
+ *  @details Qt `QCompleter::completionModel()` 返回的 `d->proxy` 是过滤后
+ *           的候选模型（qcompleter.cpp:1792-1795）：行集 = 命中候选、
+ *           单列 = completionColumn、按过滤模式动态刷新。X 无通用代理层
+ *           ⇒ 本模型在 completer 内部按 m_matches 重建行集与单元格文本
+ *           （数据为副本，生命周期独立于源模型）；角色面仍受基类单值槽
+ *           限制（矩阵 setCompletionRole 行登记）。 */
+typedef struct XCompleterProxyModel
+{
+    XAbstractItemModel m_base; /**< 基类成员；必须是第一个。 */
+} XCompleterProxyModel;
+
+static void xcp_deinit(XCompleterProxyModel* self)
+{
+    if (!self) return;
+    XClass_Parent(XAbstractItemModel, EXClass_Deinit,
+                  void (*)(XAbstractItemModel*))(&self->m_base);
+}
+
+/* 命名必须与 XClassSetVtable(XCompleterProxyModel) 展开的符号一致。 */
+static XVtable* XCompleterProxyModel_class_init(void)
+{
+    XVTABLE_INIT_DEFAULT(XCompleterProxyModel)
+    XVTABLE_INHERIT_XCLASS(XAbstractItemModel);
+    XVTABLE_OVERLOAD_DEFAULT(EXClass_Deinit, xcp_deinit);
+    return XVTABLE_DEFAULT;
+}
+
+static XCompleterProxyModel* xcp_create(void)
+{
+    XCompleterProxyModel* self = (XCompleterProxyModel*)XMemory_malloc(
+        sizeof(*self), XCLASS_DEFAULT_MEMORY_TYPE);
+    if (!self) return NULL;
+    XAbstractItemModel_init(&self->m_base);
+    XClassSetVtable(self, XCompleterProxyModel);
+    Set_Class_Memory(self, XCLASS_DEFAULT_MEMORY_TYPE);
+    Set_Class_IsHeap(self, true);
+    return self;
+}
+
+/** @brief 把当前命中集同步到代理模型（行数 + 单列文本副本）。
+ *  @details 只在代理已创建时执行（completionModel() 首次调用后）；
+ *           rebuild 两个出口都调用，保证代理持有者无需重新取模型即可
+ *           看到最新候选（Qt 代理由自身信号驱动）。 */
+static void xcompleter_syncProxy(XCompleter* self)
+{
+    int n;
+    int i;
+    if (!self || !self->m_proxy) return;
+    n = XCompleter_completionCount(self);
+    XAbstractItemModel_setDimension((XAbstractItemModel*)self->m_proxy, n, 1);
+    for (i = 0; i < n; ++i) {
+        int* modelRow = self->m_matches
+            ? (int*)XVector_at_base(self->m_matches, i) : NULL;
+        const XString* text = modelRow ? xc_cellText(self, *modelRow) : NULL;
+        (void)XAbstractItemModel_setData((XAbstractItemModel*)self->m_proxy,
+                                         i, 0, text);
+    }
+}
+
 static void xcompleter_rebuild(XCompleter* self)
 {
     const XString* firstText;
@@ -234,14 +308,19 @@ static void xcompleter_rebuild(XCompleter* self)
 
     if (!self->m_model) {
         /* 无模型早退同样跳过了函数尾的备份释放，须在此补齐。 */
+        xcompleter_syncProxy(self);
         if (oldCompletion) XClassDelete((XClass*)oldCompletion);
         return;
     }
     rows = XAbstractItemModel_rowCount(self->m_model);
     firstText = NULL;
-    /* 排序模型 + StartsWith + 前缀非空：二分定位候选区间起点。 */
+    /* 排序模型 + StartsWith + 前缀非空：二分定位候选区间起点。
+     * **UnfilteredPopupCompletion 不过滤**（Qt：代理 setFiltered(false)，
+     * util/qcompleter.cpp:1121-1138）⇒ 此时不做二分定位，候选从第 0 行起。 */
     sorted = false;
-    if (self->m_prefix &&
+    if (self->m_completionMode !=
+            XCompleterCompletionMode_UnfilteredPopupCompletion &&
+        self->m_prefix &&
         XString_size_base((const XContainer*)self->m_prefix) > 0 &&
         self->m_filterMode == XCompleterFilterMode_StartsWith &&
         self->m_modelSorting != XCompleterModelSorting_UnsortedModel) {
@@ -278,6 +357,114 @@ static void xcompleter_rebuild(XCompleter* self)
     }
     if (oldCompletion)
         XClassDelete((XClass*)oldCompletion);
+    xcompleter_syncProxy(self);
+}
+
+/* ==================== 模型信号接线（对标 Qt QCompletionModel） ==================== */
+
+/**
+ * @brief 模型结构/数据变化槽：整体重建完成列表。
+ * @details 对标 Qt 6.8 `QCompletionModel::setSourceModel`（qcompleter.cpp:
+ *          146-168）连的 7 个模型信号——modelReset / layoutChanged /
+ *          rowsInserted / rowsRemoved / columnsInserted / columnsRemoved /
+ *          dataChanged，全部落到 `invalidate()`（qcompleter.cpp:378-382：
+ *          清引擎缓存 + 重过滤）。本库无代理模型缓存层，等价口径就是
+ *          `xcompleter_rebuild`（重算 m_matches/currentCompletion）。
+ *          Qt 对 rowsInserted 额外发 rowsAdded（:372-376）供弹层增量更新，
+ *          本库弹层由 complete() 全量同步，不另发。
+ * @param receiver 接收者（本补全器）；args 不使用（各信号载荷形状不同）。
+ */
+static void xcompleter_modelChangedSlot(XObject* receiver, XVarList* args)
+{
+    XCompleter* self = (XCompleter*)receiver;
+    XObject* sender = XObject_sender(receiver);
+
+    (void)args;
+    /* 只响应当前模型（换模型时旧连接若因任何原因残留，不得驱动新候选）。 */
+    if (!self || sender != (XObject*)self->m_model) return;
+    xcompleter_rebuild(self);
+}
+
+/**
+ * @brief 模型销毁槽：摘空借用指针并清候选（对标 Qt
+ *        `QCompletionModel::modelDestroyed`，qcompleter.cpp:366-370：
+ *        `setSourceModel(nullptr); invalidate();`）。
+ * @note  Qt 的源模型指针由 QAbstractProxyModel 持有并在 destroyed 时清空；
+ *        X 侧 m_model 是裸借用指针，必须在槽内**先置 NULL 再重建**，否则
+ *        rebuild 会读已释放模型。
+ */
+static void xcompleter_modelDestroyedSlot(XObject* receiver, XVarList* args)
+{
+    XCompleter* self = (XCompleter*)receiver;
+    XObject* sender = XObject_sender(receiver);
+
+    (void)args;
+    if (!self || sender != (XObject*)self->m_model) return;
+    self->m_model = NULL;
+    xcompleter_rebuild(self);
+}
+
+/** @brief 断开旧模型上的全部连接（换模型/析构前调用）。
+ *  @details 对标 Qt `QCompletionModel::setSourceModel` 开头的
+ *           `QObject::disconnect(sourceModel(), nullptr, this, nullptr)`
+ *           （qcompleter.cpp:146-147）：按「信号 + 接收者 + 槽」三元组逐条
+ *           断开 8 个连接（7 个模型信号 + destroyed）。destroyed 的信号
+ *           标识必须经 XSignal 取（直接调用会真的发射一次）。 */
+static void xcompleter_detachModelSignals(XCompleter* self)
+{
+    XObject* m;
+    if (!self || !self->m_model) return;
+    m = (XObject*)self->m_model;
+    XObject_disconnect(m, XSignal(XAbstractItemModel_modelReset_signal),
+                       (XObject*)self, xcompleter_modelChangedSlot);
+    XObject_disconnect(m, XSignal(XAbstractItemModel_layoutChanged_signal),
+                       (XObject*)self, xcompleter_modelChangedSlot);
+    XObject_disconnect(m, XSignal(XAbstractItemModel_rowsInserted_signal),
+                       (XObject*)self, xcompleter_modelChangedSlot);
+    XObject_disconnect(m, XSignal(XAbstractItemModel_rowsRemoved_signal),
+                       (XObject*)self, xcompleter_modelChangedSlot);
+    XObject_disconnect(m, XSignal(XAbstractItemModel_columnsInserted_signal),
+                       (XObject*)self, xcompleter_modelChangedSlot);
+    XObject_disconnect(m, XSignal(XAbstractItemModel_columnsRemoved_signal),
+                       (XObject*)self, xcompleter_modelChangedSlot);
+    XObject_disconnect(m, XSignal(XAbstractItemModel_dataChanged_signal),
+                       (XObject*)self, xcompleter_modelChangedSlot);
+    XObject_disconnect(m, XSignal(XObject_destroyed_signal),
+                       (XObject*)self, xcompleter_modelDestroyedSlot);
+}
+
+/** @brief 在新模型上挂 8 个连接（与 Qt 代理的 setSourceModel 同集合）。
+ *  @note  无模型不连；直连（同线程，与 Qt 默认 AutoConnection 在本场景
+ *         同效）。同模型重复 setModel 不会重连（见 XCompleter_setModel）。 */
+static void xcompleter_attachModelSignals(XCompleter* self)
+{
+    XObject* m;
+    if (!self || !self->m_model) return;
+    m = (XObject*)self->m_model;
+    XObject_connect(m, XSignal(XAbstractItemModel_modelReset_signal),
+                    (XObject*)self, xcompleter_modelChangedSlot,
+                    XConnectionType_Direct);
+    XObject_connect(m, XSignal(XAbstractItemModel_layoutChanged_signal),
+                    (XObject*)self, xcompleter_modelChangedSlot,
+                    XConnectionType_Direct);
+    XObject_connect(m, XSignal(XAbstractItemModel_rowsInserted_signal),
+                    (XObject*)self, xcompleter_modelChangedSlot,
+                    XConnectionType_Direct);
+    XObject_connect(m, XSignal(XAbstractItemModel_rowsRemoved_signal),
+                    (XObject*)self, xcompleter_modelChangedSlot,
+                    XConnectionType_Direct);
+    XObject_connect(m, XSignal(XAbstractItemModel_columnsInserted_signal),
+                    (XObject*)self, xcompleter_modelChangedSlot,
+                    XConnectionType_Direct);
+    XObject_connect(m, XSignal(XAbstractItemModel_columnsRemoved_signal),
+                    (XObject*)self, xcompleter_modelChangedSlot,
+                    XConnectionType_Direct);
+    XObject_connect(m, XSignal(XAbstractItemModel_dataChanged_signal),
+                    (XObject*)self, xcompleter_modelChangedSlot,
+                    XConnectionType_Direct);
+    XObject_connect(m, XSignal(XObject_destroyed_signal),
+                    (XObject*)self, xcompleter_modelDestroyedSlot,
+                    XConnectionType_Direct);
 }
 
 /* ==================== 生命周期与虚表 ==================== */
@@ -286,9 +473,36 @@ static void VX_completer_deinit(XCompleter* self)
 {
     if (!self) return;
     xc_completerStopGuard(self);
+    /* 摘模型信号链（接收者析构前显式断开 8 个连接；模型可能晚于本对象
+       存亡，m_model 仅借用、不释放）。 */
+    xcompleter_detachModelSignals(self);
+    self->m_model = NULL;
+    /* [2026-11-21] 摘补全宿主的 destroyed 自摘链。 */
+    if (self->m_widget) {
+        XObject_disconnect((XObject*)self->m_widget,
+                             XSignal(XObject_destroyed_signal),
+                             (XObject*)self, xc_widgetDestroyedSlot);
+        self->m_widget = NULL;
+    }
     /* 内部默认弹层归本类所有（对标 QCompleter 的 popup 为 QObject 子对象）：
      * 顶层窗口先亡时 destroyed 槽已把指针摘空，这里兜底释放存活弹层。 */
     xc_defaultPopupDestroy(self);
+    /* 外接弹层自 setPopup 起**归本类所有**（Qt：setPopup 接管 +
+     * QCompleterPrivate::~QCompleterPrivate 的 `delete popup`）：
+     * 先摘 destroyed 自摘链再删除，删除帧上槽不再回写本对象。 */
+    if (self->m_popup) {
+        XWidget* popup = self->m_popup;
+        self->m_popup = NULL;
+        XObject_disconnect((XObject*)popup,
+                           XSignal(XObject_destroyed_signal),
+                           (XObject*)self, xc_popupDestroyedSlot);
+        XClassDelete((XClass*)popup);
+    }
+    /* 完成候选代理模型归本类所有（C11）。 */
+    if (self->m_proxy) {
+        XClassDelete((XClass*)self->m_proxy);
+        self->m_proxy = NULL;
+    }
     if (self->m_prefix) {
         XClassDelete((XClass*)self->m_prefix);
         self->m_prefix = NULL;
@@ -304,12 +518,26 @@ static void VX_completer_deinit(XCompleter* self)
     XClass_Deinit_Parent(XObject, (XObject*)self);
 }
 
+/* 〔2026-11-21 开放〕pathFromIndex / splitPath 虚槽的基类缺省实现
+ * （定义在文件后段；Qt 对应物：qcompleter.h:107 / :108）。 */
+static XString* VXCompleter_pathFromIndex(const XCompleter* self, int row);
+static void VXCompleter_splitPath(const XCompleter* self, const XString* path,
+                                  XString** dirOut, XString** fileOut);
+
 XVtable* XCompleter_class_init(void)
 {
     XVTABLE_INIT_DEFAULT(XCompleter)
     XVTABLE_INHERIT_XCLASS(XObject);
     XVTABLE_OVERLOAD_DEFAULT(EXClass_Deinit, VX_completer_deinit);
     XVTABLE_OVERLOAD_DEFAULT(EXObject_TimerEvent, VX_completer_timerEvent);
+    /* 〔2026-11-21 开放〕pathFromIndex / splitPath 虚槽（对标 Qt 6.8 的两个
+       public virtual：qcompleter.h:107 / :108）。此前两者是普通函数、
+       不在虚表 ⇒ 派生补全器无法覆写（矩阵 §2 的能力面缺口）。缺省业务
+       挂表、分派入口走查槽；基类缺省行为与提槽前逐条等价。槽位号追加在
+       枚举末尾，既有槽位序不变。 */
+    XVTABLE_OVERLOAD_DEFAULT(EXCompleter_PathFromIndex,
+                             VXCompleter_pathFromIndex);
+    XVTABLE_OVERLOAD_DEFAULT(EXCompleter_SplitPath, VXCompleter_splitPath);
     return XVTABLE_DEFAULT;
 }
 
@@ -334,6 +562,7 @@ void XCompleter_init(XCompleter* self, XObject* parent)
     self->m_wrapAround = true; /* Qt 默认 true。 */
     self->m_popup = NULL;
     self->m_popupGuardTimer = XTIMER_INVALID_ID;
+    self->m_proxy = NULL;
     self->m_currentRow = -1;
     self->m_matches = XVector_Create(int);
 }
@@ -370,8 +599,23 @@ XCompleter* XCompleter_create_2_ex(XMemoryType memory,
 void XCompleter_setModel(XCompleter* self, XAbstractItemModel* model)
 {
     if (!self) return;
-    self->m_model = model;
-    xcompleter_rebuild(self);
+    /* 换模型：先断开旧模型的全部连接（对标 Qt QCompletionModel::
+       setSourceModel 的 `QObject::disconnect(sourceModel(), nullptr, this,
+       nullptr)`，qcompleter.cpp:146-147），再挂新模型的 8 个信号——旧模型
+       日后的结构/数据变化不得再驱动本补全器；随后重建候选。同模型重复
+       设置 = 完全空操作（对标 QCompleter::setModel 首句
+       `if (oldModel == model) return;`，qcompleter.cpp:1067-1068）：既不
+       重连也不重建——rebuild 会清完成列表、把当前行打回首命中行并按首项
+       变化重发 highlighted（本文件 :298/:306-307/:342-344/:346-356），
+       同模型重设等于丢调用方手工设置的高亮行。NULL→模型（构造路径
+       XCompleter_create_2_ex）、模型→NULL、换模型都走本分支照常重建；
+       NULL→NULL 与同模型同样早退（Qt 同款）。 */
+    if (self->m_model != model) {
+        xcompleter_detachModelSignals(self);
+        self->m_model = model;
+        xcompleter_attachModelSignals(self);
+        xcompleter_rebuild(self);
+    }
 }
 
 XAbstractItemModel* XCompleter_model(const XCompleter* self)
@@ -382,8 +626,32 @@ XAbstractItemModel* XCompleter_model(const XCompleter* self)
 void XCompleter_setCompletionMode(XCompleter* self,
                                   XCompleterCompletionMode mode)
 {
-    if (!self) return;
+    if (!self || self->m_completionMode == mode) return;
     self->m_completionMode = mode;
+    /* 对标 Qt QCompleter::setCompletionMode（util/qcompleter.cpp:1121-1138）：
+     * `d->proxy->setFiltered(mode != UnfilteredPopupCompletion);` ⇒ 改模式
+     * 会**立刻改变代理的过滤状态**（候选列表随之重算）。此前本库只存
+     * 模式、不触发重建 ⇒ 候选列表与 completionCount 仍是旧口径。 */
+    /* Inline 分支（同 Qt `d->popup->deleteLater(); d->popup = nullptr;`）：
+     * Inline 模式不再使用弹层 ⇒ 外接弹层与内部默认弹层都摘空并**延迟**
+     * 销毁（Qt 同款 deleteLater，避免在事件处理帧内同步销毁）。 */
+    if (mode == XCompleterCompletionMode_InlineCompletion) {
+        if (self->m_popup) {
+            XWidget* popup = self->m_popup;
+            self->m_popup = NULL;
+            XObject_disconnect((XObject*)popup,
+                               XSignal(XObject_destroyed_signal),
+                               (XObject*)self, xc_popupDestroyedSlot);
+            XObject_deleteLater((XObject*)popup);
+        }
+        if (self->m_defaultPopup) {
+            XListWidget* popup = self->m_defaultPopup;
+            self->m_defaultPopup = NULL;
+            xc_completerStopGuard(self);
+            XObject_deleteLater((XObject*)popup);
+        }
+    }
+    xcompleter_rebuild(self);
 }
 
 XCompleterCompletionMode XCompleter_completionMode(const XCompleter* self)
@@ -497,7 +765,13 @@ bool XCompleter_wrapAround(const XCompleter* self)
 void XCompleter_setMaxVisibleItems(XCompleter* self, int maxItems)
 {
     if (!self) return;
-    self->m_maxVisibleItems = maxItems < 0 ? 0 : maxItems;
+    /* 对标 Qt 6.8 QCompleter::setMaxVisibleItems（util/qcompleter.cpp:
+     * 1702-1711）：**负值被拒**（qWarning + 保留原值），X 侧无 qWarning
+     * ⇒ 静默保留原值。0 合法（Qt 弹层按 qMin(0, rowCount) ⇒ 空弹层）。
+     * 此前本库把负值钳成 0，而 0 在 Qt 口径下是「弹层空」⇒ 负值会
+     * 误清空弹层。 */
+    if (maxItems < 0) return;
+    self->m_maxVisibleItems = maxItems;
 }
 
 int XCompleter_maxVisibleItems(const XCompleter* self)
@@ -508,7 +782,23 @@ int XCompleter_maxVisibleItems(const XCompleter* self)
 void XCompleter_setWidget(XCompleter* self, XWidget* widget)
 {
     if (!self) return;
+    /* [2026-11-21 主线程 Qt 对齐] Qt 以 QPointer<QWidget> 持有补全宿主
+     * （qcompleter_p.h:47 `QPointer<QWidget> widget;`）⇒ 宿主先销毁时指针自动
+     * 置空；X 侧原为裸借用指针且无自摘 ⇒ 宿主销毁后 m_widget 悬垂，而
+     * 弹层定位/尺寸/高亮路径（.c:575/:595/:688/:887/:1070）都会解引用它
+     * ⇒ 用-after-free。现按本文件已有的「弹层销毁自摘」同款模式接线。 */
+    if (self->m_widget && self->m_widget != widget) {
+        XObject_disconnect((XObject*)self->m_widget,
+                             XSignal(XObject_destroyed_signal),
+                             (XObject*)self, xc_widgetDestroyedSlot);
+    }
     self->m_widget = widget;
+    if (widget) {
+        XObject_connect((XObject*)widget,
+                          XSignal(XObject_destroyed_signal),
+                          (XObject*)self, xc_widgetDestroyedSlot,
+                          XConnectionType_Direct);
+    }
 }
 
 XWidget* XCompleter_widget(const XCompleter* self)
@@ -519,13 +809,33 @@ XWidget* XCompleter_widget(const XCompleter* self)
 void XCompleter_setPopup(XCompleter* self, XWidget* popup)
 {
     if (!self) return;
+    /* 传入内部默认弹层 = 同值无操作（它本就归本类所有；对标 Qt
+     * setPopup(d->popup) 的 `if (popup == d->popup) return;`）。 */
+    if (popup && popup == (XWidget*)self->m_defaultPopup) return;
     if (popup == self->m_popup) return;
     /* 对标 QCompleter::setPopup（qcompleter.cpp:1206-1222）：替换弹层时
-       删除旧弹层。本库只拥有内部默认弹层：外接视图是借用指针（所有权
-       契约要求接管才带 _ref），只清指针；内部默认弹层在此释放，随后
-       popup() 会按 Qt 懒建新的默认弹层。 */
+       **删除旧弹层**（无论外接还是懒建默认）——Qt 对 d->popup 无条件
+       `delete`；随后新弹层归补全器（析构删除）。2026-11-23 C8 起撤销
+       原「外接视图借用不删」扩展。传 NULL 是 X 的显式清理扩展（Qt 侧
+       Q_ASSERT，release 下未定义）：同样删除被接管弹层并回落默认弹层。 */
+    if (self->m_popup) {
+        XWidget* old = self->m_popup;
+        self->m_popup = NULL;
+        XObject_disconnect((XObject*)old,
+                           XSignal(XObject_destroyed_signal),
+                           (XObject*)self, xc_popupDestroyedSlot);
+        XClassDelete((XClass*)old);
+    }
     if (popup) xc_defaultPopupDestroy(self);
     self->m_popup = popup;
+    if (popup) {
+        /* 外部先销毁（违反所有权契约）时自摘，避免补全器存活期解引用
+         * 悬垂弹层；正常路径由本类删除，删除前已摘链。 */
+        XObject_connect((XObject*)popup,
+                        XSignal(XObject_destroyed_signal),
+                        (XObject*)self, xc_popupDestroyedSlot,
+                        XConnectionType_Direct);
+    }
 }
 
 /* ==================== 补全结果（对标 QCompleter） ==================== */
@@ -793,8 +1103,7 @@ static void xc_defaultPopupSyncCurrentRow(XCompleter* self)
  *  顶层析构（本类不重复拥有），顶层先亡时必须清 m_defaultPopup 回
  *  指针，否则补全器存活期会触碰已释放弹层（反注册惯例对标 XMenu/
  *  XActionGroup 的动作 destroyed 自摘）。 */
-static void xc_defaultPopupDestroyedSlot(XObject* receiver, XVarList* args)
-{
+static void xc_defaultPopupDestroyedSlot(XObject* receiver, XVarList* args){
     XCompleter* self = (XCompleter*)receiver;
     XObject* sender = XObject_sender(receiver);
 
@@ -802,6 +1111,38 @@ static void xc_defaultPopupDestroyedSlot(XObject* receiver, XVarList* args)
     if (!self || sender != (XObject*)self->m_defaultPopup) return;
     self->m_defaultPopup = NULL;
     /* 弹层已亡：守护巡检立即停表（巡检只触存活弹层）。 */
+    xc_completerStopGuard(self);
+}
+
+/** @brief 外接弹层 destroyed 自摘槽。
+ *  @details 外接弹层自 setPopup 起归本类所有，正常路径由本类删除
+ *           （删除前先摘链）；若持有方违反契约先销毁，本槽把 m_popup
+ *           摘回 NULL，避免补全器后续路径解引用悬垂指针。 */
+static void xc_popupDestroyedSlot(XObject* receiver, XVarList* args){
+    XCompleter* self = (XCompleter*)receiver;
+    XObject* sender = XObject_sender(receiver);
+
+    (void)args;
+    if (!self || sender != (XObject*)self->m_popup) return;
+    self->m_popup = NULL;
+}
+
+/** @brief 补全宿主 destroyed 自摘槽（= Qt 的 QPointer<QWidget> 语义）。
+ * @details Qt 以 `QPointer<QWidget> widget;` 持有补全宿主
+ *          （qcompleter_p.h:47）⇒ 宿主先销毁时指针**自动置空**。
+ *          X 侧原为裸借用指针且无自摘 ⇒ 宿主销毁后 m_widget 悬垂，
+ *          而弹层定位/尺寸/高亮路径（.c:575/:595/:688/:887/:1070）都会
+ *          解引用它 ⇒ **用-after-free**。本槽在 destroyed 发射帧上清指针。
+ * @note 〔2026-11-21 主线程 Qt 对齐〕与本文件既有的「弹层销毁自摘」同款模式。 */
+static void xc_widgetDestroyedSlot(XObject* receiver, XVarList* args)
+{
+    XCompleter* self = (XCompleter*)receiver;
+    XObject* sender = XObject_sender(receiver);
+
+    (void)args;
+    if (!self || sender != (XObject*)self->m_widget) return;
+    self->m_widget = NULL;
+    /* 宿主已亡 ⇒ 弹层无处定位 ⇒ 停守护巡检并释放弹层（不静默留悬垂弹层）。 */
     xc_completerStopGuard(self);
 }
 
@@ -836,12 +1177,12 @@ static XListWidget* xc_defaultPopupEnsure(XCompleter* self, XWidget* top)
     list->m_owner = self;
     self->m_defaultPopup = &list->m_base;
     XObject_connect((XObject*)self->m_defaultPopup,
-                      (size_t)XListWidget_itemClicked_signal(NULL, 0),
+                      XSignal(XListWidget_itemClicked_signal),
                       (XObject*)self, xc_popupClickedSlot,
                       XConnectionType_Direct);
     /* 弹层销毁反注册：顶层窗口先析构时自摘回指针（防悬垂）。 */
     XObject_connect((XObject*)self->m_defaultPopup,
-                      (size_t)XObject_destroyed_signal(NULL),
+                      XSignal(XObject_destroyed_signal),
                       (XObject*)self, xc_defaultPopupDestroyedSlot,
                       XConnectionType_Direct);
     return self->m_defaultPopup;
@@ -865,11 +1206,13 @@ static void xc_defaultPopupDestroy(XCompleter* self)
  *           表达同一结果。 */
 static const XString* xc_cellText(const XCompleter* self, int row)
 {
+    /* [GAP-05] 按 self->m_completionRole 取数（不再硬门 Display/Edit）：
+     * 任意角色经模型 dataRole 查询——Display/Edit 走 m_cells 主通道，
+     * 其余角色走逐角色稀疏表（setItemData/dataRole 可写可读）。 */
     if (!self || !self->m_model) return NULL;
-    if (self->m_completionRole != 0 && self->m_completionRole != 2)
-        return NULL;
-    return XAbstractItemModel_data(self->m_model, row,
-                                   self->m_completionColumn);
+    return XAbstractItemModel_dataRole(self->m_model, row,
+                                       self->m_completionColumn,
+                                       self->m_completionRole);
 }
 
 /** @brief 默认弹层同步显示（rect 为编辑框局部定位矩形，NULL=编辑框几何）。 */
@@ -908,7 +1251,16 @@ static void xc_defaultPopupSyncRect(XCompleter* self, const XRect* rect)
     /* 重建后同步视觉当前行（重建把 m_currentRow 复位/推进到首命中，
        弹层高亮条随动——初始弹出即首项高亮，对标 Qt 弹层）。 */
     xc_defaultPopupSyncCurrentRow(self);
-    rows = count > 6 ? 6 : count;
+    /* 可见行数上限取 maxVisibleItems（对标 Qt 6.8 QCompleterPrivate::
+     * showPopup：`int h = (popup->sizeHintForRow(0) * qMin(maxVisibleItems,
+     * popup->model()->rowCount()) + 3) + 3;`（util/qcompleter.cpp:892））
+     * ——此前本库**写死 6 行**，⇒ maxVisibleItems 从不被消费（死开关，
+     * 2026-11-21「仅状态承载」形态审计查出）。Qt 缺省 7
+     * （util/qcompleter.cpp:796）⇒ 缺省弹层高度随之为 7 行；0 ⇒ 空弹层
+     * （qMin 口径）。行高沿用本库固定 24px（Qt 取 sizeHintForRow(0)，
+     * 本库列表无逐行 sizeHint 通道）。 */
+    rows = self->m_maxVisibleItems < count ? self->m_maxVisibleItems : count;
+    if (rows < 0) rows = 0;
     xc_editorTopOffset(self, &ex, &ey);
     if (rect && rect->width > 0 && rect->height > 0) {
         /* 对标 QCompleter::complete(const QRect&)：矩形有效时用其宽并把
@@ -998,11 +1350,27 @@ bool XCompleter_setCurrentRow(XCompleter* self, int row)
 
 XAbstractItemModel* XCompleter_completionModel(const XCompleter* self)
 {
-    /* XGui 无补全代理模型：返回底层模型借用（见头文件 @note）。 */
-    return self ? self->m_model : NULL;
+    XCompleter* mutableSelf = (XCompleter*)self;
+    if (!self) return NULL;
+    /* 对标 QCompleter::completionModel（qcompleter.cpp:1792-1795）：返回
+     * **过滤后的代理模型**（Qt 的 d->proxy），不是源模型。X 无通用代理层
+     * ⇒ 本类持有专用代理模型，按 m_matches 同步行集与单列文本（C11）。 */
+    if (!mutableSelf->m_proxy) {
+        mutableSelf->m_proxy = xcp_create();
+        if (!mutableSelf->m_proxy) return NULL;
+    }
+    xcompleter_syncProxy(mutableSelf);
+    return (XAbstractItemModel*)mutableSelf->m_proxy;
 }
 
-XString* XCompleter_pathFromIndex(const XCompleter* self, int row)
+/** @brief pathFromIndex 虚槽的基类缺省实现（对标 Qt 6.8
+ *         QCompleter::pathFromIndex(const QModelIndex&)，
+ *         qcompleter.h:107；实现 qcompleter.cpp:1809-1844）。
+ *  @details 语义与提槽前的公开实现**逐条等价**（本批只开「可覆写」
+ *           能力，不改任何既有语义）：取底层模型第 row 行、
+ *           completionColumn 列的单元格文本并返回其拷贝；无模型/
+ *           row<0/行号越界/单元格无文本时返回 NULL。 */
+static XString* VXCompleter_pathFromIndex(const XCompleter* self, int row)
 {
     const XString* cell;
     if (!self || !self->m_model || row < 0) return NULL;
@@ -1012,8 +1380,32 @@ XString* XCompleter_pathFromIndex(const XCompleter* self, int row)
     return XString_create_copy(cell);
 }
 
-void XCompleter_splitPath(const XCompleter* self, const XString* path,
-                          XString** dirOut, XString** fileOut)
+/** @brief pathFromIndex 对外入口：按虚表槽分派（对标 Qt 的 virtual
+ *         pathFromIndex，qcompleter.h:107）。
+ *  @details 派生补全器覆写 `EXCompleter_PathFromIndex` 槽后，本入口
+ *           转发到派生实现；未覆写（或槽未挂表）时走基类缺省
+ *           `VXCompleter_pathFromIndex`（与提槽前逐条等价）。
+ *  @note    NULL 自对象沿用提槽前的**静默**返回 NULL（不改既有语义）。 */
+XString* XCompleter_pathFromIndex(const XCompleter* self, int row)
+{
+    if (!self || !XClassGetVtable((XClass*)self)) return NULL;
+    if (!XClassGetVirtualFunc(self, EXCompleter_PathFromIndex, XString*))
+        return VXCompleter_pathFromIndex(self, row);
+    return XClassGetVirtualFunc(self, EXCompleter_PathFromIndex,
+                                XString* (*)(const XCompleter*, int))(self,
+                                                                       row);
+}
+
+/** @brief splitPath 虚槽的基类缺省实现（对标 Qt 6.8
+ *         QCompleter::splitPath(const QString&)，qcompleter.h:108；实现
+ *         qcompleter.cpp:1858-1891）。
+ *  @details 语义与提槽前的公开实现**逐条等价**：按 POSIX 分隔符 '/'
+ *           拆成 (目录, 文件名)——最后一个 '/' 之前的全部字节为目录
+ *           （不含分隔符），之后为文件名；无 '/' 时目录为空串、文件名为
+ *           整个路径；以 '/' 结尾时文件名为空串；两个输出均为**新建**
+ *           XString（调用方拥有并负责 XClassDelete）。 */
+static void VXCompleter_splitPath(const XCompleter* self, const XString* path,
+                                  XString** dirOut, XString** fileOut)
 {
     const char* utf8;
     size_t len;
@@ -1040,6 +1432,26 @@ void XCompleter_splitPath(const XCompleter* self, const XString* path,
         *dirOut = xcompleter_subStringUtf8(utf8, 0, dirLen);
     if (fileOut)
         *fileOut = xcompleter_subStringUtf8(utf8, fileStart, len - fileStart);
+}
+
+/** @brief splitPath 对外入口：按虚表槽分派（对标 Qt 的 virtual
+ *         splitPath，qcompleter.h:108）。
+ *  @details 派生补全器覆写 `EXCompleter_SplitPath` 槽后，本入口转发到
+ *           派生实现；未覆写（或槽未挂表）时走基类缺省
+ *           `VXCompleter_splitPath`（与提槽前逐条等价）。
+ *  @note    NULL 自对象沿用提槽前的**静默**语义（缺省实现不依赖 self，
+ *           仍照常给出拆分结果，不改既有语义）。 */
+void XCompleter_splitPath(const XCompleter* self, const XString* path,
+                          XString** dirOut, XString** fileOut)
+{
+    if (!self || !XClassGetVtable((XClass*)self))
+        return VXCompleter_splitPath(self, path, dirOut, fileOut);
+    if (!XClassGetVirtualFunc(self, EXCompleter_SplitPath, void*))
+        return VXCompleter_splitPath(self, path, dirOut, fileOut);
+    XClassGetVirtualFunc(self, EXCompleter_SplitPath,
+                         void (*)(const XCompleter*, const XString*,
+                                  XString**, XString**))(self, path, dirOut,
+                                                        fileOut);
 }
 
 void XCompleter_splitPath_2(const XCompleter* self, const char* path,

@@ -17,9 +17,9 @@
  *                L 级 7% 吃不下中心留白，真机不可识）+ reserved_blank
  *                中心预留空白（边长按二维码模块数的 22% 取偶），图片
  *                等比缩放到预留区后贴到预览图中心；
- *              - 保存：「保存 PNG…」优先 XFileDialog_getSaveFileName_2
- *                （桌面有对话框环境；XGUI_QRCODE_NOSAVE_DIALOG=1 跳过），
- *                对话框取消或被跳过时落 qrcode_demo.png。保存直接用
+ *              - 保存：「保存 PNG…」非阻塞打开 XFileDialog（实例 +
+ *                XFileDialog_open_2；XGUI_QRCODE_NOSAVE_DIALOG=0 跳过），
+ *                取消/关闭或被跳过时落 qrcode_demo.png。保存直接用
  *                合成预览的 XImage（m_lastPreview，XImage_save_2 落盘）
  *                ——绝不经 XLabel_pixmap→XPixmap_toImage 往返：该链路
  *                实测搅乱像素行（2026-10-08 cv2 解码对照实证，图形库
@@ -126,6 +126,10 @@ static struct
     XPushButton* m_saveBtn;        /**< 保存 PNG…按钮。 */
     XLabel*      m_statusLabel;    /**< 操作结果行。 */
 
+    /* ---- 文件对话框（非阻塞 open_2；惰性创建、常驻复用） ---- */
+    XFileDialog* m_logoDlg;        /**< 内嵌图选择对话框。 */
+    XFileDialog* m_saveDlg;        /**< 保存 PNG 对话框。 */
+
     /* ---- 状态缓存 ---- */
     char         m_logoPath[512];  /**< 已选图片路径（内嵌源）。 */
     bool         m_hasLogo;        /**< 已选择有效图片且开关已勾选。 */
@@ -148,6 +152,7 @@ static struct
 static void qr_set_status(const char* text);
 static bool qr_generate(void);
 static int  qr_reservedBlankModules(int size);
+static void qr_saveToPath(const char* target);
 
 /* ==================== 内部工具 ==================== */
 
@@ -471,48 +476,94 @@ static void qr_logoToggledSlot(XObject* sender, XVarList* args)
     qr_generate();
 }
 
-/** @brief 选择内嵌图片：文件对话框（模态便捷函数；取消不改现状）。 */
-static void qr_logoPickSlot(XObject* sender, XVarList* args)
+/** @brief 惰性创建内嵌图选择对话框（非阻塞 open_2；常驻复用）。 */
+static XFileDialog* qr_ensureLogoDialog(void)
 {
-    XString* file;
-    const char* path;
-    (void)sender; (void)args;
-    file = XFileDialog_getOpenFileName_2(
-        s_qr.m_root, "\xE9\x80\x89\xE6\x8B\xA9\xE5\x86\x85\xE5\xB5\x8C"
-                     "\xE5\x9B\xBE\xE7\x89\x87", /* 选择内嵌图片 */
-        ".",
+    XFileDialog* dlg;
+    XString* text;
+    if (s_qr.m_logoDlg)
+        return s_qr.m_logoDlg;
+    dlg = XFileDialog_create(s_qr.m_root, 0);
+    if (!dlg)
+        return NULL;
+    /* 与旧静态 getOpenFileName_2 同参（标题/目录/过滤器），只把显示
+     * 路径换成 open_2 非阻塞（选择结果经 fileSelected 槽回传）。 */
+    XFileDialog_setFileMode(dlg, XFileDialog_ExistingFile);
+    XFileDialog_setAcceptMode(dlg, XFileDialog_AcceptOpen);
+    text = XString_create_utf8(
         "\xE5\x9B\xBE\xE7\x89\x87\xE6\x96\x87\xE4\xBB\xB6 "
         "(*.bmp *.png *.jpg *.jpeg *.gif *.ppm);;"
-        "\xE6\x89\x80\xE6\x9C\x89\xE6\x96\x87\xE4\xBB\xB6 (*)",
+        "\xE6\x89\x80\xE6\x9C\x89\xE6\x96\x87\xE4\xBB\xB6 (*)");
         /* 图片文件 (*.bmp *.png *.jpg *.jpeg *.gif *.ppm);;所有文件 (*) */
-        NULL);
-    path = (file && XString_toUtf8(file)) ? XString_toUtf8(file) : NULL;
-    if (path && path[0]) {
-        snprintf(s_qr.m_logoPath, sizeof(s_qr.m_logoPath), "%s", path);
-        s_qr.m_hasLogo = true;
-        if (s_qr.m_logoCheck)
-            XAbstractButton_setChecked((XAbstractButton*)s_qr.m_logoCheck,
-                                       true);
-        if (s_qr.m_logoPathLabel) {
-            char buf[224];
-            snprintf(buf, sizeof(buf),
-                     "\xE5\x86\x85\xE5\xB5\x8C\xE5\x9B\xBE\xEF\xBC\x9A%s",
-                     s_qr.m_logoPath); /* 内嵌图：%s */
-            XLabel_setText_2(s_qr.m_logoPathLabel, buf);
-        }
-        qr_generate();
+    if (text) {
+        XFileDialog_setNameFilter(dlg, text);
+        XClassDelete((XClass*)text); /* setter 深拷贝。 */
     }
-    if (file)
-        XClassDelete((XClass*)file);
+    text = XString_create_utf8("\xE9\x80\x89\xE6\x8B\xA9\xE5\x86\x85"
+                               "\xE5\xB5\x8C\xE5\x9B\xBE\xE7\x89\x87");
+                               /* 选择内嵌图片 */
+    if (text) {
+        XWidget_setWindowTitle((XWidget*)dlg, text);
+        XClassDelete((XClass*)text);
+    }
+    text = XString_create_utf8(".");
+    if (text) {
+        XFileDialog_setDirectory(dlg, text);
+        XClassDelete((XClass*)text);
+    }
+    s_qr.m_logoDlg = dlg;
+    return dlg;
 }
 
-/** @brief 保存当前预览为 PNG。 */
-static void qr_saveSlot(XObject* sender, XVarList* args)
+/** @brief 内嵌图选择完成 → 更新路径/勾选/标签并重生成（open_2 收口）。
+ *  @details args 首参为 fileSelected(XString*) 载荷副本，仅本回调内有效；
+ *           取消/关闭不发射 fileSelected，不改现状。 */
+static void qr_logoSelectedSlot(XObject* receiver, XVarList* args)
 {
-    bool ok = false;
-    char path[600];
-    const char* target = NULL;
+    const char* path = NULL;
+    (void)receiver;
+    if (args) {
+        XVarList_args_1(args, XString*, file);
+        if (file && XString_toUtf8(file))
+            path = XString_toUtf8(file);
+    }
+    if (!path || !path[0])
+        return;
+    snprintf(s_qr.m_logoPath, sizeof(s_qr.m_logoPath), "%s", path);
+    s_qr.m_hasLogo = true;
+    if (s_qr.m_logoCheck)
+        XAbstractButton_setChecked((XAbstractButton*)s_qr.m_logoCheck, true);
+    if (s_qr.m_logoPathLabel) {
+        char buf[224];
+        snprintf(buf, sizeof(buf),
+                 "\xE5\x86\x85\xE5\xB5\x8C\xE5\x9B\xBE\xEF\xBC\x9A%s",
+                 s_qr.m_logoPath); /* 内嵌图：%s */
+        XLabel_setText_2(s_qr.m_logoPathLabel, buf);
+    }
+    qr_generate();
+}
+
+/** @brief 选择内嵌图片：文件对话框（非阻塞 open_2；取消不改现状）。 */
+static void qr_logoPickSlot(XObject* sender, XVarList* args)
+{
+    XFileDialog* dlg;
     (void)sender; (void)args;
+    dlg = qr_ensureLogoDialog();
+    if (!dlg)
+        return;
+    XFileDialog_open_2(dlg, (XObject*)dlg, qr_logoSelectedSlot, false);
+    qr_set_status("\xE9\x80\x89\xE6\x8B\xA9\xE5\x86\x85\xE5\xB5\x8C"
+                  "\xE5\x9B\xBE\xE7\x89\x87\xEF\xBC\x9A\xE5\xB7\xB2"
+                  "\xE6\x89\x93\xE5\xBC\x80\xE6\x96\x87\xE4\xBB\xB6"
+                  "\xE5\xAF\xB9\xE8\xAF\x9D\xE6\xA1\x86");
+                  /* 选择内嵌图片：已打开文件对话框 */
+}
+
+/** @brief 把当前预览按 PNG 落盘（target 为空回落 qrcode_demo.png）。 */
+static void qr_saveToPath(const char* target)
+{
+    bool ok;
+    char path[600];
     /* 保存直接用合成好的 m_lastPreview XImage——XLabel_pixmap→
        XPixmap_toImage 往返实测搅乱像素行（2026-10-08，图形库待查），
        绝不经 pixmap 转换。 */
@@ -522,21 +573,7 @@ static void qr_saveSlot(XObject* sender, XVarList* args)
                       /* 尚未生成二维码 */
         return;
     }
-    {
-        const char* noDialog = XSystem_environment("XGUI_QRCODE_NOSAVE_DIALOG");
-        if (!noDialog || !noDialog[0] || strcmp(noDialog, "0") != 0) {
-            XString* file = XFileDialog_getSaveFileName_2(
-                s_qr.m_root, "\xE4\xBF\x9D\xE5\xAD\x98\xE4\xBA\x8C\xE7\xBB"
-                             "\xB4\xE7\xA0\x81", /* 保存二维码 */
-                ".", "PNG \xE5\x9B\xBE\xE7\x89\x87 (*.png)", /* PNG 图片 */
-                NULL);
-            if (file && XString_toUtf8(file) && XString_toUtf8(file)[0])
-                target = XString_toUtf8(file);
-            if (file)
-                XClassDelete((XClass*)file);
-        }
-    }
-    if (!target)
+    if (!target || !target[0])
         target = "qrcode_demo.png";
     snprintf(path, sizeof(path), "%s", target);
     /* 手输无后缀时补 .png（仍按 PNG 编码落盘）。 */
@@ -559,6 +596,94 @@ static void qr_saveSlot(XObject* sender, XVarList* args)
                                        path);
                       /* 保存失败：%s */
         qr_set_status(buf);
+    }
+}
+
+/** @brief 保存对话框取消/关闭 → 沿用旧阻塞路径的「取消落缺省名」口径。 */
+static void qr_saveRejectedSlot(XObject* receiver, XVarList* args)
+{
+    (void)receiver; (void)args;
+    qr_saveToPath(NULL);
+}
+
+/** @brief 保存对话框选中路径 → 落盘（open_2 收口）。 */
+static void qr_saveSelectedSlot(XObject* receiver, XVarList* args)
+{
+    const char* path = NULL;
+    (void)receiver;
+    if (args) {
+        XVarList_args_1(args, XString*, file);
+        if (file && XString_toUtf8(file))
+            path = XString_toUtf8(file);
+    }
+    qr_saveToPath(path);
+}
+
+/** @brief 惰性创建保存对话框（非阻塞 open_2；常驻复用）。 */
+static XFileDialog* qr_ensureSaveDialog(void)
+{
+    XFileDialog* dlg;
+    XString* text;
+    if (s_qr.m_saveDlg)
+        return s_qr.m_saveDlg;
+    dlg = XFileDialog_create(s_qr.m_root, 0);
+    if (!dlg)
+        return NULL;
+    /* 与旧静态 getSaveFileName_2 同参（标题/目录/过滤器）。 */
+    XFileDialog_setFileMode(dlg, XFileDialog_AnyFile);
+    XFileDialog_setAcceptMode(dlg, XFileDialog_AcceptSave);
+    text = XString_create_utf8("PNG \xE5\x9B\xBE\xE7\x89\x87 (*.png)");
+                                             /* PNG 图片 (*.png) */
+    if (text) {
+        XFileDialog_setNameFilter(dlg, text);
+        XClassDelete((XClass*)text);
+    }
+    text = XString_create_utf8("\xE4\xBF\x9D\xE5\xAD\x98\xE4\xBA\x8C"
+                               "\xE7\xBB\xB4\xE7\xA0\x81");
+                               /* 保存二维码 */
+    if (text) {
+        XWidget_setWindowTitle((XWidget*)dlg, text);
+        XClassDelete((XClass*)text);
+    }
+    text = XString_create_utf8(".");
+    if (text) {
+        XFileDialog_setDirectory(dlg, text);
+        XClassDelete((XClass*)text);
+    }
+    /* 取消/关闭落缺省名：与旧阻塞路径 target==NULL 的既有行为一致。 */
+    XObject_connect((XObject*)dlg, (size_t)XDialog_rejected_signal(NULL),
+                    (XObject*)dlg, qr_saveRejectedSlot,
+                    XConnectionType_Direct);
+    s_qr.m_saveDlg = dlg;
+    return dlg;
+}
+
+/** @brief 保存当前预览为 PNG（对话框取消/跳过时落 qrcode_demo.png）。 */
+static void qr_saveSlot(XObject* sender, XVarList* args)
+{
+    const char* noDialog;
+    (void)sender; (void)args;
+    if (!s_qr.m_previewLabel || XImage_isNull(&s_qr.m_lastPreview)) {
+        qr_set_status("\xE5\xB0\x9A\xE6\x9C\xAA\xE7\x94\x9F\xE6\x88\x90"
+                      "\xE4\xBA\x8C\xE7\xBB\xB4\xE7\xA0\x81");
+                      /* 尚未生成二维码 */
+        return;
+    }
+    /* 旧口径：环境变量显式置 "0" 时跳过对话框直接落缺省名。 */
+    noDialog = XSystem_environment("XGUI_QRCODE_NOSAVE_DIALOG");
+    if (noDialog && noDialog[0] && strcmp(noDialog, "0") == 0) {
+        qr_saveToPath(NULL);
+        return;
+    }
+    {
+        XFileDialog* dlg = qr_ensureSaveDialog();
+        if (!dlg)
+            return;
+        XFileDialog_open_2(dlg, (XObject*)dlg, qr_saveSelectedSlot, false);
+        qr_set_status("\xE4\xBF\x9D\xE5\xAD\x98 PNG\xEF\xBC\x9A\xE5\xB7"
+                      "\xB2\xE6\x89\x93\xE5\xBC\x80\xE6\x96\x87\xE4\xBB"
+                      "\xB6\xE5\xAF\xB9\xE8\xAF\x9D\xE6\xA1\x86");
+                      /* 保存 PNG：已打开文件对话框 */
     }
 }
 

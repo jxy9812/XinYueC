@@ -337,24 +337,21 @@ int XPixmap_height(const XPixmap* self)
     return (self && self->m_data) ? XImage_height(&self->m_data->m_image) : 0;
 }
 
-void XPixmap_size(const XPixmap* self, XSize* out)
+XSize XPixmap_size(const XPixmap* self)
 {
-    if (out)
-    {
-        out->width = XPixmap_width(self);
-        out->height = XPixmap_height(self);
-    }
+    /* [按值返回 2026-11-25] 原 void(self, XSize* out)：NULL 自守卫口径
+     * （宽/高取 XPixmap_width/height）逐值不变。 */
+    XSize out;
+    XSize_init(&out, XPixmap_width(self), XPixmap_height(self));
+    return out;
 }
 
-void XPixmap_rect(const XPixmap* self, XRect* out)
+XRect XPixmap_rect(const XPixmap* self)
 {
-    if (out)
-    {
-        out->x = 0;
-        out->y = 0;
-        out->width = XPixmap_width(self);
-        out->height = XPixmap_height(self);
-    }
+    /* [按值返回 2026-11-25] 原 void(self, XRect* out)：原点恒 (0,0)。 */
+    XRect out;
+    XRect_init(&out, 0, 0, XPixmap_width(self), XPixmap_height(self));
+    return out;
 }
 
 int XPixmap_depth(const XPixmap* self)

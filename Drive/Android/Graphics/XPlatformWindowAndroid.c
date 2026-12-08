@@ -2497,6 +2497,15 @@ bool XPlatformNativeWindow_setTitle(XWindow* window, const XString* title)
     return true;
 }
 
+bool XPlatformNativeWindow_setWindowIconText(XWindow* window,
+                                             const XString* iconText)
+{
+    /* 安卓无 EWMH/任务栏图标文本概念（Qt 非 xcb 构建对
+       setWindowIconText 同样 no-op，qwidget.cpp:6080-6092）。 */
+    (void)window; (void)iconText;
+    return false;
+}
+
 bool XPlatformNativeWindow_setIcon(XWindow* window, const XIcon* icon)
 {
     /* 安卓无运行期窗口图标通道（NativeActivity surface 无 WM 概念）：

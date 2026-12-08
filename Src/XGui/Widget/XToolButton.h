@@ -4,8 +4,9 @@
  * @details    XToolButton 继承 XAbstractButton，实现 QToolButton 的核心
  *             语义：
  *             - 默认动作：defaultAction/setDefaultAction，与 XAction
- *               双向联动（图标/文本/可选中/选中/启用镜像，点击触发动作，
- *               动作 triggered 转发为按钮 triggered(XAction*)）；
+ *               双向联动（图标/文本/可选中/选中/启用镜像，点击触发动作）；
+ *               按钮动作列表中的任意动作 triggered 都转发为按钮
+ *               triggered(XAction*)（qtoolbutton.cpp:430-445/486-491）；
  *             - 外观：toolButtonStyle（IconOnly/TextOnly/TextBesideIcon/
  *               TextUnderIcon/FollowStyle）、autoRaise、arrowType；
  *             - 菜单：menu/setMenu、popupMode/showMenu（弹出 XMenu）；
@@ -133,6 +134,13 @@ typedef struct XToolButton
     uint8_t m_arrowType;     /**< 箭头类型。 */
     uint8_t m_popupMode;     /**< 菜单弹出模式。 */
     bool            m_autoRaise;          /**< 是否自动凸起（对标 QToolButton::autoRaise）。 */
+    /** [2026-11-22 矩阵 2536] 已挂接 triggered 转发的动作集合（尾部追加）。
+     *  对齐 Qt 6.8 QToolButton::actionEvent 在 ActionAdded 时对**任意**
+     *  加入按钮的动作连接 triggered（qtoolbutton.cpp:430-445）；元素为
+     *  借用 XAction*，容器归按钮所有、惰性创建。X 的 ACTION_ADDED/
+     *  ACTION_REMOVED 事件无动作载荷，靠本集合与 XWidget_actions 做差集
+     *  决定连接/断开。 */
+    XVector*        m_triggeredActions;
 } XToolButton;
 
 /* ==================== 类初始化与生命周期 ==================== */
@@ -201,11 +209,15 @@ XAction* XToolButton_defaultAction(const XToolButton* self);
  *             镜像到按钮（qtoolbutton.cpp:922-955），按钮点击触发动作；
  *             动作变化（changed/toggled/enabledChanged）同步刷新按钮，
  *             动作销毁自动解绑。设置新动作会解除旧动作连接。
+ *             动作尚未在按钮动作列表中时先加入（qtoolbutton.cpp:923-924
+ *             `if (!actions().contains(action)) addAction(action);`）；
+ *             加入为**借用**，按钮不取得动作所有权。
  *             动作**带菜单且按钮原先没有菜单**时自动切
  *             `popupMode = MenuButtonPopup`（qtoolbutton.cpp:941-947）。
- * @note       `font` 镜像不做（XAction 无字体 API）；文本源由 text 改为
- *             iconText 属可见变化：只设 iconText 的动作，按钮标题取
- *             iconText（对齐 Qt）。
+ * @note       `font` 镜像已按 Qt 落地（XAction 增 setFont/font/isFontSet，
+ *             2026-11-26 S 批；仅在 action 显式设过字体时覆盖按钮字体）；
+ *             文本源由 text 改为 iconText 属可见变化：只设 iconText 的动作，
+ *             按钮标题取 iconText（对齐 Qt）。
  * @param      self 待修改的按钮对象；可为 NULL，NULL 时不执行操作。
  * @param      action 目标动作借用指针；可为 NULL 表示解除关联。
  * @return     无返回值。
@@ -331,7 +343,13 @@ void XToolButton_showMenu(XToolButton* self);
 
 /**
  * @brief      发射 triggered(XAction*) 信号（对标 QToolButton::triggered）。
- * @details    默认动作被触发（含按钮点击触发）时转发。
+ * @details    按钮动作列表中的**任一**动作被触发时转发（不限于默认动作）：
+ *             对标 Qt 6.8 `QToolButton::actionEvent` 在 `ActionAdded` 时对
+ *             每个加入按钮的动作连接 `QAction::triggered`
+ *             （qtoolbutton.cpp:430-445），`onActionTriggered` 再
+ *             `emit q->triggered(action)`（qtoolbutton.cpp:486-491）。
+ *             默认动作因 setDefaultAction 会加入动作列表（qtoolbutton.cpp:
+ *             923-924），同样走这条转发。
  * @param      self 发射信号的按钮对象；可为 NULL。
  * @param      action 被触发的动作借用指针。
  * @return     不透明的 triggered 信号标识。

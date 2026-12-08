@@ -38,6 +38,7 @@ bld/
 out/
 build/
 bin/
+bin-asan-night/
 bin-fbdev/
 bin-fbdev-asan/
 bin-release/
@@ -645,3 +646,8 @@ HighSpeedFilter/verify/tmp/
 hsf_data.db
 hsf_data.db-shm
 hsf_data.db-wal
+
+# 测试运行产物（XExcelTest.c:607 落盘的工作簿、调试诊断输出）
+xexcel_office_inspection.xlsx
+.b1_diag*.txt
+.b1_tmp_diag.txt

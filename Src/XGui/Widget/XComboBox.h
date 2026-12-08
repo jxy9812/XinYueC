@@ -113,15 +113,24 @@ typedef enum XComboBoxSizeAdjustPolicy
  * @details 取值来源 /usr/include/x86_64-linux-gnu/qt6/QtCore/qnamespace.h
  *          :1530-1542（Qt 6.8.0 实测）。`XComboBox_findText_3` /
  *          `XComboBox_findData_3` 消费本组标志。
- *          **Qt 6.8 实测行为**（本机 Qt 6.8.0 + offscreen 探针）：
+ *          **Qt 6.8 行为**（本机 Qt 6.8.0 + offscreen 探针；正则/通配维度
+ *          另对齐 QAbstractItemModel::match 原文 qabstractitemmodel.cpp:
+ *          2513-2600）：
  *          - `MatchExactly` 走 QVariant/QString 相等比较，**恒大小写敏感**
  *            （`Qt::MatchExactly` 不带 `MatchCaseSensitive` 时 "RED"
  *            仍不命中 "red"，探针 findData= -1）；
  *          - `MatchContains`/`MatchStartsWith`/`MatchEndsWith` 缺省
  *            大小写不敏感，带 `MatchCaseSensitive` 后敏感；
- *          - `MatchRegularExpression`/`MatchWildcard` 本库无正则/通配
- *            引擎（Qt 的 QRegularExpression / QRegExp 体系未建），实现
- *            返回 -1（不静默当归一字符串比较）。
+ *          - `MatchRegularExpression`：模式不自动锚定，等价 Qt 的
+ *            `QString::contains(QRegularExpression)`（子串搜索）；缺省
+ *            不敏感、带 `MatchCaseSensitive` 敏感；
+ *          - `MatchWildcard`：等价 Qt 6.8 的
+ *            `wildcardToRegularExpression(value, NonPathWildcardConversion)`
+ *            （自带首尾锚点 ⇒ **整串匹配**），缺省不敏感、带
+ *            `MatchCaseSensitive` 敏感。
+ *          两个分支复用框架 `XRegularExpression`；模式无效（编译失败）
+ *          时 fail-closed：findText/findData 返回 -1，不崩、不静默降级
+ *          为字符串比较。
  */
 typedef enum XComboBoxMatchFlag
 {
@@ -129,8 +138,8 @@ typedef enum XComboBoxMatchFlag
     XComboBoxMatchContains = 1,           /**< 包含（对标 MatchContains）。 */
     XComboBoxMatchStartsWith = 2,         /**< 前缀（对标 MatchStartsWith）。 */
     XComboBoxMatchEndsWith = 3,           /**< 后缀（对标 MatchEndsWith）。 */
-    XComboBoxMatchRegularExpression = 4,  /**< 正则（无引擎，返回 -1；对标 MatchRegularExpression）。 */
-    XComboBoxMatchWildcard = 5,           /**< 通配（无引擎，返回 -1；对标 MatchWildcard）。 */
+    XComboBoxMatchRegularExpression = 4,  /**< 正则（XRegularExpression 引擎；对标 MatchRegularExpression）。 */
+    XComboBoxMatchWildcard = 5,           /**< 通配（NonPath 整串匹配；对标 MatchWildcard）。 */
     XComboBoxMatchFixedString = 8,        /**< 固定字符串（对标 MatchFixedString）。 */
     XComboBoxMatchTypeMask = 0x0F,        /**< 匹配类型掩码（对标 MatchTypeMask）。 */
     XComboBoxMatchCaseSensitive = 16,     /**< 大小写敏感（对标 MatchCaseSensitive）。 */
@@ -266,6 +275,19 @@ typedef struct XComboBox
                                             自设的类型化校验器与之不同 ⇒ 不碰，
                                             避免 setLineEdit 静默清掉外部配置。
                                             init 显式清零。 */
+    uint32_t m_hoverSubControl;        /**< §B3 尾部追加（init 显式清零）：当前
+                                            悬停子控件（XStyleSC_ComboBox* 位；
+                                            0=无）。由悬停事件族
+                                            （HoverEnter/Leave/Move，Qt
+                                            QComboBox::event 同口径）经
+                                            XComboBox_updateHoverControl 命中
+                                            测试写入（ENTER/MOUSE_MOVE 为兜底
+                                            路径）；绘制时原样落进
+                                            XStyleOption::m_hoverSubControl
+                                            （对标 QComboBox::initStyleOption 的
+                                            `option->activeSubControls =
+                                            d->hoverControl`，qcombobox.cpp:
+                                            1248 + newHoverControl :306-316）。 */
 } XComboBox;
 
 /* ==================== 生命周期 ==================== */
@@ -286,6 +308,42 @@ void XComboBox_init(XComboBox* self, XWidget* parent, XWidgetFlags flags);
  * @return 返回对象指针；无效时返回 NULL。
  */
 XComboBox* XComboBox_create_ex(XMemoryType memory, XWidget* parent, XWidgetFlags flags);
+
+/* ==================== 悬停子控件（§B3；控件本地坐标） ==================== */
+
+/**
+ * @brief 按控件本地坐标刷新悬停子控件（enter/leave/move 的内部入口）。
+ * @details 对标 QComboBoxPrivate::newHoverControl / updateHoverControl
+ *          （qcombobox.cpp:288-316）：命中结果写 m_hoverSubControl，
+ *          变化时标脏自矩形（Qt 的 `if (lastHoverControl !=
+ *          newHoverControl(pos) && doesHover) { q->update(lastHoverRect);
+ *          q->update(hoverRect); }`）。
+ *          命中口径（与 xcs_drawComboBox 的实绘几何同源）：
+ *          - 右端 16px 整列 ⇒ XStyleSC_ComboBoxArrow；
+ *          - 其余区域（非可编辑）⇒ XStyleSC_ComboBoxEditField；可编辑
+ *            组合框的编辑区由内嵌行编辑承载，Qt 的可编辑分支不画编辑区
+ *            悬停 ⇒ 记 0；
+ *          - 坐标越界 ⇒ 0。
+ * @param self 组合框对象；NULL 时零操作。
+ * @param x 控件本地 X。
+ * @param y 控件本地 Y。
+ * @return 无返回值。
+ */
+void XComboBox_updateHoverControl(XComboBox* self, int x, int y);
+/**
+ * @brief 当前悬停子控件（XStyleSC_ComboBox* 位；0=无）。
+ * @details 由悬停事件族驱动（XComboBox_updateHoverControl 在
+ *          HoverEnter/HoverLeave/HoverMove 上刷新；Qt QComboBox::event
+ *          同口径，qcombobox.cpp:3121-3126）。**不再**借用内嵌行编辑的
+ *          UnderMouse 作权宜闸：框架在指针移动派发路径上按 WA_Hover
+ *          父链扇出 HoverMove（XWidget.c xwidget_dispatchHoverMove，
+ *          对标 qapplication.cpp:2788-2806 的 ancestor 上溯），指针进入
+ *          内嵌行编辑后组合框照样拿到悬停更新，故本查询恒返回真实
+ *          命中位。
+ * @param self 组合框对象；NULL 返回 0。
+ * @return 悬停子控件位组合。
+ */
+uint32_t XComboBox_hoverControl(const XComboBox* self);
 
 /* ==================== 项管理（对标 QComboBox public API） ==================== */
 
@@ -338,6 +396,13 @@ bool XComboBox_hasFrame(const XComboBox* self);
  * @details 只读非可编辑组合框无效果；可编辑组合框在编辑结束
  *          （Enter/失焦）时按本策略结算（各值语义见枚举与类型
  *          @details 说明）。
+ *          `InsertAtCurrent` 的写回与 setItemText 同一条通道
+ *          （Qt `QComboBoxPrivate::returnPressed`，qcombobox.cpp:1325-1391；
+ *          InsertAtCurrent 分支 :1364-1365 直接
+ *          `q->setItemText(q->currentIndex(), text)`，后者
+ *          qcombobox.cpp:2434-2441）⇒ 设了根模型索引时落在
+ *          `index(currentIndex, modelColumn, root)` 的子行；根下无该格则
+ *          fail-closed 不写（见 setRootModelIndex 的有界差异 ⑤）。
  * @param self 目标控件指针。
  * @return 返回对应数值；无效时返回 0 或 -1（视接口语义）。
  */
@@ -478,9 +543,13 @@ XAbstractItemModel* XComboBox_model(XComboBox* self);
  *             - addItem/insertItem/setItemText/removeItem/clear 在外部模型
  *               安装期间**写回模型**（insertRows/removeRows/setData），
  *               不再只改本地镜像；
- *             - 项图标/项数据（role 简化承载）模型无对应角色，仍存于组合框
- *               本地平行数组（Qt 走 DecorationRole/UserRole），见
- *               XComboBox_setItemIcon/setItemData 注记。
+ *             - 项图标/项数据走**模型角色**（[2026-11-26 角色单源]）：
+ *               DecorationRole 与 UserRole 的事实源是模型角色表，组合框的
+ *               m_itemIcons（图标缓存，绘制链取数处）/m_itemData（本地副本）
+ *               由写入口同步、读侧模型优先。role 入口
+ *               setItemData_3/itemData_3 与 setItemIcon/setItemData 写读
+ *               同一格（Qt qcombobox.cpp:1772-1780/2273-2280/2446-2467），
+ *               见 XComboBox_setItemIcon/setItemData 注记。
  *
  *             与 Qt 的差异：Qt 的条目**就是**模型行且 `view()` 直接展示模型；
  *             本库镜像一份文本用于闭态绘制与 findText 等便捷查询，外部直接改
@@ -535,10 +604,35 @@ int XComboBox_modelColumn(const XComboBox* self);
 void XComboBox_setModelColumn(XComboBox* self, int column);
 /**
  * @brief      设置根模型索引（对标 QComboBox::setRootModelIndex）。
- * @details    XGui 无 QModelIndex，以 (row, col) 平铺承载；当前模型
- *             为平铺列表时 (0,0) 即全量根。
+ * @details    语义对齐 qcombobox.cpp:2125-2133：同值早退；保存根后转发
+ *             弹层视图的 `view()->setRootIndex(index)`
+ *             （XAbstractItemView_setRootIndex 虚槽），并按新根**重建**
+ *             combo 的条目镜像（模型行数 = `rowCount(root)`，条目文本 =
+ *             `index(i, modelColumn, root)`）。
+ *             XGui 无 QModelIndex，以 (row, col) 平铺承载；(0,0) 与负值
+ *             表示**全量根**（对应 Qt 的无效 QModelIndex，缺省口径）。
+ *             其余 (row,col)：§B2 树节点表命中 ⇒ 该节点的子行；未命中
+ *             但在模型坐标范围内 ⇒ 有效叶子根（Qt rowCount(leaf)==0，
+ *             可见行数 0）；坐标越界 ⇒ Qt 的 QModelIndex 无效 ⇒ 仍按
+ *             全量根。
+ *             **有界差异**：① 树节点恰好位于 (0,0) 时无法被选作根（与
+ *             全量根哨兵冲突）；② 未安装外部模型的本地条目数组没有根
+ *             层级，setter 只转发视图、不改本地条目；③ 模型行插入/删除
+ *             信号无 parent 载荷，根下子行的增量信号无法与顶层行区分
+ *             （信号到达时按当前根整体重镜像）；④ **行结构**类写回
+ *             （addItem/insertItem/insertItems/removeItem/clear）在外部
+ *             模型安装期间仍按**顶层行**写回模型——XAbstractItemModel 的
+ *             insertRows/removeRows 没有 parent 形参，根下子行的
+ *             「插行/删行 parent 载荷桥」本库不做（有界差异，改模型接口
+ *             才能补）；⑤ **条目内容**类写回一律按根解析，与镜像读同源
+ *             `index(i, modelColumn, root)`：setItemText/_2、
+ *             setItemData(DisplayRole/EditRole) 与可编辑提交的
+ *             InsertAtCurrent（returnPressed/editingFinished 结算）都落在
+ *             根的**第 i 个子行**；根下该格不存在（子行缺该列/有效叶子根）
+ *             时按 Qt 无效 QModelIndex 口径 fail-closed **不写**（不回落
+ *             盲写顶层第 i 行）。
  * @param      self 目标控件；传入 NULL 时函数不执行任何操作。
- * @param      row 根行号。
+ * @param      row 根行号（row/col 任一为负、或恰为 (0,0) = 全量根）。
  * @param      col 根列号。
  * @return     无返回值。
  */
@@ -675,31 +769,45 @@ XComboBox_regularExpressionValidator(const XComboBox* self);
  * @brief      设置条目委托（对标 QComboBox::setItemDelegate）。
  * @details    对标 Qt 语义转发给弹层视图：等价
  *             `view()->setItemDelegate(delegate)`（XAbstractItemView_
- *             setItemDelegate，qcombobox.cpp:2014-2019）——委托参与弹层
+ *             setItemDelegate，qcombobox.cpp:2000-2019）——委托参与弹层
  *             视图的**编辑路径**（行级→列级→本指针→内建默认委托的解析
  *             顺序，见 XAbstractItemView.h 委托节）；委托绘制/sizeHint
- *             钩子本库仍未建（XItemDelegate.h 注记），弹层行绘制仍按
- *             内建 role 承载。委托为借用语义，组合框与视图都不取得
- *             所有权，调用方负责其生命周期；传入非 XItemDelegate 指针
- *             并在开启弹层编辑后使用为未定义行为（视图按 XItemDelegate*
- *             虚表分派）。NULL 按 Qt 口径拒绝（qWarning「cannot set a 0
- *             delegate」的静默等价：不转发、保留现委托；视图级恢复默认
- *             委托可经 XComboBox_view 后直调
- *             XAbstractItemView_setItemDelegate(view, NULL)）。
- * @param      self 目标控件；传入 NULL 时函数不执行任何操作。
- * @param      delegate 委托对象指针（XItemDelegate* 或其派生）；NULL
- *             为空操作。
+ *             钩子是否消费由弹层视图的 paintEvent 决定（基类只保证编辑
+ *             路径）。委托为**借用**语义，组合框与视图都不取得所有权，
+ *             调用方负责其生命周期；传入非 XItemDelegate 指针并在开启
+ *             弹层编辑后使用为未定义行为（视图按 XItemDelegate* 虚表
+ *             分派）。
+ *             **NULL 语义（与 Qt 逐点一致）**：拒绝并告警。Qt 原文
+ *             qcombobox.cpp:2006-2013 —— `if (Q_UNLIKELY(!delegate))` 先
+ *             `qWarning("QComboBox::setItemDelegate: cannot set a 0
+ *             delegate")` 再 `return;`（无异常、不改委托）。本入口对 NULL
+ *             只以 XPrintf 留痕后返回，**不动**已生效的委托
+ *             （itemDelegate() 仍返回原委托：自定义的仍是自定义、默认的
+ *             仍是默认）。Qt 不提供「NULL 卸回默认」的复位语义，本库同
+ *             ——要换回默认委托请显式装一个默认委托实例。此前本入口把
+ *             NULL 当「卸下显式委托」（有界差异）已收口删除。
+ * @param self 目标控件；传入 NULL 时函数不执行任何操作。
+ * @param delegate 委托对象指针（XItemDelegate* 或其派生）；NULL 被拒绝
+ *             （保留原委托）。
  * @return     无返回值。
+ * @warning    组合框不接管 delegate 的所有权（借用）；默认委托归弹层
+ *             视图所有，随组合框析构释放。
  */
 void XComboBox_setItemDelegate(XComboBox* self, void* delegate);
 /**
  * @brief      查询条目委托（对标 QComboBox::itemDelegate）。
- * @details    对标 Qt 读弹层视图（qcombobox.cpp:2006-2012）：返回
- *             view()->itemDelegate()——即 setItemDelegate 安装的指针；
- *             未安装时为 NULL（内建默认委托仅在编辑会话期懒创建，不经
- *             本查询返回）。首次调用会懒创建弹层视图。
+ * @details    对标 Qt 读弹层视图（qcombobox.cpp:1986-1990）：返回
+ *             `view()->itemDelegate()`。Qt 的视图构造即持有默认委托，故
+ *             本查询**恒返回非 NULL**（组合框存在且视图创建成功时）：
+ *             - 已 setItemDelegate 自定义委托 ⇒ 返回该借用指针；
+ *             - 未设置过委托（或 setItemDelegate(NULL) 被拒）⇒ 懒创建并
+ *               返回视图默认委托
+ *               （XAbstractItemView_resolveDelegate 的 m_defaultDelegate），
+ *               该对象归**弹层视图**所有，视图由本组合框拥有并在
+ *               VXComboBox_deinit 释放 ⇒ 默认委托生命周期闭合于组合框。
+ *             首次调用会懒创建弹层视图（同 Qt view()）。
  * @param      self 目标控件；NULL 返回 NULL。
- * @return     借用指针；未设置返回 NULL；不得释放。
+ * @return     借用指针（显式委托或默认委托）；不得释放。
  */
 void* XComboBox_itemDelegate(const XComboBox* self);
 /**
@@ -791,10 +899,12 @@ int XComboBox_findText_2(const XComboBox* self, const char* text);
 /**
  * @brief      按 Qt::MatchFlags 查找文本所在项（对标
  *             QComboBox::findText(text, flags)，qcombobox.h:61-65）。
- * @details    匹配口径（Qt 6.8 本机探针实测，见 XComboBoxMatchFlag）：
- *             MatchExactly 恒大小写敏感；Contains/StartsWith/EndsWith
- *             缺省不敏感、带 MatchCaseSensitive 后敏感；
- *             MatchRegularExpression/MatchWildcard 无引擎返回 -1。
+ * @details    匹配口径（Qt 6.8 本机探针 + QAbstractItemModel::match 原文，
+ *             见 XComboBoxMatchFlag）：MatchExactly 恒大小写敏感；
+ *             Contains/StartsWith/EndsWith 缺省不敏感、带
+ *             MatchCaseSensitive 后敏感；MatchRegularExpression 做
+ *             未锚定的正则子串搜索、MatchWildcard 做 NonPath 整串通配，
+ *             两者缺省不敏感；模式无效时 fail-closed 返回 -1。
  * @param      self 目标控件；NULL 返回 -1。
  * @param      text UTF-8 文本；NULL 或空串返回 -1。
  * @param      flags XComboBoxMatchFlag 位组合。
@@ -920,8 +1030,14 @@ void XComboBox_insertSeparator(XComboBox* self, int index);
  */
 void XComboBox_removeItem(XComboBox* self, int index);
 /** @brief 设置指定项文本（XString 主版本；对标 QComboBox::setItemText）。
+ * @details [2026-11-26 根口径] 外部模型安装期间回写模型的格与镜像**读**的
+ *          格逐点同源（Qt `d->model->setData(d->model->index(index,
+ *          d->modelColumn, d->root), value)`）：设了真实树根时落在根的
+ *          **第 index 个子行**；根下该格不存在（子行缺该列等）时按 Qt 无效
+ *          QModelIndex 口径不写（fail-closed）。未装外部模型时改本地条目
+ *          文本（镜像行；内部模型的单元格文本由 syncModel 从条目回填）。
  * @param self 目标控件指针。
- * @param index 索引（0 起）。
+ * @param index 索引（0 起；根之下按镜像行计）。
  * @param text 借用 XString*；不能为 NULL。
  * @return 无返回值。
  */
@@ -1010,9 +1126,21 @@ void XComboBox_setEditText_2(XComboBox* self, const char* text);
  *          逐行装饰（按 iconSize 预缩放，解码图像由组合框自持）与
  *          sizeHint 的 iconSize+4 宽度计入（Qt CE_ComboBoxLabel/
  *          recomputeSizeHint 口径）；路径解码失败该条目按无图标画。
+ * @note  与 `setItemData_3(i, DecorationRole, path)` 是**同一条通道**
+ *        （[2026-11-26 角色单源]）：Qt 的 setItemIcon 就是
+ *        `model->setData(mi, icon, Qt::DecorationRole)`
+ *        （qcombobox.cpp:2446-2453），itemIcon 就是 `model->data(mi,
+ *        DecorationRole)`（:1772-1780）。本库按对齐矩阵 §2 形状差异第 7
+ *        类把 QIcon 窄化为图标路径：**模型角色表是该值的事实源**，本控件
+ *        的图标平行数组 m_itemIcons 降为它的内部缓存（绘制链取数处）。
+ *        因此本入口 / setItemData(DecorationRole) 都会写模型同一格；
+ *        外部模型直接供 DecorationRole 时镜像会把它同步进图标缓存。
+ *        **外部模型拒写**（只读派生模型）时该角色落不进模型（Qt
+ *        setData 返回 false 同口径）：本地图标缓存保留到下一次镜像，
+ *        此后按模型值（无值 ⇒ 无图标）收敛。
  * @param self 目标控件。
  * @param index 项索引。
- * @param path 借用 XString*；可为 NULL（清除）。
+ * @param path 借用 XString*；可为 NULL（清除，模型角色条目一并擦除）。
  * @return 无返回值。
  */
 void XComboBox_setItemIcon(XComboBox* self, int index, const XString* path);
@@ -1023,27 +1151,110 @@ const XString* XComboBox_itemIcon(const XComboBox* self, int index);
 /** @brief 读取项图标路径（UTF-8 借用）。 */
 const char* XComboBox_itemIcon_2(const XComboBox* self, int index);
 /** @brief 设置项数据（XString 主版本；对标 QComboBox::setItemData 的字符串简化）。
+ * @details 等价于 `setItemData_3(index, Qt::UserRole, data)`——Qt 缺省
+ *          role 为 UserRole（qcombobox.h:130）。
+ *          [2026-11-26 角色单源] 写入口径同 Qt：值落到
+ *          `model->setData(model->index(index, modelColumn, root),
+ *          Qt::UserRole)`（qcombobox.cpp:2459-2467）——内部懒建模型/外部
+ *          借用模型的角色表都会被写。组合框本地平行数组 m_itemData 保留为
+ *          **本地副本**：模型不可写或该条目无模型格可映射时，读侧回落到它
+ *          ⇒ 单参入口（currentData/findData）语义不丢。
  * @param self 目标控件。
  * @param index 项索引。
- * @param data 借用 XString*；可为 NULL（清除）。
+ * @param data 借用 XString*；可为 NULL（清除，模型角色条目一并擦除）。
  * @return 无返回值。
  */
 void XComboBox_setItemData(XComboBox* self, int index, const XString* data);
 /** @brief 设置项数据（UTF-8 兼容重载）。 */
 void XComboBox_setItemData_2(XComboBox* self, int index, const char* data);
+/** @brief 设置指定角色的项数据（XString 主版本；对标 QComboBox::setItemData
+ *         的 role 形参，qcombobox.h:130 / qcombobox.cpp:2459-2467）。
+ * @details 写入口径（Qt：`model->setData(model->index(index, modelColumn,
+ *          root), value, role)`）按角色分四路：
+ *          - **UserRole**：本入口转发单参 setItemData（同一格写模型角色表
+ *            **并**更新本地副本 m_itemData；currentData/findData/既有调用
+ *            点语义逐点不变——读侧模型优先、副本回落）；
+ *          - **DisplayRole/EditRole**：改写条目文本（等价 setItemText；
+ *            Qt 的 itemRole() 就是这两个角色，qcombobox.cpp:1435-1437；
+ *            外部模型时回写模型列——坐标即镜像读的
+ *            `index(index, modelColumn, root)`：设了真实树根时落在根的第
+ *            index 个子行）。NULL 不落盘——与 setItemText 的 NULL 守卫同
+ *            口径，Qt 侧无效变体 setData 亦为 false；
+ *          - **DecorationRole**：与 setItemIcon 是**同一条通道**（Qt
+ *            qcombobox.cpp:2446-2453 的 setItemIcon 就是写该角色）：值
+ *            落模型角色表并同步本控件图标缓存（对齐矩阵 §2 第 7 类
+ *            「QIcon→图标路径」）。图标**真进绘制链**：闭态当前项经 XIcon
+ *            解码绘制、弹层视图 DecorationRole 逐行装饰（P3-56 段）。
+ *            NULL 清除图标（等价 Qt 空 QIcon，模型角色条目一并擦除）。
+ *            外部模型为借用时该角色写进借用模型（Qt 同口径）；
+ *          - **其余角色**：走 XAbstractItemModel 的逐角色通道（GAP-05
+ *            m_roleCells）。坐标即 Qt 的 `index(index, modelColumn, root)`：
+ *            全量根取 (index, modelColumn)，真实树根经 indexTree 解析子格。
+ *            值为 NULL 擦除该角色条目（模型侧同口径）。
+ *          越界索引 / 负 role / 超出模型打包边界的 role 一律 fail-closed
+ *          静默 no-op（不崩、不落盘）。
+ * @param self 目标控件。
+ * @param index 项索引（对标 Qt 的**已解析**行：根之下按镜像行计）。
+ * @param role 角色编号（XItemDataRole；UserRole=256 起为用户角色）。
+ * @param data 借用 XString*；可为 NULL（DecorationRole 为清除图标；
+ *             其余角色为擦除该角色）。
+ * @return 无返回值。
+ */
+void XComboBox_setItemData_3(XComboBox* self, int index, int role,
+                             const XString* data);
+/** @brief 设置指定角色的项数据（UTF-8 兼容重载）。 */
+void XComboBox_setItemData_4(XComboBox* self, int index, int role,
+                             const char* data);
 /** @brief 读取项数据（内部借用 XString*；不得释放）。
+ * @details 等价于 `itemData_3(index, Qt::UserRole)`（Qt 缺省 role）。
+ *          [2026-11-26 角色单源] **模型优先**（Qt `model->data(mi,
+ *          Qt::UserRole)`，qcombobox.cpp:2273-2280）：外部模型直接提供的
+ *          UserRole 也读得到；模型侧无值（未写过/模型不可写）回落本地副本
+ *          m_itemData。
  * @param self 目标控件。
  * @param index 项索引。
- * @return 借用 XString*；未设置返回 NULL。
+ * @return 借用 XString*；未设置返回 NULL。模型命中时借用的是模型角色表里
+ *         的对象（重设该角色后失效），未命中回落本地副本（寿命同组合框）。
  */
 const XString* XComboBox_itemData(const XComboBox* self, int index);
 /** @brief 读取项数据（UTF-8 借用）。 */
 const char* XComboBox_itemData_2(const XComboBox* self, int index);
+/** @brief 读取指定角色的项数据（XString 主版本；对标 QComboBox::itemData
+ *         的 role 形参，qcombobox.h:130 / qcombobox.cpp:2273-2280）。
+ * @details 读入口径（Qt：`model->data(model->index(index, modelColumn,
+ *          root), role)`）按角色分四路：
+ *          - **UserRole**：**模型优先**、本地副本回落（见单参 itemData
+ *            注记；外部模型直接给的 UserRole 也读得到）；
+ *          - **DisplayRole/EditRole**：返回条目文本，即
+ *            `itemData(i, DisplayRole) == itemText(i)`（qcombobox.cpp:
+ *            1435-1437 的 itemRole() 口径）；空文本项返回空 XString
+ *            （非 NULL，等价 Qt 的空 QString）；
+ *          - **DecorationRole**：**模型优先**（== Qt `model->data(mi,
+ *            DecorationRole)`，qcombobox.cpp:1772-1780），模型无值回落
+ *            本控件图标缓存（== `itemIcon(i)`）；返回图标**路径**（Qt 侧
+ *            是 QIcon，本库按 §2 第 7 类窄化为路径）；未设图标返回 NULL
+ *            （等价 Qt 空 QIcon）；
+ *          - **其余角色**：查 XAbstractItemModel 的逐角色通道（未写过
+ *            返回 NULL，等价 Qt 无效 QVariant）；坐标解析同
+ *            setItemData_3（全量根 / 真实树根 / 越界坐标回退全量根）。
+ *          越界索引 / 负 role / 无模型 ⇒ NULL（fail-closed，不崩）。
+ * @param self 目标控件。
+ * @param index 项索引（对标 Qt 的**已解析**行：根之下按镜像行计）。
+ * @param role 角色编号（XItemDataRole；UserRole=256 起为用户角色）。
+ * @return 借用 XString*；无该角色数据返回 NULL；禁止释放。模型命中时借用
+ *         的是模型角色表里的对象（重设该角色后失效）。
+ */
+const XString* XComboBox_itemData_3(const XComboBox* self, int index,
+                                    int role);
+/** @brief 读取指定角色的项数据（UTF-8 借用；无数据返回 ""）。 */
+const char* XComboBox_itemData_4(const XComboBox* self, int index, int role);
 /** @brief 读取当前项数据（对标 QComboBox::currentData）。
  * @details 等价于 itemData(currentIndex())。
  * @param self 目标控件；传入 NULL 时返回 NULL。
  * @return 借用内部 XString 指针；未设置或当前项无效返回 NULL；
- *         禁止释放或修改。
+ *         禁止释放或修改。**模型优先** ⇒ UserRole 命中时借用的是模型
+ *         角色表里的对象，重设该角色（setItemData）后指针即失效——需跨
+ *         写保留请自行 XString_create_copy。
  */
 const XString* XComboBox_currentData(const XComboBox* self);
 /** @brief 按数据查找项（XString 主版本；对标 QComboBox::findData）。
@@ -1056,12 +1267,15 @@ int XComboBox_findData(const XComboBox* self, const XString* data);
 int XComboBox_findData_2(const XComboBox* self, const char* data);
 /**
  * @brief      按 Qt::MatchFlags 查找数据所在项（对标
- *             QComboBox::findData(data, role, flags) 的 flags 维度；
- *             role 维度由本库「项数据仅一份字符串」简化覆盖，见
- *             setItemData）。
- * @details    匹配口径同 XComboBox_findText_3（Qt 6.8 探针实测：
- *             MatchExactly 恒大小写敏感；Contains/StartsWith/EndsWith
- *             缺省不敏感；正则/通配无引擎返回 -1）。
+ *             QComboBox::findData(data, role, flags) 的 flags 维度）。
+ * @details    **role 维度本库未提供**：本入口恒按 UserRole 项数据（单参
+ *             setItemData/itemData 同源通道）匹配，Qt 的 role 形参在 C
+ *             侧被钉为 UserRole（要按其他角色查找时用 itemData_3 逐项
+ *             比对）。匹配口径同 XComboBox_findText_3（Qt 6.8 探针 +
+ *             QAbstractItemModel::match 原文：MatchExactly 恒大小写敏感；
+ *             Contains/StartsWith/EndsWith 缺省不敏感；正则做未锚定
+ *             子串搜索、通配做 NonPath 整串匹配，缺省不敏感；无效模式
+ *             fail-closed 返回 -1）。
  * @param      self 目标控件；NULL 返回 -1。
  * @param      data UTF-8 数据；NULL 或空串返回 -1。
  * @param      flags XComboBoxMatchFlag 位组合。

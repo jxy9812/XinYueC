@@ -30,8 +30,9 @@
  *                  （文本在 QTextEdit 里保留，但 currentMessage 已清）。
  * @note       r1 的"后到覆盖单槽 / 空串参与显示 / 固定尺寸"三项偏差已
  *             全部撤销（账本 225/226/228/229），旧 apitest 断言见
- *             testMigrations。静态 qtHandler() 仍不提供（依赖
- *             qInstallMessageHandler；账本 227 deferred）。
+ *             testMigrations。静态 qtHandler() 已落地（底层 XCore
+ *             XMessageHandler；惰性单例/历史/转发/Fatal 不 abort 的契约锁在
+ *             XMessageHandlerAlignTest.c，账本 227 由 msghandler 批次收口）。
  * @author     XinYueC 团队
  */
 #include "xq_align.h"

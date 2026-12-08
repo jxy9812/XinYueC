@@ -19,11 +19,14 @@
  *               XDialog_open()（对标 QDialog::open：窗口模态显示但不
  *               进入本地事件循环），按钮盒 accepted/rejected → 
  *               XDialog_accept/reject 中继，结果回传状态栏回调；
- *             - 输入/文件/颜色对话框：库内便捷函数（getText_2/
- *               getOpenFileName_2/getColor_2）有应用实例时为【模态
- *               exec】阻塞执行（实例本身为纯属性袋，无内嵌 UI），
- *               demo 照常接线供真人交互，并在说明标签注明
- *               "（模态，autotest 不覆盖）"；
+ *             - 输入/颜色对话框：库内便捷函数（getText_2/getColor_2）
+ *               有应用实例时为【模态 exec】阻塞执行（实例本身为纯属性
+ *               袋，无内嵌 UI），demo 照常接线供真人交互，并在说明
+ *               标签注明"（模态，autotest 不覆盖）"；
+ *             - 文件/目录对话框走【非阻塞】实例路径：XFileDialog 堆
+ *               构造 + XFileDialog_open_2(...)（对标 QFileDialog::open：
+ *               窗口模态显示并立即返回），选择结果经 fileSelected 槽
+ *               回传状态栏，取消/关闭自动断开、不改状态；
  *             - 进度对话框走【非阻塞】打开 + 每次点击推进 10%（达
  *               最大值按 Qt 语义 autoReset/autoClose 复位隐藏），并
  *               内嵌"取消"按钮演示 cancel() → canceled() 信号链；
@@ -33,9 +36,9 @@
  *               → 初始状态 getter 断言 → 直调 accept()/reject() →
  *               结果码/信号计数断言 → delete_base 释放（防泄漏）。
  * @note       所有权：页面根控件为 parent 下的堆对象，随父子链级联
- *             析构（主文件不单独释放）；常驻对话框（消息框×4/进度/
- *             自定义）惰性创建、以页面根为父，随页面级联释放；
- *             autotest 内临时堆对话框即测即毁；getter 返回的
+ *             析构（主文件不单独释放）；常驻对话框（消息框×4/文件/
+ *             目录/进度/自定义）惰性创建、以页面根为父，随页面级联
+ *             释放；autotest 内临时堆对话框即测即毁；getter 返回的
  *             XString/XStringList 副本按头文件注释由调用方释放。
  * @author     XinYueC 团队
  ******************************************************************************/
@@ -184,6 +187,10 @@ typedef struct DlgPgUi
     XMessageBox* m_msgWarn;        /* 消息框-警告。 */
     XMessageBox* m_msgError;       /* 消息框-错误。 */
     XMessageBox* m_msgAsk;         /* 消息框-询问。 */
+#endif
+#if DLGPG_FILE_ON
+    XFileDialog* m_fileOpenDlg;    /* 文件打开对话框（非阻塞实例，常驻复用）。 */
+    XFileDialog* m_dirDlg;         /* 目录选择对话框（非阻塞实例，常驻复用）。 */
 #endif
 #if DLGPG_PROGRESS_ON
     XProgressDialog* m_progress;   /* 进度对话框（常驻复用）。 */
@@ -482,8 +489,12 @@ static void dlgpg_msgRejectedSlot(XObject* receiver, XVarList* args)
 static void dlgpg_progressCancelSlot(XObject* receiver, XVarList* args)
 {
     (void)args;
-    if (receiver)
-        XProgressDialog_cancel((XProgressDialog*)receiver);
+    if (!receiver) return;
+    /* 外部取消按钮：2026-11-23 C1 起 cancel() 不再发 canceled()（对齐
+     * Qt qprogressdialog.cpp:580-587），demo 按 Qt 的
+     * clicked→canceled→cancel 链显式先发信号再收口。 */
+    XProgressDialog_canceled_signal((XProgressDialog*)receiver);
+    XProgressDialog_cancel((XProgressDialog*)receiver);
 }
 
 static void dlgpg_progressCanceledSlot(XObject* receiver, XVarList* args)
@@ -686,55 +697,156 @@ static void dlgpg_inputTrigger(XObject* sender, XVarList* args)
 }
 #endif /* DLGPG_INPUT_ON */
 
-/* ==================== 触发按钮槽：文件对话框（模态便捷函数） ==================== */
+/* ==================== 触发按钮槽：文件对话框（非阻塞实例路径） ==================== */
 
 #if DLGPG_FILE_ON
+/** @brief 文件对话框 fileSelected → 状态栏（open_2 结果收口）。
+ *  @details receiver=对话框自身（open_2 的 receiver 形参），args 首参
+ *           为 fileSelected(XString*) 载荷副本（仅本回调内有效）。
+ *           过滤器下标按「当前选中过滤器在列表中的位置」回算——静态
+ *           便捷入口的 selectedFilterIndex 回执在实例路径没有出参。 */
+static void dlgpg_fileSelectedSlot(XObject* receiver, XVarList* args)
+{
+    const char* shown = "";
+    int filterIndex = 0;
+    char buf[256];
+    if (args) {
+        XVarList_args_1(args, XString*, file);
+        if (file && XString_toUtf8(file))
+            shown = XString_toUtf8(file);
+    }
+    if (receiver) {
+        XFileDialog* dlg = (XFileDialog*)receiver;
+        XString* sel = XFileDialog_selectedNameFilter(dlg);
+        XStringList* filters = XFileDialog_nameFilters(dlg);
+        const char* selUtf8 = sel ? XString_toUtf8(sel) : NULL;
+        if (selUtf8 && filters) {
+            int64_t i, n = XStringList_size_base((const XContainer*)filters);
+            for (i = 0; i < n; ++i) {
+                XString* item = (XString*)XStringList_at_base(
+                    (const XVector*)filters, i);
+                const char* itemUtf8 = item ? XString_toUtf8(item) : NULL;
+                if (itemUtf8 && strcmp(itemUtf8, selUtf8) == 0) {
+                    filterIndex = (int)i;
+                    break;
+                }
+            }
+        }
+        if (filters)
+            XClassDelete((XClass*)filters); /* 副本归调用方。 */
+        if (sel)
+            XClassDelete((XClass*)sel);
+    }
+    snprintf(buf, sizeof(buf), "文件对话框：选中=\"%s\"，过滤器下标=%d",
+             shown, filterIndex);
+    dlgpg_status(buf);
+}
+
+/** @brief 惰性创建文件打开对话框（非阻塞 open_2；常驻复用）。 */
+static XFileDialog* dlgpg_ensureFileOpenDialog(void)
+{
+    XFileDialog* dlg;
+    XString* text;
+    if (s_dlgpg.m_fileOpenDlg)
+        return s_dlgpg.m_fileOpenDlg;
+    dlg = XFileDialog_create(s_dlgpg.m_root, 0);
+    if (!dlg)
+        return NULL;
+    /* 与静态 getOpenFileName_2 同参（标题/目录/过滤器），只是显示走
+     * open_2 非阻塞（完成经 fileSelected 槽回传）。 */
+    XFileDialog_setFileMode(dlg, XFileDialog_ExistingFile);
+    XFileDialog_setAcceptMode(dlg, XFileDialog_AcceptOpen);
+    text = XString_create_utf8("文本文件 (*.txt);;所有文件 (*)");
+    if (text) {
+        XFileDialog_setNameFilter(dlg, text);
+        XClassDelete((XClass*)text); /* setter 深拷贝。 */
+    }
+    text = XString_create_utf8("打开文件");
+    if (text) {
+        XWidget_setWindowTitle((XWidget*)dlg, text);
+        XClassDelete((XClass*)text);
+    }
+    text = XString_create_utf8(".");
+    if (text) {
+        XFileDialog_setDirectory(dlg, text);
+        XClassDelete((XClass*)text);
+    }
+    s_dlgpg.m_fileOpenDlg = dlg;
+    return dlg;
+}
+
 static void dlgpg_fileTrigger(XObject* sender, XVarList* args)
 {
-    int filterIndex = 0;
-    XString* file;
-    char buf[224];
-    const char* shown;
+    XFileDialog* dlg;
     (void)sender;
     (void)args;
-    /* 便捷函数内部 exec 阻塞（应用模态），真人可交互；autotest 不覆盖。
-       多选 getOpenFileNames 未实化（XGui.md §8.1 已声明边界）。 */
-    file = XFileDialog_getOpenFileName_2(
-        s_dlgpg.m_root,
-        "打开文件",
-        ".",
-        "文本文件 (*.txt);;所有文件 (*)",
-        &filterIndex);
-    shown = (file && XString_toUtf8(file)) ? XString_toUtf8(file) : "";
-    snprintf(buf, sizeof(buf),
-             "文件对话框：选中=\"%s\"，过滤器下标=%d", shown, filterIndex);
-    dlgpg_status(buf);
-    if (file)
-        XClassDelete((XClass*)file); /* 返回副本归调用方释放。 */
+    dlg = dlgpg_ensureFileOpenDialog();
+    if (!dlg)
+        return;
+    /* 非阻塞打开（对标 QDialog::open）：立即返回，选择结果经
+     * fileSelected 槽回状态栏；取消/关闭自动断开，不改状态。 */
+    XFileDialog_open_2(dlg, (XObject*)dlg, dlgpg_fileSelectedSlot, false);
+    dlgpg_status("文件对话框：已非阻塞打开（选择结果回传状态栏）");
 }
 #endif /* DLGPG_FILE_ON */
 
-/* ==================== 触发按钮槽：目录对话框（模态便捷函数） ==================== */
+/* ==================== 触发按钮槽：目录对话框（非阻塞实例路径） ==================== */
 
 #if DLGPG_FILE_ON
-static void dlgpg_dirTrigger(XObject* sender, XVarList* args)
+/** @brief 目录对话框 fileSelected → 状态栏（open_2 结果收口）。 */
+static void dlgpg_dirSelectedSlot(XObject* receiver, XVarList* args)
 {
-    XString* dir;
-    const char* shown;
-    char buf[128];
-    (void)sender;
-    (void)args;
-    /* 便捷函数内部 exec 阻塞（应用模态），真人可交互；autotest 不覆盖。
-       目录模式（ShowDirsOnly）：列表仅文件夹，确认钮「选择文件夹」。 */
-    dir = XFileDialog_getExistingDirectory_2(
-        s_dlgpg.m_root,
-        "选择文件夹",
-        ".");
-    shown = (dir && XString_toUtf8(dir)) ? XString_toUtf8(dir) : "";
+    const char* shown = "";
+    char buf[192];
+    (void)receiver;
+    if (args) {
+        XVarList_args_1(args, XString*, dir);
+        if (dir && XString_toUtf8(dir))
+            shown = XString_toUtf8(dir);
+    }
     snprintf(buf, sizeof(buf), "目录对话框：选中=\"%s\"", shown);
     dlgpg_status(buf);
-    if (dir)
-        XClassDelete((XClass*)dir);
+}
+
+/** @brief 惰性创建目录选择对话框（非阻塞 open_2；常驻复用）。 */
+static XFileDialog* dlgpg_ensureDirDialog(void)
+{
+    XFileDialog* dlg;
+    XString* text;
+    if (s_dlgpg.m_dirDlg)
+        return s_dlgpg.m_dirDlg;
+    dlg = XFileDialog_create(s_dlgpg.m_root, 0);
+    if (!dlg)
+        return NULL;
+    /* 目录模式（ShowDirsOnly）：列表仅文件夹，确认钮「选择文件夹」
+     * （与静态 getExistingDirectory_2 同口径）。 */
+    XFileDialog_setFileMode(dlg, XFileDialog_Directory);
+    XFileDialog_setAcceptMode(dlg, XFileDialog_AcceptOpen);
+    XFileDialog_setOption(dlg, XFileDialog_ShowDirsOnly, true);
+    text = XString_create_utf8("选择文件夹");
+    if (text) {
+        XWidget_setWindowTitle((XWidget*)dlg, text);
+        XClassDelete((XClass*)text);
+    }
+    text = XString_create_utf8(".");
+    if (text) {
+        XFileDialog_setDirectory(dlg, text);
+        XClassDelete((XClass*)text);
+    }
+    s_dlgpg.m_dirDlg = dlg;
+    return dlg;
+}
+
+static void dlgpg_dirTrigger(XObject* sender, XVarList* args)
+{
+    XFileDialog* dlg;
+    (void)sender;
+    (void)args;
+    dlg = dlgpg_ensureDirDialog();
+    if (!dlg)
+        return;
+    XFileDialog_open_2(dlg, (XObject*)dlg, dlgpg_dirSelectedSlot, false);
+    dlgpg_status("目录对话框：已非阻塞打开（选择结果回传状态栏）");
 }
 #endif /* DLGPG_FILE_ON */
 
@@ -1192,7 +1304,7 @@ XWidget* demo_page_dialogs_build(XWidget* parent,
 #endif
 #if DLGPG_FILE_ON
     dlgpg_addRow(5, "文件对话框",
-                 "（模态，autotest 不覆盖）便捷函数 exec 阻塞交互",
+                 "非阻塞打开：选择结果回传状态栏",
                  dlgpg_fileTrigger);
 #endif
 #if DLGPG_COLOR_ON
@@ -1212,7 +1324,7 @@ XWidget* demo_page_dialogs_build(XWidget* parent,
 #endif
 #if DLGPG_FILE_ON
     dlgpg_addRow(9, "目录对话框",
-                 "（模态，autotest 不覆盖）便捷函数 exec 阻塞交互",
+                 "非阻塞打开：选择结果回传状态栏",
                  dlgpg_dirTrigger);
 #endif
 #endif /* DLGPG_BUTTONS_ON */
@@ -1599,9 +1711,9 @@ int demo_page_dialogs_autotest(XWidget* page)
                 (XObject*)progress, dlgpg_countCanceledSlot,
                 XConnectionType_Direct);
             XProgressDialog_cancel(progress);
-            DLGPG_EXPECT(s_dlgpg.m_canceledCount == 1 &&
+            DLGPG_EXPECT(s_dlgpg.m_canceledCount == 0 &&
                          XProgressDialog_wasCanceled(progress),
-                         "进度对话框 cancel → canceled 信号与 wasCanceled");
+                         "进度对话框 cancel() 不发 canceled（Qt 语义）但置 wasCanceled");
             DLGPG_EXPECT(XProgressDialog_value(progress) == -1,
                          "进度对话框取消后复位到 minimum-1 忙态哨兵"
                          "（qprogressbar.cpp:220-228）");

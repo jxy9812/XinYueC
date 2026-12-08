@@ -14,11 +14,13 @@
 
 #if (defined(__unix__) || defined(__APPLE__) || defined(__BSD__)) && \
     defined(XFILE_USE_PLATFORM_API)
+#include <errno.h>
 #include <signal.h>
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
+#if !defined(__ANDROID__)
 static int XDeviceFileTest_sharedMemoryServer(const XString* name)
 {
     static const char payload[] = "XDeviceFile shared mapping";
@@ -46,7 +48,32 @@ cleanup:
     if (fd != XFD_INVALID) XDevice_close(fd);
     return result;
 }
+#endif /* !__ANDROID__ */
 
+#if defined(__ANDROID__)
+/**
+ * @brief 安卓平台的命名共享内存用例：断言后端按契约**明确拒绝**。
+ * @details
+ * bionic 没有命名 POSIX 共享内存子系统（无 shm_open），POSIX 后端以 ENOSYS
+ * 明确拒绝且「不做伪装成功，调用方走通用失败路径」
+ * （Drive/Posix/Device/File/XDeviceFile_posix_api.c:46-56）。
+ * 该平台上跨进程映射不可能成立，故断言"必须被拒绝"——保留一条可验证的
+ * 平台契约断言，而不是静默跳过。
+ */
+static bool XDeviceFileTest_sharedMemory(void)
+{
+    XString* name = XString_create_utf8("xdevicefile-shared-mapping-test");
+    XFd fd;
+    int error = 0;
+    bool ok;
+    if (!name) return false;
+    fd = XDeviceFile_openSharedMemory(name, true, 256, &error);
+    ok = (fd == XFD_INVALID && error == ENOSYS);
+    if (fd != XFD_INVALID) XDevice_close(fd);
+    XClassDelete((XClass*)name);
+    return ok;
+}
+#else /* !__ANDROID__ */
 static bool XDeviceFileTest_sharedMemory(void)
 {
     static const char payload[] = "XDeviceFile shared mapping";
@@ -103,6 +130,7 @@ cleanup:
     XClassDelete((XClass*)name);
     return ok;
 }
+#endif /* __ANDROID__ */
 #endif
 
 bool XDeviceFileTest_runAll(void)
@@ -117,7 +145,9 @@ bool XDeviceFileTest_runAll(void)
 #elif defined(XFILE_USE_FATFS)
     static const char testPathText[] = "C:/xdevicefile-test.bin";
 #else
-    static const char testPathText[] = "/tmp/xdevicefile-platform-test.bin";
+    /* 与 Windows 分支同口径：写当前工作目录，不写系统临时目录。
+       POSIX 目标（如安卓真机）未必存在 /tmp，工作目录由调用方保证可写。 */
+    static const char testPathText[] = "xdevicefile-platform-test.bin";
 #endif
     static const char firstData[] = "XinYueC XDeviceFile";
     XString* path = XString_create_utf8(testPathText);

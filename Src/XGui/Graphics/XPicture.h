@@ -161,11 +161,13 @@ const char* XPicture_data(const XPicture* self);
 void XPicture_setData(XPicture* self, const char* data, uint32_t size);
 
 /**
- * @brief      获取边界矩形
- * @param self 目标 XPicture 对象指针
- * @param out  输出矩形结构体指针
+ * @brief      获取边界矩形（按值返回）
+ * @param self 目标 XPicture 对象指针；NULL 或无数据时零矩形
+ * @return 边界矩形
+ * @note [按值返回 2026-11-25] 原 `void(self, XRect* out)` 出参入口已删除；
+ *       逐字段取值口径与原出参一致。
  */
-void XPicture_boundingRect(const XPicture* self, XRect* out);
+XRect XPicture_boundingRect(const XPicture* self);
 
 /**
  * @brief      设置边界矩形

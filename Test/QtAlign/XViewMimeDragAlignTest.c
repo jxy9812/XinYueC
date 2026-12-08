@@ -50,6 +50,8 @@
 #include "XObject.h"
 #include "XStringUtils.h"           /* XStrlen：GCC14 隐式声明即诊断 */
 #include "XTableView.h"             /* 指示线 paintEvent 像素断言（⑤） */
+#include "XTreeView.h"              /* B20：三视图指示器绘制接线（树） */
+#include "XListView.h"              /* B20：三视图指示器绘制接线（列表） */
 #include "XImage.h"                 /* XWidget_grab 像素断言 */
 #include "XPalette.h"               /* 指示线取色断言按实测 WindowText */
 #include "XWidget.h"
@@ -1322,12 +1324,12 @@ XQ_TEST(XViewMimeDrag, programmaticEditIgnoresNoEditTriggers)
 }
 
 /** @brief 拖放指示线绘制接线锁（2026-11-15，⑤）：拖放中 &&
- *        showDropIndicator ⇒ dropIndicatorRect 按 2px 指示线**真实上屏**。
+ *        showDropIndicator ⇒ dropIndicatorRect 按 **Qt 1px 指示线**真实上屏。
  *        Qt 依据：QTableView/QListView/QTreeView::paintEvent 尾段统一
  *        paintDropIndicator（qtableview.cpp:1687 / qlistview.cpp:2006 /
- *        qtreeview.cpp:1345 → qabstractitemview_p.h:164-176 四条件），
- *        CommonStyle PE_IndicatorItemViewItemDrop 对 H==0 矩形画横线
- *        （qcommonstyle.cpp:698-705）；任务书口径 2px 实心横线。
+ *        qtreeview.cpp:1345 → qabstractitemview_p.h:164-177 四条件），
+ *        CommonStyle PE_IndicatorItemViewItemDrop 对 H==0 矩形画 1px 横线
+ *        （qcommonstyle.cpp:698-704；本机 Qt 6.8.0 探针实测覆盖 x..x+W-1）。
  *        数据层先锁 dropIndicatorRect 返回真值（与绘制同源字段），像素层
  *        grab 断言该带内出现 WindowText 色墨水；关闭 showDropIndicator
  *        对照：同带零墨水（死旋钮反向锁）。 */
@@ -1419,6 +1421,452 @@ XQ_TEST(XViewMimeDrag, dropIndicatorPaintedOnScreen)
 
     XClassDelete((XClass*)tv);
     XClassDelete((XClass*)m);
+}
+
+/* ==================== B20：三视图指示器四形态像素锁 ==================== */
+
+/** @brief 两幅 grab 的差异集合（只统计变化像素数与包围盒）。 */
+typedef struct XqvdImageDiff
+{
+    int count;   /**< 变化像素数。 */
+    int minX;    /**< 变化像素包围盒左缘（无变化时为哨兵）。 */
+    int minY;    /**< 变化像素包围盒上缘。 */
+    int maxX;    /**< 变化像素包围盒右缘（无变化时 -1）。 */
+    int maxY;    /**< 变化像素包围盒下缘。 */
+} XqvdImageDiff;
+
+/** @brief 逐像素比较两幅 grab，求变化像素数与包围盒。 */
+static void xqvd_diffImages(const XImage* a, const XImage* b,
+                            XqvdImageDiff* out)
+{
+    int w;
+    int h;
+    int x;
+    int y;
+    if (!out) return;
+    out->count = 0;
+    out->minX = 0x7fffffff;
+    out->minY = 0x7fffffff;
+    out->maxX = -1;
+    out->maxY = -1;
+    if (!a || !b) return;
+    w = XImage_width(a);
+    h = XImage_height(a);
+    if (w != XImage_width(b) || h != XImage_height(b)) return;
+    for (y = 0; y < h; ++y) {
+        for (x = 0; x < w; ++x) {
+            if (XImage_pixel(a, x, y) == XImage_pixel(b, x, y)) continue;
+            ++out->count;
+            if (x < out->minX) out->minX = x;
+            if (x > out->maxX) out->maxX = x;
+            if (y < out->minY) out->minY = y;
+            if (y > out->maxY) out->maxY = y;
+        }
+    }
+}
+
+/** @brief 两幅 grab 在 (x,y) 处像素是否逐位相同（框内不填充的反向锁）。 */
+static bool xqvd_pixelSame(const XImage* a, const XImage* b, int x, int y)
+{
+    if (!a || !b) return false;
+    if (x < 0 || y < 0) return false;
+    if (x >= XImage_width(a) || y >= XImage_height(a)) return false;
+    if (x >= XImage_width(b) || y >= XImage_height(b)) return false;
+    return XImage_pixel(a, x, y) == XImage_pixel(b, x, y);
+}
+
+/**
+ * @brief 单视图四形态像素锁（B20：setDropIndicatorShown 真消费）。
+ * @details Qt 依据（qabstractitemview_p.h:164-177 + qcommonstyle.cpp:
+ *          698-704 + 本机 Qt 6.8.0 offscreen 探针逐像素实测）：
+ *          - 门禁：showDropIndicator && state==DraggingState &&
+ *            !dropIndicatorRect.isNull()；QRect 仅 W/H 双零算空 ⇒
+ *            Above/Below 的 H==0、W>0 仍画线；
+ *          - H==0 ⇒ topLeft→topRight 的 1px 横线（覆盖 x..x+W-1）；
+ *            否则 ⇒ 1px 矩形框（四边 x/y/x+W/y+H，与 QPainter::drawRect
+ *            的 QRect 边界一致）；
+ *          - Above 矩形 Y=visualRect.top()、Below=visualRect.bottom()
+ *            （qabstractitemview.cpp:2084-2096；本库缓存的 Below Y 是
+ *            visualRect.y+height，绘制回退 1px ⇒ 像素落 bottom）；
+ *          - OnViewport 在 dragMoveEvent 置 dropIndicatorRect=QRect()
+ *            （qabstractitemview.cpp:2106-2113）⇒ **零绘制**（探针确认
+ *            不是视口缘线）；
+ *          - showDropIndicator=false ⇒ 即使矩形仍在也零绘制。
+ *          断言用「指示器 grab − 基线 grab」的差异包围盒：不受条目文字/
+ *          网格/交替底色影响，直接锁 1px 线所在行与框的四边。
+ * @param kind 0=XTableView、1=XTreeView、2=XListView。
+ */
+static void xqvd_dropIndicatorShapes(int kind)
+{
+    XWidget* w = NULL;
+    XAbstractItemView* v = NULL;
+    XQDragModel dm;
+    XImage* baseShot = NULL;
+    XRect r1;
+    XDropEvent* ev;
+    int i;
+    struct XqvdCase
+    {
+        int pos;
+        int px;
+        int py;
+    } cases[4];
+
+    if (kind == 0)
+    {
+        XTableView* tv = XTableView_create(NULL, 0);
+        w = (XWidget*)tv;
+        v = tv ? &tv->m_base : NULL;
+    }
+    else if (kind == 1)
+    {
+        XTreeView* tv = XTreeView_create(NULL, 0);
+        w = (XWidget*)tv;
+        v = tv ? &tv->m_base : NULL;
+    }
+    else
+    {
+        XListView* lv = XListView_create(NULL, 0);
+        w = (XWidget*)lv;
+        v = lv ? &lv->m_base : NULL;
+    }
+    XQ_CHECK_MSG(v != NULL && w != NULL, "视图创建失败 kind=%d", kind);
+    if (!v || !w) return;
+
+    xqDragModel_init(&dm, 4, 2);
+    XAbstractItemView_setModel_base(v, (XAbstractItemModel*)&dm);
+    XAbstractItemView_setDragDropMode(
+        v, XAbstractItemViewDragDropMode_DragDrop);
+    XWidget_setGeometry(w, 0, 0, 320, 180);
+    XAbstractItemView_setDropIndicatorShown(v, true);
+
+    /* 行 1 的条目几何（三视图各自 visualRect 口径，含表头/滚动偏移）。 */
+    r1.x = 0;
+    r1.y = 0;
+    r1.width = 0;
+    r1.height = 0;
+    XQ_CHECK_MSG(XAbstractItemView_visualRect_base(v, 1, 0, &r1),
+                 "行 1 可视矩形可查 kind=%d", kind);
+    XQ_CHECK_MSG(r1.width > 16 && r1.height > 8,
+                 "行 1 可视矩形有效 kind=%d (%dx%d)", kind, r1.width,
+                 r1.height);
+    if (r1.width <= 16 || r1.height <= 8) goto cleanup;
+
+    baseShot = XWidget_grab(w);
+    XQ_CHECK_MSG(baseShot != NULL, "基线 grab 失败 kind=%d", kind);
+    if (!baseShot) goto cleanup;
+
+    /* dragEnter 建立 DraggingState（paintDropIndicator 的第二道门）。 */
+    ev = xqViewDrag_makeEvent(XEVENT_TYPE_DRAG_ENTER, r1.x + 5,
+                              r1.y + r1.height / 2,
+                              "application/x-qabstractitemmodeldatalist",
+                              "x", XDropAction_CopyAction,
+                              XDropAction_CopyAction);
+    XQ_CHECK_MSG(ev != NULL, "dragEnter 事件构造失败 kind=%d", kind);
+    if (ev)
+    {
+        (void)XCoreApplication_sendEvent((XObject*)v, (XEvent*)ev);
+        XQ_CHECK_MSG(XEvent_isAccepted((XEvent*)ev),
+                     "dragEnter 应接受 kind=%d", kind);
+        XQ_EQ_I64(XAbstractItemView_state(v),
+                  XAbstractItemViewDragState_DraggingState);
+        XClassDelete((XClass*)ev);
+    }
+
+    cases[0].pos = XAbstractItemViewDropIndicatorPosition_AboveItem;
+    cases[0].px = r1.x + 5;
+    cases[0].py = r1.y + 1;
+    cases[1].pos = XAbstractItemViewDropIndicatorPosition_BelowItem;
+    cases[1].px = r1.x + 5;
+    cases[1].py = r1.y + r1.height - 1;
+    cases[2].pos = XAbstractItemViewDropIndicatorPosition_OnItem;
+    cases[2].px = r1.x + 5;
+    cases[2].py = r1.y + r1.height / 2;
+    /* 视口空白：行 1 之后再越 3 行（4 行模型之外），且离控件边缘 >16px
+     * 避免触发自动滚动。 */
+    cases[3].pos = XAbstractItemViewDropIndicatorPosition_OnViewport;
+    cases[3].px = r1.x + 5;
+    cases[3].py = r1.y + r1.height * 3 + 10;
+
+    for (i = 0; i < 4; ++i)
+    {
+        XImage* shot;
+        XqvdImageDiff diff;
+        bool has;
+        int dx = 0;
+        int dy = 0;
+        int dw = 0;
+        int dh = 0;
+        ev = xqViewDrag_makeEvent(XEVENT_TYPE_DRAG_MOVE, cases[i].px,
+                                  cases[i].py,
+                                  "application/x-qabstractitemmodeldatalist",
+                                  "x", XDropAction_CopyAction,
+                                  XDropAction_CopyAction);
+        XQ_CHECK_MSG(ev != NULL, "dragMove 事件构造失败 kind=%d i=%d", kind,
+                     i);
+        if (!ev) continue;
+        (void)XCoreApplication_sendEvent((XObject*)v, (XEvent*)ev);
+        XQ_EQ_I64(XAbstractItemView_dropIndicatorPosition(v), cases[i].pos);
+        has = XAbstractItemView_dropIndicatorRect(v, &dx, &dy, &dw, &dh);
+        shot = XWidget_grab(w);
+        XQ_CHECK_MSG(shot != NULL, "grab 失败 kind=%d i=%d", kind, i);
+        if (!shot)
+        {
+            XClassDelete((XClass*)ev);
+            break;
+        }
+        xqvd_diffImages(baseShot, shot, &diff);
+        if (cases[i].pos ==
+            XAbstractItemViewDropIndicatorPosition_OnViewport)
+        {
+            /* Qt：OnViewport ⇒ dropIndicatorRect=QRect() ⇒ 零绘制
+             * （qabstractitemview.cpp:2106-2113；探针实测无墨水）。 */
+            XQ_CHECK_MSG(!has, "OnViewport 不应持有指示矩形 kind=%d", kind);
+            XQ_CHECK_MSG(diff.count == 0,
+                         "OnViewport 零绘制（Qt 置空矩形）kind=%d count=%d",
+                         kind, diff.count);
+        }
+        else if (cases[i].pos ==
+                 XAbstractItemViewDropIndicatorPosition_OnItem)
+        {
+            int wantMaxX;
+            int wantMaxY;
+            XQ_CHECK_MSG(has, "OnItem 应持有指示矩形 kind=%d", kind);
+            XQ_EQ_I64(dx, r1.x);
+            XQ_EQ_I64(dy, r1.y);
+            XQ_EQ_I64(dw, r1.width);
+            XQ_EQ_I64(dh, r1.height);
+            /* QPainter::drawRect(QRect) 的右/下边在 x+W / y+H（探针实测
+             * QRect(10,30,100,30) 的框落在 10..110 / 30..60）；贴控件
+             * 右/下边界时被裁剪到最后一像素。 */
+            wantMaxX = dx + dw;
+            if (wantMaxX >= XImage_width(shot))
+                wantMaxX = XImage_width(shot) - 1;
+            wantMaxY = dy + dh;
+            if (wantMaxY >= XImage_height(shot))
+                wantMaxY = XImage_height(shot) - 1;
+            XQ_EQ_I64(diff.minX, dx);
+            XQ_EQ_I64(diff.minY, dy);
+            XQ_EQ_I64(diff.maxX, wantMaxX);
+            XQ_EQ_I64(diff.maxY, wantMaxY);
+            XQ_CHECK_MSG(diff.count > 0, "OnItem 边框应上屏 kind=%d", kind);
+            /* 只描边不填充：条目中心像素与基线逐位相同。 */
+            XQ_CHECK_MSG(xqvd_pixelSame(baseShot, shot, dx + dw / 2,
+                                        dy + dh / 2),
+                         "OnItem 指示器不得填充条目内部 kind=%d", kind);
+        }
+        else
+        {
+            int lineY;
+            XQ_CHECK_MSG(has, "Above/Below 应持有指示矩形 kind=%d", kind);
+            XQ_EQ_I64(dh, 0);
+            XQ_CHECK_MSG(dx + dw <= XImage_width(shot),
+                         "指示线不应越出控件右缘 kind=%d", kind);
+            /* Above：Qt 矩形 Y=visualRect.top()；Below：缓存 Y 为
+             * visualRect.y+height，绘制回退 1px 落在 visualRect.bottom()。 */
+            lineY = (cases[i].pos ==
+                     XAbstractItemViewDropIndicatorPosition_AboveItem)
+                        ? r1.y
+                        : r1.y + r1.height - 1;
+            if (cases[i].pos ==
+                XAbstractItemViewDropIndicatorPosition_AboveItem)
+                XQ_EQ_I64(dy, r1.y);
+            else
+                XQ_EQ_I64(dy, r1.y + r1.height);
+            XQ_EQ_I64(diff.minX, dx);
+            XQ_EQ_I64(diff.maxX, dx + dw - 1);
+            XQ_EQ_I64(diff.minY, lineY);
+            XQ_EQ_I64(diff.maxY, lineY);
+            XQ_CHECK_MSG(diff.count >= dw - 2,
+                         "Above/Below 1px 横线像素数 kind=%d count=%d dw=%d",
+                         kind, diff.count, dw);
+        }
+        XClassDelete((XClass*)shot);
+        XClassDelete((XClass*)ev);
+
+        /* show=false 门：Above 已建立矩形后关开关（不再发 dragMove，矩形
+         * 仍留在缓存）⇒ 同幅位图零差异，证明是绘制门而非清矩形。 */
+        if (cases[i].pos ==
+            XAbstractItemViewDropIndicatorPosition_AboveItem)
+        {
+            XImage* offShot = NULL;
+            XqvdImageDiff gateDiff;
+            XAbstractItemView_setDropIndicatorShown(v, false);
+            offShot = XWidget_grab(w);
+            XQ_CHECK_MSG(offShot != NULL, "show=false grab 失败 kind=%d",
+                         kind);
+            if (offShot)
+            {
+                xqvd_diffImages(baseShot, offShot, &gateDiff);
+                XQ_CHECK_MSG(gateDiff.count == 0,
+                             "showDropIndicator=false ⇒ 零绘制 kind=%d "
+                             "count=%d",
+                             kind, gateDiff.count);
+                XClassDelete((XClass*)offShot);
+            }
+            XAbstractItemView_setDropIndicatorShown(v, true);
+        }
+    }
+
+    /* dragLeave ⇒ NoState + 清矩形：此后零绘制（第三道门反向锁）。 */
+    ev = xqViewDrag_makeEvent(XEVENT_TYPE_DRAG_LEAVE, 0, 0, "", "",
+                              XDropAction_IgnoreAction, 0);
+    if (ev)
+    {
+        (void)XCoreApplication_sendEvent((XObject*)v, (XEvent*)ev);
+        XClassDelete((XClass*)ev);
+    }
+    XQ_EQ_I64(XAbstractItemView_state(v),
+              XAbstractItemViewDragState_NoState);
+    {
+        XImage* leaveShot = XWidget_grab(w);
+        XQ_CHECK_MSG(leaveShot != NULL, "dragLeave 后 grab 失败 kind=%d",
+                     kind);
+        if (leaveShot)
+        {
+            XqvdImageDiff leaveDiff;
+            xqvd_diffImages(baseShot, leaveShot, &leaveDiff);
+            XQ_CHECK_MSG(leaveDiff.count == 0,
+                         "dragLeave 后零绘制 kind=%d count=%d", kind,
+                         leaveDiff.count);
+            XClassDelete((XClass*)leaveShot);
+        }
+    }
+
+cleanup:
+    if (baseShot) XClassDelete((XClass*)baseShot);
+    if (w) XClassDelete((XClass*)w);
+    XClassDeinit((XClass*)&dm);
+}
+
+/** @brief B20 像素锁：XTableView 四形态（基类助手接线后表视图）。 */
+XQ_TEST(XViewMimeDrag, dropIndicatorTableShapes)
+{
+    xqvd_dropIndicatorShapes(0);
+}
+
+/** @brief B20 像素锁：XTreeView 四形态（树视图 paintEvent 接线）。 */
+XQ_TEST(XViewMimeDrag, dropIndicatorTreeShapes)
+{
+    xqvd_dropIndicatorShapes(1);
+}
+
+/** @brief B20 像素锁：XListView 四形态（列表视图 paintEvent 接线）。 */
+XQ_TEST(XViewMimeDrag, dropIndicatorListShapes)
+{
+    xqvd_dropIndicatorShapes(2);
+}
+
+/**
+ * @brief V7：InternalMove 同父行重排走 **moveRows**（不 insert+remove）。
+ *
+ * 依据：Qt 6.8 `QTableView::dropEvent` 的行重排分支
+ * （qtableview.cpp:3120-3179）——源为自身且
+ * `(dropAction==Move || dragDropMode==InternalMove)`、非 overwrite、
+ * `dropOn` 给出「条目之间」（topIndex 无效 / col 有效）时，按选中行逐行
+ * `model()->moveRow(...)`；模型移动不可用则
+ * `// moveRows not implemented, fall back to default`
+ * `QAbstractItemView::dropEvent(event)`（:3175-3178）。
+ * QListView::dropEvent 同构（qlistview.cpp:886-951，仅图标模式）。
+ *
+ * 本库落点：`XTableView` 的 dropEvent 覆写 → 基类
+ * `XAbstractItemView_tryInternalMoveReorder`（判定 + moveRows 调用）→
+ * 失败链回基类 dropMimeData 插入路径。**模型 move 族在本库尚非虚槽**
+ * （XAbstractItemModel_moveRows 是普通函数），模型侧重载能力归模型域。
+ */
+XQ_TEST(XViewMimeDrag, internalMoveReorderUsesModelMoveRows)
+{
+    XTableView* tv = XTableView_create(NULL, 0);
+    XQDragModel dm;
+    XDropEvent* ev;
+    XRect r3;
+    XQ_REQUIRE(tv != NULL);
+    xqDragModel_init(&dm, 5, 2);
+    XAbstractItemModel_setData_2(&dm.m_base, 0, 0, "r0");
+    XAbstractItemModel_setData_2(&dm.m_base, 1, 0, "r1");
+    XAbstractItemModel_setData_2(&dm.m_base, 2, 0, "r2");
+    XAbstractItemModel_setData_2(&dm.m_base, 3, 0, "r3");
+    XAbstractItemModel_setData_2(&dm.m_base, 4, 0, "r4");
+    XWidget_resize((XWidget*)tv, 400, 200);
+    XAbstractItemView_setModel_base(&tv->m_base, &dm.m_base);
+    XAbstractItemView_setDragDropMode(&tv->m_base,
+                                      XAbstractItemViewDragDropMode_InternalMove);
+    /* 选中第 1 行（setCurrentIndex 缺省 ClearAndSelect）。 */
+    XAbstractItemView_setCurrentIndex(&tv->m_base, 1, 0);
+
+    /* 落在第 3 行下缘 ⇒ BelowItem ⇒ 目标插入位 = 4（移动前下标）。 */
+    r3 = XTableView_visualRect(tv, 3, 0);
+    XQ_CHECK_MSG(r3.width > 0 && r3.height > 1,
+                 "测试前提：第 3 行应有有效矩形（%d×%d）", r3.width,
+                 r3.height);
+    ev = xqViewDrag_makeEvent(XEVENT_TYPE_DROP, r3.x + 10,
+                              r3.y + r3.height - 2,
+                              "application/x-qabstractitemmodeldatalist", "",
+                              XDropAction_MoveAction,
+                              XDropAction_MoveAction);
+    XQ_REQUIRE(ev != NULL);
+    XEvent_ignore((XEvent*)ev);
+    (void)XCoreApplication_sendEvent((XObject*)tv, (XEvent*)ev);
+    XQ_CHECK_MSG(XEvent_isAccepted((XEvent*)ev),
+                 "InternalMove 行间落点必须接受（moveRows 分支）");
+    /* 关键：行数不变（moveRows，不是 insert+remove）。 */
+    XQ_EQ_I64(XAbstractItemModel_rowCount(&dm.m_base), 5);
+    /* 第 1 行移到目标位 4（移动前下标语义 ⇒ 新下标 3），其余顺移。 */
+    XQ_EQ_STR(XAbstractItemModel_data_2(&dm.m_base, 3, 0), "r1");
+    XQ_EQ_STR(XAbstractItemModel_data_2(&dm.m_base, 0, 0), "r0");
+    XQ_EQ_STR(XAbstractItemModel_data_2(&dm.m_base, 1, 0), "r2");
+    XQ_EQ_STR(XAbstractItemModel_data_2(&dm.m_base, 2, 0), "r3");
+    XQ_EQ_STR(XAbstractItemModel_data_2(&dm.m_base, 4, 0), "r4");
+    /* [§4515 欠账②补洞] XTableView 无 widget 级选区跟随（dropEvent 调基类
+     * 助手后即返回）⇒ 跟随只能由模型层通道补：moveRows 后选中的还是同一
+     * 个条目（Qt 持久索引语义，qabstractitemmodel.cpp:2228-2260）。旧代码
+     * （XItemSelectionModel 未接 move 信号）下选区停旧行号 ⇒ 本段断言红。 */
+    {
+        XItemSelectionModel* tsm = XAbstractItemView_selectionModel(&tv->m_base);
+        XQ_REQUIRE(tsm != NULL);
+        XQ_CHECK_MSG(XItemSelectionModel_isSelected(tsm, 3, 0),
+                     "InternalMove 后选中的还是同一个条目（行 1→3）");
+        XQ_CHECK_MSG(!XItemSelectionModel_isSelected(tsm, 1, 0),
+                     "旧行号不得残留选中");
+        /* [§4515 欠账②视图侧收口] 视图级当前行同样随 move 迁移（Qt 的
+         * QAbstractItemViewPrivate::current 是持久索引自动跟随；X 端经
+         * XAbstractItemView 的 rowsMoved 跟随槽显式映射）。摘除该槽的
+         * 两条连接（XAbstractItemView.c XAIV_MODEL_CONNECT 段）即本断言
+         * 红——抓「current 跟随通道被拔」回归。 */
+        XQ_CHECK_MSG(XAbstractItemView_currentRow(&tv->m_base) == 3,
+                     "视图级当前行必须随 move 迁移（持久索引语义）");
+    }
+    XClassDelete((XClass*)ev);
+
+    /* 对照组：模型不支持 Move（基类缺省 supportedDropActions=Copy）⇒
+     * moveRows 分支不成立，回落 dropMimeData 插入路径，空载荷被拒 ⇒
+     * 行数/顺序不变、事件忽略（绝不"悄悄插一行"）。 */
+    {
+        XAbstractItemModel* plain = XAbstractItemModel_create();
+        XDropEvent* ev2;
+        XQ_REQUIRE(plain != NULL);
+        XAbstractItemModel_setDimension(plain, 5, 2);
+        XAbstractItemModel_setData_2(plain, 1, 0, "p1");
+        XAbstractItemView_setModel_base(&tv->m_base, plain);
+        XAbstractItemView_setCurrentIndex(&tv->m_base, 1, 0);
+        ev2 = xqViewDrag_makeEvent(XEVENT_TYPE_DROP, r3.x + 10,
+                                   r3.y + r3.height - 2,
+                                   "application/x-qabstractitemmodeldatalist",
+                                   "", XDropAction_MoveAction,
+                                   XDropAction_MoveAction);
+        XQ_REQUIRE(ev2 != NULL);
+        XEvent_ignore((XEvent*)ev2);
+        (void)XCoreApplication_sendEvent((XObject*)tv, (XEvent*)ev2);
+        XQ_CHECK(!XEvent_isAccepted((XEvent*)ev2));
+        XQ_EQ_I64(XAbstractItemModel_rowCount(plain), 5);
+        XQ_EQ_STR(XAbstractItemModel_data_2(plain, 1, 0), "p1");
+        XClassDelete((XClass*)ev2);
+        XAbstractItemView_setModel_base(&tv->m_base, NULL);
+        XClassDelete((XClass*)plain);
+    }
+
+    XClassDelete((XClass*)tv);
+    XClassDeinit((XClass*)&dm);
 }
 
 #endif /* XGUI_ON && XWIDGET_ON && XTABLEWIDGET_ON && XWINDOWEVENT_ON */

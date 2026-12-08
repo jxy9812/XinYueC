@@ -1124,6 +1124,18 @@ static void VX_dockWidget_mouseMoveEvent(XWidget* self, XEvent* event)
              * 防止指示器残留与拖动悬挂。 */
             dock->m_dragging = false;
             XWidget_releaseMouse(self);
+            /* [GroupedDragging 组浮窗容器 2026-12-06 SP-08b] 组浮窗拖动
+             * 同款安全收口（整组落回/保持浮动由 finishGroupDrop 决定）；
+             * 容器随行标志在收口后清位（release 主路径同款）。 */
+            if (dock->m_groupWindow && dock->m_host &&
+                !dock->m_ctrlDrag) {
+                XPoint lp = XMouseEvent_position(me);
+                XPoint gg = xdw_pointerGlobal(self, me, &lp);
+                XMainWindow_finishGroupDrop((XMainWindow*)dock->m_host,
+                                            dock, dock->m_groupWindow,
+                                            &gg);
+                dock->m_groupWindow = NULL;
+            }
             if (dock->m_floating && dock->m_host && !dock->m_ctrlDrag) {
                 XPoint lp = XMouseEvent_position(me);
                 XPoint gg = xdw_pointerGlobal(self, me, &lp);
@@ -1156,7 +1168,7 @@ static void VX_dockWidget_mouseMoveEvent(XWidget* self, XEvent* event)
             }
             xdw_lastFollowMs = nowMs;
         }
-        if (!dock->m_floating) {
+        if (!dock->m_floating && !dock->m_groupWindow) {
             /* 停靠态拖出阈值（对标 Qt qdockwidget.cpp:982-985）：按下
              * 点到当前点的曼哈顿距离严格大于 QApplication::
              * startDragDistance 才启动拖动并脱靠，单击不误浮动。
@@ -1169,18 +1181,68 @@ static void VX_dockWidget_mouseMoveEvent(XWidget* self, XEvent* event)
                 XEvent_accept(event);
                 return;
             }
-            XDW_TRACE("undock: dist=(%d,%d) -> setFloating(true)", dx, dy);
-                        xdw_setFloatingImpl(dock, true, false);
-                        /* 实现体内部按"程序性浮动"清了 m_dragging 并解除了抓取：
-             * 本路径是拖出延续，需重新置位拖动态并重新抓取鼠标，否则
-             * 跟随中断、释放时回归停靠判定因 !m_dragging 早退。 */
-            dock->m_dragging = true;
-            XWidget_grabMouse(self);
-            /* 脱靠后面板按停靠位原位落出（全局原点不变），抓取偏移
-             * （按下点−面板原点）跨态不变——指针相对标题条的落点保持
-             * 不变，脱靠瞬间面板不跳位。 */
+            /* [GroupedDragging 组浮窗容器 2026-12-06 SP-08b] 整组拔出
+             * 门（对标 unplug 调用链：qdockwidget.cpp startDrag 的
+             * group 判据 → qmainwindowlayout.cpp:2887 scope==Group &&
+             * dockOptions & GroupedDragging && path.size()>3 →
+             * unplugGroup :2784-2802 整组拔出）。成功 ⇒ 面板不动、容器
+             * 成跟指窗（m_groupWindow）；门控不满足（选项关/未成组/
+             * 单员组）⇒ 回落既有单面板浮出。Ctrl 拖动=单体拔出
+             * （DragScope::Widget 口径）：不走整组，照旧自身浮出——
+             * 若面板原随组浮在容器，浮出后按容器余量自毁检查（Qt
+             * destroyIfSingleItemLeft，qmainwindowlayout.cpp:701-737）。 */
+            {
+                XWidget* grp = (dock->m_host && !dock->m_ctrlDrag)
+                                   ? XMainWindow_floatGroupUnplug(
+                                         (XMainWindow*)dock->m_host, dock)
+                                   : NULL;
+                if (grp) {
+                    XDW_TRACE("undock: group window=%p (grouped drag)",
+                              (void*)grp);
+                    dock->m_groupWindow = grp;
+                }
+            }
+            if (!dock->m_groupWindow) {
+                bool wasCtrl = dock->m_ctrlDrag;
+                XDW_TRACE("undock: dist=(%d,%d) -> setFloating(true)",
+                          dx, dy);
+                /* 实现体内部快照并同步组窗余量（复核修复收口：单体自容
+                 * 器拔出的自毁检查统一在 xdw_setFloatingImpl 内，此处不
+                 * 再显式同步——双重同步会拿已销毁的容器指针）。 */
+                xdw_setFloatingImpl(dock, true, false);
+                /* 实现体内部按"程序性浮动"清了 m_dragging 并解除了抓取：
+                 * 本路径是拖出延续，需重新置位拖动态并重新抓取鼠标，否则
+                 * 跟随中断、释放时回归停靠判定因 !m_dragging 早退。 */
+                dock->m_dragging = true;
+                XWidget_grabMouse(self);
+                /* 实现体同点清了 m_ctrlDrag（qdockwidget.cpp:1461 的
+                 * endDrag(Abort) 口径）——拖出延续不是 Abort，按下时的
+                 * Ctrl 判定必须带满全程，否则释放时 !m_ctrlDrag 会走
+                 * finishDrop 落位、Ctrl 拖动"释放不落位保持浮动"
+                 * （qdockwidget.cpp:933-935 置位口径）失真。非 Ctrl 拖动
+                 * wasCtrl=false，行为不变。 */
+                dock->m_ctrlDrag = wasCtrl;
+                /* 脱靠后面板按停靠位原位落出（全局原点不变），抓取偏移
+                 * （按下点−面板原点）跨态不变——指针相对标题条的落点保持
+                 * 不变，脱靠瞬间面板不跳位。 */
+            }
         }
-        if (dock->m_floating) {
+        if (dock->m_groupWindow) {
+            /* [GroupedDragging 组浮窗容器 2026-12-06 SP-08b] 整组随指：
+             * 面板不动，容器平移（Qt unplug 的 "dragging a floating
+             * window as it" 分支，qmainwindowlayout.cpp:2844-2852——
+             * 拖的是组窗本身）。抓取偏移在拔出时不变（容器原点=面板
+             * 全局原点，floatGroupUnplug 按面板矩形落容器）。 */
+            XWidget* win = dock->m_groupWindow;
+            XRect oldG = XWidget_geometry(win);
+            int nx = g.x - dock->m_dragOffset.x;
+            int ny = g.y - dock->m_dragOffset.y;
+            if (nx != oldG.x || ny != oldG.y) {
+                XRect newG;
+                XRect_init(&newG, nx, ny, oldG.width, oldG.height);
+                XWidget_setGeometryRect(win, &newG);
+            }
+        } else if (dock->m_floating) {
             /* 浮动态跟指：面板原点 = 指针全局坐标 − 抓取偏移（对标 Qt
              * QDockWidget::startDrag 的 dragOffset 语义）。绝对定位式
              * （非增量式）：节流丢弃的中间位置由下一条移动按最新指针
@@ -1198,7 +1260,12 @@ static void VX_dockWidget_mouseMoveEvent(XWidget* self, XEvent* event)
         }
         XDW_TRACE("move global=(%d,%d) win=(%d,%d)",
                   g.x, g.y, XWidget_x(self), XWidget_y(self));
-        if (dock->m_floating && dock->m_host && !dock->m_ctrlDrag) {
+        if (dock->m_groupWindow && dock->m_host && !dock->m_ctrlDrag) {
+            /* 组拖动的宿主落点预览：被抓面板作代表（三分区计划 +
+             * allowedAreas 闸链与单面板同源；多成员组的任意区口径在
+             * finishGroupDrop 侧按 Qt :1659-1666 放开）。 */
+            XMainWindow_hoverDrop((XMainWindow*)dock->m_host, self, &g);
+        } else if (dock->m_floating && dock->m_host && !dock->m_ctrlDrag) {
             /* 拖动中衔接宿主落点预览（qdockwidget.cpp:1051-1052）。 */
             XMainWindow_hoverDrop((XMainWindow*)dock->m_host, self, &g);
         }
@@ -1283,6 +1350,10 @@ static void xdw_endDragKeepFloating(XDockWidget* dock)
  *             qdockwidget.cpp:822-824，收口见 xdw_endDragKeepFloating）。
  *             Ctrl 拖动（m_ctrlDrag）跳过落位（对标 qdockwidget.cpp:933-935
  *             置位 ctrlDrag 后 endDrag 经 layout->restore 保持浮动）。
+ *             [GroupedDragging 组浮窗容器 2026-12-06 SP-08b] 组随行拖动
+ *             （m_groupWindow 在位）的释放改走 XMainWindow_finishGroupDrop
+ *             ——整组落回（对标组窗项 plug，qmainwindowlayout.cpp:1183-
+ *             1198）；无落点/原地释放 ⇒ 容器保持浮动。
  * @param      self 目标控件。
  * @param      event 鼠标释放事件。
  * @return     无返回值。
@@ -1303,6 +1374,41 @@ static void VX_dockWidget_mouseReleaseEvent(XWidget* self, XEvent* event)
     dock->m_dragging = false;
     /* 约束：落位调用在 releaseMouse 之后（先解除抓取再触发宿主重排）。 */
     XWidget_releaseMouse(self);
+    /* [GroupedDragging 组浮窗容器 2026-12-06 SP-08b] 整组放回：释放点
+     * 交宿主组落位服务（对标组窗项 plug，qmainwindowlayout.cpp:1183-1198
+     * + QDockWidgetGroupWindow::apply :647-655）。无落点 ⇒ 容器保持浮
+     * 动（Qt plug 失败分支）；落位/保持浮动两向都收掉组拖动标志。 */
+    if (dock->m_groupWindow && dock->m_host && !dock->m_ctrlDrag) {
+        XMainWindow* gmw = (XMainWindow*)dock->m_host;
+        int garea;
+        me = (XMouseEvent*)event;
+        local = XMouseEvent_position(me);
+        g = xdw_pointerGlobal(self, me, &local);
+        /* 与单面板释放同一真实拖动门（qdockwidget.cpp:822 前的位移
+         * 判定；原地单击不落位——组窗保持浮动，同既有浮动口径）。 */
+        {
+            int dx = g.x - dock->m_pressGlobal.x;
+            int dy = g.y - dock->m_pressGlobal.y;
+            if (dx < 0) dx = -dx;
+            if (dy < 0) dy = -dy;
+            if (dx + dy <= XApplication_startDragDistance()) {
+                XDW_TRACE("release: group below threshold dist=(%d,%d), "
+                          "keep group floating", dx, dy);
+                dock->m_groupWindow = NULL;
+                dock->m_ctrlDrag = false;
+                XEvent_accept(event);
+                return;
+            }
+        }
+        XDW_TRACE("release: finishGroupDrop global=(%d,%d)", g.x, g.y);
+        garea = XMainWindow_finishGroupDrop(gmw, dock,
+                                            dock->m_groupWindow, &g);
+        XDW_TRACE("release: finishGroupDrop area=%d", garea);
+        dock->m_groupWindow = NULL;
+        dock->m_ctrlDrag = false;
+        XEvent_accept(event);
+        return;
+    }
     if (dock->m_floating && dock->m_host && !dock->m_ctrlDrag) {
         me = (XMouseEvent*)event;
         local = XMouseEvent_position(me);
@@ -1390,6 +1496,9 @@ static void VX_dockWidget_closeEvent(XWidget* self, XEvent* event)
     if (dock->m_dragging) {
         dock->m_dragging = false;
         dock->m_ctrlDrag = false;
+        /* [GroupedDragging 组浮窗容器 2026-12-06 SP-08b] 组随行标志一并
+         * 收口（容器本体不动——浮窗组保持，下次拖动重新随行）。 */
+        dock->m_groupWindow = NULL;
         XWidget_releaseMouse(self);
     }
     host = dock->m_host;
@@ -1400,6 +1509,22 @@ static void VX_dockWidget_closeEvent(XWidget* self, XEvent* event)
         /* 非 Closable 且宿主可见：拒绝关闭（qdockwidget.cpp:1586-1587）。 */
         XEvent_ignore(event);
         return;
+    }
+    /* [GroupedDragging 组浮窗容器 2026-12-06 SP-08b 复核修复] 容器成员
+     * 关闭 = 成员离组回主窗（隐藏态保持），随后组窗余量同步——Qt 组窗
+     * eventFilter 的 Close 分支先 reparent + setFloating(false)（
+     * qmainwindowlayout.cpp:680-686），收尾经 ChildRemoved →
+     * destroyIfSingleItemLeft / destroyOrHideIfEmpty（:657-664/:439-475）。
+     * 不做此步则容器里全是隐藏成员仍可见（≥2 员组 hide 分支无人触发），
+     * 屏幕残留空白浮窗。先换父再同步：同步的计数按"父链=容器的成员"
+     * 收口，成员留在容器里会让"恰 1 员"分支把隐藏面板误自立成浮窗。 */
+    if (host) {
+        XWidget* grp = XMainWindow_floatGroupWindowOf((XMainWindow*)host,
+                                                      self);
+        if (grp) {
+            XWidget_setParent(self, host, (XWidgetFlags)XWindowType_Widget);
+            XMainWindow_floatGroupSync((XMainWindow*)host, grp);
+        }
     }
     /* 接受关闭：Qt 的 close 语义即 hide（QWidget::close → setVisible(false)）。
      * 浮动态在此先行隐藏，避免驱动侧 accept→destroy 销毁原生窗。 */
@@ -1461,15 +1586,36 @@ static void VX_dockWidget_deinit(XDockWidget* self)
         self->m_toggleAction = NULL;
     }
     {
-        /* 复扫 R-83 配套：自定义标题条为借用承载（宏开启=父类槽位，
-         * 经 xdw_titleBar/XWidget_titleBarWidget 读）——析构级联删子前
-         * 先摘除父链，控件归还调用方（面板不删除）；父类槽位清空由
-         * 基类 VXWidget_deinit 收尾，行为与自有成员置空等价。 */
+        /* Qt 6.8 所有权口径（2026-11-26 收口）：自定义标题条是 dock 的
+         * **子控件**——QDockWidgetLayout::setWidgetForRole 用 addChildWidget
+         * 挂为停靠面板子件（qdockwidget.cpp:408-425），QDockWidget 析构时随
+         * QObject 父子链删除。本框架的子链级联按 `Class_IsHeap` 分流
+         * （XObject.c:125-128：堆对象 `XClassDelete` 释放、栈对象
+         * `XClassDeinit` 就地反初始化），故按对象存储类别分别对齐：
+         *   · **堆**条（XWidget_create；Qt 里唯一存在的形态）保持
+         *     parent=self **不摘** ⇒ 随下方 XClass_Deinit_Parent(XWidget) 的
+         *     子链级联释放——dock 接管，与 Qt 一致；
+         *   · **栈**条（X 扩展；Qt 没有栈上 QWidget）摘父链归还调用方——
+         *     否则级联会对栈对象先做一次 deinit，调用方随后再 deinit 即
+         *     双重析构。这就是「借用」契约仅存的逃生口：借用只对栈对象
+         *     成立，堆对象在析构点转移给面板。
+         * 父类槽位必须先清空（宏开启时）：基类 VXWidget_releaseResources 的
+         * 控件级「借用归还」会在 VXWidget_deinit 里再把槽位条摘成无父顶层
+         * （XWidget.c），那会绕过子链级联、把堆条漏成隐藏顶层窗。清槽即
+         * Qt 的 `item_list[r] = 0`（qdockwidget.cpp:420-421），但不经
+         * XWidget_setTitleBarWidget 的摘链动作。 */
         XWidget* bar = xdw_titleBar(self);
-        if (bar) {
-            if (XWidget_parentWidget(bar) == (XWidget*)self)
-                XWidget_setParent(bar, NULL, 0);
+        bool barParented =
+            (bar != NULL && XWidget_parentWidget(bar) == (XWidget*)self);
+        if (barParented && !Class_IsHeap(bar)) {
+            /* 栈条：借用归还（改造前行为不变，避免级联对栈对象 deinit）。 */
+            XWidget_setParent(bar, NULL, 0);
         }
+#if XGUI_CUSTOM_TITLEBAR_ON
+        self->m_base.m_titleBarWidget = NULL;
+#else
+        self->m_titleBar = NULL;
+#endif
     }
     if (self->m_host) {
         /* 析构时摘除宿主销毁监听（setHost 建立的回链）。 */
@@ -1636,6 +1782,7 @@ static void xdw_setFloatingImpl(XDockWidget* self, bool floating,
 {
     XWidget* selfw;
     XWidget* host;
+    XWidget* wasFloatGroup;
     XPoint origin;
     XPoint globalPos;
     int w;
@@ -1695,6 +1842,17 @@ static void xdw_setFloatingImpl(XDockWidget* self, bool floating,
      *    fbdev 腾空区恢复（XWindow.c 的 hide 恢复链）。 */
     if (!hidden)
         XWidget_setVisible(selfw, false);
+    /* [GroupedDragging 组浮窗容器 2026-12-06 SP-08b 复核修复] 容器成员
+     * 经本实现体浮出（双击标题条 toggle :1075 / 标题条浮动钮 / 程序性
+     * setFloating）= 单体退出组窗（Qt：QDockWidgetGroupWindow 的
+     * ChildRemoved → destroyIfSingleItemLeft，qmainwindowlayout.cpp:
+     * 657-664/701-737——「单成员容器只许临时存在」）⇒ 换父**前**快照
+     * 容器，落浮后同步余量（自毁/末员自立/收起）。不快照则成员已摘出、
+     * 事后无从定位容器（实测：双击后容器永存，余员隐藏态 ⇒ 空白浮窗）。 */
+    wasFloatGroup = (floating && host)
+                        ? XMainWindow_floatGroupWindowOf((XMainWindow*)host,
+                                                         selfw)
+                        : NULL;
     self->m_floating = floating;
     if (floating) {
         /* 对标 Qt：setFloating(true) 脱离主窗布局，转成独立顶层窗口。
@@ -1791,6 +1949,13 @@ static void xdw_setFloatingImpl(XDockWidget* self, bool floating,
     }
     if (host)
         XMainWindow_updateDockLayout((XMainWindow*)host);
+    /* [GroupedDragging 组浮窗容器 2026-12-06 SP-08b 复核修复] 组窗余量
+     * 同步收口（须在上方宿主重排之后：updateDockLayout → dockGroupSync
+     * 先把浮出成员摘出标签组、余员恢复，容器计数才是终值）——0 员自毁
+     * / 恰 1 员末员自立+自毁 / ≥2 员无可见成员收起（Qt
+     * destroyIfSingleItemLeft :701-737 + destroyOrHideIfEmpty :439-475）。 */
+    if (wasFloatGroup)
+        XMainWindow_floatGroupSync((XMainWindow*)host, wasFloatGroup);
     /* 【同步补内容布局 2026-11-04】回归停靠：宿主重排把面板摆到新的
      *   停靠矩形（尺寸随之变），而承载内容布局的 RESIZE 事件**异步
      *   投递**——本函数末尾的宿主当帧重绘先于 RESIZE 派发 ⇒ 当帧绘出
@@ -1878,13 +2043,46 @@ bool XDockWidget_isAreaAllowed(const XDockWidget* self, int area)
 #if XGUI_CUSTOM_TITLEBAR_ON
 void XDockWidget_setTitleBarWidget(XDockWidget* self, XWidget* widget)
 {
+    XWidget* old;
+    bool oldWasChild;
     if (!self) return;
-    /* 挂载/解挂/借用契约统一交父类控件级通用槽实现（同指针幂等短路、
-     * 旧条隐藏解挂归还创建方不释放、新条挂为本面板子控件并显式 show、
-     * update + 顶层装饰同步）；查询 API 无额外语义，头文件宏映射父类
-     * XWidget_titleBarWidget 纯读槽。本面板内部消费点（布局钉位/绘制
-     * 分流/输入门禁/析构解挂）统一经 xdw_titleBar 读父类槽位。 */
+    old = xdw_titleBar(self);
+    /* 同指针幂等（与父类共享槽的早退一致）：也保证下面的「旧条恢复父链 +
+     * 隐藏」只对**真替换**执行——否则会把当前生效的条自己隐藏掉。 */
+    if (old == widget) return;
+    /* 调用前是否挂在本面板上：父类共享槽只对该状态的条做「摘链归还」，
+     * 下方按此判据决定是否把堆旧条重新挂回子链（调用方已把旧条改嫁到
+     * 别处的，不抢回）。 */
+    oldWasChild = (old != NULL && XWidget_parentWidget(old) == (XWidget*)self);
+    /* 挂载/解挂契约统一交父类控件级通用槽实现（同指针幂等短路、新条挂
+     * 为本面板子控件并显式 show、update + 顶层装饰同步）；查询 API 无
+     * 额外语义，头文件宏映射父类 XWidget_titleBarWidget 纯读槽。本面板
+     * 内部消费点（布局钉位/绘制分流/输入门禁/析构解挂）统一经
+     * xdw_titleBar 读父类槽位。
+     * 【旧条所有权 2026-11-26】共享槽按「借用归还」写：旧条先 hide 再
+     * `setParent(old, NULL, 0)` 摘成无父顶层（连带建/销桥接窗）——与 Qt
+     * 不一致，且旧条此后成无人释放的隐藏顶层窗（泄漏）。Qt 6.8
+     * QDockWidget::setTitleBarWidget（qdockwidget.cpp:1837-1846）→
+     * QDockWidgetLayout::setWidgetForRole（qdockwidget.cpp:408-425）：
+     * `old->hide(); removeWidget(old);`——removeWidget 只删布局项、**不动
+     * 父链** ⇒ 旧条仍是 QDockWidget 的子控件、只是隐藏（是否再 show 由
+     * 调用方决定）。故共享槽返回后把**堆**旧条父链恢复回本面板：所有权
+     * 仍归调用方（本面板在**替换点**不删除旧条），但生命期回到 Qt 的
+     * QObject 父子口径——堆旧条随面板析构级联释放；要自管寿命的调用方
+     * 在替换后自行 `XWidget_setParent(old, NULL, 0)` 显式摘除。
+     * **栈**旧条不恢复父链（保持共享槽的归还结果）——见下方分支注。 */
     XWidget_setTitleBarWidget((XWidget*)self, widget);
+    if (old) {
+        /* Qt 同口径（仅堆条）：旧条隐藏 + 仍在面板子链上。"退出条区布局"
+         * 由下方 xdw_layoutTitleBar 只摆**当前槽位值**自然兑现（隐藏即
+         * 不绘制、不参与鼠标命中）；几何保持原状——Qt 的 removeWidget 也
+         * 不移动它。栈条是 X 扩展（Qt 无栈上 QWidget）：若也恢复父链，
+         * 面板析构的子链级联会对栈对象先 deinit 一次，调用方随后再
+         * deinit 即双重析构 ⇒ 栈条维持共享槽的「摘链归还」逃生口。 */
+        if (oldWasChild && Class_IsHeap(old))
+            XWidget_setParent(old, (XWidget*)self, 0);
+        XWidget_setVisible(old, false);
+    }
     /* 评审返修补回挂载即钉位（原自有 setter 语义）：父类实现只挂载不
      * 摆位（摆位归消费方），若不在挂载点立即铺满标题条区，已定型尺寸
      * 且可见的活面板换挂/新挂 0 尺寸条时，条保持 0/旧几何直至面板下一
@@ -1899,11 +2097,17 @@ void XDockWidget_setTitleBarWidget(XDockWidget* self, XWidget* widget)
     if (!self || self->m_titleBar == widget) return;
     old = self->m_titleBar;
     if (old) {
-        /* 借用承载（头文件契约 m_titleBar 为借用）：旧自定义标题条
-         * 不删除，若曾挂到本面板则摘父链归还调用方（同 setWidget 的
-         * 摘除语义）。 */
+        /* 旧条所有权与 Qt 同口径（本类自有实现分支；=1 分支由共享槽返回
+         * 后按存储类别处理，见上方）：堆旧条只隐藏、**不摘父链** ⇒ 仍是
+         * 本面板子控件（Qt 6.8 QDockWidgetLayout::setWidgetForRole 的
+         * `old->hide(); removeWidget(old);`，qdockwidget.cpp:408-425）。
+         * "退出条区布局"由 xdw_layoutTitleBar 只摆当前槽位值自然兑现；
+         * 旧条几何保持原状（Qt removeWidget 不移动控件）。要自管旧条寿命
+         * 的调用方在替换后自行 XWidget_setParent(old, NULL, 0) 显式摘除。
+         * 栈旧条摘父链归还调用方（X 扩展逃生口，理由同宏开分支）。 */
         XWidget_setVisible(old, false);
-        if (XWidget_parentWidget(old) == (XWidget*)self)
+        if (!Class_IsHeap(old) &&
+            XWidget_parentWidget(old) == (XWidget*)self)
             XWidget_setParent(old, NULL, 0);
     }
     self->m_titleBar = widget;

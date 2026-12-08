@@ -42,9 +42,21 @@
 #if XGUI_ON && XTEXTDOCUMENT_ON
 
 #include "XTextDocument.h"
+#include "XTextDocumentLayout.h" /* markContentsDirty 的布局收口锁。 */
 #include "XTextFormat.h"
 #include "XMemory.h"
 #include "XObject.h"
+
+#if XINPUTMETHOD_ON
+#include "XTextEdit.h"
+#include "XPlainTextEdit.h"
+#include "XWidget.h"
+#include "XTextControl.h"
+#include "XInputMethod.h"
+#include "XVariant.h"
+#include "XClass.h"
+#include "XGeometry.h"
+#endif
 
 #include <math.h>
 #include <string.h>
@@ -837,6 +849,11 @@ XQ_TEST(XTextDocument, markContentsDirty)
         XTextDocument_create_ex(XCLASS_DEFAULT_MEMORY_TYPE);
     XQ_REQUIRE(doc != NULL);
 
+    /* 清空文档自建布局器：本用例锁的是「无布局器时脏区保留待查询」
+     * 分支（Qt 的 `if (d->lout)` 不成立）。有布局器时的「通知 + 复位」
+     * 口径见下方 markContentsDirtyNotifiesLayout。 */
+    XTextDocument_setDocumentLayout_ref(doc, NULL);
+
     /* 初值无脏区 */
     XQ_CHECK(!XTextDocument_isContentsDirty(doc));
     XQ_EQ_I64(XTextDocument_contentsDirtyFrom(doc), -1);
@@ -879,6 +896,49 @@ XQ_TEST(XTextDocument, markContentsDirty)
     XTextDocument_markContentsDirty(NULL, 0, 0);
     XQ_CHECK(!XTextDocument_isContentsDirty(NULL));
     XTextDocument_resetContentsDirty(NULL);
+
+    XClassDelete((XClass*)doc);
+}
+
+/**
+ * @brief markContentsDirty 在有布局器时通知布局器并复位脏区（无布局器时保留）。
+ * @details Qt 6.8.3 QTextDocument::markContentsDirty（qtextdocument.cpp:
+ *          615-625）：
+ *          `d->documentChange(from, length);
+ *           if (!d->inContentsChange) {
+ *               if (d->lout) {
+ *                   d->lout->documentChanged(d->docChangeFrom,
+ *                                            d->docChangeOldLength,
+ *                                            d->docChangeLength);
+ *                   d->docChangeFrom = -1;
+ *               }
+ *           }`
+ *          ⇒ 有布局器：通知后 docChangeFrom 复位（isContentsDirty false）；
+ *          无布局器：脏区保留供查询。改前两者都保留（注释自述「不伪造
+ *          布局回调」）。
+ */
+XQ_TEST(XTextDocument, markContentsDirtyNotifiesLayout)
+{
+    XTextDocument* doc = XTextDocument_create();
+    XTextDocumentLayout* lay;
+    XQ_REQUIRE(doc != NULL);
+    lay = XTextDocumentLayout_create();
+    XQ_REQUIRE(lay != NULL);
+
+    /* 有布局器（接管档）：登记即通知并复位（Qt `if (d->lout)` 分支）。 */
+    XTextDocument_setDocumentLayout_ref(doc, lay);
+    XTextDocument_markContentsDirty(doc, 2, 5);
+    XQ_CHECK_MSG(!XTextDocument_isContentsDirty(doc),
+                 "有布局器时 markContentsDirty 应通知后复位 docChangeFrom");
+    XQ_EQ_I64(XTextDocument_contentsDirtyFrom(doc), -1);
+    XQ_EQ_I64(XTextDocument_contentsDirtyLength(doc), 0);
+
+    /* 无布局器：脏区保留（供查询/下次布局收口）。 */
+    XTextDocument_setDocumentLayout_ref(doc, NULL); /* 释放自建布局器。 */
+    XTextDocument_markContentsDirty(doc, 4, 3);
+    XQ_CHECK(XTextDocument_isContentsDirty(doc));
+    XQ_EQ_I64(XTextDocument_contentsDirtyFrom(doc), 4);
+    XQ_EQ_I64(XTextDocument_contentsDirtyLength(doc), 3);
 
     XClassDelete((XClass*)doc);
 }
@@ -975,5 +1035,388 @@ XQ_TEST(XTextDocument, renderFieldsUnchanged)
     }
     XClassDelete((XClass*)doc);
 }
+
+/* ==================== 属性表守卫（B5 栈垃圾根修） ==================== */
+
+/** @brief 把栈实例伪造成「同址上一轮对象是 XVector」的残留：整块 0xA5
+ *         填充（m_type / 计数 / 数据指针全是垃圾），**只**把 m_props 虚表
+ *         设成真 XVector_class_init()。旧守卫（只比虚表）会判「已初始化」，
+ *         随后 init/deinit 按 m_size=0xA5A5A5A5A5A5A5A5 遍历野属性表。 */
+static void xtf_poisonStaleVector(XTextFormat* f)
+{
+    memset(f, 0xA5, sizeof(*f));
+    XClassGetVtable(&f->m_props) = XVector_class_init();
+}
+
+/** @brief ① 未 init（全 0xA5）栈对象：属性读写/clear/deinit 一律不崩，
+ *         且 init 后恢复正常。 */
+XQ_TEST(XTextFormat, uninitStackGuards)
+{
+    XTextFormat f;
+
+    memset(&f, 0xA5, sizeof(f)); /* 未 init 的栈垃圾（虚表/类型都非真值） */
+    /* 读侧：按「无属性表」回落，不 deref 垃圾（旧实现这里就读野计数了） */
+    XQ_EQ_I64(XTextFormat_propertyCount(&f), 0);
+    XQ_CHECK(!XTextFormat_hasProperty(&f, XTextFormatProperty_FontWeight));
+    XQ_CHECK(XTextFormat_property(&f, XTextFormatProperty_FontWeight) == NULL);
+    XQ_EQ_I64(XTextFormat_intProperty(&f, XTextFormatProperty_FontWeight), 0);
+    XTF_EQ_DBL(XTextFormat_doubleProperty(&f, XTextFormatProperty_FontPointSize),
+               0.0);
+    XQ_CHECK(!XTextFormat_boolProperty(&f, XTextFormatProperty_FontItalic));
+    XQ_EQ_STR(XTextFormat_stringProperty(&f, XTextFormatProperty_AnchorHref),
+              "");
+    XQ_EQ_I64((long long)XTextFormat_colorProperty(
+                  &f, XTextFormatProperty_ForegroundBrush),
+              0);
+
+    /* 写侧：静默忽略（不建表、不崩；此时若按「已初始化」处理就会
+     * deinit/遍历垃圾 ⇒ 段错误） */
+    XTextFormat_setProperty_int(&f, XTextFormatProperty_FontWeight, 700);
+    XTextFormat_setProperty_double(&f, XTextFormatProperty_FontPointSize, 12.0);
+    XTextFormat_setProperty_bool(&f, XTextFormatProperty_FontItalic, true);
+    XTextFormat_setProperty_string(&f, XTextFormatProperty_AnchorHref, "x");
+    XTextFormat_setProperty_color(&f, XTextFormatProperty_ForegroundBrush,
+                                  0xFF000000u);
+    XTextFormat_clearProperty(&f, XTextFormatProperty_FontWeight);
+    XQ_EQ_I64(XTextFormat_propertyCount(&f), 0);
+
+    /* deinit 无效对象：只清壳（不碰野属性表），并落 Invalid 类型
+     * （否则 memset 后 type=0 会让 isValid 误报真） */
+    XTextFormat_deinit(&f);
+    XQ_EQ_I64(XTextFormat_type(&f), XTextFormatType_InvalidFormat);
+    XQ_CHECK(!XTextFormat_isValid(&f));
+    XQ_EQ_I64(XTextFormat_propertyCount(&f), 0);
+    XTextFormat_deinit(&f); /* 幂等 */
+
+    /* 同一地址就地 init（正是 B5 的真实形态）：防呆生效、属性读写正常 */
+    XTextFormat_init(&f, XTextFormatType_CharFormat);
+    XQ_CHECK(XTextFormat_isValid(&f));
+    XQ_EQ_I64(XTextFormat_type(&f), XTextFormatType_CharFormat);
+    XTextFormat_setProperty_int(&f, XTextFormatProperty_FontWeight, 700);
+    XQ_EQ_I64(XTextFormat_propertyCount(&f), 1);
+    XQ_EQ_I64(XTextFormat_intProperty(&f, XTextFormatProperty_FontWeight), 700);
+    XTextFormat_deinit(&f);
+    XQ_EQ_I64(XTextFormat_propertyCount(&f), 0);
+}
+
+/** @brief ② 假 m_type 一律判无效：残留真虚表 + 0xA5 垃圾类型（B5 现场），
+ *         以及空表 + 白名单外类型；白名单内的 UserFormat 反而必须可用。 */
+XQ_TEST(XTextFormat, stalePropsPoison)
+{
+    XTextFormat f;
+
+    /* B5 现场：m_props 虚表是真 XVector_class_init()，其余全是 0xA5 垃圾
+     * ⇒ 类型白名单判无效（旧实现只看虚表 ⇒ 判已初始化 ⇒ 段错误） */
+    xtf_poisonStaleVector(&f);
+    XQ_EQ_I64(XTextFormat_propertyCount(&f), 0);
+    XQ_CHECK(!XTextFormat_hasProperty(&f, XTextFormatProperty_FontWeight));
+    XQ_CHECK(XTextFormat_property(&f, XTextFormatProperty_FontWeight) == NULL);
+    XTextFormat_setProperty_int(&f, XTextFormatProperty_FontWeight, 700);
+    XTextFormat_clearProperty(&f, XTextFormatProperty_FontWeight);
+    XQ_EQ_I64(XTextFormat_propertyCount(&f), 0);
+    /* init 走防呆分支：不 deinit 野属性表（真 deinit 会按 0xA5A5… 计数
+     * 遍历野元素），整清后重建，属性立即能用 */
+    XTextFormat_init(&f, XTextFormatType_CharFormat);
+    XQ_EQ_I64(XTextFormat_type(&f), XTextFormatType_CharFormat);
+    XTextFormat_setProperty_int(&f, XTextFormatProperty_FontWeight, 700);
+    XQ_EQ_I64(XTextFormat_propertyCount(&f), 1);
+    XTextFormat_deinit(&f);
+    /* 垃圾对象 deinit 后是 Invalid 空壳（不崩、不残留 isValid=true） */
+    XQ_EQ_I64(XTextFormat_type(&f), XTextFormatType_InvalidFormat);
+
+    /* 虚表真、表空，只把 m_type 种成白名单外的假值（0 / 4 / 0x5A5A5A5A）：
+     * 判无效 ⇒ 属性写入忽略；deinit 只清壳（空表无载荷 ⇒ 不泄漏） */
+    {
+        static const int kBadTypes[3] = { 0, 4, 0x5A5A5A5A };
+        int i;
+        for (i = 0; i < 3; ++i) {
+            memset(&f, 0, sizeof(f));
+            XVector_init(&f.m_props, sizeof(XTextFormatProperty), false);
+            f.m_type = kBadTypes[i]; /* 假类型（0xA5/0xFF 系填充同属此列） */
+            XQ_EQ_I64(XTextFormat_propertyCount(&f), 0);
+            XTextFormat_setProperty_int(&f, XTextFormatProperty_FontWeight,
+                                        700);
+            XQ_EQ_I64(XTextFormat_propertyCount(&f), 0);
+            XTextFormat_deinit(&f);
+            XQ_EQ_I64(XTextFormat_type(&f), XTextFormatType_InvalidFormat);
+        }
+    }
+
+    /* 白名单边界：UserFormat(100) 是 FormatType 的合法尾值（qtextformat.h
+     * :100），必须照常可用——白名单不能把枚举内的值误杀 */
+    XTextFormat_init(&f, XTextFormatType_UserFormat);
+    XQ_EQ_I64(XTextFormat_type(&f), XTextFormatType_UserFormat);
+    XTextFormat_setProperty_int(&f, XTextFormatProperty_UserProperty, 42);
+    XQ_EQ_I64(XTextFormat_propertyCount(&f), 1);
+    XQ_EQ_I64(XTextFormat_intProperty(&f, XTextFormatProperty_UserProperty), 42);
+    XTextFormat_deinit(&f);
+}
+
+/** @brief ③ 正常 init/deinit/copy/move 往返仍工作；且空表拷贝/移动/merge
+ *         之后目标仍是「可继续 setProperty 的活空格式」（死壳回归锁）。 */
+XQ_TEST(XTextFormat, emptyRoundTrip)
+{
+    XTextFormat src;
+    XTextFormat dst;
+    XTextFormat mv;
+    XTextFormat e1;
+    XTextFormat e2;
+
+    /* 非空往返：copy 深拷贝 → 源释放后目标仍可读 */
+    XTextFormat_init(&src, XTextFormatType_CharFormat);
+    XTextFormat_setProperty_string(&src, XTextFormatProperty_FontFamilies,
+                                   "Serif");
+    XTextFormat_setProperty_int(&src, XTextFormatProperty_FontWeight, 700);
+    XTextFormat_init(&dst, XTextFormatType_BlockFormat);
+    XTextFormat_copy(&dst, &src);
+    XQ_CHECK(XTextFormat_equal(&dst, &src));
+    XQ_EQ_I64(XTextFormat_type(&dst), XTextFormatType_CharFormat);
+    XTextFormat_deinit(&src);
+    XQ_EQ_STR(XTextCharFormat_fontFamily(&dst), "Serif");
+    XQ_EQ_I64(XTextFormat_intProperty(&dst, XTextFormatProperty_FontWeight),
+              700);
+
+    /* 空表拷贝：目标必须仍是活空格式（旧实现直接 return ⇒ 无属性表死壳
+     * ⇒ 后续 setProperty 静默丢失） */
+    XTextFormat_init(&src, XTextFormatType_CharFormat); /* 零属性 */
+    XTextFormat_copy(&dst, &src);
+    XQ_CHECK(XTextFormat_equal(&dst, &src));
+    XQ_EQ_I64(XTextFormat_propertyCount(&dst), 0);
+    XTextFormat_setProperty_int(&dst, XTextFormatProperty_FontWeight, 700);
+    XQ_EQ_I64(XTextFormat_propertyCount(&dst), 1);
+    XQ_EQ_I64(XTextFormat_intProperty(&dst, XTextFormatProperty_FontWeight),
+              700);
+
+    /* 空↔空 merge（内部走 copy 全量接收分支）后同样可写 */
+    XTextFormat_init(&e1, XTextFormatType_CharFormat);
+    XTextFormat_init(&e2, XTextFormatType_CharFormat);
+    XTextFormat_merge(&e1, &e2);
+    XQ_EQ_I64(XTextFormat_propertyCount(&e1), 0);
+    XTextFormat_setProperty_int(&e1, XTextFormatProperty_FontItalic, 1);
+    XQ_EQ_I64(XTextFormat_propertyCount(&e1), 1);
+    XTextFormat_deinit(&e1);
+    XTextFormat_deinit(&e2);
+
+    /* 空表移动：目标可写、源复位为 Invalid 空壳 */
+    XTextFormat_init(&mv, XTextFormatType_CharFormat); /* 零属性 */
+    XTextFormat_move(&dst, &mv);
+    XQ_EQ_I64(XTextFormat_type(&dst), XTextFormatType_CharFormat);
+    XQ_EQ_I64(XTextFormat_propertyCount(&dst), 0);
+    XTextFormat_setProperty_int(&dst, XTextFormatProperty_FontWeight, 400);
+    XQ_EQ_I64(XTextFormat_propertyCount(&dst), 1);
+    XQ_EQ_I64(XTextFormat_type(&mv), XTextFormatType_InvalidFormat);
+    XQ_CHECK(!XTextFormat_isValid(&mv));
+
+    /* copy(NULL)：Invalid 空壳仍可写（Qt 默认构造的 QTextFormat 同款：
+     * InvalidFormat 照样能 setProperty） */
+    XTextFormat_copy(&dst, NULL);
+    XQ_EQ_I64(XTextFormat_type(&dst), XTextFormatType_InvalidFormat);
+    XQ_CHECK(XTextFormat_isEmpty(&dst));
+    XTextFormat_setProperty_int(&dst, XTextFormatProperty_FontWeight, 400);
+    XQ_EQ_I64(XTextFormat_propertyCount(&dst), 1);
+
+    XTextFormat_deinit(&dst);
+    XTextFormat_deinit(&src);
+    XTextFormat_deinit(&mv);
+}
+
+/* ==================== XTextEdit 两参 inputMethodQuery(query, argument) ====================
+ * B9/texteditime：矩阵 textinput 族最后一条可翻正未实现。XTextEdit 在 HEAD
+ * 已有 XTextEdit_inputMethodQuery_2 转发内嵌 XPlainTextEdit 双参实现（B8
+ * 落地），本用例把 Qt 6.8.0 offscreen 探针真值逐项锁到 XTextEdit 入口。
+ *
+ * 取证：
+ * - Qt 原文 qtextedit.cpp:1813-1868（两参重载：ImEnabled=isEnabled&&!isReadOnly、
+ *   ImHints/ImInputItemClipRectangle 走 QWidget、default 把 argument 平移滚动
+ *   偏移交控制层、结果平移回来）；qwidget.cpp:9962-9973 基类默认；
+ * - 本机 Qt 6.8.0 offscreen 探针（/tmp/imeprobe/probe2.cpp，QTextEdit）：
+ *   ImEnabled(bool)=true 可编辑 / false 只读 / false 禁用；
+ *   ImHints(int)=1024（ImhMultiLine=0x400）；
+ *   ImCursorRectangle(QRectF)=1x18 竖直非零；
+ *   ImAbsolutePosition(arg=int 3)=0（Qt 控制层只把 QPointF/QRectF 当位置点，
+ *   int 参数走「文档位置」在光标位置口径下仍读当前光标；X 侧以 Int32 直取
+ *   文档绝对位置，见 XPlainTextEdit_inputMethodQuery_2/xpe_variantDocPos）。
+ */
+#if XINPUTMETHOD_ON
+
+/** @brief 从 Bool XVariant 取 bool（尺寸/类型不符保持初值）。 */
+static void xtime_readBool(const XVariant* v, bool* out)
+{
+    if (v && XVariant_type((XVariant*)v) == XVariantType_Bool &&
+        XVariant_dataSize((XVariant*)v) == sizeof(bool) && XVariant_data((XVariant*)v))
+        XMemcpy(out, XVariant_data((XVariant*)v), sizeof(bool));
+}
+
+/** @brief 从 Int32 XVariant 取 int32_t。 */
+static void xtime_readI32(const XVariant* v, int32_t* out)
+{
+    if (v && XVariant_type((XVariant*)v) == XVariantType_Int32 &&
+        XVariant_dataSize((XVariant*)v) == sizeof(int32_t) && XVariant_data((XVariant*)v))
+        XMemcpy(out, XVariant_data((XVariant*)v), sizeof(int32_t));
+}
+
+XQ_TEST(XTextEdit, imeQueryTwoArgShapeMatchesQt)
+{
+    XTextEdit* te = XTextEdit_create(NULL, 0);
+    XVariant* var;
+    XVariant* arg;
+    XRectF rectF;
+    bool enabled = false;
+    int32_t hints = 0;
+    int32_t docPos = 3;
+    XQ_REQUIRE(te != NULL);
+    XTextEdit_setPlainText(te, "hello");
+
+    /* ① ImEnabled（两参无 argument）= Bool true（可编辑，Qt 探针 true）。 */
+    var = XTextEdit_inputMethodQuery_2(
+        te, (int)XInputMethodQuery_ImEnabled, NULL);
+    XQ_CHECK_PTR(var);
+    if (var) {
+        XQ_EQ_I64(XVariant_type(var), XVariantType_Bool);
+        enabled = false;
+        xtime_readBool(var, &enabled);
+        XQ_CHECK(enabled);
+        XClassDelete((XClass*)var);
+    }
+
+    /* ① ImHints（两参无 argument）= Int32 0x400（MultiLine，Qt 探针 1024）。 */
+    var = XTextEdit_inputMethodQuery_2(
+        te, (int)XInputMethodQuery_ImHints, NULL);
+    XQ_CHECK_PTR(var);
+    if (var) {
+        XQ_EQ_I64(XVariant_type(var), XVariantType_Int32);
+        hints = 0;
+        xtime_readI32(var, &hints);
+        XQ_EQ_I64(hints, 0x400);
+        XClassDelete((XClass*)var);
+    }
+
+    /* ② ImCursorRectangle：User/XRectF，宽高>0 且高>=宽（竖直文本光标，
+       Qt 探针 QRectF 1x18）。 */
+    XMemset(&rectF, 0, sizeof(rectF));
+    var = XTextEdit_inputMethodQuery_2(
+        te, (int)XInputMethodQuery_ImCursorRectangle, NULL);
+    XQ_CHECK_PTR(var);
+    if (var) {
+        XQ_EQ_I64(XVariant_type(var), XVariantType_User);
+        XQ_EQ_I64(XVariant_dataSize(var), sizeof(XRectF));
+        if (XVariant_dataSize(var) == sizeof(XRectF) && XVariant_data(var))
+            XMemcpy(&rectF, XVariant_data(var), sizeof(rectF));
+        XQ_CHECK_MSG(rectF.width > 0.0f && rectF.height > 0.0f,
+                     "XTextEdit 光标矩形应非零（got %.1fx%.1f）",
+                     rectF.width, rectF.height);
+        XQ_CHECK_MSG(rectF.height >= rectF.width,
+                     "XTextEdit 文本光标应竖直（h>=w，got %.1fx%.1f）",
+                     rectF.width, rectF.height);
+        XClassDelete((XClass*)var);
+    }
+
+    /* ③ 一参虚槽不回归：XWidget_inputMethodQuery_base 经虚槽分派到与两参
+       无参相同实现，ImEnabled/ImHints/ImCursorRectangle 三者同值。 */
+    {
+        XVariant* one;
+        XVariant* two;
+        bool b1 = false, b2 = false;
+        int32_t i1 = 0, i2 = 0;
+        XRectF r1, r2;
+        XMemset(&r1, 0, sizeof(r1));
+        XMemset(&r2, 0, sizeof(r2));
+
+        one = XWidget_inputMethodQuery_base(
+            (const XWidget*)te, XInputMethodQuery_ImEnabled);
+        two = XTextEdit_inputMethodQuery_2(
+            te, (int)XInputMethodQuery_ImEnabled, NULL);
+        xtime_readBool(one, &b1);
+        xtime_readBool(two, &b2);
+        XQ_CHECK_PTR(one);
+        XQ_CHECK_PTR(two);
+        XQ_CHECK(b1 == b2 && b1);
+        if (one) XClassDelete((XClass*)one);
+        if (two) XClassDelete((XClass*)two);
+
+        one = XWidget_inputMethodQuery_base(
+            (const XWidget*)te, XInputMethodQuery_ImHints);
+        two = XTextEdit_inputMethodQuery_2(
+            te, (int)XInputMethodQuery_ImHints, NULL);
+        xtime_readI32(one, &i1);
+        xtime_readI32(two, &i2);
+        XQ_EQ_I64(i1, i2);
+        XQ_EQ_I64(i1, 0x400);
+        if (one) XClassDelete((XClass*)one);
+        if (two) XClassDelete((XClass*)two);
+
+        one = XWidget_inputMethodQuery_base(
+            (const XWidget*)te, XInputMethodQuery_ImCursorRectangle);
+        two = XTextEdit_inputMethodQuery_2(
+            te, (int)XInputMethodQuery_ImCursorRectangle, NULL);
+        if (one && XVariant_dataSize(one) == sizeof(r1) && XVariant_data(one))
+            XMemcpy(&r1, XVariant_data(one), sizeof(r1));
+        if (two && XVariant_dataSize(two) == sizeof(r2) && XVariant_data(two))
+            XMemcpy(&r2, XVariant_data(two), sizeof(r2));
+        XQ_CHECK(r1.width == r2.width && r1.height == r2.height &&
+                 r1.x == r2.x && r1.y == r2.y);
+        if (one) XClassDelete((XClass*)one);
+        if (two) XClassDelete((XClass*)two);
+    }
+
+    /* ④ argument 真消费：ImAbsolutePosition 带 Int32 参数（文档绝对位置）
+       ⇒ 回该位置值；不带参数 ⇒ 回当前光标位置（0）——带参与不带参不同。 */
+    arg = XVariant_create(&docPos, sizeof(docPos), XVariantType_Int32);
+    XQ_REQUIRE(arg != NULL);
+    var = XTextEdit_inputMethodQuery_2(
+        te, (int)XInputMethodQuery_ImAbsolutePosition, arg);
+    XQ_CHECK_PTR(var);
+    if (var) {
+        XQ_EQ_I64(XVariant_toInt32(var), 3);
+        XClassDelete((XClass*)var);
+    }
+    var = XTextEdit_inputMethodQuery_2(
+        te, (int)XInputMethodQuery_ImAbsolutePosition, NULL);
+    XQ_CHECK_PTR(var);
+    if (var) {
+        XQ_EQ_I64(XVariant_toInt32(var), 0);
+        XClassDelete((XClass*)var);
+    }
+    /* ImCursorPosition 带 Int32 位置参数：回该位置的列（"hello" 位置 3 ⇒ 列3）。 */
+    var = XTextEdit_inputMethodQuery_2(
+        te, (int)XInputMethodQuery_ImCursorPosition, arg);
+    XQ_CHECK_PTR(var);
+    if (var) {
+        XQ_EQ_I64(XVariant_toInt32(var), 3);
+        XClassDelete((XClass*)var);
+    }
+    XClassDelete((XClass*)arg);
+
+    /* ⑤ 只读态 ImEnabled 翻 false（Qt 探针 setReadOnly(true) → false）。 */
+    XTextEdit_setReadOnly(te, true);
+    var = XTextEdit_inputMethodQuery_2(
+        te, (int)XInputMethodQuery_ImEnabled, NULL);
+    XQ_CHECK_PTR(var);
+    if (var) {
+        enabled = true;
+        xtime_readBool(var, &enabled);
+        XQ_CHECK(!enabled);
+        XClassDelete((XClass*)var);
+    }
+    XTextEdit_setReadOnly(te, false);
+
+    /* ⑥ 禁用态 ImEnabled 翻 false（Qt 探针 setEnabled(false) → false；
+       QTextEdit::inputMethodQuery 两参 ImEnabled = isEnabled && !isReadOnly）。 */
+    XWidget_setEnabled((XWidget*)te, false);
+    var = XTextEdit_inputMethodQuery_2(
+        te, (int)XInputMethodQuery_ImEnabled, NULL);
+    XQ_CHECK_PTR(var);
+    if (var) {
+        enabled = true;
+        xtime_readBool(var, &enabled);
+        XQ_CHECK_MSG(!enabled, "禁用态 ImEnabled 应翻 false（Qt 探针同向）");
+        XClassDelete((XClass*)var);
+    }
+    XWidget_setEnabled((XWidget*)te, true);
+
+    XClassDelete((XClass*)te);
+}
+
+#endif /* XINPUTMETHOD_ON */
 
 #endif /* XGUI_ON && XTEXTDOCUMENT_ON */

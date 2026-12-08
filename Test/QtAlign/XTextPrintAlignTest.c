@@ -27,9 +27,13 @@
  *               tiny@100x12 ⇒ pageCount 3（docH 28=2+24+2，行留页 0
  *               不换页）、nomargin@150x60 ⇒ pageCount 1、首行 y=0。
  *             - 与 Qt 的登记差异：文本位置为 UTF-8 字节偏移（框架全树
- *               口径）；documentMargin（Qt 缺省 4px）不在本类承载；
- *               页码占位 %p/%P 是本类页眉页脚扩展约定（Qt qtbase 无
- *               该占位语法，print 页码为纯数字）。
+ *               口径）；页码占位 %p/%P 是本类页眉页脚扩展约定（Qt qtbase
+ *               无该占位语法，print 页码为纯数字）。
+ *               **[T1 2026-11-24] documentMargin 已由布局器消费**（Qt
+ *               缺省 4px 的内容区内边距）。本类探针锚点取自 Qt 侧
+ *               `setDocumentMargin(0)`，故脚手架（xtpq_makeLayout）显式
+ *               设 0 保持逐值配对；消费本身由 XTextMargin.documentMargin*
+ *               系列用例单独锁定。
  * @note       本文件与其它 QtAlign 用例一样自注册、无 main；泄漏门按
  *             xq_align_run.c 缺省零容忍（--leak-tolerance=0）执行。
  * @author     XinYueC 团队
@@ -84,6 +88,12 @@ static XTextDocumentLayout* xtpq_makeLayout(XTextDocument* doc)
     XTextOption_setWrapMode(&opt, XTextOptionWrap_WordBoundaryOrAnywhere);
     XTextDocumentLayout_setTextOption(self, &opt);
     XTextDocumentLayout_setDocument(self, doc);
+    /* [T1 2026-11-24] 探针配对口径：本类的 Qt 侧锚点（report2.txt）是
+     * `setDocumentMargin(0)` 下取得的；布局器现已消费 documentMargin
+     * （Qt 缺省 4px，内容区四向内缩 + 尺寸两侧各含一次）⇒ 探针配对
+     * 用例显式把文档内边距设为 0，保持逐值锚点不变
+     * （documentMargin 的消费由 XTextMargin 系列用例另行锁定）。 */
+    if (doc) XTextDocument_setDocumentMargin(doc, 0.0);
     return self;
 }
 
@@ -149,6 +159,50 @@ static bool xtpq_bandInkExtent(XImage* image, int x0, int x1, int y0, int y1,
     if (outMinX) *outMinX = minX;
     if (outMaxX) *outMaxX = maxX;
     return minX >= 0;
+}
+
+/** @brief 墨迹包围盒（非白像素；无墨 count=0、四界 -1）。
+ *  @details 上下标基线断言只看**墨迹底边 maxY**：字形底边落在基线上，
+ *           基线位移直接反映为底边位移（16px/10px 两种字号下均成立，
+ *           Qt 探针 /tmp/b20_probe 同口径——plain X bottom=18、
+ *           super(0)=18、super(100)=3）。 */
+typedef struct XtpqInkBox
+{
+    int minX;  /**< 最左非白 x（无墨 -1）。 */
+    int minY;  /**< 最上非白 y（无墨 -1）。 */
+    int maxX;  /**< 最右非白 x（无墨 -1）。 */
+    int maxY;  /**< 最下非白 y（无墨 -1）。 */
+    int count; /**< 非白像素数（无墨 0）。 */
+} XtpqInkBox;
+
+static XtpqInkBox xtpq_inkBox(XImage* image, int x0, int x1, int y0, int y1)
+{
+    XtpqInkBox b;
+    int x;
+    int y;
+    b.minX = b.minY = b.maxX = b.maxY = -1;
+    b.count = 0;
+    for (y = y0; y < y1; ++y) {
+        for (x = x0; x < x1; ++x) {
+            if (XImage_pixel(image, x, y) == 0xFFFFFFFFu) continue;
+            if (b.count == 0) {
+                b.minX = b.maxX = x;
+                b.minY = b.maxY = y;
+            }
+            if (x < b.minX) b.minX = x;
+            if (x > b.maxX) b.maxX = x;
+            if (y < b.minY) b.minY = y;
+            if (y > b.maxY) b.maxY = y;
+            ++b.count;
+        }
+    }
+    return b;
+}
+
+/** @brief 整数绝对值（测试断言用；不引 math.h）。 */
+static int xtpq_abs(int v)
+{
+    return v < 0 ? -v : v;
 }
 
 /* ==================== 用例 ==================== */
@@ -646,6 +700,408 @@ XQ_TEST(XTextPrint, drawContinuousAndFragments)
     }
     XQ_CHECK(!xtpq_bandHasInk(&image, 0, 1000, 0, 24));
     XClassDeinit((XClass*)&image);
+    XClassDelete((XClass*)lay);
+    XClassDelete((XClass*)doc);
+}
+
+/* ==================== B20：上下标/基线偏移消费 ==================== */
+
+/**
+ * @brief 建单片段文档 + 同款布局（页面 200x120、上边距 40 留上标余量）。
+ * @details 上边距 40 保证 100% 上标（位移≈缩小后字高）仍在页内：正文
+ *          基线 = 40+ascent、上标 100% 基线再上移缩小后字高，字形顶
+ *          不会越出 y=0（Qt 探针同参数下 super=100 的墨迹 top=0，
+ *          即恰好贴页顶；40 的余量更宽裕）。
+ */
+static XTextDocumentLayout* xtpq_makeFragLayout(const char* text,
+                                                const XTDCharFormat* fmt,
+                                                XTextDocument** outDoc)
+{
+    XTextDocument* doc = XTextDocument_create();
+    XTextDocumentLayout* lay;
+    if (!doc) return NULL;
+    XTextDocument_appendText(doc, text, fmt);
+    lay = xtpq_makePaged(doc, 200, 120, 0, 40, 0, 0);
+    if (!lay) {
+        XClassDelete((XClass*)doc);
+        return NULL;
+    }
+    if (outDoc) *outDoc = doc;
+    return lay;
+}
+
+/**
+ * 验收⑧：上标基线（XTextDocument_superScriptBaseline 0/50/100）。
+ * @details Qt 6.8 原文 qtextlayout.cpp:2731-2755：
+ *          `itemBaseLine -= height * superScriptBaseline()/100`，其中
+ *          `height = fe->ascent()+fe->descent()` 且 fe 取自
+ *          `eng->font(si)`——上下标字号在 qtextengine.cpp:2249-2256 已缩
+ *          2/3，故**字高是缩小后的**（本机 Qt 6.8.0 探针 /tmp/b20_probe：
+ *          16px 正文 X 墨迹 bottom=18，super=0 bottom=18、super=25
+ *          bottom=14、super=50 bottom=10、super=100 bottom=3；即 100%
+ *          上移≈10px 字号字高 14.469 的栅格化结果）。
+ *          断言口径：super=0 的墨迹底边与正文重合（同一基线）；0→100
+ *          的上移量 = 缩小字体 ascent+descent（±1px 栅格化）；0→50 为
+ *          其一半（±1px）。
+ */
+XQ_TEST(XTextPrint, baselineSuperscriptShift)
+{
+    XTextDocument* plainDoc = NULL;
+    XTextDocument* supDoc = NULL;
+    XTextDocumentLayout* plainLay;
+    XTextDocumentLayout* supLay;
+    XTDCharFormat fmt;
+    XImage image;
+    XFont supFont;
+    XtpqInkBox plain;
+    XtpqInkBox b0;
+    XtpqInkBox b50;
+    XtpqInkBox b100;
+    int supH;
+    int shift50;
+    int shift100;
+
+    memset(&fmt, 0, sizeof(fmt));
+    fmt.superScript = 1u;
+    plainLay = xtpq_makeFragLayout("X", NULL, &plainDoc);
+    supLay = xtpq_makeFragLayout("X", &fmt, &supDoc);
+    XQ_REQUIRE(plainLay != NULL && supLay != NULL);
+    XImage_init_ex(&image, 200, 120, XImageFormat_ARGB32);
+
+    /* 正文参照（无格式）。 */
+    XQ_REQUIRE(XTextDocumentLayout_drawToImage(plainLay, 0, &image));
+    plain = xtpq_inkBox(&image, 0, 200, 0, 120);
+    XQ_CHECK(plain.count > 0);
+
+    /* 上标：0 / 50 / 100 三档。 */
+    XTextDocument_setSuperScriptBaseline(supDoc, 0.0);
+    XQ_REQUIRE(XTextDocumentLayout_drawToImage(supLay, 0, &image));
+    b0 = xtpq_inkBox(&image, 0, 200, 0, 120);
+    XTextDocument_setSuperScriptBaseline(supDoc, 50.0);
+    XQ_REQUIRE(XTextDocumentLayout_drawToImage(supLay, 0, &image));
+    b50 = xtpq_inkBox(&image, 0, 200, 0, 120);
+    XTextDocument_setSuperScriptBaseline(supDoc, 100.0);
+    XQ_REQUIRE(XTextDocumentLayout_drawToImage(supLay, 0, &image));
+    b100 = xtpq_inkBox(&image, 0, 200, 0, 120);
+    XQ_CHECK(b0.count > 0 && b50.count > 0 && b100.count > 0);
+
+    /* 缩小字体（16*2/3=10px）的字高——位移量的唯一来源。 */
+    xtpq_makeFont(&supFont);
+    XFont_setPixelSize(&supFont, (16 * 2) / 3);
+    supH = XPainter_textAscent(&supFont) + XPainter_textDescent(&supFont);
+    XQ_CHECK(supH > 0);
+    XClassDeinit((XClass*)&supFont);
+
+    /* super=0 ⇒ 与正文同一基线（缩小字形底边仍落在基线上）。 */
+    XQ_CHECK_MSG(xtpq_abs(b0.maxY - plain.maxY) <= 1,
+                 "super0 bottom=%d plain bottom=%d", b0.maxY, plain.maxY);
+    /* 100% 上移 = 缩小字体的 ascent+descent（±1px 栅格化）。 */
+    shift100 = b0.maxY - b100.maxY;
+    XQ_CHECK_MSG(shift100 > 0, "super100 must move up: shift=%d", shift100);
+    XQ_CHECK_MSG(xtpq_abs(shift100 - supH) <= 1,
+                 "shift100=%d supH=%d", shift100, supH);
+    /* 50% 是 100% 的一半（Qt 线性比例；±1px 取整）。 */
+    shift50 = b0.maxY - b50.maxY;
+    XQ_CHECK_MSG(xtpq_abs(shift50 - supH / 2) <= 1,
+                 "shift50=%d supH/2=%d", shift50, supH / 2);
+    /* 基线单调：0 < 50 < 100 的上移量递增。 */
+    XQ_CHECK(shift50 > 0 && shift100 > shift50);
+
+    XClassDeinit((XClass*)&image);
+    XClassDelete((XClass*)plainLay);
+    XClassDelete((XClass*)supLay);
+    XClassDelete((XClass*)plainDoc);
+    XClassDelete((XClass*)supDoc);
+}
+
+/**
+ * 验收⑨：下标基线（XTextDocument_subScriptBaseline 0/默认 100÷6/100）。
+ * @details Qt 6.8 原文 qtextlayout.cpp:2751-2752：
+ *          `itemBaseLine += height * subScriptBaseline()/100`（向下）；
+ *          缺省 100.0/6.0（qtextformat.h:552-554）。本机探针
+ *          /tmp/b20_probe：16px 正文 X bottom=18，sub=0 bottom=18、
+ *          sub=1/6 bottom=20、sub=50 bottom=25、sub=100 bottom=32
+ *          （100% 下移≈10px 字号字高 14.469）。
+ */
+XQ_TEST(XTextPrint, baselineSubscriptShift)
+{
+    XTextDocument* doc = NULL;
+    XTextDocumentLayout* lay;
+    XTDCharFormat fmt;
+    XImage image;
+    XFont subFont;
+    XtpqInkBox b0;
+    XtpqInkBox bDef;
+    XtpqInkBox b100;
+    int subH;
+    int shiftDef;
+    int shift100;
+
+    memset(&fmt, 0, sizeof(fmt));
+    fmt.subScript = 1u;
+    lay = xtpq_makeFragLayout("X", &fmt, &doc);
+    XQ_REQUIRE(lay != NULL);
+    XImage_init_ex(&image, 200, 120, XImageFormat_ARGB32);
+
+    XTextDocument_setSubScriptBaseline(doc, 0.0);
+    XQ_REQUIRE(XTextDocumentLayout_drawToImage(lay, 0, &image));
+    b0 = xtpq_inkBox(&image, 0, 200, 0, 120);
+    XTextDocument_setSubScriptBaseline(doc, 100.0 / 6.0);
+    XQ_REQUIRE(XTextDocumentLayout_drawToImage(lay, 0, &image));
+    bDef = xtpq_inkBox(&image, 0, 200, 0, 120);
+    XTextDocument_setSubScriptBaseline(doc, 100.0);
+    XQ_REQUIRE(XTextDocumentLayout_drawToImage(lay, 0, &image));
+    b100 = xtpq_inkBox(&image, 0, 200, 0, 120);
+    XQ_CHECK(b0.count > 0 && bDef.count > 0 && b100.count > 0);
+
+    xtpq_makeFont(&subFont);
+    XFont_setPixelSize(&subFont, (16 * 2) / 3);
+    subH = XPainter_textAscent(&subFont) + XPainter_textDescent(&subFont);
+    XQ_CHECK(subH > 0);
+    XClassDeinit((XClass*)&subFont);
+
+    /* 100% 下移 = 缩小字体字高（±1px 栅格化）。 */
+    shift100 = b100.maxY - b0.maxY;
+    XQ_CHECK_MSG(shift100 > 0, "sub100 must move down: shift=%d", shift100);
+    XQ_CHECK_MSG(xtpq_abs(shift100 - subH) <= 1,
+                 "shift100=%d subH=%d", shift100, subH);
+    /* 缺省 1/6 字高。 */
+    shiftDef = bDef.maxY - b0.maxY;
+    XQ_CHECK_MSG(shiftDef > 0 && shiftDef < shift100,
+                 "sub default shift=%d (100%%=%d)", shiftDef, shift100);
+    XQ_CHECK_MSG(xtpq_abs(shiftDef - subH / 6) <= 1,
+                 "shiftDef=%d subH/6=%d", shiftDef, subH / 6);
+
+    XClassDeinit((XClass*)&image);
+    XClassDelete((XClass*)lay);
+    XClassDelete((XClass*)doc);
+}
+
+/**
+ * 验收⑩：baselineOffset 绝对偏移（0/±50）+ 与上标叠加。
+ * @details Qt 6.8 原文 qtextlayout.cpp:2741-2749：
+ *          `baseLineOffset = baselineOffset()/100`；
+ *          `itemBaseLine -= height * baseLineOffset`——**正上负下**；
+ *          height 同样取片段生效字体（普通文字 = 正文字体，上标 =
+ *          缩小后字体）。探针 /tmp/b20_probe（16px）：offset=0 bottom=18、
+ *          +50 bottom=6、-50 bottom=29（±11.586≈字高一半）；
+ *          上标 100% + offset 50% 叠加应为 1.5×缩小字高。
+ */
+XQ_TEST(XTextPrint, baselineOffsetAbsolute)
+{
+    XTextDocument* plainDoc = NULL;
+    XTextDocument* supDoc = NULL;
+    XTextDocumentLayout* plainLay;
+    XTextDocumentLayout* supLay;
+    XTDCharFormat fmt;
+    XImage image;
+    XFont baseFont;
+    XFont supFont;
+    XtpqInkBox b0;
+    XtpqInkBox bUp;
+    XtpqInkBox bDown;
+    XtpqInkBox s0;
+    XtpqInkBox s50;
+    int baseH;
+    int supH;
+    int up;
+    int down;
+    int combined;
+    int total;
+
+    plainLay = xtpq_makeFragLayout("X", NULL, &plainDoc);
+    XQ_REQUIRE(plainLay != NULL);
+    XImage_init_ex(&image, 200, 120, XImageFormat_ARGB32);
+
+    XTextDocument_setBaselineOffset(plainDoc, 0.0);
+    XQ_REQUIRE(XTextDocumentLayout_drawToImage(plainLay, 0, &image));
+    b0 = xtpq_inkBox(&image, 0, 200, 0, 120);
+    XTextDocument_setBaselineOffset(plainDoc, 50.0);
+    XQ_REQUIRE(XTextDocumentLayout_drawToImage(plainLay, 0, &image));
+    bUp = xtpq_inkBox(&image, 0, 200, 0, 120);
+    XTextDocument_setBaselineOffset(plainDoc, -50.0);
+    XQ_REQUIRE(XTextDocumentLayout_drawToImage(plainLay, 0, &image));
+    bDown = xtpq_inkBox(&image, 0, 200, 0, 120);
+    XQ_CHECK(b0.count > 0 && bUp.count > 0 && bDown.count > 0);
+
+    xtpq_makeFont(&baseFont);
+    baseH = XPainter_textAscent(&baseFont) + XPainter_textDescent(&baseFont);
+    XClassDeinit((XClass*)&baseFont);
+    XQ_CHECK(baseH > 0);
+    up = b0.maxY - bUp.maxY;
+    down = bDown.maxY - b0.maxY;
+    XQ_CHECK_MSG(xtpq_abs(up - baseH / 2) <= 1,
+                 "offset+50 up=%d baseH/2=%d", up, baseH / 2);
+    XQ_CHECK_MSG(xtpq_abs(down - baseH / 2) <= 1,
+                 "offset-50 down=%d baseH/2=%d", down, baseH / 2);
+
+    /* 叠加：上标 100% + offset 50% ⇒ 位移 = 缩小字高 × 1.5
+     * （offset 与 super 共用同一 height，qtextlayout.cpp:2747-2754）。 */
+    memset(&fmt, 0, sizeof(fmt));
+    fmt.superScript = 1u;
+    supLay = xtpq_makeFragLayout("X", &fmt, &supDoc);
+    XQ_REQUIRE(supLay != NULL);
+    XTextDocument_setSuperScriptBaseline(supDoc, 100.0);
+    XTextDocument_setBaselineOffset(supDoc, 0.0);
+    XQ_REQUIRE(XTextDocumentLayout_drawToImage(supLay, 0, &image));
+    s0 = xtpq_inkBox(&image, 0, 200, 0, 120);
+    XTextDocument_setBaselineOffset(supDoc, 50.0);
+    XQ_REQUIRE(XTextDocumentLayout_drawToImage(supLay, 0, &image));
+    s50 = xtpq_inkBox(&image, 0, 200, 0, 120);
+    XQ_CHECK(s0.count > 0 && s50.count > 0);
+
+    xtpq_makeFont(&supFont);
+    XFont_setPixelSize(&supFont, (16 * 2) / 3);
+    supH = XPainter_textAscent(&supFont) + XPainter_textDescent(&supFont);
+    XClassDeinit((XClass*)&supFont);
+    combined = s0.maxY - s50.maxY; /* offset 50% 自身贡献 = supH/2。 */
+    XQ_CHECK_MSG(combined > 0, "super+offset must move up: shift=%d",
+                 combined);
+    XQ_CHECK_MSG(xtpq_abs(combined - supH / 2) <= 2,
+                 "offset contribution=%d expect supH/2=%d", combined,
+                 supH / 2);
+    /* 对正文基线（b0，offset=0）的总位移 = super(100%) + offset(50%)
+     * = 1.5 × 缩小字高（两项共用同一 height）。 */
+    total = b0.maxY - s50.maxY;
+    XQ_CHECK_MSG(xtpq_abs(total - (supH + supH / 2)) <= 2,
+                 "total=%d expect supH*1.5=%d", total,
+                 supH + supH / 2);
+
+    XClassDeinit((XClass*)&image);
+    XClassDelete((XClass*)plainLay);
+    XClassDelete((XClass*)supLay);
+    XClassDelete((XClass*)plainDoc);
+    XClassDelete((XClass*)supDoc);
+}
+
+/**
+ * 验收⑪：基线不改变行高/行 y/文档尺寸（Qt 同——探针 super=0 与 100 的
+ * blockBoundingRect 高恒 24.000、line ascent 恒 18.562、line y 恒 0）。
+ * @details 每档设置后显式 documentChanged 强制重建行表，再比对几何；
+ *          若实现误把位移塞进排版的 y 累计/行高，这里会分叉。
+ */
+XQ_TEST(XTextPrint, baselineKeepsRowGeometry)
+{
+    XTextDocument* doc = NULL;
+    XTextDocumentLayout* lay;
+    XTDCharFormat fmt;
+    XTextDocLayoutRow row;
+    XTextDocLayoutRow baseRow;
+    XSizeF baseSize;
+    int baseRows;
+    int basePages;
+
+    memset(&fmt, 0, sizeof(fmt));
+    fmt.superScript = 1u;
+    lay = xtpq_makeFragLayout("X2", &fmt, &doc);
+    XQ_REQUIRE(lay != NULL);
+    XQ_REQUIRE(XTextDocumentLayout_rowAt(lay, 0, &baseRow));
+    baseRows = XTextDocumentLayout_rowCount(lay);
+    basePages = XTextDocumentLayout_pageCount(lay);
+    baseSize = XTextDocumentLayout_documentSize(lay);
+    XQ_EQ_I64(baseRows, 1); /* "X2" 单行（上标不换行）。 */
+
+#define XTPQ_BASELINE_GEOM_SAME()                                          \
+    do {                                                                   \
+        XQ_EQ_I64(XTextDocumentLayout_rowCount(lay), baseRows);            \
+        XQ_REQUIRE(XTextDocumentLayout_rowAt(lay, 0, &row));               \
+        XQ_EQ_I64(row.m_yAbs, baseRow.m_yAbs);                             \
+        XQ_EQ_I64(row.m_pageIndex, baseRow.m_pageIndex);                   \
+        XQ_EQ_I64(row.m_line.m_height, baseRow.m_line.m_height);           \
+        XQ_EQ_I64(row.m_line.m_start, baseRow.m_line.m_start);             \
+        XQ_EQ_I64(row.m_line.m_end, baseRow.m_line.m_end);                 \
+        XQ_EQ_I64(XTextDocumentLayout_pageCount(lay), basePages);          \
+        {                                                                  \
+            XSizeF s = XTextDocumentLayout_documentSize(lay);              \
+            XQ_CHECK_MSG(xtpq_abs((int)(s.height + 0.5f) -                 \
+                                  (int)(baseSize.height + 0.5f)) == 0,     \
+                         "docH %f vs %f", (double)s.height,                \
+                         (double)baseSize.height);                         \
+        }                                                                  \
+    } while (0)
+
+    XTextDocument_setSuperScriptBaseline(doc, 0.0);
+    XTextDocumentLayout_documentChanged(lay, 0, 0, 0);
+    XTPQ_BASELINE_GEOM_SAME();
+    XTextDocument_setSuperScriptBaseline(doc, 100.0);
+    XTextDocumentLayout_documentChanged(lay, 0, 0, 0);
+    XTPQ_BASELINE_GEOM_SAME();
+    XTextDocument_setSubScriptBaseline(doc, 100.0);
+    XTextDocumentLayout_documentChanged(lay, 0, 0, 0);
+    XTPQ_BASELINE_GEOM_SAME();
+    XTextDocument_setBaselineOffset(doc, 100.0);
+    XTextDocumentLayout_documentChanged(lay, 0, 0, 0);
+    XTPQ_BASELINE_GEOM_SAME();
+    XTextDocument_setBaselineOffset(doc, -100.0);
+    XTextDocumentLayout_documentChanged(lay, 0, 0, 0);
+    XTPQ_BASELINE_GEOM_SAME();
+#undef XTPQ_BASELINE_GEOM_SAME
+
+    XClassDelete((XClass*)lay);
+    XClassDelete((XClass*)doc);
+}
+
+/**
+ * 验收⑫：无格式文本零回归（像素级，对拍直接绘制）。
+ * @details 布局绘制链路对普通片段必须与「XPainter 在同一起笔 x/基线
+ *          直接 drawText」逐像素相同；把文档级 super/sub 基线设成
+ *          非缺省值后普通文本仍逐像素不变（Qt：这些值只作用于
+ *          AlignSuperScript/AlignSubScript 片段，qtextlayout.cpp:
+ *          2743-2754）。
+ */
+XQ_TEST(XTextPrint, baselinePlainTextPixelStable)
+{
+    XTextDocument* doc = NULL;
+    XTextDocumentLayout* lay;
+    XTextDocLayoutRow row;
+    XImage image;
+    XImage ref;
+    XFont font;
+    XPainter painter;
+    int x;
+    int y;
+    int diff;
+
+    lay = xtpq_makeFragLayout("X", NULL, &doc);
+    XQ_REQUIRE(lay != NULL);
+    XQ_REQUIRE(XTextDocumentLayout_rowAt(lay, 0, &row));
+
+    /* 参照图：白底 + 同字体直接画在行基线上。 */
+    XImage_init_ex(&ref, 200, 120, XImageFormat_ARGB32);
+    XImage_fill(&ref, 0xFFFFFFFFu);
+    xtpq_makeFont(&font);
+    XPainter_init(&painter, NULL);
+    XQ_REQUIRE(XPainter_begin_image(&painter, &ref));
+    XPainter_setFont(&painter, &font);
+    XPainter_drawText(&painter, row.m_line.m_x,
+                      40 + row.m_line.m_baseline, "X", 0xFF000000u);
+    XPainter_end(&painter);
+    XPainter_deinit(&painter);
+    XClassDeinit((XClass*)&font);
+
+    XImage_init_ex(&image, 200, 120, XImageFormat_ARGB32);
+    XQ_REQUIRE(XTextDocumentLayout_drawToImage(lay, 0, &image));
+    diff = 0;
+    for (y = 0; y < 120; ++y)
+        for (x = 0; x < 200; ++x)
+            if (XImage_pixel(&image, x, y) != XImage_pixel(&ref, x, y))
+                ++diff;
+    XQ_EQ_I64(diff, 0);
+
+    /* 非缺省文档基线只影响上下标片段：普通文本仍逐像素一致。 */
+    XTextDocument_setSuperScriptBaseline(doc, 100.0);
+    XTextDocument_setSubScriptBaseline(doc, 100.0);
+    XTextDocument_setBaselineOffset(doc, 0.0);
+    XQ_REQUIRE(XTextDocumentLayout_drawToImage(lay, 0, &image));
+    diff = 0;
+    for (y = 0; y < 120; ++y)
+        for (x = 0; x < 200; ++x)
+            if (XImage_pixel(&image, x, y) != XImage_pixel(&ref, x, y))
+                ++diff;
+    XQ_EQ_I64(diff, 0);
+
+    XClassDeinit((XClass*)&image);
+    XClassDeinit((XClass*)&ref);
     XClassDelete((XClass*)lay);
     XClassDelete((XClass*)doc);
 }

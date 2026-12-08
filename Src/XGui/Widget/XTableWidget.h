@@ -112,8 +112,9 @@ typedef struct XTableWidgetItem
 typedef struct XTableWidgetCellWidget
 {
     XWidget* widget;  /**< 挂载的部件（对象拥有；表格析构/替换/移除时释放）。 */
-    int16_t row;      /**< 挂载行号。 */
-    int16_t column;   /**< 挂载列号。 */
+    int row;          /**< 挂载行号（对齐 Qt `QModelIndex::row()` 的 int 口径；
+                       *   [D1 2026-11-25] 原 int16_t 在行号 >32767 时回绕）。 */
+    int column;       /**< 挂载列号（同上，int 口径）。 */
 } XTableWidgetCellWidget;
 
 /* -------------------- XTableWidgetItem 生命周期 -------------------- */
@@ -469,13 +470,16 @@ int XTableWidgetItem_textAlignment(const XTableWidgetItem* self);
 void XTableWidgetItem_setTextAlignment(XTableWidgetItem* self, int alignment);
 
 /**
- * @brief 读取背景色（对齐 `QTableWidgetItem::background`；BackgroundRole）。
+ * @brief 读取背景色（对齐 `QTableWidgetItem::background`，按值返回；
+ *        BackgroundRole）。
  * @param self 目标条目；可为 NULL。
- * @param out  颜色输出（调用方提供存储空间）；可为 NULL。
- * @return 设置了背景色返回 true；未设置、self 为 NULL 或 out 为 NULL 返回
- *         false（`out` 保持不变）。
+ * @return 背景色；未设置或 `self` 为 NULL 时返回**无效颜色**
+ *         （`XColor_init` 口径，等价 Qt 默认构造的 QBrush/QColor）⇒ 调用方
+ *         以 `XColor_isValid(&c)` 判「设置过」（原 bool 返回值的等价判定）。
+ * @note  [按值返回 2026-11-25] 原 `bool(..., XColor* out)` 出参入口已删除
+ *        （不保留包装）。
  */
-bool XTableWidgetItem_background(const XTableWidgetItem* self, XColor* out);
+XColor XTableWidgetItem_background(const XTableWidgetItem* self);
 /**
  * @brief 设置背景色（对齐 `QTableWidgetItem::setBackground`）。
  * @param self  目标条目；传入 NULL 时函数不执行任何操作。
@@ -485,13 +489,16 @@ bool XTableWidgetItem_background(const XTableWidgetItem* self, XColor* out);
 void XTableWidgetItem_setBackground(XTableWidgetItem* self, const XColor* color);
 
 /**
- * @brief 读取前景色（对齐 `QTableWidgetItem::foreground`；ForegroundRole）。
+ * @brief 读取前景色（对齐 `QTableWidgetItem::foreground`，按值返回；
+ *        ForegroundRole）。
  * @param self 目标条目；可为 NULL。
- * @param out  颜色输出（调用方提供存储空间）；可为 NULL。
- * @return 设置了前景色返回 true；未设置、self 为 NULL 或 out 为 NULL 返回
- *         false（`out` 保持不变）。
+ * @return 前景色；未设置或 `self` 为 NULL 时返回**无效颜色**
+ *         （`XColor_init` 口径，等价 Qt 默认构造的 QBrush/QColor）⇒ 调用方
+ *         以 `XColor_isValid(&c)` 判「设置过」（原 bool 返回值的等价判定）。
+ * @note  [按值返回 2026-11-25] 原 `bool(..., XColor* out)` 出参入口已删除
+ *        （不保留包装）。
  */
-bool XTableWidgetItem_foreground(const XTableWidgetItem* self, XColor* out);
+XColor XTableWidgetItem_foreground(const XTableWidgetItem* self);
 /**
  * @brief 设置前景色（对齐 `QTableWidgetItem::setForeground`）。
  * @param self  目标条目；传入 NULL 时函数不执行任何操作。
@@ -518,13 +525,18 @@ int XTableWidgetItem_checkState(const XTableWidgetItem* self);
 void XTableWidgetItem_setCheckState(XTableWidgetItem* self, int state);
 
 /**
- * @brief 读取尺寸提示（对齐 `QTableWidgetItem::sizeHint`；SizeHintRole）。
+ * @brief 读取尺寸提示（对齐 `QTableWidgetItem::sizeHint`，按值返回；
+ *        SizeHintRole）。
  * @param self 目标条目；可为 NULL。
- * @param out  尺寸输出（调用方提供存储空间）；可为 NULL。
- * @return 设置了尺寸提示返回 true；未设置、self 为 NULL 或 out 为 NULL 返回
- *         false（`out` 保持不变）。
+ * @return 尺寸提示；未设置或 `self` 为 NULL 时返回 **`{-1,-1}`**
+ *         （Qt `qvariant_cast<QSize>` 失败时默认构造的 `QSize()`，两轴 -1
+ *         = 无效尺寸）⇒ 调用方以 `XSize_isValid(&s)` 判「设置过」。
+ *         **`(0,0)` 是 setter 可存的合法尺寸**（`QSize::isValid()` 为真），
+ *         故不能用 `XSize_isNull` 当「未设置」。
+ * @note  [按值返回 2026-11-25] 原 `bool(..., XSize* out)` 出参入口已删除
+ *        （不保留包装）。
  */
-bool XTableWidgetItem_sizeHint(const XTableWidgetItem* self, XSize* out);
+XSize XTableWidgetItem_sizeHint(const XTableWidgetItem* self);
 /**
  * @brief 设置尺寸提示（对齐 `QTableWidgetItem::setSizeHint`）。
  * @param self 目标条目；传入 NULL 时函数不执行任何操作。
@@ -652,30 +664,42 @@ typedef struct XTableWidget
     /* 指针组（8B 对齐）。 */
     XTableWidgetItem*** m_cells;  /**< 单元格条目指针矩阵（行数组 × 列槽；元素可为 NULL）；对象拥有。 */
     XString** m_hHeaders;         /**< 水平表头标签（对象拥有；下标=列号；元素可为 NULL）。 */
-    XString** m_vHeaders;         /**< 垂直表头标签（对象拥有；下标=行号；元素可为 NULL）。 */
+    /* [table-header 条目对象化 2026-11-28] 垂直表头从「文本槽」升级为
+     * 条目对象（对齐 Qt QTableModel::verticalHeaderItems，元素
+     * QTableWidgetItem*，qtablewidget.cpp:17）；对象拥有，槽位 NULL =
+     * 无条目（DisplayRole 回落 1 基行号在 headerData 面）。 */
+    XTableWidgetItem** m_vHeaders; /**< 垂直表头条目（对象拥有；下标=行号；元素可为 NULL）。 */
     XAbstractItemModel* m_model;  /**< 内建数据模型桥（对象拥有；与单元格同步）。 */
     bool         m_headerSortEnabled; /**< 点表头即排序（对标 QTableView::setSortingEnabled；默认 false）。 */
     XTableWidgetItem* m_itemPrototype; /**< 原型条目（对象拥有；对齐 Qt setItemPrototype 接管所有权）。 */
     XTableWidgetCellWidget* m_cellWidgets; /**< 单元格挂载部件条目数组（部件对象拥有）。 */
-    /* 行列数/容量/表头 px 收窄；selection/entered 依赖 -1/-2 哨兵语义。 */
-    int16_t m_rows;               /**< 当前行数。 */
-    int16_t m_columns;            /**< 当前列数。 */
-    int16_t m_rowCapacity;        /**< 行指针数组容量。 */
-    int16_t m_vHeaderCapacity;    /**< 垂直表头容量。 */
-    int16_t m_selectionRow;       /**< 上次已发射的当前格行快照（发射闸）；
+    /* [D1 2026-11-25] 行列计数/容量/选中与 entered 快照全部 int 口径。
+     * 对齐 Qt 6.8：`QTableWidget::rowCount()/columnCount()` 与
+     * `QTableModel` 均为 int（qtablewidget.cpp:353/364 收 int 参数），
+     * 本类原先把它们收成 int16_t ⇒ 行数 >32767 时 setRowCount 的写入
+     * `(int16_t)rows` 回绕成负、m_rowCapacity/m_vHeaderCapacity 的倍增
+     * 容量（32768/65536）回绕成 0 ⇒ rowCount 读回负值、行锚点与选区
+     * 全失效（40000 行历史表实测）。selection/entered 仍保留 -1/-2
+     * 哨兵语义（int 下更宽裕）。表头 px（m_headerHeight）不收窄改动。 */
+    int m_rows;                   /**< 当前行数。 */
+    int m_columns;                /**< 当前列数。 */
+    int m_rowCapacity;            /**< 行指针数组容量。 */
+    int m_vHeaderCapacity;        /**< 垂直表头容量。 */
+    int m_selectionRow;           /**< 上次已发射的当前格行快照（发射闸）；
                                    *   -1=无。当前格事实源是选择模型
                                    *   currentIndex，本字段由 xtw_selSyncDone
                                    *   从模型派生（返工⑤），禁止直写。 */
-    int16_t m_selectionColumn;    /**< 上次已发射的当前格列快照；-1=无。 */
-    int16_t m_enteredRow;         /**< 上次发射 cellEntered 的行；-2=尚未进入任何单元格。 */
-    int16_t m_enteredColumn;      /**< 上次发射 cellEntered 的列；-2=尚未进入。 */
-    int16_t m_cellWidgetCount;    /**< 挂载条目数。 */
-    int16_t m_cellWidgetCapacity; /**< 挂载条目数组容量。 */
+    int m_selectionColumn;        /**< 上次已发射的当前格列快照；-1=无。 */
+    int m_enteredRow;             /**< 上次发射 cellEntered 的行；-2=尚未进入任何单元格。 */
+    int m_enteredColumn;          /**< 上次发射 cellEntered 的列；-2=尚未进入。 */
+    int m_cellWidgetCount;        /**< 挂载条目数。 */
+    int m_cellWidgetCapacity;     /**< 挂载条目数组容量。 */
     uint16_t m_headerHeight;      /**< 水平表头高度（像素）。 */
-    uint16_t m_headerWidth;       /**< 垂直表头宽度（像素）。 */
-    uint32_t m_vHeaderVisible : 1; /**< 垂直表头（行号列）可见；0=隐藏（单元格左移贴边）。 */
+    /* [B7 2026-11-18] 行号列可见性与宽度迁到基类单一事实源：
+     * XTableView::m_vHeaderVisible / m_vHeaderWidth（本类构造时置
+     * 可见 + 40px，保持既有行号列外观）。xtw_vHeaderW 读基类字段。 */
     uint32_t m_selectionChangedPending : 1; /**< 选区等待发射 itemSelectionChanged。 */
-    uint32_t m_tableWidgetFlagsUnused : 30; /**< 保留位；调用方不得依赖。 */
+    uint32_t m_tableWidgetFlagsUnused : 31; /**< 保留位；调用方不得依赖。 */
     /* ---- [§B4 2026-11-15] selectionModel 双向桥（尾部追加，见 §B4 台账） ----
      * 选中态唯一事实源改为 XAbstractItemView::m_selectionModel；条目
      * m_selected 位降为**派生镜像**，由选择模型变化单向刷入（对齐 Qt
@@ -683,9 +707,13 @@ typedef struct XTableWidget
      * :1087-1096）。本组字段只承载桥接自身的重入闸与连接簿记。 */
     XConnection* m_smSelConn;      /**< selectionChanged 连接句柄（借用；桥接断开时注销）。 */
     XConnection* m_smCurConn;      /**< currentChanged 连接句柄（借用；同上）。 */
-    XItemSelectionModel* m_smArmed; /**< 已挂桥的选择模型（借用；与视图当前
-                                     *   m_selectionModel 不等时由 xtw_selModel
-                                     *   懒重挂——覆盖 setSelectionModel 换模型）。 */
+    XItemSelectionModel* m_smArmed; /**< 已挂桥的选择模型（借用；析构/换模型时
+                                     *   据此注销桥——**必须在模型释放前**用，
+                                     *   否则 XObject_disconnect 解引用已释放
+                                     *   对象即 UAF。换模型由覆写
+                                     *   VXTableWidget_setSelectionModel 当场
+                                     *   拆旧/挂新；xtw_selModel 的 Unique 探测
+                                     *   仅作兜底自愈）。 */
     XBitArray* m_selSnapshot;      /**< 上次已发射的选中集合快照（对象拥有；
                                     *   R×C 位图。用于判定「选区集合真变化」——
                                     *   含只有空格的选区，避免只看条目位而漏发
@@ -771,8 +799,23 @@ void XTableWidget_setRowCount(XTableWidget* self, int rows);
  *          空白的窄带。本实现此前把行号列画死在表体里（没有可见性开关），
  *          想要"纯数据表"外观的页面（如 HSF 首页设备表）只能留着 1/2/3
  *          行号列，与 Python 端的 `verticalHeader().setVisible(False)` 不一致。
+ * @note [B7 2026-11-18] 可见性/宽度事实源已迁到基类
+ *       XTableView::m_vHeaderVisible / m_vHeaderWidth（单一事实源：
+ *       列起点/命中/滚动/编辑器矩形同一入口）；本入口额外维护本类
+ *       条目矩阵布局（内容尺寸、Stretch 可用长）。
  */
 void XTableWidget_setVerticalHeaderVisible(XTableWidget* self, bool visible);
+
+/**
+ * @brief 设置行号列宽度（像素）。[B7 2026-11-18]
+ * @param self 目标表格控件；可为 NULL。
+ * @param width > 0 显式宽度；<= 0 恢复自动测算（最大行号文本宽 + 内边距）。
+ * @return 无。
+ * @details 对标 `verticalHeader()->resizeSection`/sizeHint 宽度语义：宽度
+ *          只改变行号列占位，不动列宽；变化后列起点/命中/滚动范围与
+ *          编辑器矩形同拍。隐藏状态下只记配置（不占宽）。
+ */
+void XTableWidget_setVerticalHeaderWidth(XTableWidget* self, int width);
 
 /**
  * @brief 查询行数（对齐 `QTableWidget::rowCount`）。
@@ -899,6 +942,34 @@ const XTableWidgetItem* XTableWidget_item_const(const XTableWidget* self,
  */
 XTableWidgetItem* XTableWidget_takeItem(XTableWidget* self, int row, int column);
 
+#if XMIMEDATA_ON
+/**
+ * @brief 从 MIME 载荷取回条目候选（对齐 `QTableWidget::items(QMimeData*)`，
+ *        qtablewidget.h:216）。**恒返回空**（= Qt 6.8 真语义）。
+ *
+ *        Qt 6.8 的实现（qtablewidget.cpp:2674-2680）是
+ *        `qobject_cast<const QTableWidgetMimeData*>(data)` 取内部私有子类
+ *        里直接存的 `QTableWidgetItem*` 列表；而 `QTableWidgetMimeData`
+ *        （qtablewidget_p.h:31-37）在 qtbase 6.8.3 全树**从不被实例化**
+ *        （grep 仅命中声明与那一处 qobject_cast）⇒ `qobject_cast` 恒失败
+ *        ⇒ Qt 的 `items(任何载荷)` **恒返回空列表**。本框架按此真语义
+ *        对齐：**无条件返回 0**，不解码任何载荷。
+ *        需要单元格内容请直接用 `XTableWidget_item(row, column)`。
+ *
+ * @param self 目标表格控件；可为 NULL（返回 0）。
+ * @param data MIME 载荷（借用）；不参与判定；可为 NULL。
+ * @param out 条目候选输出数组（借用；调用方分配）；可为 NULL（只计数）。
+ * @param maxCount 输出数组容量（<=0 不写 out）。
+ * @return 恒 0。
+ * @warning 本入口**先把 out[0..maxCount-1] 全部清零**（m_row/m_column=0、
+ *          m_text=NULL）再返回 ⇒ 调用方**无需**自行清零数组即可按统一契约
+ *          逐槽释放；调用方不得在调用前往该数组放置需保留的 XString*
+ *          （会被覆盖 ⇒ 泄漏）。
+ */
+int XTableWidget_items(const XTableWidget* self, const XMimeData* data,
+                        XMimeItemEntry* out, int maxCount);
+#endif /* XMIMEDATA_ON */
+
 /**
  * @brief 读取原型条目（对齐 `QTableWidget::itemPrototype`）。
  * @param self 目标表格控件；可为 NULL。
@@ -970,8 +1041,10 @@ void XTableWidget_removeCellWidget(XTableWidget* self, int row, int column);
  *
  * @param self   目标表格控件；传入 NULL 或 labels 为 NULL 时函数不执行任何操作。
  * @param labels 标签字符串数组（UTF-8）；元素可为 NULL（按空串处理）。
- * @param count  标签个数；超出当前列数的部分仍写入表头存储但不参与绘制
- *               （对齐 Qt：只改 labels，不改列数）。
+ * @param count  标签个数；**超出当前列数的部分被忽略**（对齐 Qt
+ *               qtablewidget.cpp:2141-2157 的循环上限
+ *               `min(columnCount, labels.size())`：不写入、也不扩列；
+ *               日后增列时新列回落 `column + 1` 的缺省列号文本）。
  * @return 无。
  */
 void XTableWidget_setHorizontalHeaderLabels(XTableWidget* self,
@@ -983,7 +1056,10 @@ void XTableWidget_setHorizontalHeaderLabels(XTableWidget* self,
  *
  * @param self   目标表格控件；传入 NULL 或 labels 为 NULL 时函数不执行任何操作。
  * @param labels 标签字符串数组（UTF-8）；元素可为 NULL（按空串处理）。
- * @param count  标签个数。
+ * @param count  标签个数；**超出当前行数的部分被忽略**（对齐 Qt
+ *               qtablewidget.cpp:2123-2139 的循环上限
+ *               `min(rowCount, labels.size())`：不写入；日后增行时新行
+ *               回落 `row + 1` 的缺省行号文本）。
  * @return 无。
  */
 void XTableWidget_setVerticalHeaderLabels(XTableWidget* self,
@@ -1004,15 +1080,25 @@ XString* XTableWidget_horizontalHeaderItem(const XTableWidget* self,
                                            int column);
 
 /**
- * @brief 读取垂直表头文本（对齐 `QTableWidget::verticalHeaderItem` 的文本承载形态）。
+ * @brief 读取垂直表头条目（对齐 `QTableWidget::verticalHeaderItem`，
+ *        qtablewidget.cpp:2048-2052）。
  *
  * @param self 目标表格控件；可为 NULL。
  * @param row  行号。
- * @return 新建 XString，由调用方以 `XClassDelete` 释放。未显式设置时返回
- *         **`row + 1` 的 1 基行号文本**（对齐 Qt）；row 越界或 self 为
- *         NULL 返回空串对象。
+ * @return 条目借用指针（归表格所有，禁止释放，随行列结构调整/clear/
+ *         take 失效）；**该行未设条目、row 越界或 self 为 NULL 返回
+ *         NULL**——对齐 Qt：`verticalHeaderItems.value(row)` 无值即
+ *         nullptr，**没有**「回落 1 基行号文本」的分支；`row + 1` 的
+ *         缺省文本只存在于 DisplayRole 读取面（QTableModel::headerData，
+ *         qtablewidget.cpp:701-719；本库落点 = 绘制层与模型镜像）。
+ *
+ * @note [table-header 条目对象化 2026-11-28] 旧口径返回 XString*（文本
+ *       承载 + section+1 回落）已删除（不保留包装）：条目对象承载完整
+ *       role 数据面（图标/字体/前景背景/flags/自定义角色），所有权按
+ *       Qt（表格持有；take 移交调用方）。
  */
-XString* XTableWidget_verticalHeaderItem(const XTableWidget* self, int row);
+XTableWidgetItem* XTableWidget_verticalHeaderItem(const XTableWidget* self,
+                                                 int row);
 
 /**
  * @brief 设置单个水平表头标签（对齐 `QTableWidget::setHorizontalHeaderItem`）。
@@ -1028,15 +1114,32 @@ void XTableWidget_setHorizontalHeaderItem(XTableWidget* self, int column,
                                           const XString* text);
 
 /**
- * @brief 设置单个垂直表头标签（对齐 `QTableWidget::setVerticalHeaderItem`）。
+ * @brief 设置垂直表头条目（对齐 `QTableWidget::setVerticalHeaderItem`，
+ *        qtablewidget.cpp:2057-2066）。
  *
  * @param self 目标表格控件；传入 NULL 时函数不执行任何操作。
- * @param row  行号；负值忽略。
- * @param text 标签文本；NULL 等价清空该行标签。
+ * @param row  行号；负值或越界（>= rowCount）整体忽略。
+ * @param item 条目对象；**所有权转移给表格**（对齐 Qt：item 归
+ *             QTableModel 持有，条目 m_view 回写本表）。传 NULL 等价
+ *             `delete takeVerticalHeaderItem(row)`（Qt 同构的清槽路径）。
  * @return 无。
+ * @warning 传入非 NULL 后调用方**不得**再释放该条目；与既有格条目同
+ *          款保护：条目已属其它表格时本次调用整体忽略（条目所有权
+ *          不动），不产生悬垂接管。
+ *
+ * @note 语义（Qt 逐条对齐，qtablewidget.cpp:277-297）：
+ *       ① 与旧槽同条目（item == 原条目）⇒ 提前 return，无信号无重绘；
+ *       ② 旧条目被替换 ⇒ 旧条目 view 解绑并 delete，新条目接管；
+ *       ③ 落槽后发射 headerDataChanged(Vertical,row,row)（本库经内建
+ *          模型镜像 setHeaderData 落库即发射）——模型 DisplayRole 面
+ *          跟随条目文本（数值按 QVariant::toString 文本化）。
+ *       [有界差异] 越界 row：Qt 先 `item->view = this` 再进模型层区间
+ *       检查（qtablewidget.cpp:2059-2062）⇒ 越界时条目 view 被改写但
+ *       未被持有（悬垂借用）；本库整体忽略（不写 view、不接管），
+ *       调用方保有所有权——登记为对 Qt 缺口的收严，不改合法路径。
  */
 void XTableWidget_setVerticalHeaderItem(XTableWidget* self, int row,
-                                        const XString* text);
+                                        XTableWidgetItem* item);
 
 /**
  * @brief 取出水平表头文本（对齐 `QTableWidget::takeHorizontalHeaderItem`）。
@@ -1049,14 +1152,21 @@ void XTableWidget_setVerticalHeaderItem(XTableWidget* self, int row,
 XString* XTableWidget_takeHorizontalHeaderItem(XTableWidget* self, int column);
 
 /**
- * @brief 取出垂直表头文本（对齐 `QTableWidget::takeVerticalHeaderItem`）。
+ * @brief 取出垂直表头条目（对齐 `QTableWidget::takeVerticalHeaderItem`，
+ *        qtablewidget.cpp:2072-2078）。
  *
  * @param self 目标表格控件；传入 NULL 时返回 NULL。
  * @param row  行号。
- * @return 被取出的文本对象，**所有权移交调用方**（须以 `XClassDelete`
- *         释放）；越界或该行未设置文本返回 NULL。
+ * @return 被取出的条目，**所有权移交调用方**（须以 `XClassDelete`
+ *         释放；条目 m_view 置 NULL，Qt 同构）；越界或该行无条目返回
+ *         NULL。取条目后发射 headerDataChanged(Vertical,row,row)——
+ *         模型镜像复位（本库「条目+模型」双存储的登记差异：Qt 的
+ *         QTableModel::takeVerticalHeaderItem 不发信号，Qt headerData
+ *         直读条目无需信号即回落 section+1；本库模型 face 复位走
+ *         setHeaderData 落库即发射，登记不改）。
  */
-XString* XTableWidget_takeVerticalHeaderItem(XTableWidget* self, int row);
+XTableWidgetItem* XTableWidget_takeVerticalHeaderItem(XTableWidget* self,
+                                                     int row);
 
 /* ===== 清空（对齐 clear / clearContents） ===== */
 
@@ -1267,9 +1377,14 @@ void XTableWidget_sortItems(XTableWidget* self, int column, int order);
 /**
  * @brief 开关"点表头即排序"（对标 QTableView::setSortingEnabled）。
  * @details [Qt 口径] QTableView 在开启后把表头的 sectionClicked 连到
- *          sortByColumn ⇒ 单击表头按该列排序（方向由排序指示器决定）。
- *          本框架的排序落在 XTableWidget（它同时拥有 model 与单元格），
- *          故实现在 XTableWidget_setSortingEnabled 里接线。
+ *          sortByColumn ⇒ 单击表头按该列排序（方向由排序指示器决定）；
+ *          关闭时改接 `sectionPressed/sectionEntered → selectColumn`
+ *          （qtableview.cpp:2751-2756，2026-11-26 views-b 补齐）。本框架的
+ *          排序落在 XTableWidget（它同时拥有 model 与单元格），故实现在
+ *          XTableWidget_setSortingEnabled 里接线。
+ * @note 默认关闭。sectionsClickable 是表头的独立属性，本开关不再改动它
+ *       （Qt 的 QTableView 构造时置 true 后 setSortingEnabled 不动它；旧实现
+ *       关闭排序时把表头改不可点 ⇒ 关闭态点表头完全无法选列）。
  * @note 默认关闭：应用若自己定义"双击表头排序"（如 HSF 客户端历史/日志页），
  *       不要再开这个，否则单击与双击会各排一次。
  */

@@ -49,6 +49,9 @@
 #include "XClass.h"
 #include "XImage.h" /* XWidget_grab 的像素比对（勾选框绘制断言）。 */
 #include "XStyle.h" /* XWidget_style（缺省样式恒非 NULL）。 */
+#if XWINDOWEVENT_ON
+#include "XWindowEvent.h" /* [局部刷新 2026-11-22] XPaintEvent 注入。 */
+#endif
 
 /*
  * Qt 6.8 Qt::Key_Select = 0x01010000（QtCore/qnamespace.h:1016）。XEvent.h
@@ -423,5 +426,268 @@ XQ_TEST(XGroupBox, keyboardPressKeyTogglesCheckable)
     XClassDelete((XClass*)box);
 }
 #endif /* XABSTRACTBUTTON_ON */
+
+/* ==================== 展示型 setter 同值早退（2026-11-22） ============ */
+
+/**
+ * @brief setTitle 同值早退（qgroupbox.cpp:190-194 `if (d->title == title)
+ *        return;`）。
+ * @details 旧实现同值也重算 calculateFrame/尺寸提示、updateGeometry 并整
+ *          控件标脏；推送每拍回填标题时形成脏区/布局风暴。断言：同值不
+ *          标脏，变值仍走完整失效（标题文本、尺寸提示、脏区三处）。
+ */
+XQ_TEST(XGroupBox, setTitleSameValueNoDirty)
+{
+    XGroupBox* box = XGroupBox_create(NULL, 0);
+    XSize hintShort;
+    XSize hintLong;
+
+    XQ_REQUIRE(box != NULL);
+    XWidget_resize(box, 200, 120);
+    XWidget_show(box);
+
+    XGroupBox_setTitle(box, "标题");
+    XQ_EQ_STR(XGroupBox_title(box), "标题");
+    hintShort = XWidget_minimumSizeHint_base((XWidget*)box);
+
+    /* 同值：不得标脏、不得改最小尺寸提示。 */
+    XRegion_clear(&box->m_base.m_dirty);
+    XGroupBox_setTitle(box, "标题");
+    XQ_CHECK_MSG(XRegion_isEmpty(&box->m_base.m_dirty),
+                 "同值 setTitle 不得标脏（Qt calculateFrame 也不重跑）");
+    XQ_EQ_I64((long long)XWidget_minimumSizeHint_base((XWidget*)box).width,
+              (long long)hintShort.width);
+
+    /* 变值：完整失效仍保留（文本、最小尺寸提示、脏区）。 */
+    XGroupBox_setTitle(box, "更长的标题文本");
+    XQ_EQ_STR(XGroupBox_title(box), "更长的标题文本");
+    XQ_CHECK_MSG(!XRegion_isEmpty(&box->m_base.m_dirty),
+                 "标题变化必须标脏");
+    {
+        /* [局部刷新 2026-11-22] 标题带高度不变时标脏收窄到「标题带 ∪
+         * 文本实测墨迹」（约顶部 18~24px），不再整控件 200×120。 */
+        XRect dirtyRect;
+        XRegion_boundingRect(&box->m_base.m_dirty, &dirtyRect);
+        XQ_CHECK_MSG(dirtyRect.y + dirtyRect.height <= 24,
+                     "标题变化只应标脏标题带（y=%d h=%d bottom=%d）",
+                     dirtyRect.y, dirtyRect.height,
+                     dirtyRect.y + dirtyRect.height);
+        XQ_EQ_I64(dirtyRect.width, 200);
+    }
+    hintLong = XWidget_minimumSizeHint_base((XWidget*)box);
+    XQ_CHECK_MSG(hintLong.width > hintShort.width,
+                 "标题变长后 minimumSizeHint 必须重算（旧 %d，新 %d）",
+                 hintShort.width, hintLong.width);
+
+    /* NULL 与空串等价；清空后再次传 NULL 应同值早退。 */
+    XGroupBox_setTitle(box, NULL);
+    XQ_EQ_STR(XGroupBox_title(box), "");
+    XRegion_clear(&box->m_base.m_dirty);
+    XGroupBox_setTitle(box, "");
+    XQ_CHECK_MSG(XRegion_isEmpty(&box->m_base.m_dirty),
+                 "空标题重复设置不得标脏（NULL 归一为空串后比较）");
+
+    XClassDelete((XClass*)box);
+}
+
+/* ==================== 局部刷新：PAINT 矩形消费 ==================== */
+
+#if XWINDOWEVENT_ON && XPAINTER_CLIP_ON
+
+/** @brief 把分组框的一帧画到调用方画布（dirty=NULL 表示整控件）。
+ *  @details 与 XTreeWidgetAlignTest.c / XScrollBarAlignTest.c 的
+ *           `*_testPaintInto` 同式：把画布挂成本控件的离屏重定向目标后
+ *           直派 paintEvent，PAINT 事件携带指定脏区（生产路径是单矩形
+ *           脏区）。 */
+static void xgb_testPaintInto(XGroupBox* box, XImage* image,
+                              const XRect* dirty)
+{
+    XWidget* w = (XWidget*)box;
+    XImage* savedTarget;
+    XPoint savedOrigin;
+    XRect full;
+    XRegion region;
+    XPaintEvent pe;
+    if (!box || !image) return;
+    XRect_init(&full, 0, 0, XWidget_width(w), XWidget_height(w));
+    XRegion_init(&region);
+    XRegion_addRect(&region, dirty ? dirty : &full);
+    XPaintEvent_init(&pe, XEVENT_TYPE_PAINT, &region);
+    savedTarget = w->m_offscreenTarget;
+    savedOrigin = w->m_offscreenOrigin;
+    w->m_offscreenTarget = image;
+    w->m_offscreenOrigin.x = 0;
+    w->m_offscreenOrigin.y = 0;
+    XWidget_paintEvent_base(w, (XEvent*)&pe);
+    w->m_offscreenTarget = savedTarget;
+    w->m_offscreenOrigin = savedOrigin;
+    XClassDeinit((XClass*)&pe);
+    XRegion_deinit(&region);
+}
+
+/** @brief 新建画布并整体填底色（ARGB32 预乘）。 */
+static XImage* xgb_testCanvas(int w, int h, uint32_t fill)
+{
+    XImage* img;
+    if (w <= 0 || h <= 0) return NULL;
+    img = XImage_create_ex(XCLASS_DEFAULT_MEMORY_TYPE);
+    if (!img) return NULL;
+    if (!XImage_reinit_ex(img, w, h, XImageFormat_ARGB32_Premultiplied)) {
+        XClassDelete((XClass*)img);
+        return NULL;
+    }
+    XImage_fillRect(img, NULL, fill);
+    return img;
+}
+
+/** @brief 两画布同尺寸时，rect 内逐像素差异数（越界部分按裁剪计）。 */
+static int xgb_testDiffInRect(const XImage* a, const XImage* b,
+                              const XRect* rect)
+{
+    int x;
+    int y;
+    int x0;
+    int y0;
+    int x1;
+    int y1;
+    int diff = 0;
+    if (!a || !b || !rect) return -1;
+    if (XImage_width(a) != XImage_width(b) ||
+        XImage_height(a) != XImage_height(b))
+        return -1;
+    x0 = rect->x < 0 ? 0 : rect->x;
+    y0 = rect->y < 0 ? 0 : rect->y;
+    x1 = rect->x + rect->width;
+    y1 = rect->y + rect->height;
+    if (x1 > XImage_width(a)) x1 = XImage_width(a);
+    if (y1 > XImage_height(a)) y1 = XImage_height(a);
+    for (y = y0; y < y1; ++y) {
+        for (x = x0; x < x1; ++x) {
+            if (XImage_pixel(a, x, y) != XImage_pixel(b, x, y)) ++diff;
+        }
+    }
+    return diff;
+}
+
+/** @brief rect 外与底色 fill 不同的像素数（脏区外不落墨的判据）。 */
+static int xgb_testPixelsOutside(const XImage* img, const XRect* rect,
+                                 uint32_t fill)
+{
+    int x;
+    int y;
+    int diff = 0;
+    if (!img || !rect) return -1;
+    for (y = 0; y < XImage_height(img); ++y) {
+        for (x = 0; x < XImage_width(img); ++x) {
+            if (rect->x <= x && x < rect->x + rect->width &&
+                rect->y <= y && y < rect->y + rect->height)
+                continue;
+            if (XImage_pixel(img, x, y) != fill) ++diff;
+        }
+    }
+    return diff;
+}
+
+/** @brief 部分 PAINT 矩形 == 整幅绘制（脏区内逐像素、脏区外不落墨）。
+ *  @details 锁定 XGroupBox paintEvent 的局部刷新契约：
+ *           ① PAINT 矩形经 setClipRect 收口；
+ *           ② 框线/指示器/标题按各自矩形与脏区相交决定是否落墨（回退
+ *              路径）；样式路径整段绘制、只由裁剪收口（QSS 样式会给整
+ *              m_rect 上背景，不能按边框带门禁）；
+ *           ③ 多档脏区（标题带整条 / 指示器小块 / 上框线 / 下框线 /
+ *              内容区纯脏 / 整幅）与整幅绘制逐像素一致。
+ *           缺省样式（XCommonStyle）下走样式分支；无样式回退分支由同一
+ *           像素契约实现（绘制顺序/参数不变 + 裁剪收口），本锁锁定的是
+ *           两路共用的 PAINT 裁剪/像素不变契约。 */
+XQ_TEST(XGroupBox, partialPaintConsumesPaintRect)
+{
+    const uint32_t kSentinel = 0xFF123456u;
+    const int W = 200;
+    const int H = 120;
+    XGroupBox* box = XGroupBox_create(NULL, 0);
+    XImage* full;
+    XImage* part;
+    XRect dirty;
+    XRect sub;
+
+    XQ_REQUIRE(box != NULL);
+    XWidget_resize((XWidget*)box, W, H);
+    XGroupBox_setTitle(box, "设备组");
+    XGroupBox_setCheckable(box, true); /* 指示器 + 对勾进同一标题带。 */
+
+    /* ① 基线：整幅绘制（dirty=NULL）。 */
+    full = xgb_testCanvas(W, H, kSentinel);
+    XQ_REQUIRE(full != NULL);
+    xgb_testPaintInto(box, full, NULL);
+
+    /* ② 标题带整条（setTitle/setAlignment/setChecked 的标脏来源）。 */
+    XRect_init(&dirty, 0, 0, W, 20);
+    part = xgb_testCanvas(W, H, kSentinel);
+    XQ_REQUIRE(part != NULL);
+    xgb_testPaintInto(box, part, &dirty);
+    XQ_EQ_I64(xgb_testDiffInRect(full, part, &dirty), 0);
+    XQ_EQ_I64(xgb_testPixelsOutside(part, &dirty, kSentinel), 0);
+    XClassDelete((XClass*)part);
+
+    /* ③ 指示器/标题文本小块（跨标题带上下边界，样式指示器 13px）。 */
+    XRect_init(&sub, 4, 1, 34, 16);
+    part = xgb_testCanvas(W, H, kSentinel);
+    XQ_REQUIRE(part != NULL);
+    xgb_testPaintInto(box, part, &sub);
+    XQ_EQ_I64(xgb_testDiffInRect(full, part, &sub), 0);
+    XQ_EQ_I64(xgb_testPixelsOutside(part, &sub, kSentinel), 0);
+    XClassDelete((XClass*)part);
+
+    /* ④ 上框线挖空段（标题文本两侧，整条 y=8..10）。 */
+    XRect_init(&sub, 0, 8, W, 3);
+    part = xgb_testCanvas(W, H, kSentinel);
+    XQ_REQUIRE(part != NULL);
+    xgb_testPaintInto(box, part, &sub);
+    XQ_EQ_I64(xgb_testDiffInRect(full, part, &sub), 0);
+    XQ_EQ_I64(xgb_testPixelsOutside(part, &sub, kSentinel), 0);
+    XClassDelete((XClass*)part);
+
+    /* ⑤ 下框线右段 + 右框线下段（跨界小块）。 */
+    XRect_init(&sub, W - 40, H - 6, 40, 6);
+    part = xgb_testCanvas(W, H, kSentinel);
+    XQ_REQUIRE(part != NULL);
+    xgb_testPaintInto(box, part, &sub);
+    XQ_EQ_I64(xgb_testDiffInRect(full, part, &sub), 0);
+    XQ_EQ_I64(xgb_testPixelsOutside(part, &sub, kSentinel), 0);
+    XClassDelete((XClass*)part);
+
+    /* ⑥ 内容区纯脏（缺省样式不在内容区落墨；样式路径整段绘制被裁剪
+     *    收口 ⇒ 脏区外仍为底稿）。 */
+    XRect_init(&sub, 60, 50, 70, 40);
+    part = xgb_testCanvas(W, H, kSentinel);
+    XQ_REQUIRE(part != NULL);
+    xgb_testPaintInto(box, part, &sub);
+    XQ_EQ_I64(xgb_testDiffInRect(full, part, &sub), 0);
+    XQ_EQ_I64(xgb_testPixelsOutside(part, &sub, kSentinel), 0);
+    XClassDelete((XClass*)part);
+
+    /* ⑦ 左框线整条（1px 宽窄脏区）。 */
+    XRect_init(&sub, 0, 0, 1, H);
+    part = xgb_testCanvas(W, H, kSentinel);
+    XQ_REQUIRE(part != NULL);
+    xgb_testPaintInto(box, part, &sub);
+    XQ_EQ_I64(xgb_testDiffInRect(full, part, &sub), 0);
+    XQ_EQ_I64(xgb_testPixelsOutside(part, &sub, kSentinel), 0);
+    XClassDelete((XClass*)part);
+
+    /* ⑧ 整幅全脏：与基线逐像素一致（裁剪到整控件不改变结果）。 */
+    XRect_init(&dirty, 0, 0, W, H);
+    part = xgb_testCanvas(W, H, kSentinel);
+    XQ_REQUIRE(part != NULL);
+    xgb_testPaintInto(box, part, &dirty);
+    XQ_EQ_I64(xgb_testDiffInRect(full, part, &dirty), 0);
+    XQ_EQ_I64(xgb_testPixelsOutside(part, &dirty, kSentinel), 0);
+    XClassDelete((XClass*)part);
+
+    XClassDelete((XClass*)full);
+    XClassDelete((XClass*)box);
+}
+
+#endif /* XWINDOWEVENT_ON && XPAINTER_CLIP_ON */
 
 #endif /* XGUI_ON && XWIDGET_ON && XGROUPBOX_ON */

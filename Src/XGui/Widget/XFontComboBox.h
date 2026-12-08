@@ -6,8 +6,9 @@
  *             列表填充条目；fontFilters（FontFilter 枚举位标志，数值
  *             对齐）按 FontFilter 位标志**重填字体族列表**（对标
  *             QFontComboBox::setFontFilters → updateModel）；
- *             writingSystem 为简化子集枚举（数值对齐 Qt::WritingSystem），
- *             按书写系统**过滤字体族列表并重建条目**（对标
+ *             writingSystem 为 Qt 全集枚举（数值逐值对齐
+ *             QFontDatabase::WritingSystem），按书写系统**过滤字体族列表
+ *             并重建条目**（对标
  *             QFontComboBox::setWritingSystem → updateModel →
  *             QFontDatabase::families(writingSystem)）：逐族标注两档
  *             构建都有真实数据源——Linux 桌面取 fontconfig 的 FC_LANG
@@ -54,14 +55,14 @@ typedef enum XFontComboBoxFilter
     XFontComboBoxFilter_ProportionalFonts = 0x08
 } XFontComboBoxFilter;
 
-/** @brief 书写系统（对标 QFontDatabase::WritingSystem 的简化子集；
- *         各枚举值与 Qt::WritingSystem 对应项数值一致）。
- * @note  Qt 的枚举还含 Syriac(7)/Thaana(8)/Gurmukhi(11)/Gujarati(12)/
- *        Oriya(13)/Telugu(15)/Kannada(16)/Malayalam(17)/Sinhala(18)/
- *        Lao(20)/Tibetan(21)/Myanmar(22)/Georgian(23)/Khmer(24)/
- *        Ogham(31)/Runic(32)/Nko(33) 等项；本子集只保留产品口径用到的
- *        成员，未列入的值由 setWritingSystem 按非法值忽略（与原实现
- *        一致，不扩大受理面）。
+/** @brief 书写系统（对标 QFontDatabase::WritingSystem **全集**，
+ *         数值与 Qt 6.8 `qfontdatabase.h:22-63` 逐值一致）。
+ * @note  Qt 原序：Any=0、Latin=1 … Vietnamese=29、Symbol=30、
+ *        Ogham=31、Runic=32、Nko=33、WritingSystemsCount=34
+ *        （`Other = Symbol` 是同值别名，qfontdatabase.h:56；本枚举以
+ *        Symbol 一项承载，不另设别名——C 枚举别名会让 switch 出现
+ *        重复 case）。`WritingSystemsCount(34)` 是计数哨兵，不是合法
+ *        可设置值（setWritingSystem 按非法值忽略）。
  */
 typedef enum XFontComboBoxWritingSystem
 {
@@ -72,16 +73,34 @@ typedef enum XFontComboBoxWritingSystem
     XFontComboBoxWritingSystem_Armenian = 4,            /**< 亚美尼亚文（Qt Armenian=4）。 */
     XFontComboBoxWritingSystem_Hebrew = 5,              /**< 希伯来文（Qt Hebrew=5）。 */
     XFontComboBoxWritingSystem_Arabic = 6,              /**< 阿拉伯文（Qt Arabic=6）。 */
+    XFontComboBoxWritingSystem_Syriac = 7,              /**< 叙利亚文（Qt Syriac=7）。 */
+    XFontComboBoxWritingSystem_Thaana = 8,              /**< 塔安那文（Qt Thaana=8）。 */
     XFontComboBoxWritingSystem_Devanagari = 9,          /**< 天城文（Qt Devanagari=9）。 */
     XFontComboBoxWritingSystem_Bengali = 10,            /**< 孟加拉文（Qt Bengali=10）。 */
+    XFontComboBoxWritingSystem_Gurmukhi = 11,           /**< 古木基文（Qt Gurmukhi=11）。 */
+    XFontComboBoxWritingSystem_Gujarati = 12,           /**< 古吉拉特文（Qt Gujarati=12）。 */
+    XFontComboBoxWritingSystem_Oriya = 13,              /**< 奥里亚文（Qt Oriya=13）。 */
     XFontComboBoxWritingSystem_Tamil = 14,              /**< 泰米尔文（Qt Tamil=14）。 */
+    XFontComboBoxWritingSystem_Telugu = 15,             /**< 泰卢固文（Qt Telugu=15）。 */
+    XFontComboBoxWritingSystem_Kannada = 16,            /**< 卡纳达文（Qt Kannada=16）。 */
+    XFontComboBoxWritingSystem_Malayalam = 17,          /**< 马拉雅拉姆文（Qt Malayalam=17）。 */
+    XFontComboBoxWritingSystem_Sinhala = 18,            /**< 僧伽罗文（Qt Sinhala=18）。 */
     XFontComboBoxWritingSystem_Thai = 19,               /**< 泰文（Qt Thai=19）。 */
+    XFontComboBoxWritingSystem_Lao = 20,                /**< 老挝文（Qt Lao=20）。 */
+    XFontComboBoxWritingSystem_Tibetan = 21,            /**< 藏文（Qt Tibetan=21）。 */
+    XFontComboBoxWritingSystem_Myanmar = 22,            /**< 缅甸文（Qt Myanmar=22）。 */
+    XFontComboBoxWritingSystem_Georgian = 23,           /**< 格鲁吉亚文（Qt Georgian=23）。 */
+    XFontComboBoxWritingSystem_Khmer = 24,              /**< 高棉文（Qt Khmer=24）。 */
     XFontComboBoxWritingSystem_SimplifiedChinese = 25,  /**< 简体中文（Qt SimplifiedChinese=25）。 */
     XFontComboBoxWritingSystem_TraditionalChinese = 26, /**< 繁体中文（Qt TraditionalChinese=26）。 */
     XFontComboBoxWritingSystem_Japanese = 27,           /**< 日文（Qt Japanese=27）。 */
     XFontComboBoxWritingSystem_Korean = 28,             /**< 韩文（Qt Korean=28）。 */
     XFontComboBoxWritingSystem_Vietnamese = 29,         /**< 越南文（Qt Vietnamese=29）。 */
-    XFontComboBoxWritingSystem_Symbol = 30              /**< 符号（Qt Symbol=30）。 */
+    XFontComboBoxWritingSystem_Symbol = 30,             /**< 符号（Qt Symbol=30；`Other = Symbol` 同值）。 */
+    XFontComboBoxWritingSystem_Ogham = 31,              /**< 欧甘文（Qt Ogham=31）。 */
+    XFontComboBoxWritingSystem_Runic = 32,              /**< 如尼文（Qt Runic=32）。 */
+    XFontComboBoxWritingSystem_Nko = 33,                /**< 西非书面文字（Qt Nko=33）。 */
+    XFontComboBoxWritingSystem_WritingSystemsCount = 34 /**< 计数哨兵（Qt WritingSystemsCount=34；非可设置值）。 */
 } XFontComboBoxWritingSystem;
 
 XCLASS_DEFINE_BEGING(XFontComboBox)
@@ -110,7 +129,7 @@ typedef struct XFontComboBox
     int m_displayFontCap;    /**< 逐族显示字体表已分配容量（0=未分配）。 */
     /* ---- 1 字节组 ---- */
     uint8_t m_writingSystem; /**< 书写系统（XFontComboBoxWritingSystem，最大
-                              *   Symbol=30；setWritingSystem 已按
+                              *   Nko=33；setWritingSystem 已按
                               *   xfcb_isValidWritingSystem 校验，默认 Any）。
                               *   [B11] 两档构建该值都参与族列表过滤：重建时
                               *   逐族经 xfcb_familyAllowedWithTable 判定
@@ -139,10 +158,11 @@ XFontComboBox* XFontComboBox_create_ex(XMemoryType memory, XWidget* parent,
  * @details    按位标志过滤字体族并**重填条目列表**（Qt
  *             QFontComboBoxPrivate::updateModel，qfontcombobox.cpp:286-355）：
  *             - AllFonts：不过滤；
- *             - MonospacedFonts / ProportionalFonts：按族等宽度量探测
- *               （'i' 与 'W' 推进宽相等 ⇒ 等宽）；字体数据库无
- *               isFixedPitch 元数据接口，此为等价探测，未知族保守判为
- *               非等宽；
+ *             - MonospacedFonts / ProportionalFonts：按平台字体元数据判等宽
+ *               （`XPlatformFontDatabase_isFixedPitch`：Linux fontconfig
+ *               FC_SPACING >= FC_MONO / Windows GDI TMPF_FIXED_PITCH，对齐
+ *               Qt 6.8 QFontDatabase::isFixedPitch）；元数据缺失时回落
+ *               'i'/'W' 度量探测，未知族保守判为非等宽；
  *             - ScalableFonts / NonScalableFonts：按解析出的字库 face 种类
  *               （XFontFace_kind == Outline ⇒ 可缩放）；
  *             - **掩码语义**（Qt 原文 `(filters & mask) && (filters &
@@ -188,7 +208,8 @@ int XFontComboBox_fontFilters(const XFontComboBox* self);
  *          「解析器回落替身」（XFontFace.c:384），替身族视同无标注；
  *          ② 自有 face 逐受理系统探测代表码位字形（判定原语与渲染路径
  *          同一：FT 槽 FT_Get_Char_Index==0 ⇒ 不可绘制）。`Symbol`＝
- *          自有 face 在全部受理系统上全不中（fc 档 Other 的子集级近似）。
+ *          自有 face 在全部 33 个系统（0..33）上全不中（fc 档 Other 的
+ *          子集级近似）。
  *          **覆盖面窄于 Qt 是登记的平台限制（勿当 bug）**：Qt 的 FT 后
  *          端从 OS/2 ulUnicodeRange 位集换算、fc 后端从 FC_LANG 换算，
  *          本框架两者皆无，代表码位每系统 1 个且 CJK 三系统近似区分
@@ -230,21 +251,38 @@ void XFontComboBox_setWritingSystem(XFontComboBox* self, int writingSystem);
  * @brief      获取书写系统。
  */
 int XFontComboBox_writingSystem(const XFontComboBox* self);
-/** @brief 查询当前字体族名（取自当前条目文本；对标 currentFont().family()）。 */
 /**
- * @brief      获取当前字体族。
+ * @brief      获取当前字体族（对标 currentFont().family()）。
+ * @details    取自当前条目文本。setCurrentFont 的请求族名经解析命中后，
+ *             当前条目即**解析后的真实族**（QFontInfo 口径），故本入口
+ *             返回的是解析族而非请求原文——与 Qt `currentChanged` 把
+ *             `currentFont.setFamilies({text})`（qfontcombobox.cpp:352-359）
+ *             同源：请求值只用于解析，对外可见的 currentFont/currentFamily
+ *             一律是收敛后的真实族名。
  */
 const char* XFontComboBox_currentFamily(const XFontComboBox* self);
 /** @brief 按族名选中条目（对标 setCurrentFont(QFont(family))）。
- * @details 匹配顺序对齐 Qt 6.8 实测（QFontComboBox::setCurrentFont 经
- *          QFontInfo 解析族名）：
- *          ① 族名精确命中 ⇒ 选中；
- *          ② 大小写不敏感命中（QFontInfo 会规范族名大小写；探针
- *             setCurrentFont(QFont("dejavu serif")) 选中 "DejaVu Serif"）；
- *          ③ 都未命中 ⇒ 取本控件字体（XWidget_font）的族名再按 ①② 试——
- *             Qt 的 QFontInfo 对未知族名解析成应用缺省族（探针里即列表中的
- *             "思源黑体"）；本库无字体解析器，以控件字体族近似；
- *          ④ 仍未命中 ⇒ 无操作（不臆造条目）。
+ * @details 按 Qt 6.8 `QFontComboBoxPrivate::updateModel`（qfontcombobox.cpp:
+ *          286-349）的族名解析判据一次匹配：
+ *          ① 请求族名先经平台字体库解析为**真实族**（对标 QFontInfo::family
+ *             的「未知族→真实族」，qfont.cpp:3102-3106）：Linux 桌面走
+ *             fontconfig FcFontMatch，Windows 走 GDI GetTextFaceW；未知族
+ *             收敛到应用缺省族（探针里即列表中的 "思源黑体"，不是首项），
+ *             解析失败回退请求族原文，不臆造族名。
+ *             `XPlatformFontDatabase_resolveFamily` 是单一事实源。
+ *          ② 逐条比对解析族（精确 + 大小写不敏感；QFontInfo 已规范大小写，
+ *             探针 setCurrentFont(QFont("dejavu serif")) 选中 "DejaVu Serif"）
+ *             及 foundry 子串 `startsWith(family + " [")`（:321-322，形态
+ *             "族 [foundry]" 由 qfontdatabase.cpp:478-479 产出）——按 Qt
+ *             updateModel 的 offset 逐条覆盖语义，末次命中为准。
+ *          ③ 都未命中且**有候选行** ⇒ 选中首项 0（Qt `offset` 初值 0，
+ *             :305/:322/:347，查找全失败不滞留原索引/-1）；列表为空时 Qt
+ *             走 `result.isEmpty()` 分支（:341-345）——不设索引且记忆字体
+ *             非缺省时收敛 currentFont=QFont() 并显式发一次
+ *             currentFontChanged；本实现同形（记忆族名清空 + 发一次空族名
+ *             载荷；currentIndex 停 -1、不臆造条目）。空模型上 Qt 的外层
+ *             闸 `font != d->currentFont`（:508）恒过 ⇒ 每次非空族名调用
+ *             都发一次、无去重（:511 的二次发射闸恒假）。
  *          命中后经 currentTextChanged → _q_currentChanged 发射
  *          currentFontChanged（同族重复 set 去重）。
  */
@@ -295,17 +333,24 @@ void XFontComboBox_setDisplayFont(XFontComboBox* self, const char* family,
  *          由本入口接管）；`bool + 出参` 是 C 的 optional 等价物，保留。
  *          [P2-53] 原无族名单值版 `XFontComboBox_displayFont(self)` 已删
  *          （Qt 6.8 只有逐族版；单值状态无消费者）。
- *          Qt 6.8 本机探针：已登记族返回登记字体；未登记族返回该族的
- *          QFont（QFont(family)，族名不存在时被字体系统解析成缺省族）；
- *          空族名返回空 optional。本实现：
- *          - family 为空/NULL ⇒ 返回 false（空 optional）；
- *          - 已登记 ⇒ 深拷贝登记字体写 *out，返回 true；
- *          - 未登记 ⇒ XFont(family) 写 *out，返回 true（与 Qt 同）。
+ *          Qt 原文（`return d->displayFontForFontFamily.value(fontFamily, {})`，
+ *          qfontcombobox.cpp:617-620）：`QHash<QString, QFont>::value` 的
+ *          缺省值是**缺省构造 QFont**，隐式转成 **engaged** optional ⇒
+ *          **未登记族也返回有值**（不是 std::nullopt）。Qt 6.8.3 本机
+ *          offscreen 探针实测：未登记族 `has_value == 1`、返回字体
+ *          family="Sans Serif"、pointSizeF=9（QFont() 的解析结果）。
+ *          本实现以 `bool + 出参` 表达 optional：
+ *          - 已登记 ⇒ 深拷贝登记字体写 *out（out 非 NULL 时），返回 true；
+ *          - 未登记（含空族名 `""`——Qt 的同一查询键）⇒ 写**缺省构造
+ *            XFont**（等价 QFont()）并返回 true（engaged optional 的
+ *            C 等价物）；
+ *          - self/family 为 **NULL 指针** ⇒ 返回 false（C 空指针无 QString
+ *            对应物，属入参校验，登记为有界差异）。
  * @param self 目标控件；NULL 返回 false。
- * @param family 字体族名（UTF-8）。
- * @param out 输出字体（深拷贝；调用方负责 XClassDeinit）；NULL 时仅查询
- *            是否有登记。
- * @return 有值返回 true。
+ * @param family 字体族名（UTF-8；NULL 返回 false）。
+ * @param out 输出字体（深拷贝/缺省构造；调用方负责 XClassDeinit）；
+ *            NULL 时仅查询是否已登记（不分配）。
+ * @return 成功（含未登记返回缺省字体）返回 true；NULL 指针入参返回 false。
  */
 bool XFontComboBox_displayFont(const XFontComboBox* self, const char* family,
                                 XFont* out);
@@ -313,36 +358,74 @@ bool XFontComboBox_displayFont(const XFontComboBox* self, const char* family,
  * @brief 查询字体族样例文本（新建 XString 返回；调用方持有并负责
  *        XClassDelete 释放）。
  *
- *        已用 setSampleTextForFont 自定义该族样例时返回自定义文本；
- *        否则回退返回家族名本身（同 Qt 无采样时的可用近似）。
+ *        Qt 原文 `d->sampleTextForFontFamily.value(fontFamily)`
+ *        （qfontcombobox.cpp:595-599）：未设置返回**空串**（QHash 缺省
+ *        QString）。本实现同口径：已用 setSampleTextForFont 登记该族
+ *        返回自定义文本；未登记返回空 XString（不是 NULL——对象仍由
+ *        调用方释放）。零分配借用入口见
+ *        `XFontComboBox_sampleTextForFont_2`（未设置返回 `""`，永不为
+ *        NULL）。
  *
  * @param self 目标控件。
  * @param family 字体族名（UTF-8；NULL 视为非法返回 NULL）。
- * @return 新建样例文本 XString；self 为空或参数非法返回 NULL。
- *
- * @note 字体采样未建：默认样例文本（按书写系统挑字形）依赖字体
- *       元数据，当前以家族名回退。
+ * @return 新建样例文本 XString（未设置时为空串对象）；self 为空或参数
+ *         非法返回 NULL。
  */
 XString* XFontComboBox_sampleTextForFont(const XFontComboBox* self,
                                          const char* family);
 /**
+ * @brief 查询字体族样例文本（UTF-8 **借用**入口；零分配）。
+ *
+ *        与 `XFontComboBox_sampleTextForFont` 同数据源，返回内部 XString
+ *        的 UTF-8 借用指针（随 setSampleTextForFont/析构失效，禁止释放）。
+ *        未设置、非法参数（self/family 为 NULL）一律返回 `""` 而非
+ *        NULL——Qt `sampleTextForFont` 返回空 QString 而非 null
+ *        （qfontcombobox.cpp:595-599）；同时规避 `XString_toUtf8` 对空串
+ *        返回 NULL 的既有语义（XToolBox_itemText 同款归一化先例）。
+ * @param self 目标控件。
+ * @param family 字体族名（UTF-8）。
+ * @return 样例文本借用指针；未设置/非法参数为 `""`。
+ */
+const char* XFontComboBox_sampleTextForFont_2(const XFontComboBox* self,
+                                              const char* family);
+/**
  * @brief 查询书写系统样例文本（新建 XString 返回；调用方持有并负责
  *        XClassDelete 释放）。
  *
- *        已用 setSampleTextForSystem 自定义该系统样例时返回自定义
- *        文本；否则回退返回当前字体族名（同 sampleTextForFont 的
- *        未采样回退策略）。
+ *        Qt 原文 `d->sampleTextForWritingSystem.value(writingSystem)`
+ *        （qfontcombobox.cpp:571-575）：未设置返回**空串**。本实现同
+ *        口径：已用 setSampleTextForSystem 登记该系统返回自定义文本；
+ *        未登记返回空 XString。零分配借用入口见
+ *        `XFontComboBox_sampleTextForSystem_2`（未设置返回 `""`，永不
+ *        为 NULL）。
  *
  * @param self 目标控件。
  * @param system 书写系统（XFontComboBoxWritingSystem 成员；非法值
  *               返回 NULL）。
- * @return 新建样例文本 XString；self 为空或参数非法返回 NULL。
+ * @return 新建样例文本 XString（未设置时为空串对象）；self 为空或参数
+ *         非法返回 NULL。
  *
- * @note 字体采样未建：各书写系统默认采样文本未内置，当前以当前
- *       族名回退。
+ * @note Qt 在弹层委托里对未登记系统还会回退内置
+ *       `QFontDatabase::writingSystemSample(system)`（qfontcombobox.cpp:
+ *       260）；本库无内置样本表，未登记即空串（登记差异见实现文件
+ *       xfcb_popupRowText 的注记）。
  */
 XString* XFontComboBox_sampleTextForSystem(const XFontComboBox* self,
                                            int system);
+/**
+ * @brief 查询书写系统样例文本（UTF-8 **借用**入口；零分配）。
+ *
+ *        与 `XFontComboBox_sampleTextForSystem` 同数据源；未设置、非法
+ *        系统值、self 为 NULL 一律返回 `""` 而非 NULL（Qt
+ *        `sampleTextForSystem` 返回空 QString，qfontcombobox.cpp:571-575；
+ *        `XString_toUtf8` 空串归一化同 XToolBox_itemText）。借用指针随
+ *        setSampleTextForSystem/析构失效，禁止释放。
+ * @param self 目标控件。
+ * @param system 书写系统（XFontComboBoxWritingSystem 成员）。
+ * @return 样例文本借用指针；未设置/非法参数为 `""`。
+ */
+const char* XFontComboBox_sampleTextForSystem_2(const XFontComboBox* self,
+                                                int system);
 /**
  * @brief 设置字体族样例文本（状态承载）。
  *

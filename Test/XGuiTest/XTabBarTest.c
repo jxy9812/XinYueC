@@ -105,7 +105,8 @@ bool XTabBarTest_runAll(void)
     {
         XRect r;
         XPoint p;
-        tb_expect(XTabBar_tabRect(bar, 0, &r) && r.width > 0 &&
+        r = XTabBar_tabRect(bar, 0);
+        tb_expect(!XRect_isNull(&r) && r.width > 0 &&
                   r.height > 0, "tabRect");
         XPoint_init(&p, r.x + 1, r.y + 1);
         tb_expect(XTabBar_tabAt(bar, &p) == 0, "tabAt 命中");
@@ -113,7 +114,7 @@ bool XTabBarTest_runAll(void)
          * tabAt，命中签 0 的同一坐标断言。 */
         tb_expect(XTabBar_tabAt(bar, &p) == 0,
                   "tabIndexAt");
-        /* [P2-54] tabWidth 已删（等价 tabRect(self,0,&r) → r.width）：
+        /* [P2-54] tabWidth 已删（等价 tabRect(self,0).width）：
          * 复用上面 tabRect 已填好的 r，断言同一布局宽。 */
         tb_expect(r.width > 0 && XTabBar_tabHeight(bar) > 0,
                   "tabWidth/Height");

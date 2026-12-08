@@ -42,6 +42,7 @@
 #include "XStringUtils.h"
 #include "XDeviceFile.h"
 #include "XMemory.h"
+#include "XSystem.h"     /* XSystem_environment：TZ 环境变量的唯一入口（禁裸 getenv）。 */
 #include "XDateTime.h"
 /* 儒略日存取（XDate_toJulianDay/fromJulianDay）已正式公开在 XDate.h
  * （XDateTime.h 依赖链已含），原过渡桥 XDateTimeJdn_Protected.h 已删除。 */
@@ -53,6 +54,14 @@
 #define XTZ_TZIF_MAGIC       "TZif"
 #define XTZ_ZONEINFO_DIR     "/usr/share/zoneinfo/"
 #define XTZ_POSIX_TWO_O_CLOCK (7200)  /* POSIX 默认转换时刻 02:00:00，Qt 同 */
+
+/* [B10a] POSIX 日期规则形态（start/end 段）。M = Mm.w.d（月.第几周.星期），
+ * J = Jn（1..365，**不计 2 月 29 日**），N = n（0..365，**计 2 月 29 日**），
+ * 对标 Qt calculatePosixDate（qtimezoneprivate_tz.cpp:410-446）的三个分支。
+ * 值 0 与结构体整体 memset 的零值一致 ⇒ 只写 M 型的旧路径语义不变。 */
+#define XTZ_POSIX_RULE_M 0
+#define XTZ_POSIX_RULE_J 1
+#define XTZ_POSIX_RULE_N 2
 
 /* ---- 内部 TZif 解析数据 ---- */
 typedef struct XTzTransition { int64_t atUtc; int typeIndex; } XTzTransition;
@@ -84,6 +93,21 @@ typedef struct XTimeZonePrivate
     int            m_posixEndSecs;     /**< DST 止转换时刻（本地秒，缺省 7200）。 */
     int*           m_transStd;         /**< 逐 transition 的标准时偏移（长度 transCount）。 */
     int*           m_transDst;         /**< 逐 transition 的夏令时增益（长度 transCount）。 */
+    /* ---- [B10a] 尾部再次追加：POSIX 日期规则的形态与参数 ----
+     * 旧实现只认 M 型（Mm.w.d）；为支持 TZ=EST5EDT,M3.2.0/2,M11.1.0/2 之外的
+     * Jn / n 形态（POSIX 全集三个分支，Qt calculatePosixDate 同口径），
+     * 起始/结束各存「形态 + 一个参数」：
+     *   M 型：参数 = 月（周/星期仍用上面的 m_posix{Start,End}{Week,Dow}）；
+     *   J 型：参数 = 1..365（2 月 29 日不计，Qt calculatePosixDate 分支 2）；
+     *   n 型：参数 = 0..365（2 月 29 日计入，Qt calculatePosixDate 分支 3）。
+     * 整体 memset 后 m_posixStartRule==0(M) ⇒ 旧规则解析结果逐字段不变。 */
+    int            m_posixStartRule;   /**< 起始段形态：XTZ_POSIX_RULE_M/J/N。 */
+    int            m_posixEndRule;     /**< 结束段形态。 */
+    int            m_posixStartDay;    /**< J/n 型的日序号（M 型不用）。 */
+    int            m_posixEndDay;      /**< J/n 型的日序号（M 型不用）。 */
+    bool           m_posixStdHasOffset;/**< [B10a] 标准时名后**确实带**偏移数字。
+                                        *   TZ 规则入口要求为真（Qt validatePosixRule
+                                        *   的 requireOffset）；TZif 尾段不限。 */
 } XTimeZonePrivate;
 
 /* ==================== 大端读取 ==================== */
@@ -112,7 +136,10 @@ static int32_t xtz_rd_i32(const unsigned char* p)
 /* ==================== POSIX 偏移 / 规则解析（对标 Qt） ==================== */
 
 /* 解析 [+-]hh[:mm[:ss]]；POSIX 计西向，默认取负（parsePosixOffset qtimezoneprivate_tz.cpp:545）。
- * 成功返回秒偏移（已带符号），*pp 推进到消费末尾；无数字返回 0 且 *pp 不动。 */
+ * 成功返回秒偏移（已带符号），*pp 推进到消费末尾；无数字返回 0 且 *pp 不动。
+ * [B10a] 数字累加做**饱和上限**（hh<10000 / mm,ss<1000 时才继续乘 10）：
+ * TZ 环境变量是外部输入，超长数字串的朴素累加会 int 溢出（UB）；饱和后
+ * 结果仍落在 int 范围，越界再由调用方按 fail-closed 拒收。 */
 static int xtz_parsePosixOffset(const char** pp, const char* end)
 {
     const char* p = *pp;
@@ -123,13 +150,22 @@ static int xtz_parsePosixOffset(const char** pp, const char* end)
         ++p;
     }
     if (p >= end || *p < '0' || *p > '9') return 0; /* 无数字 */
-    while (p < end && *p >= '0' && *p <= '9') { hh = hh * 10 + (*p - '0'); ++p; }
+    while (p < end && *p >= '0' && *p <= '9') {
+        if (hh < 10000) hh = hh * 10 + (*p - '0');
+        ++p;
+    }
     if (p < end && *p == ':') {
         ++p;
-        while (p < end && *p >= '0' && *p <= '9') { mm = mm * 10 + (*p - '0'); ++p; }
+        while (p < end && *p >= '0' && *p <= '9') {
+            if (mm < 1000) mm = mm * 10 + (*p - '0');
+            ++p;
+        }
         if (p < end && *p == ':') {
             ++p;
-            while (p < end && *p >= '0' && *p <= '9') { ss = ss * 10 + (*p - '0'); ++p; }
+            while (p < end && *p >= '0' && *p <= '9') {
+                if (ss < 1000) ss = ss * 10 + (*p - '0');
+                ++p;
+            }
         }
     }
     *pp = p;
@@ -177,10 +213,146 @@ static int xtz_parsePosixZone(const char** pp, const char* end, char* nameOut,
     return (int)(nameEnd - nameBegin) + (quoted ? 2 : 0);
 }
 
-/* 解析整条 POSIX 规则 "STD[OFF][DST[OFF]],Mm.w.d,Mm.w.d" 进 priv。 */
+/* [B10a] 解析日期段的一个形态前缀并回填「形态 + 参数」：
+ *   M 型 "Mm.w.d"（m/w/d 出参到 *m/*w/*d）；J 型 "Jn"（1..365）；
+ *   n 型 "n"（0..365）。**不改动 p**（由调用方在成功后统一推进）。
+ * 失败返回 false 且不改任何出参（调用方按「无 DST」fail-closed）。
+ * 对标 Qt calculatePosixDate 的三个分支（qtimezoneprivate_tz.cpp:410-446）：
+ * 注意 Qt 允许前置的 '-' 号？不允许——它按首字符 'M'/'J'/数字分流，
+ * 其余一律 QDate() 无效 ⇒ 本函数同口径。 */
+static bool xtz_parsePosixDateRule(const char* p, const char* end,
+                                   int* typeOut, int* dayOrMonthOut,
+                                   int* weekOut, int* dowOut,
+                                   const char** nextOut)
+{
+    if (!p || !end || p >= end) return false;
+    if (*p == 'M') {
+        /* Mmonth.week.dow：三段纯数字，段间 '.'，**不吃 ',' 与 '/'** */
+        int fields[3]; int fi = 0;
+        const char* r = p + 1;
+        while (r < end && fi < 3) {
+            int n = 0; bool any = false;
+            while (r < end && *r >= '0' && *r <= '9') {
+                /* [B10a] 饱和上限防溢出（外部输入；越界字段随后按范围拒收）。 */
+                if (n < 100000) n = n * 10 + (*r - '0');
+                ++r;
+                any = true;
+            }
+            if (!any) return false;
+            fields[fi++] = n;
+            if (fi < 3) {
+                if (r < end && *r == '.') ++r;
+                else return false;
+            }
+        }
+        if (fi != 3) return false;
+        if (fields[0] < 1 || fields[0] > 12) return false;
+        if (fields[1] < 1 || fields[1] > 5) return false;
+        if (fields[2] < 0 || fields[2] > 6) return false;
+        *typeOut = XTZ_POSIX_RULE_M;
+        *dayOrMonthOut = fields[0];
+        *weekOut = fields[1];
+        *dowOut = fields[2];
+        *nextOut = r;
+        return true;
+    }
+    if (*p == 'J') {
+        /* Jn：1..365（2 月 29 日不计）。Qt 判 0 < doy < 366。 */
+        int n = 0; bool any = false;
+        const char* r = p + 1;
+        while (r < end && *r >= '0' && *r <= '9') {
+            if (n < 100000) n = n * 10 + (*r - '0');   /* 饱和防溢出 */
+            ++r;
+            any = true;
+        }
+        if (!any || n < 1 || n > 365) return false;
+        *typeOut = XTZ_POSIX_RULE_J;
+        *dayOrMonthOut = n;
+        *weekOut = 0;
+        *dowOut = 0;
+        *nextOut = r;
+        return true;
+    }
+    if (*p >= '0' && *p <= '9') {
+        /* n：0..365（2 月 29 日计入）。Qt 判 0 <= doy < 366。 */
+        int n = 0; bool any = false;
+        const char* r = p;
+        while (r < end && *r >= '0' && *r <= '9') {
+            if (n < 100000) n = n * 10 + (*r - '0');   /* 饱和防溢出 */
+            ++r;
+            any = true;
+        }
+        if (!any || n < 0 || n > 365) return false;
+        *typeOut = XTZ_POSIX_RULE_N;
+        *dayOrMonthOut = n;
+        *weekOut = 0;
+        *dowOut = 0;
+        *nextOut = r;
+        return true;
+    }
+    return false;
+}
+
+/* [B10a] 解析日期段后缀 "/time"（本地转换时刻，可带符号 hh[:mm[:ss]]，
+ * 值域按 Qt parsePosixTime qtimezoneprivate_tz.cpp:448-484：hour ∈ [-137,137]、
+ * 分/秒 0..59）。无 '/' 时返回缺省 02:00。失败返回 false。
+ * 成功后 *pp 推进到时刻之后；无 '/' 时 *pp 不动。 */
+static bool xtz_parsePosixTransitionTime(const char** pp, const char* end,
+                                         int* secsOut)
+{
+    const char* p = *pp;
+    int neg = 1, hh = 0, mm = 0, ss = 0;
+    if (p >= end || *p != '/') { *secsOut = XTZ_POSIX_TWO_O_CLOCK; return true; }
+    ++p;
+    if (p < end && (*p == '+' || *p == '-')) { if (*p == '-') neg = -1; ++p; }
+    {
+        bool any = false;
+        while (p < end && *p >= '0' && *p <= '9') {
+            if (hh < 1000) hh = hh * 10 + (*p - '0');  /* 饱和防溢出 */
+            ++p;
+            any = true;
+        }
+        if (!any || hh > 137) return false;
+    }
+    if (p < end && *p == ':') {
+        bool any = false;
+        ++p;
+        while (p < end && *p >= '0' && *p <= '9') {
+            if (mm < 1000) mm = mm * 10 + (*p - '0');
+            ++p;
+            any = true;
+        }
+        if (!any || mm > 59) return false;
+        if (p < end && *p == ':') {
+            any = false;
+            ++p;
+            while (p < end && *p >= '0' && *p <= '9') {
+                if (ss < 1000) ss = ss * 10 + (*p - '0');
+                ++p;
+                any = true;
+            }
+            if (!any || ss > 59) return false;
+        }
+    }
+    *secsOut = neg * (hh * 3600 + mm * 60 + ss);
+    *pp = p;
+    return true;
+}
+
+/* 解析整条 POSIX 规则 "STD[OFF][DST[OFF]][,start[/time],end[/time]]" 进 priv。
+ * [B10a] 支持的最小真子集（任务书口径）：
+ *   ① "std offset"（无 DST，如 CST-8 ⇒ 恒定 −8h 偏移）；
+ *   ② "std offset dst [offset],start[/time],end[/time]"（有 DST）；
+ *   start/end 支持 Jn / n / Mm.w.d 三形态（Qt calculatePosixDate 同口径）。
+ * 旧实现只解析 Mm.w.d，其余形态在 TZif 尾段里从未出现（本机 94 条尾段
+ * 全为 M 型或无 DST），但**裸 POSIX 规则串（TZ=CST-8 等）此前根本没有
+ * 入口**——见 xtz_createFromTzValue 的 [B10a] 接线。
+ * 返回整条规则是否**完整消费且形态合法**：TZif 尾段路径不看返回值（旧行为
+ * 不变），裸 TZ 入口只看返回值（fail-closed，畸形的 TZ 值不产生"猜"出来的
+ * 时区）。解析失败一律不启用 DST。 */
 static bool xtz_posixDateRuleValid(int month, int week, int dow); /* 见下方定义 */
 
-static void xtz_parsePosix(XTimeZonePrivate* priv, const char* rule)
+static bool xtz_parsePosixRule(XTimeZonePrivate* priv, const char* rule)
 {
     const char* end = rule + XStrlen(rule);
     const char* p = rule;
@@ -192,13 +364,14 @@ static void xtz_parsePosix(XTimeZonePrivate* priv, const char* rule)
     priv->m_hasPosixDst = false;
     priv->m_posixStdName[0] = '\0';
     priv->m_posixDstName[0] = '\0';
+    priv->m_posixStdHasOffset = false;
     /* 转换时刻缺省 02:00（Qt twoOClock=7200）：结构体整体 memset 为 0，
      * 必须在此显式写回缺省，否则「无 /time 后缀」会退化成 00:00。 */
     priv->m_posixStartSecs = XTZ_POSIX_TWO_O_CLOCK;
     priv->m_posixEndSecs   = XTZ_POSIX_TWO_O_CLOCK;
 
     stdLen = xtz_parsePosixZone(&p, end, stdName, sizeof(stdName), &stdOff, &stdHasOff);
-    if (stdLen <= 0) return;
+    if (stdLen <= 0) return false;
     /* DST 区：若偏移之后（到下一个 ',' 之前）还有名字 */
     {
         const char* q = p;
@@ -218,6 +391,7 @@ static void xtz_parsePosix(XTimeZonePrivate* priv, const char* rule)
     }
     XStrcpy(priv->m_posixStdName, stdName);
     priv->m_posixStdOffset = stdOff;
+    priv->m_posixStdHasOffset = stdHasOff;
     if (dstLen > 0) {
         XStrcpy(priv->m_posixDstName, dstName);
         /* Qt PosixZone::parse：DST 偏移「没写」时才缺省 std+1h；
@@ -228,73 +402,63 @@ static void xtz_parsePosix(XTimeZonePrivate* priv, const char* rule)
         priv->m_posixDstOffset = stdOff;
     }
 
-    /* 日期规则：两段 Mm.w.d[/time]（Qt 还支持 Jn/n 形式，本库按 M 形式落地，
-     * 非 M 形式的 zoneinfo 极少；遇非 M 时不启用 DST 以避免错值）。 */
+    /* 日期规则（[B10a] 三形态：Mm.w.d / Jn / n，各自可带 /time）。
+     * 语法：',' 起头 ⇒ start 段；再一个 ',' ⇒ end 段；两段之外**不允许**
+     * 剩余字符（对齐 Qt validatePosixRule 的 `begin < end ⇒ fail`：宁可
+     * 不启用 DST，也不把拼错的规则「猜」成某个时区）。 */
     if (p < end && *p == ',') {
-        int vals[6]; int vi = 0; int seg = 0;
-        int times[2] = { XTZ_POSIX_TWO_O_CLOCK, XTZ_POSIX_TWO_O_CLOCK };
+        int startType = XTZ_POSIX_RULE_M, endType = XTZ_POSIX_RULE_M;
+        int startDay = 0, endDay = 0;
+        int startWeek = 0, startDow = 0, endWeek = 0, endDow = 0;
+        int startSecs = XTZ_POSIX_TWO_O_CLOCK, endSecs = XTZ_POSIX_TWO_O_CLOCK;
+        bool ok = false;
         ++p;
-        while (p < end && seg < 2) {
-            char c = *p;
-            if (c == 'M') {
-                /* 读 month.week.dow */
-                int fields[3]; int fi = 0;
-                const char* r = p + 1;
-                while (r < end && fi < 3) {
-                    int n = 0; bool any = false;
-                    while (r < end && *r >= '0' && *r <= '9') { n = n * 10 + (*r - '0'); ++r; any = true; }
-                    if (any) fields[fi++] = n;
-                    /* 只吃字段分隔符 '.'。**不碰 ',' 与 '/'**：
-                     *   ',' 归外层循环（seg 递增），若在此吃掉，外层
-                     *   永远看不到 ','，两段 month.week.dow 会被当成
-                     *   同一条 6 字段序列，且 times[seg] 恒落 seg=0
-                     *   （实测 Berlin "M3.5.0,M10.5.0/3" 的 /3 被错读成
-                     *   startSecs=10800，应为默认 7200）；
-                     *   '/' 起头的是可选转换时刻后缀，留给下面单独解析。 */
-                    if (r < end && *r == '.') ++r;
-                    else break;
-                }
-                if (fi == 3 && vi + 3 <= 6) { vals[vi++] = fields[0]; vals[vi++] = fields[1]; vals[vi++] = fields[2]; }
-                p = r;
-                /* 可选的 /time（本地转换时刻，可带符号 hh[:mm[:ss]]，
-                 * Qt parsePosixTransitionTime 直接按 hh:mm:ss 解析、不取反） */
-                if (p < end && *p == '/') {
-                    const char* q = p + 1;
-                    int neg = 1, hh = 0, mm = 0, ss = 0;
-                    if (q < end && (*q == '+' || *q == '-')) { if (*q == '-') neg = -1; ++q; }
-                    while (q < end && *q >= '0' && *q <= '9') { hh = hh * 10 + (*q - '0'); ++q; }
-                    if (q < end && *q == ':') {
-                        ++q;
-                        while (q < end && *q >= '0' && *q <= '9') { mm = mm * 10 + (*q - '0'); ++q; }
-                        if (q < end && *q == ':') {
-                            ++q;
-                            while (q < end && *q >= '0' && *q <= '9') { ss = ss * 10 + (*q - '0'); ++q; }
-                        }
+        if (xtz_parsePosixDateRule(p, end, &startType, &startDay,
+                                   &startWeek, &startDow, &p)) {
+            if (xtz_parsePosixTransitionTime(&p, end, &startSecs) &&
+                p < end && *p == ',') {
+                ++p;
+                if (xtz_parsePosixDateRule(p, end, &endType, &endDay,
+                                           &endWeek, &endDow, &p)) {
+                    if (xtz_parsePosixTransitionTime(&p, end, &endSecs) &&
+                        p == end) {
+                        ok = true;
                     }
-                    times[seg] = neg * (hh * 3600 + mm * 60 + ss);
-                    p = q;
                 }
-            } else if (c == ',') { ++seg; ++p; }
-            else ++p;
-        }
-        if (vi >= 6) {
-            /* 只有形态合法的日期规则才启用（Qt validatePosixRule 同义）。
-             * 畸形规则（week=0 / month=13 / dow=99）一律当「无 DST」，
-             * 不让它进求值域（否则会挂死或算出越界日期）。 */
-            if (xtz_posixDateRuleValid(vals[0], vals[1], vals[2]) &&
-                xtz_posixDateRuleValid(vals[3], vals[4], vals[5])) {
-                priv->m_posixStartMonth = vals[0]; priv->m_posixStartWeek = vals[1]; priv->m_posixStartDow = vals[2];
-                priv->m_posixEndMonth   = vals[3]; priv->m_posixEndWeek   = vals[4]; priv->m_posixEndDow   = vals[5];
-                priv->m_posixStartSecs = times[0];
-                priv->m_posixEndSecs   = times[1];
-            } else {
-                priv->m_hasPosixDst = false;   /* 规则非法 ⇒ 退回纯标准时 */
             }
-        } else {
-            priv->m_hasPosixDst = false;       /* 缺日期规则 ⇒ 无 DST */
         }
+        if (ok && dstLen > 0) {
+            priv->m_posixStartRule = startType;
+            priv->m_posixStartDay  = startDay;
+            priv->m_posixStartMonth = (startType == XTZ_POSIX_RULE_M) ? startDay : 0;
+            priv->m_posixStartWeek = startWeek;
+            priv->m_posixStartDow  = startDow;
+            priv->m_posixEndRule   = endType;
+            priv->m_posixEndDay    = endDay;
+            priv->m_posixEndMonth  = (endType == XTZ_POSIX_RULE_M) ? endDay : 0;
+            priv->m_posixEndWeek   = endWeek;
+            priv->m_posixEndDow    = endDow;
+            priv->m_posixStartSecs = startSecs;
+            priv->m_posixEndSecs   = endSecs;
+            return true;
+        }
+        /* 日期规则非法，或只有日期规则却**没有 DST 名**（"CST-8,M3.2.0,
+         * M11.1.0"）：Qt validatePosixRule 判非法（parts[0] 解析完即到
+         * end ⇒ fail，同文件 :620-630）⇒ 本库按「无 DST」退回标准时；
+         * 裸 TZ 入口据返回值 fail-closed 回落既有路径。 */
+        priv->m_hasPosixDst = false;
+        return false;
     }
     (void)stdLen;
+    /* 无逗号：要么 "std offset"（合法），要么 "std offset dst"（只有 DST
+     * 名没有起止规则）。后者 Qt 也判非法（`begin < zoneinfo.end() ⇒ fail`），
+     * 本库不猜 glibc 的缺省 DST 规则 ⇒ fail-closed。 */
+    if (dstLen > 0) {
+        priv->m_hasPosixDst = false;
+        return false;
+    }
+    /* 纯标准时：尾巴必须已经走完，剩字符说明是畸形（如 "CST-8x"）。 */
+    return p == end;
 }
 
 /* 给定 (year, month, week, dow) 求该年该月实际日期（dow: 0=Sunday）。
@@ -333,12 +497,69 @@ static int xtz_monthWeekDowDay(int year, int month, int week, int dow0)
 }
 
 /* POSIX 日期规则字段校验（Qt validatePosixRule qtimezoneprivate_tz.cpp:596-640
- * 的等价校验）：month ∈ 1..12、week ∈ 1..5、dow ∈ 0..6。
+ * 的等价校验）：M 型 month ∈ 1..12、week ∈ 1..5、dow ∈ 0..6；
+ * [B10a] J 型 day ∈ 1..365、n 型 day ∈ 0..365。
  * 解析期不过滤会让 week=0 / month=13 之类畸形规则进入求值域。 */
 static bool xtz_posixDateRuleValid(int month, int week, int dow)
 {
     return month >= 1 && month <= 12 && week >= 1 && week <= 5 &&
            dow >= 0 && dow <= 6;
+}
+
+/* [B10a] 按「形态 + 参数」校验一条日期规则（解析期已校验过，这里是
+ * 求值域的防御层：结构体整体 memset 后 m_posixStartRule==M，旧路径同值）。 */
+static bool xtz_posixRuleValid(const XTimeZonePrivate* priv, int isStart)
+{
+    int type = isStart ? priv->m_posixStartRule : priv->m_posixEndRule;
+    int day = isStart ? priv->m_posixStartDay : priv->m_posixEndDay;
+    if (type == XTZ_POSIX_RULE_J) return day >= 1 && day <= 365;
+    if (type == XTZ_POSIX_RULE_N) return day >= 0 && day <= 365;
+    return xtz_posixDateRuleValid(
+        isStart ? priv->m_posixStartMonth : priv->m_posixEndMonth,
+        isStart ? priv->m_posixStartWeek : priv->m_posixEndWeek,
+        isStart ? priv->m_posixStartDow : priv->m_posixEndDow);
+}
+
+/* [B10a] 求某公历年某一段日期规则的**实际日期**。
+ * 逐分支复刻 Qt calculatePosixDate（qtimezoneprivate_tz.cpp:410-446）：
+ *   M 型：calculateDowDate（第 n 个星期 / 最后一个星期）；
+ *   J 型：1..365、**不计 2 月 29 日**（Qt：非闰年或 doy<60 时 doy--）；
+ *   n 型：0..365、**计 2 月 29 日**（Qt：Jan1.addDays(n)）。
+ * 返回 false 表示该年该段不可求值（畸形/越界）。
+ * 注：J/n 型若在非闰年落到次年 1 月 1 日（n=365），本函数判「该年不适用」
+ * ——真实 tzdata 的 POSIX 尾段无此形态（M 型 62 条、无 DST 63 条，详见
+ * 文件头），此路径只服务裸 TZ 规则串，fail-closed 不产生错值。 */
+static bool xtz_posixRuleDate(const XTimeZonePrivate* priv, int isStart,
+                              int year, XDate* outDate)
+{
+    int type = isStart ? priv->m_posixStartRule : priv->m_posixEndRule;
+    int dayArg = isStart ? priv->m_posixStartDay : priv->m_posixEndDay;
+    if (!outDate) return false;
+    if (type == XTZ_POSIX_RULE_J || type == XTZ_POSIX_RULE_N) {
+        XDate jan1 = XDate_create_date(year, 1, 1);
+        int doy = dayArg;
+        if (type == XTZ_POSIX_RULE_J) {
+            if (doy < 1 || doy > 365) return false;
+            if (!XDate_isLeapYear_static(year) || doy < 60) --doy;
+        } else {
+            if (doy < 0 || doy > 365) return false;
+        }
+        if (!XDate_isValid(&jan1)) return false;
+        *outDate = XDate_addDays(&jan1, doy);
+        if (!XDate_isValid(outDate) || XDate_year(outDate) != year) return false;
+        return true;
+    }
+    {
+        int month = isStart ? priv->m_posixStartMonth : priv->m_posixEndMonth;
+        int dom = xtz_monthWeekDowDay(year, month,
+                                      isStart ? priv->m_posixStartWeek
+                                              : priv->m_posixEndWeek,
+                                      isStart ? priv->m_posixStartDow
+                                              : priv->m_posixEndDow);
+        if (dom <= 0) return false;
+        *outDate = XDate_create_date(year, month, dom);
+        return XDate_isValid(outDate);
+    }
 }
 
 /* 生成某公历年 POSIX 规则的两条转换记录（毫秒 UTC）。
@@ -349,15 +570,9 @@ static bool xtz_posixDateRuleValid(int month, int week, int dow)
 static bool xtz_posixYearTransitions(const XTimeZonePrivate* priv, int year,
                                      int64_t* outSavingAt, int64_t* outStandardAt)
 {
-    int sd = xtz_monthWeekDowDay(year, priv->m_posixStartMonth,
-                                 priv->m_posixStartWeek, priv->m_posixStartDow);
-    int ed = xtz_monthWeekDowDay(year, priv->m_posixEndMonth,
-                                 priv->m_posixEndWeek, priv->m_posixEndDow);
     XDate sdDate, edDate;
-    if (sd <= 0 || ed <= 0) return false;
-    sdDate = XDate_create_date(year, priv->m_posixStartMonth, sd);
-    edDate = XDate_create_date(year, priv->m_posixEndMonth, ed);
-    if (!XDate_isValid(&sdDate) || !XDate_isValid(&edDate)) return false;
+    if (!xtz_posixRuleDate(priv, 1, year, &sdDate)) return false;
+    if (!xtz_posixRuleDate(priv, 0, year, &edDate)) return false;
     *outSavingAt = (XDate_toJulianDay(&sdDate) - XTZ_UNIX_EPOCH_JD) * 86400000LL
                  + (int64_t)priv->m_posixStartSecs * 1000
                  - (int64_t)priv->m_posixStdOffset * 1000;
@@ -386,9 +601,9 @@ static bool xtz_posixIsDst(XTimeZonePrivate* priv, int64_t utcMs)
     bool any = false;
     if (!priv->m_hasPosixDst) return false;
     /* 日期规则合法才求值（畸形规则在解析期已置 m_hasPosixDst=false，
-     * 这里再兜一层防御，避免把越界年月日交给 XDate）。 */
-    if (!xtz_posixDateRuleValid(priv->m_posixStartMonth, priv->m_posixStartWeek, priv->m_posixStartDow) ||
-        !xtz_posixDateRuleValid(priv->m_posixEndMonth, priv->m_posixEndWeek, priv->m_posixEndDow))
+     * 这里再兜一层防御，避免把越界年月日交给 XDate）。
+     * [B10a] 三形态（M/J/n）各有各的校验，统一走 xtz_posixRuleValid。 */
+    if (!xtz_posixRuleValid(priv, 1) || !xtz_posixRuleValid(priv, 0))
         return false;
     if (!XDateTime_setMSecsSinceEpoch(&dt, utcMs)) return false;
     utcYear = XDate_year(&dt.m_date);
@@ -669,7 +884,7 @@ static bool xtz_loadFromBuffer(XTimeZonePrivate* priv, const unsigned char* buf,
             if (rl > 127) rl = 127;
             for (i = 0; i < rl; ++i) rule[i] = (char)buf[start + i];
             rule[rl] = '\0';
-            xtz_parsePosix(priv, rule);
+            xtz_parsePosixRule(priv, rule);
         }
     }
 
@@ -880,6 +1095,179 @@ XTimeZone XTimeZone_createIanaPath(const char* tzFilePath)
 {
     if (!tzFilePath || !tzFilePath[0]) return XTimeZone_createInvalid();
     return xtz_openAndLoad(tzFilePath);
+}
+
+/* ==================== 系统本地时区（对标 QTimeZone::systemTimeZone） ==================== */
+/* [2026-12-04 Qt 6.8 对齐 L3704 残差①] 此前 LocalTime 在值对象/控件里一律按
+ * 零偏移处理（「无系统后端」）。Qt 6.8 的口径是：
+ *   - QTimeZone()（默认/无效）偏移查询返回 0（本库 createInvalid 同口径）；
+ *   - QTimeZone::systemTimeZone() / QTimeZone(QTimeZone::LocalTime) 是**有效**
+ *     时区，偏移/缩写/id 都来自系统时区库（本机探针：id=Asia/Shanghai、
+ *     offsetFromUtc=+28800、abbreviation=CST）。
+ * 本组助手把 POSIX 的系统时区解析成具体的 TZif 时区（spec=TimeZone），供
+ * XDateTimeEdit 的 LocalTime 分支使用；解析失败一律 invalid（fail-closed，
+ * 调用方仍按零偏移，不伪造「本地=UTC」的成功）。
+ *
+ * POSIX 的本地时区来源（glibc 同优先级）：
+ *   ① TZ 环境变量（`TZ=""` 按 POSIX 是 UTC；`TZ=Area/City` 指 zoneinfo；
+ *      `TZ=:/abs/path` / 绝对路径指 TZif 文件；zoneinfo 里没有该文件时按
+ *      **裸 POSIX TZ 规则串**解析，如 `TZ=CST-8`、
+ *      `TZ=EST5EDT,M3.2.0/2,M11.1.0/2`——[B10a] 接线，见
+ *      xtz_createFromPosixRule）；
+ *   ② /etc/localtime（通常是符号链接到 zoneinfo/<Area/City>；也允许是
+ *      直接的 TZif 拷贝——glibc 两种都支持）。
+ * 注意：本库**不调用 libc tzset**——偏移全部由本文件自己的求值器承担
+ * （TZif 过渡表 + POSIX 规则外推 + 裸规则串），不依赖 libc。 */
+
+/* TZ 值的 UTC 别名：zoneinfo 被裁剪到没有 UTC 文件时（最小系统/Windows），
+ * 这些值仍应得到零偏移的有效时区（POSIX：UTC/GMT/UTC0/GMT0 都是 UTC）。 */
+static bool xtz_isUtcAlias(const char* name)
+{
+    static const char* const kAliases[] = {
+        "UTC", "GMT", "UTC0", "GMT0", "Etc/UTC", "Etc/GMT"
+    };
+    int i;
+    int n = (int)(sizeof(kAliases) / sizeof(kAliases[0]));
+    for (i = 0; i < n; ++i) {
+        if (XStrcmp(name, kAliases[i]) == 0) return true;
+    }
+    return false;
+}
+
+/* 按 TZ 的值解析：绝对路径直读 TZif，其余按 zoneinfo 相对 id 解析。
+ * POSIX 的 `TZ=:/path` 已由调用方剥掉前导 ':'。
+ * [B10a] zoneinfo 里没有该文件时按**裸 POSIX TZ 规则串**兜底
+ * （Qt QTzTimeZoneCache::findEntry 同序：openZoneInfo 失败后
+ * validatePosixRule，qtimezoneprivate_tz.cpp:790-806）。 */
+static XTimeZone xtz_createFromPosixRule(const char* rule); /* 见下（[B10a]） */
+
+static XTimeZone xtz_createFromTzValue(const char* value)
+{
+    bool absolute = (value[0] == '/');
+#if defined(_WIN32)
+    /* Windows 盘符路径（C:/... / C:\...）同样是绝对 TZif 路径。 */
+    if (!absolute &&
+        ((value[0] >= 'A' && value[0] <= 'Z') ||
+         (value[0] >= 'a' && value[0] <= 'z')) && value[1] == ':')
+        absolute = true;
+#endif
+    if (absolute) return XTimeZone_createIanaPath(value);
+    {
+        XTimeZone tz = XTimeZone_createIana(value);
+        if (XTimeZone_isValid(&tz)) return tz;
+        XTimeZone_release(&tz);
+    }
+    return xtz_createFromPosixRule(value);
+}
+
+/* [B10a] 把 TZ 的裸 POSIX 规则串（CST-8 / EST5EDT,M3.2.0/2,M11.1.0/2 等）
+ * 解析成 spec=TimeZone 的具体时区：内部**没有 transition 表**，偏移/缩写/
+ * DST 判定全部走 xtz_resolve 的 POSIX 规则分支（与 TZif 尾段外推同一套
+ * 求值器）。
+ * 对标 Qt：QTzTimeZonePrivate::findEntry 在 openZoneInfo 失败后调用
+ * validatePosixRule(ianaId)，通过则把**整串**保存为 m_posixRule、id() 即
+ * 该串（qtimezoneprivate_tz.cpp:790-806、992-996；本机 Qt 6.8.0 探针：
+ * QTimeZone("CST-8").id()=="CST-8"、QTimeZone(garbage) 无效）。
+ * 采用 Qt validatePosixRule(requireOffset=true) 口径（同文件 :596-640）：
+ * **标准时名后必须带偏移数字**——否则 "CST"/"garbage" 这类纯缩写会被当成
+ * 零偏移时区（静默变 UTC）。任务书③：解析失败返回 invalid，调用方继续走
+ * /etc/localtime 的既有回落路径。
+ * 名字恰为 UTC/GMT 且带非零偏移时拒收（Qt PosixZone::parse，同文件
+ * :584-587：那是「UTC±hh:mm」偏移 ID 的写法，不能按 POSIX 西向符号读成
+ * 反号；本库 createSystemLocal 未接该 ID 语法 ⇒ 回落既有路径）。 */
+static XTimeZone xtz_createFromPosixRule(const char* rule)
+{
+    XTimeZone tz;
+    XTimeZonePrivate* priv;
+    if (!rule || !rule[0]) return XTimeZone_createInvalid();
+    tz = xtz_makeIanaHolder(rule);
+    priv = (XTimeZonePrivate*)tz.m_data;
+    if (!tz.m_id || !priv) {
+        XTimeZone_release(&tz);
+        return XTimeZone_createInvalid();
+    }
+    if (!xtz_parsePosixRule(priv, rule) || !priv->m_posixStdHasOffset) {
+        XTimeZone_release(&tz);
+        return XTimeZone_createInvalid();
+    }
+    /* Qt parsePosixTime 的扩展时域上限 |hh| ≤ 137（同文件 :448-484，解析
+     * 偏移时也套用）⇒ 超出者不是合法规则。TZif 尾段不走本入口，不受影响。 */
+    if (priv->m_posixStdOffset > 137 * 3600 ||
+        priv->m_posixStdOffset < -137 * 3600 ||
+        priv->m_posixDstOffset > 137 * 3600 ||
+        priv->m_posixDstOffset < -137 * 3600) {
+        XTimeZone_release(&tz);
+        return XTimeZone_createInvalid();
+    }
+    if (priv->m_posixStdOffset != 0 &&
+        (XStrcmp(priv->m_posixStdName, "UTC") == 0 ||
+         XStrcmp(priv->m_posixStdName, "GMT") == 0)) {
+        XTimeZone_release(&tz);
+        return XTimeZone_createInvalid();
+    }
+    return tz;
+}
+
+/* 解析 /etc/localtime：
+ *   ① readlink 成功且目标含 "zoneinfo/" ⇒ 取其后段作 IANA id（Ubuntu/Debian
+ *      `/usr/share/zoneinfo/Asia/Shanghai`、FreeBSD `/var/db/timezone/zoneinfo/...`
+ *      都适用）；
+ *   ② 目标本身是绝对路径但不在 zoneinfo 下 ⇒ 当 TZif 文件直读；
+ *   ③ readlink 失败（普通文件拷贝 / 平台无符号链接）⇒ 直接读 /etc/localtime
+ *      （glibc 允许；XDeviceFile_stat/open 会跟随链接）。
+ * 返回 invalid 表示系统没有可用的本地时区文件。 */
+static XTimeZone xtz_systemLocalFromFile(void)
+{
+    static const char kLocalTimePath[] = "/etc/localtime";
+    static const char kZoneInfoTag[] = "zoneinfo/";
+    XTimeZone tz = XTimeZone_createInvalid();
+    XString* linkPath = XString_create_utf8(kLocalTimePath);
+    XString* target = XString_create_utf8("");
+    if (linkPath && target && XDeviceFile_readLink(linkPath, target)) {
+        const char* t = XString_toUtf8(target);
+        const char* p = t ? XStrstr(t, kZoneInfoTag) : NULL;
+        if (p) {
+            p += XStrlen(kZoneInfoTag);
+            if (*p != '\0') tz = XTimeZone_createIana(p);
+        }
+        if (!XTimeZone_isValid(&tz) && t && t[0] == '/') {
+            XTimeZone_release(&tz);
+            tz = XTimeZone_createIanaPath(t);
+        }
+    }
+    if (linkPath) XClassDelete(linkPath);
+    if (target) XClassDelete(target);
+    if (!XTimeZone_isValid(&tz)) {
+        XTimeZone_release(&tz);
+        tz = XTimeZone_createIanaPath(kLocalTimePath);
+    }
+    return tz;
+}
+
+XTimeZone XTimeZone_createSystemLocal(void)
+{
+    const char* env = XSystem_environment("TZ");
+    XTimeZone tz;
+    if (env) {
+        if (env[0] == '\0') return XTimeZone_createUtc(); /* POSIX：TZ="" = UTC */
+        {
+            const char* value = (env[0] == ':') ? env + 1 : env; /* POSIX `TZ=:...` */
+            if (value[0] != '\0') {
+                tz = xtz_createFromTzValue(value);
+                if (XTimeZone_isValid(&tz)) return tz;
+                XTimeZone_release(&tz);
+                /* zoneinfo 缺 UTC 文件的最小系统/Windows：UTC 别名兜底。 */
+                if (xtz_isUtcAlias(value)) return XTimeZone_createUtc();
+            }
+            /* TZ=":"（只有冒号）= 实现缺省 ⇒ 与未设置同口径，走 ②。 */
+        }
+    }
+    tz = xtz_systemLocalFromFile();
+    if (XTimeZone_isValid(&tz)) return tz;
+    XTimeZone_release(&tz);
+    /* ④ 全部失败 ⇒ fail-closed：返回无效时区（调用方按既有零偏移），
+     * 不把「不知道本地时区」伪装成「本地=UTC」的有效时区。 */
+    return XTimeZone_createInvalid();
 }
 
 void XTimeZone_release(XTimeZone* tz)
@@ -1104,7 +1492,383 @@ XTimeZoneOffsetData XTimeZone_offsetData(const XTimeZone* tz, int64_t atUtcMs)
     d.m_offsetFromUtc = off;
     d.m_standardTimeOffset = std;
     d.m_daylightTimeOffset = dst;
+    d.m_abbreviation = ab ? ab : "UTC";
     return d;
+}
+
+/* ==================== 显示名（B4 批：对标 QTimeZone::displayName） ==================== */
+
+/* 取 ISO 偏移串（Qt QTimeZonePrivate::isoOffsetFormat 的 DefaultName 档：
+ * "UTC±hh:mm"，秒非零再补 ":ss"；零偏移为 "UTC+00:00"）。
+ * 复用既有 xtz_isoOffset 的非短名档（口径逐条对齐，见其注释）。 */
+static const char* xtz_offsetName(char* buf, int cap, int offsetFromUtc)
+{
+    return xtz_isoOffset(buf, cap, offsetFromUtc, false);
+}
+
+XString* XTimeZone_displayName(const XTimeZone* tz, int64_t atUtcMs,
+                               int nameType)
+{
+    int off, std, dst;
+    bool isDst;
+    const char* ab;
+    char buf[24];
+    if (!tz || !XTimeZone_isValid(tz)) return XString_create_utf8("");
+    if (nameType != (int)XTimeZoneNameType_DefaultName &&
+        nameType != (int)XTimeZoneNameType_LongName &&
+        nameType != (int)XTimeZoneNameType_ShortName &&
+        nameType != (int)XTimeZoneNameType_OffsetName)
+        nameType = (int)XTimeZoneNameType_DefaultName;
+
+    xtz_resolve(tz, atUtcMs, &off, &std, &dst, &isDst, &ab);
+
+    /* UTC：Qt QUtcTimeZonePrivate::displayName（qtimezoneprivate.cpp:1080-1092）
+     * ShortName→"UTC"、OffsetName→isoOffsetFormat(0)="UTC+00:00"、
+     * Default/Long→m_name="UTC"。本库按此逐档一致。 */
+    if (tz->m_spec == XTimeSpec_UTC) {
+        if (nameType == (int)XTimeZoneNameType_OffsetName)
+            return XString_create_utf8(xtz_offsetName(buf, (int)sizeof(buf), 0));
+        return XString_create_utf8("UTC");
+    }
+    /* 固定偏移：Qt QUtcTimeZonePrivate(qint32 offsetSeconds)
+     * （qtimezoneprivate.cpp:973-999）的 name/abbreviation 同为
+     * isoOffsetFormat(off, ShortName) 口径；本库沿用既有 XTimeZone_id /
+     * XTimeZone_abbreviation 的 "UTC±hh:mm[:ss]" 非短名档（本机 Qt 6.8.0
+     * 探针：QTimeZone(8*3600) 的 id/abbreviation/displayName 四档全为
+     * "UTC+08:00"，与本库一致）。 */
+    if (tz->m_spec == XTimeSpec_OffsetFromUTC) {
+        return XString_create_utf8(
+            xtz_offsetName(buf, (int)sizeof(buf), tz->m_offsetSeconds));
+    }
+    /* IANA 时区：ShortName = TZif 缩写、OffsetName = 偏移串，
+     * 两档与 Qt C locale 逐值一致（Qt 探针：EST/EDT、UTC-05:00）。
+     * Default/Long 两档 Qt 走 CLDR 本地化长名，框架无 XLocale/CLDR ⇒
+     * 取**可解释近似**：给时区 ID（"America/New_York"）。差异已登记。 */
+    if (nameType == (int)XTimeZoneNameType_ShortName)
+        return XString_create_utf8(ab ? ab : "UTC");
+    if (nameType == (int)XTimeZoneNameType_OffsetName)
+        return XString_create_utf8(xtz_offsetName(buf, (int)sizeof(buf), off));
+    if (tz->m_id && tz->m_id[0] != '\0')
+        return XString_create_utf8(tz->m_id);
+    return XString_create_utf8(ab ? ab : "UTC");
+}
+
+/* ==================== 过渡点（B4 批：对标 QTimeZone::transitions 族） ==================== */
+
+/* 取 TZif 过渡表第 i 条的偏移数据（缩写借用缩写池）。 */
+static void xtz_transitionData(const XTimeZonePrivate* p, int i,
+                               XTimeZoneOffsetData* out)
+{
+    int typeIdx;
+    XMemset(out, 0, sizeof(*out));
+    out->m_isValid = true;
+    out->m_atUtcMs = p->m_transAt[i] * 1000;
+    typeIdx = p->m_transType[i];
+    if (typeIdx >= 0 && typeIdx < p->m_typeCount) {
+        out->m_offsetFromUtc = p->m_types[typeIdx].offset;
+        if (p->m_abbr && p->m_types[typeIdx].abbrIndex >= 0 &&
+            p->m_types[typeIdx].abbrIndex < p->m_abbrSize)
+            out->m_abbreviation = p->m_abbr + p->m_types[typeIdx].abbrIndex;
+    }
+    out->m_standardTimeOffset = p->m_transStd ? p->m_transStd[i]
+                                              : p->m_baseStdOffset;
+    out->m_daylightTimeOffset = p->m_transDst ? p->m_transDst[i] : 0;
+    if (!out->m_abbreviation) out->m_abbreviation = "UTC";
+}
+
+/* 生成某公历年的 POSIX 规则过渡点（最多 2 条，按时刻升序写入 out）。
+ * 对标 Qt calculatePosixTransitions（qtimezoneprivate_tz.cpp:644-760）：
+ *   - 起跳（DST 开始）：本地墙上时刻 = 起始日 00:00 + 起始时刻，
+ *     UTC = 该值 − 标准时偏移；偏移数据取 DST 偏移/名称；
+ *   - 止跳（DST 结束）：本地墙上时刻 = 止日 00:00 + 止时刻，
+ *     UTC = 该值 − 夏令时偏移；偏移数据取标准时偏移/名称；
+ *   - 「永久夏令时 / 永久标准时」退化规则（起规则落在 1 月 1 日前、
+ *     止规则落在 12 月 31 日后）按 Qt 口径压成**一条**、锚在
+ *     lastTranAt（该年之前的最后一条 TZif 过渡点）。
+ *     **只对生成区间的首年生效且立即终止整段生成**（Qt 原文
+ *     `if (year == startYear) { … return result; }`，同文件 :723-741）——
+ *     故本函数用 isStartYear 标记首年、用 outStop 回传「终止整段」信号。
+ * 返回写入条数（0..2）。 */
+static int xtz_posixYearTransitionList(const XTimeZonePrivate* p, int year,
+                                       bool isStartYear, int64_t lastTranAt,
+                                       XTimeZoneOffsetData* out, int max,
+                                       bool* outStop)
+{
+    int64_t savingAt = 0, standardAt = 0;
+    int64_t savingWall = 0, standardWall = 0;
+    int64_t jan1Ms, dec31EndMs;
+    int n = 0;
+    if (outStop) *outStop = false;
+    if (!p->m_hasPosixDst) return 0;
+    /* [B10a] M/J/n 三形态统一校验（旧路径 M 型逐值等价）。 */
+    if (!xtz_posixRuleValid(p, 1) || !xtz_posixRuleValid(p, 0))
+        return 0;
+    if (!xtz_posixYearTransitions(p, year, &savingAt, &standardAt)) return 0;
+    /* 反推「墙上时刻」（UTC 毫秒）：savingAt = wallSaving − stdOff*1000
+     * ⇒ wallSaving = savingAt + stdOff*1000（stdOff 为带符号秒）。 */
+    savingWall = savingAt + (int64_t)p->m_posixStdOffset * 1000;
+    standardWall = standardAt + (int64_t)p->m_posixDstOffset * 1000;
+
+    /* 永久夏令时 / 永久标准时的退化判定（Qt 同款边界；**仅首年**）。 */
+    if (isStartYear) {
+        XDate jan1 = XDate_create_date(year, 1, 1);
+        XDate dec31 = XDate_create_date(year, 12, 31);
+        jan1Ms = (XDate_toJulianDay(&jan1) - XTZ_UNIX_EPOCH_JD) * 86400000LL;
+        dec31EndMs = (XDate_toJulianDay(&dec31) - XTZ_UNIX_EPOCH_JD) * 86400000LL
+                   + 86399999LL;
+        if (savingWall < standardWall) {
+            if (savingWall <= jan1Ms && standardWall >= dec31EndMs) {
+                /* 永久夏令时：压成一条，锚在 lastTranAt，并**终止整段生成**。 */
+                if (max > 0) {
+                    XMemset(&out[0], 0, sizeof(out[0]));
+                    out[0].m_isValid = true;
+                    out[0].m_atUtcMs = lastTranAt;
+                    out[0].m_offsetFromUtc = p->m_posixDstOffset;
+                    out[0].m_standardTimeOffset = p->m_posixStdOffset;
+                    out[0].m_daylightTimeOffset =
+                        p->m_posixDstOffset - p->m_posixStdOffset;
+                    out[0].m_abbreviation = p->m_posixDstName;
+                    n = 1;
+                }
+                if (outStop) *outStop = true;
+                return n;
+            }
+        } else {
+            if (standardWall <= jan1Ms && savingWall >= dec31EndMs) {
+                /* 永久标准时（Qt 注：描述方式反常）。 */
+                if (max > 0) {
+                    XMemset(&out[0], 0, sizeof(out[0]));
+                    out[0].m_isValid = true;
+                    out[0].m_atUtcMs = lastTranAt;
+                    out[0].m_offsetFromUtc = p->m_posixStdOffset;
+                    out[0].m_standardTimeOffset = p->m_posixStdOffset;
+                    out[0].m_daylightTimeOffset = 0;
+                    out[0].m_abbreviation = p->m_posixStdName;
+                    n = 1;
+                }
+                if (outStop) *outStop = true;
+                return n;
+            }
+        }
+    }
+
+    /* 常规情形：一年两条，按时刻升序（Qt：dst<std ⇒ saving 先，否则 standard 先）。 */
+    {
+        XTimeZoneOffsetData saving, standard;
+        XMemset(&saving, 0, sizeof(saving));
+        XMemset(&standard, 0, sizeof(standard));
+        saving.m_isValid = true;
+        saving.m_atUtcMs = savingAt;
+        saving.m_offsetFromUtc = p->m_posixDstOffset;
+        saving.m_standardTimeOffset = p->m_posixStdOffset;
+        saving.m_daylightTimeOffset =
+            p->m_posixDstOffset - p->m_posixStdOffset;
+        saving.m_abbreviation = p->m_posixDstName;
+        standard.m_isValid = true;
+        standard.m_atUtcMs = standardAt;
+        standard.m_offsetFromUtc = p->m_posixStdOffset;
+        standard.m_standardTimeOffset = p->m_posixStdOffset;
+        standard.m_daylightTimeOffset = 0;
+        standard.m_abbreviation = p->m_posixStdName;
+        if (savingWall < standardWall) {
+            if (max > 0) out[n++] = saving;
+            if (max > n) out[n++] = standard;
+        } else {
+            if (max > 0) out[n++] = standard;
+            if (max > n) out[n++] = saving;
+        }
+    }
+    return n;
+}
+
+/* 取 UTC 毫秒对应的公历年（失败返回 0）。 */
+static int xtz_utcYear(int64_t utcMs)
+{
+    XDateTime dt;
+    if (!XDateTime_setMSecsSinceEpoch(&dt, utcMs)) return 0;
+    return XDate_year(&dt.m_date);
+}
+
+bool XTimeZone_hasTransitions(const XTimeZone* tz)
+{
+    /* Qt 口径（qtimezone.cpp:1243-1260）：UTC/固定偏移恒 false；TZ 后端恒
+     * true（qtimezoneprivate_tz.cpp:1183-1186）；LocalTime 在 Qt 走系统时区，
+     * 本库无系统后端 ⇒ 按降级的 UTC 口径 false。 */
+    if (!tz) return false;
+    if (tz->m_spec == XTimeSpec_TimeZone) return true;
+    return false;
+}
+
+/* 内部：取「严格晚于 afterUtcMs 的第一个过渡点」；无则 m_isValid=false。
+ * 分支条件逐条对齐 Qt QTzTimeZonePrivate::nextTransition
+ * （qtimezoneprivate_tz.cpp:1188-1209）：
+ *   - 基准**晚于表内最后一条**（或表为空）且有 POSIX 规则 ⇒ 走 POSIX
+ *     外推（getPosixTransitions 取基准年 ±1 年的规则表）；
+ *   - 否则走表内路径（第一条 > 基准）。 */
+static XTimeZoneOffsetData xtz_nextTransitionIn(const XTimeZonePrivate* p,
+                                                int64_t afterUtcMs)
+{
+    XTimeZoneOffsetData d;
+    int i;
+    int64_t lastTranAt;
+    XMemset(&d, 0, sizeof(d));
+    if (!p) return d;
+    lastTranAt = (p->m_transCount > 0)
+               ? p->m_transAt[p->m_transCount - 1] * 1000 : 0;
+    if (p->m_hasPosixDst &&
+        (p->m_transCount == 0 || lastTranAt < afterUtcMs)) {
+        int y = xtz_utcYear(afterUtcMs);
+        int64_t anchor = (p->m_transCount > 0) ? lastTranAt : afterUtcMs;
+        int yy;
+        for (yy = y - 1; yy <= y + 1; ++yy) {
+            XTimeZoneOffsetData list[2];
+            bool stop = false;
+            int n = xtz_posixYearTransitionList(p, yy, yy == y - 1, anchor,
+                                                list, 2, &stop);
+            int k;
+            for (k = 0; k < n; ++k) {
+                if (list[k].m_atUtcMs > afterUtcMs) {
+                    /* 年份升序、年内升序 ⇒ 首个命中即为最早的一条。 */
+                    return list[k];
+                }
+            }
+            if (stop) break;   /* Qt：退化压缩触发即终止整段生成 */
+        }
+        return d;   /* 无后继（Qt：it == end ⇒ Data{}） */
+    }
+    /* 表内路径：第一条严格晚于基准的记录。 */
+    for (i = 0; i < p->m_transCount; ++i) {
+        if (p->m_transAt[i] * 1000 > afterUtcMs) {
+            xtz_transitionData(p, i, &d);
+            return d;
+        }
+    }
+    return d;
+}
+
+XTimeZoneOffsetData XTimeZone_nextTransition(const XTimeZone* tz,
+                                             int64_t afterUtcMs)
+{
+    XTimeZoneOffsetData d;
+    XMemset(&d, 0, sizeof(d));
+    if (!tz || tz->m_spec != XTimeSpec_TimeZone || !tz->m_data) return d;
+    return xtz_nextTransitionIn((const XTimeZonePrivate*)tz->m_data, afterUtcMs);
+}
+
+XTimeZoneOffsetData XTimeZone_previousTransition(const XTimeZone* tz,
+                                                 int64_t beforeUtcMs)
+{
+    XTimeZoneOffsetData d;
+    XTimeZonePrivate* p;
+    int i;
+    int best = -1;
+    int64_t lastTranAt;
+    XMemset(&d, 0, sizeof(d));
+    if (!tz || tz->m_spec != XTimeSpec_TimeZone || !tz->m_data) return d;
+    p = (XTimeZonePrivate*)tz->m_data;
+    lastTranAt = (p->m_transCount > 0)
+               ? p->m_transAt[p->m_transCount - 1] * 1000 : 0;
+    /* POSIX 分支（Qt qtimezoneprivate_tz.cpp:1211-1233）：基准晚于表内
+     * 最后一条且有 POSIX 规则 ⇒ 取规则表内最后一条 < 基准者；规则表内
+     * 没有则回落到「表内最后一条」（Qt 原文：It fell between the last
+     * transition (if any) and the first of the POSIX rule）。 */
+    if (p->m_hasPosixDst &&
+        (p->m_transCount == 0 || lastTranAt < beforeUtcMs)) {
+        int y = xtz_utcYear(beforeUtcMs);
+        int64_t anchor = (p->m_transCount > 0) ? lastTranAt : beforeUtcMs;
+        int yy;
+        bool found = false;
+        for (yy = y - 1; yy <= y + 1; ++yy) {
+            XTimeZoneOffsetData list[2];
+            bool stop = false;
+            int n = xtz_posixYearTransitionList(p, yy, yy == y - 1, anchor,
+                                                list, 2, &stop);
+            int k;
+            for (k = 0; k < n; ++k) {
+                if (list[k].m_atUtcMs < beforeUtcMs &&
+                    (!found || list[k].m_atUtcMs > d.m_atUtcMs)) {
+                    d = list[k];
+                    found = true;
+                }
+            }
+            if (stop) break;   /* Qt：退化压缩触发即终止整段生成 */
+        }
+        if (found) return d;
+        if (p->m_transCount > 0) {
+            xtz_transitionData(p, p->m_transCount - 1, &d);
+            return d;
+        }
+        return d;
+    }
+    /* 表内路径：最后一条严格早于基准的记录；没有则无效（Qt 同款）。 */
+    for (i = 0; i < p->m_transCount; ++i) {
+        if (p->m_transAt[i] * 1000 < beforeUtcMs) best = i;
+        else break;
+    }
+    if (best >= 0) {
+        xtz_transitionData(p, best, &d);
+        return d;
+    }
+    return d;
+}
+
+int XTimeZone_transitions(const XTimeZone* tz, int64_t fromUtcMs,
+                          int64_t toUtcMs, XTimeZoneOffsetData* out,
+                          int maxCount)
+{
+    XTimeZonePrivate* p;
+    int count = 0;
+    int i;
+    int64_t lastTranAt;
+    if (!tz || tz->m_spec != XTimeSpec_TimeZone || !tz->m_data) return 0;
+    if (toUtcMs < fromUtcMs) return 0;   /* 空区间（Qt 同款：to<from ⇒ 空） */
+    p = (XTimeZonePrivate*)tz->m_data;
+    lastTranAt = (p->m_transCount > 0)
+               ? p->m_transAt[p->m_transCount - 1] * 1000 : 0;
+
+    if (p->m_hasPosixDst &&
+        (p->m_transCount == 0 || lastTranAt < fromUtcMs - 1)) {
+        /* 整段走 POSIX 规则外推（对标 Qt：transitions 的首次调用是
+         * nextTransition(from−1ms)，其 POSIX 分支条件为
+         * `tranCache().last() < after`（qtimezoneprivate_tz.cpp:1188-1209），
+         * 即 `lastTranAt < from−1ms` —— 与本处判定一致（含 1ms 边界）。
+         * 生成基准年 ±1 年到结束年 +1 的规则表，取落在 [from,to] 内的记录。 */
+        int yFrom = xtz_utcYear(fromUtcMs);
+        int yTo = xtz_utcYear(toUtcMs);
+        int yy;
+        if (yFrom <= 0) yFrom = 1;
+        if (yTo <= 0) yTo = 1;
+        for (yy = yFrom - 1; yy <= yTo + 1; ++yy) {
+            XTimeZoneOffsetData list[2];
+            bool stop = false;
+            int n, k;
+            if (yy < 1) continue;
+            n = xtz_posixYearTransitionList(p, yy, yy == yFrom - 1, lastTranAt,
+                                            list, 2, &stop);
+            for (k = 0; k < n; ++k) {
+                int64_t at = list[k].m_atUtcMs;
+                if (at < fromUtcMs || at > toUtcMs) continue;
+                if (out && count < maxCount) out[count] = list[k];
+                ++count;
+            }
+            if (stop) break;   /* Qt：退化压缩触发即终止整段生成 */
+        }
+        return count;
+    }
+    /* 表内路径：只取 TZif 过渡表内落在 [from, to] 的记录（表按时刻升序）。
+     * 【与 Qt 同款】Qt 的 transitions 以 nextTransition 迭代，迭代到表末
+     * 即止（表末条目自身时刻不满足 POSIX 分支的严格小于条件）⇒ 区间跨过
+     * 表末时，表外的 POSIX 过渡点**不**出现在结果里。 */
+    for (i = 0; i < p->m_transCount; ++i) {
+        int64_t at = p->m_transAt[i] * 1000;
+        if (at < fromUtcMs) continue;
+        if (at > toUtcMs) break;
+        if (out && count < maxCount) {
+            xtz_transitionData(p, i, &out[count]);
+        }
+        ++count;
+    }
+    return count;
 }
 
 /* ==================== 本地 ↔ UTC 换算 ==================== */

@@ -659,7 +659,18 @@ static void amStepValves(uint64_t now)
         }
         target = s_valveOpen[i] ? (int)HsfValveState_Open
                                 : (int)HsfValveState_Closed;
-        if (state == target) continue;
+        /* [2026-12-03 实锅] 反馈到位不算数：**反馈新鲜（m_valid）且最近命令
+         * 方向与目标相反**时，说明反向行程在途/刚结束但反馈还停在上一位——
+         * 停止刚下发关阀、阀仍在行程中（反馈还是上一拍 Open）时立刻再启动
+         * 产水，旧实现 `state == target` 直接判"已到位"⇒ 不下发开阀 DO、
+         * 直接进 running ⇒ 阀实际关着而序列在跑（C 端协议验收 S3 复现：
+         * 急停前 DO0 恒 0）。判据：
+         *   state==target 且（本相已受理 || 反馈无效 || 命令方向已一致）
+         * 反馈无效（无 IO 夹具，如 §S10 假时钟）保持旧行为；方向相反则继续
+         * 每 2s 重发，超过截止时刻按既有超时保护报警。 */
+        if (state == target && (s_valveAcked[i] || !it->m_valid
+                                || it->m_openCmd == s_valveOpen[i]))
+            continue;
         if (now > s_valveDeadlineMs) {
             amValveName(i, vname, (int)sizeof(vname));
             amModeNameOf(amRunModeId(), mname, (int)sizeof(mname));

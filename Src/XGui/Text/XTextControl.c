@@ -17,6 +17,9 @@
 #include "XVarList.h"
 #include "XTextUtf8.h"
 #include "XTextClipboard.h"
+#include "XRegularExpression.h" /* findRegex：正则版 find 复用框架正则引擎
+                                  * （与 XTableWidget.c:42 的 findItems 同款；
+                                  * 头文件自带 XRegularExpression_ON 守卫）。 */
 /* 链接外开（openExternalLinks=true）的平台服务；不可用时
    XPlatformServices_openUrl_2 恒 false，激活路径兜底发 linkActivated。 */
 #include "XPlatformServices.h"
@@ -211,17 +214,231 @@ static void xtc_invalidateLayout(XTextControl* self)
     if (self) self->m_layoutValid = false;
 }
 
-/** @brief 折行宽度（px）：仅 WidgetWidth 且 textWidth>0 且断行规则非
- *         NoWrap/ManualWrap 时生效（对标 QTextOption::NoWrap 关闭折行）；
- *         0 = 不折。 */
+/**
+ * @brief      折行宽度（px）：按换行模式给出口径；0 = 不折。
+ * @details    对标 Qt 6.8 QTextEditPrivate::relayoutDocument
+ *             （qtextedit.cpp:1536-1544）：
+ *             - NoWrap：不折行（0）；
+ *             - WidgetWidth：页面宽 = 视口宽（框架侧即 m_textWidth）；
+ *             - FixedPixelWidth：页面宽 = lineWrapColumnOrWidth（像素）；
+ *             - FixedColumnWidth：页面宽**仍为视口宽**（列数只约束每行
+ *               字符数，不折算成像素）。
+ *             断行规则 NoWrap/ManualWrap 时一律不折（对标
+ *             QTextOption::NoWrap 关闭折行）。
+ */
 static int xtc_wrapWidthOf(const XTextControl* self)
 {
-    if (!self || self->m_lineWrapMode != (int)XTextControlLineWrap_WidgetWidth)
-        return 0;
+    if (!self) return 0;
     if (self->m_wordWrapMode == (int)XTextControlWrap_NoWrap ||
         self->m_wordWrapMode == (int)XTextControlWrap_ManualWrap)
         return 0;
-    return self->m_textWidth > 0 ? self->m_textWidth : 0;
+    switch (self->m_lineWrapMode) {
+    case (int)XTextControlLineWrap_NoWrap:
+        /* 不折行（长行水平滚动/逐行裁剪承载）。 */
+        return 0;
+    case (int)XTextControlLineWrap_FixedPixelWidth:
+        /* 定宽像素：折行宽 = 给定像素（页面宽同值）。 */
+        return self->m_lineWrapColumnOrWidth > 0
+                   ? self->m_lineWrapColumnOrWidth
+                   : 0;
+    case (int)XTextControlLineWrap_WidgetWidth:
+    case (int)XTextControlLineWrap_FixedColumnWidth:
+    default:
+        /* 页面宽 = 视口宽（FixedColumnWidth 下页面宽不变，列数另行约束）。 */
+        return self->m_textWidth > 0 ? self->m_textWidth : 0;
+    }
+}
+
+/**
+ * @brief      每行字符列数上限：仅 FixedColumnWidth 模式生效。
+ * @details    对标 Qt 6.8：QTextDocumentLayout::setFixedColumnWidth
+ *             （qtextdocumentlayout.cpp:3507-3508）→ QTextLine::
+ *             setNumColumns（qtextlayout.cpp:1652-1659）——以**字形数**
+ *             为界，**不做**平均字符宽的像素折算（本机 Qt 6.8.0 探针：
+ *             FixedColumnWidth(10) 每行恰好 10 字，行像素宽 ≈ 95px > 80px
+ *             定宽，说明列数与像素两套口径互不折算）。
+ *             返回值：>=0 为列数上限（0 = 每行 1 字，对标 Qt
+ *             setNumColumns(0) 的探针真值）；-1 = 不限（其余模式）。
+ */
+static int xtc_wrapColumnsOf(const XTextControl* self)
+{
+    if (!self) return -1;
+    if (self->m_lineWrapMode != (int)XTextControlLineWrap_FixedColumnWidth)
+        return -1;
+    if (self->m_wordWrapMode == (int)XTextControlWrap_NoWrap ||
+        self->m_wordWrapMode == (int)XTextControlWrap_ManualWrap)
+        return -1;
+    return self->m_lineWrapColumnOrWidth >= 0
+               ? self->m_lineWrapColumnOrWidth
+               : -1;
+}
+
+/**
+ * @brief      第 line 行的有效对齐（provider 优先，回落 m_alignment）。
+ * @details    Qt 的块对齐是逐块属性（QTextEdit::setAlignment →
+ *             QTextCursor::mergeBlockFormat，qtextedit.cpp:750-760）⇒
+ *             本控制器的几何读点一律按**逻辑行号**取对齐：壳（XTextEdit）
+ *             经 XTextControl_setLineAlignmentProvider 注入逐行数组；
+ *             无 provider（XPlainTextEdit/XLineEdit 等既有调用方）时回落
+ *             整篇 m_alignment，行为与改前逐字节一致。provider 返回 0
+ *             视同"未设"（回落 m_alignment），与壳侧数组 0=未设同义。
+ * @param      self 目标控件；NULL 返回 AlignLeft。
+ * @param      line 逻辑行号（0 起，对标 QTextBlock 索引）。
+ * @return     该行对齐位组合（恒非 0，至少 Left）。
+ */
+static int xtc_lineAlignmentOf(const XTextControl* self, int line)
+{
+    int fallback;
+    int v;
+    if (!self) return (int)XTextControlAlign_Left;
+    fallback = self->m_alignment;
+    if (fallback == 0) fallback = (int)XTextControlAlign_Left;
+    if (!self->m_lineAlignFn) return fallback;
+    v = self->m_lineAlignFn(self->m_lineAlignUd, line);
+    return v != 0 ? v : fallback;
+}
+
+#if XTEXTDOCUMENT_ON
+/* 前向声明：编辑态格式覆盖段的度量/维护入口（定义见「编辑态格式覆盖段」
+   节，该节依赖 xtc_strdupN 等更晚的定义；低层内容变更与几何读点先经
+   这些声明调用）。 */
+static void xtc_formatSpansShiftInsert(XTextControl* self, int pos, int n);
+static void xtc_formatSpansTrimRemove(XTextControl* self, int pos, int len);
+static int xtc_formatWidthRange(const XTextControl* self, int line,
+                                const XFont* base, const char* text,
+                                int from, int to);
+static int xtc_formatGlyphAdvance(const XTextControl* self, int line,
+                                  const XFont* base, const char* text,
+                                  int off, int end);
+static int xtc_formatDocGlyphAdvance(const XTextControl* self, int docPos,
+                                     const XFont* base, const char* text,
+                                     int off, int end);
+/* [SP-02B 2026-12-05] 可视行 [from,to) 内各覆盖段字体的最大
+   ascent/descent（行盒增高；定义见「编辑态格式覆盖段」节）。 */
+static void xtc_formatRowMetrics(const XTextControl* self, int line,
+                                 const char* text, int from, int to,
+                                 int* ioAscent, int* ioDescent);
+/* 视觉字节 ↔ 文档绝对位置（定义在覆盖段节内；行盒度量先用）。 */
+static int xtc_formatDocPosForVisualByte(const XTextControl* self, int line,
+                                         int vcol);
+#endif
+/* 文档整体重置（定义见 setPlainText/setHtml 之前的装载节）。 */
+static void xtc_resetDocument(XTextControl* self, const char* text,
+                              bool syncMirror);
+
+/**
+ * @brief      可视行 [from,to) 的行盒度量（基字体 + 覆盖段最大字号）。
+ * @details    SP-02B：行盒按该行各段字体的 ascent/descent 取最大值
+ *             （只增高不缩小，保持既有基行盒下限）。对标 Qt QTextLine 的
+ *             行高口径：逐 item 取字体 ascent/descent 后行盒为
+ *             max(ascent)+max(descent)（qtextlayout.cpp:1942-1965 的
+ *             字体度量链与 :2747-2748 的 ascent+descent 口径）。
+ *             裁剪档（XTEXTDOCUMENT_ON=0）无覆盖段 ⇒ 恒基字体度量。
+ *             [B6 2026-12-07] 行盒构造逐段消费格式段（xtc_formatRowMetrics
+ *             按段 xtc_formatFontFromSpan 取 ascent/descent）；段级前景/
+ *             背景色、删除线/上划线按 Qt 口径都不改行盒（装饰线画在
+ *             ascent/descent 带内：删除线 baseline-ascent/2、上划线
+ *             baseline-ascent，恰为行顶——见 xtc_drawRun），故行高与无
+ *             这些属性时逐值相同。
+ * @param      self 控制器；NULL 时全部走缺省度量。
+ * @param      line 逻辑行号（覆盖段文档位置↔视觉字节换算用）。
+ * @param      text 该逻辑行视觉文本（preedit splice 后）。
+ * @param      from,to 可视行视觉字节区间。
+ * @param      outHeight 输出行高（像素，>=基行盒）。
+ * @param      outAscent 输出基线偏移（像素）。
+ */
+static void xtc_rowFontMetrics(const XTextControl* self, int line,
+                               const char* text, int from, int to,
+                               int* outHeight, int* outAscent)
+{
+    int ascent;
+    int descent;
+    if (self) {
+        ascent = XPainter_textAscent(&self->m_font);
+        descent = XPainter_textDescent(&self->m_font);
+        if (ascent <= 0) ascent = self->m_lineAscent;
+        if (descent <= 0)
+            descent = self->m_lineHeight - self->m_lineAscent;
+    } else {
+        ascent = XTC_DEFAULT_BASELINE;
+        descent = XTC_DEFAULT_LINE_HEIGHT - XTC_DEFAULT_BASELINE;
+    }
+    if (ascent < 0) ascent = 0;
+    if (descent < 0) descent = 0;
+#if XTEXTDOCUMENT_ON
+    if (self && text && to > from)
+        xtc_formatRowMetrics(self, line, text, from, to, &ascent, &descent);
+#else
+    (void)self;
+    (void)line;
+    (void)text;
+    (void)from;
+    (void)to;
+#endif
+    /* 只增高不缩小：基行盒是下限（有界子集，避免小字号段压缩既有行高）。 */
+    if (self) {
+        if (ascent < self->m_lineAscent) ascent = self->m_lineAscent;
+        if (ascent + descent < self->m_lineHeight)
+            descent = self->m_lineHeight - ascent;
+    }
+    if (outAscent) *outAscent = ascent;
+    if (outHeight) *outHeight = ascent + descent;
+}
+
+/**
+ * @brief      可视文本区间 [from,to) 的像素宽（格式覆盖段感知）。
+ * @details    SP-02：编辑态若存在按字节区间的族/号覆盖段，段内按段字体
+ *             测宽（与绘制推进同源）；无覆盖/裁剪档回落单字体度量（行为
+ *             与改前逐字节一致）。
+ */
+static int xtc_rowMeasureRange(const XTextControl* self, int line,
+                               const XFont* font, const char* text,
+                               int from, int to)
+{
+#if XTEXTDOCUMENT_ON
+    return xtc_formatWidthRange(self, line, font, text, from, to);
+#else
+    (void)self;
+    (void)line;
+    return XPainter_textWidthRange(font, text, from, to);
+#endif
+}
+
+/** @brief 单码点 advance（格式覆盖段感知；裁剪档回落单字体）。 */
+static int xtc_rowMeasureGlyph(const XTextControl* self, int line,
+                               const XFont* font, const char* text,
+                               int off, int end)
+{
+#if XTEXTDOCUMENT_ON
+    return xtc_formatGlyphAdvance(self, line, font, text, off, end);
+#else
+    int seq = XTextUtf8_seqLen(text + off, end - off);
+    int w;
+    (void)self;
+    (void)line;
+    w = XPainter_textWidthRange(font, text, off, off + seq);
+    return w > 0 ? w : 0;
+#endif
+}
+
+/** @brief 单码点 advance（按文档绝对位置取覆盖段；覆盖模式度量用）。 */
+static int xtc_rowMeasureDocGlyph(const XTextControl* self, int line, int col,
+                                  const XFont* font, const char* text)
+{
+#if XTEXTDOCUMENT_ON
+    int end = xtc_lineLen(self, line);
+    int seq = XTextUtf8_seqLen(text + col, end - col);
+    return xtc_formatDocGlyphAdvance(self, xtc_lineColToPos(self, line, col),
+                                     font, text, col, col + seq);
+#else
+    int end = xtc_lineLen(self, line);
+    int seq = XTextUtf8_seqLen(text + col, end - col);
+    int w;
+    (void)self;
+    (void)line;
+    w = XPainter_textWidthRange(font, text, col, col + seq);
+    return w > 0 ? w : 0;
+#endif
 }
 
 /**
@@ -229,7 +446,10 @@ static int xtc_wrapWidthOf(const XTextControl* self)
  * @details    余量 = textWidth - 行宽：Right 右缘对齐、HCenter 居中；
  *             Left/Justify 落 0（Justify 行起笔恒左，词距分摊在行内
  *             x 上兑现——见 xtc_rowJustifyOf/xtc_justifyExtraAtCol）。
- *             绘制/光标矩形/命中/选区矩形共用本函数，保证"画在哪就点在哪"。
+ *             对齐按**所属逻辑行**取（provider 优先，见
+ *             xtc_lineAlignmentOf）⇒ 同一文档不同行可不同对齐（Qt 块级
+ *             语义）。绘制/光标矩形/命中/选区矩形共用本函数，保证
+ *             "画在哪就点在哪"。
  * @param      self 目标控件；NULL 返回 0。
  * @param      row 可视行；NULL 返回 0。
  * @return     行起笔 x 偏移（>= 0）。
@@ -239,12 +459,14 @@ static int xtc_rowAlignOffset(const XTextControl* self,
 {
     int avail;
     int slack;
+    int alignment;
     if (!self || !row) return 0;
     avail = self->m_textWidth;
     if (avail <= 0 || row->width >= avail) return 0;
     slack = avail - row->width;
-    if (self->m_alignment & (int)XTextControlAlign_Right) return slack;
-    if (self->m_alignment & (int)XTextControlAlign_HCenter) return slack / 2;
+    alignment = xtc_lineAlignmentOf(self, row->line);
+    if (alignment & (int)XTextControlAlign_Right) return slack;
+    if (alignment & (int)XTextControlAlign_HCenter) return slack / 2;
     return 0;
 }
 
@@ -305,7 +527,10 @@ static XtcRowJustify xtc_rowJustifyOf(const XTextControl* self,
     if (!self || !row || !vtext || rowIndex < 0 ||
         rowIndex >= self->m_visualCount)
         return jc;
-    if ((self->m_alignment & (int)XTextControlAlign_Horizontal_Mask) !=
+    /* 对齐按所属逻辑行取（provider 优先，Qt 块级语义；无 provider 时
+       即 m_alignment，行为同改前）。 */
+    if ((xtc_lineAlignmentOf(self, row->line) &
+         (int)XTextControlAlign_Horizontal_Mask) !=
         (int)XTextControlAlign_Justify)
         return jc; /* 水平位恰等才分摊（Qt :2443，组合位按其它位落）。 */
     /* 末行不拉伸：下一可视行不存在或属于别的逻辑行 = 段落末行。 */
@@ -388,6 +613,10 @@ static int xtc_justifyExtraAtCol(const XtcRowJustify* jc, const char* vtext,
  * @param      vtext 逻辑行视觉文本（与 row->start/len 同坐标系）。
  * @param      col 可视列（视觉文本字节位；低于行首按行首钳制）。
  * @return     内容坐标 x（>= 0）。
+ * @note       [B6 2026-12-07] 度量逐段消费格式段（xtc_rowMeasureRange →
+ *             xtc_formatWidthRange 按段取字体）；新属性（前景/背景/删除线/
+ *             上划线）按 Qt 口径不参与 advance ⇒ 度量值与无这些属性时
+ *             逐值相同，回归用例锁该等价性。
  */
 static int xtc_rowColX(const XTextControl* self,
                        const XTextControlVisualRow* row, int rowIndex,
@@ -399,7 +628,7 @@ static int xtc_rowColX(const XTextControl* self,
     if (col < row->start) col = row->start;
     return xtc_rowAlignOffset(self, row) +
            xtc_justifyExtraAtCol(&jc, vtext, row->start, col) +
-           XPainter_textWidthRange(font, vtext, row->start, col);
+           xtc_rowMeasureRange(self, row->line, font, vtext, row->start, col);
 }
 
 /**
@@ -549,7 +778,7 @@ static bool xtc_canBreakBefore(int mode, uint32_t prevCp, int prevClass,
  */
 static bool xtc_layoutPushRow(XTextControlVisualRow** arr, int* count,
                               int* cap, int line, int start, int len,
-                              int width)
+                              int width, int height, int ascent)
 {
     if (*count >= *cap) {
         int newCap = *cap > 0 ? *cap * 2 : XTC_CAP_GROW;
@@ -563,8 +792,32 @@ static bool xtc_layoutPushRow(XTextControlVisualRow** arr, int* count,
     (*arr)[*count].start = start;
     (*arr)[*count].len = len;
     (*arr)[*count].width = width;
+    /* [SP-02B] 行盒度量随行段写入；y 由重建/增量收尾按前缀和统一赋值
+       （-1=未计算，几何读点据此回退扫描）。 */
+    (*arr)[*count].height = height;
+    (*arr)[*count].ascent = ascent;
+    (*arr)[*count].y = -1;
     ++*count;
     return true;
+}
+
+/**
+ * @brief      可视行入数组（带行盒度量；行段文本用于覆盖段最大字体度量）。
+ * @details    SP-02B：行高/基线按该可视行 [start,start+len) 内覆盖段的
+ *             最大字体度量增高（xtc_rowFontMetrics 与布局同一字体源），
+ *             再经 xtc_layoutPushRow 落数组。
+ */
+static bool xtc_layoutPushRowMF(const XTextControl* self, int line,
+                                const char* text,
+                                XTextControlVisualRow** arr, int* count,
+                                int* cap, int start, int len, int width)
+{
+    int height = 0;
+    int ascent = 0;
+    xtc_rowFontMetrics(self, line, text, start, start + len, &height,
+                       &ascent);
+    return xtc_layoutPushRow(arr, count, cap, line, start, len, width,
+                             height, ascent);
 }
 
 /**
@@ -574,10 +827,32 @@ static bool xtc_layoutPushRow(XTextControlVisualRow** arr, int* count,
  *             hard-break）；行首码点恒被接纳（避免死循环）。行段写入
  *             arr/count/cap 指向的数组（全量/增量共用，见
  *             xtc_layoutPushRow）；任一段入队失败返回 false。
+ * @param      wrapW 折行像素宽（<=0 = 不按像素折行；仅列宽约束生效）。
+ * @param      maxCols 每行字符列数上限（>=0 生效；-1 = 不限）。列宽口径
+ *             对标 Qt 6.8 FixedColumnWidth → QTextLine::setNumColumns
+ *             （qtextlayout.cpp:1652-1659）：以**字形数**为界，不做平均
+ *             字符宽的像素折算。
+ * @note       【已知偏差·列上限的边界归属】Qt 的列上限判定发生在**提交点**
+ *             （词界提交 / 逐字提交），判定用的字形数**不含**末词的行尾
+ *             空格（qtextlayout.cpp:1772：提交点处 glyphCount > maxGlyphs
+ *             才拒收本次提交 ⇒ 该行可含「上限字形数 + 行尾空格」）。
+ *             本实现按**可视行已收字符数**（含行尾空格）判定 ⇒ ①词界口径
+ *             下行尾空格计入上限，上限 = 词长×k−1 时比 Qt 早折一个词；
+ *             ②逐字口径下本实现不溢出上限，而 Qt 可溢出上限（上限+1）。
+ *             本机 Qt 6.8.0 offscreen 探针同文本同视口对拍（2026-11-20，
+ *             文本 "aaa aaa …"×10、1200px 视口）：词界 cap7 → Qt
+ *             [8,8,8,8,7] / 框架 [4,4,4,4,4,4,4,4,7]；词界 cap11 → Qt
+ *             [12,12,12,3] / 框架 [8,8,8,8,7]；词界 cap15 → Qt [16,16,7] /
+ *             框架 [12,12,15]；逐字 cap9 → Qt [9,9,10,9,2] / 框架
+ *             [9,9,9,9,3]；逐字 cap5 → Qt [5,5,6,5,5,6,5,2] / 框架
+ *             [5,5,5,5,5,5,5,4]。差值恒为「一个词尾空格的归属」，
+ *             与定宽**像素**模式无关（FixedPixelWidth 的折行宽即给定像素）。
  */
-static bool xtc_layoutLine(int wrapMode, const XFont* fontSrc,
+static bool xtc_layoutLine(const XTextControl* self, int wrapMode,
+                           const XFont* fontSrc,
                            XTextControlVisualRow** arr, int* count, int* cap,
-                           int line, const char* text, int len, int wrapW)
+                           int line, const char* text, int len, int wrapW,
+                           int maxCols)
 {
     XFont font;
     int rowStart = 0;
@@ -585,9 +860,19 @@ static bool xtc_layoutLine(int wrapMode, const XFont* fontSrc,
     int off = 0;
     int lastBreak = -1;   /* 最近断点（视觉文本字节偏移，断在其前）。 */
     int lastBreakW = 0;   /* 断点前累计像素宽。 */
+    int lastBreakCol = 0; /* 断点前累计字符数（列宽模式软断后新行计数基准）。 */
+    int colCount = 0;     /* 当前可视行已收字符数（列宽模式计数）。 */
     uint32_t prevCp = 0;
     int prevClass = -1;
     int mode = wrapMode;
+    /* 「任意处可断」规则（QTextOption::WrapAnywhere /
+     * WrapAtWordBoundaryOrAnywhere）：列宽到即断，不等词界。对标 Qt 6.8
+     * qtextlayout.cpp:2152-2157——WrapAtWordBoundaryOrAnywhere 遇
+     * glyphCount > maxGlyphs 即以 WrapAnywhere 重排 ⇒ 每行恰好
+     * maxGlyphs 字（本机 Qt 6.8.0 探针：FixedColumnWidth(10) 每行 10 字）。 */
+    int anywhereBreak =
+        (mode == (int)XTextControlWrap_Anywhere ||
+         mode == (int)XTextControlWrap_WordBoundaryOrAnywhere);
     /* 只读浅拷贝（与源字体共享字符串指针，禁止 deinit）。 */
     XMemcpy(&font, fontSrc, sizeof(XFont));
     while (off < len) {
@@ -597,7 +882,9 @@ static bool xtc_layoutLine(int wrapMode, const XFont* fontSrc,
         int w;
         cp = xtc_decodeCp(text + off, len - off, &seq);
         cls = xtc_cpClass(cp);
-        w = XPainter_textWidthRange(&font, text, off, off + seq);
+        /* [SP-02B] 逐码点宽按覆盖段字体（与绘制/命中/选区同一度量源
+           xtc_rowMeasureGlyph ⇒ row->width 随段字号变，折行位置随之）。 */
+        w = xtc_rowMeasureGlyph(self, line, &font, text, off, off + seq);
         if (w < 0) w = 0;
         /* 先记录本码点前的断点机会，再判断溢出：溢出发生时优先断在
            当前码点前（贪心最满行，对标 Qt 断行取最后可行断点）。 */
@@ -605,32 +892,152 @@ static bool xtc_layoutLine(int wrapMode, const XFont* fontSrc,
             xtc_canBreakBefore(mode, prevCp, prevClass, cp, cls)) {
             lastBreak = off;
             lastBreakW = x;
+            lastBreakCol = colCount;
         }
-        if (x + w > wrapW && off > rowStart) {
-            /* 越界：优先词界/码点断点，否则硬断当前码点前。 */
-            int soft = lastBreak > rowStart;
-            int cut = soft ? lastBreak : off;
-            int cutW = soft ? lastBreakW : x;
-            if (!xtc_layoutPushRow(arr, count, cap, line, rowStart,
-                                   cut - rowStart, cutW))
-                return false;
-            rowStart = cut;
-            /* 软断时 [cut, off) 已属新行：其像素宽结转入新行累计值
-               （否则新行宽度漏计导致越界残留）；prevCp/prevClass 亦
-               保持（off 的前码点未变）。硬断则新行自 off 重计。 */
-            x = soft ? (x - lastBreakW) : 0;
-            lastBreak = -1;
-            lastBreakW = 0;
-            if (!soft) prevClass = -1; /* 硬断新行首无前字符。 */
-            continue;
+        if (off > rowStart) {
+            bool overWidth = (wrapW > 0 && x + w > wrapW);
+            bool overCap = (maxCols >= 0 && colCount >= maxCols);
+            /* 词界口径下列宽到而行内无断点 ⇒ 不折（对标 Qt：长词在列宽
+               下溢出不断行，qtextlayout.cpp:1767-1772 的
+               glyphCount > maxGlyphs 只在断点机会处生效）。 */
+            bool capHold = overCap && !anywhereBreak && lastBreak <= rowStart;
+            if (overWidth) {
+                /* 越界：优先词界/码点断点，否则硬断当前码点前。 */
+                int soft = lastBreak > rowStart;
+                int cut = soft ? lastBreak : off;
+                int cutW = soft ? lastBreakW : x;
+                int cutCol = soft ? lastBreakCol : 0;
+                if (!xtc_layoutPushRowMF(self, line, text, arr, count, cap,
+                                         rowStart, cut - rowStart, cutW))
+                    return false;
+                rowStart = cut;
+                /* 软断时 [cut, off) 已属新行：其像素宽结转入新行累计值
+                   （否则新行宽度漏计导致越界残留）；prevCp/prevClass 亦
+                   保持（off 的前码点未变）。硬断则新行自 off 重计。 */
+                x = soft ? (x - lastBreakW) : 0;
+                colCount = soft ? (colCount - cutCol) : 0;
+                lastBreak = -1;
+                lastBreakW = 0;
+                lastBreakCol = 0;
+                if (!soft) prevClass = -1; /* 硬断新行首无前字符。 */
+                continue;
+            }
+            if (overCap && !capHold) {
+                int cut;
+                int cutW;
+                int cutCol;
+                int hardBreak;
+                if (anywhereBreak) {
+                    /* 列宽到即断（可断在词中）：每行恰好 maxCols 字。 */
+                    cut = off;
+                    cutW = x;
+                    cutCol = colCount;
+                    hardBreak = 1;
+                } else {
+                    /* 词界口径：断在行内最后一个断点（Qt：提交点在空白
+                       处，字形数超限即拒收本次提交 ⇒ 该行止于上一空白）。 */
+                    cut = lastBreak;
+                    cutW = lastBreakW;
+                    cutCol = lastBreakCol;
+                    hardBreak = 0;
+                }
+                if (!xtc_layoutPushRowMF(self, line, text, arr, count, cap,
+                                         rowStart, cut - rowStart, cutW))
+                    return false;
+                rowStart = cut;
+                x = x - cutW;
+                colCount = colCount - cutCol;
+                lastBreak = -1;
+                lastBreakW = 0;
+                lastBreakCol = 0;
+                /* 硬断（列宽到即断）新行首无前字符；软断与像素折行同口径
+                   ——保留 prevCp/prevClass（[cut, off) 属新行，前码点未变）。 */
+                if (hardBreak) prevClass = -1;
+                continue;
+            }
+            /* capHold：列宽到但行内无断点 ⇒ 本字符照常并入本行。 */
         }
         x += w;
         off += seq;
+        colCount++;
         prevCp = cp;
         prevClass = cls;
     }
-    return xtc_layoutPushRow(arr, count, cap, line, rowStart, len - rowStart,
-                             x);
+    return xtc_layoutPushRowMF(self, line, text, arr, count, cap, rowStart,
+                               len - rowStart, x);
+}
+
+/** @brief 行高（逐可视行；0=未设回落基行高，>=1）。 */
+static int xtc_rowHeightOf(const XTextControl* self, int row)
+{
+    if (self && self->m_visualRows && row >= 0 &&
+        row < self->m_visualCount && self->m_visualRows[row].height > 0)
+        return self->m_visualRows[row].height;
+    return (self && self->m_lineHeight > 0) ? self->m_lineHeight : 1;
+}
+
+/** @brief 行内基线偏移（逐可视行；0=未设回落基基线，钳在行高内）。 */
+static int xtc_rowAscentOf(const XTextControl* self, int row)
+{
+    int height = xtc_rowHeightOf(self, row);
+    int ascent;
+    if (self && self->m_visualRows && row >= 0 &&
+        row < self->m_visualCount && self->m_visualRows[row].ascent > 0)
+        ascent = self->m_visualRows[row].ascent;
+    else
+        ascent = self ? self->m_lineAscent : 0;
+    if (ascent < 0) ascent = 0;
+    if (ascent > height) ascent = height;
+    return ascent;
+}
+
+/** @brief 行顶 y（逐行行高前缀和；缓存缺失时现场扫描回退）。 */
+static int xtc_rowYOf(const XTextControl* self, int row)
+{
+    int i;
+    int y = 0;
+    if (!self || row <= 0 || self->m_visualCount <= 0) return 0;
+    if (row >= self->m_visualCount) row = self->m_visualCount - 1;
+    if (self->m_visualRows && self->m_visualRows[row].y >= 0)
+        return self->m_visualRows[row].y;
+    for (i = 0; i < row; ++i) y += xtc_rowHeightOf(self, i);
+    return y;
+}
+
+/** @brief 按 y 反查可视行（行顶 y 单调，二分；越界钳首/末行）。 */
+static int xtc_rowAtY(const XTextControl* self, int y)
+{
+    int lo;
+    int hi;
+    if (!self || self->m_visualCount <= 0) return 0;
+    if (y <= 0) return 0;
+    lo = 0;
+    hi = self->m_visualCount - 1;
+    while (lo < hi) {
+        int mid = lo + (hi - lo + 1) / 2;
+        if (xtc_rowYOf(self, mid) <= y)
+            lo = mid;
+        else
+            hi = mid - 1;
+    }
+    return lo;
+}
+
+/** @brief 从 from 行起重算行顶 y 缓存（行高前缀和；增量布局收尾用）。 */
+static void xtc_layoutAssignY(XTextControl* self, int from)
+{
+    int i;
+    int y;
+    if (!self || !self->m_visualRows) return;
+    if (from < 0) from = 0;
+    if (from > self->m_visualCount) from = self->m_visualCount;
+    y = from > 0 ? xtc_rowYOf(self, from - 1) +
+                       xtc_rowHeightOf(self, from - 1)
+                 : 0;
+    for (i = from; i < self->m_visualCount; ++i) {
+        self->m_visualRows[i].y = y;
+        y += xtc_rowHeightOf(self, i);
+    }
 }
 
 /** @brief 重建布局缓存（逻辑行 → 可视行平铺；编辑/度量变更后惰性调用）。 */
@@ -638,31 +1045,37 @@ static void xtc_rebuildLayout(XTextControl* self)
 {
     int i;
     int wrapW = xtc_wrapWidthOf(self);
+    int maxCols = xtc_wrapColumnsOf(self);
     self->m_visualCount = 0;
     for (i = 0; i < self->m_lineCount; ++i) {
         char* heap = NULL;
         const char* text = xtc_visualLineText(self, i, &heap);
         int len = xtc_visualLineLen(self, i);
         bool ok;
-        if (wrapW <= 0) {
+        if (wrapW <= 0 && maxCols < 0) {
             /* 不折行：可视行与逻辑行 1:1（对标 NoWrap）。 */
             XFont font;
             int w;
             XMemcpy(&font, &self->m_font, sizeof(XFont));
-            w = XPainter_textWidthRange(&font, text, 0, len);
-            ok = xtc_layoutPushRow(&self->m_visualRows, &self->m_visualCount,
-                                   &self->m_visualCap, i, 0, len,
-                                   w > 0 ? w : 0);
+            w = xtc_rowMeasureRange(self, i, &font, text, 0, len);
+            ok = xtc_layoutPushRowMF(self, i, text, &self->m_visualRows,
+                                     &self->m_visualCount,
+                                     &self->m_visualCap, 0, len,
+                                     w > 0 ? w : 0);
         } else {
-            ok = xtc_layoutLine(self->m_wordWrapMode, &self->m_font,
+            ok = xtc_layoutLine(self, self->m_wordWrapMode, &self->m_font,
                                 &self->m_visualRows, &self->m_visualCount,
-                                &self->m_visualCap, i, text, len, wrapW);
+                                &self->m_visualCap, i, text, len, wrapW,
+                                maxCols);
         }
         /* 释放先行于失败收口：组合行堆缓冲不能随 break 逃逸
            （对照增量路径 xtc_incrementalLayoutLine 的统一收尾）。 */
         if (heap) XFree_System(heap);
         if (!ok) break;
     }
+    /* 行顶 y 统一按行高前缀和赋值（逐行行盒可不同高；滚动/命中/绘制
+       同源读点见 xtc_rowYOf/xtc_rowAtY）。 */
+    xtc_layoutAssignY(self, 0);
     self->m_layoutValid = true;
 }
 
@@ -681,10 +1094,15 @@ static int xtc_visualCountOf(XTextControl* self)
     return self->m_visualCount > 0 ? self->m_visualCount : 0;
 }
 
-/** @brief 内容高度（可视行数 x 行高；滚动范围/文档尺寸同源口径）。 */
+/** @brief 内容高度（逐可视行行高之和；滚动范围/文档尺寸同源口径）。
+ *  @details SP-02B：行盒可随覆盖段字号增高 ⇒ 高度=末行 y+末行高
+ *           （不再是「可视行数 × 单一 m_lineHeight」）；无覆盖段时与旧
+ *           口径逐值相等。 */
 static int xtc_contentHeight(XTextControl* self)
 {
-    return xtc_visualCountOf(self) * self->m_lineHeight;
+    int n = xtc_visualCountOf(self);
+    if (n <= 0) return 0;
+    return xtc_rowYOf(self, n - 1) + xtc_rowHeightOf(self, n - 1);
 }
 
 /** @brief 首个 line >= L 的可视行下标（行序单调，二分）。 */
@@ -725,6 +1143,7 @@ static bool xtc_incrementalLayoutLine(XTextControl* self, int line)
     int count = 0;
     int cap = 0;
     int wrapW;
+    int maxCols;
     int first;
     int last;
     int diff;
@@ -745,20 +1164,22 @@ static bool xtc_incrementalLayoutLine(XTextControl* self, int line)
             self->m_lineCount - 1)
         return false;
     wrapW = xtc_wrapWidthOf(self);
+    maxCols = xtc_wrapColumnsOf(self);
     text = xtc_visualLineText(self, line, &heap);
     len = xtc_visualLineLen(self, line);
-    if (wrapW <= 0) {
+    if (wrapW <= 0 && maxCols < 0) {
         /* 不折行：该行可视行恒 1 条（与全量重建同口径）。 */
         XFont font;
         int w;
         XMemcpy(&font, &self->m_font, sizeof(XFont));
-        w = XPainter_textWidthRange(&font, text, 0, len);
-        if (!xtc_layoutPushRow(&rows, &count, &cap, line, 0, len,
-                               w > 0 ? w : 0))
+        w = xtc_rowMeasureRange(self, line, &font, text, 0, len);
+        if (!xtc_layoutPushRowMF(self, line, text, &rows, &count, &cap, 0,
+                                 len, w > 0 ? w : 0))
             goto done;
     } else {
-        if (!xtc_layoutLine(self->m_wordWrapMode, &self->m_font, &rows,
-                            &count, &cap, line, text, len, wrapW))
+        if (!xtc_layoutLine(self, self->m_wordWrapMode, &self->m_font,
+                            &rows, &count, &cap, line, text, len, wrapW,
+                            maxCols))
             goto done;
     }
     /* 定位旧可视行区间 [first, last) 并原位拼接。 */
@@ -793,6 +1214,9 @@ static bool xtc_incrementalLayoutLine(XTextControl* self, int line)
     XMemcpy(&self->m_visualRows[first], rows,
             (size_t)count * sizeof(XTextControlVisualRow));
     self->m_visualCount += diff;
+    /* [SP-02B] 变更行行盒可能增高/降低 ⇒ 从该行首重算后续行顶 y
+       （前缀和只影响后缀；绘制/命中/文档高度同源）。 */
+    xtc_layoutAssignY(self, first);
     self->m_layoutValid = true;
     ok = true;
 done:
@@ -843,6 +1267,12 @@ static void xtc_posToVisualRowCol(XTextControl* self, int pos, int* outRow,
 
 /**
  * @brief      可视行 + X 像素 → 行内字节列（对标 hitTest 列扫描，行内钳位）。
+ * @note       [B6 2026-12-07] 命中逐段消费格式段：逐字胞步进走
+ *             xtc_rowMeasureGlyph（内部 xtc_formatGlyphAdvance 按段取字体）。
+ *             前景/背景色与删除线/上划线**不改变 glyph advance**（Qt：
+ *             QTextCharFormat 的颜色/装饰只影响绘制，qtextlayout.cpp 的
+ *             度量链只问字体引擎）⇒ 本函数对新属性维度的正确行为就是
+ *             「结果与无段时逐值相同」，由回归用例锁住。
  */
 static int xtc_rowXToCol(XTextControl* self, int row, int x)
 {
@@ -863,12 +1293,10 @@ static int xtc_rowXToCol(XTextControl* self, int row, int x)
     off = from;
     if (x > 0) {
         while (off < to) {
-            int seq = XTextUtf8_seqLen(text + off, to - off);
-            int w = XPainter_textWidthRange(&font, text, off, off + seq);
-            if (w < 0) w = 0;
+            int w = xtc_rowMeasureGlyph(self, line, &font, text, off, to);
             if (x < w) break;
             x -= w;
-            off += seq;
+            off += XTextUtf8_seqLen(text + off, to - off);
         }
     }
     if (heap) XFree_System(heap);
@@ -1180,6 +1608,43 @@ static void xtc_notifyCharFormat(XTextControl* self)
     xtc_emitVoid(self, XTextControl_microFocusChanged_signal);
 }
 
+/**
+ * @brief      由文档光标位派生当前字符格式位集（对标
+ *             QWidgetTextControlPrivate::updateCurrentCharFormat，
+ *             qwidgettextcontrol.cpp:289-298：取 `cursor.charFormat()`，
+ *             与 lastCharFormat 同值早退后才发 currentCharFormatChanged）。
+ * @details    光标移动/键盘/鼠标/内容变化后调用：读
+ *             `XTextDocument_charFormatAt(m_textDoc, m_cursorPosition)` 的
+ *             片段格式（QTextCursor::charFormat 派生规则，见
+ *             XTextDocument.h 该函数注释）映射为平铺位集
+ *             （Bold=1 / Italic=2 / Underline=4，位值与
+ *             XTextEditCharFormatProp 同源）。
+ *             控制器格式承载是 int 位集（本头文件头注登记的既有边界）⇒
+ *             族名/字号/前景/背景不在本位集内；XTextEdit 壳另按其富文本文档
+ *             把这些属性派生进 `XTextCharFormat` 信号载荷（见
+ *             XTextEdit.c 的 xte_deriveCurrentCharFormat）。
+ *             无文档（纯行模型路径）时保持 setter 写入的位集不变（既有
+ *             行为），只走同值去重的通知。
+ * @param self 目标控制器；NULL 忽略。
+ * @return 无返回值。
+ */
+static void xtc_updateCurrentCharFormat(XTextControl* self)
+{
+#if XTEXTDOCUMENT_ON
+    if (self && self->m_textDoc) {
+        XTDCharFormat f;
+        XMemset(&f, 0, sizeof(f)); /* 栈上格式先清零（MSVC /RTC1）。 */
+        XTextDocument_charFormatAt(self->m_textDoc, self->m_cursorPosition,
+                                   &f);
+        self->m_charFormat = (f.bold ? 0x01 : 0) | (f.italic ? 0x02 : 0) |
+                             (f.underline ? 0x04 : 0);
+        if (f.fontFamily) XClassDelete((XClass*)f.fontFamily);
+        if (f.anchorHref) XClassDelete((XClass*)f.anchorHref);
+    }
+#endif
+    xtc_notifyCharFormat(self);
+}
+
 /** @brief 光标位置变化通知（对标 _q_emitCursorPosChanged）。 */
 static void xtc_notifyCursorPosition(XTextControl* self, int oldPos)
 {
@@ -1260,8 +1725,8 @@ static XRect xtc_selectionRectImpl(const XTextControl* self, int position,
                                  row->start + from);
             int xe = xtc_rowColX(self, row, i, &font, text,
                                  row->start + to);
-            XRect_init(&lineRect, xs, i * self->m_lineHeight, xe - xs,
-                       self->m_lineHeight);
+            XRect_init(&lineRect, xs, xtc_rowYOf(self, i), xe - xs,
+                       xtc_rowHeightOf(self, i));
         }
         if (i == startRow)
             r = lineRect;
@@ -1281,6 +1746,11 @@ static XRect xtc_selectionRectImpl(const XTextControl* self, int position,
 /* ==================== 撤销/重做（命令差量栈 + 组） ==================== */
 
 /** @brief 释放单条命令的堆内文本。 */
+#if XTEXTDOCUMENT_ON
+/* 前向：段快照释放（定义见「编辑态格式覆盖段」节）。 */
+static void xtc_commandSpansFree(XTextControlFormatSpan* spans, int count);
+#endif
+
 static void xtc_commandClear(XTextControlUndoCommand* cmd)
 {
     if (cmd->removed) {
@@ -1291,6 +1761,19 @@ static void xtc_commandClear(XTextControlUndoCommand* cmd)
         XFree_System(cmd->inserted);
         cmd->inserted = NULL;
     }
+#if XTEXTDOCUMENT_ON
+    /* [SP-02B] 命令携带的覆盖段快照（被删/被插区间）一并释放。 */
+    if (cmd->removedSpans) {
+        xtc_commandSpansFree(cmd->removedSpans, cmd->removedSpanCount);
+        cmd->removedSpans = NULL;
+        cmd->removedSpanCount = 0;
+    }
+    if (cmd->insertedSpans) {
+        xtc_commandSpansFree(cmd->insertedSpans, cmd->insertedSpanCount);
+        cmd->insertedSpans = NULL;
+        cmd->insertedSpanCount = 0;
+    }
+#endif
 }
 
 /** @brief 清空并释放命令栈。 */
@@ -1412,11 +1895,12 @@ static void xtc_undoEvictOldest(XTextControl* self, int incoming)
  *             逐出最旧命令并释放其堆串（有界撤销深度，见
  *             xtc_undoEvictOldest）。
  */
-static void xtc_recordCommand(XTextControl* self, int pos, const char* removed,
-                              const char* inserted, int group)
+static int xtc_recordCommand(XTextControl* self, int pos, const char* removed,
+                             const char* inserted, int group)
 {
     XTextControlUndoCommand cmd;
-    if (!self || !self->m_undoEnabled) return;
+    if (!self || !self->m_undoEnabled) return -1;
+    XMemset(&cmd, 0, sizeof(cmd)); /* [SP-02B] 段快照字段必须零初始化。 */
     xtc_truncateRedo(self);
     if (self->m_undoCount > 0 && group == 0) {
         XTextControlUndoCommand* last = &self->m_undoStack[self->m_undoCount - 1];
@@ -1436,7 +1920,7 @@ static void xtc_recordCommand(XTextControl* self, int pos, const char* removed,
                     XFree_System(last->inserted);
                     last->inserted = merged;
                 }
-                return;
+                return self->m_undoCount - 1;
             }
         }
         if (last->group == 0 && last->removed && !last->inserted &&
@@ -1455,7 +1939,7 @@ static void xtc_recordCommand(XTextControl* self, int pos, const char* removed,
                     last->removed = merged;
                     last->pos = pos;
                 }
-                return;
+                return self->m_undoCount - 1;
             }
             /* 向前连续删除（Delete）：新命令在旧命令右侧。 */
             if (last->pos + lastLen == pos) {
@@ -1468,7 +1952,7 @@ static void xtc_recordCommand(XTextControl* self, int pos, const char* removed,
                     XFree_System(last->removed);
                     last->removed = merged;
                 }
-                return;
+                return self->m_undoCount - 1;
             }
         }
     }
@@ -1478,17 +1962,18 @@ static void xtc_recordCommand(XTextControl* self, int pos, const char* removed,
     cmd.group = group;
     if ((removed && !cmd.removed) || (inserted && !cmd.inserted)) {
         xtc_commandClear(&cmd);
-        return;
+        return -1;
     }
     xtc_undoEvictOldest(self, 1);
     if (!xtc_commandPush(&self->m_undoStack, &self->m_undoCount,
                          &self->m_undoCap, &cmd)) {
         xtc_commandClear(&cmd);
-        return;
+        return -1;
     }
     /* 压栈即刷新撤销/重做可用态：纯 API 编辑（无编辑块包裹，group=0）
        不经过 groupEnd，缺失本通知会让 canUndo 哨兵永不翻转。 */
     xtc_notifyUndoRedo(self);
+    return self->m_undoCount - 1;
 }
 
 /** @brief 起始一层编辑块；返回组号（嵌套时沿用最外层组号）。 */
@@ -1531,6 +2016,18 @@ static void xtc_rawInsert(XTextControl* self, int pos, const char* utf8)
     if (!self || !utf8 || !utf8[0]) return;
     layoutWasValid = self->m_layoutValid; /* 增量前提：编辑前缓存有效。 */
     xtc_invalidateLayout(self); /* 文档变更 → 可视行缓存失效。 */
+#if XTEXTDOCUMENT_ON
+    /* [SP-02] 覆盖段随文本平移/切分：撤销/重做也经本函数重放，故在这里
+       维护（本函数是全部内容变更的唯一低层入口）。插入长度按 UTF-8
+       字节数；pos 按既有文档长度钳位（同 xtc_posToLineCol 的钳位口径）。 */
+    {
+        int shiftPos = pos;
+        int total = xtc_documentLength(self);
+        if (shiftPos < 0) shiftPos = 0;
+        if (shiftPos > total) shiftPos = total;
+        xtc_formatSpansShiftInsert(self, shiftPos, (int)XStrlen(utf8));
+    }
+#endif
     if (self->m_lineCount <= 0) {
         /* 空文档兜底：保证至少一行。 */
         if (self->m_lineCap <= 0) {
@@ -1641,6 +2138,11 @@ static void xtc_rawRemove(XTextControl* self, int pos, int len)
     }
     if (pos >= total) len = 0; /* 越界：无实际删除，走收尾恢复有效标记。 */
     if (pos + len > total) len = total - pos;
+#if XTEXTDOCUMENT_ON
+    /* [SP-02] 覆盖段随删除裁剪/左移：撤销/重做（rawInsert/rawRemove 重放）
+       经同一处收口 ⇒ 撤销键入后该段格式随之回退。 */
+    xtc_formatSpansTrimRemove(self, pos, len);
+#endif
     while (len > 0) {
         int line;
         int col;
@@ -1759,32 +2261,12 @@ static char* xtc_getRange(const XTextControl* self, int pos, int len)
     return out;
 }
 
-/** @brief 清 Markdown 原文承载（内容变更即失效；NULL 安全）。 */
-static void xtc_clearMarkdownSource(XTextControl* self)
-{
-    if (!self || !self->m_markdownSrc) return;
-    XFree_System(self->m_markdownSrc);
-    self->m_markdownSrc = NULL;
-}
-
-/** @brief 记 Markdown 原文承载（堆拷贝；替换旧值；NULL 视为空串）。 */
-static void xtc_setMarkdownSource(XTextControl* self, const char* md)
-{
-    if (!self) return;
-    xtc_clearMarkdownSource(self);
-    self->m_markdownSrc = xtc_strdupN(md ? md : "", -1);
-}
-
 /** @brief 平铺行 → 内部文档镜像（对标文档内容同步）。 */
 static void xtc_syncDocumentMirror(XTextControl* self)
 {
 #if XTEXTDOCUMENT_ON
     char* text;
     if (!self) return;
-    /* 内容已变：setMarkdown 记下的原文失效（此后 toMarkdown 回退纯文本
-       导出，与 XTextEdit 的 xte_resetMarkdown 同口径）。放在文档判空之前：
-       文档创建失败时内容同样已变，原文不得残留。 */
-    xtc_clearMarkdownSource(self);
     if (!self->m_textDoc) return;
     text = XTextControl_toPlainText(self);
     if (!text) return;
@@ -1792,7 +2274,6 @@ static void xtc_syncDocumentMirror(XTextControl* self)
     XFree_System(text);
 #else
     if (!self) return;
-    xtc_clearMarkdownSource(self);
 #endif
     /* 文档变更后字节位置整体位移：光标软行首边沿失效。 */
     self->m_cursorAtRowStart = false;
@@ -1821,9 +2302,1009 @@ static void xtc_afterContentsChanged(XTextControl* self, int oldLineCount,
         xtc_emitSize(self, XTextControl_documentSizeChanged_signal, &size);
     xtc_setModifiedNotify(self, true);
     xtc_emitRect(self, XTextControl_updateRequest_signal, NULL);
-    xtc_notifyCharFormat(self);
+    xtc_updateCurrentCharFormat(self);
     xtc_notifySelection(self, false);
 }
+
+/* ==== 编辑态格式覆盖段（族/号/字重/斜体/下划线/前景/背景色/删除线/
+ *      上划线；SP-02/SP-02B/B6） ==
+ *
+ * 背景（对标 Qt）：QTextCursor::insertText 全量取 cursor.charFormat()
+ * （qtextcursor.cpp:1385-1390）⇒ 键入字符携带**插入格式**；无选区
+ * mergeCharFormat 只写 cursor 的插入格式（qtextcursor.cpp:1916-1929），
+ * 既有字符不动。本控制器平铺行模型只有纯 UTF-8 字节、无逐字符格式 ⇒
+ * 用「按文档绝对字节区间的覆盖表」承载该可见子集：
+ *   - 键入记录点 = xtc_editInsert（当前插入格式取 m_charFormatSpec）；
+ *   - setHtml/setDocument/setMarkdown 从镜像文档 fragment 派生既有段
+ *     （xtc_formatSpansFromDocument）；
+ *   - 平移/裁剪在 xtc_rawInsert/xtc_rawRemove；撤销命令保存被删/被插
+ *     区间的段快照（xtc_formatSpansSnapshotRange），撤销/重做重放插入时
+ *     恢复段（Qt 撤销项携带片段格式）；
+ *   - 绘制/度量/命中按段切分字体（xtc_formatWidthRange /
+ *     xtc_formatGlyphAdvance）；**行高/折行/布局重建同样按段**（SP-02B）：
+ *     xtc_layoutLine 逐码点用覆盖段字体度量，xtc_rowFontMetrics 取该行
+ *     各段字体的最大 ascent/descent 增高行盒，几何/滚动/文档尺寸同源。
+ *   - [B6 2026-12-07] 前景/背景色（has 位 + ARGB）与删除线/上划线
+ *     （三态）进入段结构；绘制端 xtc_drawRun 按段改字色并补画两条装饰
+ *     线，行首 1b 段按段铺字符背景；平移/切分/快照/合并均已逐字段携带。
+ * 覆盖段按 start 升序、互不重叠；相邻同格式段合并；数组有界
+ * （XTC_FORMAT_SPAN_MAX，超出不再记录）。
+ */
+#if XTEXTDOCUMENT_ON
+#define XTC_FORMAT_SPAN_MAX 512
+
+/** @brief 清空覆盖段（释放族名堆串；保留数组容量）。 */
+static void xtc_formatSpansClear(XTextControl* self)
+{
+    int i;
+    if (!self) return;
+    for (i = 0; i < self->m_formatSpanCount; ++i) {
+        if (self->m_formatSpans[i].family)
+            XFree_System(self->m_formatSpans[i].family);
+        self->m_formatSpans[i].family = NULL;
+        self->m_formatSpans[i].len = 0;
+    }
+    self->m_formatSpanCount = 0;
+}
+
+/**
+ * @brief      取 position 所在覆盖段（文档绝对字节位置；无覆盖返回 NULL）。
+ * @details    段数组按 start 升序；一旦 position < 段起点即可早退。
+ */
+static const XTextControlFormatSpan* xtc_formatSpanAt(
+    const XTextControl* self, int position)
+{
+    int i;
+    if (!self || self->m_formatSpanCount <= 0 || position < 0) return NULL;
+    for (i = 0; i < self->m_formatSpanCount; ++i) {
+        const XTextControlFormatSpan* s = &self->m_formatSpans[i];
+        if (position < s->start) return NULL;
+        if (position < s->start + s->len) return s;
+    }
+    return NULL;
+}
+
+/** @brief 段格式相等（族名按内容；空串与 NULL 同义；字号/字重/斜体/
+ *         下划线逐值相等；SP-02B 起属性面扩到后三项）。
+ *         [B6 2026-12-07] 属性面再扩前景/背景色（has 位 + ARGB）与
+ *         删除线/上划线三态——**合并判据必须逐字段含新属性**，否则相邻
+ *         不同颜色的段会被 normalize 并成一段（前一段的颜色被后一段吞掉）。
+ */
+static bool xtc_formatSpanSame(const XTextControlFormatSpan* a,
+                               const XTextControlFormatSpan* b)
+{
+    const char* fa;
+    const char* fb;
+    if (!a || !b) return false;
+    fa = a->family ? a->family : "";
+    fb = b->family ? b->family : "";
+    if (a->foregroundSet != b->foregroundSet ||
+        a->backgroundSet != b->backgroundSet)
+        return false;
+    /* has 位相等时颜色才参与比较（未设段的颜色字段无意义）。 */
+    if (a->foregroundSet && a->foreground != b->foreground) return false;
+    if (a->backgroundSet && a->background != b->background) return false;
+    return a->pointSize == b->pointSize && a->weight == b->weight &&
+           a->italic == b->italic && a->underline == b->underline &&
+           a->strikeOut == b->strikeOut && a->overline == b->overline &&
+           XStrcmp(fa, fb) == 0;
+}
+
+/**
+ * @brief      覆盖段数组归一：去零长、相邻同格式合并（有序数组原地压缩）。
+ * @details    合并口径对齐 Qt：同一 QTextCharFormat 的相邻片段在文档里可
+ *             合并且渲染无差；此处仅在「段相接 + 族/号逐值相等」时合并。
+ */
+static void xtc_formatSpanNormalize(XTextControl* self)
+{
+    int i;
+    int w = 0;
+    if (!self) return;
+    for (i = 0; i < self->m_formatSpanCount; ++i) {
+        XTextControlFormatSpan cur = self->m_formatSpans[i];
+        if (cur.len <= 0) {
+            if (cur.family) XFree_System(cur.family);
+            continue;
+        }
+        if (w > 0 &&
+            xtc_formatSpanSame(&self->m_formatSpans[w - 1], &cur) &&
+            self->m_formatSpans[w - 1].start +
+                    self->m_formatSpans[w - 1].len ==
+                cur.start) {
+            self->m_formatSpans[w - 1].len += cur.len;
+            if (cur.family) XFree_System(cur.family);
+            continue;
+        }
+        self->m_formatSpans[w++] = cur;
+    }
+    self->m_formatSpanCount = w;
+}
+
+/**
+ * @brief      插入前平移/切分覆盖段（pos 处将插入 n 字节）。
+ * @details    pos 之后（含恰在段起点）的段整体后移 n；pos 落在段内时切成
+ *             [start,pos) 与 [pos+n,end-pos) 两段（同一格式），使新插入
+ *             区不继承旧段格式——新区的格式由 xtc_formatSpansAddInsert
+ *             按当前插入格式另记（Qt：insertText 取 cursor.charFormat）。
+ *             数组满时丢弃右半（有界，不崩）。
+ */
+static void xtc_formatSpansShiftInsert(XTextControl* self, int pos, int n)
+{
+    int i;
+    if (!self || n <= 0 || self->m_formatSpanCount <= 0) return;
+    for (i = 0; i < self->m_formatSpanCount; ++i) {
+        XTextControlFormatSpan* s = &self->m_formatSpans[i];
+        int end = s->start + s->len;
+        if (end <= pos) continue;
+        if (s->start >= pos) {
+            s->start += n;
+            continue;
+        }
+        /* pos 落在段内：切两段。 */
+        if (self->m_formatSpanCount >= XTC_FORMAT_SPAN_MAX) {
+            s->len = pos - s->start; /* 上限：右半丢弃（有界）。 */
+            continue;
+        }
+        {
+            XTextControlFormatSpan right;
+            right.start = pos + n;
+            right.len = end - pos;
+            right.pointSize = s->pointSize;
+            right.weight = s->weight;
+            right.italic = s->italic;
+            right.underline = s->underline;
+            /* [B6 2026-12-07] 切分右半必须逐字段复制新属性（颜色 has 位 +
+               ARGB / 删除线 / 上划线）——只拷旧字段会让右半丢掉颜色与
+               两线，段内插入把后半段格式吞掉。 */
+            right.foregroundSet = s->foregroundSet;
+            right.foreground = s->foreground;
+            right.backgroundSet = s->backgroundSet;
+            right.background = s->background;
+            right.strikeOut = s->strikeOut;
+            right.overline = s->overline;
+            right.family = s->family ? xtc_strdupN(s->family, -1) : NULL;
+            if (s->family && !right.family) {
+                s->len = pos - s->start;
+                continue;
+            }
+            s->len = pos - s->start;
+            if (self->m_formatSpanCount >= self->m_formatSpanCap) {
+                int newCap = self->m_formatSpanCap > 0
+                                 ? self->m_formatSpanCap * 2
+                                 : 8;
+                XTextControlFormatSpan* grown =
+                    (XTextControlFormatSpan*)XRealloc_System(
+                        self->m_formatSpans,
+                        (size_t)newCap * sizeof(XTextControlFormatSpan));
+                if (!grown) {
+                    if (right.family) XFree_System(right.family);
+                    continue;
+                }
+                self->m_formatSpans = grown;
+                self->m_formatSpanCap = newCap;
+            }
+            XMemmove(&self->m_formatSpans[i + 2],
+                     &self->m_formatSpans[i + 1],
+                     (size_t)(self->m_formatSpanCount - i - 1) *
+                         sizeof(XTextControlFormatSpan));
+            self->m_formatSpans[i + 1] = right;
+            ++self->m_formatSpanCount;
+            ++i; /* 跳过新段（其右侧已随原段检查）。 */
+        }
+    }
+}
+
+/**
+ * @brief      删除区间 [pos,pos+len) 的覆盖段裁剪/平移。
+ * @details    完全落在删除区内的段丢弃；删除区右侧的段左移 len；与删除区
+ *             相交的段保留左右幸存部分（同格式 ⇒ 合并为一段，区间
+ *             [start, end-len)）。被删区旧格式由撤销命令的段快照恢复
+ *             （xtc_commandCaptureRemovedSpans/xtc_formatSpansRestore，
+ *             SP-02B；本函数只做裁剪）。
+ */
+static void xtc_formatSpansTrimRemove(XTextControl* self, int pos, int len)
+{
+    int i;
+    int w = 0;
+    int end;
+    if (!self || len <= 0 || self->m_formatSpanCount <= 0) return;
+    end = pos + len;
+    for (i = 0; i < self->m_formatSpanCount; ++i) {
+        XTextControlFormatSpan cur = self->m_formatSpans[i];
+        int sEnd = cur.start + cur.len;
+        if (sEnd <= pos) {
+            self->m_formatSpans[w++] = cur;
+            continue;
+        }
+        if (cur.start >= end) {
+            cur.start -= len;
+            self->m_formatSpans[w++] = cur;
+            continue;
+        }
+        {
+            int newStart = cur.start < pos ? cur.start : pos;
+            int newEnd = sEnd > end ? sEnd - len : pos;
+            if (newEnd > newStart) {
+                cur.start = newStart;
+                cur.len = newEnd - newStart;
+                self->m_formatSpans[w++] = cur;
+            } else if (cur.family) {
+                XFree_System(cur.family);
+            }
+        }
+    }
+    self->m_formatSpanCount = w;
+}
+
+/**
+ * @brief      原始插入一段覆盖段（有序插入；不归一）。
+ * @details    段的所有权（family 堆串）随值转入数组；容量不足倍增；达到
+ *             段表上限/分配失败时释放 family 并返回 false（有界，不崩）。
+ *             调用方批量插入后统一 xtc_formatSpanNormalize。
+ */
+static bool xtc_formatSpansPushRaw(XTextControl* self,
+                                   XTextControlFormatSpan span)
+{
+    int i;
+    if (!self || span.len <= 0) {
+        if (span.family) XFree_System(span.family);
+        return false;
+    }
+    if (self->m_formatSpanCount >= XTC_FORMAT_SPAN_MAX) {
+        if (span.family) XFree_System(span.family);
+        return false;
+    }
+    if (self->m_formatSpanCount >= self->m_formatSpanCap) {
+        int newCap = self->m_formatSpanCap > 0 ? self->m_formatSpanCap * 2 : 8;
+        XTextControlFormatSpan* grown = (XTextControlFormatSpan*)XRealloc_System(
+            self->m_formatSpans,
+            (size_t)newCap * sizeof(XTextControlFormatSpan));
+        if (!grown) {
+            if (span.family) XFree_System(span.family);
+            return false;
+        }
+        self->m_formatSpans = grown;
+        self->m_formatSpanCap = newCap;
+    }
+    i = self->m_formatSpanCount;
+    while (i > 0 && self->m_formatSpans[i - 1].start > span.start) {
+        self->m_formatSpans[i] = self->m_formatSpans[i - 1];
+        --i;
+    }
+    self->m_formatSpans[i] = span;
+    ++self->m_formatSpanCount;
+    return true;
+}
+
+/**
+ * @brief      记录一段新插入文本的当前插入格式（族/号/字重/斜体/下划线/
+ *             前景/背景色/删除线/上划线）。
+ * @details    当前插入格式取 m_charFormatSpec（Qt cursor.charFormat() 的
+ *             本库承载）；所有属性都未设时**不记**（缺省格式 = 无覆盖，
+ *             避免为普通键入堆段）。字重/斜体/下划线/删除线/上划线按属性
+ *             「已设」记录：四线类三态（0=未设/1=显式关/2=显式开）——
+ *             Qt mergeCharFormat 只并已设键（qtextformat.cpp:942-965）；
+ *             前景/背景色同按 hasProperty 记录（Qt ForegroundBrush/
+ *             BackgroundBrush 属性，qtextformat.cpp:811-841）。
+ *             段按 start 有序插入后归一。
+ * @return     true = 新段已记录**且与基字体/正文色有可见差异**（调用方
+ *             需失效布局：行盒/行宽可能变）；仅记录但视觉同基字体/正文色
+ *             时返回 false（键入走 rawInsert 的增量布局即可，不整篇重排）。
+ */
+static bool xtc_formatSpansAddInsert(XTextControl* self, int pos, int len)
+{
+    const char* family;
+    const char* baseFamily;
+    double ps;
+    bool hasWeight;
+    bool hasItalic;
+    bool hasUnderline;
+    bool hasStrikeOut;
+    bool hasOverline;
+    bool hasForeground;
+    bool hasBackground;
+    bool visual = false;
+    int baseWeight;
+    int basePixel;
+    int basePoint;
+    bool baseItalic;
+    bool baseUnderline;
+    bool baseStrikeOut;
+    bool baseOverline;
+    XTextControlFormatSpan span;
+    if (!self || len <= 0) return false;
+    if (pos < 0) pos = 0;
+    family = XTextCharFormat_fontFamily(&self->m_charFormatSpec);
+    ps = XTextCharFormat_fontPointSize(&self->m_charFormatSpec);
+    hasWeight = XTextFormat_hasProperty(&self->m_charFormatSpec,
+                                        XTextFormatProperty_FontWeight);
+    hasItalic = XTextFormat_hasProperty(&self->m_charFormatSpec,
+                                        XTextFormatProperty_FontItalic);
+    hasUnderline =
+        XTextFormat_hasProperty(&self->m_charFormatSpec,
+                                XTextFormatProperty_TextUnderlineStyle) ||
+        XTextFormat_hasProperty(&self->m_charFormatSpec,
+                                XTextFormatProperty_FontUnderline);
+    /* [B6 2026-12-07] 删除线/上划线按 Qt 属性键 FontStrikeOut(0x2007)/
+       FontOverline(0x2006) 的「已设」记录（qtextformat.cpp:1655-1695 的
+       setFontStrikeOut/setFontOverline 即 setProperty(bool)）。 */
+    hasStrikeOut = XTextFormat_hasProperty(&self->m_charFormatSpec,
+                                           XTextFormatProperty_FontStrikeOut);
+    hasOverline = XTextFormat_hasProperty(&self->m_charFormatSpec,
+                                          XTextFormatProperty_FontOverline);
+    /* [B6] 前景/背景色按 ForegroundBrush/BackgroundBrush 属性「已设」
+       记录；颜色本身可为 0（透明黑）——has 位是唯一「设没设」判据。 */
+    hasForeground = XTextFormat_hasProperty(
+        &self->m_charFormatSpec, XTextFormatProperty_ForegroundBrush);
+    hasBackground = XTextFormat_hasProperty(
+        &self->m_charFormatSpec, XTextFormatProperty_BackgroundBrush);
+    /* 缺省值（Normal/关）且基字体同为缺省 ⇒ 不记段（避免 setPlainText 后
+       的「显式 Normal/关」把每个普通键入都堆成段）；非缺省值即使与基
+       字体相同也记（壳 setFontWeight/setItalic 会同步改编辑器基字体，
+       只有记段才能让键入字符在基字体回退后仍保持格式——Qt 片段格式的
+       独立承载）。显式关（false/400）只在基字体为开/粗时记（用于覆盖）。 */
+    baseWeight = XFont_weight(&self->m_font);
+    baseItalic = XFont_italic(&self->m_font);
+    baseUnderline = XFont_underline(&self->m_font);
+    baseStrikeOut = XFont_strikeOut(&self->m_font);
+    baseOverline = XFont_overline(&self->m_font);
+    baseFamily = XFont_family(&self->m_font);
+    basePixel = XFont_pixelSize(&self->m_font);
+    basePoint = XFont_pointSize(&self->m_font);
+    XMemset(&span, 0, sizeof(span));
+    span.start = pos;
+    span.len = len;
+    span.pointSize = ps;
+    if (hasWeight) {
+        int w = XTextCharFormat_fontWeight(&self->m_charFormatSpec);
+        if (w != (int)XFont_Normal || baseWeight != (int)XFont_Normal)
+            span.weight = w;
+        if (span.weight > 0 && span.weight != baseWeight) visual = true;
+    }
+    if (hasItalic) {
+        bool v = XTextCharFormat_fontItalic(&self->m_charFormatSpec);
+        if (v || baseItalic) span.italic = v ? 2 : 1;
+        if (span.italic && (span.italic == 2) != baseItalic) visual = true;
+    }
+    if (hasUnderline) {
+        bool v = XTextCharFormat_fontUnderline(&self->m_charFormatSpec);
+        if (v || baseUnderline) span.underline = v ? 2 : 1;
+        if (span.underline && (span.underline == 2) != baseUnderline)
+            visual = true;
+    }
+    /* [B6] 删除线/上划线：三态口径与斜体/下划线相同（基字体为开时的
+       显式关也要记，用于覆盖）。 */
+    if (hasStrikeOut) {
+        bool v = XTextCharFormat_fontStrikeOut(&self->m_charFormatSpec);
+        if (v || baseStrikeOut) span.strikeOut = v ? 2 : 1;
+        if (span.strikeOut && (span.strikeOut == 2) != baseStrikeOut)
+            visual = true;
+    }
+    if (hasOverline) {
+        bool v = XTextCharFormat_fontOverline(&self->m_charFormatSpec);
+        if (v || baseOverline) span.overline = v ? 2 : 1;
+        if (span.overline && (span.overline == 2) != baseOverline)
+            visual = true;
+    }
+    /* [B6] 前景/背景色：设了就记（颜色与正文色相同时不标 visual——
+       墨迹像素与改前一致时不必整篇重排，段仍记录以承载「已设」语义）。 */
+    if (hasForeground) {
+        span.foregroundSet = 1;
+        span.foreground = XTextCharFormat_foreground(&self->m_charFormatSpec);
+        /* 正文绘制色：文本色覆盖（m_textColorOverride）优先，回落调色板
+           Text（与 xtc_drawRun 的 color 入参同源）。裁剪调色板档
+           （XPALETTE_ON=0）时调色板无角色枚举 ⇒ 直接取黑色回退值
+           （与 xtc_paletteColor 的裁剪回退同值）。 */
+        {
+            uint32_t baseFg = self->m_textColorOverride;
+#if XPALETTE_ON
+            if (!baseFg)
+                baseFg = xtc_paletteColor(self, XPaletteColorRole_Text);
+#endif
+            if (!baseFg) baseFg = 0xFF000000u;
+            if (span.foreground != baseFg) visual = true;
+        }
+    }
+    if (hasBackground) {
+        span.backgroundSet = 1;
+        span.background = XTextCharFormat_background(&self->m_charFormatSpec);
+        /* 背景色只要「已设」就是新像素（改前该区无段级底色）；透明。
+           色（alpha=0）同样参与判定——有段即走段级铺底。 */
+        visual = true;
+    }
+    if ((!family || !family[0]) && span.pointSize <= 0.0 &&
+        span.weight == 0 && span.italic == 0 && span.underline == 0 &&
+        span.strikeOut == 0 && span.overline == 0 && !span.foregroundSet &&
+        !span.backgroundSet)
+        return false; /* 缺省格式/与基字体无差异：不覆盖。 */
+    if (family && family[0]) {
+        span.family = xtc_strdupN(family, -1);
+        if (!span.family) return false;
+        if (!baseFamily || XStrcmp(baseFamily, family) != 0) visual = true;
+    }
+    if (span.pointSize > 0.0) {
+        int psInt = (int)(span.pointSize + 0.5);
+        bool sameSize;
+        if (psInt < 1) psInt = 1;
+        sameSize = basePixel > 0
+                       ? (basePixel == XPainter_fontPixelSize(psInt))
+                       : (basePoint == psInt);
+        if (!sameSize) visual = true;
+    }
+    if (!xtc_formatSpansPushRaw(self, span)) return false;
+    xtc_formatSpanNormalize(self);
+    return visual;
+}
+
+/**
+ * @brief      截取 [pos,pos+len) 区间内的覆盖段快照（相对区间起点）。
+ * @details    与区间相交的段只保留交集 [max(start,pos), min(end,pos+len))
+ *             并平移到相对坐标；族名堆拷贝（调用方 xtc_commandSpansFree
+ *             释放）。用于撤销命令保存被删/被插区间的格式段——Qt 撤销项
+ *             携带片段格式（qtextdocument_p.cpp 的 undo 命令按 format 重放
+ *             insert），本子集以段快照等价承载。
+ * @return     快照数组（拥有；无段或失败 NULL）；*outCount 为段数。
+ */
+static XTextControlFormatSpan* xtc_formatSpansSnapshotRange(
+    const XTextControl* self, int pos, int len, int* outCount)
+{
+    XTextControlFormatSpan* arr;
+    int i;
+    int n = 0;
+    int end;
+    if (outCount) *outCount = 0;
+    if (!self || len <= 0 || self->m_formatSpanCount <= 0) return NULL;
+    end = pos + len;
+    arr = (XTextControlFormatSpan*)XMalloc_System(
+        (size_t)self->m_formatSpanCount * sizeof(XTextControlFormatSpan));
+    if (!arr) return NULL;
+    for (i = 0; i < self->m_formatSpanCount; ++i) {
+        const XTextControlFormatSpan* s = &self->m_formatSpans[i];
+        int sEnd = s->start + s->len;
+        int from = s->start > pos ? s->start : pos;
+        int to = sEnd < end ? sEnd : end;
+        if (to <= from) continue;
+        XMemset(&arr[n], 0, sizeof(arr[n]));
+        arr[n].start = from - pos;
+        arr[n].len = to - from;
+        arr[n].pointSize = s->pointSize;
+        arr[n].weight = s->weight;
+        arr[n].italic = s->italic;
+        arr[n].underline = s->underline;
+        /* [B6 2026-12-07] 快照逐字段含新属性：撤销/重做按快照重建段，
+           漏拷会让「撤销后段回退」丢颜色与删除线/上划线。 */
+        arr[n].foregroundSet = s->foregroundSet;
+        arr[n].foreground = s->foreground;
+        arr[n].backgroundSet = s->backgroundSet;
+        arr[n].background = s->background;
+        arr[n].strikeOut = s->strikeOut;
+        arr[n].overline = s->overline;
+        if (s->family) {
+            arr[n].family = xtc_strdupN(s->family, -1);
+            if (!arr[n].family) continue;
+        }
+        ++n;
+    }
+    if (n == 0) {
+        XFree_System(arr);
+        return NULL;
+    }
+    if (outCount) *outCount = n;
+    return arr;
+}
+
+/** @brief 把相对区间快照按 pos 平移回文档并合入段表（重放插入后调用）。 */
+static void xtc_formatSpansRestore(XTextControl* self, int pos,
+                                   const XTextControlFormatSpan* spans,
+                                   int count)
+{
+    int i;
+    if (!self || !spans || count <= 0) return;
+    for (i = 0; i < count; ++i) {
+        XTextControlFormatSpan span = spans[i];
+        span.start = pos + spans[i].start;
+        span.family = spans[i].family ? xtc_strdupN(spans[i].family, -1) : NULL;
+        if (spans[i].family && !span.family) continue;
+        if (!xtc_formatSpansPushRaw(self, span)) break;
+    }
+    xtc_formatSpanNormalize(self);
+}
+
+/** @brief 释放一段快照数组（命令清理/替换用）。 */
+static void xtc_commandSpansFree(XTextControlFormatSpan* spans, int count)
+{
+    int i;
+    if (!spans) return;
+    for (i = 0; i < count; ++i) {
+        if (spans[i].family) XFree_System(spans[i].family);
+    }
+    XFree_System(spans);
+}
+
+/**
+ * @brief      把刚记录的插入命令的覆盖段快照存进命令（插入完成后调用）。
+ * @details    命令的插入区间 = [pos, pos+strlen(inserted))；快照取该区间
+ *             当前段（含键入时新增的段）。重做重放插入时据此重建段（Qt
+ *             撤销项携带片段格式，qtextdocument_p.cpp 的 undo 命令重放
+ *             insert 时按 format 恢复）。
+ */
+static void xtc_commandCaptureInsertedSpans(XTextControl* self, int cmdIndex)
+{
+    XTextControlUndoCommand* cmd;
+    int count = 0;
+    int len;
+    if (!self || cmdIndex < 0 || cmdIndex >= self->m_undoCount) return;
+    cmd = &self->m_undoStack[cmdIndex];
+    if (!cmd->inserted) return;
+    len = (int)XStrlen(cmd->inserted);
+    if (len <= 0) return;
+    if (cmd->insertedSpans) {
+        xtc_commandSpansFree(cmd->insertedSpans, cmd->insertedSpanCount);
+        cmd->insertedSpans = NULL;
+        cmd->insertedSpanCount = 0;
+    }
+    cmd->insertedSpans =
+        xtc_formatSpansSnapshotRange(self, cmd->pos, len, &count);
+    cmd->insertedSpanCount = count;
+}
+
+/**
+ * @brief      从镜像文档片段生成编辑区覆盖段（setHtml/setDocument/
+ *             setMarkdown 的既有文档片段路径）。
+ * @details    Qt 的字符格式存在文档片段上（QTextCharFormat 随
+ *             QTextFragment 承载，qtextdocument.cpp 的 fragment 模型）；
+ *             setHtml/文档既有的粗体/斜体/下划线/字号/族在编辑区同样按
+ *             片段渲染。本控制器以镜像文档 m_textDoc 为格式事实源：逐块
+ *             逐片段按「UTF-8 字节 + 块间 '\n'」累计绝对位置，把片段的
+ *             族/号/粗体/斜体/下划线落到段表（粗体落 QFont 权重
+ *             XFont_Bold；斜体/下划线按显式开落三态 2）。图片片段在
+ *             toPlainText 中占 U+FFFC（3 字节，qtextdocument.cpp:1204-1219
+ *             的口径），位置推进同宽。所有段插入后统一归一、布局失效。
+ * @param      self 控制器；无镜像文档时清空段表后返回。
+ */
+/**
+ * @brief      片段 UTF-8 文本在 toPlainText 归一后的字节长。
+ * @details    编辑行模型取自 XTextDocument_toPlainText，后者按 Qt 口径
+ *             归一（qtextdocument.cpp:1230-1257 / xtd_plainTextNormalize，
+ *             XTextDocument.c:1409-1437）：NBSP(U+00A0, 2B)→空格(1B)、
+ *             U+2028/U+2029(3B)→'\n'(1B)、U+FDD0/FDD1(3B)→'\n'(1B)。
+ *             段位置必须按归一后的字节累计，否则 NBSP/U+2028 会让后续段
+ *             整体右移落到错误字符（setHtml 的纯文本门槛比较的是归一后
+ *             文本，恰好会放行这类输入）。非法/截断序列按原字节长计。
+ */
+static int xtc_plainByteLenOf(const char* u8)
+{
+    const unsigned char* p = (const unsigned char*)u8;
+    int remain = u8 ? (int)XStrlen(u8) : 0;
+    int n = 0;
+    while (remain > 0) {
+        if (remain >= 2 && p[0] == 0xC2 && p[1] == 0xA0) {
+            n += 1;
+            p += 2;
+            remain -= 2;
+        } else if (remain >= 3 && p[0] == 0xE2 && p[1] == 0x80 &&
+                   (p[2] == 0xA8 || p[2] == 0xA9)) {
+            n += 1;
+            p += 3;
+            remain -= 3;
+        } else if (remain >= 3 && p[0] == 0xEF && p[1] == 0xB7 &&
+                   (p[2] == 0x90 || p[2] == 0x91)) {
+            n += 1;
+            p += 3;
+            remain -= 3;
+        } else {
+            int seq = XTextUtf8_seqLen((const char*)p, remain);
+            if (seq <= 0) seq = 1;
+            n += seq;
+            p += seq;
+            remain -= seq;
+        }
+    }
+    return n;
+}
+
+static void xtc_formatSpansFromDocument(XTextControl* self)
+{
+    int blockCount;
+    int bi;
+    int pos = 0;
+    if (!self) return;
+    xtc_formatSpansClear(self);
+    if (!self->m_textDoc) return;
+    blockCount = XTextDocument_blockCount(self->m_textDoc);
+    for (bi = 0; bi < blockCount; ++bi) {
+        int fragCount = XTextDocument_fragmentCount(self->m_textDoc, bi);
+        int fi;
+        for (fi = 0; fi < fragCount; ++fi) {
+            const XTDFragment* frag =
+                XTextDocument_fragment(self->m_textDoc, bi, fi);
+            const XTDCharFormat* fmt;
+            const char* u8 = NULL;
+            const char* family = NULL;
+            int flen;
+            int weight = 0;
+            int italic = 0;
+            int underline = 0;
+            int strikeOut = 0;
+            int overline = 0;
+            int foregroundSet = 0;
+            uint32_t foreground = 0u;
+            int backgroundSet = 0;
+            uint32_t background = 0u;
+            double ps;
+            if (!frag) continue;
+            fmt = &frag->fmt;
+            if (frag->image) {
+                flen = 3; /* U+FFFC（EF BF BC）：toPlainText 图片占位。 */
+            } else if (frag->text) {
+                u8 = XString_toUtf8(frag->text);
+                /* 按 toPlainText 归一后的字节长累计（NBSP/U+2028 等会缩短，
+                   直接数原始 fragment 字节会把后续段整体右移）。 */
+                flen = u8 ? xtc_plainByteLenOf(u8) : 0;
+            } else {
+                flen = 0;
+            }
+            if (flen <= 0) continue;
+            if (fmt->fontFamily) {
+                const char* f = XString_toUtf8(fmt->fontFamily);
+                if (f && f[0]) family = f;
+            }
+            ps = (double)fmt->fontPointSize;
+            if (fmt->bold) weight = (int)XFont_Bold; /* QFont::Bold=700。 */
+            if (fmt->italic) italic = 2;
+            if (fmt->underline) underline = 2;
+            /* [B6 2026-12-07] HTML 片段的删除线/上划线/前景/背景同样派生
+               （<s>/<del> 落 strikeOut、CSS color 落 fgColor、
+               background-color 落 bgColor；解析点在 XTextDocument.c:
+               2160-2201 的 xtd_applyCssDeclarations/xtd_applyCssTextDecoration）。
+               fgColor/bgColor 的 0 = 「未设」口径与 XTDFragment 一致
+               （XTextDocument.h:161-162）。 */
+            if (fmt->strikeOut) strikeOut = 2;
+            if (fmt->overline) overline = 2;
+            if (fmt->fgColor) {
+                foregroundSet = 1;
+                foreground = fmt->fgColor;
+            }
+            if (fmt->bgColor) {
+                backgroundSet = 1;
+                background = fmt->bgColor;
+            }
+            if (family || ps > 0.0 || weight > 0 || italic || underline ||
+                strikeOut || overline || foregroundSet || backgroundSet) {
+                XTextControlFormatSpan span;
+                XMemset(&span, 0, sizeof(span));
+                span.start = pos;
+                span.len = flen;
+                span.pointSize = ps;
+                span.weight = weight;
+                span.italic = italic;
+                span.underline = underline;
+                span.strikeOut = strikeOut;
+                span.overline = overline;
+                span.foregroundSet = foregroundSet;
+                span.foreground = foreground;
+                span.backgroundSet = backgroundSet;
+                span.background = background;
+                if (family) {
+                    span.family = xtc_strdupN(family, -1);
+                    if (!span.family) {
+                        pos += flen;
+                        continue;
+                    }
+                }
+                if (!xtc_formatSpansPushRaw(self, span)) {
+                    pos += flen;
+                    continue;
+                }
+            }
+            pos += flen;
+        }
+        if (bi + 1 < blockCount) pos += 1; /* 块间 '\n'（toPlainText 同口径）。 */
+    }
+    /* fail-closed：累计位置必须等于编辑行模型纯文本长度（toPlainText 与
+       片段字节在归一/图片占位上完全对齐）；不等则清空段，宁可无格式也
+       不把段贴到错误字符。 */
+    {
+        char* lineText = XTextControl_toPlainText(self);
+        if (lineText) {
+            int expect = (int)XStrlen(lineText);
+            XFree_System(lineText);
+            if (pos != expect) {
+                xtc_formatSpansClear(self);
+                xtc_invalidateLayout(self);
+                return;
+            }
+        }
+    }
+    xtc_formatSpanNormalize(self);
+    xtc_invalidateLayout(self);
+    /* 段字号可增高行盒：resetDocument 已在派生段之前发过一次基行高尺寸，
+       这里补发派生后的真实文档尺寸（竖向滚动范围/内容高度消费端，
+       XPlainTextEdit.c:656-676 直接采用信号里的 size）。 */
+    {
+        XSize size = XTextControl_size(self);
+        xtc_emitSize(self, XTextControl_documentSizeChanged_signal, &size);
+    }
+}
+
+/**
+ * @brief      把刚记录的删除命令的覆盖段快照存进命令（删除前调用）。
+ * @details    必须在 xtc_rawRemove 之前取**本次**删除区 [newPos,newPos+
+ *             newLen) 的快照（删除后段已被裁剪）；若 xtc_recordCommand
+ *             已把本次删除并入上一条（连续退格/Delete），不能按合并区间
+ *             在当前文档重取（上一次删除已使文本左移 ⇒ 会取到幸存后文），
+ *             改为按合并方向拼接「旧快照 + 本次快照」。撤销重放插入时
+ *             据此恢复被删区旧格式。
+ */
+static void xtc_commandCaptureRemovedSpans(XTextControl* self, int cmdIndex,
+                                           int newPos, int newLen)
+{
+    XTextControlUndoCommand* cmd;
+    XTextControlFormatSpan* fresh = NULL;
+    int freshCount = 0;
+    int cmdLen;
+    int prevLen;
+    if (!self || cmdIndex < 0 || cmdIndex >= self->m_undoCount ||
+        newLen <= 0)
+        return;
+    cmd = &self->m_undoStack[cmdIndex];
+    if (!cmd->removed) return;
+    /* 本次删除区（尚未执行 rawRemove，当前文档仍含被删字节）先取快照。 */
+    fresh = xtc_formatSpansSnapshotRange(self, newPos, newLen, &freshCount);
+    cmdLen = (int)XStrlen(cmd->removed);
+    if (cmdLen <= newLen) {
+        /* 新命令（未合并）：直接替换。 */
+        if (cmd->removedSpans)
+            xtc_commandSpansFree(cmd->removedSpans, cmd->removedSpanCount);
+        cmd->removedSpans = fresh;
+        cmd->removedSpanCount = freshCount;
+        return;
+    }
+    /* 合并命令（xtc_recordCommand 把连续删除并进上一条）：上一次删除已
+       执行、其文本已左移，不能再按合并区间在当前文档重取（会取到幸存
+       后文 ⇒ 格式搬错）。按合并方向拼接两段快照：
+       - 退格（新删在左）：cmd->pos == newPos，旧快照右移 newLen；
+       - Delete（新删在右）：cmd->pos + prevLen == newPos，新快照右移
+         prevLen。 */
+    prevLen = cmdLen - newLen;
+    {
+        XTextControlFormatSpan* old = cmd->removedSpans;
+        int oldCount = cmd->removedSpanCount;
+        int total;
+        int shiftOld = -1;
+        int shiftNew = -1;
+        XTextControlFormatSpan* merged = NULL;
+        if (!old) oldCount = 0; /* 防御：计数与指针不一致时不越界。 */
+        if (!fresh) freshCount = 0;
+        total = oldCount + freshCount;
+        if (cmd->pos == newPos) {
+            shiftNew = 0;
+            shiftOld = newLen;
+        } else if (cmd->pos + prevLen == newPos) {
+            shiftOld = 0;
+            shiftNew = prevLen;
+        }
+        if (shiftOld >= 0 && total > 0)
+            merged = (XTextControlFormatSpan*)XMalloc_System(
+                (size_t)total * sizeof(XTextControlFormatSpan));
+        if (merged) {
+            int w = 0;
+            int i;
+            for (i = 0; i < oldCount; ++i) {
+                merged[w] = old[i];
+                merged[w].start = old[i].start + shiftOld;
+                ++w;
+            }
+            for (i = 0; i < freshCount; ++i) {
+                merged[w] = fresh[i];
+                merged[w].start = fresh[i].start + shiftNew;
+                ++w;
+            }
+            /* 族名指针已随值搬进 merged：只释放数组壳，不释放字符串。 */
+            if (old) XFree_System(old);
+            if (fresh) XFree_System(fresh);
+            cmd->removedSpans = merged;
+            cmd->removedSpanCount = w;
+            return;
+        }
+        /* 回退（OOM/方向异常）：按合并区间当前文档重取（旧行为）。 */
+        if (old) xtc_commandSpansFree(old, oldCount);
+        if (fresh) xtc_commandSpansFree(fresh, freshCount);
+        {
+            int count = 0;
+            cmd->removedSpans = xtc_formatSpansSnapshotRange(
+                self, cmd->pos, cmdLen, &count);
+            cmd->removedSpanCount = count;
+        }
+    }
+}
+
+/**
+ * @brief      以覆盖段族/号覆盖基字体，构造段内绘制/度量字体（调用方
+ *             XClassDeinit 释放）。
+ * @details    族名走 XFont_setFamily；字号同时置点值与像素值——像素值经
+ *             框架唯一 pt→px 换算 XPainter_fontPixelSize（与 painter 的
+ *             兜底同源，XPainter.c:12256-12274），保证点阵/轮廓两条渲染
+ *             链都按新字号缩放。SP-02B：字重/斜体/下划线按 Qt
+ *             QTextCharFormat::fontWeight/fontItalic/fontUnderline 的语义
+ *             落 XFont（权重 0=未设不覆盖；斜体/下划线三态 1=显式关、
+ *             2=显式开；对齐 qtextformat.cpp:942-965 只并已设键）。
+ *             [B6 2026-12-07] 删除线/上划线同三态落 XFont 标志
+ *             （XFont_setStrikeOut/XFont_setOverline）；前景/背景色不落
+ *             XFont（颜色不是字体属性），由 xtc_drawRun 按段消费。
+ */
+static void xtc_formatFontFromSpan(const XTextControl* self,
+                                   const XTextControlFormatSpan* span,
+                                   XFont* out)
+{
+    XFont_init(out);
+    if (!self) return;
+    XClassCopy(out, &self->m_font);
+    if (span->family && span->family[0])
+        XFont_setFamily(out, span->family);
+    if (span->pointSize > 0.0) {
+        int ps = (int)(span->pointSize + 0.5);
+        if (ps < 1) ps = 1;
+        XFont_setPointSize(out, ps);
+        XFont_setPixelSize(out, XPainter_fontPixelSize(ps));
+    }
+    if (span->weight > 0) XFont_setWeight(out, span->weight);
+    if (span->italic) XFont_setItalic(out, span->italic == 2);
+    if (span->underline) XFont_setUnderline(out, span->underline == 2);
+    /* [B6] 删除线/上划线三态落字体标志（1=显式关、2=显式开）。 */
+    if (span->strikeOut) XFont_setStrikeOut(out, span->strikeOut == 2);
+    if (span->overline) XFont_setOverline(out, span->overline == 2);
+}
+
+/**
+ * @brief      可视行 [from,to) 内覆盖段字体的最大 ascent/descent。
+ * @details    SP-02B 行盒增高：逐码点取覆盖段字体（与绘制/度量同一
+ *             xtc_formatSpanAt 定位），把段字体的 ascent/descent 并入
+ *             输出最大值。Qt 的 QTextLine 行高由行内各 item 字体度量取
+ *             最大值（qtextlayout.cpp:1942-1965 的 ascent/descent 链），
+ *             本函数是该口径的整行扫描等价式。
+ * @param      ioAscent/ioDescent 入=基字体度量，出=并入段字体后的最大值。
+ */
+static void xtc_formatRowMetrics(const XTextControl* self, int line,
+                                 const char* text, int from, int to,
+                                 int* ioAscent, int* ioDescent)
+{
+    const XTextControlFormatSpan* cur = NULL;
+    XFont segFont;
+    bool segOwned = false;
+    int off = from;
+    if (!self || !text || !ioAscent || !ioDescent || to <= from) return;
+    while (off < to) {
+        int seq = XTextUtf8_seqLen(text + off, to - off);
+        const XTextControlFormatSpan* s = xtc_formatSpanAt(
+            self, xtc_formatDocPosForVisualByte(self, line, off));
+        if (s != cur) {
+            if (segOwned) {
+                XClassDeinit((XClass*)&segFont);
+                segOwned = false;
+            }
+            if (s) {
+                int a;
+                int d;
+                xtc_formatFontFromSpan(self, s, &segFont);
+                segOwned = true;
+                a = XPainter_textAscent(&segFont);
+                d = XPainter_textDescent(&segFont);
+                if (a > *ioAscent) *ioAscent = a;
+                if (d > *ioDescent) *ioDescent = d;
+            }
+            cur = s;
+        }
+        off += seq > 0 ? seq : 1;
+    }
+    if (segOwned) XClassDeinit((XClass*)&segFont);
+}
+
+/** @brief 逻辑行视觉字节 → 文档绝对位置（preedit 区间归并到插入点）。 */
+static int xtc_formatDocPosForVisualByte(const XTextControl* self, int line,
+                                         int vcol)
+{
+    int docCol = xtc_visualColToDocCol(self, line, vcol);
+    return xtc_lineColToPos(self, line, docCol);
+}
+
+/** @brief 文档绝对位置 → 逻辑行视觉字节（preedit 之后的文档列后移）。 */
+static int xtc_formatVisualByteForDocPos(const XTextControl* self, int line,
+                                         int docPos)
+{
+    int lineStart = xtc_lineColToPos(self, line, 0);
+    int docCol = docPos - lineStart;
+    int lineLen = xtc_lineLen(self, line);
+    if (docCol < 0) docCol = 0;
+    if (docCol > lineLen) docCol = lineLen;
+    return xtc_docColToVisualCol(self, line, docCol);
+}
+
+/**
+ * @brief      视觉文本区间 [from,to) 的像素宽（按覆盖段切分字体）。
+ * @details    与绘制推进同源：段内用段字体整段测宽（XPainter_textWidthRange
+ *             对同字体逐码点累加），无覆盖区沿用调用方基字体。被段边界
+ *             切开的区间在下一轮继续，保证 x/xEnd 同一度量源。
+ */
+static int xtc_formatWidthRange(const XTextControl* self, int line,
+                                const XFont* base, const char* text,
+                                int from, int to)
+{
+    int x = 0;
+    int off = from;
+    if (!self || !text || to <= from) return 0;
+    while (off < to) {
+        const XTextControlFormatSpan* s =
+            xtc_formatSpanAt(self, xtc_formatDocPosForVisualByte(self, line, off));
+        if (!s) {
+            int seq = XTextUtf8_seqLen(text + off, to - off);
+            int w = XPainter_textWidthRange(base, text, off, off + seq);
+            x += w > 0 ? w : 0;
+            off += seq > 0 ? seq : 1;
+            continue;
+        }
+        {
+            int segEnd = xtc_formatVisualByteForDocPos(
+                self, line, s->start + s->len);
+            XFont f;
+            if (segEnd <= off || segEnd > to) segEnd = to;
+            xtc_formatFontFromSpan(self, s, &f);
+            {
+                int w = XPainter_textWidthRange(&f, text, off, segEnd);
+                x += w > 0 ? w : 0;
+            }
+            XClassDeinit((XClass*)&f);
+            off = segEnd;
+        }
+    }
+    return x;
+}
+
+/** @brief 单码点 advance（按覆盖段切分字体；off 处开始）。 */
+static int xtc_formatGlyphAdvance(const XTextControl* self, int line,
+                                  const XFont* base, const char* text,
+                                  int off, int end)
+{
+    const XTextControlFormatSpan* s;
+    int seq;
+    int w;
+    if (!self || !text || off < 0 || off >= end) return 0;
+    seq = XTextUtf8_seqLen(text + off, end - off);
+    s = xtc_formatSpanAt(self, xtc_formatDocPosForVisualByte(self, line, off));
+    if (s) {
+        XFont f;
+        xtc_formatFontFromSpan(self, s, &f);
+        w = XPainter_textWidthRange(&f, text, off, off + seq);
+        XClassDeinit((XClass*)&f);
+    } else {
+        w = XPainter_textWidthRange(base, text, off, off + seq);
+    }
+    return w > 0 ? w : 0;
+}
+
+/** @brief 单码点 advance（按**文档绝对位置**取覆盖段；覆盖模式度量用）。 */
+static int xtc_formatDocGlyphAdvance(const XTextControl* self, int docPos,
+                                     const XFont* base, const char* text,
+                                     int off, int end)
+{
+    const XTextControlFormatSpan* s;
+    int seq;
+    int w;
+    if (!self || !text || off < 0 || off >= end) return 0;
+    seq = XTextUtf8_seqLen(text + off, end - off);
+    s = xtc_formatSpanAt(self, docPos);
+    if (s) {
+        XFont f;
+        xtc_formatFontFromSpan(self, s, &f);
+        w = XPainter_textWidthRange(&f, text, off, off + seq);
+        XClassDeinit((XClass*)&f);
+    } else {
+        w = XPainter_textWidthRange(base, text, off, off + seq);
+    }
+    return w > 0 ? w : 0;
+}
+
+#endif /* XTEXTDOCUMENT_ON */
 
 /* ==================== 编辑管线（带撤销跟踪） ==================== */
 
@@ -1836,13 +3317,34 @@ static void xtc_editInsert(XTextControl* self, int pos, const char* utf8,
     int oldLineCount;
     int oldHeight;
     int useGroup;
+    int cmdIndex;
     if (!self || !utf8 || !utf8[0]) return;
     oldLineCount = self->m_lineCount;
     oldHeight = xtc_contentHeight(self); /* 对标 Qt：高度按可视行数。 */
     useGroup = group >= 0 ? group
                           : (self->m_editBlockDepth > 0 ? self->m_groupCounter : 0);
-    xtc_recordCommand(self, pos, NULL, utf8, useGroup);
+    cmdIndex = xtc_recordCommand(self, pos, NULL, utf8, useGroup);
     xtc_rawInsert(self, pos, utf8);
+#if XTEXTDOCUMENT_ON
+    /* [SP-02] 记录本次插入的当前插入格式（Qt insertText 取
+       cursor.charFormat，qtextcursor.cpp:1385-1390）：在插入成功后按
+       插入前文档长度钳位实际起点（插入长度 = UTF-8 字节数）。 */
+    {
+        int n = (int)XStrlen(utf8);
+        int oldTotal = xtc_documentLength(self) - n;
+        int addPos = pos;
+        if (addPos < 0) addPos = 0;
+        if (addPos > oldTotal) addPos = oldTotal;
+        /* [SP-02B] 段新增会改变行宽/行盒（字号/字重可影响折行与行高）
+           ⇒ 增量布局在 rawInsert 时尚未看到新段，须失效重排。 */
+        if (xtc_formatSpansAddInsert(self, addPos, n))
+            xtc_invalidateLayout(self);
+        /* [SP-02B] 把插入区间（含刚新增的段）快照进撤销命令：重做重放
+           插入时据此重建段（撤销时文本被删、段随裁剪消失）。 */
+        if (cmdIndex >= 0)
+            xtc_commandCaptureInsertedSpans(self, cmdIndex);
+    }
+#endif
     /* 编辑重置垂直列目标（对标 Qt：仅水平移动/点击/编辑重置）。 */
     self->m_goalCol = -1;
     xtc_afterContentsChanged(self, oldLineCount, oldHeight);
@@ -1857,6 +3359,7 @@ static void xtc_editRemove(XTextControl* self, int pos, int len, int group)
     int oldHeight;
     char* removed;
     int useGroup;
+    int cmdIndex;
     if (!self || len <= 0) return;
     if (pos + len > xtc_documentLength(self))
         len = xtc_documentLength(self) - pos;
@@ -1866,7 +3369,13 @@ static void xtc_editRemove(XTextControl* self, int pos, int len, int group)
     removed = xtc_getRange(self, pos, len);
     useGroup = group >= 0 ? group
                           : (self->m_editBlockDepth > 0 ? self->m_groupCounter : 0);
-    xtc_recordCommand(self, pos, removed, NULL, useGroup);
+    cmdIndex = xtc_recordCommand(self, pos, removed, NULL, useGroup);
+#if XTEXTDOCUMENT_ON
+    /* [SP-02B] 删除前保存被删区覆盖段快照：撤销重放插入时恢复旧格式
+       （Qt 撤销项携带片段格式；删除后段已被裁剪无法再取）。 */
+    if (cmdIndex >= 0)
+        xtc_commandCaptureRemovedSpans(self, cmdIndex, pos, len);
+#endif
     if (removed) XFree_System(removed);
     xtc_rawRemove(self, pos, len);
     /* 编辑重置垂直列目标（对标 Qt：仅水平移动/点击/编辑重置）。 */
@@ -2116,8 +3625,8 @@ static void xtc_extendWordwise(XTextControl* self, int suggestedPos, int mouseX)
         if (wsV < rowBase) wsV = rowBase;
         if (weV > rowBase + self->m_visualRows[row].len)
             weV = rowBase + self->m_visualRows[row].len;
-        wordStartX = XPainter_textWidthRange(&font, text, rowBase, wsV);
-        wordEndX = XPainter_textWidthRange(&font, text, rowBase, weV);
+        wordStartX = xtc_rowMeasureRange(self, line, &font, text, rowBase, wsV);
+        wordEndX = xtc_rowMeasureRange(self, line, &font, text, rowBase, weV);
         if (heap) XFree_System(heap);
     }
     /* 浅拷贝不拥有堆串:无需释放(所有权在 self->m_font)。 */
@@ -2728,7 +4237,7 @@ accepted:
     XEvent_accept((XEvent*)e);
     self->m_cursorOn = true;
     XTextControl_ensureCursorVisible(self);
-    xtc_notifyCharFormat(self);
+    xtc_updateCurrentCharFormat(self);
 }
 
 /* ==================== 链接（anchorAt / 激活） ==================== */
@@ -2759,20 +4268,13 @@ static void xtc_activateLinkUnderCursor(XTextControl* self)
     xtc_repaintOldAndNewSelection(self, self->m_cursorPosition,
                                   self->m_cursorPosition);
     /* openExternalLinks（P0-12，对标 QLabel/QTextBrowser 的同名开关）：
-       true 时交平台服务外开（XPlatformServices_openUrl_2）；
+       true 时交平台服务外开（XPlatformServices_openUrlOnce）；
        **打开失败（无桌面后端/内嵌平台恒 false）仍兜底发 linkActivated**，
        不静默丢信号。false 时直接发 linkActivated 由应用层决定。 */
     if (self->m_openExternalLinks) {
         bool opened = false;
 #if XPLATFORMINTEGRATION_ON
-        XPlatformServices* svc = XPlatformServices_create();
-        if (svc) {
-            opened = XPlatformServices_openUrl_2(svc, href);
-            /* 平台服务是**非 XClass 裸结构体**（无 vtable/m_is_heap 头），
-               走 XClass_delete_base 读越界堆标记后不释放 ⇒ 泄漏；
-               必须用 create 配对的 XPlatformServices_destroy。 */
-            XPlatformServices_destroy(svc);
-        }
+        opened = XPlatformServices_openUrlOnce(href);
 #endif /* XPLATFORMINTEGRATION_ON */
         if (opened) {
             XFree_System(href);
@@ -2996,10 +4498,13 @@ static void xtc_mousePressEvent(XTextControl* self, XMouseEvent* e)
     if (flags & (int)XTextControlInteraction_TextEditable) {
         XTextControl_ensureCursorVisible(self);
         xtc_notifyCursorPosition(self, oldPos);
-        xtc_notifyCharFormat(self);
+        xtc_updateCurrentCharFormat(self);
         xtc_notifySelection(self, false);
     } else {
         xtc_notifyCursorPosition(self, oldPos);
+        /* Qt 的 updateCurrentCharFormatAndSelection 不看可编辑位（只读/可选
+           文本的光标同样派生当前格式）⇒ 非编辑分支也派生一次。 */
+        xtc_updateCurrentCharFormat(self);
         xtc_notifySelection(self, false);
     }
     xtc_repaintOldAndNewSelection(self, oldPos, oldAnchor);
@@ -3684,12 +5189,14 @@ int XTextControl_hitTest(const XTextControl* self, const XPoint* point,
     int to;
     int off;
     int x;
+    int rowNatural;
     const XTextControlVisualRow* vr;
     if (!self || !point || self->m_lineCount <= 0) return -1;
     xtc_ensureLayout((XTextControl*)self);
     if (self->m_visualCount <= 0) return -1;
-    /* 对标 Qt hitTest：y 反查可视行（软换行行），x 反查行内列。 */
-    row = point->y / (self->m_lineHeight > 0 ? self->m_lineHeight : 1);
+    /* 对标 Qt hitTest：y 反查可视行（软换行行；SP-02B 逐行行盒可不同高，
+       按行顶 y 二分而非固定行高整除），x 反查行内列。 */
+    row = xtc_rowAtY(self, point->y);
     if (row < 0) row = 0;
     if (row >= self->m_visualCount) row = self->m_visualCount - 1;
     vr = &self->m_visualRows[row];
@@ -3710,9 +5217,8 @@ int XTextControl_hitTest(const XTextControl* self, const XPoint* point,
         if (x > 0 && to > base) {
             while (off < to) {
                 int seq = XTextUtf8_seqLen(text + off, to - off);
-                int w = XPainter_textWidthRange(&font, text, off, off + seq);
+                int w = xtc_rowMeasureGlyph(self, line, &font, text, off, to);
                 int gap = 0;
-                if (w < 0) w = 0;
                 /* 词距分摊：空白字胞吃进该空隙加分（justification 并入
                    空白字形 advance，与绘制推进同一口径）。 */
                 if (jc.active && off < jc.justifyEnd &&
@@ -3725,6 +5231,10 @@ int XTextControl_hitTest(const XTextControl* self, const XPoint* point,
                 off += seq;
             }
         }
+        /* SP-02：行自然宽按格式覆盖段重算（与上面逐码点 advance 同源），
+           供精确命中的右边界使用；必须在释放 preedit 视觉缓冲之前取。 */
+        rowNatural = xtc_rowMeasureRange(self, line, &font, text, vr->start,
+                                          vr->start + vr->len);
         if (heap) XFree_System(heap);
         /* 浅拷贝不拥有堆串:无需释放(所有权在 self->m_font)。 */
         if (accuracy == (int)XTextControlHitTestAccuracy_ExactHit) {
@@ -3732,7 +5242,7 @@ int XTextControl_hitTest(const XTextControl* self, const XPoint* point,
                justify 行渲染宽 = 自然行宽 + 分摊总量（Qt 命中同样接受
                撑宽后的 x：qtextlayout.cpp:3116 line.justified && x <
                line.width）。 */
-            int rowSpan = vr->width;
+            int rowSpan = rowNatural;
             if (jc.active)
                 rowSpan += xtc_justifyExtraAtCol(&jc, text, vr->start,
                                                  vr->start + vr->len);
@@ -3771,9 +5281,15 @@ XRect XTextControl_blockBoundingRect(const XTextControl* self, int line)
     rowsInBlock = rowEnd - row;
     if (rowsInBlock < 1) rowsInBlock = 1;
     width = self->m_textWidth;
-    XRect_init(&r, 0, row * self->m_lineHeight,
-               width > 0 ? width : 0x7FFFFFF0,
-               rowsInBlock * self->m_lineHeight);
+    /* [SP-02B] 条带高度 = 块内逐可视行行高之和（行盒随段字号增高）。 */
+    {
+        int y0 = xtc_rowYOf(self, row);
+        int y1 = rowEnd > row
+                     ? xtc_rowYOf(self, rowEnd - 1) +
+                           xtc_rowHeightOf(self, rowEnd - 1)
+                     : y0 + xtc_rowHeightOf(self, row);
+        XRect_init(&r, 0, y0, width > 0 ? width : 0x7FFFFFF0, y1 - y0);
+    }
     return r;
 }
 
@@ -3847,12 +5363,12 @@ XRect XTextControl_cursorRectAt(const XTextControl* self, int position)
     x = xtc_rowColX(self, vr, row, &font, vtext,
                     visualCol < vr->start ? vr->start : visualCol);
     if (self->m_overwriteMode && col < lineLen) {
-        int seq = XTextUtf8_seqLen(text + col, lineLen - col);
-        int adv = XPainter_textWidthRange(&font, text, col, col + seq);
+        int adv = xtc_rowMeasureDocGlyph(self, line, col, &font, text);
         /* justify 行：覆盖字胞为分摊空白时吃进该空隙分摊量（撑宽后的
            空白 advance，与绘制推进同源；经可视列定位，preedit splice
-           行同一几何）。 */
-        if (self->m_alignment & (int)XTextControlAlign_Justify) {
+           行同一几何）。对齐按所属逻辑行取（provider 优先）。 */
+        if (xtc_lineAlignmentOf(self, line) &
+            (int)XTextControlAlign_Justify) {
             XtcRowJustify jc = xtc_rowJustifyOf(self, vr, row, vtext);
             if (jc.active) {
                 int vcol = xtc_docColToVisualCol(self, line, col);
@@ -3867,9 +5383,10 @@ XRect XTextControl_cursorRectAt(const XTextControl* self, int position)
     }
     if (heap) XFree_System(heap);
     /* 浅拷贝不拥有堆串:无需释放(所有权在 self->m_font)。 */
-    XRect_init(&r, x, row * self->m_lineHeight,
+    /* [SP-02B] 光标条带取所在可视行行盒（大字号段行高更大，光标随之）。 */
+    XRect_init(&r, x, xtc_rowYOf(self, row),
                self->m_cursorWidth > 0 ? self->m_cursorWidth : 1,
-               self->m_lineHeight);
+               xtc_rowHeightOf(self, row));
     return r;
 }
 
@@ -3925,24 +5442,115 @@ static void xtc_boundsAdd(int* bounds, int* count, int value)
 }
 
 /** @brief 绘制一段文本（逐码点输出；返回结束 X）。
+ *  @param self  控制器（取格式覆盖段；NULL 时等效无覆盖）。
+ *  @param line  该段所属逻辑行（覆盖段的文档位置↔视觉字节换算用）。
+ *  @param suppressFg true=本段颜色由上层语义色决定（选区前景/链接色），
+ *         段前景色不覆盖——对齐 Qt prepareFormat 里 selection.format
+ *         在片段格式**之后** merge（qtextlayout.cpp:2723-2730）
+ *         ⇒ 选区前景优先于字符格式前景。
  *  @param jc  justify 分摊上下文（P0-26；inactive 时无加分）。
  *  @param gapBase 进段前已越过的可分摊空隙数（跨段累计，由调用方传入
- *         并在段后用 xtc_justifyGapsBefore 续算——分段边界不重置分摊）。 */
-static int xtc_drawRun(XPainter* painter, const XFont* font, const char* text,
+ *         并在段后用 xtc_justifyGapsBefore 续算——分段边界不重置分摊）。
+ *  @details  SP-02/SP-02B：段内按编辑态格式覆盖段切换绘制字体（族/号/
+ *           字重/斜体/下划线/删除线/上划线）与段级前景色——切换点
+ *           只在覆盖段边界发生一次（同段逐码点复用同一字体，避免逐字构造
+ *           字体）；度量与绘制都用当前字体（x/xEnd 同源）。无覆盖时与改前
+ *           逐字节一致（新属性全未设 ⇒ 走原单字体/原色/原下划线路径）。
+ *           [B6 2026-12-07] 删除线/上划线按段字体标志补画 1px 线，y 位置
+ *           与框架 drawText 的装饰线同源（XPainter.c 的
+ *           painterDrawStrikeOverline：删除线 baseline-ascent/2、上划线
+ *           baseline-ascent），Qt 同口径为 ascent/3 与 ascent+1
+ *           （qtextlayout.cpp:2848-2854）——本库取自身既有公式保持一致。
+ *           段背景色在行首铺底（1b 段）完成，不在此逐字派发。 */
+static int xtc_drawRun(XTextControl* self, XPainter* painter, int line,
+                       const XFont* font, const char* text,
                        int from, int to, int x, int baseline, uint32_t color,
-                       const XtcRowJustify* jc, int gapBase)
+                       bool suppressFg, const XtcRowJustify* jc, int gapBase)
 {
     int off = from;
     int cx = x;
     int len = (int)XStrlen(text);
     int gapIdx = gapBase;
+    const XFont* useFont = font;
+#if XTEXTDOCUMENT_ON
+    const XTextControlFormatSpan* curSpan = NULL;
+    XFont segFont;
+    bool segOwned = false;
+    bool haveCur = false;
+    bool useUnderline = false;
+    bool useStrikeOut = false;
+    bool useOverline = false;
+    uint32_t useColor = color;
+    int segAscent = 0;
+#else
+    (void)self;
+    (void)line;
+    (void)suppressFg;
+#endif
     if (from < 0) from = 0;
     if (to > len) to = len;
     while (off < to) {
-        int seq = XTextUtf8_seqLen(text + off, to - off);
-        int w = XPainter_textWidthRange(font, text, off, off + seq);
+        int seq;
+        int w;
+#if XTEXTDOCUMENT_ON
+        const XTextControlFormatSpan* s = xtc_formatSpanAt(
+            self, xtc_formatDocPosForVisualByte(self, line, off));
+        if (!haveCur || s != curSpan) {
+            if (segOwned) {
+                XClassDeinit((XClass*)&segFont);
+                segOwned = false;
+            }
+            if (s) {
+                xtc_formatFontFromSpan(self, s, &segFont);
+                segOwned = true;
+                useFont = &segFont;
+            } else {
+                useFont = font;
+            }
+            /* [SP-02B] 下划线按段字体标志画（XFont_underline 含显式开；
+               drawGlyph 不渲染装饰线，故与文字推进同源补画 1px 线）。
+               [B6] 删除线/上划线同源按字体标志补画。 */
+            useUnderline = XFont_underline(useFont);
+            useStrikeOut = XFont_strikeOut(useFont);
+            useOverline = XFont_overline(useFont);
+            /* [B6] 段前景色：未设 / 上层语义色接管时沿用入参 color。 */
+            useColor = (s && s->foregroundSet && !suppressFg) ? s->foreground
+                                                              : color;
+            segAscent = XPainter_textAscent(useFont);
+            XPainter_setFont(painter, useFont);
+            curSpan = s;
+            haveCur = true;
+        }
+#endif
+        seq = XTextUtf8_seqLen(text + off, to - off);
+        w = XPainter_textWidthRange(useFont, text, off, off + seq);
         if (w < 0) w = 0;
+#if XTEXTDOCUMENT_ON
+        {
+            int gx = cx;
+            XPainter_drawGlyph(painter, cx, baseline, text + off, useColor);
+            if (useUnderline && w > 0) {
+                XRect ul;
+                XRect_init(&ul, gx, baseline + 2, w, 1);
+                XPainter_fillRect(painter, &ul, useColor);
+            }
+            /* [B6] 删除线（baseline-ascent/2）与上划线（baseline-ascent）：
+               y 公式与 XPainter.c painterDrawStrikeOverline 同源（框架
+               drawText 的装饰线口径），线宽=本字胞步进。 */
+            if (useStrikeOut && w > 0) {
+                XRect sl;
+                XRect_init(&sl, gx, baseline - segAscent / 2, w, 1);
+                XPainter_fillRect(painter, &sl, useColor);
+            }
+            if (useOverline && w > 0) {
+                XRect ol;
+                XRect_init(&ol, gx, baseline - segAscent, w, 1);
+                XPainter_fillRect(painter, &ol, useColor);
+            }
+        }
+#else
         XPainter_drawGlyph(painter, cx, baseline, text + off, color);
+#endif
         cx += w;
         /* 词距分摊（P0-26）：空白字胞吃进该空隙加分——justification
            并入空白字形 advance（Qt 6.8 qtextlayout.cpp:2511-2519
@@ -3953,6 +5561,11 @@ static int xtc_drawRun(XPainter* painter, const XFont* font, const char* text,
             cx += xtc_justifyGapAmount(jc, gapIdx++);
         off += seq > 0 ? seq : 1;
     }
+#if XTEXTDOCUMENT_ON
+    if (segOwned) XClassDeinit((XClass*)&segFont);
+    /* 恢复基字体：行 save/restore 与后续段（光标/下划线等）按基字体口径。 */
+    if (haveCur) XPainter_setFont(painter, font);
+#endif
     return cx;
 }
 
@@ -4023,9 +5636,9 @@ void XTextControl_draw(XTextControl* self, XPainter* painter, const XRect* rect)
     firstRow = 0;
     lastRow = xtc_visualCountOf(self) - 1;
     if (rect) {
-        int unit = self->m_lineHeight > 0 ? self->m_lineHeight : 1;
-        firstRow = rect->y / unit;
-        lastRow = (rect->y + rect->height) / unit;
+        /* [SP-02B] 行盒逐行不同高 ⇒ 可见行区间按行顶 y 二分反查。 */
+        firstRow = xtc_rowAtY(self, rect->y);
+        lastRow = xtc_rowAtY(self, rect->y + rect->height);
         if (firstRow < 0) firstRow = 0;
         if (firstRow > lastRow) firstRow = lastRow;
         if (lastRow >= self->m_visualCount) lastRow = self->m_visualCount - 1;
@@ -4036,7 +5649,9 @@ void XTextControl_draw(XTextControl* self, XPainter* painter, const XRect* rect)
         int i = row->line;
         int rowStart = row->start;
         int rowEnd = row->start + row->len;
-        int baseline = r * self->m_lineHeight + self->m_lineAscent;
+        int rowTop = xtc_rowYOf(self, r);
+        int rowH = xtc_rowHeightOf(self, r);
+        int baseline = rowTop + xtc_rowAscentOf(self, r);
         int pLine = -1;
         int pCol = -1;
         bool isPreeditLine = xtc_preeditLineCol(self, &pLine, &pCol) &&
@@ -4085,12 +5700,11 @@ void XTextControl_draw(XTextControl* self, XPainter* painter, const XRect* rect)
             XPainter_save(painter);
 #if XPAINTER_CLIP_ON
             if (rect)
-                XRect_init(&rowClip, rect->x, r * self->m_lineHeight,
-                           rect->width, self->m_lineHeight);
+                XRect_init(&rowClip, rect->x, rowTop, rect->width, rowH);
             else
-                XRect_init(&rowClip, 0, r * self->m_lineHeight,
+                XRect_init(&rowClip, 0, rowTop,
                            rowClipW > 0 ? rowClipW : alignX + row->width,
-                           self->m_lineHeight);
+                           rowH);
             XPainter_setClipRect(painter, &rowClip,
                                  XPainterClipOperation_IntersectClip);
 #else
@@ -4118,10 +5732,62 @@ void XTextControl_draw(XTextControl* self, XPainter* painter, const XRect* rect)
            justify 行底色与撑宽后的文字同宽（rowDrawW）。 */
         if (self->m_textBackgroundColorOverride && row->width > 0) {
             XRect bg;
-            XRect_init(&bg, alignX, r * self->m_lineHeight, rowDrawW,
-                       self->m_lineHeight);
+            XRect_init(&bg, alignX, rowTop, rowDrawW, rowH);
             XPainter_fillRect(painter, &bg, self->m_textBackgroundColorOverride);
         }
+        /* 1b) [B6 2026-12-07] 段级字符背景（QTextCharFormat::background）。
+           位置口径对齐 Qt：drawBackground 在选区之前、按 item 的整行高
+           铺底（qtextlayout.cpp:2719-2740 的 prepareFormat/drawBackground
+           先于选区 merge，:2723-2730 selection.format 后并 ⇒ 选区底色
+           与选区前景都优先于字符格式颜色）；x 走向走 xtc_rowColX（与
+           文字推进/justify 同源）。相邻同底色字胞合并为一个矩形（减少
+           fillRect 派发）；选区/额外选择集随后绘制、天然覆盖其上
+           （与 Qt「合并后的背景 = 选区色」的最终像素一致）。
+           快速门：整表无 backgroundSet 段时整段跳过（不复用逐字查段）。 */
+#if XTEXTDOCUMENT_ON
+        if (row->width > 0) {
+            int anyBg = 0;
+            int si;
+            for (si = 0; si < self->m_formatSpanCount; ++si) {
+                if (self->m_formatSpans[si].backgroundSet) {
+                    anyBg = 1;
+                    break;
+                }
+            }
+            if (anyBg) {
+                int offB = rowStart;
+                int runStart = -1;
+                uint32_t runColor = 0;
+                while (offB <= rowEnd) {
+                    uint32_t bgc = 0;
+                    if (offB < rowEnd) {
+                        const XTextControlFormatSpan* sp = xtc_formatSpanAt(
+                            self, xtc_formatDocPosForVisualByte(self, i, offB));
+                        if (sp && sp->backgroundSet) bgc = sp->background;
+                    }
+                    if (bgc != runColor) {
+                        if (runStart >= 0 && runColor != 0 && offB > runStart) {
+                            XFont f = font;
+                            int bx0 = xtc_rowColX(self, row, r, &f, text,
+                                                  runStart);
+                            int bx1 = xtc_rowColX(self, row, r, &f, text,
+                                                  offB);
+                            if (bx1 > bx0) {
+                                XRect bg;
+                                XRect_init(&bg, bx0, rowTop, bx1 - bx0, rowH);
+                                XPainter_fillRect(painter, &bg, runColor);
+                            }
+                        }
+                        runStart = bgc != 0 ? offB : -1;
+                        runColor = bgc;
+                    }
+                    if (offB >= rowEnd) break;
+                    offB += XTextUtf8_seqLen(text + offB, rowEnd - offB);
+                    if (offB > rowEnd) offB = rowEnd;
+                }
+            }
+        }
+#endif /* XTEXTDOCUMENT_ON */
         /* 2) 选区背景（可视行内 X 自行首度量；justify 行走 xtc_rowColX
            撑宽坐标，条带宽 = 两端 x 差，与绘制文字同源）。 */
         if (selVe > selVs && selVs >= 0) {
@@ -4129,8 +5795,7 @@ void XTextControl_draw(XTextControl* self, XPainter* painter, const XRect* rect)
             XRect bg;
             int selXs = xtc_rowColX(self, row, r, &f, text, selVs);
             int selXe = xtc_rowColX(self, row, r, &f, text, selVe);
-            XRect_init(&bg, selXs, r * self->m_lineHeight, selXe - selXs,
-                       self->m_lineHeight);
+            XRect_init(&bg, selXs, rowTop, selXe - selXs, rowH);
             XPainter_fillRect(painter, &bg, highlight);
         }
         /* 3) 额外选择集背景。 */
@@ -4158,8 +5823,7 @@ void XTextControl_draw(XTextControl* self, XPainter* painter, const XRect* rect)
                     XRect bg;
                     int esXs = xtc_rowColX(self, row, r, &f, text, vs);
                     int esXe = xtc_rowColX(self, row, r, &f, text, ve);
-                    XRect_init(&bg, esXs, r * self->m_lineHeight,
-                               esXe - esXs, self->m_lineHeight);
+                    XRect_init(&bg, esXs, rowTop, esXe - esXs, rowH);
                     XPainter_fillRect(painter, &bg, es->color);
                 }
             }
@@ -4231,8 +5895,15 @@ void XTextControl_draw(XTextControl* self, XPainter* painter, const XRect* rect)
                         }
                     }
                 }
-                xEnd = xtc_drawRun(painter, &font, text, from, to, x, baseline,
-                                   color, &jc, gapsPassed);
+                /* [B6 2026-12-07] 选区覆盖的区段：段前景色不覆盖（Qt
+                   prepareFormat 里 selection.format 在片段格式之后 merge，
+                   qtextlayout.cpp:2723-2730 ⇒ 选区前景/底色都优先）；
+                   链接（锚点）同上，链接色是语义色。 */
+                xEnd = xtc_drawRun(self, painter, i, &font, text, from, to, x,
+                                   baseline, color,
+                                   inAnchor || (selVs >= 0 && from >= selVs &&
+                                                to <= selVe),
+                                   &jc, gapsPassed);
                 gapsPassed = xtc_justifyGapsBefore(&jc, text, rowStart, to);
                 if (inAnchor) {
                     XRect underline;
@@ -4241,8 +5912,7 @@ void XTextControl_draw(XTextControl* self, XPainter* painter, const XRect* rect)
                 }
                 if (inPreedit) {
                     XRect underline;
-                    XRect_init(&underline, x,
-                               r * self->m_lineHeight + self->m_lineHeight - 2,
+                    XRect_init(&underline, x, rowTop + rowH - 2,
                                xEnd - x, 1);
                     XPainter_fillRect(painter, &underline, textColor);
                 }
@@ -4295,7 +5965,12 @@ void XTextControl_setDocument(XTextControl* self, XTextDocument* doc)
         self->m_textDocOwned = true;
         text = NULL;
     }
-    XTextControl_setPlainText(self, text ? text : "");
+    /* [SP-02B] 既有文档片段在编辑区按段渲染：不按纯文本回铺外部文档
+       （syncMirror=false，否则会擦掉调用方文档的片段格式——旧路径经
+       setPlainText 正是如此），改从镜像文档 fragment 派生覆盖段。 */
+    xtc_clearAnchors(self);
+    xtc_resetDocument(self, text ? text : "", false);
+    if (doc) xtc_formatSpansFromDocument(self);
     if (text) XFree_System(text);
 }
 
@@ -4326,7 +6001,7 @@ void XTextControl_setTextCursor(XTextControl* self, int position, int anchor,
                        (self->m_interactionFlags &
                         ((int)XTextControlInteraction_TextSelectableByKeyboard |
                          (int)XTextControlInteraction_TextEditable)) != 0;
-    xtc_notifyCharFormat(self);
+    xtc_updateCurrentCharFormat(self);
     xtc_notifySelection(self, false);
     XTextControl_ensureCursorVisible(self);
     xtc_repaintOldAndNewSelection(self, oldPos, oldPos);
@@ -4353,9 +6028,95 @@ int XTextControl_textInteractionFlags(const XTextControl* self)
     return self ? self->m_interactionFlags : 0;
 }
 
+#if XTEXTDOCUMENT_ON
+/* 旧 int 位集投影（Bold/Italic/Underline）：位值与 XTextEditCharFormatProp
+   同源（0x01/0x02/0x04），但 Text 层不反向依赖 Widget 层，故本地定值。 */
+#define XTC_CHARFORMAT_BOLD      0x01
+#define XTC_CHARFORMAT_ITALIC    0x02
+#define XTC_CHARFORMAT_UNDERLINE 0x04
+
+/**
+ * @brief      当前插入格式 → 旧 int 位集（Bold/Italic/Underline 投影）。
+ * @details    Bold 判据与 XTextEdit 同口径（fontWeight > XFont_Medium=500；
+ *             XTextEdit.h 的 isBold 注释同式）。属性缺失时各 getter 回落
+ *             Qt 缺省（weight=Normal、italic/underline=false）。
+ */
+static int xtc_charFormatBits(const XTextCharFormat* f)
+{
+    int bits = 0;
+    if (!f) return 0;
+    if (XTextCharFormat_fontWeight(f) > (int)XFont_Medium)
+        bits |= XTC_CHARFORMAT_BOLD;
+    if (XTextCharFormat_fontItalic(f)) bits |= XTC_CHARFORMAT_ITALIC;
+    if (XTextCharFormat_fontUnderline(f)) bits |= XTC_CHARFORMAT_UNDERLINE;
+    return bits;
+}
+
+/**
+ * @brief      merge 后的位集投影：**只覆盖格式里真正出现过的键**，其余位
+ *             沿用合并前的位集。
+ * @details    Qt 的 cursor.mergeCharFormat 合并进的是 cursor.charFormat()
+ *             ——它由当前文档位置派生；本控制器把「文档派生的旧位集」放在
+ *             m_charFormat，把「显式 set/merge 的状态」放在
+ *             m_charFormatSpec。逐属性合并不该把没被 modifier 触及的位
+ *             一起清掉（例如光标位于文档的粗体片段、只 merge 前景色时
+ *             粗体位必须保留）。某键一旦在格式中出现，就按该键投影覆盖
+ *             旧位（含显式 Normal 覆盖粗体）。
+ * @param f 合并后的当前格式；可为 NULL（只用 prev）。
+ * @param prev 合并前的位集（文档派生/旧口写入）。
+ */
+static int xtc_charFormatBitsMerged(const XTextCharFormat* f, int prev)
+{
+    int bits = prev;
+    if (!f) return bits;
+    if (XTextFormat_hasProperty(f, XTextFormatProperty_FontWeight)) {
+        bits &= ~XTC_CHARFORMAT_BOLD;
+        if (XTextCharFormat_fontWeight(f) > (int)XFont_Medium)
+            bits |= XTC_CHARFORMAT_BOLD;
+    }
+    if (XTextFormat_hasProperty(f, XTextFormatProperty_FontItalic)) {
+        bits &= ~XTC_CHARFORMAT_ITALIC;
+        if (XTextCharFormat_fontItalic(f)) bits |= XTC_CHARFORMAT_ITALIC;
+    }
+    if (XTextFormat_hasProperty(f, XTextFormatProperty_TextUnderlineStyle) ||
+        XTextFormat_hasProperty(f, XTextFormatProperty_FontUnderline)) {
+        bits &= ~XTC_CHARFORMAT_UNDERLINE;
+        if (XTextCharFormat_fontUnderline(f)) bits |= XTC_CHARFORMAT_UNDERLINE;
+    }
+    return bits;
+}
+
+/**
+ * @brief      旧 int 位集 → 三分属性**整体**写入格式（set 替换语义：
+ *             未置位 = 显式假；显式假也是「已置属性」，后续按 hasProperty
+ *             合并时同样参与覆盖——Qt 同口径）。
+ */
+static void xtc_charFormatApplyBits(XTextCharFormat* f, int bits)
+{
+    if (!f) return;
+    XTextCharFormat_setFontWeight(
+        f, ((bits & XTC_CHARFORMAT_BOLD) ? (int)XFont_Bold
+                                         : (int)XFont_Normal));
+    XTextCharFormat_setFontItalic(f, (bits & XTC_CHARFORMAT_ITALIC) != 0);
+    XTextCharFormat_setFontUnderline(f, (bits & XTC_CHARFORMAT_UNDERLINE) != 0);
+}
+#endif /* XTEXTDOCUMENT_ON */
+
 void XTextControl_mergeCurrentCharFormat(XTextControl* self, int modifier)
 {
     if (!self) return;
+#if XTEXTDOCUMENT_ON
+    /* Bold/Italic/Underline 便捷映射：置位位翻译成显式属性并入当前格式
+       （三位按合并后的位集重写，保证 int 投影与状态一致；族名/字号/
+       前景等既有属性不动）。modifier 为 0 时保持旧「空合并」的无操作。 */
+    if (modifier) {
+        int bits = self->m_charFormat | modifier;
+        xtc_charFormatApplyBits(&self->m_charFormatSpec, bits);
+        self->m_charFormat = bits;
+        xtc_notifyCharFormat(self);
+        return;
+    }
+#endif
     self->m_charFormat |= modifier;
     xtc_notifyCharFormat(self);
 }
@@ -4363,6 +6124,16 @@ void XTextControl_mergeCurrentCharFormat(XTextControl* self, int modifier)
 void XTextControl_setCurrentCharFormat(XTextControl* self, int format)
 {
     if (!self) return;
+#if XTEXTDOCUMENT_ON
+    /* 替换语义：旧格式（含族名/字号/前景等富属性）全部丢弃，只留三位
+       显式值——与 Ex 入口的「整体替换」同口径；位集原样保存（旧行为）。 */
+    {
+        XTextCharFormat fresh = XTextCharFormat_make();
+        xtc_charFormatApplyBits(&fresh, format);
+        XTextFormat_copy(&self->m_charFormatSpec, &fresh);
+        XTextFormat_deinit(&fresh);
+    }
+#endif
     self->m_charFormat = format;
     xtc_notifyCharFormat(self);
 }
@@ -4371,6 +6142,129 @@ int XTextControl_currentCharFormat(const XTextControl* self)
 {
     return self ? self->m_charFormat : 0;
 }
+
+#if XTEXTDOCUMENT_ON
+void XTextControl_mergeCurrentCharFormatEx(XTextControl* self,
+                                           const XTextCharFormat* modifier)
+{
+    if (!self || !modifier) return;
+    /* Qt QTextFormat::merge（qtextformat.cpp:942-943 类型不同直接返回；
+       950-951 other 无属性表也直接返回）⇒ 空格式 merge 不改状态。 */
+    if (XTextFormat_type(modifier) != XTextFormatType_CharFormat) return;
+    if (XTextFormat_propertyCount(modifier) == 0) return;
+    /* [SP-05 2026-12-05] **有选区路径**：Qt QWidgetTextControl::
+       mergeCurrentCharFormat → QTextCursor::mergeCharFormat，有选区时走
+       QTextDocumentPrivate::setCharFormat(MergeFormat) 把 modifier 合并进
+       选区覆盖的片段（qtextcursor.cpp:1917-1932 → qtextdocument_p.cpp:
+       659-729），随后 updateCurrentCharFormat 按光标处格式发通知。
+       本库平铺行模型无逐字符格式，镜像文档（m_textDoc）是字符格式的
+       唯一载体 ⇒ 选区分支落在镜像文档上；**有界差异**：内容变更时
+       xtc_syncDocumentMirror 按纯文本重建镜像，格式随之丢失（无逐字符
+       格式的平铺视图也不显示该格式）。 */
+    if (self->m_textDoc &&
+        self->m_cursorPosition != self->m_cursorAnchor) {
+        int start = self->m_cursorPosition < self->m_cursorAnchor
+                        ? self->m_cursorPosition
+                        : self->m_cursorAnchor;
+        int end = self->m_cursorPosition < self->m_cursorAnchor
+                      ? self->m_cursorAnchor
+                      : self->m_cursorPosition;
+        if (XTextDocument_setCharFormatRange(self->m_textDoc, start,
+                                             end - start, modifier, true) >
+            0) {
+            /* Qt updateCurrentCharFormat（qwidgettextcontrol.cpp:289-300 /
+               3082-3087）：选区分支不改 cursor 的插入格式，只按光标处
+               文档格式派生位集并通知。 */
+            xtc_updateCurrentCharFormat(self);
+            return;
+        }
+    }
+    /* 逐属性合并：XTextFormat_merge 遍历的正是 modifier 属性表里的键
+       （＝hasProperty 为真的键），冲突 modifier 优先、无效值清键
+       （qtextformat.cpp:953-963）。未置键一律不碰。 */
+    XTextFormat_merge(&self->m_charFormatSpec, modifier);
+    self->m_charFormat =
+        xtc_charFormatBitsMerged(&self->m_charFormatSpec, self->m_charFormat);
+    xtc_notifyCharFormat(self);
+}
+
+void XTextControl_setCurrentCharFormatEx(XTextControl* self,
+                                         const XTextCharFormat* format)
+{
+    if (!self || !format) return;
+    /* 整体替换（qwidgettextcontrol.cpp:3088-3092 → cursor.setCharFormat）：
+       旧属性键全部丢弃；类型位归一到 CharFormat（Qt 的形参恒
+       QTextCharFormat）。 */
+    XTextCharFormat_convert(&self->m_charFormatSpec, format);
+    self->m_charFormat = xtc_charFormatBits(&self->m_charFormatSpec);
+    xtc_notifyCharFormat(self);
+}
+
+void XTextControl_mergeInsertCharFormatEx(XTextControl* self,
+                                          const XTextCharFormat* modifier)
+{
+    if (!self || !modifier) return;
+    if (XTextFormat_type(modifier) != XTextFormatType_CharFormat) return;
+    if (XTextFormat_propertyCount(modifier) == 0) return;
+    /* [SP-02 2026-12-05] 只并入**插入格式**（恒无选区分支）：Qt 无选区
+       mergeCharFormat 只写 cursor.charFormat（qtextcursor.cpp:1916-1929），
+       既有字符不动；本入口供壳在无选区 setFontFamily/setFontPointSize 后
+       把族/号写进插入格式，进而由 xtc_editInsert 记入格式覆盖段。 */
+    XTextFormat_merge(&self->m_charFormatSpec, modifier);
+    self->m_charFormat =
+        xtc_charFormatBitsMerged(&self->m_charFormatSpec, self->m_charFormat);
+    xtc_notifyCharFormat(self);
+}
+
+bool XTextControl_formatSpanAt(const XTextControl* self, int position,
+                               XTextControlFormatSpanInfo* out)
+{
+    const XTextControlFormatSpan* s = xtc_formatSpanAt(self, position);
+    if (!s) return false;
+    if (out) {
+        size_t n;
+        XMemset(out, 0, sizeof(*out));
+        out->start = s->start;
+        out->end = s->start + s->len;
+        out->pointSize = s->pointSize;
+        out->weight = s->weight;
+        out->italic = s->italic;
+        out->underline = s->underline;
+        /* [B6 2026-12-07] 新属性面随查询结果外带（回归观测点）。 */
+        out->foregroundSet = s->foregroundSet;
+        out->foreground = s->foreground;
+        out->backgroundSet = s->backgroundSet;
+        out->background = s->background;
+        out->strikeOut = s->strikeOut;
+        out->overline = s->overline;
+        if (s->family) {
+            n = XStrlen(s->family);
+            if (n >= sizeof(out->family)) n = sizeof(out->family) - 1;
+            XMemcpy(out->family, s->family, n);
+            out->family[n] = '\0';
+        }
+    }
+    return true;
+}
+
+int XTextControl_formatSpanCount(const XTextControl* self)
+{
+    return self ? self->m_formatSpanCount : 0;
+}
+
+void XTextControl_currentCharFormatEx(const XTextControl* self,
+                                      XTextCharFormat* out)
+{
+    if (!out) return;
+    if (!self) {
+        XTextCharFormat_init(out);
+        return;
+    }
+    /* 返回副本（对标 currentCharFormat() 返回值语义）：out 的旧载荷由
+       XTextFormat_copy 内的 deinit 回收。 */
+    XTextCharFormat_convert(out, &self->m_charFormatSpec);
+}
+#endif /* XTEXTDOCUMENT_ON */
 
 /** @brief 文档串内区间匹配（大小写/全词标志；平铺承载 find 的判定核）。 */
 static bool xtc_rangeMatches(const char* doc, int total, int p,
@@ -4448,13 +6342,202 @@ bool XTextControl_find(XTextControl* self, const char* exp, int options)
         int oldAnchor = self->m_cursorAnchor;
         self->m_cursorAnchor = found;
         self->m_cursorPosition = found + expLen;
-        xtc_notifyCharFormat(self);
+        xtc_updateCurrentCharFormat(self);
         xtc_notifySelection(self, false);
         XTextControl_ensureCursorVisible(self);
         xtc_emitVoid(self, XTextControl_cursorPositionChanged_signal);
         xtc_repaintOldAndNewSelection(self, oldPos, oldAnchor);
     }
     return true;
+}
+
+/* ---- 正则版 find（对标 QTextDocument::find(const QRegularExpression&)） ---- */
+
+#if XRegularExpression_ON
+/** @brief UTF-8 字节偏移 → UTF-16 码元偏移（正则引擎的偏移空间）。
+ *  @details QRegularExpression 的 subject 偏移按 UTF-16 code unit 计
+ *           （XRegularExpression_match_utf8 的 @param offset），而控制器
+ *           的位置空间是 UTF-8 字节；匹配前后各换算一次（BMP 1 码元、
+ *           补充平面 2 码元，与 Qt 的 QString 下标同单位）。 */
+static int xtc_findRegexByteToU16(const char* doc, int total, int bytePos)
+{
+    int p = 0;
+    int u = 0;
+    if (!doc || total <= 0) return 0;
+    if (bytePos < 0) bytePos = 0;
+    if (bytePos > total) bytePos = total;
+    while (p < bytePos && p < total) {
+        int seq = 0;
+        uint32_t cp = xtc_decodeCp(doc + p, total - p, &seq);
+        if (seq <= 0) seq = 1;
+        p += seq;
+        u += (cp >= 0x10000u) ? 2 : 1;
+    }
+    return u;
+}
+
+/** @brief UTF-16 码元偏移 → UTF-8 字节偏移（越界钳文档尾）。 */
+static int xtc_findRegexU16ToByte(const char* doc, int total, int u16)
+{
+    int p = 0;
+    int u = 0;
+    if (!doc || total <= 0) return 0;
+    while (p < total && u < u16) {
+        int seq = 0;
+        uint32_t cp = xtc_decodeCp(doc + p, total - p, &seq);
+        if (seq <= 0) seq = 1;
+        p += seq;
+        u += (cp >= 0x10000u) ? 2 : 1;
+    }
+    if (p > total) p = total;
+    return p;
+}
+
+/** @brief 自 UTF-8 字节偏移 byteFrom 起取首个正则命中（字节区间输出）。
+ *  @return 命中 true；非法 pattern/无后续命中 false。 */
+static bool xtc_findRegexMatchFrom(const XRegularExpression* rx,
+                                   const char* doc, int total, int byteFrom,
+                                   int* outStart, int* outLen)
+{
+    XRegularExpressionMatch* match;
+    int64_t cs;
+    int64_t cl;
+    int bs;
+    int be;
+    if (outStart) *outStart = -1;
+    if (outLen) *outLen = 0;
+    if (!rx || !doc) return false;
+    match = XRegularExpression_match_utf8(
+        rx, doc, xtc_findRegexByteToU16(doc, total, byteFrom),
+        XRegularExpression_NormalMatch, XRegularExpression_NoMatchOption);
+    if (!match) return false;
+    if (!XRegularExpressionMatch_isValid(match) ||
+        !XRegularExpressionMatch_hasMatch(match)) {
+        XClassDelete((XClass*)match);
+        return false;
+    }
+    cs = XRegularExpressionMatch_capturedStart(match, 0);
+    cl = XRegularExpressionMatch_capturedLength(match, 0);
+    if (cs < 0) {
+        cs = 0;
+        cl = 0;
+    }
+    bs = xtc_findRegexU16ToByte(doc, total, (int)cs);
+    be = xtc_findRegexU16ToByte(doc, total, (int)(cs + cl));
+    if (outStart) *outStart = bs;
+    if (outLen) *outLen = be - bs;
+    XClassDelete((XClass*)match);
+    return true;
+}
+#endif /* XRegularExpression_ON */
+
+bool XTextControl_findRegex(XTextControl* self, const char* pattern, int options)
+{
+#if XRegularExpression_ON
+    XRegularExpression* rx;
+    char* doc;
+    int total;
+    bool backward;
+    bool caseSensitive;
+    bool wholeWords;
+    int from;
+    int found = -1;
+    int foundLen = 0;
+    if (!self || !pattern || !pattern[0]) return false;
+    total = xtc_documentLength(self);
+    doc = xtc_getRange(self, 0, total);
+    if (!doc) return false;
+    backward = (options & (int)XTextControlFindFlag_FindBackward) != 0;
+    caseSensitive =
+        (options & (int)XTextControlFindFlag_FindCaseSensitively) != 0;
+    wholeWords = (options & (int)XTextControlFindFlag_FindWholeWords) != 0;
+    /* 对标 Qt 6.8.3 QTextDocument::find(const QRegularExpression&)
+     * （qtextdocument.cpp:1517-1545）：**flags 覆盖 pattern 自带的大小写
+     * 选项**——未置 FindCaseSensitively 时并上 CaseInsensitiveOption，
+     * 置位时剥掉它（Qt 源码逐字）。 */
+    rx = XRegularExpression_create_utf8(
+        pattern, caseSensitive ? XRegularExpression_NoPatternOption
+                               : XRegularExpression_CaseInsensitiveOption);
+    if (!rx || !XRegularExpression_isValid(rx)) {
+        if (rx) XClassDelete((XClass*)rx);
+        XFree_System(doc);
+        return false;
+    }
+    /* 起点对标 QTextDocument::find：向前自选区尾、向后自选区头。 */
+    from = backward ? xtc_selectionStart(self) : xtc_selectionEnd(self);
+    if (from < 0) from = 0;
+    if (from > total) from = total;
+    /* 全篇逐个命中：正向取「起点 >= from 的第一个」，反向取「起点 < from
+     * 的最后一个」（Qt 反向入口先 --pos 再 lastIndexOf，等价该口径）。 */
+    {
+        int p = 0;
+        while (p <= total) {
+            int ms = -1;
+            int ml = 0;
+            int next;
+            if (!xtc_findRegexMatchFrom(rx, doc, total, p, &ms, &ml)) break;
+            if (ms < 0) break;
+            if (wholeWords) {
+                bool ok = true;
+                if (ms > 0 && xtc_isWordByte((unsigned char)doc[ms - 1]))
+                    ok = false;
+                if (ms + ml < total &&
+                    xtc_isWordByte((unsigned char)doc[ms + ml]))
+                    ok = false;
+                if (!ok) {
+                    /* 非整词：继续找下一个候选（Qt findInBlock 的
+                     * offset=end+1 / idx-1 同义）。 */
+                } else if (backward) {
+                    if (ms >= from) break;
+                    found = ms;
+                    foundLen = ml;
+                } else if (ms >= from) {
+                    found = ms;
+                    foundLen = ml;
+                    break;
+                }
+            } else if (backward) {
+                if (ms >= from) break;
+                found = ms;
+                foundLen = ml;
+            } else if (ms >= from) {
+                found = ms;
+                foundLen = ml;
+                break;
+            }
+            /* 前进一个命中；空匹配推进一个码点，避免死循环。 */
+            next = ms + ml;
+            if (next <= ms) {
+                int seq = 0;
+                if (ms < total)
+                    (void)xtc_decodeCp(doc + ms, total - ms, &seq);
+                next = ms + (seq > 0 ? seq : 1);
+            }
+            if (next <= p) next = p + 1;
+            p = next;
+        }
+    }
+    XClassDelete((XClass*)rx);
+    XFree_System(doc);
+    if (found < 0) return false;
+    {
+        int oldPos = self->m_cursorPosition;
+        int oldAnchor = self->m_cursorAnchor;
+        self->m_cursorAnchor = found;
+        self->m_cursorPosition = found + foundLen;
+        xtc_updateCurrentCharFormat(self);
+        xtc_notifySelection(self, false);
+        XTextControl_ensureCursorVisible(self);
+        xtc_emitVoid(self, XTextControl_cursorPositionChanged_signal);
+        xtc_repaintOldAndNewSelection(self, oldPos, oldAnchor);
+    }
+    return true;
+#else
+    (void)self;
+    (void)pattern;
+    (void)options;
+    return false; /* 正则子系统裁剪：无降级子串口径（同 findItems）。 */
+#endif
 }
 
 /* ==================== 公共 API：文本导出/编辑槽 ==================== */
@@ -4504,13 +6587,16 @@ char* XTextControl_toHtml(const XTextControl* self)
 char* XTextControl_toMarkdown(const XTextControl* self)
 {
     /* 对标 QWidgetTextControl::toMarkdown（qwidgettextcontrol.cpp:3188-3190
-       → document()->toMarkdown(features)，缺省 GitHub 档）：本框架无
-       Markdown 写出器（XMarkdownParser 只有导入半程），按 XTextEdit 的
-       既有项目口径承载——setMarkdown 记下的原文直出；内容经编辑/重置后
-       原文失效（xtc_syncDocumentMirror 清），退化为纯文本导出（纯文本
-       本身是合法 Markdown 文档）。 */
-    if (self && self->m_markdownSrc)
-        return xtc_strdupN(self->m_markdownSrc, -1);
+       → document()->toMarkdown(features)，qtextdocument.cpp:3683-3692 缺省
+       GitHub 档）：**恒由文档重生成**标记语法（QTextMarkdownWriter 语义，
+       不存在原文直出路径）——委托 XTextDocument_toMarkdown（真序列化，
+       已与本机 Qt 6.8.0 探针逐字节对拍）。setMarkdown 后文档承载解析
+       结果（标题/列表/行内格式）⇒ 序列化带标记；内容经编辑/重置后
+       xtc_syncDocumentMirror 按纯文本重建文档 ⇒ 序列化退化为纯文本口径
+       （与 Qt「文档即真源」同构）。 */
+    if (self && self->m_textDoc)
+        return XTextDocument_toMarkdown(
+            self->m_textDoc, (int)XTextDocumentMarkdownFeature_DialectGitHub);
     return XTextControl_toPlainText(self);
 }
 
@@ -4549,6 +6635,11 @@ static void xtc_resetDocument(XTextControl* self, const char* text,
     self->m_wordSelEnd = -1;
     self->m_blockSelStart = -1;
     self->m_blockSelEnd = -1;
+#if XTEXTDOCUMENT_ON
+    /* [SP-02] 整体重置（setPlainText/setHtml/setMarkdown/setDocument）：
+       旧内容的覆盖段全部作废（不随新文本平移）。 */
+    xtc_formatSpansClear(self);
+#endif
     xtc_rawInsert(self, 0, text ? text : "");
     xtc_setModifiedNotify(self, false);
     xtc_notifyUndoRedo(self);
@@ -4568,7 +6659,7 @@ static void xtc_resetDocument(XTextControl* self, const char* text,
         xtc_emitSize(self, XTextControl_documentSizeChanged_signal, &size);
     }
     xtc_emitRect(self, XTextControl_updateRequest_signal, NULL);
-    xtc_notifyCharFormat(self);
+    xtc_updateCurrentCharFormat(self);
     xtc_notifySelection(self, false);
     XTextControl_ensureCursorVisible(self);
     xtc_emitVoid(self, XTextControl_cursorPositionChanged_signal);
@@ -4584,6 +6675,8 @@ void XTextControl_setPlainText(XTextControl* self, const char* text)
 void XTextControl_setHtml(XTextControl* self, const char* text)
 {
     char* plain;
+    char* docPlain = NULL;
+    bool adopted = false;
     XtcAnchorCollect ctx;
     if (!self) return;
     /* 先解析（回收相对锚点），再重置文档，最后以 base 0 登记。 */
@@ -4591,9 +6684,31 @@ void XTextControl_setHtml(XTextControl* self, const char* text)
     ctx.base = 0;
     plain = xtc_parseHtmlSubset(text, NULL, &ctx);
     if (!plain) return;
+#if XTEXTDOCUMENT_ON
+    /* [SP-02B] setHtml 的既有文档片段在编辑区按段渲染：HTML 先落镜像文档
+       （片段带 QTextCharFormat 等价格式），从 fragment 生成覆盖段。
+       文本口径 fail-closed：镜像 toPlainText 必须与既有剥标签文本逐字节
+       一致才采用（否则保持旧行为——重置为纯文本镜像、无段），避免
+       解析器差异悄悄改变编辑缓冲内容。 */
+    if (self->m_textDoc) {
+        XTextDocument_setHtml(self->m_textDoc, text);
+        docPlain = XTextDocument_toPlainText(self->m_textDoc);
+        if (docPlain && XStrcmp(docPlain, plain) == 0) adopted = true;
+    }
+#endif
     xtc_clearAnchors(self);
-    xtc_resetDocument(self, plain, true);
+    if (adopted) {
+        /* 镜像已是带格式文档：不按纯文本回铺（syncMirror=false），再从
+           fragment 派生段。 */
+        xtc_resetDocument(self, plain, false);
+#if XTEXTDOCUMENT_ON
+        xtc_formatSpansFromDocument(self);
+#endif
+    } else {
+        xtc_resetDocument(self, plain, true);
+    }
     XFree_System(plain);
+    if (docPlain) XFree_System(docPlain);
     ctx.self = self;
     ctx.base = 0;
     plain = xtc_parseHtmlSubset(text, xtc_anchorCollectToControl, &ctx);
@@ -4604,15 +6719,13 @@ void XTextControl_setMarkdown(XTextControl* self, const char* text)
 {
     const char* md = text ? text : "";
     if (!self) return;
-    /* 原文承载先清：装载期间 textChanged 读到的 toMarkdown 不得是旧原文
-       （装载完成后在末尾登记本次原文）。 */
-    xtc_clearMarkdownSource(self);
     xtc_clearAnchors(self);
 #if XTEXTDOCUMENT_ON
     if (self->m_textDoc) {
         char* plain;
         bool prevUndoRedo;
         int prevCharFormat;
+        XTextCharFormat prevCharFormatSpec;
         /* 对标 QWidgetTextControl::setMarkdown（qwidgettextcontrol.cpp:
            1193-1196 → setContent(Qt::MarkdownText) :471-473 →
            doc->setMarkdown(text)）。setContent 的装载口径（:404-500）：
@@ -4630,6 +6743,10 @@ void XTextControl_setMarkdown(XTextControl* self, const char* text)
            （Qt setMarkdown 与 setPlainText 同为「The undo/redo history is
            reset」），否则恢复 undoRedoEnabled 后旧内容的撤销步仍可达。 */
         prevCharFormat = self->m_charFormat;
+        /* 插入格式的**显式状态**（族名/字号/前景…）也一并保持：Qt 保持
+           cursor.charFormat() 全量，不是只回三位。 */
+        XTextCharFormat_init(&prevCharFormatSpec);
+        XTextFormat_copy(&prevCharFormatSpec, &self->m_charFormatSpec);
         prevUndoRedo = XTextDocument_isUndoRedoEnabled(self->m_textDoc);
         XTextDocument_setUndoRedoEnabled(self->m_textDoc, false);
         XMarkdownParser_parse_utf8(md, self->m_textDoc,
@@ -4637,18 +6754,26 @@ void XTextControl_setMarkdown(XTextControl* self, const char* text)
         plain = XTextDocument_toPlainText(self->m_textDoc);
         xtc_resetDocument(self, plain ? plain : "", false);
         if (plain) XFree_System(plain);
+        /* [SP-02B] Markdown 解析结果已在镜像文档里（粗体/斜体/标题等
+           fragment 格式）⇒ 从片段派生覆盖段，编辑区按段渲染（与
+           setHtml/setDocument 同一事实源）。 */
+        xtc_formatSpansFromDocument(self);
         /* 恢复顺序同 Qt：textChanged 之后恢复 undo/redo，再复位 modified。 */
         XTextDocument_setUndoRedoEnabled(self->m_textDoc, prevUndoRedo);
         XTextDocument_clearUndoRedoStacks(self->m_textDoc, 0); /* 0=两栈全清 */
         XTextDocument_setModified(self->m_textDoc, false);
-        XTextControl_setCurrentCharFormat(self, prevCharFormat);
+        /* 位集与显式格式状态同还（不走 legacy set：它会按三位重建格式，
+           把族名/字号等富属性丢掉）。 */
+        self->m_charFormat = prevCharFormat;
+        XTextFormat_copy(&self->m_charFormatSpec, &prevCharFormatSpec);
+        XTextFormat_deinit(&prevCharFormatSpec);
+        xtc_notifyCharFormat(self);
     } else
 #endif
     {
         /* 无文档镜像（XTEXTDOCUMENT_ON=0 或创建失败）：平铺降级按原文装载。 */
         XTextControl_setPlainText(self, md);
     }
-    xtc_setMarkdownSource(self, md);
 }
 
 void XTextControl_cut(XTextControl* self)
@@ -4761,8 +6886,16 @@ void XTextControl_undo(XTextControl* self)
         XTextControlUndoCommand* cmd = &self->m_undoStack[i];
         if (cmd->inserted)
             xtc_rawRemove(self, cmd->pos, (int)XStrlen(cmd->inserted));
-        if (cmd->removed)
+        if (cmd->removed) {
             xtc_rawInsert(self, cmd->pos, cmd->removed);
+#if XTEXTDOCUMENT_ON
+            /* [SP-02B] 撤销删除 = 重放插入：按命令快照恢复被删区段
+               （Qt 撤销项携带片段格式；无快照则维持纯文本回退）。 */
+            xtc_formatSpansRestore(self, cmd->pos, cmd->removedSpans,
+                                   cmd->removedSpanCount);
+            xtc_invalidateLayout(self);
+#endif
+        }
         self->m_cursorPosition = self->m_cursorAnchor = cmd->pos;
     }
     /* 命令移入重做栈（保持顺序）。 */
@@ -4805,8 +6938,16 @@ void XTextControl_redo(XTextControl* self)
         XTextControlUndoCommand* cmd = &self->m_redoStack[i];
         if (cmd->removed)
             xtc_rawRemove(self, cmd->pos, (int)XStrlen(cmd->removed));
-        if (cmd->inserted)
+        if (cmd->inserted) {
             xtc_rawInsert(self, cmd->pos, cmd->inserted);
+#if XTEXTDOCUMENT_ON
+            /* [SP-02B] 重做重放插入：按命令快照重建被撤销删除的段
+               （撤销时 rawRemove 已把段裁剪掉；快照在插入时保存）。 */
+            xtc_formatSpansRestore(self, cmd->pos, cmd->insertedSpans,
+                                   cmd->insertedSpanCount);
+            xtc_invalidateLayout(self);
+#endif
+        }
         self->m_cursorPosition = self->m_cursorAnchor =
             cmd->pos + (cmd->inserted ? (int)XStrlen(cmd->inserted) : 0);
     }
@@ -4830,10 +6971,18 @@ void XTextControl_redo(XTextControl* self)
 
 void XTextControl_clear(XTextControl* self)
 {
-    /* 对标 clear()：清额外选择集并重置为空内容。 */
+    /* 对标 QWidgetTextControl::clear（qwidgettextcontrol.cpp:957-963）：
+     * 清额外选择集并重置为空内容（setContent() 空文本 → 公开
+     * QTextDocument::clear ⇒ **连 addResource 登记表一起清**，
+     * qtextdocument.cpp:371-376）。C10 起 X 同口径：先走内容重置
+     * （保住控件态与信号节奏），再补清文档资源登记表。 */
     if (!self) return;
     self->m_extraSelectionCount = 0;
     XTextControl_setPlainText(self, "");
+#if XTEXTDOCUMENT_ON
+    if (self->m_textDoc)
+        XTextDocument_clearResources(self->m_textDoc);
+#endif /* XTEXTDOCUMENT_ON */
 }
 
 void XTextControl_selectAll(XTextControl* self)
@@ -5065,12 +7214,29 @@ XSize XTextControl_size(const XTextControl* self)
        deinit(会释放控制器自有字符串,下一读点即踩悬垂指针)。 */
     XMemcpy(&font, &self->m_font, sizeof(XFont));
     for (i = 0; i < self->m_lineCount; ++i) {
-        int w = XPainter_textWidthRange(&font, xtc_lineText(self, i), 0,
-                                        xtc_lineLen(self, i));
+        /* [SP-02B 复核修复] 内容宽也按覆盖段字体度量：NoWrap 下
+           XPlainTextEdit 下发 textWidth=-1，size.width 即横向内容宽，
+           基字体度量会让大字号段的可达宽度偏小（横向滚动不可达）。 */
+        int w = xtc_rowMeasureRange(self, i, &font, xtc_lineText(self, i), 0,
+                                    xtc_lineLen(self, i));
         if (w > contentWidth) contentWidth = w;
     }
     /* 浅拷贝不拥有堆串:无需释放(所有权在 self->m_font)。 */
     size.width = self->m_textWidth > 0 ? self->m_textWidth : contentWidth;
+    /* FixedColumnWidth：页面宽仍是视口宽，但列宽约束下**可视行**可能
+       比页面宽更宽（列数多、行内字宽大）——对标 Qt：文档宽 =
+       max(页面宽, 最宽可视行)（qtextdocumentlayout.cpp 文档尺寸按行宽
+       汇总），故此处按可视行宽修正内容宽（其余模式口径不变）。 */
+    if (self->m_lineWrapMode == (int)XTextControlLineWrap_FixedColumnWidth &&
+        self->m_textWidth > 0) {
+        int rowW = 0;
+        xtc_ensureLayout((XTextControl*)self);
+        for (i = 0; i < self->m_visualCount; ++i) {
+            if (self->m_visualRows[i].width > rowW)
+                rowW = self->m_visualRows[i].width;
+        }
+        if (rowW > size.width) size.width = rowW;
+    }
     /* 高度按可视行数（软换行计入，对标 Qt documentSize）。 */
     size.height = xtc_contentHeight((XTextControl*)self);
     return size;
@@ -5092,6 +7258,24 @@ void XTextControl_setLineWrapMode(XTextControl* self, int mode)
     size = XTextControl_size(self); /* 触发重布局并取新文档尺寸。 */
     xtc_emitSize(self, XTextControl_documentSizeChanged_signal, &size);
     xtc_emitRect(self, XTextControl_updateRequest_signal, NULL);
+}
+
+void XTextControl_setLineWrapColumnOrWidth(XTextControl* self, int w)
+{
+    XSize size;
+    if (!self || self->m_lineWrapColumnOrWidth == w) return;
+    self->m_lineWrapColumnOrWidth = w;
+    /* 对标 QTextEdit::setLineWrapColumnOrWidth（qtextedit.cpp:2551-2557）：
+       值落文档后立即 relayoutDocument ⇒ 折行宽度/列数立即生效。 */
+    xtc_invalidateLayout(self);
+    size = XTextControl_size(self);
+    xtc_emitSize(self, XTextControl_documentSizeChanged_signal, &size);
+    xtc_emitRect(self, XTextControl_updateRequest_signal, NULL);
+}
+
+int XTextControl_lineWrapColumnOrWidth(const XTextControl* self)
+{
+    return self ? self->m_lineWrapColumnOrWidth : 0;
 }
 
 int XTextControl_wordWrapMode(const XTextControl* self)
@@ -5175,7 +7359,7 @@ void XTextControl_moveCursor(XTextControl* self, int operation, int mode)
     if (!self) return;
     oldAnchor = self->m_cursorAnchor;
     moved = xtc_movePosition(self, operation, mode);
-    xtc_notifyCharFormat(self);
+    xtc_updateCurrentCharFormat(self);
     xtc_notifySelection(self, false);
     XTextControl_ensureCursorVisible(self);
     xtc_repaintOldAndNewSelection(self, oldAnchor, oldAnchor);
@@ -5279,8 +7463,12 @@ XPoint XTextControl_anchorPosition(const XTextControl* self, const char* name)
         if (self->m_anchors[i].href &&
             XStrcmp(self->m_anchors[i].href, name) == 0) {
             int line;
+            int row;
             xtc_posToLineCol(self, self->m_anchors[i].start, &line, NULL);
-            result.y = line * self->m_lineHeight;
+            /* [SP-02B] 行顶 y 取该逻辑行首可视行（行盒可不同高）。 */
+            xtc_ensureLayout((XTextControl*)self);
+            row = xtc_rowLowerBound(self, line);
+            result.y = xtc_rowYOf(self, row);
             return result;
         }
     }
@@ -5726,7 +7914,9 @@ void XTextControl_setAlignment(XTextControl* self, int alignment)
     if (!self || self->m_alignment == alignment) return;
     self->m_alignment = alignment;
     /* 对齐只改行起笔 x（行宽/折行不变）⇒ 布局缓存无需失效，重绘即可；
-       光标/选区矩形是从绘制同源函数实时算的，无需另行更新。 */
+       光标/选区矩形是从绘制同源函数实时算的，无需另行更新。逐行 provider
+       存在时本值是 provider 返回 0 的行的回退缺省（见
+       xtc_lineAlignmentOf）。 */
     xtc_emitRect(self, XTextControl_updateRequest_signal, NULL);
     xtc_emitVoid(self, XTextControl_microFocusChanged_signal);
 }
@@ -5734,6 +7924,26 @@ void XTextControl_setAlignment(XTextControl* self, int alignment)
 int XTextControl_alignment(const XTextControl* self)
 {
     return self ? self->m_alignment : (int)XTextControlAlign_Left;
+}
+
+void XTextControl_setLineAlignmentProvider(XTextControl* self,
+                                           XTextControlLineAlignmentFunc fn,
+                                           void* ud)
+{
+    if (!self) return;
+    if (self->m_lineAlignFn == fn && self->m_lineAlignUd == ud) return;
+    self->m_lineAlignFn = fn;
+    self->m_lineAlignUd = ud;
+    /* 与 setAlignment 同拍：逐行对齐只改行起笔 x（绘制/光标/命中/选区
+       实时同源计算），布局缓存不失效，重绘 + microFocusChanged 即可。 */
+    xtc_emitRect(self, XTextControl_updateRequest_signal, NULL);
+    xtc_emitVoid(self, XTextControl_microFocusChanged_signal);
+}
+
+int XTextControl_lineAlignment(const XTextControl* self, int line)
+{
+    if (!self) return (int)XTextControlAlign_Left;
+    return xtc_lineAlignmentOf(self, line);
 }
 
 /* ==================== 公共 API：标准右键菜单 ==================== */
@@ -5937,9 +8147,17 @@ static void VXTextControl_deinit(XTextControl* self)
     self->m_anchorOnMousePress = NULL;
     self->m_highlightedAnchor = NULL;
     self->m_linkToCopy = NULL;
-    xtc_clearMarkdownSource(self);
     xtc_clearPreeditState(self);
     XClassDeinit((XClass*)&self->m_font);
+#if XTEXTDOCUMENT_ON
+    /* 当前插入字符格式（属性表堆载荷）：与 m_font 同层释放。 */
+    XTextFormat_deinit(&self->m_charFormatSpec);
+    /* [SP-02] 编辑态格式覆盖段表（族名堆串 + 数组）。 */
+    xtc_formatSpansClear(self);
+    if (self->m_formatSpans) XFree_System(self->m_formatSpans);
+    self->m_formatSpans = NULL;
+    self->m_formatSpanCap = 0;
+#endif
 #if XTEXTDOCUMENT_ON
     if (self->m_textDoc) {
         /* 只释放内部文档；外部 setDocument 换入的文档归调用方
@@ -5971,9 +8189,6 @@ void XTextControl_init(XTextControl* self)
     XClassSetVtable(self, XTextControl);
     Set_Class_Memory(self, XCLASS_DEFAULT_MEMORY_TYPE);
     Set_Class_IsHeap(self, false);
-    /* Markdown 原文承载显式清零（XMemset 已整清；此处点名防 MSVC /RTC1
-       未初始化检查口径，结构体新增字段必须显式初始化）。 */
-    self->m_markdownSrc = NULL;
     /* 行数组：初始单空行（对标空 QTextDocument 的单空块）。 */
     self->m_lineCap = XTC_CAP_GROW;
     self->m_lines = (XTextControlLine*)XMalloc_System(
@@ -6003,6 +8218,9 @@ void XTextControl_init(XTextControl* self)
        QTextOption::WordWrap；textWidth 未设置（<=0）时不折行）。 */
     self->m_lineWrapMode = (int)XTextControlLineWrap_WidgetWidth;
     self->m_wordWrapMode = (int)XTextControlWrap_WordWrap;
+    /* 定宽换行宽度/列数缺省 0（对标 QTextEdit::lineWrapColumnOrWidth
+       缺省值 0，qtextedit.cpp:90）。 */
+    self->m_lineWrapColumnOrWidth = 0;
     self->m_layoutValid = false;
     /* 外观覆盖缺省（0=未覆盖：正文用调色板 Text、无文本底色）；
        对齐缺省左（对标 Qt 默认 AlignLeft）。 */
@@ -6010,6 +8228,11 @@ void XTextControl_init(XTextControl* self)
     self->m_textBackgroundColorOverride = 0u;
     self->m_alignment = (int)XTextControlAlign_Left;
     XFont_init(&self->m_font);
+#if XTEXTDOCUMENT_ON
+    /* 当前插入字符格式：空字符格式起步（对标 QTextCursor 缺省
+       QTextCharFormat：无任何属性），属性表随 set/merge 增长。 */
+    XTextCharFormat_init(&self->m_charFormatSpec);
+#endif
     /* 行度量跟随缺省字体实测值（与 setFont 末尾同式）。init 直填
        m_font 不走 setFont，若沿用上面两行编译期缺省 16/13，缺省轮廓
        字体实测行高 ≠ 16 ⇒ 绘制行带/行带裁剪/光标矩形全按 16px 走，

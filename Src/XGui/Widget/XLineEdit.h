@@ -187,9 +187,6 @@ typedef struct XLineEdit
                                           失焦不发）。表格/列表 cellWidget 编辑器
                                           场景由宿主开启。 */
     bool    m_clearButtonEnabled;    /**< 清除按钮开关（点击清空文本）。 */
-    int     m_negativeMaxLength;     /**< 负值 maxLength 的壳侧承载（Qt 原样保存
-                                          负值；0 与正数走控制器字段，见
-                                          XLineEdit_setMaxLength 注释）。 */
     XRect   m_clearButtonRect;       /**< 清除按钮命中矩形（绘制时记录）。 */
     XLineEditValidatorFunc m_validator;  /**< 校验回调（借用；NULL=无）。 */
     void*   m_validatorUserData;     /**< 校验回调上下文（借用）。 */
@@ -201,6 +198,11 @@ typedef struct XLineEdit
                                           tripleClickTimer）。 */
     XPoint  m_tripleClick;           /**< 双击坐标快照（对标 QLineEditPrivate::
                                           tripleClick）。 */
+    XTimerId m_dndTimerId;           /**< 拖出启动定时器（XTIMER_INVALID_ID=未启动；
+                                          对标 QLineEditPrivate::dndTimer，
+                                          setDragEnabled + 选区内按下时布防）。 */
+    XPoint  m_mousePressPos;         /**< 左键按下坐标（拖出距离判定基准，对标
+                                          QLineEditPrivate::mousePressPos）。 */
     XValidator* m_validatorObject;   /**< §validator 尾部追加（结构体新增字段
                                           一律尾部追加 + init 显式清零）：
                                           类型化校验器借用指针（NULL=无）。
@@ -305,16 +307,15 @@ const char* XLineEdit_text(const XLineEdit* self);
 const char* XLineEdit_displayText(const XLineEdit* self);
 /**
  * @brief      设置文本（对标 QLineEdit::setText）。
- * @details    光标移到末尾、清除选区；发射 textChanged；内容相同则忽略。
- *             按 Qt 语义清空撤销/重做历史，且不改变 isModified。
- * @note       **同文本早退**：与 Qt 的唯一差异——Qt 即使文本相同也会重置
- *             撤销历史并把光标移到末尾（qlineedit_p.cpp:273-277 →
- *             qwidgetlinecontrol.cpp internalSetText 无条件
+ * @details    光标移到末尾、清除选区；**即使内容相同也照走**——清空
+ *             撤销/重做历史、光标置文本末尾（对齐 Qt qlineedit_p.cpp:
+ *             273-277 → qwidgetlinecontrol.cpp internalSetText 无条件
  *             `m_history.clear()` + `m_cursor = end`；本机 Qt 6.8 探针：
- *             setText 同文本后 undoAvailable 由 1 变 0、cursor 由 2 变 5）。
- *             本库保留同值早退，避免周期回填（如网络页每拍写回 IP/掩码）
- *             在用户编辑途中把光标顶到行尾。需要 Qt 原样语义的调用方
- *             应先 `XLineEdit_clear` 再设置。
+ *             setText 同文本后 undoAvailable 由 1 变 0、cursor 由 2 变 5），
+ *             且不改变 isModified（edited 置 true，失焦会发 editingFinished）。
+ * @note       〔2026-11-23 C3〕原「同文本早退」的项目偏差已撤销，恢复 Qt
+ *             语义。周期性回填的调用方请自行做同值守卫（HSF 网络页
+ *             `net_setTextIfChanged` 即此模式），不要依赖框架特判。
  * @param      self 目标编辑框；可为 NULL。
  * @param      text 新文本（UTF-8）；NULL 时忽略并保持原状态；函数不取得
  *             所有权。
@@ -373,7 +374,10 @@ void XLineEdit_setEchoMode(XLineEdit* self, int echoMode);
 /** @brief 查询最大字符数（对标 QLineEdit::maxLength；默认 32767）。
  * @details Qt 6.8（qlineedit.cpp:347-375）：默认值 32767；setMaxLength(0)
  *          会把现有文本截断为空并禁止后续输入；负值原样保存（QString::
- *          left(负值) 保留整串，见 qwidgetlinecontrol.cpp:731-749）。 */
+ *          left(负值) 保留整串，见 qwidgetlinecontrol.cpp:731-749）。
+ *          实现走控制器单一路径（qwidgetlinecontrol.cpp:370-374
+ *          `d->control->maxLength()` 同款）：负值由控制器字段承载，
+ *          有掩码时返回掩码槽位数。 */
 int XLineEdit_maxLength(const XLineEdit* self);
 /**
  * @brief      设置最大字符数（对标 QLineEdit::setMaxLength）。
@@ -382,14 +386,17 @@ int XLineEdit_maxLength(const XLineEdit* self);
  *             259-265：`m_maxLength = maxLength; setText(m_text);`）：
  *             - 0：现有文本被截断为空串，后续插入整体拒绝并发射
  *               inputRejected（本机 Qt 探针 maxLength=0 后 text 为空）；
- *             - 负值：**原样保存**（本机 Qt 探针 setMaxLength(-3) 后
- *               maxLength()==-3，文本不被截断）。X 控制器对负值会清空/
- *               拒绝（xlc_charsByteLen 对 maxChars<=0 返回 0，属控制器
- *               层口径，本批不改），故壳侧对负值改为「记录到
- *               m_negativeMaxLength、控制器按不限（32767）运行」，
- *               读取与文本行为对齐 Qt；唯一残差是插入后 Qt 还会补发
- *               inputRejected（Qt 的 remaining 为负必然 `s.size() >
- *               remaining`），该亚像素级信号差异见 gaps deferred 记录。
+ *             - 负值：**原样保存并直通控制器**（本机 Qt 6.8.0 offscreen
+ *               探针：setMaxLength(-1)/(-3) 后 maxLength() 回读原值；文本
+ *               不被截断——QString::left(n) 对负 n 返回整串，判定式
+ *               `size_t(n) >= size_t(size())` 无符号化恒真，qstring.h:
+ *               369-373）。控制器 negativeMaxLengthInputPath 已按同口径
+ *               实现（负值=整串截断基准 + 插入溢出补发 inputRejected），
+ *               壳层不再需要哨兵字段，读/写各走控制器单一路径；
+ *             - 有输入掩码时**整次忽略**（qwidgetlinecontrol_p.h:259-261
+ *               `if (m_maskData) return;`：不存值也不重设文本；maxLength
+ *               由掩码槽位数决定，本机探针 mask '999.999' 下
+ *               setMaxLength(3)/(-1) 后 maxLength() 恒为 7）。
  * @param      self 目标编辑框；可为 NULL。
  * @param      maxLength 新上限（0=禁止输入；负值原样保存）。
  * @return     无返回值。
@@ -814,18 +821,20 @@ XMenu* XLineEdit_createStandardContextMenu(XLineEdit* self);
  *             QLineEditPrivate::init 同款），dragEnter/dragMove/dragLeave/
  *             drop 四个事件槽按 qlineedit.cpp:2110-2168 实现（只读拒绝、
  *             仅接受 text/plain、拖动时移动光标、放置时在落点插入文本）。
- *             拖出（拖动选中文本）仍属 Qt 的 QLineEdit::mouseMoveEvent +
- *             QDrag 子系统，本库无 QDrag ⇒ 见 gaps deferred。
+ *             拖出（拖动选中文本）2026-11-23 C9 起同口径：选区内按下布防
+ *             拖出定时器（startDragTime），移动越过 startDragDistance 或
+ *             定时到期经 XPlatformDrag_exec 发起 Copy 拖出（mime = 选中
+ *             文本），MoveAction 且非只读时删除选区（对齐
+ *             QLineEditPrivate::drag，qlineedit_p.cpp:323-334）。
  * @param      self 编辑框对象借用指针；可为 NULL。
  * @return     已启用返回 true；self 为 NULL 返回 false。
  */
 bool XLineEdit_dragEnabled(const XLineEdit* self);
 /**
  * @brief      设置拖拽开关（对标 QLineEdit::setDragEnabled）。
- * @details    仅影响拖出（dragEnabled 在 Qt 中只门控 mouseMoveEvent 里的
- *             startDrag）；**拖入**由 acceptDrops 决定、与开关无关（Qt
- *             的 dropEvent 也不检查 dragEnabled）。本库 dragEnabled 只
- *             存储（拖出待 QDrag），拖入已实现。
+ * @details    只门控**拖出**（Qt 中同样只门控 mouseMoveEvent/按下布防，
+ *             拖入由 acceptDrops 决定、与开关无关）。拖出通路见
+ *             XLineEdit_dragEnabled 的 @details。
  * @param      self 目标编辑框；可为 NULL。
  * @param      b true 启用，false 关闭。
  * @return     无返回值。
@@ -839,7 +848,9 @@ void XLineEdit_setDragEnabled(XLineEdit* self, bool b);
 int XLineEdit_cursorMoveStyle(const XLineEdit* self);
 /**
  * @brief      设置光标移动风格（对标 QLineEdit::setCursorMoveStyle）。
- * @note       当前两种风格行为一致，仅存储字段（视觉风格为后续扩展）。
+ * @note       两种风格在 RTL 文本下方向键走向不同（VisualMoveStyle 下
+ *             Right 按视觉方向前进），已按 Qt qwidgetlinecontrol.cpp:1759-1780
+ *             落地（2026-11-26 S 批）。
  * @param      self 目标编辑框；可为 NULL。
  * @param      style XLineEditCursorMoveStyle 取值。
  * @return     无返回值。

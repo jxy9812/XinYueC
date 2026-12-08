@@ -27,10 +27,18 @@
  *                  clicked=4）。
  *             已对齐（r2，账本 234）：Qt 的 clear() **删除全部按钮**
  *             （实测 addButton 的自定义按钮在 clear 后被析构、QPointer
- *             变空）；本库同口径（延迟销毁以防 clicked Direct 链 UAF），
+ *             变空）；本库同口径。**释放路径单一化（2026-11-27）**：Qt 的
+ *             clear 对全部按钮走同一个立即 `delete button`
+ *             （qdialogbuttonbox.cpp:642-657，无 deleteLater、无发射态
+ *             判断）⇒ 本库也一律立即 XClassDelete（旧的「发射中按钮
+ *             deleteLater」分流已废，锁见 clearUsesSingleImmediateReleasePath）。
  *             clear 后调用方不得再释放这些按钮。旧 apitest
  *             Test/XGuiDemo/xgui_demo_apitest_dialogs.c:806-816 的"clear
  *             后自行释放用户按钮"见 testMigrations。
+ *             **销毁顺序（2026-12-03）**：Qt 的 clear 按 ButtonRole 升序、
+ *             桶内登记正序 `delete button`（qdialogbuttonbox.cpp:648-656）
+ *             ⇒ 本库同序，锁见 clearDeletesInRoleAscendingRegistrationOrder
+ *             （派生探针按钮在 Deinit 槽记账角色+登记序）。
  * @author     XinYueC 团队
  */
 #include "xq_align.h"
@@ -48,6 +56,7 @@
 #include "XVarList.h"
 #include "XCoreApplication.h"
 #include "XEventLoop.h"
+#include "XMemory.h"
 
 /* ==================== 信号探针 ==================== */
 
@@ -258,8 +267,10 @@ XQ_TEST(XDialogButtonBox, membershipRules)
         XQ_EQ_I64(XDialogButtonBox_standardButtons(box), 0);
         XQ_CHECK(XDialogButtonBox_button(box,
                                          XDialogButtonBoxStandard_Ok) == NULL);
-        /* 删除走延迟销毁（clicked Direct 链防 UAF）⇒ 排空后用户按钮被
-         * 真正删除、计数 1。 */
+        /* 单一立即释放路径（Qt 循环体只有 :653 的 `delete button`，
+         * qdialogbuttonbox.cpp:642-657）：**clear 返回时**按钮已释放
+         * （计数 1），不需要排事件；排空事件后仍是 1（不重复销毁）。 */
+        XQ_EQ_I64(dbb_destroyed, 1);
         (void)XCoreApplication_processEvents(XEventLoop_AllEvents);
         XCoreApplication_sendPostedEvents(NULL, XEVENT_TYPE_DEFERRED_DELETE);
         XQ_EQ_I64(dbb_destroyed, 1);
@@ -458,6 +469,394 @@ XQ_TEST(XDialogButtonBox, firstAcceptBecomesDefaultOnShow)
         XClassDelete((XClass*)box3);
     }
 
+    XClassDelete((XClass*)box);
+}
+
+/* ==================== clear 释放口径（偏差收口批 2026-11-27） ==================== */
+
+/** @brief clear() 返回瞬间已销毁的按钮数（在 clear 之后**同一拍**取样的
+ *         可观察点）。Qt 口径：clear 里对每枚按钮立即 `delete button`
+ *         （qdialogbuttonbox.cpp:642-657），所以槽内调用也应当在 clear
+ *         返回那一刻就看见该按钮已析构；旧口径（发射中走 deleteLater）
+ *         此处只能读到 0。 */
+static int dbbc_goneInsideClear = -1;
+static int dbbc_goneCount = 0;
+/** @brief 当前用例的"被测按钮"指针（仅供盒 clicked 槽做**指针值**比对，
+ *         供调用方确认 clicked(button) 的参数确实是那枚按钮）。 */
+static XAbstractButton* g_dbbc_probeButton = NULL;
+
+static void dbbc_goneSlot(XObject* receiver, XVarList* args)
+{
+    (void)receiver; (void)args;
+    ++dbbc_goneCount;
+}
+
+/** @brief 槽内 clear（连在**按钮** clicked 上：Direct）。 */
+static void dbbc_clearSlot(XObject* receiver, XVarList* args)
+{
+    (void)args;
+    XDialogButtonBox_clear((XDialogButtonBox*)receiver);
+    dbbc_goneInsideClear = dbbc_goneCount;
+}
+
+/** @brief 槽内 clear（连在**盒** clicked 上：QDialog 里 accepted/rejected
+ *         处理顺带清空按钮盒的常见形态，此时桥接自己的槽还在栈上）。 */
+static int dbbc_seenArgIsButton = 0;
+static void dbbc_clearSlotFromBoxClicked(XObject* receiver, XVarList* args)
+{
+    /* 盒 clicked 的唯一参数是那枚按钮的借用指针；此处只做指针值比较，
+     * 不解引用（clear 之后它已释放）。 */
+    if (args) {
+        XVarList_args_1(args, XAbstractButton*, argButton);
+        if ((const void*)argButton == (const void*)g_dbbc_probeButton)
+            dbbc_seenArgIsButton = 1;
+    }
+    XDialogButtonBox_clear((XDialogButtonBox*)receiver);
+    dbbc_goneInsideClear = dbbc_goneCount;
+}
+
+/** @brief clear 的释放路径锁（Qt 6.8.3 qdialogbuttonbox.cpp:642-657：全部
+ *         按钮走**同一**立即 `delete button`）：
+ *         ① 空闲调用：clear 返回即全部释放、成员表清空（无须排事件）；
+ *         ② 标准按钮与用户按钮同一路径；
+ *         ③ **发射中**调用（连在按钮 clicked 上的槽里 clear）：不崩，
+ *            且 clear 返回那一拍按钮**已**释放（单一路径；旧 deleteLater
+ *            分流在此读到 0）；
+ *         ④ 发射返回后对象仍只释放一次（不重复、不泄漏）。 */
+XQ_TEST(XDialogButtonBox, clearUsesSingleImmediateReleasePath)
+{
+    XDialogButtonBox* box = XDialogButtonBox_create(NULL, 0);
+    XPushButton* b1;
+    XPushButton* b2;
+    XQ_REQUIRE(box != NULL);
+
+    b1 = XPushButton_create(NULL, 0);
+    b2 = XPushButton_create(NULL, 0);
+    XQ_REQUIRE(b1 != NULL && b2 != NULL);
+    XDialogButtonBox_addButton(box, (XAbstractButton*)b1,
+                               XDialogButtonBoxRole_ActionRole);
+    XDialogButtonBox_addButton(box, (XAbstractButton*)b2,
+                               XDialogButtonBoxRole_ActionRole);
+    dbbc_goneCount = 0;
+    XObject_connect((XObject*)b1, XSignal(XObject_destroyed_signal),
+                    (XObject*)box, dbbc_goneSlot, XConnectionType_Direct);
+    XObject_connect((XObject*)b2, XSignal(XObject_destroyed_signal),
+                    (XObject*)box, dbbc_goneSlot, XConnectionType_Direct);
+
+    /* ① 空闲 clear：返回即已删除（不经事件循环）。 */
+    XDialogButtonBox_clear(box);
+    XQ_EQ_I64(dbbc_goneCount, 2);
+    XQ_EQ_I64(dbb_count(box), 0);
+
+    /* ② 标准按钮同样走立即路径（盒自建按钮与用户按钮不分开处置）。 */
+    {
+        XPushButton* ok = XDialogButtonBox_addButton_3(
+            box, XDialogButtonBoxStandard_Ok);
+        XPushButton* cancel = XDialogButtonBox_addButton_3(
+            box, XDialogButtonBoxStandard_Cancel);
+        XQ_REQUIRE(ok != NULL && cancel != NULL);
+        dbbc_goneCount = 0;
+        XObject_connect((XObject*)ok, XSignal(XObject_destroyed_signal),
+                        (XObject*)box, dbbc_goneSlot, XConnectionType_Direct);
+        XObject_connect((XObject*)cancel,
+                        XSignal(XObject_destroyed_signal),
+                        (XObject*)box, dbbc_goneSlot, XConnectionType_Direct);
+        XDialogButtonBox_clear(box);
+        XQ_EQ_I64(dbbc_goneCount, 2);
+        XQ_EQ_I64(dbb_count(box), 0);
+        XQ_EQ_I64(XDialogButtonBox_standardButtons(box), 0);
+    }
+
+    /* ③ 发射中 clear（连在按钮 clicked 上）：clear 返回那一拍按钮已释放；
+     *    click() 返回后恰好销毁一次，且盒内无残留成员。 */
+    {
+        XPushButton* b3 = XPushButton_create(NULL, 0);
+        XQ_REQUIRE(b3 != NULL);
+        XDialogButtonBox_addButton(box, (XAbstractButton*)b3,
+                                   XDialogButtonBoxRole_ActionRole);
+        dbbc_goneCount = 0;
+        dbbc_goneInsideClear = -1;
+        g_dbbc_probeButton = b3;
+        XObject_connect((XObject*)b3, XSignal(XObject_destroyed_signal),
+                        (XObject*)box, dbbc_goneSlot, XConnectionType_Direct);
+        /* 槽内 clear：直连 clicked 到一个调 clear 的槽（Direct）。
+         * 注意连接顺序：addButton 先接桥接、这里后接 clear 槽，故桥接
+         * 槽先跑完（Qt 侧同序），clear 落在按钮的 clicked 发射帧内。 */
+        XObject_connect((XObject*)b3, XSignal(XAbstractButton_clicked_signal),
+                        (XObject*)box, dbbc_clearSlot, XConnectionType_Direct);
+        XAbstractButton_click((XAbstractButton*)b3);
+        /* 关键判据：clear 返回瞬间已销毁（单一立即路径），不是 0。 */
+        XQ_EQ_I64(dbbc_goneInsideClear, 1);
+        XQ_EQ_I64(dbbc_goneCount, 1);
+        XQ_EQ_I64(dbb_count(box), 0);
+    }
+
+    /* ④ 排空事件：仍只销毁一次（桥接的内部延迟回收不重复删按钮）。 */
+    (void)XCoreApplication_processEvents(XEventLoop_AllEvents);
+    XCoreApplication_sendPostedEvents(NULL, XEVENT_TYPE_DEFERRED_DELETE);
+    XQ_EQ_I64(dbbc_goneCount, 1);
+    XQ_EQ_I64(dbb_count(box), 0);
+
+    /* ⑤ 发射中 clear 的另一形态：槽连在**盒** clicked 上（桥接槽仍在栈上）。
+     *    角色信号应按点击当时的角色照发（Qt 实测：clicked 槽删掉按钮后
+     *    仍发 accepted——角色在 :878 先取定、clicked 后按 :886-899 发），
+     *    且 clear 返回即已释放。 */
+    {
+        XPushButton* b4 = XPushButton_create(NULL, 0);
+        XQ_REQUIRE(b4 != NULL);
+        XDialogButtonBox_addButton(box, (XAbstractButton*)b4,
+                                   XDialogButtonBoxRole_AcceptRole);
+        dbbc_goneCount = 0;
+        dbbc_goneInsideClear = -1;
+        dbbc_seenArgIsButton = 0;
+        g_dbbc_probeButton = b4;
+        dbb_sigReset();
+        XObject_connect((XObject*)b4, XSignal(XObject_destroyed_signal),
+                        (XObject*)box, dbbc_goneSlot, XConnectionType_Direct);
+        XObject_connect((XObject*)box,
+                        XSignal(XDialogButtonBox_clicked_signal),
+                        (XObject*)box, dbbc_clearSlotFromBoxClicked,
+                        XConnectionType_Direct);
+        XObject_connect((XObject*)box,
+                        XSignal(XDialogButtonBox_accepted_signal),
+                        (XObject*)box, dbb_acceptedSlot,
+                        XConnectionType_Direct);
+        XAbstractButton_click((XAbstractButton*)b4);
+        XQ_EQ_I64(dbbc_seenArgIsButton, 1);   /* clicked(button) 收到的是本按钮 */
+        XQ_EQ_I64(dbbc_goneInsideClear, 1);   /* clear 返回即已释放 */
+        XQ_EQ_I64(dbbc_goneCount, 1);
+        XQ_EQ_I64(dbb_count(box), 0);
+        XQ_EQ_I64(dbb_accepted, 1);           /* 角色信号照发（Qt 同口径） */
+    }
+
+    /* ⑥ 收尾排空：⑤ 里被延迟回收的**桥接**（内部对象）在此时释放，
+     *    按钮侧仍只销毁一次（不重复删）。 */
+    (void)XCoreApplication_processEvents(XEventLoop_AllEvents);
+    XCoreApplication_sendPostedEvents(NULL, XEVENT_TYPE_DEFERRED_DELETE);
+    XQ_EQ_I64(dbbc_goneCount, 1);
+    XQ_EQ_I64(dbb_count(box), 0);
+
+    XClassDelete((XClass*)box);
+}
+
+/* ==================== clear 销毁顺序锁（2026-12-03 对齐） ==================== */
+
+/** @brief 销毁顺序探针按钮：XPushButton 派生，EXClass_Deinit 槽把
+ *         「角色 + 桶内登记序号」追加进静态日志。
+ *  @details Qt 6.8.3 的 clear（qdialogbuttonbox.cpp:642-657）按 ButtonRole
+ *           桶**升序**（:648 `for (int i = 0; i < NRoles; ++i)`）、桶内
+ *           **登记正序**（:650 `for (auto button : std::as_const(list))`）
+ *           逐个 `delete button`（:653）——本探针让该销毁顺序成为可观测
+ *           事实（`delete` 本身只能由析构槽观察）。 */
+XCLASS_DEFINE_BEGING(XDBOrderProbeButton)
+XCLASS_DEFINE_EXTEND_END(XDBOrderProbeButton, XPushButton)
+
+typedef struct XDBOrderProbeButton
+{
+    XPushButton m_base; /**< 基类；必须第一个。 */
+    int m_role;         /**< 登记角色（XDialogButtonBoxRole 值）。 */
+    int m_regOrder;     /**< 桶内登记序号（0 起，按 addButton 先后）。 */
+} XDBOrderProbeButton;
+
+#define XDB_ORDER_LOG_MAX 16
+static int s_orderLogRole[XDB_ORDER_LOG_MAX];
+static int s_orderLogOrder[XDB_ORDER_LOG_MAX];
+static int s_orderLogCount = 0;
+static int s_orderProbeAlive = 0;
+
+static void xdbOrderProbe_deinit(XDBOrderProbeButton* self)
+{
+    if (self) {
+        if (s_orderLogCount < XDB_ORDER_LOG_MAX) {
+            s_orderLogRole[s_orderLogCount] = self->m_role;
+            s_orderLogOrder[s_orderLogCount] = self->m_regOrder;
+        }
+        ++s_orderLogCount;
+        --s_orderProbeAlive;
+    }
+    /* 回落父类（XPushButton）Deinit：菜单摘链 + XAbstractButton/XWidget
+     * 资源回收（_base 契约：派生槽内回落父类必须 XClass_Deinit_Parent）。 */
+    XClass_Deinit_Parent(XPushButton, (XPushButton*)self);
+}
+
+static XVtable* XDBOrderProbeButton_class_init(void)
+{
+    XVTABLE_INIT_DEFAULT(XDBOrderProbeButton)
+    XVTABLE_INHERIT_XCLASS(XPushButton);
+    XVTABLE_OVERLOAD_DEFAULT(EXClass_Deinit, xdbOrderProbe_deinit);
+    return XVTABLE_DEFAULT;
+}
+
+/** @brief 堆上创建顺序探针（盒 clear 负责删除；用例自带兜底释放）。 */
+static XDBOrderProbeButton* xdbOrderProbeCreate(int role, int regOrder)
+{
+    XDBOrderProbeButton* p =
+        (XDBOrderProbeButton*)XMemory_malloc(sizeof(*p),
+                                             XCLASS_DEFAULT_MEMORY_TYPE);
+    if (!p) return NULL;
+    XMemset(p, 0, sizeof(*p));
+    XPushButton_init(&p->m_base, NULL, 0);
+    XClassSetVtable(p, XDBOrderProbeButton);
+    Set_Class_Memory(p, XCLASS_DEFAULT_MEMORY_TYPE);
+    Set_Class_IsHeap(p, true);
+    p->m_role = role;
+    p->m_regOrder = regOrder;
+    ++s_orderProbeAlive;
+    return p;
+}
+
+/** @brief clear 销毁顺序 = ButtonRole **升序** + 桶内**登记正序**
+ *         （Qt 6.8.3 qdialogbuttonbox.cpp:648-656：外层角色桶升序、内层
+ *         `for (auto button : list)` 登记序 `delete button`；桶在
+ *         visibleButtons :670-680 也是同序拼接）。
+ *         登记序刻意打乱角色序，且 Accept/Reject 两桶各两枚：
+ *           reg0 Reject(r0) → reg1 Accept(a0) → reg2 Help(h0) →
+ *           reg3 Accept(a1) → reg4 Reject(r1) → reg5 Destructive(d0)
+ *         稳定分桶后成员表（buttons()）为
+ *           Accept(a0,a1) → Reject(r0,r1) → Destructive(d0) → Help(h0)
+ *         ⇒ Qt 的 Deinit 日志顺序应为
+ *           (Accept,0) (Accept,1) (Reject,0) (Reject,1)
+ *           (Destructive,0) (Help,0)。
+ *         旧实现从表尾倒序删（角色降序、桶内逆序）：
+ *           (Help,0) (Destructive,0) (Reject,1) (Reject,0)
+ *           (Accept,1) (Accept,0) —— 本用例首条角色断言即红（A/B 取证
+ *           见返回说明）。
+ *         同时保留既有立即释放语义：clear 返回那一拍全部析构完成
+ *         （与 clearUsesSingleImmediateReleasePath 同口径）。 */
+XQ_TEST(XDialogButtonBox, clearDeletesInRoleAscendingRegistrationOrder)
+{
+    XDialogButtonBox* box = XDialogButtonBox_create(NULL, 0);
+    XDBOrderProbeButton* r0;
+    XDBOrderProbeButton* a0;
+    XDBOrderProbeButton* h0;
+    XDBOrderProbeButton* a1;
+    XDBOrderProbeButton* r1;
+    XDBOrderProbeButton* d0;
+    XQ_REQUIRE(box != NULL);
+
+    s_orderLogCount = 0;
+    s_orderProbeAlive = 0;
+
+    r0 = xdbOrderProbeCreate((int)XDialogButtonBoxRole_RejectRole, 0);
+    a0 = xdbOrderProbeCreate((int)XDialogButtonBoxRole_AcceptRole, 0);
+    h0 = xdbOrderProbeCreate((int)XDialogButtonBoxRole_HelpRole, 0);
+    a1 = xdbOrderProbeCreate((int)XDialogButtonBoxRole_AcceptRole, 1);
+    r1 = xdbOrderProbeCreate((int)XDialogButtonBoxRole_RejectRole, 1);
+    d0 = xdbOrderProbeCreate((int)XDialogButtonBoxRole_DestructiveRole, 0);
+    XQ_REQUIRE(r0 && a0 && h0 && a1 && r1 && d0);
+
+    XDialogButtonBox_addButton(box, (XAbstractButton*)r0,
+                               XDialogButtonBoxRole_RejectRole);
+    XDialogButtonBox_addButton(box, (XAbstractButton*)a0,
+                               XDialogButtonBoxRole_AcceptRole);
+    XDialogButtonBox_addButton(box, (XAbstractButton*)h0,
+                               XDialogButtonBoxRole_HelpRole);
+    XDialogButtonBox_addButton(box, (XAbstractButton*)a1,
+                               XDialogButtonBoxRole_AcceptRole);
+    XDialogButtonBox_addButton(box, (XAbstractButton*)r1,
+                               XDialogButtonBoxRole_RejectRole);
+    XDialogButtonBox_addButton(box, (XAbstractButton*)d0,
+                               XDialogButtonBoxRole_DestructiveRole);
+    XQ_EQ_I64(dbb_count(box), 6);
+    XQ_EQ_I64(s_orderLogCount, 0); /* 登记不动按钮（未析构）。 */
+
+    XDialogButtonBox_clear(box);
+
+    /* 立即释放路径不变：clear 返回即全部析构、成员表已空。 */
+    XQ_EQ_I64(s_orderLogCount, 6);
+    XQ_EQ_I64(s_orderProbeAlive, 0);
+    XQ_EQ_I64(dbb_count(box), 0);
+
+    /* Qt 顺序：角色升序、桶内登记正序。 */
+    XQ_EQ_I64(s_orderLogRole[0], (int)XDialogButtonBoxRole_AcceptRole);
+    XQ_EQ_I64(s_orderLogOrder[0], 0);
+    XQ_EQ_I64(s_orderLogRole[1], (int)XDialogButtonBoxRole_AcceptRole);
+    XQ_EQ_I64(s_orderLogOrder[1], 1);
+    XQ_EQ_I64(s_orderLogRole[2], (int)XDialogButtonBoxRole_RejectRole);
+    XQ_EQ_I64(s_orderLogOrder[2], 0);
+    XQ_EQ_I64(s_orderLogRole[3], (int)XDialogButtonBoxRole_RejectRole);
+    XQ_EQ_I64(s_orderLogOrder[3], 1);
+    XQ_EQ_I64(s_orderLogRole[4], (int)XDialogButtonBoxRole_DestructiveRole);
+    XQ_EQ_I64(s_orderLogOrder[4], 0);
+    XQ_EQ_I64(s_orderLogRole[5], (int)XDialogButtonBoxRole_HelpRole);
+    XQ_EQ_I64(s_orderLogOrder[5], 0);
+
+    XClassDelete((XClass*)box);
+}
+
+/* ==================== SP-01：hiddenButtons 隐藏成员层 ==================== */
+/** @brief 隐藏成员语义（对齐 Qt 6.8 qdialogbuttonbox.cpp:925-936 +
+ *         :731-760 HideEvent 分支）：
+ *         ① Hide ⇒ 移出角色桶（buttons() 不含）、buttonRole 仍报、父仍是盒；
+ *         ② Show ⇒ 按原角色回表；
+ *         ③ 标准按钮隐藏 ⇒ standardButtons()/standardButton() 保留；
+ *         ④ 隐藏后 clear() ⇒ 可见按钮全删、隐藏者存活（Qt clear 只遍历
+ *            角色桶）；盒析构时隐藏者随子级联回收。 */
+XQ_TEST(XDialogButtonBox, hiddenButtonLayer)
+{
+    XDialogButtonBox* box = XDialogButtonBox_create(NULL, 0);
+    XPushButton* a;
+    XPushButton* b;
+    XPushButton* c;
+    XPushButton* ok;
+    XQ_REQUIRE(box != NULL);
+    a = XPushButton_create((XWidget*)box, 0);
+    b = XPushButton_create((XWidget*)box, 0);
+    c = XPushButton_create((XWidget*)box, 0);
+    XQ_REQUIRE(a != NULL && b != NULL && c != NULL);
+    XDialogButtonBox_addButton(box, (XAbstractButton*)a,
+                               XDialogButtonBoxRole_AcceptRole);
+    XDialogButtonBox_addButton(box, (XAbstractButton*)b,
+                               XDialogButtonBoxRole_RejectRole);
+    XDialogButtonBox_addButton(box, (XAbstractButton*)c,
+                               XDialogButtonBoxRole_HelpRole);
+    XQ_EQ_I64(dbb_count(box), 3);
+    /* 〔SP-01 测试前提〕Hide 跟踪以「可见→隐藏」事件为触发（Qt 的
+     * HideToParent 同款）：先显式显示盒，让子按钮获得生效可见，
+     * 否则对从未显示过的控件 hide 不派发 HIDE（同值可见早退）。 */
+    XWidget_show((XWidget*)box);
+    XQ_CHECK(XWidget_isVisible((XWidget*)b));
+
+    /* ① Hide：移出 buttons()、角色仍可查、父保持为盒（Qt HideEvent 分支
+     *    不置 parent 0）。 */
+    XWidget_hide((XWidget*)b);
+    XQ_EQ_I64(dbb_count(box), 2);
+    XQ_EQ_I64((int)XDialogButtonBox_buttonRole(box, (XAbstractButton*)b),
+              (int)XDialogButtonBoxRole_RejectRole);
+    XQ_CHECK_MSG(XWidget_parentWidget((XWidget*)b) == (XWidget*)box,
+                 "隐藏成员父仍应是盒（Qt HideEvent 不置 parent 0）");
+
+    /* ② Show：回表且角色不变。 */
+    XWidget_show((XWidget*)b);
+    XQ_EQ_I64(dbb_count(box), 3);
+    XQ_EQ_I64((int)XDialogButtonBox_buttonRole(box, (XAbstractButton*)b),
+              (int)XDialogButtonBoxRole_RejectRole);
+
+    /* ③ 标准按钮隐藏：standardButtons/standardButton 保留（Qt
+     *    standardButtonMap 在 HideEvent 分支不清）。 */
+    ok = XDialogButtonBox_addButton_3(box, XDialogButtonBoxStandard_Ok);
+    XQ_REQUIRE(ok != NULL);
+    XQ_CHECK((XDialogButtonBox_standardButtons(box) &
+              (int)XDialogButtonBoxStandard_Ok) != 0);
+    XWidget_hide((XWidget*)ok);
+    XQ_CHECK_MSG((XDialogButtonBox_standardButtons(box) &
+                  (int)XDialogButtonBoxStandard_Ok) != 0,
+                 "隐藏的标准按钮仍应计入 standardButtons（Qt 同位）");
+    XQ_EQ_I64((int)XDialogButtonBox_standardButton(box,
+                                                   (XAbstractButton*)ok),
+              (int)XDialogButtonBoxStandard_Ok);
+    XWidget_show((XWidget*)ok);
+
+    /* ④ 隐藏一枚后 clear：可见按钮全删、隐藏者存活且角色仍可查
+     *    （Qt clear 只遍历 NRoles 桶，隐藏桶不删）。 */
+    XWidget_hide((XWidget*)c);
+    XQ_EQ_I64(dbb_count(box), 3); /* 可见：a、b、ok */
+    XDialogButtonBox_clear(box);
+    XQ_EQ_I64(dbb_count(box), 0);
+    XQ_EQ_I64((int)XDialogButtonBox_buttonRole(box, (XAbstractButton*)c),
+              (int)XDialogButtonBoxRole_HelpRole);
+
+    /* 隐藏者随盒析构回收（父仍是盒 ⇒ 子级联释放，无需单独删）。 */
     XClassDelete((XClass*)box);
 }
 

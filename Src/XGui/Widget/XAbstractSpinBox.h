@@ -198,6 +198,23 @@ typedef struct XAbstractSpinBox
                                             Qt setLineEdit 的 `if (!d->edit->
                                             validator()) ...`，qabstractspinbox
                                             .cpp:684-685）。init 显式清零。 */
+    uint32_t m_hoverSubControl;        /**< §B3 尾部追加（init 显式清零）：当前
+                                            悬停子控件（XStyleSC_SpinBox* 位；
+                                            0=无）。由 enter/leave/move 经
+                                            XAbstractSpinBox_updateHoverControl
+                                            命中测试写入；XSpinBox 绘制时落进
+                                            XStyleOption::m_hoverSubControl
+                                            （对标 QAbstractSpinBox::
+                                            initStyleOption 未按下时的
+                                            `option->activeSubControls =
+                                            d->hoverControl`，
+                                            qabstractspinbox.cpp:1691-1695）。 */
+    uint8_t m_suppressForwardFinished : 1; /**< 〔2026-11-21 尾部追加，init 清零〕
+                                            内部一次性抑制位：失焦路径已由
+                                            事件过滤器结算并发射过
+                                            editingFinished ⇒ 紧接着内嵌编辑框
+                                            的转发槽不要再发一次（否则双发）。
+                                            过滤器置位、转发槽消费后清零。 */
 } XAbstractSpinBox;
 
 /* ==================== 生命周期 ==================== */
@@ -408,6 +425,45 @@ int XAbstractSpinBox_buttonState(const XAbstractSpinBox* self);
  * @return     无返回值。
  */
 void XAbstractSpinBox_setStepModifierDown(XAbstractSpinBox* self, bool down);
+
+/* ==================== 悬停子控件（§B3；控件本地坐标） ==================== */
+
+/**
+ * @brief      按控件本地坐标刷新悬停子控件（enter/leave/move 的内部入口）。
+ * @details    对标 QAbstractSpinBoxPrivate::updateHoverControl
+ *             （qabstractspinbox.cpp:1415-1427；:1334 / :1362 的按下与移动
+ *             两处调用）：
+ *             命中结果写 m_hoverSubControl，变化时标脏自矩形。
+ *             命中口径：先经样式 `XStyle_hitTestComplexControl_base`
+ *             （CC_SpinBox，子控件序 Up→Down→Frame→EditField，与
+ *             qcommonstyle.cpp:3991-4004 的命中序一致）；
+ *             - Up/Down ⇒ 对应位；
+ *             - 其余点再判是否落在 SC_SpinBoxEditField 矩形内 ⇒
+ *               XStyleSC_SpinBoxEditField（只做跟踪——Qt 6.8 Fusion 没有
+ *               编辑区悬停视觉，见 xcs_drawSpinBox 函数头）；
+ *             - 其余（frame 内圈/越界）⇒ 0。
+ *             无样式时回落「右端 16px 整列、上下各半、其余为编辑区」的
+ *             非样式绘制几何。
+ * @param      self 微调框对象；NULL 时零操作。
+ * @param      x    控件本地 X。
+ * @param      y    控件本地 Y。
+ * @return     无返回值。
+ */
+void XAbstractSpinBox_updateHoverControl(XAbstractSpinBox* self, int x, int y);
+/**
+ * @brief      当前悬停子控件（XStyleSC_SpinBox* 位；0=无）。
+ * @details    由悬停事件族驱动（XAbstractSpinBox_updateHoverControl 在
+ *             HoverEnter/HoverLeave/HoverMove 上刷新；Qt
+ *             QAbstractSpinBox::event 同口径，qabstractspinbox.cpp:763-766）。
+ *             **不再**借用内嵌编辑框的 UnderMouse 作权宜闸：框架在指针
+ *             移动派发路径上按 WA_Hover 父链扇出 HoverMove（XWidget.c
+ *             xwidget_dispatchHoverMove，对标 qapplication.cpp:2788-2806
+ *             的祖先上溯），指针进入内嵌编辑框后微调框照样拿到悬停更新，
+ *             故本查询恒返回真实命中位。
+ * @param      self 微调框对象；NULL 返回 0。
+ * @return     悬停子控件位组合。
+ */
+uint32_t XAbstractSpinBox_hoverControl(const XAbstractSpinBox* self);
 
 /* ==================== 虚槽（子类重载；*_base 为多态调度入口） ==================== */
 

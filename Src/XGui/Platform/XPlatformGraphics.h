@@ -228,15 +228,51 @@ void XPlatformGraphicsDriver_destroyVulkanWindowSurface(void* instance,
                                                         void* surface);
 
 /**
+ * @brief      平台离屏表面的**实际**格式回读值（对标 QSurfaceFormat 的可回读子集）。
+ * @details    由 Driver 在表面创建成功后按平台真实配置填写；某字段为 -1
+ *             （或 0=未知）时调用方按公共默认值处理。数值口径与高层
+ *             XSurfaceFormat 的公开枚举保持一致（renderableType
+ *             1=OpenGL / 2=OpenGLES；profile 0=NoProfile / 1=Core /
+ *             2=Compatibility；swapBehavior 1=Single / 2=Double /
+ *             3=Triple），但本层**不复用** XGui/Style 头（平台层不反向
+ *             依赖高层类型）。对标 QPlatformOffscreenSurface::format()。
+ */
+typedef struct XPlatformSurfaceFormat
+{
+    int redBufferSize;      /**< 红色缓冲位深；-1 未知。 */
+    int greenBufferSize;    /**< 绿色缓冲位深；-1 未知。 */
+    int blueBufferSize;     /**< 蓝色缓冲位深；-1 未知。 */
+    int alphaBufferSize;    /**< 透明缓冲位深；-1 未知。 */
+    int depthBufferSize;    /**< 深度缓冲位深；-1 未知。 */
+    int stencilBufferSize;  /**< 模板缓冲位深；-1 未知。 */
+    int samples;            /**< 多重采样数；0=无多重采样；-1 未知。 */
+    int renderableType;     /**< 可渲染类型（1=OpenGL / 2=OpenGLES）；0 未知。 */
+    int majorVersion;       /**< 上下文主版本；0 未知。 */
+    int minorVersion;       /**< 上下文次版本；0 未知。 */
+    int profile;            /**< 0=NoProfile / 1=Core / 2=Compatibility。 */
+    int swapBehavior;       /**< 1=Single / 2=Double / 3=Triple；0 未知。 */
+} XPlatformSurfaceFormat;
+
+/**
+ * @brief      把格式描述初始化为「未知」（数值字段 -1、枚举字段 0）。
+ * @param      self 目标格式；可为 NULL（不执行任何操作）。
+ */
+void XPlatformSurfaceFormat_init(XPlatformSurfaceFormat* self);
+
+/**
  * @brief      创建可绑定 OpenGL 的离屏表面（默认 1x1，Drive 决定实现）。
  * @param      width 期望宽度（像素）；0 按 1 处理。
  * @param      height 期望高度（像素）；0 按 1 处理。
  * @param      outState 输出平台原生状态（由 Driver 拥有，经
  *             destroyOffscreen 释放）；失败时置 NULL。
+ * @param      outFormat 输出平台**实际**格式（对标
+ *             QPlatformOffscreenSurface::format）；可为 NULL（不写出）。
+ *             失败时按「未知」填充。EGL/GLX/WGL 各自从已选配置回读。
  * @return     创建成功返回 true；平台不支持或创建失败返回 false。
  */
 bool XPlatformGraphicsDriver_createOffscreen(uint32_t width, uint32_t height,
-                                             void** nativeState);
+                                             void** nativeState,
+                                             XPlatformSurfaceFormat* outFormat);
 /**
  * @brief      释放 createOffscreen 输出的平台原生状态。
  * @param      nativeState 平台原生状态；可为 NULL（不执行任何操作）。
@@ -311,6 +347,19 @@ uint32_t XPlatformOffscreenSurface_width(const XPlatformOffscreenSurface* self);
  * @return     高度（像素）；入参非法返回 0。
  */
 uint32_t XPlatformOffscreenSurface_height(const XPlatformOffscreenSurface* self);
+/**
+ * @brief      回读离屏表面的平台**实际**格式
+ *             （对标 QPlatformOffscreenSurface::format）。
+ * @details    格式在 create_ex 成功时由 Driver 从已选平台配置快照下来，
+ *             之后不再变化（Qt 的平台表面同样在创建期定型）。与
+ *             XOffscreenSurface::format() 的 Qt 三分支对应：拿到平台值
+ *             即返回它，而不是请求格式。
+ * @param      self 目标表面；可为 NULL。
+ * @param      outFormat 输出目标；可为 NULL（不写出，只作可用性查询）。
+ * @return     表面有效返回 true；无效时 outFormat 按「未知」填充并返回 false。
+ */
+bool XPlatformOffscreenSurface_format(const XPlatformOffscreenSurface* self,
+                                      XPlatformSurfaceFormat* outFormat);
 
 /**
  * @brief      查询离屏 GL 上下文中的扩展函数指针（GPU 渲染后端用）。

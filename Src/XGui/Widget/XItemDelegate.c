@@ -14,16 +14,46 @@
 
 #include "XItemDelegate.h"
 
+/* [SP-06 2026-12-04] EditRole 文本 ↔ 编辑器类型值的格式串与族判别已移入
+ * XItemEditorFactory.c 的值属性注册表（内建族惰性登记），本文件不再需要
+ * 数值/日期解析头与各控件族头。 */
+#include "XGuiConfig.h"
 #include "XLineEdit.h"
+#include "XItemEditorFactory.h"
+#include "XObject.h"  /* XObject_deleteLater / installEventFilter / emitSignal。 */
 #include "XMemory.h"
 #include "XClass.h"
 #include "XVarList.h"
 #include "XEvent.h"
 #include "XEventType.h"
 #include "XStyleOption.h"  /* XStyleOptionViewItem / XStyleOptionViewItem_init（paint/sizeHint 选项）。 */
+#include "XStyle.h"        /* 缺省 Paint 的 drawCheck/drawFocus 经样式绘制
+                            * （XStyle_subElementRect_base/drawPrimitive_base/
+                            * defaultStyle；头内本体按 XSTYLE_ON 裁剪）。 */
 #include "XPainter.h"      /* XPainter_save/restore/setClipRect（绘制裁剪）。 */
+#include "XIcon.h"         /* 缺省 Paint 的装饰（图标）绘制（XIcon_isNull/pixmap）。 */
+#include "XPixmap.h"       /* 同上（图标像素图承载）。 */
+#include "XCommonStyle.h"  /* 缺省 Paint 的文本省略（XCommonStyle_elideText）。 */
+#include "XTextLayout.h"   /* [Qt 对齐 2026-11-18] WrapText 换行布局（行表/
+                            * 总高/行内对齐；QTextLayout 的有界子集）。 */
+#include "XTextOption.h"   /* 换行模式（WrapAtWordBoundaryOrAnywhere）。 */
 
 #if XWIDGET_ON && XTABLEWIDGET_ON
+
+/* ==================== 绘制与测量的共用常量（绘制与测宽同源同参） ==================== */
+
+/** @brief 装饰（图标）与文本起笔之间的间隙（像素）。
+ *  @details 缺省 Paint 的装饰占位 `contentX += dw + 4` 与缺省 sizeHint
+ *           的装饰占位宽（图标宽 + 本值）**同源**——图标不得压住文本，
+ *           绘制与测宽用同一份常量，不得各写一份。 */
+#define XIID_DECO_GAP 4
+
+/** @brief 装饰缺省尺寸（option 未给 m_decorationSize 时的兜底，像素）。
+ *  @details 缺省 Paint 的 `dw/dh` 与缺省 sizeHint 的装饰矩形兜底同源。
+ *           「未给」按 Qt 的 QSize 有效性判据判定：任一轴 **负** ⇒ 未设置
+ *           ⇒ 取本兜底；任一轴 **零** ⇒ 显式空盒（QSize(0,0) 有效但
+ *           QIcon::pixmap 为空图）⇒ 不绘制、不占位。 */
+#define XIID_DECO_FALLBACK 16
 
 /* ==================== 信号发射助手 ==================== */
 
@@ -55,6 +85,17 @@ static void xide_emitEditorHint(XItemDelegate* self, size_t signal,
 }
 
 /* ==================== 默认虚槽实现（对标 QStyledItemDelegate 缺省编辑器） ==================== */
+
+static XVtable* XItemLineEditor_class_init(void);
+
+/* [SP-06 2026-12-04] 编辑器值读写统一走注册表（XItemEditorFactory 的
+ * XItemEditorFactory_editorValueText / _setEditorValueText）：按编辑器类表
+ * 沿 vtable 父链查 getter/setter。内建族（行编辑/勾选/自旋/日期/时间/
+ * 日期时间）由工厂模块惰性登记，自定义族由调用方登记；未登记族安全跳过
+ * （不崩、不污模型）。对标 Qt qitemdelegate.cpp:498-533 的
+ * `editor->metaObject()->userProperty()` 反射；此前按控件族硬编码的
+ * 判别 if 链已拆除（族判别与 Qt QVariant::toString 格式串一并落在工厂
+ * 模块，与「工厂已知族」同源）。 */
 
 static void VXItemDelegate_defaultSetEditorData(XItemDelegate* self,
                                                 XWidget* editor,
@@ -169,15 +210,67 @@ static XVtable* XItemLineEditor_class_init(void)
     return XVTABLE_DEFAULT;
 }
 
-/** @brief 创建编辑器：内嵌行编辑器（父控件=视图，对象移交视图托管）。 */
+/** @brief 创建编辑器：工厂链（显式工厂 → 应用替换的进程缺省工厂）→
+ *         内嵌行编辑器缺省路径（父控件=视图，对象移交视图托管）。 */
 static XWidget* VXItemDelegate_defaultCreateEditor(XItemDelegate* self,
                                                    XAbstractItemView* view,
                                                    int row, int col)
 {
     XItemLineEditor* editor;
+    const XItemEditorFactory* factory;
     (void)row;
     (void)col;
     if (!view) return NULL;
+    /* [B7 2026-12-08 补 factory 回落链] Qt 事实源：
+     *   - qitemdelegate.cpp:472-487：`const QItemEditorFactory *factory =
+     *     d->f; if (factory == nullptr) factory =
+     *     QItemEditorFactory::defaultFactory(); QWidget *w =
+     *     factory->createEditor(index.data(Qt::EditRole).userType(), parent);
+     *     if (w) w->setFocusPolicy(Qt::WheelFocus);`（QStyledItemDelegate
+     *     同口径：qstyleditemdelegate.cpp:59-62 的
+     *     `factory ? factory : defaultFactory()` 与 :412-421 的 createEditor）；
+     *   - qitemeditorfactory.cpp:138-146：工厂内 creatorMap 未命中时若非
+     *     自身则回落 `defaultFactory()->createEditor(...)`（该环已由
+     *     XItemEditorFactory_createEditor 实现）。
+     * 旧实现只走 `d->f`（显式设置的工厂），`d->f == nullptr ⇒
+     * defaultFactory()` 这一环缺失 —— 应用经 setDefaultFactory() 换装的
+     * 进程缺省工厂对「未设委托工厂」的委托完全无效（Qt 文档明示新缺省
+     * 工厂对既有与新委托都生效）。现补齐该环。
+     * 仍登记的有界差异（不翻行，矩阵行维持「映射」）：
+     *   ① userType 恒 10（QString）：模型 EditRole 只有 XString 文本通道，
+     *      表达不了 QVariant 的 `EditRole.userType()` —— 形状差异；
+     *   ② 内建缺省工厂（XDefaultItemEditorFactory）不进入本分支：其
+     *      QString 编辑器是同族裸 XLineEdit，而本库缺省编辑路径由内嵌
+     *      XItemLineEditor 承载（Return/Esc/Tab 键处理、主题类名
+     *      XItemLineEditor、虚拟键盘族判定均依赖它）⇒ 「内建缺省」等价于
+     *      本库的内嵌编辑器缺省路径（QExpandingLineEdit 的 X 等价物）；
+     *   ③ 工厂链全落空（显式/缺省工厂均无产出）⇒ Qt 返回 nullptr（视图
+     *      不开编辑器），本库回落内嵌行编辑器（保证编辑可用）——
+     *      fail-open 方向的有界差异。
+     * [SP-06 2026-12-04] 类型协商保持现状：仍按 userType=10 向工厂要编辑器
+     * ——模型 EditRole 只有 XString 文本通道，表达不了 Qt QVariant 的
+     * userType，这是**形状差异**（登记，不翻）。委托侧的值读写键已改为
+     * 编辑器**类表**注册表（与 userType 解耦，见 XItemEditorFactory.h 的
+     * 值属性编解码注册表段）：自定义工厂返回任意控件，只要调用方登记了
+     * getter/setter 即可装初值/回写。 */
+    factory = self ? self->m_itemEditorFactory : NULL;
+    if (!factory && !XItemEditorFactory_defaultFactoryIsBuiltin())
+        factory = XItemEditorFactory_defaultFactory();
+    if (factory)
+    {
+        XWidget* w = XItemEditorFactory_createEditor(
+            factory, 10 /* QMetaType::QString */, (XWidget*)view);
+        if (w)
+        {
+            /* Qt :484-487：工厂产出的编辑器统一设 WheelFocus。 */
+            XWidget_setFocusPolicy(w, XWidgetFocusPolicy_WheelFocus);
+            /* [2026-11-24 F5] 装提交链过滤器（Qt 视图把委托装成编辑器
+             * 事件过滤器，qabstractitemview.cpp:4487）。内嵌 XItemLineEditor
+             * 自带键处理，不经此分支。 */
+            XObject_installEventFilter((XObject*)w, (XObject*)self);
+            return w;
+        }
+    }
     editor =
         (XItemLineEditor*)XMemory_malloc(sizeof(*editor),
                                          XCLASS_DEFAULT_MEMORY_TYPE);
@@ -202,8 +295,9 @@ static void VXItemDelegate_defaultDestroyEditor(XItemDelegate* self,
     XObject_deleteLater((XObject*)editor);
 }
 
-/** @brief 装载初值：EditRole 文本 + 全选（对标 QExpandingLineEdit 的
- *         selectAllOnFocus——键入即整体替换原值）。 */
+/** @brief 装载初值：EditRole 文本经编辑器族的注册编解码写入（行编辑族
+ *         写入后全选，对标 QExpandingLineEdit 的 selectAllOnFocus——键入
+ *         即整体替换原值）。 */
 static void VXItemDelegate_defaultSetEditorData(XItemDelegate* self,
                                                 XWidget* editor,
                                                 XAbstractItemView* view,
@@ -212,24 +306,31 @@ static void VXItemDelegate_defaultSetEditorData(XItemDelegate* self,
     const char* text;
     (void)self;
     if (!editor || !view) return;
-    /* 默认编辑器为 XLineEdit 派生（缺省编辑器工厂语义）；自定义编辑器
-     * 应由自定义委托覆写本槽。 */
     text = XAbstractItemView_itemText(view, row, col,
                                       XItemDataRole_EditRole);
-    XLineEdit_setText((XLineEdit*)editor, text ? text : "");
-    XLineEdit_selectAll((XLineEdit*)editor);
+    if (!text) text = "";
+    /* [SP-06 2026-12-04] 通用值属性写（对齐 Qt qitemdelegate.cpp:498-512
+     * `editor->setProperty(userProperty, v)`）：查编辑器族登记表，
+     * 未登记族返回 false ⇒ 安全跳过（不装初值、不碰编辑器）。 */
+    (void)XItemEditorFactory_setEditorValueText(editor, text);
 }
 
-/** @brief 回写模型：行编辑器文本经 EditRole 通路写模型 setData（发射
- *         dataChanged 驱动视图刷新，对标 Qt 提交链 setModelData）。 */
+/** @brief 回写模型：编辑器族的注册编解码读出 EditRole 文本后写模型
+ *         setData（发射 dataChanged 驱动视图刷新，对标 Qt 提交链
+ *         setModelData）。 */
 static void VXItemDelegate_defaultSetModelData(XItemDelegate* self,
                                                XWidget* editor,
                                                XAbstractItemView* view,
                                                int row, int col)
 {
     const char* text;
+    char buf[64];
     if (!editor || !view) return;
-    text = XLineEdit_text((XLineEdit*)editor);
+    /* [SP-06 2026-12-04] 通用值属性读（对齐 Qt qitemdelegate.cpp:521-533
+     * 读 userProperty）：未登记族返回 NULL ⇒ 跳过（不写模型、不发尺寸
+     * 提示信号）。 */
+    text = XItemEditorFactory_editorValueText(editor, buf, sizeof(buf));
+    if (!text) return;
     XAbstractItemView_setItemText(view, row, col,
                                   XItemDataRole_EditRole, text);
     /* 回写可能改变条目文本 ⇒ 尺寸提示可能变化：对标 QAbstractItemDelegate
@@ -250,21 +351,380 @@ static void VXItemDelegate_defaultUpdateEditorGeometry(
 
 /* ==================== 绘制面（paint/sizeHint，本批接通） ==================== */
 
+/* ==================== 条目文本布局（WrapText 共用，[Qt 对齐 2026-11-18]） ==================== */
+
+/** @brief 取 option 的显示文本（m_text 优先，其次基类 m_text；借用）。 */
+static const char* xiid_optionText(const XStyleOptionViewItem* option)
+{
+    if (!option) return NULL;
+    if (option->m_text) return option->m_text;
+    return option->m_base.m_text;
+}
+
+/** @brief 解析文本字体：显式 font > option->m_font > NULL（缺省字体）。 */
+static const XFont* xiid_optionFont(const XStyleOptionViewItem* option,
+                                    const XFont* font)
+{
+    if (font) return font;
+    return option ? option->m_font : NULL;
+}
+
 /**
- * @brief 缺省 Paint 虚槽（对标 QItemDelegate::paint 的绘制骨架）。
+ * @brief 取条目显示文本（对标 Qt `index.data(Qt::DisplayRole)`）。
+ * @details ① option 自带文本优先（option->m_text，其次 m_base.m_text）——
+ *          绘制路径已把模型文本填进 option；② option 无文本时经**视图**
+ *          取模型 DisplayRole 文本：Qt 的 sizeHint 走 **index**（模型数据）
+ *          而非 option（qitemdelegate.cpp:416-421 的 displayRect 取数），
+ *          框架侧 (view,row,col) 即 index 的等价物（列宽测算路径给的
+ *          option 不带文本，见 XTableView.c 的 resizeColumnToContents）。
+ * @param option 条目样式选项（借用；可空）。
+ * @param view   发起测算的视图（借用；可空）。
+ * @param row    行号。
+ * @param col    列号。
+ * @return 借用文本指针；无文本返回 NULL。
+ */
+static const char* xiid_itemDisplayText(const XStyleOptionViewItem* option,
+                                        XAbstractItemView* view, int row,
+                                        int col)
+{
+    const char* text = xiid_optionText(option);
+    if (text && text[0]) return text;
+    if (!view) return NULL;
+    text = XAbstractItemView_itemText(view, row, col,
+                                      XItemDataRole_DisplayRole);
+    return (text && text[0]) ? text : NULL;
+}
+
+/** @brief 解析模型 SizeHintRole 的尺寸文本（"宽x高"，如 "123x45"）。
  *
- *        本库策略（对齐 Qt 但适配既有视图）：缺省委托**不绘制**任何像素——
- *        派生视图在 paint_base 返回后继续既有自绘（像素零漂移）。裁剪开关
- *        hasClipping() 在缺省路径下**无消费方**（对标矩阵注记"无 paint 时
- *        该位无消费方"）；覆写路径的条目矩形裁剪由 paint_base 在分派前
- *        统一施加（非本槽自行读取——见 paint_base 的 save/setClipRect 段）。
- *        如此缺省委托对现有视图绘制零侵入；自定义委托覆写后由视图按
- *        paintOverridden 分流——XTableView 接管内容自绘 / XTableWidget
- *        叠加绘制（两视图口径见 XItemDelegate.h 文件头 @details）。
+ *  **为什么是文本**：Qt 的 SizeHintRole 承载 QVariant<QSize>；本库模型
+ *  的 role 通道（`XAbstractItemModel_dataRole` / `setItemData`）只承载
+ *  `XString`，故 QSize 以十进制文本 `"<宽>x<高>"` 表达（'x'/'X' 分隔，
+ *  两侧空白忽略）。这是**唯一的模型 role 13 通道**——视图 role 叠加表
+ *  （CheckState/TextAlignment/Font/Decoration）不承载尺寸。
+ *
+ *  @param text UTF-8 尺寸文本（借用；可空）。
+ *  @param out  输出尺寸（非空；失败时保持原值）。
+ *  @return 解析成功返回 true（宽高均 ≥0 且文本全量消费）。
+ *
+ *  @note 负值/小数点/多余尾串一律判失败（Qt 的 QSize 只接受整数，且
+ *        本通道没有额外的单位后缀语义）⇒ 调用方回落布局分支，不让畸形
+ *        文本冒充尺寸。数值上限 1e6 防溢出（远超任何合理控件尺寸）。
+ */
+static bool xiid_parseSizeHintText(const char* text, XSize* out)
+{
+    const char* p = text;
+    int width = 0;
+    int height = 0;
+    int digits = 0;
+    if (!text || !out) return false;
+    while (*p == ' ' || *p == '\t') ++p;
+    if (*p < '0' || *p > '9') return false;
+    while (*p >= '0' && *p <= '9') {
+        if (width > 1000000) return false;
+        width = width * 10 + (int)(*p - '0');
+        ++p;
+        ++digits;
+    }
+    if (digits == 0) return false;
+    while (*p == ' ' || *p == '\t') ++p;
+    if (*p != 'x' && *p != 'X') return false;
+    ++p;
+    while (*p == ' ' || *p == '\t') ++p;
+    if (*p < '0' || *p > '9') return false;
+    digits = 0;
+    while (*p >= '0' && *p <= '9') {
+        if (height > 1000000) return false;
+        height = height * 10 + (int)(*p - '0');
+        ++p;
+        ++digits;
+    }
+    if (digits == 0) return false;
+    while (*p == ' ' || *p == '\t') ++p;
+    if (*p != '\0') return false;
+    out->width = width;
+    out->height = height;
+    return true;
+}
+
+/** @brief 垂直对齐偏移（对标 Qt alignedRect 的垂直分支）。
+ *  @details Top=0；VCenter 居中；其余（含未置垂直位）按 Bottom 且
+ *           **额外留 2px 下内边距**——Bottom 基线 = 格底 − descent − 2，
+ *           与 XTableView 历史单行基线（`y + cellH - 6`；缺省字体
+ *           descent=4）逐像素一致，wrap=true（缺省）时短文本不会相对
+ *           改造前下移 2px。多行时该 2px 同时成为上下对称的呼吸位
+ *           （行高测算在换行时补 2×XTV_CONTENT_VMARGIN）。 */
+static int xiid_verticalOffset(uint32_t alignment, int availH, int textH)
+{
+    if (alignment & XPAINTER_TEXT_ALIGN_TOP) return 0;
+    if (alignment & XPAINTER_TEXT_ALIGN_VCENTER) return (availH - textH) / 2;
+    if (alignment & XPAINTER_TEXT_ALIGN_BOTTOM) return availH - textH - 2;
+    /* [L4717 2026-12-01] 无竖直位 = 顶对齐（换行路径缺省剔掉基类
+     * initViewItemOption 写入的 VCENTER 位后落到本分支）：Qt 的
+     * QStyle::alignedRect 对无竖直位的对齐不调整 y（qstyle.cpp:2171-
+     * 2187）。此前无位回退「底对齐−2」（与显式 Bottom 同流），缺省与
+     * 显式无法区分；现显式 BOTTOM 单列保留原值，缺省（视图侧已剔
+     * VCENTER，见 XListView/XTableView 的换行选项构造）落顶对齐。 */
+    return 0;
+}
+
+/** @brief 绘制文本的 UTF-8 字节区间 [start,end)（单行；分块避免长行截断）。
+ *  @details XPainter 只提供 NUL 结尾的单行绘人口（XPainter_drawText），
+ *           本助手按 ≤127 字节分块拷贝到栈缓冲，块边界回退到 UTF-8 码点
+ *           起始字节；每块以 XPainter_textWidthRange 累计 x 推进（与
+ *           绘制同一字体/度量链），长行不会因固定缓冲被截掉。
+ *  @param painter   绘制器（字体已由调用方设好）。
+ *  @param text      整段文本（借用；区间来自 XTextLayout 行表，不含 '\n'）。
+ *  @param start     行首字节偏移（含）。
+ *  @param end       行尾字节偏移（排他）。
+ *  @param x         行首笔 x。
+ *  @param baselineY 行基线 y。
+ *  @param color     ARGB32 文本色。
+ */
+static void xiid_drawTextRange(XPainter* painter, const char* text,
+                               int start, int end, int x, int baselineY,
+                               uint32_t color)
+{
+    char buf[128];
+    const XFont* font;
+    if (!painter || !text || start < 0 || end <= start) return;
+    font = XPainter_font(painter);
+    while (start < end) {
+        int chunkEnd = start + (int)sizeof(buf) - 1;
+        if (chunkEnd > end) chunkEnd = end;
+        /* 不切断 UTF-8 码点：块尾落在续字节（10xxxxxx）上时回退。 */
+        while (chunkEnd > start && chunkEnd < end &&
+               (((unsigned char)text[chunkEnd]) & 0xC0u) == 0x80u)
+            --chunkEnd;
+        if (chunkEnd <= start) chunkEnd = end; /* 防守：保证前进。 */
+        XMemcpy(buf, text + start, (size_t)(chunkEnd - start));
+        buf[chunkEnd - start] = '\0';
+        XPainter_drawText(painter, x, baselineY, buf, color);
+        x += XPainter_textWidthRange(font, text, start, chunkEnd);
+        start = chunkEnd;
+    }
+}
+
+/** @brief 换行路径左右内缩（像素）＝ PM_FocusFrameHMargin + 1。
+ *  @details [L4717 2026-12-01] 对标 Qt 换行可用宽算式——
+ *           `textMargin = pixelMetric(PM_FocusFrameHMargin) + 1`、
+ *           `textRect = rect.adjusted(textMargin, 0, -textMargin, 0)`
+ *           （qitemdelegate.cpp:619-620；QCommonStylePrivate::
+ *           viewItemDrawText 同式，qcommonstyle.cpp:1045-1046）。
+ *           X 框架该度量同返回 dpiScaled(2)（XCommonStyle.c:4520-4521；
+ *           +1 先例 XCommonStyle.c:4609）⇒ 缺省每侧 3px、换行可用宽 =
+ *           rect − 6。只服务 WrapText 分支（drawText 的 availW /
+ *           paint_base 的起笔 / displayRect / XTreeView、XTableView 换行
+ *           测高同源同参）；单行路径仍用 XITEMDELEGATE_TEXT_HMARGIN
+ *           （常量未改，单行像素零漂移）。
+ */
+static int xiid_wrapHMargin(void)
+{
+#if XSTYLE_ON
+    XStyle* style = XStyle_defaultStyle();
+    int pm = style ? XStyle_pixelMetric_base(style,
+                                            XStylePM_FocusFrameHMargin, NULL)
+                   : 0;
+    return (pm > 0 ? pm : 2) + 1;
+#else
+    return XITEMDELEGATE_TEXT_HMARGIN;
+#endif /* XSTYLE_ON */
+}
+
+void XItemDelegate_drawText(XPainter* painter,
+                            const XStyleOptionViewItem* option,
+                            uint32_t textColor, int contentX,
+                            const XFont* font)
+{
+    XRect rect;
+    const char* text;
+    const XFont* useFont;
+    int availW;
+    uint32_t flags;
+    if (!painter || !option) return;
+    rect = option->m_base.m_rect;
+    text = xiid_optionText(option);
+    if (rect.width <= 0 || rect.height <= 0 || !text || !text[0]) return;
+    /* [L4717 2026-12-01] 共享表达式按 features 分叉：换行分支右内缩 =
+     * PM_FocusFrameHMargin+1（起笔侧已由调用方扣同一内缩，见
+     * paint_base 的 drawText 调用点）；单行分支保持历史口径（右内缩
+     * XITEMDELEGATE_TEXT_HMARGIN，像素零漂移）。 */
+    if (option->m_features & XStyleOptionViewItemFeature_WrapText)
+        availW = rect.x + rect.width - contentX - xiid_wrapHMargin();
+    else
+        availW = rect.x + rect.width - contentX - XITEMDELEGATE_TEXT_HMARGIN;
+    if (availW <= 0) return;
+    useFont = xiid_optionFont(option, font);
+    if (useFont) XPainter_setFont(painter, useFont);
+    flags = option->m_displayAlignment &
+            (XPAINTER_TEXT_ALIGN_HORIZONTAL_MASK |
+             XPAINTER_TEXT_ALIGN_VERTICAL_MASK);
+    if (option->m_features & XStyleOptionViewItemFeature_WrapText) {
+        /* 换行（对标 QItemDelegate::drawDisplay 的 wrap 分支，
+         * qitemdelegate.cpp:621-651）：布局引擎按列宽逐行断行，本函数只
+         * 按行表落墨。模式取 WrapAtWordBoundaryOrAnywhere（任务书口径；
+         * XTextLayout 已实现「词界优先、超长词内任意断」的两段式）。 */
+        XTextLayout layout;
+        XTextOption textOpt;
+        int lineCount;
+        int totalH;
+        int y0;
+        int i;
+        XTextOption_init(&textOpt);
+        XTextOption_setWrapMode(&textOpt,
+                                XTextOptionWrap_WordBoundaryOrAnywhere);
+        XTextOption_setAlignment(&textOpt,
+                                 (int)(flags &
+                                       XPAINTER_TEXT_ALIGN_HORIZONTAL_MASK));
+        XTextLayout_init(&layout);
+        XTextLayout_setText_utf8(&layout, text, -1);
+        XTextLayout_setFont(&layout, useFont);
+        XTextLayout_setTextOption(&layout, &textOpt);
+        XTextLayout_setLineWidth(&layout, availW);
+        lineCount = XTextLayout_lineCount(&layout);
+        totalH = XTextLayout_totalHeight(&layout);
+        y0 = rect.y + xiid_verticalOffset(flags, rect.height, totalH);
+        for (i = 0; i < lineCount; ++i) {
+            XTextLayoutLine line;
+            if (!XTextLayout_lineAt(&layout, i, &line)) continue;
+            xiid_drawTextRange(painter, text, line.m_start, line.m_end,
+                               contentX + line.m_x,
+                               y0 + line.m_y + line.m_baseline, textColor);
+        }
+        XClassDeinit((XClass*)&layout);
+        return;
+    }
+    {
+        /* 单行（既有口径，像素零漂移）：按 m_textElideMode 省略后
+         * drawTextRect 对齐绘制；对齐缺省左/底与历史基线一致。 */
+        XRect textRect;
+        char elideBuf[256];
+        const char* shown;
+        if (!(flags & XPAINTER_TEXT_ALIGN_HORIZONTAL_MASK))
+            flags |= XPAINTER_TEXT_ALIGN_LEFT;
+        if (!(flags & XPAINTER_TEXT_ALIGN_VERTICAL_MASK))
+            flags |= XPAINTER_TEXT_ALIGN_BOTTOM;
+#if XSTYLE_ON
+        shown = XCommonStyle_elideText(elideBuf, (int)sizeof(elideBuf), text,
+                                       (int)option->m_textElideMode, availW,
+                                       XPainter_font(painter));
+#else
+        shown = text;
+        (void)elideBuf;
+#endif /* XSTYLE_ON */
+        XRect_init(&textRect, contentX, rect.y, availW, rect.height);
+        XPainter_drawTextRect(painter, &textRect, flags, shown, textColor);
+    }
+}
+
+int XItemDelegate_textHeight(const XStyleOptionViewItem* option, int width,
+                             const XFont* font)
+{
+    const char* text;
+    const XFont* useFont;
+    if (!option) return 0;
+    text = xiid_optionText(option);
+    if (!text || !text[0]) return 0;
+    useFont = xiid_optionFont(option, font);
+    if ((option->m_features & XStyleOptionViewItemFeature_WrapText) &&
+        width > 0) {
+        XTextLayout layout;
+        XTextOption textOpt;
+        int height;
+        XTextOption_init(&textOpt);
+        XTextOption_setWrapMode(&textOpt,
+                                XTextOptionWrap_WordBoundaryOrAnywhere);
+        XTextOption_setAlignment(
+            &textOpt, (int)(option->m_displayAlignment &
+                            XPAINTER_TEXT_ALIGN_HORIZONTAL_MASK));
+        XTextLayout_init(&layout);
+        XTextLayout_setText_utf8(&layout, text, -1);
+        XTextLayout_setFont(&layout, useFont);
+        XTextLayout_setTextOption(&layout, &textOpt);
+        XTextLayout_setLineWidth(&layout, width);
+        height = XTextLayout_totalHeight(&layout);
+        XClassDeinit((XClass*)&layout);
+        return height;
+    }
+    return XPainter_textHeight(useFont);
+}
+
+/**
+ * @brief 缺省 Paint 虚槽（对标 QItemDelegate::paint 的最小真实绘制）。
+ *
+ *        **Qt 6.8 原文（qitemdelegate.cpp:366-436）**：
+ *        `QItemDelegate::paint` 依次做
+ *        `painter->save(); if (d->clipPainting) painter->setClipRect(opt.rect);`
+ *        → 取 DecorationRole/CheckStateRole/DisplayRole → `doLayout` →
+ *        `drawBackground` / `drawCheck` / `drawDecoration` / `drawDisplay` /
+ *        `drawFocus` → `painter->restore()`。
+ *        即**基类 paint 是真绘制**，不是空操作。
+ *
+ *        本实现取其「最小子集」落墨（自造编码下 option 已带的字段）：
+ *        ① **背景/选中态**：BackgroundRole 纯色（option.m_backgroundColor）
+ *           优先；否则选中态按调色板 Highlight 铺底（未选中不铺底——
+ *           Qt 的 drawBackground 也只在有背景刷或选中时铺）。
+ *        ①½ **勾选框**（[2026-11-28 drawCheck 接线] 对标 Qt drawCheck，
+ *           qitemdelegate.cpp:730-767）：option.m_features 带
+ *           HasCheckIndicator 时，经
+ *           `XStyle_subElementRect_base(SE_ItemViewItemCheckIndicator)`
+ *           取矩形、`drawPrimitive(PE_IndicatorItemViewItemCheck)` 落墨，
+ *           state 按 m_checkState（0/1/2 → Off/NoChange/On）并**清
+ *           HasFocus**（Qt `opt.state &= ~State_HasFocus`——勾选框不吃
+ *           焦点态）；**带 HasCheckIndicator 才画**（m_checkState 单独
+ *           存在不画，同 Qt 的 features 闸）。顺序在背景与装饰之间
+ *           （Qt drawBackground → drawCheck → drawDecoration）。
+ *        ② **装饰（图标）**：option.m_icon 非空且非空图标时按
+ *           m_decorationSize 取像素图画在条目左缘。
+ *        ③ **文本**：option.m_text 优先、其次 option.m_base.m_text；
+ *           按 m_textElideMode 省略（XCommonStyle_elideText，模式编号与
+ *           Qt::TextElideMode 一致）、按 m_displayAlignment 对齐；
+ *           **[Qt 对齐 2026-11-18]** option.m_features 置
+ *           XStyleOptionViewItemFeature_WrapText 时改走 XTextLayout 换行
+ *           （按条目宽逐行排布，等价 QItemDelegate::drawDisplay 的
+ *           `QTextOption` wrap 分支），否则维持单行省略；
+ *           文本色取调色板 WindowText/HighlightedText（选中态取后者）。
+ *           本段同时记录**显示矩形**（displayRect = 文本实际绘制区：
+ *           单行 = drawText 省略分支矩形、换行 = 换行文本区；无文本则
+ *           无效）——④ 的焦点框取数同源。
+ *        ④ **焦点框**（[2026-11-28 drawFocus 接线] 对标 Qt drawFocus，
+ *           qitemdelegate.cpp:703-722）：state 带 HasFocus 且显示矩形
+ *           有效时，构造 `XStyleOptionFocusRect`（rect = displayRect，
+ *           state |= KeyboardFocusChange|Item，backgroundColor =
+ *           Highlight(选中)/Window，色组 Enabled→Active/Disabled——同
+ *           XCommonStyle CE_ItemViewItem 焦点分支，qcommonstyle.cpp:
+ *           216-227）→ `drawPrimitive(PE_FrameFocusRect)`。无文本 ⇒
+ *           显示矩形无效 ⇒ 不画（Qt displayRect 为空 QRect 时的同款
+ *           `!rect.isValid()` 早退）。
+ *        （[delegate-gate 2026-11-28] **缺省 Paint 是四视图条目内容的统一
+ *          渲染路径**：XTableView / XTableWidget / XListView / XTreeWidget
+ *          的 paintEvent 逐格解析生效委托（XAbstractItemView_resolveDelegate）
+ *          并经 XItemDelegate_paint_base 分派——**缺省委托（未覆写 Paint）
+ *          也被消费**（paintOverridden 闸已拆除，视图不再自绘条目内容），
+ *          对标 Qt「视图只画行底/网格/分支，条目内容一律
+ *          itemDelegateForIndex(index)->paint」的统一调用
+ *          （qtableview.cpp:1054 / qlistview.cpp:1078 / qtreeview.cpp:1852）。
+ *          本槽的勾选/焦点段由此进入缺省视图路径：HasCheckIndicator
+ *          特征位与 State_HasFocus 由各视图 option 构造点转发。）
+ *
+ *        **状态作用域**：本槽整体被一次 `painter->save()` … `painter->
+ *        restore()` 包裹（对齐 Qt qitemdelegate.cpp:376-378/435）⇒ 字体、
+ *        画笔、裁剪与变换**原样复原**给调用方；特别地，用 option 字体
+ *        画完文本后**不做** `XPainter_setFont(painter, NULL)`（那复位的是
+ *        **默认**字体而非调用方原字体，与 Qt 的 save/restore 语义不符）。
+ *
+ *        **与既有视图绘制的关系（[delegate-gate 2026-11-28] 翻新）**：
+ *        条目**内容**绘制统一归委托（缺省槽即本实现，覆写者替代本实现），
+ *        视图保留行底色/交替色/网格线/行分隔线/表头/树分支（对标 Qt 的
+ *        PE_PanelItemViewRow 与 drawBranches 都归视图）⇒ 不存在
+ *        「视图自绘 + 委托绘制」双画。`XItemDelegate_paintOverridden`
+ *        保留为「是否覆写 Paint」的信息性判定（sizeHint 消费闸等仍用），
+ *        **不再是**视图 paintEvent 的消费闸。
  *
  * @param self   目标委托。
  * @param painter 绘制器（已平移到视图局部原点）。
- * @param option 条目样式选项（矩形/状态/字体/调色板/对齐/省略模式）。
+ * @param option 条目样式选项（矩形/状态/字体/调色板/文本/对齐/省略模式/
+ *               图标/背景色）。
  * @param view   发起绘制的视图（提供模型数据与角色取数）。
  * @param row    行号。
  * @param col    列号。
@@ -274,43 +734,498 @@ static void VXItemDelegate_defaultPaint(XItemDelegate* self, XPainter* painter,
                                         XAbstractItemView* view, int row,
                                         int col)
 {
-    /* 缺省无操作：不绘制、不裁剪。绘制面查委托的接线由视图 paintEvent
-     * 在每格调用 paint_base 完成；缺省委托回落视图既有自绘。自定义委托
-     * 覆写本槽时由视图按 paintOverridden 分流（XTableView 接管内容自绘 /
-     * XTableWidget 叠加绘制，不是像素级完全接管）。 */
+    XRect rect;
+    XRect displayRect = { 0, 0, 0, 0 };   /**< 显示矩形（文本绘制区；无文本=无效）。 */
+    uint32_t state;
+    uint32_t bg = 0;
+    uint32_t ink = 0;
+    const char* text;
+    int contentX;   /* 装饰/文本起笔（= rect.x 起步；勾选段按勾选矩形右缘
+                     * 推进——Qt doLayout 的 check → decoration → display
+                     * 非叠布局）。 */
+    bool saved = false;
     (void)self;
-    (void)painter;
-    (void)option;
     (void)view;
     (void)row;
     (void)col;
+    if (!painter || !option) return;
+    rect = option->m_base.m_rect;
+    if (rect.width <= 0 || rect.height <= 0) return;
+    state = option->m_base.m_state;
+    contentX = rect.x;
+    /* Qt 6.8 的**整体包裹**（对标 `painter->save(); if (d->clipPainting)
+     * painter->setClipRect(opt.rect);` … `painter->restore();`，
+     * qitemdelegate.cpp:376-378/435）：save/restore 覆盖**字体、画笔、
+     * 裁剪与变换** ⇒ 本槽用 option 字体画完文本后由 restore 复原调用方
+     * 的字体（**不做** `XPainter_setFont(painter, NULL)`——那会复位成
+     * 默认字体而非调用方原字体，Qt 的 save/restore 语义不含此副作用）。
+     * 缺省实现自持这一层，避免状态泄漏给后续格/网格线（paint_base 对
+     * 「派生类覆写 Paint」的那条路径另有一层同款裁剪）。
+     * [局部刷新 2026-11-29] 裁剪算子取 **IntersectClip** 而非
+     * ReplaceClip：Qt 侧 `setClipRect` 虽按 Replace 记入 painter 状态，
+     * 但有效裁剪恒为「状态裁剪 ∩ 系统裁剪」——系统裁剪由绘制引擎按
+     * 控件更新区先设（qwidget 的 backingstore 裁剪），控件无法用
+     * ReplaceClip 越过它。本库的等价「系统裁剪」只在 paintTree 里经
+     * XPainter_setSurfaceClipRect 建立；直接派发 paintEvent 的路径
+     * （离屏 grab / 局部重绘单测）没有这层兜底 ⇒ 委托一次 ReplaceClip
+     * 就把调用方（视图）刚设的脏区裁剪整体换掉，条目内容落墨逃出脏区
+     * （XTreeWidget/XTableView 的 partialPaint 锁实测：脏区外整行
+     * 高亮像素）。IntersectClip 在「调用方无裁剪」时按引擎口径退化为
+     * Replace（XPainter_setClipRect 的等价分支，XItemDelegatePaintAlignTest
+     * 的 clipAtEntryRect == opt.rect 仍成立），有裁剪时把条目绘制收在
+     * 「调用方裁剪 ∩ opt.rect」内 —— 与 Qt 的有效裁剪语义逐位一致。 */
+    saved = XPainter_save(painter);
+#if XPAINTER_CLIP_ON
+    if (saved && self && self->m_clipPainting)
+        XPainter_setClipRect(painter, &rect,
+                             XPainterClipOperation_IntersectClip);
+#endif /* XPAINTER_CLIP_ON */
+
+    /* ① 背景/选中态（对标 Qt drawBackground，qitemdelegate.cpp:428）。 */
+    if (option->m_backgroundColor)
+        bg = option->m_backgroundColor;
+    else if (state & XStyleState_Selected) {
+        XColor c = XPalette_color(&option->m_base.m_palette,
+                                  XPaletteColorGroup_Current,
+                                  XPaletteColorRole_Highlight);
+        bg = XColor_rgba(&c);
+    }
+    if (bg) XPainter_fillRect(painter, &rect, bg);
+
+    /* ①½ 勾选框（[2026-11-28 drawCheck 接线] 对标 Qt drawCheck，
+     *    qitemdelegate.cpp:730-767）：**features 带 HasCheckIndicator 才
+     *    画**（Qt 的 `vopt->features & HasCheckIndicator` 闸，m_checkState
+     *    单独存在不画）；矩形经样式子元素 SE_ItemViewItemCheckIndicator，
+     *    绘制原语 PE_IndicatorItemViewItemCheck；state 按 m_checkState
+     *    （0/1/2 → Off/NoChange/On，值域同 XItemCheckState）映射并**清
+     *    HasFocus**（Qt `opt.state &= ~QStyle::State_HasFocus`——勾选框
+     *    不吃焦点态）。选项按基类子对象拷贝（Qt `QStyleOptionViewItem
+     *    opt(option)` 的基类子集），m_type 记本原语（X 侧「本次绘制针对
+     *    哪个元素」约定，同 XCommonStyle.c:4162 的 CE_ItemViewItem 勾选
+     *    分支）。矩形无效不画（Qt `!rect.isValid()` 早退）。样式取
+     *    视图控件样式、空则全局默认（Qt `widget ? widget->style() :
+     *    QApplication::style()`，qitemdelegate.cpp:760-761）。 */
+#if XSTYLE_ON
+    if (option->m_features & XStyleOptionViewItemFeature_HasCheckIndicator)
+    {
+        XStyle* style = view ? XWidget_style((const XWidget*)view) : NULL;
+        if (!style) style = XStyle_defaultStyle();
+        if (style)
+        {
+            XRect checkRect = XStyle_subElementRect_base(
+                style, XStyleSE_ItemViewItemCheckIndicator,
+                &option->m_base, (const XWidget*)view);
+            if (checkRect.width > 0 && checkRect.height > 0)
+            {
+                XStyleOption check = option->m_base;
+                check.m_type = XStylePE_IndicatorItemViewItemCheck;
+                check.m_rect = checkRect;
+                check.m_state &= ~(uint32_t)XStyleState_HasFocus;
+                if (option->m_checkState == 2)
+                    check.m_state |= XStyleState_On;
+                else if (option->m_checkState == 1)
+                    check.m_state |= XStyleState_NoChange;
+                else
+                    check.m_state |= XStyleState_Off;
+                XStyle_drawPrimitive_base(
+                    style, XStylePE_IndicatorItemViewItemCheck, &check,
+                    painter, (const XWidget*)view);
+                /* 布局推进（Qt doLayout 的 checkRect → decoration →
+                 * display 链，qitemdelegate.cpp:807-840）：勾选框画完后
+                 * 把装饰/文本起笔推到勾选矩形右缘 + 间隙——缺省槽此前
+                 * 装饰/文本仍从 rect.x 起笔，带勾选格会与勾选框叠画
+                 * （[delegate-gate 2026-11-28] 起该槽被四视图逐格消费，
+                 * 勾选格成为常态路径，必须与 Qt 同序不叠）。 */
+                contentX = checkRect.x + checkRect.width + XIID_DECO_GAP;
+            }
+        }
+    }
+#endif /* XSTYLE_ON */
+
+    /* ② 装饰（图标）（对标 Qt drawDecoration，qitemdelegate.cpp:430）。
+     *    尺寸与间隙取共用常量（XIID_DECO_FALLBACK / XIID_DECO_GAP）——
+     *    缺省 sizeHint 的装饰矩形与本处**同源同参**（绘制与测宽一致）。
+     *    起笔 = contentX + 2（无勾选时 contentX == rect.x ⇒ 与既有像素
+     *    逐位一致；带勾选时接在勾选矩形之后，不叠画）。
+     *    [iconSize(0,0) 2026-11-29] 盒尺寸按 Qt 的 QSize 有效性语义解析：
+     *    任一轴 **负** = 未设置（整组回落 PM 兜底 16）；任一轴 **零** =
+     *    显式空盒（有效但不可见）⇒ `QIcon::pixmap(QSize(0,0))` 返回空
+     *    pixmap、drawDecoration 不落墨。改前按 `> 0` 判 ⇒ (0,0) 被当成
+     *    「未给尺寸」回落 16×16，setIconSize(0,0) 成了死开关
+     *    （XTableView.iconSizeScalesDefaultDecoration 步骤③ 实测：图标
+     *    仍按兜底盒绘制）。 */
+    if (option->m_icon && !XIcon_isNull(option->m_icon)) {
+        XSize deco = option->m_decorationSize;
+        int dw;
+        int dh;
+        if (deco.width < 0 || deco.height < 0) {
+            dw = XIID_DECO_FALLBACK;
+            dh = XIID_DECO_FALLBACK;
+        } else {
+            dw = deco.width;
+            dh = deco.height;
+        }
+        if (dw > 0 && dh > 0) {
+            XPixmap pixmap;
+            XPixmap_init(&pixmap);
+            XIcon_pixmap(option->m_icon, dw, dh,
+                         (state & XStyleState_Enabled) ? XIconMode_Normal
+                                                       : XIconMode_Disabled,
+                         XIconState_Off, &pixmap);
+            XPainter_drawPixmap(painter, &pixmap, contentX + 2,
+                                rect.y + (rect.height - dh) / 2);
+            XClassDeinit((XClass*)&pixmap);
+            contentX += dw + XIID_DECO_GAP;
+        }
+    }
+    /* ②½ 装饰回落通道（[delegate-gate 2026-11-28] 打开缺省委托 paint 消费
+     *    闸的配套取数）：option.m_icon 未携带时，按 Qt QItemDelegate::paint
+     *    的取数模式**委托自持**向模型/视图的 DecorationRole 通道取装饰
+     *    （Qt `d->rect(option, index, Qt::DecorationRole)`，
+     *    qitemdelegate.cpp:382→:430；视图只下发 option，图标由委托取）。
+     *    本库裸视图（XTableView/XListView）的装饰通道是
+     *    XAbstractItemView_itemDecoration（借用 XImage*，
+     *    XAbstractItemView.c:1980）与 m_icon（XIcon*）无桥接承载 ⇒ 缺省
+     *    Paint 经 view/row/col 直取并按 Qt QIcon::pixmap 的「等比装入盒」
+     *    语义画（盒 = m_decorationSize = initViewItemOption 的
+     *    iconSize / PM_SmallIconSize 口径，无值回落 XIID_DECO_FALLBACK）。
+     *    XTableWidget 的条目图标本就是 XIcon*（XTableWidgetItem_icon），
+     *    由调用方经 option.m_icon 下发，不走本回落。row/col 负值与越界由
+     *    itemDecoration 的 role 表界检兜住（返回 NULL，零开销）。 */
+    if ((!option->m_icon || XIcon_isNull(option->m_icon)) && view) {
+        const XImage* deco =
+            (const XImage*)XAbstractItemView_itemDecoration(view, row, col);
+        if (deco) {
+            int iw = XImage_width(deco);
+            int ih = XImage_height(deco);
+            XSize box = option->m_decorationSize;
+            int bw;
+            int bh;
+            /* [iconSize(0,0) 2026-11-29] 与上方 m_icon 分支同口径：负轴 =
+             * 未设置（回落兜底盒），零轴 = 显式空盒（不绘制；下方
+             * `bw > 0 && bh > 0` 门直接跳过）。 */
+            if (box.width < 0 || box.height < 0) {
+                bw = XIID_DECO_FALLBACK;
+                bh = XIID_DECO_FALLBACK;
+            } else {
+                bw = box.width;
+                bh = box.height;
+            }
+            if (iw > 0 && ih > 0 && bw > 0 && bh > 0) {
+                int destX;
+                int destY;
+                if (bw > rect.width) bw = rect.width;
+                if (bh > rect.height) bh = rect.height;
+                if (bw > 0 && bh > 0) {
+                    /* 等比装入盒（QIcon::pixmap 保纵横比、多余方向留空）。 */
+                    if (iw * bh > ih * bw) {
+                        destX = bw;
+                        destY = (int)((int64_t)ih * bw / iw);
+                    } else {
+                        destY = bh;
+                        destX = (int)((int64_t)iw * bh / ih);
+                    }
+                    if (destX < 1) destX = 1;
+                    if (destY < 1) destY = 1;
+                    {
+                        XRect target;
+                        XRect source;
+                        XRect_init(&target, contentX + 2,
+                                   rect.y + (rect.height - destY) / 2,
+                                   destX, destY);
+                        XRect_init(&source, 0, 0, iw, ih);
+                        if (destX == iw && destY == ih)
+                            XPainter_drawImage(painter, deco, target.x,
+                                               target.y);
+                        else
+                            XPainter_drawImageRect(painter, &target, deco,
+                                                   &source);
+                    }
+                    contentX += bw + XIID_DECO_GAP;
+                }
+            }
+        }
+    }
+
+    /* ③ 文本（对标 Qt drawDisplay，qitemdelegate.cpp:431）。[Qt 对齐
+     * 2026-11-18] 文本绘制/省略/换行收敛到 XItemDelegate_drawText：单行
+     * 沿用原「elide + drawTextRect」像素口径；option 带 WrapText 特征位
+     * （QAbstractItemView::initViewItemOption 的 wrapItemText 分支，
+     * qabstractitemview.cpp:3926-3927；XTableView setWordWrap 置位）时由
+     * XTextLayout 按条目宽换行逐行落墨。 */
+    text = option->m_text ? option->m_text : option->m_base.m_text;
+    if (text && text[0]) {
+        XColor tc;
+        if (state & XStyleState_Selected)
+            tc = XPalette_color(&option->m_base.m_palette,
+                                XPaletteColorGroup_Current,
+                                XPaletteColorRole_HighlightedText);
+        else
+            tc = XPalette_color(&option->m_base.m_palette,
+                                XPaletteColorGroup_Current,
+                                XPaletteColorRole_WindowText);
+        ink = XColor_rgba(&tc);
+        /* [Qt 对齐 2026-11-18] 换行路径左右内边距都扣（与
+         * XItemDelegate_textHeight 的可用宽同源）；单行路径保持历史
+         * 起笔位置（contentX，不额外加左内边距，像素零漂移）。
+         * [L4717 2026-12-01] 换行内缩改按 Qt textMargin 算式（每侧
+         * PM_FocusFrameHMargin+1，缺省 3px ⇒ 可用宽 rect−6，
+         * qitemdelegate.cpp:619-620）；XItemDelegate_drawText 内部的
+         * availW 右内缩与本起笔同源同参（xiid_wrapHMargin 单源）。 */
+        if (option->m_features & XStyleOptionViewItemFeature_WrapText) {
+            int wrapInset = xiid_wrapHMargin();
+            XItemDelegate_drawText(painter, option, ink,
+                                   contentX + wrapInset, option->m_font);
+            /* 显示矩形（[2026-11-28 drawFocus 接线]）＝文本实际绘制区，
+             * 与 XItemDelegate_drawText 两个分支的几何**同源同参**（单行
+             * availW = 右缘 − 起笔 − 右内边距；换行左右各扣一个内缩），
+             * 不新写第二套布局；无文本保持全零无效矩形（Qt displayRect
+             * 在无 DisplayRole 时为空 QRect 的同款语义）。 */
+            displayRect.x = contentX + wrapInset;
+            displayRect.width = rect.x + rect.width - displayRect.x -
+                                wrapInset;
+        } else {
+            XItemDelegate_drawText(painter, option, ink, contentX,
+                                   option->m_font);
+            displayRect.x = contentX;
+            displayRect.width = rect.x + rect.width - contentX -
+                                XITEMDELEGATE_TEXT_HMARGIN;
+        }
+        displayRect.y = rect.y;
+        displayRect.height = rect.height;
+        /* 字体**不**在此复位：整体 save/restore 收口（Qt 的
+         * `painter->restore()`，qitemdelegate.cpp:435）会把调用方的字体
+         * 原样复原；`XPainter_setFont(painter, NULL)` 复位的是**默认**
+         * 字体（XPainter.c 的 NULL 分支），会吃掉调用方字体。 */
+    }
+    /* ④ 焦点框（[2026-11-28 drawFocus 接线] 对标 Qt drawFocus，
+     *    qitemdelegate.cpp:703-722）：state 带 HasFocus 且显示矩形有效
+     *    才画（Qt `(option.state & State_HasFocus) == 0 || !rect.isValid()
+     *    早退`）。选项构造对标 `o.QStyleOption::operator=(option)`——Qt
+     *    只拷 state/direction/rect/fontMetrics/palette/styleObject 六字段
+     *    （qstyleoption.cpp:191-200，**不**拷 optionType/type，故派生结构
+     *    的 SO_FocusRect 标记得以保留），此处逐字段同拷（省整结构 952
+     *    字节拷贝，逐格热路径）；m_optionType 已由
+     *    XStyleOptionFocusRect_init 置 SO_FocusRect（样式层
+     *    xcs_focusRectColor 据**此**读 m_backgroundColor，XCommonStyle.c:
+     *    642-646），rect = displayRect（QItemDelegate 语义：框在文本区，
+     *    非 QCommonStyle CE_ItemViewItem 的整格口径），state |=
+     *    KeyboardFocusChange|Item，backgroundColor = Highlight(选中)/
+     *    Window（色组 Enabled→Active/Disabled，同 XCommonStyle.c:4214-
+     *    4222 的 CE_ItemViewItem 焦点分支，qcommonstyle.cpp:216-227）。 */
+#if XSTYLE_ON
+    if ((state & XStyleState_HasFocus) && displayRect.width > 0 &&
+        displayRect.height > 0)
+    {
+        XStyle* style = view ? XWidget_style((const XWidget*)view) : NULL;
+        if (!style) style = XStyle_defaultStyle();
+        if (style)
+        {
+            XStyleOptionFocusRect foc;
+            XStyleOptionFocusRect_init(&foc, XStylePE_FrameFocusRect);
+            foc.m_base.m_state = option->m_base.m_state;
+            foc.m_base.m_direction = option->m_base.m_direction;
+            foc.m_base.m_fontMetrics = option->m_base.m_fontMetrics;
+            foc.m_base.m_palette = option->m_base.m_palette;
+            foc.m_base.m_styleObject = option->m_base.m_styleObject;
+            foc.m_base.m_rect = displayRect;
+            foc.m_base.m_state |= XStyleState_KeyboardFocusChange |
+                                  XStyleState_Item;
+            {
+                XPaletteColorGroup cg =
+                    (state & XStyleState_Enabled)
+                        ? XPaletteColorGroup_Active
+                        : XPaletteColorGroup_Disabled;
+                XColor bgc = XPalette_color(
+                    &option->m_base.m_palette, cg,
+                    (state & XStyleState_Selected)
+                        ? XPaletteColorRole_Highlight
+                        : XPaletteColorRole_Window);
+                foc.m_backgroundColor = XColor_rgba(&bgc);
+            }
+            XStyle_drawPrimitive_base(style, XStylePE_FrameFocusRect,
+                                      &foc.m_base, painter,
+                                      (const XWidget*)view);
+        }
+    }
+#endif /* XSTYLE_ON */
+    /* 状态作用域收口（Qt 的 `painter->restore()`，qitemdelegate.cpp:435）：
+     * 字体/画笔/裁剪/变换一并复原。 */
+    if (saved) XPainter_restore(painter);
 }
 
 /**
- * @brief 缺省 SizeHint 虚槽（对标 QItemDelegate::sizeHint）。
+ * @brief 缺省 SizeHint 虚槽（对标 Qt 6.8 QItemDelegate::sizeHint）。
  *
- *        缺省返回 0×0——调用方（视图的 resizeToContents / 行高列宽测算）
- *        据此回落既有测算（像素零漂移）。自定义委托覆写本槽后其返回值参与
- *        该格行高/列宽测算。
+ *        **Qt 6.8 原文**（qitemdelegate.cpp:448-462）：
+ *        ```cpp
+ *        QSize QItemDelegate::sizeHint(const QStyleOptionViewItem &option,
+ *                                      const QModelIndex &index) const
+ *        {
+ *            Q_D(const QItemDelegate);
+ *            QVariant value = index.data(Qt::SizeHintRole);
+ *            if (value.isValid())
+ *                return qvariant_cast<QSize>(value);
+ *            QRect decorationRect = rect(option, index, Qt::DecorationRole);
+ *            QRect checkRect = rect(option, index, Qt::CheckStateRole);
+ *            QRect displayRect = d->displayRect(index, option, decorationRect, checkRect);
+ *            doLayout(option, &checkRect, &decorationRect, &displayRect, true);
+ *            return (decorationRect|displayRect|checkRect).size();
+ *        }
+ *        ```
+ *        即「① **SizeHintRole 优先** → ② 否则按装饰/勾选/显示三个矩形布局
+ *        后返回**并集尺寸**，**不是 0×0 哨兵**。
+ *        **本机 Qt 6.8.0 offscreen 探针实测**（QStandardItemModel +
+ *        QItemDelegate/QStyledItemDelegate 对 DisplayRole 文本取 sizeHint）：
+ *        样式 fusion、`PM_FocusFrameHMargin=2`（⇒ Qt 的 textMargin=3）、
+ *        `QFontMetrics::height()=17`（ascent 14 + descent 3）、
+ *        `horizontalAdvance("Hello")=29`；Qt 内部 QTextLayout 的行高/自然宽
+ *        为 18/30 ⇒ `QItemDelegate::sizeHint("Hello")` = 30 + 4×textMargin
+ *        = **42×18**、缺省视图委托 `QStyledItemDelegate::sizeHint("Hello")`
+ *        = 30 + 2×textMargin = **36×18**、带 `SizeHintRole(123,45)` 直接
+ *        返回 **123×45**、带 16×16 图标 = **64×18** ⇒ 缺省槽必须返**非零**。
  *
- * @param self   目标委托。
- * @param option 条目样式选项（矩形/字体/状态等）。
- * @param view   发起测算的视图。
+ *        **本实现的映射**（保留框架子集，差异逐条写明）：
+ *        ① **SizeHintRole**〔2026-11-24 V1 已接线〕：委托经**视图的模型**
+ *           读 role 13（`XAbstractItemModel_dataRole(view->m_model, row, col,
+ *           XItemDataRole_SizeHintRole)`），值按文本 "宽x高" 解析
+ *           （本库模型 role 通道只承载 XString，见 xiid_parseSizeHintText），
+ *           解析成功即**直接返回该尺寸**——对齐 Qt 的「模型声明尺寸直接
+ *           返回」。此前该分支不可达（视图 role 表只承载 CheckState/
+ *           TextAlignment/Font/Decoration 四槽；模型 role 13 无尺寸承载），
+ *           故旧注记「框架级缺口」已作废。另：XTableWidgetItem 的
+ *           SizeHintRole（XTableWidget.c:1107-1129）仍由 XTableWidget 自绘
+ *           侧消费（收窄文本可用宽，XTableWidget.c:5742），不经本委托。
+ *        ② **布局矩形**（实现说明；复用**缺省 Paint 的绘制几何**——装饰
+ *           占位与文本起笔同源同参，不新写第二套布局）：
+ *           - 显示矩形 = 文本自然宽 × 字体行高（ascent+descent，与
+ *             XTableView/XTreeView 的行高口径同源，见 XTableView.c 的
+ *             xtv_measureRowContentHeight）；
+ *           - 装饰矩形 = option.m_icon 的实际尺寸（缺省 16×16，与缺省 Paint
+ *             同源），占位宽 = 图标宽 + 间隙（与绘制 `contentX += dw + 4`
+ *             同值）；
+ *           - 勾选矩形：框架的**委托绘制路径不画勾选框**（勾选框由视图侧
+ *             自绘承担，见本文件缺省 Paint 的 @note）⇒ 本子集不计勾选占位
+ *             （＝XItemDelegate.h 的 sizeHint_base @note ③）。
+ *        ③ **边距归属**（与 Qt 的口径差异，必读；＝XItemDelegate.h 的
+ *           sizeHint_base @note ②）：Qt 把样式边距
+ *           （`PM_FocusFrameHMargin + 1`）算进**委托**的 sizeHint
+ *           （QItemDelegate 为 4×textMargin），视图直接采用该尺寸作段宽；
+ *           本框架的视图在委托尺寸之外**自己**叠加单元格内边距
+ *           （XTableView 的 2×XTV_CONTENT_HMARGIN=8，且
+ *           XTV_CONTENT_HMARGIN == XITEMDELEGATE_TEXT_HMARGIN == 4）⇒ 缺省
+ *           sizeHint 报**内容尺寸**（不含样式边距），避免与视图内边距重复
+ *           计入（否则每列宽 +2×textMargin，框架表格整体横向漂移）。两侧
+ *           相加后的段宽口径与 Qt 的 QStyledItemDelegate（视图缺省委托）
+ *           同量级：Qt 段宽 = 文本宽 + 2×textMargin，本框架 = 文本宽 + 8。
+ *        ④ **无字体可依时返回 0×0**（度量接口不接受空字体——无字体对象时
+ *           量的是字体单位而非像素；详见 @return 段；＝XItemDelegate.h 的
+ *           sizeHint_base @note ④）。
+ *        ⑤ **WrapText 时只给单行字体行高**（＝XItemDelegate.h 的
+ *           sizeHint_base @note ⑤）：Qt 的 sizeHint 在 wrapText 下
+ *           按 `option.rect.width()` 返**排版总高**（qitemdelegate.cpp:112-136
+ *           的 textLayoutBounds + :817-819 的 doLayout 高度调整）；框架缺省
+ *           槽只给**单行**字体行高——换行文本的总高由**视图侧**测出
+ *           （`XItemDelegate_textHeight`，与绘制同源的 XTextLayout）并与
+ *           委托高度取最大（XTableView.c 的 xtv_measureRowContentHeight /
+ *           XTreeView.c 的同名函数），故**最终行高与 Qt 一致**，且委托不把
+ *           同一行文本再排版一次（不新写第二套布局）。
+ *
+ * @param self   目标委托（未用；保留签名与虚表一致）。
+ * @param option 条目样式选项（矩形/字体/文本/装饰/特性位）。
+ * @param view   发起测算的视图（提供模型 DisplayRole 文本与缺省字体；可空）。
  * @param row    行号。
  * @param col    列号。
- * @return 条目尺寸（像素）；缺省 0×0。
+ * @return 条目尺寸（像素）；宽 = 文本自然宽 + 装饰占位；高 = 字体行高与
+ *         装饰高的较大者（无文本无装饰时宽 0、高仍为字体行高——对齐 Qt
+ *         「无文本也给字体行高」的 doLayout 口径，qitemdelegate.cpp:817-819
+ *         `if (textRect->height() == 0 && (!hasPixmap || !hint))
+ *          textRect->setHeight(option.fontMetrics.height());`）。
+ *         **无字体可依**（option.m_font 空且无视图）时返回 0×0：度量接口
+ *         不接受空字体（无字体对象时量的是字体单位而非像素，量级失真），
+ *         此时「无从测尺寸」⇒ 0×0（视图侧 `if (sh.width > content)` 不
+ *         干预，沿用既有口径）。
  */
 static XSize VXItemDelegate_defaultSizeHint(XItemDelegate* self,
                                             XStyleOptionViewItem* option,
                                             XAbstractItemView* view, int row,
                                             int col)
 {
+    XSize size = { 0, 0 };
+    const char* text;
+    const XFont* font;
+    XFont viewFont;
+    bool hasViewFont = false;
+    int textW = 0;
+    int lineH = 0;
+    int decoW = 0;
+    int decoH = 0;
+
     (void)self;
-    (void)option;
-    (void)view;
-    (void)row;
-    (void)col;
-    return (XSize){ 0, 0 };
+    if (!option) return size;
+
+    /* ① SizeHintRole 优先（对标 Qt 6.8 `QItemDelegate::sizeHint` 首段，
+     *    qitemdelegate.cpp:452-454：`QVariant value = index.data(
+     *    Qt::SizeHintRole); if (value.isValid()) return
+     *    qvariant_cast<QSize>(value);`）。
+     *    本库模型 role 通道承载 XString（XAbstractItemModel_dataRole），
+     *    QSize 以文本 **"宽x高"** 编码（如 "123x45"；两侧空白忽略），
+     *    解析成功即**直接返回该尺寸**（不再做文本/装饰布局）。
+     *    无法解析（含老模型未写 role 13）⇒ 落 ② 布局分支——不让畸形值
+     *    冒充尺寸（与 Qt「无效 QVariant 才落布局」同向）。
+     *    〔2026-11-24 V1 接线〕此前该分支因「通用通道无 role 13 承载」
+     *    不可达；GAP-05 的 m_roleCells 已能读写任意 role ⇒ 本处真消费。 */
+    if (view && view->m_model &&
+        XAbstractItemModel_hasIndex(view->m_model, row, col)) {
+        const XString* roleValue = XAbstractItemModel_dataRole(
+            view->m_model, row, col, XItemDataRole_SizeHintRole);
+        if (roleValue) {
+            const char* roleText = XString_toUtf8(roleValue);
+            if (xiid_parseSizeHintText(roleText, &size)) return size;
+        }
+    }
+
+    /* 字体解析：option.m_font 优先；缺省回落**视图字体**（对标 Qt 的
+     *    `initStyleOption` 把 option.font 初始化为视图/应用字体）。
+     *    注意：XPainter 的度量接口不接受空字体（无字体对象时度量走
+     *    字体单位而非像素，量级完全失真），故必须先解析出可用字体。 */
+    font = xiid_optionFont(option, NULL);
+    if (!font && view) {
+        viewFont = XWidget_font((XWidget*)view);
+        hasViewFont = true;
+        font = &viewFont;
+    }
+    if (!font) return size;   /* 无字体 ⇒ 无从测尺寸 ⇒ 0×0（"无意见"）。 */
+
+    /* ② 显示矩形：文本自然宽 × 字体行高（对标 Qt 的 displayRect /
+     *    textRectangle：宽 = 文本自然宽，高 = 字体行高）。 */
+    text = xiid_itemDisplayText(option, view, row, col);
+    lineH = XPainter_textAscent(font) + XPainter_textDescent(font);
+    if (text) textW = XPainter_textWidth(font, text);
+
+    /* 装饰矩形（对标 Qt `rect(option, index, Qt::DecorationRole)`）：
+     *    option.m_icon 的实际尺寸；未给 m_decorationSize（负轴）时按缺省
+     *    Paint 的同一兜底值 16×16；**零轴 = 显式空盒** ⇒ 装饰不占宽高
+     *    （与缺省 Paint 的绘制口径同源：QIcon::pixmap(0,0) 为空图，
+     *    drawDecoration 不落墨也不推进文本起笔）。 */
+    if (option->m_icon && !XIcon_isNull(option->m_icon)) {
+        XSize deco = option->m_decorationSize;
+        if (deco.width < 0 || deco.height < 0) {
+            decoW = XIID_DECO_FALLBACK;
+            decoH = XIID_DECO_FALLBACK;
+        } else {
+            decoW = deco.width;
+            decoH = deco.height;
+        }
+    }
+
+    /* ③ 并集尺寸（对标 Qt 的 `(decorationRect|displayRect|checkRect).size()`
+     *    去掉勾选矩形——框架委托绘制路径不画勾选框，见 @note ②）。 */
+    size.width = textW + (decoW > 0 ? decoW + XIID_DECO_GAP : 0);
+    size.height = lineH;
+    if (decoH > size.height) size.height = decoH;
+    if (hasViewFont) XClassDeinit((XClass*)&viewFont);
+    return size;
 }
 
 /* ==================== 类初始化与生命周期 ==================== */
@@ -324,10 +1239,73 @@ static void VXItemDelegate_deinit(XItemDelegate* self)
     XClass_Deinit_Parent(XObject, (XObject*)self);
 }
 
+/** @brief 工厂编辑器的事件过滤器（对标 Qt QAbstractItemView 把委托装成
+ *         编辑器事件过滤器 + QAbstractItemDelegate::editorEventFilter，
+ *         qabstractitemview.cpp:4487 / qabstractitemdelegate.cpp:413-470）。
+ *  @details 工厂产出的普通控件没有内嵌 XItemLineEditor 的键处理 ⇒ 此前
+ *           Return/Esc/Tab/失焦都不提交也不关闭（终审 medium 发现 F5）。
+ *           本过滤器按 Qt 键表转发：Return/Enter/Tab/Backtab ⇒ commitData
+ *           + closeEditor(NoHint/EditNext/EditPrevious)；Escape ⇒
+ *           closeEditor(RevertModelCache)；FocusOut ⇒ commitData +
+ *           closeEditor(NoHint)。键被处理后吞掉（返 true），其余放行。 */
+static bool VXItemDelegate_eventFilter(XObject* self, XObject* watched,
+                                       XEvent* event)
+{
+    XItemDelegate* d = (XItemDelegate*)self;
+    XWidget* editor = (XWidget*)watched;
+    if (!d || !editor || !event) return false;
+    switch (XEvent_type(event))
+    {
+    case XEVENT_TYPE_KEY_PRESS:
+    {
+        int key = XKeyEvent_key((XKeyEvent*)event);
+        if (key == (int)XKey_Return || key == (int)XKey_Enter)
+        {
+            XItemDelegate_commitData_signal(d, editor);
+            XItemDelegate_closeEditor_signal(
+                d, editor, XItemDelegateEndEditHint_NoHint);
+            XEvent_accept(event);
+            return true;
+        }
+        if (key == (int)XKey_Escape)
+        {
+            XItemDelegate_closeEditor_signal(
+                d, editor, XItemDelegateEndEditHint_RevertModelCache);
+            XEvent_accept(event);
+            return true;
+        }
+        if (key == (int)XKey_Tab || key == (int)XKey_Backtab)
+        {
+            XItemDelegate_commitData_signal(d, editor);
+            XItemDelegate_closeEditor_signal(
+                d, editor,
+                key == (int)XKey_Tab
+                    ? XItemDelegateEndEditHint_EditNextItem
+                    : XItemDelegateEndEditHint_EditPreviousItem);
+            XEvent_accept(event);
+            return true;
+        }
+        break;
+    }
+    case XEVENT_TYPE_FOCUS_OUT:
+        /* 正在关闭/已隐藏的编辑器不再提交（否则 Esc 走 RevertModelCache 关闭
+         * 时，hide 触发的失焦会把「放弃」二次提交成「保存」）。 */
+        if (XWidget_isHidden(editor)) break;
+        XItemDelegate_commitData_signal(d, editor);
+        XItemDelegate_closeEditor_signal(d, editor,
+                                         XItemDelegateEndEditHint_NoHint);
+        break;
+    default:
+        break;
+    }
+    return false;
+}
+
 XVtable* XItemDelegate_class_init(void)
 {
     XVTABLE_INIT_DEFAULT(XItemDelegate)
     XVTABLE_INHERIT_XCLASS(XObject);
+    XVTABLE_OVERLOAD_DEFAULT(EXObject_EventFilter, VXItemDelegate_eventFilter);
     XVTABLE_OVERLOAD_DEFAULT(EXClass_Deinit, VXItemDelegate_deinit);
     XVTABLE_OVERLOAD_DEFAULT(EXItemDelegate_CreateEditor,
                              VXItemDelegate_defaultCreateEditor);
@@ -451,14 +1429,15 @@ void XItemDelegate_setClipping(XItemDelegate* self, bool clip)
     self->m_clipPainting = clip;
 }
 
-void* XItemDelegate_itemEditorFactory(const XItemDelegate* self)
+XItemEditorFactory* XItemDelegate_itemEditorFactory(const XItemDelegate* self)
 {
     /* 对标 Qt QItemDelegate::itemEditorFactory（qitemdelegate.cpp:565-568）：
      * return d->f; 未设置返回 NULL（对齐"未设置则走默认工厂"的指针语义）。 */
     return self ? self->m_itemEditorFactory : NULL;
 }
 
-void XItemDelegate_setItemEditorFactory(XItemDelegate* self, void* factory)
+void XItemDelegate_setItemEditorFactory(XItemDelegate* self,
+                                        XItemEditorFactory* factory)
 {
     /* 对标 Qt QItemDelegate::setItemEditorFactory（qitemdelegate.cpp:578-581）：
      * d->f = factory; 仅承载指针（借用），不析构。 */
@@ -480,18 +1459,22 @@ void XItemDelegate_paint_base(XItemDelegate* self, XPainter* painter,
     /* 绘制裁剪（对标 Qt QItemDelegate::paint 的
      * `painter->save(); if (d->clipPainting) painter->setClipRect(opt.rect);`
      * … `painter->restore();`，qitemdelegate.cpp:375-377/434）。只在派生
-     * 委托确实覆写 Paint（槽≠缺省 no-op）时施加，缺省路径不动绘制器状态；
+     * 委托确实覆写 Paint（槽≠缺省实现）时**额外**施加——缺省槽自持
+     * save/clip/restore（VXItemDelegate_defaultPaint 内），两层不叠加；
      * 绘制结束必 restore，不把裁剪泄漏给后续格/网格线。
      * 裁剪开关编译期关闭（XPAINTER_CLIP_ON=0）时 setClipRect 与其操作枚举
      * 都不存在 ⇒ 整段守卫掉（该配置下 hasClipping 仍可读写，只是无绘制
-     * 消费方，语义即 qt 的 `if (d->clipPainting)` 被编译掉）。 */
+     * 消费方，语义即 qt 的 `if (d->clipPainting)` 被编译掉）。
+     * [局部刷新 2026-11-29] 与缺省槽同口径取 IntersectClip（Qt 的有效
+     * 裁剪 = 状态裁剪 ∩ 系统裁剪；无调用方裁剪时引擎退化为 Replace）：
+     * ReplaceClip 会把视图刚设的脏区裁剪换掉 ⇒ 委托落墨逃出脏区。 */
 #if XPAINTER_CLIP_ON
     if (painter && option && self->m_clipPainting &&
         fn != VXItemDelegate_defaultPaint) {
         clipped = XPainter_save(painter);
         if (clipped)
             XPainter_setClipRect(painter, &option->m_base.m_rect,
-                                 XPainterClipOperation_ReplaceClip);
+                                 XPainterClipOperation_IntersectClip);
     }
 #else
     (void)clipped;
@@ -504,7 +1487,11 @@ bool XItemDelegate_paintOverridden(const XItemDelegate* self)
 {
     /* 精确判定：比对虚表 Paint 槽与缺省实现（非"子类即接管"，避免只覆写
      * 编辑器虚槽的子类被误判为接管绘制）。VXItemDelegate_defaultPaint 为本
-     * 翻译单元静态符号，链接期可见。 */
+     * 翻译单元静态符号，链接期可见。
+     * [delegate-gate 2026-11-28] 视图 paintEvent 的**消费闸已拆除**（四
+     * 视图缺省路径一律走 XItemDelegate_paint_base，缺省槽也被消费）——
+     * 本判定保留为信息性查询（「该委托是自带绘制还是继承缺省槽」），
+     * XItemDelegate_paint_base 仍按它决定是否额外施加条目裁剪。 */
     void* slot;
     if (ISNULL(self, "") || ISNULL(XClassGetVtable(self), ""))
         return false;

@@ -1541,10 +1541,19 @@ static void vfdApplyControlState(HsfMonitorVfd* self)
         XWidget_setEnabled((XWidget*)&self->m_dirCombo, gate);
         /* 点动：无能力（如 ATV61 无通讯点动）直接隐藏（Qt 风格：无
          * 功能不展示）。 */
-        if (!hasJog)
-            XWidget_hide((XWidget*)&self->m_btnJog);
-        else {
-            XWidget_show((XWidget*)&self->m_btnJog);
+        /* [同值早退 2026-11-22] setVisible 无同值早退（见 XWidget.c 注释），
+         * 本函数在推送 10Hz 节拍里跑：无点动能力的机型每拍 hide 一次 ⇒
+         * 每拍 XLayout_invalidate(parent)（布局风暴）；有点动能力的机型
+         * 每拍 show 同理（虽已显示）。只在显隐位真的需要翻转时调——
+         * 判据用**显式隐藏位** isHidden，不用 isVisible（含父链，窗口未
+         * show 时恒 false，会把"已隐藏"误判成"未隐藏"，同 HsfTitleBar
+         * 用户标签处的既有口径）。 */
+        if (!hasJog) {
+            if (!XWidget_isHidden((XWidget*)&self->m_btnJog))
+                XWidget_hide((XWidget*)&self->m_btnJog);
+        } else {
+            if (XWidget_isHidden((XWidget*)&self->m_btnJog))
+                XWidget_show((XWidget*)&self->m_btnJog);
             /* [2026-11-06 运行中禁点动] 电机运行中点动会瞬间换向，物理上
              * 不成立 ⇒ 运行中禁用（与服务端闸同口径双保险，Python 客户端
              * 同批对齐）。例外：**点动按住中**（m_jogTimer 非空）不更新

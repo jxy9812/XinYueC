@@ -46,10 +46,24 @@
 #include "XRegularExpressionValidator.h" /* §B10 输入校验：框架现成正则校验器
                                           * （对标 Qt QRegularExpressionValidator；
                                           * 铁律 4「框架有的绝不手搓」）。 */
+#include "XRegularExpression.h"          /* findText/findData 的
+                                          * MatchRegularExpression /
+                                          * MatchWildcard 分支（Qt 6.8
+                                          * QAbstractItemModel::match 的
+                                          * 正则/通配维度；框架现成引擎）。 */
+#include "XStringView.h"                 /* 通配模式 → 正则所需的 UTF-16
+                                          * 非拥有视图（fromWildcard 入参）。 */
+#include "XCompare.h"                    /* Xint_compare：itemData_3/
+                                          * setItemData_3 的单条角色表
+                                          * （XMap<int,const XString*>）比较器
+                                          * （与 XAbstractItemModel.c 的
+                                          * itemData 族同源）。 */
 #include "XPixmap.h"
 #include "XImage.h"
 #include "XMemory.h"
 #include "XEvent.h"
+#include "XHoverEvent.h" /* 悬停事件族：QComboBox::event 的 Hover* 分支
+                          * （qcombobox.cpp:3121-3126）。 */
 #include "XWindow.h"
 #include "XCoreApplication.h"
 #include "XGuiApplication.h"
@@ -58,6 +72,8 @@
 #include "XPlatformDisplayDriver.h" /* 屏缺席时面板框回退（XWindow.c xwin_screenRect 同源口径；XWindowDecoration.c 同层先例）。 */
 #endif
 #include "XColor.h"
+#include "XPrintf.h" /* setItemDelegate(NULL) 的告警（对标 Qt qWarning，
+                      * qcombobox.cpp:2000-2008；先例 XSplitter.c）。 */
 
 /* 弹出列表几何常量 */
 #define XCOMBOBOX_BUTTON_W  16
@@ -70,6 +86,8 @@ static void  VXComboBox_resizeEvent(XWidget* self, XEvent* event);
 static void  VXComboBox_mousePressEvent(XWidget* self, XEvent* event);
 static void  VXComboBox_mouseMoveEvent(XWidget* self, XEvent* event);
 static void  VXComboBox_mouseReleaseEvent(XWidget* self, XEvent* event);
+static void  VXComboBox_enterEvent(XWidget* self, XEvent* event);
+static void  VXComboBox_leaveEvent(XWidget* self, XEvent* event);
 static void  VXComboBox_changeEvent(XWidget* self, XEvent* event);
 static void  VXComboBox_copy(XComboBox* self, const XComboBox* other);
 static void  VXComboBox_move(XComboBox* self, XComboBox* other);
@@ -83,7 +101,29 @@ static void  xcombo_changeCurrentIndex(XComboBox* self, int index);
 static bool  xcombo_hasExternalModel(const XComboBox* self);
 static int   xcombo_countInternal(const XComboBox* self);
 static void  xcombo_mirrorModel(XComboBox* self);
+/** 〔SP-03 复核修·medium〕把 combo 根转发给弹层视图：combo 以 (0,0)/负坐标
+ *  承载「全量根」哨兵，而视图的无效根是 (-1,-1)——(0,0) 直接下发会被视图
+ *  当成真实叶根（rowCount=0 ⇒ 下拉空）。本助手统一翻译后转发。 */
+static void  xcombo_applyViewRoot(const XComboBox* self, XListView* view);
 static void  xcombo_detachModelSignals(XComboBox* self);
+/* [2026-11-26 角色维度] 条目索引 → 模型索引的角色通道（定义在文件后段
+ * 「项数据的 role 维度」段）：setItemIcon/setItemText/镜像都要用同一份
+ * 「镜像读的是哪个索引，写就落在哪个索引」口径（Qt 的
+ * `model->index(index, modelColumn, d->root)`），故先声明。
+ * 〔2026-12-05 SP-03〕改为返回完整 XModelIndex（含 internalId），子节点
+ * 数据按节点通道读写，不再把父内行号当平面格坐标。 */
+static bool  xcombo_roleIndexAt(const XComboBox* self, int index,
+                                XModelIndex* outIndex);
+static XAbstractItemModel* xcombo_roleModelWrite(XComboBox* self);
+static bool  xcombo_roleWriteAt(XComboBox* self, int index, int role,
+                                const XString* data);
+static const XString* xcombo_roleReadAt(const XComboBox* self, int index,
+                                        int role);
+/** [2026-11-26 角色维度] 把图标路径落到本控件的平行图标数组/解码缓存/
+ *  弹层装饰（**不写模型**）：外部模型镜像读 DecorationRole 后走它，
+ *  否则「写模型 → dataChanged → 镜像再写模型」自激。 */
+static void  xcombo_applyItemIconLocal(XComboBox* self, int index,
+                                       const XString* path);
 #if XTABLEWIDGET_ON
 static void  xcombo_completerActivatedSlot(XObject* receiver, XVarList* args);
 #endif /* XTABLEWIDGET_ON */
@@ -123,6 +163,54 @@ static uint32_t xcombo_colorGroup(const XComboBox* self,
     (void)role;
     return 0xFF000000u;
 #endif /* XPALETTE_ON */
+}
+
+/* ==================== 悬停子控件（§B3） ==================== */
+
+/** @brief 按控件本地坐标刷新悬停子控件（实现见头文件契约）。
+ *  @details 命中几何与 xcs_drawComboBox 的实绘块同源：箭头块 = 右端
+ *           XCOMBOBOX_BUTTON_W(16) 整列、满高（该常量同时是控件侧行
+ *           编辑让位与文本裁剪的基准，见 xcombo_syncLineEditGeometry）。
+ *           Qt 对照：QComboBoxPrivate::newHoverControl 走
+ *           `style()->hitTestComplexControl(CC_ComboBox, ...)`
+ *           （qcombobox.cpp:306-316，命中性写在 :312；外层
+ *           updateHoverControl 在 :291-304）；本框架的样式 subControlRect 对
+ *           箭头块用 bmarg=2 内缩口径（VXCommonStyle_subControlRect），
+ *           与实绘块不是同一块，故不复用它——命中区必须恒等于实绘区
+ *           （XSpinBox 步进列的同一纪律）。 */
+void XComboBox_updateHoverControl(XComboBox* self, int x, int y)
+{
+    uint32_t hover = 0;
+    int w;
+    int h;
+    if (!self) return;
+    w = XWidget_width((XWidget*)self);
+    h = XWidget_height((XWidget*)self);
+    if (w > 0 && h > 0 && x >= 0 && y >= 0 && x < w && y < h) {
+        if (x >= w - XCOMBOBOX_BUTTON_W)
+            hover = (uint32_t)XStyleSC_ComboBoxArrow;
+        else if (!self->m_editable)
+            hover = (uint32_t)XStyleSC_ComboBoxEditField;
+        /* 可编辑：编辑区由内嵌行编辑承载，Qt 可编辑分支不画编辑区悬停
+         * （qfusionstyle.cpp:2608-2614 只把面板按钮裁到箭头块）⇒ 记 0。 */
+    }
+    if (hover != self->m_hoverSubControl) {
+        self->m_hoverSubControl = hover;
+        XWidget_update((XWidget*)self);
+    }
+}
+
+uint32_t XComboBox_hoverControl(const XComboBox* self)
+{
+    if (!self) return 0;
+    /* 悬停子控件完全由悬停事件族驱动（VXComboBox_event 的 HOVER_* 分支，
+     * 与 Qt 同构）。B3 批的「内嵌行编辑 UnderMouse」权宜闸已撤除：框架
+     * 在指针移动派发路径上按 WA_Hover 父链扇出 HoverMove
+     * （XWidget.c xwidget_dispatchHoverMove，对标 Qt 6.8.3
+     * qapplication.cpp:2788-2806），指针落在内嵌行编辑上时组合框照样
+     * 收到带坐标的悬停更新，不再需要借用子编辑框的 UnderMouse 推断
+     * 「组合框是否仍被悬停」。 */
+    return self->m_hoverSubControl;
 }
 
 /* ==================== 项图标解码缓存（P3-56） ====================
@@ -405,6 +493,9 @@ static void VXComboBox_showEvent(XWidget* self, XEvent* event)
         XWidget_updateGeometry(self);
     }
     combo->m_shownOnce = true;
+    /* §B3：重新显示时指针位置未知 ⇒ 悬停点名作废（否则隐藏前的箭头/
+     * 编辑区悬停会在重现后滞留到下一次 enter/move）。 */
+    combo->m_hoverSubControl = 0;
     XClass_Parent(XWidget, EXWidget_ShowEvent,
                   void (*)(XWidget*, XEvent*))(self, event);
 }
@@ -420,6 +511,10 @@ static void VXComboBox_resizeEvent(XWidget* self, XEvent* event)
     XComboBox* combo = (XComboBox*)self;
     if (!combo || !event || XEvent_type(event) != XEVENT_TYPE_RESIZE) return;
     xcombo_syncLineEditGeometry(combo);
+    /* §B3：悬停命中几何（右端 16px 箭头块）随尺寸变化 ⇒ 旧点名作废，
+     * 等下一次 enter/move 重算（Qt 侧 hoverControl 由 hover 事件在几何
+     * 变化后重算，不会留旧值）。 */
+    combo->m_hoverSubControl = 0;
     XClass_Parent(XWidget, EXWidget_ResizeEvent,
                   void (*)(XWidget*, XEvent*))(self, event);
 }
@@ -504,9 +599,17 @@ static void VXComboBox_paintEvent(XWidget* self, XEvent* event)
         /* [P3-55 Qt 对齐] frame 下发（qcombobox.cpp:1240 `option->frame =
          * d->frame`；填值先例 XAbstractSpinBox.c:158 的 m_spinFrame）——
          * 此前恒由 init 缺省 true 顶替，setFrame(false) 视觉零变化。
-         * 样式消费端（xcs_drawComboBox false 时跳边框/边距归零）由
-         * B2 批在 XCommonStyle.c 落地，本批只接通承载。 */
+         * 样式消费端两处：subControlRect 的 margin/bmarg 归零由 B2 批
+         * 在 XCommonStyle.c 落地；绘制框闸（xcs_drawComboBox 按 editable
+         * 分支收放）由 B11 批落地（QCommonStyle 无 CC_ComboBox 绘制
+         * case，分支矩阵按 Fusion：非可编辑恒画、可编辑受 frame 闸）。 */
         opt.m_spinFrame = combo->m_frame;
+        /* [B11 Qt 对齐] editable 下发（QComboBox::initStyleOption
+         * `option->editable = isEditable()`，qcombobox.cpp:1239）：
+         * 样式层凭它分派 frame 闸分支（Fusion：非可编辑分支整块面板
+         * 恒画 qfusionstyle.cpp:2645、仅可编辑分支 `if (frame)` 画
+         * PE_FrameLineEdit :2597）——承载于扁平位域 m_comboEditable。 */
+        opt.m_comboEditable = combo->m_editable;
         opt.m_rect = r;
         opt.m_state = XWidget_isEnabled(self)
             ? XStyleState_Enabled | XStyleState_Raised : 0;
@@ -516,6 +619,10 @@ static void VXComboBox_paintEvent(XWidget* self, XEvent* event)
             opt.m_state |= XStyleState_HasFocus;
         if (XWidget_underMouse(self) && XWidget_isEnabled(self))
             opt.m_state |= XStyleState_MouseOver;
+        /* §B3 悬停子控件点名（对标 QComboBox::initStyleOption 的
+         * `option->activeSubControls = d->hoverControl`，qcombobox.cpp:1248）：
+         * 样式层凭 m_hoverSubControl 逐子控件提亮（箭头块/编辑区）。 */
+        opt.m_hoverSubControl = XComboBox_hoverControl(combo);
         opt.m_text = "";
 #if XPALETTE_ON
         opt.m_palette = XWidget_palette(self);
@@ -697,12 +804,80 @@ static void VXComboBox_mousePressEvent(XWidget* self, XEvent* event)
     XEvent_accept(event);
 }
 
+/** @brief 鼠标移动：刷新悬停子控件（§B3），弹层打开期维持既有整块重绘。 */
 static void VXComboBox_mouseMoveEvent(XWidget* self, XEvent* event)
 {
     XComboBox* combo = (XComboBox*)self;
-    if (!combo || !combo->m_popupVisible) return;
+    XMouseEvent* me;
+    XPoint pos;
+    if (!combo || !event ||
+        XEvent_type(event) != XEVENT_TYPE_MOUSE_MOVE) return;
+    me = (XMouseEvent*)event;
+    pos = XMouseEvent_position(me);
+    XComboBox_updateHoverControl(combo, pos.x, pos.y);
+    if (!combo->m_popupVisible) return;
     XWidget_update(self);
     XEvent_ignore(event);
+}
+
+/** @brief 指针进入：按 ENTER 携带的局部坐标刷新悬停子控件（§B3）。
+ *  @details 悬停主路径是悬停事件族（见 VXComboBox_event 的 HOVER_* 分支，
+ *           Qt 的 QComboBox::event 亦只认 Hover*，qcombobox.cpp:
+ *           3121-3126）；本槽保留为**兜底**：直接注入 ENTER 的旧测试与
+ *           未合成 hover 事件的平台路径仍能更新命中（ENTER 带坐标，
+ *           语义与 Qt dispatchEnterLeave 给 WA_Hover 控件补的 HoverEnter
+ *           一致）。 */
+static void VXComboBox_enterEvent(XWidget* self, XEvent* event)
+{
+    XComboBox* combo = (XComboBox*)self;
+    if (!combo || !event) return;
+#if XWINDOWEVENT_ON
+    if (XEvent_type(event) == XEVENT_TYPE_ENTER) {
+        XPoint p = XEnterEvent_position((const XEnterEvent*)event);
+        XComboBox_updateHoverControl(combo, p.x, p.y);
+    }
+#else
+    (void)event;
+#endif /* XWINDOWEVENT_ON */
+}
+
+/** @brief 指针离开：清悬停子控件（对标 QComboBoxPrivate::updateHoverControl
+ *         在离开时把 hoverControl 归 SC_None——Qt 侧由 HoverLeave 的
+ *         (-1,-1) 位置自然落到 SC_None）。 */
+static void VXComboBox_leaveEvent(XWidget* self, XEvent* event)
+{
+    XComboBox* combo = (XComboBox*)self;
+    (void)event;
+    if (!combo) return;
+    XComboBox_updateHoverControl(combo, -1, -1);
+}
+
+/** @brief 事件总入口：悬停事件族 → 悬停子控件（对标 QComboBox::event 的
+ *         HoverEnter/HoverLeave/HoverMove 分支，qcombobox.cpp:3121-3126：
+ *         `if (const QHoverEvent *he = ...) d->updateHoverControl(
+ *          he->position().toPoint());`）。
+ *  @details 这是 Qt 的**唯一**悬停驱动路径（QComboBox 不重载
+ *           mouseMoveEvent/enterEvent）。本框架的悬停合成器在指针移动
+ *           派发上按 WA_Hover 父链扇出 HoverMove（XWidget.c
+ *           xwidget_dispatchHoverMove，Qt qapplication.cpp:2788-2806），
+ *           ENTER/LEAVE 链上补 HoverEnter/HoverLeave（XWindowSystemInterface.c），
+ *           故指针进入内嵌行编辑后本控件仍持续收到带坐标的悬停更新。
+ *           ENTER/MOUSE_MOVE 兜底槽保留（见 VXComboBox_enterEvent 注）。 */
+static bool VXComboBox_event(XWidget* self, XEvent* event)
+{
+    XComboBox* combo = (XComboBox*)self;
+    if (combo && event) {
+        XEventType type = XEvent_type(event);
+        if (type == XEVENT_TYPE_HOVER_ENTER ||
+            type == XEVENT_TYPE_HOVER_LEAVE ||
+            type == XEVENT_TYPE_HOVER_MOVE) {
+            XPoint pos = XHoverEvent_position((const XHoverEvent*)event);
+            XComboBox_updateHoverControl(combo, pos.x, pos.y);
+            XEvent_accept(event);
+        }
+    }
+    return XClass_Parent(XWidget, EXObject_Event,
+                         bool(*)(XObject*, XEvent*))((XObject*)self, event);
 }
 
 static void VXComboBox_mouseReleaseEvent(XWidget* self, XEvent* event)
@@ -744,6 +919,12 @@ static void VXComboBox_copy(XComboBox* self, const XComboBox* other)
     /* 补全弹层为瞬态：拷贝不继承弹层状态（对标拷贝后弹层关闭）。 */
     self->m_completionActive = false;
     self->m_completionRow = -1;
+    /* §B3 悬停子控件为瞬态：拷贝不继承（与滚动条拷贝同口径）。 */
+    self->m_hoverSubControl = 0;
+    /* 根索引是模型坐标：拷贝件按全量根 (0,0) 落位（模型/视图均不随拷贝
+     * 转移，沿用旧根会让镜像从别的模型坐标重建）。 */
+    self->m_rootRow = 0;
+    self->m_rootCol = 0;
     self->m_insertPolicy = other->m_insertPolicy;
     self->m_sizeAdjustPolicy = other->m_sizeAdjustPolicy;
     self->m_minimumContentsLength = other->m_minimumContentsLength;
@@ -825,6 +1006,15 @@ static void VXComboBox_move(XComboBox* self, XComboBox* other)
     /* 补全弹层为瞬态：移动后按关闭态落位（弹层窗口本身不随迁）。 */
     self->m_completionActive = false;
     self->m_completionRow = -1;
+    /* §B3 悬停子控件为瞬态：不随迁，源壳归零。 */
+    self->m_hoverSubControl = 0;
+    other->m_hoverSubControl = 0;
+    /* 根索引是模型坐标：目标/源壳都按全量根 (0,0) 落位（模型/视图不随
+     * 移动转移；残留旧根会让镜像从别的模型坐标重建）。 */
+    self->m_rootRow = 0;
+    self->m_rootCol = 0;
+    other->m_rootRow = 0;
+    other->m_rootCol = 0;
     self->m_insertPolicy = other->m_insertPolicy;
     self->m_sizeAdjustPolicy = other->m_sizeAdjustPolicy;
     self->m_minimumContentsLength = other->m_minimumContentsLength;
@@ -1117,6 +1307,12 @@ XVtable* XComboBox_class_init(void)
     XVTABLE_OVERLOAD_DEFAULT(EXWidget_MousePressEvent, VXComboBox_mousePressEvent);
     XVTABLE_OVERLOAD_DEFAULT(EXWidget_MouseMoveEvent, VXComboBox_mouseMoveEvent);
     XVTABLE_OVERLOAD_DEFAULT(EXWidget_MouseReleaseEvent, VXComboBox_mouseReleaseEvent);
+    /* §B3 悬停子控件：悬停事件族是主路径（Qt QComboBox::event 的
+     * HoverEnter/Leave/Move 分支，qcombobox.cpp:3121-3126）；ENTER/LEAVE
+     * 是本框架的无 hover 合成平台的兜底。 */
+    XVTABLE_OVERLOAD_DEFAULT(EXObject_Event, VXComboBox_event);
+    XVTABLE_OVERLOAD_DEFAULT(EXWidget_EnterEvent, VXComboBox_enterEvent);
+    XVTABLE_OVERLOAD_DEFAULT(EXWidget_LeaveEvent, VXComboBox_leaveEvent);
     XVTABLE_OVERLOAD_DEFAULT(EXWidget_ChangeEvent, VXComboBox_changeEvent);
     XVTABLE_OVERLOAD_DEFAULT(EXWidget_KeyPressEvent, VXComboBox_keyPressEvent);
     /* [滚轮换项 2026-10-07] 对标 QComboBox::wheelEvent（弹层未开且非
@@ -1185,6 +1381,9 @@ void XComboBox_init(XComboBox* self, XWidget* parent, XWidgetFlags flags)
     self->m_sizeHintValid = false;
     self->m_shownOnce = false;
     self->m_hintFontProbe = 0;
+    /* §B3 悬停子控件（XMemset 已归零；按结构体新增字段一律显式清零的
+     * 纪律再点一次名）。 */
+    self->m_hoverSubControl = 0;
     /* 悬停外观 opt-in：绘制按 State_MouseOver 出悬停高亮，ENTER/
      * LEAVE 须标脏自矩形（对标 Qt polish 的 WA_Hover 收口）。 */
     XWidget_setAttribute((XWidget*)self, XWidgetAttribute_Hover, true);
@@ -1218,7 +1417,14 @@ int XComboBox_maxVisibleItems(const XComboBox* self)
 }
 void XComboBox_setMaxVisibleItems(XComboBox* self, int maxItems)
 {
-    if (self && maxItems > 0) self->m_maxVisibleItems = maxItems;
+    /* [2026-11-23 B28 一致复核] Qt 只拒**负值**、**0 合法**：
+     * qcombobox.cpp:1478-1487 `if (maxItems < 0) { qWarning(... must be
+     * >= 0); return; } d->maxVisibleItems = maxItems;`（本机 Qt 6.8.3
+     * 探针：set(5) 后 set(0) ⇒ maxVisibleItems()==0）。0 的弹层效果按
+     * Qt 弹层高度循环（qcombobox.cpp:2677-2685：先计一行再判
+     * `count >= maxVisibleItems` break）⇒ 仍有 1 行，故弹层行数在
+     * 消费点做下限 1 钳制（见 XComboBox_showPopup_base）。 */
+    if (self && maxItems >= 0) self->m_maxVisibleItems = maxItems;
 }
 bool XComboBox_duplicatesEnabled(const XComboBox* self)
 {
@@ -1402,7 +1608,8 @@ static int xcombo_findTextMatch(const XComboBox* self, const char* text)
     int i;
     if (!self || !text) return -1;
     if (!self->m_completerMode) return XComboBox_findText_2(self, text);
-    for (i = 0; i < self->m_itemCount; ++i)
+    /* 〔SP-03〕搜索域取根下可见行数。 */
+    for (i = 0; i < xcombo_countInternal(self); ++i)
         if (self->m_items[i] &&
             xcombo_equalsInsensitiveUtf8(XString_toUtf8(self->m_items[i]),
                                          text))
@@ -1465,12 +1672,13 @@ static int xcombo_contentWidth(const XComboBox* self, bool forSizeHint,
         if (self->m_sizeAdjustPolicy ==
             (uint8_t)XComboBoxSizeAdjustPolicy_AdjustToMinimumContentsLengthWithIcon) {
             /* Qt :374 case 体为空：文本宽保持 0，hasIcon 维持初值真。 */
-        } else if (self->m_itemCount == 0) {
+        } else if (xcombo_countInternal(self) == 0) {
             /* [P0-89] 空列表基线 7×'x'（Qt :361-364，仅内容两档）。 */
             char probe[2] = { 'x', '\0' };
             width = 7 * XPainter_textWidth(font, probe);
         } else {
-            for (i = 0; i < self->m_itemCount; ++i) {
+            /* 〔SP-03〕量项宽的行域取根下可见行数。 */
+            for (i = 0; i < xcombo_countInternal(self); ++i) {
                 const char* text = self->m_items[i]
                     ? XString_toUtf8(self->m_items[i]) : NULL;
                 const char* iconPath =
@@ -1771,7 +1979,7 @@ static void xcombo_editEditingFinishedSlot(XObject* receiver, XVarList* args)
     text = XLineEdit_text(self->m_lineEdit);
     if (!text || !text[0]) return;
     if (self->m_currentIndex >= 0 &&
-        self->m_currentIndex < self->m_itemCount &&
+        self->m_currentIndex < xcombo_countInternal(self) &&
         XString_toUtf8(self->m_items[self->m_currentIndex]) &&
         XStrcmp(XString_toUtf8(self->m_items[self->m_currentIndex]),
                 text) == 0)
@@ -1793,19 +2001,19 @@ static void xcombo_connectLineEdit(XComboBox* self, XLineEdit* edit)
 {
     if (!self || !edit) return;
     XObject_connect((XObject*)edit,
-                      (size_t)XLineEdit_textChanged_signal(edit),
+                      XSignal(XLineEdit_textChanged_signal),
                       (XObject*)self, xcombo_editTextChangedFwd,
                       XConnectionType_Direct);
     XObject_connect((XObject*)edit,
-                      (size_t)XLineEdit_textEdited_signal(edit),
+                      XSignal(XLineEdit_textEdited_signal),
                       (XObject*)self, xcombo_editTextEditedSlot,
                       XConnectionType_Direct);
     XObject_connect((XObject*)edit,
-                      (size_t)XLineEdit_returnPressed_signal(edit),
+                      XSignal(XLineEdit_returnPressed_signal),
                       (XObject*)self, xcombo_editReturnPressedSlot,
                       XConnectionType_Direct);
     XObject_connect((XObject*)edit,
-                      (size_t)XLineEdit_editingFinished_signal(edit),
+                      XSignal(XLineEdit_editingFinished_signal),
                       (XObject*)self, xcombo_editEditingFinishedSlot,
                       XConnectionType_Direct);
 }
@@ -1903,6 +2111,12 @@ static XComboEdit* xcomboEdit_create(XComboBox* owner)
     if (!edit) return NULL;
     XMemset(edit, 0, sizeof(*edit));
     XLineEdit_init(&edit->m_base, (XWidget*)owner, 0);
+    /* B12：对齐 Qt QComboBox::setLineEdit（qcombobox.cpp:1858 的
+       `d->lineEdit->setFrame(false)`）——内嵌行编辑不单独画边框，只由
+       组合框层按 m_frame 画唯一外框，消「可编辑组合框双边框」。用
+       XLineEdit_setFrame（XLineEdit.h:409）而非直写字段，保证 sizeHint
+       同步刷新（该 setter 内含 xlineedit_updateSizeHints）。 */
+    XLineEdit_setFrame(&edit->m_base, false);
     XClassSetVtable(edit, XComboEdit);
     edit->m_owner = owner;
     Set_Class_Memory(edit, XCLASS_DEFAULT_MEMORY_TYPE);
@@ -1914,6 +2128,13 @@ void XComboBox_setEditable(XComboBox* self, bool editable)
 {
     if (!self || self->m_editable == editable) return;
     self->m_editable = editable;
+    /* §B3：编辑区悬停只在非可编辑态成立（可编辑时编辑区由内嵌行编辑
+     * 承载，Qt 可编辑分支不画编辑区悬停）——切态后旧点名作废。 */
+    if (editable &&
+        self->m_hoverSubControl == (uint32_t)XStyleSC_ComboBoxEditField) {
+        self->m_hoverSubControl = 0;
+        XWidget_update((XWidget*)self);
+    }
     if (editable) {
         /* 对标 Qt setEditable(true)：创建内嵌编辑框（子类承载补全键）。 */
         if (!self->m_lineEdit) {
@@ -2145,7 +2366,8 @@ static int xcomboPopupView_rowAtY(const XComboPopupView* view, int y)
     if (!view || !view->m_owner || y < 0) return -1;
     owner = view->m_owner;
     slot = y / xcombo_popupItemHeight(owner);
-    for (row = 0; row < owner->m_itemCount; ++row) {
+    /* 〔SP-03〕弹层行域取根下可见行数。 */
+    for (row = 0; row < xcombo_countInternal(owner); ++row) {
         if (XListView_isRowHidden((XListView*)view, row)) continue;
         if (visible == slot) return row;
         ++visible;
@@ -2191,9 +2413,7 @@ static void VXComboPopupView_mouseReleaseEvent(XWidget* self, XEvent* event)
                 args = XVarList_Create(XVar(int, row));
                 if (args) {
                     XObject_emitSignal((XObject*)view,
-                        (size_t)XAbstractItemView_activated_signal(
-                            (XAbstractItemView*)view, row,
-                            view->m_owner->m_modelColumn),
+                        XSignal(XAbstractItemView_activated_signal),
                         args, NULL, NULL, XEVENT_PRIORITY_NORMAL);
                 }
             }
@@ -2208,7 +2428,8 @@ static void VXComboPopupView_mouseReleaseEvent(XWidget* self, XEvent* event)
 static void xcombo_emitHighlightedPair(XComboBox* self, int row)
 {
     const char* text;
-    if (!self || row < 0 || row >= self->m_itemCount) return;
+    /* 〔SP-03〕高亮行域取根下可见行数。 */
+    if (!self || row < 0 || row >= xcombo_countInternal(self)) return;
     /* 分隔条不参与高亮（Qt：非 Enabled/Selectable 行不可高亮）。 */
     if (self->m_itemSeparators && self->m_itemSeparators[row]) return;
     text = XComboBox_itemText_2(self, row);
@@ -2222,11 +2443,15 @@ static void xcombo_emitHighlightedPair(XComboBox* self, int row)
 /** @brief 键盘：Esc 收层（复扫-5 N1 残1）；导航/激活键转发基类后补
  *  弹层表面重绘上屏（复扫-5 N2 残2）。
  * @note  弹层存活期间键盘抓取以本视图为派发起点（xcombo_popupShow 的
- *  XWidget_grabKeyboard），且本视图是独立顶层窗（父链终点）：基类
- *  XAbstractItemView_keyPressEvent 无 Escape 分支（Up/Down/Return
- *  之外的事件既不处理也不 ignore，XAbstractItemView.c:1843 起），
- *  事件沿父链无处上抛即被丢弃——Esc 因此不收层（对照 XMenu 于自身
- *  keyPress 消费 Esc：XMenu.c:1154-1157）。
+ *  XWidget_grabKeyboard），且本视图是独立顶层窗（父链终点，
+ *  XWidget_dispatchKeyEvent 的传播循环 w==top||m_isWindow 即 break，
+ *  XWidget.c:3429-3437）：基类 XAbstractItemView_keyPressEvent 对
+ *  Escape 无专属分支，但 [B23 base-keys] 起函数尾对未消费键统一
+ *  XEvent_ignore 收口（对标 qabstractitemview.cpp:2502-2507，
+ *  XAbstractItemView.c:4122-4136）⇒ Esc 在基层即被标未接受，ignore
+ *  上抛在弹层窗自身终止（父链终点）——收层语义仍须本子类消费
+ *  （下方 Esc 分支 hidePopup+accept；对照 XMenu 于自身 keyPress
+ *  消费 Esc：XMenu.c:1154-1157）。
  *  对标 Qt：弹层存活 Esc 恒收层——QAbstractItemView::keyPressEvent
  *  对 Escape 走 event->ignore()（qabstractitemview.cpp:2502），未接受
  *  键由弹层容器/弹窗层兜底关闭（qcombobox.cpp QComboBoxPrivateContainer
@@ -2372,7 +2597,8 @@ static void VXComboPopupView_paintEvent(XWidget* self, XEvent* event)
 #else
         sepColor = 0xFF9F9F9Fu;
 #endif
-        for (row = 0; row < view->m_owner->m_itemCount; ++row) {
+        /* 〔SP-03〕弹层绘制行域取根下可见行数。 */
+        for (row = 0; row < xcombo_countInternal(view->m_owner); ++row) {
             /* XComboPopupView 是 XListView 的派生壳（m_base 首成员），但
              * 参数类型是 `const XListView*`——显式取基类子对象指针，
              * 不再靠指针类型隐式兼容（GCC -Wincompatible-pointer-types）。 */
@@ -2499,7 +2725,8 @@ static void xcombo_viewActivatedSlot(XObject* receiver, XVarList* args)
     if (!combo || !args) return;
     row = XVarList_arg(args, int);
     col = XVarList_arg(args, int);
-    if (row >= 0 && row < combo->m_itemCount) {
+    /* 〔SP-03〕激活行域取根下可见行数。 */
+    if (row >= 0 && row < xcombo_countInternal(combo)) {
         XComboBox_setCurrentIndex(combo, row);
         /* 可编辑：用户选择后编辑文本回填为选中项（对标 Qt 激活路径
            的 lineEdit 回填；程序化 setCurrentIndex 不回填，保持既有
@@ -2529,10 +2756,11 @@ XListView* XComboBox_view(XComboBox* self)
             XAbstractItemView_setModel_base(
                 (XAbstractItemView*)self->m_popupView, self->m_model);
             XListView_setModelColumn(self->m_popupView, self->m_modelColumn);
+            /* 〔SP-03 复核修〕懒建视图同样承接当前根（全量根→视图无效根）。 */
+            xcombo_applyViewRoot(self, self->m_popupView);
             /* 行激活（单击）联动选择并收起弹窗。 */
             XObject_connect((XObject*)self->m_popupView,
-                (size_t)XAbstractItemView_activated_signal(
-                    (XAbstractItemView*)self->m_popupView, 0, 0),
+                XSignal(XAbstractItemView_activated_signal),
                 (XObject*)self, xcombo_viewActivatedSlot,
                 XConnectionType_Direct);
             /* [P3-56] 新视图接上模型后补放图标装饰（syncModel 先于视图
@@ -2552,6 +2780,9 @@ void XComboBox_setView(XComboBox* self, XListView* view)
     if (self->m_model)
         XAbstractItemView_setModel_base((XAbstractItemView*)view, self->m_model);
     XListView_setModelColumn(view, self->m_modelColumn);
+    /* 〔SP-03 复核修〕换挂视图同样承接当前根（Qt setView 后 view 的
+       setRootIndex 口径）。 */
+    xcombo_applyViewRoot(self, view);
     if (self->m_popupView) {
         /* 旧弹层视图是 activated 等信号的 Direct 发送方与弹层输入/绘制
            事件主体：若在视图自身信号链（activated→用户槽→setView）中
@@ -2574,8 +2805,20 @@ XAbstractItemModel* XComboBox_model(XComboBox* self)
  * currentText 取模型第 0 行；删除外部模型后 count=0、currentIndex=-1）。
  * 本实现的条目数组改为**模型的镜像**：模型信号驱动重建，条目写入
  * （addItem/insertItem/setItemText/removeItem/clear）在外部模型安装期间
- * 写回模型。图标/项数据模型无角色承载，留在组合框平行数组（Qt 走
- * DecorationRole/UserRole；本库 XAbstractItemModel 无 role 参数）。 */
+ * 写回模型。角色值三层（[2026-11-26 角色单源] 订正旧文「图标不进外部
+ * 模型」「UserRole 仍存平行数组」）：
+ * - Display/Edit ⇒ 镜像文本（m_items）+ 模型单元格（Qt itemRole() 口径；
+ *   外部模型安装期间 setItemText 回写镜像读的同一格）；
+ * - DecorationRole ⇒ 模型角色表是事实源，m_itemIcons 是**内部图标缓存**
+ *   （镜像在读时把它同步过来：setItemIcon / setItemData(DecorationRole)
+ *   写模型同一格，外部模型直接给 DecorationRole 也会落到图标数组并进
+ *   绘制链；Qt qcombobox.cpp:1772-1780 itemIcon 就是 model->data(
+ *   DecorationRole)）；
+ * - UserRole 及其余角色 ⇒ 模型角色表（m_roleCells，GAP-05），坐标即 Qt
+ *   的 `index(i, modelColumn, root)`；m_itemData 只是 UserRole 的本地副本
+ *   （模型不可写/无格可映射时读侧的回落，单参入口语义不丢）。
+ *   内部懒建模型的条目增删同步为模型行增删 ⇒ 角色表随行平移；见
+ *   insertItem/removeItem/clear 的镜像块。 */
 
 /** @brief 当前安装的模型是否为外部（借用）模型。 */
 static bool xcombo_hasExternalModel(const XComboBox* self)
@@ -2583,13 +2826,131 @@ static bool xcombo_hasExternalModel(const XComboBox* self)
     return self && self->m_model && !self->m_modelOwned;
 }
 
-/** @brief count() 的统一取数（外部模型取模型行数，等价 Qt model->rowCount）。 */
+/** @brief 当前根索引是否为「全量根」（对应 Qt 的无效 QModelIndex）。
+ * @details X 侧无 QModelIndex 对象，缺省以 (0,0) 承载无效根（既有 API
+ *          口径，xgui_demo_apitest_input 锁定）；负行/负列同样按无效根
+ *          处理（调用方以 (-1,-1) 显式复位也安全）。
+ *          **有界差异**：树模型的节点恰好位于 (0,0) 时无法被选作根
+ *          （与 (0,0) 哨兵冲突），其余位置均按真实根节点处理。 */
+static bool xcombo_rootIsFull(const XComboBox* self)
+{
+    return !self || self->m_rootRow < 0 || self->m_rootCol < 0 ||
+           (self->m_rootRow == 0 && self->m_rootCol == 0);
+}
+
+static void xcombo_applyViewRoot(const XComboBox* self, XListView* view)
+{
+    XAbstractItemModel* model;
+    XModelIndex rootIdx;
+    if (!self || !view) return;
+    /* 全量根哨兵（(0,0)/负坐标）⇒ 视图无效根 (-1,-1)；否则按 combo 的
+       根解析口径转发。**(0,0) 直接下发会被视图当成真实叶根
+       （rowCount=0 ⇒ 下拉列表为空）。**
+       越界/非本模型坐标在 combo 侧是「无效根 ⇒ 等同全量根」
+       （xcombo_modelRootRowCount 同口径），也必须翻译成视图无效根，
+       否则视图会拒收该坐标并保留上一个真实根（combo 与下拉不一致）。 */
+    if (xcombo_rootIsFull(self)) {
+        XAbstractItemView_setRootIndex((XAbstractItemView*)view, -1, -1);
+        return;
+    }
+    model = self->m_model;
+    if (model) {
+        rootIdx = XAbstractItemModel_indexTree(model, self->m_rootRow,
+                                               self->m_rootCol, NULL);
+        if (!XModelIndex_isValid(&rootIdx) &&
+            !XAbstractItemModel_index(model, self->m_rootRow, self->m_rootCol,
+                                      NULL, NULL)) {
+            /* 平铺网格外 = 无效 QModelIndex = 全量根。 */
+            XAbstractItemView_setRootIndex((XAbstractItemView*)view, -1, -1);
+            return;
+        }
+    }
+    XAbstractItemView_setRootIndex((XAbstractItemView*)view,
+                                   self->m_rootRow, self->m_rootCol);
+}
+
+/** @brief 按当前根索引取可见行数（对标 Qt `model->rowCount(d->root)`）。
+ * @details 全量根 ⇒ 顶层 rowCount；真实根 ⇒ 该节点的子行数
+ *          （XAbstractItemModel_rowCountAt，§B2 树形层级）。
+ *          无树节点时按坐标区分两种 Qt 情形：
+ *          - 坐标在模型内 ⇒ `model->index(row,col)` 有效，是**叶子**根
+ *            ⇒ `rowCount(leaf)==0`；
+ *          - 坐标越界 ⇒ Qt 的 QModelIndex 无效，setRootModelIndex 存的是
+ *            无效根 ⇒ 等同全量根（顶层 rowCount）。 */
+static int xcombo_modelRootRowCount(const XComboBox* self)
+{
+    XModelIndex rootIdx;
+    if (!self || !self->m_model) return 0;
+    if (xcombo_rootIsFull(self))
+        return XAbstractItemModel_rowCount(self->m_model);
+    rootIdx = XAbstractItemModel_indexTree(self->m_model, self->m_rootRow,
+                                           self->m_rootCol, NULL);
+    if (XModelIndex_isValid(&rootIdx))
+        return XAbstractItemModel_rowCountAt(self->m_model, &rootIdx);
+    if (XAbstractItemModel_index(self->m_model, self->m_rootRow,
+                                 self->m_rootCol, NULL, NULL))
+        return 0; /* 有效叶子根。 */
+    return XAbstractItemModel_rowCount(self->m_model); /* 无效根 = 全量根。 */
+}
+
+/** @brief 本地条目模型（未装外部模型）按根取可见行数。
+ *
+ *  Qt：QComboBox 恒以模型为数据源，`rowCount(d->root)` 对内部模型同样
+ *  生效。本库本地条目是平行数组，懒建模型为 `m_itemCount × 1` 平面网格、
+ *  无树节点 ⇒：
+ *  - 全量根（(0,0) 哨兵 / 负坐标）⇒ m_itemCount；
+ *  - 非全量根：内部模型已懒建 ⇒ 命中节点取子行数；网格内有效坐标是
+ *    **叶子** ⇒ 0；越界坐标是无效 QModelIndex ⇒ 等同全量根；
+ *  - 内部模型尚未懒建 ⇒ 按本地网格（行 0..m_itemCount-1 × 1 列）判叶子/
+ *    无效根（与懒建后逐点同口径）。
+ *  〔2026-12-05 SP-03〕本地 m_itemCount 的全部**可见性**消费端（count/
+ *  itemText/itemData/currentIndex 收敛/搜索/弹层行数）统一经本入口服从根。 */
+static int xcombo_localRootRowCount(const XComboBox* self)
+{
+    XModelIndex rootIdx;
+    if (!self) return 0;
+    if (xcombo_rootIsFull(self)) return self->m_itemCount;
+    if (self->m_model) {
+        rootIdx = XAbstractItemModel_indexTree(self->m_model, self->m_rootRow,
+                                               self->m_rootCol, NULL);
+        if (XModelIndex_isValid(&rootIdx))
+            return XAbstractItemModel_rowCountAt(self->m_model, &rootIdx);
+        if (XAbstractItemModel_index(self->m_model, self->m_rootRow,
+                                     self->m_rootCol, NULL, NULL))
+            return 0; /* 有效叶子根。 */
+        return self->m_itemCount; /* 无效根 = 全量根。 */
+    }
+    if (self->m_rootRow >= 0 && self->m_rootCol >= 0 &&
+        self->m_rootRow < self->m_itemCount && self->m_rootCol < 1)
+        return 0; /* 懒建前的本地网格内坐标 = 有效叶子。 */
+    return self->m_itemCount; /* 越界 = 无效根 = 全量根。 */
+}
+
+/** @brief count() 的统一取数（外部模型取根下模型行数，等价 Qt
+ *         model->rowCount(root)；本地条目模型同样服从根）。
+ *
+ *  〔SP-03 复核修·high〕外部模型的 `m_items` 镜像只在 setModel/
+ *  setRootModelIndex/模型信号槽重建，而公开 `XAbstractItemModel_
+ *  appendTreeNode` 只 push 节点、**不发 rowsInserted** ⇒ 根被设置后动态
+ *  挂子节点时「模型根下行数」会领先镜像，直接拿它当 `m_items` 下标会越界
+ *  （甚至越过 m_itemCapacity）。本入口是所有可见性消费端的唯一计数闸：
+ *  先按需惰性重建镜像，再返回**镜像实际行数** m_itemCount（重建失败时
+ *  也绝不返回大于数组有效长度的数）⇒ itemText/findText/sizeHint 等以它
+ *  为界的读取永远落在已初始化槽内。
+ *  重建不发射信号（镜像只是缓存），与 Qt 的惰性 view 数据取数同性质。 */
 static int xcombo_countInternal(const XComboBox* self)
 {
     if (!self) return 0;
-    if (xcombo_hasExternalModel(self))
-        return XAbstractItemModel_rowCount(self->m_model);
-    return self->m_itemCount;
+    if (xcombo_hasExternalModel(self)) {
+        /* 模型根下可见行数与镜像不一致 ⇒ 按需重建（appendTreeNode 无信号
+           路径的唯一收口；setModel/setRootModelIndex/信号槽之后此判为空）。 */
+        if (xcombo_modelRootRowCount(self) != self->m_itemCount)
+            xcombo_mirrorModel((XComboBox*)self);
+        /* 返回镜像实际行数：镜像重建失败（reserve 失败）时 m_itemCount
+           保持旧值，任何以本值为界的数组读取都不会越界。 */
+        return self->m_itemCount;
+    }
+    return xcombo_localRootRowCount(self);
 }
 
 /** @brief 确保四个平行数组容量 >= need（新槽置空）。
@@ -2628,6 +2989,10 @@ static bool xcombo_reserveItems(XComboBox* self, int need)
     if (!flags) return false;
     self->m_itemSeparators = flags;
     for (i = self->m_itemCapacity; i < cap; ++i) {
+        /* 〔SP-03 复核修〕m_items 新槽同样置空：镜像重建前的任何越界读
+           （如模型动态 appendTreeNode 后 countInternal 先行）不得读到
+           未初始化指针。 */
+        self->m_items[i] = NULL;
         self->m_itemData[i] = NULL;
         self->m_itemIcons[i] = NULL;
         self->m_itemImages[i] = NULL;
@@ -2637,13 +3002,58 @@ static bool xcombo_reserveItems(XComboBox* self, int need)
     return true;
 }
 
-/** @brief 按外部模型行/列重建条目文本镜像（图标/数据保留原下标内容）。 */
+/** @brief 根下第 index 个可见行 → 子索引（父内位置口径）。
+ * @details 先走 indexTree(index,column,root)（行号连续的常见情形），再用
+ *          childPosition 校验命中的子节点位置**确实是 index**；行号不从
+ *          0 连续（根下从 (1,0)/(5,0) 起）时回退 childIndexAt 按位置取。
+ *          〔2026-12-05 SP-03〕镜像/角色读写共用本入口，保证
+ *          `model->index(i, modelColumn, d->root)` 的可见行语义。
+ */
+static XModelIndex xcombo_rootChildAt(const XAbstractItemModel* model,
+                                      const XModelIndex* rootIdx, int index,
+                                      int column)
+{
+    XModelIndex child;
+    if (!model || !rootIdx || index < 0) return XModelIndex_invalid();
+    child = XAbstractItemModel_indexTree(model, index, column, rootIdx);
+    if (XModelIndex_isValid(&child) &&
+        XAbstractItemModel_childPosition(model, rootIdx, &child) == index)
+        return child;
+    return XAbstractItemModel_childIndexAt(model, rootIdx, index, column);
+}
+
+/** @brief 按外部模型行/列重建条目文本镜像（图标/数据保留原下标内容）。
+ * @details [Qt 对齐 2026-11-22] 根索引感知（对标 QComboBox 的
+ *          `model->rowCount(d->root)` 与 `model->index(i, modelColumn,
+ *          d->root)`，qcombobox.cpp:2114/2150 一带）：全量根读顶层行；
+ *          真实根读该根节点的**子行**，文本取 `index(i, modelColumn,
+ *          root)` 的 DisplayRole（§B2 树形层级经 XAbstractItemModel_
+ *          indexTree/XModelIndex_data）。根不存在（平铺模型非零根等）
+ *          ⇒ 镜像 0 行（Qt 叶子索引 rowCount==0 同口径）。 */
 static void xcombo_mirrorModel(XComboBox* self)
 {
     int rows;
     int i;
+    bool rooted;
+    XModelIndex rootIdx = XModelIndex_invalid();
     if (!xcombo_hasExternalModel(self)) return;
-    rows = XAbstractItemModel_rowCount(self->m_model);
+    rooted = !xcombo_rootIsFull(self);
+    if (rooted) {
+        rootIdx = XAbstractItemModel_indexTree(self->m_model, self->m_rootRow,
+                                               self->m_rootCol, NULL);
+        if (XModelIndex_isValid(&rootIdx)) {
+            rows = XAbstractItemModel_rowCountAt(self->m_model, &rootIdx);
+        } else if (XAbstractItemModel_index(self->m_model, self->m_rootRow,
+                                             self->m_rootCol, NULL, NULL)) {
+            rows = 0; /* 有效叶子根：Qt rowCount(leaf)==0。 */
+        } else {
+            /* 越界坐标 ⇒ Qt 的 QModelIndex 无效 ⇒ 退回全量根。 */
+            rooted = false;
+            rows = XAbstractItemModel_rowCount(self->m_model);
+        }
+    } else {
+        rows = XAbstractItemModel_rowCount(self->m_model);
+    }
     if (rows < 0) rows = 0;
     if (!xcombo_reserveItems(self, rows > 0 ? rows : 1)) return;
     for (i = 0; i < self->m_itemCount; ++i) {
@@ -2663,13 +3073,48 @@ static void xcombo_mirrorModel(XComboBox* self)
             self->m_itemIcons[i] = NULL;
         }
     }
+    /* [2026-11-26 角色维度] 行数先落位再逐行填：下面的本地图标落盘
+       （xcombo_applyItemIconLocal）按 m_itemCount 做条目界守卫——扩容时
+       若等循环结束才赋值，新增行的 DecorationRole 会被自己的守卫挡掉
+       （镜像长出新行却没有图标）。 */
+    self->m_itemCount = rows;
     for (i = 0; i < rows; ++i) {
-        const char* text = XAbstractItemModel_data_2(
-            self->m_model, i, self->m_modelColumn);
+        const char* text = NULL;
+        const XString* deco = NULL;
+        if (rooted) {
+            /* 〔SP-03〕可见行 i → 父内位置第 i 个子节点（含 internalId）。 */
+            XModelIndex child = xcombo_rootChildAt(
+                self->m_model, &rootIdx, i, self->m_modelColumn);
+            if (XModelIndex_isValid(&child)) {
+                const XString* value = XModelIndex_data(
+                    &child, (int)XItemDataRole_DisplayRole);
+                if (value) text = XString_toUtf8(value);
+                deco = XModelIndex_data(&child,
+                                        (int)XItemDataRole_DecorationRole);
+            }
+        } else {
+            text = XAbstractItemModel_data_2(self->m_model, i,
+                                             self->m_modelColumn);
+            deco = XAbstractItemModel_dataRole(
+                self->m_model, i, self->m_modelColumn,
+                (int)XItemDataRole_DecorationRole);
+        }
         self->m_items[i] = XString_create_utf8(text ? text : "");
         self->m_itemSeparators[i] = false;
+        /* [2026-11-26 角色维度] DecorationRole 是图标的事实源（Qt
+           qcombobox.cpp:1772-1780 itemIcon 即 `model->data(index,
+           DecorationRole)`）：镜像到本控件图标平行数组，也就是内部
+           图标缓存/绘制链取数处。**只走本地落盘**（xcombo_applyItemIconLocal
+           不写模型）——否则「写模型 → dataChanged → 镜像再写模型」自激。
+           同值跳过（dataChanged 每拍都来，重复路径不重建对象/不重解码）。 */
+        {
+            const char* want = deco ? XString_toUtf8(deco) : "";
+            const char* cur = (self->m_itemIcons && self->m_itemIcons[i])
+                                  ? XString_toUtf8(self->m_itemIcons[i]) : "";
+            if (XStrcmp(want, cur) != 0)
+                xcombo_applyItemIconLocal(self, i, deco);
+        }
     }
-    self->m_itemCount = rows;
 }
 
 /** @brief 模型变化后收敛当前项（Qt rowsInserted/rowsRemoved 的公共尾段）。
@@ -2773,20 +3218,76 @@ static void xcombo_modelRowsRemovedSlot(XObject* receiver, XVarList* args)
 }
 
 /** @brief dataChanged 槽：重建文本镜像；当前行文本变化补发
- *         currentTextChanged（Qt dataChanged 分支，qcombobox.cpp:1088-1115）。 */
+ *         currentTextChanged（Qt dataChanged 分支，qcombobox.cpp:1088-1115）。
+ * @note  roles 位掩码（本库 dataChanged 第 5 参；Display|Edit=0x5，见
+ *        XAbstractItemModel.c 的 setData/xaim_setRoleCell 发射）**不含**
+ *        Display/Edit 时只重建镜像、不重发 currentTextChanged——Qt 的
+ *        dataChanged 分支只在文本角色变化时刷新条目文本/发信号；逐角色
+ *        写入（setItemData_3 的自定义 role）不得伪装成"文本变了"。掩码
+ *        为 0（「未指明角色」广播；role≥32 的写路径发 0）按**文本是否
+ *        真变**判定（前后快照比对，= Qt updateCurrentText 的等值早退），
+ *        故写 UserRole 不会蹦出内容没变的 currentTextChanged。 */
 static void xcombo_modelDataChangedSlot(XObject* receiver, XVarList* args)
 {
     XComboBox* self = (XComboBox*)receiver;
     int topRow = 0;
     int bottomRow = 0;
+    int rolesMask = 0;
+    XString* oldCurrentText = NULL;
     const char* text;
     if (!self || !xcombo_hasExternalModel(self)) return;
     if (args) {
         topRow = XVarList_arg(args, int);
         (void)XVarList_arg(args, int); /* topCol（本库单列镜像不使用）。 */
         bottomRow = XVarList_arg(args, int);
+        (void)XVarList_arg(args, int); /* bottomCol（单列镜像不使用）。 */
+        rolesMask = XVarList_arg(args, int); /* roles 位掩码。 */
+    }
+    /* [2026-11-26 角色单源] 掩码 0（「未指明角色」广播；模型侧 ≥32 位角色
+       如 UserRole=256 的写路径发 0，见 XAbstractItemModel.c 的
+       xaim_setRoleCell）不能一律当文本变化：经组合框写 UserRole 现在会
+       落模型角色表（itemData/setItemData 单源），若按文本角色处理就会蹦
+       一条内容没变的 currentTextChanged。Qt 的口径是「收到 dataChanged
+       就 updateCurrentText，文本相等即早退不发」（qcombobox.cpp:1088-
+       1117 + :2920-2927）——故广播掩码一次文本快照前后比对，真变了才发。 */
+    if (rolesMask == 0 && self->m_currentIndex >= 0) {
+        const char* cur = XComboBox_itemText_2(self, self->m_currentIndex);
+        oldCurrentText = XString_create_utf8(cur ? cur : "");
     }
     xcombo_mirrorModel(self);
+    if (rolesMask != 0 &&
+        (rolesMask & ((1 << (int)XItemDataRole_DisplayRole) |
+                      (1 << (int)XItemDataRole_EditRole))) == 0) {
+        /* 非文本角色变化：镜像照更新（防御性），文本信号不发。 */
+        xcombo_updateSizeHint(self);
+        XWidget_update((XWidget*)self);
+        return;
+    }
+    if (rolesMask == 0) {
+        const char* now;
+        bool same;
+        if (self->m_currentIndex < 0 && !oldCurrentText) {
+            xcombo_updateSizeHint(self);
+            XWidget_update((XWidget*)self);
+            return;
+        }
+        now = self->m_currentIndex >= 0
+                  ? XComboBox_itemText_2(self, self->m_currentIndex) : "";
+        same = oldCurrentText
+                   ? (XStrcmp(XString_toUtf8(oldCurrentText),
+                              now ? now : "") == 0)
+                   : false;
+        if (same) {
+            XClassDelete((XClass*)oldCurrentText);
+            xcombo_updateSizeHint(self);
+            XWidget_update((XWidget*)self);
+            return;
+        }
+        if (oldCurrentText) {
+            XClassDelete((XClass*)oldCurrentText);
+            oldCurrentText = NULL;
+        }
+    }
     if (self->m_currentIndex >= topRow && self->m_currentIndex <= bottomRow) {
         text = XComboBox_itemText_2(self, self->m_currentIndex);
         if (!text) text = "";
@@ -2846,14 +3347,11 @@ static void xcombo_detachModelSignals(XComboBox* self)
     XObject* m;
     if (!self || !self->m_model) return;
     m = (XObject*)self->m_model;
-    XObject_disconnect(m, (size_t)XAbstractItemModel_rowsInserted_signal(
-                               self->m_model, 0, 0),
+    XObject_disconnect(m, XSignal(XAbstractItemModel_rowsInserted_signal),
                          (XObject*)self, xcombo_modelRowsInsertedSlot);
-    XObject_disconnect(m, (size_t)XAbstractItemModel_rowsRemoved_signal(
-                               self->m_model, 0, 0),
+    XObject_disconnect(m, XSignal(XAbstractItemModel_rowsRemoved_signal),
                          (XObject*)self, xcombo_modelRowsRemovedSlot);
-    XObject_disconnect(m, (size_t)XAbstractItemModel_dataChanged_signal(
-                               self->m_model, 0, 0, 0, 0, 0),
+    XObject_disconnect(m, XSignal(XAbstractItemModel_dataChanged_signal),
                          (XObject*)self, xcombo_modelDataChangedSlot);
     /* destroyed 信号标识经 XSignal 取（信号函数 = 标识，直接取函数地址，
      * 不能调用——调用会真的发射一次 destroyed）。 */
@@ -2884,6 +3382,15 @@ void XComboBox_setModel(XComboBox* self, XAbstractItemModel* model)
     }
     self->m_model = model;
     self->m_modelOwned = false; /* 外部模型：借用，析构不释放。 */
+    /* 对标 qcombobox.cpp:2071：setModel 末尾 `setRootModelIndex(
+     * QModelIndex())` —— 换模型即复位为全量根（X 以 (0,0) 承载无效根），
+     * 否则上一模型的根会错误沿用并让新模型镜像从旧根重建。 */
+    self->m_rootRow = 0;
+    self->m_rootCol = 0;
+    /* 〔SP-03 复核修〕(0,0) 是 combo 全量根哨兵，转发给视图必须翻译成
+       无效根，否则换模型后弹层把 (0,0) 当叶根 ⇒ 下拉空。 */
+    if (self->m_popupView)
+        xcombo_applyViewRoot(self, self->m_popupView);
     /* 换模型后旧内容作废：释放本地条目文本与平行载荷，按模型重建。 */
     {
         int i;
@@ -2909,16 +3416,13 @@ void XComboBox_setModel(XComboBox* self, XAbstractItemModel* model)
     /* 挂接模型信号（Qt 组合框对模型结构/数据/销毁全响应）。 */
     {
         XObject* m = (XObject*)model;
-        XObject_connect(m, (size_t)XAbstractItemModel_rowsInserted_signal(
-                                 model, 0, 0),
+        XObject_connect(m, XSignal(XAbstractItemModel_rowsInserted_signal),
                           (XObject*)self, xcombo_modelRowsInsertedSlot,
                           XConnectionType_Direct);
-        XObject_connect(m, (size_t)XAbstractItemModel_rowsRemoved_signal(
-                                 model, 0, 0),
+        XObject_connect(m, XSignal(XAbstractItemModel_rowsRemoved_signal),
                           (XObject*)self, xcombo_modelRowsRemovedSlot,
                           XConnectionType_Direct);
-        XObject_connect(m, (size_t)XAbstractItemModel_dataChanged_signal(
-                                 model, 0, 0, 0, 0, 0),
+        XObject_connect(m, XSignal(XAbstractItemModel_dataChanged_signal),
                           (XObject*)self, xcombo_modelDataChangedSlot,
                           XConnectionType_Direct);
         XObject_connect(m, XSignal(XObject_destroyed_signal),
@@ -2954,13 +3458,41 @@ void XComboBox_setModelColumn(XComboBox* self, int column)
 
 void XComboBox_setRootModelIndex(XComboBox* self, int row, int col)
 {
+    XListView* view;
     if (!self) return;
+    /* 对标 qcombobox.cpp:2125-2133 setRootModelIndex：
+     *   `if (d->root == index) return;`
+     *   `d->root = QPersistentModelIndex(index);`
+     *   `view()->setRootIndex(index); update();`
+     * 同值早退；随后把根转发给弹层视图（XAbstractItemView_setRootIndex
+     * 虚槽）并按新根重建 combo 镜像（Qt 的条目就是模型行，本库镜像
+     * 必须随根重枚举，否则 itemText/count 仍按顶层）。 */
+    if (self->m_rootRow == row && self->m_rootCol == col) return;
     self->m_rootRow = row;
     self->m_rootCol = col;
+    view = XComboBox_view(self); /* 对标 view()：懒建视图（Qt 恒有视图）。 */
+    /* 〔SP-03 复核修〕combo 哨兵 → 视图无效根翻译后再转发。 */
+    if (view)
+        xcombo_applyViewRoot(self, view);
+    /* 外部模型的条目由根重建；本地条目模型（未装外部模型）的条目数组
+     * 不动，但 count/itemText/itemData/currentIndex 等**可见性消费端**
+     * 统一经 xcombo_countInternal 服从根（〔SP-03〕：非全量根时内部模型
+     * 的坐标是叶子 ⇒ 可见 0 行；越界 = 无效根 = 全量根）。两种模型都
+     * 需要按新可见行数收敛当前项并刷新尺寸/重绘（Qt setRootModelIndex
+     * 的 update 语义）。 */
+    if (xcombo_hasExternalModel(self))
+        xcombo_mirrorModel(self);
+    /* 〔SP-03〕两种模型都按新根可见行数收敛当前项（本地模型非全量根 ⇒
+       可见 0 行 ⇒ currentIndex=-1；复位后收敛到 0）。 */
+    xcombo_convergeCurrent(self);
+    xcombo_updateSizeHint(self);
+    XWidget_update((XWidget*)self);
 }
 
 void XComboBox_rootModelIndex(const XComboBox* self, int* row, int* col)
 {
+    /* 对标 qcombobox.cpp:2114-2119 rootModelIndex()：回读存储的根。
+     * X 的无效根以 (0,0) 平铺承载（见 xcombo_rootIsFull）。 */
     if (row) *row = self ? self->m_rootRow : 0;
     if (col) *col = self ? self->m_rootCol : 0;
 }
@@ -3025,27 +3557,48 @@ XRegularExpressionValidator* XComboBox_regularExpressionValidator(
 
 void XComboBox_setItemDelegate(XComboBox* self, void* delegate)
 {
-    /* [P3-57 Qt 对齐] 转发弹层视图（qcombobox.cpp:2014-2019：
-     * view()->setItemDelegate(delegate)）——视图编辑闭环按
+    /* [P3-57 / 2026-11-22 Qt 对齐] 转发弹层视图（qcombobox.cpp:2000-2019：
+     * `view()->setItemDelegate(delegate)`）——视图编辑/绘制解析按
      * XItemDelegate* 虚表分派（行级→列级→本指针→内建默认委托，
-     * XAbstractItemView.c xaiv_resolveDelegate）。NULL 按 Qt 口径拒绝
-     * （qWarning「cannot set a 0 delegate」的静默等价，不转发不清除；
-     * 恢复视图默认委托可经 view() 后直调视图级 setter）。委托为借用
-     * 语义，组合框与视图均不取得所有权（Qt 同）——传入非 XItemDelegate
-     * 指针并在开启弹层编辑后使用为未定义行为。 */
-    if (!self || !delegate) return;
-    XAbstractItemView_setItemDelegate(
-        (XAbstractItemView*)XComboBox_view(self), delegate);
+     * XAbstractItemView.c xaiv_resolveDelegate）。委托为**借用**语义，
+     * 组合框与视图都不取得所有权（本仓既有契约，不改）。
+     * NULL 语义：[2026-11-26 收口] 与 Qt 逐点一致——**拒绝**（保留原委托）。
+     * qcombobox.cpp:2006-2013：
+     * `if (Q_UNLIKELY(!delegate)) { qWarning("QComboBox::setItemDelegate:
+     * cannot set a 0 delegate"); return; }`。此前本入口把 NULL 解释为
+     * 「卸下显式委托、回落默认委托」，可观察结果与本库自身契约就是两套
+     * 口径（默认委托归视图所有 ⇒ 卸不下也换不回；已装自定义委托后再传
+     * NULL 会把用户的委托静默换掉）。现按 Qt 拒绝并告警（X 无 qWarning，
+     * 以 XPrintf 留痕，先例 XSplitter.c/替换控件告警）。复位到默认委托
+     * 的能力仍由「装一个默认委托实例」表达（Qt 同——它也不提供 NULL 卸装）。 */
+    XAbstractItemView* view;
+    if (!self) return;
+    if (!delegate) {
+        XPrintf("[XComboBox] setItemDelegate: cannot set a 0 delegate\n");
+        return;
+    }
+    view = (XAbstractItemView*)XComboBox_view(self);
+    if (!view) return;
+    XAbstractItemView_setItemDelegate(view, delegate);
 }
 
 void* XComboBox_itemDelegate(const XComboBox* self)
 {
-    /* [P3-57 Qt 对齐] 读弹层视图（qcombobox.cpp:2006-2012：
-     * view()->itemDelegate()；懒建同 Qt view()）。内建默认委托仅在
-     * 编辑会话期由视图懒创建，不经本查询返回。 */
+    /* [P3-57 / 2026-11-22 Qt 对齐] 读弹层视图的生效委托
+     * （qcombobox.cpp:1986-1990 `return view()->itemDelegate();`）。
+     * Qt 的 QAbstractItemView 构造即持有默认 QComboBoxDelegate，故
+     * itemDelegate() 恒非 NULL；本库视图的默认委托由
+     * XAbstractItemView_resolveDelegate 懒创建并**归弹层视图所有**
+     * （m_defaultDelegate，VXAbstractItemView_deinit 释放）——弹层视图
+     * 本身归本组合框所有并在 VXComboBox_deinit 释放，故默认委托的生命
+     * 周期闭合于组合框析构。行/列号取 -1：只解析「显式委托 → 默认委托」
+     * 两层，不卷入行级/列级覆盖（Qt QComboBox::itemDelegate() 返回的是
+     * 视图整体委托）。 */
+    XListView* view;
     if (!self) return NULL;
-    return XAbstractItemView_itemDelegate(
-        (const XAbstractItemView*)XComboBox_view((XComboBox*)self));
+    view = XComboBox_view((XComboBox*)self); /* 懒建同 Qt view()。 */
+    if (!view) return NULL;
+    return XAbstractItemView_resolveDelegate((XAbstractItemView*)view, -1, -1);
 }
 
 XString* XComboBox_inputMethodQuery(XComboBox* self, int query)
@@ -3122,7 +3675,7 @@ static void xcombo_changeCurrentIndex(XComboBox* self, int index)
      * 能取到当前项文本而非残留编辑文本。须在发射前回填。 */
     if (self->m_editable && self->m_lineEdit) {
         const char* itemText =
-            (index >= 0 && index < self->m_itemCount &&
+            (index >= 0 && index < xcombo_countInternal(self) &&
              self->m_items[index])
                 ? XString_toUtf8(self->m_items[index]) : "";
         const char* edit = XLineEdit_text(self->m_lineEdit);
@@ -3154,7 +3707,7 @@ static const char* xcombo_editTextSource(const XComboBox* self)
     edit = XLineEdit_text(self->m_lineEdit);
     if (!edit) return NULL;
     if (self->m_currentIndex >= 0 &&
-        self->m_currentIndex < self->m_itemCount &&
+        self->m_currentIndex < xcombo_countInternal(self) &&
         self->m_items[self->m_currentIndex]) {
         const char* item = XString_toUtf8(self->m_items[self->m_currentIndex]);
         if (item && XStrcmp(item, edit) == 0)
@@ -3168,7 +3721,8 @@ XString* XComboBox_currentText(const XComboBox* self)
     const char* edit = xcombo_editTextSource(self);
     if (edit) return XString_create_utf8(edit);
     if (self && self->m_currentIndex >= 0 &&
-        self->m_currentIndex < self->m_itemCount && self->m_items[self->m_currentIndex])
+        self->m_currentIndex < xcombo_countInternal(self) &&
+        self->m_items[self->m_currentIndex])
         return XString_create_copy(self->m_items[self->m_currentIndex]);
     return XString_create();
 }
@@ -3178,7 +3732,7 @@ const char* XComboBox_currentText_2(const XComboBox* self)
     const char* text;
     if (edit) return edit;
     if (!self || self->m_currentIndex < 0 ||
-        self->m_currentIndex >= self->m_itemCount ||
+        self->m_currentIndex >= xcombo_countInternal(self) ||
         !self->m_items[self->m_currentIndex])
         return "";
     /* Qt 的 currentText() 对空项返回**空 QString 而非 null**；
@@ -3189,14 +3743,17 @@ const char* XComboBox_currentText_2(const XComboBox* self)
 }
 XString* XComboBox_itemText(const XComboBox* self, int index)
 {
-    if (self && index >= 0 && index < self->m_itemCount && self->m_items[index])
+    /* 〔SP-03〕条目可见界服从根（本地条目模型设根后可见行数可为 0）。 */
+    if (self && index >= 0 && index < xcombo_countInternal(self) &&
+        self->m_items[index])
         return XString_create_copy(self->m_items[index]);
     return NULL;
 }
 const char* XComboBox_itemText_2(const XComboBox* self, int index)
 {
     const char* text;
-    if (self && index >= 0 && index < self->m_itemCount && self->m_items[index]) {
+    if (self && index >= 0 && index < xcombo_countInternal(self) &&
+        self->m_items[index]) {
         text = XString_toUtf8(self->m_items[index]);
         /* 空项（分隔条/空文本项）归一为 ""：Qt itemText() 返回空 QString，
          * 调用方不会得到 null；无效索引同样返回 ""。 */
@@ -3220,6 +3777,83 @@ int XComboBox_findText_2(const XComboBox* self, const char* text)
                                            XComboBoxMatchCaseSensitive));
 }
 
+/** @brief 单次查找的匹配上下文（正则/通配编译一次，逐项复用）。
+ * @details 所有权：regex 归本上下文，xcombo_matchCtxClear 释放。非正则/
+ *          通配类型恒 NULL；正则模式**无效**（编译失败）或分配失败时也
+ *          保持 NULL —— 此时匹配恒不命中（fail-closed：findText/findData
+ *          返回 -1，不崩，也不静默降级成字符串比较）。 */
+typedef struct XComboMatchCtx
+{
+    unsigned flags;   /**< 本次查找的 XComboBoxMatchFlag 位组合。 */
+    void*    regex;   /**< XRegularExpression*（仅正则/通配；本上下文拥有）。 */
+} XComboMatchCtx;
+
+/** @brief 建立查找上下文（正则/通配模式在此编译一次）。
+ * @details 逐条对齐 Qt 6.8 QAbstractItemModel::match
+ *          （qabstractitemmodel.cpp:2545-2576）：
+ *          - MatchRegularExpression：模式**不自动锚定**，按
+ *            `QString::contains(QRegularExpression)` 语义做子串搜索；
+ *            大小写由 MatchCaseSensitive 决定（缺省不敏感）；
+ *          - MatchWildcard：`wildcardToRegularExpression(value,
+ *            NonPathWildcardConversion)`（同文件 :2555-2561）——该转换
+ *            **自带 \A(?:...)\z 锚点**（qregularexpression.cpp:1930-2045），
+ *            故通配是整串匹配，`*` 不跨路径分隔符的差异由 NonPath 档消除；
+ *            大小写同样由 MatchCaseSensitive 决定（缺省不敏感）。
+ *          两个分支都复用框架现成 XRegularExpression（铁律：框架有的
+ *          绝不手搓）。 */
+static void xcombo_matchCtxInit(XComboMatchCtx* ctx, const char* needle,
+                                unsigned flags)
+{
+    unsigned type;
+    bool cs;
+    if (!ctx) return;
+    ctx->flags = flags;
+    ctx->regex = NULL;
+    type = flags & (unsigned)XComboBoxMatchTypeMask;
+    cs = (flags & (unsigned)XComboBoxMatchCaseSensitive) != 0u;
+#if XRegularExpression_ON
+    if (type == (unsigned)XComboBoxMatchRegularExpression) {
+        XRegularExpression* expr = XRegularExpression_create_utf8(
+            needle ? needle : "",
+            cs ? XRegularExpression_NoPatternOption
+               : XRegularExpression_CaseInsensitiveOption);
+        if (expr && !XRegularExpression_isValid(expr)) {
+            XClassDelete((XClass*)expr);
+            expr = NULL; /* 无效模式：fail-closed。 */
+        }
+        ctx->regex = expr;
+    } else if (type == (unsigned)XComboBoxMatchWildcard) {
+        XString* pattern = XString_create_utf8(needle ? needle : "");
+        if (pattern) {
+            XStringView view = XStringView_create_string(pattern);
+            XRegularExpression* expr = XRegularExpression_fromWildcard(
+                &view,
+                cs ? XChar_CaseSensitive : XChar_CaseInsensitive,
+                XRegularExpression_NonPathWildcardConversion);
+            XClassDelete((XClass*)pattern);
+            if (expr && !XRegularExpression_isValid(expr)) {
+                XClassDelete((XClass*)expr);
+                expr = NULL; /* 转换失败：fail-closed。 */
+            }
+            ctx->regex = expr;
+        }
+    }
+#else
+    (void)type;
+    (void)cs;
+    (void)needle;
+#endif
+}
+
+/** @brief 释放查找上下文持有的正则对象（可重复调用）。 */
+static void xcombo_matchCtxClear(XComboMatchCtx* ctx)
+{
+    if (ctx && ctx->regex) {
+        XClassDelete((XClass*)ctx->regex);
+        ctx->regex = NULL;
+    }
+}
+
 /** @brief 单个字符串按 Qt::MatchFlags 匹配（Qt 6.8 本机探针口径）。
  * @details - MatchExactly：QVariant/QString 相等比较，**恒大小写敏感**
  *            （探针：MatchExactly 不带 MatchCaseSensitive 时 "RED" 不命中
@@ -3228,20 +3862,43 @@ int XComboBox_findText_2(const XComboBox* self, const char* text)
  *          - MatchContains/StartsWith/EndsWith：缺省大小写不敏感，带
  *            MatchCaseSensitive 才敏感（探针 contains/starts/ends 均命中）；
  *          - MatchFixedString：按字符串比较（与 Contains 等组合时同普通
- *            子串语义）；MatchRegularExpression/MatchWildcard 无引擎 ⇒
- *            调用方返回 -1（不静默降级）。 */
+ *            子串语义）；
+ *          - MatchRegularExpression/MatchWildcard：用 ctx 里预编译的
+ *            XRegularExpression 匹配（Qt 语义见 xcombo_matchCtxInit）；
+ *            ctx->regex 为 NULL（无效模式）⇒ 恒不命中。 */
 static bool xcombo_matchUtf8(const char* haystack, const char* needle,
-                             unsigned flags)
+                             const XComboMatchCtx* ctx)
 {
-    unsigned type = flags & (unsigned)XComboBoxMatchTypeMask;
-    bool cs = (flags & (unsigned)XComboBoxMatchCaseSensitive) != 0u;
+    unsigned flags;
+    unsigned type;
+    bool cs;
+    bool hit;
     size_t hl;
     size_t nl;
-    if (!haystack || !needle) return false;
-    if (type == (unsigned)XComboBoxMatchRegularExpression ||
-        type == (unsigned)XComboBoxMatchWildcard)
-        return false; /* 无正则/通配引擎（见函数注记）。 */
+    (void)hit; /* 正则引擎关闭时该局部不参与计算。 */
+    if (!haystack || !needle || !ctx) return false;
+    flags = ctx->flags;
+    type = flags & (unsigned)XComboBoxMatchTypeMask;
+    cs = (flags & (unsigned)XComboBoxMatchCaseSensitive) != 0u;
     switch (type) {
+    case (unsigned)XComboBoxMatchRegularExpression:
+    case (unsigned)XComboBoxMatchWildcard:
+#if XRegularExpression_ON
+        if (ctx->regex) {
+            /* NormalMatch：同 QRegularExpression 的默认匹配，允许在主题
+             * 任意位置命中（Qt 的 t.contains(rx)）；通配模式自身已锚定。 */
+            XRegularExpressionMatch* match = XRegularExpression_match_utf8(
+                (const XRegularExpression*)ctx->regex, haystack, 0,
+                XRegularExpression_NormalMatch,
+                XRegularExpression_NoMatchOption);
+            hit = match != NULL &&
+                  XRegularExpressionMatch_isValid(match) &&
+                  XRegularExpressionMatch_hasMatch(match);
+            if (match) XClassDelete((XClass*)match);
+            return hit;
+        }
+#endif
+        return false; /* 无效正则/通配：fail-closed。 */
     case (unsigned)XComboBoxMatchContains: {
         size_t i;
         hl = XStrlen(haystack);
@@ -3281,14 +3938,23 @@ static bool xcombo_matchUtf8(const char* haystack, const char* needle,
 int XComboBox_findText_3(const XComboBox* self, const char* text,
                          unsigned flags)
 {
+    XComboMatchCtx ctx;
     int i;
+    int result = -1;
     if (!self || !text) return -1;
-    for (i = 0; i < self->m_itemCount; ++i) {
+    /* 正则/通配只编译一次，逐项复用（无效模式 ⇒ ctx.regex NULL ⇒ 全不
+     * 命中，findText 返回 -1，失败闭合）。 */
+    xcombo_matchCtxInit(&ctx, text, flags);
+    /* 〔SP-03〕搜索域取根下可见行数（Qt 的 match 只走 model root 行）。 */
+    for (i = 0; i < xcombo_countInternal(self); ++i) {
         if (!self->m_items[i]) continue;
-        if (xcombo_matchUtf8(XString_toUtf8(self->m_items[i]), text, flags))
-            return i;
+        if (xcombo_matchUtf8(XString_toUtf8(self->m_items[i]), text, &ctx)) {
+            result = i;
+            break;
+        }
     }
-    return -1;
+    xcombo_matchCtxClear(&ctx);
+    return result;
 }
 
 void XComboBox_setCurrentIndex(XComboBox* self, int index)
@@ -3301,7 +3967,8 @@ void XComboBox_setCurrentIndex(XComboBox* self, int index)
      * QComboBoxPrivate::setCurrentIndex 置 currentIndex 为无效
      * （currentIndex() 读 -1），并经 emitCurrentIndexChanged 发射
      * currentIndexChanged(-1)/currentTextChanged("")。不钳位到末项。 */
-    if (index >= self->m_itemCount) index = -1;
+    /* 〔SP-03〕越界判据取根下可见行数（Qt model->index(index,…,root)）。 */
+    if (index >= xcombo_countInternal(self)) index = -1;
     old = self->m_currentIndex;
     if (index == old) return;
     self->m_currentIndex = index;
@@ -3392,6 +4059,20 @@ void XComboBox_insertItem(XComboBox* self, int index, const XString* text)
     if (self->m_itemImages) self->m_itemImages[index] = NULL;
     if (self->m_itemSeparators) self->m_itemSeparators[index] = false;
     ++self->m_itemCount;
+    /* [2026-11-26 角色维度] 内部懒建模型的**行结构跟随**：逐角色数据挂在
+       模型行上（itemData_3/setItemData_3），行结构与条目必须锁步，否则
+       插入后角色表不随行平移会把 A 的角色值挂到 B 上。模型已存在时按
+       Qt 口径（QComboBox::insertItem 就是往 d->model 插行）插一行并回填
+       文本；模型尚未创建时不主动创建（懒建时 xcombo_syncModel 直接按
+       m_itemCount 建维度，无历史角色条目要维护）。外部模型早退于上方
+       xcombo_hasExternalModel 分支，不会走到这里。 */
+    if (self->m_model && self->m_modelOwned) {
+        if (XAbstractItemModel_columnCount(self->m_model) == 0)
+            XAbstractItemModel_insertColumns(self->m_model, 0, 1);
+        if (XAbstractItemModel_insertRows(self->m_model, index, 1))
+            XAbstractItemModel_setData(self->m_model, index,
+                                       self->m_modelColumn, copy);
+    }
     /* 对标 Qt 6.8 QComboBoxPrivate::rowsInserted（qcombobox.cpp:1131-1153）：
        空 combo 插入首项且无 placeholderText 时自动 setCurrentIndex(0)
        （并发射 currentIndexChanged/currentTextChanged）——此前注释声称
@@ -3605,6 +4286,14 @@ void XComboBox_removeItem(XComboBox* self, int index)
                  sizeof(bool) * (size_t)(self->m_itemCount - index - 1));
     --self->m_itemCount;
     XClassDelete((XClass*)removed);
+    /* [2026-11-26 角色维度] 内部懒建模型的行结构跟随（与 insertItem 的
+       镜像块对称）：删一行 ⇒ 框架把该行逐角色条目随行删除、其后行号
+       左移（xaim_roleCellsRemap，XAbstractItemModel.c 的 removeRows），
+       保证条目与角色值不错位。外部模型走上方早退分支。 */
+    if (self->m_model && self->m_modelOwned) {
+        if (index < XAbstractItemModel_rowCount(self->m_model))
+            XAbstractItemModel_removeRows(self->m_model, index, 1);
+    }
     /* 对标 QComboBoxPrivate::rowsRemoved（qcombobox.cpp:1155-1185）：
      * 移除引发的当前项变化经 emitCurrentIndexChanged 发射对信号。 */
     if (self->m_itemCount == 0) {
@@ -3669,12 +4358,21 @@ void XComboBox_setItemText(XComboBox* self, int index, const XString* text)
 {
     const char* oldText;
     bool changed;
-    if (!self || !text || index < 0 || index >= self->m_itemCount) return;
+    if (!self || !text || index < 0 || index >= xcombo_countInternal(self))
+        return;
     /* [Qt 对齐 2026-11-11] 外部模型：写回模型列（dataChanged 槽驱动镜像与
-       currentTextChanged）。 */
+       currentTextChanged）。
+       [2026-11-26 根口径 / 2026-12-05 SP-03] 回写的索引必须与镜像**读**
+       的索引逐点同源（Qt：`d->model->setData(d->model->index(index,
+       d->modelColumn, d->root), value)`）——走 xcombo_roleIndexAt 拿完整
+       XModelIndex（含 internalId），子节点写节点角色表；根下无该索引
+       （子行缺该列 / 有效叶子根）时按 Qt 无效 QModelIndex 口径**不写**
+       （fail-closed）。 */
     if (xcombo_hasExternalModel(self)) {
-        XAbstractItemModel_setData(self->m_model, index, self->m_modelColumn,
-                                   text);
+        XModelIndex mi;
+        if (!xcombo_roleIndexAt(self, index, &mi)) return;
+        (void)XAbstractItemModel_setDataRoleIndex(
+            self->m_model, &mi, (int)XItemDataRole_DisplayRole, text);
         return;
     }
     oldText = self->m_items[index] ? XString_toUtf8(self->m_items[index])
@@ -3689,10 +4387,19 @@ void XComboBox_setItemText_2(XComboBox* self, int index, const char* text)
 {
     const char* oldText;
     bool changed;
-    if (!self || !text || index < 0 || index >= self->m_itemCount) return;
+    if (!self || !text || index < 0 || index >= xcombo_countInternal(self))
+        return;
+    /* 根口径同 setItemText：外部模型的回写走 xcombo_roleIndexAt 的完整
+       索引（= 镜像读的 `index(i, modelColumn, root)`）。 */
     if (xcombo_hasExternalModel(self)) {
-        XAbstractItemModel_setData_2(self->m_model, index, self->m_modelColumn,
-                                     text);
+        XModelIndex mi;
+        XString* tmp;
+        if (!xcombo_roleIndexAt(self, index, &mi)) return;
+        tmp = XString_create_utf8(text);
+        if (!tmp) return;
+        (void)XAbstractItemModel_setDataRoleIndex(
+            self->m_model, &mi, (int)XItemDataRole_DisplayRole, tmp);
+        XClassDelete((XClass*)tmp);
         return;
     }
     oldText = self->m_items[index] ? XString_toUtf8(self->m_items[index])
@@ -3735,6 +4442,14 @@ void XComboBox_clear(XComboBox* self)
     }
     self->m_itemCount = 0;
     self->m_currentIndex = -1;
+    /* [2026-11-26 角色维度] 内部懒建模型的行结构跟随（与 insert/remove
+       镜像块同源）：清空条目 ⇒ 模型行全删，逐角色条目随行释放（否则
+       「清空后重填」会让新条目读到旧条目的角色值）。外部模型已在上方
+       早退分支写回模型。 */
+    if (self->m_model && self->m_modelOwned) {
+        int rows = XAbstractItemModel_rowCount(self->m_model);
+        if (rows > 0) XAbstractItemModel_removeRows(self->m_model, 0, rows);
+    }
     /* 对标 QComboBox::clear（qcombobox.cpp:2935 removeRows）→ rowsRemoved
      * 模型空分支（qcombobox.cpp:1170-1173）setCurrentIndex(无效)：发射
      * currentIndexChanged(-1)/currentTextChanged("")；原无当前项则
@@ -4082,7 +4797,8 @@ static void xcombo_completionAccept(XComboBox* self)
     int row;
     if (!self || !self->m_editable || !self->m_lineEdit) return;
     row = self->m_completionRow;
-    if (row < 0 || row >= self->m_itemCount) return;
+    /* 〔SP-03〕补全采纳行域取根下可见行数。 */
+    if (row < 0 || row >= xcombo_countInternal(self)) return;
     XComboBox_setEditText_2(self, XComboBox_itemText_2(self, row));
     XComboBox_setCurrentIndex(self, row);
     xcombo_emitActivatedPair(self, row);
@@ -4099,15 +4815,16 @@ static void xcombo_completionNavigate(XComboBox* self, int step)
     int dir;
     if (!view || !self->m_completionActive) return;
     row = self->m_completionRow;
-    if (row < 0 || row >= self->m_itemCount) return;
+    /* 〔SP-03〕补全导航行域取根下可见行数。 */
+    if (row < 0 || row >= xcombo_countInternal(self)) return;
     dir = step > 0 ? 1 : -1;
     remaining = step > 0 ? step : -step;
     while (remaining-- > 0) {
         int next = row + dir;
-        while (next >= 0 && next < self->m_itemCount &&
+        while (next >= 0 && next < xcombo_countInternal(self) &&
                XListView_isRowHidden(view, next))
             next += dir;
-        if (next < 0 || next >= self->m_itemCount) break;
+        if (next < 0 || next >= xcombo_countInternal(self)) break;
         row = next;
     }
     if (row == self->m_completionRow) return;
@@ -4144,8 +4861,9 @@ void XComboBox_showPopup_base(XComboBox* self)
     int rows;
     if (!self || self->m_popupVisible) return;
     /* 对标 Qt 6.8 qcombobox.cpp:2621-2625 `if (count() <= 0) return;`：
-     * 无条目时不建弹层（本实现此前对空组合框也弹一行空列表）。 */
-    if (self->m_itemCount <= 0) return;
+     * 无条目时不建弹层（本实现此前对空组合框也弹一行空列表）。
+       〔SP-03〕count() 取根下可见行数（本地条目模型同样服从根）。 */
+    if (xcombo_countInternal(self) <= 0) return;
     view = XComboBox_view(self);
     if (!view) return;
     xcombo_syncModel(self);
@@ -4153,9 +4871,14 @@ void XComboBox_showPopup_base(XComboBox* self)
     xcombo_clearRowHidden(self);
     self->m_completionActive = false;
     self->m_completionRow = -1;
-    rows = self->m_itemCount < self->m_maxVisibleItems
-        ? self->m_itemCount
+    rows = xcombo_countInternal(self) < self->m_maxVisibleItems
+        ? xcombo_countInternal(self)
         : self->m_maxVisibleItems;
+    /* [2026-11-23 B28] maxVisibleItems==0：Qt 的弹层高度循环先计一行再
+     * 按 `count >= maxVisibleItems` break（qcombobox.cpp:2677-2685）⇒
+     * 实际仍显示 1 行；此处同口径保底 1 行（0 行弹层既无意义也与 Qt
+     * 像素不符）。 */
+    if (rows < 1) rows = 1;
     xcombo_popupShow(self, rows);
 }
 
@@ -4270,7 +4993,21 @@ static XString** xcombo_ensureParallel(XString*** slot, int capacity)
     return *slot;
 }
 
-void XComboBox_setItemIcon(XComboBox* self, int index, const XString* path)
+/** @brief 图标路径落到本控件（平行图标数组 + 解码缓存 + 弹层装饰 +
+ *         可编辑让位宽度），**不写模型**。
+ * @details 拆出来的原因（[2026-11-26 角色维度]）：Qt 里 DecorationRole 是
+ *          图标的事实源（qcombobox.cpp:1772-1780 itemIcon 即
+ *          `model->data(index, DecorationRole)`），故本库
+ *          - setItemIcon / setItemData(DecorationRole) ⇒ 先本地落盘再
+ *            **写模型角色表**（两条入口同一事实源）；
+ *          - 外部模型镜像读回 DecorationRole ⇒ 只调本函数（不写模型）。
+ *          若镜像也走 setItemIcon（含写模型），一次 dataChanged 会再触发
+ *          一次写 → 信号自激。
+ * @param self 目标控件。 @param index 条目索引（越界静默返回）。
+ * @param path 借用路径；NULL 清除（等价 Qt 空 QIcon）。
+ * @return 无返回值。 */
+static void xcombo_applyItemIconLocal(XComboBox* self, int index,
+                                      const XString* path)
 {
     XString* repl;
     if (!self || index < 0 || index >= self->m_itemCount) return;
@@ -4297,6 +5034,21 @@ void XComboBox_setItemIcon(XComboBox* self, int index, const XString* path)
      * qcombobox.cpp:1099-1105）。 */
     if (index == self->m_currentIndex)
         xcombo_syncLineEditGeometry(self);
+}
+
+void XComboBox_setItemIcon(XComboBox* self, int index, const XString* path)
+{
+    /* 〔SP-03〕条目可见界服从根。 */
+    if (!self || index < 0 || index >= xcombo_countInternal(self)) return;
+    /* ① 本地落盘（图标平行数组 = 内部图标缓存/绘制链取数处）。 */
+    xcombo_applyItemIconLocal(self, index, path);
+    /* ② [2026-11-26 角色维度] 同一格写 DecorationRole（Qt
+       `model->setData(mi, icon, Qt::DecorationRole)`，
+       qcombobox.cpp:2446-2453）：模型是角色值的唯一事实源，itemIcon 的
+       平行数组降为它的内部缓存（读侧 itemData_3 优先模型）。内部模型
+       由此懒建并对齐行数；外部模型直接写借用模型（Qt 同口径）。 */
+    (void)xcombo_roleWriteAt(self, index, (int)XItemDataRole_DecorationRole,
+                             path);
     /* [P0-04 Qt 对齐] 图标变更属内容变化（Qt 走 DecorationRole
      * dataChanged，qcombobox.cpp:1084-1096）：仅 AdjustToContents 档
      * 失效重算。 */
@@ -4319,7 +5071,8 @@ void XComboBox_setItemIcon_2(XComboBox* self, int index, const char* path)
 }
 const XString* XComboBox_itemIcon(const XComboBox* self, int index)
 {
-    if (!self || index < 0 || index >= self->m_itemCount ||
+    /* 〔SP-03〕条目可见界服从根。 */
+    if (!self || index < 0 || index >= xcombo_countInternal(self) ||
         !self->m_itemIcons)
         return NULL;
     return self->m_itemIcons[index];
@@ -4331,10 +5084,153 @@ const char* XComboBox_itemIcon_2(const XComboBox* self, int index)
     return s ? XString_toUtf8(s) : "";
 }
 
+/* ==================== 项数据的 role 维度（Qt itemData/setItemData） ====================
+ * [2026-11-26 组合框页签] Qt 6.8 的 QComboBox 只有一套项数据入口，末参是
+ * `int role = Qt::UserRole`（qcombobox.h:130），实现直通模型：
+ * `model->data(itemData 用)/setData(setItemData 用)(model->index(index,
+ * modelColumn, d->root), role)`（qcombobox.cpp:2273-2280 / 2459-2467）。
+ * **[2026-11-26 角色单源收口] 本库同口径：角色值是模型的事实，写角色
+ * 一律落到上面那个模型格（xcombo_roleCellAt → 内部模型的 m_roleCells /
+ * 外部借用模型），读角色**优先模型**；组合框的平行数组只承担
+ * - m_itemData：单参口 UserRole 的本地副本（保持 currentData/findData
+ *   与既有调用面语义；模型不可写/无格可映射时它仍是唯一落点）；
+ * - m_itemIcons：DecorationRole 的**内部图标缓存**（绘制链的取数处；
+ *   每次写角色/镜像都从模型同一个值同步，不另立事实源）。
+ * 分角色口径：
+ * - UserRole ⇒ 写 m_itemData **并**写模型角色表；读模型优先、回落副本；
+ *   （旧实现只进平行数组 ⇒ model()->data(UserRole) 恒空，与 Qt「模型
+ *   单源」分裂——本轮修的就是这条）
+ * - Display/Edit ⇒ 条目文本（Qt itemRole() 口径：可编辑取 EditRole、
+ *   否则 DisplayRole，qcombobox.cpp:1435-1437）；
+ * - DecorationRole ⇒ 条目图标路径（Qt 侧该角色值是 QIcon，本库按对齐
+ *   矩阵 §2 形状差异第 7 类「QIcon→图标路径」窄化）：写 = 写模型角色表
+ *   **并**落本地图标缓存（图标真进绘制链：闭态 CE_ComboBoxLabel 与弹层
+ *   视图 DecorationRole 装饰，见上方 P3-56 段）；读 = 模型优先、回落
+ *   缓存（无模型/模型不可写时仍读得到 setItemIcon 的路径）；
+ * - 其余角色 ⇒ XAbstractItemModel 的 m_roleCells 逐角色表（GAP-05）。
+ * 越界索引/负 role/超打包边界 role 一律 fail-closed 静默 no-op（读 NULL、
+ * 写不落盘），与模型侧 dataRole/setItemData 的守卫同口径（不崩）。 */
+
+/** @brief 条目索引 → 角色通道的模型索引（同 Qt 的
+ *         `model->index(index, modelColumn, d->root)`）。
+ * @details 口径与镜像（xcombo_mirrorModel）逐点同源：
+ *          - 全量根 / 越界坐标（Qt 侧是无效 QModelIndex，镜像同样回退
+ *            全量根）⇒ 平面合成索引 (index, modelColumn)（internalId=0，
+ *            模型侧回落平面格，既有口径不变）；
+ *          - 真实树根 ⇒ 该根下子索引（**含 internalId**；子行号连续走
+ *            indexTree，不连续走 childIndexAt 按父内位置取第 index 个）；
+ *          - 有效叶子根（rowCount==0）⇒ 无索引可映射（返回 false；此种
+ *            情形可见行数恒 0，条目界已先挡住）。
+ * @param self 目标控件。 @param index 条目索引（镜像行）。
+ * @param outIndex 输出模型索引（借用模型指针）。
+ * @return true=已填出参；false=无对应索引/无模型/越界。 */
+static bool xcombo_roleIndexAt(const XComboBox* self, int index,
+                               XModelIndex* outIndex)
+{
+    XModelIndex rootIdx;
+    XModelIndex child;
+    if (!self || !self->m_model || index < 0 ||
+        index >= xcombo_countInternal(self))
+        return false;
+    if (!xcombo_rootIsFull(self)) {
+        rootIdx = XAbstractItemModel_indexTree(self->m_model, self->m_rootRow,
+                                               self->m_rootCol, NULL);
+        if (!XModelIndex_isValid(&rootIdx)) {
+            /* 与镜像同口径：有效叶子根 ⇒ rowCount==0（被条目界挡住）；
+               越界坐标 ⇒ Qt 的 QModelIndex 无效 ⇒ 等同全量根。 */
+            if (XAbstractItemModel_index(self->m_model, self->m_rootRow,
+                                         self->m_rootCol, NULL, NULL))
+                return false;
+        } else {
+            child = xcombo_rootChildAt(self->m_model, &rootIdx, index,
+                                       self->m_modelColumn);
+            if (!XModelIndex_isValid(&child)) return false;
+            if (outIndex) *outIndex = child;
+            return true;
+        }
+    }
+    if (outIndex)
+        *outIndex = XModelIndex_make(index, self->m_modelColumn, 0,
+                                     self->m_model);
+    return true;
+}
+
+/** @brief 取角色写入要用的模型（内部模型按需懒建 + 行结构收口）。
+ * @details 逐角色条目挂在模型行上 ⇒ 写角色前必须保证模型行数与条目数
+ *          一致：内部模型懒建（xcombo_syncModel 按 m_itemCount 建维度并
+ *          回填文本，幂等）；move/拷贝这类直接搬平行数组的路径可能让两者
+ *          暂时脱节，此处按行数差补一次镜像。外部模型不动其内容（借用）。
+ * @param self 目标控件。 @return 借用模型指针；分配失败/NULL 返回 NULL。 */
+static XAbstractItemModel* xcombo_roleModelWrite(XComboBox* self)
+{
+    if (!self) return NULL;
+    if (!self->m_model)
+        xcombo_syncModel(self);
+    else if (self->m_modelOwned &&
+             XAbstractItemModel_rowCount(self->m_model) != self->m_itemCount)
+        xcombo_syncModel(self);
+    return self->m_model;
+}
+
+/** @brief 把一个角色值写进模型（Qt `model->setData(mi, value, role)` 的
+ *         单角色简化；qcombobox.cpp:2459-2467）。
+ * @details 索引走 xcombo_roleIndexAt（= 镜像读同一索引的口径）；内部模型
+ *          按需懒建并对齐行数（xcombo_roleModelWrite）。子节点索引由
+ *          setItemDataIndex 写节点角色表（按 internalId），平面合成索引
+ *          回落既有虚槽 setItemData（兼容不变）。值为 NULL 擦除该角色
+ *          条目（模型侧同口径）。越界/无索引可映射/分配失败一律 false 且
+ *          **不**半写（fail-closed）。
+ * @param self 目标控件。 @param index 条目索引（镜像行）。
+ * @param role 角色编号（XItemDataRole）。 @param data 借用值，可 NULL。
+ * @return true=已落盘；false=没写成（调用方可回落平行数组）。 */
+static bool xcombo_roleWriteAt(XComboBox* self, int index, int role,
+                               const XString* data)
+{
+    XAbstractItemModel* model;
+    XModelIndex mi;
+    XMap* map;
+    const XString* v;
+    bool ok;
+    if (!self || index < 0 || index >= xcombo_countInternal(self))
+        return false;
+    model = xcombo_roleModelWrite(self);
+    if (!model || !xcombo_roleIndexAt(self, index, &mi)) return false;
+    /* 比较器显式转 XCompare（XMap 的 void* 口径）：不转会在 MSVC 报
+       C4133 / GCC 报 -Wincompatible-pointer-types（函数指针形参族，
+       XCompare_Define(int) 的实参类型是 const int*）。 */
+    map = XMap_create(sizeof(int), sizeof(const XString*),
+                      (XCompare)Xint_compare);
+    if (!map) return false;
+    v = data;   /* 借用入表：模型侧对其余角色深拷贝、NULL 值擦除条目。 */
+    ok = XMap_insert_base((XMapBase*)map, &role, &v) &&
+         XAbstractItemModel_setItemDataIndex(model, &mi, map);
+    XClassDelete((XClass*)map);
+    return ok;
+}
+
+/** @brief 读模型里的一个角色值（Qt `model->data(mi, role)` 的单角色
+ *         简化；qcombobox.cpp:2273-2280）。
+ * @details 索引与写入口/镜像逐点同源（xcombo_roleIndexAt），经
+ *          dataRoleIndex 按 internalId 读（根下子行号不与顶层重合时不再
+ *          读错平面格）。命中返回模型拥有的借用 XString*（调用方不得
+ *          释放）；无索引可映射/未写过 ⇒ NULL（调用方回落平行数组）。
+ * @param self 目标控件。 @param index 条目索引（镜像行）。
+ * @param role 角色编号（XItemDataRole）。
+ * @return 借用 XString*；无数据 NULL。 */
+static const XString* xcombo_roleReadAt(const XComboBox* self, int index,
+                                        int role)
+{
+    XModelIndex mi;
+    if (!self || !self->m_model) return NULL;
+    if (!xcombo_roleIndexAt(self, index, &mi)) return NULL;
+    return XAbstractItemModel_dataRoleIndex(self->m_model, &mi, role);
+}
+
 void XComboBox_setItemData(XComboBox* self, int index, const XString* data)
 {
     XString* repl;
-    if (!self || index < 0 || index >= self->m_itemCount) return;
+    /* 〔SP-03〕条目可见界服从根（不可见条目不可写）。 */
+    if (!self || index < 0 || index >= xcombo_countInternal(self)) return;
     if (!self->m_itemData)
         xcombo_ensureParallel(&self->m_itemData, self->m_itemCapacity);
     if (!self->m_itemData) return;
@@ -4343,6 +5239,11 @@ void XComboBox_setItemData(XComboBox* self, int index, const XString* data)
     if (self->m_itemData[index])
         XClassDelete((XClass*)self->m_itemData[index]);
     self->m_itemData[index] = repl;
+    /* [2026-11-26 角色单源] 同一格写 UserRole（Qt 的缺省 role 就是
+       UserRole，走的正是模型：qcombobox.cpp:2459-2467）。平行数组保留为
+       本地副本——模型不可写（派生模型拒写）/内部模型无格可映射
+       （非零根）时读侧回落到它，单参入口语义不丢。 */
+    (void)xcombo_roleWriteAt(self, index, (int)XItemDataRole_UserRole, data);
 }
 void XComboBox_setItemData_2(XComboBox* self, int index, const char* data)
 {
@@ -4354,17 +5255,124 @@ void XComboBox_setItemData_2(XComboBox* self, int index, const char* data)
     XComboBox_setItemData(self, index, tmp);
     if (tmp) XClassDelete((XClass*)tmp);
 }
+void XComboBox_setItemData_3(XComboBox* self, int index, int role,
+                             const XString* data)
+{
+    /* 〔SP-03〕条目可见界服从根。 */
+    if (!self || index < 0 || index >= xcombo_countInternal(self)) return;
+    if (role == (int)XItemDataRole_UserRole) {
+        /* Qt 缺省 role：单参入口（本地副本 + 模型角色表，见 setItemData 注记；
+           currentData/findData 与全部单参入口同源）。 */
+        XComboBox_setItemData(self, index, data);
+        return;
+    }
+    if (role == (int)XItemDataRole_DisplayRole ||
+        role == (int)XItemDataRole_EditRole) {
+        /* 条目文本通道：Qt 组合框的 Display/Edit 就是条目文本
+           （itemRole()，qcombobox.cpp:1435-1437）；外部模型时 setItemText
+           回写模型列。**NULL = 擦除该角色**（Qt：setItemData 直通
+           model->setData；QStandardItemModel 对无效 QVariant 走
+           QStandardItem::setData 的 `values.erase(it)`，随后 data() 无效 ⇒
+           itemText 变空串，qstandarditemmodel.cpp:889-912/3024-3033）。
+           旧实现 NULL 直接 return（no-op），与 Qt 相反（2026-11-26 复核）。 */
+        if (data) {
+            XComboBox_setItemText(self, index, data);
+        } else {
+            XString* empty = XString_create_utf8("");
+            if (empty) {
+                XComboBox_setItemText(self, index, empty);
+                XClassDelete((XClass*)empty);
+            }
+        }
+        return;
+    }
+    if (role == (int)XItemDataRole_DecorationRole) {
+        /* 装饰通道 = 条目图标（对齐矩阵 §2 第 7 类 QIcon→图标路径窄化）。
+           [2026-11-26 角色单源] Qt 的 setItemIcon 与
+           setItemData(DecorationRole) 是**同一条通道**：都写
+           `model->setData(mi, icon, DecorationRole)`（qcombobox.cpp:
+           2451 / :2459-2467），itemIcon 又正是
+           `model->data(mi, DecorationRole)`（:1772-1780）。本库因此：
+           ① 本地落图标缓存（绘制链取数处：闭态 CE_ComboBoxLabel 段按路径
+              经 XIcon 解码绘制，弹层经 XAbstractItemView_setItemDecoration
+              重放装饰——P3-56 段）；② 同一格写模型角色表（角色值的事实
+              源，itemData_3 读侧优先它）。NULL 清除图标（等价 Qt 空
+              QIcon，itemIcon(i).isNull() ⇒ 条目按无图标绘制），模型角色
+              条目随之擦除。 */
+        XComboBox_setItemIcon(self, index, data);
+        return;
+    }
+    /* 其余角色：坐标即 Qt 的 `index(index, modelColumn, root)`，写进模型
+       逐角色表（内部模型懒建/外部模型借用），与读侧/镜像同一口径。 */
+    (void)xcombo_roleWriteAt(self, index, role, data);
+}
+void XComboBox_setItemData_4(XComboBox* self, int index, int role,
+                             const char* data)
+{
+    XString* tmp = NULL;
+    if (data) {
+        tmp = XString_create_utf8(data);
+        if (!tmp) return;
+    }
+    XComboBox_setItemData_3(self, index, role, tmp);
+    if (tmp) XClassDelete((XClass*)tmp);
+}
 const XString* XComboBox_itemData(const XComboBox* self, int index)
 {
-    if (!self || index < 0 || index >= self->m_itemCount ||
-        !self->m_itemData)
+    const XString* modelValue;
+    /* 〔SP-03〕条目可见界服从根。 */
+    if (!self || index < 0 || index >= xcombo_countInternal(self))
         return NULL;
+    /* [2026-11-26 角色单源] UserRole 优先读模型（Qt `model->data(mi,
+       Qt::UserRole)`，qcombobox.cpp:2273-2280）：外部模型直接给的
+       UserRole 也读得到；模型侧无值（未写过/不可写模型）回落本地副本。 */
+    modelValue = xcombo_roleReadAt(self, index, (int)XItemDataRole_UserRole);
+    if (modelValue) return modelValue;
+    if (!self->m_itemData) return NULL;
     return self->m_itemData[index];
 }
 const char* XComboBox_itemData_2(const XComboBox* self, int index)
 {
     const XString* s;
     s = XComboBox_itemData(self, index);
+    return s ? XString_toUtf8(s) : "";
+}
+const XString* XComboBox_itemData_3(const XComboBox* self, int index,
+                                    int role)
+{
+    if (!self || index < 0 || index >= xcombo_countInternal(self)) return NULL;
+    if (role == (int)XItemDataRole_UserRole)
+        return XComboBox_itemData(self, index);
+    if (role == (int)XItemDataRole_DisplayRole ||
+        role == (int)XItemDataRole_EditRole) {
+        /* == itemText(i)（Qt itemData(i, itemRole()) 直取条目文本，
+           qcombobox.cpp:1435-1437）；空文本项为空 XString（非 NULL）。 */
+        return self->m_items ? self->m_items[index] : NULL;
+    }
+    if (role == (int)XItemDataRole_DecorationRole) {
+        /* [2026-11-26 角色单源] 优先模型角色表（== Qt
+           `model->data(mi, DecorationRole)`，qcombobox.cpp:1772-1780）；
+           模型无值（未写过/外部模型只给了 setItemIcon 之外的路径）回落
+           本地图标缓存（m_itemIcons，即 itemIcon(i)）。未设图标返回
+           NULL（等价 Qt 无效/空 QIcon）。 */
+        {
+            const XString* modelValue = xcombo_roleReadAt(
+                self, index, (int)XItemDataRole_DecorationRole);
+            if (modelValue) return modelValue;
+        }
+        return XComboBox_itemIcon(self, index);
+    }
+    {
+        /* 〔SP-03〕其余角色经完整索引按 internalId 读（子节点不落平面格）。 */
+        XModelIndex mi;
+        if (!xcombo_roleIndexAt(self, index, &mi)) return NULL;
+        return XAbstractItemModel_dataRoleIndex(self->m_model, &mi, role);
+    }
+}
+const char* XComboBox_itemData_4(const XComboBox* self, int index, int role)
+{
+    const XString* s;
+    s = XComboBox_itemData_3(self, index, role);
     return s ? XString_toUtf8(s) : "";
 }
 
@@ -4390,16 +5398,26 @@ int XComboBox_findData_2(const XComboBox* self, const char* data)
 int XComboBox_findData_3(const XComboBox* self, const char* data,
                          unsigned flags)
 {
+    XComboMatchCtx ctx;
     int i;
+    int result = -1;
     if (!self || !data) return -1;
-    /* 项数据为组合框本地平行数组（模型无 UserRole 承载，见
-       XComboBox_setModel 注记）；匹配口径与 findText_3 同源。 */
-    for (i = 0; i < self->m_itemCount; ++i) {
-        if (!self->m_itemData || !self->m_itemData[i]) continue;
-        if (xcombo_matchUtf8(XString_toUtf8(self->m_itemData[i]), data, flags))
-            return i;
+    /* 逐条目取 UserRole（[2026-11-26 角色单源] 经 itemData：模型优先、
+       本地副本回落——Qt 的 findData 就是模型 match(UserRole)）；匹配口径
+       与 findText_3 同源（同一 XComboMatchCtx：正则/通配一次编译，无效
+       模式 fail-closed）。 */
+    xcombo_matchCtxInit(&ctx, data, flags);
+    /* 〔SP-03〕搜索域取根下可见行数。 */
+    for (i = 0; i < xcombo_countInternal(self); ++i) {
+        const XString* value = XComboBox_itemData(self, i);
+        if (!value) continue;
+        if (xcombo_matchUtf8(XString_toUtf8(value), data, &ctx)) {
+            result = i;
+            break;
+        }
     }
-    return -1;
+    xcombo_matchCtxClear(&ctx);
+    return result;
 }
 
 #if XTABLEWIDGET_ON
@@ -4439,7 +5457,7 @@ void XComboBox_setCompleter(XComboBox* self, XCompleter* completer)
        先断后连防叠加）并清其对本组合框的关联位（借用卫生）。 */
     if (old) {
         XObject_disconnect((XObject*)old,
-                             (size_t)XCompleter_activated_signal(old, NULL),
+                             XSignal(XCompleter_activated_signal),
                              (XObject*)self, xcombo_completerActivatedSlot);
         if (XCompleter_widget(old) == (XWidget*)self)
             XCompleter_setWidget(old, NULL);
@@ -4455,7 +5473,7 @@ void XComboBox_setCompleter(XComboBox* self, XCompleter* completer)
             XCompleter_setModel(completer, XComboBox_model(self));
         /* 对标 Qt：activated → 置当前项 + 发射 activated 对。 */
         XObject_connect((XObject*)completer,
-                          (size_t)XCompleter_activated_signal(completer, NULL),
+                          XSignal(XCompleter_activated_signal),
                           (XObject*)self, xcombo_completerActivatedSlot,
                           XConnectionType_Direct);
         /* 对标 Qt 末尾 c->setWidget(this)（qcombobox.cpp:1960-1961）：行

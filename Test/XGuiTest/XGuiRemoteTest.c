@@ -1635,7 +1635,7 @@ static void xr_test_e2eBasic(void)
     XGuiClient_statistics(e.client, &st);
     xr_expect(st.updateCount >= 2,
               "FB_UPDATE 至少两批(零影子首轮 + 内容批)");
-    XGuiClient_remoteSize(e.client, &rsz);
+    rsz = XGuiClient_remoteSize(e.client);
     xr_expect(rsz.width == w && rsz.height == h, "FB_META 尺寸 = 镜像窗口");
     xr_expect(XGuiClient_state(e.client) == XGUI_REMOTE_STATE_STREAMING,
               "客户端处于流式态");

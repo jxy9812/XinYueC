@@ -672,7 +672,10 @@ int XDial_notchSize(const XDial* self)
     h = XWidget_height((XWidget*)self);
     pixels = w < h ? w : h;      /* 弧半径基准（qMin(width,height)）。 */
     r = pixels / 2.0;
-    if (r <= 0.0) return singleStep;
+    /* 不设 r<=0 早退：Qt qdial.cpp:346-362 在 r=0 时 l=0，随后
+     * `qMax(l*single/page,1)` ⇒ 1、`qMax(qRound(target/l),1)` ⇒ target
+     * 取整（缺省 3.7→4），结果 singleStep*4。旧早退返回 singleStep，
+     * 与 Qt 探针 `resize(0,0)` ⇒ notchSize()==4 不符（2026-11-22）。 */
     l = xdial_qRound(r * (self->m_wrapping ? 6.0 : 5.0) *
                      3.14159265358979323846 / 6.0);
     if (maximum > minimum + pageStep)

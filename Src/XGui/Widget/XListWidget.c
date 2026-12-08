@@ -15,12 +15,18 @@
 #include "XVarList.h"
 #include "XEventType.h"
 #include "XEvent.h"
+#include "XWindowEvent.h" /* [局部刷新 2026-11-22] XPaintEvent_rect（PAINT
+                            区域与控件矩形求交；宿主只做转发前的脏区门禁）。 */
 
 #if XWIDGET_ON && XTABLEWIDGET_ON
 
-#define XLW_DEFAULT_ROW_H 24
+/* 〔B 宿主消费 2026-12-03〕XLW_DEFAULT_ROW_H 退役：宿主不再自算槽位几何，
+ * 行高统一取基类 XListView 的 xlv_effectiveRowHeight（默认 24）。 */
 
 static void VXListWidget_deinit(XListWidget* self);
+/* 〔2026-11-25 G 批终审 H0a〕换选择模型的收口（定义见桥接节）。 */
+static void VXListWidget_setSelectionModel(XAbstractItemView* view,
+                                           XItemSelectionModel* selectionModel);
 static void VXListWidget_mousePressEvent(XWidget* self, XEvent* event);
 static void VXListWidget_mouseReleaseEvent(XWidget* self, XEvent* event);
 static void VXListWidget_mouseDoubleClickEvent(XWidget* self,
@@ -29,24 +35,10 @@ static void VXListWidget_mouseMoveEvent(XWidget* self, XEvent* event);
 static void VXListWidget_keyPressEvent(XWidget* self, XEvent* event);
 static void VXListWidget_paintEvent(XWidget* self, XEvent* event);
 
-/** @brief 查询绘制/命中槽位高（网格高启用且大于行高时取网格高，
- *         与 XListView 自绘一致）。 */
-static int xlw_slotHeight(const XListWidget* self)
-{
-    int rh = (self->m_base.m_rowHeight > 0) ? self->m_base.m_rowHeight
-                                            : XLW_DEFAULT_ROW_H;
-    if (self->m_base.m_gridHeight > rh) return self->m_base.m_gridHeight;
-    return rh;
-}
-
-/** @brief 查询绘制/命中槽位宽（网格宽启用且小于控件宽时收缩）。 */
-static int xlw_slotWidth(const XListWidget* self)
-{
-    int w = XWidget_width((XWidget*)self);
-    if (self->m_base.m_gridWidth > 0 && self->m_base.m_gridWidth < w)
-        return self->m_base.m_gridWidth;
-    return w;
-}
+/* 〔B 宿主消费 2026-12-03〕原 xlw_slotHeight/xlw_slotWidth 纵向槽位几何
+ * 已退役：宿主 visualItemRect 改走 XListView_visualRect（段式布局引擎矩形
+ * 表），与 Qt6.8 QListWidget 继承 QListView::visualRect 同口径；槽位高/宽
+ * 现由 XListView.c 的 xlv_slotHeight/xlv_slotWidth（基类）统一计算。 */
 
 /** @brief 确保行级部件表容量 >= need（倍增扩容，新增区域清零；
  *         失败保持原容量，后续挂载入口按需重试）。 */
@@ -88,22 +80,42 @@ static void xlw_scrollRowVisible(XListWidget* self, int row)
     XAbstractScrollArea* area =
         (XAbstractScrollArea*)&self->m_base.m_base.m_base;
     XScrollBar* vbar = XAbstractScrollArea_verticalScrollBar(area);
+    XScrollBar* hbar = XAbstractScrollArea_horizontalScrollBar(area);
     XWidget* viewport = XAbstractScrollArea_viewport(area);
     XRect r;
     int visibleH;
+    int visibleW;
     int value;
     int target;
-    if (!vbar) return;
+    if (!vbar && !hbar) return;
     visibleH = viewport ? XWidget_height(viewport) : 0;
-    if (visibleH <= 0) return;
+    visibleW = viewport ? XWidget_width(viewport) : 0;
+    /* 〔B 宿主消费 2026-12-03〕visualItemRect 现为**视口坐标**（同 Qt），
+     * 滚动目标按内容坐标算 ⇒ 加回横/纵滚动偏移（缺省 0 时逐位不变）。
+     * 〔复核修复 2026-12-03〕横向不再只转坐标不消费：IconMode+LTR+wrap
+     * 内容宽可超视口，scrollToItem 滚到横向屏外条目必须同步推 hbar
+     * （对标基类 XAbstractItemView_scrollToHint 的横纵对称 EnsureVisible）。 */
     r = XListWidget_visualItemRect(self, row);
-    value = XScrollBar_value(vbar);
-    target = value;
-    if (r.y < value)
-        target = r.y;
-    else if (r.y + r.height > value + visibleH)
-        target = r.y + r.height - visibleH;
-    if (target != value) XScrollBar_setValue(vbar, target);
+    r.y += vbar ? XScrollBar_value(vbar) : 0;
+    r.x += hbar ? XScrollBar_value(hbar) : 0;
+    if (vbar && visibleH > 0) {
+        value = XScrollBar_value(vbar);
+        target = value;
+        if (r.y < value)
+            target = r.y;
+        else if (r.y + r.height > value + visibleH)
+            target = r.y + r.height - visibleH;
+        if (target != value) XScrollBar_setValue(vbar, target);
+    }
+    if (hbar && visibleW > 0) {
+        value = XScrollBar_value(hbar);
+        target = value;
+        if (r.x < value)
+            target = r.x;
+        else if (r.x + r.width > value + visibleW)
+            target = r.x + r.width - visibleW;
+        if (target != value) XScrollBar_setValue(hbar, target);
+    }
 }
 
 /** @brief 条目文本比较（NULL 视为空串，参与排序且最小；字典序）。 */
@@ -134,6 +146,11 @@ static bool xlw_selectionShiftAfterRemove(XListWidget* self, int row,
     bool changed = false;
     int i;
     if (!selection) return false;
+    /* 内部改写闸：本函数会多次调用选择模型 API（每次都可能触发
+       selectionChanged），而调用方 takeItem 在末尾**自己发一次**
+       itemSelectionChanged ⇒ 期间置闸，避免桥把每一次中间改选都转发出去
+       （否则取出一个选中行会发 2N 次信号）。 */
+    self->m_selGuard = 1;
     if (XItemSelectionModel_isSelected(selection, row, 0)) {
         XItemSelectionModel_select(selection, row, 0,
                                         XItemSelectionModelSelectionFlag_Deselect);
@@ -148,6 +165,7 @@ static bool xlw_selectionShiftAfterRemove(XListWidget* self, int row,
             changed = true;
         }
     }
+    self->m_selGuard = 0;
     return changed;
 }
 
@@ -173,6 +191,52 @@ static void xlw_emitCurrentChanged(XListWidget* self, int row, int previous)
         self, row >= 0 ? XListWidget_item_2(self, row) : "");
 }
 
+/** @brief 选择模型 selectionChanged → 本控件 itemSelectionChanged。
+ *  @details 对标 Qt QListWidget::setSelectionModel 的直连（qlistwidget.cpp:
+ *           1399-1404）。〔2026-11-21 补〕此前未接 ⇒ **鼠标点选/键盘改选
+ *           不发该信号**（只在 takeItem/clear/setCurrentRow 三处手工发）。
+ *  @note    信号载荷无用（Qt 该信号无参）⇒ 不读 args。 */
+static void xlw_selChangedSlot(XObject* receiver, XVarList* args)
+{
+    XListWidget* self = (XListWidget*)receiver;
+    (void)args;
+    if (!self) return;
+    /* 内部改写闸：手工路径（setCurrentRow/takeItem/clear）自己会发，
+       此处跳过，避免同一次改选发两遍（同 m_dataGuard 语义）。 */
+    if (self->m_selGuard) return;
+    XListWidget_itemSelectionChanged_signal(self);
+}
+
+/** @brief 选择模型 currentChanged → 同步当前行 + 成对发射三个信号。
+ *  @details 对标 Qt QListWidgetPrivate::_q_emitCurrentItemChanged
+ *           （qlistwidget.cpp:1165 一带）：当前项变化时发
+ *           currentItemChanged / currentRowChanged / currentTextChanged。
+ *           本库这三发已在 `xlw_emitCurrentChanged` 里成组实现，本槽
+ *           只负责**把选择模型的当前索引同步到基类的 m_currentRow**
+ *           并在**真的变化**时才发（否则每次点选都重复发）。
+ *  @note    载荷为 (row, col, prevRow, prevCol) 四整型（见
+ *           XItemSelectionModel_currentChanged_signal）。 */
+static void xlw_selCurrentChangedSlot(XObject* receiver, XVarList* args)
+{
+    XListWidget* self = (XListWidget*)receiver;
+    int row = -1;
+    int prev = -1;
+    if (!self || !args) return;
+    /* 内部改写闸：手工路径已发过（且已自行同步 m_currentRow）⇒ 跳过。 */
+    if (self->m_selGuard) return;
+    {
+        XVarList_args_4(args, int, curRow, int, curCol, int, prevRow,
+                        int, prevCol);
+        (void)curCol;
+        (void)prevCol;
+        row = curRow;
+        prev = prevRow;
+    }
+    if (row == self->m_base.m_base.m_currentRow) return;  /* 未变不重发。 */
+    self->m_base.m_base.m_currentRow = row;
+    xlw_emitCurrentChanged(self, row, prev);
+}
+
 /** @brief 内建模型 dataChanged(row,col) → itemChanged(row) 桥接槽
  *         （init 时连接；仅列 0 且非内部批量改写期转发）。 */
 static void xlw_modelDataChangedSlot(XObject* receiver, XVarList* args)
@@ -189,68 +253,44 @@ static void xlw_modelDataChangedSlot(XObject* receiver, XVarList* args)
         XListWidget_itemChanged_signal(self, row);
 }
 
-/** @brief 绘制链（对标 Qt QListWidget 继承 QListView::paintEvent 尾段
- *        paintDropIndicator）：先按父类 XListView 自绘列表内容（_base
- *        契约：派生槽回落父类必须 XClass_Parent），再叠加拖放指示线
- *        （qabstractitemview_p.h:164-176 四条件 + qcommonstyle.cpp:
- *        698-705 形状：H==0 横线、否则矩形框；任务书口径 2px 实心横线，
- *        颜色取调色板 WindowText 双主题可见）。XListWidget 自身无独立
- *        视口会话，直接在同一后备存储上开第二段 painter 会话叠加绘制
- *        （XWidget_paintImage 返回顶层后备存储，父类画完 end 后内容仍在）。 */
+/** @brief 绘制链（对标 Qt QListWidget 继承 QListView::paintEvent）：
+ *        先按父类 XListView 自绘列表内容（_base 契约：派生槽回落父类
+ *        必须 XClass_Parent）。拖放指示线已由父类 paintEvent 尾段的
+ *        XAbstractItemView_drawDropIndicator 统一绘制（B20 2026-11-20，
+ *        与 Qt paintDropIndicator 同构：1px 线/框）；本视图不再二次叠加
+ *        ——旧实现在此按 2px 口径重画一次，会覆盖基类的 1px 结果并偏离
+ *        Qt（qcommonstyle.cpp:698-704）。
+ *  @note [局部刷新 2026-11-22] 本宿主**不做行循环**：行带/文本/勾选/
+ *        装饰/交替色/分隔线全部由基类 `VXListView_paintEvent`
+ *        （XListView.c:904-1056）绘制，行级 PAINT 消费（按行矩形跳过
+ *        不相交行）**归属 XListView.c 的基类绘制**（同批施工域 K），
+ *        宿主侧只保留「PAINT 矩形 ∩ 控件矩形、空脏区不进入绘制链」的
+ *        门禁，避免零像素的转发/整幅绘制入口。**不要**在本文件复刻
+ *        基类行绘制：两套绘制必然漂移（AGENTS.md「框架有的绝不手搓」）。
+ */
 static void VXListWidget_paintEvent(XWidget* self, XEvent* event)
 {
     XListWidget* lw = (XListWidget*)self;
     if (!lw) return;
-    XClass_Parent(XListView, EXWidget_PaintEvent,
-                  void (*)(XWidget*, XEvent*))(self, event);
 #if XWINDOWEVENT_ON
-    {
-        XAbstractItemView* view = &lw->m_base.m_base;
-        if (view->m_showDropIndicator &&
-            view->m_state ==
-                (uint8_t)XAbstractItemViewDragState_DraggingState &&
-            view->m_hasDropRect) {
-            XImage* image = XWidget_paintImage(self);
-            XPainter painter;
-            XRect di;
-            XPoint offset;
-            uint32_t color;
-            if (!image) return;
-            XPainter_init(&painter, NULL);
-            if (!XPainter_begin_image(&painter, image)) {
-                XPainter_deinit(&painter);
-                return;
-            }
-            offset = XWidget_paintOffset(self);
-            if (offset.x != 0 || offset.y != 0)
-                XPainter_translate(&painter, (float)offset.x,
-                                   (float)offset.y);
-#if XPALETTE_ON
-            {
-                XPalette palette = XWidget_palette(self);
-                XColor c = XPalette_color(&palette,
-                                          XPaletteColorGroup_Current,
-                                          XPaletteColorRole_WindowText);
-                color = XColor_rgba(&c);
-            }
-#else
-            color = 0xFF000000u;
-#endif /* XPALETTE_ON */
-            if (view->m_dropRectH == 0) {
-                XRect_init(&di, view->m_dropRectX, view->m_dropRectY - 1,
-                           view->m_dropRectW, 2);
-                XPainter_fillRect(&painter, &di, color);
-            } else {
-                XRect_init(&di, view->m_dropRectX, view->m_dropRectY,
-                           view->m_dropRectW, view->m_dropRectH);
-                XPainter_setPen(&painter, color);
-                XPainter_drawRect(&painter, &di);
-            }
-            XPainter_end(&painter);
-            XPainter_deinit(&painter);
-        }
+    if (event && XEvent_type(event) == XEVENT_TYPE_PAINT) {
+        /* [局部刷新 2026-11-22] 脏区 ∩ 控件矩形（PAINT 区域可能带负
+         * 原点/越界残框，与 XTreeView/XTableWidget/XTreeWidget 同式）；
+         * 交为空 ⇒ 本次无像素要落，直接返回（省掉一次父类转发）。
+         * 非 PAINT 入口（repaint/grab；event 为 NULL 或类型不符）照旧
+         * 转发：抓图/离屏渲染按整控件出图，不得被门禁吞掉。 */
+        XRect dirty = XPaintEvent_rect((const XPaintEvent*)event);
+        int w = XWidget_width(self);
+        int h = XWidget_height(self);
+        if (dirty.x < 0) { dirty.width += dirty.x; dirty.x = 0; }
+        if (dirty.y < 0) { dirty.height += dirty.y; dirty.y = 0; }
+        if (dirty.x + dirty.width > w) dirty.width = w - dirty.x;
+        if (dirty.y + dirty.height > h) dirty.height = h - dirty.y;
+        if (dirty.width <= 0 || dirty.height <= 0) return;
     }
 #endif /* XWINDOWEVENT_ON */
+    XClass_Parent(XListView, EXWidget_PaintEvent,
+                  void (*)(XWidget*, XEvent*))(self, event);
 }
 
 XVtable* XListWidget_class_init(void)
@@ -270,7 +310,115 @@ XVtable* XListWidget_class_init(void)
                              VXListWidget_mouseMoveEvent);
     XVTABLE_OVERLOAD_DEFAULT(EXWidget_KeyPressEvent,
                              VXListWidget_keyPressEvent);
+    /* 〔2026-11-25 G 批终审 H0a；2026-11-27 view-base；2026-12-03 Qt 6.8
+     * 对齐〕换选择模型必须**先拆旧桥、再链基类、后挂新桥**：基类
+     * `VXAbstractItemView_setSelectionModel` 换挂时**不删**旧模型（Qt
+     * qabstractitemview.cpp:806-812；自建缺省模型是视图的 QObject 子对象，
+     * 随视图析构回收）⇒ 旧模型换挂后仍存活，若不拆桥，调用方改旧模型仍会
+     * 驱动本控件的 itemSelectionChanged/currentItemChanged（串台）；且基类
+     * 收口后必须在新模型上重挂，否则两条桥失联（Qt 在 setSelectionModel
+     * 里 disconnect/connect，qlistwidget.cpp:1399-1404）。 */
+    XVTABLE_OVERLOAD_DEFAULT(EXAbstractItemView_SetSelectionModel,
+                             VXListWidget_setSelectionModel);
     return XVTABLE_DEFAULT;
+}
+
+/* ==================== 选择模型桥（〔2026-11-25 H0a〕） ==================== */
+
+/** @brief 挂接选择模型的两条桥（幂等）。
+ *  @details 对标 Qt `QListWidget::setSelectionModel`（qlistwidget.cpp:
+ *           1399-1404）：`selectionChanged → itemSelectionChanged`、
+ *           `currentChanged → _q_emitCurrentItemChanged`。连接用 Unique
+ *           位去重（XSignalSlot.c:259-267），重复调用不叠加。
+ *  @param self 目标控件；可为 NULL（无操作）。 */
+static void xlw_selArm(XListWidget* self)
+{
+    XItemSelectionModel* sm;
+    if (!self) return;
+    sm = self->m_base.m_base.m_selectionModel;
+    if (!sm) return;
+    if (!self->m_selChangedConn) {
+        self->m_selChangedConn = XObject_connect(
+            (XObject*)sm,
+            XSignal(XItemSelectionModel_selectionChanged_signal),
+            (XObject*)self, xlw_selChangedSlot,
+            (XConnectionType)(XConnectionType_Direct |
+                              XConnectionType_Unique));
+    }
+    if (!self->m_curChangedConn) {
+        self->m_curChangedConn = XObject_connect(
+            (XObject*)sm,
+            XSignal(XItemSelectionModel_currentChanged_signal),
+            (XObject*)self, xlw_selCurrentChangedSlot,
+            (XConnectionType)(XConnectionType_Direct |
+                              XConnectionType_Unique));
+    }
+    self->m_selArmed = sm;
+}
+
+/** @brief 断接选择模型的两条桥（析构/换模型前置）。
+ *  @details **必须在 `m_selArmed` 指向的模型释放之前**调用：析构链里派生
+ *           deinit 先于基类 deinit，缺省选择模型是视图的 QObject 子对象，
+ *           在基类 deinit 之后才由 XObject 子表释放（见 XAbstractItemView.c
+ *           的 VXAbstractItemView_deinit/init）；换模型时由覆写在链基类
+ *           **之前**调（〔2026-12-03 Qt 6.8 对齐〕换挂时旧模型不再被删、
+ *           而是作为视图子对象继续存活 ⇒ 拆桥同样必须在链基类前完成，
+ *           否则旧桥会随旧模型一起活到视图析构，期间串发本控件信号）。
+ *           `XObject_disconnect` 首行解引用 `object->m_signalSlot`
+ *           （XObject.c:1144）⇒ 对已释放模型调用即 UAF。
+ *           指针一致性闸：簿记模型已不是视图当前模型 ⇒ 只清簿记，绝不
+ *           解引用可能是悬垂指针的旧模型。
+ *  @param self 目标控件；可为 NULL（无操作）。 */
+static void xlw_selDisarm(XListWidget* self)
+{
+    XItemSelectionModel* sm;
+    if (!self) return;
+    sm = self->m_selArmed;
+    if (sm && sm != self->m_base.m_base.m_selectionModel) {
+        self->m_selChangedConn = NULL;
+        self->m_curChangedConn = NULL;
+        self->m_selArmed = NULL;
+        return;
+    }
+    if (sm && self->m_selChangedConn)
+        XObject_disconnect((XObject*)sm,
+                           XSignal(XItemSelectionModel_selectionChanged_signal),
+                           (XObject*)self, xlw_selChangedSlot);
+    if (sm && self->m_curChangedConn)
+        XObject_disconnect((XObject*)sm,
+                           XSignal(XItemSelectionModel_currentChanged_signal),
+                           (XObject*)self, xlw_selCurrentChangedSlot);
+    self->m_selChangedConn = NULL;
+    self->m_curChangedConn = NULL;
+    self->m_selArmed = NULL;
+}
+
+/** @brief setSelectionModel 覆写：**先拆旧桥**、收口后重挂新桥。
+ *  @details 对标 Qt `QListWidget::setSelectionModel`（qlistwidget.cpp:
+ *           1399-1404）：换模型后立刻在**新**模型上重连两条桥，而不是
+ *           等下一次列表操作惰性补。〔2026-12-03 Qt 6.8 对齐〕基类换挂时
+ *           **不删**旧模型（Qt qabstractitemview.cpp:806-812；自建缺省模型
+ *           作为视图 QObject 子对象存活到视图析构）⇒ 拆桥必须在链基类之前
+ *           完成，否则旧桥随旧模型活到视图析构、期间串发本控件信号。
+ *           基类**拒收**（入参模型 != 视图模型，含未绑定模型）或 NULL 入参
+ *           时 `m_selectionModel` 保持原模型 ⇒ 末尾 `xlw_selArm` 挂回同一
+ *           实例（Unique 幂等）。
+ *  @param view 目标视图（恒为 XListWidget 实例）。
+ *  @param selectionModel 新选择模型（借用；须已绑定视图模型；NULL = 无效
+ *         入参 ⇒ 保持原模型）。 */
+static void VXListWidget_setSelectionModel(XAbstractItemView* view,
+                                           XItemSelectionModel* selectionModel)
+{
+    XListWidget* self = (XListWidget*)view;
+    if (!self) return;
+    if (view->m_selectionModel != selectionModel)
+        xlw_selDisarm(self);
+    XClass_Parent(XListView, EXAbstractItemView_SetSelectionModel,
+                  void (*)(XAbstractItemView*, XItemSelectionModel*))(
+        view, selectionModel);
+    /* 收口后 m_selectionModel 恒非空（采纳新入参，拒收/NULL 时保持原模型）
+     * ⇒ 重挂。 */
+    xlw_selArm(self);
 }
 
 void XListWidget_init(XListWidget* self, XWidget* parent,
@@ -288,13 +436,22 @@ void XListWidget_init(XListWidget* self, XWidget* parent,
          * （新建模型 m_signalSlot 为空，此处取信号地址不会误发射）。 */
         XObject_connect(
             (XObject*)self->m_model,
-            (size_t)XAbstractItemModel_dataChanged_signal(self->m_model, 0,
-                                                          0, 0, 0, 0),
+            XSignal(XAbstractItemModel_dataChanged_signal),
             (XObject*)self, xlw_modelDataChangedSlot,
             XConnectionType_Direct);
     }
     /* itemEntered 差分基准：-2=尚未进入任何行（行 0 首次进入须发射）。 */
     self->m_enteredRow = -2;
+    /* 〔2026-11-21 补；2026-11-25 H0a 收口为 xlw_selArm〕接上选择模型的两条
+     * 桥（对标 Qt QListWidget::setSelectionModel，qlistwidget.cpp:1399-1404：
+     * `connect(selectionModel, &QItemSelectionModel::selectionChanged,
+     *          this, &QListWidget::itemSelectionChanged);
+     *  connect(selectionModel, &QItemSelectionModel::currentChanged,
+     *          this, &QListWidget::_q_emitCurrentItemChanged);`）。
+     * 此前**一条都没接**，发射点只在 takeItem/clear/setCurrentRow 三处
+     * ⇒ **鼠标点选、键盘改选都不发** itemSelectionChanged/currentRowChanged
+     * （矩阵这两行记为缺口）。连接用 Unique 语义，重复 init 不会叠加。 */
+    xlw_selArm(self);
 }
 
 XListWidget* XListWidget_create_ex(XMemoryType memory, XWidget* parent,
@@ -312,6 +469,9 @@ XListWidget* XListWidget_create_ex(XMemoryType memory, XWidget* parent,
 static void VXListWidget_deinit(XListWidget* self)
 {
     if (!self) return;
+    /* 〔2026-11-25 H0a〕选择模型桥必须在基类 deinit 释放选择模型之前注销
+     * （XAbstractItemView.c:841-843）：此处模型仍存活，disconnect 才安全。 */
+    xlw_selDisarm(self);
     /* 行级部件为借用：deinit 全路径只释放承载表，不删除部件本体。 */
     if (self->m_rowWidgets) {
         XFree_System(self->m_rowWidgets);
@@ -509,7 +669,11 @@ void XListWidget_clear(XListWidget* self)
     previous = self->m_base.m_base.m_currentRow;
     XAbstractItemModel_setDimension(self->m_model, 0, 1);
     /* 选择联动：全部选中随条目清空（变化时发射 itemSelectionChanged）。 */
-    if (selection) selectionChanged = XItemSelectionModel_clear(selection);
+    if (selection) {
+        self->m_selGuard = 1;   /* 内部改写：桥不重复转发（本函数自己发）。 */
+        selectionChanged = XItemSelectionModel_clear(selection);
+        self->m_selGuard = 0;
+    }
     /* 当前行随条目清空失效（与 XTreeWidget_clear 同一复位模式）。 */
     if (previous >= 0)
         XAbstractItemView_setCurrentIndex(&self->m_base.m_base, -1, -1);
@@ -573,8 +737,10 @@ void XListWidget_setCurrentRow_2(XListWidget* self, int row, int command)
        幂等情形，不可用返回值判定集合变化）。 */
     if (selection) {
         before = XItemSelectionModel_selectedCount(selection);
+        self->m_selGuard = 1;   /* 内部改写：桥不重复转发（本函数自己发）。 */
         XItemSelectionModel_setCurrentIndex(
             selection, target, target >= 0 ? 0 : -1, command);
+        self->m_selGuard = 0;
         selectionChanged =
             XItemSelectionModel_selectedCount(selection) != before;
     }
@@ -608,6 +774,44 @@ int XListWidget_selectedItems(const XListWidget* self, int* outRows,
     }
     return found;
 }
+
+#if XMIMEDATA_ON
+/** @brief 从 MIME 载荷取回条目候选（对标 QListWidget::items(QMimeData*)，
+ *         qlistwidget.h:219）。**恒返回空**（= Qt 6.8 真语义）。
+ *  @details Qt 6.8 的实现（qlistwidget.cpp:1871-1877）是
+ *           `qobject_cast<const QListWidgetMimeData*>(data)` 取内部私有
+ *           子类里直接存的条目指针列表；而 `QListWidgetMimeData`
+ *           （qlistwidget.cpp:14-20）在 qtbase 6.8.3 全树**从不被实例化**
+ *           （grep 仅命中该声明与那一处 qobject_cast）⇒ qobject_cast 恒失败
+ *           ⇒ Qt 的 `items(任何载荷)` **恒返回空列表**。
+ *           本入口按该真语义对齐：**无条件返回 0**，不解码任何载荷。
+ *  @param self  目标列表（借用）；可为 NULL（返回 0）。
+ *  @param data  MIME 载荷（借用）；不参与判定；可为 NULL。
+ *  @param out   条目候选输出数组（借用；调用方分配）；可为 NULL（只计数）。
+ *  @param maxCount 输出数组容量（<=0 不写 out）。
+ *  @return 恒 0。
+ *  @warning 本入口**先把 out[0..maxCount-1] 全部清零**（m_row/m_column=0、
+ *           m_text=NULL）再返回 ⇒ 调用方**无需**自行清零数组即可按统一契约
+ *           逐槽释放；调用方不得在调用前往该数组放置需保留的 XString*
+ *           （会被覆盖 ⇒ 泄漏）。
+ */
+int XListWidget_items(const XListWidget* self, const XMimeData* data,
+                       XMimeItemEntry* out, int maxCount)
+{
+    (void)self;   /* 与 Qt 同：items() 是「从载荷取条目」的纯提取，接收方
+                   * 视图不参与（Qt 的实现也只做 qobject_cast）。 */
+    (void)data;   /* Qt 6.8：非内部私有子类 ⇒ qobject_cast 必败 ⇒ 恒空。 */
+    if (out && maxCount > 0) {
+        int i;
+        for (i = 0; i < maxCount; ++i) {
+            out[i].m_row = 0;
+            out[i].m_column = 0;
+            out[i].m_text = NULL;
+        }
+    }
+    return 0;
+}
+#endif /* XMIMEDATA_ON */
 
 int XListWidget_currentItem(const XListWidget* self)
 {
@@ -655,6 +859,79 @@ int XListWidget_findItems(const XListWidget* self, const char* text,
     return found;
 }
 
+/**
+ * @brief 排序后**选区与当前行随条目重排**（对标 Qt 的持久索引迁移）。
+ * @details Qt：QListModel::sort 末尾 `changePersistentIndexList(fromIndexes,
+ *          toIndexes)`（qlistwidget.cpp:322）⇒ 选择模型里的持久索引跟着
+ *          条目走 ⇒ 选中的**还是同一个条目**（只是行号变了）；当前索引同样
+ *          随条目迁移。Qt 的选择模型在 `_q_layoutChanged` 里**静默**重排
+ *          ranges/currentSelection（qitemselectionmodel.cpp:1005-1057，
+ *          竖排提示分支 mergeRowLengths）⇒ **排序不发选择信号**。
+ * @param perm  置换表：`perm[新行] = 旧行`（与表格控件
+ *              `xtw_selFollowRowPermutation` 同约定）。
+ * @param rows  行数。
+ * @note    整个迁移在 `m_selGuard` 内 ⇒ 桥不转发 ⇒ 静默（Qt 口径）。
+ */
+static void xlw_selFollowRowPermutation(XListWidget* self, const int* perm,
+                                        int rows)
+{
+    XItemSelectionModel* sm;
+    int* inv = NULL;      /* inv[旧行] = 新行 */
+    int* selRows = NULL;
+    int* selCols = NULL;
+    int n;
+    int i;
+    int curRow = -1;
+    int curCol = -1;
+    if (!self || !perm || rows <= 0) return;
+    sm = self->m_base.m_base.m_selectionModel;
+    if (!sm) return;
+    inv = (int*)XMalloc_System(sizeof(int) * (size_t)rows);
+    if (!inv) return;
+    for (i = 0; i < rows; ++i) inv[i] = -1;
+    for (i = 0; i < rows; ++i)
+        if (perm[i] >= 0 && perm[i] < rows) inv[perm[i]] = i;
+    n = XItemSelectionModel_selectedCount(sm);
+    if (n > 0) {
+        selRows = (int*)XMalloc_System(sizeof(int) * (size_t)n);
+        selCols = (int*)XMalloc_System(sizeof(int) * (size_t)n);
+    }
+    if (n > 0 && (!selRows || !selCols)) {
+        if (selRows) XFree_System(selRows);
+        if (selCols) XFree_System(selCols);
+        XFree_System(inv);
+        return;
+    }
+    if (n > 0)
+        n = XItemSelectionModel_selectedIndexes(sm, selRows, selCols, n);
+    /* 静默迁移：Qt 排序不发选择信号 ⇒ 模型级静默窗口 + 桥的闸双管。 */
+    XItemSelectionModel_setQuiet(sm, true);
+    self->m_selGuard = 1;
+    for (i = 0; i < n; ++i) {
+        int r = selRows[i];
+        if (r < 0 || r >= rows) {
+            selRows[i] = -1;   /* 越界格整格作废。 */
+            selCols[i] = -1;
+            continue;
+        }
+        selRows[i] = inv[r];
+    }
+    (void)XItemSelectionModel_rebuildSelection(sm, selRows, selCols, n);
+    /* 当前索引同步搬移（否则当前项高亮留在旧行号上）。 */
+    if (XItemSelectionModel_currentIndex(sm, &curRow, &curCol) &&
+        curRow >= 0 && curRow < rows && inv[curRow] >= 0) {
+        int newRow = inv[curRow];
+        XItemSelectionModel_setCurrentIndex(
+            sm, newRow, curCol, XItemSelectionModelSelectionFlag_NoUpdate);
+        self->m_base.m_base.m_currentRow = newRow;
+    }
+    self->m_selGuard = 0;
+    XItemSelectionModel_setQuiet(sm, false);
+    if (selRows) XFree_System(selRows);
+    if (selCols) XFree_System(selCols);
+    XFree_System(inv);
+}
+
 void XListWidget_sortItems(XListWidget* self, int order)
 {
     int rows;
@@ -662,6 +939,7 @@ void XListWidget_sortItems(XListWidget* self, int order)
     int j;
     const XString** texts;
     XWidget** widgets;
+    int* orig = NULL;     /* orig[i] = 排序后第 i 行的**旧行号**（置换表）。 */
     if (!self || !self->m_model) return;
     if (order != 0 && order != 1) return;
     /* 对标 Qt 6.8 QListWidget::sortItems（qlistwidget.cpp：转发
@@ -676,30 +954,36 @@ void XListWidget_sortItems(XListWidget* self, int order)
     texts = (const XString**)XMalloc_System(
         sizeof(XString*) * (size_t)rows);
     widgets = (XWidget**)XMalloc_System(sizeof(XWidget*) * (size_t)rows);
-    if (!texts || !widgets) {
+    orig = (int*)XMalloc_System(sizeof(int) * (size_t)rows);
+    if (!texts || !widgets || !orig) {
         if (texts) XFree_System(texts);
         if (widgets) XFree_System(widgets);
+        if (orig) XFree_System(orig);
         return;
     }
     for (i = 0; i < rows; ++i) {
         texts[i] = XAbstractItemModel_data(self->m_model, i, 0);
         widgets[i] = (self->m_rowWidgets && i < self->m_rowWidgetCapacity)
                          ? self->m_rowWidgets[i] : NULL;
+        orig[i] = i;         /* 置换表初值：恒等。 */
     }
     /* 稳定插入排序：升序右移较大者、降序右移较小者，相等不动。 */
     for (i = 1; i < rows; ++i) {
         const XString* keyText = texts[i];
         XWidget* keyWidget = widgets[i];
+        int keyOrig = orig[i];
         j = i - 1;
         while (j >= 0) {
             int cmp = xlw_compareCells(texts[j], keyText);
             if (order == 0 ? cmp <= 0 : cmp >= 0) break;
             texts[j + 1] = texts[j];
             widgets[j + 1] = widgets[j];
+            orig[j + 1] = orig[j];
             --j;
         }
         texts[j + 1] = keyText;
         widgets[j + 1] = keyWidget;
+        orig[j + 1] = keyOrig;
     }
     /* 写回：先深拷贝排序后的文本快照(避免逐行 setData 替换模型内部
      * XString 后借用指针失效),再逐行 setData + 部件表指针重排；
@@ -709,6 +993,7 @@ void XListWidget_sortItems(XListWidget* self, int order)
         if (!snapshot) {
             XFree_System(texts);
             XFree_System(widgets);
+            XFree_System(orig);
             return;
         }
         for (i = 0; i < rows; ++i) {
@@ -728,8 +1013,12 @@ void XListWidget_sortItems(XListWidget* self, int order)
         for (i = 0; i < rows; ++i) XFree_System(snapshot[i]);
         XFree_System(snapshot);
     }
+    /* 选区与当前行随条目重排（Qt：changePersistentIndexList，qlistwidget.cpp:322；
+     * 静默迁移，见 xlw_selFollowRowPermutation）。 */
+    xlw_selFollowRowPermutation(self, orig, rows);
     XFree_System(texts);
     XFree_System(widgets);
+    XFree_System(orig);
     XWidget_update((XWidget*)self);
 }
 
@@ -764,24 +1053,22 @@ int XListWidget_itemAt(const XListWidget* self, int x, int y)
 
 XRect XListWidget_visualItemRect(const XListWidget* self, int row)
 {
-    XRect r;
-    int slotH;
-    int y;
-    int i;
-    XRect_init(&r, 0, 0, 0, 0);
-    if (!self || row < 0 || row >= XListWidget_count(self)) return r;
-    slotH = xlw_slotHeight(self);
-    /* 与自绘一致：y 为该行之前可见行的槽高+间距累加（隐藏行不占位）。 */
-    y = 0;
-    for (i = 0; i < row; ++i) {
-        if (XListView_isRowHidden(&self->m_base, i)) continue;
-        y += slotH + self->m_base.m_spacing;
+    /* 〔B 宿主消费 2026-12-03，对齐 Qt6.8〕QListWidget::visualItemRect
+     * 原文就是 `return visualRect(index)`（qlistwidget.cpp:1595-1599）——
+     * 走基类 QListView 引擎，flow/wrapping/viewMode 真实参与。本库改走
+     * 同一入口 `XListView_visualRect`（内部读段式布局矩形表 m_itemRects，
+     * 并按需跑一趟布局），杜绝宿主另算一套纵向几何（两套必然漂移）。
+     * 本机 Qt6.8.0 探针（/tmp/xlwprobe/probe.cpp）：IconMode+LTR+wrap
+     * 下三条目 x=0/18/36、y=0，命中按 x 域判定；ListMode 缺省 TTB 下
+     * x=0/宽=视口−2×间距/h=条目高，与旧纵向累加逐位一致（零漂移）。
+     * 返回**视口坐标**（含滚动偏移，同 Qt）；scrollToItem 内部按内容
+     * 坐标消费的情形在 xlw_scrollRowVisible 里自行加回偏移。 */
+    if (!self || row < 0 || row >= XListWidget_count(self)) {
+        XRect r;
+        XRect_init(&r, 0, 0, 0, 0);
+        return r;
     }
-    r.x = 0;
-    r.y = y;
-    r.width = xlw_slotWidth(self);
-    r.height = slotH;
-    return r;
+    return XListView_visualRect(&self->m_base, row);
 }
 
 /* ==================== 索引反查/编辑（对标 QListWidget） ==================== */

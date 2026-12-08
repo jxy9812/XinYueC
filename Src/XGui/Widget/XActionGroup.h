@@ -24,9 +24,9 @@
  *               visible，qactiongroup.cpp:288-300）；
  *             - 回指：加入/移除/组析构时维护成员动作的 XAction::m_group
  *               （对标 QActionPrivate::group 的 QPointer，qaction_p.h:55）；
- *               移除与组析构都会清空回指，并恢复该动作被组强制修改前的
- *               启用态（XGui 扩展，见 XAction_bindGroup /
- *               XAction_detachGroupQuiet）。
+ *               移除与组析构都会清空回指，但**不改启用态**（Qt 6.8
+ *               qactiongroup.cpp:184-195 只清 group 回指；2026-11-23 C1
+ *               起撤销原 XGui「恢复被组强制修改前启用态」的扩展）。
  *             - 信号：triggered(XAction*)/hovered(XAction*)（转发组内
  *               动作的 triggered/hovered，动作加入时连接、移除时断开）。
  *             XActionGroup 为逻辑分组对象，不负责成员动作的销毁

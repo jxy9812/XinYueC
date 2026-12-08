@@ -17,7 +17,7 @@
  *               （弹出列表为自绘非部件承载，仅保存借用指针，@note）、
  *               widget/setWidget（借用）；
  *             - 结果：complete() 重建完成列表、completionCount()、
- *               completionModel()（无代理模型，返回底层模型借用，@note）、
+ *               completionModel()（**过滤后的代理模型**，本类拥有，@note）、
  *               setCurrentRow()（返回是否成功）、currentCompletion/
  *               currentRow/currentIndex、pathFromIndex(row)（取该行
  *               补全文本拷贝）、splitPath(path)（拆目录/文件名，
@@ -114,18 +114,63 @@ typedef enum XCompleterModelSorting
 
 /**
  * @brief      XCompleter 类虚函数表。
- * @details    不新增虚函数槽位，直接继承 XObject 的事件槽位，并重载
- *             XClass 的 Deinit 以释放补全文本资源。
+ * @details    继承 XObject 的事件槽位，重载 XClass 的 Deinit 以释放补全
+ *             文本资源；另追加两个**虚槽**（见下），使派生补全器能按 Qt
+ *             方式覆写「补全文本来源」与「路径拆分」两处扩展点。
  */
 XCLASS_DEFINE_BEGING(XCompleter)
-XCLASS_DEFINE_EXTEND_END(XCompleter, XObject)
+/**
+ * @brief      补全文本来源虚槽（对标 QCompleter::pathFromIndex
+ *             **virtual**，qcompleter.h:107）。
+ * @details    Qt 6.8 的 pathFromIndex 是 public virtual ⇒ 派生补全器可
+ *             覆写它以给出自定义的补全文本（如树模型的层级路径）。
+ *             本框架 2026-11-21 把它从普通函数提为虚槽（此前不在虚表 ⇒
+ *             派生类无法覆写，矩阵 §2 登记的能力面缺口）。
+ *             - **Qt 缺省语义**：返回给定索引的 **EditRole** 数据文本
+ *               （qcompleter.cpp:1809-1844）；索引无效/无源模型时返回空串。
+ *               X 侧缺省取底层模型第 row 行、completionColumn 列的单元格
+ *               文本并返回其**拷贝**（row 与 currentIndex() 同坐标系）；
+ *               无模型/行号越界/单元格无文本时返回 NULL。
+ *             - **派生如何回落**：槽内用
+ *               `XClass_Parent(XCompleter, EXCompleter_PathFromIndex,
+ *               XString*(*)(const XCompleter*, int))` 调基类缺省口径。
+ *             - 对外入口 `XCompleter_pathFromIndex` 保持函数名与签名
+ *               不变，只把内部实现改为「查槽分派」。
+ * @note       槽位号**追加在虚表枚举末尾**（既有槽位序不变）。
+ */
+XCLASS_DEFINE_ENUM(XCompleter, PathFromIndex) = XCLASS_VTABLE_GET_SIZE(XObject),
+/**
+ * @brief      路径拆分虚槽（对标 QCompleter::splitPath **virtual**，
+ *             qcompleter.h:108）。
+ * @details    Qt 6.8 的 splitPath 是 public virtual ⇒ 派生补全器可覆写
+ *             它以给出自定义的路径分段规则。本框架 2026-11-21 把它从
+ *             普通函数提为虚槽（此前不在虚表 ⇒ 派生类无法覆写）。
+ *             - **Qt 缺省语义**：源模型是文件系统模型时按本机分隔符拆分
+ *               成逐级匹配段；否则返回**单段**（整个前缀本身）
+ *               （qcompleter.cpp:1858-1891）。X 侧无 QFileSystemModel ⇒
+ *               缺省按 POSIX 分隔符 '/' 拆成 (目录, 文件名) 双出参（最后
+ *               一个 '/' 之前为目录、之后为文件名；无 '/' 时目录为空串；
+ *               以 '/' 结尾时文件名为空串），两个输出均为**新建** XString，
+ *               调用方拥有并负责 XClassDelete。
+ *             - **派生如何回落**：槽内用
+ *               `XClass_Parent(XCompleter, EXCompleter_SplitPath,
+ *               void(*)(const XCompleter*, const XString*, XString**,
+ *               XString**))` 调基类缺省口径。
+ *             - 对外入口 `XCompleter_splitPath` 保持函数名与签名不变，
+ *               只把内部实现改为「查槽分派」；UTF-8 重载
+ *               `XCompleter_splitPath_2` 经它转发（派生覆写同样生效）。
+ */
+XCLASS_DEFINE_ENUM(XCompleter, SplitPath),
+XCLASS_DEFINE_END(XCompleter)
 
 /* ==================== 补全对象（对标 Qt 6.8 QCompleter） ==================== */
 
 /**
  * @brief      XCompleter 补全对象。
- * @details    m_base 是第一个成员；m_model/m_widget/m_popup 为借用指针；
- *             m_prefix/m_currentCompletion 为对象拥有的 XString；
+ * @details    m_base 是第一个成员；m_model/m_widget 为借用指针；
+ *             m_popup 为**接管**指针（setPopup 接管所有权，替换/析构时
+ *             由本类删除，对标 Qt QCompleter；外部先销毁时经 destroyed
+ *             自摘）；m_prefix/m_currentCompletion 为对象拥有的 XString；
  *             m_matches 为命中行号数组（int 元素，对象拥有）。
  */
 /* 前置声明（默认弹层借用指针；完整类型见 XListWidget.h）。 */
@@ -136,7 +181,9 @@ typedef struct XCompleter
     XObject                    m_base;            /**< 基类成员；必须是第一个，由 XClass 管理。 */
     XAbstractItemModel*        m_model;           /**< 补全数据模型（借用，不拥有）。 */
     XWidget*                   m_widget;          /**< 关联编辑控件（借用，不拥有）。 */
-    XWidget*                   m_popup;           /**< 弹出视图借用指针（默认 NULL；自绘弹出列表不使用，不拥有）。 */
+    XWidget*                   m_popup;           /**< 弹出视图（**本类接管**：setPopup 接管所有权，
+                                                      替换/析构时删除；外部先销毁时经 destroyed
+                                                      自摘指针。默认 NULL ⇒ popup() 懒建内部默认弹层）。 */
     XListWidget*               m_defaultPopup;    /**< 内建默认弹层（懒建于首次
                                                       popup()/complete；挂编辑框
                                                       顶层窗口，**本类拥有**：
@@ -155,6 +202,12 @@ typedef struct XCompleter
     XVector*                   m_matches;         /**< 命中源模型行号数组（int 元素，对象拥有）。 */
     int                        m_currentRow;      /**< 完成列表中的当前行（0 基索引；无命中为 -1）。 */
     XString*                   m_currentCompletion; /**< 当前补全文本（对象拥有）。 */
+    /** 完成候选代理模型（**本类拥有**；completionModel() 懒建）。
+     *  2026-11-23 C11：对齐 Qt `QCompleter::completionModel()` 返回
+     *  **过滤后的代理模型**——本代理按 m_matches 重建行集、单列（补全列
+     *  文本），随 rebuild 同步；角色面已随 GAP-05 逐角色数据槽放开
+     *  （任意角色经模型 dataRole 取数）。 */
+    struct XCompleterProxyModel* m_proxy;
 } XCompleter;
 
 /* ==================== 生命周期（对标 QCompleter 构造） ==================== */
@@ -204,6 +257,18 @@ XCompleter* XCompleter_create_2_ex(XMemoryType memory,
 
 /**
  * @brief      设置补全数据模型（对标 QCompleter::setModel）。
+ * @details    模型为**借用**指针（本类不拥有）。设置后立即重建完成列表，
+ *             并挂接 8 个模型信号（对标 Qt 代理模型 QCompletionModel::
+ *             setSourceModel，qcompleter.cpp:146-168）：
+ *             modelReset / layoutChanged / rowsInserted / rowsRemoved /
+ *             columnsInserted / columnsRemoved / dataChanged + destroyed。
+ *             任一结构/数据信号到达即重建候选（等价 Qt 的 invalidate()）；
+ *             模型销毁时清空借用指针与候选（qcompleter.cpp:366-370）。
+ *             换模型时先断开旧模型的全部连接（qcompleter.cpp:146-147 的
+ *             `disconnect(sourceModel(), nullptr, this, nullptr)`），旧模型
+ *             后续信号不会再驱动本补全器。同模型重复设置为「不重连、仍重建
+ *             一次」（既有 rebuild 语义保留）；传 NULL 只摘连接与清候选，
+ *             不连接任何信号。
  * @param      self 目标补全对象；可为 NULL。
  * @param      model 模型借用指针；可为 NULL（清空）。
  * @return     无返回值。
@@ -279,9 +344,10 @@ int XCompleter_completionColumn(const XCompleter* self);
  * @brief      设置补全角色（对标 QCompleter::setCompletionRole）。
  * @details    默认 Qt::EditRole=2（qcompleter.cpp:794；本机 Qt 6.8 探针
  *             completionRole()==2；旧版本库为 -1）。角色参与读取：
- *             XAbstractItemModel 的 DisplayRole(0)/EditRole(2) 走单元格
- *             文本（模型文档同口径），其余角色本模型无承载 ⇒ 视为取到
- *             空值（不产生候选，等价 Qt 对不支持的 role 返回无效 QVariant）。
+ *             经模型 dataRole 统一取数（GAP-05）——DisplayRole(0)/
+ *             EditRole(2) 走单元格文本主通道，其余角色走逐角色稀疏表
+ *             （setItemData 写入）；未写角色视为取到空值（不产生候选，
+ *             等价 Qt 对不支持的 role 返回无效 QVariant）。
  * @param      self 目标补全对象；可为 NULL。
  * @param      role 角色号（XItemDataRole 数值）。
  * @return     无返回值。
@@ -398,16 +464,18 @@ XWidget* XCompleter_widget(const XCompleter* self);
 
 /**
  * @brief      设置补全弹出视图（对标 QCompleter::setPopup）。
- * @details    传入非 NULL 时保存该借用指针为弹出视图，并**释放内部默认
- *             弹层**（对标 Qt setPopup 删除旧 popup，qcompleter.cpp:
- *             1206-1222）；`m_popup` 非空期间 complete()/popup() 不再创建
- *             默认弹层。传 NULL 清除外接指针，下一次 popup() 会按 Qt
- *             重新懒建默认弹层。
- * @note       与 Qt 的差异：Qt 的 setPopup 接管视图所有权（析构时
- *             delete）；XGui 的所有权契约要求接管必须带 `_ref` 后缀，
- *             本接口沿用既有「借用」语义（调用方仍拥有视图）。
+ * @details    传入非 NULL 时**接管该视图所有权**（对标 Qt：
+ *             qcompleter.cpp:1206-1222，旧弹层 `delete`、新弹层归补全器，
+ *             补全器析构时删除），并**释放内部默认弹层**；`m_popup`
+ *             非空期间 complete()/popup() 不再创建默认弹层。
+ *             传 NULL 清除外接指针并删除被接管的弹层（Qt 侧为
+ *             Q_ASSERT 未定义行为，X 保留 NULL 作为显式清理扩展）。
+ * @note       传入的视图若正是 popup() 返回的内部默认弹层，则视为同值
+ *             无操作（内部弹层本就归本类所有）。
+ * @warning    所有权已转移：调用方**不得**再自行销毁传入的视图，
+ *             也不得在栈上分配后传入。
  * @param      self 目标补全对象；可为 NULL。
- * @param      popup 弹出视图借用指针；可为 NULL（清除并恢复默认弹层）。
+ * @param      popup 弹出视图指针（所有权转移）；可为 NULL（清除并恢复默认弹层）。
  * @return     无返回值。
  */
 void XCompleter_setPopup(XCompleter* self, XWidget* popup);
@@ -505,11 +573,13 @@ bool XCompleter_setCurrentRow(XCompleter* self, int row);
 
 /**
  * @brief      查询补全模型（对标 QCompleter::completionModel）。
- * @details    Qt 返回补全过滤后的内部代理模型（QAbstractProxyModel）；
- *             XGui 不新建代理模型，直接返回底层 setModel() 的模型借用
- *             指针（@note 差异：调用方看到的仍是完整源模型，候选过滤
- *             结果请用 completionCount()/currentCompletion() 或
- *             currentIndex() 获取）。返回指针不转移所有权。
+ * @details    对标 Qt 6.8（qcompleter.cpp:1792-1795）：返回**补全过滤后的
+ *             内部代理模型**。2026-11-23 C11 起 X 同口径：本类持有专用
+ *             代理模型（行集 = 命中候选、单列 = completionColumn 文本，
+ *             随 rebuild/模型信号同步刷新；数据为单元格文本副本）。
+ *             代理模型归补全器所有，返回指针不转移所有权、随补全器析构
+ *             失效。角色面已随 GAP-05 逐角色数据槽放开（任意角色可过滤/
+ *             补全，见 setCompletionRole 的 @note）。
  * @param      self 目标补全对象；可为 NULL。
  * @return     底层模型借用指针；self 为 NULL 或未设置返回 NULL。
  */
@@ -527,6 +597,11 @@ XAbstractItemModel* XCompleter_completionModel(const XCompleter* self);
  * @return     新建的 XString 拷贝，由调用方拥有，使用后必须
  *             XClassDelete；self/模型/单元格无效或 row 越界返回
  *             NULL。
+ * @note       〔2026-11-21 开放〕本入口是**虚槽**的分派口（虚表槽
+ *             `EXCompleter_PathFromIndex`，对标 Qt 的 virtual
+ *             pathFromIndex，qcompleter.h:107）：派生补全器覆写该槽后，
+ *             本入口转发到派生实现；未覆写时走基类缺省
+ *             （`VXCompleter_pathFromIndex`，语义与提槽前逐条等价）。
  */
 XString* XCompleter_pathFromIndex(const XCompleter* self, int row);
 
@@ -545,6 +620,11 @@ XString* XCompleter_pathFromIndex(const XCompleter* self, int row);
  * @param      dirOut 输出目录（新建 XString）；可为 NULL 表示不接收。
  * @param      fileOut 输出文件名（新建 XString）；可为 NULL 表示不接收。
  * @return     无返回值；输出分配失败时对应指针置 NULL。
+ * @note       〔2026-11-21 开放〕本入口是**虚槽**的分派口（虚表槽
+ *             `EXCompleter_SplitPath`，对标 Qt 的 virtual splitPath，
+ *             qcompleter.h:108）：派生补全器覆写该槽后，本入口转发到派生
+ *             实现；未覆写时走基类缺省（`VXCompleter_splitPath`，语义与
+ *             提槽前逐条等价）。
  */
 void XCompleter_splitPath(const XCompleter* self, const XString* path,
                           XString** dirOut, XString** fileOut);
@@ -573,8 +653,8 @@ void XCompleter_splitPath_2(const XCompleter* self, const char* path,
  *             首次 complete 时挂到顶层），并归补全器所有（析构释放；
  *             对标 Qt 的 popup 是补全器的 QObject 子对象）。
  * @param      self 目标补全对象；可为 NULL。
- * @return     外接弹层借用指针，或内部默认弹层；Inline 模式下未建则
- *             NULL；self 为 NULL 返回 NULL。
+ * @return     外接弹层指针（归本类所有），或内部默认弹层；Inline 模式下
+ *             未建则 NULL；self 为 NULL 返回 NULL。
  */
 XWidget* XCompleter_popup(const XCompleter* self);
 

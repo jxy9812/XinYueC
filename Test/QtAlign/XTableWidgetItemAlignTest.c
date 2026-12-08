@@ -133,9 +133,13 @@ XQ_TEST(XTableWidgetItem, defaults)
     XQ_CHECK(XTableWidgetItem_text_const(item) == NULL);
     XQ_EQ_I64(XTableWidgetItem_checkState(item), XItemCheckState_Unchecked);
     XQ_EQ_I64(XTableWidgetItem_textAlignment(item), 0);
-    XQ_CHECK(!XTableWidgetItem_background(item, &color));
-    XQ_CHECK(!XTableWidgetItem_foreground(item, &color));
-    XQ_CHECK(!XTableWidgetItem_sizeHint(item, &size));
+    /* [按值返回 2026-11-25] 未设置 ⇒ 无效色 / {-1,-1}（判定走 isValid）。 */
+    color = XTableWidgetItem_background(item);
+    XQ_CHECK(!XColor_isValid(&color));
+    color = XTableWidgetItem_foreground(item);
+    XQ_CHECK(!XColor_isValid(&color));
+    size = XTableWidgetItem_sizeHint(item);
+    XQ_CHECK(!XSize_isValid(&size));
     XQ_CHECK(XTableWidgetItem_icon(item) == NULL);
     XQ_CHECK(XTableWidgetItem_font(item) == NULL);
     XQ_EQ_STR(XTableWidgetItem_statusTip_toUtf8(item), "");
@@ -204,20 +208,27 @@ XQ_TEST(XTableWidgetItem, convenienceRoles)
     XTableWidgetItem_setToolTip_utf8(item, NULL);
     XQ_EQ_STR(XTableWidgetItem_toolTip_toUtf8(item), "");
 
-    /* BackgroundRole/ForegroundRole 往返 + NULL 清除。 */
-    XQ_CHECK(!XTableWidgetItem_background(item, &out));
+    /* BackgroundRole/ForegroundRole 往返 + NULL 清除。
+     * [按值返回 2026-11-25] 未设置 ⇒ 无效色（XColor_isValid 假）。 */
+    out = XTableWidgetItem_background(item);
+    XQ_CHECK(!XColor_isValid(&out));
     XTableWidgetItem_setBackground(item, &bg);
-    XQ_CHECK(XTableWidgetItem_background(item, &out));
+    out = XTableWidgetItem_background(item);
+    XQ_CHECK(XColor_isValid(&out));
     XQ_CHECK(XColor_rgba(&out) == XColor_rgba(&bg));
     XTableWidgetItem_setBackground(item, NULL);
-    XQ_CHECK(!XTableWidgetItem_background(item, &out));
+    out = XTableWidgetItem_background(item);
+    XQ_CHECK(!XColor_isValid(&out));
 
-    XQ_CHECK(!XTableWidgetItem_foreground(item, &out));
+    out = XTableWidgetItem_foreground(item);
+    XQ_CHECK(!XColor_isValid(&out));
     XTableWidgetItem_setForeground(item, &fg);
-    XQ_CHECK(XTableWidgetItem_foreground(item, &out));
+    out = XTableWidgetItem_foreground(item);
+    XQ_CHECK(XColor_isValid(&out));
     XQ_CHECK(XColor_rgba(&out) == XColor_rgba(&fg));
     XTableWidgetItem_setForeground(item, NULL);
-    XQ_CHECK(!XTableWidgetItem_foreground(item, &out));
+    out = XTableWidgetItem_foreground(item);
+    XQ_CHECK(!XColor_isValid(&out));
 
     /* FontRole：借用指针往返（Qt 为 QFont 值拷贝，本库按借用承载）。 */
     XFont_init(&font);
@@ -253,21 +264,34 @@ XQ_TEST(XTableWidgetItem, convenienceRoles)
      * (0,0) 有效存值、负值清除。 */
     XSize_init(&size, 0, 0);
     XTableWidgetItem_setSizeHint(item, &size);
-    XQ_CHECK(XTableWidgetItem_sizeHint(item, &size));
-    XQ_EQ_I64(size.width, 0);
-    XQ_EQ_I64(size.height, 0);
+    /* [按值返回 2026-11-25] (0,0) 是合法存储值 ⇒ 用 XSize_isValid 判。 */
+    {
+        XSize got = XTableWidgetItem_sizeHint(item);
+        XQ_CHECK(XSize_isValid(&got));
+        XQ_EQ_I64(got.width, 0);
+        XQ_EQ_I64(got.height, 0);
+    }
     XSize_init(&size, -1, 5);
     XTableWidgetItem_setSizeHint(item, &size);
-    XQ_CHECK(!XTableWidgetItem_sizeHint(item, &size));
+    {
+        XSize got = XTableWidgetItem_sizeHint(item);
+        XQ_CHECK(!XSize_isValid(&got));
+    }
     XSize_init(&size, 10, 20);
     XTableWidgetItem_setSizeHint(item, &size);
-    XQ_CHECK(XTableWidgetItem_sizeHint(item, &size));
-    XQ_EQ_I64(size.width, 10);
-    XQ_EQ_I64(size.height, 20);
+    {
+        XSize got = XTableWidgetItem_sizeHint(item);
+        XQ_CHECK(XSize_isValid(&got));
+        XQ_EQ_I64(got.width, 10);
+        XQ_EQ_I64(got.height, 20);
+    }
 
     /* NULL 尺寸等同清除。 */
     XTableWidgetItem_setSizeHint(item, NULL);
-    XQ_CHECK(!XTableWidgetItem_sizeHint(item, &size));
+    {
+        XSize got = XTableWidgetItem_sizeHint(item);
+        XQ_CHECK(!XSize_isValid(&got));
+    }
 
     XClassDelete((XClass*)item);
 }
@@ -477,7 +501,8 @@ XQ_TEST(XTableWidgetItem, serializationRoundTrip)
     XQ_EQ_I64(XTableWidgetItem_flags(dst),
               XItemFlag_ItemIsSelectable | XItemFlag_ItemIsEnabled);
     XQ_EQ_I64(XTableWidgetItem_type(dst), 7);
-    XQ_CHECK(XTableWidgetItem_foreground(dst, &out));
+    out = XTableWidgetItem_foreground(dst);
+    XQ_CHECK(XColor_isValid(&out));
     XQ_CHECK(XColor_rgba(&out) == XColor_rgba(&fg));
     {
         const XVariant* uv = XTableWidgetItem_data(dst,

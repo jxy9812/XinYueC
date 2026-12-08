@@ -669,6 +669,13 @@ static void VXSpinBox_paintEvent(XWidget* self, XEvent* event)
             opt.m_state |= XStyleState_HasFocus;
         if (XWidget_underMouse(self) && XWidget_isEnabled(self))
             opt.m_state |= XStyleState_MouseOver;
+        /* §B3 悬停半步点名（对标 QAbstractSpinBox::initStyleOption 未按下
+         * 时的 `option->activeSubControls = d->hoverControl`，
+         * qabstractspinbox.cpp:1691-1695）：样式层凭它给被悬停的半步叠
+         * innerContrastLine（XCommonStyle.c 的 xcs_drawSpinBox）。按下
+         * （Sunken）时 Qt 走按下分支，样式侧同样先判 Sunken。 */
+        opt.m_hoverSubControl =
+            XAbstractSpinBox_hoverControl((const XAbstractSpinBox*)spin);
         /* frame 对接基类属性（对标 Qt：setFrame(false) 时样式不再绘制
          * 微调框边框；XStyle 按该标志裁剪边框绘制与 EditField 边距）。 */
         opt.m_spinFrame = spin->m_base.m_frame;
@@ -792,13 +799,19 @@ static void VXSpinBox_mouseMoveEvent(XWidget* self, XEvent* event)
                           void (*)(XWidget*, XEvent*))(self, event);
         return;
     }
+    me = (XMouseEvent*)event;
+    pos = XMouseEvent_position(me);
+    /* §B3 悬停子控件：本重载遮蔽了基类的 mouseMove 槽（按住期间的方向
+     * 切换在此），故悬停刷新必须在本入口自己补一次（对标 Qt
+     * QAbstractSpinBox::mouseMoveEvent 的 d->updateHoverControl，
+     * qabstractspinbox.cpp:1334）。 */
+    XAbstractSpinBox_updateHoverControl((XAbstractSpinBox*)spin,
+                                        pos.x, pos.y);
     if (!XAbstractSpinBox_isSpinButtonActive((XAbstractSpinBox*)spin)) {
         XClass_Parent(XWidget, EXWidget_MouseMoveEvent,
                       void (*)(XWidget*, XEvent*))(self, event);
         return;
     }
-    me = (XMouseEvent*)event;
-    pos = XMouseEvent_position(me);
     if (spinbox_hitButton(spin, &pos)) {
         XAbstractSpinBox_spinButtonPress((XAbstractSpinBox*)spin,
                                          spinbox_buttonIsUp(spin, &pos));

@@ -3907,18 +3907,21 @@ static int xpwn_clipBackendFormats(void* ud, int mode,
  *  发射 changed）。本进程写入触发的更新（属主仍为专用窗口）忽略。
  *  定义位于 g_xpwnClipBackend 之后（引用其成员）。 */
 static XClipboardBackend g_xpwnClipBackend = {
-    NULL,                               /* ud（平台用户数据）。 */
-    xpwn_clipBackendText,               /* text */
-    xpwn_clipBackendSetText,            /* setText */
-    xpwn_clipBackendClear,              /* clear */
-    false,                              /* supportsSelection（Win32 无
-                                           PRIMARY 选择区，Selection 模式
-                                           保持进程内语义）。 */
-    XClipboard_backendSelectionRevoked, /* selectionRevoked（反向通知
-                                           入口）。 */
-    xpwn_clipBackendFormats,            /* formats（mime 多格式枚举）。 */
-    xpwn_clipBackendMimeData,           /* mimeData（按格式借用读取）。 */
-    xpwn_clipBackendSetMimeData         /* setMimeData（逐格式写系统板）。 */
+    .ud = NULL,                        /* ud（平台用户数据）。 */
+    .text = xpwn_clipBackendText,      /* text */
+    .setText = xpwn_clipBackendSetText, /* setText */
+    .clear = xpwn_clipBackendClear,    /* clear */
+    .supportsSelection = false,        /* supportsSelection（Win32 无
+                                          PRIMARY 选择区，Selection 模式
+                                          保持进程内语义）。 */
+    .selectionRevoked = XClipboard_backendSelectionRevoked, /* selectionRevoked（反向通知
+                                                             入口）。 */
+    .formats = xpwn_clipBackendFormats, /* formats（mime 多格式枚举）。 */
+    .mimeData = xpwn_clipBackendMimeData, /* mimeData（按格式借用读取）。 */
+    .setMimeData = xpwn_clipBackendSetMimeData, /* setMimeData（逐格式写系统板）。 */
+    /* 尾字段 setIncrTimeoutMs：原位置初始化省略（结构体补零 NULL）。
+     * Win32 无 INCR 语义，留 NULL 为 no-op（见 XClipboard.h 尾字段注释）。 */
+    .setIncrTimeoutMs = NULL
 };
 
 static void xpwn_clipHandleClipboardUpdate(void)
@@ -4499,6 +4502,17 @@ bool XPlatformNativeWindow_setTitle(XWindow* window, const XString* title)
     if (!entry || !entry->m_hwnd) return false;
     xpwn_applyTitle(entry->m_hwnd, title);
     return true;
+}
+
+bool XPlatformNativeWindow_setWindowIconText(XWindow* window,
+                                             const XString* iconText)
+{
+    /* 对标 Qt 6.8：QWidgetPrivate::setWindowIconText_sys 仅在
+       QT_CONFIG(xcb) 下落到平台（qwidget.cpp:6080-6092），Win32 构建
+       没有窗口图标文本通道（任务栏/Alt-Tab 用的是窗口标题）⇒ no-op。 */
+    (void)window;
+    (void)iconText;
+    return false;
 }
 
 bool XPlatformNativeWindow_setIcon(XWindow* window, const XIcon* icon)

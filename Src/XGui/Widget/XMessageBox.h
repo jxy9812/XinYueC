@@ -400,7 +400,11 @@ void XMessageBox_addButton(XMessageBox* self, XAbstractButton* button,
  * @param self 目标对话框。
  * @param text UTF-8 按钮文本；不能为 NULL。
  * @param role 按钮角色。
- * @return 新建按钮借用指针；失败 NULL。
+ * @return 新建按钮指针（**无条件返回**，对标 Qt qmessagebox.cpp:932-938
+ *         的 `return pushButton`）：空文本先按角色补标准文案；角色无
+ *         映射文案时**拒加**（不入盒、不登记、不清自动补 Ok 标志），
+ *         此时按钮对象存活但不在盒中（无父、所有权归调用方，由调用方
+ *         删除）——不是 NULL。self/box/text 为 NULL 时返回 NULL。
  */
 XAbstractButton* XMessageBox_addButton_2(XMessageBox* self,
                                          const char* text, int role);

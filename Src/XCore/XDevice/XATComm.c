@@ -50,7 +50,7 @@ void XATComm_init(XATComm* comm, XIODevice* io)
     XClassGetVtable(comm) = XATComm_class_init();
 
     comm->m_io = io;
-    comm->m_timeoutId = XFD_INVALID;
+    comm->m_timeoutId = XTIMER_INVALID_ID;
     comm->m_operationResult = 0;
     comm->m_operationError = false;
     comm->m_currentOp = 0;
@@ -78,9 +78,9 @@ static void VXATComm_deinit(XATComm* comm)
 {
     if (!comm) return;
 
-    if (comm->m_timeoutId != XFD_INVALID) {
+    if (comm->m_timeoutId != XTIMER_INVALID_ID) {
         XObject_killTimer(&comm->m_base, comm->m_timeoutId);
-        comm->m_timeoutId = XFD_INVALID;
+        comm->m_timeoutId = XTIMER_INVALID_ID;
     }
     if (comm->m_responseBuffer) {
         XClassDelete(comm->m_responseBuffer);
@@ -97,9 +97,9 @@ bool XATComm_sendCommand(XATComm* comm, const char* cmd, int opType, int msecs)
     if (ISNULL(comm, "comm is NULL")) return false;
 
     // 停止当前超时定时器
-    if (comm->m_timeoutId != XFD_INVALID) {
+    if (comm->m_timeoutId != XTIMER_INVALID_ID) {
         XObject_killTimer(&comm->m_base, comm->m_timeoutId);
-        comm->m_timeoutId = XFD_INVALID;
+        comm->m_timeoutId = XTIMER_INVALID_ID;
     }
 
     comm->m_currentOp = opType;
@@ -133,9 +133,9 @@ bool XATComm_sendCommand(XATComm* comm, const char* cmd, int opType, int msecs)
                 comm->m_operationError)
                 break;
         }
-        if (comm->m_timeoutId != XFD_INVALID) {
+        if (comm->m_timeoutId != XTIMER_INVALID_ID) {
             XObject_killTimer(&comm->m_base, comm->m_timeoutId);
-            comm->m_timeoutId = XFD_INVALID;
+            comm->m_timeoutId = XTIMER_INVALID_ID;
         }
         /* 粗粒度定时器事件可能在同步循环到达实际截止时间后才排队；此处
          * 兜底完成一次超时，确保调用方总能收到约定的超时信号。 */
@@ -230,7 +230,7 @@ static void VXATComm_timerEvent(XObject* self, XTimerEvent* event)
     if (!event || comm->m_timeoutId == XFD_INVALID ||
         event->timerId != comm->m_timeoutId)
         return;
-    comm->m_timeoutId = XFD_INVALID;
+    comm->m_timeoutId = XTIMER_INVALID_ID;
 
     comm->m_operationResult = 0;
     int op = comm->m_currentOp;

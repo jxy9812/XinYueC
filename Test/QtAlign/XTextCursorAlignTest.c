@@ -746,6 +746,12 @@ XQ_TEST(XTextCursor, editBlockAndUndoRedoCursor)
     XTextDocument* doc = XTextDocument_create();
     XTextCursor cur;
     XQ_REQUIRE(doc != NULL);
+    /* 本用例下方要观测「markContentsDirty 后脏区可查询」：清掉文档自建
+     * 布局器，走 Qt 的 `if (d->lout)` 不成立分支（有布局器时
+     * markContentsDirty 会通知并复位 docChangeFrom，见
+     * XTextFormatAlignTest.markContentsDirtyNotifiesLayout）。本用例不依赖
+     * 布局几何。 */
+    XTextDocument_setDocumentLayout_ref(doc, NULL);
 
     /* ⑥ 编辑块：两次插入合并一步撤销（探针 P8 steps=1）；信号在块尾按
      * 合并区间发一次（探针 N8 一次 contentsChange）。 */
@@ -909,7 +915,10 @@ XQ_TEST(XTextCursor, probeParitySequence)
     XTextDocument_setPlainText(doc, "");
     XTextCursor_setPosition(&cur, 0, XTextCursorMode_MoveAnchor);
     XTextCursor_insertText(&cur, "\xE4\xB8\xAD\xE6\x96\x87"); /* 中文 */
-    XQ_EQ_I64(XTextDocument_characterCount(doc), 7); /* 6 字节 + 分隔符。 */
+    /* [B7] 公开 characterCount = Qt 的 UTF-16 码元口径：2 码元 + 分隔符
+     * = 3；位置空间仍是 UTF-8 字节 + 分隔符 = 7（characterCountBytes）。 */
+    XQ_EQ_I64(XTextDocument_characterCount(doc), 3);
+    XQ_EQ_I64(XTextDocument_characterCountBytes(doc), 7);
     XTextCursor_setPosition(&cur, 3, XTextCursorMode_MoveAnchor);
     XTextCursor_deletePreviousChar(&cur); /* 回退一个码点（3 字节）。 */
     XQ_EQ_I64(XTextCursor_position(&cur), 0);
@@ -987,6 +996,169 @@ XQ_TEST(XTextCursor, valueSemantics)
     XQ_EQ_I64(XTextCursor_blockNumber(&b), 0);
     XTextCursor_deinit(&b);
     XTextFormat_deinit(&bold);
+    XClassDelete((XClass*)doc);
+}
+
+/* ==================== ⑬ 位置查询族 atStart/atEnd/atBlockStart/
+ *    atBlockEnd/positionInBlock（Qt 6.8.0 offscreen 探针逐值对拍） === */
+
+XQ_TEST(XTextCursor, positionQueryFamily)
+{
+    XTextDocument* doc = XTextDocument_create();
+    XTextCursor cur;
+    XTextCursor nullcur;
+    XQ_REQUIRE(doc != NULL);
+
+    /* --- 单块 "abc"：p0 start, p3 end(块尾), 块内偏移=位置 --- */
+    XTextDocument_setPlainText(doc, "abc");
+    XTextCursor_init(&cur, doc);
+    XQ_CHECK(XTextCursor_atStart(&cur));       /* p0 */
+    XQ_CHECK(!XTextCursor_atEnd(&cur));
+    XQ_CHECK(XTextCursor_atBlockStart(&cur));
+    XQ_CHECK(!XTextCursor_atBlockEnd(&cur));
+    XQ_EQ_I64(XTextCursor_positionInBlock(&cur), 0);
+    XTextCursor_setPosition(&cur, 3, XTextCursorMode_MoveAnchor);
+    XQ_CHECK(!XTextCursor_atStart(&cur));
+    XQ_CHECK(XTextCursor_atEnd(&cur));         /* p3 = charCountBytes-1 */
+    XQ_CHECK(XTextCursor_atBlockEnd(&cur));    /* 末块分隔符位 */
+    XQ_CHECK(!XTextCursor_atBlockStart(&cur));
+    XQ_EQ_I64(XTextCursor_positionInBlock(&cur), 3);
+    XTextCursor_setPosition(&cur, 1, XTextCursorMode_MoveAnchor);
+    XQ_CHECK(!XTextCursor_atStart(&cur));
+    XQ_CHECK(!XTextCursor_atEnd(&cur));
+    XQ_CHECK(!XTextCursor_atBlockStart(&cur));
+    XQ_CHECK(!XTextCursor_atBlockEnd(&cur));
+    XQ_EQ_I64(XTextCursor_positionInBlock(&cur), 1);
+
+    /* --- 多块 "a\nb"：探针 p0 bs=1/p1 be=1/p2 bs=1/p3 be=1 --- */
+    XTextDocument_setPlainText(doc, "a\nb");
+    XTextCursor_setPosition(&cur, 0, XTextCursorMode_MoveAnchor);
+    XQ_CHECK(XTextCursor_atStart(&cur));
+    XQ_CHECK(XTextCursor_atBlockStart(&cur));
+    XQ_CHECK(!XTextCursor_atBlockEnd(&cur));
+    XQ_EQ_I64(XTextCursor_positionInBlock(&cur), 0);
+    XTextCursor_setPosition(&cur, 1, XTextCursorMode_MoveAnchor);
+    XQ_CHECK(XTextCursor_atBlockEnd(&cur));    /* 块 0 分隔符位 */
+    XQ_CHECK(!XTextCursor_atBlockStart(&cur));
+    XQ_EQ_I64(XTextCursor_positionInBlock(&cur), 1);
+    XTextCursor_setPosition(&cur, 2, XTextCursorMode_MoveAnchor);
+    XQ_CHECK(XTextCursor_atBlockStart(&cur));  /* 块 1 块首 */
+    XQ_CHECK(!XTextCursor_atBlockEnd(&cur));
+    XQ_EQ_I64(XTextCursor_positionInBlock(&cur), 0);
+    XTextCursor_setPosition(&cur, 3, XTextCursorMode_MoveAnchor);
+    XQ_CHECK(XTextCursor_atEnd(&cur));
+    XQ_CHECK(XTextCursor_atBlockEnd(&cur));
+    XQ_EQ_I64(XTextCursor_positionInBlock(&cur), 1);
+
+    /* --- 空文档：探针 p0 s=1/e=1/bs=1/be=1/pib=0 --- */
+    XTextDocument_setPlainText(doc, "");
+    XTextCursor_setPosition(&cur, 0, XTextCursorMode_MoveAnchor);
+    XQ_CHECK(XTextCursor_atStart(&cur));
+    XQ_CHECK(XTextCursor_atEnd(&cur));
+    XQ_CHECK(XTextCursor_atBlockStart(&cur));
+    XQ_CHECK(XTextCursor_atBlockEnd(&cur));
+    XQ_EQ_I64(XTextCursor_positionInBlock(&cur), 0);
+
+    /* --- UTF-16 口径：中文 positionInBlock（探针 zhong 同形）---
+       文档 "中文" 字节空间 0..6（每字 3 字节），码元位置 0/1/2。 */
+    XTextDocument_setPlainText(doc, "\xE4\xB8\xAD\xE6\x96\x87");
+    XTextCursor_setPosition(&cur, 0, XTextCursorMode_MoveAnchor);
+    XQ_EQ_I64(XTextCursor_positionInBlock(&cur), 0);
+    XTextCursor_setPosition(&cur, 3, XTextCursorMode_MoveAnchor); /* 第 2 字起 */
+    XQ_EQ_I64(XTextCursor_positionInBlock(&cur), 1);
+    XTextCursor_setPosition(&cur, 6, XTextCursorMode_MoveAnchor); /* 文档尾 */
+    XQ_CHECK(XTextCursor_atEnd(&cur));
+    XQ_EQ_I64(XTextCursor_positionInBlock(&cur), 2);
+
+    /* emoji "😀"（4 字节 UTF-8 = 代理对 2 码元）：文档尾 pib=2。 */
+    XTextDocument_setPlainText(doc, "\xF0\x9F\x98\x80");
+    XTextCursor_setPosition(&cur, 0, XTextCursorMode_MoveAnchor);
+    XQ_EQ_I64(XTextCursor_positionInBlock(&cur), 0);
+    XTextCursor_setPosition(&cur, 4, XTextCursorMode_MoveAnchor); /* 文档尾 */
+    XQ_CHECK(XTextCursor_atEnd(&cur));
+    XQ_EQ_I64(XTextCursor_positionInBlock(&cur), 2);
+
+    /* "a😀b"：字节 0/1/5/6，码元位置 0/1/3/4（探针 azh 同形）。 */
+    XTextDocument_setPlainText(doc, "a\xF0\x9F\x98\x80" "b");
+    XTextCursor_setPosition(&cur, 1, XTextCursorMode_MoveAnchor);
+    XQ_EQ_I64(XTextCursor_positionInBlock(&cur), 1);
+    XTextCursor_setPosition(&cur, 5, XTextCursorMode_MoveAnchor); /* 'b' 起 */
+    XQ_EQ_I64(XTextCursor_positionInBlock(&cur), 3);
+    XTextCursor_setPosition(&cur, 6, XTextCursorMode_MoveAnchor); /* 文档尾 */
+    XQ_CHECK(XTextCursor_atEnd(&cur));
+    XQ_EQ_I64(XTextCursor_positionInBlock(&cur), 4);
+
+    /* --- null 光标：探针 null s=0/e=0/bs=0/be=0/pib=0/pos=-1 --- */
+    XTextCursor_init(&nullcur, NULL);
+    XQ_CHECK(!XTextCursor_atStart(&nullcur));
+    XQ_CHECK(!XTextCursor_atEnd(&nullcur));
+    XQ_CHECK(!XTextCursor_atBlockStart(&nullcur));
+    XQ_CHECK(!XTextCursor_atBlockEnd(&nullcur));
+    XQ_EQ_I64(XTextCursor_positionInBlock(&nullcur), 0);
+    XTextCursor_deinit(&nullcur);
+
+    XTextCursor_deinit(&cur);
+    XClassDelete((XClass*)doc);
+}
+
+/** @brief defaultCursorMoveStyle 在 LTR 选区折叠中生效（state-only 复核根修）。
+ *  @details Qt qtextcursor.cpp:386-389/:509-512：MoveAnchor+有选区时
+ *           Left/Right 的折叠方向由 visualMovement 决定，且**LTR 下亦有别**
+ *           （本机 Qt 6.8.3 offscreen 探针：文本 "abc"、pos 1→3 KeepAnchor、
+ *           Left+MoveAnchor：Logical=1 / Visual=3；Right 反向）：
+ *           - Left  : Logical→min(pos,anchor)，Visual→max(pos,anchor)；
+ *           - Right : Logical→max(pos,anchor)，Visual→min(pos,anchor)。
+ *           修前 X 恒按 Logical 折叠，Visual 风格设了没反应 ⇒ 死属性。
+ *           缺省 Logical 口径不变（既有 movePositionAllOps 全绿）。
+ */
+XQ_TEST(XTextCursor, defaultCursorMoveStyleAffectsLtrSelectionFold)
+{
+    XTextDocument* doc = XTextDocument_create();
+    XTextCursor cur;
+    XQ_REQUIRE(doc != NULL);
+    XTextDocument_setPlainText(doc, "abc");
+    XTextCursor_init(&cur, doc);
+
+    /* 选区 pos=1 anchor=3（与探针同形）。 */
+    XTextCursor_setPosition(&cur, 1, XTextCursorMode_MoveAnchor);
+    XTextCursor_setPosition(&cur, 3, XTextCursorMode_KeepAnchor);
+    XQ_EQ_I64(XTextCursor_position(&cur), 3);
+    XQ_EQ_I64(XTextCursor_anchor(&cur), 1);
+
+    /* 缺省 Logical：Left 折叠到左端 1。 */
+    XTextDocument_setDefaultCursorMoveStyle(doc, 0);
+    XQ_CHECK(XTextCursor_movePosition(&cur, XTextCursorMove_Left,
+                                      XTextCursorMode_MoveAnchor, 1));
+    XQ_EQ_I64(XTextCursor_position(&cur), 1);
+
+    /* Visual：Left 折叠到右端 3（修前会得到 1 ⇒ 红）。position 本就=3，
+     * 故 moved=false（Qt setPosition 同口径），但 MoveAnchor 仍折叠 anchor。 */
+    XTextCursor_setPosition(&cur, 1, XTextCursorMode_MoveAnchor);
+    XTextCursor_setPosition(&cur, 3, XTextCursorMode_KeepAnchor);
+    XTextDocument_setDefaultCursorMoveStyle(doc, 1);
+    XQ_CHECK(!XTextCursor_movePosition(&cur, XTextCursorMove_Left,
+                                       XTextCursorMode_MoveAnchor, 1));
+    XQ_EQ_I64(XTextCursor_position(&cur), 3);
+    XQ_EQ_I64(XTextCursor_anchor(&cur), 3);  /* 选区折叠（探针 pos=3 anchor=3） */
+
+    /* Visual：Right 折叠到左端 1（反方向，与 Qt :509 同口径）。 */
+    XTextCursor_setPosition(&cur, 1, XTextCursorMode_MoveAnchor);
+    XTextCursor_setPosition(&cur, 3, XTextCursorMode_KeepAnchor);
+    XQ_CHECK(XTextCursor_movePosition(&cur, XTextCursorMove_Right,
+                                      XTextCursorMode_MoveAnchor, 1));
+    XQ_EQ_I64(XTextCursor_position(&cur), 1);
+
+    /* Logical：Right 折叠到右端 3（缺省口径保持）。position 本就=3 ⇒
+     * moved=false，但 anchor 折叠到右端。 */
+    XTextDocument_setDefaultCursorMoveStyle(doc, 0);
+    XTextCursor_setPosition(&cur, 1, XTextCursorMode_MoveAnchor);
+    XTextCursor_setPosition(&cur, 3, XTextCursorMode_KeepAnchor);
+    XQ_CHECK(!XTextCursor_movePosition(&cur, XTextCursorMove_Right,
+                                       XTextCursorMode_MoveAnchor, 1));
+    XQ_EQ_I64(XTextCursor_position(&cur), 3);
+    XQ_EQ_I64(XTextCursor_anchor(&cur), 3);
+
+    XTextCursor_deinit(&cur);
     XClassDelete((XClass*)doc);
 }
 

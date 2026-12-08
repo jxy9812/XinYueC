@@ -1593,6 +1593,11 @@ int demo_page_advanced_autotest(XWidget* page)
         ADV_EXPECT(XShortcut_context(s_adv.shortcut) ==
                    XShortcutContext_ApplicationShortcut,
                    "XShortcut 上下文为应用级（全局快捷键）");
+        /* [2026-11-28 shortcut-context] Qt 6.8 correctWidgetContext 先判
+         * 活动窗口（qshortcut_widgets.cpp:103-104）再判锚控件可见
+         * （:106-123）⇒ 无 WM 的离屏/嵌入式宿主上 autotest 要显式激活页
+         * 所在顶层窗口，match 才可达（真实桌面由 WM 激活，产品行为不变）。 */
+        XWidget_activateWindow(XWidget_topLevelWidget((XWidget*)s_adv.page));
         ADV_EXPECT(XShortcut_match(XKey_T,
                                    XShortcutContext_ApplicationShortcut,
                                    (XWidget*)s_adv.page) == s_adv.shortcut,
@@ -1819,6 +1824,49 @@ int demo_page_advanced_autotest(XWidget* page)
                     /* 复位：回归停靠（随主窗级联销毁，不留顶层实例）。 */
                     if (XDockWidget_isFloating(dockRight))
                         XDockWidget_setFloating(dockRight, false);
+                }
+            }
+
+            /* ---- 7c. 自定义标题条替换（Qt 6.8 QDockWidget::
+             *      setTitleBarWidget → QDockWidgetLayout::setWidgetForRole，
+             *      qdockwidget.cpp:1837-1846 / 408-425：旧条 `hide()` +
+             *      removeWidget（**只删布局项、不动父链**）⇒ 旧条仍是面板
+             *      子控件、只是隐藏；新条 addChildWidget+show 接管条区。
+             *      生命周期纪律：条一律**堆**对象——堆条由 dock 接管，替换
+             *      下来的旧条与当前条都随面板析构级联释放（本框架按
+             *      Class_IsHeap 分流，XObject.c:125-128）；栈条是 X 扩展
+             *      （Qt 没有栈上 QWidget），替换/析构时自动摘父链归还调用
+             *      方，不要指望面板替你释放。 ---- */
+            if (dockLeft) {
+                XWidget* barA = XWidget_create(NULL, 0);
+                XWidget* barB = XWidget_create(NULL, 0);
+                ADV_EXPECT(barA && barB, "自定义标题条（堆对象）创建");
+                if (barA && barB) {
+                    XDockWidget_setTitleBarWidget(dockLeft, barA);
+                    ADV_EXPECT(XDockWidget_titleBarWidget(dockLeft) == barA &&
+                               XWidget_parentWidget(barA) ==
+                                   (XWidget*)dockLeft &&
+                               !XWidget_isHidden(barA),
+                               "自定义标题条挂载为面板子控件并显示（Qt 同）");
+                    XDockWidget_setTitleBarWidget(dockLeft, barB);
+                    ADV_EXPECT(XWidget_parentWidget(barA) ==
+                                   (XWidget*)dockLeft &&
+                               XWidget_isHidden(barA),
+                               "替换后旧标题条仍 parent 在面板且隐藏（Qt 同）");
+                    ADV_EXPECT(XDockWidget_titleBarWidget(dockLeft) == barB &&
+                               XWidget_parentWidget(barB) ==
+                                   (XWidget*)dockLeft &&
+                               !XWidget_isHidden(barB),
+                               "新标题条接管面板标题条区（Qt 同）");
+                    /* 恢复内置标题条：当前条同样隐藏留子链。两条都是面板
+                     * 子控件 ⇒ 随下方 XClassDelete(win) 级联释放，不单删、
+                     * 不留顶层（本页 autotest 的泄漏/ASan 纪律）。 */
+                    XDockWidget_setTitleBarWidget(dockLeft, NULL);
+                    ADV_EXPECT(XDockWidget_titleBarWidget(dockLeft) == NULL &&
+                               XWidget_parentWidget(barB) ==
+                                   (XWidget*)dockLeft &&
+                               XWidget_isHidden(barB),
+                               "摘除自定义标题条：当前条隐藏留子链（Qt 同）");
                 }
             }
 

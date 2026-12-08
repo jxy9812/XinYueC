@@ -777,10 +777,42 @@ XImage* XImage_create_ex(XMemoryType memory)
 
 void XImage_init(XImage* self)
 {
+    XMemory* memory = NULL;
+    bool isHeap = false;
+    bool wasInitialized;
     if (ISNULL(self, "XImage")) return;
+    /* 【归属位保全，2026-11-18 B4 批根修】对标 XPixmap_init 的同款实现
+       （XPixmap.c:252-272）：目标若**已经是一个本类已初始化对象**（虚表
+       精确等于 XImage 虚表），保留它的堆壳归属位（m_is_heap）与内存方法
+       （m_memory）——XImage_init 是「就地重置」语义，**不应改变「谁负责
+       释放这个壳」**。
+       旧实现整块 XMemset 把两者一起抹掉 ⇒ 任何「在调用方对象上重置数据」
+       的转换（XPixmap_toImage，XPixmap.c:756-767：XClassDeinit(out) →
+       XImage_init(out) → XClassCopy）都会把**堆** XImage 的归属位清零 ⇒
+       调用方随后的 XClassDelete 只析构、**不释放堆壳**
+       （XClass.c:42-43 的 `if (!is_heap) return;`）⇒ **每次转换净漏
+       40 字节**（sizeof(XImage)=32，glibc malloc_usable_size(32)=40；
+       B3 批实测「~40B/次」逐字节吻合，实测第二轮 100 次 +4000）。
+       危害面：XFileDialog 的 List 视图每对话框 2 枚图标即被打成 16 个
+       [LEAK]（图标接入被这条泄漏直接卡死）。
+       判据取「虚表身份」：全新栈对象/未初始化存储的虚表是垃圾 ⇒ 不匹配 ⇒
+       照旧整块清零（归属位归 0）；与框架既有 xvariant_isInited
+       （XVariant.c:85-93）、XPixmap_isInitializedObject（XPixmap.c:61-65）
+       同型判据。 */
+    wasInitialized = (XClassGetVtable(self) == XImage_class_init());
+    if (wasInitialized)
+    {
+        memory = Class_Memory(self);
+        isHeap = Class_IsHeap(self) != 0;
+    }
     XMemset(self, 0, sizeof(XImage));
     XClass_init((XClass*)self);
     XClassSetVtable(self, XImage);
+    if (wasInitialized)
+    {
+        if (memory) Class_Memory(self) = memory;
+        Class_IsHeap(self) = isHeap;
+    }
 }
 
 void XImage_init_ex(XImage* self, int width, int height, XImageFormat format)
@@ -849,24 +881,20 @@ int XImage_height(const XImage* self)
     return (self && self->m_data) ? self->m_data->m_height : 0;
 }
 
-void XImage_size(const XImage* self, XSize* out)
+XSize XImage_size(const XImage* self)
 {
-    if (out)
-    {
-        out->width = XImage_width(self);
-        out->height = XImage_height(self);
-    }
+    /* [按值返回 2026-11-25] 原 void(self, XSize* out)：逐值不变。 */
+    XSize out;
+    XSize_init(&out, XImage_width(self), XImage_height(self));
+    return out;
 }
 
-void XImage_rect(const XImage* self, XRect* out)
+XRect XImage_rect(const XImage* self)
 {
-    if (out)
-    {
-        out->x = 0;
-        out->y = 0;
-        out->width = XImage_width(self);
-        out->height = XImage_height(self);
-    }
+    /* [按值返回 2026-11-25] 原 void(self, XRect* out)：原点恒 (0,0)。 */
+    XRect out;
+    XRect_init(&out, 0, 0, XImage_width(self), XImage_height(self));
+    return out;
 }
 
 bool XImage_equals(const XImage* left, const XImage* right)
@@ -4142,9 +4170,13 @@ void XImage_copyRect(const XImage* self, const XRect* rect, XImage* out)
     if (out == self)
     {
         XImage temp;
+        bool wasHeap = Class_IsHeap(out);
+        XMemory* mem = Class_Memory(out);
         XImage_init(&temp);
         XImage_copyRect(self, rect, &temp);
         XClassMove(out, &temp);
+        Class_Memory(out) = mem;
+        Set_Class_IsHeap(out, wasHeap);
         return;
     }
     int w = self->m_data->m_width, h = self->m_data->m_height;
@@ -4166,8 +4198,18 @@ void XImage_copyRect(const XImage* self, const XRect* rect, XImage* out)
         XClassDeinit(out);
         return;
     }
-    XClassDeinit(out);
-    XImage_init_ex(out, rw, rh, self->m_data->m_format);
+    {
+        /* 保留调用方的堆所有权位与内存方法：XImage_init_ex 内的 XClass_init
+         * 会把 m_is_heap 置 0，XClassDelete 于是只析构不释放堆壳（40 字节/份
+         * 泄漏；B2 Markdown 图片落盘实测）。copyRect 是值拷贝语义，不得改变
+         * out 的分配归属。 */
+        bool outWasHeap = Class_IsHeap(out);
+        XMemory* outMemory = Class_Memory(out);
+        XClassDeinit(out);
+        XImage_init_ex(out, rw, rh, self->m_data->m_format);
+        Class_Memory(out) = outMemory;
+        Set_Class_IsHeap(out, outWasHeap);
+    }
     if (!out->m_data) return;
     XImageData_copyMetadata(out->m_data, self->m_data);
     if (self->m_data->m_colorCount > 0 && self->m_data->m_colorTable)
@@ -5389,18 +5431,19 @@ float XImage_devicePixelRatio(const XImage* self)
     return (self && self->m_data) ? self->m_data->m_devicePixelRatio : 1.0f;
 }
 
-void XImage_deviceIndependentSize(const XImage* self, XSizeF* out)
+XSizeF XImage_deviceIndependentSize(const XImage* self)
 {
+    /* [按值返回 2026-11-25] 原 void(self, XSizeF* out)：NULL/空图像 ⇒ (0,0)；
+     * 返回类型是 XSizeF（浮点）不是 XSize，逐值不变。 */
+    XSizeF out;
     float ratio;
-    if (!out) return;
-    if (!self || !self->m_data) {
-        out->width = 0.0f;
-        out->height = 0.0f;
-        return;
-    }
+    out.width = 0.0f;
+    out.height = 0.0f;
+    if (!self || !self->m_data) return out;
     ratio = self->m_data->m_devicePixelRatio;
-    out->width = (float)self->m_data->m_width / ratio;
-    out->height = (float)self->m_data->m_height / ratio;
+    out.width = (float)self->m_data->m_width / ratio;
+    out.height = (float)self->m_data->m_height / ratio;
+    return out;
 }
 
 void XImage_setDevicePixelRatio(XImage* self, float scaleFactor)
@@ -5412,13 +5455,13 @@ void XImage_setDevicePixelRatio(XImage* self, float scaleFactor)
     self->m_data->m_devicePixelRatio = scaleFactor;
 }
 
-void XImage_offset(const XImage* self, XPoint* out)
+XPoint XImage_offset(const XImage* self)
 {
-    if (out)
-    {
-        out->x = (self && self->m_data) ? self->m_data->m_offsetX : 0;
-        out->y = (self && self->m_data) ? self->m_data->m_offsetY : 0;
-    }
+    /* [按值返回 2026-11-25] 原 void(self, XPoint* out)：NULL/无数据 ⇒ (0,0)。 */
+    XPoint out;
+    out.x = (self && self->m_data) ? self->m_data->m_offsetX : 0;
+    out.y = (self && self->m_data) ? self->m_data->m_offsetY : 0;
+    return out;
 }
 
 XVariant* XImage_toVariant(const XImage* self)

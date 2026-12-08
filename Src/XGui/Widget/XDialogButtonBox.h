@@ -149,6 +149,23 @@ typedef struct XDialogButtonBox
     int m_layoutPolicy;       /**< 显式覆盖的布局策略（XDialogButtonBoxLayout
                                  值；仅 m_layoutPolicyExplicit 为真时有效）。
                                  int 全域记录原值，无截断（复核 P3-2）。 */
+    /** @note  **不设"发射中按钮"字段**（2026-11-27 偏差收口）：旧
+     *         m_dispatchingButton 让 clear() 对发射中的按钮走 deleteLater，
+     *         与 Qt 的单一 `delete button` 路径（qdialogbuttonbox.cpp:642-657，:653 是 `delete button`，
+     *         无 deleteLater、无发射态判断）不符，已删除。clear() 现在对
+     *         全部按钮一律立即释放；clicked 槽内自删的安全性由发射方
+     *         承担（Qt 用 QPointer 守卫，本框架的点击收尾路径其后不访问
+     *         self，见 XDialogButtonBox.c 的 clear() 注）。桥接对象的
+     *         派发态标记落在 XDBBridge::m_inDispatch（.c 内私有）。 */
+    /* ---- 尾部追加（2026-12-04 SP-01 hiddenButtons 层） ---- */
+    XVector* m_hidden;         /**< 隐藏成员表（拥有）：元素为 .c 内私有
+                                    XDBHiddenButton（按钮/桥/角色/标准值）；
+                                    Hide 时从四张平行表摘出记入本表，Show 时
+                                    按原角色放回。对标 Qt
+                                    QDialogButtonBoxPrivate::hiddenButtons
+                                    （qdialogbuttonbox.cpp:706/:925-932）。 */
+    int m_suppressHideTrack;   /**< 隐藏跟踪抑制计数（clear/deinit 摘表/删按钮
+                                    期间自增，防止 Hide/Show 事件重入跟踪）。 */
 } XDialogButtonBox;
 
 /* ==================== 生命周期 ==================== */
@@ -348,8 +365,13 @@ void XDialogButtonBox_removeButton(XDialogButtonBox* self,
  * @details    对标 QDialogButtonBox::clear（qdialogbuttonbox.cpp:642-657）：
  *             **删除盒内全部按钮**（标准按钮与 addButton 登记的用户按钮
  *             一并删除，本机 Qt 6.8.3 实测 clear 后 QPointer 变空），并清
- *             空标准按钮掩码与角色登记。删除走延迟销毁（clicked 是 Direct
- *             发射链，槽内调 clear 时按钮仍在自身 clicked 帧内）。
+ *             空标准按钮掩码与角色登记。
+ *             **单一释放路径**（Qt 同口径，qdialogbuttonbox.cpp:642-657 的
+ *             循环体只有 :653 一句 `delete button`）：全部按钮一律**立即**
+ *             删除，不区分是否正处于自身 clicked 发射帧、不排事件——clear
+ *             返回时按钮已释放、成员表已空。发射中自删的安全性由发射方保证
+ *             （Qt 的 QPointer 守卫，qabstractbutton.cpp:377-389 /
+ *             qdialogbuttonbox.cpp:879-884）。
  * @warning    与 removeButton 不同：clear 之后**调用方不得再释放**这些
  *             按钮（所有权在盒）。
  * @param      self 目标控件指针；传入 NULL 时函数不执行任何操作。

@@ -170,7 +170,8 @@ static bool fcbws_snapshotHas(const char* family)
  * 实测：逐族版使 XIconTheme 四个用例从 [INIT] 变 [LEAK]）。故复算用
  * 「每个用例一次全量枚举 + 查表」，与实现同生产方式。 */
 
-/** @brief 书写系统 → FC_LANG 语言标签（Qt languageForWritingSystem 抄录）。 */
+/** @brief 书写系统 → FC_LANG 语言标签（Qt languageForWritingSystem 抄录，
+ *         全量 0..33；qfontconfigdatabase.cpp:264-300）。 */
 static const char* fcbws_fontconfigLang(int system)
 {
     switch (system) {
@@ -180,22 +181,39 @@ static const char* fcbws_fontconfigLang(int system)
     case (int)XFontComboBoxWritingSystem_Armenian: return "hy";
     case (int)XFontComboBoxWritingSystem_Hebrew: return "he";
     case (int)XFontComboBoxWritingSystem_Arabic: return "ar";
+    case (int)XFontComboBoxWritingSystem_Syriac: return "syr";
+    case (int)XFontComboBoxWritingSystem_Thaana: return "div";
     case (int)XFontComboBoxWritingSystem_Devanagari: return "hi";
     case (int)XFontComboBoxWritingSystem_Bengali: return "bn";
+    case (int)XFontComboBoxWritingSystem_Gurmukhi: return "pa";
+    case (int)XFontComboBoxWritingSystem_Gujarati: return "gu";
+    case (int)XFontComboBoxWritingSystem_Oriya: return "or";
     case (int)XFontComboBoxWritingSystem_Tamil: return "ta";
+    case (int)XFontComboBoxWritingSystem_Telugu: return "te";
+    case (int)XFontComboBoxWritingSystem_Kannada: return "kn";
+    case (int)XFontComboBoxWritingSystem_Malayalam: return "ml";
+    case (int)XFontComboBoxWritingSystem_Sinhala: return "si";
     case (int)XFontComboBoxWritingSystem_Thai: return "th";
+    case (int)XFontComboBoxWritingSystem_Lao: return "lo";
+    case (int)XFontComboBoxWritingSystem_Tibetan: return "bo";
+    case (int)XFontComboBoxWritingSystem_Myanmar: return "my";
+    case (int)XFontComboBoxWritingSystem_Georgian: return "ka";
+    case (int)XFontComboBoxWritingSystem_Khmer: return "km";
     case (int)XFontComboBoxWritingSystem_SimplifiedChinese: return "zh-cn";
     case (int)XFontComboBoxWritingSystem_TraditionalChinese: return "zh-tw";
     case (int)XFontComboBoxWritingSystem_Japanese: return "ja";
     case (int)XFontComboBoxWritingSystem_Korean: return "ko";
     case (int)XFontComboBoxWritingSystem_Vietnamese: return "vi";
+    case (int)XFontComboBoxWritingSystem_Ogham: return "sga";
+    case (int)XFontComboBoxWritingSystem_Runic: return "non";
+    case (int)XFontComboBoxWritingSystem_Nko: return "man";
     default: return NULL;
     }
 }
 
 /** @brief Qt `languageForWritingSystem[]` 的全量表项（Other 判定用）。
  * @note  必须是**全量**非空项（qfontconfigdatabase.cpp:264-300），不能只列
- *        本类枚举的 15 个成员——Qt 的判定循环是全表（:442-455），按子集判
+ *        本类旧枚举的 15 个成员——Qt 的判定循环是全表（:442-455），按子集判
  *        会把只有 Malayalam/Kannada/Lao/Tibetan 等标签的族误算进 Other
  *        （本机实测差 24 族）。 */
 static const char* const kFcbwsKnownLangs[] = {
@@ -210,7 +228,9 @@ typedef struct fcbws_FcCacheEntry
 {
     char m_family[128];
     bool m_other;                        /**< langset 无任何已知语言。 */
-    bool m_system[32];                   /**< 支持位：按 Qt 语言表逐项判。 */
+    bool m_system[64];                   /**< 支持位：按 Qt 语言表逐项判
+                                          *   （Qt 全集 0..33，Runic(32)/
+                                          *   Nko(33) 超出旧 32 槽）。 */
 } fcbws_FcCacheEntry;
 
 static fcbws_FcCacheEntry s_fcCache[XFCBWS_FC_MAX];
@@ -262,7 +282,8 @@ static void fcbws_fcCacheBuild(void)
             e->m_other = true; /* 无 FC_LANG 的 face ⇒ Other（Qt 同）。 */
             continue;
         }
-        for (j = 1; j < 32; ++j) {
+        for (j = 1;
+             j < (int)XFontComboBoxWritingSystem_WritingSystemsCount; ++j) {
             const char* lang = fcbws_fontconfigLang(j);
             if (!lang) continue;
             if (FcLangSetHasLang(langset, (const FcChar8*)lang) !=
@@ -292,7 +313,11 @@ static bool fcbws_cacheSupports(const char* family, int system)
         if (XStrcmp(s_fcCache[i].m_family, family) != 0) continue;
         if (system == (int)XFontComboBoxWritingSystem_Symbol)
             return s_fcCache[i].m_other;
-        if (system < 0 || system >= 32) return false;
+        /* Qt 全集 0..33（qfontdatabase.h:22-63）：缓存槽 64 位。 */
+        if (system < 0 ||
+            system >= (int)(sizeof(s_fcCache[i].m_system) /
+                            sizeof(s_fcCache[i].m_system[0])))
+            return false;
         return s_fcCache[i].m_system[system];
     }
     return false;
@@ -310,9 +335,10 @@ static bool fcbws_cacheSupports(const char* family, int system)
  * ③ 判定原语：轮廓 face 走 LoadOutlineGlyph 槽（FT 槽
  *    FT_Get_Char_Index==0 ⇒ false，渲染同源）；位图 face 走
  *    LoadBitmapGlyph 槽（out=NULL 纯 dsc 查询，cmap 查找失败即 false）；
- * ④ Symbol=Other：自有 face 全受理系统不中（fc Other 的子集级近似）。 */
+ * ④ Symbol=Other：自有 face 在 33 个系统上全不中（fc Other 的子集级
+ *    近似；Qt 全集 0..33）。 */
 
-/** @brief 书写系统 → 代表探测码位（与实现同一份抄录，逐值对齐 Qt）。 */
+/** @brief 书写系统 → 代表探测码位（与实现同一份抄录，Qt 全集 0..33）。 */
 static uint32_t fcbws_scriptSample(int system)
 {
     switch (system) {
@@ -322,15 +348,32 @@ static uint32_t fcbws_scriptSample(int system)
     case (int)XFontComboBoxWritingSystem_Armenian: return 0x0531u;
     case (int)XFontComboBoxWritingSystem_Hebrew: return 0x05D0u;
     case (int)XFontComboBoxWritingSystem_Arabic: return 0x0627u;
+    case (int)XFontComboBoxWritingSystem_Syriac: return 0x0710u;
+    case (int)XFontComboBoxWritingSystem_Thaana: return 0x0780u;
     case (int)XFontComboBoxWritingSystem_Devanagari: return 0x0905u;
     case (int)XFontComboBoxWritingSystem_Bengali: return 0x0985u;
+    case (int)XFontComboBoxWritingSystem_Gurmukhi: return 0x0A05u;
+    case (int)XFontComboBoxWritingSystem_Gujarati: return 0x0A85u;
+    case (int)XFontComboBoxWritingSystem_Oriya: return 0x0B05u;
     case (int)XFontComboBoxWritingSystem_Tamil: return 0x0B85u;
+    case (int)XFontComboBoxWritingSystem_Telugu: return 0x0C05u;
+    case (int)XFontComboBoxWritingSystem_Kannada: return 0x0C85u;
+    case (int)XFontComboBoxWritingSystem_Malayalam: return 0x0D05u;
+    case (int)XFontComboBoxWritingSystem_Sinhala: return 0x0D85u;
     case (int)XFontComboBoxWritingSystem_Thai: return 0x0E01u;
+    case (int)XFontComboBoxWritingSystem_Lao: return 0x0E81u;
+    case (int)XFontComboBoxWritingSystem_Tibetan: return 0x0F40u;
+    case (int)XFontComboBoxWritingSystem_Myanmar: return 0x1000u;
+    case (int)XFontComboBoxWritingSystem_Georgian: return 0x10D0u;
+    case (int)XFontComboBoxWritingSystem_Khmer: return 0x1780u;
     case (int)XFontComboBoxWritingSystem_SimplifiedChinese: return 0x4E2Du;
     case (int)XFontComboBoxWritingSystem_TraditionalChinese: return 0x6F22u;
     case (int)XFontComboBoxWritingSystem_Japanese: return 0x3042u;
     case (int)XFontComboBoxWritingSystem_Korean: return 0xAC00u;
     case (int)XFontComboBoxWritingSystem_Vietnamese: return 0x1EA0u;
+    case (int)XFontComboBoxWritingSystem_Ogham: return 0x1681u;
+    case (int)XFontComboBoxWritingSystem_Runic: return 0x16A0u;
+    case (int)XFontComboBoxWritingSystem_Nko: return 0x07CAu;
     default: return 0u;
     }
 }
@@ -389,7 +432,9 @@ static bool fcbws_degradedFamilySupports(const char* family, int system)
              * （fc 档「langset 无任何已知语言」的子集级近似）。 */
             int j;
             bool anyKnown = false;
-            for (j = 1; j < 32 && !anyKnown; ++j) {
+            for (j = 1;
+                 j < (int)XFontComboBoxWritingSystem_WritingSystemsCount &&
+                 !anyKnown; ++j) {
                 uint32_t cp = fcbws_scriptSample(j);
                 if (cp && fcbws_glyphPresent(face, &font, cp))
                     anyKnown = true;
@@ -435,13 +480,41 @@ static bool fcbws_expectedAllowed(const char* family, int system)
 
 XQ_TEST(XFontComboBox, writingSystemFiltersRebuildList)
 {
+    /* Qt 全集 0..33（qfontdatabase.h:22-63），Any 之外每条都过一遍。 */
     static const int systems[] = {
         (int)XFontComboBoxWritingSystem_Latin,
+        (int)XFontComboBoxWritingSystem_Greek,
         (int)XFontComboBoxWritingSystem_Cyrillic,
+        (int)XFontComboBoxWritingSystem_Armenian,
+        (int)XFontComboBoxWritingSystem_Hebrew,
         (int)XFontComboBoxWritingSystem_Arabic,
+        (int)XFontComboBoxWritingSystem_Syriac,
+        (int)XFontComboBoxWritingSystem_Thaana,
+        (int)XFontComboBoxWritingSystem_Devanagari,
+        (int)XFontComboBoxWritingSystem_Bengali,
+        (int)XFontComboBoxWritingSystem_Gurmukhi,
+        (int)XFontComboBoxWritingSystem_Gujarati,
+        (int)XFontComboBoxWritingSystem_Oriya,
+        (int)XFontComboBoxWritingSystem_Tamil,
+        (int)XFontComboBoxWritingSystem_Telugu,
+        (int)XFontComboBoxWritingSystem_Kannada,
+        (int)XFontComboBoxWritingSystem_Malayalam,
+        (int)XFontComboBoxWritingSystem_Sinhala,
+        (int)XFontComboBoxWritingSystem_Thai,
+        (int)XFontComboBoxWritingSystem_Lao,
+        (int)XFontComboBoxWritingSystem_Tibetan,
+        (int)XFontComboBoxWritingSystem_Myanmar,
+        (int)XFontComboBoxWritingSystem_Georgian,
+        (int)XFontComboBoxWritingSystem_Khmer,
         (int)XFontComboBoxWritingSystem_SimplifiedChinese,
+        (int)XFontComboBoxWritingSystem_TraditionalChinese,
         (int)XFontComboBoxWritingSystem_Japanese,
-        (int)XFontComboBoxWritingSystem_Symbol
+        (int)XFontComboBoxWritingSystem_Korean,
+        (int)XFontComboBoxWritingSystem_Vietnamese,
+        (int)XFontComboBoxWritingSystem_Symbol,
+        (int)XFontComboBoxWritingSystem_Ogham,
+        (int)XFontComboBoxWritingSystem_Runic,
+        (int)XFontComboBoxWritingSystem_Nko
     };
     XFontComboBox* fc = XFontComboBox_create(NULL, 0);
     int allCount;
@@ -491,6 +564,7 @@ XQ_TEST(XFontComboBox, writingSystemFiltersRebuildList)
 
 XQ_TEST(XFontComboBox, writingSystemMatchesIndependentPredicate)
 {
+    /* Qt 全集 0..33（qfontdatabase.h:22-63）：逐族对拍覆盖全部系统。 */
     static const int systems[] = {
         (int)XFontComboBoxWritingSystem_Latin,
         (int)XFontComboBoxWritingSystem_Greek,
@@ -498,16 +572,33 @@ XQ_TEST(XFontComboBox, writingSystemMatchesIndependentPredicate)
         (int)XFontComboBoxWritingSystem_Armenian,
         (int)XFontComboBoxWritingSystem_Hebrew,
         (int)XFontComboBoxWritingSystem_Arabic,
+        (int)XFontComboBoxWritingSystem_Syriac,
+        (int)XFontComboBoxWritingSystem_Thaana,
         (int)XFontComboBoxWritingSystem_Devanagari,
         (int)XFontComboBoxWritingSystem_Bengali,
+        (int)XFontComboBoxWritingSystem_Gurmukhi,
+        (int)XFontComboBoxWritingSystem_Gujarati,
+        (int)XFontComboBoxWritingSystem_Oriya,
         (int)XFontComboBoxWritingSystem_Tamil,
+        (int)XFontComboBoxWritingSystem_Telugu,
+        (int)XFontComboBoxWritingSystem_Kannada,
+        (int)XFontComboBoxWritingSystem_Malayalam,
+        (int)XFontComboBoxWritingSystem_Sinhala,
         (int)XFontComboBoxWritingSystem_Thai,
+        (int)XFontComboBoxWritingSystem_Lao,
+        (int)XFontComboBoxWritingSystem_Tibetan,
+        (int)XFontComboBoxWritingSystem_Myanmar,
+        (int)XFontComboBoxWritingSystem_Georgian,
+        (int)XFontComboBoxWritingSystem_Khmer,
         (int)XFontComboBoxWritingSystem_SimplifiedChinese,
         (int)XFontComboBoxWritingSystem_TraditionalChinese,
         (int)XFontComboBoxWritingSystem_Japanese,
         (int)XFontComboBoxWritingSystem_Korean,
         (int)XFontComboBoxWritingSystem_Vietnamese,
-        (int)XFontComboBoxWritingSystem_Symbol
+        (int)XFontComboBoxWritingSystem_Symbol,
+        (int)XFontComboBoxWritingSystem_Ogham,
+        (int)XFontComboBoxWritingSystem_Runic,
+        (int)XFontComboBoxWritingSystem_Nko
     };
     XFontComboBox* fc = XFontComboBox_create(NULL, 0);
     int allCount;
@@ -713,7 +804,8 @@ XQ_TEST(XFontComboBox, writingSystemKeepsOrFallsBackCurrent)
      *     空族名 currentFontChanged（qfontcombobox.cpp:347-352）+ 访问
      *     器收敛（currentFamily 归空，不再残留行编辑分叉文本）。
      *     原实现只在「零族书写系统」可复现时才锁本分支（本机 fc 档
-     *     16 受理系统全有族 ⇒ [SKIP]＝复核点名的探针死设）；现改走
+     *     旧子集 16 个受理系统全有族 ⇒ [SKIP]＝复核点名的探针死设）；
+     *     现改走
      *     fontFilters=MonospacedFonts 空结果路径（与书写系统零族进同一
      *     xfcb_rebuild count==0 分支），两档本机环境都非空转。若环境
      *     变化（部署了可解析等宽族）致 Mono 非空，退回零族书写系统
@@ -796,7 +888,7 @@ XQ_TEST(XFontComboBox, writingSystemKeepsOrFallsBackCurrent)
                 XFontComboBox_setWritingSystem(
                     fc, (int)XFontComboBoxWritingSystem_Any);
             } else {
-                printf("  [SKIP] 空列表分支：本机等宽过滤非空且 16 个受理"
+                printf("  [SKIP] 空列表分支：本机等宽过滤非空且 33 个受理"
                        "书写系统全有族——两路都无零族环境可复现（环境已"
                        "变化，需重取锚）。\n");
             }
@@ -853,7 +945,11 @@ XQ_TEST(XFontComboBox, writingSystemKeepsOrFallsBackCurrent)
         fc, (int)XFontComboBoxWritingSystem_Latin);
     {
         int before = XComboBox_count((XComboBox*)fc);
-        XFontComboBox_setWritingSystem(fc, 7); /* Syriac，不在本类枚举子集 */
+        /* 枚举已扩到 Qt 全集 0..33（qfontdatabase.h:22-63）：旧用例的
+         * 7=Syriac 现是合法成员；非法值改用计数哨兵
+         * WritingSystemsCount=34（不是可设置系统）。 */
+        XFontComboBox_setWritingSystem(
+            fc, (int)XFontComboBoxWritingSystem_WritingSystemsCount);
         XQ_EQ_I64(XFontComboBox_writingSystem(fc),
                   (int)XFontComboBoxWritingSystem_Latin);
         XQ_EQ_I64(XComboBox_count((XComboBox*)fc), before);
@@ -1092,13 +1188,95 @@ XQ_TEST(XFontComboBox, fontFiltersMaskSemanticsAndOrderKeep)
     XClassDelete((XClass*)fc);
 }
 
-/* === ⑦ 降级档真实探测契约：逐族字形覆盖过滤 + 非常量硬锚 === */
+/* === ⑦ Qt 全集枚举受理：新增系统不再被静默忽略（6678 修复锁） === */
+/* 依据 Qt 6.8 `qfontdatabase.h:22-63`：WritingSystem 从 Any=0 起**连续**
+ * 到 Nko=33（WritingSystemsCount=34 是计数哨兵）。旧实现的显式子集
+ * switch 会把 Syriac/Thaana/Gurmukhi/…/Telugu/Kannada/…/Ogham/Runic/Nko
+ * 静默忽略（setWritingSystem 无效果、getter 保持旧值）。本用例锁：
+ * ① 数值逐值对齐 Qt；② 每个新值 set 后 getter 回读一致（不回落 Any）；
+ * ③ 过滤结果 == 独立复算（可能为空列表，但不得崩、不得回退全量）。 */
+XQ_TEST(XFontComboBox, writingSystemFullQtEnumAccepted)
+{
+    static const int probes[] = {
+        (int)XFontComboBoxWritingSystem_Telugu,
+        (int)XFontComboBoxWritingSystem_Kannada,
+        (int)XFontComboBoxWritingSystem_Malayalam,
+        (int)XFontComboBoxWritingSystem_Sinhala,
+        (int)XFontComboBoxWritingSystem_Ogham,
+        (int)XFontComboBoxWritingSystem_Runic,
+        (int)XFontComboBoxWritingSystem_Nko
+    };
+    XFontComboBox* fc = XFontComboBox_create(NULL, 0);
+    int allCount;
+    int k;
+
+    XQ_REQUIRE(fc != NULL);
+    /* 数值锚（qfontdatabase.h:22-63 原文逐值）：连续编号 Any=0 …
+     * Nko=33、WritingSystemsCount=34。 */
+    XQ_EQ_I64((int)XFontComboBoxWritingSystem_Any, 0);
+    XQ_EQ_I64((int)XFontComboBoxWritingSystem_Syriac, 7);
+    XQ_EQ_I64((int)XFontComboBoxWritingSystem_Thaana, 8);
+    XQ_EQ_I64((int)XFontComboBoxWritingSystem_Telugu, 15);
+    XQ_EQ_I64((int)XFontComboBoxWritingSystem_Kannada, 16);
+    XQ_EQ_I64((int)XFontComboBoxWritingSystem_Ogham, 31);
+    XQ_EQ_I64((int)XFontComboBoxWritingSystem_Runic, 32);
+    XQ_EQ_I64((int)XFontComboBoxWritingSystem_Nko, 33);
+    XQ_EQ_I64((int)XFontComboBoxWritingSystem_WritingSystemsCount, 34);
+
+    fcbws_prepareOracle();
+    fcbws_snapshot((XComboBox*)fc);
+    allCount = s_nameCount;
+    XQ_CHECK(allCount > 0);
+
+    for (k = 0; k < (int)(sizeof(probes) / sizeof(probes[0])); ++k) {
+        int i;
+        int expect = 0;
+        int filtered;
+        for (i = 0; i < allCount; ++i)
+            if (fcbws_expectedAllowed(s_names[i], probes[k])) ++expect;
+        XFontComboBox_setWritingSystem(fc, probes[k]);
+        /* 设置成功且不回落 Any（旧实现静默忽略 ⇒ 这里保持 Any）。 */
+        XQ_EQ_I64(XFontComboBox_writingSystem(fc), probes[k]);
+        XQ_CHECK(XFontComboBox_writingSystem(fc) !=
+                 (int)XFontComboBoxWritingSystem_Any);
+        filtered = XComboBox_count((XComboBox*)fc);
+        /* 过滤路径真实生效：结果 == 独立复算（可为 0），且 ⊆ Any 全量。 */
+        XQ_EQ_I64(filtered, expect);
+        XQ_CHECK(filtered <= allCount);
+        for (i = 0; i < filtered; ++i) {
+            const char* name = XComboBox_itemText_2((XComboBox*)fc, i);
+            XQ_CHECK(fcbws_expectedAllowed(name, probes[k]));
+            XQ_CHECK(fcbws_snapshotHas(name));
+        }
+        XFontComboBox_setWritingSystem(fc,
+                                       (int)XFontComboBoxWritingSystem_Any);
+        XQ_EQ_I64(XComboBox_count((XComboBox*)fc), allCount);
+    }
+
+    /* 计数哨兵不是可设置值：忽略且保持原值（不重建）。 */
+    XFontComboBox_setWritingSystem(fc,
+                                   (int)XFontComboBoxWritingSystem_Nko);
+    {
+        int before = XComboBox_count((XComboBox*)fc);
+        XFontComboBox_setWritingSystem(
+            fc, (int)XFontComboBoxWritingSystem_WritingSystemsCount);
+        XQ_EQ_I64(XFontComboBox_writingSystem(fc),
+                  (int)XFontComboBoxWritingSystem_Nko);
+        XQ_EQ_I64(XComboBox_count((XComboBox*)fc), before);
+    }
+    XFontComboBox_setWritingSystem(fc, (int)XFontComboBoxWritingSystem_Any);
+
+    XClassDelete((XClass*)fc);
+}
+
+/* === ⑧ 降级档真实探测契约：逐族字形覆盖过滤 + 非常量硬锚 === */
 /* 仅无 fontconfig 构建编译（fc 档下书写系统过滤走 FC_LANG 对拍，
  * 见用例②；本用例锁降档的「自有 face 判定 + 代表码位探测」契约，
  * 替换早前「只存值不过滤」的门控锁——复核 2026-11-15 定案）。 */
 #if !XFCB_TEST_HAS_FONTCONFIG
 XQ_TEST(XFontComboBox, writingSystemDegradedRealProbe)
 {
+    /* Qt 全集 0..33（qfontdatabase.h:22-63）：逐族对拍覆盖全部系统。 */
     static const int systems[] = {
         (int)XFontComboBoxWritingSystem_Latin,
         (int)XFontComboBoxWritingSystem_Greek,
@@ -1106,16 +1284,33 @@ XQ_TEST(XFontComboBox, writingSystemDegradedRealProbe)
         (int)XFontComboBoxWritingSystem_Armenian,
         (int)XFontComboBoxWritingSystem_Hebrew,
         (int)XFontComboBoxWritingSystem_Arabic,
+        (int)XFontComboBoxWritingSystem_Syriac,
+        (int)XFontComboBoxWritingSystem_Thaana,
         (int)XFontComboBoxWritingSystem_Devanagari,
         (int)XFontComboBoxWritingSystem_Bengali,
+        (int)XFontComboBoxWritingSystem_Gurmukhi,
+        (int)XFontComboBoxWritingSystem_Gujarati,
+        (int)XFontComboBoxWritingSystem_Oriya,
         (int)XFontComboBoxWritingSystem_Tamil,
+        (int)XFontComboBoxWritingSystem_Telugu,
+        (int)XFontComboBoxWritingSystem_Kannada,
+        (int)XFontComboBoxWritingSystem_Malayalam,
+        (int)XFontComboBoxWritingSystem_Sinhala,
         (int)XFontComboBoxWritingSystem_Thai,
+        (int)XFontComboBoxWritingSystem_Lao,
+        (int)XFontComboBoxWritingSystem_Tibetan,
+        (int)XFontComboBoxWritingSystem_Myanmar,
+        (int)XFontComboBoxWritingSystem_Georgian,
+        (int)XFontComboBoxWritingSystem_Khmer,
         (int)XFontComboBoxWritingSystem_SimplifiedChinese,
         (int)XFontComboBoxWritingSystem_TraditionalChinese,
         (int)XFontComboBoxWritingSystem_Japanese,
         (int)XFontComboBoxWritingSystem_Korean,
         (int)XFontComboBoxWritingSystem_Vietnamese,
-        (int)XFontComboBoxWritingSystem_Symbol
+        (int)XFontComboBoxWritingSystem_Symbol,
+        (int)XFontComboBoxWritingSystem_Ogham,
+        (int)XFontComboBoxWritingSystem_Runic,
+        (int)XFontComboBoxWritingSystem_Nko
     };
     XFontComboBox* fc = XFontComboBox_create(NULL, 0);
     int allCount;
@@ -1222,7 +1417,9 @@ XQ_TEST(XFontComboBox, writingSystemDegradedRealProbe)
     XFontComboBox_setWritingSystem(fc, (int)XFontComboBoxWritingSystem_Korean);
     XQ_EQ_I64(XFontComboBox_writingSystem(fc),
               (int)XFontComboBoxWritingSystem_Korean);
-    XFontComboBox_setWritingSystem(fc, 7); /* Syriac，不在本类枚举子集。 */
+    /* 非法值 = 计数哨兵 34（Qt 全集 0..33 全部合法，qfontdatabase.h:22-63）。 */
+    XFontComboBox_setWritingSystem(
+        fc, (int)XFontComboBoxWritingSystem_WritingSystemsCount);
     XQ_EQ_I64(XFontComboBox_writingSystem(fc),
               (int)XFontComboBoxWritingSystem_Korean);
     XFontComboBox_setWritingSystem(fc, (int)XFontComboBoxWritingSystem_Any);

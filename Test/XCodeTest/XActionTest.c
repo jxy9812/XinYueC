@@ -168,8 +168,12 @@ static void XActionTest_defaults(void)
                        "默认菜单角色 TextHeuristicRole");
     XActionTest_expect(!XAction_isSeparator(action) &&
                            !XAction_isIconVisibleInMenu(action) &&
-                           !XAction_isShortcutVisibleInContextMenu(action),
-                       "默认非分隔条且菜单图标/快捷键显示关闭");
+                           XAction_isShortcutVisibleInContextMenu(action),
+                       "默认非分隔条、菜单图标关闭；上下文菜单快捷键显示"
+                       "缺省 true（[L5909-B3-CLOSE ①] 2026-12-08 改齐 Qt："
+                       "qaction.cpp:1291-1298 未设位回读 "
+                       "!AA_DontShowShortcutsInContextMenus，平台缺省表 "
+                       "qplatformtheme.cpp = true）");
     XActionTest_expect(XAction_data(action) == NULL, "默认无用户数据");
     XClassDelete(action);
 }

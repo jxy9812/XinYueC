@@ -16,6 +16,8 @@
  *             - setMaximumSequenceLength 对越界值**拒绝并告警**
  *               （qkeysequenceedit.cpp:191-207，不夹取），收缩时把已有
  *               序列截断；
+ *             - setFinishingKeyCombinations 是 QList 整体赋值、**无条数
+ *               上限**（qkeysequenceedit.cpp:220-225）；
  *             - clear() 等价 setKeySequence(空)（qkeysequenceedit.cpp:275-278）；
  *             - 录制中 Return 确认、Backspace 删最后一组、Esc 清空；
  *             - keySequenceChanged 只在 setKeySequence/clear 与收口
@@ -371,6 +373,64 @@ XQ_TEST(XKeySequenceEdit, releaseFinish)
     XQ_EQ_I64(g_kseChanged, changedBefore + 2);
     XQ_CHECK(!XKeySequenceEdit_isCapturing(edit));
     XQ_EQ_I64(XKeySequenceEdit_keySequence(edit)->count, 4);
+
+    XClassDelete((XClass*)edit);
+}
+
+/* ==================== ④ 结束键组合无条数上限（动态容器） ============== */
+
+/**
+ * @brief setFinishingKeyCombinations 超过旧固定容量（8）时**全部保留**，
+ *        且超出部分仍作为结束键生效。
+ * @details 对齐 Qt 6.8 qkeysequenceedit.cpp:220-225：
+ *          `d->finishingKeyCombinations = finishingKeyCombinations;`
+ *          ——QList 整体赋值、无上限。旧 X 实现把 8 以上的条目静默截断，
+ *          本用例锁「count 全量 + 第 10 条可结束编辑」。
+ */
+XQ_TEST(XKeySequenceEdit, finishingCombinationsBeyondLegacyCap)
+{
+    XKeySequenceEdit* edit = XKeySequenceEdit_create(NULL, 0);
+    XKeyCombination custom[12];
+    const XKeyCombination* fin;
+    int i;
+    int finishedBefore;
+
+    XQ_REQUIRE(edit != NULL);
+    for (i = 0; i < 12; ++i) {
+        custom[i].modifiers = (i & 1) ? XKeyboardModifier_ControlModifier
+                                      : XKeyboardModifier_NoModifier;
+        custom[i].key = (int)XKey_F1 + i;
+    }
+    XKeySequenceEdit_setFinishingKeyCombinations(edit, custom, 12);
+
+    /* 12 条全部保留（旧实现停在 8）。 */
+    XQ_EQ_I64(XKeySequenceEdit_finishingKeyCombinationCount(edit), 12);
+    fin = XKeySequenceEdit_finishingKeyCombinations(edit);
+    XQ_REQUIRE(fin != NULL);
+    XQ_EQ_I64(fin[0].key, (int)XKey_F1);
+    XQ_EQ_I64(fin[7].key, (int)XKey_F8);
+    XQ_EQ_I64(fin[9].key, (int)XKey_F10); /* 旧上限之外的第 10 条 */
+    XQ_EQ_I64(fin[11].key, (int)XKey_F12);
+    XQ_EQ_I64(fin[9].modifiers, XKeyboardModifier_ControlModifier);
+
+    /* 第 10 条仍是真结束键：按下即收口（editingFinished +1）。 */
+    g_kseChanged = 0;
+    g_kseFinished = 0;
+    XObject_connect((XObject*)edit,
+                      (size_t)XKeySequenceEdit_editingFinished_signal(NULL),
+                      (XObject*)edit, kse_finishedSlot,
+                      XConnectionType_Direct);
+    XKeySequenceEdit_startCapturing(edit);
+    XQ_CHECK(XKeySequenceEdit_isCapturing(edit));
+    finishedBefore = g_kseFinished;
+    kse_key((XWidget*)edit, (int)XKey_F10,
+            XKeyboardModifier_ControlModifier);
+    XQ_EQ_I64(g_kseFinished, finishedBefore + 1);
+
+    /* 清空路径同样归动态容器：count 0、指针 NULL。 */
+    XKeySequenceEdit_setFinishingKeyCombinations(edit, NULL, 0);
+    XQ_EQ_I64(XKeySequenceEdit_finishingKeyCombinationCount(edit), 0);
+    XQ_CHECK(XKeySequenceEdit_finishingKeyCombinations(edit) == NULL);
 
     XClassDelete((XClass*)edit);
 }

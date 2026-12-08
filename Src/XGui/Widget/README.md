@@ -262,8 +262,8 @@
 
 | 签名 | 语义 | Qt 对标 | 所有权 |
 |---|---|---|---|
-| `void XWidget_addGestureRecognizer(XWidget* self, XGestureRecognizer* recognizer);` | 订阅识别器（幂等，绑定 target=本控件） | `grabGesture` qwidget.h:363（承载不同：Qt 传 GestureType） | recognizer 借用 |
-| `void XWidget_removeGestureRecognizer(XWidget* self, XGestureRecognizer* recognizer);` | 解除单条订阅 | `ungrabGesture` qwidget.h:364 | 借用 |
+| `void XWidget_grabGesture(XWidget* self, XGestureRecognizer* recognizer);` | 订阅识别器（幂等，绑定 target=本控件）〔2026-11-22 复核：旧名 `XWidget_addGestureRecognizer` 全仓无定义〕 | `grabGesture` qwidget.h:363（承载不同：Qt 传 GestureType） | recognizer 借用 |
+| `void XWidget_ungrabGesture(XWidget* self, XGestureRecognizer* recognizer);` | 解除单条订阅〔2026-11-22 复核：旧名 `XWidget_removeGestureRecognizer` 全仓无定义〕 | `ungrabGesture` qwidget.h:364 | 借用 |
 | `void XWidget_clearGestureRecognizers(XWidget* self);` | 清空全部订阅 | X 扩展 | 借用 |
 
 ### 15. 输入法查询与区域设置（XWidget.h:2235-2326）
@@ -288,7 +288,7 @@
 | `XRegion XWidget_visibleRegion(const XWidget* self);` | 祖先裁剪后的可见区域（锚点=全幅 rect） | `visibleRegion` qwidget.h:528（qwidget.cpp:8716-8722） | **拷贝须释放**：`XRegion_deinit`（h:2377-2384） |
 | `const XRegion* XWidget_visibleRegion_const(const XWidget* self);` | 内部缓存借用 | X 扩展 | 借用，下次调用即失效 |
 | `XBackingStore* XWidget_backingStore(const XWidget* self);` | 顶层后备存储 | `backingStore` qwidget.h:646 | 借用禁释放 |
-| `XWidget* XWidget_widgetForWindow(const XWindow* window);` | 桥接窗口→归属顶层控件反查（虚表同一性） | X 扩展 | 借用 |
+| `XWidget* XWidget_find(const XWindow* window);` | 桥接窗口→归属顶层控件反查（虚表同一性）〔2026-11-22 复核：旧名 `XWidget_widgetForWindow` 全仓无定义；实为 `XWidget_find`，XWidget.h:2677〕 | X 扩展（Qt `find(WId)` 以平台 id 为键，X 以窗口对象为键） | 借用 |
 | `void XWidget_scroll(XWidget* self, int dx, int dy);` | 平移裁剪区 + 调度重绘（无像素 blit、不移动子控件） | `scroll(int,int)` qwidget.h:544（无三参重载） | — |
 | `int XWidget_devType(const XWidget* self);` | 设备类型（有效=1） | `devType` qwidget.h:216 | — |
 | `void* XWidget_paintEngine(const XWidget* self);` | 内嵌 `XPaintEngine` 借用 | `paintEngine` qwidget.h:632 | 借用禁释放 |
@@ -321,7 +321,7 @@
 **所有权与命名契约**
 
 - **`_const` 借用族（4 个，新补）**：`XWidget_mask_const`（h:1298）、`XWidget_childrenRegion_const`（h:1356）、`XWidget_visibleRegion_const`（h:2400）、`XWidget_layout_const`（h:2546）——返回内部指针，调用方禁释放/禁改，下一次同名调用或控件销毁后失效。
-- **无 `_const` 却返回借用的 getter（11 个，待全库改名）**：`windowTitle`/`windowIconText`/`windowFilePath`/`toolTip`/`statusTip`/`whatsThis`/`accessibleName`/`accessibleDescription`/`windowRole`/`styleSheet`/`locale`（XGui.md:1811 登记，头注释已用 `@warning` 补注）。另有 `parentWidget`/`childAt`/`childAt_2`/`childAtGlobal`/`focusWidget`/`focusProxy`/`nextInFocusChain`/`previousInFocusChain`/`window`/`nativeWindow`/`windowHandle`/`nativeParentWidget`/`topLevelWidget`/`mouseGrabber`/`keyboardGrabber`/`graphicsEffect`/`layout`/`backingStore`/`widgetForWindow`/`titleBarWidget` 亦为借用返回（头注释以 `@warning` 逐条写明）。
+- **无 `_const` 却返回借用的 getter（11 个，待全库改名）**：`windowTitle`/`windowIconText`/`windowFilePath`/`toolTip`/`statusTip`/`whatsThis`/`accessibleName`/`accessibleDescription`/`windowRole`/`styleSheet`/`locale`（XGui.md:1811 登记，头注释已用 `@warning` 补注）。另有 `parentWidget`/`childAt`/`childAt_2`/`childAtGlobal`/`focusWidget`/`focusProxy`/`nextInFocusChain`/`previousInFocusChain`/`window`/`nativeWindow`/`windowHandle`/`nativeParentWidget`/`topLevelWidget`/`mouseGrabber`/`keyboardGrabber`/`graphicsEffect`/`layout`/`backingStore`/`find`/`titleBarWidget` 亦为借用返回（头注释以 `@warning` 逐条写明）。〔2026-11-22 复核：旧记 `widgetForWindow`，实名 `XWidget_find`〕
 - **`_utf8` 设置侧**：仅 `XWidget_setWindowTitle_2(XWidget*, const char*)` 一个 char* 设置入口，当前用 `_2` 承载，**违反**「设置侧 char* 必须 `_utf8`」契约（XGui.md:1813 登记为全库性遗留）。
 - **`_2` 重载族（9 个）**：`setContentsMargins_2`（h:926，`const XMargins*`）、`setParent_2`（h:1267，两参换父）、`childAt_2`（h:1277，整数坐标）、`setMask_2`（h:1327，`const XBitmap*`）、`setFocus_2`（h:1763，`XFocusReason`）、`grab_2`（h:2500，子矩形）、`grabMouse_2`（h:1859，带光标）、`addAction_2`（h:2138，文本建动作）、`setWindowTitle_2`（h:1598，char*——应改 `_utf8`）。描述性后缀族（`_Size`/`_Rect`/`_Point`/`_Full`）仍存在：`setMinimumSizeSize`/`setMaximumSizeSize`/`setBaseSizeSize`/`setSizeIncrementSize`/`setFixedSizeSize`/`setGeometryRect`/`resizeSize`/`setSizePolicyFull`，属 §8.2.1 登记的全库机械改名项（XGui.md:1812）。`movePoint` 已于 2026-11-07 改为 `move_2`（对齐 `QWidget::move(const QPoint&)`）。
 - **三态 `set*`**：仅布局与图形效果两族有三态——`setLayout`（借用）/`setLayout_ref`（接管）；`setGraphicsEffect`（名义兼容，实际已接管）/`setGraphicsEffect_ref`（契约命名接管）。**无 `_move` 变体**。其余 setter 取 `const X*` 入参，按「拷贝」态处理（控件内部深拷/存值，调用方保留所有权）。
@@ -418,11 +418,11 @@
 
 **豁免清单**（平台专属 / 架构裁剪 / 有意偏离 / 承载差异；逐条出处已在 XGui.md 登记）
 
-- **平台专属/架构裁剪（不补 API）**：控件级 `style`/`setStyle`（走全局 `XApplication_setStyle`）、控件级 `screen`/`setScreen`、静态 `find(WId)`（另有 `XWidget_widgetForWindow` + `XApplication_topLevelWidgets`）、`actionEvent`、控件级 `nativeEvent`、Keypad 导航（`hasEditFocus`/`setEditFocus`）、`createWindowContainer`、GraphicsView 代理族、控件级快捷键四件套（`grabShortcut`/`releaseShortcut`/`setShortcutEnabled`/`setShortcutAutoRepeat`，由 `XShortcut` 承担）、`setTabOrder(initializer_list)`、`render(QPaintDevice*)` 目标重载、`QPointF` 浮点坐标族、`takeLayout`、Qt 内部接口 `createWinId`/`internalWinId`——全部见 XGui.md:1614-1653。
+- **平台专属/架构裁剪（不补 API）**：控件级 `style`/`setStyle`（走全局 `XApplication_setStyle`）、控件级 `screen`/`setScreen`、静态 `find(WId)`（X 侧为以窗口对象为键的 `XWidget_find(const XWindow*)`，另有 `XApplication_topLevelWidgets`）、`actionEvent`、控件级 `nativeEvent`、Keypad 导航（`hasEditFocus`/`setEditFocus`）、`createWindowContainer`、GraphicsView 代理族、控件级快捷键四件套（`grabShortcut`/`releaseShortcut`/`setShortcutEnabled`/`setShortcutAutoRepeat`，由 `XShortcut` 承担）、`setTabOrder(initializer_list)`、`render(QPaintDevice*)` 目标重载、`QPointF` 浮点坐标族、`takeLayout`、Qt 内部接口 `createWinId`/`internalWinId`——全部见 XGui.md:1614-1653。
 - **有意偏离（行为口径差）**：「父可见即自动可见」Hidden 模型（XGui.md:1657-1662）、托管控件不自动伸缩（1663-1665）、`heightForWidth` 无布局时返回提示高度（1666-1667）、控件级透明度为扩展（1668-1670）、Tab 键先 `keyPressEvent` 后遍历（1671-1674）、Tab 候选要求 `m_explicitShow`（1675-1677）、复合控件过滤口径（1678-1680）、`nextInFocusChain` 返回下一可 Tab 候选（1681-1683）、`focusWidget` 返回全局焦点（1684-1687，per-window 记忆另立 §8.2.2）、`mouseGrabber` 不含隐式按压抓取（1688-1691）、特殊状态位判定更严（1692-1694）、图标父链上溯终止条件（1695-1697）、`close` 不消费 `WA_DeleteOnClose`（1698-1702）、`overrideWindowState` 不派发事件（1703-1705）、`setSizePolicy` 两参只改两轴（XWidget.h:1215-1228 自述）。
 - **平台边界（Qt 有下发、X 无桥接入口）**：`setWindowRole` 仅存储（XGui.md:1709-1711）、`setWindowIconText` 不推送平台（1712-1714）。
 - **承载差异**：`fontMetrics`/`fontInfo` 返回 `XFont` 值拷贝（1718-1720）、`render` 仅等尺寸且无 RenderFlags/sourceRegion（1721-1723，XWidget.c:13790-13822 实读为等尺寸校验）、`visibleRegion` 不扣不透明子控件（1724-1727）、`childrenRegion` 不并入子控件遮罩（1728-1731，XWidget.c:8051-8073 实读仍只加矩形）、`XRect` 半开区间边界（1732-1733）、调色板无 resolve/色组选择（1734-1738，XWidget.c:11736-11763 实读为「自身或应用」二选一）、`foregroundRole` 恒返回设置值（1740-1742）、样式表 qproperty 采集范围限自身文本（1743-1744，XWidget.c:11442 起）、手势体系机制差异（1745-1747）。
-- **X 扩展（Qt 无对应，保留）**：`unsetContentsMargins`、`titleBarWidget`、`hasMask`、`clearGestureRecognizers`（XGui.md:1749-1761）；另有 `childAtGlobal`、`setContentRotation`/`contentRotationDegrees`、静态内容保留层四件套、`setTouchMouseSynthesisEnabled`/`touchMouseSynthesisEnabled`、`widgetForWindow`、三对 `_const` 借用 getter（`mask_const`/`childrenRegion_const`/`visibleRegion_const`）+ `layout_const`、`isWindowModal`、`XWidget_ownedLayoutUnregister`/`XWidget_ownedLayoutTransfer`（Protected.h:386/398）——见 out/xwidget_align/api-surface.md §19（X 侧扩展面）与 visibility.md / tree.md 对应行。原 `framePos` 已于 2026-11-11 API 收敛删除（仅 `frameGeometry` 左上角投影，零调用）。
+- **X 扩展（Qt 无对应，保留）**：`unsetContentsMargins`、`titleBarWidget`、`hasMask`、`clearGestureRecognizers`（XGui.md:1749-1761）；另有 `childAtGlobal`、`setContentRotation`/`contentRotationDegrees`、静态内容保留层四件套、`setTouchMouseSynthesisEnabled`/`touchMouseSynthesisEnabled`、`find`〔2026-11-22 复核：旧记 `widgetForWindow`，实名 `XWidget_find`〕、三对 `_const` 借用 getter（`mask_const`/`childrenRegion_const`/`visibleRegion_const`）+ `layout_const`、`isWindowModal`、`XWidget_ownedLayoutUnregister`/`XWidget_ownedLayoutTransfer`（Protected.h:386/398）——见 out/xwidget_align/api-surface.md §19（X 侧扩展面）与 visibility.md / tree.md 对应行。原 `framePos` 已于 2026-11-11 API 收敛删除（仅 `frameGeometry` 左上角投影，零调用）。
 - **对齐矩阵索引**：API 面 `out/xwidget_align/api-surface.md`（504 行，§21 汇总：对齐 241）；几何 `geometry.md`（151 行）；可见性/窗口状态 `visibility.md`（161 行）；焦点/可用性 `focus.md`（192 行）；控件树/坐标/绘制 `tree.md`（126 行）；外观/动作/输入法/命名 `appearance.md`（230 行）。测试侧缺口与已修缺陷见 `docs/xgui/XWidget_Qt683_对齐测试说明.md` §三（:117-136，两处实现缺陷）与 §四（:138-150，仍未覆盖的九项缺口，含 setMask 让出区的 PAINT 级验证、grab 的 IgnoreMask 像素级验证、焦点链全局 take/insert、per-window focus_child、restoreGeometry 平台回写等）。构建/回归门结果：`out/xwidget_align/build.exit` = 0、`reg.exit` = 0，`reg.log` 末行「XGui regression tests passed」（本次仅为读取既有产物，未重跑）。
 
 ### 本役修复记录
@@ -1044,7 +1044,7 @@
 | `void XCalendarWidget_setGridVisible(XCalendarWidget* self, bool visible)` | 设网格线 | `setGridVisible()` qcalendarwidget.h:126 | 值语义 |
 | `bool XCalendarWidget_isNavigationBarVisible(const XCalendarWidget* self)` | 取导航栏开关（默认 true） | `isNavigationBarVisible()` qcalendarwidget.h:80 | 值语义 |
 | `void XCalendarWidget_setNavigationBarVisible(XCalendarWidget* self, bool visible)` | 设导航栏 | `setNavigationBarVisible()` qcalendarwidget.h:127 | 值语义 |
-| `void XCalendarWidget_setDateEditEnabled(XCalendarWidget* self, bool enable)` | 设日期编辑框开关（仅存储） | `setDateEditEnabled()` qcalendarwidget.h:106 | 值语义 |
+| `void XCalendarWidget_setDateEditEnabled(XCalendarWidget* self, bool enable)` | 设日期编辑框开关（驱动日期文本导航器：键入开层、停手按延迟提交、禁能取消） | `setDateEditEnabled()` qcalendarwidget.h:106 | 值语义 |
 | `bool XCalendarWidget_isDateEditEnabled(const XCalendarWidget* self)` | 取日期编辑框开关 | `isDateEditEnabled()` qcalendarwidget.h:105 | 值语义 |
 | `void XCalendarWidget_setHeaderTextFormat(XCalendarWidget* self, int fmt)` | 设表头文本格式位（仅存储） | `setHeaderTextFormat(const QTextCharFormat&)` qcalendarwidget.h:96 | 值语义 |
 | `void XCalendarWidget_setWeekdayTextFormat(XCalendarWidget* self, int fmt)` | 设周几文本格式位（仅存储） | `setWeekdayTextFormat(Qt::DayOfWeek, const QTextCharFormat&)` qcalendarwidget.h:99 | 值语义 |
@@ -1054,7 +1054,7 @@
 | `int XCalendarWidget_weekdayTextFormat(const XCalendarWidget* self)` | 取周几文本格式位 | `weekdayTextFormat()` qcalendarwidget.h:98 | 值语义 |
 | `void XCalendarWidget_setHorizontalHeaderFormat(XCalendarWidget* self, int format)` | 设水平表头格式（0 不显示/1 单字/2 短名/3 长名） | `setHorizontalHeaderFormat()` qcalendarwidget.h:90 | 值语义 |
 | `int XCalendarWidget_horizontalHeaderFormat(const XCalendarWidget* self)` | 取水平表头格式（默认 2） | `horizontalHeaderFormat()` qcalendarwidget.h:89 | 值语义 |
-| `void XCalendarWidget_setDateEditAcceptDelay(XCalendarWidget* self, int delay)` | 设日期编辑确认延迟（仅存储） | `setDateEditAcceptDelay()` qcalendarwidget.h:109 | 值语义 |
+| `void XCalendarWidget_setDateEditAcceptDelay(XCalendarWidget* self, int delay)` | 设日期编辑确认延迟（导航器消费：每次键入重启计时，到期提交并收起） | `setDateEditAcceptDelay()` qcalendarwidget.h:109 | 值语义 |
 | `int XCalendarWidget_dateEditAcceptDelay(const XCalendarWidget* self)` | 取确认延迟（默认 1500） | `dateEditAcceptDelay()` qcalendarwidget.h:108 | 值语义 |
 | `void XCalendarWidget_setDateRange(XCalendarWidget* self, const XDate* min, const XDate* max)` | 同时设上下界；NULL 忽略 | `setDateRange()` qcalendarwidget.h:124 | 入参借用 |
 | `void XCalendarWidget_showNextMonth(XCalendarWidget* self)` | 显示下月（不改选中） | `showNextMonth()` qcalendarwidget.h:128 | 值语义 |
@@ -1077,7 +1077,7 @@
   2. **垂直表头只存不渲染**：`XCalendarWidget_setVerticalHeaderFormat` 仅赋值 + `XWidget_update`（`XCalendarWidget.c:1291-1299`），绘制路径不读该字段（`rg -n "ISOWeekNumbers|ISO 周" Src/XGui/Widget/XCalendarWidget.c` 无命中）。
   3. **悬空引用**：h:118 的 `@details` 说「终结 beginYearEdit 开启的会话」，但 `beginYearEdit` 是文件内 static（`XCalendarWidget.c:571`），公共头无声明；对外只有 `endYearEdit`（h:128）。
   4. **直接调用信号函数不发信号**：4 个 `_signal` 包装只返回 id（`XCalendarWidget.c:1220-1241`）；真发射经内部 `xcal_emitDate`（c:828、c:903）与 `xcal_emitPageChanged`/`xcal_emitSelectionChanged`（c:196-218）。
-  5. **多处仅存储未接行为**：`m_dateEditEnabled`（h:83 注「存储」）、`m_dateEditAcceptDelay`（h:76 注「仅存储」）、`m_headerTextFormat`/`m_weekdayTextFormat`（h:73-74 注「预留」）。
+  5. **部分格式位仅存储**：`m_headerTextFormat`/`m_weekdayTextFormat`（注「预留」）；`m_dateEditEnabled`/`m_dateEditAcceptDelay` 已接线（日期文本导航器，见 XCalendarWidget.c 导航器段）。
   6. **纯公历边界**：`XGui.md:1594-1597` 记「纯公历（QCalendar 备选历法不做）」——Qt 的 QCalendar/QTimeZone 在本库无承载（XDateTime 只有本地时间口径）。该两项 2026-11-11 已重分类为**长期可行**（依赖 tzdb 解析 + 历法换算），见 `docs/Qt68对齐_整改台账_20261111.md` 附录D §B（2026-11-14 原独立清单已并入）。
 - **测试覆盖**：无专属套件（`Test/XGuiTest/XCalendarWidgetTest.c` 不存在；`rg -c XCalendarWidget Test/XGuiTest/` 0 命中）。间接覆盖：demo 侧 `xgui_demo_apitest_dialogs.c`（17）、`xgui_demo_apitest_input.c`（7）、`xgui_window_demo.c`（5）。
 # 控件文档片段 · 批次 02
@@ -1766,7 +1766,7 @@ Qt 对标行号取自本地 `/home/xinyue/Qt-src/6.8.3/Src/qtbase/src/widgets/`�
 | `void XDockWidget_setAllowedAreas(XDockWidget* self, int areas);` | 设允许停靠区（int 往返） | `setAllowedAreas` qdockwidget.h:58 | — |
 | `int XDockWidget_allowedAreas(const XDockWidget* self);` | 查允许区 | `allowedAreas` qdockwidget.h:59 | — |
 | `bool XDockWidget_isAreaAllowed(const XDockWidget* self, int area);` | 查指定区是否允许 | `isAreaAllowed` qdockwidget.h:64 | — |
-| `void XDockWidget_setTitleBarWidget(XDockWidget* self, XWidget* widget);` | 设自定义标题条（NULL 恢复内置） | `setTitleBarWidget` qdockwidget.h:61 | 借用，不转移所有权 |
+| `void XDockWidget_setTitleBarWidget(XDockWidget* self, XWidget* widget);` | 设自定义标题条（NULL 恢复内置；替换时旧条 `hide()`、**父链不动**⇒仍为面板子控件并退出条区布局，新条接管条区；qdockwidget.cpp:1837-1846 → QDockWidgetLayout::setWidgetForRole:408-425） | `setTitleBarWidget` qdockwidget.h:61 | **堆条归 dock**（Qt 同）：替换旧条留子链、删 dock 时随 QObject 父子链级联释放（XObject.c:125-128 按 Class_IsHeap 分流）；**栈条**是 X 扩展，替换/析构时摘父链归还调用方（避免级联对栈对象 deinit 造成双重析构）；要自管堆条寿命须挂载后显式 `XWidget_setParent(bar, NULL, 0)` |
 | `#define XDockWidget_titleBarWidget(self) XWidget_titleBarWidget((const XWidget*)(self))` | 查自定义标题条（仅 `XGUI_CUSTOM_TITLEBAR_ON=1`） | `titleBarWidget` qdockwidget.h:62 | 借用 |
 | `XWidget* XDockWidget_titleBarWidget(const XDockWidget* self);` | 查自定义标题条（仅 `XGUI_CUSTOM_TITLEBAR_ON=0`，自有实现） | `titleBarWidget` qdockwidget.h:62 | 借用 |
 | `XAction* XDockWidget_toggleViewAction(XDockWidget* self);` | 显/隐切换动作（惰性创建，checked 随显隐同步） | `toggleViewAction` qdockwidget.h:72 | 归面板所有，禁释放 |
@@ -1823,7 +1823,7 @@ Qt 对标行号取自本地 `/home/xinyue/Qt-src/6.8.3/Src/qtbase/src/widgets/`�
 1. **空串消息参与显示（与 Qt 的偏差，双侧测试锁共载）**：本库契约要求 `showMessage(空串)` 走应用路径（清当前消息并重算固定尺寸回落 300x40 下限），而 Qt 在 `isMessageToBeShown` 对空串直接短路；NULL 仍为无操作（XErrorMessage.c:242-248）。r1#5 缺陷锁与 apitest menus 族共载。
 2. **`done` 收口时 `m_message` 保留不清**：Qt 收口后清 currentMessage/currentType 内部态；本库 `m_message` 兼作横幅显示文本与 `currentMessage()` 读数，收口后保留（XErrorMessage.c:341-345）。
 3. **头/实现矛盾（Qt 对标标注）**：XErrorMessage.h:98/104 将 `currentMessage`/`setDoneShown`/`isDoneShown` 标为"对标 Qt 同名接口"，但 Qt 6.8 `qerrormessage.h` 公有区仅有 `qtHandler`(25)/`showMessage`(28,29)/`done`(32)，三者实为 X 扩展。
-4. **无 pending 队列**：Qt 另有 pending 队列承载 `qtHandler` 的异步日志消息，本库无消息处理器设施，直接显示为轻量等价，队列未复刻（XErrorMessage.c:263-267）；`qtHandler` 依赖 `qInstallMessageHandler` 全局设施，未提供（XErrorMessage.h:11-13 依赖缺口登记）。
+4. **qtHandler 已落地（2026-11-17 B2 批）**：新增 `Src/XCore/XCode/XMessageHandler/`（`XMessageHandler_install/dispatch/notify/invoke`，QtMsgType 数值 0..4、TLS 重入闸、处理器+userData 同临界区换手）；`XErrorMessage_qtHandler()` 惰性创建进程级单例、安装 handler 并保存旧处理器/userData、最近 100 条环形历史（`XCircularQueue`）、Fatal 卡子、`Cleanup` 条件回滚。**有意差异**：默认出口仍是 XPrintf（Qt 安装即替换）、Fatal 不 abort、无消息模式/类别过滤、历史不存 context——逐条登记于 XMessageHandler.h；Qt 的 pending 队列以「环形历史 + 仅主线程弹窗」等价复刻。
 
 **测试覆盖**：无 `Test/XGuiTest/XErrorMessageTest.c` 专属套件。间接覆盖（`rg -c "\bXErrorMessage\b" Test/`）：`Test/XGuiDemo/xgui_demo_apitest_dialogs.c`（7 处）、`xgui_demo_apitest_menus.c`（5 处）、`xgui_window_demo.c`（4 处）等。
 
@@ -1834,6 +1834,8 @@ Qt 对标行号取自本地 `/home/xinyue/Qt-src/6.8.3/Src/qtbase/src/widgets/`�
 **定位**：文件选择对话框（静态便捷函数 + 实例属性 + 信号）。继承链 `XObject ← XWidget ← XDialog ← XFileDialog`。头文件 `Src/XGui/Widget/XFileDialog.h`（889 行）。模块开关 `XDIALOG_ON`，另需 `XWIDGET_ON`（XFileDialog.h:54）。
 
 **生命周期**：`XFileDialog_init` 默认 AnyFile/AcceptOpen/Detail/options=0；栈对象须与 `XClassDeinit` 成对；堆对象须 `XClassDelete`（XFileDialog.h:143-166）。全部字符串字段为拥有型 `XString*`、列表字段为拥有型 `XStringList*`，随析构释放（XFileDialog.h:107-135）。
+
+**实例控件树（2026-11-17 B2 批）**：实例路径在首次显示时经 `VXFileDialog_showEvent→xff_showEnsureBuilt→xff_buildInto` 建控件树（`m_ffBuilt` 幂等闸，二次 show 复用同一树，静态便捷函数共用同一装配器）；建树后 `setNameFilter(s)/selectNameFilter`、`setDirectory`、`setHistory`、`setSidebarUrls`、`selectFile`、`setFileMode`、`setLabelText` 均即时刷新已建控件，`saveState/restoreState` 走实例树。仍登记：`setViewMode` 仅存状态（单树详情视图，无 List/Detail 视觉切换）。
 
 **API 面**
 
@@ -1893,11 +1895,11 @@ Qt 对标行号取自本地 `/home/xinyue/Qt-src/6.8.3/Src/qtbase/src/widgets/`�
 | `void XFileDialog_saveState(const XFileDialog* self, XByteArray* out);` | 保存状态（当前输出空字节数组，序列化未实现） | `saveState` qfiledialog.h:109 | out 为调用方提供的输出容器 |
 | `bool XFileDialog_restoreState(XFileDialog* self, const XByteArray* state);` | 恢复状态（当前恒 false） | `restoreState` qfiledialog.h:110 | 借用，不读取 |
 | `void XFileDialog_setIconProvider(XFileDialog* self, void* provider);` | 设图标提供者（类型不映射，仅记录） | `setIconProvider` qfiledialog.h:121 | 借用，不取得所有权 |
-| `void* XFileDialog_iconProvider(const XFileDialog* self);` | 查图标提供者（恒 NULL） | `iconProvider` qfiledialog.h:122 | 借用 |
+| `void* XFileDialog_iconProvider(const XFileDialog* self);` | 查图标提供者（登记并回读，**无渲染消费端**） | `iconProvider` qfiledialog.h:122 | 借用 |
 | `void XFileDialog_setItemDelegate(XFileDialog* self, void* delegate);` | 设条目代理（仅记录） | `setItemDelegate` qfiledialog.h:118 | 借用，不取得所有权 |
-| `void* XFileDialog_itemDelegate(const XFileDialog* self);` | 查条目代理（恒 NULL） | `itemDelegate` qfiledialog.h:119 | 借用 |
+| `void* XFileDialog_itemDelegate(const XFileDialog* self);` | 查条目代理（登记并回读；装配时接入文件列表视图） | `itemDelegate` qfiledialog.h:119 | 借用 |
 | `void XFileDialog_setProxyModel(XFileDialog* self, void* model);` | 设代理模型（仅记录） | `setProxyModel` qfiledialog.h:131 | 借用，不取得所有权 |
-| `void* XFileDialog_proxyModel(const XFileDialog* self);` | 查代理模型（恒 NULL） | `proxyModel` qfiledialog.h:132 | 借用 |
+| `void* XFileDialog_proxyModel(const XFileDialog* self);` | 查代理模型（登记并回读；装配时接入） | `proxyModel` qfiledialog.h:132 | 借用 |
 | `void XFileDialog_setDefaultSuffix(XFileDialog* self, const XString* suffix);` | 设默认后缀 | `setDefaultSuffix` qfiledialog.h:112 | 借用入参，深拷贝存储 |
 | `XString* XFileDialog_defaultSuffix(const XFileDialog* self);` | 查默认后缀 | `defaultSuffix` qfiledialog.h:113 | 新建返回，须 `XClassDelete` |
 | `void XFileDialog_setOption(XFileDialog* self, XFileDialogOption option, bool on);` | 设单个选项位 | `setOption` qfiledialog.h:135 | — |
@@ -1960,7 +1962,7 @@ Qt 对标行号取自本地 `/home/xinyue/Qt-src/6.8.3/Src/qtbase/src/widgets/`�
 
 1. **无 GUI 环境静态函数返回默认值**：无 `XCoreApplication` 实例时静态函数创建临时实例、应用 setter，但不执行模态循环，一律返回默认值（字符串空串、列表空列表），`*selectedFilterIndex` 保持 0（XFileDialog.h:24-31）。
 2. **多选未实化**：`getOpenFileNames` 多选未实化（`XGui.md` §8.2「XFileDialog 多选（getOpenFileNames）未实化」，XGui.md:1601）；`saveState`/`restoreState` 状态序列化未实现（已知偏差 Task 2.20，XFileDialog.h:419-433）。
-3. **IconProvider/ItemDelegate/ProxyModel 类型不映射**：仅记录借用指针，getter 恒 NULL（XFileDialog.h:435-473）；XGui 无 QFileIconProvider 对应物。
+3. **IconProvider/ItemDelegate/ProxyModel 类型不映射**：仅记录借用指针，**getter 回读登记值**（旧注「恒 NULL」已于 2026-11-21 订正——与实现不符）；其中 IconProvider **无渲染消费端**（条目图标走固定标准位图，XGui 无 QFileIconProvider 对应物），ItemDelegate/ProxyModel 则在控件树装配时接入（XFileDialog.h:435-473）。
 4. **`accept` 为 C 同名漏斗**：C 无虚函数，GUI 路径 OK 槽结算文件名后转发到 `XFileDialog_accept`，实例路径可直接调用；校验通过恒发 `filesSelected`，单元素时补发 `fileSelected`（XFileDialog.h:183-198）。
 5. **路径父目录平台根修**：旧实现只认 `/`，Windows CWD 形如 `C:\Users\x`（无正斜杠）→ 无分隔符分支无限递归栈溢出；现版 `/` 与 `\` 同等对待、识别盘符根、递归深度守卫（XFileDialog.c:1420-1430）。
 6. **视图装配显式关水平滚动条**：详情列模型下关横条消除"幻影横条"（r1 猎捕 defect#13，XFileDialog.c:2908-2919）；文件列表键盘激活须接线 `activated` 信号，否则事件被消费不进目录/选文件（XFileDialog.c:3152-3158）。
@@ -2429,7 +2431,7 @@ Qt 对标行号取自本地 `/home/xinyue/Qt-src/6.8.3/Src/qtbase/src/widgets/`�
 | `bool XHeaderView_highlightSections(const XHeaderView* self)` | 缺省 false（独立表头；视图自建表头 true）；**已接线（2026-11-14 K-69）**：XTableWidget 表头带绘制按 Qt initStyleOptionForIndex（qheaderview.cpp:2868-2878）给段补 State 位——按压段 State_Sunken（clickable 门控，按压段经 Protected 入口 XHeaderView_pressedSection 取）；否则 highlightSections 开启时按选择模型：列内相交⇒State_On、整列选中⇒再补 State_Sunken；选择模型无则跳过 | `highlightSections` qheaderview.h:95 | 借用（值） |
 | `void XHeaderView_setCascadingSectionResizes(XHeaderView* self, bool enable)` | **已接线（K-74 2026-11-15）**：开启后鼠标拖拽调宽向后续可见 Interactive 段级联收缩（触底借前段），手势起/收清快照（`.c:2266`→`xhv_cascadeResize .c:454`） | `setCascadingSectionResizes` qheaderview.h:120 | 无 |
 | `bool XHeaderView_cascadingSectionResizes(const XHeaderView* self)` | 缺省 false | `cascadingSectionResizes` qheaderview.h:119 | 借用（值） |
-| `void XHeaderView_setResizeContentsPrecision(XHeaderView* self, int precision)` | 原样存取（`.c:1383`） | `setResizeContentsPrecision` qheaderview.h:101 | 无 |
+| `void XHeaderView_setResizeContentsPrecision(XHeaderView* self, int precision)` | **已接内容测算（2026-11-18 B10）**：precision 经 `xhv_rtcScanCap`（`.c:1840-1848`）映射为 ResizeToContents 的可见段采样上限（<0/-1 全部、0 仅可见区、>0 前 N 段），`resizeSections(RTC)` 按上限限制测算循环（`.c:2209-2257`，复用既有测算公式）；字段 `int32_t`（`.h:88`，旧 uint16_t 截断 -1 的 bug 已修） | `setResizeContentsPrecision` qheaderview.h:101 | 无 |
 | `int XHeaderView_resizeContentsPrecision(const XHeaderView* self)` | 缺省 1000 | `resizeContentsPrecision` qheaderview.h:102 | 借用（值） |
 
 布局与持久化：
@@ -2492,7 +2494,7 @@ Qt 对标行号取自本地 `/home/xinyue/Qt-src/6.8.3/Src/qtbase/src/widgets/`�
 5. **视觉序映射已实体化，头注释仍是旧口径**：段移动/交换只改 `m_visualToLogical`（尺寸/隐藏/模式按逻辑段号存放，`.c:1018-1094`）；`visualIndex/visualIndexAt/logicalIndex/logicalIndexAt` 均按映射查询（`.c:1899-1966`）。但头文件仍有「逻辑序与视觉序恒一致」的旧注释（`.h:706-708`、`.h:812`）——**行为以 .c 为准**，头注释待同步（不在本次文档批改代码范围）。
 6. **offset 已接入位置计算（K-64 2026-11-15）**：`sectionViewportPosition = sectionPosition − offset`、入参坐标类反查（`visualIndexAt`/`resizeHandleSectionAt`）先加 offset、`setOffsetToLastSection = length − 视口宽`（`m_offsetViewportLen`，与 stretch 引擎共用宿主推送），`setOffset` 同值早退 + 调度重绘。`.h:60` 字段注与 `.h:671-713` 的 @note 已同步修订；旧「仅存储/不参与」口径作废（保留作历史记述）。
 7. **隐藏段不占几何位**：`sectionPosition` 对隐藏段返回 -1（`.c:1853-1874`）、`visualIndexAt/logicalIndexAt/resizeHandleSectionAt` 均跳过隐藏段（`.c:1922-1996`）、`length` 只累加可见段（`.c:2004-2018`）——旧版"隐藏段仍占位/两口径不一致"登记已不成立。
-8. **`resizeContentsPrecision` 存 `uint16_t`**：`.h:59-61` 自陈"setter 原样存取，>65535 值会被截断——实测调用方仅用默认值/小阈值"。
+8. ~~**`resizeContentsPrecision` 存 `uint16_t`**~~ —— **已接通（2026-11-18 B10 订正）**：字段改 `int32_t`（`.h:88`，-1 不再被截断），并经 `xhv_rtcScanCap` 真消费为 ResizeToContents 采样上限（见上表 `setResizeContentsPrecision` 行）；旧「原样存取/uint16_t 截断」口径作废（保留作历史记述）。
 9. **三个曾有"无发射点"的段信号已全部接通**：`sectionDoubleClicked`（DBL 事件处理器 `.c:506` + 按压链 400ms 窗口 `.c:324`）、`sectionEntered`（`.c:379`）、`sectionHandleDoubleClicked`（判定 XHeaderView.c:506-512、发射 :2164-2177）；`sectionClicked/sectionPressed` 的发射点为 `.c:458`、`.c:306`。
 10. **类自绘已接通（§B3 2026-11-15）**：本类覆写 `EXWidget_PaintEvent`（`VXHeaderView_paintEvent`，`.c:1376-1425`），独立摆放时按视觉序逐段调 `paintSection_base` 自绘段带（PAINT 区域裁剪 + 不相交段跳过）；表格自绘表头时表头子件被隐藏、本路径不跑、零视觉漂移。旧「类不自绘/独立摆放不可见」口径作废（`XGui.md:1591-1593` 由纯文档工作流同步）。
 11. **`count` 的 getter 注释未标注越界/NULL 语义**：`.h:149-150` 仅一句 `@brief 查询区间数。@param self 目标表头。@return 区间数。`，未写 NULL 返回值（实现 `.c:808-810` 对 NULL 返回 0）；`setCount` 的信号语义另写在 `.h:154-157`。与 Qt"段数由模型驱动"不同，本类可独立设段（X 扩展）。
@@ -3159,7 +3161,7 @@ Qt 对标行号取自本地 `/home/xinyue/Qt-src/6.8.3/Src/qtbase/src/widgets/`�
   - `void XMainWindow_addToolBar(XMainWindow* self, int area, XWidget* toolbar)` | 按区域加工具栏 | `addToolBar(Qt::ToolBarArea,QToolBar*)`（qmainwindow.h:117） | 借用
   - `void XMainWindow_addToolBar_2(XMainWindow* self, XWidget* toolbar)` | 无区域重载（缺省 Top） | `addToolBar(QToolBar*)`（qmainwindow.h:118） | 借用
   - `XWidget* XMainWindow_addToolBar_3(XMainWindow* self, const char* utf8Title)` | 以标题创建工具栏 | `addToolBar(const QString&)`（qmainwindow.h:119） | 新建归主窗口
-  - `int XMainWindow_iconSize(const XMainWindow* self)` | 全局图标方边像素（默认 16） | `iconSize`（qmainwindow.h:62） | 借用
+  - `int XMainWindow_iconSize(const XMainWindow* self)` | 全局图标方边像素（默认取样式度量 `PM_ToolBarIconSize`，公共风格 24；无度量回落 24） | `iconSize`（qmainwindow.h:62） | 借用
   - `void XMainWindow_setIconSize(XMainWindow* self, int size)` | 设图标尺寸并同步全部工具栏 | `setIconSize`（qmainwindow.h:63） | 无
   - `void XMainWindow_insertToolBarBreak(XMainWindow* self, XWidget* before)` | 在 before 前插入断行 | `insertToolBarBreak`（qmainwindow.h:115） | before 借用
   - `void XMainWindow_removeToolBarBreak(XMainWindow* self, XWidget* before)` | 移除断行 | `removeToolBarBreak`（qmainwindow.h:122） | before 借用
@@ -3208,11 +3210,14 @@ Qt 对标行号取自本地 `/home/xinyue/Qt-src/6.8.3/Src/qtbase/src/widgets/`�
   1. 停靠体系为简化模型：头注「四个停靠区（左/右两条停靠列 + Top/Bottom 两条停靠行）……标签组只记录分组与活动面板，不绘制真实标签条」（`XMainWindow.h:22-28`），但同头又新增 `m_dockTabBars`（标签组页签条，`XMainWindow.h:87-90`）——两处对「是否绘制标签条」的描述不一致。
   2. `splitDockWidget` 头注明标与 Qt 差异：「XGui 停靠体系没有嵌套布局与分隔条，无法把区域真正二分，本接口只调整登记区域与顺序并显示面板」（`XMainWindow.h:363-365`），且同句称「Top/Bottom 区域不参与几何布局」，与文件头「Top/Bottom 两条停靠行参与几何布局」（`XMainWindow.h:22-26`）相抵。
   3. `m_tabShape`/`m_tabPositions[4]` 的页签位置是逐区而非全局单值（`XMainWindow.h:134-138`，对标 Qt `QMainWindowLayout::tabPositions[]`）。
-  4. 断行表示为哨兵条目（NULL 工具栏 + 区域 0），头注明言「不额外维护平行标志数组，避免……形成双份事实来源」（`XMainWindow.h:265-268`）；同时 `toolBarBreak` 的差异注登记「简化布局把每个顶部工具栏各放一行，断行只影响登记顺序与 toolBarBreak 查询结果，不改变几何」（`XMainWindow.h:282-283`）。
-  5. `saveState` 格式为自研 "XMWSTATE:2;"（`XMainWindow.h:561-573`），非 Qt QByteArray 流格式，不可与 Qt 快照互通；`restoreState` 对 NULL state「视为重置，当前无可重置字段，直接返回 true」（`XMainWindow.h:582-583`）。
+  4. 断行表示为哨兵条目（NULL 工具栏 + 区域 0），头注明言「不额外维护平行标志数组，避免……形成双份事实来源」；〔2026-12-03 工具栏断行批订正〕旧差异注「简化布局把每个顶部工具栏各放一行，断行不改变几何」**已作废**：`xmw_layout` 现按 Qt `QToolBarAreaLayoutLine` 语义分行——无断行的相邻顶部工具栏并排（行高取行内最大 sizeHint 高）、断行哨兵让其后的工具栏另起一行、删断行并回上一行（`xmw_toolBarRowAt`/`xmw_toolBarWidth`/`xmw_topRowsHeight`，XMainWindow.c；对齐 qtoolbararealayout.cpp:70-100/:309-335/:337-356/:812-815/:842-895/:905-921），锁 `XMainWindow.toolBarLinesSideBySideAndBreaksSplitRows`（29 断言）。行内溢出本库取「换行」而 Qt 由 extension 压缩，属简化口径。
+  5. `saveState` 格式为自研 "XMWSTATE:4;"（v4 起含 d 条目浮动几何四元组与树形状段 n，见坑点 10；`XMainWindow.h:760-780`），非 Qt QByteArray 流格式，不可与 Qt 快照互通；`restoreState` 对 NULL state「视为重置，当前无可重置字段，直接返回 true」（`XMainWindow.h` restoreState 注）。
   6. 拖放指示器为惰性创建的 XRubberBand 子控件，注释记录「创建一次后跨拖拽复用」（`XMainWindow.h:92-98`）；页签条池的存在理由是「拖放回调链内删除会经析构级联触发事件分发崩溃」（`XMainWindow.h:99-105`）。
   7. `XMainWindow.h:461-465` 有一条 `XMainWindow_setSeparator` 的悬空文档注释（其后无任何声明），且 `XMainWindow.h:153-154` 注释说明该位已删：「末位 m_separator 已随冗余 API setSeparator 删除——该位只写不读，无任何行为，纯冗余」——文档与实现不同步。
-- **测试覆盖**：无专属套件（`Test/XGuiTest/XMainWindowTest.c` 不存在）。间接覆盖：`Test/XGuiDemo/xgui_demo_apitest_containers.c` 引用 71 处、`Test/XGuiDemo/xgui_demo_page_window.c` 演示页。
+  8. [2026-11-24 GAP-08 行为翻转，随布局内核 `Widget/XDockAreaLayout.{c,h}` 落地] `XMainWindow_isSeparator` 不再只报四条区根边界带：新增布局内核树（`m_dockTree`）的**嵌套 CELL 兄弟间分隔矩形精确命中**，且**页签化区返回空**（组叶两侧的分隔对与「区根唯一参与块为组叶」的区根边界带都不报——旧实现页签化区边界带照报，现按 Qt 页签无独立可拖尺寸口径收口）。`splitDockWidget` 的头注「没有嵌套布局与分隔条」已同步改为「真二分接线属 GAP-09 后续批次」；文件头简化模型总述补内核一段（`XMainWindow.h:22-35`）。
+  9. [2026-11-24 GAP-09 同日落地] `splitDockWidget` 真二分接线：after 在标签组**不再退化 tabify**（整组作块，`xdl_findDockPath` 定位组叶）；切分固定发生在 after 所在区内部（旧「Horizontal 落到相邻左/右列」跨区跳列口径**废除**）；异向包新 CELL（children=[原块叶,dock 叶]，兄弟 sep=4 可拖）、同向插兄弟叶（区根兄弟 sep=0 平铺口径不变）。真二分扣 sep 写两块槽位（S=原块 fit 尺寸，在未登记面板先 addDockWidget 的中间重排**之前**预捕获——扰动会把树矩形重写成均分值，事后读退化成假二分）；组叶槽位写活动成员。主窗口覆写鼠标三虚槽（press 命中 `xdl_separatorHit`/区根 ±2px 边界带记会话并抓鼠标 → move 写兄弟槽位差/四区厚度 → release 收口），非拖动态回落父类缺省；拖动状态字段 `m_sepDrag*` 尾部追加于 `XMainWindow.h`。回归锁 `splitDockWidgetTrueBisection`（含合成鼠标拖动）。
+  10. [2026-11-24 GAP-10 同日落地] `saveState` v4 + `restoreDockWidget` 表项恢复：快照格式版本 3→4——d 条目追加**浮动几何四元组+有效位**（源 `XDockWidget m_undockedGeometry/m_undockedValid`，对标 Qt 持久化 undockedGeometry）、新增**树形状段** `n<区>:<表达式>;`（叶 `i<下标>`（组叶以代表面板下标编码）/格 `h<方向>,<子数>,<子表达式>…`，restoreState 按段 `xdl_applyShape` 重建内核树，组叶由对账 G 步按成员叶**原位**合并——成员叶深度吸收+父格链折叠为本轮对账升级）；**saveState 侧落表** `m_savedEntries`（评审点①修订版：saveState 落表、removeDockWidget **保留表项**——面板不销毁指针仍有效，placeholder 恢复 `saveState→removeDockWidget→restoreDockWidget` 可达；「未 remove 直接销毁」为登记的有界差异）、restoreState 成功后按快照重建表（v1..v3 topLevel 置 invalid）。`restoreDockWidget` 双路径定案：已登记=脱浮→组内激活→表项恢复槽位→**末尾一次性 setVisible(表项.visible)**（表项 hidden+在组跳过激活分支，评审点③）；未登记=表项有⇒addDockWidget+尺寸/浮动(topLevelRect)/显隐返回 true，无表项⇒false（既有口径）。restoreState 回放清各面板 keptSize（快照槽位为真值源）。回归锁 `saveStateV4RoundTripGeometryVisibility`（四态并存扰动往返）+ `restoreDockWidgetPlaceholderRestore`。
+- **测试覆盖**：无专属套件（`Test/XGuiTest/XMainWindowTest.c` 不存在）。间接覆盖：`Test/XGuiDemo/xgui_demo_apitest_containers.c` 引用 71 处、`Test/XGuiDemo/xgui_demo_page_window.c` 演示页；QtAlign `XMainWindowAlignTest.c`（GAP-08 回归锁 `isSeparatorTabbedAreaEmptyNestedSeparatorHit`，2026-11-24 起）。
 
 ## XMdiArea
 
@@ -4639,16 +4644,16 @@ Qt 对标行号取自本地 `/home/xinyue/Qt-src/6.8.3/Src/qtbase/src/`，按真
 | `const XString* XTabBar_tabWhatsThis(const XTabBar* self, int index);` / `const char* XTabBar_tabWhatsThis_2(const XTabBar* self, int index);` | 读帮助文本 | `tabWhatsThis` qtabbar.h:95 | 借用禁释放 |
 | `void XTabBar_setAccessibleTabName(XTabBar* self, int index, const XString* name);` / `void XTabBar_setAccessibleTabName_2(XTabBar* self, int index, const char* name);` | 设无障碍名（仅存储，不派发无障碍事件） | `setAccessibleTabName` qtabbar.h:145 | name 借用 |
 | `const XString* XTabBar_accessibleTabName(const XTabBar* self, int index);` / `const char* XTabBar_accessibleTabName_2(const XTabBar* self, int index);` | 读无障碍名 | `accessibleTabName` qtabbar.h:144 | 借用禁释放 |
-| `void XTabBar_setTabButtonAt(XTabBar* self, int index, int position, XAbstractButton* button);` | 设左/右角按钮（reparent + show；同槽旧钮隐藏不销毁；removeTab 时 deleteLater） | `setTabButton(index,ButtonPosition,QWidget*)` qtabbar.h:122 | **接管**（父子链级联释放，调用方勿再删） |
-| `XAbstractButton* XTabBar_tabButtonAt(const XTabBar* self, int index, int position);` | 读角按钮 | `tabButton` qtabbar.h:123 | 借用禁释放 |
-| `void XTabBar_setTabButton(XTabBar* self, int index, XAbstractButton* button);` / `XAbstractButton* XTabBar_tabButton(const XTabBar* self, int index);` | RightSide 槽便捷版 | 同上（默认槽位） | 同上 |
+| `void XTabBar_setTabButton(XTabBar* self, int index, XTabBarButtonPosition position, XAbstractButton* button);` | 设左/右角按钮（reparent + show；同槽旧钮隐藏不销毁；removeTab 时 deleteLater）〔2026-11-22 复核：旧名 `XTabBar_setTabButtonAt` 全仓无定义〕 | `setTabButton(index,ButtonPosition,QWidget*)` qtabbar.h:122 | **接管**（父子链级联释放，调用方勿再删） |
+| `XAbstractButton* XTabBar_tabButton(const XTabBar* self, int index, XTabBarButtonPosition position);` | 读角按钮〔2026-11-22 复核：旧名 `XTabBar_tabButtonAt` 全仓无定义〕 | `tabButton` qtabbar.h:123 | 借用禁释放 |
+| `void XTabBar_setTabButtonRight(XTabBar* self, int index, XAbstractButton* button);` / `XAbstractButton* XTabBar_tabButtonRight(const XTabBar* self, int index);` | RightSide 槽便捷版〔2026-11-22 复核：旧名 `setTabButton(index,button)` / `tabButton(index)` 已让名删除〕 | 同上（默认槽位） | 同上 |
 | `void XTabBar_setTabData(XTabBar* self, int index, const XString* data);` / `void XTabBar_setTabData_2(XTabBar* self, int index, const char* data);` | 设页签数据（NULL 清除） | `setTabData(const QVariant&)` qtabbar.h:98（X 以 XString 承载） | data 借用 |
 | `const XString* XTabBar_tabData(const XTabBar* self, int index);` / `const char* XTabBar_tabData_2(const XTabBar* self, int index);` | 读页签数据 | `tabData` qtabbar.h:99 | 借用禁释放 |
 | `void XTabBar_setTabVisible(XTabBar* self, int index, bool visible);` / `bool XTabBar_isTabVisible(const XTabBar* self, int index);` | 页签可见 | `setTabVisible`/`isTabVisible` qtabbar.h:74/73 | — |
 | `void XTabBar_moveTab(XTabBar* self, int from, int to);` | 移动页签并发射 `tabMoved(from,to)` | `moveTab` qtabbar.h:68 | — |
-| `#define XTABBAR_BUTTON_LEFTSIDE 0` / `#define XTABBAR_BUTTON_RIGHTSIDE 1` | 角按钮槽位码（对标 `QTabBar::ButtonPosition`） | `ButtonPosition` qtabbar.h:47-51 | — |
+| `XTabBarButtonPosition` 枚举（`_LeftSide=0` / `_RightSide=1`） | 角按钮槽位码（对标 `QTabBar::ButtonPosition`）〔2026-11-22 复核：旧宏 `XTABBAR_BUTTON_LEFTSIDE/RIGHTSIDE` 已删除，改由枚举承载〕 | `ButtonPosition` qtabbar.h:47-51 | — |
 
-**所有权与命名契约**：`_const` 借用族＝`tabIcon`/`tabToolTip`/`tabWhatsThis`/`accessibleTabName`/`tabData`/`tabButtonAt`/`tabButton`（返回 `const XString*` 或借用指针）及其 `_2` UTF-8 版；**例外**：`tabText` 虽无 `_const` 却语义是**新建副本**（XTabBar.h:152-157、XTabBar.c:1285-1289），`tabText_2` 才是借用。`_utf8` 后缀族**不存在**——UTF-8 设置侧一律用 `_2`（`addTab_2`/`insertTab_2`/`setTabText_2`/`setTabIcon_2`/`setTabToolTip_2`/`setTabWhatsThis_2`/`setAccessibleTabName_2`/`setTabData_2` 共 8 组 8 个设置 + 8 个查询），属 §8.2.1「全库 `_2` → `_utf8`」待改批次（XGui.md:1813）。三态 `set*` 无（全部布尔/单值枚举）。
+**所有权与命名契约**：`_const` 借用族＝`tabIcon`/`tabToolTip`/`tabWhatsThis`/`accessibleTabName`/`tabData`/`tabButton`/`tabButtonRight`（返回 `const XString*` 或借用指针）及其 `_2` UTF-8 版；**例外**：`tabText` 虽无 `_const` 却语义是**新建副本**（XTabBar.h:152-157、XTabBar.c:1285-1289），`tabText_2` 才是借用。`_utf8` 后缀族**不存在**——UTF-8 设置侧一律用 `_2`（`addTab_2`/`insertTab_2`/`setTabText_2`/`setTabIcon_2`/`setTabToolTip_2`/`setTabWhatsThis_2`/`setAccessibleTabName_2`/`setTabData_2` 共 8 组 8 个设置 + 8 个查询），属 §8.2.1「全库 `_2` → `_utf8`」待改批次（XGui.md:1813）。三态 `set*` 无（全部布尔/单值枚举）。
 
 **可覆写点**：`class_init` 12 槽——`EXWidget_SizeHint`/`EXWidget_MinimumSizeHint`（`xtabbar_updateSizeHint`，Qt 6.8.3 qtabbar.cpp:1487-1498 可见页签并集口径，XTabBar.c:973-984）、`EXWidget_PaintEvent`、`EXWidget_MousePressEvent`/`MouseMoveEvent`/`MouseReleaseEvent`/`MouseDoubleClickEvent`、`EXWidget_WheelEvent`、`EXWidget_ChangeEvent`（`VXTabBar_changeEvent` 仅 `XEvent_ignore`，XTabBar.c:760-764）、`EXObject_TimerEvent`（滚动连发）、`EXClass_Deinit`、`EXClass_Copy`、`EXClass_Move`（XTabBar.c:951-969）。无 `_base` 公开入口。
 
@@ -5193,7 +5198,7 @@ Qt 对标行号取自本地 `/home/xinyue/Qt-src/6.8.3/Src/qtbase/src/`，按真
 
 **定位**：富文本文档模型（非控件，纯 `XObject`）——块（block，含段落格式：对齐/缩进/列表级别/标题级）+ 片段（fragment，含内联字符格式 `XTDCharFormat`：粗/斜/下划线/删除线/上下标/字色/背景色/字体族/字号/锚点 href/行内图片）；`setHtml`/`appendHtml` 解析渲染子集，`toHtml` 反向生成，`toPlainText`/`toRawText` 导出；含撤销/重做快照栈、块数上限、元信息、按名资源表、查找、字符访问、`mightBeRichText`/`convertFromPlainText` 两个命名空间函数与 9 个信号。继承链 `XObject ← XTextDocument`（XTextDocument.h:169-170）。头文件 `Src/XGui/Widget/XTextDocument.h`（**502 行**）。守卫 `#if XTEXTDOCUMENT_ON`（XTextDocument.h:46），缺省 1（XGuiConfig.h:617-619）。
 
-**生命周期**：`XTextDocument_init` 建空块表与实例级撤销/重做栈、`m_modified=0`、`m_maximumBlockCount=0`、`m_cursorPosition=0`、`m_undoRedoEnabled`/`m_modifiedFlag`/边沿检测位全 0（XTextDocument.c:100-130）；`XTextDocument_create_ex` 堆创建（XTextDocument.c:132）；`VX_td_deinit` 释放每块片段/块格式、块数组、4 个元信息 `XString`、`m_baseUrl`、默认格式与 16 条资源（XTextDocument.c:39-98）；栈对象与 `XClassDeinit` 成对、堆对象 `XClassDelete`。硬上限：`XTD_MAX_FRAGMENTS_PER_BLOCK`=64、`XTD_MAX_BLOCKS`=256、`XTD_MAX_RESOURCES`=16、`XTD_MAX_UNDO_STEPS`=50（XTextDocument.h:48-51）。
+**生命周期**：`XTextDocument_init` 建空块表与实例级撤销/重做栈、`m_modified=0`、`m_maximumBlockCount=0`、`m_cursorPosition=0`、`m_undoRedoEnabled`/`m_modifiedFlag`/边沿检测位全 0（XTextDocument.c:100-130）；`XTextDocument_create_ex` 堆创建（XTextDocument.c:132）；`VX_td_deinit` 释放每块片段/块格式、块数组、4 个元信息 `XString`、`m_baseUrl`、默认格式与 16 条资源（XTextDocument.c:39-98）；栈对象与 `XClassDeinit` 成对、堆对象 `XClassDelete`。硬上限：`XTD_MAX_FRAGMENTS_PER_BLOCK`=64、`XTD_MAX_BLOCKS`=256、`XTD_MAX_RESOURCES`=16（XTextDocument.h:90-92）；撤销/重做栈深**无上限**（〔2026-12-01 AC27〕旧 `XTD_MAX_UNDO_STEPS`=50 定长宏已随定长槽表拆除，槽表改堆上动态列、随压栈倍增扩容——对标 Qt undoStack 无界栈（qtextdocument_p.h:313 `QList<QTextUndoCommand> undoStack` 只增），扩容失败（OOM）丢最老槽为唯一降级路径；XTextDocument.h:95-105、XTextDocument.c:6790-6799〔2026-12-02 AC30 重钉：原 :95-99 / :6747-6752，本批措辞订正（QVector→QList）+ AC29 预算登记使两块注释扩行〕）。〔新增 X 独有 2026-12-02 AC30〕`setUndoBudgetBytes`/`undoBudgetBytes`：缺省 0=不限=Qt 无界（文档层缺省行为逐位等价，矩阵「栈深无界=Qt 一致」判定不变）；非 0 时超预算丢最老步、至少保 1 步、Custom 析构恰一次——相邻同质续接另有快照制 tryMerge 等价合并（对标 QTextUndoCommand::tryMerge），详见 XTextDocument.h:95-105 与 XTextDocument.c:6790-6799。
 
 **API 面**（Qt 行号取 `gui/text/qtextdocument.h`）
 
@@ -6131,8 +6136,8 @@ Qt 对标行号取自本地 `/home/xinyue/Qt-src/6.8.3/Src/qtbase/src/`。**目�
 | `void XWizard_setButtonText(XWizard* self, XWizardButton which, const char* utf8);` | 设按钮文本并刷新按钮 | `setButtonText` qwizard.h:116 | UTF-8 借用，内部拷贝 |
 | `const char* XWizard_buttonText(const XWizard* self, XWizardButton which);` | 读按钮文本；未设 `""` | `buttonText` qwizard.h:117 | 借用 |
 | `struct XAbstractButton* XWizard_button(const XWizard* self, int which);` | 查按钮（登记优先→内建；Commit 恒 NULL，XWizard.c:1253-1254） | `button(WizardButton)` qwizard.h:120 | 借用，禁释放 |
-| `void XWizard_setButton(XWizard* self, int which, struct XAbstractButton* btn);` | 登记自定义按钮（借用；NULL 清除登记） | `setButton` qwizard.h:119 | 借用，向导不删不改父（登记时 reparent+show） |
-| `void XWizard_setDefaultProperty(XWizard* self, const char* name, void* value);` | 登记默认属性（name 深拷贝，value 不透明借用；同名覆盖；满 16 忽略） | `setDefaultProperty(className,property,changedSignal)` qwizard.h:132-133 | `value` 借用，不深拷贝不释放 |
+| `void XWizard_setButton(XWizard* self, int which, struct XAbstractButton* btn);` | 登记自定义按钮并接管（旧按钮删除；NULL 清登记并重建预建按钮） | `setButton` qwizard.h:119 | **接管**：登记按钮归向导所有（setParent+show）；替换/清除时 delete 旧按钮（对齐 QWizard::setButton，qwizard.cpp:2692-2723） |
+| `void XWizard_setDefaultProperty(XWizard* self, const char* name, void* value);` | 登记默认属性（name 深拷贝，value 不透明借用；**按 className 覆盖**、无容量上限；解析取离控件最近的类） | `setDefaultProperty(className,property,changedSignal)` qwizard.h:132-133 | `value` 借用，不深拷贝不释放 |
 | `void* XWizard_currentIdChanged_signal(XWizard* self, int index);` | currentIdChanged(index) 信号（切页真发射） | `currentIdChanged` qwizard.h:139 | 信号标识 |
 | `void* XWizard_pageAdded_signal(XWizard* self, int index);` | pageAdded(index) 信号（addPage 真发射） | `pageAdded` qwizard.h:142 | 信号标识 |
 | `void* XWizard_pageRemoved_signal(XWizard* self, int index);` | pageRemoved(index) 信号（removePage 真发射） | `pageRemoved` qwizard.h:143 | 信号标识 |

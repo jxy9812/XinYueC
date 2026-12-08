@@ -15,8 +15,11 @@
 #include "XGuiConfig.h"
 #include "XTimer.h"
 #include "XWidget_Protected.h"
-#include "XGuiApplication.h" /* 锚定控件所在屏（XGuiApplication_screenAt）。 */
-#include "XScreen.h"         /* 提示落位钳制（XScreen_availableGeometry）。 */
+#include "XGuiApplication.h" /* 兴趣点所在屏（XGuiApplication_screenAt）。 */
+#include "XScreen.h"         /* 提示落位钳制（XScreen_geometry，对标 QScreen::geometry）。 */
+#if XCURSOR_ON
+#include "XCursor.h"         /* 落位光标偏移的尺寸源（内建箭头精灵尺寸）。 */
+#endif
 
 #if XWIDGET_ON
 #if XWIDGET_ON && XFRAME_ON && XLABEL_ON
@@ -34,6 +37,13 @@ static int s_tooltipX = 0;
 static int s_tooltipY = 0;
 /** @brief 关联控件（借用；不拥有）。 */
 static XWidget* s_tooltipRelatedWidget = NULL;
+/** @brief 已存锚定矩形（全局坐标；零宽高=无 rect，等价 Qt `QRect()`）。
+ *         Qt 的 QTipLabel::rect 有两用：tipChanged 里 `rect.contains(pos)`
+ *         判「兴趣点是否已离开锚定区」，以及 mouseMoveEvent 的移出隐藏；
+ *         **落位由 placeTip(pos) 负责，rect 在 placeTip 里零引用**
+ *         （qtooltip.cpp:346-400 全文不读 rect）。本实现同口径：rect 只做
+ *         判重/移出隐藏，**不再作落位锚**（见 XToolTip_showText 的落位段）。 */
+static XRect s_tooltipRect = { .x = 0, .y = 0, .width = 0, .height = 0 };
 /** @brief 显示时长记录（本实现不启动定时器）。 */
 static int s_tooltipMsecShowTime = -1;
 /** @brief 全局提示控件（对象拥有；惰性创建）。 */
@@ -81,6 +91,9 @@ static void xtooltip_hideImmediately(void)
     s_tooltipVisible = false;
     s_tooltipRelatedWidget = NULL;
     s_tooltipMsecShowTime = -1;
+    /* 判重状态整体作废（等价 Qt 的 QTipLabel 实例 deleteLater：新提示按
+     * 新状态创建）。矩形清成零矩形（isNull）。 */
+    XRect_init(&s_tooltipRect, 0, 0, 0, 0);
 }
 
 /** @brief 淡出定时器回调：300ms 到点后真正隐藏。 */
@@ -240,6 +253,42 @@ static void xtooltip_restartExpire(int msecShowTime)
     XTimer_start_base(s_expireTimer);
 }
 
+/** @brief 取提示落位用的光标尺寸（对标 QTipLabel::placeTip 的
+ *         `platformScreen->cursor()->size()`，qtooltip.cpp:373-377）。
+ *  @details Qt 从平台光标读尺寸，再经 QHighDpi::fromNativePixels 折算成
+ *           逻辑像素；**与光标形状无关**（同一屏恒同尺寸）。各平台口径：
+ *             - 通用缺省 `QPlatformCursor::size()` = (16,16)
+ *               （qplatformcursor.cpp:101-104）；
+ *             - X11/xcb 取平台主题 `MouseCursorSize`，缺省回落 **24**
+ *               （qxcbcursor.cpp:292-297 `return QSize(24, 24);`）。
+ *           **本框架的边界**：`XCursorPlatformBackend` 只有 4 个钩子
+ *           （查位置/移位置/应用到窗口/清窗口光标，见 XCursor.h:234-246），
+ *           **没有尺寸查询口**，也没有 Qt 的 platformTheme 主题提示通道 ⇒
+ *           无平台后端尺寸可优先取。故这里保留框架现有的光标值：内建经典
+ *           箭头精灵尺寸 XCURSOR_SW_ARROW_W/H（12×19，XCursor.h:301-302 /
+ *           XCursor.c:421-429），口径等价 Qt 通用缺省的 `size()`（与形状
+ *           无关的全局常量）。**已知偏差**：xcb 缺省是 24，故本实现的偏移
+ *           比 Qt/xcb 少 5px（19 vs 24）——等 XCursor 增加尺寸钩子
+ *           （或在后端注册时传入主题尺寸）后，本函数只改取值来源即可，
+ *           落位公式不动。XCURSOR_ON=0（光标模块整体裁剪）时回落到 Qt
+ *           通用缺省 (16,16)；钩子返回非正值（未初始化/裁剪）时同样回落
+ *           (16,16)，避免零/负偏移。
+ *  @param w 输出宽（可为 NULL）；h 输出高（可为 NULL）。
+ *  @return 无返回值。 */
+static void xtooltip_cursorSize(int* w, int* h)
+{
+    int cw = 16;
+    int ch = 16;
+#if XCURSOR_ON
+    cw = XCursor_swArrowWidth();
+    ch = XCursor_swArrowHeight();
+    if (cw <= 0) cw = 16;
+    if (ch <= 0) ch = 16;
+#endif
+    if (w) *w = cw;
+    if (h) *h = ch;
+}
+
 /* ==================== 静态 API（对标 QToolTip） ==================== */
 
 void XToolTip_showText(int x, int y, const XString* text, XWidget* widget,
@@ -247,6 +296,12 @@ void XToolTip_showText(int x, int y, const XString* text, XWidget* widget,
 {
     int px = x;
     int py = y;
+    /* 有效锚定矩形（对标 QTipLabel::setTipRect，qtooltip.cpp:265-270：
+     * rect 非空但 w 为 NULL 时 Qt 告警并**整体忽略**——widget/rect 都不
+     * 更新；本实现的 rect 是全局矩形、widget 是锚定控件，同口径：没有
+     * 关联控件就不存在可信的兴趣区域，rect 一律按空处理）。 */
+    const XRect* anchorRect = (rect && widget) ? rect : NULL;
+
     if (!text || XContainer_size_base((const XContainer*)text) == 0) {
         /* 空文本等价 hideText（对标 QToolTip::showText 的
          * text.isEmpty() 分支，qtooltip.cpp:439-446：空文本隐藏当前
@@ -254,15 +309,34 @@ void XToolTip_showText(int x, int y, const XString* text, XWidget* widget,
         XToolTip_hideText();
         return;
     }
-    /* 对标 Qt 复用分支（qtooltip.cpp:444-455）+ QTipLabel::tipChanged
-     * （qtooltip.cpp:402-411）：提示已可见且文本相同、关联控件相同
-     * （rect 本实现未建模，等价空 rect → tipChanged 返 false）时直接
-     * 返回不移动不重摆——文档口径「text 与当前提示相同则提示不移动」
-     * （qtooltip.cpp:437-439）。 */
+    /* 复用判重（逐条复刻 QTipLabel::tipChanged，qtooltip.cpp:402-414，
+     * 以及 QToolTip::showText 的复用分支 qtooltip.cpp:441-457）：
+     *   `if (text != 当前文本) return true;`
+     *   `if (o != widget)        return true;`
+     *   `if (!rect.isNull())     return !rect.contains(pos);`
+     *   `else                    return false;`
+     * 注意 Qt 的 rect 是 **QTipLabel 已存的那一份**，传入的新 rect 不参与
+     * 比较——它只在「确认变化」后经 setTipRect 落库（qtooltip.cpp:453），
+     * 并在 placeTip 里重摆。故「同一文本 + 同一控件 + 新兴趣点仍落在已存
+     * 矩形内」⇒ return false ⇒ 不移动、不重设文本、不重启到期计时、也
+     * **不更新已存矩形**（原文「If the text is the same as the currently
+     * shown tooltip, the tip will not move」，qtooltip.cpp:433-434）。
+     *
+     * 坐标约定：Qt 的 pos 是全局点、rect 是控件局部矩形，tipChanged 前先
+     * `w->mapFromGlobal(pos)`（qtooltip.cpp:448-451）；本框架的 rect 由
+     * 各调用点（XWidget ENTER 链、XTabBar/XMenu/XToolBox 悬停条目）按
+     * **全局矩形**传入，与 pos 同一坐标系 ⇒ 直接以 (x,y) 做 contains，
+     * 不做控件局部映射。矩形空值语义用框架原语 XRect_isNull（等价
+     * QRect::isNull，qrect.h:164-165：宽高同时为 0，与原点无关）。 */
     if (s_tooltipVisible && s_tooltipText &&
         XString_equals(s_tooltipText, text, XChar_CaseSensitive) &&
-        s_tooltipRelatedWidget == widget)
-        return;
+        s_tooltipRelatedWidget == widget) {
+        if (XRect_isNull(&s_tooltipRect))
+            return; /* Qt 的 `rect.isNull()` 分支 ⇒ tipChanged false。 */
+        if (XRect_contains(&s_tooltipRect, x, y))
+            return; /* 新兴趣点仍在已存矩形内 ⇒ tipChanged false。 */
+        /* 落在已存矩形外 ⇒ tipChanged true：往下走重摆（并更新已存矩形）。 */
+    }
     xtooltip_ensureWidget();
     if (!s_tooltipWidget) {
         /* 无窗口环境：仅存储状态，安全退化不显示。 */
@@ -271,6 +345,10 @@ void XToolTip_showText(int x, int y, const XString* text, XWidget* widget,
         s_tooltipY = y;
         s_tooltipRelatedWidget = widget;
         s_tooltipMsecShowTime = msecShowTime;
+        if (anchorRect)
+            s_tooltipRect = *anchorRect;
+        else
+            XRect_init(&s_tooltipRect, 0, 0, 0, 0);
         xtooltip_setText(text);
         s_tooltipVisible = true;
         return;
@@ -279,45 +357,92 @@ void XToolTip_showText(int x, int y, const XString* text, XWidget* widget,
     s_tooltipY = y;
     s_tooltipRelatedWidget = widget;
     s_tooltipMsecShowTime = msecShowTime;
+    /* 已存矩形随本次（重）摆更新——等价 setTipRect（qtooltip.cpp:453：
+     * 只在 tipChanged 为真/新建提示时调用）。 */
+    if (anchorRect)
+        s_tooltipRect = *anchorRect;
+    else
+        XRect_init(&s_tooltipRect, 0, 0, 0, 0);
     /* 改文本/换锚点复用提示：取消未决淡出（对标 QTipLabel::reuseTip →
      * restartExpireTimer 的 `hideTimer.stop()`，qtooltip.cpp:167/178）。 */
     xtooltip_stopHideTimer();
     xtooltip_setText(text);
     xtooltip_applyAppearance();
     xtooltip_updateSize();
-    /* 锚定落位（设计口径 2026-11-07，偏离 Qt 的鼠标点/显式点落位）：
-     * 调用方给出悬停控件全局区域（rect）时，提示悬于控件上方——底边
-     * 对齐控件上缘（GAP 2px），不再覆盖被悬停的控件本身；上方放不下
-     * （越出屏幕工作区上缘）降级到控件下方，下放再越出下缘则按工作区
-     * 下缘回收；水平与控件左缘对齐并钳制在工作区内。无 rect 保持 Qt
-     * 原语义：按传入坐标落位（QToolTip::showText 显式 pos，API 测试
-     * 路径与无宿主退化路径不受影响）。 */
-    if (rect) {
-        XPoint anchor;
-        XRect avail;
+    /* 落位（对标 QTipLabel::placeTip，qtooltip.cpp:369-400）：Qt 一律以
+     * **传入的兴趣点 pos** 加**光标偏移**落位，rect 在 placeTip 里零引用
+     * ——它只服务 tipChanged 判重与 mouseMoveEvent 的「移出即隐藏」
+     * （qtooltip.cpp:402-414 / 329-332）。故此处同样只按 (x,y) 落位：
+     *   `QPoint p = pos;`
+     *   `offset = QPoint(2, cursorSize.height());`      (qtooltip.cpp:378)
+     *   `p += offset;`                                  (qtooltip.cpp:383)
+     *   `if (p.x + w > 右界) p.x -= 4 + w;`             (qtooltip.cpp:386-387)
+     *   `if (p.y + h > 下界) p.y -= 24 + h;`            (qtooltip.cpp:388-389)
+     *   `if (p.y < 上界) p.y = 上界;`                   (qtooltip.cpp:390-391)
+     *   `if (p.x + w > 右界) p.x = 右界 - w;`           (qtooltip.cpp:392-393)
+     *   `if (p.x < 左界) p.x = 左界;`                   (qtooltip.cpp:394-395)
+     *   `if (p.y + h > 下界) p.y = 下界 - h;`           (qtooltip.cpp:396-397)
+     * 「越底上翻」是 `-= 24 + 提示高`（不是「贴到点上缘」），24 是 Qt 的
+     * 硬编码常量；先按 24+高 回退，再逐边钳进边界（顺序同 Qt：同轴内
+     * 「回退 → 上左钳 → 下右钳」）。
+     *
+     * 边界取 (x,y) 所在屏的**屏幕几何** `screen->geometry()`
+     * （qtooltip.cpp:385 `QRect screenRect = screen->geometry();`）——
+     * **含任务栏/面板区域**：提示是 override-redirect 顶层弹层，Qt 也只按
+     * 整屏收边，**不**被 availableGeometry 抬高（旧 X 实现取可用几何 ⇒
+     * 贴底时被任务栏顶起，与 Qt 差一截，2026-11-27 对齐收正）。
+     * 找不到屏（无窗口系统/离屏宿主）时不做任何收边，但**光标偏移照加**
+     * ——偏移来自 Qt 公式而非屏幕，与有无屏无关。
+     *
+     * 探针口径（任务书/既有 Qt 6.8.3 offscreen 探针记录，800×800 屏、
+     * 缺省 16×16 光标、提示高 24）：pos(300,200) ⇒ 观察几何 y=218；
+     * pos(150,790) 越底 ⇒ y=760。两值都等于公式 +2px，多出的 2px 是 Qt
+     * 顶层提示窗的帧边距（pos+16+2=218；790+18−24−24=760），x 方向的观察
+     * +4 同理是「公式 2 + 帧 2」。本框架提示窗是无边框 override-redirect
+     * 弹层（见 xtooltip_ensureWidget 的 ToolTip 类型注释）⇒ 观察位置**就是**
+     * 公式值 (x+2, y+光标高)；光标高取框架现有光标值（内建箭头精灵 19，
+     * 来源与边界见 xtooltip_cursorSize 的 @details）。 */
+    {
+        XPoint interest;
+        XRect screenRect;            /* Qt：screen->geometry()（整屏，含任务栏）。 */
         XScreen* screen;
         int tipW = XWidget_width(s_tooltipWidget);
         int tipH = XWidget_height(s_tooltipWidget);
-        const int gap = 2;
-        anchor.x = rect->x;
-        anchor.y = rect->y;
-        avail.x = 0; avail.y = 0;
-        avail.width = 0; avail.height = 0;
-        screen = XGuiApplication_screenAt(&anchor);
+        int cursorW = 16;
+        int cursorH = 16;
+
+        interest.x = x;
+        interest.y = y;
+        xtooltip_cursorSize(&cursorW, &cursorH);
+        /* Qt 公式：`QPoint p = pos; ... p += QPoint(2, cursorSize.height())`。 */
+        px = x + 2;
+        py = y + cursorH;
+        /* 超大手型光标（光标高 > 2×提示高）时 Qt 改贴右侧：`offset =
+         * QPoint(cursorSize.width()/2, 0)`（qtooltip.cpp:379-381）。正常
+         * 字号提示高 ≥ 光标高/2 ⇒ 等价不触发，仍按 Qt 原样复刻。 */
+        if (cursorH > 2 * tipH) {
+            px = x + cursorW / 2;
+            py = y;
+        }
+        screenRect.x = 0; screenRect.y = 0; screenRect.width = 0; screenRect.height = 0;
+        screen = XGuiApplication_screenAt(&interest);
         if (screen)
-            avail = XScreen_availableGeometry(screen);
-        px = rect->x;
-        py = rect->y - tipH - gap;
-        if (avail.height > 0 && py < avail.y)
-            py = rect->y + rect->height + gap;  /* 上方放不下→控件下方 */
-        if (avail.height > 0 && py + tipH > avail.y + avail.height)
-            py = avail.y + avail.height - tipH; /* 下方越缘→工作区下缘回收 */
-        if (avail.width > 0) {
-            if (px + tipW > avail.x + avail.width)
-                px = avail.x + avail.width - tipW;
-            if (px < avail.x) px = avail.x;
-        } else if (px < 0) {
-            px = 0;
+            screenRect = XScreen_geometry(screen);   /* 对标 qtooltip.cpp:385。 */
+        if (screenRect.width > 0) {
+            if (px + tipW > screenRect.x + screenRect.width)
+                px -= 4 + tipW;                     /* 右侧放不下 → 左移提示宽+4 */
+            if (px + tipW > screenRect.x + screenRect.width)
+                px = screenRect.x + screenRect.width - tipW;  /* 仍越右缘 → 贴右缘 */
+            if (px < screenRect.x)
+                px = screenRect.x;                  /* 越左缘 → 贴左缘 */
+        }
+        if (screenRect.height > 0) {
+            if (py + tipH > screenRect.y + screenRect.height)
+                py -= 24 + tipH;                    /* 下方放不下 → 上翻提示高+24 */
+            if (py < screenRect.y)
+                py = screenRect.y;                  /* 越上缘 → 贴上缘 */
+            if (py + tipH > screenRect.y + screenRect.height)
+                py = screenRect.y + screenRect.height - tipH; /* 仍越下缘 → 贴下缘 */
         }
     }
     XWidget_move_2(s_tooltipWidget, &(XPoint){px, py});
@@ -353,7 +478,10 @@ void XToolTip_hideText(void)
      * ——隐藏**延迟 300ms**（淡出动画时长）。淡出期间 isVisible() 仍为
      * true、text() 仍可取（实例尚未 deleteLater）；300ms 到点才真正收起
      * 并清状态。本机 Qt 6.8 探针：hideText 后立即 isVisible()==1，
-     * 350ms 后为 0。gaps 211 的旧实现为立即 XWidget_hide。 */
+     * 350ms 后为 0。gaps 211 的旧实现为立即 XWidget_hide。
+     * 判重键（文本 + 控件 + 矩形）随 xtooltip_hideImmediately 一起清除
+     * ——淡出窗口内 text() 仍可读（Qt 的 QTipLabel 实例尚未 deleteLater，
+     * 同口径），到点后新 showText 一律按新键重建落位。 */
     if (!s_tooltipVisible)
         return; /* 不可见/无提示：Qt 的 instance 为空分支，无操作。 */
     xtooltip_startHideTimer();
@@ -433,6 +561,22 @@ void XToolTip_setPalette(const XPalette* palette)
 #else
     (void)palette;
 #endif
+}
+
+/* ==================== X 扩展：提示控件观察面（非 QToolTip API） ============ */
+
+/** @brief 返回当前全局提示控件的**借用**指针（尚未创建时为 NULL）。
+ *  @details 这是 **X 扩展**（QToolTip 没有对应 API，不计入 Qt 对齐面）：
+ *           Qt 侧的对齐测试经 `QApplication::topLevelWidgets()` 找
+ *           `qtooltip_label` 观察落位；本框架的顶层控件注册表挂在
+ *           XGuiApplication 实例上，而 `XinYueC_Static --test qt-align`
+ *           宿主只建 XCoreApplication（无 GUI 应用实例）⇒ 注册表不可用。
+ *           本入口为该宿主与诊断工具提供同一观察面（读 XWidget_geometry
+ *           等）。返回的控件归本模块所有，调用方不得释放、隐藏或移动它。
+ */
+XWidget* XToolTip_tipWidget(void)
+{
+    return s_tooltipWidget;
 }
 
 #endif /* XWIDGET_ON */

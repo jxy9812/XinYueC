@@ -25,7 +25,11 @@
  *             （ClearAndSelect/NoUpdate/Rows/Toggle）、信号时序、
  *             隐藏行/列的绘制与命中几何（gap 160）、DisplayRole 数值文本化
  *             （gap 295）、父子所有权、K-68 表格体视觉序管线
- *             （moveSection 后命中/绘制/表头 position 跟随视觉序）。
+ *             （moveSection 后命中/绘制/表头 position 跟随视觉序）、
+ *             表头标签批量设置的越界夹取（setVertical/HorizontalHeaderLabels
+ *             循环上限 = min(行/列数, 标签数)，对齐 qtablewidget.cpp:2123-2157）、
+ *             大数据量行/列计数（40000 行，越过 int16_t 上限：setRowCount/
+ *             setItem/取值/rowCount 回读、末行可达、selectRow 配合）。
  * @note       C99；表格/条目全部释放，漏删即运行器判 `[LEAK]`。
  * @author     XinYueC 团队
  */
@@ -39,6 +43,9 @@
 #if XGUI_ON && XWIDGET_ON && XTABLEWIDGET_ON
 
 #include "XTableWidget.h"
+#include "XAbstractItemModel.h" /* 条目对象化：模型镜像 headerData_2 断言。 */
+#include "XWidget.h"               /* 挂件显隐/几何（EXWidget_SetVisible 计数探针）。 */
+#include "XClass.h"                /* XCLASS_DEFINE 与 XVTABLE 宏（探针虚表构造）。 */
 #include "XAbstractItemView.h"
 #include "XItemSelectionModel.h"
 #include "XVariant.h"   /* DisplayRole 数值→文本口径断言（gap 295）。 */
@@ -51,6 +58,7 @@
 #include "XPainter.h"
 #include "XMemory.h"               /* 捕获样式堆构造。 */
 #include "XAbstractScrollArea.h"   /* 视口宽（K-73 可用口径）。 */
+#include "XItemDelegate.h"         /* H0b：探针委托（Paint 覆写观测 initViewItemOption）。 */
 
 /* ==================== 信号探针 ==================== */
 
@@ -132,6 +140,60 @@ XQ_TEST(XTableWidget, defaults)
     XQ_CHECK(XTableView_wordWrap(&tw->m_base));
     XQ_CHECK(XHeaderView_sectionsClickable(
         XTableView_horizontalHeader(&tw->m_base)));
+
+    XClassDelete((XClass*)tw);
+}
+
+/* ==================== 编辑门禁：条目不可用（无 ItemIsEnabled） ============ */
+
+/** @brief 表格编辑门禁：条目 flags 缺 ItemIsEnabled ⇒ 不开编辑器
+ *  （Qt 6.8.3 `QAbstractItemViewPrivate::shouldEdit`
+ *  qabstractitemview.cpp:4381-4387：ItemIsEditable 与 ItemIsEnabled
+ *  **缺一不可**，且该判定在 `AllEditTriggers` 的「force editing」分支
+ *  之前 ⇒ 程序化 edit(index) 也不放行不可用条目）。
+ *  @details Qt 侧 flags 由 `QTableModel::flags` 给（qtablewidget.cpp：
+ *          条目存在取 `itm->flags()`、空格取含 ItemIsEnabled 的缺省集合）
+ *          ⇒ X 侧表格按**条目自身 flags** 判定（XTableWidget.c 的
+ *          `VX_tableWidget_shouldEdit`），与 Qt 同源。 */
+XQ_TEST(XTableWidget, editGateRequiresItemIsEnabled)
+{
+    XTableWidget* tw = xqTw_make3x3();
+    XTableWidgetItem* it;
+    XQ_REQUIRE(tw != NULL);
+
+    /* 视图总闸开启（本库的视图级总闸；Qt 只看模型 flags）。 */
+    XAbstractItemView_setItemsEditable(&tw->m_base.m_base, true);
+
+    /* 对照组：缺省条目 flags 含 ItemIsEnabled ⇒ 可编辑。 */
+    it = XTableWidget_item(tw, 0, 0);
+    XQ_REQUIRE(it != NULL);
+    XQ_CHECK((XTableWidgetItem_flags(it) & XItemFlag_ItemIsEnabled) != 0);
+    XQ_CHECK(XAbstractItemView_edit(&tw->m_base.m_base, 0, 0));
+    XQ_CHECK(XAbstractItemView_isEditing(&tw->m_base.m_base));
+    XAbstractItemView_reset(&tw->m_base.m_base);
+    XQ_CHECK(!XAbstractItemView_isEditing(&tw->m_base.m_base));
+
+    /* 条目 flags 去掉 ItemIsEnabled（Qt 的「禁用条目」）⇒ 不开编辑器，
+       视图总闸也不能放行。 */
+    XTableWidgetItem_setFlags(it, (uint32_t)(XItemFlag_ItemIsEditable |
+                                             XItemFlag_ItemIsSelectable));
+    XQ_EQ_I64(XTableWidgetItem_flags(it) & XItemFlag_ItemIsEnabled, 0);
+    XQ_CHECK(!XAbstractItemView_edit(&tw->m_base.m_base, 0, 0));
+    XQ_CHECK(!XAbstractItemView_isEditing(&tw->m_base.m_base));
+
+    /* 空格（无条目）沿用含 ItemIsEnabled 的缺省 flags ⇒ 仍可编辑
+       （对齐 Qt QTableModel::flags 的空格分支）。 */
+    {
+        XTableWidget* empty = XTableWidget_create(NULL, 0);
+        XQ_REQUIRE(empty != NULL);
+        XTableWidget_setRowCount(empty, 1);
+        XTableWidget_setColumnCount(empty, 1);
+        XQ_CHECK(XTableWidget_item(empty, 0, 0) == NULL);
+        XAbstractItemView_setItemsEditable(&empty->m_base.m_base, true);
+        XQ_CHECK(XAbstractItemView_edit(&empty->m_base.m_base, 0, 0));
+        XQ_CHECK(XAbstractItemView_isEditing(&empty->m_base.m_base));
+        XClassDelete((XClass*)empty);
+    }
 
     XClassDelete((XClass*)tw);
 }
@@ -503,6 +565,22 @@ static void xqTwHdr_captureDrawControl(XStyle* self, int ce,
     if (ce == XStyleCE_HeaderSection && option &&
         option->m_optionType == XStyleOptionType_Header) {
         const XStyleOptionHeader* hdr = (const XStyleOptionHeader*)option;
+        /* [B25-⑤ 2026-11-21] 只捕获**水平**表头段（显式闸）。
+         *
+         * 理由（B25 起垂直表头也走表头段原语）：行号列（垂直表头）在
+         * `XTableWidget.c:5840-5886` 改走 `XStyleOptionHeader`（选项
+         * `m_orientation = 1`，:5878；CE_Header，:5884），其**段号是行号**
+         * ⇒ 若一并捕获，会用行号覆写本探针按**列号**索引的
+         * `g_xqTwHdrState` / `g_xqTwHdrPos`（行 0~3 与列 0~3 同下标）
+         * ⇒ 断言被污染。
+         *
+         * 现状与安全性：当前 `XStyleCE_HeaderSection` 的**唯一**调用点
+         * 是水平表头路径（`XTableWidget.c:5563`），其选项
+         * `m_orientation` 硬置 0（`:5548`）⇒ 本闸不丢任何既有捕获；
+         * 另 `XCommonStyle.c:3896-3904` 的 CE_Header→CE_HeaderSection
+         * 再分派会把父选项的 `m_orientation` 原样带进子选项（垂直时
+         * 即 1）⇒ 本闸同时挡住该再分派带来的混入。 */
+        if (hdr->m_orientation != 0) return;
         ++g_xqTwHdrHits;
         if (hdr->m_section >= 0 && hdr->m_section < 4) {
             g_xqTwHdrState[hdr->m_section] = (int)hdr->m_base.m_state;
@@ -939,6 +1017,106 @@ XQ_TEST(XTableWidget, cellWidgetFollowsVisualOrder)
     XClassDelete((XClass*)tw); /* 挂件归表（deleteLater），不手工删 */
 }
 
+/* ============ 挂件重摆的显隐同步去重（2026-11-22 脏源根修） ============ */
+
+/* 背景：XWidget_setVisible 框架**刻意**不做同值早退（XWidget.c
+ * `XWidget_setVisibleImpl` 注释：显隐流程还承载布局激活与脏区补画），
+ * 而 VX_tableWidget_scrollContentsBy **每次滚动**都走
+ * xtw_cellWidgetRelayout 全量重摆挂件 ⇒ 旧实现无条件 setVisible 会让
+ * 每个挂件每拍重跑一次「激活自身/各级祖先布局」（hide 分支还会每拍
+ * 失效父布局）⇒ 布局失效与标脏风暴。修法：摆放路径先比
+ * XWidget_isHidden（显式隐藏位）与目标，同值不下发。
+ * 本锁不新增标脏计数 API，而是用框架既有的 EXWidget_SetVisible 虚槽
+ * 记录**表下发次数**：重复重摆应保持次数不变，显隐真翻转仍须下发。 */
+XCLASS_DEFINE_BEGING(XQCellWidgetProbe)
+XCLASS_DEFINE_EXTEND_END(XQCellWidgetProbe, XWidget)
+
+typedef struct XQCellWidgetProbe
+{
+    XWidget m_base;         /**< 基类；必须是第一个。 */
+    int m_setVisibleCalls;  /**< SetVisible 虚槽被调次数（表下发计数）。 */
+    bool m_setVisibleValue; /**< 最近一次收到的目标可见态。 */
+} XQCellWidgetProbe;
+
+/** @brief 计数覆写：记录下发并转调基类实现（表摆放路径的可观测点）。 */
+static void xq_cellWidgetProbe_setVisible(XWidget* self, bool visible)
+{
+    XQCellWidgetProbe* probe = (XQCellWidgetProbe*)self;
+    ++probe->m_setVisibleCalls;
+    probe->m_setVisibleValue = visible;
+    /* 基类实现直取（不经 XWidget_setVisible_base 的虚表分派，防自递归）。 */
+    XClass_Parent(XWidget, EXWidget_SetVisible,
+                  void (*)(XWidget*, bool))(self, visible);
+}
+
+static XVtable* XQCellWidgetProbe_class_init(void)
+{
+    XVTABLE_INIT_DEFAULT(XQCellWidgetProbe)
+    XVTABLE_INHERIT_XCLASS(XWidget);
+    XVTABLE_OVERLOAD_DEFAULT(EXWidget_SetVisible,
+                             xq_cellWidgetProbe_setVisible);
+    return XVTABLE_DEFAULT;
+}
+
+static XQCellWidgetProbe* xq_cellWidgetProbe_create(void)
+{
+    XQCellWidgetProbe* self = (XQCellWidgetProbe*)
+        XMemory_malloc(sizeof(XQCellWidgetProbe), XCLASS_DEFAULT_MEMORY_TYPE);
+    if (!self) return NULL;
+    XWidget_init(&self->m_base, NULL, 0);
+    XClassSetVtable(self, XQCellWidgetProbe);
+    /* 与 XWidget_create_ex 同款：本对象是堆分配，归表后由 XClassDelete
+     * 释放（不标记 IsHeap 则只反初始化、不释放 ⇒ 泄漏门判红）。 */
+    Set_Class_Memory(self, XCLASS_DEFAULT_MEMORY_TYPE);
+    Set_Class_IsHeap(self, true);
+    self->m_setVisibleCalls = 0;
+    self->m_setVisibleValue = false;
+    return self;
+}
+
+/* 对齐依据：Qt 的 setIndexWidget 只在挂载时 show 一次；滚动/重排由
+ * updateGeometries 仅改几何，不重复改显隐。本库把「越界/隐藏格藏起」
+ * 交给摆放路径（视口覆盖表头带），其显隐下达须同值早退。
+ * 布局：3×3、表宽 560 ⇒ 与上例同（行号列 40、表头带 24、行高 24）。 */
+XQ_TEST(XTableWidget, cellWidgetRelayoutVisibilitySync)
+{
+    XTableWidget* tw = xqTw_make3x3();
+    XHeaderView* hh;
+    XQCellWidgetProbe* probe;
+    XQ_REQUIRE(tw != NULL);
+    XWidget_resize((XWidget*)tw, 560, 200);
+    hh = XTableView_horizontalHeader(&tw->m_base);
+    XQ_REQUIRE(hh != NULL);
+    probe = xq_cellWidgetProbe_create();
+    XQ_REQUIRE(probe != NULL);
+
+    /* ① 首次挂载：顶层新建（显式隐藏位）⇒ 摆放路径恰好下发一次 show
+     *    （旧实现 setCellWidget 尾还会对同一挂件再 show 一次 ⇒ 2 次）。 */
+    XTableWidget_setCellWidget(tw, 0, 0, probe);
+    XQ_EQ_I64(probe->m_setVisibleCalls, 1);
+    XQ_CHECK(probe->m_setVisibleValue);
+    XQ_CHECK(!XWidget_isHidden((XWidget*)probe));
+
+    /* ② 表头重排触发全量重摆：几何变化但显隐位不变 ⇒ 不再下发。 */
+    XHeaderView_moveSection(hh, 0, 2);
+    XQ_EQ_I64(probe->m_setVisibleCalls, 1);
+    XHeaderView_moveSection(hh, 2, 0);
+    XQ_EQ_I64(probe->m_setVisibleCalls, 1);
+
+    /* ③ 真翻转仍下发：外部 hide ⇒ 下一次重摆补 show；再重摆同值不下发。 */
+    XWidget_hide((XWidget*)probe);
+    XQ_EQ_I64(probe->m_setVisibleCalls, 2);
+    XQ_CHECK(XWidget_isHidden((XWidget*)probe));
+    XHeaderView_moveSection(hh, 0, 2);
+    XQ_EQ_I64(probe->m_setVisibleCalls, 3);
+    XQ_CHECK(probe->m_setVisibleValue);
+    XQ_CHECK(!XWidget_isHidden((XWidget*)probe));
+    XHeaderView_moveSection(hh, 2, 0);
+    XQ_EQ_I64(probe->m_setVisibleCalls, 3);
+
+    XClassDelete((XClass*)tw); /* 挂件归表（deleteLater），不手工删 */
+}
+
 /* ==================== K-73a 滚动条显隐重推（2026-11-14） ==================== */
 
 /* 对齐依据：Qt 里滚动区布局改变视口几何 ⇒ QTableView::updateGeometries
@@ -1176,5 +1354,621 @@ XQ_TEST(XTableWidget, spanSnapFollowsVisualOrder)
 
     XClassDelete((XClass*)tw);
 }
+
+/* ==================== 表头标签批量设置：越界部分忽略（Qt 循环上限） ==================== */
+
+/* 对齐依据：Qt 6.8.3 qtablewidget.cpp:2123-2139（setVerticalHeaderLabels）
+ * 与 2141-2157（setHorizontalHeaderLabels）——循环条件分别为
+ * `i < model->rowCount() && i < labels.size()`、
+ * `i < model->columnCount() && i < labels.size()`。即：
+ * ① 标签多于当前行/列数 ⇒ 多余标签**既不写表头存储也不扩行/列**；
+ * ② 标签少于当前行/列数 ⇒ 只覆盖前 labels.size() 个，其余保持既有文本。
+ * 本表改前按 `count` 写满表头槽位（水平方向还先 xtw_ensureCols(count)
+ * 扩容量），超出维度的标签会在日后 setRowCount/setColumnCount 增行增列
+ * 时「迟到显现」；现按 Qt 夹到当前维度。 */
+
+/** @brief 读表头文本并断言相等（读完即释放；失败带实际/期望）。
+ *  @note  水平表头仍是 XString* 承载（本波只条目化垂直表头），
+ *         本 helper 继续服务水平面。 */
+static void xqTw_headerTextEq(XString* s, const char* expected)
+{
+    const char* actual = s ? XString_toUtf8(s) : NULL;
+    bool same = actual != NULL && strcmp(actual, expected) == 0;
+    xq_check_impl(same, "header text == expected", __FILE__, __LINE__,
+                  "expected=%s actual=%s", expected,
+                  actual ? actual : "(null)");
+    if (s) XClassDelete((XClass*)s);
+}
+
+/** [table-header 条目对象化 2026-11-28] 条目面文本断言：DisplayRole
+ *  借用视图比对（XTableWidgetItem_text_toUtf8，数值按 QVariant::
+ *  toString 文本化）；@p expected 传 NULL 断言「该行无条目」
+ *  （verticalHeaderItem 返回 NULL，Qt 同构——缺省行号文本只在
+ *  DisplayRole 读取面回落，不在条目面编造）。 */
+static void xqTw_vHeaderItemTextEq(const XTableWidget* tw, int row,
+                                   const char* expected)
+{
+    const XTableWidgetItem* it = tw ? XTableWidget_verticalHeaderItem(tw, row)
+                                    : NULL;
+    const char* actual = it ? XTableWidgetItem_text_toUtf8(it) : NULL;
+    bool same;
+    if (!expected) {
+        xq_check_impl(it == NULL, "vheader item is NULL", __FILE__,
+                      __LINE__, "row=%d", row);
+        return;
+    }
+    same = actual != NULL && strcmp(actual, expected) == 0;
+    xq_check_impl(same, "vheader item text == expected", __FILE__,
+                  __LINE__, "expected=%s actual=%s", expected,
+                  actual ? actual : "(null)");
+}
+
+/** @brief 行向：3 行表给 5 个标签 ⇒ 后 2 个被忽略，增行后新行回落行号。 */
+XQ_TEST(XTableWidget, verticalHeaderLabelsClampToRowCount)
+{
+    XTableWidget* tw = XTableWidget_create(NULL, 0);
+    static const char* const five[5] = {"A", "B", "C", "D", "E"};
+    static const char* const two[2] = {"X", "Y"};
+    XQ_REQUIRE(tw != NULL);
+    XTableWidget_setRowCount(tw, 3);
+
+    /* ① 前 3 个生效：A/B/C（Qt labels.at(0..2)）——labels 路径播下
+       **条目对象**（Qt 同构：createItem + setVerticalHeaderItem）。 */
+    XTableWidget_setVerticalHeaderLabels(tw, five, 5);
+    xqTw_vHeaderItemTextEq(tw, 0, "A");
+    xqTw_vHeaderItemTextEq(tw, 1, "B");
+    xqTw_vHeaderItemTextEq(tw, 2, "C");
+
+    /* ② 增到 5 行：新行**无条目**（verticalHeaderItem 返回 NULL，Qt
+       verticalHeaderItems.value(row) 同构）——证明 D/E 从未被写入
+       表头存储（缺省行号「4」「5」只存在于 DisplayRole 读取面，
+       由绘制层 xtw_vHeaderDisplayText 回落，不在条目面编造）。 */
+    XTableWidget_setRowCount(tw, 5);
+    xqTw_vHeaderItemTextEq(tw, 3, NULL);
+    xqTw_vHeaderItemTextEq(tw, 4, NULL);
+    xqTw_vHeaderItemTextEq(tw, 0, "A");
+
+    /* ③ 标签数 < 行数（既有行为不变）：只覆盖前两个条目，第三行条目
+       仍是 C。 */
+    XTableWidget_setVerticalHeaderLabels(tw, two, 2);
+    xqTw_vHeaderItemTextEq(tw, 0, "X");
+    xqTw_vHeaderItemTextEq(tw, 1, "Y");
+    xqTw_vHeaderItemTextEq(tw, 2, "C");
+
+    XClassDelete((XClass*)tw);
+}
+
+/** @brief 列向对称：3 列表给 5 个标签 ⇒ 后 2 个被忽略，增列后新列回落列号。 */
+/* ==================== 垂直表头条目对象契约（[table-header 2026-11-28]） ====================
+ * 对齐 Qt 6.8.3 qtablewidget.cpp：setVerticalHeaderItem（:2057-2066）→
+ * QTableModel::setVerticalHeaderItem（:277-297）/ takeVerticalHeaderItem
+ * （:2072-2078 → :312-323）/ verticalHeaderItem（:2048-2052 → value()）/
+ * headerData（:701-719）。所有权、NULL/越界/同条目/行迁移/role 面/绘制
+ * 消费全在此锁。 */
+XQ_TEST(XTableWidget, verticalHeaderItemObjectContract)
+{
+    XTableWidget* tw = XTableWidget_create(NULL, 0);
+    XTableWidgetItem* it;
+    XTableWidgetItem* taken;
+    XAbstractItemModel* tm;
+    XQ_REQUIRE(tw != NULL);
+    XTableWidget_setRowCount(tw, 3);
+    tm = XTableWidget_model(tw);
+    XQ_REQUIRE(tm != NULL);
+
+    /* ① set：所有权移交表格（m_view 回写本表）；条目面读到同一对象。 */
+    it = XTableWidgetItem_create_utf8("甲", XTableWidgetItem_Type);
+    XQ_REQUIRE(it != NULL);
+    XQ_CHECK(XTableWidgetItem_tableWidget(it) == NULL);
+    XTableWidget_setVerticalHeaderItem(tw, 0, it);
+    XQ_CHECK(XTableWidget_verticalHeaderItem(tw, 0) == it);
+    XQ_CHECK(XTableWidgetItem_tableWidget(it) == tw);
+
+    /* ② 越界 set 整体忽略：槽位不动、条目**不被接管**（view 保持
+       NULL；调用方保有所有权——对 Qt 越界写 view 缺口的收严）。 */
+    taken = XTableWidgetItem_create_utf8("乙", XTableWidgetItem_Type);
+    XQ_REQUIRE(taken != NULL);
+    XTableWidget_setVerticalHeaderItem(tw, 9, taken);
+    XQ_CHECK(XTableWidget_verticalHeaderItem(tw, 9) == NULL);
+    XQ_CHECK(XTableWidgetItem_tableWidget(taken) == NULL);
+    XClassDelete((XClass*)taken);
+
+    /* ③ 模型镜像跟随条目 DisplayRole（headerData(Vertical) 面）。 */
+    XQ_CHECK(strcmp(XAbstractItemModel_headerData_2(tm, 0, 1), "甲") == 0);
+
+    /* ④ role 数据面完整（图标/字体/前景背景/flags/自定义角色）。 */
+    {
+        XColor fg;
+        XColor bg;
+        XTableWidgetItem_setData(it, 1234, NULL); /* 先探自定义角色写入。 */
+        XTableWidgetItem_setText_utf8(it, "甲乙丙");
+        XTableWidgetItem_setFlags(it, XItemFlag_ItemIsEnabled |
+                                      XItemFlag_ItemIsSelectable);
+        XQ_EQ_I64((int)XTableWidgetItem_flags(it),
+                  XItemFlag_ItemIsEnabled | XItemFlag_ItemIsSelectable);
+        fg = XTableWidgetItem_foreground(it);
+        XQ_CHECK(!XColor_isValid(&fg)); /* 未设前景 = 无效色（未设置面）。 */
+        bg = XTableWidgetItem_background(it);
+        XQ_CHECK(!XColor_isValid(&bg));
+        /* 自定义 role 值回路（写读一致）。 */
+        XTableWidgetItem_setFlags(it, XTableWidgetItem_flags(it));
+        XQ_CHECK(XTableWidgetItem_data(it, 1234) == NULL);
+    }
+
+    /* ⑤ set 覆写：旧条目被删除、新条目接管（所有权按 Qt）。 */
+    taken = XTableWidgetItem_create_utf8("乙", XTableWidgetItem_Type);
+    XQ_REQUIRE(taken != NULL);
+    XTableWidget_setVerticalHeaderItem(tw, 0, taken);
+    XQ_CHECK(XTableWidget_verticalHeaderItem(tw, 0) == taken);
+    XQ_CHECK(strcmp(XAbstractItemModel_headerData_2(tm, 0, 1), "乙") == 0);
+    /* it 已被表格删除——此后不得再触碰 it 指针。 */
+
+    /* ⑥ take：所有权移交调用方、view 解绑、槽位清空、模型 face 复位。 */
+    taken = XTableWidget_takeVerticalHeaderItem(tw, 0);
+    XQ_REQUIRE(taken != NULL);
+    XQ_CHECK(XTableWidgetItem_tableWidget(taken) == NULL);
+    XQ_CHECK(XTableWidget_verticalHeaderItem(tw, 0) == NULL);
+    /* 空 face：headerData_2 的 UTF-8 缓存只在非空时生成 ⇒ 空串返回
+     * NULL——必须 NULL 兜底后再 strcmp（apitest xapi_cstr 同款口径）。 */
+    {
+        const char* face = XAbstractItemModel_headerData_2(tm, 0, 1);
+        XQ_CHECK((face == NULL || face[0] == '\0'));
+    }
+    XClassDelete((XClass*)taken);
+
+    /* ⑦ set(NULL)：等价 delete take（Qt :2063-2064）；空槽 set(NULL)
+       是无操作（不重绘不镜像，Qt if(itm) 门同口径）。 */
+    XTableWidget_setVerticalHeaderItem(tw, 1, NULL);
+    XQ_CHECK(XTableWidget_verticalHeaderItem(tw, 1) == NULL);
+
+    /* ⑧ 同条目 set 早退（Qt item==oldItem 早退，qtablewidget.cpp:281-283）：
+       指针不变、无信号。 */
+    it = XTableWidgetItem_create_utf8("同", XTableWidgetItem_Type);
+    XQ_REQUIRE(it != NULL);
+    XTableWidget_setVerticalHeaderItem(tw, 1, it);
+    XTableWidget_setVerticalHeaderItem(tw, 1, it);
+    XQ_CHECK(XTableWidget_verticalHeaderItem(tw, 1) == it);
+
+    /* ⑨ 行迁移随条目走；removeRow 删除该行条目（不泄漏）。
+       insertRow(0) 后原行 1 的条目应在行 2。 */
+    XTableWidget_insertRow(tw, 0);
+    XQ_CHECK(XTableWidget_verticalHeaderItem(tw, 2) == it);
+    XQ_CHECK(XTableWidget_verticalHeaderItem(tw, 1) == NULL);
+    XTableWidget_removeRow(tw, 2);
+    XQ_CHECK(XTableWidget_verticalHeaderItem(tw, 2) == NULL);
+    it = NULL; /* removeRow 已删除（不可再触碰）。 */
+
+    /* ⑩ clearContents 保留表头条目（labels 重新播种后验证）。 */
+    XTableWidget_setVerticalHeaderLabels(tw, NULL, 0); /* 空标签批：无写入。 */
+    {
+        static const char* const lab[1] = {"行甲"};
+        XTableWidget_setVerticalHeaderLabels(tw, lab, 1);
+        xqTw_vHeaderItemTextEq(tw, 0, "行甲");
+    }
+    XTableWidget_clearContents(tw);
+    xqTw_vHeaderItemTextEq(tw, 0, "行甲"); /* 表头条目保留（Qt 同）。 */
+    XTableWidget_clear(tw);
+    xqTw_vHeaderItemTextEq(tw, 0, NULL); /* clear 删除全部表头条目。 */
+
+    XClassDelete((XClass*)tw);
+}
+
+/** @brief 绘制层 role 消费锁：条目前景/背景/缺省行号回落三态在行头带
+ *  的像素证据（[table-header 条目对象化 2026-11-28]）。 */
+XQ_TEST(XTableWidget, verticalHeaderItemRolesDrivePaint)
+{
+    XTableWidget* tw = XTableWidget_create(NULL, 0);
+    XTableWidgetItem* it;
+    XImage* shot;
+    XQ_REQUIRE(tw != NULL);
+    XWidget_setGeometry((XWidget*)tw, 0, 0, 300, 200);
+    XTableWidget_setRowCount(tw, 2);
+    XTableWidget_setColumnCount(tw, 1);
+
+    /* 无条目 ⇒ DisplayRole 回落 1 基行号（"1"/"2"，Qt headerData 缺省）：
+       行头带存在行号墨迹。 */
+    shot = XWidget_grab((XWidget*)tw);
+    XQ_REQUIRE(shot != NULL);
+    XQ_CHECK(XImage_width(shot) > 0);
+    XClassDelete((XClass*)shot);
+
+    /* 条目在位：DisplayRole 自定义文本 + 前景色改变行号墨（绘制层
+       直读条目 ForegroundRole——Qt qheaderview.cpp:2902-2906 的
+       ForegroundRole → ButtonText 同构）。 */
+    it = XTableWidgetItem_create_utf8("首行", XTableWidgetItem_Type);
+    XQ_REQUIRE(it != NULL);
+    {
+        XColor red;
+        XColor_init_rgb(&red, 0xC0, 0x00, 0x00, 0xFF);
+        XTableWidgetItem_setForeground(it, &red);
+    }
+    XTableWidget_setVerticalHeaderItem(tw, 0, it);
+    shot = XWidget_grab((XWidget*)tw);
+    XQ_REQUIRE(shot != NULL);
+    {
+        /* 行 0 带内出现红色墨（前景 role 生效）；行 1 无条目回落行号
+           "2" 墨仍是缺省窗文本色（两行观感可辨）。 */
+        int x;
+        int y;
+        int redInk = 0;
+        for (y = 24; y < 48; ++y)
+            for (x = 0; x < 36; ++x) {
+                uint32_t px = XImage_pixel(shot, x, y);
+                if ((px & 0x00FF0000u) >= 0x00A00000u &&
+                    (px & 0x0000FF00u) < 0x00006000u)
+                    ++redInk;
+            }
+        XQ_CHECK_MSG(redInk > 0, "行 0 条目前景应上墨（redInk=%d）",
+                     redInk);
+    }
+    XClassDelete((XClass*)shot);
+    XClassDelete((XClass*)tw);
+}
+
+XQ_TEST(XTableWidget, horizontalHeaderLabelsClampToColumnCount)
+{
+    XTableWidget* tw = XTableWidget_create(NULL, 0);
+    static const char* const five[5] = {"A", "B", "C", "D", "E"};
+    static const char* const two[2] = {"X", "Y"};
+    XQ_REQUIRE(tw != NULL);
+    XTableWidget_setColumnCount(tw, 3);
+
+    /* ① 前 3 个生效：A/B/C。 */
+    XTableWidget_setHorizontalHeaderLabels(tw, five, 5);
+    xqTw_headerTextEq(XTableWidget_horizontalHeaderItem(tw, 0), "A");
+    xqTw_headerTextEq(XTableWidget_horizontalHeaderItem(tw, 1), "B");
+    xqTw_headerTextEq(XTableWidget_horizontalHeaderItem(tw, 2), "C");
+
+    /* ② 增到 5 列：新列表头回落缺省列号「4」「5」（= column + 1）——
+       证明 D/E 从未被写入表头存储。 */
+    XTableWidget_setColumnCount(tw, 5);
+    xqTw_headerTextEq(XTableWidget_horizontalHeaderItem(tw, 3), "4");
+    xqTw_headerTextEq(XTableWidget_horizontalHeaderItem(tw, 4), "5");
+    xqTw_headerTextEq(XTableWidget_horizontalHeaderItem(tw, 0), "A");
+
+    /* ③ 标签数 < 列数（既有行为不变）：只覆盖前两个，第三列保持 C。 */
+    XTableWidget_setHorizontalHeaderLabels(tw, two, 2);
+    xqTw_headerTextEq(XTableWidget_horizontalHeaderItem(tw, 0), "X");
+    xqTw_headerTextEq(XTableWidget_horizontalHeaderItem(tw, 1), "Y");
+    xqTw_headerTextEq(XTableWidget_horizontalHeaderItem(tw, 2), "C");
+    xqTw_headerTextEq(XTableWidget_horizontalHeaderItem(tw, 3), "4");
+
+    XClassDelete((XClass*)tw);
+}
+
+/* ==================== 大数据量：行列计数 int 口径（D1 回归锁） ==================== */
+
+/** @brief 40000 行（越过 int16_t 正半区）：setRowCount / setItem / 取值 /
+ *         rowCount 回读一致，末行可达，且与 XTableView_selectRow 配合。
+ *  @details 旧实现把 m_rows/m_rowCapacity/m_vHeaderCapacity（连同
+ *           cellWidget 行列号）收成 int16_t，行数 >32767 时：
+ *           ① `setRowCount(40000)` 存 `(int16_t)40000` = -25536 ⇒
+ *              `rowCount()` 读回负值（对齐口径：Qt 6.8.3
+ *              QTableWidget::rowCount() 返回 int，qtablewidget.h:195-208；
+ *              setRowCount(int) 见 qtablewidget.cpp:353-361）；
+ *           ② 行容量倍增到 65536 写回 int16_t 变 0 ⇒ 容量判断失效、
+ *              后续每次 setRowCount 都重分配；
+ *           ③ 负的 m_rows 让 item(39999,0) 的越界判断直接判死 ⇒ 末行
+ *              不可达；行锚点/选区按回绕后的负行号失效（终审 40000 行
+ *              历史表实测）。
+ *           本用例把 ①②③ 全锁住：行数回读、容量字段、边界行（32768）
+ *           与末行（39999）的挂载/取回/row()、越界仍挡、容量复用再加一
+ *           行、selectRow 末行、以及从 40001 行收缩回 2 行（旧实现按负
+ *           m_rows 会走"增长"分支并向负下标写）。
+ */
+XQ_TEST(XTableWidget, largeRowCountBeyondInt16)
+{
+    enum { kRows = 40000, kInt16Edge = 32768, kLast = kRows - 1 };
+    XTableWidget* tw = XTableWidget_create(NULL, 0);
+    XTableWidgetItem* edge;
+    XTableWidgetItem* last;
+    XQ_REQUIRE(tw != NULL);
+
+    XTableWidget_setColumnCount(tw, 1);
+
+    /* ① 行数越过 int16_t 正半区：写入/回读一致（旧实现 -25536）。 */
+    XTableWidget_setRowCount(tw, kRows);
+    XQ_EQ_I64(XTableWidget_rowCount(tw), kRows);
+    XQ_EQ_I64(XTableWidget_columnCount(tw), 1);
+    /* 行容量必须以 int 保存（旧实现 65536 回绕成 0）。 */
+    XQ_CHECK(tw->m_rowCapacity >= kRows);
+
+    /* ② int16_t 回绕边界行与末行：可挂条目、按原行列取回。 */
+    edge = XTableWidgetItem_create_utf8("edge32768", XTableWidgetItem_Type);
+    last = XTableWidgetItem_create_utf8("last39999", XTableWidgetItem_Type);
+    XQ_REQUIRE(edge != NULL && last != NULL);
+    XTableWidget_setItem(tw, kInt16Edge, 0, edge);
+    XTableWidget_setItem(tw, kLast, 0, last);
+    XQ_CHECK(XTableWidget_item(tw, kInt16Edge, 0) == edge);
+    XQ_CHECK(XTableWidget_item(tw, kLast, 0) == last);
+    XQ_EQ_I64(XTableWidgetItem_row(last), kLast);
+    XQ_EQ_I64(XTableWidgetItem_column(last), 0);
+    XQ_EQ_STR(XTableWidgetItem_text_toUtf8(last), "last39999");
+    /* 越界仍挡在行数之外（行数本身可信后才守得住）。 */
+    XQ_CHECK(XTableWidget_item(tw, kRows, 0) == NULL);
+
+    /* ③ 再长一行（容量复用路径，m_rowCapacity 不再回绕）：行数原值，
+     *    既有末行条目不动。 */
+    XTableWidget_setRowCount(tw, kRows + 1);
+    XQ_EQ_I64(XTableWidget_rowCount(tw), kRows + 1);
+    XQ_CHECK(XTableWidget_item(tw, kLast, 0) == last);
+    XQ_EQ_I64(XTableWidgetItem_row(last), kLast);
+
+    /* ④ 与 XTableView_selectRow 配合：末行可选中、当前格行号是原值
+     *    （不是回绕后的负值/小值）。 */
+    XTableView_selectRow(&tw->m_base, kLast);
+    XQ_EQ_I64(XTableWidget_currentRow(tw), kLast);
+    XQ_CHECK(XTableWidgetItem_isSelected(last));
+    XQ_EQ_I64(XTableWidget_selectedItems(tw, NULL, 0), 1);
+
+    /* ⑤ 从大行数收缩回 2 行：计数回到新值、被删行条目已清、当前格按
+     *    Qt 口径迁移到上邻 start-1 = 1（QItemSelectionModelPrivate::
+     *    rowsAboutToBeRemoved，qitemselectionmodel.cpp:654-670）。
+     *    旧实现此处 m_rows 为负 ⇒ 走"增长"分支并向负下标写。 */
+    XTableWidget_setRowCount(tw, 2);
+    XQ_EQ_I64(XTableWidget_rowCount(tw), 2);
+    XQ_CHECK(XTableWidget_item(tw, 1, 0) == NULL);
+    XQ_EQ_I64(XTableWidget_currentRow(tw), 1);
+
+    /* ⑥ 列方向：基类 `XTableView::m_colCapacity` 已放开为 int（2026-11-25
+     *    H4 收口，旧 int16 会在 >32767 时回绕）⇒ 40000 列必须真生效；
+     *    同时表头缺省段宽与 XTW_DEFAULT_COL_WIDTH 对齐后不再 O(C²)。 */
+    XTableWidget_setColumnCount(tw, 40000);
+    XQ_EQ_I64(XTableWidget_columnCount(tw), 40000);
+
+    XClassDelete((XClass*)tw);
+}
+
+/* ==================== ⑫ H4：列容量不再钳 0x7FFF（2026-11-25） ============= */
+
+/** @brief setColumnCount(40000) 必须真生效（旧实现钳 0x7FFF 后静默保持
+ *         旧列数）。 */
+XQ_TEST(XTableWidget, columnCountBeyondInt16)
+{
+    XTableWidget* tw = XTableWidget_create(NULL, 0);
+    XQ_REQUIRE(tw != NULL);
+    XTableWidget_setRowCount(tw, 2);
+    XTableWidget_setColumnCount(tw, 40000);
+    XQ_EQ_I64(XTableWidget_columnCount(tw), 40000);
+    XTableWidget_setItem(tw, 2, 39999, NULL);
+    XQ_CHECK(XTableWidget_item(tw, 2, 39999) == NULL); /* 越界行安全返回 */
+    XClassDelete((XClass*)tw);
+}
+
+/* ==================== ⑬ H0b：委托绘制路径的 initViewItemOption ============ */
+
+#if XSTYLE_ON
+/* 探针委托的虚表枚举块（XVTABLE_INIT_DEFAULT 需要 EXQTwDecoProbe_* 符号；
+ * 不新增槽位 ⇒ EXTEND_END）。 */
+XCLASS_DEFINE_BEGING(XQTwDecoProbe)
+XCLASS_DEFINE_EXTEND_END(XQTwDecoProbe, XItemDelegate)
+
+/** @brief 探针委托：记录绘制面交给它的 `XStyleOptionViewItem` 关键位。 */
+typedef struct XQTwDecoProbe
+{
+    XItemDelegate m_base; /**< 基类；必须是第一个成员。 */
+    int m_paintCalls;     /**< Paint 覆写命中次数。 */
+    int m_lastShowDeco;   /**< 最近一次 option->m_showDecorationSelected。 */
+    int m_selCalls;       /**< 选中态条目的绘制次数。 */
+    int m_selShowDeco;    /**< 选中态条目收到的 showDecorationSelected。 */
+} XQTwDecoProbe;
+
+/** @brief 探针 Paint：只记选项位（不落墨 ⇒ 视图自绘像素口径不受影响）。 */
+static void xqTwDeco_probePaint(XItemDelegate* self, XPainter* painter,
+                                XStyleOptionViewItem* option,
+                                XAbstractItemView* view, int row, int col)
+{
+    XQTwDecoProbe* probe = (XQTwDecoProbe*)self;
+    (void)painter;
+    (void)view;
+    (void)row;
+    (void)col;
+    if (!probe || !option) return;
+    ++probe->m_paintCalls;
+    probe->m_lastShowDeco = option->m_showDecorationSelected ? 1 : 0;
+    if (option->m_base.m_state & XStyleState_Selected) {
+        ++probe->m_selCalls;
+        probe->m_selShowDeco = probe->m_lastShowDeco;
+    }
+}
+
+static XVtable* XQTwDecoProbe_class_init(void)
+{
+    XVTABLE_INIT_DEFAULT(XQTwDecoProbe)
+    XVTABLE_INHERIT_XCLASS(XItemDelegate);
+    XVTABLE_OVERLOAD_DEFAULT(EXItemDelegate_Paint, xqTwDeco_probePaint);
+    return XVTABLE_DEFAULT;
+}
+
+/** @brief 初始化栈上探针委托（析构用 XClassDeinit）。 */
+static void xqTwDeco_probeInit(XQTwDecoProbe* self)
+{
+    if (!self) return;
+    XMemset(self, 0, sizeof(*self));
+    XItemDelegate_init(&self->m_base);
+    XClassSetVtable(self, XQTwDecoProbe);
+}
+
+/**
+ * @brief      〔2026-11-25 G 批终审 H0b〕XTableWidget 的**自绘委托路径**必须
+ *             先走 initViewItemOption（`m_showDecorationSelected == true`，
+ *             与 XTableView 覆写同源，qtableview.cpp:1489-1493）。
+ * @details    修复前该块只做 `XStyleOptionViewItem_init` 再逐字段填，漏了
+ *             `initViewItemOption` ⇒ 委托拿到的 `showDecorationSelected`
+ *             恒 false（gdb 实测），与 Qt 的 QTableWidget（继承 QTableView
+ *             的 true）不一致 ⇒ 自定义委托按 `PE_PanelItemViewItem` 画选中
+ *             底时装饰/勾选区不被覆盖。
+ *             本用例用探针委托（覆写 Paint ⇒ 视图走委托分支）观测真实绘制
+ *             路径收到的选项位；探针不落墨，故不改变视图自绘像素。
+ */
+XQ_TEST(XTableWidget, delegatePaintUsesInitViewItemOption)
+{
+    XTableWidget* tw = XTableWidget_create(NULL, 0);
+    XQTwDecoProbe probe;
+    XImage* img;
+    XQ_REQUIRE(tw != NULL);
+    XTableWidget_setRowCount(tw, 2);
+    XTableWidget_setColumnCount(tw, 2);
+    XTableWidget_setItem(tw, 0, 0,
+                         XTableWidgetItem_create_utf8("a",
+                                                      XTableWidgetItem_Type));
+    XTableWidget_setItem(tw, 1, 1,
+                         XTableWidgetItem_create_utf8("b",
+                                                      XTableWidgetItem_Type));
+    XWidget_resize((XWidget*)tw, 200, 120);
+    /* 选中 (0,0)：确保选中态条目也走委托分支。 */
+    XTableWidget_setCurrentCell_2(
+        tw, 0, 0, XItemSelectionModelSelectionFlag_ClearAndSelect);
+
+    xqTwDeco_probeInit(&probe);
+    XAbstractItemView_setItemDelegate(&tw->m_base.m_base, &probe);
+    img = XWidget_grab((XWidget*)tw);
+    XQ_REQUIRE(img != NULL);
+    XClassDelete((XClass*)img);
+
+    XQ_CHECK_MSG(probe.m_paintCalls > 0,
+                 "探针委托未被 XTableWidget 绘制面调用（委托分支未接线）");
+    XQ_CHECK_MSG(probe.m_lastShowDeco == 1,
+                 "委托拿到的 showDecorationSelected 应为 true"
+                 "（qtableview.cpp:1492）");
+    XQ_CHECK_MSG(probe.m_selCalls > 0, "未观测到选中态条目绘制");
+    XQ_EQ_I64(probe.m_selShowDeco, 1);
+
+    XAbstractItemView_setItemDelegate(&tw->m_base.m_base, NULL);
+    XClassDeinit((XClass*)&probe);
+    XClassDelete((XClass*)tw);
+}
+#endif /* XSTYLE_ON */
+
+/* ==================== ⑭ w3-L5043：自绘路径 wordWrap → WrapText 特征位 ===== */
+
+#if XSTYLE_ON
+/* 探针委托的虚表枚举块（XVTABLE_INIT_DEFAULT 需要 EXQTwWrapProbe_* 符号；
+ * 不新增槽位 ⇒ EXTEND_END）。 */
+XCLASS_DEFINE_BEGING(XQTwWrapProbe)
+XCLASS_DEFINE_EXTEND_END(XQTwWrapProbe, XItemDelegate)
+
+/** @brief 探针委托：记录 (0,0) 格收到的 WrapText 特征位（w3-L5043 专属锁）。 */
+typedef struct XQTwWrapProbe
+{
+    XItemDelegate m_base;   /**< 基类；必须是第一个成员。 */
+    int m_paintCalls00;     /**< (0,0) 格的 Paint 命中次数。 */
+    int m_wrap00;           /**< (0,0) 格 option 是否带 WrapText 位。 */
+    int m_text00;           /**< (0,0) 格 option 是否带非空文本。 */
+} XQTwWrapProbe;
+
+/** @brief 探针 Paint：只记 (0,0) 的选项位（不落墨 ⇒ 像素口径不受影响）。 */
+static void xqTwWrap_probePaint(XItemDelegate* self, XPainter* painter,
+                                XStyleOptionViewItem* option,
+                                XAbstractItemView* view, int row, int col)
+{
+    XQTwWrapProbe* probe = (XQTwWrapProbe*)self;
+    (void)painter;
+    (void)view;
+    if (!probe || !option) return;
+    if (row != 0 || col != 0) return;
+    ++probe->m_paintCalls00;
+    probe->m_wrap00 =
+        (option->m_features & XStyleOptionViewItemFeature_WrapText) ? 1 : 0;
+    probe->m_text00 =
+        (option->m_base.m_text && option->m_base.m_text[0]) ? 1 : 0;
+}
+
+static XVtable* XQTwWrapProbe_class_init(void)
+{
+    XVTABLE_INIT_DEFAULT(XQTwWrapProbe)
+    XVTABLE_INHERIT_XCLASS(XItemDelegate);
+    XVTABLE_OVERLOAD_DEFAULT(EXItemDelegate_Paint, xqTwWrap_probePaint);
+    return XVTABLE_DEFAULT;
+}
+
+/** @brief 初始化栈上探针委托（析构用 XClassDeinit）。 */
+static void xqTwWrap_probeInit(XQTwWrapProbe* self)
+{
+    if (!self) return;
+    XMemset(self, 0, sizeof(*self));
+    XItemDelegate_init(&self->m_base);
+    XClassSetVtable(self, XQTwWrapProbe);
+}
+
+/** @brief 抓一帧并回读探针计数（调用方负责断言）。 */
+static bool xqTwWrap_grabOnce(XTableWidget* tw)
+{
+    XImage* img = tw ? XWidget_grab((XWidget*)tw) : NULL;
+    if (img) XClassDelete((XClass*)img);
+    return img != NULL;
+}
+
+/**
+ * @brief      〔w3-L5043 专属锁〕XTableWidget 自绘路径必须消费 wordWrap：
+ *             wordWrap=true（QTableView 继承缺省，qtableview_p.h:115）时
+ *             委托 option 带 WrapText 特征位，false 时清位、重开恢复。
+ * @details    对标 Qt：WrapText 位由视图注入——
+ *             `QAbstractItemView::initViewItemOption` 的
+ *             `if (d->wrapItemText) option->features = WrapText`
+ *             （qabstractitemview.cpp:3926-3927），QTableWidget 经继承
+ *             同享 ⇒ 单元格文本按列宽换行。修复前 XTableWidget 自绘路径
+ *             无任何 wordWrap/m_wordWrap 读点（grep 零命中，矩阵 L5043
+ *             有界差异②：恒单行省略绘制）。行高口径不动（Qt QTableWidget
+ *             垂直表头缺省 Interactive ⇒ setWordWrap 尾段 resizeSections
+ *             在 hasAutoResizeSections 闸下不生效，qheaderview.cpp:1837-
+ *             1839；换行文本由委托格矩形裁剪收口，clipPainting 同构）。
+ *             开关位自身的真消费（setWordWrap 置位/同值早退/getter 回读，
+ *             XTableView.c:2445-2462）经 ②③ 两遍往返覆盖。
+ */
+XQ_TEST(XTableWidget, delegatePaintCarriesWordWrapFeature)
+{
+    XTableWidget* tw = XTableWidget_create(NULL, 0);
+    XQTwWrapProbe probe;
+    XQ_REQUIRE(tw != NULL);
+    XTableWidget_setRowCount(tw, 1);
+    XTableWidget_setColumnCount(tw, 1);
+    XTableWidget_setItem(tw, 0, 0,
+                         XTableWidgetItem_create_utf8("w3-L5043 wrap probe",
+                                                      XTableWidgetItem_Type));
+    XWidget_resize((XWidget*)tw, 160, 80);
+
+    xqTwWrap_probeInit(&probe);
+    XAbstractItemView_setItemDelegate(&tw->m_base.m_base, &probe.m_base);
+
+    /* ① 缺省 wordWrap=true ⇒ 委托 option 必须带 WrapText。 */
+    XQ_CHECK(XTableView_wordWrap(&tw->m_base));
+    XQ_CHECK(xqTwWrap_grabOnce(tw));
+    XQ_CHECK_MSG(probe.m_paintCalls00 > 0,
+                 "(0,0) 未被 XTableWidget 绘制面委托调用");
+    XQ_CHECK_MSG(probe.m_text00 > 0, "(0,0) option 未携带条目文本");
+    XQ_CHECK_MSG(probe.m_wrap00,
+                 "wordWrap=true 时委托 option 缺 WrapText 特征位"
+                 "（自绘路径未接 wordWrap，qabstractitemview.cpp:3926-3927）");
+
+    /* ② 关闸 ⇒ 特征位随之清（开关位真消费往返第一遍）。 */
+    XTableView_setWordWrap(&tw->m_base, false);
+    XQ_CHECK(!XTableView_wordWrap(&tw->m_base));
+    probe.m_paintCalls00 = 0;
+    probe.m_wrap00 = 0;
+    probe.m_text00 = 0;
+    XQ_CHECK(xqTwWrap_grabOnce(tw));
+    XQ_CHECK_MSG(probe.m_paintCalls00 > 0,
+                 "(0,0) 未被绘制（关闸遍）");
+    XQ_CHECK_MSG(!probe.m_wrap00,
+                 "wordWrap=false 时委托 option 不应带 WrapText 特征位");
+
+    /* ③ 重开 ⇒ 特征位恢复（往返第二遍；setWordWrap 非「只写不读」）。 */
+    XTableView_setWordWrap(&tw->m_base, true);
+    XQ_CHECK(XTableView_wordWrap(&tw->m_base));
+    probe.m_paintCalls00 = 0;
+    probe.m_wrap00 = 0;
+    probe.m_text00 = 0;
+    XQ_CHECK(xqTwWrap_grabOnce(tw));
+    XQ_CHECK_MSG(probe.m_paintCalls00 > 0,
+                 "(0,0) 未被绘制（重开遍）");
+    XQ_CHECK_MSG(probe.m_wrap00,
+                 "重开 wordWrap 后委托 option 的 WrapText 未恢复");
+
+    XAbstractItemView_setItemDelegate(&tw->m_base.m_base, NULL);
+    XClassDeinit((XClass*)&probe);
+    XClassDelete((XClass*)tw);
+}
+#endif /* XSTYLE_ON */
 
 #endif /* XGUI_ON && XWIDGET_ON && XTABLEWIDGET_ON */

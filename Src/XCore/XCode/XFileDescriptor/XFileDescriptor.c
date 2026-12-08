@@ -17,20 +17,27 @@ static bool g_fdInitDone = false;
  */
 static inline XFileDescriptor* XFd_byIndex(int idx)
 {
-    char* internal = (char*)g_fdPool->raw_memory + idx * g_fdPool->block_size;
-    return (XFileDescriptor*)(internal + sizeof(size_t));
+    /* [2026-11-23 C7] 外部句柄从 1 起（id = 索引 + 1）：0 保留作
+     * XTIMER_INVALID_ID（Qt QObject::startTimer 失败哨兵 0），
+     * XFd_alloc 永不返回 0。 */
+    idx -= 1;
+    {
+        char* internal =
+            (char*)g_fdPool->raw_memory + idx * g_fdPool->block_size;
+        return (XFileDescriptor*)(internal + sizeof(size_t));
+    }
 }
 
 /* 指针 → fd 索引：逆向计算
  * XFixedPool_malloc 返回的 desc 指向用户数据区
  * 内部块指针 = (char*)desc - sizeof(size_t)
- * 索引 = (内部块 - raw_memory) / block_size
+ * 索引 = (内部块 - raw_memory) / block_size + 1（外部句柄偏移见上）
  */
 static inline int XFd_indexOf(XFileDescriptor* desc)
 {
     char* internal = (char*)desc - sizeof(size_t);
     ptrdiff_t diff = internal - (char*)g_fdPool->raw_memory;
-    return (int)(diff / g_fdPool->block_size);
+    return (int)(diff / g_fdPool->block_size) + 1;
 }
 
 /* ============================================================================
@@ -63,7 +70,8 @@ XFd XFd_alloc(XFdType type, void* handle, void* object)
 void XFd_free(XFd fd)
 {
     XFileDescriptor* desc;
-    if (fd < 0 || fd >= XFD_TABLE_SIZE) return;
+    /* [C7] 句柄从 1 起（0=无效哨兵）；上界为 TABLE_SIZE。 */
+    if (fd <= 0 || fd > XFD_TABLE_SIZE) return;
     desc = XFd_byIndex((int)fd);
     if ((XFdType)desc->m_type == XFD_TYPE_FREE) return; /* Double-free protection */
     memset(desc, 0, sizeof(XFileDescriptor));
@@ -73,7 +81,7 @@ void XFd_free(XFd fd)
 XFileDescriptor* XFd_get(XFd fd)
 {
     XFileDescriptor* desc;
-    if (fd < 0 || fd >= XFD_TABLE_SIZE) return NULL;
+    if (fd <= 0 || fd > XFD_TABLE_SIZE) return NULL;
     desc = XFd_byIndex((int)fd);
     return ((XFdType)desc->m_type != XFD_TYPE_FREE) ? desc : NULL;
 }

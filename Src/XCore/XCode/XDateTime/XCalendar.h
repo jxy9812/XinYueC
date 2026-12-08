@@ -14,34 +14,44 @@
  *             - 值语义（qcalendar.h:120 "QCalendar is a trivially copyable
  *               value type"）；
  *             - System 枚举（qcalendar.h:75-90）：Gregorian=0、Julian=8、
- *               Milankovic=9、IslamicCivil=11、User=-1（本库无自定义后端
- *               注册机制，User 一律按无效处理）。
+ *               Milankovic=9、Jalali=10、IslamicCivil=11、User=-1（本库无
+ *               自定义后端注册机制，User 一律按无效处理）。
  *
  *             【本轮交付的最小可信子集】：Gregorian（完整 JDN 换算 +
  *             日期查询）、Julian（完整 JDN 换算 + 闰年/月天数）、
  *             Milankovic（闰年/月天数/名称/属性；JDN 换算按 Qt 口径在
- *             900 年周期内实现）、IslamicCivil（闰年/月天数/名称/属性，
- *             JDN 换算按表格伊斯兰历 Civil epoch 实现）。
+ *             900 年周期内实现）、Jalali（波斯历/Solar Hijri：纯算术
+ *             2820 年周期，同 qjalalicalendar.cpp 的 isLeapYear /
+ *             dateToJulianDay / julianDayToDate / daysInMonth，无数据表）、
+ *             IslamicCivil（闰年/月天数/名称/属性，JDN 换算按表格伊斯兰历
+ *             Civil epoch 实现）。
  *
- *             【对拍口径】四个历法的
+ *             【对拍口径】各历法的
  *             `maximumDaysInMonth/minimumDaysInMonth/monthsInYear(0)/
  *             daysInMonth(*,0)/isLunar/isSolar/isProleptic/hasYearZero`
- *             属性，以及 Gregorian/Julian/Milankovic 的逐月 JDN，均与
- *             `QCalendar` 本机探针输出**逐行一致**（1371 行基准中
- *             非 IslamicCivil 行 0 差异；属性行 4/4 一致）。
+ *             属性，以及 Gregorian/Julian/Milankovic/Jalali 的逐月 JDN，均与
+ *             `QCalendar` 本机探针输出**逐行一致**（Jalali 另对拍
+ *             qjalalicalendar.cpp:94-162 的闰年/月天数/首日：公历
+ *             2024-01-01 ↔ Jalali 1402-10-11（JDN 2460311），
+ *             1403 闰年 366 天、1404 全年 365 天）。
  *
- *             唯一已知差异：IslamicCivil 约 ≥9707 年的 JDN 超出本库
- *             XDate 的承载区间（公历 1..9999，JDN ≤ 5373484）——Qt 允许
- *             JDN 更大（探针：IslamicCivil 9707-1-1 → JDN 5387923 仍 valid），
- *             本库按无效返回，属**已登记的承载限制**，不是换算式错误
- *             （差异行 50/1371，全部落在此区间）。该 JDN 已用独立闭式实现
- *             复算确认（`(10631*(y-1)+14)/30 + (325*(m-1)+5)/11 + d + 1948439`
+ *             承载限制：XDate 只承载公历 1..9999（JDN 0..5373484）⇒
+ *             非公历换算结果越出该窗口时按无效返回，不伪造：
+ *             - IslamicCivil 约 ≥9707 年的 JDN 超上限（Qt 探针：
+ *               IslamicCivil 9707-1-1 → JDN 5387923 仍 valid）；
+ *             - Jalali 年号 ≤0（公历 622-03-22 之前）不在本库纪年域内
+ *               （与 Julian/Milankovic/IslamicCivil 的 `year>=1` 约定
+ *               同款），Jalali 9378-10-13 之后越 JDN 上限。
+ *             该 JDN 已用独立闭式实现复算确认（IslamicCivil：
+ *             `(10631*(y-1)+14)/30 + (325*(m-1)+5)/11 + d + 1948439`
  *             → 5387923），即差异来自承载上限而非公式。
- *             回归锁见 Test/QtAlign/XTimeZoneCalendarAlignTest.c。
+ *             回归锁见 Test/QtAlign/XTimeZoneCalendarAlignTest.c 与
+ *             Test/QtAlign/XCalendarWidgetAlignTest.c（Jalali 段）。
  *
- *             【未落地 / 范围外，见 openNotes】：Jalali（波斯历，需数据
- *             表）、monthName/weekDayName（依赖 XLocale/QLocale 层，
- *             本库无）、matchCenturyToWeekday、dateTimeToString 的历法
+ *             【未落地 / 范围外，见 openNotes】：monthName/weekDayName
+ *             （依赖 XLocale/QLocale 层，本库无；控件层自带一张 Latin/
+ *             中英日月名表，见 XCalendarWidget.c）、
+ *             matchCenturyToWeekday、dateTimeToString 的历法
  *             格式化分支、自定义后端注册（User）。QCalendar::SystemId
  *             /availableCalendars 的注册表口径不在此子集内。
  *
@@ -71,6 +81,7 @@ typedef enum XCalendarSystem
     XCalendarSystem_Gregorian    = 0,   /**< 公历（格里高利历，缺省）。 */
     XCalendarSystem_Julian       = 8,   /**< 儒略历（凯撒历）。 */
     XCalendarSystem_Milankovic   = 9,   /**< 修订儒略历（Milankovic，900 年周期）。 */
+    XCalendarSystem_Jalali       = 10,  /**< 波斯历（Solar Hijri，2820 年周期）。 */
     XCalendarSystem_IslamicCivil = 11,  /**< 表格伊斯兰历（Civil epoch，30 年周期）。 */
     XCalendarSystem_User         = -1,  /**< Qt 占位；本库未实现自定义后端注册，按无效处理。 */
     XCalendarSystem_Invalid      = -2   /**< 无效历法（XCalendar 的 isValid() 为 false）。 */
@@ -107,7 +118,7 @@ XCalendar XCalendar_create(void);
 
 /**
  * @brief 按系统枚举构造历法（对标 QCalendar(System) qcalendar.h:112）。
- * @param system XCalendarSystem 枚举码；不受支持的码（User/Jalali/未知）
+ * @param system XCalendarSystem 枚举码；不受支持的码（User/未知）
  *               返回无效对象（isValid()==false），不「选了不兑现」。
  * @return XCalendar 值。
  */
@@ -116,7 +127,8 @@ XCalendar XCalendar_create_system(int system);
 /**
  * @brief 按名字构造历法（对标 QCalendar(QAnyStringView name) qcalendar.h:117）。
  * @param utf8Name 名字（大小写不敏感，接受 "Gregorian"/"gregorian"/
- *                 "Julian"/"Milankovic"/"Islamic Civil"/"IslamicCivil"）。
+ *                 "Julian"/"Milankovic"/"Jalali"/"Persian"/
+ *                 "Islamic Civil"/"IslamicCivil"）。
  *                 未知名返回无效对象。
  * @return XCalendar 值。
  */

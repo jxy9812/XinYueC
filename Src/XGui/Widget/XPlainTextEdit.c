@@ -35,6 +35,7 @@
 #include "XTextClipboard.h"
 #include "XTextDocument.h"
 #include "XVariant.h"
+#include "XPrintf.h" /* appendHtml 文档快照分配失败的显式日志（P0-E1 禁静默）。 */
 #include "XGuiConfig.h"
 
 #if XMENU_ON
@@ -299,23 +300,23 @@ static XPoint xpe_toContentPos(const XPlainTextEdit* self,
 }
 
 /**
- * @brief      按壳交互标志/只读态重算控制器交互标志。
- * @details    只读映射为剥掉 TextEditable（对标 Qt readOnly 实现）；
- *             壳交互标志为默认值 0 时取编辑器默认组合（保持既有
- *             "标志未使用时编辑可用"的现网口径）。
+ * @brief      按壳交互标志重算控制器交互标志。
+ * @details    **交互标志是唯一事实源**（对标 Qt：QPlainTextEdit 把交互
+ *             标志存在控制器上，`setReadOnly` 直接改写控制器的标志——
+ *             qplaintextedit.cpp:2606-2618：只读 ⇒ TextSelectableByMouse，
+ *             否则 ⇒ TextEditorInteraction）。此前本库另有两条「壳侧」
+ *             逻辑：① 标志为 0 时回落 TextEditorInteraction ⇒ 显式
+ *             设成 `Qt::NoTextInteraction`(0) **完全无效**（控件仍可编辑）；
+ *             ② 非只读就补 TextEditable ⇒ 显式设成 TextSelectableByMouse
+ *             的调用方会被悄悄改回可编辑。两条都删掉，标志按原值下发。
  * @param      self 目标控件；可为 NULL。
  * @return     无返回值。
  */
 static void xpe_syncInteractionFlags(XPlainTextEdit* self)
 {
-    int flags;
     if (!self || !self->m_control) return;
-    flags = self->m_textInteractionFlags;
-    if (flags == 0)
-        flags = (int)XTextControlInteraction_TextEditorInteraction;
-    if (!self->m_readOnly)
-        flags |= (int)XTextControlInteraction_TextEditable;
-    XTextControl_setTextInteractionFlags(self->m_control, flags);
+    XTextControl_setTextInteractionFlags(self->m_control,
+                                         (int)self->m_textInteractionFlags);
 }
 
 /**
@@ -544,6 +545,10 @@ static void xpe_ctlTextChangedSlot(XObject* receiver, XVarList* args)
     XPlainTextEdit* self = (XPlainTextEdit*)receiver;
     (void)args;
     if (!self) return;
+    /* 控制器文本任一变更都会经 xtc_syncDocumentMirror 把文档整体按纯
+     * 文本重建（XTextControl.c:1891-1906）⇒ 文档层此前由 appendHtml
+     * 建立的字符格式不再有效。标注改由下次 appendHtml 重新留底。 */
+    self->m_docRichSource = 0;
     xpe_enforceMaxBlockCount(self);
     xpe_rebuildLinesMirror(self);
     xpe_emitChanged(self);
@@ -610,11 +615,42 @@ static void xpe_ctlBlockCountChangedSlot(XObject* receiver, XVarList* args)
                 (size_t)XPlainTextEdit_blockCountChanged_signal, value);
 }
 
-/** @brief 转发槽：updateRequest → 请求控件重绘（载荷为内容坐标矩形）。 */
+/** @brief 转发槽：updateRequest(rect) → 按内容矩形精确标脏（对标 Qt 6.8
+ *         QPlainTextEditPrivate::repaintContents，qplaintextedit.cpp：
+ *         内容矩形 adjusted(-1,-1,1,1) → intersected(视口在内容坐标系下的
+ *         矩形) → 空矩形直接丢弃 → 平移回控件局部坐标 → updateRect）。
+ *         控制器的整体重画载荷在 xtc_emitRect 已折成全文档矩形
+ *         （XTextControl.c:1062-1068），∩ 视口后退化为整视口矩形，
+ *         与 Qt updateViewport 同效。坐标换算与 xpe_toContentPos /
+ *         xpe_inputMethodQueryImpl 的内容→控件映射互逆（x + 行左留白
+ *         − 水平滚动、y − 垂直滚动）。原先丢弃矩形载荷整控件 update，
+ *         光标闪烁/选区微动全被放大成整控件脏区（[rprof3] 实测
+ *         blink 每拍 600x440=264K px）。 */
 static void xpe_ctlUpdateRequestSlot(XObject* receiver, XVarList* args)
 {
-    (void)args;
-    if (receiver) XWidget_update((XWidget*)receiver);
+    XPlainTextEdit* self = (XPlainTextEdit*)receiver;
+    XAbstractScrollArea* base;
+    XScrollBar* vsb;
+    XScrollBar* hsb;
+    XRect visible;
+    XRect r;
+    if (!args || !self) return;
+    XVarList_args_1(args, XRect, rect);
+    base = (XAbstractScrollArea*)self;
+    vsb = XAbstractScrollArea_verticalScrollBar(base);
+    hsb = XAbstractScrollArea_horizontalScrollBar(base);
+    /* 视口在内容坐标系下的矩形（Qt visibleRect=(xOffset,yOffset,w,h)）；
+       宽高取 xpe_viewportRect（滚动条收缩后口径）。 */
+    XRect_init(&visible, hsb ? XScrollBar_value(hsb) : 0,
+               vsb ? XScrollBar_value(vsb) : 0,
+               xpe_viewportRect(self).width, xpe_viewportRect(self).height);
+    r = XRect_adjusted(&rect, -1, -1, 1, 1);
+    r = XRect_intersected(&r, &visible);
+    if (XRect_isEmpty(&r)) return; /* 完全在视口外：不标脏（Qt 同款）。 */
+    /* 内容坐标 → 控件局部：扣滚动、加行左留白。 */
+    XRect_translate(&r, XPE_TEXT_LEFT - (hsb ? XScrollBar_value(hsb) : 0),
+                    -(vsb ? XScrollBar_value(vsb) : 0));
+    XWidget_updateRect((XWidget*)self, &r);
 }
 
 /** @brief 转发槽：documentSizeChanged → 内容尺寸联动（滚动区机制）。 */
@@ -776,10 +812,16 @@ static void xpe_syncControlFont(XPlainTextEdit* self)
 }
 
 /**
- * @brief      按换行模式把折行宽度下发控制器（对标 Qt WidgetWidth 模式
- *             下文档 textWidth = 视口宽的私有同步路径）。
- * @details    WidgetWidth：折行宽 = 控件宽 - 行左留白（视口文本区宽）；
- *             NoWrap：清除定宽（-1），长行改由水平滚动/逐行裁剪承载。
+ * @brief      按换行模式把折行宽度/列数下发控制器（对标 Qt
+ *             QTextEditPrivate::relayoutDocument 的页面宽口径，
+ *             qtextedit.cpp:1536-1544）。
+ * @details    - WidgetWidth：折行宽 = 视口文本区宽（视口宽 - 行左留白）；
+ *             - FixedPixelWidth：页面宽 = lineWrapColumnOrWidth（像素），
+ *               折行宽同值（对标 qtextedit.cpp:1539-1541）；
+ *             - FixedColumnWidth：页面宽**仍为视口宽**（列数只约束每行
+ *               字符数，Qt 不把列数折算成像素，qtextedit.cpp:1542-1544
+ *               的 else 分支 width = viewport->width()）；
+ *             - NoWrap：清除定宽（-1），长行改由水平滚动/逐行裁剪承载。
  *             取值未变化时控制器 setTextWidth 幂等无操作。
  * @param      self 目标控件；可为 NULL。
  * @return     无返回值。
@@ -787,7 +829,22 @@ static void xpe_syncControlFont(XPlainTextEdit* self)
 static void xpe_updateWrapWidth(XPlainTextEdit* self)
 {
     if (!self || !self->m_control) return;
-    if (self->m_wrapMode == (int)XPlainTextEditMode_WidgetWidth) {
+    /* 列宽/像素宽先下发控制器（定宽两种模式的折行宽度来源；对标 Qt
+       QTextEdit::setLineWrapColumnOrWidth → relayoutDocument）。 */
+    XTextControl_setLineWrapColumnOrWidth(self->m_control,
+                                          self->m_lineWrapColumnOrWidth);
+    switch (self->m_wrapMode) {
+    case (int)XPlainTextEditMode_FixedPixelWidth:
+        /* 页面宽 = 给定像素宽（文本区宽口径；折行位置 = 行左留白 + 该值，
+           对标 Qt「距文本框左边缘 w 像素处折行」，qtextedit.cpp:2535-2537
+           ——Qt 侧另有文档边距 4px 的留白差）。 */
+        XTextControl_setTextWidth(self->m_control,
+                                  self->m_lineWrapColumnOrWidth > 0
+                                      ? self->m_lineWrapColumnOrWidth
+                                      : -1);
+        break;
+    case (int)XPlainTextEditMode_WidgetWidth:
+    case (int)XPlainTextEditMode_FixedColumnWidth: {
         /* 对标 Qt：折行宽=viewport 宽（滚动条显隐收缩视口后随之收紧，
          * qplaintextedit.cpp 折行口径）。此前用控件全宽，竖条显示的
          * 16px 被计入折行宽，造成假水平溢出（水平条 max=14 常驻）。 */
@@ -796,9 +853,12 @@ static void xpe_updateWrapWidth(XPlainTextEdit* self)
                     : XWidget_width((XWidget*)self) - XPE_TEXT_LEFT;
         if (w < 1) w = 1;
         XTextControl_setTextWidth(self->m_control, w);
-    } else {
+        break;
+    }
+    default:
         /* 对标 Qt textWidth = -1（无固定宽）：不软换行。 */
         XTextControl_setTextWidth(self->m_control, -1);
+        break;
     }
 }
 
@@ -1187,6 +1247,7 @@ static void VXPlainTextEdit_paintEvent(XWidget* self, XEvent* event)
     XImage* image;
     XPoint offset;
     XScrollBar* vsb;
+    XRect clipRect; /* PAINT 脏区（控件局部、钳制后；正文行范围限幅复用）。 */
     int scroll = 0;
     uint32_t placeholder;
     if (!edit || !event) return;
@@ -1214,21 +1275,29 @@ static void VXPlainTextEdit_paintEvent(XWidget* self, XEvent* event)
     {
         int pw = XWidget_width(self);
         int ph = XWidget_height(self);
-        XRect clip;
         if (event && XEvent_type(event) == XEVENT_TYPE_PAINT)
-            clip = XPaintEvent_rect((const XPaintEvent*)event);
+            clipRect = XPaintEvent_rect((const XPaintEvent*)event);
         else
-            XRect_init(&clip, 0, 0, pw, ph);
-        if (clip.x < 0) { clip.width += clip.x; clip.x = 0; }
-        if (clip.y < 0) { clip.height += clip.y; clip.y = 0; }
-        if (clip.x + clip.width > pw) clip.width = pw - clip.x;
-        if (clip.y + clip.height > ph) clip.height = ph - clip.y;
-        if (clip.width > 0 && clip.height > 0)
+            XRect_init(&clipRect, 0, 0, pw, ph);
+        if (clipRect.x < 0) { clipRect.width += clipRect.x; clipRect.x = 0; }
+        if (clipRect.y < 0) { clipRect.height += clipRect.y; clipRect.y = 0; }
+        if (clipRect.x + clipRect.width > pw) clipRect.width = pw - clipRect.x;
+        if (clipRect.y + clipRect.height > ph)
+            clipRect.height = ph - clipRect.y;
+        if (clipRect.width > 0 && clipRect.height > 0)
         {
-            XPainter_setClipRect(&painter, &clip,
+            XPainter_setClipRect(&painter, &clipRect,
                                  XPainterClipOperation_ReplaceClip);
-            /* 背景：清屏防止父控件渲染透出。 */
-            XPainter_fillRect(&painter, &clip, 0xFFFFFFFFu);
+            /* 背景：清屏防止父控件渲染透出。**受 backgroundVisible 开关
+             * 控制**——对标 Qt QPlainTextEdit::setBackgroundVisible
+             * （qplaintextedit.cpp:2838-2843，paintEvent 按该标志决定是否
+             * 画块后背景，:2014-2015）：false ⇒ 不画背景（父控件透出）。
+             * 此前该属性只存不读 ⇒ API 无任何效果。口径注：Qt 侧 false 是
+             * 「透出调色板背景」，本库无独立的文档背景层 ⇒ 此处等价于
+             * 「透出父控件」；且 Qt 缺省是 false（qplaintextedit.cpp:730），
+             * 本库缺省仍为 true（白底是视口背景，去了会整片透明）。 */
+            if (edit->m_backgroundVisible)
+                XPainter_fillRect(&painter, &clipRect, 0xFFFFFFFFu);
             /* 边框：上/左 dark、下/右 light 的凹陷框
                （对标 QAbstractScrollArea 默认 StyledPanel|Sunken，与
                XLineEdit 手绘回退同款）。 */
@@ -1247,10 +1316,9 @@ static void VXPlainTextEdit_paintEvent(XWidget* self, XEvent* event)
         }
     }
     /* 占位文本：空内容灰显（空判定读控制器，绘制属壳）。
-       注：远端帧数优化提交(28c41c1c)在旧自绘路径上追加了"滚动视口∩
-       事件脏区"行范围限幅；本地迁移已将正文/光标绘制委托给控制器
-       （XTextControl_draw），旧行循环不复存在，故该段不适用，取本地
-       委托结构。若需等效脏区限幅，应在控制器绘制入口补裁剪（待办）。 */
+       注：旧自绘路径的"滚动视口∩事件脏区"行范围限幅已按画像取证的
+       结论在下方正文绘制入口恢复（视口∩PAINT 矩形交给控制器的行
+       范围折算），委托结构与该限幅并存，不再是待办。 */
     if (xpe_documentEmpty(edit) && edit->m_placeholder &&
         XString_toUtf8(edit->m_placeholder) &&
         XString_toUtf8(edit->m_placeholder)[0] != 0) {
@@ -1275,7 +1343,24 @@ static void VXPlainTextEdit_paintEvent(XWidget* self, XEvent* event)
                            (float)-scroll);
         XRect_init(&content, hs, scroll, XWidget_width(self),
                    XWidget_height(self));
-        XTextControl_draw(edit->m_control, &painter, &content);
+        /* 行范围限幅（视口 ∩ PAINT 脏区，对标 Qt 6.8
+           QPlainTextEdit::paintEvent 按 er 过滤可见 block——
+           qplaintextedit.cpp:1940 `r.bottom() >= er.top() &&
+           r.top() <= er.bottom()`；控制器 XTextControl_draw 用 rect
+           的 y/height 折算行循环范围，XTextControl.c:4025-4032）。
+           脏区映射到内容坐标与 xpe_toContentPos 同式（x − 行左留白
+           + 水平滚动、y + 垂直滚动）；画布全幅的 grab/非 PAINT 入口
+           （clipRect=全控件）相交后仍是全视口，行为不变。XTextControl_draw
+           对 rect==NULL 保持全文档绘制（离屏/对齐测试路径，不动）。 */
+        {
+            XRect clipContent;
+            XRect_init(&clipContent, clipRect.x - XPE_TEXT_LEFT + hs,
+                       clipRect.y + scroll, clipRect.width,
+                       clipRect.height);
+            content = XRect_intersected(&content, &clipContent);
+        }
+        if (!XRect_isEmpty(&content))
+            XTextControl_draw(edit->m_control, &painter, &content);
     }
     XPainter_deinit(&painter);
 }
@@ -1359,6 +1444,12 @@ static void VXPlainTextEdit_scrollContentsBy(XAbstractScrollArea* self, int dx, 
     }
 }
 
+/* 资源加载虚槽的**基类缺省实现**（对标 QPlainTextEdit::loadResource 缺省
+ * 行为，qplaintextedit.cpp:1832-1837）；挂表见 class_init，定义见本文件
+ * 后段「XPlainTextEdit_loadResource」处。 */
+static XVariant* VXPlainTextEdit_loadResource(XPlainTextEdit* self, int type,
+                                               const char* name);
+
 static void VXPlainTextEdit_deinit(XPlainTextEdit* self)
 {
     int64_t i;
@@ -1431,6 +1522,13 @@ XVtable* XPlainTextEdit_class_init(void)
     XVTABLE_OVERLOAD_DEFAULT(EXWidget_WheelEvent, VXPlainTextEdit_wheelEvent);
     XVTABLE_OVERLOAD_DEFAULT(EXAbstractScrollArea_ScrollContentsBy, VXPlainTextEdit_scrollContentsBy);
     XVTABLE_OVERLOAD_DEFAULT(EXClass_Deinit, VXPlainTextEdit_deinit);
+    /* 〔2026-11-21 开放〕loadResource 由普通函数提为**虚槽**（Qt 侧即
+     * virtual，qplaintextedit.h:121）⇒ 派生控件可提供自己的资源来源。
+     * 此前普通函数 ⇒ 派生类无法覆写 ⇒ 矩阵 §2 登记的「能力面缺口」。
+     * 缺省行为逐条不变（恒 NULL，等价 Qt 的无效 QVariant，
+     * qplaintextedit.cpp:1832-1837）。 */
+    XVTABLE_OVERLOAD_DEFAULT(EXPlainTextEdit_LoadResource,
+                             VXPlainTextEdit_loadResource);
     return XVTABLE_DEFAULT;
 }
 
@@ -1444,8 +1542,25 @@ void XPlainTextEdit_init(XPlainTextEdit* self, XWidget* parent, XWidgetFlags fla
     Set_Class_Memory(self, XCLASS_DEFAULT_MEMORY_TYPE);
     Set_Class_IsHeap(self, false);
     self->m_wrapMode = (int)XPlainTextEditMode_WidgetWidth;
+    /* 定宽换行宽度/列数缺省 0（对标 QTextEdit::lineWrapColumnOrWidth
+       缺省值 0，qtextedit.cpp:90）。 */
+    self->m_lineWrapColumnOrWidth = 0;
     self->m_undoEnabled = true;
     self->m_backgroundVisible = true;
+    /* 交互标志缺省 = 「可编辑的编辑器组合」= XTextControlInteraction 的
+       TextEditorInteraction（Mouse|Keyboard|LinksByKeyboard）**加**
+       TextEditable 位 ⇒ 0x1B。**注意本库的 TextEditorInteraction 与 Qt 的
+       同名常量位组合不同**（Qt 的 TextEditorInteraction = Mouse|Keyboard|
+       Editable = 0x13，Qt 不含 Links 位；qnamespace.h 的
+       TextEditorInteraction 定义）⇒ Qt 侧缺省 19、X 侧 27（多一个
+       「键盘可开链接」位——X 的扩展）。控制器侧的键入/剪贴板路径以
+       TextEditable 位为准（XTextControl.c 的 keyPress/paste 分支）⇒
+       缺省必须带该位。此前本库缺省留 0 ⇒ getter 回读 0（与 Qt 的 19 不符），
+       且靠「0 ⇒ 回落默认组合 + 非只读补 TextEditable」兜底 ⇒ 显式
+       NoTextInteraction(0) 完全无效。 */
+    self->m_textInteractionFlags = (uint8_t)
+        (XTextControlInteraction_TextEditorInteraction |
+         XTextControlInteraction_TextEditable);
     self->m_tabStopDistance = 80.0; /* 对标 QPlainTextEdit 默认（探针 80.0）。 */
     /* 断行规则缺省 WordWrap（对标 QPlainTextEdit 默认
        QTextOption::WordWrap：CJK 逐字可断、Latin 按词边界）。 */
@@ -1560,12 +1675,42 @@ char* XPlainTextEdit_toPlainText(const XPlainTextEdit* self)
     return XTextControl_toPlainText(self->m_control);
 }
 
+/** @brief 垂直滚动是否已在底部（Qt atBottom 口径：滚动值 == 最大值）。 */
+static bool xpe_isAtBottom(XPlainTextEdit* self)
+{
+    XScrollBar* vsb;
+    if (!self) return true;
+    vsb = XAbstractScrollArea_verticalScrollBar(
+        (XAbstractScrollArea*)self);
+    if (!vsb) return true;
+    return XScrollBar_value(vsb) >= XScrollBar_maximum(vsb);
+}
+
+/** @brief 滚到底（Qt：`d->vbar->setValue(d->vbar->maximum())`）。 */
+static void xpe_scrollToBottom(XPlainTextEdit* self)
+{
+    XScrollBar* vsb;
+    if (!self) return;
+    vsb = XAbstractScrollArea_verticalScrollBar(
+        (XAbstractScrollArea*)self);
+    if (!vsb) return;
+    XScrollBar_setValue(vsb, XScrollBar_maximum(vsb));
+}
+
 void XPlainTextEdit_appendPlainText(XPlainTextEdit* self, const char* utf8)
 {
+    bool atBottom;
     if (!self || !self->m_control || !utf8) return;
     /* 对标控制器 append 语义：文末新起一段插入，光标不动（Qt 一致）。 */
+    atBottom = xpe_isAtBottom(self);
     XTextControl_appendPlainText(self->m_control, utf8);
     xpe_enforceMaxBlockCount(self);
+    /* 对标 Qt QPlainTextEdit::appendPlainText（qplaintextedit.cpp:2985-3045
+     * → QPlainTextEditPrivate::append）：**追加前若已在底部则追加后滚到底**
+     * （Qt 的 atBottom ⇒ `d->vbar->setValue(d->vbar->maximum())`；Qt 文档
+     * 明说这是「日志窗口」的用法，:1073-1076）⇒ 新追加的行始终可见。
+     * 此前本库只插入不滚动 ⇒ 追加的内容落在视口外看不见。 */
+    if (atBottom) xpe_scrollToBottom(self);
 }
 
 void XPlainTextEdit_insertPlainText(XPlainTextEdit* self, const char* utf8)
@@ -1580,20 +1725,47 @@ void XPlainTextEdit_insertPlainText(XPlainTextEdit* self, const char* utf8)
 
 void XPlainTextEdit_clear(XPlainTextEdit* self)
 {
-    if (!self) return;
-    XPlainTextEdit_setPlainText(self, "");
+    /* 对标 QPlainTextEdit::clear（qplaintextedit.cpp clear → control->clear
+     * → 公开 QTextDocument::clear）：C10 起走 XTextControl_clear，额外选择集
+     * 清空 + 内容重置 + **资源登记表一并清**（qtextdocument.cpp:371-376）。 */
+    if (!self || !self->m_control) return;
+    XTextControl_clear(self->m_control);
 }
 
 bool XPlainTextEdit_isReadOnly(const XPlainTextEdit* self)
 {
-    return self ? self->m_readOnly : false;
+    /* 对标 Qt QPlainTextEdit::isReadOnly（qplaintextedit.cpp:2600-2604）：
+     *   `return !(d->control->textInteractionFlags() & Qt::TextEditable);`
+     *   ⇒ **只读没有独立开关**，由交互标志派生 ⇒ 显式把标志设成
+     *   NoTextInteraction / TextSelectableByMouse 时 isReadOnly() 变 true。
+     * 本库的 m_readOnly 退化为**镜像**（供复制/剪切/粘贴等路径判用），
+     * 由 setReadOnly / setTextInteractionFlags 两处同步。 */
+    if (!self) return false;
+    return !(self->m_textInteractionFlags
+             & (int)XTextControlInteraction_TextEditable);
 }
 
 void XPlainTextEdit_setReadOnly(XPlainTextEdit* self, bool readOnly)
 {
-    if (!self || self->m_readOnly == readOnly) return;
+    uint8_t want;
+    if (!self) return;
+    want = readOnly
+        ? (uint8_t)XTextControlInteraction_TextSelectableByMouse
+        : (uint8_t)(XTextControlInteraction_TextEditorInteraction |
+                    XTextControlInteraction_TextEditable);
+    /* 判据用**标志**（唯一事实源）而不是 m_readOnly 镜像：显式
+     * setTextInteractionFlags(0) 已把镜像置成只读，此时 setReadOnly(true)
+     * 若按镜像早退，标志就不会被改写成 Qt 的 TextSelectableByMouse
+     * （qplaintextedit.cpp:2606-2618 要求 setReadOnly **总是**改写标志）。 */
+    if (self->m_textInteractionFlags == want && self->m_readOnly == readOnly)
+        return;
     self->m_readOnly = readOnly;
-    /* 只读映射控制器交互标志（剥掉 TextEditable，对标 Qt readOnly）。 */
+    /* 对标 Qt：setReadOnly **改写交互标志**（只读 ⇒ TextSelectableByMouse；
+     * 否则 ⇒ 可编辑的编辑器组合，qplaintextedit.cpp:2606-2618）⇒
+     * ① textInteractionFlags() 回读得到的是改写后的值（Qt 同款）；
+     * ② 只读真正生效（可编辑组合自带 TextEditable 位，此前「只读剥掉
+     *    TextEditable」的注释与实现不符 ⇒ 只读映射形同虚设）。 */
+    self->m_textInteractionFlags = want;
     xpe_syncInteractionFlags(self);
 }
 
@@ -1608,8 +1780,27 @@ void XPlainTextEdit_setLineWrapMode(XPlainTextEdit* self, int mode)
     self->m_wrapMode = mode;
     /* 对标 QPlainTextEdit::setLineWrapMode：开关下发控制器（重布局 +
        documentSize/updateRequest 通知），并同步折行宽度
-       （WidgetWidth=视口文本区宽 / NoWrap=清除定宽）。 */
+       （WidgetWidth=视口文本区宽 / FixedPixelWidth=给定像素宽 /
+       FixedColumnWidth=视口宽+列数约束 / NoWrap=清除定宽）。 */
     if (self->m_control) XTextControl_setLineWrapMode(self->m_control, mode);
+    xpe_updateWrapWidth(self);
+    XWidget_update((XWidget*)self);
+}
+
+int XPlainTextEdit_lineWrapColumnOrWidth(const XPlainTextEdit* self)
+{
+    return self ? self->m_lineWrapColumnOrWidth : 0;
+}
+
+void XPlainTextEdit_setLineWrapColumnOrWidth(XPlainTextEdit* self, int w)
+{
+    if (!self || self->m_lineWrapColumnOrWidth == w) return;
+    self->m_lineWrapColumnOrWidth = w;
+    /* 对标 QTextEdit::setLineWrapColumnOrWidth（qtextedit.cpp:2551-2557）：
+       值落文档后立即重排——下发控制器（列宽/像素宽）并按模式同步页面宽
+       （FixedPixelWidth 的页面宽即该像素值）。 */
+    if (self->m_control)
+        XTextControl_setLineWrapColumnOrWidth(self->m_control, w);
     xpe_updateWrapWidth(self);
     XWidget_update((XWidget*)self);
 }
@@ -1712,6 +1903,18 @@ bool XPlainTextEdit_find(XPlainTextEdit* self, const char* text, int flags)
     if (!self || !self->m_control) return false;
     /* 委托控制器 find：命中后选区即命中串（Qt 语义）。 */
     return XTextControl_find(self->m_control, text, flags);
+}
+
+bool XPlainTextEdit_findRegex(XPlainTextEdit* self, const char* pattern,
+                              int flags)
+{
+    bool hit;
+    if (!self || !self->m_control) return false;
+    /* 委托控制器 findRegex（对标 QPlainTextEdit 继承的
+     * QTextEdit::find(const QRegularExpression&) 重载）。 */
+    hit = XTextControl_findRegex(self->m_control, pattern, flags);
+    if (hit) XWidget_update((XWidget*)self);
+    return hit;
 }
 
 void XPlainTextEdit_setTextCursor(XPlainTextEdit* self, int line, int col)
@@ -1940,10 +2143,35 @@ bool XPlainTextEdit_tabChangesFocus(const XPlainTextEdit* self)
 
 void XPlainTextEdit_setTabStopDistance(XPlainTextEdit* self, double distance)
 {
+#if XTEXTDOCUMENT_ON
+    XTextDocument* doc;
+    XTextOption option;
+#endif
     /* Qt 6.8：qreal 参数；QTextOption 只拒负值——本机探针
        setTabStopDistance(0) 后读取 0.0，setTabStopDistance(-5) 保持原值；
        默认 80（探针 QPlainTextEdit/QTextEdit 均 80.0）。 */
-    if (self && distance >= 0) self->m_tabStopDistance = distance;
+    if (!self || distance < 0) return;
+    self->m_tabStopDistance = distance;
+    /* 〔state-only 2026-11-21 根修〕Qt 的真消费端是**文档缺省文本选项**
+       （QPlainTextEdit::setTabStopDistance，widgets/qplaintextedit.cpp:
+       2494-2501：`opt = document()->defaultTextOption();
+       opt.setTabStopDistance(distance); document()->setDefaultTextOption(opt)`），
+       行的制表位展开由 QTextLayout 读该选项兑现（qtextengine.cpp:3293-3298）。
+       X 此前只写壳字段 m_tabStopDistance、从不落地 ⇒ 改了没反应。现同款把
+       值写进控制器文档的 defaultTextOption（XTextDocument_setDefaultTextOption
+       已转推布局器 + 整篇重排，XTextLayout.c:291 据此展开制表位）。edit 态
+       控制器仍按空白断行（QPlainTextEdit 的行式近似），但文档选项已是权威，
+       setDocument/预览/打印路径均能读到新值。 */
+#if XTEXTDOCUMENT_ON
+    doc = XPlainTextEdit_document(self);
+    if (doc) {
+        option = XTextDocument_defaultTextOption(doc);
+        if (option.m_tabStopDistance != distance) {
+            XTextOption_setTabStopDistance(&option, distance);
+            XTextDocument_setDefaultTextOption(doc, &option);
+        }
+    }
+#endif /* XTEXTDOCUMENT_ON */
 }
 
 double XPlainTextEdit_tabStopDistance(const XPlainTextEdit* self)
@@ -1976,21 +2204,39 @@ int XPlainTextEdit_wordWrapMode(const XPlainTextEdit* self)
 
 void XPlainTextEdit_setTextInteractionFlags(XPlainTextEdit* self, int flags)
 {
-    if (!self || self->m_textInteractionFlags == flags) return;
-    self->m_textInteractionFlags = flags;
+    if (!self || self->m_textInteractionFlags == (uint8_t)flags) return;
+    self->m_textInteractionFlags = (uint8_t)flags;
+    /* 只读镜像随标志走（Qt：isReadOnly 由标志派生，qplaintextedit.cpp:
+     * 2600-2604）⇒ 显式设成 NoTextInteraction/TextSelectableByMouse
+     * 时，复制/剪切/粘贴等按只读门禁的路径也随之关闭。 */
+    self->m_readOnly =
+        (flags & (int)XTextControlInteraction_TextEditable) ? 0u : 1u;
     xpe_syncInteractionFlags(self);
 }
 
 int XPlainTextEdit_textInteractionFlags(const XPlainTextEdit* self)
-{ return self ? self->m_textInteractionFlags : 0; }
+{ return self ? (int)self->m_textInteractionFlags : 0; }
 
 void XPlainTextEdit_setDocumentTitle(XPlainTextEdit* self, const XString* title)
 {
     if (!self) return;
-    if (!self->m_documentTitle) {
-        self->m_documentTitle = XString_create();
-        if (!self->m_documentTitle) return;
+#if XTEXTDOCUMENT_ON
+    {
+        /* 对标 QPlainTextEdit::setDocumentTitle（qplaintextedit.h:83-84 是
+           inline `document()->setMetaInformation(DocumentTitle, title)`）⇒
+           **文档 meta 是唯一事实源**；壳字段 m_documentTitle 只作镜像
+           （无文档裁剪档 XTEXTDOCUMENT_ON=0 / 文档不可用时回落，见
+           XPlainTextEdit_documentTitle）。 */
+        XTextDocument* doc = XPlainTextEdit_document(self);
+        if (doc) {
+            const char* utf8 = title ? XString_toUtf8(title) : NULL;
+            XTextDocument_setMetaInformation(
+                doc, (int)XTDMetaInformation_DocumentTitle, utf8 ? utf8 : "");
+        }
     }
+#endif /* XTEXTDOCUMENT_ON */
+    if (!self->m_documentTitle) self->m_documentTitle = XString_create();
+    if (!self->m_documentTitle) return;
     if (title) XString_assign(self->m_documentTitle, title);
     else XString_assign_utf8(self->m_documentTitle, "");
 }
@@ -1998,15 +2244,43 @@ void XPlainTextEdit_setDocumentTitle(XPlainTextEdit* self, const XString* title)
 void XPlainTextEdit_setDocumentTitle_2(XPlainTextEdit* self, const char* utf8)
 {
     if (!self) return;
+    if (!utf8) utf8 = "";
+#if XTEXTDOCUMENT_ON
+    {
+        /* 同 setDocumentTitle：写文档 DocumentTitle 元信息（Qt inline
+           口径，qplaintextedit.h:83-84）。 */
+        XTextDocument* doc = XPlainTextEdit_document(self);
+        if (doc)
+            XTextDocument_setMetaInformation(
+                doc, (int)XTDMetaInformation_DocumentTitle, utf8);
+    }
+#endif /* XTEXTDOCUMENT_ON */
     if (!self->m_documentTitle) self->m_documentTitle = XString_create();
     if (!self->m_documentTitle) return;
-    XString_assign_utf8(self->m_documentTitle, utf8 ? utf8 : "");
+    XString_assign_utf8(self->m_documentTitle, utf8);
 }
 
 XString* XPlainTextEdit_documentTitle(const XPlainTextEdit* self)
 {
     XString* out = XString_create();
     if (!out) return NULL;
+#if XTEXTDOCUMENT_ON
+    if (self) {
+        /* 对标 QPlainTextEdit::documentTitle（qplaintextedit.h:85-86 是
+           inline `document()->metaInformation(DocumentTitle)`）⇒ **有文档
+           就只读文档 meta**（空就是空串；Qt 无「文档标题空则回看镜像」
+           的规则：setPlainText/clear 清掉文档标题后 getter 必须随之为
+           空）；只有文档缺席（XTEXTDOCUMENT_ON=0 裁剪档 / create 失败 /
+           setDocument 传 NULL 且内部文档不可用）才回落壳字段镜像。 */
+        XTextDocument* doc = XPlainTextEdit_document(self);
+        if (doc) {
+            const char* meta = XTextDocument_metaInformation(
+                doc, (int)XTDMetaInformation_DocumentTitle);
+            XString_assign_utf8(out, meta ? meta : "");
+            return out;
+        }
+    }
+#endif /* XTEXTDOCUMENT_ON */
     if (self && self->m_documentTitle) XString_assign(out, self->m_documentTitle);
     return out;
 }
@@ -2019,19 +2293,224 @@ void XPlainTextEdit_moveCursor(XPlainTextEdit* self, int operation, int mode)
     XTextControl_moveCursor(self->m_control, operation, mode);
 }
 
+#if XTEXTDOCUMENT_ON
+/** @brief 文档标题元信息的堆拷贝（文档重铺会清空标题，需先留底）。
+ *  @param doc 目标文档（借用）。
+ *  @return 堆上的标题副本；无标题/分配失败返回 NULL（调用方 XFree_System）。
+ */
+static char* xpe_docTitleCopy(const XTextDocument* doc)
+{
+    const char* title;
+    size_t len;
+    char* out;
+    if (!doc) return NULL;
+    title = XTextDocument_metaInformation(
+        doc, (int)XTDMetaInformation_DocumentTitle);
+    if (!title || !title[0]) return NULL;
+    len = XStrlen(title);
+    out = (char*)XMalloc_System(len + 1);
+    if (out) XMemcpy(out, title, len + 1);
+    return out;
+}
+
+/** @brief 丢掉文档最前面的 blockCount 个块（块起点按纯文本 '\n' 换算）。
+ *  @details 仅用于 maximumBlockCount 裁剪后让**文档块序列**与控制器行
+ *           序列对齐：重建出的文档 = 未裁序列，裁掉同样的首块即得最终
+ *           序列（格式随块走，不清零）。块数不足时退化为整体清空。
+ *  @param doc 目标文档。
+ *  @param blockCount 要丢弃的首块数（<=0 无操作）。
+ */
+static void xpe_docDropLeadingBlocks(XTextDocument* doc, int blockCount)
+{
+    char* plain;
+    int blocks;
+    int offset = 0;
+    int i;
+    if (!doc || blockCount <= 0) return;
+    blocks = XTextDocument_blockCount(doc);
+    if (blockCount >= blocks) {
+        /* 内部块裁剪回滚：内容清空但**保留** addResource 登记表
+         * （C10：Qt 私有 d->clear 口径；公开 clear 会连资源表清）。 */
+        XTextDocument_clearContent(doc);
+        return;
+    }
+    plain = XTextDocument_toPlainText(doc);
+    if (!plain) return;
+    for (i = 0; i < blockCount; ++i) {
+        const char* nl = XStrchr(plain + offset, '\n');
+        if (!nl) {
+            offset = (int)XStrlen(plain);
+            break;
+        }
+        offset = (int)(nl - plain) + 1;
+    }
+    XTextDocument_removeRange(doc, 0, offset);
+    XFree_System(plain);
+}
+
+/**
+ * @brief      追加前补齐 Qt 的「非空文档先 insertBlock」口径。
+ * @details    XTextDocument_appendHtml 只在**末块非空**时另起新段
+ *             （XTextDocument.c:1829-1832）；Qt QWidgetTextControlPrivate::
+ *             append 的判据是 `!doc->isEmpty()`（qtextdocument.cpp:360-366：
+ *             length<=1 才算空，qtextdocumentfragment 的 append 路径
+ *             qwidgettextcontrol.cpp:3240-3243）⇒ 文档以空段结尾时（例如
+ *             `setPlainText("a\n")` 得到 ["a",""]）Qt 仍会先 insertBlock。
+ *             此处预置一个空段，让 XTextDocument_appendHtml 把片段写进
+ *             该段，保住「append 一个新段落」的 Qt 语义（不手搓解析器，
+ *             只补块边界）。
+ * @param doc 目标文档（借用）。
+ */
+static void xpe_docPrepareAppendBlock(XTextDocument* doc)
+{
+    int blocks;
+    if (!doc) return;
+    blocks = XTextDocument_blockCount(doc);
+    if (blocks <= 0) return;
+    /* 空文档（单空块）：Qt 的 append 不 insertBlock（doc->isEmpty()）。 */
+    if (blocks == 1 && XTextDocument_fragmentCount(doc, 0) <= 0) return;
+    /* 末块非空：XTextDocument_appendHtml 自己会另起新段。 */
+    if (XTextDocument_fragmentCount(doc, blocks - 1) > 0) return;
+    XTextDocument_appendBlock(doc, NULL);
+}
+
+/**
+ * @brief      appendHtml 的文档层承载（文档即真源：字符格式落文档）。
+ * @details    对标 Qt QWidgetTextControlPrivate::append（qwidgettextcontrol
+ *             .cpp:3237-3265）：文末 beginEditBlock → 非空文档先 insertBlock
+ *             → `insertHtml` 解析进**文档**（rich 片段保留字符格式）。
+ *             本框架的显示路径是独立的行模型（XTextControl），且控制器在
+ *             每次文本编辑后都会 `xtc_syncDocumentMirror` 按纯文本重建
+ *             文档（XTextControl.c:1891-1906）⇒ 直接对文档 append 会被随后
+ *             的纯文本投影覆盖。故顺序为：
+ *             ① 旧文档内容留底（富文本态走 toHtml、纯文本态走 toPlainText）；
+ *             ② 控制器纯文本投影（既有 XTextControl_appendHtml，保持显示
+ *                与锚点提取逐字不变）；
+ *             ③ 文档恢复旧内容后（末块为空时先补一个空段，见
+ *                xpe_docPrepareAppendBlock）由**既有真解析器**
+ *                XTextDocument_appendHtml（xtd_parseHtml，setHtml/
+ *                XTextEdit_insertHtml 同源单一定义点）追加格式片段——
+ *                不手搓第二份 HTML 解析器；
+ *             ④ maximumBlockCount 裁剪后按控制器最终块数对齐文档块序列。
+ *             Qt 的「临时关上限 → 追加 → 裁首块」口径同款（QPlainTextEdit
+ *             Private::append :2990-3000 / :3020-3040）。
+ * @note       HTML 往返是**框架现状下的最小实现**：若 XTextControl 将来提供
+ *             `syncMirror=false` 的富文本追加口（与 setMarkdown 内部
+ *             `xtc_resetDocument(..., false)` 同款），本层可直接改调它，
+ *             省掉 toHtml→setHtml 的整篇往返；本轮不改框架文件。
+ * @param      self 目标控件（m_control 非空）。
+ * @param      doc 控制器文档（借用）。
+ * @param      html UTF-8 HTML 源。
+ * @return     true=文档层已承载（调用方不得再走纯文本兜底）；
+ *             false=文档层不可用/快照分配失败（调用方回落纯文本口径）。
+ */
+static bool xpe_appendHtmlToDocument(XPlainTextEdit* self, XTextDocument* doc,
+                                     const char* html)
+{
+    char* oldHtml = NULL;
+    char* oldPlain = NULL;
+    char* oldTitle;
+    uint32_t prevTrim;
+    int untrimmedBlocks;
+    int finalBlocks;
+    int trimDropped;
+    if (!self || !self->m_control || !doc || !html) return false;
+    /* 标题元信息不属于 HTML 正文：setHtml/setPlainText 重铺都会清空
+     * DocumentTitle（XTextDocument_clear），Qt 的 appendHtml 亦不改标题
+     * （qtextdocumentfragment 导入路径不碰 DocumentTitle）⇒ 先留底。 */
+    oldTitle = xpe_docTitleCopy(doc);
+    /* ① 旧内容留底。富文本态必须序列化成 HTML 才能跨「文档被纯文本重建」
+     *    保留既有格式；纯文本态只需纯文本副本（省一次 HTML 往返）。 */
+    if (self->m_docRichSource) {
+        oldHtml = XTextDocument_toHtml(doc);
+        if (!oldHtml) {
+            /* P0-E1 纪律：失败可见且带输入字节数，不静默半截。 */
+            XPrintf("[XPlainTextEdit] appendHtml 文档快照分配失败"
+                    "（%d 字节 HTML），本次仅更新纯文本显示\n",
+                    (int)XStrlen(html));
+            if (oldTitle) XFree_System(oldTitle);
+            return false;
+        }
+    } else {
+        oldPlain = XTextDocument_toPlainText(doc);
+        if (!oldPlain) {
+            XPrintf("[XPlainTextEdit] appendHtml 文档纯文本快照分配失败"
+                    "（%d 字节 HTML），本次仅更新纯文本显示\n",
+                    (int)XStrlen(html));
+            if (oldTitle) XFree_System(oldTitle);
+            return false;
+        }
+    }
+    /* ② 纯文本投影：既有控制器路径（剥标签 + 锚点登记 + 行模型），显示
+     *    行为与改动前逐字一致。追加期临时关掉块数裁剪，追加完成后统一
+     *    裁一次（Qt 的「临时关上限」同款，避免裁剪夹在两次插入之间）。 */
+    prevTrim = self->m_inTrim;
+    self->m_inTrim = 1u;
+    XTextControl_appendHtml(self->m_control, html);
+    self->m_inTrim = prevTrim;
+    untrimmedBlocks = XPlainTextEdit_blockCount(self);
+    xpe_enforceMaxBlockCount(self);
+    finalBlocks = XPlainTextEdit_blockCount(self);
+    trimDropped = untrimmedBlocks - finalBlocks;
+    if (trimDropped < 0) trimDropped = 0;
+    /* ③ 文档层：恢复追加前内容（既有格式随之回来）→ 真解析器追加新片段。
+     *    块间分隔符由 XTextDocument_appendHtml 自行处理（末块非空另起新段，
+     *    对标 QTextDocument::appendHtml）。 */
+    if (oldHtml) {
+        XTextDocument_setHtml(doc, oldHtml);
+    } else {
+        XTextDocument_setPlainText(doc, oldPlain);
+    }
+    if (oldTitle)
+        XTextDocument_setMetaInformation(
+            doc, (int)XTDMetaInformation_DocumentTitle, oldTitle);
+    /* 块边界同 Qt：非空文档（含以空段结尾者）先新起一段。 */
+    xpe_docPrepareAppendBlock(doc);
+    XTextDocument_appendHtml(doc, html);
+    /* ④ 块数上限裁剪可能丢掉最旧块：重建文档 = 未裁序列，按控制器实际
+     *    裁掉的块数丢掉同样多的首块即对齐（字符格式随块保留）。只有
+     *    **确实发生裁剪**时才动文档——两个解析器的块数口径差异不得误删
+     *    旧内容。 */
+    if (trimDropped > 0)
+        xpe_docDropLeadingBlocks(doc, trimDropped);
+    self->m_docRichSource = 1;
+    if (oldHtml) XFree_System(oldHtml);
+    if (oldPlain) XFree_System(oldPlain);
+    if (oldTitle) XFree_System(oldTitle);
+    return true;
+}
+#endif /* XTEXTDOCUMENT_ON */
+
 void XPlainTextEdit_appendHtml(XPlainTextEdit* self, const char* html)
 {
-    if (!self || !self->m_control) return;
-    /* 委托控制器 HTML 子集（剥标签 + 锚点提取）。 */
+    if (!self || !self->m_control || !html) return;
+#if XTEXTDOCUMENT_ON
+    {
+        XTextDocument* doc = XPlainTextEdit_document(self);
+        if (doc && xpe_appendHtmlToDocument(self, doc, html)) return;
+    }
+#endif /* XTEXTDOCUMENT_ON */
+    /* 无文档承载（XTEXTDOCUMENT_ON=0 / 文档创建失败 / 快照分配失败）：
+     * 保持旧有纯文本口径（剥标签 + 锚点提取）。 */
     XTextControl_appendHtml(self->m_control, html);
 }
 
 void XPlainTextEdit_print(XPlainTextEdit* self, void* printer)
 {
-    /* 对标 QPlainTextEdit::print（qplaintextedit.h:148）：本库未建
-       QPagedPaintDevice/分页打印基础设施，空承载——printer 不解引用。 */
-    (void)self;
+    /* 对标 QPlainTextEdit::print（qplaintextedit.h:148）：打印本控件的
+     * 文档。2026-11-18 B4：由「空承载」改为**真打印**——经文档级
+     * XTextDocument_print（分页 + 页码）落到绘制设备（框架无
+     * QPagedPaintDevice ⇒ 设备参数为通用 XPaintDevice，差异见
+     * XTextDocument_print 的头注）。 */
+    if (!self || !printer) return;
+#if XTEXTDOCUMENT_ON
+    {
+        XTextDocument* doc = XPlainTextEdit_document(self);
+        if (doc) XTextDocument_print(doc, printer);
+    }
+#else
     (void)printer;
+#endif
 }
 
 void* XPlainTextEdit_undoAvailable_signal(XPlainTextEdit* self, bool available)
@@ -2099,11 +2578,46 @@ void XPlainTextEdit_setCurrentCharFormat(XPlainTextEdit* self, int format)
 
 void XPlainTextEdit_mergeCurrentCharFormat(XPlainTextEdit* self, int format)
 {
-    /* @note 对标简化：Qt 按属性粒度合并（仅覆盖显式置位属性），此处
-       以位值按位或覆盖承载（控制器同口径）。 */
+    /* @note 旧 int 简化口＝Bold/Italic/Underline 便捷映射（置位方向并入
+       当前格式）；Qt 的真语义（QTextCharFormat 逐 hasProperty 合并）在
+       XPlainTextEdit_mergeCurrentCharFormatEx。 */
     if (self && self->m_control)
         XTextControl_mergeCurrentCharFormat(self->m_control, format);
 }
+
+#if XTEXTDOCUMENT_ON
+void XPlainTextEdit_mergeCurrentCharFormatEx(XPlainTextEdit* self,
+                                             const XTextCharFormat* modifier)
+{
+    /* 对标 QPlainTextEdit::mergeCurrentCharFormat（qplaintextedit.cpp:
+       2653-2657）→ QWidgetTextControl::mergeCurrentCharFormat
+       （qwidgettextcontrol.cpp:3082-3086）：逐属性合并由控制器承载。 */
+    if (self && self->m_control)
+        XTextControl_mergeCurrentCharFormatEx(self->m_control, modifier);
+}
+
+void XPlainTextEdit_setCurrentCharFormatEx(XPlainTextEdit* self,
+                                           const XTextCharFormat* format)
+{
+    /* 对标 QPlainTextEdit::setCurrentCharFormat（qplaintextedit.cpp:
+       2665-2669）→ QWidgetTextControl::setCurrentCharFormat
+       （qwidgettextcontrol.cpp:3089-3093）：整体替换。 */
+    if (self && self->m_control)
+        XTextControl_setCurrentCharFormatEx(self->m_control, format);
+}
+
+void XPlainTextEdit_currentCharFormatEx(const XPlainTextEdit* self,
+                                        XTextCharFormat* out)
+{
+    /* 对标 QPlainTextEdit::currentCharFormat（qplaintextedit.cpp:
+       2674-2678）→ QWidgetTextControl::currentCharFormat（
+       qwidgettextcontrol.cpp:3096-3100）。无控制器（模块裁剪）时回空格式。 */
+    if (self && self->m_control)
+        XTextControl_currentCharFormatEx(self->m_control, out);
+    else if (out)
+        XTextCharFormat_init(out);
+}
+#endif /* XTEXTDOCUMENT_ON */
 
 #if XTEXTDOCUMENT_ON
 XTextDocument* XPlainTextEdit_document(const XPlainTextEdit* self)
@@ -2182,12 +2696,44 @@ void XPlainTextEdit_setExtraSelections(XPlainTextEdit* self,
     XWidget_update((XWidget*)self);
 }
 
-XVariant* XPlainTextEdit_loadResource(XPlainTextEdit* self, int type,
-                                      const char* name)
+/** @brief 资源加载虚槽的**基类缺省实现**（对标 QPlainTextEdit::loadResource
+ *         缺省行为，qplaintextedit.cpp:1832-1837：恒返回无效 QVariant）。
+ *  @details 委托控制器 loadResource：平铺模型无资源存储，恒返回 NULL
+ *           （等价 Qt 的无效 QVariant）。〔2026-11-21 开放〕本函数此前是
+ *           公开入口 `XPlainTextEdit_loadResource` 的唯一实现；现拆成
+ *           「static 缺省实现（挂表）+ 公开分派入口」，**行为逐条不变**。 */
+static XVariant* VXPlainTextEdit_loadResource(XPlainTextEdit* self, int type,
+                                               const char* name)
 {
     /* 委托控制器：平铺模型无资源存储，恒返回 NULL（对标 Qt 默认实现）。 */
     if (!self || !self->m_control) return NULL;
     return XTextControl_loadResource(self->m_control, type, name);
+}
+
+/** @brief 资源加载的**对外入口**：按虚表槽分派（对标 virtual loadResource，
+ *         qplaintextedit.h:121）。
+ *  @details 派生控件在
+ *           `XVTABLE_OVERLOAD_DEFAULT(EXPlainTextEdit_LoadResource, …)` 挂
+ *           自己的实现即可接管本入口；未挂表时走基类缺省
+ *           （VXPlainTextEdit_loadResource，行为与改造前逐条一致）。派生
+ *           槽内要回落基类口径用 `XClass_Parent(XPlainTextEdit,
+ *           EXPlainTextEdit_LoadResource,
+ *           XVariant*(*)(XPlainTextEdit*, int, const char*))`。
+ *  @param self 目标控件；可为 NULL。
+ *  @param type 资源类型（QTextDocument::ResourceType 数值承载）。
+ *  @param name 资源名称（QUrl 的 UTF-8 字符串承载）；可为 NULL。
+ *  @return 基类缺省恒返回 NULL（未找到，等价 Qt 的无效 QVariant）；派生
+ *         实现可返回自有资源变体（调用方 XClassDelete 释放）。 */
+XVariant* XPlainTextEdit_loadResource(XPlainTextEdit* self, int type,
+                                      const char* name)
+{
+    if (ISNULL(self, "")) return NULL;
+    if (ISNULL(XClassGetVtable(self), "")) return NULL;
+    if (!XClassGetVirtualFunc(self, EXPlainTextEdit_LoadResource, XVariant*))
+        return VXPlainTextEdit_loadResource(self, type, name);
+    return XClassGetVirtualFunc(
+        self, EXPlainTextEdit_LoadResource,
+        XVariant* (*)(XPlainTextEdit*, int, const char*))(self, type, name);
 }
 
 XPoint XPlainTextEdit_textCursor(const XPlainTextEdit* self)
@@ -2226,7 +2772,11 @@ static void xpe_zoomApply(XPlainTextEdit* self, int delta)
     ps = XFont_pointSize(&font);
     if (ps <= 0) ps = (int)XFONT_DEFAULT_POINT_SIZE;
     ps += delta;
-    if (ps < 1) ps = 1;
+    /* 对标 Qt QPlainTextEdit::zoomInF（qplaintextedit.cpp:2366-2376）：
+     *   const float newSize = pointSizeF + range; if (newSize <= 0) return;
+     *   ⇒ 减到**非正就整体不动**（保持原字体）。此前本库是「钳到 1pt」
+     *   ⇒ 与 Qt 不同（Qt 拒绝这次缩放，而不是把字缩成 1pt）。 */
+    if (ps <= 0) return;
     XFont_setPointSize(&font, ps);
     px = XFont_bitmapPixelSize(&font, XPE_FALLBACK_LINE_HEIGHT);
     px += delta;

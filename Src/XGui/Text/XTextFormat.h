@@ -54,6 +54,20 @@
  *               qtextformat.h:723-763）；ImageFormat 三基础属性做
  *               （ImageName/ImageWidth/ImageHeight，:788-810）。
  *
+ *             **属性表守卫（2026-11-17 B5 复核根修）**：内嵌 `m_props` 是否
+ *             init 过**不能只看虚表**——栈上同址的上一轮对象恰为 XVector 时
+ *             虚表指针残留相等，据此 deinit 会按野计数遍历野属性表 ⇒ 段错误
+ *             （XMarkdownParser 增大 32 字节改变栈布局后 XMarkdown.codeBlocks
+ *             稳定复现）。现要求「`m_type` ∈ XTextFormatType 白名单
+ *             （InvalidFormat=-1 / BlockFormat=1 / CharFormat=2 / ListFormat=3
+ *             / FrameFormat=5 / UserFormat=100，即 FormatType 全表，
+ *             qtextformat.h:93-101）**且** 内嵌虚表相等」两条件同时成立。
+ *             非法 m_type（清零后的 0、0xA5/0x5A 系填充值、任意非枚举值）
+ *             一律判无效：属性读写静默忽略、init/deinit 只清壳**不碰**属性表
+ *             （野指针不可释放）；整块填充（虚表也是垃圾）另由虚表比较挡下。
+ *             ⇒ **`m_type` 取值限定在 XTextFormatType 内**（Qt 派生类的自定义
+ *             type 数值本子集不支持）。
+ *
  *             XTextCharFormat/XTextBlockFormat/XTextListFormat/XTextImageFormat
  *             是同一属性池结构在 C 侧的类型化包装（typedef 同一类型 +
  *             type 位固定的 init/convert 入口；Qt 的派生类不增属性存储，
@@ -119,7 +133,18 @@ typedef enum XTextFormatPropertyId
     XTextFormatProperty_LineHeight              = 0x1048,  /**< 行高（double，语义随 LineHeightType）。 */
     XTextFormatProperty_LineHeightType          = 0x1049,  /**< 行高类型（int，0..4）。 */
     XTextFormatProperty_HeadingLevel            = 0x1070,  /**< 标题级（int）。 */
+    /* [SP-05 2026-12-05] 字距/词距键（Qt 6.8.3 qtextformat.h:119-125
+       原文数值：FontLetterSpacing=0x1FE1、FontWordSpacing=0x1FE2、
+       FontLetterSpacingType=0x1FE9）；XTDCharFormat 的 letterSpacingSet/
+       wordSpacingSet 经转换桥落这些键。 */
+    /* [SP-05b 2026-12-06] 大小写/拉伸键，Qt 6.8.3 qtextformat.h:138/:148
+       原文数值（FirstFontProperty=0x1FE0 即 FontCapitalization）。 */
+    XTextFormatProperty_FontCapitalization      = 0x1FE0,  /**< 大小写（int；XFont_Capitalization 同值，QFont::Capitalization 0..4）。 */
+    XTextFormatProperty_FontLetterSpacing       = 0x1FE1,  /**< 字距值（double；百分比 100=原样 / 绝对 px，随 FontLetterSpacingType）。 */
+    XTextFormatProperty_FontWordSpacing         = 0x1FE2,  /**< 词距值（double，px；仅空格字形后附加）。 */
+    XTextFormatProperty_FontStretch             = 0x1FEA,  /**< 字体拉伸百分比（int；100=原样，XFont_Stretch 同值域）。 */
     XTextFormatProperty_FontFamilies            = 0x1FE7,  /**< 字体族（String，单族承载 Qt 的 QStringList{family}）。 */
+    XTextFormatProperty_FontLetterSpacingType   = 0x1FE9,  /**< 字距类型（int；0=PercentageSpacing、1=AbsoluteSpacing，QFont::SpacingType 同值）。 */
     XTextFormatProperty_FontPointSize           = 0x2001,  /**< 字号（double，磅）。 */
     XTextFormatProperty_FontWeight              = 0x2003,  /**< 字重（int，400=Normal/700=Bold）。 */
     XTextFormatProperty_FontItalic              = 0x2004,  /**< 斜体（bool）。 */
@@ -222,7 +247,9 @@ typedef struct XTextFormatProperty
  */
 typedef struct XTextFormat
 {
-    int      m_type;   /**< 格式类型（XTextFormatType；对标 format_type）。 */
+    int      m_type;   /**< 格式类型（XTextFormatType 白名单内；对标
+                            format_type——白名单外的值使属性表守卫判无效，
+                            见文件头「属性表守卫」）。 */
     XVector  m_props;  /**< 属性表（线性按键查重；元素 XTextFormatProperty，
                             容器挂元素深拷贝/析构回调——对标
                             QTextFormatPrivate::props 的 QList<Property>）。 */
@@ -245,34 +272,42 @@ typedef XTextFormat XTextImageFormat;
  * @brief      初始化格式（对标 QTextFormat(int type) 构造，qtextformat.cpp
  *             :884-887——**不设任何缺省属性**，isEmpty 恒 true 直到首个
  *             setProperty）。
- * @details    防呆：未清零栈实例（vtable 不匹配）先整体清零再建属性表
- *             （MSVC /RTC1 与栈垃圾双防，XVariant_init 同款套路）；已初始化
- *             实例重复 init 先释放旧属性表（防泄漏契约）。
+ * @details    防呆：未清零栈实例（虚表不匹配**或** m_type 不在白名单，
+ *             两者其一即判无效）先整体清零再建属性表（MSVC /RTC1 与栈垃圾
+ *             双防，XVariant_init 同款套路）；已初始化实例重复 init 先释放
+ *             旧属性表（防泄漏契约）。
  * @param      self 目标格式（栈实例或堆内嵌成员均可）；NULL 忽略。
- * @param      type 格式类型（XTextFormatType；负值原样保存——Qt 的
- *             format_type 亦为裸 int 存储）。
+ * @param      type 格式类型（须为 XTextFormatType 白名单取值；白名单外的
+ *             值原样保存但对象按「无效」处理——属性写入静默忽略，Qt 的
+ *             format_type 亦为裸 int 存储，本子集以此为支持边界）。
  */
 void XTextFormat_init(XTextFormat* self, int type);
 
 /** @brief 释放属性表全部载荷并复位空壳（type 清为 Invalid）。
- *         self 为 NULL 忽略；重复调用安全（幂等）。 */
+ *         self 为 NULL 忽略；重复调用安全（幂等）。无效对象（未初始化 /
+ *         垃圾 m_type）**不 deinit** 属性表，只清壳并落 Invalid 类型。 */
 void XTextFormat_deinit(XTextFormat* self);
 
 /** @brief 深拷贝（对标 QTextFormat 拷贝构造：type + 属性表逐条深拷贝）。
+ *         目标恒建好空属性表——源为空表或无效时 dst 仍是可继续 setProperty
+ *         的「Invalid 空格式」，不留无属性表的死壳。
  * @param dst 目标；先释放自身旧载荷再接收（可重复赋值）。
- * @param src 源；NULL 视为空格式（dst 变为 Invalid 空壳）。
+ * @param src 源；NULL/无效视为空格式（dst 变为 Invalid 空壳）。
  */
 void XTextFormat_copy(XTextFormat* dst, const XTextFormat* src);
 
 /** @brief 移动（对标 QTextFormat swap/移动语义：属性表载荷转移，
  *         源复位为 Invalid 空壳——空壳仍由调用方按分配方式释放）。
+ *         目标恒建好空属性表（同 copy）；源无效时只清壳、不碰其属性表。
  * @param dst 目标；先释放自身旧载荷再接收。
  * @param src 源；转移后为空壳。NULL 忽略。
  */
 void XTextFormat_move(XTextFormat* dst, XTextFormat* src);
 
-/** @brief 值返回便利构造（type 起步的空格式；失败/非法参数返回
- *         InvalidFormat 空值）。 */
+/** @brief 值返回便利构造（type 起步的空格式；白名单外的 type 得到一个
+ *         「无效壳」，行为与 XTextFormat_init 同口径——属性写入忽略）。
+ *         返回值是**值**：调用方持有的属性表载荷须 XTextFormat_deinit
+ *         释放（不得直接丢弃）。 */
 XTextFormat XTextFormat_make(int type);
 
 /* ==================== 类型与状态 ==================== */

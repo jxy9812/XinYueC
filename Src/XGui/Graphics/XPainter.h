@@ -1575,6 +1575,31 @@ bool XPainter_drawText(XPainter* self, int x, int baselineY,
  */
 int XPainter_textWidth(const XFont* font, const char* utf8);
 /**
+ * @brief      字体引擎的「最大单字步进」（整像素；对标
+ *             QFontMetrics::maxWidth()）。
+ * @details    Qt 链：`QHeaderView::minimumSectionSize()` 等消费者用的是
+ *             `fontMetrics().maxWidth()` = `qRound(engine->maxCharWidth())`
+ *             （qfontmetrics.cpp:366-371），FT 引擎的 maxCharWidth 就是
+ *             `face->size->metrics.max_advance`（qfontengine_ft.cpp:
+ *             2269-2275；来源 hhea.advanceWidthMax，捆绑 FreeType
+ *             Library/freetype/src/sfnt/sfobjs.c:1412-1413 与
+ *             Library/freetype/src/base/ftobjs.c:3193）。本入口按 XFont 的
+ *             **当前字号**取同一条引擎值——字号换算是本模块的职责
+ *             （painterTargetPixelSize），故 XCore 的 XFontFt 只收像素
+ *             字号（XFontFt_fileMaxAdvance，XFontFt.h 有实测口径）。
+ *             **与「逐字符采样」的区别（真实数据）**：捆绑缺省字体
+ *             XFontOutlineCommon（Noto Sans CJK SC，upem=1000）的
+ *             hhea.advanceWidthMax=3000（3em，无任何 Unicode 码点映射到
+ *             该字形）⇒ 12pt(16px) 下引擎真值 = 48px，而 ASCII/CJK 字符
+ *             采样最多只能取到 1em=16px（旧 xhv_fontMaxWidth 口径）。
+ *             这就是 QFontMetrics::maxWidth 不能靠扫字实现的原因。
+ * @param font 字体属性对象（家族/字号/字重）；NULL 用默认字库。
+ * @return     最大单字步进（像素，四舍五入）；FT 家族槽不可用时：点阵
+ *             face 返回字库单元格宽、其余轮廓 face 返回代表字形采样最大
+ *             步进；无字库（无 face）返回 0。
+ */
+int XPainter_maxCharAdvance(const XFont* font);
+/**
  * @brief      返回文本基线到字形可视顶部的距离（含 XFont 字号缩放）。
  * @details    对 outline 字体取字形描述的 box_h+ofs_y（与绘制路径的
  *             字形定位公式一致，不含行距）；点阵字体回退为 ascent。
@@ -1913,11 +1938,12 @@ void XPainterGradient_addStop(XPainterGradient* gradient,
  */
 void XPainter_setBrushOrigin(XPainter* self, float x, float y);
 /**
- * @brief 获取画刷原点（对标 QPainter::brushOrigin）。
- * @param self 绘制器指针；未激活或为空时输出 (0,0)。
- * @param out 输出整型点；按 Qt QPointF::toPoint() 规则四舍五入。
+ * @brief 获取画刷原点（对标 QPainter::brushOrigin，按值返回）。
+ * @param self 绘制器指针；未激活或为空时返回 (0,0)。
+ * @return 整型画刷原点；按 Qt QPointF::toPoint() 规则四舍五入。
+ * @note [按值返回 2026-11-25] 原 `void(self, XPoint* out)` 出参入口已删除。
  */
-void XPainter_brushOrigin(const XPainter* self, XPoint* out);
+XPoint XPainter_brushOrigin(const XPainter* self);
 #endif /* XPAINTER_BRUSH_ORIGIN_ON */
 
 /* ========== 裁剪 ========== */
@@ -1963,14 +1989,17 @@ bool XPainter_hasClipping(const XPainter* self);
 void XPainter_setClipping(XPainter* self, bool enable);
 
 /**
- * @brief      获取当前裁剪边界矩形（对标 QPainter::clipBoundingRect）。
+ * @brief      获取当前裁剪边界矩形（对标 QPainter::clipBoundingRect，
+ *             按值返回）。
  * @details    有已设置的裁剪记录时返回该矩形（含 setClipping(false)
  *             或 NoClip 关闭后仍保留的场景）；空矩形保留其坐标并返回零宽高，
- *             未设置过时输出零矩形。
+ *             未设置过时返回零矩形。
  * @param self 绘制器指针。
- * @param out 输出矩形。
+ * @return 裁剪边界矩形（逻辑坐标）。
+ * @note [按值返回 2026-11-25] 原 `void(self, XRect* out)` 出参入口已删除；
+ *       「未设置/变换不可逆 ⇒ 零矩形」口径不变。
  */
-void XPainter_clipBoundingRect(const XPainter* self, XRect* out);
+XRect XPainter_clipBoundingRect(const XPainter* self);
 
 #if XPAINTER_CLIP_REGION_ON
 /**
@@ -2133,11 +2162,12 @@ void XPainter_deviceTransform(const XPainter* self, XImageTransform* out);
  */
 void XPainter_setWindow(XPainter* self, const XRect* window);
 /**
- * @brief      获取逻辑窗口矩形（对标 QPainter::window）。
- * @param self 绘制器指针。
- * @param out 输出矩形；可为 NULL。未激活绘制器输出零矩形。
+ * @brief      获取逻辑窗口矩形（对标 QPainter::window，按值返回）。
+ * @param self 绘制器指针；未激活绘制器返回零矩形。
+ * @return 逻辑窗口矩形。
+ * @note [按值返回 2026-11-25] 原 `void(self, XRect* out)` 出参入口已删除。
  */
-void XPainter_window(const XPainter* self, XRect* out);
+XRect XPainter_window(const XPainter* self);
 /**
  * @brief      设置设备视口矩形并启用视图变换（对标 QPainter::setViewport）。
  * @details    viewport 表示设备坐标系，window 表示逻辑坐标系。调用后保留
@@ -2147,11 +2177,12 @@ void XPainter_window(const XPainter* self, XRect* out);
  */
 void XPainter_setViewport(XPainter* self, const XRect* viewport);
 /**
- * @brief      获取设备视口矩形（对标 QPainter::viewport）。
- * @param self 绘制器指针。
- * @param out 输出矩形；可为 NULL。未激活绘制器输出零矩形。
+ * @brief      获取设备视口矩形（对标 QPainter::viewport，按值返回）。
+ * @param self 绘制器指针；未激活绘制器返回零矩形。
+ * @return 设备视口矩形。
+ * @note [按值返回 2026-11-25] 原 `void(self, XRect* out)` 出参入口已删除。
  */
-void XPainter_viewport(const XPainter* self, XRect* out);
+XRect XPainter_viewport(const XPainter* self);
 /**
  * @brief      启用或停用 window/viewport 视图变换。
  * @details    对标 QPainter::setViewTransformEnabled。停用时保留 window 和
@@ -2171,29 +2202,30 @@ bool XPainter_viewTransformEnabled(const XPainter* self);
  * @details    统一坐标变换的正向入口：与 painterViewTransform 消费同一
  *             m_window/m_viewport/m_viewTransformEnabled 状态和同一比例
  *             公式，保证渲染缩放与点级映射同源同参数。视图变换停用时
- *             为恒等映射（输出等于输入）并返回 true。结果按就近取整。
+ *             为恒等映射（返回等于输入）。结果按就近取整。
  * @param self 绘制器指针。
- * @param pos 逻辑坐标输入点；NULL 时输出清零并返回 false。
- * @param out 输出设备坐标点；调用方提供存储，可为退化失败的恒等输出。
- * @return 成功映射（或停用时的正确恒等）返回 true；绘制器未绑定设备、
- *         参数无效或窗口退化返回 false（此时输出等于输入）。
+ * @param pos 逻辑坐标输入点；NULL 时返回 (0,0)。
+ * @return 设备坐标点；**任何退化/失败路径返回恒等（等于输入）**，故调用方
+ *         可无条件使用返回值。
+ * @note [按值返回 2026-11-25] 原 `bool(self, pos, XPoint* out)` 出参入口已
+ *       删除（不保留包装）：原 bool 只表示「是否真的应用了变换」，输出在
+ *       失败路径本就等于输入（恒等契约），故不再作为返回值暴露；需要判断
+ *       变换是否生效请查 XPainter_viewTransformEnabled(self)。
  */
-bool XPainter_mapWindowToViewport(XPainter* self, const XPoint* pos,
-                                  XPoint* out);
+XPoint XPainter_mapWindowToViewport(XPainter* self, const XPoint* pos);
 /**
  * @brief      把设备视口坐标点逆映射为逻辑窗口坐标点（本绘制器状态）。
  * @details    统一坐标变换的逆向入口，是 XPainter_mapWindowToViewport
  *             的互逆函数：与正向共享同一状态与比例公式，先正后逆在
- *             取整误差内还原输入点。视图变换停用时为恒等映射并返回
- *             true。结果按就近取整。
+ *             取整误差内还原输入点。视图变换停用时为恒等映射。结果按
+ *             就近取整。
  * @param self 绘制器指针。
- * @param pos 设备坐标输入点；NULL 时输出清零并返回 false。
- * @param out 输出逻辑坐标点；调用方提供存储，可为退化失败的恒等输出。
- * @return 成功映射（或停用时的正确恒等）返回 true；绘制器未绑定设备、
- *         参数无效或窗口退化返回 false（此时输出等于输入）。
+ * @param pos 设备坐标输入点；NULL 时返回 (0,0)。
+ * @return 逻辑坐标点；**任何退化/失败路径返回恒等（等于输入）**。
+ * @note [按值返回 2026-11-25] 原 `bool(self, pos, XPoint* out)` 出参入口已
+ *       删除；原 bool 语义同正向说明（XPainter_mapWindowToViewport 头注）。
  */
-bool XPainter_mapViewportToWindow(XPainter* self, const XPoint* pos,
-                                  XPoint* out);
+XPoint XPainter_mapViewportToWindow(XPainter* self, const XPoint* pos);
 /**
  * @brief      设置应用级 window/viewport 视图状态（统一坐标变换单一存储）。
  * @details    类级静态状态，供"逻辑画布→任意客户区"整窗映射使用：输入
@@ -2232,28 +2264,32 @@ void XPainter_resetViewTransform_static(void);
  */
 void XPainter_refreshViewTransformViewportSize_static(int width, int height);
 /**
- * @brief      把逻辑窗口坐标点正向映射为设备视口坐标点（应用级状态）。
+ * @brief      把逻辑窗口坐标点正向映射为设备视口坐标点（应用级状态，
+ *             按值返回）。
  * @details    读取 XPainter_setViewTransform_static 设置的类级状态，
- *             比例公式与渲染正变换/绘制器级映射同源。未激活时输出
- *             等于输入并返回 false（恒等，调用方可忽略返回值）。
- * @param pos 逻辑坐标输入点；NULL 时输出清零并返回 false。
- * @param out 输出设备坐标点；调用方提供存储。
- * @return 成功映射返回 true；未激活、参数无效或窗口退化返回 false
- *         （此时输出等于输入）。
+ *             比例公式与渲染正变换/绘制器级映射同源。未激活时为恒等
+ *             映射（返回等于输入）。
+ * @param pos 逻辑坐标输入点；NULL 时返回 (0,0)。
+ * @return 设备坐标点；**任何退化/失败路径返回恒等（等于输入）**，故调用方
+ *         可无条件使用返回值。
+ * @note [按值返回 2026-11-25] 原 `bool(pos, XPoint* out)` 出参入口已删除；
+ *       原 bool 只表示「是否激活并真的映射」，未激活输出本就等于输入。
  */
-bool XPainter_mapWindowToViewport_static(const XPoint* pos, XPoint* out);
+XPoint XPainter_mapWindowToViewport_static(const XPoint* pos);
 /**
- * @brief      把设备视口坐标点逆映射为逻辑窗口坐标点（应用级状态）。
+ * @brief      把设备视口坐标点逆映射为逻辑窗口坐标点（应用级状态，
+ *             按值返回）。
  * @details    XPainter_mapWindowToViewport_static 的互逆函数；输入链
  *             命中测试（XWidget_dispatchPointerEvent）以本函数把平台
  *             客户坐标还原为逻辑画布坐标，与渲染正变换共用同一比例
- *             状态。未激活时输出等于输入并返回 false（恒等）。
- * @param pos 设备坐标输入点；NULL 时输出清零并返回 false。
- * @param out 输出逻辑坐标点；调用方提供存储。
- * @return 成功映射返回 true；未激活、参数无效或窗口退化返回 false
- *         （此时输出等于输入）。
+ *             状态。未激活时为恒等映射（返回等于输入）。
+ * @param pos 设备坐标输入点；NULL 时返回 (0,0)。
+ * @return 逻辑坐标点；**任何退化/失败路径返回恒等（等于输入）**，故调用方
+ *         可无条件使用返回值。
+ * @note [按值返回 2026-11-25] 原 `bool(pos, XPoint* out)` 出参入口已删除；
+ *       未激活输出本就等于输入（恒等），原 bool 不再暴露。
  */
-bool XPainter_mapViewportToWindow_static(const XPoint* pos, XPoint* out);
+XPoint XPainter_mapViewportToWindow_static(const XPoint* pos);
 #endif /* XPAINTER_VIEW_TRANSFORM_ON */
 
 /* ========== 透明度与合成 ========== */

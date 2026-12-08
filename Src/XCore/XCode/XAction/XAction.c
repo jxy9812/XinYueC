@@ -2,7 +2,8 @@
  * @file       XAction.c
  * @brief      XAction 动作类实现（对标 Qt 6.8 QAction）。
  * @details    对齐 Qt 6.8 QAction 的公共属性、状态机、激活与信号语义：
- *             文本族、checkable/checked、enabled（含 resetEnabled 与
+ *             文本族、字体（font/setFont/fontSet，对标 QActionPrivate::font 与
+ *             fontSet）、checkable/checked、enabled（含 resetEnabled 与
  *             visible 联动）、visible、separator、priority、menuRole、
  *             data、trigger/activate/hover，以及
  *             changed/enabledChanged/checkableChanged/visibleChanged/
@@ -185,6 +186,81 @@ const XString* XAction_whatsThis_const(const XAction* self)
     return self ? self->m_whatsThis : NULL;
 }
 
+/* ============ 快捷键显示文本（SP-07：QKeySequence→UTF-8 文本形状差异） ============ */
+
+XString* XAction_shortcutText(const XAction* self)
+{
+    return self ? xaction_copyString(self->m_shortcutText) : NULL;
+}
+
+const XString* XAction_shortcutText_const(const XAction* self)
+{
+    return self ? self->m_shortcutText : NULL;
+}
+
+void XAction_setShortcutText_utf8(XAction* self, const char* utf8)
+{
+    /* 只存显示文本（不解析/不注册按键，激活另行立项）；内容真正变化时
+     * 发 changed，口径同其它文本族 setter。Qt 依据：QMenu 的快捷键列取
+     * `action->shortcut().toString(NativeText)` 的文本（qmenu.cpp:417-426
+     * 的 tabWidth、qmenu.cpp:1638-1640 的 textAndAccel）。 */
+    XString* str;
+
+    if (!self)
+        return;
+    /* NULL/空串统一按「无快捷键」处理（对标 QKeySequence() 空序列；
+     * 未设置与空文本同义，重复清空不发射 changed）。 */
+    if (!utf8 || !utf8[0]) {
+        if (self->m_shortcutText) {
+            XClassDelete((XClass*)self->m_shortcutText);
+            self->m_shortcutText = NULL;
+            xaction_sendChanged(self);
+        }
+        return;
+    }
+    str = XString_create_utf8(utf8);
+    if (!str)
+        return;
+    if (xaction_replaceString(&self->m_shortcutText, str))
+        xaction_sendChanged(self);
+    XClassDelete((XClass*)str);
+}
+
+/* ==================== 字体 ==================== */
+
+XFont XAction_font(const XAction* self)
+{
+    /* 深拷贝语义（与 XWidget_font 同一契约，XWidget.c:12911-12924）：XFont
+       值拷贝共享家族串，调用方必须自行 deinit，故返回独立副本。未 setFont
+       时 m_font 是 XAction_init 里 XFont_init 的缺省构造（Qt：字体属性缺省
+       为应用默认字体，qaction.cpp:422）。 */
+    XFont out;
+
+    XFont_init(&out);
+    if (!self)
+        return out;
+    XClassCopy(&out, &self->m_font);
+    return out;
+}
+
+void XAction_setFont(XAction* self, const XFont* font)
+{
+    /* 对标 QAction::setFont（qaction.cpp:426-435）逐行同口径：
+     *   `if (d->font == font) return;`  ← 同值**早退**，连 fontSet 都不置
+     *   `d->fontSet = true; d->font = font; d->sendDataChanged();`
+     * 同值判定用 XFont_equals（本库 QFont::operator== 的等价物）。 */
+    if (!self || !font || XFont_equals(&self->m_font, font))
+        return;
+    self->m_fontSet = 1;
+    XClassCopy(&self->m_font, font);
+    xaction_sendChanged(self);
+}
+
+bool XAction_isFontSet(const XAction* self)
+{
+    return self ? (self->m_fontSet != 0) : false;
+}
+
 /* ==================== 选中状态 ==================== */
 
 bool XAction_isCheckable(const XAction* self)
@@ -339,15 +415,12 @@ void XAction_bindGroup(XAction* self, struct XActionGroup* group,
             xaction_sendChanged(self);
         return;
     }
-    /* 脱离组：恢复被组强制修改前的启用态——显式值优先，否则默认启用；
-     * 仍受 visible 约束。Qt 6.8 的 removeAction 只把 group 置空、不重算
-     * 启用态（本机探针实测：组禁用期间移除成员后成员保持禁用），此处的
-     * 重算是 XGui 的有意扩展，见 XAction.h 的 XAction_bindGroup @details。 */
-    xaction_updateEnabled(self,
-                          self->m_explicitEnabled
-                              ? self->m_explicitEnabledValue
-                              : true,
-                          false);
+    /* 脱离组：只清组缓存（上方已做），**不重算启用态**——对齐 Qt 6.8
+     * QActionGroup::removeAction（qactiongroup.cpp:184-195：只断三路连接
+     * 与 `action->d_func()->group = nullptr`，连 setEnabled 都不调；本机
+     * Qt 6.8.3 探针实测：组禁用期间移除成员后成员保持禁用）。
+     * 〔2026-11-23 C1〕原实现在此恢复「被组强制修改前」的启用态，属
+     * XGui 有意扩展；按「API 全量对齐」口径撤销该扩展，恢复 Qt 语义。 */
 }
 
 void XAction_setGroupExclusiveByGroup(XAction* self, bool exclusive)
@@ -684,6 +757,11 @@ static void xaction_freeStrings(XAction* self)
         XClassDelete((XClass*)self->m_whatsThis);
         self->m_whatsThis = NULL;
     }
+    /* SP-07：快捷键显示文本随对象释放。 */
+    if (self->m_shortcutText) {
+        XClassDelete((XClass*)self->m_shortcutText);
+        self->m_shortcutText = NULL;
+    }
 }
 
 static void xaction_freeData(XAction* self)
@@ -713,7 +791,12 @@ static void VXAction_copy(XAction* self, const XAction* other)
     self->m_toolTip = xaction_copyString(other->m_toolTip);
     self->m_statusTip = xaction_copyString(other->m_statusTip);
     self->m_whatsThis = xaction_copyString(other->m_whatsThis);
+    self->m_shortcutText = xaction_copyString(other->m_shortcutText);
     self->m_data = other->m_data ? XVariant_create_copy(other->m_data) : NULL;
+    /* 字体随属性复制（含显式位）：Qt 的 QAction 拷贝语义 ItemDataRole 无关，
+     * font 与 fontSet 都是对象值域的一部分，镜像按钮时判据必须跟着副本走。 */
+    XClassCopy(&self->m_font, &other->m_font);
+    self->m_fontSet = other->m_fontSet;
     self->m_checkable = other->m_checkable;
     self->m_checked = other->m_checked;
     self->m_enabled = other->m_enabled;
@@ -774,8 +857,18 @@ static void VXAction_move(XAction* self, XAction* other)
     other->m_statusTip = NULL;
     self->m_whatsThis = other->m_whatsThis;
     other->m_whatsThis = NULL;
+    /* SP-07：快捷键显示文本按资源转移，源复位为 NULL（同其它文本字段）。 */
+    self->m_shortcutText = other->m_shortcutText;
+    other->m_shortcutText = NULL;
     self->m_data = other->m_data;
     other->m_data = NULL;
+    /* 字体按资源转移（XClassMove 先释放目标旧家族串再接管源串），源对象
+     * 复位为缺省构造字体 + fontSet 清位（与其它字段「源复位为默认值」同口径）。 */
+    XClassMove(&self->m_font, &other->m_font);
+    XClassDeinit(&other->m_font);
+    XFont_init(&other->m_font);
+    self->m_fontSet = other->m_fontSet;
+    other->m_fontSet = false;
     self->m_checkable = other->m_checkable;
     other->m_checkable = false;
     self->m_checked = other->m_checked;
@@ -794,7 +887,9 @@ static void VXAction_move(XAction* self, XAction* other)
     other->m_iconVisibleInMenu = false;
     self->m_shortcutVisibleInContextMenu =
         other->m_shortcutVisibleInContextMenu;
-    other->m_shortcutVisibleInContextMenu = false;
+    /* [L5909-B3-CLOSE ①] 移出源复位为**缺省值**（Qt 移动后的 QAction 处
+     * 于默认构造态；缺省已随 init 改 true，见 XAction_init 同日注记）。 */
+    other->m_shortcutVisibleInContextMenu = true;
     self->m_priority = other->m_priority;
     other->m_priority = XActionPriority_Normal;
     self->m_menuRole = other->m_menuRole;
@@ -853,6 +948,8 @@ static void VXAction_deinit(XAction* self)
     }
     xaction_freeStrings(self);
     xaction_freeData(self);
+    /* 字体是值成员（含家族/样式串）：必须在基类析构前释放。 */
+    XClassDeinit(&self->m_font);
     XClass_Deinit_Parent(XObject, (XObject*)self);
 }
 
@@ -873,11 +970,26 @@ void XAction_init(XAction* self)
     memset(self, 0, sizeof(XAction));
     XObject_init(&self->m_class);
     XClassSetVtable(self, XAction);
+    /* 字体值成员：memset 已清指针，XFont_init 重建缺省家族串/度量默认值
+     * （对标 QActionPrivate::font 的 QFont 默认构造 = 应用默认字体）。 */
+    XFont_init(&self->m_font);
     self->m_enabled = true;
     self->m_groupEnabled = true;   /* 无组时缓存不参与裁决 */
     self->m_visible = true;
     self->m_priority = XActionPriority_Normal;
     self->m_menuRole = XActionMenuRole_TextHeuristicRole;
+    /* [L5909-B3-CLOSE ①] shortcutVisibleInContextMenu 缺省 true（2026-12-08
+     * 由 false 改齐 Qt）：Qt 6.8 里该位是 int:2 三态（-1=未设/0/1，
+     * qaction_p.h:85），缺省 -1 时 isShortcutVisibleInContextMenu() 回读
+     * `!AA_DontShowShortcutsInContextMenus`（qaction.cpp:1291-1298），而该
+     * 属性的平台缺省表值是 QVariant(true)（qplatformtheme.cpp:546-590
+     * defaultThemeHint 的 ShowShortcutsInContextMenus 分支）⇒ Qt QAction
+     * 缺省**显示**。本库无三态存储与全局属性 ⇒ 直接以终值 true 缺省
+     * （上下文菜单门控 XMenu.c xmenu_actionShortcutVisible 的第一分支）。
+     * 菜单图标位 m_iconVisibleInMenu 仍为 false——Qt 缺省跟随
+     * AA_DontShowIconsInMenus（未设时 true，qaction.cpp:1259-1262），该
+     * 偏差另行登记，不在本批点名范围。 */
+    self->m_shortcutVisibleInContextMenu = true;
 }
 
 void XAction_init_2(XAction* self, XObject* parent, const char* utf8Text)

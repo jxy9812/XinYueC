@@ -23,7 +23,13 @@ static uint64_t device_timer_nsecs_source(void)
     return (uint64_t)XDateTime_currentNSecsSinceEpoch();
 }
 static XDeviceTimerOpenOptions g_defaultTimerOptions = {
-    { 0 }, NULL, NULL, 0, XTimerType_CoarseTimer, 0, 0
+    .m_base = { 0 },
+    .m_callback = NULL,
+    .m_userData = NULL,
+    .m_intervalNs = 0,
+    .m_timerType = XTimerType_CoarseTimer,
+    .m_singleShot = 0,
+    .m_reserved = 0
 };
 static bool g_deviceTimerInitialized = false;
 static bool g_deviceTimerRegistered = false;

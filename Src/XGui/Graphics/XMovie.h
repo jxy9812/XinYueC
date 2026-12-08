@@ -241,11 +241,12 @@ XColor XMovie_backgroundColor(const XMovie* self);
  */
 XMovieState XMovie_state(const XMovie* self);
 /**
- * @brief 返回当前帧矩形。
- * @param self 对象指针。
- * @param out 输出矩形指针。
+ * @brief 返回当前帧矩形（按值返回）。
+ * @param self 对象指针；NULL 或无数据时零矩形。
+ * @return 当前帧矩形。
+ * @note [按值返回 2026-11-25] 原 `void(self, XRect* out)` 出参入口已删除。
  */
-void XMovie_frameRect(const XMovie* self, XRect* out);
+XRect XMovie_frameRect(const XMovie* self);
 /**
  * @brief 将当前帧复制到调用方提供的 XImage。
  * @param self 对象指针。
@@ -333,11 +334,13 @@ int XMovie_speed(const XMovie* self);
  */
 void XMovie_setSpeed(XMovie* self, int percentSpeed);
 /**
- * @brief 返回缩放尺寸；未设置时宽高为 -1。
- * @param self 对象指针。
- * @param out 输出尺寸指针。
+ * @brief 返回缩放尺寸（按值返回）；未设置时宽高为 -1。
+ * @param self 对象指针；NULL 或无数据时 (0,0)。
+ * @return 缩放尺寸。
+ * @note [按值返回 2026-11-25] 原 `void(self, XSize* out)` 出参入口已删除；
+ *       「未设置 ⇒ -1」是存储值口径（默认 m_scaledSize），与原出参一致。
  */
-void XMovie_scaledSize(const XMovie* self, XSize* out);
+XSize XMovie_scaledSize(const XMovie* self);
 /**
  * @brief 设置读取器缩放尺寸；对象复制尺寸值。Qt 允许宽或高为 -1/0，
  *        由读取器按原图比例补齐另一维；设置属性本身不清空当前帧。

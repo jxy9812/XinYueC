@@ -479,7 +479,8 @@ static XDeviceContext* XDevice_getCtx(XFd fd)
 {
 	XFileDescriptor* desc;
 	XDeviceContext* ctx;
-	if (fd < 0 || fd >= XFD_TABLE_SIZE) return NULL;
+	/* [C7] XFd 句柄从 1 起（0=无效），有效上界 = XFD_TABLE_SIZE。 */
+	if (fd <= 0 || fd > XFD_TABLE_SIZE) return NULL;
 	desc = XFd_get(fd);
 	if (!desc || (XFdType)desc->m_type != XFD_TYPE_CLASS) return NULL;
 	ctx = (XDeviceContext*)desc->m_deviceCtx;

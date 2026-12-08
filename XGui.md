@@ -3629,8 +3629,12 @@ GLOB 收纳，导致基线本身就链接失败），`XinYueC` / `XinYueCS` / `X
 3. **`XTableWidget` 自绘表头**：Qt 的 `QHeaderView` 是独立子控件；本库表头仍由
    `XTableWidget::paintEvent` 自绘（`XTableView` 的表头对象只承载段尺寸状态）。
    因此表头点击/拖动/重排等交互不完整。
-4. **`QTableWidgetItem` 的 `read()/write()`（QDataStream）** 未实现（本库无 QDataStream，
-   对应 `QT_NO_DATASTREAM` 裁剪配置）。
+4. ~~**`QTableWidgetItem` 的 `read()/write()`（QDataStream）** 未实现~~ —— **已实现（旧口径订正
+   2026-11-18）**：头文件已声明（XTableWidget.h:547、560）、实现存在（XTableWidget.c:809、838，
+   按 UTF-8 字节流读写 role/value，非 QDataStream 二进制格式而是本库自定文本序列化），带 4096 role
+   上限的损坏防御（:847-852）与「失败不改原条目」契约（XTableWidget.h:556-557）。仍与 Qt 的
+   `QDataStream` 二进制互通有形态差异（本库无 QDataStream，对应 `QT_NO_DATASTREAM` 裁剪配置），
+   属**形状差异**而非未实现。
 5. **`QAbstractItemModel` role 维度**：本库 model 仍是纯文本通路（`data(row,col)` 无 role
    参数），role 由视图/条目侧承载。要真正对齐 Qt 需给 model 加 role 参数，属独立立项。
 6. ~~**`XAbstractItemView` 基类欠账**~~ —— **已补齐（见 §15.6）**。

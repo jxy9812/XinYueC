@@ -990,8 +990,9 @@ static bool VXAbstractEventDispatcher_unregisterTimers(XAbstractEventDispatcher*
     XThread* objectThread = XObject_thread((XObject*)object);
     XThread* dispatcherThread = XObject_thread((XObject*)dispatcher);
     bool found = false;
-    /* 遍历整个 XFd 表，查找属于指定 object 且同线程的定时器 */
-    for (int i = 0; i < XFD_TABLE_SIZE; i++)
+    /* 遍历整个 XFd 表，查找属于指定 object 且同线程的定时器
+     * [2026-11-23 C7] 句柄从 1 起（0=XTIMER_INVALID_ID），遍历 1..TABLE_SIZE。 */
+    for (int i = 1; i <= XFD_TABLE_SIZE; i++)
     {
         XFileDescriptor* desc = XFd_get(i);
         if (!desc) continue;
@@ -1031,7 +1032,7 @@ bool XAbstractEventDispatcher_detachTimers(XAbstractEventDispatcher* self, XObje
     if (!self || !object) return false;
     objectThread = XObject_thread((XObject*)object);
     dispatcherThread = XObject_thread((XObject*)self);
-    for (int i = 0; i < XFD_TABLE_SIZE; i++)
+    for (int i = 1; i <= XFD_TABLE_SIZE; i++)
     {
         XFileDescriptor* desc = XFd_get(i);
         XAbstractEventDispatcher_TimerInfo* timerInfo;
@@ -1059,7 +1060,7 @@ static XVector* VXAbstractEventDispatcher_timersForObject(const XAbstractEventDi
     XVector* result = XVector_Create(XAbstractEventDispatcher_TimerInfoV2);
     if (!result) return NULL;
 
-    for (int i = 0; i < XFD_TABLE_SIZE; i++)
+    for (int i = 1; i <= XFD_TABLE_SIZE; i++)
     {
         XFileDescriptor* desc = XFd_get(i);
         if (!desc) continue;

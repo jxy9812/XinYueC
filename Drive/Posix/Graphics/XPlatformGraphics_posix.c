@@ -170,8 +170,54 @@ void* xpgraphics_glx_openGLProcAddress(void* nativeState, const char* name)
 #endif
 
 #if defined(XINYUE_C_HAS_OPENGL) && defined(XINYUE_C_HAS_X11)
+/* 从已选 FBConfig 回读平台实际格式（QPlatformOffscreenSurface::format 的
+   GLX 等价物）。glXGetFBConfigAttrib 成功返回 0 ⇒ 失败统一置「未知」。 */
+static int xpgraphics_glx_configAttrib(Display* display, GLXFBConfig config,
+                                       int attribute)
+{
+    int value = 0;
+    if (glXGetFBConfigAttrib(display, config, attribute, &value) != 0) return -1;
+    return value;
+}
+
+static void xpgraphics_glx_fillFormat(Display* display, GLXFBConfig config,
+                                      XPlatformSurfaceFormat* outFormat)
+{
+    int renderType = 0;
+    int sampleBuffers = -1;
+    int doubleBuffer = -1;
+    if (!outFormat) return;
+    XPlatformSurfaceFormat_init(outFormat);
+    outFormat->redBufferSize =
+        xpgraphics_glx_configAttrib(display, config, GLX_RED_SIZE);
+    outFormat->greenBufferSize =
+        xpgraphics_glx_configAttrib(display, config, GLX_GREEN_SIZE);
+    outFormat->blueBufferSize =
+        xpgraphics_glx_configAttrib(display, config, GLX_BLUE_SIZE);
+    outFormat->alphaBufferSize =
+        xpgraphics_glx_configAttrib(display, config, GLX_ALPHA_SIZE);
+    outFormat->depthBufferSize =
+        xpgraphics_glx_configAttrib(display, config, GLX_DEPTH_SIZE);
+    outFormat->stencilBufferSize =
+        xpgraphics_glx_configAttrib(display, config, GLX_STENCIL_SIZE);
+    sampleBuffers = xpgraphics_glx_configAttrib(display, config,
+                                                GLX_SAMPLE_BUFFERS);
+    outFormat->samples = sampleBuffers > 0 ?
+        xpgraphics_glx_configAttrib(display, config, GLX_SAMPLES) : 0;
+    renderType = xpgraphics_glx_configAttrib(display, config, GLX_RENDER_TYPE);
+    /* GLX_RGBA_BIT（0x1）→ OpenGL；无 GL 渲染类型则保持未知。 */
+    outFormat->renderableType = (renderType & 0x1) ? 1 : 0;
+    doubleBuffer = xpgraphics_glx_configAttrib(display, config,
+                                               GLX_DOUBLEBUFFER);
+    outFormat->swapBehavior = doubleBuffer > 0 ? 2 :
+                              (doubleBuffer == 0 ? 1 : 0);
+    /* 版本经 glXCreateNewContext 由驱动决定，不去 makeCurrent 探（避免
+       在 create 期切换调用方上下文）⇒ 保持 0=未知。 */
+}
+
 bool xpgraphics_glx_createOffscreen(uint32_t width, uint32_t height,
-                                             void** nativeState)
+                                             void** nativeState,
+                                             XPlatformSurfaceFormat* outFormat)
 {
     XPlatformNativeWindowConnectionType type;
     Display* display;
@@ -190,6 +236,7 @@ bool xpgraphics_glx_createOffscreen(uint32_t width, uint32_t height,
                                 GLX_PBUFFER_HEIGHT, (int)(height ? height : 1),
                                 None };
     if (nativeState) *nativeState = NULL;
+    XPlatformSurfaceFormat_init(outFormat);
     display = (Display*)XPlatformNativeWindow_nativeConnection(&type);
     if (!nativeState || !display || type != XPlatformNativeWindowConnection_X11)
         return false;
@@ -200,6 +247,7 @@ bool xpgraphics_glx_createOffscreen(uint32_t width, uint32_t height,
         return false;
     }
     config = configs[0];
+    xpgraphics_glx_fillFormat(display, config, outFormat);
     pbuffer = glXCreatePbuffer(display, config, pbufferAttributes);
     if (pbuffer) {
         context = glXCreateNewContext(display, config, GLX_RGBA_TYPE, NULL, True);
@@ -208,12 +256,14 @@ bool xpgraphics_glx_createOffscreen(uint32_t width, uint32_t height,
     if (!pbuffer || !context) {
         if (context) glXDestroyContext(display, context);
         if (pbuffer) glXDestroyPbuffer(display, pbuffer);
+        XPlatformSurfaceFormat_init(outFormat);
         return false;
     }
     state = (XPosixOffscreenState*)XMalloc_System(sizeof(*state));
     if (!state) {
         glXDestroyContext(display, context);
         glXDestroyPbuffer(display, pbuffer);
+        XPlatformSurfaceFormat_init(outFormat);
         return false;
     }
     memset(state, 0, sizeof(*state));
@@ -254,8 +304,14 @@ void xpgraphics_glx_doneCurrentOffscreen(void* nativeState)
 }
 #else
 bool xpgraphics_glx_createOffscreen(uint32_t width, uint32_t height,
-                                             void** nativeState)
-{ (void)width; (void)height; if (nativeState) *nativeState = NULL; return false; }
+                                             void** nativeState,
+                                             XPlatformSurfaceFormat* outFormat)
+{
+    (void)width; (void)height;
+    if (nativeState) *nativeState = NULL;
+    XPlatformSurfaceFormat_init(outFormat);
+    return false;
+}
 void xpgraphics_glx_destroyOffscreen(void* nativeState) { (void)nativeState; }
 bool xpgraphics_glx_makeCurrentOffscreen(void* nativeState)
 { (void)nativeState; return false; }
@@ -384,13 +440,16 @@ void* XPlatformGraphicsDriver_openGLProcAddress(void* nativeState,
 }
 
 bool XPlatformGraphicsDriver_createOffscreen(uint32_t width, uint32_t height,
-                                             void** nativeState)
+                                             void** nativeState,
+                                             XPlatformSurfaceFormat* outFormat)
 {
+    XPlatformSurfaceFormat_init(outFormat);
 #if defined(XINYUE_C_HAS_EGL)
     if (xpgraphics_useEgl())
-        return xpgraphics_egl_createOffscreen(width, height, nativeState);
+        return xpgraphics_egl_createOffscreen(width, height, nativeState,
+                                              outFormat);
 #endif
-    return xpgraphics_glx_createOffscreen(width, height, nativeState);
+    return xpgraphics_glx_createOffscreen(width, height, nativeState, outFormat);
 }
 
 void XPlatformGraphicsDriver_destroyOffscreen(void* nativeState)

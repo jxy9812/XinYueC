@@ -395,6 +395,10 @@ static Colormap g_xpwnDefaultColormap; /**< 屏幕默认色彩映射表（引用
 static Atom g_xpwnWmDelete;       /**< WM_DELETE_WINDOW 协议原子。 */
 static Atom g_xpwnWmProtocols;   /**< WM_PROTOCOLS 协议原子（ClientMessage 载体）。 */
 static Atom g_xpwnNetWmName;      /**< _NET_WM_NAME 原子（可能 None）。 */
+static Atom g_xpwnNetWmIconName;  /**< _NET_WM_ICON_NAME 原子（可能 None；
+                                   *   窗口图标文本，对标 QXcbWindow::
+                                   *   setWindowIconText（qxcbwindow.cpp:
+                                   *   1339-1349）写的 EWMH 属性）。 */
 static Atom g_xpwnUtf8String;     /**< UTF8_STRING 原子（可能 None）。 */
 /* EWMH 窗口状态/标志原子（对标 QXcbWindow::setWindowFlags 维护的
  * _NET_WM_STATE/_NET_WM_HINTS 协议，见 setWindowFlags 实现注释）。 */
@@ -2778,6 +2782,8 @@ static bool xpwn_ensureConnection(void)
     g_xpwnWmProtocols = XInternAtom(g_xpwnDisplay, "WM_PROTOCOLS", False);
     g_xpwnUtf8String = XInternAtom(g_xpwnDisplay, "UTF8_STRING", False);
     g_xpwnNetWmName = XInternAtom(g_xpwnDisplay, "_NET_WM_NAME", False);
+    g_xpwnNetWmIconName = XInternAtom(g_xpwnDisplay, "_NET_WM_ICON_NAME",
+                                      False);
     g_xpwnNetWmState = XInternAtom(g_xpwnDisplay, "_NET_WM_STATE", False);
     g_xpwnNetWmStateAbove = XInternAtom(g_xpwnDisplay,
                                         "_NET_WM_STATE_ABOVE", False);
@@ -2933,6 +2939,29 @@ static void xpwn_applyTitle(Window xwin, const XString* title)
                         g_xpwnUtf8String, 8, PropModeReplace,
                         (const unsigned char*)utf8, (int)len);
     }
+}
+
+/** @brief 应用 _NET_WM_ICON_NAME/UTF8_STRING 到原生窗口（窗口图标文本）。
+ *  @details 对标 QXcbWindow::setWindowIconText（qxcbwindow.cpp:1339-1349：
+ *           `xcb_change_property(... Atom_NET_WM_ICON_NAME,
+ *           AtomUTF8_STRING, 8, ba.size(), ba.constData())`）。与标题
+ *           不同，图标文本不写 XStoreName（图标文本只走 EWMH 属性；
+ *           XStoreName 是 WM_NAME 的 legacy 通道，属标题）。
+ *           iconText 为 NULL 视为空文本（写 0 长属性 = 清空，与 Qt
+ *           传空 QString 的行为一致）。原子缺失（无 EWMH 的最小会话）
+ *           静默跳过。 */
+static void xpwn_applyIconText(Window xwin, const XString* iconText)
+{
+    const char* utf8;
+    size_t len;
+    if (!xwin) return;
+    if (g_xpwnNetWmIconName == None || g_xpwnUtf8String == None) return;
+    utf8 = iconText ? XString_toUtf8(iconText) : "";
+    if (!utf8) utf8 = "";
+    len = iconText ? XString_toUtf8_length(iconText) : 0;
+    XChangeProperty(g_xpwnDisplay, xwin, g_xpwnNetWmIconName,
+                    g_xpwnUtf8String, 8, PropModeReplace,
+                    (const unsigned char*)utf8, (int)len);
 }
 
 /** @brief 把 XIcon 渲染成 EWMH _NET_WM_ICON 属性写入原生窗口。
@@ -5728,16 +5757,16 @@ static void xpw_clipBackendSetIncrTimeout(void* ud, int ms)
 }
 
 static XClipboardBackend g_xpwnClipBackend = {
-    NULL,                    /* ud（平台用户数据） */
-    xpw_clipBackendText,     /* text */
-    xpw_clipBackendSetText,  /* setText */
-    xpw_clipBackendClear,    /* clear */
-    true,                    /* supportsSelection（X11 接入 PRIMARY 选择区） */
-    XClipboard_backendSelectionRevoked, /* selectionRevoked（反向通知入口） */
-    xpw_clipBackendFormats,  /* formats（mime 多格式枚举） */
-    xpw_clipBackendMimeData, /* mimeData（按格式借用读取） */
-    xpw_clipBackendSetMimeData, /* setMimeData（逐格式写入镜像） */
-    xpw_clipBackendSetIncrTimeout /* setIncrTimeoutMs（INCR 读超时参数化） */
+    .ud = NULL,                    /* ud（平台用户数据） */
+    .text = xpw_clipBackendText,   /* text */
+    .setText = xpw_clipBackendSetText, /* setText */
+    .clear = xpw_clipBackendClear, /* clear */
+    .supportsSelection = true,     /* supportsSelection（X11 接入 PRIMARY 选择区） */
+    .selectionRevoked = XClipboard_backendSelectionRevoked, /* selectionRevoked（反向通知入口） */
+    .formats = xpw_clipBackendFormats, /* formats（mime 多格式枚举） */
+    .mimeData = xpw_clipBackendMimeData, /* mimeData（按格式借用读取） */
+    .setMimeData = xpw_clipBackendSetMimeData, /* setMimeData（逐格式写入镜像） */
+    .setIncrTimeoutMs = xpw_clipBackendSetIncrTimeout /* setIncrTimeoutMs（INCR 读超时参数化） */
 };
 
 /* SelectionClear 反向通知：经后端契约可选回调通知 XClipboard 层对应
@@ -6245,6 +6274,16 @@ bool XPlatformNativeWindow_create(XWindow* window)
     title = XWindow_title(window);
     xpwn_applyTitle(xwin, title);
     if (title) XClassDelete((XClass*)title);
+    /* 初始图标文本同步（兜底：公共层 XWindow::create 在平台窗创建后也会
+       再同步一次，对标 qwidget.cpp:1233-1234 的补推序；空文本跳过以免
+       无谓的属性 churn——清空语义由显式 setWindowIconText 触发）。 */
+    {
+        XString* iconText = XWindow_iconText(window);
+        if (iconText &&
+            !XString_isEmpty_base((const XContainer*)iconText))
+            xpwn_applyIconText(xwin, iconText);
+        if (iconText) XClassDelete((XClass*)iconText);
+    }
     /* 初始装饰提示（对标 Qt xcb：创建时即按 flags 写 _MOTIF_WM_HINTS；
        默认窗口无提示位 → DECOR_ALL + FUNC_ALL，与 WM 默认装饰等价）。
        此后的提示位变化经 setWindowFlags 重写。 */
@@ -7103,6 +7142,18 @@ bool XPlatformNativeWindow_setTitle(XWindow* window, const XString* title)
     entry = xpwn_findByXWindow(window);
     if (!entry || !entry->m_win) return false;
     xpwn_applyTitle(entry->m_win, title);
+    XFlush(g_xpwnDisplay);
+    return true;
+}
+
+bool XPlatformNativeWindow_setWindowIconText(XWindow* window,
+                                             const XString* iconText)
+{
+    XWNPendingEntry* entry;
+    if (!xpwn_ensureConnection()) return false;
+    entry = xpwn_findByXWindow(window);
+    if (!entry || !entry->m_win) return false;
+    xpwn_applyIconText(entry->m_win, iconText);
     XFlush(g_xpwnDisplay);
     return true;
 }

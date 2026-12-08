@@ -26,8 +26,12 @@
  *             覆盖：缺省值、条目增删与文本列、当前行/当前列、展开/折叠
  *             （含叶子行置位）、持久编辑器三件套、几何（itemAt 含表头带 /
  *             visualItemRect 内容坐标）、表头文本族、排序、父子所有权、
- *             editItem 开编辑器/复位、以及模型 dataChanged→条目文本回写
- *             桥（提交链的模型回写环：写入面 + 回环抑制）。
+ *             editItem 开编辑器/复位、模型 dataChanged→条目文本回写桥
+ *             （提交链的模型回写环：写入面 + 回环抑制），以及 [B19]
+ *             派生宿主消费 wordWrap（单列/多列/子条目行高、与裸视图同场景
+ *             行高与像素行数一致、基类虚 visualRect/indexAt 同源、滚动
+ *             范围同源）与 allColumnsShowFocus（整行/单格/失焦/隐藏列
+ *             像素 + WindowText 取色角色）。
  * @note       C99；控件/条目/文本全部释放（条目随控件析构），漏删即
  *             运行器判 `[LEAK]`。
  * @author     XinYueC 团队
@@ -41,8 +45,178 @@
 #include "XTreeWidget.h"
 #include "XAbstractItemView.h"
 #include "XAbstractItemModel.h"
+#include "XItemSelectionModel.h" /* [L4910] 选中行带取证。 */
+#include "XPalette.h"            /* [L4910] Highlight 现取（行带填充判据）。 */
+#include "XColor.h"              /* [L4910] XColor_rgba。 */
 #include "XString.h"
 #include "XWidget.h"
+#include "XObject.h"
+#include "XObject_Protected.h" /* XObject_event_base（键盘/滚轮事件注入）。 */
+#include "XImage.h"
+#include "XScrollBar.h"
+#include "XEvent.h"
+#if XWINDOWEVENT_ON
+#include "XWindowEvent.h"
+#endif
+
+/* ==================== B19 像素/几何取证助手 ==================== */
+
+/** @brief 会被列宽 100px 换行的长中文文本（与 XTreeViewAlignTest 同款）。 */
+static const char* const kXtwLongText =
+    "这是一段很长的中文文本需要换行显示共三行以上才对";
+
+/** @brief 统计矩形区域内「有墨行带」条数（文本行数取证）。
+ *  @details 与 XTreeViewAlignTest 的 xtq_inkBands 同口径：逐扫描行判断
+ *           是否存在与背景不同的像素，连续有墨行算一带。 */
+static int xtw_inkBands(const XImage* img, int x0, int x1, int y0, int y1,
+                        uint32_t bg)
+{
+    int bands = 0;
+    bool inBand = false;
+    int x;
+    int y;
+    if (!img) return 0;
+    if (x0 < 0) x0 = 0;
+    if (y0 < 0) y0 = 0;
+    if (x1 > XImage_width(img)) x1 = XImage_width(img);
+    if (y1 > XImage_height(img)) y1 = XImage_height(img);
+    for (y = y0; y < y1; ++y) {
+        bool ink = false;
+        for (x = x0; x < x1; ++x) {
+            if (XImage_pixel(img, x, y) != bg) { ink = true; break; }
+        }
+        if (ink && !inBand) { ++bands; inBand = true; }
+        else if (!ink) inBand = false;
+    }
+    return bands;
+}
+
+/** @brief 判定像素是否「深色」（默认调色板焦点框 WindowText=黑；文本也黑但不在行顶线）。 */
+static bool xtw_isDark(uint32_t p)
+{
+    uint32_t r = (p >> 16) & 0xFFu;
+    uint32_t g = (p >> 8) & 0xFFu;
+    uint32_t b = p & 0xFFu;
+    return r < 100u && g < 100u && b < 100u;
+}
+
+/** @brief 扫描矩形区域的深色像素（首/末 x 与计数；文本行取证用）。 */
+static int xtw_darkRect(const XImage* img, int x0, int x1, int y0, int y1,
+                        int* outFirst, int* outLast)
+{
+    int x;
+    int y;
+    int count = 0;
+    int first = -1;
+    int last = -1;
+    if (outFirst) *outFirst = -1;
+    if (outLast) *outLast = -1;
+    if (!img) return 0;
+    if (x0 < 0) x0 = 0;
+    if (y0 < 0) y0 = 0;
+    if (x1 > XImage_width(img)) x1 = XImage_width(img);
+    if (y1 > XImage_height(img)) y1 = XImage_height(img);
+    for (y = y0; y < y1; ++y) {
+        for (x = x0; x < x1; ++x) {
+            if (!xtw_isDark(XImage_pixel(img, x, y))) continue;
+            if (first < 0) first = x;
+            if (x > last) last = x;
+            ++count;
+        }
+    }
+    if (outFirst) *outFirst = first;
+    if (outLast) *outLast = last;
+    return count;
+}
+
+/** @brief 统计矩形区域内**精确等于** color 的像素数（[L4910] 分隔线
+ *         0xFFDDDDDD / 展开器 0xFF888888 的在场/归零取证）。 */
+static int xtw_countColorRect(const XImage* img, uint32_t color,
+                              int x0, int x1, int y0, int y1)
+{
+    int x;
+    int y;
+    int n = 0;
+    if (!img) return 0;
+    if (x0 < 0) x0 = 0;
+    if (y0 < 0) y0 = 0;
+    if (x1 > XImage_width(img)) x1 = XImage_width(img);
+    if (y1 > XImage_height(img)) y1 = XImage_height(img);
+    for (y = y0; y < y1; ++y) {
+        for (x = x0; x < x1; ++x) {
+            if (XImage_pixel(img, x, y) == color) ++n;
+        }
+    }
+    return n;
+}
+
+/** @brief 取单像素（越界回 -1；[L4910] 行带填充判据用）。 */
+static int32_t xtw_pixelAt(const XImage* img, int x, int y)
+{
+    if (!img || x < 0 || y < 0 || x >= XImage_width(img) ||
+        y >= XImage_height(img))
+        return -1;
+    return (int32_t)XImage_pixel(img, x, y);
+}
+
+/** @brief 扫描一行内「偏红」像素数（焦点框角色取证：WindowText=红）。 */
+static int xtw_countRed(const XImage* img, int y, int x0, int x1)
+{
+    int x;
+    int n = 0;
+    if (!img || y < 0 || y >= XImage_height(img)) return 0;
+    if (x0 < 0) x0 = 0;
+    if (x1 > XImage_width(img)) x1 = XImage_width(img);
+    for (x = x0; x < x1; ++x) {
+        uint32_t p = XImage_pixel(img, x, y);
+        if (((p >> 16) & 0xFFu) >= 200u && ((p >> 8) & 0xFFu) <= 60u &&
+            (p & 0xFFu) <= 60u)
+            ++n;
+    }
+    return n;
+}
+
+/** @brief 扫描一行内「偏绿」像素数（ButtonText=绿，不应出现在焦点线）。 */
+static int xtw_countGreen(const XImage* img, int y, int x0, int x1)
+{
+    int x;
+    int n = 0;
+    if (!img || y < 0 || y >= XImage_height(img)) return 0;
+    if (x0 < 0) x0 = 0;
+    if (x1 > XImage_width(img)) x1 = XImage_width(img);
+    for (x = x0; x < x1; ++x) {
+        uint32_t p = XImage_pixel(img, x, y);
+        if (((p >> 8) & 0xFFu) >= 200u && ((p >> 16) & 0xFFu) <= 60u &&
+            (p & 0xFFu) <= 60u)
+            ++n;
+    }
+    return n;
+}
+
+/** @brief 扫描一行内的深色像素跨度（首/末 x 与计数）。 */
+static int xtw_darkSpan(const XImage* img, int y, int x0, int x1,
+                        int* outFirst, int* outLast)
+{
+    int x;
+    int count = 0;
+    int first = -1;
+    int last = -1;
+    if (outFirst) *outFirst = -1;
+    if (outLast) *outLast = -1;
+    if (!img || y < 0 || y >= XImage_height(img)) return 0;
+    if (x0 < 0) x0 = 0;
+    if (x1 > XImage_width(img)) x1 = XImage_width(img);
+    for (x = x0; x < x1; ++x) {
+        if (xtw_isDark(XImage_pixel(img, x, y))) {
+            if (first < 0) first = x;
+            last = x;
+            ++count;
+        }
+    }
+    if (outFirst) *outFirst = first;
+    if (outLast) *outLast = last;
+    return count;
+}
 
 /* ==================== 信号探针 ==================== */
 
@@ -583,5 +757,1278 @@ XQ_TEST(XTreeWidget, modelDataChangedWritesBackToItem)
        信号槽一并析构（:1100-1141），满足零泄漏门。 */
     XClassDelete((XClass*)tw);
 }
+
+/* ==================== B19：派生宿主消费 wordWrap / allColumnsShowFocus ====
+ * 对齐依据（Qt 6.8.3 源 + 本机 Qt 6.8.0 offscreen 探针，与 B18 裸
+ * XTreeView 用例同一份）：
+ * - `QTreeView::setWordWrap`（qtreeview.cpp:924-937）置 wrapItemText，
+ *   `QAbstractItemView::initViewItemOption`（qabstractitemview.cpp:3926-
+ *   3927）给委托 option 置 WrapText（qitemdelegate.cpp:609-651 按列宽
+ *   QTextLayout 断行）；Qt 本尊只换行不增高行（qtreeview.cpp:912-923
+ *   文档 "the cell will not be expanded to fit all text"；indexRowSizeHint
+ *   :3022 起换行 TODO :3057-3060）。本框架按任务书口径补齐行高自适应，
+ *   属登记超集；uniformRowHeights=true 时全部行走**首项**测高
+ *   （Qt defaultItemHeight，:3583-3589/:3462-3466）。
+ * - `QTreeView::setAllColumnsShowFocus`（:896-903）+ drawRow
+ *   （:1713-1726/1855-1876）：持焦且 current 落在可见列时整行画
+ *   PE_FrameFocusRect；false 时 current 格经 State_HasFocus 由委托画
+ *   单格框（探针 false 仅当前格 x=100..199、true x=0..297/视口 298）。
+ * - 派生宿主与裸视图**同场景行高一致**的取证口径：两者同视口宽/列宽/
+ *   文本/字体，且 indentation 置 0（本控件顶层文本左缘 = 12，不叠加
+ *   indentation；裸视图树列文本左缘 = indentation+12 ⇒ 0 时同为 12，
+ *   换行可用宽逐像素相同）。 */
+
+/** @brief wordWrap=true：XTreeWidget 长文本行高增长 + 像素多行 +
+ *         行 y/itemAt/滚动范围同源 + 与裸 XTreeView 同场景行高一致 +
+ *         uniformRowHeights 取首项高 + 关回 wrap 恢复单行。
+ *
+ *  [B19 2026-11-20] 本用例锁派生宿主消费面（B18 只锁裸视图）；行高
+ *  与裸视图对比时把表头 20px 原点上差异显式扣除（XTreeWidget 的
+ *  visualItemRect 是内容坐标，XTreeView 的 visualRect 含表头带）。 */
+XQ_TEST(XTreeWidget, wordWrapGrowsRowAndMatchesBareTree)
+{
+    XTreeWidget* tw = XTreeWidget_create_ex(XCLASS_DEFAULT_MEMORY_TYPE,
+                                            NULL, 0);
+    XTreeView* tv = NULL;
+    XAbstractItemModel* model = NULL;
+    XImage* shot;
+    XScrollBar* vbar;
+    XWidget* viewport;
+    int hSingle;
+    int hWrap;
+    int bands;
+    int bareBands;
+    uint32_t bg;
+    uint32_t bgBare;
+    XQ_REQUIRE(tw != NULL);
+    XQ_EQ_I64(XTreeWidget_addTopLevelItems(
+                  tw, (const char* const[]){ kXtwLongText, "短文本", NULL },
+                  2),
+              2);
+    XWidget_resize((XWidget*)tw, 320, 240);
+    /* 顶层文本左缘 = indentation×depth + 12 = 12；置 0 与裸视图
+     * （indentation+12）同文本左缘，换行可用宽才逐像素同参。 */
+    XTreeView_setIndentation(&tw->m_base, 0);
+    XTreeView_setColumnWidth(&tw->m_base, 0, 100);
+
+    /* 缺省 wrap=false：统一行高 24，行 1 紧接行 0。 */
+    XQ_CHECK(!XTreeView_wordWrap(&tw->m_base));
+    hSingle = XTreeWidget_visualItemRect(tw, 0).height;
+    XQ_EQ_I64(hSingle, 24);
+    XQ_EQ_I64(XTreeWidget_visualItemRect(tw, 1).y, 24);
+
+    XTreeView_setWordWrap(&tw->m_base, true);
+    XQ_CHECK(XTreeView_wordWrap(&tw->m_base));
+    hWrap = XTreeWidget_visualItemRect(tw, 0).height;
+    XQ_CHECK_MSG(hWrap > hSingle,
+                 "wrap=true 时 XTreeWidget 长文本行高应高于单行基线（h=%d/%d）",
+                 hWrap, hSingle);
+    /* 行 1 起点 = 行 0 有效高（逐行几何同源）；短文本行仍 24。 */
+    XQ_EQ_I64(XTreeWidget_visualItemRect(tw, 1).y, hWrap);
+    XQ_EQ_I64(XTreeWidget_visualItemRect(tw, 1).height, hSingle);
+
+    /* 像素：换行文本应画出与行高匹配的多行（文本区 x∈[1,99)，
+     * 不含行底分隔线）。列宽 100 ⇒ 可用宽 84，长文本实际 4~5 行；
+     * 旧实现（单列按整视口 320 画）在此只出 2 行，是本用例的防回归点。 */
+    shot = XWidget_grab((XWidget*)tw);
+    XQ_REQUIRE(shot != NULL);
+    bg = XImage_pixel(shot, 1, 21);
+    bands = xtw_inkBands(shot, 1, 99, 20, 20 + hWrap - 1, bg);
+    XQ_CHECK_MSG(bands >= 3,
+                 "XTreeWidget wrap=true 长文本应画出 3 行以上（bands=%d, h=%d）",
+                 bands, hWrap);
+    XClassDelete((XClass*)shot);
+
+    /* itemAt 与逐行几何同源：行 0 末尾仍命中 0，行 1 起点命中 1
+     * （控件局部坐标 = 表头 20 + 内容 y）。 */
+    XQ_EQ_I64(XTreeWidget_itemAt(tw, 40, 20 + 2), 0);
+    XQ_EQ_I64(XTreeWidget_itemAt(tw, 40, 20 + hWrap - 2), 0);
+    XQ_EQ_I64(XTreeWidget_itemAt(tw, 40, 20 + hWrap + 2), 1);
+
+    /* [B19 复核②] 基类虚几何同源：编辑器/persistent editor 走的
+     * XAbstractItemView::visualRect/indexAt 必须与 XTreeWidget_visualItemRect
+     * /itemAt 同一行高（表头 20 + 逐行有效高 − 滚动）。 */
+    {
+        XRect vr;
+        int r = -1;
+        int c = -1;
+        XQ_CHECK(XAbstractItemView_visualRect_base(&tw->m_base.m_base, 1, 0,
+                                                   &vr));
+        XQ_EQ_I64(vr.x, 0);
+        XQ_EQ_I64(vr.y, 20 + hWrap);
+        XQ_EQ_I64(vr.width, 100);
+        XQ_EQ_I64(vr.height, hSingle);
+        XQ_CHECK(XAbstractItemView_indexAt_base(
+            &tw->m_base.m_base, 40, 20 + hWrap + 2, &r, &c));
+        XQ_EQ_I64(r, 1);
+        XQ_EQ_I64(c, 0);
+        r = -1;
+        c = -1;
+        XQ_CHECK(XAbstractItemView_indexAt_base(
+            &tw->m_base.m_base, 40, 20 + hWrap - 2, &r, &c));
+        XQ_EQ_I64(r, 0);
+        XQ_EQ_I64(c, 0);
+    }
+
+    /* 裸 XTreeView 同场景（同视口/列宽/缩进/文本/字体）：行高逐像素
+     * 一致，行 1 起点相差的恰是表头 20px 原点差异。 */
+    tv = XTreeView_create_ex(XCLASS_DEFAULT_MEMORY_TYPE, NULL, 0);
+    model = XAbstractItemModel_create();
+    XQ_REQUIRE(tv != NULL && model != NULL);
+    XWidget_resize((XWidget*)tv, 320, 240);
+    XAbstractItemModel_setDimension(model, 2, 1);
+    XAbstractItemModel_setData_2(model, 0, 0, kXtwLongText);
+    XAbstractItemModel_setData_2(model, 1, 0, "短文本");
+    XTreeView_setIndentation(tv, 0);
+    XAbstractItemView_setModel_base(&tv->m_base, model);
+    XTreeView_setColumnWidth(tv, 0, 100);
+    XTreeView_setWordWrap(tv, true);
+    XQ_EQ_I64(XTreeView_visualRect(tv, 0, 0).height, hWrap);
+    XQ_EQ_I64(XTreeView_visualRect(tv, 1, 0).height, hSingle);
+    XQ_EQ_I64(XTreeView_visualRect(tv, 1, 0).y - 20,
+              XTreeWidget_visualItemRect(tw, 1).y);
+    /* 同场景像素行数一致（[B19 复核①] 单列树也按列宽 100 绘制/裁剪，
+     * 不再出现「行高按 100 测算、正文按 320 只画 2 行」）。 */
+    shot = XWidget_grab((XWidget*)tv);
+    XQ_REQUIRE(shot != NULL);
+    bgBare = XImage_pixel(shot, 1, 21);
+    bareBands = xtw_inkBands(shot, 1, 99, 20, 20 + hWrap - 1, bgBare);
+    XQ_EQ_I64(bands, bareBands);
+    XClassDelete((XClass*)shot);
+
+    /* uniformRowHeights=true：全部行走**首项**测高（对标 Qt
+     * defaultItemHeight / itemHeight，qtreeview.cpp:3583-3589/:3462-3466；
+     * 首项是长文本 ⇒ 统一高 = 首项换行高 hWrap，与裸视图同场景一致）。
+     * 改前此处回落 24（旧实现只把 uniform 当状态位）。 */
+    XTreeView_setUniformRowHeights(&tw->m_base, true);
+    XQ_EQ_I64(XTreeWidget_visualItemRect(tw, 0).height, hWrap);
+    XQ_EQ_I64(XTreeWidget_visualItemRect(tw, 1).y, hWrap);
+    XTreeView_setUniformRowHeights(&tw->m_base, false);
+    XQ_EQ_I64(XTreeWidget_visualItemRect(tw, 0).height, hWrap);
+
+    /* 滚动范围与绘制同源：短视口下内容高 = 表头 20 + 两行有效高，
+     * 滚动条最大 = 内容高 − 视口高（XAbstractScrollArea 像素口径）。 */
+    XWidget_resize((XWidget*)tw, 320, 80);
+    shot = XWidget_grab((XWidget*)tw);
+    XQ_REQUIRE(shot != NULL);
+    XClassDelete((XClass*)shot);
+    vbar = XAbstractScrollArea_verticalScrollBar(
+        (XAbstractScrollArea*)&tw->m_base.m_base);
+    viewport = XAbstractScrollArea_viewport(
+        (XAbstractScrollArea*)&tw->m_base.m_base);
+    XQ_REQUIRE(vbar != NULL && viewport != NULL);
+    XQ_EQ_I64(XScrollBar_maximum(vbar),
+              20 + hWrap + hSingle - XWidget_height(viewport));
+
+    /* 关回 wrap：行高恢复单行 24（缓存生成号含 wordWrap 位，自动重算）。 */
+    XTreeView_setWordWrap(&tw->m_base, false);
+    XQ_EQ_I64(XTreeWidget_visualItemRect(tw, 0).height, 24);
+
+    XClassDelete((XClass*)tv);
+    XClassDelete((XClass*)model);
+    XClassDelete((XClass*)tw);
+}
+
+/** @brief wordWrap：子条目行按自身内容测高，且其高度参与行带 y 累计
+ *         （顶层行 band = 本体行 + 子行；下一顶层行的起点随子行高度下移）。
+ *
+ *  [B19 2026-11-20] 这是「逐可见行（含子条目）」与「两套几何合一」的
+ *  关键回归：子条目在裸视图模型里没有行号（本控件自持条目树），命中仍
+ *  报顶层行号（既有 apitest 契约），但几何必须按子行真实高度累计。 */
+XQ_TEST(XTreeWidget, wordWrapChildRowsUseOwnHeight)
+{
+    XTreeWidget* tw = XTreeWidget_create_ex(XCLASS_DEFAULT_MEMORY_TYPE,
+                                            NULL, 0);
+    XTreeWidgetItem* top;
+    XTreeWidgetItem* child;
+    XTreeWidgetItem* second;
+    XImage* shot;
+    int hTop;
+    int hChild;
+    int bands;
+    uint32_t bg;
+    XQ_REQUIRE(tw != NULL);
+    XWidget_resize((XWidget*)tw, 320, 240);
+    XTreeView_setColumnWidth(&tw->m_base, 0, 100);
+    top = XTreeWidgetItem_create_2("top", NULL);
+    child = XTreeWidgetItem_create_2(kXtwLongText, NULL);
+    second = XTreeWidgetItem_create_2("短文本", NULL);
+    XQ_REQUIRE(top != NULL && child != NULL && second != NULL);
+    XQ_CHECK(XTreeWidgetItem_addChild(top, child));
+    XQ_CHECK(XTreeWidget_addTopLevelItem(tw, top));
+    XQ_CHECK(XTreeWidget_addTopLevelItem(tw, second));
+
+    XTreeView_setWordWrap(&tw->m_base, true);
+    hTop = XTreeWidget_visualItemRect(tw, 0).height;
+    XQ_EQ_I64(hTop, 24); /* 顶层本体单行，不因子条目长文本增高。 */
+    hChild = XTreeWidget_visualItemRect(tw, 1).y - hTop;
+    XQ_CHECK_MSG(hChild > 24,
+                 "子条目长文本行应按自身内容增高（hChild=%d）", hChild);
+    XQ_EQ_I64(XTreeWidget_visualItemRect(tw, 1).height, 24);
+
+    /* 顶层行号命中覆盖整个 band（本体 + 子行；子行命中仍报顶层行 0）。 */
+    XQ_EQ_I64(XTreeWidget_itemAt(tw, 40, 20 + hTop - 2), 0);
+    XQ_EQ_I64(XTreeWidget_itemAt(tw, 40, 20 + hTop + 2), 0);
+    XQ_EQ_I64(XTreeWidget_itemAt(tw, 40, 20 + hTop + hChild - 2), 0);
+    XQ_EQ_I64(XTreeWidget_itemAt(tw, 40, 20 + hTop + hChild + 2), 1);
+
+    /* 像素：子行文本真换行（默认缩进 20 ⇒ 子行文本左缘 32；扫描列 0 带）。 */
+    shot = XWidget_grab((XWidget*)tw);
+    XQ_REQUIRE(shot != NULL);
+    bg = XImage_pixel(shot, 1, 41);
+    bands = xtw_inkBands(shot, 1, 99, 20 + hTop, 20 + hTop + hChild - 1, bg);
+    XQ_CHECK_MSG(bands >= 2,
+                 "子条目长文本应画出 2 行以上（bands=%d, hChild=%d）",
+                 bands, hChild);
+    XClassDelete((XClass*)shot);
+
+    XClassDelete((XClass*)tw);
+}
+
+/** @brief wordWrap 多列：行高取各可见列换行高的最大者，列 1+ 真换行绘制
+ *         （列 0 短文本仍单行、列 1 长文本多行）。
+ *
+ *  [B19 复核①] 补多列覆盖：宿主测高逐可见列取最大（与裸视图同口径），
+ *  绘制也必须逐列走 WrapText——此前只有列 0 有 wrap 用例。 */
+XQ_TEST(XTreeWidget, wordWrapMultiColumnUsesWidestCell)
+{
+    XTreeWidget* tw = XTreeWidget_create_ex(XCLASS_DEFAULT_MEMORY_TYPE,
+                                            NULL, 0);
+    XTreeWidgetItem* item;
+    XTreeView* tv;
+    XAbstractItemModel* model;
+    XImage* shot;
+    int h;
+    int bandsCol1;
+    int bandsCol0;
+    uint32_t bg;
+    XQ_REQUIRE(tw != NULL);
+    XWidget_resize((XWidget*)tw, 320, 240);
+    XTreeWidget_setColumnCount(tw, 2);
+    item = XTreeWidgetItem_create_2("短", NULL);
+    XQ_REQUIRE(item != NULL);
+    XQ_CHECK(XTreeWidget_addTopLevelItem(tw, item));
+    XTreeWidgetItem_setTextAt_2(item, 1, kXtwLongText);
+    XTreeView_setColumnWidth(&tw->m_base, 0, 140);
+    XTreeView_setColumnWidth(&tw->m_base, 1, 100);
+    XTreeView_setWordWrap(&tw->m_base, true);
+
+    h = XTreeWidget_visualItemRect(tw, 0).height;
+    XQ_CHECK_MSG(h > 24,
+                 "多列 wrap：列 1 长文本应撑高整行（h=%d）", h);
+
+    /* 同场景裸视图（仅模型 1 行 2 列；其测高逐可见列取最大）行高一致。 */
+    tv = XTreeView_create_ex(XCLASS_DEFAULT_MEMORY_TYPE, NULL, 0);
+    model = XAbstractItemModel_create();
+    XQ_REQUIRE(tv != NULL && model != NULL);
+    XWidget_resize((XWidget*)tv, 320, 240);
+    XAbstractItemModel_setDimension(model, 1, 2);
+    XAbstractItemModel_setData_2(model, 0, 0, "短");
+    XAbstractItemModel_setData_2(model, 0, 1, kXtwLongText);
+    XAbstractItemView_setModel_base(&tv->m_base, model);
+    XTreeView_setColumnWidth(tv, 0, 140);
+    XTreeView_setColumnWidth(tv, 1, 100);
+    XTreeView_setWordWrap(tv, true);
+    XQ_EQ_I64(XTreeView_visualRect(tv, 0, 0).height, h);
+
+    /* 像素：列 0 短文本 1 行；列 1 长文本 ≥3 行（x∈[140,240)，文本 x=144）。 */
+    shot = XWidget_grab((XWidget*)tw);
+    XQ_REQUIRE(shot != NULL);
+    bg = XImage_pixel(shot, 1, 21);
+    bandsCol0 = xtw_inkBands(shot, 1, 139, 20, 20 + h - 1, bg);
+    bandsCol1 = xtw_inkBands(shot, 141, 239, 20, 20 + h - 1, bg);
+    XQ_EQ_I64(bandsCol0, 1);
+    XQ_CHECK_MSG(bandsCol1 >= 3,
+                 "多列 wrap：列 1 长文本应画出 3 行以上（bands=%d, h=%d）",
+                 bandsCol1, h);
+    XClassDelete((XClass*)shot);
+
+    XClassDelete((XClass*)tv);
+    XClassDelete((XClass*)model);
+    XClassDelete((XClass*)tw);
+}
+
+/** @brief 翻页/滚轮步幅消费 wordWrap 自适应行高（[B19 复核残留]）。
+ *
+ *  10 行树、首行 wrap 后 124px、视口 120px：
+ *  - PageDown 一页只应落到行 1（旧口径 120/24=5 行）；
+ *  - 滚轮 1 格 = 当前行起 3 个可见行实际高度和（124+24+24=172），
+ *    旧口径 3×24=72。 */
+XQ_TEST(XTreeWidget, pageAndWheelStepsUseAdaptiveRowHeights)
+{
+    XTreeWidget* tw = XTreeWidget_create_ex(XCLASS_DEFAULT_MEMORY_TYPE,
+                                            NULL, 0);
+    XScrollBar* vbar;
+    int i;
+    int hWrap;
+    XKeyEvent ke;
+    XQ_REQUIRE(tw != NULL);
+    XWidget_resize((XWidget*)tw, 320, 120);
+    XTreeView_setColumnWidth(&tw->m_base, 0, 100);
+    XQ_EQ_I64(XTreeWidget_addTopLevelItems(
+                  tw, (const char* const[]){ kXtwLongText, "短", "短", "短",
+                                             "短", "短", "短", "短", "短",
+                                             "短", NULL },
+                  10),
+              10);
+    XTreeView_setWordWrap(&tw->m_base, true);
+    hWrap = XTreeWidget_visualItemRect(tw, 0).height;
+    XQ_CHECK(hWrap > 24);
+    vbar = XAbstractScrollArea_verticalScrollBar(
+        (XAbstractScrollArea*)&tw->m_base.m_base);
+    XQ_REQUIRE(vbar != NULL);
+    /* 先绘一帧：内容高/滚动范围由 paintEvent 上报。 */
+    {
+        XImage* shot = XWidget_grab((XWidget*)tw);
+        XQ_REQUIRE(shot != NULL);
+        XClassDelete((XClass*)shot);
+    }
+    XTreeWidget_setCurrentItem(tw, 0);
+    XKeyEvent_init(&ke, XEVENT_TYPE_KEY_PRESS, XKey_PageDown, 0);
+    XObject_event_base((XObject*)tw, (XEvent*)&ke);
+    XQ_EQ_I64(XTreeWidget_currentItem(tw), 1); /* 自适应一页 1 行。 */
+    XKeyEvent_init(&ke, XEVENT_TYPE_KEY_PRESS, XKey_PageUp, 0);
+    XObject_event_base((XObject*)tw, (XEvent*)&ke);
+    XQ_EQ_I64(XTreeWidget_currentItem(tw), 0);
+#if XWINDOWEVENT_ON
+    {
+        XWheelEvent we;
+        XPoint pos = { 5, 5 };
+        XPoint gpos = { 5, 5 };
+        XPoint delta = { 0, -120 }; /* 向内容尾部滚 1 格。 */
+        XWheelEvent_init(&we, XEVENT_TYPE_WHEEL, &pos, &gpos, &delta,
+                         XMouseButton_NoButton, 0);
+        XObject_event_base((XObject*)tw, (XEvent*)&we);
+        XQ_EQ_I64(XScrollBar_value(vbar), hWrap + 2 * 24);
+    }
+#endif /* XWINDOWEVENT_ON */
+
+    XClassDelete((XClass*)tw);
+}
+
+/** @brief allColumnsShowFocus：XTreeWidget 持焦 + 当前行 ⇒ 焦点框覆盖
+ *         整行视口宽；false 路径单格框；当前行切换框随行下移；隐藏当前
+ *         所在中间列（裸视图 B18 口径）不画框。
+ *
+ *  Qt 依据 qtreeview.cpp:1713-1726（currentRowHasFocus 门禁：current 属于
+ *  绘制列或落在 [left,right] 外）/1855-1876（PE_FrameFocusRect 覆盖
+ *  `QRect(x-offset, y, header->length()-x, height)`）。 */
+XQ_TEST(XTreeWidget, allColumnsShowFocusSpansViewport)
+{
+    XWidget* host = XWidget_create_ex(XCLASS_DEFAULT_MEMORY_TYPE, NULL, 0);
+    XTreeWidget* tw;
+    XTreeWidgetItem* r0;
+    XTreeWidgetItem* r1;
+    XImage* shot;
+    int c;
+    int y0;
+    int first;
+    int last;
+    int count;
+    XQ_REQUIRE(host != NULL);
+    tw = XTreeWidget_create_ex(XCLASS_DEFAULT_MEMORY_TYPE, host, 0);
+    XQ_REQUIRE(tw != NULL);
+    XWidget_resize((XWidget*)tw, 300, 160);
+    XTreeWidget_setColumnCount(tw, 3);
+    XQ_EQ_I64(XTreeWidget_addTopLevelItems(
+                  tw, (const char* const[]){ "cell", "other", NULL }, 2),
+              2);
+    r0 = XTreeWidget_topLevelItem(tw, 0);
+    r1 = XTreeWidget_topLevelItem(tw, 1);
+    XQ_REQUIRE(r0 != NULL && r1 != NULL);
+    for (c = 0; c < 3; ++c) {
+        XTreeWidgetItem_setTextAt_2(r0, c, c == 0 ? "cell" : "other");
+        XTreeWidgetItem_setTextAt_2(r1, c, "row1");
+        XTreeView_setColumnWidth(&tw->m_base, c, 100);
+    }
+    y0 = XTreeWidget_visualItemRect(tw, 0).y + 20; /* 表头带 20px。 */
+    XQ_EQ_I64(y0, 20);
+
+    /* 当前格取中间列（列 1）：本控件选中高亮只看 (row,0)，行顶线只有
+     * 焦点框墨迹，取证不受底色干扰。 */
+    XAbstractItemView_setCurrentIndex(&tw->m_base.m_base, 0, 1);
+    XWidget_setFocus_2((XWidget*)tw, XFocusReason_Tab);
+    XQ_CHECK(XWidget_hasFocus((XWidget*)tw));
+
+    /* 缺省 false：单格焦点框（Qt 委托 CE_ItemViewItem 的
+     * SE_ItemViewItemFocusRect = 条目显示矩形；3 列×100 ⇒ x=100..199）。 */
+    XQ_CHECK(!XTreeView_allColumnsShowFocus(&tw->m_base));
+    shot = XWidget_grab((XWidget*)tw);
+    XQ_REQUIRE(shot != NULL);
+    count = xtw_darkSpan(shot, y0, 0, 300, &first, &last);
+    XQ_CHECK_MSG(first >= 99 && last <= 200,
+                 "false 路径焦点框应只覆盖当前格 x=100..199（first=%d last=%d）",
+                 first, last);
+    XQ_CHECK_MSG(count >= 20,
+                 "false 路径单格焦点框虚线像素过少（count=%d）", count);
+    XQ_EQ_I64(xtw_darkSpan(shot, y0, 0, 99, NULL, NULL), 0);
+    XQ_EQ_I64(xtw_darkSpan(shot, y0, 200, 300, NULL, NULL), 0);
+    XClassDelete((XClass*)shot);
+
+    /* true：焦点框 x=0..299（视口宽），虚线覆盖整行。 */
+    XTreeView_setAllColumnsShowFocus(&tw->m_base, true);
+    XQ_CHECK(XTreeView_allColumnsShowFocus(&tw->m_base));
+    shot = XWidget_grab((XWidget*)tw);
+    XQ_REQUIRE(shot != NULL);
+    count = xtw_darkSpan(shot, y0, 0, 300, &first, &last);
+    XQ_CHECK_MSG(first <= 1, "整行焦点框应从 x=0 起（first=%d）", first);
+    XQ_CHECK_MSG(last >= 296,
+                 "整行焦点框应覆盖到视口右缘（last=%d, count=%d）",
+                 last, count);
+    XQ_CHECK_MSG(count >= 75, "虚线像素数应约为视口宽一半（count=%d）",
+                 count);
+    XClassDelete((XClass*)shot);
+
+    /* 失焦门禁：无焦点时同一 current 不画任何焦点框（Qt 的
+     * `widgetHasFocus` 前置条件，qtreeview.cpp:1714）。 */
+    XWidget_clearFocus((XWidget*)tw);
+    XQ_CHECK(!XWidget_hasFocus((XWidget*)tw));
+    shot = XWidget_grab((XWidget*)tw);
+    XQ_REQUIRE(shot != NULL);
+    XQ_EQ_I64(xtw_darkSpan(shot, y0, 0, 300, NULL, NULL), 0);
+    XClassDelete((XClass*)shot);
+    XWidget_setFocus_2((XWidget*)tw, XFocusReason_Tab);
+
+    /* 当前行切到行 1：焦点框随行下移（行 0 顶线无深色、行 1 顶线整行）。 */
+    XAbstractItemView_setCurrentIndex(&tw->m_base.m_base, 1, 1);
+    shot = XWidget_grab((XWidget*)tw);
+    XQ_REQUIRE(shot != NULL);
+    XQ_EQ_I64(xtw_darkSpan(shot, y0, 0, 300, NULL, NULL), 0);
+    count = xtw_darkSpan(shot, y0 + 24, 0, 300, &first, &last);
+    XQ_CHECK(first <= 1 && last >= 296 && count >= 75);
+    XClassDelete((XClass*)shot);
+
+    /* 隐藏 current 所在的中间列：裸视图 B18 口径为「不在绘制列、也不在
+     * [left,right] 之外 ⇒ 不画框」（Qt startAndEndColumns 语义）。
+     * 同时锁隐藏列**绘制**：旧实现只让焦点门禁跳过隐藏列，列文本/表头
+     * 仍照画，形成「门禁隐藏、画面不隐藏」的两套口径。 */
+    XTreeWidgetItem_setTextAt_2(r0, 2, ""); /* 让列 1 隐藏后无邻列文字干扰。 */
+    XTreeView_setColumnHidden(&tw->m_base, 1, true);
+    shot = XWidget_grab((XWidget*)tw);
+    XQ_REQUIRE(shot != NULL);
+    XQ_EQ_I64(xtw_darkSpan(shot, y0 + 24, 0, 300, NULL, NULL), 0);
+    /* 隐藏列原来的 x 带 [100,199) 在行 0/行 1 的文本区不得有任何文字
+     * （文本字形在基线上方 y0+8..y0+22，逐像素矩形取证）。 */
+    XQ_EQ_I64(xtw_darkRect(shot, 100, 199, y0 + 8, y0 + 23, NULL, NULL), 0);
+    XQ_EQ_I64(xtw_darkRect(shot, 100, 199, y0 + 24 + 8, y0 + 24 + 23,
+                           NULL, NULL),
+              0);
+    XClassDelete((XClass*)shot);
+    /* 列 2 有文字时隐藏列 1 ⇒ 列 2 左移到 x=100（隐藏列不占位）。 */
+    XTreeWidgetItem_setTextAt_2(r0, 2, "C");
+    shot = XWidget_grab((XWidget*)tw);
+    XQ_REQUIRE(shot != NULL);
+    {
+        int cf = -1;
+        int cl = -1;
+        XQ_CHECK(xtw_darkRect(shot, 100, 199, y0 + 8, y0 + 23, &cf, &cl) > 0);
+        XQ_CHECK_MSG(cf >= 100 && cf <= 112,
+                     "隐藏列 1 后列 2 文本应左移到 x≈104（first=%d）", cf);
+    }
+    XClassDelete((XClass*)shot);
+    XTreeView_setColumnHidden(&tw->m_base, 1, false);
+
+#if XPALETTE_ON
+    /* [B19 复核①/⑥] 焦点框取色角色：Qt 6.8 qcommonstyle.cpp:214-232 取
+     * palette.windowText()（不是 ButtonText）。自定义调色板
+     * WindowText=红 / ButtonText=绿，焦点线必须是红、不得有绿。 */
+    {
+        XPalette orig = XWidget_palette((XWidget*)tw);
+        XPalette pal = XWidget_palette((XWidget*)tw);
+        XPalette_setColor(&pal, XPaletteColorGroup_Current,
+                          XPaletteColorRole_WindowText,
+                          XColor_create_rgb(0xFF, 0x00, 0x00, 0xFF));
+        XPalette_setColor(&pal, XPaletteColorGroup_Current,
+                          XPaletteColorRole_ButtonText,
+                          XColor_create_rgb(0x00, 0xFF, 0x00, 0xFF));
+        XWidget_setPalette((XWidget*)tw, &pal);
+        shot = XWidget_grab((XWidget*)tw);
+        XQ_REQUIRE(shot != NULL);
+        XQ_CHECK_MSG(xtw_countRed(shot, y0 + 24, 0, 300) >= 75,
+                     "焦点框应取 WindowText=红（red=%d）",
+                     xtw_countRed(shot, y0 + 24, 0, 300));
+        XQ_EQ_I64(xtw_countGreen(shot, y0 + 24, 0, 300), 0);
+        XClassDelete((XClass*)shot);
+        XWidget_setPalette((XWidget*)tw, &orig);
+    }
+#endif /* XPALETTE_ON */
+
+    XClassDelete((XClass*)host);
+}
+
+/* ==================== B22 键盘激活（Enter/Return → itemActivated） ============ */
+
+static int g_xtwActHits;   /**< itemActivated 命中次数。 */
+static int g_xtwActRow;    /**< 最近一次 itemActivated 的行号。 */
+static int g_xtwBaseHits;  /**< 基类 activated 命中次数。 */
+static int g_xtwBaseRow;   /**< 基类 activated 的行号。 */
+static int g_xtwBaseCol;   /**< 基类 activated 的列号。 */
+
+/** @brief itemActivated(row) 槽。 */
+static void xqXtw_activatedSlot(XObject* receiver, XVarList* args)
+{
+    (void)receiver;
+    ++g_xtwActHits;
+    if (!args) return;
+    XVarList_args_1(args, int, row);
+    g_xtwActRow = row;
+}
+
+/** @brief 基类 activated(row,col) 槽（视图级信号；XFileDialog 的树视图
+ *         正是靠它做「键盘 Return 进目录/选文件」，XFileDialog.c:4651-4658）。 */
+static void xqXtw_baseActivatedSlot(XObject* receiver, XVarList* args)
+{
+    (void)receiver;
+    ++g_xtwBaseHits;
+    if (!args) return;
+    XVarList_args_2(args, int, row, int, col);
+    g_xtwBaseRow = row;
+    g_xtwBaseCol = col;
+}
+
+/** @brief 向树直发一次按键事件（与真实事件同一虚槽）。 */
+static void xqXtw_key(XTreeWidget* tw, int key)
+{
+    XKeyEvent ke;
+    if (!tw) return;
+    XKeyEvent_init(&ke, XEVENT_TYPE_KEY_PRESS, key, 0);
+    XObject_event_base((XObject*)tw, (XEvent*)&ke);
+}
+
+/** @brief 向树直发一次鼠标事件（坐标=视口坐标）。 */
+static void xqXtw_mouse(XTreeWidget* tw, XEventType type, int x, int y)
+{
+    XMouseEvent me;
+    XPoint pos;
+    if (!tw) return;
+    XPoint_init(&pos, x, y);
+    XMouseEvent_init(&me, type, XMouseButton_LeftButton, 0, pos);
+    XObject_event_base((XObject*)tw, (XEvent*)&me);
+}
+
+/** @brief 键盘激活：当前项上按 Enter/Return 发 itemActivated（载荷=当前行）。
+ *
+ *  Qt 6.8 依据：qabstractitemview.cpp:2544-2554（非 macOS 分支）
+ *  `if (state() != EditingState || hasFocus()) { if (currentIndex().isValid())
+ *   emit activated(currentIndex()); event->ignore(); }`；QTreeWidget 把视图的
+ *  activated 转成 itemActivated（qtreewidget.cpp:2589-2590 的 connect →
+ *  qtreewidget.cpp:2327-2331 `emit q->itemActivated(item(index), index.column())`）。
+ *  本机 Qt 6.8.0 offscreen 探针实测：Return/Enter 各发一次 itemActivated
+ *  （载荷=当前项 + 当前列），连按两次发两次；无当前项不发。 */
+XQ_TEST(XTreeWidget, keyboardActivationOnEnter)
+{
+    XWidget* host = XWidget_create_ex(XCLASS_DEFAULT_MEMORY_TYPE, NULL, 0);
+    XTreeWidget* tw;
+    XQ_REQUIRE(host != NULL);
+    tw = XTreeWidget_create_ex(XCLASS_DEFAULT_MEMORY_TYPE, host, 0);
+    XQ_REQUIRE(tw != NULL);
+    XWidget_resize((XWidget*)tw, 240, 200);
+    XTreeWidget_setColumnCount(tw, 2);
+    XQ_EQ_I64(XTreeWidget_addTopLevelItems(
+                  tw, (const char* const[]){ "r0", "r1", "r2", NULL }, 3),
+              3);
+
+    g_xtwActHits = 0;
+    g_xtwActRow = -1;
+    g_xtwBaseHits = 0;
+    g_xtwBaseRow = -1;
+    g_xtwBaseCol = -1;
+    XObject_connect((XObject*)tw,
+                      XSignal(XTreeWidget_itemActivated_signal),
+                      (XObject*)tw, xqXtw_activatedSlot,
+                      XConnectionType_Direct);
+    XObject_connect((XObject*)tw,
+                      XSignal(XAbstractItemView_activated_signal),
+                      (XObject*)tw, xqXtw_baseActivatedSlot,
+                      XConnectionType_Direct);
+
+    /* ① 无当前项 ⇒ 不激活（Qt 的 currentIndex().isValid() 门禁，
+     *    qabstractitemview.cpp:2550）。 */
+    XQ_EQ_I64(XTreeWidget_currentItem(tw), -1);
+    xqXtw_key(tw, XKey_Return);
+    XQ_EQ_I64(g_xtwActHits, 0);
+    XQ_EQ_I64(g_xtwBaseHits, 0);
+
+    /* ② 当前项=行 1 ⇒ Return 发一次 itemActivated(row=1)；视图级
+     *    activated(row,col) 同次发出（Qt：activated 先、itemActivated 后）。 */
+    XTreeWidget_setCurrentItem(tw, 1);
+    XQ_EQ_I64(XTreeWidget_currentItem(tw), 1);
+    xqXtw_key(tw, XKey_Return);
+    XQ_EQ_I64(g_xtwActHits, 1);
+    XQ_EQ_I64(g_xtwActRow, 1);
+    XQ_EQ_I64(g_xtwBaseHits, 1);
+    XQ_EQ_I64(g_xtwBaseRow, 1);
+    XQ_EQ_I64(g_xtwBaseCol, 0);
+
+    /* ③ 小键盘 Enter 同口径（Qt 同一分支）；连按两次发两次。 */
+    xqXtw_key(tw, XKey_Enter);
+    XQ_EQ_I64(g_xtwActHits, 2);
+    XQ_EQ_I64(g_xtwActRow, 1);
+    xqXtw_key(tw, XKey_Return);
+    XQ_EQ_I64(g_xtwActHits, 3);
+    XQ_EQ_I64(g_xtwActRow, 1);
+
+    /* ④ 当前项切到行 2 ⇒ 载荷随当前行走。 */
+    XTreeWidget_setCurrentItem(tw, 2);
+    xqXtw_key(tw, XKey_Return);
+    XQ_EQ_I64(g_xtwActHits, 4);
+    XQ_EQ_I64(g_xtwActRow, 2);
+
+    XClassDelete((XClass*)host);
+}
+
+/** @brief 编辑态不激活（Qt：state()!=EditingState || hasFocus()，
+ *         qabstractitemview.cpp:2549）；且 **Enter 不开编辑器**（编辑触发位
+ *         走 F2，qabstractitemview.cpp:2540-2542）。
+ *
+ *  本机 Qt 6.8.0 offscreen 探针实测：可编辑条目 + EditKeyPressed 触发位下
+ *  按 Enter 仍只发 itemActivated、编辑器未开（view state=NoState）；按 F2
+ *  才开编辑器（state=EditingState）且不发 itemActivated。 */
+XQ_TEST(XTreeWidget, keyboardActivationSkippedWhileEditing)
+{
+    XWidget* host = XWidget_create_ex(XCLASS_DEFAULT_MEMORY_TYPE, NULL, 0);
+    XTreeWidget* tw;
+    XQ_REQUIRE(host != NULL);
+    tw = XTreeWidget_create_ex(XCLASS_DEFAULT_MEMORY_TYPE, host, 0);
+    XQ_REQUIRE(tw != NULL);
+    XWidget_resize((XWidget*)tw, 240, 200);
+    XTreeWidget_setColumnCount(tw, 1);
+    XQ_EQ_I64(XTreeWidget_addTopLevelItems(
+                  tw, (const char* const[]){ "e0", NULL }, 1),
+              1);
+
+    g_xtwActHits = 0;
+    g_xtwActRow = -1;
+    g_xtwBaseHits = 0;
+    XObject_connect((XObject*)tw,
+                      XSignal(XTreeWidget_itemActivated_signal),
+                      (XObject*)tw, xqXtw_activatedSlot,
+                      XConnectionType_Direct);
+    XObject_connect((XObject*)tw,
+                      XSignal(XAbstractItemView_activated_signal),
+                      (XObject*)tw, xqXtw_baseActivatedSlot,
+                      XConnectionType_Direct);
+
+    /* 非编辑态：Return 激活当前行。 */
+    XTreeWidget_setCurrentItem(tw, 0);
+    xqXtw_key(tw, XKey_Return);
+    XQ_EQ_I64(g_xtwActHits, 1);
+    XQ_EQ_I64(g_xtwActRow, 0);
+
+    /* 编辑器已开（编辑态）+ 视图无焦点 ⇒ 不激活（键归编辑器）。 */
+    XAbstractItemView_setItemsEditable(&tw->m_base.m_base, true);
+    XTreeWidget_editItem(tw, 0, 0);
+    XQ_CHECK(XAbstractItemView_isEditing(&tw->m_base.m_base));
+    XQ_CHECK(!XWidget_hasFocus((XWidget*)tw)); /* 焦点在编辑器上。 */
+    xqXtw_key(tw, XKey_Return);
+    XQ_EQ_I64(g_xtwActHits, 1);
+    XQ_EQ_I64(g_xtwBaseHits, 1);
+
+    /* 编辑器收口（reset 对标 Qt reset：当前索引/选择一并复位，
+     * XAbstractItemView.c:606-624）⇒ 无当前项 ⇒ 仍不激活。 */
+    XAbstractItemView_reset(&tw->m_base.m_base);
+    XQ_CHECK(!XAbstractItemView_isEditing(&tw->m_base.m_base));
+    XQ_EQ_I64(XTreeWidget_currentItem(tw), -1);
+    xqXtw_key(tw, XKey_Return);
+    XQ_EQ_I64(g_xtwActHits, 1);
+
+    /* 重新置当前项 ⇒ 恢复激活。 */
+    XTreeWidget_setCurrentItem(tw, 0);
+    xqXtw_key(tw, XKey_Return);
+    XQ_EQ_I64(g_xtwActHits, 2);
+    XQ_EQ_I64(g_xtwActRow, 0);
+
+    XClassDelete((XClass*)host);
+}
+
+/** @brief 键盘激活与双击激活互不干扰（Qt：键盘 Enter 与双击是两种激活，
+ *         各自发一次 itemActivated，qtreewidget.cpp:2327-2331 / 2322-2325）。
+ *
+ *  双击路径见 XTreeWidget.c 的 VXTreeWidget_mouseDoubleClickEvent
+ *  （itemDoubleClicked 后补发 itemActivated）。 */
+XQ_TEST(XTreeWidget, keyboardAndDoubleClickActivationAreIndependent)
+{
+    XWidget* host = XWidget_create_ex(XCLASS_DEFAULT_MEMORY_TYPE, NULL, 0);
+    XTreeWidget* tw;
+    XQ_REQUIRE(host != NULL);
+    tw = XTreeWidget_create_ex(XCLASS_DEFAULT_MEMORY_TYPE, host, 0);
+    XQ_REQUIRE(tw != NULL);
+    XWidget_resize((XWidget*)tw, 240, 200);
+    XTreeWidget_setColumnCount(tw, 1);
+    XQ_EQ_I64(XTreeWidget_addTopLevelItems(
+                  tw, (const char* const[]){ "d0", "d1", NULL }, 2),
+              2);
+
+    g_xtwActHits = 0;
+    g_xtwActRow = -1;
+    XObject_connect((XObject*)tw,
+                      XSignal(XTreeWidget_itemActivated_signal),
+                      (XObject*)tw, xqXtw_activatedSlot,
+                      XConnectionType_Direct);
+
+    /* ① 双击行 0（表头带 20px + 行高 24px ⇒ y=30 命中行 0）⇒ itemActivated
+     *    一次（载荷=双击行）。 */
+    xqXtw_mouse(tw, XEVENT_TYPE_MOUSE_BUTTON_DBL_CLICK, 10, 30);
+    XQ_EQ_I64(g_xtwActHits, 1);
+    XQ_EQ_I64(g_xtwActRow, 0);
+
+    /* ② 键盘激活是**另一次**激活（不与双击叠加、不互相吞掉）。 */
+    XTreeWidget_setCurrentItem(tw, 1);
+    xqXtw_key(tw, XKey_Return);
+    XQ_EQ_I64(g_xtwActHits, 2);
+    XQ_EQ_I64(g_xtwActRow, 1);
+
+    /* ③ 双击路径不受键盘路径影响（仍按双击行发）。 */
+    xqXtw_mouse(tw, XEVENT_TYPE_MOUSE_BUTTON_DBL_CLICK, 10, 30);
+    XQ_EQ_I64(g_xtwActHits, 3);
+    XQ_EQ_I64(g_xtwActRow, 0);
+
+    XClassDelete((XClass*)host);
+}
+
+/**
+ * @brief      排序后**选区与当前项随条目重排**（Qt 持久索引迁移口径）。
+ * @details    Qt：QTreeModel::sort → `rootItem->sortChildren(column, order,
+ *             true)`（qtreewidget.cpp:559）内部走 `changePersistentIndexList`
+ *             ⇒ 选中的**还是同一个条目**（行号变、内容不变）；当前索引
+ *             同样迁移；且 Qt 的选择模型在 `_q_layoutChanged` 竖排提示
+ *             分支**静默**重排（qitemselectionmodel.cpp:1005-1057）⇒
+ *             排序不发选择信号。
+ *             〔2026-11-21 修〕本库此前排序后**选区留在旧行号** ⇒ 选中的
+ *             变成另一个条目（数据与选中错位）。
+ */
+XQ_TEST(XTreeWidget, sortRemapsSelectionAndCurrentRow)
+{
+    XWidget* host = XWidget_create(NULL, 0);
+    XTreeWidget* tw;
+    XItemSelectionModel* sm;
+    XQ_REQUIRE(host != NULL);
+    tw = XTreeWidget_create_ex(XCLASS_DEFAULT_MEMORY_TYPE, host, 0);
+    XQ_REQUIRE(tw != NULL);
+    XTreeWidget_addTopLevelItems(tw, (const char* const[]){ "b", "c", "a", NULL },
+                                 3);
+    sm = XAbstractItemView_selectionModel(&tw->m_base.m_base);
+    XQ_REQUIRE(sm != NULL);
+
+    /* 选中并设当前项为 "c"（原行号 1）。 */
+    XTreeWidget_setCurrentItem_2(tw, 1, 0,
+                                 XItemSelectionModelSelectionFlag_ClearAndSelect);
+    XQ_EQ_I64(XTreeWidget_currentItem(tw), 1);
+    XQ_CHECK(XItemSelectionModel_isSelected(sm, 1, 0));
+
+    /* 升序排序：b,c,a → a,b,c ⇒ "c" 从行 1 移到行 2。 */
+    XTreeWidget_sortItems(tw, 0, 0);
+    XQ_EQ_STR(XTreeWidgetItem_text_2(XTreeWidget_topLevelItem(tw, 0)), "a");
+    XQ_EQ_STR(XTreeWidgetItem_text_2(XTreeWidget_topLevelItem(tw, 2)), "c");
+    /* 选中的仍是 "c" 那一行（行号 2），不是旧行号 1。 */
+    XQ_CHECK(XItemSelectionModel_isSelected(sm, 2, 0));
+    XQ_CHECK(!XItemSelectionModel_isSelected(sm, 1, 0));
+    XQ_EQ_I64(XTreeWidget_currentItem(tw), 2);
+
+    XClassDelete((XClass*)host);
+}
+
+/**
+ * @brief      排序**递归覆盖子树**（对标 Qt `sortChildren(column, order,
+ *             recursive=true)`）。
+ * @details    Qt：QTreeModel::sort → `rootItem->sortChildren(column, order,
+ *             true)`（qtreewidget.cpp:559）⇒ 子条目按同列排序、且递归
+ *             （孙条目也排）。〔2026-11-21 修〕本库此前只排顶层行 ⇒
+ *             子树内部次序不动（与 Qt 不符）。
+ * @note       排序键取**给定列**的文本（列 1+ 走 extraTexts 槽）⇒
+ *             「按列排序」不是写死列 0。
+ */
+XQ_TEST(XTreeWidget, sortRecursesIntoChildrenAndUsesGivenColumn)
+{
+    XWidget* host = XWidget_create(NULL, 0);
+    XTreeWidget* tw;
+    XTreeWidgetItem* root;
+    XTreeWidgetItem* kid;
+    XTreeWidgetItem* grand;
+    XQ_REQUIRE(host != NULL);
+    tw = XTreeWidget_create_ex(XCLASS_DEFAULT_MEMORY_TYPE, host, 0);
+    XQ_REQUIRE(tw != NULL);
+
+    /* 两列：顶层 "b"/"a"，各带子条目；子条目按列 1 的文本排。 */
+    XTreeWidget_setColumnCount(tw, 2);
+    root = XTreeWidgetItem_create_2("root", NULL);
+    XQ_REQUIRE(root != NULL);
+    XQ_CHECK(XTreeWidget_addTopLevelItem(tw, root));
+    XTreeWidgetItem_setTextAt_2(root, 1, "2");
+    kid = XTreeWidgetItem_create_2("kid", NULL);
+    XQ_REQUIRE(kid != NULL);
+    XTreeWidgetItem_setTextAt_2(kid, 1, "9");
+    grand = XTreeWidgetItem_create_2("grand", NULL);
+    XQ_REQUIRE(grand != NULL);
+    XTreeWidgetItem_setTextAt_2(grand, 1, "7");
+    XQ_CHECK(XTreeWidgetItem_addChild(kid, grand));
+    XQ_CHECK(XTreeWidgetItem_addChild(root, kid));
+    XQ_CHECK(XTreeWidgetItem_addChild(root,
+               XTreeWidgetItem_create_2("kid2", NULL)));
+
+    /* 按列 1 降序排子树（顶层只有一行，子树内部应重排）。 */
+    XTreeWidget_sortItems(tw, 1, 1);
+    /* 子条目：列 1 文本 "9"（kid）在前、"7"… 另一子条目无列 1 文本（""）
+       ⇒ 降序时空串最小 ⇒ 排最后。 */
+    XQ_EQ_I64(XTreeWidgetItem_childCount(root), 2);
+    XQ_EQ_STR(XTreeWidgetItem_text_2(XTreeWidgetItem_child(root, 0)), "kid");
+    XQ_EQ_STR(XTreeWidgetItem_text_2(XTreeWidgetItem_child(root, 1)), "kid2");
+    /* 递归：kid 的子条目（孙条目）也排（本例仅一条，顺序不变但路径通）。 */
+    XQ_EQ_I64(XTreeWidgetItem_childCount(XTreeWidgetItem_child(root, 0)), 1);
+    XQ_EQ_STR(XTreeWidgetItem_text_2(
+                  XTreeWidgetItem_child(XTreeWidgetItem_child(root, 0), 0)),
+              "grand");
+
+    XClassDelete((XClass*)host);
+}
+
+/* ==================== setColumnCount(0) 不绘条目文本（2026-11-22） ==================== */
+
+/**
+ * @brief columnCount==0 时条目不绘文本（对齐 Qt QTreeView::drawTree 的
+ *        `header->count() == 0` 提前返回）。
+ * @details Qt 原文（qtreeview.cpp:1523-1527）：
+ *          `if (viewItems.size() == 0 || d->header->count() == 0
+ *               || !d->itemDelegate) {
+ *               d->paintAlternatingRowColors(painter, &option, 0,
+ *                                            region.boundingRect().bottom()+1);
+ *               return;
+ *           }`
+ *          ——0 列没有可绘的条目格，条目文本/勾选框一律不出。本库历史
+ *          实现走「整视口宽」回退：xtw_drawColumn0Text 的
+ *          `columnCount==0` 整宽分支 + xtw_drawRowBody 的 `col0W=viewW`
+ *          回退，与 Qt 相反（本批删除）。
+ *          [L4910 2026-12-01] 行带底色/±指示器/分隔线**同受 0 列门**
+ *          （xtw_drawRowBody 的 zeroCol 三处落墨跳过；Qt drawTree 早退
+ *          对条目格之外同样生效——旧注「行底色/分隔线不属于条目格仍照
+ *          常绘制」已按 L4910 订正）。像素取证三线：分隔线色
+ *          0xFFDDDDDD、展开器笔色 0xFF888888、选中行带 Highlight
+ *          （调色板现取），0 列时全部归零、1 列时全部在场。
+ * @note   像素判据：行 0 行带 [20, 44) 内的深色像素（默认调色板条目
+ *         文本 WindowText=黑）；分隔线 0xFFDDDDDD、底色白，均非深色。
+ *         控件局部坐标：表头带 20 + 行高 24。
+ */
+XQ_TEST(XTreeWidget, zeroColumnCountDrawsNoItemText)
+{
+    XTreeWidget* tw = XTreeWidget_create_ex(XCLASS_DEFAULT_MEMORY_TYPE,
+                                            NULL, 0);
+    XTreeWidgetItem* top;
+    XTreeWidgetItem* kid;
+    XPalette palette;
+    uint32_t highlight;
+    XImage* shot;
+    int inkOne;
+    int inkZero;
+    XQ_REQUIRE(tw != NULL);
+    XWidget_resize((XWidget*)tw, 200, 120);
+    XTreeView_setColumnWidth(&tw->m_base, 0, 120);
+    XQ_EQ_I64(XTreeWidget_addTopLevelItems(
+                  tw, (const char* const[]){ "MMMMMMMM", NULL }, 1), 1);
+    XQ_EQ_I64(XTreeWidget_columnCount(tw), 1); /* 缺省 1 列。 */
+    /* [L4910] ±指示器与选中行带的前置：顶层条目挂 1 个子条目（折叠态
+     * ⇒ "+" 全笔画在）。选中在文本基线取证**之后**再施加（选中文本走
+     * HighlightedText 反色，深色计数判据会失区分力）。 */
+    top = XTreeWidget_topLevelItem(tw, 0);
+    kid = XTreeWidgetItem_create_2("kid", NULL);
+    XQ_REQUIRE(top != NULL && kid != NULL);
+    XQ_CHECK(XTreeWidgetItem_addChild(top, kid));
+    palette = XWidget_palette((XWidget*)tw);
+    {
+        XColor hc = XPalette_color(&palette, XPaletteColorGroup_Current,
+                                   XPaletteColorRole_Highlight);
+        highlight = XColor_rgba(&hc);
+    }
+
+    /* 1 列基线：行 0 行带内必有文本墨迹（否则本例判据无区分力）。 */
+    shot = XWidget_grab((XWidget*)tw);
+    XQ_REQUIRE(shot != NULL);
+    inkOne = xtw_darkRect(shot, 1, 180, 20, 20 + 24 - 1, NULL, NULL);
+    XClassDelete((XClass*)shot);
+    XQ_CHECK_MSG(inkOne > 0, "1 列时行带应有条目文本墨迹（count=%d）", inkOne);
+
+    /* 0 列：条目文本不得再出现（Qt drawTree 0 列提前返回）。 */
+    XTreeWidget_setColumnCount(tw, 0);
+    XQ_EQ_I64(XTreeWidget_columnCount(tw), 0);
+    shot = XWidget_grab((XWidget*)tw);
+    XQ_REQUIRE(shot != NULL);
+    inkZero = xtw_darkRect(shot, 1, 180, 20, 20 + 24 - 1, NULL, NULL);
+    XClassDelete((XClass*)shot);
+    XQ_CHECK_MSG(inkZero == 0,
+                 "0 列时行带不得有文本墨迹（Qt header->count()==0 提前返回；count=%d）",
+                 inkZero);
+
+    /* 还原 1 列：文本恢复（证明差异由列数驱动，不是控件坏了）。 */
+    XTreeWidget_setColumnCount(tw, 1);
+    shot = XWidget_grab((XWidget*)tw);
+    XQ_REQUIRE(shot != NULL);
+    inkOne = xtw_darkRect(shot, 1, 180, 20, 20 + 24 - 1, NULL, NULL);
+    XClassDelete((XClass*)shot);
+    XQ_CHECK_MSG(inkOne > 0, "还原 1 列后文本应恢复（count=%d）", inkOne);
+
+    /* [L4910] 三处落墨像素取证：行带填充 / ±指示器 / 分隔线，0 列全无、
+     * 1 列全在（行 0 带 [20,44)：底填充 (150,30) 取 Highlight；展开器
+     * 横笔画 y=32 取 0xFF888888；分隔线 y=43 取 0xFFDDDDDD；统计区间
+     * [1,199)×[20,44)）。选中行带判据先施加选中再对比。 */
+    {
+        XItemSelectionModel* sm = XAbstractItemView_selectionModel(
+            &tw->m_base.m_base);
+        XQ_REQUIRE(sm != NULL);
+        XQ_CHECK(XItemSelectionModel_select(
+            sm, 0, 0, XItemSelectionModelSelectionFlag_ClearAndSelect));
+    }
+    shot = XWidget_grab((XWidget*)tw);
+    XQ_REQUIRE(shot != NULL);
+    XQ_CHECK_MSG(xtw_countColorRect(shot, 0xFF888888u, 1, 199, 20, 44) > 0,
+                 "1 列时行 0 应有 ±指示器墨迹（有子条目、折叠态）");
+    XQ_CHECK_MSG(xtw_countColorRect(shot, 0xFFDDDDDDu, 1, 199, 20, 44) > 0,
+                 "1 列时行 0 底应有分隔线（y=43）");
+    XQ_CHECK_MSG(xtw_pixelAt(shot, 150, 30) == (int32_t)highlight,
+                 "1 列选中行带应为 Highlight 填充（取色 0x%x）",
+                 (unsigned)highlight);
+    XClassDelete((XClass*)shot);
+
+    XTreeWidget_setColumnCount(tw, 0);
+    shot = XWidget_grab((XWidget*)tw);
+    XQ_REQUIRE(shot != NULL);
+    XQ_CHECK_MSG(xtw_countColorRect(shot, 0xFF888888u, 1, 199, 20, 44) == 0,
+                 "0 列时 ±指示器不得落墨（L4910：drawTree 0 列早退同门）");
+    XQ_CHECK_MSG(xtw_countColorRect(shot, 0xFFDDDDDDu, 1, 199, 20, 44) == 0,
+                 "0 列时分隔线不得落墨（L4910：三处落墨同门）");
+    XQ_CHECK_MSG(xtw_pixelAt(shot, 150, 30) != (int32_t)highlight,
+                 "0 列时选中行带不得有 Highlight 填充（L4910）");
+    XClassDelete((XClass*)shot);
+
+    /* 还原 1 列 + 清选中：三处落墨与文本恢复（差异由列数驱动）。 */
+    {
+        XItemSelectionModel* sm = XAbstractItemView_selectionModel(
+            &tw->m_base.m_base);
+        XQ_REQUIRE(sm != NULL);
+        XQ_CHECK(XItemSelectionModel_select(
+            sm, 0, 0, XItemSelectionModelSelectionFlag_Clear));
+    }
+    XTreeWidget_setColumnCount(tw, 1);
+    shot = XWidget_grab((XWidget*)tw);
+    XQ_REQUIRE(shot != NULL);
+    XQ_CHECK_MSG(xtw_countColorRect(shot, 0xFFDDDDDDu, 1, 199, 20, 44) > 0,
+                 "还原 1 列后分隔线应恢复");
+    XQ_CHECK_MSG(xtw_countColorRect(shot, 0xFF888888u, 1, 199, 20, 44) > 0,
+                 "还原 1 列后 ±指示器应恢复");
+    inkOne = xtw_darkRect(shot, 1, 180, 20, 20 + 24 - 1, NULL, NULL);
+    XQ_CHECK_MSG(inkOne > 0, "还原 1 列后文本应恢复（count=%d）", inkOne);
+    XClassDelete((XClass*)shot);
+
+    XClassDelete((XClass*)tw);
+}
+
+#if XWINDOWEVENT_ON
+/* ==================== [局部刷新 2026-11-22] PAINT 矩形消费取证 ====================
+ * 施工域：VXTreeWidget_paintEvent 取 XPaintEvent_rect ∩ 控件矩形、setClipRect
+ * 后按行墨迹包络跳过不相交行。本组用例把控件的一帧直接画到测试画布
+ * （经离屏重定向；可指定 PAINT 脏区），断言：
+ *   ① 脏区内像素 == 同状态整幅绘制的像素（部分重绘不丢/不多任何一像素）；
+ *   ② 脏区外像素保持测试底色（部分重绘不越界落墨）；
+ *   ③ 改一行文本后只脏该行的部分重绘 == 改后整幅绘制（行级跳过没有把
+ *      需要重画的相交行省掉）。
+ * 像素一致性是 AGENTS.md「像素结果必须与改前逐像素一致」的可执行锁。
+ */
+
+/** @brief 把控件的一帧画到调用方画布（dirty=NULL 表示整控件）。 */
+static void xtw_testPaintInto(XTreeWidget* tw, XImage* image,
+                              const XRect* dirty)
+{
+    XWidget* w = (XWidget*)tw;
+    XImage* savedTarget;
+    XPoint savedOrigin;
+    XRect full;
+    XRegion region;
+    XPaintEvent pe;
+    if (!tw || !image) return;
+    XRect_init(&full, 0, 0, XWidget_width(w), XWidget_height(w));
+    XRegion_init(&region);
+    XRegion_addRect(&region, dirty ? dirty : &full);
+    XPaintEvent_init(&pe, XEVENT_TYPE_PAINT, &region);
+    /* 离屏重定向保存/恢复与 XWidget_render/grab 同式（测试专用；生产
+     * 路径不经过这里）。重定向使 paintEvent 的 XWidget_paintImage 命中
+     * 本画布、XWidget_paintOffset 归零。 */
+    savedTarget = w->m_offscreenTarget;
+    savedOrigin = w->m_offscreenOrigin;
+    w->m_offscreenTarget = image;
+    w->m_offscreenOrigin.x = 0;
+    w->m_offscreenOrigin.y = 0;
+    XWidget_paintEvent_base(w, (XEvent*)&pe);
+    w->m_offscreenTarget = savedTarget;
+    w->m_offscreenOrigin = savedOrigin;
+    XClassDeinit((XClass*)&pe);
+    XRegion_deinit(&region);
+}
+
+/** @brief 新建画布并整体填底色（ARGB32 预乘）。 */
+static XImage* xtw_testCanvas(int w, int h, uint32_t fill)
+{
+    XImage* img;
+    if (w <= 0 || h <= 0) return NULL;
+    img = XImage_create_ex(XCLASS_DEFAULT_MEMORY_TYPE);
+    if (!img) return NULL;
+    if (!XImage_reinit_ex(img, w, h, XImageFormat_ARGB32_Premultiplied)) {
+        XClassDelete((XClass*)img);
+        return NULL;
+    }
+    XImage_fillRect(img, NULL, fill);
+    return img;
+}
+
+/** @brief 两画布同尺寸时，rect 内逐像素差异数（越界部分按裁剪计）。 */
+static int xtw_testDiffInRect(const XImage* a, const XImage* b,
+                              const XRect* rect)
+{
+    int x;
+    int y;
+    int x0;
+    int y0;
+    int x1;
+    int y1;
+    int diff = 0;
+    if (!a || !b || !rect) return -1;
+    if (XImage_width(a) != XImage_width(b) ||
+        XImage_height(a) != XImage_height(b))
+        return -1;
+    x0 = rect->x < 0 ? 0 : rect->x;
+    y0 = rect->y < 0 ? 0 : rect->y;
+    x1 = rect->x + rect->width;
+    y1 = rect->y + rect->height;
+    if (x1 > XImage_width(a)) x1 = XImage_width(a);
+    if (y1 > XImage_height(a)) y1 = XImage_height(a);
+    for (y = y0; y < y1; ++y) {
+        for (x = x0; x < x1; ++x) {
+            if (XImage_pixel(a, x, y) != XImage_pixel(b, x, y)) ++diff;
+        }
+    }
+    return diff;
+}
+
+/** @brief 两画布同尺寸时，rect 外逐像素差异数（改前/改后对照）。 */
+static int xtw_testDiffOutside(const XImage* a, const XImage* b,
+                               const XRect* rect)
+{
+    int x;
+    int y;
+    int diff = 0;
+    if (!a || !b || !rect) return -1;
+    if (XImage_width(a) != XImage_width(b) ||
+        XImage_height(a) != XImage_height(b))
+        return -1;
+    for (y = 0; y < XImage_height(a); ++y) {
+        for (x = 0; x < XImage_width(a); ++x) {
+            if (rect->x <= x && x < rect->x + rect->width &&
+                rect->y <= y && y < rect->y + rect->height)
+                continue;
+            if (XImage_pixel(a, x, y) != XImage_pixel(b, x, y)) ++diff;
+        }
+    }
+    return diff;
+}
+
+/** @brief rect 外与底色 fill 不同的像素数（脏区外不落墨的判据）。 */
+static int xtw_testPixelsOutside(const XImage* img, const XRect* rect,
+                                 uint32_t fill)
+{
+    int x;
+    int y;
+    int diff = 0;
+    if (!img || !rect) return -1;
+    for (y = 0; y < XImage_height(img); ++y) {
+        for (x = 0; x < XImage_width(img); ++x) {
+            if (rect->x <= x && x < rect->x + rect->width &&
+                rect->y <= y && y < rect->y + rect->height)
+                continue;
+            if (XImage_pixel(img, x, y) != fill) ++diff;
+        }
+    }
+    return diff;
+}
+
+/** @brief 搭一棵含展开子树/勾选/多列/当前行的树（画布 260×110，可滚动）。 */
+static XTreeWidget* xtw_testBuildTree(void)
+{
+    XTreeWidget* tw;
+    XTreeWidgetItem* row0;
+    XTreeWidgetItem* child;
+    XTreeWidgetItem* row1;
+    XTreeWidgetItem* row2;
+    tw = XTreeWidget_create_ex(XCLASS_DEFAULT_MEMORY_TYPE, NULL, 0);
+    if (!tw) return NULL;
+    XWidget_resize((XWidget*)tw, 260, 110);
+    XTreeWidget_setColumnCount(tw, 2);
+    XTreeWidget_setHeaderLabels(tw,
+        (const char* const[]){ "名称", "值", NULL }, 2);
+    XTreeView_setColumnWidth(&tw->m_base, 0, 150);
+    XTreeView_setColumnWidth(&tw->m_base, 1, 100);
+    if (XTreeWidget_addTopLevelItems(
+            tw, (const char* const[]){ "alpha", "beta", "gamma", NULL },
+            3) != 3) {
+        XClassDelete((XClass*)tw);
+        return NULL;
+    }
+    row0 = XTreeWidget_topLevelItem(tw, 0);
+    row1 = XTreeWidget_topLevelItem(tw, 1);
+    row2 = XTreeWidget_topLevelItem(tw, 2);
+    if (!row0 || !row1 || !row2) {
+        XClassDelete((XClass*)tw);
+        return NULL;
+    }
+    XTreeWidgetItem_setTextAt_2(row0, 1, "10");
+    XTreeWidgetItem_setTextAt_2(row1, 1, "20");
+    XTreeWidgetItem_setTextAt_2(row2, 1, "30");
+    XTreeWidgetItem_setCheckState(row0, XItemCheckState_Checked);
+    child = XTreeWidgetItem_create_2("child", NULL);
+    if (!child || !XTreeWidgetItem_addChild(row0, child)) {
+        if (child) XTreeWidgetItem_delete(child);
+        XClassDelete((XClass*)tw);
+        return NULL;
+    }
+    XTreeWidget_expandItem(tw, 0);
+    XTreeWidget_setCurrentItem(tw, 1);
+    return tw;
+}
+
+/** @brief 部分 PAINT 矩形 == 整幅绘制（脏区内逐像素、脏区外不落墨）。 */
+XQ_TEST(XTreeWidget, partialPaintConsumesPaintRect)
+{
+    const uint32_t kSentinel = 0xFF123456u;
+    XTreeWidget* tw;
+    XTreeWidgetItem* row2;
+    XImage* full;
+    XImage* part;
+    XImage* full2;
+    XImage* part2;
+    XRect dirty;
+    XRect sub;
+    XScrollBar* vbar;
+    int w = 260;
+    int h = 110;
+    XQ_REQUIRE((tw = xtw_testBuildTree()) != NULL);
+    /* 先绘一帧：内容高/滚动范围由 paintEvent 上报（此前 vbar 范围还是
+     * 0..0，直接 setValue 会被钳到 0）。 */
+    {
+        XImage* warm = xtw_testCanvas(w, h, kSentinel);
+        XQ_REQUIRE(warm != NULL);
+        xtw_testPaintInto(tw, warm, NULL);
+        XClassDelete((XClass*)warm);
+    }
+    /* 造滚动偏移：内容 20 + 4 行 × 24 = 116 > 110 ⇒ vbar 可滚。 */
+    vbar = XAbstractScrollArea_verticalScrollBar(
+        (XAbstractScrollArea*)&tw->m_base.m_base);
+    XQ_REQUIRE(vbar != NULL);
+    XScrollBar_setValue(vbar, 4);
+    XQ_CHECK(XScrollBar_value(vbar) > 0);
+
+    /* ① 基线：整幅绘制。 */
+    full = xtw_testCanvas(w, h, kSentinel);
+    XQ_REQUIRE(full != NULL);
+    xtw_testPaintInto(tw, full, NULL);
+
+    /* ② 行 2（beta 的下一可见行 gamma）的视口矩形作脏区。
+     *    visualItemRect 返回内容坐标（不含表头带/不扣滚动）⇒ 这里补
+     *    表头带 20px、扣滚动偏移，得到与 PAINT 事件一致的视口坐标。 */
+    dirty = XTreeWidget_visualItemRect(tw, 2);
+    dirty.y += 20 - XScrollBar_value(vbar);
+    XQ_CHECK(dirty.height > 0);
+    part = xtw_testCanvas(w, h, kSentinel);
+    XQ_REQUIRE(part != NULL);
+    xtw_testPaintInto(tw, part, &dirty);
+    XQ_EQ_I64(xtw_testDiffInRect(full, part, &dirty), 0);
+    XQ_EQ_I64(xtw_testPixelsOutside(part, &dirty, kSentinel), 0);
+
+    /* ③ 只脏该行的一小块（纵向跨界：上/下行墨迹包络相邻）——与整幅
+     *    绘制同像素，块外不落墨。 */
+    sub.x = dirty.x + 30;
+    sub.y = dirty.y + 6;
+    sub.width = 50;
+    sub.height = 9;
+    XClassDelete((XClass*)part);
+    part = xtw_testCanvas(w, h, kSentinel);
+    XQ_REQUIRE(part != NULL);
+    xtw_testPaintInto(tw, part, &sub);
+    XQ_EQ_I64(xtw_testDiffInRect(full, part, &sub), 0);
+    XQ_EQ_I64(xtw_testPixelsOutside(part, &sub, kSentinel), 0);
+
+    /* ④ 表头带整条脏区：与整幅绘制同像素，带外不落墨。 */
+    sub.x = 0;
+    sub.y = 0;
+    sub.width = w;
+    sub.height = 20;
+    XClassDelete((XClass*)part);
+    part = xtw_testCanvas(w, h, kSentinel);
+    XQ_REQUIRE(part != NULL);
+    xtw_testPaintInto(tw, part, &sub);
+    XQ_EQ_I64(xtw_testDiffInRect(full, part, &sub), 0);
+    XQ_EQ_I64(xtw_testPixelsOutside(part, &sub, kSentinel), 0);
+
+    /* ⑤ 改脏行文本后只重画该行 ⇒ 与改后整幅绘制同像素（证明行级跳过
+     *    仍把相交行完整重画；未被脏到的行不参与）。 */
+    row2 = XTreeWidget_topLevelItem(tw, 2);
+    XQ_REQUIRE(row2 != NULL);
+    XTreeWidgetItem_setText_2(row2, "gamma-updated");
+    full2 = xtw_testCanvas(w, h, kSentinel);
+    XQ_REQUIRE(full2 != NULL);
+    xtw_testPaintInto(tw, full2, NULL);
+    part2 = xtw_testCanvas(w, h, kSentinel);
+    XQ_REQUIRE(part2 != NULL);
+    xtw_testPaintInto(tw, part2, &dirty);
+    XQ_EQ_I64(xtw_testDiffInRect(full2, part2, &dirty), 0);
+    XQ_EQ_I64(xtw_testPixelsOutside(part2, &dirty, kSentinel), 0);
+    /* 未脏的行仍与基线一致（改前/改后整幅绘制在 dirty 外应逐像素相同，
+     * 只允许 dirty 内变化）。 */
+    XQ_EQ_I64(xtw_testDiffOutside(full, full2, &dirty), 0);
+
+    XClassDelete((XClass*)part2);
+    XClassDelete((XClass*)full2);
+    XClassDelete((XClass*)part);
+    XClassDelete((XClass*)full);
+    XClassDelete((XClass*)tw);
+}
+
+/** @brief wordWrap 自适应行高下的部分重绘：按 xtw_itemHeightAt 的真实
+ *         行高累计定位，部分 PAINT 与整幅绘制同像素（B19 测高不被局部
+ *         刷新绕过）。 */
+XQ_TEST(XTreeWidget, partialPaintHonorsWordWrapRowHeights)
+{
+    const uint32_t kSentinel = 0xFF654321u;
+    XTreeWidget* tw;
+    XImage* full;
+    XImage* part;
+    XRect dirty;
+    int w = 180;
+    int h = 220;
+    tw = XTreeWidget_create_ex(XCLASS_DEFAULT_MEMORY_TYPE, NULL, 0);
+    XQ_REQUIRE(tw != NULL);
+    XWidget_resize((XWidget*)tw, w, h);
+    XTreeView_setColumnWidth(&tw->m_base, 0, 80);
+    XQ_EQ_I64(XTreeWidget_addTopLevelItems(
+                  tw,
+                  (const char* const[]){
+                      "这是一段很长的中文文本需要换行显示共三行以上才对",
+                      "短行", "第三行", NULL },
+                  3),
+              3);
+    XTreeView_setWordWrap(&tw->m_base, true);
+    XQ_REQUIRE(XTreeWidget_visualItemRect(tw, 0).height > 24);
+    full = xtw_testCanvas(w, h, kSentinel);
+    XQ_REQUIRE(full != NULL);
+    xtw_testPaintInto(tw, full, NULL);
+    /* 只脏首行（wrap 后高 > 24）的下半段：证明行跳过用的是逐行有效高。 */
+    dirty = XTreeWidget_visualItemRect(tw, 0);
+    dirty.y += 20 + 8;
+    dirty.height = 16;
+    part = xtw_testCanvas(w, h, kSentinel);
+    XQ_REQUIRE(part != NULL);
+    xtw_testPaintInto(tw, part, &dirty);
+    XQ_EQ_I64(xtw_testDiffInRect(full, part, &dirty), 0);
+    XQ_EQ_I64(xtw_testPixelsOutside(part, &dirty, kSentinel), 0);
+    XClassDelete((XClass*)part);
+    XClassDelete((XClass*)full);
+    XClassDelete((XClass*)tw);
+}
+#endif /* XWINDOWEVENT_ON */
 
 #endif /* XGUI_ON && XWIDGET_ON && XTABLEWIDGET_ON */

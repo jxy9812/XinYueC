@@ -1108,6 +1108,92 @@ XQ_TEST(XMarkdown, dialects)
     XClassDelete((XClass*)doc);
 }
 
+/* ==================== toMarkdown 消费 features（FrontMatter 门） ========
+ * Qt 依据：QTextMarkdownWriter::writeFrontMatter（qtextmarkdownwriter.cpp
+ * :82-92）——`fm.isEmpty() || !featureEnabled` 早退，否则输出
+ * `---\n` + fm（缺尾换行补）+ `---\n`；writeAll（:37-44）**先**
+ * FrontMatter 后正文。featureEnabled = m_features.testFlag(
+ * FeatureFrontMatter=0x100000)（qtextmarkdownimporter_p.h:49）；
+ * m_features 全文件仅 ctor 存储（:37）+ 该 testFlag（:84-85）⇒ features
+ * 对 writer 的唯一输出效应 = FrontMatter 门（NoHTML 0x20|0x40 是读取端
+ * 位，XMarkdownParser.c:3166 同）。Qt 入口：qtextdocument.cpp:3683-3691
+ * writer(features)+writeAll；fm 取 metaInformation(FrontMatter)
+ * （:1164-1166）。X 侧 setMarkdown 已消费 features 存 fm（既有正例：
+ * fm=«title: x\nlayout: y\n»，带尾换行）；此前 toMarkdown 侧
+ * (void)features 静默丢弃（L4310 差距，本用例先红后绿钉死）。
+ */
+
+XQ_TEST(XMarkdown, toMarkdownFrontMatterFeatureGate)
+{
+    XTextDocument* doc;
+    char* md;
+    const char* mdSrc = "---\ntitle: x\nlayout: y\n---\n\nbody text";
+
+    doc = XTextDocument_create();
+    XQ_REQUIRE(doc != NULL);
+    XTextDocument_setMarkdown(doc, mdSrc,
+                              XTextDocumentMarkdownFeature_DialectGitHub);
+    md = XTextDocument_toMarkdown(doc,
+                                  XTextDocumentMarkdownFeature_DialectGitHub);
+    XQ_REQUIRE(md != NULL);
+    XQ_CHECK_MSG(strcmp(md, "---\ntitle: x\nlayout: y\n---\nbody text\n\n") == 0,
+                 "toMarkdown(GitHub) 应在正文前输出前置元材料，实际=[%s]",
+                 md);
+    XFree_System(md);
+    /* CommonMark（features=0：FrontMatter 位清）⇒ 不输出前置元材料。 */
+    md = XTextDocument_toMarkdown(
+        doc, XTextDocumentMarkdownFeature_DialectCommonMark);
+    XQ_REQUIRE(md != NULL);
+    XQ_CHECK_MSG(strcmp(md, "body text\n\n") == 0,
+                 "toMarkdown(CommonMark) 不应输出前置元材料，实际=[%s]", md);
+    XFree_System(md);
+    /* 显式仅 FrontMatter 位（0x100000，无 GitHub 其余位）⇒ 仍输出。 */
+    md = XTextDocument_toMarkdown(doc, 0x100000);
+    XQ_REQUIRE(md != NULL);
+    XQ_CHECK_MSG(strcmp(md, "---\ntitle: x\nlayout: y\n---\nbody text\n\n") == 0,
+                 "toMarkdown(仅 FrontMatter 位) 应输出前置元材料，实际=[%s]",
+                 md);
+    XFree_System(md);
+    /* fm 是 Qt 的持久位：后续 setMarkdown 不带前置段也**不复位**
+       （qtextdocument.cpp:1191 仅 setMetaInformation 赋值；
+       QTextDocumentPrivate::clear qtextdocument_p.cpp:201-249 只清 title；
+       qtextmarkdownimporter.cpp:144-160 仅在有前置段时写入）⇒ 同一 doc
+       再 toMarkdown(GitHub) 仍输出旧 fm。显式 setMetaInformation(...,"")
+       才关门（fm.isEmpty() 早退）。 */
+    XTextDocument_setMarkdown(doc, "second body",
+                              XTextDocumentMarkdownFeature_DialectGitHub);
+    md = XTextDocument_toMarkdown(doc,
+                                  XTextDocumentMarkdownFeature_DialectGitHub);
+    XQ_REQUIRE(md != NULL);
+    XQ_CHECK_MSG(strcmp(md, "---\ntitle: x\nlayout: y\n---\nsecond body\n\n") == 0,
+                 "setMarkdown 不复位旧 fm（Qt 持久位同判），实际=[%s]", md);
+    XFree_System(md);
+    XTextDocument_setMetaInformation(doc,
+                                     (int)XTDMetaInformation_FrontMatter, "");
+    md = XTextDocument_toMarkdown(doc,
+                                  XTextDocumentMarkdownFeature_DialectGitHub);
+    XQ_REQUIRE(md != NULL);
+    XQ_CHECK_MSG(strcmp(md, "second body\n\n") == 0,
+                 "显式清空 fm 后不再输出 --- 栏，实际=[%s]", md);
+    XFree_System(md);
+    XClassDelete((XClass*)doc);
+
+    /* fm 为空（未设前置元材料）⇒ 任何 features 都不加 --- 栏
+       （Qt fm.isEmpty() 早退同口径；全部既有 toMarkdown 断言均为无 fm
+       文档，输出不变）。 */
+    doc = XTextDocument_create();
+    XQ_REQUIRE(doc != NULL);
+    XTextDocument_setMarkdown(doc, "plain body",
+                              XTextDocumentMarkdownFeature_DialectGitHub);
+    md = XTextDocument_toMarkdown(doc,
+                                  XTextDocumentMarkdownFeature_DialectGitHub);
+    XQ_REQUIRE(md != NULL);
+    XQ_CHECK_MSG(strcmp(md, "plain body\n\n") == 0,
+                 "无 fm 文档 toMarkdown 不应出现 --- 栏，实际=[%s]", md);
+    XFree_System(md);
+    XClassDelete((XClass*)doc);
+}
+
 /* ==================== 撤销口径 ==================== */
 
 XQ_TEST(XMarkdown, undoResetsHistory)
@@ -1177,11 +1263,15 @@ XQ_TEST(XMarkdown, textEditWiring)
     XQ_REQUIRE(b != NULL);
     XQ_EQ_I64((int)b->headingLevel, 1);
     xmd_fragFlags(doc, 0, 0, 1, 0, 0, 0, 0, "te heading bold");
-    /* 原文承载不变（任务书定案：markdown()/toMarkdown() 返回原文）。 */
+    /* markdown() 原文承载不变（任务书定案保留）；toMarkdown 按 Qt 真语义
+       改判为文档序列化（qtextdocument.cpp:3683 QTextMarkdownWriter；本机
+       Qt 6.8.0 offscreen 探针同构输入 "# Title\n\n**b** para" ⇒ 输出
+       "# Title\n\n**b** para\n\n"——块尾双换行，与 XTextDocumentApiAlignTest
+       markdownRoundTrip 的文档级对拍逐字节同口径）。 */
     XQ_EQ_STR(XTextEdit_markdown(te), "# Title\n\n**b** para");
     md = XTextEdit_toMarkdown(te);
     XQ_REQUIRE(md != NULL);
-    XQ_EQ_STR(md, "# Title\n\n**b** para");
+    XQ_EQ_STR(md, "# Title\n\n**b** para\n\n");
     XFree_System(md);
     /* 内容替换类接口清除原文（既有契约不变；XString_toUtf8 对空串返回
        NULL——xte_plain 同款空串早退，按「NULL 或空串」判）。 */

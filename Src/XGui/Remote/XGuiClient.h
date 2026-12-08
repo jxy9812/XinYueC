@@ -182,8 +182,9 @@ void XGuiClient_setInputForwardingEnabled(XGuiClient* self, bool pointer,
 
 /* ==================== 查询 ==================== */
 
-/** @brief 远端画面尺寸(FB_META 驱动; 未连接时输出 0×0)。 */
-void XGuiClient_remoteSize(const XGuiClient* self, XSize* out);
+/** @brief 远端画面尺寸(FB_META 驱动; 未连接时 0×0；按值返回)。
+ *  @note [按值返回 2026-11-25] 原 `void(self, XSize* out)` 出参入口已删除。 */
+XSize XGuiClient_remoteSize(const XGuiClient* self);
 
 /**
  * @brief      远端窗口标题。

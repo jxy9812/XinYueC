@@ -969,10 +969,11 @@ XTimerId XObject_startTimer(XObject* self, uint64_t interval, XTimerType timerTy
 	/* Qt 6.8：毫秒口径 0 合法（"尽快触发"，Qt 实测 startTimer(0)=1）；
 	 * X 调度器以纳秒注册且拒绝 0（XAbstractEventDispatcher.c 的
 	 * `interval == 0` 分支），故 0 毫秒按 1 纳秒下限注册。
-	 * 24 天夹取是 **X 侧防溢出保护**（避免 64 位毫秒×1e6 溢出成纳秒后
-	 * 回绕），仅影响 ≥24 天的间隔——Qt 6.8 的 startTimer 无此夹取
-	 * （qobject.cpp:1873-1899，台账 K-01 订正）。 */
-	const uint64_t maxMs = 24ULL * 60ULL * 60ULL * 1000ULL;
+	 * [2026-11-23 C7] 撤销原「24 天夹取」：Qt 的 int 毫秒入口上限
+	 * 2^31-1 ms（≈24.85 天），chrono 入口无此上限；本 API 收 uint64，
+	 * 只保留**防溢出**上限 UINT64_MAX/1e6（≈584 年），与 Qt「不夹到
+	 * 24 天」口径一致（qobject.cpp:1873-1899，台账 K-01）。 */
+	const uint64_t maxMs = UINT64_MAX / 1000000ULL;
 	if (interval == 0)
 		return XObject_startTimer_ns(self, 1, timerType);
 	if (interval > maxMs)
@@ -1003,8 +1004,16 @@ void XObject_killTimer(XObject* self, XTimerId timerId)
 	 *            return; } }`
 	 * 即**先查归属再注销**：误传 id 不得静默杀掉另一个对象的定时器。
 	 * X 的归属事实在 `XFd::object`（registerTimer 写入，moveToThread 时保持不变），
-	 * 由 `XAbstractEventDispatcher_unregisterTimerForObject` 校验。 */
-	if (timerId == XTIMER_INVALID_ID) return;
+	 * 由 `XAbstractEventDispatcher_unregisterTimerForObject` 校验。
+	 *
+	 * 进门判据与 Qt 逐字同值：Qt 是 `id > Qt::TimerId::Invalid`
+	 * （Invalid = 0，qnamespace.h:1682-1684），即 **0 与负数一律静默忽略**
+	 * ——不打告警、不查表、不调 unregisterTimer。XTimerId = XFd = intptr_t
+	 * （有符号），旧写法 `timerId == XTIMER_INVALID_ID` 只挡 0 ⇒
+	 * killTimer(-1) 会一路走到 unregisterTimerForObject：XFd_type(-1) 虽因
+	 * `fd <= 0` 返回 FREE 而不崩，但要白打一条 "is not valid for object"
+	 * 告警，与 Qt 的静默口径不符。故判据必须是 `<=`（覆盖 0 与全部负 id）。 */
+	if (timerId <= XTIMER_INVALID_ID) return;
 	{
 		XAbstractEventDispatcher* disp = XObject_eventDispatcher(self);
 		/* 悬空调试残留「if (timerId == 1)」已删（staged diff 可证系调试

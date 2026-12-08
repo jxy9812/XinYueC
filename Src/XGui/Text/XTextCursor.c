@@ -42,9 +42,23 @@ static void xtc_formatAssign(XTDCharFormat* dst, const XTDCharFormat* src)
     dst->strikeOut = src->strikeOut;
     dst->superScript = src->superScript;
     dst->subScript = src->subScript;
+    /* [基线六行簇 2026-11-30] 已设位+值随深拷贝走。 */
+    dst->superScriptBaselineSet = src->superScriptBaselineSet;
+    dst->subScriptBaselineSet = src->subScriptBaselineSet;
+    dst->baselineOffsetSet = src->baselineOffsetSet;
+    dst->superScriptBaseline = src->superScriptBaseline;
+    dst->subScriptBaseline = src->subScriptBaseline;
+    dst->baselineOffset = src->baselineOffset;
     dst->fgColor = src->fgColor;
     dst->bgColor = src->bgColor;
     dst->fontPointSize = src->fontPointSize;
+    /* [SP-05 2026-12-05] 上划线 + 字距/词距（值+已设位/类型位随深拷贝走）。 */
+    dst->overline = src->overline;
+    dst->letterSpacingSet = src->letterSpacingSet;
+    dst->letterSpacingAbsolute = src->letterSpacingAbsolute;
+    dst->letterSpacingValue = src->letterSpacingValue;
+    dst->wordSpacingSet = src->wordSpacingSet;
+    dst->wordSpacingValue = src->wordSpacingValue;
 }
 
 /** @brief 单块文本字节长（不含块分隔符；空片段安全）。 */
@@ -340,6 +354,80 @@ int XTextCursor_blockNumber(const XTextCursor* self)
     return bi;
 }
 
+/** @brief 位置 (bi, off) 是否落在块尾分隔符位（定义见下方移动段；
+ *         atBlockEnd 复用之，避免重复判定逻辑）。 */
+static bool xtc_atBlockEndPos(const XTextDocument* doc, int pos, int bi,
+                              int off);
+
+/** @brief 块内字节前缀 [0, off) 的 UTF-16 码元数。
+ *         口径同 XTextDocument_characterCount：XString 内码=XChar(uint16_t)
+ *         码元——ASCII/2/3 字节 UTF-8 = 1 码元，4 字节 = 代理对 2 码元；
+ *         续字节跳过。off 落在码点中部时按「已越过的前导字节」计。 */
+static int xtc_utf16UnitsInBlock(const XTDBlock* blk, int off)
+{
+    int fi;
+    int remain = off;
+    int units = 0;
+    if (!blk || remain <= 0) return 0;
+    for (fi = 0; fi < blk->fragmentCount && remain > 0; ++fi) {
+        const char* t = (blk->fragments[fi].text)
+                            ? XString_toUtf8(blk->fragments[fi].text)
+                            : NULL;
+        int flen = t ? (int)XStrlen(t) : 0;
+        int k;
+        for (k = 0; k < flen && remain > 0; ++k, --remain) {
+            unsigned char c = (unsigned char)t[k];
+            if ((c & 0xC0u) == 0x80u) continue;        /* UTF-8 续字节。 */
+            if (c >= 0xF0u && c < 0xF5u) units += 2;   /* 4 字节→代理对。 */
+            else units += 1;                            /* ASCII/2/3 字节。 */
+        }
+    }
+    return units;
+}
+
+bool XTextCursor_atStart(const XTextCursor* self)
+{
+    if (!self || !self->m_document) return false; /* Qt !d||!d->priv 分支。 */
+    return self->m_position == 0;
+}
+
+bool XTextCursor_atEnd(const XTextCursor* self)
+{
+    if (!self || !self->m_document) return false;
+    return self->m_position == xtc_charCount(self->m_document) - 1;
+}
+
+bool XTextCursor_atBlockStart(const XTextCursor* self)
+{
+    int bi;
+    int off;
+    if (!self || !self->m_document) return false;
+    xtc_posLocate(self->m_document, self->m_position, &bi, &off);
+    return off == 0;
+}
+
+bool XTextCursor_atBlockEnd(const XTextCursor* self)
+{
+    int bi;
+    int off;
+    const XTextDocument* doc;
+    if (!self || !self->m_document) return false;
+    doc = self->m_document;
+    xtc_posLocate(doc, self->m_position, &bi, &off);
+    if (bi < 0 || bi >= doc->m_blockCount) return false;
+    return xtc_atBlockEndPos(doc, self->m_position, bi, off);
+}
+
+int XTextCursor_positionInBlock(const XTextCursor* self)
+{
+    int bi;
+    int off;
+    if (!self || !self->m_document) return 0; /* Qt !d||!d->priv 分支。 */
+    xtc_posLocate(self->m_document, self->m_position, &bi, &off);
+    if (bi < 0 || bi >= self->m_document->m_blockCount) return 0;
+    return xtc_utf16UnitsInBlock(&self->m_document->m_blocks[bi], off);
+}
+
 void XTextCursor_setPosition(XTextCursor* self, int pos, int mode)
 {
     if (!self || !self->m_document) return;
@@ -567,10 +655,16 @@ bool XTextCursor_movePosition(XTextCursor* self, int op, int mode, int n)
             break;
         }
         case (int)XTextCursorMove_Left:
-            /* 逻辑左（visualMovement=false 缺省）：有选区折叠到左端。 */
+            /* 有选区且 MoveAnchor：折叠方向由文档缺省移动风格决定。
+             * 对标 Qt qtextcursor.cpp:386-389：visualMovement ?
+             * qMax(position, anchor) : qMin(position, anchor)。
+             * LTR 下两风格亦有别（本机 offscreen 探针：文本 "abc"、
+             * 选区 pos1→3、Left+MoveAnchor：Logical=1 / Visual=3），
+             * 故不能只在 RTL 分支生效。缺省 Logical 保持原口径。 */
             if (mode == (int)XTextCursorMode_MoveAnchor &&
                 self->m_position != self->m_anchor) {
-                newPosition = (self->m_position < self->m_anchor)
+                bool visual = doc->m_defaultCursorMoveStyle == 1;
+                newPosition = (visual == (self->m_position > self->m_anchor))
                                   ? self->m_position : self->m_anchor;
                 break;
             }
@@ -581,9 +675,14 @@ bool XTextCursor_movePosition(XTextCursor* self, int op, int mode, int n)
                 newPosition = xtc_prevCodepointPos(doc, bi, off);
             break;
         case (int)XTextCursorMove_Right:
+            /* 有选区且 MoveAnchor：折叠方向由文档缺省移动风格决定。
+             * 对标 Qt qtextcursor.cpp:509-512：visualMovement ?
+             * qMin(position, anchor) : qMax(position, anchor)（与 Left 反）。
+             * 缺省 Logical 保持原口径（折叠到右端）。 */
             if (mode == (int)XTextCursorMode_MoveAnchor &&
                 self->m_position != self->m_anchor) {
-                newPosition = (self->m_position > self->m_anchor)
+                bool visual = doc->m_defaultCursorMoveStyle == 1;
+                newPosition = (visual == (self->m_position < self->m_anchor))
                                   ? self->m_position : self->m_anchor;
                 break;
             }
@@ -728,6 +827,60 @@ bool XTextCursor_movePosition(XTextCursor* self, int op, int mode, int n)
                 XTextDocument_setCursorPosition(doc, self->m_position);
             n--;
             continue;
+        }
+        case (int)XTextCursorMove_NextCell:
+        case (int)XTextCursorMove_PreviousCell:
+        case (int)XTextCursorMove_NextRow:
+        case (int)XTextCursorMove_PreviousRow: {
+            /* [B3 表格] qtextcursor.cpp:558-597 的逐条移植：光标须落在表格
+             * 单元格块内（否则 false 不动）；Next/PreviousCell 在**逻辑网格**
+             * 上走一格（行尾折下一行首格 / 行首折上一行末格），Next/PreviousRow
+             * 落相邻行首格；落点 = 目标格 firstPosition（本层承载块块首）。
+             * 本层无合并单元格 ⇒ 跨度恒 1，跳过 Qt 的 columnSpan 与
+             * 「跨行合并格继续推进」循环。 */
+            int tIndex;
+            int row;
+            int column;
+            int targetRow;
+            int targetColumn;
+            int targetBlock;
+            int rows;
+            int columns;
+            bool forward;
+            tIndex = XTextDocument_tableAtBlock(doc, bi, &row, &column);
+            if (tIndex < 0) return false;
+            rows = XTextDocument_tableRows(doc, tIndex);
+            columns = XTextDocument_tableColumns(doc, tIndex);
+            if (rows <= 0 || columns <= 0) return false;
+            forward = (op == (int)XTextCursorMove_NextCell ||
+                       op == (int)XTextCursorMove_NextRow);
+            if (op == (int)XTextCursorMove_NextCell ||
+                op == (int)XTextCursorMove_PreviousCell) {
+                targetRow = row;
+                targetColumn = forward ? column + 1 : column - 1;
+                if (targetColumn >= columns) {
+                    targetColumn = 0;
+                    targetRow = row + 1;
+                } else if (targetColumn < 0) {
+                    targetColumn = columns - 1;
+                    targetRow = row - 1;
+                }
+            } else {
+                /* Qt PreviousRow/NextRow 复用 PreviousCell/NextCell 的循环
+                 * （qtextcursor.cpp:558-597）：NextRow 沿本行推进到行尾折
+                 * 下一行 ⇒ 落 **(row+1, 0)**；PreviousRow 反向沿本行退到
+                 * 行首折上一行 ⇒ 落 **(row-1, columns-1)**（本机 Qt 6.8.0
+                 * 探针：(2,1) PreviousRow ⇒ (1,2)）。 */
+                targetRow = forward ? row + 1 : row - 1;
+                targetColumn = forward ? 0 : columns - 1;
+            }
+            if (targetRow < 0 || targetRow >= rows) return false;
+            targetBlock = XTextDocument_tableCellBlockIndex(
+                doc, tIndex, targetRow, targetColumn);
+            if (targetBlock < 0 || targetBlock >= doc->m_blockCount)
+                return false;
+            newPosition = xtc_blockStart(doc, targetBlock);
+            break;
         }
         default:
             return false;
@@ -1018,6 +1171,9 @@ void XTextCursor_mergeCharFormat(XTextCursor* self, const XTextCharFormat* modif
         XTextDocument_charFormatAt(self->m_document, self->m_position, &base);
         {
             XTextFormat asFmt;
+            /* 栈值先清零（转换入口的未初始化防呆是启发式；交给框架的
+             * 局部结构体一律 memset，见 XTextDocument.c xtd_poolUpsert）。 */
+            XMemset(&asFmt, 0, sizeof(asFmt));
             XTextDocument_charFormatToTextFormat(&asFmt, &base);
             XTextFormat_merge(&asFmt, modifier);
             xtc_formatClear(&self->m_insertFormat);

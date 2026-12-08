@@ -895,19 +895,41 @@ def section_c_e2e():
                             proto.DV_KEY_STATE)},))
 
             # ---- C9 健康表：两条 kind=10/11 在线 ----
-            rr = c.request(proto.CMD_DEVICE_HEALTH, b"", wait=6.0)
-            hdoc = rr[1] if rr else {}
-            found = {}
-            for i in range(int(hdoc.get("devCount", 0) or 0)):
-                kind = hdoc.get("d%d_kind" % i)
-                if kind in (proto.KIND_DOSING_FLOW, proto.KIND_DOSING_VALVE):
-                    found[kind] = {
-                        "name": hdoc.get("d%d_name" % i),
-                        "health": hdoc.get("d%d_health" % i),
-                        "online": hdoc.get("d%d_online" % i),
-                        "addr": hdoc.get("d%d_addr" % i),
-                        "disabled": hdoc.get("d%d_disabled" % i),
-                    }
+            # [采样前拉新 last_ok 2026-12-07] 「数据过期」判据 =
+            # now-last_ok > max(5000, 采集周期×3)（DosingFlowMeter.health，
+            # hsfsrv/devices.py:2204-2211；阈值见 App._dosing_stale_ms，
+            # hsfsrv/app.py:7267-7289）。上面 C4~C8 的阀快照轮询 + 10s 行程
+            # 把同一条 485 总线（事务间隙 200ms + 多从站排队）占满，流量计
+            # 的轮询拍可能已超过 5s 未收口 ⇒ 单次采样会偶发 STALE（实测
+            # health=2/在线）。0x011F 快照在服务端走 read_fresh（现读一次）
+            # ⇒ 不 OK 就先拉新再重查（穷尽 15s 才判失败）。判据不放宽：
+            # 最终 health 仍必须 == HEALTH_OK。
+            deadline = time.time() + 15.0
+            while True:
+                rr = c.request(proto.CMD_DEVICE_HEALTH, b"", wait=6.0)
+                hdoc = rr[1] if rr else {}
+                found = {}
+                for i in range(int(hdoc.get("devCount", 0) or 0)):
+                    kind = hdoc.get("d%d_kind" % i)
+                    if kind in (proto.KIND_DOSING_FLOW,
+                                proto.KIND_DOSING_VALVE):
+                        found[kind] = {
+                            "name": hdoc.get("d%d_name" % i),
+                            "health": hdoc.get("d%d_health" % i),
+                            "online": hdoc.get("d%d_online" % i),
+                            "addr": hdoc.get("d%d_addr" % i),
+                            "disabled": hdoc.get("d%d_disabled" % i),
+                        }
+                both_ok = (
+                    found.get(proto.KIND_DOSING_FLOW, {}).get("health")
+                    == proto.HEALTH_OK
+                    and found.get(proto.KIND_DOSING_VALVE, {}).get("health")
+                    == proto.HEALTH_OK)
+                if both_ok or time.time() >= deadline:
+                    break
+                # 现读一次流量计（read_fresh）拉新 last_ok，再查健康。
+                c.request(proto.CMD_DOSING_FLOW_SNAPSHOT, b"", wait=6.0)
+                time.sleep(0.2)
             check("C9 健康表两条 kind=10/11 且在线正常",
                   proto.KIND_DOSING_FLOW in found
                   and proto.KIND_DOSING_VALVE in found

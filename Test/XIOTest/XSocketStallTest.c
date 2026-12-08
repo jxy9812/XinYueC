@@ -36,6 +36,13 @@
 /* 原始 UDP 套接字：框架的 writeDatagram 拒绝 size<=0 ⇒ 只能用原始套接字
    发 0 长度数据报。winsock2 必须在 windows.h 之前（本文件未含 windows.h）。 */
 #include <winsock2.h>
+#else
+/* POSIX 原始 UDP 套接字（同一用例跨平台；Linux 上无 SOCKET/WSAGetLastError）。 */
+#include <sys/socket.h>
+#include <netinet/in.h>
+#include <arpa/inet.h>
+#include <unistd.h>
+#include <errno.h>
 #endif
 #include "XIODevice_Protected.h"  /* 非虚 XIODevice_bytesAvailable：只看读环本身 */
 #if defined(_WIN32)
@@ -2546,6 +2553,21 @@ static bool sst_bind_address_in_use_reports_error(void)
  * UDP 边界：零长数据报不是 EOF
  * ========================================================================= */
 
+/* 原始套接字跨平台别名（Windows SOCKET vs POSIX fd；错误码来源不同）。 */
+#if defined(_WIN32)
+typedef SOCKET sst_socket_t;
+#define SST_INVALID_SOCKET INVALID_SOCKET
+#define SST_SOCKET_ERROR   SOCKET_ERROR
+#define sstSocketError()   WSAGetLastError()
+#define sstCloseSocket     closesocket
+#else
+typedef int sst_socket_t;
+#define SST_INVALID_SOCKET (-1)
+#define SST_SOCKET_ERROR   (-1)
+#define sstSocketError()   errno
+#define sstCloseSocket     close
+#endif
+
 /**
  * @brief UDP 收到**零长数据报**时，不得把它当成「对端关闭」。
  * @details Qt 口径：`QNativeSocketEngine::nativeRead` 只在 **TCP/SCTP** 上
@@ -2560,7 +2582,7 @@ static bool sst_bind_address_in_use_reports_error(void)
 static bool sst_udp_zero_length_datagram_not_eof(void)
 {
     XUdpSocket* sock = NULL;
-    SOCKET raw = INVALID_SOCKET;
+    sst_socket_t raw = SST_INVALID_SOCKET;
     struct sockaddr_in dst;
     uint16_t port;
     uint64_t start;
@@ -2592,8 +2614,8 @@ static bool sst_udp_zero_length_datagram_not_eof(void)
 
     /* 原始套接字发一个 **0 长度**的 UDP 数据报。 */
     raw = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
-    if (raw == INVALID_SOCKET) {
-        XPrintf("  [失败] 建原始 UDP 套接字失败（err=%d）\n", WSAGetLastError());
+    if (raw == SST_INVALID_SOCKET) {
+        XPrintf("  [失败] 建原始 UDP 套接字失败（err=%d）\n", sstSocketError());
         XUdpSocket_abort((XAbstractSocket*)sock);
         XClassDelete((XClass*)sock);
         return false;
@@ -2602,14 +2624,14 @@ static bool sst_udp_zero_length_datagram_not_eof(void)
     dst.sin_family = AF_INET;
     dst.sin_port = htons(port);
     dst.sin_addr.s_addr = htonl(0x7F000001);   /* 127.0.0.1 */
-    if (sendto(raw, "", 0, 0, (struct sockaddr*)&dst, sizeof(dst)) == SOCKET_ERROR) {
-        XPrintf("  [失败] 发 0 长度数据报失败（err=%d）\n", WSAGetLastError());
-        closesocket(raw);
+    if (sendto(raw, "", 0, 0, (struct sockaddr*)&dst, sizeof(dst)) == SST_SOCKET_ERROR) {
+        XPrintf("  [失败] 发 0 长度数据报失败（err=%d）\n", sstSocketError());
+        sstCloseSocket(raw);
         XUdpSocket_abort((XAbstractSocket*)sock);
         XClassDelete((XClass*)sock);
         return false;
     }
-    closesocket(raw);
+    sstCloseSocket(raw);
 
     /* 抽事件：让这个空数据报被后端读到。 */
     start = XDateTime_currentMSecsSinceEpoch();
@@ -2948,6 +2970,7 @@ static bool sst_fault_injector_selfcheck(void)
  *           同一框架函数与 Win32 PEEK 实现）；调用方 0 字节事件的 m_osFd 填充
  *           另有 `m_osFd <= 0` 守卫（2026-11-04 stdin PEEK 实锅）。
  *           本用例不依赖竞态，三后端构建下行为一致。 */
+#if defined(_WIN32)
 static bool sst_peer_really_closed_semantics(void)
 {
     XTcpServer* server = NULL;
@@ -3050,6 +3073,17 @@ static bool sst_peer_really_closed_semantics(void)
     SST_PASS("假 EOF 复核语义表：四状态全部符合");
     return true;
 }
+#else
+static bool sst_peer_really_closed_semantics(void)
+{
+    /* 非 Windows：`XAbstractNetIoRing_platformPeerReallyClosed` 仅 Win32
+     * 后端提供（Drive/windows/Core/XNetIoRingWin32.c:1164），POSIX/嵌入式
+     * 后端无对应实现 ⇒ 本用例按平台闸跳过（与本文件既有
+     * sst_fault_injector_selfcheck 的非 Windows 分支同款口径）。 */
+    SST_PASS("假EOF复核语义表（非 Windows，跳过）");
+    return true;
+}
+#endif
 
 int XSocketStallTest_run(void)
 {

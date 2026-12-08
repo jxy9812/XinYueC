@@ -383,6 +383,18 @@ bool XDeviceCan_platformRemoveFilter(void* platform, uint32_t filterId)
     return true;
 }
 
+void XDeviceCan_platformClearFilters(void* platform)
+{
+    struct XDeviceCanPlatform* plat = (struct XDeviceCanPlatform*)platform;
+    /* 清空过滤表后重新应用：count=0 时 posix_apply_filters 下发 NULL/0，
+     * 与 SocketCAN「删除全部过滤器 = 不再过滤」口径一致（同 RemoveFilter 的
+     * 逐条删除路径）。头文件 XDeviceCan.h:539 已声明；Windows/Unsupported
+     * 后端均已实现，Linux 侧此前漏实现导致合并后链接失败。 */
+    if (!plat) return;
+    plat->m_filterCount = 0u;
+    posix_apply_filters(plat);
+}
+
 /* ==========================================================================
  * 状态 / 能力 / 恢复
  * ========================================================================== */

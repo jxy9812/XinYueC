@@ -13,12 +13,15 @@
  *  - 信号断言：XDialog族经 XObject_event_base 直发合成键盘事件（与真实
  *    输入同路径）或 XAbstractButton_click 程序化点击（clicked→角色信号
  *    链路），直发型信号按头文件注明"手动触发供测试"口径直调信号函数；
- *  - 无头语义：控件不 show 也可调绝大多数 API；全程不调用 exec() 与
+ *  - 无头语义：控件不 show 也可调绝大多数 API；不调用 exec() 与
  *    information/warning/critical/question/about/getText/getInt/
- *    getDouble/getItem/getOpenFileName/getSaveFileName/getColor 等静态
- *    便捷函数——demo 以 --apitest 运行时存在 XCoreApplication 实例，这
- *    些入口会进入模态事件循环阻塞测试进程（见 XDialog_exec 的
- *    WaitForMoreEvents 循环与 XInputDialog.h @note）；
+ *    getDouble/getItem/getColor 等静态便捷函数——demo 以 --apitest 运行时
+ *    存在 XCoreApplication 实例，这些入口会进入模态事件循环阻塞测试进程
+ *    （见 XDialog_exec 的 WaitForMoreEvents 循环与 XInputDialog.h @note）；
+ *    **唯一例外**：XFileDialog 静态入口「取消保留出参」契约（5b 小节）
+ *    必须走真实模态 exec 才能观察 GUI 路径，故用 30ms 定时器在 exec 帧内
+ *    改选过滤器 + 点取消，并挂 3s 兜底 reject——无人工输入、收口失效时
+ *    判失败而非挂死；
  *  - 视觉边界：只断言 API 状态与几何/可见性事实，渲染效果由主线亲验。
  *
  * 【Qt 对齐偏差备忘（详见各断言注释与提交 notes）】
@@ -52,6 +55,8 @@
 #include "XObject.h"
 #include "XEvent.h"
 #include "XVarList.h"
+#include "XCoreApplication.h" /* 静态入口 GUI 取消用例：收尾排空 DeferredDelete。 */
+#include "XThreadData.h"      /* 静态入口 GUI 取消用例：复位宿主遗留 quit 标记。 */
 
 /* 容器头自带 X*_ON 内部门禁，无条件包含安全。 */
 #include "XString.h"
@@ -67,6 +72,9 @@
 #endif
 #if XWIDGET_ON && XABSTRACTBUTTON_ON
 #include "XAbstractButton.h"
+#endif
+#if XWIDGET_ON && XCOMBOBOX_ON
+#include "XComboBox.h" /* 静态入口 GUI 取消用例：模态框内过滤器下拉（findChild 目标）。 */
 #endif
 #if XWIDGET_ON && XABSTRACTBUTTON_ON && XPUSHBUTTON_ON
 #include "XPushButton.h"
@@ -429,6 +437,163 @@ static bool dlg_list_at_eq(const XStringList* list, int i, const char* want)
     e = (XString*)XStringList_at_base((const XVector*)list, (int64_t)i);
     return e && (strcmp(xapi_u8(e), want) == 0);
 }
+
+/* ==================== 静态入口 GUI 取消出参驱动 ====================
+ * [2026-11-29 file-dialog 波] Qt 6.8 静态便捷入口只在 Accepted 写
+ * `QString *selectedFilter`（qfiledialog.cpp:2146-2148 getOpenFileUrl /
+ * :2258-2260 getOpenFileUrls / :2489-2491 getSaveFileUrl 的赋值全在
+ * `if (execResult == QDialog::Accepted)` 内）⇒ **取消时调用方传入值原样
+ * 保留**。X 侧对应 `int* selectedFilterIndex`；本驱动在 exec 阻塞帧内
+ * 用定时器找到当前模态 XFileDialog（XApplication_activeModalWidget），
+ * 改选第二条过滤器后点取消钮收口，令断言可无人工参与地验证该契约。
+ * 3s 兜底 reject 防挂死（收口失效时用例判失败而不是挂住进程）。
+ * 宿主前提：本驱动只在有 XGuiApplication 的 GUI 宿主成立（demo
+ * --apitest）；qt-align 无头宿主进不了 GUI 模态路径，由
+ * XFileDialogAlignTest.c 的 staticStubFilterIndexConvention 锁桩约定，
+ * 并在该文件登记本项（无头无法自动化，GUI 宿主由本用例兑现）。 */
+#if XAPPLICATION_ON && XGUIAPPLICATION_ON && XCOMBOBOX_ON && \
+    XABSTRACTBUTTON_ON && XFILE_ON && XDIR_ON
+
+XCLASS_DEFINE_BEGING(DlgFdCancelDriver)
+XCLASS_DEFINE_EXTEND_END(DlgFdCancelDriver, XObject)
+
+/** @brief 静态入口取消驱动状态（定时器在 exec 事件循环内推进）。 */
+typedef struct DlgFdCancelDriver
+{
+    XObject m_base;        /**< 基类；必须是第一个成员。 */
+    XTimerId m_tickId;     /**< 30ms：改选过滤器 → 点取消。 */
+    XTimerId m_backstopId; /**< 3000ms：兜底 reject（防挂死）。 */
+    bool m_switched;       /**< 已在模态框内改选到第二条过滤器。 */
+    bool m_cancelled;      /**< 取消钮 clicked 已触发（非兜底收口）。 */
+    int m_backstopHits;    /**< 兜底命中次数（期望 0）。 */
+} DlgFdCancelDriver;
+
+static void VDlgFdCancelDriver_timerEvent(XObject* self, XTimerEvent* event)
+{
+    DlgFdCancelDriver* d = (DlgFdCancelDriver*)self;
+    XTimerId id = XTimerEvent_timerId(event);
+    XWidget* modal;
+    XEvent_accept((XEvent*)event);
+    if (!d) return;
+    if (id == d->m_backstopId) {
+        ++d->m_backstopHits;
+        modal = XApplication_activeModalWidget();
+        if (modal) XDialog_reject((XDialog*)modal);
+        return;
+    }
+    if (id != d->m_tickId) return;
+    modal = XApplication_activeModalWidget();
+    if (!modal) return; /* exec 尚未 show 到置模态：下一拍再试。 */
+    if (!d->m_switched) {
+        /* 改选第二条过滤器（与用户在下拉里改选走同一入口）；
+         * 选中结果当场取回，证明「取消前的过滤器确实变了」——若取消
+         * 路径仍写出参，写出的会是 1 而不是调用方哨兵值。 */
+        XString* second = XString_create_utf8("All (*)");
+        if (second) {
+            XFileDialog_selectNameFilter((XFileDialog*)modal, second);
+            XClassDelete((XClass*)second);
+        }
+        d->m_switched = dlg_str_eq_take(
+            XFileDialog_selectedNameFilter((XFileDialog*)modal), "All (*)");
+        return;
+    }
+    {
+        XString name;
+        XWidget* cancel;
+        XString_init(&name);
+        XString_assign_utf8(&name, "qt_file_dialog_cancel");
+        cancel = (XWidget*)XObject_findChild(
+            (XObject*)modal, &name, XFindChildOption_ChildrenRecursively);
+        XClassDeinit((XClass*)&name);
+        if (cancel) {
+            XAbstractButton_click((XAbstractButton*)cancel);
+            d->m_cancelled = true;
+        }
+    }
+}
+
+static XVtable* DlgFdCancelDriver_class_init(void)
+{
+    XVTABLE_INIT_DEFAULT(DlgFdCancelDriver)
+    XVTABLE_INHERIT_XCLASS(XObject);
+    XVTABLE_OVERLOAD_DEFAULT(EXObject_TimerEvent,
+                             VDlgFdCancelDriver_timerEvent);
+    return XVTABLE_DEFAULT;
+}
+
+static DlgFdCancelDriver* DlgFdCancelDriver_create(void)
+{
+    DlgFdCancelDriver* d = (DlgFdCancelDriver*)XMemory_malloc(
+        sizeof(DlgFdCancelDriver), XCLASS_DEFAULT_MEMORY_TYPE);
+    if (!d) return NULL;
+    XObject_init(&d->m_base);
+    XClassGetVtable(d) = DlgFdCancelDriver_class_init();
+    Set_Class_Memory(d, XCLASS_DEFAULT_MEMORY_TYPE);
+    Set_Class_IsHeap(d, true);
+    d->m_tickId = XTIMER_INVALID_ID;
+    d->m_backstopId = XTIMER_INVALID_ID;
+    d->m_switched = false;
+    d->m_cancelled = false;
+    d->m_backstopHits = 0;
+    return d;
+}
+
+/** @brief 清掉 apitest 宿主遗留的 quit 标记（等价 QCoreApplication::exec
+ *         启动时的 quitNow 复位）。
+ *  @details apitest 宿主没有主事件循环；本套件前序用例 show→close 顶层
+ *  对话框会触发 XGuiApplication 的 lastWindowClosed → quit。Qt 6.8 的
+ *  `QCoreApplication::exit()`/`quit()` 即使在无循环时也置
+ *  `QThreadData::quitNow`（qcoreapplication.cpp），而 QDialog::exec 的
+ *  QEventLoop 入口见 quitNow 即返回 -1（本库 xdlg_execShouldFinish 同
+ *  口径，XDialog.c:1362）⇒ 之后的模态 exec 全部首帧秒退、定时器驱动器
+ *  根本不运行（实测 5b 三项均以 m_switched=false 收 3s 兜底）。
+ *  真实 GUI 宿主有常驻主窗 ⇒ 不会触发 lastWindowClosed；本用例要兑现
+ *  GUI 路径的取消出参契约，故在进模态前复位该标记——与
+ *  QCoreApplication::exec 启动时的 `threadData->quitNow = false`
+ *  （qcoreapplication.cpp:1516；本库 XCoreApplication exec 入口
+ *  XCoreApplication.c:454/466/496 同款）一致，属**宿主夹具复位**，
+ *  不改产品模态语义（Qt qeventloop.cpp:136 的 `if (threadData->quitNow)
+ *  return -1;` 保证 quit 之后新开的 exec 同样秒退）。 */
+static void dlgFdClearStaleQuit(void)
+{
+    XThreadData* data = XThreadData_current();
+    if (data) data->m_quitNow = false;
+}
+
+/** @brief 起驱动（30ms 改选→取消 / 3000ms 兜底 reject）。
+ *  @note 定时器起不来时返回 NULL（调用方**不得**再进 exec，否则无收口
+ *        来源会挂死测试进程——失败按断言记，不冒险弹窗）。 */
+static DlgFdCancelDriver* dlgFdCancelBegin(void)
+{
+    DlgFdCancelDriver* d = NULL;
+    /* 宿主夹具复位必须先于 exec：见函数注（launch 前清 quitNow）。 */
+    dlgFdClearStaleQuit();
+    d = DlgFdCancelDriver_create();
+    if (!d) return NULL;
+    d->m_tickId = XObject_startTimer((XObject*)d, 30, XTimerType_CoarseTimer);
+    d->m_backstopId = XObject_startTimer((XObject*)d, 3000,
+                                         XTimerType_CoarseTimer);
+    if (d->m_tickId == XTIMER_INVALID_ID ||
+        d->m_backstopId == XTIMER_INVALID_ID) {
+        XObject_killTimer((XObject*)d, d->m_tickId);
+        XObject_killTimer((XObject*)d, d->m_backstopId);
+        XClassDelete((XClass*)d);
+        return NULL;
+    }
+    return d;
+}
+
+/** @brief 停驱动；返回其统计（借用指针在返回前已释放，统计按值拷出）。 */
+static void dlgFdCancelEnd(DlgFdCancelDriver* d)
+{
+    if (!d) return;
+    XObject_killTimer((XObject*)d, d->m_tickId);
+    XObject_killTimer((XObject*)d, d->m_backstopId);
+    XClassDelete((XClass*)d);
+}
+
+#endif /* XAPPLICATION_ON && XGUIAPPLICATION_ON && XCOMBOBOX_ON &&
+          XABSTRACTBUTTON_ON && XFILE_ON && XDIR_ON */
 
 #endif /* XWIDGET_ON && XDIALOG_ON */
 
@@ -1275,8 +1440,8 @@ int xapi_dialogs_run(void)
     /* ================================================================
      * 5. XFileDialog（对标 QFileDialog）：fileMode/acceptMode/过滤器/
      *    目录/选中文件/选项/标签/MIME/历史/协议。
-     *    注：getOpenFileName 等静态便捷函数有应用实例即阻塞 exec，无头
-     *    测试不调用。
+     *    注：getOpenFileName 等静态便捷函数有应用实例即阻塞 exec，本小节
+     *    不调用（静态路径取消出参契约由 5b 小节用定时器驱动兑现）。
      * ================================================================ */
     {
         XFileDialog* file = XFileDialog_create(NULL, 0);
@@ -1317,9 +1482,17 @@ int xapi_dialogs_run(void)
                         "默认 viewMode==Detail(0)（对标 QFileDialog 默认详细信息视图）");
             XAPI_EXPECT(XFileDialog_options(file) == 0,
                         "默认 options==0（对标 QFileDialog 默认无选项位）");
-            XAPI_EXPECT(dlg_str_eq_take(XFileDialog_directory(file), "") &&
-                        dlg_str_eq_take(XFileDialog_defaultSuffix(file), ""),
-                        "默认 directory/defaultSuffix 空串（对标 QFileDialog 初始无目录/后缀）");
+            {
+                XString* defDir = XFileDialog_directory(file);
+                const char* defDirU8 = defDir ? XString_toUtf8(defDir) : NULL;
+                /* Qt QFileDialogArgs 缺省把空 URL 落为 lastVisited/currentPath
+                 * （qfiledialog.cpp:2628-2642）⇒ 构造后 directory() 非空；
+                 * 本仓无 lastVisited ⇒ cwd（2026-11-27 T 批复核订正）。 */
+                XAPI_EXPECT(defDirU8 != NULL && defDirU8[0] != '\0' &&
+                            dlg_str_eq_take(XFileDialog_defaultSuffix(file), ""),
+                            "默认 directory=cwd（Qt 口径）/defaultSuffix 空串");
+                if (defDir) XClassDelete((XClass*)defDir);
+            }
 
             /* ---- 模式往返 ---- */
             XFileDialog_setFileMode(file, XFileDialog_ExistingFiles);
@@ -1467,8 +1640,11 @@ int xapi_dialogs_run(void)
                 XFileDialog_setHistory(file, history);
                 XClassDelete((XClass*)history);
                 got = XFileDialog_history(file);
-                XAPI_EXPECT(dlg_list_count(got) == 1,
-                            "setHistory→history 单元素回读（对标 QFileDialog::setHistory/history）");
+                /* history() = 存储历史 + 当前根目录（qfiledialog.cpp:
+                 * 1892-1903）：本对话框此前 setDirectory("doc")，故在
+                 * ["/tmp"] 之后追加 "doc" ⇒ 2 条（2026-11-27 T 批复核）。 */
+                XAPI_EXPECT(dlg_list_count(got) == 2,
+                            "setHistory→history 含当前根目录（存储 1 + 目录 1）");
                 if (got) XClassDelete((XClass*)got);
                 got = XFileDialog_sidebarUrls(file);
                 XAPI_EXPECT(got != NULL && dlg_list_count(got) == 0,
@@ -1532,11 +1708,18 @@ int xapi_dialogs_run(void)
             }
 #endif
 
-            /* ---- 图标提供者/代理（不透明借用承载） ---- */
-            XFileDialog_setIconProvider(file, (void*)(intptr_t)0x1);
-            XAPI_EXPECT(XFileDialog_iconProvider(file) == (void*)(intptr_t)0x1,
-                        "setIconProvider/iconProvider 借用回读（对标 QFileDialog::setIconProvider；类型不映射仅记录）");
-            XFileDialog_setIconProvider(file, NULL);
+            /* ---- 图标提供者/代理（U 批起 iconProvider 为强类型，必须是真对象） ---- */
+            {
+                XAbstractFileIconProvider* prov = XAbstractFileIconProvider_create();
+                XAPI_EXPECT(prov != NULL, "XAbstractFileIconProvider_create 可用");
+                XFileDialog_setIconProvider(file, prov);
+                XAPI_EXPECT(XFileDialog_iconProvider(file) == prov,
+                            "setIconProvider/iconProvider 借用回读（保留同一指针）");
+                XFileDialog_setIconProvider(file, NULL);
+                XAPI_EXPECT(XFileDialog_iconProvider(file) == NULL,
+                            "setIconProvider(NULL) 清除（借用不释放）");
+                if (prov) XClassDelete((XClass*)prov);
+            }
             XFileDialog_setItemDelegate(file, (void*)(intptr_t)0x2);
             XAPI_EXPECT(XFileDialog_itemDelegate(file) == (void*)(intptr_t)0x2,
                         "setItemDelegate/itemDelegate 回读（对标 QFileDialog::setItemDelegate）");
@@ -1692,6 +1875,108 @@ int xapi_dialogs_run(void)
             XClassDelete(file);
         }
     }
+
+    /* ================================================================
+     * 5b. XFileDialog 静态入口「取消保留出参」GUI 交互（Qt 6.8 语义）
+     *     qfiledialog.cpp:2146-2148 / :2258-2260 / :2489-2491：静态入口
+     *     只在 `execResult == QDialog::Accepted` 内写 `*selectedFilter`
+     *     ⇒ 取消时调用方传入值必须原样保留。本族在 GUI 宿主（demo
+     *     --apitest，有 XGuiApplication）内用定时器驱动真实模态框：
+     *     改选第二条过滤器 → 点取消 → 断言出参仍是调用方哨兵值。
+     *     无头 qt-align 宿主进不了 GUI 模态路径（xff_guiReady 假 ⇒ 桩
+     *     路径），该侧由 XFileDialogAlignTest.c 的
+     *     staticStubFilterIndexConvention 锁桩约定，并在该文件段首登记
+     *     本项（无头无法自动化，GUI 宿主由本用例兑现）。
+     * ================================================================ */
+#if XAPPLICATION_ON && XGUIAPPLICATION_ON && XCOMBOBOX_ON && \
+    XABSTRACTBUTTON_ON && XFILE_ON && XDIR_ON
+    {
+        XString* filters = XString_create_utf8("Text (*.txt);;All (*)");
+        XString* initial = XString_create_utf8("Text (*.txt)");
+        if (!filters || !initial) {
+            XAPI_EXPECT(0, "GUI 取消用例夹具创建成功");
+        } else {
+            /* ① getOpenFileName_3（单选打开公共体）。 */
+            {
+                DlgFdCancelDriver* drv = dlgFdCancelBegin();
+                if (!drv) {
+                    XAPI_EXPECT(0, "GUI 取消①：取消驱动（定时器）创建成功"
+                                   "——驱动缺失不得进 exec（无收口来源）");
+                } else {
+                    XString* out = NULL;
+                    int outIndex = 7; /* 调用方传入值（哨兵：被改写即回归）。 */
+                    out = XFileDialog_getOpenFileName_3(NULL, NULL, NULL,
+                                                        filters, initial,
+                                                        &outIndex, NULL);
+                    XAPI_EXPECT(out != NULL &&
+                                    XString_isEmpty_base((XContainer*)out),
+                                "GUI 取消①：静态 getOpenFileName_3 返回空串");
+                    XAPI_EXPECT(outIndex == 7,
+                                "GUI 取消①：*selectedFilterIndex 保持调用方传入值 7（Qt 6.8 只在 Accepted 写出；qfiledialog.cpp:2146-2148）");
+                    XAPI_EXPECT(drv->m_switched,
+                                "GUI 取消①：取消前过滤器已改选为 All (*)（若取消路径仍写值，出参会是 1 而非 7）");
+                    XAPI_EXPECT(drv->m_cancelled && drv->m_backstopHits == 0,
+                                "GUI 取消①：经取消钮 clicked 收口（非 3s 兜底 reject）");
+                    if (out) XClassDelete((XClass*)out);
+                    dlgFdCancelEnd(drv);
+                }
+            }
+            /* ② getOpenFileNames_3（多选公共体，qfiledialog.cpp:2258-2260）。 */
+            {
+                DlgFdCancelDriver* drv = dlgFdCancelBegin();
+                if (!drv) {
+                    XAPI_EXPECT(0, "GUI 取消②：取消驱动（定时器）创建成功");
+                } else {
+                    XStringList* out = NULL;
+                    int outIndex = 7;
+                    out = XFileDialog_getOpenFileNames_3(NULL, NULL, NULL,
+                                                         filters, initial,
+                                                         &outIndex, NULL);
+                    XAPI_EXPECT(out != NULL &&
+                                    XStringList_size_base(
+                                        (const XContainer*)out) == 0,
+                                "GUI 取消②：静态 getOpenFileNames_3 返回空列表");
+                    XAPI_EXPECT(outIndex == 7,
+                                "GUI 取消②：*selectedFilterIndex 保持调用方传入值 7（qfiledialog.cpp:2258-2260）");
+                    XAPI_EXPECT(drv->m_switched && drv->m_cancelled &&
+                                    drv->m_backstopHits == 0,
+                                "GUI 取消②：改选过滤器后经取消钮正常收口");
+                    if (out) XClassDelete((XClass*)out);
+                    dlgFdCancelEnd(drv);
+                }
+            }
+            /* ③ getSaveFileName_3（保存公共体，qfiledialog.cpp:2489-2491）。 */
+            {
+                DlgFdCancelDriver* drv = dlgFdCancelBegin();
+                if (!drv) {
+                    XAPI_EXPECT(0, "GUI 取消③：取消驱动（定时器）创建成功");
+                } else {
+                    XString* out = NULL;
+                    int outIndex = 7;
+                    out = XFileDialog_getSaveFileName_3(NULL, NULL, NULL,
+                                                        filters, initial, 0,
+                                                        &outIndex, NULL);
+                    XAPI_EXPECT(out != NULL &&
+                                    XString_isEmpty_base((XContainer*)out),
+                                "GUI 取消③：静态 getSaveFileName_3 返回空串");
+                    XAPI_EXPECT(outIndex == 7,
+                                "GUI 取消③：*selectedFilterIndex 保持调用方传入值 7（qfiledialog.cpp:2489-2491）");
+                    XAPI_EXPECT(drv->m_switched && drv->m_cancelled &&
+                                    drv->m_backstopHits == 0,
+                                "GUI 取消③：改选过滤器后经取消钮正常收口");
+                    if (out) XClassDelete((XClass*)out);
+                    dlgFdCancelEnd(drv);
+                }
+            }
+            /* 静态路径 teardown 走 deleteLater：排空 DeferredDelete 再
+             * 继续后续小节（与 qt-align 运行器同纪律，防延迟析构串场）。 */
+            XCoreApplication_sendPostedEvents(NULL,
+                                              XEVENT_TYPE_DEFERRED_DELETE);
+        }
+        if (filters) XClassDelete((XClass*)filters);
+        if (initial) XClassDelete((XClass*)initial);
+    }
+#endif /* 静态入口取消出参 GUI 交互 */
 
     /* ================================================================
      * 6. XColorDialog（对标 QColorDialog）：当前色/选中色/选项/自定义与
@@ -1942,7 +2227,9 @@ int xapi_dialogs_run(void)
             XAPI_EXPECT(!XWidget_isVisible((XWidget*)pd),
                         "autoClose=true 时 reset() 隐藏对话框（对标 Qt reset 在 autoClose 时 hide）");
 
-            /* ---- cancel：canceled 信号 + wasCanceled + 复位 + 强制隐藏 ---- */
+            /* ---- cancel()：**不发信号**（Qt qprogressdialog.cpp:580-587：
+             *      cancel 只做 forceHide/reset/cancellationFlag），置
+             *      wasCanceled + 复位 + 强制隐藏 ---- */
             XObject_connect((XObject*)pd,
                               XSignal(XProgressDialog_canceled_signal),
                               (XObject*)pd, dlg_canceledSlot,
@@ -1951,11 +2238,32 @@ int xapi_dialogs_run(void)
             XWidget_show((XWidget*)pd);
             XProgressDialog_cancel(pd);
             XAPI_EXPECT(XProgressDialog_wasCanceled(pd) &&
-                        g_dlgSig.canceled == 1 &&
+                        g_dlgSig.canceled == 0 &&
                         XProgressDialog_value(pd) == -1,
-                        "cancel() 置 wasCanceled、发射 canceled() 并复位到 minimum-1（对标 QProgressDialog::cancel：emit canceled 后 reset）");
+                        "cancel() 置 wasCanceled 并复位到 minimum-1，且**不发射 canceled()**（对齐 QProgressDialog::cancel，信号只由按钮/快捷键发）");
             XAPI_EXPECT(!XWidget_isVisible((XWidget*)pd),
                         "cancel() 无条件隐藏（对标 Qt 取消时 forceHide，即使 autoClose=false）");
+
+            /* ---- 取消按钮点击：clicked → canceled() → cancel() ----
+             * Qt 构造期 connect(d->cancel, clicked, this, canceled) +
+             * connect(canceled, cancel())（qprogressdialog.cpp:80/373）。 */
+            {
+                XPushButton* cb = XPushButton_create(NULL, 0);
+                XAPI_EXPECT(cb != NULL, "自定义取消按钮构造");
+                if (cb) {
+                    XProgressDialog_setCancelButton(pd, cb);
+                    dlg_sig_reset();
+                    XProgressDialog_setValue(pd, 30);
+                    XWidget_show((XWidget*)pd);
+                    XAbstractButton_click((XAbstractButton*)cb);
+                    XAPI_EXPECT(g_dlgSig.canceled == 1 &&
+                                XProgressDialog_wasCanceled(pd) &&
+                                XProgressDialog_value(pd) == -1,
+                                "取消按钮点击发一次 canceled() 并收口 cancel()（点击链路对齐 Qt）");
+                    XAPI_EXPECT(!XWidget_isVisible((XWidget*)pd),
+                                "取消按钮点击后对话框隐藏");
+                }
+            }
 
             /* ---- init_full 完整构造（栈实例，避免对已构造堆对象二次
              *      init；对标 QProgressDialog 完整参构造） ---- */
@@ -2205,12 +2513,14 @@ int xapi_dialogs_run(void)
                     XWizard_setButton(wiz, XWizardButton_CommitButton, custom);
                     XAPI_EXPECT(XWizard_button(wiz,
                                                XWizardButton_CommitButton) == custom,
-                                "setButton 登记 Commit 槽后 button 反查（对标 QWizard::setButton/button；本库为借用承载）");
+                                "setButton 登记 Commit 槽后 button 反查（对标 QWizard::setButton/button）");
+                    /* [C5] Qt 接管语义：setButton(NULL) 会 delete 旧登记按钮并
+                     * ensureButton 重建预建按钮 ⇒ 旧按钮不再归调用方，不能手工释放
+                     * （指针地址可能被新按钮复用）。 */
                     XWizard_setButton(wiz, XWizardButton_CommitButton, NULL);
                     XAPI_EXPECT(XWizard_button(wiz,
                                                XWizardButton_CommitButton) != NULL,
-                                "setButton(NULL) 恢复预建内建按钮（qwizard.cpp:661-664 构造即 ensureButton）");
-                    XClassDelete((XWidget*)custom);
+                                "setButton(NULL) 重建内建按钮（对齐 qwizard.cpp:2710-2711 ensureButton）");
                 }
                 {
                     struct XAbstractButton* nextBtn =
@@ -2258,14 +2568,22 @@ int xapi_dialogs_run(void)
                             "addPage×3 后 pageCount==3 且 page(1) 反查（对标 QWizard::pageCount/page）");
                 XAPI_EXPECT(XWizardPage_wizard(p1) == wiz,
                             "addPage 后页 wizard()==向导（对标 QWizardPage::wizard 登记归属）");
+                XAPI_EXPECT(XWizard_currentId(wiz) == -1 &&
+                            XWizard_currentPage(wiz) == NULL &&
+                            !XWizard_hasVisitedPage(wiz, 0) &&
+                            !p0->m_initialized,
+                            "addPage 不进入页面（对齐 Qt：show 前 currentId==-1、页未初始化/未访问）");
+                /* [2026-11-23 C4] 首显（restart 等价）才进入起始页。 */
+                XWizard_restart(wiz);
                 XAPI_EXPECT(XWizard_currentId(wiz) == 0 &&
                             XWizard_currentPage(wiz) == p0 &&
                             XWizard_hasVisitedPage(wiz, 0),
-                            "首页挂载即进入：currentId==0 且已访问（本库 addPage 首页立即显示并标记访问）");
+                            "首显进入起始页：currentId==0 且已访问（对齐 QWizard::setVisible→restart）");
                 XAPI_EXPECT(p0->m_initialized,
-                            "首页挂载即触发 initializePage（对标 QWizard showEvent 首进触发 initializePage；经公开结构字段观察）");
+                            "首显进入触发 initializePage（对标 QWizard showEvent 首进触发 initializePage；经公开结构字段观察）");
                 XAPI_EXPECT(g_dlgSig.pageAdded == 3,
                             "pageAdded(index) 发射三次（对标 QWizard::pageAdded，Qt 6.5+ 信号）");
+                g_dlgSig.currentIdChanged = 0;
                 XWizard_setCurrentId(wiz, 1);
                 XAPI_EXPECT(XWizard_currentId(wiz) == 1 &&
                             g_dlgSig.currentIdChanged == 1 &&
@@ -2375,15 +2693,21 @@ int xapi_dialogs_run(void)
                                 "setPixmap_2/pixmap 横幅路径回读（对标 QWizard::setPixmap/pixmap）");
                 }
                 {
-                    XWidget side;
-                    XWidget_init(&side, NULL, 0);
-                    XWizard_setSideWidget(wiz, &side);
-                    XAPI_EXPECT(XWizard_sideWidget(wiz) == &side,
-                                "setSideWidget 借用回读（对标 QWizard::setSideWidget）");
+                    /* 2026-11-23 C8b：setSideWidget 为 Qt **所有权转移**
+                     * 语义（reparent 到向导、向导析构删除），故侧件必须
+                     * 堆分配；置 NULL 只隐藏旧件、所有权仍归向导。 */
+                    XWidget* side = XWidget_create(NULL, 0);
+                    XAPI_EXPECT(side != NULL,
+                                "setSideWidget 侧件构造成功");
+                    XWizard_setSideWidget(wiz, side);
+                    XAPI_EXPECT(XWizard_sideWidget(wiz) == side,
+                                "setSideWidget 接管回读（对标 QWizard::setSideWidget）");
+                    XAPI_EXPECT(XWidget_parentWidget(side) == (XWidget*)wiz,
+                                "setSideWidget 侧件 reparent 到向导（Qt 拥有）");
                     XWizard_setSideWidget(wiz, NULL);
                     XAPI_EXPECT(XWizard_sideWidget(wiz) == NULL,
-                                "setSideWidget(NULL) 清除（借用方自持生命周期）");
-                    XClassDeinit(&side);
+                                "setSideWidget(NULL) 清除查询指针（旧侧件仍由向导拥有）");
+                    /* 不手工释放：所有权已归向导，随向导析构删除。 */
                 }
                 XAPI_EXPECT(XWizard_titleFormat(wiz) == 2 &&
                             XWizard_subTitleFormat(wiz) == 2,
@@ -2486,9 +2810,10 @@ int xapi_dialogs_run(void)
     /* ================================================================
      * 9. XErrorMessage（对标 QErrorMessage）：消息弹出/类型维度/
      *    "不再显示" 抑制记忆链。
-     *    注：静态 qtHandler() 依赖 qInstallMessageHandler 消息处理器
-     *    安装设施，框架无对应物未提供（XErrorMessage.h 注明）——无
-     *    可断言面。
+     *    注：静态 qtHandler() 依赖的 qInstallMessageHandler 消息处理器
+     *    安装设施已由 XCore XMessageHandler 提供（契约锁在
+     *    Test/QtAlign/XMessageHandlerAlignTest.c）；本文件只覆盖上述
+     *    基础入口，qtHandler 不在此重复断言。
      * ================================================================ */
     {
         XErrorMessage* em = XErrorMessage_create(NULL, 0);

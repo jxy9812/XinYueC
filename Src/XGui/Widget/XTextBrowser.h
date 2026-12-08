@@ -4,9 +4,11 @@
  *             核心公共 API）。
  * @details    继承 XTextEdit（对标 QTextBrowser 继承 QTextEdit），
  *             默认只读；增加源导航 API（setSource/source/backward/
- *             forward/home/reload）与导航信号。setSource 记录 URL 并
- *             触发 sourceChanged（无文件加载通道，内容经 setHtml 注入
- *             ——渲染子集只读富文本预览，含 anchor 点击/悬停信号）。
+ *             forward/home/reload）与导航信号。setSource 记录 URL、
+ *             经 loadResource 读取资源（委托文档级 XTextDocument_loadResource
+ *             的单一加载链）并按类型呈现（Html ⇒ setHtml、Markdown ⇒
+ *             setMarkdown），随后触发 sourceChanged。渲染子集为只读
+ *             富文本预览（含 anchor 点击/悬停信号）。
  *             导航历史以容量上限 50 的环形数组承载，压满后新条目
  *             环形覆盖最老条目（对标浏览器历史上限行为）。
  * @note       模块总开关 XTEXTBROWSER_ON 定义于 XGuiConfig.h。
@@ -29,7 +31,28 @@ extern "C" {
 #if XWIDGET_ON && XABSTRACTSCROLLAREA_ON && XPLAINTEXTEDIT_ON && XTEXTBROWSER_ON
 
 XCLASS_DEFINE_BEGING(XTextBrowser)
-XCLASS_DEFINE_EXTEND_END(XTextBrowser, XTextEdit)
+/** @brief 资源加载虚槽（对标 QTextBrowser::loadResource **virtual
+ *         override**，qtextbrowser.h:40；〔2026-11-21 开放〕）。
+ *  @details Qt 里它是 `QTextEdit::loadResource` 的**重实现**：把 URL 解析
+ *           成本地文件名（findFile 次序，qtextbrowser.cpp:141-172），
+ *           读出字节后以 QByteArray 返回，读不到返回无效 QVariant
+ *           （qtextbrowser.cpp:1138-1155）。
+ *           本框架基类缺省保持既有行为：绝对路径直接用、相对名依次拼
+ *           searchPaths，字节读取/解码/缓存委托文档级入口
+ *           `XTextDocument_loadResource`；单文件上限 512 MiB
+ *           （`XTB_RESOURCE_MAX_BYTES`；旧版 4 MiB 是 X 自加偏差，Qt 的
+ *           QFile::readAll 无业务上限，仅 QByteArray::maxSize() 理论约束）。
+ *           〔2026-11-21 开放〕此前本入口是普通函数、不在虚表 ⇒ 派生浏览器
+ *           无法覆写 ⇒ 矩阵 §2 登记的「能力面缺口」。现提为虚槽，派生类
+ *           在 `XVTABLE_OVERLOAD_DEFAULT(EXTextBrowser_LoadResource, …)`
+ *           挂自己的实现即可；槽内要回落基类口径用
+ *           `XClass_Parent(XTextBrowser, EXTextBrowser_LoadResource,
+ *           XVariant*(*)(const XTextBrowser*, int, const char*))`。
+ *  @note    槽号追加在父类（XTextEdit）之后、既有槽位序不变；本槽与父类
+ *           的 `EXTextEdit_LoadResource` 是**两个独立槽**（浏览器语义与
+ *           富文本编辑器不同，Qt 亦为各自 override）。 */
+XCLASS_DEFINE_ENUM(XTextBrowser, LoadResource) = XCLASS_VTABLE_GET_SIZE(XTextEdit),
+XCLASS_DEFINE_END(XTextBrowser)
 
 typedef struct XTextBrowser
 {
@@ -60,6 +83,13 @@ typedef struct XTextBrowser
     uint32_t m_backwardAvailable : 1; /**< 上次发射的后退可用状态（变化才发信号）。 */
     uint32_t m_forwardAvailable : 1;  /**< 上次发射的前进可用状态（变化才发信号）。 */
     uint32_t m_textBrowserFlagsUnused : 28; /**< 保留位。 */
+    /* [B7 尾部追加] 历史条目标题（与 m_history 平行的环形数组；对象拥有；
+     * 与 m_historyTypes 同一下标映射）。标题在导航时取文档 DocumentTitle
+     * （对标 QTextBrowserPrivate::HistoryEntry::title =
+     * documentTitle()，qtextbrowser.cpp:832-836），无标题为空串。
+     * 尾部追加：既有字段顺序不变（本结构体无位置初始化器，
+     * XTextBrowser_init 整体 XMemset）。 */
+    XString** m_historyTitles;
 } XTextBrowser;
 
 /**
@@ -146,19 +176,34 @@ XTextBrowserSourceType XTextBrowser_sourceType(const XTextBrowser* self);
  *             qtextbrowser.cpp:1138-1155）。
  * @details    Qt 把 URL 解析成本地文件名（绝对路径直接用；相对路径依次
  *             拼 searchPaths，qtextbrowser.cpp:141-172），读到字节后以
- *             QByteArray 返回，读不到返回无效 QVariant。本适配返回
- *             XVariant 的 UTF-8 字符串视图（XString_toVariant_utf8）：
- *             - 资源名为绝对路径且可读 ⇒ 读该文件；
- *             - 否则依次尝试 `searchPath + "/" + 名称`；
- *             - 均不可读 ⇒ 返回 NULL（等价无效 QVariant）。
- *             文件读取走框架 XDeviceFile（open/read/close），大小上限
- *             XTB_RESOURCE_MAX_BYTES=4 MiB（防超大文件撑爆内存；Qt 无上限，
- *             见 gaps）。
- * @note       type 参数与 Qt 一样不参与路径判定（Qt 的 override 亦忽略）。
+ *             QByteArray 返回，读不到返回无效 QVariant。
+ *             **本实现与文档级入口收口为单一实现**（2026-11-17 B3 阶段 2）：
+ *             路径解析（findFile 次序）留在本层，字节读取/图像解码/**缓存**
+ *             一律委托 `XTextDocument_loadResource`——浏览器不再有第二条
+ *             文件读取/解码链。返回形态：
+ *             - 绝对路径可读 ⇒ 读该文件（HTML 等文本型 ⇒ UTF-8 字符串
+ *               变体，与既有行为逐项一致）；
+ *             - 否则依次尝试 `searchPath + "/" + 名称`，再试原样名称；
+ *             - ImageResource ⇒ 返回**借用** `XImage*` 的变体
+ *               （XImage_toVariant；随文档资源表失效，即用即取）；
+ *             - 均不可读/解码失败 ⇒ 返回 NULL（等价无效 QVariant）。
+ *             同 URL 只加载一次（文档资源表缓存）；大小上限
+ *             XTB_RESOURCE_MAX_BYTES=512 MiB（防超大文件撑爆内存/整数溢出；
+ *             Qt 的 QFile::readAll 无业务上限，仅 QByteArray::maxSize() 约束）。
+ * @note       type 参数对路径判定无影响（Qt 的 override 亦不使用 type），
+ *             只决定解码口径（ImageResource 按图像解码）。
+ *             〔2026-11-21 开放〕本入口现为**虚槽分派入口**：派生浏览器在
+ *             `XVTABLE_OVERLOAD_DEFAULT(EXTextBrowser_LoadResource, …)` 挂
+ *             自己的实现即可接管；未挂表时走基类缺省
+ *             （VXTextBrowser_loadResource，行为与改造前逐条一致）。派生
+ *             槽内要回落基类口径用 `XClass_Parent(XTextBrowser,
+ *             EXTextBrowser_LoadResource,
+ *             XVariant*(*)(const XTextBrowser*, int, const char*))`。
  * @param      self 目标控件；NULL 返回 NULL。
- * @param      type XTDResourceType（保留签名；本实现不区分）。
+ * @param      type XTDResourceType。
  * @param      name 资源名（UTF-8 URL/路径）；NULL 返回 NULL。
- * @return     新建 XVariant（调用方 XClassDelete 释放）；不可读返回 NULL。
+ * @return     新建 XVariant（调用方 XClassDelete 释放；ImageResource 里的
+ *             图像指针是借用、不随变体释放）；不可读返回 NULL。
  */
 XVariant* XTextBrowser_loadResource(const XTextBrowser* self, int type,
                                     const char* name);
@@ -171,15 +216,29 @@ void XTextBrowser_setOpenLinks(XTextBrowser* self, bool open);
  */
 bool XTextBrowser_openLinks(const XTextBrowser* self);
 /**
- * @brief      导航后退（对标 backward）。
+ * @brief      导航后退（对标 QTextBrowser::backward）。
+ * @details    Qt 6.8（qtextbrowser.cpp:915-925）：先把**当前**文档的
+ *             createHistoryEntry()（含实时 documentTitle()）压入 forward
+ *             侧，再恢复上一条目。本实现离场前刷新当前条目标题
+ *             （xtb_refreshCurrentTitle），目标条目的来源/类型/标题不变。
  */
 void XTextBrowser_backward(XTextBrowser* self);
 /**
- * @brief      导航前进（对标 forward）。
+ * @brief      导航前进（对标 QTextBrowser::forward）。
+ * @details    Qt 6.8（qtextbrowser.cpp:934-947）：先
+ *             `stack.top() = createHistoryEntry()`（刷新正在离开的条目），
+ *             再恢复 forward 栈顶。本实现离场前刷新当前条目标题。
  */
 void XTextBrowser_forward(XTextBrowser* self);
 /**
- * @brief      回到首页（对标 home）。
+ * @brief      回到首页（对标 QTextBrowser::home）。
+ * @details    Qt 6.8（qtextbrowser.cpp:957-962）：`home()` =
+ *             `setSource(d->home)`——**新导航**（压入一条历史、清空 forward
+ *             分支），不是历史内跳转。本机 Qt 6.8.0 offscreen 探针
+ *             （A→B→C 后 home）：backwardHistoryCount=3、
+ *             forwardHistoryCount=0、historyUrl(-1)=C、historyUrl(+1) 空。
+ *             首页 URL 取逻辑第 0 条（clearHistory 后即当前条目，与 Qt
+ *             把 home 重置为当前 URL 同向）。
  */
 void XTextBrowser_home(XTextBrowser* self);
 /**
@@ -208,16 +267,31 @@ int XTextBrowser_backwardHistoryCount(const XTextBrowser* self);
  */
 int XTextBrowser_forwardHistoryCount(const XTextBrowser* self);
 /**
- * @brief      按相对偏移取历史项标题（对标 historyTitle）。
- * @param      index 相对当前条目的偏移（项目简化语义）：0 为当前条目，
- *             -1 为上一条，+1 为下一条，依此类推。
- * @return     对应条目标题；越界或无历史时返回空串。
- * @note       项目简化：历史条目未解析文档标题，标题返回对应条目的
- *             源 URL 字符串；返回内部缓存指针，条目变化前有效。
+ * @brief      按相对偏移取历史项标题（对标 QTextBrowser::historyTitle）。
+ * @details    Qt 6.8 真实语义（qtextbrowser.cpp:1240-1245）：返回
+ *             `HistoryEntry.title`，条目标题在导航时取
+ *             `documentTitle()`（qtextbrowser.cpp:832-836：
+ *             `entry.title = documentTitle();`）——**不是** URL 兜底；
+ *             无 `<title>` 的文档返回空串。index 语义与 historyUrl 相同
+ *             （见下），是**相对当前条目的偏移**，不是历史绝对下标。
+ *             本机 Qt 6.8.0 offscreen 探针（三个本地文件：OneTitle /
+ *             无 title / ThreeTitle，第三次导航后）：i=-2/-1/0 返回
+ *             "OneTitle"/""/"ThreeTitle"；后退一步后 i=-1/0/+1 返回
+ *             "OneTitle"/""/"ThreeTitle"。
+ * @param      index 相对当前条目的偏移：0 当前、负后退、正前进。
+ * @return     对应条目标题；越界或无历史时返回空串；返回内部缓存
+ *             指针，条目变化/文档销毁前有效。
  */
 const char* XTextBrowser_historyTitle(const XTextBrowser* self, int index);
 /**
- * @brief      按相对偏移取历史项源 URL（对标 historyUrl）。
+ * @brief      按相对偏移取历史项源 URL（对标 QTextBrowser::historyUrl）。
+ * @details    Qt 6.8 原文（qtextbrowser.cpp:1220-1225 →
+ *             QTextBrowserPrivate::history(i)，qtextbrowser.cpp:69-81）：
+ *             i <= 0 取 `stack[stack.size()+i-1]`（i=0 当前，-1 上一条，
+ *             …）；i > 0 取 `forwardStack[forwardStack.size()-i]`（+1 下一条）。
+ *             故 index 是**相对当前条目**的偏移，越界返回空 QUrl。
+ *             （任务书所述「0 为最早的绝对索引」与 Qt 6.8 实装/本机
+ *             探针不符，按 Qt 实现并登记；见本文件测试用例注释。）
  * @param      index 语义同 historyTitle（0 当前、负后退、正前进）。
  * @return     对应条目 URL；越界或无历史时返回空串；返回内部缓存
  *             指针，条目变化前有效。

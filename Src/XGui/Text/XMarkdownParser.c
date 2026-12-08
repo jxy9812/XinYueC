@@ -51,6 +51,9 @@
 #define XMD_SOFTBREAK ((char)0x01)
 /** @brief 硬换行哨兵（行尾 ≥2 空格或行尾奇数 '\\'；落文档时拆块）。 */
 #define XMD_HARDBREAK ((char)0x02)
+/** @brief HTML 标签名长度上限（[NoHTML 位消费] 有界识别；超长按非标签
+ *         字面落——md4c 无上限但实用档不超过几十字符）。 */
+#define XMD_HTML_TAG_MAX 32
 
 /* ==================== 类型 ==================== */
 
@@ -165,6 +168,16 @@ typedef struct XmdParser
                         `1. a\n\n    5. b\n2. c\n\n    7. d` 里 d 与 b 的
                         层条目同为「Decimal+'.'」但 Qt 中 d 属**新**嵌套列表
                         （探针 /tmp/b5rev_probe2.cpp：I 用例 d='7.'）。 */
+    /* [NoHTML 位消费 2026-11-30 尾部追加] HTML 块收集态与原文累加器
+     * （XMarkdownFeature_NoHTMLBlocks 清位时启用；尾部追加不影响
+     * 「memset 整清」初值铁律）。 */
+    int inHtmlBlock;     /**< 0=不在 HTML 块；1..5=md4c HTML 块型 1-5（构造串
+                              闭合）；6=通用标签块（空行闭合、打不断段——
+                              md4c 型 6/7 有界合并，见
+                              xmd_htmlBlockStartType 注）。 */
+    XByteArray* htmlBuf; /**< HTML 块原文累加器（框架 XByteArray；行间 '\n'
+                              连接，闭合时整段经 HTML 渲染子集导入并清空；
+                              随解析收尾释放）。 */
 } XmdParser;
 
 /* ==================== 前置声明 ==================== */
@@ -178,6 +191,15 @@ static void xmd_classifyRest(XmdParser* p, const char* line, int len,
                              const char* next, int nextLen, int i, int col);
 static int xmd_skipColsInSpan(const char* line, int i, int len, int curCol,
                               int targetCol, int* outCol);
+static int xmd_parseDest(const char* s, int len, int open,
+                         int* outStart, int* outEnd);
+static bool xmd_isBlankFrom(const char* line, int i, int len);
+/* [NoHTML 位消费 2026-11-30] 行内 HTML span 与 HTML 块（实现见下方专节）。 */
+static int xmd_htmlSpanEnd(const char* s, int i, int len);
+static void xmd_importHtmlSpan(XmdParser* p, const char* html, int len);
+static int xmd_htmlBlockStartType(const char* line, int len, bool paraOpen);
+static bool xmd_htmlBlockLine(XmdParser* p, const char* line, int len);
+static void xmd_htmlBlockFlush(XmdParser* p);
 
 /* ==================== 小工具 ==================== */
 
@@ -461,7 +483,7 @@ static void xmd_recordDrop(XmdParser* p, const XmdDelim* op)
     }
 }
 
-/** @brief 释放解析器运行期载荷（段缓冲/href 池；幂等）。 */
+/** @brief 释放解析器运行期载荷（段缓冲/HTML 块收集器/href 池；幂等）。 */
 static void xmd_parserClear(XmdParser* p)
 {
     int i;
@@ -469,6 +491,10 @@ static void xmd_parserClear(XmdParser* p)
     if (p->buf) {
         XClassDelete((XClass*)p->buf);
         p->buf = NULL;
+    }
+    if (p->htmlBuf) {
+        XClassDelete((XClass*)p->htmlBuf);
+        p->htmlBuf = NULL;
     }
     for (i = 0; i < p->hrefCount; ++i) {
         if (p->hrefs[i]) XClassDelete((XClass*)p->hrefs[i]);
@@ -478,6 +504,9 @@ static void xmd_parserClear(XmdParser* p)
 }
 
 /* ==================== 块写入 ==================== */
+
+static void xmd_beginBlockAtCursor(XmdParser* p, int heading, bool listItem,
+                                   bool ordered, int indentLevel);
 
 /**
  * @brief  开新块（对标 qtmi.cpp insertBlock() 助手 :583-634）。
@@ -500,7 +529,6 @@ static void xmd_parserClear(XmdParser* p)
 static void xmd_openBlock(XmdParser* p, int heading, bool listItem,
                           bool ordered, int indentLevel, bool forceNewBlock)
 {
-    XTextBlockFormat bfmt;
     if (!p) return;
     /* Qt isEmpty 口径（length()<=1）：块 0 已落文本即非空——复用分支只在
        「结构上只有初始块且无任何文本」时成立（水平线先建块 ⇒ blockCount=2
@@ -508,6 +536,20 @@ static void xmd_openBlock(XmdParser* p, int heading, bool listItem,
     if (forceNewBlock || p->doc->m_blockCount != 1 ||
         !XTextDocument_isEmpty(p->doc))
         XTextCursor_insertBlock(&p->cur);
+    xmd_beginBlockAtCursor(p, heading, listItem, ordered, indentLevel);
+}
+
+/**
+ * @brief 在当前块上落块级格式并复位段态（xmd_openBlock / 表格建格的公共段）。
+ * @param heading 0=非标题；listItem/ordered 列表归属；indentLevel 缩进。
+ * @details 拆出本函数是为了让表格单元格走「文档尾追加」建块（见
+ *          xmd_openTableBlock），两条建块路径共享同一套格式/段态复位。
+ */
+static void xmd_beginBlockAtCursor(XmdParser* p, int heading, bool listItem,
+                                   bool ordered, int indentLevel)
+{
+    XTextBlockFormat bfmt;
+    if (!p) return;
     /* 栈实例先整清再交框架（AGENTS.md 栈结构体铁律；XTextFormat_init 的
        「重复 init 先释放」探测在内嵌 XVector 虚表槽恰好是上一轮同址格式
        对象的残值时会把垃圾判成已初始化 ⇒ deinit 崩）。 */
@@ -548,6 +590,35 @@ static void xmd_openBlock(XmdParser* p, int heading, bool listItem,
 }
 
 /**
+ * @brief 表格单元格建块：**文档尾追加**空块并把光标移入（不拆单元格块）。
+ * @details 本层一格只承载一个块，拆格会在表内产生不属于任何格的游离块
+ *          （渲染被整表消费跳过 ⇒ 不可见文本；B3 复习 ③ 实测）。光标须落在
+ *         单元格块上时，改为「追加 + 新块块首」：新块起始位置 = 追加前的
+ *         文档字符数（Σ(块文本+1) 口径）。追加失败（块预算 XTD_MAX_BLOCKS
+ *          耗尽）返回 false，调用方跳过该格文本，不留残缺块。
+ * @param indentLevel 缩进（引用深度；表格单元里沿用既有口径）。
+ * @return true=新块已就绪；false=预算耗尽/无效入参（文档未变）。
+ */
+static bool xmd_openTableBlock(XmdParser* p, int indentLevel)
+{
+    int pos;
+    if (!p || !p->doc) return false;
+    /* 位置空间 = UTF-8 字节 + 每块分隔符（XTextCursor 同口径）⇒ 取
+     * characterCountBytes（公开 characterCount 是 Qt 的 UTF-16 码元口径，
+     * 非 ASCII 文档会偏小，不可用于光标定位）。 */
+    pos = XTextDocument_characterCountBytes(p->doc);
+    /* 用 insertBlockAtEnd（编辑块内合并快照）而不是 appendBlock（后者直接
+     * xtd_saveSnapshot，块内每格多占一步撤销 ⇒ 整表导入不再是 1 步）。 */
+    if (!XTextDocument_insertBlockAtEnd(p->doc)) {
+        p->paraOpen = 0;
+        return false;
+    }
+    XTextCursor_setPosition(&p->cur, pos, (int)XTextCursorMode_MoveAnchor);
+    xmd_beginBlockAtCursor(p, 0, false, false, indentLevel);
+    return true;
+}
+
+/**
  * @brief  关段：段缓冲行内扫描落盘并复位段态。
  * @details 挂起的软/硬换行在段终点丢弃（行尾标记只对「后随同段行」生效——
  *          探针 hardbreak：末行 "break" 干净无尾块）。
@@ -563,6 +634,448 @@ static void xmd_flushParagraph(XmdParser* p)
     p->pendingBreak = 0;
     p->spanTop = 1;
     p->delimTop = 0;
+}
+
+/* ==================== [NoHTML 位消费 2026-11-30] HTML 行内 span / HTML 块 ==================== */
+
+/* Qt 取证（/home/xinyue/Qt-src/6.8.3）：
+ * - **行内 span**：md4c 只在 `!(flags & MD_FLAG_NOHTMLSPANS)` 时识别行内
+ *   原始 HTML（md4c.c:3147）；置位 ⇒ 原样落文本。识别出的 span 交导入器
+ *   MD_TEXT_HTML 回调：配平标签深度后 `m_cursor.insertHtml(...)`
+ *   （qtextmarkdownimporter.cpp:490-514）⇒ HTML 按富文本落。
+ * - **HTML 块**：md4c 只在 `!(flags & MD_FLAG_NOHTMLBLOCKS)` 时起识 HTML
+ *   块（md4c.c:6151）；起识条件 md_is_html_block_start_condition
+ *   （md4c.c:5454-5537，型 1-7）、闭合条件 md_is_html_block_end_condition
+ *   （:5562-5606：型 1-5 构造串闭合、型 6/7 空行闭合）；块内行原样承载
+ *   （MD_LINE_HTML → MD_BLOCK_HTML → MD_TEXT_HTML）。
+ * - **位透传**：QTextDocument::setMarkdown 的 features 原样传给导入器
+ *   （qtextdocument.cpp:3725-3727），NoHTML = 0x0020|0x0040
+ *   （qtextdocument.h:117）。
+ * 有界实现（本文件）：导入**复用框架 HTML 渲染子集**（xtd_parseHtml——
+ * XTextEdit_insertHtml 的「临时文档 + 片段合并」同源单一定义点套路，
+ * XTextEdit.c:5562-5584），不手搓第二份 HTML 解析器；行内 span 只识别
+ * 「注释/处理指令/声明/自闭合标签/完整元素」，独立开/闭标签不识别
+ * （Qt 跨 chunk 配平深度的启发式会把后续文本吞进 HTML 累积器，有界子集
+ * 不走该路）；HTML 块型 6/7 有界合并为「通用标签块」（空行闭合 +
+ * 打不断段，取两者更严侧）。 */
+
+/** @brief HTML 块原文累加器惰性创建 + 追加（段缓冲同款套路）。 */
+static void xmd_htmlBufAppend(XmdParser* p, const char* bytes, int len)
+{
+    int i;
+    if (!p || !bytes || len <= 0) return;
+    if (!p->htmlBuf) {
+        p->htmlBuf = XByteArray_create_ex(XCLASS_DEFAULT_MEMORY_TYPE, false);
+        if (!p->htmlBuf) return;
+    }
+    for (i = 0; i < len; i++) {
+        if (!XByteArray_push_back_1(p->htmlBuf, (uint8_t)bytes[i])) return;
+    }
+}
+
+static void xmd_htmlBufAppendCh(XmdParser* p, char c)
+{
+    xmd_htmlBufAppend(p, &c, 1);
+}
+
+static int xmd_htmlBufLen(const XmdParser* p)
+{
+    if (!p || !p->htmlBuf) return 0;
+    return (int)XByteArray_size_base((const XContainer*)p->htmlBuf);
+}
+
+static const char* xmd_htmlBufData(const XmdParser* p)
+{
+    if (!p || !p->htmlBuf) return NULL;
+    return (const char*)XByteArray_data(p->htmlBuf);
+}
+
+static void xmd_htmlBufReset(XmdParser* p)
+{
+    if (!p || !p->htmlBuf) return;
+    XByteArray_clear_base((XContainer*)p->htmlBuf);
+}
+
+/** @brief ASCII 大小写不敏感等长比较（HTML 标签名闭合匹配用）。 */
+static bool xmd_htmlNameCiEq(const char* a, const char* b, int n)
+{
+    int k;
+    for (k = 0; k < n; ++k) {
+        char ca = a[k];
+        char cb = b[k];
+        if (ca >= 'A' && ca <= 'Z') ca = (char)(ca - 'A' + 'a');
+        if (cb >= 'A' && cb <= 'Z') cb = (char)(cb - 'A' + 'a');
+        if (ca != cb) return false;
+    }
+    return true;
+}
+
+/** @brief 行内子串查找（构造串闭合判定；needle 非 NUL 结尾按长度取）。 */
+static bool xmd_htmlLineContains(const char* s, int len, const char* needle)
+{
+    int nl = (int)XStrlen(needle);
+    int k;
+    if (nl <= 0) return false;
+    for (k = 0; k + nl <= len; ++k) {
+        if (XStrncmp(s + k, needle, (size_t)nl) == 0) return true;
+    }
+    return false;
+}
+
+/**
+ * @brief  行内 HTML span 有界识别：从 s[i]（'<'）起找完整 span 终点。
+ * @return 跨过 span 的终点下标；识别失败 -1（调用方按字面 '<' 落）。
+ * @details 有界子集（Qt/md4c 行内 HTML 的可用档，残差登记在
+ *          XMarkdownParser.h）：① 注释 `<!--…-->`；② 处理指令 `<?…?>`；
+ *          ③ 声明 `<!字母…>`；④ 自闭合标签 `<tag … />`；⑤ 完整元素
+ *          `<tag …>…</tag>`（同名闭合、大小写不敏感、首个命中）。独立
+ *          开/闭标签不识别。标签名 [A-Za-z][A-Za-z0-9-]*，属性值引号串
+ *          内的 '>' 不闭合标签。
+ */
+static int xmd_htmlSpanEnd(const char* s, int i, int len)
+{
+    int j;
+    int nameStart;
+    int nameLen;
+    if (!s || i < 0 || i + 1 >= len || s[i] != '<') return -1;
+    if (len - i >= 4 && XStrncmp(s + i, "<!--", 4) == 0) {
+        int k = i + 4;
+        while (k + 2 < len) {
+            if (s[k] == '-' && s[k + 1] == '-' && s[k + 2] == '>')
+                return k + 3;
+            k++;
+        }
+        return -1;
+    }
+    if (s[i + 1] == '?') {
+        int k = i + 2;
+        while (k + 1 < len) {
+            if (s[k] == '?' && s[k + 1] == '>') return k + 2;
+            k++;
+        }
+        return -1;
+    }
+    if (s[i + 1] == '!' && xmd_isAlphaCh(s[i + 2])) {
+        int k = i + 2;
+        while (k < len && s[k] != '>') k++;
+        return (k < len) ? k + 1 : -1;
+    }
+    j = i + 1;
+    if (!xmd_isAlphaCh(s[j])) return -1;
+    nameStart = j;
+    while (j < len && (xmd_isAlphaCh(s[j]) || xmd_isDigitCh(s[j]) ||
+                       s[j] == '-'))
+        j++;
+    nameLen = j - nameStart;
+    if (nameLen <= 0 || nameLen > XMD_HTML_TAG_MAX) return -1;
+    while (j < len) {
+        char c = s[j];
+        if (c == '>') {
+            int openEnd = j + 1;
+            int k;
+            if (j > i + 1 && s[j - 1] == '/') return openEnd; /* 自闭合 */
+            k = openEnd;
+            while (k + 1 < len) {
+                if (s[k] == '<' && s[k + 1] == '/') {
+                    int np = k + 2;
+                    if (np + nameLen <= len &&
+                        xmd_htmlNameCiEq(s + np, s + nameStart, nameLen)) {
+                        int after = np + nameLen;
+                        if (after < len && (s[after] == '>' ||
+                                            xmd_isSpaceCh(s[after]))) {
+                            while (after < len && s[after] != '>') after++;
+                            if (after < len) return after + 1;
+                        }
+                    }
+                }
+                k++;
+            }
+            return -1;
+        }
+        if (c == '"' || c == '\'') {
+            char q = c;
+            j++;
+            while (j < len && s[j] != q) j++;
+            if (j >= len) return -1;
+            j++;
+            continue;
+        }
+        j++;
+    }
+    return -1;
+}
+
+/**
+ * @brief  行内 HTML span 导入（MD_TEXT_HTML → insertHtml 口径）。
+ * @details 复用框架 HTML 渲染子集解析进**临时文档**（XTextEdit_insertHtml
+ *          同源单一定义点），再把首块片段按其内联格式发射到光标处——
+ *          `<b>b</b>` 落成粗体 «b»（锁 A 富侧断言）。干跑零动作（发射只
+ *          在实跑；识别+跳过在干跑/实跑两态同长，定界符协议不受扰）。
+ *          有界降级（fail-closed，不静默丢内容）：临时文档承载缺失或
+ *          span 含块级标签（临时文档 >1 块）⇒ 原样落文本；零文本产出
+ *          （纯注释等）⇒ 不落任何字符。
+ */
+static void xmd_importHtmlSpan(XmdParser* p, const char* html, int len)
+{
+    XTextDocument* tmp;
+    char stackBuf[256];
+    char* nul = stackBuf;
+    int blocks;
+    int textFrags;
+    if (!p || p->dry || !html || len <= 0) return;
+    if (len + 1 > (int)sizeof(stackBuf)) {
+        nul = (char*)XMalloc_System((size_t)len + 1);
+        if (!nul) return;
+    }
+    XMemcpy(nul, html, (size_t)len);
+    nul[len] = '\0';
+    tmp = XTextDocument_create_ex(XCLASS_DEFAULT_MEMORY_TYPE);
+    if (!tmp) {
+        /* 承载缺失不得退化成「看起来只落了半截」：原样落文本。 */
+        xmd_emitRaw(p, html, len);
+        if (nul != stackBuf) XFree_System(nul);
+        return;
+    }
+    XTextDocument_setHtml(tmp, nul);
+    if (nul != stackBuf) XFree_System(nul);
+    blocks = XTextDocument_blockCount(tmp);
+    textFrags = 0;
+    if (blocks == 1) {
+        int fi;
+        int n = XTextDocument_fragmentCount(tmp, 0);
+        for (fi = 0; fi < n; ++fi) {
+            const XTDFragment* fg = XTextDocument_fragment(tmp, 0, fi);
+            const char* t;
+            if (!fg || !fg->text) continue;
+            t = XString_toUtf8(fg->text);
+            if (t && t[0]) textFrags++;
+        }
+    }
+    if (blocks != 1) {
+        /* span 含块级标签：inline 承载不可表达 ⇒ 原样落文本（有界）。 */
+        xmd_emitRaw(p, html, len);
+        XClassDelete((XClass*)tmp);
+        return;
+    }
+    if (textFrags == 0) {
+        /* 纯注释/处理指令/声明：insertHtml 无文本产出 ⇒ 不落字符。 */
+        XClassDelete((XClass*)tmp);
+        return;
+    }
+    {
+        int fi;
+        int n = XTextDocument_fragmentCount(tmp, 0);
+        for (fi = 0; fi < n; ++fi) {
+            const XTDFragment* fg = XTextDocument_fragment(tmp, 0, fi);
+            const char* t;
+            XTextCharFormat tf;
+            if (!fg || !fg->text) continue;
+            t = XString_toUtf8(fg->text);
+            if (!t || !t[0]) continue;
+            /* 栈实例先整清再交框架（AGENTS.md 栈结构体铁律，同
+               xmd_emitRaw 注）；转换器 XTextDocument_charFormatToTextFormat
+               内部 init、用后 deinit 释放属性表。 */
+            XMemset(&tf, 0, sizeof(tf));
+            XTextDocument_charFormatToTextFormat(&tf, &fg->fmt);
+            XTextCursor_insertTextFormat(&p->cur, t, &tf);
+            XTextFormat_deinit(&tf);
+        }
+    }
+    XClassDelete((XClass*)tmp);
+}
+
+/**
+ * @brief  HTML 块起识型判定（md4c.c:5454-5537 有界档）。
+ * @return 0=非起识；1..5=md4c 型 1-5；6=通用标签块（型 6/7 有界合并）。
+ * @details ≤3 缩进 + 行首 '<'：型 1=t1 标签（pre/script/style/textarea，
+ *          md4c.c:5424）+ 边界；型 2/3/4/5=构造起识；其余完整开/闭标签
+ *          ⇒ 型 6。**型 6/7 合并取严侧**：空行闭合（两型同）+ 打不断
+ *          段（型 7 规则，md4c.c:6156-6158；型 6 可打断段属有界残差）。
+ */
+static int xmd_htmlBlockStartType(const char* line, int len, bool paraOpen)
+{
+    static const char* const t1[] = { "pre", "script", "style",
+                                      "textarea", NULL };
+    int col;
+    int i;
+    int j;
+    int t;
+    if (!line || len <= 0) return 0;
+    i = xmd_indentCols(line, len, &col);
+    if (col > 3 || i >= len || line[i] != '<') return 0;
+    if (len - i >= 4 && XStrncmp(line + i, "<!--", 4) == 0) return 2;
+    if (len - i >= 2 && line[i + 1] == '?') return 3;
+    if (len - i >= 9 && XStrncmp(line + i, "<![CDATA[", 9) == 0) return 5;
+    if (len - i >= 3 && line[i + 1] == '!' && xmd_isAlphaCh(line[i + 2]))
+        return 4;
+    j = i + 1;
+    if (j < len && line[j] == '/' && j + 1 < len) j++; /* 闭合标签 </name */
+    if (j >= len || !xmd_isAlphaCh(line[j])) return 0;
+    {
+        int ns = j;
+        while (j < len && (xmd_isAlphaCh(line[j]) || xmd_isDigitCh(line[j]) ||
+                           line[j] == '-'))
+            j++;
+        if (j - ns <= 0 || j - ns > XMD_HTML_TAG_MAX) return 0;
+        for (t = 0; t1[t]; ++t) {
+            int tl = (int)XStrlen(t1[t]);
+            if (j - ns == tl && xmd_htmlNameCiEq(line + ns, t1[t], tl) &&
+                (j >= len || line[j] == '>' || xmd_isSpaceCh(line[j]) ||
+                 (line[j] == '/' && j + 1 < len && line[j + 1] == '>')))
+                return 1;
+        }
+        /* 型 6/7 合并：名后须有边界（行尾/空白/'>'/'/>'）。 */
+        if (j >= len || line[j] == '>' || xmd_isSpaceCh(line[j]) ||
+            (line[j] == '/' && j + 1 < len && line[j + 1] == '>')) {
+            if (paraOpen) return 0; /* 打不断段（型 7 规则，有界从严） */
+            return 6;
+        }
+    }
+    return 0;
+}
+
+/**
+ * @brief  HTML 块闭合即导入：原文经 HTML 渲染子集落成富文本块。
+ * @details 首个有文本的临时块走 xmd_openBlock（复用空块 0 的 Qt isEmpty
+ *          分支/否则 insertBlock——与段落建块同一路径），后续临时块经
+ *          XTextCursor_insertBlock 顺排；片段按其内联格式发射。零文本
+ *          产出（注释/纯标签）不建块不落字符；临时文档承载缺失时原文按
+ *          段落文本落（内容保留的有界降级）。
+ */
+static void xmd_htmlBlockFlush(XmdParser* p)
+{
+    XTextDocument* tmp;
+    char stackBuf[512];
+    char* nul = stackBuf;
+    const char* raw;
+    int hlen;
+    int blocks;
+    int bi;
+    int textTotal = 0;
+    int openedBlocks = 0;
+    if (!p) return;
+    p->inHtmlBlock = 0;
+    hlen = xmd_htmlBufLen(p);
+    if (hlen <= 0) {
+        xmd_htmlBufReset(p);
+        return;
+    }
+    raw = xmd_htmlBufData(p);
+    if (hlen + 1 > (int)sizeof(stackBuf)) {
+        nul = (char*)XMalloc_System((size_t)hlen + 1);
+        if (!nul) {
+            xmd_htmlBufReset(p);
+            return;
+        }
+    }
+    XMemcpy(nul, raw, (size_t)hlen);
+    nul[hlen] = '\0';
+    xmd_htmlBufReset(p);
+    tmp = XTextDocument_create_ex(XCLASS_DEFAULT_MEMORY_TYPE);
+    if (!tmp) {
+        xmd_openBlock(p, 0, false, false, 0, false);
+        xmd_emitRaw(p, raw, hlen);
+        p->paraOpen = 0;
+        if (nul != stackBuf) XFree_System(nul);
+        return;
+    }
+    XTextDocument_setHtml(tmp, nul);
+    if (nul != stackBuf) XFree_System(nul);
+    blocks = XTextDocument_blockCount(tmp);
+    for (bi = 0; bi < blocks; ++bi) {
+        int fi;
+        int n = XTextDocument_fragmentCount(tmp, bi);
+        for (fi = 0; fi < n; ++fi) {
+            const XTDFragment* fg = XTextDocument_fragment(tmp, bi, fi);
+            const char* t;
+            if (!fg || !fg->text) continue;
+            t = XString_toUtf8(fg->text);
+            if (t && t[0]) textTotal++;
+        }
+    }
+    if (textTotal == 0) {
+        /* 纯注释/纯标签块：无文本产出 ⇒ 整块消失（锁 B 注释断言）。 */
+        XClassDelete((XClass*)tmp);
+        return;
+    }
+    for (bi = 0; bi < blocks; ++bi) {
+        int fi;
+        int n = XTextDocument_fragmentCount(tmp, bi);
+        int emitted = 0;
+        for (fi = 0; fi < n; ++fi) {
+            const XTDFragment* fg = XTextDocument_fragment(tmp, bi, fi);
+            const char* t;
+            XTextCharFormat tf;
+            if (!fg || !fg->text) continue;
+            t = XString_toUtf8(fg->text);
+            if (!t || !t[0]) continue;
+            if (!emitted) {
+                if (openedBlocks == 0) {
+                    xmd_openBlock(p, 0, false, false, 0, false);
+                    openedBlocks = 1;
+                } else {
+                    XTextCursor_insertBlock(&p->cur);
+                }
+                emitted = 1;
+            }
+            XMemset(&tf, 0, sizeof(tf));
+            XTextDocument_charFormatToTextFormat(&tf, &fg->fmt);
+            XTextCursor_insertTextFormat(&p->cur, t, &tf);
+            XTextFormat_deinit(&tf);
+        }
+    }
+    p->paraOpen = 0;
+    XClassDelete((XClass*)tmp);
+}
+
+/**
+ * @brief  HTML 块收集态处理一行：原文入收集器、判闭、闭合即导入。
+ * @return true=本行已消费（调用方跳过常规行分类）。
+ */
+static bool xmd_htmlBlockLine(XmdParser* p, const char* line, int len)
+{
+    static const char* const t1[] = { "pre", "script", "style",
+                                      "textarea", NULL };
+    char closeNeedle[XMD_HTML_TAG_MAX + 4];
+    int t;
+    if (!p || p->inHtmlBlock <= 0) return false;
+    if (p->inHtmlBlock == 6 && xmd_isBlankFrom(line, 0, len)) {
+        xmd_htmlBlockFlush(p); /* 空行闭合（空行本身不入收集器） */
+        return true;
+    }
+    if (xmd_htmlBufLen(p) > 0) xmd_htmlBufAppendCh(p, '\n');
+    xmd_htmlBufAppend(p, line, len);
+    switch (p->inHtmlBlock) {
+    case 1:
+        for (t = 0; t1[t]; ++t) {
+            int tl = (int)XStrlen(t1[t]);
+            if (tl + 3 > (int)sizeof(closeNeedle)) continue;
+            XMemcpy(closeNeedle, "</", 2);
+            XMemcpy(closeNeedle + 2, t1[t], (size_t)tl);
+            closeNeedle[2 + tl] = '>';
+            closeNeedle[3 + tl] = '\0';
+            if (xmd_htmlLineContains(line, len, closeNeedle)) {
+                xmd_htmlBlockFlush(p);
+                return true;
+            }
+        }
+        break;
+    case 2:
+        if (xmd_htmlLineContains(line, len, "-->")) xmd_htmlBlockFlush(p);
+        break;
+    case 3:
+        if (xmd_htmlLineContains(line, len, "?>")) xmd_htmlBlockFlush(p);
+        break;
+    case 4:
+        if (xmd_htmlLineContains(line, len, ">")) xmd_htmlBlockFlush(p);
+        break;
+    case 5:
+        if (xmd_htmlLineContains(line, len, "]]>")) xmd_htmlBlockFlush(p);
+        break;
+    default:
+        break;
+    }
+    return true;
 }
 
 /**
@@ -1492,9 +2005,25 @@ static void xmd_scanBufOnce(XmdParser* p, const XmdLitPos* lit, int litCount)
                 }
             }
             if (c == '!' && i + 1 < len && s[i + 1] == '[') {
-                /* 图片：整体跳过（模型无按名取图资源；Qt 落 U+FFFC——
-                   两侧纯文本都不含 alt 文本，差异仅为 FFFC 占位符）。 */
-                int j = i + 2;
+                /* 图片 `![alt](url)`：Qt 落 QTextImageFormat（name=url）+
+                 * 图片片段（qtextmarkdownimporter.cpp:409-413 设 name、
+                 * :536-543 alt 文本后 insertImage）。本实现：
+                 * - 取像素走**文档级资源加载入口**
+                 *   `XTextDocument_loadResource`（对标 Qt：导入器只发
+                 *   insertImage，像素由渲染/文档层的 QTextDocument::
+                 *   loadResource 取——qtextdocument.cpp:2275-2352）。
+                 *   该入口自带「资源表 → 加载缓存 → provider → 抓取回调
+                 *   → data: URL → 本地文件」链且把命中结果写进**独立的
+                 *   加载缓存**（B5 起与 addResource 的资源表分立，无上限；
+                 *   clear 时随之清空）⇒ 同 URL 只加载一次；
+                 * - 命中 ⇒ 落图片片段并记 imageName
+                 *   （XTextDocument_insertImageName）；
+                 * - 未命中/解码失败 ⇒ **URL 原文文本占位**（不崩、不吞内容）；
+                 * - 空目的地 `![](alt)` ⇒ 有 alt 落 alt 原文。
+                 * alt 文本本身不做行内扫描（Qt 也只把它当 ImageAltText 属性；
+                 * 模型无该属性——子集边界）。 */
+                int altStart = i + 2;
+                int j = altStart;
                 while (j < len && s[j] != ']') {
                     if (s[j] == '\\' && j + 1 < len) { j += 2; continue; }
                     if (s[j] == '`') {
@@ -1506,17 +2035,47 @@ static void xmd_scanBufOnce(XmdParser* p, const XmdLitPos* lit, int litCount)
                     j++;
                 }
                 if (j < len && j + 1 < len && s[j + 1] == '(') {
-                    int k = j + 2;
-                    int depth = 1;
-                    while (k < len && depth > 0) {
-                        if (s[k] == '(') depth++;
-                        else if (s[k] == ')') depth--;
-                        else if (s[k] == '\\' && k + 1 < len) k++;
-                        k++;
-                    }
-                    if (depth == 0) {
+                    int ds = altStart;
+                    int de = altStart;
+                    int close = xmd_parseDest(s, len, j + 1, &ds, &de);
+                    if (close > 0) {
                         xmd_emitPlain(p, s + runStart, i - runStart);
-                        i = k;
+                        if (!p->dry) {
+                            char stackBuf[1024];
+                            char* url = stackBuf;
+                            int urlLen = de - ds;
+                            if (urlLen < 0) urlLen = 0;
+                            if (urlLen + 1 > (int)sizeof(stackBuf)) {
+                                url = (char*)XMalloc_System((size_t)urlLen + 1);
+                            }
+                            if (url) {
+                                if (urlLen > 0)
+                                    XMemcpy(url, s + ds, (size_t)urlLen);
+                                url[urlLen] = '\0';
+                                if (urlLen > 0) {
+                                    const XImage* img =
+                                        (const XImage*)XTextDocument_loadResource(
+                                            p->doc,
+                                            (int)XTDResourceType_ImageResource,
+                                            url);
+                                    if (img) {
+                                        XTextDocument_insertImageName(
+                                            p->doc, url, img);
+                                    } else {
+                                        /* 无该资源（资源表/加载缓存/提供者/
+                                         * 抓取回调/data: URL/本地文件均未
+                                         * 命中，或解码失败）：URL 原文占位。 */
+                                        xmd_emitRaw(p, s + ds, urlLen);
+                                    }
+                                } else if (j > altStart) {
+                                    /* 空目的地：alt 原文占位。 */
+                                    xmd_emitRaw(p, s + altStart,
+                                                j - altStart);
+                                }
+                                if (url != stackBuf) XFree_System(url);
+                            }
+                        }
+                        i = close + 1;
                         runStart = i;
                         continue;
                     }
@@ -1542,73 +2101,24 @@ static void xmd_scanBufOnce(XmdParser* p, const XmdLitPos* lit, int litCount)
                 }
                 if (j < len) found = j;
                 if (found >= 0 && found + 1 < len && s[found + 1] == '(') {
-                    int k = found + 2;
-                    int depth = 1;
-                    int destStart = k;
-                    int destEnd = -1;
-                    while (k < len) {
-                        char kc = s[k];
-                        if (kc == '(') depth++;
-                        else if (kc == ')') {
-                            depth--;
-                            if (depth == 0) { destEnd = k; break; }
-                        } else if (xmd_isSpaceCh(kc)) {
-                            /* 尝试标题：引号串 + 配平 ')'；无标题则目的地
-                               止于空白。 */
-                            int t = k;
-                            while (t < len && xmd_isSpaceCh(s[t])) t++;
-                            if (t < len && (s[t] == '"' || s[t] == '\'')) {
-                                char q = s[t];
-                                int u = t + 1;
-                                while (u < len && s[u] != q) {
-                                    if (s[u] == '\\' && u + 1 < len) u++;
-                                    u++;
-                                }
-                                if (u < len) {
-                                    int v = u + 1;
-                                    int d2 = 1;
-                                    while (v < len && d2 > 0) {
-                                        if (s[v] == '(') d2++;
-                                        else if (s[v] == ')') d2--;
-                                        v++;
-                                    }
-                                    if (d2 == 0) { destEnd = v - 1; break; }
-                                }
-                            }
-                            destEnd = k;
-                            break;
-                        } else if (kc == '\\' && k + 1 < len) {
-                            k++;
-                        }
-                        k++;
-                    }
-                    if (destEnd >= 0) {
+                    int hrefStart = found + 2;
+                    int hrefEnd = found + 2;
+                    int destEnd = xmd_parseDest(s, len, found + 1,
+                                                &hrefStart, &hrefEnd);
+                    if (destEnd > 0) {
                         /* href 载荷 = 目的地本身：首个空白起是可选标题
                            （tooltip 无槽位），不并入 href（探针 link-title：
                            href=u、标题 title 只影响 tooltip）。尖括号包裹的
                            目的地剥 <>（Qt 探针 /tmp/qtprobe_w3a.cpp：
                            `[x](<u>)` ⇒ href «u»、`[x](<> "t")` ⇒ href «»）；
-                           空目的地 `[x]()` 是合法链接（Qt 同探针 A: 空 href）。 */
-                        int hrefStart = destStart;
-                        int hrefEnd = destStart;
+                           空目的地 `[x]()` 是合法链接（Qt 同探针 A: 空 href）。
+                           目的地/标题解析统一走 xmd_parseDest（图片分支同一
+                           入口——单边尖括号等非法形态由它返回 -1 按字面）。 */
                         const char* href = NULL;
-                        int linkOk = 1;
-                        while (hrefEnd < destEnd &&
-                               !xmd_isSpaceCh(s[hrefEnd]))
-                            hrefEnd++;
-                        if (hrefEnd - hrefStart >= 2 &&
-                            s[hrefStart] == '<' && s[hrefEnd - 1] == '>') {
-                            hrefStart++;
-                            hrefEnd--;
-                        } else if (hrefEnd > hrefStart &&
-                                   (s[hrefStart] == '<' ||
-                                    s[hrefEnd - 1] == '>')) {
-                            linkOk = 0; /* 单边尖括号：非法目的地，按字面 */
-                        }
-                        if (linkOk && hrefEnd > hrefStart)
+                        if (hrefEnd > hrefStart)
                             href = xmd_hrefIntern(p, s + hrefStart,
                                                   hrefEnd - hrefStart);
-                        if (linkOk) {
+                        {
                             xmd_emitPlain(p, s + runStart, i - runStart);
                             runStart = i;
                             {
@@ -1700,6 +2210,24 @@ static void xmd_scanBufOnce(XmdParser* p, const XmdLitPos* lit, int litCount)
                             runStart = i;
                             continue;
                         }
+                    }
+                }
+                /* [NoHTML 位消费 2026-11-30] 行内 HTML span（自动链接不命中
+                 * 才到此）：NoHTMLSpans **清** ⇒ 有界识别 + 富导入（Qt
+                 * MD_TEXT_HTML → insertHtml 口径）；**置位** ⇒ 原样落文本
+                 * （md4c.c:3147 旗标闸）。只在块基格式层识别（spanTop ==
+                 * spanBase）——markdown 行内格式内的 HTML 富导入会与外层
+                 * span 格式叠加，有界子集不嵌套（残差登记）。识别在干跑/
+                 * 实跑同长同位（导入随 p->dry 门控），定界符协议不受扰。 */
+                if (!(p->features & (int)XMarkdownFeature_NoHTMLSpans) &&
+                    p->spanTop == spanBase) {
+                    int he = xmd_htmlSpanEnd(s, i, len);
+                    if (he > i) {
+                        xmd_emitPlain(p, s + runStart, i - runStart);
+                        xmd_importHtmlSpan(p, s + i, he - i);
+                        i = he;
+                        runStart = i;
+                        continue;
                     }
                 }
                 i++;
@@ -1917,7 +2445,392 @@ static int xmd_tryFrontMatter(const char* md, int len, XmdParser* p)
     return 0; /* 无闭标记：不按前置段（整文按普通 Markdown） */
 }
 
+/* ==================== 图片与链接目的地解析 ==================== */
+
+/**
+ * @brief  解析 `](dest "title")` 形态的目的地（open 指向 '('）。
+ * @details 规则：嵌套括号配平、可选引号标题、尖括号包裹剥 <>；单边
+ *          尖括号目的地非法（返回 -1，调用方按字面落）。**链接与图片
+ *          共用本入口**（两分支不再各写一份解析循环）。
+ * @param s 段缓冲（非 NUL 结尾，长度 len）。
+ * @param len 缓冲长度。
+ * @param open '(' 的下标。
+ * @param outStart/outEnd [out] 目的地切片（已剥 <>；可为空）。
+ * @return 右括号下标；非法返回 -1。
+ */
+static int xmd_parseDest(const char* s, int len, int open,
+                         int* outStart, int* outEnd)
+{
+    int k;
+    int depth = 1;
+    int destStart;
+    int destEnd = -1;
+    if (!s || open < 0 || open >= len || s[open] != '(') return -1;
+    destStart = open + 1;
+    k = destStart;
+    while (k < len) {
+        char kc = s[k];
+        if (kc == '(') depth++;
+        else if (kc == ')') {
+            depth--;
+            if (depth == 0) { destEnd = k; break; }
+        } else if (xmd_isSpaceCh(kc)) {
+            /* 尝试标题：引号串 + 配平 ')'；无标题则目的地止于空白。 */
+            int t = k;
+            while (t < len && xmd_isSpaceCh(s[t])) t++;
+            if (t < len && (s[t] == '"' || s[t] == '\'')) {
+                char q = s[t];
+                int u = t + 1;
+                while (u < len && s[u] != q) {
+                    if (s[u] == '\\' && u + 1 < len) u++;
+                    u++;
+                }
+                if (u < len) {
+                    int v = u + 1;
+                    int d2 = 1;
+                    while (v < len && d2 > 0) {
+                        if (s[v] == '(') d2++;
+                        else if (s[v] == ')') d2--;
+                        v++;
+                    }
+                    if (d2 == 0) { destEnd = v - 1; break; }
+                }
+            }
+            destEnd = k;
+            break;
+        } else if (kc == '\\' && k + 1 < len) {
+            k++;
+        }
+        k++;
+    }
+    if (destEnd < 0) return -1;
+    {
+        int hs = destStart;
+        int he = destStart;
+        while (he < destEnd && !xmd_isSpaceCh(s[he])) he++;
+        if (he - hs >= 2 && s[hs] == '<' && s[he - 1] == '>') { hs++; he--; }
+        else if (he > hs && (s[hs] == '<' || s[he - 1] == '>')) return -1;
+        if (outStart) *outStart = hs;
+        if (outEnd) *outEnd = he;
+    }
+    return destEnd;
+}
+
+/* ==================== GFM 管道表格 ==================== */
+
+/** @brief 表格列数上限（渲染层/HTML 导出的有界子集；超宽表按前 N 列落）。 */
+#define XMD_TABLE_MAX_COLS 16
+
+/**
+ * @brief  按 GFM 规则切分表格行（可选首/尾 `|`、`\|` 转义、行内代码内
+ *         的 `|` 不切分）。
+ * @details 与 md4c 的 table row 切分同口径（本机 Qt 6.8.0 探针
+ *          /tmp/mdextprobe/probe3.cpp 的 escaped-pipe：`` `c|d` `` 单格、
+ *          `a \| x` 单格字面 `|`）。每个单元去首尾空白。
+ * @param line 行（已剥容器前缀）。
+ * @param len 行长。
+ * @param starts/lens [out] 单元切片（最多 maxCols 项；超出丢弃）。
+ * @param maxCols 输出容量。
+ * @return 实际单元数（可大于 maxCols——调用方按 maxCols 截断；
+ *         空行/仅 `|` 返回 0）。
+ */
+static int xmd_tableSplitRow(const char* line, int len, int* starts, int* lens,
+                             int maxCols)
+{
+    int i = 0;
+    int n = 0;
+    int cellStart;
+    int inCode = 0;
+    int codeTicks = 0;
+    if (!line || len < 0 || maxCols <= 0) return 0;
+    while (i < len && xmd_isSpaceCh(line[i])) i++;
+    if (i >= len) return 0; /* 空行/纯空白：不是表格行（md4c pivot 非 TEXT）。 */
+    if (line[i] == '|') i++; /* 可选首管。 */
+    cellStart = i;
+    while (i < len) {
+        char c = line[i];
+        if (c == '\\' && i + 1 < len) { i += 2; continue; }
+        if (c == '`') {
+            int m = 0;
+            while (i + m < len && line[i + m] == '`') m++;
+            if (!inCode) { inCode = 1; codeTicks = m; }
+            else if (m == codeTicks) inCode = 0;
+            i += m;
+            continue;
+        }
+        if (c == '|' && !inCode) {
+            int cs = cellStart;
+            int ce = i;
+            while (cs < ce && xmd_isSpaceCh(line[cs])) cs++;
+            while (ce > cs && xmd_isSpaceCh(line[ce - 1])) ce--;
+            if (n < maxCols) {
+                starts[n] = cs;
+                lens[n] = ce - cs;
+            }
+            n++;
+            cellStart = i + 1;
+            i++;
+            continue;
+        }
+        i++;
+    }
+    {
+        int cs = cellStart;
+        int ce = len;
+        while (cs < ce && xmd_isSpaceCh(line[cs])) cs++;
+        while (ce > cs && xmd_isSpaceCh(line[ce - 1])) ce--;
+        /* 行尾可选 `|` ⇒ 末段为空时丢弃（`| a | |` 的中间空单元已被
+           循环记录，不受影响）。 */
+        if (!(cs == ce && cellStart > 0 && line[cellStart - 1] == '|')) {
+            if (n < maxCols) {
+                starts[n] = cs;
+                lens[n] = ce - cs;
+            }
+            n++;
+        }
+    }
+    return n;
+}
+
+/** @brief 行内是否存在未转义/非代码段的 `|`（表格行判定用）。 */
+static bool xmd_tableHasPipe(const char* line, int len)
+{
+    int i = 0;
+    int inCode = 0;
+    int codeTicks = 0;
+    while (i < len) {
+        char c = line[i];
+        if (c == '\\' && i + 1 < len) { i += 2; continue; }
+        if (c == '`') {
+            int m = 0;
+            while (i + m < len && line[i + m] == '`') m++;
+            if (!inCode) { inCode = 1; codeTicks = m; }
+            else if (m == codeTicks) inCode = 0;
+            i += m;
+            continue;
+        }
+        if (c == '|' && !inCode) return true;
+        i++;
+    }
+    return false;
+}
+
+/**
+ * @brief  分隔行判定 + 列对齐提取（GFM：`|---|:--:|--:|`）。
+ * @details 规则逐条照 Qt 6.8.3 内嵌 md4c
+ *          （3rdparty/md4c/md4c.c:5289-5343 md_is_table_underline）：
+ *          每个分隔单元 = 可选 ':' + **至少 1 个 '-'** + 可选 ':'，单元间
+ *          必须有管道、行尾管道可选，且**整行必须出现过管道**
+ *          （`if(!found_pipe) return FALSE`）。
+ *          **与 6.8.0 二进制的已知差异**（6.8.3 原文为准）：本机 Qt 6.8.0
+ *          offscreen 探针 /tmp/mdextprobe/probe7.cpp 的 `|-|-|`/`|--|--|`
+ *          不建表（老版 md4c 要求单元总宽 ≥3 字符），而 6.8.3 原文只要求
+ *          ≥1 个 '-'；`|:--|:-:|--:|` 两侧一致建表（验收用例同用此式）。
+ * @param align [out] 每列对齐：0=左（缺省）、1=中、2=右。
+ * @return 列数；非分隔行返回 0。
+ */
+static int xmd_tableDelimRow(const char* line, int len, unsigned char* align,
+                             int maxCols)
+{
+    int starts[XMD_TABLE_MAX_COLS];
+    int lens[XMD_TABLE_MAX_COLS];
+    int n;
+    int c;
+    if (maxCols > XMD_TABLE_MAX_COLS) maxCols = XMD_TABLE_MAX_COLS;
+    n = xmd_tableSplitRow(line, len, starts, lens, maxCols);
+    if (n > maxCols) n = maxCols;
+    if (n <= 0) return 0;
+    for (c = 0; c < n; ++c) {
+        const char* s = line + starts[c];
+        int l = lens[c];
+        int k = 0;
+        int dashes = 0;
+        bool lead = false;
+        bool trail = false;
+        if (k < l && s[k] == ':') { lead = true; k++; }
+        while (k < l && s[k] == '-') { dashes++; k++; }
+        if (k < l && s[k] == ':') { trail = true; k++; }
+        if (dashes < 1 || k != l) return 0;
+        align[c] = (unsigned char)((lead && trail) ? 1 : (trail ? 2 : 0));
+    }
+    return n;
+}
+
+/** @brief 单元格落盘：建块 + 表格行列位 + 对齐/表头粗体 + 行内扫描。
+ * @details [B3] 本入口即表格容器的注册点：`XTextDocument_setBlockTableItem`
+ *          在写块位镜像的同时把块并入/新建 XTDTable 容器（单元格块行优先
+ *          连续 ⇒ 行/列号与结构由容器**单源**承载，块位只是派生镜像）。
+ *          建格用**文档尾追加**（xmd_openTableBlock）而不是拆单元格块——
+ *          拆格会在表内产生游离块（预览把整表消费跳过 ⇒ 不可见文本）。
+ *          导入落盘形态不变（一单元格一块；2×3 表 blocks=8，Qt 6.8.0
+ *          offscreen 探针同口径）。
+ * @param row 0=表头行（粗体、左对齐——Qt TH 分支只设 cell 粗体不设对齐，
+ *            探针 table2x3 header align=0x1）；body 行按列对齐。
+ */
+static void xmd_emitTableCell(XmdParser* p, int row, int col,
+                              const char* text, int len, int align)
+{
+    int bi;
+    if (!p) return;
+    if (!xmd_openTableBlock(p, p->quoteDepth > 0 ? p->quoteDepth : 0))
+        return; /* 块预算耗尽：跳过本格文本，不写残缺块。 */
+    bi = XTextCursor_blockNumber(&p->cur);
+    XTextDocument_setBlockTableItem(p->doc, bi, row, col);
+    if (row == 0) {
+        p->spans[0].bold = 1;
+        XTextDocument_setBlockAlignment(p->doc, bi, (int)XTDAlignment_Left);
+    } else {
+        p->spans[0].bold = 0;
+        XTextDocument_setBlockAlignment(
+            p->doc, bi,
+            align == 1 ? (int)XTDAlignment_HCenter
+                       : (align == 2 ? (int)XTDAlignment_Right
+                                     : (int)XTDAlignment_Left));
+    }
+    if (text && len > 0) xmd_bufAppend(p, text, len);
+    xmd_flushParagraph(p); /* 行内扫描落盘并复位段态（paraOpen=0）。 */
+    if (row == 0) {
+        /* 表头粗体是 **cell 级**格式（qtmi.cpp:280-282
+           `fmt.setFontWeight(QFont::Bold); cell.setFormat(fmt)`）——行内
+           强调/代码 push span 时块基格式会被 Qt 式地清掉（xmd_pushSpan
+           对 spanTop<=1 清块基，与标题同源），故落盘后用整块粗体入口
+           补 Bold（一次生效全部片段、编辑块内只压一步快照）。 */
+        XTextDocument_setBlockBold(p->doc, bi, true);
+    }
+}
+
+/**
+ * @brief  尝试把第 k 行起解析成 GFM 管道表格并落盘。
+ * @details 判定：当前段已关（表格不能打断段落——本机 Qt 6.8.0 探针
+ *          「before\n|a|b|\n|-|-|」不建表）、0-3 列缩进、第 k+1 行是
+ *          分隔行。列数取**分隔行**（探针 hdr3-delim2 截断、hdr2-delim3
+ *          补空列）；表体行按列数补空/截断（探针 short-row/long-row）。
+ *          落盘形态与 Qt 一致：前导空块（文档首表）+ 每单元格一块 +
+ *          尾随空块（探针表格 blocks=单元格数+2、toPlainText 单元间 '\n'）。
+ * @return 消费的行数（0=不是表格）。
+ */
+static int xmd_tryTable(XmdParser* p, const char* md, const XmdLine* lines,
+                        int lineCount, int k)
+{
+    const char* header;
+    const char* delim;
+    int headerLen;
+    int delimLen;
+    int hi;
+    int hcol;
+    int di;
+    int dcol;
+    unsigned char align[XMD_TABLE_MAX_COLS];
+    int cols;
+    int bodyRows = 0;
+    int r;
+    int c;
+    int hstarts[XMD_TABLE_MAX_COLS];
+    int hlens[XMD_TABLE_MAX_COLS];
+    int hn;
+    if (!p || !md || !lines || k < 0 || k + 1 >= lineCount) return 0;
+    header = md + lines[k].start;
+    headerLen = lines[k].len;
+    delim = md + lines[k + 1].start;
+    delimLen = lines[k + 1].len;
+    hi = xmd_indentCols(header, headerLen, &hcol);
+    if (hcol > 3) return 0;
+    di = xmd_indentCols(delim, delimLen, &dcol);
+    if (dcol > 3) return 0;
+    XMemset(align, 0, sizeof(align));
+    cols = xmd_tableDelimRow(delim + di, delimLen - di, align,
+                             XMD_TABLE_MAX_COLS);
+    if (cols <= 0) return 0;
+    /* 分隔行必须出现过管道（md4c md_is_table_underline 的 found_pipe ——
+       `a` + `---` 是 Setext 标题，不是表格）。 */
+    if (!xmd_tableHasPipe(delim + di, delimLen - di)) return 0;
+    /* 表头行必须是 md4c 的 MD_LINE_TEXT（普通段落行）：列表标记行
+       （`1. | a | b |`）、ATX、围栏、水平线、引用行都不是表格头——
+       否则列表项首行会被当成顶层表头，标记/列内容被吞
+       （复核取证：`1. | a | b |` + `   |---|---|` 曾落成顶层表，
+       plain «1.\\na\\n1\\n2\\n»）。 */
+    {
+        int cs2 = 0;
+        int ci2 = 0;
+        int lvl2 = 0;
+        int st2 = 0;
+        int fl2 = 0;
+        bool ord2 = false;
+        char dl2 = 0;
+        char ul2 = 0;
+        char fc2 = 0;
+        if (hi < headerLen && header[hi] == '>') return 0; /* 引用行 */
+        if (xmd_atxMatch(header, hi, headerLen, hcol, p->features, &lvl2,
+                         &cs2))
+            return 0;
+        if (xmd_fenceOpenAt(header, hi, headerLen, hcol, &fc2, &fl2))
+            return 0;
+        if (xmd_isThematicAt(header, hi, headerLen)) return 0;
+        if (xmd_listMarkerAt(header, hi, headerLen, hcol, &cs2, &ci2, &ord2,
+                             &st2, &dl2, &ul2))
+            return 0;
+    }
+    hn = xmd_tableSplitRow(header + hi, headerLen - hi, hstarts, hlens,
+                           XMD_TABLE_MAX_COLS);
+    if (hn <= 0) return 0;
+    /* 表体行：非空、0-3 缩进、含未转义管道（md4c 同口径；无管道的行结束
+       表格，避免吞掉后续段落）。 */
+    for (r = k + 2; r < lineCount; ++r) {
+        const char* line = md + lines[r].start;
+        int len = lines[r].len;
+        int i2;
+        int col2;
+        i2 = xmd_indentCols(line, len, &col2);
+        if (col2 > 3) break;
+        if (xmd_isBlankFrom(line, i2, len)) break;
+        if (!xmd_tableHasPipe(line + i2, len - i2)) break;
+        bodyRows++;
+    }
+    /* ---- 提交（先关段：表格块强制新建，保留前导空块/前段） ---- */
+    xmd_flushParagraph(p);
+    for (r = 0; r <= bodyRows; ++r) {
+        int bstarts[XMD_TABLE_MAX_COLS];
+        int blens[XMD_TABLE_MAX_COLS];
+        int bn = 0;
+        const char* rowText = NULL;
+        int rowLen = 0;
+        int rowI = 0;
+        if (r == 0) {
+            /* 表头行：单元切片已就绪。 */
+        } else {
+            const char* line = md + lines[k + 1 + r].start;
+            int len = lines[k + 1 + r].len;
+            rowI = xmd_indentCols(line, len, &dcol);
+            rowText = line;
+            rowLen = len;
+            bn = xmd_tableSplitRow(rowText + rowI, rowLen - rowI, bstarts,
+                                   blens, XMD_TABLE_MAX_COLS);
+        }
+        for (c = 0; c < cols; ++c) {
+            if (r == 0) {
+                if (c < hn)
+                    xmd_emitTableCell(p, 0, c, header + hi + hstarts[c],
+                                      hlens[c], 0);
+                else
+                    xmd_emitTableCell(p, 0, c, "", 0, 0);
+            } else {
+                if (c < bn)
+                    xmd_emitTableCell(p, r, c, rowText + rowI + bstarts[c],
+                                      blens[c], (int)align[c]);
+                else
+                    xmd_emitTableCell(p, r, c, "", 0, (int)align[c]);
+            }
+        }
+    }
+    /* 尾随空块（Qt 表格 frame 之后的空块；探针表格尾块=空）。
+       [B3] 用文档尾追加而不是拆末格块（拆格会破「单元格块连续」不变量）。 */
+    (void)xmd_openTableBlock(p, 0);
+    p->paraOpen = 0;
+    return 2 + bodyRows;
+}
+
 /* ==================== 主循环 ==================== */
+
 
 /**
  * @brief  无序标记字符 → XTDListStyle（对标 Qt QTextMarkdownImporter）。
@@ -2302,6 +3215,40 @@ void XMarkdownParser_parse_utf8(const char* md, XTextDocument* doc,
                                                : NULL;
         int nextLen = (k + 1 < lineCount) ? lines[k + 1].len : 0;
         p.skipNextLine = 0;
+        /* GFM 管道表格：**必须置位 XMarkdownFeature_Tables**（Qt 6.8.3
+           md4c.c:6173-6181 只在 `parser.flags & MD_FLAG_TABLES` 且 pivot
+           行为 MD_LINE_TEXT 时识别分隔行；CommonMark 档 =0 时管道行按普通
+           段落落）。再要求顶层、段已关、不在围栏/引用/列表内。 */
+        if ((p.features & (int)XMarkdownFeature_Tables) != 0 &&
+            !p.inFence && !p.paraOpen && p.listDepth == 0 &&
+            p.quoteDepth == 0) {
+            int used = xmd_tryTable(&p, p8, lines, lineCount, k);
+            if (used > 0) {
+                k += used - 1; /* for 循环尾部再 +1 ⇒ 跳过整表。 */
+                continue;
+            }
+        }
+        /* [NoHTML 位消费 2026-11-30] HTML 块（NoHTMLBlocks **清** ⇒ 有界
+         * 识别 + 经 HTML 渲染子集导入；**置位** ⇒ 行按普通 Markdown 落——
+         * md4c MD_FLAG_NOHTMLBLOCKS 闸 md4c.c:6151-6153）。收集态行整行
+         * 原样承载、不经任何 Markdown 行分类（md4c MD_LINE_HTML 口径）；
+         * 起识仅限顶层（引用/列表/围栏内不识别——有界残差）。 */
+        if (p.inHtmlBlock > 0) {
+            xmd_htmlBlockLine(&p, cur, curLen);
+            continue;
+        }
+        if ((p.features & (int)XMarkdownFeature_NoHTMLBlocks) == 0 &&
+            !p.inFence && p.listDepth == 0 && p.quoteDepth == 0) {
+            int htmlType = xmd_htmlBlockStartType(cur, curLen,
+                                                  p.paraOpen != 0);
+            if (htmlType > 0) {
+                xmd_flushParagraph(&p); /* 型 1-5 打断段落（型 6 起不到此） */
+                p.inHtmlBlock = htmlType;
+                xmd_htmlBufReset(&p);
+                xmd_htmlBlockLine(&p, cur, curLen);
+                continue;
+            }
+        }
         xmd_processLine(&p, cur, curLen, next, nextLen);
         if (p.skipNextLine) {
             /* 前瞻已把下一行（Setext 下划线）消费掉。 */
@@ -2312,6 +3259,7 @@ void XMarkdownParser_parse_utf8(const char* md, XTextDocument* doc,
     if (lines) XFree_System(lines);
 
     /* 收尾：段冲刷 + 栏内挂起空行丢弃（未闭栏按已闭收口）。 */
+    if (p.inHtmlBlock > 0) xmd_htmlBlockFlush(&p); /* 未闭合 HTML 块按已闭收口（md4c：块延至文末）。 */
     xmd_flushParagraph(&p);
     p.codeBlanks = 0;
     p.inFence = 0;

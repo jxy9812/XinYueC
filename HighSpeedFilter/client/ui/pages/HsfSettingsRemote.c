@@ -1394,8 +1394,15 @@ static void srTimerCb(void* userData, XTimerData* timer)
         if (!cfg || !cfg->m_valid)
             (void)srFetchConfig(self, true);
     }
-    srRefresh(self);
-    /* 在途操作兜底：回包迟迟不来 ⇒ 明确提示，不再让状态栏停在「正在…」。 */
+    /* [隐藏页不回填 2026-11-22] 本页定时器 200ms 常转：srRefresh 要做约 12 处
+     * setText + 20 处 srEnable（逐级父链走查），隐藏页却看不到结果 ⇒ 纯 5Hz
+     * CPU 空转。上面"拉配置/自愈"段照常（数据要继续追），只把 UI 回填按可见
+     * 闸住。切回时下一拍自然补齐：srPopulate 由 configGetSeq 序号比对触发
+     * （见 srRefresh 的「配置快照到达 → 回填」段），期间新快照不会漏。 */
+    if (XWidget_isVisible((XWidget*)&self->m_base))
+        srRefresh(self);
+    /* 在途操作兜底：回包迟迟不来 ⇒ 明确提示，不再让状态栏停在「正在…」。
+     * （与可见性无关：隐藏期间也要收口在途操作的状态。） */
     srOpPoll(self);
 }
 

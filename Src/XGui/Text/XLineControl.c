@@ -1712,7 +1712,13 @@ static const char* xlc_textCharAt(const XLineControl* self, int pos, int* seqLen
  */
 static void xlc_internalInsert(XLineControl* self, const char* s, int sLen)
 {
-    if (!self || !s || sLen <= 0) return;
+    if (!self || !s) return;
+    /* 空串继续走全程（Qt internalInsert 无空串守卫，
+     * qwidgetlinecontrol.cpp:822-861）：非掩码负 remaining 时
+     * `s.size() > remaining` 恒真 ⇒ 空插入也补发 inputRejected
+     * （本机 Qt 6.8.0 offscreen 探针：maxLength=-3 时 insert("") ⇒
+     * 1 次拒绝）；掩码分支的拒绝由 `ms.isEmpty() && !s.isEmpty()`
+     * 守卫，空串仍不发。 */
     if (self->m_echoMode == (uint32_t)XLineControlEchoMode_Password) {
         int delay = self->m_passwordMaskDelay;
         if (delay > 0) {
@@ -1763,8 +1769,11 @@ static void xlc_internalInsert(XLineControl* self, const char* s, int sLen)
         }
         /* 对标 m_text.replace(m_cursor, ms.size(), ms)：替换被消费槽位
          * 的字节区（UTF-8 槽位字节宽可变，按槽位序号换算被替换字节长）。
-         * 原实现 remove 长度传 0 退化为纯插入，每次击键净增一空槽。 */
-        {
+         * 原实现 remove 长度传 0 退化为纯插入，每次击键净增一空槽。
+         * ms 为空时 Qt 是 replace(cursor, 0, "") 无操作——X 的
+         * textReplace(n=replacedBytes, rn=0) 会把槽位清空，故空结果
+         * 必须跳过替换（空串 insert 经此分支，本机探针口径）。 */
+        if (ms.len > 0) {
             int slotStart = xlc_countChars(self->m_text, self->m_cursor);
             int msChars = xlc_countChars(ms.s, ms.len);
             int replacedBytes = xlc_charsByteLen(self->m_text,
@@ -2830,7 +2839,16 @@ static bool xlc_textHasAcceptableInput(const XLineControl* self,
         XFree_System(textCopy);
     }
     if (!self->m_maskData) return true;
-    if (strLen != self->m_maskDataCount) return false;
+    /* 对标 Qt QWidgetLineControl::hasAcceptableInput（qwidgetlinecontrol.cpp:
+     * 1121-1148）：`if (str.size() != m_maxLength) return false;`——Qt 比的是
+     * **字符数**（QString::size()，UTF-16 码元），不是字节数。此前本库比的是
+     * **字节长度** ⇒ 掩码输入里出现多字节字符（如中文进 'A' 槽——本文件的
+     * xlc_isLetterCp 把 cp≥0x80 判为字母）时长度必然不等 ⇒ 恒判「不可接受」
+     * ⇒ 回车/失焦的 `hasAcceptableInput() || fixup()` 门禁（XLineControl.c 的
+     * Return 路径、XLineEdit.c 的失焦提交）**永不发 editingFinished**。
+     * 改按字符数比对（掩码槽位序号在本文件内本就是字符口径，见
+     * xlc_nextMaskBlank / xlc_prevMaskBlank）。 */
+    if (xlc_countChars(str, strLen) != self->m_maskDataCount) return false;
     pos = 0;
     for (i = 0; i < self->m_maskDataCount; ++i) {
         uint32_t cp;
@@ -3515,6 +3533,48 @@ static bool xlc_isAcceptableInput(const XLineControl* self,
 static bool xlc_keypadNavigationEnabled(const XLineControl* self)
 { return self ? self->m_keypadNavigationEnabled : false; }
 
+/**
+ * @brief 左右方向键的单步字符步进（对标 QWidgetLineControl::keyPressEvent）。
+ * @details Qt 6.8 qwidgetlinecontrol.cpp:1759/:1763（MoveToNextChar/
+ *          SelectNextChar）与 :1776/:1780（MoveToPreviousChar/
+ *          SelectPreviousChar）的公式：
+ *          `cursorForward(0 或 1, visual ? ±1
+ *                          : (layoutDirection() == LTR ? ±1 : ∓1))`
+ *          ⇒ VisualMoveStyle 恒按**视觉方向**（RTL 文本下 Right 仍 +1，
+ *          光标在逻辑串里前进）；LogicalMoveStyle 按布局方向取反（RTL
+ *          下 Right = -1）。
+ *          `layoutDirection()` 取 QWidgetLineControl::layoutDirection()
+ *          （qwidgetlinecontrol_p.h:325-329：Auto 时按文本方向解析）——本
+ *          实现对应 `XLineControl_layoutDirection()`。
+ * @param self 目标控件；可为 NULL（按 LTR 处理）。
+ * @param visual 是否 VisualMoveStyle。
+ * @param forward 视觉方向：+1 = Right 键，-1 = Left 键。
+ * @return 逻辑方向步进：+1 向文末、-1 向文首。
+ */
+static int xlc_arrowStep(const XLineControl* self, bool visual, int forward)
+{
+    if (visual) return forward;
+    if (XLineControl_layoutDirection(self)
+        == (int)XLineControlLayoutDirection_LeftToRight)
+        return forward;
+    return -forward;
+}
+
+/**
+ * @brief 按词移动的"逻辑前进"方向（对标 qwidgetlinecontrol.cpp:1782-1805）。
+ * @details Qt 的 Ctrl+方向键**不看** visual（CursorMoveStyle），只看
+ *          layoutDirection()：LTR 下 Right=词前进、Left=词后退；RTL 下
+ *          相反（:1783/:1789/:1796/:1802）。返回 +1 表示向文末按词移动。
+ * @param self 目标控件；可为 NULL（按 LTR 处理）。
+ */
+static int xlc_wordForwardSign(const XLineControl* self)
+{
+    if (XLineControl_layoutDirection(self)
+        == (int)XLineControlLayoutDirection_LeftToRight)
+        return 1;
+    return -1;
+}
+
 void XLineControl_processKeyEvent(XLineControl* self, XKeyEvent* event)
 {
     bool inlineCompletionAccepted = false;
@@ -3527,9 +3587,21 @@ void XLineControl_processKeyEvent(XLineControl* self, XKeyEvent* event)
     if (!self || !event) return;
     key = event->m_key;
     mods = event->m_modifiers;
+    /* 〔2026-11-26 订正〕`visual` 取自 `m_cursorMoveStyle`
+     * （VisualMoveStyle）——Qt 6.8 `QWidgetLineControl::keyPressEvent`
+     * 用它决定左右键的移动方向（qwidgetlinecontrol.cpp:1690 取值；
+     * :1759/:1763 Right/SelectRight、:1776/:1780 Left/SelectLeft 消费）：
+     *   `cursorForward(mark, visual ? ±1 : (layoutDirection()==LTR ? ±1 : ∓1))`
+     * ⇒ 差异**只在布局方向为 RTL 时**出现（LTR 下两侧同值）。
+     * 本实现经 `xlc_arrowStep()` 消费 visual（四个方向键分支同源单点）；
+     * Ctrl 词移按 Qt :1782-1805 的 layoutDirection 口径分叉（Qt 的词移
+     * 不看 visual，见 `xlc_wordForwardSign()`）。
+     * 注意 Qt 的 `layoutDirection()` 是**行**的布局方向
+     * （QWidgetLineControl::layoutDirection()，qwidgetlinecontrol_p.h:
+     * 325-329 由 m_layoutDirection 解析，Auto 时按文本方向判），本实现
+     * 对应 `XLineControl_layoutDirection()`；逐字符 bidi 重排本控件不做。 */
     visual = self->m_cursorMoveStyle
              == (int)XLineControlCursorMoveStyle_VisualMoveStyle;
-    (void)visual;
     (void)keyText;
 
 #if defined(XLC_COMPLETER_ON) && XLC_COMPLETER_ON
@@ -3715,13 +3787,11 @@ void XLineControl_processKeyEvent(XLineControl* self, XKeyEvent* event)
             XLineControl_moveCursor(self, XLineControl_selectionEnd(self), false);
         else
             XLineControl_cursorForward(self, false,
-                                       (XLineControl_layoutDirection(self)
-                                        == (int)XLineControlLayoutDirection_LeftToRight) ? 1 : -1);
+                                       xlc_arrowStep(self, visual, 1));
     }
     else if (xlc_matchKey(event, XKey_Right, XLC_MODS(XKeyboardModifier_ShiftModifier))) {
         XLineControl_cursorForward(self, true,
-                                   (XLineControl_layoutDirection(self)
-                                    == (int)XLineControlLayoutDirection_LeftToRight) ? 1 : -1);
+                                   xlc_arrowStep(self, visual, 1));
     }
     else if (xlc_matchKey(event, XKey_Left, XKeyboardModifier_NoModifier)) {
         if (XLineControl_hasSelectedText(self)
@@ -3729,37 +3799,65 @@ void XLineControl_processKeyEvent(XLineControl* self, XKeyEvent* event)
             XLineControl_moveCursor(self, XLineControl_selectionStart(self), false);
         else
             XLineControl_cursorForward(self, false,
-                                       (XLineControl_layoutDirection(self)
-                                        == (int)XLineControlLayoutDirection_LeftToRight) ? -1 : 1);
+                                       xlc_arrowStep(self, visual, -1));
     }
     else if (xlc_matchKey(event, XKey_Left, XLC_MODS(XKeyboardModifier_ShiftModifier))) {
         XLineControl_cursorForward(self, true,
-                                   (XLineControl_layoutDirection(self)
-                                    == (int)XLineControlLayoutDirection_LeftToRight) ? -1 : 1);
+                                   xlc_arrowStep(self, visual, -1));
     }
     else if (xlc_matchKey(event, XKey_Right, XLC_MODS(XKeyboardModifier_ControlModifier))) {
-        if (self->m_echoMode == (uint32_t)XLineControlEchoMode_Normal)
-            XLineControl_cursorWordForward(self, false);
-        else
+        /* MoveToNextWord（qwidgetlinecontrol.cpp:1782-1786）：按布局方向
+           映射，RTL 下 NextWord 走 cursorWordBackward / home。 */
+        if (self->m_echoMode == (uint32_t)XLineControlEchoMode_Normal) {
+            if (xlc_wordForwardSign(self) > 0)
+                XLineControl_cursorWordForward(self, false);
+            else
+                XLineControl_cursorWordBackward(self, false);
+        } else if (xlc_wordForwardSign(self) > 0) {
             XLineControl_end(self, false);
+        } else {
+            XLineControl_home(self, false);
+        }
     }
     else if (xlc_matchKey(event, XKey_Left, XLC_MODS(XKeyboardModifier_ControlModifier))) {
-        if (self->m_echoMode == (uint32_t)XLineControlEchoMode_Normal)
-            XLineControl_cursorWordBackward(self, false);
-        else if (!XLineControl_isReadOnly(self))
-            XLineControl_home(self, false);
+        /* MoveToPreviousWord（qwidgetlinecontrol.cpp:1788-1793）。 */
+        if (self->m_echoMode == (uint32_t)XLineControlEchoMode_Normal) {
+            if (xlc_wordForwardSign(self) > 0)
+                XLineControl_cursorWordBackward(self, false);
+            else
+                XLineControl_cursorWordForward(self, false);
+        } else if (xlc_wordForwardSign(self) > 0) {
+            if (!XLineControl_isReadOnly(self))
+                XLineControl_home(self, false);
+        } else if (!XLineControl_isReadOnly(self)) {
+            XLineControl_end(self, false);
+        }
     }
     else if (xlc_matchKey(event, XKey_Right, XLC_MODS(XKeyboardModifier_ControlModifier | XKeyboardModifier_ShiftModifier))) {
-        if (self->m_echoMode == (uint32_t)XLineControlEchoMode_Normal)
-            XLineControl_cursorWordForward(self, true);
-        else
+        /* SelectNextWord（qwidgetlinecontrol.cpp:1795-1799）。 */
+        if (self->m_echoMode == (uint32_t)XLineControlEchoMode_Normal) {
+            if (xlc_wordForwardSign(self) > 0)
+                XLineControl_cursorWordForward(self, true);
+            else
+                XLineControl_cursorWordBackward(self, true);
+        } else if (xlc_wordForwardSign(self) > 0) {
             XLineControl_end(self, true);
+        } else {
+            XLineControl_home(self, true);
+        }
     }
     else if (xlc_matchKey(event, XKey_Left, XLC_MODS(XKeyboardModifier_ControlModifier | XKeyboardModifier_ShiftModifier))) {
-        if (self->m_echoMode == (uint32_t)XLineControlEchoMode_Normal)
-            XLineControl_cursorWordBackward(self, true);
-        else
+        /* SelectPreviousWord（qwidgetlinecontrol.cpp:1801-1805）。 */
+        if (self->m_echoMode == (uint32_t)XLineControlEchoMode_Normal) {
+            if (xlc_wordForwardSign(self) > 0)
+                XLineControl_cursorWordBackward(self, true);
+            else
+                XLineControl_cursorWordForward(self, true);
+        } else if (xlc_wordForwardSign(self) > 0) {
             XLineControl_home(self, true);
+        } else {
+            XLineControl_end(self, true);
+        }
     }
     else if (xlc_matchKey(event, XKey_Delete, XKeyboardModifier_NoModifier)) {
         if (!XLineControl_isReadOnly(self)) {
@@ -4287,14 +4385,12 @@ void XLineControl_setBlinkingCursorEnabled(XLineControl* self, bool enable)
         if (hints) {
             if (enable)
                 XObject_connect((XObject*)hints,
-                                  (size_t)XStyleHints_cursorFlashTimeChanged_signal(
-                                      hints, 0),
+                                  XSignal(XStyleHints_cursorFlashTimeChanged_signal),
                                   (XObject*)self, VXLineControl_styleHintsChanged,
                                   XConnectionType_Direct);
             else
                 XObject_disconnect((XObject*)hints,
-                                     (size_t)XStyleHints_cursorFlashTimeChanged_signal(
-                                         hints, 0),
+                                     XSignal(XStyleHints_cursorFlashTimeChanged_signal),
                                      (XObject*)self,
                                      VXLineControl_styleHintsChanged);
         }

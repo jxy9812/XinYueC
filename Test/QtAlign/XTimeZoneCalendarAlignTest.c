@@ -47,6 +47,59 @@
 #include "XCore/XCode/XAlgorithm/XStringUtils.h"
 
 #include <string.h>
+#include <stdlib.h>   /* setenv/unsetenv/getenv（系统本地时区用例控制 TZ） */
+
+/* ---- TZ 环境变量控制（系统本地时区后端用例专用） ----
+ * 本库助手（XTimeZone_createSystemLocal）**直接读 TZ 字符串**，不经
+ * libc tzset/localtime_r ⇒ setenv/unsetenv 后无需 tzset，改完立即生效。
+ * 每个用例自行保存/恢复，避免污染同进程的其它用例（运行器会先跑首遍、
+ * 必要时再跑复核遍，两遍都要恢复）。 */
+#if defined(_WIN32)
+static int xq_tzSet(const char* name, const char* value)
+{
+    return _putenv_s(name, value);
+}
+static int xq_tzUnset(const char* name)
+{
+    return _putenv_s(name, "");
+}
+#else
+static int xq_tzSet(const char* name, const char* value)
+{
+    return setenv(name, value, 1);
+}
+static int xq_tzUnset(const char* name)
+{
+    return unsetenv(name);
+}
+#endif
+
+typedef struct XqTzSave
+{
+    int had;           /**< 进入用例前 TZ 是否存在（区分「未设置」与「空串」）。 */
+    char value[512];   /**< 原值（存在时）。 */
+} XqTzSave;
+
+static void xq_tzSave(XqTzSave* s)
+{
+    const char* v;
+    if (!s) return;
+    s->had = 0;
+    s->value[0] = '\0';
+    v = getenv("TZ");
+    if (v) {
+        s->had = 1;
+        XSnprintf(s->value, sizeof(s->value), "%s", v);
+    }
+}
+
+static void xq_tzRestore(const XqTzSave* s)
+{
+    if (!s) return;
+    if (s->had) xq_tzSet("TZ", s->value);
+    else xq_tzUnset("TZ");
+}
+
 
 /* ---- 时区预期表（zoneinfo 独立读数，UTC 毫秒 → 偏移(秒)/isDst/缩写） ---- */
 typedef struct TzExp
@@ -363,6 +416,110 @@ XQ_TEST(XTimeZone, OffsetData)
     XTimeZone_release(&ny);
 }
 
+/* ==================== XTimeZone：系统本地时区后端（L3704 残差①） ====================
+ * 对标 Qt 6.8 QTimeZone::systemTimeZone() / QTimeZone(QTimeZone::LocalTime)：
+ * 系统时区是**有效**时区，偏移/缩写/id 来自系统时区库（本机 Qt 探针：
+ * TZ=Asia/Shanghai 时 id=Asia/Shanghai、offsetFromUtc=+28800、abbr=CST；
+ * TZ=UTC 时偏移 0）。本库 XTimeZone_createSystemLocal 的解析口径：
+ * ① TZ 环境变量（Area/City、:/绝对路径、绝对路径、UTC 别名）；
+ * ② /etc/localtime 的 readlink 目标（zoneinfo/ 之后段）或直接 TZif；
+ * ③ 全部失败 ⇒ invalid（fail-closed，不伪造零偏移成功）。
+ * 用例自己保存/恢复 TZ；断言不硬编码运行机器的城市（③ 只要求「可解析且
+ * 与直接解析 /etc/localtime 同源一致」）。 */
+XQ_TEST(XTimeZone, SystemLocalBackend)
+{
+    XqTzSave saved;
+    xq_tzSave(&saved);
+
+    /* ① TZ=Asia/Shanghai ⇒ +08:00（冬夏同值：上海无 DST；断言有效 + 偏移 +
+     *  id + 缩写，全部来自 TZif 解析而不是「缺省 0」）。
+     * A/B：把本助手摘成恒 invalid（或让 XDateTimeEdit 不走系统后端）⇒
+     *  isValid/偏移断言立即红。 */
+    if (xq_tzDatabaseAvailable()) {
+        XQ_CHECK_MSG(xq_tzSet("TZ", "Asia/Shanghai") == 0,
+                     "setenv TZ=Asia/Shanghai failed");
+        {
+            XTimeZone tz = XTimeZone_createSystemLocal();
+            XQ_CHECK_MSG(XTimeZone_isValid(&tz),
+                         "TZ=Asia/Shanghai should resolve to a valid zone");
+            if (XTimeZone_isValid(&tz)) {
+                XQ_CHECK_MSG(XTimeZone_offsetFromUtc(&tz, 1705320000000LL) == 28800,
+                             "winter offset got=%d want=28800",
+                             XTimeZone_offsetFromUtc(&tz, 1705320000000LL));
+                XQ_CHECK_MSG(XTimeZone_offsetFromUtc(&tz, 1721044800000LL) == 28800,
+                             "summer offset got=%d want=28800",
+                             XTimeZone_offsetFromUtc(&tz, 1721044800000LL));
+                XQ_CHECK_MSG(XTimeZone_id(&tz) != NULL &&
+                             XStrcmp(XTimeZone_id(&tz), "Asia/Shanghai") == 0,
+                             "id got=%s want=Asia/Shanghai",
+                             XTimeZone_id(&tz) ? XTimeZone_id(&tz) : "(null)");
+                {
+                    XString* ab = XTimeZone_abbreviation(&tz, 1705320000000LL);
+                    const char* u = ab ? XString_toUtf8(ab) : NULL;
+                    XQ_CHECK_MSG(u != NULL && XStrcmp(u, "CST") == 0,
+                                 "abbr got=%s want=CST", u ? u : "(null)");
+                    if (ab) XClassDelete(ab);
+                }
+            }
+            XTimeZone_release(&tz);
+        }
+    }
+
+    /* ② TZ=UTC ⇒ 偏移 0（固定零偏移；UTC 别名兜底不依赖 zoneinfo 文件，
+     * Windows/最小系统同样成立）。 */
+    XQ_CHECK_MSG(xq_tzSet("TZ", "UTC") == 0, "setenv TZ=UTC failed");
+    {
+        XTimeZone tz = XTimeZone_createSystemLocal();
+        XQ_CHECK_MSG(XTimeZone_isValid(&tz), "TZ=UTC should be a valid zone");
+        XQ_CHECK_MSG(XTimeZone_offsetFromUtc(&tz, 1705320000000LL) == 0,
+                     "TZ=UTC winter offset got=%d want=0",
+                     XTimeZone_offsetFromUtc(&tz, 1705320000000LL));
+        XQ_CHECK_MSG(XTimeZone_offsetFromUtc(&tz, 1721044800000LL) == 0,
+                     "TZ=UTC summer offset got=%d want=0",
+                     XTimeZone_offsetFromUtc(&tz, 1721044800000LL));
+        XTimeZone_release(&tz);
+    }
+
+    /* ③ 无 TZ ⇒ 回退 /etc/localtime。**不硬编码城市**：只断言「可解析且
+     *  有效」，且冬/夏两个时刻的偏移与直接解析 /etc/localtime 的 TZif
+     *  一致（证明 readlink 的 zoneinfo 段提取与直接读文件同源）；系统若
+     *  为 UTC（直接解析偏移 0）则本助手必须也是 0。 */
+    XQ_CHECK_MSG(xq_tzUnset("TZ") == 0, "unsetenv TZ failed");
+    {
+        XTimeZone sys = XTimeZone_createSystemLocal();
+        XTimeZone direct = XTimeZone_createIanaPath("/etc/localtime");
+        if (XTimeZone_isValid(&direct)) {
+            XQ_CHECK_MSG(XTimeZone_isValid(&sys),
+                         "no TZ: /etc/localtime parses but system local failed");
+            if (XTimeZone_isValid(&sys)) {
+                const int64_t instants[2] = { 1705320000000LL, 1721044800000LL };
+                int i;
+                for (i = 0; i < 2; ++i) {
+                    XQ_CHECK_MSG(XTimeZone_offsetFromUtc(&sys, instants[i]) ==
+                                 XTimeZone_offsetFromUtc(&direct, instants[i]),
+                                 "no TZ: offset mismatch vs /etc/localtime at %lld "
+                                 "(got=%d want=%d)",
+                                 (long long)instants[i],
+                                 XTimeZone_offsetFromUtc(&sys, instants[i]),
+                                 XTimeZone_offsetFromUtc(&direct, instants[i]));
+                }
+                if (XTimeZone_offsetFromUtc(&direct, 1721044800000LL) == 0) {
+                    XQ_CHECK_MSG(XTimeZone_offsetFromUtc(&sys, 1721044800000LL) == 0,
+                                 "system is UTC: offset got=%d want=0",
+                                 XTimeZone_offsetFromUtc(&sys, 1721044800000LL));
+                }
+            }
+        } else {
+            XQ_CHECK_MSG(true,
+                         "[skip] 本机无 /etc/localtime（无 TZ 回退用例跳过）");
+        }
+        XTimeZone_release(&sys);
+        XTimeZone_release(&direct);
+    }
+
+    xq_tzRestore(&saved);
+}
+
 /* ==================== XCalendar：构造 / 有效性 / 名 ==================== */
 
 XQ_TEST(XCalendar, ConstructAndName)
@@ -601,7 +758,24 @@ XQ_TEST(XCalendar, PropertyBoundsMatchQt)
 /* XDateTimeEdit.h 已在文件头部提前 include（宏可见性需要）。 */
 #include "XWidget.h"
 #include "XClass.h"
+#include "XEvent.h"            /* XKeyEvent_init / XKey_8（键入月段回归锁） */
+#include "XWidget_Protected.h" /* XWidget_keyPressEvent_base（按键投递入口） */
 
+/* 换历法 = 同一值（儒略日承载）换纪年解释，显示/解析/步进三条管线同步——
+ * 对标 QDateTimeEdit::setCalendar → setDateTime(QDateTime()) → 回填原值
+ * （qdatetimeedit.cpp:329-338）、textFromDateTime 的 calendar 参数
+ * （:1452-1456）与 QDateTimeParser 的 getDigit/setDigit/absoluteMax 全部
+ * 走 calendar（qdatetimeparser.cpp:60-69、127-210、227-263）。
+ * 期望文本全部取自本机 Qt 6.8.3 offscreen 探针（default format
+ * "yyyy/M/d HH:mm"，TZ=Asia/Shanghai）：
+ *   default            text=[2024/1/15 12:00]
+ *   setCalendar(Julian)        text=[2024/1/2 12:00]
+ *   setCalendar(IslamicCivil)  text=[1445/7/4 12:00]
+ *   setCalendar(Gregorian)     text=[2024/1/15 12:00]（可逆）
+ *   julian 2024-01-31          text=[2024/1/18 12:00]
+ *   julian 月段 stepBy(+1)     text=[2024/2/18 12:00]
+ *   islamic 日段 stepBy(+30)   text=[1445/7/30 12:00]
+ *   islamic 月段键入 8         text=[1445/8/4 12:00]（值 2024-02-14） */
 XQ_TEST(XDateTimeEdit, CalendarAccessors)
 {
     XDateTimeEdit* e = XDateTimeEdit_create(NULL, 0);
@@ -615,46 +789,218 @@ XQ_TEST(XDateTimeEdit, CalendarAccessors)
         XQ_CHECK(XCalendar_system(&c) == (int)XCalendarSystem_Gregorian);
     }
 
-    /* setCalendar 落值并被 calendar() 读回 */
+    /* 值固定为 2024-01-15 12:00（XDateTime 只承载儒略日 ⇒ 换历法不改时刻，
+     * 等价 Qt 的「setDateTime(QDateTime()) → 换历法 → 回填原值」）。 */
+    {
+        XDateTime v = XDateTime_create();
+        XQ_CHECK(XDateTime_setDate(&v, XDate_create_date(2024, 1, 15)));
+        XQ_CHECK(XDateTime_setTime(&v, XTime_create_time(12, 0, 0, 0)));
+        XDateTimeEdit_setDateTime(e, &v);
+    }
+    /* 公历：缺省格式 "yyyy/M/d HH:mm" → "2024/1/15 12:00"（Qt 探针同值）。 */
+    XQ_EQ_STR(XAbstractSpinBox_text((XAbstractSpinBox*)e),
+              "2024/1/15 12:00");
+
+    /* setCalendar(Julian)：落值 + 被 calendar() 读回 + **显示换成儒略历**
+     * （公历 2024-01-15 = 儒略 2024-01-02；Qt 探针 "2024/1/2 12:00"）。 */
     {
         XCalendar j = XCalendar_create_system((int)XCalendarSystem_Julian);
         XCalendar back;
         XDateTimeEdit_setCalendar(e, &j);
         back = XDateTimeEdit_calendar(e);
         XQ_CHECK(XCalendar_system(&back) == (int)XCalendarSystem_Julian);
+        XQ_EQ_STR(XAbstractSpinBox_text((XAbstractSpinBox*)e),
+                  "2024/1/2 12:00");
+        /* 分段文本与整体显示同源渲染（sectionText 亦按历法取段值）。 */
+        {
+            XString* s = XDateTimeEdit_sectionText(
+                e, (int)XDateTimeEditSection_DaySection);
+            const char* u = s ? XString_toUtf8(s) : NULL;
+            XQ_CHECK_MSG(u != NULL && XStrcmp(u, "2") == 0,
+                         "julian day section got=[%s] want=[2]",
+                         u ? u : "(null)");
+            if (s) XClassDelete(s);
+        }
 
-        /* 无效历法被忽略（保持原值，不「选了不兑现」成 Invalid） */
+        /* 无效历法被忽略（保持原值，不「选了不兑现」成 Invalid），
+         * 显示也不被扰动（Qt 侧 QCalendar 无无效态，此为本库 fail-closed 约定）。 */
         {
             XCalendar bad = XCalendar_create_name("Nonsense");
+            XQ_CHECK(!XCalendar_isValid(&bad));
             XDateTimeEdit_setCalendar(e, &bad);
             back = XDateTimeEdit_calendar(e);
             XQ_CHECK(XCalendar_system(&back) == (int)XCalendarSystem_Julian);
+            XQ_EQ_STR(XAbstractSpinBox_text((XAbstractSpinBox*)e),
+                      "2024/1/2 12:00");
         }
         /* NULL 与无效历法同款（不崩、不改值） */
         XDateTimeEdit_setCalendar(e, NULL);
         back = XDateTimeEdit_calendar(e);
         XQ_CHECK(XCalendar_system(&back) == (int)XCalendarSystem_Julian);
     }
+
+    /* setCalendar(IslamicCivil)：公历 2024-01-15 = 伊斯兰民用历 1445-07-04
+     * （Qt 探针 "1445/7/4 12:00"；JDN 独立复算
+     * 511705+177+4+1948439 = 2460325 同值）。 */
+    {
+        XCalendar ic = XCalendar_create_system(
+            (int)XCalendarSystem_IslamicCivil);
+        XDateTimeEdit_setCalendar(e, &ic);
+        XQ_EQ_STR(XAbstractSpinBox_text((XAbstractSpinBox*)e),
+                  "1445/7/4 12:00");
+        /* 值本身（XDateTime=儒略日）不变：换历法只换解释，不换时刻。 */
+        {
+            XDate d = XDateTimeEdit_date(e);
+            XQ_EQ_I64(XDate_year(&d), 2024);
+            XQ_EQ_I64(XDate_month(&d), 1);
+            XQ_EQ_I64(XDate_day(&d), 15);
+        }
+    }
+
+    /* 切回公历：显示回原值（双向可逆，对标 Qt 探针 greg-back）。 */
+    {
+        XCalendar g = XCalendar_create();  /* 缺省 Gregorian */
+        XDateTimeEdit_setCalendar(e, &g);
+        XQ_EQ_STR(XAbstractSpinBox_text((XAbstractSpinBox*)e),
+                  "2024/1/15 12:00");
+    }
     XClassDelete((XClass*)e);
 }
 
-XQ_TEST(XDateTimeEdit, TimeZoneAccessors)
+/* 步进 / 键入提交也按历法取段值、按历法折回（现状只落存储码时这三条
+ * 管线全走公历）。期望值来自本机 Qt 6.8.3 offscreen 探针（逐条对照见
+ * 上一用例头注；format "yyyy/M/d HH:mm"）。 */
+XQ_TEST(XDateTimeEdit, CalendarDrivesEditPipeline)
 {
     XDateTimeEdit* e = XDateTimeEdit_create(NULL, 0);
     XQ_CHECK_PTR(e);
     if (!e) return;
 
+    /* 公历 2024-01-31 12:00 = 儒略 2024-01-18（13 天差）。 */
+    {
+        XDateTime v = XDateTime_create();
+        XQ_CHECK(XDateTime_setDate(&v, XDate_create_date(2024, 1, 31)));
+        XQ_CHECK(XDateTime_setTime(&v, XTime_create_time(12, 0, 0, 0)));
+        XDateTimeEdit_setDateTime(e, &v);
+    }
+    {
+        XCalendar j = XCalendar_create_system((int)XCalendarSystem_Julian);
+        XDateTimeEdit_setCalendar(e, &j);
+    }
+    XQ_EQ_STR(XAbstractSpinBox_text((XAbstractSpinBox*)e),
+              "2024/1/18 12:00");
+
+    /* 月段步进按历法数字（getDigit/setDigit 走 calendar，
+     * qdatetimeparser.cpp:60-69、127-210）：儒略 2024-01-18 月 +1 →
+     * 儒略 2024-02-18（公历 2024-03-02）⇒ "2024/2/18 12:00"。
+     * 反证：按公历步进得公历 2024-02-29（日被 2 月钳）⇒ 儒略显示
+     * "2024/2/16"，与本断言不同。 */
+    XDateTimeEdit_setCurrentSection(e,
+        (int)XDateTimeEditSection_MonthSection);
+    XAbstractSpinBox_stepBy_base((XAbstractSpinBox*)e, 1);
+    XQ_EQ_STR(XAbstractSpinBox_text((XAbstractSpinBox*)e),
+              "2024/2/18 12:00");
+
+    /* 日段绝对上限取**历法当月天数**（absoluteMax(DaySection) →
+     * cur.date().daysInMonth(calendar)，qdatetimeparser.cpp:250-251）：
+     * 伊斯兰民用历 1445-07-04（公历 2024-01-15）日 +30 → 该月 30 天 ⇒
+     * 1445-07-30（公历 2024-02-10）⇒ "1445/7/30 12:00"。
+     * 反证：按公历上限 31 会落公历 2024-01-31 ⇒ 伊斯兰显示
+     * "1445/7/20"。 */
+    {
+        XDateTime v = XDateTime_create();
+        XCalendar ic = XCalendar_create_system(
+            (int)XCalendarSystem_IslamicCivil);
+        XQ_CHECK(XDateTime_setDate(&v, XDate_create_date(2024, 1, 15)));
+        XQ_CHECK(XDateTime_setTime(&v, XTime_create_time(12, 0, 0, 0)));
+        XDateTimeEdit_setCalendar(e, &ic);
+        XDateTimeEdit_setDateTime(e, &v);
+        XQ_EQ_STR(XAbstractSpinBox_text((XAbstractSpinBox*)e),
+                  "1445/7/4 12:00");
+        XDateTimeEdit_setCurrentSection(e,
+            (int)XDateTimeEditSection_DaySection);
+        XAbstractSpinBox_stepBy_base((XAbstractSpinBox*)e, 30);
+        XQ_EQ_STR(XAbstractSpinBox_text((XAbstractSpinBox*)e),
+                  "1445/7/30 12:00");
+
+        /* 键入月段（xdt_applySectionValue 落账）按历法折回：键入 8 →
+         * 伊斯兰 1445-08-04（公历 2024-02-14）⇒ "1445/8/4 12:00"。
+         * 反证：按公历写入得公历 2024-08-15 ⇒ 伊斯兰显示
+         * "1446/2/9"。 */
+        XDateTimeEdit_setDateTime(e, &v);   /* 值回 2024-01-15（1445-07-04） */
+        XDateTimeEdit_setCurrentSection(e,
+            (int)XDateTimeEditSection_MonthSection);
+        {
+            XKeyEvent ke;
+            XKeyEvent_init(&ke, XEVENT_TYPE_KEY_PRESS, (int)XKey_8,
+                           XKeyboardModifier_NoModifier);
+            XWidget_keyPressEvent_base((XWidget*)e, (XEvent*)&ke);
+        }
+        XQ_EQ_STR(XAbstractSpinBox_text((XAbstractSpinBox*)e),
+                  "1445/8/4 12:00");
+        {
+            XDate d = XDateTimeEdit_date(e);
+            XQ_EQ_I64(XDate_year(&d), 2024);
+            XQ_EQ_I64(XDate_month(&d), 2);
+            XQ_EQ_I64(XDate_day(&d), 14);
+        }
+    }
+    XClassDelete((XClass*)e);
+}
+
+/** @brief 控件当前值在其**当前时区**下的 UTC 瞬时（毫秒）。
+ *  @details setTimeZone 是「瞬时重表达」（Qt 6.8 updateTimeZone 口径）：
+ *           墙上钟变、瞬时不变 ⇒ 用它判定每次切换前后不变。
+ *           spec=LocalTime（未显式设区）在 Qt 是
+ *           QTimeZone(QTimeZone::LocalTime) 短数据时区 ⇒ 系统本地时区；
+ *           本库对应 XTimeZone_createSystemLocal（解析失败按零偏移）。 */
+static int64_t xq_xdtInstantOf(XDateTimeEdit* e)
+{
+    const XTimeZone* tz = XDateTimeEdit_timeZone(e);
+    int64_t wallMs = XDateTime_toMSecsSinceEpoch(XDateTimeEdit_dateTime(e));
+    if (XTimeZone_spec(tz) == XTimeSpec_LocalTime) {
+        XTimeZone sys = XTimeZone_createSystemLocal();
+        int64_t utcMs = XTimeZone_localMsToUtcMs(&sys, wallMs);
+        XTimeZone_release(&sys);
+        return utcMs;
+    }
+    return XTimeZone_localMsToUtcMs(tz, wallMs);
+}
+
+XQ_TEST(XDateTimeEdit, TimeZoneAccessors)
+{
+    XqTzSave tzSaved;
+    XDateTimeEdit* e;
+    const int64_t instant0 = 946684800000LL; /* 构造值 2000-01-01T00:00Z */
+
+    /* 本用例的基线断言是「LocalTime = 零偏移」（00:00 → 08:00+08）。系统
+     * 本地时区后端接线后，结果取决于运行机器的 /etc/localtime ⇒ 必须显式
+     * 钉住 TZ=UTC（本库助手直接读 TZ，UTC 别名不依赖 zoneinfo，Windows 也
+     * 成立），退出时恢复。 */
+    xq_tzSave(&tzSaved);
+    XQ_CHECK_MSG(xq_tzSet("TZ", "UTC") == 0, "setenv TZ=UTC failed");
+
+    e = XDateTimeEdit_create(NULL, 0);
+    XQ_CHECK_PTR(e);
+    if (!e) { xq_tzRestore(&tzSaved); return; }
+
     /* 默认 timeZone = 无效（Qt 默认 QTimeZone()），spec=LocalTime */
     XQ_CHECK(!XTimeZone_isValid(XDateTimeEdit_timeZone(e)));
     XQ_CHECK(XTimeZone_spec(XDateTimeEdit_timeZone(e)) == (int)XTimeSpec_LocalTime);
 
-    /* setTimeZone(固定偏移)：值拷贝 + spec 联动 */
+    /* setTimeZone(固定偏移)：值拷贝 + spec 联动 + **瞬时重表达**
+     * （TZ=UTC ⇒ LocalTime 零偏移 ⇒ 00:00 → 08:00+08，瞬时不变）。 */
     {
         XTimeZone off = XTimeZone_createOffset(8 * 3600);
         XDateTimeEdit_setTimeZone(e, &off);
         XQ_CHECK(XTimeZone_spec(XDateTimeEdit_timeZone(e)) == (int)XTimeSpec_OffsetFromUTC);
         XQ_CHECK(XTimeZone_offsetFromUtc(XDateTimeEdit_timeZone(e), 0) == 8 * 3600);
         XQ_CHECK(XDateTimeEdit_timeSpec(e) == (int)XTimeSpec_OffsetFromUTC);
+        {
+            XTime tv = XDateTimeEdit_time(e);
+            XQ_EQ_I64(XTime_hour(&tv), 8);
+            XQ_EQ_I64(xq_xdtInstantOf(e), instant0);
+        }
         /* 调用方持有的 off 仍有效（所有权未转移），由调用方释放 */
         XQ_CHECK(XTimeZone_isValid(&off));
         XTimeZone_release(&off);
@@ -662,20 +1008,29 @@ XQ_TEST(XDateTimeEdit, TimeZoneAccessors)
         XQ_CHECK(XTimeZone_offsetFromUtc(XDateTimeEdit_timeZone(e), 0) == 8 * 3600);
     }
 
-    /* setTimeZone(UTC) 覆盖旧值，且旧的堆资源被正确释放（泄漏门由运行器判） */
+    /* setTimeZone(UTC) 覆盖旧值，且旧的堆资源被正确释放（泄漏门由运行器判）；
+     * 08:00+08 → 00:00Z（瞬时不变）。 */
     {
         XTimeZone utc = XTimeZone_createUtc();
         XDateTimeEdit_setTimeZone(e, &utc);
         XQ_CHECK(XTimeZone_spec(XDateTimeEdit_timeZone(e)) == (int)XTimeSpec_UTC);
         XQ_CHECK(XTimeZone_offsetFromUtc(XDateTimeEdit_timeZone(e), 0) == 0);
+        {
+            XTime tv = XDateTimeEdit_time(e);
+            XQ_EQ_I64(XTime_hour(&tv), 0);
+            XQ_EQ_I64(xq_xdtInstantOf(e), instant0);
+        }
     }
 
-    /* setTimeZone(NULL) 回落 LocalTime（对齐 Qt 的无效 QTimeZone） */
+    /* setTimeZone(NULL) 回落 LocalTime（对齐 Qt 的无效 QTimeZone）；
+     * 本库 LocalTime 按零偏移 ⇒ 值不变、瞬时不变。 */
     XDateTimeEdit_setTimeZone(e, NULL);
     XQ_CHECK(XTimeZone_spec(XDateTimeEdit_timeZone(e)) == (int)XTimeSpec_LocalTime);
     XQ_CHECK(XDateTimeEdit_timeSpec(e) == (int)XTimeSpec_LocalTime);
+    XQ_EQ_I64(xq_xdtInstantOf(e), instant0);
 
-    /* IANA：深拷贝（id 可读回、偏移与值对象一致），且重复设置同值应早退 */
+    /* IANA：深拷贝（id 可读回、偏移与值对象一致），且重复设置同值应早退；
+     * 00:00(LocalTime/0) → 1999-12-31 19:00 EST（瞬时不变）。 */
     {
         XTimeZone ny = XTimeZone_createIana("America/New_York");
         if (XTimeZone_isValid(&ny)) {
@@ -685,14 +1040,168 @@ XQ_TEST(XDateTimeEdit, TimeZoneAccessors)
             XQ_CHECK(XStrcmp(XTimeZone_id(XDateTimeEdit_timeZone(e)), "America/New_York") == 0);
             XQ_CHECK(XTimeZone_offsetFromUtc(XDateTimeEdit_timeZone(e), 1705320000000LL) == -18000); /* EST */
             XQ_CHECK(XTimeZone_offsetFromUtc(XDateTimeEdit_timeZone(e), 1721044800000LL) == -14400); /* EDT */
-            /* 同值再设：不崩、值不变 */
+            {
+                XDate dv = XDateTimeEdit_date(e);
+                XTime tv = XDateTimeEdit_time(e);
+                XQ_EQ_I64(XDate_year(&dv), 1999);
+                XQ_EQ_I64(XDate_month(&dv), 12);
+                XQ_EQ_I64(XDate_day(&dv), 31);
+                XQ_EQ_I64(XTime_hour(&tv), 19);
+                XQ_EQ_I64(xq_xdtInstantOf(e), instant0);
+            }
+            /* 同值再设：不崩、值/瞬时不变（早退不重复换算） */
             XDateTimeEdit_setTimeZone(e, &ny);
             XQ_CHECK(XTimeZone_offsetFromUtc(XDateTimeEdit_timeZone(e), 1721044800000LL) == -14400);
+            XQ_EQ_I64(xq_xdtInstantOf(e), instant0);
         }
         XTimeZone_release(&ny);
     }
 
     XClassDelete((XClass*)e);
+    xq_tzRestore(&tzSaved);
+}
+
+/* ==================== XDateTimeEdit：LocalTime 系统时区后端（L3704 残差①） ====================
+ * Qt 6.8 依据：QDateTimeEditPrivate 的默认 timeZone 成员是
+ * `QTimeZone(QTimeZone::LocalTime)`（qdatetimeedit_p.h:40，
+ * QDateTimeEditPrivate(const QTimeZone &zone = QTimeZone::LocalTime)），
+ * QDateTimeEditPrivate::updateTimeZone 对 minimum/maximum/value 逐个
+ * `toTimeZone(timeZone)`（qdatetimeedit.cpp:1775-1789）；系统本地时区的
+ * offset/id/abbrev 来自 QTimeZone::systemTimeZone()
+ * （qtimezone.cpp:1424-1439，本机探针 TZ=Asia/Shanghai ⇒ +28800/CST/
+ * Asia/Shanghai）。
+ * 本用例把进程 TZ 钉成 Asia/Shanghai，验证：
+ * ① 默认 LocalTime 的旧时区 = 系统本地（+08:00）⇒ setTimeZone(UTC)
+ *    08:00? 否：12:00(+08) → 04:00Z；
+ * ② 't' 记号按系统时区渲染（短名 = 系统时区缩写，不是旧实现的 "UTC"）；
+ * ③ setTimeZone(NULL) 回 LocalTime ⇒ 12:00(+08)，瞬时保持；
+ * ④ setTimeZone(显式系统时区句柄) 幂等（值不变、spec/id 回读正确）。 */
+XQ_TEST(XDateTimeEdit, LocalTimeBackend)
+{
+    XqTzSave saved;
+    XDateTimeEdit* e;
+    int64_t instant0;
+    int64_t diffMs;
+
+    xq_tzSave(&saved);
+    if (!xq_tzDatabaseAvailable()) { xq_tzRestore(&saved); return; }
+    XQ_CHECK_MSG(xq_tzSet("TZ", "Asia/Shanghai") == 0,
+                 "setenv TZ=Asia/Shanghai failed");
+
+    e = XDateTimeEdit_create(NULL, 0);
+    XQ_CHECK_PTR(e);
+    if (!e) { xq_tzRestore(&saved); return; }
+    XDateTimeEdit_setDisplayFormat(e, "yyyy-MM-dd HH:mm");
+    {
+        XDateTime v = XDateTime_create();
+        XQ_CHECK(XDateTime_setDate(&v, XDate_create_date(2024, 1, 15)));
+        XQ_CHECK(XDateTime_setTime(&v, XTime_create_time(12, 0, 0, 0)));
+        XDateTimeEdit_setDateTime(e, &v);
+    }
+    XQ_EQ_STR(XAbstractSpinBox_text((XAbstractSpinBox*)e),
+              "2024-01-15 12:00");
+
+    /* 默认时区回读：spec=LocalTime（Qt 的 timeZone() 是有效短数据时区；
+     * 本库以 spec=LocalTime 承载「未显式设区」，系统时区另行解析）。 */
+    XQ_CHECK(XTimeZone_spec(XDateTimeEdit_timeZone(e)) == (int)XTimeSpec_LocalTime);
+    XQ_CHECK(XDateTimeEdit_timeSpec(e) == (int)XTimeSpec_LocalTime);
+
+    /* 生效偏移 = 系统本地 +08:00（从值 12:00 反推瞬时 04:00Z）。 */
+    instant0 = xq_xdtInstantOf(e);
+    XQ_EQ_I64(instant0, 1705291200000LL); /* 2024-01-15T04:00:00Z */
+    {
+        XTimeZone sys = XTimeZone_createSystemLocal();
+        XQ_CHECK_MSG(XTimeZone_isValid(&sys),
+                     "TZ=Asia/Shanghai should resolve (system local backend)");
+        XQ_CHECK_MSG(XTimeZone_offsetFromUtc(&sys, instant0) == 28800,
+                     "system offset got=%d want=28800",
+                     XTimeZone_offsetFromUtc(&sys, instant0));
+        XTimeZone_release(&sys);
+    }
+
+    /* 't' 记号（1 档短名）按系统时区渲染：旧实现（LocalTime=UTC）会渲染
+     * "UTC"；接线后必须是系统时区缩写（TZ=Asia/Shanghai ⇒ "CST"，与
+     * XTimeZone_abbreviation 同源，动态取值不硬编码）。 */
+    {
+        XTimeZone sys = XTimeZone_createSystemLocal();
+        XString* ab = XTimeZone_abbreviation(&sys, instant0);
+        const char* u = ab ? XString_toUtf8(ab) : NULL;
+        char want[96];
+        XSnprintf(want, sizeof(want), "2024-01-15 12:00 %s",
+                  (u && u[0]) ? u : "UTC");
+        XDateTimeEdit_setDisplayFormat(e, "yyyy-MM-dd HH:mm t");
+        XQ_EQ_STR(XAbstractSpinBox_text((XAbstractSpinBox*)e), want);
+        /* 3 档偏移带冒号也应来自系统时区（+08:00），不是 "+00:00"。 */
+        XDateTimeEdit_setDisplayFormat(e, "yyyy-MM-dd HH:mm ttt");
+        XQ_CHECK_MSG(XStrstr(XAbstractSpinBox_text((XAbstractSpinBox*)e),
+                             "+08:00") != NULL,
+                     "'ttt' got=[%s] want contains +08:00",
+                     XAbstractSpinBox_text((XAbstractSpinBox*)e));
+        XDateTimeEdit_setDisplayFormat(e, "yyyy-MM-dd HH:mm");
+        if (ab) XClassDelete(ab);
+        XTimeZone_release(&sys);
+    }
+
+    /* setTimeZone(UTC)：瞬时重表达 ⇒ 12:00(+08) → 04:00Z，瞬时不变。 */
+    {
+        XTimeZone utc = XTimeZone_createUtc();
+        XDateTimeEdit_setTimeZone(e, &utc);
+        XQ_CHECK(XTimeZone_spec(XDateTimeEdit_timeZone(e)) == (int)XTimeSpec_UTC);
+        XQ_CHECK(XDateTimeEdit_timeSpec(e) == (int)XTimeSpec_UTC);
+        {
+            XTime tv = XDateTimeEdit_time(e);
+            XQ_EQ_I64(XTime_hour(&tv), 4);
+            XQ_EQ_I64(XTime_minute(&tv), 0);
+        }
+        XQ_EQ_STR(XAbstractSpinBox_text((XAbstractSpinBox*)e),
+                  "2024-01-15 04:00");
+        XQ_EQ_I64(xq_xdtInstantOf(e), instant0);
+    }
+
+    /* setTimeZone(NULL) 回 LocalTime（系统本地 +08）：04:00Z → 12:00(+08)，
+     * 瞬时保持；日期时间与偏移的差值正好是系统偏移 8h。 */
+    {
+        XDateTime utcWall = *XDateTimeEdit_dateTime(e); /* 04:00（UTC 墙上钟） */
+        XDateTime localWall;
+        XDateTimeEdit_setTimeZone(e, NULL);
+        XQ_CHECK(XTimeZone_spec(XDateTimeEdit_timeZone(e)) == (int)XTimeSpec_LocalTime);
+        XQ_CHECK(XDateTimeEdit_timeSpec(e) == (int)XTimeSpec_LocalTime);
+        localWall = *XDateTimeEdit_dateTime(e);
+        {
+            XTime tv = XDateTime_time(&localWall);
+            XQ_EQ_I64(XTime_hour(&tv), 12);
+            XQ_EQ_I64(XTime_minute(&tv), 0);
+        }
+        XQ_EQ_STR(XAbstractSpinBox_text((XAbstractSpinBox*)e),
+                  "2024-01-15 12:00");
+        diffMs = XDateTime_toMSecsSinceEpoch(&localWall) -
+                 XDateTime_toMSecsSinceEpoch(&utcWall);
+        XQ_EQ_I64(diffMs, 8LL * 3600 * 1000); /* 墙上钟差 = 系统偏移 */
+        XQ_EQ_I64(xq_xdtInstantOf(e), instant0);
+    }
+
+    /* setTimeZone(显式系统时区句柄)：同一系统时区 ⇒ 值/瞬时不变、spec 与
+     * id 回读为 TimeZone/Asia/Shanghai（深拷贝路径）。 */
+    {
+        XTimeZone sys = XTimeZone_createSystemLocal();
+        XDateTimeEdit_setTimeZone(e, &sys);
+        XQ_CHECK(XTimeZone_spec(XDateTimeEdit_timeZone(e)) == (int)XTimeSpec_TimeZone);
+        XQ_CHECK_MSG(XTimeZone_id(XDateTimeEdit_timeZone(e)) != NULL &&
+                     XStrcmp(XTimeZone_id(XDateTimeEdit_timeZone(e)),
+                             "Asia/Shanghai") == 0,
+                     "id got=%s want=Asia/Shanghai",
+                     XTimeZone_id(XDateTimeEdit_timeZone(e)) ?
+                     XTimeZone_id(XDateTimeEdit_timeZone(e)) : "(null)");
+        {
+            XTime tv = XDateTimeEdit_time(e);
+            XQ_EQ_I64(XTime_hour(&tv), 12);
+        }
+        XQ_EQ_I64(xq_xdtInstantOf(e), instant0);
+        XTimeZone_release(&sys);
+    }
+
+    XClassDelete((XClass*)e);
+    xq_tzRestore(&saved);
 }
 #endif /* XB1_WIDGET_LINKAGE_READY && XGUI_ON && XWIDGET_ON && XABSTRACTSPINBOX_ON && XDATETIMEEDIT_ON */
 

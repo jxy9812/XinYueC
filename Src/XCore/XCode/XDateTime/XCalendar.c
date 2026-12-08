@@ -12,13 +12,23 @@
  *               既有 XDate 的儒略日换算（AGENTS.md 铁律 4），不重复实现；
  *             - qjuliancalendar.cpp:60-80（Julian 4 年周期）；
  *             - qmilankoviccalendar.cpp:49-96（900 年周期闰年规则与换算）；
+ *             - qjalalicalendar.cpp:16-19（cycleDays=1029983、cycleYears=
+ *               2820、yearLength=365 + 683/2820、jalaliEpoch=2121446）、
+ *               :94-101 isLeapYear、:118-132 dateToJulianDay、
+ *               :134-154 julianDayToDate、:156-162 daysInMonth——**纯算术、
+ *               无数据表**（qjalalicalendar_data_p.h 只承载 CLDR 月名，
+ *               属控件层，不属本模块）；
  *             - qislamiccivilcalendar.cpp:54-105（30 年周期、EpochJd=
  *               1948440、ThirtyYears/ElevenMonths）。
  *
  *             本机 Qt 6.8.0 实跑对拍（g++ + libQt6Core，见施工记录）：
- *             四历法 JDN 2299161/2440588/2451545/2460677 的 partsFromDate
+ *             五历法 JDN 2299161/2440588/2451545/2460677 的 partsFromDate
  *             与 dateFromParts 往返，及 leap1900/2000、daysInMonth(2,y)
- *             逐值一致；断言锁在 Test/QtAlign/XTimeZoneCalendarAlignTest.c。
+ *             逐值一致；Jalali 另对拍公历 2024-01-01 ↔ 1402-10-11
+ *             （JDN 2460311）、1403-01-01 ↔ 2024-03-20、1403 闰年
+ *             （1403-12-30 valid、1402-12-30 invalid）。断言锁在
+ *             Test/QtAlign/XTimeZoneCalendarAlignTest.c 与
+ *             Test/QtAlign/XCalendarWidgetAlignTest.c。
  *
  *             【负年份/无 0 年口径】与 Qt 一致：year<=0 时内部 +1 转为
  *             连续纪年（yearMonthToYearDays）。本库 XDate 只承载 1..9999
@@ -26,8 +36,11 @@
  */
 #include "XCalendar.h"
 #include "XStringUtils.h"
+#include <limits.h> /* INT_MIN：QCalendar::Unspecified（qcalendar.h:57） */
+#include <math.h>   /* floor：Jalali firstDayOfYear / julianDayToDate 的
+                     * qFloor(year * yearLength)（qjalalicalendar.cpp:36/137） */
 /* 儒略日存取（XDate_toJulianDay/fromJulianDay）已正式公开在 XDate.h
- * （XCalendar.h:62 已含），原过渡桥 XDateTimeJdn_Protected.h 已删除。 */
+ * （XCalendar.h 已含），原过渡桥 XDateTimeJdn_Protected.h 已删除。 */
 
 /* ---- 内部原语（Qt QRoundingDown::qDivMod 的 C 版：向下取整除法） ---- */
 
@@ -201,6 +214,110 @@ static XCalendarYearMonthDay xcal_islamicFromJd(int64_t jd)
     return r;
 }
 
+/* ---- Jalali（波斯历 / Solar Hijri）：纯算术，无数据表 ----
+ * 取证 qjalalicalendar.cpp:16-19（常量）、:94-101（闰年）、:118-132
+ * （dateToJulianDay）、:134-154（julianDayToDate）、:156-162（月天数）。
+ * Qt 的实现以「2820 年大周期 + 每周期 1029983 天 + 平均年长
+ * 365 + 683/2820 天」做闭式换算（Ahmad Birashk 算法），不依赖历表；
+ * 本模块逐行移植同一算式（含 qFloor 的浮点 floor 口径），故与 Qt
+ * 逐值一致（本机 Qt 6.8.0 探针：公历 2024-01-01 → 1402-10-11）。 */
+#define XCAL_JALALI_CYCLE_DAYS   1029983                 /* qjalalicalendar.cpp:16 */
+#define XCAL_JALALI_CYCLE_YEARS  2820                    /* :17 */
+#define XCAL_JALALI_EPOCH        2121446                 /* :19 */
+#define XCAL_JALALI_YEAR_LENGTH  365.24219858156028368   /* :18 = 365 + 683/2820 */
+
+/** @brief Jalali 闰年（qjalalicalendar.cpp:94-101）。
+ * @note  Qt 用 `qMod<2820>((year + 2346) * 683) < 683`；year<0 先 ++year
+ *        （无 0 年口径）。未指定年（INT_MIN）返回 false——XCalendar 的
+ *        int 参数不会携带 QCalendar::Unspecified，仍照抄守卫。 */
+static bool xcal_leapJalali(int year)
+{
+    int64_t y = year;
+    if (year == INT_MIN) return false;          /* QCalendar::Unspecified */
+    /* 注意与 Julian/Islamic 的「year<=0 ⇒ +1」写法不同：Qt 只对
+     * **year<0** 做 ++year（qjalalicalendar.cpp:98-99），year==0 照算
+     * ⇒ 本机 Qt 6.8.0 探针 isLeapYear(0)==true（既有 Julian 辅助的
+     * year==0 口径是另一处登记差异，不在本历法范围）。 */
+    if (y < 0) ++y;
+    return xtz_fmod((y + 2346) * 683, XCAL_JALALI_CYCLE_YEARS) < 683;
+}
+
+/** @brief Jalali 某年某月天数（qjalalicalendar.cpp:156-162）。 */
+static int xcal_daysInMonthJalali(int month, int year)
+{
+    if (year && month > 0 && month <= 12)
+        return (month < 7) ? 31
+             : ((month < 12 || xcal_leapJalali(year)) ? 30 : 29);
+    return 0;
+}
+
+/** @brief Jalali 某年在周期内的首日（qjalalicalendar.cpp:34-38：
+ *         `firstDayOfYear = epoch + cycleNo*cycleDays + qFloor(year*yearLength)`）。 */
+static int64_t xcal_jalaliFirstDayOfYear(int64_t yearInCycle, int64_t cycleNo)
+{
+    double doy = (double)yearInCycle * XCAL_JALALI_YEAR_LENGTH;
+    int64_t firstDoy = (int64_t)floor(doy);
+    return XCAL_JALALI_EPOCH + cycleNo * XCAL_JALALI_CYCLE_DAYS + firstDoy;
+}
+
+/** @brief Jalali 年月日 → 儒略日（qjalalicalendar.cpp:118-132）。 */
+static int64_t xcal_jdFromJalali(int year, int month, int day)
+{
+    int64_t y, dayInYear;
+    int64_t c, yearInCycle;
+    int dim, i;
+    dim = xcal_daysInMonthJalali(month, year);
+    if (dim <= 0 || day < 1 || day > dim) return -1;
+    /* `const int y = year - (year < 0 ? 474 : 475);`
+     * 本库纪年域 year>=1（见 XCalendar_isDateValid），该分支仍照抄。 */
+    y = (int64_t)year - ((year < 0) ? 474 : 475);
+    c = xtz_fdiv(y, XCAL_JALALI_CYCLE_YEARS);
+    yearInCycle = y - c * XCAL_JALALI_CYCLE_YEARS;
+    dayInYear = day;
+    for (i = 1; i < month; ++i)
+        dayInYear += xcal_daysInMonthJalali(i, year);
+    return xcal_jalaliFirstDayOfYear(yearInCycle, c) + dayInYear - 1;
+}
+
+/** @brief 儒略日 → Jalali 年月日（qjalalicalendar.cpp:134-154）。
+ * @note  年号 <=0 时按无法在本库纪年域表示返回 m_isValid=false
+ *        （与 Julian/Milankovic/IslamicCivil 的 year>=1 约定同款；
+ *        XDate 只承载公历 1..9999）。 */
+static XCalendarYearMonthDay xcal_jalaliFromJd(int64_t jd)
+{
+    XCalendarYearMonthDay r;
+    int64_t c, cycleStart, yearInCycle, year, day, month, last;
+    r.year = 0; r.month = 0; r.day = 0; r.m_isValid = false;
+    c = xtz_fdiv(jd - XCAL_JALALI_EPOCH, XCAL_JALALI_CYCLE_DAYS);
+    cycleStart = XCAL_JALALI_EPOCH + c * XCAL_JALALI_CYCLE_DAYS;
+    yearInCycle = (int64_t)floor((double)(jd - cycleStart) /
+                                 XCAL_JALALI_YEAR_LENGTH);
+    year = yearInCycle + 475 + c * XCAL_JALALI_CYCLE_YEARS;
+    day = jd - xcal_jalaliFirstDayOfYear(yearInCycle, c) + 1;
+    /* `if (day > daysInYear(year <= 0 ? year - 1 : year))`：Qt 的年初
+     * 换算在年号非正时用 year-1 取年长（qjalalicalendar.cpp:140）。 */
+    {
+        int64_t probeYear = (year <= 0) ? (year - 1) : year;
+        int64_t diy = 0;
+        int64_t mm;
+        for (mm = 1; mm <= 12; ++mm)
+            diy += xcal_daysInMonthJalali((int)mm, (int)probeYear);
+        if (day > diy) { ++year; day = 1; }
+    }
+    if (year <= 0) --year;
+    for (month = 1; month < 12; ++month) {
+        last = xcal_daysInMonthJalali((int)month, (int)year);
+        if (day <= last) break;
+        day -= last;
+    }
+    r.year = (int)year;
+    r.month = (int)month;
+    r.day = (int)day;
+    /* 纪年域：year>=1（负年号对应公历 622 年以前，超出 XDate 承载约定）。 */
+    r.m_isValid = (year >= 1 && year <= 99999);
+    return r;
+}
+
 /* ---- 各历法：闰年 / 月天数 / 年天数 ---- */
 
 static bool xcal_leapGregorian(int year)
@@ -242,6 +359,7 @@ static bool xcal_isLeap(const XCalendar* cal, int year)
     case XCalendarSystem_Gregorian:    return xcal_leapGregorian(year);
     case XCalendarSystem_Julian:       return xcal_leapJulian(year);
     case XCalendarSystem_Milankovic:   return xcal_leapMilankovic(year);
+    case XCalendarSystem_Jalali:       return xcal_leapJalali(year);
     case XCalendarSystem_IslamicCivil: return xcal_leapIslamic(year);
     default: return false;
     }
@@ -298,6 +416,9 @@ XCalendar XCalendar_create_name(const char* utf8Name)
         cal.m_system = (int)XCalendarSystem_Julian;
     else if (XStrcasecmp(utf8Name, "Milankovic") == 0)
         cal.m_system = (int)XCalendarSystem_Milankovic;
+    else if (XStrcasecmp(utf8Name, "Jalali") == 0 ||
+             XStrcasecmp(utf8Name, "Persian") == 0)
+        cal.m_system = (int)XCalendarSystem_Jalali;   /* nameList：qjalalicalendar.cpp:86-92 */
     else if (XStrcasecmp(utf8Name, "Islamic Civil") == 0 ||
              XStrcasecmp(utf8Name, "IslamicCivil") == 0 ||
              XStrcasecmp(utf8Name, "islamic-civil") == 0 ||
@@ -314,6 +435,7 @@ bool XCalendar_isValid(const XCalendar* cal)
     case XCalendarSystem_Gregorian:
     case XCalendarSystem_Julian:
     case XCalendarSystem_Milankovic:
+    case XCalendarSystem_Jalali:
     case XCalendarSystem_IslamicCivil:
         return true;
     default:
@@ -333,6 +455,7 @@ const char* XCalendar_name(const XCalendar* cal)
     case XCalendarSystem_Gregorian:    return "Gregorian";
     case XCalendarSystem_Julian:       return "Julian";
     case XCalendarSystem_Milankovic:   return "Milankovic";
+    case XCalendarSystem_Jalali:       return "Jalali";   /* qjalalicalendar.cpp:81-84 */
     case XCalendarSystem_IslamicCivil: return "Islamic Civil";
     default: return "";
     }
@@ -353,6 +476,8 @@ int XCalendar_daysInMonth(const XCalendar* cal, int month, int year)
     if (year == 0) return 0;
     if (cal->m_system == (int)XCalendarSystem_IslamicCivil)
         return xcal_daysInMonthIslamic(cal, month, year);
+    if (cal->m_system == (int)XCalendarSystem_Jalali)
+        return xcal_daysInMonthJalali(month, year);
     return xcal_daysInMonthRoman(cal, month, year);
 }
 
@@ -394,6 +519,7 @@ bool XCalendar_isDateValid(const XCalendar* cal, int year, int month, int day)
         switch (cal->m_system) {
         case XCalendarSystem_Julian:       jd = xcal_jdFromJulian(year, month, day); break;
         case XCalendarSystem_Milankovic:   jd = xcal_jdFromMilankovic(year, month, day); break;
+        case XCalendarSystem_Jalali:       jd = xcal_jdFromJalali(year, month, day); break;
         case XCalendarSystem_IslamicCivil: jd = xcal_jdFromIslamicCivil(year, month, day); break;
         default: break;
         }
@@ -447,10 +573,13 @@ int XCalendar_maximumDaysInMonth(const XCalendar* cal)
 
 int XCalendar_minimumDaysInMonth(const XCalendar* cal)
 {
-    /* Qt 探针：Gregorian/Julian/Milankovic = 28，IslamicCivil = 29。
-     * 原实现恒 28。 */
+    /* Qt 探针：Gregorian/Julian/Milankovic = 28，Jalali = 29（12 月平年
+     * 29 天），IslamicCivil = 29。原实现恒 28。 */
     if (!XCalendar_isValid(cal)) return 0;
-    return (cal->m_system == (int)XCalendarSystem_IslamicCivil) ? 29 : 28;
+    if (cal->m_system == (int)XCalendarSystem_IslamicCivil ||
+        cal->m_system == (int)XCalendarSystem_Jalali)
+        return 29;
+    return 28;
 }
 
 int XCalendar_maximumMonthsInYear(const XCalendar* cal)
@@ -472,6 +601,8 @@ XDate XCalendar_dateFromParts(const XCalendar* cal, int year, int month, int day
         jd = xcal_jdFromJulian(year, month, day); break;
     case XCalendarSystem_Milankovic:
         jd = xcal_jdFromMilankovic(year, month, day); break;
+    case XCalendarSystem_Jalali:
+        jd = xcal_jdFromJalali(year, month, day); break;
     case XCalendarSystem_IslamicCivil:
         jd = xcal_jdFromIslamicCivil(year, month, day); break;
     default: break;
@@ -496,6 +627,8 @@ XCalendarYearMonthDay XCalendar_partsFromDate(const XCalendar* cal,
         r = xcal_julianFromJd(jd); break;
     case XCalendarSystem_Milankovic:
         r = xcal_milankovicFromJd(jd); break;
+    case XCalendarSystem_Jalali:
+        r = xcal_jalaliFromJd(jd); break;
     case XCalendarSystem_IslamicCivil:
         r = xcal_islamicFromJd(jd); break;
     default: break;

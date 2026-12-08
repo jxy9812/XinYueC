@@ -154,6 +154,7 @@ XQ_TEST(XWizardPage, finalPageFallsBack)
     XQ_EQ_I64(XWizard_addPage(wiz, p0), 0);
     XQ_EQ_I64(XWizard_addPage(wiz, p1), 1);
     XQ_EQ_I64(XWizard_addPage(wiz, p2), 2);
+    XWizard_restart(wiz); /* [C4] 首显进入起始页（Qt 语义） */
 
     /* 当前页 p0、中间页 p1、末页 p2：p2 的 nextId()==-1，非当前也判末页
      * （qwizard.cpp:3664-3680 的非当前分支；Qt 6.8.0 探针 final2=1）。 */
@@ -193,6 +194,7 @@ XQ_TEST(XWizardPage, buttonTextFallsBackToWizard)
     XWizardPage* page = XWizardPage_create(NULL, 0);
     XQ_REQUIRE(wiz != NULL && page != NULL);
     XQ_EQ_I64(XWizard_addPage(wiz, page), 0);
+    XWizard_restart(wiz); /* [C4] 页级文本下发需当前页（Qt 首显语义） */
 
     /* 未设页级文本：回落向导级自定义文本（qwizard.cpp:3742-3752）。 */
     XWizardPage_setButtonText(page, XWizardButton_NextButton, NULL);
@@ -297,6 +299,7 @@ XQ_TEST(XWizardPage, isCompleteIsVirtual)
     /* 向导的 validateCurrentPage 必须经虚槽看到覆盖值：完备性不足 ⇒
      * 校验直接判负（qwizard.cpp:3280-3295、1631-1638）。 */
     XQ_EQ_I64(XWizard_addPage(wiz, (XWizardPage*)page), 0);
+    XWizard_restart(wiz); /* [C4] 校验当前页需先进入页面（Qt 首显语义） */
     XQ_CHECK(!XWizard_validateCurrentPage(wiz));
 
     /* 子类覆盖为 true ⇒ 校验继续走 validatePage 默认实现（true）。 */

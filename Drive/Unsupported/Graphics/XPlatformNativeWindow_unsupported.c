@@ -94,6 +94,14 @@ bool XPlatformNativeWindow_setTitle(XWindow* window, const XString* title)
     return false;
 }
 
+bool XPlatformNativeWindow_setWindowIconText(XWindow* window,
+                                             const XString* iconText)
+{
+    /* 无真实窗口系统（也无 EWMH _NET_WM_ICON_NAME 通道）：no-op。 */
+    (void)window; (void)iconText;
+    return false;
+}
+
 bool XPlatformNativeWindow_setIcon(XWindow* window, const XIcon* icon)
 {
     /* 无真实窗口系统（无 WM/任务栏可消费图标）：no-op。 */

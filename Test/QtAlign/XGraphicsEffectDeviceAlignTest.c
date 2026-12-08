@@ -87,6 +87,7 @@
 #include "XImage.h"
 #include "XVector.h"
 #include "XWidget.h"
+#include "XWidget_Protected.h" /* 探针控件绘制：XWidget_paintImage/paintOffset */
 
 /* ==================== 探针：效果（可配外扩量 + Draw 记录 + 存活计数） ==== */
 
@@ -137,6 +138,9 @@ typedef struct XGraphicsEffectDeviceProbe
     int m_scanFirstBadX;      /**< 首个不符像素 x（无则 -1）。 */
     int m_scanFirstBadY;      /**< 首个不符像素 y。 */
     float m_scanDpr;          /**< 扫描时的设备像素比（物理内容原点 = pad×dpr）。 */
+    uint32_t m_lastCtxHints;  /**< 最近一次 Draw 收到的 ctx->m_renderHints
+                                   （2026-11-17 fxhints：控件源应等于宿主
+                                   控件的 XWidget_paintHints）。 */
 } XGraphicsEffectDeviceProbe;
 
 static int s_effectAlive = 0; /**< 探针效果存活数（析构计数）。 */
@@ -191,6 +195,8 @@ static void xq_devProbeDraw(XGraphicsEffect* base,
     XPoint devOffset;
     if (!probe || !ctx) return;
     ++probe->m_drawCount;
+    /* fxhints：记录管线给出的源渲染提示（控件源 = 宿主控件声明集合）。 */
+    probe->m_lastCtxHints = ctx->m_renderHints;
     devOffset.x = 0;
     devOffset.y = 0;
     dev = XGraphicsEffect_sourcePixmap_2(
@@ -367,6 +373,7 @@ static XGraphicsEffectDeviceProbe* xq_devProbeCreate(float pad)
     probe->m_scanBad = 0;
     probe->m_scanFirstBadX = -1;
     probe->m_scanFirstBadY = -1;
+    probe->m_lastCtxHints = 0u;
     ++s_effectAlive;
     return probe;
 }
@@ -450,6 +457,107 @@ static XGraphicsEffectDeviceRectItem* xq_devItemCreate(float w, float h,
     item->m_lastHints = 0;
     ++s_itemAlive;
     return item;
+}
+
+/* ==================== 探针：控件（绘制提示记录 + 斜线） ==================== */
+
+/*
+ * 控件级 renderHints 镜像（XWidget_paintHints）的取证载体。Qt 没有 QWidget
+ * 级 renderHints（widgets/kernel/qwidget.h 无该接口）——控件的绘制提示由
+ * paintEvent 内自建 QPainter 就地设定（缺省 TextAntialiasing，
+ * gui/painting/qpainter.cpp:1830）。故本探针按 Qt 控件同款形态绘制：
+ *   ① 记录绘制期环境提示 `XWidget_currentPaintHints()`（paintTree 派发
+ *      paintEvent 期间置为控件声明集合）与控件声明值；
+ *   ② 把环境提示经 `XWidget_applyPaintHints` 应用到自建绘制器（Qt 里等价于
+ *      paintEvent 内 `painter.setRenderHints(...)` 的那一行）；
+ *   ③ 记录应用后的**实际**绘制器提示（XPainter_renderHints）；
+ *   ④ 画一条斜线：Antialiasing 开启时浮点入口走覆盖率光栅化
+ *      （XPainter.c:8857-8869），透明底上出现中间 alpha；关闭时走
+ *      Bresenham 硬边（全 0 或全 255）。效果源快照经同一 paintTree 派发
+ *      重绘 ⇒ 提示集合在源像素上可判（像素差 + 记录器双证）。
+ */
+XCLASS_DEFINE_BEGING(XGraphicsEffectDeviceHintsWidget)
+XCLASS_DEFINE_EXTEND_END(XGraphicsEffectDeviceHintsWidget, XWidget)
+
+typedef struct XGraphicsEffectDeviceHintsWidget
+{
+    XWidget m_base;            /**< 基类；必须第一个。 */
+    int m_paintCount;          /**< paintEvent 派发次数。 */
+    uint32_t m_ambientHints;   /**< 绘制期环境提示（XWidget_currentPaintHints）。 */
+    uint32_t m_declaredHints;  /**< 绘制期控件声明值（XWidget_paintHints）。 */
+    uint32_t m_painterHints;   /**< 应用后绘制器实际提示（XPainter_renderHints）。 */
+    bool m_drawDiagonal;       /**< true=画一条斜线（AA 敏感内容）。 */
+} XGraphicsEffectDeviceHintsWidget;
+
+static void xq_hintsWidgetPaintEvent(XWidget* base, XEvent* event)
+{
+    XGraphicsEffectDeviceHintsWidget* widget =
+        (XGraphicsEffectDeviceHintsWidget*)base;
+    XImage* image;
+    XPoint offset;
+    XPainter painter;
+    if (!widget || !event || XEvent_type(event) != XEVENT_TYPE_PAINT) return;
+    ++widget->m_paintCount;
+    widget->m_ambientHints = XWidget_currentPaintHints();
+    widget->m_declaredHints = XWidget_paintHints(base);
+    image = XWidget_paintImage(base);
+    if (!image) return;
+    XPainter_init(&painter, NULL);
+    if (!XPainter_begin_image(&painter, image)) {
+        XPainter_deinit(&painter);
+        return;
+    }
+    offset = XWidget_paintOffset(base);
+    if (offset.x != 0 || offset.y != 0)
+        XPainter_translate(&painter, (float)offset.x, (float)offset.y);
+    /* 0=不干预：绘制器保持缺省 TextAntialiasing（与 Qt 同）。 */
+    XWidget_applyPaintHints(widget->m_ambientHints, &painter);
+    widget->m_painterHints = (uint32_t)XPainter_renderHints(&painter);
+    if (widget->m_drawDiagonal) {
+        XPainter_setPen(&painter, 0xFF00FF00u);
+        XPainter_setPenWidth(&painter, 1);
+        /* 浮点入口（QLineF 等价）：AA 开时保留亚像素覆盖率。 */
+        XPainter_drawLine_3(&painter, 2.0f, 2.0f,
+                            (float)XWidget_width(base) - 3.0f,
+                            (float)XWidget_height(base) - 3.0f);
+    }
+    XPainter_end(&painter);
+    XPainter_deinit(&painter);
+}
+
+static void xq_hintsWidgetDeinit(XWidget* base)
+{
+    XClass_Deinit_Parent(XWidget, base);
+}
+
+static XVtable* XGraphicsEffectDeviceHintsWidget_class_init(void)
+{
+    XVTABLE_INIT_DEFAULT(XGraphicsEffectDeviceHintsWidget)
+    XVTABLE_INHERIT_XCLASS(XWidget);
+    XVTABLE_OVERLOAD_DEFAULT(EXClass_Deinit, xq_hintsWidgetDeinit);
+    XVTABLE_OVERLOAD_DEFAULT(EXWidget_PaintEvent, xq_hintsWidgetPaintEvent);
+    return XVTABLE_DEFAULT;
+}
+
+/** @brief 建探针控件（顶层、隐藏；绘制经 XWidget_grab 同步派发）。 */
+static XGraphicsEffectDeviceHintsWidget* xq_hintsWidgetCreate(int width,
+                                                              int height)
+{
+    XGraphicsEffectDeviceHintsWidget* widget =
+        (XGraphicsEffectDeviceHintsWidget*)XMemory_malloc(
+            sizeof(*widget), XCLASS_DEFAULT_MEMORY_TYPE);
+    if (!widget) return NULL;
+    XWidget_init(&widget->m_base, NULL, 0);
+    XClassSetVtable(widget, XGraphicsEffectDeviceHintsWidget);
+    Set_Class_Memory(widget, XCLASS_DEFAULT_MEMORY_TYPE);
+    Set_Class_IsHeap(widget, true);
+    widget->m_paintCount = 0;
+    widget->m_ambientHints = 0u;
+    widget->m_declaredHints = 0u;
+    widget->m_painterHints = 0u;
+    widget->m_drawDiagonal = true;
+    XWidget_resize(&widget->m_base, width, height);
+    return widget;
 }
 
 /* ==================== 渲染/像素助手 ==================== */
@@ -549,6 +657,82 @@ static uint32_t xq_devAlphaAt(const XImage* img, int x, int y)
 {
     if (!img) return 0u;
     return ((uint32_t)XImage_pixel(img, x, y)) >> 24;
+}
+
+/** @brief 统计中间 alpha（0 < a < 255）像素数：抗锯齿斜线的像素指纹。
+ * @details 1px 斜线：无 AA 走 Bresenham（像素 alpha 只可能是 0 或 255），
+ *          有 AA 走覆盖率光栅化（斜边出现中间值）。**按 alpha 判 AA 只在
+ *          透明底图像上成立**（效果源快照/源基线）；不透明 Window 底
+ *          （无效果 grab）上 AA 只改变颜色、alpha 恒 255——该场景下本计数
+ *          预期的值仍是 0（AA 关），不能拿来判 AA 开。 */
+static int xq_devCountPartialAlpha(const XImage* img)
+{
+    int x;
+    int y;
+    int n = 0;
+    if (!img) return 0;
+    for (y = 0; y < XImage_height(img); ++y) {
+        for (x = 0; x < XImage_width(img); ++x) {
+            uint32_t a = xq_devAlphaAt(img, x, y);
+            if (a > 0u && a < 255u) ++n;
+        }
+    }
+    return n;
+}
+
+/** @brief 逐像素比较两幅图像（同类用例的"零漂移"判据）。 */
+static int xq_devCountPixelDiff(const XImage* a, const XImage* b)
+{
+    int x;
+    int y;
+    int diff = 0;
+    if (!a || !b) return -1;
+    if (XImage_width(a) != XImage_width(b) ||
+        XImage_height(a) != XImage_height(b))
+        return -1;
+    for (y = 0; y < XImage_height(a); ++y)
+        for (x = 0; x < XImage_width(a); ++x)
+            if (XImage_pixel(a, x, y) != XImage_pixel(b, x, y)) ++diff;
+    return diff;
+}
+
+/** @brief 按显式 RenderFlags 把控件渲染到新建透明画布（Qt QWidget::render
+ *         的 `render(&painter, ..., flags)` 等价入口）。
+ * @details 供「效果源 = DrawChildren 取源」断言用：Qt 的
+ *          QWidgetEffectSourcePrivate::pixmap 先 fill(transparent) 再
+ *          `m_widget->render(&pixmap, ..., QWidget::DrawChildren)`
+ *          （qwidget.cpp:5872-5873）⇒ 效果源与「只带 DrawChildren 的
+ *          render」逐像素全等，不含 Window 底。
+ * @return 新建图像（调用方 XClassDelete）；失败 NULL。
+ */
+static XImage* xq_devRenderWidgetFlags(XWidget* widget, int w, int h,
+                                       XWidgetRenderFlags flags)
+{
+    XImage* img;
+    XPainter painter;
+    if (!widget || w <= 0 || h <= 0) return NULL;
+    img = XImage_create_ex(XCLASS_DEFAULT_MEMORY_TYPE);
+    if (!img) return NULL;
+    if (!XImage_reinit_ex(img, w, h, XImageFormat_ARGB32_Premultiplied)) {
+        XClassDelete(img);
+        return NULL;
+    }
+    XImage_fillRect(img, NULL, 0u);
+    XPainter_init(&painter, NULL);
+    if (!XPainter_begin_image(&painter, img)) {
+        XPainter_deinit(&painter);
+        XClassDelete(img);
+        return NULL;
+    }
+    if (!XWidget_render_3(widget, &painter, NULL, NULL, flags)) {
+        XPainter_end(&painter);
+        XPainter_deinit(&painter);
+        XClassDelete(img);
+        return NULL;
+    }
+    XPainter_end(&painter);
+    XPainter_deinit(&painter);
+    return img;
 }
 
 /** @brief 组合「先平移、后缩放」的设备变换（= painter 世界变换 ∘ dpr）。 */
@@ -1189,6 +1373,180 @@ XQ_TEST(XGraphicsEffectDevice, renderHintsInheritedIntoSource)
     XGraphicsScene_clear(scene);
     XClassDelete((XClass*)scene);
     XQ_CHECK(s_itemAlive == 0);
+    XQ_CHECK(s_effectAlive == 0);
+}
+
+/* ==================== ⑫b 控件源 renderHints 继承（fxhints） ==================== */
+
+/**
+ * @brief 控件源效果必须继承宿主控件的绘制提示（XWidget_paintHints 镜像）。
+ * @details W4 登记缺口：`XGraphicsEffect_drawWidget` 此前不填
+ *          `ctx->m_renderHints`（恒 0），控件源的效果源渲染拿不到控件自身
+ *          绘制时的 hint 集合。Qt 侧原文只有图形项路径
+ *          （qgraphicsitem.cpp:11114 `pixmapPainter.setRenderHints(info ?
+ *          info->painter->renderHints() : QPainter::TextAntialiasing)`）；
+ *          控件源在 Qt 走 QWidgetEffectSourcePrivate::pixmap
+ *          （qwidget.cpp:5831-5867）→ `m_widget->render(...)`，同属"源自身
+ *          绘制器提示"语义。Qt **没有** QWidget 级 renderHints（qwidget.h
+ *          无该接口），故 XGui 以 `XWidget_paintHints` 作控件级镜像承载该
+ *          事实（取证见 XWidget.h「绘制渲染提示」段）。
+ *
+ *          断言链（记录器 + 像素差双证）：
+ *            ① 缺省 0=不干预：绘制期环境提示 0、控件绘制器保持缺省
+ *               TextAntialiasing（qpainter.cpp:1830）、效果 ctx 0；
+ *            ② 挂恒等效果（pad 0）且 hint=0：出图与「只带 DrawChildren 的
+ *               render」**逐像素全等**（零漂移）——Qt 效果源
+ *               QWidgetEffectSourcePrivate::pixmap 先 fill(transparent) 再
+ *               `render(..., QWidget::DrawChildren)`（qwidget.cpp:5872-5873）；
+ *               同时锁 grab 的 DrawWindowBackground 分支口径：无效果 grab
+ *               背景为不透明 palette Window 底（qwidget.cpp:5246 → 5724-
+ *               5725 → 2288-2303），带启用中效果的根走效果分支、在
+ *               paintBackground 之前返回（qwidget.cpp:5488-5521）⇒ 外层
+ *               快照不回填、效果输出以外透明（两条分支形成对照）；
+ *            ③ 设 Antialiasing|TextAntialiasing|SmoothPixmapTransform：
+ *               paintTree 派发的环境提示 == 控件声明 == 控件绘制器实际
+ *               应用值 == 效果 ctx->m_renderHints（逐位全等）；
+ *            ④ 同一控件画斜线：hint 开时源快照出现中间 alpha（覆盖率
+ *               光栅化），hint 关时为零（Bresenham 硬边）⇒ 提示真的进了
+ *               **像素**，且差异经效果回贴后仍可见；
+ *            ⑤ 复位为 0 后再 grab：与 ② 逐像素全等（无残留）。
+ */
+XQ_TEST(XGraphicsEffectDevice, widgetSourcePaintHints)
+{
+    const uint32_t mask = (uint32_t)(XPainterRenderHint_Antialiasing |
+                                     XPainterRenderHint_TextAntialiasing |
+                                     XPainterRenderHint_SmoothPixmapTransform);
+    XGraphicsEffectDeviceHintsWidget* widget = xq_hintsWidgetCreate(40, 30);
+    XGraphicsEffectDeviceProbe* probe = xq_devProbeCreate(0.0f);
+    XImage* noEffect;
+    XImage* effectNoHints;
+    XImage* effectHints;
+    XImage* effectReset;
+    XImage* sourceOnly;
+
+    XQ_REQUIRE(widget != NULL && probe != NULL);
+    widget->m_drawDiagonal = true;
+
+    /* ---- ① 缺省语义与 NULL 安全 ---- */
+    XQ_EQ_I64((long long)XWidget_paintHints(&widget->m_base), 0);
+    XQ_EQ_I64((long long)XWidget_paintHints(NULL), 0);
+    XQ_EQ_I64((long long)XWidget_currentPaintHints(), 0); /* 绘制期之外 */
+    XWidget_setPaintHints(NULL, mask);                    /* NULL 安全 */
+    XQ_EQ_I64((long long)XWidget_paintHints(&widget->m_base), 0);
+
+    /* ---- 无效果基线：hint 0 ⇒ 绘制器保持缺省 TextAntialiasing ---- */
+    noEffect = XWidget_grab(&widget->m_base);
+    XQ_REQUIRE(noEffect != NULL);
+    XQ_EQ_I64(widget->m_paintCount, 1);
+    XQ_EQ_I64((long long)widget->m_ambientHints, 0);
+    XQ_EQ_I64((long long)widget->m_declaredHints, 0);
+    XQ_CHECK_MSG(widget->m_painterHints ==
+                     (uint32_t)XPainterRenderHint_TextAntialiasing,
+                 "0=不干预时绘制器必须保持缺省 TextAntialiasing（实得 0x%X）",
+                 widget->m_painterHints);
+    XQ_EQ_I64(xq_devCountPartialAlpha(noEffect), 0); /* 硬边斜线 */
+    /* [DrawWindowBackground 2026-11-26] 无效果 grab 背景不透明：Qt 的 grab
+       显式带该位（qwidget.cpp:5246）→ DrawAsRoot → paintBackground 用
+       palette Window 刷铺底（qwidget.cpp:5724-5725 / 2288-2303）。本控件
+       autoFillBackground=false 且 paintEvent 只画斜线 ⇒ 角像素必为不透明
+       Window 底（不再是从前的 alpha=0）。 */
+    XQ_CHECK_MSG(xq_devAlphaAt(noEffect, 0, 0) == 255,
+                 "无效果 grab 背景须为不透明 Window 底（DrawWindowBackground "
+                 "已消费；实得 a=%u）", xq_devAlphaAt(noEffect, 0, 0));
+
+    /* 效果源基线（**安装效果之前**取）：按 DrawChildren 渲染 ⇒ 透明底 + 斜线。
+       Qt 的 grab 效果源走 QWidgetEffectSourcePrivate::pixmap：先
+       fill(transparent) 再 `render(..., QWidget::DrawChildren)`
+       （qwidget.cpp:5872-5873）；X 侧 xwidget_drawWithGraphicsEffect 对源
+       快照临时摘效果后走同一 DrawChildren 路径（XWidget.c 同段），故源
+       像素应与本基线逐像素全等。安装效果后再渲染会命中效果分支，不能
+       作为源基线（那正是 ② 的被测路径本身）。 */
+    sourceOnly = xq_devRenderWidgetFlags(&widget->m_base, 40, 30,
+                                         XWidgetRenderFlag_DrawChildren);
+    XQ_REQUIRE(sourceOnly != NULL);
+    XQ_CHECK_MSG(xq_devAlphaAt(sourceOnly, 0, 0) == 0,
+                 "DrawChildren 取源背景须透明（不带 DrawWindowBackground；"
+                 "实得 a=%u）", xq_devAlphaAt(sourceOnly, 0, 0));
+
+    /* ---- ② 恒等效果 + hint 0：效果源 = DrawChildren 取源（零漂移） ---- */
+    XWidget_setGraphicsEffect(&widget->m_base, (XGraphicsEffect*)probe);
+    widget->m_paintCount = 0;
+    probe->m_lastCtxHints = 0xFFFFFFFFu;
+    effectNoHints = XWidget_grab(&widget->m_base);
+    XQ_REQUIRE(effectNoHints != NULL);
+    XQ_EQ_I64(widget->m_paintCount, 1); /* 效果源快照只重绘一次 */
+    XQ_EQ_I64((long long)probe->m_lastCtxHints, 0);
+    XQ_EQ_I64((long long)widget->m_ambientHints, 0);
+    /* Qt 口径双分支：
+         ① 效果源 = `render(..., QWidget::DrawChildren)`（pixmap 先清透明，
+            qwidget.cpp:5872-5873）⇒ 与源基线逐像素全等；
+         ② 根的 DrawWindowBackground 回填在效果分支**之前不会执行**（Qt
+            drawWidget 效果分支 return，qwidget.cpp:5488-5521）⇒ 带效果
+            grab 的角像素保持透明，与无效果基线的 Window 底形成对照。 */
+    XQ_CHECK_MSG(xq_devCountPixelDiff(effectNoHints, sourceOnly) == 0,
+                 "恒等效果出图须与 DrawChildren 取源逐像素全等（Qt "
+                 "pixmap() 先 fill(transparent) 再 render(DrawChildren)；"
+                 "实得 %d 像素不同）",
+                 xq_devCountPixelDiff(effectNoHints, sourceOnly));
+    XQ_CHECK_MSG(xq_devAlphaAt(effectNoHints, 0, 0) == 0,
+                 "带效果 grab 的角像素须透明（效果分支在 paintBackground "
+                 "之前返回，不回填 Window 底；实得 a=%u）",
+                 xq_devAlphaAt(effectNoHints, 0, 0));
+    XQ_EQ_I64(xq_devCountPartialAlpha(effectNoHints), 0);
+
+    /* ---- ③④ hint 开：环境/声明/绘制器/ctx 四位一致 + 像素出现 AA ---- */
+    XWidget_setPaintHints(&widget->m_base, mask);
+    XQ_EQ_I64((long long)XWidget_paintHints(&widget->m_base), (long long)mask);
+    widget->m_paintCount = 0;
+    probe->m_lastCtxHints = 0;
+    effectHints = XWidget_grab(&widget->m_base);
+    XQ_REQUIRE(effectHints != NULL);
+    XQ_EQ_I64(widget->m_paintCount, 1);
+    XQ_CHECK_MSG(widget->m_ambientHints == mask,
+                 "paintTree 派发期间环境提示应等于控件声明（实得 0x%X）",
+                 widget->m_ambientHints);
+    XQ_CHECK_MSG(widget->m_declaredHints == mask,
+                 "绘制期读到的控件声明应等于设置值（实得 0x%X）",
+                 widget->m_declaredHints);
+    XQ_CHECK_MSG(widget->m_painterHints == mask,
+                 "控件绘制器实际提示应逐位等于声明集合（实得 0x%X）",
+                 widget->m_painterHints);
+    XQ_CHECK_MSG(probe->m_lastCtxHints == mask,
+                 "效果源上下文提示必须继承宿主控件（实得 0x%X）",
+                 probe->m_lastCtxHints);
+    XQ_CHECK_MSG(xq_devCountPartialAlpha(effectHints) > 0,
+                 "hint 开时源快照斜线应出现抗锯齿中间 alpha");
+    XQ_CHECK_MSG(xq_devCountPixelDiff(effectNoHints, effectHints) > 0,
+                 "hint 开/关的出图必须有像素差（否则提示未进入绘制）");
+
+    /* ---- ⑤ 复位 0：与 ② 逐像素全等（无残留） ---- */
+    XWidget_setPaintHints(&widget->m_base, 0);
+    XQ_EQ_I64((long long)XWidget_paintHints(&widget->m_base), 0);
+    widget->m_paintCount = 0;
+    probe->m_lastCtxHints = mask;
+    effectReset = XWidget_grab(&widget->m_base);
+    XQ_REQUIRE(effectReset != NULL);
+    XQ_EQ_I64((long long)probe->m_lastCtxHints, 0);
+    XQ_EQ_I64((long long)widget->m_ambientHints, 0);
+    XQ_EQ_I64(xq_devCountPixelDiff(effectNoHints, effectReset), 0);
+
+    /* ---- setter 同值早退 vs 真变化标脏（可见控件上 update 才入脏区） ---- */
+    XWidget_show(&widget->m_base);
+    XRegion_clear(&widget->m_base.m_dirty);
+    XWidget_setPaintHints(&widget->m_base, 0); /* 同值 */
+    XQ_CHECK_MSG(XRegion_isEmpty(&widget->m_base.m_dirty),
+                 "同值 setPaintHints 不得标脏（推送每拍调用的纪律）");
+    XWidget_setPaintHints(&widget->m_base,
+                          (uint32_t)XPainterRenderHint_Antialiasing);
+    XQ_CHECK_MSG(!XRegion_isEmpty(&widget->m_base.m_dirty),
+                 "提示变化必须标脏（否则像素停留旧提示）");
+
+    XClassDelete((XClass*)effectReset);
+    XClassDelete((XClass*)effectHints);
+    XClassDelete((XClass*)effectNoHints);
+    XClassDelete((XClass*)sourceOnly);
+    XClassDelete((XClass*)noEffect);
+    XClassDelete((XClass*)widget); /* 带走 probe */
     XQ_CHECK(s_effectAlive == 0);
 }
 

@@ -3,6 +3,8 @@
  * @brief      XAction 动作类公开 API（对标 Qt 6.8 QAction）。
  * @details    XAction 继承 XObject，实现 QAction 的核心语义：
  *             - 文本族：text、iconText、toolTip、statusTip、whatsThis；
+ *             - 字体：font/setFont（值成员 XFont + 显式位 fontSet，对标
+ *               QActionPrivate::font/fontSet，qaction_p.h:76/82）；
  *             - 状态属性：checkable/checked、enabled（含显式启用位、
  *               resetEnabled、visible 联动与所属组启用裁决）、visible、
  *               separator、priority、menuRole、iconVisibleInMenu、
@@ -25,8 +27,26 @@
  *             qaction_p.h:55；组对象由 XGui 层 XActionGroup 创建并维护，
  *             本类只保存借用指针与「组 enabled / 组策略 Exclusive /
  *             组选中位」三个缓存（P0-38 反选守卫用），不反向调用 XGui）；
- *             QAction 的 font、shortcut(s)、associatedObjects 与
- *             showStatusText 不在本类提供，作为裁剪边界在 XGui.md 记录。
+ *             QAction 的 font **在内**（值成员 XFont + m_fontSet 显式位，
+ *             字体类型来自 XCore/XData/XFont，不引入 XGui 依赖）；
+ *             QKeySequence 的解析/注册/按键激活（shortcut(s)）、
+ *             associatedObjects 与 showStatusText 不在本类提供，作为裁剪
+ *             边界在 XGui.md 记录。
+ * @note       [SP-07 2026-12-04 / 2026-12-08 契约更新] 本类只承载**快捷键
+ *             显示文本**：Qt 的 QAction::shortcut() 是 QKeySequence，XMenu
+ *             的快捷键列取 `shortcut().toString(NativeText)` 的文本；XCore
+ *             不依赖 XGui 的 XKeySequence ⇒ 本类改存「已格式化的 UTF-8
+ *             文本」（XString*，见 XAction_setShortcutText_utf8）。
+ *             **该文本不只是装饰**：XGui 的 XMenu 会把该文本作为动作的
+ *             快捷键**声明**解析（XKeySequence_fromString），并在菜单挂到
+ *             菜单栏时登记 WindowShortcut（XMenu.c 的
+ *             xmenu_actionShortcutSync），按键匹配后触发本动作——等价 Qt
+ *             `QAction::setShortcut` + `QShortcutMap` 的激活语义。XCore
+ *             仍不依赖 XGui，解析/登记/激活全部落在 XGui 层；调用方应按
+ *             「设置快捷键」的语义使用该接口。未挂菜单栏的
+ *             standalone/上下文菜单动作按 Qt 语义**不可达**（菜单动作经
+ *             menuAction→菜单栏 的 associatedObjects 链判定，
+ *             qshortcut_widgets.cpp:251-297）。
  * @author     XinYueC 团队
  */
 #ifndef XACTION_H
@@ -49,6 +69,7 @@ extern "C" {
 
 #include "CXinYueConfig.h"
 #include "XObject.h"
+#include "XFont.h"
 #include "XString.h"
 #include "XTypes.h"
 
@@ -130,10 +151,13 @@ typedef struct XAction
     XString*     m_toolTip;               /**< 工具提示（对标 QAction::toolTip）；对象拥有。 */
     XString*     m_statusTip;             /**< 状态栏提示（对标 QAction::statusTip）；对象拥有。 */
     XString*     m_whatsThis;             /**< What's This 帮助文本（对标 QAction::whatsThis）；对象拥有。 */
+    XString*     m_shortcutText;          /**< 快捷键显示文本（对标 QAction::shortcut().toString() 的文本形态；
+                                               QKeySequence 形状差异见头注「SP-07」；对象拥有，NULL=无快捷键列）。 */
     XVariant*    m_data;                  /**< 用户数据（对标 QAction::data）；对象拥有，setData 拷贝写入、setData_move 转移所有权。 */
     XMenu*       m_menu;                  /**< 关联弹出菜单（对标 QAction::menu）；借用指针，不拥有。 */
     struct XActionGroup* m_group;         /**< 所属动作组回指（对标 QActionPrivate::group 的 QPointer，qaction_p.h:55）；借用指针，由 XGui 层 XActionGroup 维护，组销毁时自动置空。 */
-    /* 标志位域：12 个布尔标志合并为 1 个 uint16_t 存储（4 位保留）；
+    XFont        m_font;                  /**< 动作字体（对标 QActionPrivate::font，qaction_p.h:76；值成员，缺省 XFont_init 的应用默认字体口径）。 */
+    /* 标志位域：13 个布尔标志合并为 1 个 uint16_t 存储（3 位保留）；
      * 全库无对这些成员的取址（红线核查通过），禁止再改回独立 bool。 */
     uint16_t     m_checkable              : 1; /**< 是否可选中（对标 QAction::checkable）。 */
     uint16_t     m_checked                : 1; /**< 原始选中位；仅 m_checkable 为 true 时对外有效。 */
@@ -147,7 +171,8 @@ typedef struct XAction
     uint16_t     m_separator              : 1; /**< 是否为分隔条（对标 QAction::separator）。 */
     uint16_t     m_iconVisibleInMenu      : 1; /**< 菜单中是否显示图标（对标 QAction::iconVisibleInMenu）。 */
     uint16_t     m_shortcutVisibleInContextMenu : 1; /**< 上下文菜单中是否显示快捷键（对标 QAction::shortcutVisibleInContextMenu）。 */
-    uint16_t     m_reserved               : 4; /**< 保留位。 */
+    uint16_t     m_fontSet                : 1; /**< 是否经 setFont 显式设置过字体（对标 QActionPrivate::fontSet，qaction_p.h:82；QToolButton 据此决定是否把动作字体镜像到按钮）。 */
+    uint16_t     m_reserved               : 3; /**< 保留位。 */
 } XAction;
 
 /* ==================== 类初始化与生命周期 ==================== */
@@ -435,6 +460,93 @@ void XAction_setWhatsThis(XAction* self, const XString* text);
  */
 void XAction_setWhatsThis_2(XAction* self, const char* utf8);
 
+/* ============ 快捷键显示文本（形状差异，见头注「SP-07」） ============ */
+
+/**
+ * @brief      获取快捷键显示文本的拷贝（对标
+ *             QAction::shortcut().toString(QKeySequence::NativeText)）。
+ * @details    形状差异登记：Qt 存 QKeySequence、显示时格式化为文本；本类
+ *             （XCore，不依赖 XGui/XKeySequence）直接存**已格式化的 UTF-8
+ *             文本**。XMenu 用它做快捷键列宽实测与绘制（对齐
+ *             qmenu.cpp:417-426 的 tabWidth 与 qmenu.cpp:1634-1644 的
+ *             textAndAccel/reservedShortcutWidth）；**同时**由 XGui 层
+ *             XMenu 把它作为动作快捷键声明解析（XKeySequence_fromString）
+ *             并在菜单挂到菜单栏时登记 WindowShortcut/触发动作（见头注
+ *             「SP-07」的 2026-12-08 契约更新）。XCore 自身仍不解析、不
+ *             依赖 XGui。
+ * @param      self 动作对象的借用指针；可为 NULL。
+ * @return     新建的 XString 拷贝，由调用方拥有，使用后必须 XClassDelete；
+ *             self 为 NULL 或未设置快捷键文本时返回 NULL。
+ */
+XString* XAction_shortcutText(const XAction* self);
+
+/**
+ * @brief      获取快捷键显示文本的内部借用指针（显示路径零拷贝读取用）。
+ * @param      self 动作对象的借用指针；可为 NULL。
+ * @return     内部文本借用指针；未设置或 self 为 NULL 时返回 NULL，不得
+ *             释放或修改，生命周期与 self 及下一次设置调用相关。
+ */
+const XString* XAction_shortcutText_const(const XAction* self);
+
+/**
+ * @brief      设置快捷键显示文本（UTF-8 兼容入口）。
+ * @details    形状差异登记见 XAction_shortcutText 与头注「SP-07」：本类只存
+ *             文本；解析成按键序列/登记快捷键/触发激活由 XGui 层 XMenu 承担
+ *             （对标 QAction::setShortcut + QShortcutMap；XCore 仍不依赖
+ *             XGui）。内容真正变化时替换并发射 changed 信号（对齐 QAction::
+ *             setShortcut 的 changed 通知面；XMenu 的快捷键列宽与按键登记
+ *             均随该信号重同步）。NULL 或空串 = 清空快捷键列与按键登记。
+ * @param      self 待修改的动作对象；可为 NULL，NULL 时不执行操作。
+ * @param      utf8 以 '\0' 结尾的 UTF-8 显示文本；可为 NULL 表示清空。
+ * @return     无返回值；解码或内存分配失败时保持原文本不变。
+ */
+void XAction_setShortcutText_utf8(XAction* self, const char* utf8);
+
+/* ==================== 字体（对标 QAction::font） ==================== */
+
+/**
+ * @brief      获取动作字体的副本（对标 QAction::font，qaction.cpp:437-441）。
+ * @details    Qt 返回 `d->font` 的 QFont 值拷贝；本库 XFont 值拷贝共享家族
+ *             串，故按 XWidget_font 的既有契约返回独立副本。未 setFont 时
+ *             返回 XFont 缺省构造（Qt 口径：属性缺省是应用默认字体）。
+ * @param      self 动作对象的借用指针；可为 NULL。
+ * @return     字体副本；self 为 NULL 时返回缺省构造字体。调用方使用后
+ *             必须 XClassDeinit（与 XWidget_font 相同的深拷贝契约）。
+ */
+XFont XAction_font(const XAction* self);
+
+/**
+ * @brief      设置动作字体（对标 QAction::setFont，qaction.cpp:426-435）。
+ * @details    与 Qt 逐行同口径：
+ *             ```
+ *             if (d->font == font) return;   // 同值早退，且**不**置 fontSet
+ *             d->fontSet = true;
+ *             d->font = font;
+ *             d->sendDataChanged();
+ *             ```
+ *             ——同值调用（含「从未 setFont 时传入与缺省等价的字体」）严格
+ *             早退、不置显式位、不发 changed；真正变化才置 m_fontSet 并发
+ *             changed。changed 是 QToolButton 等消费方重新镜像字体的唯一
+ *             触发点（qtoolbutton.cpp:435-437 的 ActionChanged ⇒
+ *             setDefaultAction ⇒ `if (fontSet) setFont(font())`）。
+ * @param      self 待修改的动作对象；可为 NULL 或 font 为 NULL 时不执行。
+ * @param      font 源字体借用指针；函数深拷贝，返回后调用方可释放/修改。
+ * @return     无返回值。
+ */
+void XAction_setFont(XAction* self, const XFont* font);
+
+/**
+ * @brief      查询动作字体是否经 setFont 显式设置过（对标
+ *             QActionPrivate::fontSet，qaction_p.h:82）。
+ * @details    Qt 无公开 isFontSet，QToolButton::setDefaultAction 直接读私有
+ *             `action->d_func()->fontSet` 决定是否 `setFont(action->font())`
+ *             （qtoolbutton.cpp:952-953）。本库无私有访问，故公开该查询供
+ *             XGui 层按同一判据镜像：未显式设置 ⇒ 不动按钮自有字体。
+ * @param      self 动作对象的借用指针；可为 NULL。
+ * @return     已显式设置返回 true；self 为 NULL 或从未 setFont 返回 false。
+ */
+bool XAction_isFontSet(const XAction* self);
+
 /* ==================== 选中状态（对标 QAction） ==================== */
 
 /**
@@ -567,11 +679,12 @@ struct XActionGroup* XAction_actionGroup(const XAction* self);
  *               裁决有效启用态（显式启用过的成员以显式值为准，见
  *               XAction_setEnabledByGroup）；回指真正变化时发射 changed
  *               （对齐 addAction 的 sendDataChanged）。
- *             - group 为 NULL：先解除回指与全部组状态缓存，再按「无组」
- *               重算有效启用态——显式值优先，否则恢复默认启用，仍受
- *               visible 约束。这是 XGui 的**有意扩展**：本机 Qt 6.8 探针
- *               实测 removeAction 之后成员保持组强制写入的禁用态，调用方
- *               必须再 setEnabled 才能恢复。
+ *             - group 为 NULL：解除回指与全部组状态缓存，**启用态保持
+ *               现状**——逐字对齐 Qt 6.8 QActionGroup::removeAction
+ *               （qactiongroup.cpp:184-195：只断连接与清 `group` 回指，
+ *               不调用 setEnabled；本机 Qt 6.8.3 探针实测：组禁用期间
+ *               移除成员后成员保持禁用）。〔2026-11-23 C1 起撤销原
+ *               「按无组重算启用态」的 XGui 扩展，恢复 Qt 语义〕
  * @param      self 待修改的动作对象；可为 NULL，NULL 时不执行操作。
  * @param      group 目标组借用指针；可为 NULL 表示脱离组。
  * @param      groupEnabled group 非 NULL 时该组当前的 enabled 值（组状态

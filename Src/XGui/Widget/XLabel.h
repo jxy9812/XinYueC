@@ -7,8 +7,12 @@
  *               边距/缩进、程序化选择渲染）；AutoText 自动检测 HTML；
  *               RichText/MarkdownText 支持最小子集（剥标签/标记、5 种
  *               HTML 实体、<a href> 与 [label](url) 链接记录、<br>/<p>
- *               与 Markdown 段落换行）。完整 HTML/Markdown 渲染引擎
- *               不在范围内，注释中列明不支持项；
+ *               与 Markdown 段落换行、**行内图片**（`<img src>` 与
+ *               `![alt](url)`：资源经**资源提供者/内持文档的 loadResource
+ *               链**解析，命中者在绘制路径按行内尺寸画出，占位符用
+ *               U+FFFC OBJECT REPLACEMENT CHARACTER，行宽按图片显示宽
+ *               计入）。完整 HTML/Markdown 渲染引擎不在范围内，注释中
+ *               列明不支持项；
  *             - 文本绘制使用内置 8x16 等宽点阵字体（XPainter_drawText8x16
  *               系列），不依赖平台字体/资源，嵌入式可用；非 ASCII 用
  *               空心方框替换字形，因此不建议用于正文级中文显示；
@@ -17,8 +21,10 @@
  *             - 链接交互（LinksAccessibleByMouse）：悬停发 linkHovered、
  *               按下再释放于链接上发 linkActivated；openExternalLinks
  *               为 true 时链接激活交平台服务外开
- *               （XPlatformServices_openUrl_2），**打开失败（内嵌/无桌面
- *               后端恒 false）仍兜底发 linkActivated**，不静默丢信号；
+ *               （XPlatformServices_openUrlOnce），外开被受理则**不再发
+ *               linkActivated**（对标 Qt qwidgettextcontrol.cpp:2957-2962），
+ *               **打开失败（内嵌/无桌面后端恒 false）仍兜底发
+ *               linkActivated**，不静默丢信号；
  *             - 伙伴助记符（对齐 Qt QLabel::setBuddy 的 '&' 语义）：设置
  *               伙伴控件后，显示文本中的单个 '&' 作为助记符标记从显示
  *               文本移除（"&&" 折叠为一个字面 '&'），其后的字符绘制
@@ -79,6 +85,7 @@ extern "C" {
 #include "XString.h"
 #include "XPixmap.h"
 #include "XAlignment.h"
+#include "XTextDocument.h" /* XTDResourceProviderFunc（资源提供者回调类型） */
 
 #if XWIDGET_ON && XFRAME_ON && XLABEL_ON
 
@@ -137,20 +144,54 @@ typedef enum XLabelTextInteractionFlag
 /** @brief 文本交互标志组合类型（多个标志位按位或）。 */
 typedef uint32_t XLabelTextInteractionFlags;
 
-/* [resourceProvider 族未提供 2026-11-11 · 对齐缺口 51]
+/* [resourceProvider 族 2026-11-18 落地 · 对齐缺口 51 收口]
    事实核对：Qt 6.8 确有
    `QTextDocument::ResourceProvider resourceProvider() const` /
    `setResourceProvider(const QTextDocument::ResourceProvider&)`
-   （本机 /usr/include/x86_64-linux-gnu/qt6/QtWidgets/qlabel.h:61-62）——
+   （/home/xinyue/Qt-src/6.8.3/Src/qtbase/src/widgets/widgets/qlabel.h:61-62）——
    2026-10-25 以「Qt 无此 API」为由删除的理由不成立。
-   仍未提供的原因：ResourceProvider 是
-   `std::function<QVariant(const QUrl&)>`（本机 qtextdocument.h:207；
-   C 无可承接的函数对象值类型），且 QLabel 只在 QTextDocument 富文本
-   排版加载外部资源时调用它；本实现是「剥标签 + 单字体点阵绘制」的
-   富文本子集，既无资源加载点也无图片/样式表排版，恢复只会得到
-   「存而不用」的死接口（违反 AGENTS「不留占位控件/选了不兑现的
-   选项」）。等 QTextDocument 富文本布局子系统（图片/样式/资源解析）
-   落地时按新 API 回归——登记为 deferred，见缺口台账（resourceProvider）。 */
+   本轮按 Qt 6.8 真语义接线（qlabel.cpp:1350-1354 取值 / :1363-1369 赋值 /
+   :1533-1534 建控件时透传）：
+   - 标签**自存**提供者（对标 QLabelPrivate::resourceProvider），并
+     **透传**给内持 XTextControl 的文档（对标 d->control->document()->
+     setResourceProvider）；**取值顺序照 Qt 原文**：控件文档存在时返回
+     **文档侧**的 provider（文档才是真正参与资源解析的一方），文档缺失
+     才回退标签自存值（[复核修正 2026-11-18] 此前恒返回标签自存值，
+     与 Qt 取反，已改正）；
+   - C 侧无可承接的函数对象值类型 ⇒ 回调收成**普通函数指针 + userData**
+     （复用框架既有的 XTDResourceProviderFunc，见 XTextDocument.h:354-355），
+     **不另造类型**；
+   - 消费点真实存在：富文本 `<img src="URL">`（及 Markdown `![alt](URL)`）
+     在**内容构建**（setText → 显示文本重建）时经**内持文档的
+     XTextDocument_loadResource** 解析（文档链：文档级 provider → 进程级
+     默认 provider → 抓取回调 → 本地文件），命中者在**绘制路径**按行内
+     尺寸画出（占位符用 U+FFFC OBJECT REPLACEMENT CHARACTER，与 Qt
+     QTextDocument 的对象占位字符同构）。
+   ⇒ 原「存而不用」的死接口顾虑已消除（资源提供者真的被调用、产出的
+   图像真的画到屏幕上）。 */
+
+/**
+ * @brief      富文本图片运行（内部记录单元；`<img src>` 解析产物）。
+ * @details    字段含义：
+ *             - m_offset：占位符（U+FFFC）在显示文本中的 UTF-8 字节偏移
+ *               （占位符本身占 3 字节；助记符改写后同步重映射）；
+ *             - m_url：图片 URL（拥有）；
+ *             - m_image：按显示尺寸缩放后的图像（**拥有 XImage 对象**；
+ *               其像素缓冲与提供者载荷是**引用计数共享（COW）**而非深
+ *               拷贝——同尺寸时 XImage_scaled 走 XClassCopy 隐式共享，
+ *               见 XImage.c:4591-4595；所有权安全，引用计数见
+ *               XImage.c:584）；
+ *             - m_width/m_height：显示尺寸（px；等比缩放到不超过行高）。
+ *             调用方不得手工修改；由 XLabel 内部维护。
+ */
+typedef struct XLabelImageRun
+{
+    int      m_offset;  /**< 占位符在显示文本中的字节偏移。 */
+    XString* m_url;     /**< 图片 URL（拥有）。 */
+    XImage*  m_image;   /**< 缩放后的图像（拥有；NULL=未解析到）。 */
+    int      m_width;   /**< 显示宽（px）。 */
+    int      m_height;  /**< 显示高（px）。 */
+} XLabelImageRun;
 
 /**
  * @brief      链接范围（内部使用的记录单元）。
@@ -203,6 +244,11 @@ typedef struct XLabelLinkRange
  *               「按下与释放命中同一链接」的激活匹配，选区查询不读它）；
  *               m_textSelecting 标记鼠标拖选进行中（决定 move 事件走
  *               选区扩展还是链接悬停路径）；
+ *             - m_imageRuns/m_imageRunCount/m_imageRunCapacity：富文本
+ *               图片运行表（拥有；`<img src>` 解析产物，含缩放后的图像
+ *               与显示尺寸）；m_resourceProvider/m_resourceProviderUserData：
+ *               富文本资源提供者及其数据（借用；对标 QLabelPrivate 的
+ *               resourceProvider，见下方 API 说明）。
  *             调用方不得手工修改任何字段；属性读写一律走公开 API。
  */
 typedef struct XLabel
@@ -239,6 +285,19 @@ typedef struct XLabel
     int16_t m_pressedLink;              /**< 按下链接索引（-1 无；壳级编排状态）。 */
     int16_t m_mnemonicStart;            /**< 助记字符在显示文本中的字节偏移（-1 无）。 */
     int16_t m_mnemonicLen;              /**< 助记字符 UTF-8 字节长度（0 无字符）。 */
+    /* [尾部追加 2026-11-18 · resourceProvider 族落地] 以下字段一律追加在
+       结构体末尾（位置初值/位域不动，杜绝插位串位）。 */
+    XLabelImageRun*          m_imageRuns; /**< 富文本图片运行表（拥有）。 */
+    int                      m_imageRunCount;    /**< 图片运行数量。 */
+    int                      m_imageRunCapacity; /**< 图片运行表容量。 */
+#if XTEXTDOCUMENT_ON
+    /* [开关保护 2026-11-18] 提供者回调类型 XTDResourceProviderFunc 只在
+       XTextDocument.h 的 `#if XTEXTDOCUMENT_ON` 内声明 ⇒ 本组字段必须同
+       开关保护，否则 XTEXTDOCUMENT_ON=0 的裁剪构建会在本头报
+       「unknown type name」（先例：XTextEdit.h:76 的 m_textDoc 同款）。 */
+    XTDResourceProviderFunc  m_resourceProvider; /**< 资源提供者（借用；NULL=无）。 */
+    void*                    m_resourceProviderUserData; /**< 提供者数据（借用）。 */
+#endif /* XTEXTDOCUMENT_ON */
 } XLabel;
 
 /* ==================== 生命周期（对标 QLabel 构造/析构） ==================== */
@@ -342,6 +401,50 @@ void XLabel_setNum_2(XLabel* self, double num);
  *             然后刷新提示/几何并重绘。
  */
 void XLabel_clear(XLabel* self);
+
+/* ===== 富文本资源提供者（对标 QLabel resourceProvider/setResourceProvider，
+   qlabel.h:61-62） ===== */
+
+#if XTEXTDOCUMENT_ON
+/**
+ * @brief      设置富文本资源提供者（对标 QLabel::setResourceProvider，
+ *             qlabel.cpp:1363-1369）。
+ * @details    语义照 Qt 6.8：
+ *             ① 标签**自存**提供者与 userData（对标
+ *                QLabelPrivate::resourceProvider）；
+ *             ② **透传**给内持 XTextControl 的文档（对标
+ *                `d->control->document()->setResourceProvider(provider)`），
+ *                富文本 `<img src>` / Markdown `![alt](url)` 的资源解析
+ *                经该文档的 XTextDocument_loadResource 链路完成
+ *                （文档级 provider → 进程级默认 provider → 抓取回调 →
+ *                本地文件）；
+ *             ③ 已有富文本中的图片**立即重新解析**（新提供者可能给出
+ *                不同图像），并刷新提示/几何与重绘。
+ * @note       回调类型复用框架既有的 XTDResourceProviderFunc（函数指针
+ *             + userData；Qt 侧是 std::function），**不另造类型**；回调
+ *             与 userData 均为**借用**，标签不拥有、不释放。
+ * @param      self     目标标签；NULL 无操作。
+ * @param      provider 资源提供者；NULL 卸载（此后资源按文档缺省链解析）。
+ * @param      userData 提供者数据（原样回传；可为 NULL）。
+ */
+void XLabel_setResourceProvider(XLabel* self,
+                                XTDResourceProviderFunc provider,
+                                void* userData);
+
+/**
+ * @brief      查询富文本资源提供者（对标 QLabel::resourceProvider，
+ *             qlabel.cpp:1350-1354）。
+ * @details    取值顺序**照 Qt 原文**：控件文档存在时返回**文档侧**的
+ *             provider（`d->control->document()->resourceProvider()`——
+ *             文档才是真正参与资源解析的一方），文档缺失才回退标签
+ *             自存值（`d->resourceProvider`）。未设置时返回 NULL。
+ * @param      self        目标标签；可为 NULL。
+ * @param      outUserData 输出提供者数据（可为 NULL）。
+ * @return     资源提供者回调；未设置或 self 为 NULL 返回 NULL。
+ */
+XTDResourceProviderFunc XLabel_resourceProvider(const XLabel* self,
+                                                void** outUserData);
+#endif /* XTEXTDOCUMENT_ON */
 
 /* ==================== 图像/绘图记录/影片（对标 QLabel） ==================== */
 
@@ -497,9 +600,11 @@ bool XLabel_openExternalLinks(const XLabel* self);
 /**
  * @brief      设置外链打开标志（对标 QLabel::setOpenExternalLinks）。
  * @details    标志同步下发内持 XTextControl（数值一一对应）：true 时链接
- *             激活交平台服务外开（XPlatformServices_openUrl_2）；**打开
- *             失败（内嵌/无桌面后端恒 false）仍兜底发射 linkActivated**，
- *             由应用决定后续（P0-12）；false 时直接发 linkActivated。
+ *             激活交平台服务外开（XPlatformServices_openUrlOnce），外开
+ *             被受理则**不再发 linkActivated**（对标 Qt
+ *             qwidgettextcontrol.cpp:2957-2962）；**打开失败（内嵌/无桌面
+ *             后端恒 false）仍兜底发射 linkActivated**，由应用决定后续
+ *             （P0-12）；false 时直接发 linkActivated。
  */
 void XLabel_setOpenExternalLinks(XLabel* self, bool open);
 

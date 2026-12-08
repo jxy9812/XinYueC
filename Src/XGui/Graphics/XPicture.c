@@ -807,15 +807,16 @@ void XPicture_setData(XPicture* self, const char* data, uint32_t size)
     }
 }
 
-void XPicture_boundingRect(const XPicture* self, XRect* out)
+XRect XPicture_boundingRect(const XPicture* self)
 {
-    if (out)
-    {
-        out->x = (self && self->m_data) ? self->m_data->m_boundingX : 0;
-        out->y = (self && self->m_data) ? self->m_data->m_boundingY : 0;
-        out->width = (self && self->m_data) ? self->m_data->m_boundingW : 0;
-        out->height = (self && self->m_data) ? self->m_data->m_boundingH : 0;
-    }
+    /* [按值返回 2026-11-25] 原 void(self, XRect* out)：NULL 自守卫、逐字段
+     * 取值口径不变（无数据 ⇒ 零矩形）。 */
+    XRect out;
+    out.x = (self && self->m_data) ? self->m_data->m_boundingX : 0;
+    out.y = (self && self->m_data) ? self->m_data->m_boundingY : 0;
+    out.width = (self && self->m_data) ? self->m_data->m_boundingW : 0;
+    out.height = (self && self->m_data) ? self->m_data->m_boundingH : 0;
+    return out;
 }
 
 void XPicture_setBoundingRect(XPicture* self, const XRect* rect)
@@ -915,7 +916,7 @@ static void XPicture_updateBounds(XPicture* self, const XRect* rect)
     int64_t left, top, right, bottom, oldRight, oldBottom;
     XRect current;
     if (!self || !self->m_data || !rect || XRect_isEmpty(rect)) return;
-    XPicture_boundingRect(self, &current);
+    current = XPicture_boundingRect(self);
     if (XRect_isEmpty(&current))
     {
         XPicture_setBoundingRect(self, rect);
@@ -1622,7 +1623,7 @@ bool XPicture_recordDrawImage(XPicture* self, const XImage* image, int x, int y)
     float dpr;
     const uint8_t* bits;
     if (!image || XImage_isNull(image)) return false;
-    XImage_size(image, &size);
+    size = XImage_size(image);
     bytesPerLine = XImage_bytesPerLine(image);
     imageSize = XImage_sizeInBytes(image);
     colorCount = XImage_colorCount(image);
@@ -1648,7 +1649,7 @@ bool XPicture_recordDrawImage(XPicture* self, const XImage* image, int x, int y)
     XPicture_putU32(payload + 28, dprBits);
     XPicture_putI32(payload + 32, XImage_dotsPerMeterX(image));
     XPicture_putI32(payload + 36, XImage_dotsPerMeterY(image));
-    XImage_offset(image, &offset);
+    offset = XImage_offset(image);
     XPicture_putI32(payload + 40, offset.x);
     XPicture_putI32(payload + 44, offset.y);
     XPicture_putU32(payload + 48, (uint32_t)colorCount);
@@ -1685,7 +1686,7 @@ bool XPicture_recordDrawTiledPixmap(XPicture* self, const XImage* image,
     uint32_t extraOffset;
     if (!self || !image || !rect || XImage_isNull(image)) return false;
     if (rect->width <= 0 || rect->height <= 0) return true;
-    XImage_size(image, &size);
+    size = XImage_size(image);
     bytesPerLine = XImage_bytesPerLine(image);
     imageSize = XImage_sizeInBytes(image);
     colorCount = XImage_colorCount(image);
@@ -1712,7 +1713,7 @@ bool XPicture_recordDrawTiledPixmap(XPicture* self, const XImage* image,
     XPicture_putU32(payload + 28, dprBits);
     XPicture_putI32(payload + 32, XImage_dotsPerMeterX(image));
     XPicture_putI32(payload + 36, XImage_dotsPerMeterY(image));
-    XImage_offset(image, &zeroOffset);
+    zeroOffset = XImage_offset(image);
     XPicture_putI32(payload + 40, zeroOffset.x);
     XPicture_putI32(payload + 44, zeroOffset.y);
     XPicture_putU32(payload + 48, (uint32_t)colorCount);
@@ -1760,7 +1761,7 @@ bool XPicture_recordDrawPixmap(XPicture* self, const XImage* image,
         return false;
     if (targetRect->width == 0 || targetRect->height == 0)
         return true;
-    XImage_size(image, &size);
+    size = XImage_size(image);
     bytesPerLine = XImage_bytesPerLine(image);
     imageSize = XImage_sizeInBytes(image);
     colorCount = XImage_colorCount(image);
@@ -1788,7 +1789,7 @@ bool XPicture_recordDrawPixmap(XPicture* self, const XImage* image,
     XPicture_putU32(payload + 28, dprBits);
     XPicture_putI32(payload + 32, XImage_dotsPerMeterX(image));
     XPicture_putI32(payload + 36, XImage_dotsPerMeterY(image));
-    XImage_offset(image, &imageOffset);
+    imageOffset = XImage_offset(image);
     XPicture_putI32(payload + 40, imageOffset.x);
     XPicture_putI32(payload + 44, imageOffset.y);
     XPicture_putU32(payload + 48, (uint32_t)colorCount);

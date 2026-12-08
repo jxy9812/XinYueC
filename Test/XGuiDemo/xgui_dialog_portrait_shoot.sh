@@ -48,11 +48,11 @@ for name in $PHASES; do
     DISPLAY=:$DISPLAY_NO xwd -root -silent 2>/dev/null | xwdtopnm 2>/dev/null | pnmtopng 2>/dev/null > "$OUT/$name.png"
   fi
   echo "[shoot] $name -> $name.png ($(wc -c < "$OUT/$name.png") bytes)"
-  # 收口：静态阻塞相（WM_NAME 乱码按名搜不到 → 枚举取 id 最大者
-  # windowclose；WM 关闭→closeEvent→reject→exec 退出）；实例 open 相
-  # （quit-on-go）= touch go。
+  # 收口：文件三族与进度/消息框走实例 open 相（quit-on-go）= touch go；
+  # 输入/颜色仍是静态阻塞相（WM_NAME 乱码按名搜不到 → 枚举取 id 最大者
+  # windowclose；WM 关闭→closeEvent→reject→exec 退出）。
   case "$name" in
-    progress|msgbox)
+    fileopen|filesave|dir|progress|msgbox)
       touch /tmp/xfdlg/go
       ;;
     *)

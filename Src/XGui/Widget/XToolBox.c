@@ -16,6 +16,9 @@
 #include "XStyleOption.h"
 #include "XMemory.h"
 #include "XEvent.h"
+#include "XWindowEvent.h" /* [局部刷新 2026-11-22] XPaintEvent_rect（PAINT
+                           * 事件脏区；非 PAINT 入口按整控件兜底）。 */
+#include "XPainter.h"     /* [局部刷新 2026-11-22] 脏区裁剪 + 文本行高度量。 */
 #include "XVarList.h"
 #include "XGuiConfig.h"
 #include "XIcon.h"     /* [P0-80] 页头图标绘制（路径 → XIcon → XImage）。 */
@@ -127,6 +130,153 @@ static int xtb2_pageHeight(const XToolBox* self, int count)
     }
     if (ph <= 0 || ph > contentH) return contentH;
     return ph;
+}
+
+/** @brief 页头行矩形（forward 映射；逆映射即 xtb2_headerIndexAt 的命中
+ *         换算，两者必须同源同参）。
+ * @details 页头行高固定 XTOOLBOX_HEADER_H；激活页头之后让出整块页高
+ *          pageH（与 xtb2_layout 的页面定位同口径：`pageY =
+ *          (m_currentIndex + 1) * XTOOLBOX_HEADER_H` 之后是页矩形）。
+ *          count/pageH 由调用方传入：paint 一帧只算一次页高，逐页头复用，
+ *          避免每个页头重复走 sizeHint 回落链。
+ * @param box 工具箱（读 m_currentIndex；NULL 时按连续排列）。
+ * @param index 页头索引。
+ * @param count 条目总数（含当前页）。
+ * @param pageH 激活页高（xtb2_pageHeight 的返回值）。
+ * @param w 控件宽。
+ * @param out 输出矩形（页头行带，局部坐标；不能为 NULL）。
+ */
+static void xtb2_headerRectAt(const XToolBox* box, int index, int count,
+                              int pageH, int w, XRect* out)
+{
+    int y;
+    if (!out) return;
+    y = index * XTOOLBOX_HEADER_H;
+    /* 当前页之后的页头整体锚在页底：激活页头 y=idx*22，其页矩形
+     * [(idx+1)*22, (idx+1)*22+pageH)，故下一个页头起于
+     * (idx+1)*22+pageH = index*22+pageH（index>idx 时恒同式）。
+     * 幂等：pageH<=0 或当前页无效时退回连续排列，与 paint 旧实现
+     * 「selected 才 y += pageH」逐像素同。 */
+    if (box && box->m_currentIndex >= 0 && box->m_currentIndex < count &&
+        index > box->m_currentIndex && pageH > 0)
+        y = index * XTOOLBOX_HEADER_H + pageH;
+    XRect_init(out, 0, y, w, XTOOLBOX_HEADER_H);
+}
+
+/** @brief 页头行矩形的便捷入口（自取条目数与页高；setter 标脏用）。 */
+static void xtb2_headerRect(const XToolBox* box, int index, int w, XRect* out)
+{
+    int count;
+    int pageH;
+    if (!box || !box->m_items) {
+        if (out) XRect_init(out, 0, 0, 0, 0);
+        return;
+    }
+    count = (int)XVector_size_base((const XContainer*)box->m_items);
+    pageH = xtb2_pageHeight(box, count);
+    xtb2_headerRectAt(box, index, count, pageH, w, out);
+}
+
+/** @brief 页头墨迹的纵向安全外扩（超出页头行带的文本字形可及距离）。
+ * @details 文本基线与绘制路径有关：
+ *          - 样式路径 XCommonStyle::xcs_drawToolBoxTab
+ *            （XCommonStyle.c:3711-3716）：`r.y + (h - textH) / 2 +
+ *            textH - 4`；
+ *          - 控件自绘路径：`y + 15`。
+ *          两条路径都按「上/下各放宽一个文本行高」覆盖（textH ≥
+ *          ascent/descent，字号缩放后仍成立）；正常字号下只触及相邻一行。
+ * @param font 绘制字体（可为 NULL，回落页头行高）。
+ * @return 纵向外扩像素（>0）。
+ */
+static int xtb2_headerInkPad(const XFont* font)
+{
+    int textH;
+    if (!font) return XTOOLBOX_HEADER_H;
+    textH = XPainter_textHeight(font);
+    return textH > 0 ? textH : XTOOLBOX_HEADER_H;
+}
+
+/** @brief 单条页头的标脏：只失效该页头行 + 文本墨迹外扩区（不整板）。
+ * @details setItemText/setItemIcon/setItemEnabled 的可见影响都只落在该页头
+ *          行内；尺寸/布局变化由 updateGeometry 另行驱动整控件重绘。 */
+static void xtb2_markHeaderDirty(XToolBox* self, int index)
+{
+    XFont font;
+    XRect head;
+    XRect ink;
+    int pad;
+    int w;
+    int count;
+    if (!self || !self->m_items) return;
+    count = (int)XVector_size_base((const XContainer*)self->m_items);
+    if (index < 0 || index >= count) return;
+    w = XWidget_width((XWidget*)self);
+    xtb2_headerRect(self, index, w, &head);
+    font = XWidget_font((const XWidget*)self);
+    pad = xtb2_headerInkPad(&font);
+    XClassDeinit((XClass*)&font);
+    XRect_init(&ink, head.x, head.y - pad, head.width,
+               head.height + 2 * pad);
+    XWidget_updateRect((XWidget*)self, &ink);
+}
+
+/** @brief 换页的标脏收窄：旧/新页头行 + 两页内容区 + 其间页头位移带。
+ * @details 页头纵向位置由 m_currentIndex 决定（见 xtb2_headerRectAt）：
+ *          索引 ≤ min(旧,新) 的页头位置与高亮都不变；min 那一行换高亮；
+ *          更后的页头在旧布局（锚旧页高）与新布局（锚新页高）之间整体
+ *          平移。故变更集是 `[min*22, maxBottom)` 的一条竖带（内容区与
+ *          其后页头都落在带内），不再整板标脏；页高为 0（无内容区、页头
+ *          连续）时只剩新旧两条页头行。
+ * @param oldIndex 切换前索引。
+ * @param newIndex 切换后索引。
+ * @param count 条目总数。
+ * @param pageHOld 旧布局的激活页高（切换前 xtb2_pageHeight）。
+ * @param pageHNew 新布局的激活页高（切换后 xtb2_pageHeight）。
+ */
+static void xtb2_markSwitchDirty(XToolBox* self, int oldIndex, int newIndex,
+                                 int count, int pageHOld, int pageHNew)
+{
+    XFont font;
+    XRect r;
+    int pad;
+    int w;
+    int m;
+    int top;
+    int bottom;
+    if (!self || count <= 0) return;
+    if (oldIndex < 0 || newIndex < 0) {
+        /* 首个页/结构变化：没有可收窄的旧布局，保留整板。 */
+        XWidget_update((XWidget*)self);
+        return;
+    }
+    font = XWidget_font((const XWidget*)self);
+    pad = xtb2_headerInkPad(&font);
+    XClassDeinit((XClass*)&font);
+    w = XWidget_width((XWidget*)self);
+    if (pageHOld <= 0 && pageHNew <= 0) {
+        /* 两态都没有内容区：页头连续排列，只有新旧两行页头变高亮；
+         * 仍带文本墨迹外扩（大字号字形可越出行带）。 */
+        xtb2_headerRectAt(self, oldIndex, count, pageHOld, w, &r);
+        r.y -= pad;
+        r.height += 2 * pad;
+        XWidget_updateRect((XWidget*)self, &r);
+        xtb2_headerRectAt(self, newIndex, count, pageHNew, w, &r);
+        r.y -= pad;
+        r.height += 2 * pad;
+        XWidget_updateRect((XWidget*)self, &r);
+        return;
+    }
+    m = oldIndex < newIndex ? oldIndex : newIndex;
+    /* 带顶在早索引那一行页头的上缘再让出文本墨迹（大字号上溢）。 */
+    top = m * XTOOLBOX_HEADER_H - pad;
+    if (top < 0) top = 0;
+    /* 带底 = 两套布局中更靠下的末页头底。单套布局的末页头底恒为
+     * count*22+pageH：当前页是末页时它等于页底 (count)*22+pageH；
+     * 否则末页头 y=(count-1)*22+pageH、底再 +22 同为该值。 */
+    bottom = count * XTOOLBOX_HEADER_H +
+             (pageHOld > pageHNew ? pageHOld : pageHNew) + pad;
+    XRect_init(&r, 0, top, w, bottom - top);
+    XWidget_updateRect((XWidget*)self, &r);
 }
 
 /** @brief 条目的页宿主：有页容器（XScrollArea）用容器，否则退回页控件
@@ -460,7 +610,10 @@ static void VX_toolBox_paintEvent(XWidget* self, XEvent* event)
     XPainter painter;
     XImage* image;
     XPoint offset;
+    XRect full;
+    XRect dirty;
     XRect head;
+    XRect ink;
     XRect line;
     uint32_t highlight;
     uint32_t highlightedText;
@@ -469,10 +622,28 @@ static void VX_toolBox_paintEvent(XWidget* self, XEvent* event)
     uint32_t disabledText;
     int64_t i;
     int64_t n;
-    int y = 0;
-    int w = XWidget_width(self);
+    int w;
     int pageH;
-    if (!box || !event) return;
+    int inkPad;
+    if (!box) return;
+    w = XWidget_width(self);
+    /* [局部刷新 2026-11-22] 脏区裁剪（对齐 Qt drawWidget 的 systemClip；
+     * 与 XTableWidget.c:5419-5428 / XTreeWidget.c:3296-3313 同范式）：
+     * PAINT 入口取事件矩形，非 PAINT 入口（repaint/grab；事件为 NULL 或
+     * 类型不符）按整控件兜底。先与控件矩形求交：PAINT 区域可能带负原点/
+     * 越界残框。稳态小脏区（setter → 页头行标脏）不再整板重绘。 */
+    XRect_init(&full, 0, 0, w, XWidget_height(self));
+    if (event && XEvent_type(event) == XEVENT_TYPE_PAINT)
+        dirty = XPaintEvent_rect((const XPaintEvent*)event);
+    else
+        dirty = full;
+    if (dirty.x < 0) { dirty.width += dirty.x; dirty.x = 0; }
+    if (dirty.y < 0) { dirty.height += dirty.y; dirty.y = 0; }
+    if (dirty.x + dirty.width > full.width)
+        dirty.width = full.width - dirty.x;
+    if (dirty.y + dirty.height > full.height)
+        dirty.height = full.height - dirty.y;
+    if (dirty.width <= 0 || dirty.height <= 0) return;
     n = box->m_items
             ? XVector_size_base((const XContainer*)box->m_items) : 0;
     /* 页高与 xtb2_layout 同口径（xtb2_pageHeight）：激活页占其页头
@@ -488,6 +659,17 @@ static void VX_toolBox_paintEvent(XWidget* self, XEvent* event)
     offset = XWidget_paintOffset(self);
     if (offset.x != 0 || offset.y != 0)
         XPainter_translate(&painter, (float)offset.x, (float)offset.y);
+    /* [局部刷新 2026-11-22] 随后所有页头绘制（底色/样式底/图标/文本/
+     * 分隔线）统一限制在脏区内；行级跳过由下方墨迹相交判定负责，本裁剪
+     * 负责把**相交页头**落在脏区外的像素裁掉。XPAINTER_CLIP_ON=0 的裁剪
+     * 构建里本层退化，框 surfaceClip 同构建同样退化，行级跳过仍成立。 */
+#if XPAINTER_CLIP_ON
+    XPainter_setClipRect(&painter, &dirty,
+                         XPainterClipOperation_ReplaceClip);
+#endif /* XPAINTER_CLIP_ON */
+    /* 页头墨迹纵向余量取当前绘制字体（与 XPainter_drawText 同一字体源；
+     * 样式路径的文本基线也在 ±textH 包络内，见 xtb2_headerInkPad）。 */
+    inkPad = xtb2_headerInkPad(XPainter_font(&painter));
 #if XPALETTE_ON
     {
         XPalette palette = XWidget_palette(self);
@@ -535,7 +717,18 @@ static void VX_toolBox_paintEvent(XWidget* self, XEvent* event)
              * setItemEnabled 下发 button->setEnabled ⇒ 绘制期 state 的
              * State_Enabled 与图标/文本颜色都随该条目，而非随工具箱）。 */
             itemEnabled = (*item)->enabled;
-            XRect_init(&head, 0, y, w, XTOOLBOX_HEADER_H);
+            /* [局部刷新 2026-11-22] 页头行矩形与 xtb2_layout /
+             * xtb2_headerIndexAt 同源（行高固定，激活页之后让出 pageH）。
+             * **只画与脏区相交的页头**：墨迹包络 = 行带 + 文本字形上下
+             * 外扩（inkPad，样式/自绘两条基线路径都覆盖）。内容区没有本
+             * 控件落墨（当前页控件由布局摆放、作为子控件自行绘制），因此
+             * 与脏区不相交即整条跳过。绘制保持升序：后面的页头压住前面
+             * 页头的下溢墨迹，跳过不相交页头不改变脏区内像素。 */
+            xtb2_headerRectAt(box, (int)i, (int)n, pageH, w, &head);
+            ink = head;
+            ink.y -= inkPad;
+            ink.height += 2 * inkPad;
+            if (!XRect_intersects(&ink, &dirty)) continue;
 #if XSTYLE_ON
             if (XWidget_style((const XWidget*)self) != NULL) {
                 XStyle* style = XWidget_style((const XWidget*)self);
@@ -562,9 +755,10 @@ static void VX_toolBox_paintEvent(XWidget* self, XEvent* event)
                 XStyle_drawControl_base(style, XStyleCE_ToolBoxTab, &opt,
                                         &painter, (XWidget*)box);
                 if (hasIcon) {
-                    xtb2_drawItemIcon(&painter, *item, itemEnabled, 6, y + 3);
+                    xtb2_drawItemIcon(&painter, *item, itemEnabled, 6,
+                                      head.y + 3);
                     XPainter_drawText(&painter,
-                                      6 + XTOOLBOX_ICON_PX + 4, y + 15,
+                                      6 + XTOOLBOX_ICON_PX + 4, head.y + 15,
                                       (*item)->text
                                           ? XString_toUtf8((*item)->text)
                                           : "",
@@ -573,13 +767,9 @@ static void VX_toolBox_paintEvent(XWidget* self, XEvent* event)
                                           highlightedText, windowText,
                                           disabledText));
                 }
-                y += XTOOLBOX_HEADER_H;
-                XRect_init(&line, 0, y - 1, w, 1);
+                /* 页头下边线属本行（y+21），随页头行一起跳过/裁剪。 */
+                XRect_init(&line, 0, head.y + XTOOLBOX_HEADER_H - 1, w, 1);
                 XPainter_fillRect(&painter, &line, windowText);
-                /* 激活页之后预留整块页高，后续页头排在页下方（与
-                 * xtb2_layout 的页面定位同口径，对标 QToolBox VBox）。 */
-                if (selected)
-                    y += pageH;
                 continue;
             }
 #endif /* XSTYLE_ON */
@@ -590,27 +780,25 @@ static void VX_toolBox_paintEvent(XWidget* self, XEvent* event)
             if (hasIcon) {
                 /* [P0-80] 页头行内左起画 16px 图标，文本 x 从
                  * 「图标宽 + 间距」起；无图标保持原版式（文本 x=6）。 */
-                xtb2_drawItemIcon(&painter, *item, itemEnabled, 6, y + 3);
+                xtb2_drawItemIcon(&painter, *item, itemEnabled, 6,
+                                  head.y + 3);
                 XPainter_drawText(&painter,
-                                  6 + XTOOLBOX_ICON_PX + 4, y + 15,
+                                  6 + XTOOLBOX_ICON_PX + 4, head.y + 15,
                                   (*item)->text
                                       ? XString_toUtf8((*item)->text) : "",
                                   xtb2_headerTextColor(
                                       selected, itemEnabled, highlightedText,
                                       windowText, disabledText));
             } else {
-                XPainter_drawText(&painter, 6, y + 15,
+                XPainter_drawText(&painter, 6, head.y + 15,
                                   (*item)->text
                                       ? XString_toUtf8((*item)->text) : "",
                                   xtb2_headerTextColor(
                                       selected, itemEnabled, highlightedText,
                                       windowText, disabledText));
             }
-            y += XTOOLBOX_HEADER_H;
-            XRect_init(&line, 0, y - 1, w, 1);
+            XRect_init(&line, 0, head.y + XTOOLBOX_HEADER_H - 1, w, 1);
             XPainter_fillRect(&painter, &line, windowText);
-            if (selected)
-                y += pageH;
         }
     }
     XPainter_deinit(&painter);
@@ -822,6 +1010,10 @@ int XToolBox_insertItem(XToolBox* self, int index, XWidget* widget,
     }
     /* 对标 QToolBox::insertItem 末尾 itemInserted(index)（qtoolbox.cpp:353）。 */
     XToolBox_itemInserted_base(self, actual);
+    /* [局部刷新 2026-11-22] 增页是结构变化（页头序列/索引与页高全部
+     * 可能变化）⇒ 保留整板标脏；运行期换页/改条目只走局部（见
+     * xtb2_markSwitchDirty / xtb2_markHeaderDirty）。 */
+    XWidget_update((XWidget*)self);
     return actual;
 }
 
@@ -884,6 +1076,9 @@ void XToolBox_removeItem(XToolBox* self, int index)
     }
     /* 对标 QToolBox::removeItem 末尾 itemRemoved(index)（qtoolbox.cpp:461）。 */
     XToolBox_itemRemoved_base(self, index);
+    /* [局部刷新 2026-11-22] 删页是结构变化（页头序列/索引与后续页头位置
+     * 全部变化）⇒ 保留整板标脏；xtb2_markSwitchDirty 只服务纯换页。 */
+    XWidget_update((XWidget*)self);
 }
 
 int XToolBox_count(const XToolBox* self)
@@ -928,14 +1123,27 @@ void XToolBox_setItemText(XToolBox* self, int index, const char* utf8)
         return;
     item = (XToolBoxItem**)XVector_at_base(self->m_items, index);
     if (item && *item) {
+        const char* text = utf8 ? utf8 : "";
+        /* [Qt 对齐 2026-11-22] 同值早退：Qt setItemText → Page::setText →
+         * QAbstractButton::setText（qabstractbutton.cpp:482-486：
+         * `if (d->text == text) return;`），文本相同即不重排/不标脏。
+         * 比较走 XString_equals_utf8（UTF-8 语义，不碰内码缓冲）；
+         * 空串与缺字段（text==NULL）等价。 */
+        if (((*item)->text &&
+             XString_equals_utf8((*item)->text, text, XChar_CaseSensitive)) ||
+            (!(*item)->text && text[0] == '\0'))
+            return;
         if (!(*item)->text)
             (*item)->text = XString_create();
         if ((*item)->text)
-            XString_assign_utf8((*item)->text, utf8 ? utf8 : "");
+            XString_assign_utf8((*item)->text, text);
         /* [Qt 对齐 2026-11-02] Qt 的 setItemText 会 updateGeometry 并按新
            文本重算 sizeHint；此前只 update() → 标题变长后布局仍按旧宽。 */
         XWidget_updateGeometry((XWidget*)self);
-        XWidget_update((XWidget*)self);
+        /* [局部刷新 2026-11-22] 文本只落在该页头行 ⇒ 只标页头行（含字形
+         * 上下外扩），不再整板；尺寸变化由 updateGeometry 的布局链另行
+         * 驱动整控件重绘。 */
+        xtb2_markHeaderDirty(self, index);
     }
 }
 
@@ -947,7 +1155,13 @@ const char* XToolBox_itemText(const XToolBox* self, int index)
         return "";
     item = (XToolBoxItem**)XVector_at_base(self->m_items, index);
     if (!item || !*item || !(*item)->text) return "";
-    return XString_toUtf8((*item)->text);
+    {
+        /* 文本对象存在但内容为空串时 XString_toUtf8 返回 NULL；本函数
+         * 其余分支一律返回 ""（Qt itemText 空文本返回空 QString）⇒
+         * 此处归一，保持返回契约一致（2026-11-22 同值早退审计带出）。 */
+        const char* u = XString_toUtf8((*item)->text);
+        return u ? u : "";
+    }
 }
 
 /* ==================== Task 2.10：图标 API ==================== */
@@ -972,7 +1186,12 @@ void XToolBox_setItemIcon(XToolBox* self, int index, const XString* path)
             XClassDelete((*item)->icon);
         (*item)->icon = copy;
     }
-    XWidget_update((XWidget*)self);
+    /* 对标 Qt QAbstractButton::setIcon（qabstractbutton.cpp:515-522）：
+     * `d->sizeHint = QSize(); update(); updateGeometry();`——图标占位
+     * 影响页标题行尺寸提示，旧实现只 update ⇒ 换图标后表头尺寸不重算。 */
+    XWidget_updateGeometry((XWidget*)self);
+    /* [局部刷新 2026-11-22] 图标只落在该页头行 ⇒ 只标页头行，不整板。 */
+    xtb2_markHeaderDirty(self, index);
 }
 
 void XToolBox_setItemIcon_2(XToolBox* self, int index, const char* utf8)
@@ -1052,8 +1271,19 @@ void XToolBox_setItemEnabled(XToolBox* self, int index, bool enabled)
         return;
     item = (XToolBoxItem**)XVector_at_base(self->m_items, index);
     if (item && *item) {
-        (*item)->enabled = enabled;
-        XWidget_update((XWidget*)self);
+        /* [Qt 对齐 2026-11-22] 同值不重复标脏：Qt 的页头按钮走
+         * QWidget::setEnabled → setEnabled_helper（qwidget.cpp:3394-3395：
+         * `if (enable != q->testAttribute(Qt::WA_Disabled)) return;`），
+         * 同值不 update。注意 Qt QToolBox::setItemEnabled（qtoolbox.cpp:
+         * 544-571）在按钮 setEnabled 之后**仍会**执行「禁用当前页 ⇒
+         * 就近迁移」分支，故同值 false 命中当前页时保留下方迁移逻辑，
+         * 与 Qt 的副作用次序一致。 */
+        if ((*item)->enabled != enabled) {
+            (*item)->enabled = enabled;
+            /* [局部刷新 2026-11-22] 启用位只改该页头的底色/灰化图标与
+             * 文本 ⇒ 只标页头行（同 Qt setEnabled_helper 的局部 update）。 */
+            xtb2_markHeaderDirty(self, index);
+        }
         /* 对标 Qt qtoolbox.cpp:544-571 setItemEnabled：禁用当前页时向下
          * /向上找最近的启用页并切换（伴随 currentChanged）；找不到启用
          * 页时维持现状（Qt 的 setCurrentIndex(原索引) 被同页早退吸收）。
@@ -1115,6 +1345,9 @@ void XToolBox_setCurrentIndex(XToolBox* self, int index)
 {
     XToolBoxItem** item;
     int old;
+    int count;
+    int pageHOld;
+    int pageHNew;
     if (!self || !self->m_items || index < 0 ||
         index >= (int)XVector_size_base((const XContainer*)self->m_items))
         return;
@@ -1125,7 +1358,11 @@ void XToolBox_setCurrentIndex(XToolBox* self, int index)
        禁用条目的拦截在 mousePressEvent（对标 Qt 页头按钮
        setEnabled(false) 后 clicked 不发射）。 */
     if (!item || !*item) return;
+    count = (int)XVector_size_base((const XContainer*)self->m_items);
     old = self->m_currentIndex;
+    /* 旧布局页高必须在改 m_currentIndex **之前**取（xtb2_pageHeight 跟随
+     * 当前页控件的高度）。 */
+    pageHOld = old >= 0 ? xtb2_pageHeight(self, count) : 0;
     self->m_currentIndex = index;
     if (old >= 0) {
         XWidget* prevHost = xtb2_hostAt(self, old);
@@ -1138,10 +1375,12 @@ void XToolBox_setCurrentIndex(XToolBox* self, int index)
             XWidget_setVisible(curHost, true);
     }
     xtb2_layout(self);
-    /* 页头带由本控件自绘且纵向位置随 currentIndex 平移：切换后整箱
-     * 标脏重绘，抹掉旧位置页头残影（rescan_r2 #55：切换后旧「页二」
-     * 头像素带残留——页几何联动只标脏页矩形，覆盖不到自绘页头带）。 */
-    XWidget_update((XWidget*)self);
+    pageHNew = xtb2_pageHeight(self, count);
+    /* [局部刷新 2026-11-22] 换页不再整板标脏：旧/新页头行 + 两页内容区 +
+     * 其后页头随页高平移的位移带（xtb2_markSwitchDirty 按页头矩形几何
+     * 反算；rescan_r2 #55 的旧页头残影由「早索引及以后的整条竖带」
+     * 覆盖）。结构变化（首插/增删页）仍走整板。 */
+    xtb2_markSwitchDirty(self, old, index, count, pageHOld, pageHNew);
     xtb2_emitChanged(self, index);
 }
 

@@ -24,6 +24,16 @@ void XPlatformServices_destroy(XPlatformServices* self);
 bool XPlatformServices_isAvailable(const XPlatformServices* self);
 bool XPlatformServices_openUrl(XPlatformServices* self, const XString* url);
 bool XPlatformServices_openUrl_2(XPlatformServices* self, const char* url);
+/**
+ * @brief      一次性外开（免建服务的便捷入口）。
+ * @details    语义等价于「create → openUrl_2 → destroy」三步，但调用方
+ *             只写一句。链接激活类调用点（XLabel 鼠标/键盘两条路径、
+ *             XTextControl 控制器、XTextBrowser 两处）共用本入口，避免
+ *             各处重复「建服务—开—销」样板。
+ * @return     平台后端是否受理了本次外开；嵌入式/无桌面后端恒 false
+ *             （调用方据此决定是否兜底发 linkActivated）。
+ */
+bool XPlatformServices_openUrlOnce(const char* url);
 bool XPlatformServicesDriver_isAvailable(void);
 bool XPlatformServicesDriver_openUrl(const char* url);
 #endif

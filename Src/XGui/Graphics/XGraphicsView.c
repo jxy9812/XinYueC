@@ -422,9 +422,9 @@ static void gview_tileTexture(XPainter* painter, const XImage* image,
  *          QPainter::drawTiledPixmap，Qt 的纹理笔刷在光栅引擎里就是这张
  *          平铺图）；该开关被裁剪或原语失败时退回「XPixmap→XImage
  *          （引用计数浅拷贝，XPixmap.c:756-768）+ 循环 drawImage」同口径
- *          路径——不留「不支持就跳过」分支。只有纹理图像槽
- *          （XBrush_setTextureImage 的 XImage 借用槽，无平铺原语）时直接走
- *          循环 drawImage。
+ *          路径——不留「不支持就跳过」分支。纹理图像槽
+ *          （XBrush_setTextureImage 的 XImage 拥有副本——B5 起为池内
+ *          COW 副本、源图可先释放，无平铺原语）时直接走循环 drawImage。
  * @param self 目标视图（读 m_backgroundBrush）；NULL 无操作。
  * @param painter 绘制器；NULL 无操作。
  * @param r 目标矩形（painter 逻辑坐标）；NULL 无操作。
@@ -897,6 +897,9 @@ XVtable* XGraphicsView_class_init(void)
 static void VX_gview_deinit(XGraphicsView* self)
 {
     if (!self) return;
+    /* 背景笔刷是纹理池存储点（B5 key=brushcontract）：copy/release 契约的
+     * 析构侧——撤销本视图持有的所有者份额（未占用则空操作）。 */
+    XBrush_deinit(&self->m_backgroundBrush);
     XClass_Deinit_Parent(XAbstractScrollArea,
                          (XAbstractScrollArea*)self);
 }
@@ -1046,10 +1049,13 @@ int XGraphicsView_alignment(const XGraphicsView* self)
 void XGraphicsView_setBackgroundBrush(XGraphicsView* self, const XBrush* brush)
 {
     if (!self) return;
+    /* copy/release 契约（B5 key=brushcontract）：XBrush_copy 内部先释放旧值
+     * 的所有者份额、再对入参 retain 一份。背景笔刷是本类的长寿命存储点，
+     * 记账后纹理条目免于 Trim 回收；传 NULL 走析构侧。 */
     if (brush)
-        self->m_backgroundBrush = *brush;
+        XBrush_copy(&self->m_backgroundBrush, brush);
     else
-        XBrush_init(&self->m_backgroundBrush);
+        XBrush_deinit(&self->m_backgroundBrush);
     gview_updateAll(self);
 }
 

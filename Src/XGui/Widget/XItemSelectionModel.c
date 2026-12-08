@@ -16,12 +16,100 @@
 
 #if XWIDGET_ON && XTABLEWIDGET_ON
 
-#define XISM_ENC(row, col) ((((int)(row)) << 16) | ((int)(col)))
-#define XISM_ROW(v)        (((v) >> 16) & 0xFFFF)
-#define XISM_COL(v)        ((v) & 0xFFFF)
+/* [2026-11-25 H3] 平铺镜像键：**每轴 32 位**（int64 键）。
+ * 旧实现 `(row<<16)|col` 在行号 ≥32768 时有符号溢出、≥65536 时解码回绕
+ * （实测 70000 行选 69999 ⇒ selectedRows 返回 4463、selectedItems 空）；
+ * 本批把表格容量抬到 int 后成为真缺陷。范围表（XItemSelectionRange）本来
+ * 就是 int，只有这层镜像编码窄化，故只改编码位宽。 */
+#define XISM_ENC(row, col) \
+    ((((int64_t)(row)) << 32) | (int64_t)((uint32_t)(col)))
+#define XISM_ROW(v)        ((int)(int32_t)(((int64_t)(v)) >> 32))
+#define XISM_COL(v)        ((int)(int32_t)(((int64_t)(v)) & 0xFFFFFFFF))
+
+/* ==================== [§4515 欠账②] 模型 move 族选区跟随 ====================
+ * 对标 Qt 6.8.3：initModel 把 rows/columnsAboutToBeMoved → triggerLayoutTo
+ * BeChanged、rows/columnsMoved → triggerLayoutChanged（qitemselectionmodel.
+ * cpp:578-585，转 layout 族私有槽）；选区范围与 currentIndex（p.h:82，持久
+ * 索引）随模型持久索引机制自动改指新位，重建段只排序+合并且**不发**
+ * selectionChanged（:1003-1050）。X 无 QPersistentModelIndex 子系统 ⇒
+ * 以 aboutTo/moved 信号载荷 (first,last,dest) 驱动**块映射平移**（源块内
+ * 格随块搬移、夹段整体平移，公式与单次 moveRows 的行号映射一致），再经
+ * rebuildSelection（内部即 Qt mergeIndexes 口径）重建范围表；迁移全程
+ * quiet 静默、当前索引直写字段不发信号——通道差异（信号载荷 vs 持久
+ * 索引）已登记矩阵，等效性由 selectionFollowsRowMove/ColumnMove 锁定。 */
+
+static void xism_modelRowsAboutToBeMovedSlot(XObject* receiver,
+                                             XVarList* args);
+static void xism_modelRowsMovedSlot(XObject* receiver, XVarList* args);
+static void xism_modelColsAboutToBeMovedSlot(XObject* receiver,
+                                             XVarList* args);
+static void xism_modelColsMovedSlot(XObject* receiver, XVarList* args);
+static void xism_connectModelMoves(XItemSelectionModel* self);
+static void xism_disconnectModelMoves(XItemSelectionModel* self);
+
+/** @brief 单轴块映射：v∈源块随块搬移、夹段整体平移、块外不动。
+ *  @details 与单次 moveRows/moveColumns 的行/列号映射一致（Qt destination
+ *           Child 按移动前下标解释，qabstractitemmodel.cpp:3120-3155）：
+ *           dest>first 时源块落 [dest-count, dest-1]、夹段 (last, dest)
+ *           左移 count；dest<first 时源块落 [dest, dest+count-1]、夹段
+ *           [dest, first) 右移 count。 */
+static int xism_mapAxis(int v, int first, int last, int dest)
+{
+    int count = last - first + 1;
+    if (v >= first && v <= last)
+        return dest > first ? dest - count + (v - first)
+                            : dest + (v - first);
+    if (dest > last && v > last && v < dest) return v - count;
+    if (dest < first && v >= dest && v < first) return v + count;
+    return v;
+}
+
+/** @brief 按 (first,last,dest) 对选区全集与当前索引做单轴块映射迁移。
+ *  @details 前置条件：调用方已置 quiet（迁移静默）。选区侧把平铺镜像
+ *           全集逐格映射后经 rebuildSelection 重建（内部即 Qt mergeIndexes
+ *           的「排序→合并同行列段→合并同跨度行」，qitemselectionmodel.
+ *           cpp:920-979 ⇒ 对应 Qt 恢复段「排序+几何重建」）；当前索引
+ *           **直写字段**不发信号（Qt currentIndex 为持久索引 p.h:82，
+ *           自动跟随无信号）。分配失败 fail-closed：选区与当前索引都
+ *           保持旧坐标（宁可停在旧行号，不按半份映射错位）。 */
+static void xism_followMoveAxis(XItemSelectionModel* self, int first, int last,
+                                int dest, int isRow)
+{
+    int n;
+    int* rows = NULL;
+    int* cols = NULL;
+    int i;
+    if (!self) return;
+    n = XItemSelectionModel_selectedCount(self);
+    if (n > 0 && self->m_selected) {
+        rows = (int*)XMalloc_System(sizeof(int) * (size_t)n);
+        cols = (int*)XMalloc_System(sizeof(int) * (size_t)n);
+        if (rows && cols) {
+            n = XItemSelectionModel_selectedIndexes(self, rows, cols, n);
+            for (i = 0; i < n; ++i) {
+                if (isRow)
+                    rows[i] = xism_mapAxis(rows[i], first, last, dest);
+                else
+                    cols[i] = xism_mapAxis(cols[i], first, last, dest);
+            }
+            (void)XItemSelectionModel_rebuildSelection(self, rows, cols, n);
+        }
+        if (rows) XFree_System(rows);
+        if (cols) XFree_System(cols);
+    }
+    if (self->m_currentRow >= 0 && self->m_currentCol >= 0) {
+        if (isRow)
+            self->m_currentRow =
+                xism_mapAxis(self->m_currentRow, first, last, dest);
+        else
+            self->m_currentCol =
+                xism_mapAxis(self->m_currentCol, first, last, dest);
+    }
+}
 
 static void xism_emitChanged(XItemSelectionModel* self)
 {
+    if (self && self->m_quiet) return;   /* 静默窗口（批量迁移） */
     if (self && ((XObject*)self)->m_signalSlot) {
         XObject_emitSignal((XObject*)self,
                            (size_t)XItemSelectionModel_selectionChanged_signal,
@@ -31,6 +119,7 @@ static void xism_emitChanged(XItemSelectionModel* self)
 
 static void xism_emitVoid(XItemSelectionModel* self, size_t signal)
 {
+    if (self && self->m_quiet) return;   /* 静默窗口（批量迁移） */
     if (self && ((XObject*)self)->m_signalSlot) {
         XObject_emitSignal((XObject*)self, signal, NULL, NULL, NULL,
                            XEVENT_PRIORITY_NORMAL);
@@ -40,7 +129,9 @@ static void xism_emitVoid(XItemSelectionModel* self, size_t signal)
 static void xism_emitInt2(XItemSelectionModel* self, size_t signal, int a,
                           int b)
 {
-    XVarList* args = XVarList_Create(XVar(int, a), XVar(int, b));
+    XVarList* args;
+    if (self && self->m_quiet) return;   /* 静默窗口（批量迁移） */
+    args = XVarList_Create(XVar(int, a), XVar(int, b));
     if (!args) return;
     if (self && ((XObject*)self)->m_signalSlot) {
         XObject_emitSignal((XObject*)self, signal, args, NULL, NULL,
@@ -53,7 +144,9 @@ static void xism_emitInt2(XItemSelectionModel* self, size_t signal, int a,
 static void xism_emitCurrentChanged(XItemSelectionModel* self, int row,
                                     int col, int prevRow, int prevCol)
 {
-    XVarList* args = XVarList_Create(XVar(int, row), XVar(int, col),
+    XVarList* args;
+    if (self && self->m_quiet) return;   /* 静默窗口（批量迁移） */
+    args = XVarList_Create(XVar(int, row), XVar(int, col),
                                      XVar(int, prevRow),
                                      XVar(int, prevCol));
     if (!args) return;
@@ -151,7 +244,7 @@ static void xism_rebuildMirror(XItemSelectionModel* self)
         if (!XItemSelectionRange_isValid(&r)) continue;
         for (row = top; row <= bottom; ++row) {
             for (col = left; col <= right; ++col) {
-                int enc = XISM_ENC(row, col);
+                int64_t enc = XISM_ENC(row, col);
                 (void)XVector_push_back_1_base(self->m_selected, &enc);
             }
         }
@@ -169,21 +262,26 @@ static void xism_clearAll(XItemSelectionModel* self)
     if (self->m_selected) XVector_clear_base((XContainer*)self->m_selected);
 }
 
-/** @brief int 比较器（供 xism_sameCells 的 qsort）。 */
-static int xism_intCompare(const void* a, const void* b)
+/** @brief int64 比较器（供 xism_sameCells 的 qsort；键已按 int64 编码）。 */
+static int xism_int64Compare(const void* a, const void* b)
 {
-    int x = *(const int*)a;
-    int y = *(const int*)b;
+    int64_t x = *(const int64_t*)a;
+    int64_t y = *(const int64_t*)b;
     return x < y ? -1 : (x > y ? 1 : 0);
 }
 
-/** @brief 把选择集合展开成**已排序**的 (row<<16)|col 编码向量（栈值，
- *         调用方用 XClassDeinit 释放）。用于幂等判定。 */
+/** @brief 把选择集合展开成**已排序**的 `(row<<32)|col` 编码向量（栈值，
+ *         调用方用 XClassDeinit 释放）。用于幂等判定。
+ *  @note 元素类型必须与镜像键一致（int64_t）：2026-11-25 H3 把键从
+ *        16/16 位窄编码放开为 32/32 位后，本函数一度仍按 `sizeof(int)`
+ *        建表并按 int 比较 ⇒ ① 每元素越界写 4 字节；② 只比较到列号低位，
+ *        「等量换格」(2,1)→(1,1) 被判成同一集合 ⇒ selectionChanged 不发、
+ *        镜像不重建（2026-11-26 apitest views 实锤）。 */
 static void xism_expandCells(const XItemSelection* sel, XVector* out)
 {
     int i;
     int n = XItemSelection_count(sel);
-    XVector_init(out, sizeof(int), false);
+    XVector_init(out, sizeof(int64_t), false);
     for (i = 0; i < n; ++i) {
         XItemSelectionRange r = XItemSelection_at(sel, i);
         int top;
@@ -199,7 +297,7 @@ static void xism_expandCells(const XItemSelection* sel, XVector* out)
         right = XItemSelectionRange_right(&r);
         for (row = top; row <= bottom; ++row) {
             for (col = left; col <= right; ++col) {
-                int enc = XISM_ENC(row, col);
+                int64_t enc = XISM_ENC(row, col);
                 (void)XVector_push_back_1_base(out, &enc);
             }
         }
@@ -207,7 +305,7 @@ static void xism_expandCells(const XItemSelection* sel, XVector* out)
     {
         size_t cnt = XVector_size_base((const XContainer*)out);
         if (cnt > 1)
-            qsort(XVector_at_base(out, 0), cnt, sizeof(int), xism_intCompare);
+            qsort(XVector_at_base(out, 0), cnt, sizeof(int64_t), xism_int64Compare);
     }
 }
 
@@ -233,8 +331,8 @@ static bool xism_sameCells(const XItemSelection* a, const XItemSelection* b)
     same = (na == nb);
     if (same) {
         for (i = 0; i < na; ++i) {
-            if (XVector_At_Base(&va, (int64_t)i, int) !=
-                XVector_At_Base(&vb, (int64_t)i, int)) {
+            if (XVector_At_Base(&va, (int64_t)i, int64_t) !=
+                XVector_At_Base(&vb, (int64_t)i, int64_t)) {
                 same = false;
                 break;
             }
@@ -336,6 +434,9 @@ static bool xism_selectRect(XItemSelectionModel* self, int topRow,
 static void VXItemSelectionModel_deinit(XItemSelectionModel* self)
 {
     if (!self) return;
+    /* 先断开绑定模型的 move 四信号（模型为借用指针、不归本对象所有；
+     * Qt modelDestroyed 同款——不防悬挂回调则析构后模型 move 即段错误）。 */
+    if (self->m_model) xism_disconnectModelMoves(self);
     if (self->m_selected) {
         XClassDelete(self->m_selected);
         self->m_selected = NULL;
@@ -361,9 +462,19 @@ static void VXItemSelectionModel_copy(XItemSelectionModel* self,
     /* 平铺镜像从拷贝后的范围表重建（不从 other 平铺集直拷，保证同源）。 */
     xism_rebuildMirror(self);
     /* 绑定模型为借用指针，浅拷贝即可（同 XHeaderView m_model 范式）。 */
+    if (self->m_model && self->m_model != other->m_model)
+        xism_disconnectModelMoves(self); /* 复用对象换绑：先断旧连接。 */
     self->m_model = other->m_model;
     self->m_currentRow = other->m_currentRow;
     self->m_currentCol = other->m_currentCol;
+    /* move 在途标记不拷贝（半途状态属源对象；结构体铁律显式清零）。 */
+    self->m_moveFirst = 0;
+    self->m_moveLast = 0;
+    self->m_moveDest = 0;
+    self->m_movePending = 0;
+    /* copy 件同样接线 move 四信号 ⇒ 后续模型 move 与原件同跟随
+     * （Qt 无对应物：QObject 不可拷贝；本框架值拷贝语义两件各自跟随）。 */
+    if (self->m_model) xism_connectModelMoves(self);
 }
 
 static void VXItemSelectionModel_move(XItemSelectionModel* self,
@@ -371,6 +482,9 @@ static void VXItemSelectionModel_move(XItemSelectionModel* self,
 {
     if (!self || !other || self == other) return;
     if (XClassIsVtableNull(self)) XItemSelectionModel_init(self);
+    /* 源对象先断开其 move 四信号（连接不随所有权转移——防源壳析构后
+     * 模型上残留悬挂槽；Qt 无对应物，QObject 本不可移动）。 */
+    if (other->m_model) xism_disconnectModelMoves(other);
     XClass_Parent(XObject, EXClass_Move,
                   void(*)(XObject*, XObject*))((XObject*)self,
                                                (XObject*)other);
@@ -388,11 +502,30 @@ static void VXItemSelectionModel_move(XItemSelectionModel* self,
     self->m_model = other->m_model;
     self->m_currentRow = other->m_currentRow;
     self->m_currentCol = other->m_currentCol;
-    other->m_selected = XVector_Create(int);
+    /* 接线随模型转移到 self（Qt 无对应物：QObject 不可移动）。 */
+    if (self->m_model) xism_connectModelMoves(self);
+    /* 在途标记不转移（结构体铁律显式清零）。 */
+    self->m_moveFirst = 0;
+    self->m_moveLast = 0;
+    self->m_moveDest = 0;
+    self->m_movePending = 0;
+    other->m_selected = XVector_Create(int64_t);
     other->m_model = NULL;
     other->m_currentRow = -1;
     other->m_currentCol = -1;
+    other->m_movePending = 0;
 }
+
+/* 〔2026-11-21 开放〕select / setCurrentIndex 虚槽的基类缺省实现
+ * （定义在文件后段；Qt 对应物：qitemselectionmodel.h:153 / :152）。 */
+static bool VXItemSelectionModel_select(XItemSelectionModel* self, int row,
+                                         int col, int command);
+static void VXItemSelectionModel_setCurrentIndex(XItemSelectionModel* self,
+                                                 int row, int col, int command);
+static bool VXItemSelectionModel_selectSelection(XItemSelectionModel* self,
+                                                 int topRow, int leftCol,
+                                                 int bottomRow, int rightCol,
+                                                 int command);
 
 XVtable* XItemSelectionModel_class_init(void)
 {
@@ -401,6 +534,21 @@ XVtable* XItemSelectionModel_class_init(void)
     XVTABLE_OVERLOAD_DEFAULT(EXClass_Deinit, VXItemSelectionModel_deinit);
     XVTABLE_OVERLOAD_DEFAULT(EXClass_Copy, VXItemSelectionModel_copy);
     XVTABLE_OVERLOAD_DEFAULT(EXClass_Move, VXItemSelectionModel_move);
+    /* 〔2026-11-21 开放〕select / setCurrentIndex 虚槽（对标 Qt 6.8 的两个
+       virtual public slot：qitemselectionmodel.h:153 / :152）。此前两者
+       是普通函数、不在虚表 ⇒ 派生选择模型无法覆写（矩阵 §2 的能力面
+       缺口）。缺省业务挂表、分派入口走查槽；基类缺省行为与提槽前逐条
+       等价。槽位号追加在枚举末尾，既有槽位序不变。 */
+    XVTABLE_OVERLOAD_DEFAULT(EXItemSelectionModel_Select,
+                             VXItemSelectionModel_select);
+    XVTABLE_OVERLOAD_DEFAULT(EXItemSelectionModel_SetCurrentIndex,
+                             VXItemSelectionModel_setCurrentIndex);
+    /* 〔2026-11-21 开放〕区间版 select 虚槽（对标 Qt 6.8 的
+       `virtual void select(const QItemSelection&, SelectionFlags)`，
+       qitemselectionmodel.h:154）——矩阵里 `select` 条目合了两个重载，
+       只提第一重载时该行只闭合一半 ⇒ 本槽补齐第二重载。 */
+    XVTABLE_OVERLOAD_DEFAULT(EXItemSelectionModel_SelectSelection,
+                             VXItemSelectionModel_selectSelection);
     return XVTABLE_DEFAULT;
 }
 
@@ -410,7 +558,7 @@ void XItemSelectionModel_init(XItemSelectionModel* self)
     XMemset(self, 0, sizeof(*self));
     XObject_init((XObject*)self);
     XClassSetVtable(self, XItemSelectionModel);
-    self->m_selected = XVector_Create(int);
+    self->m_selected = XVector_Create(int64_t);
     /* §selrange：三段范围表值对象显式 init（XMemset 只清字节，XVector
      * 的 typeSize/内存标记须由 XItemSelection_init 设置）；尾部追加字段
      * 的显式清零同时满足 MSVC /RTC1。 */
@@ -419,6 +567,12 @@ void XItemSelectionModel_init(XItemSelectionModel* self)
     self->m_currentCommand = XItemSelectionModelSelectionFlag_NoUpdate;
     self->m_currentRow = -1;
     self->m_currentCol = -1;
+    /* move 跟随在途标记（2026-11-30 尾部追加字段；XMemset 已清零，此处
+     * 按结构体铁律显式逐字段赋缺省）。 */
+    self->m_moveFirst = 0;
+    self->m_moveLast = 0;
+    self->m_moveDest = 0;
+    self->m_movePending = 0;
 }
 
 XItemSelectionModel* XItemSelectionModel_create_ex(XMemoryType memory)
@@ -432,8 +586,16 @@ XItemSelectionModel* XItemSelectionModel_create_ex(XMemoryType memory)
     return self;
 }
 
-bool XItemSelectionModel_select(XItemSelectionModel* self, int row, int col,
-                                int command)
+/** @brief select 虚槽的基类缺省实现（对标 Qt 6.8
+ *         QItemSelectionModel::select(const QModelIndex&, SelectionFlags)，
+ *         qitemselectionmodel.h:153；实现 qitemselectionmodel.cpp:
+ *         1284-1330）。
+ *  @details 语义与提槽前的公开实现**逐条等价**（本批只开「可覆写」
+ *           能力，不改任何既有语义）：无模型空操作、NoUpdate 空操作、
+ *           Rows/Columns 展开、无效索引走空选区命令、逐格并入/移出/
+ *           翻转、仅集合实际变化时发射一次 selectionChanged。 */
+static bool VXItemSelectionModel_select(XItemSelectionModel* self, int row,
+                                         int col, int command)
 {
     int topRow;
     int leftCol;
@@ -470,17 +632,76 @@ bool XItemSelectionModel_select(XItemSelectionModel* self, int row, int col,
                            command);
 }
 
-bool XItemSelectionModel_selectSelection(XItemSelectionModel* self, int topRow,
-                                         int leftCol, int bottomRow,
-                                         int rightCol, int command)
+/** @brief select 对外入口：按虚表槽分派（对标 Qt 的 virtual select，
+ *         qitemselectionmodel.h:153）。
+ *  @details 派生选择模型覆写 `EXItemSelectionModel_Select` 槽后，本入口
+ *           转发到派生实现；未覆写（或槽未挂表）时走基类缺省
+ *           `VXItemSelectionModel_select`（与提槽前逐条等价）。
+ *  @note    NULL 自对象沿用提槽前的**静默**返回（不改既有语义）；不
+ *           使用 ISNULL（那会额外打印错误行，改变可观察行为）。 */
+bool XItemSelectionModel_select(XItemSelectionModel* self, int row, int col,
+                                int command)
+{
+    if (!self || !XClassGetVtable((XClass*)self)) return false;
+    if (!XClassGetVirtualFunc(self, EXItemSelectionModel_Select, void*))
+        return VXItemSelectionModel_select(self, row, col, command);
+    return XClassGetVirtualFunc(self, EXItemSelectionModel_Select,
+                                bool (*)(XItemSelectionModel*, int, int,
+                                         int))(self, row, col, command);
+}
+
+/** @brief 区间选择虚槽的基类缺省（Qt 6.8 区间版 select 的缺省语义：
+ *         未绑定模型 / NoUpdate ⇒ 空操作；否则按命令施加矩形区间）。
+ *  @details Rows/Columns 在施加前先展开（对标
+ *           `QItemSelectionModel::select(const QItemSelection&, command)` 的
+ *           `d->expandSelection(sel, command)`，qitemselectionmodel.cpp:
+ *           1308-1310 与 :613-643）：Rows ⇒ 每段扩到模型整行（列 0..N-1），
+ *           Columns ⇒ 每段扩到整列（行 0..M-1）。视图层的段移动分支
+ *           （QTableView::setSelection，qtableview.cpp:2119-2135）只给
+ *           visualRect 角点的单元格/短区间，靠本展开还原成整行/整列；
+ *           此前漏这一步 ⇒ 每行只选中首格、每列只选中首行
+ *           （XTableViewSelectionCommand.sectionsMovedUsesVisualSpan 的
+ *           577-579/594-596 断言即此）。selectionBehavior 只会给出
+ *           Rows/Columns 其一（xaiv_behaviorFlags），不存在同时置位。 */
+static bool VXItemSelectionModel_selectSelection(XItemSelectionModel* self,
+                                                 int topRow, int leftCol,
+                                                 int bottomRow, int rightCol,
+                                                 int command)
 {
     if (!self || !self->m_selected) return false;
     /* 同 select：未绑定模型 ⇒ 空操作（Qt 只在新 select(selection,command)
      * 里统一告警 return，selectSelection 是同一入口的 C 形态）。 */
     if (!self->m_model) return false;
     if (command == XItemSelectionModelSelectionFlag_NoUpdate) return false;
+    if (command & XItemSelectionModelSelectionFlag_Rows) {
+        leftCol = 0;
+        rightCol = XAbstractItemModel_columnCount(self->m_model) - 1;
+    }
+    if (command & XItemSelectionModelSelectionFlag_Columns) {
+        topRow = 0;
+        bottomRow = XAbstractItemModel_rowCount(self->m_model) - 1;
+    }
     return xism_selectRect(self, topRow, leftCol, bottomRow, rightCol,
                            command);
+}
+
+/** @brief 区间选择对外入口：按虚表槽分派（对标 virtual
+ *         select(const QItemSelection&, SelectionFlags)，
+ *         qitemselectionmodel.h:154）。 */
+bool XItemSelectionModel_selectSelection(XItemSelectionModel* self, int topRow,
+                                         int leftCol, int bottomRow,
+                                         int rightCol, int command)
+{
+    if (!self || !XClassGetVtable(self)) return false;
+    if (!XClassGetVirtualFunc(self, EXItemSelectionModel_SelectSelection, bool))
+        return VXItemSelectionModel_selectSelection(self, topRow, leftCol,
+                                                    bottomRow, rightCol,
+                                                    command);
+    return XClassGetVirtualFunc(self, EXItemSelectionModel_SelectSelection,
+                                bool (*)(XItemSelectionModel*, int, int, int,
+                                         int, int))(self, topRow, leftCol,
+                                                    bottomRow, rightCol,
+                                                    command);
 }
 
 /** @brief 判断某格是否在某 range 集合内（无效父级，平铺模型根级）。 */
@@ -683,6 +904,12 @@ int XItemSelectionModel_selectedCount(const XItemSelectionModel* self)
                : 0;
 }
 
+void XItemSelectionModel_setQuiet(XItemSelectionModel* self, bool quiet)
+{
+    if (!self) return;
+    self->m_quiet = quiet ? 1 : 0;
+}
+
 /* ==================== 选区查询族（对标 Qt selectedIndexes/selectedRows/
  * isRowSelected 等；语义见各头注释） ==================== */
 
@@ -698,7 +925,7 @@ static int xism_rowSelectedCells(const XItemSelectionModel* self, int row,
     if (!self || !self->m_selected) return 0;
     n = (int)XVector_size_base((const XContainer*)self->m_selected);
     for (i = 0; i < n; ++i) {
-        int v = XVector_At_Base(self->m_selected, (int64_t)i, int);
+        int64_t v = XVector_At_Base(self->m_selected, (int64_t)i, int64_t);
         if (XISM_ROW(v) != row) continue;
         if (colLimit > 0 && XISM_COL(v) >= colLimit) continue;
         ++hits;
@@ -717,7 +944,7 @@ static int xism_colSelectedCells(const XItemSelectionModel* self, int col,
     if (!self || !self->m_selected) return 0;
     n = (int)XVector_size_base((const XContainer*)self->m_selected);
     for (i = 0; i < n; ++i) {
-        int v = XVector_At_Base(self->m_selected, (int64_t)i, int);
+        int64_t v = XVector_At_Base(self->m_selected, (int64_t)i, int64_t);
         if (XISM_COL(v) != col) continue;
         if (rowLimit > 0 && XISM_ROW(v) >= rowLimit) continue;
         ++hits;
@@ -788,7 +1015,7 @@ int XItemSelectionModel_selectedIndexes(const XItemSelectionModel* self,
     if (!self || !self->m_selected) return 0;
     n = (int)XVector_size_base((const XContainer*)self->m_selected);
     for (i = 0; i < n; ++i) {
-        int v = XVector_At_Base(self->m_selected, (int64_t)i, int);
+        int64_t v = XVector_At_Base(self->m_selected, (int64_t)i, int64_t);
         if (outRows && outCols && written < maxCount) {
             outRows[written] = XISM_ROW(v);
             outCols[written] = XISM_COL(v);
@@ -894,6 +1121,138 @@ void XItemSelectionModel_reset(XItemSelectionModel* self)
     self->m_currentCol = -1;
 }
 
+/* ==================== [§4515 欠账②] move 四信号接线（Qt initModel 同位） ==================== */
+
+/** @brief 模型销毁槽（对标 Qt QItemSelectionModelPrivate::modelDestroyed，
+ *         qitemselectionmodel.cpp:1063-1095）：模型析构时把绑定指针置空并
+ *         停用 move 跟随。**不得 deref 已释放模型**（Qt 用 QPointer 自动
+ *         置空 + disconnectModel；本库无 QPointer ⇒ 以 destroyed 信号等价
+ *         实现，否则 deinit 的 disconnect 会打在已释放 model 上 ⇒ ASan UAF）。 */
+static void xism_modelDestroyedSlot(XObject* receiver, XVarList* args)
+{
+    XItemSelectionModel* self = (XItemSelectionModel*)receiver;
+    (void)args;
+    if (!self) return;
+    self->m_model = NULL;
+    self->m_moveFirst = 0;
+    self->m_moveLast = 0;
+    self->m_moveDest = 0;
+    self->m_movePending = 0;
+}
+
+/** @brief 对绑定模型连接 move 族四信号（rows/columns AboutToBeMoved +
+ *         Moved，Direct；qitemselectionmodel.cpp:578-585 的四条连接位）+
+ *         destroyed（Qt qitemselectionmodel.cpp:592 同位）。 */
+static void xism_connectModelMoves(XItemSelectionModel* self)
+{
+    XObject* m;
+    if (!self || !self->m_model) return;
+    m = (XObject*)self->m_model;
+    /* 模型销毁 ⇒ 置空绑定（Qt QPointer 语义的 X 等价物）。 */
+    XObject_connect(m, XSignal(XObject_destroyed_signal),
+                    (XObject*)self, xism_modelDestroyedSlot,
+                    XConnectionType_Direct);
+    XObject_connect(m, XSignal(XAbstractItemModel_rowsAboutToBeMoved_signal),
+                    (XObject*)self, xism_modelRowsAboutToBeMovedSlot,
+                    XConnectionType_Direct);
+    XObject_connect(m, XSignal(XAbstractItemModel_rowsMoved_signal),
+                    (XObject*)self, xism_modelRowsMovedSlot,
+                    XConnectionType_Direct);
+    XObject_connect(m, XSignal(XAbstractItemModel_columnsAboutToBeMoved_signal),
+                    (XObject*)self, xism_modelColsAboutToBeMovedSlot,
+                    XConnectionType_Direct);
+    XObject_connect(m, XSignal(XAbstractItemModel_columnsMoved_signal),
+                    (XObject*)self, xism_modelColsMovedSlot,
+                    XConnectionType_Direct);
+}
+
+/** @brief 断开 move 族四信号（换模型 / deinit；Qt modelDestroyed 同款）。 */
+static void xism_disconnectModelMoves(XItemSelectionModel* self)
+{
+    XObject* m;
+    if (!self || !self->m_model) return;
+    m = (XObject*)self->m_model;
+    /* destroyed 连接同批断开（否则换模型后旧模型析构会清空新绑定）。 */
+    XObject_disconnect(m, XSignal(XObject_destroyed_signal),
+                       (XObject*)self, xism_modelDestroyedSlot);
+    XObject_disconnect(m, XSignal(XAbstractItemModel_rowsAboutToBeMoved_signal),
+                       (XObject*)self, xism_modelRowsAboutToBeMovedSlot);
+    XObject_disconnect(m, XSignal(XAbstractItemModel_rowsMoved_signal),
+                       (XObject*)self, xism_modelRowsMovedSlot);
+    XObject_disconnect(m,
+                       XSignal(XAbstractItemModel_columnsAboutToBeMoved_signal),
+                       (XObject*)self, xism_modelColsAboutToBeMovedSlot);
+    XObject_disconnect(m, XSignal(XAbstractItemModel_columnsMoved_signal),
+                       (XObject*)self, xism_modelColsMovedSlot);
+}
+
+/** @brief aboutTo 槽公共体：记 (first,last,dest) 入 pending。
+ *  @details X 无持久索引 ⇒ 选区坐标本身就是存储，Qt 的「拆持久索引快照」
+ *           在 X 即免（qitemselectionmodel.cpp:837-871 的 savedPersistent
+ *           Indexes 无对应物）；pending 只作在途标记与载荷对照存证。 */
+static void xism_moveAboutToSlotImpl(XItemSelectionModel* self, XVarList* args)
+{
+    if (!self || !args) return;
+    /* XVarList 是同信号各 Direct 槽共享的可变游标：读前重置（视图侧的
+     * 并行消费槽与后续连接者都要从头读）。 */
+    XVarList_start(args);
+    self->m_moveFirst = XVarList_arg(args, int);
+    self->m_moveLast = XVarList_arg(args, int);
+    self->m_moveDest = XVarList_arg(args, int);
+    self->m_movePending = 1;
+}
+
+/** @brief moved 槽公共体：按载荷块映射迁移选区与当前索引（全程静默）。 */
+static void xism_moveMovedSlotImpl(XItemSelectionModel* self, XVarList* args,
+                                   int isRow)
+{
+    int first;
+    int last;
+    int dest;
+    int wasQuiet;
+    if (!self) return;
+    self->m_movePending = 0;
+    if (!args || !self->m_model) return;
+    /* 同 aboutTo：共享游标读前重置（视图侧 follow 槽与其它消费槽并行）。 */
+    XVarList_start(args);
+    first = XVarList_arg(args, int);
+    last = XVarList_arg(args, int);
+    dest = XVarList_arg(args, int);
+    /* 载荷域校验（fail-closed）：负块/逆块/越模型界的载荷不平移选区
+     * （aboutTo 的 pending 记录只作对照，映射以 moved 载荷为准——两载荷
+     * 在本模型的发射点同参，qabstractitemmodel.cpp begin/endMoveRows
+     * 同形）。 */
+    if (first < 0 || last < first || dest < 0) return;
+    if (isRow && dest > XAbstractItemModel_rowCount(self->m_model)) return;
+    if (!isRow && dest > XAbstractItemModel_columnCount(self->m_model))
+        return;
+    /* 迁移静默（保存/恢复外部 quiet，不吞外层静默窗口）。 */
+    wasQuiet = self->m_quiet;
+    XItemSelectionModel_setQuiet(self, true);
+    xism_followMoveAxis(self, first, last, dest, isRow);
+    XItemSelectionModel_setQuiet(self, wasQuiet);
+}
+
+static void xism_modelRowsAboutToBeMovedSlot(XObject* receiver, XVarList* args)
+{
+    xism_moveAboutToSlotImpl((XItemSelectionModel*)receiver, args);
+}
+
+static void xism_modelRowsMovedSlot(XObject* receiver, XVarList* args)
+{
+    xism_moveMovedSlotImpl((XItemSelectionModel*)receiver, args, 1);
+}
+
+static void xism_modelColsAboutToBeMovedSlot(XObject* receiver, XVarList* args)
+{
+    xism_moveAboutToSlotImpl((XItemSelectionModel*)receiver, args);
+}
+
+static void xism_modelColsMovedSlot(XObject* receiver, XVarList* args)
+{
+    xism_moveMovedSlotImpl((XItemSelectionModel*)receiver, args, 0);
+}
+
 void XItemSelectionModel_setModel(XItemSelectionModel* self,
                                   XAbstractItemModel* model)
 {
@@ -901,11 +1260,21 @@ void XItemSelectionModel_setModel(XItemSelectionModel* self,
      * 指针变化 ⇒ 静默清空选区与当前索引（不发 selectionChanged /
      * currentChanged），最后发射一次 modelChanged。 */
     if (!self || self->m_model == model) return;
+    /* 换绑前先断开旧模型的 move 四信号（旧指针此刻仍有效；Qt 换模型 /
+     * modelDestroyed 同款防悬空回调）。 */
+    if (self->m_model) xism_disconnectModelMoves(self);
     /* §selrange：换模型静默清空三段范围表 + 平铺镜像（Qt setModel 同款）。 */
     xism_clearAll(self);
     self->m_currentRow = -1;
     self->m_currentCol = -1;
+    /* move 跟随的在途标记一并复位（结构体清零铁律：显式逐字段）。 */
+    self->m_moveFirst = 0;
+    self->m_moveLast = 0;
+    self->m_moveDest = 0;
+    self->m_movePending = 0;
     self->m_model = model;
+    /* 新模型接 move 四信号（§4515 欠账②；Qt initModel:578-585 同位）。 */
+    if (model) xism_connectModelMoves(self);
     if (((XObject*)self)->m_signalSlot) {
         XVarList* args = XVarList_Create(XVar(XAbstractItemModel*, model));
         if (args) {
@@ -920,8 +1289,22 @@ void XItemSelectionModel_setModel(XItemSelectionModel* self,
 XAbstractItemModel* XItemSelectionModel_model(const XItemSelectionModel* self)
 { return self ? self->m_model : NULL; }
 
-void XItemSelectionModel_setCurrentIndex(XItemSelectionModel* self,
-                                         int row, int col, int command)
+/** @brief setCurrentIndex 虚槽的基类缺省实现（对标 Qt 6.8
+ *         QItemSelectionModel::setCurrentIndex(const QModelIndex&,
+ *         SelectionFlags)，qitemselectionmodel.h:152；实现
+ *         qitemselectionmodel.cpp:1389-1409）。
+ *  @details 语义与提槽前的公开实现**逐条等价**：无模型空操作；索引未变
+ *           时仍按 command 施加选择命令、随后返回、**不发射**
+ *           currentChanged 族；索引变化时先写当前索引、再施加选择命令
+ *           （其 selectionChanged 先于 currentChanged）、最后发射
+ *           currentChanged 及行/列分别变化时的 currentRowChanged/
+ *           currentColumnChanged（载荷为当前/前值成对）。
+ *  @note    Qt 的 setCurrentIndex 内部调用的是**虚函数** select
+ *           （qitemselectionmodel.cpp:1398/1401）⇒ 此处同样经分派入口
+ *           `XItemSelectionModel_select` 施加命令（派生覆写 select 后
+ *           同样被触发）。 */
+static void VXItemSelectionModel_setCurrentIndex(XItemSelectionModel* self,
+                                                 int row, int col, int command)
 {
     int prevRow;
     int prevCol;
@@ -956,6 +1339,24 @@ void XItemSelectionModel_setCurrentIndex(XItemSelectionModel* self,
         xism_emitInt2(self,
                       (size_t)XItemSelectionModel_currentColumnChanged_signal,
                       col, prevCol);
+}
+
+/** @brief setCurrentIndex 对外入口：按虚表槽分派（对标 Qt 的 virtual
+ *         setCurrentIndex，qitemselectionmodel.h:152）。
+ *  @details 派生选择模型覆写 `EXItemSelectionModel_SetCurrentIndex` 槽后，
+ *           本入口转发到派生实现；未覆写（或槽未挂表）时走基类缺省
+ *           `VXItemSelectionModel_setCurrentIndex`（与提槽前逐条等价）。
+ *  @note    NULL 自对象沿用提槽前的**静默**返回（不改既有语义）。 */
+void XItemSelectionModel_setCurrentIndex(XItemSelectionModel* self,
+                                         int row, int col, int command)
+{
+    if (!self || !XClassGetVtable((XClass*)self)) return;
+    if (!XClassGetVirtualFunc(self, EXItemSelectionModel_SetCurrentIndex,
+                              void*))
+        return VXItemSelectionModel_setCurrentIndex(self, row, col, command);
+    XClassGetVirtualFunc(self, EXItemSelectionModel_SetCurrentIndex,
+                         void (*)(XItemSelectionModel*, int, int, int))(
+                             self, row, col, command);
 }
 
 void XItemSelectionModel_clearCurrentIndex(XItemSelectionModel* self)

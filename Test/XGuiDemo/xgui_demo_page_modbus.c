@@ -3403,7 +3403,9 @@ static void mb_slaveApplyRegColWidths(XTableWidget* tbl, int w)
     /* 行号列（XTW_HEADER_W=40）也占表宽，必须先扣掉，否则 45%/55% 的
      * 地址/值切分会把值列挤出可视区（实测值列被裁、表内出横滚条）。 */
     {
-        int gutter = (int)tbl->m_headerWidth;
+        /* [B7 2026-11-18] 行号列宽事实源迁到基类：走公开 getter
+         * （XTableWidget 不再有 m_headerWidth 镜像字段）。 */
+        int gutter = XTableView_verticalHeaderWidth(&tbl->m_base);
         int body = w - gutter;
         if (body < 20) body = 20;
         addrW = body * 45 / 100;
@@ -5801,7 +5803,8 @@ int demo_page_modbus_slave_autotest(XWidget* page)
                         XTableView_rowHeight(&tbl->m_base, 0) * rows;
                 if (mx.height != fullH || mx.width < MB_REG_MIN_COL_W)
                     ++failures;
-                bodyW = mx.width - (int)tbl->m_headerWidth;
+                bodyW = mx.width -
+                        XTableView_verticalHeaderWidth(&tbl->m_base);
                 colSum = XTableView_columnWidth(&tbl->m_base, 0) +
                          XTableView_columnWidth(&tbl->m_base, 1);
                 if (bodyW > 0 && colSum != bodyW) ++failures;

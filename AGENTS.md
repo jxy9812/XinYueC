@@ -112,6 +112,8 @@
   漏 `memset` ⇒ `m_preTxQuietMs` = 34 亿毫秒 ⇒ 该从站读组**永远**轮不到
   （现场：变频器整站哑掉、失败计数=0、游标卡死）。**凡是"栈上局部结构体
   交给框架"的调用点，一律先 `memset`。**
+- **`sscanf` 不写的参数绝不能读（2026-12-03 再锅）**：`sscanf("%d:%d:%d%7s",...,frac)` 对**无小数**输入只匹配 3 项、**不碰 `frac`**，旧代码紧接着读 `frac[0]` 判点号 ⇒ 未初始化局部量读取 （gcc 下随机毫秒、MSVC Debug `/RTCu` 下 DebugBreak）。修法：`frac[0]='\0'` 预置 + 只在 `sscanf` 返回值 ≥ 参数个数时读该参数。**凡 `sscanf`/`scanf` 的尾参，读之前先看返回值覆盖到它没有。**
+- **新写的族分派必须有"每族一条"测试（2026-12-03 实锅）**：XItemDelegate 五族（Spin/Check/Date/Time/DateTime）的初值/回写只写了三族用例，`XTimeEdit`/`XDateTimeEdit` 无往返用例 ⇒ 时间解析的未初始化 bug 在"两门全绿"下溜过，靠独立复核才抓出。**声称覆盖 N 族就要有 N 条用例；测试只覆盖子集时，注释里不得写"覆盖 N 族"。**
 - **Modbus Hub 读组活性三条契约（2026-11-10 框架级根修）**：
   ① **在途必须有超时收口**：从站对某组不应答（真机 M512 对 0xFA00×5 无
      应答）⇒ 在途标记永挂 ⇒ 单飞闸把该设备后续**所有**读组永久堵死。
@@ -696,11 +698,13 @@
      `bridge.PERSISTENT_TOPICS` 早就是常驻 ⇒ 本轮补的是网页版这一家。
      回归锁：`webui_check.py` SSE 段 ②（**本连接不订它**时
      `desiredTopics` 仍含它 + **上游实际订阅表**里也有它）。
-  **已知既有红（不是本轮引入，勿重复排查）**：GUI 探针
-  「点设备状态表表头：无排序指示」1 条偶发/恒红 + 退出段 segfault（探针
-  teardown double-teardown UAF，已挂账）；C 回归 **S13「停止关阀复位：阀1
-  DO0 清零」偶发红**（用例自带注释：窗口 2500→4000→6000 放宽过仍偶发，
-  根因是停止沿采样偶发晚到一拍 + CPU 抢占）。**归属判定法**：改完把
+  **已知既有红（不是本轮引入，勿重复排查）**：C 回归 **S13「停止关阀复位：
+  阀1 DO0 清零」偶发红**（用例自带注释：窗口 2500→4000→6000 放宽过仍偶发，
+  根因是停止沿采样偶发晚到一拍 + CPU 抢占）。GUI 探针原挂账的两项
+  （「点设备状态表表头：无排序指示」偶发红 + 退出段 segfault）已于
+  2026-12-07 实测消失：`/tmp/hsf_vfd_probe_20261207.log:99` 为 `[OK]`、
+  末行「探针结束：失败 0 项」（167 `[OK]` / 0 `[FAIL]`）⇒ 从挂账清除。
+  **归属判定法**：改完把
   嫌疑段临时 `#if 0` 重编重跑做 A/B（禁 156 OK/1 FAIL ⇒ 启 158 OK/1 FAIL
   ⇒ 那条红与本轮无关）。
 - **客户端管网页端起停 + 端口（2026-11-14 用户「在客户端中增加设置可以控制
@@ -946,6 +950,14 @@
      里的「tick 异常」**（`tests/test_event_loop_lag.py` 末尾那条断言），
      并且**客户端必须订阅遥测**（不订阅 ⇒ 服务端不推 ⇒ 那条路径根本没跑
      ⇒ 断言形同虚设；A/B 实测：注入 bug ⇒ 该断言变红 ⇒ 门是真的）。
+- **改框架表头/排序/视图路径后必须跑 `XinYueC_Static --test hsf-regression`**
+  （2026-11-22 实抓）：该套件（`Test/XProtocolTest/hsf_regression_test.c`，686 项断言）
+  含表头排序指示器翻转、§M 读组活性等**框架级**锁，而常规门禁（构建/qt-align/回归套件/
+  apitest/ASan）**不含它** ⇒ 改 `XHeaderView`/`XTableView`/排序链路只打红它也不会被发现。
+  另注：该套件的表头点击用例对**双击窗口时间敏感**——连续合成两次点击间隔 < 400ms 时，
+  第二次 press 会被识别为双击（置 `m_lastDblEmitMs`），release 的 `afterDbl` 门
+  （2026-11-10 有意扩展：双击周期内不翻转）不翻转指示器 ⇒ 时间敏感假红。要测「两次
+  独立单击」必须先 `XThread_msleep(450)`。
 - **运行模式与按钮灯口径（2026-11-10 用户定案，两端同口径）**：
   ① **手动模式不跑自动程序 ⇒ 按钮组灯归人工**：服务端按钮站**每拍写灯**
   是老口径（灯态由「急停+自动运行位」推导）⇒ 人工点的灯每拍被覆盖，
@@ -1413,8 +1425,16 @@
 ## XGui 框架层：改尺寸/省略号必须对齐 Qt 6.8 原文
 
 **框架层改动不许"看着差不多就改"——先取 Qt 6.8 对应函数的原文当依据**
-（`cdn.jsdelivr.net/gh/qt/qtbase@v6.8.0/...` 可直取；`raw.githubusercontent`
-与 `code.qt.io` 在本机常超时/404）。本轮已取原文的两处：
+（**本机已有 Qt 6.8.3 源码树** `/home/xinyue/Qt-src/6.8.3/Src/qtbase/src`
+（头/实现全在）⇒ **优先用它**，grep 原文/行号都从这儿取；
+`cdn.jsdelivr.net/gh/qt/qtbase@v6.8.0/...` 亦可直取但 2026-11-21 实测
+两次 `ECONNRESET`；`raw.githubusercontent` 与 `code.qt.io` 在本机常超时/404）。
+**装好的 Qt 6.8.3 也可直接编探针**（`/opt/Qt/6.8.3/gcc_64`，头在
+`/usr/include/x86_64-linux-gnu/qt6/`）⇒ 行为真值用 offscreen 探针取，
+**别靠推理**（2026-11-21 三处「以为」全被探针推翻）。
+**qt-align 套件必须 `CWD=<repo>/bin` 跑**（字库走相对路径 `../Library/XFont`；
+跑错目录 ⇒ 回落位图字体 ⇒ **字体类用例假红**，不是代码坏了）。
+本轮已取原文的两处：
 
 ### 1. 表头放不下 ⇒ 省略号，**不是留空**（2026-11-10 实锅）
 
@@ -1726,6 +1746,20 @@
 - 台账索引：`docs/HSF现场口径与客户端完善_实施记录_20261110.md`（§续篇指向）、
   `docs/HSF客户端崩溃与板端采集根修_实施记录_20261110.md`、
   `docs/文档整理_实施记录_20261110.md`（本节判据的来源）。
+
+### 派生账铁律：**复验器覆盖不到的表＝必然漂移的表**（2026-11-21 实锅）
+
+- 形态：矩阵这类"活账 + 派生账"文档里，**活账**（逐条明细）是唯一事实源，
+  **派生账**（类行/族小计/顶表/全局汇总/头部结论/偏差清单）靠复算同步。
+  **复验器一旦漏查某张派生账表 ⇒ 它就静默漂移**（本轮 §全局汇总表的
+  「一致/映射」两栏停在 1667/1100，落后两批口径，**无人发现**）。
+- 铁律：**新增/变更任何派生账 ⇒ 当场把它加进复验器的对账清单**，
+  别指望"记得同步"；复验器覆盖的表＝有人盯的表。
+- **行号类引用只能"目标唯一"才自动刷**：矩阵里 `XFile.c:123` 这类取证链行号，
+  盲刷会把引用指到**另一个符号**（实测：想指 destroyed 发射点，最近出现的是
+  `XClassDelete(`）⇒ **"过期行号"与"指错地方"要分清**，后者更坏。
+  正确做法：分级刷（唯一符号 / 唯一归属 ⇒ 自动；歧义 / 无候选 ⇒ 人工），
+  工具见 `Tools/analysis/qt68_matrix_refsync.py`（默认干跑，`--apply` 落盘）。
 
 ## 文件修改工具铁律：禁止用 Python 脚本改源码
 
@@ -3347,8 +3381,9 @@ deinit 中段 `XObject_thread(object)` / `XObject_eventDispatcher(object)`
   态断言）——两道门：**切页同步段 ≤150ms**（老路：多轮整树重解算，实测
   618ms）+ **切页首帧整树绘制 ≤80ms**（老路：径向线链式重画，实测
   229ms）。修复后实测：最慢同步段 39ms（远端设置）、首帧峰值 61ms。
-  探针现状 **166 OK / 1 FAIL**（唯一失败是**既有红**「点设备状态表表头：
-  无排序指示」，AGENTS.md 已挂账）。
+  探针现状 **167 OK / 0 FAIL**（2026-12-07 实测日志：原「点设备状态表表头：
+  无排序指示」已 `[OK]`、退出段无 segfault，挂账清除；证据
+  `/tmp/hsf_vfd_probe_20261207.log:99` 与末行「探针结束：失败 0 项」）。
   **剩余已知开销（本轮未动，按需再攻）**：① 趋势图 `XChartView` 首绘
   ≈50ms（水质页首帧 61ms 的大头，框架层）；② 搅拌泵页稳态 ≈31ms/帧
   （3 只仪表 + 趋势图）；③ **隐藏页定时器无可见性闸**（报警页
@@ -5583,3 +5618,51 @@ deinit 中段 `XObject_thread(object)` / `XObject_eventDispatcher(object)`
   `MEM_NO_CFG`（跳过配置参数）+ `MEM_DIRECT_DELETE`（立即删除）+
   `MEM_NO_SELFSIG`（跳过模块自信号连接）——每轮 liveHeap 打点，
   0.5~2KB/轮的泄漏百发百中。
+
+## 2026-12-02 实锅：signal 函数是「双用途」的，connect/disconnect 必须用 XSignal 取令牌
+
+- **症状**：ASan 全套在 `XAbstractItemView.derivedViewsKeepOwnKeyPaths` 报
+  `heap-use-after-free`，栈顶 `XAbstractItemModel.c:441 xaim_emitMoved` ←
+  `XItemSelectionModel.c:1157 xism_disconnectModelMoves`（断开一个**已释放**
+  的 model）；修掉后又在 `XObject.c:1152 XObject_disconnect` 复现（同一
+  悬垂 `m_model`）。普通构建全绿、只有 ASan 抓到。
+- **根因一（令牌误发射）**：`XAbstractItemModel_*_signal(self,...)` 是**双用途**
+  函数——`self != NULL` 时**真发射信号**，`self == NULL` 时只返回令牌。
+  connect/disconnect 里写 `(size_t)X..._signal(realModel,...)` 等于**建链/
+  断链时顺手发射一次**；断链时 model 可能已析构 ⇒ UAF。**正确写法一律
+  `XSignal(X..._signal)`**（宏经 `XObject_signalIdOf` 以 NULL 调用只取 ID；
+  参考 `XListView.c:2985-3030`）。全仓当时 52 处（含 `XAIV_MODEL_CONNECT`
+  宏把真实调用当实参的写法——grep `(size_t)X..._signal(` 抓不到宏实参，
+  要连宏体一起看）。
+- **根因二（模型销毁未清绑定）**：`XItemSelectionModel.m_model` /
+  `XAbstractItemView.m_model` 是裸指针。Qt 的 `model()` 能安全返回 null，
+  靠 `QItemSelectionModelPrivate::modelDestroyed`
+  （qitemselectionmodel.cpp:1063-1095：`model=nullptr` + `disconnectModel`）
+  与 `QAbstractItemViewPrivate::modelDestroyed`
+  （qabstractitemview.cpp:3738-3742：置空 + 延迟 reset）。本库无 QPointer ⇒
+  **两处都必须接 `XSignal(XObject_destroyed_signal)`**：销毁槽只置空
+  `m_model`/作废 current+root（**不 deref 已释放模型**），换模型时同批断开
+  destroyed 连接（否则旧模型析构会清空新绑定）。缺这层则「先删 model 再删
+  view/selectionModel」必 UAF（Qt 语义下这是合法用法）。
+- **防回归锁**：`XAbstractItemViewAlignTest.c` 的
+  `derivedViewsKeepOwnKeyPaths` 内新增计数槽观察——把计数槽挂 model 的 move
+  四信号，`setModel` 建链/断链/析构前后计数必须恒 0（改前建链即 >0 = 红，
+  修复后恒 0 = 绿）；ASan filter 同时是硬门。
+- **排查口诀**：ASan 报 signal 发射路径 UAF ⇒ 先查该信号的 connect/disconnect
+  实参是不是「真实调用」而不是 `XSignal`；再查接收方是否在 sender 析构后仍
+  持有裸指针（需要 destroyed 清零）。**别只看普通构建全绿就放过** ——
+  这类悬垂读在非 ASan 下通常静默。
+- 同一轮另一个 UAF 在测试自身：预算淘汰已合法析构 Custom 撤销项后仍读
+  `item->m_undoCalls`；「没被驱动过」应改用静态回调计数断言，不得读已释放
+  对象（`XTextDocumentApiAlignTest.c` 已修）。
+- **同一轮 ASan 第三发（行高表容量钳制残留）**：`XTableView.c` 的
+  `xtv_ensureRowHeights` 倍增循环把容量硬钳在 `0x7FFF`，却仍把
+  `m_rowHeightCount` 抬到 `need`（4 万行）⇒ `sectionResized` 的门
+  `logical < count` 通过而 `logical >= capacity` ⇒ **堆越界写**
+  （`hugeRowCountHiddenAndHeights` 在 ASan 下必现）。**根修口径**：容量按需
+  增长到 `need`（只留 INT_MAX 级护栏），realloc 后容量仍不足则 **fail-closed
+  返回 false 且不抬高计数**。同理适用于任何「表容量 + 计数」双字段容器：
+  **计数只能等于真实容量**，钳制容量时必须同步钳制计数或拒写。
+- **测试并行隔离**：XFileDialog 两套测试曾有 10 处写死 `/tmp` 夹具
+  （`xfd_*`/`xfi_instance_*`）⇒ 多测试进程并行时互删夹具、产生假红。
+  已全部改为 `XSystem_pid()` 唯一后缀；新写临时夹具测试必须同款。

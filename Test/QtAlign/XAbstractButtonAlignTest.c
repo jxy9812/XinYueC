@@ -51,6 +51,9 @@
 #include "XString.h"
 #include "XClass.h"
 #include "XShortcut.h"
+#include "XCoreApplication.h" /* processEvents：驱动 animateClick 真释放定时器 */
+#include "XEventLoop.h"
+#include "XDateTime.h" /* XDateTime_currentMSecsSinceEpoch：100ms 边界计时 */
 
 #include <string.h>
 
@@ -136,6 +139,22 @@ static void xab_hook(XAbstractButton* button)
                       (size_t)XAbstractButton_toggled_signal(NULL, false),
                       (XObject*)button, xab_toggledSlot,
                       XConnectionType_Direct);
+}
+
+/** @brief 让宿主持有 Qt 6.8 快捷键上下文闸要求的活动窗口。
+ *  @details [2026-11-28 shortcut-context] qWidgetShortcutContextMatcher →
+ *           correctWidgetContext 先判 `if (!active_window) return false;`
+ *           （qshortcut_widgets.cpp:103-104），再判 `!visible ||
+ *           !w->isEnabled()`（:106-123）。show 让按钮可见，activateWindow
+ *           让锚顶层带激活位（裸 qt-align 宿主无 XApplication/
+ *           XGuiApplication 实例，活动窗事实源为
+ *           XWidget_isActiveWindow(top)）。缺这两步时
+ *           XShortcut_match 对该按钮的绑定恒返回 NULL。 */
+static void xab_activateHost(XWidget* host)
+{
+    if (!host) return;
+    XWidget_show(host);
+    XWidget_activateWindow(host);
 }
 
 /** @brief 向控件直发一次鼠标事件（坐标=控件本地坐标）。 */
@@ -610,6 +629,7 @@ XQ_TEST(XAbstractButton, mnemonicTextAndShortcut)
     button = XAbstractButton_create(host, 0);
     XQ_REQUIRE(button != NULL);
     XWidget_setGeometry((XWidget*)button, 0, 0, 120, 24);
+    xab_activateHost(host); /* Qt 6.8 上下文闸：活动窗口 + 可见（见 helper） */
 
     /* '&' 标记助记符：text() 保留原文，显示/度量去标记；shortcut 变成
      * Alt+大写字符（Qt 探针：&File → Alt+F，wShow == "File" 宽）。 */
@@ -704,6 +724,283 @@ XQ_TEST(XAbstractButton, mnemonicDoesNotGrabPlainKey)
     xab_key((XWidget*)button, XEVENT_TYPE_KEY_RELEASE, XKey_A);
     XQ_EQ_STR(g_xabOrder, "");
     XQ_CHECK(!XAbstractButton_isChecked(button));
+
+    XClassDelete((XClass*)host);
+}
+
+/* ==================== ⑨ 快捷键激活走 animateClick（Qt Shortcut 分支） ====================
+ *
+ * Qt 6.8.3 依据（qabstractbutton.cpp，实测于本机 Qt 6.8.0 offscreen 探针
+ * QAbstractButton::animateClick / QShortcut::activated 时序）：
+ *  - animateClick()（800-816）：enabled 闸 → checkable+ClickFocus 移焦 →
+ *    setDown(true)+repaint → animateTimer 未激活才 emitPressed →
+ *    animateTimer.start(100)。探针：t=0 仅 pressed 且 isDown()==true；
+ *    100ms 内无 released/clicked；到点 released 时 down 已复位
+ *    （QAbstractButtonPrivate::click 最前置 down=false）。
+ *  - 重复调用（文档「Calling this function again before the button is
+ *    released resets the release timer」+ 探针）：pressed 不重复发射、
+ *    释放计时器被重置（t=50 二次调用后 t=110 仍未释放）。
+ *  - Shortcut 入口（event() 的 QEvent::Shortcut 分支 916-932）：非歧义且
+ *    `!d->animateTimer.isActive()` 才 animateClick()（923 行）——激活中的
+ *    二次快捷键激活**不重置**计时器（与 animateClick 本体语义不同）。
+ *  - 禁用边界：animateClick 对禁用按钮无事发生（enabled 闸）；动画期间
+ *    setEnabled(false) 由 changeEvent 的 EnabledChange 分支立即清 down 并
+ *    发射 released，释放计时器到点仍走 QAbstractButtonPrivate::click
+ *    （344-375，**无 enabled 检查**）——checkable 会翻转 checked 并照发
+ *    toggled/released/clicked（探针实测 `p;r;t1;r;c1;`）。
+ */
+
+/** @brief processEvents 自旋等待 ms 毫秒（XCalendarWidgetAlignTest 的
+ *         xq_cal_spin 同款口径：真事件调度器驱动 XObject 定时器，不是
+ *         手工派发 XTimerEvent 的假路径）。 */
+static void xab_spin(int ms)
+{
+    int64_t deadline = XDateTime_currentMSecsSinceEpoch() + (int64_t)ms;
+
+    for (;;) {
+        (void)XCoreApplication_processEvents(XEventLoop_AllEvents);
+        if (XDateTime_currentMSecsSinceEpoch() >= deadline)
+            break;
+    }
+}
+
+/** @brief 自旋到「t0 后 elapsedMs 毫秒」（animateClick 释放定时器的
+ *         到点断言窗口；负断言取 60ms<100ms、正断言取 130ms>100ms，
+ *         两侧离边界各留 ≥30ms 调度余量，口径同 xq_cal_spinUntil）。 */
+static void xab_spinUntil(int64_t t0, int elapsedMs)
+{
+    for (;;) {
+        (void)XCoreApplication_processEvents(XEventLoop_AllEvents);
+        if (XDateTime_currentMSecsSinceEpoch() - t0 >= (int64_t)elapsedMs)
+            break;
+    }
+}
+
+/** @brief setShortcut("S") 登记单键绑定并取回 XShortcut（调用方借用，
+ *         不释放）。 */
+static XShortcut* xab_shortcutOf(XAbstractButton* button)
+{
+    return XShortcut_match(XKey_S, XShortcutContext_WindowShortcut,
+                           (XWidget*)button);
+}
+
+XQ_TEST(XAbstractButton, shortcutActivationAnimates)
+{
+    XWidget* host = XWidget_create(NULL, 0);
+    XAbstractButton* button;
+    XShortcut* binding;
+    int64_t t0;
+
+    XQ_REQUIRE(host != NULL);
+    button = XAbstractButton_create(host, 0);
+    XQ_REQUIRE(button != NULL);
+    XWidget_setGeometry((XWidget*)button, 0, 0, 80, 24);
+    xab_activateHost(host); /* Qt 6.8 上下文闸：活动窗口 + 可见（见 helper） */
+    xab_hook(button);
+    XAbstractButton_setShortcut_2(button, "S");
+
+    /* 单键文本照常登记（⑦ 已锁），取回绑定作激活入口。 */
+    binding = xab_shortcutOf(button);
+    XQ_REQUIRE(binding != NULL);
+
+    /* ① 激活瞬间：pressed 立即发射、down 置位、无 released/clicked
+     *    （qabstractbutton.cpp:806-810；探针 `A t=0 order=p; down=1`——
+     *    探针的分号是打印分隔符，xab_push 记录为纯字符 "p"）。 */
+    xab_resetOrder();
+    t0 = XDateTime_currentMSecsSinceEpoch();
+    XShortcut_activate(binding);
+    XQ_EQ_STR(g_xabOrder, "p");
+    XQ_CHECK(XAbstractButton_isDown(button));
+
+    /* ② 100ms 内不发射 released/clicked（探针 `A t=50 order=p;`）。 */
+    xab_spinUntil(t0, 60);
+    XQ_EQ_STR(g_xabOrder, "p");
+    XQ_CHECK(XAbstractButton_isDown(button));
+
+    /* ③ 动画激活中的二次快捷键激活 = 无操作：不重复 pressed 也不重置
+     *    释放计时器（923 行 isActive 闸；探针 H 对照——QShortcut 直连
+     *    animateClick 的用户代码形态才会重置，按钮内部 Shortcut 分支
+     *    不重置）。第一次的计时器在 t0+100 到点，不受第二次影响。 */
+    XShortcut_activate(binding);
+    XQ_EQ_STR(g_xabOrder, "p");
+
+    /* ④ 到点收尾：released 时 down 已复位（私有 click 最前置
+     *    down=false，探针 `A snap[1]=0`）、clicked(checkable=false→0)
+     *    一次；信号顺序 p→r→c（clickSignalOrder 同款非 checkable 口径）。 */
+    xab_spinUntil(t0, 130);
+    XQ_EQ_STR(g_xabOrder, "prc");
+    XQ_CHECK(!XAbstractButton_isDown(button));
+    XQ_CHECK(!XAbstractButton_isChecked(button));
+    XQ_EQ_I64(g_xabToggledCount, 0);
+
+    XClassDelete((XClass*)host);
+}
+
+XQ_TEST(XAbstractButton, shortcutActivationCheckableOrder)
+{
+    XWidget* host = XWidget_create(NULL, 0);
+    XAbstractButton* button;
+    XShortcut* binding;
+    int64_t t0;
+
+    XQ_REQUIRE(host != NULL);
+    button = XAbstractButton_create(host, 0);
+    XQ_REQUIRE(button != NULL);
+    XWidget_setGeometry((XWidget*)button, 0, 0, 80, 24);
+    xab_activateHost(host); /* Qt 6.8 上下文闸：活动窗口 + 可见（见 helper） */
+    XAbstractButton_setCheckable(button, true);
+    xab_hook(button);
+    XAbstractButton_setShortcut_2(button, "S");
+    binding = xab_shortcutOf(button);
+    XQ_REQUIRE(binding != NULL);
+
+    /* checkable：激活瞬间仅 pressed（toggled 不在 t0——状态翻转在
+     * 100ms 到点的 nextCheckState，探针 G/H 实测 `p;` → `p;t1;r;c1;`；
+     * xab_push 记录 toggled/clicked 不带值（值另记），为 "p" → "ptrc"）。 */
+    xab_resetOrder();
+    t0 = XDateTime_currentMSecsSinceEpoch();
+    XShortcut_activate(binding);
+    XQ_EQ_STR(g_xabOrder, "p");
+    XQ_CHECK(XAbstractButton_isDown(button));
+    XQ_CHECK(!XAbstractButton_isChecked(button));
+
+    /* 到点：toggled 先于 released/clicked（私有 click：nextCheckState
+     * → emitReleased → emitClicked），点击完成时 checked 已翻转。 */
+    xab_spinUntil(t0, 130);
+    XQ_EQ_STR(g_xabOrder, "ptrc");
+    XQ_CHECK(XAbstractButton_isChecked(button));
+    XQ_CHECK(!XAbstractButton_isDown(button));
+
+    XClassDelete((XClass*)host);
+}
+
+XQ_TEST(XAbstractButton, shortcutActivationDisabledButton)
+{
+    XWidget* host = XWidget_create(NULL, 0);
+    XAbstractButton* button;
+    XShortcut* binding;
+    int64_t t0;
+
+    XQ_REQUIRE(host != NULL);
+    button = XAbstractButton_create(host, 0);
+    XQ_REQUIRE(button != NULL);
+    XWidget_setGeometry((XWidget*)button, 0, 0, 80, 24);
+    xab_activateHost(host); /* Qt 6.8 上下文闸：活动窗口 + 可见（见 helper） */
+    xab_hook(button);
+    XAbstractButton_setShortcut_2(button, "S");
+
+    /* 先按「可见 + 启用」取回绑定（上下文闸放行），再禁用锚控件。
+     * [2026-11-28 shortcut-context] Qt 6.8 correctWidgetContext 的
+     * `!w->isEnabled()`（qshortcut_widgets.cpp:106-123）让禁用按钮的
+     * 序列**不可达**（XShortcut_match 返回 NULL）；按钮侧的
+     * animateClick 还有一道 enabled 闸（qabstractbutton.cpp:803）。
+     * 绑定对象本身不注销（re-enable 后恢复可达），故直接激活它验证
+     * 按钮内部闸。 */
+    binding = xab_shortcutOf(button);
+    XQ_REQUIRE(binding != NULL);
+    XWidget_setEnabled((XWidget*)button, false);
+    XQ_CHECK(XShortcut_match(XKey_S, XShortcutContext_WindowShortcut,
+                             (XWidget*)button) == NULL);
+
+    /* 禁用按钮快捷键激活无事发生（探针 E：order 空、down 不变）。 */
+    xab_resetOrder();
+    t0 = XDateTime_currentMSecsSinceEpoch();
+    XShortcut_activate(binding);
+    XQ_EQ_STR(g_xabOrder, "");
+    XQ_CHECK(!XAbstractButton_isDown(button));
+    xab_spinUntil(t0, 130);
+    XQ_EQ_STR(g_xabOrder, "");
+
+    XClassDelete((XClass*)host);
+}
+
+XQ_TEST(XAbstractButton, animateClickTimingAndDisableBoundary)
+{
+    XWidget* host = XWidget_create(NULL, 0);
+    XAbstractButton* button;
+    int64_t t0;
+
+    XQ_REQUIRE(host != NULL);
+    button = XAbstractButton_create(host, 0);
+    XQ_REQUIRE(button != NULL);
+    XWidget_setGeometry((XWidget*)button, 0, 0, 80, 24);
+    xab_hook(button);
+
+    /* ① 本体时序：pressed 立即、down=1，100ms 内无释放
+     *    （探针 A：`p;` → `p;r;c0;`）。 */
+    xab_resetOrder();
+    t0 = XDateTime_currentMSecsSinceEpoch();
+    XAbstractButton_animateClick(button);
+    XQ_EQ_STR(g_xabOrder, "p");
+    XQ_CHECK(XAbstractButton_isDown(button));
+    xab_spinUntil(t0, 60);
+    XQ_EQ_STR(g_xabOrder, "p");
+    XQ_CHECK(XAbstractButton_isDown(button));
+
+    /* ② 动画期间 setEnabled(false)：changeEvent 的 EnabledChange 分支
+     *    立即清 down 并发射 released（XAbstractButton.c changeEvent
+     *    ENABLED_CHANGE 分支；探针 C `after disable order=p;r; down=0`）。 */
+    XWidget_setEnabled((XWidget*)button, false);
+    XQ_EQ_STR(g_xabOrder, "pr");
+    XQ_CHECK(!XAbstractButton_isDown(button));
+
+    /* ③ 到点收尾照常（私有 click 无 enabled 检查，qabstractbutton.cpp:
+     *    1116-1120 直接 d->click()，344-375 无 enabled 闸）：非 checkable
+     *    不翻 checked，仍发 released+clicked（探针 C `p;r;r;c0;`——
+     *    禁用瞬间的 released 与到点收尾的 released 各一次）。 */
+    xab_spinUntil(t0, 130);
+    XQ_EQ_STR(g_xabOrder, "prrc");
+    XQ_CHECK(!XAbstractButton_isDown(button));
+
+    /* ④ checkable 变体：到点翻转 checked 并发 toggled(1)
+     *    （探针 G `p;r;t1;r;c1;`；X 记录 toggled/clicked 不带值，
+     *    串为 "prtrc"，checked 值由 isChecked 断言）。 */
+    XWidget_setEnabled((XWidget*)button, true);
+    XAbstractButton_setCheckable(button, true);
+    XAbstractButton_setChecked(button, false);
+    xab_resetOrder();
+    t0 = XDateTime_currentMSecsSinceEpoch();
+    XAbstractButton_animateClick(button);
+    XWidget_setEnabled((XWidget*)button, false);
+    XQ_EQ_STR(g_xabOrder, "pr");
+    XQ_CHECK(!XAbstractButton_isChecked(button));
+    xab_spinUntil(t0, 130);
+    XQ_EQ_STR(g_xabOrder, "prtrc");
+    XQ_CHECK(XAbstractButton_isChecked(button));
+    XQ_CHECK(!XAbstractButton_isDown(button));
+
+    XClassDelete((XClass*)host);
+}
+
+XQ_TEST(XAbstractButton, animateClickRepeatResetsTimer)
+{
+    XWidget* host = XWidget_create(NULL, 0);
+    XAbstractButton* button;
+    int64_t t0;
+
+    XQ_REQUIRE(host != NULL);
+    button = XAbstractButton_create(host, 0);
+    XQ_REQUIRE(button != NULL);
+    XWidget_setGeometry((XWidget*)button, 0, 0, 80, 24);
+    xab_hook(button);
+
+    /* animateClick 本体重复调用：pressed 不重复 + 释放计时器重置
+     * （文档「Calling this function again before the button is released
+     * resets the release timer」+ 探针 B：t=50 二次调用 → t=110 仍未
+     * 释放 → 重置后的 t0+150 附近收尾）。 */
+    xab_resetOrder();
+    t0 = XDateTime_currentMSecsSinceEpoch();
+    XAbstractButton_animateClick(button);
+    xab_spinUntil(t0, 50);
+    XAbstractButton_animateClick(button);
+    XQ_EQ_STR(g_xabOrder, "p");
+    xab_spinUntil(t0, 120);
+    /* 若未重置，t0+100 已释放；重置语义在此窗口必须仍挂起。 */
+    XQ_EQ_STR(g_xabOrder, "p");
+    XQ_CHECK(XAbstractButton_isDown(button));
+    xab_spinUntil(t0, 210);
+    XQ_EQ_STR(g_xabOrder, "prc");
+    XQ_CHECK(!XAbstractButton_isDown(button));
 
     XClassDelete((XClass*)host);
 }

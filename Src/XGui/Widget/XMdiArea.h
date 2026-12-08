@@ -378,9 +378,14 @@ typedef struct XMdiArea
                             *   见 setBackground/setBackground_2）。 */
     /* ---- 1 字节组 ---- */
     uint8_t m_viewMode;      /**< 视图模式（XMdiAreaViewMode，0=SubWindow/1=Tabbed）。 */
-    uint8_t m_tabPosition;    /**< 页签位置（Tabbed 模式；setter 原样存取外部
+    uint8_t m_tabPosition;    /**< 页签位置（Tabbed 模式；QTabWidget::TabPosition
+                                  *   0=N/1=S/2=W/3=E，setter 原样存取外部
                                   *   位置码，按对齐保持 uint8_t 承载）。 */
-    uint8_t m_tabShape;       /**< 页签形状（Tabbed 模式；0=Rounded，1=Triangular）。 */
+    uint8_t m_tabShape;       /**< 页签形状（Tabbed 模式；QTabWidget::TabShape
+                                  *   0=Rounded，1=Triangular；下发页签条前经
+                                  *   XTabBar_shapeFromTabShapePosition 与
+                                  *   m_tabPosition 一起映射成 QTabBar::Shape
+                                  *   0..7，见 XMdiArea_setTabShape）。 */
     uint8_t m_activationOrder; /**< 激活顺序（XMdiAreaWindowOrder，0..2）。 */
     uint8_t m_options;        /**< 选项位组合（XMdiAreaAreaOption，最大 0x1；
                                   *   setOption 只按位或/与单选项位）。 */
@@ -520,16 +525,27 @@ void XMdiArea_setBackground_2(XMdiArea* self, const XBrush* brush);
  */
 const XBrush* XMdiArea_background_2(const XMdiArea* self);
 /** @brief 设置页签位置（Tabbed 模式；对标 setTabPosition）。
+ * @details 四方位全实现（对标 Qt 6.8.3 qmdiarea.cpp:1614-1658
+ *          updateTabBarGeometry）：North(0)/South(1) 为水平条带，
+ *          West(2)/East(3) 为竖排条带（形状经
+ *          XTabBar_shapeFromTabShapePosition 映射为 2/3 或 6/7，条厚取
+ *          页签条竖排 sizeHint 宽，子窗视口向左/右让位）。非法方位回落
+ *          North 几何（形状映射回落 RoundedNorth=0）。
  * @param self 目标区域。
- * @param position 位置码。
+ * @param position 位置码（QTabWidget::TabPosition 0=N/1=S/2=W/3=E）。
  * @return 无返回值。
  */
 void XMdiArea_setTabPosition(XMdiArea* self, int position);
 /** @brief 查询页签位置。 @param self 目标区域。 @return 位置码。 */
 int XMdiArea_tabPosition(const XMdiArea* self);
 /** @brief 设置页签形状（Tabbed 模式；对标 setTabShape）。
- * @details Tabbed 视图下同步下发区域页签条（XTabBar_setShape，形状
- *          绘制消费由页签条承载；取值域 Qt::TabShape 0..7）。
+ * @details 存 QTabWidget::TabShape（0=Rounded，1=Triangular）；Tabbed
+ *          视图下经 xmdi_tabBarSync 以
+ *          `XTabBar_shapeFromTabShapePosition(shape, tabPosition)` 解析成
+ *          QTabBar::Shape 后下发并重算几何（对标 Qt 6.8.3 setTabShape →
+ *          refreshTabBar，qmdiarea.cpp:2219-2226）。**不能**把 TabShape
+ *          码直接喂 XTabBar_setShape（Triangular=1 会被画成
+ *          RoundedSouth=1）。
  * @param self 目标区域。
  * @param shape 形状码（0=Rounded，1=Triangular）。
  * @return 无返回值。

@@ -25,7 +25,15 @@
  *               其余面板（探针 hide d1 后 d2 从 356 长到 600），重新 show
  *               后的第一次布局按记录尺寸恢复（探针 afterShow d1=238
  *               d2=356，与隐藏前一致；保留尺寸优先于隐藏期间写入的
- *               resizeDocks 覆盖值）。
+ *               resizeDocks 覆盖值）；
+ *             - setTitleBarWidget 替换/摘除：旧标题条 `hide()` 且**父链
+ *               不动**（仍 parent 在面板上、退出标题条区布局），新条
+ *               `addChildWidget + show` 接管条区（qdockwidget.cpp:
+ *               1837-1846 → QDockWidgetLayout::setWidgetForRole:408-425）；
+ *               堆条由 dock 接管——删 dock 时随 QObject 父子链级联释放
+ *               （本框架按 Class_IsHeap 分流，XObject.c:125-128）；栈条
+ *               是 X 扩展，替换/析构时摘父链归还调用方（避免级联对栈
+ *               对象 deinit 造成双重析构）。
  * @author     XinYueC 团队
  */
 #include "xq_align.h"
@@ -74,6 +82,16 @@ static void xdwTestTopLevelSlot(XObject* receiver, XVarList* args)
     XVarList_args_1(args, bool, topLevel);
     ++g_dwTopLevelChanged;
     g_dwLastTopLevel = topLevel;
+}
+
+/** @brief 标题条 destroyed 计数（所有权锁：删 dock ⇒ 堆条随父释放）。 */
+static int g_dwTitleBarGone;
+
+static void xdwTestTitleBarGoneSlot(XObject* receiver, XVarList* args)
+{
+    (void)receiver;
+    (void)args;
+    ++g_dwTitleBarGone;
 }
 
 static void xdwTestConnect(XDockWidget* dock)
@@ -347,6 +365,193 @@ XQ_TEST(XDockWidget, keepSizeRestoresOnReshow)
     XWidget_show((XWidget*)d1);
     XQ_EQ_I64(XWidget_height((XWidget*)d1), h1);
     XQ_EQ_I64(XWidget_height((XWidget*)d2), h2);
+
+    XClassDelete((XClass*)mw); /* 面板/内容随主窗级联释放 */
+}
+#endif /* XMAINWINDOW_ON */
+
+/* ==================== ⑦ 自定义标题条替换：旧条留子链且隐藏 ============ */
+
+XQ_TEST(XDockWidget, titleBarReplacementKeepsOldParented)
+{
+    XDockWidget* dock = XDockWidget_create("dock", NULL, 0);
+    XWidget* bar1;
+    XWidget* bar2;
+    XObject* probe;
+    int oldBarWidth;
+    int dockWidth;
+    XQ_REQUIRE(dock != NULL);
+    bar1 = XWidget_create(NULL, 0);
+    bar2 = XWidget_create(NULL, 0);
+    probe = XObject_create();
+    XQ_REQUIRE(bar1 != NULL && bar2 != NULL && probe != NULL);
+    XWidget_resize((XWidget*)dock, 240, 180);
+
+    /* 首次挂载：新条接管标题条区（父链=面板、显式可见、铺满条区宽）。 */
+    XDockWidget_setTitleBarWidget(dock, bar1);
+    XQ_CHECK(XDockWidget_titleBarWidget(dock) == bar1);
+    XQ_CHECK(XWidget_parentWidget(bar1) == (XWidget*)dock);
+    XQ_CHECK(!XWidget_isHidden(bar1));
+    XQ_EQ_I64(XWidget_x(bar1), 0);
+    XQ_EQ_I64(XWidget_y(bar1), 0);
+    XQ_EQ_I64(XWidget_width(bar1), XWidget_width((XWidget*)dock));
+    XQ_CHECK(XWidget_height(bar1) > 0);
+
+    /* 同指针重设幂等，且**不得**把当前生效的条自己隐藏掉（替换逻辑只在
+     * 真换件时执行）。 */
+    XDockWidget_setTitleBarWidget(dock, bar1);
+    XQ_CHECK(XDockWidget_titleBarWidget(dock) == bar1);
+    XQ_CHECK(!XWidget_isHidden(bar1));
+
+    /* 替换：Qt 6.8 QDockWidget::setTitleBarWidget（qdockwidget.cpp:
+     * 1837-1846）→ QDockWidgetLayout::setWidgetForRole（qdockwidget.cpp:
+     * 408-425）先 `old->hide(); removeWidget(old);`——removeWidget 只删
+     * 布局项、**不动父链** ⇒ 旧条仍是 QDockWidget 的子控件、只是隐藏；
+     * 随后 `addChildWidget(w); w->show();` 让新条接管标题条区。 */
+    oldBarWidth = XWidget_width(bar1);
+    /* 所有权探针：两条堆条（XWidget_create）在**替换点**都不释放；
+     * 删 dock 时各随父链级联销毁恰一次（Qt 的 QObject 父子口径）。 */
+    g_dwTitleBarGone = 0;
+    XObject_connect((XObject*)bar1, XSignal(XObject_destroyed_signal),
+                    probe, xdwTestTitleBarGoneSlot, XConnectionType_Direct);
+    XDockWidget_setTitleBarWidget(dock, bar2);
+    XQ_EQ_I64(g_dwTitleBarGone, 0);
+    XQ_CHECK(XDockWidget_titleBarWidget(dock) == bar2);
+    /* 旧条：parent 仍是本面板（不是被摘成无父顶层）且隐藏。 */
+    XQ_CHECK(XWidget_parentWidget(bar1) == (XWidget*)dock);
+    /* 旧缺陷回归锁：摘父链会把旧条变成 m_isWindow=1 的隐藏无父顶层
+     * （自带桥接窗、无人释放）⇒ 必须仍是非窗口子控件（Qt 同）。 */
+    XQ_CHECK(!XWidget_isWindow(bar1));
+    XQ_CHECK(XWidget_isHidden(bar1));
+    /* 新条：父链=面板、显式可见、铺满条区（与旧条同一几何口径）。 */
+    XQ_CHECK(XWidget_parentWidget(bar2) == (XWidget*)dock);
+    XQ_CHECK(!XWidget_isHidden(bar2));
+    XQ_EQ_I64(XWidget_x(bar2), 0);
+    XQ_EQ_I64(XWidget_y(bar2), 0);
+    XQ_EQ_I64(XWidget_width(bar2), XWidget_width((XWidget*)dock));
+
+    /* 退出条区布局：面板改宽只重摆**当前**条；旧条几何保持不变
+     * （Qt removeWidget 后布局不再动它，qdockwidget.cpp:413）。 */
+    XWidget_resize((XWidget*)dock, 300, 200);
+    dockWidth = XWidget_width((XWidget*)dock);
+    XQ_EQ_I64(dockWidth, 300);
+    XQ_EQ_I64(XWidget_width(bar2), dockWidth);
+    XQ_EQ_I64(XWidget_width(bar1), oldBarWidth);
+
+    /* 摘除（传 NULL 恢复内置标题条）：当前条同样只隐藏、留子链
+     * （Qt 对 old 的处理与换件一致）。 */
+    XDockWidget_setTitleBarWidget(dock, NULL);
+    XQ_CHECK(XDockWidget_titleBarWidget(dock) == NULL);
+    XQ_CHECK(XWidget_parentWidget(bar2) == (XWidget*)dock);
+    XQ_CHECK(XWidget_isHidden(bar2));
+    XQ_CHECK(XWidget_isHidden(bar1));
+    XQ_EQ_I64(g_dwTitleBarGone, 0); /* 摘除点同样不释放 */
+
+    /* 两条都是面板子控件 ⇒ 随面板级联释放（Qt 的 QObject 父子所有权口径；
+     * 本用例不单独释放，泄漏门 + destroyed 计数双验证级联真的发生）。 */
+    XObject_connect((XObject*)bar2, XSignal(XObject_destroyed_signal),
+                    probe, xdwTestTitleBarGoneSlot, XConnectionType_Direct);
+    XClassDelete(dock);
+    XQ_EQ_I64(g_dwTitleBarGone, 2);
+    XClassDelete(probe);
+}
+
+/* ==================== ⑧ 标题条所有权：删 dock 释放堆条 ============ */
+
+XQ_TEST(XDockWidget, titleBarFreedWithDock)
+{
+    XDockWidget* dock = XDockWidget_create("dock", NULL, 0);
+    XWidget* bar;
+    XObject* probe;
+    XQ_REQUIRE(dock != NULL);
+    bar = XWidget_create(NULL, 0);
+    probe = XObject_create();
+    XQ_REQUIRE(bar != NULL && probe != NULL);
+    XDockWidget_setTitleBarWidget(dock, bar);
+    XQ_CHECK(XDockWidget_titleBarWidget(dock) == bar);
+    XQ_CHECK(XWidget_parentWidget(bar) == (XWidget*)dock);
+    g_dwTitleBarGone = 0;
+    XObject_connect((XObject*)bar, XSignal(XObject_destroyed_signal),
+                    probe, xdwTestTitleBarGoneSlot, XConnectionType_Direct);
+    /* Qt 6.8：标题条是 dock 的子控件（QDockWidgetLayout::setWidgetForRole
+     * 的 addChildWidget，qdockwidget.cpp:408-425），~QDockWidget 随 QObject
+     * 父子链删除。锁：删 dock 后**当前**堆条恰好销毁一次——旧缺陷把当前条
+     * `setParent(NULL)` 摘成无父隐藏顶层（不释放）⇒ 本计数为 0（且泄漏门
+     * 也会红）。 */
+    XClassDelete(dock);
+    XQ_EQ_I64(g_dwTitleBarGone, 1);
+    XClassDelete(probe);
+}
+
+/* ==================== ⑨ 栈条（X 扩展）析构归还调用方 ============ */
+
+XQ_TEST(XDockWidget, stackTitleBarReturnedOnDockDelete)
+{
+    XDockWidget* dock = XDockWidget_create("dock", NULL, 0);
+    XWidget stackBar;
+    XQ_REQUIRE(dock != NULL);
+    XWidget_init(&stackBar, NULL, 0);
+    XDockWidget_setTitleBarWidget(dock, &stackBar);
+    XQ_CHECK(XWidget_parentWidget(&stackBar) == (XWidget*)dock);
+    /* 栈条是 X 扩展（Qt 无栈上 QWidget，也没有「dock 删除栈条」这种
+     * 调用形态）：dock 析构必须摘父链归还调用方，否则子链级联会对栈对象
+     * 先 deinit 一次 ⇒ 下面显式 deinit 即双重析构。 */
+    XClassDelete(dock);
+    XQ_CHECK(XWidget_parentWidget(&stackBar) == NULL);
+    XClassDeinit(&stackBar);
+}
+
+/* ==================== ⑩ 程序化重排直贴（AnimatedDocks 的 animate=false
+ *    路径，[dock-options 2026-11-28]） ==================== */
+/*
+ * Qt：程序化停靠变更（addDockWidget / setFloating / 显隐）走
+ * invalidate → 事件循环 relayout → applyState(layoutState, **false**)
+ * （qmainwindowlayout.cpp:2349），几何直贴不播；AnimatedDocks 动画门只
+ * 在拖放 plug/hover 管道（:2501/2547/:3167）。锁：宿主 AnimatedDocks
+ * 开（缺省）时，程序化重排（addDockWidget / hide→show 的 keepSize 兑现
+ * / setFloating 两跳）不产生任何在途落位动画条目，几何当场终态。
+ */
+#if XMAINWINDOW_ON
+XQ_TEST(XDockWidget, programmaticRelayoutNeverAnimates)
+{
+    XMainWindow* mw = XMainWindow_create(NULL, 0);
+    XDockWidget* d1;
+    XDockWidget* d2;
+    XWidget* c1;
+    XWidget* c2;
+    int h1;
+    int h2;
+    XQ_REQUIRE(mw != NULL);
+    XWidget_resize((XWidget*)mw, 800, 600);
+    /* AnimatedDocks 缺省开（Qt 缺省 0x05）——直贴必须与动画门无关。 */
+    XQ_CHECK(XMainWindow_isAnimated(mw));
+    XQ_CHECK(mw->m_dockAnims == NULL);
+    d1 = XDockWidget_create("d1", (XWidget*)mw, 0);
+    d2 = XDockWidget_create("d2", (XWidget*)mw, 0);
+    c1 = XWidget_create(NULL, 0);
+    c2 = XWidget_create(NULL, 0);
+    XQ_REQUIRE(d1 && d2 && c1 && c2);
+    XDockWidget_setWidget(d1, c1);
+    XDockWidget_setWidget(d2, c2);
+    XMainWindow_addDockWidget(mw, (int)XDockWidgetArea_Left,
+                              (XWidget*)d1);
+    XMainWindow_addDockWidget(mw, (int)XDockWidgetArea_Left,
+                              (XWidget*)d2);
+    h1 = XWidget_height((XWidget*)d1);
+    h2 = XWidget_height((XWidget*)d2);
+    XQ_CHECK(h1 > 0 && h2 > 0);
+    /* hide→show（keepSize 记账与兑现，同 ⑥ 用例口径）：程序化重排不
+     * 武装动画 ⇒ 几何当场恢复、零在途条目。 */
+    XWidget_hide((XWidget*)d1);
+    XQ_CHECK(mw->m_dockAnims == NULL);
+    XWidget_show((XWidget*)d1);
+    XQ_EQ_I64(XWidget_height((XWidget*)d1), h1);
+    XQ_EQ_I64(XWidget_height((XWidget*)d2), h2);
+    XQ_CHECK(mw->m_dockAnims == NULL);
+    /* 浮出/回归（程序化 setFloating 两跳）：同样直贴。 */
+    XDockWidget_setFloating(d1, true);
+    XDockWidget_setFloating(d1, false);
+    XQ_CHECK(mw->m_dockAnims == NULL);
 
     XClassDelete((XClass*)mw); /* 面板/内容随主窗级联释放 */
 }

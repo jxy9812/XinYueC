@@ -27,6 +27,46 @@
  *               浮点模式自旋框聚焦）。静态便捷路径保留现场「点击输入框
  *               才弹虚拟键盘」裁定（m_suppressAutoFocus，见 XInputDialog.c
  *               xid_execDialog 注），实例 show() 路径按 Qt 语义。
+ *
+ *             **本批新增（2026-11-22，QInputDialog 虚函数/静态重载面）**：
+ *             - sizeHint()/minimumSizeHint() 查询前先 ensureLayout
+ *               （qinputdialog.cpp:1040-1055）——show 前查询即完成懒建，
+ *               返回值与布局合计一致；
+ *             - labelText() 先 ensureLayout（qinputdialog.cpp:569-573）
+ *               ——查询即建标签/布局；
+ *             - 静态 getText/getMultiLineText/getItem/getInt/getDouble 的
+ *               flags 与 inputMethodHints 形参（qinputdialog.h:125-146 的
+ *               非弃用重载）：`new QInputDialog(parent, flags)` +
+ *               `setInputMethodHints(...)`（qinputdialog.cpp:1142-1147/
+ *               1186-1195/1330-1342），输入控件经 Qt 的
+ *               `inheritsInputMethodHints=1`（qinputdialog.cpp:234/249/263）
+ *               取到同一提示。静态路径会阻塞 exec，用例以 20ms 定时器
+ *               捕获父控件下的 XInputDialog 并 reject 收口、3s 兜底
+ *               reject 反挂死（XFileDialogInstanceAlignTest 同款驱动）。
+ *
+ *             **本批新增（2026-11-26，getDouble 的 step 尾参）**：
+ *             - XInputDialog_getDouble_4 承载 Qt 6.8 的 `double step = 1`
+ *               （qinputdialog.h:143-146）；Qt 在 setDoubleDecimals/
+ *               setDoubleRange/setDoubleValue 之后调 setDoubleStep(step)
+ *               （qinputdialog.cpp:1286-1289）。
+ *             - 锁 staticGetDoubleAppliesStep：step=0.5 ⇒ 捕获到的对话框
+ *               doubleStep()==0.5（range/value/decimals 同批不受扰）；
+ *               step=0（C 无缺省实参，作「不设」哨兵）与旧入口
+ *               getDouble_3 ⇒ 缺省 1.0 不变；负值按
+ *               QDoubleSpinBox::setSingleStep 钳 0。
+ *
+ *             **本批新增（2026-11-30，doubleStep 浮点步进消费）**：
+ *             - doubleStep 的 Qt 语义是「值增减的步长」（qinputdialog.cpp:
+ *               1355-1374 setDoubleStep → doubleSpinBox->setSingleStep）；
+ *               本库浮点承载是行编辑（无 QDoubleSpinBox 等价物），此前
+ *               step 只落存储、零消费。现由对话框作行编辑事件过滤器，
+ *               DoubleInput 模式拦 Up/Down/PageUp/PageDown 按
+ *               QAbstractSpinBox 步进语义改值（stepBy/bound/round）。
+ *             - 锁 doubleStepStepsCarrierOnKeys（实例路径：步进/钳位/
+ *               Ctrl×10/PageDown×10/decimals 舍入/未结算文本先解释/
+ *               非法文本不步进/step=0 零变化/TextInput 不消费）+
+ *               staticGetDoubleStepConsumedOnUpDown（静态便捷路径同点
+ *               装配过滤器，同一消费实现）。
  * @author     XinYueC 团队
  */
 #include "xq_align.h"
@@ -36,6 +76,7 @@
 #if XGUI_ON && XWIDGET_ON && XDIALOG_ON
 
 #include "XInputDialog.h"
+#include "XWidget_Protected.h" /* XWidget_applicationModalWidget（exec 期模态控件捕获）。 */
 #include "XDialog.h"
 #include "XWidget.h"
 #include "XObject.h"
@@ -51,6 +92,10 @@
 #include "XVarList.h"
 #include "XClass.h"
 #include "XMemory.h"
+#include "XEvent.h"            /* XTimerEvent_timerId / XEvent_accept */
+#include "XVector.h"           /* XObject_children 遍历（借用） */
+#include "XCoreApplication.h"  /* sendPostedEvents：冲静态路径的 DeferredDelete */
+#include "XWindow.h"           /* XWindowType_FramelessWindowHint */
 
 static int g_xidTextSel;    /**< textValueSelected 次数。 */
 static int g_xidIntSel;     /**< intValueSelected 次数。 */
@@ -387,7 +432,12 @@ XQ_TEST(XInputDialog, instancePlainTextOption)
     XInputDialog* dlg = XInputDialog_create(NULL, 0);
     XPlainTextEdit* plain;
     char* buf;
+    const XInputMethodHints hints =
+        (XInputMethodHints)(uint32_t)XInputMethodHint_PreferNumbers;
     XQ_REQUIRE(dlg != NULL);
+    /* 实例路径的对话级提示（对标 QInputDialog::setInputMethodHints 用法，
+     * qinputdialog.cpp:249 的 inheritsInputMethodHints=1 等价口径）。 */
+    XWidget_setInputMethodHints((XWidget*)dlg, hints);
     XInputDialog_setOption(dlg, XInputDialog_UsePlainTextEditForTextInput,
                            true);
     {
@@ -408,6 +458,12 @@ XQ_TEST(XInputDialog, instancePlainTextOption)
     if (buf) XFree_System(buf);
     XQ_CHECK(XWidget_hasFocus((XWidget*)plain));
     XQ_CHECK(XPlainTextEdit_hasSelectedText(plain));
+    /* 对标 qinputdialog.cpp:249（inheritsInputMethodHints=1）：纯文本编辑
+     * 的报告值取对话框提示，覆盖自身构造时的 ImhMultiLine。 */
+    XQ_EQ_I64((long long)XWidget_inputMethodHints((XWidget*)plain),
+              (long long)hints);
+    XQ_CHECK((XWidget_inputMethodHints((XWidget*)plain) &
+              (XInputMethodHints)XInputMethodHint_MultiLine) == 0);
 
     XWidget_hide((XWidget*)dlg);
     XClassDelete(dlg);
@@ -686,6 +742,638 @@ XQ_TEST(XInputDialog, parentOwnership)
     XQ_CHECK(XClassGetVtable((XObject*)dlg) == XInputDialog_class_init());
     XQ_CHECK(XWidget_isWindow((XWidget*)dlg));
     XClassDelete(dlg);
+    XClassDelete(parent);
+}
+
+/* ==================== ⑥ sizeHint/minimumSizeHint 查询即懒建 ==========
+ * 对标 QInputDialog::sizeHint/minimumSizeHint 覆写
+ * （qinputdialog.cpp:1040-1055：`d->ensureLayout(); return
+ * QDialog::sizeHint();`）。旧实现没有 SizeHint 槽，实例路径 show 前
+ * 查询读基类缓存 (-1,-1)；本用例锁「show 前查询 = 已完成布局 + 取
+ * 布局合计」。 */
+
+XQ_TEST(XInputDialog, sizeHintEnsuresLayoutBeforeShow)
+{
+    XInputDialog* dlg = XInputDialog_create(NULL, 0);
+    XLayout* root;
+    XSize hint;
+    XSize minHint;
+    XQ_REQUIRE(dlg != NULL);
+    /* 懒建基线：show 前无布局、无输入控件（对标 Qt ensureLayout 前
+     * d->label/inputWidget/buttonBox 均空）。 */
+    XQ_CHECK(XWidget_layout((XWidget*)dlg) == NULL);
+    XQ_CHECK(xidTestChild(dlg, "qt_input_dialog_edit") == NULL);
+
+    /* qinputdialog.cpp:1050-1055：sizeHint() 先 ensureLayout 再取
+     * QDialog::sizeHint()——查询本身完成懒建。 */
+    hint = XWidget_sizeHint_base((const XWidget*)dlg);
+    root = XWidget_layout((XWidget*)dlg);
+    XQ_REQUIRE(root != NULL);
+    XQ_REQUIRE(xidTestChild(dlg, "qt_input_dialog_edit") != NULL);
+    XQ_CHECK(hint.width > 0);
+    XQ_CHECK(hint.height > 0);
+    {
+        /* 返回值与布局合计同口径（基类实现有布局即取 totalSizeHint）。 */
+        XSize total = XLayout_totalSizeHint(root);
+        XQ_EQ_I64(hint.width, total.width);
+        XQ_EQ_I64(hint.height, total.height);
+    }
+
+    /* qinputdialog.cpp:1040-1048：minimumSizeHint 同口径。 */
+    minHint = XWidget_minimumSizeHint_base((const XWidget*)dlg);
+    {
+        XSize totalMin = XLayout_totalMinimumSize(root);
+        XQ_EQ_I64(minHint.width, totalMin.width);
+        XQ_EQ_I64(minHint.height, totalMin.height);
+    }
+    XQ_CHECK(minHint.width > 0);
+    XQ_CHECK(minHint.height > 0);
+
+    /* 幂等：重复查询不重建控件（ensureLayout 以「已有布局即早退」）。 */
+    {
+        XWidget* edit = xidTestChild(dlg, "qt_input_dialog_edit");
+        (void)XWidget_sizeHint_base((const XWidget*)dlg);
+        XQ_CHECK(xidTestChild(dlg, "qt_input_dialog_edit") == edit);
+    }
+
+    XClassDelete(dlg);
+}
+
+/* ==================== ⑦ labelText 查询即懒建 =========================
+ * 对标 QInputDialog::labelText（qinputdialog.cpp:569-573：
+ * `d->ensureLayout(); return d->label->text();`）。 */
+
+XQ_TEST(XInputDialog, labelTextEnsuresLayoutBeforeShow)
+{
+    XInputDialog* dlg = XInputDialog_create(NULL, 0);
+    XString* got;
+    XLabel* label;
+    XQ_REQUIRE(dlg != NULL);
+    XQ_CHECK(XWidget_layout((XWidget*)dlg) == NULL);
+    XQ_CHECK(xidTestChild(dlg, "qt_input_dialog_label") == NULL);
+
+    /* qinputdialog.cpp:569-573：labelText 先 ensureLayout。 */
+    got = XInputDialog_labelText(dlg);
+    XQ_REQUIRE(got != NULL);
+    XQ_EQ_STR(xidCStr(XString_toUtf8(got)), "Enter a value:");
+    XClassDelete((XClass*)got);
+
+    XQ_CHECK(XWidget_layout((XWidget*)dlg) != NULL);
+    label = (XLabel*)xidTestChild(dlg, "qt_input_dialog_label");
+    XQ_REQUIRE(label != NULL);
+    XQ_EQ_STR(xidCStr(XString_toUtf8(XLabel_text(label))),
+              "Enter a value:");
+
+    XClassDelete(dlg);
+}
+
+/* ==================== ⑧～⑪ 静态便捷函数 flags/inputMethodHints ======
+ * 静态路径会阻塞 XDialog_exec，无人收口会挂住用例：以 20ms 定时器在
+ * exec 循环内找到父控件下的 XInputDialog 并 reject（避免凭指针捕获：
+ * 静态函数不暴露对话框），3s 兜底 reject 反挂死
+ * （XFileDialogInstanceAlignTest ⑦ 同款驱动模式）。 */
+
+XCLASS_DEFINE_BEGING(XIdStaticDriver)
+XCLASS_DEFINE_EXTEND_END(XIdStaticDriver, XObject)
+
+typedef struct XIdStaticDriver
+{
+    XObject m_base;        /**< 基类；必须是第一个成员。 */
+    XWidget* m_parent;     /**< 静态便捷路径的父控件（借用）。 */
+    XWidget* m_dialog;     /**< 定时器捕获的对话框（借用，先断言后冲队列）。 */
+    XTimerId m_captureId;  /**< 20ms：捕获并 reject（收口 exec）。 */
+    XTimerId m_backstopId; /**< 3000ms：兜底 reject（防挂死）。 */
+    int m_captureHits;     /**< 捕获定时器命中次数。 */
+    int m_backstopHits;    /**< 兜底定时器命中次数。 */
+} XIdStaticDriver;
+
+/** @brief 在 parent 的直接子对象里找 XInputDialog（静态便捷路径以
+ *  窗口形态挂 parent，见 XInputDialog.c xid_buildDialog 注）。 */
+static XWidget* xidTestFindDialogChild(XWidget* parent)
+{
+    const XVector* kids;
+    int64_t i;
+    int64_t n;
+    /* [2026-11-22] 首选**应用模态控件**：静态便捷路径的 exec 每轮都
+     * `XWidget_setApplicationModalWidget(self)`，且带 window-type 位的
+     * 对话框是**顶层窗**、不在 parent 的子表里（旧「扫 parent 直接子」
+     * 捕获不到 ⇒ 定时器 reject 空转 ⇒ exec 永不退出，qt-align 挂死）。
+     */
+    {
+        XWidget* modal = XWidget_applicationModalWidget();
+        if (modal && XClassGetVtable((XObject*)modal) == XInputDialog_class_init())
+            return modal;
+    }
+    if (!parent) return NULL;
+    kids = XObject_children((XObject*)parent);
+    if (!kids) return NULL;
+    n = (int64_t)XVector_size_base(kids);
+    for (i = 0; i < n; ++i) {
+        XObject* child = (XObject*)XVector_at_base(kids, i);
+        if (child && XClassGetVtable(child) == XInputDialog_class_init())
+            return (XWidget*)child;
+    }
+    return NULL;
+}
+
+static void VXIdStaticDriver_timerEvent(XObject* self, XTimerEvent* event)
+{
+    XIdStaticDriver* driver = (XIdStaticDriver*)self;
+    XTimerId id = XTimerEvent_timerId(event);
+    XEvent_accept((XEvent*)event);
+    if (!driver) return;
+    if (id == driver->m_captureId) {
+        XWidget* dlg;
+        ++driver->m_captureHits;
+        dlg = xidTestFindDialogChild(driver->m_parent);
+        if (dlg) {
+            driver->m_dialog = dlg;
+            /* 静态 exec 循环在事件派发返回后检查 m_inExec：reject 即收口。 */
+            XDialog_reject((XDialog*)dlg);
+        }
+        return;
+    }
+    if (id == driver->m_backstopId) {
+        XWidget* dlg;
+        ++driver->m_backstopHits;
+        dlg = xidTestFindDialogChild(driver->m_parent);
+        if (dlg) {
+            if (!driver->m_dialog)
+                driver->m_dialog = dlg;
+            XDialog_reject((XDialog*)dlg);
+        }
+    }
+}
+
+static XVtable* XIdStaticDriver_class_init(void)
+{
+    XVTABLE_INIT_DEFAULT(XIdStaticDriver)
+    XVTABLE_INHERIT_XCLASS(XObject);
+    XVTABLE_OVERLOAD_DEFAULT(EXObject_TimerEvent, VXIdStaticDriver_timerEvent);
+    return XVTABLE_DEFAULT;
+}
+
+static XIdStaticDriver* XIdStaticDriver_create(void)
+{
+    XIdStaticDriver* d = (XIdStaticDriver*)XMemory_malloc(
+        sizeof(XIdStaticDriver), XCLASS_DEFAULT_MEMORY_TYPE);
+    if (!d) return NULL;
+    XObject_init(&d->m_base);
+    XClassGetVtable(d) = XIdStaticDriver_class_init();
+    Set_Class_Memory(d, XCLASS_DEFAULT_MEMORY_TYPE);
+    Set_Class_IsHeap(d, true);
+    d->m_parent = NULL;
+    d->m_dialog = NULL;
+    d->m_captureId = XTIMER_INVALID_ID;
+    d->m_backstopId = XTIMER_INVALID_ID;
+    d->m_captureHits = 0;
+    d->m_backstopHits = 0;
+    return d;
+}
+
+/** @brief 起一轮捕获/兜底定时器（每轮静态调用前）。 */
+static bool xidDriverArm(XIdStaticDriver* d, XWidget* parent)
+{
+    if (!d) return false;
+    d->m_parent = parent;
+    d->m_dialog = NULL;
+    d->m_captureHits = 0;
+    d->m_backstopHits = 0;
+    d->m_captureId = XObject_startTimer((XObject*)d, 20,
+                                        XTimerType_CoarseTimer);
+    d->m_backstopId = XObject_startTimer((XObject*)d, 3000,
+                                         XTimerType_CoarseTimer);
+    return d->m_captureId != XTIMER_INVALID_ID &&
+           d->m_backstopId != XTIMER_INVALID_ID;
+}
+
+/** @brief 收一轮：断定时器并冲掉静态路径 teardown 的 DeferredDelete。
+ *  @note 必须冲队列：下一轮按父控件子表捕获时，旧对话框若仍挂着会被
+ *        误当成目标（reject 空转 → 新对话框永不收口）。 */
+static void xidDriverFinish(XIdStaticDriver* d)
+{
+    if (!d) return;
+    if (d->m_captureId != XTIMER_INVALID_ID)
+        XObject_killTimer((XObject*)d, d->m_captureId);
+    if (d->m_backstopId != XTIMER_INVALID_ID)
+        XObject_killTimer((XObject*)d, d->m_backstopId);
+    d->m_captureId = XTIMER_INVALID_ID;
+    d->m_backstopId = XTIMER_INVALID_ID;
+    d->m_parent = NULL;
+    d->m_dialog = NULL;
+    XCoreApplication_sendPostedEvents(NULL, XEVENT_TYPE_DEFERRED_DELETE);
+    (void)XCoreApplication_processEvents(XEventLoop_AllEvents);
+}
+
+XQ_TEST(XInputDialog, staticGetTextAppliesFlagsAndHints)
+{
+    XWidget* parent = XWidget_create(NULL, 0);
+    XIdStaticDriver* driver;
+    XString* got;
+    XWidget* edit;
+    bool ok = true;
+    const XWidgetFlags flags = (XWidgetFlags)XWindowType_FramelessWindowHint;
+    const XInputMethodHints hints = (XInputMethodHints)(
+        (uint32_t)XInputMethodHint_PreferNumbers |
+        (uint32_t)XInputMethodHint_NoPredictiveText);
+    XQ_REQUIRE(parent != NULL);
+    driver = XIdStaticDriver_create();
+    XQ_REQUIRE(driver != NULL);
+    XQ_REQUIRE(xidDriverArm(driver, parent));
+
+    got = XInputDialog_getText_4(parent, "标题", "请输入口令",
+                                 XLineEditEchoMode_Normal, "abc", &ok,
+                                 flags, hints);
+    XQ_REQUIRE(driver->m_dialog != NULL);
+    XQ_CHECK(driver->m_captureHits >= 1);
+    XQ_EQ_I64(driver->m_backstopHits, 0);
+    XQ_CHECK(!ok); /* 驱动器以 reject 收口（与用户取消同路径）。 */
+
+    /* flags：Qt `new QInputDialog(parent, flags)`（qinputdialog.cpp:1142）。 */
+    XQ_CHECK((XWidget_windowFlags(driver->m_dialog) & flags) == flags);
+    XQ_CHECK(XWidget_parentWidget(driver->m_dialog) == parent);
+    /* hints：对话框本体持有（qinputdialog.cpp:1147）。 */
+    XQ_EQ_I64((long long)XWidget_inputMethodHints(driver->m_dialog),
+              (long long)hints);
+    /* 输入控件取到同一提示（Qt 的 inheritsInputMethodHints=1 等价落地，
+     * qinputdialog.cpp:234）。 */
+    edit = xidTestChild((XInputDialog*)driver->m_dialog,
+                        "qt_input_dialog_edit");
+    XQ_REQUIRE(edit != NULL);
+    XQ_EQ_I64((long long)XWidget_inputMethodHints(edit), (long long)hints);
+
+    if (got) XClassDelete((XClass*)got);
+    xidDriverFinish(driver);
+    XClassDelete((XClass*)driver);
+    XClassDelete(parent);
+}
+
+XQ_TEST(XInputDialog, staticGetItemAppliesFlagsAndHints)
+{
+    static const char* const items[] = {"HTTP", "SOCKS"};
+    XWidget* parent = XWidget_create(NULL, 0);
+    XIdStaticDriver* driver;
+    XString* got;
+    XWidget* combo;
+    bool ok = true;
+    const XWidgetFlags flags = (XWidgetFlags)XWindowType_FramelessWindowHint;
+    const XInputMethodHints hints =
+        (XInputMethodHints)(uint32_t)XInputMethodHint_EmailCharactersOnly;
+    XQ_REQUIRE(parent != NULL);
+    driver = XIdStaticDriver_create();
+    XQ_REQUIRE(driver != NULL);
+    XQ_REQUIRE(xidDriverArm(driver, parent));
+
+    got = XInputDialog_getItem_3(parent, "标题", "选择协议", items, 2, 1,
+                                 true, &ok, flags, hints);
+    XQ_REQUIRE(driver->m_dialog != NULL);
+    XQ_CHECK(driver->m_captureHits >= 1);
+    XQ_EQ_I64(driver->m_backstopHits, 0);
+    XQ_CHECK(!ok);
+    XQ_CHECK((XWidget_windowFlags(driver->m_dialog) & flags) == flags);
+    XQ_EQ_I64((long long)XWidget_inputMethodHints(driver->m_dialog),
+              (long long)hints);
+    combo = xidTestChild((XInputDialog*)driver->m_dialog,
+                         "qt_input_dialog_combo");
+    XQ_REQUIRE(combo != NULL);
+    XQ_EQ_I64((long long)XComboBox_count((XComboBox*)combo), 2);
+    XQ_EQ_I64((long long)XWidget_inputMethodHints(combo), (long long)hints);
+
+    if (got) XClassDelete((XClass*)got);
+    xidDriverFinish(driver);
+    XClassDelete((XClass*)driver);
+    XClassDelete(parent);
+}
+
+XQ_TEST(XInputDialog, staticMultiLineTextHintsOverrideMultiLineDefault)
+{
+    XWidget* parent = XWidget_create(NULL, 0);
+    XIdStaticDriver* driver;
+    XString* got;
+    XWidget* plain;
+    bool ok = true;
+    const XWidgetFlags flags = (XWidgetFlags)XWindowType_FramelessWindowHint;
+    const XInputMethodHints hints =
+        (XInputMethodHints)(uint32_t)XInputMethodHint_NoPredictiveText;
+    XQ_REQUIRE(parent != NULL);
+    driver = XIdStaticDriver_create();
+    XQ_REQUIRE(driver != NULL);
+    XQ_REQUIRE(xidDriverArm(driver, parent));
+
+    got = XInputDialog_getMultiLineText_3(parent, "标题", "请输入说明",
+                                          "line1", &ok, flags, hints);
+    XQ_REQUIRE(driver->m_dialog != NULL);
+    XQ_CHECK(driver->m_captureHits >= 1);
+    XQ_EQ_I64(driver->m_backstopHits, 0);
+    XQ_CHECK(!ok);
+    XQ_CHECK((XWidget_windowFlags(driver->m_dialog) & flags) == flags);
+    XQ_EQ_I64((long long)XWidget_inputMethodHints(driver->m_dialog),
+              (long long)hints);
+    plain = xidTestChild((XInputDialog*)driver->m_dialog,
+                         "qt_input_dialog_plain");
+    XQ_REQUIRE(plain != NULL);
+    /* 对标 qinputdialog.cpp:249（inheritsInputMethodHints=1）：纯文本编辑
+     * 的报告值取对话框提示，**覆盖 QPlainTextEdit 自身的 ImhMultiLine**。 */
+    XQ_EQ_I64((long long)XWidget_inputMethodHints(plain), (long long)hints);
+    XQ_CHECK((XWidget_inputMethodHints(plain) &
+              (XInputMethodHints)XInputMethodHint_MultiLine) == 0);
+
+    if (got) XClassDelete((XClass*)got);
+    xidDriverFinish(driver);
+    XClassDelete((XClass*)driver);
+    XClassDelete(parent);
+}
+
+XQ_TEST(XInputDialog, staticNumericOverloadsApplyFlags)
+{
+    XWidget* parent = XWidget_create(NULL, 0);
+    XIdStaticDriver* driver;
+    bool ok = true;
+    const XWidgetFlags flags = (XWidgetFlags)XWindowType_FramelessWindowHint;
+    XQ_REQUIRE(parent != NULL);
+    driver = XIdStaticDriver_create();
+    XQ_REQUIRE(driver != NULL);
+
+    /* getInt_3：Qt 该重载只收 flags（qinputdialog.h:139-141），自旋框
+     * 自带 DigitsOnly。 */
+    XQ_REQUIRE(xidDriverArm(driver, parent));
+    (void)XInputDialog_getInt_3(parent, "标题", "端口", 3, 1, 5, 1, &ok,
+                                flags);
+    XQ_REQUIRE(driver->m_dialog != NULL);
+    XQ_CHECK(driver->m_captureHits >= 1);
+    XQ_EQ_I64(driver->m_backstopHits, 0);
+    XQ_CHECK((XWidget_windowFlags(driver->m_dialog) & flags) == flags);
+    XQ_CHECK(xidTestChild((XInputDialog*)driver->m_dialog,
+                          "qt_input_dialog_spin") != NULL);
+    xidDriverFinish(driver);
+
+    /* getDouble_3：同上（qinputdialog.h:143-146 的 flags 在 ok 之后）。 */
+    XQ_REQUIRE(xidDriverArm(driver, parent));
+    (void)XInputDialog_getDouble_3(parent, "标题", "阈值", 1.5, 0.0, 10.0,
+                                   2, &ok, flags);
+    XQ_REQUIRE(driver->m_dialog != NULL);
+    XQ_CHECK(driver->m_captureHits >= 1);
+    XQ_EQ_I64(driver->m_backstopHits, 0);
+    XQ_CHECK((XWidget_windowFlags(driver->m_dialog) & flags) == flags);
+    XQ_CHECK(xidTestChild((XInputDialog*)driver->m_dialog,
+                          "qt_input_dialog_edit") != NULL);
+    xidDriverFinish(driver);
+
+    XClassDelete((XClass*)driver);
+    XClassDelete(parent);
+}
+
+XQ_TEST(XInputDialog, staticGetDoubleAppliesStep)
+{
+    XWidget* parent = XWidget_create(NULL, 0);
+    XIdStaticDriver* driver;
+    bool ok = true;
+    const XWidgetFlags flags = (XWidgetFlags)XWindowType_FramelessWindowHint;
+    XQ_REQUIRE(parent != NULL);
+    driver = XIdStaticDriver_create();
+    XQ_REQUIRE(driver != NULL);
+
+    /* getDouble_4：Qt 的静态函数在 setDoubleDecimals/setDoubleRange/
+     * setDoubleValue 之后调 setDoubleStep(step)
+     * （qinputdialog.cpp:1286-1289）⇒ 捕获到的对话框步进必须是 0.5。 */
+    XQ_REQUIRE(xidDriverArm(driver, parent));
+    (void)XInputDialog_getDouble_4(parent, "标题", "阈值", 1.5, 0.0, 10.0,
+                                   2, &ok, flags, 0.5);
+    XQ_REQUIRE(driver->m_dialog != NULL);
+    XQ_CHECK(driver->m_captureHits >= 1);
+    XQ_EQ_I64(driver->m_backstopHits, 0);
+    XQ_CHECK(!ok); /* 驱动以 reject 收口（qinputdialog.cpp:1291-1295 的
+                    * `if (ok) *ok = !!ret`）。 */
+    XQ_CHECK(XInputDialog_doubleStep((XInputDialog*)driver->m_dialog) == 0.5);
+    /* 同一批的 range/value/decimals 仍按 Qt 顺序落地、互不干扰。 */
+    XQ_CHECK(XInputDialog_doubleMinimum((XInputDialog*)driver->m_dialog)
+             == 0.0);
+    XQ_CHECK(XInputDialog_doubleMaximum((XInputDialog*)driver->m_dialog)
+             == 10.0);
+    XQ_EQ_I64(XInputDialog_doubleDecimals((XInputDialog*)driver->m_dialog), 2);
+    XQ_CHECK(XInputDialog_doubleValue((XInputDialog*)driver->m_dialog) == 1.5);
+    /* step 不扰动输入控件内容（除存储属性外零副作用）。 */
+    {
+        XLineEdit* edit = (XLineEdit*)xidTestChild(
+            (XInputDialog*)driver->m_dialog, "qt_input_dialog_edit");
+        XQ_REQUIRE(edit != NULL);
+        XQ_EQ_STR(xidCStr(XLineEdit_text(edit)), "1.50");
+    }
+    xidDriverFinish(driver);
+
+    /* 显式 step = 0：Qt 无条件 setDoubleStep(0)（qinputdialog.cpp:1287-1289），
+     * QDoubleSpinBox::setSingleStep 接受 0 ⇒ 步进为 0.0（不是「未给」哨兵）。 */
+    XQ_REQUIRE(xidDriverArm(driver, parent));
+    (void)XInputDialog_getDouble_4(parent, "标题", "阈值", 1.5, 0.0, 10.0,
+                                   2, &ok, flags, 0.0);
+    XQ_REQUIRE(driver->m_dialog != NULL);
+    XQ_CHECK(XInputDialog_doubleStep((XInputDialog*)driver->m_dialog) == 0.0);
+    xidDriverFinish(driver);
+
+    /* 旧入口 getDouble_3 不传 step：原行为不变（缺省 1.0）。 */
+    XQ_REQUIRE(xidDriverArm(driver, parent));
+    (void)XInputDialog_getDouble_3(parent, "标题", "阈值", 1.5, 0.0, 10.0,
+                                   2, &ok, flags);
+    XQ_REQUIRE(driver->m_dialog != NULL);
+    XQ_CHECK(XInputDialog_doubleStep((XInputDialog*)driver->m_dialog) == 1.0);
+    xidDriverFinish(driver);
+
+    /* 负值：QDoubleSpinBox::setSingleStep 直接忽略（qspinbox.cpp:774-782）
+     * ⇒ 保持缺省 1.0（旧「钳 0」口径与 Qt 相反，2026-11-27 复核订正）。 */
+    XQ_REQUIRE(xidDriverArm(driver, parent));
+    (void)XInputDialog_getDouble_4(parent, "标题", "阈值", 1.5, 0.0, 10.0,
+                                   2, &ok, flags, -2.5);
+    XQ_REQUIRE(driver->m_dialog != NULL);
+    XQ_CHECK(XInputDialog_doubleStep((XInputDialog*)driver->m_dialog) == 1.0);
+    xidDriverFinish(driver);
+
+    XClassDelete((XClass*)driver);
+    XClassDelete(parent);
+}
+
+/* ==================== ⑫ doubleStep 浮点步进消费 ====================
+ * Qt 的 doubleStep 属性语义（qinputdialog.cpp:1355-1374）：setDoubleStep
+ * 落到 doubleSpinBox->setSingleStep，「the step by which the double
+ * value is increased and decreased」，只在 DoubleInput 模式相关。本库
+ * 浮点承载是行编辑（XInputDialog.c 差异②），步进消费 = 对话框作为行
+ * 编辑的事件过滤器，在 DoubleInput 模式拦步进键按 QAbstractSpinBox
+ * 语义改值：
+ * - Up/Down：stepBy(±(Ctrl?10:1))，事件先 accept（qabstractspinbox.cpp:
+ *   995-1025；stepModifier=Ctrl ×10 只作用于普通 Up/Down）；
+ * - PageUp/PageDown：stepBy(±10)（:999-1002）；
+ * - 步进先解释未结算编辑文本（stepBy 的 pendingEmit 段 :620-627），
+ *   文本不可解析 = validate 非 Acceptable ⇒ 不步进；
+ * - bound 非循环分支：越界钳到 min/max（:1712-1740，wrapping=false）；
+ * - QDoubleSpinBoxPrivate::round 按 decimals 文本化舍入（qspinbox.cpp:
+ *   1219-1223 QString::number('f')→toDouble）；
+ * - 行编辑被消费（返回 true）——Qt 的焦点在自旋框壳上，行编辑根本
+ *   看不到这些键。
+ * 投递口径：XCoreApplication_sendEvent（notify 先走对象过滤器链再进
+ * 控件 event 入口）——XObject_event_base 直投会绕过过滤器，测不到
+ * 消费行为。 */
+
+static int g_xidDoubleChg;    /**< doubleValueChanged 次数。 */
+static double g_xidLastDouble; /**< 最近 double 载荷。 */
+
+static void xidDoubleChgSlot(XObject* receiver, XVarList* args)
+{
+    (void)receiver;
+    XVarList_args_1(args, double, value);
+    ++g_xidDoubleChg;
+    g_xidLastDouble = value;
+}
+
+/** @brief 给控件投一次键盘按下（经应用 notify：过滤器链先于控件）。 */
+static void xidSendKey(XWidget* w, int key, int mods)
+{
+    XKeyEvent ke;
+    XKeyEvent_init(&ke, XEVENT_TYPE_KEY_PRESS, key,
+                   (XKeyboardModifiers)mods);
+    XCoreApplication_sendEvent((XObject*)w, (XEvent*)&ke);
+}
+
+XQ_TEST(XInputDialog, doubleStepStepsCarrierOnKeys)
+{
+    XInputDialog* dlg = XInputDialog_create(NULL, 0);
+    XLineEdit* edit;
+    XString* got;
+    int chgBefore;
+    XQ_REQUIRE(dlg != NULL);
+    xidSigReset();
+    g_xidDoubleChg = 0;
+    g_xidLastDouble = 0.0;
+    XObject_connect((XObject*)dlg,
+                      XSignal(XInputDialog_doubleValueChanged_signal),
+                      (XObject*)dlg, xidDoubleChgSlot,
+                      XConnectionType_Direct);
+
+    XInputDialog_setDoubleRange(dlg, 0.0, 10.0);
+    XInputDialog_setDoubleValue(dlg, 1.5); /* → DoubleInput 模式。 */
+    XInputDialog_setDoubleDecimals(dlg, 2);
+    XInputDialog_setDoubleStep(dlg, 0.5);
+    /* 查询即建布局（qinputdialog.cpp:569-573 同口径）⇒ 行编辑在位。 */
+    got = XInputDialog_labelText(dlg);
+    XQ_REQUIRE(got != NULL);
+    XClassDelete((XClass*)got);
+    edit = (XLineEdit*)xidTestChild(dlg, "qt_input_dialog_edit");
+    XQ_REQUIRE(edit != NULL);
+    XQ_EQ_STR(xidCStr(XLineEdit_text(edit)), "1.50");
+    /* setup 期的 setter 各发过信号；从此处起只数**按键**引发的发射。 */
+    g_xidDoubleChg = 0;
+
+    /* Up → stepBy(+1)：1.5+0.5=2.0，行编辑回灌 "2.00"，一发
+     * doubleValueChanged(2.0)。 */
+    xidSendKey((XWidget*)edit, XKey_Up, 0);
+    XQ_CHECK(XInputDialog_doubleValue(dlg) == 2.0);
+    XQ_EQ_STR(xidCStr(XLineEdit_text(edit)), "2.00");
+    XQ_EQ_I64(g_xidDoubleChg, 1);
+    XQ_CHECK(g_xidLastDouble == 2.0);
+
+    /* Down → stepBy(-1)：2.0-0.5=1.5。 */
+    xidSendKey((XWidget*)edit, XKey_Down, 0);
+    XQ_CHECK(XInputDialog_doubleValue(dlg) == 1.5);
+    XQ_EQ_STR(xidCStr(XLineEdit_text(edit)), "1.50");
+    XQ_EQ_I64(g_xidDoubleChg, 2);
+
+    /* bound 非循环钳位：值在 max 时 Up 不越界也不发信号。 */
+    XInputDialog_setDoubleValue(dlg, 10.0);
+    XQ_EQ_I64(g_xidDoubleChg, 3);
+    xidSendKey((XWidget*)edit, XKey_Up, 0);
+    XQ_CHECK(XInputDialog_doubleValue(dlg) == 10.0);
+    XQ_EQ_I64(g_xidDoubleChg, 3);
+
+    /* Ctrl+Up ×10（stepModifier 只作用于普通 Up/Down）：3.0+5.0=8.0。 */
+    XInputDialog_setDoubleValue(dlg, 3.0);
+    XQ_EQ_I64(g_xidDoubleChg, 4);
+    xidSendKey((XWidget*)edit, XKey_Up,
+               (int)XKeyboardModifier_ControlModifier);
+    XQ_CHECK(XInputDialog_doubleValue(dlg) == 8.0);
+    XQ_EQ_I64(g_xidDoubleChg, 5);
+
+    /* PageDown ×10：8.0-5.0=3.0。 */
+    xidSendKey((XWidget*)edit, XKey_PageDown, 0);
+    XQ_CHECK(XInputDialog_doubleValue(dlg) == 3.0);
+    XQ_EQ_I64(g_xidDoubleChg, 6);
+
+    /* decimals 舍入（QDoubleSpinBoxPrivate::round）：step=0.333、值 3.0
+     * Down → 2.667 → "2.67"（setDoubleValue 写同值不发信号，计数不增）。 */
+    XInputDialog_setDoubleStep(dlg, 0.333);
+    XInputDialog_setDoubleValue(dlg, 3.0);
+    XQ_EQ_I64(g_xidDoubleChg, 6);
+    xidSendKey((XWidget*)edit, XKey_Down, 0);
+    XQ_CHECK(XInputDialog_doubleValue(dlg) == 2.67);
+    XQ_EQ_STR(xidCStr(XLineEdit_text(edit)), "2.67");
+    XQ_EQ_I64(g_xidDoubleChg, 7);
+
+    /* 未结算编辑文本先解释（stepBy 的 pendingEmit interpret）：文本改写
+     * "5.25" 后 Down → 5.25-0.333=4.917 → "4.92"（解释静默、只发最终
+     * 值一发）。 */
+    XLineEdit_setText(edit, "5.25");
+    xidSendKey((XWidget*)edit, XKey_Down, 0);
+    XQ_CHECK(XInputDialog_doubleValue(dlg) == 4.92);
+    XQ_EQ_STR(xidCStr(XLineEdit_text(edit)), "4.92");
+    XQ_EQ_I64(g_xidDoubleChg, 8);
+
+    /* 非法文本不步进（validate 非 Acceptable ⇒ dontstep）：值不变。 */
+    XLineEdit_setText(edit, "abc");
+    xidSendKey((XWidget*)edit, XKey_Up, 0);
+    XQ_CHECK(XInputDialog_doubleValue(dlg) == 4.92);
+    XQ_EQ_I64(g_xidDoubleChg, 8);
+
+    /* step = 0：步进零变化、不发信号（setDoubleStep(0) 的回灌会把行
+     * 编辑文本重铺为存储值的 "4.92"）。 */
+    XInputDialog_setDoubleStep(dlg, 0.0);
+    chgBefore = g_xidDoubleChg;
+    xidSendKey((XWidget*)edit, XKey_Up, 0);
+    XQ_CHECK(XInputDialog_doubleValue(dlg) == 4.92);
+    XQ_EQ_I64(g_xidDoubleChg, chgBefore);
+
+    /* TextInput 模式该承载不消费（doubleStep 只在 DoubleInput 相关，
+     * qinputdialog.cpp:1358-1361）：Up 不改文本、不发 double 信号。 */
+    XInputDialog_setInputMode(dlg, XInputDialog_TextInput);
+    XLineEdit_setText(edit, "hello");
+    chgBefore = g_xidDoubleChg;
+    xidSendKey((XWidget*)edit, XKey_Up, 0);
+    XQ_EQ_I64(XInputDialog_inputMode(dlg), XInputDialog_TextInput);
+    XQ_EQ_STR(xidCStr(XLineEdit_text(edit)), "hello");
+    XQ_EQ_I64(g_xidDoubleChg, chgBefore);
+
+    XClassDelete((XClass*)dlg);
+}
+
+XQ_TEST(XInputDialog, staticGetDoubleStepConsumedOnUpDown)
+{
+    XWidget* parent = XWidget_create(NULL, 0);
+    XIdStaticDriver* driver;
+    XLineEdit* edit;
+    bool ok = true;
+    const XWidgetFlags flags = (XWidgetFlags)XWindowType_FramelessWindowHint;
+    XQ_REQUIRE(parent != NULL);
+    driver = XIdStaticDriver_create();
+    XQ_REQUIRE(driver != NULL);
+
+    /* 静态 getDouble_4（step=0.5）：行编辑上的 Up 同样按步进语义改值
+     * （消费逻辑与实例路径共用同一实现；过滤器在便捷路径建行编辑时
+     * 同点装配）。 */
+    XQ_REQUIRE(xidDriverArm(driver, parent));
+    (void)XInputDialog_getDouble_4(parent, "标题", "阈值", 1.5, 0.0, 10.0,
+                                   2, &ok, flags, 0.5);
+    XQ_REQUIRE(driver->m_dialog != NULL);
+    XQ_CHECK(!ok); /* 驱动器以 reject 收口。 */
+    edit = (XLineEdit*)xidTestChild((XInputDialog*)driver->m_dialog,
+                                    "qt_input_dialog_edit");
+    XQ_REQUIRE(edit != NULL);
+    XQ_EQ_STR(xidCStr(XLineEdit_text(edit)), "1.50");
+    /* exec 已收口但对象仍存活（xidDriverFinish 才冲 DeferredDelete）：
+     * 行编辑 Up → 1.5+0.5=2.0（静态路径行编辑不在 m_inputWidget，新值
+     * 由步进实现按同一 dec 口径直写行编辑）。 */
+    xidSendKey((XWidget*)edit, XKey_Up, 0);
+    XQ_CHECK(XInputDialog_doubleValue((XInputDialog*)driver->m_dialog)
+             == 2.0);
+    XQ_EQ_STR(xidCStr(XLineEdit_text(edit)), "2.00");
+    xidDriverFinish(driver);
+
+    XClassDelete((XClass*)driver);
     XClassDelete(parent);
 }
 

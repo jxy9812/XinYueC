@@ -843,7 +843,19 @@ int main(void)
         expect_true(XWidget_isVisible((XWidget*)s_homePage->m_detailFloat),
                     "详情浮层可见");
         {
-            /* 设备状态表表头单击：该页无排序接线 → 指示器不出现且不崩。 */
+            /* 设备状态表表头单击：该页无排序接线 → 指示器不出现且不崩。
+             * [2026-12-06 复核（挂账②「偶发/恒红」）] 红的根因在框架侧，
+             * 不在本段时序：旧 XHeaderView_setSortIndicator 在单击翻转链
+             * 上顺带置 shown=true，而本表是 XTableWidget 自建表头（缺省
+             * sectionsClickable=true，Qt 6.8 对齐口径，见 XTableView.c
+             * QTableViewPrivate::init 对齐注释）⇒ 单击即冒指示器、恒红。
+             * 框架 2026-11-24 修掉该顺带置位（XHeaderView.c「Qt 6.8 对齐
+             * 2026-11-24 · 合并口径」注释点名本断言）⇒ 单击只落段号/
+             * 方向、不动可见性。断言前提「主界面表无排序接线 → 指示器
+             * 不出现」按真实行为仍然成立，断言原文不改、不给表接排序。
+             * 双击窗时间敏感不适用：本段只点表头一次（前面点的是健康卡
+             * 片，另一控件实例，400ms 双击窗按表头各自记账），无需
+             * 450ms 隔离。 */
             XHeaderView* hh =
                 XTableView_horizontalHeader(&s_homePage->m_table.m_base);
             synClickIn((XWidget*)hh, 40, 8);
@@ -1563,10 +1575,20 @@ int main(void)
      * 可分别判定。 */
     fflush(stdout);
     XAbstractEventDispatcher_removePollCallback(g_win->m_framePump);
+    /* [2026-12-06 退出段序对齐 HsfUi_start（挂账① teardown 双拆/UAF）]
+     * 生产拆卸（HsfUi.c 退出清理次序注释 + 实测教训）是「先关 XLink
+     * 链路——此时主窗仍活着：disconnect 排空写队列会嵌套泵事件循环，
+     * stateChanged/ready 回调还回写主窗状态栏」→ 停定时器 → 删窗 →
+     * 设置落盘。探针旧序把 HsfLinkClient_close 放在删窗**之后**：一旦
+     * 链路曾打开，close 触发的回调就带着已释放的 win 指针写状态栏
+     * （Linux 堆不填毒 UAF 静默；MSVC Debug 填 0xfeeefeee 即退出 AV
+     * ——台账里「退出段 segfault」的形态）。恒离线时 close 对未打开
+     * 链路是 no-op（HsfLinkClient.c: !s_lc.m_client 直接返回），故本机
+     * 连跑未见崩；序对齐后与生产同构，消掉这一整类悬垂窗口。 */
+    HsfLinkClient_close();          /* 恒离线 no-op；序对齐主程序。 */
     hsfWinStopAllTimers(g_win);
     XClassDelete((XClass*)g_win);
     g_win = NULL;
-    HsfLinkClient_close();          /* 恒离线：安全收口（账目对齐主程序）。 */
     HsfSettingsStore_close();       /* INI 落盘收尾。 */
     printf("      (合成点击缺句柄 %d 次)\n", s_synMiss);
     printf("=== HSF 客户端全界面真实点击回归探针结束：失败 %d 项 ===\n",

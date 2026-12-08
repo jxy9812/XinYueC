@@ -18,7 +18,12 @@
  *             覆盖：缺省值、条目增删（含行内插入与取出）、当前行/选中
  *             联动、排序（只排一次 / 使能只影响后续插入）、几何
  *             （itemAt/visualItemRect 同行高口径）、持久编辑器三件套、
- *             行级部件挂载、父子所有权。
+ *             行级部件挂载、父子所有权；**[list-layout 2026-11-28]
+ *             宿主边界锁**：flow/wrapping/viewMode 的段式布局引擎只服务
+ *             裸 XListView（xlv_isBareListView 闸），宿主在 flow=LTR/
+ *             wrapping/IconMode 下条目矩形与命中仍为纵向槽位口径
+ *             （Qt 的 QListWidget 会跟随引擎——宿主接入引擎前须先迁移
+ *             visualItemRect/行级部件摆放，见该用例注）。
  * @note       C99；控件/文本副本全部释放，漏删即运行器判 `[LEAK]`。
  * @author     XinYueC 团队
  */
@@ -309,6 +314,314 @@ XQ_TEST(XListWidget, currentRowChangedPayloadAndFlags)
     XListWidget_setCurrentItem(lw, -1);
     XQ_EQ_I64(XListWidget_currentRow(lw), -1);
     XQ_EQ_I64(XListWidget_currentItem(lw), -1);
+
+    XClassDelete((XClass*)lw);
+}
+
+/** @brief itemSelectionChanged 计数探针（无载荷）。 */
+static int g_lwSelChangedHits;
+
+static void xqLw_selChangedSlot(XObject* receiver, XVarList* args)
+{
+    (void)receiver;
+    (void)args;
+    ++g_lwSelChangedHits;
+}
+
+/**
+ * @brief      **选取变化必须发** itemSelectionChanged 与 currentRowChanged
+ *             （对标 Qt 的两条直连桥）。
+ * @details    对标 Qt QListWidget::setSelectionModel（qlistwidget.cpp:
+ *             1399-1404）：
+ *             `connect(selectionModel, &QItemSelectionModel::selectionChanged,
+ *                      this, &QListWidget::itemSelectionChanged);`
+ *             `connect(selectionModel, &QItemSelectionModel::currentChanged,
+ *                      this, &QListWidget::_q_emitCurrentItemChanged);`
+ *             〔2026-11-21 补〕本库此前**一条都没接**，发射点只在
+ *             takeItem/clear/setCurrentRow 三处 ⇒ 鼠标点选/键盘改选不发信号
+ *             （矩阵这两行记为缺口）。本用例经选择模型公开入口改选择
+ *             （与鼠标点选走同一条链）验证桥已生效。
+ */
+XQ_TEST(XListWidget, selectionSignalsFromSelectionModel)
+{
+    XListWidget* lw = XListWidget_create_ex(XCLASS_DEFAULT_MEMORY_TYPE,
+                                            NULL, 0);
+    XAbstractItemView* view;
+    XItemSelectionModel* sm;
+    XQ_REQUIRE(lw != NULL);
+    view = (XAbstractItemView*)&lw->m_base.m_base;
+    XListWidget_addItem_2(lw, "a");
+    XListWidget_addItem_2(lw, "b");
+    XListWidget_addItem_2(lw, "c");
+    sm = XAbstractItemView_selectionModel(view);
+    XQ_REQUIRE(sm != NULL);
+
+    XObject_connect((XObject*)lw,
+                    XSignal(XListWidget_itemSelectionChanged_signal),
+                    (XObject*)lw, xqLw_selChangedSlot,
+                    XConnectionType_Direct);
+    XObject_connect((XObject*)lw,
+                    XSignal(XListWidget_currentRowChanged_signal),
+                    (XObject*)lw, xqLw_rowChangedSlot,
+                    XConnectionType_Direct);
+
+    g_lwSelChangedHits = 0;
+    g_lwRowChangedHits = 0;
+    g_lwRowChangedRow = -1;
+
+    /* ① 经选择模型改选行 2（鼠标点选/键盘导航走同一条链）。 */
+    XItemSelectionModel_setCurrentIndex(sm, 2, 0,
+                                        XItemSelectionModelSelectionFlag_NoUpdate);
+    XItemSelectionModel_select(sm, 2, 0, XItemSelectionModelSelectionFlag_ClearAndSelect);
+    /* 桥应把选择变化转发出来。 */
+    XQ_CHECK(g_lwSelChangedHits >= 1);
+    /* 当前行同步 + currentRowChanged 恰 1 次。 */
+    XQ_EQ_I64(XListWidget_currentRow(lw), 2);
+    XQ_EQ_I64(g_lwRowChangedHits, 1);
+    XQ_EQ_I64(g_lwRowChangedRow, 2);
+
+    /* ② 同值再设 ⇒ 不重复发（去重：每次点选都重发会放大脏区）。 */
+    XItemSelectionModel_setCurrentIndex(sm, 2, 0,
+                                        XItemSelectionModelSelectionFlag_NoUpdate);
+    XQ_EQ_I64(g_lwRowChangedHits, 1);
+
+    XClassDelete((XClass*)lw);
+}
+
+/**
+ * @brief      〔2026-11-25 G 批终审 H0a；2026-12-03 Qt 6.8 对齐修订〕
+ *             换选择模型：旧桥在链基类**前**拆除、新模型当场重挂；换后
+ *             itemSelectionChanged / currentRowChanged 仍发（与换前对照
+ *             各 1 次）。
+ * @details    本库基类 `XAbstractItemView_setSelectionModel` 换挂时**不删**
+ *             旧模型（Qt qabstractitemview.cpp:806-812；自建缺省模型作为
+ *             视图 QObject 子对象存活到视图析构）⇒ 若旧桥不拆，旧模型被
+ *             调用方改选时仍会串发本控件信号；若不重挂新桥，换模型后
+ *             itemSelectionChanged/currentItemChanged 全部失联。
+ *             Qt 语义：QListWidget::setSelectionModel 在同一函数里
+ *             disconnect 旧模型 / connect 新模型（qlistwidget.cpp:1399-1404）。
+ *             本用例第 ② 步后**不调任何列表 API**，直接经新模型改选 ⇒
+ *             桥必须已由覆写重挂（不是惰性补）；同时锁「旧模型仍存活但
+ *             已不驱动本控件」。
+ */
+XQ_TEST(XListWidget, setSelectionModelRearmsBridge)
+{
+    XListWidget* lw = XListWidget_create_ex(XCLASS_DEFAULT_MEMORY_TYPE,
+                                            NULL, 0);
+    XAbstractItemView* view;
+    XItemSelectionModel* oldSm;
+    XItemSelectionModel* fresh;
+    XQ_REQUIRE(lw != NULL);
+    view = (XAbstractItemView*)&lw->m_base.m_base;
+    XListWidget_addItem_2(lw, "a");
+    XListWidget_addItem_2(lw, "b");
+    XListWidget_addItem_2(lw, "c");
+    oldSm = XAbstractItemView_selectionModel(view);
+    XQ_REQUIRE(oldSm != NULL);
+    XQ_CHECK_MSG(lw->m_selArmed == oldSm,
+                 "init 后桥簿记应指向视图选择模型");
+    XObject_connect((XObject*)lw,
+                    XSignal(XListWidget_itemSelectionChanged_signal),
+                    (XObject*)lw, xqLw_selChangedSlot,
+                    XConnectionType_Direct);
+    XObject_connect((XObject*)lw,
+                    XSignal(XListWidget_currentRowChanged_signal),
+                    (XObject*)lw, xqLw_rowChangedSlot,
+                    XConnectionType_Direct);
+
+    /* ① 换前对照：经选择模型选中行 0 ⇒ itemSelectionChanged 恰 1 次。 */
+    g_lwSelChangedHits = 0;
+    g_lwRowChangedHits = 0;
+    XQ_REQUIRE(XItemSelectionModel_select(
+        oldSm, 0, 0, XItemSelectionModelSelectionFlag_ClearAndSelect));
+    XQ_EQ_I64(g_lwSelChangedHits, 1);
+
+    /* ② 换模型：〔2026-12-03 Qt 6.8 对齐〕基类换挂**不删旧模型**（旧的
+     *    自建缺省模型作为视图子对象继续存活，视图析构时才随父释放）；
+     *    入参须已绑定视图模型（未绑定模型被基类模型门拒收）。
+     *    fresh 是外部入参 = **借用**，视图析构不删，见第 ⑤ 步。 */
+    fresh = XItemSelectionModel_create();
+    XQ_REQUIRE(fresh != NULL);
+    XItemSelectionModel_setModel(fresh, view->m_model);
+    XAbstractItemView_setSelectionModel(view, fresh);
+    XQ_CHECK(XAbstractItemView_selectionModel(view) == fresh);
+    XQ_CHECK_MSG(lw->m_selArmed == fresh,
+                 "换模型后桥簿记必须指向新模型（旧桥已拆、新桥已挂）");
+    XQ_CHECK_MSG(XItemSelectionModel_model(oldSm) == view->m_model,
+                 "旧的自建选择模型换挂后仍存活（仅拆桥，不析构）");
+    /* 旧模型上的改选不得再驱动本控件（旧桥已拆，Qt :813-823）。 */
+    g_lwSelChangedHits = 0;
+    XQ_REQUIRE(XItemSelectionModel_select(
+        oldSm, 2, 0, XItemSelectionModelSelectionFlag_ClearAndSelect));
+    XQ_EQ_I64(g_lwSelChangedHits, 0);
+
+    /* ③ 不调任何列表 API，直接经新模型改选 ⇒ 桥仍通（对照换前 1 次）。 */
+    g_lwSelChangedHits = 0;
+    XQ_REQUIRE(XItemSelectionModel_select(
+        fresh, 1, 0, XItemSelectionModelSelectionFlag_ClearAndSelect));
+    XQ_EQ_I64(g_lwSelChangedHits, 1);
+
+    /* ④ 当前项桥同样重挂：新模型 setCurrentIndex ⇒ currentRowChanged 1 次。 */
+    g_lwRowChangedHits = 0;
+    g_lwRowChangedRow = -1;
+    XItemSelectionModel_setCurrentIndex(
+        fresh, 2, 0, XItemSelectionModelSelectionFlag_NoUpdate);
+    XQ_EQ_I64(XListWidget_currentRow(lw), 2);
+    XQ_EQ_I64(g_lwRowChangedHits, 1);
+    XQ_EQ_I64(g_lwRowChangedRow, 2);
+
+    /* ⑤ 直接析构：旧的自建选择模型是视图子对象 ⇒ 随父释放；fresh 是
+     *    外部借用 ⇒ 视图不删。两者都不许在拆桥路径上 UAF（ASan 兜底，
+     *    〔2026-12-03 Qt 6.8 对齐〕换挂不再析构旧模型，旧桥已在第 ② 步
+     *    由覆写拆掉）。 */
+    XClassDelete((XClass*)lw);
+    /* 〔2026-11-27 view-base 所有权；2026-12-03 复核〕fresh 经
+     * setSelectionModel 传入 = **借用**（Qt qabstractitemview.cpp:782-786：
+     * 由应用删除）⇒ 视图析构不删，用例自删；否则每跑一遍漏一个
+     * XItemSelectionModel（该用例实测堆增 +2688 字节，含本控件为它登记的
+     * 信号连接）。 */
+    XClassDelete((XClass*)fresh);
+}
+
+/**
+ * @brief      排序后**选区与当前行随条目重排**（Qt 持久索引迁移口径）。
+ * @details    Qt：QListModel::sort 末尾 `changePersistentIndexList`
+ *             （qlistwidget.cpp:322）⇒ 选中的**还是同一个条目**（只是行号
+ *             变了）；当前索引同样迁移。Qt 的选择模型在 `_q_layoutChanged`
+ *             里**静默**重排（qitemselectionmodel.cpp:1005-1057 竖排提示
+ *             分支 mergeRowLengths）⇒ **排序不发选择信号**。
+ *             〔2026-11-21 修〕本库此前排序后**选区留在旧行号** ⇒ 选中的
+ *             变成了另一个条目（数据与选中错位，现场表现为"排序后高亮跑
+ *             到别的行上"）。
+ */
+XQ_TEST(XListWidget, sortRemapsSelectionAndCurrentRow)
+{
+    XListWidget* lw = XListWidget_create_ex(XCLASS_DEFAULT_MEMORY_TYPE,
+                                            NULL, 0);
+    XAbstractItemView* view;
+    XItemSelectionModel* sm;
+    XQ_REQUIRE(lw != NULL);
+    view = (XAbstractItemView*)&lw->m_base.m_base;
+    XListWidget_addItems(lw, (const char* const[]){ "b", "c", "a", NULL }, 3);
+    sm = XAbstractItemView_selectionModel(view);
+    XQ_REQUIRE(sm != NULL);
+
+    XObject_connect((XObject*)lw,
+                    XSignal(XListWidget_itemSelectionChanged_signal),
+                    (XObject*)lw, xqLw_selChangedSlot,
+                    XConnectionType_Direct);
+    XObject_connect((XObject*)lw,
+                    XSignal(XListWidget_currentRowChanged_signal),
+                    (XObject*)lw, xqLw_rowChangedSlot,
+                    XConnectionType_Direct);
+
+    /* 选中并设当前项为 "c"（原行号 1）。 */
+    XItemSelectionModel_setCurrentIndex(sm, 1, 0,
+                                        XItemSelectionModelSelectionFlag_NoUpdate);
+    XItemSelectionModel_select(sm, 1, 0,
+                               XItemSelectionModelSelectionFlag_ClearAndSelect);
+    XQ_EQ_I64(XListWidget_currentRow(lw), 1);
+    XQ_CHECK(XItemSelectionModel_isSelected(sm, 1, 0));
+
+    g_lwSelChangedHits = 0;
+    g_lwRowChangedHits = 0;
+    g_lwRowChangedRow = -1;
+
+    /* 升序排序：b,c,a → a,b,c ⇒ "c" 从行 1 移到行 2。 */
+    XListWidget_sortItems(lw, 0);
+    XQ_EQ_STR(XListWidget_item_2(lw, 0), "a");
+    XQ_EQ_STR(XListWidget_item_2(lw, 2), "c");
+    /* 选中的仍是 "c" 那一行（行号 2），不是旧行号 1。 */
+    XQ_CHECK(XItemSelectionModel_isSelected(sm, 2, 0));
+    XQ_CHECK(!XItemSelectionModel_isSelected(sm, 1, 0));
+    XQ_EQ_I64(XListWidget_currentRow(lw), 2);
+    /* 选择模型侧的当前索引同样迁移（Qt 由同一 changePersistentIndexList
+       一并迁移）。 */
+    {
+        int cr = -1;
+        int cc = -1;
+        XQ_CHECK(XItemSelectionModel_currentIndex(sm, &cr, &cc));
+        XQ_EQ_I64(cr, 2);
+    }
+    /* 排序**静默**（Qt 口径：_q_layoutChanged 不发选择信号）。 */
+    XQ_EQ_I64(g_lwSelChangedHits, 0);
+    XQ_EQ_I64(g_lwRowChangedHits, 0);
+
+    XClassDelete((XClass*)lw);
+}
+
+/**
+ * @brief      〔B 宿主消费 2026-12-03；语义翻正〕XListWidget 像 Qt
+ *             QListWidget 一样**消费** setFlow/setWrapping/setViewMode：
+ *             宿主几何跟段式布局引擎矩形表走，不再保持纵向槽位。
+ * @details    〔历史〕本用例原名 hostKeepsVerticalSlotGeometryUnderFlow，
+ *             锁的是「宿主早退、flow 不改变条目矩形」的旧边界（映射行）。
+ *             **Qt 6.8.0 实机探针订正**（/tmp/xlwprobe/probe.cpp，
+ *             2026-12-03）：QListWidget 继承 QListView 引擎——设
+ *             setFlow(LeftToRight)+setWrapping(true)+setViewMode(IconMode)
+ *             后 `visualItemRect` 为 x=0/18/36、y=0（横向排布），
+ *             `itemAt(99,30)==nullptr`（命中按 x 域判定）。qlistwidget.cpp
+ *             :1595-1599 visualItemRect 原文转发 visualRect(index)、
+ *             :1574-1580 itemAt 原文转发 indexAt(p)——宿主零覆写。
+ *             **本库落地**：XListView 的 xlv_engineEnabled 放行 XListWidget
+ *             （虚表指针分型；XComboPopupView 仍留纵向槽位），
+ *             XListWidget_visualItemRect/indexAt/编辑器几何全走同一矩形表。
+ *             故本锁翻正：默认 TTB 逐位不变（零漂移），flow/wrapping/
+ *             IconMode 后横向排布 + x 域命中。用例名保留以维持矩阵/台账
+ *             引用可解析（语义以本注为准）。
+ */
+XQ_TEST(XListWidget, hostKeepsVerticalSlotGeometryUnderFlow)
+{
+    XListWidget* lw = XListWidget_create_ex(XCLASS_DEFAULT_MEMORY_TYPE,
+                                            NULL, 0);
+    XRect before[3];
+    XRect after[3];
+    int i;
+    int row = -9;
+    int col = -9;
+    XQ_REQUIRE(lw != NULL);
+    XListWidget_addItems(lw, (const char* const[]){ "r0", "r1", "r2", NULL },
+                         3);
+    XWidget_resize((XWidget*)lw, 160, 120);
+    /* ① 默认 ListMode/TopToBottom 逐位等同旧纵向槽位（零漂移）。 */
+    for (i = 0; i < 3; ++i) {
+        before[i] = XListWidget_visualItemRect(lw, i);
+        XQ_EQ_I64(before[i].x, 0);
+        XQ_EQ_I64(before[i].y, 24 * i);
+        XQ_EQ_I64(before[i].width, 160);
+        XQ_EQ_I64(before[i].height, 24);
+    }
+
+    /* 把引擎相关属性全打开（与 Qt6.8 探针相同的三连设置）。 */
+    XListView_setFlow(&lw->m_base, XListViewFlow_LeftToRight);
+    XListView_setWrapping(&lw->m_base, true);
+    XListView_setViewMode(&lw->m_base, XListViewViewMode_IconMode);
+
+    /* ② 宿主几何随引擎翻正：横向排布（y 归零、x 依次递增、宽=测量宽），
+     *    与 Qt 探针 x=0/18/36、y=0 同形状（本库文本测宽 23px 故步进 23）。 */
+    for (i = 0; i < 3; ++i) {
+        after[i] = XListWidget_visualItemRect(lw, i);
+        XQ_EQ_I64(after[i].y, 0);
+        XQ_EQ_I64(after[i].height, 24);
+        XQ_CHECK(after[i].width > 0 && after[i].width < 160);
+        XQ_EQ_I64(after[i].x, (i == 0) ? 0 : after[i - 1].x + after[i - 1].width);
+    }
+    /* 基类 visualRect（命中/编辑器摆放走它）与宿主矩形同一口径。 */
+    {
+        XRect r = XListView_visualRect(&lw->m_base, 1);
+        XQ_EQ_I64(r.x, after[1].x);
+        XQ_EQ_I64(r.y, 0);
+        XQ_EQ_I64(r.width, after[1].width);
+        XQ_EQ_I64(r.height, 24);
+    }
+    /* ③ 命中按引擎矩形 2D 包含（Qt 探针 itemAt(99,30)==nullptr 同款）：
+     *    越界 x 现在被拦（不再是历史「x 忽略」），落条目内的点击命中。 */
+    XQ_CHECK(!XAbstractItemView_indexAt_base(&lw->m_base.m_base, 999, 10,
+                                             &row, &col));
+    XQ_CHECK(XAbstractItemView_indexAt_base(&lw->m_base.m_base,
+                                            after[1].x + 2, 10,
+                                            &row, &col));
+    XQ_EQ_I64(row, 1);
 
     XClassDelete((XClass*)lw);
 }

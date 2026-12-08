@@ -1266,6 +1266,19 @@ bool XGraphicsEffect_drawWidget(XGraphicsEffect* self, XWidget* widget,
     ctx.m_sourceBounds.y = 0.0f;
     ctx.m_sourceBounds.width = (float)widgetRect.width;
     ctx.m_sourceBounds.height = (float)widgetRect.height;
+    /* [fxhints 2026-11-17 / W4 补口] 控件源继承宿主控件的绘制提示：
+     * ctx->m_renderHints = XWidget_paintHints(widget)（0=不干预 ⇒ 旧行为
+     * 逐位不变）。Qt 侧同口径的原文只在图形项路径
+     * （qgraphicsitem.cpp:11114 `pixmapPainter.setRenderHints(info ?
+     * info->painter->renderHints() : QPainter::TextAntialiasing)`）：源位图
+     * 必须用源自身绘制时的 hint 集合渲染。控件源在 Qt 走
+     * QWidgetEffectSourcePrivate::pixmap（qwidget.cpp:5831-5867）→
+     * m_widget->render(...)，同属"源自身绘制器提示"语义；Qt 无 QWidget 级
+     * renderHints（qwidget.h 无该接口），XGui 以 XWidget 的控件级镜像承载
+     * 该事实（XWidget.h「绘制渲染提示」段取证）。图形项源路径
+     * （XGraphicsScene_render → ctx.m_renderHints = 外层 painter hints）
+     * 保持现状，不在此覆盖。 */
+    ctx.m_renderHints = XWidget_paintHints(widget);
     /* 对标 QGraphicsEffect::draw 虚调用：交由派生效果完成像素处理。
        派发段（表面裁剪解除 + m_drawCtx 挂摘）收敛在 drawToContext，
        与场景渲染路径共用同一套语义。 */

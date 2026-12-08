@@ -19,11 +19,22 @@
 
 #include "XAlgorithm.h"
 #include "XWidget_Protected.h"
+#include "XApplication.h"     /* XApplication_startDragDistance（拖动阈值）。 */
+#if XMAINWINDOW_ON
+#include "XMainWindow.h"      /* 浮动/归位换父后的宿主重排。 */
+#include "XMainWindow_Protected.h" /* XMainWindow_updateDockLayout。 */
+#endif
 
 #if XWIDGET_ON && XACTION_ON && XTOOLBUTTON_ON && XTOOLBAR_ON
 
 /* 动作所有权判定（复扫 R-19；定义见「动作与控件管理」节）。 */
 static bool xtb_ownsAction(const XToolBar* self, const XAction* action);
+
+/* 拖动体系内部函数（B8；定义见「事件处理」节）。 */
+static bool xtb_handleDragPress(XToolBar* bar, XEvent* event);
+static bool xtb_handleDragMove(XToolBar* bar, XEvent* event);
+static bool xtb_handleDragRelease(XToolBar* bar, XEvent* event);
+static void xtb_cancelDrag(XToolBar* bar);
 
 /* ==================== 内部桥接（per-action 转发） ==================== */
 
@@ -134,38 +145,176 @@ static void xtb_bridgeHoveredSlot(XObject* receiver, XVarList* args)
                    bridge->m_action);
 }
 
-/* ==================== 内部排布（水平/垂直单行均分） ==================== */
+/* ==================== 内部排布（横排/竖排；条目长度取内在尺寸） ==================== */
+
+/** @brief 工具栏交叉轴（垂直于主轴）的可用长度（像素）。
+ *  @details 交叉可用长 = 交叉尺寸 - 6（历史口径：条目在交叉轴上留白
+ *           合计 6px；保持与既有几何逐值一致，附属控件的落位不受本轮
+ *           排布改动影响）。交叉尺寸过小时回落 20（历史兜底值）。 */
+static int xtb_crossAvail(int cross)
+{
+    if (cross > 6) return cross - 6;
+    return 20;
+}
+
+/** @brief 工具栏把手占用的主轴长度（像素；不可拖时为 0）。
+ *  @details 对标 Qt QToolBarLayout 的 handleExtent（qtoolbarlayout.cpp:
+ *           234-235/415-416/561-562）：
+ *           `const int handleExtent = movable()
+ *               ? style->pixelMetric(QStyle::PM_ToolBarHandleExtent,
+ *                 &opt, tb) : 0;`
+ *           —— movable=false 时**把手空间收缩为 0**，条目起点、sizeHint
+ *           主轴长度与既有条目几何随之重算（xtb_relayout/
+ *           xtb_actionRectAt/xtb_actionAt/xtb_refreshSizeHint 四处消费，
+ *           不是只翻状态位）。
+ *           movable() 的 Qt 口径是 `tb->isMovable() && 父是 QMainWindow`
+ *           （qtoolbarlayout.cpp:212-219）——浮动工具栏与未挂到主窗的
+ *           工具栏**都不占把手空间**（Qt 探针：独立工具栏 movable=true
+ *           但 QToolBarLayout::movable()==false）。X 同口径：父控件为
+ *           XMainWindow 才给把手空间。度量取 PM_ToolBarHandleExtent
+ *           （公共风格 8，qcommonstyle.cpp:4681-4683 `dpiScaled(8)`；
+ *           样式无该度量回落 8）。 */
+static int xtb_handleExtent(const XToolBar* bar)
+{
+    int metric = 8;
+#if XMAINWINDOW_ON
+    XWidget* parent;
+#endif
+    if (!bar || !bar->m_movable) return 0;
+#if XMAINWINDOW_ON
+    parent = XWidget_parentWidget((const XWidget*)bar);
+    /* 宿主判定按 qobject_cast 语义（XObject_isA_class 沿父链比对类表
+     * 指针，XObject.h:287-293；同款先例 XTabBar.c/XDialogButtonBox.c）：
+     * 派生主窗命中（Qt 的 qobject_cast<QMainWindow*> 同语义，
+     * qtoolbarlayout.cpp:217-218）；旧的全等判据漏派生宿主。 */
+    if (!parent ||
+        !XObject_isA_class((XObject*)parent, XMainWindow_class_init()))
+        return 0;
+#else
+    /* 无主窗模块 ⇒ 恒无 QMainWindow 父 ⇒ Qt movable() 恒 false ⇒ 0。 */
+    return 0;
+#endif
+#if XSTYLE_ON
+    metric = XStyle_pixelMetric_base(XWidget_style((XWidget*)bar),
+                                     XStylePM_ToolBarHandleExtent, NULL);
+    if (metric <= 0) metric = 8;
+#endif
+    return metric;
+}
+
+/**
+ * @brief      取工具栏第 index 项的（主轴长度, 交叉轴长度）。
+ * @details    **排布与几何查询的唯一口径**（xtb_relayout 与
+ *             xtb_actionRectAt 共用，避免两把尺导致 actionGeometry 与
+ *             按钮实几何错位——XToolBar.c 竖排旧缺陷即此根因）。
+ *             口径：
+ *             - 附加控件（addWidget/insertWidget 登记）：沿用历史口径
+ *               ——主轴长度取控件自身宽度、竖排不换轴（控件保持自身
+ *               (ww,wh) 原尺寸落位，只排位置）；
+ *             - 工具按钮：**主轴长度取按钮内在尺寸 sizeHint**
+ *               （XToolButton 的 sizeHint 由图标尺寸驱动：
+ *               IconOnly 下 = 图标尺寸 + 两侧留白 8px，与 Qt 探针实测
+ *               一致——24px 图标 ⇒ 按钮 32 宽，见 qtoolbutton.cpp:333-336
+ *               与本机 Qt 6.8 探针 button sizeHint=32x31），交叉轴长度
+ *               取 sizeHint 高并**不超过**工具栏交叉可用长度（不溢出）。
+ *               对标 Qt：QToolBarLayout::layoutActions 按 item sizeHint
+ *               定行高与条目几何（qtoolbarlayout.cpp:460/463/508，入口
+ *               setGeometry→layoutActions 见 346/365）。
+ * @param      bar 目标工具栏；可为 NULL。
+ * @param      index 条目下标（对 m_buttons/m_widgets 平行数组）。
+ * @param      outMain 输出主轴长度；不可为 NULL。
+ * @param      outCross 输出交叉轴长度；不可为 NULL。
+ */
+static void xtb_itemExtents(const XToolBar* bar, int64_t index,
+                            int* outMain, int* outCross)
+{
+    XWidget* wid = NULL;
+    XToolButton** btn = NULL;
+    XSize hint;
+    int horiz;
+    int cross;
+    int main = 48;
+    int crossLen = 20;
+    if (!outMain || !outCross) return;
+    *outMain = main;
+    *outCross = crossLen;
+    if (!bar) return;
+    horiz = bar->m_orientation != 2;
+    cross = horiz ? XWidget_height((XWidget*)bar)
+                  : XWidget_width((XWidget*)bar);
+    if (bar->m_widgets && index < (int64_t)XVector_size_base(
+                              (const XContainer*)bar->m_widgets))
+        wid = *(XWidget**)XVector_at_base((const XContainer*)bar->m_widgets,
+                                          index);
+    if (wid) {
+        /* 附加控件：主轴长度取控件自身宽度（历史口径，竖排同样按宽度
+           排布、不换轴）；交叉轴横排用工具栏交叉可用长度、竖排用控件
+           自身高度（与 xtb_relayout 历史行为逐值一致）。 */
+        main = XWidget_width(wid);
+        if (horiz)
+            crossLen = xtb_crossAvail(cross);
+        else
+            crossLen = XWidget_height(wid);
+        *outMain = main;
+        *outCross = crossLen;
+        return;
+    }
+    if (!bar->m_buttons) return;
+    btn = (XToolButton**)XVector_at_base(bar->m_buttons, index);
+    if (!btn || !*btn) return;
+    /* 工具按钮：内在尺寸（sizeHint）——随图标尺寸变化（iconSize 真消费）。 */
+    hint = XWidget_sizeHint_base((XWidget*)*btn);
+    if (horiz) {
+        main = hint.width > 0 ? hint.width : 48;
+        crossLen = hint.height > 0 ? hint.height : 20;
+        if (crossLen > xtb_crossAvail(cross)) crossLen = xtb_crossAvail(cross);
+    } else {
+        main = hint.height > 0 ? hint.height : 48;
+        crossLen = hint.width > 0 ? hint.width : 20;
+        if (crossLen > xtb_crossAvail(cross)) crossLen = xtb_crossAvail(cross);
+    }
+    *outMain = main;
+    *outCross = crossLen;
+}
 
 static void xtb_relayout(XToolBar* bar)
 {
     int64_t i;
     int64_t n;
-    int w = XWidget_width((XWidget*)bar);
-    int h = XWidget_height((XWidget*)bar);
     int horiz = bar->m_orientation != 2;
-    int extent = horiz ? w : h;
-    int cross = horiz ? h : w;
-    int bw = 48;
-    int bh = cross > 6 ? cross - 6 : 20;
+    int ext;
     int x = 2;
     int y = 2;
     if (!bar || !bar->m_buttons) return;
+    /* 把手空间真消费（对标 Qt QToolBarLayout::layoutActions 的
+     * `rpick(o, pos) = margins + handleExtent + a[j].pos`，
+     * qtoolbarlayout.cpp:495）：条目主轴起点 = 留白 2 + 把手长度；
+     * movable=false（或浮动/未挂主窗）时把手长度 0 ⇒ 起点回到 2
+     * （把手空间收缩，条目整体前移）。交叉轴不动（Qt 只加主轴）。 */
+    ext = xtb_handleExtent(bar);
+    if (horiz)
+        x += ext;
+    else
+        y += ext;
     n = XVector_size_base((const XContainer*)bar->m_buttons);
-    if (horiz && bw < 4) return;
     for (i = 0; i < n; ++i) {
         XWidget* wid = NULL;
         XToolButton** btn;
         XRect r;
+        int main = 48;
+        int cross = 20;
         if (bar->m_widgets && i < (int64_t)XVector_size_base(
                                   (const XContainer*)bar->m_widgets))
             wid = *(XWidget**)XVector_at_base(
                       (const XContainer*)bar->m_widgets, i);
+        xtb_itemExtents(bar, i, &main, &cross);
         if (wid) {
             int ww = XWidget_width(wid);
             int wh = XWidget_height(wid);
-            /* 无反馈铁律（对标 Qt QToolBarLayout::setGeometry）：条目主轴
-             * 长度必须取自控件**内在尺寸**（Qt 取 sizeHint，
-             * qtoolbarlayout.cpp:283/460/498），写回的矩形不得改写该
+            /* 无反馈铁律（对标 Qt QToolBarLayout::layoutActions）：条目主轴
+             * 长度必须取自控件**内在尺寸**（Qt 取 item sizeHint，
+             * qtoolbarlayout.cpp:460/463/508，入口 setGeometry→layoutActions
+             * 见 346/365），写回的矩形不得改写该
              * 来源。竖排分支旧写法把交叉尺寸 bh 写进控件宽度
              * （(y,x,bh,ww)）⇒ 下一次排布/actionGeometry 再读同一宽度时
              * 读到的是上次写的 bh——横竖来回翻转后按钮位置与
@@ -173,7 +322,7 @@ static void xtb_relayout(XToolBar* bar)
              * geo.y=40 vs btnGeo.y=240 的根因）。故竖排按控件自身
              * (ww,wh) 原尺寸落位，只排位置不换轴。 */
             if (horiz)
-                XRect_init(&r, x, y, ww, bh);
+                XRect_init(&r, x, y, ww, cross);
             else
                 XRect_init(&r, y, x, ww, wh);
             XWidget_setGeometryRect(wid, &r);
@@ -183,13 +332,370 @@ static void xtb_relayout(XToolBar* bar)
         btn = (XToolButton**)XVector_at_base(bar->m_buttons, i);
         if (!btn || !*btn) continue;
         if (horiz)
-            XRect_init(&r, x, y, bw, bh);
+            XRect_init(&r, x, y, main, cross);
         else
-            XRect_init(&r, y, x, bh, bw);
+            XRect_init(&r, y, x, cross, main);
         XWidget_setGeometryRect((XWidget*)*btn, &r);
-        x += bw + 4;
+        x += main + 4;
     }
-    (void)extent;
+}
+
+/**
+ * @brief      按当前图标尺寸刷新工具栏自身的尺寸提示。
+ * @details    高度随图标高增长：行高 = max(30, 图标高 + 6)（6px 为交叉
+ *             轴留白，与 xtb_crossAvail 的口径同源⇒图标恰好放得下）；
+ *             宽度维持历史值 200。**为什么要有**：XMainWindow 的工具栏
+ *             行高取工具栏自身的 sizeHint（不写死），图标变大时行高随
+ *             之增长，否则大图标会被行高裁掉。对标 Qt：QToolBar 的
+ *             sizeHint 随 iconSize 变化（本机 Qt 6.8 探针：24px 图标
+ *             ⇒ 工具栏 sizeHint 40x39）。
+ * @param      bar 目标工具栏；可为 NULL。
+ */
+static void xtb_refreshSizeHint(XToolBar* bar)
+{
+    XSize hint;
+    int h;
+    int ext;
+    int horiz;
+    if (!bar) return;
+    h = (int)bar->m_iconHeight + 6;
+    if (h < 30) h = 30;
+    /* 对标 Qt QToolBarLayout::updateGeomArray 的 `rpick(o, that->hint) +=
+     * handleExtent`（qtoolbarlayout.cpp:302）：sizeHint 主轴长度含把手
+     * 空间——movable=false 时收缩回净内容长度（横排=宽、竖排=高）；
+     * 交叉轴不含（Qt 只加主轴）。 */
+    ext = xtb_handleExtent(bar);
+    horiz = bar->m_orientation != 2;
+    if (horiz)
+        XSize_init(&hint, 200 + ext, h);
+    else
+        XSize_init(&hint, 200, h + ext);
+    XWidget_setSizeHint((XWidget*)bar, &hint);
+    /* [minimumSizeHint 补齐 2026-10-27 框架对齐] minimumSizeHint 不低于
+     * sizeHint：布局竖排收缩有真实下界，此前 min=0 控件可被压塌至
+     * 不可见。 */
+    XWidget_setMinimumSizeHint((XWidget*)bar, &hint);
+    /* 尺寸提示变更即失效几何（框架惯例：改完 sizeHint 调
+     * XWidget_updateGeometry 让父布局重测，XLabel.c:3255-3258 同款）——
+     * 否则放在普通布局里的工具栏改图标尺寸后，父布局不会重测、行高不
+     * 随之增长。主窗口路径另有 iconSizeChanged 槽补 xmw_layout。 */
+    XWidget_updateGeometry((XWidget*)bar);
+}
+
+/**
+ * @brief      同步浮动态；状态真实变化时发 topLevelChanged。
+ * @details    浮动口径 = isWindow()（Qt qtoolbar.cpp:599-602）；基准位
+ *             m_lastFloating 在构造时按当时的 isWindow 初始化。
+ *             换父（XEVENT_TYPE_PARENT_CHANGE）是框架内唯一能改变该
+ *             状态的路径——主窗口挂载工具栏即换父（顶层窗口 ⇒ 子控件），
+ *             触发 topLevelChanged(false)（Qt 在拖出/拖回时发同一信号，
+ *             qtoolbar.cpp:126-142）。
+ * @param      bar 目标工具栏；可为 NULL。
+ */
+static void xtb_syncFloatingState(XToolBar* bar)
+{
+    bool floating;
+    if (!bar) return;
+    floating = XWidget_isWindow((XWidget*)bar) ? true : false;
+    if (floating == (bar->m_lastFloating ? true : false)) return;
+    bar->m_lastFloating = floating ? 1u : 0u;
+    XToolBar_topLevelChanged_signal(bar, floating);
+}
+
+/* ==================== 拖动 / 浮动体系（B8） ==================== */
+
+/** @brief 宿主销毁槽：宿主（主窗或任意父容器）释放时摘除回链（XDockWidget
+ *  的 xdw_hostDestroyedSlot 同款，XDockWidget.c:2029-2034；对标 Qt 的
+ *  QPointer 防悬空语义——浮动工具栏已脱离宿主控件树，宿主析构必须
+ *  显式摘链，否则重新按下把手时解引用已释放的宿主）。
+ *  [FIX-UAF 2026-12-05] 建链面从 setDockHost（主窗）扩到任意 parent：
+ *  XToolBar_init 对构造 parent、VX_toolBar_event 的 PARENT_CHANGE 分支
+ *  对后续换父各建一次监听（普通容器如 demo 的 mbPage 无 setDockHost）。
+ *  [SP-08 复核修复] 除 m_dockHost 外**同时摘 m_dragHost**：起拖时
+ *  m_dragHost 快照宿主（:543），浮出后宿主析构只清 m_dockHost ⇒ 后续
+ *  move/release 仍以 m_dragHost 调 XObject_isA_class 解引用已释放宿主
+ *  （UAF，XObject.c:1997-2012 读对象 vtable）。Qt 侧 endDrag 每次按
+ *  q->parentWidget() **现取**宿主（qtoolbar.cpp:213-216），不缓存裸
+ *  指针；本库以 destroyed 信号摘链等价 QPointer 语义。 */
+static void xtb_hostDestroyedSlot(XObject* receiver, XVarList* args)
+{
+    XToolBar* bar = (XToolBar*)receiver;
+    const XObject* destroyed = NULL;
+    if (!bar) return;
+    if (args) {
+        XVarList_args_1(args, XObject*, obj);
+        destroyed = obj;
+    }
+    /* 两个借用回链**各自按来源摘**（[FIX-UAF 2026-12-05]）：父容器监听
+     * 已从 setDockHost 专用扩到任意 parent 变化，m_dragHost 快照的宿主
+     * 与 m_dockHost 当前登记的宿主可能不是同一个（拖动中程序化换父）；
+     * 无条件清 m_dockHost 会把仍存活的新宿主误摘。参数缺失（OOM 退化
+     * 路径）时保守两字段一并清空——同源，清空不会误伤。 */
+    if (!destroyed || (const XObject*)bar->m_dockHost == destroyed)
+        bar->m_dockHost = NULL;
+    if (!destroyed || (const XObject*)bar->m_dragHost == destroyed)
+        bar->m_dragHost = NULL;
+}
+/*
+ * 对标 Qt 6.8 QToolBar 的用户拖动路径（qtoolbar.cpp:145-369）：
+ *   - mousePressEvent：只有命中工具栏把手（SE_ToolBarHandle）且左键且
+ *     movable 才 initDrag（262-266）；
+ *   - mouseMoveEvent：越过 startDragDistance 且是停靠态（!isWindow）
+ *     时 startDrag——沿主轴在宿主内移动（moving），或脱靠成浮动拖动
+ *     （dragging，qtoolbar.cpp:316-326）；
+ *   - mouseReleaseEvent：endDrag——能重新 plug 则归位，否则 isFloatable
+ *     时保持浮动（qtoolbar.cpp:208-233）。
+ * X 侧复用既有原语，不自造窗口管理：
+ *   - 顶层化 / 归位：XWidget_setParent(NULL, Tool 标志) /
+ *     XWidget_setParent(host, Widget)（与 XDockWidget 同款，见
+ *     xdw_setFloatingImpl，XDockWidget.c:1698-1788）；
+ *   - 宿主重排：XMainWindow_updateDockLayout（XMainWindow_Protected.h）；
+ *   - 浮动态发射：仍集中在 xtb_syncFloatingState 的换父事件里，
+ *     本路径换父即触发，**不重复发射** topLevelChanged。
+ * 差异（如实登记）：X 无 QMainWindowLayout 的 unplug/plug/hover 橡皮筋
+ * 与平台拖拽（QToolBarPrivate::startDrag 的 performPlatformWidgetDrag），
+ * 故“归位”落到原登记停靠区的重排，而非按释放点三分分区重选新停靠区。
+ * 默认零漂移：仅把手区按下 + 越阈值 + 左键才进入拖动，普通按钮点击、
+ * demo 与既有用例几何不变。
+ */
+
+/** @brief 取指针全局坐标；程序合成事件无全局坐标时按局部折算（同
+ *  XDockWidget 的 xdw_pointerGlobal 口径）。 */
+static XPoint xtb_pointerGlobal(const XToolBar* bar, const XMouseEvent* me,
+                                const XPoint* local)
+{
+    XPoint g = XMouseEvent_globalPosition(me);
+    if (g.x == 0 && g.y == 0)
+        g = XWidget_mapToGlobal((const XWidget*)bar, local);
+    return g;
+}
+
+/** @brief 工具栏把手矩形（对标 QToolBarPrivate::mousePressEvent 的
+ *  subElementRect(SE_ToolBarHandle)，qtoolbar.cpp:238-240）。X 公共风格
+ *  返回宽 3、高=工具栏高的最左条（XCommonStyle.c:4794-4797）。 */
+static XRect xtb_handleRect(const XToolBar* bar)
+{
+    XStyleOption opt;
+    XRect r;
+    XStyle* style;
+    XRect_init(&r, 0, 0, 0, 0);
+    if (!bar) return r;
+    style = XWidget_style((const XWidget*)bar);
+    if (!style) {
+        int h = XWidget_height((const XWidget*)bar);
+        XRect_init(&r, 0, 0, 3, h > 0 ? h : 1);
+        return r;
+    }
+    XStyleOption_init(&opt, XStyleOptionType_ToolBar);
+    {
+        XRect full;
+        XRect_init(&full, 0, 0, XWidget_width((const XWidget*)bar),
+                   XWidget_height((const XWidget*)bar));
+        opt.m_rect = full;
+    }
+    return XStyle_subElementRect_base(style, XStyleSE_ToolBarHandle, &opt,
+                                      (const XWidget*)bar);
+}
+
+/** @brief 终止拖动并释放鼠标抓取（对标 QToolBarPrivate::endDrag 的
+ *  releaseMouse，qtoolbar.cpp:213）。 */
+static void xtb_cancelDrag(XToolBar* bar)
+{
+    if (!bar) return;
+    if (!bar->m_dragging) return;
+    bar->m_dragging = false;
+    bar->m_dragHost = NULL;
+    XWidget_releaseMouse((XWidget*)bar);
+}
+
+/**
+ * @brief 按下：命中把手 + 左键 + movable 才起拖（对标 qtoolbar.cpp:235-267）。
+ * @details `if (!layout->movable()) return;`（262-263）由 m_movable 消费；
+ *          浮动态（顶层）工具栏的把手同样可起拖（Qt 浮窗把手拖动重停靠），
+ *          但 X 无平台拖拽，故浮窗跟随由 move 路径承载，按下只记起点。
+ */
+static bool xtb_handleDragPress(XToolBar* bar, XEvent* event)
+{
+    XMouseEvent* me;
+    XPoint pos;
+    XRect handle;
+    XWidget* host;
+    if (!bar || !event || XEvent_type(event) != XEVENT_TYPE_MOUSE_BUTTON_PRESS)
+        return false;
+    me = (XMouseEvent*)event;
+    if (XMouseEvent_button(me) != XMouseButton_LeftButton) return false;
+    /* movable 真消费：false 时拒绝起拖（Qt qtoolbar.cpp:262-263）。 */
+    if (!bar->m_movable) return false;
+    pos = XMouseEvent_position(me);
+    handle = xtb_handleRect(bar);
+    if (pos.x < handle.x || pos.x >= handle.x + handle.width ||
+        pos.y < handle.y || pos.y >= handle.y + handle.height)
+        return false;
+    /* 记录起点与抓取偏移（对标 DragState::pressPos）。 */
+    host = XWidget_parentWidget((XWidget*)bar);
+    if (!host)
+        host = bar->m_dockHost; /* 浮动态（parent==NULL）：登记宿主回链
+                                   找回宿主——否则再拖永远无法归位（Qt
+                                   浮动 QToolBar 拖动仍断言有 QMainWindow
+                                   宿主，qtoolbar.cpp:151-154）。宿主若
+                                   已析构，回链经 destroyed 信号已摘成
+                                   NULL ⇒ 保持浮动，不悬垂。 */
+    bar->m_dragPressPos = pos;
+    bar->m_dragPressGlobal = xtb_pointerGlobal(bar, me, &pos);
+    {
+        XPoint zero;
+        XPoint_init(&zero, 0, 0);
+        bar->m_dragOriginGlobal = XWidget_mapToGlobal((XWidget*)bar, &zero);
+    }
+    bar->m_dragHost = host;
+    bar->m_dragging = true;
+    XWidget_grabMouse((XWidget*)bar);
+    XEvent_accept(event);
+    return true;
+}
+
+/**
+ * @brief 移动：越过 startDragDistance 后按浮/停两态跟指（对标
+ *  qtoolbar.cpp:293-369）。
+ * @details 停靠态（!isWindow）时按 floatable 决定能否脱靠顶层化：
+ *  floatable=false ⇒ 拒绝浮出，只在宿主内沿主轴移动（Qt 的 moving 分支
+ *  在 qtoolbar.cpp:319-321/344-367）；floatable=true ⇒ 顶层化并跟指。
+ *  顶层化复用 XWidget_setParent(NULL, Tool|Frameless)，归位由释放点决定。
+ */
+static bool xtb_handleDragMove(XToolBar* bar, XEvent* event)
+{
+    XMouseEvent* me;
+    XPoint g;
+    XPoint org;
+    int dist;
+    int dx;
+    int dy;
+    int w;
+    int h;
+    if (!bar || !event || XEvent_type(event) != XEVENT_TYPE_MOUSE_MOVE)
+        return false;
+    if (!bar->m_dragging) return false;
+    /* 注意：浮动态工具栏已是顶层窗（parent==NULL），不能用「当前 parent
+     * 为空」判宿主丢失——起拖时快照的 m_dragHost 才是宿主凭据（下方
+     * 顶层化分支与重排用它）。 */
+    me = (XMouseEvent*)event;
+    {
+        XPoint pos = XMouseEvent_position(me);
+        g = xtb_pointerGlobal(bar, me, &pos);
+    }
+    dist = (int)(g.x - bar->m_dragPressGlobal.x);
+    if (dist < 0) dist = -dist;
+    {
+        int dy0 = (int)(g.y - bar->m_dragPressGlobal.y);
+        if (dy0 < 0) dy0 = -dy0;
+        dist += dy0; /* manhattanLength（对标 qtoolbar.cpp:317）。 */
+    }
+    if (dist <= XApplication_startDragDistance()) {
+        XEvent_accept(event);
+        return true; /* 未越阈值，保持等待。 */
+    }
+    org = bar->m_dragOriginGlobal;
+    dx = (int)(g.x - org.x);
+    dy = (int)(g.y - org.y);
+    w = XWidget_width((XWidget*)bar);
+    h = XWidget_height((XWidget*)bar);
+    if (!XWidget_isWindow((XWidget*)bar)) {
+        /* 停靠态：floatable 真消费——false 时拒绝浮出，只在宿主内跟指
+         * （对标 qtoolbar.cpp:225-227 的 revert 分支：不可浮动即留停靠）。 */
+        if (!bar->m_floatable) {
+            XEvent_accept(event);
+            return true;
+        }
+        /* 顶层化：复用 XWidget_setParent(NULL, Tool|Frameless)，与
+         * XDockWidget 拖出同款（xdw_setFloatingImpl，XDockWidget.c:1713-1742），
+         * 换父事件里 xtb_syncFloatingState 自动发 topLevelChanged(true)。 */
+        XWidget_setParent((XWidget*)bar, NULL,
+                          (XWidgetFlags)(XWindowType_Tool |
+                                         XWindowType_FramelessWindowHint));
+        XWidget_setGeometry((XWidget*)bar, org.x + dx, org.y + dy, w, h);
+        XWidget_show((XWidget*)bar);
+        XWidget_raise((XWidget*)bar);
+        XWidget_activateWindow((XWidget*)bar);
+        if (bar->m_dragHost &&
+            XObject_isA_class((XObject*)bar->m_dragHost,
+                              XMainWindow_class_init()))
+            XMainWindow_updateDockLayout((XMainWindow*)bar->m_dragHost);
+    } else {
+        /* 浮动态：纯跟指移动（对标 qtoolbar.cpp:333-343 的 q->move(pos)）。 */
+        XWidget_move((XWidget*)bar, org.x + dx, org.y + dy);
+    }
+    XEvent_accept(event);
+    return true;
+}
+
+/**
+ * @brief 释放：收口拖动；浮动态按落点分区归位（对标 qtoolbar.cpp:269-291
+ *  endDrag 的 plug/isFloatable 两分支）。
+ * @details 宿主是 XMainWindow 时走 XMainWindow_plugToolBarAt——拖拽落点
+ *  处真实校验 allowedAreas（对标 QMainWindowLayout::hover 的
+ *  `allowed = tb->isAreaAllowed(toToolBarArea(path.at(1)))`，
+ *  qmainwindowlayout.cpp:3121-3127）：
+ *  - 落点区在 allowedAreas 内 ⇒ plug 成功归位；
+ *  - 落点区**不被允许**或落点在中央带（Qt 无 gap 路径）⇒ plug 失败 ⇒
+ *    **弹回/拒绝**：工具栏保持浮动（Qt 的 `if (!layout->plug(...)) {
+ *    if (isFloatable) { restore(); setWindowState(true); } }`，
+ *    qtoolbar.cpp:219-227——非法落点不吞，浮出态保留给用户再拖）。
+ *  非 XMainWindow 宿主保留旧「释放点在宿主内即归位」口径；floatable=false
+ *  则即便拖出也从未顶层化，仍是宿主子控件，无需归位。
+ */
+static bool xtb_handleDragRelease(XToolBar* bar, XEvent* event)
+{
+    XWidget* host;
+    XMouseEvent* me;
+    XPoint g;
+    XPoint local;
+    XRect r;
+    if (!bar || !event) return false;
+    if (XEvent_type(event) != XEVENT_TYPE_MOUSE_BUTTON_RELEASE)
+        return false;
+    if (!bar->m_dragging) return false;
+    host = bar->m_dragHost;
+    /* 顶层态 + 有宿主：按落点分区决定归位/弹回。 */
+    if (host && XWidget_isWindow((XWidget*)bar)) {
+        me = (XMouseEvent*)event;
+        {
+            XPoint pos = XMouseEvent_position(me);
+            g = xtb_pointerGlobal(bar, me, &pos);
+        }
+#if XMAINWINDOW_ON
+        /* qobject_cast 语义判宿主（XObject_isA_class）：派生主窗走
+         * plug 分支（落点分区 + allowedAreas 校验），不落「矩形内即
+         * 归位」旧路（Qt endDrag isFloatable 分支同语义）。 */
+        if (XObject_isA_class((XObject*)host, XMainWindow_class_init())) {
+            /* plug 失败（中央带无落点/落点区不被 allowedAreas 允许）⇒
+             * 保持浮动，不吞落点（Qt endDrag isFloatable 分支）。 */
+            if (XMainWindow_plugToolBarAt((XMainWindow*)host,
+                                          (XWidget*)bar, &g)) {
+                xtb_cancelDrag(bar);
+                XEvent_accept(event);
+                return true;
+            }
+        } else
+#endif
+        {
+            local = XWidget_mapFromGlobal(host, &g);
+            r = XWidget_rect(host);
+            if (local.x >= 0 && local.x < r.width &&
+                local.y >= 0 && local.y < r.height) {
+                /* 归位：换父回宿主（isWindow→false，换父事件发
+                 * topLevelChanged(false)），交主窗重排。 */
+                XWidget_setParent((XWidget*)bar, host,
+                                  (XWidgetFlags)XWindowType_Widget);
+                XWidget_show((XWidget*)bar);
+                if (XObject_isA_class((XObject*)host,
+                                      XMainWindow_class_init()))
+                    XMainWindow_updateDockLayout((XMainWindow*)host);
+            }
+        }
+    }
+    xtb_cancelDrag(bar);
+    XEvent_accept(event);
+    return true;
 }
 
 /* ==================== 事件处理 ==================== */
@@ -198,6 +704,86 @@ static void VX_toolBar_resizeEvent(XWidget* self, XEvent* event)
 {
     (void)event;
     xtb_relayout((XToolBar*)self);
+}
+
+/* 鼠标三槽（B8 拖动体系）：先跑拖动状态机，未认领的事件交回父类默认
+ * 处理（XWidget_ignoreEvent_default——按钮子控件各自处理自己的点击）。
+ * 对标 QToolBar::event 的 MouseButtonPress/Move/Release 转发 d->mouse*Event
+ * （qtoolbar.cpp:1046/1066），未命中把手时返回 false。 */
+static void VX_toolBar_mousePressEvent(XWidget* self, XEvent* event)
+{
+    if (xtb_handleDragPress((XToolBar*)self, event)) return;
+    XClass_Parent(XWidget, EXWidget_MousePressEvent,
+                  void (*)(XWidget*, XEvent*))(self, event);
+}
+
+static void VX_toolBar_mouseMoveEvent(XWidget* self, XEvent* event)
+{
+    if (xtb_handleDragMove((XToolBar*)self, event)) return;
+    XClass_Parent(XWidget, EXWidget_MouseMoveEvent,
+                  void (*)(XWidget*, XEvent*))(self, event);
+}
+
+static void VX_toolBar_mouseReleaseEvent(XWidget* self, XEvent* event)
+{
+    if (xtb_handleDragRelease((XToolBar*)self, event)) return;
+    XClass_Parent(XWidget, EXWidget_MouseReleaseEvent,
+                  void (*)(XWidget*, XEvent*))(self, event);
+}
+
+/**
+ * @brief      控件事件入口：换父时同步浮动态（发 topLevelChanged）。
+ * @details    对标 Qt：工具栏在「停靠区 ↔ 独立顶层」之间切换时发
+ *             topLevelChanged（qtoolbar.cpp:126-142
+ *             `QToolBarPrivate::setWindowState`：`if (floating !=
+ *             wasFloating) emit q->topLevelChanged(floating);`）。浮动态口径
+ *             = isWindow()；本框架的换父路径有两条：主窗口挂载/摘挂
+ *             （XMainWindow_addToolBar/removeToolBar）与 B8 拖出/归位
+ *             （XWidget_setParent）。两者都在换父事件里经
+ *             xtb_syncFloatingState 同步并发一次信号，无重复发射。
+ */
+static bool VX_toolBar_event(XWidget* self, XEvent* event)
+{
+    bool result;
+    XEventType type;
+    if (!self || !event) return false;
+    type = XEvent_type(event);
+    if (type == XEVENT_TYPE_PARENT_CHANGE) {
+        /* [FIX-UAF 2026-12-05] 任意 parent 变化都重挂宿主销毁监听：
+         * 原监听只在 setDockHost（主窗 addToolBar）建立，工具栏被
+         * parent 到普通容器时无监听 ⇒ 浮出拖动中容器析构后 m_dragHost
+         * 悬垂。父非空即换挂到新父；浮出（parent==NULL）**保留**对原
+         * 宿主的监听——拖动窗口期正是要靠它摘链的时刻。 */
+        {
+            XToolBar* bar = (XToolBar*)self;
+            XWidget* newParent = XWidget_parentWidget(self);
+            if (newParent) {
+                /* [FIX-UAF 复核 2026-12-05] 拖动中程序化换父：m_dragHost
+                 * 是「当前宿主」快照，必须跟随现父——下面 setDockHost 会
+                 * 把 destroyed 监听从旧父 A 摘到新父 B，若 m_dragHost 仍
+                 * 快照 A，A 之后析构无人摘链 ⇒ move/release 解引用已释放
+                 * 的 A（残余 UAF）。Qt endDrag 每次按 parentWidget() 现取
+                 * 宿主、不缓存裸指针（qtoolbar.cpp:213-216），此处同义。 */
+                if (bar->m_dragging)
+                    bar->m_dragHost = newParent;
+                if (XToolBar_dockHost(bar) != newParent)
+                    XToolBar_setDockHost(bar, newParent);
+            }
+        }
+        xtb_syncFloatingState((XToolBar*)self);
+        /* 把手空间随宿主重算（xtb_handleExtent 的父控件判定）：挂到
+         * 主窗 ⇒ movable 且挂主窗才有把手空间；浮动/换到普通父 ⇒ 收缩
+         * 为 0，条目起点与 sizeHint 主轴长度同步重排。对标 Qt
+         * QToolBarLayout::movable() 的 QMainWindow 父判定
+         * （qtoolbarlayout.cpp:212-219）——浮动态把手空间为 0。 */
+        xtb_refreshSizeHint((XToolBar*)self);
+        xtb_relayout((XToolBar*)self);
+    }
+    /* 调用父类 Event 槽（VXWidget_event），避免经对象虚表再次进入
+     * VX_toolBar_event 造成递归。 */
+    result = XClass_Parent(XWidget, EXObject_Event,
+                           bool(*)(XObject*, XEvent*))((XObject*)self, event);
+    return result;
 }
 
 static void VX_toolBar_paintEvent(XWidget* self, XEvent* event)
@@ -276,6 +862,13 @@ static void VX_toolBar_deinit(XToolBar* self)
     int64_t i;
     int64_t n;
     if (!self) return;
+    /* [B8] 拖动中被销毁：先释放抓取，避免全局鼠标靶悬挂（同
+     * XDockWidget setFloating 首行的 endDrag 收口纪律）。 */
+    if (self->m_dragging) {
+        self->m_dragging = false;
+        self->m_dragHost = NULL;
+        XWidget_releaseMouse((XWidget*)self);
+    }
     if (self->m_actions) {
         n = XVector_size_base((const XContainer*)self->m_actions);
         for (i = 0; i < n; ++i) {
@@ -311,6 +904,14 @@ static void VX_toolBar_deinit(XToolBar* self)
         XClassDelete(self->m_widgets);
         self->m_widgets = NULL;
     }
+    if (self->m_dockHost) {
+        /* 析构时摘除宿主销毁监听（XToolBar_setDockHost 建立的回链；
+         * XDockWidget deinit 同款，XDockWidget.c:1495-1501）。 */
+        XObject_disconnect((XObject*)self->m_dockHost,
+                           XSignal(XObject_destroyed_signal),
+                           (XObject*)self, xtb_hostDestroyedSlot);
+    }
+    self->m_dockHost = NULL;
     if (self->m_toggleAction) {
         XClassDelete(self->m_toggleAction);
         self->m_toggleAction = NULL;
@@ -353,6 +954,13 @@ XVtable* XToolBar_class_init(void)
     XVTABLE_INIT_DEFAULT(XToolBar)
     XVTABLE_INHERIT_XCLASS(XWidget);
     XVTABLE_OVERLOAD_DEFAULT(EXWidget_ResizeEvent, VX_toolBar_resizeEvent);
+    XVTABLE_OVERLOAD_DEFAULT(EXObject_Event, VX_toolBar_event);
+    XVTABLE_OVERLOAD_DEFAULT(EXWidget_MousePressEvent,
+                             VX_toolBar_mousePressEvent);
+    XVTABLE_OVERLOAD_DEFAULT(EXWidget_MouseMoveEvent,
+                             VX_toolBar_mouseMoveEvent);
+    XVTABLE_OVERLOAD_DEFAULT(EXWidget_MouseReleaseEvent,
+                             VX_toolBar_mouseReleaseEvent);
     XVTABLE_OVERLOAD_DEFAULT(EXWidget_PaintEvent, VX_toolBar_paintEvent);
     XVTABLE_OVERLOAD_DEFAULT(EXWidget_ShowEvent, VX_toolBar_showEvent);
     XVTABLE_OVERLOAD_DEFAULT(EXWidget_HideEvent, VX_toolBar_hideEvent);
@@ -362,7 +970,6 @@ XVtable* XToolBar_class_init(void)
 
 void XToolBar_init(XToolBar* self, XWidget* parent, XWidgetFlags flags)
 {
-    XSize hint;
     if (!self) return;
     XMemset(self, 0, sizeof(*self));
     XWidget_init(&self->m_base, parent, flags);
@@ -375,28 +982,74 @@ void XToolBar_init(XToolBar* self, XWidget* parent, XWidgetFlags flags)
     self->m_widgets = XVector_Create(XWidget*);
     self->m_movable = true;
     self->m_floatable = true;
+    /* [B8 拖动状态显式清零] XMemset 已置零，此处逐字段点名（MSVC /RTC1
+     * 纪律：交给框架的结构体逐字段明确初值，不依赖历史布局）。 */
+    self->m_dragHost = NULL;
+    XPoint_init(&self->m_dragPressPos, 0, 0);
+    XPoint_init(&self->m_dragPressGlobal, 0, 0);
+    XPoint_init(&self->m_dragOriginGlobal, 0, 0);
+    self->m_dragging = false;
+    self->m_dragUnused = 0u;
+    /* [Qt6.8 对齐 2026-11-28] 登记宿主回链初值 NULL（MSVC /RTC1 纪律：
+     * 逐字段点名，不依赖 XMemset）；addToolBar 登记时经
+     * XToolBar_setDockHost 建立。
+     * [FIX-UAF 2026-12-05] 构造即带 parent 时**立即**建链：工具栏可被
+     * parent 到任意普通容器（非 XMainWindow，如 demo xgui_window_demo.c:
+     * 7119 的 mbPage），这类路径从不调 setDockHost；浮出拖动后父容器
+     * 析构须经 destroyed 摘 m_dragHost/m_dockHost，否则 move/release
+     * 解引用已释放宿主（UAF）。之后的换父由 VX_toolBar_event 的
+     * PARENT_CHANGE 分支重挂，覆盖任意 parent 变化。 */
+    self->m_dockHost = NULL;
+    /* 取 XWidget_init 生效后的真实父（非控件父已被其按无父处理），
+     * 避免对非控件对象误建 destroyed 监听。 */
+    {
+        XWidget* initParent = XWidget_parentWidget((XWidget*)self);
+        if (initParent)
+            XToolBar_setDockHost(self, initParent);
+    }
+    /* [Qt6.8 对齐 2026-11-22] explicitIconSize 构造为 false（对标
+     * QToolBarPrivate 默认值；构造取样式度量不算显式设置）。
+     * explicitToolButtonStyle 同理（qtoolbar_p.h:37/53）。 */
+    self->m_explicitIconSize = 0u;
+    self->m_explicitToolButtonStyle = 0u;
+    self->m_iconFlagsUnused = 0u;
     self->m_orientation = 1;
     self->m_allowedAreas = (int)XToolBarArea_Left |
                            (int)XToolBarArea_Right |
                            (int)XToolBarArea_Top |
                            (int)XToolBarArea_Bottom;
-    /* 对标 Qt PM_ToolBarIconSize 缺省 24×24（qcommonstyle.cpp:4797-4803
-     * `ret = dpiScaled(24)`；P3-29：旧值 16 与 Qt 缺省不符）。 */
+    /* 缺省图标尺寸 = 样式度量 PM_ToolBarIconSize（对标 Qt
+     * QToolBarPrivate::init，qtoolbar.cpp:65-66：
+     *   `int e = style->pixelMetric(QStyle::PM_ToolBarIconSize, nullptr, q);
+     *    iconSize = QSize(e, e);`
+     * 样式无该度量（度量返回 <= 0）时回落 24——Qt 公共风格缺省亦为 24
+     * （qcommonstyle.cpp:4797-4802 `ret = dpiScaled(24)`；P3-29：旧值 16
+     * 与 Qt 不符）。 */
+#if XSTYLE_ON
+    {
+        int metric = XStyle_pixelMetric_base(XWidget_style((XWidget*)self),
+                                             XStylePM_ToolBarIconSize, NULL);
+        if (metric <= 0) metric = 24;
+        self->m_iconWidth = (uint16_t)metric;
+        self->m_iconHeight = (uint16_t)metric;
+    }
+#else
     self->m_iconWidth = 24;
     self->m_iconHeight = 24;
+#endif /* XSTYLE_ON */
     /* 对标 QToolBarPrivate 缺省 `toolButtonStyle(Qt::ToolButtonIconOnly)`
      * （qtoolbar_p.h:39）；本机 Qt 6.8 探针 toolButtonStyle()==0。旧实现
      * 置 TextOnly 与 Qt 相反（gaps 201）。 */
     self->m_buttonStyle = (int)XToolButtonStyle_IconOnly;
+    /* 浮动基准位：浮动口径 = isWindow()（qtoolbar.cpp:599-602），换父
+     * 前后据此判定「停靠状态」是否变化（topLevelChanged 发射点）。 */
+    self->m_lastFloating = XWidget_isWindow((XWidget*)self) ? 1u : 0u;
     XWidget_resize(self, 200, 30);
-    hint.width = 200;
-    hint.height = 30;
-    XWidget_setSizeHint((XWidget*)self, &hint);
+    xtb_refreshSizeHint(self);
     /* [minimumSizeHint 补齐 2026-10-27 框架对齐] Qt 同类控件的
      * minimumSizeHint 不低于其 sizeHint（对标 Qt 6.8.3 各控件
      * minimumSizeHint 实现）：补齐后布局竖排收缩有真实下界，
      * 此前 min=0 控件可被压塌至不可见。 */
-    XWidget_setMinimumSizeHint((XWidget*)self, &hint);
 }
 
 XToolBar* XToolBar_create_ex(XMemoryType memory, XWidget* parent,
@@ -416,6 +1069,12 @@ void XToolBar_setMovable(XToolBar* self, bool movable)
 {
     if (!self || self->m_movable == movable) return;
     self->m_movable = movable;
+    /* 对标 QToolBar::setMovable 的 `d->layout->invalidate()`（qtoolbar.cpp:
+     * 560-561）：把手空间（xtb_handleExtent）随 movable 开合——sizeHint
+     * 主轴长度与条目起点/实几何随之重算（Qt 的 invalidate 让下一次布局
+     * 通行重算，X 直接同步重排），再发 movableChanged。 */
+    xtb_refreshSizeHint(self);
+    xtb_relayout(self);
     xtb_emitVoid(self, (size_t)XToolBar_movableChanged_signal, movable);
 }
 
@@ -444,6 +1103,32 @@ void XToolBar_setOrientation(XToolBar* self, int orientation)
                  orientation);
 }
 
+void XToolBar_setDockHost(XToolBar* self, XWidget* host)
+{
+    if (!self) return;
+    /* QPointer 防悬垂纪律（XDockWidget_setHost 同款，XDockWidget.c:
+     * 2036-2048）：换宿主先断旧链；新宿主挂 destroyed 监听——宿主析构
+     * 时 xtb_hostDestroyedSlot 自动把 m_dockHost 摘成 NULL（浮动工具栏
+     * 已脱离宿主控件树，必须显式摘链）。 */
+    if (self->m_dockHost) {
+        XObject_disconnect((XObject*)self->m_dockHost,
+                           XSignal(XObject_destroyed_signal),
+                           (XObject*)self, xtb_hostDestroyedSlot);
+    }
+    self->m_dockHost = host;
+    if (host) {
+        XObject_connect((XObject*)host,
+                        XSignal(XObject_destroyed_signal),
+                        (XObject*)self, xtb_hostDestroyedSlot,
+                        XConnectionType_Direct);
+    }
+}
+
+XWidget* XToolBar_dockHost(const XToolBar* self)
+{
+    return self ? self->m_dockHost : NULL;
+}
+
 int XToolBar_orientation(const XToolBar* self)
 {
     return self ? self->m_orientation : 1;
@@ -451,6 +1136,13 @@ int XToolBar_orientation(const XToolBar* self)
 
 void XToolBar_setAllowedAreas(XToolBar* self, int areas)
 {
+    /* 对标 QToolBar::setAllowedAreas（qtoolbar.cpp:618-624）：
+     *   `areas &= Qt::ToolBarArea_Mask;`
+     *   `if (areas == d->allowedAreas) return;`
+     *   `d->allowedAreas = areas; emit allowedAreasChanged(d->allowedAreas);`
+     * ——越界位在比较前裁掉，存储与信号载荷都是裁剪后的值
+     * （Qt::ToolBarArea_Mask = 0xf，qnamespace.h:1220）。 */
+    areas &= (int)XToolBarArea_Mask;
     if (!self || self->m_allowedAreas == areas) return;
     self->m_allowedAreas = areas;
     xtb_emitVoid(self, (size_t)XToolBar_allowedAreasChanged_signal, areas);
@@ -485,12 +1177,83 @@ void XToolBar_setIconSize(XToolBar* self, int size)
     XToolBar_setIconSize_2(self, size, size);
 }
 
+/**
+ * @brief      解析 setIconSize 的最终尺寸（对标 qtoolbar.cpp:678-699）。
+ * @details    Qt 的优先序：合法 QSize 原样 → 主窗口 iconSize
+ *             （`mw->iconSize()`，仅当工具栏挂在主窗下）→ 样式度量
+ *             PM_ToolBarIconSize → 24（Qt 公共风格缺省）。X 的 int 入口
+ *             把「任一轴 <= 0」视为无效（Qt 的 QSize::isValid 认 0 有效，
+ *             但 0px 图标无实际意义，且 int 入口无法表达「0 是显式」；
+ *             这是有界差异，见函数报告）。
+ * @param self 目标工具栏借用指针（调用点已保证非 NULL）。
+ * @param width 入参宽（可能无效）。
+ * @param height 入参高（可能无效）。
+ * @param outWidth 输出最终宽；不得为 NULL。
+ * @param outHeight 输出最终高；不得为 NULL。
+ * @return 无返回值。
+ */
+static void xtb_resolveIconSize(const XToolBar* self, int width, int height,
+                                int* outWidth, int* outHeight)
+{
+    int metric = 24;
+    if (!outWidth || !outHeight) return;
+    if (width > 0 && height > 0) {
+        *outWidth = width;
+        *outHeight = height;
+        return;
+    }
+#if XMAINWINDOW_ON
+    /* 对标 qtoolbar.cpp:682-694：父对象是 QMainWindow 时取主窗 iconSize。
+     * （Qt 还要求工具栏在该主窗布局里；X 以「直接父控件是主窗」为等价
+     * 判据——挂载即换父，未挂载的工具不会命中。） */
+    if (self) {
+        XWidget* parent = XWidget_parentWidget((const XWidget*)self);
+        /* qobject_cast 语义判主窗（XObject_isA_class）：派生主窗同样
+         * 提供 iconSize 继承（Qt qobject_cast<QMainWindow*> 同语义）。 */
+        if (parent &&
+            XObject_isA_class((XObject*)parent, XMainWindow_class_init())) {
+            XSize mwSize = XMainWindow_iconSize_2((const XMainWindow*)parent);
+            if (mwSize.width > 0 && mwSize.height > 0) {
+                *outWidth = mwSize.width;
+                *outHeight = mwSize.height;
+                return;
+            }
+        }
+    }
+#endif
+#if XSTYLE_ON
+    /* 对标 qtoolbar.cpp:696-699：`style()->pixelMetric(PM_ToolBarIconSize)`。 */
+    metric = XStyle_pixelMetric_base(XWidget_style((XWidget*)self),
+                                     XStylePM_ToolBarIconSize, NULL);
+#endif
+    if (metric <= 0) metric = 24; /* QCommonStyle 缺省 24（qcommonstyle.cpp:
+                                    4797-4802）。 */
+    *outWidth = metric;
+    *outHeight = metric;
+}
+
 void XToolBar_setIconSize_2(XToolBar* self, int width, int height)
 {
-    if (!self || width <= 0 || height <= 0) return;
-    if (self->m_iconWidth == width && self->m_iconHeight == height) return;
-    self->m_iconWidth = (uint16_t)width;
-    self->m_iconHeight = (uint16_t)height;
+    int resolvedWidth = 0;
+    int resolvedHeight = 0;
+    bool valid;
+    bool changed;
+    if (!self) return;
+    /* 对标 qtoolbar.cpp:679-699：无效尺寸先回退（主窗 iconSize → 样式
+     * 度量），而不是像旧实现那样静默忽略。 */
+    valid = (width > 0 && height > 0);
+    xtb_resolveIconSize(self, width, height, &resolvedWidth, &resolvedHeight);
+    changed = ((int)self->m_iconWidth != resolvedWidth ||
+               (int)self->m_iconHeight != resolvedHeight);
+    /* 对标 qtoolbar.cpp:712 `d->explicitIconSize = iconSize.isValid();`
+     * ——按**入参**置位（与回退结果无关）；无效调用会清掉显式位。 */
+    self->m_explicitIconSize = valid ? 1u : 0u;
+    if (!changed) return;
+    self->m_iconWidth = (uint16_t)resolvedWidth;
+    self->m_iconHeight = (uint16_t)resolvedHeight;
+    /* 对标 qtoolbar.cpp:705 `setMinimumSize(0, 0);`：尺寸变化时解除旧尺寸
+     * 下的最小尺寸约束（Qt 在改 iconSize 时显式归零）。 */
+    XWidget_setMinimumSize((XWidget*)self, 0, 0);
     /* P3-30：尺寸逐按钮下发（对标 QToolBar::setIconSize —— 布局把
      * iconSize 传给每个 QToolButton 的图标区）。 */
     if (self->m_buttons) {
@@ -501,21 +1264,37 @@ void XToolBar_setIconSize_2(XToolBar* self, int width, int height)
                 (XToolButton**)XVector_at_base(self->m_buttons, i);
             if (btn && *btn) {
                 XSize isz;
-                XSize_init(&isz, width, height);
+                XSize_init(&isz, resolvedWidth, resolvedHeight);
                 XAbstractButton_setIconSize((XAbstractButton*)*btn, &isz);
             }
         }
     }
+    /* iconSize 真消费：按钮内在尺寸（sizeHint）随图标尺寸变化 ⇒ 重排
+     * 后条目主轴长度随之变化（对标 Qt QToolBarLayout::layoutActions 按
+     * item sizeHint 定行高与条目几何，qtoolbarlayout.cpp:460/463/508）。 */
+    xtb_refreshSizeHint(self);
     xtb_relayout(self);
     if (self && ((XObject*)self)->m_signalSlot) {
-        XVarList* args = XVarList_Create(XVar(int, width), XVar(int, height));
+        XVarList* args = XVarList_Create(XVar(int, resolvedWidth),
+                                         XVar(int, resolvedHeight));
         if (args) {
             XObject_emitSignal((XObject*)self,
-                               (size_t)XToolBar_iconSizeChanged_signal(
-                                   self, width, height),
+                               XSignal(XToolBar_iconSizeChanged_signal),
                                args, NULL, NULL, XEVENT_PRIORITY_NORMAL);
         }
     }
+}
+
+void XToolBar_applyParentIconSize(XToolBar* self, XSize size)
+{
+    if (!self) return;
+    /* 对标 qtoolbar.cpp:88-96 `_q_updateIconSize`：仅未显式设置图标尺寸
+     * 的工具栏接受主窗口回填。 */
+    if (self->m_explicitIconSize) return;
+    XToolBar_setIconSize_2(self, size.width, size.height);
+    /* Qt 在内部回填后把 explicitIconSize 复位 false（qtoolbar.cpp:94）；
+     * setIconSize_2 按入参有效性会置 true，此处复位。 */
+    self->m_explicitIconSize = 0u;
 }
 
 int XToolBar_iconSize(const XToolBar* self)
@@ -526,7 +1305,7 @@ int XToolBar_iconSize(const XToolBar* self)
 void XToolBar_iconSize_2(const XToolBar* self, int* width, int* height)
 {
     /* 缺省口径与 XToolBar_iconSize 一致（24×24 = Qt PM_ToolBarIconSize
-     * 缺省，qcommonstyle.cpp:4797-4803）：Qt 的 iconSize() 恒返回一组合法
+     * 缺省，qcommonstyle.cpp:4797-4802）：Qt 的 iconSize() 恒返回一组合法
      * QSize（缺省取样式 PM_ToolBarIconSize，qtoolbar.cpp:675-676），NULL
      * 查询不回落 (0,0)。 */
     if (width) *width = self ? (int)self->m_iconWidth : 24;
@@ -537,7 +1316,11 @@ void XToolBar_setToolButtonStyle(XToolBar* self, int style)
 {
     int64_t i;
     int64_t n;
-    if (!self || self->m_buttonStyle == style) return;
+    if (!self) return;
+    /* 对标 qtoolbar.cpp:730：setToolButtonStyle 一律记显式位（同值也记，
+     * explicit 判定在早退之前）。 */
+    self->m_explicitToolButtonStyle = 1u;
+    if (self->m_buttonStyle == style) return;
     self->m_buttonStyle = style;
     /* 同步既有按钮（对标 QToolBar::setToolButtonStyle 更新全部按钮）。 */
     if (self->m_buttons) {
@@ -557,6 +1340,18 @@ void XToolBar_setToolButtonStyle(XToolBar* self, int style)
 int XToolBar_toolButtonStyle(const XToolBar* self)
 {
     return self ? self->m_buttonStyle : 0;
+}
+
+void XToolBar_applyParentToolButtonStyle(XToolBar* self, int style)
+{
+    if (!self) return;
+    /* 对标 qtoolbar.cpp:98-105 `_q_updateToolButtonStyle`：仅未显式设置
+     * 按钮风格的工具栏接受主窗口回填。 */
+    if (self->m_explicitToolButtonStyle) return;
+    XToolBar_setToolButtonStyle(self, style);
+    /* Qt 在内部回填后把 explicitToolButtonStyle 复位 false
+     * （qtoolbar.cpp:103）。 */
+    self->m_explicitToolButtonStyle = 0u;
 }
 
 /* ==================== 动作与控件管理 ==================== */
@@ -872,44 +1667,43 @@ XAction* XToolBar_action(const XToolBar* self, int index)
 /** @brief 计算第 index 项的逻辑矩形（与 relayout 同一模型）。
  *  P0-82 根修：主轴按 orientation 分支——横排矩形 (主轴游标,2,宽,交叉高)，
  *  竖排矩形 (2,主轴游标,交叉宽,高)（旧实现恒按 x 轴累加返回 (x,2,iw,bh)，
- *  与 xtb_relayout 竖排的 (y,x,bh,bw) 堆叠错位）。 */
+ *  与 xtb_relayout 竖排的 (y,x,bh,bw) 堆叠错位）。
+ *  本轮（iconSize 真消费）进一步统一到 **xtb_itemExtents** 单一口径：
+ *  工具按钮的主轴长度取按钮内在尺寸 sizeHint（随图标尺寸变化），
+ *  actionGeometry 与按钮实几何继续逐值一致。 */
 static XRect xtb_actionRectAt(const XToolBar* bar, int64_t index)
 {
     XRect out;
     int64_t i;
     int64_t n;
     int mainPos = 2;
-    int horiz = bar->m_orientation != 2;
-    int h = XWidget_height((XWidget*)bar);
-    int w = XWidget_width((XWidget*)bar);
-    int cross = horiz ? h : w;
-    int bh = cross > 6 ? cross - 6 : 20;
+    int horiz;
     XRect_init(&out, 0, 0, 0, 0);
     if (!bar || !bar->m_buttons) return out;
+    /* 与 xtb_relayout 同一把尺：条目主轴起点含把手空间
+     * （qtoolbarlayout.cpp:495， movable=false ⇒ 收缩为留白 2）。 */
+    horiz = bar->m_orientation != 2;
+    mainPos += xtb_handleExtent(bar);
     n = XVector_size_base((const XContainer*)bar->m_buttons);
     if (index < 0 || index >= n) return out;
     for (i = 0; i <= index; ++i) {
         XWidget* wid = NULL;
         int main = 48;
-        int wh = 48;
+        int cross = 20;
         if (bar->m_widgets && i < (int64_t)XVector_size_base(
                                   (const XContainer*)bar->m_widgets))
             wid = *(XWidget**)XVector_at_base(
                       (const XContainer*)bar->m_widgets, i);
-        if (wid) {
-            /* 与 xtb_relayout 同源：控件条目按自身 (ww,wh) 取主轴/交叉
-             * 长度（竖排不换轴），保证 actionGeometry 与实际落位逐值
-             * 一致（见 xtb_relayout 内「无反馈铁律」注释）。 */
-            main = XWidget_width(wid);
-            wh = XWidget_height(wid);
-        }
+        /* 与 xtb_relayout 同源（同一把尺）：工具按钮取 sizeHint，
+         * 附属控件取自身宽度（竖排不换轴）。 */
+        xtb_itemExtents(bar, i, &main, &cross);
         if (i == index) {
             if (horiz)
-                XRect_init(&out, mainPos, 2, main, bh);
+                XRect_init(&out, mainPos, 2, main, cross);
             else if (wid)
-                XRect_init(&out, 2, mainPos, main, wh);
+                XRect_init(&out, 2, mainPos, main, cross);
             else
-                XRect_init(&out, 2, mainPos, bh, main);
+                XRect_init(&out, 2, mainPos, cross, main);
             return out;
         }
         mainPos += main + 4;
@@ -927,6 +1721,9 @@ XAction* XToolBar_actionAt(const XToolBar* self, const XPoint* pos)
     int w;
     if (!self || !pos || !self->m_buttons) return NULL;
     horiz = self->m_orientation != 2;
+    /* 与 xtb_relayout/xtb_actionRectAt 同一把尺：命中区间起点含把手
+     * 空间（movable=false ⇒ 收缩为留白 2）。 */
+    mainPos += xtb_handleExtent(self);
     h = XWidget_height((XWidget*)self);
     w = XWidget_width((XWidget*)self);
     /* P0-83（与 xtb_actionRectAt 同一模型）：命中主轴按 orientation
@@ -942,12 +1739,15 @@ XAction* XToolBar_actionAt(const XToolBar* self, const XPoint* pos)
         XWidget* wid = NULL;
         XToolButton** btn;
         int main = 48;
+        int cross = 20;
         int p = horiz ? pos->x : pos->y;
         if (self->m_widgets && i < (int64_t)XVector_size_base(
                                     (const XContainer*)self->m_widgets))
             wid = *(XWidget**)XVector_at_base(
-                      (const XContainer*)self->m_widgets, i);
-        if (wid) main = XWidget_width(wid);
+                (const XContainer*)self->m_widgets, i);
+        /* 与排布同源（xtb_itemExtents）：命中区间按条目主轴长度切分，
+           工具按钮长度取内在尺寸 sizeHint（随图标尺寸变化）。 */
+        xtb_itemExtents(self, i, &main, &cross);
         if (p >= mainPos && p < mainPos + main) {
             if (wid) {
                 XAction** item = (XAction**)XVector_at_base(
@@ -1098,11 +1898,16 @@ void* XToolBar_visibilityChanged_signal(XToolBar* self, bool visible)
 /**
  * @brief      发射 topLevelChanged(bool) 信号（对标 QToolBar::
  *             topLevelChanged）。
- * @details    Qt 的发射点在停靠布局体系的 isFloating 变化路径；本实现
- *             停靠/拖拽体系未建（isFloating 按 isWindow() 口径读取，
- *             但没有停靠布局去驱动它变化），无内部自动发射路径，本函数
- *             作为句柄预留按"真发射"形态实现：self 非 NULL 且有已连接槽
- *             时经 XObject_emitSignal 同步通知，否则只返回信号标识。
+ * @details    Qt 的发射点在停靠布局体系的浮/停切换处（qtoolbar.cpp:
+ *             126-142 `QToolBarPrivate::setWindowState`：`if (floating
+ *             != wasFloating) emit q->topLevelChanged(floating);`）。
+ *             本框架无用户拖出/拖动体系（工具栏不参与主窗口的面板
+ *             拖放），改以**停靠状态（isWindow 口径）真实变化**为发射
+ *             点：换父事件（XEVENT_TYPE_PARENT_CHANGE）驱动，见
+ *             xtb_syncFloatingState——主窗口挂载工具栏（顶层窗口 ⇒
+ *             子控件）时发 topLevelChanged(false)。self 非 NULL 且有已
+ *             连接槽时经 XObject_emitSignal 同步通知，否则只返回信号
+ *             标识。
  * @param      self 目标工具栏；可为 NULL。
  * @param      topLevel true 表示变为顶层（浮动），false 表示已停靠。
  * @return     不透明的 topLevelChanged 信号标识；返回值不指向可释放

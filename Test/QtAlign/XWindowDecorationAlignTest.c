@@ -149,7 +149,8 @@ XQ_TEST(XWindowDecoration, undecoratedWindowKeepsZeroMargins)
     XRect_init(&newG, 20, 10, 100, 80);
     XWindowDecoration_restoreExposeStrips(&oldG, &newG, NULL);
     XWindowDecoration_restoreExposeStripsEx(&oldG, &newG, NULL, false);
-    (void)XWindowDecoration_fbdevPanelRect(&panel); /* 非 fbdev 下恒 false */
+    panel = XWindowDecoration_fbdevPanelRect(); /* 非 fbdev 下恒零矩形 */
+    XQ_CHECK(XRect_isNull(&panel));
 
     XClassDelete((XClass*)win);
 }

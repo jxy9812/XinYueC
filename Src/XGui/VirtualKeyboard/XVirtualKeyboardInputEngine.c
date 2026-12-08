@@ -280,21 +280,17 @@ bool XVirtualKeyboardInputEngine_setInputMethod(
         if (((XObject*)self)->m_signalSlot && sender->m_signalSlot) {
             priv->m_listsConn = XObject_connect(
                 sender,
-                (size_t)XVirtualKeyboardAbstractInputMethod_selectionListsChanged_signal(
-                    NULL),
+                XSignal(XVirtualKeyboardAbstractInputMethod_selectionListsChanged_signal),
                 (XObject*)self, xvke_onSelectionListsChanged,
                 XConnectionType_Direct);
             priv->m_listChangedConn = XObject_connect(
                 sender,
-                (size_t)XVirtualKeyboardAbstractInputMethod_selectionListChanged_signal(
-                    NULL, 0),
+                XSignal(XVirtualKeyboardAbstractInputMethod_selectionListChanged_signal),
                 (XObject*)self, xvke_onSelectionListChanged,
                 XConnectionType_Direct);
             priv->m_activeChangedConn = XObject_connect(
                 sender,
-                (size_t)
-                    XVirtualKeyboardAbstractInputMethod_selectionListActiveItemChanged_signal(
-                        NULL, 0, 0),
+                XSignal(XVirtualKeyboardAbstractInputMethod_selectionListActiveItemChanged_signal),
                 (XObject*)self, xvke_onSelectionListActiveItemChanged,
                 XConnectionType_Direct);
         }

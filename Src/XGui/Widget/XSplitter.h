@@ -25,8 +25,10 @@
  *             - 把手：每对相邻页之间一把手部件（XSplitterHandle，
  *               工厂=EXSplitter_CreateHandle 虚槽，对标 createHandle），
  *               handle(i) 取把手对象、几何经 XWidget_geometry(把手) 读回；
- *             - 状态序列化：saveState/restoreState（restoreState 按实际
- *               页数钳位消费，对标 qsplitter.cpp:1712-1732）；
+ *             - 状态序列化：saveState/restoreState（**Qt QDataStream
+ *               字节流双向互通**：saveState 产 QSplitter::saveState 同构
+ *               字节流、restoreState 解析 Qt 产物；restoreState 按实际
+ *               页数钳位消费，对标 qsplitter.cpp:1712-1734）；
  *               getRange 查询近区间（含 +hw·B_left 修正）；
  *             - 交互：把手部件自收拖动（水平左右/垂直上下），落位经
  *               moveSplitter 发射 splitterMoved(pos, index)；
@@ -288,19 +290,45 @@ void XSplitter_sizes(const XSplitter* self, int* outSizes, int count);
  *         保留，show 后重设 sizes 或 refresh 恢复）。 */
 void XSplitter_setSizes(XSplitter* self, const int* sizes, int count);
 #if XByteArray_ON
-/** @brief 序列化当前布局状态（对标 saveState；落方向/页数/把手宽/
- *         子页可折叠/逐页尺寸 + 尾字段 opaqueResize/opaqueResizeSet，
- *         qsplitter.cpp:1642-1679。不落 collapsed（Qt 同不落，restore
- *         按位重建）。尾字段在逐页尺寸**之后**追加，13 字节头与逐页
- *         5 字节布局不变 ⇒ 旧存档仍可解析）。 */
+/** @brief 序列化当前布局状态为 **Qt QDataStream 字节流**（对标
+ *         QSplitter::saveState，qsplitter.cpp:1655-1679：QDataStream
+ *         setVersion(Qt_5_0)，逐字段 = qint32 magic 0x00 00 00 ff +
+ *         qint32 version 1 + QList<int>（quint32 页数 + 逐页 qint32）+
+ *         qint8 childrenCollapsible + qint32 handleWidth(存储值，-1 哨兵
+ *         同 d->handleWidth) + qint8 opaqueResize(生效值) + qint32
+ *         orientation + qint8 opaqueResizeSet；qdatastream.cpp:1209-1223
+ *         大端 4 字节 / :1167-1175 单字节）。**产物可直接喂
+ *         QSplitter::restoreState**（Qt 6.8 读侧 version 分支
+ *         qsplitter.cpp:1712-1734，与本机 Qt 6.8.0 探针双向对拍实证）。
+ *         逐页值口径：折叠页 0（拖折叠 storeSizes 同得 0）；未设定页
+ *         -1（Qt sizer 未物化哨兵 qsplitter_p.h:39）；已设定页=m_sizes
+ *         意图值（拖动/setSizes 后与实际几何同步）。collapsed 不落
+ *         （Qt 同不落，restore 按位重建）。页数只含真实页——框架内部
+ *         子件（把手/橡皮筋/CSD 标题栏）不收录（顶层分割器 show 时
+ *         XWindowDecoration 会把 XTitleBar 挂成子件，Qt 的 WM 标题栏
+ *         不是子控件、永不成页）。
+ * @return  新建 XByteArray（堆对象，调用方 XClassDelete 释放）；失败
+ *          返回 NULL。 */
 XByteArray* XSplitter_saveState(const XSplitter* self);
-/** @brief 恢复序列化布局（对标 restoreState，qsplitter.cpp:1697-1734）。
- *         按实际页数钳位消费：逐实际页 sizer=(k<保存页数?保存值:0)
- *         （value() 默认 0）→0 走 collapsed/smartMin 分支；方向/
- *         handleWidth（有符号解析）/childrenCollapsible 无条件恢复；
- *         尾字段 opaqueResize/opaqueResizeSet 存在才恢复（**缺失即不覆盖**
- *         当前值，老存档兼容；恢复 set=0 时 getter 继续回落样式提示，
- *         同 Qt 逐字段口径）；魔数/长度/格式校验不合法返回 false。 */
+/** @brief 恢复 Qt QDataStream 字节流（对标 restoreState，
+ *         qsplitter.cpp:1697-1735）。接受 Qt 6.8 QSplitter::saveState
+ *         产物与本实现产物：magic!=0xff 或 version>1 拒（:1712-1714；
+ *         version<1 少读 opaqueResizeSet 尾字段，:1729-1732 分支同构）。
+ *         按实际页数钳位消费：存档值 -1 落「未设定池」（意图清 0、不
+ *         折叠；布局结果同 Qt 两种形态——**全 -1 均分**、**混合
+ *         （有正 sizer 页）-1 页零尺寸**，依据 Qt doResize 把 sizer 当
+ *         stretch：qsplitter.cpp:381-385 + qlayoutengine.cpp:228-233，
+ *         本机 Qt 6.8.0 offscreen 探针实测 {50,-1,-1}→192,0,0、
+ *         {-1,-1,-1}→64,64,64、{50,80,62,-1}@200→49,78,61,0）；
+ *         缺失尾部页补 0（Qt value() 缺省）走折叠重建；
+ *         childrenCollapsible/handleWidth（-1 哨兵原样写回，getter 回落
+ *         样式）/opaqueResize+opaqueResizeSet 逐字段恢复（消费序
+ *         :1715-1732）。
+ *         校验失败返回 false 且**零改写**：魔数/版本/长度（列表+尾字段
+ *         必须齐，截断/巨 count 拒绝——Qt 对截断流不查 stream 状态、
+ *         零值填充后仍返回 true，qdatastream 读失败置 0 缺省口径；X
+ *         按损坏字节契约显式拒绝）/方向只认 1|2。尾部多余字节同 Qt
+ *         忽略。 */
 bool XSplitter_restoreState(XSplitter* self, const XByteArray* state);
 #endif /* XByteArray_ON */
 

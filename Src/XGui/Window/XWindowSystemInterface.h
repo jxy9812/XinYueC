@@ -503,8 +503,13 @@ void XWindowSystemInterface_handleEnterEvent(XWindow* window,
 
 /**
  * @brief      注入指针离开事件（对标 QWindowSystemInterface::handleLeaveEvent）。
- * @details    平台指针离开窗口客户区时调用；投递无负载的
- *             XEVENT_TYPE_LEAVE 普通事件，由 XWindow leaveEvent 槽处理。
+ * @details    平台指针离开窗口客户区时调用。控件级语义（对标 Qt 6.8.3
+ *             QWidgetWindow::handleEnterLeaveEvent，qwidgetwindow.cpp:414-447）：
+ *             先对合成器登记的旧靶父链逐级投递 LEAVE，并给链上 WA_Hover
+ *             控件补发 HoverLeave（链止于顶层）；再向桥接窗口投递无负载的
+ *             XEVENT_TYPE_LEAVE 普通事件（顶层 LEAVE 由
+ *             VXWidgetWindow_event 的 LEAVE 分支投递，避免同一控件收两条
+ *             LEAVE）。
  * @param      window 目标窗口；不可为 NULL。
  */
 void XWindowSystemInterface_handleLeaveEvent(XWindow* window);

@@ -19,6 +19,9 @@
 #include "XSplitter.h"
 #include "XSplitterHandle.h"
 #include "XRubberBand.h"
+#if XWINDOW_ON && XSTYLE_ON && XWINDOWEVENT_ON
+#include "XTitleBar.h" /* 内部子件判别：CSD 标题栏不得收录为页。 */
+#endif
 #include "XStyle.h"
 #include "XStyleOption.h"
 #include "XMemory.h"
@@ -40,15 +43,24 @@
 
 #define XSPLITTER_MIN_SIZE 0
 
-/* [Qt 对齐] saveState/restoreState 文本头长度：
-   "XSP"(3) + 方向(3) + 页数(3) + 把手宽(3) + 子页可折叠(1) = 13，
-   其后每页 5 字节尺寸（不扩格式：collapsed 不落，restore 按位重建）。
-   逐页尺寸之后再追加 2 字节选项 {opaqueResize, opaqueResizeSet}
-   （qsplitter.cpp:1675-1677 落这两项）：字段在**尾部**追加，13 字节头
-   与逐页 5 字节布局不变 ⇒ 旧存档照旧可解析（尾字段缺失即不覆盖）。 */
-#define XSPLITTER_STATE_HEADER 13
-/** @brief 尾字段长度（opaqueResize + opaqueResizeSet 各 1 字符）。 */
-#define XSPLITTER_STATE_OPTS 2
+/* [Qt 对齐 2026-11-20] saveState/restoreState 产/解 **Qt QDataStream
+   字节流**（双向互通）。取证：qsplitter.cpp:1642-1679（save）/ :1697-1735
+   （restore）原文 + 本机 Qt 6.8.0 offscreen 探针逐字节 dump 实证
+   （探针=QSplitter::saveState 直接十六进制 dump + restoreState 回读，
+   临时源码验后已删；fixtures 十六进制固化在
+   Test/QtAlign/XSplitterAlignTest.c 与本实现逐字节对锁）。编码
+   （QDataStream::setVersion(Qt_5_0)，qdatastream.cpp:1209-1223 qint32
+   大端 4 字节 / :1167-1175 qint8 1 字节，qdatastream.h:458-486
+   QList 尺寸 quint32 单字段）：字段序 = magic(0xff) → version(1) →
+   QList<int> 逐页 sizer → childrenCollapsible → handleWidth →
+   opaqueResize() → orientation → opaqueResizeSet（qsplitter.cpp:
+   1664-1677）。总长 = 12 + 4×页数 + 10 + (version>=1 ? 1 : 0)。 */
+#define XSPLITTER_STATE_MAGIC 0xff
+#define XSPLITTER_STATE_VERSION 1
+#define XSPLITTER_STATE_HEAD 12      /* magic(4)+version(4)+页数(4) */
+#define XSPLITTER_STATE_PAGE 4       /* 每页 qint32 */
+#define XSPLITTER_STATE_TAIL 10      /* cc(1)+hw(4)+opaque(1)+orient(4) */
+#define XSPLITTER_STATE_TAIL_SET 11  /* v>=1 再加 opaqueResizeSet(1) */
 
 /* [迟滞] adjustPos 吸附阈值（对标 qsplitter.cpp:632 const int Threshold=40）。 */
 #define XSPLITTER_ADJUST_THRESHOLD 40
@@ -333,6 +345,7 @@ static void xsp_layout(XSplitter* self)
     int stretchSum = 0;
     int visible = 0;
     int lastVisible = -1;
+    bool zeroShare;
     bool geoChanged = false;
     if (!self || count <= 0) return;
     len = xsp_contentLen(self);
@@ -341,18 +354,40 @@ static void xsp_layout(XSplitter* self)
         if (!child || XWidget_isHidden(child) || xsp_isCollapsed(self, i))
             continue; /* ①②均不入池 */
         ++visible;
-        lastVisible = i;
         if (xsp_sizesAt(self, i) > 0) curTotal += xsp_sizesAt(self, i);
         else ++unset;
     }
-    perPage = visible > 0 ? len / visible : 0;
-    weightLen = len - unset * perPage;
     for (i = 0; i < count; ++i) {
         XWidget* child = xsp_childAt(self, i);
         if (!child || XWidget_isHidden(child) || xsp_isCollapsed(self, i))
             continue;
         if (xsp_sizesAt(self, i) <= 0 && xsp_stretchAt(self, i) > 0)
             stretchSum += xsp_stretchAt(self, i);
+    }
+    /* [Qt 混合尺寸口径 2026-11-20] Qt doResize 在「子控件未设 stretch」
+       时把 sizer 当 stretch（qsplitter.cpp:381-385
+       `a[j].stretch = s->getWidgetSize(orient)`），qGeomCalc 在
+       sumStretch>0 时按 stretch 比例分配、stretch 0 的项只拿基值
+       （qlayoutengine.cpp:228-233），于是**有正 sizer 页时 0/未设定页
+       得 0 尺寸**；全部 sizer<=0 时 sumStretch=0 走 expansive 均分
+       （qlayoutengine.cpp:230-233）。本机 Qt 6.8.0 offscreen 探针实测：
+       存档 {50,-1,-1}→192,0,0；{-1,-1,-1}/{0,0,0}→64,64,64；
+       {50,80,62,-1}→49,78,61,0。X 侧同规则 ⇒ 未设定页（m_sizes 0）在
+       存在正意图页时零尺寸，否则均分。stretch 页保留 X 原有加权路径
+       （stretchSum>0 时不启用本规则，避免与既有 stretch 语义互踩）。 */
+    zeroShare = (curTotal > 0 && stretchSum == 0);
+    perPage = visible > 0 ? len / visible : 0;
+    weightLen = zeroShare ? len : len - unset * perPage;
+    /* 余量吸收页：参与分配的最后一个可见页（zeroShare 时零尺寸页不吃
+       余量，否则会把整段余量塞给一个应得 0 的页）。 */
+    for (i = 0; i < count; ++i) {
+        XWidget* child = xsp_childAt(self, i);
+        int sz;
+        if (!child || XWidget_isHidden(child) || xsp_isCollapsed(self, i))
+            continue;
+        sz = xsp_sizesAt(self, i);
+        if (zeroShare && sz <= 0) continue;
+        lastVisible = i;
     }
     for (i = 0; i < count; ++i) {
         XWidget* child = xsp_childAt(self, i);
@@ -398,6 +433,8 @@ static void xsp_layout(XSplitter* self)
             size = (sf > 0)
                 ? (int)(((long long)perPage * unset * sf) / stretchSum)
                 : 0;
+        } else if (zeroShare) {
+            size = 0; /* Qt 混合口径：有正 sizer 页时未设定页零尺寸。 */
         } else {
             size = perPage;
         }
@@ -759,7 +796,14 @@ static void VX_splitter_changeEvent(XWidget* self, XEvent* event)
     XEvent_accept(event);
 }
 
-/** @brief 内部子件判别（把手/橡皮筋不收录为页——类虚表比对）。 */
+/** @brief 内部子件判别（把手/橡皮筋/CSD 标题栏不收录为页——类虚表比对）。
+ * @details CSD 标题栏（XTitleBar，XWindowDecoration.c:390-393 以宿主为
+ *          父创建）在分割器作为**顶层控件**被 show 时经 CHILD_ADDED 到达
+ *          ⇒ 若收录成页，页数多 1、saveState 多一个 -1 项（2026-11-20
+ *          探针实测：3 页顶层 show 后 count=4、存档 39B/count=4；Qt 同
+ *          场景 35B/count=3——Qt 的 WM 标题栏不是子控件，永不成页）。
+ *          标题栏几何由装饰模块自钉（XWindowDecoration.c:360
+ *          XWidget_setGeometry(bar,0,0,w,h)），排除后不受分割器布局影响。 */
 static bool xsp_isInternalChild(const XObject* child)
 {
     XVtable* vt;
@@ -769,14 +813,18 @@ static bool xsp_isInternalChild(const XObject* child)
 #if XRUBBERBAND_ON
     if (vt == XRubberBand_class_init()) return true;
 #endif
+#if XWINDOW_ON && XSTYLE_ON && XWINDOWEVENT_ON
+    if (vt == XTitleBar_class_init()) return true;
+#endif
     return false;
 }
 
 /** @brief EXObject_Event 重载（对标 QSplitter::event/childEvent 链）：
  *  CHILD_ADDED 自动收录（qsplitter.cpp:1263-1293）、CHILD_REMOVED 摘槽
  *  +deleteLater 把手、LAYOUT_REQUEST→重排（m_inLayout 防重入）、
- *  STYLE_CHANGE→updateHandles；CHILD_POLISHED 补 show 一并处理（框架
- *  现无发送方，防御性保留）。 */
+ *  STYLE_CHANGE→updateHandles；CHILD_POLISHED 补 show（XWidget.c:9100-9107
+ *  XWidget_ensurePolished 每子件向父发一次，是**类虚表已落定**的可靠
+ *  时点——迟到归类的内部子件在此摘槽，见下）。 */
 static void xsp_insertSlot(XSplitter* self, int index, XWidget* widget);
 static void xsp_removeSlot(XSplitter* self, int index);
 
@@ -790,21 +838,35 @@ static bool VX_splitter_event(XObject* self, XEvent* event)
             type == XEVENT_TYPE_CHILD_POLISHED) {
             XChildEvent* ce = (XChildEvent*)event;
             XObject* child = XChildEvent_child(ce);
-            if (!sp->m_blockChildAdd && child && child->m_is_widget &&
-                !xsp_isInternalChild(child)) {
+            if (child && child->m_is_widget) {
                 int idx = xsp_pageIndexOf(sp, (const XWidget*)child);
-                if (type == XEVENT_TYPE_CHILD_ADDED) {
-                    if (idx < 0) {
-                        xsp_insertSlot(sp, sp->m_pagesCount,
-                                       (XWidget*)child);
+                if (!sp->m_blockChildAdd && xsp_isInternalChild(child)) {
+                    /* [迟到归类 2026-11-20] 子类构造把「挂父链」排在
+                       「落本类虚表」之前（XTitleBar_init: XWidget_init(parent)
+                       → XClassSetVtable(XTitleBar)），CHILD_ADDED 同步派发时
+                       读到的是基类虚表 ⇒ 类别判别只能推迟到类已落定的
+                       CHILD_POLISHED（XWidget_ensurePolished 向父发，
+                       XWidget.c:9100-9107；装饰模块建条后立即 show ⇒ 必经）。
+                       已在页表里的迟到内部子件此处摘槽（不销毁部件本身：
+                       标题栏归装饰模块所有），几何由装饰模块自钉。 */
+                    if (idx >= 0) {
+                        xsp_removeSlot(sp, idx);
                         xsp_layout(sp);
                     }
-                } else if (type == XEVENT_TYPE_CHILD_POLISHED) {
-                    if (idx >= 0 && !XWidget_isHidden((XWidget*)child))
-                        XWidget_setVisible((XWidget*)child, true);
-                } else if (idx >= 0) {
-                    xsp_removeSlot(sp, idx);
-                    xsp_layout(sp);
+                } else if (!sp->m_blockChildAdd) {
+                    if (type == XEVENT_TYPE_CHILD_ADDED) {
+                        if (idx < 0) {
+                            xsp_insertSlot(sp, sp->m_pagesCount,
+                                           (XWidget*)child);
+                            xsp_layout(sp);
+                        }
+                    } else if (type == XEVENT_TYPE_CHILD_POLISHED) {
+                        if (idx >= 0 && !XWidget_isHidden((XWidget*)child))
+                            XWidget_setVisible((XWidget*)child, true);
+                    } else if (idx >= 0) {
+                        xsp_removeSlot(sp, idx);
+                        xsp_layout(sp);
+                    }
                 }
             }
             XEvent_accept(event);
@@ -1472,7 +1534,18 @@ void XSplitter_sizes(const XSplitter* self, int* outSizes, int count)
     }
 }
 
-void XSplitter_setSizes(XSplitter* self, const int* sizes, int count)
+/* [restoreState 支路] setSizes 的掩码泛化：unsetMask 非空时，置位页走
+   「未设定池」——意图清 0、清折叠位，**不参与**钳位/比例回落/折叠重建
+   （对应 Qt 存档值 -1=sizer 未物化哨兵 qsplitter_p.h:39；Qt restore 走
+   setSizes_helper(list,false)：-1 落 else 分支，`sizer < smartMinSize`
+   时被钳到 smartMin（普通控件为 0，qsplitter.cpp:697-699），collapsed
+   **保持 false**（折叠判定只对 sizer==0 且 smartMin>0 的分支 :690-693）。
+   随后 doResize 的 sizer 即 stretch：全 -1（sumStretch 0）走 expansive
+   均分、混合（有正 sizer 页）时 -1 页零尺寸——两种结果由 xsp_layout 的
+   zeroShare 规则复刻，本机 Qt 6.8.0 offscreen 探针逐形态实测，见该处
+   注释）。XSplitter_setSizes 公开语义不变（传 NULL 全量参与）。 */
+static void xsp_applySizesImpl(XSplitter* self, const int* sizes, int count,
+                               const unsigned char* unsetMask)
 {
     int i;
     int n;
@@ -1488,6 +1561,13 @@ void XSplitter_setSizes(XSplitter* self, const int* sizes, int count)
     /* sizer=像素意图（setSizes_helper，qsplitter.cpp:676-702）：负值钳 0、
        正值下限钳 smartMin；交 xsp_layout 按意图权重分配。 */
     for (i = 0; i < count && i < n; ++i) {
+        if (unsetMask && unsetMask[i]) {
+            xsp_setSizesAt(self, i, 0);
+            xsp_ensureCollapsedCap(self, i + 1);
+            if (self->m_collapsed && i < self->m_collapsedCap)
+                self->m_collapsed[i] = 0;
+            continue;
+        }
         XWidget* child = xsp_childAt(self, i);
         int s = sizes[i];
         int raw = s;
@@ -1516,9 +1596,13 @@ void XSplitter_setSizes(XSplitter* self, const int* sizes, int count)
     }
     /* [折叠重建] setSizes_helper XGui 版（qsplitter.cpp:690-694 无「可见」
        门）：sizer==0→可折叠 collapsed=1 / 不可折叠钳 smartMin（smartMin=0
-       落④未设定池，Qt 留 0，登记偏差）；sizer>0→清 collapsed。 */
+       落④未设定池，Qt 留 0，登记偏差）；sizer>0→清 collapsed。
+       unsetMask 置位页已在上一步强制「意图 0 + 未折叠」，跳过本步
+       （否则意图 0 会被折叠重建重新置折叠位）。 */
     for (i = 0; i < count && i < n; ++i) {
-        int s = xsp_sizesAt(self, i);
+        int s;
+        if (unsetMask && unsetMask[i]) continue;
+        s = xsp_sizesAt(self, i);
         xsp_ensureCollapsedCap(self, i + 1);
         if (!self->m_collapsed || i >= self->m_collapsedCap) continue;
         if (s == 0) {
@@ -1535,131 +1619,204 @@ void XSplitter_setSizes(XSplitter* self, const int* sizes, int count)
     xsp_layout(self);
 }
 
+void XSplitter_setSizes(XSplitter* self, const int* sizes, int count)
+{
+    xsp_applySizesImpl(self, sizes, count, NULL);
+}
+
 #if XByteArray_ON
+
+/* ---- QDataStream 编码原语（QDataStream::setVersion(Qt_5_0) 口径）----
+ * qint32/quint32 = 4 字节大端（qdatastream.cpp:1209-1223 写 / :845-871
+ * 读）；qint8/bool = 1 字节（:1167-1175 / :789-799 / :898-905）。承载走
+ * XByteArray 逐字节 push_back_1（写失败=扩容失败，整体失败）。 */
+
+static bool xsp_statePut8(XByteArray* out, uint8_t v)
+{
+    return XByteArray_push_back_1(out, v);
+}
+
+static bool xsp_statePut32(XByteArray* out, int32_t v)
+{
+    uint32_t u = (uint32_t)v;
+    return XByteArray_push_back_1(out, (uint8_t)((u >> 24) & 0xffu)) &&
+           XByteArray_push_back_1(out, (uint8_t)((u >> 16) & 0xffu)) &&
+           XByteArray_push_back_1(out, (uint8_t)((u >> 8) & 0xffu)) &&
+           XByteArray_push_back_1(out, (uint8_t)(u & 0xffu));
+}
+
+/** @brief 大端读 qint32（QDataStream operator>>(qint32) 同编码）。 */
+static int32_t xsp_stateGet32(const uint8_t* data, size_t pos)
+{
+    return (int32_t)((((uint32_t)data[pos]) << 24) |
+                     (((uint32_t)data[pos + 1]) << 16) |
+                     (((uint32_t)data[pos + 2]) << 8) |
+                     ((uint32_t)data[pos + 3]));
+}
+
 XByteArray* XSplitter_saveState(const XSplitter* self)
 {
     XByteArray* out;
     int i;
     int count;
-    char header[32];
     if (!self) return NULL;
     out = XByteArray_create();
     if (!out) return NULL;
     count = xsp_childCount(self);
-    /* 快照字段（qsplitter.cpp:1642-1679）：方向/页数/把手宽/子页可折叠/
-       逐页尺寸 + 尾字段 opaqueResize/opaqueResizeSet；不落 collapsed
-       （Qt 同不落，restore 按位重建）。把手宽写存储值：-1 哨兵经 %03d
-       落 "-01"。 */
-    XSnprintf(header, sizeof(header), "XSP%03d%03d%03d%d",
-              (int)self->m_orientation, count, (int)self->m_handleWidth,
-              self->m_childrenCollapsible ? 1 : 0);
-    XByteArray_append_utf8(out, header);
+    /* 字段序逐项对齐 qsplitter.cpp:1655-1679：magic → version →
+       QList<int>（quint32 个数 + 逐项 qint32，qdatastream.h:371-380
+       writeArrayBasedContainer + :471-486 writeQSizeType——值 <
+       ExtendedSize 时尺寸即单个 quint32）→ childrenCollapsible →
+       handleWidth → opaqueResize() → orientation → opaqueResizeSet。 */
+    if (!xsp_statePut32(out, (int32_t)XSPLITTER_STATE_MAGIC) ||
+        !xsp_statePut32(out, XSPLITTER_STATE_VERSION) ||
+        !xsp_statePut32(out, (int32_t)count))
+        goto fail;
     for (i = 0; i < count; ++i) {
-        XWidget* child = xsp_childAt(self, i);
-        char buf[16];
-        int size = 0;
-        if (child)
-            size = xsp_horiz(self) ? XWidget_width(child)
-                                   : XWidget_height(child);
-        XSnprintf(buf, sizeof(buf), "%05d", size);
-        XByteArray_append_utf8(out, buf);
+        /* 逐页落 QSplitterLayoutStruct::sizer 的 X 等价物：
+           折叠页=0（拖折叠落位后 storeSizes 得 0，qsplitter.cpp:533-539
+           与 xsp_storePageState 同构）；未设定页=-1（Qt sizer 未物化
+           哨兵，qsplitter_p.h:39 `QSplitterLayoutStruct() : sizer(-1)`）；
+           已设定页=m_sizes 意图值（拖动/setSizes 后与实际几何同步）。
+           restore 侧 -1 走「未设定池」（Qt：不折叠；全 -1 均分、混合时
+           零尺寸——见 xsp_layout 的 zeroShare 与上游 setSizes_helper
+           注释）。 */
+        int v = xsp_sizesAt(self, i);
+        if (xsp_isCollapsed(self, i))
+            v = 0;
+        else if (v <= 0)
+            v = -1;
+        if (!xsp_statePut32(out, (int32_t)v)) goto fail;
     }
-    /* [P0-10 2026-11-11] 尾字段（qsplitter.cpp:1675-1677：`stream <<
-       opaqueResize(); ... stream << d->opaqueResizeSet;`）：① opaqueResize
-       落**生效值**（未显式设置时就是样式提示值，与 Qt `opaqueResize()`
-       同口径）；② opaqueResizeSet 区分「显式 set 过」与「回落样式」。
-       追加在逐页尺寸之后，不改 13 字节头与逐页 5 字节布局。 */
-    {
-        char opts[XSPLITTER_STATE_OPTS + 1];
-        opts[0] = XSplitter_opaqueResize(self) ? '1' : '0';
-        opts[1] = self->m_opaqueResizeSet ? '1' : '0';
-        opts[XSPLITTER_STATE_OPTS] = '\0';
-        XByteArray_append_utf8(out, opts);
-    }
+    if (!xsp_statePut8(out, XSplitter_childrenCollapsible(self) ? 1u : 0u))
+        goto fail;
+    /* 把手宽落**存储值**（Qt `stream << qint32(d->handleWidth)`，
+       qsplitter.cpp:1673——-1 哨兵原样，非 getter 回落值）。 */
+    if (!xsp_statePut32(out, (int32_t)self->m_handleWidth)) goto fail;
+    /* opaqueResize 落**生效值**（未显式设置时=样式提示，Qt opaqueResize()
+       qsplitter.cpp:1472-1476 同口径）；opaqueResizeSet 区分「显式 set
+       过」与「回落样式」（qsplitter.cpp:1675-1677 两字段都落）。 */
+    if (!xsp_statePut8(out, XSplitter_opaqueResize(self) ? 1u : 0u) ||
+        !xsp_statePut32(out, (int32_t)self->m_orientation) ||
+        !xsp_statePut8(out, self->m_opaqueResizeSet ? 1u : 0u))
+        goto fail;
     return out;
+fail:
+    XClassDelete((XClass*)out);
+    return NULL;
 }
 
 bool XSplitter_restoreState(XSplitter* self, const XByteArray* state)
 {
-    const char* data;
-    int orientation;
-    int savedCount;
-    int handleWidth;
-    int childrenCollapsible;
+    const uint8_t* data;
+    size_t len;
+    size_t pos = 0;
+    size_t off;
+    size_t listBytes;
+    size_t tailLen;
+    int32_t magic;
+    int32_t version;
+    int32_t handleWidth;
+    int32_t orientation;
+    uint32_t savedCount;
+    uint8_t childrenCollapsible = 0;
+    uint8_t opaque = 0;
+    uint8_t opaqueSet = 0;
     int actual;
     int i;
-    char buf[8];
+    int* sizes = NULL;
+    unsigned char* unsetMask = NULL;
     if (!self || !state) return false;
     /* [告警消解] XByteArray.h:455 constData 为 data 的非 const 别名宏，
        调用点显式转型，容器头不动。 */
-    data = (const char*)XByteArray_data((XByteArray*)state);
-    if (!data || XStrncmp(data, "XSP", 3) != 0) return false;
-    /* 长度校验（短包不越界读）。 */
-    if (XByteArray_size_base((const XContainer*)state) <
-        (size_t)XSPLITTER_STATE_HEADER)
-        return false;
-    orientation = (data[3] - '0') * 100 + (data[4] - '0') * 10 +
-                  (data[5] - '0');
-    savedCount = (data[6] - '0') * 100 + (data[7] - '0') * 10 +
-                 (data[8] - '0');
-    /* 把手宽 3 字符有符号解析（-1 哨兵 "-01" 往返）。 */
-    if (data[9] == '-')
-        handleWidth = -((data[10] - '0') * 10 + (data[11] - '0'));
-    else
-        handleWidth = (data[9] - '0') * 100 + (data[10] - '0') * 10 +
-                      (data[11] - '0');
-    childrenCollapsible = data[12] - '0';
-    if (orientation != 1 && orientation != 2) return false;
-    if (handleWidth < -1) handleWidth = 0;
-    if (childrenCollapsible != 0 && childrenCollapsible != 1)
-        return false;
-    if ((size_t)XSPLITTER_STATE_HEADER + (size_t)savedCount * 5 >
-        XByteArray_size_base((const XContainer*)state))
-        return false;
-    /* [Qt 钳位语义 2026-10-18] 按实际页数钳位消费（qsplitter.cpp:
-       1712-1732）：逐实际页 sizer=(k<保存页数?保存值:0)（value() 默认
-       0）→经 setSizes 的折叠重建分支落位；保存页多于实际页的尾部忽略。
-       旧「页数不匹配即失败」契约已随本修订翻转（回归 :30627 同步）。 */
-    self->m_orientation = (uint8_t)orientation;
-    self->m_childrenCollapsible = childrenCollapsible ? true : false;
+    data = (const uint8_t*)XByteArray_data((XByteArray*)state);
+    len = XByteArray_size_base((const XContainer*)state);
+    if (!data || len < (size_t)XSPLITTER_STATE_HEAD) return false;
+    magic = xsp_stateGet32(data, pos);
+    pos += 4;
+    version = xsp_stateGet32(data, pos);
+    pos += 4;
+    /* Qt：`if (marker != SplitterMagic || v > version) return false;`
+       （qsplitter.cpp:1712-1714）。 */
+    if (magic != (int32_t)XSPLITTER_STATE_MAGIC) return false;
+    if (version > XSPLITTER_STATE_VERSION) return false;
+    savedCount = (uint32_t)xsp_stateGet32(data, pos);
+    pos += 4;
+    /* QList<int> 尺寸：Qt_5_0（<Qt_6_7）下 writeQSizeType/readQSizeType
+       直接取 quint32（qdatastream.h:458-486 无扩展长度分支）。 */
+    if (savedCount > 0x3FFFFFFFu) return false; /* 巨型 count 防算术越界 */
+    listBytes = (size_t)savedCount * (size_t)XSPLITTER_STATE_PAGE;
+    tailLen = (version >= 1) ? (size_t)XSPLITTER_STATE_TAIL_SET
+                             : (size_t)XSPLITTER_STATE_TAIL;
+    /* 长度校验：列表 + 尾字段必须齐——短包/截断/巨 count 一律 false
+       （Qt readArrayBasedContainer 会按 count reserve 巨量内存，qdatastream.h:
+       287-313；X 不复刻该弱点。截断流 Qt 因不查 stream 状态仍返回 true，
+       qsplitter.cpp:1697-1735——X 按损坏字节契约显式拒绝）。尾部多出的
+       字节同 Qt 忽略。 */
+    if (listBytes + tailLen > len - pos) return false;
+    /* 先纯读后应用：任何字段非法都不得改写控件状态。 */
     actual = xsp_childCount(self);
     if (actual > 0) {
-        int* sizes = (int*)XMalloc_System((size_t)actual * sizeof(int));
-        if (!sizes) return false;
+        sizes = (int*)XMalloc_System((size_t)actual * sizeof(int));
+        unsetMask =
+            (unsigned char*)XMalloc_System((size_t)actual *
+                                           sizeof(unsigned char));
+        if (!sizes || !unsetMask) {
+            if (sizes) XFree_System(sizes);
+            if (unsetMask) XFree_System(unsetMask);
+            return false;
+        }
         for (i = 0; i < actual; ++i) {
-            if (i < savedCount) {
-                int32_t v = 0;
-                XMemcpy(buf, data + XSPLITTER_STATE_HEADER + i * 5, 5);
-                buf[5] = '\0';
-                sizes[i] = (str_to_int32(buf, &v) == CONV_OK) ? (int)v : 0;
-            } else {
-                sizes[i] = 0;
-            }
-        }
-        XSplitter_setSizes(self, sizes, actual);
-        XFree_System(sizes);
-    }
-    /* 把手宽随快照恢复（置于 setSizes 之后，避免提前重排被覆盖）；
-       -1 哨兵原样写入（getter 届时回落样式）。 */
-    XSplitter_setHandleWidth(self, handleWidth);
-    /* [P0-10 2026-11-11] 尾字段 opaqueResize/opaqueResizeSet
-       （qsplitter.cpp:1725-1732：`setOpaqueResize(b); … stream >>
-       d->opaqueResizeSet;`）。**缺失即不覆盖当前值**：旧存档只有
-       13 + 5×页数 字节，读不到尾字段时不得改写调用方现有的不透明拖动
-       设置（老存档兼容）。存在则先走对称 API setOpaqueResize（会置
-       set 位）恢复存储值，再把 m_opaqueResizeSet 直写回存档口径——
-       存档 set=0 时 getter 继续回落样式提示，与 Qt 逐字段同构。 */
-    if (XByteArray_size_base((const XContainer*)state) >=
-        (size_t)XSPLITTER_STATE_HEADER + (size_t)savedCount * 5 +
-            (size_t)XSPLITTER_STATE_OPTS) {
-        const char* opts =
-            data + XSPLITTER_STATE_HEADER + savedCount * 5;
-        if ((opts[0] == '0' || opts[0] == '1') &&
-            (opts[1] == '0' || opts[1] == '1')) {
-            XSplitter_setOpaqueResize(self, opts[0] == '1');
-            self->m_opaqueResizeSet = (opts[1] == '1') ? 1u : 0u;
+            /* Qt 钳位消费（qsplitter.cpp:1715-1716 setSizes_helper(list,
+               false)）：页数多于存档的尾部补 value()=0（折叠重建路径）；
+               存档值 -1 = sizer 未设定哨兵（qsplitter_p.h:39），落
+               「未设定池」（意图清 0 + 不折叠；布局按 Qt 的
+               stretch=sizer 规则：有正 sizer 页时该页零尺寸，全 -1 时
+               均分——见 xsp_layout 的 zeroShare 注释与探针实测）。 */
+            int32_t v = 0;
+            if (i < (int)savedCount)
+                v = xsp_stateGet32(data,
+                                   pos + (size_t)i * XSPLITTER_STATE_PAGE);
+            sizes[i] = (int)v;
+            unsetMask[i] = (v == -1) ? 1u : 0u;
         }
     }
+    off = (size_t)XSPLITTER_STATE_HEAD + listBytes;
+    childrenCollapsible = data[off];
+    handleWidth = xsp_stateGet32(data, off + 1);
+    opaque = data[off + 5];
+    orientation = xsp_stateGet32(data, off + 6);
+    if (version >= 1)
+        opaqueSet = data[off + 10];
+    /* 方向只认 1/2（损坏流拒绝；Qt setOrientation 任意值照收——X 收窄，
+       与旧存档口径一致）。把手宽 <-1 钳 0（旧存档口径；X setHandleWidth
+       对 <-1 静默拒绝，qsplitter.cpp:1626-1630 同款）。 */
+    if (orientation != 1 && orientation != 2) {
+        if (sizes) XFree_System(sizes);
+        if (unsetMask) XFree_System(unsetMask);
+        return false;
+    }
+    if (handleWidth < -1) handleWidth = 0;
+    /* 应用（Qt 消费序 qsplitter.cpp:1715-1732：list → cc → hw →
+       opaque → orient → set）：
+       ① 逐页尺寸（-1 页走未设定池，不折叠；页数多于存档尾部补 0 走
+          折叠重建——Qt `sizes.value(j++)` 缺省 0，qsplitter.cpp:684）。 */
+    if (actual > 0)
+        xsp_applySizesImpl(self, sizes, actual, unsetMask);
+    /* ② childrenCollapsible / handleWidth / opaqueResize+set（Qt 直写
+       d->opaqueResizeSet 不经 setter，X 用对称 setter 后直写回 set 位，
+       存档 set=0 时 getter 继续回落样式提示，qsplitter.cpp:1725-1732
+       逐字段同构）。 */
+    XSplitter_setChildrenCollapsible(self, childrenCollapsible != 0);
+    XSplitter_setHandleWidth(self, (int)handleWidth);
+    XSplitter_setOpaqueResize(self, opaque != 0);
+    if (version >= 1)
+        self->m_opaqueResizeSet = opaqueSet ? 1u : 0u;
+    /* ③ 方向最后落（经对称 API：把手传播 + 重排，对标 Qt restoreState
+       尾部 setOrientation + d->doResize()）。 */
+    XSplitter_setOrientation(self, (XGuiOrientation)orientation);
+    if (sizes) XFree_System(sizes);
+    if (unsetMask) XFree_System(unsetMask);
     return true;
 }
 #endif /* XByteArray_ON */

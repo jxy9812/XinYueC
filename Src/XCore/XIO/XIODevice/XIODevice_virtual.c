@@ -76,17 +76,18 @@ int64_t VXIODevice_writeData(XIODevice* self, const char* data, int64_t len)
  * @note 子类重载 open 时必须调用**本函数**（不是 `XIODevice_open_base`，那会
  *       经虚表回到子类自己）来收口上述状态——对齐 Qt 里 `QFile::open()` 中
  *       `engine->open()` 之后调 `QIODevice::open(mode)` 的写法（qfile.cpp:922）。
- * @note **`mode == NotOpen` 返回 true**（P0-E14，对齐 Qt 6.8 实测）：Qt 的
- *       `QIODevice::open(OpenMode)` 没有 NotOpen 早退，它把 `openMode = NotOpen`
- *       照写、随后 `isOpen()` 自然为 false —— 返回的 true 只表示「调用被接受」。
- *       本框架保留「不写状态」的边界早退（NotOpen 时不碰 pos/通道数/缓冲），
- *       仅把返回值改成 true 与 Qt 同口径。修复前返回 false 会让调用方以为
- *       「打开失败」而 Qt 里这个调用是成功的。
+ * @note **`mode == NotOpen` 亦照写状态**（P0-E14；2026-11-21 主线程按 Qt 6.8 原文+探针
+ *       复核订正）：Qt 的 `QIODevice::open(OpenMode)`（qiodevice.cpp:756-771）**没有
+ *       NotOpen 早退**——它把 `openMode = NotOpen` 照写，随后 `pos = 0`、清读写缓冲、
+ *       通道数归零、清 errorString，`isOpen()` 自然为 false；对**已打开**的设备调
+ *       `open(NotOpen)` 等于「顺手把设备关上」（Qt 6.8 探针：isOpen 1→0、openMode→0x0、
+ *       pos→0）。本框架此前保留「NotOpen 时不写状态」的早退，**可观察结果与 Qt 不同**
+ *       （已打开的设备 open(NotOpen) 后 isOpen() 仍为 true）——现已删除该早退，与 Qt 同口径。
+ *       返回值语义不变（true 只表示「调用被接受」）。
  */
 bool XIODevice_open(XIODevice* self, XIODeviceBaseMode mode)
 {
 	if (!self || !self->m_d) return false;
-	if (mode == XIODevice_NotOpen) return true;   /* Qt 同：接受调用、状态仍为 NotOpen */
 
 	self->m_openMode = (uint16_t)mode;
 	self->m_d->pos = (mode & XIODevice_Append) ? XIODevice_size_base(self) : 0;
@@ -133,13 +134,11 @@ void XIODevice_close(XIODevice* self)
 		self->m_d->aboutToCloseEmitted = false;
 	}
 	self->m_openMode = XIODevice_NotOpen;
-	/* readChannelFinished：读通道随 close 结束（对齐 Qt 多通道设备的通道
-	 * 生命周期信号；Qt 由 QProcess 在通道 EOF 时发射，本框架的 XProcess
-	 * 尚未发射，基类 close 是「读通道数归零」的唯一收口点，见对齐台账
-	 * gaps #32）。只在确有打开的读通道时发，重复 close 不重复发；放在
-	 * openMode 清零之后，槽里重入 close 会因 NotOpen 早退。 */
-	if (self->m_d && self->m_d->readChannelCount > 0)
-		XIODevice_readChannelFinished_signal(self);
+	/* 对齐 Qt 6.8 `QIODevice::close`（qiodevice.cpp:779-799）：只发
+	 * aboutToClose，**不发 readChannelFinished**——后者由子类在通道 EOF
+	 * 时发射（QProcess 在 processFinished 里发；本框架 XProcess.c:972-977
+	 * 同）。〔2026-11-23 C2 撤销原「基类 close 代发」偏差；旧注「XProcess
+	 * 尚未发射」已过时〕 */
 	if (self->m_d) {
 		self->m_d->pos = 0;
 		self->m_d->devicePos = 0;
@@ -220,7 +219,16 @@ bool VXIODevice_atEnd(const XIODevice* self)
 {
 	if (!self) return true;
 	if (!XIODevice_isOpen(self)) return true;
-	if (self->m_d && XIODevicePrivate_bufferedBytes(self->m_d, self->m_currentReadChannel) > 0)
+	/* [2026-11-21 主线程 Qt 对齐] 改用 XIODevicePrivate_isBufferEmpty（与 Qt
+	 * qabstractitemview 无关，此处对齐 QIODevice::atEnd）：
+	 * Qt 的 atEnd = `openMode==NotOpen || (d->isBufferEmpty() && bytesAvailable()==0)`
+	 * （qiodevice.cpp:910-920），而 isBufferEmpty 带**顺序设备事务分支**
+	 * （qiodevice_p.h:125-129：`transactionStarted && isSequential() &&
+	 * transactionPos == buffer.size()` ⇒ 视为空）。旧实现只看 bufferedBytes>0，
+	 * 顺序设备事务中「已被事务消费、但仍留在环里」的字节会被算成有缓冲 ⇒ atEnd
+	 * 返回 false，而 Qt 此时返回 true。本框架已有同口径的 XIODevicePrivate_isBufferEmpty
+	 * （XIODevicePrivate.c:395-406，含事务分支），此前未被 atEnd 使用。 */
+	if (self->m_d && !XIODevicePrivate_isBufferEmpty(self->m_d, self->m_currentReadChannel))
 		return false;
 	return XIODevice_bytesAvailable_base(self) == 0;
 }

@@ -14,6 +14,14 @@
  *             itemBelow（平铺行反查）、setColumnCount（列数状态
  *             承载）与 setHeaderLabel（单标签转发批量族）。
  * @note       模块总开关 XTABLEWIDGET_ON；XTreeWidget→XTreeView。
+ * @note       [B19 2026-11-20] 派生宿主真消费 wordWrap / allColumnsShowFocus：
+ *             自绘路径逐**可见行**（含子条目）按内容测高（与裸 XTreeView
+ *             的 xtv_rowHeightAt 同口径：wrap 关回落统一行高；
+ *             uniformRowHeights=true 时全部行走**首项**测高，对齐 Qt
+ *             defaultItemHeight，qtreeview.cpp:3583-3589/:3462-3466），
+ *             行 y 累计/visualItemRect/itemAt/滚动范围与
+ *             绘制同源；allColumnsShowFocus=true 时在当前顶层行画跨视口宽
+ *             焦点框，false 路径画当前单格框（门禁与裸视图一致）。
  * @author     XinYueC 团队
  ******************************************************************************/
 #ifndef XTREEWIDGET_H
@@ -125,6 +133,19 @@ typedef struct XTreeWidget
                                        默认 1；>1 时单元格部件列容量经
                                        xtw_ensureCellCols 同步扩容；
                                        自绘仍为单文本列渲染）。 */
+    /* [B19 2026-11-20] wordWrap 逐可见行测高缓存（**尾部追加**；init 整清）。
+     * 规则：结构体新增字段一律尾部追加（AGENTS.md 结构体初值铁律），
+     * 本批通过文件级负数组布局断言锁死「追加在 m_columnCount 之后」。
+     * 语义：wordWrap=true 且 uniformRowHeights=false 时，每一可见行
+     * （顶层条目及其展开子条目，前序序号即下标）按内容测高并缓存；
+     * 生成号覆盖视图宽/列宽/列隐藏/**解析后字体**（家族/样式名/点大/
+     * 像素大/字重/样式/拉伸/字母与词间距）/缩进/行高/条目指针/深度/
+     * 勾选态/逐列文本，命中即返回。0 生成号是「永不命中」哨兵；容量
+     * 上限 32767 行（超出退化为逐次测量，不溢出/不误截断）。 */
+    int16_t* m_wrapHeights;       /**< 逐可见行测高缓存（像素；对象拥有）。 */
+    uint32_t* m_wrapStamps;       /**< 逐可见行缓存生成号（对象拥有）。 */
+    int16_t m_wrapHeightCount;    /**< 缓存逻辑长度。 */
+    int16_t m_wrapHeightCapacity; /**< 缓存容量。 */
 } XTreeWidget;
 
 /* ==================== 生命周期 ==================== */
@@ -405,10 +426,13 @@ int XTreeWidget_insertTopLevelItems(XTreeWidget* self, int index,
  * @param self 目标控件。
  * @param row 行号（平铺顶层行号）。
  * @return 视图坐标矩形；越界返回全零矩形。
- * @note 几何与自绘一致：y 按之前各行展开态子树行数累计 × 行高、
- *       高 = 行高（m_rowHeight，未配置回退 24）；顶层行深度 0 故
+ * @note 几何与自绘一致：y 按之前各可见行（展开态子树行，含子条目）
+ *       逐行累计其**有效行高**、高 = 本行有效行高；顶层行深度 0 故
  *       x=0、宽=控件宽，缩进（indentation）预留给子行几何。表头
- *       不占行带。行折叠时折叠行的子树不参与累计。
+ *       不占行带。行折叠时折叠行的子树不参与累计。[B19 2026-11-20]
+ *       wordWrap=true 时有效行高按内容自适应；uniformRowHeights=true
+ *       时全部行走首项测高（Qt defaultItemHeight 口径），与绘制/itemAt/
+ *       滚动范围同一行走累加函数。
  */
 XRect XTreeWidget_visualItemRect(const XTreeWidget* self, int row);
 /** @brief 查询当前排序列（对标 sortColumn）。
@@ -456,9 +480,14 @@ void* XTreeWidget_itemPressed_signal(XTreeWidget* self, int row);
  * @param self 目标控件。
  * @param row 行号（平铺顶层行号）。
  * @return 信号槽地址（连接用句柄）。
- * @note 真实发射点：双击激活路径（对标 Qt 平台双击激活语义）。
- *       键盘激活（Enter/Return）路径未建立——本控件基线无键盘
- *       事件处理，句柄先行预留，待键盘导航接入后补发射点。
+ * @note 真实发射点：① 双击激活路径（对标 Qt 平台双击激活语义，
+ *       XTreeWidget.c 的 VXTreeWidget_mouseDoubleClickEvent）；
+ *       ② [B22 2026-11-20] 键盘激活路径：当前项上按 Enter/Return
+ *       （非编辑态）发射，载荷=当前顶层行（Qt 6.8
+ *       qabstractitemview.cpp:2544-2554 发 activated → qtreewidget.cpp:
+ *       2589-2590 转 itemActivated → qtreewidget.cpp:2327-2331 载荷
+ *       item+column；本控件载荷只带行号）。两条路径互不重复发
+ *       （键盘与双击是两种激活，Qt 亦然）。
  */
 void* XTreeWidget_itemActivated_signal(XTreeWidget* self, int row);
 /** @brief itemEntered(row) 信号（鼠标进入新顶层行时发射并返回地址）。
@@ -588,18 +617,27 @@ int XTreeWidget_selectedItems(const XTreeWidget* self, int* outRows,
  */
 int XTreeWidget_findItems(const XTreeWidget* self, const char* text,
                           int flags, int* outRows, int maxCount);
-/** @brief 按列文本排序顶层条目（对标 sortItems；冒泡实现）。
+/** @brief 按列文本排序条目（对标 sortItems；冒泡实现）。
  * @param self 目标控件。
- * @param column 排序列（本控件恒单文本列，仅 0 有效）。
+ * @param column 排序列（列 0 = 条目自身文本；列 1+ = extraTexts 槽文本；
+ *               越界列视为 ""）。
  * @param order 排序序：0=升序（AscendingOrder），1=降序
  *              （DescendingOrder）；其余值忽略。
  * @return 无返回值。
  * @note 整行数据随动重排：条目指针（连同其子树）、单元格挂载部件
- *       行表、展开状态表三者整体换位（平行数组行下标对齐不破坏）；
- *       当前项/选择按行号承载不随动（与 XTableWidget_sortItems 同
- *       口径）。排序键为条目 UTF-8 文本 XStrcmp（空文本视为 ""），
- *       稳定冒泡、相等不换位。结果写入 m_sortColumn/m_sortOrder
- *       （sortColumn 读取）。
+ *       行表、展开状态表三者整体换位（平行数组行下标对齐不破坏）。
+ *       排序键为该列 UTF-8 文本 XStrcmp（空文本视为 ""），稳定冒泡、
+ *       相等不换位。结果写入 m_sortColumn/m_sortOrder（sortColumn
+ *       读取）。
+ * @note 〔2026-11-21 修正〕① 排序键**按给定列**取（此前文档写"恒单
+ *       文本列仅 0 有效"与实现不符——控件支持多列，extraTexts 槽可写
+ *       列 1+）；② **子条目递归排序**（对标 Qt
+ *       `rootItem->sortChildren(column, order, true)`，qtreewidget.cpp:559）
+ *       ——此前只排顶层行；③ **选区与当前项随条目重排**（对标 Qt
+ *       `changePersistentIndexList`，qtreewidget.cpp:322）——此前选择
+ *       留在旧行号、变成别的条目；迁移**静默**（Qt 选择模型在
+ *       `_q_layoutChanged` 竖排提示分支只重排不发信号，
+ *       qitemselectionmodel.cpp:1005-1057）。
  */
 void XTreeWidget_sortItems(XTreeWidget* self, int column, int order);
 
@@ -613,8 +651,9 @@ void XTreeWidget_sortItems(XTreeWidget* self, int column, int order);
  * @param y 控件内容坐标 y。
  * @return 平铺顶层行号；越界（x/y 为负、x 超控件宽、y 超出行带
  *         总高）返回 -1。
- * @note 几何与自绘/鼠标命中同一口径：行带 y 按之前各行展开态子树
- *       行数累计（折叠行的子树不占位）、高 = 行高，表头不占行带。
+ * @note 几何与自绘/鼠标命中同一口径：行带 y 按之前各可见行（展开态
+ *       子树行，含子条目）逐行有效高累计（折叠行的子树不占位；[B19]
+ *       wordWrap=true 时有效高按内容自适应），表头不占行带。
  *       基类 XTreeView 的 indexAt 按内部 m_model 固定网格反推，与
  *       本控件条目树几何不一致，故不走基类虚槽分派。
  */
@@ -733,8 +772,12 @@ int XTreeWidget_itemBelow(const XTreeWidget* self, int row);
  *       即时可用，并按 Qt 口径把表头条目补到同列数（新增列头文本取
  *       列号 "N"，对齐 QTreeModel::setColumnCount 的 `QString::number(i+1)`，
  *       qtreewidget.cpp:163-165）；缩列时表头条目同步裁剪。
- *       自绘当前仍为平铺单文本列渲染（每行一次 drawText），多列渲染
- *       待列绘制路径建立后接入。
+ *       自绘为多列条目渲染（列 0 = 树列文本 + 缩进/分支，列 1+ 各画在
+ *       xtw_columnSpan 列带内）。
+ *       **[Qt 对齐 2026-11-22] columnCount==0 不绘条目文本/勾选框**：
+ *       Qt `QTreeView::drawTree`（qtreeview.cpp:1523）在
+ *       `d->header->count()==0` 时提前返回，0 列没有可绘的条目格；本批
+ *       删除了历史「0 列按整视口宽画文本」回退（行底色/分隔线仍照常）。
  */
 void XTreeWidget_setColumnCount(XTreeWidget* self, int count);
 

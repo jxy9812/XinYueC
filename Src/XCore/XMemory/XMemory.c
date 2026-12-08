@@ -1,8 +1,17 @@
 ﻿#include"XMemory.h"
 #include<string.h>
+#include<stdlib.h>
 #include"XMultiPool.h"
 #include"XAtomic.h"
 #include"XMemory_config.h"
+/* [2026-12-08 FIX-REALLOC 复核修复] stdlib.h 提到文件头：下方
+ * xmemory_system_* 桌面系统槽包装（本文件无条件编译段）调用
+ * malloc/free/realloc/calloc，此前声明在桌面平台臂内的
+ * #include<stdlib.h>（原 :265）位于这些函数**之后** ⇒ 全臂 9 条
+ * implicit-declaration 警告（gcc 靠内建原型侥幸运行正确，按 C 标准
+ * 属 UB：-fno-builtin 或无内建补偿的工具链会把返回指针按 int 截断
+ * ⇒ 堆损坏）。文件头已无条件包含 string.h（各臂同编译），stdlib.h
+ * 同口径提升，桌面臂内原 include 移除（include 守卫使其本就幂等）。 */
 // ============ 组合内存池（HYBRID）内部函数 ============
 // 小于等于阈值走 MULTIPOOL 槽位（池被裁剪时按回落链自动换装），大于走系统堆
 #if XMEMORY_HYBRID_ON
@@ -15,30 +24,36 @@ static void* hybrid_malloc(size_t size);
 /* ============================================================================
  * 全局内存统计（分发层按类型记账 + 池聚合）
  * ============================================================================ */
+
+/* 系统槽请求尺寸头（16 字节，置于用户指针**之前**）：free/realloc 侧
+   回查不到「请求字节数」，历史实现按分配器**可用字节数**记账——同一块
+   在分配/释放两侧虽一致，但**绝对值随分配器内部状态跳变**：glibc 在
+   「切分后剩余不足 MINSIZE(32)」时**不切分**，把整块（最多多 31 字节）
+   交给调用方 ⇒ 同一请求（如 1120 字节）的可用字节数在 1128 / 1144 之间
+   跳 ⇒ 框架堆计数出现 **±16 字节记账抖动**（非泄漏：边界字节数不变，
+   只是分配到的块尺寸不同）。
+   后果（2026-11-18 实测）：qt-align 泄漏门（容差 0）偶发假红——
+   XToolTip.showHideLifecycle「首遍 +16 字节且复核遍仍增长」；
+   XComboBox.sizeAdjustPolicyRepeatedRoundsNoLeak 的 ±16 抖动带偶发越界
+   （实测 ±32）。
+   修法：分配时在用户指针前留 16 字节头存**请求字节数**，释放/重分配侧
+   从头部回查 ⇒ 记账恒等于请求字节数（分配/释放两侧同源同值），堆计数
+   不再受分配器切分策略影响。
+   16 字节头 ⇒ 返回指针仍 16 字节对齐（malloc 对齐 16，前移 16 不变），
+   且用户数据区紧邻头部、越界写不会破坏头部字段。
+   注：本头只在**桌面系统槽**（本文件的 xmemory_system_* 包装）生效；
+   FreeRTOS/裸机的系统槽走 pvPortMalloc/可变池，不经此包装。 */
+#define XMEMORY_SYSTEM_HEADER 16
+
 #if XMEMORY_STATISTICS_ON
 
-/* 系统分配器可用字节原语：free/realloc 无法回查请求大小，统一按分配器
-   可用字节数记账（同一块在分配/释放两侧一致），统计值略大于请求字节数。
-   无可用原语的平台不编译系统口径记账，systemBytes 恒为 0（池口径不受
-   影响）。 */
-#if defined(_WIN32)
-#include <malloc.h>
-#define XMEMORY_SYSTEM_USABLE(ptr) ((size_t)_msize(ptr))
-#elif defined(__APPLE__)
-#include <malloc/malloc.h>
-#define XMEMORY_SYSTEM_USABLE(ptr) ((size_t)malloc_size(ptr))
-#elif defined(__linux__) || defined(__GLIBC__) || defined(__BIONIC__)
-#include <malloc.h>
-#define XMEMORY_SYSTEM_USABLE(ptr) ((size_t)malloc_usable_size(ptr))
-#elif defined(__FreeBSD__)
-#include <malloc_np.h>
-#define XMEMORY_SYSTEM_USABLE(ptr) ((size_t)malloc_usable_size(ptr))
-#endif
-
-/* 系统口径记账条件：统计宏开启 + 有可用字节原语；记账在
+/* 系统口径记账条件：统计宏开启 + 桌面平台（系统槽由本文件的
+   xmemory_system_* 包装，记账随分配/释放同源）；记账在
    XMemory_malloc/free/realloc/calloc 分发层完成，使用库内跨平台原子
-   变量（XAtomic），全部受本宏约束。 */
-#if XMEMORY_STATISTICS_ON && defined(XMEMORY_SYSTEM_USABLE) && \
+   变量（XAtomic），全部受本宏约束。非桌面平台（FreeRTOS/裸机）系统槽
+   走 pvPortMalloc/可变池，无头部可言 ⇒ 不编译系统口径记账，
+   systemBytes 恒为 0（池口径不受影响）。 */
+#if XMEMORY_STATISTICS_ON && \
     (defined(_WIN32) || defined(__linux__) || defined(__APPLE__) || defined(__BSD__))
 #define XMEMORY_STAT_TRACK_SYSTEM 1
 static bool xmemory_stat_enabled = true;
@@ -143,11 +158,6 @@ XMemoryStatistics XMemory_statistics(XMemoryType type)
 
 #if XMEMORY_STAT_TRACK_SYSTEM
 
-static size_t xmemory_system_usable(void* ptr)
-{
-	return ptr ? XMEMORY_SYSTEM_USABLE(ptr) : 0;
-}
-
 static void xmemory_stat_alloc(size_t block)
 {
 	XAtomic_fetch_add_size_t(&xmemory_stat_systemBytes, block, XAtomic_MemoryOrder_Release);
@@ -173,46 +183,84 @@ static void xmemory_stat_realloc(size_t oldBlock, size_t newBlock)
 
 /* 槽位表函数内嵌记账/清账（设计：分配函数内嵌记账、释放函数内嵌清账）——
  * 任何调用路径（XMemory_free 封装、XClass 直调 method->free、其他裸
- * method->free）账目自动对称；自定义表未内嵌记账，两侧直调同样对称。 */
+ * method->free）账目自动对称；自定义表未内嵌记账，两侧直调同样对称。
+ *
+ * 请求尺寸头（XMEMORY_SYSTEM_HEADER）：用户指针**前**留 16 字节存本次
+ * 请求字节数，释放/重分配侧从头部回查 ⇒ 记账按请求字节数同源同值。 */
+static inline size_t* xmemory_system_req(void* userPtr)
+{
+	return (size_t*)((char*)userPtr - XMEMORY_SYSTEM_HEADER);
+}
+
 static void* xmemory_system_malloc(size_t size)
 {
-	void* ptr = malloc(size);
+	char* base;
+	void* ptr;
+	if (size > (size_t)-1 - XMEMORY_SYSTEM_HEADER) return NULL;
+	base = (char*)malloc(size + XMEMORY_SYSTEM_HEADER);
+	if (!base) return NULL;
+	*(size_t*)base = size;
+	ptr = base + XMEMORY_SYSTEM_HEADER;
 #if XMEMORY_STAT_TRACK_SYSTEM
-	if (ptr && xmemory_stat_enabled)
-		xmemory_stat_alloc(xmemory_system_usable(ptr));
+	if (xmemory_stat_enabled)
+		xmemory_stat_alloc(size);
 #endif
 	return ptr;
 }
 static void* xmemory_system_realloc(void* ptr, size_t size)
 {
+	char* base;
+	size_t oldReq;
+	if (!ptr) return xmemory_system_malloc(size);
+	base = (char*)ptr - XMEMORY_SYSTEM_HEADER;
+	oldReq = *(size_t*)base;
+	/* realloc(ptr, 0)：释放原块并返回 NULL（与 libc 同语义）。 */
+	if (size == 0) {
+		free(base);
 #if XMEMORY_STAT_TRACK_SYSTEM
-	size_t oldBlock = ptr ? xmemory_system_usable(ptr) : 0;
-	void* newPtr = realloc(ptr, size);
-	/* 失败（newPtr 为 NULL 且 size 非零）时原块保持有效，不调整计数；
-	   realloc(ptr, 0) 释放原块并返回 NULL，按释放调整。 */
-	if ((newPtr || size == 0) && xmemory_stat_enabled)
-		xmemory_stat_realloc(oldBlock, xmemory_system_usable(newPtr));
-	return newPtr;
-#else
-	return realloc(ptr, size);
+		if (xmemory_stat_enabled)
+			xmemory_stat_release(oldReq);
 #endif
+		return NULL;
+	}
+	if (size > (size_t)-1 - XMEMORY_SYSTEM_HEADER) return NULL;
+	base = (char*)realloc(base, size + XMEMORY_SYSTEM_HEADER);
+	/* 失败（返回 NULL 且 size 非零）时原块保持有效，不调整计数。 */
+	if (!base) return NULL;
+	*(size_t*)base = size;
+#if XMEMORY_STAT_TRACK_SYSTEM
+	if (xmemory_stat_enabled)
+		xmemory_stat_realloc(oldReq, size);
+#endif
+	return base + XMEMORY_SYSTEM_HEADER;
 }
 static void* xmemory_system_calloc(size_t count, size_t size)
 {
-	void* ptr = calloc(count, size);
+	size_t total;
+	char* base;
+	void* ptr;
+	/* 溢出防护：count*size + 头部不得回绕。 */
+	if (size != 0 && count > ((size_t)-1 - XMEMORY_SYSTEM_HEADER) / size)
+		return NULL;
+	total = count * size;
+	base = (char*)calloc(1, total + XMEMORY_SYSTEM_HEADER);
+	if (!base) return NULL;
+	*(size_t*)base = total;
+	ptr = base + XMEMORY_SYSTEM_HEADER;
 #if XMEMORY_STAT_TRACK_SYSTEM
-	if (ptr && xmemory_stat_enabled)
-		xmemory_stat_alloc(xmemory_system_usable(ptr));
+	if (xmemory_stat_enabled)
+		xmemory_stat_alloc(total);
 #endif
 	return ptr;
 }
 static void xmemory_system_free(void* ptr)
 {
+	if (!ptr) return;
 #if XMEMORY_STAT_TRACK_SYSTEM
-	if (ptr && xmemory_stat_enabled)
-		xmemory_stat_release(xmemory_system_usable(ptr));
+	if (xmemory_stat_enabled)
+		xmemory_stat_release(*xmemory_system_req(ptr));
 #endif
-	free(ptr);
+	free((char*)ptr - XMEMORY_SYSTEM_HEADER);
 }
 
 /* ============================================================================
@@ -223,8 +271,8 @@ static void xmemory_system_free(void* ptr)
  * 接入自定义后端。
  * ============================================================================ */
 #if defined(_WIN32) || defined(__linux__) || defined(__APPLE__) || defined(__BSD__)
-#include<stdlib.h>
-/* 桌面：系统槽 = libc malloc 族（统计包装版） */
+/* 桌面：系统槽 = libc malloc 族（统计包装版；stdlib.h 已提升至文件头，
+ * 见文件头部 [2026-12-08 FIX-REALLOC 复核修复] 注记） */
 #define XMEMORY_SLOT_SYSTEM {xmemory_system_malloc,xmemory_system_free,xmemory_system_realloc,xmemory_system_calloc}
 #elif defined(__FreeRTOS__)
 #include"FreeRTOS.h"
@@ -232,11 +280,22 @@ static void xmemory_system_free(void* ptr)
  * 3 参（末参 type）。经 2 参槽直接调 3 参实现时，xtensa 窗口化尾调用（jx）
  * 会把 type 所在的 a4 复用为跳转目标寄存器 → isMalloc 读到垃圾 type →
  * global_Memory[type] 越界 → 野指针跳转（ESP8266 真机：Fatal exception 0
- * IllegalInstructionCause epc1=0xbaa9e7b8）。以 2 参包装承接槽调用，再以
- * 普通 call 显式 3 参直调 isMalloc，type 正确经 a4 传递。 */
+ * IllegalInstructionCause epc1=0xbaa9e7b8）。calloc 槽仍按此口径以普通
+ * call 显式 3 参直调 isMalloc，type 正确经 a4 传递。
+ * [2026-12-08 FIX-REALLOC] FreeRTOS 槽不支持 realloc 语义：isMalloc 族
+ * 拿不到旧块尺寸，扩容时按新尺寸 memcpy 会越过旧块末尾读（未定义行为）
+ * ⇒ realloc 槽 fail-closed 返回 NULL。pvPortMalloc/vPortFree（heap_1~5）
+ * 没有「回查旧块尺寸」的公开接口，本槽内无法安全实现 realloc；所有调用
+ * 方（XContainer_realloc / XRealloc_* / 分发层）均有 NULL 分支，按「扩容
+ * 失败」处理而不是越界读。需要 realloc 的 FreeRTOS 固件请经
+ * XMemory_setMethod 换装自带尺寸记账的后端（参照 Drive/STM32/
+ * ShenzhouF407/app/board_mem.c 的 board_sys_realloc：heap_4 块头回查旧
+ * 可用尺寸后 malloc+按旧尺寸拷贝+free）。 */
 static void* __attribute__((unused)) xmemory_realloc_slot(void* ptr, size_t size)
 {
-	return XMemory_realloc_isMalloc(ptr, size, XMEMORY_TYPE_SYSTEM);
+	(void)ptr;
+	(void)size;
+	return NULL;
 }
 static void* __attribute__((unused)) xmemory_calloc_slot(size_t count, size_t size)
 {
@@ -665,6 +724,26 @@ int XMemcmp(const void* lhs, const void* rhs, size_t n)
 
 void* XMemory_realloc_isMalloc(void* ptr, size_t size, XMemoryType type)
 {
+	/* [2026-12-08 FIX-REALLOC] isMalloc 族拿不到旧块尺寸（这正是它与真
+	 * realloc 的区别），不可能安全实现「已有块的重分配」：旧实现在此
+	 * XMalloc(新尺寸) 后按**新尺寸** memcpy(newPtr, ptr, size) —— 扩容时
+	 * size > 旧块尺寸 ⇒ 越过旧块末尾读（未定义行为；碰巧能跑只是因为
+	 * malloc 块通常有余量）。收缩方向虽然读 newSize 字节不越界，但本函数
+	 * 无从得知 size 与旧尺寸的大小关系 ⇒ 对「已有块的重分配」一律
+	 * fail-closed 返回 NULL，原块保持有效（与 libc realloc 失败同语义），
+	 * 调用方按分配失败分支处理，不得当作已扩容继续使用。
+	 * 仅保留两条不涉及旧块数据、语义明确的安全分支（与 libc realloc 同
+	 * 口径）：ptr == NULL 等价 malloc（无旧块，不存在越界读）；size == 0
+	 * 等价 free 并返回 NULL。
+	 * 需要真正的扩容语义：走 XMemory_realloc 槽位（桌面 libc realloc 带
+	 * 16 字节请求尺寸头可回查旧尺寸 / 池分配器自记块尺寸 / 板级包装），或
+	 * 在调用点用 malloc + memcpy(旧尺寸) + free（既有做法见
+	 * Src/XGui/Widget/XItemEditorFactory.c 的 xievp_ensureCapacity）。
+	 * Qt 依据：Qt 容器增长从不「按新尺寸 memcpy 旧块」——QByteArray::
+	 * reallocData / QVector 扩容走 QArrayData::reallocateUnaligned
+	 * （qtbase src/corelib/tools/qarraydata.cpp），由分配器的 realloc
+	 * 保留旧块并以 QArrayData 头中的 alloc（旧容量）回查尺寸；本函数没有
+	 * 这条信息，Qt 侧亦无「无旧尺寸的搬迁式 realloc」对应用法。 */
 	if (ptr == NULL)
 		return XMalloc(size, type);
 	if (size == 0)
@@ -672,12 +751,7 @@ void* XMemory_realloc_isMalloc(void* ptr, size_t size, XMemoryType type)
 		XFree(ptr, type);
 		return NULL;
 	}
-	void* newPtr = XMalloc(size, type);
-	if (newPtr == NULL)
-		return NULL;
-	memcpy(newPtr,ptr,size);
-	XFree(ptr, type);
-	return newPtr;
+	return NULL;
 }
 
 void* XMemory_calloc_isMalloc(size_t count, size_t size, XMemoryType type)

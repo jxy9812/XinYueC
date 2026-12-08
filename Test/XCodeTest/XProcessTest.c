@@ -20,6 +20,7 @@
 #include "XDeviceFile.h"
 #include "XMemory.h"
 #include "XPrintf.h"
+#include <stdlib.h>
 #include <string.h>
 
 #define XPTEST_CHECK(condition, message) \
@@ -37,6 +38,54 @@ static XFd xprocesstest_open_file(const XString* path, int mode, int* error)
     options.m_openMode = mode;
     options.m_target = path;
     return XDevice_open(XDeviceType_File, &options, error);
+}
+
+/**
+ * @brief 解析测试用临时根目录。
+ * @details
+ * 优先取环境变量 XYC_TEST_TMP：安卓等目标没有 /tmp，可用该变量指向可写目录
+ * （如 /data/local/tmp）。变量缺失或为空时回退 "/tmp"，桌面行为与改动前一致。
+ */
+static const char* XProcessTest_tmpRoot(void)
+{
+    const char* root = getenv("XYC_TEST_TMP");
+    if (root && root[0] != '\0') return root;
+    return "/tmp";
+}
+
+/**
+ * @brief 判定子进程回显的工作目录是否等于期望目录。
+ * @details
+ * 子进程 `pwd` 回显的是**物理路径**（符号链接已解析），而设置进去的可能是
+ * 逻辑路径（例如 /tmp 在部分系统是 /private/tmp 的软链），字面比对会误判。
+ * 故先按字面比对，再把期望目录经 XDeviceFile_resolvePath(Canonical) 解析后
+ * 二次比对；两次都不成立才判失败。比较前去掉 pwd 输出末尾的换行。
+ */
+static bool XProcessTest_workingDirectoryMatches(XByteArray* output,
+                                                 const char* expected)
+{
+    char actual[512];
+    size_t size;
+    XString* expectedPath;
+    XString* canonical;
+    bool matched = false;
+    if (!output || !expected || expected[0] == '\0') return false;
+    size = XByteArray_size_base(output);
+    if (size == 0u || size >= sizeof(actual)) return false;
+    memcpy(actual, XByteArray_data(output), size);
+    actual[size] = '\0';
+    while (size > 0u && (actual[size - 1u] == '\n' || actual[size - 1u] == '\r'))
+        actual[--size] = '\0';
+    if (actual[0] == '\0') return false;
+    if (strcmp(actual, expected) == 0) return true;
+    expectedPath = XString_create_utf8(expected);
+    canonical = XString_create();
+    if (expectedPath && canonical &&
+        XDeviceFile_resolvePath(expectedPath, canonical, XPathStyle_Canonical))
+        matched = (strcmp(actual, XString_toUtf8(canonical)) == 0);
+    if (canonical) XClassDelete(canonical);
+    if (expectedPath) XClassDelete(expectedPath);
+    return matched;
 }
 
 static bool XProcessTest_environment(void)
@@ -148,6 +197,8 @@ static bool XProcessTest_environmentAndWorkingDirectory(void)
         "-c", "printf \"$XPROCESS_SET_ENV_TEST\""
     };
     const char* directoryArguments[] = { "-c", "pwd" };
+    /* 工作目录取测试临时根目录（默认 /tmp，可用 XYC_TEST_TMP 覆盖）。 */
+    const char* workingDirectory = XProcessTest_tmpRoot();
     XProcessEnvironment environment;
     XProcess* process = XProcess_create();
     XByteArray* output;
@@ -190,13 +241,12 @@ static bool XProcessTest_environmentAndWorkingDirectory(void)
     XClassDelete(process);
 
     process = XProcess_create();
-    XPTEST_CHECK(process && XProcess_setWorkingDirectory_utf8(process, "/tmp") &&
+    XPTEST_CHECK(process && XProcess_setWorkingDirectory_utf8(process, workingDirectory) &&
                  XProcess_start_utf8(process, "sh", directoryArguments, 2,
                                      XIODevice_ReadOnly), "start working directory process");
     XPTEST_CHECK(XProcess_waitForFinished(process, 3000), "wait working directory process");
     output = XProcess_readAllStandardOutput(process);
-    XPTEST_CHECK(output && XByteArray_size_base(output) >= 5 &&
-                 memcmp(XByteArray_data(output), "/tmp", 4) == 0,
+    XPTEST_CHECK(XProcessTest_workingDirectoryMatches(output, workingDirectory),
                  "working directory child value");
     XClassDelete(output);
     XClassDelete(process);

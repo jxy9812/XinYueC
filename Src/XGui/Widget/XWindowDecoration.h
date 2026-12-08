@@ -219,16 +219,20 @@ bool XWindowDecoration_isShaded(const XWidget* top);
 int XWindowDecoration_dragSnapshotStepCount(void);
 
 /**
- * @brief      fbdev 面板矩形探测（无 WM 单屏语义；非 fbdev 环境恒 false）。
- * @details    显示驱动在位时输出整面板矩形（0,0,面板宽,面板高）并返回
- *             true——语义与装饰内部 xwd_panelRect(NULL,·) 一致（桌面 WM
- *             环境无驱动、XScreen 回退需窗口上下文，此处恒 false）。消费
- *             方=自绘拖移的顶层窗口（屏幕键盘紧凑悬浮拖移等）：拖动走廊
- *             按面板钳边，与 xwd_applyMove 同口径。
- * @param      outPanel 输出面板矩形；可 NULL（仅作环境探测）。
- * @return     fbdev 显示驱动在位返回 true。
+ * @brief      fbdev 面板矩形探测（无 WM 单屏语义；按值返回）。
+ * @details    显示驱动在位时返回整面板矩形（0,0,面板宽,面板高）——语义与
+ *             装饰内部 xwd_panelRect(NULL,·) 一致（桌面 WM 环境无驱动、
+ *             XScreen 回退需窗口上下文，此时返回零矩形）。消费方=自绘拖移
+ *             的顶层窗口（屏幕键盘紧凑悬浮拖移等）：拖动走廊按面板钳边，
+ *             与 xwd_applyMove 同口径。
+ * @return     fbdev 显示驱动在位时返回面板矩形；否则返回**零矩形**
+ *             `{0,0,0,0}` ⇒ 调用方以 `!XRect_isNull(&r)` 判「fbdev 在位并
+ *             取得面板几何」（面板宽/高恒 > 0，故不会与零矩形混淆）。
+ * @note       [按值返回 2026-11-25] 原 `bool(XRect* outPanel)` 出参入口已
+ *             删除（不保留包装）；原「outPanel 传 NULL 仅作环境探测」的用法
+ *             等价于丢弃返回值、只看 `!XRect_isNull`。
  */
-bool XWindowDecoration_fbdevPanelRect(XRect* outPanel);
+XRect XWindowDecoration_fbdevPanelRect(void);
 
 /**
  * @brief      顶层窗口从 oldG 让出到 newG 的暴露条带按归属归位还原。

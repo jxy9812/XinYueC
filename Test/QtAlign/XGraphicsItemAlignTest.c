@@ -31,6 +31,7 @@
 #include "xq_align.h"
 
 #include "XGraphicsItem.h"
+#include "XGraphicsScene.h"
 #include "XObject.h"
 #include "XClass.h"
 #include "XMemory.h"
@@ -179,6 +180,106 @@ static XGraphicsEllipseProbe* xq_ellipseProbeCreate(float w, float h)
     p->m_w = w;
     p->m_h = h;
     ++s_ellipseAlive;
+    return p;
+}
+
+/* ==================== 探针图元（覆写 ItemChange，观测 setOpacity 通知） === */
+
+/*
+ * 覆写 ItemChange 记录前置/后置透明度通知的次数与载荷，并支持前置通知
+ * 改写目标值（对标 Qt itemChange 返回变体）。用于 setOpacity 对齐验收：
+ * 通知时机、载荷（原始/改写值/未夹取）、返回值改写与早退分支。
+ */
+XCLASS_DEFINE_BEGING(XGraphicsOpacityChangeProbe)
+XCLASS_DEFINE_EXTEND_END(XGraphicsOpacityChangeProbe, XGraphicsItem)
+
+typedef struct XGraphicsOpacityChangeProbe
+{
+    XGraphicsItem m_base;        /**< 基类；必须第一个。 */
+    float m_w;                   /**< 包围盒宽。 */
+    float m_h;                   /**< 包围盒高。 */
+    int m_opChangeCount;         /**< ItemOpacityChange（前置）次数。 */
+    int m_opHasChangedCount;     /**< ItemOpacityHasChanged（后置）次数。 */
+    float m_lastPreValue;        /**< 最近一次前置载荷（原始请求值）。 */
+    float m_lastPostValue;       /**< 最近一次后置载荷（改写后未夹取值）。 */
+    bool m_rewritePre;           /**< 前置通知是否改写目标值。 */
+    float m_rewriteTo;           /**< 改写目标值。 */
+    int m_log[16];               /**< 通知顺序日志（25=前置 / 26=后置）。 */
+    int m_logCount;              /**< 日志条数。 */
+} XGraphicsOpacityChangeProbe;
+
+static int s_opChangeAlive = 0;
+
+static XRectF xq_opChangeBoundingRect(const XGraphicsItem* self)
+{
+    XGraphicsOpacityChangeProbe* p = (XGraphicsOpacityChangeProbe*)self;
+    XRectF out;
+    out.x = 0.0f;
+    out.y = 0.0f;
+    out.width = p ? p->m_w : 0.0f;
+    out.height = p ? p->m_h : 0.0f;
+    return out;
+}
+
+static const void* xq_opChangeItemChange(XGraphicsItem* base, int change,
+                                         const void* value)
+{
+    XGraphicsOpacityChangeProbe* p = (XGraphicsOpacityChangeProbe*)base;
+    if (!p) return value;
+    switch ((XGraphicsItemChange)change) {
+    case XGraphicsItemChange_ItemOpacityChange:
+        ++p->m_opChangeCount;
+        if (value) p->m_lastPreValue = *(const float*)value;
+        if (p->m_logCount < (int)(sizeof(p->m_log) / sizeof(p->m_log[0])))
+            p->m_log[p->m_logCount++] = 25;
+        if (p->m_rewritePre) return &p->m_rewriteTo;
+        break;
+    case XGraphicsItemChange_ItemOpacityHasChanged:
+        ++p->m_opHasChangedCount;
+        if (value) p->m_lastPostValue = *(const float*)value;
+        if (p->m_logCount < (int)(sizeof(p->m_log) / sizeof(p->m_log[0])))
+            p->m_log[p->m_logCount++] = 26;
+        break;
+    default:
+        break;
+    }
+    return XClass_Parent(XGraphicsItem, EXGraphicsItem_ItemChange,
+                         XGraphicsItem_ItemChangeSlot)(base, change, value);
+}
+
+static void xq_opChangeDeinit(XGraphicsItem* base)
+{
+    --s_opChangeAlive;
+    XClass_Deinit_Parent(XGraphicsItem, base);
+}
+
+static XVtable* XGraphicsOpacityChangeProbe_class_init(void)
+{
+    XVTABLE_INIT_DEFAULT(XGraphicsOpacityChangeProbe)
+    XVTABLE_INHERIT_XCLASS(XGraphicsItem);
+    XVTABLE_OVERLOAD_DEFAULT(EXClass_Deinit, xq_opChangeDeinit);
+    XVTABLE_OVERLOAD_DEFAULT(EXGraphicsItem_BoundingRect,
+                             xq_opChangeBoundingRect);
+    XVTABLE_OVERLOAD_DEFAULT(EXGraphicsItem_ItemChange, xq_opChangeItemChange);
+    return XVTABLE_DEFAULT;
+}
+
+static XGraphicsOpacityChangeProbe* xq_opChangeCreate(float w, float h)
+{
+    XGraphicsOpacityChangeProbe* p =
+        (XGraphicsOpacityChangeProbe*)XMemory_malloc(
+            sizeof(*p), XCLASS_DEFAULT_MEMORY_TYPE);
+    if (!p) return NULL;
+    XMemset(p, 0, sizeof(*p));
+    XGraphicsItem_init(&p->m_base);
+    XClassSetVtable(p, XGraphicsOpacityChangeProbe);
+    Set_Class_Memory(p, XCLASS_DEFAULT_MEMORY_TYPE);
+    Set_Class_IsHeap(p, true);
+    p->m_w = w;
+    p->m_h = h;
+    p->m_lastPreValue = -999.0f;
+    p->m_lastPostValue = -999.0f;
+    ++s_opChangeAlive;
     return p;
 }
 
@@ -1145,4 +1246,179 @@ XQ_TEST(XGraphicsItem, singularInvertFallbackReturnsInput)
     XClassDelete(a);
     XClassDelete(b);
     XQ_EQ_I64(s_rectAlive, 0);
+}
+
+/* ==================== setOpacity 通知链 + 场景标脏（Qt 6.8 对齐） ==================== */
+
+/**
+ * @brief setOpacity 全流程对齐 Qt 6.8.3 qgraphicsitem.cpp:2837-2872。
+ * @details 本机 Qt 6.8.0 探针（/tmp/op_probe/op2.cpp）实测口径逐条锁定：
+ *          - 枚举值 ItemOpacityChange=25 / ItemOpacityHasChanged=26；
+ *          - set 0.5 ⇒ 通知顺序 [25,26]，前后置载荷均 0.5；
+ *          - 同值再 set ⇒ 只发前置 [25]（早退在前置后、后置前）；
+ *          - set -1 ⇒ opacity 夹 0，但前后置载荷都是原始 -1（未夹取）；
+ *          - 前置改写 0.9→0.3 ⇒ 生效 0.3、后置载荷 0.3；
+ *          - 前置改写 0.9→5.0 ⇒ opacity 夹 1.0、后置载荷 5.0（改写后未夹取）。
+ */
+XQ_TEST(XGraphicsItem, setOpacityNotificationChain)
+{
+    XGraphicsOpacityChangeProbe* p = xq_opChangeCreate(40.0f, 30.0f);
+    XGraphicsItem* it = &p->m_base;
+    int i;
+
+    XQ_CHECK_PTR(p);
+    /* 枚举值逐值对齐 Qt qgraphicsitem.h:99-100。 */
+    XQ_EQ_I64((long long)XGraphicsItemChange_ItemOpacityChange, 25);
+    XQ_EQ_I64((long long)XGraphicsItemChange_ItemOpacityHasChanged, 26);
+    XQ_CHECK(xq_closeRel(XGraphicsItem_opacity(it), 1.0));
+
+#define XQ_RESET_OPLOG()                                                       \
+    do {                                                                       \
+        p->m_opChangeCount = 0;                                                \
+        p->m_opHasChangedCount = 0;                                            \
+        p->m_lastPreValue = -999.0f;                                           \
+        p->m_lastPostValue = -999.0f;                                          \
+        p->m_logCount = 0;                                                     \
+        for (i = 0; i < (int)(sizeof(p->m_log) / sizeof(p->m_log[0])); ++i)    \
+            p->m_log[i] = 0;                                                   \
+    } while (0)
+
+    /* ① set 0.5：前置+后置各一次，载荷均 0.5，顺序 [25,26]。 */
+    XQ_RESET_OPLOG();
+    XGraphicsItem_setOpacity(it, 0.5f);
+    XQ_CHECK(xq_closeRel(XGraphicsItem_opacity(it), 0.5));
+    XQ_EQ_I64(p->m_opChangeCount, 1);
+    XQ_EQ_I64(p->m_opHasChangedCount, 1);
+    XQ_CHECK(xq_closeRel(p->m_lastPreValue, 0.5));
+    XQ_CHECK(xq_closeRel(p->m_lastPostValue, 0.5));
+    XQ_EQ_I64(p->m_logCount, 2);
+    XQ_EQ_I64(p->m_log[0], 25);
+    XQ_EQ_I64(p->m_log[1], 26);
+
+    /* ② 同值再 set 0.5：只发前置（早退在前置之后），不发后置、顺序 [25]。 */
+    XQ_RESET_OPLOG();
+    XGraphicsItem_setOpacity(it, 0.5f);
+    XQ_CHECK(xq_closeRel(XGraphicsItem_opacity(it), 0.5));
+    XQ_EQ_I64(p->m_opChangeCount, 1);
+    XQ_EQ_I64(p->m_opHasChangedCount, 0);
+    XQ_CHECK(xq_closeRel(p->m_lastPreValue, 0.5));
+    XQ_EQ_I64(p->m_logCount, 1);
+    XQ_EQ_I64(p->m_log[0], 25);
+
+    /* ③ set -1（越界）：opacity 夹 0，但前后置载荷都是原始 -1（未夹取）。 */
+    XQ_RESET_OPLOG();
+    XGraphicsItem_setOpacity(it, -1.0f);
+    XQ_CHECK(xq_closeRel(XGraphicsItem_opacity(it), 0.0));
+    XQ_EQ_I64(p->m_opChangeCount, 1);
+    XQ_EQ_I64(p->m_opHasChangedCount, 1);
+    XQ_CHECK(xq_closeRel(p->m_lastPreValue, -1.0));
+    XQ_CHECK(xq_closeRel(p->m_lastPostValue, -1.0));
+    XQ_EQ_I64(p->m_logCount, 2);
+    XQ_EQ_I64(p->m_log[0], 25);
+    XQ_EQ_I64(p->m_log[1], 26);
+
+    /* ④ 前置改写 0.9→0.3：生效 0.3、后置载荷 0.3。 */
+    XQ_RESET_OPLOG();
+    p->m_rewritePre = true;
+    p->m_rewriteTo = 0.3f;
+    XGraphicsItem_setOpacity(it, 0.9f);
+    XQ_CHECK(xq_closeRel(XGraphicsItem_opacity(it), 0.3));
+    XQ_EQ_I64(p->m_opChangeCount, 1);
+    XQ_EQ_I64(p->m_opHasChangedCount, 1);
+    XQ_CHECK(xq_closeRel(p->m_lastPreValue, 0.9));
+    XQ_CHECK(xq_closeRel(p->m_lastPostValue, 0.3));
+    XQ_EQ_I64(p->m_logCount, 2);
+    XQ_EQ_I64(p->m_log[0], 25);
+    XQ_EQ_I64(p->m_log[1], 26);
+
+    /* ⑤ 前置改写 0.9→5.0：opacity 夹 1.0、后置载荷 5.0（改写后未夹取）。 */
+    XQ_RESET_OPLOG();
+    p->m_rewritePre = true;
+    p->m_rewriteTo = 5.0f;
+    XGraphicsItem_setOpacity(it, 0.9f);
+    XQ_CHECK(xq_closeRel(XGraphicsItem_opacity(it), 1.0));
+    XQ_EQ_I64(p->m_opChangeCount, 1);
+    XQ_EQ_I64(p->m_opHasChangedCount, 1);
+    XQ_CHECK(xq_closeRel(p->m_lastPreValue, 0.9));
+    XQ_CHECK(xq_closeRel(p->m_lastPostValue, 5.0));
+    XQ_EQ_I64(p->m_logCount, 2);
+    XQ_EQ_I64(p->m_log[0], 25);
+    XQ_EQ_I64(p->m_log[1], 26);
+
+    /* ⑥ 前置改写 0.9→当前值：夹取后与旧值相等 ⇒ 早退，只发前置
+     *    （探针确认：rewrite-to-same ⇒ pre=1 post=0）。 */
+    p->m_rewritePre = false;            /* 先关改写，把当前值挪到 0.4。 */
+    XGraphicsItem_setOpacity(it, 0.4f);
+    XQ_CHECK(xq_closeRel(XGraphicsItem_opacity(it), 0.4));
+    XQ_RESET_OPLOG();
+    p->m_rewritePre = true;
+    p->m_rewriteTo = 0.4f;
+    XGraphicsItem_setOpacity(it, 0.9f);
+    XQ_CHECK(xq_closeRel(XGraphicsItem_opacity(it), 0.4));
+    XQ_EQ_I64(p->m_opChangeCount, 1);
+    XQ_EQ_I64(p->m_opHasChangedCount, 0);
+    XQ_CHECK(xq_closeRel(p->m_lastPreValue, 0.9));
+    XQ_EQ_I64(p->m_logCount, 1);
+    XQ_EQ_I64(p->m_log[0], 25);
+
+#undef XQ_RESET_OPLOG
+
+    XClassDelete(p);
+    XQ_EQ_I64(s_opChangeAlive, 0);
+}
+
+/**
+ * @brief setOpacity 必须像兄弟 setter 一样标脏场景（Qt markDirty 同效）。
+ * @details 像素级断言：脏区等于场景坐标下的 item 包围盒；同值再设（早退）
+ *          不新增脏区。这是本缺口的核心行为——旧实现只改 m_opacity 不标脏。
+ */
+XQ_TEST(XGraphicsItem, setOpacityMarksSceneDirty)
+{
+    XGraphicsScene* scene = XGraphicsScene_create();
+    XGraphicsOpacityChangeProbe* p = xq_opChangeCreate(40.0f, 30.0f);
+    XGraphicsItem* it = &p->m_base;
+    XPointF pos;
+    XRectF expect;
+    const XRectF* dirty;
+
+    XQ_CHECK_PTR(scene);
+    XQ_CHECK_PTR(p);
+    XPointF_init(&pos, 10.0f, 20.0f);
+    XGraphicsItem_setPos(it, &pos);
+    XGraphicsScene_addItem(scene, it);
+
+    /* 入场景自身会标脏，先清账再验 setOpacity 的脏区。 */
+    XGraphicsScene_clearDirty(scene);
+    XQ_CHECK(!XGraphicsScene_isDirty(scene));
+
+    /* 期望脏区 = 场景包围盒（pos(10,20) + 局部 40x30，无变换）。 */
+    expect = XGraphicsItem_sceneBoundingRect(it);
+    XQ_CHECK(xq_closeRel(expect.x, 10.0));
+    XQ_CHECK(xq_closeRel(expect.y, 20.0));
+    XQ_CHECK(xq_closeRel(expect.width, 40.0));
+    XQ_CHECK(xq_closeRel(expect.height, 30.0));
+
+    XGraphicsItem_setOpacity(it, 0.5f);
+    XQ_CHECK(XGraphicsScene_isDirty(scene));
+    dirty = XGraphicsScene_dirtyRect_const(scene);
+    XQ_CHECK_PTR(dirty);
+    xq_checkRectF("setOpacity 脏区=sceneBoundingRect", dirty, &expect);
+
+    /* 同值再设：前置仍发但早退，不标脏——清账后应保持干净。 */
+    XGraphicsScene_clearDirty(scene);
+    XQ_CHECK(!XGraphicsScene_isDirty(scene));
+    XGraphicsItem_setOpacity(it, 0.5f);
+    XQ_CHECK(!XGraphicsScene_isDirty(scene));
+
+    /* 再改值：重新标脏（防御"一次脏后永久不脏"的回归）。 */
+    XGraphicsItem_setOpacity(it, 0.8f);
+    XQ_CHECK(XGraphicsScene_isDirty(scene));
+    dirty = XGraphicsScene_dirtyRect_const(scene);
+    XQ_CHECK_PTR(dirty);
+    xq_checkRectF("setOpacity 二次改值脏区", dirty, &expect);
+
+    /* 清理：项在场景中（堆分配），clear 级联删除；再删场景。 */
+    XGraphicsScene_clear(scene);
+    XClassDelete(scene);
+    XQ_EQ_I64(s_opChangeAlive, 0);
 }

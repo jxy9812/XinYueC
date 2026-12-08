@@ -314,10 +314,17 @@ int XImageIOHandler_currentImageNumber_base(const XImageIOHandler* self)
     return XClassGetVirtualFunc(self, EXImageIOHandler_CurrentImageNumber, int(*)(const XImageIOHandler*))(self);
 }
 
-void XImageIOHandler_currentImageRect_base(const XImageIOHandler* self, XRect* out)
+XRect XImageIOHandler_currentImageRect_base(const XImageIOHandler* self)
 {
-    if (ISNULL(self, "XImageIOHandler") || ISNULL(XClassGetVtable(self), "Vtable")) return;
-    XClassGetVirtualFunc(self, EXImageIOHandler_CurrentImageRect, void(*)(const XImageIOHandler*, XRect*))(self, out);
+    /* [按值返回 2026-11-25] 原 void(self, XRect* out)：自守卫失效时原实现
+     * 不写 out（唯一调用方 XImageReader_currentImageRect 预清零）⇒ 现在
+     * 预置零矩形后经虚表槽分派，逐值等价。 */
+    XRect out;
+    XRect_init(&out, 0, 0, 0, 0);
+    if (ISNULL(self, "XImageIOHandler") || ISNULL(XClassGetVtable(self), "Vtable"))
+        return out;
+    XClassGetVirtualFunc(self, EXImageIOHandler_CurrentImageRect, void(*)(const XImageIOHandler*, XRect*))(self, &out);
+    return out;
 }
 
 /*

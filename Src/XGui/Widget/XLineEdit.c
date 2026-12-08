@@ -58,6 +58,10 @@
 #include "XClipboard.h"
 #include "XGuiApplication.h"
 #include "XTextClipboard.h"
+#if XMIMEDATA_ON && XPLATFORMINTEGRATION_ON
+#include "XPlatformDrag.h" /* 出站拖放（setDragEnabled 真消费；引擎与
+                            * XAbstractItemView::startDrag 同源）。 */
+#endif
 #if XINPUTMETHOD_ON
 #include "XVariant.h"
 #endif /* XINPUTMETHOD_ON */
@@ -66,6 +70,7 @@
 #include "XTextMenu.h"
 #endif /* XMENU_ON */
 #include "XColor.h"
+#include "XImage.h" /* 内置 action 图标解码（经 XImage_load_2 缓存漏斗）。 */
 #if XPALETTE_ON
 #include "XPalette.h"
 #endif /* XPALETTE_ON */
@@ -77,13 +82,9 @@
 /* 光标竖线宽度与文本估算度量（每字符 8px，与点阵默认一致） */
 #define XLINEEDIT_CURSOR_W 1
 #define XLINEEDIT_CHAR_W   8
-/* 内置 action 图标区宽度 */
+/* 内置 action 图标区宽度/竖带高度（竖带与 iconText 文本行同一 14px 带） */
 #define XLINEEDIT_ACTION_W 16
-/** @brief 控制器侧「不限制长度」上限（对标 Qt 构造默认 32767）。
- *  @note  壳 API 与 Qt 一致以 32767 表示缺省、0 表示禁止输入、负值原样
- *         保存；此常量仅用于「把负值 maxLength 转成控制器不限」的换算
- *         （XLineEdit_setMaxLength），不再是壳的 0→不限哨兵。 */
-#define XLINEEDIT_UNLIMITED_MAX_LENGTH 32767
+#define XLINEEDIT_ACTION_H 14
 /** @brief 三击窗口的回退时长/距离（XStyleHints 不可用时取 Qt 默认
  *         doubleClickInterval=400ms、startDragDistance=10px）。 */
 #define XLINEEDIT_TRIPLE_CLICK_MS   400
@@ -110,8 +111,7 @@ static void  VXLineEdit_dropEvent(XWidget* self, XEvent* event);
 static void  VXLineEdit_paintEvent(XWidget* self, XEvent* event);
 static void  VXLineEdit_changeEvent(XWidget* self, XEvent* event);
 static void  VXLineEdit_timerEvent(XObject* object, XTimerEvent* event);
-static void  VXLineEdit_deinit(XLineEdit* self);
-static void  VXLineEdit_copy(XLineEdit* self, const XLineEdit* other);
+static void  VXLineEdit_deinit(XLineEdit* self);static void  VXLineEdit_copy(XLineEdit* self, const XLineEdit* other);
 static void  VXLineEdit_move(XLineEdit* self, XLineEdit* other);
 static XSize VXLineEdit_sizeHint(const XWidget* self);
 static XSize VXLineEdit_minimumSizeHint(const XWidget* self);
@@ -405,41 +405,39 @@ static void xlineedit_connectControlSignals(XLineEdit* self,
     receiver = (XObject*)receiverShell;
     XRect_init(&empty, 0, 0, 0, 0);
     XObject_connect((XObject*)ctl,
-                      (size_t)XLineControl_textChanged_signal(ctl, NULL),
+                      XSignal(XLineControl_textChanged_signal),
                       receiver, xlineedit_ctlTextChanged,
                       XConnectionType_Direct);
     XObject_connect((XObject*)ctl,
-                      (size_t)XLineControl_textEdited_signal(ctl, NULL),
+                      XSignal(XLineControl_textEdited_signal),
                       receiver, xlineedit_ctlTextEdited,
                       XConnectionType_Direct);
     XObject_connect((XObject*)ctl,
-                      (size_t)XLineControl_cursorPositionChanged_signal(
-                          ctl, 0, 0),
+                      XSignal(XLineControl_cursorPositionChanged_signal),
                       receiver, xlineedit_ctlCursorPositionChanged,
                       XConnectionType_Direct);
     XObject_connect((XObject*)ctl,
-                      (size_t)XLineControl_selectionChanged_signal(ctl),
+                      XSignal(XLineControl_selectionChanged_signal),
                       receiver, xlineedit_ctlSelectionChanged,
                       XConnectionType_Direct);
     XObject_connect((XObject*)ctl,
-                      (size_t)XLineControl_inputRejected_signal(ctl),
+                      XSignal(XLineControl_inputRejected_signal),
                       receiver, xlineedit_ctlInputRejected,
                       XConnectionType_Direct);
     XObject_connect((XObject*)ctl,
-                      (size_t)XLineControl_accepted_signal(ctl),
+                      XSignal(XLineControl_accepted_signal),
                       receiver, xlineedit_ctlAccepted,
                       XConnectionType_Direct);
     XObject_connect((XObject*)ctl,
-                      (size_t)XLineControl_editingFinished_signal(ctl),
+                      XSignal(XLineControl_editingFinished_signal),
                       receiver, xlineedit_ctlEditingFinished,
                       XConnectionType_Direct);
     XObject_connect((XObject*)ctl,
-                      (size_t)XLineControl_displayTextChanged_signal(ctl,
-                                                                     NULL),
+                      XSignal(XLineControl_displayTextChanged_signal),
                       receiver, xlineedit_ctlDisplayTextChanged,
                       XConnectionType_Direct);
     XObject_connect((XObject*)ctl,
-                      (size_t)XLineControl_updateNeeded_signal(ctl, empty),
+                      XSignal(XLineControl_updateNeeded_signal),
                       receiver, xlineedit_ctlUpdateNeeded,
                       XConnectionType_Direct);
 }
@@ -456,33 +454,31 @@ static void xlineedit_disconnectControlSignals(XLineEdit* self,
     receiver = (XObject*)receiverShell;
     XRect_init(&empty, 0, 0, 0, 0);
     XObject_disconnect((XObject*)ctl,
-                         (size_t)XLineControl_textChanged_signal(ctl, NULL),
+                         XSignal(XLineControl_textChanged_signal),
                          receiver, xlineedit_ctlTextChanged);
     XObject_disconnect((XObject*)ctl,
-                         (size_t)XLineControl_textEdited_signal(ctl, NULL),
+                         XSignal(XLineControl_textEdited_signal),
                          receiver, xlineedit_ctlTextEdited);
     XObject_disconnect((XObject*)ctl,
-                         (size_t)XLineControl_cursorPositionChanged_signal(
-                             ctl, 0, 0),
+                         XSignal(XLineControl_cursorPositionChanged_signal),
                          receiver, xlineedit_ctlCursorPositionChanged);
     XObject_disconnect((XObject*)ctl,
-                         (size_t)XLineControl_selectionChanged_signal(ctl),
+                         XSignal(XLineControl_selectionChanged_signal),
                          receiver, xlineedit_ctlSelectionChanged);
     XObject_disconnect((XObject*)ctl,
-                         (size_t)XLineControl_inputRejected_signal(ctl),
+                         XSignal(XLineControl_inputRejected_signal),
                          receiver, xlineedit_ctlInputRejected);
     XObject_disconnect((XObject*)ctl,
-                         (size_t)XLineControl_accepted_signal(ctl),
+                         XSignal(XLineControl_accepted_signal),
                          receiver, xlineedit_ctlAccepted);
     XObject_disconnect((XObject*)ctl,
-                         (size_t)XLineControl_editingFinished_signal(ctl),
+                         XSignal(XLineControl_editingFinished_signal),
                          receiver, xlineedit_ctlEditingFinished);
     XObject_disconnect((XObject*)ctl,
-                         (size_t)XLineControl_displayTextChanged_signal(ctl,
-                                                                        NULL),
+                         XSignal(XLineControl_displayTextChanged_signal),
                          receiver, xlineedit_ctlDisplayTextChanged);
     XObject_disconnect((XObject*)ctl,
-                         (size_t)XLineControl_updateNeeded_signal(ctl, empty),
+                         XSignal(XLineControl_updateNeeded_signal),
                          receiver, xlineedit_ctlUpdateNeeded);
 }
 
@@ -767,6 +763,72 @@ static void xlineedit_disarmTripleClick(XLineEdit* self)
     self->m_tripleClickTimer = XTIMER_INVALID_ID;
 }
 
+/** @brief 拖出启动时长（毫秒；对标 QApplication::startDragTime，
+ *         XStyleHints 不可用时回退 Qt 默认 500）。 */
+static int xlineedit_startDragTime(void)
+{
+#if XSTYLEHINTS_ON && XGUIAPPLICATION_ON
+    XStyleHints* hints = XGuiApplication_styleHints();
+    if (hints) {
+        int ms = XStyleHints_startDragTime(hints);
+        if (ms > 0) return ms;
+    }
+#endif /* XSTYLEHINTS_ON && XGUIAPPLICATION_ON */
+    return 500;
+}
+
+/** @brief 停拖出定时器（释放/析构/真正发起拖出时）。 */
+static void xlineedit_disarmDnd(XLineEdit* self)
+{
+    if (!self || self->m_dndTimerId == XTIMER_INVALID_ID) return;
+    XObject_killTimer((XObject*)self, self->m_dndTimerId);
+    self->m_dndTimerId = XTIMER_INVALID_ID;
+}
+
+/** @brief 发起文本拖出（对标 QLineEditPrivate::drag，qlineedit_p.cpp:323-334）。
+ * @details QDrag::exec(CopyAction)：MimeData 文本 = selectedText()；返回
+ *          MoveAction 且非只读时删除选区（Qt 另有 `target() != q` 条件，
+ *          本框架 XPlatformDrag 结果无 target 观测通道 ⇒ 与
+ *          XAbstractItemView::startDrag 的 InternalMove 口径同款保守省略）。
+ *          缩略图与 hotspot 缺 QDrag 渲染通道（同 XAbstractItemView 登记差异）。
+ * @note    平台后端不支持（嵌入式返回 Unsupported / 无平台集成）时整段
+ *          空转——定时器已停，选区保持。 */
+static void xlineedit_startDrag(XLineEdit* self)
+{
+    if (!self || !self->m_control) return;
+    xlineedit_disarmDnd(self);
+#if XMIMEDATA_ON && XPLATFORMINTEGRATION_ON
+    {
+        char* sel = XLineControl_selectedText(self->m_control);
+        XMimeData* data = XMimeData_create();
+        XString* text;
+        XPlatformDrag* drag;
+        if (!data) {
+            if (sel) XFree_System(sel);
+            return;
+        }
+        text = XString_create_utf8(sel ? sel : "");
+        if (text) {
+            XMimeData_setText(data, text);
+            XClassDelete((XClass*)text);
+        }
+        if (sel) XFree_System(sel);
+        drag = XPlatformDrag_create();
+        if (drag) {
+            XPlatformDragResult result = XPlatformDrag_exec(
+                drag, XWidget_nativeWindow((XWidget*)self), data,
+                (uint32_t)XPlatformDragAction_Copy);
+            XPlatformDrag_delete(drag);
+            if (result == XPlatformDragResult_Moved &&
+                !XLineControl_isReadOnly(self->m_control))
+                XLineControl_removeSelection(self->m_control);
+        }
+        XClassDelete((XClass*)data);
+        XWidget_update((XWidget*)self);
+    }
+#endif /* XMIMEDATA_ON && XPLATFORMINTEGRATION_ON */
+}
+
 /**
  * @brief 创建并预热编辑控制器（init 与 move 共用）。
  * @details 控制器现存缺陷的壳侧规避（不动控制器文件，缺口已在迁移报告
@@ -821,7 +883,90 @@ static int xlineedit_hitAction(const XLineEdit* self, int x)
     return -1;
 }
 
-/** @brief 绘制 action 区（iconText 文本或空）。 */
+#if XPAINTER_IMAGE_RECT_ON
+/**
+ * @brief      画单个 action 的图标（iconPath 非空时）；成功返回 true。
+ * @details    对标 Qt 6.8：两个 addAction 入口在 Qt 侧都汇入
+ *             QLineEditPrivate::addAction（qlineedit.cpp:421/:436 →
+ *             qlineedit_p.cpp:574），非 QWidgetAction 一律 new
+ *             QLineEditIconButton + setIcon（qlineedit_p.cpp:593-594），
+ *             其 paintEvent 画 icon().pixmap 并
+ *             pixmapRect.moveCenter(rect().center())
+ *             （qlineedit_p.cpp:352-365）⇒ 图标像素是两形态的共同绘制
+ *             面。本库图标以路径承载（XAction m_iconPath），解码走
+ *             XImage_load_2 单一漏斗：内部先 XImageCache_lookup、未命中
+ *             解码后 XImageCache_insert（XImage.c:4928-4937/:4999），
+ *             重复帧不再文件 IO/解码（同 XWizard.c xwiz_loadPixmap 先
+ *             例，不手搓缓存编排）。几何：等比缩放进「XLINEEDIT_ACTION_W
+ *             宽 × XLINEEDIT_ACTION_H 高」格位后居中（格位与 iconText
+ *             文本同一竖带）。加载失败返回 false ⇒ 调用方回落 iconText
+ *             文本（本库既有 affordance）；命中/触发链不受影响。
+ */
+static bool xlineedit_paintActionIcon(XPainter* painter, XAction* action,
+                                      int ax, int ay)
+{
+    const XString* iconPath;
+    const char* utf8;
+    XImage image;
+    bool drew = false;
+    int srcW;
+    int srcH;
+    int dw;
+    int dh;
+    XRect target;
+    XRect source;
+
+    iconPath = XAction_icon_const(action);
+    if (!iconPath) return false;
+    utf8 = XString_toUtf8(iconPath);
+    if (!utf8 || !utf8[0]) return false;
+    XImage_init(&image);
+    if (!XImage_load_2(&image, utf8, NULL)) {
+        /* 加载失败：XImage_load_2 已按 QImage::load 口径把目标置空；
+         * 失败不入缓存（仅成功解码才 insert），回落文本。 */
+        XClassDeinit((XClass*)&image);
+        return false;
+    }
+    srcW = XImage_width(&image);
+    srcH = XImage_height(&image);
+    if (srcW > 0 && srcH > 0) {
+        dw = XLINEEDIT_ACTION_W;
+        dh = XLINEEDIT_ACTION_W * srcH / srcW;
+        if (dh > XLINEEDIT_ACTION_H) {
+            dh = XLINEEDIT_ACTION_H;
+            dw = XLINEEDIT_ACTION_H * srcW / srcH;
+        }
+        if (dw < 1) dw = 1;
+        if (dh < 1) dh = 1;
+        target.x = ax + (XLINEEDIT_ACTION_W - dw) / 2;
+        target.y = ay + (XLINEEDIT_ACTION_H - dh) / 2;
+        target.width = dw;
+        target.height = dh;
+        source.x = 0;
+        source.y = 0;
+        source.width = srcW;
+        source.height = srcH;
+        drew = XPainter_drawImageRect(painter, &target, &image, &source);
+    }
+    XClassDeinit((XClass*)&image);
+    return drew;
+}
+#else /* !XPAINTER_IMAGE_RECT_ON：裁剪态无目标矩形图像绘制设施 ⇒
+         直接回落文本（与接线前行为一致）。 */
+static bool xlineedit_paintActionIcon(XPainter* painter, XAction* action,
+                                      int ax, int ay)
+{
+    (void)painter;
+    (void)action;
+    (void)ax;
+    (void)ay;
+    return false;
+}
+#endif /* XPAINTER_IMAGE_RECT_ON */
+
+/** @brief 绘制 action 区：iconPath 图标优先，无路径或加载失败回落
+ *         iconText 文本（图标在场时不再叠加文本——Qt IconButton 只画
+ *         图标，文本回落只服务「无图标」形态）。 */
 static void xlineedit_paintActions(const XLineEdit* self, XPainter* painter,
                                    uint32_t textColor)
 {
@@ -844,7 +989,8 @@ static void xlineedit_paintActions(const XLineEdit* self, XPainter* painter,
             ax = w - XLINEEDIT_ACTION_W * (trailIdx + 1);
             ++trailIdx;
         }
-        ay = (h - 14) / 2;
+        ay = (h - XLINEEDIT_ACTION_H) / 2;
+        if (xlineedit_paintActionIcon(painter, action, ax, ay)) continue;
         {
             const XString* it = XAction_iconText_const(action);
             if (it) iconText = XString_toUtf8(it);
@@ -970,6 +1116,8 @@ static void VXLineEdit_mousePressEvent(XWidget* self, XEvent* event)
        mousePressEvent 仅 d->control->moveCursor 等编辑结算）。 */
     XWidget_setFocus((XWidget*)edit);
     pos = XMouseEvent_position(me);
+    /* 拖出距离判定基准（对标 QLineEditPrivate::mousePressPos 在按下即记录）。 */
+    edit->m_mousePressPos = pos;
     /* 三击：双击窗口期内且按点邻近双击点 → 全选并结束（对标 Qt
        mousePressEvent 的 tripleClick 分支，qlineedit.cpp:1516-1520；
        定时器保持活跃到自然到期）。 */
@@ -1024,11 +1172,24 @@ static void VXLineEdit_mousePressEvent(XWidget* self, XEvent* event)
            做像素→字节偏移命中与光标移动（对标 Qt d->xToPos + control
            ->moveCursor 编排）。 */
         int clickX = pos.x - xlineedit_textStartX(edit) + edit->m_viewOffset;
-        int bytePos;
         xlineedit_syncControlFont(edit);
-        bytePos = XLineControl_xToPos(edit->m_control, clickX,
-                                      (int)XLineControlCursorPosition_BetweenCharacters);
-        XLineControl_moveCursor(edit->m_control, bytePos, shift);
+        /* 选区内左键按下 + dragEnabled + Normal 回显 ⇒ 不移动光标，只布防
+         * 拖出定时器（qlineedit.cpp:1524-1531）；Shift 按下恒走扩展选区。 */
+        if (!shift && XLineControl_dragEnabled(edit->m_control) &&
+            XLineControl_echoMode(edit->m_control) ==
+                (uint32_t)XLineControlEchoMode_Normal &&
+            XLineControl_inSelection(edit->m_control, clickX)) {
+            if (edit->m_dndTimerId == XTIMER_INVALID_ID) {
+                edit->m_dndTimerId = XObject_startTimer(
+                    (XObject*)edit, (uint64_t)xlineedit_startDragTime(),
+                    XTimerType_CoarseTimer);
+            }
+        } else {
+            int bytePos = XLineControl_xToPos(
+                edit->m_control, clickX,
+                (int)XLineControlCursorPosition_BetweenCharacters);
+            XLineControl_moveCursor(edit->m_control, bytePos, shift);
+        }
     }
     /* 对标 Qt 按压建立的隐式鼠标抓取（qwidgetwindow.cpp qt_button_down，
      * 同 XScrollBar/XSizeGrip 的 grabMouse 拖拽口径）：按住左键拖拽期间
@@ -1090,6 +1251,18 @@ static void VXLineEdit_mouseReleaseEvent(XWidget* self, XEvent* event)
         return;
     }
     XWidget_releaseMouse(self);
+    /* 拖出窗口内释放（未真正发起拖出）：停表 + 清选区并结束，不做
+       Selection 复制（对齐 Qt mouseReleaseEvent 的 dndTimer 分支，
+       qlineedit.cpp:1592-1598）。 */
+    if (edit->m_dndTimerId != XTIMER_INVALID_ID &&
+        XMouseEvent_button(me) == XMouseButton_LeftButton) {
+        xlineedit_disarmDnd(edit);
+        if (edit->m_control)
+            XLineControl_deselect(edit->m_control);
+        XWidget_update((XWidget*)edit);
+        XEvent_accept(event);
+        return;
+    }
 #if XCLIPBOARD_ON && XGUIAPPLICATION_ON
     if (edit->m_control) {
         /* 对标 Qt：Selection 通道操作仅当平台后端声明支持选择区
@@ -1138,6 +1311,19 @@ static void VXLineEdit_mouseMoveEvent(XWidget* self, XEvent* event)
     /* 坐标口径与 mousePress 一致：壳 contents 平移（边框/边距/action
        区/滚动偏移），控制器像素→字节偏移命中。 */
     pos = XMouseEvent_position(me);
+    /* 拖出窗口内：位移越过 startDragDistance 即发起拖出；未越过时
+       **不扩展选区**（对齐 Qt mouseMoveEvent 的 if/else 结构，
+       qlineedit.cpp:1546-1555）。 */
+    if (edit->m_dndTimerId != XTIMER_INVALID_ID) {
+        int dx = pos.x - edit->m_mousePressPos.x;
+        int dy = pos.y - edit->m_mousePressPos.y;
+        if (dx < 0) dx = -dx;
+        if (dy < 0) dy = -dy;
+        if (dx + dy > xlineedit_startDragDistance())
+            xlineedit_startDrag(edit);
+        XEvent_accept(event);
+        return;
+    }
     clickX = pos.x - xlineedit_textStartX(edit) + edit->m_viewOffset;
     xlineedit_syncControlFont(edit);
     bytePos = XLineControl_xToPos(edit->m_control, clickX,
@@ -1665,6 +1851,13 @@ static void VXLineEdit_timerEvent(XObject* object, XTimerEvent* event)
     XTimerId id;
     if (!edit || !event) return;
     id = XTimerEvent_timerId(event);
+    if (id != XTIMER_INVALID_ID && id == edit->m_dndTimerId) {
+        /* 拖出定时器到期（按住不动也发起，对齐 Qt timerEvent 的
+         * dndTimer 分支 qlineedit.cpp:1426-1427）；startDrag 内部先停表。 */
+        xlineedit_startDrag(edit);
+        XEvent_accept((XEvent*)event);
+        return;
+    }
     if (id != XTIMER_INVALID_ID && id == edit->m_tripleClickTimer) {
         edit->m_tripleClickTimer = XTIMER_INVALID_ID;
         XEvent_accept((XEvent*)event);
@@ -1679,6 +1872,7 @@ static void VXLineEdit_deinit(XLineEdit* self)
 {
     if (!self) return;
     xlineedit_disarmTripleClick(self);
+    xlineedit_disarmDnd(self);
     if (self->m_control) {
         /* 先关闪烁再删控制器：销毁聚焦中的编辑框时 FOCUS_OUT 由基类
          * deinit 派发（晚于本函数），若不在此显式关闭，控制器侧 blink
@@ -1755,6 +1949,9 @@ static void VXLineEdit_copy(XLineEdit* self, const XLineEdit* other)
     self->m_tripleClick = other->m_tripleClick;
     /* 三击窗口定时器不随拷贝迁移（窗口语义属源对象）。 */
     self->m_tripleClickTimer = XTIMER_INVALID_ID;
+    /* 拖出定时器同属源对象的运行期状态，不迁移；按下坐标可拷（仅判定基准）。 */
+    xlineedit_disarmDnd(self);
+    self->m_mousePressPos = other->m_mousePressPos;
     xlineedit_updateSizeHints(self);
     XWidget_update((XWidget*)self);
 }
@@ -1791,7 +1988,6 @@ static void VXLineEdit_move(XLineEdit* self, XLineEdit* other)
     self->m_viewOffset = other->m_viewOffset;
     self->m_frame = other->m_frame;
     self->m_alignment = other->m_alignment;
-    self->m_negativeMaxLength = other->m_negativeMaxLength;
     self->m_clearButtonEnabled = other->m_clearButtonEnabled;
     self->m_finishedPending = other->m_finishedPending;
     self->m_finishOnFocusOut = other->m_finishOnFocusOut;
@@ -1810,7 +2006,6 @@ static void VXLineEdit_move(XLineEdit* self, XLineEdit* other)
     other->m_viewOffset = 0;
     other->m_frame = true;
     other->m_alignment = XAlignment_Left | XAlignment_VCenter;
-    other->m_negativeMaxLength = 0;
     other->m_clearButtonEnabled = false;
     other->m_finishedPending = false;
     XMargins_init(&other->m_textMargins, 0, 0, 0, 0);
@@ -1819,6 +2014,12 @@ static void VXLineEdit_move(XLineEdit* self, XLineEdit* other)
     XRect_init(&other->m_clearButtonRect, 0, 0, 0, 0);
     other->m_tripleClickTimer = XTIMER_INVALID_ID;
     XPoint_init(&other->m_tripleClick, 0, 0);
+    /* 拖出定时器绑定对象自身（timer id 属源壳），不随 move 转移：两侧
+       一律停表并复位（源壳归构造默认值）。 */
+    xlineedit_disarmDnd(other);
+    xlineedit_disarmDnd(self);
+    self->m_mousePressPos = other->m_mousePressPos;
+    XPoint_init(&other->m_mousePressPos, 0, 0);
     /* 校验钩子经适配层下发：控制器仅存壳借用指针，move 后重定位到
        目标壳（源壳指针随默认值复位）。 */
     XLineEdit_setValidator(self, self->m_validator,
@@ -2227,7 +2428,6 @@ void XLineEdit_init(XLineEdit* self, XWidget* parent, XWidgetFlags flags)
     self->m_frame = true;
     /* Qt 默认 AlignLeading|AlignVCenter（qlineedit_p.h:125；本机探针 0x81）。 */
     self->m_alignment = XAlignment_Left | XAlignment_VCenter;
-    self->m_negativeMaxLength = 0;
     self->m_validator = NULL;
     self->m_validatorUserData = NULL;
     self->m_validatorObject = NULL;  /* §validator 尾部字段：init 显式清零。 */
@@ -2244,6 +2444,8 @@ void XLineEdit_init(XLineEdit* self, XWidget* parent, XWidgetFlags flags)
     XRect_init(&self->m_clearButtonRect, 0, 0, 0, 0);
     self->m_tripleClickTimer = XTIMER_INVALID_ID;
     XPoint_init(&self->m_tripleClick, 0, 0);
+    self->m_dndTimerId = XTIMER_INVALID_ID;
+    XPoint_init(&self->m_mousePressPos, 0, 0);
     /* 编辑控制器：迁入编辑逻辑的私有控制器（对标 Qt d->control）。
        创建即预热（控制器空缓冲缺陷的壳侧规避，见 xlineedit_createControl）。 */
     self->m_control = xlineedit_createControl();
@@ -2311,19 +2513,13 @@ const char* XLineEdit_displayText(const XLineEdit* self)
 void XLineEdit_setText(XLineEdit* self, const char* text)
 {
     if (!self || !text || !self->m_control) return;
-    /* 项目有意偏差（核实保留）：同文本早退。Qt 的 setText 即使文本相同也
-     * 会清撤销史、把光标移到末尾并把 edited 置 true（qlineedit_p.cpp:
-     * 273-277；本机 Qt 6.8 探针：先生成一步撤销再 setText 同值 ⇒
-     * isUndoAvailable 1→0、cursor 2→5）。HSF 客户端设置页在换网卡/刷新/
-     * 应用后逐字段回填（HighSpeedFilter/client/ui/pages/HsfNetworkPage.c:
-     * 844-906 net_refreshSelection），若同值也清史/挪光标，用户正在编辑
-     * 的字段会被弹到末尾且撤销不可用——保留早退守住现场口径。第二序
-     * 差异：同值 setText 不置 m_finishedPending（首值写入照置）。 */
-    if (XStrcmp(XLineControl_text(self->m_control), text) == 0) return;
-    /* 对标 QLineEditPrivate::setText：先置 edited=true 再落控制器
-     * （qlineedit_p.cpp:273-277）。故程序化 setText 后失焦会发
-     * editingFinished（本机 Qt 6.8 探针：setText 后失焦 emit 1 次；
-     * 门禁仍是 d->edited && (hasAcceptableInput||fixup())）。 */
+    /* 对齐 Qt 6.8 QLineEditPrivate::setText（qlineedit_p.cpp:273-277）：
+     * 即使文本相同也照走——清撤销史、光标移到末尾、edited 置 true
+     * （本机 Qt 6.8 探针：先生成一步撤销再 setText 同值 ⇒
+     * isUndoAvailable 1→0、cursor 2→5）。〔2026-11-23 C3 撤销原「同文本
+     * 早退」的项目偏差；HSF 设置页的逐字段周期回填改在调用点做「同值
+     * 不调」守卫（HsfNetworkPage.c 的 net_setTextIfChanged），框架层不再
+     * 替所有调用方改变 Qt 语义〕 */
     self->m_finishedPending = true;
     XLineControl_setText(self->m_control, text);
 }
@@ -2426,8 +2622,10 @@ void XLineEdit_setEchoMode(XLineEdit* self, int echoMode)
 int XLineEdit_maxLength(const XLineEdit* self)
 {
     if (!self || !self->m_control) return 0;
-    /* 负值由壳字段承载（见 setMaxLength）；其余直通控制器（缺省 32767）。 */
-    if (self->m_negativeMaxLength < 0) return self->m_negativeMaxLength;
+    /* Qt：单一路径回读（qlineedit.cpp:370-374
+     * `return d->control->maxLength();`）。负值由控制器原样承载
+     * （qwidgetlinecontrol_p.h:263 `m_maxLength = maxLength` 无钳位），
+     * 有掩码时返回掩码槽位数。 */
     return XLineControl_maxLength(self->m_control);
 }
 
@@ -2435,22 +2633,20 @@ void XLineEdit_setMaxLength(XLineEdit* self, int maxLength)
 {
     if (!self || !self->m_control) return;
     /* Qt：掩码长度优先，setMaxLength 在 m_maskData 存在时直接返回（既不
-     * 存值也不截断，qwidgetlinecontrol_p.h:259-265）。 */
+     * 存值也不截断，qwidgetlinecontrol_p.h:259-265）。本机探针：mask
+     * '999.999' 下 setMaxLength(3)/(-1) 后 maxLength() 恒为 7。 */
     if (XLineControl_inputMask(self->m_control)[0]) return;
-    if (maxLength < 0) {
-        /* Qt 6.8 原样保存负值（qwidgetlinecontrol_p.h:259-265 只赋值，
-         * setText(m_text) 里 QString::left(负值) 保留整串 ⇒ 文本不被截断；
-         * 本机探针 setMaxLength(-3) 后 text='abcdef'、maxLength=-3）。
-         * X 控制器对 maxChars<=0 一律截成 0（xlc_charsByteLen），直接下发
-         * 会清空文本，故负值留在壳字段、控制器按「不限」运行。 */
-        self->m_negativeMaxLength = maxLength;
-        XLineControl_setMaxLength(self->m_control,
-                                  XLINEEDIT_UNLIMITED_MAX_LENGTH);
-        return;
-    }
-    self->m_negativeMaxLength = 0;
-    /* 0 直通控制器：Qt 的 setText(m_text) 用 left(0) 截成空串并禁止后续
-     * 输入（本机探针 setMaxLength(0) 后 text 为空）。 */
+    /* 负值/0/正数一律直通控制器（qwidgetlinecontrol_p.h:259-265
+     * `m_maxLength = maxLength; setText(m_text);` 无钳位）：
+     * - 负值：QString::left(负参) 判定式 `size_t(n) >= size_t(size())`
+     *   无符号化恒真 ⇒ 保留整串（qstring.h:369-373），文本不被截断；
+     *   控制器 internalInsert 对负 remaining 整串落盘并补发
+     *   inputRejected（本机探针：setMaxLength(-3) 后 insert("xyz") ⇒
+     *   text='xyz' 且 1 次拒绝）——控制器 negativeMaxLengthInputPath
+     *   已同口径，此前「负值存壳哨兵 + 控制器按不限运行」的方案拆除，
+     *   读写均走控制器单一路径。
+     * - 0：Qt 的 setText(m_text) 用 left(0) 截成空串并禁止后续
+     *   输入（本机探针 setMaxLength(0) 后 text 为空）。 */
     XLineControl_setMaxLength(self->m_control, maxLength);
 }
 
@@ -2988,8 +3184,7 @@ void XLineEdit_setInputMask(XLineEdit* self, const char* inputMask)
         return;
     XLineControl_setInputMask(self->m_control, inputMask);
     /* 掩码定义长度上限（Qt：m_maskData 存在时 maxLength 由掩码决定）；
-     * 壳侧负值覆盖随之失效，避免 getter 返回陈旧负值。 */
-    self->m_negativeMaxLength = 0;
+     * maxLength 直接随控制器走，无壳侧残留。 */
     XWidget_update((XWidget*)self);
     xlineedit_updateSizeHints(self);
 }
