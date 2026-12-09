@@ -651,3 +651,9 @@ hsf_data.db-wal
 xexcel_office_inspection.xlsx
 .b1_diag*.txt
 .b1_tmp_diag.txt
+# [2026-12-09] verify/ 下的会话临时产物：取证件（含板端口令的 askpass）、
+# PDF/docx 说明书拷贝、临时 sim 程序根（cfg/账户/库）、诊断脚本与截图。
+# 确要入库的 verify 脚本用正常命名（不带 tmp_ 前缀）。
+verify/tmp_*
+!verify/tmp_*.py
+/out$*.png
