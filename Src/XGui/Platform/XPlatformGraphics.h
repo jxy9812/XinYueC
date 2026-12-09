@@ -217,6 +217,19 @@ bool XPlatformGraphicsDriver_createVulkanWindowSurface(void* instance,
                                                        void** outSurface);
 
 /**
+ * @brief      判窗口所在显示器的适配器是否为间接/虚拟显示驱动
+ *             （OrayIdd 向日葵 / RDP / IDD 家族；含该适配器监视器条目名）。
+ * @details    [2026-12-08 拖动黑闪] 间接显示栈对 swap 直通的合成存在
+ *             捕获周期竞争（IMMEDIATE tearing / FIFO 队列竞争 / 模态
+ *             拖拽期 DWM 采样重定向 DIB，录屏与 instrument 实证），
+ *             上层据此在会话创建时改走「GPU 光栅进快照 + readback 上屏」
+ *             的稳健呈现通道（渲染仍 100% GPU）。物理显示器恒 false。
+ * @param      window 已持有原生句柄的目标窗口。
+ * @return     true=窗口在间接/虚拟显示器上；false=物理显示器或无法判定。
+ */
+bool XPlatformGraphicsDriver_windowOnVirtualDisplay(XWindow* window);
+
+/**
  * @brief      销毁由 createVulkanWindowSurface 创建的平台 Vulkan 表面。
  * @param      instance Vulkan VkInstance（不透明传递）；可为 NULL（不执行
  *             任何操作）。

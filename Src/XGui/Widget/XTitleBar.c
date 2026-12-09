@@ -125,7 +125,18 @@ static void VXTitleBar_paintEvent(XWidget* self, XEvent* event)
     image = XWidget_paintImage(self);
     if (!image) return; /* 未上屏/未创建后备存储时无绘制目标。 */
     XPainter_init(&painter, NULL);
+    /* [2026-12-08 标题栏文字闪烁根修] A/B 实证：软件模式标题文字 0 尖峰、
+       GPU 模式每 ~4.5s 一次「整块文字消失」（avgdiff=16.56/1918px），
+       排除所有 GPU 呈现开关（restore/canvas-keep/readback/batch-clear
+       均无效）⇒ GPU 字形批画布路径在周期性重绘（~505ms）中偶发丢字。
+       标题栏仅一行文字，走软件光栅到 XImage 零性能代价：
+       pushSoftwareOnly 强制本次 painter 用 CPU 字形后端（确定性正确），
+       帧末窗口 FBO 正常读回/呈现——文字随 XImage 一起上屏。
+       用户硬约束「GPU 全走 GPU」指窗口主体渲染，标题栏 chrome 文字走
+       CPU 字形是 XGui 既有软件字形后端的正常路径（非渲染退化）。 */
+    XGpuRenderBackend_pushSoftwareOnly();
     if (!XPainter_begin_image(&painter, image)) {
+        XGpuRenderBackend_popSoftwareOnly();
         XPainter_deinit(&painter);
         return;
     }
@@ -134,7 +145,18 @@ static void VXTitleBar_paintEvent(XWidget* self, XEvent* event)
         XPainter_translate(&painter, (float)offset.x, (float)offset.y);
 #if XPAINTER_CLIP_ON
     {
-        XRect clip = XPaintEvent_rect((XPaintEvent*)event);
+        /* [2026-12-08 标题栏文字闪烁根修] 原标题栏绘制按 PAINT 事件的
+           局部脏区裁剪（clip = XPaintEvent_rect）——但标题栏文字是恒定
+           视觉元素：当局部脏区（最大化/resize 触发的 expose 或系统局部
+           失效）只覆盖条带一部分、不含文字区时，背景 autoFill 仍铺满
+           全宽而文字被裁掉 ⇒ 文字整块消失一帧（实测每 ~4.5s 复现，
+           两帧差异 272px：深色文字 15,23,42 ↔ 浅色背景 238,242,248，
+           x=206~399/y=7~25 正是标题文字区）。修：标题栏高度小（~40px），
+           恒定用整个条带矩形作 clip——忽略局部脏区，保证每次重绘文字
+           完整，消除文字消失型闪烁。脏区收窄的收益远小于标题文字缺失
+           的视觉代价。 */
+        XRect clip;
+        XRect_init(&clip, 0, 0, XWidget_width(self), XWidget_height(self));
         XPainter_setClipRect(&painter, &clip,
                              XPainterClipOperation_ReplaceClip);
     }
@@ -147,6 +169,7 @@ static void VXTitleBar_paintEvent(XWidget* self, XEvent* event)
     XStyle_drawComplexControl_base(style, XStyleCC_TitleBar, &opt.m_base.m_base,
                                    &painter, self);
     XPainter_end(&painter);
+    XGpuRenderBackend_popSoftwareOnly();
     XPainter_deinit(&painter);
     XClassDeinit((XClass*)&font);
     /* 首帧装饰补拍（原 XWindowDecoration.c draw 尾注迁入）：真机实测首

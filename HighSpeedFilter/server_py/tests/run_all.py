@@ -180,6 +180,10 @@ def main():
                                       "控制全流程模拟（启动/停止/急停/复位/报警锁存）")))
     results.append(("浊度逐台", run([py, "tests/test_turbidity_per_meter.py"],
                                      "两台浊度独立开关（逐台门控/兼容键）")))
+    # [变频器健康时基 2026-12-09] 板端实锅：慢从站单拍 7 组 3~5s，
+    # last_ok_ms 写拍首时刻 ⇒ health 在 5000ms 阈值附近抖 STALE/OK。
+    results.append(("变频器健康时基", run([py, "tests/test_vfd_stale_timebase.py"],
+                                          "慢拍 last_ok_ms 写完成时刻 + 阈值读配置")))
     results.append(("RTU 帧解析", run([py, "tests/test_rtu_framing.py"],
                                        "RTU 帧解析（模拟从站）")))
     # [变频器链路韧性 2026-11-18] 板端实锅：链路位错 → 设备回「数据错」帧
@@ -255,6 +259,15 @@ def main():
     results.append(("智能执行器", run([py, "tests/test_smart_valve.py"],
                                      "智能执行器 485 接入（配置/设备类/sim 端到端）",
                                      timeout=300)))
+    # [ZXQ 调节阀 2026-12-07] 换型协议族（smart_valves.items[].protocol=
+    # "zxq"，4 寄存器视图）：配置面 protocol 字段 + 设备类（FC03 0x0000×4/
+    # FC06 0x0002 先切远程/错误码原码/fail streak/超时）+ 真 sim 端到端
+    # （s{i}_errorCode/0x011E 控制行程/故障报警 source=进水调节阀）+
+    # 虚拟模型互逆与墙钟行程。与 test_smart_valve.py 一对姊妹门禁：
+    # 改协议族装配/寄存器面/快照键必须两边一起过。
+    results.append(("ZXQ调节阀", run([py, "tests/test_zxq_smart_valve.py"],
+                                   "ZXQ 调节阀（protocol=zxq 换型协议族）",
+                                   timeout=300)))
     results.append(("历史分页存储层", run([py, "tests/test_store_page.py"],
                                       "历史分页存储层（query_history 锚点/beforeTs 口径）")))
     # [设备禁用 + 掉线保护 2026-12-03] collect 节补齐阀组/泵组/按钮组/相机

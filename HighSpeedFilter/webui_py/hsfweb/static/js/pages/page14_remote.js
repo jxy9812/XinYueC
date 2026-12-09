@@ -14,8 +14,9 @@
  *   2. **模式切换 ≠ 启动自动运行**：两张卡两组按钮；切模式只是授权
  *      （「自动模式 · 已停止」），启动要再按一次「启动自动运行」。
  *   3. **自动模式配置 + 自动循环 = 一张卡、一个应用按钮**（2026-11-12
- *      用户定案）：同一份 auto 配置节一次下发 {modes, cycle, lights}
- *      （lights = 按钮灯闪烁「亮/灭」毫秒，2026-11-24）。
+ *      用户定案）：同一份 auto 配置节一次下发 {modes, cycle, lights,
+ *      valvePid}（lights = 按钮灯闪烁「亮/灭」毫秒，2026-11-24；
+ *      valvePid = 全局调节阀 PID，2026-12-09）。
  *
  * [变频器参数 2026-11-18] 数据面走 /api/vfd/params（0x011B 转发）：显示值
  * 一律是**服务端从驱动器回读**的工程值（应答 params[].value）——绝不显示
@@ -40,6 +41,27 @@
    * [2026-12-03 重排] 「数据保护」一级组删除；「运行保护」「数据存储」
    * 两卡升为一级直达（单卡组且组名==卡名 ⇒ settings_toc.js 渲染成
    * 直达按钮，不走折叠）。 */
+  /* [加药搅拌泵 2026-12-07 用户口径] 启动设备多选补「加药搅拌泵」。
+   * dosingStirPump = PumpBank index 1 的 DO 泵（IO 直控），照 inletPump
+   * （进水泵 DO6）的先例；不是 stirPump 那台变频器调速泵——两台并存。
+   * 上游 proto.AUTO_DEVICES 尚未加该 id ⇒ 服务端 registry.autoDevices
+   * 不带它，纯吃回显的多选会整项缺失 ⇒ 前端补一条本地兜底（服务端
+   * 将来加了同名 id 则不重复；**缺省不勾**：勾选态全由配置回显驱动，
+   * 配置无该 id 即不勾）。服务端 SET/落盘对未知设备 id 是静默丢弃
+   * （app.py/config.py 同口径）⇒ 上游未落地期间勾它再保存会被丢弃
+   * ——已知且可接受。 */
+  var DOSING_STIR_PUMP = { id: "dosingStirPump", name: "加药搅拌泵" };
+
+  /** 设备清单合并：registry.autoDevices 末尾补 dosingStirPump（已有则
+   *  不重复）。纯函数，webui_check 抠出来在 node 里直跑。 */
+  function mergeDosingStirPump(devs) {
+    var list = (devs || []).filter(function (d) {
+      return d && typeof d.id === "string" && typeof d.name === "string";
+    });
+    var has = list.some(function (d) { return d.id === DOSING_STIR_PUMP.id; });
+    return has ? list : list.concat([DOSING_STIR_PUMP]);
+  }
+
   var REMOTE_TOC_GROUPS = [
     ["运行控制", ["运行模式", "自动运行", "自动模式配置", "连接信息"]],
     ["采集与显示", ["采集配置", "模拟量与显示"]],
@@ -490,7 +512,9 @@
     out.statMode = pick(inst.statMode, inst.stat_mode);
     if (!isStatMode(out.statMode)) out.statMode = "";
     /* [逐实例调节阀 2026-12-05] 只收显式阀（空 = 沿用模式级）；数值钳位、
-       控制方式非法回 fixed、坏类型回缺省（与 proto 的宽松取同口径）。 */
+       控制方式非法回 fixed、坏类型回缺省（与 proto 的宽松取同口径）。
+       [PID 全局化 2026-12-09] 键表只剩工艺三键——kp/ki/kd 挪全局
+       valvePid（实例级残留的旧键这里宽松丢弃）。 */
     var vcin = pick(inst.valveControl, inst.valve_control);
     out.valveControl = {};
     if (vcin && typeof vcin === "object" && !Array.isArray(vcin)) {
@@ -502,9 +526,6 @@
           openPct: numOr(sub.openPct, 50, 0, 100),
           flowSet: numOr(sub.flowSet, rid === "inletValve" ? 10 : 2,
                          0, 100000),
-          kp: numOr(sub.kp, 5, 0, 1000),
-          ki: numOr(sub.ki, 1, 0, 1000),
-          kd: numOr(sub.kd, 0, 0, 1000),
         };
       });
     }
@@ -547,16 +568,24 @@
   var DOSING_POLL = { min: 200, max: 60000, def: 1000 };
   /* [采集连接参数 2026-12-04 用户口径「485设备可以设置串口号和波特率，
    * tcp设备设置ip地址和端口」+「485 站号设置没添加吗」+「串口和波特率用
-   * 下拉框更合适吧」] 每行再挂三列：
-   *   · 485 行：串口（<select> 下拉，候选 = GET serialPorts + 当前值）、
-   *     波特率（<select> 下拉常值表）、站号（1~247 文本框，失焦校验）；
+   * 下拉框更合适吧」] 连接列定义：
+   *   · 485 行：串口（<select> 下拉，候选 = GET serialPorts + 当前值）+
+   *     站号（1~247 文本框，失焦校验）；
    *   · TCP 行（模拟量/数字量）：IP/主机名（失焦校验格式）+ 端口（1~65535）。
+   * [串口设置区 2026-12-07 同款改造] 波特率**不再逐行设**：485 总线同口
+   * 同波特率是物理约束（服务端 config.baud_conflicts 对同口两种波特率整包
+   * 拒），波特率搬进采集卡顶部的「串口设置」小节按串口统一设（每口一个
+   * 下拉）；设备行的 <dev>Baudrate 键照发，值 = 所选口在设置区的值。
    * 行定义第 5 位（下标 4）= ["serial"|"tcp", key1, key2, key3]；键名与
    * server_py/client_py proto 逐字同步。<dev>SerialPort/<dev>Baudrate/
    * <dev>UnitId、analogHost/analogPort、digitalHost/digitalPort。
    * [老服务端兼容] GET 缺键 ⇒ 不记 seen ⇒ 应用不随发（整包拒纪律）。 */
   var SERIAL_BAUD_CHOICES = [1200, 2400, 4800, 9600, 19200, 38400, 57600,
                              115200, 230400, 460800, 921600];
+  /* [串口设置区 2026-12-07] 手动添加串口的波特率下拉缺省 9600。
+   * [v2 2026-12-07] 不再给「没用过的口自动补 9600」——初始行只有设备行
+   * 实际引用的口；手动添加的口未被引用的话保存后不保留。 */
+  var SERIAL_BAUD_DEF = 9600;
   var BAUD_MIN = 1200, BAUD_MAX = 921600, TCP_PORT_MIN = 1,
       TCP_PORT_MAX = 65535, UNIT_MIN = 1, UNIT_MAX = 247;
   var COLLECT_ROWS = [
@@ -946,6 +975,9 @@
     var unsubs = [];
     var timers = [];
     var modeBlocks = [];          /* 三个模式块控件 */
+    /* [PID 全局化 2026-12-09] 全局 PID 区（buildGlobalPidSection 的返回
+       壳；建卡时赋值，populateAuto 回显/autoConfigValues 载荷从这里取）。 */
+    var globalPidEd = null;
     var stirMax = null;           /* 搅拌最高转速输入框（全局一条） */
     var stirMaxHint = null;
     var autoLights = {};          /* 按钮灯闪烁控件（建卡前必须先有壳） */
@@ -1009,7 +1041,10 @@
     ]);
 
     /* ---- 卡 3：自动模式配置 + 自动循环（一次提交） ---- */
-    var devicesList = (HSF.registry && HSF.registry.autoDevices) || [];
+    /* [加药搅拌泵 2026-12-07] 设备清单经 mergeDosingStirPump 合并（模块
+     * 顶部的本地兜底 + 缺省不勾口径，见该处注释）。 */
+    var devicesList = mergeDosingStirPump(
+      HSF.registry && HSF.registry.autoDevices);
     /* [只发服务端认识的模式 2026-11-18] null = 未知（还没收到 auto 回显
      * ）⇒ 只发通用子集；已知 ⇒ 只发服务端回显里出现过的键 ⇒ C 服务端
      * （只认三个模式）不会因为多一个「放水模式」而**整包拒**。 */
@@ -1056,6 +1091,12 @@
       autoCardBody.push(blk.root);
     });
     applyStirMax();
+    /* [PID 全局化 2026-12-09 用户「PID 不用每个模式都设置，挪出去单独
+       设置，每个模式只要选择即可」] 全局 PID 区放**模式块之后**；
+       控件在 buildGlobalPidSection 里已进 cfgControls（无管理权限随
+       整卡置灰，与按钮灯区同款）。 */
+    globalPidEd = buildGlobalPidSection();
+    autoCardBody.push(globalPidEd.root);
     autoCardBody.push(buildLightsSection());
     autoCardBody.push(buildCycleSection());
     var btnAutoApply = HSF.el("button.btn", {
@@ -1074,15 +1115,23 @@
       HSF.el("div.card-title", { text: "连接信息" }), connLabel]);
 
     /* ---- 卡 5：采集配置 ---- */
-    var grid = HSF.el("div.cfg-grid");
+    /* [串口设置区 2026-12-07] 5 列模板（原 6 列的「波特率/端口」列随逐行
+     * 波特率一起取消）：设备/采集/周期/串口|IP/站号|端口。
+     * theme.css 的 .cfg-grid 仍是六列共享模板（变频器参数表等还在用）⇒
+     * 采集卡这里用内联样式覆写列模板（内联优先级高于样式表，窄屏只覆写
+     * template 一项——列宽/间距/站号整列隐藏的媒体查询规则不受影响）。
+     * 第 5 列窄屏仍走 .unit-input/.unit-head 的既有整列隐藏规则。 */
+    var grid = HSF.el("div.cfg-grid", { style: {
+      gridTemplateColumns: "minmax(6.5rem, auto) auto auto " +
+                           "minmax(7rem, 11rem) minmax(3.6rem, 5rem)",
+    } });
     grid.appendChild(HSF.el("span.cfg-head", { text: "设备" }));
     grid.appendChild(HSF.el("span.cfg-head", { text: "采集" }));
     grid.appendChild(HSF.el("span.cfg-head", { text: "周期" }));
-    /* [采集连接参数 2026-12-04] 后三列：485 行 = 串口（下拉）+ 波特率
-     * （下拉）+ 站号；TCP 行 = IP/主机名 + 端口（+ 空站号格）。 */
+    /* [串口设置区 2026-12-07] 第 4 列 = 串口（485 行）/IP（TCP 行），
+     * 第 5 列 = 站号（485 行）/端口（TCP 行）。 */
     grid.appendChild(HSF.el("span.cfg-head", { text: "串口/IP" }));
-    grid.appendChild(HSF.el("span.cfg-head", { text: "波特率/端口" }));
-    grid.appendChild(HSF.el("span.cfg-head.unit-head", { text: "站号" }));
+    grid.appendChild(HSF.el("span.cfg-head.unit-head", { text: "站号/端口" }));
     /* [2026-12-03 逐台行·动态追加在「数字量」行之后] GET items 到几台渲染
      * 几行（名称 + 启用 + 周期框，与既有 7 行同款三列格式）；缺节/未到达
      * ⇒ 这 N 行不存在，其余 7 行照常。 */
@@ -1098,21 +1147,16 @@
       grid.appendChild(HSF.el("span.spin-unit", null, [
         spin, HSF.el("span.spin-suffix", { text: " ms" })]));
       /* [下拉不是手输 2026-12-04 用户口径「串口和波特率用下拉框更合适吧」]
-       * 485 行两项都是 <select>（不可手输）：串口候选 = GET serialPorts +
-       * 当前生效口；波特率 = 常值表 + 当前值。TCP 行仍是文本/数字输入。 */
+       * [串口设置区 2026-12-07] 485 行 = 串口 <select>（候选 = GET
+       * serialPorts + 当前生效口）+ 站号框；波特率下拉取消（随所选串口
+       * 走，见顶部「串口设置」小节）。TCP 行 = IP + 端口（不变）。
+       * 行数组仍是 9 位：485 行 w2=null、TCP 行 w3=null（占位不进格子）。 */
       var conn = def[4] || null;
-      var w1;
-      var w2;
-      var w3;
+      var w1 = null;
+      var w2 = null;
+      var w3 = null;
       if (conn && conn[0] === "serial") {
         w1 = HSF.el("select.input.conn-input.conn-select", null, []);
-        w2 = HSF.el("select.input.conn-input.conn-select", null, []);
-        /* 空占位：未收到 GET 时不假装已配 1200（回显再选真值）。 */
-        w2.appendChild(HSF.el("option", { value: "", text: "" }));
-        SERIAL_BAUD_CHOICES.forEach(function (b) {
-          w2.appendChild(HSF.el("option", {
-            value: String(b), text: String(b) }));
-        });
         w3 = HSF.el("input.input.unit-input", {
           type: "text", inputmode: "numeric", placeholder: "站号",
         });
@@ -1123,8 +1167,6 @@
         w2 = HSF.el("input.input.conn-input", {
           type: "text", inputmode: "numeric", placeholder: "502",
         });
-        /* TCP 无站号 ⇒ 占位空 span（列对齐；窄屏整列隐藏）。 */
-        w3 = HSF.el("span.unit-input", null, []);
         /* [IP 失焦校验 2026-12-04 用户口径「ip 和端口输入后要验证是否
          * 合法」] 非法格式描红；提交时 applyCollect 再拦一次。 */
         w1.addEventListener("change", function () {
@@ -1138,23 +1180,334 @@
         });
       }
       w1.title = conn && conn[0] === "serial"
-        ? "该设备的 485 串口号（候选 = 服务端枚举的本机串口）"
+        ? "该设备的 485 串口号（候选 = 服务端枚举的本机串口）；波特率按" +
+          "串口在上方「串口设置」里统一设置"
         : "TCP 模块 IP 或主机名（IPv4/域名）";
-      w2.title = conn && conn[0] === "serial"
-        ? "485 波特率（1200~921600；同一串口只能有一种波特率）"
-        : "TCP 端口（1~65535，常见 502）";
-      w3.title = conn && conn[0] === "serial"
-        ? "Modbus 从站站号（1~247；同一总线不允许重复）" : "";
+      if (w2) w2.title = "TCP 端口（1~65535，常见 502）";
+      if (w3) w3.title = "Modbus 从站站号（1~247；同一总线不允许重复）";
       grid.appendChild(w1);
-      grid.appendChild(w2);
-      grid.appendChild(w3);
+      if (w2) grid.appendChild(w2);
+      if (w3) grid.appendChild(w3);
       collectRows.push([def[1], cb, def[2], spin, rng, conn, w1, w2, w3]);
-      cfgControls.push(cb, spin, w1, w2, w3);
+      cfgControls.push(cb, spin, w1);
+      if (w2) cfgControls.push(w2);
+      if (w3) cfgControls.push(w3);
     });
     /* [串口/IP、波特率/端口、站号 连接键 seen 集合] 老服务端 GET 不带这些
      * 键 ⇒ 应用不随发（整包拒纪律）。键名 → true。 */
     var connSeen = {};
     var unitSeen = {};
+
+    /* ==================== 串口设置小节（2026-12-07 v2 手动添加模式） ====================
+     * 485 总线同口同波特率是物理约束（服务端 config.baud_conflicts 对
+     * 「同口两种波特率」整包拒）⇒ 波特率在采集卡顶部的「串口设置」小节按
+     * 串口统一设；设备行的 <dev>Baudrate 协议键照发，值 = 所选口在这里的
+     * 值（键名不变，纯 UI 改造）。
+     * [v2 口径] 初始行 = **设备行实际引用的口的并集**（主表 485 行 +
+     * 逐台执行器行；每口波特率取该口第一台设备的现值）；不再「没用过的口
+     * 自动补 9600」。要加新口点「+ 添加串口」：口下拉候选 = 服务端枚举
+     * serialPorts 里尚未添加的口，波特率缺省 9600，行尾「移除」。被任何
+     * 设备引用的行不可移除（钮置灰 + tooltip「该串口正被设备使用」）。
+     * 未被设备选用的手动口**不产生任何协议键、保存后不保留**。
+     * 设备行串口下拉候选 = 已添加的口 ∪ 该行当前生效口（GET 回显兜底）。 */
+    var serialPortsCache = null;  /* GET collect.serialPorts（null=老服务端没枚举） */
+    var serialPortRows = {};      /* 口名 → {root, sel, rmBtn, portSel, lbl, cap} */
+    var serialPortOrder = [];     /* 行顺序：设备引用口在前 + 手动口在后 */
+    var manualSerialPorts = [];   /* 「+ 添加串口」加的口（GET 回显会清空） */
+    var manualSerialBauds = {};   /* 手动口 → 未应用时的波特率（重建保留） */
+    var collectBaudGet = {};      /* <dev>Baudrate 键 → 最近一次 GET 回显值（兜底） */
+    var svBaudGet = null;         /* itemBaudrates 最近一次 GET 数组（兜底） */
+    var serialSetup = HSF.el("div.serial-setup");
+    var serialSetupTitle = HSF.el("div.card-title",
+      { text: "串口设置（485 总线）" });
+    var btnAddSerial = HSF.el("button.btn", {
+      type: "button", text: "+ 添加串口",
+    });
+    btnAddSerial.title = "从服务端枚举的本机串口里选一个尚未添加的口";
+    cfgControls.push(btnAddSerial);
+    var serialSetupRoot = HSF.el("div", null, [
+      serialSetupTitle,
+      caption("485 是总线：同一串口上的所有设备必须用同一波特率（服务端" +
+              "强校验，同口两种波特率直接拒绝）。波特率在这里按串口设置，" +
+              "各设备行只选串口与站号——设备行波特率随所选串口自动带出。" +
+              "初始只列设备行实际引用的口；点「+ 添加串口」手动加口。" +
+              "未被设备选用的串口保存后不保留（服务端也不会打开未使用的串口）。"),
+      serialSetup,
+      HSF.el("div.form-row", null, [btnAddSerial]),
+    ]);
+    /* 老服务端没枚举 serialPorts ⇒ 整个小节隐藏（设备行波特率走 GET 兜底
+     * 值，协议键照发——不因界面缺小节而丢配置）。 */
+    serialSetupRoot.style.display = "none";
+
+    /** 该口当前应显示的波特率（回显用）：该口第一台设备行的现值
+     *  （不一致取第一台；设备现值还没回显过时给缺省值做编辑起点）。 */
+    function portBaudNow(port) {
+      var hit = scanPortBaud(port, undefined);
+      return hit === null ? SERIAL_BAUD_DEF : hit;
+    }
+
+    /** 按「主表 485 行 → 逐台执行器行」顺序找第一个用 port 的设备，取其
+     *  最近一次 GET 的波特率值（键在 collectBaudGet / 数组 svBaudGet）。
+     *  svIdx 给定时优先取逐台行下标 svIdx 的 itemBaudrates 值。
+     *  拿不到回 null（调用方决定兜底/跳过——不编造值）。 */
+    function scanPortBaud(port, svIdx) {
+      var p = String(port || "").trim();
+      if (!p) return null;
+      if (svIdx !== undefined && Array.isArray(svBaudGet) &&
+          svIdx < svBaudGet.length) {
+        var b0 = parseInt(svBaudGet[svIdx], 10);
+        if (!isNaN(b0) && b0 >= BAUD_MIN && b0 <= BAUD_MAX) return b0;
+      }
+      var found = null;
+      collectRows.forEach(function (row) {
+        var conn = row[5];
+        if (!conn || conn[0] !== "serial" || found !== null) return;
+        if (String(row[6].value || "").trim() !== p) return;
+        var b = parseInt(collectBaudGet[conn[2]], 10);
+        if (!isNaN(b) && b >= BAUD_MIN && b <= BAUD_MAX) found = b;
+      });
+      if (found === null) {
+        svCollectRows.forEach(function (r, i) {
+          if (found !== null) return;
+          if (String(r.w1.value || "").trim() !== p) return;
+          var b = parseInt(Array.isArray(svBaudGet) ? svBaudGet[i] : NaN, 10);
+          if (!isNaN(b) && b >= BAUD_MIN && b <= BAUD_MAX) found = b;
+        });
+      }
+      return found;
+    }
+
+    /** 应用侧取值：设备行 baudrate 键 = 所选口在串口设置区的值；
+     *  设置区缺席（老服务端没枚举 serialPorts）⇒ 兜底该口最近一次 GET 的
+     *  值；再拿不到 ⇒ null（调用方跳过该键，不编造）。 */
+    function baudForPort(port, svIdx) {
+      var p = String(port || "").trim();
+      var hit = serialPortRows[p];
+      if (hit) {
+        var v = parseInt(String(hit.sel.value || "").trim(), 10);
+        if (!isNaN(v) && v >= BAUD_MIN && v <= BAUD_MAX) return v;
+      }
+      return scanPortBaud(p, svIdx);
+    }
+
+    /** 当前被任何设备行（主表 485 行 + 逐台执行器行）引用的口集合。 */
+    function serialPortsInUse() {
+      var used = {};
+      collectRows.forEach(function (row) {
+        var conn = row[5];
+        if (!conn || conn[0] !== "serial") return;
+        var p = String(row[6].value || "").trim();
+        if (p) used[p] = true;
+      });
+      svCollectRows.forEach(function (r) {
+        var p = String(r.w1.value || "").trim();
+        if (p) used[p] = true;
+      });
+      return used;
+    }
+
+    /** 服务端枚举里还没加成行的口（口下拉候选 / 添加按钮.enable 判据）。 */
+    function serialPortsRemaining() {
+      var out = [];
+      if (!Array.isArray(serialPortsCache)) return out;
+      var used = serialPortsInUse();
+      serialPortsCache.forEach(function (p) {
+        var port = String(p || "").trim();
+        if (port && !serialPortRows[port] && !used[port] &&
+            out.indexOf(port) < 0) {
+          out.push(port);
+        }
+      });
+      return out;
+    }
+
+    /** 已添加口的当前顺序（设备引用口在前、手动口在后）。 */
+    function addedSerialPorts() {
+      return serialPortOrder.filter(function (p) { return !!serialPortRows[p]; });
+    }
+
+    /** 设备行串口下拉候选 = 已添加的口 ∪ 该行当前生效口（GET 回显兜底，
+     *  防止老配置的口不在枚举里时被丢掉）。 */
+    function refreshDevicePortChoices() {
+      var added = addedSerialPorts();
+      if (!added.length) return;               /* 一行都没有 ⇒ 不动设备行 */
+      function apply(list) {
+        var cur = String(list.value || "").trim();
+        var cand = added.slice();
+        if (cur && cand.indexOf(cur) < 0) cand.push(cur);
+        fillSelect(list, cand, cur);
+        /* 空口（未配置/老服务端）保持空选，不被浏览器默认选中第一项
+         * 冒充「已选用某口」（那会让未使用的口被误判为「正被设备使用」）。 */
+        if (!cur && list.options.length) list.selectedIndex = -1;
+      }
+      collectRows.forEach(function (row) {
+        var conn = row[5];
+        if (conn && conn[0] === "serial") apply(row[6]);
+      });
+      svCollectRows.forEach(function (r) { apply(r.w1); });
+    }
+
+    /** 移除钮置灰规则 + 添加按钮的全加完置灰 + 权限闸复刷。
+     *  必须在 refreshBeat 通用置灰之后调用（同 cycleApplyGate 纪律）。 */
+    function syncSerialGates() {
+      var used = serialPortsInUse();
+      var can = canCfg();
+      Object.keys(serialPortRows).forEach(function (p) {
+        var row = serialPortRows[p];
+        var inUse = !!used[p];
+        setEnabled(row.rmBtn, can && !inUse);
+        row.rmBtn.title = inUse ? "该串口正被设备使用"
+          : "移除未被设备引用的串口（保存后不保留）";
+        setText(row.cap, inUse ? "bps · 该口所有 485 设备共用"
+                               : "bps · 未选用：保存后不保留");
+        if (row.portSel) setEnabled(row.portSel, can);
+      });
+      var left = serialPortsRemaining();
+      setEnabled(btnAddSerial, can && left.length > 0);
+      btnAddSerial.title = left.length
+        ? "从服务端枚举的串口里选一个尚未添加的口（剩 " + left.length + " 个）"
+        : (Array.isArray(serialPortsCache)
+           ? "服务端枚举的串口已全部添加" : "服务端未枚举到可用串口");
+    }
+
+    /** 生成一行：口（设备引用口=只读标签；手动口=未添加口的下拉）+ 波特率
+     *  下拉 + 说明 + 行尾「移除」。控件都进权限置灰名单，行销毁时摘除。 */
+    function appendSerialRow(port, inUse, baud, manual) {
+      var sel = HSF.el("select.input.conn-select", null, []);
+      SERIAL_BAUD_CHOICES.forEach(function (b) {
+        sel.appendChild(HSF.el("option", {
+          value: String(b), text: String(b) }));
+      });
+      selectOrAdd(sel, baud);
+      sel.setAttribute("aria-label", port + " 波特率");
+      sel.title = "串口 " + port + " 的 485 波特率（1200~921600）；" +
+        "该口所有设备共用，改完随「应用采集配置」一起下发";
+      var portSel = null;
+      var lbl = null;
+      if (manual) {
+        /* 手动行：口下拉候选 = 服务端枚举里尚未添加的口（含本行现值）。
+         * 排除其它手动行已占的口（它们即将/已经有自己的行），避免选到
+         * 别人占用的口产生重复行。 */
+        var cand = [];
+        if (Array.isArray(serialPortsCache)) {
+          serialPortsCache.forEach(function (p) {
+            var cp = String(p || "").trim();
+            if (!cp || cp === port) return;
+            if (serialPortRows[cp] || serialPortsInUse()[cp]) return;
+            if (manualSerialPorts.indexOf(cp) >= 0) return;
+            if (cand.indexOf(cp) < 0) cand.push(cp);
+          });
+        }
+        if (cand.indexOf(port) < 0) cand.unshift(port);
+        portSel = HSF.el("select.input.conn-select", null, []);
+        fillSelect(portSel, cand, port);
+        portSel.setAttribute("aria-label", "待添加串口");
+        portSel.title = "从服务端枚举的本机串口里选一个尚未添加的口";
+        portSel.addEventListener("change", function () {
+          var np = String(portSel.value || "").trim();
+          if (!np || np === port) return;
+          /* 换口：整节重建（保留未应用的波特率），重排设备行候选与置灰。 */
+          var i = manualSerialPorts.indexOf(port);
+          if (i >= 0) manualSerialPorts[i] = np;
+          manualSerialBauds[np] = String(sel.value || SERIAL_BAUD_DEF);
+          delete manualSerialBauds[port];
+          rebuildSerialSection();
+        });
+      } else {
+        lbl = HSF.el("span.lbl", { text: port });
+      }
+      var cap = HSF.el("span.caption", {
+        text: inUse ? "bps · 该口所有 485 设备共用" : "bps · 未选用：保存后不保留",
+      });
+      var rmBtn = HSF.el("button.btn", {
+        type: "button", text: "移除",
+      });
+      rmBtn.setAttribute("aria-label", "移除串口 " + port);
+      rmBtn.addEventListener("click", function () {
+        if (serialPortsInUse()[port]) return;   /* 被设备引用 ⇒ 双保险不放行 */
+        var i = manualSerialPorts.indexOf(port);
+        if (i >= 0) manualSerialPorts.splice(i, 1);
+        delete manualSerialBauds[port];
+        rebuildSerialSection();
+      });
+      var kids = [portSel || lbl, sel, cap, rmBtn];
+      var root = HSF.el("div.form-row.serial-port-row", null, kids);
+      serialSetup.appendChild(root);
+      cfgControls.push(sel, rmBtn);
+      if (portSel) cfgControls.push(portSel);
+      serialPortRows[port] = { root: root, sel: sel, rmBtn: rmBtn,
+                               portSel: portSel, lbl: lbl, cap: cap };
+      serialPortOrder.push(port);
+    }
+
+    /** 重建串口小节行：初始行 = 设备行实际引用的口（顺序同设备行，
+     *  每口波特率取该口第一台设备现值），其后接手动添加的口（缺省 9600，
+     *  未应用改动重建时保留）。只在 populate 带了 collect 或 smart_valves
+     *  节时调用——局部应答（登录/存储等）不冲小节里未应用的修改。
+     *  [GET 回显覆盖] 服务端快照重铺 ⇒ 手动添加但未被选用的口清空（它们
+     *  不产生任何协议键，服务端不保留）。 */
+    function rebuildSerialSection() {
+      var olds = [];
+      Object.keys(serialPortRows).forEach(function (p) {
+        var row = serialPortRows[p];
+        olds.push(row.sel, row.rmBtn);
+        if (row.portSel) olds.push(row.portSel);
+        if (row.root.parentNode) row.root.parentNode.removeChild(row.root);
+      });
+      if (olds.length) cfgControlsRemove(olds);
+      serialPortRows = {};
+      serialPortOrder = [];
+      while (serialSetup.firstChild) {
+        serialSetup.removeChild(serialSetup.firstChild);
+      }
+      if (!Array.isArray(serialPortsCache)) {
+        serialSetupRoot.style.display = "none";
+        return;
+      }
+      serialSetupRoot.style.display = "";
+      var used = serialPortsInUse();
+      /* 设备引用口按设备行顺序（主表 → 逐台）去重。 */
+      var usedPorts = [];
+      function collectUsed(p) {
+        var port = String(p || "").trim();
+        if (port && used[port] && usedPorts.indexOf(port) < 0) {
+          usedPorts.push(port);
+        }
+      }
+      collectRows.forEach(function (row) {
+        var conn = row[5];
+        if (conn && conn[0] === "serial") collectUsed(row[6].value);
+      });
+      svCollectRows.forEach(function (r) { collectUsed(r.w1.value); });
+      usedPorts.forEach(function (port) {
+        appendSerialRow(port, true, portBaudNow(port), false);
+      });
+      /* 手动口：清掉已被设备引用的（已在上面按设备口行渲染）。 */
+      manualSerialPorts = manualSerialPorts.filter(function (port) {
+        return !used[port];
+      });
+      manualSerialPorts.forEach(function (port) {
+        if (usedPorts.indexOf(port) >= 0) return;
+        var b = parseInt(manualSerialBauds[port], 10);
+        if (isNaN(b) || b < BAUD_MIN || b > BAUD_MAX) b = SERIAL_BAUD_DEF;
+        appendSerialRow(port, false, b, true);
+      });
+      if (!serialPortOrder.length) {
+        serialSetup.appendChild(caption("服务端未枚举到可用串口，" +
+          "且没有设备行使用串口；可点「+ 添加串口」手动添加"));
+      }
+      refreshDevicePortChoices();
+      syncSerialGates();
+    }
+
+    btnAddSerial.addEventListener("click", function () {
+      var left = serialPortsRemaining();
+      if (!left.length) return;
+      var port = left[0];
+      manualSerialPorts.push(port);
+      manualSerialBauds[port] = SERIAL_BAUD_DEF;
+      rebuildSerialSection();
+    });
     /* [智能执行器逐台行 2026-12-03] 行控件挂在数组里，重铺前先从权限置灰
      * 名单（cfgControls）摘除——populate 会被反复调（入页 GET/刷新/每次
      * 应用），不摘会攒一批僵尸控件（cfgControlsRemove 同款纪律）。 */
@@ -1172,7 +1525,6 @@
       cfgControlsRemove(svCollectRows.map(function (r) { return r.cb; }));
       cfgControlsRemove(svCollectRows.map(function (r) { return r.spin; }));
       cfgControlsRemove(svCollectRows.map(function (r) { return r.w1; }));
-      cfgControlsRemove(svCollectRows.map(function (r) { return r.w2; }));
       cfgControlsRemove(svCollectRows.map(function (r) { return r.w3; }));
       while (svCollectRows.length) {
         var row = svCollectRows.pop();
@@ -1181,6 +1533,10 @@
       }
       if (!Array.isArray(items)) return;
       svCollectItems = items;
+      /* [串口设置区 2026-12-07] GET 真带过 itemBaudrates 才缓存（老服务端
+       * 局部数组 ⇒ 不发该键的判据之一；逐台行不再有波特率下拉，该数组同时
+       * 是串口设置区回显的兜底源）。 */
+      if (Array.isArray(bauds)) svBaudGet = bauds;
       items.forEach(function (it, i) {
         if (!it || typeof it !== "object") return;
         var nm = String(it.name || "?");
@@ -1193,41 +1549,33 @@
         spin.setAttribute("aria-label", nm + " 轮询周期");
         spin.title = nm + " 的 485 轮询周期（200~60000ms）；" +
           "未接线/停用的台建议放大以减少总线占用；改完下拍生效";
-        /* [逐台连接参数 2026-12-04] 与主表 485 行同款三格（串口下拉 +
-         * 波特率下拉 + 站号）；GET 带过数组才回显与随发。 */
+        /* [逐台连接参数 2026-12-04 → 串口设置区 2026-12-07] 与主表 485 行
+         * 同款两格（串口下拉 + 站号）；波特率下拉取消——该台波特率随所选
+         * 串口走（顶部「串口设置」小节），协议键 itemBaudrates 照发
+         * （值 = 所选口的设置区值）。 */
         var w1 = HSF.el("select.input.conn-input.conn-select", null, []);
         w1.setAttribute("aria-label", nm + " 串口号");
-        var w2 = HSF.el("select.input.conn-input.conn-select", null, []);
-        w2.setAttribute("aria-label", nm + " 波特率");
-        /* 空占位：未收到 GET 时不假装已配 1200（回显再选真值）。 */
-        w2.appendChild(HSF.el("option", { value: "", text: "" }));
-        SERIAL_BAUD_CHOICES.forEach(function (b) {
-          w2.appendChild(HSF.el("option", {
-            value: String(b), text: String(b) }));
-        });
         var w3 = HSF.el("input.input.unit-input", {
           type: "text", inputmode: "numeric", placeholder: "站号",
         });
         w3.setAttribute("aria-label", nm + " 站号");
         var pv = (Array.isArray(ports) && i < ports.length) ? ports[i] : "";
-        var bv = (Array.isArray(bauds) && i < bauds.length) ? bauds[i] : "";
         var uv = (Array.isArray(units) && i < units.length)
           ? units[i] : it.unit;
         selectOrAdd(w1, pv);
-        selectOrAdd(w2, bv);
         w3.value = (uv === null || uv === undefined) ? "" : String(uv);
         var root = HSF.el("div.sv-collect-row", null, [
           HSF.el("span", { text: nm }),
           cb,
           HSF.el("span.spin-unit", null, [
             spin, HSF.el("span.spin-suffix", { text: " ms" })]),
-          w1, w2, w3,
+          w1, w3,
         ]);
         root.setAttribute("data-sv-name", nm);
         grid.appendChild(root);
-        cfgControls.push(cb, spin, w1, w2, w3);
+        cfgControls.push(cb, spin, w1, w3);
         svCollectRows.push({ cb: cb, spin: spin, name: nm, root: root,
-                             w1: w1, w2: w2, w3: w3 });
+                             w1: w1, w3: w3 });
       });
     }
     /* [itemsEnabled/itemPollMs 与台位一一对位] 载荷按**本行数组**序发
@@ -1247,9 +1595,17 @@
         out.itemSerialPorts = svCollectRows.map(function (r) {
           return String(r.w1.value || "").trim();
         });
-        out.itemBaudrates = svCollectRows.map(function (r) {
-          return parseInt(String(r.w2.value || "").trim(), 10);
-        });
+        /* [串口设置区 2026-12-07] itemBaudrates = 各台所选串口在「串口
+         * 设置」小节的波特率（同口同波特率，服务端同口一致性强校验）；
+         * GET 没带过 itemBaudrates（局部老服务端）⇒ 不发该键；某台拿不到
+         * 值 ⇒ 整组不发（半发对不齐台位，宁可不发不写错台）。 */
+        if (Array.isArray(svBaudGet)) {
+          var _svBws = svCollectRows.map(function (r, i) {
+            return baudForPort(r.w1.value, i);
+          });
+          var _svBwOk = _svBws.every(function (v) { return v !== null; });
+          if (_svBwOk) out.itemBaudrates = _svBws;
+        }
         /* [逐台站号 2026-12-04] 服务端逐项校验 1~247 + 同总线重复。 */
         out.itemUnits = svCollectRows.map(function (r) {
           return parseInt(String(r.w3.value || "").trim(), 10);
@@ -1516,6 +1872,48 @@
                                         "rpm");
     var vfdMtempRange = displayRangeRow("电机温度", -40, 300, 0.5, 0, 100,
                                         "℃");
+    /* [浊度仪水温渐变 2026-12-09 用户「用自己的，新增下」] 水温是浊度仪
+     * 随帧带的温度（不是模拟量通道）⇒ 渐变范围单独一档（两台共用，同一
+     * 张表带的温度同一工艺），不借电箱温度的配置。恒渐变（无逐项开关）。
+     * displayRangeRow 自带勾选，这里没有对应键 ⇒ 自建行（不带勾选）。 */
+    var turbTempRange = (function () {
+      var lo = numInput(-10, 200, 0.5, 0, false);
+      lo.setAttribute("aria-label", "浊度仪水温渐变下限");
+      lo.title = "浊度仪水温渐变下限：读数≤它显示蓝色";
+      var hi = numInput(-10, 200, 0.5, 50, false);
+      hi.setAttribute("aria-label", "浊度仪水温渐变上限");
+      hi.title = "浊度仪水温渐变上限：读数≥它显示红色";
+      cfgControls.push(lo, hi);
+      return { lo: lo, hi: hi,
+               row: HSF.el("div.form-row", null, [
+                 HSF.el("span.lbl", { text: "浊度仪水温" }),
+                 HSF.el("span.cfg-pair", null, [
+                   HSF.el("span.lbl", { text: "下限" }), lo]),
+                 HSF.el("span.cfg-pair", null, [
+                   HSF.el("span.lbl", { text: "上限" }), hi]),
+               ]) };
+    })();
+    /* [浊度仪水温渐变 2026-12-09 用户「用自己的，新增下」] 水温是浊度仪
+     * 随帧带的温度（不是模拟量通道）⇒ 渐变范围单独一档（两台共用，同一
+     * 张表带的温度同一工艺），不借电箱温度的配置。恒渐变（无逐项开关）。
+     * displayRangeRow 自带勾选，这里没有对应键 ⇒ 自建行（不带勾选）。 */
+    var turbTempRange = (function () {
+      var lo = numInput(-10, 200, 0.5, 0, false);
+      lo.setAttribute("aria-label", "浊度仪水温渐变下限");
+      lo.title = "浊度仪水温渐变下限：读数≤它显示蓝色";
+      var hi = numInput(-10, 200, 0.5, 50, false);
+      hi.setAttribute("aria-label", "浊度仪水温渐变上限");
+      hi.title = "浊度仪水温渐变上限：读数≥它显示红色";
+      cfgControls.push(lo, hi);
+      return { lo: lo, hi: hi,
+               row: HSF.el("div.form-row", null, [
+                 HSF.el("span.lbl", { text: "浊度仪水温" }),
+                 HSF.el("span.cfg-pair", null, [
+                   HSF.el("span.lbl", { text: "下限" }), lo]),
+                 HSF.el("span.cfg-pair", null, [
+                   HSF.el("span.lbl", { text: "上限" }), hi]),
+               ]) };
+    })();
     /* [渐变逐项开关 2026-11-24 用户「每一个都可以单独设置」] 压力三项没有
      * 范围控件（量程沿用模拟量），单独一行三个勾选。 */
     function gradToggle(label, key) {
@@ -1536,6 +1934,10 @@
     ]);
     var cardCollect = HSF.el("div.card", null, [
       HSF.el("div.card-title", { text: "采集配置" }),
+      /* [串口设置区 2026-12-07] 小节在卡顶（口名只读 + 每口一个波特率
+       * 下拉）；老服务端没枚举 serialPorts ⇒ 整节隐藏（行内波特率走
+       * GET 兜底值，协议键照发）。 */
+      serialSetupRoot,
       grid,
       filterAreaRow,
       caption("流量计/两台浊度仪各按自己的周期采集（共用 485 但节拍互" +
@@ -1561,7 +1963,7 @@
                        anPress2Below4Row),
       HSF.el("div.card-title", { text: "显示渐变范围（蓝 → 绿 → 红）" }),
       turb1Range.row, turb2Range.row, thTempRange.row, vfdSpeedRange.row,
-      vfdMtempRange.row, pressGradRow,
+      vfdMtempRange.row, turbTempRange.row, pressGradRow,
       caption("只影响首页数值的渐变色，不是报警阈值。" +
               PRESS1_LABEL + "/" + PRESS2_LABEL + "/压差直接" +
               "沿用上面「模拟量通道与量程」的下限/上限；" +
@@ -2228,7 +2630,9 @@
     /* [调节阀自动整定 2026-12-05] 与桌面客户端同款两步协议：
      * start 立即回包 → 1s 一次 status（轮询兼保活）→ done 回填 Kp/Ki/Kd。
      * 整定本身不落盘：用户确认后按「应用自动配置」保存。
-     * 服务端闸：必须手动模式、自动运行已停止、没有别的整定在跑。 */
+     * 服务端闸：必须手动模式、自动运行已停止、没有别的整定在跑。
+     * [PID 全局化 2026-12-09] 整定入口随 Kp/Ki/Kd 挪到全局 PID 区
+     * （buildGlobalPidSection）；模式块/循环实例不再有整定按钮。 */
     function autoTuneRegulator(rid, nm, w) {
       if (!linkReady()) {
         HSF.statusMessage("未连接服务端，无法自动整定");
@@ -2321,14 +2725,21 @@
     }
 
     /* [调节阀控制组件 2026-12-05] 单模式块与循环实例卡**共用**：
-     * 两台阀各自「控制方式（固定开合度/流量闭环）+ 对应参数 + 自动整定」。
+     * 两台阀各自「控制方式（固定开合度/流量闭环）+ 对应工艺参数」。
+     * [PID 全局化 2026-12-09 用户「PID 不用每个模式都设置，挪出去单独
+     * 设置，每个模式只要选择即可」] Kp/Ki/Kd 输入、「自动整定」与
+     * 「同步 PID」按钮从本组件删除（整定入口挪全局 PID 区
+     * buildGlobalPidSection）；载荷只发工艺三键 mode/openPct/flowSet。
      * vcDoc 可空（全部缺省）；返回 {root, vc, controls, values()}。
-     * 固定开度与流量闭环两套控件按控制方式互斥显示（控制方式恒在）。 */
+     * 固定开度与流量设定两套控件按控制方式互斥显示（控制方式恒在）。 */
     function buildValveControls(vcDoc) {
       var root = HSF.el("div");
       var vc = {};
       var controls = [];
-      [["inletValve", "进水调节阀", " m/h", 10],
+      /* [闭环口径 2026-12-07 用户订正] 进水调节阀闭环稳定的是**瞬时流量**
+       * （m³/h，与主流量计同单位）——不是滤速；过滤面积只服务首页
+       * 「滤速显示」（滤速=流量÷面积的显示换算项，与闭环无关）。 */
+      [["inletValve", "进水调节阀", " m³/h", 10],
        ["dosingValve", "加药调节阀", "", 2]].forEach(function (spec) {
         var rid = spec[0];
         var nm = spec[1];
@@ -2351,93 +2762,35 @@
         if (isFinite(parseFloat(sub.flowSet))) {
           flow.value = parseFloat(sub.flowSet).toFixed(2);
         }
-        flow.title = "流量闭环设定值（进水=滤速 m/h，需先设置过滤面积；" +
+        flow.title = "流量闭环设定值（进水=瞬时流量 m³/h，与主流量计同单位；" +
           "加药=与加药流量计瞬时值同单位）";
-        var kp = fixedInput(0, 1000, 5, 2, false);
-        var ki = fixedInput(0, 1000, 1, 2, false);
-        var kd = fixedInput(0, 1000, 0, 2, false);
-        if (isFinite(parseFloat(sub.kp))) kp.value = parseFloat(sub.kp).toFixed(2);
-        if (isFinite(parseFloat(sub.ki))) ki.value = parseFloat(sub.ki).toFixed(2);
-        if (isFinite(parseFloat(sub.kd))) kd.value = parseFloat(sub.kd).toFixed(2);
-        kp.title = ki.title = kd.title =
-          "流量闭环 PID 参数（输出=开度%，误差=工程单位）";
+        /* [PID 全局化 2026-12-09] 原模式块里的 Kp/Ki/Kd 输入、「自动
+         * 整定」与「同步 PID」按钮已删——PID 全局一份（auto 节
+         * valvePid 子节），见 buildGlobalPidSection。 */
         var openLbl = HSF.el("span.lbl", { text: "固定开度" });
         var openWrap = HSF.el("span.spin-unit", null, [
           openp, HSF.el("span.spin-suffix", { text: " %" })]);
-        var tuneBtn = HSF.el("button.btn", {
-          type: "button", text: "自动整定" });
-        tuneBtn.title = "按当前流量闭环做阶跃试算并估算 Kp/Ki/Kd" +
-          "（约 10~15 秒；需手动模式、自动运行已停止）；" +
-          "结果只回填，按「应用自动配置」保存";
-        /* [同一个设备只该有一套 PID 2026-12-06 用户口径] 只复制 Kp/Ki/Kd
-         * 到所有模式块与循环实例；流量设定/控制方式保留各模式自己的值。 */
-        var syncPidBtn = HSF.el("button.btn", {
-          type: "button", text: "同步 PID" });
-        syncPidBtn.title = "把本阀 Kp/Ki/Kd 同步到其他模式与循环实例" +
-          "（同一台调节阀共用一套 PID）；流量设定/控制方式不变；" +
-          "同步后按「应用自动配置」保存";
-        var tuneHint = HSF.el("span.caption", { text: "" });
-        var hintRow = HSF.el("div.form-row", null, [tuneHint]);
-        hintRow.style.display = "none";
         var modeRow = HSF.el("div.form-row", null, [
           HSF.el("span.lbl", { text: "控制方式" }), mode, openLbl, openWrap]);
         var flowRow = HSF.el("div.form-row", null, [
           HSF.el("span.lbl", { text: "流量设定" }),
           HSF.el("span.spin-unit", null, [
             flow, HSF.el("span.spin-suffix", { text: suffix })]),
-          HSF.el("span.lbl", { text: "Kp" }), kp,
-          HSF.el("span.lbl", { text: "Ki" }), ki,
-          HSF.el("span.lbl", { text: "Kd" }), kd,
-          tuneBtn, syncPidBtn,
         ]);
         function syncRows() {
           var flowMode = mode.value === "flow";
           openLbl.style.display = flowMode ? "none" : "";
           openWrap.style.display = flowMode ? "none" : "";
           flowRow.style.display = flowMode ? "" : "none";
-          if (!flowMode) hintRow.style.display = "none";
-          else if (tuneHint.textContent) hintRow.style.display = "";
         }
         mode.addEventListener("change", syncRows);
         syncRows();
         root.appendChild(HSF.el("div.sec-title", { text: nm }));
         root.appendChild(modeRow);
         root.appendChild(flowRow);
-        root.appendChild(hintRow);
-        controls.push(mode, openp, flow, kp, ki, kd, syncPidBtn);
+        controls.push(mode, openp, flow);
         var vcRef = { mode: mode, open: openp, flow: flow,
-                      kp: kp, ki: ki, kd: kd,
-                      tune: tuneBtn, syncPid: syncPidBtn,
-                      hint: tuneHint, hintRow: hintRow,
-                      sync: syncRows, tuning: false };
-        tuneBtn.addEventListener("click", function () {
-          autoTuneRegulator(rid, nm, vcRef);
-        });
-        syncPidBtn.addEventListener("click", function () {
-          var _kp = parseFloat(kp.value) || 0;
-          var _ki = parseFloat(ki.value) || 0;
-          var _kd = parseFloat(kd.value) || 0;
-          var _n = 0;
-          function applyPid(w) {
-            if (!w || !w.kp || !w.ki || !w.kd) return;
-            w.kp.value = _kp.toFixed(2);
-            w.ki.value = _ki.toFixed(2);
-            w.kd.value = _kd.toFixed(2);
-            _n += 1;
-          }
-          modeBlocks.forEach(function (blk) {
-            applyPid(blk.vc && blk.vc[rid]);
-          });
-          function walk(row) {
-            if (!row) return;
-            applyPid(row.valveControl && row.valveControl.vc &&
-                     row.valveControl.vc[rid]);
-            (row.children || []).forEach(walk);
-          }
-          (cycle.list || []).forEach(walk);
-          HSF.statusMessage(nm + " PID 已同步到 " + _n +
-            " 个模式/实例（按「应用自动配置」保存）");
-        });
+                      sync: syncRows };
         vc[rid] = vcRef;
       });
       return {
@@ -2445,25 +2798,83 @@
         vc: vc,
         controls: controls,
         values: function () {
+          /* [PID 全局化 2026-12-09] 工艺三键（kp/ki/kd 走全局 valvePid）。 */
           var out = {};
           ["inletValve", "dosingValve"].forEach(function (rid) {
             var w = vc[rid];
             var openp = parseFloat(w.open.value);
             var flow = parseFloat(w.flow.value);
-            var kp = parseFloat(w.kp.value);
-            var ki = parseFloat(w.ki.value);
-            var kd = parseFloat(w.kd.value);
             out[rid] = {
               mode: w.mode.value === "flow" ? "flow" : "fixed",
               openPct: isNaN(openp) ? 50 : Math.max(0, Math.min(100, openp)),
               flowSet: isNaN(flow) ? 0 : Math.max(0, Math.min(100000, flow)),
-              kp: isNaN(kp) ? 5 : Math.max(0, Math.min(1000, kp)),
-              ki: isNaN(ki) ? 1 : Math.max(0, Math.min(1000, ki)),
-              kd: isNaN(kd) ? 0 : Math.max(0, Math.min(1000, kd)),
             };
           });
           return out;
         },
+      };
+    }
+
+    /* [PID 全局化 2026-12-09 用户「PID 不用每个模式都设置，挪出去单独
+     * 设置，每个模式只要选择即可」] 全局 PID 区（自动配置卡内、模式块
+     * 之后）：两台调节阀**各一套** Kp/Ki/Kd（auto 节顶层 valvePid 子节，
+     * 键名与 server_py proto.AUTO_PID_KEY/AUTO_VC_DEVICES 逐字同值；
+     * 缺省 5/1/0、范围 0~1000，与 proto.AUTO_VC_{KP,KI,KD}_DEF 同口径）。
+     * 「自动整定」沿用既有 0x0123 两步接线（start 立即回包 + 1s 轮询
+     * status，autoTuneRegulator 原样复用），结果只回填这里的框，按
+     * 「应用自动配置」保存；模式块/循环实例只配工艺三键。
+     * 返回 {root, pid, controls}；pid[阀id] = {kp,ki,kd,tune,hint,
+     * hintRow,tuning}（autoTuneRegulator 的 w 形状）。 */
+    function buildGlobalPidSection() {
+      var inner = HSF.el("div");
+      var pid = {};
+      var controls = [];
+      [["inletValve", "进水调节阀"],
+       ["dosingValve", "加药调节阀"]].forEach(function (spec) {
+        var rid = spec[0];
+        var nm = spec[1];
+        var kp = fixedInput(0, 1000, 5, 2, false);
+        var ki = fixedInput(0, 1000, 1, 2, false);
+        var kd = fixedInput(0, 1000, 0, 2, false);
+        kp.title = ki.title = kd.title =
+          "全局流量闭环 PID 参数（输出=开度%，误差=工程单位；" +
+          "所有模式与循环实例共用这一套）";
+        var tuneBtn = HSF.el("button.btn", {
+          type: "button", text: "自动整定" });
+        tuneBtn.title = "按当前流量闭环做阶跃试算并估算 Kp/Ki/Kd" +
+          "（约 10~15 秒；需手动模式、自动运行已停止）；" +
+          "结果只回填，按「应用自动配置」保存";
+        var tuneHint = HSF.el("span.caption", { text: "" });
+        var hintRow = HSF.el("div.form-row", null, [tuneHint]);
+        hintRow.style.display = "none";
+        var ref = { kp: kp, ki: ki, kd: kd,
+                    tune: tuneBtn, hint: tuneHint, hintRow: hintRow,
+                    tuning: false };
+        tuneBtn.addEventListener("click", function () {
+          autoTuneRegulator(rid, nm, ref);
+        });
+        pid[rid] = ref;
+        controls.push(kp, ki, kd, tuneBtn);
+        cfgControls.push(kp, ki, kd, tuneBtn);   /* 无管理权限随整卡置灰 */
+        inner.appendChild(HSF.el("div.form-row", null, [
+          HSF.el("span.lbl", { text: nm }),
+          HSF.el("span.lbl", { text: "Kp" }), kp,
+          HSF.el("span.lbl", { text: "Ki" }), ki,
+          HSF.el("span.lbl", { text: "Kd" }), kd,
+          tuneBtn,
+        ]));
+        inner.appendChild(hintRow);
+      });
+      return {
+        root: HSF.el("div", null, [
+          HSF.el("div.sec-title", { text: "调节阀 PID（全局）" }),
+          caption("PID 不逐模式配：两台调节阀各一套 Kp/Ki/Kd，所有模式与" +
+                  "循环实例共用；模式块与循环实例只选控制方式、固定开度" +
+                  "与流量设定。改完按卡底「应用自动配置」保存。"),
+          inner,
+        ]),
+        pid: pid,
+        controls: controls,
       };
     }
 
@@ -2531,7 +2942,8 @@
       ]);
       /* [调节阀控制 2026-12-05 用户口径] 两台调节阀各自可配「固定开合
        * 度」或「流量闭环（PID）」：
-       *   · 进水调节阀：闭环量 = 滤速（瞬时流量 ÷ 过滤面积，m/h）
+       *   · 进水调节阀：闭环量 = 瞬时流量（m³/h，与主流量计同单位；
+       *     过滤面积只服务首页滤速显示换算，与闭环无关 [2026-12-07 订正]）
        *   · 加药调节阀：闭环量 = 加药流量计瞬时值（与快照同单位）
        * 未选中该阀时服务端把它关回（AutoController._step_regulators）。 */
       var vcEditor = buildValveControls(null);
@@ -3849,23 +4261,18 @@
         stirAccelRpmS: clampInt(blk.accel, ACCEL.def, ACCEL.min, ACCEL.max),
         resetValvesOnStop: blk.rstStop.checked,
         resetValvesOnEstop: blk.rstEstop.checked,
-        /* [调节阀 2026-12-05] 两台调节阀的控制方式/开度/设定/PID。 */
+        /* [调节阀 2026-12-05；PID 全局化 2026-12-09] 两台调节阀只发
+           工艺三键（mode/openPct/flowSet）——Kp/Ki/Kd 挪全局 valvePid。 */
         valveControl: (function () {
           var out = {};
           ["inletValve", "dosingValve"].forEach(function (rid) {
             var w = blk.vc[rid];
             var openp = parseFloat(w.open.value);
             var flow = parseFloat(w.flow.value);
-            var kp = parseFloat(w.kp.value);
-            var ki = parseFloat(w.ki.value);
-            var kd = parseFloat(w.kd.value);
             out[rid] = {
               mode: w.mode.value === "flow" ? "flow" : "fixed",
               openPct: isNaN(openp) ? 50 : Math.max(0, Math.min(100, openp)),
               flowSet: isNaN(flow) ? 0 : Math.max(0, Math.min(100000, flow)),
-              kp: isNaN(kp) ? 5 : Math.max(0, Math.min(1000, kp)),
-              ki: isNaN(ki) ? 1 : Math.max(0, Math.min(1000, ki)),
-              kd: isNaN(kd) ? 0 : Math.max(0, Math.min(1000, kd)),
             };
           });
           return out;
@@ -3901,10 +4308,27 @@
         lights[row[2]] = clampInt(c.on, BLINK.onDef, BLINK.min, BLINK.max);
         lights[row[3]] = clampInt(c.off, BLINK.offDef, BLINK.min, BLINK.max);
       });
+      /* [PID 全局化 2026-12-09] auto 节顶层 valvePid 子节：两台调节阀
+         各一套 Kp/Ki/Kd（键名与 server_py proto.AUTO_PID_KEY 逐字同值）。
+         控件未建（globalPidEd 为 null）时发缺省 5/1/0，保证键形完整。 */
+      var pidOut = {};
+      ["inletValve", "dosingValve"].forEach(function (rid) {
+        var w = globalPidEd && globalPidEd.pid
+          ? globalPidEd.pid[rid] : null;
+        var kp = w ? parseFloat(w.kp.value) : NaN;
+        var ki = w ? parseFloat(w.ki.value) : NaN;
+        var kd = w ? parseFloat(w.kd.value) : NaN;
+        pidOut[rid] = {
+          kp: isNaN(kp) ? 5 : Math.max(0, Math.min(1000, kp)),
+          ki: isNaN(ki) ? 1 : Math.max(0, Math.min(1000, ki)),
+          kd: isNaN(kd) ? 0 : Math.max(0, Math.min(1000, kd)),
+        };
+      });
       return {
         modes: sendModes,
         cycle: autoCycleValues(),
         lights: lights,
+        valvePid: pidOut,
         /* [2026-11-25] 搅拌最高转速（auto 节顶层）。 */
         stirMaxRpm: stirMax
           ? clampInt(stirMax, STIRMAX.def, STIRMAX.min, STIRMAX.max)
@@ -3951,7 +4375,8 @@
       });
       /* [采集连接参数 2026-12-04] 只发 GET 见过的键（老服务端对未知键整包
        * 拒 ⇒ 无脑随发会把开关/周期一起打红）。先界面层自检，无效就明说
-       * 不发包：串口/IP 非空；波特率 1200~921600、端口 1~65535 的整数。 */
+       * 不发包：串口/IP 非空；[串口设置区 2026-12-07] 485 行波特率取自
+       * 「串口设置」小节（下拉，恒在范围内）；端口 1~65535 的整数。 */
       for (var _ci = 0; _ci < collectRows.length; _ci++) {
         var _row = collectRows[_ci];
         var _conn = _row[5];
@@ -3980,15 +4405,23 @@
           }
           values[_conn[1]] = _v1;
         }
-        if (connSeen[_conn[2]]) {
+        if (_isSer) {
+          /* [串口设置区 2026-12-07] 波特率不再逐行设——485 同口同波特率是
+           * 物理约束（服务端 baud_conflicts 强校验）。该行 <dev>Baudrate
+           * 协议键照发，值 = 所选串口在「串口设置」小节的波特率；设置区
+           * 缺席（老服务端没枚举 serialPorts）⇒ 兜底该口最近一次 GET 的
+           * 值；拿不到 ⇒ 跳过该键（不编造，与「GET 见过才发」同纪律）。 */
+          if (connSeen[_conn[2]]) {
+            var _bv = baudForPort(_row[6].value);
+            if (_bv !== null) values[_conn[2]] = _bv;
+          }
+        } else if (connSeen[_conn[2]]) {
           var _v2 = String(_row[7].value || "").trim();
-          var _lo = _isSer ? BAUD_MIN : TCP_PORT_MIN;
-          var _hi = _isSer ? BAUD_MAX : TCP_PORT_MAX;
           var _n = parseInt(_v2, 10);
-          if (!/^[0-9]+$/.test(_v2) || isNaN(_n) || _n < _lo || _n > _hi) {
-            HSF.statusMessage("采集配置：" + _label + " 的" +
-              (_isSer ? "波特率" : "端口") + "必须是 " + _lo + "~" + _hi +
-              " 的整数");
+          if (!/^[0-9]+$/.test(_v2) || isNaN(_n) ||
+                  _n < TCP_PORT_MIN || _n > TCP_PORT_MAX) {
+            HSF.statusMessage("采集配置：" + _label + " 的端口必须是 " +
+              TCP_PORT_MIN + "~" + TCP_PORT_MAX + " 的整数");
             return;
           }
           values[_conn[2]] = _n;
@@ -4055,6 +4488,9 @@
         values.vfdSpeedRangeMax = rangeNum(vfdSpeedRange.hi, 1440);
         values.vfdMotorTempRangeMin = rangeNum(vfdMtempRange.lo, 0);
         values.vfdMotorTempRangeMax = rangeNum(vfdMtempRange.hi, 100);
+        /* [浊度仪水温渐变 2026-12-09] 自己的一档（缺省 0~50 ℃）。 */
+        values.turbTempRangeMin = rangeNum(turbTempRange.lo, 0);
+        values.turbTempRangeMax = rangeNum(turbTempRange.hi, 50);
         values.turbidity1GradientEnabled = !!turb1Range.cb.checked;
         values.turbidity2GradientEnabled = !!turb2Range.cb.checked;
         values.temphumTempGradientEnabled = !!thTempRange.cb.checked;
@@ -4368,6 +4804,10 @@
     function populate(doc) {
       doc = doc || {};
       var collect = doc.collect;
+      /* [串口设置区 2026-12-07] 小节重建闸：collect 或 smart_valves 任一节
+       * 到场才重建（小节回显要等主表行与逐台行都铺完）。局部应答（登录/
+       * 存储等）不冲小节里未应用的修改。 */
+      var needSerialSync = hasKeys(collect);
       if (hasKeys(collect)) {
         /* 逐台键缺省回落共同键 turbidityEnabled（旧服务端兼容，参考同款）。 */
         var tAll = collect.turbidityEnabled === undefined
@@ -4380,25 +4820,30 @@
           var poll = parseInt(collect[row[2]], 10);
           row[3].value = String(isNaN(poll) || poll <= 0 ? 200 : poll);
         });
-        /* [采集连接参数 2026-12-04] 串口下拉候选 + 逐行三格回显；逐键判在
+        /* [采集连接参数 2026-12-04] 串口下拉候选 + 逐行回显；逐键判在
          * （老服务端缺键保持现值）并记 connSeen/unitSeen ⇒ 应用才随发。
-         * 串口候选 = GET serialPorts + 该台当前生效口（枚举不到时至少
-         * 显示/保留当前值）；波特率常值表已建好，缺当前值时补一项。 */
+         * [串口设置区 v2] 设备行串口候选 = 已添加的口 ∪ 该行当前生效口，
+         * 不再列全部枚举口——候选由重建后的 refreshDevicePortChoices 统一
+         * 铺，这里只回显当前值（selectOrAdd 保留 GET 的生效口，含不在枚举
+         * 里的旧值）。
+         * [串口设置区 2026-12-07] 波特率键不再回显进行内下拉（行内没有
+         * 波特率控件了）——记 seen 并把值缓存进 collectBaudGet，供顶部
+         * 「串口设置」小节回显与应用兜底。 */
         var serialPorts = Array.isArray(collect.serialPorts)
           ? collect.serialPorts.filter(function (p) { return !!p; })
           : null;
+        if (serialPorts) serialPortsCache = serialPorts;
         collectRows.forEach(function (row) {
           var conn = row[5];
           if (!conn) return;
           if (conn[0] === "serial") {
-            if (serialPorts) fillSelect(row[6], serialPorts, row[6].value);
             if (collect[conn[1]] !== undefined) {
               selectOrAdd(row[6], String(collect[conn[1]]));
               connSeen[conn[1]] = true;
             }
             if (collect[conn[2]] !== undefined) {
-              selectOrAdd(row[7], String(collect[conn[2]]));
               connSeen[conn[2]] = true;
+              collectBaudGet[conn[2]] = collect[conn[2]];
             }
             if (conn[3] && collect[conn[3]] !== undefined) {
               row[8].value = String(collect[conn[3]]);
@@ -4517,6 +4962,7 @@
             collect.temphumTempLowC !== undefined ||
             collect.vfdSpeedRangeMin !== undefined ||
             collect.vfdMotorTempRangeMin !== undefined ||
+            collect.turbTempRangeMin !== undefined ||
             collect.turbidity1GradientEnabled !== undefined ||
             collect.vfdSpeedGradientEnabled !== undefined) {
           displayRangeSeen = true;
@@ -4543,6 +4989,10 @@
         if (collect.vfdMotorTempRangeMax !== undefined)
           vfdMtempRange.hi.value =
             String(parseFloat(collect.vfdMotorTempRangeMax));
+        if (collect.turbTempRangeMin !== undefined)
+          turbTempRange.lo.value = String(parseFloat(collect.turbTempRangeMin));
+        if (collect.turbTempRangeMax !== undefined)
+          turbTempRange.hi.value = String(parseFloat(collect.turbTempRangeMax));
         /* [渐变逐项开关] 逐键判在；缺键保持勾选（老服务端）。 */
         if (collect.turbidity1GradientEnabled !== undefined)
           turb1Range.cb.checked = !!collect.turbidity1GradientEnabled;
@@ -4677,7 +5127,21 @@
                 : Math.max(SV_POLL.min, Math.min(SV_POLL.max, ms)));
             }
           });
+          /* [串口设置区 2026-12-07] 逐台行的串口回显也进小节取值口径。 */
+          needSerialSync = true;
         }
+      }
+      /* [串口设置区 v2] 必须等主表行（collect 节回显）与逐台行（smart_valves
+       * 节）都铺完再重建——初始行 = 设备行实际引用的口，每口波特率取该口
+       * 第一台设备现值。放在两节之后 ⇒ collect 单独到场（局部 SET 应答）
+       * 也重建，sv 单独到场也重建。
+       * [保存后不保留] 服务端 GET 快照重铺 = 未被引用的手动口不产生键 ⇒
+       * 一律清掉（rebuildSerialSection 里按 used 过滤），不把 UI 临时口
+       * 当成持久配置。 */
+      if (needSerialSync) {
+        manualSerialPorts = [];
+        manualSerialBauds = {};
+        rebuildSerialSection();
       }
       /* [device_guard 节 2026-12-03] 只在应答确实带该节时铺（局部应答/
        * 老服务端不带 ⇒ 不动复选框——「应答里没有的字段不要当成已关闭」）。
@@ -4794,8 +5258,9 @@
             if (sub.mode === "flow" || sub.mode === "fixed") {
               w.mode.value = sub.mode;
             }
-            [["openPct", w.open, 1], ["flowSet", w.flow, 2],
-             ["kp", w.kp, 2], ["ki", w.ki, 2], ["kd", w.kd, 2]]
+            /* [PID 全局化 2026-12-09] kp/ki/kd 不再回显到模式块
+               （全局 valvePid 的回显见下方独立块）。 */
+            [["openPct", w.open, 1], ["flowSet", w.flow, 2]]
               .forEach(function (pair) {
                 var v = parseFloat(sub[pair[0]]);
                 if (!isNaN(v)) pair[1].value = v.toFixed(pair[2]);
@@ -4806,6 +5271,22 @@
 
         blk.rpm.dispatchEvent(new Event("input"));
       });
+      /* [PID 全局化 2026-12-09] 全局 PID 回显：应答带 valvePid 才铺
+         （缺键=老服务端 ⇒ 保持现值，不误改，与 cycle/lights 同款条件键
+         口径）；逐键宽松取，坏值不动框。 */
+      if (globalPidEd && auto.valvePid
+          && typeof auto.valvePid === "object") {
+        ["inletValve", "dosingValve"].forEach(function (rid) {
+          var w = globalPidEd.pid[rid];
+          var sub = auto.valvePid[rid];
+          if (!w || !sub || typeof sub !== "object") return;
+          [["kp", w.kp, 2], ["ki", w.ki, 2], ["kd", w.kd, 2]]
+            .forEach(function (pair) {
+              var v = parseFloat(sub[pair[0]]);
+              if (!isNaN(v)) pair[1].value = v.toFixed(pair[2]);
+            });
+        });
+      }
       /* cycle 子节只在应答带它时铺（老服务端没有 ⇒ 保持缺省，不误改）。
          [实例化契约 2026-11-26] populateCycle 吃 instances（可编辑）；
          缺 instances 时用旧键派生视图合成只读显示（见 populateCycle）。 */
@@ -5172,6 +5653,9 @@
          会被整卡闸重新点亮）。 */
       cycleApplyGate();
       syncPolicyUi();
+      /* [串口设置区 v2] 移除钮「被设备引用置灰」+ 添加钮「全加完置灰」与
+       * 通用闸共存 ⇒ 必须在整卡置灰之后再按行状态压回去（同 cycleApplyGate）。 */
+      syncSerialGates();
       /* [智能执行器 2026-12-03] 复选框已并入运行保护卡 ⇒ 权限走 cfgControls
          通用闸；「发不发 smart_valves 节」的快照门（svConfigSeen）在
          applyProtect 里判——没收到快照就只发 protect 节（老服务端兼容），

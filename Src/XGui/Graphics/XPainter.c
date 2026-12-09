@@ -1108,11 +1108,15 @@ static void painterGpuSessionDestroyAtExit(void)
    paintEvent 各自 begin/end 是软件路径的零成本设计，GPU 直通下放大为
    每帧 ~45 对 FBO 绑定+状态复位——图表页实测成为框架级主开销之一）。 */
 /* [逐窗会话 P4 2026-11-25] 帧簿记三全局改 16 槽表：按会话定位
-   {backend,image,depth}。容量按「窗数」而非嵌套深度定（P7 事实：GL
-   操作表无 framePressurePercent，XGpuRenderBackend_framePressure 对其
-   恒回 0，closeWindowFrame 的 pressureHit 对 GL 恒假）⇒ GL keep-open
-   条目常驻帧表直至窗销毁。满则该窗退化为逐 painter 开关帧（纯性能，
-   正确性不受影响——无槽会话的 end 走 endFrame 分支自洽）。 */
+   {backend,image,depth}。容量按「窗数」而非嵌套深度定。满则该窗退化
+   为逐 painter 开关帧（纯性能，正确性不受影响——无槽会话的 end 走
+   endFrame 分支自洽）。
+   [2026-12-08 体检二十订正] 旧文「GL keep-open 条目常驻帧表直至窗销
+   毁」是旧清槽判据（pressureHit 对 GL 恒假，见 P7 注）下的旧行为；
+   体检十五把清槽判据换成 frameRecording 查询后，GL 操作表无
+   frameRecording ⇒ 恒 false ⇒ 每次 closeWindowFrame（槽在且深度≤1）
+   都清槽，GL keep-open 条目改为**逐 flush 瞬态**；VK 槽随驱动帧真实
+   开放状态保持/清除（见 XPainter_closeWindowFrame 体检十五注）。 */
 #define XPAINTER_GPU_FRAME_SLOTS 16
 typedef struct XPainterGpuFrameSlot
 {
@@ -1302,6 +1306,12 @@ static bool xgpu_session_release_requested(void)
 
 static XGpuRenderBackend* painterGpuSessionAcquire(int width, int height)
 {
+    /* [2026-12-07 实锅] 全局软件覆盖（requested()==false）⇒ 离屏会话也不
+       建——override(false) 的契约是**整条渲染链**软件光栅，不是只挡窗口
+       直通。此前只挡了 XWidget 的窗口腿，painter 照样建离屏 VK 会话逐帧
+       GPU 光栅+读回（本机 trace 实证：--sw 下 90 帧 img=0 的离屏 begin）。
+       真无 GPU 的环境由 g_xgpuRenderProbeFailed 兜底，不受影响。 */
+    if (!XGpuRenderBackend_requested()) return NULL;
     if (g_xgpuRenderProbeFailed || width <= 0 || height <= 0) return NULL;
     /* One shared context cannot safely serve two active painters. */
     if (g_xgpuRenderSessionInUse) return NULL;
@@ -1462,11 +1472,28 @@ void XPainter_closeWindowFrame(XGpuRenderBackend* gpuBackend)
            累积进一帧：实测 beginFrame/present 仅 2.6 次/秒（屏幕
            2.6Hz）、每次 fence 等 22ms。GL 后端的 present 自带
            flush+swap（无帧对象），保持压力收口旧口径不变。 */
-        bool presentedByDriver = windowMode && slot && slot->depth <= 1 &&
-            XGpuRenderBackend_driverType(gpuBackend) ==
-                XGpuRenderDriver_Vulkan;
+        /* [2026-12-08 体检十五·跳帧孤儿图] 清槽判据从「driverType==VK
+           启发式」换成**驱动帧真实状态**（frameRecording 查询）：
+           · 已收口帧（presentToWindow / 顶点压力 endFrame）⇒ 照旧清槽；
+           · **未被任何腿收口的开放帧**（present 限频跳帧=提交腿整体
+             跳过 / XGPU_PRESENT=readback 的 VK 腿 / 降级帧 swap 腿
+             兜底）⇒ 槽**保持**，下一 flush 的 painter 走「零 beginFrame
+             嵌套复用」继续画进同一开放帧，直到首个放行帧
+             presentToWindow 收口（跳帧矩形已由限频闸并回 m_dirty 并
+             重投 PAINT，re-paint 落进开放帧，内容收敛；顶点压力阈值
+             是跨 flush 累积的安全阀）。
+             旧判据把开放帧当已收口清槽 ⇒ 下一 painter 重开帧 ⇒
+             begin_frame_impl 的「异常残留丢弃」腿把开放帧录制整帧废弃
+             ——**已 acquire 未 present 的交换链图就此孤儿化**（Vulkan
+             无归还通道，唯一归还途径是 present 它），每跳一帧烧一张；
+             限频窗内连续跳 2~3 帧（IMMEDIATE 池 3~4 张）即耗尽轮转池
+             ⇒ acquire 排队/超时 ⇒ 又喂大 stall 滚动均值。
+           · GL 无帧对象（frameRecording 恒 false）⇒ 恒清槽，行为
+             逐位不变。 */
+        bool frameStillRecording =
+            gpuBackend && XGpuRenderBackend_frameRecording(gpuBackend);
         if (gpuBackend && slot && slot->depth <= 1 &&
-            (pressureHit || presentedByDriver))
+            (pressureHit || !frameStillRecording))
         {
             if (pressureHit)
                 XGpuRenderBackend_endFrame(gpuBackend);
@@ -5027,7 +5054,11 @@ static bool painterRaster_fillRect(XPainter* self, const XRect* rect,
             return false;
         if (!painterMatrixAxisShift(&transform, &tx, &ty))
         {
-            /* 旋转/缩放等复杂变换：GPU 原语暂不支持，降级软件。 */
+            /* 旋转/缩放（含 DPR≠1 折入有效变换的等比缩放）等复杂变换：
+               GPU 原语暂不支持，降级软件——painterGpuFallback 已把本
+               painter 降为纯软件（m_gpuActive=false，FBO 已并入 m_image），
+               本命令由下方 GPU 块外的纯软件路径补画（drawText/drawGlyph
+               「降级后软件补画」同款）。 */
             painterGpuFallback(self);
         }
         else
@@ -5152,8 +5183,14 @@ static bool painterRaster_fillRect(XPainter* self, const XRect* rect,
             }
 #endif /* XPAINTER_CLIP_ON */
         }
-        /* 非快速路径（复杂变换/多矩形裁剪/RasterOp 合成等）：
-           软件光栅局部提交，GPU 会话不降级。 */
+        /* 非快速路径（多矩形裁剪/RasterOp 合成/半透明 SYNC 等会话仍活跃
+           的形态）：软件光栅局部提交，GPU 会话不降级。
+           [2026-12-08 体检补] 上方复杂变换腿已 painterGpuFallback（会话
+           收口+置降级），此处若不再判 m_gpuActive，局部提交入口对
+           !m_gpuActive 直接返回 false ⇒ 本 fillRect 既不进 GPU 也不进
+           软件（首触发帧该矩形丢内容；DPR>1 窗口每个 painter 的首个
+           fillRect 都会踩）。置 false 落到下方纯软件路径补画。 */
+        if (self->m_gpuActive)
         {
             PainterGpuFillRectArgs args;
             if (xpainter_prof_requested())
@@ -9812,10 +9849,12 @@ bool XPainter_begin_image(XPainter* self, XImage* image)
        25.6ms（慢）/2ms（快），阈值取两者中位即完全隔离；第 7 轮
        wprof paint 总 83.5ms（较上轮 57ms +46%）即慢峰回潮实证）：
        任一 begin_image GPU 链单次超阈值即计入 streak（函数级共享，
-       环境级慢对全体 painter 生效），后续 begin_image 直接走软件
-       路径（SW 同段 0.155ms，对慢峰三个量级根除），每 5s 放行一帧
-       重试跟随环境恢复，任一次达标（<阈值）即 streak 清零自动回到
-       GPU；XGPU_VK_BEGIN_SLOW_MS=0 逐位回退禁用旧行为。
+       环境级慢对全体 painter 生效）。
+       [2026-12-07 体检三订正] 超阈值 streak 现仅作 [xp-begin] **观测
+       记账**，不再触发「后续 begin_image 直接走软件」的跳闸——跳闸
+       应用点（begin 段门里的 !bpSkipGpu 条款）已随 swap 不可达终案
+       （驱动层降级渲染、GPU 模式不落软件光栅）一并移除；每 5s 重试/
+       达标清零等描述同样失效，streak 窗口只在 bpSkip 计数里可见。
        【第 8 轮海森堡警报（统筹实测）】XGPU_VK_BEGIN_PROF/STAGE_PROF/
        W_FRAME_PROF/PAINTER_PROF/PROF 五探针同开 → present 约 7 帧
        后失效进入自由空转（fps 8400-8890，bench 实测 28.2）——归因
@@ -9861,13 +9900,18 @@ bool XPainter_begin_image(XPainter* self, XImage* image)
     {
         const char* bpV = XSystem_environment("XGPU_VK_BEGIN_PROF");
         bpOn = bpV && *bpV && !(bpV[0] == '0' && bpV[1] == 0) ? 1 : 0;
-            /* 慢 begin 自动降级阈值（XGPU_VK_BEGIN_SLOW_MS，默认
+            /* 慢 begin 观测阈值（XGPU_VK_BEGIN_SLOW_MS，默认
                10——第 7 轮按统筹「双峰阈值化处置」指令转正默认；
-               =0 逐位回退禁用旧行为）：begin_image GPU 链单次超阈值
-               （毫秒）即计入 streak（函数级共享，环境级慢对全体
-               painter 生效），后续 begin_image 直接走软件路径，每
-               5s 放行一帧重试跟随环境恢复。降级受帧级原子门约束
-               （见 bpDoorOk）：仅帧首降级，杜绝混合帧。 */
+               =0 关观测）：begin_image GPU 链单次超阈值（毫秒）
+               即计入 streak（函数级共享，环境级慢对全体 painter
+               生效），达标（<阈值）清零。
+               [2026-12-07 订正] 旧文「超阈值后续 begin 直接走软件/
+               每 5s 放行一帧重试」已失效——跳闸消费点（begin 段门
+               的 !bpSkipGpu 条款）随 swap 不可达终案移除，streak 仅
+               作 [xp-begin] 观测记账（下方 5s 复测块只置 bpSkipGpu
+               供 bpSlowStreak 判定处跳过复测），不再路由任何软件
+               光栅。[2026-12-08 体检十六] 原注「:9890/:10106」两处
+               行号已随本函数多轮增补漂移失准，改为按块名指位。 */
             {
                 const char* bs = XSystem_environment("XGPU_VK_BEGIN_SLOW_MS");
                 bpSlowMs = 10;
@@ -9884,11 +9928,14 @@ bool XPainter_begin_image(XPainter* self, XImage* image)
         int64_t bpNow = xpainter_prof_now_ns();
         if (bpNow - bpLastRetry >= 5000000000LL)
         {
-            bpLastRetry = bpNow; /* 每 5s 放行一帧重试 GPU。 */
+            bpLastRetry = bpNow; /* 每 5s 放行一帧参与 streak 复测（观测，
+                                    达标即在下方 bpSlowStreak 判定处清零）。 */
         }
         else
         {
-            bpSkipGpu = 1; /* 降级窗内：全帧走软件（帧级原子）。 */
+            /* [2026-12-07 订正] 置位后已无跳闸消费点（begin 段门不再读
+               bpSkipGpu，见上方慢 begin 订正）——仅进 bpSkip 观测计数。 */
+            bpSkipGpu = 1;
             bpSkip += 1;
         }
     }
@@ -9896,16 +9943,27 @@ bool XPainter_begin_image(XPainter* self, XImage* image)
        step 2 起与会话写轨同写同步——fallback 走 setSessionDegraded 亦
        更新粘性）。「栈顶会话字段」的字段级读取需 backend 提供 getter
        （跨出本步文件面，未加）；粘性在写轨上与会话字段同源，嵌套弹层
-       残留方向保守（多走软件、像素正确），acquire/收口即清。 */
-    if (XGpuRenderBackend_requested() &&
-        !XGpuRenderBackend_frameDegraded() &&
-        !bpSkipGpu &&
-        XImage_width(image) > 0 && XImage_height(image) > 0)
+       残留方向保守（多走软件、像素正确），acquire/收口即清。
+       [2026-12-07 回退] 一度尝试在此加 activeAcquireStalled 门（stall
+       时整帧走软件）——实测两个回归：最大化丢自绘标题栏、常态帧不
+       更新（软件腿的绘制树/提交链与标题栏绘制不兼容）。已移除的
+       「呈现限频闸」方案同样不成立（5FPS 限频实测更糟）。
+       [2026-12-07 终案=驱动层降级渲染] stall 粘性期 begin_frame 整帧
+       渲染进快照图（XGpuRenderDriver_vulkan.c 的 m_swapUnreachable/
+       m_degradedFrame），绘制腿不再每帧赌 acquire；present 走既有
+       readback。仍是 GPU 全管线绘制（控件树+标题栏齐全）。
+       [2026-12-07 注释订正] 「painter 门零改动」原句与本文件实态相反：
+       本轮已把下方 begin 段门（requested()/!frameDegraded()/!bpSkipGpu/
+       尺寸四条款）整条移除（见上方体检三订正注）——degraded 不再路由
+       软件光栅正是终案前提；现指「不再**另设** stall 闸」。 */
     {
         /* begin 段：会话获取/帧复用判定/beginFrame/暂存画布整幅清零
-           （含 keep-open 复用分支的 xgpu_batch_canvas_clear_all——
-           批画布已 init 的页每控件 painter 各付一次整幅 memset，
-           「每 painter 重复做可缓存工作」的头号结构性候选）。 */
+           （keep-open 复用分支的整幅清零现为内联 XImage_fillRect——
+           xgpu_batch_canvas_clear_all 包装已删（见 xgpu_batch_canvas_
+           clear_rows 尾部死码清理注），且缺省口径下两处清零分别受
+           XGPU_CANVAS_BEGIN_CLEAR 与透明记账门控，常态帧不再逐
+           painter 付整幅 memset，「每 painter 重复做可缓存工作」
+           的头号结构性候选）。 */
         bpT0 = bpOn ? xpainter_prof_now_ns() : 0;
         bpSegT0 = bpT0;
         uint64_t profT0 = xpainter_prof_requested()

@@ -100,6 +100,9 @@ struct XWin32BackingStoreNative
                                                     每帧 GetDC/ReleaseDC 实测约
                                                     11µs/帧纯开销，与目标 HWND
                                                     绑定复用，窗口变化时重建。 */
+    int m_everCreated;                         /**< 已创建过 DIB（1=是）。首建预填
+                                                    不透明白防启动黑帧；resize
+                                                    扩容保持「新区域清零」契约。 */
 };
 
 /** @brief 释放缓存的目标窗口 DC（可重复调用）。 */
@@ -204,6 +207,18 @@ static bool xpbs_win32_createSurface(struct XWin32BackingStoreNative* state,
     state->m_dib = CreateDIBSection(NULL, (BITMAPINFO*)&bmi, DIB_RGB_COLORS,
                                     &bits, NULL, 0);
     if (!state->m_dib || !bits) goto fail;
+    /* [2026-12-08 启动黑帧] CreateDIBSection 内存零初始化 = BGRA(0,0,0,0)
+       纯黑；窗口显示后到首帧提交之间，DWM 合成采样的就是这个黑 DIB
+       （启动即拖动时表现为首帧黑闪，录屏+高频抓帧实证）。预填不透明白
+       （BGRA 字节序 FF,FF,FF,FF）——首帧 UI 上屏前的底色为白。
+       【仅首次创建】resize 扩容路径必须保持「新区域清零」共享核心契约
+       （回归锁 xgui_regression_test.c:22006「新区域清零」），白填会破坏
+       该契约 ⇒ 用 m_everCreated 区分首建与扩容。 */
+    if (!state->m_everCreated)
+    {
+        memset(bits, 0xFF, (size_t)XPBS_WIN32_DIB_ROW_STRIDE(w) * (DWORD)h);
+        state->m_everCreated = 1;
+    }
     state->m_memDC = CreateCompatibleDC(NULL);
     if (!state->m_memDC) goto fail;
     state->m_oldBitmap = (HBITMAP)SelectObject(state->m_memDC, state->m_dib);
@@ -600,7 +615,13 @@ void XPlatformBackingStoreDriver_present(void* nativeState, XWindow* window,
 #endif
             int x0;
             if (rect->width <= 0 || rect->height <= 0) continue;
-            x0 = rect->x - (offset ? offset->x : 0);
+            /* [2026-12-07 体检四] 源 x 与本 Driver 其余位点同契约：rect 即
+               图像坐标，offset 不参与寻址（函数头注「窗口客户区坐标提交」
+               /memDC 零拷贝路径/FULL syncDirtyRect 均按 rect 直寻；调用链
+               XBackingStore_flush 全部传 NULL，dpr 腿映射 0 仍为 0）。
+               此前 x0=rect-offset 但越界判定用 rect->x——offset≠0 时 x0
+               可为负，(size_t)x0 回绕成巨偏移 ⇒ 下方 memcpy 越界读。 */
+            x0 = rect->x;
             if (rect->x < 0 || rect->y < 0 ||
                 rect->x + rect->width > imgW ||
                 rect->y + rect->height > imgH)

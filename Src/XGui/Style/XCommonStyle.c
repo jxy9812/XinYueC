@@ -2894,38 +2894,48 @@ static void xcs_drawScrollBar(XStyle* self, const XStyleOption* option,
     subtleEdge = (outline & 0x00FFFFFFu) | (40u << 24);
     contrastLine = 0x1EFFFFFFu; /* 白 alpha 30。 */
     contentLen = horizontal ? rect.width : rect.height;
-    range = option->m_sliderMax - option->m_sliderMin;
-    page = option->m_sliderPageStep;
-    if (range <= 0) handleLen = contentLen;
-    else {
-        handleLen = contentLen * page / (range + page);
-        if (handleLen < 16) handleLen = 16;
-        if (handleLen > contentLen) handleLen = contentLen;
-    }
-    travel = contentLen - handleLen;
-    /* 滑块原点以 sliderPosition 为准（P0-18），upsideDown 时从另一端数
-     * （对标 QCommonStyle::subControlRect(CC_ScrollBar) 的
-     * `sliderstart = sbextent + sliderPositionFromValue(..., upsideDown)`；
-     * XScrollBar 填充口径：upsideDown = invertedAppearance）。 */
-    if (range > 0 && travel > 0) {
-        int pos = xcs_sliderPosition(option);
-        handlePos = option->m_upsideDown
-            ? (option->m_sliderMax - pos) * travel / range
-            : (pos - option->m_sliderMin) * travel / range;
-    } else {
-        handlePos = 0;
-    }
-    /* groove 矩形（横条垂直居中 8px，与 XScrollBar 布局一致；
-       显示按钮时扣除两端按钮区）。 */
+    /* [2026-12-10 滑块消失根修] 显示两端按钮时，滑块只在**扣除按钮后的
+       滑轨**里移动（groove 起点=按钮厚度）。此前本处用整条 contentLen
+       算 handleLen/travel，但滑块画在 groove 内（起点已是按钮厚度），
+       最大位置时滑块被推到 groove 之外 ⇒ 完全消失（现场截图：滚动到底
+       滑块整块不见）。与 subControlRect(CC_ScrollBar) 及框架层
+       xsb_sliderLen/xsb_handlePos 口径统一：sliderLen = contentLen -
+       2*按钮厚度，travel = sliderLen - handleLen，handlePos 在滑轨内
+       解析，画到 groove 时用 groove 原点 + handlePos。 */
     {
         int btn = (option->m_scrollSubLine || option->m_scrollAddLine)
             ? 16 : 0;
+        int btnAt = btn * 2;
+        int sliderLen = contentLen - btnAt;
+        if (sliderLen < 0) sliderLen = 0;
+        range = option->m_sliderMax - option->m_sliderMin;
+        page = option->m_sliderPageStep;
+        if (range <= 0) handleLen = sliderLen;
+        else {
+            handleLen = (int)((int64_t)sliderLen * page / (range + page));
+            if (handleLen < 16) handleLen = 16;
+            if (handleLen > sliderLen) handleLen = sliderLen;
+        }
+        travel = sliderLen - handleLen;
+        /* 滑块原点以 sliderPosition 为准（P0-18），upsideDown 时从另一
+           端数（对标 QCommonStyle::subControlRect(CC_ScrollBar) 的
+           `sliderstart = sbextent + sliderPositionFromValue(..., upsideDown)`；
+           XScrollBar 填充口径：upsideDown = invertedAppearance）。 */
+        if (range > 0 && travel > 0) {
+            int pos = xcs_sliderPosition(option);
+            handlePos = option->m_upsideDown
+                ? (option->m_sliderMax - pos) * travel / range
+                : (pos - option->m_sliderMin) * travel / range;
+        } else {
+            handlePos = 0;
+        }
+        /* groove 矩形（横条垂直居中 8px，与 XScrollBar 布局一致）。 */
         if (horizontal) {
             XRect_init(&groove, btn, (rect.height - 8) / 2,
-                       rect.width - btn * 2, 8);
+                       sliderLen, 8);
         } else {
             XRect_init(&groove, (rect.width - 8) / 2, btn,
-                       8, rect.height - btn * 2);
+                       8, sliderLen);
         }
     }
     /* 1) groove 渐变（darker 107/105/105/107 四点）。 */

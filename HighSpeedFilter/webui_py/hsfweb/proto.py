@@ -1116,6 +1116,9 @@ AUTO_DEVICES = (
     # [调节阀 2026-12-05] 两台可配固定开度/流量闭环的调节阀。
     ("inletValve", "进水调节阀"),
     ("dosingValve", "加药调节阀"),
+    # [加药搅拌泵 2026-12-07] PumpBank index 1 / DO10，IO 直控（与 stirPump
+    # 变频器是两回事）；与 server proto.AUTO_DEVICES 尾部同批追加（三端同步）。
+    ("dosingStirPump", "加药搅拌泵"),
 )
 AUTO_DEVICE_IDS = tuple(d for d, _t in AUTO_DEVICES)
 

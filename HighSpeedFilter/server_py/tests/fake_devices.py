@@ -41,7 +41,8 @@ class FakeRtuMaster(object):
     def __init__(self, dev):
         self.dev = dev
 
-    async def read(self, function, address, count, unit=None):
+    async def read(self, function, address, count, unit=None,
+                   priority=False):
         from hsfsrv import modbus
         if function != 3:
             raise modbus.ModbusError("FakeRtuMaster 只支持 FC03")
@@ -54,7 +55,8 @@ class FakeRtuMaster(object):
             out.append(int(self.dev.raw[addr]) & 0xFFFF)
         return out
 
-    async def write_single(self, function, address, value, unit=None):
+    async def write_single(self, function, address, value, unit=None,
+                           priority=False):
         from hsfsrv import modbus
         if function != 6:
             raise modbus.ModbusError("FakeRtuMaster 只支持 FC06")

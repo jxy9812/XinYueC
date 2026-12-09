@@ -627,6 +627,17 @@ static void VXComboBox_paintEvent(XWidget* self, XEvent* event)
 #if XPALETTE_ON
         opt.m_palette = XWidget_palette(self);
 #endif
+        /* [2026-12-09 显示区底色自绘] 样式路径此前只画 1px 斜面框与
+           箭头块（xcs_drawComboBox 无面板底），显示区底依赖下层透白——
+           滚动壳批次后下层填底不再覆盖 combo 的持久画布（新建填 0=黑），
+           显示区露出黑底黑字不可读（用户截图：工作模式/波特率两处）。
+           对齐 Qt Fusion 非可编辑分支「整块 PE_PanelButtonCommand 面板」
+           语义（qfusionstyle.cpp:2637-2647）：先按可用组填 Base 底，
+           再交样式画框/箭头/悬停面（悬停面会覆盖本底，无冲突）。 */
+        {
+            XRect field = r;
+            XPainter_fillRect(&painter, &field, base);
+        }
         XStyle_drawComplexControl_base(style, XStyleCC_ComboBox, &opt,
                                        &painter, self);
         goto xcombo_style_text;
@@ -662,6 +673,18 @@ static void VXComboBox_paintEvent(XWidget* self, XEvent* event)
         }
     }
 xcombo_style_text: {}
+    /* [2026-12-09 显示区白底兜底] 无条件在文本前填 Base 底（内缩 1px
+       保住斜面边框）：无论样式路径画了什么（悬停面/面板底缺失），显示
+       区最终底色恒为 Base 白，黑字可读。填在文本前=文本永远在底色上。
+       （样式后兜底而非样式前预填：预填会被后画的深色填充覆盖——
+       色标实验实证显示区色实时跟随 palette ButtonText 的活跃填充。） */
+    {
+        XRect bgIn = r;
+        bgIn.x += 1; bgIn.y += 1;
+        bgIn.width -= 2; bgIn.height -= 2;
+        if (bgIn.width > 0 && bgIn.height > 0)
+            XPainter_fillRect(&painter, &bgIn, base);
+    }
     /* 当前项文本（部件化后列表由独立弹出视图承载，自身恒画文本）。
      * [可编辑不双绘 2026-10-27 框架根修] 对标 Qt QCommonStyle
      * CE_ComboBoxLabel（qcommonstyle.cpp:2250）：闭态文本**仅非可编辑
@@ -2646,6 +2669,16 @@ static XComboPopupView* xcomboPopupView_create(XComboBox* owner)
     if (!view) return NULL;
     XMemset(view, 0, sizeof(*view));
     XListView_init(&view->m_base, NULL, 0);
+    /* [2026-12-09 Qt 容器框对齐] 视口 autofill 后，作为子件的视口 paint
+       发生在弹层视图自身 paint（四缘框）之后 ⇒ 框被底色盖掉（r2#6/
+       r4#5）。Qt 的框画在 QFrame Popup 容器、视口只填内容区——本框架
+       无独立容器件，等价做法：弹层视口不 autofill（内容行由 XListView
+       paint 自行铺底），四缘框得以保留。 */
+    {
+        XWidget* vp = XAbstractScrollArea_viewport(
+            (XAbstractScrollArea*)&view->m_base);
+        if (vp) XWidget_setAutoFillBackground(vp, false);
+    }
     XClassSetVtable(view, XComboPopupView);
     view->m_owner = owner;
     Set_Class_Memory(view, XCLASS_DEFAULT_MEMORY_TYPE);

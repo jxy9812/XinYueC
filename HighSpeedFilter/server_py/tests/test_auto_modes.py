@@ -402,6 +402,201 @@ async def _feed_while(business, thread):
 
 
 # ============================================================================
+#      场景一-b：加药搅拌泵（dosingStirPump = PumpBank index 1 / DO10）
+# ============================================================================
+
+def test_dosing_stir_pump_in_auto_sequence():
+    """加药搅拌泵进自动模式序列（2026-12-07 用户口径）。
+
+    三条：① 产水模式 devices 勾上 dosingStirPump → 泵相后 index 1 的泵
+    开（DO10=1）、停止后关；② 缺省（不勾）泵相不动 index 1；③ SET 载荷
+    带未知 id 丢弃、dosingStirPump 进白名单回显（AUTO_DEVICE_IDS 自动
+    跟上，mode_config_error 设备级校验不拒）。
+    """
+    base = tempfile.mkdtemp(prefix="hsf_automode_dosing_")
+    log = []
+    try:
+        asyncio.run(_case_dosing_stir(base, log))
+    finally:
+        shutil.rmtree(base, ignore_errors=True)
+
+
+async def _case_dosing_stir(basedir, log):
+    business, server, d0 = await _spin_server(basedir, log)
+    errors = []
+
+    def scenario():
+        try:
+            import time as _time
+            c = Client("127.0.0.1", server.port)
+            c.hello()
+            ok, _role = c.login("root", "root")
+            assert ok, "root 登录失败"
+
+            # ---- ① 缺省配置：各模式 devices 都不含 dosingStirPump ----
+            got = c.request(proto.CMD_CONFIG_GET, b"")
+            modes = ((got[1].get(proto.CFG_SECTION_AUTO) or {})
+                     .get("modes", {}))
+            for mid, mc in modes.items():
+                check("缺省模式[%s] devices 不含 dosingStirPump" % mid,
+                      "dosingStirPump" not in (mc.get("devices") or []),
+                      "devices=%r" % (mc.get("devices"),))
+
+            # ---- ② 勾上 dosingStirPump 启动产水：泵相后 index1 开 ----
+            r = c.request(proto.CMD_CONFIG_SET, bson.encode({
+                "section": proto.CFG_SECTION_AUTO,
+                "modes": {"produce": {"devices": ["valve1", "valve2",
+                                                  "inletPump",
+                                                  "dosingStirPump"]}}}))
+            assert r and r[1].get("ok") is True, \
+                "SET 带新 id 应受理：%r" % (r[1] if r else None)
+            got = ((r[1].get(proto.CFG_SECTION_AUTO) or {}).get("modes", {})
+                   .get("produce", {}))
+            check("SET 应答回显 devices 含 dosingStirPump",
+                  got.get("devices") == ["valve1", "valve2", "inletPump",
+                                         "dosingStirPump"],
+                  "devices=%r" % (got.get("devices"),))
+
+            assert _set_mode(c, business.MODE_AUTO)[1].get("ok") is True
+            r = c.request(proto.CMD_AUTO_CONTROL, bson.encode(
+                {"on": True, proto.KEY_AUTO_MODE: "produce"}))
+            assert r and r[1].get("ok") is True, "启动应受理：%r" % (r[1],)
+            # 阀相：等选中阀 DO 命令下发后拨到位反馈。
+            deadline = _time.time() + 6.0
+            while _time.time() < deadline:
+                if d0.do[0] == 1 and d0.do[1] == 1:
+                    break
+                c.pump(0.05)
+            for idx in (0, 1):
+                _set_valve_di(d0, idx, True)
+            for idx in (2, 3, 4, 5):
+                _set_valve_di(d0, idx, False)
+            # 泵相：等运行相（泵任务已受理落定）。
+            state = {}
+            deadline = _time.time() + 8.0
+            while _time.time() < deadline:
+                state = _auto_state(c)
+                if state.get(proto.KEY_AUTO_PHASE) == \
+                        autocontrol.AutoController.PHASE_RUNNING:
+                    break
+                _time.sleep(0.1)
+            check("泵相推进到运行相", state.get(proto.KEY_AUTO_PHASE) ==
+                  autocontrol.AutoController.PHASE_RUNNING, "%r" % (state,))
+            check("加药搅拌泵（index1）已启动",
+                  business.pump_bank.items[1].on is True,
+                  "on=%r" % (business.pump_bank.items[1].on,))
+            check("加药搅拌泵 DO10 = 1", d0.do[10] == 1,
+                  "do[10]=%r" % (d0.do[10],))
+            check("进水泵（index0）也开（配置里选了）",
+                  business.pump_bank.items[0].on is True)
+
+            # ---- ③ 停止：全停后加药搅拌泵一并关（_stop_pumps 全 bank）----
+            r = c.request(proto.CMD_AUTO_CONTROL, bson.encode({"on": False}))
+            assert r and r[1].get("ok") is True
+            deadline = _time.time() + 5.0
+            while _time.time() < deadline:
+                if (d0.do[10] == 0 and d0.do[6] == 0
+                        and business.vfd._running is False):
+                    break
+                _time.sleep(0.05)
+            check("停止后加药搅拌泵（index1）关",
+                  business.pump_bank.items[1].on is False,
+                  "on=%r" % (business.pump_bank.items[1].on,))
+            check("停止后 DO10 = 0", d0.do[10] == 0, "do[10]=%r" % (d0.do[10],))
+            # [拨回全关基线] 停止沿给 6 路阀发了"关"命令（第一轮阀开着）；
+            # 假 DI 是静态的，不拨回去的话下一轮阀相把 0/1 路判"关不回去"
+            # ⇒ 直接阀超时锁存（第二轮启动被拒——这不是产品缺陷，是夹具
+            # 的 DI 不跟随 DO）。等一拍让停止沿的关命令先受理，再拨基线。
+            _time.sleep(1.0)
+            for idx in range(6):
+                _set_valve_di(d0, idx, False)
+
+            # ---- ④ 缺省（不勾）：泵相不动 index 1 ----
+            r = c.request(proto.CMD_CONFIG_SET, bson.encode({
+                "section": proto.CFG_SECTION_AUTO,
+                "modes": {"produce": {"devices": ["valve1", "valve2",
+                                                  "inletPump"]}}}))
+            assert r and r[1].get("ok") is True
+            # 确保上一轮的 DO10 已回 0（判断"不动"才有意义）。
+            assert d0.do[10] == 0
+            assert _set_mode(c, business.MODE_AUTO)[1].get("ok") is True
+            r = c.request(proto.CMD_AUTO_CONTROL, bson.encode(
+                {"on": True, proto.KEY_AUTO_MODE: "produce"}))
+            assert r and r[1].get("ok") is True
+            deadline = _time.time() + 6.0
+            while _time.time() < deadline:
+                if d0.do[0] == 1 and d0.do[1] == 1:
+                    break
+                c.pump(0.05)
+            for idx in (0, 1):
+                _set_valve_di(d0, idx, True)
+            for idx in (2, 3, 4, 5):
+                _set_valve_di(d0, idx, False)
+            deadline = _time.time() + 8.0
+            while _time.time() < deadline:
+                state = _auto_state(c)
+                if state.get(proto.KEY_AUTO_PHASE) == \
+                        autocontrol.AutoController.PHASE_RUNNING:
+                    break
+                _time.sleep(0.1)
+            check("缺省不勾：泵相后 index1 仍未启动",
+                  business.pump_bank.items[1].on is False
+                  and d0.do[10] == 0,
+                  "on=%r do[10]=%r" % (business.pump_bank.items[1].on,
+                                       d0.do[10]))
+            check("缺省不勾：进水泵照常启动",
+                  business.pump_bank.items[0].on is True
+                  and d0.do[6] == 1)
+            # 停止收场。等待循环里保持请求往来（裸客户端无心跳，静默 6s
+            # 会被服务端判线断链——见本文件场景段既有口径）。
+            c.request(proto.CMD_AUTO_CONTROL, bson.encode({"on": False}))
+            deadline = _time.time() + 3.0
+            while _time.time() < deadline:
+                _auto_state(c)                      # 兼保活的周期请求
+                if d0.do[10] == 0 and d0.do[6] == 0:
+                    break
+                _time.sleep(0.1)
+
+            # ---- ⑤ 未知 id 丢弃；已知 id 不丢（白名单自动跟上）----
+            r = c.request(proto.CMD_CONFIG_SET, bson.encode({
+                "section": proto.CFG_SECTION_AUTO,
+                "modes": {"produce": {"devices":
+                                      ["valve1", "noSuchPump",
+                                       "dosingStirPump"]}}}))
+            assert r and r[1].get("ok") is True
+            got = ((r[1].get(proto.CFG_SECTION_AUTO) or {}).get("modes", {})
+                   .get("produce", {}))
+            check("未知 id 丢弃、dosingStirPump 保留",
+                  got.get("devices") == ["valve1", "dosingStirPump"],
+                  "devices=%r" % (got.get("devices"),))
+            # mode_config_error 设备级校验对 dosingStirPump 不拒（泵组在位）。
+            why = business.auto_controller.mode_config_error("produce")
+            check("mode_config_error 对含 dosingStirPump 的配置放行",
+                  why == "", "why=%r" % (why,))
+            # 反向：泵组拆掉后必须拒（设备级校验对新 id 生效）。
+            _saved_bank = business.pump_bank
+            business.pump_bank = None
+            why2 = business.auto_controller.mode_config_error("produce")
+            check("泵组拆掉后含 dosingStirPump 的配置被拒",
+                  why2 != "" and "加药搅拌泵" in why2, "why=%r" % (why2,))
+            business.pump_bank = _saved_bank
+            c.close()
+        except Exception as exc:                    # noqa: BLE001
+            import traceback
+            errors.append("%s\n%s" % (exc, traceback.format_exc()))
+
+    thread = threading.Thread(target=scenario, name="auto-client")
+    thread.start()
+    try:
+        await _feed_while(business, thread)
+    finally:
+        thread.join()
+        await server.stop()
+    if errors:
+        raise RuntimeError(errors[0])
+
+
+# ============================================================================
 #            场景二：阀超时 ⇒ 报警 + 锁存；复位后才能再启动
 # ============================================================================
 

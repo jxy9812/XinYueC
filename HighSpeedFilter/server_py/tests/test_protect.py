@@ -876,9 +876,11 @@ async def test_fault_latch():
                                         len(business.server.alarm_frames())))
 
         # ---- D8 数字量页的原始 DO 写也是"启动设备"的途径 ⇒ 闸门要覆盖 ----
+        # [2026-12-07] 泵组两台（进水泵 DO6 + 加药搅拌泵 DO10）都是设备位
+        # ⇒ 清单 = 阀 DO0~5 + DO6 + DO10（锁存期 DO10 置 1 的写同样被拦）。
         chans = business._device_do_channels(0)
-        check("D8 设备 DO 通道清单（6 路阀 + 进水泵）",
-              set(chans) == set(range(0, 7)),
+        check("D8 设备 DO 通道清单（6 路阀 + 泵组两台 DO6/DO10）",
+              set(chans) == set(range(0, 7)) | {10},
               "chans=%r" % (sorted(chans),))
 
         # ---- D7 保护动作 ⇒ 锁存（进了报警表 ⇒ 需人工复位）----

@@ -36,6 +36,12 @@ bool XPlatformGraphicsDriver_createVulkanWindowSurface(void* instance,
     if (outSurface) *outSurface = NULL;
     return false;
 }
+
+bool XPlatformGraphicsDriver_windowOnVirtualDisplay(XWindow* window)
+{
+    (void)window;
+    return false;
+}
 void XPlatformGraphicsDriver_destroyVulkanWindowSurface(void* instance,
                                                         void* surface)
 { (void)instance; (void)surface; }

@@ -268,7 +268,8 @@ class FakeMaster(object):
         self.writes = []              #: [(fc, addr, value)]
         self.fail_times = 0           #: >0 时 read 先抛这么多次超时
 
-    async def read(self, function, address, count, unit=None):
+    async def read(self, function, address, count, unit=None,
+                   priority=False):
         if self.fail_times > 0:
             self.fail_times -= 1
             raise modbus.ModbusTimeout("假 master 注入超时")
@@ -283,7 +284,8 @@ class FakeMaster(object):
         raise modbus.ModbusError("假 master 不支持 fc=%d addr=0x%04X"
                                  % (function, address))
 
-    async def write_single(self, function, address, value, unit=None):
+    async def write_single(self, function, address, value, unit=None,
+                           priority=False):
         self.writes.append((function, address, value))
         if function == 6 and address == 1:
             if value < 1999:
@@ -528,7 +530,8 @@ def section_b_device():
     _run(b9())
 
 
-async def _fake_read(bits, function, address, count, unit=None):
+async def _fake_read(bits, function, address, count, unit=None,
+                     priority=False):
     """B9 用：把模型摊好的 FC01 位列表假装成 master.read 的返回。"""
     if function == 1:
         return bits

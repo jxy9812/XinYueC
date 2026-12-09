@@ -108,7 +108,7 @@ def _cycle_top_repeat_of(cfg):
     要同一套钳位口径（0..AUTO_CYCLE_TOP_REPEAT_MAX、非整数/缺键回 0）——
     各写一遍迟早对不上（"界面显示 3 轮、实际一直跑"）。
     [两种拼写都认] 配置面是 snake_case（top_repeat，与 cycle 其它落盘键
-    同风格）、协议面是 camelCase（topRepeat）⇒ 夹具/快照喂哪种都取得到。
+    同风格）、协议面是 camelCase（topRepeat）→ 夹具/快照喂哪种都取得到。
     """
     doc = cfg if isinstance(cfg, dict) else {}
     raw = None
@@ -306,7 +306,7 @@ class AutoContext(object):
         """把粘性自动模式持久化（cfg 的 runtime 节，原子落盘）。
 
         [2026-11-13 板端实锅] 物理启动按钮用「上次选中的」（粘性）；粘性
-        只存内存，服务端重启即清空 ⇒ 现场按启动被拒「未选择自动模式」
+        只存内存，服务端重启即清空 → 现场按启动被拒「未选择自动模式」
         （界面下拉显示的是客户端本地缺省，与服务端粘性无关）。落盘后
         重启恢复上次模式，物理键开箱即用。
         """
@@ -322,7 +322,7 @@ class AutoContext(object):
         远端改，CH0 只是缺省），经 cfg.analog.scales 的量程换算（4~20mA →
         MPa）—— 与 app._history_snapshot 的 press_mpa、首页压差卡同一条
         换算链，避免自动循环拿"mA 原始值"当阈值比。
-        [2026-11-27 工作流] 原实现写死 CH0：改通道后返回 None ⇒ 压差保护
+        [2026-11-27 工作流] 原实现写死 CH0：改通道后返回 None → 压差保护
         不动作、组合循环按压差切相永不触发。
         [2026-11-30 委托权威入口] app.press_mpa()（press_value_note）按
         cfg.analog.press_source 取数：analog=压差计模拟量（与本函数逐位
@@ -353,12 +353,12 @@ class AutoContext(object):
             return None
 
     def press_channel_mpa(self, idx):
-        """第 idx 路（1=进水压力 / 2=出水压力）压力读数（MPa）；读不到 ⇒ None。
+        """第 idx 路（1=进水压力 / 2=出水压力）压力读数（MPa）；读不到 → None。
 
         [与 protect 同链] 走 app._press_channel_mpa（包装
         `_history_analog_by_name(PRESS{idx}_LABEL)`）—— 与历史 press1/2 列、
         首页压力卡、压力过高保护同一条换算链。循环实例的压力触发
-        （2026-11-26）用它；None（离线/未标定/本拍无数据）⇒ 调用方不判定。
+        （2026-11-26）用它；None（离线/未标定/本拍无数据）→ 调用方不判定。
         """
         try:
             return self._app._press_channel_mpa(int(idx))
@@ -438,11 +438,11 @@ class AutoContext(object):
         阀 = 开到位反馈 ∨ 开命令）。
 
         [为什么这样判"阀开着"] 阀动起来之后**两个到位反馈都不吸**（动作中，
-        行程 ~9s）⇒ 单看反馈会漏掉"正在开到位途中"那 9s ⇒ 用"开到位 ∨
+        行程 ~9s）→ 单看反馈会漏掉"正在开到位途中"那 9s → 用"开到位 ∨
         开命令"兜住。命令侧（open_cmd）由 set_valve 与"外部直接写 DO 被
-        接管"两条路径维护，与现场实际意图一致；下了关命令它就清零 ⇒ 灯灭。
+        接管"两条路径维护，与现场实际意图一致；下了关命令它就清零 → 灯灭。
         [为什么不用"还没到关位"] 现场只有 1 号阀接了行程开关（其余 5 路无
-        反馈）⇒ "没到关位"会把 5 口没接线的阀判成"永远开着" ⇒ 灯常亮。
+        反馈）→ "没到关位"会把 5 口没接线的阀判成"永远开着" → 灯常亮。
         """
         # 1) 搅拌泵（变频器）
         vfd = self.vfd_snapshot()
@@ -480,10 +480,10 @@ class AutoContext(object):
         """变频器遥测是否**新鲜有效**（与 C 端 `vs->m_valid` 同口径）。
 
         [为什么必须有 2026-11-15 审计] 变频器掉线后，设备对象里**最后一帧
-        遥测还留着**（输出频率 25Hz、状态字"运行中"）⇒ 用它判"在动"会把
+        遥测还留着**（输出频率 25Hz、状态字"运行中"）→ 用它判"在动"会把
         启动灯**永久钉亮**：现场什么设备都没在跑，灯却亮着（这正是
         2026-11-15 用户报的现象的另一半）。C 端有 `m_valid`（快照有效性）
-        ⇒ 这边按同样的口径补上：遥测超过新鲜阈值（或从站失联）就**不认**
+        → 这边按同样的口径补上：遥测超过新鲜阈值（或从站失联）就**不认**
         它的运行状态。
 
         [判不出来时怎么办] 装配不齐（没有 now_ms / stale 阈值）时**放行**
@@ -647,7 +647,7 @@ class AutoContext(object):
             return False, self.last_error
 
     def filter_area_m2(self):
-        """滤速计算面积（m²；0=未设置 ⇒ 不能做滤速闭环）。"""
+        """滤速计算面积（m²；0=未设置 → 不能做滤速闭环）。"""
         try:
             return float(getattr(self._app.cfg, "filter_area_m2", 0.0) or 0.0)
         except Exception:                               # noqa: BLE001
@@ -663,6 +663,26 @@ class AutoContext(object):
             return None
         try:
             return float(fm.flow) / area
+        except Exception:                               # noqa: BLE001
+            return None
+
+    def flow_ready(self):
+        """主流量计是否可用（装配且启用；不要求当前在线）。
+
+        [口径 2026-12-07] 与 dosing_flow_ready 对齐：闸只看"启用"，
+        不看在线 —— 离线是运行期瞬态，不该把模式卡死在启动闸上；
+        运行中读不到瞬时值走保持开度（_reg_log_hold）。
+        """
+        fm = getattr(self._app, "flowmeter", None)
+        return fm is not None and bool(getattr(fm, "enabled", True))
+
+    def flow_instant(self):
+        """主流量计瞬时流量（m³/h，设备原值）；离线/数据过期返回 None。"""
+        fm = getattr(self._app, "flowmeter", None)
+        if fm is None or not bool(getattr(fm, "online", False)):
+            return None
+        try:
+            return float(fm.flow)
         except Exception:                               # noqa: BLE001
             return None
 
@@ -695,24 +715,36 @@ class AutoContext(object):
         vm = str(sub.get(proto.AUTO_VC_MODE, out[proto.AUTO_VC_MODE]) or "")
         if vm in (proto.AUTO_VC_MODE_FIXED, proto.AUTO_VC_MODE_FLOW):
             out[proto.AUTO_VC_MODE] = vm
+        # [PID 全局化 2026-12-09] 键表只剩工艺三键——kp/ki/kd 不再读
+        # 模式级（闭环增益统一走 valve_pid()，见下面新方法）。
         for key, lo, hi in ((proto.AUTO_VC_OPEN_PCT,
                              proto.AUTO_VC_OPEN_PCT_MIN,
                              proto.AUTO_VC_OPEN_PCT_MAX),
                             (proto.AUTO_VC_FLOW_SET,
                              proto.AUTO_VC_FLOW_SET_MIN,
-                             proto.AUTO_VC_FLOW_SET_MAX),
-                            (proto.AUTO_VC_KP, proto.AUTO_VC_GAIN_MIN,
-                             proto.AUTO_VC_GAIN_MAX),
-                            (proto.AUTO_VC_KI, proto.AUTO_VC_GAIN_MIN,
-                             proto.AUTO_VC_GAIN_MAX),
-                            (proto.AUTO_VC_KD, proto.AUTO_VC_GAIN_MIN,
-                             proto.AUTO_VC_GAIN_MAX)):
+                             proto.AUTO_VC_FLOW_SET_MAX)):
             try:
                 out[key] = max(lo, min(hi, float(sub.get(key, dflt[key]))))
             except (TypeError, ValueError):
                 out[key] = dflt[key]
         return out
 
+    def valve_pid(self, rid):
+        """某台调节阀的**全局** PID 三元组（cfg.valve_pid；缺省兜底）。
+
+        [PID 全局化 2026-12-09 用户「PID 不用每个模式都设置，挪出去单独
+        设置」] 模式级/实例级 valveControl 不再携带 kp/ki/kd ⇒ 闭环增益
+        统一从这里取。多层 getattr 防护：测试的假 ctx 没有 app/cfg 时回
+        proto.default_valve_pid(rid)（与 valve_move_timeout_ms 同套路）。
+        """
+        try:
+            cfg = getattr(getattr(self, "_app", None), "cfg", None)
+            pid_map = getattr(cfg, "valve_pid", None)
+        except Exception:                               # noqa: BLE001
+            pid_map = None
+        if isinstance(pid_map, dict):
+            return proto.clamp_valve_pid(rid, pid_map.get(rid))
+        return proto.default_valve_pid(rid)
 
     def valve_move_timeout_ms(self):
         """阀动作超时口径（配置值；与手动阀控同一来源，读取失败回 20s）。"""
@@ -777,7 +809,7 @@ class AutoController(object):
     【4】运行态由本类决定，写回 ButtonStation（灯跟着它亮）。
          灯说明的是"设备真的在不在自动运行"，不是"你按没按过启动"。
 
-    【5】退出自动 / 急停 ⇒ **停全部设备**（变频器、泵、阀），不只停控制器。
+    【5】退出自动 / 急停 → **停全部设备**（变频器、泵、阀），不只停控制器。
          用户原话："一旦切换到手动，为了安全要停止全部设备"。
 
     [与旧实现的关键差别] 旧实现的状态机在 `buttons.ButtonStation` 里，按键
@@ -832,17 +864,17 @@ class AutoController(object):
     def __init__(self, ctx, log=None, on_reset=None):
         self.ctx = ctx
         self._log = log or (lambda msg: None)
-        #: [现场复位按钮 ⇒ 变频器故障复位 2026-11-25] 由 app 装配时注入
+        #: [现场复位按钮 → 变频器故障复位 2026-11-25] 由 app 装配时注入
         #: 的**同步**回调（app 内部用 ensure_future 投递异步的 0x2000=7）。
-        #: 默认 None ⇒ 单测里构造 AutoController 不必提供，行为零变化。
+        #: 默认 None → 单测里构造 AutoController 不必提供，行为零变化。
         #: 现场复位按钮（DI15 的 reset_edge）触发，与界面 op=4 同源同效
         #: （两处都给变频器下发故障复位，否则变频器锁在故障里起不来）。
         self._on_reset = on_reset
         #: [设备掉线保护 2026-12-03] 启动前置闸的**可注入回调**（app 装配时
-        #: 经 set_offline_block_fn 注入）：返回非空文本 ⇒ start_preconditions
+        #: 经 set_offline_block_fn 注入）：返回非空文本 → start_preconditions
         #: 拒启动（文本原样给调用方）。远程 op=1、现场启动按钮、启动灯
-        #: ready 三处都走 start_preconditions ⇒ 一处注入全覆盖。
-        #: 缺省 None ⇒ 单测里构造 AutoController 不必提供，行为零变化。
+        #: ready 三处都走 start_preconditions → 一处注入全覆盖。
+        #: 缺省 None → 单测里构造 AutoController 不必提供，行为零变化。
         self._offline_block_fn = None
         self._running = False
         self._last_step_ms = 0
@@ -879,7 +911,7 @@ class AutoController(object):
         #   · `_stat_committed` = 本段开始时对应累计的**起点值**；
         #   · `_stat_zero` = 本段开始时流量计正累计读数（表复位/断线恢复时
         #     重新对齐）；`_stat_delta()` 用「当前读数 − 零点」算本段增量。
-        # `_stat_stale` = 上一次读流量计失败（离线/无值）⇒ 恢复后先重新
+        # `_stat_stale` = 上一次读流量计失败（离线/无值）→ 恢复后先重新
         # 对齐零点，**不把断线期间表走过的量算进来**（那段时间不属于任何
         # 模式，算进去就是虚假产量）。`_stat_last_delta` = 最近一次成功
         # 算出的本段增量：读不到时**冻结**在它上面（累计停住而不是回落到 0）。
@@ -908,12 +940,12 @@ class AutoController(object):
         #: **用户选中的模式**（= C 端 s_mode；2026-11-18 板端实锅新增）。
         #:
         #: [为什么要与 self.mode 分账] 老口径把「粘性（下次启动按哪个模式
-        #: 跑）」与「本轮运行中的模式/循环子阶段」挤在同一个 self.mode ⇒
-        #:   · 运行中改下拉被拒（op=5 怕改写正在跑的子阶段）⇒ 粘性停在
-        #:     旧值 ⇒ **现场启动按钮按旧模式启动**（而屏幕上的启动带
-        #:     模式下拉 ⇒ 两者不一致，现场以为按钮坏了）；
+        #: 跑）」与「本轮运行中的模式/循环子阶段」挤在同一个 self.mode →
+        #:   · 运行中改下拉被拒（op=5 怕改写正在跑的子阶段）→ 粘性停在
+        #:     旧值 → **现场启动按钮按旧模式启动**（而屏幕上的启动带
+        #:     模式下拉 → 两者不一致，现场以为按钮坏了）；
         #:   · 组合循环跑到一半时 self.mode 是子阶段，粘性信息丢失。
-        #: C 端早就分账（s_mode / s_cycleStage）⇒ 本端口径向 C 端对齐：
+        #: C 端早就分账（s_mode / s_cycleStage）→ 本端口径向 C 端对齐：
         #: selected_mode 只记「用户的选择」（op=5 记它、落盘它），
         #: **现场启动按钮用它**；self.mode 只管运行中。
         #: 空串 = 从未选过（现场启动被拒，提示先在客户端选模式）。
@@ -943,7 +975,7 @@ class AutoController(object):
         #: 模式序列的异步任务（阀命令/泵启动），防 GC 并在完成时自动摘除。
         self._phase_tasks = set()
         #: [换相策略 2026-11-14] 走「保持上一模式状态」的泵，且**新模式
-        #: 不选它** ⇒ 换相途中它仍在转 ⇒ 泵相必须把它停掉（否则一直转）。
+        #: 不选它** → 换相途中它仍在转 → 泵相必须把它停掉（否则一直转）。
         #: 存设备 id（"stirPump"/"inletPump"）。
         self._carry_pending_stop = set()
         # ---- 调节阀闭环（2026-12-05 用户口径：固定开度 / 流量 PID）----
@@ -970,7 +1002,7 @@ class AutoController(object):
         #: 状态继续运行，除非按了复位」）：
         #:   · 停止/急停时把当前子阶段记在这里；
         #:   · 下次启动组合模式时**从它继续**（不是从头回到产水）；
-        #:   · 按「复位」清空 ⇒ 下次从头开始。
+        #:   · 按「复位」清空 → 下次从头开始。
         #: [为什么记在控制器里而不是客户端] 服务端是唯一事实源：客户端
         #: 重启/换端都不该丢"流程走到哪一步了"。
         #:
@@ -989,14 +1021,14 @@ class AutoController(object):
         #: **当前第几轮**（2026-11-27 顶层循环次数 topRepeat）：1-based，
         #: 0 = 不在循环。一轮 = 展开计划（含嵌套组重复）全部阶段跑完、
         #: **从末位回绕到首实例**（只有回绕点才 +1，见 `_cycle_tick`）。
-        #: 人按停止＝暂停 ⇒ **保留**（再启动续跑不清零）；复位与「轮次跑完
-        #: 自动停止」⇒ 归 0（下次启动第 1 轮）。
+        #: 人按停止＝暂停 → **保留**（再启动续跑不清零）；复位与「轮次跑完
+        #: 自动停止」→ 归 0（下次启动第 1 轮）。
         self._cycle_round = 0
         #: **触发持续时间计时**（2026-12-01 用户「瞬时误差值不该触发切换」）：
         #: 键 = "press"/"press1"/"press2"/"turb1"/"turb2"，值 = 该触发
         #: **连续满足**的起始时刻（单调毫秒）。命中但未计满时保留继续观察，
         #: 非 hit / 读不到值（None）即清零重计；换相/复位/停止（暂停）清空
-        #: ⇒ 恢复/换相后重新计时（安全侧）。hold=0 时计时照样记但不影响
+        #: → 恢复/换相后重新计时（安全侧）。hold=0 时计时照样记但不影响
         #: 判定（0>=0 恒真，与既有无去抖同拍切完全一致）。
         self._cycle_trig_since = {}
         # ---- 暂停态（停止＝暂停）2026-11-19 用户口径 ----
@@ -1005,7 +1037,7 @@ class AutoController(object):
         #: 定时器时间要保留**，除非按过**复位按钮**（屏幕上的或实体的）」。
         #:
         #: [为什么要另立一套状态] 旧口径只有 `_cycle_resume_mode`（**只记
-        #: 组合循环的子阶段**）且**不记计时** ⇒ ① 单模式根本不记（口径说
+        #: 组合循环的子阶段**）且**不记计时** → ① 单模式根本不记（口径说
         #: "不管是哪个模式"）② 组合循环恢复时阶段计时**从 0 重来**
         #: （"定时器时间没保留"的根因：`_clear_phase_state()` 把
         #: `_cycle_stage_at` 清了，`start()` 又重新取 now）。
@@ -1030,7 +1062,7 @@ class AutoController(object):
         restored = self.ctx.load_mode()
         if restored:
             self.mode = restored
-            # [粘性分账 2026-11-18] 恢复的是「用户选中的模式」⇒ 运行中
+            # [粘性分账 2026-11-18] 恢复的是「用户选中的模式」→ 运行中
             # 模式与粘性都归位（现场启动按钮按它跑）。
             self.selected_mode = restored
             self._log("自动运行：粘性模式从持久化恢复 [%s]" % restored)
@@ -1051,15 +1083,15 @@ class AutoController(object):
         [停止＝暂停 2026-11-19] 用户口径：「自动模式下**不管是哪个模式
         运行**，按下停止后都要**保留停止时候的状态**，之后按启动是
         **继续运行**，而不是从头开始，**特别是定时器时间要保留**，除非
-        按过复位按钮」⇒ 本方法启动时先问一句"有没有暂停态可续跑"：
-          · 有且模式对得上 ⇒ **续跑**（同一模式/同一阶段，阶段计时**接着
+        按过复位按钮」→ 本方法启动时先问一句"有没有暂停态可续跑"：
+          · 有且模式对得上 → **续跑**（同一模式/同一阶段，阶段计时**接着
             走**；相位机照常走一遍：阀相（等阀到位）→ 泵相（按该模式配置
             决定是否启泵）→ 运行相）；
-          · 没有 ⇒ 与原来一样从头开始。
+          · 没有 → 与原来一样从头开始。
         """
         if self._running:
             return False
-        # 重新启动 ⇒ 上一轮停止的"等阀关完"窗口作废（阀相会重新按目标动）。
+        # 重新启动 → 上一轮停止的"等阀关完"窗口作废（阀相会重新按目标动）。
         self._stop_close_pending = False
         # ---- ① 续跑判定（停止＝暂停）----
         #    请求的模式 = 载荷里的模式 / 粘性 / 上次的模式（与既有口径同）。
@@ -1068,8 +1100,8 @@ class AutoController(object):
         resume_elapsed = 0
         if plan is not None:
             root, stage, resume_elapsed, resume_idx = plan
-            # 续跑 ⇒ 根模式按**暂停态**（组合循环仍是 auto；客户端把服务端
-            # 报的"子阶段"回填进下拉时也不能把粘性改成单模式 ⇒ 物理启动
+            # 续跑 → 根模式按**暂停态**（组合循环仍是 auto；客户端把服务端
+            # 报的"子阶段"回填进下拉时也不能把粘性改成单模式 → 物理启动
             # 按钮仍按组合循环跑）。
             mode = root
             if root == proto.AUTO_MODE_AUTO:
@@ -1088,12 +1120,12 @@ class AutoController(object):
                          if (root == proto.AUTO_MODE_AUTO and stage) else "",
                          resume_elapsed))
         elif self._paused:
-            # 换了模式 ⇒ 旧的暂停态作废（它属于上一次运行）⇒ 从头开始。
+            # 换了模式 → 旧的暂停态作废（它属于上一次运行）→ 从头开始。
             self._clear_pause("启动了其它模式")
         if mode:
             self.mode = mode
             # [粘性分账 2026-11-18] 这次启动用的模式也是「用户选中的模式」
-            # ⇒ 粘性跟着更新 ⇒ 之后按现场启动按钮也是这个模式（与屏幕上
+            # → 粘性跟着更新 → 之后按现场启动按钮也是这个模式（与屏幕上
             # 的启动按钮同效）。
             self.selected_mode = mode
             self.ctx.persist_mode(self.selected_mode)
@@ -1125,9 +1157,9 @@ class AutoController(object):
             first = str(first_inst.get("mode")
                         or proto.AUTO_CYCLE_MODES_DEF[0])
             # [从记住的实例继续 2026-11-12] 上次停止/急停时走到哪一步，就
-            # 从那一步继续（不是从头）；按过复位则记忆已清 ⇒ 从头。
+            # 从那一步继续（不是从头）；按过复位则记忆已清 → 从头。
             # [按下标 2026-11-26] 记忆是实例下标（`_cycle_resume_idx`），
-            # mode id 只作显示；下标越界（实例列表被改短）⇒ 记日志、从
+            # mode id 只作显示；下标越界（实例列表被改短）→ 记日志、从
             # idx=0 开始、阶段计时从头。
             resume_idx = int(getattr(self, "_cycle_resume_idx", -1))
             resume = self._cycle_resume_mode
@@ -1148,11 +1180,11 @@ class AutoController(object):
             else:
                 if resume or resume_idx >= 0:
                     # [记忆失效 2026-11-26 / 2026-11-27] 实例列表被改短、
-                    # 或该下标的模式已变 ⇒ 记一行日志，从**首实例**开始。
+                    # 或该下标的模式已变 → 记一行日志，从**首实例**开始。
                     self._log("自动循环：记住的阶段[%s]已不在参与循环的"
-                              "实例列表里 ⇒ 从首个实例[%s]开始"
+                              "实例列表里 → 从首个实例[%s]开始"
                               % (self._mode_name_of(resume), first))
-                # 阶段换了（记忆失效）⇒ 阶段计时也从头（不能把上一个阶段的
+                # 阶段换了（记忆失效）→ 阶段计时也从头（不能把上一个阶段的
                 # 用时算到新阶段头上）。
                 resume = ""
                 self._cycle_resume_mode = ""
@@ -1161,29 +1193,29 @@ class AutoController(object):
                 self.mode = first
             # [粘性落盘落 "auto" 而不是子阶段 2026-11-16 审计·对齐 C]
             # 落盘的粘性是「现场启动按钮按哪个模式跑」的事实源。原来这里
-            # persist_mode(子阶段 id) ⇒ 服务端重启后粘性="rinse" 而
-            # _cycle_root/_cycle_resume_mode 都是内存态（已丢）⇒ 现场按键
+            # persist_mode(子阶段 id) → 服务端重启后粘性="rinse" 而
+            # _cycle_root/_cycle_resume_mode 都是内存态（已丢）→ 现场按键
             # 按**单模式**跑顺洗、永不回到产水（循环链断了）。C 端粘性恒存
-            # "auto"（子阶段分账在 s_cycleStage）⇒ 两端对齐：粘性落
+            # "auto"（子阶段分账在 s_cycleStage）→ 两端对齐：粘性落
             # "auto"，重启后按键重跑循环（从产水开始——阶段记忆本就是
             # 进程内的，与 C 同口径）。
             # [粘性分账 2026-11-18 审计] 落盘**用户选中的模式**，不是
             # 硬写 "auto"：运行中 op=5 选了别的模式时，内存里是用户的
-            # 选择，落盘必须保留 ⇒ 服务端重启后粘性不丢（否则物理
+            # 选择，落盘必须保留 → 服务端重启后粘性不丢（否则物理
             # 启动按钮按旧模式跑）。正常循环路径 selected_mode 本来
-            # 就是 "auto" ⇒ 行为与原来一致。
+            # 就是 "auto" → 行为与原来一致。
             self.ctx.persist_mode(self.selected_mode or
                                  proto.AUTO_MODE_AUTO)
             # [续跑 2026-11-19] 阶段计时**接着走**（不是从 0 重来）：把
-            # 暂停那一刻的已用时长补回起点 ⇒ 剩余时间接着算。
+            # 暂停那一刻的已用时长补回起点 → 剩余时间接着算。
             self._cycle_stage_at = (self.ctx.now_ms() - resume_elapsed
                                     if resume else self.ctx.now_ms())
             # [顶层循环次数 2026-11-27] 轮次记账：
-            #   · 有记忆阶段（resume 非空）⇒ **续跑**（停止＝暂停）⇒ 保留
+            #   · 有记忆阶段（resume 非空）→ **续跑**（停止＝暂停）→ 保留
             #     已跑到的轮次（人按停止不清零；没有记录的老状态/夹具记 1）；
-            #   · 无记忆（记忆失效/复位后/首次）⇒ 全新一轮 ⇒ 从第 1 轮开始。
+            #   · 无记忆（记忆失效/复位后/首次）→ 全新一轮 → 从第 1 轮开始。
             # 总轮数读启动快照 `_cycle_cfg`（运行期改 topRepeat 不打断当前
-            # 循环 ⇒ 停止再启动才生效，与 instances 同口径）。
+            # 循环 → 停止再启动才生效，与 instances 同口径）。
             if not resume:
                 self._cycle_round = 1
             elif int(getattr(self, "_cycle_round", 0) or 0) <= 0:
@@ -1191,7 +1223,7 @@ class AutoController(object):
             self._log("自动运行：组合模式从[%s]继续"
                       % self._mode_name())
         else:
-            # [单模式 2026-11-27] 不在组合循环里 ⇒ 轮次不可用（0）。
+            # [单模式 2026-11-27] 不在组合循环里 → 轮次不可用（0）。
             self._cycle_round = 0
         # [产量/清洗量累计 2026-12-01] 运行真的起来了才起算本模式的统计段
         # （续跑也一样：此时 self.mode 已是续跑的那一步）。
@@ -1204,7 +1236,7 @@ class AutoController(object):
         """判定这次启动是不是"续跑"（停止＝暂停）。
 
         :param want_mode: 本次请求要跑的模式 id（组合循环＝"auto"）。
-        :return: None（不是续跑 ⇒ 从头开始）或
+        :return: None（不是续跑 → 从头开始）或
                  **(root_mode, stage, elapsed_ms, stage_idx)**
             · root_mode  = 续跑时的**根模式**（"auto" 或单模式 id）
             · stage      = 续跑时的**模式**（组合循环＝子阶段；单模式＝模式）
@@ -1213,11 +1245,11 @@ class AutoController(object):
               = -1）——续跑从记忆下标继续（同 mode 多实例不再混淆）
 
         [为什么"记住的子阶段"也算续跑] 组合循环暂停时，服务端把
-        autoMode 报成**子阶段**（"下次将从哪一步继续"）⇒ 界面把下拉
-        对齐成子阶段 ⇒ 人再按启动时发上来的是**子阶段 id**。若不认它，
-        "继续运行"会退化成"单模式重跑"（循环链与阶段计时全丢）⇒ 与用户
+        autoMode 报成**子阶段**（"下次将从哪一步继续"）→ 界面把下拉
+        对齐成子阶段 → 人再按启动时发上来的是**子阶段 id**。若不认它，
+        "继续运行"会退化成"单模式重跑"（循环链与阶段计时全丢）→ 与用户
         口径相悖。但**用户主动选过单模式**时（op=5 改了粘性）那是新的
-        意图 ⇒ 从头开始。
+        意图 → 从头开始。
         """
         if not self._paused:
             return None
@@ -1228,11 +1260,11 @@ class AutoController(object):
                         self._pause_elapsed_ms, self._pause_stage_idx)
             if (want == self._pause_mode
                     and self.selected_mode in ("", proto.AUTO_MODE_AUTO)):
-                # 界面把"子阶段"回填进下拉后按启动 ⇒ 仍按组合循环续跑。
+                # 界面把"子阶段"回填进下拉后按启动 → 仍按组合循环续跑。
                 return (proto.AUTO_MODE_AUTO, self._pause_mode,
                         self._pause_elapsed_ms, self._pause_stage_idx)
             return None
-        # 单模式：只有**同一个模式**才续跑（换了模式＝新的意图 ⇒ 从头）。
+        # 单模式：只有**同一个模式**才续跑（换了模式＝新的意图 → 从头）。
         if want in ("", self._pause_root):
             return (self._pause_root, self._pause_root,
                     self._pause_elapsed_ms, -1)
@@ -1250,7 +1282,7 @@ class AutoController(object):
         （2026-11-26 实例化：同 mode 多实例时按 idx 续跑）。
 
         [必须在 `_clear_phase_state()` 之前调] 那里会清掉 `_cycle_root`
-        与 `_cycle_stage_at`（计时起点）⇒ 记晚了就什么都留不下。
+        与 `_cycle_stage_at`（计时起点）→ 记晚了就什么都留不下。
 
         [只在真的在跑时记] 幂等的重复停止（本来就没在跑）不该动暂停态
         （模式轮询里每拍都会调 stop()）。
@@ -1269,10 +1301,10 @@ class AutoController(object):
         if was_cycle and self._cycle_stage_at:
             self._pause_elapsed_ms = max(0, now - self._cycle_stage_at)
         else:
-            # 单模式没有阶段定时（跑多久由人按停止决定）⇒ 无已用时长可留。
+            # 单模式没有阶段定时（跑多久由人按停止决定）→ 无已用时长可留。
             self._pause_elapsed_ms = 0
         # [触发持续时间计时清零 2026-12-01] 暂停不保留"触发已连续满足多久"
-        #（那不是暂停态要记的四样之一）⇒ 停止即清；续跑恢复后**重新计时**
+        #（那不是暂停态要记的四样之一）→ 停止即清；续跑恢复后**重新计时**
         #（安全侧——停机窗口里工况已变，旧计时带过去会把"未观察过连续性"
         # 的切换放行）。
         self._cycle_trig_since = {}
@@ -1286,7 +1318,7 @@ class AutoController(object):
     def _clear_pause(self, reason=""):
         """清掉暂停态（模式 + 阶段 + 计时 + 实例下标）——下次启动从头开始。
 
-        [谁会调] ① 复位（人工确认现场 ⇒ 状态与时间都重置，2026-11-19
+        [谁会调] ① 复位（人工确认现场 → 状态与时间都重置，2026-11-19
         用户口径）② 启动时换了模式（旧的暂停态属于上一次运行）。
         """
         if not (self._paused or self._cycle_resume_mode):
@@ -1323,7 +1355,7 @@ class AutoController(object):
     #: 循环子阶段（组合模式「自动」内部）的**协议稳定 id**。
     #:
     #: [2026-11-18 起不再决定链的形状] 参与循环的模式与顺序改由配置决定
-    #: （auto.cycle 的 cycle_modes）⇒ 这三个常量只作**常见阶段 id**（默认
+    #: （auto.cycle 的 cycle_modes）→ 这三个常量只作**常见阶段 id**（默认
     #: 列表的首/中间/末阶段、日志与文案），不再用来拼链。
     _CYCLE_PRODUCE = "produce"
     _CYCLE_BACKWASH = "backwash"
@@ -1338,14 +1370,14 @@ class AutoController(object):
         （口径不变）。
 
         :return: dict，键形与 `ctx.auto_mode_config` 一致（camelCase 协议
-            键）⇒ 下游（阀目标/泵启动/设备校验/复位开关/策略）零改动。
+            键）→ 下游（阀目标/泵启动/设备校验/复位开关/策略）零改动。
         """
         # [当前实例优先] 运行中按 `_cycle_stage_idx` 定位（同 mode 多实例
         # 时首个匹配 ≠ 当前实例）；传**别的** mode（换相目标）时退回按
         # mode id 找首个匹配。
         # [2026-11-27 工作流实证] **单模式绝不能取循环实例**：stop() 保留
         # `_cycle_cfg` 快照（供应暂停表盘）而 `_clear_phase_state` 只清
-        # root/idx；原实现不看 root 就取 `_current_instance()` ⇒ 停过组合
+        # root/idx；原实现不看 root 就取 `_current_instance()` → 停过组合
         # 循环后再跑单模式，阀目标/转速/加速度/阀复位全取旧实例。现在只在
         # 组合循环（root=auto）时才走实例；单模式直接读 auto.modes。
         inst = None
@@ -1385,7 +1417,7 @@ class AutoController(object):
         """调节阀生效配置：模式级配置 + 实例覆盖（缺省完全沿用模式级）。
 
         [键形宽取] `_mode_cfg_for` 产出的参数表是 camelCase（valveControl），
-        而循环**展开计划**里的实例对象是内部 snake_case（valve_control）⇒
+        而循环**展开计划**里的实例对象是内部 snake_case（valve_control）→
         两种都认，两个调用链（运行期 / 启动前设备校验）同一口径。
         """
         base = (self.ctx.valve_control_config(mode, rid) if mode
@@ -1400,9 +1432,9 @@ class AutoController(object):
         return proto.clamp_valve_control(rid, sub, base=base)
 
     def _cycle_instance_of(self, mode):
-        """当前循环快照里**首个** mode 匹配的实例；不在循环 ⇒ None。
+        """当前循环快照里**首个** mode 匹配的实例；不在循环 → None。
 
-        [单模式路径] `_cycle_root` 非组合 ⇒ None ⇒ 读 auto.modes（口径
+        [单模式路径] `_cycle_root` 非组合 → None → 读 auto.modes（口径
         不变）。同 mode 多实例时返回首个——**设备/策略等逐实例消费**
         应走 `_cycle_stage_idx` 定位（见 `_current_instance`）。
         """
@@ -1415,10 +1447,10 @@ class AutoController(object):
         return None
 
     def _current_instance(self):
-        """当前实例对象（按 `_cycle_stage_index` 定位）；取不到 ⇒ None。
+        """当前实例对象（按 `_cycle_stage_index` 定位）；取不到 → None。
 
         [用 hybrid 定位] `_cycle_stage_index` 先看状态量、不一致时按
-        mode id 兜底 ⇒ 直改 `ctl.mode` 的老夹具/诊断路径也能拿到正确实例。
+        mode id 兜底 → 直改 `ctl.mode` 的老夹具/诊断路径也能拿到正确实例。
         """
         stages = self._cycle_stages()
         idx = self._cycle_stage_index()
@@ -1449,14 +1481,14 @@ class AutoController(object):
         阀"的逻辑；换相时不能复用 start()（那会重置运行态与计时）。
 
         [2026-11-26 实例化] 阀目标按**目标实例**的设备清单定型（换相时
-        `_cycle_switch` 先改 `_cycle_stage_idx` 再调这里 ⇒ `_mode_cfg_for`
+        `_cycle_switch` 先改 `_cycle_stage_idx` 再调这里 → `_mode_cfg_for`
         读到的就是目标实例）；单模式仍读 auto.modes。
         """
         if mode:
             self.mode = mode
             # [换相粘性 2026-11-18 审计] 同 start()：落**用户选中的模式**
             #（子阶段只在内存推进）；运行中改选过则保留用户的选择，
-            # 否则服务端重启后粘性丢失 ⇒ 物理启动按钮按旧模式跑。
+            # 否则服务端重启后粘性丢失 → 物理启动按钮按旧模式跑。
             self.ctx.persist_mode(self.selected_mode or
                                  proto.AUTO_MODE_AUTO)
         # ---- 阀相目标：选中阀开、未选阀关（2026-11-11 用户口径）----
@@ -1475,7 +1507,7 @@ class AutoController(object):
         self._valve_deadline_ms = (now + self.ctx.valve_move_timeout_ms()
                                    + self.VALVE_PHASE_GRACE_MS)
         self._pump_tasks = None
-        # [调节阀 2026-12-05] 换相/启动 ⇒ 闭环积分与节拍重置（新模式的
+        # [调节阀 2026-12-05] 换相/启动 → 闭环积分与节拍重置（新模式的
         # 设定/实测都变了，旧积分没有意义）；最近受理开度**保留**——模式
         # 不选该阀时要据此把它关回。
         self._reg_pid = {}
@@ -1503,7 +1535,7 @@ class AutoController(object):
         :param reset_valves: True/False = 强制"关阀复位/保持现状"；
             None（缺省）= **按当前模式的配置**（2026-11-12 用户定案：
             每个模式可分别设「停止时/急停时是否关阀复位」）。
-        :param capture_pause: True（缺省）= 普通停止 ⇒ 记暂停态（停止＝
+        :param capture_pause: True（缺省）= 普通停止 → 记暂停态（停止＝
             暂停，下次启动续跑）；False = **不要暂停记忆**（2026-11-27
             「轮次跑完自动停止」用它：下次启动从首实例、第 1 轮开始）。
 
@@ -1514,47 +1546,47 @@ class AutoController(object):
         [模式序列残留清理] stop 后阀目标/泵任务全部作废（phase 回 idle）；
         self.mode 保留（粘性：下次现场启动按钮仍跑上次选的模式）。
         [切模式不受本配置影响] 切回手动/切到自动走的是**既有安全契约**
-        （「切换模式 ⇒ 关闭所有设备」，含阀），调用方显式传
+        （「切换模式 → 关闭所有设备」，含阀），调用方显式传
         reset_valves=True；新配置只管"停止/急停"这两条路径。
         [记住循环子阶段] 停止时把当前子阶段记下来（下次启动从那一步继续），
         必须在 `_clear_phase_state()` **之前**记 —— 那里会清掉 _cycle_root。
         [停止＝暂停 2026-11-19] 用户口径：「自动模式下**不管是哪个模式运行**，
         按下停止后都要**保留停止时候的状态**，之后按启动是**继续运行**，不是
-        从头开始，**特别是定时器时间要保留**，除非按过复位按钮」⇒ 停止把
+        从头开始，**特别是定时器时间要保留**，除非按过复位按钮」→ 停止把
         运行态记成**暂停态**（根模式 + 模式/阶段 + 阶段已用时长），相位报
-        "paused"；下次 start() 命中暂停态 ⇒ **续跑**（同一模式、同一阶段、
+        "paused"；下次 start() 命中暂停态 → **续跑**（同一模式、同一阶段、
         计时接着走）。**阀是否复位仍按本方法的 reset_valves 口径**（逐模式
         `resetValvesOnStop` / 急停 `resetValvesOnEstop`）—— 这条不动。
         [粘性模式还原 2026-11-13·对齐 C] start() 组合分支把 self.mode 改写
         成子阶段；C 端 s_mode 始终保持 "auto"（子阶段分账在 s_cycleStage）。
         不还原的话，停止后**不带 mode 的启动**（现场按钮/远程粘性）会把
-        单个子模式当普通单模式跑（_cycle_root 不再置位 ⇒ 循环链断）。
+        单个子模式当普通单模式跑（_cycle_root 不再置位 → 循环链断）。
         本轮是组合模式就在收尾把 self.mode 还原为 "auto"。
         """
         was_cycle = (self._cycle_root == proto.AUTO_MODE_AUTO)
         # [产量/清洗量累计 2026-12-01] 停止（人按停止/切模式/故障停机/轮次
-        # 跑完都走这里）⇒ 结算当前统计段（幂等：不在段内直接返回）。
+        # 跑完都走这里）→ 结算当前统计段（幂等：不在段内直接返回）。
         self._stat_leave()
         # [阀复位配置要先于 mode 还原读取 2026-11-16 审计] 组合循环里
         # self.mode 是**当前子阶段**，「停止时是否关阀复位」按子阶段配置
         # 取（2026-11-12 逐模式口径）；而下面还原粘性会把 mode 改回 "auto"
-        # ⇒ 之后 _reset_valves_on_stop() 读到的是组合根的配置（通常缺省）
-        # ⇒ 子阶段配的「停止不复位阀」被静默忽略。⇒ 先取配置、再还原。
+        # → 之后 _reset_valves_on_stop() 读到的是组合根的配置（通常缺省）
+        # → 子阶段配的「停止不复位阀」被静默忽略。→ 先取配置、再还原。
         if reset_valves is None:
             reset_valves = self._reset_valves_on_stop()
         # [停止＝暂停 2026-11-19] 把"停止时候的状态"记成暂停态（模式 +
-        # 阶段 + 阶段已用时长）⇒ 之后按启动是**续跑**而不是从头开始。
+        # 阶段 + 阶段已用时长）→ 之后按启动是**续跑**而不是从头开始。
         # 必须在 `_clear_phase_state()` **之前**记（那里清掉 _cycle_root 与
         # _cycle_stage_at＝计时起点）。
         # [capture_pause=False 2026-11-27] 「轮次跑完自动停止」不要暂停记忆
-        # （下次启动从首实例、第 1 轮开始）⇒ 连"记住阶段"一起跳过（否则日志
+        # （下次启动从首实例、第 1 轮开始）→ 连"记住阶段"一起跳过（否则日志
         # 说"下次从这一步继续"、实际从头，现场看不明白）。
         if capture_pause:
             self._remember_cycle_stage()
             self._capture_pause(now_ms)
         self._clear_phase_state()
         # [切模式＝重来 2026-11-19 用户口径] 切模式路径传
-        # clear_pause=True ⇒ 停止后**清掉暂停态**（下次启动从头），
+        # clear_pause=True → 停止后**清掉暂停态**（下次启动从头），
         # 只有**人按停止**（普通停止命令）才保留暂停态等续跑。
         if clear_pause:
             self._clear_pause()
@@ -1568,8 +1600,8 @@ class AutoController(object):
                 self._sync_station()
             return False
         self._running = False
-        # [相位＝暂停 2026-11-19] 有暂停态 ⇒ 报"paused"（界面据此显示
-        # "暂停中（还剩 X）"）；没有（本来就没在跑 / 已复位）⇒ 仍是 idle。
+        # [相位＝暂停 2026-11-19] 有暂停态 → 报"paused"（界面据此显示
+        # "暂停中（还剩 X）"）；没有（本来就没在跑 / 已复位）→ 仍是 idle。
         self.phase = self.PHASE_PAUSED if self._paused else self.PHASE_IDLE
         # [累计运行时长结算 2026-11-12] 把本次运行的一段并进累计。
         self._settle_run_time()
@@ -1588,7 +1620,7 @@ class AutoController(object):
             if now > self._run_start_ms:
                 self._run_accum_ms += now - self._run_start_ms
         self._run_start_ms = 0
-        # [持久化 2026-11-12] 累计是**跨重启**的总量 ⇒ 每次结算即落盘。
+        # [持久化 2026-11-12] 累计是**跨重启**的总量 → 每次结算即落盘。
         self.ctx.persist_run_ms(self._run_accum_ms)
 
     def run_ms(self, now_ms=None):
@@ -1630,7 +1662,7 @@ class AutoController(object):
         self._produce_total = _num(produce)
         self._clean_total = _num(clean)
         # 若当前已有统计段（正常启动路径没有），起点值跟着新总量走：
-        # 零点清空 ⇒ 下一拍读到表读数时重新对齐（不把旧零点之前的量重算）。
+        # 零点清空 → 下一拍读到表读数时重新对齐（不把旧零点之前的量重算）。
         if self._stat_mode == proto.AUTO_STAT_MODE_PRODUCE:
             self._stat_committed = self._produce_total
             self._stat_zero = None
@@ -1643,15 +1675,15 @@ class AutoController(object):
             self._stat_stale = False
 
     def _stat_flowmeter(self):
-        """流量计设备对象（未装配 ⇒ None）。"""
+        """流量计设备对象（未装配 → None）。"""
         app = getattr(self.ctx, "_app", None)
         return getattr(app, "flowmeter", None)
 
     def _stat_reading(self):
-        """流量计**正累计**当前读数（m³）；离线/无值/异常 ⇒ None。
+        """流量计**正累计**当前读数（m³）；离线/无值/异常 → None。
 
         [不抛] 本方法在 tick（遥测/历史快照）里每拍调用一次；tick 里
-        抛一条异常 = 本拍逻辑中断（AGENTS：tick 异常等于停摆）⇒ 设备对象
+        抛一条异常 = 本拍逻辑中断（AGENTS：tick 异常等于停摆）→ 设备对象
         的任何怪状态都只按"读不到"处理。
         """
         try:
@@ -1671,15 +1703,15 @@ class AutoController(object):
         return proto.resolve_stat_mode(cfg, mode)
 
     def _stat_delta(self):
-        """本统计段内流量计正累计的**增量**（m³；读不到 ⇒ 0）。
+        """本统计段内流量计正累计的**增量**（m³；读不到 → 0）。
 
         [三个边界]
-          · 读不到（离线/无值）⇒ **冻结**在最近一次成功增量上，并记
+          · 读不到（离线/无值）→ **冻结**在最近一次成功增量上，并记
             `_stat_stale`：恢复后把冻结值并入 committed、**重新对齐零点**，
             断线期间表走过的量不算进任何模式（那不是本模式的产出）；
-          · 零点未定 ⇒ 以当前读数为零点、增量为 0（进入模式时流量计还没
+          · 零点未定 → 以当前读数为零点、增量为 0（进入模式时流量计还没
             上报）；
-          · 表复位（读数**回落**）⇒ 先把已算出的增量并入 committed，再以
+          · 表复位（读数**回落**）→ 先把已算出的增量并入 committed，再以
             新读数为零点、增量为 0（表清零不代表产量清零）。
         """
         cur = self._stat_reading()
@@ -1710,13 +1742,13 @@ class AutoController(object):
     def _stat_leave(self):
         """结算当前统计段（模式换相/停止/急停/中止时调用；**幂等**）。
 
-        [幂等] 当前不在统计段（`_stat_mode=none`）⇒ 直接返回，不重复扣减
+        [幂等] 当前不在统计段（`_stat_mode=none`）→ 直接返回，不重复扣减
         —— stop() 会被多条路径调用（普通停止/切模式/轮次跑完/故障停机），
         结算只能发生一次。
         [为什么先算 delta 再取 committed] `_stat_delta()` 在断线恢复/表复位
-        时会把已走的增量并进 `_stat_committed`（返回 0）⇒ 必须先调用它、
+        时会把已走的增量并进 `_stat_committed`（返回 0）→ 必须先调用它、
         再取 committed，否则 Python 先取了旧的 committed 值（左侧操作数
-        先求值）⇒ 恢复那一拍累计**回落**。
+        先求值）→ 恢复那一拍累计**回落**。
         """
         mode = self._stat_mode
         if mode not in (proto.AUTO_STAT_MODE_PRODUCE,
@@ -1747,11 +1779,11 @@ class AutoController(object):
         elif self._stat_mode == proto.AUTO_STAT_MODE_CLEAN:
             self._stat_committed = float(self._clean_total)
         else:
-            # 不归属（放水等）⇒ 不记；零点留空，避免误算。
+            # 不归属（放水等）→ 不记；零点留空，避免误算。
             self._stat_committed = 0.0
             self._stat_zero = None
             return
-        # 零点取"进入这一刻"的读数；此刻读不到 ⇒ None，下一拍成功读到
+        # 零点取"进入这一刻"的读数；此刻读不到 → None，下一拍成功读到
         # 时由 `_stat_delta` 重新对齐（不把进入之前的量算进来）。
         self._stat_zero = self._stat_reading()
 
@@ -1785,8 +1817,8 @@ class AutoController(object):
         """当前阶段（模式）的 **（已运行毫秒, 总毫秒）**。
 
         总时长由**当前阶段自己的配置**决定（stageCfg）：该阶段启用了
-        **定时触发** ⇒ 总时长 = 它的 timerMinutes；只按压差切（没启用
-        定时）⇒ 总时长**不可知**（返回 0，客户端只显示「已用 X」）。
+        **定时触发** → 总时长 = 它的 timerMinutes；只按压差切（没启用
+        定时）→ 总时长**不可知**（返回 0，客户端只显示「已用 X」）。
 
         :return: (elapsed_ms, total_ms)
             elapsed_ms = -1：不在自动运行 / 没有阶段（不可知，别编造）
@@ -1798,26 +1830,26 @@ class AutoController(object):
         分钟多跑阀/泵那几秒。
         [单模式 / 无界阶段也报"本次已用" 2026-11-23 用户口径]
         「原先所有模式都有运行时长显示，现在没了」：单模式（产水/反洗/
-        顺洗/放水）与组合循环里**没有定时**的阶段原先一律 -1/0 ⇒ 界面
+        顺洗/放水）与组合循环里**没有定时**的阶段原先一律 -1/0 → 界面
         显示「运行中 --」。现在只要**在运行**就报**本次运行已用时长**
         （= now - _run_start_ms，与 run_ms 同一套"本次运行"起算口径；
-        只是这里不含历史累计），total 仍为 0（剩余时间不可知 ⇒ 客户端
+        只是这里不含历史累计），total 仍为 0（剩余时间不可知 → 客户端
         显示「已用 X」而不是编造倒计时）。_run_start_ms 为 0（未真正
-        起跑 / 直接构造的状态）时不编造 ⇒ 仍 -1/0。
+        起跑 / 直接构造的状态）时不编造 → 仍 -1/0。
         [有界阶段维持现状] 组合循环里启用了定时的阶段仍报「阶段已用 /
         总时长」（阶段计时从阀相起算，与换相判定同源）。
         [时长口径只有一处 2026-11-18] 原先这里与 `_cycle_tick` **各写一遍**
-        ⇒ 改一处忘一处就是隐性 bug 面（表盘显示 10 分钟、实际切相是 5
-        分钟）。⇒ 统一走 `_cycle_stage_limit_ms`。
+        → 改一处忘一处就是隐性 bug 面（表盘显示 10 分钟、实际切相是 5
+        分钟）。→ 统一走 `_cycle_stage_limit_ms`。
         [暂停态 2026-11-19] 停止（＝暂停）后**仍报记住的阶段与剩余时间**，
-        且**冻结在停止那一刻**（暂停期间不继续走表）⇒ 界面能显示
+        且**冻结在停止那一刻**（暂停期间不继续走表）→ 界面能显示
         「暂停中（还剩 X）」；按启动续跑后表盘从冻结值**接着走**。
         """
         if not self._running:
-            # [暂停态 2026-11-19] 停止＝暂停 ⇒ 仍报"记住的阶段与剩余时间"。
+            # [暂停态 2026-11-19] 停止＝暂停 → 仍报"记住的阶段与剩余时间"。
             # [2026-11-26 实例化] 按**记忆实例下标**（`_pause_stage_idx`）
             # 定位——同 mode 多实例时按 mode id 找 index 会拿错实例
-            # （评审问题5）；越界（实例列表被改短）⇒ 不可知。
+            # （评审问题5）；越界（实例列表被改短）→ 不可知。
             if self._paused and self._pause_root == proto.AUTO_MODE_AUTO:
                 stages = self._cycle_stages()
                 idx = int(getattr(self, "_pause_stage_idx", -1))
@@ -1829,12 +1861,12 @@ class AutoController(object):
             return -1, 0
         now = self.ctx.now_ms() if now_ms is None else int(now_ms)
         if not self._cycle_root:
-            # [单模式 · 2026-11-23] 没有阶段定时 ⇒ total=0，但"本次运行
-            # 已用"是可知的（起跑时刻起算）；_run_start_ms=0 ⇒ 不编造。
+            # [单模式 · 2026-11-23] 没有阶段定时 → total=0，但"本次运行
+            # 已用"是可知的（起跑时刻起算）；_run_start_ms=0 → 不编造。
             return self._run_elapsed_timing(now)
         idx = self._cycle_stage_index()
         if idx < 0:
-            # 当前阶段不在参与列表里（配置被改过/记忆阶段失效）⇒ 不可知，
+            # 当前阶段不在参与列表里（配置被改过/记忆阶段失效）→ 不可知，
             # **不编造**一个倒计时。
             return -1, 0
         total_ms = self._cycle_stage_limit_ms(self._cycle_stages()[idx])
@@ -1852,7 +1884,7 @@ class AutoController(object):
         return int(elapsed), max(0, int(total_ms))
 
     def _run_elapsed_timing(self, now):
-        """「本次运行已用」的 (elapsed, 0)；未真正起跑 ⇒ (-1, 0)。
+        """「本次运行已用」的 (elapsed, 0)；未真正起跑 → (-1, 0)。
 
         [与 run_ms 同源] 同一个 `_run_start_ms`（start() 里"自动运行真的
         起来了"那一刻起算）；区别只是不算历史累计 `_run_accum_ms` ——
@@ -1873,18 +1905,18 @@ class AutoController(object):
         顺序＝循环顺序、末位回绕首位。
 
         [为什么读快照而不是实时读配置] 运行期改配置**不打断**正在跑的循环
-        （口径与"模式配置下次启动生效"一致）⇒ 循环期间一律用启动时取的
+        （口径与"模式配置下次启动生效"一致）→ 循环期间一律用启动时取的
         快照（`self._cycle_cfg`）。
 
-        [旧键兜底] 快照里缺 instances / 为空 ⇒ 按旧键（cycle_modes/
+        [旧键兜底] 快照里缺 instances / 为空 → 按旧键（cycle_modes/
         stageCfg/六扁平键）+ auto.modes **现场合成**实例（与 config.load
-        同一段合成代码 `proto.synthesize_cycle_instances`）⇒ 直接喂旧键
+        同一段合成代码 `proto.synthesize_cycle_instances`）→ 直接喂旧键
         字典的老夹具/老 cfg 对象也能跑（2026-11-18 的承诺保留）。
 
-        [防御] 合成后仍为空（配置坏）⇒ 返回空列表 ⇒ 下标算不出来（-1）⇒
+        [防御] 合成后仍为空（配置坏）→ 返回空列表 → 下标算不出来（-1）→
         换相/表盘都**不动**（宁可不换相也不要崩，绝不 IndexError）。
         """
-        # [嵌套组合 2026-11-27] 顶层可以是 group ⇒ **递归展开**成扁平
+        # [嵌套组合 2026-11-27] 顶层可以是 group → **递归展开**成扁平
         # 执行序列（组内 children × repeat）；状态机照旧按 `_cycle_stage_idx`
         # 在展开序列上推进，换相/回绕/暂停记忆全部天然支持。展开项自带
         # `_title`（层级路径名，如「组合/产水模式2」）。
@@ -1921,10 +1953,10 @@ class AutoController(object):
 
         [口径] 一轮 = 展开计划（含嵌套组的重复遍数）全部阶段跑完、**从末位
         回绕到首实例**（只有真的回绕才 +1，见 `_cycle_tick`）。
-        人按停止＝暂停 ⇒ 轮次**保留**（再启动续跑不清零）；复位 / 轮次跑完
-        自动停止 ⇒ 归 0（下次启动第 1 轮）。
+        人按停止＝暂停 → 轮次**保留**（再启动续跑不清零）；复位 / 轮次跑完
+        自动停止 → 归 0（下次启动第 1 轮）。
         [为什么还要判"在不在循环"] 轮次是内存量，单模式跑完/停止后停在一个
-        历史值上会被界面当成"当前第 N 轮" ⇒ 没有运行、没有暂停态、也没有
+        历史值上会被界面当成"当前第 N 轮" → 没有运行、没有暂停态、也没有
         阶段记忆时一律报 0（= 不可用，客户端不显示）。
         """
         val = int(getattr(self, "_cycle_round", 0) or 0)
@@ -1940,16 +1972,16 @@ class AutoController(object):
 
         [快照口径] 读**启动时取的** `_cycle_cfg`：运行期改 topRepeat 不打断
         当前循环（停止再启动才生效——与 instances 同口径）。从未启动过
-        ⇒ 快照为空 ⇒ 0。
+        → 快照为空 → 0。
         """
         return _cycle_top_repeat_of(self._cycle_cfg)
 
     def _cycle_stage_index(self):
-        """当前实例下标（快照口径；无效 ⇒ -1，不抛异常）。
+        """当前实例下标（快照口径；无效 → -1，不抛异常）。
 
         [2026-11-26 实例化] 以状态量 `_cycle_stage_idx` 为准（同 mode 多
         实例时按 mode id 找 index 会拿错）。[兜底] 状态与 `self.mode`
-        不一致（老夹具直改 mode / 记忆失效）⇒ 按 mode id 找**首个**匹配
+        不一致（老夹具直改 mode / 记忆失效）→ 按 mode id 找**首个**匹配
         ——唯一 mode 的老行为逐字保留；重复 mode 的场景只能靠状态量。
         """
         stages = self._cycle_stages()
@@ -1967,8 +1999,8 @@ class AutoController(object):
         """当前（或指定 mode 首个）实例的**切换条件**（快照口径）。
 
         [2026-11-26 实例化] 触发条件直接长在实例上（press/press1/press2/
-        timer 四组）。缺省回**定时缺省**（不返回空 dict ⇒ 下游不必到处
-        判空；空 dict 会让"压差关 + 定时开"变成"两个都关"⇒ 阶段永不
+        timer 四组）。缺省回**定时缺省**（不返回空 dict → 下游不必到处
+        判空；空 dict 会让"压差关 + 定时开"变成"两个都关"→ 阶段永不
         切换，是个很难查的坑）。
         """
         stages = self._cycle_stages()
@@ -1990,7 +2022,7 @@ class AutoController(object):
     def _cycle_stage_minutes(self, mode=None):
         """当前实例的**定时分钟数**（实例自带 timer_minutes；越界钳位）。
 
-        [兜底] 实例缺键 ⇒ 旧键 backwash/rinse 分钟（向后兼容）→ 缺省
+        [兜底] 实例缺键 → 旧键 backwash/rinse 分钟（向后兼容）→ 缺省
         10 分钟（与旧口径一致的兜底顺序）。
         """
         entry = self._cycle_stage_cfg(mode)
@@ -2016,12 +2048,12 @@ class AutoController(object):
         """当前实例的**总时长上限**（毫秒）；0 = 本阶段没有定时（不可知）。
 
         [统一口径 · 2026-11-18] `stage_timing`（表盘）与 `_cycle_tick`
-        （换相判定）原先**各写一遍**时长口径 ⇒ 改一处忘一处就是隐性 bug
-        （表盘显示 10 分钟、实际 5 分钟就切）。⇒ 两者都走这里。
+        （换相判定）原先**各写一遍**时长口径 → 改一处忘一处就是隐性 bug
+        （表盘显示 10 分钟、实际 5 分钟就切）。→ 两者都走这里。
 
         [2026-11-26 实例化] 上限由**实例自己的配置**决定：启用了**定时
-        触发** ⇒ 上限 = 实例的 timerMinutes；没启用（按压差/压力触发切）
-        ⇒ 总时长**不可知**（0 ⇒ 客户端不编造倒计时）。
+        触发** → 上限 = 实例的 timerMinutes；没启用（按压差/压力触发切）
+        → 总时长**不可知**（0 → 客户端不编造倒计时）。
         """
         entry = self._cycle_stage_cfg(mode)
         if not bool(entry.get("timer_enabled", False)):
@@ -2034,7 +2066,7 @@ class AutoController(object):
         [快照口径 · 2026-11-18] 启动时取一次；运行期改配置**不打断**正在
         跑的循环（下一次启动生效）。
 
-        [2026-11-26 实例化] 快照的**实例列表优先**；缺键/为空（未显式）⇒
+        [2026-11-26 实例化] 快照的**实例列表优先**；缺键/为空（未显式）→
         保留旧键字段（cycle_modes/stage_cfg/六扁平键）——`_cycle_stages`
         会按旧键+auto.modes 现场合成实例（老配置/老 cfg 对象也能跑，
         2026-11-18 的承诺保留）。
@@ -2059,7 +2091,7 @@ class AutoController(object):
         }
         explicit = proto.normalize_cycle_stage_cfg(
             raw.get("stage_cfg"), default={})
-        # [实例优先] 显式实例（≥1 个合法元素）直接用；否则留空 ⇒ 旧键
+        # [实例优先] 显式实例（≥1 个合法元素）直接用；否则留空 → 旧键
         # 兜底（_cycle_stages 现场合成）。
         insts = proto.normalize_cycle_instances(raw.get("instances"),
                                                 default=None)
@@ -2078,7 +2110,7 @@ class AutoController(object):
             "cycle_modes": modes,
             "stage_cfg": proto.build_cycle_stage_cfg(
                 modes, legacy=legacy, explicit=explicit),
-            # [2026-11-26 实例化] 有序实例列表（可能为空 ⇒ 旧键兜底）。
+            # [2026-11-26 实例化] 有序实例列表（可能为空 → 旧键兜底）。
             "instances": insts,
             # [顶层循环次数 2026-11-27] 轮次总数读**启动快照**（运行期改
             # topRepeat 不打断当前循环，停止再启动才生效）。越界/非法按
@@ -2091,7 +2123,7 @@ class AutoController(object):
         """组合模式「自动」的配置校验（**实例版**）。返回 ""（可跑）或拒绝原因。
 
         [2026-11-26 实例化] 校验对象=**循环实例列表**（旧键配置先合成成
-        实例再校验——同一份实例既是启动闸的输入也是运行期的输入 ⇒ 闸拦
+        实例再校验——同一份实例既是启动闸的输入也是运行期的输入 → 闸拦
         住的和跑起来的一致）：
           ① 循环未启用 → 拒；
           ② 实例列表为空 → 拒（文案指路远端设置）；
@@ -2099,7 +2131,7 @@ class AutoController(object):
              都没有循环意义；与 `_cycle_tick` 的 len(stages)<2 同口径）；
           ④ **某个可运行实例六个触发（压差/压力1/压力2/进水浊度/
              出水浊度/定时）都没开** → 拒（组合按展开后的子实例判）
-             （否则该实例永远不切换 ⇒ 流程卡死，属配置错误，必须说清楚；
+             （否则该实例永远不切换 → 流程卡死，属配置错误，必须说清楚；
              文案带实例序号「产水模式#2」）；
           ⑤ 每个实例 devices 非空 → 缺了点名（**不写死数量词**）；
           ⑥ 逐实例**设备级**校验（阀未配点位 / 变频器未装 / 泵组未装）
@@ -2112,7 +2144,7 @@ class AutoController(object):
         if not insts:
             # [旧键兜底] 从**本份快照**（cfg 里已含旧键视图）合成实例——
             # 启动闸跑在 start() 之前，此时运行快照 `self._cycle_cfg` 还是
-            # 空的 ⇒ 必须用刚取的这份（live 配置）合成，否则闸校验的是
+            # 空的 → 必须用刚取的这份（live 配置）合成，否则闸校验的是
             # 另一套配置。
             cfg_app = getattr(getattr(self.ctx, "_app", None), "cfg", None)
             insts = proto.synthesize_cycle_instances(
@@ -2121,9 +2153,9 @@ class AutoController(object):
             return ("「自动」循环未配置实例"
                     "（远端设置 → 自动循环配置）")
         # ---- ④ 每个**可运行实例**至少要有一个切换条件 ----
-        # [嵌套组合 2026-11-27 实锅] 组合是容器、自身不设触发 ⇒ 校验必须
+        # [嵌套组合 2026-11-27 实锅] 组合是容器、自身不设触发 → 校验必须
         # 按**展开计划**（组合展开成子实例）逐项做；原实现直接遍历顶层
-        # 实例 ⇒ 把组合当普通实例判"未设置切换条件"，用户配好组内触发也
+        # 实例 → 把组合当普通实例判"未设置切换条件"，用户配好组内触发也
         # 启动不了（现场报错「实例 清洗 未设置切换条件」）。
         # [空组显式拒 2026-11-27] 空组在展开时被丢（不参与执行），但用户
         # 建了组却没往里加模式时必须说清楚——否则"以为在跑组、实际跳过"。
@@ -2137,10 +2169,10 @@ class AutoController(object):
         if not plan:
             return "「自动」循环展开后没有任何可运行模式（组合都是空的？）"
         # [2026-11-27 复核] 判据必须是**展开计划**的长度（不是顶层实例数）：
-        # `_cycle_tick` 对 len(stages)<2 直接不换相 ⇒ 放行「展开只有 1 项」
+        # `_cycle_tick` 对 len(stages)<2 直接不换相 → 放行「展开只有 1 项」
         # 的配置会变成"启动成功但永不换相、topRepeat 永不计数/永不自动停"
-        # （实测：单个组合只含 1 个子模式且 repeat=1 ⇒ 启动成功、10 拍后
-        # 仍 running/round=1）。⇒ 单项单模式、以及"单个组合但展开仅 1 项"
+        # （实测：单个组合只含 1 个子模式且 repeat=1 → 启动成功、10 拍后
+        # 仍 running/round=1）。→ 单项单模式、以及"单个组合但展开仅 1 项"
         # 一律在启动闸拒绝，与运行期口径一致。
         if len(plan) < 2:
             return ("「自动」循环展开后只有 %d 个可运行模式（至少需要 2 个："
@@ -2209,7 +2241,7 @@ class AutoController(object):
 
         [2026-11-26 实例化] 按**实例下标**记（`_cycle_resume_idx`；同 mode
         多实例时 mode id 分不清是第几个）。`_cycle_resume_mode` 同步记
-        **显示用** mode id。下标越界（快照异常）⇒ 不记（恢复不了）。
+        **显示用** mode id。下标越界（快照异常）→ 不记（恢复不了）。
         """
         if self._cycle_root != proto.AUTO_MODE_AUTO:
             return
@@ -2232,17 +2264,17 @@ class AutoController(object):
         self._pump_tasks = None
         self._phase_at = 0
         self._valve_deadline_ms = 0
-        # [换相策略 2026-11-14] 待停的 carry 泵作废（序列已中止/停止 ⇒
+        # [换相策略 2026-11-14] 待停的 carry 泵作废（序列已中止/停止 →
         # 不再有"泵相收尾"来停它；停止路径另有全停逻辑兜底）。
         self._carry_pending_stop = set()
         # [循环状态清空 2026-11-12] 停止后不再处于任何子阶段（下一次启动
         # 重新从**首个阶段**开始——参与列表的第一个，2026-11-18 起可配）；
         # 累计运行时间不受影响（在 stop 里另行结算）。
-        # [配置快照不清] `_cycle_cfg` 保留最后一次启动时的快照 ⇒ 停止后
+        # [配置快照不清] `_cycle_cfg` 保留最后一次启动时的快照 → 停止后
         # 「记住的阶段」仍能按**当时生效的列表**校验（阶段记忆是内存态，
         # 进程重启即丢，与 C 同口径）。
-        # [当前实例下标清 2026-11-26] 离开循环 ⇒ `_cycle_stage_idx` 归 -1
-        # ⇒ `_mode_cfg_for` 对后续单模式运行回落 auto.modes（实例读取只
+        # [当前实例下标清 2026-11-26] 离开循环 → `_cycle_stage_idx` 归 -1
+        # → `_mode_cfg_for` 对后续单模式运行回落 auto.modes（实例读取只
         # 在组合模式内生效）。
         self._cycle_root = ""
         self._cycle_stage_at = 0
@@ -2316,13 +2348,13 @@ class AutoController(object):
         「按下急停后要停止所有设备(电动球阀可以不动)」）——阀可能正停在中间
         位，此时叠一条"关"命令是叠加未知动作。需要"急停也关阀"的自动模式
         现场在模式配置里勾「急停时复位阀」。
-        [手动模式一律关阀 2026-11-15] 手动模式没有工艺序列要保护 ⇒ 急停
+        [手动模式一律关阀 2026-11-15] 手动模式没有工艺序列要保护 → 急停
         把设备与球阀**全部**停下来（用户口径「手动模式下…急停也有效果」）。
         """
         first = not self._estop_latched
         self._estop_latched = True
         self._running = False
-        # [产量/清洗量累计 2026-12-01] 急停不走 stop() ⇒ 这里同样结算统计段
+        # [产量/清洗量累计 2026-12-01] 急停不走 stop() → 这里同样结算统计段
         # （急停后流量计可能还在走，不结算就会把别的时段的量算进本模式）。
         self._stat_leave()
         self.phase = self.PHASE_ESTOP
@@ -2334,16 +2366,16 @@ class AutoController(object):
         # 被静默忽略）。手动模式强制 true 的口径在 _reset_valves_on_estop
         # 里，不受此处顺序影响。
         reset_valves = self._reset_valves_on_estop()
-        # [记住循环子阶段 2026-11-12] 急停也是"停止" ⇒ 同样记住走到哪一步，
+        # [记住循环子阶段 2026-11-12] 急停也是"停止" → 同样记住走到哪一步，
         # 复位后（解锁）再启动从那一步继续。
-        # [粘性模式还原 2026-11-13·对齐 C] 本轮是组合模式 ⇒ self.mode 还原
+        # [粘性模式还原 2026-11-13·对齐 C] 本轮是组合模式 → self.mode 还原
         # 为 "auto"（与 stop() 同口径；否则急停后无 mode 再启动跑成单子模式）。
         if self._cycle_root == proto.AUTO_MODE_AUTO:
             self._remember_cycle_stage()
             if self.mode != proto.AUTO_MODE_AUTO:
                 self.mode = proto.AUTO_MODE_AUTO
         # [2026-11-27 工作流实证] 急停同样**清循环运行态**（root/idx/相位）。
-        # 原实现只 remember 不 clear ⇒ 急停→复位→选单模式启动后，poll 的
+        # 原实现只 remember 不 clear → 急停→复位→选单模式启动后，poll 的
         # `if self._cycle_root:` 仍把单模式当组合循环，到实例定时/压差条件
         # 会换相到下一实例。remember 必须在 clear 之前（上面已做）。
         self._clear_phase_state()
@@ -2366,16 +2398,16 @@ class AutoController(object):
         过现场没问题才准再跑"，由同一个复位按钮一次解除。
 
         [复位＝清零 2026-11-19] 用户口径：「除非按过**复位按钮**，屏幕上
-        的或者**实体的复位**都可以，才会重置状态重置时间」⇒ 复位把
-        **暂停态**（记住的模式/阶段 + 阶段已用时长）一起清掉 ⇒ 下次启动
+        的或者**实体的复位**都可以，才会重置状态重置时间」→ 复位把
+        **暂停态**（记住的模式/阶段 + 阶段已用时长）一起清掉 → 下次启动
         从头开始。**实体复位按钮走同一条 reset()**（按钮组 DI15 的沿 →
         `_handle_buttons` → `reset()`），所以屏幕与实体两处复位等效。
         """
         # [运行中不可复位 2026-11-18 联调深检] 运行中按复位会把 phase 打回
-        # idle 但 _running 仍 True ⇒ 序列被架空（阀/泵/变频器保持当前状态
+        # idle 但 _running 仍 True → 序列被架空（阀/泵/变频器保持当前状态
         # 无人管理：压差换相/定时切换全死、RUNNING 相的 60s 周期落盘不再
         # 执行），UI 还显示运行中——与 op=5「运行中不可改选模式」同款口径
-        # ⇒ 运行中拒绝复位（远程 op=4 与现场复位按钮两个入口同样生效）：
+        # → 运行中拒绝复位（远程 op=4 与现场复位按钮两个入口同样生效）：
         # 先按停止，再复位。
         if self._running:
             self._log("自动运行：运行中不可复位（请先停止自动运行）")
@@ -2386,23 +2418,23 @@ class AutoController(object):
         self._fault_latched = False
         self.phase = self.PHASE_IDLE
         # [复位清空"记住的循环子阶段" 2026-11-12] 复位 = 人工确认现场、
-        # 流程从头重来 ⇒ 下次启动组合模式回到**首个阶段**（参与列表的第一
+        # 流程从头重来 → 下次启动组合模式回到**首个阶段**（参与列表的第一
         # 个，2026-11-18 起不再写死"产水"——列表可以配）。
         # [复位清空"暂停态" 2026-11-19] 用户口径：「除非按过**复位按钮**，
-        # 屏幕上的或者**实体的复位**都可以，才会重置状态重置时间」⇒ 复位
-        # 把暂停态（模式 + 阶段 + 阶段已用时长）一起清掉 ⇒ 下次启动从头。
+        # 屏幕上的或者**实体的复位**都可以，才会重置状态重置时间」→ 复位
+        # 把暂停态（模式 + 阶段 + 阶段已用时长）一起清掉 → 下次启动从头。
         # （实体复位按钮走同一条 reset()，见 _handle_buttons 的 reset_edge。）
         had_pause = bool(self._paused or self._cycle_resume_mode)
         self._clear_pause()
-        # [2026-11-27 工作流实证] 复位 = 人工确认现场、流程从头重来 ⇒ 循环
+        # [2026-11-27 工作流实证] 复位 = 人工确认现场、流程从头重来 → 循环
         # 运行态一并清空（root/idx/相位/阀目标）。否则急停后复位再启单模式，
         # 残留的 _cycle_root 仍会让 poll 走 _cycle_tick。
         self._clear_phase_state()
-        # [顶层循环次数 2026-11-27] 复位 ⇒ 轮次归 0（下次启动从第 1 轮开始；
+        # [顶层循环次数 2026-11-27] 复位 → 轮次归 0（下次启动从第 1 轮开始；
         # 「轮次跑完自动停止」走同一个清零口径，见 `_finish_cycle_rounds`）。
         self._cycle_round = 0
         # [触发持续时间计时清零 2026-12-01] 复位 = 人工确认现场、流程从头
-        # 重来 ⇒ 触发的连续满足计时一并清掉（下次启动重新起算，安全侧）。
+        # 重来 → 触发的连续满足计时一并清掉（下次启动重新起算，安全侧）。
         self._cycle_trig_since = {}
         if had_pause:
             self._log("自动运行：已复位，暂停态与循环阶段记忆清空"
@@ -2419,9 +2451,9 @@ class AutoController(object):
     #
     # [用户口径] 「进了报警表的报警要锁存，并自动停止设备，必须手动复位
     #  才可以启动设备」。落到本层的三件事：
-    #   ① raise_fault()：设备级故障（变频器故障等）⇒ 报警 + **锁存** +
+    #   ① raise_fault()：设备级故障（变频器故障等）→ 报警 + **锁存** +
     #      **自动停设备**（VFD + 进水泵 + 电动球阀，按模式规则复位阀）；
-    #   ② 锁存未解 ⇒ **手动模式的远程控制也被拒**（app 层各控制 handler
+    #   ② 锁存未解 → **手动模式的远程控制也被拒**（app 层各控制 handler
     #      的闸，见 app.py _fault_gate_blocked）；
     #   ③ clear_fault()：**人工复位**才解锁（自动模式的复位按钮 op=4，或
     #      设备侧的「故障复位」——那是人按的，一样算人工复位）。
@@ -2440,7 +2472,7 @@ class AutoController(object):
             （保护动作类告警已经自己停了，别重复停）。
         :param enqueue_alarm: True=把告警排进自动告警队列（走统一的发布
             + 入库链路）；False=**调用方自己已经发过这条告警**（如运行保护
-            ——它要带设备类别 dev 键单独发）⇒ 别再排一次（否则一条变两条）。
+            ——它要带设备类别 dev 键单独发）→ 别再排一次（否则一条变两条）。
         :return: 是否新发生（False = 已在锁存中，不重复报）。
         """
         now = int(now_ms if now_ms is not None else self.ctx.now_ms())
@@ -2524,9 +2556,9 @@ class AutoController(object):
                      "复位关回" if reset_valves else "保持现状"))
         try:
             # [get_running_loop 而不是 get_event_loop] 后者在没有运行中
-            # loop 的线程会**新建**一个 loop ⇒ 任务投到没人跑的循环上
+            # loop 的线程会**新建**一个 loop → 任务投到没人跑的循环上
             # （退出时 "Task was destroyed but it is pending"），且全停动作
-            # 实际不会执行。没有运行中的 loop ⇒ 投不了，也不该投。
+            # 实际不会执行。没有运行中的 loop → 投不了，也不该投。
             loop = asyncio.get_running_loop()
             if loop.is_closed():
                 raise RuntimeError("事件循环已关闭")
@@ -2554,7 +2586,7 @@ class AutoController(object):
                 (stopped if ok else failed).append(
                     "进水泵%d%s" % (i, "" if ok else "（%s）" % err))
             # 3) 电磁阀：逐路关（不判到位，只发关命令）
-            #    [阀保持现状 2026-11-12] reset_valves=False ⇒ 这一段跳过：
+            #    [阀保持现状 2026-11-12] reset_valves=False → 这一段跳过：
             #    阀停在当前位置（可能正停在中间位，急停时再叠"关"是叠加
             #    未知动作）；变频器与泵照常停。
             if reset_valves:
@@ -2566,7 +2598,7 @@ class AutoController(object):
                 # 两台调节阀也关回 0%（只对**装配且启用**的那台发，未装配
                 # 不记失败——否则每次停止都凭空报一条全停失败）。
                 # [先等在途 PID 命令落定] 否则在途的"开到 X%"可能晚于
-                # 本关阀命令写入设备 ⇒ 停完阀还开着。
+                # 本关阀命令写入设备 → 停完阀还开着。
                 _pending = [t for t in self._reg_tasks.values()
                             if t is not None and not t.done()]
                 if _pending:
@@ -2610,7 +2642,14 @@ class AutoController(object):
             self._log("全停：投递失败 %s" % exc)
 
     async def _stop_pumps(self):
-        """逐台停泵，返回 [(ok, err), ...]（未装配返回空表）。"""
+        """逐台停泵，返回 [(ok, err), ...]（未装配返回空表）。
+
+        [遍历全 bank = 安全侧 2026-12-07] bank 里有进水泵（DO6）与
+        加药搅拌泵（DO10）两台后语义不变：急停/停止/换相收尾把
+        **手动开着的加药搅拌泵一并停掉**（用户未要求豁免——安全侧宁可
+        多停不停）。若将来要豁免某台，必须另开配置键明说，不能在这里
+        悄悄跳过。
+        """
         bank = getattr(self.ctx._app, "pump_bank", None)
         if bank is None:
             return []
@@ -2628,10 +2667,10 @@ class AutoController(object):
 
         [为什么要单独一个 2026-11-15 审计] 泵相的任务表按**单结果**验收
         （`ok, err = t.result()`）。`_stop_pumps()` 返回的是**列表**
-        [(ok, err), ...] ⇒ 直接塞进任务表 ⇒ 验收时解包炸 ValueError
-        （"too many values to unpack"）⇒ 被当成"泵启动失败"⇒ **换相策略
+        [(ok, err), ...] → 直接塞进任务表 → 验收时解包炸 ValueError
+        （"too many values to unpack"）→ 被当成"泵启动失败"→ **换相策略
         carry 的收尾停泵一失败就把整个模式中止**（而且报的错驴唇不对马嘴）。
-        ⇒ 这里统一汇总成单结果。
+        → 这里统一汇总成单结果。
         """
         results = await self._stop_pumps()
         failed = []
@@ -2737,8 +2776,8 @@ class AutoController(object):
         # ---- 复位：解除急停锁存（不启动）----
         if reset_edge:
             self.reset()
-            # [现场复位按钮 ⇒ 变频器故障复位 2026-11-25] reset() 只清服务端
-            # 锁存，变频器自己还锁在故障里（电机过载等）⇒ 再按启动被驱动器
+            # [现场复位按钮 → 变频器故障复位 2026-11-25] reset() 只清服务端
+            # 锁存，变频器自己还锁在故障里（电机过载等）→ 再按启动被驱动器
             # 拒绝。回调由 app 注入（内部 ensure_future 下发 0x2000=7），
             # 与界面 op=4 的 _auto_reset_and_vfd 同源同效。
             # 回调是同步入口、内部自己吞异常；这里再兜一层，保证 tick 不被
@@ -2763,8 +2802,8 @@ class AutoController(object):
                                  "现场启动按钮被拒 —— %s" % why, now_ms)
                 return
             # [粘性分账 2026-11-18] 现场启动按钮按**用户选中的模式**跑
-            # （= 客户端下拉选的那个；op=5 记在这里）⇒ 与屏幕上的启动
-            # 按钮同效。此前这里用 self.mode（运行中模式/循环子阶段）⇒
+            # （= 客户端下拉选的那个；op=5 记在这里）→ 与屏幕上的启动
+            # 按钮同效。此前这里用 self.mode（运行中模式/循环子阶段）→
             # 下拉改了但按钮按旧模式启动（板端实锅）。
             want_mode = self.selected_mode or self.mode
             why_mode = self.mode_config_error(want_mode)
@@ -2794,7 +2833,7 @@ class AutoController(object):
         提示才一层层可理解。
 
         [设备掉线闸 2026-12-03] 追加在锁存条件之后：block=True 且当前掉线
-        的设备存在 ⇒ 拒（文本由 app 注入的回调给，含设备名清单）。放在
+        的设备存在 → 拒（文本由 app 注入的回调给，含设备名清单）。放在
         estop_configured 的**提前放行之前**——没配急停回路的现场同样要被
         本闸拦住（它不依赖按钮组）。
         """
@@ -2836,7 +2875,7 @@ class AutoController(object):
         ids = tuple(m for m, _t in proto.AUTO_MODES)
         if mode not in ids:
             if mode == proto.AUTO_MODE_AUTO:
-                # [组合模式 2026-11-12] 循环已实现 ⇒ 校验循环配置（参与
+                # [组合模式 2026-11-12] 循环已实现 → 校验循环配置（参与
                 # 循环的模式都得配设备，否则循环到那个阶段会无阀可动）。
                 return self._cycle_config_error()
             return "未选择自动模式（先在客户端主界面选模式）"
@@ -2847,12 +2886,12 @@ class AutoController(object):
         return self._mode_device_error(mode)
 
     def _mode_device_error(self, mode):
-        """模式的**设备级**校验（配了设备，但现场装不上 ⇒ 跑不起来）。
+        """模式的**设备级**校验（配了设备，但现场装不上 → 跑不起来）。
 
         [为什么抽出来] 单模式分支与**组合循环分支**共用同一份口径（原来
-        循环分支只查"配没配设备"，漏掉这三类 ⇒ 循环跑到那个阶段才炸）。
+        循环分支只查"配没配设备"，漏掉这三类 → 循环跑到那个阶段才炸）。
         校验项：
-          · 选中的阀**没有点位**（现场没接线）⇒ 无法参与该模式；
+          · 选中的阀**没有点位**（现场没接线）→ 无法参与该模式；
           · 选了搅拌泵但**变频器未装配**；
           · 选了进水泵但**泵组未装配**。
 
@@ -2864,7 +2903,7 @@ class AutoController(object):
     def _device_error_for(self, cfg_map, label, mode=None):
         """设备级校验本体（cfg_map=modes 键形参数表；label=报错点名）。
 
-        [2026-11-26 实例化] 抽出 cfg_map 参数 ⇒ 单模式（读 auto.modes）与
+        [2026-11-26 实例化] 抽出 cfg_map 参数 → 单模式（读 auto.modes）与
         循环实例（读实例对象）共用同一份判定；文案里的模式名换成调用方
         给的 label（实例标题「产水模式#2」）。
         """
@@ -2877,17 +2916,22 @@ class AutoController(object):
             return "搅拌泵（变频器）未装配，[%s]无法启动" % label
         if "inletPump" in devices_sel and self.ctx.pump_bank() is None:
             return "进水泵未装配，[%s]无法启动" % label
+        # [加药搅拌泵 2026-12-07] 同走 PumpBank（index 1）；泵组未装配
+        # 不能进模式（选了就跑不起来）。
+        if "dosingStirPump" in devices_sel and self.ctx.pump_bank() is None:
+            return "加药搅拌泵未装配，[%s]无法启动" % label
         # [调节阀 2026-12-05] 两台调节阀：未装配/停用不能进模式；
-        # 流量闭环还要求对应的测量源可用（进水=滤速需面积；加药=流量计）。
+        # 流量闭环还要求对应的测量源可用（进水=主流量计启用；加药=加药
+        # 流量计启用；口径 2026-12-07 与加药阀对齐 —— 只查启用不查在线，
+        # 稳的是瞬时流量，不再要求过滤面积）。
         if "inletValve" in devices_sel:
             if self.ctx.regulator("inletValve") is None:
                 return "进水调节阀未启用/未装配，[%s]无法启动" % label
             _vc = self._valve_control_for(cfg_map, mode, "inletValve")
             if (_vc.get(proto.AUTO_VC_MODE)
                     == proto.AUTO_VC_MODE_FLOW
-                    and self.ctx.filter_area_m2() <= 0.0):
-                return ("[%s] 进水调节阀流量闭环需要先在采集配置里"
-                        "设置过滤面积" % label)
+                    and not self.ctx.flow_ready()):
+                return ("[%s] 进水调节阀流量闭环需要主流量计启用" % label)
         if "dosingValve" in devices_sel:
             if self.ctx.regulator("dosingValve") is None:
                 return "加药调节阀未启用/未装配，[%s]无法启动" % label
@@ -2899,7 +2943,7 @@ class AutoController(object):
                         % label)
         return ""
 
-    #: 急停"状态未知"（None）要**连续**多少拍才按急停锁存（tick 100ms ⇒
+    #: 急停"状态未知"（None）要**连续**多少拍才按急停锁存（tick 100ms →
     #: 5 拍 = 500ms 持续无数据；单帧空应答/单拍超时不会触发假急停）。
     ESTOP_NONE_LATCH_TICKS = 5
 
@@ -2925,12 +2969,12 @@ class AutoController(object):
 
         [None（读不到）与 False（无信号）要分开对待 —— 2026-11-16 审计]
             · **False** = 回路确实不通（按下 / 断线——常闭口径"断线=按下"
-              是安全侧设计）⇒ **立即锁存**，不等待；
+              是安全侧设计）→ **立即锁存**，不等待；
             · **None** = 数字量模块没采到数据（总线抖动 / 模块掉线）——
               与"有人按急停"是两回事。原来 None 也立即锁存，而
-              `DigitalIo` 又是单拍失败即判离线 ⇒ **一帧空应答就全停 +
+              `DigitalIo` 又是单拍失败即判离线 → **一帧空应答就全停 +
               锁存**（现场那台 MT3A 文档记载会间歇性空应答，这不是理论
-              场景）。⇒ None 要**连续 ESTOP_NONE_LATCH_TICKS 拍**仍读不到
+              场景）。→ None 要**连续 ESTOP_NONE_LATCH_TICKS 拍**仍读不到
               才按"急停状态未知持续"锁存；期间只禁止启动，不惊动现场。
               任何一拍读到 True/False 都把计数清零。
         """
@@ -2975,9 +3019,9 @@ class AutoController(object):
             # False = 回路确实不通：按下或断线，立即锁存。
             reason = "急停无信号（按下或断线）"
         if not self._estop_latched:
-            # [用 '→' 不用 '⇒'] '⇒'(U+21D2) **GBK 编不了** ⇒ 中文 Windows
+            # [用 '→' 不用 '→'] '→'(U+21D2) **GBK 编不了** → 中文 Windows
             # 上这一条日志会把 print 打死（整个急停处理崩在日志里）。
-            # '→'(U+2192) 在 GBK 里是有的（0xA1FA）⇒ 换它。
+            # '→'(U+2192) 在 GBK 里是有的（0xA1FA）→ 换它。
             self._log("自动控制：%s → 停止自动运行并全停设备" % reason)
             # [急停触发点] 报警在本方法调用的 e_stop() 里自动入队
             # （EmergencyStop），app._auto_step 每拍抽取发布 —— 这里不重复 raise。
@@ -2988,7 +3032,7 @@ class AutoController(object):
 
         [三模式序列 2026-11-11 用户口径]
             阀相(valves)：开设置中选中的阀、关没选中的阀 → 等全部到位；
-                          超时/故障 ⇒ 报警 + 停止自动模式（锁存，复位后再启）。
+                          超时/故障 → 报警 + 停止自动模式（锁存，复位后再启）。
             泵相(pumps) ：按配置启动搅拌泵（给定转速/方向）与进水泵。
             运行相(running)：设备保持运行，等停止按钮/急停。
         急停闸已在 `poll_idle` → `_check_estop` 每拍执行（控制器没跑也生效），
@@ -3025,32 +3069,32 @@ class AutoController(object):
 
         [顺序 · 2026-11-26 实例化] **按实例列表的位置推进**：设实例列表为
         stages、当前实例下标为 idx，目标实例 ＝ stages[(idx+1) % len]
-        （**末位回绕首位** ⇒ 闭环）。
+        （**末位回绕首位** → 闭环）。
 
         [切换条件 · 每实例四触发，判定顺序固定] 对**当前实例**依次判：
           · **压差触发**（pressEnabled）：压差达标就切
             （pressThreshold + pressCompare；gt=大于 / lt=小于）；
-            **压差读不到（None）⇒ 不切**（不按缺数据误判，沿用安全侧）；
+            **压差读不到（None）→ 不切**（不按缺数据误判，沿用安全侧）；
           · **压力1 触发**（press1Enabled）：压力1 读数过/不及
-            press1Threshold 就切（新；None ⇒ 不判定）；
+            press1Threshold 就切（新；None → 不判定）；
           · **压力2 触发**（press2Enabled）：同上（新）；
           · **定时触发**（timerEnabled）：本实例已耗时 ≥ timerMinutes 就切；
           · **固定顺序 压差→压力1→压力2→定时**：同拍多命中取靠前者
             （可复现；配了持续时间的逐拍从靠前者起找第一个「命中且计满」
-            者）；都没开 ⇒ 配置非法，**启动闸已拒**（跑不到这）。
+            者）；都没开 → 配置非法，**启动闸已拒**（跑不到这）。
           · [实例触发去抖 · 持续时间（2026-12-01）] 缺省**无去抖**——五个
             模拟量触发的 *HoldMs 全 0 = 命中即切（既有口径，老配置零迁移）；
             实例可配 pressHoldMs/press1HoldMs/press2HoldMs/turb1HoldMs/
-            turb2HoldMs（毫秒，上限 AUTO_CYCLE_HOLD_MS_MAX）⇒ 条件**连续
+            turb2HoldMs（毫秒，上限 AUTO_CYCLE_HOLD_MS_MAX）→ 条件**连续
             满足达到设定时长**才切相，中途不满足或读不到（None）清零重计
             （2026-12-01 用户「瞬时误差值不该触发切换」）。它仍是**工艺
             步骤**不是保护动作，且换相本身有 ~10s 阀行程缓冲（与既有压差
             触发同口径）；同通道若启用了运行保护的「压力过高保护」，protect
-            的 2s 去抖会先停机+锁存 ⇒ 线都停了，循环随控制器停止而中止
+            的 2s 去抖会先停机+锁存 → 线都停了，循环随控制器停止而中止
             （互不合并，各管各的）。
 
         [时长口径] 统一走 `_cycle_stage_limit_ms`（与表盘同一处）。
-        [防御] 当前实例不在列表里 ⇒ **什么都不做**（宁可不换相也不要崩）。
+        [防御] 当前实例不在列表里 → **什么都不做**（宁可不换相也不要崩）。
         [换相动作] 切换实例 = 停泵 + 按目标实例重建阀目标（走一遍阀相→
         泵相）——与手动启动同一条序列。
         """
@@ -3058,7 +3102,7 @@ class AutoController(object):
         idx = self._cycle_stage_index()
         if idx < 0 or idx >= len(stages) or len(stages) < 2:
             # 防御：实例不在列表里（配置被改过/记忆失效）或列表只剩 1 个
-            # （1 个没有循环意义 ⇒ 启动闸已拒）⇒ 不换相（宁可不换也不要
+            # （1 个没有循环意义 → 启动闸已拒）→ 不换相（宁可不换也不要
             # 崩，也不要拿同一个实例反复重启相位）。
             return
         nxt_idx = (idx + 1) % len(stages)
@@ -3069,7 +3113,7 @@ class AutoController(object):
             """推进到下一实例（**末位回绕**时先按轮次契约判计数/自动停止）。
 
             [2026-11-27 顶层循环次数] 计数只挂在**真正的回绕点**上（本闭包
-            在每次换相前调一次）⇒ 不会在 `_cycle_switch` 里重复计数；轮次
+            在每次换相前调一次）→ 不会在 `_cycle_switch` 里重复计数；轮次
             到顶时 `_cycle_wrap_round()` 直接停控制器（不再进入新一轮）。
             """
             if nxt_idx == 0 and not self._cycle_wrap_round():
@@ -3091,7 +3135,7 @@ class AutoController(object):
             compare = str(inst.get("press_compare",
                                    proto.AUTO_PRESS_COMPARE_GT))
             if press is None:
-                # 读不到 ≠ 满足 ⇒ 清该键计时（下次有值重新起算）。
+                # 读不到 ≠ 满足 → 清该键计时（下次有值重新起算）。
                 self._cycle_trig_since.pop("press", None)
             else:
                 hit = (press > threshold
@@ -3099,13 +3143,13 @@ class AutoController(object):
                        else press < threshold)
                 hold_ms = int(inst.get("press_hold_ms", 0) or 0)
                 if hit:
-                    # [命中] 起算/沿用连续满足计时。未计满 ⇒ 保留该键、
+                    # [命中] 起算/沿用连续满足计时。未计满 → 保留该键、
                     # **不 return**，继续判下一触发（第一个「命中且计满」
                     # 者切；既有 hold=0 时 0>=0 恒真＝立即切）。
                     since = self._cycle_trig_since.setdefault("press",
                                                               now_ms)
                     if now_ms - since >= hold_ms:
-                        # 计满 ⇒ 清空计时（换相后重新计时）再切。
+                        # 计满 → 清空计时（换相后重新计时）再切。
                         self._cycle_trig_since = {}
                         _advance("压差 %.3f MPa %s 阈值 %.3f%s"
                                  % (press,
@@ -3114,9 +3158,9 @@ class AutoController(object):
                                     _hold_text(now_ms - since, hold_ms)))
                         return
                 else:
-                    # [非 hit] 连续性被打断 ⇒ 清零重计。
+                    # [非 hit] 连续性被打断 → 清零重计。
                     self._cycle_trig_since.pop("press", None)
-        # ---- 触发2：压力1（None ⇒ 不判定不切）----
+        # ---- 触发2：压力1（None → 不判定不切）----
         if bool(inst.get("press1_enabled", False)):
             v1 = self.ctx.press_channel_mpa(1)
             thr1 = float(inst.get("press1_threshold", 1.0))
@@ -3129,7 +3173,7 @@ class AutoController(object):
                        else v1 < thr1)
                 hold_ms = int(inst.get("press1_hold_ms", 0) or 0)
                 if hit:
-                    # [命中] 未计满 ⇒ 保留该键不 return（同触发1 注）。
+                    # [命中] 未计满 → 保留该键不 return（同触发1 注）。
                     since = self._cycle_trig_since.setdefault("press1",
                                                               now_ms)
                     if now_ms - since >= hold_ms:
@@ -3143,7 +3187,7 @@ class AutoController(object):
                 else:
                     # [非 hit] 清零重计。
                     self._cycle_trig_since.pop("press1", None)
-        # ---- 触发3：压力2（None ⇒ 不判定不切）----
+        # ---- 触发3：压力2（None → 不判定不切）----
         if bool(inst.get("press2_enabled", False)):
             v2 = self.ctx.press_channel_mpa(2)
             thr2 = float(inst.get("press2_threshold", 1.0))
@@ -3156,7 +3200,7 @@ class AutoController(object):
                        else v2 < thr2)
                 hold_ms = int(inst.get("press2_hold_ms", 0) or 0)
                 if hit:
-                    # [命中] 未计满 ⇒ 保留该键不 return（同触发1 注）。
+                    # [命中] 未计满 → 保留该键不 return（同触发1 注）。
                     since = self._cycle_trig_since.setdefault("press2",
                                                               now_ms)
                     if now_ms - since >= hold_ms:
@@ -3172,7 +3216,7 @@ class AutoController(object):
                     self._cycle_trig_since.pop("press2", None)
         # ---- 触发4/5：浊度（2026-11-27 用户「切换条件增加出水浊度」
         #      +「进水浊度也加进去」）。idx 0=进水浊度仪 / 1=出水浊度仪；
-        #      读不到（离线/陈旧）⇒ 不判定不切（None 口径同压力）。
+        #      读不到（离线/陈旧）→ 不判定不切（None 口径同压力）。
         #      两组各自独立计时键（turb1/turb2，2026-12-01 持续去抖）。----
         for _tkey, _tidx, _tlabel in (
                 ("turb1", 0, proto.TURB1_LABEL),
@@ -3190,7 +3234,7 @@ class AutoController(object):
                    else ntu < thr)
             hold_ms = int(inst.get("%s_hold_ms" % _tkey, 0) or 0)
             if hit:
-                # [命中] 未计满 ⇒ 保留该键不 return（同触发1 注）。
+                # [命中] 未计满 → 保留该键不 return（同触发1 注）。
                 since = self._cycle_trig_since.setdefault(_tkey, now_ms)
                 if now_ms - since >= hold_ms:
                     self._cycle_trig_since = {}
@@ -3203,7 +3247,7 @@ class AutoController(object):
             else:
                 # [非 hit] 清零重计。
                 self._cycle_trig_since.pop(_tkey, None)
-        # ---- 触发6：定时（没开 ⇒ limit=0 ⇒ 永不触发）----
+        # ---- 触发6：定时（没开 → limit=0 → 永不触发）----
         limit_ms = self._cycle_stage_limit_ms(inst)
         if limit_ms and elapsed_ms >= limit_ms:
             _advance("定时（%s %d 分钟到期）"
@@ -3213,14 +3257,14 @@ class AutoController(object):
         """末位回绕到首实例时的**轮次记账**（2026-11-27 顶层循环次数）。
 
         :return: True = 允许进入新一轮（轮次已 +1）；
-                 False = 已到设定轮数 ⇒ **本轮跑完 ⇒ 自动停止**（不再进入
+                 False = 已到设定轮数 → **本轮跑完 → 自动停止**（不再进入
                  新一轮）。
 
-        [计数口径] 只有真正的回绕点（`nxt_idx == 0`）才调用 ⇒「一轮 =
+        [计数口径] 只有真正的回绕点（`nxt_idx == 0`）才调用 →「一轮 =
         展开计划（含嵌套组重复）全部阶段跑完、从末位回绕到 0 时算一轮」。
-        `top_repeat=0`（缺省）⇒ 一直循环：只累加轮次（界面显示"第 N 轮"），
+        `top_repeat=0`（缺省）→ 一直循环：只累加轮次（界面显示"第 N 轮"），
         永不自动停。
-        [到点直接停] 第 N 轮跑完的那个回绕点**不进入第 N+1 轮** ⇒ 判据是
+        [到点直接停] 第 N 轮跑完的那个回绕点**不进入第 N+1 轮** → 判据是
         `cur + 1 > total`（cur = 当前轮，1-based）。
         [防御] `_cycle_round` 为 0（老夹具/直改状态/升级前的运行态）按第 1
         轮起算 —— 不能因为记账缺失就把"第 1 轮跑完"当成"跑完 0 轮"直接停。
@@ -3238,7 +3282,7 @@ class AutoController(object):
         return True
 
     def _finish_cycle_rounds(self, total):
-        """设定轮数跑完 ⇒ **自动停止**（2026-11-27；等价现场按停止按钮）。
+        """设定轮数跑完 → **自动停止**（2026-11-27；等价现场按停止按钮）。
 
         [用户口径「指定循环次数后停止」]
           · **停设备**：`stop(stop_devices=True)`（阀按当前实例的
@@ -3248,8 +3292,8 @@ class AutoController(object):
             日志说"下次从这一步继续"、实际从头，现场看不明白）；
           · **不调 reset()**：不得清急停/报警锁存（那是"人工确认现场"的
             动作，与"轮次跑完"无关）。
-        [日志] 用 '→' 不用 '⇒'：服务端日志直写 sys.stdout，中文 Windows
-        控制台是 cp936，'⇒'(U+21D2) 编不了会抛 UnicodeEncodeError（在 tick
+        [日志] 用 '→' 不用 '→'：服务端日志直写 sys.stdout，中文 Windows
+        控制台是 cp936，'→'(U+21D2) 编不了会抛 UnicodeEncodeError（在 tick
         里抛＝本拍逻辑中断，自动停止动作都执行不到）。
         """
         self._log("自动循环：已完成设定循环 %d 轮 → 自动停止" % total)
@@ -3257,8 +3301,8 @@ class AutoController(object):
         # 而不是停在刚跑完的第 N 轮。
         self._cycle_round = 0
         # [计时清零 2026-12-01 复核 medium] 这是全仓唯一 capture_pause=False
-        # 的 stop 调用点 ⇒ 绕过 _capture_pause 的清零；且此路径下 _advance
-        # 因回绕被拒不会走到 _cycle_switch ⇒ 触发持续计时带过停止窗口。
+        # 的 stop 调用点 → 绕过 _capture_pause 的清零；且此路径下 _advance
+        # 因回绕被拒不会走到 _cycle_switch → 触发持续计时带过停止窗口。
         # 不清的话：轮次停止 → 不按复位直接再启动 → 首拍命中即秒切，理由
         # 「（连续 N 秒）」把停机窗口也算进"连续"（复核探针实证）。
         self._cycle_trig_since = {}
@@ -3273,10 +3317,10 @@ class AutoController(object):
         [为什么不整体 stop/start] 停机会清累计运行时间、也会把相位打回
         idle；换相是**同一个运行过程内**换实例，累计要连续。
         [泵怎么办 2026-11-14 用户定案] 换相窗口里阀要走 ~9s 行程，泵不
-        一定该停 ⇒ 逐泵可配（见 `_apply_switch_policies`；策略取**目标
+        一定该停 → 逐泵可配（见 `_apply_switch_policies`；策略取**目标
         实例**——「进入本实例时泵怎么处理」）。
         [2026-11-26 实例化] 先把 `_cycle_stage_idx` 记到**目标实例**再
-        处置 ⇒ 策略/阀目标/泵参数读到的都是目标实例（同 mode 多实例时
+        处置 → 策略/阀目标/泵参数读到的都是目标实例（同 mode 多实例时
         按 mode id 找会拿错）。
         """
         stages = self._cycle_stages()
@@ -3300,10 +3344,10 @@ class AutoController(object):
         # 经 `_current_instance` 定位）；顺序沿用既有（先策略后阀相）。
         # [mode 必须同步切 2026-11-26 复核修复] 只记 `_cycle_stage_idx`
         # 还不够：`_cycle_stage_index()` 的状态下标要过「stages[idx].mode
-        # == self.mode」一致性检查，此刻 self.mode 还是**旧** mode ⇒ 检查
-        # 不过 ⇒ 回落「按 mode id 找首个匹配」⇒ 目标 mode 重复出现且目标
+        # == self.mode」一致性检查，此刻 self.mode 还是**旧** mode → 检查
+        # 不过 → 回落「按 mode id 找首个匹配」→ 目标 mode 重复出现且目标
         # 不是首个时，换相策略/devices 读到**同 mode 首个实例**（拿错实例
-        # ——carry/direct 的立即动作按错的 devices/策略执行）。⇒ 先把
+        # ——carry/direct 的立即动作按错的 devices/策略执行）。→ 先把
         # self.mode 也切到目标（_begin_mode_phase 本就会再设同一个值，
         # 无副作用），状态下标检查命中目标实例。
         self._cycle_stage_idx = idx
@@ -3321,7 +3365,7 @@ class AutoController(object):
 
     # ---- 换相策略（2026-11-14 用户定案；2026-11-26 读取源改实例）----
     def _switch_policy(self, mode, key):
-        """读某实例/模式某泵的换相策略（缺键/非法 ⇒ 缺省「先停再启」）。
+        """读某实例/模式某泵的换相策略（缺键/非法 → 缺省「先停再启」）。
 
         [2026-11-26 实例化] 组合模式读**目标实例**的策略（策略逐实例）；
         单模式/非循环路径仍读 auto.modes（`_mode_cfg_for` 已按此分账）。
@@ -3342,12 +3386,12 @@ class AutoController(object):
           direct     —— **直接切到当前模式的状态**：换相**立即**按新模式
                         的目标启停该泵（与阀门切换并行）。
         [为什么要逐泵一份] 现场诉求是「搅拌泵要保持运行，进水泵可以先停」
-        ——两个泵诉求不同 ⇒ 逐设备可配。
+        ——两个泵诉求不同 → 逐设备可配。
         [carry 的收尾] carry 且新模式**不选**该泵时，它在换相途中仍在转；
-        换相完成（泵相）必须把它停掉，否则会一直转 ⇒ 记进
+        换相完成（泵相）必须把它停掉，否则会一直转 → 记进
         `_carry_pending_stop`，由泵相收尾（见 `_step_pumps`）。
         [2026-11-26 实例化] devices/策略/转速/方向按**目标实例**
-        （`_cycle_switch` 已先把 `_cycle_stage_idx` 记到目标实例 ⇒
+        （`_cycle_switch` 已先把 `_cycle_stage_idx` 记到目标实例 →
         `_mode_cfg_for` 读到的就是它）。
         """
         cfg_new = self._mode_cfg_for(new_mode) or {}
@@ -3365,9 +3409,18 @@ class AutoController(object):
                 actions[dev_id] = "start" if want else "stop"
             else:
                 actions[dev_id] = "stop"
-            # [carry 收尾] 保持运行但新模式不要它 ⇒ 泵相必须停。
+            # [carry 收尾] 保持运行但新模式不要它 → 泵相必须停。
             if actions[dev_id] == "keep" and not want:
                 self._carry_pending_stop.add(dev_id)
+        # [加药搅拌泵 2026-12-07] 无独立策略键（本次口径只对 stirPump/
+        # inletPump 逐泵可配）：新模式**不选**它 = 泵相收尾必停（记进待停
+        # 集合，走既有的验收成功才清/失败重投/宽限中止机器——与 carry 泵
+        # 同一条收尾路径，见 `_step_pumps`）。选中它则泵相启动（见
+        # `_step_pumps` 的 dosingStirPump 钩子）。这里记完再走下面的
+        # "两泵都 keep 提前返回"——提前返回只跳过换相窗口的立即动作，
+        # 泵相收尾照常执行。
+        if "dosingStirPump" not in selected:
+            self._carry_pending_stop.add("dosingStirPump")
         self._log("自动循环：换相策略 搅拌泵=%s→%s 进水泵=%s→%s（目标模式[%s]）"
                   % (policies["stirPump"], actions["stirPump"],
                      policies["inletPump"], actions["inletPump"],
@@ -3381,6 +3434,10 @@ class AutoController(object):
                     await self._stop_pumps()
                 elif actions["inletPump"] == "start":
                     await self._start_inlet_pump()
+                # ---- 加药搅拌泵（2026-12-07）----
+                # 换相窗口内无立即动作：选中它的启动在泵相（stopRestart 同
+                # 口径）；不选它的停止走待停集合（上面已记），由泵相收尾
+                # 停——这样 carry 窗口（泵保持运行）的语义也不被破坏。
                 # ---- 搅拌泵（变频器）----
                 if actions["stirPump"] in ("stop", "start"):
                     vfd = self.ctx.vfd_snapshot()
@@ -3394,9 +3451,9 @@ class AutoController(object):
         try:
             # [get_running_loop 而不是 get_event_loop] get_event_loop 在
             # **没有运行中 loop** 的线程会**新建**一个 loop（3.12 起是
-            # 明确行为）⇒ 任务被投递到一个没人跑它的事件循环 ⇒ 退出时
+            # 明确行为）→ 任务被投递到一个没人跑它的事件循环 → 退出时
             # "Task was destroyed but it is pending" 噪音 + 动作丢失。
-            # 没有运行中的 loop ⇒ 本来就不该投递（换相同步入口不能 await）。
+            # 没有运行中的 loop → 本来就不该投递（换相同步入口不能 await）。
             loop = asyncio.get_running_loop()
         except RuntimeError:
             loop = None
@@ -3409,7 +3466,7 @@ class AutoController(object):
             self._log("自动循环：换相处置泵未投递（当前无运行中的事件循环）")
 
     # [旧的「换相一律停泵」实现 2026-11-14] 已被 `_apply_switch_policies`
-    # 取代（逐泵策略：先停再启 / 保持上一模式 / 直接切到当前模式）⇒ 删除，
+    # 取代（逐泵策略：先停再启 / 保持上一模式 / 直接切到当前模式）→ 删除，
     # 免得两套逻辑并存（新的策略在 carry/direct 下**不能**先停泵）。
 
     def _mode_name_of(self, mode):
@@ -3432,9 +3489,14 @@ class AutoController(object):
             return set()
 
     def _reg_pid_target(self, rid, cfgv, measured, now_ms):
-        """增量式安全的位置式 PID：返回 0~100 的开度目标（未限幅）。"""
+        """增量式安全的位置式 PID：返回 0~100 的开度目标（未限幅）。
+
+        [PID 全局化 2026-12-09] kp/ki/kd 改取全局一份（ctx.valve_pid）——
+        cfgv 只再供 AUTO_VC_FLOW_SET（工艺设定仍逐模式/逐实例）。
+        """
         st = self._reg_pid.get(rid)
-        ki = float(cfgv.get(proto.AUTO_VC_KI, 0.0))
+        pidv = self.ctx.valve_pid(rid)
+        ki = float(pidv.get(proto.AUTO_VC_KI, 0.0))
         fresh = st is None
         if fresh:
             # [初值=当前开度] 积分初值让输出从"当前已受理开度"起步，避免
@@ -3454,21 +3516,23 @@ class AutoController(object):
             # 抗积分饱和：积分项最多贡献 ±100% 开度（输出本身还要再夹
             # 0~100）。[2026-12-05 本机闭环实锅] 原 ±50 太紧：默认
             # kp=5/ki=1 时阀需要 60% 开度才能到设定流量，积分卡在 50%
-            # ⇒ 误差长期停在 0.5 m/h、永远"差一点"。
+            # → 误差长期停在 0.5 m/h、永远"差一点"。
             st["i"] = max(-100.0 / ki, min(100.0 / ki, st["i"]))
         else:
             st["i"] = 0.0
         deriv = 0.0 if st["prev_err"] is None             else (err - st["prev_err"]) / dt
         st["prev_err"] = err
-        out = (float(cfgv.get(proto.AUTO_VC_KP, 0.0)) * err
+        out = (float(pidv.get(proto.AUTO_VC_KP, 0.0)) * err
                + ki * st["i"]
-               + float(cfgv.get(proto.AUTO_VC_KD, 0.0)) * deriv)
+               + float(pidv.get(proto.AUTO_VC_KD, 0.0)) * deriv)
         return max(0.0, min(100.0, out))
 
     def _reg_log_cmd(self, rid, mode, target, cfgv, now_ms):
         if not self.ctx.throttle("reg_cmd_%s" % rid, 5000, now_ms):
             return
         name = self.REG_NAMES.get(rid, rid)
+        # [PID 全局化 2026-12-09] 日志里的 PID 三值与闭环同源（全局）。
+        pidv = self.ctx.valve_pid(rid)
         if mode == "close":
             self._log("调节阀[%s]：本模式未选中 → 关回 0%%" % name)
         elif mode == proto.AUTO_VC_MODE_FIXED:
@@ -3477,13 +3541,13 @@ class AutoController(object):
             self._log("调节阀[%s]：流量闭环 → %.1f%%（设定 %.2f，"
                       "PID %.1f/%.2f/%.1f）"
                       % (name, target, cfgv.get(proto.AUTO_VC_FLOW_SET, 0.0),
-                         cfgv.get(proto.AUTO_VC_KP, 0.0),
-                         cfgv.get(proto.AUTO_VC_KI, 0.0),
-                         cfgv.get(proto.AUTO_VC_KD, 0.0)))
+                         pidv.get(proto.AUTO_VC_KP, 0.0),
+                         pidv.get(proto.AUTO_VC_KI, 0.0),
+                         pidv.get(proto.AUTO_VC_KD, 0.0)))
 
     def _reg_log_hold(self, rid, now_ms):
         if self.ctx.throttle("reg_hold_%s" % rid, 10000, now_ms):
-            self._log("调节阀[%s]：流量读数不可用（离线/数据过期/面积未设），"
+            self._log("调节阀[%s]：流量读数不可用（离线/数据过期），"
                       "保持当前开度" % self.REG_NAMES.get(rid, rid))
 
     def _reg_log_fail(self, rid, err, now_ms):
@@ -3497,9 +3561,9 @@ class AutoController(object):
         [在哪跑] 泵相与运行相每拍调用；内部 AUTO_VC_TICK_MS 节流（执行器
         是慢设备，流量计 500ms 一拍，1s 一次足够）。未选中的阀在泵相/
         运行相统一关回（只在**本轮曾下发过**时发，避免动了无关设备）。
-        [读不到不动作] 流量计离线/数据过期/面积未设置 ⇒ 保持当前开度并
+        [读不到不动作] 流量计离线/数据过期 → 保持当前开度并
         限频记日志（不拿缺数据当 0 流量去猛开阀）。
-        [失败重试] 下发失败不更新 _reg_last ⇒ 下一拍按同一目标重发。
+        [失败重试] 下发失败不更新 _reg_last → 下一拍按同一目标重发。
         """
         if now_ms < self._reg_next_ms:
             return
@@ -3536,7 +3600,10 @@ class AutoController(object):
                                  float(cfgv.get(proto.AUTO_VC_OPEN_PCT,
                                                 proto.AUTO_VC_OPEN_PCT_DEF))))
             else:
-                measured = (self.ctx.flow_velocity_mh()
+                # [稳瞬时流量 2026-12-07] 进水阀闭环测量值 = 主流量计瞬时
+                # 流量（m³/h 原值），不再除面积换滤速 —— 闭环稳的是流量，
+                # 面积只服务滤速显示（flow_velocity_mh 保留给滤速显示）。
+                measured = (self.ctx.flow_instant()
                             if rid == "inletValve"
                             else self.ctx.dosing_flow_instant())
                 if measured is None:
@@ -3580,11 +3647,11 @@ class AutoController(object):
                     else self.ctx.close_valve(idx))
             self._track_phase_task(asyncio.ensure_future(
                 self._valve_cmd_done(idx, coro)))
-        # 2) 到位校验：任何一路判故障（阀层超时/互斥反馈）⇒ 立即中止；
-        #    还有没到位的 ⇒ 等下一拍，整体超过截止时刻 ⇒ 序列超时中止。
+        # 2) 到位校验：任何一路判故障（阀层超时/互斥反馈）→ 立即中止；
+        #    还有没到位的 → 等下一拍，整体超过截止时刻 → 序列超时中止。
         # [等待口径 2026-11-13 用户定案] 未选阀打到关闭状态**是要等待的**
         # （确保未参与生产的阀确实关回才开泵）——目标表含未选阀（关目标），
-        # 等待含未选阀。现场未接线的阀给不出关到位 ⇒ 超时报警=保护行为
+        # 等待含未选阀。现场未接线的阀给不出关到位 → 超时报警=保护行为
         # （要么接线、要么接受该时段的报警）。
         for idx, want in sorted(self._valve_targets.items()):
             state = self.ctx.valve_state(idx)
@@ -3619,12 +3686,12 @@ class AutoController(object):
 
     # ---- 泵相 ----
     def _step_pumps(self, now_ms):
-        """按配置下发泵启动；全部受理成功 ⇒ 进入运行相。
+        """按配置下发泵启动；全部受理成功 → 进入运行相。
 
         [失败先重试再中止 2026-11-13·对齐 C 端泵相宽限] 泵写路径的前置
         在线判定是单拍瞬时值（总线一轮停滞的抖动窗会把"可写"误报成
         "离线"）：首败起 PUMP_PHASE_GRACE_MS 宽限、留在泵相逐拍重投
-        （任务表置 None ⇒ 下一拍重建重发），过限仍失败才按与一次性失败
+        （任务表置 None → 下一拍重建重发），过限仍失败才按与一次性失败
         完全相同的文字/类别中止（中止文案报首败原因，与 C s_pumpFirstErr
         同口径——重试期间错误会刷，报第一因）。
         """
@@ -3649,17 +3716,24 @@ class AutoController(object):
                     self._start_stir(vfd, cfg_mode)))
             if "inletPump" in selected:
                 tasks.append(asyncio.ensure_future(self._start_inlet_pump()))
+            # [加药搅拌泵 2026-12-07] 照 inletPump（DO6 泵）先例：PumpBank
+            # index 1（DO10）IO 直控。选中才启动；**停止路径不用单独写**——
+            # _stop_pumps 遍历全 bank（急停/停止/换相收尾都经它），天然把
+            # 本泵一并关掉。
+            if "dosingStirPump" in selected:
+                tasks.append(asyncio.ensure_future(
+                    self._start_dosing_stir_pump()))
             # [换相策略收尾 2026-11-14] carry 的泵在换相途中仍在转，而新
-            # 模式**不选**它 ⇒ 这里（泵相＝换相完成）必须把它停掉，否则
+            # 模式**不选**它 → 这里（泵相＝换相完成）必须把它停掉，否则
             # 它会一直转（泵相只"启动选中的"，从不停"没选的"）。
             #
             # [待停集合只在成功后清 2026-11-16 审计] 原来建表后立刻把
-            # `_carry_pending_stop` 清空 ⇒ 收尾停泵一旦失败（总线抖动）进
-            # 宽限重投时集合已空 ⇒ 重投只重建"选中泵"的启动任务 ⇒ 那台
+            # `_carry_pending_stop` 清空 → 收尾停泵一旦失败（总线抖动）进
+            # 宽限重投时集合已空 → 重投只重建"选中泵"的启动任务 → 那台
             # carry 泵**永远没人停**（新模式没选它，运行相更不会停它）。
-            # ⇒ 集合保留到验收：全部成功（进运行相）才清；失败重投时
+            # → 集合保留到验收：全部成功（进运行相）才清；失败重投时
             #   这里的 for 会再次为仍在集合里的泵建停止任务（STOP 幂等，
-            #   重复下发无害）。宽限耗尽仍失败 ⇒ _abort_mode 中止（本来
+            #   重复下发无害）。宽限耗尽仍失败 → _abort_mode 中止（本来
             #   就该把"没停干净"当失败报出来）。
             for dev_id in sorted(self._carry_pending_stop):
                 if dev_id in selected:
@@ -3671,6 +3745,11 @@ class AutoController(object):
                             self._stop_stir(vfd)))
                 elif dev_id == "inletPump":
                     tasks.append(asyncio.ensure_future(self._stop_pumps_agg()))
+                # [加药搅拌泵 2026-12-07] 收尾单停（不 `_stop_pumps_agg`：
+                # 那会把全 bank 重停一遍——已选泵刚启动又被关掉）。
+                elif dev_id == "dosingStirPump":
+                    tasks.append(asyncio.ensure_future(
+                        self._stop_dosing_stir_pump()))
             # 配置至少有泵之外还可能有纯阀模式：无泵任务直接进运行相。
             self._pump_tasks = tasks
             if not tasks:
@@ -3690,7 +3769,7 @@ class AutoController(object):
             if not ok and not first_err:
                 first_err = err or "未知"
         if not first_err:
-            # 全部成功（含 carry 收尾停泵）⇒ 待停集合使命完成。
+            # 全部成功（含 carry 收尾停泵）→ 待停集合使命完成。
             self._carry_pending_stop = set()
             self._pump_deadline_ms = 0
             self._pump_first_err = ""
@@ -3705,7 +3784,7 @@ class AutoController(object):
                       % (self._mode_name(), first_err,
                          self.PUMP_PHASE_GRACE_MS / 1000.0))
         if now_ms <= self._pump_deadline_ms:
-            # 留在泵相：任务表置 None ⇒ 下一拍重建重发（含已受理的泵——
+            # 留在泵相：任务表置 None → 下一拍重建重发（含已受理的泵——
             # START 类命令幂等，重发无害；C 端只重投未受理项，效果一致）。
             self._pump_tasks = None
             return
@@ -3717,11 +3796,11 @@ class AutoController(object):
         """启动搅拌泵：按配置给定转速（rpm）与方向。返回 (ok, err)。
 
         [2026-11-25 逐模式加速度] 本模式配了 `stirAccelRpmS`（rpm/s）且
-        该泵**当前是停的** ⇒ 先把「额定转速/加速度」换算成变频器满量程
-        加速时间（0xF011，0.1s 定点）写下去，再发 START ⇒ 实际从 0 加到
+        该泵**当前是停的** → 先把「额定转速/加速度」换算成变频器满量程
+        加速时间（0xF011，0.1s 定点）写下去，再发 START → 实际从 0 加到
         设定转速约 `stirRpm / stirAccelRpmS` 秒。0 = 跟随变频器当前值。
         [运行中不写] 换相策略 carry/direct 可能让泵保持运行；真机参数
-        可能是 RunLocked，而且运行中改斜坡也不安全 ⇒ 只在停机启动时写。
+        可能是 RunLocked，而且运行中改斜坡也不安全 → 只在停机启动时写。
         [写失败不阻断启动] 参数锁/总线偶发不该让整条自动序列停掉；记日志
         后按变频器原加速时间启动（行为仍正确，只是斜坡不是用户设的值）。
         """
@@ -3753,7 +3832,7 @@ class AutoController(object):
                 if not ok:
                     self._log(
                         "自动模式[%s]：写搅拌加速时间失败（加速度 %.0f "
-                        "rpm/s ⇒ 满量程 %.2fs，%.1fs 到 %.0frpm）：%s；"
+                        "rpm/s → 满量程 %.2fs，%.1fs 到 %.0frpm）：%s；"
                         "按变频器原加速时间启动"
                         % (self._mode_name(), accel, full_scale_s,
                            rpm / accel, rpm, err))
@@ -3781,6 +3860,37 @@ class AutoController(object):
         except Exception as exc:                    # noqa: BLE001
             return False, str(exc)
 
+    async def _start_dosing_stir_pump(self):
+        """启动加药搅拌泵（PumpBank index 1，DO10，IO 直控无反馈）。
+
+        [照 inletPump 先例 2026-12-07] 与 `_start_inlet_pump` 同一套路：
+        命令即状态（泵没有反馈点，界面显示的是命令回显）。停止/急停/
+        换相收尾**不在此处理**——`_stop_pumps()` 遍历全 bank，天然把本泵
+        一并停掉（安全侧：宁可多停不停）。
+        """
+        bank = self.ctx.pump_bank()
+        if bank is None:
+            return False, "加药搅拌泵未装配"
+        try:
+            return await bank.set_pump(1, True)
+        except Exception as exc:                    # noqa: BLE001
+            return False, str(exc)
+
+    async def _stop_dosing_stir_pump(self):
+        """单停加药搅拌泵（只 index 1；泵相收尾的待停集合专用）。
+
+        [为什么不用 _stop_pumps_agg] 收尾时同拍可能刚启动了选中的泵——
+        全 bank 停会把刚启动的进水泵又关掉（自相矛盾）。这里只停自己。
+        普通停止/急停路径照旧走 `_stop_pumps()` 全停（安全侧多停）。
+        """
+        bank = self.ctx.pump_bank()
+        if bank is None:
+            return True, ""
+        try:
+            return await bank.set_pump(1, False)
+        except Exception as exc:                    # noqa: BLE001
+            return False, str(exc)
+
     # ---- 中止 ----
     def _abort_mode(self, now_ms, kind, text):
         """模式序列异常收场：报警 + 锁存 + 停控制器（**不动设备**）。
@@ -3792,13 +3902,13 @@ class AutoController(object):
         """
         self._fault_latched = True
         self._running = False
-        # [产量/清洗量累计 2026-12-01] 模式中止不走 stop() ⇒ 这里同样结算
+        # [产量/清洗量累计 2026-12-01] 模式中止不走 stop() → 这里同样结算
         # 统计段（幂等）。
         self._stat_leave()
         # [累计运行时长结算 2026-11-12] 模式中止（阀超时等）同样结束
         # "正在运行"这一段。
         self._settle_run_time()
-        # [粘性模式还原 2026-11-13·对齐 C] 中止的是组合模式 ⇒ self.mode 还原
+        # [粘性模式还原 2026-11-13·对齐 C] 中止的是组合模式 → self.mode 还原
         # 为 "auto"（复位后无 mode 再启动重进循环，与 C s_mode 口径一致）。
         was_cycle = (self._cycle_root == proto.AUTO_MODE_AUTO)
         self._clear_phase_state()
@@ -3835,7 +3945,7 @@ class AutoController(object):
             "mode": self.mode,
             "faultLatched": self._fault_latched,
             "estopLatched": self._estop_latched,
-            # [暂停态 2026-11-19] 停止＝暂停 ⇒ 状态里带上"暂停中"的记忆
+            # [暂停态 2026-11-19] 停止＝暂停 → 状态里带上"暂停中"的记忆
             # （模式/阶段/已用时长），诊断与测试都能看到。
             "paused": self._paused,
             "pauseRoot": self._pause_root,

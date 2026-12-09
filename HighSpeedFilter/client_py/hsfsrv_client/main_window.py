@@ -26,6 +26,17 @@ from .pages_web import WebSettingsPage
 from .widgets import ChromeFrame, NavPanel
 
 
+def _is_x11_platform():
+    """是否 X11 平台（电源确认弹窗据此加 X11BypassWindowManagerHint）。"""
+    app = QApplication.instance()
+    if app is None:
+        return False
+    try:
+        return str(app.platformName()).lower().startswith("xcb")
+    except Exception:                                  # noqa: BLE001
+        return False
+
+
 def _build_page(page_index, ctx):
     """页索引 → 页面实例（与 C 端 kHsfBuilders 表同序）。"""
     if page_index == reg.PAGE_HOME:
@@ -189,6 +200,34 @@ class MainWindow(QMainWindow):
             self.switchUserRequested.emit)
         self.status_bar.logoutRequested.connect(self.logoutRequested.emit)
 
+        # ---- 全屏看门狗（500ms 低频巡检）----
+        # [xfce4-panel 瞬时抬起 2026-12-07] 项目先例：相机悬浮卡
+        # （camera_popup.py:78-83）与软键盘（softkeyboard.py:472-482）都记着
+        # 同一件事——xfwm4 在 Tool 窗 map/重新排层时会把 xfce4-panel 抬到
+        # 全屏主窗之上；且面板的"全屏让位"是按**活动窗口**判的，焦点一离开
+        # 全屏主窗面板就露头。那些卡靠 X11BypassWindowManagerHint +
+        # WindowDoesNotAcceptFocus 从源头避免抢焦点，但仍有瞬时堆叠/焦点
+        # 被其它窗口短暂夺走（<1s）的窗口，本看门狗就是那道兜底。
+        # [手法沿用启动两拍] __main__.py:577-583 的 showFullScreen 之后用
+        # raise_ + activateWindow 抢前台（0ms/300ms 两拍）已验证有效；这里
+        # 把同三件套做成低频巡检：只在偏离全屏/前台时补一次，常态零动作。
+        # [sticky 武装] 进过全屏态才武装（_fs_guard_armed）：武装后全屏位
+        # 被 WM 清掉也照样恢复（否则位一清第一个判断就早退，永远救不回）。
+        # 解除武装只认**主动**退全屏的 showNormal() 调用（覆写见下）——
+        # 设置页「全屏开关」/「窗口尺寸应用」都走 win.showNormal()；
+        # WM 偷偷清位不经过它 → 照救。非全屏会话从没武装过 → 每拍第一个
+        # 判断就早退，零改 __main__.py。
+        # 不进 _refresh_current() 的 page.refresh() 链：那是 200ms 数据刷新，
+        # 看门狗与数据无关，独立定时器避免把窗口管理掺进页面刷新。
+        self._fs_guard_timer = QTimer(self)
+        self._fs_guard_timer.setInterval(500)
+        self._fs_guard_timer.timeout.connect(self._check_fullscreen_guard)
+        #: 本会话进过全屏态（sticky 武装位）；
+        #: 上次真正修复的时刻（单调毫秒）——日志只在修复发生时打、且限频。
+        self._fs_guard_armed = False
+        self._fs_guard_last_fix_ms = 0
+        self._fs_guard_timer.start()
+
         # ---- 周期刷新（200ms，驱动各页 refresh）----
         self._refresh_timer = QTimer(self)
         self._refresh_timer.setInterval(200)
@@ -290,8 +329,12 @@ class MainWindow(QMainWindow):
     #                            切页
     # ==================================================================
     # ---- 页面预热 ----
-    #: 预热顺序：常用页面先建（操作员最可能先点到的先备好）；
-    #: 最重的「远端设置」放最后（它的建页会把 UI 线程占最久）。
+    #: 预热顺序：常用页面先建（操作员最可能先点到的先备好）。
+    #: [2026-12-07 远端设置提前] 远端设置（页 14）是最重的一页（501 控件，
+    #: 首次点击要同步建页 → UI 线程占最久），原先排在末尾（第 13 位）→
+    #: 开局十几秒内点它仍会卡。现提到**前 3 位**：预热是 QTimer 分步后台
+    #: 建页（每页 1.5s），首页随窗构造即建、不走队列，故提前不会拖慢首页
+    #: 首屏；远端设置约 4.5s 内建好，之后切它走「已建=是」快路径。
     #:
     #: [2026-11-21 补相机页 17] 原清单 16 项**漏了页 17（相机）**——
     #: 而相机页恰是**最重的一页**（ES 解码线程 + 704² 帧缓冲 + 贴拍定时器）
@@ -303,7 +346,16 @@ class MainWindow(QMainWindow):
     #: 预热清单必须覆盖全部非主页页号，漏一页首次进入仍付全款。
     #: [2026-11-24 后台趋势采集] 5/6/18 三个趋势页提到最前（建好才开始
     #: 后台追点；原来 18 在末尾 ⇒ 开局二十多秒的流量曲线是空的）。
-    PREWARM_ORDER = (5, 6, 18, 9, 11, 10, 3, 7, 4, 13, 15, 16, 14, 1, 2, 8,
+    # [2026-12-09 用户「正在构建远端设置的时候还是卡住了」] 14（远端
+    # [远端设置（14）回第 1 位 2026-12-09 晚] panel 回原配置 autohide=0 后，
+    # 「点击时建页」的最大阻塞（这页 4.5~14.8s 同步构建）= xfce4-panel
+    # 「全屏窗在用」判决被打断 ⇒ 任务栏顶起（判据是 Qt 及时应答 X11
+    # 焦点/状态握手，见 pages_other._populate_if_changed 注释）。排最末
+    # （12-09 上午为保启动画面动画连续性的口径）意味着启动后头 ~40s 内
+    # 点远端设置都要整段阻塞——必须最先建。12-09 上午的顾虑（冻结
+    # splash 动画）由 _build_page_warm 的「正在构建：<页名>」分段回调
+    # 消化：splash 本来就为重页显示构建进度。
+    PREWARM_ORDER = (14, 5, 6, 18, 9, 11, 10, 3, 7, 4, 13, 15, 16, 1, 2, 8,
                      12, 17)
     #: 两次预热之间的间隔（毫秒）：给实时刷新留出事件循环。
     PREWARM_INTERVAL_MS = 1500
@@ -329,12 +381,46 @@ class MainWindow(QMainWindow):
             self._prewarm_timer.stop()
             return
         idx = self._prewarm_queue.pop(0)
+        self._build_page_warm(idx)
+        self._build_page_warm(idx)
+
+    def _build_page_warm(self, idx):
+        """建一页 + polish + 布局激活（**不切过去**），供后台/同步预热共用。
+
+        [建页前即时反馈] 大页（远端设置等）_build_page 是秒级同步阻塞：
+        期间事件循环死 ⇒ 启动画面冻结。建页前先把「正在构建：<页名>」
+        推给 splash 并 processEvents 强制上屏；建页结束轮询恢复。
+        """
         if idx in self.pages:
             return
+        _sp = getattr(self, "_splash", None)
+        if _sp is not None:
+            try:
+                _sp.note_building(reg.page_name(idx))
+            except Exception:                       # noqa: BLE001
+                pass
+        from PyQt5.QtWidgets import QApplication as _QA
+        try:
+            _QA.processEvents()
+        except Exception:                           # noqa: BLE001
+            pass
+        import time as _time
+        _t0 = _time.monotonic()
+        # [启动期细分进度 2026-12-09] 重页（远端设置）构造期分段回调：
+        # 把每段文案推到启动画面 stage 区（条值仍由 set_progress 单调推）。
+        # 构造完 finally 复位 None，避免后续页面生命周期误用。
+        _sp = getattr(self, "_splash", None)
+        _old_bp = self.ctx.build_progress
+        if _sp is not None:
+            self.ctx.build_progress = (
+                lambda label, sub=0, subtotal=0:
+                _sp.set_substage(label, sub, subtotal))
         try:
             page = _build_page(idx, self.ctx)
         except Exception:                           # noqa: BLE001
             return
+        finally:
+            self.ctx.build_progress = _old_bp
         self.pages[idx] = page
         self.stack.addWidget(page)
         try:
@@ -346,11 +432,56 @@ class MainWindow(QMainWindow):
             pass
         page._theme_gen = theme.generation()
         self._refresh_table_styles(page)
-        # [日志 2026-11-18] 预热进度写 stdout（板端 journald 可见）：
-        # 现场可据此判断「切页还卡不卡」= 预热有没有跑完。
-        print("[prewarm] 已预建页 %s（剩 %d 页）"
-              % (reg.page_name(idx), len(self._prewarm_queue)),
+        print("[prewarm] 已预建页 %s（耗时 %dms）"
+              % (reg.page_name(idx),
+                 int((_time.monotonic() - _t0) * 1000)),
               flush=True)
+
+    def _finish_prewarm_sync(self, splash):
+        """登录落定后**同步**建完全部页（启动期一次性付清建页成本）。
+
+        [为什么同步] 用户 2026-12-09 口径「所有界面都在启动画面中
+        加载完毕，保证进入后不会因加载再卡顿」⇒ 后台 1.5s/页的预热
+        改为启动画面期间一口气建完：每建一页推进度条 + processEvents
+        让进度上屏，用户在启动画面看到逐格推进；全部建完才收画面。
+        建完停掉后台预热定时器，避免重复建页。
+        """
+        from PyQt5.QtWidgets import QApplication as _QA
+        # 停掉后台分步预热（改为同步建），并取出待建队列
+        try:
+            self._prewarm_timer.stop()
+        except Exception:                           # noqa: BLE001
+            pass
+        pending = [i for i in self.PREWARM_ORDER if i not in self.pages]
+        total = max(1, len(pending))
+        try:
+            splash.set_prewarm_total(total)
+        except Exception:                           # noqa: BLE001
+            pass
+        for n, idx in enumerate(pending, 1):
+            try:
+                # [最后一页留格 2026-12-09 用户「进度直接到100等很久」]
+                # 最重页（远端设置 ~14.6s）在队列末尾：构造前**不**把条推
+                # 到 total，停在 total-1，让页内细分（set_substage）在这
+                # 一页的 100 小格里推进；构造完收尾才顶满 100%。
+                shown_page = (n - 1) if (n == total and total > 1) else n
+                if shown_page > 0:
+                    splash.set_progress(shown_page, total, reg.page_name(idx))
+                else:
+                    splash.set_substage(reg.page_name(idx))
+            except Exception:                       # noqa: BLE001
+                pass
+            try:
+                _QA.processEvents()
+            except Exception:                       # noqa: BLE001
+                pass
+            self._build_page_warm(idx)
+        self._prewarm_queue = []
+        try:
+            splash.set_progress(total, total, "就绪")
+            _QA.processEvents()
+        except Exception:                           # noqa: BLE001
+            pass
 
     def goto_page(self, page_index):
         if not 0 <= page_index < reg.PAGE_COUNT:
@@ -571,25 +702,124 @@ class MainWindow(QMainWindow):
         [为什么必须确认] 电源卡本身就是两个大按钮，误触一下就会真的关机/
         重启；现场设备正在运行时尤其危险。默认按钮放在「取消」，回车/ESC
         都不会误执行。
+
+        [任务栏唤起根治 2026-12-09] 原来是 QMessageBox 顶层对话框：它一
+        map + 抢焦点 ⇒ xfce4-panel 认为"全屏窗不在用"⇒ 抬起盖住客户端
+        （现场实锅：关机/重启二次确认弹窗唤起系统任务栏）。试过 bypass
+        WM + 不抢焦点仍不行（模态对话框要焦点、map 本身就触发 WM 重排层）。
+        改用**主窗内覆盖层**（parent=self 的子控件，不新建顶层 QWindow）：
+        不参与窗口管理器映射 ⇒ 不触发 panel 重排层；局部 QEventLoop 等按钮，
+        默认「取消」。这也符合项目铁律「不要新建顶层 QWindow」。
         """
+        from PyQt5.QtCore import Qt as _Qt, QEventLoop
+        from PyQt5.QtWidgets import (QFrame, QLabel, QPushButton,
+                                     QVBoxLayout, QHBoxLayout)
+
         label = "关机" if action == "shutdown" else "重启"
-        box = QMessageBox(self)
-        box.setIcon(QMessageBox.Warning)
-        box.setWindowTitle("%s确认" % label)
-        if action == "shutdown":
-            box.setText("确定关闭本机电源？")
-            box.setInformativeText(
-                "执行后当前会话立即中断，需现场重新上电才能恢复。")
-        else:
-            box.setText("确定重新启动本机？")
-            box.setInformativeText(
-                "执行后当前会话立即中断，设备重启期间无法操作。")
-        act_btn = box.addButton(label, QMessageBox.DestructiveRole)
-        cancel_btn = box.addButton("取消", QMessageBox.RejectRole)
-        box.setDefaultButton(cancel_btn)
-        box.setEscapeButton(cancel_btn)
-        box.exec_()
-        return box.clickedButton() is act_btn
+        question = ("确定关闭本机电源？" if action == "shutdown"
+                    else "确定重新启动本机？")
+        detail = ("执行后当前会话立即中断，需现场重新上电才能恢复。"
+                  if action == "shutdown"
+                  else "执行后当前会话立即中断，设备重启期间无法操作。")
+
+        result = [False]                    # 闭包回传：False=取消（安全默认）
+
+        # ---- 覆盖层：铺满主窗的半透明遮罩 + 居中确认卡片 ----
+        overlay = QWidget(self)
+        overlay.setGeometry(self.rect())
+        overlay.setAutoFillBackground(True)
+        pal = overlay.palette()
+        pal.setColor(overlay.backgroundRole(), _Qt.black)
+        overlay.setPalette(pal)
+        overlay.setWindowOpacity(0.55)
+        overlay.setFocusPolicy(_Qt.StrongFocus)   # 接收 ESC/回车（不碰 X 焦点）
+
+        card = QFrame(overlay)
+        card.setStyleSheet(
+            "QFrame { background: #FFFFFF; border: 1px solid #D0D5DD; "
+            "border-radius: 12px; }")
+        v = QVBoxLayout(card)
+        v.setContentsMargins(32, 28, 32, 24)
+        v.setSpacing(14)
+        title = QLabel("%s确认" % label, card)
+        title.setAlignment(_Qt.AlignHCenter)
+        title.setStyleSheet(
+            "QLabel { color: #1A1A1A; font-size: 22px; font-weight: bold; "
+            "background: transparent; }")
+        q = QLabel(question, card)
+        q.setAlignment(_Qt.AlignHCenter)
+        q.setStyleSheet("QLabel { color: #333; font-size: 17px; "
+                        "background: transparent; }")
+        d = QLabel(detail, card)
+        d.setAlignment(_Qt.AlignHCenter)
+        d.setWordWrap(True)
+        d.setStyleSheet("QLabel { color: #6B7280; font-size: 14px; "
+                        "background: transparent; }")
+        v.addWidget(title)
+        v.addWidget(q)
+        v.addWidget(d)
+
+        row = QHBoxLayout()
+        row.setSpacing(16)
+        act_btn = QPushButton(label, card)
+        cancel_btn = QPushButton("取消", card)
+        act_btn.setStyleSheet(
+            "QPushButton { background: #D32F2F; color: white; "
+            "border-radius: 8px; padding: 10px 28px; font-size: 16px; "
+            "font-weight: bold; }")
+        cancel_btn.setStyleSheet(
+            "QPushButton { background: #E5E7EB; color: #1F2937; "
+            "border-radius: 8px; padding: 10px 28px; font-size: 16px; }")
+        row.addStretch(1)
+        row.addWidget(cancel_btn)
+        row.addWidget(act_btn)
+        row.addStretch(1)
+        v.addLayout(row)
+
+        card.setFixedWidth(520)
+        card.move((overlay.width() - card.sizeHint().width()) // 2,
+                  (overlay.height() - card.sizeHint().height()) // 2)
+
+        loop = QEventLoop()
+
+        def _accept():
+            result[0] = True
+            loop.quit()
+
+        def _reject():
+            result[0] = False
+            loop.quit()
+
+        act_btn.clicked.connect(_accept)
+        cancel_btn.clicked.connect(_reject)
+
+        # 键盘守卫：ESC/回车一律取消（安全默认），用独立过滤器对象避免
+        # 污染主窗自己的 eventFilter（它管 resize/电源/软键盘）。
+        from PyQt5.QtCore import QObject, QEvent
+
+        class _KeyGuard(QObject):
+            def eventFilter(self, obj, event):
+                if event.type() == QEvent.KeyPress:
+                    if event.key() in (_Qt.Key_Escape, _Qt.Key_Return,
+                                       _Qt.Key_Enter):
+                        _reject()           # 默认取消：回车/ESC 都不误执行
+                        return True
+                return False
+
+        _guard = _KeyGuard()
+        overlay.installEventFilter(_guard)
+        card.installEventFilter(_guard)
+        overlay.raise_()
+        overlay.show()
+        from PyQt5.QtWidgets import QApplication as _QA
+        _QA.processEvents()
+        loop.exec_()
+        overlay.removeEventFilter(_guard)
+        card.removeEventFilter(_guard)
+        overlay.hide()
+        overlay.setParent(None)
+        overlay.deleteLater()
+        return result[0]
 
     def _on_power_action(self, action, confirm=True):
         """电源卡选了「关机/重启」⇒ 二次确认后转 native 桥。
@@ -788,6 +1018,11 @@ class MainWindow(QMainWindow):
         if self.pages.get(self.current) is not None:
             self._apply_topics()
         self.status_bar.set_message("已连接服务端")
+        # [进页首铺前置 2026-12-09] 预热建好远端设置页后替它拉一次配置，
+        # 把「第一次点击」的那次整树铺设挪进启动期（此时阻塞本被启动
+        # 流程容忍）——用户第一次点击即命中同文档跳过，全程不打断
+        # xfce4-panel 的全屏让位判决（细节见方法 docstring）。
+        self._prefetch_remote_cfg_when_built()
 
     def _on_disconnected(self, reason):
         self.status_bar.set_connection("未连接", ok=False)
@@ -796,9 +1031,186 @@ class MainWindow(QMainWindow):
         # 断线后清订阅记录（重连时重新订）。
         self.bridge.stop_refresh()
 
+    def _prefetch_remote_cfg_when_built(self):
+        """连接后等远端设置页建好（预热）就替它拉一次配置回显。
+
+        [为什么 2026-12-09] 进页首铺（同文档跳过建立前的那一次整树
+        setValue/行重建）在板端是数百毫秒 UI 阻塞——留在用户**第一次
+        点击远端设置**时发生，就会打断 xfce4-panel 的「全屏窗在用」
+        判决 ⇒ 任务栏顶起（autohide=0 原配置下的唯一残余阻塞点）。
+        这里在连接建立后轮询等预热把页建好（重页排预热第 1 位，秒级
+        就绪），即拉 0x0116 一次——铺设发生在启动期（阻塞本被启动流程
+        容忍），此后第一次点击即命中 _populate_if_changed 同文档跳过。
+        预热「不取数」的口径不受影响（取数由连接层发起，预热本身照旧）；
+        页始终没建（离屏回归/离线会话）轮询 120s 自行放弃。
+        """
+        if getattr(self, "_prefetch_cfg_timer", None) is not None:
+            return
+        from . import pages_registry as _reg
+        timer = QTimer(self)
+        timer.setInterval(500)
+        state = {"tries": 0}
+
+        def _tick():
+            page = self.pages.get(_reg.PAGE_SETTINGS_REMOTE)
+            if page is not None:
+                timer.stop()
+                self._prefetch_cfg_timer = None
+                try:
+                    page._fetch_config(silent=True)
+                except Exception:                   # noqa: BLE001
+                    pass
+                return
+            state["tries"] += 1
+            if state["tries"] > 240:
+                timer.stop()
+                self._prefetch_cfg_timer = None
+
+        timer.timeout.connect(_tick)
+        self._prefetch_cfg_timer = timer
+        timer.start()
+
     # ==================================================================
     #                        窗口尺寸/形态
     # ==================================================================
+    #: 看门狗修复日志的最小间隔（毫秒）——修复才打、且限频，不每 500ms 刷屏。
+    FS_GUARD_LOG_INTERVAL_MS = 10000
+
+    def _check_fullscreen_guard(self):
+        """低频看门狗：全屏会话里偏离全屏/前台就补一次（常态零动作）。
+
+        [只认全屏会话 + sticky 武装] 用 `windowState()` 自判（零改
+        __main__.py）：进过全屏态（__main__.py:570 启动那次，或设置页
+        开全屏）即武装；武装后**全屏位被 WM/面板清掉**也照样恢复（只认
+        全屏位的话，位一清第一个判断就早退，永远救不回）。解除武装只认
+        **主动**退全屏的 showNormal() 调用（覆写见下）——设置页两条
+        退全屏路径都走它；WM 偷偷清位不经过 showNormal → 照救不误。
+        非全屏会话从没武装过 → 每拍第一个判断就早退，零介入。
+
+        [同值早退] 状态正常（active 且全屏）什么都不做：不 showFullScreen
+        、不 raise_、不 activateWindow —— 看门狗自己绝不能成为抖动源。
+
+        [xfce4-panel 让位先例] camera_popup.py:78-83 / softkeyboard.py:472-482
+        已验证 xfce4-panel 按"活动窗口"判断全屏让位、xfwm4 重排层会把面板
+        抬到全屏窗之上；__main__.py:577-583 启动两拍的
+        showFullScreen + raise_ + activateWindow 是本项目验证过的抢前台手法，
+        这里对瞬时（<1s）失位做同样的补救。
+        """
+        if self.windowState() & Qt.WindowFullScreen:
+            self._fs_guard_armed = True
+        elif not self._fs_guard_armed:
+            # 从没进过全屏（离屏回归/窗口模式会话）→ 永久零介入。
+            # （武装另有 showFullScreen() 覆写同步置位：防「进全屏后、
+            #  第一拍巡检前」的窗口期——面板恰在那 <500ms 里抬起，也能救。）
+            return
+        # ---- 以下为武装中：正常态早退 / 失位才救 ----
+        if not self.isVisible():
+            # 隐藏窗不救（避免把隐藏/最小化的窗强行顶回来）。
+            return
+        # [模态对话框在用时绝不抢] 退出登录→重弹登录窗（login.py
+        # setModal(True)）发生在全屏会话里：此刻**登录窗是活动窗口**，
+        # 主窗 isActiveWindow() 为 False 是**正常的**——看门狗若照常
+        # activateWindow() 主窗，会每 500ms 把焦点从登录框抢走，口令
+        # 根本没法输。QMessageBox 等应用模态同理。
+        app = QApplication.instance()
+        if app is not None and app.activeModalWidget() is not None:
+            return
+        # 同值早退：active 且全屏 = 状态正常，零动作。
+        if self.isActiveWindow() and (self.windowState()
+                                      & Qt.WindowFullScreen):
+            return
+        try:
+            self.showFullScreen()
+            self.raise_()
+            self.activateWindow()
+        except Exception:                              # noqa: BLE001
+            return
+        # 只在真正修复发生时打一条，且限频（面板反复抬起也不刷日志）。
+        now = self._fs_guard_mono_ms()
+        if now - self._fs_guard_last_fix_ms >= self.FS_GUARD_LOG_INTERVAL_MS:
+            self._fs_guard_last_fix_ms = now
+            print("[fullscreen-guard] 检测到全屏/前台失位，已恢复"
+                  "（showFullScreen + raise_ + activateWindow）")
+
+    def showFullScreen(self):
+        """进入全屏：同步武装看门狗（tick 巡检也认全屏位，双保险）。
+
+        [为什么同步置位] 武装若只靠 tick 巡检，启动 showFullScreen 与
+        第一拍（500ms 后）之间有个窗口期——xfwm4/面板恰在这 <500ms 里
+        重新排层把全屏位清掉的话，巡检因「未武装」早退，永远救不回。
+        调用点（__main__.py:570 启动、设置页两处）与本覆写同步武装。
+
+        [置顶 hint 2026-12-07 第二发] 板上 xprop 实测：远端设置页显示期间
+        任务栏闪现，但主窗 `_NET_WM_STATE_FULLSCREEN` **全程未丢**、看门狗
+        全程只有启动后 1 条修复记录 ⇒ 闪的不是「主窗失位」（看门狗修的病
+        不存在），而是板上 3 个 xfce4-panel 实例（STICKY 层）在页面滚动/
+        重绘时**自己抬到全屏窗之上**（panel 按「活动窗口」自判让位，滚动手
+        势/200ms 刷新的密集 X11 事件激惹它）。看门狗只能等主窗真丢状态才
+        动作，对 panel 自抬无能为力 ⇒ 常驻 `WindowStaysOnTopHint` 把主窗
+        钉在 panel 层之上（panel 的 STICKY 层压不过置顶），一次性根治；
+        用户主动退全屏（showNormal）时同步摘除，不影响窗口模式。
+        """
+        self._fs_guard_armed = True
+        # 置顶常驻：flags 合并保留既有位（frameless 等）。
+        # [启动带框残影 2026-12-08 实锅] Qt 规定：窗口 **visible 状态下**
+        # setWindowFlags 会先 hide() 再重映射 ⇒ 板端启动时序 win.show() 之
+        # 后（探测登录路径 show 全屏）再走到这里，xfwm4 短暂映射出**带标题
+        # 栏的普通窗口帧**叠在启动 splash 上（X11 无合成器不清残影，用户
+        # 截图实锤）。修法：已带置顶位就**跳过 setWindowFlags**（二次设置
+        # 即使同值也会触发重建）；首次置顶交给 __main__.py 在 show 之前
+        # 做（未映射窗口改 flags 零成本零闪烁）。
+        if not (self.windowFlags() & Qt.WindowStaysOnTopHint):
+            self.setWindowFlags(self.windowFlags() | Qt.WindowStaysOnTopHint)
+        QMainWindow.showFullScreen(self)
+        # [任务栏闪根治 2026-12-09] 把主窗 X 窗口类型钉成 DOCK（与 xfce4-panel
+        # 同层）——否则 panel 自抬时 DOCK 层瞬间越过 NORMAL 全屏主窗 ⇒ 闪。
+        # 延迟一拍等 fullscreen 状态提交完再改类型，避免同帧竞争。
+        # [2026-12-09 晚停用] 用户拍板回原配置（panel autohide=0 常显）：
+        # DOCK 钉类型与「模式 2 只认指针」的前提绑死，而真根因是远端设置
+        # 页进页 populate 阻塞（已由 _populate_if_changed 拆除，见
+        # pages_other.py）⇒ 不再钉 DOCK，主窗保持 NORMAL 类型。需要时
+        # 手动调 self._apply_dock_window_type()（x11_window_type.py 仍在）。
+        # from PyQt5.QtCore import QTimer as _QTimer
+        # _QTimer.singleShot(0, self._apply_dock_window_type)
+
+    def _apply_dock_window_type(self):
+        """X11：把主窗类型设成 DOCK（防 xfce4-panel 自抬闪现）；非 X11 静默。"""
+        try:
+            from . import x11_window_type as _xwt
+            _xwt.set_dock(int(self.winId()))
+        except Exception:                              # noqa: BLE001
+            pass
+
+    def showNormal(self):
+        """主动退全屏：解除看门狗武装（用户意愿的**唯一**合法信号）。
+
+        设置页「全屏开关」与「窗口尺寸应用」两条退全屏路径都调
+        win.showNormal()（pages_other.py:7678 / :8499）→ 在这里解除
+        武装，用户就能正常回窗口模式；WM/面板偷清全屏位不经过本方法
+        → 武装保持，看门狗照救。
+
+        [置顶同步摘除 2026-12-07] showFullScreen 里合并的
+        WindowStaysOnTopHint 在这里清除——窗口模式下主窗不该压住其它
+        程序的窗（置顶只服务全屏遮挡 panel 一个目的）。
+        """
+        self._fs_guard_armed = False
+        self.setWindowFlags(self.windowFlags()
+                            & ~Qt.WindowStaysOnTopHint)
+        QMainWindow.showNormal(self)
+        # [任务栏闪根治 2026-12-09] 退全屏恢复了 DOCK 类型，窗口模式下还原
+        # NORMAL（不该让普通窗待在 panel 层）。
+        try:
+            from . import x11_window_type as _xwt
+            _xwt.set_normal(int(self.winId()))
+        except Exception:                              # noqa: BLE001
+            pass
+
+    @staticmethod
+    def _fs_guard_mono_ms():
+        """单调毫秒（修复日志限频用；墙钟被改不影响限频判定）。"""
+        import time as _time
+        return int(_time.monotonic() * 1000)
+
     def set_compact_override(self, force):
         """强制紧凑模式（本地设置「紧凑模式」勾选；None=恢复按窗宽自动）。
 

@@ -188,6 +188,67 @@ bool XPlatformGraphicsDriver_createVulkanWindowSurface(void* instance,
     return true;
 }
 
+bool XPlatformGraphicsDriver_windowOnVirtualDisplay(XWindow* window)
+{
+    /* [2026-12-08 拖动黑闪] 判窗口所在显示器的适配器是否为间接显示
+       驱动（OrayIdd 向日葵 / RDP / IDD 家族）。监视器条目的 DeviceString
+       更常带驱动名（Idd 家族在此），适配器条目兜底一并检查；关键字
+       小写匹配 idd/indirect/rdp/virtual。物理 GPU 适配器（Intel/NVIDIA/
+       AMD 主流命名）不含这些子串。 */
+    HWND windowHandle;
+    HMONITOR monitor;
+    MONITORINFOEXW monitorInfo;
+    DISPLAY_DEVICEW adapter;
+    DISPLAY_DEVICEW monitorDevice;
+    DWORD adapterIndex = 0;
+    wchar_t lower[128];
+    size_t i;
+    if (!window) return false;
+    windowHandle = (HWND)(uintptr_t)XWindow_winId(window);
+    if (!windowHandle || !IsWindow(windowHandle)) return false;
+    monitor = MonitorFromWindow(windowHandle, MONITOR_DEFAULTTONEAREST);
+    if (!monitor) return false;
+    memset(&monitorInfo, 0, sizeof(monitorInfo));
+    monitorInfo.cbSize = sizeof(monitorInfo);
+    if (!GetMonitorInfoW(monitor, (MONITORINFO*)&monitorInfo)) return false;
+    memset(&adapter, 0, sizeof(adapter));
+    adapter.cb = sizeof(adapter);
+    while (EnumDisplayDevicesW(NULL, adapterIndex, &adapter, 0))
+    {
+        if (lstrcmpiW(adapter.DeviceName, monitorInfo.szDevice) == 0)
+        {
+            memset(&monitorDevice, 0, sizeof(monitorDevice));
+            monitorDevice.cb = sizeof(monitorDevice);
+            if (EnumDisplayDevicesW(adapter.DeviceName, 0, &monitorDevice, 0))
+            {
+                for (i = 0; monitorDevice.DeviceString[i] != 0 && i < 127; ++i)
+                {
+                    wchar_t c = monitorDevice.DeviceString[i];
+                    lower[i] = (c >= L'A' && c <= L'Z') ? c + 32 : c;
+                }
+                lower[i] = 0;
+                if (wcsstr(lower, L"idd") || wcsstr(lower, L"indirect") ||
+                    wcsstr(lower, L"rdp") || wcsstr(lower, L"virtual"))
+                    return true;
+            }
+            for (i = 0; adapter.DeviceString[i] != 0 && i < 127; ++i)
+            {
+                wchar_t c = adapter.DeviceString[i];
+                lower[i] = (c >= L'A' && c <= L'Z') ? c + 32 : c;
+            }
+            lower[i] = 0;
+            if (wcsstr(lower, L"idd") || wcsstr(lower, L"indirect") ||
+                wcsstr(lower, L"rdp") || wcsstr(lower, L"virtual"))
+                return true;
+            return false;
+        }
+        memset(&adapter, 0, sizeof(adapter));
+        adapter.cb = sizeof(adapter);
+        adapterIndex += 1;
+    }
+    return false;
+}
+
 void XPlatformGraphicsDriver_destroyVulkanWindowSurface(void* instance,
                                                         void* surface)
 {

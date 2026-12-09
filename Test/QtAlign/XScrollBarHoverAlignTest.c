@@ -1791,4 +1791,85 @@ XQ_TEST(XScrollBar, flashExpiresInRealLoop)
     XClassDelete((XClass*)style);
 }
 
+/** @brief H6：滚到最大/最小时滑块必须完整留在滑轨内（不得消失）。
+ *  @details 现场截图：滚动到底时滑块整块不见——绘制层 xcs_drawScrollBar
+ *           曾用整条 contentLen 算 handlePos/travel，但滑块画在扣除两端
+ *           按钮后的 groove 内 ⇒ 最大位置滑块被推到 groove 之外。
+ *           修法：绘制层与 subControlRect/框架 xsb_handlePos 同口径——
+ *           sliderLen = 内容 - 2*按钮，travel = sliderLen - handleLen，
+ *           handlePos 在滑轨内解析。本锁对 value=min/mid/max 分别取
+ *           subControlRect(Slider) 与 Groove，断言 slider ⊆ groove 且
+ *           slider 长度 ≥ 样式最小滑块长度（PM_ScrollBarSliderMin）。
+ *           绘制几何与命中几何共用同款 option 公式，命中锁死即绘制锁死。 */
+XQ_TEST(XScrollBar, thumbNeverDisappearsAtExtremes)
+{
+    XWidget* host;
+    XScrollBar* sb;
+    XRect groove;
+    XRect slider;
+    XStyleOption opt;
+    int minLen;
+    int btn;
+    int val;
+    int extent;
+
+    host = XWidget_create(NULL, 0);
+    XQ_REQUIRE(host != NULL);
+    XWidget_resize(host, 20, 200);
+    sb = XScrollBar_create(host, 0);
+    XQ_REQUIRE(sb != NULL);
+    XWidget_setGeometry((XWidget*)sb, 0, 0, 20, 200);
+    XWidget_show((XWidget*)host);
+    XScrollBar_setRange(sb, 0, 100);
+    XScrollBar_setPageStep(sb, 20);
+
+    XStyleOption_init(&opt, XStyleCC_ScrollBar);
+    opt.m_rect = XWidget_rect((const XWidget*)sb);
+    opt.m_horizontal = 0;
+    opt.m_state = XStyleState_Enabled;
+    opt.m_sliderMin = 0;
+    opt.m_sliderMax = 100;
+    opt.m_sliderPageStep = 20;
+    opt.m_sliderPositionSet = 1;
+    opt.m_scrollSubLine = XScrollBar_showButtons(sb) ? 1 : 0;
+    opt.m_scrollAddLine = XScrollBar_showButtons(sb) ? 1 : 0;
+    groove = XStyle_subControlRect_base(XWidget_style((const XWidget*)sb),
+                                        XStyleCC_ScrollBar, &opt,
+                                        XStyleSC_ScrollBarGroove,
+                                        (const XWidget*)sb);
+    extent = XStyle_pixelMetric_base(XWidget_style((const XWidget*)sb),
+                                     XStylePM_ScrollBarExtent, &opt);
+    minLen = XStyle_pixelMetric_base(XWidget_style((const XWidget*)sb),
+                                     XStylePM_ScrollBarSliderMin, &opt);
+    btn = extent > 0 ? extent : 16;
+    XQ_CHECK_MSG(groove.height > 0, "groove 应为正高（实得 %d）",
+                 groove.height);
+    XQ_CHECK_MSG(groove.y >= btn - 1,
+                 "groove 起点应在按钮之后（groove.y=%d btn=%d）",
+                 groove.y, btn);
+
+    /* min / mid / max 三处：滑块完整落在 groove 内且不小于最小长度。 */
+    for (val = 0; val <= 100; val += 50) {
+        XScrollBar_setValue(sb, val);
+        opt.m_sliderPosition = XAbstractSlider_sliderPosition(
+            (const XAbstractSlider*)sb);
+        slider = XStyle_subControlRect_base(XWidget_style((const XWidget*)sb),
+                                            XStyleCC_ScrollBar, &opt,
+                                            XStyleSC_ScrollBarSlider,
+                                            (const XWidget*)sb);
+        XQ_CHECK_MSG(slider.height >= minLen,
+                     "value=%d 滑块长 %d < 最小 %d", val,
+                     slider.height, minLen);
+        XQ_CHECK_MSG(slider.y >= groove.y,
+                     "value=%d 滑块顶 %d 越过 groove 顶 %d", val,
+                     slider.y, groove.y);
+        XQ_CHECK_MSG(slider.y + slider.height <= groove.y + groove.height,
+                     "value=%d 滑块底 %d 越过 groove 底 %d（滑块消失）", val,
+                     slider.y + slider.height, groove.y + groove.height);
+    }
+
+    XClassDelete((XClass*)sb);
+    XClassDelete((XClass*)host);
+}
+
 #endif /* XGUI_ON && XWIDGET_ON && XABSTRACTSLIDER_ON && XSCROLLBAR_ON */

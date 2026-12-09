@@ -976,7 +976,7 @@ class TestValveBank(unittest.TestCase):
         def __init__(self):
             self.writes = []
 
-        async def write_single(self, fc, addr, value):
+        async def write_single(self, fc, addr, value, **kw):
             self.writes.append((fc, addr, value))
             return True
 
@@ -1569,7 +1569,7 @@ class TestValveRepeatCommand(unittest.TestCase):
         def __init__(self):
             self.writes = []
 
-        async def write_single(self, fc, addr, value):
+        async def write_single(self, fc, addr, value, **kw):
             self.writes.append((fc, addr, value))
             return True
 
@@ -2629,7 +2629,7 @@ class TestTransientFailureTolerance(unittest.TestCase):
             self.n = 0
             self.fail_every = fail_every
 
-        async def read(self, fc, addr, count, unit=None):
+        async def read(self, fc, addr, count, unit=None, priority=False):
             self.n += 1
             # fail_at 里的第 n 次读失败，其余正常（便于精确构造"偶发一次"）
             if self.n > 1 and (self.n - 2) % self.fail_every == 0:

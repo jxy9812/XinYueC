@@ -640,6 +640,9 @@ def nested_compare(name, c_doc, p_doc):
                         "press1HighStop",
                         "press2HighEnabled", "press2HighLimitMpa",
                         "press2HighStop"},
+            # [PID 全局化 2026-12-09] 全局调节阀 PID 子节 PY 先行（C 端
+            # 本批不同步）⇒ 同 collect/protect 的 PY-only 白名单口径。
+            "auto": {proto.AUTO_PID_KEY},
         }.get(section, set())
         _c_only = (set(c_sub or {}) - set(p_sub or {})) if ok else set()
         _py_only_k = (set(p_sub or {}) - set(c_sub or {})) if ok else set()

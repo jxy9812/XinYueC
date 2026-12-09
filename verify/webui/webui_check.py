@@ -1927,6 +1927,34 @@ def sec_valve_pump(ctx):
         check("进水泵停止后输出 on=false 且 DO6 位=0",
               off is True and do6b is True, "on=%r do6=%r" % (off, do6b))
 
+        # ---- [2026-12-07 加药搅拌泵] index 1 = DO10（数字量模块 16 点里
+        # 唯一空闲的 DO；DI10/11 是阀6 反馈、与 DO 不同侧）。服务端
+        # HSF_PUMP_COUNT=2、cfg pumps.items[1]=加药搅拌泵/DO10。与进水泵
+        # 同款：启停 ok → 输出位回读 → 停止还原（输出点无反馈，判据是 DO 位）。
+        status, _h, doc = ctx.post("/api/pump/control",
+                                   {"index": 1, "on": True}, token=tok)
+        ok2 = status == 200 and (doc or {}).get("ok") is True
+        check("加药搅拌泵启动（index 1）ok=true", ok2,
+              "status=%s doc=%s" % (status, str(doc)[:200]))
+        on2 = ctx.poll(lambda: ctx.pump_on(tok, 1) is True, 6,
+                       label="加药搅拌泵输出")
+        do10 = ctx.poll(lambda: ctx.digital_do_bit(tok, 0, 10) is True, 6,
+                        label="DO10 位")
+        check("加药搅拌泵启动后输出 on=true 且 DO10 位=1",
+              on2 is True and do10 is True, "on=%r do10=%r" % (on2, do10))
+        status, _h, doc = ctx.post("/api/pump/control",
+                                   {"index": 1, "on": False}, token=tok)
+        check("加药搅拌泵停止（index 1）ok=true",
+              status == 200 and (doc or {}).get("ok") is True,
+              "status=%s doc=%s" % (status, str(doc)[:200]))
+        off2 = ctx.poll(lambda: ctx.pump_on(tok, 1) is False, 6,
+                        label="加药搅拌泵输出")
+        do10b = ctx.poll(lambda: ctx.digital_do_bit(tok, 0, 10) is False, 6,
+                         label="DO10 位")
+        check("加药搅拌泵停止后输出 on=false 且 DO10 位=0",
+              off2 is True and do10b is True, "on=%r do10=%r"
+              % (off2, do10b))
+
 
 def _webui_smart_valve_units():
     """进程内单元验证：webui 的 proto/model/hub 三件套的智能执行器接线。
@@ -3122,6 +3150,20 @@ def sec_config(ctx):
               and cy2.get("backwashMinutes") == 10,
               "storage=%s cycle=%s" % (st2.get("historyTrigger"),
                                        str(cy2)[:120]))
+        # [PID 全局化 2026-12-09] SET 的阀配置拒未知阀键（fail-closed：
+        # 拼错阀 id 不能静默存不上；模式级 valveControl 的既有闸——前端
+        # 删模式级 PID 输入后仍锁这条服务端口径）。
+        status, _h, doc = ctx.post(
+            "/api/config",
+            {"section": "auto",
+             "modes": {"produce": {"valveControl": {
+                 "badValve": {"kp": 1, "ki": 1, "kd": 1}}}}},
+            token=tok)
+        check("SET auto.modes.*.valveControl 未知阀键显式拒"
+              "（ok=false + err 含「未知调节阀」）",
+              status == 200 and (doc or {}).get("ok") is False
+              and "未知调节阀" in str((doc or {}).get("err") or ""),
+              "status=%s doc=%s" % (status, str(doc)[:200]))
 
         # ---- 局部应答不冲刷：login 节 SET 的应答只带 login 节 ----
         status, _h, cfg2 = ctx.get("/api/config", token=tok)
@@ -3704,7 +3746,10 @@ def sec_smart_valve_config(ctx):
               and "轮询周期（200~60000ms）" in src
               # [采集连接参数 2026-12-04] 逐台行加三格（串口/波特率/站号）⇒
               # 同批进权限置灰名单（原先只 cb/spin）。
-              and "cfgControls.push(cb, spin, w1, w2, w3);" in seg_sv_collect
+              # [随串口设置区改造 2026-12-07] 波特率列取消（同口同波特率是
+              # 485 物理约束，波特率在「串口设置」小节按口设）⇒ 逐台行两格
+              # （串口/站号），置灰名单 cb/spin/w1/w3。
+              and "cfgControls.push(cb, spin, w1, w3);" in seg_sv_collect
               and "grid.appendChild(root);" in seg_sv_collect, "")
         seg_collect_apply2 = _seg(src, "async function applyCollect(parts) {",
                                   "async function applyStorage() {")
@@ -3978,9 +4023,12 @@ def sec_dosing(ctx):
         # ---- ① 前端静态接线（读源码；JS 改动 API 级检查看不到） ----
         pages_dir = os.path.join(WEBUI_DIR, "hsfweb", "static", "js")
         srcs = {}
+        # [2026-12-07 加药搅拌泵] 补读 page00_home.js（首页加药卡新增泵
+        # 状态行 items[1]，见下面两条静态检查）。
         for tag, rel in (("p18", "pages/page18_flow.js"),
                          ("p07", "pages/page07.js"),
                          ("p14", "pages/page14_remote.js"),
+                         ("p00", "pages/page00_home.js"),
                          ("api", "api.js"),
                          ("store", "store.js")):
             try:
@@ -4017,6 +4065,38 @@ def sec_dosing(ctx):
               "HSF.api.dosingFlowSnapshot()" in p18, "")
         check("page18 接线：离线/停用 --（usable 门 + 已停用徽标）",
               "已停用" in p18 and "st.fresh && st.online" in p18, "")
+        # ---- [2026-12-07 泵两台] 首页加药卡泵状态行 + 页 18 泵控制两台 ----
+        # 首页：doseCard 加「加药搅拌泵」状态行，数据源 = store 的 pump
+        # 文档 items[1]（index 0=进水泵 DO6 走浊度卡的 refreshTurbPump、
+        # index 1=加药搅拌泵 DO10 走本行）；count<2 显示「--」不编造。
+        p00 = srcs["p00"]
+        check("page00 接线：加药卡加药搅拌泵状态行（dosePump + items[1] +"
+              " refreshDosePump）",
+              "var dosePump = doseRow(\"加药搅拌泵\"" in p00
+              and "function refreshDosePump(" in p00
+              and "(pump.items || [])[1]" in p00
+              and "refreshDosePump()" in p00,
+              "dosePump=%s refreshDosePump=%s items[1]=%s"
+              % ("var dosePump = doseRow(\"加药搅拌泵\"" in p00,
+                 "function refreshDosePump(" in p00,
+                 "(pump.items || [])[1]" in p00))
+        # count<2（老服务端只装进水泵）⇒ 「--」，且 on 才「运行中」。
+        check("page00 接线：泵行 count<2 显示 --（不编造）+ 运行中/已停止"
+              "两态文案",
+              "(pump.count || 0) > 1" in p00
+              and "● 运行中" in p00 and "○ 已停止" in p00,
+              "count>1=%s" % ("(pump.count || 0) > 1" in p00))
+        # 页 18：泵控制不再硬编码 index 0 —— 两台各一组（0x0114 带 index）。
+        check("page18 接线：泵卡支持两台（pumpGroups 逐台 + 控制载荷带"
+              " index）",
+              "var pumpGroups = PUMP_SLOTS.map" in p18
+              and "{ index: index, on: !!wantOn }" in p18
+              and "items[g.index]" in p18,
+              "pumpGroups=%s index载荷=%s 逐台回显=%s"
+              % ("var pumpGroups = PUMP_SLOTS.map" in p18,
+                 "{ index: index, on: !!wantOn }" in p18,
+                 "items[g.index]" in p18))
+        # page07/page14 既有接线检查（原样保留）。
         check("page07 接线：加药调节阀区块 + dosingvalve 事件订阅",
               "makeDosingCard" in p07
               and 'store.on("dosingvalve"' in p07, "")
@@ -4361,6 +4441,10 @@ def sec_device_guard_config(ctx):
             return text[i:j] if j >= 0 else ""
 
         seg_collect_rows = _seg(src, "var COLLECT_ROWS = [", "];")
+        # [随串口设置区改造 2026-12-07] 提前取出采集卡应用段——上面的连接
+        # 静态接线断言要验「485 行波特率 = baudForPort(所选口)」。
+        seg_collect_apply = _seg(src, "async function applyCollect(parts) {",
+                                 "async function applyStorage() {")
         # [2026-12-03 重排·逐字执行] 四个非 485 行删除（服务端键保留，
         # 仅界面不再提供）；主表 7 行（周期列全有值，无 null 占位）。
         gone_rows = (("电动球阀组", "valvesEnabled"), ("进水泵", "pumpEnabled"),
@@ -4383,9 +4467,16 @@ def sec_device_guard_config(ctx):
         # 波特率，tcp 设备设置 ip 地址和端口」+「串口和波特率用下拉框更合适
         # 吧」+「485 站号设置没添加吗」⇒ 每行第 5 位连接定义（含站号键）+
         # 表头三列 + 串口/波特率 <select> + unitSeen 门。
-        check("page14 采集卡连接三列静态接线（485 串口/波特率下拉 ×7 + "
-              "TCP IP/端口 ×2 + 站号列 + connSeen/unitSeen 门）",
-              '"串口/IP"' in src and '"波特率/端口"' in src
+        # [随串口设置区改造 2026-12-07] 485 同口同波特率是物理约束（服务端
+        # baud_conflicts 强校验）⇒ 波特率不再逐行设：卡顶「串口设置」小节
+        # 按口统一设，设备行改 5 列（串口/IP + 站号/端口），<dev>Baudrate
+        # 协议键照发、值 = 所选口的设置区值（baudForPort）。
+        # [v2 2026-12-07] 初始行 = 设备行实际引用的口（不再是「枚举口每口
+        # 一行 + 没用过的补 9600」）；新增行走「+ 添加串口」手动模式，详见
+        # 下面「串口设置小节 v2」那条独立断言。
+        check("page14 采集卡连接静态接线（485 串口下拉 ×7 + TCP IP/端口 ×2 + "
+              "站号列 + connSeen/unitSeen 门 + 串口设置小节每口波特率）",
+              '"串口/IP"' in src and '"站号/端口"' in src
               and '"站号"' in src
               and seg_collect_rows.count('["serial",') == 7
               and seg_collect_rows.count('["tcp",') == 2
@@ -4394,11 +4485,47 @@ def sec_device_guard_config(ctx):
               and "unitSeen[_conn[3]]" in src
               and "connSeen[_conn[1]]" in src
               and "connSeen[_conn[2]]" in src
-              and "collect.serialPorts" in src,
+              and "collect.serialPorts" in src
+              and 'text: "串口设置（485 总线）"' in src
+              and "function rebuildSerialSection(" in src
+              and "function baudForPort(" in src
+              and "baudForPort(_row[6].value)" in seg_collect_apply
+              and "SERIAL_BAUD_DEF" in src
+              and "collectBaudGet[conn[2]]" in src,
               "serial=%d tcp=%d units=%d"
               % (seg_collect_rows.count('["serial",'),
                  seg_collect_rows.count('["tcp",'),
                  seg_collect_rows.count("UnitId")))
+        # [串口设置小节 v2 2026-12-07 手动添加模式] 用户定稿六条：
+        # ① 初始行 = 设备行实际引用的口（serialPortsInUse + 按设备行顺序
+        #    collectUsed），不再「枚举口每口一行 + 没用过的补 9600」；
+        # ② 「+ 添加串口」按钮（候选 = serialPortsRemaining 尚未添加的口，
+        #    全加完置灰）+ 行尾「移除」；
+        # ③ 被设备引用的行移除钮置灰、tooltip「该串口正被设备使用」；
+        # ④ 设备行候选 = 已添加的口 ∪ 当前生效口（refreshDevicePortChoices）；
+        # ⑤ 未被设备选用的手动口不产生协议键、GET 快照重铺即清空
+        #    （保存后不保留）+ 区头文案明示；
+        # ⑥ 宽度适配/form-row/tooltip 口径保留（不新写死像素）。
+        seg_serial_setup = _seg(src, "串口设置小节（2026-12-07 v2",
+                                "/* [智能执行器逐台行 2026-12-03]")
+        check("page14 串口设置小节 v2（设备引用口初始行 + 手动添加/移除 + "
+              "引用口移除置灰 + 设备行候选跟随 + 未选用口保存后不保留 + "
+              "区头文案）",
+              "function serialPortsInUse(" in seg_serial_setup
+              and "function serialPortsRemaining(" in seg_serial_setup
+              and "function refreshDevicePortChoices(" in seg_serial_setup
+              and "function appendSerialRow(" in seg_serial_setup
+              and "function syncSerialGates(" in seg_serial_setup
+              and '+ 添加串口' in seg_serial_setup
+              and 'text: "移除"' in seg_serial_setup
+              and "该串口正被设备使用" in seg_serial_setup
+              and "未被设备选用的串口保存后不保留" in seg_serial_setup
+              and "btnAddSerial.addEventListener" in src
+              and "manualSerialPorts = [];" in src
+              and "manualSerialPorts = manualSerialPorts.filter" in seg_serial_setup
+              and "serialPortOrder.push(port)" in seg_serial_setup
+              and "syncSerialGates();" in src,
+              "")
         check("page14 连接参数界面侧校验（空串口/IP、非法 IP、越界波特率/"
               "端口/站号不发包）",
               '"采集配置：" + _label' in src and "不能为空" in src
@@ -4406,15 +4533,16 @@ def sec_device_guard_config(ctx):
               and "UNIT_MIN" in src and "UNIT_MAX" in src
               and "BAUD_MIN" in src and "TCP_PORT_MAX" in src,
               "")
-        check("page14 执行器逐台连接三格（itemSerialPorts/itemBaudrates/"
+        # [随串口设置区改造 2026-12-07] 逐台行两格（串口/站号），itemBaudrates
+        # 的值改由「串口设置」小节按口取（baudForPort），键面不变。
+        check("page14 执行器逐台连接（itemSerialPorts/itemBaudrates/"
               "itemUnits 带 seen 门 + 逐台行同款）",
               "itemSerialPorts" in src and "itemBaudrates" in src
               and "itemUnits" in src
               and "svConnSeen" in src
               and "renderSvCollectRows(items, ports, bauds, units)" in src,
               "")
-        seg_collect_apply = _seg(src, "async function applyCollect(parts) {",
-                                 "async function applyStorage() {")
+        # [随串口设置区改造 2026-12-07] seg_collect_apply 已提前取出（见上）。
         # [2026-12-03 重排] collectDeviceSeen 门已随四行删除（载荷/回显一并
         # 摘除——服务端键保留，仅界面不再提供）。
         check("page14 采集卡快照门已摘（collectDeviceSeen 不再出现——"
@@ -5937,6 +6065,47 @@ def sec_auto_cycle_ui(ctx, token):
                       bool(stat_dom.get("ok"))
                       and stat_dom.get("vals") == ["produce", "clean", "none"],
                       "dom=%s" % str(stat_dom)[:200])
+                # [PID 全局化 2026-12-09] 页面有全局 PID 区（标题 +
+                # 两阀 Kp/Ki/Kd + 自动整定按钮），模式块里不再有
+                # Kp/Ki/Kd 标签；抓到的 auto POST 载荷带 valvePid。
+                pid_dom = cdp.evaluate(
+                    "(function(){var t=String((document.body&&"
+                    "document.body.innerText)||'');"
+                    "return {title:t.indexOf('调节阀 PID（全局）')>=0};})()"
+                ) or {}
+                check("页面含全局 PID 区标题（调节阀 PID（全局））",
+                      bool(pid_dom.get("title")),
+                      "dom=%s" % str(pid_dom)[:120])
+                kp_dom = cdp.evaluate(
+                    "(function(){var blks=document.querySelectorAll("
+                    "'.auto-block');var n=0;"
+                    "for(var i=0;i<blks.length;i++){"
+                    " var lbls=blks[i].querySelectorAll('span.lbl');"
+                    " for(var j=0;j<lbls.length;j++){"
+                    "  var s=(lbls[j].textContent||'').trim();"
+                    "  if(s==='Kp'||s==='Ki'||s==='Kd')n+=1;}}"
+                    "var secs=document.querySelectorAll('.sec-title');"
+                    "var g=0;"
+                    "for(var i=0;i<secs.length;i++){"
+                    " if((secs[i].textContent||'').indexOf("
+                    "'调节阀 PID（全局）')>=0)g+=1;}"
+                    "return {modeBlockPid:n,globalSections:g};})()") or {}
+                check("模式块无 Kp/Ki/Kd 标签、全局 PID 区恰 1 处",
+                      kp_dom.get("modeBlockPid") == 0
+                      and kp_dom.get("globalSections") == 1,
+                      "dom=%s" % str(kp_dom)[:160])
+                pid_pay = payload.get("valvePid") or {}
+
+                def _pid_shape_ok(sub):
+                    return (isinstance(sub, dict)
+                            and all(type(sub.get(k)) in (int, float)
+                                    for k in ("kp", "ki", "kd")))
+
+                check("SET 载荷带 valvePid（两阀 × kp/ki/kd 全数字）",
+                      isinstance(pid_pay, dict)
+                      and _pid_shape_ok(pid_pay.get("inletValve"))
+                      and _pid_shape_ok(pid_pay.get("dosingValve")),
+                      "valvePid=%s" % str(pid_pay)[:160])
                 check("载荷五持续键都是 0..600000 的整数（毫秒）",
                       all(type(first.get(k)) is int
                           and 0 <= first.get(k) <= 600000
@@ -9039,6 +9208,90 @@ def _check_auto_lights_static():
                   and "clampInt(auto.lights" not in fn_pop, "")
 
 
+def _check_auto_dosing_stir_pump_static():
+    """静态断言：网页端「启动设备」多选补「加药搅拌泵」（dosingStirPump）。
+
+    [为什么放静态段 2026-12-07] 启动设备多选的数据源是
+    HSF.registry.autoDevices（webui api.py:969 转发 proto.AUTO_DEVICES），
+    而上游 proto 尚未加 dosingStirPump ⇒ 协议级段打 /api/pages 看到的
+    设备清单**本来就不含它**（整包断言反而恒红）⇒ 网页端这一侧的行为
+    只能静态钉：
+      ① 数据源经 mergeDosingStirPump 合并（本地兜底补一条，已有则不
+         重复）——纯函数，抠出来在 node 里直跑（断言的是真在跑的那份
+         代码，不是复制一份在这儿测）；
+      ② id/名逐字 dosingStirPump / 加药搅拌泵（三端一致口径）；
+      ③ **缺省不勾**：勾选态全部由配置回显驱动（multiCheckCombo 构造
+         initial:"none" 全不勾 + setCheckedIndexes 只按回显设备 id 铺）
+         ——配置无该 id ⇒ 不勾。
+    [边界已知] 上游 SET/落盘对未知设备 id 静默丢弃（app.py:5021 /
+    config.py:2502）⇒ 上游未落地期间勾它再保存会被服务端丢弃（回显
+    消失）——已注释在 page14_remote.js，不算网页端缺陷。
+    """
+    js_path = os.path.join(WEBUI_DIR, "hsfweb", "static", "js", "pages",
+                           "page14_remote.js")
+    with Section("启动设备多选补「加药搅拌泵」（dosingStirPump 本地兜底）"):
+        try:
+            with open(js_path, "r", encoding="utf-8") as fh:
+                js = fh.read()
+        except OSError as exc:
+            check("远端设置页 JS 可读（加药搅拌泵）", False, "%s" % exc)
+            return
+        # ---- ① 合并函数在位 + id/名逐字 ----
+        src = _js_strip_comments(js)
+        import re as _re
+        fn_merge = _js_func_src(js, "mergeDosingStirPump")
+        check("前端接线：有 mergeDosingStirPump（设备清单合并兜底）",
+              fn_merge is not None, "")
+        # [断言对象=声明] id/名在模块级常量 DOSING_STIR_PUMP 里（函数体只
+        # 引用变量）⇒ 逐字检查要打在声明上（2026-12-07 首轮实锅：打在
+        # _js_func_src 抠出的函数体上，字面量不在里面 ⇒ 恒红）。
+        decl = _re.search(r'var\s+DOSING_STIR_PUMP\s*=\s*\{([^}]*)\}', src)
+        check("id/名逐字（dosingStirPump / 加药搅拌泵，三端一致口径）",
+              bool(decl)
+              and _re.search(r'\bid\s*:\s*"dosingStirPump"\s*,'
+                             r'\s*name\s*:\s*"加药搅拌泵"', decl.group(1))
+              is not None,
+              "decl=%s" % (decl.group(0)[:120] if decl else "无"))
+        check("设备清单经 mergeDosingStirPump 合并（不再裸吃 registry）",
+              "mergeDosingStirPump(" in src
+              and "HSF.registry.autoDevices" in src
+              and "var devicesList = mergeDosingStirPump(" in src, "")
+        # ---- ③ 缺省不勾：勾选态全由回显驱动 ----
+        check("多选构造缺省全不勾（initial:\"none\"；全选/未选择文案在位）",
+              'initial: "none"' in js
+              and 'allText: "全部设备"' in js
+              and 'emptyText: "未选择"' in js, "")
+        # ---- ④ 合并函数 node 直跑（真在跑的那份代码）----
+        if shutil.which("node") is None or fn_merge is None:
+            check("mergeDosingStirPump node 直跑（补齐/不重复）", False,
+                  "node 不可用或函数抠不出来（fn=%s）" % bool(fn_merge))
+        else:
+            dosing_var = ('var DOSING_STIR_PUMP = { id: "dosingStirPump",'
+                          ' name: "加药搅拌泵" };')
+            calls = (
+                dosing_var + "\n"
+                "var r1 = mergeDosingStirPump(null).map(function(d){"
+                "return d.id;});"
+                "var r2 = mergeDosingStirPump([{id:'valve1',name:'a'},"
+                "{id:'inletPump',name:'b'}]).map(function(d){"
+                "return d.id;});"
+                "var r3 = mergeDosingStirPump([{id:'valve1',name:'a'},"
+                "{id:'dosingStirPump',name:'c'}]).map(function(d){"
+                "return d.id;});"
+                "var r4 = mergeDosingStirPump([{bad:1},null]).length;"
+            )
+            got = _js_run_node(fn_merge + "\n" + calls,
+                               "[r1, r2, r3, r4]")
+            ok = (isinstance(got, list) and len(got) == 4
+                  and got[0] == ["dosingStirPump"]
+                  and got[1] == ["valve1", "inletPump", "dosingStirPump"]
+                  and got[2] == ["valve1", "dosingStirPump"]
+                  and got[3] == 1)
+            check("mergeDosingStirPump 行为：空清单补齐 / 末尾追加 / "
+                  "已有不重复 / 坏项过滤",
+                  ok, "got=%s" % json.dumps(got, ensure_ascii=False)[:240])
+
+
 def _check_ui_polish_static():
     """静态口径：主页表盘只给组合循环 + 窄屏数据三表不吸左时间列（2026-11-23）。
 
@@ -9267,6 +9520,16 @@ def _check_ui_polish_static():
           and "flowSet" in remote_src and "openPct" in remote_src
           and "blk.vc" in remote_src
           and "m.valveControl" in remote_src, "")
+    # [闭环口径 2026-12-07 用户订正] 进水调节阀流量闭环稳定的是**瞬时流量**
+    # （m³/h，与主流量计同单位）——不是滤速；过滤面积只服务首页「滤速
+    # 显示」（滤速=流量÷面积的显示换算项，保留不动）。锁 UI 单位后缀、
+    # 设定值 tooltip 与注释三处都是新口径，且闭环文案里不再出现旧口径
+    # 「滤速 m/h」。
+    check("远端设置：进水调节阀闭环单位=瞬时流量 m³/h（非滤速 m/h）",
+          '["inletValve", "进水调节阀", " m³/h"' in remote_src
+          and "进水=瞬时流量 m³/h" in remote_src
+          and "闭环量 = 瞬时流量" in remote_src
+          and "进水=滤速 m/h" not in remote_src, "")
     # [2026-12-05 用户「加自动整定按钮，并且根据下拉选择的控制方式来显示
     # 对应模式下的控件，不要全部显示」] 两套控件按控制方式互斥显示 +
     # 自动整定（0x0123 两步）接线。
@@ -9286,16 +9549,41 @@ def _check_ui_polish_static():
           and "action: \"start\"" in remote_src
           and "/api/valve/autotune" in _api_js_vc
           and "valveAutotune" in _api_js_vc, "")
-    # [2026-12-06 用户「同步给其他模式的相同的流量 pid」] 同一台阀的
-    # Kp/Ki/Kd 一键复制到所有模式块与循环实例；流量设定/控制方式不动。
-    check("远端设置：调节阀「同步 PID」按钮（只同步 Kp/Ki/Kd"
-          "到模式块与循环实例）",
-          'text: "同步 PID"' in remote_src
-          and "modeBlocks.forEach(function (blk)" in remote_src
-          and "row.valveControl" in remote_src
-          and "w.kp.value = _kp.toFixed(2)" in remote_src
-          and "w.ki.value = _ki.toFixed(2)" in remote_src
-          and "w.kd.value = _kd.toFixed(2)" in remote_src,
+    # [PID 全局化 2026-12-09 用户「PID 不用每个模式都设置，挪出去单独
+    #  设置，每个模式只要选择即可」] 模式块/循环实例的 Kp/Ki/Kd 输入、
+    # 「自动整定」与「同步 PID」按钮删除（旧「同步 PID」断言随之退役）；
+    # valveControl 只发工艺三键 mode/openPct/flowSet（控件/载荷/回显
+    # 三处函数体剥注释后都不再有 kp 键）。
+    _vc_body = _js_func_src(remote_src, "buildValveControls")
+    _mbv_body = _js_func_src(remote_src, "modeBlockValues")
+    _nci_body = _js_func_src(remote_src, "normalizeCycleInstance")
+    check("远端设置：模式块/实例卡删 PID 输入与「同步 PID」按钮"
+          "（valveControl 全链只发三键）",
+          'text: "同步 PID"' not in remote_src
+          and "w.kp.value = _kp.toFixed(2)" not in remote_src
+          and _vc_body is not None and "kp" not in _vc_body
+          and _mbv_body is not None and "kp" not in _mbv_body
+          and _nci_body is not None and "kp:" not in _nci_body,
+          "vc_has_kp=%s mbv_has_kp=%s nci_has_kp=%s" % (
+              _vc_body is not None and "kp" in _vc_body,
+              _mbv_body is not None and "kp" in _mbv_body,
+              _nci_body is not None and "kp:" in _nci_body))
+    # [PID 全局化 2026-12-09] 全局 PID 区：自动配置卡内、模式块**之后**
+    # （装配行在 buildLightsSection 之前）；两台阀各 Kp/Ki/Kd +
+    # 「自动整定」（既有 0x0123 两步，autoTuneRegulator 复用）；载荷
+    # valvePid（autoConfigValues）+ 回显 auto.valvePid（缺键不误改）。
+    _gp_body = _js_func_src(remote_src, "buildGlobalPidSection")
+    check("远端设置：全局 PID 区（调节阀 PID（全局）标题 + 两阀"
+          "Kp/Ki/Kd + 自动整定；valvePid 载荷/回显；位于模式块之后）",
+          _gp_body is not None
+          and "调节阀 PID（全局）" in remote_src
+          and "globalPidEd = buildGlobalPidSection()" in remote_src
+          and remote_src.index("globalPidEd = buildGlobalPidSection()")
+              < remote_src.index("autoCardBody.push(buildLightsSection())")
+          and "valvePid: pidOut" in remote_src
+          and "auto.valvePid" in remote_src
+          and 'text: "自动整定"' in _gp_body
+          and "autoTuneRegulator(rid, nm, ref)" in _gp_body,
           "")
     # [2026-12-05 用户「自动循环模式里面怎么没有这些」] 循环实例卡同样要有
     # 调节阀控制：共用 buildValveControls、继承单模式、载荷/回显入库。
@@ -9788,6 +10076,9 @@ def sec_static():
     _check_ui_polish_static()
     # [按钮灯闪烁 2026-11-24] 纯前端接线 ⇒ 静态段先跑（不起服务端也有牙齿）。
     _check_auto_lights_static()
+    # [加药搅拌泵 2026-12-07] 纯前端接线（设备多选本地兜底）⇒ 静态段先跑
+    # （上游 proto 未加该 id ⇒ 协议级段对 /api/pages 断言恒红，只能静态钉）。
+    _check_auto_dosing_stir_pump_static()
     # [累计显示小数位 2026-12-02] 纯前端本机偏好（服务端/协议不加键）⇒
     # 静态段先锁接线；真浏览器端到端另见 sec_cum_decimals（只 PY6200）。
     _check_cum_decimals_static()

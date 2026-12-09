@@ -239,18 +239,14 @@ def _auto_vc_view(mode_cfg, dev):
     if mode not in (proto.AUTO_VC_MODE_FIXED, proto.AUTO_VC_MODE_FLOW):
         mode = proto.AUTO_VC_MODE_FIXED
     out[proto.AUTO_VC_MODE] = mode
+    # [PID 全局化 2026-12-09] 键表只剩工艺三键——kp/ki/kd 不再出现在
+    # 模式级视图（闭环增益统一走全局 valvePid，见 _config_auto_doc）。
     for key, lo, hi in ((proto.AUTO_VC_OPEN_PCT,
                          proto.AUTO_VC_OPEN_PCT_MIN,
                          proto.AUTO_VC_OPEN_PCT_MAX),
                         (proto.AUTO_VC_FLOW_SET,
                          proto.AUTO_VC_FLOW_SET_MIN,
-                         proto.AUTO_VC_FLOW_SET_MAX),
-                        (proto.AUTO_VC_KP, proto.AUTO_VC_GAIN_MIN,
-                         proto.AUTO_VC_GAIN_MAX),
-                        (proto.AUTO_VC_KI, proto.AUTO_VC_GAIN_MIN,
-                         proto.AUTO_VC_GAIN_MAX),
-                        (proto.AUTO_VC_KD, proto.AUTO_VC_GAIN_MIN,
-                         proto.AUTO_VC_GAIN_MAX)):
+                         proto.AUTO_VC_FLOW_SET_MAX)):
         try:
             out[key] = max(lo, min(hi, float(sub.get(key, dflt[key]))))
         except (TypeError, ValueError):
@@ -413,6 +409,13 @@ class App(object):
     AI_STALE_MS = 5000
     DIGITAL_STALE_MS = 5000
 
+    #: [差异化 gap 2026-12-09] 路 B 非保护站的短间隙（毫秒）。200ms 的
+    #: 物理理由只有站1 浊度仪的恢复期；其余站（ZXQ/流量计短帧）20ms
+    #: 足够（9600 下 1 字符 ~1ms，收发换向几 ms）。板端一刀切 200ms 时
+    #: 控制帧排队 1.2s+（拖动滑块 4~5s 才动作）——根因与量据见
+    #: modbus.RtuMaster 同名注释。
+    BUS_B_SHORT_GAP_MS = 20
+
     #: 健康巡检节拍（毫秒）。事件驱动：状态不变不推，故不必太快。
     HEALTH_TICK_MS = 500
 
@@ -429,6 +432,9 @@ class App(object):
         #: 构造期初始化：直接调 _cfg_set_collect_key 的路径（测试/脚本）也
         #: 不会 AttributeError。
         self._collect_conn_dirty = False
+        #: [停止灯离线兜底 2026-12-08] 首次观察到关阀 pending 的时刻；
+        #: None = 不在等关阀。见 _publish_telemetry 的超时兜底。
+        self._stop_close_pending_since_ms = None
         #: [PID 自动整定 2026-12-05] 整定进行中标记（禁切自动/禁启动）。
         self._autotune_busy = False
         self._autotune_dev = ""
@@ -691,8 +697,16 @@ class App(object):
                         "（%s）：本台不建模（改 smart_valves 的 unit 后重启）"
                         % (i + 1, item.get("name"), unit, sorted(models)))
                     continue
-                models[unit] = virtualdev.VirtualSmartValve(
-                    unit=unit, travel_ms=travel)
+                # [protocol 2026-12-07] 按条目协议族选虚拟模型（与装配处
+                # devices.SmartValve/ZxqSmartValve 的二选一同口径）：zxq =
+                # 4 寄存器视图；legacy（缺省）= 精小型执行器既有模型。
+                if str(item.get("protocol") or "legacy").strip().lower() \
+                        == "zxq":
+                    models[unit] = virtualdev.VirtualZxqSmartValve(
+                        unit=unit, travel_ms=travel)
+                else:
+                    models[unit] = virtualdev.VirtualSmartValve(
+                        unit=unit, travel_ms=travel)
 
         def mount_dosing(models, bus):
             """把**启用且配置在该 bus 上**的加药两台模型挂进该路虚拟总线。
@@ -836,7 +850,9 @@ class App(object):
                         mount_dosing(models, "b")
                         master = virtualdev.VirtualMultiMaster(
                             models, name="虚拟485路B", log=self._log,
-                            min_tx_gap_ms=c.poll_gap_ms)
+                            min_tx_gap_ms=c.poll_gap_ms,
+                            short_gap_ms=self.BUS_B_SHORT_GAP_MS,
+                            protected_unit=self.cfg.turbidity_unit_ids[0])
                         # [ttyS4 保真] 从站应答时延 + 站1 长帧后恢复期，
                         # 旋钮与缺省值见 config.py 的 sim 相关注记。
                         self._wire_sim_bus_fidelity(master)
@@ -867,10 +883,20 @@ class App(object):
                     # [数值从 cfg 来] serial_b 缺省 poll_gap_ms=200、serial
                     # 缺省 0（config.SerialConfig 注释有据）——与上面口径
                     # 同值，但现场可经配置文件/CLI 调，不必改代码。
+                    # [差异化 gap 2026-12-09] 仅路 B 传：受保护站=浊度站1
+                    # （站5 长帧后有恢复期，保持 200ms），其余站（流量计/
+                    # ZXQ 执行器等短帧站）用短间隙——板端实测一刀切 200ms
+                    # 让控制帧排队 1.2s+（进水调节阀拖动后 4~5s 才动作，
+                    # gap=0 时 94~375ms，证据见本轮调试记录）。
+                    _b_protected = (self.cfg.turbidity_unit_ids[0]
+                                    if bus == "b" else None)
                     master = RtuMaster(port, baudrate, unit_id,
                                        c.timeout_ms / 1000.0, c.retries,
                                        self._log,
-                                       min_tx_gap_ms=c.poll_gap_ms)
+                                       min_tx_gap_ms=c.poll_gap_ms,
+                                       short_gap_ms=(self.BUS_B_SHORT_GAP_MS
+                                                     if bus == "b" else 0),
+                                       protected_unit=_b_protected)
                 rtu_masters[key] = master
             return master
 
@@ -956,7 +982,15 @@ class App(object):
                     # （远端 itemSerialPorts/itemBaudrates 写入）优先。
                     _sv_port = sv_item.get("port")
                     _sv_baud = sv_item.get("baudrate")
-                    sv_dev = devices.SmartValve(
+                    # [protocol 2026-12-07] 按条目协议族二选一（cfg load 已
+                    # 归一：缺/野值恒 "legacy"）：zxq = ZXQ 智能调节阀
+                    # （4 寄存器视图，先切远程再写目标）；legacy（缺省）=
+                    # 精小型智能一体化执行器（FC01 紧凑块）。两族接口同构
+                    # （poll/set_position/stop/health），下游零改动。
+                    _sv_zxq = (str(sv_item.get("protocol") or "legacy")
+                               .strip().lower() == "zxq")
+                    sv_dev = (devices.ZxqSmartValve if _sv_zxq
+                              else devices.SmartValve)(
                         (lambda u=sv_unit, b=sv_bus, p=_sv_port,
                                 bd=_sv_baud:
                          make_rtu(u, b, port=p, baudrate=bd)),
@@ -975,13 +1009,28 @@ class App(object):
                 ready_n = sum(1 for d in self.smart_valves
                               if d is not None and d.enabled)
                 if ready_n:
-                    addrs = ["站%s/%s" % (it.get("unit"), it.get("bus"))
+                    # [protocol 2026-12-07] 地址带协议族（zxq 标出；legacy
+                    # 不标，日志口径与既有部署一致）；stop 语义两族不同
+                    # （legacy <1999 停在当前位置 / zxq 写 1999 走回全关），
+                    # 混装时只报台数不报统一 stop 口径。
+                    addrs = ["站%s/%s%s" % (it.get("unit"), it.get("bus"),
+                                            ("[zxq]" if str(
+                                                it.get("protocol") or "legacy")
+                                             .strip().lower() == "zxq" else ""))
                              for it, d in zip(self.cfg.smart_valve_items,
                                               self.smart_valves)
                              if d is not None and d.enabled]
-                    self._log("智能执行器：已装配 %d/%d 台（%s；stop=<1999 立即停）"
+                    all_zxq = all(
+                        str(it.get("protocol") or "legacy").strip().lower()
+                        == "zxq"
+                        for it, d in zip(self.cfg.smart_valve_items,
+                                         self.smart_valves)
+                        if d is not None and d.enabled)
+                    stop_note = ("stop=写1999（0% 走回全关）" if all_zxq
+                                 else "stop=<1999 立即停")
+                    self._log("智能执行器：已装配 %d/%d 台（%s；%s）"
                               % (ready_n, len(self.smart_valves),
-                                 "、".join(addrs)))
+                                 "、".join(addrs), stop_note))
                 else:
                     self._log("智能执行器：全部停用（健康表保留「已停用」条目）")
 
@@ -1082,10 +1131,10 @@ class App(object):
             PushGate(self.PUMP_PUSH_MS)]
         ready = self.pump_bank.ready_count()
         if ready:
-            self._log("进水泵：已装配 %d 台（%s，只有输出无反馈）"
-                      % (ready, "、".join(
-                          "DO%s" % it.do for it in self.pump_bank.items
-                          if it.ready)))
+            self._log("泵组：已装配 %d/%d 台（%s；只有输出无反馈）"
+                      % (ready, proto.HSF_PUMP_COUNT, "、".join(
+                          "%s=DO%s" % (it.name, it.do)
+                          for it in self.pump_bank.items if it.ready)))
         else:
             self._log("进水泵：未配置点位（界面可见，控制不可用）")
 
@@ -1651,6 +1700,13 @@ class App(object):
         await self.stop_polling()
         self.build_devices()
         await self.start_polling()
+        # [停止灯离线兜底 2026-12-08] 采集栈重建后 VFD/阀都是新对象，
+        # 控制器上挂的「等关阀完成」上下文已失效 ⇒ 清掉，避免停止灯
+        # 按旧 pending 永久闪（数字量模块若仍无数据，pending 无清除路径）。
+        _ctl = getattr(self, "auto_controller", None)
+        if _ctl is not None:
+            _ctl._stop_close_pending = False
+        self._stop_close_pending_since_ms = None
 
     async def _poll_loop(self, dev, period_ms, label, period_attr=None,
                          period_dev_attr=None):
@@ -1753,6 +1809,20 @@ class App(object):
     @staticmethod
     def _now_ms():
         return int(time.monotonic() * 1000)
+
+    def _vfd_stale_ms(self):
+        """变频器新鲜度阈值：读现场配置（config.apply_stale_floor 已按
+        采集周期联动钳位），缺键/桩对象回退硬编码基线。
+
+        [2026-12-09] 原来两处健康判定直接用 self.VFD_STALE_MS(5000)，
+        现场 `stale.vfd_ms` 配了也不生效——与 AGENTS「阈值必须随采集
+        周期联动」纪律冲突。统一走这里，让配置真正可用。
+        """
+        try:
+            return max(1, int(getattr(self.cfg, "vfd_stale_ms",
+                                      self.VFD_STALE_MS)))
+        except (TypeError, ValueError):                   # noqa: BLE001
+            return self.VFD_STALE_MS
 
     # ==================================================================
     #                  数据落盘（SQLite：历史/日志/报警）
@@ -2274,13 +2344,24 @@ class App(object):
 
         [为什么不写死] 板端是 /dev/ttyS3、/dev/ttyS4，Windows 是 COM17…
         同一份客户端要连两边 —— 清单必须由服务端按运行平台枚举。
-        pyserial 缺失/权限不足时回空（客户端下拉退化成可手输）。
+        [2026-12-07 RK3568 实锅] 板上 pyserial 装了但 comports() 返回空
+        （sysfs tty class 虚拟控制台噪声 + 权限口径），整段 try 曾静默回 []
+        ⇒ 客户端下拉只剩配置里的 COM17/COM18。加 glob 兜底：Linux 直接列
+        /dev/ttyS* 与 /dev/ttyUSB*，与 C 框架 XSerialPortInfo_availablePorts
+        的 POSIX 口径同源（都走 /dev 节点），不再依赖 pyserial；仍失败才回空。
         """
+        ports = []
         try:
             from serial.tools import list_ports
-            return sorted(str(p.device) for p in list_ports.comports())
+            ports = [str(p.device) for p in list_ports.comports()]
         except Exception:                                # noqa: BLE001
-            return []
+            pass
+        if not ports:
+            import glob
+            # Windows 下 /dev/ttyS* 匹配不到，glob 返回空，无害。
+            ports = sorted(set(
+                glob.glob("/dev/ttyS*") + glob.glob("/dev/ttyUSB*")))
+        return sorted(set(p for p in ports if p))
 
     def _config_collect_doc(self):
         """采集配置快照（GET 应答用；键与 CMD_CONFIG_SET 一致）。"""
@@ -2423,6 +2504,10 @@ class App(object):
                 float(c.vfd_motor_temp_range_min),
             proto.CFGK_VFD_MOTOR_TEMP_RANGE_MAX:
                 float(c.vfd_motor_temp_range_max),
+            # [浊度仪水温渐变 2026-12-09 用户「用自己的，新增下」] 水温
+            # 自己的一档（缺省 0~50 ℃），不借电箱/电机温度的。
+            proto.CFGK_TURB_TEMP_RANGE_MIN: float(c.turb_temp_range_min),
+            proto.CFGK_TURB_TEMP_RANGE_MAX: float(c.turb_temp_range_max),
             proto.CFGK_TURBIDITY1_GRADIENT_ENABLED:
                 bool(c.turbidity1_gradient_enabled),
             proto.CFGK_TURBIDITY2_GRADIENT_ENABLED:
@@ -2551,6 +2636,11 @@ class App(object):
         for item in (sv.get("items") or []):
             row = dict(item)
             row.pop("poll_ms", None)     # 内部键不上协议面
+            # [protocol 2026-12-07] 同 poll_ms：内部键不上协议面。协议族
+            # 现阶段只由配置文件改（装配按它选设备类），0x0116 GET/SET
+            # 都不暴露——三端（C/桌面/网页）都不认识这个键，先按"未暴露"
+            # 口径收，要上协议面时三端一起加（键名再定，勿私加）。
+            row.pop("protocol", None)
             row[proto.CFGK_SMART_VALVE_ITEM_POLL_MS] = \
                 _sv_cfg_item_poll_ms(item)
             items.append(row)
@@ -3331,17 +3421,14 @@ class App(object):
                         "%s 的 %s 控制方式非法：%s（fixed/flow）"
                         % (where, dev, vm))
                 c[proto.AUTO_VC_MODE] = vm
+            # [PID 全局化 2026-12-09] 键表删 kp/ki/kd 三行——旧客户端
+            # SET 模式级/实例级 valveControl 带这些键 = 宽松忽略（不报错，
+            # 协议演进宽容性）；PID 严格校验只走 auto 节顶层 valvePid。
             for key, lo, hi in (
                     (proto.AUTO_VC_OPEN_PCT, proto.AUTO_VC_OPEN_PCT_MIN,
                      proto.AUTO_VC_OPEN_PCT_MAX),
                     (proto.AUTO_VC_FLOW_SET, proto.AUTO_VC_FLOW_SET_MIN,
-                     proto.AUTO_VC_FLOW_SET_MAX),
-                    (proto.AUTO_VC_KP, proto.AUTO_VC_GAIN_MIN,
-                     proto.AUTO_VC_GAIN_MAX),
-                    (proto.AUTO_VC_KI, proto.AUTO_VC_GAIN_MIN,
-                     proto.AUTO_VC_GAIN_MAX),
-                    (proto.AUTO_VC_KD, proto.AUTO_VC_GAIN_MIN,
-                     proto.AUTO_VC_GAIN_MAX)):
+                     proto.AUTO_VC_FLOW_SET_MAX)):
                 if key not in sub:
                     continue
                 try:
@@ -4000,10 +4087,16 @@ class App(object):
             key, (proto.AUTO_BLINK_ON_MS_DEF if key.endswith("OnMs")
                   else proto.AUTO_BLINK_OFF_MS_DEF)))
             for key in proto.AUTO_LIGHT_KEYS}
+        # [PID 全局化 2026-12-09] GET/SET 应答的 auto 节带上全局 PID
+        # （两台阀各一份完整三元组；缺属性/缺键回缺省，不把"没配置"说成 0）。
+        _pid_map = getattr(self.cfg, "valve_pid", None) or {}
         return {"modes": modes, proto.CFG_AUTO_CYCLE: cycle,
                 proto.CFG_AUTO_LIGHTS: lights,
                 # [2026-11-25] 搅拌最高转速限制（auto 节顶层）。
-                proto.AUTO_STIR_MAX_RPM: int(self.cfg.stir_max_rpm)}
+                proto.AUTO_STIR_MAX_RPM: int(self.cfg.stir_max_rpm),
+                proto.AUTO_PID_KEY: {
+                    dev: dict(proto.clamp_valve_pid(dev, _pid_map.get(dev)))
+                    for dev in proto.AUTO_VC_DEVICES}}
 
     def _cfg_take_snapshot(self):
         """抓一份 cfg 快照（供"整包失败即回滚"用）。
@@ -4029,6 +4122,10 @@ class App(object):
                     getattr(cfg, "auto_cycle", {}) or {}),
                 "auto_lights": copy.deepcopy(
                     getattr(cfg, "auto_lights", {}) or {}),
+                # [PID 全局化 2026-12-09] valve_pid 同为就地改的字典 ⇒
+                # 回滚必须深拷贝（浅拷贝持同一引用，改了就回不去）。
+                "valve_pid": copy.deepcopy(
+                    getattr(cfg, "valve_pid", {}) or {}),
                 # [逐设备连接覆盖 2026-12-04] serial_overrides 与
                 # smart_valves.items[i] 都是**就地改的字典/列表**（浅拷贝
                 # 的 cfg.__dict__ 持有同一引用）⇒ 回滚必须深拷贝。
@@ -4059,6 +4156,11 @@ class App(object):
         if isinstance(lights, dict):
             lights.clear()
             lights.update(snap.get("auto_lights", {}))
+        # [PID 全局化 2026-12-09] valve_pid 回滚：整体换内容（同 lights）。
+        vpid = getattr(cfg, "valve_pid", None)
+        if isinstance(vpid, dict):
+            vpid.clear()
+            vpid.update(snap.get("valve_pid", {}))
         # [逐设备连接覆盖 2026-12-04] 就地改的容器 → 回滚时整体换内容。
         ov = getattr(cfg, "serial_overrides", None)
         if isinstance(ov, dict):
@@ -4590,6 +4692,14 @@ class App(object):
                 ("vfd_motor_temp_range_max",
                  proto.CFGK_VFD_MOTOR_TEMP_RANGE_MIN_LIMIT,
                  proto.CFGK_VFD_MOTOR_TEMP_RANGE_MAX_LIMIT),
+            proto.CFGK_TURB_TEMP_RANGE_MIN:
+                ("turb_temp_range_min",
+                 proto.CFGK_TURB_TEMP_RANGE_MIN_LIMIT,
+                 proto.CFGK_TURB_TEMP_RANGE_MAX_LIMIT),
+            proto.CFGK_TURB_TEMP_RANGE_MAX:
+                ("turb_temp_range_max",
+                 proto.CFGK_TURB_TEMP_RANGE_MIN_LIMIT,
+                 proto.CFGK_TURB_TEMP_RANGE_MAX_LIMIT),
         }
         if key in display_float:
             if isinstance(value, bool) or not isinstance(value, (int, float)):
@@ -4651,6 +4761,10 @@ class App(object):
             raise ValueError(
                 "电机温度显示范围下限必须小于上限（当前 %s ~ %s）"
                 % (c.vfd_motor_temp_range_min, c.vfd_motor_temp_range_max))
+        if c.turb_temp_range_min >= c.turb_temp_range_max:
+            raise ValueError(
+                "浊度仪水温显示范围下限必须小于上限（当前 %s ~ %s）"
+                % (c.turb_temp_range_min, c.turb_temp_range_max))
 
     def _cfg_set_storage_key(self, key, value):
         """写一个 storage 键进 cfg；返回是否有变化。"""
@@ -4918,17 +5032,20 @@ class App(object):
             cycle_doc = doc.get(proto.CFG_AUTO_CYCLE)
             lights_doc = doc.get(proto.CFG_AUTO_LIGHTS)
             max_doc = doc.get(proto.AUTO_STIR_MAX_RPM)
+            # [PID 全局化 2026-12-09] 全局调节阀 PID（valvePid 子节）。
+            pid_doc = doc.get(proto.AUTO_PID_KEY)
             # [modes / cycle / lights / stirMaxRpm 至少给一个] 客户端可以只改
             # 循环配置、只改按钮灯、只改最高转速，或一起下发。
             has_modes = isinstance(modes_doc, dict) and bool(modes_doc)
             has_cycle = isinstance(cycle_doc, dict) and bool(cycle_doc)
             has_lights = isinstance(lights_doc, dict) and bool(lights_doc)
             has_max = max_doc is not None
+            has_pid = isinstance(pid_doc, dict) and bool(pid_doc)
             if not has_modes and not has_cycle and not has_lights \
-                    and not has_max:
+                    and not has_max and not has_pid:
                 await self._reply(session, request_id, msg_code, False,
                                   "载荷里没有 modes / cycle / lights / "
-                                  "stirMaxRpm 配置")
+                                  "stirMaxRpm / valvePid 配置")
                 return
             known = set(proto.AUTO_DEVICE_IDS)
             # [整包失败即回滚 2026-11-15 审计] 这一节是**边校验边写**（每个
@@ -5096,6 +5213,43 @@ class App(object):
                 if getattr(self, "button_station", None) is not None:
                     self.button_station.set_blink_config(
                         self._auto_blink_config())
+            # ---- 全局调节阀 PID（valvePid 子节；PID 全局化 2026-12-09）----
+            # [先校验后写入] 必须是 dict、每键只认两台调节阀、每阀
+            # kp/ki/kd 数字（非数字明确拒，文案同「%s 的 %s.%s 需要数字」
+            # 口径）、越界钳位 [AUTO_VC_GAIN_MIN, AUTO_VC_GAIN_MAX]；
+            # 全部通过才落 cfg ⇒ 半截 PID 不存在（与 modes 同一套整包口径，
+            # 出错走 _fail 按快照整体回滚）。
+            if pid_doc is not None:
+                if not isinstance(pid_doc, dict):
+                    await _fail("%s 配置必须是对象" % proto.AUTO_PID_KEY)
+                    return
+                _clean_pid = {}
+                for _pdev, _psub in pid_doc.items():
+                    if _pdev not in proto.AUTO_VC_DEVICES:
+                        await _fail("%s 的未知调节阀：%s"
+                                    % (proto.AUTO_PID_KEY, _pdev))
+                        return
+                    if not isinstance(_psub, dict):
+                        await _fail("%s 的 %s 配置必须是对象"
+                                    % (proto.AUTO_PID_KEY, _pdev))
+                        return
+                    for _pkey in (proto.AUTO_VC_KP, proto.AUTO_VC_KI,
+                                  proto.AUTO_VC_KD):
+                        if _pkey not in _psub:
+                            continue
+                        try:
+                            _pval = float(_psub.get(_pkey))
+                        except (TypeError, ValueError):
+                            await _fail("%s 的 %s.%s 需要数字"
+                                        % (proto.AUTO_PID_KEY, _pdev,
+                                           _pkey))
+                            return
+                        _clean_pid.setdefault(_pdev, {})[_pkey] = max(
+                            proto.AUTO_VC_GAIN_MIN,
+                            min(proto.AUTO_VC_GAIN_MAX, _pval))
+                for _pdev, _pkv in _clean_pid.items():
+                    self.cfg.valve_pid[_pdev] = proto.clamp_valve_pid(
+                        _pdev, _pkv, base=self.cfg.valve_pid.get(_pdev))
             self.cfg.save()
             mode_names = dict(proto.AUTO_CONFIG_MODES)
             # [modes_doc 可能是 None] 只改 cycle 时（不动子模式清单）它是
@@ -5661,18 +5815,25 @@ class App(object):
 
         [数字量模块不在线/数据不新鲜 ⇒ 判"没开"] 泵的实际状态此时**未知**
         ⇒ 不能拿它当"泵开着"的证据（否则会拿一个猜出来的状态去停设备）。
+
+        [只认 index 0 2026-12-07] 加药搅拌泵（index 1，DO10）入组后 bank
+        有两台：本判定是空管保护的"进水泵在开"闸（AGENTS 口径 DO6 回显）
+        —— 只看 index 0（进水泵）。加药搅拌泵手动开、进水泵停的工况下
+        没有产水水流，不应武装空管保护（拿加药泵的运行位当进水泵会误停线）。
+        与 autocontrol._start_inlet_pump 只启动 index 0 同一契约。
         """
         bank = getattr(self, "pump_bank", None)
         if bank is None:
             return False
-        for item in getattr(bank, "items", None) or []:
-            try:
-                if bool(getattr(item, "valid", False)) \
-                        and bool(getattr(item, "on", False)):
-                    return True
-            except Exception:                           # noqa: BLE001
-                continue
-        return False
+        items = getattr(bank, "items", None) or []
+        if not items:
+            return False
+        item = items[0]
+        try:
+            return (bool(getattr(item, "valid", False))
+                    and bool(getattr(item, "on", False)))
+        except Exception:                               # noqa: BLE001
+            return False
 
     def _flowmeter_empty_alarm(self, now_ms):
         """流量计是否**有效**地报空管（离线/数据陈旧 ⇒ False）。
@@ -6276,6 +6437,20 @@ class App(object):
                                  and self.vfd.is_stopping())
                 if _ctl is not None and getattr(
                         _ctl, "_stop_close_pending", False):
+                    # [停止灯离线兜底 2026-12-08] pending 首次观察到时
+                    # 记起点；超过 60s 仍未等到全部阀关到位 ⇒ 强制作废。
+                    # 真机阀行程 ~9s、动作超时 20s，60s 足够；数字量模块
+                    # 持续无数据时不再让停止灯永久闪。
+                    _since = getattr(self, "_stop_close_pending_since_ms",
+                                     None)
+                    if _since is None:
+                        _since = now_ms
+                        self._stop_close_pending_since_ms = _since
+                    elif now_ms - _since > 60000:
+                        self._log(
+                            "停止灯：关阀等待超时（60000ms），强制结束停机显示")
+                        _ctl._stop_close_pending = False
+                        self._stop_close_pending_since_ms = None
                     _bank = getattr(self, "valve_bank", None)
                     _valve_pending = False
                     if _bank is not None:
@@ -6293,6 +6468,7 @@ class App(object):
                         _stopping = True
                     else:
                         _ctl._stop_close_pending = False
+                        self._stop_close_pending_since_ms = None
                 self.button_station.set_start_ready(_ready)
                 self.button_station.set_start_prompt(
                     bool(getattr(self, "_button_start_prompt", False)))
@@ -6569,6 +6745,17 @@ class App(object):
         """
         doc = {proto.KEY_COUNT: len(self.turbidity),
                proto.KEY_SIDE: 0}
+        # [浊度仪水温渐变范围 2026-12-09 用户「用自己的，新增下」] 水温
+        # 显示渐变范围随帧下发（℃×100，与 v{i}_temp 同口径）；两台共用
+        # 一档 ⇒ 逐台带同值（走既有 v{i}_ 前缀复制通道，桌面/网页零解析
+        # 新增）。配置非法（下限>=上限）回缺省 0~50。
+        _tmin = float(getattr(self.cfg, "turb_temp_range_min",
+                              proto.TURB_TEMP_RANGE_MIN_DEF))
+        _tmax = float(getattr(self.cfg, "turb_temp_range_max",
+                              proto.TURB_TEMP_RANGE_MAX_DEF))
+        if _tmin >= _tmax:
+            _tmin, _tmax = (proto.TURB_TEMP_RANGE_MIN_DEF,
+                            proto.TURB_TEMP_RANGE_MAX_DEF)
         for idx, tm in enumerate(self.turbidity):
             prefix = "v%d_" % idx
             # 名字由服务端给（客户端不猜"是原水还是出水"）
@@ -6582,6 +6769,10 @@ class App(object):
             doc[prefix + proto.KEY_TURB_GRADIENT] = bool(
                 getattr(self.cfg, "turbidity%d_gradient_enabled" % (idx + 1),
                         True))
+            doc[prefix + proto.KEY_TURB_TEMP_RANGE_MIN] = int(
+                round(_tmin * 100.0))
+            doc[prefix + proto.KEY_TURB_TEMP_RANGE_MAX] = int(
+                round(_tmax * 100.0))
             if tm.online:
                 doc[prefix + proto.KEY_TURB_NTU] = int(round(tm.ntu * 100.0))
                 doc[prefix + proto.KEY_TURB_RAW] = int(tm.raw)
@@ -6956,6 +7147,11 @@ class App(object):
         name/online/ready/pos/target/state/text/unit/bus/raw（逐字规格）。
         [停用/未装配项也占位] ready=false、text=已停用——客户端要能区分
         "有这功能、当前关着"和"压根没有这台"。
+        [errorCode 2026-12-07 追加] s{i}_errorCode：ZXQ（protocol="zxq"）=
+        错误码寄存器原值（int，0=无故障）；legacy = None（精小型执行器没有
+        错误码寄存器，"没有这个量"与"错误码 0"是两件事，不能拿 0 冒充）。
+        停用/未装配占位同样 None（没有读数就没有原码）。键名按接口约定
+        固定 "errorCode"（三端同步，勿改名）。
         """
         items = self.cfg.smart_valve_items
         doc = {proto.KEY_SV_COUNT: len(items)}
@@ -6979,6 +7175,7 @@ class App(object):
                     proto.HsfValveState.Unknown)
                 doc[prefix + proto.SV_KEY_TEXT] = "已停用"
                 doc[prefix + proto.SV_KEY_RAW] = int(devices.SmartValve.POS_BASE)
+                doc[prefix + "errorCode"] = None
                 continue
             doc[prefix + proto.SV_KEY_ONLINE] = bool(dev.online)
             doc[prefix + proto.SV_KEY_READY] = True
@@ -6989,6 +7186,10 @@ class App(object):
             if dev.text:
                 doc[prefix + proto.SV_KEY_TEXT] = dev.text
             doc[prefix + proto.SV_KEY_RAW] = int(dev.raw)
+            # [errorCode] ZxqSmartValve 带 error_code 属性（int 原码）；
+            # legacy SmartValve 没有该属性 → None（getattr 兜底，旧对象/
+            # 测试桩都安全）。
+            doc[prefix + "errorCode"] = getattr(dev, "error_code", None)
         return doc
 
     def encode_smart_valves(self):
@@ -7179,18 +7380,17 @@ class App(object):
             text += " · 站 %s" % unit_id
         return text
 
-    def _pump_addr(self):
-        """泵的"地址"= 它挂在哪个数字量模块的哪一路 DO。
+    def _pump_addr(self, item):
+        """单台泵的"地址"= 它挂在哪个数字量模块的哪一路 DO。
 
         泵没有自己的通讯口（接触器线圈接在模块的 DO 上），所以不能报
         "站号"——那会让人去总线上找一个不存在的从站。报模块地址 + DO 口，
         现场照着万用表量那一路就对了。
+
+        [2026-12-07 逐台] 加药搅拌泵（DO10）入组后健康表每台各出一条，
+        地址随各自点位 —— 原先只取 items[0] 会把两台泵都报成 DO6。
         """
-        bank = self.pump_bank
-        if bank is None or not bank.items:
-            return ""
-        item = bank.items[0]
-        if item.module is None or item.do is None:
+        if item is None or item.module is None or item.do is None:
             return ""
         mods = self.cfg.digital_modules
         if 0 <= int(item.module) < len(mods):
@@ -7439,7 +7639,7 @@ class App(object):
                                            self._addr_rtu(self.cfg.vfd_unit_id, "a", "vfd")))
             else:
                 health, err, online, text = self.vfd.health(
-                    now_ms, self.VFD_STALE_MS)
+                    now_ms, self._vfd_stale_ms())
                 entries.append(HealthEntry("搅拌泵", proto.KIND_VFD, 0, health,
                                            err, online,
                                            self.vfd.run_state if online else 0,
@@ -7511,20 +7711,28 @@ class App(object):
                                        proto.KIND_WATER, 0,
                                        health, err, online, 0, text,
                                        self._addr_rtu(unit, "b", "turbidity%d" % (idx + 1))))
-        # ---- 进水泵 ----
+        # ---- 泵组（逐台各出一条 2026-12-07：进水泵 DO6 + 加药搅拌泵 DO10）----
+        # [为什么逐台] 两台泵挂在同一模块的不同 DO 上，健康表的"地址"列
+        # 必须各报各的口；只出一条（原 items[0] 的地址）会让现场照着 DO6
+        # 去量加药搅拌泵那一路。健康状态仍按 bank 汇总（同一模块、同一份
+        # poll，逐台 valid 由 bank.poll 各自维护）。
         if not bool(getattr(self.cfg, "enable_pump", True)):
             # [禁用=「已停用」2026-12-03] 与浊度逐台停用同口径。
-            entries.append(HealthEntry("进水泵", proto.KIND_DIGITAL_IO, 0,
-                                       proto.HEALTH_OFFLINE, 0, False, 0,
-                                       "已停用", self._pump_addr(),
-                                       disabled=True))
+            # 泵组开关是 bank 级（pumpEnabled），逐台条目统一标"已停用"。
+            for item in (self.pump_bank.items if self.pump_bank is not None
+                         else []):
+                entries.append(HealthEntry(item.name, proto.KIND_DIGITAL_IO, 0,
+                                           proto.HEALTH_OFFLINE, 0, False, 0,
+                                           "已停用", self._pump_addr(item),
+                                           disabled=True))
         elif self.pump_bank is not None:
             health, online, text = self.pump_bank.health_summary(
                 now_ms, self.cfg.pump_stale_ms)
             # 泵没有独立通讯口，是数字量模块上的一路 DO ⇒ 报模块地址 + 口
-            entries.append(HealthEntry("进水泵", proto.KIND_DIGITAL_IO, 0,
-                                       health, 0, online, 0, text,
-                                       self._pump_addr()))
+            for item in self.pump_bank.items:
+                entries.append(HealthEntry(item.name, proto.KIND_DIGITAL_IO, 0,
+                                           health, 0, online, 0, text,
+                                           self._pump_addr(item)))
         # ---- 按钮组（现场操作柱）----
         # [必须 getattr] 单测/工具会用 object.__new__(App) 造"半初始化"
         # 实例来测 collect_health，那时 __init__ 没跑、属性不存在。
@@ -8155,11 +8363,13 @@ class App(object):
             return False
 
     def _device_do_channels(self, module_index=0):
-        """某台数字量模块上属于**设备**的 DO 通道（电动球阀 + 进水泵）。
+        """某台数字量模块上属于**设备**的 DO 通道（电动球阀 + 泵组两台）。
 
         [为什么要它] 数字量页能直接写 DO ⇒ 那些位也是"启动设备"的途径；
         报警锁存时必须一起拦住（否则闸门形同虚设）。
         [只含设备位] 按钮灯（DO7..9）等非设备位不受影响（现场仍可点灯/检修）。
+        [2026-12-07] 泵组两台（进水泵 DO6 / 加药搅拌泵 DO10）都是设备位，
+        遍历全 bank ⇒ DO10 的置 1 写在锁存期同样被拦。
         """
         out = []
         for bank in (getattr(self, "valve_bank", None),
@@ -8410,7 +8620,7 @@ class App(object):
                 continue
             try:
                 if key == "vfd":
-                    stale_ms = self.VFD_STALE_MS
+                    stale_ms = self._vfd_stale_ms()
                 else:
                     stale_ms = int(getattr(cfg, "%s_stale_ms" % key, 5000))
                 out[key] = self._dg_health_is_disconnected(
@@ -9645,9 +9855,10 @@ class App(object):
                 await self._reply(session, request_id, msg_code, False, why)
                 return
         ok, err = await dev.set_position(float(pos))
-        # 命令后强制现读，让应答带**命令之后**的回显（否则界面第一下不变）。
-        # 读失败不影响应答（命令本身已受理），状态按上一拍如实回。
-        await devices.read_fresh(dev, self._now_ms(), min_interval_ms=0)
+        # [不再强制现读 2026-12-09] 现读要再排一轮总线事务（实测占控制
+        # 往返的另一半 ~450ms）。增量价值≈0：写帧后本地 target 已更新
+        # （快照照常带），实际阀位此刻本来就还没动；新数值由后台轮询的
+        # 周期推送补上（poll_ms=200 一拍即到）。
         await self._reply(session, request_id, msg_code, ok, err or None,
                           extra=self._smart_valve_doc())
 
@@ -9749,15 +9960,14 @@ class App(object):
         def measure_reason():
             """测不到闭环量时给**具体**原因（用户能照着修，别只说"不可用"）。"""
             if is_inlet:
+                # [2026-12-07] 闭环改稳瞬时流量（m³/h）⇒ 整定测量与运行
+                # 口径一致（原按滤速=流量÷面积，与运行增益量纲不匹配）；
+                # 面积只服务滤速显示，不再是整定前置。
                 fm = getattr(self, "flowmeter", None)
                 if fm is None:
                     return "进水流量计未装配"
                 if not getattr(fm, "online", False):
                     return "进水流量计离线"
-                area = float(getattr(self.cfg, "filter_area_m2", 0.0) or 0.0)
-                if area <= 0.0:
-                    return ("过滤面积未设置（请先到「采集配置 → "
-                            "滤速计算面积」填实际面积并应用）")
                 return "进水流量读数不可用"
             df = getattr(self, "dosing_flow", None)
             if df is None:
@@ -9769,11 +9979,10 @@ class App(object):
         def measure():
             if is_inlet:
                 fm = getattr(self, "flowmeter", None)
-                area = float(getattr(self.cfg, "filter_area_m2", 0.0) or 0.0)
-                if fm is None or not getattr(fm, "online", False) or area <= 0.0:
+                if fm is None or not getattr(fm, "online", False):
                     return None
                 try:
-                    return float(fm.flow) / area
+                    return float(fm.flow)          # 瞬时流量 m³/h 原值
                 except (TypeError, ValueError):
                     return None
             df = getattr(self, "dosing_flow", None)
@@ -9831,7 +10040,7 @@ class App(object):
                 "kp": round(kp, 3), "ki": round(ki, 4), "kd": 0.0,
                 "gain": round(g, 6), "u0": u0, "u1": u1,
                 "y0": round(y0, 3), "y1": round(y1, 3),
-                "measure": "velocity" if is_inlet else "flow"}
+                "measure": "flow"}          # 两阀统一：瞬时流量口径（2026-12-07）
         except ValueError as exc:
             self._autotune_result[dev_id] = {"ok": False, "device": dev_id,
                                              "err": str(exc)}
@@ -9934,9 +10143,8 @@ class App(object):
                 await self._reply(session, request_id, msg_code, False, why)
                 return
         ok, err = await dev.set_position(float(pos))
-        # 命令后强制现读，让应答带**命令之后**的回显（否则界面第一下不变）。
-        # 读失败不影响应答（命令本身已受理），状态按上一拍如实回。
-        await devices.read_fresh(dev, self._now_ms(), min_interval_ms=0)
+        # [不再强制现读 2026-12-09] 同智能执行器：现读再排一轮总线事务
+        # （~450ms），增量价值≈0；新数值由后台周期推送补上。
         await self._reply(session, request_id, msg_code, ok, err or None,
                           extra=self._dosing_valve_doc())
 

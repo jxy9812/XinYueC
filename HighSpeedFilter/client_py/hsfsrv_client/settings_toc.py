@@ -60,6 +60,7 @@ page 尚未 show 时构造一次（build() 要换 page 的外层布局）；随�
 TOC_MIN_PAGE_W=900 沿用旧口径）。页面持 ``page._settings_toc`` 强引用防 GC。
 """
 
+import os
 import time
 
 from PyQt5.QtCore import QPoint, Qt, QTimer
@@ -238,6 +239,7 @@ class SettingsToc(object):
         #: jump_to_widget 吞掉这次点击（合成鼠标 press/release 会误点
         #: 「正拖过的那一项」；口径照 widgets.NavPanel 的 _nav_drag_guard）。
         self._drag_guard = False
+        self._drag_guard_until = 0.0
         #: FlickScroller 强引用。事件过滤器挂在 toc_scroll.viewport 上——
         #: 这个引用被 GC 掉，触摸拖动（含惯性）就整个失效。
         self._flick = None
@@ -684,7 +686,28 @@ class SettingsToc(object):
         _TocCardButton.mousePressEvent 直接吞了、不发 clicked），天然不受
         guard 影响。
         """
+        if os.environ.get("HSF_TOC_TRACE") == "1":
+            print("[toc] click widget=%r guard=%s y=%s"
+                  % (type(widget).__name__, self._drag_guard,
+                     widget.mapTo(self.content, QPoint(0, 0)).y()),
+                  flush=True)
         if self._drag_guard:
+            # [guard 超时自愈 2026-12-09] 拉闸后 TouchCancel 可能丢掉
+            # TouchEnd（flick 层已兜）⇒ 这里再兜一层：guard 超过
+            # 600ms 视为失效自动落闸——任何丢事件都不会永久卡死
+            # 目录点击（真实合成误点 <几十 ms，不受影响）。
+            if time.monotonic() > getattr(self, "_drag_guard_until", 0.0):
+                self._drag_guard = False
+        self._drag_guard_until = 0.0
+        if self._drag_guard:
+            # [选中残留根修 2026-12-09 用户「点击不是跳转还是选中导航
+            # 树」] 三级/二级条目都是 **checkable** 按钮：clicked 发出
+            # 时 Qt 已自动翻转 checked，随后的跳转+单选又被这里的
+            # guard 吞掉 ⇒ 被合成误点翻亮的条目 checked 残留（现场
+            # 实拍四条同时高亮、页面却停在别处）。⇒ 吞跳转的同时把
+            # 全部条目熄灭——「误点不产生任何高亮残留」。
+            for _w, _b in self._buttons:
+                _b.setChecked(False)
             return
         y = widget.mapTo(self.content, QPoint(0, 0)).y()
         self._guard_until = time.monotonic() + JUMP_GUARD_S
@@ -723,14 +746,26 @@ class SettingsToc(object):
     # ------------------------------------------------------------------
     def _on_drag_begin(self):
         """FlickScroller 判定为拖动 ⇒ 拉起误点闸（松手后还有合成 click）。"""
+        if os.environ.get("HSF_TOC_TRACE") == "1":
+            print("[toc] drag begin -> guard on", flush=True)
         self._drag_guard = True
+        self._drag_guard_until = time.monotonic() + 0.6
 
     def _on_drag_end(self):
-        """松手 ⇒ 250ms 后落闸（覆盖「合成 release → clicked」这段窗口）。"""
-        QTimer.singleShot(250, self._drag_guard_clear)
+        if os.environ.get("HSF_TOC_TRACE") == "1":
+            print("[toc] drag end -> 60ms 落闸", flush=True)
+        """松手 ⇒ 60ms 后落闸（覆盖「合成 release → clicked」这段窗口）。
+
+        [250→60 2026-12-09 用户「点了不跳转，时间太长了/等了也不跳」]
+        合成误点紧跟松手（<几十 ms）⇒ 60ms 足够覆盖；人手拖完再点
+        最快 ~150ms ⇒ 250ms 会把真实点击也吞掉。配合拖动阈值提到
+        14px（点击不再被误判成拖动）双管齐下。
+        """
+        QTimer.singleShot(60, self._drag_guard_clear)
 
     def _drag_guard_clear(self):
         self._drag_guard = False
+        self._drag_guard_until = 0.0
 
     def sync_visibility(self):
         """窄页隐藏整个目录（页宽 < min_width；由 page.resize/showEvent 调）。"""

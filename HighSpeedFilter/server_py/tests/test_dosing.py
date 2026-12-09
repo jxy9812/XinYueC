@@ -25,6 +25,11 @@
      SET 当场同步设备对象 enabled（不等重启轮询）；开回后健康/快照/控制闸
      三处口径一致（不得出现「健康未配置 + 快照在线 + 控制已停用」）；直接
      改 cfg 后 start_polling 也按 cfg 兜底重同步。
+  G. sim 0x0122 七 op 端到端（锁住「sim 假成功」，2026-12-07）：
+     复用 C 段 _spin 真装配 + Client 线程，op1~7 每个都断言写后回读真变
+     （0x011F 快照 / 0x0122 应答全量快照），不只看 ok=True；校时注入旧
+     时间戳偏移使判据可比；清总累断言 total 显著下降至接近 0；普通用户
+     权限闸抽一条断言被拒。
 
 [怎么跑]
     python -I tests/test_dosing.py      # 独立可跑，退出码 0/1
@@ -220,7 +225,8 @@ class FakeK24Master(object):
         self.fail_info_times = 0     #: >0 时信息区（0x0003 起）先抛超时
         self.reads = []
 
-    async def read(self, function, address, count, unit=None):
+    async def read(self, function, address, count, unit=None,
+                   priority=False):
         self.reads.append((function, address, count))
         if self.fail_times > 0:
             self.fail_times -= 1
@@ -233,7 +239,8 @@ class FakeK24Master(object):
         return [int(self.regs.get(address + i, 0)) & 0xFFFF
                 for i in range(count)]
 
-    async def write_single(self, function, address, value, unit=None):
+    async def write_single(self, function, address, value, unit=None,
+                           priority=False):
         self.regs[address] = int(value) & 0xFFFF
         return True
 
@@ -276,7 +283,8 @@ class FakeDosingValveMaster(object):
         self.writes = []
         self.fail_times = 0
 
-    async def read(self, function, address, count, unit=None):
+    async def read(self, function, address, count, unit=None,
+                   priority=False):
         if self.fail_times > 0:
             self.fail_times -= 1
             raise modbus.ModbusTimeout("假 master 注入超时")
@@ -287,7 +295,8 @@ class FakeDosingValveMaster(object):
         raise modbus.ModbusError("阀假 master 不支持 fc=%d addr=0x%04X"
                                  % (function, address))
 
-    async def write_single(self, function, address, value, unit=None):
+    async def write_single(self, function, address, value, unit=None,
+                           priority=False):
         self.writes.append((function, address, value))
         if function == 6 and address == 1:
             self.tgt_raw = int(value)
@@ -454,6 +463,34 @@ def section_b_devices():
               and "中间位" in dev.text,
               "active=%s state=%s text=%r"
               % (dev._cmd_active, dev.state, dev.text))
+
+        # ---- B4j/k 到位容差 3%：现场稳态偏差不再误判超时（2026-12-07）----
+        # 现场实测：下发 25°（raw 2500 = 27.78%）稳态停在 22.8°（raw 2280
+        # = 25.33%），偏差 2.45% < ARRIVE_TOL_PCT(3%)。旧的 0.5% 判据会
+        # 一直判 Moving 直到 20s 超时误报故障。
+        ok, _ = await dev.set_position(2500 / 90.0)   # 目标 raw=2500 → 27.78%
+        check("B4j 设目标 27.78%（25° 命令）", ok, "%s" % (ok,))
+        m.cur_raw = 2280                       # 22.8° = 25.33%，偏差 2.45%
+        await dev.poll(dev._cmd_at + 30000)    # 远超 20s 超时窗口
+        check("B4j 稳态偏差 2.45% < 3% ⇒ 判到位（不超时、不 Fault）",
+              dev._cmd_active is False
+              and dev._timed_out is False
+              and dev.state != proto.HsfValveState.Fault,
+              "active=%s timeout=%s state=%s"
+              % (dev._cmd_active, dev._timed_out, dev.state))
+        # 门要真能拦：偏差 >3% 仍判 Moving + 超时故障（反证不是无条件放行）
+        ok, _ = await dev.set_position(2500 / 90.0)
+        m.cur_raw = 2000                       # 22.22%，偏差 5.56% > 3%
+        await dev.poll(dev._cmd_at + 10)       # 10ms < move_timeout_ms(50)，先看 Moving
+        check("B4k 偏差 5.56% > 3% ⇒ 仍 Moving（容差门有效）",
+              dev._cmd_active is True
+              and dev.state == proto.HsfValveState.Moving,
+              "active=%s state=%s" % (dev._cmd_active, dev.state))
+        await dev.poll(dev._cmd_at + dev.move_timeout_ms + 100)
+        check("B4k 超时仍 ⇒ Fault（门未破坏超时路径）",
+              dev._timed_out is True
+              and dev.state == proto.HsfValveState.Fault,
+              "timeout=%s state=%s" % (dev._timed_out, dev.state))
     _run(b4())
 
     # ---- B5 阀健康：未配置 / 离线 / 过期 ----
@@ -497,10 +534,12 @@ def section_d_virtual():
             self.model = model
             self.unit = unit
 
-        async def read(self, function, address, count, unit=None):
+        async def read(self, function, address, count, unit=None,
+                   priority=False):
             return self.model.read(function, address, count)
 
-        async def write_single(self, function, address, value, unit=None):
+        async def write_single(self, function, address, value, unit=None,
+                           priority=False):
             self.model.write_single(function, address, value)
             return True
 
@@ -1247,6 +1286,230 @@ def section_f_valve_fault():
         shutil.rmtree(base, ignore_errors=True)
 
 
+# ===========================================================================
+#     G 段：sim 0x0122 七个 op 端到端（写后回读真变，锁住「假成功」）
+# ===========================================================================
+#
+# [为什么单开一段] 此前 server_py/tests 没有任何 CMD_DOSING_FLOW_CONTROL /
+# DOSING_FLOW_OP_* 用例，sim 虚拟从站 write_single 空转（写回 ok 但寄存器
+# 不变）长期没被拦住。本段复用 C 段的 _spin 真装配 + Client 线程口径：
+# 每个 op 都取「发命令前的 0x011F 快照」与「0x0122 应答里的全量快照」
+# （app.py:10034 extra=self._dosing_flow_doc()）对比工程值——**只断言
+# ok=True 不算通过**。
+#
+# [校时判据为什么要注入偏移] 虚拟模型初始化时间戳基准就是 time.time()，
+# 若只比较「前后 timestamp 不同」，正常墙钟每秒都会涨，空操作也能蒙混。
+# 这里在 async 侧（线程启动前）把模型 _ts0 拉回 2 小时，使校时前的快照
+# 时间戳明显偏旧；op6 必须把 timestamp 拉回服务端当前秒（±5s）才算真写。
+# 注入只碰 sim 模型内存、不停轮询/不改产品代码路径，命令仍走真协议。
+
+# 七 op 的写入目标值（与 sim 缺省值都不同，避免「恰好相等」蒙混）：
+#   缺省：price=5.00 / unit=3 / coefficient=1.000 / pulse=5000 /
+#        timeUnit=0 / timestamp≈now / total 持续累加
+G_OP_CASES = (
+    (proto.DOSING_FLOW_OP_PRICE, "price", 7.25, proto.DF_KEY_PRICE, 7.25,
+     "单价"),
+    (proto.DOSING_FLOW_OP_UNIT, "unit", 6, proto.DF_KEY_UNIT, 6, "单位"),
+    (proto.DOSING_FLOW_OP_COEFFICIENT, "coefficient", 1.25,
+     proto.DF_KEY_COEFFICIENT, 1.25, "系数"),
+    (proto.DOSING_FLOW_OP_PULSE, "pulse", 4321, proto.DF_KEY_PULSE, 4321,
+     "校正脉冲"),
+    (proto.DOSING_FLOW_OP_TIME_UNIT, "timeUnit", 1,
+     proto.DF_KEY_TIME_UNIT, 1, "时间单位"),
+)
+
+
+def _g_snapshot(c, wait=6.0):
+    """取一档 0x011F 快照；无应答/离线返回空 dict（判据里会红）。"""
+    r = c.request(proto.CMD_DOSING_FLOW_SNAPSHOT, b"", wait=wait)
+    return r[1] if r and isinstance(r[1], dict) else {}
+
+
+def _g_control(c, payload, wait=6.0):
+    """发一条 0x0122，返回 (ok, err, 应答全量快照)。"""
+    r = c.request(proto.CMD_DOSING_FLOW_CONTROL,
+                  bson.encode(payload), wait=wait)
+    if not r:
+        return False, "无应答", {}
+    doc = r[1] if isinstance(r[1], dict) else {}
+    return doc.get(proto.KEY_OK) is True, str(doc.get(proto.KEY_ERR) or ""), doc
+
+
+def _g_flow_control_scenario(errors, port_holder, hooks):
+    """客户端线程：七 op 端到端 + 权限闸（与 C 段同款异常兜底）。"""
+    try:
+        port = port_holder[0]
+        deadline = time.time() + 20
+        while time.time() < deadline and not _port_open(port):
+            time.sleep(0.1)
+        c = Client("127.0.0.1", port)
+        c.hello()
+        ok, info = c.login("root", "root")
+        if not ok:
+            raise RuntimeError("root 登录失败：%s" % (info,))
+
+        # ---- 等在线（与 C1 同款：总线首拍 3~5s，负载下放宽到 30s）----
+        base = {}
+        deadline = time.time() + 30.0
+        while time.time() < deadline:
+            base = _g_snapshot(c)
+            if base.get(proto.DF_KEY_ONLINE) is True:
+                break
+            time.sleep(0.2)
+        check("G0a 基线快照在线（等首拍）",
+              base.get(proto.DF_KEY_ONLINE) is True,
+              "online=%s" % (base.get(proto.DF_KEY_ONLINE),))
+        # master 懒建（首次 poll 才有模型）：在线后请求 async 侧注入校时
+        # 偏移，再重新取一档快照作为校时判据基线。
+        hooks["want_offset"].set()
+        if not hooks["offset_done"].wait(10.0):
+            raise RuntimeError("校时偏移注入超时（async 侧未就绪）")
+        deadline = time.time() + 10.0
+        while time.time() < deadline:
+            base = _g_snapshot(c)
+            if isinstance(base.get(proto.DF_KEY_TIMESTAMP), int) \
+                    and base[proto.DF_KEY_TIMESTAMP] < time.time() - 3000:
+                break
+            time.sleep(0.2)
+        check("G0b 基线快照在线且时间戳已注入偏移（校时判据前提）",
+              base.get(proto.DF_KEY_ONLINE) is True
+              and isinstance(base.get(proto.DF_KEY_TIMESTAMP), int)
+              and base[proto.DF_KEY_TIMESTAMP] < time.time() - 3000,
+              "online=%s ts=%s now=%.0f"
+              % (base.get(proto.DF_KEY_ONLINE),
+                 base.get(proto.DF_KEY_TIMESTAMP), time.time()))
+
+        # ---- G1~G5：五个参数 op，写后从 0x0122 应答快照回读真值 ----
+        for idx, (op, key, value, snap_key, expect, label) in enumerate(
+                G_OP_CASES, start=1):
+            before = _g_snapshot(c)
+            ok, err, doc = _g_control(c, {"op": op, key: value})
+            got = doc.get(snap_key)
+            old = before.get(snap_key)
+            check("G%d op%d 写%s：ok + 回读真变（%s→%s，期望 %s）"
+                  % (idx, op, label, old, got, expect),
+                  ok and err == "" and got is not None
+                  and abs(float(got) - float(expect)) < 1e-6
+                  and (old is None or abs(float(old) - float(expect)) >= 1e-6),
+                  "ok=%r err=%r before=%s after=%s"
+                  % (ok, err, old, got))
+
+        # ---- G6：校时（时间戳必须跳回服务端当前秒，不能停在注入的旧基准）----
+        before_ts = _g_snapshot(c).get(proto.DF_KEY_TIMESTAMP)
+        t0 = time.time()
+        ok, err, doc = _g_control(c, {"op": proto.DOSING_FLOW_OP_SYNC_TIME})
+        after_ts = doc.get(proto.DF_KEY_TIMESTAMP)
+        now = time.time()
+        check("G6 op6 校时：ok + 无 AttributeError + 时间戳跳到服务端当前秒",
+              ok and "AttributeError" not in err
+              and isinstance(before_ts, int) and isinstance(after_ts, int)
+              and after_ts - before_ts > 3000
+              and abs(after_ts - now) <= 5,
+              "ok=%r err=%r ts=%s→%s now=%.0f 耗时=%.2fs"
+              % (ok, err, before_ts, after_ts, now, now - t0))
+        # 再取一档 0x011F 独立复核（不只看应答里的快照）
+        r2 = _g_snapshot(c)
+        follow_ts = r2.get(proto.DF_KEY_TIMESTAMP)
+        check("G6b 0x011F 独立快照确认校时回读值",
+              isinstance(follow_ts, int) and abs(follow_ts - time.time()) <= 5,
+              "ts=%s now=%.0f" % (follow_ts, time.time()))
+
+        # ---- G7：清总累（total 归零或显著下降，允许 sim 持续累加小容差）----
+        before_total = float(_g_snapshot(c).get(proto.DF_KEY_TOTAL, 0) or 0)
+        ok, err, doc = _g_control(c, {"op": proto.DOSING_FLOW_OP_CLEAR_TOTAL})
+        after_total = float(doc.get(proto.DF_KEY_TOTAL, -1)
+                            if doc.get(proto.DF_KEY_TOTAL) is not None else -1)
+        # [容差口径] sim 模型按 2.27 L/min 持续累加：清完到应答回来
+        # （read_fresh + 网络往返，负载下数秒）total 已从 0 涨到 0.07~0.2。
+        # 判据 = 显著下降（相对 <25%，假成功只会继续涨）+ 绝对小值
+        # （<0.5 L ≈ 13s 累加量，覆盖慢应答）。
+        check("G7 op7 清总累：ok + total 真归零（或显著下降至接近 0）",
+              ok and err == "" and before_total > 0.0
+              and 0.0 <= after_total <= 0.5
+              and after_total < before_total * 0.25,
+              "ok=%r err=%r total=%s→%s"
+              % (ok, err, before_total, after_total))
+        r3 = _g_snapshot(c)
+        follow_total = float(r3.get(proto.DF_KEY_TOTAL, -1)
+                             if r3.get(proto.DF_KEY_TOTAL) is not None else -1)
+        check("G7b 0x011F 独立快照确认总累清零",
+              0.0 <= follow_total <= 0.5
+              and follow_total < before_total * 0.25,
+              "total=%s before=%s" % (follow_total, before_total))
+
+        # ---- G8：普通用户（admin）参数写入被权限闸拒绝 ----
+        time.sleep(0.3)
+        c2 = Client("127.0.0.1", port)
+        c2.hello()
+        ok2, info2 = c2.login("admin", "admin")
+        if not ok2:
+            raise RuntimeError("admin 登录失败：%s" % (info2,))
+        ok_r, err_r, doc_r = _g_control(
+            c2, {"op": proto.DOSING_FLOW_OP_PRICE, "price": 9.99})
+        check("G8 普通用户（admin）0x0122 写参数被拒",
+              ok_r is False and bool(err_r)
+              and doc_r.get(proto.KEY_OK) is not True,
+              "ok=%r err=%r" % (ok_r, err_r))
+        # 只读账户快照仍可用（权限闸只拦写）
+        check("G8b 普通用户快照仍可读",
+              proto.DF_KEY_PRICE in _g_snapshot(c2))
+        c2.close()
+        c.close()
+    except Exception as exc:                            # noqa: BLE001
+        errors.append("%s\n%s" % (exc, traceback.format_exc()))
+
+
+def section_g_flow_control():
+    print("G. sim 0x0122 七 op 端到端（写后回读真变，防假成功）")
+    base = tempfile.mkdtemp(prefix="hsf_dose_ctrl_")
+    log = []
+    errors = []
+    try:
+        async def main():
+            cfg, business, server = await _spin(base, log.append)
+            hooks = {
+                "want_offset": threading.Event(),
+                "offset_done": threading.Event(),
+            }
+            port_holder = [server.port]
+            thread = threading.Thread(
+                target=_g_flow_control_scenario,
+                args=(errors, port_holder, hooks),
+                name="dosing-flow-control")
+            thread.start()
+            done_offset = False
+            try:
+                while thread.is_alive():
+                    if hooks["want_offset"].is_set() and not done_offset:
+                        done_offset = True
+                        # 注入校时判据前提：把 sim 模型时间戳基准拉回 2 小时。
+                        # master 懒建，在线后这里 _master 已是 VirtualMultiMaster。
+                        dev = business.dosing_flow
+                        master = getattr(dev, "_master", None)
+                        model = (master.models.get(7)
+                                 if hasattr(master, "models") else None)
+                        if not isinstance(model,
+                                          virtualdev.VirtualDosingFlowMeter):
+                            raise RuntimeError(
+                                "sim K24 模型装配缺失，无法注入校时偏移")
+                        model._ts0 = time.time() - 7200.0
+                        model._elapsed_s = 0.0
+                        check("G-pre sim 模型注入校时偏移 7200s", True,
+                              "ts0=%.0f" % model._ts0)
+                        hooks["offset_done"].set()
+                    await asyncio.sleep(0.02)
+            finally:
+                thread.join()
+                await business.stop_polling()
+                await server.stop()
+            if errors:
+                raise RuntimeError(errors[0])
+
+        asyncio.run(main())
+    finally:
+        shutil.rmtree(base, ignore_errors=True)
+
+
 def main():
     print("=" * 70)
     print("  加药系统（K24 流量计 + RS485 比例调节阀）回归")
@@ -1257,6 +1520,7 @@ def main():
     section_e_disabled_start_remote_enable()
     section_c_e2e()
     section_f_valve_fault()
+    section_g_flow_control()
     print("\n汇总：PASS %d / FAIL %d" % (PASS, FAIL))
     return 0 if FAIL == 0 else 1
 

@@ -660,7 +660,8 @@ class TurbiditySideState(object):
 
     def __init__(self, side=SIDE_A):
         self.side = int(side)
-        #: index -> {"name","ntu","raw","online"}
+        #: index -> {"name","ntu","raw","online","rangeMin","rangeMax",
+        #: "tempRangeMin","tempRangeMax",...}
         self.items = {}
         self.count = 0
         self.stale_ms = 5000
@@ -747,6 +748,24 @@ class TurbiditySideState(object):
         item = self.items.get(int(index), {})
         val = item.get("gradient")
         return True if val is None else bool(val)
+
+    def temp_range(self):
+        """水温显示渐变范围 (lo, hi)（℃）；缺键/非法返回 None。
+
+        [2026-12-09 用户「不要用别人的，用自己的，新增下」] 水温渐变范围
+        是**自己的一档配置**（远端「模拟量与显示」渐变表新增行，随帧
+        v{i}_tempRangeMin/Max 下发，两台共用同值），不借电箱/电机温度的。
+        缺键（老服务端）返回 None ⇒ 首页回落 0~50 ℃。
+        """
+        for idx in (0, 1):
+            item = self.items.get(idx, {})
+            lo = _f_or_none(item.get("tempRangeMin"))
+            hi = _f_or_none(item.get("tempRangeMax"))
+            if lo is not None and hi is not None:
+                lo, hi = lo / 100.0, hi / 100.0
+                if hi > lo:
+                    return lo, hi
+        return None
 
 
 class TurbidityState(object):
@@ -1388,24 +1407,50 @@ class DosingFlowState(object):
     def apply(self, doc):
         self.online = bool(doc.get(proto.KEY_DF_ONLINE, False))
         self.ready = bool(doc.get(proto.KEY_DF_READY, False))
-        self.known = True
-        for _key, _attr in (("instant", "instant"), ("avg", "avg"),
-                            ("dose", "dose"), ("shift", "shift"),
-                            ("total", "total"), ("price", "price"),
-                            ("coefficient", "coefficient")):
-            setattr(self, _attr, _f_or_none(doc.get(_key)))
-        self.unit = self._i_or_none(doc.get(proto.KEY_DF_UNIT)) or 0
-        self.unit_text = str(doc.get(proto.KEY_DF_UNIT_TEXT) or "")
-        self.time_unit = self._i_or_none(doc.get(proto.KEY_DF_TIME_UNIT)) or 0
-        self.pulse = self._i_or_none(doc.get(proto.KEY_DF_PULSE))
-        self.timestamp = self._i_or_none(doc.get(proto.KEY_DF_TIMESTAMP))
-        # [缺键 = None] info/文案键：服务端没给就保持"没数据"（不拿上一拍
-        # 旧值冒充——每帧整体重解析，与滤速同口径）。
-        for _key, _attr in (("product", "product"),
-                            ("hardware", "hardware"),
-                            ("software", "software")):
-            _val = doc.get(_key)
-            setattr(self, _attr, str(_val) if _val is not None else None)
+        # [2026-12-07 离线帧不冒充真值] 服务端未在线/停用时只回状态键
+        # （online/ready/bus/unitId/text，见 server app.py _dosing_flow_doc），
+        # 不带 price/unit/coefficient/... 等值键。判据 = 快照确实带参数值键：
+        # 只有全量帧才置 known=True 并更新值；光有 online/status 的离线帧
+        # 必须保留旧值/known（不清零、也不把缺省 0/1.000/0 铺进控件冒充真值）。
+        _value_keys = (
+            proto.KEY_DF_INSTANT, proto.KEY_DF_AVG, proto.KEY_DF_DOSE,
+            proto.KEY_DF_SHIFT, proto.KEY_DF_TOTAL, proto.KEY_DF_UNIT,
+            proto.KEY_DF_TIME_UNIT, proto.KEY_DF_PRICE,
+            proto.KEY_DF_COEFFICIENT, proto.KEY_DF_PULSE,
+            proto.KEY_DF_TIMESTAMP,
+        )
+        _has_values = any(_k in doc for _k in _value_keys)
+        if _has_values:
+            # 全量帧（周期推送/快照应答/写后回读）→ 行为与旧版一致：整体重解析。
+            self.known = True
+            for _key, _attr in (("instant", "instant"), ("avg", "avg"),
+                                ("dose", "dose"), ("shift", "shift"),
+                                ("total", "total"), ("price", "price"),
+                                ("coefficient", "coefficient")):
+                setattr(self, _attr, _f_or_none(doc.get(_key)))
+            self.unit = self._i_or_none(doc.get(proto.KEY_DF_UNIT)) or 0
+            self.unit_text = str(doc.get(proto.KEY_DF_UNIT_TEXT) or "")
+            self.time_unit = self._i_or_none(doc.get(proto.KEY_DF_TIME_UNIT)) or 0
+            self.pulse = self._i_or_none(doc.get(proto.KEY_DF_PULSE))
+            self.timestamp = self._i_or_none(doc.get(proto.KEY_DF_TIMESTAMP))
+            # [缺键 = None] info/文案键：服务端没给就保持"没数据"（不拿上一拍
+            # 旧值冒充——每帧整体重解析，与滤速同口径）。
+            for _key, _attr in (("product", "product"),
+                                ("hardware", "hardware"),
+                                ("software", "software")):
+                _val = doc.get(_key)
+                setattr(self, _attr, str(_val) if _val is not None else None)
+        elif self.online:
+            # [在线但没带值键] 异常/老服务端帧：沿用旧"缺键=None"口径清掉旧值，
+            # 但**不**置 known（没拿到真值就不冒充；界面按 "--" 显示）。
+            for _attr in ("instant", "avg", "dose", "shift", "total",
+                          "price", "coefficient", "pulse", "timestamp",
+                          "product", "hardware", "software"):
+                setattr(self, _attr, None)
+            self.unit = 0
+            self.unit_text = ""
+            self.time_unit = 0
+        # [离线帧] 值键与 known 原样保留（不清零、不冒充），只更新状态/身份键。
         self.bus = str(doc.get(proto.KEY_DF_BUS) or "")
         self.unit_id = self._i_or_none(doc.get(proto.KEY_DF_UNIT_ID)) or 0
         self.text = str(doc.get(proto.KEY_DF_TEXT) or "")

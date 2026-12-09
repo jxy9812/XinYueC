@@ -5236,7 +5236,13 @@ deinit 中段 `XObject_thread(object)` / `XObject_eventDispatcher(object)`
   亮灭时长；含复位闪/停、停稳后启动再闪）、`test_button_blink_sim.py`
   （11/0，真实 sim 直接观测 DO7/8/9）、`test_mode_lamp_rules.py`（36/0）、
   `test_sim_full_flow.py`（28/0）；客户端 remote 段覆盖三组控件/载荷/回显。
-- **已知待办（独立复核 found，未修）**：VFD 离线时 is_stopping 可能永真、
+- **已知待办（独立复核 found）**：~~VFD 离线时 is_stopping 可能永真~~
+  **2026-12-08 已修**（现场实锤：变频器离线 ⇒ _stop_requested 无清除路径
+  ⇒ 停止灯永久闪）：VFD 停机标记加 10s 超时兜底（devices.py，超时按频率
+  判据走）+ 关阀 pending 60s 超时兜底与 rebuild_devices 后清除（app.py）；
+  锁 test_mode_lamp_rules.py G1~G4（40/0）、
+  组合循环换相停泵会误熄运行中启动灯、50ms 档低于 100ms tick、
+  复位灯“无锁存按住亮”是否保留需用户确认。
   组合循环换相停泵会误熄运行中启动灯、50ms 档低于 100ms tick、
   复位灯“无锁存按住亮”是否保留需用户确认。
 

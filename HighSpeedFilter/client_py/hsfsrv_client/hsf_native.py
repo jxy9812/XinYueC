@@ -140,6 +140,20 @@ def _load():
     if _DLL_TRIED:
         raise NativeUnavailable("hsb_bridge 动态库不可用")
     _DLL_TRIED = True
+    # [isoc23 shim 2026-12-07] 板端 arm 版 hsb_bridge.so 引用了 glibc>=2.38
+    # 头在 _GNU_SOURCE 下产生的 __isoc23_* 符号（strtol/scanf 族重定向），
+    # 而板端 glibc 2.31 没有它们 ⇒ dlopen 报 undefined symbol。修法：
+    # 先以 RTLD_GLOBAL 加载同目录的 isoc23_shim.so（dlsym(RTLD_NEXT) 转发
+    # 到真 glibc 函数的微型垫片，12-04 板端实锅根修），把这些符号放进
+    # 全局命名空间，随后的 hsb_bridge.so 加载就能解析到。桌面 Windows
+    # 没有这个文件（shim 只服务 Linux arm 部署）⇒ 文件不存在就跳过，
+    # 一切照旧；加载失败也跳过（不挡主桥）。
+    shim_path = os.path.join(_bin_dir(), "isoc23_shim.so")
+    if os.name != "nt" and os.path.isfile(shim_path):
+        try:
+            ctypes.CDLL(shim_path, mode=ctypes.RTLD_GLOBAL)
+        except OSError:
+            pass
     path = library_path()
     if not os.path.isfile(path):
         raise NativeUnavailable(

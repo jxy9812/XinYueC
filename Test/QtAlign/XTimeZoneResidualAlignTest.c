@@ -908,7 +908,7 @@ XQ_TEST(XDateTimeEdit, TimeZoneSection)
             tzSaved[n] = '\0';
             tzHad = 1;
         }
-        setenv("TZ", "UTC", 1);
+        xtzr_tzSet("TZ", "UTC");
     }
 
     /* 值固定为 2024-01-15 12:00:00.000（与 Qt 探针同值）。〔2026-12-04
@@ -1117,8 +1117,8 @@ XQ_TEST(XDateTimeEdit, TimeZoneSection)
         XQ_CHECK((XDateTimeEdit_displayedSections(e) & 0x00040) == 0);
     }
 
-    if (tzHad) setenv("TZ", tzSaved, 1);
-    else unsetenv("TZ");
+    if (tzHad) xtzr_tzSet("TZ", tzSaved);
+    else xtzr_tzUnset("TZ");
     XClassDelete((XClass*)e);
 }
 

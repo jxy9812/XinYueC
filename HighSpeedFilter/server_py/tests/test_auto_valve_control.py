@@ -7,16 +7,24 @@
 的数据，自动控制进水调节阀的开度来调节流量计的流量；加药调节阀同理，根据
 设定的加药流量自动调整加药调节阀的开合度。闭环，要用 pid 吧」
 
+[用户口径 2026-12-07 稳瞬时流量] 进水阀流量闭环稳定的是**瞬时流量
+（m³/h）**，不需要过滤面积 —— 面积只服务滤速显示（显示换算项保留不动）。
+闭环测量值 = ctx.flow_instant()（主流量计 m³/h 原值）；启动闸改
+flow_ready()（只查流量计启用，与加药阀 dosing_flow_ready 同口径）。
+
 [测什么]
   A. 配置面：缺省 valveControl（两台、fixed/50%）、save/load 往返、
-     GET 文档形状、坏值回缺省（_auto_vc_view）。
+     GET 文档形状、坏值回缺省（_auto_vc_view）；
+     [PID 全局化 2026-12-09] 模式级三键 + 全局 valvePid（A4b/A6~A9）：
+     旧格式（模式内 kp/ki/kd）一次性迁移为全局初值，新格式直接生效。
   B. 控制器（假 ctx，真 AutoController）：
      · 固定开度：选中的阀下发 openPct；同值不重发；改设定重发；
      · 流量闭环 PID：首拍从当前开度限幅步进、误差方向正确、积分累积、
        输出 0~100 夹取、死区内不重发；
-     · 读不到测量值 ⇒ 保持（不下发）；
-     · 模式不再选中该阀 ⇒ 关回 0%；
-     · 设备级启动闸：未装配/未启用、流量闭环缺过滤面积/加药流量计未启用。
+     · 读不到测量值 → 保持（不下发）；
+     · 模式不再选中该阀 → 关回 0%；
+     · 设备级启动闸：未装配/未启用、流量闭环主流量计未启用/加药流量计
+       未启用（不再看过滤面积）。
   C. 真 App + 真 XLink + --sim（临时端口）：auto 节 SET/GET 往返含
      valveControl；非法控制方式整包拒 + 回滚。
 
@@ -91,19 +99,17 @@ def section_a_config():
             proto.AUTO_VC_MODE: proto.AUTO_VC_MODE_FLOW,
             proto.AUTO_VC_FLOW_SET: 12.5,
             proto.AUTO_VC_OPEN_PCT: 33.0,
-            proto.AUTO_VC_KP: 7.0,
-            proto.AUTO_VC_KI: 0.5,
         })
         cfg.save()
         c2 = _new_cfg(base)
         c2.load()
         v2 = c2.auto["produce"][proto.AUTO_VC_KEY]["inletValve"]
-        check("A3 valveControl 落盘往返（flow/12.5/33/7/0.5）",
+        check("A3 valveControl 落盘往返（三键 flow/12.5/33；PID 不落模式级）",
               v2.get(proto.AUTO_VC_MODE) == proto.AUTO_VC_MODE_FLOW
               and abs(float(v2.get(proto.AUTO_VC_FLOW_SET)) - 12.5) < 1e-6
               and abs(float(v2.get(proto.AUTO_VC_OPEN_PCT)) - 33.0) < 1e-6
-              and abs(float(v2.get(proto.AUTO_VC_KP)) - 7.0) < 1e-6
-              and abs(float(v2.get(proto.AUTO_VC_KI)) - 0.5) < 1e-6,
+              and set(v2) == {proto.AUTO_VC_MODE, proto.AUTO_VC_OPEN_PCT,
+                              proto.AUTO_VC_FLOW_SET},
               "%s" % (v2,))
 
         # App GET 文档：每模式都带两台（缺键回缺省）
@@ -117,6 +123,14 @@ def section_a_config():
               and abs(gm["dosingValve"][proto.AUTO_VC_OPEN_PCT] - 50.0)
               < 1e-9,
               "%s" % (gm,))
+        check("A4b GET auto 文档带全局 valvePid（两台、缺省 kp5/ki1/kd0）",
+              set(doc.get(proto.AUTO_PID_KEY) or {})
+              == set(proto.AUTO_VC_DEVICES)
+              and abs(doc[proto.AUTO_PID_KEY]["inletValve"][
+                  proto.AUTO_VC_KP] - proto.AUTO_VC_KP_DEF) < 1e-9
+              and abs(doc[proto.AUTO_PID_KEY]["dosingValve"][
+                  proto.AUTO_VC_KI] - proto.AUTO_VC_KI_DEF) < 1e-9,
+              "%s" % (doc.get(proto.AUTO_PID_KEY),))
 
         # _auto_vc_view：坏值逐键回缺省、越界夹取
         bad = {proto.AUTO_VC_MODE: "bogus", proto.AUTO_VC_OPEN_PCT: 999,
@@ -124,12 +138,71 @@ def section_a_config():
         view = app_mod._auto_vc_view(
             {proto.AUTO_VC_KEY: {"inletValve": bad}}, "inletValve")
         check("A5 坏值归一化（模式回 fixed、开度夹 100、坏数字回缺省、"
-              "负增益夹 0）",
+              "kp 键不再出现在模式级视图）",
               view[proto.AUTO_VC_MODE] == proto.AUTO_VC_MODE_FIXED
               and abs(view[proto.AUTO_VC_OPEN_PCT] - 100.0) < 1e-9
               and abs(view[proto.AUTO_VC_FLOW_SET] - 10.0) < 1e-9
-              and abs(view[proto.AUTO_VC_KP]) < 1e-9,
+              and proto.AUTO_VC_KP not in view,
               "%s" % (view,))
+
+        # ---- [PID 全局化 2026-12-09] 迁移 / 新格式 / 缺省三检 ----
+        # A6 旧格式：配置文件里模式内带 kp/ki/kd、auto 节无 valvePid 键
+        # （旧版落盘的形状）⇒ load 抓产水模式现值迁为全局初值（现场整定
+        # 结果不丢）+ 模式级瘦身为三键。
+        import io as _io
+        import json as _json
+        _p = c2.config_path
+        with _io.open(_p, "r", encoding="utf-8") as _fh:
+            _disk = _json.load(_fh)
+        _auto = _disk.get(proto.CFG_SECTION_AUTO) or {}
+        _auto.pop(proto.AUTO_PID_KEY, None)
+        # 落盘文件的模式级键是 snake_case "valve_control"（save 侧写它；
+        # load 两侧同认）——旧格式注入必须用文件键形，不是协议键。
+        _vc = (((_auto.get("modes") or {}).get("produce") or {})
+               .get("valve_control") or {})
+        _vc.setdefault("inletValve", {})
+        _vc["inletValve"][proto.AUTO_VC_KP] = 8.0
+        _vc["inletValve"][proto.AUTO_VC_KI] = 0.4
+        _vc["inletValve"][proto.AUTO_VC_KD] = 0.05
+        with _io.open(_p, "w", encoding="utf-8") as _fh:
+            _json.dump(_disk, _fh, ensure_ascii=False, indent=2)
+        c3 = _new_cfg(base)
+        c3.load()
+        got_pid = c3.valve_pid["inletValve"]
+        v3 = c3.auto["produce"][proto.AUTO_VC_KEY]["inletValve"]
+        check("A6 旧格式迁移：产水模式 kp/ki/kd → 全局 valvePid（现场整定不丢）",
+              abs(got_pid.get(proto.AUTO_VC_KP) - 8.0) < 1e-9
+              and abs(got_pid.get(proto.AUTO_VC_KI) - 0.4) < 1e-9
+              and abs(got_pid.get(proto.AUTO_VC_KD) - 0.05) < 1e-9,
+              "%s" % (c3.valve_pid,))
+        check("A7 迁移后模式级 valveControl 只有三键（旧 PID 键宽松丢弃）",
+              set(v3) == {proto.AUTO_VC_MODE, proto.AUTO_VC_OPEN_PCT,
+                          proto.AUTO_VC_FLOW_SET},
+              "%s" % (v3,))
+        # A8 新格式：auto 节带 valvePid → load 直接生效（不走迁移）。
+        c3.valve_pid["inletValve"] = proto.clamp_valve_pid(
+            "inletValve", {proto.AUTO_VC_KP: 6.5, proto.AUTO_VC_KI: 0.9,
+                           proto.AUTO_VC_KD: 0.01})
+        c3.save()
+        c4 = _new_cfg(base)
+        c4.load()
+        check("A8 新格式往返：auto.valvePid 落盘 → load 生效",
+              abs(c4.valve_pid["inletValve"].get(proto.AUTO_VC_KP) - 6.5)
+              < 1e-9
+              and abs(c4.valve_pid["inletValve"].get(proto.AUTO_VC_KI) - 0.9)
+              < 1e-9
+              and abs(c4.valve_pid["inletValve"].get(proto.AUTO_VC_KD) - 0.01)
+              < 1e-9,
+              "%s" % (c4.valve_pid,))
+        check("A9 缺省全局 PID = kp5/ki1/kd0（两台各一份）",
+              all(abs(c2.valve_pid[d][proto.AUTO_VC_KP]
+                      - proto.AUTO_VC_KP_DEF) < 1e-9
+                  and abs(c2.valve_pid[d][proto.AUTO_VC_KI]
+                          - proto.AUTO_VC_KI_DEF) < 1e-9
+                  and abs(c2.valve_pid[d][proto.AUTO_VC_KD]
+                          - proto.AUTO_VC_KD_DEF) < 1e-9
+                  for d in proto.AUTO_VC_DEVICES),
+              "%s" % (c2.valve_pid,))
     finally:
         shutil.rmtree(base, ignore_errors=True)
 
@@ -148,7 +221,13 @@ class FakeReg(object):
 
 
 class FakeCtx(object):
-    """只实现 AutoController 调节阀路径需要的接口。"""
+    """只实现 AutoController 调节阀路径需要的接口。
+
+    [fake 口径 2026-12-07] velocity 字段现在语义 = 主流量计瞬时流量
+    （m³/h），由 flow_instant() 吐给闭环 —— B 段 PID 数字按 m³/h 口径
+    重标（原口径是滤速 m/h）。area/filter_area_m2 仅滤速显示用，闭环
+    路径不再消费；flow_ready/dosing_ready 对齐两端"只查启用"的闸。
+    """
 
     def __init__(self):
         self.now = 1000
@@ -165,8 +244,12 @@ class FakeCtx(object):
         self.velocity = 5.0
         self.dosing = 1.0
         self.area = 10.0
+        self.main_flow_ready = True
         self.dosing_ready = True
         self.regs = {"inletValve": FakeReg(), "dosingValve": FakeReg()}
+        # [PID 全局化 2026-12-09] 闭环增益从全局取（valve_pid()）⇐ 假表。
+        self.vpid = {dev: proto.default_valve_pid(dev)
+                     for dev in proto.AUTO_VC_DEVICES}
 
     def now_ms(self):
         return self.now
@@ -191,8 +274,8 @@ class FakeCtx(object):
         dflt = proto.default_valve_control(rid)
         sub = (self.vc.get(mode) or {}).get(rid) or {}
         out = dict(dflt)
-        for key in (proto.AUTO_VC_OPEN_PCT, proto.AUTO_VC_FLOW_SET,
-                    proto.AUTO_VC_KP, proto.AUTO_VC_KI, proto.AUTO_VC_KD):
+        # [PID 全局化 2026-12-09] 键表只剩工艺三键（增益走 valve_pid()）。
+        for key in (proto.AUTO_VC_OPEN_PCT, proto.AUTO_VC_FLOW_SET):
             try:
                 out[key] = float(sub.get(key, dflt[key]))
             except (TypeError, ValueError):
@@ -201,11 +284,23 @@ class FakeCtx(object):
         out[proto.AUTO_VC_MODE] = mode_v
         return out
 
+    def valve_pid(self, rid):
+        """假全局 PID（真 ctx 从 cfg.valve_pid 取；测试经 vpid 注入）。"""
+        return dict(self.vpid.get(rid) or proto.default_valve_pid(rid))
+
     def filter_area_m2(self):
         return self.area
 
     def flow_velocity_mh(self):
+        # 滤速显示口径保留（闭环不再走这里）；假实现按 area 换算。
+        return None if (self.velocity is None or self.area <= 0.0) \
+            else self.velocity / self.area
+
+    def flow_instant(self):
         return self.velocity
+
+    def flow_ready(self):
+        return self.main_flow_ready
 
     def dosing_flow_instant(self):
         return self.dosing
@@ -277,7 +372,7 @@ def section_b_controller():
 
     async def scenario_fixed():
         await _drive(ctl, ctx, [(1000, None), (2000, None)])
-        # 改设定 ⇒ 重发
+        # 改设定 → 重发
         await _drive(ctl, ctx, [(3000, lambda: ctx.vc["produce"][
             "inletValve"].update({proto.AUTO_VC_OPEN_PCT: 65.0}))])
     asyncio.run(scenario_fixed())
@@ -291,41 +386,43 @@ def section_b_controller():
     ctl = _make_ctl(ctx)
     ctx.vc["produce"]["inletValve"].update({
         proto.AUTO_VC_MODE: proto.AUTO_VC_MODE_FLOW,
-        proto.AUTO_VC_FLOW_SET: 10.0,
+        proto.AUTO_VC_FLOW_SET: 10.0})
+    # [PID 全局化 2026-12-09] 增益注入改走全局 vpid（数值同旧口径）。
+    ctx.vpid["inletValve"].update({
         proto.AUTO_VC_KP: 5.0, proto.AUTO_VC_KI: 1.0,
         proto.AUTO_VC_KD: 0.0})
     ctx.devices["produce"] = ["inletValve"]
-    ctx.velocity = 5.0
+    ctx.velocity = 5.0          # m³/h：设定 10 → 误差 5，PID 数字同口径
 
     async def scenario_flow():
         await _drive(ctl, ctx, [(1000, None), (2000, None), (3000, None)])
     asyncio.run(scenario_flow())
     flow_cmds = [p for rid, p in ctx.cmds if rid == "inletValve"]
-    # 首拍（无历史开度）：e=5、kp=5 ⇒ 25（首拍 dt=0 不计积分）；
-    # 次拍积分 +5 ⇒ 30；第三拍积分 +10 ⇒ 35。
+    # 首拍（无历史开度）：e=5、kp=5 → 25（首拍 dt=0 不计积分）；
+    # 次拍积分 +5 → 30；第三拍积分 +10 → 35。
     check("B2 流量闭环：误差方向正确 + 积分累积（首拍不计积分）",
           flow_cmds[:3] == [25.0, 30.0, 35.0],
           "%s" % (flow_cmds,))
 
-    # 读不到测量值 ⇒ 保持（不再下发）
+    # 读不到测量值 → 保持（不再下发）
     async def scenario_hold():
         await _drive(ctl, ctx, [
             (4000, lambda: setattr(ctx, "velocity", None)),
             (5000, None)])
     asyncio.run(scenario_hold())
     flow_cmds2 = [p for rid, p in ctx.cmds if rid == "inletValve"]
-    check("B3 流量读数不可用 ⇒ 保持当前开度（不下发新命令）",
+    check("B3 流量读数不可用 → 保持当前开度（不下发新命令）",
           len(flow_cmds2) == len(flow_cmds),
           "%s" % (flow_cmds2,))
 
-    # 模式不再选中该阀 ⇒ 关回 0%
+    # 模式不再选中该阀 → 关回 0%
     async def scenario_close():
         ctx.velocity = 5.0
         await _drive(ctl, ctx, [(6000, lambda: ctx.devices.update(
             {"produce": []}))])
     asyncio.run(scenario_close())
     flow_cmds3 = [p for rid, p in ctx.cmds if rid == "inletValve"]
-    check("B4 模式不再选中该阀 ⇒ 关回 0%",
+    check("B4 模式不再选中该阀 → 关回 0%",
           flow_cmds3[-1] == 0.0, "%s" % (flow_cmds3,))
 
     # 输出夹取 0..100（巨大误差）
@@ -333,15 +430,17 @@ def section_b_controller():
     ctl = _make_ctl(ctx)
     ctx.vc["produce"]["inletValve"].update({
         proto.AUTO_VC_MODE: proto.AUTO_VC_MODE_FLOW,
-        proto.AUTO_VC_FLOW_SET: 100.0, proto.AUTO_VC_KP: 100.0,
-        proto.AUTO_VC_KI: 0.0, proto.AUTO_VC_KD: 0.0})
+        proto.AUTO_VC_FLOW_SET: 100.0})
+    ctx.vpid["inletValve"].update({
+        proto.AUTO_VC_KP: 100.0, proto.AUTO_VC_KI: 0.0,
+        proto.AUTO_VC_KD: 0.0})
     ctx.devices["produce"] = ["inletValve"]
     ctx.velocity = 0.0
 
     async def scenario_clamp():
         await _drive(ctl, ctx, [(1000, None)])
     asyncio.run(scenario_clamp())
-    check("B5 巨大误差 ⇒ 输出夹到 100%（不越界）",
+    check("B5 巨大误差 → 输出夹到 100%（不越界）",
           ctx.cmds and ctx.cmds[0] == ("inletValve", 100.0),
           "%s" % (ctx.cmds,))
 
@@ -350,15 +449,17 @@ def section_b_controller():
     ctl = _make_ctl(ctx)
     ctx.vc["produce"]["dosingValve"].update({
         proto.AUTO_VC_MODE: proto.AUTO_VC_MODE_FLOW,
-        proto.AUTO_VC_FLOW_SET: 2.0, proto.AUTO_VC_KP: 10.0,
-        proto.AUTO_VC_KI: 0.0, proto.AUTO_VC_KD: 0.0})
+        proto.AUTO_VC_FLOW_SET: 2.0})
+    ctx.vpid["dosingValve"].update({
+        proto.AUTO_VC_KP: 10.0, proto.AUTO_VC_KI: 0.0,
+        proto.AUTO_VC_KD: 0.0})
     ctx.devices["produce"] = ["dosingValve"]
     ctx.dosing = 1.0
 
     async def scenario_dosing():
         await _drive(ctl, ctx, [(1000, None)])
     asyncio.run(scenario_dosing())
-    check("B6 加药阀闭环：用加药流量计瞬时值（误差 1.0 ⇒ 10%，限幅 20）",
+    check("B6 加药阀闭环：用加药流量计瞬时值（误差 1.0 → 10%，限幅 20）",
           ctx.cmds and ctx.cmds[0] == ("dosingValve", 10.0),
           "%s" % (ctx.cmds,))
 
@@ -368,18 +469,18 @@ def section_b_controller():
     ctx.regs["inletValve"].enabled = False
     err = ctl._device_error_for({"devices": ["inletValve"]}, "产水",
                                 mode="produce")
-    check("B7 进水调节阀未启用/未装配 ⇒ 启动闸拒绝",
+    check("B7 进水调节阀未启用/未装配 → 启动闸拒绝",
           "进水调节阀" in err, "%r" % (err,))
     ctx.regs["inletValve"].enabled = True
     ctx.vc["produce"]["inletValve"][proto.AUTO_VC_MODE] = \
         proto.AUTO_VC_MODE_FLOW
-    ctx.area = 0.0
+    ctx.main_flow_ready = False
     err = ctl._device_error_for({"devices": ["inletValve"]}, "产水",
                                 mode="produce")
-    check("B8 流量闭环但过滤面积为 0 ⇒ 启动闸拒绝",
-          "过滤面积" in err, "%r" % (err,))
-    ctx.area = 10.0
-    check("B9 流量闭环 + 面积已设 ⇒ 放行",
+    check("B8 流量闭环但主流量计未启用 → 启动闸拒绝",
+          "主流量计" in err, "%r" % (err,))
+    ctx.main_flow_ready = True
+    check("B9 流量闭环 + 主流量计启用 → 放行（不看过滤面积）",
           ctl._device_error_for({"devices": ["inletValve"]}, "产水",
                                 mode="produce") == "", "")
     ctx.vc["produce"]["dosingValve"][proto.AUTO_VC_MODE] = \
@@ -387,7 +488,7 @@ def section_b_controller():
     ctx.dosing_ready = False
     err = ctl._device_error_for({"devices": ["dosingValve"]}, "产水",
                                 mode="produce")
-    check("B10 加药流量闭环但加药流量计未启用 ⇒ 启动闸拒绝",
+    check("B10 加药流量闭环但加药流量计未启用 → 启动闸拒绝",
           "加药流量计" in err, "%r" % (err,))
 
 
@@ -439,12 +540,14 @@ def section_c_e2e():
             echo = (((doc or {}).get("auto") or {}).get("modes") or {}).get(
                 "produce", {}).get(proto.AUTO_VC_KEY, {}).get(
                     "inletValve", {})
-            check("C2 SET valveControl：ok + 回显生效值",
+            check("C2 SET valveControl：ok + 回显生效值（旧 PID 键宽松忽略）",
                   doc.get("ok") is True
                   and echo.get(proto.AUTO_VC_MODE) == "flow"
                   and abs(float(echo.get(proto.AUTO_VC_FLOW_SET)) - 8.5)
                   < 1e-6
-                  and abs(float(echo.get(proto.AUTO_VC_KI)) - 0.75) < 1e-6,
+                  and proto.AUTO_VC_KP not in echo
+                  and proto.AUTO_VC_KI not in echo
+                  and proto.AUTO_VC_KD not in echo,
                   "ok=%s echo=%s" % (doc.get("ok"), echo))
             check("C3 配置落盘到 cfg.auto（服务端运行期生效）",
                   biz.cfg.auto["produce"][proto.AUTO_VC_KEY]["inletValve"]
@@ -461,7 +564,7 @@ def section_c_e2e():
             doc = r[1] if r else {}
             after = dict(biz.cfg.auto["produce"][proto.AUTO_VC_KEY]
                          ["inletValve"])
-            check("C4 非法控制方式 ⇒ ok=false 且文案点明 fixed/flow",
+            check("C4 非法控制方式 → ok=false 且文案点明 fixed/flow",
                   doc.get("ok") is False
                   and "fixed/flow" in str(doc.get("err")),
                   "ok=%s err=%r" % (doc.get("ok"), doc.get("err")))
@@ -475,7 +578,7 @@ def section_c_e2e():
                     proto.AUTO_VC_KEY: {"noSuchValve": {"mode": "fixed"}}}},
             }), wait=8.0)
             doc = r[1] if r else {}
-            check("C6 未知调节阀键 ⇒ 明确拒（拼错键不静默丢）",
+            check("C6 未知调节阀键 → 明确拒（拼错键不静默丢）",
                   doc.get("ok") is False and "未知调节阀" in str(
                       doc.get("err")),
                   "ok=%s err=%r" % (doc.get("ok"), doc.get("err")))
@@ -506,12 +609,14 @@ def section_c_e2e():
             insts = cyc.get("instances") or []
             got = (insts[0].get(proto.AUTO_VC_KEY) or {}).get(
                 "inletValve", {}) if insts else {}
-            check("C7 循环实例 SET valveControl：ok + 回显逐实例覆盖值",
+            check("C7 循环实例 SET valveControl：ok + 回显逐实例覆盖值"
+                  "（旧 PID 键宽松忽略）",
                   doc.get("ok") is True and len(insts) == 2
                   and got.get(proto.AUTO_VC_MODE) == "flow"
                   and abs(float(got.get(proto.AUTO_VC_FLOW_SET)) - 7.5)
                   < 1e-6
-                  and abs(float(got.get(proto.AUTO_VC_KP)) - 4.5) < 1e-6,
+                  and proto.AUTO_VC_KP not in got
+                  and proto.AUTO_VC_KI not in got,
                   "ok=%s got=%s" % (doc.get("ok"), got))
             check("C8 循环实例 valveControl 落在配置（运行期数据源）",
                   biz.cfg.auto_cycle["instances"][0].get("valve_control", {})
@@ -527,7 +632,7 @@ def section_c_e2e():
             doc = r[1] if r else {}
             still = (biz.cfg.auto_cycle["instances"][0].get(
                 "valve_control") or {}).get("inletValve", {})
-            check("C9 循环实例未知调节阀 ⇒ 明确拒 + 整包回滚",
+            check("C9 循环实例未知调节阀 → 明确拒 + 整包回滚",
                   doc.get("ok") is False and "未知调节阀" in str(
                       doc.get("err"))
                   and still.get(proto.AUTO_VC_MODE) == "flow",
@@ -581,14 +686,14 @@ def section_d_live_loop():
             if not ok:
                 raise RuntimeError("root 登录失败：%s" % (info,))
 
-            # 过滤面积 0.72 m²：sim 流量 3.6 m³/h ⇒ 滤速 5 m/h。
-            r = c.request(proto.CMD_CONFIG_SET, bson.encode({
-                "section": "collect",
-                proto.CFGK_FILTER_AREA_M2: 0.72,
-            }), wait=8.0)
-            check("D1 设置过滤面积（0.72 m²）成功",
-                  r and r[1].get("ok") is True, "%r" % (r[1] if r else None))
-            # 产水模式：只选进水调节阀，流量闭环设定 10 m/h。
+            # [稳瞬时流量 2026-12-07] 闭环测量/设定都是 m³/h：sim 主流量计
+            # 基准 3.6 m³/h（VirtualFlowMeter.BASE_FLOW），不再设过滤面积
+            # （面积只服务滤速显示，闭环路径不消费）。
+            r = c.request(proto.CMD_CONFIG_GET, b"", wait=6.0)
+            col = (r[1] or {}).get("collect") or {}
+            check("D1 collect 文档仍带滤速面积键（显示项保留，闭环不用）",
+                  proto.CFGK_FILTER_AREA_M2 in col, "%s" % sorted(col)[:8])
+            # 产水模式：只选进水调节阀，流量闭环设定 10 m³/h。
             r = c.request(proto.CMD_CONFIG_SET, bson.encode({
                 "section": "auto",
                 "modes": {"produce": {
@@ -598,7 +703,7 @@ def section_d_live_loop():
                         "kp": 5.0, "ki": 1.0, "kd": 0.0}},
                 }},
             }), wait=8.0)
-            check("D2 产水模式配流量闭环（设定 10 m/h）",
+            check("D2 产水模式配流量闭环（设定 10 m³/h）",
                   r and r[1].get("ok") is True, "%r" % (r[1] if r else None))
             c.request(proto.CMD_RUN_MODE, bson.encode({"mode": 1}), wait=5.0)
             r = c.request(proto.CMD_AUTO_CONTROL, bson.encode(
@@ -626,8 +731,8 @@ def section_d_live_loop():
                   any("流量闭环" in m for m in log),
                   "tail=%r" % (log[-3:],))
 
-            # 停止 ⇒ 控制器停 + 全停设备（缺省 resetValvesOnStop=True）
-            # ⇒ 调节阀收到关回 0%。
+            # 停止 → 控制器停 + 全停设备（缺省 resetValvesOnStop=True）
+            # → 调节阀收到关回 0%。
             r = c.request(proto.CMD_AUTO_CONTROL, bson.encode(
                 {"on": False}), wait=8.0)
             check("D6 停止受理", r and r[1].get("ok") is True,
@@ -739,7 +844,7 @@ def section_e_autotune():
             # 非法设备明确拒
             r = _req(proto.CMD_VALVE_AUTOTUNE,
                      {"device": "noSuchValve", "action": "start"})
-            check("E1 未知调节阀 ⇒ 明确拒",
+            check("E1 未知调节阀 → 明确拒",
                   r and r[1].get("ok") is False
                   and "inletValve" in str(r[1].get("err")),
                   "%r" % (r[1] if r else None))
@@ -760,7 +865,7 @@ def section_e_autotune():
                 if doc.get("done"):
                     break
             took = time.time() - t0
-            check("E3 整定完成且 Kp/Ki 合理（g≈0.083 ⇒ Kp≈6）",
+            check("E3 整定完成且 Kp/Ki 合理（g≈0.083 → Kp≈6）",
                   doc.get("ok") is True
                   and 1.0 < float(doc.get("kp") or 0) < 20.0
                   and 0.0 < float(doc.get("ki") or 0) < 5.0
@@ -778,7 +883,7 @@ def section_e_autotune():
             _req(proto.CMD_RUN_MODE, {"mode": 1})
             r = _req(proto.CMD_VALVE_AUTOTUNE,
                      {"device": "inletValve", "action": "start"})
-            check("E5 自动模式 ⇒ 整定拒绝（提示先切手动）",
+            check("E5 自动模式 → 整定拒绝（提示先切手动）",
                   r and r[1].get("ok") is False
                   and "手动" in str(r[1].get("err")),
                   "%r" % (r[1] if r else None))
@@ -845,17 +950,15 @@ def section_f_cycle_instance():
     base = {dev: proto.default_valve_control(dev)
             for dev in proto.AUTO_VC_DEVICES}
     base["inletValve"].update({proto.AUTO_VC_MODE: proto.AUTO_VC_MODE_FIXED,
-                               proto.AUTO_VC_OPEN_PCT: 40.0,
-                               proto.AUTO_VC_KI: 0.7})
+                               proto.AUTO_VC_OPEN_PCT: 40.0})
     merged = proto.merge_valve_control(base, {"inletValve": {
         proto.AUTO_VC_MODE: proto.AUTO_VC_MODE_FLOW,
-        proto.AUTO_VC_FLOW_SET: 8.0,
-        proto.AUTO_VC_KP: 3.0}})
-    check("F1 实例覆盖：只改显式阀/键，其余沿用模式级",
+        proto.AUTO_VC_FLOW_SET: 8.0}})
+    check("F1 实例覆盖：只改显式阀/键，其余沿用模式级（PID 键已出局）",
           merged["inletValve"][proto.AUTO_VC_MODE] == proto.AUTO_VC_MODE_FLOW
           and abs(merged["inletValve"][proto.AUTO_VC_FLOW_SET] - 8.0) < 1e-9
-          and abs(merged["inletValve"][proto.AUTO_VC_KP] - 3.0) < 1e-9
-          and abs(merged["inletValve"][proto.AUTO_VC_KI] - 0.7) < 1e-9
+          and proto.AUTO_VC_KP not in merged["inletValve"]
+          and proto.AUTO_VC_KI not in merged["inletValve"]
           and merged["dosingValve"][proto.AUTO_VC_MODE]
           == proto.AUTO_VC_MODE_FIXED,
           "%s" % (merged,))
@@ -898,27 +1001,27 @@ def section_f_cycle_instance():
     check("F3 组合循环按当前实例开度下发（80% 而非模式级 30%）",
           inlet_cmds[:1] == [80.0], "%s" % (inlet_cmds,))
 
-    # F4 设备级启动闸读实例配置：实例 flow 但面积未设 ⇒ 拒绝。
-    ctx.area = 0.0
+    # F4 设备级启动闸读实例配置：实例 flow 但主流量计未启用 → 拒绝。
+    ctx.main_flow_ready = False
     ctl._cycle_cfg["instances"][0]["valve_control"]["inletValve"] = {
         proto.AUTO_VC_MODE: proto.AUTO_VC_MODE_FLOW,
         proto.AUTO_VC_FLOW_SET: 5.0}
     err = ctl._mode_device_error("produce")
-    ctx.area = 10.0
+    ctx.main_flow_ready = True
     ok_err = ctl._mode_device_error("produce")
-    check("F4 启动闸按实例覆盖判流量闭环前置（面积 0 拒 / 有面积放行）",
-          "过滤面积" in err and ok_err == "",
-          "area0=%r area10=%r" % (err, ok_err))
+    check("F4 启动闸按实例覆盖判流量闭环前置（流量计未启用拒 / 启用放行）",
+          "主流量计" in err and ok_err == "",
+          "notready=%r ready=%r" % (err, ok_err))
 
     # F5 循环**启动前**校验走展开计划里的 snake_case 实例对象（raw item），
-    # 不能只认 `_mode_cfg_for` 的 camelCase ⇒ 两种键形都必须生效。
-    ctx.area = 0.0
+    # 不能只认 `_mode_cfg_for` 的 camelCase → 两种键形都必须生效。
+    ctx.main_flow_ready = False
     raw_item = dict(ctl._cycle_cfg["instances"][0])
     raw_item["_title"] = "产水模式1"
     err_raw = ctl._device_error_for(raw_item, raw_item["_title"],
                                     mode=raw_item["mode"])
     check("F5 启动前设备校验认 snake_case 实例覆盖（valve_control）",
-          "过滤面积" in err_raw, "%r" % (err_raw,))
+          "主流量计" in err_raw, "%r" % (err_raw,))
 
 
 def main():

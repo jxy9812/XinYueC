@@ -557,6 +557,14 @@ bool XPlatformGraphicsDriver_createVulkanWindowSurface(void* instance,
     return true;
 }
 
+bool XPlatformGraphicsDriver_windowOnVirtualDisplay(XWindow* window)
+{
+    /* [2026-12-08 拖动黑闪] X11 板端无间接显示驱动概念：物理显示器直连
+       （EGL/原生 X），恒 false。远端 X (Xrdp) 如需同款稳健通道在此扩展。 */
+    (void)window;
+    return false;
+}
+
 void XPlatformGraphicsDriver_destroyVulkanWindowSurface(void* instance,
                                                         void* surface)
 {
@@ -640,6 +648,12 @@ bool XPlatformGraphicsDriver_createVulkanWindowSurface(void* instance,
 {
     (void)instance; (void)window;
     if (outSurface) *outSurface = NULL;
+    return false;
+}
+
+bool XPlatformGraphicsDriver_windowOnVirtualDisplay(XWindow* window)
+{
+    (void)window;
     return false;
 }
 void XPlatformGraphicsDriver_destroyVulkanWindowSurface(void* instance,

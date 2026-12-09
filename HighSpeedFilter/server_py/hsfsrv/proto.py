@@ -342,8 +342,12 @@ CMD_TURBIDITY_SNAPSHOT = 0x0112
 #: 浊度仪遥测周期推送主题（载荷 = 两台浊度 BSON）。
 TOPIC_TURBIDITY_STATUS = 0x00010009
 
-#: 进水泵台数（当前 1 台；结构上留多台位置）。
-HSF_PUMP_COUNT = 1
+#: 泵台数（2026-12-07：2 台 —— 进水泵 DO6 + 加药搅拌泵 DO10，均为
+#: 数字量模块上的 IO 直控 DO，与自动模式的 stirPump（变频器调速）是
+#: 两回事；加药搅拌泵作为自动模式设备 id dosingStirPump 进 AUTO_DEVICES
+#: 尾部，动作执行照 inletPump 先例走 PumpBank）。结构上仍留多台位置
+#: （config.pump_items 已允许 4 台，超台数截断）。
+HSF_PUMP_COUNT = 2
 
 #: 进水泵快照请求（Response = 泵状态 BSON）。载荷空。
 CMD_PUMP_SNAPSHOT = 0x0113
@@ -588,6 +592,11 @@ AUTO_DEVICES = (
     # [调节阀 2026-12-05] 两台可配置固定开度/流量闭环的调节阀。
     ("inletValve", "进水调节阀"),
     ("dosingValve", "加药调节阀"),
+    # [加药搅拌泵 2026-12-07 用户口径] PumpBank index 1（DO10，IO 直控，
+    # 无反馈——动作执行照 inletPump（DO6 泵）先例：泵相 set_pump(1, on)；
+    # 停止/急停/换相收尾由 _stop_pumps 遍历全 bank 天然覆盖。与 stirPump
+    # （变频器调速）是两回事。**缺省不勾选**：各模式 devices 缺省不含它。
+    ("dosingStirPump", "加药搅拌泵"),
 )
 AUTO_DEVICE_IDS = tuple(d for d, _t in AUTO_DEVICES)
 
@@ -625,17 +634,52 @@ AUTO_VC_KD_DEF = 0.0
 #: 闭环执行节拍/死区/单步限幅（服务端固定口径；不暴露给现场，防误配）。
 AUTO_VC_TICK_MS = 1000
 AUTO_VC_DEADBAND_PCT = 1.0
+#: [PID 全局化 2026-12-09 用户「PID 不用每个模式都设置，挪出去单独
+#: 设置，每个模式只要选择即可」] auto 节新增全局 PID 子节
+#: （valvePid：两台调节阀各一套 kp/ki/kd，**一份**）。模式级/实例级
+#: valveControl 瘦身为工艺参数三键（mode/openPct/flowSet）——PID 是
+#: 回路物理属性，逐模式重复配置没有意义（「同步 PID」按钮随之删除）。
+#: 旧配置模式内残留的 kp/ki/kd 由 config.load 宽松丢弃，并做一次性
+#: 迁移（全局缺键时取产水模式现值当初值，保住现场整定结果）。
+AUTO_PID_KEY = "valvePid"
 AUTO_VC_MAX_STEP_PCT = 20.0
 
 
 def default_valve_control(dev):
-    """一台调节阀的缺省控制配置（GET 回显/配置缺键兜底共用）。"""
+    """一台调节阀的缺省控制配置（GET 回显/配置缺键兜底共用）。
+
+    [PID 全局化 2026-12-09] 只含工艺参数三键——PID 已挪全局
+    `valvePid`（default_valve_pid），模式级/实例级不再携带。
+    """
     return {AUTO_VC_MODE: AUTO_VC_MODE_FIXED,
             AUTO_VC_OPEN_PCT: AUTO_VC_OPEN_PCT_DEF,
-            AUTO_VC_FLOW_SET: float(AUTO_VC_FLOW_SET_DEF.get(dev, 0.0)),
-            AUTO_VC_KP: AUTO_VC_KP_DEF,
+            AUTO_VC_FLOW_SET: float(AUTO_VC_FLOW_SET_DEF.get(dev, 0.0))}
+
+
+def default_valve_pid(dev):
+    """一台调节阀的全局 PID 缺省（valvePid 节 GET 回显/缺键兜底共用）。"""
+    return {AUTO_VC_KP: AUTO_VC_KP_DEF,
             AUTO_VC_KI: AUTO_VC_KI_DEF,
             AUTO_VC_KD: AUTO_VC_KD_DEF}
+
+
+def clamp_valve_pid(dev, sub, base=None):
+    """一段全局 PID → 完整三元组（宽松取；配置加载/GET 归一化共用）。
+
+    与 clamp_valve_control 同口径：越界钳位、坏类型当没写（保留 base）。
+    """
+    out = dict(base or default_valve_pid(dev))
+    if not isinstance(sub, dict):
+        return out
+    for key in (AUTO_VC_KP, AUTO_VC_KI, AUTO_VC_KD):
+        if key not in sub:
+            continue
+        try:
+            val = float(sub.get(key))
+        except (TypeError, ValueError):
+            continue
+        out[key] = max(AUTO_VC_GAIN_MIN, min(AUTO_VC_GAIN_MAX, val))
+    return out
 
 
 def clamp_valve_control(dev, sub, base=None):
@@ -650,13 +694,12 @@ def clamp_valve_control(dev, sub, base=None):
     vm = str(sub.get(AUTO_VC_MODE, out.get(AUTO_VC_MODE)) or "")
     if vm in (AUTO_VC_MODE_FIXED, AUTO_VC_MODE_FLOW):
         out[AUTO_VC_MODE] = vm
+    # [PID 全局化 2026-12-09] 键表只剩工艺参数——旧配置/旧客户端残留
+    # 的 kp/ki/kd 到这里被**宽松忽略**（PID 统一走全局 valvePid）。
     for key, lo, hi in ((AUTO_VC_OPEN_PCT, AUTO_VC_OPEN_PCT_MIN,
                          AUTO_VC_OPEN_PCT_MAX),
                         (AUTO_VC_FLOW_SET, AUTO_VC_FLOW_SET_MIN,
-                         AUTO_VC_FLOW_SET_MAX),
-                        (AUTO_VC_KP, AUTO_VC_GAIN_MIN, AUTO_VC_GAIN_MAX),
-                        (AUTO_VC_KI, AUTO_VC_GAIN_MIN, AUTO_VC_GAIN_MAX),
-                        (AUTO_VC_KD, AUTO_VC_GAIN_MIN, AUTO_VC_GAIN_MAX)):
+                         AUTO_VC_FLOW_SET_MAX)):
         if key not in sub:
             continue
         try:
@@ -1071,6 +1114,10 @@ CFGK_VFD_SPEED_RANGE_MAX = "vfdSpeedRangeMax"
 #: 量程负责换算，这里只决定颜色怎么走）。缺省 0~100℃。
 CFGK_VFD_MOTOR_TEMP_RANGE_MIN = "vfdMotorTempRangeMin"
 CFGK_VFD_MOTOR_TEMP_RANGE_MAX = "vfdMotorTempRangeMax"
+#: [浊度仪水温渐变 2026-12-09 用户「用自己的，新增下」] 浊度仪随帧带的
+#: 水温（℃）显示渐变范围——**自己的一档**，不借电箱温度/电机温度的。
+CFGK_TURB_TEMP_RANGE_MIN = "turbTempRangeMin"
+CFGK_TURB_TEMP_RANGE_MAX = "turbTempRangeMax"
 #: [显示渐变开关 2026-11-24 用户「可以设置是否启用显示渐变，每一个都可以
 #: 单独设置」] 逐项开关；缺省全开（保持既有观感，现场可单独关掉某一项）。
 CFGK_TURBIDITY1_GRADIENT_ENABLED = "turbidity1GradientEnabled"
@@ -1102,9 +1149,18 @@ CFGK_VFD_SPEED_RANGE_MIN_LIMIT = 0.0
 CFGK_VFD_SPEED_RANGE_MAX_LIMIT = 100000.0
 CFGK_VFD_MOTOR_TEMP_RANGE_MIN_LIMIT = -40.0
 CFGK_VFD_MOTOR_TEMP_RANGE_MAX_LIMIT = 300.0
+#: [浊度仪水温 2026-12-09] 水温渐变范围键的 SET 越界（两键共用一对界）。
+CFGK_TURB_TEMP_RANGE_MIN_LIMIT = -10.0
+CFGK_TURB_TEMP_RANGE_MAX_LIMIT = 200.0
+TURB_TEMP_RANGE_MIN_DEF = 0.0
+TURB_TEMP_RANGE_MAX_DEF = 50.0
 #: 快照键：浊度逐台渐变范围（NTU ×100 定点整数，与 ntu 同口径）。
 KEY_TURB_RANGE_MIN = "rangeMin"
 KEY_TURB_RANGE_MAX = "rangeMax"
+#: 快照键：浊度仪水温显示渐变范围（℃ ×100，与 v{i}_temp 同口径；两台
+#: 共用一档，随帧逐台带）。缺键（老服务端）客户端回落 0~50 ℃。
+KEY_TURB_TEMP_RANGE_MIN = "tempRangeMin"
+KEY_TURB_TEMP_RANGE_MAX = "tempRangeMax"
 #: 快照键：模拟量换算通道的工程量程（×1000 定点，与 e{i} 同口径）；
 #: 客户端只用来给数值上渐变色，不参与换算。
 KEY_AI_RANGE_LO = "lo%d"

@@ -191,8 +191,8 @@ RADIUS_MENU = 8           #: 弹层（QMenu）容器圆角
 #: （视觉仍是细圆头，但手指能按到整条）；横条同理。
 #: [可见宽度 vs 命中区] QSS 的 width 是命中区；把手用 margin 内缩 ⇒
 #: "看起来细、按着宽"（移动端常见做法）。
-SCROLL_W = 22
-SCROLL_R = 8              #: 把手圆角（= 可见宽一半 ⇒ 圆头）
+SCROLL_W = 8
+SCROLL_R = 3              #: 把手圆角（细条胶囊；2026-12-09 与导航统一口径）
 #: 勾选框/单选钮指示器边长（M3 触摸口径；由代理样式 pixelMetric 下发）。
 INDICATOR_SIZE = 18
 
@@ -848,28 +848,29 @@ QTableView::item, QTableWidget::item {
 
 /* ==================== QScrollBar ==================== */
 /*
- * [M3 滚动条 2026-11-18] 细（8px）、圆头、**半透明灰**（悬停加深）——
- * 手机上滚动条是"悬浮的细条"，不占视觉宽度。半透明色没法写进令牌式
- * 十六进制 ⇒ 每套主题给 rgba() 字符串令牌（scroll_handle_soft/hover），
- * 换主题跟着换。两端箭头槽（add-line/sub-line）与滚动轨道余段
+ * [M3 滚动条 2026-11-18] 细、圆头、**半透明灰**（悬停加深）——手机上
+ * 滚动条是"悬浮的细条"，不占视觉宽度。半透明色没法写进令牌式十六进制
+ * ⇒ 每套主题给 rgba() 字符串令牌（scroll_handle_soft/hover），换主题
+ * 跟着换。两端箭头槽（add-line/sub-line）与滚动轨道余段
  * （add-page/sub-page）全部隐藏/透明。
  * [2026-11-19 用户「滚动条也要美化，跟现在的移动 ui 不是一个风格」]
- * 把手**四周内缩**（margin 3px ⇒ 把手 6px 宽、上下不顶卡边）——原来
- * 贴死页面右缘、上下顶到卡片，是一条"实心长条"；现在像 iOS 的悬浮
- * 胶囊（min-height 也放宽到 36px 让圆头更明显）。半透明不变。
+ * 把手四周内缩出悬浮感（22px 命中区、可见 ~14px）。
+ * [2026-12-09 用户「统一下滚动条样式」] 全端统一成**导航同款细胶囊**：
+ * 槽 8px（透明）、把手贴满 8px、圆角 3px、上下留 6px 端距——导航
+ * （chrome，nav_panel_qss 自带同款规则）与页面栈（本段）从此一个样子。
+ * 触摸滚动走 FlickScroller（拖内容），滚动条只服务鼠标滚轮/拖把手；
+ * 表格竖条常驻口径不变（page_base），只是变细。
  */
 QScrollBar:vertical {
     background: transparent;
     width: %(scroll_w)dpx;
-    margin: 3px 3px 3px 0;
+    margin: 6px 1px 6px 0;
 }
 QScrollBar::handle:vertical {
     background: %(scroll_handle_soft)s;
     border-radius: %(scroll_r)dpx;
-    min-height: 40px;
-    /* [命中区宽、视觉细 2026-11-19] 把手左右各内缩 4px ⇒ 可见宽
-     * ≈ 14px（圆头），但整条 22px 都是命中区 ⇒ 手指按得到。 */
-    margin: 2px 4px 2px 2px;
+    min-height: 36px;
+    margin: 0;
 }
 QScrollBar::handle:vertical:hover {
     background: %(scroll_handle_hover)s;
@@ -883,13 +884,13 @@ QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical {
 QScrollBar:horizontal {
     background: transparent;
     height: %(scroll_w)dpx;
-    margin: 0 3px 3px 3px;
+    margin: 1px 6px 0 6px;
 }
 QScrollBar::handle:horizontal {
     background: %(scroll_handle_soft)s;
     border-radius: %(scroll_r)dpx;
-    min-width: 40px;
-    margin: 2px 2px 2px 4px;
+    min-width: 36px;
+    margin: 0;
 }
 QScrollBar::handle:horizontal:hover {
     background: %(scroll_handle_hover)s;
@@ -2084,6 +2085,40 @@ QPushButton#HsfNavGroup:checked {
     background-color: %(nav_sel)s;
     color: %(accent_line)s;
 }
+/* ==================== 导航滚动条 ==================== */
+/*
+ * [2026-12-09 用户「主导航树的滚动条样式美化，现在不好看」] 导航是主窗
+ * chrome，不在页面栈的大 QSS（含全局 QScrollBar 规则）作用域里 ⇒ 滚动条
+ * 此前是 Qt 默认样式（宽灰条 + 两端箭头槽），与卡片化的界面完全两副面孔。
+ * 侧栏口径：8px 细槽（透明）、6px 圆头胶囊、半透明灰（悬停加深，与内容
+ * 页 scroll_handle_* 令牌同源 ⇒ 换主题跟着换）；箭头槽/轨道余段隐藏。
+ * 命中区就是 8px：触摸滚动走 FlickScroller（拖条目本身），滚动条只服务
+ * 鼠标滚轮/拖把，不需要内容页那种 22px 手指命中区。横向条导航用不到，
+ * 高度压 0（策略本就 AlwaysOff，双保险）。
+ */
+QScrollBar:vertical {
+    background: transparent;
+    width: 8px;
+    margin: 6px 1px 6px 0;
+}
+QScrollBar::handle:vertical {
+    background: %(scroll_handle_soft)s;
+    border-radius: 3px;
+    min-height: 36px;
+    margin: 0;
+}
+QScrollBar::handle:vertical:hover {
+    background: %(scroll_handle_hover)s;
+}
+QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {
+    height: 0;
+}
+QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical {
+    background: transparent;
+}
+QScrollBar:horizontal {
+    height: 0;
+}
 """ % {"nav_bg": _chrome("nav_bg"), "hover_bg": _tok("hover_bg"),
        "nav_sel": _chrome("nav_sel"),
        "accent_line": _tok("accent_line"),
@@ -2096,7 +2131,10 @@ QPushButton#HsfNavGroup:checked {
        # HsfNavItem/HsfNavGroup，不补的话三级按钮会按平台默认样式画成
        # 灰色凸起按钮；缩进（padding-left 48px）由 settings_toc.build()
        # 的**后写**追加规则给（与二级 28px 同一机制：同特异性后者胜出）。
-       "group_bg": _tok("header_bg")}
+       # [导航滚动条 2026-12-09] 半透明令牌与内容页滚动条同源（换主题跟随）。
+       "group_bg": _tok("header_bg"),
+       "scroll_handle_soft": _tok("scroll_handle_soft"),
+       "scroll_handle_hover": _tok("scroll_handle_hover")}
 
 
 def card_qss():

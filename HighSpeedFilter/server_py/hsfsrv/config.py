@@ -560,6 +560,11 @@ class Config(object):
         #: [电机温度渐变 2026-11-24] 电机温度显示着色范围（℃）。
         self.vfd_motor_temp_range_min = proto.VFD_MOTOR_TEMP_RANGE_MIN_DEF
         self.vfd_motor_temp_range_max = proto.VFD_MOTOR_TEMP_RANGE_MAX_DEF
+        #: [浊度仪水温渐变 2026-12-09 用户「用自己的，新增下」] 浊度仪随帧
+        #: 带的水温（℃）显示渐变范围——自己的一档（两台共用，同一张表带
+        #: 的温度同一工艺），不借电箱/电机温度的。缺省 0~50 ℃。
+        self.turb_temp_range_min = proto.TURB_TEMP_RANGE_MIN_DEF
+        self.turb_temp_range_max = proto.TURB_TEMP_RANGE_MAX_DEF
         #: [显示渐变逐项开关 2026-11-24] 每一项可单独关（关=该项恢复单色）。
         self.turbidity1_gradient_enabled = True
         self.turbidity2_gradient_enabled = True
@@ -578,7 +583,16 @@ class Config(object):
         self.enable_pump = True
         #: 泵点位：DO6 = 第 6 路电磁阀（DO5）的下一个口。
         #: [2026-11-06] 随阀门点位整体减 16（原 DO22 → DO6）。
-        self.pump_items = [{"name": "进水泵", "module": 0, "do": 6}]
+        #: [2026-12-07] 追加第二台「加药搅拌泵」= 图纸确定的新接线（用户
+        #: 口径「用 IO 直接启动」），DO10 = 按钮灯 DO9 的下一个空闲位
+        #: （DI10/11 是阀6反馈，与 DO 不同侧，不冲突）。与自动模式的
+        #: stirPump（变频器调速）是两回事；自动模式侧以设备 id
+        #: dosingStirPump 进 proto.AUTO_DEVICES 尾部（**缺省不勾选**——
+        #: 各模式 devices 缺省列表不含它，见 _default_auto_mode）。
+        self.pump_items = [
+            {"name": "进水泵", "module": 0, "do": 6},
+            {"name": "加药搅拌泵", "module": 0, "do": 10},
+        ]
         self.pump_stale_ms = 5000
         #: 按钮组（现场操作柱）：4 个 DI 输入 + 3 个 DO 指示灯。
         #:
@@ -763,6 +777,12 @@ class Config(object):
         #: （启动闸只认 proto.AUTO_MODES 三模式 + 组合「auto」）。
         self.auto = {mid: self._default_auto_mode()
                      for mid, _t in proto.AUTO_CONFIG_MODES}
+        # [PID 全局化 2026-12-09 用户「PID 不用每个模式都设置，挪出去单独
+        # 设置，每个模式只要选择即可」] 两台调节阀的**全局** PID（一份，
+        # auto 节 valvePid 子节）：模式级 valveControl 瘦身为工艺三键
+        # （mode/openPct/flowSet），不再携带 kp/ki/kd。
+        self.valve_pid = {dev: proto.default_valve_pid(dev)
+                          for dev in proto.AUTO_VC_DEVICES}
         # ---- 自动循环（组合模式「自动」）配置（2026-11-12 用户定案）----
         #: 循环的**参与模式与顺序可配**（2026-11-18）：缺省＝产水 →（压差/
         #: 定时兜底）→ 反洗 →（定时）→ 顺洗 →（定时）→ 产水 ……直到人按停止。
@@ -887,7 +907,8 @@ class Config(object):
             "fault_stop": proto.SMART_VALVE_FAULT_STOP_DEF,
             "items": [
                 {"name": "进水调节阀", "bus": "b", "unit": 6, "enabled": True,
-                 "poll_ms": proto.SMART_VALVE_POLL_MS_DEF},
+                 "poll_ms": proto.SMART_VALVE_POLL_MS_DEF,
+                 "protocol": "legacy"},
             ],
         }
         # ---- 设备掉线保护（device_guard 节；2026-12-03 新增）----
@@ -1817,6 +1838,12 @@ class Config(object):
         self.vfd_motor_temp_range_max = _float(
             display.get("vfd_motor_temp_range_max"),
             proto.VFD_MOTOR_TEMP_RANGE_MAX_DEF)
+        self.turb_temp_range_min = _float(
+            display.get("turb_temp_range_min"),
+            proto.TURB_TEMP_RANGE_MIN_DEF)
+        self.turb_temp_range_max = _float(
+            display.get("turb_temp_range_max"),
+            proto.TURB_TEMP_RANGE_MAX_DEF)
         # [显示渐变逐项开关 2026-11-24] 缺键=开（老配置/老客户端不传）。
         for _key, _attr in (
                 ("turbidity1_gradient_enabled",
@@ -2118,6 +2145,20 @@ class Config(object):
                         "enabled": bool(item.get("enabled", True)),
                         "poll_ms": poll,
                     })
+                    # [protocol 2026-12-07] 协议族（缺省 "legacy"）：装配按它
+                    # 选设备类（SmartValve / ZxqSmartValve，app.py）。
+                    # **显式合法才落键**（归一小写；缺键 = 用缺省 legacy，
+                    # 消费处 item.get("protocol") or "legacy" 兜底；野值丢弃
+                    # 回缺省——fail-closed，绝不把 "modbus" 这类猜不出的值
+                    # 原样落盘），与上面 port/baudrate 的"显式才落"同一路数。
+                    # 不无条件注入的原因：既有回归对 items 做**逐键全等**
+                    # 断言（test_smart_valve A7 往返保序），缺协议键的老条目
+                    # 原样保留才是零回归。
+                    _proto = item.get("protocol")
+                    if isinstance(_proto, str):
+                        _proto = _proto.strip().lower()
+                        if _proto in ("legacy", "zxq"):
+                            built[-1]["protocol"] = _proto
                     # [逐台连接覆盖 2026-12-04] 显式 port/baudrate 才落进
                     # 条目（缺键 = 跟随 bus 的总线缺省）；坏类型丢弃。
                     _port = item.get("port")
@@ -2478,6 +2519,9 @@ class Config(object):
                     _int(_smax, proto.AUTO_STIR_MAX_RPM_DEF)))
         modes_doc = _section(auto_doc, "modes")
         known_devs = set(proto.AUTO_DEVICE_IDS)
+        # [PID 全局化 2026-12-09] 迁移暂存：产水模式旧 sub 里的 kp/ki/kd
+        # （宽松 float，坏值忽略）——auto 节没有全局 valvePid 键时用。
+        legacy_pid = {}
         for mid, mode_cfg in self.auto.items():
             m = modes_doc.get(mid)
             if not isinstance(m, dict):
@@ -2509,8 +2553,10 @@ class Config(object):
             if proto.AUTO_MODE_RESET_VALVES_ON_ESTOP in m:
                 mode_cfg[proto.AUTO_MODE_RESET_VALVES_ON_ESTOP] = bool(
                     m.get(proto.AUTO_MODE_RESET_VALVES_ON_ESTOP))
-            # [调节阀 2026-12-05] 逐阀控制参数（固定开度/流量闭环 PID）：
-            # 缺键=缺省；非法值逐键回缺省（fail-closed，不静默用垃圾值）。
+            # [调节阀 2026-12-05；PID 全局化 2026-12-09] 逐阀控制参数
+            # （工艺三键：控制方式/固定开度/流量设定）：缺键=缺省；非法值
+            # 逐键回缺省（fail-closed，不静默用垃圾值）。kp/ki/kd 已从键表
+            # 删除——旧配置模式内残留的 PID 在这里被宽松丢弃（先抓去迁移）。
             _vc = m.get("valve_control")
             if not isinstance(_vc, dict):
                 _vc = m.get(proto.AUTO_VC_KEY)
@@ -2521,6 +2567,16 @@ class Config(object):
                     dflt = proto.default_valve_control(dev)
                     if not isinstance(sub, dict):
                         continue
+                    # [一次性迁移：旧模式内 PID → 全局] 抓产水模式现值
+                    # （宽松 float，坏值忽略），避免把现场整定结果冲回缺省。
+                    if mid == "produce":
+                        for _gk in (proto.AUTO_VC_KP, proto.AUTO_VC_KI,
+                                    proto.AUTO_VC_KD):
+                            try:
+                                legacy_pid.setdefault(dev, {})[_gk] = \
+                                    float(sub.get(_gk))
+                            except (TypeError, ValueError):
+                                pass
                     cur = dict(tgt_vc.get(dev) or dflt)
                     mode = str(sub.get(proto.AUTO_VC_MODE,
                                        cur.get(proto.AUTO_VC_MODE)))
@@ -2534,16 +2590,7 @@ class Config(object):
                              proto.AUTO_VC_OPEN_PCT_MAX),
                             (proto.AUTO_VC_FLOW_SET,
                              proto.AUTO_VC_FLOW_SET_MIN,
-                             proto.AUTO_VC_FLOW_SET_MAX),
-                            (proto.AUTO_VC_KP,
-                             proto.AUTO_VC_GAIN_MIN,
-                             proto.AUTO_VC_GAIN_MAX),
-                            (proto.AUTO_VC_KI,
-                             proto.AUTO_VC_GAIN_MIN,
-                             proto.AUTO_VC_GAIN_MAX),
-                            (proto.AUTO_VC_KD,
-                             proto.AUTO_VC_GAIN_MIN,
-                             proto.AUTO_VC_GAIN_MAX)):
+                             proto.AUTO_VC_FLOW_SET_MAX)):
                         try:
                             cur[key] = max(lo, min(hi, float(sub.get(
                                 key, dflt[key]))))
@@ -2553,6 +2600,26 @@ class Config(object):
             # [换相策略 2026-11-26 实例化] 两策略键已从**单模式 modes**
             # 删除（策略逐实例配置，见 auto.cycle.instances）；旧配置文件
             # 里残留的这两键 load 时**忽略不报错**（不再读进 modes）。
+        # [PID 全局化 2026-12-09] auto 节全局 PID 子节（valvePid）：键
+        # 存在 ⇒ 逐阀钳位覆盖；键不存在（旧版落盘的文件）⇒ 一次性迁移：
+        # 产水模式里抓到的非缺省 kp/ki/kd 采纳为全局初值——保住现场整定
+        # 结果，不被全局化冲回缺省。
+        _pid_doc = auto_doc.get(proto.AUTO_PID_KEY)
+        if isinstance(_pid_doc, dict):
+            for dev in proto.AUTO_VC_DEVICES:
+                self.valve_pid[dev] = proto.clamp_valve_pid(
+                    dev, _pid_doc.get(dev), base=self.valve_pid.get(dev))
+        else:
+            for dev in proto.AUTO_VC_DEVICES:
+                _old = legacy_pid.get(dev)
+                if not _old:
+                    continue
+                if any(_old.get(_k) != _d for _k, _d in (
+                        (proto.AUTO_VC_KP, proto.AUTO_VC_KP_DEF),
+                        (proto.AUTO_VC_KI, proto.AUTO_VC_KI_DEF),
+                        (proto.AUTO_VC_KD, proto.AUTO_VC_KD_DEF))):
+                    self.valve_pid[dev] = proto.clamp_valve_pid(
+                        dev, _old, base=self.valve_pid.get(dev))
         # [限速收口] 旧配置里模式转速可能高于新上限 ⇒ 全部夹到上限（GET/
         # 运行期/落盘看到的是同一份有效值）。实例的 stir_rpm 同款夹取
         # （2026-11-26 实例化：instances 自带转速）。
@@ -2660,6 +2727,8 @@ class Config(object):
                     float(self.vfd_motor_temp_range_min),
                 "vfd_motor_temp_range_max":
                     float(self.vfd_motor_temp_range_max),
+                "turb_temp_range_min": float(self.turb_temp_range_min),
+                "turb_temp_range_max": float(self.turb_temp_range_max),
                 "turbidity1_gradient_enabled":
                     bool(self.turbidity1_gradient_enabled),
                 "turbidity2_gradient_enabled":
@@ -2733,6 +2802,14 @@ class Config(object):
                 "enabled": self.enable_buttons,
                 "debounce_ms": self.button_debounce_ms,
                 "items": self.button_items,
+            },
+            # [泵组 2026-12-07] load 认 pumps 节（enabled + items），save
+            # 原先不写 ⇒ 现场手改配置文件的泵台数/点位在第一次 save()
+            # （改任何配置都会 save，含运行模式落盘）时被静默冲没。
+            # 与 valves 同款保序落盘。
+            "pumps": {
+                "enabled": self.enable_pump,
+                "items": self.pump_items,
             },
             # [智能执行器 2026-12-02] items **保序**落盘（装配/健康/快照按
             # 下标对位，顺序漂了条目就错位）。load 侧逐键 fail-closed。
@@ -2873,13 +2950,26 @@ class Config(object):
                     # [换相策略 2026-11-26 实例化] 两策略键已从 modes 删除
                     # （策略逐实例配置，写在 cycle.instances 里）；旧文件
                     # 里残留的键 load 时忽略。
-                    # [调节阀 2026-12-05] 两台阀的控制方式/PID 参数。
+                    # [调节阀 2026-12-05；PID 全局化 2026-12-09] 两台
+                    # 阀的控制方式/工艺设定**显式三键**拷贝——kp/ki/kd 不落
+                    # 模式级（PID 走全局 valvePid 子节；迁移前旧内存里残留
+                    # 的键在这里被滤掉）。
                     "valve_control": {
-                        dev: dict((m.get(proto.AUTO_VC_KEY)
-                                   or m.get("valve_control") or {}).get(dev)
-                                  or proto.default_valve_control(dev))
+                        dev: {k: v for k, v in (
+                            (m.get(proto.AUTO_VC_KEY)
+                             or m.get("valve_control") or {}).get(dev)
+                            or proto.default_valve_control(dev)).items()
+                            if k in (proto.AUTO_VC_MODE,
+                                     proto.AUTO_VC_OPEN_PCT,
+                                     proto.AUTO_VC_FLOW_SET)}
                         for dev in proto.AUTO_VC_DEVICES},
                 } for mid, m in self.auto.items()},
+                # [PID 全局化 2026-12-09] 两台调节阀的全局 PID（一份，
+                # auto 节 valvePid 子节；GET 回显与落盘同一份真值）。
+                proto.AUTO_PID_KEY: {
+                    dev: dict(self.valve_pid.get(dev)
+                              or proto.default_valve_pid(dev))
+                    for dev in proto.AUTO_VC_DEVICES},
                 # [按钮灯闪烁 2026-11-24] 三盏灯各自亮/灭毫秒。
                 proto.CFG_AUTO_LIGHTS: {
                     key: int(self.auto_lights.get(

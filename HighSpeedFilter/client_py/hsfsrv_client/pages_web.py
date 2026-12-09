@@ -27,7 +27,8 @@ from PyQt5.QtWidgets import (QCheckBox, QHBoxLayout, QLabel, QLineEdit,
                             QPushButton, QSizePolicy, QSpinBox, QWidget)
 
 from . import hsf_native, proto, theme, webserver
-from .page_base import Page, aligned_row, fit_input_width, hint_label
+from .page_base import (Page, aligned_row, fit_input_width, fit_spin_width,
+                        hint_label)
 from .settings_toc import SettingsToc, TOC_MIN_PAGE_W, WEB_GROUPS
 from .widgets import Card
 
@@ -317,6 +318,11 @@ class WebSettingsPage(Page):
 
     def showEvent(self, ev):
         Page.showEvent(self, ev)
+        # [远程端口框 2026-12-06 主题矩阵] 「同网页端口」（值 0 的
+        # specialValueText）墨迹 102px 而行编辑只有 89px → 掉首字显示成
+        # 「网页端口」（5 套主题恒红）。minimumSizeHint 不按
+        # specialValueText 估宽 → show 时字体已 polish，按实测兜底宽。
+        fit_spin_width(getattr(self, "web_remote_port_spin", None))
         # show 后按真实页宽收敛目录显隐；布局定型后下一拍刷新 scrollspy。
         toc = getattr(self, "_settings_toc", None)
         if toc is not None:

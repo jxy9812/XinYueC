@@ -236,9 +236,37 @@ static void VXScrollArea_scrollContentsBy(XAbstractScrollArea* self,
         XRect_init(&r, vx, vy, cw, ch);
         XWidget_setGeometryRect(area->m_widget, &r);
     }
-    /* 暴露区域重绘：内容平移后刷新视口。 */
+    /* 暴露区域重绘：内容平移后刷新视口。
+     * [2026-12-08 滚动残影根修] update(viewport) 必须绕过入队侧的
+     * 「不透明子件遮挡裁剪」（XWidget.c addDirtyRegionEx 的
+     * opaqueChildren/opaqueSiblings 扣减）：视口唯一子件 content 是
+     * 不透明件（autofill+Window 色）且在滚动轴上恒 ≥ 视口（滚动定义
+     * 即是如此）⇒ 它的不透明覆盖=整个视口 ⇒ 本调用会被扣成空区域，
+     * 视口像素从不进 top->m_dirty，PAINT/flush/present 全不含视口，
+     * 平移腾空的旧区域无人填底——每步滚动留下完整旧帧拷贝（标题拖
+     * 出多份残影、行叠印）。A/B 实测：还原裸 update（遮挡裁剪生效）
+     * 探针 GHOST_COUNT=4（四份标题残影 60px 等距），挂起遮挡后 =1。
+     * 同病同药：对齐 XMainWindow 落点指示器链既有用法（XWidget.c
+     * 遮挡裁剪挂起注：parent 的不透明子控件把旧位整块扣掉 ⇒ PAINT
+     * 区域为空 ⇒ 旧位像素永留），挂起区间仅包住这一次入队调用，
+     * 不影响 2026-10-31 卡顿战役的常规扣减收益。
+     * [次生清理] 原「平移后先用 XWidget_paintImage 直写画布清视口底」
+     * 一段整体删除：① 填充矩形没加视口 paintOffset 平移，Window 色
+     * 被填到后备存储左上角（标题栏/页顶位置）而非视口（对照框架
+     * 正规画点 VX_asa_paintEvent/XWidget_paintEvent_default 均有
+     * 平移）；② 非派发期直写活动缓冲，与 flush 尾「提交区按同一批
+     * 矩形同步到另一块缓冲」的契约脱节（BUFFER_COUNT>1 时另一块
+     * 收不到）。腾空区填底由 update 存活后的绘制链承担：滚动区自身
+     * paintEvent 的 Base 清屏（VX_asa_paintEvent，整幅 Base）画在
+     * 视口/内容之下，视口透明处正好露出它——先填底再画内容新位，
+     * 绘序不倒挂（实证：滚到底后整帧与强制全量重绘帧逐像素一致，
+     * out/repaint_diff.ps1 DIFF_PIXELS=0）。 */
     viewport = XAbstractScrollArea_viewport(self);
-    if (viewport) XWidget_update(viewport);
+    if (viewport) {
+        XWidget_suspendDirtyOcclusion();
+        XWidget_update(viewport);
+        XWidget_resumeDirtyOcclusion();
+    }
 }
 
 /** @brief 内容件被销毁时的收口槽（QPointer 语义的等价物）。

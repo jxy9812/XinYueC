@@ -273,6 +273,7 @@ def part_d_rotate():
 
 def part_e_metrics():
     print("== E. 体积口径 ==")
+    import time
     tmp = tempfile.mkdtemp()
     try:
         st = new_store(tmp)

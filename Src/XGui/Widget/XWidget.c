@@ -4988,6 +4988,31 @@ static void XWidget_paintEvent_default(XWidget* self, XEvent* event)
     image = XWidget_paintImage(self);
     if (image)
     {
+        /* [2026-12-07 体检三·GPU 直通 autoFill 根修] 子控件 autoFill 背景
+         * 原先 XImage_fillRect **直写后备像素**——窗口直通会话下可见性
+         * 真相源是 FBO，直写的白卡填充永远不上屏（实测 GPU 降级渲染截图
+         * config/阀卡白底整块=页面底色，软件模式正常）。与 P1-3 顶层预填
+         * 底同款机制、子控件漏改。现改走 XPainter：窗口帧活动时
+         * begin_image 以嵌套 painter（帧表命中，零 begin 成本）把填充送
+         * 进 GPU/FBO；无活动会话（纯软件/offscreen）时 begin_image 失败
+         * 或落软件光栅，回退既有直写路径逐位不变。 */
+        int filled = 0;
+        {
+            XPainter bgPainter;
+            XPainter_init(&bgPainter, NULL);
+            if (XPainter_begin_image(&bgPainter, image))
+            {
+                /* XPainter_begin_image 已从目标图像挂 DPR 基变换：rect 是
+                 * 逻辑域（事件矩形+paintOffset），经基变换自动映射，不再
+                 * 手工 ×dpr（对标 P1-3 预填底同参）。 */
+                XPainter_fillRect(&bgPainter, &rect, XColor_rgba(&color));
+                XPainter_end(&bgPainter);
+                filled = 1;
+            }
+            XPainter_deinit(&bgPainter);
+        }
+        if (!filled)
+        {
         /* [DPR 对齐 2026-11-09] XImage_fillRect 直写后备像素：rect 此刻
          * 是逻辑域（事件矩形+paintOffset，paintOrigin 已由
          * XBackingStore_paintOrigin ÷dpr 归逻辑），后备图像为物理尺寸
@@ -5004,6 +5029,7 @@ static void XWidget_paintEvent_default(XWidget* self, XEvent* event)
         else
         {
             XImage_fillRect(image, &rect, XColor_rgba(&color));
+        }
         }
     }
 #endif /* XPALETTE_ON */
@@ -5628,6 +5654,15 @@ void XWidget_init(XWidget* self, XWidget* parent, XWidgetFlags flags)
      * （随父控件 show 自动显示）。 */
     XWidget_attrSet(&self->m_attributes, XWidgetAttribute_WState_Hidden,
                     parent == NULL);
+    /* [QuitOnClose 2026-12-10 对标 Qt WA_QuitOnClose] Qt
+     * QWidgetPrivate::init 对窗口缺省置位该属性（qwidget.cpp init）：
+     * 「点 ✕ 退出进程」不是无条件行为，而是**逐窗口属性**——带属性的
+     * 窗口关闭且无剩余可见顶层时才走 lastWindowClosed→quit；清掉属性
+     * 的窗口（工具浮窗/副屏窗口等）关闭不牵动退出。X 侧同口径：窗口
+     * 缺省置位，hide 路径按属性门控（见 setVisibleImpl）。 */
+    if (parent == NULL)
+        XWidget_attrSet(&self->m_attributes,
+                        XWidgetAttribute_QuitOnClose, true);
     /* QWidgetPrivate::init 在 create() 前为控件预置几何：顶层窗口
      * 640x480，子控件 100x30。该尺寸不是布局结果，而是首个显式
      * setGeometry/布局激活前 QWidget::geometry() 的默认值。 */
@@ -9478,6 +9513,22 @@ static void XWidget_setVisibleImpl(XWidget* self, bool visible)
         }
     }
     XWidget_setExplicitVisibleRecursive(self, visible, self->m_isWindow);
+#if XAPPLICATION_ON && XGUIAPPLICATION_ON && XWINDOW_ON
+    /* [2026-12-10 顶层隐藏即查最后窗口·✕ 关闭进程滞留根修] 对标 Qt
+       QWidgetPrivate::close_helper 的「WA_QuitOnClose 门控 +
+       emitLastWindowClosed」时机——顶层可见→隐藏（CSD 标题栏 ✕ 的
+       XWidget_close **只是隐藏**，从不销毁窗口）且该窗口带 QuitOnClose
+       属性（窗口缺省置位，见 init；清位的窗口关闭不牵动退出），就检查
+       「是否还有可见顶层」。本框架此前的检查只在
+       XGuiApplication_removeWindow（销毁/注销路径）⇒ close 隐藏路径
+       永不到达 ⇒ 事件循环空跑、进程滞留（ValveCycleGui 点 ✕ 后主窗
+       隐藏、main 线程停在 XEventLoop_exec 实测）。transient parent 非空
+       的瞬态窗（弹层/对话框）不算「主窗关闭」，跳过（Qt 同口径）。 */
+    if (self->m_isWindow && !visible && wasVisible && self->m_windowHandle &&
+        !XWindow_transientParent((XWindow*)self->m_windowHandle) &&
+        XWidget_testAttribute(self, XWidgetAttribute_QuitOnClose))
+        XGuiApplication_notifyLastWindowClosedIfLast();
+#endif /* XAPPLICATION_ON && XGUIAPPLICATION_ON && XWINDOW_ON */
     /* 【WindowModal 在册表 2026-11-24】窗形态生效可见性翻转时维护
      * （对标 Qt modalWindowList）；同值早退不经过此处——模态在可见
      * 期间改档走 XWidget_setWindowModality 的独立维护路径。 */
@@ -9509,10 +9560,78 @@ static void XWidget_setVisibleImpl(XWidget* self, bool visible)
              * `XWidget_updateRect(parent, &self->m_windowRect)`）：
              * m_windowRect 是控件在**父控件坐标**下的矩形。 */
             XWidget* parent = XWidget_parentWidget(self);
-            if (parent && XWidget_isVisible(parent))
+            /* [2026-12-09 hide 失效绕遮挡·屏幕键盘收起残留根修] 这一笔
+               是「共享表面像素已陈旧」的权威失效（对标 Qt hide_sys 的
+               invalidateBackingStore，qwidget.cpp:8274），**必须全额入队**
+               ——遮挡扣减的「被遮挡处像素仍归遮挡者、依然有效」假设在此
+               不成立：覆盖该矩形的不透明兄弟件（如日志面板）的像素早被
+               键盘画没了，共享表面上是键盘旧像素；若仍按常规入队把
+               「其它不透明子件覆盖区」扣掉，整笔失效被扣成空 ⇒ 一次
+               flush 都不派发 ⇒ 键盘旧像素永久残留（FLUSH4 探针实证：
+               hide 后相交 flush = 0）。挂起遮挡（滚动残影修复引入的
+               引用计数开关）让本笔擦除失效畅通，只包这一笔。 */
+            if (parent && XWidget_isVisible(parent)) {
+                XWidget_suspendDirtyOcclusion();
                 XWidget_updateRect(parent, &self->m_windowRect);
+                XWidget_resumeDirtyOcclusion();
+            }
         }
     }
+#if XWINDOW_ON && XAPPLICATION_ON
+    /* [2026-12-09 桥接顶层 hide 失效宿主区域·屏幕键盘收起残留根修]
+       未挂自有原生窗的顶层（子控件形态对话框 / Popup 桥接合成进宿主
+       表面的弹层）隐藏时不发生原生 unmap ⇒ 没有 OS expose ⇒ 其在宿主
+       表面上占据的旧像素无人作废，永久残留（实锤：屏幕键盘 closePopup
+       后 PrintWindow 仍见完整键盘帧，拖窗触发全窗重绘才消失）。本分支
+       是子控件 hide「作废父级上自身矩形」的顶层镜像：子控件换父级，
+       桥接顶层换「几何上承载本窗的宿主顶层」。宿主判据三件：可见、
+       非弹层型、原生窗已挂接（自有表面才能呈现本窗内容），且与本窗
+       旧矩形相交（全局逻辑域 m_windowRect 口径）。 */
+    if (self->m_isWindow && !visible && wasVisible && self->m_windowHandle &&
+        !XWindow_isNativeWindowAttached((XWindow*)self->m_windowHandle))
+    {
+        XVector* tops = XApplication_topLevelWidgets();
+        XWidget* host = NULL;
+        if (tops) {
+            size_t n = XVector_size_base((const XContainer*)tops);
+            size_t i;
+            for (i = 0; i < n; ++i) {
+                XWidget* w = XVector_At_Base(tops, (int64_t)i, XWidget*);
+                XRect a;
+                XRect b;
+                int ix;
+                int iy;
+                int ix1;
+                int iy1;
+                if (!w || w == self) continue;
+                if (!XWidget_isWindow(w) || !XWidget_isVisible(w)) continue;
+                if (XWidget_windowType(w) == XWindowType_Popup) continue;
+                if (!w->m_windowHandle) continue;
+                if (!XWindow_isNativeWindowAttached((XWindow*)w->m_windowHandle))
+                    continue;
+                a = self->m_windowRect;
+                b = w->m_windowRect;
+                ix = a.x > b.x ? a.x : b.x;
+                iy = a.y > b.y ? a.y : b.y;
+                ix1 = (a.x + a.width) < (b.x + b.width)
+                          ? (a.x + a.width) : (b.x + b.width);
+                iy1 = (a.y + a.height) < (b.y + b.height)
+                          ? (a.y + a.height) : (b.y + b.height);
+                if (ix1 > ix && iy1 > iy) {
+                    host = w;
+                    break;
+                }
+            }
+            XClassDelete((XClass*)tops);
+        }
+        if (host) {
+            XRect local = self->m_windowRect;
+            local.x -= host->m_windowRect.x;
+            local.y -= host->m_windowRect.y;
+            XWidget_updateRect(host, &local);
+        }
+    }
+#endif /* XWINDOW_ON && XAPPLICATION_ON */
 #if XWINDOW_ON && XACCESSIBLE_ON
     XPlatformAccessibility_notifyWidget(XAccessibleEvent_StateChanged, self);
 #endif
@@ -15100,8 +15219,10 @@ long g_xgui_flushCount = 0;
      p2w   whole-window presentToWindow passthrough leg (XGPU_PRESENT=swap)
      drb   dirty-rect readbackRect(+full-frame readback fallback)+flush leg
      soft  degraded / software commit leg (gpuWindow NULL or frameDegraded)
-     fend  GPU painter frame end: XGpuRenderBackend_endWindowFrame when the
-           frame passes through this call (passthrough session only)
+     fend  GPU painter frame end: XPainter_closeWindowFrame(gpuWindow)
+           (keep-open keeps the frame open; vertex-pressure threshold ends
+           it early — 2026-11-25 P4 parameterized to this window's session
+           only; the pre-P4 text named XGpuRenderBackend_endWindowFrame)
      flush XBackingStore_flush body (entry -> exit), summed over all legs
    One XPrintf summary line per 3s wall time, then counters reset:
      [wprof] tot=N (ms) <slot>=N (ms) ...  N=hits, ms=millis per hit.
@@ -15684,7 +15805,13 @@ void XWidget_flushBackingStore(XWidget* self, const XRegion* region)
        degradedFramePending 处注释）。[逐窗会话 2026-11-25] 挂起标志
        按窗读写（条目字段）——只消费/清零**本窗**的挂起，弹层与主窗
        互不串扰。整窗帧天然免于呈现限频跳帧（coversFull 判定）。
-       XGPU_DEGRADED_FULL_REPRESENT=1 回退。 */
+       XGPU_DEGRADED_FULL_REPRESENT=1 回退。
+       [2026-12-08 必须含 CSD 条带] 降级粘性期（软腿）每帧都置位挂起
+       ⇒ 每帧抬升。抬升矩形此前用 m_contentsRect（**扣掉 CSD 标题栏
+       条带**）——但软腿提交腿的 flush 是整窗 BitBlt（含条带），条带
+       区域 paint 没画（快照图该区域=初始化/残留）⇒ 空白/重影条带被
+       糊上屏 = 标题栏闪烁。抬升改用含条带的整窗矩形（对齐下方
+       「整帧脏闩」的 m_windowRect 口径：paintTree+装饰都吃 whole）。 */
     if (top->m_windowHandle &&
         XGpuRenderBackend_windowDegradedFramePending(
             (XWindow*)top->m_windowHandle))
@@ -15704,6 +15831,9 @@ void XWidget_flushBackingStore(XWidget* self, const XRegion* region)
             XRegion_clear(&whole);
             contents = top->m_contentsRect;
             XRegion_addRect(&whole, &contents);
+            /* 含 CSD 条带的整窗（见上方 2026-12-08 注）：条带也进
+               paint 范围，装饰条带重画，软腿整窗 flush 才不糊空白。 */
+            XRegion_addRect(&whole, &top->m_windowRect);
             XGpuRenderBackend_setWindowDegradedFramePending(
                 (XWindow*)top->m_windowHandle, 0);
         }
@@ -16031,14 +16161,26 @@ void XWidget_flushBackingStore(XWidget* self, const XRegion* region)
                     if (XPainter_begin_image(&bgPainter, fillImage))
                         bgBegun = true;
                     for (fi = 0; fi < whole.count; ++fi) {
-                        XRect devRect = (fillDpr != 1.0f)
-                            ? xwidget_mapRectToDevice(&whole.rects[fi],
-                                                      fillDpr)
-                            : whole.rects[fi];
-                        if (bgBegun)
-                            XPainter_fillRect(&bgPainter, &devRect, argb);
-                        else
+                        if (bgBegun) {
+                            /* [2026-12-07 体检三订正] painter 分支传**逻辑
+                               域** rect：begin_image 已从图像挂 dpr 基变换
+                               （XPainter_begin_image 读 imageDpr 折入基变
+                               换），手工 ×dpr 再传 = 双重映射（与子控件
+                               autoFill 填充同款口径）。gpuWindow 下 DPR
+                               门禁保证 fillDpr==1，两写法今日重合，属
+                               潜在订正。 */
+                            XPainter_fillRect(&bgPainter, &whole.rects[fi],
+                                              argb);
+                        }
+                        else {
+                            /* 直写后备像素：无 painter 基变换可依，保持
+                               手工 ×dpr 映射。 */
+                            XRect devRect = (fillDpr != 1.0f)
+                                ? xwidget_mapRectToDevice(&whole.rects[fi],
+                                                          fillDpr)
+                                : whole.rects[fi];
                             XImage_fillRect(fillImage, &devRect, argb);
+                        }
                     }
                     if (bgBegun)
                         XPainter_end(&bgPainter);
@@ -16177,6 +16319,28 @@ void XWidget_flushBackingStore(XWidget* self, const XRegion* region)
                    消费者（截图/软件腿兜底）需自行走 readback。 */
                 if (!presentMode || !*presentMode)
                     presentMode = "swap";
+                /* [2026-12-07 swap 不可达粘性降级] 驱动侧报「acquire 反复
+                   超时 ⇒ 换链不可达」（windowAcquireStalled，驱动连续
+                   计数 ≥3 或 32 帧滚动均值 >20ms）后，本会话粘性改走
+                   readback：虚拟显示栈下
+                   swap 图像不被消费，每帧 acquire 都阻塞 60~100ms（拖动
+                   = 高频整窗重绘 = 每帧都赌一次 acquire，实测 Intel vk
+                   驱动内部 SleepConditionVariableSRW 阻塞），界面卡死/
+                   拖动不跟随。readback 通道实测 acquire 0.14ms/85FPS。
+                   计数在 acquire 真恢复（连续成功）后清零自动回 swap。
+                   [2026-12-07 注释订正] 本转换对 **env 显式 "swap" 同样
+                   生效**（保护性行为：显式 swap 在虚拟显示栈上一样每帧
+                   阻塞；原注「env 显式不抢」与代码不符）。诊断对照请改
+                   用 XGPU_PRESENT=readback 显式回退，勿写 swap。 */
+                if (presentMode &&
+                    presentMode[0] == 's' && presentMode[1] == 'w' &&
+                    presentMode[2] == 'a' && presentMode[3] == 'p' &&
+                    presentMode[4] == '\0' &&
+                    XGpuRenderBackend_windowAcquireStalled(
+                        (XWindow*)top->m_windowHandle))
+                {
+                    presentMode = "readback";
+                }
             }
             xwidget_wprof_seg(XW_WPROF_SEG_DECIDE, &wprofMark);
             if (presentThisFrame && presentMode &&
@@ -16206,6 +16370,10 @@ void XWidget_flushBackingStore(XWidget* self, const XRegion* region)
                        image 没有本帧内容，先 readback 合并才可提交。 */
                     presented = XGpuRenderBackend_readback(
                         gpuWindow, XBackingStore_paintImage(store));
+                    /* [2026-12-07 swap 不可达粘性降级] swap 不可达（驱动侧
+                       acquire 连续超时上报 false）⇒ 本会话粘性 degraded，
+                       后续帧直接走 readback，不再每帧赌 swap。 */
+                    XGpuRenderBackend_setSessionDegraded(gpuWindow, true);
                 }
                 /* XBackingStore_flush 为 void 无结果可查：平台后备存储
                    不在位时 flush 是静默空操作，此时按实不置位。 */
@@ -16221,7 +16389,23 @@ void XWidget_flushBackingStore(XWidget* self, const XRegion* region)
                                         (XWindow*)top->m_windowHandle, NULL);
                 }
                 xwidget_wprof_add(XW_WPROF_LEG_FLS, wprofFls0);
-                /* [P1 双轨 2026-11-25] presented 置本窗会话（粘性随写同步）。 */
+                /* [2026-12-08 DIB 节流同步·已移除] 曾试加「present 后 100ms
+                   节流把快照读回同步进 DIB」——A/B 实测（拖动风暴+最大化
+                   往返，60fps 逐帧差分）：同步开=标题文字 AA 每 4~5s 尖峰
+                   28 次（读回字节与 swapchain 呈现字节在文字 AA 边缘差
+                   ±1-2，DWM 周期采样 DIB 即文字闪）；同步关=0 尖峰。且
+                   拖动黑闪的真根因是孤儿交换链图泄漏（已修）+ IMMEDIATE
+                   tearing（已改 FIFO），均不需要 DIB 同步。维持 P1-3 原
+                   设计：swap 直通模式帧末不读回、不同步 DIB。
+                   [2026-12-08 残留实现删除] 上面注释宣称「已移除」，实际
+                   该 100ms 节流 readback 一直在跑（注释与实现相反）：
+                   最大化 resize 后 DIB 按契约清零/白底，节流同步把旧布局
+                   内容错位读回，WM_PAINT 期间的 DIB 消费路径提交空/错位
+                   标题栏 ⇒ 标题栏「正常→空白→重影→正常」三段瞬态
+                   （ValveCycleGui 连接+最大化 60s 探针实测 7 组间歇尖峰，
+                   空帧持续 ~83ms 肉眼可见）。删掉后 DIB 只在真实需要处
+                   更新：swap 失败保底 flush 前已有全帧 readback，不依赖
+                   后台节流同步。A/B 判据不变：同步关=0 尖峰。 */
                 XGpuRenderBackend_setSessionPresented(gpuWindow, presented);
 #else /* XGUI_PRESENT_HONEST=0：旧谎报行为，忽略后端结果。 */
                 XGpuRenderBackend_presentToWindow(gpuWindow);
@@ -16305,18 +16489,39 @@ void XWidget_flushBackingStore(XWidget* self, const XRegion* region)
                 if (gpuWindow)
                     XGpuRenderBackend_readback(
                         gpuWindow, XBackingStore_paintImage(store));
+                /* [2026-12-07 体检五·软腿必须收口驱动帧] 本腿不走
+                   presentToWindow（VK 唯一的帧收口+present 点），帧保持
+                   开放；closeWindowFrame 只清画家槽不收帧 ⇒ 下一 flush
+                   begin_frame_impl 走「异常残留丢弃」腿把开放帧整帧废弃
+                   ——健康帧（探测恢复后 avg>20ms 衰减窗内 windowDegraded
+                   仍真，软腿连跑）名下已 acquire 未 present 的交换链图
+                   就此孤儿化（Vulkan 无归还通道），2~3 张即耗尽池 ⇒
+                   acquire 全超时 ⇒ 立刻再粘性化 ⇒ 5s timeout=0 探测
+                   （粘性期无 present ⇒ 无图归还）永远拿不到闲置图，
+                   「探测成功自动回 swap」设计承诺被打破、永久降级。
+                   收口后：降级帧=提交不 present（不碰图，无孤儿）；
+                   健康帧=提交+present（图归还显示队列，无孤儿）；
+                   帧已关（GL/逐 painter 收口）时 endFrame 对
+                   !recording 早退，零副作用。 */
+                if (gpuWindow)
+                    XGpuRenderBackend_endFrame(gpuWindow);
                 wprofFls0 = xwidget_wprof_now();
                 XBackingStore_flush(store, &whole,
                                     (XWindow*)top->m_windowHandle, NULL);
                 xwidget_wprof_add(XW_WPROF_LEG_FLS, wprofFls0);
                 /* [P1 双轨 2026-11-25] 软件提交腿按实置 false（本窗会话）。 */
                 XGpuRenderBackend_setSessionPresented(gpuWindow, false);
-                /* 降级 GPU 帧已上屏（软件常驻模式 gpuWindow 恒 NULL，
-                   不计）：置位下一帧的整窗恢复重present（见函数头注
-                   注释）。[逐窗会话 2026-11-25] 挂起标志按窗置位。 */
-                if (gpuWindow)
-                    XGpuRenderBackend_setWindowDegradedFramePending(
-                        (XWindow*)top->m_windowHandle, 1);
+                /* [2026-12-08 删除置位·自激根修] 此前本腿每帧置位
+                   degradedFramePending ⇒ 下一帧呈现区域强制抬升整窗 ⇒
+                   粘性软腿期任何周期 repaint（光标/心跳日志/轮询状态）
+                   都变成整窗帧 ⇒ 永久自激循环（ValveCycleGui 连接+
+                   最大化实测每 600ms 一次整窗 flush）。设计本意
+                   （2026-09-28「降级帧后整窗恢复」）针对的是「GL 调用
+                   失败帧 FBO 内容不可信」——该情形如今走 swap 分支的
+                   readback 保底 flush（全帧内容完整上屏），不需要也不
+                   依赖本置位；粘性软腿帧内容健康，局部脏区足够。
+                   置位点全框架仅此一处 ⇒ 删除即打断自激。整窗正确性
+                   仍由 resize/expose 全窗帧 + 抬升含条带口径保证。 */
                 xwidget_wprof_add(XW_WPROF_LEG_SOFT, wprofLeg0);
             }
         }

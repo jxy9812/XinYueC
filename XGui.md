@@ -1,4 +1,4 @@
-﻿# XGui 模块文档
+# XGui 模块文档
 
 > **文档导航**：本文件是 XGui 模块的**活文档**（架构与当前状态）。
 > 按日的战役实施记录已归档至 `docs/xgui/history/`（2026-09-21 文档重构
@@ -1111,7 +1111,7 @@ create/destroy 1/5/20× 恒等实证，非逐操作增长），~51KB 为夹具�
   属方向 B 后续大块，待排期。剖面构建法：cmake -DXCHARTVIEW_
   PROFILE=1 + XCHARTVIEW_PROFILE=1 环境门控（1s 窗口均值输出）。
 - **§8.0g24 XI2 方案 A 最小接入落地 ✓（2026-09-23 免费时段批）**：按
-  xi2-touch-survey.md 建议实施。CMake：find_library(Xi) 链接
+  xi2-touch-survey.md（已随 2026-12-10 文档整理删除，结论已并入 AGENTS.md/记忆库） 建议实施。CMake：find_library(Xi) 链接
   （libxi-dev 缺失时按版本名兜底 libXi.so.6，注入 XINYUE_C_HAS_XI2）；
   平台层按上游 libXi 1.8.1 逐字声明触摸子集（XIEventMask/
   XIModifierState/XIButtonState/XIValuatorState/XIDeviceEvent +
@@ -1167,10 +1167,10 @@ create/destroy 1/5/20× 恒等实证，非逐操作增长），~51KB 为夹具�
   抓取表，5~6 人日分 B1/B2）构成两大后续块的完整实现前材料，均待
   立项评审。
 - **【两大件调研决策材料完成（并发代理产出，docs/xgui/）】**：①
-  lvgl-integration-survey.md——LVGL 融合推荐"思想吸收零依赖+板级
+  lvgl-integration-survey.md（已随 2026-12-10 文档整理删除，结论已并入 AGENTS.md/记忆库）——LVGL 融合推荐"思想吸收零依赖+板级
   对标基线"，否定双栈与借渲染层两形态（对接面重叠度远超预期：内
   核表/PARTIAL tile/静态层已自有化 LVGL 两大杀手锏），后续动作五
-  条已列；②xi2-touch-survey.md——XI2 触摸推荐"方案 A 最小接入
+  条已列；②xi2-touch-survey.md（已随 2026-12-10 文档整理删除，结论已并入 AGENTS.md/记忆库）——XI2 触摸推荐"方案 A 最小接入
   先行"（1~2 人日）：**控件层触摸管线已 100% 就位但零事件源**
   （handleTouchEvent_ex 全仓库零调用者，"建好未接电"），接上即
   得单点触摸+平滑滚轮+触摸滚动收口；B 多点流待 A 验收后按需。
@@ -1392,7 +1392,7 @@ create/destroy 1/5/20× 恒等实证，非逐操作增长），~51KB 为夹具�
 > 仍 102–104 FPS，天花板绑定图表页 present 通道而非全局限速）。
 > 方法：免费窗五路 Flash 工作流并发（诊断波→主修复波→C 波实施波），
 > 全程未 git commit（用户约束）。入库文档：docs/xgui/gpu-night2-report.md、
-> g27-final-draft.md、bench-night2-table.md、gpu-retained-scene-design.md；
+> g27-final-draft.md（已随 2026-12-10 文档整理删除，结论已并入 AGENTS.md/记忆库）、bench-night2-table.md（已随 2026-12-10 文档整理删除，结论已并入 AGENTS.md/记忆库）、gpu-retained-scene-design.md（已随 2026-12-10 文档整理删除，结论已并入 AGENTS.md/记忆库）；
 > 基准协议 Tools/bench_protocol.bat。
 
 **修复清单（九项，全部落地并验证；行号为 2026-09-25 实读）**
@@ -1790,7 +1790,7 @@ translucent=ff1c2a38 逐位正确）；GL 图表页 20 帧帧对差分 changed=0
 | Qt 6.8.3 二次全量对齐复扫 | 大 | 大量代码变更后的回归性复扫 |
 | 图表序列绘制热点（area 填充 1.2ms+图例已修） | 中 | §8.0g12 后勘测：area drawPolygon 占序列耗时 92%（Debug 口径）；**2026-09-22 Release 口径勘测后降级**：-O2 下图表页 288 FPS（中位五样），混合成本非桌面瓶颈，SIMD 随板级档位评估（§10.4） |
 | XGuiGpu 回归 GPU 口径 t211g 勘误 | ✅ 已修 | 2026-09-22：后端期望改为环境分支（GPU 请求→Gpu），ctest#3 XGuiRegressionGpu 软件与 GPU 口径双绿；"exit=3" 系 X11 BadWindow code=3 误记，实为 exit=1/ctest=8；新发现 vulkan 后端 lavapipe SIGSEGV（违反回退契约，需真硬件+VK validation） |
-| 嵌入式显存/局部刷新策略收口（LVGL 思想吸收，零依赖；2026-09-23 调研定调，见 docs/xgui/lvgl-integration-survey.md） | 大 | 内核表已按 LVGL 组织、PARTIAL tile/静态层已自有化其两大核心思想——不引入 LVGL 代码依赖；续：RGB332/1bpp 内核档位+点阵整字缓存+RLE 离线资源+显存预算档位（板级先行），同板 LVGL demo 对标基线为辅 |
+| 嵌入式显存/局部刷新策略收口（LVGL 思想吸收，零依赖；2026-09-23 调研定调，见 docs/xgui/lvgl-integration-survey.md（已随 2026-12-10 文档整理删除，结论已并入 AGENTS.md/记忆库）） | 大 | 内核表已按 LVGL 组织、PARTIAL tile/静态层已自有化其两大核心思想——不引入 LVGL 代码依赖；续：RGB332/1bpp 内核档位+点阵整字缓存+RLE 离线资源+显存预算档位（板级先行），同板 LVGL demo 对标基线为辅 |
 | 富文本引擎深化（换行/嵌套/图片） | ✅ 收口 | 换行/嵌套/图片/列表标记+嵌套分级/上下标/背景色/斜体合成（§8.0g2/g4/g5/g11）全部落地；§8.2 无剩余项 |
 | XPlainTextEdit 增量布局 | ✅ 已修 | 2026-09-21 §8.0e：单逻辑行编辑局部更新可视行段（原位替换+尾段 memmove，跨行回退全量），2000 次编辑全增量与全量参照逐条一致 |
 | MULTIPLE 进 TARGETS 广播、INCR 读超时参数化 | ✅ 已修 | 2026-09-21 §8.0g3：setIncrTimeoutMs API + TARGETS 应答补 MULTIPLE 原子（Xvfb 独立客户端探针实证） |

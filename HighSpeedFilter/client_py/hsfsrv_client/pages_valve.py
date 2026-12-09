@@ -385,6 +385,25 @@ class ValveCard(Card):
                 self.btn_close.setEnabled(False)
 
 
+def _sv_raw_error_code(item):
+    """s{i}_errorCode → int 非 0 的原码；其余（缺键/None/0/非 int）→ None。
+
+    [ZXQ 2026-12-07] ZXQ 系列执行器自带错误码寄存器（0x0003，RO，
+    见 verify/zxq_probe_control.py 头部寄存器表），快照键
+    ``s{i}_errorCode``（int）。非 0 = 设备报故障 → 界面直接给原码
+    「ZXQ错误码 N」，**不套旧 11 个故障名映射**（服务端 FC02 位表
+    FAULT_BITS 拼出的 text 那套）。
+    [为何排除 bool] Python 的 bool 是 int 子类（isinstance(True, int)
+    为真）→ 显式排除，别把 true 当错误码 1。
+    [旧阀兼容] 缺键/None/0（老服务端不发这键、或设备没报故障）一律
+    None → 走既有 text（旧故障名）路径，显示行为一字不变。
+    """
+    value = item.get("errorCode") if isinstance(item, dict) else None
+    if isinstance(value, bool) or not isinstance(value, int):
+        return None
+    return value if value != 0 else None
+
+
 class SmartValveCard(Card):
     """单台智能执行器卡片（485 阀位控制）。
 
@@ -444,6 +463,9 @@ class SmartValveCard(Card):
             + 2 * self.STATE_PAD_H + 4)
         self.state_label.setMinimumWidth(self._state_min_w)
         self.state_label.setMaximumWidth(self._state_min_w)
+        #: 徽标当前生效宽（_fit_state_width 的缓存；同值不重设 → 不逐拍
+        #: 触发无谓的 updateGeometry/重排）。
+        self._state_w = self._state_min_w
         top.addWidget(self.state_label)
         self.body.addLayout(top)
 
@@ -638,6 +660,25 @@ class SmartValveCard(Card):
             " padding: 2px %dpx; font-size: 18px; font-weight: bold; }"
             % (color, self.STATE_PAD_H))
 
+    def _fit_state_width(self, text):
+        """徽标宽随文本：基准宽装不下「ZXQ错误码 N」→ 按当前文本放宽。
+
+        [ZXQ 原码 2026-12-07] 徽标底宽按 STATE_CANDIDATES 最宽候选定死
+        （换状态宽度不变）；原码位数不定（"ZXQ错误码 3"…"ZXQ错误码
+        255"）→ 按当前文本重测、取与基准的**较大者**：候选文字量出来
+        不超过基准（同一把尺 fit_text_width + 同一 padding 公式）→ 旧
+        口径宽度一字不变；带原码时放宽，故障清除回候选文字时收回基准宽。
+        [只宽徽标不裁字] 徽标 min=max 定宽是防"换状态宽度跳"；不放宽的
+        话长码会被 QLabel 直接裁尾（QLabel 不自带省略）。
+        """
+        w = max(self._state_min_w,
+                fit_text_width(self.state_label, (text,))
+                + 2 * self.STATE_PAD_H + 4)
+        if w != self._state_w:
+            self._state_w = w
+            self.state_label.setMinimumWidth(w)
+            self.state_label.setMaximumWidth(w)
+
     def name_text(self):
         """名称全文（标签里可能是按宽度省略过的）。"""
         return self._name_text
@@ -667,15 +708,27 @@ class SmartValveCard(Card):
         self.name_label.setText(elide_text(self.name_label, self._name_text))
         self.name_label.setToolTip(self._name_text)
 
-        # 状态徽标：未配置 > 离线 > 运行状态
+        # 状态徽标：未配置 > 离线 > ZXQ原码 > 运行状态
+        # [ZXQ 原码 2026-12-07] s{i}_errorCode 为 int 非 0 = 设备自带错误
+        # 码寄存器（0x0003）报了故障 → 徽标直接给原码（fault 色），不再
+        # 套旧 11 个故障名映射。
+        err_code = _sv_raw_error_code(item)
         if not ready:
             self._style_state("未配置", "#616A73")
+            badge_text = "未配置"
         elif not online:
             self._style_state("离线", "#9E9E9E")
+            badge_text = "离线"
+        elif err_code is not None:
+            badge_text = "ZXQ错误码 %d" % err_code
+            self._style_state(
+                badge_text, VALVE_STATE_TEXT[proto.HsfValveState.Fault][1])
         else:
-            text, color = VALVE_STATE_TEXT.get(
+            badge_text, color = VALVE_STATE_TEXT.get(
                 state, ("状态未知", "#9E9E9E"))
-            self._style_state(text, color)
+            self._style_state(badge_text, color)
+        # [宽随文本] 候选基准宽装不下带原码的徽标 → 这里放宽（同值早退）。
+        self._fit_state_width(badge_text)
 
         # 滑块可用性
         self.slider.setEnabled(ready and online and not blocked_reason)
@@ -713,9 +766,16 @@ class SmartValveCard(Card):
             parts.append("目标 --")
         if ready and online and state == proto.HsfValveState.Moving:
             parts.append("动作中…")
-        text = str(item.get("text") or "")
-        if text:
-            parts.append(text)
+        if err_code is not None:
+            # [ZXQ 原码 2026-12-07] 设备错误码寄存器非 0 → 提示行直接给
+            # 原码，**不套旧 11 个故障名映射**（服务端 FC02 位表 FAULT_BITS
+            # 拼出的 text 那套）；此时服务端 text 就是旧故障名，不再并排
+            # 显示两套口径。
+            parts.append("ZXQ错误码 %d" % err_code)
+        else:
+            text = str(item.get("text") or "")
+            if text:
+                parts.append(text)
         if blocked_reason:
             parts.append("控制已禁用：%s" % blocked_reason)
         self._hint_text = " · ".join(parts)

@@ -109,8 +109,9 @@ def _raw_cell(row_xml):
     return row_xml[start:end + 4] if end > 0 else row_xml[start:]
 
 
-#: 历史页 21 个显示列（与 HistoryPage.COLUMNS 同序；2026-11-23 加电机温度
-#: 与压力1/压力2；2026-12-01 加产水量/清洗量）。
+#: 历史页 23 个显示列（与 HistoryPage.COLUMNS 同序、逐字对齐；
+#: 2026-11-23 加电机温度与压力1/压力2；2026-12-01 加产水量/清洗量；
+#: 跟随 956aeae0 加药列 21→23，末尾追加「加药瞬时流量/加药累计量」）。
 HEADERS = ["时间", "模式", "搅拌状态", "输出频率(Hz)", "输出电流(A)",
            "搅拌转速(rpm)", "电机温度(℃)",
            "进水浊度(NTU)", "出水浊度(NTU)", "水温(℃)",
@@ -121,21 +122,35 @@ HEADERS = ["时间", "模式", "搅拌状态", "输出频率(Hz)", "输出电流
            # [压力1/压力2 2026-11-23] 插在压差之后；其后 电箱温度/湿度/
            # DI/DO 的下标整体 +2（15/16 → 17/18）。
            "进水压力(MPa)", "出水压力(MPa)",
-           "电箱温度(℃)", "电箱湿度(%RH)", "DI(32位)", "DO(32位)"]
+           "电箱温度(℃)", "电箱湿度(%RH)", "DI(32位)", "DO(32位)",
+           # [加药流量计 跟随 956aeae0 加药列 21→23] 显示列追加在末尾；
+           # 线上列序另在 proto.HISTORY_COLUMNS 末尾追加（24→28）。
+           "加药瞬时流量", "加药累计量"]
 
 #: 真实显示文本（由 HistoryPage._server_row_texts 格式化，见 C 段）。
 TEXTS = ["2025-11-19 08:42:00", "manual", "运行", "45.00", "12.34", "1440",
          "46.2", "2.29", "0.04", "19.3", "3.60 m³/h", "123.45 m³",
          "12.50", "3.25",
          "-0.008", "0.512", "0.746", "25.5", "55.0",
-         "0x00000000", "0x0000000A"]
+         "0x00000000", "0x0000000A",
+         # [加药 跟随 956aeae0] 显示文本带单位后缀（_server_row_texts 的
+         # "%.*f %s" 口径）→ 与「瞬时流量/正累计」同归文本格。
+         "2.40 L/min", "86.40 L"]
 
 #: 期望是**数值格**的列下标（0 基）——纯数字字面量。
 #: [2026-12-01 21 列] 产水量/清洗量（12/13）是纯数值 ⇒ 归数值格；
 #: 压差及之后整体后移到 14..18。
+#: [跟随 956aeae0 加药列 21→23] 加药两格追加在显示序末尾（21/22），
+#: 前 21 格显示序不变 → 数值列下标原样保持；14 列数值 + 9 列文本
+#: = 23 列全覆盖（无列既不在数值集也不在文本集）。
 NUMERIC_COLS = [3, 4, 5, 6, 7, 8, 9, 12, 13, 14, 15, 16, 17, 18]
 #: 期望是**文本格**的列下标——时间/枚举/带单位/十六进制位图。
-TEXT_COLS = [0, 1, 2, 10, 11, 19, 20]
+#: [加药两列 21/22 归文本格] _server_row_texts 对加药列按「数值 + 单位
+#: 文本」格式化（"%.*f %s"，pages_other.py 加药段；wire 端 proto 注释
+#: 同口径「数值 + 单位文本」）→ 显示文本带单位后缀（"2.40 L/min"），
+#: 写出器的严格数值正则不认带单位的文本 → 与「瞬时流量(10)/正累计(11)」
+#: 同归文本格；本测试 A15 也锁了「带单位保持文本」。
+TEXT_COLS = [0, 1, 2, 10, 11, 19, 20, 21, 22]
 
 
 def sec_unit():
@@ -297,15 +312,24 @@ def sec_end_to_end(tmpdir):
     class _Stub(object):
         TURBIDITY_WARN_NTU = 20.0
 
-    # [2026-12-01 线上列序=proto.HISTORY_COLUMNS] 产水量/清洗量追加在
-    # **末尾**（produce_total/clean_total）；显示位置由 _server_row_texts
-    # 按列名排到「正累计」之后。给真值 ⇒ C2 的数值格判定覆盖这两列。
+    # [跟随 956aeae0 加药列 21→23 / 线上 24→28] 线上列序 =
+    # proto.HISTORY_COLUMNS（28 列）：加药 4 列（dosing_flow /
+    # dosing_flow_unit / dosing_total / dosing_total_unit）追加在**末尾**；
+    # 显示位置由 _server_row_texts 按列名排到「DO」之后。加药给合理
+    # 数值真值 + 单位文本 → C2/C3 的判定覆盖加药两格。
     raw = [1763512920000, "manual", "运行", 45.0, 12.34, 1440.0, 2.29,
            0.045, 3.6, "m³/h", 123.45, "m³", -0.008, "", 25.5, 55.0,
-           0, 10, 19.3, 46.2, 0.512, 0.746, 12.5, 3.25]
+           0, 10, 19.3, 46.2, 0.512, 0.746, 12.5, 3.25,
+           2.4, "L/min", 86.4, "L"]
+    check("C0 夹具：HEADERS 与 HistoryPage.COLUMNS 逐字一致（%d 列）"
+          % len(HistoryPage.COLUMNS),
+          HEADERS == list(HistoryPage.COLUMNS), "")
+    check("C0b 夹具：raw 值个数与 proto.HISTORY_COLUMNS 一致（%d 列）"
+          % len(proto.HISTORY_COLUMNS),
+          len(raw) == len(proto.HISTORY_COLUMNS), "")
     texts, _abnormal = HistoryPage._server_row_texts(
         _Stub(), raw, list(proto.HISTORY_COLUMNS))
-    check("C1 真实格式化产出 21 列显示文本", len(texts) == len(HEADERS),
+    check("C1 真实格式化产出 23 列显示文本", len(texts) == len(HEADERS),
           str(texts))
 
     path = os.path.join(tmpdir, "e2e.xlsx")

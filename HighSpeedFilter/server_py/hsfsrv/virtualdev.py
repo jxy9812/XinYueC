@@ -99,8 +99,12 @@ class VirtualMaster(object):
         self._poll_clock_last_ms = None
         self._poll_clock_debt_ms = 0
 
-    async def read(self, function, address, count, unit=None):
+    async def read(self, function, address, count, unit=None,
+                   priority=False):
         """读寄存器/线圈/离散输入。
+
+        :param priority: 与 VirtualMultiMaster 同名形参对齐（单模型总线
+            只有它自己，无锁竞争，接受即忽略——防设备层 TypeError）。
 
         :returns: 值列表（FC03/04 = 每个寄存器的 uint16；FC01/02 = 位图列表）
         :raises modbus.ModbusError: 模型拒绝时（越界/不支持的域）
@@ -115,7 +119,9 @@ class VirtualMaster(object):
             raise modbus.ModbusError("%s: 读越界 addr=0x%04X (%s)"
                                      % (self.name, address, exc))
 
-    async def write_single(self, function, address, value, unit=None):
+    async def write_single(self, function, address, value, unit=None,
+                           priority=False):
+        # priority 形参与 VirtualMultiMaster 对齐（单模型无竞争，忽略）。
         from . import modbus
         self._tick()
         if self.closed:
@@ -196,7 +202,7 @@ class VirtualMultiMaster(object):
     LONG_FRAME_REGS = 20
 
     def __init__(self, models, name="", flaky_rate=0.0, log=None,
-                 min_tx_gap_ms=0):
+                 min_tx_gap_ms=0, short_gap_ms=0, protected_unit=None):
         """models: {unit_id: 模型对象}"""
         self.models = dict(models)
         self.name = name
@@ -205,6 +211,11 @@ class VirtualMultiMaster(object):
         #: 语义与 modbus.RtuMaster.min_tx_gap_ms 逐字对齐——sim 下主站就是
         #: 本类，间隙逻辑只有在这里也生效才能被端到端锻炼。
         self.min_tx_gap_ms = max(0, int(min_tx_gap_ms))
+        #: [差异化 gap 2026-12-09] 与 RtuMaster 同名参数逐字对齐：受保护站
+        #: （浊度站1）用 min_tx_gap_ms，其余站用 short_gap_ms；None=旧行为。
+        self.short_gap_ms = max(0, int(short_gap_ms))
+        self.protected_unit = (int(protected_unit)
+                               if protected_unit is not None else None)
         self._log = log or (lambda m: None)
         self._counter = 0
         self.closed = False
@@ -223,6 +234,8 @@ class VirtualMultiMaster(object):
         self._tx_lock = None
         #: 上一次事务收口时刻（loop.time() 秒；配合 min_tx_gap_ms）。
         self._last_tx_end = 0.0
+        #: [控制帧插队 2026-12-09] 正在等锁的控制帧数（>0 时普通事务让路）。
+        self._prio_waiters = 0
 
     # ---- ttyS4 保真旋钮 ----
     def set_unit_reply_latency(self, unit, lo_ms, hi_ms):
@@ -251,7 +264,7 @@ class VirtualMultiMaster(object):
 
     # ---- 事务内部节拍 ----
     @contextlib.asynccontextmanager
-    async def _transaction(self):
+    async def _transaction(self, unit=None, priority=False):
         """事务串行 + 站间最小间隙（读/写共用，对齐 RtuMaster 口径）。
 
         [为什么是 contextmanager 而不是 _begin_tx/_end_tx 一对 2026-11-13 实锅]
@@ -263,25 +276,77 @@ class VirtualMultiMaster(object):
         流量计/浊度仪全部「数据过期」、0x0106 快照永远无应答；bus A 无事务间隙
         才幸免）。现在 acquire 与 release 收进同一个 finally：取消落在间隙 sleep
         或事务体内都正确收口；取消落在 acquire 自身（没拿到锁）则不释放。
+
+        :param unit: 当前事务的目标站号（2026-12-09 差异化 gap 用）：受保护
+            站（浊度站1，站5 长帧后有恢复期）用完整 min_tx_gap_ms，其余站用
+            short_gap_ms——与 RtuMaster 同名逻辑逐字对齐。None=旧行为（全
+            min_tx_gap_ms）。
+        :param priority: 控制帧插队（2026-12-09）。asyncio.Lock 是 FIFO：
+            各设备 poll 任务同时醒来挤一把锁时，控制帧排在队尾要等一整圈
+            （sim 实测 ~440ms）。普通事务 acquire 前若发现有控制帧在等
+            （_prio_waiters>0）先让路；控制帧只等当前正在执行的那一个事务。
+            让路带 0.5s 上限防控制风暴饿死轮询。
         """
         if self._tx_lock is None:
             import asyncio
             self._tx_lock = asyncio.Lock()
         import asyncio
         loop = asyncio.get_event_loop()
-        await self._tx_lock.acquire()
+        if priority:
+            self._prio_waiters += 1
+        acquired = False
+        try:
+            if not priority:
+                # [控制帧插队·第一层] 进队列前让路（上限 0.5s 防饿死）。
+                deadline = loop.time() + 0.5
+                while self._prio_waiters > 0 and loop.time() < deadline:
+                    await asyncio.sleep(0.005)
+            # [控制帧插队·第二层 2026-12-09] 已排进锁队列的轮询事务：
+            # 拿到锁后若发现有控制帧在等 ⇒ **释放让位重排**。asyncio.Lock
+            # 是 FIFO，控制帧到来时前面往往已压着 1~2 个轮询事务（4 台
+            # × poll_ms 合计约每 200ms 一个事务发起），只靠第一层让路
+            # 拦不住——实测 set_position 段仍要 ~420ms。释放后普通事务
+            # 会走第一层让路循环，控制帧直接 acquire ⇒ 插到最前。
+            deadline2 = loop.time() + 0.5
+            while True:
+                await self._tx_lock.acquire()
+                if priority or self._prio_waiters == 0                         or loop.time() >= deadline2:
+                    acquired = True
+                    break
+                self._tx_lock.release()
+                await asyncio.sleep(0.005)
+        finally:
+            if priority:
+                self._prio_waiters -= 1
         try:
             if self.min_tx_gap_ms > 0 and self._last_tx_end > 0:
-                earliest = self._last_tx_end + self.min_tx_gap_ms / 1000.0
+                gap_ms = self.min_tx_gap_ms
+                if (self.protected_unit is not None
+                        and unit is not None
+                        and unit != self.protected_unit):
+                    gap_ms = self.short_gap_ms
+                earliest = self._last_tx_end + gap_ms / 1000.0
+                # [长帧条件 2026-12-09] 与 RtuMaster 同款：受保护站还要
+                # 距最近长帧收口 ≥ 完整 gap（恢复期由长帧触发）。_long_frame_end
+                # 由 _mark_long_frame 无条件记录（下方改动）。
+                if (self.protected_unit is not None
+                        and unit is not None
+                        and unit == self.protected_unit
+                        and self._long_frame_end > 0):
+                    earliest = max(earliest,
+                                   self._long_frame_end
+                                   + self.min_tx_gap_ms / 1000.0)
                 delay = earliest - loop.time()
                 if delay > 0:
                     await asyncio.sleep(delay)
             yield
         finally:
-            # 事务收口：记时刻（下一事务的间隙从这一刻起算）。取消路径也要记
-            # ——这一拍真实占用了总线。
-            self._last_tx_end = loop.time()
-            self._tx_lock.release()
+            if acquired:
+                # 事务收口：记时刻（下一事务的间隙从这一刻起算）。取消路径
+                # 也要记——这一拍真实占用了总线。未拿到锁（入口被取消）时
+                # 不 release，让取消异常自然传播（finally 里 return 会吞异常）。
+                self._last_tx_end = loop.time()
+                self._tx_lock.release()
 
     def _reject_if_in_recovery(self, unit):
         """站 1 恢复期：长帧收口后窗口内的请求 → 无应答（ModbusTimeout）。"""
@@ -309,9 +374,13 @@ class VirtualMultiMaster(object):
         await asyncio.sleep(random.uniform(lo, hi) / 1000.0)
 
     def _mark_long_frame(self, unit, count):
-        """长帧站的读收口：记时刻（恢复期窗口的起点）。"""
-        if self._recovery and unit == self._recovery[0] \
-                and count >= self.LONG_FRAME_REGS:
+        """长帧读收口：无条件记时刻（2026-12-09）。
+
+        两个消费方：① recovery gate 的窗口起点（原口径）；② 受保护站的
+        「长帧条件 gap」——后者必须独立于 recovery 配置可用（真机
+        RtuMaster 不配 recovery 也要同款语义），故改成都记。
+        """
+        if count >= self.LONG_FRAME_REGS:
             self._long_frame_end = time.monotonic()
 
     def advance_ms(self, now_ms):
@@ -344,12 +413,13 @@ class VirtualMultiMaster(object):
                            % (unit, sorted(self.models)))
         return model
 
-    async def read(self, function, address, count, unit=None):
+    async def read(self, function, address, count, unit=None,
+                   priority=False):
         from . import modbus
         self._tick()
         if self.closed:
             raise modbus.ModbusError("%s: 连接已关闭" % self.name)
-        async with self._transaction():
+        async with self._transaction(unit, priority=priority):
             # [恢复期先于时延] 真实时序：恢复期里的站 1 根本不应答（主站
             # 等到超时）；出了恢复期仪表按自己的节奏延迟后回帧。
             self._reject_if_in_recovery(unit)
@@ -362,17 +432,59 @@ class VirtualMultiMaster(object):
             self._mark_long_frame(unit, count)
             return vals
 
-    async def write_single(self, function, address, value, unit=None):
+    async def write_single(self, function, address, value, unit=None,
+                           priority=False):
         from . import modbus
         self._tick()
         if self.closed:
             raise modbus.ModbusError("%s: 连接已关闭" % self.name)
-        async with self._transaction():
+        async with self._transaction(unit, priority=priority):
             await self._sleep_unit_latency(unit)
             try:
                 self._model(unit).write_single(function, address, value)
             except KeyError as exc:
                 raise modbus.ModbusError("%s: 写失败 unit=%s addr=0x%04X (%s)"
+                                         % (self.name, unit, address, exc))
+        return True
+
+    async def write_registers(self, function=None, address=None,
+                              values=None, unit=None):
+        """FC16 连写（与 RtuMaster.write_registers 同签名语义）。
+
+        [两种调用形状 2026-12-07] 本类主口径是
+        `write_registers(function, address, values, unit=None)`（function
+        显式，与 read/write_single 同款）；设备层 `devices.py:2283` 用的是
+        RtuMaster 口径 `write_registers(0x0015, [hi, lo], unit=)`（function
+        隐含 16、地址在首位）。两种都收：values 位缺省时按 RtuMaster 口径
+        重排（function 位 = 地址、address 位 = values）。
+        """
+        from . import modbus
+        if values is None:
+            # 两位置参数式 write_registers(0x0015, [hi, lo], unit=)：
+            # function 位放的是地址，address 位放的是 values（values 缺省）。
+            function, address, values = 16, function, address
+        elif function is None:
+            # 关键字式 write_registers(address=0x0015, values=[hi,lo], unit=)
+            function = 16
+        # 三参数式 write_registers(16, 0x0015, [hi,lo], unit=) 原样保留。
+        if function != 16:
+            raise modbus.ModbusError("%s: 只支持 FC16 连写，收到 FC%02d"
+                                     % (self.name, function))
+        if not values or len(values) > 123:
+            raise modbus.ModbusError("%s: FC16 写入数非法：%d"
+                                     % (self.name, len(values)))
+        self._tick()
+        if self.closed:
+            raise modbus.ModbusError("%s: 连接已关闭" % self.name)
+        async with self._transaction(unit):
+            await self._sleep_unit_latency(unit)
+            try:
+                model = self._model(unit)
+                if not hasattr(model, "write_registers"):
+                    raise KeyError("从站不支持 FC16 连写")
+                model.write_registers(function, address, values)
+            except KeyError as exc:
+                raise modbus.ModbusError("%s: FC16 写失败 unit=%s addr=0x%04X (%s)"
                                          % (self.name, unit, address, exc))
         return True
 
@@ -1144,6 +1256,64 @@ class VirtualSmartValve(object):
         self.target = max(0.0, min(100.0, (value - self.POS_BASE) / 10.0))
 
 
+class VirtualZxqSmartValve(VirtualSmartValve):
+    """ZXQ 智能调节阀（protocol="zxq"）的寄存器模型。
+
+    与 devices.ZxqSmartValve 同源口径（4 寄存器视图；接口约定 2026-12-07），
+    继承 VirtualSmartValve 只为**复用墙钟行程**那套（on_access 按 travel_ms
+    匀速推进 + _raw_of 开度换算 + wants_poll_clock 声明——改行程口径一处
+    两族同改），寄存器面完全换掉：
+
+      FC03 读 0x0000 × 4（16 位大端，逐字标准 Modbus 字序）：
+        0x0000 远程/本地（FC06 写 1 = 远程；模型存原值不校验——设备侧
+               只写 1，模型不拦"写别的值"那步，留给真机）
+        0x0001 实际阀位（1999 + %×10，随行程推进）
+        0x0002 设定阀位（FC06 写目标；开度 = (raw-1999)/10）
+        0x0003 错误码（恒 0——模型不建模故障；要测故障注入在测试桩里
+               直接改本属性）
+
+    [<1999 写 0x0002 按 0% 处理]（二选一里选了这条）：ZXQ 协议没有「停在
+    当前位置」码——停止 = 写 1999 = 0% 目标，设备类 stop() 也只写 1999；
+    模型收到的 <1999 视为 0% 与停止同义，行为与真机最接近。拒绝（raise）
+    会让设备类的容错路径凭空多出一种失败面，无收益。
+
+    [为什么没有 FC01/FC02] ZXQ 视图只有 FC03 四字一帧；设备类不读
+    FC01/FC02，模型就不建（只模拟服务端实际会读写的寄存器，见模块头）。
+    """
+
+    def __init__(self, unit=6, initial_pct=0.0, travel_ms=10000):
+        super().__init__(unit=unit, initial_pct=initial_pct,
+                         travel_ms=travel_ms)
+        #: 远程/本地位（0x0000；设备类写 1 = 远程；缺省已在远程）。
+        self.remote = 1
+        #: 错误码（0x0003；0 = 无故障。测试注错直接改本属性）。
+        self.error_code = 0
+
+    def read(self, function, address, count):
+        if function == 3 and 0 <= address and address + count <= 4:
+            regs = {0: self.remote,                    # 远程/本地
+                    1: self._raw_of(self.pos),         # 实际阀位
+                    2: self._raw_of(self.target),      # 设定阀位
+                    3: self.error_code}                # 错误码
+            return [regs.get(address + i, 0) for i in range(count)]
+        raise KeyError("ZXQ 执行器不支持 fc=%d addr=0x%04X" % (function,
+                                                               address))
+
+    def write_single(self, function, address, value):
+        if function == 6 and address == 0:
+            self.remote = int(value) & 0xFFFF   # 远程位可写（存原值）
+            return
+        if function == 6 and address == 2:
+            if value < self.POS_BASE:
+                self.target = 0.0               # <1999 = 0%（与停止同义）
+                return
+            self.target = max(0.0, min(100.0,
+                                       (value - self.POS_BASE) / 10.0))
+            return
+        raise KeyError("ZXQ 执行器只支持 FC06 写 0x0000/0x0002，"
+                       "收到 fc=%d addr=0x%04X" % (function, address))
+
+
 # ============================================================================
 #                        模拟量寄存器模型
 # ============================================================================
@@ -1480,6 +1650,15 @@ class VirtualDosingFlowMeter(object):
         self._dose = 0.0
         self._shift = 0.0
         self._total = 0.0
+        # [可写参数 2026-12-07] 单价/单位/系数/脉冲/时间单位原来是类常量，
+        # FC06 写进来没地方落（write_single 空转）→ 回读永远不变，sim 下
+        # 「参数写入成功」是假成功。改成实例字段（用类常量做初值，缺省口径
+        # 不变），写非易失参数在 sim 内存态写即生效（不掉电保持）。
+        self._price_raw = self.PRICE_RAW
+        self._unit_code = self.UNIT_CODE
+        self._coefficient_raw = self.COEFFICIENT_RAW
+        self._pulse_raw = self.PULSE_RAW
+        self._time_unit = self.TIME_UNIT_MIN
         #: 时间戳基准（Unix 秒）：随墙钟递增（虚拟模型没有真实日历，
         #: 用真实 time.time() 起步，读数时按流逝时间推进）。
         self._ts0 = time.time()
@@ -1544,13 +1723,13 @@ class VirtualDosingFlowMeter(object):
             0x000B: s_hi, 0x000C: s_lo,     # 班累 /1000
             0x000D: t_hi, 0x000E: t_lo,     # 总累 /1000
             0x000F: a_hi, 0x0010: a_lo,     # 平均流速 /100
-            0x0011: self.PRICE_RAW,         # 单价 /100
-            0x0012: self.UNIT_CODE,         # 单位码
-            0x0013: self.COEFFICIENT_RAW,   # 系数 /1000
-            0x0014: self.PULSE_RAW,         # 校正脉冲
+            0x0011: self._price_raw,        # 单价 /100（实例字段，FC06 可改）
+            0x0012: self._unit_code,        # 单位码（实例字段，FC06 可改）
+            0x0013: self._coefficient_raw,  # 系数 /1000（实例字段，FC06 可改）
+            0x0014: self._pulse_raw,        # 校正脉冲（实例字段，FC06 可改）
             0x0015: ts_hi, 0x0016: ts_lo,   # 时间戳（Unix 秒）
             0x0017: i_hi, 0x0018: i_lo,     # 瞬时流速 /100
-            0x0019: self.TIME_UNIT_MIN,     # 时间单位 0=分钟
+            0x0019: self._time_unit,        # 时间单位 0=分钟（实例字段，FC06 可改）
         }
 
     # ---- 寄存器读写 ----
@@ -1570,12 +1749,54 @@ class VirtualDosingFlowMeter(object):
         return out
 
     def write_single(self, function, address, value):
-        # 读为主（本批不暴露远程写）；单价/单位等 R/W 寄存器写进来只改
-        # 模型内存值，不落盘（真机口径：写非易失参数要掉电保存）。
+        # [写非易失参数不掉电保持 2026-12-07] 单价/单位等 R/W 寄存器写进来
+        # 只改模型内存值，不落盘（真机口径：写非易失参数要掉电保存）；sim
+        # 内存态写即生效，进程重启后回到类常量缺省，符合"sim 不保电"口径。
         if function != 6:
             raise KeyError("K24 只支持 FC06 写单，收到 FC%02d" % function)
         if not 0x0000 <= address <= 0x0019:
             raise KeyError("K24 地址越界 0x%04X" % address)
+        v = int(value) & 0xFFFF
+        # 五个参数：保持 raw 值语义（设备层写前做 /100、/1000 换算，
+        # 回读时再反算回来；这里只存 raw）。
+        if address == 0x0011:
+            self._price_raw = v
+        elif address == 0x0012:
+            self._unit_code = v
+        elif address == 0x0013:
+            self._coefficient_raw = v
+        elif address == 0x0014:
+            self._pulse_raw = v
+        elif address == 0x0019:
+            self._time_unit = v
+        elif address == 0x000D:
+            # 总累清零（PDF §4.2.1.6：FC06 0x000D 写任意值即清总累计）。
+            # 与 devices.DosingFlowMeter.clear_total 的本地口径对齐：
+            # 只清 grand_total，班累/计量值不动。
+            self._total = 0.0
+
+    def write_registers(self, function, address, values):
+        """FC16 连写（校时：0x0015 起两字 = Unix 秒，高字在前）。
+
+        [为什么要有] devices.DosingFlowMeter.write_time() 走 FC16 写 0x0015
+        两字（PDF §4.2.2.2），VirtualMultiMaster.write_registers 会转发到
+        这里；缺少时抛 AttributeError → 界面报"校时失败"。
+        """
+        if function != 16:
+            raise KeyError("K24 FC16 只支持 function=16，收到 %d" % function)
+        if address == 0x0015:
+            vals = list(values)
+            if len(vals) != 2:
+                raise KeyError("K24 校时须写 0x0015 起 2 字，收到 %d"
+                               % len(vals))
+            hi, lo = int(vals[0]) & 0xFFFF, int(vals[1]) & 0xFFFF
+            ts = ((hi << 16) | lo) & 0xFFFFFFFF
+            # 把时间戳重建成写入的 Unix 秒：基准设为 ts、流逝清零；后续
+            # _advance 在这基础上继续走（读数按流逝时间推进）。
+            self._ts0 = float(ts)
+            self._elapsed_s = 0.0
+            return True
+        raise KeyError("K24 FC16 不支持地址 0x%04X" % address)
 
 
 class VirtualDosingValve(object):

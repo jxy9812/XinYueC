@@ -148,6 +148,11 @@ static void xasa_vScrollChangedSlot(XObject* receiver, XVarList* args)
     XAbstractScrollArea* self = (XAbstractScrollArea*)receiver;
     if (!self || !args) return;
     (void)args;
+    /* [2026-12-09 回滚增量契约] 曾试验传真实 value 差（对标 Qt
+       `dy = yoffset - y`）——XScrollView/XTable/XTextEdit 族覆写的
+       scrollContentsBy 虽缺省忽略增量，但该改动与本框架拖动直提/
+       攒批提交路径存在未知交互（拖动整体闪烁嫌疑项），回滚为
+       常量原值。缺省实现本就忽略 dx/dy、走视口全量 update。 */
     XAbstractScrollArea_scrollContentsBy_base(self, 0, 1);
 }
 
@@ -952,7 +957,6 @@ static void VX_asa_paintEvent(XWidget* self, XEvent* event)
     XImage* image;
     XPoint offset;
     XRect line;
-    uint32_t mid;
     int w;
     int h;
     if (!area || !event) return;
@@ -968,17 +972,27 @@ static void VX_asa_paintEvent(XWidget* self, XEvent* event)
     offset = XWidget_paintOffset(self);
     if (offset.x != 0 || offset.y != 0)
         XPainter_translate(&painter, (float)offset.x, (float)offset.y);
+    /* [2026-12-09 裁剪回退] 曾试验「显式 clip 到 PAINT 事件区」——
+       ReplaceClip 会**替换** paintTree 多矩形拆分已收窄的表面裁剪为
+       事件包围盒，反而放大越界写 ⇒ 拖动/暴露时部分控件绘序错乱闪烁
+       （用户实测）。paintTree 的表面裁剪本就按当前矩形收窄（擦白家族
+       根修 2026-09-28 机制），无需此处再设；Base fill 的越界像素不会
+       进入提交区（提交区=PAINT 快照∪m_dirty 逐矩形）。 */
 #if XPALETTE_ON
     {
         XPalette palette = XWidget_palette(self);
-        XColor c = XPalette_color(&palette, XPaletteColorGroup_Current,
-                                  XPaletteColorRole_Mid);
-        mid = XColor_rgba(&c);
+        XColor bc = XPalette_color(&palette, XPaletteColorGroup_Current,
+                                   XPaletteColorRole_Base);
+        XRect bg = { 0, 0, w, h };
+        XPainter_fillRect(&painter, &bg, XColor_rgba(&bc));
     }
 #else
-    mid = 0xFF808080u;
+    {
+        XRect bg = { 0, 0, w, h };
+        XPainter_fillRect(&painter, &bg, 0xFFFFFFFFu);
+    }
 #endif /* XPALETTE_ON */
-    /* 背景：基色清屏防止父控件渲染透出。 */
+    /* 背景：基色清屏防止父控件渲染透出（裁剪见上）。 */
     {
         XRect bg = { 0, 0, w, h };
 #if XPALETTE_ON
@@ -990,15 +1004,18 @@ static void VX_asa_paintEvent(XWidget* self, XEvent* event)
         XPainter_fillRect(&painter, &bg, 0xFFFFFFFFu);
 #endif /* XPALETTE_ON */
     }
-    XRect_init(&line, 0, h - 1, w, 1);
-    XPainter_fillRect(&painter, &line, mid);
     XPainter_deinit(&painter);
 }
 
 /** @brief 默认内容滚动：请求视口重绘（对标 QAbstractScrollArea::
  *         scrollContentsBy 的缺省实现 `viewport()->update();`，
  *         见 Qt 6.8 qabstractscrollarea.cpp:1328-1331）。
- *         派生类（XScrollArea 等）覆写后改为平移内容控件。 */
+ *         派生类（XScrollArea 等）覆写后改为平移内容控件。
+ *  [2026-12-08 滚动残影根修] 这里的 update(viewport) 同样必须绕过
+ *  入队侧「不透明子件遮挡裁剪」：凡视口下有不透明子件覆盖视口的
+ *  场景（如 QScrollArea 族平移的内容件），整个失效会被扣成空区域，
+ *  视口的填底/重绘从未执行 ⇒ 滚动残影。挂起区间仅包住这一次入队，
+ *  与 XScrollArea 覆写版同口径（详见 XScrollArea.c 同注）。 */
 static void VX_asa_scrollContentsBy(XAbstractScrollArea* self, int dx, int dy)
 {
     XWidget* viewport;
@@ -1006,7 +1023,11 @@ static void VX_asa_scrollContentsBy(XAbstractScrollArea* self, int dx, int dy)
     (void)dy;
     if (!self) return;
     viewport = self->m_viewport;
-    if (viewport) XWidget_update(viewport);
+    if (viewport) {
+        XWidget_suspendDirtyOcclusion();
+        XWidget_update(viewport);
+        XWidget_resumeDirtyOcclusion();
+    }
 }
 
 void XAbstractScrollArea_scrollContentsBy_base(XAbstractScrollArea* self,
@@ -1104,12 +1125,26 @@ void XAbstractScrollArea_init(XAbstractScrollArea* self, XWidget* parent,
     XWidget_setSizePolicy((XWidget*)self, XWidgetSizePolicy_Expanding,
                           XWidgetSizePolicy_Expanding);
     self->m_viewport = XWidget_create(self, 0);
-    /* [2026-10-15 定版撤回] Qt 对标的视口 Base+autofill 两行经实验
-       撤回：增量重绘路径下视口底色存在父/子绘序倒挂——滚动后视口
-       autofill 的 Base 填充落在内容控件（表格）绘制之后，整块盖掉
-       表格（桌面 1000x600 滚轮复现，回读取证 entry=ffffff→end=
-       efefef）。底色语义由内容控件自身 autofill 承担（见 Modbus 页
-       body 同日改动），视口维持透明。 */
+    /* [2026-12-09 终版回滚·拖动整体闪烁] 视口 autofill 回归两次实测均
+       引入回归：① 首次（无裁剪）⇒ 滚动残影层叠+倒挂盖表格（2026-10-15
+       同症）；② 二次（paint 事件区裁剪+弹层例外）⇒ 门禁全绿但**拖动
+       标题栏移动窗口时整体闪烁**（用户实测）。根因＝视口不透明后，其
+       缺省 paintEvent 的 Base 填充在增量/暴露路径的绘序与内容件交错
+       （2026-10-15 撤回注记同一结论）。腾空区填底改由：滚动区自身
+       paintEvent 的 Base 清屏（本函数头，先填底后画内容不倒挂）+
+       content 自身 autofill + combo 尾部 Base 兜底三层承担；滚动失效
+       完整性由 scrollContentsBy 挂起遮挡保证（残影探针 5→1 的真正
+       修复，与视口填底无关）。视口维持 2026-10-15 透明定版。 */
+    /* XWidget_setBackgroundRole(self->m_viewport, XPaletteColorRole_Base);
+       XWidget_setAutoFillBackground(self->m_viewport, true); */
+    /* [2026-12-09 三撤定案] 视口 autofill 第三次尝试（含 PAINT 事件区
+       裁剪 + XComboPopupView 弹层视口单独关 autofill 两个配套）门禁虽
+       全绿，但用户实测拖动标题栏移动窗口时**整体闪烁** ⇒ 再次回滚，
+       透明视口为**终版**。历史三次尝试的共同教训：视口不透明后其
+       填充与内容件的绘序在增量/暴露路径上无法稳定不倒挂。腾空区填底
+       仍由滚动区自身 paintEvent Base 清屏 + content autofill +
+       combo 尾部 Base 兜底承担；滚动失效完整性由 scrollContentsBy
+       挂起遮挡保证（残影探针 5→1 的真正修复，与视口填底无关）。 */
     /* 对标 qabstractscrollarea.cpp:272 viewport->setFocusProxy(q)：
        视口命中时焦点代理到滚动区本体（viewport 缺省 NoFocus，点击
        事件按命中靶查策略位——无代理则点击视口永不聚焦滚动区）。

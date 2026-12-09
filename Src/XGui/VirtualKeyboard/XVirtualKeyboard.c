@@ -1410,6 +1410,31 @@ static bool xkb_isEditorFamily(const XWidget* target)
     return xkb_editorKind(target) != XkbEditorKind_None;
 }
 
+/** @brief 编辑控件族只读判定（按族分派到各类 isReadOnly）。
+ *  @details 只读编辑框不得弹屏幕键盘：对齐 Qt inputMethodAccepted 口径
+ *           （QPlainTextEdit/QLineEdit 的 ImEnabled 查询 =
+ *           isEnabled && !isReadOnly，qplaintextedit.cpp/qlineedit.cpp
+ *           inputMethodQuery）——只读框（如运行日志浏览窗）点按/获焦
+ *           都不该唤出键盘打断浏览；此前仅按族放行不看只读位 ⇒ 只读
+ *           日志框点按即弹键盘（现场反馈，2026-12-10）。 */
+static bool xkb_editorReadOnly(const XWidget* target)
+{
+    if (!target) return false;
+#if XLINEEDIT_ON
+    if (xkb_editorKind(target) == XkbEditorKind_Line)
+        return XLineEdit_isReadOnly((const XLineEdit*)target);
+#endif
+#if XPLAINTEXTEDIT_ON
+    if (xkb_editorKind(target) == XkbEditorKind_Plain)
+        return XPlainTextEdit_isReadOnly((const XPlainTextEdit*)target);
+#endif
+#if XTEXTEDIT_ON
+    if (xkb_editorKind(target) == XkbEditorKind_Text)
+        return XTextEdit_isReadOnly((const XTextEdit*)target);
+#endif
+    return false;
+}
+
 /**
  * @brief 判定目标控件是否为受支持的输入目标（适配层类型识别 + WA14
  *        放行回退）。
@@ -1472,8 +1497,12 @@ static bool xkb_wantsTextKeyboard(const XWidget* target)
     /* 编辑控件族恒要文本键盘（含 XItemLineEditor/XComboEdit 派生类）：
      * 表格单元格双击进入编辑后的内嵌行编辑器即由此放行——旧口径按虚表
      * 精确比对只认 XLineEdit 本体，派生编辑器的按下与守护轮询双双判定
-     * 「不要键盘」，无物理键盘的设备无法输入。 */
-    if (xkb_isEditorFamily(target)) return true;
+     * 「不要键盘」，无物理键盘的设备无法输入。
+     * 只读编辑框例外（2026-12-10）：ImEnabled 口径含 !isReadOnly——
+     * 只读日志/浏览框点按不弹键盘、已弹则收层（notifyPress 非编辑分支
+     * 与守护 tick 共用本判定，单点生效）。 */
+    if (xkb_isEditorFamily(target))
+        return !xkb_editorReadOnly(target);
     if (!XWidget_testAttribute(target, XWidgetAttribute_InputMethodEnabled))
         return false;
     return XWidget_inputMethodHints(target) != XInputMethodHint_None;

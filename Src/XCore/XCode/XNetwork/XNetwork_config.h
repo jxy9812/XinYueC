@@ -316,7 +316,7 @@ extern "C" {
  * ⑦ 命名管道通道从死代码扶正为可用；⑧ 新增 WSA→`XAbstractSocket_SocketError`
  * 的错误码映射（Qt `setErrorFromWSAError` 口径），对端关闭报
  * `RemoteHostClosedError`。详见
- * `docs/Windows_WSAEventSelect后端Qt对齐与覆盖扩充_20261121.md`。
+ * `docs/Windows套接字后端战役_WSAEventSelect对齐至WSAAsyncSelect切换_20261121.md`。
  *
  * 切换注意：这是公共头条件编译宏，**改完必须全量重编**（增量编译会留
  * 旧口径 obj）——用 `verify\rebuild_full.bat`。若要对照，把下面这行改成

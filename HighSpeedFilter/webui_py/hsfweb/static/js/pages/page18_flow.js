@@ -1,5 +1,9 @@
 /* -*- coding: utf-8 -*-
- * 页 18 流量：电磁流量计 + 加药流量计（K24）+ 进水泵控制 + 流量实时趋势。
+ * 页 18 流量：电磁流量计 + 加药流量计（K24）+ 泵控制 + 流量实时趋势。
+ *
+ * [2026-12-07 泵支持两台] 服务端 HSF_PUMP_COUNT=2（index0=进水泵 DO6、
+ * index1=加药搅拌泵 DO10，都是数字量模块的 IO 直控 DO）⇒ 本页泵卡每组
+ * 一台（标题随服务端下发的 item.name）；0x0114 控制载荷带 index 逐台发。
  *
  * [2026-11-22 页 6 拆分] 原页 6「水质监测」一页看完流量计 + 浊度×2 +
  * 进水泵；按用户口径拆成：
@@ -141,23 +145,34 @@
     var dfCard = HSF.el("div.card", null, [
       dfHead, dfRow1, dfParamRow, dfInfo, dfNote]);
 
-    /* ---- 进水泵卡 ---- */
-    var pumpTitle = HSF.el("div.card-title", { text: "进水泵" });
-    var btnOn = HSF.el("button.btn", {
-      type: "button", text: "启动",
-      onclick: function () { requestPump(true); },
-    });
-    var btnOff = HSF.el("button.btn", {
-      type: "button", text: "停止",
-      onclick: function () { requestPump(false); },
-    });
-    var pumpBtnRow = HSF.el("div.pump-btns", null, [btnOn, btnOff]);
-    var pumpState = HSF.el("div.pump-state", { text: "--" });
+    /* ---- 进水泵卡（2026-12-07 支持两台：index0=进水泵 DO6、
+     * index1=加药搅拌泵 DO10；服务端 HSF_PUMP_COUNT=2，0x0114 带_index）----
+     * 每台一组标题+按钮+状态行；count<2 时第 2 组显示「未配置」且整组
+     * 灰掉（服务端没装配不编造）。 */
+    var PUMP_SLOTS = [0, 1];
+    function makePumpGroup(index) {
+      var title = HSF.el("div.card-title", { text: "进水泵" });
+      var btnOn = HSF.el("button.btn", {
+        type: "button", text: "启动",
+        onclick: function () { requestPump(index, true); },
+      });
+      var btnOff = HSF.el("button.btn", {
+        type: "button", text: "停止",
+        onclick: function () { requestPump(index, false); },
+      });
+      var btnRow = HSF.el("div.pump-btns", null, [btnOn, btnOff]);
+      var state = HSF.el("div.pump-state", { text: "--" });
+      return { index: index, title: title, btnOn: btnOn, btnOff: btnOff,
+               state: state,
+               root: HSF.el("div.pump-group", null,
+                            [title, btnRow, state]) };
+    }
+    var pumpGroups = PUMP_SLOTS.map(function (i) { return makePumpGroup(i); });
     var pumpNote = HSF.el("div.caption",
       { text: "现场仅有接触器输出、无运行反馈点：此处显示的是" +
               "输出命令状态，不代表泵确实在转。" });
-    var pumpCard = HSF.el("div.card", null, [
-      pumpTitle, pumpBtnRow, pumpState, pumpNote]);
+    var pumpCard = HSF.el("div.card", null,
+      pumpGroups.map(function (g) { return g.root; }).concat([pumpNote]));
 
     /* ---- 趋势卡（流量计四序列；缺省 2s，本机有存档优先） ---- */
     var trend = HSF.trendCard([
@@ -192,9 +207,11 @@
         ctx.canPerm(HSF.app.PERM.DEVICE_CONTROL));
     }
 
-    /* ---- 进水泵控制（逻辑全在服务端；应答整帧回显落地） ---- */
+    /* ---- 泵控制（逻辑全在服务端；应答整帧回显落地） ----
+     * [2026-12-07 两台] index 0=进水泵 / 1=加药搅拌泵，载荷带 index 发上游
+     * （0x0114 逐台）。 */
     var pumpBusy = false;
-    function requestPump(wantOn) {
+    function requestPump(index, wantOn) {
       var reason = blockedReason();
       if (reason) {
         HSF.statusMessage("禁止操作：" + reason);
@@ -202,13 +219,14 @@
       }
       if (pumpBusy) return;
       pumpBusy = true;
-      HSF.statusMessage("进水泵 → 正在" + (wantOn ? "启动" : "停止") + "…");
-      HSF.api.pumpControl({ index: 0, on: !!wantOn }).then(function (doc) {
+      var label = index === 1 ? "加药搅拌泵" : "进水泵";
+      HSF.statusMessage(label + " → 正在" + (wantOn ? "启动" : "停止") + "…");
+      HSF.api.pumpControl({ index: index, on: !!wantOn }).then(function (doc) {
         pumpBusy = false;
         if (doc && doc.ok) {
-          HSF.statusMessage("进水泵：" + (wantOn ? "已启动" : "已停止"));
+          HSF.statusMessage(label + "：" + (wantOn ? "已启动" : "已停止"));
         } else {
-          HSF.statusMessage("进水泵操作失败：" +
+          HSF.statusMessage(label + "操作失败：" +
             ((doc && doc.err) || "未知原因"));
         }
         renderAll();
@@ -267,33 +285,40 @@
       var st = store.get("pump") || {};
       var reason = blockedReason();
       var items = st.items || [];
-      var item = items[0];
-      if (item && item.name) setText(pumpTitle, item.name);
       var has = !!(st.fresh && st.count > 0);
-      if (!has) {
-        setText(pumpState, "--");
-        pumpState.style.color = C_SUB;
-        btnOn.disabled = true;
-        btnOff.disabled = true;
-        return;
-      }
-      var on = !!item.on;
-      var ready = !!item.ready;
-      var text, color;
-      if (!ready) {
-        text = "未就绪"; color = C_OFFLINE;
-      } else if (on) {
-        text = "运行（输出已开）"; color = C_OK;
-      } else {
-        text = "停止（输出已关）"; color = C_STOP;
-      }
-      setText(pumpState, text);
-      pumpState.style.color = color;
+      pumpGroups.forEach(function (g) {
+        var item = has ? items[g.index] : null;
+        var name = item && item.name;
+        if (name) setText(g.title, name);
+        else if (g.index === 1) setText(g.title, "加药搅拌泵");
+        else setText(g.title, "进水泵");
+        if (!has || !item) {
+          /* count<2 = 服务端没装配这台（老服务端只装进水泵）⇒ 「未配置」
+           * 整组灰掉，不编造、不给可点的假象。 */
+          setText(g.state, "未配置");
+          g.state.style.color = C_OFFLINE;
+          g.btnOn.disabled = true;
+          g.btnOff.disabled = true;
+          return;
+        }
+        var on = !!item.on;
+        var ready = !!item.ready;
+        var text, color;
+        if (!ready) {
+          text = "未就绪"; color = C_OFFLINE;
+        } else if (on) {
+          text = "运行（输出已开）"; color = C_OK;
+        } else {
+          text = "停止（输出已关）"; color = C_STOP;
+        }
+        setText(g.state, text);
+        g.state.style.color = color;
 
-      var can = ready && !reason && !pumpBusy;
-      /* 已是该状态的那一侧置灰（服务端也幂等，但界面不给可点的假象）。 */
-      btnOn.disabled = !can || on;
-      btnOff.disabled = !can || !on;
+        var can = ready && !reason && !pumpBusy;
+        /* 已是该状态的那一侧置灰（服务端也幂等，但界面不给可点的假象）。 */
+        g.btnOn.disabled = !can || on;
+        g.btnOff.disabled = !can || !on;
+      });
     }
 
     /* ---- 加药流量计渲染（K24；离线/停用/无数据 → "--"，不拿 0 冒充） ---- */

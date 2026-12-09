@@ -24,6 +24,8 @@
 
 import csv
 import datetime
+import json
+import os
 import re
 import threading
 import time
@@ -57,12 +59,13 @@ from .settings_toc import (LOCAL_GROUPS, NETWORK_GROUPS, REMOTE_GROUPS,
 from .hsf_export_plan import (BatchExport, CsvStreamWriter,
                               export_finish_text)
 from .page_base import (DataTable, Page, WrapRow, aligned_row, fit_input_width,
-                        hint_label, label_group, section_title, wrap_row)
+                        fit_spin_width, hint_label, label_group,
+                        section_title, wrap_row)
 from .pages_valve import VALVE_STATE_TEXT
 from .widgets import (CARD_TITLE_QSS, Card, InlineStat, MarqueeLabel,
-                       RemainDial)
+                      PanelButtonBmp, PumpImpeller, RemainDial, ValveBmp,
+                      WaterFlowStrip)
 from .xlsx_stream import XlsxStreamError, XlsxStreamWriter
-
 
 # ---- collect 节：压力传感器 1 / 2（2026-11-23 三端契约，逐字 camelCase）----
 #
@@ -86,7 +89,6 @@ PRESS_LOW_MPA_DEF = 0.0
 PRESS_HIGH_MPA_DEF = 1.0
 #: 「4mA 以下有效」缺省（两台压力传感器缺省**关**：低于 4mA 按欠量程处理）。
 PRESS_BELOW4_VALID_DEF = False
-
 
 # ============================================================================
 #                              主界面
@@ -138,7 +140,6 @@ class _ClickableCard(Card):
                 self.clicked.emit()
         Card.mouseReleaseEvent(self, event)
 
-
 class _HomeShade(QWidget):
     """悬浮详情的触摸遮罩：垫在浮层底下，捕获「点浮层外」收起。
 
@@ -154,7 +155,6 @@ class _HomeShade(QWidget):
     def mousePressEvent(self, _event):
         if self._on_click is not None:
             self._on_click()
-
 
 class _DeviceDetailCard(QFrame):
     """设备状态表**单行详情卡**（点行弹出，2026-11-22 用户口径）。
@@ -238,7 +238,6 @@ class _DeviceDetailCard(QFrame):
     def hideEvent(self, event):
         QFrame.hideEvent(self, event)
         self.deleteLater()
-
 
 class HomePage(Page):
     """主界面：自动模式操作 + 关键指标总览（首行=自动模式，2026-11-12）。
@@ -342,10 +341,12 @@ class HomePage(Page):
     #: 也要跟着改（本次不扩到协议层）。
     BTN_NORMALLY_CLOSED = (True, False, True, False)   # 急停/启动/停止/复位
     #: 按钮组卡里 4 触点 + 3 灯 = 7 格（2 行 4 列，第 8 格留空）。
-    BTN_SLOT_COUNT = 7
+    BTN_SLOT_COUNT = 4
     #: 7 格的界面标签（槽位顺序：急停/启动/停止/复位 + 三灯）。
-    BTN_SLOT_LABELS = ("急停", "启动", "停止", "复位",
-                       "启动灯", "停止灯", "复位灯")
+    BTN_SLOT_LABELS = ("急停", "启动", "停止", "复位")
+    #: [2026-12-09 用户「启动绿色，停止红色，复位蓝色」] 三台带灯按钮
+    #: 的面色；急停恒红蘑菇（CLR_FAULT）。灯亮=全亮+光晕，未亮=暗一档。
+    BTN_RESET_BLUE = "#1976D2"
     #: 压差卡三栏对应的**模拟量通道名**（服务端随 TOPIC_AI 的 en{i} 下发）。
     #:
     #: [按名字找通道，不写死通道号 2026-11-23] 远端 collect 节可配
@@ -603,6 +604,13 @@ class HomePage(Page):
         vfd_card = _ClickableCard("搅拌泵")   # 设备是变频器，按工艺用途显示
         vfd_card.setToolTip("点击查看搅拌泵详情")
         vfd_card.clicked.connect(lambda: self._card_clicked("pump"))
+        # [2026-12-09 用户「这位置也可以加一个位图动画，转速越快转的越快」]
+        # 卡右上角悬浮叶轮（红框位）：**按实际转速驱动**——rpm=0 静止（灰）、
+        # rpm 越高每拍转角越大（额定 1440rpm ≈ 2 圈/s）。悬浮定位不占布局
+        # 高度（Card.set_corner_widget），首页一屏预算不受影响。转速值在
+        # _refresh_home_events 的 vfd 分支里随刷新下发（与 vfd_rpm 同源）。
+        self.vfd_imp = PumpImpeller(size=30, style="paddle")
+        vfd_card.set_corner_widget(self.vfd_imp)
         self._vfd_grid = QGridLayout()
         self._vfd_grid.setSpacing(10)
         # [单行三格 2026-11-12] 原两行（状态一行 + 频率/设定一行）太高；
@@ -686,6 +694,11 @@ class HomePage(Page):
         # 只发一份流量计快照，model.flowmeter 即该快照，口径与 C 优先 B 侧一致）。
         # 瞬时流量 + 正/反向累计（单位随服务端单位码下发）。
         fm_card = Card("流量计")
+        # [水流动画 2026-12-09 用户「瞬时流量越快水流看起来越快」+「放到
+        # 卡片底部」] 横向管路动画条放**卡底**（2026-12-09 第二次口径）：
+        # 蓝水珠右移，速度∝瞬时流量（0=静止淡显、无数据浅灰）。高 10px
+        # 不涨卡（第二排高度由搅拌泵卡决定，余量充足）。
+        self.fm_water = WaterFlowStrip(height=10)
         self.fm_flow = StatBlock("瞬时流量", "", "--", value_size=40)
         # [滤速 2026-11-25 用户口径「这里增加滤速显示，单位 m/h，公式是
         #  瞬时流量/面积」] 放在主数值右侧的空位；面积在远端设置里配，
@@ -720,6 +733,12 @@ class HomePage(Page):
         fm_card.add(self.fm_sub)
         # 同排被拉高时多余高度沉底 ⇒ 标题/正文贴顶（见 Card.add_bottom_stretch）。
         fm_card.add_bottom_stretch()
+        # [2026-12-09 用户「水流动画可以贴到卡片底部」] 水条挂**根布局末尾**
+        # （在 bottom stretch 之后）：body 的 stretch 先吃掉全部余高，水条
+        # 钉死在卡底缘，卡被拉多高都不分离。**底边距归零**（默认 7px 的
+        # 卡底留白会让水条悬在半空——用户「我看还有间距」）。
+        fm_card._lay.addWidget(self.fm_water)
+        fm_card._lay.setContentsMargins(12, 5, 12, 0)
         cards2.addWidget(fm_card, 1)
 
         # ---- 加药流量计卡（2026-12-05 用户「主界面制作加药卡片，显示瞬时、
@@ -729,30 +748,71 @@ class HomePage(Page):
         dose_card = Card("加药流量计")
         # [布局 2026-12-05 用户「卡片太长，文字显示成三行」「名字不完整」]
         # 三列窄格放不下「数值 + L/min」⇒ 改**一行一项**（标签+数值+单位
-        # 同行、满卡宽），标题用全名「瞬时流量/平均流量/累计」。
+        # 同行、满卡宽），标题用全名「瞬时流量/平均流量/加药量」。
+        # [累计→加药量 2026-12-09 用户口径] 「累计」是计量术语，「加药量」
+        # 是现场语言（这一行就是加药总量）；网页端加药卡同批改。
         self.dose_instant = InlineStat("瞬时流量", "", "--", value_size=22)
         self.dose_avg = InlineStat("平均流量", "", "--", value_size=22)
-        self.dose_total = InlineStat("累计", "", "--", value_size=22)
+        self.dose_total = InlineStat("加药量", "", "--", value_size=22)
+        # [2026-12-09 用户「右边空间大，动画放右边，名字放动画上/下」]
+        # 改**两列**：左列三行数据 + note；右列加药搅拌泵**大叶轮**（动画
+        # 填补右半空区）+ 名字居中在叶轮下方。叶轮三态不变（run 绿转 /
+        # stop 灰停 / na 浅灰，count<2/未配置/报错不编造，报错红字）。
+        self._dose_left = QVBoxLayout()
+        self._dose_left.setContentsMargins(0, 0, 0, 0)
         _dose_blocks = (self.dose_instant, self.dose_avg, self.dose_total)
         for _i, _b in enumerate(_dose_blocks):
             _b.set_caption_min_width(84)     # 三行数值左对齐（名字长短不一）
-            dose_card.body.addWidget(_b)
+            self._dose_left.addWidget(_b)
             if _i < len(_dose_blocks) - 1:
                 # [自适应铺满 2026-12-05 用户「底下还有空白，自适应再大一点」]
-                # 行间 stretch：卡片被同排拉高时空白均分到两行之间，不在
-                # 底部留一整块；数值仍由 _autofit_board_values 按余高放大。
-                dose_card.body.addStretch(1)
+                # 行间 stretch：空白均分到两行之间；数值仍由
+                # _autofit_board_values 按余高放大。
+                self._dose_left.addStretch(1)
         self.dose_note = QLabel("无数据")
         self.dose_note.setWordWrap(False)
         self.dose_note.setStyleSheet(theme.caption_label_qss())
-        dose_card.add(self.dose_note)
-        # [底部不留空 2026-12-05 用户「底下还有空白」] 行间 stretch 吃掉整卡
-        # 余高；末端只放**零高固定 spacer**（满足「每卡多余高度沉底」的构造
-        # 约定，但不参与分空间）⇒ 空白均分到三行之间，不再堆在底部。
+        self._dose_left.addWidget(self.dose_note)
+        # ---- 右列：加药搅拌泵大叶轮 + 名字（叶轮下方，居中）----
+        # 数据源 = m.pump index 1（加药搅拌泵 DO10）。**只显示不控制**：
+        # 开关走数字量页泵控制（0x0114 带 index）。
+        self.dose_pump = PumpImpeller(size=64, style="paddle")
+        self._dose_pump_title = QLabel("加药搅拌泵")
+        self._dose_pump_title.setAlignment(Qt.AlignHCenter)
+        self._dose_pump_title.setStyleSheet(
+            "QLabel { color: palette(mid); font-size: %dpx; "
+            "background: transparent; }" % theme.font_px(16))
+        self._dose_pump_err = QLabel("")
+        self._dose_pump_err.setAlignment(Qt.AlignHCenter)
+        self._dose_pump_err.setStyleSheet(
+            "QLabel { color: %s; font-size: %dpx; background: transparent; }"
+            % (theme.CLR_FAULT, theme.font_px(14)))
+        self._dose_pump_err.setVisible(False)
+        self._dose_pump_render = None     # 上次渲染缓存（免重排）
+        self._dose_right = QVBoxLayout()
+        self._dose_right.setContentsMargins(0, 0, 0, 0)
+        self._dose_right.setSpacing(6)
+        self._dose_right.addStretch(1)
+        self._dose_right.addWidget(self.dose_pump, 0, Qt.AlignHCenter)
+        self._dose_right.addWidget(self._dose_pump_title, 0, Qt.AlignHCenter)
+        self._dose_right.addWidget(self._dose_pump_err, 0, Qt.AlignHCenter)
+        self._dose_right.addStretch(1)
+        _dose_cols = QHBoxLayout()
+        _dose_cols.setContentsMargins(0, 0, 0, 0)
+        _dose_cols.setSpacing(14)
+        _dose_cols.addLayout(self._dose_left, 1)
+        _dose_cols.addLayout(self._dose_right, 0)
+        dose_card.body.addLayout(_dose_cols)
         dose_card._lay.addItem(QSpacerItem(
             0, 0, QSizePolicy.Minimum, QSizePolicy.Fixed))
-        # body（索引 1）拿全部余高 ⇒ 行间 stretch 均分，底部 spacer 不参与。
+        # [底部不留空] 既有口径不变：body 末尾补零高固定 spacer。
         dose_card._lay.setStretch(1, 1)
+        # [2026-12-09 用户「加药流量计底部也可以加」+「贴到卡片底部」] 水条
+        # 挂**根布局末尾**（同流量计卡口径）：body 撑开后水条钉死在卡底缘。
+        # 底边距归零（同流量计卡）。
+        self.dose_water = WaterFlowStrip(height=10)
+        dose_card._lay.addWidget(self.dose_water)
+        dose_card._lay.setContentsMargins(12, 5, 12, 0)
         cards2.addWidget(dose_card, 1)
 
         # 电磁阀卡 —— TOPIC_VALVE 六路状态色点（色义对齐 pages_valve 卡片：
@@ -768,11 +828,11 @@ class HomePage(Page):
             v = QVBoxLayout(cell)
             v.setContentsMargins(0, 0, 0, 0)
             v.setSpacing(0)
-            state_lbl = QLabel("● --")
-            state_lbl.setAlignment(Qt.AlignCenter)
-            state_lbl.setStyleSheet(
-                "QLabel { color: %s; font-size: 26px; background: transparent; }"
-                % self.VALVE_NA_COLOR)
+            # [2026-12-09 用户「这几个电动阀可以换成位图动画吗」] ● 文本
+            # 换成**球阀俯视位图**（ValveBmp）：孔槽指向 = 阀位（关=横置/
+            # 开=竖直/动作中=旋转），颜色沿用 VALVE_STATE_TEXT 五色。
+            state_bmp = ValveBmp()
+            state_bmp.setToolTip("-")
             name_lbl = QLabel("-")
             name_lbl.setAlignment(Qt.AlignCenter)
             # [小一号注释字 2026-11-12] 名字是注释性小字，比主题说明文案
@@ -780,13 +840,13 @@ class HomePage(Page):
             name_lbl.setStyleSheet(
                 "QLabel { color: palette(mid); font-size: %dpx;"
                 " background: transparent; }" % theme.font_px(12))
-            v.addWidget(state_lbl)
+            v.addWidget(state_bmp, 0, Qt.AlignHCenter)
             v.addWidget(name_lbl)
             # [摆放位置 2026-12-01 用户口径] 阀 i 放 VALVE_GRID_POS[i]——
             # 第一排 3 2 4 / 第二排 1 5 6（现场管道布局）；数据绑定不变。
             _row_c, _col_c = self.VALVE_GRID_POS[i]
             self._valve_grid.addWidget(cell, _row_c, _col_c)
-            self._valve_state.append(state_lbl)
+            self._valve_state.append(state_bmp)
             self._valve_name.append(name_lbl)
         valve_card.body.addLayout(self._valve_grid)
         # [调节阀开度 2026-12-03 用户「电动球阀卡片里在显示那两个调节阀的
@@ -842,14 +902,18 @@ class HomePage(Page):
             v.addWidget(block)
             # [水温 2026-11-10] 带温度的机型（站3 ZHEYI-5100ZDY）随帧带
             # 水温；站1 WZT-701A 没有 ⇒ 该标签不显示（不是显示 0℃）。
+            # [2026-12-09 用户「水温 和 进水泵 放一行」+「左边一个右边一个
+            #  自动缩放沾满空格」] 温度标签挪出列格进底部行（见 _turb_row），
+            # 字号放大到 font_px(18)（约 27px@1.5x）填满行高。
             temp = QLabel("")
-            temp.setStyleSheet(theme.caption_label_qss())
+            temp.setStyleSheet(
+                "QLabel { color: palette(mid); font-size: %dpx; "
+                "background: transparent; }" % theme.font_px(18))
             temp.setVisible(False)
-            v.addWidget(temp)
             # [两列读数同一行 2026-11-24 用户实报「进水/出水浊度不在同一行，
-            #  web 版是同一行」] 两格高度不同（右格多一行「水温」，左格温度
-            # 标签隐藏）⇒ 没有底部 stretch 时 QVBox 把余高摊给 StatBlock，
-            # 两格的标题/数值基线就错开。加 stretch 让两格内容一律贴顶。
+            #  web 版是同一行」] 没有底部 stretch 时 QVBox 把余高摊给
+            # StatBlock ⇒ 两格的标题/数值基线错开。加 stretch 让两格内容
+            # 一律贴顶（温度挪走后两格结构相同，stretch 仍保留兜底）。
             v.addStretch(1)
             self._turb_grid.addWidget(cell, 0, i)
             self._turb_blocks.append(block)
@@ -863,53 +927,78 @@ class HomePage(Page):
         # [为什么并进「说明行」而不是新起一行] 首页要一屏放下（1366x768
         # @1.5x 实测余量只有 3px），新起一行就把页面顶出屏幕 ⇒ 与浊度仪
         # 说明**共用一行**：有数据时这行显示泵状态，无数据时显示故障说明。
-        # [口径] 进水泵**只有输出没有反馈**（现场无回流信号）⇒ on 只表示
-        # "输出点是开的"，不是"泵真的在转" ⇒ 文案用「通/断」（与数字量
-        # 页同口径），小字点明"输出点（无反馈）"，免得被当成实测状态。
+        # [2026-12-09 用户口径] 删掉「输出点（无反馈）」小字，泵状态换成
+        # **叶轮位图动画**（PumpImpeller）：转（绿）= 输出点通、静止（灰）
+        # = 断、浅灰静止 = 无数据——「只有输出没有反馈」是既知口径，
+        # 动画直接表达通/断即可，不再用文字解释。
         #: 浊度仪说明文字（由 _refresh_turb 写，_refresh_turb_pump 组合输出）。
         self._turb_note_text = ""
-        #: 进水泵状态（富文本片段；由 _refresh_turb_pump 写）。
+        #: 进水泵状态（state/异常文案；由 _refresh_turb_pump 写）。
         self._pump_render = None
 
         self._turb_note = QLabel("")
-        self._turb_note.setWordWrap(True)
-        self._turb_note.setStyleSheet(theme.caption_label_qss())
-        turb_card.add(self._turb_note)
+        self._turb_note.setWordWrap(False)
+        # [2026-12-09] 与同行水温/进水泵字号对齐（font_px(16)，略小于两端）。
+        self._turb_note.setStyleSheet(
+            "QLabel { color: palette(mid); font-size: %dpx; "
+            "background: transparent; }" % theme.font_px(16))
+        self._pump_title = QLabel("进水泵")
+        self._pump_title.setStyleSheet(
+            "QLabel { color: %s; font-size: %dpx; background: transparent; }"
+            % (theme.CLR_OFFLINE, theme.font_px(18)))
+        # [2026-12-09 用户「空太多了，左边一个右边一个，自动缩放沾满空格」]
+        # 底部行放大（font_px(18) 标签 + 30px 叶轮）并**两端对齐**：水温靠
+        # 左、进水泵 ⚙ 靠右，中间 stretch 撑开；浊度说明文字（罕见）居中。
+        # [2026-12-09 用户「进水泵还是原来的吧」] fan = 原 6 片扇形。
+        self._pump_spin = PumpImpeller(size=30, style="fan")
+        _turb_row = QHBoxLayout()
+        _turb_row.setContentsMargins(0, 0, 0, 0)
+        _turb_row.setSpacing(8)
+        for _t in self._turb_temps:
+            _turb_row.addWidget(_t, 0, Qt.AlignVCenter)
+        _turb_row.addStretch(1)
+        _turb_row.addWidget(self._turb_note, 0, Qt.AlignVCenter)
+        _turb_row.addStretch(1)
+        _turb_row.addWidget(self._pump_title, 0, Qt.AlignVCenter)
+        _turb_row.addWidget(self._pump_spin, 0, Qt.AlignVCenter)
+        turb_card.body.addLayout(_turb_row)
         turb_card.add_bottom_stretch()
         cards.addWidget(turb_card, 1)       # 第一排（头位＝高卡位）
 
         # ---- 按钮组卡：4 触点 + 3 灯（2 行 4 列，第 8 格留空）----
         #
-        # [为什么用「● 状态」QLabel 而不是 LampDot] LampDot 的三色写死在
-        # paintEvent 里（绿=通/红=断/灰=禁用），按钮组需要「绿/灰/红」按
-        # 语义自由切换 ⇒ 照抄同页电磁阀卡的 QLabel + QSS 颜色写法。
+        # [2026-12-09 用户「能变成按钮位图动画吗」] ● 文本换成**位图**：
+        # 触点 = 工业圆形按钮（PanelButtonBmp push：金属环 + 着色面，
+        # 按下态面收小加深）；灯 = 指示灯（lamp：亮=亮面+光晕/灭=深灰）。
+        # **闪烁跟随 DO 位**（服务端灯语义 500ms 翻转 ⇒ 随刷新翻面即自然
+        # 闪烁，无本地定时器）。颜色语义沿用（正常绿/急停红/未按灰/亮绿/灭灰），
+        # _btn_state 槽位契约保留（元素从 QLabel 换成位图件，锁改断言 look()）。
         btn_card = Card("按钮组系统状态")
         self._btn_grid = QGridLayout()
-        self._btn_grid.setSpacing(6)
-        self._btn_state = []           # 每格「● 状态」标签
+        self._btn_grid.setSpacing(8)
+        self._btn_state = []           # 每格带灯按钮设备位图
         self._btn_name = []            # 每格名字小字
         self._btn_render = [None] * self.BTN_SLOT_COUNT
+        # [2026-12-09 用户「启动和启动灯是一个设备，把那个设备画出来」]
+        # 一行四台**带灯按钮**：急停红蘑菇（恒亮红，触发=凹陷）+ 启动绿/
+        # 停止红/复位蓝（灯亮=全亮+光晕，未亮=面色暗一档）。46px 面身 +
+        # 名字在下。数据源不变（DI 触点 + DO 灯位，按名字找通道）。
         for i in range(self.BTN_SLOT_COUNT):
             cell = QWidget()
             v = QVBoxLayout(cell)
             v.setContentsMargins(0, 0, 0, 0)
-            v.setSpacing(0)
-            state_lbl = QLabel("● --")
-            state_lbl.setAlignment(Qt.AlignCenter)
-            state_lbl.setStyleSheet(
-                "QLabel { color: %s; font-size: 26px; background: transparent; }"
-                % self.VALVE_NA_COLOR)
-            name_lbl = QLabel("-")
+            v.setSpacing(1)
+            bmp = PanelButtonBmp(size=46)
+            bmp.setToolTip(self.BTN_SLOT_LABELS[i])
+            name_lbl = QLabel(self.BTN_SLOT_LABELS[i])
             name_lbl.setAlignment(Qt.AlignCenter)
-            # [小一号同阀卡 2026-11-12] 走 font_px（跟随界面缩放）。
             name_lbl.setStyleSheet(
                 "QLabel { color: palette(mid); font-size: %dpx;"
                 " background: transparent; }" % theme.font_px(12))
-            v.addWidget(state_lbl)
+            v.addWidget(bmp, 0, Qt.AlignHCenter)
             v.addWidget(name_lbl)
-            # 行 0 = 4 个触点；行 1 = 3 盏灯（第 4 格留空）
-            self._btn_grid.addWidget(cell, i // 4, i % 4)
-            self._btn_state.append(state_lbl)
+            self._btn_grid.addWidget(cell, 0, i)
+            self._btn_state.append(bmp)
             self._btn_name.append(name_lbl)
         btn_card.body.addLayout(self._btn_grid)
         # [2026-11-25 用户「字被裁剪了，不是显示不全用滚动吗」] 这条
@@ -1228,6 +1317,7 @@ class HomePage(Page):
             self.vfd_power.set_value("--")
             self.vfd_torque.set_value("--")
             self.vfd_mtemp.set_value("--")
+            self.vfd_imp.set_rpm(0)     # 无数据 ⇒ 叶轮静止
         else:
             color = (theme.CLR_FAULT if vfd.faulted
                      else (theme.CLR_OK if vfd.running else theme.text_color()))
@@ -1245,6 +1335,12 @@ class HomePage(Page):
                               and vfd.speed_gradient)
                           else None)
             self.vfd_rpm.set_value(self._vfd_rpm_text(vfd), _spd_color)
+            # [叶轮随转速 2026-12-09] 与主数值同一取数（display rpm）：
+            # rpm 越高转越快，0/无值 ⇒ 静止；方向跟随变频器（反转运行 ⇒
+            # 逆时针，2026-12-09 用户「旋转方向没跟随」）。
+            self.vfd_imp.set_rpm(_spd or 0,
+                                 reverse=bool(getattr(vfd, "reverse",
+                                                      False)))
             # [功率/转矩 2026-11-19] 缺键 ⇒ "--"（不编造 0）；有键 ⇒ 按
             # 服务端下发的原值显示（功率保留两位小数、转矩保留一位）。
             self.vfd_power.set_value(
@@ -2251,6 +2347,7 @@ class HomePage(Page):
             self.fm_prod.set_suffix("")
             self.fm_clean.set_value("--")
             self.fm_clean.set_suffix("")
+            self.fm_water.set_flow(None)
             self._set_note(self.fm_sub, "无数据", theme.CLR_OFFLINE)
             return
         # [负零 2026-11-25] 流量计零点可能报 -0.0/极小负值 ⇒ 两位小数显示
@@ -2258,6 +2355,8 @@ class HomePage(Page):
         _flow_show = 0.0 if abs(float(fm.flow)) < 0.005 else float(fm.flow)
         self.fm_flow.set_value("%.2f" % _flow_show)
         self.fm_flow.set_suffix(fm.flow_unit_text())
+        # [水流动画] 同一取数（_flow_show 已收负零）：速度随瞬时流量。
+        self.fm_water.set_flow(_flow_show, fm.flow_unit_text())
         # [滤速 2026-11-25] 服务端算好随帧下发；未配面积/离线 ⇒ None ⇒ "--"
         # （不显示 0——"没数据"与"流量 0"要分开）。
         # [负号 2026-11-25 用户实报「显示 -0.00」] 零点微小负值/反向流量
@@ -2296,21 +2395,26 @@ class HomePage(Page):
         """加药卡：瞬时 / 平均 / 总累计（TOPIC_DOSING_FLOW，K24 快照）。
 
         [缺数据 ≠ 0] 一帧都没收到/离线 ⇒ "--"；总累计小数位跟本机设置
-        `cumDecimals`（与流量计卡累计量同口径）。
+        `cumDecimals`（与流量计卡累计量同口径）。第四行「加药搅拌泵」
+        与 K24 快照无关 → 三个早退分支也各自刷（见 _refresh_dose_pump）。
         """
         st = getattr(m, "dosing_flow", None)
         if st is None or not st.updated_ms:
             for _b in (self.dose_instant, self.dose_avg, self.dose_total):
                 _b.set_value("--")
                 _b.set_suffix("")
+            self.dose_water.set_flow(None)
             self._set_note(self.dose_note, "无数据", theme.CLR_OFFLINE)
+            self._refresh_dose_pump(m)
             return
         if not st.online:
             for _b in (self.dose_instant, self.dose_avg, self.dose_total):
                 _b.set_value("--")
                 _b.set_suffix("")
+            self.dose_water.set_flow(None)
             self._set_note(self.dose_note,
                            st.text or "离线：从站失联", theme.CLR_OFFLINE)
+            self._refresh_dose_pump(m)
             return
         _ut = st.unit_text_or()
         _speed_unit = ("%s/%s" % (_ut, st.time_unit_text())
@@ -2319,6 +2423,9 @@ class HomePage(Page):
         self.dose_instant.set_value(
             "%.2f" % st.instant if st.instant is not None else "--")
         self.dose_instant.set_suffix(_speed_unit)
+        # [水流动画] 瞬时流量（None=无数据）+ 速度单位（L/min|L/h）。
+        self.dose_water.set_flow(
+            None if st.instant is None else float(st.instant), _speed_unit)
         self.dose_avg.set_value(
             "%.2f" % st.avg if st.avg is not None else "--")
         self.dose_avg.set_suffix(_speed_unit)
@@ -2328,38 +2435,88 @@ class HomePage(Page):
             if st.total is not None else "--")
         self.dose_total.set_suffix(_vol_unit)
         self._set_note(self.dose_note, "", "#5A6572")
+        # [加药搅拌泵状态行 2026-12-07] 无论加药流量计有没有数据都要刷
+        # （数据源是 m.pump，与 K24 快照无关）→ 三个早退分支各自补一行。
+        self._refresh_dose_pump(m)
+
+    def _refresh_dose_pump(self, m):
+        """加药卡第四行「加药搅拌泵」：叶轮动画三态（2026-12-09）。
+
+        [2026-12-09 用户「这个也修改为位图动画」] 文字状态换成叶轮：
+        run（绿转）= 运行中 / stop（灰静止）= 已停止 / na（浅灰）= 无数据
+        （count<2 / 未配置 / 泵报错文本 ⇒ 不编造，错误文本红字跟在行尾）。
+
+        [口径仿 _refresh_turb_pump 但只取输出点本身]（m.pump index 1），
+        不做数字量 DO 回显兜底——加药搅拌泵走 DO10，数字量帧回显按通道
+        名找"进水泵"（_pump_do_state）抓的是 DO6，对第二台不适用；泵主题
+        漏推一拍由 staleMs+1s 主页刷新节拍兜住，不钉死旧值。
+
+        [count<2 / 未配置 = na 不编造] 服务端只有 1 台（老快照）或
+        index 1 没配点位（ready=False）时都是浅灰静止，不拿 0 冒充运行。
+        """
+        pump = m.pump
+        if not pump.is_fresh() or pump.count < 2:
+            state = "na"
+        elif not pump.is_ready(1):
+            state = "na"
+        elif pump.is_on(1):
+            state = "run"
+        else:
+            state = "stop"
+        err = pump.text_of(1) if pump.count >= 2 else ""
+        if err:
+            state = "na"
+        key = (state, err)
+        if self._dose_pump_render == key:
+            return                      # 同值早退：稳态零重排
+        self._dose_pump_render = key
+        self.dose_pump.set_state(state)
+        self._dose_pump_err.setText(err)
+        self._dose_pump_err.setVisible(bool(err))
 
     def _refresh_valves(self, m):
+        try:
+            return self._refresh_valves_impl(m)
+        except Exception:
+            import traceback as _tb
+            _tb.print_exc()
+            raise
+
+    def _refresh_valves_impl(self, m):
         """电磁阀卡：六路「● 状态」色点（色义对齐 pages_valve 卡片，
         与 C hsfHomeValveStateInfo 同源：已开绿/已关灰蓝/动作中橙/
         故障红/未配置·未知浅灰）。"""
         fresh = m.valve.is_fresh()
+        # [2026-12-09 位图化] 状态 → 位图参数：色沿用五色；孔槽角
+        # （已关 0=横置 / 已开 90=竖直）；动作中 = 旋转（angle=None
+        # 保持当前）；故障保持原位；未知/未配置 = 横置灰。
+        _VPOS = {0: 0.0, 1: 0.0, 2: 90.0, 3: None, 4: None}
         for i in range(self.VALVE_COUNT):
             item = m.valve.items.get(i) if fresh else None
+            st_i = None
             if item:
-                # [缺省名 2026-11-23 用户口径逐台工艺名] 服务端下发 name
-                # 优先；没下发时按 `VALVE_NAMES`（产水阀(1)…）兜底，不再
-                # 用「电动球阀%d」——那是旧的统称，现场按工艺叫阀。
                 name = str(item.get("name")
                            or self.VALVE_NAMES[i % len(self.VALVE_NAMES)])
                 if item.get("ready"):
+                    st_i = int(item.get("state", 0))
                     text, color = VALVE_STATE_TEXT.get(
-                        int(item.get("state", 0)),
-                        ("未知", self.VALVE_NA_COLOR))
+                        st_i, ("未知", self.VALVE_NA_COLOR))
                 else:
                     # 未配置不是"未知"：点位没接线要说清（pages_valve 同口径）。
                     text, color = "未配置", self.VALVE_NA_COLOR
             else:
                 name, text, color = "-", "--", self.VALVE_NA_COLOR
+            angle = _VPOS.get(st_i, 0.0) if st_i is not None else 0.0
+            spin = (st_i == 3)
             key = (text, color, name)
             if self._valve_render[i] == key:
                 continue               # 同值早退：稳态零重排
             self._valve_render[i] = key
-            self._valve_state[i].setText("● " + text)
-            self._valve_state[i].setStyleSheet(
-                "QLabel { color: %s; font-size: 18px;"
-                " background: transparent; }" % color)
+            self._valve_state[i].set_valve(color, angle=angle, spin=spin)
+            self._valve_state[i].setToolTip(
+                ("%s：%s" % (name, text)).strip())
             self._valve_name[i].setText(name)
+        # [调节阀开度] 必须在尾端（行拼接补丁曾把本调用吞掉 ⇒ 开度恒 --）。
         self._refresh_regulators(m)
 
     def _refresh_regulators(self, m):
@@ -2378,7 +2535,6 @@ class HomePage(Page):
                 return None
 
         entries = []
-
         # 智能执行器第 1 台（s0_ 键空间）
         name, value, color = "进水调节阀", "--", self.VALVE_NA_COLOR
         sv = getattr(m, "smart_valve", None)
@@ -2468,6 +2624,13 @@ class HomePage(Page):
         （model.py 的口径），故这里 None ⇒ 该台显示 "--"，其余台照常。
         """
         st = m.turbidity.pick()
+        # [水温渐变 2026-12-09 用户「水温也支持下颜色渐变，参考浊度仪数字」
+        #  +「不要用别人的，用自己的，新增下」] 范围 = 浊度仪水温**自己的**
+        # 「显示渐变」配置（远端渐变表新增档，随帧 tempRangeMin/Max 下发）；
+        # 缺键/非法（老服务端）回落 0~50 ℃。数值按 gradient_color（蓝→绿→
+        # 橙→红）上色，「水温」前缀与 ℃ 保持灰。
+        _temp_rng = ((st.temp_range() if st is not None else None)
+                     or (0.0, 50.0))
         for idx, block in enumerate(self._turb_blocks):
             name = ""
             ntu = None
@@ -2491,7 +2654,13 @@ class HomePage(Page):
                     theme.CLR_FAULT if ntu >= self.TURBIDITY_WARN_NTU
                     else theme.text_color())
             # 水温文案（缺值 = 该机型无温度 ⇒ 不显示）
-            temp_text = "" if temp is None else "水温 %.2f ℃" % temp
+            if temp is None:
+                temp_text = ""
+            else:
+                _tc = (theme.gradient_color(temp, _temp_rng[0], _temp_rng[1])
+                       or theme.text_color())
+                temp_text = ('水温 <span style="color:%s">%.2f</span> ℃'
+                             % (_tc, temp))
             key = (text, color, name, temp_text)
             if self._turb_render[idx] == key:
                 continue                   # 同值早退：稳态零重排
@@ -2539,57 +2708,46 @@ class HomePage(Page):
         return best_on, best_ms
 
     def _refresh_turb_pump(self, m):
-        """进水泵状态（并进浊度仪卡的说明行；2026-11-12）。
+        """进水泵状态（浊度仪卡说明行右端「进水泵 + 叶轮」；2026-11-12）。
 
-        [口径：输出点，不是实测] 现场进水泵**只有输出没有反馈** ⇒ `on`
-        只表示"DO6 是开的"，不是"泵真的在转"。故状态字用「通/断」（与
-        数字量页 DO 同口径），小字固定点明"输出点（无反馈）"。
+        [2026-12-09 用户口径] 删掉「输出点（无反馈）」小字，换成叶轮位图
+        动画：**转（绿）= 输出点通 / 静止（灰）= 断 / 浅灰静止 = 无数据**
+        （泵只有输出没有反馈是既知口径，动画直接表达通/断）。异常态
+        （未收到泵状态/未装配/未配置点位/故障文本）仍以短文案出现在说明
+        行，叶轮呈对应静止色。
 
-        [与浊度仪说明共用一行] 见构造处注释：说明行有话时优先显示说明，
-        泵状态仍跟在后面（用 · 分隔），两者都不为空。
-
-        [富文本] 泵状态要**绿色**（通）与灰色（断）区分 ⇒ 用 span 上色
-        （QLabel 的 QSS 颜色只作用于非富文本部分）。
+        [数字量 DO 回显：同一事实的“更新鲜”副本] 泵主题漏推/停推时不能
+        让界面钉在旧值；数字量帧带 DO6 回显，时间戳可直接比新旧。
         """
         pump = m.pump
-        # [数字量 DO 回显：同一事实的“更新鲜”副本]
-        # 用户实锅：泵实际已开、卡片一直「断」，切页回来才对（切页重订泵
-        # 主题 ⇒ 服务端补发一帧）。泵主题漏推/停推时不能让界面钉在旧值；
-        # 而数字量帧带 DO6 回显，且时间戳可直接比新旧。
         fb_on, fb_ms = self._pump_do_state(m)
         use_fb = (fb_on is not None
                   and (not pump.is_fresh()
                        or fb_ms > int(pump.updated_ms or 0)))
+        state, extra = "na", ""
         if use_fb:
-            mark, color = (("通", theme.CLR_OK) if fb_on else
-                           ("断", theme.CLR_OFFLINE))
-            note = "输出点（无反馈）"
+            state = "run" if fb_on else "stop"
         elif not pump.is_fresh():
-            mark, color, note = "--", self.VALVE_NA_COLOR, "未收到泵状态"
+            extra = "未收到泵状态"
         elif not pump.count:
-            mark, color, note = "--", self.VALVE_NA_COLOR, "服务端未装配进水泵"
+            extra = "服务端未装配进水泵"
         elif not pump.is_ready(0):
-            mark, color, note = "--", theme.CLR_OFFLINE, "未配置点位"
+            state, extra = "stop", "未配置点位"
         elif pump.is_on(0):
-            mark, color, note = "通", theme.CLR_OK, "输出点（无反馈）"
+            state = "run"
         else:
-            mark, color, note = "断", theme.CLR_OFFLINE, "输出点（无反馈）"
+            state = "stop"
         err = pump.text_of(0) if pump.count else ""
         if err:
-            note = err
-            color = theme.CLR_FAULT
-        key = (mark, color, note, self._turb_note_text)
+            extra = err
+        key = (state, extra, self._turb_note_text)
         if self._pump_render == key:
             return
         self._pump_render = key
-        pump_html = ("进水泵 <span style='color:%s'>● %s</span> %s"
-                     % (color, mark, note))
-        parts = [p for p in (self._turb_note_text, pump_html) if p]
+        self._pump_spin.set_state(state)
+        parts = [p for p in (self._turb_note_text, extra) if p]
         self._turb_note.setText("　·　".join(parts))
         self._turb_note.setVisible(True)
-        self._turb_note.setStyleSheet(
-            "QLabel { color: %s; font-size: 18px; background: transparent; }"
-            % theme.CLR_OFFLINE)
 
     def _find_button_channels(self, m):
         """在数字量模块里按**服务端下发的通道名**找按钮组通道。
@@ -2648,54 +2806,45 @@ class HomePage(Page):
         dev, ch_map = self._find_button_channels(m)
         if dev is None or not dev.is_fresh():
             for i in range(self.BTN_SLOT_COUNT):
-                key = ("--", self.VALVE_NA_COLOR)
+                key = (None, False, False)
                 if self._btn_render[i] == key:
                     continue
                 self._btn_render[i] = key
-                self._btn_state[i].setText("● --")
-                self._btn_state[i].setStyleSheet(
-                    "QLabel { color: %s; font-size: 18px;"
-                    " background: transparent; }" % self.VALVE_NA_COLOR)
+                self._btn_state[i].set_device(None)
                 self._btn_name[i].setText(self.BTN_SLOT_LABELS[i])
             self._set_note(self._btn_note,
                            "未收到按钮组数据（数字量模块离线）",
                            theme.CLR_OFFLINE)
             return
 
-        for slot in range(self.BTN_SLOT_COUNT):
-            text, color = "--", self.VALVE_NA_COLOR
+        # [2026-12-09 设备化] 每台带灯按钮 = 触点位（DI，极性按常开/常闭）
+        # + 灯位（DO）：面色=设备色恒定；灯亮=全亮+光晕；按下=凹陷。
+        # 急停红蘑菇恒亮红（vivid），触发=凹陷。
+        for i, (slot, color, lamp_slot) in enumerate((
+                (0, theme.CLR_FAULT, None),      # 急停：红蘑菇（无灯）
+                (1, theme.CLR_OK, 4),            # 启动：绿（DO7 灯）
+                (2, theme.CLR_FAULT, 5),         # 停止：红（DO8 灯）
+                (3, self.BTN_RESET_BLUE, 6),     # 复位：蓝（DO9 灯）
+        )):
+            pressed, lit = False, False
             hit = ch_map.get(slot)
             if hit is not None:
-                ch, is_do = hit
-                if is_do:
-                    # 灯：亮/灭（亮=绿，灭=灰）
-                    if dev.do_bit(ch):
-                        text, color = "亮", theme.CLR_OK
-                    else:
-                        text, color = "灭", self.VALVE_NA_COLOR
-                else:
-                    level = dev.di_bit(ch)
-                    pressed = (not level) if self.BTN_NORMALLY_CLOSED[slot] \
-                        else level
-                    if slot == 0:
-                        # 急停：常闭，1=回路正常；0=按下或断线（故障态）
-                        if pressed:
-                            text, color = "急停", theme.CLR_FAULT
-                        else:
-                            text, color = "正常", theme.CLR_OK
-                    else:
-                        if pressed:
-                            text, color = "按下", theme.CLR_OK
-                        else:
-                            text, color = "未按", self.VALVE_NA_COLOR
-            key = (text, color)
-            if self._btn_render[slot] == key:
+                ch, _is_do = hit
+                level = dev.di_bit(ch)
+                nc = self.BTN_NORMALLY_CLOSED[slot]
+                pressed = (not level) if nc else level
+            lamp_hit = ch_map.get(lamp_slot) if lamp_slot else None
+            if lamp_hit is not None and slot != 0:
+                lch, _is_do = lamp_hit
+                lit = dev.do_bit(lch)
+            key = (pressed, lit)
+            if self._btn_render[i] == key:
                 continue               # 同值早退：稳态零重排
-            self._btn_render[slot] = key
-            self._btn_state[slot].setText("● " + text)
-            self._btn_state[slot].setStyleSheet(
-                "QLabel { color: %s; font-size: 18px;"
-                " background: transparent; }" % color)
+            self._btn_render[i] = key
+            mushroom = (slot == 0)     # 急停 = 黄底座红蘑菇
+            self._btn_state[i].set_device(color, pressed=pressed,
+                                          lit=lit, vivid=mushroom,
+                                          mushroom=mushroom)
 
         missing = [self.BTN_SLOT_LABELS[i] for i in range(self.BTN_SLOT_COUNT)
                    if i not in ch_map]
@@ -3131,7 +3280,6 @@ class HomePage(Page):
         if getattr(self, "_detail_mode", "none") != "none":
             self._center_float()
 
-
 # ============================================================================
 #                              菜单页
 # ============================================================================
@@ -3143,7 +3291,6 @@ class HomePage(Page):
 #: + padding 12 + 边框 2 拉到同一高度（实测两者都 94~95px）。
 MENU_BTN_QSS = ("QPushButton { font-size: 36px; font-weight: bold;"
                 " min-height: 80px; }")
-
 
 class MainMenuPage(Page):
     """主菜单：主界面 + 三大分类入口（大按钮，触控友好）。
@@ -3176,7 +3323,6 @@ class MainMenuPage(Page):
         self.root.addWidget(holder)
         self.root.addStretch(1)
 
-
 class SubMenuPage(Page):
     """通用子菜单页（监视/数据/设置三个分类共用）。"""
 
@@ -3207,7 +3353,6 @@ class SubMenuPage(Page):
             grid.addWidget(btn, i // 2, i % 2)
         self.root.addLayout(grid)
         self.root.addStretch(1)
-
 
 # ============================================================================
 #                              数据页
@@ -5283,7 +5428,6 @@ class HistoryPage(Page):
             kw_cols=self.visible_columns(), export_mode=True,
             on_done=_done, on_error=_err)
 
-
 class LineChartDialog(QDialog):
     """历史数据折线图：**多序列 + 触摸/鼠标双指缩放与拖动**（QPainter 手绘，零依赖）。
 
@@ -6050,11 +6194,9 @@ class LineChartDialog(QDialog):
         event.accept()
         return True
 
-
 def _px(value):
     """QPainter 几何 API 只收整型；这里统一收缩（去 float 传参 TypeError）。"""
     return int(value)
-
 
 class LogPage(Page):
     """日志：服务端运行日志分页查询（0x0119）+ 客户端运行日志折叠副视图。
@@ -6738,7 +6880,6 @@ class LogPage(Page):
         self._lines = []
         self._view.clear()
 
-
 class AlarmPage(Page):
     """报警：**服务端报警历史**（0x011A）单表。
 
@@ -7366,7 +7507,6 @@ class AlarmPage(Page):
                 writer.writerow([texts[c] if c < len(texts) else ""
                                  for c in cols])
         self.ctx.set_status("已导出 %d 条 → %s" % (len(rows), path))
-
 
 # ============================================================================
 #                              设置页
@@ -8493,7 +8633,6 @@ class LocalSettingsPage(Page):
         self._settings.set_value(self._settings.K_WIN_SIZE, "%dx%d" % (w, h))
         self.ctx.set_status("窗口尺寸已应用（%d×%d，已保存）" % (w, h))
 
-
 class _AnalogDeviceRow(WrapRow):
     """传感器块内的控件行：**宽窗一行放全**，放不下就**每控件独占一行**。
 
@@ -8521,7 +8660,6 @@ class _AnalogDeviceRow(WrapRow):
             n if self._row_need(widths, n, gap) <= avail else 1)
         WrapRow._relayout(self)
 
-
 def _new_analog_channel_combo(default_ch, tooltip):
     """模拟量通道下拉（条目 CH0..CH{n-1} 由 _rebuild_analog_channel_items 建）。
 
@@ -8541,20 +8679,17 @@ def _new_analog_channel_combo(default_ch, tooltip):
     combo.setToolTip(tooltip)
     return combo
 
-
 # ---- 自动循环实例：取值/归一 + 实例设置卡（2026-11-26 实例化）----
 #
 # [取数宽松] 回显归一只为**显示**；类型不对/越界落缺省或夹取，不拒——
 # SET 面的 fail-closed 校验是**服务端**的事（客户端不重复判，A8f15 既有
 # 口径：服务端拒了把原话显示出来）。
 
-
 def _inst_bool(raw, key, default):
     """实例键取 bool：JSON 的真布尔才认（bool("false") 是 True 的坑）。"""
     v = raw.get(key, default)
     return v if isinstance(v, bool) else (default if default is not None
                                           else False)
-
 
 def _inst_float(raw, key, default, lo, hi):
     """实例键取 float：非数字落缺省、越界夹取。"""
@@ -8563,7 +8698,6 @@ def _inst_float(raw, key, default, lo, hi):
     except (TypeError, ValueError):
         return float(default)
     return min(max(v, float(lo)), float(hi))
-
 
 def _inst_int(raw, key, default, lo, hi):
     """实例键取 int：非整数落缺省、越界夹取（bool 不算整数）。"""
@@ -8576,7 +8710,6 @@ def _inst_int(raw, key, default, lo, hi):
         return int(default)
     return min(max(v, int(lo)), int(hi))
 
-
 def _inst_group_summary(raw):
     """组合实例的一句话摘要：「N 个模式 × M 遍」（组行/组内子组行显示用）。"""
     d = raw if isinstance(raw, dict) else {}
@@ -8587,7 +8720,6 @@ def _inst_group_summary(raw):
     if n <= 0:
         return "尚未添加模式"
     return "%d 个模式 × %d 遍" % (n, rep)
-
 
 def _inst_trigger_summary(raw):
     """实例**已启用**的切换条件摘要（组合设置卡组内行显示用）。
@@ -8664,7 +8796,6 @@ def _inst_trigger_summary(raw):
     trig = "、".join(parts) if parts else "未设切换条件"
     return trig + ("、统计：%s" % _stat_text if _stat_text else "")
 
-
 def _inst_base_name(mode_id):
     """实例的**默认名基名**：单模式 = 模式显示名，组合 = 「组合」。
 
@@ -8675,7 +8806,6 @@ def _inst_base_name(mode_id):
     if mid == proto.AUTO_INST_GROUP:
         return proto.AUTO_INST_GROUP_LABEL
     return str(dict(proto.AUTO_MODES).get(mid, mid or "?"))
-
 
 def _inst_unique_title(base, taken, limit=None):
     """同层重名 ⇒ 追加数字后缀（组合→组合2→组合3），并夹到长度上限。"""
@@ -8694,13 +8824,11 @@ def _inst_unique_title(base, taken, limit=None):
             return cand
         n += 1
 
-
 def _inst_display_name(raw):
     """实例的显示名（title 优先；空 ⇒ 默认名基名）。"""
     d = raw if isinstance(raw, dict) else {}
     title = str(d.get(proto.AUTO_INST_TITLE) or "").strip()
     return title or _inst_base_name(d.get(proto.AUTO_INST_MODE))
-
 
 def _inst_assign_titles(insts):
     """同层级内按顺序给**没名字**的实例补默认名（重名追加数字后缀）。
@@ -8745,7 +8873,6 @@ def _inst_assign_titles(insts):
         if isinstance(kids, list):
             _inst_assign_titles(kids)
     return insts
-
 
 def _coerce_cycle_instance(raw, _depth=1):
     """服务端回显的一个实例 dict → 界面可显示的规整形状（宽松取）。
@@ -8828,7 +8955,6 @@ def _coerce_cycle_instance(raw, _depth=1):
                     else proto.AUTO_SWITCH_POLICY_DEF)
     return out
 
-
 def _cycle_data_with_vc(data, fallback):
     """设置卡数据：实例没写 valveControl ⇒ 用对应模式**当前生效值**起控件。
 
@@ -8844,7 +8970,6 @@ def _cycle_data_with_vc(data, fallback):
         dev: dict(sub) for dev, sub in (fallback or {}).items()
         if isinstance(sub, dict)}
     return d
-
 
 class _SpecialValueSelectAll(QObject):
     """带 setSpecialValueText 的 QSpinBox：按下时若正显示特殊值文本，
@@ -8870,7 +8995,6 @@ class _SpecialValueSelectAll(QObject):
                 if text and not any(ch.isdigit() for ch in text):
                     QTimer.singleShot(0, spin.selectAll)
         return False
-
 
 class _CycleDialogBase(QDialog):
     """循环实例 / 组合设置卡的**共用外壳**（2026-11-27 抽出）。
@@ -9171,7 +9295,6 @@ class _CycleDialogBase(QDialog):
             self._fit_to_parent()
         QDialog.showEvent(self, event)
 
-
 class _ValveControlEditor(QWidget):
     """两台调节阀的控制参数编辑器（单模式块 / 循环实例卡**共用**）。
 
@@ -9181,21 +9304,26 @@ class _ValveControlEditor(QWidget):
     控制方式互斥显示，流量闭环带「自动整定」。
 
     对外契约（既有单模式块回归/载荷依赖这些键，别改名）：
-      · `self.vc[rid]` = {mode, open, flow, kp, ki, kd, tune,
-        fixed, flow_row, sync}；
-      · `values()` → {rid: {mode, openPct, flowSet, kp, ki, kd}}（协议键）。
+      · `self.vc[rid]` = {mode, open, flow, fixed, flow_row, sync}；
+      · `values()` → {rid: {mode, openPct, flowSet}}（协议键三键）。
+      · [PID 全局化 2026-12-09 用户「PID 不用每个模式都设置，挪出去单独
+        设置，每个模式只要选择即可」] Kp/Ki/Kd 框与「自动整定/同步 PID」
+        按钮已挪远端设置·自动配置卡的「调节阀 PID（全局）」区——PID 是
+        回路物理属性，一份全局；模式级只留工艺参数三键。
     """
 
-    def __init__(self, valve_control=None, tune_fn=None, sync_fn=None,
-                 parent=None):
+    def __init__(self, valve_control=None, parent=None):
         QWidget.__init__(self, parent)
         v = QVBoxLayout(self)
         v.setContentsMargins(0, 0, 0, 0)
         v.setSpacing(6)
         self.vc = {}
         doc = valve_control if isinstance(valve_control, dict) else {}
+        # [闭环口径 2026-12-07 用户定案] 进水阀闭环稳定的是**瞬时流量**
+        # （m³/h），不需要过滤面积——面积只服务「滤速显示」（滤速=流量÷
+        # 面积的显示换算项另见本页 691/11001 区，与本编辑器无关）。
         for rid, name, suffix in (
-                ("inletValve", "进水调节阀", " m/h"),
+                ("inletValve", "进水调节阀", " m³/h"),
                 ("dosingValve", "加药调节阀", "")):
             sub = doc.get(rid)
             sub = sub if isinstance(sub, dict) else {}
@@ -9209,7 +9337,8 @@ class _ValveControlEditor(QWidget):
                 mode.addItem(text, key)
             mode.setToolTip(
                 "固定开合度：直接给到设定开度；流量闭环：按测量值用 PID "
-                "自动调节开度（进水=滤速 m/h；加药=加药流量计瞬时值）。")
+                "自动调节开度（进水=主流量计瞬时流量 m³/h；加药=加药流量计"
+                "瞬时值）。")
             _mval = str(sub.get(proto.AUTO_VC_MODE)
                         or dflt[proto.AUTO_VC_MODE])
             _mi = mode.findData(_mval)
@@ -9240,50 +9369,12 @@ class _ValveControlEditor(QWidget):
             except (TypeError, ValueError):
                 flow.setValue(dflt[proto.AUTO_VC_FLOW_SET])
             flow.setToolTip(
-                "流量闭环的设定值（进水=滤速 m/h，需先设置过滤面积；"
+                "流量闭环的设定值（进水=主流量计瞬时流量 m³/h；"
                 "加药=与加药流量计瞬时值同单位）")
+            # [PID 全局化 2026-12-09] Kp/Ki/Kd 框与「自动整定/同步 PID」
+            # 按钮已挪自动配置卡「调节阀 PID（全局）」区——本编辑器只留
+            # 工艺参数（方式/开度/流量设定）；PID 全局一份，无处可同步。
             kgroups = [label_group("流量设定", flow)]
-            kctl = []
-            for pname, pkey in (("Kp", proto.AUTO_VC_KP),
-                                ("Ki", proto.AUTO_VC_KI),
-                                ("Kd", proto.AUTO_VC_KD)):
-                pspin = QDoubleSpinBox()
-                pspin.setRange(proto.AUTO_VC_GAIN_MIN,
-                               proto.AUTO_VC_GAIN_MAX)
-                pspin.setDecimals(2)
-                try:
-                    pspin.setValue(float(sub.get(pkey, dflt[pkey])))
-                except (TypeError, ValueError):
-                    pspin.setValue(dflt[pkey])
-                # [宽度 2026-12-05 实拍] 最大宽 110 会把数字裁没；给足。
-                pspin.setMinimumWidth(120)
-                pspin.setToolTip(
-                    "流量闭环 PID 参数（输出=开度%，误差=工程单位）；"
-                    "缺省 5/1/0 已可用，现场响应过慢/振荡再调")
-                kgroups.append(label_group(pname, pspin))
-                kctl.append(pspin)
-            tune = QPushButton("自动整定")
-            _tune_tip = ("阶跃测试自动估算 Kp/Ki（约 10~15 秒；需手动模式、"
-                         "自动未运行、流量计在线）。完成后回填参数，"
-                         "再按「应用」保存")
-            if rid == "inletValve":
-                _tune_tip += ("\n进水阀整定按「滤速 m/h」，需先在"
-                              "「采集配置 → 滤速计算面积」设置面积（m²）")
-            tune.setToolTip(_tune_tip)
-            if tune_fn is None:
-                tune.setVisible(False)
-            kgroups.append(tune)
-            # [同一个设备只该有一套 PID 2026-12-06 用户口径] 「同步 PID」
-            # 把当前阀的 Kp/Ki/Kd 复制到其它模式块与循环实例（同一台
-            # 调节阀）；流量设定/控制方式各模式可不同，**不复制**。
-            sync_pid = QPushButton("同步 PID")
-            sync_pid.setToolTip(
-                "把本阀当前 Kp/Ki/Kd 同步到其他模式与循环实例（同一台"
-                "调节阀共用一套 PID）；流量设定/控制方式保持各模式自己的值。"
-                "同步后仍要按「应用自动配置」保存")
-            if sync_fn is None:
-                sync_pid.setVisible(False)
-            kgroups.append(sync_pid)
             flow_wrap = wrap_row(kgroups)
 
             def sync(*_a, _m=mode, _fx=fixed_wrap, _fw=flow_wrap):
@@ -9292,28 +9383,29 @@ class _ValveControlEditor(QWidget):
                 _fw.setVisible(is_flow)
 
             entry = {"mode": mode, "open": openp, "flow": flow,
-                     "kp": kctl[0], "ki": kctl[1], "kd": kctl[2],
-                     "tune": tune, "sync_pid": sync_pid, "fixed": fixed_wrap,
-                     "flow_row": flow_wrap, "sync": sync}
+                     "fixed": fixed_wrap, "flow_row": flow_wrap, "sync": sync}
             self.vc[rid] = entry
-            if tune_fn is not None:
-                tune.clicked.connect(
-                    lambda _c=False, _r=rid, _v=entry: tune_fn(_r, _v))
-            if sync_fn is not None:
-                sync_pid.clicked.connect(
-                    lambda _c=False, _r=rid, _v=entry: sync_fn(
-                        _r, float(_v["kp"].value()), float(_v["ki"].value()),
-                        float(_v["kd"].value())))
             # [强引用] 信号只持闭包在部分 PyQt 版本会被回收 ⇒ 切换不重排。
-            mode.currentIndexChanged.connect(sync)
-            sync()
+            # [先收编再联动 2026-12-09 残留窗根修] sync() 里的
+            # setVisible(True) 若发生在 wrap 进布局（reparent）之前，
+            # 对**无 parent** 的 fixed_wrap/flow_wrap 就是 show 一个顶层
+            # 窗——200x35 带框小窗闪一下（wintrace 实锤：预热建远端
+            # 设置页期间 11 次 WrapRow 顶层 Show，与用户看到的「残留窗
+            # 闪烁几次」吻合；此前被误诊为 tooltip）。⇒ 先 addWidget
+            # 收编、再 connect+首次 sync，setVisible 从此只是可见性。
             v.addWidget(title)
             v.addWidget(wrap_row([label_group("控制方式", mode),
                                   fixed_wrap]))
             v.addWidget(flow_wrap)
+            mode.currentIndexChanged.connect(sync)
+            sync()
 
     def values(self):
-        """协议形状（camelCase）：{rid: {mode, openPct, flowSet, kp, ki, kd}}。"""
+        """协议形状（camelCase 三键）：{rid: {mode, openPct, flowSet}}。
+
+        [PID 全局化 2026-12-09] 不再携带 kp/ki/kd——PID 统一走 auto 节
+        顶层 valvePid（服务端 clamp_valve_control 同步瘦身，残留键宽松丢）。
+        """
         out = {}
         for rid in proto.AUTO_VC_DEVICES:
             w = self.vc[rid]
@@ -9324,12 +9416,8 @@ class _ValveControlEditor(QWidget):
                     round(float(w["open"].value()), 2),
                 proto.AUTO_VC_FLOW_SET:
                     round(float(w["flow"].value()), 3),
-                proto.AUTO_VC_KP: round(float(w["kp"].value()), 3),
-                proto.AUTO_VC_KI: round(float(w["ki"].value()), 3),
-                proto.AUTO_VC_KD: round(float(w["kd"].value()), 3),
             }
         return out
-
 
 class CycleInstanceDialog(_CycleDialogBase):
     """单个循环实例的设置卡（远端设置·自动循环实例行的「设置」）。
@@ -9347,8 +9435,7 @@ class CycleInstanceDialog(_CycleDialogBase):
     """
 
     def __init__(self, data, stir_max=None, parent=None, title=None,
-                 allow_group=False, title_suffix=None, tune_fn=None,
-                 sync_fn=None):
+                 allow_group=False, title_suffix=None):
         # [以实例数据起控件] data 是行里那份**规整过的** dict（回显走
         # _coerce_cycle_instance；新增走 proto 缺省构造器）⇒ 直接读。
         d = data if isinstance(data, dict) else {}
@@ -9357,8 +9444,6 @@ class CycleInstanceDialog(_CycleDialogBase):
         # 原样保留 ⇒ 组合的载荷不会被本卡抹掉）。
         self._raw = dict(d)
         self._mode_id = str(d.get(proto.AUTO_INST_MODE) or "")
-        self._tune_fn = tune_fn
-        self._sync_fn = sync_fn
         # [组合 2026-11-27] 组实例（mode=group）的完整编辑入口是
         # CycleGroupDialog ⇒ 本卡默认 allow_group=False（组数据只透传，
         # values 不会改它的 mode/children/repeat）。
@@ -9733,8 +9818,7 @@ class CycleInstanceDialog(_CycleDialogBase):
         v.addWidget(section_title("调节阀控制"))
         _vc_doc = d.get(proto.AUTO_VC_KEY)
         self.valve_editor = _ValveControlEditor(
-            _vc_doc if isinstance(_vc_doc, dict) else None,
-            tune_fn=self._tune_fn, sync_fn=self._sync_fn)
+            _vc_doc if isinstance(_vc_doc, dict) else None)
         v.addWidget(self.valve_editor)
         self._finish_shell()
 
@@ -9831,7 +9915,6 @@ class CycleInstanceDialog(_CycleDialogBase):
              })
         return d
 
-
 class CycleGroupDialog(_CycleDialogBase):
     """组合实例（组）的设置卡：名称 + 循环次数 + 组内模式列表。
 
@@ -9849,15 +9932,12 @@ class CycleGroupDialog(_CycleDialogBase):
     """
 
     def __init__(self, data, stir_max=None, parent=None, title=None,
-                 depth=1, inherit_fn=None, tune_fn=None, sync_fn=None):
+                 depth=1, inherit_fn=None):
         d = data if isinstance(data, dict) else {}
         self._raw = dict(d)
         self._stir_max = stir_max
         self._depth = max(1, int(depth or 1))
         self._inherit_fn = inherit_fn
-        # [逐实例调节阀 2026-12-05] 子实例卡的「自动整定」回调（页面给）。
-        self._tune_fn = tune_fn
-        self._sync_fn = sync_fn
         # [子序列先规整] children 递归规整（子项也可以是组合）+ 同层补默认名
         # （没名字的补「产水模式/组合…」，同层重名自动追加数字后缀）。
         kids_raw = d.get(proto.AUTO_INST_CHILDREN)
@@ -10210,8 +10290,7 @@ class CycleGroupDialog(_CycleDialogBase):
         if mid == proto.AUTO_INST_GROUP:
             dlg = CycleGroupDialog(
                 d, stir_max=self._stir_max, parent=self, title=head,
-                depth=self._depth + 1, inherit_fn=self._inherit_fn,
-                tune_fn=self._tune_fn, sync_fn=self._sync_fn)
+                depth=self._depth + 1, inherit_fn=self._inherit_fn)
         else:
             # [复用单实例卡 2026-11-27] 子模式与顶层实例同卡（同一份参数
             # 口径）；allow_group=False ⇒ 不会把子项当组合编辑。
@@ -10220,8 +10299,7 @@ class CycleGroupDialog(_CycleDialogBase):
             dlg = CycleInstanceDialog(
                 _cycle_data_with_vc(d, _inh.get(proto.AUTO_VC_KEY)),
                 stir_max=self._stir_max, parent=self, title=head,
-                allow_group=False, tune_fn=self._tune_fn,
-                sync_fn=self._sync_fn,
+                allow_group=False,
                 title_suffix="（组内第 %d 步）" % (idx + 1))
         if dlg.overlay_exec():
             w["data"] = self._apply_child_values(w, dlg.values())
@@ -10267,7 +10345,6 @@ class CycleGroupDialog(_CycleDialogBase):
             proto.AUTO_INST_CHILDREN: kids,
         })
         return d
-
 
 class RemoteSettingsPage(Page):
     """远端设置：运行模式（需 root）+ 设备参数只读展示。
@@ -10334,13 +10411,38 @@ class RemoteSettingsPage(Page):
     ))
 
     def __init__(self, ctx):
+        # [分段耗时打点 2026-12-09] 远端设置页构建 14.8s（板端实测）——
+        # 按大段计时定位构造大头（数据进 journald，取证后可撤）。
+        from PyQt5.QtCore import QElapsedTimer
+        _t14 = QElapsedTimer()
+        _t14.start()
+
+        _t14_step = [0]                   # 页内细分段计数（闭包可变）
+        _t14_total = 11                   # 预估段数（含 TOC+收尾），只用于条推进比例
+
+        def _t14_mark(name):
+            print("[page14] %s %dms" % (name, _t14.elapsed()),
+                  flush=True)
+            _t14.restart()
+            # [启动期细分进度 2026-12-09 用户「进度直接到100等很久、内部
+            # 没细分」] 每段推文案 + 段序（substep/subtotal），让启动画面
+            # 在这一页的 100 小格里持续推进条。非预热期 build_progress
+            # 为 None 自动跳过。
+            _t14_step[0] += 1
+            _bp = getattr(ctx, "build_progress", None)
+            if _bp is not None:
+                try:
+                    _bp(name, _t14_step[0], _t14_total)
+                except Exception:                       # noqa: BLE001
+                    pass
         Page.__init__(self, ctx)
         self._config_fetched = False      # 已发过 GET（含失败），防 refresh 轰炸
         # [2026-11-15 审计] 收到过 protect 节快照？⇒ 「应用」按钮在收到
         # 快照**之前**必须禁用：没收到就按控件缺省值下发 ⇒ 会把服务端的
         # 保护配置静默改成缺省（保护被关掉）。C 端同款（m_protectPresent）。
         self._protect_seen = False
-        # [显示渐变范围 2026-11-24] 老服务端不认识这 10 个键 ⇒ 只有收到
+        # [显示渐变范围 2026-11-24；水温档 2026-12-09] 老服务端不认识这
+        # 12 个键 ⇒ 只有收到
         # 过其中之一才随 collect 下发（否则整包 SET 会被"未知键"拒绝，
         # 连带用户改的采集开关都保存不了）。
         self._display_range_seen = False
@@ -10396,7 +10498,12 @@ class RemoteSettingsPage(Page):
         self._dfp_inflight = False
         self._dfp_jobs = []
         self._dfp_fetched = False
-        self.configReady.connect(self._populate)
+        #: [2026-12-07 回读在途闸] _dfp_fetched 改到终态置位后，200ms 的
+        #: refresh 兜底会在请求在途期间重复发 0x011F；并发请求里先到的
+        #: 成功 apply 了值、后到的超时又把状态行刷成"回读失败"（截图实锅）。
+        #: 与 _dfp_inflight（写在途）同纪律：回读也只许一发一收。
+        self._dfp_fetching = False
+        self.configReady.connect(self._populate_if_changed)
         self.vfdParamsReady.connect(self._on_vfdp_ready)
         self.vfdParamsWritten.connect(self._on_vfdp_written)
         self.vfdParamsFailed.connect(self._on_vfdp_failed)
@@ -10495,6 +10602,15 @@ class RemoteSettingsPage(Page):
         _max_row.addWidget(self._auto_stir_max)
         _max_hint = QLabel("所有模式和手动调速都不得超过此值")
         _max_hint.setStyleSheet(theme.caption_label_qss())
+        # [提示不占行最小宽 2026-12-06 A6s] 提示按全文一行给最小宽
+        # （288px）→ 行最小宽被顶到 591+，窄页整卡出横向滚动条。设
+        # 最小宽 1 后：宽窗布局照给 sizeHint 288（页面 ≥700 时本行空间
+        # ≥348px，全文照样完整显示，不真裁）；窄窗（<700，框已重置回
+        # hint 驱动）空间不足时省略号——tooltip 挂全文（文字裁剪门的
+        # 「信息可达」口径：被裁但 tooltip 有全文 → 记警告不记硬裁），
+        # 信息不丢。
+        _max_hint.setMinimumWidth(1)
+        _max_hint.setToolTip("所有模式和手动调速都不得超过此值")
         _max_row.addWidget(_max_hint)
         _max_row.addStretch(1)
         card_auto_cfg.body.addLayout(_max_row)
@@ -10504,59 +10620,6 @@ class RemoteSettingsPage(Page):
                 _b["rpm"].setMaximum(int(v))
 
         self._auto_stir_max.valueChanged.connect(_limit_blocks)
-        self._auto_mode_blocks = []
-        for mode_id, mode_name in proto.AUTO_MODES:
-            block = self._build_auto_mode_block(mode_name)
-            block["id"] = mode_id
-            self._auto_mode_blocks.append(block)
-            card_auto_cfg.add(block["root"])
-
-        # ---- 按钮灯闪烁（2026-11-24 用户定案）----
-        # 三盏灯各自亮/灭毫秒；只影响灯，不影响启停逻辑。
-        card_auto_cfg.add(section_title("按钮灯闪烁"))
-        hint_lights = QLabel(
-            "自动模式下：切到自动且可启动、或停稳后，启动灯闪（提示可启动）；"
-            "下发停止后 VFD 减速或阀门未关完期间停止灯闪，全部停稳后常亮；"
-            "需要复位时复位灯闪。下列为各灯"
-            "「亮 / 灭」毫秒（50~5000 ms，缺省 500；服务端节拍约 100ms）。")
-        hint_lights.setWordWrap(True)
-        hint_lights.setStyleSheet(theme.caption_label_qss())
-        card_auto_cfg.add(hint_lights)
-        self._auto_lights = {}
-        for _lkey, _lname in (("start", "启动灯"), ("stop", "停止灯"),
-                              ("reset", "复位灯")):
-            _lrow = QHBoxLayout()
-            _lrow.setSpacing(8)
-            _lbl = QLabel(_lname)
-            _lbl.setMinimumWidth(90)
-            _lbl.setStyleSheet(
-                "QLabel { color: palette(text); background: transparent; }")
-            _lon = QSpinBox()
-            _lon.setRange(proto.AUTO_BLINK_MS_MIN, proto.AUTO_BLINK_MS_MAX)
-            _lon.setSingleStep(50)
-            _lon.setSuffix(" ms")
-            _lon.setValue(proto.AUTO_BLINK_ON_MS_DEF)
-            _loff = QSpinBox()
-            _loff.setRange(proto.AUTO_BLINK_MS_MIN, proto.AUTO_BLINK_MS_MAX)
-            _loff.setSingleStep(50)
-            _loff.setSuffix(" ms")
-            _loff.setValue(proto.AUTO_BLINK_OFF_MS_DEF)
-            _lrow.addWidget(_lbl)
-            _lrow.addWidget(QLabel("亮"))
-            _lrow.addWidget(_lon)
-            _lrow.addWidget(QLabel("灭"))
-            _lrow.addWidget(_loff)
-            _lrow.addStretch(1)
-            card_auto_cfg.body.addLayout(_lrow)
-            self._auto_lights[_lkey] = {"on": _lon, "off": _loff}
-
-        # ---- 自动循环配置（组合模式「自动」）——实例化（2026-11-26）----
-        #
-        # [为什么并进来 2026-11-12 用户定案] 原先是两张独立 Card（模式配置
-        # + 循环配置）⇒ 中间有条卡边界，看着还是"两个东西要分别保存"；
-        # 而它们本来就是**同一份 auto 配置节**（一次下发）。故并成一张卡，
-        # 卡内用小标题分段，底部**一个**应用按钮。
-        #
         # [2026-11-26 实例化] 循环不再固定「产水→反洗→顺洗」，改为
         # **有序实例列表**：每个实例 = 一个模式 + 它自己的全套参数
         # （设备/压差/压力1/压力2/定时四触发 + 转速/方向/加速度/阀复位/
@@ -10644,8 +10707,12 @@ class RemoteSettingsPage(Page):
         add_row.addWidget(self._cycle_ro_hint, 1)
         card_auto_cfg.body.addLayout(add_row)
 
-        # ---- 实例列表（有序；一行一个实例）----
+        # ---- 实例列表（有序；一行一个行控件字典（含 data））----
         self._cycle_rows = []            # 有序：每项一个行控件字典（含 data）
+        # [结构 key 2026-12-07] 行出生号：_build_cycle_row 时自增赋给行，
+        # _cycle_render 拿它当「行集合/顺序」指纹（重建/增删/移位必变；
+        # 比 id() 稳——旧行包装器可能被 GC 后地址复用，id 撞号会漏重排）。
+        self._cycle_row_gen = 0
         self._cycle_dirty = False        # 用户动过列表/设置 ⇒ 提交 instances
         self._cycle_readonly = False     # 老服务端（未回显 instances）⇒ 只读
         self._cycle_server_keys = set()
@@ -10667,6 +10734,126 @@ class RemoteSettingsPage(Page):
         # [首次重排] 序号/标题/按钮可用性都要先刷一遍 ⇒ 构造完立刻跑一次。
         self._cycle_render()
 
+        self._auto_mode_blocks = []
+        for mode_id, mode_name in proto.AUTO_MODES:
+            block = self._build_auto_mode_block(mode_name)
+            block["id"] = mode_id
+            self._auto_mode_blocks.append(block)
+            card_auto_cfg.add(block["root"])
+
+        # ---- 调节阀 PID（全局）（2026-12-09 用户「PID 不用每个模式都
+        #      设置，挪出去单独设置，每个模式只要选择即可」）----
+        # PID 是回路物理属性（同一台阀一套 Kp/Ki/Kd），逐模式各填一套
+        # 没有意义 ⇒ 挪出模式块，auto 节顶层 valvePid={dev:{kp,ki,kd}}
+        # 一份；模式级 valveControl 只剩工艺参数三键（mode/openPct/
+        # flowSet）。「自动整定」按钮随迁（结果照旧回填框内，按底部
+        # 「应用自动配置」保存）；「同步 PID」按钮随全局化删除（全局
+        # 只有一份，无处可同步）。
+        card_auto_cfg.add(section_title("调节阀 PID（全局）"))
+        hint_pid = QLabel(
+            "两台调节阀各一套 Kp/Ki/Kd（全局一份，不再逐模式设置）；"
+            "控制方式/固定开度/流量设定仍在各模式块与循环实例上。")
+        hint_pid.setWordWrap(True)
+        hint_pid.setStyleSheet(theme.caption_label_qss())
+        card_auto_cfg.add(hint_pid)
+        self._auto_pid = {}
+        for _pid_rid in proto.AUTO_VC_DEVICES:
+            # [会换行的内容行 2026-12-09 A6s] 阀名并进 Kp 的组标题（折行时
+            # 名字不与它的框拆散）；裸 QHBoxLayout 最小宽 ~840px 会让窄页
+            # 出横向滚动条（A6s 门红过一次），wrap_row 放不下自动折行。
+            _pid_name = {"inletValve": "进水调节阀",
+                         "dosingValve": "加药调节阀"}.get(_pid_rid, _pid_rid)
+            _pg = {}
+            for _pname, _pkey, _pdef in (
+                    ("Kp", proto.AUTO_VC_KP, proto.AUTO_VC_KP_DEF),
+                    ("Ki", proto.AUTO_VC_KI, proto.AUTO_VC_KI_DEF),
+                    ("Kd", proto.AUTO_VC_KD, proto.AUTO_VC_KD_DEF)):
+                _pspin = QDoubleSpinBox()
+                _pspin.setRange(proto.AUTO_VC_GAIN_MIN,
+                                proto.AUTO_VC_GAIN_MAX)
+                _pspin.setDecimals(2)
+                # [宽度 2026-12-05 实拍] 最大宽 110 会把数字裁没；给足。
+                _pspin.setMinimumWidth(120)
+                _pspin.setValue(_pdef)
+                _pspin.setToolTip(
+                    "流量闭环 PID 参数（输出=开度%，误差=工程单位）；"
+                    "缺省 5/1/0 已可用，现场响应过慢/振荡再调")
+                _pg[_pkey] = _pspin
+            _ptune = QPushButton("自动整定")
+            _ptune.setToolTip(
+                "阶跃测试自动估算 Kp/Ki（约 10~15 秒；需手动模式、"
+                "自动未运行、流量计在线）。完成后回填参数，"
+                "再按「应用」保存")
+            if _pid_rid == "inletValve":
+                # [随闭环改稳瞬时流量 2026-12-07] 闭环按主流量计瞬时流量
+                # （m³/h）整定，只需主流量计启用。
+                _ptune.setToolTip(_ptune.toolTip()
+                                  + "\n进水阀整定按主流量计瞬时流量（m³/h），"
+                                    "需要主流量计在采集配置里启用")
+            card_auto_cfg.add(wrap_row([
+                label_group("%s Kp" % _pid_name, _pg[proto.AUTO_VC_KP]),
+                label_group("Ki", _pg[proto.AUTO_VC_KI]),
+                label_group("Kd", _pg[proto.AUTO_VC_KD]),
+                _ptune]))
+            # [entry 键形沿旧 2026-12-09] kp/ki/kd + tune——
+            # _auto_tune_regulator(rid, entry) 零改动复用（回填落全局框）。
+            _pentry = {"kp": _pg[proto.AUTO_VC_KP],
+                       "ki": _pg[proto.AUTO_VC_KI],
+                       "kd": _pg[proto.AUTO_VC_KD], "tune": _ptune}
+            self._auto_pid[_pid_rid] = _pentry
+            # [强引用+默认参数绑定] 与旧模式块接线同款：rid/entry 在
+            # lambda 默认参数里绑定当轮值；回调里才解析 self 方法。
+            _ptune.clicked.connect(
+                lambda _c=False, _r=_pid_rid, _v=_pentry:
+                    self._auto_tune_regulator(_r, _v))
+
+        # ---- 按钮灯闪烁（2026-11-24 用户定案）----
+        # 三盏灯各自亮/灭毫秒；只影响灯，不影响启停逻辑。
+        card_auto_cfg.add(section_title("按钮灯闪烁"))
+        hint_lights = QLabel(
+            "自动模式下：切到自动且可启动、或停稳后，启动灯闪（提示可启动）；"
+            "下发停止后 VFD 减速或阀门未关完期间停止灯闪，全部停稳后常亮；"
+            "需要复位时复位灯闪。下列为各灯"
+            "「亮 / 灭」毫秒（50~5000 ms，缺省 500；服务端节拍约 100ms）。")
+        hint_lights.setWordWrap(True)
+        hint_lights.setStyleSheet(theme.caption_label_qss())
+        card_auto_cfg.add(hint_lights)
+        self._auto_lights = {}
+        for _lkey, _lname in (("start", "启动灯"), ("stop", "停止灯"),
+                              ("reset", "复位灯")):
+            _lrow = QHBoxLayout()
+            _lrow.setSpacing(8)
+            _lbl = QLabel(_lname)
+            _lbl.setMinimumWidth(90)
+            _lbl.setStyleSheet(
+                "QLabel { color: palette(text); background: transparent; }")
+            _lon = QSpinBox()
+            _lon.setRange(proto.AUTO_BLINK_MS_MIN, proto.AUTO_BLINK_MS_MAX)
+            _lon.setSingleStep(50)
+            _lon.setSuffix(" ms")
+            _lon.setValue(proto.AUTO_BLINK_ON_MS_DEF)
+            _loff = QSpinBox()
+            _loff.setRange(proto.AUTO_BLINK_MS_MIN, proto.AUTO_BLINK_MS_MAX)
+            _loff.setSingleStep(50)
+            _loff.setSuffix(" ms")
+            _loff.setValue(proto.AUTO_BLINK_OFF_MS_DEF)
+            _lrow.addWidget(_lbl)
+            _lrow.addWidget(QLabel("亮"))
+            _lrow.addWidget(_lon)
+            _lrow.addWidget(QLabel("灭"))
+            _lrow.addWidget(_loff)
+            _lrow.addStretch(1)
+            card_auto_cfg.body.addLayout(_lrow)
+            self._auto_lights[_lkey] = {"on": _lon, "off": _loff}
+
+        _t14_mark('自动模式配置卡')
+        # ---- 自动循环配置（组合模式「自动」）——实例化（2026-11-26）----
+        #
+        # [为什么并进来 2026-11-12 用户定案] 原先是两张独立 Card（模式配置
+        # + 循环配置）⇒ 中间有条卡边界，看着还是"两个东西要分别保存"；
+        # 而它们本来就是**同一份 auto 配置节**（一次下发）。故并成一张卡，
+        # 卡内用小标题分段，底部**一个**应用按钮。
+        #
         row_cycle = QHBoxLayout()
         # [一次提交 2026-11-12] 这张卡（模式 + 循环）共用一个应用按钮：
         # 它们是同一份 auto 配置节，一次下发。
@@ -10687,11 +10874,49 @@ class RemoteSettingsPage(Page):
         card2.add(self._conn_label)
         self.root.addWidget(card2)
 
+        _t14_mark('自动循环配置')
         # ---- 采集配置（远程改"采哪些、多快采"；需 root）----
         card3 = Card("采集配置")
         # [小节标题 2026-12-05 整理] 采集卡很长（设备表 + 逐台执行器 +
         # 滤速 + 模拟量 + 渐变）⇒ 首段给个标题，目录三级可直接跳到设备表。
         card3.add(section_title("设备与连接"))
+        # ---- 串口设置小节（2026-12-07 用户定案；同日 v2 手动添加模式）----
+        #
+        # [为什么按口配] 485 总线「同口同波特率」是物理约束（服务端已有
+        # 「同口不同波特率拒绝」校验）→ 设备表逐行设波特率既冗余又容易
+        # 配出必被拒的包。波特率收拢到本区**按串口号一行一个**地配；设备
+        # 行只剩「串口号 + 站号」（该列合并成「站号/端口」）。
+        # [v2 行从哪来] **初始行 = 设备行实际引用的口的并集**（静态行
+        # serialPort 键 + 智能执行器逐台 itemSerialPorts），每口波特率取该口
+        # 第一台设备现值；**不再把枚举到但没设备用的口自动补 9600**。没被
+        # 设备用的口由用户「+ 添加串口」手动加（候选 = GET serialPorts 里
+        # 尚未添加的口），保存后不产生任何键、也不保留（服务端不会打开未
+        # 使用的串口）。见 _sync_serial_rows_from_devices / _on_add_serial_port
+        # / _prune_unreferenced_serial_rows。
+        card3.add(section_title("串口设置"))
+        # [{"port", "portcombo", "combo", "remove", "auto"}：
+        #  portcombo=口下拉（引用中的口锁单选）、combo=波特率、remove=移除钮、
+        #  auto=是否由设备引用自动建行（GET 时可随引用消失；手动行不随）]
+        self._serial_baud_rows = []
+        # [v2] 应用成功回投后要摘掉未被设备引用的手动串口行（保存后不保留）。
+        # 置位在 _apply_collect，消费在 UI 线程的 _populate_collect_conn。
+        self._serial_prune_pending = False
+        self._serial_baud_grid = QGridLayout()
+        self._serial_baud_grid.setHorizontalSpacing(12)
+        _serial_baud_box = QWidget()
+        _serial_baud_box.setLayout(self._serial_baud_grid)
+        card3.add(_serial_baud_box)
+        self._serial_add_btn = QPushButton("+ 添加串口")
+        self._serial_add_btn.setToolTip(
+            "从服务端枚举的本机串口里挑一个尚未添加的口，手动加一行配波特率。\n"
+            "未被设备选用的串口保存后不保留（服务端也不会打开未使用的串口）。")
+        self._serial_add_btn.clicked.connect(self._on_add_serial_port)
+        card3.add(self._serial_add_btn)
+        card3.add(hint_label(
+            "同一条 485 总线上的多台设备必须同口同波特率（同口两种波特率会被"
+            "服务端整包拒绝）：上面按串口号统一设波特率，下面的设备行只选"
+            "串口号与站号。未被设备选用的串口保存后不保留（服务端也不会打开"
+            "未使用的串口）。"))
         grid = QGridLayout()
         grid.setHorizontalSpacing(12)
         # 表头占**独立的第 0 行**，数据行从第 1 行起。
@@ -10702,16 +10927,20 @@ class RemoteSettingsPage(Page):
         grid.addWidget(QLabel("采集"), 0, 1)
         grid.addWidget(QLabel("周期"), 0, 2)
         # [采集连接参数 2026-12-04 用户口径「485设备可以设置串口号和波特率，
-        # tcp设备设置ip地址和端口」+「485 站号设置没添加吗」] 同表再挂三列：
+        # tcp设备设置ip地址和端口」+「485 站号设置没添加吗」] 设备表挂连接列。
+        # [2026-12-07 重构：6 列 → 5 列] 波特率上收「串口设置」区按口统一配
+        # （485 同口同波特率是物理约束）→ 表头/设备行改 5 列：
         #   · 485 行：串口号（**下拉**，候选 = GET serialPorts + 当前值）、
-        #     波特率（**下拉**常值表）、站号（1~247，QLineEdit+校验器）
+        #     站号（1~247，QLineEdit+校验器）；波特率不再逐行设——行的 w2
+        #     动态指到该行所选口在「串口设置」区的下拉（口不在设置区时
+        #     回落行内隐藏的回退下拉，见 _repoint_row_baud）；
         #   · TCP 行（模拟量/数字量）：IP 输入框（带格式校验）+ 端口微调框
+        #     （行为完全不变）。
         # 服务端把「同口同速」的多台自动归并成一条总线；同口不同速、同一
         # 总线上站号重复都会被整包拒绝（fail-closed，界面显示服务端原话）。
-        self._collect_conn_head = QLabel("站号")
+        self._collect_conn_head = QLabel("站号/端口")
         grid.addWidget(QLabel("串口/IP"), 0, 3)
-        grid.addWidget(QLabel("波特率/端口"), 0, 4)
-        grid.addWidget(self._collect_conn_head, 0, 5)
+        grid.addWidget(self._collect_conn_head, 0, 4)
         self._collect_conn_rows = []       # [dict(kind, key1..3, w1..3, dev)]
         self._serial_port_choices = []     # GET serialPorts 缓存（下拉候选）
         self._conn_seen = set()            # GET 里见过的连接键（老服务端不发）
@@ -10757,8 +10986,8 @@ class RemoteSettingsPage(Page):
                  ("serial", proto.CFGK_FLOWMETER_SERIAL_PORT,
                   proto.CFGK_FLOWMETER_BAUDRATE,
                   proto.CFGK_FLOWMETER_UNIT_ID)),
-                # [TCP 两行 2026-12-04] 模拟量/数字量是网口模块 ⇒ 第三列
-                # 是 IP、第四列是 TCP 端口（不显示串口/波特率）。
+                # [TCP 两行 2026-12-04] 模拟量/数字量是网口模块 → 「串口/IP」
+                # 列是 IP、「站号/端口」列是 TCP 端口（不显示串口/波特率）。
                 ("模拟量", proto.CFGK_ANALOG_ENABLED,
                  proto.CFGK_ANALOG_POLL_MS,
                  ("tcp", proto.CFGK_ANALOG_HOST,
@@ -10800,27 +11029,33 @@ class RemoteSettingsPage(Page):
             grid.addWidget(chk, r, 1)
             grid.addWidget(spin, r, 2)
             self._collect_rows.append((key_enabled, chk, key_poll, spin))
-            # ---- 连接列（485：串口+波特率+站号；TCP：IP+端口）----
+            # ---- 连接列（2026-12-07 起每行两格：485=串口+站号；
+            #      TCP=IP+端口。波特率在上方「串口设置」区按口统一配）----
             cw1 = None
             cw2 = None
             uw = None
             if conn[0] == "serial":
                 # [下拉不是手输 2026-12-04 用户口径「串口和波特率用下拉框
-                # 更合适吧」] 两项都改成**不可编辑下拉**：串口候选 = 服务端
-                # 枚举的 serialPorts + 该台当前生效口（枚举不到时至少显示
-                # 当前值，不会出现空框）；波特率 = 常值表 + 当前值。
+                # 更合适吧」] 串口号仍是**不可编辑下拉**。[v2] 候选 =
+                # 「串口设置」区已添加的口 ∪ 该行当前生效口（GET 回显兜底，
+                # 防旧值丢失），**不再列出全部枚举口**——要用新口先去上方
+                # 「+ 添加串口」。波特率不再逐行设：cw2 只是该行的**回退
+                # 下拉**（口不在「串口设置」区时 w2 才指到它，平时隐藏不进
+                # 表格；GET 回显的波特率落在它上面兜底）。
                 cw1 = QComboBox()
                 cw1.setEditable(False)
                 cw1.setMinimumWidth(130)
                 cw1.setToolTip(
-                    "该设备的 485 串口号（候选 = 服务端枚举的本机串口）。\n"
-                    "同一条 485 上的多台设成同一个口+同一波特率即共用总线；\n"
-                    "同一串口出现两种波特率、同一总线站号重复都会被拒绝。")
+                    "该设备的 485 串口号（候选 = 上方「串口设置」已添加的口）。\n"
+                    "要用新串口请先在上方点「+ 添加串口」；波特率在上方按口"
+                    "统一配置（同一条 485 总线同口同波特率）；同一总线站号"
+                    "不允许重复。")
                 cw2 = QComboBox()
                 cw2.setEditable(False)
                 cw2.setMinimumWidth(110)
                 cw2.setToolTip(
-                    "该设备的 485 波特率（1200~921600，常见 9600/115200）。")
+                    "该设备当前串口的波特率（1200~921600，常见 9600/"
+                    "115200）；串口在上方「串口设置」区里时以该区的值为准。")
                 # [空占位 2026-12-04] 非编辑下拉若直接列常值，未收到 GET 时
                 # 会显示第一个值 1200（像"已配置"）⇒ 先放空项，回显再选真值。
                 cw2.addItem("")
@@ -10839,22 +11074,42 @@ class RemoteSettingsPage(Page):
             else:
                 cw1 = QLineEdit()
                 cw1.setMinimumWidth(130)
-                cw1.setPlaceholderText("192.168.x.x")
-                cw1.setToolTip("该 TCP 模块的 IP 地址 / 主机名。")
+                # [占位符缩短 2026-12-06 文字裁剪门] 「192.168.x.x」全文
+                # 量宽 187px，而采集卡网格里这只框在 1024 视口只分到
+                # 168px（窄视口 96~119px）→ 占位符必然被省略号截断（文字
+                # 裁剪门 §38-1 实测 12 处恒红）。按同案先例（web 设置域名
+                # 框：占位符只留示例，完整说明挂 tooltip——2026-11-20 实
+                # 锅口径）：占位符留最短示例「IP」，完整示例进 tooltip，
+                # 信息不丢。不动框的最小宽 130（宽窗布局照旧）。
+                cw1.setPlaceholderText("IP")
+                cw1.setToolTip("该 TCP 模块的 IP 地址 / 主机名"
+                               "（例如 192.168.1.12）。")
                 cw2 = QSpinBox()
                 cw2.setRange(proto.CFG_TCP_PORT_MIN, proto.CFG_TCP_PORT_MAX)
                 cw2.setMinimumWidth(110)
                 cw2.setValue(502)
                 cw2.setToolTip("该 TCP 模块的端口（常见 502 / 8234）。")
-                # TCP 设备没有 Modbus RTU 站号 ⇒ 占位空标签（列对齐）。
+                # TCP 设备没有 Modbus RTU 站号 → 占位空标签（不进表格，
+                # 只留引用满足「每行三控件」的既有取用口径）。
                 uw = QLabel("")
-            grid.addWidget(cw1, r, 3)
-            grid.addWidget(cw2, r, 4)
-            grid.addWidget(uw, r, 5)
             _crow = {
                 "kind": conn[0], "key1": conn[1], "key2": conn[2],
                 "key3": conn[3], "w1": cw1, "w2": cw2, "w3": uw,
+                # [串口行波特率回退 2026-12-07] 口不在「串口设置」区时
+                # w2 指到它；GET 回显的该行波特率也落在它上面兜底。
+                "bfallback": cw2 if conn[0] == "serial" else None,
                 "label": label}
+            if conn[0] == "serial":
+                # [改口即换速 2026-12-07] 用户改选串口号 → 该行的波特率
+                # （w2）立刻跟到新口在「串口设置」区的下拉上（应用时按它
+                # 取 vfdBaudrate 等键，波特率自动跟新口走）。
+                cw1.currentIndexChanged.connect(
+                    lambda _ix, _r=_crow: self._on_device_port_changed(_r))
+                grid.addWidget(cw1, r, 3)
+                grid.addWidget(uw, r, 4)
+            else:
+                grid.addWidget(cw1, r, 3)
+                grid.addWidget(cw2, r, 4)
             if conn[0] == "tcp":
                 cw1.editingFinished.connect(
                     lambda _r=_crow: self._check_conn_host(_r))
@@ -10911,6 +11166,7 @@ class RemoteSettingsPage(Page):
 
         card_analog = Card("模拟量与显示")
         card_analog.add(section_title("压差来源与模拟量通道"))
+        _t14_mark('串口设置')
         # [2026-12-03 重排] 「无独立周期的设备开关」四行（电动球阀组/进水泵/
         # 按钮组/相机）与「智能执行器逐台启停」独立小节、全组「轮询周期」
         # 单行均已下架：智能执行器逐台行并入上面的主表（动态渲染）；四个
@@ -11126,6 +11382,20 @@ class RemoteSettingsPage(Page):
             proto.CFGK_TEMPHUM_TEMP_HIGH_C_LIMIT_MAX, 1, 0.5,
             proto.TEMPHUM_TEMP_HIGH_C_DEF,
             "电箱温度渐变上限（℃）：读数≥它显示红色")
+        # [浊度仪水温渐变 2026-12-09 用户「用自己的，新增下」] 水温是浊度仪
+        # 随帧带的温度（不是模拟量通道）⇒ 渐变范围**单独一档**（两台共用，
+        # 同一张表带的温度同一工艺），不借电箱温度的配置。恒渐变（无逐项
+        # 开关——用户没要关）。
+        self._turb_temp_range_min = self._new_display_range_spin(
+            proto.CFGK_TURB_TEMP_RANGE_MIN_LIMIT,
+            proto.CFGK_TURB_TEMP_RANGE_MAX_LIMIT, 1, 0.5,
+            proto.TURB_TEMP_RANGE_MIN_DEF,
+            "浊度仪水温渐变下限（℃）：读数≤它显示蓝色")
+        self._turb_temp_range_max = self._new_display_range_spin(
+            proto.CFGK_TURB_TEMP_RANGE_MIN_LIMIT,
+            proto.CFGK_TURB_TEMP_RANGE_MAX_LIMIT, 1, 0.5,
+            proto.TURB_TEMP_RANGE_MAX_DEF,
+            "浊度仪水温渐变上限（℃）：读数≥它显示红色")
         # [电机转速渐变 2026-11-24 用户追加] 缺省 0~铭牌额定 1440rpm。
         self._vfd_speed_range_min = self._new_display_range_spin(
             proto.CFGK_VFD_SPEED_RANGE_MIN_LIMIT,
@@ -11181,6 +11451,10 @@ class RemoteSettingsPage(Page):
         card_analog.add(_range_line("出水浊度仪", self._turb2_grad_chk,
                               self._turb2_range_min,
                               self._turb2_range_max, "NTU"))
+        # [浊度仪水温行 2026-12-09] 恒渐变无逐项开关 ⇒ 行不带「启用」勾选。
+        card_analog.add(wrap_row([
+            QLabel("浊度仪水温"), self._turb_temp_range_min,
+            QLabel("~"), self._turb_temp_range_max, QLabel("℃")]))
         card_analog.add(_range_line("电箱温度", self._th_temp_grad_chk,
                               self._th_temp_range_min,
                               self._th_temp_range_max, "℃"))
@@ -11215,6 +11489,7 @@ class RemoteSettingsPage(Page):
         card_analog.body.addLayout(row_analog)
         self.root.addWidget(card_analog)
 
+        _t14_mark('模拟量卡')
         # ---- 运行保护（2026-11-15 用户定案）----
         #
         # [这一节是什么] 进水泵开着、流量计却一直报"空管" ⇒ 水路没通（或
@@ -11539,6 +11814,7 @@ class RemoteSettingsPage(Page):
         _dg_body.addLayout(_dg_grid)
         card_dev.add(_dg_panel)
 
+        _t14_mark('运行保护')
         # ---- 智能执行器（smart_valves 节；2026-12-03 故障报警补齐）----
         #
         # [并入运行保护卡 2026-12-03 用户口径「智能执行器设置归并到运行
@@ -11584,6 +11860,7 @@ class RemoteSettingsPage(Page):
         # 的应用按钮（拆卡后没有单一运行保护按钮了）。
         self._protect_apply = self._protect_dev_apply
 
+        _t14_mark('智能执行器+掉线保护')
         # ---- 相机（2026-11-19 新增）----
         #
         # [这一节做什么] 配一路网络相机：**服务端**自己去拉 RTSP、解码、
@@ -11762,6 +12039,7 @@ class RemoteSettingsPage(Page):
         card_cam.body.addLayout(row_cam)
         self.root.addWidget(card_cam)
 
+        _t14_mark('相机')
         # ---- 变频器参数（0x011B 读真实值 / 写 / 写后回读刷新）----
         #
         # [这一节做什么] 远程读/改变频器（搅拌泵驱动器）的功能码参数
@@ -11892,6 +12170,7 @@ class RemoteSettingsPage(Page):
         card_dfp.body.addLayout(row_dfp2)
         self.root.addWidget(card_dfp)
 
+        _t14_mark('变频器/加药参数')
         # ---- 数据存储（SQLite 历史库；需 root）----
         card4 = Card("数据存储（SQLite：历史/日志/报警）")
         self._storage_enable = QCheckBox("启用落盘")
@@ -11975,7 +12254,6 @@ class RemoteSettingsPage(Page):
         limit_row.addWidget(limit_wrap, 1)
         card4.body.addLayout(limit_row)
 
-
         #: 策略说明（选中项变化时更新，避免下拉文字被截断看不懂）。
         self._storage_policy_hint = QLabel("")
         self._storage_policy_hint.setWordWrap(True)
@@ -12010,6 +12288,7 @@ class RemoteSettingsPage(Page):
         card4.body.addLayout(row4)
         self.root.addWidget(card4)
 
+        _t14_mark('数据存储')
         # ---- 登录策略（账号；与 C 客户端同键同义，2026-11-08）----
         #
         # [为什么要有这块] 服务端登录策略（匿名/同账并发/会话上限）原先只能
@@ -12057,16 +12336,36 @@ class RemoteSettingsPage(Page):
         # 从 self.root 扫 Card（短标题去括号）⇒ 以后加卡自动进目录。
         # [窄页隐藏] 页宽 < TOC_MIN_PAGE_W 时整个目录隐藏（紧凑/手机档
         # 卡片优先）；宽窄切换由 resizeEvent/showEvent 实时处理。
+        # [TOC 挪回构造期 2026-12-09 用户「所有界面启动画面加载完，
+        # 第一次点击远端设置还卡」] 页内目录 ~6.5s 是首次点击卡顿的
+        # 真凶（此前为治启动动画冻结挪到 on_enter 懒建）。现启动画面
+        # 已是「同步建完全部页才收」架构，构造期直接建掉 TOC，进主界面
+        # 后点本页不再付 6.5s。_ensure_toc 保留为幂等兜底。
+        self._settings_toc = None
+        self._toc_built = False
+        self._ensure_toc()
+
+        _t14_mark("页内目录+收尾")
+    def _ensure_toc(self):
+        """懒建页内卡片目录（首次进入本页时；构造期不再付 ~6.5s）。"""
+        if getattr(self, "_toc_built", False):
+            return
+        self._toc_built = True
         self._settings_toc = SettingsToc(
             self, self.content, self.scroll,
             SettingsToc.scan_cards(self.root), REMOTE_GROUPS,
             min_width=self.TOC_MIN_PAGE_W)
 
     def on_enter(self):
+        self._ensure_toc()
         # 切到本页拉一次配置快照（回显服务端当前值；连接建立后才有意义）。
         self._fetch_config(silent=True)
         # [2026-11-18] 变频器参数：进页静默读一次真实值（读=登录即可）。
         self._fetch_vfd_params()
+        # [加药流量计参数卡 2026-12-07] 下次进页重试一次回读：页面是单例，
+        # 上一拍 _done/_error 置位的 _dfp_fetched 会一直挡住 refresh 的兜底。
+        # 进页重置 → 首次回读失败/超时后离开再进页能重新拉一次真值。
+        self._dfp_fetched = False
 
     def _set_mode(self, mode):
         if not self.ctx.bridge.can(proto.PERM_MODE_SWITCH):
@@ -12289,13 +12588,16 @@ class RemoteSettingsPage(Page):
         # stirSwitchPolicy/inletSwitchPolicy），模式块不再有这两行。
         # ---- 调节阀控制（2026-12-05 用户口径）----
         # 两台调节阀各自可配「固定开合度」或「流量闭环（PID）」：
-        #   · 进水调节阀：闭环量 = 滤速（瞬时流量 ÷ 过滤面积，m/h）
+        #   · 进水调节阀：闭环量 = 主流量计瞬时流量（m³/h）
+        #     （2026-12-07 订正：稳定的是瞬时流量，不除过滤面积——面积只
+        #     服务「滤速显示」，滤速=流量÷面积的显示换算项保留不动）
         #   · 加药调节阀：闭环量 = 加药流量计瞬时值（与快照同单位）
         # 未选中该阀时服务端把它关回（见 AutoController._step_regulators）。
         # [组件化 2026-12-05] 与循环实例卡共用 `_ValveControlEditor`。
-        _valve_ctl = _ValveControlEditor(
-            None, tune_fn=lambda _rid, _v: self._auto_tune_regulator(_rid, _v),
-            sync_fn=self._sync_valve_pid)
+        # [PID 全局化 2026-12-09] 模式块不再带 Kp/Ki/Kd/自动整定/同步 PID
+        # ——挪进本卡「调节阀 PID（全局）」区（PID 一份全局，模式只选
+        # 控制方式/固定开度/流量设定）。
+        _valve_ctl = _ValveControlEditor(None)
         lay.addWidget(_valve_ctl)
         vc_ui = _valve_ctl.vc
 
@@ -12323,7 +12625,10 @@ class RemoteSettingsPage(Page):
                 bool(blk["rst_stop"].isChecked()),
             proto.AUTO_MODE_RESET_VALVES_ON_ESTOP:
                 bool(blk["rst_estop"].isChecked()),
-            # [调节阀 2026-12-05] 两台调节阀的控制方式/开度/设定/PID。
+            # [调节阀 2026-12-05] 两台调节阀的控制方式/开度/设定。
+            # [PID 全局化 2026-12-09] 模式级 valveControl 瘦身为工艺参数
+            # 三键——Kp/Ki/Kd 统一走 auto 节顶层 valvePid（一份全局，
+            # 见 _auto_pid_values），不再逐模式各带一套。
             proto.AUTO_VC_KEY: {
                 _rid: {
                     proto.AUTO_VC_MODE:
@@ -12333,12 +12638,6 @@ class RemoteSettingsPage(Page):
                         float(blk["vc"][_rid]["open"].value()),
                     proto.AUTO_VC_FLOW_SET:
                         float(blk["vc"][_rid]["flow"].value()),
-                    proto.AUTO_VC_KP:
-                        float(blk["vc"][_rid]["kp"].value()),
-                    proto.AUTO_VC_KI:
-                        float(blk["vc"][_rid]["ki"].value()),
-                    proto.AUTO_VC_KD:
-                        float(blk["vc"][_rid]["kd"].value()),
                 } for _rid in proto.AUTO_VC_DEVICES},
 
         }
@@ -12359,29 +12658,10 @@ class RemoteSettingsPage(Page):
         if not bridge.can(proto.PERM_AUTO_CONTROL):
             self.ctx.set_status("权限不足：自动整定需要管理员账户")
             return
-        if rid == "inletValve":
-            # [面积前置 2026-12-06 用户实测失败] 进水阀闭环量是**滤速**
-            # （m/h）= 流量 ÷ 过滤面积；面积 0 时服务端无法整定。提前给出
-            # 可操作提示（状态栏会被宽窄裁字 ⇒ 再弹一次明确对话框）。
-            try:
-                _area = getattr(self.ctx.model, "filter_area_m2", None)
-            except Exception:                           # noqa: BLE001
-                _area = None
-            if _area is not None:
-                try:
-                    _area = float(_area)
-                except (TypeError, ValueError):
-                    _area = None
-            if _area is not None and _area <= 0.0:
-                QMessageBox.warning(
-                    self, "无法自动整定",
-                    "进水调节阀的流量闭环按「滤速（m/h）」整定，需要先设置"
-                    "过滤面积。\n\n请到「采集配置 → 滤速计算面积」填入实际"
-                    "过滤面积（m²），应用后再点「自动整定」。")
-                self.ctx.set_status(
-                    "进水调节阀整定失败：过滤面积未设置"
-                    "（请先在采集配置设置）")
-                return
+        # [随闭环改稳瞬时流量 2026-12-07] 进水阀闭环量改为**主流量计瞬时
+        # 流量（m³/h）**——不再要求过滤面积（面积只服务滤速显示），原
+        # 「面积 0 弹窗拦截」前置闸一并撤下；测量源是否可用由服务端判
+        # （fail-closed，err 原话经 _finish 显示）。
         btn = vc.get("tune")
         if btn is None or not btn.isEnabled():
             return
@@ -12451,70 +12731,6 @@ class RemoteSettingsPage(Page):
             on_error=lambda msg: _finish(False, {"err": msg}))
         timer.start()
 
-    def _sync_valve_pid(self, rid, kp, ki, kd):
-        """把一台调节阀的 PID **同步到所有模式与循环实例**（2026-12-06）。
-
-        [为什么] 进水/加药调节阀是同一台物理设备，PID 是设备特性；各模式
-        的流量设定/控制方式可以不同，但 Kp/Ki/Kd 不该逐模式各填一套。
-        [复制范围] 只复制 Kp/Ki/Kd，**不动**控制方式、固定开度、流量设定。
-        [循环实例] 实例若原本是空 valveControl（沿用模式级），先按它自己
-        模式级当前值补齐缺键，再覆盖 PID —— 否则实例卡打开时只看到
-        PID、控制方式/流量设定退回 proto 缺省（继承被静默改掉）。
-        所有改动仍由「应用自动配置」统一保存。
-        """
-        try:
-            kp, ki, kd = float(kp), float(ki), float(kd)
-        except (TypeError, ValueError):
-            return
-        n_modes = 0
-        for blk in getattr(self, "_auto_mode_blocks", ()):
-            ent = (blk.get("vc") or {}).get(rid)
-            if not isinstance(ent, dict):
-                continue
-            try:
-                ent["kp"].setValue(kp)
-                ent["ki"].setValue(ki)
-                ent["kd"].setValue(kd)
-            except (KeyError, AttributeError):
-                continue
-            n_modes += 1
-        n_inst = [0]
-
-        def _walk(data):
-            if not isinstance(data, dict):
-                return
-            mid = str(data.get(proto.AUTO_INST_MODE) or "")
-            if mid != proto.AUTO_INST_GROUP:
-                base = (self._auto_inherit_for(mid).get(proto.AUTO_VC_KEY)
-                        or {}).get(rid)
-                base = base if isinstance(base, dict) else {}
-                doc = data.get(proto.AUTO_VC_KEY)
-                if not isinstance(doc, dict):
-                    doc = {}
-                    data[proto.AUTO_VC_KEY] = doc
-                sub = doc.get(rid)
-                if not isinstance(sub, dict):
-                    sub = {}
-                    doc[rid] = sub
-                for key, val in base.items():
-                    sub.setdefault(key, val)
-                sub[proto.AUTO_VC_KP] = kp
-                sub[proto.AUTO_VC_KI] = ki
-                sub[proto.AUTO_VC_KD] = kd
-                n_inst[0] += 1
-            for child in (data.get(proto.AUTO_INST_CHILDREN) or []):
-                _walk(child)
-
-        for row in getattr(self, "_cycle_rows", ()):
-            _walk(row.get("data") or {})
-        if n_inst[0]:
-            self._cycle_mark_dirty()
-        name = dict(proto.AUTO_DEVICES).get(rid, rid)
-        self.ctx.set_status(
-            "%s PID 已同步：%d 个模式、%d 个循环实例（按「应用自动配置」保存）"
-            % (name, n_modes, n_inst[0]))
-
-
     def _auto_config_values(self):
         """把四个模式块 + 循环配置取齐成 auto 配置节载荷（**一次提交**）。
 
@@ -12561,10 +12777,29 @@ class RemoteSettingsPage(Page):
                 self._auto_lights["reset"]["off"].value(),
         }
         return {"modes": modes,
+                # [PID 全局化 2026-12-09] 两台调节阀的全局 PID（auto 节
+                # 顶层 valvePid={dev:{kp,ki,kd}}；与 modes 同批一次下发）。
+                proto.AUTO_PID_KEY: self._auto_pid_values(),
                 # [2026-11-25] 搅拌最高转速（auto 节顶层；服务端统一钳位）。
                 proto.AUTO_STIR_MAX_RPM: self._auto_stir_max.value(),
                 proto.CFG_AUTO_CYCLE: self._auto_cycle_values(),
                 proto.CFG_AUTO_LIGHTS: lights}
+
+    def _auto_pid_values(self):
+        """全局 PID 框当前值 → valvePid 节载荷（{dev:{kp,ki,kd}}，round 3 位）。
+
+        [PID 全局化 2026-12-09] PID 挪出模式级 ⇒ 这里是它唯一的出口；
+        与 _populate_auto 的 valvePid 回显同一套键（两端 proto 逐字同步）。
+        """
+        out = {}
+        for rid in proto.AUTO_VC_DEVICES:
+            w = self._auto_pid[rid]
+            out[rid] = {
+                proto.AUTO_VC_KP: round(float(w["kp"].value()), 3),
+                proto.AUTO_VC_KI: round(float(w["ki"].value()), 3),
+                proto.AUTO_VC_KD: round(float(w["kd"].value()), 3),
+            }
+        return out
 
     def _populate_auto(self, auto):
         """把 auto 配置节铺到四个模式块上（应答带哪些模式铺哪些）。
@@ -12609,8 +12844,10 @@ class RemoteSettingsPage(Page):
             blk["rst_estop"].setChecked(bool(
                 m.get(proto.AUTO_MODE_RESET_VALVES_ON_ESTOP,
                       proto.AUTO_MODE_RESET_VALVES_ON_ESTOP_DEF)))
-            # [调节阀 2026-12-05] 逐阀控制方式/开度/设定/PID 回显；
-            # 缺键（老服务端/局部应答）保持现值，不误改。
+            # [调节阀 2026-12-05] 逐阀控制方式/开度/设定回显；缺键（老
+            # 服务端/局部应答）保持现值，不误改。[PID 全局化 2026-12-09]
+            # kp/ki/kd 不再逐阀铺——应答残留的旧键随键表宽松忽略（PID 只
+            # 走全局 valvePid，见 modes 循环后的全局回显段）。
             _vc_doc = m.get(proto.AUTO_VC_KEY, {})
             if isinstance(_vc_doc, dict):
                 for _rid, _vw in blk.get("vc", {}).items():
@@ -12625,10 +12862,7 @@ class RemoteSettingsPage(Page):
                             _vw["mode"].setCurrentIndex(_mi)
                     for _key, _ctl in (
                             (proto.AUTO_VC_OPEN_PCT, _vw["open"]),
-                            (proto.AUTO_VC_FLOW_SET, _vw["flow"]),
-                            (proto.AUTO_VC_KP, _vw["kp"]),
-                            (proto.AUTO_VC_KI, _vw["ki"]),
-                            (proto.AUTO_VC_KD, _vw["kd"])):
+                            (proto.AUTO_VC_FLOW_SET, _vw["flow"])):
                         if _key in _sub:
                             try:
                                 _ctl.setValue(float(_sub.get(_key)))
@@ -12638,6 +12872,24 @@ class RemoteSettingsPage(Page):
             # [换相策略键已删 2026-11-26] 应答 modes 里若残留这两个旧键
             # （老服务端或过渡期数据）⇒ 忽略不铺——单模式已不再有策略下拉，
             # 策略归循环实例。
+        # [PID 全局化 2026-12-09] 应答带 valvePid 才铺全局框（逐键：缺的
+        # 键保持当前值）；缺键（老服务端/局部应答）整段跳过，不误改（A4
+        # 纪律）。越界值由 QDoubleSpinBox 量程钳位（与服务端
+        # clamp_valve_pid 同界）。
+        _pid_doc = auto.get(proto.AUTO_PID_KEY)
+        if isinstance(_pid_doc, dict):
+            for _rid, _pw in getattr(self, "_auto_pid", {}).items():
+                _psub = _pid_doc.get(_rid)
+                if not isinstance(_psub, dict):
+                    continue
+                for _pkey in (proto.AUTO_VC_KP, proto.AUTO_VC_KI,
+                              proto.AUTO_VC_KD):
+                    if _pkey not in _psub:
+                        continue
+                    try:
+                        _pw[_pkey].setValue(float(_psub.get(_pkey)))
+                    except (TypeError, ValueError):
+                        pass
         # [按钮灯闪烁 2026-11-24] 只在应答确实带 lights 时铺（缺键=老服务端
         # ⇒ 保持控件缺省，不静默改用户的灯参数）。**逐键判在**：局部/旧版
         # 应答只带其中几个键时，缺的那个键保持当前值（不按缺省值误改用户
@@ -12748,6 +13000,10 @@ class RemoteSettingsPage(Page):
         不显隐改结构）⇒ 行高只由数据类型决定，运行期不会跳动。
         """
         row = QWidget()
+        # [出生号 2026-12-07] 见 __init__ 的 _cycle_row_gen 注释：行集合
+        # 指纹用出生号不用 id()，防旧行包装器被 GC 后地址复用撞号漏重排。
+        self._cycle_row_gen = getattr(self, "_cycle_row_gen", 0) + 1
+        row._cycle_gen = self._cycle_row_gen
         h = QHBoxLayout(row)
         h.setContentsMargins(0, 0, 0, 0)
         h.setSpacing(8)
@@ -12868,6 +13124,13 @@ class RemoteSettingsPage(Page):
 
         [排序不碰 setParent] takeAt（从布局摘）+ addWidget（按新顺序重挂）
         ——父控件不变 ⇒ 不隐藏 ⇒ 不丢焦点（2026-11-19 板端键盘自灭实锅）。
+
+        [结构早退 2026-12-07] refresh 每 200ms 一拍都会走到这里：行集合
+        （id/顺序）与权限/只读态都没变时，takeAt/addWidget 全量重排是
+        纯无谓功 —— 结构 key 同值就跳过重排，只刷真正会变的文本
+        （序号/标题/摘要恒刷，互斥对 enabled 同值早退兜住 QSS 重抛）。
+        行按钮的可用性（含首行不上移/末行不下移的边界，A8f3c 口径）**只
+        由这里算**，故 key 里必须含权限与只读态——变化时全量重算。
         """
         for w in self._cycle_rows:
             if not w.get("head_h"):
@@ -12875,52 +13138,73 @@ class RemoteSettingsPage(Page):
                     w["head_h"] = int(w["settings"].sizeHint().height())
                 except Exception:                               # noqa: BLE001
                     w["head_h"] = 0
-        layout = self._cycle_list_layout
-        while layout.count():
-            layout.takeAt(0)
         can_cfg = getattr(self, "_cycle_can_cfg", True)
         editable = can_cfg and not self._cycle_readonly
         n = len(self._cycle_rows)
+        # [结构 key] 行出生号顺序（重建/增删/移位都会变）+ 权限 + 只读。
+        # 行 data 是 dict 且保存时**整体替换**（_apply_cycle_dialog），文本
+        # 由下面的 _cycle_retitle/_cycle_apply_summary 恒刷，不进 key。
+        _sk = ([getattr(w["row"], "_cycle_gen", 0)
+                for w in self._cycle_rows], editable)
+        if getattr(self, "_cycle_render_key", None) == _sk:
+            layout = None
+        else:
+            self._cycle_render_key = _sk
+            layout = self._cycle_list_layout
+            while layout.count():
+                layout.takeAt(0)
         for idx, w in enumerate(self._cycle_rows):
-            w["row"].setMinimumHeight(self._cycle_row_min_h(w))
-            layout.addWidget(w["row"])
-            # [动态加的行要显式 show] 页面已显示后再 addWidget 的行，要等
-            # 布局激活（事件循环一圈）才可见 ⇒ 趁下一拍没到，行是"白屏"。
-            # 这里显式 show()（对已可见的行是幂等；不碰 setParent——那是
-            # 会隐藏控件、丢焦点的禁手，见 A8f7）。
-            w["row"].show()
+            if layout is not None:
+                w["row"].setMinimumHeight(self._cycle_row_min_h(w))
+                layout.addWidget(w["row"])
+                # [动态加的行要显式 show] 页面已显示后再 addWidget 的行，要等
+                # 布局激活（事件循环一圈）才可见 ⇒ 趁下一拍没到，行是"白屏"。
+                # 这里显式 show()（对已可见的行是幂等；不碰 setParent——那是
+                # 会隐藏控件、丢焦点的禁手，见 A8f7）。
+                w["row"].show()
             w["order"].setText("%d" % (idx + 1))
             # [组合摘要] 组行「N 个模式 × M 遍」；单模式行清空（高度 0）。
             self._cycle_apply_summary(w)
             # [边界禁用] 首行不能上移、末行不能下移（禁用态本地 QSS 可辨）；
             # 只读/无权限时全部收灰。可用性**只**在这里算（refresh 的权限闸
             # 只写 _cycle_can_cfg，避免把边界状态抹平——A8f3c 既有口径）。
-            w["up"].setEnabled(editable and idx > 0)
-            w["down"].setEnabled(editable and idx < n - 1)
-            w["settings"].setEnabled(editable)
-            w["del"].setEnabled(editable)
+            # [enabled 同值早退] setEnabled(True) 在 Qt 里会连带重算/
+            # 重抛样式 —— 稳态每拍都设会引入无谓 repolish；先比对再写。
+            w["up"]._cycle_want = bool(editable and idx > 0)
+            w["down"]._cycle_want = bool(editable and idx < n - 1)
+            w["settings"]._cycle_want = editable
+            w["del"]._cycle_want = editable
+            for _b in ("up", "down", "settings", "del"):
+                _btn = w[_b]
+                if bool(_btn.isEnabled()) != _btn._cycle_want:
+                    _btn.setEnabled(_btn._cycle_want)
         self._cycle_retitle()
         # ---- 添加区 ----
         at_max = n >= proto.AUTO_CYCLE_INSTANCES_MAX
-        self._cycle_add_btn.setEnabled(editable and not at_max)
-        self._cycle_add_combo.setEnabled(editable and not at_max)
+        _add_want = bool(editable and not at_max)
+        if bool(self._cycle_add_btn.isEnabled()) != _add_want:
+            self._cycle_add_btn.setEnabled(_add_want)
+        if bool(self._cycle_add_combo.isEnabled()) != _add_want:
+            self._cycle_add_combo.setEnabled(_add_want)
         # [总循环次数 2026-11-27] 同款闸：只读（老服务端）/无管理权限 ⇒ 灰。
         if getattr(self, "_cycle_top_repeat", None) is not None:
-            self._cycle_top_repeat.setEnabled(editable)
+            if bool(self._cycle_top_repeat.isEnabled()) != editable:
+                self._cycle_top_repeat.setEnabled(editable)
         # [达上限给 tooltip] 置灰按钮放哪了/为什么灰，靠 tooltip 说明。
-        self._cycle_add_btn.setToolTip(
-            "最多 %d 个实例" % proto.AUTO_CYCLE_INSTANCES_MAX
-            if at_max else
-            "把下拉选中的项作为新实例追加到循环末尾"
-            "（选「组合」会先弹组合设置卡，确定后才加入）")
+        _add_tip = ("最多 %d 个实例" % proto.AUTO_CYCLE_INSTANCES_MAX
+                    if at_max else
+                    "把下拉选中的项作为新实例追加到循环末尾"
+                    "（选「组合」会先弹组合设置卡，确定后才加入）")
+        if self._cycle_add_btn.toolTip() != _add_tip:
+            self._cycle_add_btn.setToolTip(_add_tip)
         if self._cycle_readonly:
-            self._cycle_ro_hint.setText(
-                "当前服务端不支持循环实例（按旧配置只读显示）")
+            _ro_text = "当前服务端不支持循环实例（按旧配置只读显示）"
         elif at_max:
-            self._cycle_ro_hint.setText(
-                "最多 %d 个实例" % proto.AUTO_CYCLE_INSTANCES_MAX)
+            _ro_text = "最多 %d 个实例" % proto.AUTO_CYCLE_INSTANCES_MAX
         else:
-            self._cycle_ro_hint.setText("")
+            _ro_text = ""
+        if self._cycle_ro_hint.text() != _ro_text:
+            self._cycle_ro_hint.setText(_ro_text)
 
     def _auto_inherit_for(self, mode_id):
         """单模式块的当前 UI 值（新增实例/组内子模式时继承用；找不到 ⇒ {}）。
@@ -12989,9 +13273,7 @@ class RemoteSettingsPage(Page):
         dlg = CycleGroupDialog(
             d, stir_max=self._auto_stir_max.value(), parent=self,
             title=d[proto.AUTO_INST_TITLE], depth=1,
-            inherit_fn=self._auto_inherit_for,
-            tune_fn=self._auto_tune_regulator,
-            sync_fn=self._sync_valve_pid)
+            inherit_fn=self._auto_inherit_for)
         if dlg.overlay_exec():
             self._cycle_rows.append(self._build_cycle_row(dlg.values()))
             self._cycle_renumber()
@@ -13047,17 +13329,13 @@ class RemoteSettingsPage(Page):
             dlg = CycleGroupDialog(
                 w["data"], stir_max=self._auto_stir_max.value(), parent=self,
                 title=w["name"].text(), depth=1,
-                inherit_fn=self._auto_inherit_for,
-                tune_fn=self._auto_tune_regulator,
-                sync_fn=self._sync_valve_pid)
+                inherit_fn=self._auto_inherit_for)
         else:
             _inh = self._auto_inherit_for(mid)
             dlg = CycleInstanceDialog(
                 _cycle_data_with_vc(w["data"], _inh.get(proto.AUTO_VC_KEY)),
                 stir_max=self._auto_stir_max.value(), parent=self,
-                title=w["name"].text(),
-                tune_fn=self._auto_tune_regulator,
-                sync_fn=self._sync_valve_pid)
+                title=w["name"].text())
         if dlg.overlay_exec():
             self._apply_cycle_dialog(w, dlg)
 
@@ -13207,13 +13485,28 @@ class RemoteSettingsPage(Page):
         if isinstance(insts, (list, tuple)):
             # [新服务端] 先记 server_keys 再铺（铺途中不取值）。
             self._cycle_server_keys.add(proto.CFG_AUTO_CYCLE_INSTANCES)
-            self._cycle_rebuild([_coerce_cycle_instance(x)
-                                 for x in insts if isinstance(x, dict)])
+            new_insts = [_coerce_cycle_instance(x)
+                         for x in insts if isinstance(x, dict)]
+            # [默认名先于比较 2026-12-09] 行里存的是**已补默认名**的数据；
+            # 新列表同样先补名再比较，否则标题键永远对不上 ⇒ 跳过永不生效。
+            # [没变就跳过 2026-12-09] 每次进页都 deleteLater 整树重建实例行
+            # 是进页阻塞的大头（同文档跳过漏掉的局部应答由此兜底）。
+            _inst_assign_titles(new_insts)
+            if [dict(w["data"]) for w in self._cycle_rows] == new_insts:
+                self._set_cycle_readonly(False)
+                self._cycle_set_dirty(False)
+                return
+            self._cycle_rebuild(new_insts)
             self._set_cycle_readonly(False)
             self._cycle_set_dirty(False)
             return
         # ---- 老服务端：旧键派生只读显示 ----
-        self._cycle_rebuild(self._instances_from_legacy_cycle(cycle))
+        new_insts = self._instances_from_legacy_cycle(cycle)
+        # [没变就跳过 2026-12-09] 同上；派生视图对同一份旧键是确定性的。
+        _inst_assign_titles(new_insts)
+        if [dict(w["data"]) for w in self._cycle_rows] == new_insts:
+            return
+        self._cycle_rebuild(new_insts)
         self._set_cycle_readonly(True)
         self._cycle_set_dirty(False)
 
@@ -13334,6 +13627,14 @@ class RemoteSettingsPage(Page):
         currentData() 为 None，应用时会被迫回缺省通道）。
         """
         n = max(1, int(self._analog_channels))
+        # [没变就跳过 2026-12-09] 路数与四路当前选中值都没变 ⇒ 条目与选中
+        # 完全相同，clear+重加一遍纯属白干（进页阻塞的组成部分之一）。
+        _combos = (self._analog_press_ch, self._analog_temp_ch,
+                   self._press1_ch, self._press2_ch)
+        _sig = (n, tuple(c.currentData() for c in _combos))
+        if _sig == getattr(self, "_analog_ch_sig", None):
+            return
+        self._analog_ch_sig = _sig
         self._analog_ch_rebuilding = True
         try:
             for combo in (self._analog_press_ch, self._analog_temp_ch,
@@ -13440,30 +13741,46 @@ class RemoteSettingsPage(Page):
         return sb
 
     def _fit_collect_conn_widths(self):
-        """按页宽收放连接列（2026-12-04）。
+        """按页宽收放连接列（2026-12-04 建；2026-12-07 改 5 列）。
 
-        [为什么必须] 采集卡 3→5→6 列后，窄页（测试口径页宽 640）下内容
+        [为什么必须] 采集卡 3→5→6→5 列后，窄页（测试口径页宽 640）下内容
         最小宽超视口 ⇒ 出横向滚动条（A6s 实锅：内容 642 vs 视口 626）。
-        宽页：串口/IP 130、波特率/端口 110、站号 56；窄页：**整列隐藏
-        站号**（控件与表头一起藏，QGridLayout 对隐藏项不占位）并把两列
-        最小宽收到 96/84 —— 窄窗下仍能改串口/速率，站号在宽窗（板端
-        1280/桌面正常尺寸）里改。智能执行器动态行同款处理。
-        [阈值 700 2026-12-04] 640 页面放不下第 6 列（626 + 56 > 626）；
-        700 页放下 96/84 两列 + 56 站号（≈682）还有余量 ⇒ 只在**极窄**
-        窗口隐藏，1100 宽窗口（页宽 ~860）站号照常可见。
+        [2026-12-07 5 列预算] 波特率上收「串口设置」区后设备行只剩
+        串口/IP + 站号/端口两格：宽页 串口/IP 130、站号/端口 110、站号 56；
+        窄页：**整列隐藏站号**（串口行的站号框与表头一起藏，QGridLayout
+        对隐藏项不占位；TCP 行的端口框**照常显示**——端口是 TCP 行的第
+        二格，不能藏）并把两列最小宽收到 96/84。串口设置区行同口径收放
+        （口名标签自适应 + 波特率下拉 84/110）。
+        [阈值 700 2026-12-04] 640 页面放不下站号；700 页放下 96/84 两列 +
+        56 站号（≈682）还有余量 → 只在**极窄**窗口隐藏，1100 宽窗口
+        （页宽 ~860）站号照常可见。
         """
         narrow = self.width() < 900          # 两列连接控件收小
-        tiny = self.width() < 700            # 站号列整列隐藏
-        m1 = 96 if narrow else 130
+        tiny = self.width() < 700            # 485 站号框整列隐藏
+        # [2026-12-07 板端下拉裁字] 串口列至少容得下 Linux 口名
+        # "/dev/ttyS9"（11 字符）——按**当前字体实测**，只在**宽窗**抬高：
+        # 板端 1.5x 缩放下 COM17 短名首 show 定宽、后填 /dev/ttyS* 被裁。
+        # [A6s 优先 2026-12-07] 窄窗保持 96 不实测——A6s 锁「窄窗不出横
+        # 滚条」（内容最小宽 ≤ 视口），9 行设备每行抬十几像素就超 626 视
+        # 口（实测 717>626）；窄窗裁字靠 tooltip 兜底，纪律优先。
+        m1 = 96 if narrow else max(
+            130, QFontMetrics(self.font()).width("/dev/ttyS9") + 40)
         m2 = 84 if narrow else 110
         head = getattr(self, "_collect_conn_head", None)
         if head is not None:
             head.setVisible(not tiny)
         for _row in self._collect_conn_rows:
             _row["w1"].setMinimumWidth(m1)
+            # 串口行的 w2 = 生效波特率下拉（串口设置区的共享下拉或行内
+            # 回退下拉）——最小宽跟着收放；TCP 行的 w2 = 端口框。
             _row["w2"].setMinimumWidth(m2)
             if _row.get("key3"):
                 _row["w3"].setVisible(not tiny)
+        # 串口设置区：口下拉 + 波特率下拉按 narrow/tiny 收放（没设备行的
+        # 手动口收不到上面的行循环 → 这里兜住）；移除钮跟内容，不设最小宽。
+        for _e in self._serial_baud_rows:
+            _e["portcombo"].setMinimumWidth(m1)
+            _e["combo"].setMinimumWidth(m2)
         for _row in self._sv_collect_rows:
             _row[3].setMinimumWidth(m1)
             _row[4].setMinimumWidth(m2)
@@ -13483,18 +13800,39 @@ class RemoteSettingsPage(Page):
         """
         from PyQt5.QtWidgets import QLineEdit
         try:
+            # [定宽文本口径 2026-12-07 主题矩阵收口] 候选取「量程最宽值」
+            # 与 fit_spin_width 同源；但模拟量这六只框**不能**按绝对量程
+            # 量——A11l（宽窗 1366 四块同行）的行预算是按现候选实拍的，
+            # 换成 "-10.00"/"100.00"（各 +12px×3 只）就把压差计行顶折行
+            # （实测 A11l/A11n 变红）。→ 只有**零增长**的两只换成量程
+            # 真值：温度上限量程 500.0（"999.9" 是按旧量程量的、比量程
+            # 还宽 → 白占 0px 但口径不对）；电机超温上限 200.0（"200.0 ℃"
+            # 与 "199.9 ℃" 等宽）。压力低/高与温度下限保留 "-9.99"/
+            # "99.99"/"-99.9"（A11l 预算口径）：推到量程角点
+            # （100.00 MPa / -100.0 ℃）时墨迹 +12px 会裁尾——现实量程
+            # （MPa 常见 0.5~2.5）到不了那个角点，先保 A11l 的同行承诺，
+            # 要收这个角点得连 A11l 的行预算一起重排（另案）。
             for sb, txt in ((self._analog_press_low, "-9.99"),
                             (self._analog_press_high, "99.99"),
                             (self._analog_temp_low, "-99.9"),
-                            (self._analog_temp_high, "999.9"),
+                            (self._analog_temp_high, "500.0"),
                             # [压力1/2 2026-11-23] 与压差量程框同区间 ⇒
                             # 同一套定宽文本（"-9.99" / "99.99"）。
                             (self._press1_low, "-9.99"),
                             (self._press1_high, "99.99"),
                             (self._press2_low, "-9.99"),
                             (self._press2_high, "99.99"),
-                            (self._protect_motor_limit, "199.9 ℃")):
+                            (self._protect_motor_limit, "200.0 ℃")):
                 le = sb.findChild(QLineEdit)
+                # [先 polish 再量 2026-12-06 主题矩阵实证] 主题切换
+                # （apply_theme 换 QSS）后行编辑的字体要 polish 才换成
+                # 新 QSS 字号；不 polish 就 fontMetrics 拿到的是 app 缺省
+                # 小字（实测 "999.9" advance 39px vs 真字体 53px）→ 定宽
+                # 159 比真需要的 173 少 14px → 「100.0」墨迹 51 裁成 43。
+                try:
+                    (le or sb).ensurePolished()
+                except RuntimeError:                 # 已析构
+                    pass
                 fm = (le or sb).fontMetrics()
                 # [padding 40px×2 是主题 QSS 的按钮区] theme.py 的
                 # QSpinBox 规则 "padding: 4px 40px" —— 两侧各 40px 顶开
@@ -13511,6 +13849,185 @@ class RemoteSettingsPage(Page):
                 sb.setMaximumWidth(w)
         except (AttributeError, RuntimeError):       # noqa: BLE001
             pass                                     # 页面还没建全/已析构
+
+    def _fit_auto_cfg_spin_widths(self):
+        """自动配置卡的微调框按「最宽候选文本」实测定宽（不裁字）。
+
+        [为什么 2026-12-06 主题矩阵] QSpinBox 的 minimumSizeHint 不按
+        suffix / specialValueText 估宽 →
+        ① 三个模式块的「搅拌电机」框的行编辑只有 85px，装不下
+           「1440 rpm」的墨迹 92px → 真裁字（显示成 "1440 rpr"，5 套
+           主题恒红、真平台同样裁；量程上限 = 缺省 = 1440 → 最宽值+
+           后缀就是当前文本）；
+        ② 「总循环次数」框的 specialValueText「一直循环」墨迹 84px 而行
+           编辑只有 68px → 掉首字显示成「直循环」。
+        同卡加速度框 2026-11-25 已按实拍定宽（accel.setMinimumWidth(180)），
+        这两处漏了同款处理。口径见 page_base.fit_spin_width（+120 = QSS
+        padding 40×2 + 步进钮；只加下限不钉上限，布局多余空间照常分）。
+
+        [「搅拌最高转速」（_auto_stir_max）也 fit 2026-12-06] 它同样被
+        主题矩阵判裁（框宽 201 时行编辑 85 < 墨迹 92 → "1440 rpr"；
+        之前漏 fit 是因为主题矩阵失败清单只打前 4 条，它排在后面被截掉
+        了）。它那行带着 **288px 提示标签**（「所有模式和手动调速都不
+        得超过此值」）→ 给提示 `setMinimumWidth(1)`：布局给不下全文时
+        让它缩（页面 ≥700 时空间 ≥348px，288 照样全显，不会真裁），
+        行最小宽降到 110+210+1+间距 —— A6s 窄页预算（626）与「不裁字」
+        （210）两个守卫同时满足。
+
+        [窄页重置 2026-12-06 A6s] `self.width() < 700`（`_fits_applicable`
+        口径）时把定宽最小值**清回 0**（最小宽回到 minimumSizeHint 驱动
+        = HEAD 口径）——A6s 在已显示的页面上 resize 到 640 时靠
+        resizeEvent 走到这里；宽窗重写回定宽。定宽只在宽窗有意义，窄窗
+        的预算容不下「不裁字宽」，硬撑只会出横向滚动条。
+        """
+        _narrow = not self._fits_applicable()
+        for blk in getattr(self, "_auto_mode_blocks", []) or []:
+            _sb = blk.get("rpm")
+            if _sb is None:
+                continue
+            if _narrow:
+                _sb.setMinimumWidth(0)
+            else:
+                fit_spin_width(_sb)
+        _sm = getattr(self, "_auto_stir_max", None)
+        if _sm is not None:
+            if _narrow:
+                _sm.setMinimumWidth(0)
+            else:
+                fit_spin_width(_sm)
+        _cr = getattr(self, "_cycle_top_repeat", None)
+        if _cr is not None:
+            if _narrow:
+                _cr.setMinimumWidth(0)
+            else:
+                fit_spin_width(_cr)
+
+    def _fits_applicable(self):
+        """窄页不做任何定宽加成（A6s 与「不裁字」两个守卫的分工界线）。
+
+        [为什么 2026-12-06] 定宽加成把相关卡的最小宽抬到 ~630（含页
+        边距）：窄页的内容预算只有 ~626px（总回归 A6s 的页宽 640 实测
+        702 > 626 → 横向滚动条）；而「不裁字」守卫（主题矩阵）的页宽
+        实测 **890**（窗口 1100 − 导航列）→ 630 放得下，定宽必须生效。
+        分界取 **700**：主题矩阵的 890 在界内照常 fit；A6s 的 640 在界
+        外重置（页宽 640~700 一档预算 <630，重置）。**页宽 ≠ 窗口宽**
+        （页面在导航列右侧的容器里）⇒ 判据必须读 `self.width()`。
+        """
+        return self.width() >= 700
+
+    def _fit_display_range_spin_widths(self):
+        """显示渐变卡的范围框按「量程最宽值」实测定宽（不裁字）。
+
+        [为什么 2026-12-06 主题矩阵] 渐变范围框（浊度×2/电箱温度/电机
+        转速/电机温度的上下限共 10 个）不带后缀，minimumSizeHint 按
+        量程数字用**估宽字体**算 →「电机温度」上限框显示「100.0」时行
+        编辑只有 43px（墨迹 51px）→ 尾数被裁（5 套主题恒红、真平台同样
+        裁）。口径见 page_base.fit_spin_width（度量对象=框内行编辑的
+        生效字体；只加下限不钉上限 → WrapRow 布局多余空间照常分）。
+        窄页重置回 hint 驱动（见 _fit_auto_cfg_spin_widths 的窄页重置注）。
+        """
+        _narrow = not self._fits_applicable()
+        for _name in ("_turb1_range_min", "_turb1_range_max",
+                      "_turb2_range_min", "_turb2_range_max",
+                      "_th_temp_range_min", "_th_temp_range_max",
+                      "_vfd_speed_range_min", "_vfd_speed_range_max",
+                      "_vfd_mtemp_range_min", "_vfd_mtemp_range_max"):
+            _sb = getattr(self, _name, None)
+            if _sb is None:
+                continue
+            if _narrow:
+                _sb.setMinimumWidth(0)
+            else:
+                fit_spin_width(_sb)
+
+    def _fit_misc_spin_widths(self):
+        """其余带单位/特殊值文本的微调框按「量程最宽候选」实测定宽。
+
+        [为什么 2026-12-07 主题矩阵收口] 2026-12-06 只按红清单 fit 了
+        自动配置卡（rpm/搅拌最高转速/「一直循环」）与显示渐变卡两族；
+        逐框盘点（离屏探针）发现同页还有一批**同类型**框仍裸靠
+        minimumSizeHint——它不按 suffix / specialValueText 估宽
+        （见 page_base.fit_spin_width 注），当前值恰好窄才没红：换一个
+        合法的更大值就裁字（例：入库周期 60000→3600000 ms、空管判定
+        5→3600 秒、容量上限 50→1048576 MB、画面宽度 704→4096 px）。
+        → 按控件类型一次收口（不只修红清单上的字面值）：
+            · 按钮灯闪烁 亮/灭 ms ×3 盏（`_auto_lights`）
+            · 采集配置 各设备轮询周期 ms（`_collect_rows`）
+            · 滤速计算面积 m²（specialValueText「未设置」）
+            · 运行保护 空管判定/报警去抖（specialValueText「关闭」
+              「立即上报」）+ 压差/压力1/压力2 kPa + 电箱超温 ℃
+              （电机超温 ℃ 已在 _fit_analog_spin_widths）
+            · 视频 重连间隔 秒 / 画面宽度 px / 画质（越大越清晰）
+            · 数据存储 入库周期 ms / 容量上限 MB（「不限」）
+            · 登录策略 会话上限 个（「不限」）
+            · 加药流量计 单价 元
+            · 变频器参数行 P1.0x 铭牌组（单位来自参数表，`_vfdp_rows`）
+            · 调节阀控制 固定开度 % / 流量设定（模式块共用
+              `_ValveControlEditor` 的 open/flow）
+            · 模式块加速度框（specialValueText「跟随变频器」，构造期
+              实拍 180 只贴着墨迹 105，一并按量程口径 fit）
+        [口径] 候选 = specialValueText、当前文本、量程最宽值 + 后缀，
+        度量对象 = 框内行编辑的生效字体（QSS 字号挂行编辑上；构造期
+        测宽必小 → 与另两族同款，靠 showEvent/resizeEvent/populate
+        三处钩子复核）。只加下限不钉上限，行内多余空间照常分。
+        [窄页重置] 与 _fit_auto_cfg_spin_widths 同一套 A6s 预算纪律：
+        页宽 < 700 时回**构造口径**（fit 只在宽窗有意义，硬撑只会把
+        640 页顶出横向滚动条）；构造期本来就给过下限的框
+        （加速度 180 / 容量上限 130 / 会话上限 120）重置到构造值，
+        不低于原设计。
+        [不带单位的框也要量（2026-12-07 探针实证）] minimumSizeHint 的
+        算式只含「全字体最宽**一个**字形 + 框件」，**不随数字位数长**
+        → 5~6 位量程的纯数字框照样裁：把全部框顶到量程上限再扫，实测
+        视频端口/校正脉冲「65535」行编辑 41/50 < 墨迹 58、加药系数
+        「65.535」55 < 63、调节阀 PID Kp/Ki/Kd「100.00」55/57 < 63
+        （PID 三框构造期 2026-12-05 实拍过 120，但当时按「5.00/1.00/
+        0.00」量，量程上限没人量）。→ 这几只一并按量程口径 fit。
+        唯一例外：采集连接列的 TCP 端口框（`_collect_conn_rows` 的
+        w2）已由 _fit_collect_conn_widths 按 5 列预算单独收放
+        （84~110，容得下「65535」墨迹 58）——这里不重复 fit，免得
+        顶翻那条窄页预算。
+        """
+        _narrow = not self._fits_applicable()
+
+        def _fit_one(sb, narrow_floor=0):
+            if sb is None:
+                return
+            try:
+                if _narrow:
+                    sb.setMinimumWidth(int(narrow_floor))
+                else:
+                    fit_spin_width(sb)
+            except RuntimeError:                 # 页面已析构
+                pass
+
+        for _cfg in (getattr(self, "_auto_lights", None) or {}).values():
+            _fit_one(_cfg.get("on"))
+            _fit_one(_cfg.get("off"))
+        for _row in getattr(self, "_collect_rows", None) or []:
+            if len(_row) > 3:
+                _fit_one(_row[3])
+        for _name in ("_collect_filter_area",
+                      "_protect_timeout", "_protect_fm_debounce",
+                      "_protect_press_limit", "_protect_press1_limit",
+                      "_protect_press2_limit", "_protect_box_limit",
+                      "_cam_reconnect_s", "_cam_width", "_cam_quality",
+                      "_cam_port", "_storage_sample", "_storage_max",
+                      "_login_max", "_dfp_price", "_dfp_coeff",
+                      "_dfp_pulse"):
+            _fit_one(getattr(self, _name, None),
+                     narrow_floor={"_storage_max": 130,
+                                   "_login_max": 120}.get(_name, 0))
+        for _vrow in getattr(self, "_vfdp_rows", None) or []:
+            _fit_one(_vrow.get("spin") if isinstance(_vrow, dict) else None)
+        for _blk in getattr(self, "_auto_mode_blocks", None) or []:
+            for _vc in (_blk.get("vc") or {}).values():
+                _fit_one(_vc.get("open"))
+                _fit_one(_vc.get("flow"))
+            _fit_one(_blk.get("accel"), narrow_floor=180)
+        # [PID 全局化 2026-12-09] 全局 PID 三框同款兜宽。
+        for _pw in (getattr(self, "_auto_pid", None) or {}).values():
+            for _k in ("kp", "ki", "kd"):
+                _fit_one(_pw.get(_k))
 
     def _fit_analog_combo_widths(self):
         """四路通道下拉：宽度按**最长条目实测**兜底（不写死像素）。
@@ -13573,6 +14090,9 @@ class RemoteSettingsPage(Page):
         self._fit_analog_spin_widths()
         self._fit_analog_combo_widths()
         self._fit_collect_conn_widths()
+        self._fit_auto_cfg_spin_widths()
+        self._fit_display_range_spin_widths()
+        self._fit_misc_spin_widths()
         toc = getattr(self, "_settings_toc", None)
         if toc is not None:
             toc.sync_visibility()
@@ -13582,6 +14102,13 @@ class RemoteSettingsPage(Page):
         Page.resizeEvent(self, ev)
         # [采集连接两列 2026-12-04] 窄页收小最小宽（否则 5 列出横滚）。
         self._fit_collect_conn_widths()
+        # [定宽加成随页宽收放 2026-12-06 A6s] A6s 在**已显示**的页面上
+        # resize（showEvent 不会再发）⇒ 定宽/重置必须挂这里才跟得上：
+        # 窄页把定宽最小值重置回 hint 驱动（内容最小宽回到 HEAD 的 626
+        # 预算内），宽页重新按量程最宽定宽（不裁字）。
+        self._fit_auto_cfg_spin_widths()
+        self._fit_display_range_spin_widths()
+        self._fit_misc_spin_widths()
         # 页宽过阈 ⇄ 目录显隐（窄页隐藏整个目录，宽页恢复）。
         toc = getattr(self, "_settings_toc", None)
         if toc is not None:
@@ -13638,26 +14165,334 @@ class RemoteSettingsPage(Page):
             self.ctx.set_status("%s：IP/主机名格式不合法（%s）"
                                 % (row["label"], text))
 
+    def _serial_baud_combo(self, port):
+        """「串口设置」区里某口的波特率下拉（口不在区里回 None）。"""
+        for _e in getattr(self, "_serial_baud_rows", None) or []:
+            if _e["port"] == port:
+                return _e["combo"]
+        return None
+
+    # ---- [v2 手动添加模式 2026-12-07] 串口设置区的行来源与增删 ----
+    def _serial_used_ports(self):
+        """设备行**实际引用**的口的并集（静态 serialPort 键 + 逐台口）。
+
+        [为什么按当前控件取] GET 回显把口铺到各行 w1 / 逐台 [3] 上——区行
+        就以这些「现值」为事实源；口还没回显过（空串）不算引用。
+        """
+        _used = []
+        for _row in self._collect_conn_rows:
+            if _row["kind"] != "serial":
+                continue
+            _p = _row["w1"].currentText().strip()
+            if _p and _p not in _used:
+                _used.append(_p)
+        for _row in self._sv_collect_rows:
+            _p = _row[3].currentText().strip()
+            if _p and _p not in _used:
+                _used.append(_p)
+        return _used
+
+    def _serial_ref_count(self, port):
+        """引用 port 的设备行数（静态 + 逐台）；0 = 可移除。"""
+        _n = 0
+        for _row in self._collect_conn_rows:
+            if (_row["kind"] == "serial"
+                    and _row["w1"].currentText().strip() == port):
+                _n += 1
+        for _row in self._sv_collect_rows:
+            if _row[3].currentText().strip() == port:
+                _n += 1
+        return _n
+
+    def _serial_addable_ports(self):
+        """服务端枚举的 serialPorts 里尚未添加的口（「+ 添加串口」候选）。"""
+        return [str(p) for p in (self._serial_port_choices or [])
+                if p and p not in [e["port"] for e in self._serial_baud_rows]]
+
+    def _serial_make_row(self, port, auto=False):
+        """造一行串口设置：口下拉 + 波特率下拉 + 移除钮。
+
+        口下拉候选 = 已添加口 ∪ 该口（GET 回显兜底）；被设备引用的口锁死
+        单选（换口会把该口下波特率错配到别的口）。波特率下拉先选 9600，
+        随后由 _refresh_serial_baud_values 按设备现值回填。
+        """
+        _pc = QComboBox()
+        _pc.setEditable(False)
+        _pc.setMinimumWidth(130)
+        _cands = [e["port"] for e in self._serial_baud_rows]
+        if port not in _cands:
+            _cands.append(port)
+        _pc.addItems(_cands)
+        _pc.setCurrentIndex(_pc.findText(port))
+        _pc._baud_combo = None          # 下方回填（_serial_sync_port_choices）
+        _cb = QComboBox()
+        _cb.setEditable(False)
+        _cb.setMinimumWidth(110)
+        for _b in proto.SERIAL_BAUD_CHOICES:
+            _cb.addItem(str(_b))
+        _cb.setCurrentIndex(_cb.findText("9600"))
+        _cb.setToolTip(
+            "该串口（= 该条 485 总线）的波特率（1200~921600）。\n"
+            "同口的所有设备行共用这个值；同口两种波特率会被服务端"
+            "整包拒绝。")
+        _pc._baud_combo = _cb
+        _rm = QPushButton("移除")
+        _rm.setToolTip("移除该串口设置行（被设备引用的口不可移除）")
+        _rm.clicked.connect(lambda _c=False, p=port: self._on_remove_serial_port(p))
+        return {"port": port, "portcombo": _pc, "combo": _cb,
+                "remove": _rm, "auto": bool(auto)}
+
+    def _serial_sync_port_choices(self):
+        """所有串口行的口下拉候选 = 已添加口（各口保持自己的选中值）。"""
+        _ports = [e["port"] for e in self._serial_baud_rows]
+        for _e in self._serial_baud_rows:
+            _pc = _e["portcombo"]
+            _pc.blockSignals(True)
+            _pc.clear()
+            _pc.addItems(_ports)
+            _pc.setCurrentIndex(_pc.findText(_e["port"]))
+            _pc.blockSignals(False)
+
+    def _refresh_device_port_choices(self):
+        """设备行口下拉候选 = 已添加口 ∪ 该行当前生效口（GET 回显兜底）。
+
+        [v2] 不再把全部枚举口塞进设备行——要用新口先去上方「+ 添加串口」。
+        当前口即使不在已添加里也留一项（防旧值丢失/下拉空框）；blockSignals
+        防止重建候选触发 currentIndexChanged 回环。
+        """
+        _added = [e["port"] for e in self._serial_baud_rows]
+
+        def _fill(_combo, _cur):
+            _cands = list(_added)
+            if _cur and _cur not in _cands:
+                _cands.append(_cur)
+            _combo.blockSignals(True)
+            _combo.clear()
+            _combo.addItems(_cands)
+            if _cur:
+                _combo.setCurrentIndex(_combo.findText(_cur))
+            _combo.blockSignals(False)
+
+        for _row in self._collect_conn_rows:
+            if _row["kind"] == "serial":
+                _fill(_row["w1"], _row["w1"].currentText().strip())
+        for _row in self._sv_collect_rows:
+            _fill(_row[3], _row[3].currentText().strip())
+
+    def _on_device_port_changed(self, row=None):
+        """设备行改口：波特率重指 + 各串口行移除钮（引用关系变了）刷新。"""
+        if row is not None:
+            self._repoint_row_baud(row)
+        self._serial_sync_remove_buttons()
+
+    def _on_sv_port_changed(self, pw):
+        """执行器行改口：同上（重指 + 移除钮刷新）。"""
+        self._repoint_sv_row(pw)
+        self._serial_sync_remove_buttons()
+
+    def _serial_sync_remove_buttons(self):
+        """被任何设备引用的口 → 移除钮置灰 + tooltip「该串口正被设备使用」。
+
+        无管理权限也置灰（与 refresh() 的整卡闸同口径，GET 后不会闪亮）。
+        """
+        _can_cfg = self.ctx.bridge.can(proto.PERM_ACCOUNT_ADMIN)
+        for _e in self._serial_baud_rows:
+            _used = self._serial_ref_count(_e["port"]) > 0
+            _e["remove"].setEnabled(_can_cfg and not _used)
+            _e["remove"].setToolTip(
+                "该串口正被设备使用" if _used
+                else "移除该串口设置行（未被设备引用，保存后不产生任何键）")
+
+    def _serial_layout_rows(self):
+        """把 _serial_baud_rows 铺进 grid：表头 + 每口一行（3 列）。
+
+        [控件复用] 行字典仍持有控件 → 摘布局只 takeAt（不 deleteLater），
+        否则第二次铺就把活控件删了（旧 _rebuild 是连行字典一起清才 delete）。
+        表头 QLabel 是临时件，可以 deleteLater 丢掉。
+        """
+        _grid = self._serial_baud_grid
+        while _grid.count():
+            _it = _grid.takeAt(0)
+            _w = _it.widget()
+            if _w is not None and _w not in [
+                    _x for _e in self._serial_baud_rows
+                    for _x in (_e["portcombo"], _e["combo"], _e["remove"])]:
+                _w.setParent(None)
+                _w.deleteLater()
+        if not self._serial_baud_rows:
+            return
+        _grid.addWidget(QLabel("串口"), 0, 0)
+        _grid.addWidget(QLabel("波特率"), 0, 1)
+        _grid.addWidget(QLabel(""), 0, 2)
+        for _i, _e in enumerate(self._serial_baud_rows):
+            _grid.addWidget(_e["portcombo"], _i + 1, 0)
+            _grid.addWidget(_e["combo"], _i + 1, 1)
+            _grid.addWidget(_e["remove"], _i + 1, 2)
+        self._fit_collect_conn_widths()
+
+    def _on_add_serial_port(self):
+        """「+ 添加串口」：挑一个**尚未添加**的枚举口加一行（缺省 9600）。"""
+        _cands = self._serial_addable_ports()
+        if not _cands:
+            self.ctx.set_status("已添加全部枚举串口（或服务端未枚举到串口）")
+            return
+        self._serial_baud_rows.append(self._serial_make_row(_cands[0]))
+        self._serial_layout_rows()
+        self._serial_sync_remove_buttons()
+        self._refresh_serial_baud_values()
+        self._repoint_all_row_bauds()
+        self._refresh_device_port_choices()   # 新口立刻进设备行候选
+        self._update_serial_add_button()
+        self.ctx.set_status("已添加串口 %s（未被设备选用则保存后不保留）"
+                            % _cands[0])
+
+    def _refresh_serial_baud_values(self):
+        """串口设置区每口波特率 = 该口**第一台设备行的现值**。
+
+        [取值顺序] 静态 485 行在前、执行器逐台行在后；同口多台不一致取
+        第一台。手动添加但没设备用的口保持缺省 9600（用户可改，但保存后
+        不产生键、不保留）。设备行现值存在行内回退下拉（GET 回显落点）。
+        """
+        for _e in self._serial_baud_rows:
+            _baud = ""
+            for _row in self._collect_conn_rows:
+                if (_row["kind"] == "serial"
+                        and _row["w1"].currentText().strip() == _e["port"]):
+                    _t = _row["bfallback"].currentText().strip()
+                    if _t:
+                        _baud = _t
+                        break
+            if not _baud:
+                for _row in self._sv_collect_rows:
+                    if _row[3].currentText().strip() != _e["port"]:
+                        continue
+                    _fb = getattr(_row[3], "_baud_fb", None)
+                    _t = _fb.currentText().strip() if _fb else ""
+                    if _t:
+                        _baud = _t
+                        break
+            if not _baud:
+                _baud = "9600"
+            self._combo_select(_e["combo"], _baud)
+
+    def _on_remove_serial_port(self, port):
+        """移除钮：被设备引用的口拒绝移除（钮已置灰，这里是兜底）；否则摘行。"""
+        if self._serial_ref_count(port) > 0:
+            self.ctx.set_status("该串口正被设备使用，不能移除")
+            return
+        self._serial_baud_rows = [_e for _e in self._serial_baud_rows
+                                  if _e["port"] != port]
+        self._serial_layout_rows()
+        self._serial_sync_remove_buttons()
+        self._repoint_all_row_bauds()
+        self._update_serial_add_button()
+
+    def _update_serial_add_button(self):
+        """枚举口全加完 → 「+ 添加串口」置灰（无口可加）。"""
+        self._serial_add_btn.setEnabled(
+            bool(self._serial_addable_ports())
+            and self.ctx.bridge.can(proto.PERM_ACCOUNT_ADMIN))
+
+    def _sync_serial_rows_from_devices(self):
+        """让串口设置区行 = 设备引用口 ∪ 手动行，并刷新值/候选/钮。
+
+        [v2] 引用口由设备行现值推导；引用口消失（用户改口/GET 回显换口）时
+        它自动建的**空行**撤掉（手动添加的行一直保留直到用户移除或保存）。
+        引用口与手动行同口时不重复建；新增引用口自动建行。
+        """
+        _used = self._serial_used_ports()
+        _have = [_e["port"] for _e in self._serial_baud_rows]
+        for _p in _used:
+            if _p not in _have:
+                self._serial_baud_rows.append(self._serial_make_row(_p, auto=True))
+                _have.append(_p)
+        self._serial_baud_rows = [
+            _e for _e in self._serial_baud_rows
+            if not _e["auto"] or _e["port"] in _used]
+        self._serial_layout_rows()
+        self._serial_sync_port_choices()
+        self._serial_sync_remove_buttons()
+        self._refresh_serial_baud_values()
+        self._repoint_all_row_bauds()
+        self._update_serial_add_button()
+
+    def _prune_unreferenced_serial_rows(self):
+        """保存成功后摘掉未被设备引用的手动行（保存后不保留，v2 语义）。"""
+        _used = set(self._serial_used_ports())
+        _kept = [_e for _e in self._serial_baud_rows
+                 if _e["port"] in _used]
+        if len(_kept) == len(self._serial_baud_rows):
+            return
+        self._serial_baud_rows = _kept
+        self._serial_layout_rows()
+        self._serial_sync_port_choices()
+        self._serial_sync_remove_buttons()
+        self._repoint_all_row_bauds()
+        self._update_serial_add_button()
+
+    def _repoint_row_baud(self, row):
+        """设备行改口后把 w2 指到新口的生效波特率下拉（2026-12-07）。
+
+        口在「串口设置」区 → 该口的下拉（**共享**：同口的多台一起变，
+        波特率自动跟新口走）；口不在区里（枚举缺该口的旧配置）→ 行内
+        回退下拉（持有该行 GET 回显值）。应用/校验都按 w2 取，载荷天然
+        =「该行所选串口在串口设置区的波特率」。
+        """
+        _combo = self._serial_baud_combo(row["w1"].currentText().strip())
+        if _combo is None:
+            _combo = row.get("bfallback")
+        if _combo is not None and row.get("w2") is not _combo:
+            row["w2"] = _combo
+
+    def _repoint_sv_row(self, pw):
+        """执行器行改口后把槽 [4] 指到新口的生效波特率下拉（同上口径）。"""
+        for _i, _row in enumerate(self._sv_collect_rows):
+            if _row[3] is not pw:
+                continue
+            _combo = self._serial_baud_combo(pw.currentText().strip())
+            if _combo is None:
+                _combo = getattr(pw, "_baud_fb", None)
+            if _combo is not None and _row[4] is not _combo:
+                self._sv_collect_rows[_i] = (
+                    _row[0], _row[1], _row[2], _row[3], _combo, _row[5])
+            return
+
+    def _repoint_all_row_bauds(self):
+        """串口设置区重建/回显后把所有串口行（静态 + 执行器）的生效
+        波特率下拉重指一遍。
+
+        [为什么不能只靠 hook] 行的口没变时 currentIndexChanged 不触发，
+        但区可能在重建（旧下拉已 deleteLater）→ w2/槽[4] 会指着死控件
+        → 这里统一兜住。
+        """
+        for _row in self._collect_conn_rows:
+            if _row["kind"] == "serial":
+                self._repoint_row_baud(_row)
+        for _row in list(self._sv_collect_rows):
+            self._repoint_sv_row(_row[3])
+
     def _populate_collect_conn(self, collect):
-        """铺「串口/IP」「波特率/端口」「站号」三列（2026-12-04）。
+        """铺「串口/IP」「站号/端口」两列 + 「串口设置」区（2026-12-07）。
 
         纪律：**逐键判在 + seen**。老服务端 GET 不带这些键 ⇒ 控件保持现值、
         不记 seen ⇒ _apply_collect 也不发（老服务端对未知键整包拒）。
         serialPorts 是服务端枚举的**本机**串口候选（下拉；枚举不到时
         下拉里只保留该台当前生效口）。
+        [串口设置区] GET 带 serialPorts → 口清单有变才重建区行；每口波特
+        率取该口设备行的现值（同口多台不一致取第一台；没人用的口补缺省
+        9600）。设备行波特率的 GET 回显落在行内回退下拉上（区值由推导
+        统一给），最后把所有串口行的生效下拉重指一遍。
+        [局部应答不冲] 局部应答（如「模拟量与显示」的回投）只带自己那几
+        个键 → 没带 serialPorts 也没带任何连接键时**不**重推区值（否则
+        会把用户刚改、还没应用的波特率冲回旧值——「局部应答只刷新自己
+        那一节」同款纪律）。
         """
         _ports = collect.get(proto.CFGK_SERIAL_PORTS)
-        if isinstance(_ports, list):
+        _has_ports = isinstance(_ports, list)
+        if _has_ports:
+            # [v2] serialPorts 只是「+ 添加串口」的候选池，不再直接铺区行、
+            # 也不再无脑铺满设备行下拉（设备行候选 = 已添加口 ∪ 当前值）。
             self._serial_port_choices = [str(p) for p in _ports if p]
-            for _row in self._collect_conn_rows:
-                if _row["kind"] != "serial":
-                    continue
-                _keep = _row["w1"].currentText()
-                _row["w1"].clear()
-                for _p in self._serial_port_choices:
-                    _row["w1"].addItem(_p)
-                if _keep:
-                    self._combo_select(_row["w1"], _keep)
         for _row in self._collect_conn_rows:
             _k1, _k2, _k3 = _row["key1"], _row["key2"], _row["key3"]
             if _k1 in collect:
@@ -13671,7 +14506,9 @@ class RemoteSettingsPage(Page):
             if _k2 in collect:
                 _v = collect.get(_k2)
                 if _row["kind"] == "serial":
-                    self._combo_select(_row["w2"], _v)
+                    # [2026-12-07] 回显落在**回退下拉**（行内现值持有者）；
+                    # 区行的值由 _refresh_serial_baud_values 按口统一推导。
+                    self._combo_select(_row["bfallback"], str(_v))
                 else:
                     _row["w2"].setValue(int(_v or 502))
                 self._conn_seen.add(_k2)
@@ -13680,6 +14517,48 @@ class RemoteSettingsPage(Page):
                 _u = collect.get(_k3)
                 _row["w3"].setText("" if _u is None else str(int(_u)))
                 self._unit_seen.add(_k3)
+        # [v2 保存后不保留] 应用成功的 collect 回投 ⇒ 摘掉未被引用的手动口
+        # （这些口不产生任何键、服务端也不打开）；在 UI 线程做，不碰网络线程。
+        if getattr(self, "_serial_prune_pending", False):
+            self._serial_prune_pending = False
+            self._prune_unreferenced_serial_rows()
+        if _has_ports or any(_row["key1"] in collect or _row["key2"] in collect
+                             for _row in self._collect_conn_rows):
+            # [v2] 区行按设备引用的口同步（不再自动补未用口）；随后刷候选/
+            # 波特率/移除钮/添加钮。设备行口下拉候选也随已添加口重铺。
+            self._sync_serial_rows_from_devices()
+            self._refresh_device_port_choices()
+
+    def _populate_if_changed(self, doc):
+        """configReady 槽：内容与上次相同的配置回显**整包跳过** `_populate`。
+
+        [为什么] 进页即拉配置（on_enter → _fetch_config），用户盯着页面时
+        服务端值不会变 ⇒ 此前几乎每次进页都在 UI 线程重铺整棵控件树
+        （几百个 setValue/setText + 实例行整树重建），板端 ARM 上是百毫秒
+        级阻塞——阻塞期间 Qt 应答不了 X11 的焦点/状态握手，xfce4-panel/
+        xfwm4 的「全屏窗在用」判决失效 ⇒ 任务栏抬起（12-07 板端取证口径，
+        2026-12-09「远端设置页每次必现弹任务栏」的根因；其他页面进页只有
+        查询+赋值所以从不弹）。同文档铺与不铺结果相同 ⇒ 跳过语义无损。
+        [边界] 指纹挂在**信号路径**上：直接调 `_populate`（回归锁同款）
+        不受影响；局部应答（SET 回包只带一节）形状不同 ⇒ 指纹必不同，
+        照常铺设。诊断：HSF_TRACE_POPULATE_MS=1 打印每次铺设/跳过耗时。
+        """
+        try:
+            sig = json.dumps(doc, sort_keys=True, ensure_ascii=False)
+        except (TypeError, ValueError):
+            sig = None
+        if sig is not None and sig == getattr(self, "_populate_doc_sig", None):
+            if os.environ.get("HSF_TRACE_POPULATE_MS"):
+                print("[populate] 同文档跳过（%d 字节指纹命中）"
+                      % len(sig), flush=True)
+            return
+        if sig is not None:
+            self._populate_doc_sig = sig
+        t0 = time.perf_counter()
+        self._populate(doc)
+        if os.environ.get("HSF_TRACE_POPULATE_MS"):
+            print("[populate] 铺设 %0.1f ms" % (
+                (time.perf_counter() - t0) * 1000), flush=True)
 
     def _populate(self, doc):
         """把服务端配置快照铺到控件上（两节各自缺省跳过）。
@@ -13689,6 +14568,9 @@ class RemoteSettingsPage(Page):
         """
         self._fit_analog_spin_widths()
         self._fit_analog_combo_widths()
+        self._fit_auto_cfg_spin_widths()
+        self._fit_display_range_spin_widths()
+        self._fit_misc_spin_widths()
         collect = doc.get("collect") or {}
         if collect:
             # [逐台键缺省回落共同键] 旧服务端只报 turbidityEnabled：逐台键
@@ -13709,7 +14591,8 @@ class RemoteSettingsPage(Page):
                         or proto.DOSING_POLL_MS_DEF))
                 else:
                     spin.setValue(int(collect.get(key_poll, 200) or 200))
-            # [采集连接参数 2026-12-04] 串口/IP + 波特率/端口两列回显。
+            # [采集连接参数 2026-12-04] 串口/IP + 站号/端口两列回显（波特率
+            # 由「串口设置」区按口统一回显，2026-12-07）。
             self._populate_collect_conn(collect)
             # [滤速 2026-11-25] 面积：应答带键才铺（老服务端缺键保持现值）。
             if proto.CFGK_FILTER_AREA_M2 in collect:
@@ -13808,6 +14691,10 @@ class RemoteSettingsPage(Page):
                      self._turb2_range_min),
                     (proto.CFGK_TURBIDITY2_RANGE_MAX,
                      self._turb2_range_max),
+                    (proto.CFGK_TURB_TEMP_RANGE_MIN,
+                     self._turb_temp_range_min),
+                    (proto.CFGK_TURB_TEMP_RANGE_MAX,
+                     self._turb_temp_range_max),
                     (proto.CFGK_TEMPHUM_TEMP_LOW_C,
                      self._th_temp_range_min),
                     (proto.CFGK_TEMPHUM_TEMP_HIGH_C,
@@ -14160,17 +15047,23 @@ class RemoteSettingsPage(Page):
                 "以减少总线占用；改完随采集卡的「应用」下发，下拍生效")
             # [加药两行 2026-12-03] 静态主表 7→9 行 ⇒ 动态行起点跟着 10。
             _r = 10 + _i             # 表头第 0 行 + 静态 9 行 ⇒ 动态行从 10 起
-            # [逐台连接参数 2026-12-04] 与静态 485 行同款三列：串口号
-            # （下拉）+ 波特率（下拉）+ 站号。GET 没带数组（老服务端）⇒
-            # 空框，不记 seen ⇒ 应用时不发这几键（_sv_conn_seen 口径）。
+            # [逐台连接参数 2026-12-04] 与静态 485 行同款两格：串口号
+            # （下拉）+ 站号。GET 没带数组（老服务端）→ 空框，不记 seen →
+            # 应用时不发这几键（_sv_conn_seen 口径）。
+            # [2026-12-07 重构] 波特率同样上收「串口设置」区：行内 _bw 只是
+            # 回退下拉（持有 GET 回显值；口不在设置区时行的槽 [4] 指到它），
+            # 不进表格；口在设置区时槽 [4] 直接指到该口的下拉（共享，改一处
+            # 同口各行跟着变——物理上就该一致）。见 _repoint_sv_row。
             _pw = QComboBox()
             _pw.setEditable(False)
             _pw.setMinimumWidth(130)
             _pw.setToolTip(
-                "该台执行器的 485 串口号（候选 = 服务端枚举的本机串口）。\n"
-                "同一串口只能有一种波特率、同一总线站号不允许重复，"
-                "冲突会被服务端整包拒绝。")
-            _pw.addItems(self._serial_port_choices)
+                "该台执行器的 485 串口号（候选 = 上方「串口设置」已添加的口）。\n"
+                "要用新串口请先在上方点「+ 添加串口」；波特率在上方按口统一"
+                "配置；同一总线站号不允许重复，冲突会被服务端整包拒绝。")
+            # [v2] 候选 = 已添加口 ∪ 该台当前口（下方 _combo_select(_pw, _pv)
+            # 会补当前值），不再是全部枚举口。
+            _pw.addItems([e["port"] for e in self._serial_baud_rows])
             _bw = QComboBox()
             _bw.setEditable(False)
             _bw.setMinimumWidth(110)
@@ -14178,7 +15071,12 @@ class RemoteSettingsPage(Page):
             for _b in proto.SERIAL_BAUD_CHOICES:
                 _bw.addItem(str(_b))
             _bw.setCurrentIndex(0)
-            _bw.setToolTip("该台执行器的 485 波特率（1200~921600）。")
+            _bw.setToolTip(
+                "该台执行器当前串口的波特率（1200~921600）；串口在上方"
+                "「串口设置」区里时以该区的值为准。")
+            _pw._baud_fb = _bw          # 回退下拉挂串口下拉上（重指时取）
+            _pw.currentIndexChanged.connect(
+                lambda _ix, _c=_pw: self._on_sv_port_changed(_c))
             _uw = QLineEdit()
             _uw.setValidator(QIntValidator(proto.CFG_UNIT_MIN,
                                            proto.CFG_UNIT_MAX, _uw))
@@ -14200,13 +15098,19 @@ class RemoteSettingsPage(Page):
             self._collect_grid.addWidget(_chk, _r, 1)
             self._collect_grid.addWidget(_spin, _r, 2)
             self._collect_grid.addWidget(_pw, _r, 3)
-            self._collect_grid.addWidget(_bw, _r, 4)
-            self._collect_grid.addWidget(_uw, _r, 5)
+            self._collect_grid.addWidget(_uw, _r, 4)
             self._sv_grid_widgets += [_lbl, _chk, _spin, _pw, _bw, _uw]
+            # 槽 [4] = 生效波特率下拉：口在「串口设置」区 → 该口的下拉
+            #（共享）；不在 → 行内回退下拉。
             self._sv_collect_rows.append(
-                (_name, _chk, _spin, _pw, _bw, _uw))
+                (_name, _chk, _spin, _pw,
+                 self._serial_baud_combo(_pv) or _bw, _uw))
         # 新行按当前页宽收放最小宽（窄页不收会顶出横滚）。
         self._fit_collect_conn_widths()
+        # [v2] 执行器行的口回显到齐后按设备引用口同步区行（只有执行器用的
+        # 口也要有区行，波特率跟它现值走），再刷各设备行下拉候选/钮/添加钮。
+        self._sync_serial_rows_from_devices()
+        self._refresh_device_port_choices()
 
     def _populate_usage(self, stats):
         """把用量实况铺到进度条与文字上。
@@ -14263,9 +15167,9 @@ class RemoteSettingsPage(Page):
         """
         if not self._config_gate():
             return
-        # [采集连接参数 2026-12-04] 先自检三列再发整包：服务端也会逐键校验，
-        # 但它在整包原子应用里**一错全拒** ⇒ 让无效串口/IP/站号把同一包里
-        # 的开关/周期一起丢掉不划算。空/非法就在这里明说，不发包。
+        # [采集连接参数 2026-12-04] 先自检连接列再发整包：服务端也会逐键校验，
+        # 但它在整包原子应用里**一错全拒** → 让无效串口/IP/站号/波特率把同一
+        # 包里的开关/周期一起丢掉不划算。空/非法就在这里明说，不发包。
         for _row in self._collect_conn_rows:
             if _row["key1"] in self._conn_seen:
                 _w = _row["w1"]
@@ -14439,6 +15343,10 @@ class RemoteSettingsPage(Page):
                 float(self._turb2_range_min.value())
             values[proto.CFGK_TURBIDITY2_RANGE_MAX] = \
                 float(self._turb2_range_max.value())
+            values[proto.CFGK_TURB_TEMP_RANGE_MIN] = \
+                float(self._turb_temp_range_min.value())
+            values[proto.CFGK_TURB_TEMP_RANGE_MAX] = \
+                float(self._turb_temp_range_max.value())
             values[proto.CFGK_TEMPHUM_TEMP_LOW_C] = \
                 float(self._th_temp_range_min.value())
             values[proto.CFGK_TEMPHUM_TEMP_HIGH_C] = \
@@ -14595,6 +15503,9 @@ class RemoteSettingsPage(Page):
             if not doc.get("ok"):
                 self.ctx.set_status("应用失败：%s" % doc.get("err", "未知"))
                 return
+            # [v2] 成功回投 → UI 线程回显时摘掉未被设备引用的手动串口行
+            # （未引用的口不产生任何键、保存后不保留）。
+            self._serial_prune_pending = True
             self.configReady.emit(doc)
             if sv_values is None:
                 _chain_dg()
@@ -15203,17 +16114,23 @@ class RemoteSettingsPage(Page):
 
         [防 200ms 轰炸] refresh 兜底每 200ms 判一次 _dfp_fetched ⇒ 只在
         快照**到货**（或明确失败）时置位：请求在途/未连接时不置，下一拍
-        还会再试（与 _vfdp_fetched 同口径）。
+        还会再试（与 _vfdp_fetched 同口径）。**发请求不算到货**——发请求
+        时就置位会让首次失败/超时永久锁死，离开再进页也不重读。
         """
         if not self.ctx.bridge.is_connected():
             self._dfp_status.setText("未连接服务端")
             return
-        self._dfp_fetched = True
+        # [回读在途闸] 请求在途时 refresh 下一拍不许重发（终态置位会让
+        # 200ms 兜底在等待应答的窗口内重复发请求，迟到的超时覆盖成功状态）。
+        if getattr(self, "_dfp_fetching", False):
+            return
+        self._dfp_fetching = True
+        # [发请求不置位] _dfp_fetched 只在 _done/_error 里做（见下）。
         self._dfp_status.setText("正在回读加药流量计参数…")
 
         def _done(code, dtype, data):
             # [三参签名] bridge.request 的 on_done = (msgCode, dataType,
-            # payload)（0x011F 应答是 BSON ⇒ 这里解码；与 vfd_params 同款）。
+            # payload)（0x011F 应答是 BSON → 这里解码；与 vfd_params 同款）。
             got = {}
             if dtype == proto.DATATYPE_BSON:
                 try:
@@ -15222,6 +16139,11 @@ class RemoteSettingsPage(Page):
                     got = {}
 
             def _apply():
+                # [终态置位 + 释放在途闸] 拿到设备数据 或 明确失败都置
+                # _dfp_fetched，避免 refresh 每 200ms 重复轰炸；重试靠下次
+                # 进页（on_enter 复位）或断线重连（refresh 的断线分支复位）。
+                self._dfp_fetching = False
+                self._dfp_fetched = True
                 # [判据 = 设备文档非空] 0x011F 快照应答是**纯设备文档**
                 # （online/price/...，没有 ok 键——0x0122 控制应答才有 ok）。
                 # 判"有 KEY_DF_ONLINE"而不是"ok=True"，否则永远报回读失败
@@ -15229,7 +16151,7 @@ class RemoteSettingsPage(Page):
                 if got.get(proto.KEY_DF_ONLINE) is not None:
                     # [必须显式喂 model] model.dosing_flow 只被周期推送更新
                     # （推送主题要进过 18 页才订阅）；参数卡自己拉快照时
-                    # bridge 不会代灌 ⇒ 不 apply 的话 _dfp_current_text 恒
+                    # bridge 不会代灌 → 不 apply 的话 _dfp_current_text 恒
                     # "--"（第二次界面实点实锅：状态行"已回读"而当前值"--"）。
                     self.ctx.bridge.model.dosing_flow.apply(got)
                     self._dfp_refresh_views()
@@ -15243,6 +16165,15 @@ class RemoteSettingsPage(Page):
 
         def _error(err):
             def _fail():
+                # [明确失败也置位] 超时/请求失败算一次终态，避免 200ms 轰炸；
+                # 下次进页（on_enter 复位）或断线重连会重新回读。
+                self._dfp_fetching = False
+                self._dfp_fetched = True
+                # [成功不被迟到错误覆盖] 若 _done 已成功 apply 过快照，
+                # 迟到的超时只释放闸、不碰状态行（截图「值对了却报回读
+                # 失败」的根因）。用标志比对避免同一请求的两个回调竞态。
+                if self._dfp_status.text().startswith("已回读"):
+                    return
                 self._dfp_status.setText("回读请求失败：%s" % err)
             self.ctx.bridge.run_in_ui(_fail)
 
@@ -15532,19 +16463,31 @@ class RemoteSettingsPage(Page):
 
     def refresh(self):
         model = self.ctx.model
+        # [同值早退 2026-12-07] refresh 每 200ms 一拍：text/style 都没变就
+        # 不重抛 setStyleSheet（稳态零无谓重排，口径同 _set_note 的
+        # label._hsf_note_key 缓存）。只有真正跨态的那一次才写样式。
+        _mode_state = None
         if model.run_mode_known:
-            if model.is_auto():
-                self._mode_label.setText("自动（远程控制已禁用）")
-                self._mode_label.setStyleSheet(
-                    "QLabel { font-size: 24px; font-weight: bold; color: %s;"
-                    " background: transparent; }" % theme.CLR_WARN)
-            else:
-                self._mode_label.setText("手动（允许远程操作）")
-                self._mode_label.setStyleSheet(
-                    "QLabel { font-size: 24px; font-weight: bold; color: %s;"
-                    " background: transparent; }" % theme.CLR_OK)
+            _mode_state = 1 if model.is_auto() else 2
+        if _mode_state == 1:
+            self._mode_label.setText("自动（远程控制已禁用）")
+        elif _mode_state == 2:
+            self._mode_label.setText("手动（允许远程操作）")
         else:
             self._mode_label.setText("未知")
+        # 未知态的样式只在构造期抛过（10413），不逐拍重抛。
+        _mode_style = (
+            "QLabel { font-size: 24px; font-weight: bold; color: %s;"
+            " background: transparent; }" % theme.CLR_WARN if _mode_state == 1
+            else
+            "QLabel { font-size: 24px; font-weight: bold; color: %s;"
+            " background: transparent; }" % theme.CLR_OK if _mode_state == 2
+            else None)
+        if _mode_style is not None and \
+                getattr(self._mode_label, "_hsf_note_key", None) != \
+                ("mode", _mode_style):
+            self._mode_label._hsf_note_key = ("mode", _mode_style)
+            self._mode_label.setStyleSheet(_mode_style)
         can_mode = self.ctx.bridge.can(proto.PERM_MODE_SWITCH)
         self.btn_manual.setEnabled(can_mode and model.is_auto())
         self.btn_auto.setEnabled(can_mode and not model.is_auto())
@@ -15557,25 +16500,33 @@ class RemoteSettingsPage(Page):
         running = model.auto_running
         if not model.run_mode_known:
             self._auto_label.setText("未知")
-            self._auto_label.setStyleSheet(
+            _auto_style = (
                 "QLabel { background: transparent; font-size: 20px; }")
         elif not model.is_auto():
             self._auto_label.setText("手动模式（自动运行不可用）")
-            self._auto_label.setStyleSheet(
-                "QLabel { background: transparent; font-size: 20px; color: palette(mid); }")
+            _auto_style = (
+                "QLabel { background: transparent; font-size: 20px;"
+                " color: palette(mid); }")
         elif running is None:
             self._auto_label.setText("自动模式 · 运行状态未知")
-            self._auto_label.setStyleSheet(
-                "QLabel { background: transparent; font-size: 20px; color: palette(mid); }")
+            _auto_style = (
+                "QLabel { background: transparent; font-size: 20px;"
+                " color: palette(mid); }")
         elif running:
             self._auto_label.setText("自动模式 · 运行中")
-            self._auto_label.setStyleSheet(
+            _auto_style = (
                 "QLabel { background: transparent; font-size: 20px;"
                 " font-weight: bold; color: %s; }" % theme.CLR_WARN)
         else:
             self._auto_label.setText("自动模式 · 已停止")
-            self._auto_label.setStyleSheet(
-                "QLabel { background: transparent; font-size: 20px; color: palette(mid); }")
+            _auto_style = (
+                "QLabel { background: transparent; font-size: 20px;"
+                " color: palette(mid); }")
+        # 同值早退（同上口径）：运行/停止逐拍翻转才是常态，样式没变不重抛。
+        if getattr(self._auto_label, "_hsf_note_key", None) != \
+                ("auto", _auto_style):
+            self._auto_label._hsf_note_key = ("auto", _auto_style)
+            self._auto_label.setStyleSheet(_auto_style)
         can_ctrl = (self.ctx.bridge.can(proto.PERM_AUTO_CONTROL)
                     and model.is_auto())
         self.btn_auto_start.setEnabled(can_ctrl and running is not True)
@@ -15593,11 +16544,25 @@ class RemoteSettingsPage(Page):
         for _key_e, chk, _key_p, spin in self._collect_rows:
             chk.setEnabled(can_cfg)
             spin.setEnabled(can_cfg)
-        # [采集连接参数 2026-12-04] 串口/IP、波特率/端口、站号同卡同闸。
+        # [采集连接参数 2026-12-04] 串口/IP、站号/端口两列同卡同闸。
+        # [串口设置区 2026-12-07] 区行的波特率下拉同闸——包括**没有设备行
+        # 指到**的口（否则非管理员还能改一个不会随发的值，看着能改实际
+        # 不生效）。串口行的 w2 指到区里的共享下拉 → 随行循环一并置灰。
         for _row in self._collect_conn_rows:
             _row["w1"].setEnabled(can_cfg)
             _row["w2"].setEnabled(can_cfg)
             _row["w3"].setEnabled(can_cfg)
+        for _e in self._serial_baud_rows:
+            _e["portcombo"].setEnabled(can_cfg)
+            _e["combo"].setEnabled(can_cfg)
+            # 移除钮：无管理权限必灰；管理员还要看是否被设备引用。
+            _e["remove"].setEnabled(
+                can_cfg and self._serial_ref_count(_e["port"]) == 0)
+            _e["remove"].setToolTip(
+                "该串口正被设备使用" if self._serial_ref_count(_e["port"]) > 0
+                else "移除该串口设置行（未被设备引用，保存后不产生任何键）")
+        # [v2] 「+ 添加串口」同闸（无管理权限灰；枚举口全加完也灰）。
+        self._update_serial_add_button()
         # [智能执行器逐台行 2026-12-03 重排] 主表动态行同闸（无管理权限
         # 只读；GET 未到达时列表为空 ⇒ 无可闸）。
         for _n, _chk, _spin, _pw, _bw, _uw in self._sv_collect_rows:
@@ -15695,6 +16660,11 @@ class RemoteSettingsPage(Page):
                 for _w in _vw.values():
                     if hasattr(_w, "setEnabled"):
                         _w.setEnabled(can_cfg)
+        # [调节阀 PID 全局区 2026-12-09] 同卡同闸（kp/ki/kd 框 + 整定钮）。
+        for _pw in getattr(self, "_auto_pid", {}).values():
+            for _w in _pw.values():
+                if hasattr(_w, "setEnabled"):
+                    _w.setEnabled(can_cfg)
 
         # [按钮灯闪烁 2026-11-24] 同卡同闸。
         for _lctl in getattr(self, "_auto_lights", {}).values():
@@ -15734,7 +16704,6 @@ class RemoteSettingsPage(Page):
         if (self.ctx.bridge.is_connected()
                 and not getattr(self, "_dfp_fetched", False)):
             self._fetch_dosing_flow_params()
-
 
 class NetworkPage(Page):
     """网络设置：服务端连接参数的只读展示 + 本机 WiFi 设置。
@@ -16571,8 +17540,6 @@ class NetworkPage(Page):
             self._host_label.setText("服务器：--")
             self._state_label.setText("状态：未连接")
 
-
-
 def apply_overlay(win, ui_settings):
     """按本机设置显隐主窗的标题栏/状态栏/导航（启动还原与设置页共用）。
 
@@ -16624,7 +17591,6 @@ def apply_overlay(win, ui_settings):
         if health_setter is not None:
             health_setter(ui_settings.get_bool(ui_settings.K_SHOW_HEALTH, True))
 
-
 # [2026-11-13 用户定案「三页合并成一页」] 原「悬浮窗设置(16) / 窗口设置(17)」
 # 两个页面类（OverlayPage / WindowPage）**已整体删除**，内容逐项并入
 # `LocalSettingsPage`（页号 13）：
@@ -16632,4 +17598,3 @@ def apply_overlay(win, ui_settings):
 #   · WindowPage 的尺寸卡/屏幕休眠卡/信息卡
 #     → `LocalSettingsPage._build_window_section()` 与 `_build_power_card()`
 # （控件名一律不变：show_title/show_status/show_nav/size_combo/power_*）。
-

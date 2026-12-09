@@ -2878,6 +2878,10 @@ class WaterPage(Page):
         # [按侧择优] 两台浊度仪在同一侧；另一侧的"两台都离线"帧不能顶替
         # 真读数（model.pick()）。
         st = self.ctx.model.turbidity.pick()
+        # [水温渐变 2026-12-09 用户「这边的颜色你忘记接了」] 与首页浊度卡
+        # 同款：水温数值按**水温自己的渐变档**（随帧 tempRangeMin/Max；
+        # 缺配置回落 0~50 ℃）上色，前后缀保持灰。
+        _temp_rng = (st.temp_range() if st is not None else None) or (0.0, 50.0)
         for idx, (name_lbl, value_lbl) in enumerate(self._turb_rows):
             temp_lbl = self._turb_temps[idx]
             if st is None:
@@ -2929,7 +2933,10 @@ class WaterPage(Page):
             if temp is None:
                 temp_lbl.setVisible(False)
             else:
-                temp_lbl.setText("水温 %.2f ℃" % temp)
+                _tc = (theme.gradient_color(temp, _temp_rng[0], _temp_rng[1])
+                       or theme.text_color())
+                temp_lbl.setText('水温 <span style="color:%s">%.2f</span> ℃'
+                                 % (_tc, temp))
                 temp_lbl.setVisible(True)
         if st is None:
             self._turb_note.setText(
@@ -2990,6 +2997,9 @@ class FlowPage(Page):
     def __init__(self, ctx):
         Page.__init__(self, ctx)
         self.add_header("流量", "电磁流量计 · 进水泵")
+        #: 当前选中的泵（0x0114 的 index）。缺省 0 = 进水泵（单台时唯一
+        #: 选择，界面与旧版逐位一致）；两台时由下拉切换。
+        self._pump_index = 0
 
         # ---- 流量计卡（一行多块，主读数最大）----
         flow_card = Card("电磁流量计 · LD 系列")
@@ -3046,8 +3056,18 @@ class FlowPage(Page):
         # 就是同一句话连说两次。服务端给了名字就地更新标题（见 _render_pump）。
         self._pump_card = pump_card
 
+        # [两台泵 2026-12-07] 加药搅拌泵（pump_items[1]，DO10）也要能从
+        # 这里开关——0x0114 本来就带 index（服务端按 index 路由到对应
+        # PumpItem），只有客户端把 index 写死成了 0。加一台下拉：列出
+        # model 里的泵（count 驱动），改选即切控制目标；老服务端只有
+        # 1 台时下拉不出现（界面与旧版逐位一致）。
         prows = QHBoxLayout()
         prows.setSpacing(8)
+        self.pump_combo = QComboBox()
+        self.pump_combo.setMinimumWidth(120)
+        self.pump_combo.currentIndexChanged.connect(self._on_pump_changed)
+        self.pump_combo.setVisible(False)     # 收到 count>=2 才出现
+        prows.addWidget(self.pump_combo, 0)
         self.btn_pump_on = QPushButton("启动")
         self.btn_pump_on.setMinimumHeight(38)
         self.btn_pump_on.clicked.connect(lambda: self._request_pump(True))
@@ -3277,13 +3297,18 @@ class FlowPage(Page):
 
         [逻辑全在服务端] 幂等、门禁、回显确认都由服务端判定；客户端只发
         意图并按应答更新界面（服务端在应答里带了命令之后的回显）。
+
+        [两台泵 2026-12-07] 状态栏文案按**当前选中的泵名**说（加药搅拌泵
+        也从这里开关，文案再说"进水泵"就是在撒谎）；单台时名字就是
+        "进水泵"，与旧版逐字一致。
         """
         reason = self.ctx.control_blocked_reason()
         if reason:
             self.ctx.set_status("禁止操作：%s" % reason)
             return
-        self.ctx.set_status("进水泵 → 正在%s…"
-                            % ("启动" if want_on else "停止"))
+        _pname = self._pump_label(self._pump_index)
+        self.ctx.set_status("%s → 正在%s…"
+                            % (_pname, "启动" if want_on else "停止"))
 
         def _done(code, dtype, data):
             """泵控制应答（**网络线程**）：碰控件必须投递到 UI 线程。"""
@@ -3299,18 +3324,23 @@ class FlowPage(Page):
                 if ok:
                     # 应答里带命令之后的回显，直接落地（不必等下一拍推送）
                     self.ctx.model.pump.apply(doc)
-                    self.ctx.set_status("进水泵：%s"
-                                        % ("已启动" if want_on else "已停止"))
+                    self.ctx.set_status("%s：%s"
+                                        % (self._pump_label(self._pump_index),
+                                           "已启动" if want_on else "已停止"))
                     self._render_pump()
                 else:
-                    self.ctx.set_status("进水泵操作失败：%s" % err)
+                    self.ctx.set_status("%s操作失败：%s"
+                                        % (self._pump_label(self._pump_index),
+                                           err))
             self.ctx.bridge.run_in_ui(_apply)
 
         def _err(msg):
             self.ctx.bridge.run_in_ui(
-                lambda: self.ctx.set_status("进水泵操作失败：%s" % msg))
+                lambda: self.ctx.set_status("%s操作失败：%s"
+                                            % (self._pump_label(self._pump_index),
+                                               msg)))
 
-        self.ctx.bridge.send_pump_control(0, want_on,
+        self.ctx.bridge.send_pump_control(self._pump_index, want_on,
                                           on_done=_done, on_error=_err)
 
     # ==================================================================
@@ -3407,13 +3437,66 @@ class FlowPage(Page):
             " background: transparent; }"
             % (theme.CLR_OK if ok else theme.CLR_FAULT))
 
+    def _on_pump_changed(self, index):
+        """泵下拉改选：切控制目标并按新泵重铺状态（程序化回显不走这）。"""
+        if index < 0:
+            return
+        self._pump_index = int(index)
+        self.ctx.set_status("已选泵：%s" % self._pump_label(self._pump_index))
+        self._render_pump()
+
+    def _pump_count(self):
+        """model 里已见过的泵台数（0 = 一帧未收）。"""
+        return int(getattr(self.ctx.model.pump, "count", 0) or 0)
+
+    def _pump_label(self, index):
+        """第 index 台泵的显示名（服务端没给时按「泵 N」兜底）。"""
+        st = self.ctx.model.pump
+        name = st.name_of(index) if st.count else ""
+        return str(name) if name else "泵 %d" % (index + 1)
+
+    def _sync_pump_combo(self):
+        """按 model.pump.count 重建泵下拉（count>=2 才出现）。
+
+        [单台不出现] 老服务端只有 1 台 → 界面与旧版逐位一致（没有选择
+        的余地就不给选择）；两台 → 列出服务端下发的名字，加药搅拌泵
+        也能从这里开关。名字后到时更新文本、保持选中项。
+        """
+        count = self._pump_count()
+        if count < 2:
+            self.pump_combo.blockSignals(True)
+            self.pump_combo.clear()
+            self.pump_combo.blockSignals(False)
+            self.pump_combo.setVisible(False)
+            self._pump_index = min(max(0, self._pump_index), max(count - 1, 0))
+            return
+        if self.pump_combo.count() == count:
+            for i in range(count):
+                self.pump_combo.setItemText(i, self._pump_label(i))
+            return
+        self.pump_combo.blockSignals(True)
+        self.pump_combo.clear()
+        for i in range(count):
+            self.pump_combo.addItem(self._pump_label(i))
+        self.pump_combo.blockSignals(False)
+        self.pump_combo.setCurrentIndex(min(self._pump_index, count - 1))
+        self.pump_combo.setVisible(True)
+
     def _render_pump(self):
         st = self.ctx.model.pump
         reason = self.ctx.control_blocked_reason()
         has = st.count > 0
-        if has and st.name_of(0) and self._pump_card.title_label is not None:
-            self._pump_card.title_label.setText(st.name_of(0))
-        if not has or not st.is_fresh():
+        self._sync_pump_combo()
+        pi = self._pump_index
+        # [卡标题 2026-12-08 用户「下拉有两个泵可选，卡片名字是不是也
+        # 要修改下」] 两台起改中性名「水泵」：下拉可切到加药搅拌泵，
+        # 标题再写死某台名就在撒谎（各泵名已列在下拉里）；单台保持
+        # 服务端下发的泵名（旧版逐字一致，G2 断言锁的就是这个）。
+        # 同值 setText 不触发重绘，不会引起整排抖动。
+        _title = "水泵" if st.count >= 2 else (st.name_of(0) or "")
+        if _title and self._pump_card.title_label is not None:
+            self._pump_card.title_label.setText(_title)
+        if not has or not st.is_fresh() or pi >= st.count:
             self._pump_state.setText("--")
             self._pump_state.setStyleSheet(
                 "QLabel { font-size: 21px; font-weight: bold; color: palette(mid);"
@@ -3421,8 +3504,8 @@ class FlowPage(Page):
             self.btn_pump_on.setEnabled(False)
             self.btn_pump_off.setEnabled(False)
             return
-        on = st.is_on(0)
-        ready = st.is_ready(0)
+        on = st.is_on(pi)
+        ready = st.is_ready(pi)
         if not ready:
             self._pump_state.setText("未就绪")
             color = "#9E9E9E"

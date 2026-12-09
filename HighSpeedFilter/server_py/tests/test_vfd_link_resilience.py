@@ -119,7 +119,8 @@ class StubMaster(object):
         self.fail_all = fail_all
         self.calls = []
 
-    async def read(self, function, address, count, unit=None):
+    async def read(self, function, address, count, unit=None,
+                   priority=False):
         self.calls.append((address, count))
         if self.fail_all or address in self.fail_addrs:
             raise modbus.ModbusException(3, 3)
@@ -128,7 +129,8 @@ class StubMaster(object):
             out.append(int(self.values.get(address + i, 0)) & 0xFFFF)
         return out
 
-    async def write_single(self, function, address, value, unit=None):
+    async def write_single(self, function, address, value, unit=None,
+                           priority=False):
         return True
 
 
@@ -185,14 +187,18 @@ async def case_c_group_tolerance():
     await dev.poll(1000)
     dev.raw[0x1011] = 777            # 给失败组留一个可辨认的旧值
     before_state = dev.run_state
+    lo_before = dev.last_ok_ms
     raised = None
     try:
         await dev.poll(2000)
     except Exception as exc:          # noqa: BLE001
         raised = exc
+    # [last_ok_ms 语义 2026-12-09] 收口写的是"数据到手时刻"（真墙钟，
+    # 治拍首 vs 到手差一整拍的数据过期抖动），不再等于传入 now_ms——
+    # 断言改为"收口保持（≥ 前值；假 master 两拍可能同毫秒，取单调）"。
     ok = (raised is None
           and dev.online is True
-          and dev.last_ok_ms == 2000
+          and dev.last_ok_ms >= lo_before
           and dev.raw.get(0x1011) == 777        # 失败组保留旧值
           and dev.raw.get(0x1000) == 3000      # 其余组照常刷新
           and dev.run_state == before_state)   # 状态结论不被污染

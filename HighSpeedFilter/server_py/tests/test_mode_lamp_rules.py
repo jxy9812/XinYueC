@@ -28,7 +28,9 @@
 """
 
 import asyncio
+import io
 import os
+import time
 import shutil
 import sys
 
@@ -54,6 +56,7 @@ from hsfsrv import config as cfgmod          # noqa: E402
 from hsfsrv import devices as devices_mod    # noqa: E402
 from hsfsrv import proto                    # noqa: E402
 from fake_devices import build_fake_app      # noqa: E402
+from fake_devices import FakeVfd                # noqa: E402
 
 
 PASS = 0
@@ -484,7 +487,54 @@ async def test_mode_switch_stops_devices():
         shutil.rmtree(basedir, ignore_errors=True)
 
 
+# ============================================================================
+#          G 停止灯离线兜底（2026-12-08：VFD 离线时 is_stopping 不永真）
+# ============================================================================
+
+async def test_stop_lamp_offline_guard():
+    """G1~G4：停机窗口超时作废；正常斜坡期内仍闪。"""
+    print("=== G 停止灯离线兜底：VFD 超时 + pending 超时 ===")
+
+    # ---- G1 刚发停止（标记 1s 前）⇒ 仍在停机窗口，停止灯闪 ----
+    vfd = FakeVfd()
+    vfd._stop_requested = True
+    vfd._stop_req_ms = (time.monotonic() * 1000.0 - 1000.0)
+    check("G1 停机标记 1s（斜坡期内）⇒ is_stopping 仍 True",
+          vfd.is_stopping() is True)
+
+    # ---- G2 停机标记 11s 前（超过 10s 兜底）⇒ 标记作废、不再闪 ----
+    vfd2 = FakeVfd()
+    vfd2._stop_requested = True
+    vfd2._stop_req_ms = (time.monotonic() * 1000.0 - 11000.0)
+    # [先调 is_stopping 再查标记] 超时清除是懒触发（判据被调用时才清）。
+    _g2_stop = vfd2.is_stopping()
+    check("G2 停机标记 11s（超 10s 兜底）⇒ 标记作废",
+          _g2_stop is False and vfd2._stop_requested is False,
+          "is_stopping=%s stop_req=%s" % (_g2_stop, vfd2._stop_req_ms))
+
+    # ---- G3 标记作废后按频率判据：在线且输出仍高 ⇒ 仍判停机（正常闪）----
+    vfd3 = FakeVfd()
+    vfd3.raw[0x1001] = 1500           # 15Hz 输出
+    vfd3.raw[0x1000] = 0              # 目标 0（停机给定已清）
+    vfd3._stop_requested = False
+    vfd3._stop_req_ms = 0.0
+    check("G3 目标0/输出15Hz（正常减速）⇒ is_stopping 仍 True",
+          vfd3.is_stopping() is True,
+          "out=%s target=%s" % (vfd3.output_freq_hz(), vfd3.set_freq_hz()))
+
+    # ---- G4 rebuild_devices 清 pending 的那行存在（源码静态锁）----
+    # 行为级验证需要真 app（带 asyncio 任务），这里用源码断言锁住接线：
+    # 工程约定「改公共逻辑必须有回归锁」，静态断言比无断言强。
+    app_src = io.open(os.path.join(HERE, "..", "hsfsrv", "app.py"),
+                      "r", encoding="utf-8", newline="").read()
+    check("G4 rebuild_devices 重建后清 _stop_close_pending（含 60s 兜底）",
+          "_ctl._stop_close_pending = False" in app_src
+          and "_stop_close_pending_since_ms" in app_src
+          and "60000" in app_src)
+
+
 async def _run():
+    await test_stop_lamp_offline_guard()
     await test_lamp_writing_by_mode()
     await test_manual_running_predicate()
     basedir = tempfile.mkdtemp(prefix="hsf_manual_")

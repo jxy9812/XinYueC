@@ -10,6 +10,7 @@
 
 import asyncio
 import inspect
+import functools
 import struct
 import time
 
@@ -60,6 +61,18 @@ async def close_master(master):
 FRESH_READ_MIN_INTERVAL_MS = 100
 
 
+@functools.lru_cache(maxsize=None)
+def _poll_takes_priority(cls):
+    """设备类 poll 是否支持 priority 形参（2026-12-09 阀族先行）。"""
+    import inspect
+    try:
+        return any(param.name == "priority"
+                   for param in list(inspect.signature(
+                       cls.poll).parameters.values())[1:])
+    except (TypeError, ValueError):
+        return False
+
+
 async def read_fresh(device, now_ms, min_interval_ms=FRESH_READ_MIN_INTERVAL_MS):
     """让设备**现读一次**总线，但同一拍内不重复读。
 
@@ -71,8 +84,14 @@ async def read_fresh(device, now_ms, min_interval_ms=FRESH_READ_MIN_INTERVAL_MS)
     last = getattr(device, "last_ok_ms", 0)
     if last and (now_ms - last) < min_interval_ms:
         return True, ""                 # 刚刚读过，复用
+    # [priority 2026-12-09] 客户端明确要最新值 ⇒ 排在后台轮询前面
+    # （控制后现读不插队的话还是要等一整圈，实测占控制往返的大头）。
+    # 按签名判断：阀族 poll 支持 priority 形参；其他设备照旧。
     try:
-        await device.poll(now_ms)
+        if _poll_takes_priority(type(device)):
+            await device.poll(now_ms, priority=True)
+        else:
+            await device.poll(now_ms)
         return True, ""
     except Exception as exc:                            # noqa: BLE001
         # 现读失败**不回退缓存**：调用方据此回 ok=false，让用户知道
@@ -196,6 +215,9 @@ class VfdM512(object):
         #: 情况下，光靠"频率在下降"会漏判一拍（实测首拍判成"加速中"）。
         #: 有这个标记就能从发出停止命令那一刻起直接判减速。
         self._stop_requested = False
+        #: [停止灯离线兜底 2026-12-08] 发停止命令的单调时钟起点（ms）；
+        #: 0 = 无在途停机。见 _stopping_intent 的超时兜底。
+        self._stop_req_ms = 0.0
         #: 最近一次 START/JOG 下发的方向（None=无在途方向命令）。
         #: [换向减速判据用] 状态字过零才翻向，这段"命令方向 ≠ 状态字方向"
         #: 的窗口就是换向减速——差值判据会把它误判成"加速中"（设定频率
@@ -311,7 +333,13 @@ class VfdM512(object):
 
         self._fail_streak = 0
         self.online = True
-        self.last_ok_ms = now_ms
+        # [last_ok_ms 必须写"数据到手时刻" 2026-12-09 实锅] 原来写传入的
+        # now_ms（_poll_loop 的**拍首**时刻）：本拍 7 个读组串行读，慢从站
+        # 单拍 3~5s，拍首时刻比"数据真正到手"早了整拍 ⇒ health() 的
+        # `now - last_ok_ms` 在阈值附近反复跨越 ⇒ 界面「数据过期↔正常」
+        # 每 1~3s 抖（板端现场 + 本机慢从站实验均复现）。写当前时刻才真实
+        # 反映数据年龄。
+        self.last_ok_ms = int(time.monotonic() * 1000)
         if self.ADDR_STATUS in self.raw:
             self._decode_state(self.raw[self.ADDR_STATUS])
         if self.ADDR_FAULT in self.raw:
@@ -323,7 +351,7 @@ class VfdM512(object):
         # [更新基准必须在本拍推导之后] 否则 decreasing 永远为 False
         self._last_out_hz = self.output_freq_hz()
         self._mark_telemetry_valid()
-        self.last_ok_ms = now_ms
+        self.last_ok_ms = int(time.monotonic() * 1000)
 
     def _note_group_failures(self, failed):
         """组级失败：限频打一行（含地址与异常码），**不冒泡成告警**。
@@ -432,6 +460,11 @@ class VfdM512(object):
     #: 永远差一点点（50Hz 给定下实测差 0.01~0.05Hz）。不留死区会把"恒速
     #: 运行"误判成"一直在加速/减速"，界面状态字永远在闪。
     PHASE_DEADBAND_HZ = 0.15
+    #: [停止灯离线兜底 2026-12-08] 停机窗口标记 _stop_requested 的超时
+    #: （毫秒）。变频器离线时 poll() 不跑、标记无唯一清除路径
+    #: （_derive_phase 不清）⇒ is_stopping() 永真 ⇒ 停止灯永久闪。
+    #: 真机减速最多几秒，10s 足够；超时即认为停机过程已结束。
+    STOP_PENDING_TIMEOUT_MS = 10000
 
     def _derive_phase(self):
         """按「输出频率 vs 设定频率」推导运行阶段（加速/减速/恒速/停机中）。
@@ -473,6 +506,7 @@ class VfdM512(object):
         if self._stop_requested and (out_hz is None
                                      or out_hz <= self.PHASE_DEADBAND_HZ):
             self._stop_requested = False      # 停到位，退出停机窗口
+            self._stop_req_ms = 0.0
 
         # [运行中换向减速] 命令方向 ≠ 状态字方向（状态字过零才翻）：输出
         # 在按减速时间降向 0，但设定频率镜像仍是给定——上面的差值判据会
@@ -584,6 +618,15 @@ class VfdM512(object):
         目标会被变频器自己改成 0。
         """
         out_hz = self.output_freq_hz()
+        # [停止灯离线兜底 2026-12-08] 停机窗口标记加超时：变频器离线时
+        # poll() 全失败，_derive_phase() 里唯一的清标记分支永不执行，
+        # 标记会永远挂着 ⇒ 停止灯按按钮组相位永久闪。超时后强制作废，
+        # 让判据退回频率门（在线且频率仍高才继续算停机）。
+        if self._stop_requested and self._stop_req_ms:
+            if (time.monotonic() * 1000.0 - self._stop_req_ms
+                    > self.STOP_PENDING_TIMEOUT_MS):
+                self._stop_requested = False
+                self._stop_req_ms = 0.0
         if self._stop_requested:
             return True
         target_hz = self.set_freq_hz()
@@ -650,14 +693,16 @@ class VfdM512(object):
         pct = int(round(hz / self.max_freq_hz * 10000.0))
         pct = max(-10000, min(10000, pct))
         master = self._master_get()
+        # [priority] 控制帧插队（2026-12-09）：不等后台轮询一整圈。
         await master.write_single(6, self.ADDR_FREQ_SET, pct & 0xFFFF,
-                                  unit=self.unit_id)
+                                  unit=self.unit_id, priority=True)
         return True
 
     async def send_command(self, code):
         master = self._master_get()
+        # [priority] 控制帧插队（2026-12-09）：不等后台轮询一整圈。
         await master.write_single(6, self.ADDR_CMD_WORD, code,
-                                  unit=self.unit_id)
+                                  unit=self.unit_id, priority=True)
         return True
 
     async def set_accel_time_s(self, seconds):
@@ -681,8 +726,9 @@ class VfdM512(object):
         raw = min(65535, raw)
         try:
             master = self._master_get()
+            # [priority] 控制帧插队（2026-12-09）：不等后台轮询一整圈。
             await master.write_single(6, self.ADDR_ACCEL_TIME, raw,
-                                      unit=self.unit_id)
+                                      unit=self.unit_id, priority=True)
         except Exception as exc:                        # noqa: BLE001
             return False, str(exc)
         return True, ""
@@ -743,6 +789,7 @@ class VfdM512(object):
 
         if op == proto.OP_START:
             self._stop_requested = False      # 重新启动，退出停机窗口
+            self._stop_req_ms = 0.0            # 同步清停机计时起点
             self._cmd_reverse = bool(reverse)  # 记命令方向（换向减速判据）
             if given_hz > 0:
                 await self.set_frequency(given_hz)
@@ -750,6 +797,7 @@ class VfdM512(object):
                                     else self.CMD_RUN_FORWARD)
         elif op == proto.OP_STOP:
             self._stop_requested = True
+            self._stop_req_ms = time.monotonic() * 1000.0
             self._cmd_reverse = None          # 停止覆盖换向：方向命令作废
             await self.send_command(self.CMD_DECEL_STOP)
         elif op == proto.OP_FREE_STOP:
@@ -759,6 +807,7 @@ class VfdM512(object):
         elif op == proto.OP_QUICK_STOP:
             # 本机无独立快停命令字：用减速停机（现场口径，见文档）
             self._stop_requested = True
+            self._stop_req_ms = time.monotonic() * 1000.0
             self._cmd_reverse = None
             await self.send_command(self.CMD_DECEL_STOP)
         elif op == proto.OP_RESET_FAULT:
@@ -1857,8 +1906,11 @@ class SmartValve(object):
         return max(0.0, min(100.0, pct))
 
     # ---- 采集 ----
-    async def poll(self, now_ms):
+    async def poll(self, now_ms, priority=False):
         """读一拍：FC01 一次拿全（当前/目标/状态），故障时补一帧 FC02。
+
+        :param priority: 控制帧插队（2026-12-09）——read_fresh 现读传 True，
+            后台轮询缺省 False（语义见 modbus.RtuMaster._yield_to_priority）。
 
         失败处理同 TempHum：偶发一拍失败保留上一拍数据继续推送，连续
         FAILS_TO_OFFLINE 拍才判离线（失败沿调用链冒泡给 _poll_loop 记日志）。
@@ -1870,7 +1922,8 @@ class SmartValve(object):
         if advance_ms is not None:
             advance_ms(now_ms)
         try:
-            bits = await master.read(1, 0x0000, 40, unit=self.unit_id)
+            bits = await master.read(1, 0x0000, 40, unit=self.unit_id,
+                                     priority=priority)
         except modbus.ModbusError as exc:
             self._fail_streak += 1
             self.last_error = str(exc)
@@ -1973,19 +2026,30 @@ class SmartValve(object):
             return False, "开度不合法：%r" % (pos_pct,)
         master = self._master_get()
         raw = self.POS_BASE + int(round(pos * 10.0))
+        # [priority] 控制帧插队（2026-12-09）：不等后台轮询一整圈。
         try:
             await master.write_single(6, self.REG_TARGET, raw,
-                                      unit=self.unit_id)
+                                      unit=self.unit_id, priority=True)
         except modbus.ModbusError as exc:
             return False, "下发失败：%s" % exc
         self._cmd_target = pos
         self._cmd_at = int(time.monotonic() * 1000)
         self._cmd_active = True
         self.target_pct = pos
-        # [下一次 set_position 清超时] 重新计时：旧超时文字一并清掉。
-        self.fault_text = ""
-        self.text = ""
-        self.state = proto.HsfValveState.Moving
+        # [故障在身不降级 2026-12-09] faultStop 全停走本方法（set_regulator
+        # → set_position(0)）；设备故障未清时把 state 降成 Moving 会让报警
+        # 边沿误判"故障消失"（基线翻 False）→ 下一拍真 Fault 再报 ⇒ 双报
+        # （C13 实测竞态：写帧排队时长决定偶发/必现）。故障着就该显示故障；
+        # 故障回 0 后下一拍 poll 自然恢复动作态。
+        # [判据只认实时故障 2026-12-09] control==CTRL_FAULT / _fault_mask
+        # 是 poll 实时读的故障位；fault_text 可能只是超时残留——「下一次
+        # set_position 清超时」是既有口径（B7e），不能被它挡住。
+        _ctrl = ((getattr(self, "status_byte", 0) >> 4) & 0x03)
+        if not (self._fault_mask or _ctrl == self.CTRL_FAULT):
+            # [下一次 set_position 清超时] 重新计时：旧超时文字一并清掉。
+            self.fault_text = ""
+            self.text = ""
+            self.state = proto.HsfValveState.Moving
         self._log("%s：下发目标开度 %.1f%%（raw=%d）"
                   % (self.name, pos, raw))
         return True, ""
@@ -1995,12 +2059,308 @@ class SmartValve(object):
         master = self._master_get()
         try:
             await master.write_single(6, self.REG_TARGET, self.STOP_RAW,
-                                      unit=self.unit_id)
+                                      unit=self.unit_id, priority=True)
         except modbus.ModbusError as exc:
             return False, "停止下发失败：%s" % exc
         self._cmd_active = False
         self._cmd_target = None
         self._log("%s：已下发停止（raw=%d）" % (self.name, self.STOP_RAW))
+        return True, ""
+
+    # ---- 健康 ----
+    def health(self, now_ms, stale_ms):
+        if not self.enabled:
+            return proto.HEALTH_OFFLINE, 0, False, "未配置"
+        if not self.online:
+            return proto.HEALTH_OFFLINE, 0, False, "从站失联"
+        if now_ms - self.last_ok_ms > stale_ms:
+            return proto.HEALTH_STALE, 0, True, "无有效数据"
+        if self.state == proto.HsfValveState.Fault:
+            return proto.HEALTH_FAULT, 0, True, (self.fault_text or "执行器故障")
+        return proto.HEALTH_OK, 0, True, ""
+
+
+# ============================================================================
+#        ZXQ 智能调节阀（protocol="zxq"；与 SmartValve 平行的第二族执行器）
+# ============================================================================
+
+class ZxqSmartValve(object):
+    """ZXQ 系列智能调节阀（Modbus-RTU，4 寄存器视图，protocol="zxq"）。
+
+    [协议口径 —— 2026-12-07 接口约定（ZXQ 说明书文本 verify/tmp_zxq_text.txt）]
+    与 SmartValve（精小型执行器）**平行**的另一族执行器：接口同构（构造 /
+    poll / set_position / stop / health），装配按 cfg 条目的 protocol 键
+    二选一（app.py），本类不继承 SmartValve——两族协议无公共寄存器面，
+    独立实现，改一族不牵动另一族：
+      * FC03 读 0x0000 × 4：[远程/本地, 实际阀位, 设定阀位, 错误码]，
+        16 位大端（逐字标准 Modbus 字序，master 已解成 int 列表）；
+        开度 = (raw - 1999) / 10.0（0.1%/步，夹 0..100）。
+      * FC06 写 0x0002 = 1999 + 开度% × 10（0%→1999、100%→2999）。
+      * 停止 = 写 1999（0% 目标）——ZXQ 没有「停在当前位置」码，停止就是
+        "走回全关"。
+      * **每次 set_position 先 FC06 写 0x0000 = 1 切远程**（幂等：已是
+        远程也照写；写失败才算失败——本地模式下写目标会被执行器忽略，
+        装"下发成功"是假象）。
+
+    [状态判定不靠状态字节] ZXQ 视图里没有 run/limit 状态字节，故障只有
+    错误码寄存器：0x0003 != 0 → Fault，健康文字「ZXQ错误码 N」带原码。
+    动作中/到位按**纯开度阈值**判：|pos - 目标| > 0.5% → Moving，≤0.5%
+    → 到位（收口在途命令）；0% → Closed、100% → Open、中间位 Open 带
+    text（客户端 HsfValveState 渲染面与 SmartValve 同构）。
+
+    [在线判定] 连续 FAILS_TO_OFFLINE(3) 拍失败才判离线，之前保留上一拍
+    数据（同 SmartValve：RTU 下偶发一拍超时是常态，一失败就掉线会让
+    健康表在「正常/失联」之间闪跳）。
+
+    [命令超时] 下发目标后超 move_timeout_ms 仍未到位 → 写 1999（停到
+    0%）+ 判 Fault；下一次 set_position 清超时（重新计时）。
+
+    [fault_text 单一事实源] 错误码寄存器：非 0 写「ZXQ错误码 N」、回 0
+    即清（设备侧故障已复位，不能把旧文字一直挂着）。动作超时的文字只在
+    当拍成立，下拍按寄存器重算（报警锁存在 app 层按边沿锁，设备层不背
+    历史包袱）。
+    """
+
+    #: 0% 的原始值（0.1%/步：1999→0.0%、2999→100.0%；快照 raw 键同源）。
+    POS_BASE = 1999
+    #: FC03 读起址（连读 4 个字：远程/实际/设定/错误码）。
+    REG_BASE = 0x0000
+    #: FC06 写目标开度的寄存器地址（设定阀位）。
+    REG_TARGET = 0x0002
+    #: 远程/本地寄存器（FC06 写 1 = 远程；本类只写这一个值）。
+    REG_REMOTE = 0x0000
+    #: 远程位的值。
+    REMOTE_ON = 1
+    #: 到位阈值（百分点）：|pos - 目标| ≤ 0.5 视为到位（纯开度判据）。
+    ARRIVED_EPS = 0.5
+    #: 连续失败多少拍才判离线（同 SmartValve；500ms 拍 → 约 1.5s）。
+    FAILS_TO_OFFLINE = 3
+
+    def __init__(self, master_factory, unit_id, bus="b", name="ZXQ调节阀",
+                 move_timeout_ms=20000, log=None, poll_ms=500):
+        self._master_factory = master_factory
+        self._master = None
+        self.unit_id = unit_id
+        #: 挂哪条 485（"a"/"b"；装配处从 cfg 条目传来，非法回落 "b"）。
+        self.bus = bus if bus in ("a", "b") else "b"
+        self.name = name
+        #: 本台自己的 485 轮询周期（毫秒；归一口径与 SmartValve 同源）。
+        #:
+        #: 装配处从 cfg 条目 items[i]["poll_ms"] 传来（缺/非法 load 已回
+        #: 500）；远程 itemPollMs SET 成功后同步本属性 → 改完下拍生效
+        #: （app._poll_loop 的 period_dev_attr="poll_ms" 口径）。
+        self.poll_ms = _sv_poll_ms(poll_ms)
+        #: 动作超时（毫秒）：下发目标后超时仍未到位 → 写 1999 + 判故障。
+        self.move_timeout_ms = max(1000, int(move_timeout_ms))
+        self._log = log or (lambda msg: None)
+        # ---- 工程值（上一拍快照）----
+        self.pos_pct = 0.0        #: 当前开度（% 0..100，1 位小数）
+        self.target_pct = -1.0    #: 目标开度（%；**-1 = 未知/无目标**）
+        self.raw = self.POS_BASE  #: 当前阀位原始值（1999..2999，寄存器 0x0001）
+        self.state = proto.HsfValveState.Unknown
+        self.fault_text = ""      #: 故障文字（「ZXQ错误码 N」；无故障为空）
+        self.text = ""            #: 快照说明（故障文字或"中间位 xx.x%"）
+        #: 最近一拍的错误码原值（0 = 无故障；快照 s{i}_errorCode 键用）。
+        self.error_code = 0
+        # ---- 通讯状态 ----
+        self.enabled = True       #: 装配处只对启用项建对象；留给"未配置"判定
+        self.online = False
+        self.last_ok_ms = 0
+        self.last_error = ""
+        #: 连续失败次数（偶发一拍超时不判离线，见类注释）。
+        self._fail_streak = 0
+        # ---- 远程位缓存（省一帧；2026-12-09）----
+        # [背景] ttyS4/9600 路 B 共享一条总线、站间强制 200ms 间隙；
+        #   ZXQ 的 set_position 原先每次都写 0x0000=1 切远程 + 写 0x0002
+        #   两帧，拖动滑块后要排队等 3 帧 => 4~5s 才动作。
+        #   但 poll 每拍读 0x0000×4，regs[0] 就是远程位——已在远程时
+        #   根本不必再写这一帧。故缓存读到的远程位：仅在"已在远程"时
+        #   跳过切远程帧（2 帧→1 帧，延迟减半）；本地/未知仍照写
+        #   （fail-closed：本地模式下写目标会被执行器忽略，不能装成功）。
+        self._remote_known = False   #: poll 是否读到过远程位
+        self._remote_on = False      #: 最近一拍读到的远程位（!=0 视为远程）
+        # ---- 命令跟踪（超时判据）----
+        self._cmd_target = None   #: 在途目标（%；None=无在途命令）
+        self._cmd_at = 0          #: 下发时刻（monotonic 毫秒）
+        self._cmd_active = False  #: 是否有在途命令要判超时
+
+    # ---- 连接 ----
+    def _master_get(self):
+        if self._master is None:
+            self._master = self._master_factory()
+        return self._master
+
+    async def close(self):
+        await close_master(self._master)
+        self._master = None
+
+    # ---- 解码 ----
+    @staticmethod
+    def _pct_of(raw):
+        """原始阀位 → 开度百分比（夹 0..100）。"""
+        pct = (int(raw) - ZxqSmartValve.POS_BASE) / 10.0
+        return max(0.0, min(100.0, pct))
+
+    # ---- 采集 ----
+    async def poll(self, now_ms, priority=False):
+        """读一拍：FC03 连读 0x0000 × 4（远程/实际/设定/错误码）。
+
+        :param priority: 控制帧插队（2026-12-09）——read_fresh 现读传 True。
+        
+
+        失败处理同 SmartValve：偶发一拍失败保留上一拍数据继续推送，连续
+        FAILS_TO_OFFLINE 拍才判离线（失败沿调用链冒泡给 _poll_loop 记日志）。
+        """
+        master = self._master_get()
+        # [虚拟模型墙钟推进] 行程按真实时间走；挂总线事务上的推进会被一拍
+        # N 次事务放大（SmartValve.poll 同款；真 master 没有该方法，跳过）。
+        advance_ms = getattr(master, "advance_ms", None)
+        if advance_ms is not None:
+            advance_ms(now_ms)
+        try:
+            regs = await master.read(3, self.REG_BASE, 4, unit=self.unit_id,
+                                     priority=priority)
+        except modbus.ModbusError as exc:
+            self._fail_streak += 1
+            self.last_error = str(exc)
+            if self._fail_streak >= self.FAILS_TO_OFFLINE:
+                self.online = False
+            raise
+        if not isinstance(regs, (list, tuple)) or len(regs) < 4:
+            # 应答短于请求（不该发生，防御）：按整拍失败走同一收口。
+            self._fail_streak += 1
+            self.last_error = "FC03 应答不足 4 寄存器（%r）" % (regs,)
+            if self._fail_streak >= self.FAILS_TO_OFFLINE:
+                self.online = False
+            raise modbus.ModbusError(self.last_error)
+        # [远程位缓存] regs[0] 就是远程/本地（!=0 = 远程）。写目标前靠它
+        # 省掉"切远程"帧（见 __init__ 的 2026-12-09 注释）。
+        self._remote_known = True
+        self._remote_on = (int(regs[0]) & 0xFFFF) != 0
+        raw_cur = int(regs[1]) & 0xFFFF     # 实际阀位
+        raw_tgt = int(regs[2]) & 0xFFFF     # 设定阀位
+        self.raw = raw_cur
+        self.pos_pct = self._pct_of(raw_cur)
+        # [目标 <1999 = 无目标] 与 SmartValve 同口径：按 -1 上报（载荷键
+        # target 的"-1=未知/无目标"口径），不解成 0%。
+        self.target_pct = (self._pct_of(raw_tgt) if raw_tgt >= self.POS_BASE
+                           else -1.0)
+        self.error_code = int(regs[3]) & 0xFFFF
+
+        # ---- 状态判定（故障 > 动作中 > 到位；纯开度阈值，无状态字节）----
+        if self.error_code != 0:
+            self.fault_text = "ZXQ错误码 %d" % self.error_code
+            self.state = proto.HsfValveState.Fault
+            self.text = self.fault_text
+        else:
+            # 错误码回 0 → 清文字（设备侧故障已复位，见类注释）。
+            self.fault_text = ""
+            # 到位收口：|pos - 在途目标| ≤ 0.5% → 命令完成，不再计时。
+            if self._cmd_active and self._cmd_target is not None \
+                    and abs(self.pos_pct - self._cmd_target) <= self.ARRIVED_EPS:
+                self._cmd_active = False
+            moving = (self.target_pct >= 0.0
+                      and abs(self.pos_pct - self.target_pct)
+                      > self.ARRIVED_EPS)
+            if moving:
+                self.state = proto.HsfValveState.Moving
+                self.text = ""
+            elif self.pos_pct <= 0.5:
+                self.state = proto.HsfValveState.Closed
+                self.text = ""
+            elif self.pos_pct >= 99.5:
+                self.state = proto.HsfValveState.Open
+                self.text = ""
+            else:
+                # 停在中间位：状态仍算"开位"（开度在键里给，客户端自显），
+                # text 说明中间位百分比（SmartValve 同款口径）。
+                self.state = proto.HsfValveState.Open
+                self.text = "中间位 %.1f%%" % self.pos_pct
+
+        # ---- 命令跟踪：超时写 1999（停到 0%）+ 判故障 ----
+        if (self._cmd_active and self._cmd_target is not None
+                and (now_ms - self._cmd_at) > self.move_timeout_ms):
+            # [先取目标再 stop] stop() 自己会清 _cmd_target，日志要在
+            # 清掉之前把"卡在哪个目标"取出来（SmartValve 同款顺序）。
+            timed_out_target = self._cmd_target
+            ok, err = await self.stop()
+            self._cmd_active = False
+            self.state = proto.HsfValveState.Fault
+            self.text = "动作超时（未到位）"
+            self.fault_text = self.text
+            self._log("%s：动作超时（目标 %.1f%% 当前 %.1f%%）已下发停止%s"
+                      % (self.name, timed_out_target, self.pos_pct,
+                         "" if ok else "（失败：%s）" % err))
+            self._cmd_target = None
+
+        # ---- 成功收口 ----
+        self._fail_streak = 0
+        self.online = True
+        self.last_ok_ms = now_ms
+        self.last_error = ""
+
+    # ---- 控制 ----
+    async def set_position(self, pos_pct):
+        """下发目标开度（先 FC06 写 0x0000=1 切远程，再写 0x0002）。
+
+        :returns: (ok, err)。成功记在途命令（超时判据启动）并清旧故障；
+                  切远程或写目标失败返回 (False, 错误文字)，不动命令跟踪。
+        """
+        try:
+            pos = max(0.0, min(100.0, float(pos_pct)))
+        except (TypeError, ValueError):
+            return False, "开度不合法：%r" % (pos_pct,)
+        master = self._master_get()
+        # [省帧：已在远程就不写 0x0000] 2026-12-09。poll 每拍读到的远程位
+        # 缓存在 _remote_on：确已在远程 ⇒ 跳过这一帧（路 B 9600 少一帧
+        # = 少 ~200ms 排队）；本地 / 从未 poll 过（未知）⇒ 照写，fail-closed
+        # （本地模式下写目标会被设备忽略，不能装"下发成功"）。
+        if not (self._remote_known and self._remote_on):
+            # [priority] 控制帧插队（2026-12-09）：不等后台轮询一整圈。
+            try:
+                await master.write_single(6, self.REG_REMOTE, self.REMOTE_ON,
+                                          unit=self.unit_id, priority=True)
+            except modbus.ModbusError as exc:
+                return False, "切远程失败：%s" % exc
+            # 写成功后本台确已远程，后续同拍内不必再写。
+            self._remote_known = True
+            self._remote_on = True
+        raw = self.POS_BASE + int(round(pos * 10.0))
+        # [priority] 控制帧插队（2026-12-09）：不等后台轮询一整圈。
+        try:
+            await master.write_single(6, self.REG_TARGET, raw,
+                                      unit=self.unit_id, priority=True)
+        except modbus.ModbusError as exc:
+            return False, "下发失败：%s" % exc
+        self._cmd_target = pos
+        self._cmd_at = int(time.monotonic() * 1000)
+        self._cmd_active = True
+        self.target_pct = pos
+        # [故障在身不降级 2026-12-09] faultStop 全停走本方法（set_regulator
+        # → set_position(0)）；设备故障未清时把 state 降成 Moving 会让报警
+        # 边沿误判"故障消失"（基线翻 False）→ 下一拍真 Fault 再报 ⇒ 双报
+        # （C13 实测竞态：写帧排队时长决定偶发/必现）。故障着就该显示故障；
+        # 故障回 0 后下一拍 poll 自然恢复动作态。
+        if self.error_code == 0:
+            # [下一次 set_position 清超时] 重新计时：旧超时文字一并清掉。
+            self.fault_text = ""
+            self.text = ""
+            self.state = proto.HsfValveState.Moving
+        self._log("%s：下发目标开度 %.1f%%（raw=%d）"
+                  % (self.name, pos, raw))
+        return True, ""
+
+    async def stop(self):
+        """立即停止（FC06 写 1999 = 0% 目标——ZXQ 的停止就是"走回全关"）。"""
+        master = self._master_get()
+        try:
+            await master.write_single(6, self.REG_TARGET, self.POS_BASE,
+                                      unit=self.unit_id, priority=True)
+        except modbus.ModbusError as exc:
+            return False, "停止下发失败：%s" % exc
+        self._cmd_active = False
+        self._cmd_target = None
+        self._log("%s：已下发停止（raw=%d）" % (self.name, self.POS_BASE))
         return True, ""
 
     # ---- 健康 ----
@@ -2309,9 +2669,15 @@ class DosingValve(object):
     清超时（重新计时，与 SmartValve 口径一致——那里写 1000 停止，这里
     按协议补"目标=当前位置"的等价动作）。
 
-    [状态判定] |pos-target|>0.5（%）或超时 ⇒ Moving/Fault；否则按开度：
-    ≤0.5% Closed / ≥99.5% Open / 中间位 Open 带 text（与 SmartValve
-    状态面同构，客户端复用 HsfValveState 渲染）。
+    [状态判定] |pos-target|>ARRIVE_TOL_PCT（%）或超时 ⇒ Moving/Fault；
+    否则按开度：≤0.5% Closed / ≥99.5% Open / 中间位 Open 带 text（与
+    SmartValve 状态面同构，客户端复用 HsfValveState 渲染）。
+
+    [为什么 ARRIVE_TOL_PCT = 3.0] 现场这台比例阀（2026-12-07 COM17 实测）
+    下发 25°（≈27.8%）后稳态停在 22.8°（≈25.3%），偏差约 2.5 个百分点
+    ——阀体机械死区/标定使然，不是没到位。旧的 0.5% 判据会一直判"动作中"
+    直到 20s 超时误报故障。放宽到 3%（≈2.7°）容纳该稳态偏差；Closed/
+    Open 的物理阈值（0.5%/99.5%）不受影响。
     """
 
     #: FC06 写目标位置的寄存器地址。
@@ -2320,6 +2686,9 @@ class DosingValve(object):
     REG_CURRENT = 0x0003
     #: 满量程原始值（9000 = 90.00°）。
     RAW_FULL = 9000
+    #: 到位判定容差（百分点）：|pos_pct - 目标| ≤ 此值视为到位。
+    #: 容纳现场比例阀的机械稳态偏差（见类注释），勿与 Closed/Open 物理阈值混用。
+    ARRIVE_TOL_PCT = 3.0
     #: 连续失败多少拍才判离线（采集周期 1000ms ⇒ 约 3s）。
     FAILS_TO_OFFLINE = 3
 
@@ -2383,8 +2752,11 @@ class DosingValve(object):
         return max(0.0, min(100.0, int(raw) / 90.0))
 
     # ---- 采集 ----
-    async def poll(self, now_ms):
+    async def poll(self, now_ms, priority=False):
         """读一拍：FC03 读 0x0003×1 → 当前位置；状态判定 + 命令超时收口。
+
+        :param priority: 控制帧插队（2026-12-09）——read_fresh 现读传 True。
+        
 
         [虚拟模型墙钟推进] 行程按真实时间走（master.advance_ms 推进
         wants_poll_clock 模型；SmartValve.poll 同款；真 master 没有该方法，
@@ -2396,7 +2768,7 @@ class DosingValve(object):
             advance_ms(now_ms)
         try:
             vals = await master.read(3, self.REG_CURRENT, 1,
-                                     unit=self.unit_id)
+                                     unit=self.unit_id, priority=priority)
         except modbus.ModbusError as exc:
             self._fail_streak += 1
             self.last_error = str(exc)
@@ -2413,7 +2785,7 @@ class DosingValve(object):
 
         # ---- 命令跟踪：到位收口 / 超时判故障 ----
         if self._cmd_active and self._cmd_target is not None \
-                and abs(self.pos_pct - self._cmd_target) <= 0.5:
+                and abs(self.pos_pct - self._cmd_target) <= self.ARRIVE_TOL_PCT:
             self._cmd_active = False       # 已到位，不再计时
         if (self._cmd_active and self._cmd_target is not None
                 and (now_ms - self._cmd_at) > self.move_timeout_ms):
@@ -2423,7 +2795,8 @@ class DosingValve(object):
             timed_out_target = self._cmd_target
             try:
                 await master.write_single(6, self.REG_TARGET,
-                                          int(self.raw), unit=self.unit_id)
+                                          int(self.raw), unit=self.unit_id,
+                                          priority=True)
                 ok, err = True, ""
             except modbus.ModbusError as exc:
                 ok, err = False, str(exc)
@@ -2445,7 +2818,7 @@ class DosingValve(object):
         if self._timed_out:
             pass                          # 超时态已定（上面刚判），不再覆盖
         elif self._cmd_active and self._cmd_target is not None \
-                and abs(self.pos_pct - self._cmd_target) > 0.5:
+                and abs(self.pos_pct - self._cmd_target) > self.ARRIVE_TOL_PCT:
             self.state = proto.HsfValveState.Moving
             self.text = ""
         elif self.pos_pct <= 0.5:
@@ -2478,9 +2851,10 @@ class DosingValve(object):
             return False, "开度不合法：%r" % (pos_pct,)
         master = self._master_get()
         raw = self.raw_of(pos)
+        # [priority] 控制帧插队（2026-12-09）：不等后台轮询一整圈。
         try:
             await master.write_single(6, self.REG_TARGET, raw,
-                                      unit=self.unit_id)
+                                      unit=self.unit_id, priority=True)
         except modbus.ModbusError as exc:
             return False, "下发失败：%s" % exc
         self._cmd_target = pos
@@ -2489,6 +2863,15 @@ class DosingValve(object):
         self._timed_out = False            # 下一次 set_position 清超时
         self.target_pct = pos
         self.target_deg = raw / 100.0
+                # [故障在身不降级 2026-12-09] faultStop 全停走本方法（set_regulator
+        # → set_position(0)）；设备故障未清时把 state 降成 Moving 会让报警
+        # 边沿误判"故障消失"（基线翻 False）→ 下一拍真 Fault 再报 ⇒ 双报
+        # （C13 实测竞态：写帧排队时长决定偶发/必现）。故障着就该显示故障；
+        # 故障回 0 后下一拍 poll 自然恢复动作态。
+        # [守卫撤除 2026-12-09] Dosing 的 Fault 只来自动作超时（无持续
+        # 故障寄存器）：超时被本方法清掉后 pos 朝新目标走，不会再回
+        # Fault ⇒ 无 ZXQ 那种双报竞态；而「下一次 set_position 清超时」
+        # 是既有口径（B4h），守卫反而误伤。
         self.fault_text = ""
         self.text = ""
         self.state = proto.HsfValveState.Moving

@@ -164,6 +164,14 @@ WAL_AUTOCHECKPOINT_PAGES = 128
 #: 周期；2s 足够把 -wal 压在几百 KB 量级（与 128 页口径同量级）。
 CHECKPOINT_INTERVAL_S = 2.0
 
+#: **分页窗口 COUNT 缓存**的条数上限（LRU：命中挪到末尾、超限摘最旧）。
+#: [2026-12-06 性能优化] 关键字分页的 `COUNT(*)` 要对全表逐行现算显示
+#: 表达式再 LIKE（4 万行实测一次 **~300ms**），而翻页时同一窗口每页都要
+#: 数一次 → 把「上一页算过的总数」按窗口缓存起来。键是（时间窗 + 关键字
+#: + 列）的组合，同一时刻活跃的分页会话就一两个 → 16 条足够；再大只是
+#: 白占内存。
+COUNT_CACHE_MAX = 16
+
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS history (
     ts        INTEGER PRIMARY KEY,   -- epoch 毫秒（采样时刻）
@@ -256,6 +264,17 @@ class Store(object):
         #: 撒谎（AGENTS「应答里没有的字段不要当成已关闭」）。落盘只是
         #: 不留历史，不影响"刚刚发生过什么"。
         self._last_alarm = None
+        #: **分页窗口 COUNT 缓存**（2026-12-06 性能优化）。键 =
+        #: (表名, 时间窗 WHERE, 时间窗参数元组, 关键字 LIKE 归一形,
+        #: 显示列下标元组)；值 = (指纹, 总数)。指纹 =
+        #: (时间窗裸 COUNT(*), MAX(rowid))，毫秒级（索引范围扫 + 点查）；
+        #: 每次取缓存前先验指纹，指纹变了就重算 → 库变了缓存自动失效，
+        #: 不需要写路径广播失效。上限 COUNT_CACHE_MAX，LRU 淘汰。
+        #: [为什么不做线程锁] 分页读跑在工作线程（asyncio.to_thread），
+        #: 多线程可能同时读写这个 dict；dict 的单键取/放/删是 GIL 原子
+        #: 操作，竞态最坏是「两个线程把同一个窗口各算一遍」或「同值互相
+        #: 覆盖」，都不产生错数 → 不加锁（读路径排队反而把优化吃掉）。
+        self._count_cache = {}
 
         # ---- 容量限额（远端设置页在线改，不需重开库）----
         self._max_bytes = 0             # 0 = 不限
@@ -982,6 +1001,11 @@ class Store(object):
         self._open_cfg_path = None
         self._pause_reason = ""
         self._segments = []
+        # [分页 COUNT 缓存] 缓存内容只对「当前这个库文件」有效（指纹里的
+        # 裸 COUNT/MAX(rowid) 都是本库的数）。open_for 重开与 _rotate 换
+        # 分段都先走 close → 在这里清一次就盖住所有换库路径，不会把旧库
+        # 的总数带给新库。
+        self._count_cache.clear()
 
     @property
     def db_path(self):
@@ -1785,6 +1809,10 @@ class Store(object):
                     " COALESCE(text, ''), dev FROM alarms" + clause
                     + " ORDER BY ts DESC, rowid DESC LIMIT ? OFFSET ?",
                     params + [int(limit), int(offset)]).fetchall()
+                # [2026-12-06 评估过分页 COUNT 缓存，**不动**] 告警是事件
+                # 级小表（现场量级远低于历史/日志）；按同规模 4 万行最坏
+                # 情形实测「页+总数」也仅 11.5ms（COUNT 占比 ~99% → COUNT
+                # ~11.3ms），低于 20ms 的动工门槛，缓存收益不成比例。
                 window = -1
                 if with_count:
                     window = int(conn.execute(
@@ -1977,14 +2005,13 @@ class Store(object):
                 .replace("_", "\\_") + "%"
         ]
 
-    def _history_where(self, lo_ms=None, hi_ms=None, before_ms=None,
-                       kw=None, kw_cols=None):
-        """历史分页的 WHERE 子句 + 参数（时间 + 关键字 + 列）。
+    def _history_time_only(self, lo_ms=None, hi_ms=None, before_ms=None):
+        """仅时间条件（不含关键字）的 WHERE 子句 + 参数。
 
-        [所有筛选条件都在库里筛] 分页的总数必须与页内容同一口径：客户端
-        先取一页再丢掉不合条件的行，会出现「这一页全被滤空、页码却还
-        算着」的怪状 —— 关键字在有分页时更是**完全失效**（命中行在别的
-        页上，永远翻不到）。故时间/关键字/列三者都走同一条 WHERE。
+        [为什么单抽出来] 关键字分页的 COUNT 缓存要算「便宜指纹」=
+        时间窗裸 COUNT(*)（走 idx_history_ts 的索引范围扫，毫秒级）；
+        指纹的时间条件必须与完整 WHERE 里的时间条件**逐字相同**，
+        两个函数共用这一段才不会各自漂移。
         """
         conds, params = [], []
         if lo_ms is not None:
@@ -1996,8 +2023,26 @@ class Store(object):
         if before_ms is not None:
             conds.append("ts <= ?")
             params.append(int(before_ms))
-        kw_sql, kw_params = self._keyword_condition(kw, kw_cols)
         where = (" WHERE " + " AND ".join(conds)) if conds else ""
+        return where, params
+
+    def _history_where(self, lo_ms=None, hi_ms=None, before_ms=None,
+                       kw=None, kw_cols=None):
+        """历史分页的 WHERE 子句 + 参数（时间 + 关键字 + 列）。
+
+        [所有筛选条件都在库里筛] 分页的总数必须与页内容同一口径：客户端
+        先取一页再丢掉不合条件的行，会出现「这一页全被滤空、页码却还
+        算着」的怪状 —— 关键字在有分页时更是**完全失效**（命中行在别的
+        页上，永远翻不到）。故时间/关键字/列三者都走同一条 WHERE。
+
+        [结构约定：关键字参数恒为 params 末元素] 条件顺序 = 时间条件
+        （_history_time_only 产出）再接关键字条件；关键字最多贡献**一个**
+        参数（转义后的 LIKE 串）→ kw 非空时 `params[-1]` 就是关键字的
+        归一形（COUNT 缓存键依赖这个次序）。改本函数的拼装顺序时必须
+        同步检查两处缓存键的取法（count_history / query_history_page）。
+        """
+        where, params = self._history_time_only(lo_ms, hi_ms, before_ms)
+        kw_sql, kw_params = self._keyword_condition(kw, kw_cols)
         if kw_sql:
             # 没有时间条件时 where 还是空串，得去掉 kw_sql 开头的 " AND "
             if where:
@@ -2137,9 +2182,95 @@ class Store(object):
         except (TypeError, ValueError):
             return 0.0, 0.0
 
+    # ---- 分页窗口 COUNT 缓存（2026-12-06 性能优化）----
+    #
+    # [病灶] 关键字分页的总数 `SELECT COUNT(*) FROM history + where` 里
+    # 的关键字条件要对**每一行**现算 23 个显示表达式、串接成一条长文本
+    # 再 LIKE（见 _keyword_condition 的剖析），LIKE '%kw%' 又用不上索引
+    # → 命中与否都要扫全表。4 万行库实测单次 **300.5ms**（0 命中的最坏
+    # 情形页+总数 601ms），翻页时**每页一次**。而翻页期间数据通常不动
+    # → 把「这个窗口的总数」缓存起来，用便宜指纹判断「数据动没动」。
+    #
+    # [指纹 = (时间窗裸 COUNT(*), MAX(rowid))] 两条都是毫秒级：
+    #   · 裸 COUNT 走 idx_history_ts 的索引范围扫（不碰显示表达式）；
+    #   · MAX(rowid) 是点查 —— 有新行插入或最新行被删它就变；
+    #   · 环形裁剪删窗口内的旧行 → 裸 COUNT 变；删窗口外的最旧行不影响
+    #     本窗口的总数（缓存照用，本就正确）。
+    # 每次取缓存前先验指纹：指纹同 → 缓存总数与现算逐值一致；指纹变
+    # → 重算并更新。**不需要写路径广播失效**（懒校验），写路径零改动。
+    #
+    # [语义与旧行为的关系] 翻页期间新数据入库/裁剪删行 → 指纹变 → 总数
+    # 重算刷新，与"每页现算"的旧行为一致；指纹不变的窗口内总数**绝对
+    # 一致**（数据没变，同一个 WHERE 的 COUNT 不可能算出别的数）。
+    #
+    # [已知边界] history 的 ts 是 INTEGER PRIMARY KEY（rowid 别名），
+    # INSERT OR REPLACE 同 ts 重写时 rowid 不变、裸 COUNT 也不变 → 这种
+    # 改写指纹看不见。写入口径里 ts 取采样时刻（毫秒墙钟、分钟/秒级节拍）
+    # → 同毫秒且内容不同的重写实际不可达；万一发生，影响也只是这一条
+    # 缓存的总数差 1，下一次指纹可见的写入即自愈。
+    #
+    # [并发] 分页读跑在工作线程（asyncio.to_thread），多线程可能同时
+    # 读写 _count_cache；dict 的单键取/放/删是 GIL 原子操作，竞态最坏
+    # 是「两个线程把同一个窗口各算一遍」或「同值互相覆盖」，不产生错数
+    # → 不加锁（读路径排队反而把优化吃掉）。指纹查询与页查询同在
+    # _reader_lock 内、同一条读连接上 → 与既有的读串行化口径一致。
+
+    def _count_fingerprint(self, conn, table, where_time, params_time):
+        """便宜指纹 (时间窗裸 COUNT(*), MAX(rowid))，一条 SQL 取回。
+
+        失败（sqlite3.Error）直接上抛，调用方按「指纹不可得」处理。
+        table 只接本文件的字面量（"history"），不接用户输入。
+        """
+        row = conn.execute(
+            "SELECT (SELECT COUNT(*) FROM " + table + where_time + "),"
+            " (SELECT MAX(rowid) FROM " + table + ")",
+            params_time).fetchone()
+        return (int(row[0] or 0), int(row[1] or 0))
+
+    def _cached_window_count(self, conn, table, where, params, where_time,
+                             params_time, kw_norm, kw_cols):
+        """带指纹失效的分页窗口 COUNT（history 表专用，见上方块注释）。
+
+        :param where/params: 完整 WHERE（时间 + 关键字）与参数（真 COUNT 用）
+        :param where_time/params_time: 仅时间条件（指纹用，须与 where 里的
+            时间部分逐字相同，由 _history_time_only 统一产出）
+        :param kw_norm: 关键字的归一形（转义后的 LIKE 串；无关键字 None）
+        :param kw_cols: 显示列下标（None/[] 同义，都算全列）
+        """
+        # 缓存键 = 「问的是哪个窗口」的归一形。lo/hi/before 不直接进键，
+        # 用它们拼出的时间 WHERE + 参数进键（同窗口恒同串，None/给出在
+        # 串里天然区分）；kw 用转义后的 LIKE 串（含转义语义，比原始
+        # 关键字更准：'a%b' 与 'a\%b' 转义后不同串、匹配语义也不同）。
+        key = (table, where_time, tuple(params_time), kw_norm,
+               tuple(kw_cols) if kw_cols else ())
+        try:
+            fp = self._count_fingerprint(conn, table, where_time, params_time)
+        except sqlite3.Error:
+            fp = None                 # 指纹取不到 → 当失效，直算不缓存
+        else:
+            # pop+回放：命中时把键挪到末尾（LRU 触摸），超限摘最旧。
+            cached = self._count_cache.pop(key, None)
+            if cached is not None and cached[0] == fp:
+                self._count_cache[key] = cached
+                return int(cached[1])
+        count = int(conn.execute(
+            "SELECT COUNT(*) FROM " + table + where,
+            params).fetchone()[0])
+        if fp is not None:
+            self._count_cache[key] = (fp, count)
+            while len(self._count_cache) > COUNT_CACHE_MAX:
+                self._count_cache.pop(next(iter(self._count_cache)))
+        return count
+
     def count_history(self, lo_ms=None, hi_ms=None, before_ms=None,
                       kw=None, kw_cols=None):
-        """满足条件的总行数（分页总数）。库未开 = 0。"""
+        """满足条件的总行数（分页总数）。库未开 = 0。
+
+        [2026-12-06 缓存] 无关键字时 COUNT 本来就走索引（4 万行 ~0.2ms），
+        缓存对它无感；带关键字时同一窗口重复计数从 ~300ms 降到指纹校验
+        的 ~0.3ms（数据动了就重算，口径见上方「分页窗口 COUNT 缓存」
+        块注释）。
+        """
         where, params = self._history_where(lo_ms, hi_ms, before_ms,
                                             kw, kw_cols)
         conn = self._reader_conn()
@@ -2147,9 +2278,13 @@ class Store(object):
             return 0
         try:
             with self._reader_lock:
-                return int(conn.execute(
-                    "SELECT COUNT(*) FROM history" + where,
-                    params).fetchone()[0])
+                t_where, t_params = self._history_time_only(
+                    lo_ms, hi_ms, before_ms)
+                return self._cached_window_count(
+                    conn, "history", where, params, t_where, t_params,
+                    # 关键字归一形 = params 末元素（_history_where 的
+                    # 结构约定：时间参数在前、关键字参数至多一个在后）。
+                    params[-1] if kw else None, kw_cols)
         except sqlite3.Error:
             return 0
 
@@ -2193,11 +2328,19 @@ class Store(object):
                 # "数总数"，66 分钟的绝大部分是这个。导出**不需要** total
                 # （终止靠短批；客户端只用它写"命中 N 条"）⇒ 回 -1 表示
                 # 未知。界面翻页（未带 export）照旧数。
+                # [分页窗口 COUNT 缓存 2026-12-06] 界面翻页的窗口在翻页
+                # 期间是固定的（客户端首屏发 beforeTs 锚点、翻页原样回传
+                # —— bridge.py/HsfLinkClient.c 同口径），总数却每页现算
+                # （4 万行带关键字实测 ~300ms/页）→ 改走带指纹失效的缓存，
+                # 数据没动的窗口直接用上一页算过的总数（口径见
+                # _cached_window_count 上方的块注释）。
                 window = -1
                 if with_count:
-                    window = int(conn.execute(
-                        "SELECT COUNT(*) FROM history" + where,
-                        params).fetchone()[0])
+                    t_where, t_params = self._history_time_only(
+                        lo_ms, hi_ms, before_ms)
+                    window = self._cached_window_count(
+                        conn, "history", where, params, t_where, t_params,
+                        params[-1] if kw else None, kw_cols)
         except sqlite3.Error:
             return [], 0
         return list(reversed(rows)), window
@@ -2264,6 +2407,11 @@ class Store(object):
                 # [导出模式不数总数 2026-11-17] 同历史页：导出每批一次
                 # COUNT 纯属浪费（日志表无关键字时很便宜，有关键字同样是
                 # 全表扫）。-1 = 未知。
+                # [2026-12-06 评估过分页 COUNT 缓存，**不动**] 日志关键字
+                # 条件只串接 text/category 两个 COALESCE 列（历史页是 23
+                # 个显示表达式）→ 4 万行库实测「页+总数」合计仅 10.1ms，
+                # COUNT 占比再高也在 20ms 量级以下；缓存/指纹的额外往返
+                # （裸 COUNT + MAX(rowid)）本身就要 ~0.3ms，收益不成比例。
                 window = -1
                 if with_count:
                     window = int(conn.execute(

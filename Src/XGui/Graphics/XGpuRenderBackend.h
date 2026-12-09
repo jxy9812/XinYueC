@@ -125,6 +125,19 @@ bool XGpuRenderBackend_softwareOnlyActive(void);
 unsigned XGpuRenderBackend_framePressure(const XGpuRenderBackend* self);
 
 /**
+ * @brief      驱动帧是否处于录制中（beginFrame 后未 endFrame）。
+ * @details    flush 边界收口判定（XPainter_closeWindowFrame）：开放帧
+ *             必须保持 painter 槽位（下一 flush 嵌套复用，直到首个放行
+ *             帧 presentToWindow 收口）；已收口帧清槽（否则下一 painter
+ *             往已结束的录制缓冲写命令 ⇒ 全量软件回退）。驱动未实现该
+ *             能力（GL 无帧对象）恒返回 false，槽照旧逐 flush 清理。
+ *             只在 flush 边界（安全点）消费，不在帧中途依赖其一致性。
+ * @param      self 会话；NULL/无效/未实现返回 false。
+ * @return     true=帧开放（录制中）；false=已收口/无帧。
+ */
+bool XGpuRenderBackend_frameRecording(const XGpuRenderBackend* self);
+
+/**
  * @brief      提交一条 GPU 解析抗锯齿线段（M4；可选能力）。
  * @details    薄转发到驱动的 drawAaLine（片元按屏幕空间导数做覆盖率
  *             羽化；GL 与 Vulkan 均已实现，VK 用生成的 SPIR-V 1.0
@@ -272,6 +285,21 @@ int XGpuRenderBackend_windowDegradedFramePending(XWindow* window);
 /** @brief 置位/清零该窗的整窗恢复挂起标志（置位 1，恢复完成清 0）。 */
 void XGpuRenderBackend_setWindowDegradedFramePending(XWindow* window,
                                                      int pending);
+
+/**
+ * @brief      查询窗口会话 acquire 健康度（2026-12-07 swap 不可达自愈）。
+ * @details    true=本会话 acquire stall（换链不可达，虚拟显示栈特征）
+ *             ⇒ swap 呈现腿应粘性改走 readback；false=健康。由驱动实现
+ *             支撑（Vulkan：连续 acquire 超时计数 ≥3 **或** 32 帧滚动
+ *             均值 >20ms——后者抓「每帧都慢但没到超时线」的节流环境，
+ *             见 XGpuRenderDriver_vulkan.c 的 xvkl_acquire_stalled）；
+ *             无该查询能力的驱动恒 false（不降级）。与 setSessionDegraded
+ *             粘性位独立——后者会被 beginWindowFrame 单帧成功清零，
+ *             不能承载"这台机器就是赌不赢"的长期事实。
+ * @param      window 顶层窗口；未知窗返回 false。
+ * @return     true=acquire 不可达，swap 应降级。
+ */
+bool XGpuRenderBackend_windowAcquireStalled(XWindow* window);
 
 /**
  * @brief      兼容写入口（存量调用点迁移期保留）：写轨本体在

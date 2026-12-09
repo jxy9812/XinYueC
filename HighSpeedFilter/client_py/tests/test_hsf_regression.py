@@ -1383,6 +1383,13 @@ HIST_COL_DOMAIN = {
     # 压力1/压力2：模拟量「压力1」「压力2」通道（未配/读不到为 null）。
     "press1_mpa": "num",
     "press2_mpa": "num",
+    # [加药流量计 2026-12-05 线上列 24→28] 数值列 num（未配/读不到为
+    # null）；单位列是文本（'L/min' / 'L'，与 flow_unit/total_unit 同款
+    # —— C1 显示列 "2.40 L/min"/"86.400 L" 就是用它拼的）。
+    "dosing_flow": "num",
+    "dosing_flow_unit": "str",
+    "dosing_total": "num",
+    "dosing_total_unit": "str",
 }
 
 #: **C 客户端解析历史应答的下标契约**（client/ui/HsfLinkHistory.c）：
@@ -5873,6 +5880,13 @@ def main():
     if only:
         groups = _ui_groups()
         for name in only:
+            # [§30 独立组名 2026-12-07] run_ui_clickthrough（主窗真实点击
+            # 回归）不在 _ui_groups()——它是主流程段、自带私有 sim，原先只
+            # 能靠全量带到（7 分钟）。挂个组名让「只跑出问题的段」成立
+            # （单跑约 90s；收口红哪组跑哪组，不再全量陪跑）。
+            if name == "ui30":
+                run_ui_clickthrough()
+                continue
             for fn in groups.get(name, ()):
                 try:
                     fn()
@@ -5880,7 +5894,18 @@ def main():
                     check("%s（执行异常）" % name, False,
                           "%s: %s" % (type(exc).__name__, exc))
         print("SUBRESULT PASS %d FAIL %d SKIP %d" % (PASS, FAIL, SKIP))
-        return 0 if FAIL == 0 else 1
+        # [退出期 AV 根修 2026-12-09] 崩溃全部发生在 SUBRESULT 之后
+        # （段断言全过、结果已产出；faulthandler 实测 <no Python frame>
+        # = 主线程已进解释器 finalize），同代码时而崩时而不崩 = 关闭时
+        # GC 销毁顺序非确定（段内局部 win/bridge 与模块级 _APP 谁先
+        # 析构无契约 ⇒ 双删/悬垂 ⇒ access violation；textfit 的「探测
+        # 线程往已删页面 emit」RuntimeError 同族）。结果已打出 ⇒ flush
+        # 后 os._exit 硬退，跳过 finalize 的非确定析构（daemon 探测线程
+        # 一并终止）。退出码语义不变（父进程仍按 0/1 折叠，非 0/1 才判
+        # 崩溃）。
+        sys.stdout.flush()
+        sys.stderr.flush()
+        os._exit(0 if FAIL == 0 else 1)
 
     # --- 纯本地段（不需要服务端）---
     try:
@@ -8575,9 +8600,10 @@ def run_client(host=None, port=0):
     check("流量页在索引 18（页号追加末尾）",
           reg.page_name(18) == "流量" and reg.PAGE_MONITOR_FLOW == 18,
           "%s / %s" % (reg.page_name(18), reg.PAGE_MONITOR_FLOW))
-    check("流量页订阅流量计+进水泵",
+    check("流量页订阅流量计+进水泵+加药流量计",
           set(flowp.TOPICS) == {proto.TOPIC_FLOWMETER_STATUS,
-                                proto.TOPIC_PUMP_STATUS},
+                                proto.TOPIC_PUMP_STATUS,
+                                proto.TOPIC_DOSING_FLOW_STATUS},
           "%s" % sorted(flowp.TOPICS))
     check("流量页趋势 = 流量/流速/正反向累积/产水量/清洗量六条",
           [k for k, _n in flowp.TREND_SERIES]
@@ -8639,6 +8665,34 @@ def run_client(host=None, port=0):
     check("泵名字由服务端给（写到卡标题）",
           flowp._pump_card.title_label.text() == "进水泵",
           flowp._pump_card.title_label.text())
+
+    # [两台泵 2026-12-08] 卡标题改中性名「水泵」；下拉列各泵名；
+    # 状态行只反映选中台（泵 0 停止 ⇒ 状态行不因泵 1 运行而变）。
+    m.pump.apply({"count": 2, "staleMs": 5000,
+                  "v0_name": "进水泵", "v0_on": False,
+                  "v0_ready": True, "v0_valid": True,
+                  "v1_name": "加药搅拌泵", "v1_on": True,
+                  "v1_ready": True, "v1_valid": True})
+    flowp.refresh()
+    app.processEvents()
+    check("两台起卡标题改中性名「水泵」（标题不指向某台）",
+          flowp._pump_card.title_label.text() == "水泵",
+          flowp._pump_card.title_label.text())
+    check("两台下拉开、含两台泵名（isHidden 判显隐不依赖窗口 show）",
+          (not flowp.pump_combo.isHidden())
+          and flowp.pump_combo.itemText(0) == "进水泵"
+          and flowp.pump_combo.itemText(1) == "加药搅拌泵",
+          "items=%s" % [flowp.pump_combo.itemText(i)
+                        for i in range(flowp.pump_combo.count())])
+    check("状态行只反映选中台（泵1运行不改变泵0的停止显示）",
+          "停止" in flowp._pump_state.text(),
+          flowp._pump_state.text())
+    # 恢复单台场景（后续断言口径不变）
+    m.pump.apply({"count": 1, "staleMs": 5000,
+                  "v0_name": "进水泵", "v0_on": False,
+                  "v0_ready": True, "v0_valid": True})
+    flowp.refresh()
+    app.processEvents()
     check("泵停止态：启动可点", flowp.btn_pump_on.isEnabled()
           or not bridge.is_connected(),
           "connected=%s" % bridge.is_connected())
@@ -9010,25 +9064,18 @@ def run_client(host=None, port=0):
                     "v4_name": "备用阀A", "v4_state": 0, "v4_ready": True,
                     "v5_name": "备用阀B", "v5_state": 2, "v5_ready": False})
     home.refresh(force=True)
-    check("阀1 已开（文案+绿）",
-          home._valve_state[0].text() == "● 已开"
-          and "#2E7D32" in home._valve_state[0].styleSheet(),
-          "%s %s" % (home._valve_state[0].text(),
-                     home._valve_state[0].styleSheet()[:60]))
-    check("阀2 已关（灰蓝）",
-          home._valve_state[1].text() == "● 已关"
-          and "#37474F" in home._valve_state[1].styleSheet(),
-          home._valve_state[1].text())
-    check("阀4 故障（红）",
-          home._valve_state[3].text() == "● 故障"
-          and theme.CLR_FAULT in home._valve_state[3].styleSheet(),
-          home._valve_state[3].text())
-    check("阀5 未知（灰）", home._valve_state[4].text() == "● 状态未知",
-          home._valve_state[4].text())
-    check("阀6 未配置（灰，与『未知』是两件事）",
-          home._valve_state[5].text() == "● 未配置"
-          and "#9E9E9E" in home._valve_state[5].styleSheet(),
-          home._valve_state[5].text())
+    # [2026-12-09 位图化] _valve_state = ValveBmp（valve_state() =
+    # (颜色, 孔槽角, 旋转中)）：已开=竖直 90°、已关=横置 0°、动作中旋转。
+    vs = [w.valve_state() for w in home._valve_state]
+    check("阀1 已开（绿 + 孔槽竖直 90°）",
+          vs[0] == ("#2E7D32", 90, False), vs[0])
+    check("阀2 已关（灰蓝 + 孔槽横置 0°）",
+          vs[1] == ("#37474F", 0, False), vs[1])
+    check("阀4 故障（红 + 旋转停）",
+          vs[3][0] == theme.CLR_FAULT and vs[3][2] is False, vs[3])
+    check("阀5 未知（灰）", vs[4][0] == "#9E9E9E", vs[4])
+    check("阀6 未配置（浅灰，与『未知』是两件事）",
+          vs[5][0] == home.VALVE_NA_COLOR, vs[5])
     check("阀名由服务端下发", home._valve_name[0].text() == "进水阀",
           home._valve_name[0].text())
     # [缺省阀名 2026-11-23 用户口径逐台工艺名] 服务端没下发 name 时按
@@ -9168,10 +9215,33 @@ def run_client(host=None, port=0):
           m2.auto_running is False, repr(m2.auto_running))
 
     # 还原成服务端真实状态
-    bridge.refresh_run_mode()
-    for _ in range(20):
-        app.processEvents()
-        time.sleep(0.05)
+    # [等应答落地 + 重发 2026-12-06] 上面 ④⑤ 两步往 model 注入了 mode=1；
+    # 还原靠 refresh_run_mode 的应答把它洗回服务端真值。实测（探针，
+    # HSF_CLIENT_DEBUG=1）：这条查询在「建窗 + 切页 + 1Hz 轮询」同窗里
+    # 会被服务端串行分发道的积压拖到 **~4s** 才回（客户端 request 缺省
+    # 超时 3s ⇒ 先超时摘表，应答晚到记「无匹配请求」被丢弃），固定
+    # 20×50ms=1s 更等不到 → 注入值滞留 → 下面 H 组「停止态：启动钮可点
+    # / 点击启动」五条被「自动模式：远程控制已被禁用」闸门连坐红
+    # （2026-12-06 门禁 + 本机连跑复现）。修法：**落地前重发**（查询是
+    # 幂等纯读，重发无副作用；探针实测积压过去后重发立即命中），
+    # 总上限 20s——等不到照红不掩盖（与 §1「重试仍失败照红」同口径）。
+    _mode_restored = []
+
+    def _query_run_mode():
+        bridge.refresh_run_mode(
+            on_done=lambda _doc: _mode_restored.append(1))
+
+    _deadline = time.time() + 20.0
+    while time.time() < _deadline and not _mode_restored:
+        _query_run_mode()
+        _until = time.time() + 5.0
+        while time.time() < _until and not _mode_restored:
+            app.processEvents()
+            time.sleep(0.05)
+    check("§I 还原：模式查询应答落地（服务端真值洗回 model）",
+          bool(_mode_restored) and bridge.model.run_mode != 1,
+          "落地=%s run_mode=%r" % (bool(_mode_restored),
+                                   bridge.model.run_mode))
 
     # ---- H. 真实点击（连服务端时才跑）----
     #
@@ -12633,38 +12703,48 @@ def m_homecrd_part_c_buttons(app, home, model):
     home.refresh(force=True)
     app.processEvents()
 
-    states = [lbl.text() for lbl in home._btn_state]
-    check("急停：常闭且回路通 ⇒ 正常",
-          states[0] == "● 正常", states[0])
-    check("启动：常开且未按 ⇒ 未按",
-          states[1] == "● 未按", states[1])
-    check("停止：常闭且通 ⇒ 未按",
-          states[2] == "● 未按", states[2])
-    check("复位：常开且未按 ⇒ 未按",
-          states[3] == "● 未按", states[3])
-    check("启动灯灭", states[4] == "● 灭", states[4])
-    check("停止灯亮", states[5] == "● 亮", states[5])
-    check("复位灯灭", states[6] == "● 灭", states[6])
+    # [2026-12-09 设备化] _btn_state = 4 台**带灯按钮**设备位图
+    # （device_state() = (面色, pressed, lit)）：启动绿/停止红/复位蓝，
+    # 急停红蘑菇恒亮红（触发=凹陷）；灯亮=全亮+光晕。启动与启动灯是
+    # **同一台设备**（面色不变灰，灯只决定亮暗）。
+    devices = [w.device_state() for w in home._btn_state]
+    check("按钮组卡 = 4 台带灯按钮设备（set_device 可辨）",
+          len(devices) == 4
+          and all(hasattr(w, "set_device") for w in home._btn_state),
+          "%d 台" % len(devices))
+    check("急停：常闭且回路通 ⇒ 红蘑菇凸起（未触发）",
+          devices[0] == (theme.CLR_FAULT, False, False), devices[0])
+    check("启动：未按且灯灭 ⇒ 绿面暗一档",
+          devices[1] == (theme.CLR_OK, False, False), devices[1])
+    check("停止：常闭且通 ⇒ 红面未按（停止灯亮 ⇒ 全亮）",
+          devices[2] == (theme.CLR_FAULT, False, True), devices[2])
+    check("复位：常开且未按 ⇒ 蓝面暗一档",
+          devices[3] == (home.BTN_RESET_BLUE, False, False), devices[3])
+    check("停止灯亮 ⇒ 停止设备全亮+灯亮位",
+          home._btn_state[2]._lit is True, home._btn_state[2]._lit)
 
     # 急停无信号（按下或断线）⇒ 红「急停」
     doc["di"] = (1 << 14)
     dev.apply(doc)
     home.refresh(force=True)
     app.processEvents()
-    check("急停无信号 ⇒ 红「急停」",
-          home._btn_state[0].text() == "● 急停"
-          and theme.CLR_FAULT in home._btn_state[0].styleSheet(),
-          home._btn_state[0].text())
+    check("急停无信号 ⇒ 红蘑菇按下（触发）",
+          home._btn_state[0].device_state()
+          == (theme.CLR_FAULT, True, False),
+          home._btn_state[0].device_state())
 
     # 停止按下（常闭 ⇒ 0）；启动按下（常开 ⇒ 1）；复位按下（常开 ⇒ 1）
     doc["di"] = (1 << 12) | (1 << 13) | (1 << 15)
     dev.apply(doc)
     home.refresh(force=True)
     app.processEvents()
-    states = [lbl.text() for lbl in home._btn_state]
-    check("启动按下（常开 1）⇒ 按下", states[1] == "● 按下", states[1])
-    check("停止按下（常闭 0）⇒ 按下", states[2] == "● 按下", states[2])
-    check("复位按下（常开 1）⇒ 按下", states[3] == "● 按下", states[3])
+    devices = [w.device_state() for w in home._btn_state]
+    check("启动按下（常开 1）⇒ 绿面凹陷",
+          devices[1] == (theme.CLR_OK, True, False), devices[1])
+    check("停止按下（常闭 0）⇒ 红面凹陷（灯仍亮）",
+          devices[2] == (theme.CLR_FAULT, True, True), devices[2])
+    check("复位按下（常开 1）⇒ 蓝面凹陷",
+          devices[3] == (home.BTN_RESET_BLUE, True, False), devices[3])
 
     # 通道改名（现场接线换了口）⇒ 客户端按名字找，不是写死通道号
     doc2 = dict(doc)
@@ -12683,9 +12763,11 @@ def m_homecrd_part_c_buttons(app, home, model):
     dev.apply(doc2)
     home.refresh(force=True)
     app.processEvents()
-    states = [lbl.text() for lbl in home._btn_state]
-    check("通道改号后仍按名字找（急停正常）", states[0] == "● 正常", states[0])
-    check("通道改号后仍按名字找（停止灯亮）", states[5] == "● 亮", states[5])
+    devices = [w.device_state() for w in home._btn_state]
+    check("通道改号后仍按名字找（急停红蘑菇凸起）",
+          devices[0] == (theme.CLR_FAULT, False, False), devices[0])
+    check("通道改号后仍按名字找（停止灯亮）",
+          devices[2] == (theme.CLR_FAULT, False, True), devices[2])
 
     # 缺通道 ⇒ 「未配置」提示
     doc3 = {"di": 0, "do": 0, "count": 16, "valid": True, "staleMs": 5000}
@@ -12701,8 +12783,9 @@ def m_homecrd_part_c_buttons(app, home, model):
     dev.apply(doc3)
     home.refresh(force=True)
     app.processEvents()
-    check("数字量模块离线 ⇒ 触点显示 --",
-          home._btn_state[0].text() == "● --", home._btn_state[0].text())
+    check("数字量模块离线 ⇒ 四台设备浅灰（无数据）",
+          home._btn_state[0].device_state() == (None, False, False),
+          home._btn_state[0].device_state())
 
 
 def m_homecrd_part_d_auto_mode(app, home, model, bridge):
@@ -13259,33 +13342,38 @@ def m_homecrd_part_d_auto_mode(app, home, model, bridge):
                               model.auto_round, model.auto_round_total))
 
     # ---- D10 浊度仪卡里的进水泵状态（2026-11-12 用户定案）----
-    # 口径：on = **输出点**（现场无反馈），故文案用「通/断」+ 小字说明；
-    # 与浊度仪说明**共用一行**（首页要一屏放下），用富文本 span 上色。
+    # [2026-12-09 用户口径] 删掉「输出点（无反馈）」小字，换成叶轮位图
+    # 动画（PumpImpeller）：run=通（绿转）/stop=断（灰静止）/na=无数据
+    # （浅灰）；异常文案仍在说明行。与浊度仪说明**共用一行**。
     from hsfsrv_client import theme
     check("D10a 首页订阅进水泵主题",
           proto.TOPIC_PUMP_STATUS in home.topics(),
           hex(proto.TOPIC_PUMP_STATUS))
+    check("D10a2 泵行小件齐（标题「进水泵」+ 叶轮）",
+          home._pump_title.text() == "进水泵"
+          and hasattr(home._pump_spin, "set_state"),
+          "%r" % home._pump_title.text())
     pump = model.pump
     pump.apply({"count": 1, "v0_name": "进水泵", "v0_on": True,
                 "v0_ready": True, "v0_valid": True, "staleMs": 5000})
     home.refresh(force=True)
     app.processEvents()
     note = home._turb_note.text()
-    check("D10b 输出通 ⇒ 卡内显示「进水泵 … 通 …无反馈」",
-          "进水泵" in note and "通" in note and "无反馈" in note, note)
-    check("D10c 通态用绿色 span（可辨）",
-          "color:%s" % theme.CLR_OK in note, note)
+    check("D10b 输出通 ⇒ 叶轮转（run）且不再显示「无反馈」",
+          home._pump_spin.state() == "run"
+          and "无反馈" not in note
+          and "无反馈" not in home._pump_title.text(), note)
     pump.apply({"count": 1, "v0_name": "进水泵", "v0_on": False,
                 "v0_ready": True, "v0_valid": True, "staleMs": 5000})
     home.refresh(force=True)
     app.processEvents()
-    check("D10d 输出断 ⇒ 显示「断」",
-          "断" in home._turb_note.text(), home._turb_note.text())
+    check("D10d 输出断 ⇒ 叶轮停（stop 静止灰）",
+          home._pump_spin.state() == "stop", home._pump_spin.state())
     pump.apply({"count": 0})
     home.refresh(force=True)
     app.processEvents()
-    check("D10e 服务端未装配 ⇒ 「--」+ 未装配说明",
-          "--" in home._turb_note.text()
+    check("D10e 服务端未装配 ⇒ 叶轮 na + 未装配说明",
+          home._pump_spin.state() == "na"
           and "未装配" in home._turb_note.text(),
           home._turb_note.text())
     # ---- D10f 泵快照停推 ⇒ 数字量 DO 回显兜底（用户实锅：泵实际已开、
@@ -13297,11 +13385,8 @@ def m_homecrd_part_d_auto_mode(app, home, model, bridge):
     pump.updated_ms = 0                 # 泵主题没帧/已陈旧
     home.refresh(force=True)
     app.processEvents()
-    check("D10f 泵快照停推 ⇒ 用数字量 DO 回显兜底显示「通」",
-          "进水泵" in home._turb_note.text()
-          and "通" in home._turb_note.text()
-          and home._turb_note.text() != "--",
-          home._turb_note.text())
+    check("D10f 泵快照停推 ⇒ 用数字量 DO 回显兜底叶轮转（run）",
+          home._pump_spin.state() == "run", home._pump_spin.state())
     # 收尾：还原为未连接态（不污染后续段落）
     bridge.connected_flag = False
     bridge.role = proto.ROLE_ANONYMOUS
@@ -13933,9 +14018,12 @@ def m_homecrd_part_g_board_order(app):
         # 都可能成为同排最矮的一张 ⇒ **每张卡**都要"多余高度沉底"，否则
         # QVBox 把余高均摊到标题与正文之间 = 首行空白。判据：根布局末尾
         # 必须是 spacer。
+        # [2026-12-09 水条贴卡底] 流量计/加药卡的沉底 spacer 挪到了水条
+        # **之前**（水条钉死卡底缘）⇒ 判据从「末项是 spacer」放宽为
+        # 「根布局里存在 spacer 沉底件」（多余高度仍有人吸收，意图不变）。
         missing = [cid for cid, card in pg._board_cards.items()
-                   if card._lay.itemAt(card._lay.count() - 1).spacerItem()
-                   is None]
+                   if not any(card._lay.itemAt(i).spacerItem() is not None
+                              for i in range(card._lay.count()))]
         check("G2b 每张卡都能把多余高度沉底（首行不留空）",
               not missing, "缺 stretch：%s" % (missing,))
         # ---- G2c/G2d 电动球阀卡里的两台调节阀开度（2026-12-03）----
@@ -16199,35 +16287,86 @@ def m_remcfg_part_a_controls(app):
           == [t for _m, t in proto.AUTO_MODES],
           "%s" % [b["id"] for b in blocks])
     want_devs = [t for _i, t in proto.AUTO_DEVICES]
-    check("A6b 设备清单 10 项（6 阀 + 搅拌泵 + 进水泵 + 两台调节阀），"
-          "三块同源",
+    check("A6b 设备清单 11 项（6 阀 + 搅拌泵 + 进水泵 + 两台调节阀 + "
+          "加药搅拌泵），三块同源",
           all(b["devices"]._labels == want_devs for b in blocks)
           # [阀名 2026-11-23 用户口径逐台工艺名] 不再是「电动球阀N」。
           and want_devs == ["产水阀(1)", "反洗进水阀(2)", "进水阀(3)",
                             "排空阀(4)", "反洗出水阀(5)", "顺洗出水阀(6)"]
-          + ["搅拌泵", "进水泵", "进水调节阀", "加药调节阀"],
+          + ["搅拌泵", "进水泵", "进水调节阀", "加药调节阀", "加药搅拌泵"],
           "%s" % (blocks[0]["devices"]._labels if blocks else None))
-    # ---- A6vc 调节阀控制（2026-12-05 用户口径）----
+    # ---- A6b2 加药搅拌泵（2026-12-07 用户口径）----
+    # 新 id dosingStirPump 进 AUTO_DEVICES 末尾（不动既有下标）：
+    # 下拉渲染出新选项 / 构造态默认不勾 / 勾选走既有 devices 键 /
+    # 回显按 id 铺、含未知 id 的回显不丢已知项。
+    _ds_idx = [d for d, _t in proto.AUTO_DEVICES].index("dosingStirPump")
+    _ds_names = [t for _d, t in proto.AUTO_DEVICES]
+    check("A6b2a 下拉含「加药搅拌泵」且构造态默认不勾（缺省 devices "
+          "不含该 id）",
+          _ds_names[_ds_idx] == "加药搅拌泵"
+          and _ds_idx == len(_ds_names) - 1
+          and all("加药搅拌泵" in b["devices"]._labels for b in blocks)
+          and all(_ds_idx not in b["devices"].checked_indexes()
+                  for b in blocks)
+          and all(b["devices"].lineEdit().text() == "未选择" for b in blocks),
+          "idx=%s checked=%s text=%r"
+          % (_ds_idx,
+             [b["devices"].checked_indexes() for b in blocks],
+             blocks[0]["devices"].lineEdit().text()))
+    _ds_blk = blocks[0]["devices"]
+    _ds_blk._toggle_item(_ds_idx)
+    _ds_vals = page._auto_config_values()
+    check("A6b2b 勾上加药搅拌泵 → 载荷 devices 走既有键携带新 id",
+          _ds_vals["modes"]["produce"]["devices"] == ["dosingStirPump"],
+          "%s" % _ds_vals["modes"]["produce"]["devices"])
+    # 回显（服务端已认 id）⇒ 按下标铺回；含未知 id（老客户端发来）⇒
+    # 跳过不崩、已知项不丢。
+    page._populate_auto({"modes": {"produce": {
+        "devices": ["dosingStirPump", "inletPump", "ghostId"]}}})
+    check("A6b2c 回显铺回加药搅拌泵+进水泵（未知 id 丢弃，已知项不丢）",
+          blocks[0]["devices"].checked_indexes() == [7, _ds_idx],
+          "%s" % blocks[0]["devices"].checked_indexes())
+    _ds_vals = page._auto_config_values()
+    check("A6b2c-2 回显后载荷往返不含未知 id",
+          _ds_vals["modes"]["produce"]["devices"]
+          == ["inletPump", "dosingStirPump"],
+          "%s" % _ds_vals["modes"]["produce"]["devices"])
+    # 还原：清空勾选 + 清「已知模式集合」（后续 A6c/A6e 断言依赖构造态：
+    # 空选文案、载荷含全部通用模式）。
+    blocks[0]["devices"].set_checked_indexes([])
+    page._auto_known_modes = None
+    check("A6b2d 还原后回到空选「未选择」",
+          blocks[0]["devices"].checked_indexes() == []
+          and blocks[0]["devices"].lineEdit().text() == "未选择",
+          "%r" % blocks[0]["devices"].lineEdit().text())
+    # ---- A6vc 调节阀控制（2026-12-05 用户口径；2026-12-09 PID 全局化）----
     # 两块「进水调节阀/加药调节阀」：控制方式（固定开合度/流量闭环）+
-    # 固定开度 + 流量设定 + Kp/Ki/Kd；载荷/回显/权限闸三处接线。
+    # 固定开度 + 流量设定；Kp/Ki/Kd 与「自动整定」挪卡内「调节阀 PID
+    # （全局）」区，「同步 PID」按钮删除（全局一份，无处可同步）。
     from PyQt5.QtWidgets import QPushButton
     _vc_in = blocks[0].get("vc", {}).get("inletValve")
-    check("A6vc1 模式块两台调节阀控件齐全（方式/开度/流量设定/PID）",
+    check("A6vc1 模式块两台调节阀控件齐全且瘦身（方式/开度/流量设定；"
+          "无 PID 框/无整定/无同步按钮）",
           set(blocks[0].get("vc", {})) == {"inletValve", "dosingValve"}
           and _vc_in is not None
+          and set(_vc_in) == {"mode", "open", "flow", "fixed",
+                              "flow_row", "sync"}
           and _vc_in["mode"].count() == 2
           and _vc_in["mode"].currentData() == proto.AUTO_VC_MODE_FIXED
           and abs(_vc_in["open"].value() - 50.0) < 1e-9
           and abs(_vc_in["flow"].value() - 10.0) < 1e-9
-          and abs(_vc_in["kp"].value() - 5.0) < 1e-9
           and abs(blocks[0]["vc"]["dosingValve"]["flow"].value() - 2.0) < 1e-9,
-          "%s" % ([(k, v["mode"].count(), v["flow"].value())
+          "%s" % ([(k, sorted(v), v["mode"].count(), v["flow"].value())
                    for k, v in blocks[0].get("vc", {}).items()],))
     _vc_pl = page._auto_config_values()
     _pvc = (_vc_pl.get("modes", {}).get("produce") or {}).get(
         proto.AUTO_VC_KEY) or {}
-    check("A6vc2 auto 载荷含 valveControl（两台、缺省 fixed/50/10/2）",
+    check("A6vc2 模式级 valveControl 三键瘦身（无 kp/ki/kd）"
+          "+ 卡级 valvePid 缺省（5/1/0）",
           set(_pvc) == {"inletValve", "dosingValve"}
+          and set(_pvc["inletValve"]) == {proto.AUTO_VC_MODE,
+                                          proto.AUTO_VC_OPEN_PCT,
+                                          proto.AUTO_VC_FLOW_SET}
           and _pvc["inletValve"].get(proto.AUTO_VC_MODE)
           == proto.AUTO_VC_MODE_FIXED
           and abs(float(_pvc["inletValve"].get(
@@ -16235,8 +16374,18 @@ def m_remcfg_part_a_controls(app):
           and abs(float(_pvc["inletValve"].get(
               proto.AUTO_VC_FLOW_SET)) - 10.0) < 1e-9
           and abs(float(_pvc["dosingValve"].get(
-              proto.AUTO_VC_FLOW_SET)) - 2.0) < 1e-9,
-          "%s" % (_pvc,))
+              proto.AUTO_VC_FLOW_SET)) - 2.0) < 1e-9
+          and set(_vc_pl.get(proto.AUTO_PID_KEY) or {})
+          == {"inletValve", "dosingValve"}
+          and set(_vc_pl[proto.AUTO_PID_KEY]["inletValve"])
+          == {"kp", "ki", "kd"}
+          and abs(float(_vc_pl[proto.AUTO_PID_KEY]["inletValve"]["kp"])
+                  - 5.0) < 1e-9
+          and abs(float(_vc_pl[proto.AUTO_PID_KEY]["inletValve"]["ki"])
+                  - 1.0) < 1e-9
+          and abs(float(_vc_pl[proto.AUTO_PID_KEY]["dosingValve"]["kd"])
+                  - 0.0) < 1e-9,
+          "%s / pid=%s" % (_pvc, _vc_pl.get(proto.AUTO_PID_KEY)))
     page._populate_auto({"modes": {"produce": {
         proto.AUTO_VC_KEY: {"inletValve": {
             proto.AUTO_VC_MODE: proto.AUTO_VC_MODE_FLOW,
@@ -16244,17 +16393,57 @@ def m_remcfg_part_a_controls(app):
             proto.AUTO_VC_OPEN_PCT: 30.0,
             proto.AUTO_VC_KP: 6.0, proto.AUTO_VC_KI: 0.75,
             proto.AUTO_VC_KD: 0.1}}}}})
-    check("A6vc3 回显：flow/8.5/30/6/0.75/0.1 铺进产水模式块",
+    check("A6vc3 回显：flow/8.5/30 铺进产水模式块；残留 kp/ki/kd 宽松忽略",
           _vc_in["mode"].currentData() == proto.AUTO_VC_MODE_FLOW
           and abs(_vc_in["flow"].value() - 8.5) < 1e-9
           and abs(_vc_in["open"].value() - 30.0) < 1e-9
-          and abs(_vc_in["kp"].value() - 6.0) < 1e-9
-          and abs(_vc_in["ki"].value() - 0.75) < 1e-9
-          and abs(_vc_in["kd"].value() - 0.1) < 1e-9,
-          "%s/%s/%s/%s/%s/%s" % (
+          and "kp" not in _vc_in and "tune" not in _vc_in
+          and "sync_pid" not in _vc_in,
+          "%s/%s/%s keys=%s" % (
               _vc_in["mode"].currentData(), _vc_in["flow"].value(),
-              _vc_in["open"].value(), _vc_in["kp"].value(),
-              _vc_in["ki"].value(), _vc_in["kd"].value()))
+              _vc_in["open"].value(), sorted(_vc_in)))
+    # [PID 全局化 2026-12-09] 全局区：两阀各三框 + 整定钮，缺省 5/1/0。
+    check("A6vc3a 全局 PID 区就位（两阀各 Kp/Ki/Kd 框 + 自动整定钮）",
+          set(page._auto_pid) == {"inletValve", "dosingValve"}
+          and all(set(v) == {"kp", "ki", "kd", "tune"}
+                  and isinstance(v["tune"], QPushButton)
+                  for v in page._auto_pid.values())
+          and abs(page._auto_pid["inletValve"]["kp"].value() - 5.0) < 1e-9,
+          "%s" % ({k: sorted(v) for k, v in page._auto_pid.items()},))
+    page._populate_auto({proto.AUTO_PID_KEY: {
+        "inletValve": {"kp": 7.5, "ki": 0.5, "kd": 0.0},
+        "dosingValve": {"kd": 0.2}}})
+    check("A6vc3b valvePid 回显铺全局框（逐键铺、缺键保持缺省）",
+          abs(page._auto_pid["inletValve"]["kp"].value() - 7.5) < 1e-9
+          and abs(page._auto_pid["inletValve"]["ki"].value() - 0.5) < 1e-9
+          and abs(page._auto_pid["inletValve"]["kd"].value() - 0.0) < 1e-9
+          and abs(page._auto_pid["dosingValve"]["kd"].value() - 0.2) < 1e-9
+          and abs(page._auto_pid["dosingValve"]["kp"].value() - 5.0) < 1e-9
+          and abs(page._auto_pid["dosingValve"]["ki"].value() - 1.0) < 1e-9,
+          "%s" % ({k: {p: w.value() for p, w in v.items() if p != "tune"}
+                   for k, v in page._auto_pid.items()},))
+    page._populate_auto({proto.AUTO_PID_KEY: {
+        "inletValve": {"kp": 7.5, "ki": 0.5, "kd": 0.0},
+        # [框精度 2026-12-09] QDoubleSpinBox decimals=2 ⇒ 0.875 会被就地
+        # 圆成 0.88（与旧模式块 PID 框同款）——断言按框的精度出题。
+        "dosingValve": {"kp": 3.25, "ki": 0.88, "kd": 0.2}}})
+    page._populate_auto({"modes": {"produce": {
+        proto.AUTO_VC_KEY: {"inletValve": {
+            proto.AUTO_VC_MODE: proto.AUTO_VC_MODE_FLOW,
+            proto.AUTO_VC_FLOW_SET: 8.5,
+            proto.AUTO_VC_OPEN_PCT: 30.0}}}}})
+    check("A6vc3c 应答缺 valvePid ⇒ 全局框保持当前值（A4 不误改）",
+          abs(page._auto_pid["inletValve"]["kp"].value() - 7.5) < 1e-9
+          and abs(page._auto_pid["dosingValve"]["kp"].value() - 3.25) < 1e-9,
+          "%s/%s" % (page._auto_pid["inletValve"]["kp"].value(),
+                     page._auto_pid["dosingValve"]["kp"].value()))
+    _pid_pl = page._auto_config_values()[proto.AUTO_PID_KEY]
+    check("A6vc3d 载荷 valvePid 从全局框取值（round 3 位）",
+          abs(float(_pid_pl["inletValve"]["kp"]) - 7.5) < 1e-9
+          and abs(float(_pid_pl["dosingValve"]["kp"]) - 3.25) < 1e-9
+          and abs(float(_pid_pl["dosingValve"]["ki"]) - 0.88) < 1e-9
+          and abs(float(_pid_pl["dosingValve"]["kd"]) - 0.2) < 1e-9,
+          "%s" % _pid_pl)
     _role_vc = bridge.role
     bridge.role = proto.ROLE_USER
     page.refresh()
@@ -16268,6 +16457,18 @@ def m_remcfg_part_a_controls(app):
     check("A6vc5 管理员 ⇒ 两台调节阀控件可编辑",
           all(w.isEnabled() for w in _vc_widgets),
           "%s" % [w.isEnabled() for w in _vc_widgets])
+    # [PID 全局化 2026-12-09] 全局 PID 区随卡同闸（无管理权限置灰）。
+    _pid_widgets = [w for v in page._auto_pid.values() for w in v.values()]
+    bridge.role = proto.ROLE_USER
+    page.refresh()
+    check("A6vc5b 无管理权限 ⇒ 全局 PID 区（三框+整定钮）随卡置灰",
+          not any(w.isEnabled() for w in _pid_widgets),
+          "%s" % [w.isEnabled() for w in _pid_widgets])
+    bridge.role = proto.ROLE_ADMIN
+    page.refresh()
+    check("A6vc5c 管理员 ⇒ 全局 PID 区可编辑",
+          all(w.isEnabled() for w in _pid_widgets),
+          "%s" % [w.isEnabled() for w in _pid_widgets])
     # [按控制方式只显示对应控件 2026-12-05 用户口径] 固定开合度只显示
     # 开度框；流量闭环才显示流量设定/PID/自动整定按钮。
     _mvc = _vc_in["mode"]
@@ -16280,16 +16481,17 @@ def m_remcfg_part_a_controls(app):
              _mvc.currentData(), _mvc.findData(proto.AUTO_VC_MODE_FIXED),
              _mvc.findData(proto.AUTO_VC_MODE_FLOW)))
     _mvc.setCurrentIndex(_mvc.findData(proto.AUTO_VC_MODE_FLOW))
-    check("A6vc7 控制方式=流量闭环 ⇒ 显示流量/PID/自动整定，隐藏固定开度",
+    check("A6vc7 控制方式=流量闭环 ⇒ 显示流量行、隐藏固定开度"
+          "（整定/同步按钮已挪全局区，模式块不再有）",
           _vc_in["fixed"].isHidden()
           and not _vc_in["flow_row"].isHidden()
-          and isinstance(_vc_in.get("tune"), QPushButton),
-          "fixed_hidden=%s flow_hidden=%s tune=%s idx=%r data=%r"
-          % (_vc_in["fixed"].isHidden(),
-             _vc_in["flow_row"].isHidden(),
-             type(_vc_in.get("tune")).__name__,
-             _mvc.currentIndex(), _mvc.currentData()))
-    # 「自动整定」：点击发 start，轮询 status 拿回 Kp/Ki 回填。
+          and "tune" not in _vc_in and "sync_pid" not in _vc_in
+          and isinstance(page._auto_pid["inletValve"]["tune"], QPushButton),
+          "fixed_hidden=%s flow_hidden=%s mode_keys=%s"
+          % (_vc_in["fixed"].isHidden(), _vc_in["flow_row"].isHidden(),
+             sorted(_vc_in)))
+    # 「自动整定」（已挪全局区 2026-12-09）：点击发 start，轮询 status
+    # 拿回 Kp/Ki 回填**全局框**（不再回填模式块）。
     _tune_calls = []
     _orig_tune = page.ctx.bridge.valve_autotune
 
@@ -16307,7 +16509,8 @@ def m_remcfg_part_a_controls(app):
     page.ctx.bridge.is_connected = lambda: True
     page.ctx.bridge.valve_autotune = _spy_tune
     try:
-        _vc_in["tune"].click()
+        # [PID 全局化 2026-12-09] 整定钮在全局区；结果回填**全局框**。
+        page._auto_pid["inletValve"]["tune"].click()
         # 手动触发一次 1s 轮询（避免测试真等 1 秒）
         _tmr = getattr(page, "_auto_tune_timer", None)
         if _tmr is not None:
@@ -16317,52 +16520,28 @@ def m_remcfg_part_a_controls(app):
         page.ctx.bridge.is_connected = _orig_conn_tune
         if _tmr is not None:
             _tmr.stop()
-    check("A6vc8 自动整定：按钮发 start(inletValve) + status 回填 Kp/Ki/Kd",
+    check("A6vc8 自动整定：全局区按钮发 start(inletValve) + status 回填全局 Kp/Ki/Kd",
           ("inletValve", "start") in _tune_calls
           and ("inletValve", "status") in _tune_calls
-          and abs(_vc_in["kp"].value() - 7.5) < 1e-9
-          and abs(_vc_in["ki"].value() - 0.5) < 1e-9
-          and abs(_vc_in["kd"].value() - 0.0) < 1e-9
-          and _vc_in["tune"].isEnabled(),
+          and abs(page._auto_pid["inletValve"]["kp"].value() - 7.5) < 1e-9
+          and abs(page._auto_pid["inletValve"]["ki"].value() - 0.5) < 1e-9
+          and abs(page._auto_pid["inletValve"]["kd"].value() - 0.0) < 1e-9
+          and page._auto_pid["inletValve"]["tune"].isEnabled(),
           "calls=%s kp=%s ki=%s enabled=%s"
-          % (_tune_calls, _vc_in["kp"].value(), _vc_in["ki"].value(),
-             _vc_in["tune"].isEnabled()))
-    # [同步 PID 2026-12-06 用户「他们是同一个设备的」] 只复制 Kp/Ki/Kd 到
-    # 所有模式块与循环实例；流量设定/控制方式不被覆盖。
-    _sync_btn = _vc_in.get("sync_pid")
-    _vc_in["kp"].setValue(7.5)
-    _vc_in["ki"].setValue(0.5)
-    _vc_in["kd"].setValue(0.0)
-    _sync_base = (page._auto_inherit_for("produce").get(
-        proto.AUTO_VC_KEY) or {}).get("inletValve") or {}
-    _fake_inst = {proto.AUTO_INST_MODE: "produce",
-                  proto.AUTO_INST_CHILDREN: []}
-    page._cycle_rows.append({"data": _fake_inst})
-    try:
-        _sync_btn.click()
-    finally:
-        page._cycle_rows.pop()
-    _mode_sync_ok = all(
-        abs(float(b["vc"]["inletValve"]["kp"].value()) - 7.5) < 1e-9
-        and abs(float(b["vc"]["inletValve"]["ki"].value()) - 0.5) < 1e-9
-        and abs(float(b["vc"]["inletValve"]["kd"].value()) - 0.0) < 1e-9
-        for b in blocks)
-    _fake_sub = ((_fake_inst.get(proto.AUTO_VC_KEY) or {})
-                 .get("inletValve") or {})
-    check("A6vc9 同步 PID：只把 Kp/Ki/Kd 复制到全部模式与循环实例",
-          isinstance(_sync_btn, QPushButton)
-          and not _sync_btn.isHidden()
-          and _mode_sync_ok
-          and abs(float(_fake_sub.get(proto.AUTO_VC_KP, 0)) - 7.5) < 1e-9
-          and abs(float(_fake_sub.get(proto.AUTO_VC_KI, 0)) - 0.5) < 1e-9
-          and abs(float(_fake_sub.get(proto.AUTO_VC_KD, 0)) - 0.0) < 1e-9
-          # 空 valveControl 先按实例自己的模式级补齐，不能让继承静默丢失
-          and _fake_sub.get(proto.AUTO_VC_MODE)
-          == _sync_base.get(proto.AUTO_VC_MODE)
-          and abs(float(_fake_sub.get(proto.AUTO_VC_FLOW_SET, 0))
-                  - float(_sync_base.get(proto.AUTO_VC_FLOW_SET, 0))) < 1e-9,
-          "btn=%s modes=%s fake=%s"
-          % (_sync_btn, _mode_sync_ok, _fake_sub))
+          % (_tune_calls, page._auto_pid["inletValve"]["kp"].value(),
+             page._auto_pid["inletValve"]["ki"].value(),
+             page._auto_pid["inletValve"]["tune"].isEnabled()))
+    # [PID 全局化 2026-12-09 用户「PID 不用每个模式都设置，挪出去单独
+    # 设置」]「同步 PID」按钮随全局化删除（全局只有一份，无处可同步），
+    # `_sync_valve_pid` 一并拆除。回归锁改为：模式块无同步按钮/无 PID 框。
+    check("A6vc9 「同步 PID」已删：模式块无 sync_pid/kp/ki/kd，"
+          "页面无 _sync_valve_pid",
+          all("sync_pid" not in b["vc"][rid] and "kp" not in b["vc"][rid]
+              and "ki" not in b["vc"][rid] and "kd" not in b["vc"][rid]
+              for b in blocks for rid in proto.AUTO_VC_DEVICES)
+          and not hasattr(page, "_sync_valve_pid"),
+          "%s" % [[sorted(b["vc"][rid]) for rid in proto.AUTO_VC_DEVICES]
+                  for b in blocks])
     # [逐实例调节阀 2026-12-05 用户「自动循环模式里面怎么没有这些」]
     # 循环实例卡也要有同一套控件：继承单模式块的当前值、载荷带
     # valveControl、回显/显隐一致。
@@ -16375,12 +16554,16 @@ def m_remcfg_part_a_controls(app):
         _cdlg_vc = (_cdlg.values().get(proto.AUTO_VC_KEY) or {})
         _cdlg_in = _cdlg_vc.get("inletValve") or {}
         _cw = _cdlg.valve_editor.vc["inletValve"]
-        check("A6vc9 循环实例卡继承单模式 valveControl（flow/8.5/7.5/0.5）"
+        check("A6vc9b 循环实例卡继承单模式 valveControl（flow/8.5/30，三键）"
               "且按方式显隐",
               _cdlg_in.get(proto.AUTO_VC_MODE) == proto.AUTO_VC_MODE_FLOW
               and abs(float(_cdlg_in.get(proto.AUTO_VC_FLOW_SET)) - 8.5)
               < 1e-9
-              and abs(float(_cdlg_in.get(proto.AUTO_VC_KP)) - 7.5) < 1e-9
+              and abs(float(_cdlg_in.get(proto.AUTO_VC_OPEN_PCT)) - 30.0)
+              < 1e-9
+              and set(_cdlg_in) == {proto.AUTO_VC_MODE,
+                                    proto.AUTO_VC_OPEN_PCT,
+                                    proto.AUTO_VC_FLOW_SET}
               and _cw["fixed"].isHidden()
               and not _cw["flow_row"].isHidden(),
               "%s vis=%s/%s" % (_cdlg_in, _cw["fixed"].isHidden(),
@@ -16394,10 +16577,13 @@ def m_remcfg_part_a_controls(app):
         _c2vc = (_cdlg2.values().get(proto.AUTO_VC_KEY) or {}).get(
             "inletValve") or {}
         _c2w = _cdlg2.valve_editor.vc["inletValve"]
-        check("A6vc10 循环实例卡回显 valveControl（fixed/77%）且固定开度可见",
+        check("A6vc10 循环实例卡回显 valveControl（fixed/77%，三键瘦身）"
+              "且固定开度可见",
               _c2vc.get(proto.AUTO_VC_MODE) == proto.AUTO_VC_MODE_FIXED
               and abs(float(_c2vc.get(proto.AUTO_VC_OPEN_PCT)) - 77.0)
               < 1e-9
+              and set(_c2vc) == {proto.AUTO_VC_MODE, proto.AUTO_VC_OPEN_PCT,
+                                 proto.AUTO_VC_FLOW_SET}
               and not _c2w["fixed"].isHidden()
               and _c2w["flow_row"].isHidden(),
               "%s vis=%s/%s" % (_c2vc, _c2w["fixed"].isHidden(),
@@ -16610,6 +16796,147 @@ def m_remcfg_part_a_controls(app):
         m_remcfg_app().processEvents()
     _content_w = page.content.width()
     _view_w = page.scroll.viewport().width()
+    if _content_w > _view_w:
+        # [A6s 诊断 2026-12-06] 失败时打印最宽的几个行/控件（按「x + 最小
+        # 宽」右缘排序），一眼看出是谁把内容顶过视口。
+        from PyQt5.QtCore import QPoint as _QPoint
+        from PyQt5.QtWidgets import QWidget as _QW
+        _pushers = []
+        for _w in page.content.findChildren(_QW):
+            if not _w.isVisibleTo(page.content):
+                continue
+            try:
+                _right = (_w.mapTo(page.content, _QPoint(0, 0)).x()
+                          + _w.minimumSizeHint().width())
+                if _right > _view_w:
+                    _pushers.append((min(_right, 9999),
+                                     type(_w).__name__, _w))
+            except RuntimeError:
+                continue
+        _pushers.sort(key=lambda t: -t[0])
+        _top = []
+
+        def _card_of(_w):
+            _p = _w.parent()
+            from hsfsrv_client.widgets import Card as _CardT
+            while _p is not None and type(_p).__name__ != "Card":
+                _p = _p.parent()
+            if _p is None:
+                return "?"
+            try:
+                return (str(_p.title_label.text())[:14]
+                        if getattr(_p, "title_label", None) is not None
+                        else "?")
+            except RuntimeError:
+                return "?"
+
+        for _r, _t, _w in _pushers[:4]:
+            _info = ""
+            try:
+                if hasattr(_w, "currentText"):
+                    _info = repr(str(_w.currentText())[:10])
+                _info += "@卡[%s]" % _card_of(_w)
+                _p = _w.parent()
+                if _p is not None and _p.layout() is not None:
+                    _info += "/行[%s]" % type(_p.layout()).__name__
+            except RuntimeError:
+                pass
+            _top.append("%s右缘%d%s" % (_t, _r, _info))
+        _cc = getattr(page, "_collect_conn_rows", None)
+        if _cc:
+            _r0 = _cc[0]
+            _w1 = _r0["w1"]
+            _w2 = _r0["w2"]
+            _w3 = _r0.get("w3")
+            print("      [A6s 诊断] 采集连接行0：pageW=%d w1=%s/%d/%d vis=%s "
+                  "w2=%s/%d/%d w3=%s headVis=%s"
+                  % (page.width(),
+                     type(_w1).__name__, _w1.width(),
+                     _w1.minimumWidth(), _w1.isVisibleTo(page),
+                     type(_w2).__name__, _w2.width(),
+                     _w2.minimumWidth(),
+                     (_w3.isVisibleTo(page) if _w3 is not None else "-"),
+                     getattr(getattr(page, "_collect_conn_head", None),
+                             "isVisibleTo", lambda _p: "-")(page)))
+        # 逐行找「采集配置」卡内最小宽最大的直接子项（元凶行）。
+        try:
+            from PyQt5.QtWidgets import QLabel as _QLabel2
+            from hsfsrv_client.widgets import Card as _CardT
+            _cards = [c for c in page.content.findChildren(_CardT)
+                      if c.isVisibleTo(page.content)]
+            _cards.sort(key=lambda c: -c.minimumSizeHint().width())
+            for _c in _cards[:4]:
+                _q1 = _c.findChildren(_QLabel2)
+                _ttl = (str(_q1[0].text())[:14]
+                        if _q1 else str(_c.objectName()))
+                print("      [A6s 诊断] 卡[%s] minW=%d 首标签=%r"
+                      % (_ttl, _c.minimumSizeHint().width(),
+                         _ttl))
+                _lay = _c.body.layout() if hasattr(_c, "body") else None
+                if _lay is None:
+                    continue
+                _items = []
+                for _i in range(_lay.count()):
+                    _it = _lay.itemAt(_i)
+                    _w = _it.widget()
+                    if _w is not None:
+                        _items.append((int(_w.minimumSizeHint().width()),
+                                       type(_w).__name__))
+                    elif _it.layout() is not None:
+                        _sub = _it.layout()
+                        _items.append((int(_sub.minimumSize().width()),
+                                       type(_sub).__name__ + "(布局)"))
+                _items.sort(key=lambda t: -t[0])
+                print("      [A6s 诊断] 卡[%s] 行最小宽Top3：%s"
+                      % (_ttl, _items[:3]))
+                if _ttl != "自动模式配置":
+                    continue
+                # [元凶行细查] 打印最宽布局的每个子项（类:min宽:文字）。
+                for _i in range(_lay.count()):
+                    _it = _lay.itemAt(_i)
+                    _sub = _it.layout()
+                    _w = _it.widget()
+                    if _w is not None and _w.minimumSizeHint().width() >= 560:
+                        print("      [A6s 诊断]   宽控件 %s min=%d"
+                              % (type(_w).__name__,
+                                 _w.minimumSizeHint().width()))
+                        _sl = _w.layout()
+                        if _sl is not None:
+                            for _j in range(_sl.count()):
+                                _it2 = _sl.itemAt(_j)
+                                _w2 = _it2.widget()
+                                if _w2 is None:
+                                    continue
+                                _txt = (str(_w2.currentText())[:12]
+                                        if hasattr(_w2, "currentText")
+                                        else (str(_w2.text())[:12]
+                                              if hasattr(_w2, "text")
+                                              else ""))
+                                print("      [A6s 诊断]     内含 %s min=%d %r"
+                                      % (type(_w2).__name__,
+                                         _w2.minimumSizeHint().width(),
+                                         _txt))
+                    elif _sub is not None:
+                        _mw = int(_sub.minimumSize().width())
+                        if _mw >= 560:
+                            _parts = []
+                            for _j in range(_sub.count()):
+                                _it2 = _sub.itemAt(_j)
+                                _w2 = _it2.widget()
+                                if _w2 is None:
+                                    continue
+                                _parts.append("%s:%d:%r" % (
+                                    type(_w2).__name__,
+                                    _w2.minimumSizeHint().width(),
+                                    (str(_w2.currentText())[:10]
+                                     if hasattr(_w2, "currentText")
+                                     else (str(_w2.text())[:10]
+                                           if hasattr(_w2, "text") else ""))))
+                            print("      [A6s 诊断]   宽行 min=%d = %s"
+                                  % (_mw, " + ".join(_parts[:8])))
+        except Exception as _exc:                      # noqa: BLE001
+            print("      [A6s 诊断] 行扫描异常 %r" % (_exc,))
+        print("      [A6s 诊断] 顶宽推手：%s" % " | ".join(_top))
     check("A6s 窄窗下页面不出横向滚动条（内容宽 ≤ 视口宽）",
           _content_w <= _view_w and not page.scroll.horizontalScrollBar().isVisible(),
           "内容宽=%s 视口宽=%s 横滚可见=%s"
@@ -19473,9 +19800,19 @@ def m_remcfg_part_a_controls(app):
     }})
     _vfd_row = _conn[0]
     _tcp_row = _conn[5]
-    check("A17d GET 回显：串口下拉候选/选中值、波特率、站号、IP/端口",
+    # [v2 手动添加模式 2026-12-07] 旧口径断言「设备行候选数 == serialPorts
+    # 数（COM31+COM32=2）」已作废：v2 下设备行候选 = 已添加口 ∪ 当前生效口，
+    # 「串口设置」区初始行 = 设备实际引用的口（这里只有 COM31），未被设备
+    # 用的 COM32 不自动补 9600、不进区行也不进设备行下拉——它只作为
+    # 「+ 添加串口」的候选保留。断言按 v2 语义就地更新（不增 check 数）。
+    _area_ports_v2 = [e["port"] for e in page._serial_baud_rows]
+    check("A17d GET 回显：串口选中值/波特率/站号/IP/端口 + v2 未用口不自动补行",
           _vfd_row["w1"].currentText() == "COM31"
-          and _vfd_row["w1"].count() == 2
+          and _vfd_row["w1"].count() == 1        # v2: 仅已添加的 COM31
+          and "COM32" not in [ _vfd_row["w1"].itemText(i)
+                              for i in range(_vfd_row["w1"].count())]
+          and _area_ports_v2 == ["COM31"]        # v2: 未用口 COM32 不在初始区
+          and page._serial_addable_ports() == ["COM32"]  # v2: 留给「+ 添加」
           and _vfd_row["w2"].currentText() == "9600"
           and _vfd_row["w3"].text() == "2"
           and _tcp_row["w1"].text() == "10.0.0.5"
@@ -19484,10 +19821,13 @@ def m_remcfg_part_a_controls(app):
                proto.CFGK_ANALOG_HOST, proto.CFGK_ANALOG_TCP_PORT}
           <= page._conn_seen
           and proto.CFGK_VFD_UNIT_ID in page._unit_seen,
-          "vfd=%s/%s/%s tcp=%s/%s ports=%s"
-          % (_vfd_row["w1"].currentText(), _vfd_row["w2"].currentText(),
-             _vfd_row["w3"].text(), _tcp_row["w1"].text(),
-             _tcp_row["w2"].value(), page._serial_port_choices))
+          "vfd=%s/cand=%s/%s/%s tcp=%s/%s 区行=%s 可加=%s"
+          % (_vfd_row["w1"].currentText(),
+             [_vfd_row["w1"].itemText(i)
+              for i in range(_vfd_row["w1"].count())],
+             _vfd_row["w2"].currentText(), _vfd_row["w3"].text(),
+             _tcp_row["w1"].text(), _tcp_row["w2"].value(),
+             _area_ports_v2, page._serial_addable_ports()))
     _sent_conn = {}
     _orig_set_c = page.ctx.bridge.config_set
 
@@ -19864,8 +20204,11 @@ def m_remcfg_part_a_toc(app):
     app.processEvents()
 
     # ---- T0 组件在位 / 组数 / 条目数 / 默认全收起 ----
+    # [TOC 构造期建 2026-12-09 用户「所有界面启动画面加载完，首次点击
+    # 还卡」] TOC 挪回构造期（启动期一次性付清），构造后即在位——首次
+    # on_enter 不再付 ~6.5s。
     toc = getattr(page, "_settings_toc", None)
-    check("T0a 远端页挂了 _settings_toc 组件",
+    check("T0a 远端页构造期已挂 _settings_toc（启动期建完，首点不卡）",
           toc is not None and isinstance(toc, stoc.SettingsToc),
           "%r" % type(toc).__name__)
     if toc is None:
@@ -20147,14 +20490,17 @@ def m_remcfg_part_a_toc(app):
     sub_btns = toc.sections_of("自动模式配置")
     sub_tips = [b.toolTip() for b in sub_btns]
     # [以实际扫描为准] 「自动模式配置」卡内小节 = 五个模式块（AUTO_MODES：
-    # 产水/反洗/顺洗/放水/搅拌）+ 按钮灯闪烁 + 自动循环（组合模式「自动」）
+    # 产水/反洗/顺洗/放水/搅拌）+ 调节阀 PID（全局）（2026-12-09 PID
+    # 全局化新增小节）+ 按钮灯闪烁 + 自动循环（组合模式「自动」）
     # ——ask 点名的产水/反洗/顺洗/自动循环/按钮灯闪烁五条都在其中。
     # [标题事实源 = tooltip] 三级显示文本同二级口径去括号（避免把侧栏撑
     # 宽，A11l 实锅），完整标题进 tooltip ⇒ 这里按 tooltip 逐条列断言。
     check("T6a 「自动模式配置」三级条目齐全且默认隐藏（完整标题=tooltip）",
-          sub_tips == ["产水模式", "反洗模式", "顺洗模式", "放水模式",
-                       "搅拌模式", "按钮灯闪烁",
-                       "自动循环（组合模式「自动」）"]
+          # [2026-12-09 用户排序] 自动循环（日常主用）放卡内最上，
+          # 之下才是五个模式块（搅拌掊底）与全局 PID。
+          sub_tips == ["自动循环（组合模式「自动」）",
+                       "产水模式", "反洗模式", "顺洗模式", "放水模式",
+                       "搅拌模式", "调节阀 PID（全局）", "按钮灯闪烁"]
           and len(sub_btns) > 0
           and all(not b.isVisible() for b in sub_btns)
           # 显示文本 = 短名或它的省略号收窄形（三级不撑宽面板的口径）。
@@ -20247,7 +20593,9 @@ def m_remcfg_part_a_toc(app):
 
     # T6d 点三级「产水模式」⇒ 滚动定位 + 三级单选（二级与其余三级全取消）。
     # [T6c 已顺手展开小节] 不需要再箭头展开——直接点三级。
-    prod = sub_btns[0]
+    # [2026-12-09 用户排序] 卡内重排后自动循环是第一条目——按名字找
+    # 「产水模式」，不再依赖下标（顺序无关）。
+    prod = next((b for b in sub_btns if b.text() == "产水模式"), None)
     prod_label = None
     for w6, b6 in toc._buttons:
         if b6 is prod:
@@ -20285,7 +20633,9 @@ def m_remcfg_part_a_toc(app):
     while time.monotonic() < _t8:
         app.processEvents()
         time.sleep(0.02)
-    backwash = sub_btns[1]                     # 反洗模式（与产水条目不同位）
+    # [2026-12-09 用户排序] 卡内重排后 sub_btns[1] 是「产水」本身（T6d
+    # 刚点过、滚动已在原地）⇒ 取任一**与产水不同**的三级条目（顺序无关）。
+    backwash = next((b for b in sub_btns if b is not prod), None)
     before9 = bar6.value()
     backwash.click()
     app.processEvents()
@@ -22343,10 +22693,23 @@ def m_storlim_part_ring(tmpdir, port):
               "%d → %d（上限 120KB）" % (rows, rows2))
         check("B2e 库仍可读（表结构完好）", rows2 > 0, "rows=%d" % rows2)
         # 限额是「写前闸」：判定点在上限，写入后允许略超一行，故留 1KB 余量。
+        # [等裁剪收敛 2026-12-06] 裁剪在后台线程按时间预算分批搬（AGENTS
+        # 「容量维护挪出写路径」）⇒ 满载长跑的采样点可能落在两批之间
+        # （实测：全量回归里 content=136KB 红，单独跑同组 content=120KB
+        # 绿——不是裁剪坏了，是没等收敛；test_store_limit 的同款教训）。
+        # 逐 2s 复读 storageStats，30s 窗内收敛即过；始终不收敛照红（门
+        # 不松：阈值一字未改，只是等异步裁剪真正跑完再读数）。
+        _b2f_stats = stats2
+        _b2f_deadline = time.time() + 30.0
+        while (int(_b2f_stats.get("contentBytes") or 0) > 121 * 1024
+               and time.time() < _b2f_deadline):
+            time.sleep(2.0)
+            _b2f_stats = (m_storlim_read_storage(case).get("storageStats")
+                          or {})
         check("B2f 内容占用封顶在上限附近（裁剪真生效）",
-              int(stats2.get("contentBytes") or 0) <= 121 * 1024,
+              int(_b2f_stats.get("contentBytes") or 0) <= 121 * 1024,
               "content=%d KB / 上限 120 KB"
-              % (int(stats2.get("contentBytes") or 0) // 1024))
+              % (int(_b2f_stats.get("contentBytes") or 0) // 1024))
     finally:
         case.stop()
 

@@ -318,7 +318,7 @@ class RtuMaster(object):
     """
 
     def __init__(self, port, baudrate, unit, timeout=0.4, retries=1, log=None,
-                 min_tx_gap_ms=0):
+                 min_tx_gap_ms=0, short_gap_ms=0, protected_unit=None):
         self.port = port
         self.baudrate = baudrate
         self.unit = unit
@@ -330,6 +330,24 @@ class RtuMaster(object):
         #: 才恢复，200ms 稳定 10/10。9600 路 B 传 200；115200 路 A 传 0
         #: （变频器 100ms 轮询不能被拖慢）。
         self.min_tx_gap_ms = max(0, int(min_tx_gap_ms))
+        #: [差异化 gap 2026-12-09] 200ms 的物理理由只有一个：站1 浊度仪在
+        #: 站5 长帧后的恢复期。原先**所有站**一刀切 200ms ⇒ 6 台设备共用
+        #: 9600 总线时，控制帧要排 ~1.2~1.4s 的间隙 ⇒ 进水调节阀拖动后
+        #: 4~5s 才动作（实测 gap=0 时 94~375ms）。改为：**只有发往
+        #: protected_unit 的帧用 min_tx_gap_ms(200)，其余站用 short_gap_ms**。
+        #: protected_unit=None ⇒ 维持旧行为（所有站都用 min_tx_gap_ms），
+        #: 老调用方零回归；装配处只对路 B 传 protected_unit=浊度站1。
+        self.short_gap_ms = max(0, int(short_gap_ms))
+        self.protected_unit = (int(protected_unit)
+                               if protected_unit is not None else None)
+        #: [控制帧插队 2026-12-09] 正在等锁的控制帧数（>0 时普通事务让路）。
+        #: 语义与 VirtualMultiMaster._prio_waiters 逐字对齐（sim/真机同款）。
+        self._prio_waiters = 0
+        #: [长帧条件 gap 2026-12-09] 最近一次**长帧读应答**收口时刻
+        #: （loop.time()；0=还没有过）。200ms 保护的精确语义是「站1 请求
+        #: 距长帧收口 ≥200ms」，而不是站1 每帧都等 200ms——站5 每 1000ms
+        #: 才一次长帧，站1 每 500ms 轮询，旧口径让站1 每帧白等 200ms。
+        self._long_frame_end = 0.0
         #: 上一次事务结束的时刻（loop.time()），配合 min_tx_gap_ms 用。
         self._last_tx_end = 0.0
         #: 上一次事务**失败**的时刻（loop.time()），配合 FAIL_COOLDOWN_MS 用：
@@ -522,10 +540,28 @@ class RtuMaster(object):
             delay = earliest - loop.time()
             if delay > 0:
                 await asyncio.sleep(delay)
-        # [站间最小间隙] 上一帧收完后若还没到 min_tx_gap_ms，先等到期再发。
-        # 站5 长帧后立刻问站1 会得到零应答（接收器恢复期），200ms 稳定。
+        # [站间最小间隙] 上一帧收完后若还没到本站应得的间隙，先等到期再发。
+        # [差异化 2026-12-09] gap 按**当前目标站**取：受保护站（站1 浊度仪，
+        # 站5 长帧后有恢复期）用完整 min_tx_gap_ms(200)；其余站用
+        # short_gap_ms(20)。protected_unit=None 时维持旧行为（全 200）。
+        # 站5 长帧后立刻问站1 会得到零应答（接收器恢复期），200ms 稳定；
+        # 其他站（ZXQ/加药阀短帧）不需要这个恢复期，一刀切让 6→4 台设备的
+        # 9600 总线每事务都空等 200ms，控制帧排队 1.2s+（板端实测 4~5s）。
         if self.min_tx_gap_ms > 0 and self._last_tx_end > 0:
-            earliest = self._last_tx_end + self.min_tx_gap_ms / 1000.0
+            gap_ms = self.min_tx_gap_ms
+            if (self.protected_unit is not None
+                    and unit != self.protected_unit):
+                gap_ms = self.short_gap_ms
+            earliest = self._last_tx_end + gap_ms / 1000.0
+            # [长帧条件 2026-12-09] 受保护站还要满足「距最近长帧收口
+            # ≥ 完整 gap」——恢复期由长帧触发，与普通短帧无关。中间隔了
+            # 别的短帧也一样算（时间基准是长帧收口时刻，不是上一帧）。
+            if (self.protected_unit is not None
+                    and unit == self.protected_unit
+                    and self._long_frame_end > 0):
+                earliest = max(earliest,
+                               self._long_frame_end + self.min_tx_gap_ms
+                               / 1000.0)
             delay = earliest - loop.time()
             if delay > 0:
                 await asyncio.sleep(delay)
@@ -578,6 +614,11 @@ class RtuMaster(object):
             if len(raw) < 3:
                 raise ModbusTimeout("读应答缺 byteCount：%s" % raw.hex())
             byte_count = raw[2]
+            # [长帧收口记录 2026-12-09] ≥20 字节数据的长帧（现场=站5 流量计
+            # 49 字节帧）：记收口时刻，供受保护站（站1）的 gap 精确判断。
+            # 0x80 形态（M512 错误帧 byteCount 位）排除——那不是数据帧。
+            if 20 <= byte_count < 0x80:
+                self._long_frame_end = asyncio.get_event_loop().time()
             # ---- M512 怪癖：错误帧的"byteCount"位是 0x80 ----
             # 形态：[站号][fc][80][01][00][code][CRC2] 共 8 字节，
             # 功能码**不置 0x80**，标准判定认不出来。
@@ -711,15 +752,26 @@ class RtuMaster(object):
                     await asyncio.sleep(RTU_TURNAROUND_S * 4)
         raise last
 
-    async def read(self, function, address, count, unit=None):
+    async def read(self, function, address, count, unit=None,
+                   priority=False):
         """读从站（FC01/02/03/04），返回寄存器值列表 / 位列表。
 
         :param unit: 从站号（None=实例缺省）。同总线多从站共享本 master 时
                      由设备层逐次传入。
+        :param priority: 控制帧插队（2026-12-09，语义见 write_single）。
         """
-        async with self._lock:
-            pdu = struct.pack(">BHH", function, address, count)
-            data = await self._with_retry(pdu, unit)
+        await self._yield_to_priority(priority)
+        pdu = struct.pack(">BHH", function, address, count)
+        loop = asyncio.get_event_loop()
+        deadline = loop.time() + 0.5
+        while True:
+            async with self._lock:
+                # [第二层让位] 已排进锁队列：拿到锁若发现有控制帧在等
+                # ⇒ 释放让位重排（控制帧直接 acquire 插到最前）。
+                if priority or self._prio_waiters == 0                         or loop.time() >= deadline:
+                    data = await self._with_retry(pdu, unit)
+                    break
+            await asyncio.sleep(0.005)
         if function in (1, 2):
             bits = []
             for i in range(count):
@@ -731,12 +783,38 @@ class RtuMaster(object):
                               % (count, len(data) // 2))
         return list(struct.unpack(">%dH" % count, data[:count * 2]))
 
-    async def write_single(self, function, address, value, unit=None):
-        """写单个寄存器(FC06) / 单线圈(FC05)。"""
-        async with self._lock:
-            await self._with_retry(struct.pack(">BHH", function, address,
-                                               value & 0xFFFF), unit)
-        return True
+    async def _yield_to_priority(self, priority):
+        """[控制帧插队 2026-12-09] 普通事务在拿锁前给控制帧让路。
+
+        asyncio.Lock 是 FIFO：各设备 poll 任务同时醒来挤一把锁时，控制帧
+        排队尾要等一整圈（板端实测贡献了 4~5s 延迟里的大头）。让路带
+        0.5s 上限——控制风暴时轮询最多迟半秒，不会饿死。
+        """
+        if priority:
+            self._prio_waiters += 1
+            return
+        loop = asyncio.get_event_loop()
+        deadline = loop.time() + 0.5
+        while self._prio_waiters > 0 and loop.time() < deadline:
+            await asyncio.sleep(0.005)
+
+    async def write_single(self, function, address, value, unit=None,
+                           priority=False):
+        """写单个寄存器(FC06) / 单线圈(FC05)。
+
+        :param priority: 控制帧插队——置位后普通轮询事务会在拿锁前让路
+                         （见 _yield_to_priority）；设备层控制下发用它。
+        """
+        await self._yield_to_priority(priority)
+        pdu = struct.pack(">BHH", function, address, value & 0xFFFF)
+        loop = asyncio.get_event_loop()
+        deadline = loop.time() + 0.5
+        while True:
+            async with self._lock:
+                if priority or self._prio_waiters == 0                         or loop.time() >= deadline:
+                    await self._with_retry(pdu, unit)
+                    return True
+            await asyncio.sleep(0.005)
 
     async def write_registers(self, address, values, unit=None):
         """写多个寄存器(FC16)。values：寄存器值列表（各 0~0xFFFF）。

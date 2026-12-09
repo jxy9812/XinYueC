@@ -579,7 +579,7 @@ void XGuiApplication_init(XGuiApplication* app, int argc, char** argv)
        显式调色板标志保持 memset 的 false（对标 AA_SetPalette 未置位）。 */
     app->m_paletteSchemeFollow = true;
 #endif /* XPALETTE_ON */
-#if XGPU_ON && XPLATFORM_INTEGRATION_ON && XPLATFORM_DESKTOP
+#if XGPU_ON && XPLATFORMINTEGRATION_ON && XPLATFORM_DESKTOP
     /* 渲染后端启动裁决（应用初始化第一件事完成）：
        1. 命令行 --gpu / --software(--sw) 映射为运行期覆盖（与宿主自
           解析幂等，同 xgui_window_demo 口径；仅 flag 实际出现时写
@@ -906,6 +906,58 @@ bool XGuiApplication_replaceWindow(XWindow* oldWindow, XWindow* newWindow)
     return true;
 }
 
+/** @brief 顶层可见性收敛后的 lastWindowClosed→退出策略检查（共享单点）。
+ *  @details 对标 Qt QGuiApplicationPrivate::emitLastWindowClosed 的调用
+ *           时机——不只发生在窗口**注销**（destroy/removeWindow），也发生
+ *           在顶层**隐藏**（QWindow::setVisible(false)，qwindow.cpp）：
+ *           「关闭最后一个窗面即退出」的可见行为由 hide 路径兑现。
+ *           本框架此前只在 removeWindow 查「剩余可见顶层」⇒ CSD 标题栏
+ *           ✕ 走 XWidget_close（仅隐藏不销毁）⇒ removeWindow 永不到达
+ *           ⇒ 进程滞留在空跑的事件循环（实测：ValveCycleGui 点 ✕ 后
+ *           主窗隐藏、事件循环 S 态永挂）。
+ *           窗口注册表引用均为借用指针，遍历不做快照（与 removeWindow
+ *           内同口径：逐圈取实时长度防重入收缩越界）。 */
+void XGuiApplication_notifyLastWindowClosedIfLast(void)
+{
+    static int lastClosedFired = 0; /**< 同一「无可见顶层」期间已发射闩锁。 */
+    XGuiApplication* app = XGuiApplication_instance();
+    size_t n;
+    bool anyVisibleTopLevel = false;
+    if (!app || !app->m_windows) return;
+    n = XVector_size_base((const XContainer*)app->m_windows);
+    for (size_t i = 0; i < n; ++i) {
+        XWindow* remaining =
+            XVector_At_Base(app->m_windows, (int64_t)i, XWindow*);
+        if (remaining && XWindow_isTopLevel(remaining) &&
+            XWindow_isVisible(remaining)) {
+            anyVisibleTopLevel = true;
+            break;
+        }
+    }
+    if (anyVisibleTopLevel) {
+        /* 可见顶层回归：重开计数（对标 Qt 可见性跳变语义——每次
+           「最后一个可见顶层消失」只发一次信号；hide+destroy 两跳
+           （WM_CLOSE 先 setVisible(false) 再 XWindow_destroy→
+           removeWindow）不双发）。 */
+        lastClosedFired = 0;
+        return;
+    }
+    if (lastClosedFired) return;
+    lastClosedFired = 1;
+    XGuiApplication_lastWindowClosed_signal(app);
+    if (app->m_quitOnLastWindowClosed) {
+#if XWIDGET_ON && XDIALOG_ON
+        /* 子控件对话框 exec 兜底（语义见 removeWindow 内同款注释）：
+           阻塞在裸 processEvents 循环里的应用模态对话框感知不到 quit
+           标记，先 done() 收敛到主循环。 */
+        XWidget* xdlgModal = XWidget_applicationModalWidget();
+        if (xdlgModal)
+            XDialog_done((XDialog*)xdlgModal, 0);
+#endif
+        XCoreApplication_quit();
+    }
+}
+
 void XGuiApplication_removeWindow(XWindow* win)
 {
     XGuiApplication* app = XGuiApplication_instance();
@@ -946,49 +998,12 @@ void XGuiApplication_removeWindow(XWindow* win)
     /* 移除最后一个可见顶层窗口时发射 lastWindowClosed；若启用退出策略
        再请求退出。根因(R-97)：此前仅在注册表完全清空时发射，不查剩余
        窗口可见性——隐藏的顶层窗口会永久阻断信号与退出策略。对标 Qt
-       QGuiApplicationPrivate::shouldQuit：按「是否还有可见顶层」判定。 */
-    if (wasTopLevel) {
-        /* Do not re-enter topLevelWindows() here: all entries are borrowed,
-           and callers may be in a nested destruction path. */
-        bool anyVisibleTopLevel = false;
-        /* 上界逐圈取注册表实时长度：lastWindowClosed→退出策略处理链可
-           能重入 removeWindow/销毁窗口使注册表收缩，沿用入口快照 n 会
-           越界读到悬空槽位（XWindow_isTopLevel(remaining) 实测 AV）。 */
-        for (size_t i = 0;
-             i < n && i < XVector_size_base((const XContainer*)app->m_windows);
-             ++i) {
-            XWindow* remaining =
-                XVector_At_Base(app->m_windows, (int64_t)i, XWindow*);
-            if (remaining && XWindow_isTopLevel(remaining) &&
-                XWindow_isVisible(remaining)) {
-                anyVisibleTopLevel = true;
-                break;
-            }
-        }
-        if (!anyVisibleTopLevel) {
-            XGuiApplication_lastWindowClosed_signal(app);
-            if (app->m_quitOnLastWindowClosed) {
-#if XWIDGET_ON && XDIALOG_ON
-                /* 子控件对话框 exec 兜底：XDialog_exec 的阻塞是裸
-                   while+processEvents（非 XEventLoop），quit 标记的循环
-                   退出它感知不到。最后窗口关闭（窗面已随之销毁）时若仍
-                   有应用模态对话框在 exec，先 done() 结束其阻塞循环，控
-                   制权回到主循环后即可感知退出——否则主窗毁后进程滞留在
-                   死对话框的模态循环（实测：对话框页打开输入对话框后关
-                   主窗，窗面 0 children 而进程 S 态滞留）。对标 Qt：
-                   QDialog::exec 是真 QEventLoop，QCoreApplication::exit
-                   会退出全部嵌套循环（qcoreapplication.cpp，exit 遍历
-                   d->eventLoops）；子控件对话框因无独立循环，只能经
-                   done() 收敛到同一效果（对话框按 reject 关闭，应用退
-                   出）——与 Qt「模态框随宿主窗体终结」的可见行为一致。 */
-                XWidget* xdlgModal = XWidget_applicationModalWidget();
-                if (xdlgModal)
-                    XDialog_done((XDialog*)xdlgModal, 0);
-#endif
-                XCoreApplication_quit();
-            }
-        }
-    }
+       QGuiApplicationPrivate::shouldQuit：按「是否还有可见顶层」判定。
+       [2026-12-10 共享化] 判定与退出处理抽到
+       XGuiApplication_notifyLastWindowClosedIfLast()——顶层**隐藏**路径
+       （CSD ✕ 的 XWidget_close 仅隐藏不销毁）共用同一检查，见该函数注。 */
+    if (wasTopLevel)
+        XGuiApplication_notifyLastWindowClosedIfLast();
 }
 #endif /* XWINDOW_ON */
 

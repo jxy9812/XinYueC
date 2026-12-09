@@ -25,7 +25,9 @@
  *   · 命令后 3s 内不被旧 SSE 拉回（行程 ~10s 期间服务端 pos 还在老地方，
  *     周期帧若直写滑块会把目标拽回原位——故有 pending 窗口）；
  *   · 离线/未配置/控制闸（未连接·自动模式·权限）一律置灰；权限与模式
- *     闸走 HSF.controlBlockedReason（后端 auth.check_control_gate 终审）。
+ *     闸走 HSF.controlBlockedReason（后端 auth.check_control_gate 终审）；
+ *   · [ZXQ 原始错误码 2026-12-07] 快照带 errorCode 且非 0 → 徽标直显
+ *     「ZXQ错误码 N」原码（不再套旧故障名映射）；老设备无此键行为不变。
  *
  * [加药调节阀卡 2026-12-03] 智能执行器区块之后新增（单台常驻，不按 count
  * 建——老服务端/未配置时保留卡片并显示「未配置/无数据」提示）：
@@ -272,9 +274,17 @@
         item = item || {};
         var usable = !!(item.ready && item.online);
         var tone = item.tone || "unknown";
+        /* [ZXQ 原始错误码 2026-12-07] 快照带 errorCode 且非 0 → 徽标直接
+         * 显示原码「ZXQ错误码 N」（不再套旧故障名映射）；老设备无此字段
+         * 或码为 0 → 走旧口径（stateText 映射），行为不变。 */
+        var errCode = Number(item.errorCode);
+        var hasErrCode = typeof item.errorCode === "number"
+          && isFinite(errCode) && errCode !== 0;
 
         setText(name, item.name || ("智能执行器" + (index + 1)));
-        setText(badge, item.stateText || "状态未知");
+        setText(badge, hasErrCode
+          ? ("ZXQ错误码 " + errCode)
+          : (item.stateText || "状态未知"));
         badge.style.backgroundColor =
           usable ? (TONE_COLOR[tone] || TONE_COLOR.unknown)
                  : TONE_COLOR.unconfigured;

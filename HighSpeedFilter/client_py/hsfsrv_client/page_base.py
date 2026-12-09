@@ -25,13 +25,19 @@ from . import proto, theme
 class PageContext(object):
     """页面共享上下文。"""
 
-    __slots__ = ("bridge", "navigate", "set_status", "model")
+    __slots__ = ("bridge", "navigate", "set_status", "model",
+                 "build_progress")
 
     def __init__(self, bridge, navigate, set_status):
         self.bridge = bridge
         self.navigate = navigate
         self.set_status = set_status
         self.model = bridge.model
+        # [启动期细分进度 2026-12-09] 同步预热建重页时，主窗临时挂一个
+        # 回调，页构造内各分段调它把「正在构建：X」推到启动画面进度条——
+        # 让远端设置页 14.8s 构建过程进度条持续细分推进，不像死机。
+        # 非预热期恒 None（构造完由 main_window 复位）。
+        self.build_progress = None
 
     def is_root(self):
         """是否持有设备控制权限（操作者/管理员；角色值不单调故查表）。"""
@@ -390,7 +396,8 @@ class DataTable(QWidget):
         # [竖滚动条**常驻** 2026-11-19 用户实报「数据表格的滚动条有点小，
         #  触摸屏不好触摸拖动」] AsNeeded 的滚动条在滚完后会淡出 ⇒ 触摸屏
         # 上"想直接拖把手"时它已经不见了（只能靠 flick 滑动）⇒ 表格竖条
-        # 改为常驻（命中区宽度见 theme 的 SCROLL_W：22px ≈ 3.4mm，可抓）。
+        # 改为常驻（宽度见 theme 的 SCROLL_W；2026-12-09 统一细条 8px 后，
+        # 触摸拖动主要走 flick 惯性，常驻是为了随时可见当前位置）。
         # 横向仍 AsNeeded（横向拖动是鼠标习惯，触屏用不到）。
         self.table.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOn)
         self.table.setHorizontalScrollBarPolicy(Qt.ScrollBarAsNeeded)
@@ -1368,6 +1375,42 @@ def fit_input_width(edit, extra=18, minimum=40):
     except Exception:                                   # noqa: BLE001
         pass
     return w
+
+
+def fit_spin_width(spin, extra=120, minimum=60):
+    """微调框（QSpinBox/QDoubleSpinBox）按「最宽候选文本」实测底宽。
+
+    [为什么不用 fit_input_width 的 18px 留白 2026-12-06 主题矩阵]
+    主题 QSS 的 QSpinBox 规则是 "padding: 4px 40px"——两侧各 40px 顶开
+    触屏 −/+ 按钮区（theme.py「padding 40px 是布局不是装饰」），QSS
+    引擎再为步进钮扣约 36px（离屏像素取证：行编辑宽 = 框宽 − 116 恒等）
+    → 留白要 ~120，QLineEdit 口径的 18 远远不够。
+    [minimumSizeHint 为什么兜不住] 它不按 suffix / specialValueText 估宽
+    → 「1440 rpm」「同网页端口」这类带尾注的框被压到裁字（真裁字：
+    显示成 "1440 rpr" / 掉首字，5 套主题恒红、真平台同样裁）。
+    [候选文本] specialValueText、当前 text()、量程最宽值 + 后缀
+    （textFromValue 对 int/double 两种框都成立）取最宽。
+    [度量对象] 框内 QLineEdit 自己的生效字体（QSS 字号挂在行编辑上；
+    pages_other._fit_analog_spin_widths 同款三坑结论），fit_text_width
+    已做 ensurePolished。只加**下限**不钉上限 → 布局的多余空间照常分配。
+
+    :return: 实测出的底宽（度量失败或 spin 为 None 时返回 None）。
+    """
+    try:
+        from PyQt5.QtWidgets import QLineEdit
+        if spin is None:
+            return None
+        cands = [spin.specialValueText() or "", spin.text() or "",
+                 "%s%s" % (spin.textFromValue(spin.maximum()),
+                           spin.suffix() or "")]
+        inner = spin.findChild(QLineEdit)
+        w = fit_text_width(inner or spin, [c for c in cands if c],
+                           extra=extra)
+        spin.setMinimumWidth(max(int(minimum), w,
+                                 int(spin.minimumSizeHint().width())))
+        return w
+    except (AttributeError, RuntimeError, TypeError):    # noqa: BLE001
+        return None
 
 
 def adaptive_columns(widget, max_columns, cell_min_w):

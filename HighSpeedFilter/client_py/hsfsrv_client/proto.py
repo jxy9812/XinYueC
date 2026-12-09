@@ -310,6 +310,10 @@ CFGK_VFD_SPEED_RANGE_MAX = "vfdSpeedRangeMax"
 #: 传感器的 4~20mA 工程量程是两回事）。
 CFGK_VFD_MOTOR_TEMP_RANGE_MIN = "vfdMotorTempRangeMin"
 CFGK_VFD_MOTOR_TEMP_RANGE_MAX = "vfdMotorTempRangeMax"
+#: [浊度仪水温渐变 2026-12-09 用户「用自己的，新增下」] 浊度仪随帧带的
+#: 水温（℃）显示渐变范围——**自己的一档**，不借电箱温度/电机温度的。
+CFGK_TURB_TEMP_RANGE_MIN = "turbTempRangeMin"
+CFGK_TURB_TEMP_RANGE_MAX = "turbTempRangeMax"
 #: [显示渐变逐项开关 2026-11-24] 每一项可单独关（关=该项恢复单色）。
 CFGK_TURBIDITY1_GRADIENT_ENABLED = "turbidity1GradientEnabled"
 CFGK_TURBIDITY2_GRADIENT_ENABLED = "turbidity2GradientEnabled"
@@ -337,9 +341,18 @@ CFGK_VFD_SPEED_RANGE_MIN_LIMIT = 0.0
 CFGK_VFD_SPEED_RANGE_MAX_LIMIT = 100000.0
 CFGK_VFD_MOTOR_TEMP_RANGE_MIN_LIMIT = -40.0
 CFGK_VFD_MOTOR_TEMP_RANGE_MAX_LIMIT = 300.0
+#: [浊度仪水温 2026-12-09] 水温渐变范围键的 SET 越界（两键共用一对界）。
+CFGK_TURB_TEMP_RANGE_MIN_LIMIT = -10.0
+CFGK_TURB_TEMP_RANGE_MAX_LIMIT = 200.0
+TURB_TEMP_RANGE_MIN_DEF = 0.0
+TURB_TEMP_RANGE_MAX_DEF = 50.0
 #: 快照键：浊度逐台渐变范围（NTU ×100 定点，与 ntu 同口径）。
 KEY_TURB_RANGE_MIN = "rangeMin"
 KEY_TURB_RANGE_MAX = "rangeMax"
+#: 快照键：浊度仪水温显示渐变范围（℃ ×100，与 v{i}_temp 同口径；两台
+#: 共用一档，随帧逐台带）。缺键（老服务端）客户端回落 0~50 ℃。
+KEY_TURB_TEMP_RANGE_MIN = "tempRangeMin"
+KEY_TURB_TEMP_RANGE_MAX = "tempRangeMax"
 #: 快照键：模拟量换算通道的工程量程（×1000 定点，与 e{i} 同口径）。
 KEY_AI_RANGE_LO = "lo%d"
 KEY_AI_RANGE_HI = "hi%d"
@@ -1164,6 +1177,19 @@ AUTO_DEVICES = (
     # [调节阀 2026-12-05] 两台可配固定开度/流量闭环的调节阀。
     ("inletValve", "进水调节阀"),
     ("dosingValve", "加药调节阀"),
+    # [加药搅拌泵 2026-12-07 用户口径] 图纸新增第二台泵 = 数字量模块
+    # DO10 的 IO 直控 DO 泵（PumpBank index 1，server_py/hsfsrv/pumps.py
+    # 的 set_pump(1, on)），与 stirPump（变频器调速）是两回事。动作执行
+    # 走 inletPump（DO6 泵）同款先例（AutoController._start_inlet_pump /
+    # _stop_inlet_pump 的 set_pump 固定 index 路径）。
+    # [数据源] 远端设置「启动设备」多选下拉的选项**直接取本元组**
+    # （pages_other.py 模式块/循环实例卡都是本地渲染，不是服务端下发
+    # 选项清单）⇒ 本元组加一项两端下拉即自动多一项；服务端只按 id 收
+    # devices（SET 校验 known = set(服务端 proto.AUTO_DEVICE_IDS)，服务端
+    # 同步加本 id 后新载荷即被接受）。
+    # [默认全不勾选] 各模式 devices 缺省不含本 id——旧配置/缺省配置里
+    # 没有它，回显按 id_to_idx 找不到就不勾（零改动）。
+    ("dosingStirPump", "加药搅拌泵"),
 )
 
 #: [调节阀闭环 2026-12-05 用户口径] 自动模式设备清单新增两台调节阀：
@@ -1196,6 +1222,13 @@ AUTO_VC_KD_DEF = 0.0
 AUTO_VC_TICK_MS = 1000
 AUTO_VC_DEADBAND_PCT = 1.0
 AUTO_VC_MAX_STEP_PCT = 20.0
+#: [PID 全局化 2026-12-09 用户「PID 不用每个模式都设置，挪出去单独设置，
+#: 每个模式只要选择即可」] auto 节新增**全局 PID** 子节键 valvePid：
+#: {inletValve:{kp,ki,kd}, dosingValve:{kp,ki,kd}}——PID 是回路物理属性，
+#: 一份全局；模式级/实例级 valveControl 瘦身为工艺参数三键
+#: （mode/openPct/flowSet），「同步 PID」按钮随之删除。与 server_py
+#: proto.AUTO_PID_KEY 逐字同步。
+AUTO_PID_KEY = "valvePid"
 
 
 def default_valve_control(dev):

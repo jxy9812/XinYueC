@@ -20,15 +20,24 @@
  *             总线状态：第一版为推断态（started -> ErrorActive），真实
  *             错误计数可用 sysfs（/sys/class/net/<if>/statistics/）扩展。
  */
-#if defined(__linux__) && XDEVICE_ON && XDEVICE_CAN_ON && XDEVICE_CAN_PLATFORM_ON
+/* [2026-12-06 根修] 条件求值顺序：XDEVICE_ON/XDEVICE_CAN_ON/XDEVICE_CAN_PLATFORM_ON
+ * 定义在 CXinYueConfig.h / XDevice_config.h（经 XDeviceCan.h 引入）——本文件
+ * 原先把整个条件写在 include 之前，三个宏按 C 规则当作 0 ⇒ 整个翻译单元被
+ * 裁成空 TU ⇒ XDeviceCan_platformClearFilters 等平台钩子缺失 ⇒ 板端链接
+ * undefined reference（Windows 侧门禁不暴露：__linux__ 恒假本就不参与）。
+ * 对齐 win32/unsupported 两份同僚的写法：先做编译器内置平台分诊，取到宏
+ * 定义链后再求值能力宏。 */
+#if defined(__linux__)
+
+#include "XDeviceCan.h"
+
+#if XDEVICE_ON && XDEVICE_CAN_ON && XDEVICE_CAN_PLATFORM_ON
 
 /* ifreq/IFF_UP 是 BSD/GNU 扩展：strict C99（-std=c99）下 glibc 默认隐藏，
  * 必须在一切系统头之前开启特性宏。 */
 #ifndef _DEFAULT_SOURCE
 #define _DEFAULT_SOURCE
 #endif
-
-#include "XDeviceCan.h"
 
 #include <net/if.h>
 #include <sys/ioctl.h>
@@ -383,13 +392,16 @@ bool XDeviceCan_platformRemoveFilter(void* platform, uint32_t filterId)
     return true;
 }
 
+/* [2026-12-06 补齐] 361ba6ea 的 XDeviceCan.c 引入了 XDeviceCanCommand_ClearFilters
+ * 并调用本钩子，win32/unsupported 两份后端都实现了，唯独 SocketCAN 后端漏写
+ * ⇒ 板端（及一切 Linux）链接 undefined reference（Windows 门禁不暴露）。
+ * 语义对齐 win32：清空内部过滤器表 + CAN_RAW_FILTER 空表重设
+ * （setsockopt(NULL,0) = 移除全部过滤器，恢复接收所有帧；count=0 时
+ * posix_apply_filters 下发 NULL/0，与 RemoveFilter 的逐条删除口径一致）。
+ * 头文件 XDeviceCan.h:539 已声明。 */
 void XDeviceCan_platformClearFilters(void* platform)
 {
     struct XDeviceCanPlatform* plat = (struct XDeviceCanPlatform*)platform;
-    /* 清空过滤表后重新应用：count=0 时 posix_apply_filters 下发 NULL/0，
-     * 与 SocketCAN「删除全部过滤器 = 不再过滤」口径一致（同 RemoveFilter 的
-     * 逐条删除路径）。头文件 XDeviceCan.h:539 已声明；Windows/Unsupported
-     * 后端均已实现，Linux 侧此前漏实现导致合并后链接失败。 */
     if (!plat) return;
     plat->m_filterCount = 0u;
     posix_apply_filters(plat);
@@ -443,4 +455,5 @@ bool XDeviceCan_platformRecoverBus(void* platform)
 }
 
 
-#endif /* __linux__ && XDEVICE_ON && XDEVICE_CAN_ON && XDEVICE_CAN_PLATFORM_ON */
+#endif /* XDEVICE_ON && XDEVICE_CAN_ON && XDEVICE_CAN_PLATFORM_ON */
+#endif /* __linux__ */

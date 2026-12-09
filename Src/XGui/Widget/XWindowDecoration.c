@@ -1707,17 +1707,34 @@ static void xwd_applyMove(XWindowDecorationState* st, int dx, int dy)
      * 同一事件循环周期内多步移动只挂脏区投递一次 PAINT（对标 Qt
      * move→update 语义）。 */
 #if XBACKINGSTORE_ON && XPLATFORMBACKINGSTORE_ON && XPLATFORMINTEGRATION_ON
-    store = XWidget_backingStore(top);
-    if (store) {
-        XRect_init(&whole, 0, 0, g.width, g.height);
-        XRegion_init(&region);
-        XRegion_addRect(&region, &whole);
-        XBackingStore_flush(store, &region, st->m_window, NULL);
-        XRegion_deinit(&region);
-    } else
+    /* [2026-12-09 桌面纯移动免提交·拖动闪烁根修] 桌面窗口系统（Windows
+       DWM / X11 服务器）移动窗口时**整体搬移已呈现内容**——GDI 重定向
+       表面与 VK/GL 交换链 alike，纯移动既不需要重绘也不需要重提交（对标
+       Qt 移动窗口不走 repaint 的合成语义）。
+       此前的整窗 flush 直提在 GPU 直通窗上是**白屏闪烁源**：GPU swap
+       模式帧末不读回不同步 DIB（P1-1 口径），CPU 侧后备图像停在空白；
+       装饰腿经 XBackingStore_flush 把空白 DIB 整窗 BitBlt 上屏，盖掉
+       GPU 刚呈现的正常帧，与下一拍 GPU 呈现交替 = 拖动时整窗闪烁
+       （2026-12-09 插桩实锤：[WINBLT] 白 src 与 GPU 帧逐帧交替；
+       PrintWindow 连续帧「全白↔全内容」振荡）。fbdev 无窗口系统代搬，
+       直提仍是必要的，保留原路径。 */
+    if (!xwd_fbdevPanelDirect())
+    {
+        /* 桌面：SetWindowPos 已完成像素搬移，零动作收尾。 */
+    }
+    else
 #endif /* 平台后备存储裁剪时直提不可用，落下方保底。 */
     {
-        XWidget_update(top);
+        store = XWidget_backingStore(top);
+        if (store) {
+            XRect_init(&whole, 0, 0, g.width, g.height);
+            XRegion_init(&region);
+            XRegion_addRect(&region, &whole);
+            XBackingStore_flush(store, &region, st->m_window, NULL);
+            XRegion_deinit(&region);
+        } else {
+            XWidget_update(top);
+        }
     }
     if (prof)
     {

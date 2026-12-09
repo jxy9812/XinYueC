@@ -2,8 +2,13 @@
 """本机闭环验证：虚拟设备 + 注入"阀开度 → 流量"被控对象，看调节阀 PID 收敛。
 
 [两种阀都支持]
-    --device inlet （缺省）进水调节阀：闭环量 = 滤速（流量 ÷ 过滤面积，m/h）
+    --device inlet （缺省）进水调节阀：闭环量 = 主流量计瞬时流量（m³/h）
     --device dosing        加药调节阀：闭环量 = 加药流量计瞬时值
+    [稳瞬时流量 2026-12-07] 闭环稳的是**瞬时流量**，不再除面积换滤速——
+    面积只服务滤速显示列（下表仍打印滤速，仅作参考，不进收敛判据）。
+    [PID 全局化 2026-12-09] 闭环增益走 auto 节**全局 valvePid**（一份）——
+    模式级 valveControl 只发工艺三键（mode/flowSet），kp/ki/kd 发模式级
+    会被服务端宽松丢弃（静默失效，调参无效）。
 
 [为什么需要这个脚本]
     服务端 `--sim` 的虚拟流量计是**恒定基准值**（3.6 m³/h ±2%），它不随
@@ -14,16 +19,17 @@
         流量计瞬时流量 = MAX_FLOW × 进水调节阀当前开度 / 100
         （--device dosing 时：加药流量计瞬时值 = MAX × 加药调节阀开度 / 100）
 
-    于是"设定滤速 → PID 调阀 → 流量变化 → 测量值回来"整条闭环在本机就能
+    于是"设定流量 → PID 调阀 → 流量变化 → 测量值回来"整条闭环在本机就能
     跑起来（只在测试工具里注入，**不改变产品 `--sim` 的行为**）。
 
 [链路] 真 App + 真 XLink + 真协议客户端（与回归同一套）：
     1. 起临时程序根的 sim 服务端（虚拟 485：变频器/浊度/流量计/执行器/加药）；
     2. 注入被控对象 + 把执行器满行程缩到 2s（加快演示，不改产品缺省）；
-    3. collect SET 过滤面积（滤速 = 流量 ÷ 面积）；
-    4. auto SET 产水模式：设备只选进水调节阀，流量闭环设定 = SETPOINT m/h；
+    3. collect SET 过滤面积（仅滤速显示换算用：滤速 = 流量 ÷ 面积）；
+    4. auto SET 产水模式：设备只选进水调节阀，流量闭环设定 = SETPOINT
+       m³/h（瞬时流量）+ 全局 valvePid（--kp/--ki/--kd，缺省 5/1/0）；
     5. 切自动 + 启动，逐秒打印：相位/目标开度/实际开度/瞬时流量/滤速/误差；
-    6. 连续 3 拍 |滤速-设定| ≤ 0.3 m/h ⇒ 判收敛；
+    6. 连续 3 拍 |瞬时流量-设定| ≤ 0.3 m³/h ⇒ 判收敛；
     7. 停止 ⇒ 校验全停把调节阀关回 0%。
 
 [怎么跑]
@@ -157,12 +163,22 @@ def _req(c, code, payload=None, wait=8.0):
 def main():
     ap = argparse.ArgumentParser(description="调节阀流量闭环本机验证")
     ap.add_argument("--device", choices=("inlet", "dosing"), default="inlet",
-                    help="inlet=进水调节阀（滤速闭环）/ dosing=加药调节阀")
+                    help="inlet=进水调节阀（瞬时流量闭环，m³/h）"
+                         "/ dosing=加药调节阀")
     ap.add_argument("--setpoint", type=float, default=None,
-                    help="设定值：inlet=滤速 m/h（缺省 5.0）；"
+                    help="设定值：inlet=瞬时流量 m³/h（缺省 5.0）；"
                          "dosing=加药流量（缺省 2.0）")
     ap.add_argument("--area", type=float, default=0.72,
-                    help="过滤面积 m²（仅 inlet 用；缺省 0.72）")
+                    help="过滤面积 m²（仅 inlet 的滤速显示换算用；缺省 0.72）")
+    # [PID 全局化 2026-12-09] 调参入口走**全局 valvePid**——此前 kp/ki/kd
+    # 塞在模式级 valveControl 里发，被服务端宽松丢弃 ⇒ 手改无任何效果。
+    ap.add_argument("--kp", type=float, default=proto.AUTO_VC_KP_DEF,
+                    help="全局 PID 比例增益（开度百分比/工程单位；缺省 %.1f）"
+                         % proto.AUTO_VC_KP_DEF)
+    ap.add_argument("--ki", type=float, default=proto.AUTO_VC_KI_DEF,
+                    help="全局 PID 积分增益（缺省 %.1f）" % proto.AUTO_VC_KI_DEF)
+    ap.add_argument("--kd", type=float, default=proto.AUTO_VC_KD_DEF,
+                    help="全局 PID 微分增益（缺省 %.1f）" % proto.AUTO_VC_KD_DEF)
     ap.add_argument("--max-flow", type=float, default=None,
                     help="被控对象：阀 100%% 时的流量（inlet m³/h 缺省 6.0；"
                          "dosing 瞬时值缺省 10.0）")
@@ -214,17 +230,33 @@ def main():
                 dev_id = "inletValve"
             else:
                 dev_id = "dosingValve"
+            # [PID 全局化 2026-12-09] 增益发 auto 节**全局 valvePid**
+            # （一份）；模式级 valveControl 只发工艺三键。回显必须与载荷
+            # 一致（防"发了但被丢弃"假绿——正是本轮修掉的旧形状）。
             r = _req(c, proto.CMD_CONFIG_SET, {
                 "section": "auto",
+                proto.AUTO_PID_KEY: {dev_id: {
+                    proto.AUTO_VC_KP: float(args.kp),
+                    proto.AUTO_VC_KI: float(args.ki),
+                    proto.AUTO_VC_KD: float(args.kd)}},
                 "modes": {"produce": {
                     "devices": [dev_id],
                     proto.AUTO_VC_KEY: {dev_id: {
                         "mode": "flow",
-                        "flowSet": float(args.setpoint),
-                        "kp": proto.AUTO_VC_KP_DEF,
-                        "ki": proto.AUTO_VC_KI_DEF,
-                        "kd": proto.AUTO_VC_KD_DEF}}}},
+                        "flowSet": float(args.setpoint)}}}},
             })
+            _pid_echo = ((((r[1] or {}).get("auto") or {})
+                          .get(proto.AUTO_PID_KEY) or {}).get(dev_id) or {})
+            if not _pid_echo or \
+                    abs(float(_pid_echo.get(proto.AUTO_VC_KP, -1.0))
+                        - float(args.kp)) > 1e-6 or \
+                    abs(float(_pid_echo.get(proto.AUTO_VC_KI, -1.0))
+                        - float(args.ki)) > 1e-6 or \
+                    abs(float(_pid_echo.get(proto.AUTO_VC_KD, -1.0))
+                        - float(args.kd)) > 1e-6:
+                raise RuntimeError("全局 valvePid 回显异常：%r" % (_pid_echo,))
+            print("全局 PID：kp=%.2f ki=%.2f kd=%.2f（valvePid.%s，服务端已确认）"
+                  % (args.kp, args.ki, args.kd, dev_id))
             if not (r and r[1].get("ok") is True):
                 raise RuntimeError("自动配置被拒：%r" % (
                     r[1].get("err") if r else None,))
@@ -239,7 +271,8 @@ def main():
                 print("\n%4s %-8s %8s %8s %10s %9s %7s"
                       % ("t/s", "phase", "目标%", "实际%", "流量m³/h",
                          "滤速m/h", "误差"))
-                unit_lbl = "滤速"
+                # [稳瞬时流量] 收敛量 = 瞬时流量；滤速列只作显示。
+                unit_lbl = "流量"
             else:
                 print("\n%4s %-8s %8s %8s %10s %9s %7s"
                       % ("t/s", "phase", "目标%", "实际%", "加药流量",
@@ -251,6 +284,8 @@ def main():
             last = None
             converged = False
             closed_ok = False
+            # [稳瞬时流量 2026-12-07] inlet 容差 0.3 按 m³/h（瞬时流量
+            # 口径；旧口径按滤速 m/h —— 面积换算已退出闭环判据）。
             tol = 0.3 if args.device == "inlet" else \
                 max(0.05, abs(args.setpoint) * 0.1)
             while time.time() - t0 < args.seconds:
@@ -269,7 +304,10 @@ def main():
                         if smodel else 0.0
                     flow = float(getattr(fm, "flow", 0.0) or 0.0) \
                         if fm else 0.0
-                    measured = flow / args.area
+                    # [稳瞬时流量 2026-12-07] 闭环量 = 瞬时流量（m³/h 原值）；
+                    # 滤速（÷面积）只进显示列，不再当收敛判据。
+                    measured = flow
+                    velocity = flow / args.area
                 else:
                     dv = biz.dosing_valve
                     df = biz.dosing_flow
@@ -285,9 +323,10 @@ def main():
                     measured = flow
                 err = args.setpoint - measured
                 last = (target, actual, flow, measured, err)
+                _disp2 = velocity if args.device == "inlet" else measured
                 print("%4.1f %-8s %8.1f %8.1f %10.3f %9.2f %+7.2f"
                       % (time.time() - t0, phase or "?", target, actual,
-                         flow, measured, err))
+                         flow, _disp2, err))
                 if phase == "running" and abs(err) <= tol:
                     stable += 1
                     if stable >= 3:

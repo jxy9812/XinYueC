@@ -169,6 +169,7 @@ static bool xvkl_frame_trace_on(void)
 /* 角标案前向声明：窗口态半帧落盘（定义在窗口读回区），供
    xvkl_suspend_for_transfer 的窗口分支改道调用。 */
 static bool xvkl_window_suspend_frame(XGpuRenderDriverSession* self);
+static bool xvkl_acquire_stalled(XGpuRenderDriverSession* self);
 static void xvkl_solid_batch_flush(XGpuRenderDriverSession* self);
 static void xvkl_tex_batch_flush(XGpuRenderDriverSession* self);
 static void xvkl_quad_batches_flush(XGpuRenderDriverSession* self);
@@ -588,10 +589,13 @@ struct XGpuRenderDriverSession
     /* canvas keep（XGPU_VK_CANVAS_KEEP 默认开，第 10 轮）：同 swapchain
        image 连续帧跳过冗余 copy_initial 整幅上传——IMMEDIATE 无 vsync
        强制轮换 + FBO keep-open 自持 + 帧末 drb 脏区双向同步 ⇒ paintImage
-       与 FBO 恒等链保持，跳过帧与上传帧的 FBO 逐位一致；60 帧强制重
-       同步自愈（防 degraded 软件帧 lost-update 长尾）。 */
+       与 FBO 恒等链保持，跳过帧与上传帧的 FBO 逐位一致。失步自愈由
+       frameBase=false 显式上传腿与恢复腿（restore 优先级②快照源）
+       承担；[体检订正]「60 帧强制重同步」门已删（copy_initial_image
+       注释「已移除 60 帧强制上传门」），m_keepStreak 仅剩诊断计数，
+       不再驱动任何行为。 */
     int m_keepSyncedSlot;        /**< 上次整幅上传命中的 swapchain image 下标（-1=无）。 */
-    uint32_t m_keepStreak;       /**< 连续跳过帧数（60 帧强制重同步）。 */
+    uint32_t m_keepStreak;       /**< keep-skip 连续帧计数（仅诊断，无行为）。 */
     VkBuffer m_readbackBuffer[2];  /**< 双缓冲读回 staging（首用时惰性分配）。 */
     VkDeviceMemory m_readbackMemory[2];
     void* m_readbackMapped[2];     /**< 持久映射。 */
@@ -640,6 +644,34 @@ struct XGpuRenderDriverSession
     VkSemaphore m_imageReady;    /**< 当前槽 acquire 信号量（镜像）。 */
     VkSemaphore m_renderDone;    /**< 当前槽 present 信号量（镜像）。 */
     bool m_imageWaitConsumed;    /**< 本帧 acquire 信号量是否已消费。 */
+
+    /* [2026-12-07 swap 不可达自愈] acquire 慢/超时统计：虚拟显示栈
+       （OrayIdd/RDP）下 present 入队后 swapchain 图像长期不归还，
+       acquire 反复超时；上层 swap 呈现腿据此判断「换链不可达」自动
+       降级 readback。连续阈值见 xvkl_present_to_window。 */
+    int m_acquireTimeoutStreak;  /**< 连续 acquire 超时次数（成功清零）。 */
+    uint64_t m_acquireAvgNs;     /**< acquire 耗时滚动均值（32 帧窗；
+                                      虚拟显示栈 62ms/帧 vs 正常 <1ms，
+                                      stall 判据的第二腿，见 beginFrame）。 */
+
+    /* [2026-12-07 降级渲染] stall 粘性降级的最后一环：判定 stall 后整帧
+       渲染进快照图（m_colorImage），完全不碰 swapchain——acquire 是
+       每帧 100ms+ 的阻塞源（实测 19 帧/2s 全卡在 acquire 超时 ⇒ 主线程
+       饱和、Responding=False、拖动一步 9.4s），只治呈现腿（swap→readback）
+       治不了这条绘制腿。present 由上层 readback 腿（copy 快照→BitBlt）
+       承担；每 5s 探测一次真实 acquire，成功即自动回 swap 通道。 */
+    bool m_swapUnreachable;      /**< stall 粘性（探测成功才清零）。 */
+    uint64_t m_swapProbeNs;      /**< 上次 swap 探测时刻（ns，0=未探测）。 */
+    bool m_degradedFrame;        /**< 本帧渲染进快照图（begin 置位，
+                                      end/present/suspend 消费）。 */
+    bool m_lastFrameDegraded;    /**< 上一帧是否降级帧（恢复帧的快照写
+                                      串行化判据，见 begin 体检注）。 */
+    VkRenderPass m_degradedPass; /**< 快照渲染通道：initial=COLOR_ATTACHMENT
+                                      （copyInitial/prepare 落点）、
+                                      final=TRANSFER_SRC（readback 直读）；
+                                      initial/final 不参与管线兼容性。 */
+    VkFramebuffer m_colorFramebuffer; /**< 快照图 framebuffer（degraded
+                                           帧的渲染目标）。 */
 
     /* 几何：HOST_VISIBLE 顶点缓冲（pos2+uv2+color4，8 floats/顶点），
        按槽一份（帧环下防止下一帧 CPU 写顶点覆盖在途帧仍在读取的
@@ -996,6 +1028,53 @@ static bool xvkl_create_render_pass(VkDevice device, VkFormat format,
     attachment.finalLayout = presentSrc
         ? VK_IMAGE_LAYOUT_PRESENT_SRC_KHR
         : VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+    XMemset(&colorRef, 0, sizeof(colorRef));
+    colorRef.attachment = 0;
+    colorRef.layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+    XMemset(&subpass, 0, sizeof(subpass));
+    subpass.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
+    subpass.colorAttachmentCount = 1;
+    subpass.pColorAttachments = &colorRef;
+    XMemset(&ci, 0, sizeof(ci));
+    ci.sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO;
+    ci.attachmentCount = 1;
+    ci.pAttachments = &attachment;
+    ci.subpassCount = 1;
+    ci.pSubpasses = &subpass;
+    ci.dependencyCount = 0;
+    if (vkCreateRenderPass(device, &ci, NULL, outPass) != VK_SUCCESS)
+        return false;
+    xvkl_obj_hit(&g_xvklObjProf.m_renderPasses);
+    return true;
+}
+
+/**
+ * @brief      创建快照降级渲染通道（initial=COLOR_ATTACHMENT、
+ *             final=TRANSFER_SRC）。
+ * @details    [2026-12-07 降级渲染] swap 不可达粘性期整帧渲染进快照图
+ *             （m_colorImage）：initial 与帧首上传/prepare 的落点一致，
+ *             final 让 readback（copy 快照→CPU）拿到即可读布局——通道
+ *             尾自动迁移，帧末不再需要额外屏障。除 initial/finalLayout
+ *             外的附件描述与主通道逐项一致（同格式/采样数/loadOp/
+ *             storeOp/子pass 颜色引用）⇒ 既有管线直接可用（渲染通道
+ *             兼容性不含布局字段）。
+ */
+static bool xvkl_create_snapshot_render_pass(VkDevice device, VkFormat format,
+                                             VkRenderPass* outPass)
+{
+    VkAttachmentDescription attachment;
+    VkAttachmentReference colorRef;
+    VkSubpassDescription subpass;
+    VkRenderPassCreateInfo ci;
+    XMemset(&attachment, 0, sizeof(attachment));
+    attachment.format = format;
+    attachment.samples = VK_SAMPLE_COUNT_1_BIT;
+    attachment.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;  /* 帧首显式清/上传。 */
+    attachment.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+    attachment.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+    attachment.stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+    attachment.initialLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+    attachment.finalLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
     XMemset(&colorRef, 0, sizeof(colorRef));
     colorRef.attachment = 0;
     colorRef.layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
@@ -1482,6 +1561,131 @@ static bool xvkl_create_surface(XGpuRenderDriverSession* self,
     return true;
 }
 
+static bool xvkl_create_swapchain(XGpuRenderDriverSession* self);
+static bool xvkl_create_window_snapshot_target(XGpuRenderDriverSession* self);
+static bool xvkl_submit_transfer(XGpuRenderDriverSession* self, bool needWait);
+static bool xvkl_begin_transfer(XGpuRenderDriverSession* self);
+
+/** @brief 销毁快照三件套（framebuffer→render pass→view→image→memory，
+ *          与会话销毁纪律同序；resize 重建与最终销毁共用）。 */
+static void xvkl_destroy_window_snapshot_target(XGpuRenderDriverSession* self)
+{
+    if (self->m_colorFramebuffer)
+    {
+        vkDestroyFramebuffer(self->m_device, self->m_colorFramebuffer, NULL);
+        self->m_colorFramebuffer = VK_NULL_HANDLE;
+    }
+    if (self->m_degradedPass)
+    {
+        vkDestroyRenderPass(self->m_device, self->m_degradedPass, NULL);
+        self->m_degradedPass = VK_NULL_HANDLE;
+    }
+    if (self->m_colorView)
+    {
+        vkDestroyImageView(self->m_device, self->m_colorView, NULL);
+        self->m_colorView = VK_NULL_HANDLE;
+    }
+    if (self->m_colorImage)
+    {
+        vkDestroyImage(self->m_device, self->m_colorImage, NULL);
+        self->m_colorImage = VK_NULL_HANDLE;
+    }
+    if (self->m_colorMemory)
+    {
+        vkFreeMemory(self->m_device, self->m_colorMemory, NULL);
+        self->m_colorMemory = VK_NULL_HANDLE;
+    }
+    self->m_colorLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+}
+
+/**
+ * @brief      窗口会话原地 resize：只重建 swapchain 依赖物，不销毁会话。
+ * @details    [2026-12-08 最大化/resize 闪烁根修] 原路径 .resize=NULL ⇒
+ *             尺寸变化一律销毁+createForWindow 全会话重建（VK 实例外
+ *             76ms+），重建间隙呈现中断、DWM 采样重定向 DIB（白底）=
+ *             最大化/resize 标题栏闪烁。本函数：deviceWaitIdle 排干在途
+ *             → 销毁旧 swapchain 三件套与快照三件套 → create_swapchain
+ *             重建 → 快照三件套重建 → 帧环状态复位。渲染通道/管线/离屏
+ *             RT/顶点与 staging 缓冲均与 swapchain 无关，全部保留。
+ *             格式变化（罕见）返回 false，后端回退全会话重建（安全）。
+ * @note       虚拟显示粘性（m_swapUnreachable）在 create_swapchain 内被
+ *             复位 ⇒ 重建后按窗口所在显示栈重新判定（虚拟显示粘住，
+ *             物理屏保持 swap）。
+ */
+static bool xvkl_resize_swapchain(XGpuRenderDriverSession* self,
+                                  int width, int height)
+{
+    uint32_t i;
+    int fi;
+    VkFormat oldFormat = self->m_targetFormat;
+    if (!self || !self->m_window || !self->m_swapchain) return false;
+    if (width <= 0 || height <= 0) return false;
+    /* 帧中途不收口：resize 由 acquireForWindow（帧外）触发；防御性拒绝
+       （后端回退销毁重建路径，行为正确）。 */
+    if (self->m_recording) return false;
+    /* 排干全部在途提交/读回：此后销毁重建零竞争，armed 状态全清。 */
+    vkDeviceWaitIdle(self->m_device);
+    /* 1. 旧 swapchain 依赖物：framebuffer→view→swapchain。 */
+    for (i = 0; i < self->m_swapCount; ++i)
+    {
+        if (self->m_swapFbs[i])
+        {
+            vkDestroyFramebuffer(self->m_device, self->m_swapFbs[i], NULL);
+            self->m_swapFbs[i] = VK_NULL_HANDLE;
+        }
+        if (self->m_swapViews[i])
+        {
+            vkDestroyImageView(self->m_device, self->m_swapViews[i], NULL);
+            self->m_swapViews[i] = VK_NULL_HANDLE;
+        }
+    }
+    vkDestroySwapchainKHR(self->m_device, self->m_swapchain, NULL);
+    self->m_swapchain = VK_NULL_HANDLE;
+    /* 2. 旧快照三件套。 */
+    xvkl_destroy_window_snapshot_target(self);
+    /* 3. 重建（create_swapchain 内含 views/FBOs/簿记复位；窗口直通构建
+       走 create_swapchain 而非 create_offscreen_target）。 */
+    self->m_width = width;
+    self->m_height = height;
+    if (!xvkl_create_swapchain(self))
+        return false;
+    if (self->m_targetFormat != oldFormat)
+    {
+        /* 表面格式变化 ⇒ 既有管线/渲染通道不再兼容：回退全会话重建
+           （后端 resize 失败路径即销毁+createForWindow）。 */
+        return false;
+    }
+    /* 4. 快照三件套重建（失败=缺降级渲染能力，不阻断窗口渲染）。 */
+    if (!xvkl_create_window_snapshot_target(self))
+        fprintf(stderr, "vulkan: window snapshot target unavailable\n");
+    /* 5. 帧环/在途状态复位：deviceWaitIdle 后全部提交已完结。 */
+    for (fi = 0; fi < self->m_framesInFlight; ++fi)
+    {
+        self->m_frameFenceArmed[fi] = false;
+        self->m_readbackInFlight[fi] = false;
+        if (self->m_readbackFence[fi])
+            vkResetFences(self->m_device, 1, &self->m_readbackFence[fi]);
+    }
+    self->m_suspendInFlight = false;
+    self->m_imageWaitConsumed = false;
+    self->m_degradedFrame = false;
+    self->m_lastFrameDegraded = false;
+    self->m_renderTargetStackCount = 0;
+    /* 6. 虚拟显示粘性：create_swapchain 复位了 sticky ⇒ 按窗口所在显示
+       栈重新判定（虚拟显示粘住，物理屏恢复 swap）。 */
+    if (XPlatformGraphicsDriver_windowOnVirtualDisplay(
+            (XWindow*)self->m_windowObject))
+    {
+        self->m_swapUnreachable = true;
+        self->m_swapProbeNs = UINT64_MAX;
+    }
+    if (xvkl_frame_trace_on())
+        fprintf(stderr,
+                "[vkframe] resize in-place %dx%d ok (swapCount=%u)\n",
+                width, height, (unsigned)self->m_swapCount);
+    return true;
+}
+
 /** @brief 创建离屏颜色图像与 framebuffer。 */
 static bool xvkl_create_offscreen_target(XGpuRenderDriverSession* self)
 {
@@ -1537,18 +1741,100 @@ static void xvkl_image_barrier(VkCommandBuffer cmd, VkImage image,
  *             本函数为窗口会话建立一张与 swapchain 同尺寸同格式的持久
  *             image；渲染**仍直接进 swapchain**（不改 present 语义），
  *             仅在 `xvkl_end_frame` 的 `vkCmdEndRenderPass` 之后把该帧
- *             复制进来，供 present 之后的 readback 使用。usage 只取
- *             TRANSFER_DST|TRANSFER_SRC（不当渲染目标），失败不阻断窗口
- *             渲染（readback 退化为旧的 swapchain 直读路径）。
+ *             复制进来，供 present 之后的 readback 使用。
+ *             [2026-12-07 降级渲染] usage 在 TRANSFER_DST|TRANSFER_SRC
+ *             基础上加 COLOR_ATTACHMENT：swap 不可达粘性期快照图同时是
+ *             降级帧的**渲染目标**（xvkl_begin_degraded_frame 整帧画进
+ *             来，配套 m_degradedPass/m_colorFramebuffer）。快照本身建
+ *             失败仍不阻断窗口渲染（readback 退化为旧的 swapchain 直读
+ *             路径）；降级通道/framebuffer 建失败只缺降级渲染能力
+ *             （照旧 acquire，原行为）。
  */
 static bool xvkl_create_window_snapshot_target(XGpuRenderDriverSession* self)
 {
+    VkFramebufferCreateInfo fi;
     if (!self || !self->m_window) return false;
-    return xvkl_create_color_image(
+    /* [2026-12-07 降级渲染] 快照图加 COLOR_ATTACHMENT usage：swap 不可达
+       粘性期它同时是**渲染目标**（整帧画进来，绕开每帧 acquire 阻塞）
+       与 readback 源（原有角色不变）。 */
+    if (!xvkl_create_color_image(
         self->m_device, self->m_physical, self->m_width, self->m_height,
         self->m_targetFormat,
-        VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
-        &self->m_colorImage, &self->m_colorMemory, &self->m_colorView);
+        VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+            VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
+        &self->m_colorImage, &self->m_colorMemory, &self->m_colorView))
+        return false;
+    /* 降级渲染通道 + 快照 framebuffer：失败不阻断窗口渲染（退回纯快照
+       角色，降级期每帧照旧 acquire——原行为）。 */
+    if (!xvkl_create_snapshot_render_pass(self->m_device, self->m_targetFormat,
+                                          &self->m_degradedPass))
+    {
+        fprintf(stderr,
+                "vulkan: snapshot render pass unavailable "
+                "(degraded render disabled)\n");
+        return true;  /* 快照本身已建好，只缺降级渲染能力。 */
+    }
+    XMemset(&fi, 0, sizeof(fi));
+    fi.sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO;
+    fi.renderPass = self->m_degradedPass;
+    fi.attachmentCount = 1;
+    fi.pAttachments = &self->m_colorView;
+    fi.width = (uint32_t)self->m_width;
+    fi.height = (uint32_t)self->m_height;
+    fi.layers = 1;
+    if (vkCreateFramebuffer(self->m_device, &fi, NULL,
+                            &self->m_colorFramebuffer) != VK_SUCCESS)
+    {
+        fprintf(stderr,
+                "vulkan: snapshot framebuffer unavailable "
+                "(degraded render disabled)\n");
+        vkDestroyRenderPass(self->m_device, self->m_degradedPass, NULL);
+        self->m_degradedPass = VK_NULL_HANDLE;
+        return true;  /* 快照本身已建好。 */
+    }
+    xvkl_obj_hit(&g_xvklObjProf.m_framebuffers);
+    /* [2026-12-08 最大化标题栏重影根修] 快照图自 2026-12-07 起兼任降级
+       渲染目标 + readback 源 ⇒ 未被本帧 paint 覆盖的区域（CSD 标题栏
+       条带不在 contentsRect 脏区内）会作为提交内容原样上屏。新建
+       VkImage 内容未定义——驱动内存池复用时常拿到刚销毁的旧尺寸快照
+       的内存 ⇒ 残留旧布局画面 + stride 错位拉花 = 最大化后标题栏
+       「重影/空白」间歇闪（ValveCycleGui 连接+最大化 60s 实测：DIB
+       dump 标题出现两份、新布局标题 x558-765 缺失）。健康帧路径有
+       snapshot_presented_frame 每帧整幅重写（UNDEFINED 丢弃安全），
+       降级路径 paint 只写脏区 ⇒ 必须在创建点显式清一次底。 */
+    if (xvkl_begin_transfer(self))
+    {
+        VkClearColorValue clear;
+        VkImageSubresourceRange range;
+        xvkl_image_barrier(self->m_transferCmd, self->m_colorImage,
+                           VK_IMAGE_LAYOUT_UNDEFINED,
+                           VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 0,
+                           VK_ACCESS_TRANSFER_WRITE_BIT,
+                           VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+                           VK_PIPELINE_STAGE_TRANSFER_BIT);
+        XMemset(&clear, 0, sizeof(clear));
+        clear.float32[0] = 1.0f;
+        clear.float32[1] = 1.0f;
+        clear.float32[2] = 1.0f;
+        clear.float32[3] = 1.0f;
+        XMemset(&range, 0, sizeof(range));
+        range.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+        range.levelCount = 1;
+        range.layerCount = 1;
+        vkCmdClearColorImage(self->m_transferCmd, self->m_colorImage,
+                             VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &clear,
+                             1, &range);
+        xvkl_image_barrier(self->m_transferCmd, self->m_colorImage,
+                           VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                           VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                           VK_ACCESS_TRANSFER_WRITE_BIT,
+                           VK_ACCESS_TRANSFER_READ_BIT,
+                           VK_PIPELINE_STAGE_TRANSFER_BIT,
+                           VK_PIPELINE_STAGE_TRANSFER_BIT);
+        if (xvkl_submit_transfer(self, true))
+            self->m_colorLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+    }
+    return true;
 }
 
 /**
@@ -1624,20 +1910,22 @@ static VkPresentModeKHR xvkl_choose_present_mode(VkPhysicalDevice physical,
 {
     VkPresentModeKHR modes[16];
     uint32_t count = 0;
-    /* 默认 IMMEDIATE（2026-09-28）：本机 RDP+AMD 22.20 栈实测 FIFO 的显示
-       栈传输背压为帧间 30ms 级天花板（p0 27.2 / p4t20 13.1），IMMEDIATE 解锁
-       后 p0 194.6 / p4t20 82.6——与 GL 回读+BitBlt 通道「不等 vsync」的呈现
-       语义对齐（GL 路径从未等待垂直同步）。原生屏 tearing 敏感场景可用
-       XGPU_VK_PRESENT_MODE=fifo 回退（mailbox/relaxed 亦可选）。 */
-    VkPresentModeKHR want = VK_PRESENT_MODE_IMMEDIATE_KHR;
+    /* 默认 FIFO（2026-12-08 改判）：IMMEDIATE（2026-09-28 为 RDP+AMD 栈
+       吞吐所定）允许 present 落在显示栈捕获/合成周期中间——窗口拖动时
+       移动中的窗口被采到「半新半旧/黑帧」（用户录屏实证：拖动时整窗
+       压暗/鬼影/透底感，OrayIdd 虚拟屏捕获周期尤为敏感）。swap 不可达
+       孤儿图泄漏根修后交换链全速轮转，FIFO 背压不再是瓶颈；FIFO 与
+       垂直同步对齐消灭 tearing。吞吐敏感场景可显式
+       XGPU_VK_PRESENT_MODE=immediate 回退（mailbox/relaxed 亦可选）。 */
+    VkPresentModeKHR want = VK_PRESENT_MODE_FIFO_KHR;
     const char* v = XSystem_environment("XGPU_VK_PRESENT_MODE");
     uint32_t i;
     if (v && v[0])
     {
         if (v[0] == 'm' && v[1] == 'a')
             want = VK_PRESENT_MODE_MAILBOX_KHR;
-        else if (v[0] == 'f')
-            want = VK_PRESENT_MODE_FIFO_KHR;
+        else if (v[0] == 'i')
+            want = VK_PRESENT_MODE_IMMEDIATE_KHR;
         else if (v[0] == 'r')
             want = VK_PRESENT_MODE_FIFO_RELAXED_KHR;
     }
@@ -1775,6 +2063,12 @@ static bool xvkl_create_swapchain(XGpuRenderDriverSession* self)
     /* 交换链（重）建：尚无已呈现图像可恢复，「从刚呈现帧恢复」禁用，
        帧首退回 paintImage 整幅上传承底（首帧/resize 后首绘自愈）。 */
     self->m_lastPresentedIndex = -1;
+    self->m_acquireTimeoutStreak = 0;
+    self->m_acquireAvgNs = 0;
+    self->m_swapUnreachable = false;
+    self->m_swapProbeNs = 0;
+    self->m_degradedFrame = false;
+    self->m_lastFrameDegraded = false;
     XMemset(&fi, 0, sizeof(fi));
     fi.sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO;
     fi.renderPass = self->m_renderPass;
@@ -2075,6 +2369,22 @@ static XGpuRenderDriverSession* xvkl_session_create(XWindow* window,
            xvkl_readback_window 的 @warning）。 */
         if (!xvkl_create_window_snapshot_target(self))
             fprintf(stderr, "vulkan: window snapshot target unavailable\n");
+        /* [2026-12-08 拖动黑闪·按显示栈选通道] 间接/虚拟显示（OrayIdd
+           向日葵 / RDP / IDD 家族）：swap 直通的合成捕获周期竞争无法在
+           应用侧消除（IMMEDIATE tearing / FIFO 队列竞争 / 模态拖拽期
+           DWM 采样重定向 DIB，录屏与 instrument 实证）⇒ 自创建起固定
+           走「GPU 光栅进快照 + readback 上屏」（渲染仍 100% GPU，硬约束
+           不变）。probeNs=UINT64_MAX = 永不探测回 swap（该栈上探测回来
+           也必然再退化，白付撕裂帧）。物理显示器不受影响（sticky 恒
+           false，acquire 健康时原生 swap 全速）。 */
+        if (XPlatformGraphicsDriver_windowOnVirtualDisplay(window))
+        {
+            self->m_swapUnreachable = true;
+            self->m_swapProbeNs = UINT64_MAX;
+            fprintf(stderr,
+                    "vulkan: indirect/virtual display => snapshot render + "
+                    "readback present (swap disabled)\n");
+        }
     }
     else if (!xvkl_create_offscreen_target(self))
     {
@@ -2216,6 +2526,15 @@ static void xvkl_session_destroy(XGpuRenderDriverSession* self)
         vkDestroyImage(self->m_device, self->m_atlasImage, NULL);
     if (self->m_atlasMemory)
         vkFreeMemory(self->m_device, self->m_atlasMemory, NULL);
+    /* [2026-12-08 体检十八] 快照 framebuffer/降级通道先于其附件视图销毁
+       （对齐函数头顶注「Framebuffers must outlive neither their image
+       views nor the render pass」与本函数 swap FBO 块的先 FBO 后视图
+       纪律；入口 vkDeviceWaitIdle 已保证无在途引用，销毁顺序不涉运行
+       期行为）。 */
+    if (self->m_colorFramebuffer)
+        vkDestroyFramebuffer(self->m_device, self->m_colorFramebuffer, NULL);
+    if (self->m_degradedPass)
+        vkDestroyRenderPass(self->m_device, self->m_degradedPass, NULL);
     if (self->m_colorView)
         vkDestroyImageView(self->m_device, self->m_colorView, NULL);
     if (self->m_colorImage)
@@ -2350,6 +2669,7 @@ static VkImage xvkl_frame_image(const XGpuRenderDriverSession* self)
     int rt = xvkl_active_target_index(self);
     if (rt >= 0 && rt < XVKL_RT_MAX && self->m_renderTargets[rt].m_image)
         return self->m_renderTargets[rt].m_image;
+    if (self->m_degradedFrame) return self->m_colorImage; /* 降级帧=快照。 */
     return self->m_window ? self->m_swapImages[self->m_imageIndex]
                           : self->m_colorImage;
 }
@@ -2359,6 +2679,7 @@ static VkFramebuffer xvkl_framebuffer(const XGpuRenderDriverSession* self)
     int rt = xvkl_active_target_index(self);
     if (rt >= 0 && rt < XVKL_RT_MAX && self->m_renderTargets[rt].m_framebuffer)
         return self->m_renderTargets[rt].m_framebuffer;
+    if (self->m_degradedFrame) return self->m_colorFramebuffer;
     return self->m_window ? self->m_swapFbs[self->m_imageIndex]
                           : self->m_swapFbs[0];
 }
@@ -2367,6 +2688,7 @@ static VkImageLayout xvkl_frame_layout(const XGpuRenderDriverSession* self)
 {
     if (xvkl_active_target_index(self) >= 0)
         return VK_IMAGE_LAYOUT_GENERAL; /* RT 常驻 GENERAL，无需布局往返。 */
+    if (self->m_degradedFrame) return self->m_colorLayout;
     return self->m_window ? self->m_swapLayouts[self->m_imageIndex]
                           : self->m_colorLayout;
 }
@@ -2376,6 +2698,11 @@ static void xvkl_set_frame_layout(XGpuRenderDriverSession* self,
 {
     /* RT 布局固定 GENERAL（由推栈时一次性迁移），簿记不参与。 */
     if (xvkl_active_target_index(self) >= 0) return;
+    if (self->m_degradedFrame)
+    {
+        self->m_colorLayout = layout;
+        return;
+    }
     if (self->m_window)
         self->m_swapLayouts[self->m_imageIndex] = layout;
     else
@@ -2448,6 +2775,21 @@ static unsigned xvkl_frame_pressure_percent(XGpuRenderDriverSession* self)
     if (!self || self->m_vertexCapacity == 0u) return 0u;
     return (unsigned)(((uint64_t)self->m_vertexCursor * 100u) /
                       (uint64_t)self->m_vertexCapacity);
+}
+
+/**
+ * @brief 驱动帧录制状态查询（flush 边界收口判定用）。
+ * @details keep-open 槽簿记必须与驱动帧真实开放状态一致：presentToWindow/
+ *          endFrame 收口过的帧要清 painter 槽；**未被任何腿收口的开放帧**
+ *          （present 限频跳帧=提交腿整体跳过 / XGPU_PRESENT=readback 腿 /
+ *          降级帧 swap 腿兜底）必须保持槽位——否则下一 flush 首个 painter
+ *          重开帧，begin_frame_impl 的「异常残留丢弃」腿把开放帧录制整帧
+ *          废弃，已 acquire 未 present 的交换链图孤儿化（无归还通道）。
+ *          见驱动操作表 frameRecording 契约。
+ */
+static bool xvkl_frame_recording(XGpuRenderDriverSession* self)
+{
+    return self ? self->m_recording : false;
 }
 
 static int xvkl_frames_in_flight(void)
@@ -2758,6 +3100,8 @@ static bool xvkl_copy_initial_image(XGpuRenderDriverSession* self,
     if (frameBase && self->m_window && xvkl_begin_restore_requested() &&
         xvkl_canvas_keep() && xvkl_window_restore_last_presented(self))
     {
+        if (xvkl_frame_trace_on())
+            fprintf(stderr, "[vkframe] base=restore\n");
         return true;
     }
     /* 【keep-skip 仅限窗口会话】(2026-11-21 逐像素对照根修)
@@ -2776,6 +3120,9 @@ static bool xvkl_copy_initial_image(XGpuRenderDriverSession* self,
         self->m_keepSyncedSlot == (int)self->m_imageIndex)
     {
         self->m_keepStreak += 1;
+        if (xvkl_frame_trace_on())
+            fprintf(stderr, "[vkframe] base=keepskip img=%u\n",
+                    (unsigned)self->m_imageIndex);
         return true;
     }
     /* 整幅上传腿：现在只服务 frameBase=false 的显式 CPU 像素上传，以及
@@ -2936,9 +3283,15 @@ static bool xvkl_copy_initial_image(XGpuRenderDriverSession* self,
                        VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT);
     if (!xvkl_submit_transfer(self, false)) return false;
     xvkl_set_frame_layout(self, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
-    /* canvas keep 标记：本 image 本帧内容已与 paintImage 同步。 */
-    self->m_keepSyncedSlot = (int)self->m_imageIndex;
-    self->m_keepStreak = 0;
+    /* canvas keep 标记：本 image 本帧内容已与 paintImage 同步。
+       [2026-12-07 降级渲染] 降级帧目标是快照图不是 swapchain，m_imageIndex
+       是陈旧值——此处不得记账，否则恢复 swap 后恰好拿到同一 img 下标时
+       keep-skip 误判「已同步」跳过整幅上传（陈旧内容 + 脏区错帧）。 */
+    if (!self->m_degradedFrame)
+    {
+        self->m_keepSyncedSlot = (int)self->m_imageIndex;
+        self->m_keepStreak = 0;
+    }
     return true;
 }
 
@@ -2972,10 +3325,12 @@ static bool xvkl_begin_render_pass_instances(XGpuRenderDriverSession* self)
     XMemset(&rp, 0, sizeof(rp));
     rp.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
     /* 栈顶存在离屏目标 ⇒ 用 RT 专用通道（initial/final=GENERAL，与既有
-       管线兼容）；否则窗口/离屏主通道。 */
+       管线兼容）；降级帧（渲染进快照图）⇒ 快照通道；否则窗口/离屏主
+       通道。 */
     rp.renderPass = self->m_renderTargetStackCount > 0
         ? self->m_rtRenderPass
-        : self->m_renderPass;
+        : (self->m_degradedFrame ? self->m_degradedPass
+                                 : self->m_renderPass);
     rp.framebuffer = xvkl_framebuffer(self);
     rp.renderArea.extent.width = (uint32_t)self->m_width;
     rp.renderArea.extent.height = (uint32_t)self->m_height;
@@ -3023,21 +3378,21 @@ static bool xvkl_begin_render_pass(XGpuRenderDriverSession* self)
  */
 
 /**
- * @brief      读取 acquire 超时 XGPU_VK_ACQUIRE_TIMEOUT_MS（默认 1000ms）。
+ * @brief      读取 acquire 超时 XGPU_VK_ACQUIRE_TIMEOUT_MS（默认 100ms）。
  * @details    N>0 时 acquire 最多阻塞 N 毫秒，超时（VK_TIMEOUT/
- *             VK_NOT_READY）按获取失败处理——beginFrame 返回 false，
- *             上层走降级帧路径（软件提交腿补上屏），UI 线程不被远程/
- *             虚拟显示栈的呈现节律拖住。诊断背景：wprof 显示 VK 帧
- *             250ms 缺口位于 beginFrame 的 acquire（FIFO 呈现节律），
- *             本开关与 XGPU_VK_PRESENT_MODE=immediate 二选一或叠加使用。
- *             **缺省由「永久阻塞」改为 1000ms（2026-11-23 实锅）**：
- *             GPU 窗口快照模式（XGuiRegression_Test 的 XHOV：连续
- *             acquire→beginFrame→readback→endFrame，不绘制不呈现新帧）
- *             在两三张交换链图都被呈现占用后，第三次 acquire 永久等不到
- *             可用图 ⇒ 整个 UI 线程冻死（日志停在 snap: acquire 后一行，
- *             进程 Responding=False）。有限超时让该场景退化为「本帧
- *             降级/读回失败」而不是进程冻结。env 显式 "0" 仍可回到
- *             永久阻塞（旧行为，仅诊断用）。
+ *             VK_NOT_READY）按获取失败处理——**就地降级渲染**：本帧整帧
+ *             GPU 光栅进快照图（xvkl_begin_degraded_frame，见 begin 的
+ *             acquire 失败腿），不再落 painter 软件兜底；仅快照通道/
+ *             framebuffer 建失败（无降级能力）才 return false 交上层
+ *             软件腿。UI 线程不被远程/虚拟显示栈的呈现节律拖住。
+ *             诊断背景：wprof 显示 VK 帧 250ms 缺口位于 beginFrame 的
+ *             acquire（FIFO 呈现节律），本开关与
+ *             XGPU_VK_PRESENT_MODE=immediate 二选一或叠加使用。
+ *             **缺省沿革**：「永久阻塞」→1000ms（2026-11-23 实锅：GPU
+ *             窗口快照模式 XHOV 连续 acquire 冻死 UI 线程）→**100ms**
+ *             （2026-12-07 二次校准，见函数体内注释：虚拟显示栈 62ms/帧
+ *             的节流环境下 1000ms 死等令 Windows 判 Responding=False）。
+ *             env 显式 "0" 仍可回到永久阻塞（旧行为，仅诊断用）。
  */
 static uint64_t xvkl_acquire_timeout_ns(void)
 {
@@ -3045,14 +3400,20 @@ static uint64_t xvkl_acquire_timeout_ns(void)
     if (cached < 0)
     {
         const char* v = XSystem_environment("XGPU_VK_ACQUIRE_TIMEOUT_MS");
-        /* [2026-11-23 根修 · 合并保留] 缺省**有限** 1000ms（旧实现缺省
-           UINT64_MAX = 无限等待）。窗口会话在无可见/未呈现交换链图像时
-           vkAcquireNextImageKHR 会永久阻塞 ⇒ 无 env GUI 回归在 XFileDialog
-           等顶层窗首帧挂死（lavapipe 实测：15 分钟 CPU 5s、栈停在
-           begin_frame 的 acquire）。超时返回 false ⇒ XPainter 按既有失败
-           分支回退软件光栅，画面正确性优先、不挂死。
-           env 可显式覆盖（含 0=立即非阻塞轮询）。 */
-        cached = 1000;
+        /* 缺省 1000ms→100ms（2026-12-07 根修二次校准，合并在 2026-11-23
+           「缺省必须有限」之上）：有限值保证窗口会话在无可见/未呈现交换
+           链图像时 vkAcquireNextImageKHR 不永久阻塞（旧实现 UINT64_MAX
+           ⇒ 无 env GUI 回归在 XFileDialog 等顶层窗首帧挂死，lavapipe
+           实测 15 分钟 CPU 5s）；1000ms 的死等在 acquire 被显示栈节流时
+           （虚拟显卡串流环境实测 Intel ICD 62ms/帧、偶发 >100ms），每次
+           超时都让 UI 线程 1 秒不泵消息 ⇒ Windows 判 Responding=False，
+           体验是"整个界面卡死"。100ms 有界等待在正常机器（acquire 亚毫
+           秒）完全无感；节流环境（向日葵 OrayIdd 虚拟屏 ~62ms/帧）保证
+           每帧必拿到图，事件循环每秒仍泵 ≥10 次，拖动/交互跟随。50ms
+           一版在这类机器上会反超时失败，二次校准。超时返回 false ⇒
+           XPainter 按既有失败分支回退软件光栅，画面正确性优先、不挂死。
+           env 可显式覆盖（含 0=立即非阻塞轮询，仅诊断用）。 */
+        cached = 100;
         if (v && *v)
         {
             int ms = atoi(v);
@@ -3061,6 +3422,97 @@ static uint64_t xvkl_acquire_timeout_ns(void)
         }
     }
     return cached > 0 ? (uint64_t)cached * 1000000ull : 0u;
+}
+
+/**
+ * @brief      降级渲染帧的 begin：整帧渲染进快照图，不碰 swapchain。
+ * @details    [2026-12-07 降级渲染] swap 不可达粘性期的绘制腿收口——
+ *             实测虚拟显示栈下 acquire 是每帧 100ms+ 的阻塞源（19 帧/2s
+ *             全卡在 acquire 超时 ⇒ 主线程饱和、拖动一步 9.4s），此前
+ *             只治呈现腿（swap→readback）治不了这条腿。本帧走快照通道
+ *             （initial=COLOR_ATTACHMENT/final=TRANSFER_SRC），present
+ *             由上层 readback 腿（copy 快照→paintImage→BitBlt）承担，
+ *             内容仍走 GPU 全管线（控件树+标题栏），无软件腿的缺内容
+ *             问题。每 5s 一次真实 acquire 探测（调用方负责），成功即
+ *             回 swap 正常路径。
+ * @param      initialImage 帧首基底（窗口流程=paintImage）；非 NULL 且
+ *             尺寸匹配时走 frameBase=false 整幅上传（跳过 restore/
+ *             keep-skip——快照目标是权威，paintImage 上传即同步）。
+ */
+static bool xvkl_begin_degraded_frame(XGpuRenderDriverSession* self,
+                                      const XImage* initialImage, int slot)
+{
+    bool restored;
+    /* [2026-12-07 体检二·快照写串行化] 降级帧共用同一快照图，K≥2 帧环下
+       上一帧（另一槽位）的提交可能仍在途——同队列提交 Vulkan 允许重叠
+       执行，上一帧渲染通道与本帧 copyInitial 传输会并发写同一图（中间无
+       信号量链，UB）。CPU 侧等齐全部其它槽位的在途 fence 再动快照（放弃
+       帧间流水线重叠换无竞争；降级帧率下代价可忽略）。本槽位自己的 fence
+       已由上方 V2/V1 帧首等待处理。 */
+    {
+        int fi;
+        for (fi = 0; fi < self->m_framesInFlight; ++fi)
+        {
+            if (fi == slot || !self->m_frameFenceArmed[fi]) continue;
+            if (vkWaitForFences(self->m_device, 1,
+                                &self->m_frameFences[fi],
+                                VK_TRUE, UINT64_MAX) != VK_SUCCESS)
+                return false;
+            if (vkResetFences(self->m_device, 1,
+                              &self->m_frameFences[fi]) != VK_SUCCESS)
+                return false;
+            self->m_frameFenceArmed[fi] = false;
+        }
+    }
+    self->m_degradedFrame = true;
+    /* 本帧无 acquire 等待：end/suspend 提交免挂 imageReady/renderDone。 */
+    self->m_imageWaitConsumed = true;
+    /* 快照有上帧内容（本帧不清屏=恢复语义）；首帧照旧 prepare+clear。 */
+    restored = self->m_frameOrdinal > 1u;
+    if (initialImage && XImage_width(initialImage) == self->m_width &&
+        XImage_height(initialImage) == self->m_height)
+    {
+        uint64_t ciT0 = xvkl_begin_prof_on()
+            ? XDateTime_currentNSecsSinceEpoch() : 0;
+        /* frameBase=false = 强制整幅上传（跳过 restore/keep-skip 两腿）：
+           快照内容可能落后于 paintImage（降级窗口前的失步），上传即对齐。 */
+        if (!xvkl_copy_initial_image(self, initialImage, false))
+        {
+            if (xvkl_frame_trace_on())
+                fprintf(stderr, "[vkframe] degraded copyInitial FAIL\n");
+            self->m_degradedFrame = false;
+            self->m_imageWaitConsumed = false;
+            return false;
+        }
+        if (ciT0)
+            g_xvklBeginProf.m_copyNs +=
+                XDateTime_currentNSecsSinceEpoch() - ciT0;
+    }
+    else if (!xvkl_prepare_frame_target(self))
+    {
+        if (xvkl_frame_trace_on())
+            fprintf(stderr, "[vkframe] degraded prepareTarget FAIL\n");
+        self->m_degradedFrame = false;
+        self->m_imageWaitConsumed = false;
+        return false;
+    }
+    if (!xvkl_begin_render_pass(self))
+    {
+        if (xvkl_frame_trace_on())
+            fprintf(stderr, "[vkframe] degraded beginRenderPass FAIL\n");
+        self->m_degradedFrame = false;
+        self->m_imageWaitConsumed = false;
+        return false;
+    }
+    self->m_recording = true;
+    if (!initialImage && !restored) xvkl_clear(self, 0u);
+    if (xvkl_frame_trace_on())
+        fprintf(stderr,
+                "[vkframe] begin DEGRADED slot=%d ordinal=%u restored=%d "
+                "initial=%d\n",
+                slot, (unsigned)self->m_frameOrdinal, restored ? 1 : 0,
+                initialImage ? 1 : 0);
+    return true;
 }
 
 static bool xvkl_begin_frame_impl(XGpuRenderDriverSession* self,
@@ -3075,6 +3527,25 @@ static bool xvkl_begin_frame_impl(XGpuRenderDriverSession* self,
     /* 渲染目标栈不跨帧存续：上一帧异常残留直接丢弃（帧首命令缓冲未开，
        不能走弹栈恢复通道）。 */
     xvkl_render_target_reset(self);
+    /* [2026-12-07 体检二] 上一帧是否降级帧：恢复帧（降级→swap）的 endFrame
+       快照拷贝会写快照图，须与可能仍在途的降级帧串行（见 degraded begin
+       同款等待）。 */
+    self->m_lastFrameDegraded = self->m_degradedFrame;
+    self->m_degradedFrame = false; /* 降级帧状态按帧重建（begin 内置位）。 */
+    /* [2026-12-07 体检·恢复源新鲜度] 上一帧是降级帧 ⇒ 它**没有 present**
+       （endFrame 对降级帧跳过 present），m_lastPresentedIndex 指向的已
+       呈现图是**降级前**内容（陈旧源），keepSyncedSlot 名下的 swapchain
+       图也已被降级帧打破「本图≡paintImage」前提。本帧（恢复帧）若走
+       恢复腿①/keep-skip，基底就缺降级帧增量——粘性恢复点（探测成功/
+       健康 acquire）已有同款禁用（见 acquire 两处 lastPresentedIndex=-1），
+       此处覆盖**非粘性**的单帧降级（streak 1~2 就地降级、粘性未建立的
+       帧，之后健康 acquire 的帧同样不得从陈旧源恢复）。禁用后恢复腿落
+       快照②（=降级帧最终内容，最新）与整幅上传承底。 */
+    if (self->m_window && self->m_lastFrameDegraded)
+    {
+        self->m_lastPresentedIndex = -1;
+        self->m_keepSyncedSlot = -1;
+    }
     /* 当前槽镜像装载：本帧所有 m_cmd/fence/信号量/顶点访问经镜像落到
        本槽资源；fence 等待只回收本槽上一轮提交（K>1 时为 N-K 帧而非
        N-1 帧——CPU 录制与 GPU 执行/present 重叠的落点）。 */
@@ -3147,6 +3618,25 @@ static bool xvkl_begin_frame_impl(XGpuRenderDriverSession* self,
     }
     /* 本槽在途提交已回收 ⇒ 该槽名下的帧内 staging 退休缓冲可销毁。 */
     xvkl_frame_stage_retired_release(self, (uint32_t)slot);
+    /* [2026-12-07 体检二] 恢复帧（上一帧降级）串行化：本帧 endFrame 的
+       快照拷贝与可能仍在途的降级帧（另一槽位）写同一快照图，先等齐其它
+       槽位在途 fence（本槽 fence 已由上方 V2/V1 帧首等待回收）。降级帧
+       自身的同款等待在 xvkl_begin_degraded_frame 内。 */
+    if (self->m_window && self->m_lastFrameDegraded)
+    {
+        int fi;
+        for (fi = 0; fi < self->m_framesInFlight; ++fi)
+        {
+            if (fi == slot || !self->m_frameFenceArmed[fi]) continue;
+            if (vkWaitForFences(self->m_device, 1, &self->m_frameFences[fi],
+                                VK_TRUE, UINT64_MAX) != VK_SUCCESS)
+                return false;
+            if (vkResetFences(self->m_device, 1, &self->m_frameFences[fi]) !=
+                VK_SUCCESS)
+                return false;
+            self->m_frameFenceArmed[fi] = false;
+        }
+    }
     self->m_vertexCursor = 0;
     self->m_solidBatchQuads = 0u;
     self->m_texBatchQuads = 0u;
@@ -3156,20 +3646,148 @@ static bool xvkl_begin_frame_impl(XGpuRenderDriverSession* self,
     self->m_imageWaitConsumed = false;
     if (self->m_window)
     {
-        uint64_t profT0 = (xvkl_stage_prof_on() || xvkl_begin_prof_on())
-            ? XDateTime_currentNSecsSinceEpoch() : 0;
+        int polledAcquired = 0;
+        /* [2026-12-07 降级渲染·粘性门] stall 判定成立后本帧整帧渲染进
+           快照图（不碰 swapchain）——acquire 是每帧 100ms+ 的阻塞源，
+           实测 19 帧/2s 全卡在 acquire 超时 ⇒ 主线程饱和（Responding=
+           False、拖动一步 9.4s）。每 5s 探测一次，成功即自动回 swap
+           通道（m_swapUnreachable 清零）。 */
+        if (self->m_swapUnreachable && self->m_degradedPass &&
+            self->m_colorFramebuffer)
+        {
+            uint64_t nowNs = XDateTime_currentNSecsSinceEpoch();
+            uint64_t acquireT0;
+            if (self->m_swapProbeNs == UINT64_MAX)
+            {
+                /* 虚拟/间接显示（创建时判定）：永不探测回 swap。 */
+                return xvkl_begin_degraded_frame(self, initialImage, slot);
+            }
+            if (self->m_swapProbeNs != 0 &&
+                nowNs - self->m_swapProbeNs < 5000000000u)
+            {
+                return xvkl_begin_degraded_frame(self, initialImage, slot);
+            }
+            /* [2026-12-07 体检改·0 超时轮询] 探测从「真 acquire 等 100ms」
+               改为 **timeout=0 轮询**：有闲置图立即成功，无图立即
+               VK_NOT_READY——显示栈扣着图（本机常态）时不再每 5s 白付
+               一次 100ms 阻塞。轮询成败都不计入 streak；失败也**就地
+               降级**（同帧走快照，不 return false 落软件兜底丢本帧）。 */
+            self->m_swapProbeNs = nowNs;
+            acquireT0 = XDateTime_currentNSecsSinceEpoch();
+            acquired = vkAcquireNextImageKHR(self->m_device, self->m_swapchain,
+                                             0, self->m_imageReady, 0,
+                                             &self->m_imageIndex);
+            {
+                uint64_t tookNs =
+                    XDateTime_currentNSecsSinceEpoch() - acquireT0;
+                self->m_acquireAvgNs =
+                    (self->m_acquireAvgNs * 31 + tookNs) / 32;
+                if (acquireT0)
+                {
+                    xvkl_stage_record(XvklStage_Acquire, acquireT0);
+                    g_xvklBeginProf.m_acquireNs +=
+                        XDateTime_currentNSecsSinceEpoch() - acquireT0;
+                }
+            }
+            if (acquired == VK_SUCCESS || acquired == VK_SUBOPTIMAL_KHR)
+            {
+                /* 轮询拿到图 ⇒ swap 通道恢复：清粘性回健康路径，本帧直接
+                   用已拿到的图（不再走下方阻塞 acquire）。 */
+                self->m_swapUnreachable = false;
+                self->m_acquireTimeoutStreak = 0;
+                /* [降级渲染] 粘性期间 swapchain 图像停在降级前 ⇒ 恢复首帧
+                   禁用「从刚呈现帧恢复」（陈旧源），落到快照恢复。 */
+                self->m_lastPresentedIndex = -1;
+                polledAcquired = 1;
+                if (xvkl_frame_trace_on())
+                    fprintf(stderr,
+                            "[vkframe] swap probe POLL OK img=%u => resume "
+                            "swap\n",
+                            (unsigned)self->m_imageIndex);
+            }
+            else
+            {
+                if (xvkl_frame_trace_on())
+                    fprintf(stderr,
+                            "[vkframe] swap probe POLL r=%d => stay degraded\n",
+                            (int)acquired);
+                return xvkl_begin_degraded_frame(self, initialImage, slot);
+            }
+        }
+        if (!polledAcquired)
+        {
+        /* [2026-12-07 swap 不可达自愈·耗时判据] 无条件计时（XDateTime
+           开销 ~20ns，不值得条件化）；超时计数只抓「死等到上限」，
+           虚拟显示栈（Intel vk + OrayIdd 实测）acquire 稳定 62ms"成功"，
+           永远碰不到超时线，但拖动每帧都被偷 62ms（实测 10 步拖动
+           wall=21657ms vs 理想 1000ms）。滚动均值判据：32 帧窗平均
+           >20ms（正常机器 <1ms）即判 stall。 */
+        uint64_t acquireT0 = XDateTime_currentNSecsSinceEpoch();
         acquired = vkAcquireNextImageKHR(self->m_device, self->m_swapchain,
                                          xvkl_acquire_timeout_ns(),
                                          self->m_imageReady, 0,
                                          &self->m_imageIndex);
-        if (profT0)
         {
-            xvkl_stage_record(XvklStage_Acquire, profT0);
-            g_xvklBeginProf.m_acquireNs +=
-                XDateTime_currentNSecsSinceEpoch() - profT0;
+            uint64_t tookNs =
+                XDateTime_currentNSecsSinceEpoch() - acquireT0;
+            self->m_acquireAvgNs =
+                (self->m_acquireAvgNs * 31 + tookNs) / 32;
+            if (acquireT0)
+            {
+                xvkl_stage_record(XvklStage_Acquire, acquireT0);
+                g_xvklBeginProf.m_acquireNs +=
+                    XDateTime_currentNSecsSinceEpoch() - acquireT0;
+            }
         }
         if (acquired != VK_SUCCESS && acquired != VK_SUBOPTIMAL_KHR)
+        {
+            /* [2026-12-07 失败归因探针] acquire 失败=本帧未拿图，图像仍在
+               swapchain ⇒ 无泄漏，只记原因（TIMEOUT=显示栈节流证据）。 */
+            if (xvkl_frame_trace_on())
+                fprintf(stderr, "[vkframe] acquire FAIL r=%d\n", (int)acquired);
+            self->m_acquireTimeoutStreak += 1;
+            /* [2026-12-07 体检订正] 失败帧已由上方无条件计时腿进均值
+               （TIMEOUT 的 tookNs≈超时时长，恰为「一次超时=一次慢
+               acquire」样本）——原第二笔折叠把同一次超时按固定上限再
+               记一遍（一次超时=两个样本，均值虚高、提前触发粘性；
+               env 显式 "0" 时上限=UINT64_MAX 直接把均值打满），删除。 */
+            /* [2026-12-07 降级渲染] 双判据（连续超时/滚动均值）成立 ⇒
+               置粘性：后续帧整帧走快照（免 acquire），5s 探测自动回。
+               粘性在位时探测失败**就地降级**（同帧走快照渲染）而不是
+               return false——否则本帧落 painter 软件兜底 + XWidget 全幅
+               readback 回写，本帧更新被陈旧快照盖掉一拍（每 5s 一次的
+               隐性回闪）。 */
+            if (xvkl_acquire_stalled(self))
+            {
+                self->m_swapUnreachable = true;
+                if (self->m_swapProbeNs == 0)
+                    self->m_swapProbeNs =
+                        XDateTime_currentNSecsSinceEpoch();
+                if (xvkl_frame_trace_on())
+                    fprintf(stderr,
+                            "[vkframe] swap unreachable => degraded render "
+                            "(streak=%d avg=%.1fms)\n",
+                            (int)self->m_acquireTimeoutStreak,
+                            (double)self->m_acquireAvgNs / 1e6);
+            }
+            /* [2026-12-07 用户口径：GPU 渲染全走 GPU] acquire 失败一律
+               **就地降级渲染**（仍是 GPU 光栅进快照图），painter 不再落
+               软件兜底——粘性建立前的头几帧也一样，GPU 模式全链路不退化
+               软件光栅。无降级能力（快照通道建失败）才回 false。 */
+            if (self->m_degradedPass && self->m_colorFramebuffer)
+                return xvkl_begin_degraded_frame(self, initialImage, slot);
             return false;
+        }
+        self->m_acquireTimeoutStreak = 0;
+        /* 健康 acquire：回 swap 通道。[降级渲染] 粘性期间 swapchain 图像
+           内容停在降级前 ⇒ 恢复首帧禁用「从刚呈现帧恢复」（陈旧源），
+           让恢复腿落到快照（=最新内容）。 */
+        if (self->m_swapUnreachable)
+        {
+            self->m_swapUnreachable = false;
+            self->m_lastPresentedIndex = -1;
+        }
+        } /* !polledAcquired（轮询成功帧跳过阻塞 acquire，直接用已拿的图） */
     }
     /* beginFrame(NULL) 的窗口帧：先尝试「从刚呈现帧恢复」（读回案
        2026-09-30：--screenshot/drb 直调 beginFrame 不带 canvas，原
@@ -3181,7 +3799,16 @@ static bool xvkl_begin_frame_impl(XGpuRenderDriverSession* self,
     {
         uint64_t ciT0 = xvkl_begin_prof_on()
             ? XDateTime_currentNSecsSinceEpoch() : 0;
-        if (!xvkl_copy_initial_image(self, initialImage, true)) return false;
+        if (!xvkl_copy_initial_image(self, initialImage, true))
+        {
+            /* [2026-12-07 失败归因探针] 图已 acquire、此处失败 ⇒ 图像
+               不还 swapchain（悬置）——后续 acquire 必然节流/超时，
+               这是「拿图不还」级联饿死的根；XGPU_VK_FRAME_TRACE=1 可见。 */
+            if (xvkl_frame_trace_on())
+                fprintf(stderr, "[vkframe] copyInitial FAIL (img=%u lost)\n",
+                        (unsigned)self->m_imageIndex);
+            return false;
+        }
         if (ciT0)
             g_xvklBeginProf.m_copyNs +=
                 XDateTime_currentNSecsSinceEpoch() - ciT0;
@@ -3194,12 +3821,29 @@ static bool xvkl_begin_frame_impl(XGpuRenderDriverSession* self,
             int okP = xvkl_prepare_frame_target(self);
             g_xvklBeginProf.m_prepNs +=
                 XDateTime_currentNSecsSinceEpoch() - ppT0;
-            if (!okP) return false;
+            if (!okP)
+            {
+                if (xvkl_frame_trace_on())
+                    fprintf(stderr, "[vkframe] prepareTarget FAIL (img=%u lost)\n",
+                            (unsigned)self->m_imageIndex);
+                return false;
+            }
         }
         else if (!xvkl_prepare_frame_target(self))
+        {
+            if (xvkl_frame_trace_on())
+                fprintf(stderr, "[vkframe] prepareTarget FAIL (img=%u lost)\n",
+                        (unsigned)self->m_imageIndex);
             return false;
+        }
     }
-    if (!xvkl_begin_render_pass(self)) return false;
+    if (!xvkl_begin_render_pass(self))
+    {
+        if (xvkl_frame_trace_on())
+            fprintf(stderr, "[vkframe] beginRenderPass FAIL (img=%u lost)\n",
+                    (unsigned)self->m_imageIndex);
+        return false;
+    }
     self->m_recording = true;
     if (!initialImage && !restored) xvkl_clear(self, 0u);
     if (xvkl_frame_trace_on())
@@ -3249,8 +3893,9 @@ static void xvkl_end_frame(XGpuRenderDriverSession* self)
        present 之后不保证保留内容，而截图/grab/CPU 消费者都在之后取像素。
        同一命令缓冲、同一提交序，仅多一次 GPU 内 copy。
        V1/V2 两条提交腿都要复制：V2 只改 fence 回收方式，命令缓冲与 present
-       语义一致（曾经的 `!m_presentV2` 门把默认腿整个跳过，快照永远不更新）。 */
-    if (self->m_window && self->m_colorImage)
+       语义一致（曾经的 `!m_presentV2` 门把默认腿整个跳过，快照永远不更新）。
+       [2026-12-07 降级渲染] 降级帧整帧就画在快照图里 ⇒ 无需拷贝。 */
+    if (self->m_window && self->m_colorImage && !self->m_degradedFrame)
         xvkl_snapshot_presented_frame(self);
     vkEndCommandBuffer(self->m_cmd);
     self->m_recording = false;
@@ -3268,7 +3913,9 @@ static void xvkl_end_frame(XGpuRenderDriverSession* self)
         si.signalSemaphoreCount = 1;
         si.pSignalSemaphores = &self->m_renderDone;
     }
-    if (self->m_window)
+    /* [2026-12-07 降级渲染] 降级帧没有 present 消费 renderDone，不挂
+       信号量（挂了会在下次 acquire 的 waitStage 卡空信号）。 */
+    if (self->m_window && !self->m_degradedFrame)
     {
         si.signalSemaphoreCount = 1;
         si.pSignalSemaphores = &self->m_renderDone;
@@ -3295,9 +3942,15 @@ static void xvkl_end_frame(XGpuRenderDriverSession* self)
            CPU 侧不再阻塞等待本帧 GPU 执行完毕——2 FPS 主因之一。 */
         self->m_frameFenceArmed[self->m_frameSlot] = true;
     }
-    xvkl_set_frame_layout(self, self->m_window
-        ? VK_IMAGE_LAYOUT_PRESENT_SRC_KHR : VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
-    if (self->m_window)
+    /* [2026-12-07 降级渲染] 降级帧快照通道 finalLayout=TRANSFER_SRC，
+       簿记同步（readback 以此为源布局）；不走 PRESENT_SRC。 */
+    if (self->m_degradedFrame)
+        xvkl_set_frame_layout(self, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+    else
+        xvkl_set_frame_layout(self, self->m_window
+            ? VK_IMAGE_LAYOUT_PRESENT_SRC_KHR
+            : VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+    if (self->m_window && !self->m_degradedFrame)
     {
         VkPresentInfoKHR pi;
         XMemset(&pi, 0, sizeof(pi));
@@ -4035,10 +4688,14 @@ static bool xvkl_window_suspend_frame(XGpuRenderDriverSession* self)
             if (r != VK_SUCCESS) return false;
         }
     }
-    /* 渲染通道已执行：图像落 finalLayout=PRESENT_SRC（窗口渲染通道创建
-       口径），簿记与 endFrame 提交口径同步。 */
-    self->m_swapLayouts[self->m_imageIndex] =
-        VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
+    /* 渲染通道已执行：图像落 finalLayout（窗口渲染通道创建口径），
+       簿记与 endFrame 提交口径同步。[2026-12-07 降级渲染] 降级帧落
+       快照通道 finalLayout=TRANSFER_SRC（readback 源布局）。 */
+    if (self->m_degradedFrame)
+        self->m_colorLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+    else
+        self->m_swapLayouts[self->m_imageIndex] =
+            VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
     return true;
 }
 
@@ -4174,25 +4831,20 @@ static bool xvkl_readback_async(XGpuRenderDriverSession* self,
  * @return     true 目标图像已含窗口整幅内容；false 失败（调用方回退
  *             paintImage/后备镜像通道，绝不产出未填充图像）。
  *
- * @warning    【已知限制 2026-11-21：present 之后不可靠】
- *             本函数读的是 `m_swapImages[m_imageIndex]`（swapchain 图像），
- *             而 Vulkan 规范**不保证 swapchain 图像在 present 之后保留
- *             内容**（IMMEDIATE/MAILBOX 下尤其如此）。因此：
- *               - `active=true`（帧录制中读回）可靠——内容是本帧刚录的；
- *               - `active=false`（present 之后，即截图/grab/CPU 消费者）
- *                 **不可靠**：实测 `--screenshot` 在 swap 上屏模式下内容区
- *                 全黑（标题栏/文字仍在，说明拿到的是部分/陈旧内容），
- *                 而同一场景 GL 后端正常——GL 渲染到持久 FBO 再 blit，
- *                 present 后 FBO 内容仍在。
- *             正确修法（待办，独立一轮）：窗口会话也持有持久
- *             `m_colorImage`（创建时加 `xvkl_create_window_snapshot_target`，
- *             仅 TRANSFER_DST|TRANSFER_SRC usage），在 `xvkl_end_frame`
- *             的 `vkCmdEndRenderPass` 之后、`vkEndCommandBuffer` 之前
- *             `vkCmdCopyImage(swapchain → m_colorImage)`（布局
- *             PRESENT_SRC→TRANSFER_SRC→PRESENT_SRC；目标 UNDEFINED→
- *             TRANSFER_DST），随后 readback 走离屏路径读 `m_colorImage`。
- *             该改动同时影响 present 布局簿记与 readback 分派，须独立
- *             验证（不能与本轮零回读改动叠加归因）。
+ * @warning    【历史限制 2026-11-21 → 已修】present 之后 swapchain 图像
+ *             不保证保留内容（IMMEDIATE/MAILBOX 尤甚），当时实测
+ *             `--screenshot` 在 swap 上屏模式下内容区全黑。文中开出的
+ *             「持久快照」修法**已落地**（勿再把本段当待办）：
+ *             `xvkl_create_window_snapshot_target`（session create 时建，
+ *             `m_colorImage` 含 COLOR_ATTACHMENT usage 供降级帧渲染）、
+ *             `xvkl_end_frame` 内 `xvkl_snapshot_presented_frame`
+ *             （EndRenderPass 之后、EndCommandBuffer 之前整幅拷贝，
+ *             PRESENT_SRC→TRANSFER_SRC→PRESENT_SRC）、readback 分派
+ *             `!active` 优先 `xvkl_copy_snapshot_to_image` 读快照。
+ *             本函数因此只剩三条腿：① `active=true` 半帧读回（内容=
+ *             本帧刚录，可靠）；② 快照读回失败/快照未建成的兜底
+ *             （此时读 swap 图像=可能陈旧，仅保底可见性）；③ 降级帧
+ *             的读回不走本函数（`xvkl_readback` 直分派快照腿）。
  */
 static bool xvkl_readback_window(XGpuRenderDriverSession* self,
                                  XImage* target, bool active)
@@ -4223,10 +4875,14 @@ static bool xvkl_readback_window(XGpuRenderDriverSession* self,
                    self->m_framesInFlight;
         if (self->m_frameFenceArmed[prev])
         {
-            if (vkWaitForFences(self->m_device, 1, &self->m_frameFence,
+            /* [2026-12-07 体检订正] 等的就是 prev 槽自己的 fence——原写法
+               等的是 m_frameFence（begin 时装载的**当前**槽镜像，K≥2 时
+               是另一槽早已信号的历史 fence，等于没等上帧；K=1 时两者
+               重合故从未暴露）。 */
+            if (vkWaitForFences(self->m_device, 1, &self->m_frameFences[prev],
                                 VK_TRUE, UINT64_MAX) != VK_SUCCESS)
                 return false;
-            if (vkResetFences(self->m_device, 1, &self->m_frameFence) !=
+            if (vkResetFences(self->m_device, 1, &self->m_frameFences[prev]) !=
                 VK_SUCCESS)
                 return false;
             self->m_frameFenceArmed[prev] = false;
@@ -4322,6 +4978,25 @@ static bool xvkl_readback(XGpuRenderDriverSession* self, XImage* target)
     active = self->m_recording;
     if (self->m_window)
     {
+        /* [2026-12-07 降级渲染·读回修正] 活动中的降级帧：本帧真实内容在
+           快照图（渲染录制中=半帧在途），swapchain 停在降级前 ⇒ 先提交
+           半帧（window_suspend_frame 已兼容降级帧簿记），读快照，再重开
+           通道继续录制。原路径 active 时直读 swapchain=降级前陈旧内容
+           （动态内容不上屏）。恢复帧（lastFrameDegraded+正常渲染）内容
+           在 swapchain，不进本分支。 */
+        if (active && self->m_degradedFrame && self->m_colorImage)
+        {
+            if (xvkl_frame_trace_on())
+                fprintf(stderr,
+                        "[vkframe] readback snapshot DEGRADED active\n");
+            if (!xvkl_window_suspend_frame(self)) return false;
+            if (!xvkl_copy_snapshot_to_image(self, target))
+            {
+                xvkl_resume_after_transfer(self);
+                return false;
+            }
+            return xvkl_resume_after_transfer(self);
+        }
         /* [P1-VK 2026-11-21] present 之后（!active）优先读持久快照：
            swapchain 图像 present 后不保证保留内容，直读会拿到部分/陈旧
            像素（截图内容区全黑的根因）。active 时快照是上一帧的，仍走
@@ -6753,9 +7428,40 @@ static bool xvkl_glyph_atlas_readback(XGpuRenderDriverSession* self,
  */
 static bool xvkl_present_to_window(XGpuRenderDriverSession* self)
 {
+    /* [2026-12-07 swap 不可达自愈] 虚拟显示栈（OrayIdd/RDP）下 present
+       入队「成功」但 swapchain 图像长期不消费 ⇒ acquire 反复 TIMEOUT。
+       此前本函数恒返回 true，上层 swap 腿永远不知道换链已不可达，界面
+       冻在最后成功帧。现把「连续 acquire 超时」如实上报为 false：
+       上层 swap 腿按既有失败回退链改走 readback（确定性可见），下一帧
+       acquire 恢复正常即自动回到 swap。阈值 3：正常机器 acquire 亚毫秒，
+       偶发一两次超时不该触发降级；连续 3 次 = 换链确实转不动。 */
     if (!self) return false;
+    /* [2026-12-07 降级渲染] 降级帧的可见内容在快照图（本帧 GPU 渲染写
+       快照，endFrame 不 present）——如实报 false，XWidget 回退 readback
+       腿把快照内容读回+BitBlt 上屏。swap 链上没有本帧内容，报 true 会让
+       上层跳过 flush（闪一帧陈旧画面）。 */
+    if (self->m_degradedFrame) return false;
+    if (self->m_acquireTimeoutStreak >= 3)
+    {
+        if (xvkl_frame_trace_on())
+            fprintf(stderr, "[vkframe] presentToWindow: acquire stalled "
+                            "(streak=%d) => report swap unreachable\n",
+                    self->m_acquireTimeoutStreak);
+        return false;
+    }
     if (self->m_recording) xvkl_end_frame(self);
     return true;
+}
+
+
+/** @brief acquire 健康度查询：连续超时 ≥3 **或** 滚动均值 >20ms
+ *         （32 帧窗；正常机器 <1ms，虚拟显示栈实测 62ms"成功"）均判
+ *         stall——超时计数抓不到"每帧都慢但没到上限"的节流环境。 */
+static bool xvkl_acquire_stalled(XGpuRenderDriverSession* self)
+{
+    if (!self) return false;
+    if (self->m_acquireTimeoutStreak >= 3) return true;
+    return self->m_acquireAvgNs > 20000000ull;
 }
 
 /* ==================== 驱动操作表 ==================== */
@@ -6771,9 +7477,12 @@ static bool xvkl_upload_target_image(XGpuRenderDriverSession* self,
 
 /* ==================== 渲染到纹理原语（P3） ==================== */
 
-/** @brief 渲染通道结束后的实际图像布局（与 xvkl_create_render_pass 一致）。 */
+/** @brief 渲染通道结束后的实际图像布局（与 xvkl_create_render_pass 一致）。
+ *         [2026-12-07 降级渲染] 降级帧主通道=快照通道，final=TRANSFER_SRC。 */
 static VkImageLayout xvkl_pass_final_layout(const XGpuRenderDriverSession* self)
 {
+    if (self->m_degradedFrame)
+        return VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
     return self->m_window ? VK_IMAGE_LAYOUT_PRESENT_SRC_KHR
                           : VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
 }
@@ -7180,8 +7889,15 @@ static const XGpuRenderDriverProcs g_xvklProcs =
     .doneCurrent = xvkl_done_current,
     .beginFrame = xvkl_begin_frame,
     .endFrame = xvkl_end_frame,
-    .resize = NULL,
+    /* [2026-12-08 最大化/resize 闪烁根修] 原路径尺寸变化一律销毁+重建
+       全会话（VK 实例/设备创建 76ms+，重建间隙呈现中断 + DWM 采样白底
+       重定向 DIB = 最大化/resize 标题栏闪烁）。原地 resize：只重建
+       swapchain 依赖物（deviceWaitIdle → 销毁/重建 swapchain+views+
+       FBOs+快照三件套），会话与全部管线保留。格式变化时返回 false，
+       后端回退销毁重建（安全）。 */
+    .resize = xvkl_resize_swapchain,
     .presentToWindow = xvkl_present_to_window,
+    .acquireStalled = xvkl_acquire_stalled,
     .readback = xvkl_readback,
     .clear = xvkl_clear,
     .setClipRect = xvkl_set_clip_rect,
@@ -7202,6 +7918,7 @@ static const XGpuRenderDriverProcs g_xvklProcs =
     .drawRectBatch = xvkl_draw_rect_batch,
     .drawImageUvSmooth = xvkl_draw_image_uv_smooth,
     .framePressurePercent = xvkl_frame_pressure_percent,
+    .frameRecording = xvkl_frame_recording,
     .drawAaLine = xvkl_draw_aa_line
 };
 

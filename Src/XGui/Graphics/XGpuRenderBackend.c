@@ -685,6 +685,13 @@ unsigned XGpuRenderBackend_framePressure(const XGpuRenderBackend* self)
     return self->m_driver->framePressurePercent(self->m_session);
 }
 
+bool XGpuRenderBackend_frameRecording(const XGpuRenderBackend* self)
+{
+    if (!self || !self->m_driver || !self->m_session) return false;
+    if (!self->m_driver->frameRecording) return false;
+    return self->m_driver->frameRecording(self->m_session);
+}
+
 XGpuRenderBackend* XGpuRenderBackend_current(void)
 {
     /* 活跃栈顶（借用）：弹层嵌套 flush push/pop 后，主窗剩余 painter
@@ -740,6 +747,25 @@ bool XGpuRenderBackend_windowFramePresented(XWindow* window)
     XGpuWindowSessionEntry* entry = xgpu_session_entry_live(window);
     return (entry && entry->backend) ? entry->backend->m_framePresented
                                      : false;
+}
+
+bool XGpuRenderBackend_windowAcquireStalled(XWindow* window)
+{
+    /* [2026-12-07 swap 不可达自愈] 经驱动 vtable 的 acquireStalled 查询
+       （Vulkan：连续 acquire 超时 ≥3 或 32 帧滚动均值 >20ms，见
+       xvkl_acquire_stalled）。无钩子的驱动恒 false。粘性位
+       （windowDegraded）会被 beginWindowFrame 单帧成功清零，承载不了
+       "这台机器 acquire 就是慢"的长期事实，故本查询走驱动计数。
+       [2026-12-07 体检四] 曾并设 painter 门的 activeAcquireStalled()
+       （查活跃栈顶）——该门随终案回退（XPainter begin 段注释
+       「2026-12-07 回退」：stall 期软件绘制丢标题栏/常态帧不更新；
+       终案=驱动层降级渲染），全仓无调用点，已删。 */
+    XGpuWindowSessionEntry* entry = xgpu_session_entry_live(window);
+    XGpuRenderBackend* backend = entry ? entry->backend : NULL;
+    if (!backend || !backend->m_valid || !backend->m_driver ||
+        !backend->m_driver->acquireStalled)
+        return false;
+    return backend->m_driver->acquireStalled(backend->m_session);
 }
 
 /* ==================== 按窗条目簿记访问器（P1 下放的消费面） ====================
@@ -800,7 +826,26 @@ void XGpuRenderBackend_releaseForWindow(XWindow* window)
     if (!entry) return;
     if (entry->backend && !xgpu_backend_release_safe(entry->backend))
     {
-        entry->zombie = true; /* 仍被栈/帧表借用：摘映射，销毁推迟。 */
+        /* [2026-12-08 体检十五] 帧表借用腿消解：非栈借中（活跃栈不含本
+           会话=无 painter 在用）时，槽里只是 keep-open 簿记（keep-open
+           帧跨 flush 开放后槽常驻）——清槽重判，可销毁即就地销毁（旧
+           驱动帧随会话回收，销毁带开放帧的会话是既有通路）。否则
+           zombie 仅 shutdown 遍历回收 ⇒ 残留 windowMode=true 槽把
+           M8/离屏候选永久判「窗口帧进行中」（离屏通道被封死进程全程）。
+           仍在栈中（帧中途销毁的病理时序）才真正 zombie（P3 UAF 防御
+           原样保留）。 */
+        if (!xgpu_backend_in_active_stack(entry->backend))
+        {
+            XPainter_forgetFrameSlots(entry->backend);
+            if (xgpu_backend_release_safe(entry->backend))
+            {
+                XGpuRenderBackend_destroy(entry->backend);
+                entry->backend = NULL;
+                XMap_remove_base((XMapBase*)&g_xgpuWindowSessions, &window);
+                return;
+            }
+        }
+        entry->zombie = true; /* 仍被栈借用：摘映射，销毁推迟。 */
         return;
     }
     if (entry->backend)
@@ -877,11 +922,25 @@ XGpuRenderBackend* XGpuRenderBackend_acquireForWindow(XWindow* window,
                失效，销毁重建；预算一并复位（新窗身份拿满新预算）。 */
             if (entry->backend)
             {
+                /* [2026-12-08 体检十五] 先清该会话的 painter 帧槽再判销毁：
+                   本入口只在 flush 起点（painter 尚未开帧）到达，槽里只是
+                   上一拍 keep-open 簿记——keep-open 帧跨 flush 开放后，
+                   槽引用会令 release_safe 恒假 ⇒ zombie 化推迟销毁，且
+                   残留 windowMode=true 槽把 M8/离屏候选永久判「窗口帧
+                   进行中」（离屏通道被封死）。旧驱动帧本体随本会话销毁
+                   一起回收（resize/换 id 路径销毁带开放帧的会话是既有
+                   通路），无孤儿问题。 */
+                XPainter_forgetFrameSlots(entry->backend);
                 if (xgpu_backend_release_safe(entry->backend))
                     XGpuRenderBackend_destroy(entry->backend);
-                /* 仍被栈/帧表借用的角案不销毁：随 shutdown 回收（P3
-                   「pop 永不销毁」的镜像面——destroy 路径晚于同窗帧收口
-                   才可达），本窗按无会话处理。 */
+                /* 仍被栈借用的角案不销毁：引用就此丢弃（置空后 shutdown
+                   遍历 map 条目同样回收不到它——活跃栈 pop/clear 均不销
+                   毁，P3「pop 永不销毁」），进程退出由 OS 兜底；本窗按
+                   无会话处理。帧表借用腿已由上方 forgetFrameSlots 前置
+                   清槽消解（2026-12-08 体检十五）；未实现 pending-destroy
+                   表（活跃栈借用借到清空之间没有再验 release_safe 的可靠
+                   销毁点，属挂账角案，仅窗销毁+同址复用+帧中途三者同时
+                   成立才可达，常态不可达）。 */
                 entry->backend = NULL;
             }
             entry->winId = winId;
@@ -917,8 +976,11 @@ XGpuRenderBackend* XGpuRenderBackend_acquireForWindow(XWindow* window,
         (XGpuRenderBackend_width(entry->backend) != width ||
          XGpuRenderBackend_height(entry->backend) != height))
     {
-        /* 原地 resize 优先（Vulkan swapchain 重建，避免全会话重建的
-           instance/device 开销）；不支持时销毁重建（GL 现状）。 */
+        /* 原地 resize 优先；不支持时销毁重建。当前两后端均**未实现**
+           .resize（vulkan procs 显式 NULL，见 XGpuRenderDriver_vulkan.c
+           操作表节注「resize 暂留 NULL：通用层销毁并重建会话」；GL 无
+           该字段）⇒ 尺寸变化一律走下方销毁+createForWindow 全会话
+           重建（surface 随新窗重挂）。 */
         if (entry->backend->m_driver->resize &&
             entry->backend->m_driver->resize(
                 entry->backend->m_session, width, height))
@@ -926,16 +988,27 @@ XGpuRenderBackend* XGpuRenderBackend_acquireForWindow(XWindow* window,
             entry->backend->m_width = width;
             entry->backend->m_height = height;
         }
-        else if (xgpu_backend_release_safe(entry->backend))
-        {
-            XGpuRenderBackend_destroy(entry->backend);
-            entry->backend = NULL;
-        }
         else
         {
-            /* P3 双引用防御：resize 失败但会话仍被借用——本拍保留归属
-               直接软件回退，借引用清空后的下一拍再走 resize/重建。 */
-            return NULL;
+            /* [2026-12-08 体检十五] 销毁重建前先清该会话的 painter 帧槽：
+               本入口只在 flush 起点（painter 尚未开帧）到达，槽里只是上
+               一拍 keep-open 簿记——keep-open 帧跨 flush 开放后，槽引用
+               令 release_safe 恒假 ⇒ zombie 化推迟销毁，残留 windowMode=
+               true 槽还把 M8/离屏候选永久判「窗口帧进行中」。旧驱动帧
+               本体随本会话销毁一起回收（销毁带开放帧的会话是既有通路），
+               无孤儿问题。 */
+            XPainter_forgetFrameSlots(entry->backend);
+            if (xgpu_backend_release_safe(entry->backend))
+            {
+                XGpuRenderBackend_destroy(entry->backend);
+                entry->backend = NULL;
+            }
+            else
+            {
+                /* P3 双引用防御：resize 失败但会话仍被借用——本拍保留归属
+                   直接软件回退，借引用清空后的下一拍再走 resize/重建。 */
+                return NULL;
+            }
         }
     }
     if (!entry->backend)
@@ -959,12 +1032,25 @@ XGpuRenderBackend* XGpuRenderBackend_acquireForWindow(XWindow* window,
                 g_xgpuWindowAtExitRegistered = true;
         }
     }
-    /* 成功：push 活跃栈 + 清该窗降级（粘性清空为迁移口径，见全局块注）。 */
+    /* 成功：push 活跃栈 + 清该窗降级（粘性清空为迁移口径，见全局块注）。
+       [2026-12-07] acquire stall 时不清：虚拟显示栈下 acquire 62~100ms/
+       帧"成功"，若单帧成功就清粘性位，stall 帧会提前判进 GPU 双通道。
+       [2026-12-07 体检三订正] 保持 degraded 的现效=flush 走软腿
+       （readback+flush + degradedFramePending 整窗恢复）；**不再是**
+       「painter 门整帧走软件（实测快 ~400 倍）」——painter 门已按终案
+       移除 frameDegraded 读取（XPainter begin_image；stall 期绘制由
+       驱动层降级渲染=快照通道承担，仍是 GPU 全管线）。streak/均值
+       恢复健康后自然回 GPU。 */
     {
         XGpuRenderBackend* backend = entry->backend;
         XVector_push_back_1_base(&g_xgpuActiveStack, &backend);
-        backend->m_frameDegraded = false;
-        g_xgpuFrameDegraded = false;
+        if (!XGpuRenderBackend_windowAcquireStalled(window))
+        {
+            backend->m_frameDegraded = false;
+            g_xgpuFrameDegraded = false;
+        }
+        else if (xgpu_prof_requested())
+            XPrintf("[xgpu] beginWindowFrame: acquire stalled, keep degraded\n");
     }
     return entry->backend;
 }

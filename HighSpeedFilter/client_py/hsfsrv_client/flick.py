@@ -30,11 +30,19 @@
 断言「拖动 ⇒ 滚动条动了」与「松手 ⇒ 惯性继续滚了一段」。
 """
 
+import os
+
 from PyQt5.QtCore import QEvent, QObject, QPointF, QTimer, Qt
 from PyQt5.QtGui import QMouseEvent
 
 #: 判定为"拖动"的最小位移（px）。小于它算点击（不抢事件）。
-DRAG_THRESHOLD_PX = 6
+#: [6→14 2026-12-09 用户「等了一会再点还是不跳转」] 触摸屏手指按下
+#: 到抬起接触点自然漂移可达 10px+，6px 会把**真实点击**误判成拖动
+#: ⇒ 目录条目点击被吞（不跳转）。14px 仍能区分真实拖动
+#: （拖动通常 >20px；自检用例拖动 84px、点击抖动 2px）。
+#: [14→18 2026-12-09 追踪实证] 现场日志 down=364/y=348（16px）即判
+#: 拖动——手指按压形变的位移比想象大，18px 更接近「真想拖」。
+DRAG_THRESHOLD_PX = 18
 #: 惯性定时器间隔（ms）。
 TICK_MS = 16
 #: 每帧速度衰减（越小停得越快）。
@@ -120,7 +128,12 @@ class FlickScroller(QObject):
                 if self._maybe_drag(y):
                     return True
             return False
-        if et == QEvent.TouchEnd:
+        if et in (QEvent.TouchEnd, QEvent.TouchCancel):
+            # [TouchCancel 2026-12-09] 第二指/系统手势会 Cancel 第一指
+            # 的触摸——不处理它 TouchEnd 之后的收尾（惯性起点/拖动结束
+            # 回调）就永远不跑，外层的拖动误点闸会**永久卡死**（现场
+            # 实锤：guard 卡 True 后目录所有点击失效，直到下一次拖动
+            # 才恢复）。
             if self._down_y is not None:
                 self._end()
             return False
@@ -148,6 +161,9 @@ class FlickScroller(QObject):
             if abs(y - self._down_y) < DRAG_THRESHOLD_PX:
                 return False          # 还没到阈值 ⇒ 当作点击，不抢
             self._dragging = True
+            if os.environ.get("HSF_TOC_TRACE") == "1":
+                print("[flick] drag begin down=%.1f y=%.1f"
+                      % (self._down_y, y), flush=True)
             if self._on_drag_begin_cb is not None:
                 try:
                     self._on_drag_begin_cb()

@@ -997,8 +997,19 @@ HsfLoginWindow* HsfLoginWindow_createFor(XWidget* owner,
                           XWidgetSizePolicy_Expanding);
     XScrollArea_setWidgetResizable(&self->m_scroll, true);
     XBoxLayout_addWidget(&self->m_rootLayout, (XWidget*)&self->m_scroll.m_base);
-    self->m_form = XAbstractScrollArea_viewport(
-        (XAbstractScrollArea*)&self->m_scroll.m_base);
+    /* [2026-12-08 滚动壳正名] 内容宿主改走 setWidget 正统路径：此前
+       布局直接建在视口上——XScrollArea 的滚动范围/滚轮/ensureVisible
+       全部挂在 m_widget 上（xsa_updateWidgetGeometry 开头
+       `if (!m_widget) return`）⇒ 视口布局壳不产生滚动条，滚动壳从未
+       生效（登录表单恰好放得下才没暴露）。setWidget 后内容高于视口
+       即出滚动条，widgetResizable 继续负责「视口 ≥ 内容时拉伸」。 */
+    self->m_form = XWidget_create((XWidget*)&self->m_scroll.m_base, 0);
+    if (self->m_form) {
+        XWidget_setBackgroundRole(self->m_form,
+                                  XPaletteColorRole_Base);
+        XWidget_setAutoFillBackground(self->m_form, true);
+        XScrollArea_setWidget(&self->m_scroll, self->m_form);
+    }
 
     XBoxLayout_init((XBoxLayout*)&self->m_layout, XBoxLayoutDirection_TopToBottom);
     XLayout_setContentsMargins((XLayout*)&self->m_layout, 0, 0, 0, 0);

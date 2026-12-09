@@ -10,10 +10,11 @@
 
 import os
 
-from PyQt5.QtCore import (QDateTime, QEvent, QPoint, QRectF, QSize, Qt,
-                          QTimer, pyqtSignal)
-from PyQt5.QtGui import (QColor, QFont, QFontMetrics, QPainter, QPalette, QPen,
-                         QPixmap)
+from PyQt5.QtCore import (QDateTime, QEvent, QPoint, QPointF, QRect, QRectF,
+                          QSize, Qt, QTimer, pyqtSignal)
+from PyQt5.QtGui import (QBrush, QColor, QFont, QFontMetrics, QPainter,
+                         QPalette, QPen, QPixmap, QPolygonF, QRadialGradient,
+                         QPainterPath)
 from PyQt5.QtWidgets import (QFrame, QHBoxLayout, QLabel, QMenu, QPushButton,
                              QScrollArea, QSizePolicy, QSlider, QSplitter,
                              QStyle, QStyleOptionSlider, QVBoxLayout, QWidget)
@@ -97,6 +98,30 @@ class Card(QFrame):
     def add(self, widget):
         self.body.addWidget(widget)
         return widget
+
+    def set_corner_widget(self, w):
+        """右上角**悬浮**小件（不占布局高度；resizeEvent 贴右上角）。
+
+        [2026-12-09 搅拌泵卡叶轮] 叶轮要放标题行右侧的空白区（用户红框
+        位）。放进布局会把卡撑高 ~20px——首页一屏余量只有几 px，顶出去
+        就是布局事故 ⇒ 悬浮定位：parent=卡片、resize 时贴右上角
+        （避开圆角/边框 10px）。**调用方负责置零/置值**（叶轮的 set_rpm
+        等与卡片无关）。
+        """
+        self._corner = w
+        w.setParent(self)
+        w.raise_()
+        self._place_corner()
+
+    def _place_corner(self):
+        w = getattr(self, "_corner", None)
+        if w is None:
+            return
+        w.move(max(10, self.width() - w.width() - 10), 4)
+
+    def resizeEvent(self, event):
+        QFrame.resizeEvent(self, event)
+        self._place_corner()
 
     def add_bottom_stretch(self):
         """把卡内多余高度沉到底部（短卡与高卡同排时标题/内容顶对齐）。
@@ -672,6 +697,501 @@ class RemainDial(QWidget):
                    Qt.AlignCenter, big_text)
         p.end()
 
+
+class PumpImpeller(QWidget):
+    """进水泵叶轮位图动画（2026-12-09 用户「删掉『输出点（无反馈）』这几个
+    字，换成位图动画，形象显示水泵在转与不转」）。
+
+    · run  = 输出点通 ⇒ 绿色叶轮旋转（QTimer 100ms 一拍 30°，1.2s 一圈）；
+    · stop = 输出点断 ⇒ 灰色叶轮静止；
+    · na   = 无数据   ⇒ 浅灰叶轮静止。
+
+    [位图] 底图用 QPainter 预画一次（泵壳圆环 + 3 片三角桨叶 + 白轴心，2x
+    分辨率抗旋转模糊），paintEvent 按 _angle 旋转贴图——状态/主题代数
+    不变就不重画底图，稳态零分配。定时器只在 run 且可见时跑
+    （hideEvent 停表）⇒ 隐藏页零开销。
+    """
+
+    SIZE = 20
+
+    def __init__(self, parent=None, size=None, style="paddle"):
+        QWidget.__init__(self, parent)
+        # [尺寸可配 2026-12-09] 加药搅拌泵行字号大一档（22）⇒ 叶轮 24px
+        # 与行高节奏一致；缺省仍是 20（浊度仪卡泵行）。
+        self.SIZE = int(size or self.SIZE)
+        # [样式 2026-12-09 用户「就改那两个，进水泵还是原来的吧，画的不
+        #  够像」] paddle = 3 片后掠三角桨叶（搅拌泵卡角标/加药卡大叶轮，
+        # 像真搅拌桨）；fan = 原 6 片扇形（进水泵保留不动）。
+        self._style = style if style in ("paddle", "fan") else "paddle"
+        self._state = "na"
+        self._angle = 0
+        self._deg = 30                     # 每拍转角（set_rpm 按转速写）
+        self._base = None
+        self._base_key = None
+        self.setFixedSize(self.SIZE, self.SIZE)
+        self._timer = QTimer(self)
+        self._timer.setInterval(100)
+        self._timer.timeout.connect(self._tick)
+
+    # ---- 对外 ----
+    def set_rpm(self, rpm, rated=1440, reverse=False):
+        """按**实际转速**驱动旋转（2026-12-09 用户「转速越快转的越快」）。
+
+        rpm<=0 ⇒ 静止（灰，stop 态）；rpm>0 ⇒ 绿转，每拍转角 =
+        clamp(rpm/rated × 45°, 1°, 45°)——额定 1440rpm ≈ 750°/s（约 2
+        圈/s，肉眼可辨的"高速"），低速时慢爬不闪烁。定时器节拍不变
+        （100ms），只变每拍角度 ⇒ 改转速不重启定时器。
+        [方向跟随 2026-12-09 用户「旋转方向没跟随」] reverse=True（变频器
+        反转运行/反转点动）⇒ 每拍角度取负 = **逆时针**，与正转可辨。
+        """
+        rpm = max(0.0, float(rpm or 0))
+        sign = -1 if reverse else 1
+        if rpm <= 0:
+            self._deg = 30
+            self.set_state("stop")
+            return
+        mag = max(1, min(45,
+                         int(round(rpm / float(rated or 1440) * 45))))
+        self._deg = sign * mag
+        self.set_state("run")
+
+    def set_state(self, state):
+        state = state if state in ("run", "stop", "na") else "na"
+        if state == self._state:
+            return
+        self._state = state
+        if state == "run" and self.isVisible():
+            self._timer.start()
+        else:
+            self._timer.stop()
+        self.update()
+
+    def state(self):
+        return self._state
+
+    def showEvent(self, event):
+        QWidget.showEvent(self, event)
+        if self._state == "run":
+            self._timer.start()
+
+    def hideEvent(self, event):
+        QWidget.hideEvent(self, event)
+        self._timer.stop()
+
+    def _tick(self):
+        self._angle = (self._angle + self._deg) % 360
+        self.update()
+
+    # ---- 绘制 ----
+    def _base_pixmap(self):
+        gen = theme.generation()
+        key = (self._state, self._style, gen)
+        if self._base_key == key and self._base is not None:
+            return self._base
+        color = {"run": theme.CLR_OK, "stop": theme.CLR_OFFLINE,
+                 "na": "#C3CAD2"}.get(self._state, theme.CLR_OFFLINE)
+        s = self.SIZE * 2                       # 2x 抗旋转模糊
+        px = QPixmap(s, s)
+        px.fill(Qt.transparent)
+        p = QPainter(px)
+        p.setRenderHint(QPainter.Antialiasing)
+        c = QColor(color)
+        ring = QColor(c)
+        ring.setAlpha(110)
+        # 泵壳：外圈细环（半透明，让"壳"退到叶轮后面）
+        p.setPen(QPen(ring, 2))
+        p.setBrush(Qt.NoBrush)
+        p.drawEllipse(3, 3, s - 6, s - 6)
+        from math import cos, sin, radians
+        cx = s / 2.0
+        cy = s / 2.0
+        r_out = s / 2.0 - 5.0
+
+        def _pt(r, deg):
+            rad = radians(deg - 90)
+            return QPointF(cx + r * cos(rad), cy + r * sin(rad))
+
+        p.setPen(Qt.NoPen)
+        p.setBrush(c)
+        if self._style == "fan":
+            # [fan 2026-12-09] 进水泵保留原样：6 片带缺口扇形。
+            rect = QRectF(cx - r_out, cy - r_out, r_out * 2, r_out * 2)
+            for i in range(6):
+                p.drawPie(rect, (i * 60 + 8) * 16, 44 * 16)
+        else:
+            # [paddle 2026-12-09] 3 片**后掠三角桨叶**：叶根在毂、前缘
+            # 曲线后掠到外缘圆头（arcTo 圆头桨叶尖），后缘曲线回根——
+            # 像真搅拌桨，不像辐射标。120° 一片，白轴心盖叶根。
+            r_hub = s * 0.09
+            for i in range(3):
+                base = i * 120
+                # 后掠泪滴叶形：叶根 → 前缘曲线 → 外缘圆头 → 后缘回根
+                path = QPainterPath()
+                path.moveTo(_pt(r_hub, base - 4))
+                path.quadTo(_pt(r_out * 0.66, base - 24),
+                            _pt(r_out * 0.97, base - 8))
+                # [外缘圆头] 用 quad 贴外缘半径近似圆弧（arcTo 的角度系与
+                # _pt 极坐标不一致，会自交成实心盘）。
+                path.quadTo(_pt(r_out * 1.0, base),
+                            _pt(r_out * 0.97, base + 8))
+                path.quadTo(_pt(r_out * 0.60, base + 26),
+                            _pt(r_hub, base + 14))
+                path.closeSubpath()
+                p.drawPath(path)
+        p.setBrush(QColor("#FFFFFF"))
+        p.setBrush(QColor("#FFFFFF"))
+        p.drawEllipse(s // 2 - 3, s // 2 - 3, 6, 6)
+        p.end()
+        self._base = px
+        self._base_key = key
+        return px
+
+    def paintEvent(self, event):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.SmoothPixmapTransform)
+        base = self._base_pixmap()
+        p.translate(self.width() / 2.0, self.height() / 2.0)
+        p.rotate(self._angle)
+        # [PyQt5 无 QRectF 重载] QRect 目标 + 整图：40px 底图缩进 20px 目标
+        # （QRect 重载自带缩放；SmoothPixmapTransform 保证旋转不糊）。
+        half = self.SIZE // 2
+        p.drawPixmap(QRect(-half, -half, self.SIZE, self.SIZE), base)
+        p.end()
+
+
+class PanelButtonBmp(QWidget):
+    """按钮组**带灯按钮设备**位图（2026-12-09 用户「启动和启动灯是一个设备，把那个设备画出来。启动绿色，停止红色，复位蓝色」）。
+
+    · 面色 = 设备色（启动绿 / 停止红 / 复位蓝 / 急停红蘑菇）；
+    · lit=True  ⇒ 灯亮：全亮面 + 同色光晕外环 + 左上高光点；
+    · lit=False ⇒ 面色暗一档（未点亮的按钮面仍是设备色，不变灰）；
+    · pressed=True ⇒ 面收小 + 加深 + 顶部内阴影（按下凹陷）；
+    · color=None ⇒ 无数据（浅灰面）。
+    急停 = **黄色底座 + 红色蘑菇帽**（mushroom=True）：帽恒红（不暗
+    不灭），pressed=帽按下（变深变小 + 底座投影）——工业急停的标志形象。
+    位图按 (color, pressed, lit, vivid, mushroom, 主题代数) 预画缓存。
+    """
+
+    SIZE = 44
+
+    def __init__(self, parent=None, size=None):
+        QWidget.__init__(self, parent)
+        self.SIZE = int(size or self.SIZE)
+        self._color = None
+        self._pressed = False
+        self._lit = False
+        self._vivid = False
+        self._mushroom = False
+        self._base = None
+        self._base_key = None
+        self.setFixedSize(self.SIZE, self.SIZE)
+
+    # ---- 对外 ----
+    def set_device(self, color, pressed=False, lit=False, vivid=False,
+                   mushroom=False):
+        color = str(color) if color else None
+        pressed = bool(pressed)
+        lit = bool(lit) and not vivid
+        vivid = bool(vivid)
+        mushroom = bool(mushroom)
+        key = (color, pressed, lit, vivid, mushroom)
+        if key == (self._color, self._pressed, self._lit, self._vivid,
+                   self._mushroom):
+            return
+        self._color = color
+        self._pressed = pressed
+        self._lit = lit
+        self._vivid = vivid
+        self._mushroom = mushroom
+        self.update()
+
+    def device_state(self):
+        """(color, pressed, lit)——回归断言用。"""
+        return self._color, self._pressed, self._lit
+
+    # ---- 绘制 ----
+    def _face_color(self):
+        if self._color is None:
+            return QColor("#D5DAE0")       # 无数据：浅灰面
+        if self._mushroom:
+            return QColor("#8E1B1B") if self._pressed else QColor("#C62828")
+        c = QColor(self._color)
+        if self._lit:
+            return c                      # 灯亮：全亮面色
+        return QColor(int(c.red() * 55 / 100), int(c.green() * 55 / 100),
+                      int(c.blue() * 55 / 100))  # 未亮：暗一档（设备色）
+
+    def _base_pixmap(self):
+        gen = theme.generation()
+        key = (self._color, self._pressed, self._lit, self._vivid,
+               self._mushroom, gen)
+        if self._base_key == key and self._base is not None:
+            return self._base
+        s = self.SIZE * 2                  # 2x 抗缩放模糊
+        px = QPixmap(s, s)
+        px.fill(Qt.transparent)
+        p = QPainter(px)
+        p.setRenderHint(QPainter.Antialiasing)
+        face = self._face_color()
+        lit = self._lit and self._color is not None
+        pressed = self._pressed
+        if self._mushroom:
+            # 黄色底座盘（安全黄）+ 红色蘑菇帽——工业急停的标志形象。
+            p.setPen(QPen(QColor("#C89A04"), 2))
+            p.setBrush(QColor("#F2B705"))
+            p.drawEllipse(4, 4, s - 8, s - 8)
+            cap_r = (s / 2.0 - 14.0) - (2 if pressed else 0)
+            cx = s / 2.0
+            p.setPen(Qt.NoPen)
+            p.setBrush(QColor(0, 0, 0, 90 if pressed else 50))
+            p.drawEllipse(QRectF(cx - cap_r, cx - cap_r + 3,
+                                 cap_r * 2, cap_r * 2))
+            cap_rect = QRectF(cx - cap_r, cx - cap_r - 2,
+                              cap_r * 2, cap_r * 2)
+            p.setBrush(face)
+            p.drawEllipse(cap_rect)
+            if pressed:
+                p.setPen(QPen(QColor(0, 0, 0, 100), 3))
+                p.setBrush(Qt.NoBrush)
+                p.drawArc(cap_rect.adjusted(5, 5, -5, -5), 30 * 16, 120 * 16)
+            else:
+                p.setPen(QPen(QColor(255, 255, 255, 140), 3))
+                p.setBrush(Qt.NoBrush)
+                p.drawArc(cap_rect.adjusted(5, 5, -5, -5), 30 * 16, 120 * 16)
+            p.end()
+            self._base = px
+            self._base_key = key
+            return px
+        if lit:
+            # 光晕（灯亮才有）：面色 40% → 透明的径向渐变
+            glow = QRadialGradient(s / 2.0, s / 2.0, s / 2.0 - 2)
+            gc = QColor(face)
+            gc.setAlpha(130)
+            glow.setColorAt(0.0, gc)
+            glow.setColorAt(1.0, QColor(gc.red(), gc.green(), gc.blue(), 0))
+            p.setPen(Qt.NoPen)
+            p.setBrush(QBrush(glow))
+            p.drawEllipse(2, 2, s - 4, s - 4)
+        # 金属外环（深灰细环 + 浅灰粗环双色描边）
+        p.setPen(QPen(QColor("#9AA2AC"), 2))
+        p.setBrush(Qt.NoBrush)
+        p.drawEllipse(3, 3, s - 6, s - 6)
+        p.setPen(QPen(QColor("#D3D8DE"), 2))
+        p.drawEllipse(5, 5, s - 10, s - 10)
+        shrink = 3 if pressed else 0
+        fr = s / 2.0 - 9.0 - shrink
+        rect = QRectF(s / 2.0 - fr, s / 2.0 - fr, fr * 2, fr * 2)
+        p.setBrush(face)
+        p.drawEllipse(rect)
+        if pressed:
+            p.setPen(QPen(QColor(0, 0, 0, 80), 3))
+            p.setBrush(Qt.NoBrush)
+            p.drawArc(rect.adjusted(3, 3, -3, -3), 30 * 16, 120 * 16)
+        elif lit:
+            p.setBrush(QColor(255, 255, 255, 200))
+            p.setPen(Qt.NoPen)
+            p.drawEllipse(QRectF(s * 0.30, s * 0.28, s * 0.13, s * 0.13))
+        else:
+            p.setPen(QPen(QColor(255, 255, 255, 150), 3))
+            p.setBrush(Qt.NoBrush)
+            p.drawArc(rect.adjusted(3, 3, -3, -3), 30 * 16, 120 * 16)
+        p.end()
+        self._base = px
+        self._base_key = key
+        return px
+
+    def paintEvent(self, event):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.SmoothPixmapTransform)
+        p.drawPixmap(QRect(0, 0, self.SIZE, self.SIZE),
+                     self._base_pixmap())
+        p.end()
+
+
+class ValveBmp(QWidget):
+    """电动球阀**阀体俯视位图**（2026-12-09 用户「这几个电动阀可以换成
+    位图动画吗」）：金属阀体外环 + 球芯面色 + 白色孔槽——孔槽指向 = 阀位：
+    已关 = 槽横置（截断流向）/ 已开 = 旋转 90°（槽对齐流向）/ 动作中 =
+    孔槽持续旋转（橙）/ 故障 = 红（保持原位）/ 未配置·未知 = 浅灰。
+    定时器只在动作中跑（100ms 一拍 30°）⇒ 其余状态零开销。
+    颜色沿用 VALVE_STATE_TEXT 五色（与 ●文本口径同源）。
+    """
+
+    SIZE = 32
+
+    def __init__(self, parent=None, size=None):
+        QWidget.__init__(self, parent)
+        self.SIZE = int(size or self.SIZE)
+        self._color = None
+        self._angle = 0.0
+        self._spin = False
+        self._base = None
+        self._base_key = None
+        self.setFixedSize(self.SIZE, self.SIZE)
+        self._timer = QTimer(self)
+        self._timer.setInterval(100)
+        self._timer.timeout.connect(self._tick)
+
+    # ---- 对外 ----
+    def set_valve(self, color, angle=None, spin=False):
+        """color=状态色（None=无数据浅灰）；angle=None=保持当前角度；
+        spin=True = 动作中（孔槽旋转，angle 忽略）。"""
+        color = str(color) if color else None
+        spin = bool(spin)
+        changed = (color != self._color) or (spin != self._spin)
+        if angle is not None and not spin:
+            angle = float(angle) % 360
+            changed = changed or (angle != self._angle)
+            self._angle = angle
+        self._color = color
+        self._spin = spin
+        if spin and self.isVisible():
+            if not self._timer.isActive():
+                self._timer.start()
+        else:
+            self._timer.stop()
+        self.update()
+
+    def valve_state(self):
+        """(color, angle, spin)——回归断言用。"""
+        return self._color, round(self._angle) % 360, self._spin
+
+    def _tick(self):
+        self._angle = (self._angle + 30) % 360
+        self.update()
+
+    # ---- 绘制 ----
+    def _base_pixmap(self):
+        gen = theme.generation()
+        key = (self._color, gen)
+        if self._base_key == key and self._base is not None:
+            return self._base
+        s = self.SIZE * 2                  # 2x 抗旋转模糊
+        px = QPixmap(s, s)
+        px.fill(Qt.transparent)
+        p = QPainter(px)
+        p.setRenderHint(QPainter.Antialiasing)
+        # 阀体外环（金属双色，与带灯按钮同族）
+        p.setPen(QPen(QColor("#9AA2AC"), 2))
+        p.setBrush(Qt.NoBrush)
+        p.drawEllipse(3, 3, s - 6, s - 6)
+        p.setPen(QPen(QColor("#D3D8DE"), 2))
+        p.drawEllipse(5, 5, s - 10, s - 10)
+        # 球芯盘（面色 = 状态色；无数据 = 浅灰）
+        fr = s / 2.0 - 9.0
+        rect = QRectF(s / 2.0 - fr, s / 2.0 - fr, fr * 2, fr * 2)
+        p.setBrush(QColor(self._color) if self._color
+                   else QColor("#D5DAE0"))
+        p.drawEllipse(rect)
+        # 孔槽（横置 = 关位；白色圆头槽）。无数据不画槽。
+        if self._color is not None:
+            sl_w = fr * 1.3
+            sl_h = fr * 0.40
+            slot = QRectF(s / 2.0 - sl_w / 2.0, s / 2.0 - sl_h / 2.0, sl_w, sl_h)
+            p.setPen(Qt.NoPen)
+            p.setBrush(QColor(255, 255, 255, 215))
+            p.drawRoundedRect(slot, sl_h / 2.0, sl_h / 2.0)
+        p.end()
+        self._base = px
+        self._base_key = key
+        return px
+
+    def paintEvent(self, event):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.SmoothPixmapTransform)
+        p.translate(self.width() / 2.0, self.height() / 2.0)
+        p.rotate(self._angle)
+        half = self.SIZE // 2
+        p.drawPixmap(QRect(-half, -half, self.SIZE, self.SIZE),
+                     self._base_pixmap())
+        p.end()
+
+
+
+class WaterFlowStrip(QWidget):
+    """水流动画条（2026-12-09 用户「卡片上做水流动画，瞬时流量越快水流
+    看起来越快」）：横向管路里一串水珠向右流动，速度 ∝ 瞬时流量。
+
+    · set_flow(value, unit_text)：value=None ⇒ 无数据（水珠浅灰静止）；
+      0 ⇒ 水珠在位但静止（"流量 0" 也是状态，颜色淡）；
+      >0 ⇒ 蓝色水珠流动，px/拍 = min(12, max(1.5, value / ref × 3.2))，
+      ref 随单位码（m³/h=6 / L/min=60 / L/h=600，其它回落 6）。
+    · 定时器 50ms，只在**可见且有流量**时跑（hideEvent 停表）⇒ 停机/
+      离页零开销。管路 = 圆角浅槽；水珠 = 小竖椭圆按间距平移取模。
+    """
+
+    def __init__(self, parent=None, height=10):
+        QWidget.__init__(self, parent)
+        self._h = int(height)
+        self._value = None
+        self._unit = ""
+        self._offset = 0.0
+        self._px = 0.0
+        self._spacing = 26.0
+        self.setFixedHeight(self._h)
+        self._timer = QTimer(self)
+        self._timer.setInterval(50)
+        self._timer.timeout.connect(self._tick)
+
+    # ---- 对外 ----
+    def set_flow(self, value, unit_text=""):
+        value = None if value is None else max(0.0, float(value))
+        unit_text = str(unit_text or "")
+        if "L/min" in unit_text:
+            ref = 60.0
+        elif "L/h" in unit_text:
+            ref = 600.0
+        else:
+            ref = 6.0
+        px = 0.0
+        if value:
+            px = min(12.0, max(1.5, value / ref * 3.2))
+        if (value, unit_text, px) == (self._value, self._unit, self._px):
+            return                      # 同值早退：稳态零重排
+        self._value = value
+        self._unit = unit_text
+        self._px = px
+        if self._px > 0 and self.isVisible():
+            if not self._timer.isActive():
+                self._timer.start()
+        else:
+            self._timer.stop()
+        self.update()
+
+    def showEvent(self, event):
+        QWidget.showEvent(self, event)
+        if self._px > 0 and not self._timer.isActive():
+            self._timer.start()
+
+    def hideEvent(self, event):
+        QWidget.hideEvent(self, event)
+        self._timer.stop()
+
+    def _tick(self):
+        self._offset = (self._offset + self._px) % self._spacing
+        self.update()
+
+    def paintEvent(self, event):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        w, h = self.width(), self.height()
+        p.setPen(Qt.NoPen)
+        p.setBrush(QColor("#DCE8F5"))
+        p.drawRoundedRect(QRectF(0, (h - 8) / 2.0, w, 8), 4, 4)
+        moving = (self._value or 0) > 0
+        col = QColor("#4FA3E0") if moving else QColor("#B9C6D4")
+        p.setBrush(col)
+        x = -self._offset
+        while x < w + self._spacing:
+            if x >= -4:
+                p.drawEllipse(QRectF(x - 2.6, h / 2.0 - 3.2, 5.2, 6.4))
+            x += self._spacing
+        p.end()
+
+
+
+# ============================================================================
+#                              标题栏
 
 # ============================================================================
 #                              标题栏

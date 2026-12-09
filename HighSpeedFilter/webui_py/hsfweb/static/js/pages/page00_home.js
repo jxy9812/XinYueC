@@ -564,10 +564,70 @@
 
     /* [加药卡片 2026-12-05 用户「主界面制作加药卡片，显示瞬时、平均、
      *  总累计」] 数据源 = dosingflow 主题（store 同键），单位随服务端
-     *  unitText/timeUnitText。 */
+     *  unitText/timeUnitText。[2026-12-07 加药搅拌泵状态行] 与桌面加药卡
+     *  同款：卡内再加一行泵状态（store 的 pump 文档 items[1]，见
+     *  refreshDosePump）。 */
     /* [布局 2026-12-05 用户「卡片太长，文字显示成三行」「名字不完整」]
      * 三列窄格放不下「数值 + L/min」⇒ 一行一项（标签+数值+单位同行、
-     * 满卡宽），标题用全名「瞬时流量/平均流量/累计」。 */
+     * 满卡宽），标题用全名「瞬时流量/平均流量/加药量」（2026-12-09 用户
+     * 口径「累计改成加药量」，桌面客户端同批）。 */
+    /* 进水泵/加药搅拌泵叶轮工厂（2026-12-09 位图动画）：内联 SVG 六扇叶；
+     * run=绿旋转（CSS @keyframes）/ stop=灰静止 / na=浅灰。样式注入一次。 */
+    function makePumpImpeller() {
+      function polar(cx, cy, r, deg) {
+        var a = (deg - 90) * Math.PI / 180;
+        return { x: (cx + r * Math.cos(a)).toFixed(2),
+                 y: (cy + r * Math.sin(a)).toFixed(2) };
+      }
+      if (!document.getElementById("hsf-pump-css")) {
+        var st = document.createElement("style");
+        st.id = "hsf-pump-css";
+        st.textContent = "@keyframes hsfPumpSpin{to{transform:rotate(360deg)}}"
+          + ".hsf-pump-imp.run{animation:hsfPumpSpin 1.2s linear infinite}"
+          + ".hsf-pump-imp.na{opacity:45%}";
+        document.head.appendChild(st);
+      }
+      var NS = "http://www.w3.org/2000/svg";
+      var svg = document.createElementNS(NS, "svg");
+      svg.setAttribute("viewBox", "0 0 20 20");
+      svg.setAttribute("width", "18");
+      svg.setAttribute("height", "18");
+      svg.setAttribute("class", "hsf-pump-imp");
+      svg.style.verticalAlign = "-3px";
+      var ring = document.createElementNS(NS, "circle");
+      ring.setAttribute("cx", "10"); ring.setAttribute("cy", "10");
+      ring.setAttribute("r", "8.5"); ring.setAttribute("fill", "none");
+      ring.setAttribute("stroke", "rgba(128,138,148,45%)");
+      ring.setAttribute("stroke-width", "1.5");
+      svg.appendChild(ring);
+      /* [2026-12-12 用户「换成三角桨叶」] 六扇形 → 3 片三角桨叶（与桌面
+       * PumpImpeller 同款：外缘弦 + 轴心尖角，120° 一片）。 */
+      var blades = [];
+      for (var i = 0; i < 3; i++) {
+        var a0 = i * 120 - 24, a1 = i * 120 + 24;
+        var p0 = polar(10, 10, 5.2, a0), p1 = polar(10, 10, 5.2, a1);
+        var path = document.createElementNS(NS, "path");
+        path.setAttribute("d", "M10 10 L" + p0.x + " " + p0.y +
+          " A5.2 5.2 0 0 1 " + p1.x + " " + p1.y + " Z");
+        path.setAttribute("fill", C_OFFLINE);
+        svg.appendChild(path);
+        blades.push(path);
+      }
+      var hub = document.createElementNS(NS, "circle");
+      hub.setAttribute("cx", "10"); hub.setAttribute("cy", "10");
+      hub.setAttribute("r", "2.2"); hub.setAttribute("fill", "#FFFFFF");
+      svg.appendChild(hub);
+      return { el: svg,
+               setState: function (s) {
+                 svg.setAttribute("class", "hsf-pump-imp" +
+                   (s === "run" ? " run" : "") + (s === "na" ? " na" : ""));
+                 var fill = PUMP_COLORS[s] || C_OFFLINE;
+                 for (var j = 0; j < blades.length; j++) {
+                   blades[j].setAttribute("fill", fill);
+                 }
+               } };
+    }
+    var PUMP_COLORS = { run: C_OK, stop: C_OFFLINE, na: "#C3CAD2" };
     function doseRow(label, valuePx) {
       var cap = HSF.el("span.dose-label", { text: label });
       var val = HSF.el("span.dose-value", { text: "--" });
@@ -585,9 +645,26 @@
     }
     var doseInstant = doseRow("瞬时流量", 22);
     var doseAvg = doseRow("平均流量", 22);
-    var doseTotal = doseRow("累计", 22);
+    var doseTotal = doseRow("加药量", 22);
+    /* [加药搅拌泵状态行 2026-12-07 用户「网页端加药卡同款」] 与桌面客户端
+     * 加药卡同款：卡内加一行「加药搅拌泵 ● 运行中 / ○ 已停止 / --」。
+     * 数据源 = store 的 pump 文档 items[1]（web model PumpState.to_json
+     * 本就循环全部 items；服务端 HSF_PUMP_COUNT=2：index0=进水泵 DO6、
+     * index1=加药搅拌泵 DO10）。泵只有输出点、无运行反馈 → on 是命令
+     * 回显，不是实测转速。卡片显隐零改动：行在卡内（doseRows 末尾），
+     * 离线/停用仍走既有 doseNote，不新增显隐分支。 */
+    /* [2026-12-09 用户「这个也修改为位图动画」] 加药搅拌泵行与进水泵同款
+     * 叶轮：转（绿）=运行中 / 静止（灰）=已停止 / 浅灰=无数据（--不编造）。 */
+    var dosePumpImp = makePumpImpeller();
+    var dosePumpLabel = HSF.el("span.dose-label", { text: "加药搅拌泵" });
+    var dosePumpRoot = HSF.el("div.dose-row", null,
+      [dosePumpLabel, dosePumpImp.el]);
+    var dosePump = {
+      root: dosePumpRoot,
+      set_state: function (s) { dosePumpImp.setState(s); },
+    };
     var doseRows = HSF.el("div.dose-rows", null,
-      [doseInstant.root, doseAvg.root, doseTotal.root]);
+      [doseInstant.root, doseAvg.root, doseTotal.root, dosePump.root]);
     var doseNote = HSF.el("div.card-note", { text: "无数据" });
     var doseCard = HSF.el("div.card.dose-card", null, [
       HSF.el("div.card-title", { text: "加药流量计" }),
@@ -1724,6 +1801,8 @@
         doseTotal.set("--", C_TEXT, "");
         setNote(doseNote, !fresh ? "无数据"
           : (doc.text || "离线：从站失联"), C_OFFLINE);
+        /* 加药搅拌泵行与流量计数据无关（独立 pump 文档），离线也照刷。 */
+        refreshDosePump();
         return;
       }
       var u = (doc.unitText && doc.unitText !== "?") ? doc.unitText : "L";
@@ -1734,6 +1813,31 @@
       doseAvg.set(fmt2(doc.avg), C_TEXT, speedUnit);
       doseTotal.set(fmtCum(doc.total), C_TEXT, u);
       setNote(doseNote, "", C_SUB);
+      refreshDosePump();
+    }
+
+    /* [加药搅拌泵状态行 2026-12-07] 数据源 = store 的 pump 文档 items[1]
+     * （index 1 = 加药搅拌泵 DO10；index 0 是进水泵，走浊度卡的
+     * refreshTurbPump）。口径：
+     *   · count<2（老服务端只装进水泵 / 未装配）⇒ 「--」灰（不编造）；
+     *   · 该台未配置点位（ready=false）⇒ 「--」；
+     *   · on=true ⇒ 「● 运行中」绿 / on=false ⇒ 「○ 已停止」灰蓝 ——
+     *     泵只有输出点无反馈，on 是命令回显（与桌面同款口径）；
+     *   · pump 文档整体不新鲜 ⇒ 「--」。
+     * 名字用服务端下发的 item.name（配置即加药搅拌泵），缺省兜底同名。 */
+    function refreshDosePump() {
+      var pump = store.get("pump") || {};
+      var item = (pump.items || [])[1] || null;
+      var usable = !!pump.fresh && (pump.count || 0) > 1 && item;
+      if (!usable || item.ready === false) {
+        dosePump.set("--", C_NA, "");
+        return;
+      }
+      if (item.on) {
+        dosePump.set("● 运行中", C_OK, "");
+      } else {
+        dosePump.set("○ 已停止", "var(--valve-closed)", "");
+      }
     }
 
     function refreshValves(doc) {
@@ -1791,11 +1895,29 @@
         }
         turbBlocks[i].setCaption(name);
         turbBlocks[i].set(text, color);
-        /* 水温：缺键 = 该机型无温度 ⇒ 不显示（不是 0℃）。 */
-        var tempText = hasTemp && tempVal !== null
-          ? ("水温 " + tempVal.toFixed(2) + " ℃") : "";
-        setText(turbTemps[i], tempText);
-        turbTemps[i].classList.toggle("hidden", !tempText);
+        /* [水温渐变 2026-12-09 用户「水温也支持下颜色渐变」] 数值按温度
+         * 渐变上色（范围 = 模拟量温度档 tempMin/tempMax，缺配置回落
+         * 0~50 ℃），「水温」前缀与 ℃ 保持灰；缺键不显示（不是 0℃）。
+         * DOM 组装（setText 是 textContent 会转义富文本）。 */
+        var tn = turbTemps[i];
+        var tempOn = hasTemp && tempVal !== null;
+        while (tn.firstChild) tn.removeChild(tn.firstChild);
+        if (tempOn) {
+          /* [改用自己的档 2026-12-09 用户「不要用别人的」] 范围 = 浊度帧
+           * 自带的 tempRangeMin/Max（水温自己的渐变配置）；缺键回落 0~50。 */
+          var tLo = (item && item.tempRangeMin != null)
+            ? item.tempRangeMin : 0;
+          var tHi = (item && item.tempRangeMax != null)
+            ? item.tempRangeMax : 50;
+          var tC = gradientColor(tempVal, tLo, tHi) || C_TEXT;
+          tn.appendChild(document.createTextNode("水温 "));
+          var numSpan = document.createElement("span");
+          numSpan.textContent = tempVal.toFixed(2);
+          numSpan.style.color = tC;
+          tn.appendChild(numSpan);
+          tn.appendChild(document.createTextNode(" ℃"));
+        }
+        tn.classList.toggle("hidden", !tempOn);
       }
       setNote(turbNote, noteText, C_OFFLINE);
     }
@@ -1822,39 +1944,44 @@
       var fb = pumpDoState(m.digitalDocs);
       var useFb = fb.on !== null &&
         (!pump.fresh || fb.ms > (pump.updatedMs || 0));
-      var mark, color, note;
+      /* [2026-12-09 用户「删掉『输出点（无反馈）』，换成位图动画」] 三态：
+       * run=输出点通（叶轮旋转）/stop=断（灰静止）/na=无数据（浅灰）。
+       * 叶轮 = 内联 SVG 六扇叶（与桌面 PumpImpeller 同款形象）。 */
+      var state, extra = "";
       if (useFb) {
-        mark = fb.on ? "通" : "断";
-        color = fb.on ? C_OK : C_OFFLINE;
-        note = "输出点（无反馈）";
+        state = fb.on ? "run" : "stop";
       } else if (!pump.fresh) {
-        mark = "--"; color = C_NA; note = "未收到泵状态";
+        state = "na"; extra = "未收到泵状态";
       } else if (!(pump.count > 0)) {
-        mark = "--"; color = C_NA; note = "服务端未装配进水泵";
+        state = "na"; extra = "服务端未装配进水泵";
       } else {
         var item = (pump.items || [])[0] || {};
         if (!item.ready) {
-          mark = "--"; color = C_OFFLINE; note = "未配置点位";
+          state = "stop"; extra = "未配置点位";
         } else if (item.on) {
-          mark = "通"; color = C_OK; note = "输出点（无反馈）";
+          state = "run";
         } else {
-          mark = "断"; color = C_OFFLINE; note = "输出点（无反馈）";
+          state = "stop";
         }
       }
-      var key = mark + "|" + color + "|" + note + "|" + (turbNoteText || "");
+      var key = state + "|" + extra + "|" + (turbNoteText || "");
       if (key === lastPumpKey) return;
       lastPumpKey = key;
+      pumpImp.setState(state);
       turbPumpEl.textContent = "";
       turbPumpEl.appendChild(document.createTextNode("进水泵 "));
-      var dot = HSF.el("span", { text: "● " + mark });
-      dot.style.color = color;
-      turbPumpEl.appendChild(dot);
-      turbPumpEl.appendChild(document.createTextNode(" " + note));
+      turbPumpEl.appendChild(pumpImp.el);
+      if (extra) {
+        turbPumpEl.appendChild(document.createTextNode(" " + extra));
+      }
     }
 
     var turbNoteText = "";
     var lastPumpKey = null;
     var turbPumpEl = HSF.el("span");
+    /* 进水泵叶轮（内联 SVG 六扇叶；run=绿旋转 / stop=灰静止 / na=浅灰）。
+     * CSS 动画（hsfPumpSpin）注入一次；扇叶颜色 setState 时改 fill。 */
+    var pumpImp = makePumpImpeller();;
     (function placePumpLine() {
       /* 进水泵状态并进浊度仪卡说明行（2026-11-12 参考口径）：与浊度说明
        * 共用一行（turbNote 的兄弟），有数据时这行显示泵状态。 */

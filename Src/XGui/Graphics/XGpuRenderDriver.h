@@ -185,6 +185,16 @@ typedef struct XGpuRenderDriverProcs
     bool (*presentToWindow)(XGpuRenderDriverSession* session);
 
     /**
+     * @brief      查询会话 acquire 健康度（2026-12-07 swap 不可达自愈）。
+     * @details    true=连续 acquire 超时（换链不可达，虚拟显示栈特征），
+     *             上层 swap 腿应粘性降级 readback。可为 NULL（无该能力
+     *             的驱动，调用方按健康处理）。
+     * @param      session 窗口驱动会话。
+     * @return     true=acquire 反复超时（stall）；false=健康/未知。
+     */
+    bool (*acquireStalled)(XGpuRenderDriverSession* session);
+
+    /**
      * @brief      把渲染目标内容回读到目标 ARGB32 图像（尺寸须一致）。
      * @param      session 驱动会话。
      * @param      target 目标图像（借用，调用方拥有）；尺寸不符返回 false。
@@ -499,6 +509,25 @@ typedef struct XGpuRenderDriverProcs
      * @return     0~100 的压力百分比；会话无效返回 0。
      */
     unsigned (*framePressurePercent)(XGpuRenderDriverSession* session);
+
+    /**
+     * @brief      驱动帧是否处于录制中（beginFrame 后未 endFrame；可选，
+     *             NULL=恒 false）。
+     * @details    flush 边界收口判定用：keep-open 模型下 painter 侧槽
+     *             簿记必须与驱动帧真实状态一致——presentToWindow/endFrame
+     *             收口过的帧要清槽（否则下一 painter 往已结束的录制缓冲
+     *             写命令）；**未被任何腿收口的开放帧**（present 限频跳帧、
+     *             readback 腿、降级帧兜底）要保持槽位，让下一 flush 的
+     *             painter「零 beginFrame 嵌套复用」继续画进同一帧，直到
+     *             首个放行帧收口——清槽会令下一 painter 重开帧，begin 的
+     *             异常残留腿把开放帧录制整帧废弃，名下已 acquire 未
+     *             present 的交换链图就此孤儿化（VK 无归还通道）。
+     *             GL 无帧对象概念，留 NULL（=恒 false，槽照旧逐 flush
+     *             清理，行为不变）。
+     * @param      session 驱动会话。
+     * @return     true=帧开放（录制中）；false=已收口/无帧。
+     */
+    bool (*frameRecording)(XGpuRenderDriverSession* session);
 
     /**
      * @brief      GPU 解析抗锯齿线段（M4：替代 CPU 覆盖率光栅的 AA 线）。

@@ -381,6 +381,17 @@ bool XGuiApplication_replaceWindow(XWindow* oldWindow, XWindow* newWindow);
  */
 void XGuiApplication_removeWindow(XWindow* win);
 
+/**
+ * @brief      顶层可见性收敛后的 lastWindowClosed→退出策略检查（共享单点）。
+ * @details    对标 Qt QGuiApplicationPrivate::emitLastWindowClosed 的调用
+ *             时机——不只窗口注销（removeWindow），顶层**隐藏**
+ *             （QWindow::setVisible(false)，CSD ✕ 的 XWidget_close 即此
+ *             路径）同样触发。遍历窗口注册表：无剩余可见顶层 ⇒ 发射
+ *             lastWindowClosed；若 quitOnLastWindowClosed 为 true，先收
+ *             敛仍阻塞的应用模态对话框再请求退出事件循环。
+ */
+void XGuiApplication_notifyLastWindowClosedIfLast(void);
+
 /* ==================== 图标（对标 QGuiApplication::setWindowIcon / windowIcon） ==================== */
 
 /**

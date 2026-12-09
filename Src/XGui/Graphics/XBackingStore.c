@@ -482,8 +482,6 @@ void XBackingStore_flush(XBackingStore* self, const XRegion* region,
     if (!self || !self->m_data) return;
     platform = XBackingStore_handle(self);
     if (!platform) return;
-    /* Qt QBackingStore::flush 的 nullptr window 表示绑定的顶层窗口，而
-     * 非空 window 才表示一次子窗口提交；平台层不能替公共层补这个默认。 */
     if (!window) window = self->m_data->m_window;
     dpr = xbs_backingStoreDpr(self);
     if (dpr == 1.0f) {

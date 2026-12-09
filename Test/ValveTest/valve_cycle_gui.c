@@ -30,9 +30,18 @@
  *                                  [--units 10,11] [--interval 60]
  *                                  [--feedback 15] [--disable 10,11] [--autostart]
  *                                  [--mod] [--calib] [--log-file PATH] [--seconds N]
+ *                                  [--pos 50,25,75,0] [--sw] [--gpu]
  *             --autostart 自动连接并启动（无头/联调用）；
  *             --mod 启动即切到“调节定位”模式（不自动启动循环）；
  *             --calib 等价 --mod --autostart，连接后自动跑一次初始化校时；
+ *             --pos P[,P…] 无人值守定位序列（2026-12-07 新增，隐含
+ *                          --calib）：先初始化校时，再按序列依次把 1 号
+ *                          阀定位到各目标开度（0/100=限位反馈，中间位=
+ *                          开环定时），步间停留 3s；切电源失败等硬停态
+ *                          会停住序列等人工，不自动续跑；
+ *             --sw/--software 显式整链软件光栅（缺省走框架缺省 GPU，
+ *                          swap 异常由驱动层降级渲染兜底）；--gpu 仅为
+ *                          兼容旧脚本，行为=缺省；
  *             --seconds N 到点自动退出；--log-file 同步写文本日志；
  *             --shot PATH 渲染约 1s 后存 PNG 并退出（布局验证用）。
  *
@@ -60,6 +69,8 @@
 #endif
 
 #include "XGuiApplication.h"
+#include "XGpuRenderBackend.h" /* 默认框架缺省（GPU，stall 时驱动层降级渲染兜底）；
+                                  --sw 显式降软件光栅 */
 #include "XApplication.h"
 #include "XWidget.h"
 #include "XPalette.h"
@@ -76,6 +87,8 @@
 #include "XLineEdit.h"
 #include "XSpinBox.h"
 #include "XComboBox.h"
+#include "XScrollArea.h"
+#include "XAbstractScrollArea.h"
 #include "XPlainTextEdit.h"
 #include "XImage.h"
 #include "XBoxLayout.h"
@@ -190,6 +203,7 @@ static XLabel*         g_ioLabel[MAX_VALVES] = { NULL, NULL };
 static XLabel*         g_countLabel[MAX_VALVES] = { NULL, NULL };
 static XLabel*         g_modLabel[MAX_VALVES] = { NULL, NULL };
 static XLabel*         g_cardAccent[MAX_VALVES] = { NULL, NULL };
+static XLabel*         g_cardTitle[MAX_VALVES] = { NULL, NULL }; /* 站号改动后刷新 */
 static XComboBox*      g_modeCombo = NULL;
 static XSpinBox*       g_targetSpin[MAX_VALVES] = { NULL, NULL };
 static XSpinBox*       g_fullSpin[MAX_VALVES] = { NULL, NULL };
@@ -226,6 +240,7 @@ static int                     g_shortWrite = 0; /* 调节定位驱动写用 500
 static int64_t                 g_startMs = 0;
 static int64_t                 g_lastStatusMs = 0;
 static XTimer*                 g_tick = NULL;
+static XScrollArea*            g_scroll = NULL; /* 滚动壳（2026-12-08） */
 static int                     g_logLines = 0;
 static int64_t                 g_pendingSinceMs = 0;
 static int64_t                 g_lastHeartbeatMs = 0;
@@ -234,9 +249,14 @@ static int                     g_exitSeconds = 0; /* 无头验证用，0=常驻 
 static FILE*                   g_logFile = NULL;     /* --log-file 同步落盘 */
 static bool                    g_autoStart = false; /* --autostart：建窗后自动连接并启动 */
 static bool                    g_autoMod = false;   /* --mod：启动即切调节定位模式 */
+static bool                    g_forceSw = false;   /* --sw：显式降软件光栅（GPU 异常时兜底） */
 static bool                    g_autoCalib = false; /* --calib：连接后自动跑初始化校时 */
+static int                     g_autoPosSeq[16];    /* --pos 序列：各步目标开度（%） */
+static int                     g_autoPosSeqN = 0;   /* 序列步数（0=无） */
+static int                     g_autoPosStep = 0;   /* 当前步下标 */
+static int64_t                 g_autoPosStepDoneMs = 0; /* 本步完成观测时刻（停留窗计时；0=未观测到） */
+static int                     g_autoPosAwait = 0;      /* 1=已发步、等收敛（收敛=发步后外门重新成立） */
 static const char*             g_disableList = NULL; /* --disable 10,11：不参与测试的站号 */
-static int                     g_autoBaud = 0;      /* --baud 覆盖 */
 static const char*             g_shotPath = NULL;   /* --shot 离屏截图后退出 */
 static bool                    g_shotDone = false;
 
@@ -499,7 +519,7 @@ static void applyAppTheme(void)
         " border-radius:7px; padding:3px 6px; }"
         "XSpinBox:disabled { background-color:#F1F5F9;"
         " border:1px solid #D8E0EA; border-radius:7px; padding:3px 6px; }"
-        "XComboBox { background-color:#FFFFFF; border:1px solid #CBD5E1;"
+        "XComboBox { border:1px solid #CBD5E1;"
         " border-radius:7px; padding:3px 8px; }"
         "XComboBox:disabled { background-color:#F1F5F9;"
         " border:1px solid #D8E0EA; border-radius:7px; padding:3px 8px; }";
@@ -628,21 +648,6 @@ static const char* valveStateText(const Valve* v)
     case VS_COMM_FAULT:  return "通信故障";
     case VS_DISABLED:    return "未启用（不参与测试）";
     default:             return "未知";
-    }
-}
-
-static const char* valveStateTip(const Valve* v)
-{
-    if (!v) return "";
-    switch (v->state) {
-    case VS_OPENING:    return "等待 DI0 开到位";
-    case VS_CLOSING:    return "等待 DI1 关到位";
-    case VS_OPEN_REST:
-    case VS_CLOSE_REST: return "停留结束后自动反向";
-    case VS_FAULT:      return "已强制输出 0/1 切电源；按“启动”清除后继续";
-    case VS_COMM_FAULT: return "检查 485 接线/适配器后按“启动”";
-    case VS_DISABLED:   return "未勾选，不参与测试；已请求切电源";
-    default:            return "";
     }
 }
 
@@ -955,6 +960,18 @@ static bool rtuConnect(void)
     int baud;
     int i;
     if (g_rtu) return true;
+    /* 站号以界面为准：断开态站号框可编辑，连接前同步一次。此前
+     * g_valves[i].unit 只在建页和 --units 时写入 ⇒ 界面改站号后请求仍发
+     * 往旧站号，卡片标题也停在旧值（2026-12-07 第十一轮体检修正）。 */
+    for (i = 0; i < MAX_VALVES; ++i) {
+        if (g_unitSpin[i]) g_valves[i].unit = XSpinBox_value(g_unitSpin[i]);
+        if (g_cardTitle[i]) {
+            char buf[64];
+            snprintf(buf, sizeof(buf), "电动球阀 %d（站号 %d）",
+                     i + 1, g_valves[i].unit);
+            XLabel_setText_2(g_cardTitle[i], buf);
+        }
+    }
     port = g_portEdit ? XLineEdit_text(g_portEdit) : "COM17";
     if (!port || !port[0]) port = "COM17";
     baud = 115200;
@@ -1030,6 +1047,8 @@ static bool rtuConnect(void)
     return true;
 }
 
+static void modCalibFail(int idx, const char* why); /* 定义于调节定位节 */
+
 static void rtuDisconnect(void)
 {
     int i;
@@ -1051,6 +1070,12 @@ static void rtuDisconnect(void)
     if (g_baudCombo) XWidget_setEnabled((XWidget*)g_baudCombo, true);
     for (i = 0; i < MAX_VALVES; ++i) {
         if (g_unitSpin[i]) XWidget_setEnabled((XWidget*)g_unitSpin[i], true);
+        /* 断链即取消校时：modCalibTick 的「IDLE=到位」判据只对未断链会话
+         * 成立——强制重连会把 OPENING/CLOSING 打回 IDLE，不取消的话下一拍
+         * 会拿旧 lastFeedbackMs（或 -1）冒充实测行程，错值过 100ms 异常门
+         * 后自动填进全行程 ⇒ 之后所有开环定位时长系统性偏差。 */
+        if (g_mod[i].calibActive)
+            modCalibFail(i, "链路断开，行程数据不可信");
         if (g_mod[i].state == MOD_MOVING || g_mod[i].state == MOD_STOPPING ||
             g_valves[i].state == VS_OPENING || g_valves[i].state == VS_CLOSING) {
             g_mod[i].state = MOD_IDLE;
@@ -1400,7 +1425,13 @@ static bool sendSafeStop(int idx)
     XObject_connect((XObject*)reply,
                     (size_t)XModbusReply_finished_signal(reply),
                     (XObject*)g_win, onReply, XConnectionType_Direct);
-    if (v->safeStopPending == 0)
+    /* 首次下发才记一条（重试路径已有失败/退避日志，不刷屏）。旧条件
+     * safeStopPending==0 恒假——三个调用点（tick⓪ :2120 门、tick 超时
+     * :2152 置 1 后 :2161 调、退出兜底 :1877 置 1 后 :1898 调）进来前
+     * 都已把 pending 置 1 ⇒「下发强制输出」这条现场最关键的审计日志
+     * 从未出现过（2026-12-07 第五轮体检修正；行号为 2026-12-08
+     * 第十七轮体检时点）。 */
+    if (v->safeStopAttempts == 0)
         logf("站 %d 下发强制输出 %d/%d（切断电机电源）", v->unit,
              SAFE_STOP_OUT0, SAFE_STOP_OUT1);
     v->safeStopPending = 1;
@@ -1948,8 +1979,19 @@ static void onLinkUp(void)
     }
 }
 
+/* [2026-12-08 滚动残影绕开] scrollContentsBy 的视口增量更新不完整
+   （滚动后旧位置内容残留：日志标题拖四份残影）——值变化即全视口
+   update 兜底正确性（滚动低频，全视口重绘 ~1 次/滚步可接受）。 */
+static void onScrollMoved(XObject* s, XVarList* a)
+{
+    (void)s; (void)a;
+    /* 残影在滚动区自身画布（area 层）：update 视口不够，全量刷滚动区。 */
+    if (g_scroll) XWidget_update((XWidget*)g_scroll);
+}
+
 static void tick(void* userData, XTimerData* timer)
 {
+    static int geoDumps = 0;
     int64_t now = nowMs();
     int64_t intervalMs;
     int64_t feedbackMs;
@@ -1958,18 +2000,92 @@ static void tick(void* userData, XTimerData* timer)
     (void)userData;
     (void)timer;
 
+    if (g_scroll) {
+        /* [滚动壳对时] 尺寸变化时打一条：视口 vs 内容 hint。 */
+        static int lastW = 0, lastH = 0;
+        int gw = XWidget_width((XWidget*)g_scroll);
+        int gh = XWidget_height((XWidget*)g_scroll);
+        if (gw != lastW || gh != lastH) {
+            XWidget* vp = XAbstractScrollArea_viewport(
+                (XAbstractScrollArea*)g_scroll);
+            XSize sh = vp ? XWidget_sizeHint_base(vp) : (XSize){0, 0};
+            XSize mh = vp ? XWidget_minimumSizeHint_base(vp) : (XSize){0, 0};
+            lastW = gw; lastH = gh;
+            fprintf(stderr,
+                    "[GEO2] scroll=%dx%d vp_hint=%dx%d vp_min=%dx%d\n",
+                    gw, gh, sh.width, sh.height, mh.width, mh.height);
+        }
+    }
+
     connected = g_rtu && XModbusDevice_state((XModbusDevice*)g_rtu) ==
                               XModbusDevice_ConnectedState;
     if (connected && !g_connectedPrev) onLinkUp();
     g_connectedPrev = connected;
 
+    /* [2026-12-07 --pos 序列（重写版·停留窗接线）] 无人值守定位序列状态机：
+       - 待发（step < seqN 且 mod IDLE 且 known 且 calib 已结束）：
+         首步立即发起；后续步等本步收敛（发步后外门重新成立——
+         0/100% 走限位反馈不增加 moveCount，不能拿 moveCount 判完成）
+         并停留 3s（StepDoneMs 起算）后发起。
+       - 发起后 MOD_MOVING/STOPPING：等本步收敛（mod 回 IDLE+known 且
+         切电源收口，即外门再次成立）。
+       - 前置：连接、无在途请求、无挂起切电源、无切电源失败、阀启用。
+       （上一版死锁：首步也被「上一步完成+3s 停留」条件挡住——
+       StepDoneMs 只在 step>0 后才置位，step=0 永远不发起。）
+       （切电源失败=safeStopFailed「请人工断电」硬停：UI 手动定位
+       （modIdle/modTargetOk）与初始化校时（modCalibTick）都有这道闸，
+       序列原先没有——0/100% 步到位后切电源失败置 safeStopFailed 但
+       不置 MOD_FAULT，外门照样成立，且 startAction 会把
+       safeStopFailed 清零 ⇒ 无人值守序列在硬停态自愈续跑、绕过
+       「请人工断电」契约（2026-12-08 第十七轮体检修正：外门补
+       !safeStopFailed，序列同 UI/校时一样停在硬停态等人工）。） */
+    if (g_autoPosSeqN > 0 && connected && !g_pending &&
+        g_valves[0].enabled && !g_valves[0].safeStopPending &&
+        !g_valves[0].safeStopFailed &&
+        !g_mod[0].calibActive && g_mod[0].state == MOD_IDLE &&
+        g_mod[0].known) {
+        int prevDone;
+        if (g_autoPosStep == 0)
+            prevDone = 1;   /* 首步：校时/连接就绪即发 */
+        else {
+            if (g_autoPosAwait) {
+                /* 发步后外门首次重新成立 = 本步已收敛：起算 3s 停留窗。 */
+                g_autoPosAwait = 0;
+                g_autoPosStepDoneMs = now;
+            }
+            prevDone = (g_autoPosStepDoneMs != 0 &&
+                        now - g_autoPosStepDoneMs >= 3000);
+        }
+        if (prevDone && g_autoPosStep < g_autoPosSeqN) {
+            int pct = g_autoPosSeq[g_autoPosStep];
+            g_autoPosStep++;
+            g_autoPosAwait = 1;        /* 等本步收敛后再起算下一步停留 */
+            g_autoPosStepDoneMs = 0;
+            if (g_targetSpin[0])
+                XSpinBox_setValue(g_targetSpin[0],
+                                  pct > 100 ? 100 : (pct < 0 ? 0 : pct));
+            logf("--pos 序列 %d/%d：定位到 %d%%",
+                 g_autoPosStep, g_autoPosSeqN, pct);
+            modStartTarget(0);
+        }
+    }
+
     if (g_shotPath && !g_shotDone && now - g_startMs >= 900) {
-        XImage* img = XWidget_paintImage(g_win);
+        /* [2026-12-08 swap 模式截图修正] 原直读 paintImage 在窗口直通
+         * swap 会话下是全黑（后备像素图不是呈现真相源，P1-VK 历史限制：
+         * 「swap 上屏模式截图内容区全黑」）——改走 XWidget_grab_2 同步
+         * 重绘（子树完整派发一次 paintEvent，与 GPU/软件/降级三态呈现
+         * 链无关，内容恒正确）。返回堆图，存后释放。 */
+        XRect full;
+        XImage* img;
+        XRect_init(&full, 0, 0, XWidget_width(g_win), XWidget_height(g_win));
+        img = XWidget_grab_2(g_win, &full);
         g_shotDone = true;
         if (img && XImage_save_2(img, g_shotPath, "PNG", 95))
             fprintf(stderr, "ValveCycleGui: 截图已保存 %s\n", g_shotPath);
         else
             fprintf(stderr, "ValveCycleGui: 截图失败 %s\n", g_shotPath);
+        if (img) XClassDelete(img);
         XGuiApplication_quit();
         return;
     }
@@ -2352,6 +2468,10 @@ static XHBoxLayout* rowNew(void)
 
 static void rowAddLabel(XHBoxLayout* row, const char* text)
 {
+    /* fallback g_win 仅在 buildUI 之外调用时可达（当前所有调用点都在
+     * buildUI/buildValveCard 内、g_rowParent 已指向 content 容器）——
+     * [2026-12-08 嵌套布局同容器铁律] 控件 parent 必须与布局宿主同树，
+     * 否则渲染合成错位（标题被盖/文字叠印/滚动条列透底）。 */
     XLabel* lbl = makeLabel(g_rowParent ? g_rowParent : g_win, text, 0, false);
     if (lbl) XBoxLayout_addWidget(row, (XWidget*)lbl);
 }
@@ -2380,6 +2500,7 @@ static void buildValveCard(XWidget* parent, XVBoxLayout* root, int idx)
         XBoxLayout_addWidget(row, (XWidget*)g_enableCheck[idx]);
     }
     title = makeLabel(parent, buf, 18, true);
+    g_cardTitle[idx] = title;
     if (title) {
         setLabelColor((XWidget*)title, TH_TEXT);
         XBoxLayout_addWidget(row, (XWidget*)title);
@@ -2510,6 +2631,9 @@ static void buildValveCard(XWidget* parent, XVBoxLayout* root, int idx)
 static void buildUI(void)
 {
     XVBoxLayout* root;
+    XVBoxLayout* rootWin;      /* 顶层：视口边距 + 滚动区（2026-12-08）。 */
+    XScrollArea* scroll;       /* 垂直滚动壳：窗口矮于内容时出滚动条。 */
+    XWidget* content;          /* 滚动内容容器（原 root 的宿主）。 */
     XHBoxLayout* row;
     XHBoxLayout* cards;
     XVBoxLayout* card0;
@@ -2540,25 +2664,67 @@ static void buildUI(void)
     XWidget_setBackgroundRole(g_win, XPaletteColorRole_Window);
     XWidget_setAutoFillBackground(g_win, true);
 
-    root = XVBoxLayout_create(g_win);
-    if (!root) return;
+    /* [2026-12-08 垂直滚动壳] 内容按 900 高设计，窗口视口更矮（最大化
+       1366x728 等）时此前底部（运行日志）直接被裁掉、无滚动条——框架
+       现成 XScrollArea 装进去。内容宿主 = 滚动区**视口**（对标 HsfLogin
+       的成熟用法：布局直接建在 XAbstractScrollArea_viewport 上，不用
+       setWidget/widgetResizable——视口布局天然即「视口 ≥ 内容时拉伸、
+       视口 < 内容时出滚动条」语义）。 */
+    rootWin = XVBoxLayout_create(g_win);
+    if (!rootWin) return;
     /* CSD 标题栏浮在内容区顶部：上边距必须让出条高，否则首行标题会被
-     * 标题栏盖住上半截（1180x780 实测）。 */
-    XLayout_setContentsMargins((XLayout*)root, 20,
+     * 标题栏盖住上半截（1180x780 实测）。边距放视口（rootWin）——滚动
+     * 条贴窗口右缘、左右留白不随滚动跑。 */
+    XLayout_setContentsMargins((XLayout*)rootWin, 20,
                                XTitleBar_defaultHeight() + 14, 20, 16);
+    scroll = XScrollArea_create(g_win, 0);
+    g_scroll = scroll;
+    if (scroll) {
+        XWidget_setBackgroundRole((XWidget*)scroll,
+                                  XPaletteColorRole_Window);
+        XWidget_setAutoFillBackground((XWidget*)scroll, true);
+        /* 对标 HsfLogin 三件套：widgetResizable 与 viewport 布局同用。 */
+        XScrollArea_setWidgetResizable(scroll, true);
+        XBoxLayout_addWidget(rootWin, (XWidget*)scroll);
+    }
+    content = XWidget_create(scroll ? (XWidget*)scroll : g_win, 0);
+    if (!content) return;
+    XWidget_setBackgroundRole(content, XPaletteColorRole_Window);
+    XWidget_setAutoFillBackground(content, true);
+    if (scroll) {
+        XScrollBar* vsb;
+        XWidget* vp = XAbstractScrollArea_viewport(
+            (XAbstractScrollArea*)scroll);
+        if (vp) {
+            /* [XGui 不填底家族] viewport 不填底 = 滚动后旧帧透出（残影）
+               + 滚动条列透桌面。强制 Window 色填充。 */
+            XWidget_setBackgroundRole(vp, XPaletteColorRole_Window);
+            XWidget_setAutoFillBackground(vp, true);
+        }
+        XScrollArea_setWidget(scroll, content);
+        vsb = XAbstractScrollArea_verticalScrollBar(
+                  (XAbstractScrollArea*)scroll);
+        if (vsb)
+            XObject_connect((XObject*)vsb,
+                (size_t)XScrollBar_valueChanged_signal(vsb, 0),
+                (XObject*)g_win, onScrollMoved,
+                XConnectionType_Direct);
+    }
+    root = XVBoxLayout_create(content);
+    if (!root) return;
     XLayout_setSpacing((XLayout*)root, 14);
 
     row = rowNew();
-    lbl = makeAccentBar(g_win, 4, 30);
+    lbl = makeAccentBar(content, 4, 30);
     if (lbl) XBoxLayout_addWidget(row, (XWidget*)lbl);
     XBoxLayout_addSpacing(row, 10);
-    g_title = makeLabel(g_win, "电动球阀测试台", 28, true);
+    g_title = makeLabel(content, "电动球阀测试台", 28, true);
     if (g_title) {
         setLabelColor((XWidget*)g_title, TH_TEXT);
         XBoxLayout_addWidget(row, (XWidget*)g_title);
     }
     XBoxLayout_addSpacing(row, 16);
-    subtitle = makeLabel(g_win,
+    subtitle = makeLabel(content,
         "Modbus-RTU · 2DI+2DO · 循环 / 调节定位", 13, false);
     if (subtitle) {
         setLabelColor((XWidget*)subtitle, TH_MUTED);
@@ -2570,7 +2736,7 @@ static void buildUI(void)
     /* 配置区白卡：外框 1px + 内层白卡（普通 XWidget 才会填背景）。 */
     panel = NULL;
     panelLayout = NULL;
-    panelHost = makeBorderHost(g_win);
+    panelHost = makeBorderHost(content);
     if (panelHost) {
         panelHostLayout = XVBoxLayout_create(panelHost);
         if (panelHostLayout) {
@@ -2597,7 +2763,7 @@ static void buildUI(void)
         }
     }
     if (!panel) {
-        panel = XWidget_create(g_win, 0);
+        panel = XWidget_create(content, 0);
         if (panel) {
             XWidget_setBackgroundRole(panel, XPaletteColorRole_Base);
             XWidget_setAutoFillBackground(panel, true);
@@ -2618,7 +2784,7 @@ static void buildUI(void)
         XLayout_setSpacing((XLayout*)panelLayout, 10);
         XBoxLayout_addLayout(root, (XLayout*)panelLayout);
     }
-    panelParent = panel ? panel : g_win;
+    panelParent = panel ? panel : content;
     g_rowParent = panelParent;
 
     /* 工作模式：循环测试 / 调节定位 */
@@ -2739,8 +2905,8 @@ static void buildUI(void)
     /* 两张阀卡并排（1px 外框 + 内层白卡） */
     cards = rowNew();
     XLayout_setSpacing((XLayout*)cards, 16);
-    host0 = makeBorderHost(g_win);
-    host1 = makeBorderHost(g_win);
+    host0 = makeBorderHost(content);
+    host1 = makeBorderHost(content);
     frame0 = NULL;
     frame1 = NULL;
     card0 = NULL;
@@ -2772,7 +2938,7 @@ static void buildUI(void)
         card0 = XVBoxLayout_create(NULL);
         if (card0) {
             XLayout_setSpacing((XLayout*)card0, 8);
-            buildValveCard(g_win, card0, 0);
+            buildValveCard(content, card0, 0);
             XBoxLayout_addLayout(cards, (XLayout*)card0);
         }
     }
@@ -2803,23 +2969,23 @@ static void buildUI(void)
         card1 = XVBoxLayout_create(NULL);
         if (card1) {
             XLayout_setSpacing((XLayout*)card1, 8);
-            buildValveCard(g_win, card1, 1);
+            buildValveCard(content, card1, 1);
             XBoxLayout_addLayout(cards, (XLayout*)card1);
         }
     }
     XBoxLayout_addLayout(root, (XLayout*)cards);
 
     row = rowNew();
-    lbl = makeAccentBar(g_win, 4, 20);
+    lbl = makeAccentBar(content, 4, 20);
     if (lbl) XBoxLayout_addWidget(row, (XWidget*)lbl);
     XBoxLayout_addSpacing(row, 10);
-    lbl = makeLabel(g_win, "运行日志", 17, true);
+    lbl = makeLabel(content, "运行日志", 17, true);
     if (lbl) {
         setLabelColor((XWidget*)lbl, TH_TEXT);
         XBoxLayout_addWidget(row, (XWidget*)lbl);
     }
     XBoxLayout_addSpacing(row, 12);
-    lbl = makeLabel(g_win,
+    lbl = makeLabel(content,
         "动作 / 反馈 / 超时 / 切电源；每 30 秒一条心跳", 12, false);
     if (lbl) {
         setLabelColor((XWidget*)lbl, TH_MUTED);
@@ -2828,7 +2994,7 @@ static void buildUI(void)
     XBoxLayout_addStretch(row, 1);
     XBoxLayout_addLayout(root, (XLayout*)row);
 
-    logHost = makeBorderHost(g_win);
+    logHost = makeBorderHost(content);
     logCard = NULL;
     logLayout = NULL;
     logHostLayout = NULL;
@@ -2879,7 +3045,7 @@ static void buildUI(void)
         }
     }
     if (!g_log || !logHostLayout || !logLayout) {
-        g_log = XPlainTextEdit_create(g_win, 0);
+        g_log = XPlainTextEdit_create(content, 0);
         if (g_log) {
             XPlainTextEdit_setReadOnly(g_log, true);
             XWidget_setMinimumHeight((XWidget*)g_log, 170);
@@ -2899,7 +3065,31 @@ static void buildUI(void)
      * 缓存度量可能仍是旧字体高度 ⇒ 标题被下一行盖住。建完统一失效重算。 */
     XLayout_invalidate((XLayout*)root);
     XLayout_activate((XLayout*)root);
+    XLayout_invalidate((XLayout*)rootWin);
+    XLayout_activate((XLayout*)rootWin);
     XWidget_updateGeometry(g_win);
+    {
+        XRect r;
+        r = XWidget_geometry(g_win);
+        fprintf(stderr, "[GEO] win=%dx%d\n", r.width, r.height);
+        r = XWidget_geometry((XWidget*)scroll);
+        fprintf(stderr, "[GEO] scroll=%d,%d %dx%d\n",
+                r.x, r.y, r.width, r.height);
+        r = XWidget_geometry(content);
+        fprintf(stderr, "[GEO] content=%d,%d %dx%d\n",
+                r.x, r.y, r.width, r.height);
+        {
+            XSize sh = XWidget_sizeHint_base(content);
+            XSize mh = XWidget_minimumSizeHint_base(content);
+            fprintf(stderr, "[GEO] content_hint=%dx%d min=%dx%d\n",
+                    sh.width, sh.height, mh.width, mh.height);
+        }
+        if (g_title) {
+            r = XWidget_geometry((XWidget*)g_title);
+            fprintf(stderr, "[GEO] title=%d,%d %dx%d\n",
+                    r.x, r.y, r.width, r.height);
+        }
+    }
     logf("工具就绪：请确认串口/站号后按“启动”");
 }
 
@@ -2927,7 +3117,7 @@ int main(int argc, char** argv)
             i++;
             /* 推迟到 UI 建好后写入 g_portEdit */
         } else if (strcmp(argv[i], "--baud") == 0 && i + 1 < argc) {
-            g_autoBaud = atoi(argv[++i]);
+            i++; /* 值在 UI 建好后的第二趟解析里应用（写进波特率下拉） */
         } else if (strcmp(argv[i], "--units") == 0 && i + 1 < argc) {
             i++;
         } else if (strcmp(argv[i], "--shot") == 0 && i + 1 < argc) {
@@ -2936,13 +3126,39 @@ int main(int argc, char** argv)
             g_autoStart = true;
         } else if (strcmp(argv[i], "--mod") == 0) {
             g_autoMod = true;
+        } else if (strcmp(argv[i], "--gpu") == 0) {
+            /* 缺省即 GPU（2026-12-07 第二轮定案），保留此开关只为兼容旧
+               脚本（--mod --gpu 等），行为=缺省。显式软件用 --sw。 */
+        } else if (strcmp(argv[i], "--sw") == 0 ||
+                   strcmp(argv[i], "--software") == 0) {
+            g_forceSw = true;
         } else if (strcmp(argv[i], "--calib") == 0) {
             g_autoCalib = true;
+        } else if (strcmp(argv[i], "--pos") == 0 && i + 1 < argc) {
+            /* --pos 50 或 --pos 50,25,75,0（逗号分隔序列，依次定位） */
+            g_autoCalib = true;   /* 定位前先初始化校时 */
+            {
+                const char* pp = argv[++i];
+                char buf[128];
+                char* tok;
+                snprintf(buf, sizeof(buf), "%s", pp);
+                tok = strtok(buf, ",");
+                while (tok && g_autoPosSeqN < 16) {
+                    int v = atoi(tok);
+                    if (v < 0) v = 0;
+                    if (v > 100) v = 100;
+                    g_autoPosSeq[g_autoPosSeqN++] = v;
+                    tok = strtok(NULL, ",");
+                }
+            }
         } else if (strcmp(argv[i], "--disable") == 0 && i + 1 < argc) {
             g_disableList = argv[++i];
         } else if (strcmp(argv[i], "--log-file") == 0 && i + 1 < argc) {
             const char* path = argv[++i];
             g_logFile = fopen(path, "w");
+            if (!g_logFile)
+                fprintf(stderr, "ValveCycleGui: 日志文件打开失败（只进界面日志）%s\n",
+                        path);
         }
     }
     if (g_autoCalib) {
@@ -2962,6 +3178,22 @@ int main(int argc, char** argv)
         XGuiApplication_setFont(appFont);
     }
     applyAppTheme();
+    /*
+     * [2026-12-07 渲染后端定案（第二轮修订）] 默认走**框架缺省（GPU）**，
+     * --sw 显式降软件光栅。第一轮曾默认软件（--gpu 切回）：当时 Vulkan
+     * swap 腿在向日葵 OrayIdd 虚拟屏上 acquire 每帧 62~110ms 且绘制腿
+     * 无降级路径，拖动卡死。第二轮驱动层落地「降级渲染」（stall 粘性 ⇒
+     * 整帧渲染进快照图，免 acquire，5s 探测自动回 swap）后，本机实测
+     * GPU 拖动 12~40 FPS、每步 47~76ms，**反而快过软件腿**（软件全窗
+     * BitBlt ~500ms/步，拖动中 2~8 FPS）——软件缺省的理由消失，且用户
+     * 明确口径「我就要默认 GPU」。正常机器上 swap 原生路径不变；异常
+     * 显示栈（RDP/OrayIdd）由降级渲染兜底。 */
+    {
+        const char* be = getenv("XGUI_RENDER_BACKEND");
+        if (g_forceSw || (be && be[0] &&
+            strncmp(be, "software", 8) == 0))
+            XGpuRenderBackend_addRequestedOverride(false);
+    }
 
     memset(g_valves, 0, sizeof(g_valves));
     memset(g_mod, 0, sizeof(g_mod));

@@ -1283,6 +1283,24 @@ class TurbiditySideState(object):
             return None
         return lo, hi
 
+    def temp_range_of(self, index):
+        """水温显示渐变范围 (lo, hi)（℃）；缺键/非法返回 None。
+
+        [2026-12-09 用户「不要用别人的，用自己的，新增下」] 水温渐变范围
+        是浊度仪自己的配置档（远端「模拟量与显示」渐变表新增行，随帧
+        v{i}_tempRangeMin/Max 下发，两台共用同值），不借电箱/电机温度的。
+        缺键（老服务端）返回 None ⇒ 前端回落 0~50 ℃。
+        """
+        item = self.items.get(int(index), {})
+        lo = item.get("tempRangeMin")
+        hi = item.get("tempRangeMax")
+        if lo is None or hi is None:
+            return None
+        lo, hi = float(lo) / 100.0, float(hi) / 100.0
+        if hi <= lo:
+            return None
+        return lo, hi
+
     def gradient_of(self, index):
         """该台是否启用显示渐变（gradient；缺键=开）。"""
         item = self.items.get(int(index), {})
@@ -1364,6 +1382,12 @@ class TurbidityState(object):
                 # [显示渐变 2026-11-24] 逐台范围（NTU；缺键 None）。
                 "rangeMin": None if _rng is None else _round(_rng[0], 2),
                 "rangeMax": None if _rng is None else _round(_rng[1], 2),
+                # [浊度仪水温渐变 2026-12-09] 水温自己的渐变档（两台共用）。
+                "tempRangeMin": None if (_trng := (st.temp_range_of(i)
+                    if st is not None else None)) is None
+                else _round(_trng[0], 2),
+                "tempRangeMax": None if _trng is None
+                else _round(_trng[1], 2),
                 # [显示渐变逐项开关] 缺键=开。
                 "gradient": (st.gradient_of(i) if st is not None else True),
             })
@@ -1706,6 +1730,18 @@ class SmartValveState(object):
         value = self._field(index, proto.SV_FIELD_RAW)
         return _int_or(value, 0) if value is not None else None
 
+    def error_code_of(self, index):
+        """ZXQ 阀原始错误码（s{i}_errorCode 直读；缺键返回 None）。
+
+        [缺键不发] 老设备/老服务端没有 s{i}_errorCode 键 → to_json 不发
+        errorCode（键面不变）；带了且能当整数读才透传，前端据此直显
+        「ZXQ错误码 N」原码、不再套故障名映射。
+        """
+        value = self._field(index, "errorCode")
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            return None
+        return int(value)
+
     def to_json(self):
         fresh = self.is_fresh()
         items = []
@@ -1723,7 +1759,7 @@ class SmartValveState(object):
                 state_text, state_tone = "离线", "unconfigured"
             else:
                 state_text, state_tone = text, tone
-            items.append({
+            row = {
                 "index": i,
                 "name": self.name_of(i) or ("智能执行器%d" % (i + 1)),
                 "online": online,
@@ -1738,7 +1774,14 @@ class SmartValveState(object):
                 "unit": self.unit_of(i),
                 "bus": self.bus_of(i),
                 "raw": self.raw_of(i) if usable else None,
-            })
+            }
+            # [ZXQ 原始错误码 2026-12-07] 快照带 s{i}_errorCode 才透传
+            # （前端直显原码）；缺键不发 → 老服务端键面不变（字段名逐字
+            # errorCode，三端同步铁律）。
+            err_code = self.error_code_of(i)
+            if err_code is not None:
+                row["errorCode"] = err_code
+            items.append(row)
         return {
             "kind": "smartvalve",
             "fresh": fresh,
