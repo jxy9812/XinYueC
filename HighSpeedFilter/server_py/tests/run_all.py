@@ -67,6 +67,11 @@ def main():
     results.append(("端口一致性", run([py, "tests/test_ports.py"],
                                        "端口配置（单一事实源）")))
     results.append(("单元测试", run([py, "tests/test_units.py"], "单元测试")))
+    # [485 轮询调度 2026-12-12] 首拍按采集间隔正常采并顺带量整轮耗时；
+    # 全部设备有正常样本后按「周期↑/耗时↓」排序排相位；同总线整轮串行。
+    results.append(("485 轮询调度",
+                    run([py, "tests/test_poll_sched.py"],
+                        "485 轮询调度（耗时实测 + 排序 + 整轮串行防踩踏）")))
     results.append(("模式规则", run([py, "tests/test_mode_lamp_rules.py"],
                                      "模式规则（手动灯跟随设备在动 + 切模式全停）")))
     # [按钮灯闪烁 2026-11-24] 启动/停止/复位三盏灯的闪相位与配置落盘。
@@ -104,6 +109,10 @@ def main():
     # 整个 tick 卡住 ⇒ 自动控制停滞）。
     results.append(("推送不卡", run([py, "tests/test_publish_no_stall.py"],
                                     "周期推送不阻塞事件循环（不等 drain）")))
+    # [2026-12-13] 性能回归锁：健康编码复用 / ready 节流 / 掉线同拍缓存。
+    results.append(("性能回归锁", run(
+        [py, "tests/test_perf_regression_20261213.py"],
+        "性能回归锁（健康编码复用/ready 节流/掉线同拍缓存）")))
     # [2026-11-15] 全量审计整改的回归锁：换相 carry 停泵汇总 / 配置读文件
     # 容错 / 落盘写库连接为空 / 手动模式「现场在动」的有效性 / 严格布尔。
     results.append(("审计整改", run([py, "tests/test_audit_hardening.py"],
@@ -268,6 +277,19 @@ def main():
     results.append(("ZXQ调节阀", run([py, "tests/test_zxq_smart_valve.py"],
                                    "ZXQ 调节阀（protocol=zxq 换型协议族）",
                                    timeout=300)))
+    # [阀行程进度 2026-12-10] 行程时间学习 + progress 推算（位图动画
+    # 按真实进度显示）：到位记耗时、动作中按已走时间/行程时间算开度、
+    # 快照 progress 键面与老调用方兼容。
+    results.append(("阀行程进度", run([py,
+                    "tests/test_valve_travel_progress.py"],
+                    "电动球阀行程时间学习与进度推算",
+                    timeout=60)))
+    # [阀开度→流量自学习 2026-12-10] 闭环 feedforward：纯函数（表清洗/
+    # 插值/滚动更新）+ cfg 往返 + 1s 采集间隔端到端（偏差跃迁只跳一次/
+    # 外推不猜/稳定样本滚动更新）。
+    results.append(("阀流量自学习", run([py, "tests/test_valve_learn.py"],
+                                    "阀开度→流量自学习（预测跃迁 + 滚动更新）",
+                                    timeout=120)))
     results.append(("历史分页存储层", run([py, "tests/test_store_page.py"],
                                       "历史分页存储层（query_history 锚点/beforeTs 口径）")))
     # [设备禁用 + 掉线保护 2026-12-03] collect 节补齐阀组/泵组/按钮组/相机
@@ -283,6 +305,12 @@ def main():
     results.append(("加药系统", run([py, "tests/test_dosing.py"],
                                     "加药系统（K24 流量计 + 比例调节阀）",
                                     timeout=300)))
+    # [加药计量泵 2026-12-12] 雷德西浦电磁计量泵：配置面/设备层/真 sim
+    # 端到端（0x0124/0x0125 + 虚拟模型寄存器真值）/自动模式加药闭环
+    # 三分支（流量计在线公式+PID / 禁用公式+阀全开 / 无阀只泵）。
+    results.append(("加药计量泵", run([py, "tests/test_dosing_pump.py"],
+                                  "加药计量泵（配置/设备/sim/自动闭环三分支）",
+                                  timeout=300)))
     # [采集连接参数 2026-12-04] 逐设备 485 串口/波特率 + TCP IP/端口：
     # 配置层往返/冲突检测 + App 层逐键校验 + 真 sim 端到端（SET 后重建
     # 采集栈生效、同口异速整包拒 + 回滚、同值回写不重建）。

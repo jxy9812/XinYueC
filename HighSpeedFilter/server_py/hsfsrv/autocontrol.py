@@ -98,6 +98,7 @@ import asyncio
 import collections
 import time
 
+from . import devices
 from . import proto
 
 
@@ -746,6 +747,35 @@ class AutoContext(object):
             return proto.clamp_valve_pid(rid, pid_map.get(rid))
         return proto.default_valve_pid(rid)
 
+    def valve_learn(self):
+        """阀开度→流量自学习表（cfg.valve_learn；远端可配 jumpFlow）。
+
+        多层 getattr 防护：测试的假 ctx 没有 app/cfg 时回缺省结构
+        （与 valve_pid 同套路），闭环逻辑无需判空。
+
+        [逐阀阈值 2026-12-10] 返回的 jumpFlow 一律是 **{dev: 阈值}**；
+        老 cfg 存的是单值 ⇒ 经 proto.normalize_learn_jump 广播到两台
+        （进水 m³/h 与加药 L/min 量纲不同，缺省值也不同）。
+        """
+        default = {"jumpFlow": {rid: proto.default_learn_jump(rid)
+                                for rid in proto.AUTO_VC_DEVICES},
+                   "tables": {rid: [] for rid in proto.AUTO_VC_DEVICES}}
+        try:
+            cfg = getattr(getattr(self, "_app", None), "cfg", None)
+            learn = getattr(cfg, "valve_learn", None)
+        except Exception:                               # noqa: BLE001
+            learn = None
+        if not isinstance(learn, dict):
+            return default
+        tables = learn.get("tables")
+        return {
+            "jumpFlow": proto.normalize_learn_jump(
+                {"jumpFlow": learn.get("jumpFlow")}),
+            "tables": {rid: proto.normalize_learn_table(
+                tables.get(rid) if isinstance(tables, dict) else None)
+                       for rid in proto.AUTO_VC_DEVICES},
+        }
+
     def valve_move_timeout_ms(self):
         """阀动作超时口径（配置值；与手动阀控同一来源，读取失败回 20s）。"""
         try:
@@ -772,6 +802,36 @@ class AutoContext(object):
 # ============================================================================
 #                              控制器骨架
 # ============================================================================
+
+def dosing_pump_freq_raw(flow_set, max_flow, max_freq):
+    """自动模式计量泵频率公式：raw=clamp(round(flowSet/maxFlowLpm*maxFreq),
+    1,maxFreq)。
+
+    [单一事实源] AutoController._dosing_pump_target_pct 与回归测试共用本
+    函数；maxFreq 是可配的满标频率原始值（1~180，缺省 180）。
+    [防御] max_flow<=0/非数回 1（不许除零）；max_freq 非法回缺省 180；
+    返回 int。
+    """
+    try:
+        _mf = float(max_flow)
+    except (TypeError, ValueError):
+        return 1
+    if not _mf > 0:
+        return 1
+    try:
+        _full = int(max_freq)
+    except (TypeError, ValueError, OverflowError):
+        _full = proto.DOSING_PUMP_MAX_FREQ_DEF
+    if _full < proto.DOSING_PUMP_MAX_FREQ_MIN \
+            or _full > proto.DOSING_PUMP_MAX_FREQ_MAX:
+        _full = proto.DOSING_PUMP_MAX_FREQ_DEF
+    try:
+        _fs = float(flow_set)
+    except (TypeError, ValueError):
+        return 1
+    raw = int(round(_fs / _mf * float(_full)))
+    return max(1, min(_full, raw))
+
 
 class AutoController(object):
     """自动运行控制器：按钮决策 + 急停/退自动的全停动作。
@@ -989,6 +1049,18 @@ class AutoController(object):
         self._reg_pid = {}
         #: 下一拍闭环更新时间（AUTO_VC_TICK_MS 节流；执行器是慢设备）。
         self._reg_next_ms = 0
+        # ---- 加药计量泵频率闭环（2026-12-12）----
+        #: 最近一次**已下发**的频率百分比（float）；只下发变化的档位
+        #: （避免每秒 FC06 刷总线）。None = 还没下发过。
+        self._dosing_pump_last_pct = None
+        #: 在途写频率 Task（同一台不叠发）。
+        self._dosing_pump_task = None
+        # ---- 阀开度→流量自学习（2026-12-10）----
+        #: rid -> {"flow": 上拍流量, "ticks": 连续稳定拍数,
+        #:          "open": 对应开度}（换相/启动重置，表本体存 cfg 不重置）。
+        self._learn_stable = {}
+        #: 本轮已跃迁过的阀（偏差回落到阈值内或换相时清除，防反复跳）。
+        self._learn_jumped = set()
         # ---- 组合模式「自动」的循环调度（2026-11-12 用户定案）----
         #: 本轮是不是组合模式（"auto"）；组合模式下 self.mode 是**当前子
         #: 阶段**（produce/backwash/rinse），界面显示的也是它。
@@ -1404,6 +1476,16 @@ class AutoController(object):
                     "stir_switch_policy") or proto.AUTO_SWITCH_POLICY_DEF),
                 proto.AUTO_MODE_INLET_SWITCH: str(inst.get(
                     "inlet_switch_policy") or proto.AUTO_SWITCH_POLICY_DEF),
+                # [2026-12-13] 加药计量泵/加药调节阀换相策略（逐实例）。
+                proto.AUTO_MODE_DOSING_PUMP_SWITCH: str(inst.get(
+                    "dosing_pump_switch_policy")
+                    or proto.AUTO_SWITCH_POLICY_DEF),
+                proto.AUTO_MODE_DOSING_VALVE_SWITCH: str(inst.get(
+                    "dosing_valve_switch_policy")
+                    or proto.AUTO_SWITCH_POLICY_DEF),
+                proto.AUTO_MODE_DOSING_STIR_SWITCH: str(inst.get(
+                    "dosing_stir_switch_policy")
+                    or proto.AUTO_SWITCH_POLICY_DEF),
                 # [产量/清洗量归属 2026-12-01] 逐实例配置（空串 = 按模式 id
                 # 推导缺省，见 proto.resolve_stat_mode）。
                 proto.CYCLE_INST_STAT_MODE: str(inst.get("stat_mode") or ""),
@@ -1512,6 +1594,13 @@ class AutoController(object):
         # 不选该阀时要据此把它关回。
         self._reg_pid = {}
         self._reg_next_ms = 0
+        # [加药计量泵 2026-12-12] 新模式/换相 ⇒ 允许按新公式重发一次频率。
+        self._dosing_pump_last_pct = None
+        self._dosing_pump_task = None
+        # [自学习 2026-12-10] 换相/启动允许重新跃迁一次；稳定拍计数重置
+        # （样本表本体存 cfg，跨模式/重启保留，不清）。
+        self._learn_jumped = set()
+        self._learn_stable = {}
 
         # [泵相宽限 2026-11-13] 新一轮泵相的宽限窗口重置（换相也走这里——
         # C 端 amStepValves 进泵相时同款清零）。
@@ -2585,6 +2674,13 @@ class AutoController(object):
                 ok, err = ok_err
                 (stopped if ok else failed).append(
                     "进水泵%d%s" % (i, "" if ok else "（%s）" % err))
+            # 2b) [加药计量泵 2026-12-12] 全停/急停/切模式一律关使能
+            # （与进水泵同款，set_running 幂等）。
+            dp_dev = getattr(self.ctx._app, "dosing_pump", None)
+            if dp_dev is not None:
+                ok, err = await self._set_dosing_pump_running(False)
+                (stopped if ok else failed).append(
+                    "加药计量泵%s" % ("" if ok else "（%s）" % err))
             # 3) 电磁阀：逐路关（不判到位，只发关命令）
             #    [阀保持现状 2026-11-12] reset_valves=False → 这一段跳过：
             #    阀停在当前位置（可能正停在中间位，急停时再叠"关"是叠加
@@ -2920,6 +3016,22 @@ class AutoController(object):
         # 不能进模式（选了就跑不起来）。
         if "dosingStirPump" in devices_sel and self.ctx.pump_bank() is None:
             return "加药搅拌泵未装配，[%s]无法启动" % label
+        # [加药计量泵 2026-12-12] 就绪判据 = dev.online 且 not stale
+        # （配置对象恒建，选了但离线/数据陈旧 ⇒ 拒绝启动，fail-closed）。
+        if "dosingPump" in devices_sel:
+            dp = getattr(self.ctx._app, "dosing_pump", None)
+            if dp is None:
+                return "加药计量泵未装配，[%s]无法启动" % label
+            if not getattr(dp, "online", False):
+                return "加药计量泵离线，[%s]无法启动" % label
+            stale_ms = getattr(self.ctx._app, "_dosing_stale_ms", None)
+            if stale_ms is not None:
+                try:
+                    _h = dp.health(self.ctx.now_ms(), stale_ms(dp))
+                    if _h[0] == proto.HEALTH_STALE:
+                        return "加药计量泵数据过期，[%s]无法启动" % label
+                except Exception:                        # noqa: BLE001
+                    pass
         # [调节阀 2026-12-05] 两台调节阀：未装配/停用不能进模式；
         # 流量闭环还要求对应的测量源可用（进水=主流量计启用；加药=加药
         # 流量计启用；口径 2026-12-07 与加药阀对齐 —— 只查启用不查在线，
@@ -2936,9 +3048,13 @@ class AutoController(object):
             if self.ctx.regulator("dosingValve") is None:
                 return "加药调节阀未启用/未装配，[%s]无法启动" % label
             _vc = self._valve_control_for(cfg_map, mode, "dosingValve")
+            # [加药计量泵闭环 2026-12-12] 计量泵勾选时，流量计禁用/离线走
+            # 规格 §4 分支 b（泵按公式 + 阀全开）⇒ 启动闸不要求流量计启用。
+            _has_pump = "dosingPump" in devices_sel
             if (_vc.get(proto.AUTO_VC_MODE)
                     == proto.AUTO_VC_MODE_FLOW
-                    and not self.ctx.dosing_flow_ready()):
+                    and not self.ctx.dosing_flow_ready()
+                    and not _has_pump):
                 return ("[%s] 加药调节阀流量闭环需要加药流量计启用"
                         % label)
         return ""
@@ -3047,6 +3163,9 @@ class AutoController(object):
             # running：设备保持运行；组合模式下这里做**循环换相**判定。
             # [调节阀闭环 2026-12-05] 运行相每拍驱动调节阀（内部 1s 节流）。
             self._step_regulators(now_ms)
+            # [加药计量泵闭环 2026-12-12] 运行相每拍驱动计量泵频率 + 流量计
+            # 离线时的阀全开分支（内部 1s 节流 + 只下发变化档位）。
+            self._step_dosing_pump(now_ms)
             if self._cycle_root:
                 self._cycle_tick(now_ms)
             # [运行中周期性持久化累计时长 2026-11-12] 断电/崩溃最多丢
@@ -3412,21 +3531,90 @@ class AutoController(object):
             # [carry 收尾] 保持运行但新模式不要它 → 泵相必须停。
             if actions[dev_id] == "keep" and not want:
                 self._carry_pending_stop.add(dev_id)
-        # [加药搅拌泵 2026-12-07] 无独立策略键（本次口径只对 stirPump/
-        # inletPump 逐泵可配）：新模式**不选**它 = 泵相收尾必停（记进待停
-        # 集合，走既有的验收成功才清/失败重投/宽限中止机器——与 carry 泵
-        # 同一条收尾路径，见 `_step_pumps`）。选中它则泵相启动（见
-        # `_step_pumps` 的 dosingStirPump 钩子）。这里记完再走下面的
-        # "两泵都 keep 提前返回"——提前返回只跳过换相窗口的立即动作，
-        # 泵相收尾照常执行。
-        if "dosingStirPump" not in selected:
+        # [加药搅拌泵换相策略 2026-12-13 用户「换相策略还要加加药搅拌泵」]
+        # 与其它泵同款三选，逐循环实例；DO10 直控（命令即状态）。
+        dosing_actions = {}
+        dosing_policies = {}
+        _ds_pol = self._switch_policy(
+            new_mode, proto.AUTO_MODE_DOSING_STIR_SWITCH)
+        _ds_want = "dosingStirPump" in selected
+        dosing_policies["dosingStirPump"] = _ds_pol
+        if _ds_pol == proto.AUTO_SWITCH_POLICY_CARRY:
+            _ds_act = "keep"
+        elif _ds_pol == proto.AUTO_SWITCH_POLICY_DIRECT:
+            _ds_act = "start" if _ds_want else "stop"
+        else:
+            _ds_act = "stop"
+        dosing_actions["dosingStirPump"] = _ds_act
+        if _ds_act == "keep" and not _ds_want:
             self._carry_pending_stop.add("dosingStirPump")
-        self._log("自动循环：换相策略 搅拌泵=%s→%s 进水泵=%s→%s（目标模式[%s]）"
+        # [加药计量泵 / 加药调节阀换相策略 2026-12-13 用户「像搅拌泵一样
+        # 三选可配」] 与 stirPump/inletPump 同款三选，逐**循环实例**配置：
+        #   stopRestart（缺省）＝换相窗口先停泵/关阀，泵相再按目标模式恢复；
+        #   carry      ＝换相途中不动（物理现状＝上一模式的状态）；
+        #                目标模式不选它 ⇒ carry 泵由泵相收尾停（同搅拌泵），
+        #                调节阀由泵相 `_step_regulators` 关回未选阀；
+        #   direct     ＝换相立即切到目标模式的状态：泵选中就按公式启动、
+        #                不选就停；阀选中就开到目标初始开度、不选就回 0。
+        # [为什么阀的 direct 用 openPct] 流量闭环的 PID 只在泵相/运行相
+        # 跑；换相窗口先给固定开度作为初始位置，随后 PID 在运行相接管。
+        dosing_valve_pct = 0.0
+        dp_dev = getattr(self.ctx._app, "dosing_pump", None)
+        if dp_dev is not None and bool(getattr(dp_dev, "enabled", True)):
+            _pol = self._switch_policy(new_mode,
+                                       proto.AUTO_MODE_DOSING_PUMP_SWITCH)
+            _want = "dosingPump" in selected
+            dosing_policies["dosingPump"] = _pol
+            if _pol == proto.AUTO_SWITCH_POLICY_CARRY:
+                _act = "keep"
+            elif _pol == proto.AUTO_SWITCH_POLICY_DIRECT:
+                _act = "start" if _want else "stop"
+            else:
+                _act = "stop"
+            dosing_actions["dosingPump"] = _act
+            if _act == "keep" and not _want:
+                self._carry_pending_stop.add("dosingPump")
+        dv_dev = self.ctx.regulator("dosingValve")
+        if dv_dev is not None:
+            _pol = self._switch_policy(new_mode,
+                                       proto.AUTO_MODE_DOSING_VALVE_SWITCH)
+            _want = "dosingValve" in selected
+            dosing_policies["dosingValve"] = _pol
+            if _pol == proto.AUTO_SWITCH_POLICY_CARRY:
+                _act = "keep"
+            elif _pol == proto.AUTO_SWITCH_POLICY_DIRECT:
+                if _want:
+                    _act = "open"
+                    _cfgv = self._valve_control_for(cfg_new, new_mode,
+                                                    "dosingValve")
+                    try:
+                        dosing_valve_pct = float(
+                            _cfgv.get(proto.AUTO_VC_OPEN_PCT, 50.0))
+                    except (TypeError, ValueError):
+                        dosing_valve_pct = 50.0
+                    dosing_valve_pct = max(0.0, min(100.0,
+                                                    dosing_valve_pct))
+                else:
+                    _act = "close"
+            else:
+                _act = "close"
+            dosing_actions["dosingValve"] = _act
+        self._log("自动循环：换相策略 搅拌泵=%s→%s 进水泵=%s→%s "
+                  "加药泵=%s→%s 加药阀=%s→%s 加药搅拌泵=%s→%s"
+                  "（目标模式[%s]）"
                   % (policies["stirPump"], actions["stirPump"],
                      policies["inletPump"], actions["inletPump"],
+                     dosing_policies.get("dosingPump", "不适用"),
+                     dosing_actions.get("dosingPump", "不适用"),
+                     dosing_policies.get("dosingValve", "不适用"),
+                     dosing_actions.get("dosingValve", "不适用"),
+                     dosing_policies.get("dosingStirPump", "不适用"),
+                     dosing_actions.get("dosingStirPump", "不适用"),
                      self._mode_name_of(new_mode)))
-        if actions["stirPump"] == "keep" and actions["inletPump"] == "keep":
-            return                       # 两个都不用动
+        if (actions["stirPump"] == "keep"
+                and actions["inletPump"] == "keep"
+                and all(v == "keep" for v in dosing_actions.values())):
+            return                       # 都不用动
         async def _run():
             try:
                 # ---- 进水泵 ----
@@ -3434,10 +3622,41 @@ class AutoController(object):
                     await self._stop_pumps()
                 elif actions["inletPump"] == "start":
                     await self._start_inlet_pump()
-                # ---- 加药搅拌泵（2026-12-07）----
-                # 换相窗口内无立即动作：选中它的启动在泵相（stopRestart 同
-                # 口径）；不选它的停止走待停集合（上面已记），由泵相收尾
-                # 停——这样 carry 窗口（泵保持运行）的语义也不被破坏。
+                # ---- 加药计量泵（按实例策略）----
+                _dp_act = dosing_actions.get("dosingPump")
+                if _dp_act == "stop":
+                    ok, err = await self._set_dosing_pump_running(False)
+                    if not ok:
+                        self._log("自动循环：换相关闭加药计量泵失败：%s"
+                                  % err)
+                elif _dp_act == "start":
+                    ok, err = await self._start_dosing_pump(cfg_new)
+                    if not ok:
+                        self._log("自动循环：换相启动加药计量泵失败：%s"
+                                  % err)
+                # ---- 加药调节阀（按实例策略）----
+                _dv_act = dosing_actions.get("dosingValve")
+                if _dv_act in ("close", "open"):
+                    _pct = 0.0 if _dv_act == "close" else dosing_valve_pct
+                    ok, err = await self.ctx.set_regulator(
+                        "dosingValve", _pct)
+                    if ok:
+                        self._reg_last["dosingValve"] = _pct
+                    else:
+                        self._log("自动循环：换相处置加药调节阀失败：%s"
+                                  % err)
+                # ---- 加药搅拌泵（按实例策略）----
+                _ds_act = dosing_actions.get("dosingStirPump")
+                if _ds_act == "stop":
+                    ok, err = await self._stop_dosing_stir_pump()
+                    if not ok:
+                        self._log("自动循环：换相关闭加药搅拌泵失败：%s"
+                                  % err)
+                elif _ds_act == "start":
+                    ok, err = await self._start_dosing_stir_pump()
+                    if not ok:
+                        self._log("自动循环：换相启动加药搅拌泵失败：%s"
+                                  % err)
                 # ---- 搅拌泵（变频器）----
                 if actions["stirPump"] in ("stop", "start"):
                     vfd = self.ctx.vfd_snapshot()
@@ -3502,6 +3721,12 @@ class AutoController(object):
             # [初值=当前开度] 积分初值让输出从"当前已受理开度"起步，避免
             # 一开始把阀猛地拉向 0（执行器满行程约 9s，来回摆代价很大）。
             base = self._reg_last.get(rid)
+            # [加药阀首次全开 2026-12-14] 无记录时首次目标=100%，积分初值
+            # 也按 100% 起步（而不是 0），下一拍 PID 从全开往下微调、不
+            # 剧烈来回摆。只针对 dosingValve，进水阀维持原口径。
+            if (rid == "dosingValve" and base is None
+                    and self.ctx.regulator(rid) is not None):
+                base = 100.0
             st = {"i": (float(base) / ki if (base is not None and ki > 0)
                         else 0.0),
                   "prev_err": None, "t": now_ms}
@@ -3555,6 +3780,58 @@ class AutoController(object):
             self._log("调节阀[%s]：下发失败 %s"
                       % (self.REG_NAMES.get(rid, rid), err or "未知"))
 
+    # ---- 阀开度→流量自学习（2026-12-10） ----
+
+    def _reg_log_learn(self, rid, flow_set, measured, pred_open, count,
+                       now_ms):
+        """自学习跃迁日志（5s 限频，与 reg_cmd 同密度不刷屏）。"""
+        if not self.ctx.throttle("reg_learn_%s" % rid, 5000, now_ms):
+            return
+        name = self.REG_NAMES.get(rid, rid)
+        self._log("调节阀[%s]：自学习预测 → 设定 %.2f（当前 %.2f）"
+                  "跳到 %.1f%%（样本 %d）"
+                  % (name, float(flow_set), float(measured),
+                     float(pred_open), int(count)))
+
+    def _learn_maybe_sample(self, rid, open_pct, measured, now_ms):
+        """稳定拍->样本表滚动更新（存 cfg 内存，节流落盘）。
+
+        判据：开度已到位（_reg_last≈下发目标）、流量连续 N 拍变化很小
+        ⇒ 这是稳态点，记 (开度, 流量)。设备用久了特性会漂，同开度样本
+        按 0.7旧+0.3新 融合，不会一次学死后不变。
+        """
+        st = self._learn_stable.get(rid)
+        prev = st.get("flow") if st else None
+        # [逐阀容差 2026-12-10] 两阀量纲不同（进水 m³/h 波动 ~0.1，
+        # 加药 L/min 波动 ~0.03）⇒ 共用 0.1 会让加药阀永远判"不稳定"
+        # （样本表一条都记不上）。
+        _tol = float(proto.AUTO_LEARN_STABLE_PCT.get(
+            rid, 0.1)) if isinstance(proto.AUTO_LEARN_STABLE_PCT, dict) \
+            else float(proto.AUTO_LEARN_STABLE_PCT)
+        stable = (prev is not None
+                  and abs(float(measured) - float(prev)) < _tol)
+        ticks = (st.get("ticks", 0) + 1) if stable else 1
+        self._learn_stable[rid] = {"flow": float(measured),
+                                   "ticks": ticks,
+                                   "open": float(open_pct)}
+        if ticks < proto.AUTO_LEARN_STABLE_TICKS:
+            return
+        try:
+            tables = getattr(getattr(self.ctx, "_app", None),
+                             "cfg", None).valve_learn["tables"]
+        except Exception:                               # noqa: BLE001
+            return
+        old = tables.get(rid) or []
+        new = proto.learn_update(old, open_pct, measured)
+        if new != [list(r) for r in old]:
+            tables[rid] = [list(r) for r in new]
+            # 节流落盘（5 分钟一次，避免每拍写 flash）。
+            if self.ctx.throttle("valve_learn_save", 300000, now_ms):
+                try:
+                    self.ctx._app.cfg.save()
+                except Exception:                       # noqa: BLE001
+                    pass
+
     def _step_regulators(self, now_ms):
         """驱动两台调节阀（固定开度 / 流量闭环 PID）。
 
@@ -3603,18 +3880,84 @@ class AutoController(object):
                 # [稳瞬时流量 2026-12-07] 进水阀闭环测量值 = 主流量计瞬时
                 # 流量（m³/h 原值），不再除面积换滤速 —— 闭环稳的是流量，
                 # 面积只服务滤速显示（flow_velocity_mh 保留给滤速显示）。
-                measured = (self.ctx.flow_instant()
-                            if rid == "inletValve"
-                            else self.ctx.dosing_flow_instant())
-                if measured is None:
-                    self._reg_log_hold(rid, now_ms)
-                    continue
-                target = self._reg_pid_target(rid, cfgv, measured, now_ms)
-                last0 = self._reg_last.get(rid)
-                if last0 is not None:
-                    target = max(
-                        last0 - proto.AUTO_VC_MAX_STEP_PCT,
-                        min(last0 + proto.AUTO_VC_MAX_STEP_PCT, target))
+                # [加药计量泵闭环 2026-12-12] 加药流量计被禁用且本模式勾选
+                # 计量泵 ⇒ 规格 §4 分支 b：阀全开 100%（两个入口同口径，
+                # 不能让 PID 用陈旧流量把全开又拉回去）。
+                dp_full_open = (rid == "dosingValve" and
+                                not getattr(self.ctx._app.cfg,
+                                            "enable_dosing_flow", True) and
+                                "dosingPump" in set(
+                                    self._mode_cfg_for(self.mode).get(
+                                        "devices") or []))
+                if dp_full_open:
+                    target = 100.0
+                else:
+                    measured = (self.ctx.flow_instant()
+                                if rid == "inletValve"
+                                else self.ctx.dosing_flow_instant())
+                    if measured is None:
+                        self._reg_log_hold(rid, now_ms)
+                        continue
+                if not dp_full_open:
+                    # [开度→流量自学习 2026-12-10] 偏差大于阈值且有足够样本
+                    # ⇒ 直接跳到预测开度（绕过每拍 20% 限速；这是"粗调"），
+                    # 剩余误差下一拍起交 PID 微调。样本不足/表不覆盖 flowSet
+                    # ⇒ 维持原 PID（不瞎外推）。
+                    flow_set = float(cfgv.get(proto.AUTO_VC_FLOW_SET, 0.0))
+                    learn = self.ctx.valve_learn()
+                    table = learn["tables"].get(rid) or []
+                    # [逐阀阈值 2026-12-10] 两台阀量纲不同（m³/h vs L/min）
+                    # ⇒ 阈值按阀取；老 cfg 的单值形状在 ctx.valve_learn()
+                    # 里已归成映射（见 proto.normalize_learn_jump）。
+                    _jump_map = learn.get("jumpFlow")
+                    if isinstance(_jump_map, dict):
+                        jump_flow = float(_jump_map.get(
+                            rid, proto.default_learn_jump(rid)))
+                    else:
+                        jump_flow = float(_jump_map)
+                    deviation = abs(flow_set - float(measured))
+                    pred = -1.0
+                    jumped = False
+                    if (deviation > jump_flow
+                            and rid not in self._learn_jumped
+                            and len(table) >= 3):
+                        pred = proto.predict_open(table, flow_set)
+                        if pred >= 0:
+                            target = max(0.0, min(100.0, pred))
+                            self._learn_jumped.add(rid)
+                            jumped = True
+                            self._reg_log_learn(rid, flow_set, measured,
+                                                target, len(table), now_ms)
+                    else:
+                        if deviation <= jump_flow:
+                            self._learn_jumped.discard(rid)
+                    if not jumped:
+                        target = self._reg_pid_target(rid, cfgv, measured,
+                                                      now_ms)
+                        last0 = self._reg_last.get(rid)
+                        if last0 is not None:
+                            target = max(
+                                last0 - proto.AUTO_VC_MAX_STEP_PCT,
+                                min(last0 + proto.AUTO_VC_MAX_STEP_PCT, target))
+                    # [加药阀首次全开 2026-12-14 用户口径] 自动模式里泵按
+                    # 公式算到频率后，加药调节阀若"无已受理开度记录"且启用，
+                    # 第一拍先全开 100%，再由 PID 修正 —— 避免开局按小误差
+                    # 算出小开度把药量节流住（泵频率理论值可能偏大，先全开
+                    # 更保险）。只针对 dosingValve：进水阀与其它阀保持原逻辑；
+                    # ctx.regulator() 非 None 保证"已启用/已装配"。
+                    if (rid == "dosingValve"
+                            and self._reg_last.get(rid) is None
+                            and self.ctx.regulator(rid) is not None):
+                        target = 100.0
+                        if self.ctx.throttle("reg_first_open_" + rid,
+                                             5000, now_ms):
+                            self._log("加药调节阀：无开度记录，首次全开 100%%"
+                                      "（随后由 PID 修正）")
+                    # 稳态样本滚动学习（不论这拍是跃迁还是 PID，到位后都学）。
+                    last_open = self._reg_last.get(rid)
+                    if last_open is not None:
+                        self._learn_maybe_sample(rid, last_open, measured,
+                                                 now_ms)
             if target is None:
                 continue
             last = self._reg_last.get(rid)
@@ -3685,6 +4028,183 @@ class AutoController(object):
             self._valve_cmd_acked.add(idx)
 
     # ---- 泵相 ----
+    # ---- 加药计量泵闭环（2026-12-12 用户定案，规格 §4 三分支）----
+    #: 频率换算公式（服务端单一事实源，模块级 dosing_pump_freq_raw）：
+    #: raw=clamp(round(flowSet/maxFlowLpm*maxFreq), 1, maxFreq)——maxFreq
+    #: 可配（2026-12-14 用户拍板做成配置，满标频率原始值，缺省 180=固件
+    #: 实测满量程），pct=raw/1.8（与 devices.DosingPump.RAW_FULL 单源），
+    #: 再 set_frequency_pct。maxFlowLpm 0/非法 fail-closed 回缺省 10.0
+    #: 并记日志（不许除零）。
+    DOSING_PUMP_TICK_MS = 1000
+
+    def _dosing_pump_max_flow(self):
+        try:
+            val = float(getattr(self.ctx._app.cfg,
+                                "dosing_pump_max_flow_lpm",
+                                proto.DOSING_PUMP_MAX_FLOW_LPM_DEF))
+        except (TypeError, ValueError):
+            val = proto.DOSING_PUMP_MAX_FLOW_LPM_DEF
+        if val < proto.DOSING_PUMP_MAX_FLOW_LPM_MIN or val > \
+                proto.DOSING_PUMP_MAX_FLOW_LPM_MAX:
+            self._log("加药计量泵：maxFlowLpm=%r 非法，按缺省 %.1f L/min"
+                      % (val, proto.DOSING_PUMP_MAX_FLOW_LPM_DEF))
+            return proto.DOSING_PUMP_MAX_FLOW_LPM_DEF
+        return val
+
+    def _dosing_pump_max_freq(self):
+        """最大频率配置（满标频率原始值；镜像 _dosing_pump_max_flow 防御）。"""
+        try:
+            val = int(getattr(self.ctx._app.cfg,
+                              "dosing_pump_max_freq",
+                              proto.DOSING_PUMP_MAX_FREQ_DEF))
+        except (TypeError, ValueError):
+            val = proto.DOSING_PUMP_MAX_FREQ_DEF
+        if val < proto.DOSING_PUMP_MAX_FREQ_MIN or val > \
+                proto.DOSING_PUMP_MAX_FREQ_MAX:
+            self._log("加药计量泵：maxFreq=%r 非法，按缺省 %d"
+                      % (val, proto.DOSING_PUMP_MAX_FREQ_DEF))
+            return proto.DOSING_PUMP_MAX_FREQ_DEF
+        return val
+
+    def _dosing_pump_selected(self):
+        """当前运行模式是否勾选了 dosingPump（组合模式读实例）。"""
+        return "dosingPump" in set(
+            self._mode_cfg_for(self.mode).get("devices") or [])
+
+    def _dosing_pump_target_pct(self, cfg_mode):
+        """按当前模式配置算计量泵目标频率（%，服务端单一公式）。
+
+        flowSet / maxFlowLpm → raw=clamp(round(flowSet/max*maxFreq),
+        1, maxFreq)（maxFreq 可配，缺省 180=100%；pct=raw/1.8，与
+        devices.DosingPump.RAW_FULL 单源；钳位在模块级
+        dosing_pump_freq_raw 里做），返回 ``(pct, flow_set, max_flow)``
+        （pct=raw/1.8，0~100%）。非 flow 控制方式或无 flowSet ⇒ None。
+        """
+        cfgv = self._valve_control_for(cfg_mode, self.mode, "dosingValve")
+        if cfgv.get(proto.AUTO_VC_MODE) != proto.AUTO_VC_MODE_FLOW:
+            return None
+        flow_set = cfgv.get(proto.AUTO_VC_FLOW_SET)
+        if flow_set is None:
+            return None
+        try:
+            flow_set = float(flow_set)
+        except (TypeError, ValueError):
+            return None
+        max_flow = self._dosing_pump_max_flow()
+        max_freq = self._dosing_pump_max_freq()
+        _full = devices.DosingPump.RAW_FULL
+        # 钳位（1~maxFreq）与除零防御都在公式函数里。
+        raw = dosing_pump_freq_raw(flow_set, max_flow, max_freq)
+        return raw / (_full / 100.0), flow_set, max_flow
+
+    def _step_dosing_pump(self, now_ms):
+        """加药闭环三分支（规格 §4；1s 节流 + 只下发变化档位）。
+
+        ① 加药阀配成 flow 且有 flowSet：
+           a. 流量计启用且在线新鲜 → 泵按公式给频，阀继续既有 PID；
+           b. 流量计禁用/离线/陈旧 → 泵仍按公式给频；若本模式配了
+              加药阀（不论 fixed/flow）→ 阀全开 100%；没配阀不管。
+        ② 无 flowSet/非 flow 模式 → 不动泵频率（泵本身按启停命令工作）。
+        """
+        if not self._dosing_pump_selected():
+            return
+        if self.ctx.throttle("_dosing_pump_tick", self.DOSING_PUMP_TICK_MS,
+                             now_ms) is False:
+            return
+        dev = getattr(self.ctx._app, "dosing_pump", None)
+        if dev is None:
+            return
+        cfg_mode = self._mode_cfg_for(self.mode)
+        target = self._dosing_pump_target_pct(cfg_mode)
+        if target is None:
+            return
+        pct, flow_set, max_flow = target
+        # 频率只在变化时下发（避免每秒 FC06 刷总线）。
+        if self._dosing_pump_last_pct is None or \
+                abs(pct - self._dosing_pump_last_pct) > 1e-6:
+            if self._dosing_pump_task is not None and \
+                    not self._dosing_pump_task.done():
+                return
+            self._dosing_pump_task = asyncio.ensure_future(
+                self._dosing_pump_write_freq(dev, pct))
+        # ---- 分支判定：流量计在线（新鲜）与否 ----
+        # [新鲜度 2026-12-12] "在线"不够：设备 online 但在阈值外没有新数据
+        # （stale）时同样不可信 ⇒ 归入分支 b（泵按公式、有阀全开）。阈值
+        # 用 app 的 _dosing_stale_ms（与健康表同一事实源，随周期联动）。
+        df = getattr(self.ctx._app, "dosing_flow", None)
+        _fresh = False
+        if df is not None and bool(getattr(df, "online", False)):
+            try:
+                _fresh = (now_ms - int(df.last_ok_ms)
+                          <= int(self.ctx._app._dosing_stale_ms(df)))
+            except (AttributeError, TypeError, ValueError):
+                _fresh = True          # 阈值算不出时按在线处理（不误全开）
+        flow_ok = bool(getattr(self.ctx._app.cfg, "enable_dosing_flow",
+                               True)) and _fresh
+        if flow_ok:
+            # 分支 a：阀继续走 _step_regulators 的 PID（本方法不动阀）。
+            return
+        # 分支 b：流量计禁用/离线/陈旧 ⇒ 有阀则全开（不论 fixed/flow）。
+        if "dosingValve" in set(cfg_mode.get("devices") or []):
+            reg = self.ctx.regulator("dosingValve")
+            if reg is not None:
+                last = self._reg_last.get("dosingValve")
+                if last is None or abs(100.0 - last) >= 0.1:
+                    self._reg_pending["dosingValve"] = 100.0
+                    self._reg_tasks["dosingValve"] = asyncio.ensure_future(
+                        self.ctx.set_regulator("dosingValve", 100.0))
+                    self._reg_last["dosingValve"] = 100.0
+                    self._log("加药计量泵：加药流量计不可用，加药调节阀全开"
+                              "（formula flowSet=%.3f max=%.3f → %.1f%%）"
+                              % (flow_set, max_flow, pct))
+
+    async def _dosing_pump_write_freq(self, dev, pct):
+        pct = max(0.0, min(100.0, float(pct)))
+        try:
+            ok, err = await dev.set_frequency_pct(pct)
+        except Exception as exc:                        # noqa: BLE001
+            ok, err = False, str(exc)
+        if ok:
+            self._dosing_pump_last_pct = pct
+            self.last_error = ""
+        else:
+            self.last_error = str(err)
+            self._log("加药计量泵：频率下发 %.1f%% 失败：%s" % (pct, err))
+        return ok, err
+
+    async def _set_dosing_pump_running(self, on):
+        """启停加药计量泵（FC06 写 0x0003=1/0；设备层幂等）。"""
+        dev = getattr(self.ctx._app, "dosing_pump", None)
+        if dev is None:
+            return False, "加药计量泵未装配"
+        try:
+            return await dev.set_running(bool(on))
+        except Exception as exc:                        # noqa: BLE001
+            return False, str(exc)
+
+    async def _start_dosing_pump(self, cfg_mode):
+        """泵相启动计量泵：**先按公式给频、再开使能**。
+
+        [为什么先给频 2026-12-12 审查] 直接 set_running(True) 会带着上一轮
+        的旧频率启泵，公式频率最晚要等运行相 1s 聪才下发 ⇒ 启泵后有一秒
+        按旧档位加药。这里先算公式档位并写入，再开使能。
+        """
+        dev = getattr(self.ctx._app, "dosing_pump", None)
+        if dev is not None:
+            target = self._dosing_pump_target_pct(cfg_mode)
+            if target is not None:
+                pct = target[0]
+                try:
+                    ok, err = await dev.set_frequency_pct(pct)
+                except Exception as exc:                # noqa: BLE001
+                    ok, err = False, str(exc)
+                if ok:
+                    self._dosing_pump_last_pct = pct
+                else:
+                    self._log("加药计量泵：启动前频率 %.1f%% 下发失败：%s"
+                              % (pct, err))
+        return await self._set_dosing_pump_running(True)
+
     def _step_pumps(self, now_ms):
         """按配置下发泵启动；全部受理成功 → 进入运行相。
 
@@ -3723,6 +4243,12 @@ class AutoController(object):
             if "dosingStirPump" in selected:
                 tasks.append(asyncio.ensure_future(
                     self._start_dosing_stir_pump()))
+            # [加药计量泵 2026-12-12] 选中即在泵相启动泵使能（0x0003=1）。
+            # 启动前先按公式写频率（_start_dosing_pump），避免带旧档启泵；
+            # 运行相 _step_dosing_pump 只做变化维护。
+            if "dosingPump" in selected:
+                tasks.append(asyncio.ensure_future(
+                    self._start_dosing_pump(cfg_mode)))
             # [换相策略收尾 2026-11-14] carry 的泵在换相途中仍在转，而新
             # 模式**不选**它 → 这里（泵相＝换相完成）必须把它停掉，否则
             # 它会一直转（泵相只"启动选中的"，从不停"没选的"）。
@@ -3750,6 +4276,9 @@ class AutoController(object):
                 elif dev_id == "dosingStirPump":
                     tasks.append(asyncio.ensure_future(
                         self._stop_dosing_stir_pump()))
+                elif dev_id == "dosingPump":
+                    tasks.append(asyncio.ensure_future(
+                        self._set_dosing_pump_running(False)))
             # 配置至少有泵之外还可能有纯阀模式：无泵任务直接进运行相。
             self._pump_tasks = tasks
             if not tasks:

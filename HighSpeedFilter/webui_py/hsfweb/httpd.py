@@ -552,14 +552,18 @@ def chunk(data):
     return ("%X\r\n" % len(payload)).encode("ascii") + payload + b"\r\n"
 
 
-def sse_event(event, data, event_id=None):
+def sse_event(event, data, event_id=None, encoded=False):
     """构造一条 SSE 消息（data 会被 JSON 序列化）。
 
     [为什么所有数据都走 JSON] SSE 的 `data:` 只能是文本行，且换行要拆多行。
     统一 JSON + 单行（`separators` 去掉多余空格、`ensure_ascii=False`
     保留中文）后不必处理多行拼接，前端 `JSON.parse` 一步到位。
+
+    ``encoded=True`` 时 ``data`` 已是 hub.broadcast 编码好的 JSON 文本，
+    直接用（每个订阅者不再各自序列化一遍）。
     """
-    payload = json.dumps(data, ensure_ascii=False, separators=(",", ":"))
+    payload = data if encoded else json.dumps(
+        data, ensure_ascii=False, separators=(",", ":"))
     lines = []
     if event_id is not None:
         lines.append("id: %s" % event_id)
@@ -716,7 +720,8 @@ async def sse_producer(writer, queue_getter, log, on_close=None,
             # 等下一个事件；等不到就探活一次（到点收口由下一轮循环头判）。
             wait = min(SSE_PROBE_S, life_left, idle_left)
             try:
-                event, data = await asyncio.wait_for(queue.get(), wait)
+                item = await asyncio.wait_for(queue.get(), wait)
+                event, data = item[0], item[1]
             except asyncio.TimeoutError:
                 if _peer_gone_fast(writer):
                     log.info("SSE 对端已断开，主动收口")
@@ -734,7 +739,10 @@ async def sse_producer(writer, queue_getter, log, on_close=None,
                 continue
             except asyncio.CancelledError:
                 raise
-            writer.write(chunk(sse_event(event, data)))
+            # 队列项统一为 (event, data, encoded)（hub.Subcriber.offer）；
+            # encoded=True 时 data 已是 JSON 文本，sse_event 直接写出。
+            encoded = item[2] if len(item) > 2 else False
+            writer.write(chunk(sse_event(event, data, encoded=encoded)))
             try:
                 await asyncio.wait_for(writer.drain(), SSE_DRAIN_TIMEOUT_S)
             except asyncio.TimeoutError:

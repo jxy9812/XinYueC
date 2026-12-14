@@ -40,6 +40,7 @@ import tempfile
 import threading
 import time
 import traceback
+import types
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
@@ -358,6 +359,56 @@ async def _drive(ctl, ctx, ticks):
         ctl._step_regulators(now)
         for _ in range(4):
             await asyncio.sleep(0)
+
+
+def section_reg_first_open():
+    """[加药阀首次全开 2026-12-14] 无已受理开度记录且启用时首拍 100%。
+
+    独立成段（不塞 section_b）：section_b 的 flow 场景受 FakeCtx 缺
+    valve_learn 桩影响跑不全（基线债，与本锁无关），这里自带完整桩，
+    直接驱动 _step_regulators 的 flow 分支验证首拍/次拍口径。
+    """
+    print("B0. 加药阀首次全开（无开度记录 ⇒ 100%，随后 PID 修正）")
+    ctx = FakeCtx()
+    ctl = _make_ctl(ctx)
+    ctx.vc["produce"]["dosingValve"].update({
+        proto.AUTO_VC_MODE: proto.AUTO_VC_MODE_FLOW,
+        proto.AUTO_VC_FLOW_SET: 2.0})
+    ctx.vpid["dosingValve"].update({
+        proto.AUTO_VC_KP: 10.0, proto.AUTO_VC_KI: 0.0,
+        proto.AUTO_VC_KD: 0.0})
+    ctx.devices["produce"] = ["dosingValve"]
+    ctx.dosing = 1.0
+    ctx._app = types.SimpleNamespace(
+        cfg=types.SimpleNamespace(enable_dosing_flow=True))
+    ctx.valve_learn = lambda: {"tables": {},
+                               "jumpFlow": {"dosingValve": 5.0}}
+
+    async def scenario():
+        ctx.now = 1000
+        ctl._step_regulators(1000)
+        for _ in range(4):
+            await asyncio.sleep(0)
+        first = list(ctx.cmds)
+        ctx.now = 2000
+        ctl._step_regulators(2000)
+        for _ in range(4):
+            await asyncio.sleep(0)
+        return first, list(ctx.cmds)
+
+    first, both = asyncio.run(scenario())
+    check("B0a 加药阀无开度记录 ⇒ 首拍全开 100%",
+          first == [("dosingValve", 100.0)], "%s" % (first,))
+    check("B0b 加药阀次拍 PID 从 100 向下修正（非从 0 猛开）",
+          len(both) >= 2 and both[0][1] == 100.0 and both[1][1] < 100.0,
+          "%s" % (both,))
+    # 进水阀不受影响：无记录时按 PID 正常算（上面 B 段 fixed 口径也锁着）。
+    src = open(os.path.join(os.path.dirname(os.path.dirname(
+        os.path.abspath(__file__))), "hsfsrv", "autocontrol.py"),
+        encoding="utf-8").read()
+    check("B0c 首次全开只针对 dosingValve（静态守卫）",
+          'rid == "dosingValve"' in src
+          and 'self._reg_last.get(rid) is None' in src, "")
 
 
 def section_b_controller():
@@ -1028,6 +1079,7 @@ def main():
     global PASS, FAIL
     try:
         section_a_config()
+        section_reg_first_open()
         section_b_controller()
         section_f_cycle_instance()
         section_c_e2e()

@@ -553,11 +553,12 @@ CFG_SECTION_DEVICE_GUARD = "device_guard"
 #: 服务端整节校验（未知设备键拒、值必须 bool）。
 CFGK_DEVICE_GUARD_STOP = "stop"
 CFGK_DEVICE_GUARD_BLOCK = "block"
-#: device_guard 节的**设备键**（12 个）与界面/告警用的显示名——
+#: device_guard 节的**设备键**（13 个）与界面/告警用的显示名——
 #: 与服务端 §3.3 的显示名映射逐项一致（告警文本「设备离线：<显示名>…」、
 #: 禁止启动文本「…：<名列表>」都由服务端下发，客户端渲染同名字段）。
 #: [2026-12-05 扩展] 加药流量计/加药调节阀纳入；smart 显示名改为现场
 #: 配置名「进水调节阀」（旧名「智能执行器」）。
+#: [2026-12-12 扩展] 计量泵纳入掉线保护清单（缺省 false）。
 DEVICE_GUARD_DEVICES = (
     ("vfd", "搅拌泵"),
     ("temphum", "温湿度"),
@@ -571,6 +572,7 @@ DEVICE_GUARD_DEVICES = (
     ("smart", "进水调节阀"),
     ("dosing_flow", "加药流量计"),
     ("dosing_valve", "加药调节阀"),
+    ("dosing_pump", "加药计量泵"),
 )
 #: 告警 kind=**13**（设备离线；边沿上报，正常→掉线一条）。号段与
 #: server_py proto 逐值同步（现有 1~12 不冲突）。
@@ -1035,6 +1037,10 @@ def auto_cycle_instance_default(mode_id):
         AUTO_MODE_RESET_VALVES_ON_ESTOP: AUTO_MODE_RESET_VALVES_ON_ESTOP_DEF,
         AUTO_MODE_STIR_SWITCH: AUTO_SWITCH_POLICY_DEF,
         AUTO_MODE_INLET_SWITCH: AUTO_SWITCH_POLICY_DEF,
+        # [2026-12-13] 加药计量泵/调节阀换相策略缺省。
+        AUTO_MODE_DOSING_PUMP_SWITCH: AUTO_SWITCH_POLICY_DEF,
+        AUTO_MODE_DOSING_VALVE_SWITCH: AUTO_SWITCH_POLICY_DEF,
+        AUTO_MODE_DOSING_STIR_SWITCH: AUTO_SWITCH_POLICY_DEF,
         # [逐实例调节阀 2026-12-05] 空表 = 沿用该模式的 valveControl；
         # 新增实例时页面按单模式块继承填满（见 _auto_inherit_for）。
         AUTO_VC_KEY: {},
@@ -1190,6 +1196,10 @@ AUTO_DEVICES = (
     # [默认全不勾选] 各模式 devices 缺省不含本 id——旧配置/缺省配置里
     # 没有它，回显按 id_to_idx 找不到就不勾（零改动）。
     ("dosingStirPump", "加药搅拌泵"),
+    # [计量泵 2026-12-12 用户口径] 雷德西浦电磁计量泵（RTU 站号 9）：
+    # 自动模式可勾选在泵相/运行相启动它；与 server / webui 的 AUTO_DEVICES
+    # 尾部同序同值追加（远端设置启动设备下拉直接取本元组）。
+    ("dosingPump", "加药计量泵"),
 )
 
 #: [调节阀闭环 2026-12-05 用户口径] 自动模式设备清单新增两台调节阀：
@@ -1229,6 +1239,26 @@ AUTO_VC_MAX_STEP_PCT = 20.0
 #: （mode/openPct/flowSet），「同步 PID」按钮随之删除。与 server_py
 #: proto.AUTO_PID_KEY 逐字同步。
 AUTO_PID_KEY = "valvePid"
+#: [阀开度→流量自学习 2026-12-10 用户「阈值可以在远端设置」] auto 节
+#: 新增 valveLearn 子节：{"jumpFlow": {dev: 阈值}, "tables": {dev: [[open,flow]…]}}
+#: ——jumpFlow = 闭环设定与实测流量偏差超过它才用自学习预测值直接跃迁
+#: （否则 PID 逐拍调整）；表由服务端运行期学习维护，客户端只读回显。
+#: **[逐阀 2026-12-10]** 两台阀量纲不同（进水 m³/h、加药 L/min）⇒ 阈值
+#: 逐阀一份，单位随该阀量纲。与 server_py proto.AUTO_LEARN_* 逐值同步。
+AUTO_LEARN_KEY = "valveLearn"
+AUTO_LEARN_JUMP_KEY = "jumpFlow"
+AUTO_LEARN_JUMP_FLOW_DEF = {"inletValve": 1.0, "dosingValve": 0.3}
+AUTO_LEARN_JUMP_MIN = 0.1
+AUTO_LEARN_JUMP_MAX = 100.0
+#: 阈值框的单位文案（按阀；与服务端测量量纲一致）。
+AUTO_LEARN_JUMP_UNIT = {"inletValve": "m³/h", "dosingValve": "L/min"}
+#: 兼容旧单值（老服务端 / 老配置）。
+AUTO_LEARN_JUMP_FLOW = 1.0
+
+
+def default_learn_jump(dev):
+    """一台调节阀的缺省跃迁阈值。"""
+    return float(AUTO_LEARN_JUMP_FLOW_DEF.get(dev, AUTO_LEARN_JUMP_FLOW))
 
 
 def default_valve_control(dev):
@@ -1279,6 +1309,12 @@ AUTO_MODE_RESET_VALVES_ON_ESTOP_DEF = False
 #: [与 server_py/hsfsrv/proto.py 逐值同步]
 AUTO_MODE_STIR_SWITCH = "stirSwitchPolicy"
 AUTO_MODE_INLET_SWITCH = "inletSwitchPolicy"
+#: [2026-12-13 用户「像搅拌泵一样三选可配」] 加药计量泵/加药调节阀的
+#: 换相策略（逐循环实例；三值同 AUTO_SWITCH_POLICIES）。
+#: [与 server_py/hsfsrv/proto.py、webui_py/hsfweb/proto.py 逐值同步]
+AUTO_MODE_DOSING_PUMP_SWITCH = "dosingPumpSwitchPolicy"
+AUTO_MODE_DOSING_VALVE_SWITCH = "dosingValveSwitchPolicy"
+AUTO_MODE_DOSING_STIR_SWITCH = "dosingStirPumpSwitchPolicy"
 #: 换相策略取值（协议稳定 id，界面显示名）。顺序＝下拉顺序。
 AUTO_SWITCH_POLICIES = (
     # [文案从简 2026-11-14] 原来「先停再启（保持既有逻辑）」这类长文案把
@@ -1319,6 +1355,9 @@ AUTO_INST_KEYS = (AUTO_INST_MODE, AUTO_INST_TITLE,
                   AUTO_MODE_RESET_VALVES_ON_STOP,
                   AUTO_MODE_RESET_VALVES_ON_ESTOP,
                   AUTO_MODE_STIR_SWITCH, AUTO_MODE_INLET_SWITCH,
+                  AUTO_MODE_DOSING_PUMP_SWITCH,
+                  AUTO_MODE_DOSING_VALVE_SWITCH,
+                  AUTO_MODE_DOSING_STIR_SWITCH,
                   AUTO_VC_KEY)
 
 
@@ -1873,6 +1912,31 @@ CMD_DOSING_FLOW_CONTROL = 0x0122
 #: 载荷 {"device": "inletValve"|"dosingValve"}；约 10~15 秒。
 CMD_VALVE_AUTOTUNE = 0x0123
 
+# ---- 雷德西浦电磁计量泵（2026-12-12，三端逐值同步）----
+#: [三端同步点] server_py/hsfsrv/proto.py 与 webui_py/hsfweb/proto.py
+#: 的同名常量逐字同值；规格 verify/spec_dosing_pump_20261212.md。
+#: 挂路 A 115200、站号 9（cfg 可改），FC03 读 0x0002×2 / FC06 写。
+#: 设备快照端点（0x0124）：载荷键见 DP_KEY_*，现读一帧。
+CMD_DOSING_PUMP_SNAPSHOT = 0x0124
+#: 设备参数端点（0x0125）：op=读/写 maxFlowLpm / maxFreq（服务端配置
+#: 落盘，不是泵寄存器）；读返回 {maxFlowLpm, maxFreq, online, ...}，
+#: 写仅管理员。
+#: op 取值同 VFD_PARAMS_OP_*：0=读、1=写（{"op":1,"maxFlowLpm":...}）。
+CMD_DOSING_PUMP_PARAMS = 0x0125
+#: 0x0125 的 op：读整组 / 写 maxFlowLpm 等（与服务端/网页端同名同值）。
+DOSING_PUMP_OP_READ = 0
+DOSING_PUMP_OP_WRITE = 1
+#: 手动控制端点（0x0126；2026-12-13 首页弹卡滑块/启停）。
+#: 载荷 {"dutyPct":0..100} 与/或 {"running":bool}（至少一个）；
+#: 自动模式/停用拒，PERM_DEVICE_CONTROL；应答 ok + 全量快照键面。
+CMD_DOSING_PUMP_CONTROL = 0x0126
+#: 遥测推送主题。规格原稿写 0x0001000D，但该号已被
+#: TOPIC_SMART_VALVE_STATUS 占用（0x0001000E/0x0001000F 也被加药两台
+#: 占用）⇒ 按规格「检查冲突后定」顺延到下一个空闲号 0x00010010。
+#: [三端同步点] 服务端/网页端必须同值，否则推送收不到。
+TOPIC_DOSING_PUMP_STATUS = 0x00010010
+#: 设备健康类别见下方 KIND_DOSING_PUMP（KIND_* 集中定义处）。
+
 #: op：写单价（{"op":1,"price":元，0~655.35}，寄存器 /100）。
 DOSING_FLOW_OP_PRICE = 1
 #: op：写单位码（{"op":2,"unit":1..7}：1 QTS/2 PTS/3 L/4 GAL/5 PA/6 m³/7 KG）。
@@ -1968,6 +2032,38 @@ KEY_DV_RAW = "raw"
 #: 控制载荷键（CMD_DOSING_VALVE_CONTROL 的 Request）：目标开度 %。
 KEY_DV_CTRL_POS = "pos"
 
+# ---- 计量泵快照/参数载荷键（0x0124 / 0x0125；三端同步）----
+#: 是否在线（bool；连续 3 拍失败判离线）。
+DP_KEY_ONLINE = "online"
+#: 是否可用（bool；未配置/停用 = false）。
+DP_KEY_READY = "ready"
+#: 是否被采集开关停用（bool）。
+DP_KEY_DISABLED = "disabled"
+#: 站号（int 1..254，缺省 9）。
+DP_KEY_UNIT_ID = "unitId"
+#: 挂哪条 485（utf8 "a"/"b"，固定路 A）。
+DP_KEY_BUS = "bus"
+#: 运行频率百分比（float 0..100；寄存器 0x0002 原值 /1.8，180=100%
+#: ——2026-12-14 用户拍板满量程 180，原厂家口径 200 实测被固件钳位）。
+DP_KEY_DUTY_PCT = "dutyPct"
+#: 泵使能（bool；寄存器 0x0003）。
+DP_KEY_RUNNING = "running"
+#: 最大流量（float L/min，0.1~1000；**服务端配置**，非泵寄存器）。
+DP_KEY_MAX_FLOW_LPM = "maxFlowLpm"
+#: 最大频率（int 1~180，缺省 180；**服务端配置**，非泵寄存器）：频率寄存器
+#: 0x0002 对应**满标流量**的原始值——自动模式公式按
+#: flowSet / maxFlowLpm × maxFreq 算泵频率（2026-12-14 用户拍板做成配置）。
+#: [三端同步点] server_py / webui_py 同名常量逐字同值。
+DP_KEY_MAX_FREQ = "maxFreq"
+#: 百分比换算系数（float 0.1~10；修正满量程/标定偏差，缺省 1.0）。
+#: [三端同步点] server_py / webui_py 同名常量逐字同值。
+DP_KEY_PCT_FACTOR = "pctFactor"
+#: 原始频率数（int；寄存器 0x0002 原值，180=100%。主界面在百分比旁
+#: 并排显示具体频率数）。[三端同步点] 同上。
+DP_KEY_FREQ_RAW = "freqRaw"
+#: 状态说明（utf8；离线/停用提示等，正常为空）。
+DP_KEY_TEXT = "text"
+
 # ---- collect 节加药两键（GET/SET 双向；2026-12-03）----
 #: [两端同步点] server_py proto.py 同名常量逐字同值。
 #: collect 节键：K24 加药流量计采集开关（bool）。
@@ -1988,6 +2084,34 @@ CFGK_DOSING_VALVE_POLL_MS = "dosingValvePollMs"
 DOSING_POLL_MS_MIN = 200
 DOSING_POLL_MS_MAX = 60000
 DOSING_POLL_MS_DEF = 1000
+
+# ---- 计量泵配置节与 collect 节键（2026-12-12，三端同步）----
+#: [cfg 顶层独立节] 计量泵自己的配置（enabled/poll_ms/unit/bus 与 collect
+#: 节键是同一份 cfg 字段的两扇门；max_flow_lpm/max_freq 由 0x0125 设备
+#: 参数页写）。
+#: 与 server_py/hsfsrv/proto.py、webui_py/hsfweb/proto.py 逐字同值。
+CFG_SECTION_DOSING_PUMP = "dosing_pump"
+#: collect 节键：计量泵采集开关（bool）。
+CFGK_DOSING_PUMP_ENABLED = "dosingPumpEnabled"
+#: collect 节键：计量泵轮询周期（int 毫秒，200~60000，缺省 1000）。
+CFGK_DOSING_PUMP_POLL_MS = "dosingPumpPollMs"
+#: collect 节键：计量泵站号（int 1~247，缺省 9；同总线冲突拒绝）。
+CFGK_DOSING_PUMP_UNIT_ID = "dosingPumpUnitId"
+#: collect 节键：计量泵最大流量（float L/min，0.1~1000，缺省 10.0）。
+CFGK_DOSING_PUMP_MAX_FLOW_LPM = "dosingPumpMaxFlowLpm"
+#: collect 节键：计量泵最大频率（int 1~180，缺省 180；满标频率原始值，
+#: 自动模式公式 flowSet / maxFlowLpm × maxFreq）。[三端同步点]
+CFGK_DOSING_PUMP_MAX_FREQ = "dosingPumpMaxFreq"
+#: 最大频率缺省 / 界（2026-12-14 用户拍板做成配置；180=固件实测满量程，
+#: 受控写 200 被钳 180；>180 无意义所以上限=180；往下调是标定用途）。
+DOSING_PUMP_MAX_FREQ_DEF = 180
+DOSING_PUMP_MAX_FREQ_MIN = 1
+DOSING_PUMP_MAX_FREQ_MAX = 180
+#: collect 节键：计量泵串口/波特率（与其余 485 设备同款，路 A 115200）。
+#: [规格 §5 要求采集行有"串口/波特率"列] 规格 §2 未点名这两个键，
+#: 按既有加药两台命名惯例补；如服务端代理定了别的键名将在报告里列出。
+CFGK_DOSING_PUMP_SERIAL_PORT = "dosingPumpSerialPort"
+CFGK_DOSING_PUMP_BAUDRATE = "dosingPumpBaudrate"
 
 # ============================================================================
 #                              载荷键名
@@ -2184,6 +2308,8 @@ KEY_VALVE_OPEN_FB = "openFb"
 KEY_VALVE_CLOSE_FB = "closeFb"
 #: 阀的实际状态（int，HsfValveState）。
 KEY_VALVE_STATE = "state"
+#: 动作中推算开度（float 0..100；-1=未知，与服务端 proto 同步，2026-12-10）。
+KEY_VALVE_PROGRESS = "progress"
 #: 该路是否已装配/可用（bool；未配点位时为 false）。
 KEY_VALVE_READY = "ready"
 #: 数据是否新鲜（bool）。
@@ -2278,6 +2404,8 @@ KIND_CAMERA = 8
 #: 对齐口径）。两处引用同一字面量值（10/11），改一处必同步另一处。
 KIND_DOSING_FLOW = 10
 KIND_DOSING_VALVE = 11
+#: [2026-12-12] 加药计量泵（健康表类型列；与本节上方 KIND_DOSING_PUMP 同值）。
+KIND_DOSING_PUMP = 12
 
 # ============================================================================
 #                        点动手持时序（安全红线，勿随手改）

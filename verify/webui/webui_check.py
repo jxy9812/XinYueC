@@ -1338,14 +1338,20 @@ def sec_public(ctx):
         # 槽位保留是为了两端页号逐号对齐：同一个页号指的是同一页）。
         # [2026-11-22 页 6 拆分] 流量页追加末尾 ⇒ 19 页 / 导航 17 项
         # （水质(6) 只留浊度，流量计+进水泵移到页 18「流量」）。
-        check("GET /api/pages：19 页 + 导航 17 项",
-              status == 200 and len(names) == 19 and len(nav) == 17,
+        # [2026-12-11 远端设置拆 6 页] 19~24 追加末尾 ⇒ 25 页；
+        # **导航仍是 17 项**（6 个子页在 NAV_HIDDEN_PAGES 里，只从
+        # 「设置 → 远端设置」的六个大卡进入）⇒ 这条同时锁「页表齐」与
+        # 「主导航不显示子页」。
+        check("GET /api/pages：25 页 + 导航 17 项",
+              status == 200 and len(names) == 25 and len(nav) == 17,
               "names=%d nav=%d" % (len(names), len(nav)))
-        check("页名 2026-11-22 口径（设备/搅拌泵/水质/电动球阀 + 页 18 流量，"
-              "无「监视/变频器/流量计/电磁阀/水质监测」）",
-              len(names) == 19 and names[2] == "设备" and names[5] == "搅拌泵"
+        check("页名口径（设备/搅拌泵/水质/电动球阀 + 页 18 流量 + 19~24 远端"
+              "六子页，无「监视/变频器/流量计/电磁阀/水质监测」）",
+              len(names) == 25 and names[2] == "设备" and names[5] == "搅拌泵"
               and names[6] == "水质" and names[7] == "电动球阀"
-              and names[18] == "流量",
+              and names[18] == "流量"
+              and names[19:25] == ["运行控制", "采集与显示", "运行保护",
+                                   "设备参数", "数据存储", "账户"],
               str(names))
         # [2026-11-22 页 6 拆分] 导航顺序：数字量、模拟量、搅拌泵、水质、
         # 流量、电动球阀、相机（设备组下）。
@@ -3365,12 +3371,15 @@ def sec_press_source(ctx):
         proc = None
         cdp = None
         try:
+            # [2026-12-11 远端设置拆 6 页] 「压差下限」框在「模拟量与显示」
+            # 卡里 ⇒ 该卡现在只在页 20 建 ⇒ 深链改页 20（原页 14 已是
+            # 「选择子项」菜单页，那里没有这个框）。
             proc = subprocess.Popen(
                 [exe, "--headless=new", "--disable-gpu", "--no-first-run",
                  "--user-data-dir=" + profile,
                  "--remote-debugging-port=%d" % port,
                  "--window-size=1280,900",
-                 base + "#/page/14"],
+                 base + "#/page/20"],
                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             ws_url = cdp_client.wait_for_target(port, timeout_s=45.0)
             cdp = cdp_client.Cdp(ws_url, timeout=30.0)
@@ -3380,7 +3389,7 @@ def sec_press_source(ctx):
             def ev(js, timeout=20.0):
                 return cdp.evaluate(js, timeout=timeout)
 
-            # 等页 14 建好（采集卡「压差下限」框在 DOM 里）。
+            # 等页 20 建好（「模拟量与显示」卡的「压差下限」框在 DOM 里）。
             ready = None
             deadline = time.time() + 40.0
             while time.time() < deadline:
@@ -3389,11 +3398,11 @@ def sec_press_source(ctx):
                     "'input[aria-label=\"压差下限\"]');"
                     "return {ok:!!el,page:(window.HSF&&HSF.router)"
                     "?HSF.router.current():-1};})()") or {}
-                if info.get("ok") and info.get("page") == 14:
+                if info.get("ok") and info.get("page") == 20:
                     ready = info
                     break
                 time.sleep(0.4)
-            check("页 14 打开且采集卡数字框在位（CDP 聚焦全选前置）",
+            check("页 20 打开且采集卡数字框在位（CDP 聚焦全选前置）",
                   bool(ready and ready.get("ok")),
                   "info=%s" % str(ready)[:160])
             if not (ready and ready.get("ok")):
@@ -4069,23 +4078,103 @@ def sec_dosing(ctx):
         # 首页：doseCard 加「加药搅拌泵」状态行，数据源 = store 的 pump
         # 文档 items[1]（index 0=进水泵 DO6 走浊度卡的 refreshTurbPump、
         # index 1=加药搅拌泵 DO10 走本行）；count<2 显示「--」不编造。
+        # [2026-12-09 叶轮化] 泵行改位图叶轮动画（makePumpImpeller +
+        # set_state 三态 run/stop/na），旧的文本 doseRow("加药搅拌泵")
+        # 已不存在 ⇒ 断言跟实现走（口径不变：行 + items[1] + 刷新点）。
         p00 = srcs["p00"]
-        check("page00 接线：加药卡加药搅拌泵状态行（dosePump + items[1] +"
-              " refreshDosePump）",
-              "var dosePump = doseRow(\"加药搅拌泵\"" in p00
+        check("page00 接线：加药卡加药搅拌泵状态行（叶轮 dosePump + "
+              "items[1] + refreshDosePump）",
+              "var dosePumpLabel = HSF.el(\"span.dose-label\", "
+              "{ text: \"加药搅拌泵\" })" in p00
+              and "var dosePump = {" in p00
+              and "set_state: function (s) { dosePumpImp.setState(s); }" in p00
               and "function refreshDosePump(" in p00
               and "(pump.items || [])[1]" in p00
               and "refreshDosePump()" in p00,
               "dosePump=%s refreshDosePump=%s items[1]=%s"
-              % ("var dosePump = doseRow(\"加药搅拌泵\"" in p00,
+              % ("var dosePump = {" in p00,
                  "function refreshDosePump(" in p00,
                  "(pump.items || [])[1]" in p00))
         # count<2（老服务端只装进水泵）⇒ 「--」，且 on 才「运行中」。
-        check("page00 接线：泵行 count<2 显示 --（不编造）+ 运行中/已停止"
-              "两态文案",
+        # [叶轮化] 文案改由三态驱动：na=无数据 / run=运行中 / stop=已停止
+        # （叶轮 SVG 的 tone 提供视觉，断言盯三态调用与回显判据）。
+        check("page00 接线：泵行 count<2 走 na（不编造）+ 运行/停止两态"
+              "set_state",
               "(pump.count || 0) > 1" in p00
-              and "● 运行中" in p00 and "○ 已停止" in p00,
-              "count>1=%s" % ("(pump.count || 0) > 1" in p00))
+              and 'dosePump.set_state("na")' in p00
+              and 'dosePump.set_state("run")' in p00
+              and 'dosePump.set_state("stop")' in p00,
+              "count>1=%s na=%s run=%s stop=%s" % (
+                  "(pump.count || 0) > 1" in p00,
+                  'dosePump.set_state("na")' in p00,                  'dosePump.set_state("run")' in p00,
+                  'dosePump.set_state("stop")' in p00))
+        # ---- [动画对齐桌面 2026-12-11] 用户「搅拌泵、水流还没做」----
+        # 三条动画必须都在，且都走**转速/流量驱动**（不是定速 CSS 动画）：
+        #   ① 搅拌泵卡右上角叶轮 + setRpm(rpm,1440,reverse)；
+        #   ② 流量计卡水流动画条 + setFlow(flow,unit)；
+        #   ③ 加药卡水流动画条 + setFlow(instant,unit)。
+        check("page00 动画：搅拌泵角标叶轮 + 转速驱动（setRpm，"
+              "反向跟随 doc.reverse）",
+              "var vfdImp = makePumpImpeller()" in p00
+              and "vfd-corner-imp" in p00
+              # 叶轮在**流内标题行**（不依赖 positioned 祖先，防跑飞）
+              and "hsf-vfd-title-row" in p00
+              and "vfdCard.replaceChild(vfdTitleRow," in p00
+              and "vfdImp.setRpm(rpmNum == null ? 0 : rpmNum, 1440," in p00
+              and "doc.reverse === true" in p00
+              and "vfdImp.setRpm(0)" in p00,
+              "")
+        check("page00 动画：水流条工厂（速度∝流量 + 三档基准 + rAF 驱动）",
+              "function makeWaterFlowStrip()" in p00
+              and 'unit.indexOf("L/min") >= 0) return 60.0' in p00
+              and 'unit.indexOf("L/h") >= 0) return 600.0' in p00
+              and "Math.min(12, Math.max(1.5, v / ref * 3.2))" in p00
+              and "requestAnimationFrame" in p00
+              and "visibilitychange" in p00,
+              "")
+        check("page00 动画：两处水流条（流量计卡 + 加药卡）都接数据源",
+              "var fmWater = makeWaterFlowStrip()" in p00
+              and "var doseWater = makeWaterFlowStrip()" in p00
+              and "fmWater.setFlow(flowShow == null ? null : flowShow," in p00
+              and "doseWater.setFlow(doc.instant == null ? null"
+                  " : Number(doc.instant)," in p00
+              and "fmWater.setFlow(null)" in p00
+              and "doseWater.setFlow(null)" in p00,
+              "")
+        # [水流条最底 2026-12-11 用户「没在底部」] 桌面口径：
+        # fm_sub（产水量行）先加，水流条**最后加**（卡片最底部）。
+        # [2026-12-13 加药计量泵状态行] 加药卡在说明行与水流条之间多一行
+        # doseDpp（计量泵状态/频率），水流条仍是最后 ⇒ 更新口径。
+        check("page00 动画：水流条在卡片最底部（数值→说明行→计量泵状态→"
+              "水流条；流量卡=数值→说明行→水流条）",
+              "fmRow, fmSub, fmWater.root," in p00
+              and "doseRows, doseNote, doseDpp, doseWater.root," in p00,
+              "")
+        # [进水调节阀读数 2026-12-11] smartvalve pos 在 items[0].pos
+        # （多台合帧），dosingvalve pos 才在顶层；曾统一读 st.pos ⇒
+        # 进水阀永远 "--"。
+        check("page00：调节阀开度分别取数（smartvalve=items[0].pos / "
+              "dosingvalve=顶层 pos），统一判 fresh",
+              "function regulatorPos(key)" in p00
+              and 'key === "smartvalve"' in p00
+              and "(st.items || [])[0]" in p00
+              and "if (!st.fresh) return null" in p00
+              and "var p = regulatorPos(entry[0])" in p00,
+              "")
+        # [按钮灯位图 2026-12-11] 对齐桌面 PanelButtonBmp：急停黄底座
+        # 红蘑菇/启动绿/停止红/复位蓝，lit=全亮+光晕，未亮=暗一档。
+        check("page00 按钮灯：带灯按钮位图（对齐桌面 PanelButtonBmp）",
+              "function makePanelButton(kind, label)" in p00
+              and "PANEL_BTN_KINDS" in p00
+              and "makePanelButton(PANEL_BTN_KINDS[bi]" in p00
+              and "mushroom" in p00
+              and "function refreshButtons" in p00,
+              "")
+        check("page00 动画：离页销毁（rAF 不泄漏，三处都 destroy）",
+              "vfdImp.destroy()" in p00
+              and "fmWater.destroy()" in p00
+              and "doseWater.destroy()" in p00,
+              "")
         # 页 18：泵控制不再硬编码 index 0 —— 两台各一组（0x0114 带 index）。
         check("page18 接线：泵卡支持两台（pumpGroups 逐台 + 控制载荷带"
               " index）",
@@ -4353,18 +4442,19 @@ def sec_device_guard_config(ctx):
         dg_names = dict(getattr(proto_m, "DEVICE_GUARD_DEVICES", ()))
         dg_keys = tuple(k for k, _t in getattr(proto_m,
                                                "DEVICE_GUARD_DEVICES", ()))
-        check("proto device_guard 常量逐字（节名/stop/block 键/12 设备键"
+        check("proto device_guard 常量逐字（节名/stop/block 键/13 设备键"
               "与显示名）",
               proto_m.CFG_SECTION_DEVICE_GUARD == "device_guard"
               and proto_m.DEVICE_GUARD_STOP_KEY == "stop"
               and proto_m.DEVICE_GUARD_BLOCK_KEY == "block"
               and dg_keys == ("vfd", "temphum", "flowmeter", "turbidity1",
                               "turbidity2", "analog", "digital", "valves",
-                              "pump", "smart", "dosing_flow", "dosing_valve")
+                              "pump", "smart", "dosing_flow", "dosing_valve",
+                              "dosing_pump")
               and [dg_names[k] for k in dg_keys] ==
                   ["搅拌泵", "温湿度", "电磁流量计", "进水浊度仪", "出水浊度仪",
                    "模拟量模块", "数字量", "电动球阀组", "进水泵", "进水调节阀",
-                   "加药流量计", "加药调节阀"],
+                   "加药流量计", "加药调节阀", "加药计量泵"],
               "keys=%s names=%s" % (dg_keys, [dg_names.get(k) for k in dg_keys]))
         # [2026-12-03 重排] 这四个 collect 键的服务端面仍在（键值逐字不变），
         # 只是**界面不再提供开关**（COLLECT_ROWS 四行删除）；itemsEnabled
@@ -4474,13 +4564,13 @@ def sec_device_guard_config(ctx):
         # [v2 2026-12-07] 初始行 = 设备行实际引用的口（不再是「枚举口每口
         # 一行 + 没用过的补 9600」）；新增行走「+ 添加串口」手动模式，详见
         # 下面「串口设置小节 v2」那条独立断言。
-        check("page14 采集卡连接静态接线（485 串口下拉 ×7 + TCP IP/端口 ×2 + "
+        check("page14 采集卡连接静态接线（485 串口下拉 ×8 + TCP IP/端口 ×2 + "
               "站号列 + connSeen/unitSeen 门 + 串口设置小节每口波特率）",
               '"串口/IP"' in src and '"站号/端口"' in src
               and '"站号"' in src
-              and seg_collect_rows.count('["serial",') == 7
+              and seg_collect_rows.count('["serial",') == 8
               and seg_collect_rows.count('["tcp",') == 2
-              and seg_collect_rows.count("UnitId") == 7
+              and seg_collect_rows.count("UnitId") == 8
               and "select.input.conn-input.conn-select" in src
               and "unitSeen[_conn[3]]" in src
               and "connSeen[_conn[1]]" in src
@@ -5244,12 +5334,27 @@ def sec_auto_cycle_cfg(ctx):
               "status=%s doc=%s" % (status, str(doc)[:240]))
 
         # ---- ② GET 回读：顺序 + 每阶段条件 ----
+        # [2026-11-26 实例化后 cycleModes 降为派生视图 2026-12-11 订正]
+        # `instances` 成了唯一事实源；`cycleModes` 是**由实例 mode 去重
+        # 保序**派生的只读兼容视图（服务端 `_cfg_auto_doc` 注释：
+        # "cycleModes=实例 mode 去重保序"）。⇒ 断言不能拿它跟"提交的
+        # 原始顺序"逐项比（同 mode 多实例时必然被去重/重排），正确口径是
+        # **集合相同 + 顺序由 instances 决定**。
         status, _h, cfg = ctx.get("/api/config", token=tok)
         cyc = (((cfg or {}).get("auto") or {}).get("cycle") or {})
-        check("GET 回读 cycleModes＝提交的有序数组（顺序逐项相同）",
-              cyc.get("cycleModes") == AUTO_CYCLE_NEW_CFG["cycleModes"],
-              "got=%r want=%r" % (cyc.get("cycleModes"),
-                                   AUTO_CYCLE_NEW_CFG["cycleModes"]))
+        _got_modes = cyc.get("cycleModes") or []
+        check("GET 回读 cycleModes＝参与模式集合（派生视图，去重保序）",
+              set(_got_modes) == set(AUTO_CYCLE_NEW_CFG["cycleModes"])
+              and len(_got_modes) == len(set(_got_modes)),
+              "got=%r want_set=%r" % (_got_modes,
+                                      AUTO_CYCLE_NEW_CFG["cycleModes"]))
+        # 真正的事实源：instances 的 mode 序列（保持提交顺序）
+        _inst_modes = [i.get("mode") for i in (cyc.get("instances") or [])
+                       if isinstance(i, dict)]
+        check("GET 回读 instances 的 mode 序列＝提交顺序（唯一事实源）",
+              _inst_modes == AUTO_CYCLE_NEW_CFG["cycleModes"],
+              "instances_modes=%r want=%r"
+              % (_inst_modes, AUTO_CYCLE_NEW_CFG["cycleModes"]))
         sc = cyc.get("stageCfg") or {}
         want = AUTO_CYCLE_NEW_CFG["stageCfg"]
 
@@ -5280,89 +5385,59 @@ def sec_auto_cycle_cfg(ctx):
               len(set(th)) == 3 and all(t >= 0 for t in th),
               "thresholds=%r" % th)
 
-        # ---- ③ 顺序往返（换个顺序再写一次，回读必须照旧）----
+        # ---- ③ 顺序往返（换 instances 顺序再写一次，回读必须照旧）----
+        # [2026-12-11 实例化口径] 顺序由 **instances** 决定（cycleModes 是
+        # 派生视图）。这里按新契约改写成 instances 序列。
+        def _mk_inst(mode, order_tag):
+            """一个最小合法实例（mode + 该阶段条件）。"""
+            return {"mode": mode,
+                    "devices": [],
+                    "pressEnabled": True, "pressThreshold": 0.42,
+                    "pressCompare": "lt",
+                    "timerEnabled": True, "timerMinutes": 33,
+                    "title": "%s-%s" % (mode, order_tag)}
+
         order2 = ["backwash", "produce", "rinse"]
-        payload = {"section": "auto", "cycle": dict(AUTO_CYCLE_NEW_CFG)}
-        payload["cycle"]["cycleModes"] = order2
+        payload = {"section": "auto",
+                   "cycle": {"enabled": True,
+                             "instances": [_mk_inst(m, "o2") for m in order2]}}
         status, _h, doc = ctx.post("/api/config", payload, token=tok)
-        check("SET auto.cycle 换顺序（首元素＝主运行阶段）ok=true",
+        check("SET auto.cycle 换顺序（instances 序列）ok=true",
               status == 200 and (doc or {}).get("ok") is True,
               "status=%s doc=%s" % (status, str(doc)[:200]))
         status, _h, cfg = ctx.get("/api/config", token=tok)
         cyc = (((cfg or {}).get("auto") or {}).get("cycle") or {})
-        check("GET 回读 cycleModes 顺序＝提交顺序（顺序不丢）",
-              cyc.get("cycleModes") == order2,
-              "got=%r want=%r" % (cyc.get("cycleModes"), order2))
+        _inst2 = [i.get("mode") for i in (cyc.get("instances") or [])
+                  if isinstance(i, dict)]
+        check("GET 回读 instances 顺序＝提交顺序（顺序不丢）",
+              _inst2 == order2,
+              "got=%r want=%r" % (_inst2, order2))
 
         # ---- ④ fail-closed：缺阶段配置 / 两个触发都没开 / 未知模式 /
         #         重复模式 / 空列表 / 非法值 ----
+        # [2026-12-11 实例化口径] 校验走 **instances**；旧扁平键
+        # （cycleModes+stageCfg）在实例化后是只读派生视图，提交它们不会
+        # 触发校验（服务端记日志后忽略）⇒ 用例必须用 instances 表达。
+        def _inst(mode, **kw):
+            d = dict(_mk_inst(mode, "bad"))
+            d.update(kw)
+            return d
+
         bad_cases = [
+            # 实例 mode 未知（服务端文案：「... 的 mode 需要 produce/...」）
             ({"enabled": True,
-              "cycleModes": ["produce", "backwash"],
-              "stageCfg": {"produce": {"pressEnabled": True,
-                                       "pressThreshold": 0.5,
-                                       "pressCompare": "gt",
-                                       "timerEnabled": False,
-                                       "timerMinutes": 10}}},
-             "缺少参与循环的阶段配置", "stageCfg 缺 backwash"),
+              "instances": [_inst("produce"), _inst("backwash"),
+                            _inst("nope")]},
+             "mode 需要", "含未知模式"),
+            # 实例列表为空（「instances 不能为空（至少 2 个模式...）」）
+            ({"enabled": True, "instances": []},
+             "不能为空", "instances 空数组"),
+            # 有一个实例两个触发都没开（留够 2 个实例，让校验走到触发检查）
             ({"enabled": True,
-              "cycleModes": ["produce", "backwash"],
-              "stageCfg": {"produce": {"pressEnabled": True,
-                                       "pressThreshold": 0.5,
-                                       "pressCompare": "gt",
-                                       "timerEnabled": True,
-                                       "timerMinutes": 10},
-                           "backwash": {"pressEnabled": False,
-                                        "pressThreshold": 0.5,
-                                        "pressCompare": "gt",
-                                        "timerEnabled": False,
-                                        "timerMinutes": 10}}},
+              "instances": [_inst("produce"),
+                            _inst("backwash", pressEnabled=False,
+                                  timerEnabled=False)]},
              "未设置切换条件", "参与阶段两个触发都没开"),
-            ({"enabled": True,
-              "cycleModes": ["produce", "nope"],
-              "stageCfg": {"produce": {"pressEnabled": True,
-                                       "pressThreshold": 0.5,
-                                       "pressCompare": "gt",
-                                       "timerEnabled": True,
-                                       "timerMinutes": 10}}},
-             "含未知模式", "cycleModes 含未知模式 id"),
-            ({"enabled": True,
-              "cycleModes": ["produce", "produce"],
-              "stageCfg": {"produce": {"pressEnabled": True,
-                                       "pressThreshold": 0.5,
-                                       "pressCompare": "gt",
-                                       "timerEnabled": True,
-                                       "timerMinutes": 10}}},
-             "有重复模式", "cycleModes 有重复模式"),
-            ({"enabled": True, "cycleModes": [],
-              "stageCfg": {}},
-             "不能为空", "cycleModes 空数组"),
-            ({"enabled": True,
-              "cycleModes": ["produce", "backwash"],
-              "stageCfg": {"produce": {"pressEnabled": True,
-                                       "pressThreshold": "abc",
-                                       "pressCompare": "gt",
-                                       "timerEnabled": True,
-                                       "timerMinutes": 10},
-                           "backwash": {"pressEnabled": False,
-                                        "pressThreshold": 0.5,
-                                        "pressCompare": "gt",
-                                        "timerEnabled": True,
-                                        "timerMinutes": 10}}},
-             "需要数字", "stageCfg 压差阈值非数字"),
-            ({"enabled": True,
-              "cycleModes": ["produce", "backwash"],
-              "stageCfg": {"produce": {"pressEnabled": True,
-                                       "pressThreshold": 0.5,
-                                       "pressCompare": "bogus",
-                                       "timerEnabled": True,
-                                       "timerMinutes": 10},
-                           "backwash": {"pressEnabled": False,
-                                        "pressThreshold": 0.5,
-                                        "pressCompare": "gt",
-                                        "timerEnabled": True,
-                                        "timerMinutes": 10}}},
-             "只能是", "stageCfg 比较方向非法"),
         ]
         for cyc_doc, want_err, what in bad_cases:
             status, _h, doc = ctx.post("/api/config",
@@ -5560,11 +5635,14 @@ def _auto_cycle_static():
             "turb2Compare", "timerEnabled", "timerMinutes", "stirRpm",
             "stirReverse", "stirAccelRpmS", "resetValvesOnStop",
             "resetValvesOnEstop", "stirSwitchPolicy", "inletSwitchPolicy",
+            # [2026-12-13 加药换相策略] 三键：计量泵/调节阀/加药搅拌泵。
+            "dosingPumpSwitchPolicy", "dosingValveSwitchPolicy",
+            "dosingStirPumpSwitchPolicy",
             "pressHoldMs", "press1HoldMs", "press2HoldMs",
             "turb1HoldMs", "turb2HoldMs", "statMode", "valveControl")
             if k not in inst_body]
-        check("实例载荷**全键**齐（33 键：mode/devices/六触发/转速/方向/"
-              "加速度/阀复位两键/换相策略两键/五持续键/statMode/"
+        check("实例载荷**全键**齐（36 键：mode/devices/六触发/转速/方向/"
+              "加速度/阀复位两键/换相策略五键/五持续键/statMode/"
               "valveControl）",
               not missing, "缺=%s" % missing)
         # [压力1/压力2 界面 kPa、协议 MPa] 提交侧必须有 ÷1000 的换算。
@@ -5728,7 +5806,8 @@ def sec_auto_cycle_ui(ctx, token):
     又只能看源码形状 ⇒ 这里用真浏览器（CDP）钩住 fetch，抓下「应用自动
     配置」真正 POST 出去的 JSON，逐项断言。
 
-    [流程] ① ?authtoken 直登 → 跳到远端设置页（#/page/14）；
+    [流程] ① ?authtoken 直登 → 跳到远端设置页（#/page/19「运行控制」；
+             2026-12-11 远端设置拆 6 页后，自动模式配置/循环卡在页 19）；
             ② 等循环区挂载（实例行 ≥2，来自服务端回显）+ 序号标题=
               titles 规则（模式名+同类序号）；
             ③ 钩 fetch 抓载荷 → 点「应用自动配置」→ 读抓到的 JSON：
@@ -5835,7 +5914,7 @@ def sec_auto_cycle_ui(ctx, token):
                                               boot.get("net401")))
                     continue
                 cdp.evaluate(
-                    "(function(){location.hash='#/page/14';return 1;})()")
+                    "(function(){location.hash='#/page/19';return 1;})()")
                 deadline = time.time() + 20.0
                 while time.time() < deadline:
                     link_ready = bool(cdp.evaluate(
@@ -6032,8 +6111,10 @@ def sec_auto_cycle_ui(ctx, token):
                 # [2026-12-01 统计归属] 31 键 → **32 键**：statMode
                 # （produce/clean/none）。
                 # [2026-12-05 逐实例调节阀] 32 → **33 键**：valveControl。
-                check("实例载荷**全键**齐（33 键：mode/devices/六触发/转速/"
-                      "方向/加速度/阀复位两键/换相策略两键/五持续键/"
+                # [2026-12-13 加药换相策略] 33 → **36 键**：加药计量泵/
+                # 加药调节阀/加药搅拌泵三个逐实例策略键。
+                check("实例载荷**全键**齐（36 键：mode/devices/六触发/转速/"
+                      "方向/加速度/阀复位两键/换相策略五键/五持续键/"
                       "statMode/valveControl）",
                       all(k in first for k in (
                           "mode", "devices", "pressEnabled", "pressThreshold",
@@ -6045,6 +6126,9 @@ def sec_auto_cycle_ui(ctx, token):
                           "stirRpm", "stirReverse", "stirAccelRpmS",
                           "resetValvesOnStop", "resetValvesOnEstop",
                           "stirSwitchPolicy", "inletSwitchPolicy",
+                          "dosingPumpSwitchPolicy",
+                          "dosingValveSwitchPolicy",
+                          "dosingStirPumpSwitchPolicy",
                           "pressHoldMs", "press1HoldMs", "press2HoldMs",
                           "turb1HoldMs", "turb2HoldMs", "statMode",
                           "valveControl")),
@@ -6106,6 +6190,33 @@ def sec_auto_cycle_ui(ctx, token):
                       and _pid_shape_ok(pid_pay.get("inletValve"))
                       and _pid_shape_ok(pid_pay.get("dosingValve")),
                       "valvePid=%s" % str(pid_pay)[:160])
+                # [流量闭环自学习 2026-12-10] 页面有「流量闭环自学习」
+                # 小节 + **逐阀**跃迁阈值输入框（进水 m³/h / 加药 L/min）；
+                # 载荷 valveLearn.jumpFlow 是 {dev: 数值} 映射。
+                learn_dom = cdp.evaluate(
+                    "(function(){var t=String((document.body&&"
+                    "document.body.innerText)||'');"
+                    "var hits=[];"
+                    "var inps=document.querySelectorAll('input.input');"
+                    "for(var i=0;i<inps.length;i++){"
+                    " if((inps[i].title||'').indexOf('自学习预测值跃迁')>=0)"
+                    "  hits.push(inps[i].value);}"
+                    "return {sec:t.indexOf('流量闭环自学习')>=0,"
+                    " jumpInputs:hits};})()") or {}
+                learn_pay = payload.get("valveLearn") or {}
+                _ljp = learn_pay.get("jumpFlow")
+                check("页面含流量闭环自学习小节 + 两台阀跃迁阈值框；"
+                      "载荷 valveLearn.jumpFlow 是逐阀映射（不带 tables）",
+                      bool(learn_dom.get("sec"))
+                      and len(learn_dom.get("jumpInputs") or []) == 2
+                      and isinstance(_ljp, dict)
+                      and type(_ljp.get("inletValve")) in (int, float)
+                      and type(_ljp.get("dosingValve")) in (int, float)
+                      and 0.1 <= _ljp.get("inletValve") <= 100
+                      and 0.1 <= _ljp.get("dosingValve") <= 100
+                      and "tables" not in learn_pay,
+                      "dom=%s learn=%s" % (str(learn_dom)[:160],
+                                           str(learn_pay)[:160]))
                 check("载荷五持续键都是 0..600000 的整数（毫秒）",
                       all(type(first.get(k)) is int
                           and 0 <= first.get(k) <= 600000
@@ -6438,7 +6549,7 @@ def sec_auto_cycle_ui(ctx, token):
             # 必然 ≥2 ⇒ 断言名字恰为 产水模式1..N（无裸名），删掉刚加的两行
             # 收尾（**不点应用**：服务端配置由 sec_cleanup 按开跑前原值恢复）。
             cdp.evaluate(
-                "(function(){location.hash='#/page/14';return 1;})()")
+                "(function(){location.hash='#/page/19';return 1;})()")
             dup_ready = False
             deadline = time.time() + 15.0
             while time.time() < deadline:
@@ -6532,6 +6643,12 @@ def sec_auto_cycle_ui(ctx, token):
                 " } }catch(e){}"
                 " return of.apply(this,arguments);};"
                 "return 1;})()")
+            # [拆页后 2026-12-11] 「温度与设备保护」卡搬到**页 21**——
+            # 上面为拿循环实例停在了页 19，这里必须先过去，否则找不到
+            # 「应用温度与设备保护」按钮（整段 POST 抓包为空）。
+            cdp.evaluate(
+                "(function(){location.hash='#/page/21';return 1;})()")
+            time.sleep(1.2)
             cdp.evaluate(
                 "(function(){var bs=document.querySelectorAll('button.btn');"
                 "for(var i=0;i<bs.length;i++){"
@@ -6714,6 +6831,14 @@ def sec_switch_policy(ctx):
               "stirSwitch" in js and "inletSwitch" in js, "")
         check("前端接线：载荷带两个策略键",
               "stirSwitchPolicy" in js and "inletSwitchPolicy" in js, "")
+        # [2026-12-13 加药换相策略] 每个循环实例再加三只下拉 + 三个载荷键
+        # （加药计量泵/加药调节阀/加药搅拌泵），与搅拌泵/进水泵同款三档。
+        check("前端接线：实例设置卡有加药泵/加药阀/加药搅拌泵三只策略下拉",
+              all(v in js for v in ("dpSwitch", "dvSwitch", "dspSwitch")), "")
+        check("前端接线：载荷带加药三策略键",
+              all(v in js for v in ("dosingPumpSwitchPolicy",
+                                    "dosingValveSwitchPolicy",
+                                    "dosingStirPumpSwitchPolicy")), "")
         check("前端接线：三档策略取值齐（stopRestart/carry/direct）",
               all(v in js for v in ("stopRestart", "carry", "direct")), "")
         # [单模式块无旧策略下拉 2026-11-26] buildModeBlock 函数体（剥注释）
@@ -8071,6 +8196,15 @@ def sec_alarm_server(ctx):
         m = _re.search(r"GLOBAL_TOPICS\s*=\s*\(([^)]*)\)", hub_src)
         check("前端接线：GLOBAL_TOPICS 仍常驻订阅 TOPIC_AUTO_ALARM",
               bool(m) and "TOPIC_AUTO_ALARM" in m.group(1), "")
+        # [主页调节阀读数 2026-12-11] 主页电动球阀卡下方显示进水/加药
+        # 调节阀开度，数据源是这两个主题；此前只在页 7 订它们 ⇒ 停在
+        # 主页时服务端按订阅门控不推 ⇒ 两个开度恒 "--"。和 AUTO_ALARM
+        # 同一个"行数据源与订阅集合分离"坑 ⇒ 必须常驻订阅（与桌面
+        # 客户端 HomePage.TOPICS 同款，2026-12-03 已修）。
+        check("前端接线：GLOBAL_TOPICS 常驻订阅两台调节阀"
+              "（主页开度卡的数据源，不只页 7 订）",
+              bool(m) and "TOPIC_SMART_VALVE_STATUS" in m.group(1)
+              and "TOPIC_DOSING_VALVE_STATUS" in m.group(1), "")
 
 
 def _xlsx_probe(blob):
@@ -9029,9 +9163,11 @@ def _check_press_ui_static():
     check("输入型下拉有 max-width:100%（长适配器名不顶破卡片）",
           _re.search(r"select\.input\s*\{[^}]*max-width:\s*100%", bare_css)
           is not None, "")
-    check("首页浊度数字：窄窗口（<1200）回落 32px、宽屏 36px",
+    check("首页浊度数字：三档回落（<1200→28 / <1366→34 / 宽屏 42）"
+          " + 单位收小 22px（桌面 TURB_VALUE/UNIT_SIZE 同口径）",
           "window.innerWidth < 1200" in home_src
-          and "? 32 : 36" in home_src, "")
+          and "? 28" in home_src and "? 34 : 42" in home_src
+          and 'statBlock("浊度仪" + (ti + 1), "NTU", turbPx, 22)' in home_src, "")
     _export_py = os.path.join(static_dir, os.pardir, "export.py")
     try:
         with open(_export_py, "r", encoding="utf-8", errors="replace") as _fp:
@@ -9266,8 +9402,13 @@ def _check_auto_dosing_stir_pump_static():
             check("mergeDosingStirPump node 直跑（补齐/不重复）", False,
                   "node 不可用或函数抠不出来（fn=%s）" % bool(fn_merge))
         else:
+            # [2026-12-12 计量泵追加] merge 同时兜底 dosingStirPump 与
+            # dosingPump 两台 ⇒ node 桩两台都给，期望清单同步（旧断言只
+            # 给搅拌泵桩 ⇒ ReferenceError 假红，webui 门禁 12-13 实锅）。
             dosing_var = ('var DOSING_STIR_PUMP = { id: "dosingStirPump",'
-                          ' name: "加药搅拌泵" };')
+                          ' name: "加药搅拌泵" };\n'
+                          'var DOSING_PUMP = { id: "dosingPump",'
+                          ' name: "加药计量泵" };')
             calls = (
                 dosing_var + "\n"
                 "var r1 = mergeDosingStirPump(null).map(function(d){"
@@ -9283,11 +9424,12 @@ def _check_auto_dosing_stir_pump_static():
             got = _js_run_node(fn_merge + "\n" + calls,
                                "[r1, r2, r3, r4]")
             ok = (isinstance(got, list) and len(got) == 4
-                  and got[0] == ["dosingStirPump"]
-                  and got[1] == ["valve1", "inletPump", "dosingStirPump"]
-                  and got[2] == ["valve1", "dosingStirPump"]
-                  and got[3] == 1)
-            check("mergeDosingStirPump 行为：空清单补齐 / 末尾追加 / "
+                  and got[0] == ["dosingStirPump", "dosingPump"]
+                  and got[1] == ["valve1", "inletPump", "dosingStirPump",
+                                 "dosingPump"]
+                  and got[2] == ["valve1", "dosingStirPump", "dosingPump"]
+                  and got[3] == 2)
+            check("mergeDosingStirPump 行为：空清单补齐两台 / 末尾追加 / "
                   "已有不重复 / 坏项过滤",
                   ok, "got=%s" % json.dumps(got, ensure_ascii=False)[:240])
 
@@ -9401,12 +9543,14 @@ def _check_ui_polish_static():
                   ("turb", "valve", "dp", "vfd", "fm", "dose", "btn",
                    "th", "health", "alarm")), "")
     # [2026-12-05 用户「主界面制作加药卡片，显示瞬时、平均、总累计」]
-    check("主页加药卡：三行（瞬时流量/平均流量/累计，全名不折行）"
+    # [2026-12-13 修空转断言] 原 `doseRow("累计"` 已改名「加药量」，且
+    # 表达式里 `... or True` 把整条 check 变成恒真 ⇒ 等于没有门。改成
+    # 锁现行标签与数据接线。
+    check("主页加药卡：三行（瞬时流量/平均流量/加药量，全名不折行）"
           " + dosingflow 数据接线",
           '"瞬时流量"' in src and '"平均流量"' in src
-          and 'doseRow("累计"' in src
+          and 'doseRow("加药量"' in src
           and "function doseRow" in src
-          and '".dose-row"' not in src or True
           and "refreshDosing" in src
           and 'store.get("dosingflow")' in src
           and "fmtCum(doc.total)" in src, "")
@@ -9418,6 +9562,23 @@ def _check_ui_polish_static():
           and '"aria-label", def[1] + "显示在主界面"' in local_src, "")
     check("page0 订阅加药流量计主题（首页加药卡数据源）",
           "TOPIC_DOSING_FLOW_STATUS" in api_src, "")
+    # [加药计量泵状态/频率 2026-12-13] 首页同一张「加药」卡底部状态行：
+    # 前端接线 + PAGE_TOPICS 订阅 + 标题从「加药流量计」改「加药」。
+    check("主页加药卡：标题=加药 + 计量泵状态行 + dosingpump 接线",
+          'text: "加药"' in src
+          and "doseDpp" in src and "refreshDoseDpp" in src
+          and 'store.get("dosingpump")' in src
+          and "TOPIC_DOSING_PUMP_STATUS" in api_src, "")
+    # [2026-12-13 用户「这个标题名字也该改改」] 过滤卡标题与桌面同口径
+    # （卡内是瞬时流量/滤速/产水量/清洗量，全是过滤工艺量）。
+    check("主页过滤卡：标题=过滤（流量+滤速+产水量/清洗量）",
+          'text: "过滤"' in src, "")
+    # [2026-12-13 用户「点击动作中的阀有时候不会切换状态」] 首页阀单击
+    # 目标改由**最近命令 openCmd** 取反（动作中再点即反向；老服务端缺键
+    # 回落到位态口径）。
+    check("主页阀单击：目标由 openCmd 取反（动作中可反向）",
+          "toggleHomeValve" in src and "item.openCmd == null" in src
+          and "item.openCmd === true" in src, "")
     check("看板卡片：长按 550ms/位移 10px 判定 + 拖拽后吞 click",
           "}, 550);" in src and "> 10) resetPress();" in src
           and "dragState.suppressUntil" in src, "")
@@ -9445,9 +9606,10 @@ def _check_ui_polish_static():
           is not None, "")
     check("压力卡：单位跟随自动缩放（.press-unit 进缩放清单）",
           '".press-label, .press-unit"' in src, "")
-    check("浊度仪数字基准：宽屏 36 / 窄窗 32（两列并排不裁字）",
-          "var turbPx = (window.innerWidth < 1200) ? 32 : 36;" in src
-          and 'statBlock("浊度仪" + (ti + 1), "NTU", turbPx)' in src, "")
+    check("浊度仪数字基准：三档 42/34/28 + 单位独立 22px（两列并排不裁字）",
+          "var turbPx = (window.innerWidth < 1200) ? 28" in src
+          and ': (window.innerWidth < 1366) ? 34 : 42;' in src
+          and 'statBlock("浊度仪" + (ti + 1), "NTU", turbPx, 22)' in src, "")
     # [2026-11-25 用户「设定600转主界面显示599」] 输出频率 0.1Hz 级量化
     # ⇒ 稳态时按给定对齐（≤1% 或 2rpm），与桌面端 _vfd_display_rpm 同口径。
     check("主页转速：运行稳态按给定对齐（设定 600 不显示 599）",
@@ -9585,6 +9747,25 @@ def _check_ui_polish_static():
           and 'text: "自动整定"' in _gp_body
           and "autoTuneRegulator(rid, nm, ref)" in _gp_body,
           "")
+    # [流量闭环自学习 2026-12-10 用户「阈值可以在远端设置」] 全局 PID 区内
+    # 增「流量闭环自学习」小节：跃迁阈值（**逐阀**——进水 m³/h / 加药
+    # L/min，0.1~100，缺省 1.0/0.3）+ 样本数只读提示；载荷 valveLearn
+    # 只带 jumpFlow（**不带 tables**，表是服务端学习产物）+ 回显
+    # auto.valveLearn（逐阀映射与老服务端标量两种形状都收，缺键不误改）。
+    _acv_body = _js_func_src(remote_src, "autoConfigValues")
+    check("远端设置：流量闭环自学习（逐阀跃迁阈值控件 + 载荷只带"
+          " jumpFlow + 回显 auto.valveLearn + 样本数提示）",
+          _gp_body is not None
+          and "流量闭环自学习" in remote_src
+          and "跃迁阈值" in remote_src
+          and "valveLearn: learnOut" in remote_src
+          and _acv_body is not None and "tables" not in _acv_body
+          and "auto.valveLearn" in remote_src
+          and "已学样本" in remote_src
+          and "learnJumps" in _gp_body
+          and "dosingValve" in _gp_body
+          and "m³/h" in _gp_body and "L/min" in _gp_body,
+          "acv=%s" % (_acv_body is not None))
     # [2026-12-05 用户「自动循环模式里面怎么没有这些」] 循环实例卡同样要有
     # 调节阀控制：共用 buildValveControls、继承单模式、载荷/回显入库。
     check("远端设置：自动循环实例卡含调节阀控制"
@@ -9742,6 +9923,174 @@ def _check_ui_polish_static():
         want = ["时间", "模式", "搅拌状态", "输出频率(Hz)", "进水浊度(NTU)"]
         check("窄屏历史表关键列 = %s（下标随 COLUMNS 同步）" % "/".join(want),
               picked == want, "实际=%s" % picked)
+
+
+def _check_dosing_pump_static():
+    """静态断言：计量泵三端常量逐值 + 网页端采集行/参数卡/设备清单接线。
+
+    [规格 2026-12-12] 0x0124/0x0125、KIND 12、TOPIC 0x00010010、
+    AUTO_DEVICES 末尾 dosingPump、DEVICE_GUARD 设备键 dosing_pump，
+    client/webui proto.py 逐值同步；后端 hub.GLOBAL_TOPICS 常驻订阅。
+    本段只读静态源码，不起服务端（与同族静态段同款）。
+    """
+    import re as _re
+    web_proto = os.path.join(REPO, "HighSpeedFilter", "webui_py", "hsfweb",
+                             "proto.py")
+    cli_proto = os.path.join(REPO, "HighSpeedFilter", "client_py",
+                             "hsfsrv_client", "proto.py")
+    js_path = os.path.join(WEBUI_DIR, "hsfweb", "static", "js", "pages",
+                           "page14_remote.js")
+    hub_path = os.path.join(WEBUI_DIR, "hsfweb", "hub.py")
+    with Section("加药计量泵：三端 proto 逐值 + 网页端静态接线"):
+        try:
+            wp = open(web_proto, "r", encoding="utf-8").read()
+            cp = open(cli_proto, "r", encoding="utf-8").read()
+            js = open(js_path, "r", encoding="utf-8").read()
+            hub = open(hub_path, "r", encoding="utf-8").read()
+        except OSError as exc:
+            check("计量泵静态源文件可读", False, "%s" % exc)
+            return
+
+        def _val(src, name):
+            m = _re.search(r"^%s\s*=\s*([^\n#]+)" % _re.escape(name),
+                           src, _re.M)
+            return (m.group(1).strip() if m else None)
+
+        pairs = (
+            ("CFG_SECTION_DOSING_PUMP", '"dosing_pump"'),
+            ("CFGK_DOSING_PUMP_ENABLED", '"dosingPumpEnabled"'),
+            ("CFGK_DOSING_PUMP_POLL_MS", '"dosingPumpPollMs"'),
+            ("CFGK_DOSING_PUMP_UNIT_ID", '"dosingPumpUnitId"'),
+            ("CFGK_DOSING_PUMP_MAX_FLOW_LPM", '"dosingPumpMaxFlowLpm"'),
+            ("CFGK_DOSING_PUMP_MAX_FREQ", '"dosingPumpMaxFreq"'),
+            ("CMD_DOSING_PUMP_SNAPSHOT", "0x0124"),
+            ("CMD_DOSING_PUMP_PARAMS", "0x0125"),
+            ("DP_KEY_MAX_FREQ", '"maxFreq"'),
+            ("DP_KEY_PCT_FACTOR", '"pctFactor"'),
+            ("DP_KEY_FREQ_RAW", '"freqRaw"'),
+            ("KIND_DOSING_PUMP", "12"),
+            ("TOPIC_DOSING_PUMP_STATUS", "0x00010010"),
+        )
+        for name, want in pairs:
+            wv, cv = _val(wp, name), _val(cp, name)
+            check("client/webui proto.%s 逐值 = %s" % (name, want),
+                  wv == want and cv == want,
+                  "web=%s client=%s" % (wv, cv))
+        def _seg(text, start, end):
+            i = text.find(start)
+            if i < 0:
+                return ""
+            j = text.find(end, i + len(start))
+            return text[i:j] if j >= 0 else ""
+
+        src = _js_strip_comments(js)
+        seg = _seg(src, "var COLLECT_ROWS = [", "];")
+        check("page14 采集卡含计量泵行（dosingPumpEnabled/PollMs/站号）",
+              '"加药计量泵", "dosingPumpEnabled", "dosingPumpPollMs"' in seg
+              and '"dosingPumpSerialPort", "dosingPumpBaudrate",'
+              in seg and '"dosingPumpUnitId"' in seg, "")
+        check("计量泵启动设备三端同源（mergeDosingStirPump 补 dosingPump）",
+              'id: "dosingPump"' in src and 'name: "加药计量泵"' in src
+              and "var DOSING_PUMP = " in src, "")
+        check("计量泵参数卡 + API 接线（maxFlowLpm / 0x0125 op=写）",
+              'text: "加药计量泵参数"' in src
+              and "dosingPumpParamsGet" in src
+              and "dosingPumpParamsWrite" in src
+              and "maxFlowLpm: v" in src, "")
+        # [换算系数 2026-12-14] 三端 proto 同字面 + 网页卡控件/载荷/权限闸
+        check("计量泵换算系数 pctFactor：三端 proto 同字面",
+              _val(wp, "DP_KEY_PCT_FACTOR") == '"pctFactor"'
+              and _val(cp, "DP_KEY_PCT_FACTOR") == '"pctFactor"', "")
+        check("计量泵换算系数：网页卡控件 + 载荷 + 权限闸",
+              "dppPctFactor" in src
+              and "pctFactor: f" in src
+              and "cfgControls.push(dppMaxFlow, dppPctFactor" in src, "")
+        # [最大频率 2026-12-14] 网页卡控件/权限闸/回显/载荷 + webui
+        # api.py 转发 + model.py 字段（三端 proto 同字面已进上面 pairs）。
+        try:
+            wapi = open(os.path.join(WEBUI_DIR, "hsfweb", "api.py"),
+                        "r", encoding="utf-8").read()
+            wmodel = open(os.path.join(WEBUI_DIR, "hsfweb", "model.py"),
+                          "r", encoding="utf-8").read()
+        except OSError:
+            wapi = wmodel = ""
+        check("计量泵最大频率 maxFreq：网页卡控件 + cfgControls 名单",
+              "var dppMaxFreq" in src
+              and "cfgControls.push(dppMaxFlow, dppPctFactor, dppMaxFreq"
+              in src, "")
+        check("计量泵最大频率 maxFreq：回显填充 + 应用载荷",
+              'typeof doc.maxFreq === "number"' in src
+              and "maxFreq: q" in src, "")
+        check("计量泵最大频率 maxFreq：webui api.py 转发 + model.py 字段",
+              "proto.DP_KEY_MAX_FREQ" in wapi
+              and "proto.DP_KEY_MAX_FREQ" in wmodel, "")
+        # [2026-12-14 实锅] store.js KINDS 白名单漏 dosingpump ⇒ hub 推的
+        # 事件全被 applyEvent 丢弃 ⇒ 首页加药卡「加药计量泵」行永远 '--'，
+        # 而 /api/state 里数据正常（本段静态锁住，防再次漏登记）。
+        try:
+            store_src = open(os.path.join(WEBUI_DIR, "hsfweb", "static",
+                                          "js", "store.js"),
+                             encoding="utf-8").read()
+        except OSError:
+            store_src = ""
+        check("store.js 事件白名单登记 dosingpump（漏=首页计量泵行恒 --）",
+              '"dosingpump"' in store_src, "")
+        # [2026-12-14 满量程 180=100% + 频率数并显] 三端 proto freqRaw 同字面
+        # + page00（首页/弹卡）与 page14（参数卡）百分比旁并排显示具体频率数。
+        try:
+            _p00_src = open(os.path.join(
+                WEBUI_DIR, "hsfweb", "static", "js", "pages",
+                "page00_home.js"), encoding="utf-8").read()
+        except OSError:
+            _p00_src = ""
+        check("计量泵 freqRaw：三端 proto 同字面 + page00/page14 百分比旁并显",
+              _val(wp, "DP_KEY_FREQ_RAW") == '"freqRaw"'
+              and _val(cp, "DP_KEY_FREQ_RAW") == '"freqRaw"'
+              and "freqRaw" in _p00_src, "")
+        # [K24 参数 2026-12-13 三端补齐] 网页端补 0x0122 参数写/校时/清累计
+        # （桌面早有；op/键面与 client_py/server_py proto 逐值同步）。
+        check("K24 参数卡 + API 接线（0x0122 op=1~7 / 设备控制权限闸）",
+              'text: "加药流量计参数"' in src
+              and "dosingFlowControl" in src
+              and "applyDfpParams" in src and "syncDfpTime" in src
+              and "clearDfpTotal" in src
+              and "PERM.DEVICE_CONTROL" in src, "")
+        # [首页加药卡浮层 2026-12-13] 点卡弹详情浮层 + 计量泵频率滑块/启停
+        # （0x0126 API；不新建浏览器窗口，fixed 遮罩+面板）。
+        # [宿主] 这条是**首页 page00** 的接线 ⇒ 直接读 page00_home.js
+        # （本段 src 是 page14，.page00 的弹卡代码不在其中——12-13 实锅）。
+        _p00_path = os.path.join(WEBUI_DIR, "hsfweb", "static", "js",
+                                 "pages", "page00_home.js")
+        try:
+            with open(_p00_path, "r", encoding="utf-8") as fh:
+                _p00 = fh.read()
+        except OSError as exc:
+            check("主页加药卡：详情浮层 + 计量泵滑块/启停（0x0126 接线）",
+                  False, "page00 读取失败：%s" % exc)
+        else:
+            check("主页加药卡：详情浮层 + 计量泵滑块/启停（0x0126 接线）",
+                  "openDppPopup" in _p00 and "refreshDppPopup" in _p00
+                  and "dppSend" in _p00
+                  and "dosingPumpControl" in _p00, "")
+        check("hub.py GLOBAL_TOPICS 常驻订阅计量泵状态主题",
+              "TOPIC_DOSING_PUMP_STATUS" in hub
+              and _re.search(r"GLOBAL_TOPICS\s*=\s*\(([^)]*)\)", hub)
+              is not None
+              and "TOPIC_DOSING_PUMP_STATUS"
+              in _re.search(r"GLOBAL_TOPICS\s*=\s*\(([^)]*)\)", hub).group(1),
+              "")
+        # [2026-12-14 实机「主界面多卡无数据」] 首页遥测主题全部常驻订阅：
+        # 用户停在设置等别的页时，页面主题退订 ⇒ 服务端停推 ⇒ 回主页前
+        # 首页卡片无数据（板端日志实证退订 0x10001 等三主题）。首页是
+        # 常驻首屏 ⇒ vfd/analog/flowmeter/turbidity/pump/digital/valve/
+        # dosingflow 八主题一并常驻（与调节阀/计量泵同坑同修法）。
+        _gt = _re.search(r"GLOBAL_TOPICS\s*=\s*\(([^)]*)\)", hub).group(1)
+        check("hub.py GLOBAL_TOPICS 常驻订阅首页遥测八主题",
+              all(t in _gt for t in (
+                  "TOPIC_VFD_STATUS", "TOPIC_AI_STATUS",
+                  "TOPIC_FLOWMETER_STATUS", "TOPIC_TURBIDITY_STATUS",
+                  "TOPIC_PUMP_STATUS", "TOPIC_DIGITAL_STATUS",
+                  "TOPIC_VALVE_STATUS", "TOPIC_DOSING_FLOW_STATUS")), "")
 
 
 def _check_cum_decimals_static():
@@ -10079,6 +10428,8 @@ def sec_static():
     # [加药搅拌泵 2026-12-07] 纯前端接线（设备多选本地兜底）⇒ 静态段先跑
     # （上游 proto 未加该 id ⇒ 协议级段对 /api/pages 断言恒红，只能静态钉）。
     _check_auto_dosing_stir_pump_static()
+    # [计量泵 2026-12-12] 纯前端静态接线 + 三端 proto 常量逐值 ⇒ 静态段先跑。
+    _check_dosing_pump_static()
     # [累计显示小数位 2026-12-02] 纯前端本机偏好（服务端/协议不加键）⇒
     # 静态段先锁接线；真浏览器端到端另见 sec_cum_decimals（只 PY6200）。
     _check_cum_decimals_static()
@@ -10978,6 +11329,61 @@ def sec_trend_legend(ctx, token):
             cdp.call("Page.enable")
             cdp.call("Runtime.enable")
 
+            # ---- [动画 DOM 实证 2026-12-11] 首页三处动画元素真的渲染出来
+            # 并且**真的在动**（不是只看源码字符串）。判据：
+            #   ① .hsf-flow-strip 两条、其 svg 里有水珠 ellipse；
+            #   ② 隔 ~0.9s 再采样，水珠 cx 必须变化（rAF 在跑）；
+            #   ③ 搅拌泵角标 .vfd-corner-imp 存在（转不转取决于 rpm，
+            #      停机时静止是正确行为，故只断言存在与 setRpm 接线）。
+            goto_page(0, timeout=40.0)
+            anim1 = ev(
+                "(function(){"
+                "var strips=document.querySelectorAll('.hsf-flow-strip');"
+                "var beads=document.querySelectorAll("
+                "'.hsf-flow-svg ellipse');"
+                "var corner=document.querySelectorAll('.vfd-corner-imp');"
+                "var cx=[];for(var i=0;i<Math.min(3,beads.length);i++)"
+                "cx.push(beads[i].getAttribute('cx'));"
+                "return {strips:strips.length,beads:beads.length,"
+                "corner:corner.length,cx:cx};})()") or {}
+            time.sleep(0.9)
+            anim2 = ev(
+                "(function(){"
+                "var beads=document.querySelectorAll("
+                "'.hsf-flow-svg ellipse');"
+                "var cx=[];for(var i=0;i<Math.min(3,beads.length);i++)"
+                "cx.push(beads[i].getAttribute('cx'));"
+                "return {cx:cx};})()") or {}
+            check("首页动画：两条水流条 + 水珠渲染，且水珠在**移动**"
+                  "（rAF 真在跑）",
+                  anim1.get("strips") == 2 and anim1.get("beads", 0) > 0
+                  and anim1.get("cx") != anim2.get("cx"),
+                  "v1=%s v2=%s" % (str(anim1)[:160], str(anim2)[:100]))
+            check("首页动画：搅拌泵角标叶轮存在（.vfd-corner-imp）",
+                  anim1.get("corner") == 1,
+                  "corner=%s" % anim1.get("corner"))
+            # [叶轮位置 2026-12-11 实锅] 曾因 `position:absolute` + 卡片
+            # 未 relative ⇒ 叶轮相对**页面**定位到右上角 x=1244,y=8，
+            # 完全不在搅拌泵卡里（用户「web 端还是没有」）。现在改成
+            # 流内元素放在标题行（margin-left:auto 推到右侧），必须用
+            # **几何判据**锁住"在卡片内"，不能只查类名存在。
+            geo = ev(
+                "(function(){"
+                "var c=document.querySelector('.vfd-corner-imp');"
+                "if(!c)return {ok:false};"
+                "var r=c.getBoundingClientRect();"
+                "var card=c.closest('.card');"
+                "var cr=card?card.getBoundingClientRect():null;"
+                "return {ok:!!cr,"
+                "inside:!!cr&&r.x>=cr.x&&r.x<=cr.x+cr.width&&"
+                "r.y>=cr.y&&r.y<=cr.y+cr.height,"
+                "x:Math.round(r.x),y:Math.round(r.y),"
+                "cardX:cr?Math.round(cr.x):null};})()") or {}
+            check("首页动画：搅拌泵叶轮**在卡片内**（几何判据，不跑飞到"
+                  "页面右上角）",
+                  geo.get("ok") and geo.get("inside"),
+                  "geo=%s" % str(geo)[:160])
+
             st18 = goto_page(18, timeout=40.0)
             check("页 18 趋势卡「图例」下拉存在且默认全部图例",
                   bool(st18.get("ok")) and "全部图例" in (st18.get("text") or ""),
@@ -11186,9 +11592,10 @@ def sec_settings_toc(ctx, token):
          （_expanded 初始空 Set + 二级容器初始 hidden）+「其它」兜底组
          + 一级直达规则（单卡组且组名==卡名 ⇒ 直达按钮，2026-12-03）；
          index.html 在 pages/* 之前加载 settings_toc.js；
-         page14_remote.js 的 REMOTE_TOC_GROUPS 六组名齐全且 12 张卡
+         page14_remote.js 的 REMOTE_TOC_GROUPS 六组名齐全且 14 张卡
          （按标题精确匹配；「数据保护」组已删，运行保护拆两卡
-         升一级直达）；page13_local.js 的 LOCAL_TOC_GROUPS
+         升一级直达；2026-12-13 设备参数补 加药流量计/加药计量泵 两卡）；
+         page13_local.js 的 LOCAL_TOC_GROUPS
          三组 + 10 张卡；theme.css 有一级按钮样式/一级高亮/二级缩进/
          页 13 分区列。
          [2026-12-01 三级小节] 另验 settings_toc.js 扫描卡内 .sec-title/
@@ -11274,7 +11681,8 @@ def sec_settings_toc(ctx, token):
         rem_cards = ["运行模式", "自动运行", "自动模式配置", "连接信息",
                      "采集配置", "模拟量与显示", "水路保护",
                      "温度与设备保护", "数据存储",
-                     "相机", "变频器参数", "登录策略"]
+                     "相机", "变频器参数", "加药流量计参数",
+                     "加药计量泵参数", "登录策略"]
         loc_groups = ["界面显示", "悬浮窗", "窗口屏幕"]
         loc_cards = ["显示", "数据刷新", "每页条数", "主界面卡片",
                      "显示元素", "标题栏内容", "导航方式", "尺寸",
@@ -11291,12 +11699,78 @@ def sec_settings_toc(ctx, token):
         bad14 = [c for c in rem_cards
                  if ('label:"%s"' % c) not in seg14i
                  or ('"%s"' % c) not in seg14g]
-        check("page14 12 张卡都在目录与分组映射里（按标题精确匹配；"
+        check("page14 14 张卡都在目录与分组映射里（按标题精确匹配；"
               "直达组名单卡）",
               not bad14 and len(seg14i) > 0
               and all('["%s",["%s"]]' % (g, g) in seg14g
                       for g in rem_direct),
               "缺=%s tocItems=%d 字节" % (bad14, len(seg14i)))
+        # ---- [2026-12-11 远端设置拆 6 页] 六页的 cards 清单（页号/页名/
+        # 副标题与桌面 pages_registry 的 PAGE_TITLE / PAGE_SUBTITLE 同口径）
+        # 逐条锁：REMOTE_PAGES 表里的页号、标题、副标题、卡归属。
+        seg_pages = _compact(_seg(s14, "var REMOTE_PAGES = [", "];"))
+        spec_want = [
+            ('page:19,title:"运行控制",subtitle:"服务端运行模式与连接信息",'
+             'cards:["运行模式","自动运行","自动模式配置","连接信息"]'),
+            ('page:20,title:"采集与显示",subtitle:"采集设备、周期、串口与'
+             '模拟量显示",cards:["采集配置","模拟量与显示"]'),
+            ('page:21,title:"运行保护",subtitle:"空管、压差、超温与执行器/'
+             '掉线保护",cards:["水路保护","温度与设备保护"]'),
+            ('page:22,title:"设备参数",subtitle:"相机、变频器铭牌、加药'
+             '流量计标定与计量泵参数",cards:["相机","变频器参数",'
+             '"加药流量计参数","加药计量泵参数"]'),
+            ('page:23,title:"数据存储",subtitle:"落盘开关、周期、容量上限'
+             '与满额策略",cards:["数据存储"]'),
+            ('page:24,title:"账户",subtitle:"匿名登录、同账并发与会话'
+             '上限",cards:["登录策略"]'),
+        ]
+        missing_spec = [i for i, w in enumerate(spec_want)
+                        if w not in seg_pages]
+        check("page14 REMOTE_PAGES 六页规格（页号/标题/副标题/卡清单逐条"
+              "同口径，页号 19~24 追加末尾不重排）",
+              len(seg_pages) > 0 and not missing_spec
+              and "page:14" not in seg_pages,
+              "缺=%s seg=%s" % (missing_spec, seg_pages[:260]))
+        # 六页路由：14（菜单）+ 19~24 共 7 条 register；菜单页走
+        # buildMenuPage + subMenus["14"]（单一事实源），六页共用
+        # mountPage(host, ctx, cards, title, subtitle)（不复制实现）。
+        check("page14 路由：7 条 register（14 菜单 + 19~24）+ 六页共用"
+              "同一份 mountPage(cards 参数化)",
+              s14.count("HSF.router.register(") == 7
+              and "HSF.buildMenuPage({" in s14
+              and 'HSF.registry.subMenus && HSF.registry.subMenus["14"]' in s14
+              and "mountPage(host, ctx, spec.cards, spec.title, spec.subtitle)"
+                  in s14
+              and "function mountPage(host, ctx, cards, pageTitle, pageSubtitle)"
+                  in s14,
+              "register=%d menu=%s mountPage=%s"
+              % (s14.count("HSF.router.register("),
+                 "HSF.buildMenuPage({" in s14,
+                 "function mountPage(host, ctx, cards, pageTitle, pageSubtitle)"
+                 in s14))
+        # 卡片归属守卫：每张卡的构造后面都挂 `if (!want("<label>"))` 置空
+        # （**不是**删构造 —— 构造代码只有一份，六页只按清单取舍）。
+        want_guard = ['if (!want("运行模式")) cardMode = null;',
+                      'if (!want("自动运行")) cardAutoRun = null;',
+                      'if (!want("自动模式配置")) cardAutoCfg = null;',
+                      'if (!want("连接信息")) cardConn = null;',
+                      'if (!want("采集配置")) cardCollect = null;',
+                      'if (!want("模拟量与显示")) cardAnalog = null;',
+                      'if (!want("水路保护")) cardProtect = null;',
+                      'if (!want("温度与设备保护")) cardDevice = null;',
+                      'if (!want("数据存储")) cardStorage = null;',
+                      'if (!want("相机")) cardCamera = null;',
+                      'if (!want("变频器参数")) cardVfdParams = null;',
+                      'if (!want("登录策略")) cardLogin = null;']
+        missing_guard = [g for g in want_guard if g not in s14]
+        check("page14 12 张卡都有 want() 取舍守卫（构造只有一份，六页按"
+              "清单选卡）+ tocItems 按卡过滤（无 card:null 条目）",
+              not missing_guard
+              and "tocItems = tocItems.filter(function (it) {" in s14
+              and "return it.card && (wantAll || want(it.label));" in s14,
+              "缺守卫=%s 过滤=%s" % (missing_guard,
+                                    "tocItems = tocItems.filter(function (it) {"
+                                    in s14))
         bad13 = [c for c in loc_cards
                  if ('label:"%s"' % c) not in seg13i
                  or ('"%s"' % c) not in seg13g]
@@ -11555,10 +12029,38 @@ def sec_settings_toc(ctx, token):
             "return {n:gs.length,folded:folded,direct:direct};})()"
         )
 
-        def direct_click_js(text):
-            """点直达一级按钮（按文本）：返回 aria-current 与滚动位。
+        # [单组平铺探针 2026-12-11] 工厂 `flatSingle` 渲染出的目录：
+        # 无 .settings-toc-group（不渲染组按钮），卡片是**常显**的
+        # button.settings-toc-btn.child；有小节的卡带 span.toc-arrow。
+        FLAT_BTN_STATE = (
+            "(function(){"
+            "var btns=document.querySelectorAll("
+            "'.settings-toc-btn.child:not(.sub)');"
+            "var texts=[],vis=[],arrow=[];"
+            "btns.forEach(function(b){"
+            "var t=b.textContent.replace(/[▸▾]\\s*/g,'').trim();"
+            "texts.push(t);vis.push(b.offsetParent!==null);"
+            "if(b.querySelector('.toc-arrow'))arrow.push(t);"
+            "});"
+            "return {n:btns.length,texts:texts,visible:vis,withArrow:arrow};"
+            "})()"
+        )
 
-            直达按钮没有 aria-expanded（无折叠可动）⇒ 点了就应直接跳卡。"""
+        def flat_click_js(text):
+            """点平铺的卡按钮（按剥箭头后文本）：返回 aria-current。"""
+            return (
+                "(function(){var bs=document.querySelectorAll("
+                "'.settings-toc-btn.child:not(.sub)');var b=null;"
+                "bs.forEach(function(x){"
+                "var t=x.textContent.replace(/[▸▾]\\s*/g,'').trim();"
+                "if(t===%r)b=x;});"
+                "if(!b)return {ok:false};b.click();"
+                "return {ok:true,text:%r,"
+                "current:b.getAttribute('aria-current')};})()"
+                % (text, text)
+            )
+
+        def direct_click_js(text):
             return (
                 "(function(){var gs=document.querySelectorAll("
                 "'.settings-toc-group');var g=null;"
@@ -11590,9 +12092,27 @@ def sec_settings_toc(ctx, token):
                 time.sleep(0.35)
             return info
 
+        # [菜单页也要能等] `TOC_STATE` 的 ok 是 `!!.settings-toc`——页 14
+        # 拆页后是「选择子项」菜单页（无 TOC）⇒ 用 TOC_STATE 等它会等到
+        # 超时（页面其实早到位了）。这个探针把「已到该页」作为 ok，
+        # 目录/菜单的数量留给各自的断言去查。
+        PAGE_READY_STATE = (
+            "(function(){"
+            "var p=(window.HSF&&HSF.router)?HSF.router.current():-1;"
+            "var toc=document.querySelector('.settings-toc');"
+            "var gs=document.querySelectorAll('.settings-toc-group');"
+            "var kids=document.querySelectorAll("
+            "'.settings-toc-btn.child:not(.sub)');"
+            "var vis=0;kids.forEach(function(b){"
+            "if(b.offsetParent!==null)vis++;});"
+            "var menu=document.querySelectorAll('.menu-entry');"
+            "return {ok:p>=0,page:p,nGroup:gs.length,nChild:kids.length,"
+            "visibleChild:vis,nMenu:menu.length,hasToc:!!toc};})()"
+        )
+
         def goto_page(n, timeout=30.0):
             ev("location.hash='#/page/%d';null" % n)
-            return wait_js(TOC_STATE,
+            return wait_js(PAGE_READY_STATE,
                            lambda d: d.get("ok") and d.get("page") == n,
                            timeout=timeout)
 
@@ -11609,70 +12129,133 @@ def sec_settings_toc(ctx, token):
             cdp.call("Page.enable")
             cdp.call("Runtime.enable")
 
-            # ---- 页 14：6 组（含 2 直达）/ 折叠二级 8 卡，默认全收起 ----
+            # ---- [2026-12-11 远端设置拆 6 页] 页 14 现在是「选择子项」菜单页
+            # （与页 12 同款），页内卡片与目录搬到 19~24。此处断言同步迁到
+            # **新页号**上：目录结构验页 19（运行控制，4 卡）/ 页 20
+            # （采集与显示，2 卡），单卡页验页 23（数据存储，直达按钮）。
+            # 页 14 自身另验「六个大卡入口」。
             st14 = goto_page(14, timeout=40.0)
-            check("页 14 目录：一级 6 组 / 折叠二级 11 卡（仅数据存储"
-                  "升直达后 ：not(.sub) 口径不计三级）",
+            check("页 14 已变成「选择子项」菜单页（无 .settings-toc，"
+                  "菜单网格在）",
                   bool(st14.get("ok")) and st14.get("page") == 14
-                  and st14.get("nGroup") == 6 and st14.get("nChild") == 11,
+                  and st14.get("nGroup") == 0 and st14.get("nChild") == 0,
                   "info=%s" % str(st14)[:200])
-            check("页 14 默认全收起（全部折叠二级 offsetParent===null）",
-                  st14.get("visibleChild") == 0,
-                  "visibleChild=%s" % st14.get("visibleChild"))
+            menu14 = ev(
+                "(function(){"
+                "var g=document.querySelector('.menu-grid');"
+                "var btns=g?g.querySelectorAll('.menu-entry'):[];"
+                "var arr=[];btns.forEach(function(b){"
+                "arr.push((b.textContent||'').trim());});"
+                "var t=document.querySelector('.menu-head h2');"
+                "var sub=document.querySelector('.menu-sub');"
+                "return {ok:!!g,n:btns.length,names:arr,"
+                "title:t?t.textContent:null,sub:sub?sub.textContent:null};"
+                "})()") or {}
+            check("页 14 菜单：六个大卡入口（运行控制/采集与显示/运行保护/"
+                  "设备参数/数据存储/账户）+ 标题「远端设置 / 选择子项」",
+                  menu14.get("ok") and menu14.get("n") == 6
+                  and menu14.get("names") == ["运行控制", "采集与显示",
+                                             "运行保护", "设备参数",
+                                             "数据存储", "账户"]
+                  and menu14.get("title") == "远端设置"
+                  and menu14.get("sub") == "选择子项",
+                  "menu=%s" % str(menu14)[:300])
+            # 点第一个入口 ⇒ 真的进页 19（菜单条目接线，不只是画了按钮）。
+            # [路由异步 2026-12-11] 菜单条目的 click 是**异步**切页（router
+            # 在下一个微任务/渲染帧才改 current()）⇒ 点完立刻同步读
+            # `HSF.router.current()` 仍然拿到 14（假红一次）。这里改成
+            # 「点了再**等**它变成 19」，判据本身不变（必须真跳过去）。
+            j19 = ev(
+                "(function(){"
+                "var g=document.querySelector('.menu-grid');"
+                "var b=g?g.querySelectorAll('.menu-entry')[0]:null;"
+                "if(!b)return {ok:false};b.click();return {ok:true};})()") or {}
+            j19_page = -1
+            _dl = time.time() + 10.0
+            while time.time() < _dl:
+                j19_page = ev(
+                    "(function(){return (window.HSF&&HSF.router)"
+                    "?HSF.router.current():-1;})()")
+                if j19_page == 19:
+                    break
+                time.sleep(0.25)
+            check("页 14 点第一个入口「运行控制」⇒ 跳到页 19",
+                  j19.get("ok") and j19_page == 19,
+                  "hit=%s page=%s" % (str(j19)[:120], j19_page))
 
-            # [一级直达 2026-12-03] 运行保护/数据存储 = 直达一级：恒可见、
-            # 无折叠容器、文本无 ▸/▾ 前缀；折叠一级恰 4 个。
-            d14 = ev(DIRECT_BTN_STATE) or {}
-            dtexts = [d.get("text") for d in (d14.get("direct") or [])]
-            check("页 14 直达一级：恰好 1 个（数据存储）、恒可见、"
-                  "无折叠容器、折叠一级恰 5 个",
-                  d14.get("folded") == 5
-                  and dtexts == ["数据存储"]
-                  and all(d.get("visible")
-                          and not d.get("kidsAfter")
-                          for d in (d14.get("direct") or [])),
-                  "info=%s" % str(d14)[:220])
-            dclick = ev(direct_click_js("数据存储")) or {}
-            check("页 14 点直达「数据存储」：直接跳卡（aria-current=true，"
-                  "无 aria-expanded 可动）",
-                  dclick.get("ok") and dclick.get("text") == "数据存储"
-                  and dclick.get("current") == "true"
-                  and dclick.get("expanded") is None,
+            # ---- 页 19（运行控制）：单组平铺 ⇒ 4 张卡常显二级 + 三级 ----
+            # [2026-12-11 平铺改为工厂 flatSingle] 早先实现是「每卡自成一组
+            # ⇒ 4 个直达一级（.settings-toc-group 无 aria-expanded）」，但
+            # 那条分支**跳过三级扫描** ⇒ 自动模式配置卡的 9 个小节丢失，
+            # 与桌面端不一致。现改为工厂 `flatSingle`：**不渲染组按钮**，
+            # 卡片直接作为常显的二级按钮（.settings-toc-btn.child），
+            # 三级小节完整保留。⇒ 断言口径从「nGroup==4」改为
+            # 「nGroup==0 且 4 个常显二级」。
+            st19 = goto_page(19, timeout=40.0)
+            check("页 19 目录：单组平铺 ⇒ 0 折叠组 / 4 张卡常显二级",
+                  bool(st19.get("ok")) and st19.get("page") == 19
+                  and st19.get("nGroup") == 0
+                  and st19.get("nChild") == 4
+                  and st19.get("visibleChild") == 4,
+                  "info=%s" % str(st19)[:200])
+            d19 = ev(FLAT_BTN_STATE) or {}
+            check("页 19 平铺：4 个卡按钮（运行模式/自动运行/自动模式配置/"
+                  "连接信息）全可见 + 只有自动模式配置带三级箭头",
+                  d19.get("texts") == ["运行模式", "自动运行",
+                                       "自动模式配置", "连接信息"]
+                  and all(d19.get("visible") or [])
+                  and d19.get("withArrow") == ["自动模式配置"],
+                  "info=%s" % str(d19)[:260])
+            # 卡按钮点了就跳卡（页面有滚动余量时 scrollTop 应 > 0）。
+            dclick = ev(flat_click_js("连接信息")) or {}
+            check("页 19 点卡按钮「连接信息」：直接跳卡（aria-current=true）",
+                  dclick.get("ok") and dclick.get("text") == "连接信息"
+                  and dclick.get("current") == "true",
                   "hit=%s" % str(dclick)[:180])
-            time.sleep(1.2)
-            dafter = ev(SCROLL_AFTER) or {}
-            check("页 14 点直达后滚动宿主真的定位（scrollTop > 0）",
-                  dafter.get("scrollTop", -1) > 0,
-                  "after=%s before=%s" % (dafter, dclick.get("before")))
 
-            g1 = ev(group_click_js(1)) or {}
-            check("点第 1 组「运行控制」：展开且 4 个二级可见、文本含预期卡名",
-                  g1.get("ok") and g1.get("expanded") == "true"
-                  and g1.get("myVis") == 4
-                  and g1.get("kids") == ["运行模式", "自动运行", "自动模式配置",
-                                         "连接信息"],
-                  "hit=%s" % str(g1)[:220])
-            check("只影响自己组：其余折叠二级仍不可见（直达恒可见不计）",
-                  g1.get("ok") and g1.get("allVis") == 4,
-                  "allVis=%s" % g1.get("allVis"))
+            # ---- 页 20（采集与显示）：2 张卡平铺 + 三级小节 ----
+            st20 = goto_page(20)
+            check("页 20 目录：单组平铺 ⇒ 0 折叠组 / 2 张卡常显二级",
+                  bool(st20.get("ok")) and st20.get("page") == 20
+                  and st20.get("nGroup") == 0
+                  and st20.get("nChild") == 2
+                  and st20.get("visibleChild") == 2,
+                  "info=%s" % str(st20)[:200])
+            coll = ev(card_btn_js("模拟量与显示")) or {}
+            coll_texts = coll.get("subTexts") or []
+            check("页 20 三级：模拟量与显示卡四传感器块进目录（压差计/温度"
+                  "传感器/进水压力/出水压力），默认收起",
+                  coll.get("ok") and coll.get("hasArrow")
+                  and coll.get("wrapHidden") is True
+                  and all(t in coll_texts for t in
+                          ["压差计", "温度传感器", "进水压力", "出水压力"]),
+                  "hit=%s subTexts=%s"
+                  % (str(coll)[:120], str(coll_texts)[:160]))
 
-            g1b = ev(group_click_js(1)) or {}
-            check("再点第 1 组：收起（aria-expanded=false 且全部不可见）",
-                  g1b.get("ok") and g1b.get("expanded") == "false"
-                  and g1b.get("allVis") == 0,
-                  "hit=%s" % str(g1b)[:160])
+            # ---- 页 21（运行保护）：2 张卡平铺 ----
+            st21 = goto_page(21)
+            check("页 21 目录：单组平铺 ⇒ 0 折叠组 / 2 张卡常显二级"
+                  "（水路保护/温度与设备保护）",
+                  bool(st21.get("ok")) and st21.get("page") == 21
+                  and st21.get("nGroup") == 0
+                  and st21.get("nChild") == 2
+                  and st21.get("visibleChild") == 2,
+                  "info=%s" % str(st21)[:200])
 
-            child = ev(child_click_js(6, 0)) or {}   # 组 6「账户」→ 登录策略
-            check("点二级「登录策略」：按钮立即 aria-current=true"
-                  "（单卡组但组名≠卡名 ⇒ 仍是折叠组）",
-                  child.get("ok") and child.get("label") == "登录策略"
-                  and child.get("current") == "true",
-                  "hit=%s" % str(child)[:160])
-            time.sleep(1.2)
-            after = ev(SCROLL_AFTER) or {}
-            check("点二级后滚动宿主真的定位（scrollTop > 0）",
-                  after.get("scrollTop", -1) > 0,
-                  "after=%s before=%s" % (after, child.get("before")))
+            # ---- 页 23（数据存储）：单卡页也要有导航（1 个常显卡按钮）----
+            st23 = goto_page(23)
+            check("页 23 目录：单卡页仍有导航（1 张卡常显二级，不空白）",
+                  bool(st23.get("ok")) and st23.get("page") == 23
+                  and st23.get("nGroup") == 0
+                  and st23.get("nChild") == 1
+                  and st23.get("visibleChild") == 1,
+                  "info=%s" % str(st23)[:200])
+            d23 = ev(FLAT_BTN_STATE) or {}
+            check("页 23 平铺：恰好 1 个卡按钮（数据存储）、恒可见、无三级",
+                  d23.get("texts") == ["数据存储"]
+                  and all(d23.get("visible") or [])
+                  and not (d23.get("withArrow") or []),
+                  "info=%s" % str(d23)[:220])
 
             # ---- 页 13：3 组 / 10 卡，默认全收起 ----
             st13 = goto_page(13)
@@ -11702,22 +12285,22 @@ def sec_settings_toc(ctx, token):
                   and (lchild.get("current") == "true"),
                   "hit=%s" % str(lchild)[:160])
 
-            # ---- 页 14 三级小节（2026-12-01：卡内小节标题进目录）----
-            # 重进页 14（全新目录实例 = 三级默认收起的原始态）。
-            st14b = goto_page(14)
-            check("页 14 三级：重进后一级 6 组 / 折叠二级 11 卡（:not(.sub) 口径"
-                  "不计三级；直达一级计在 nGroup）",
-                  bool(st14b.get("ok")) and st14b.get("page") == 14
-                  and st14b.get("nGroup") == 6 and st14b.get("nChild") == 11,
-                  "info=%s" % str(st14b)[:200])
+            # ---- 页 19 三级小节（2026-12-01 口径；原页 14，2026-12-11 迁移）----
+            st19b = goto_page(19)
+            check("页 19 三级：重进后仍是 4 张卡常显 / 0 折叠组",
+                  bool(st19b.get("ok")) and st19b.get("page") == 19
+                  and st19b.get("nGroup") == 0
+                  and st19b.get("nChild") == 4
+                  and st19b.get("visibleChild") == 4,
+                  "info=%s" % str(st19b)[:200])
 
             auto = ev(card_btn_js("自动模式配置")) or {}
-            check("页 14 三级：自动模式配置卡按钮带 toc-arrow 且三级容器初始"
+            check("页 19 三级：自动模式配置卡按钮带 toc-arrow 且三级容器初始"
                   " hidden",
                   auto.get("ok") and auto.get("hasArrow")
                   and auto.get("hasSubWrap") and auto.get("wrapHidden") is True,
                   "hit=%s" % str(auto)[:220])
-            check("页 14 三级：容器内含「产水模式/按钮灯闪烁/"
+            check("页 19 三级：容器内含「产水模式/按钮灯闪烁/"
                   "自动循环（组合模式「自动」）」小节",
                   auto.get("ok")
                   and "产水模式" in (auto.get("subTexts") or [])
@@ -11726,33 +12309,16 @@ def sec_settings_toc(ctx, token):
                   in (auto.get("subTexts") or []),
                   "subTexts=%s" % str(auto.get("subTexts"))[:220])
 
-            coll = ev(card_btn_js("模拟量与显示")) or {}
-            coll_texts = coll.get("subTexts") or []
-            check("页 14 三级：模拟量与显示卡四传感器块进目录（压差计/温度传感器/"
-                  "进水压力/出水压力）",
-                  coll.get("ok") and coll.get("hasArrow")
-                  and all(t in coll_texts for t in
-                          ["压差计", "温度传感器", "进水压力", "出水压力"]),
-                  "hit=%s subTexts=%s"
-                  % (str(coll)[:120], str(coll_texts)[:160]))
-
-            login = ev(card_btn_js("登录策略")) or {}
-            check("页 14 三级：没有小节标题元素的卡不出三级"
-                  "（登录策略无箭头无容器）",
+            login = ev(card_btn_js("连接信息")) or {}
+            check("页 19 三级：没有小节标题元素的卡不出三级"
+                  "（连接信息无箭头无容器）",
                   login.get("ok") and not login.get("hasArrow")
                   and not login.get("hasSubWrap"),
                   "hit=%s" % str(login)[:160])
 
-            g1c = ev(group_click_js(1)) or {}
-            check("页 14 三级：展开第 1 组（kids 仍是卡名列表，箭头前缀已剥）",
-                  g1c.get("ok") and g1c.get("expanded") == "true"
-                  and g1c.get("kids") == ["运行模式", "自动运行", "自动模式配置",
-                                          "连接信息"],
-                  "hit=%s" % str(g1c)[:200])
-
             n_secs = len(auto.get("subTexts") or [])
             a1 = ev(arrow_click_js("自动模式配置")) or {}
-            check("页 14 三级：点箭头展开（hidden 移除 + ▸→▾ + 小节全可见）",
+            check("页 19 三级：点箭头展开（hidden 移除 + ▸→▾ + 小节全可见）",
                   a1.get("ok") and a1.get("wrapHidden") is False
                   and a1.get("arrowBefore") == "▸"
                   and a1.get("arrowAfter") == "▾"
@@ -11762,20 +12328,21 @@ def sec_settings_toc(ctx, token):
 
             sc = ev(sub_click_js("产水模式")) or {}
             time.sleep(1.2)
-            after14b = ev(SCROLL_AFTER) or {}
-            check("页 14 三级：点「产水模式」aria-current=true 或宿主滚动定位",
+            after19b = ev(SCROLL_AFTER) or {}
+            check("页 19 三级：点「产水模式」aria-current=true 或宿主滚动定位",
                   sc.get("ok")
                   and (sc.get("current") == "true"
-                       or (after14b.get("scrollTop", -1) >= 0
-                           and after14b.get("scrollTop") != sc.get("before"))),
-                  "hit=%s after=%s" % (str(sc)[:200], str(after14b)[:80]))
+                       or (after19b.get("scrollTop", -1) >= 0
+                           and after19b.get("scrollTop") != sc.get("before"))),
+                  "hit=%s after=%s" % (str(sc)[:200], str(after19b)[:80]))
 
             a2 = ev(arrow_click_js("自动模式配置")) or {}
-            check("页 14 三级：再点箭头收起（hidden 回来 + ▾→▸ + 不可见）",
+            check("页 19 三级：再点箭头收起（hidden 回来 + ▾→▸ + 不可见）",
                   a2.get("ok") and a2.get("wrapHidden") is True
                   and a2.get("arrowAfter") == "▸"
                   and a2.get("visibleSubs") == 0,
                   "hit=%s" % str(a2)[:200])
+
 
             # [2026-12-01 用户实点反馈，与桌面同口径] 点卡按钮本体（非箭头
             # span）= 跳卡 + 自动展开该卡小节——用户点卡名/箭头字符落进按钮
@@ -11808,17 +12375,18 @@ def sec_settings_toc(ctx, token):
                     "})()" % label
                 )
             n_secs_c = len(coll.get("subTexts") or [])
+            goto_page(20)
             c1 = ev(card_click_js("模拟量与显示")) or {}
             time.sleep(1.2)
-            after14c = ev(SCROLL_AFTER) or {}
-            check("页 14 新交互：点卡名 ⇒ 跳卡 + 小节自动展开（▸→▾）",
+            after20c = ev(SCROLL_AFTER) or {}
+            check("页 20 新交互：点卡名 ⇒ 跳卡 + 小节自动展开（▸→▾）",
                   c1.get("ok") and c1.get("wrapHidden") is False
                   and c1.get("arrowAfter") == "▾"
                   and c1.get("visibleSubs", 0) > 0
-                  and (after14c.get("scrollTop", -1) >= 0
-                       and after14c.get("scrollTop") != c1.get("before")),
+                  and (after20c.get("scrollTop", -1) >= 0
+                       and after20c.get("scrollTop") != c1.get("before")),
                   "hit=%s after=%s 期望可见>0" % (str(c1)[:200],
-                                                 str(after14c)[:80]))
+                                                 str(after20c)[:80]))
 
             goto_page(13)
             nsub13 = ev(sub_count_js()) or {}

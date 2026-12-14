@@ -126,13 +126,16 @@
    * ====================================================================== */
 
   /** 数值块：上方灰色标题 + 下方大字读数 + 单位（参考 widgets.StatBlock）。 */
-  function statBlock(caption, unit, valuePx) {
+  function statBlock(caption, unit, valuePx, unitPx) {
     var cap = HSF.el("div.stat-caption", { text: caption });
     var value = HSF.el("div.stat-value", { text: "--" });
     value.style.fontSize = px2rem(valuePx);
     var unitEl = HSF.el("span.stat-unit", { text: unit });
-    /* [单位同字号 2026-11-14] 与参考端一致：单位跟数值同大。 */
-    unitEl.style.fontSize = px2rem(valuePx);
+    /* [单位同字号 2026-11-14] 缺省与数值同大。
+     * [unitPx 2026-12-11] 可选独立字号（桌面 StatBlock.unit_size 同款）：
+     * 浊度卡两列并排，数值放大后单位不能再一起占宽（桌面
+     * TURB_VALUE_SIZE=42 / TURB_UNIT_SIZE=22 的同款口径）。 */
+    unitEl.style.fontSize = px2rem(unitPx || valuePx);
     var root = HSF.el("div.stat", null, [cap,
       HSF.el("div.stat-row", null, [value, unitEl])]);
     return {
@@ -178,6 +181,83 @@
   }
 
   /** 「● 状态」色点格：状态行 + 名字小字（参考电磁阀卡/按钮组卡格子）。 */
+  /* [2026-12-10 用户「电动球阀动画位图」] 首页阀格 SVG 阀体：
+   * 外环 + 球芯 + 白色孔槽；关=横槽 / 开=竖槽（90°）/ 动作中旋转，
+   * 方向随 openCmd（开=顺时针 / 关=逆时针，与桌面 ValveBmp 同款）。 */
+  function makeValveBmp() {
+    var NS = "http://www.w3.org/2000/svg";
+    var svg = document.createElementNS(NS, "svg");
+    svg.setAttribute("viewBox", "0 0 20 20");
+    svg.setAttribute("width", "22");
+    svg.setAttribute("height", "22");
+    function ring(cx, cy, r, stroke, w) {
+      var c = document.createElementNS(NS, "circle");
+      c.setAttribute("cx", cx); c.setAttribute("cy", cy);
+      c.setAttribute("r", r);
+      c.setAttribute("fill", "none");
+      c.setAttribute("stroke", stroke);
+      c.setAttribute("stroke-width", w);
+      svg.appendChild(c);
+    }
+    ring(10, 10, 8.5, "rgba(128,138,148,45%)", 1.5);
+    ring(10, 10, 6.6, "rgba(211,216,222,80%)", 1.2);
+    var core = document.createElementNS(NS, "circle");
+    core.setAttribute("cx", 10); core.setAttribute("cy", 10);
+    core.setAttribute("r", 5.2);
+    svg.appendChild(core);
+    var slot = document.createElementNS(NS, "rect");
+    slot.setAttribute("x", 5.2); slot.setAttribute("y", 9);
+    slot.setAttribute("width", 9.6); slot.setAttribute("height", 2);
+    slot.setAttribute("rx", 1);
+    slot.setAttribute("fill", "#FFFFFF");
+    var spinGroup = document.createElementNS(NS, "g");
+    spinGroup.appendChild(slot);
+    svg.appendChild(spinGroup);
+    var hub = document.createElementNS(NS, "circle");
+    hub.setAttribute("cx", 10); hub.setAttribute("cy", 10);
+    hub.setAttribute("r", 1.6);
+    hub.setAttribute("fill", "rgba(255,255,255,85%)");
+    svg.appendChild(hub);
+    var angle = 0, timer = null, dir = 1, animKey = "";
+    return {
+      el: svg,
+      set: function (color, moving, wantOpen, progress) {
+        core.setAttribute("fill", color || "#C3CAD2");
+        // [2026-12-10 行程时间→真实进度] progress>=0 时按服务端推算的
+        // 开度定位孔槽（开 0→90 / 关 90→0），不匀速空转；-1/null=老口径。
+        if (moving && progress !== null && progress !== undefined &&
+            progress >= 0) {
+          if (timer) { clearInterval(timer); timer = null; }
+          var p = Math.max(0, Math.min(100, Number(progress) || 0));
+          // 孔槽角度=阀位：开 0→90（顺时针）/ 关 90→0（逆时针），
+          // 两向自然相反（原先按 wantOpen 再翻一次导致两向都 0→90）。
+          angle = 90 * p / 100;
+          spinGroup.setAttribute("transform",
+            "rotate(" + angle + " 10 10)");
+          animKey = "p";
+          return;
+        }
+        var key = (moving ? "m" : "s") + "|" + (wantOpen ? "o" : "c");
+        if (key !== animKey) {
+          animKey = key;
+          dir = wantOpen ? 1 : -1;
+          if (!moving) {
+            if (timer) { clearInterval(timer); timer = null; }
+            angle = wantOpen ? 90 : 0;
+            spinGroup.setAttribute("transform",
+              "rotate(" + angle + " 10 10)");
+          } else if (!timer) {
+            timer = setInterval(function () {
+              angle = (angle + 30 * dir) % 360;
+              spinGroup.setAttribute("transform",
+                "rotate(" + angle + " 10 10)");
+            }, 100);
+          }
+        }
+      },
+    };
+  }
+
   function dotCell() {
     var state = HSF.el("div.dot-state", { text: "● --" });
     state.style.color = C_NA;
@@ -189,6 +269,131 @@
         setText(state, "● " + text);
         setColor(state, color);
         setText(name, newName);
+      },
+    };
+  }
+
+  /* ======================================================================
+   *  按钮组系统状态：带灯按钮位图（对齐桌面 PanelButtonBmp / widgets.py:862）
+   * ======================================================================
+   * [2026-12-11 用户「未同步客户端的动画，修改为客户端的动画样式」] 网页
+   * 原来用「● 正常 / ● 未按」圆点文字，桌面端是四台**带灯按钮位图**：
+   *   急停=黄底座红蘑菇帽（恒红，按下=帽缩小变深+阴影）；
+   *   启动=绿 / 停止=红 / 复位=蓝，灯亮=全亮面色+同色光晕外环+左上高光点，
+   *   未亮=设备色暗一档（仍是设备色，不变灰），无数据=浅灰面。
+   * 用内联 SVG 复刻同一形象：viewBox 0 0 46 46，46px 见方；名字在下小字。
+   * 对外 set(pressed, lit, online)：
+   *   pressed ⇒ 面缩小加深（凹陷）；lit ⇒ 全亮+光晕+高光；
+   *   online=false ⇒ 整按钮浅灰。 */
+  function makePanelButton(kind, label) {
+    var NS = "http://www.w3.org/2000/svg";
+    var svg = document.createElementNS(NS, "svg");
+    svg.setAttribute("viewBox", "0 0 46 46");
+    svg.setAttribute("width", "46");
+    svg.setAttribute("height", "46");
+    svg.style.display = "block";
+
+    /* 设备色（灯亮档）；未亮取 45% 亮度。
+     * [亮灯色太深 2026-12-11 用户「绿灯亮的时候颜色太深，感觉是灭的」]
+     * 早先用全局深绿 #2E7D32 ⇒ 亮=深绿、灭=深绿×55%，两档都暗、分不清。
+     * 换成按钮专用亮色（Material 500 档），亮/灭对比鲜明（桌面同步）。 */
+    var FACE = {
+      estop: "#C62828",   /* 红蘑菇帽（恒红，不受 lit 影响） */
+      start: "#4CAF50",   /* 启动：亮绿 */
+      stop: "#F44336",    /* 停止：亮红 */
+      reset: "#2196F3",   /* 复位：亮蓝 */
+    };
+    var mushroom = (kind === "estop");
+    var baseColor = FACE[kind] || "#9AA2AC";
+
+    function shade(hex, ratio) {
+      var n = parseInt(hex.slice(1), 16);
+      var r = Math.round(((n >> 16) & 255) * ratio);
+      var g = Math.round(((n >> 8) & 255) * ratio);
+      var b = Math.round((n & 255) * ratio);
+      return "rgb(" + r + "," + g + "," + b + ")";
+    }
+    function circle(cx, cy, r, fill, stroke, sw) {
+      var c = document.createElementNS(NS, "circle");
+      c.setAttribute("cx", cx); c.setAttribute("cy", cy);
+      c.setAttribute("r", r);
+      c.setAttribute("fill", fill);
+      if (stroke) { c.setAttribute("stroke", stroke); c.setAttribute("stroke-width", sw); }
+      svg.appendChild(c);
+      return c;
+    }
+
+    /* 绘制次序：光晕 → 底座/金属外环 → 按钮面 → 高光点。
+     * 元素固定不增删（只改属性），set() 同值早退 ⇒ 稳态零重排。 */
+    var glow = circle(23, 23, 21, "none");
+    glow.setAttribute("fill-opacity", "0");
+    var plate, face, shine;
+    if (mushroom) {
+      /* 黄色安全底座盘 + 红蘑菇帽（急停标志形象）。 */
+      plate = circle(23, 23, 19, "#F2B705", "#C89A04", 2);
+      var shadow = circle(23, 25, 14, "rgba(0,0,0,0.2)");
+      shadow.setAttribute("pointer-events", "none");
+      face = circle(23, 22, 14, baseColor);
+      shine = null;
+      /* 蘑菇帽顶部高光弧用一条白色细弧近似（按下时变深）。 */
+      var capHi = document.createElementNS(NS, "path");
+      capHi.setAttribute("d", "M 14 17 A 12 12 0 0 1 32 17");
+      capHi.setAttribute("fill", "none");
+      capHi.setAttribute("stroke", "rgba(255,255,255,0.55)");
+      capHi.setAttribute("stroke-width", "2.5");
+      capHi.setAttribute("stroke-linecap", "round");
+      svg.appendChild(capHi);
+    } else {
+      /* 金属外环（深灰细环 + 浅灰粗环双色描边，同桌面）。 */
+      circle(23, 23, 19.5, "none", "#9AA2AC", 2);
+      circle(23, 23, 17.5, "none", "#D3D8DE", 2);
+      face = circle(23, 23, 14, baseColor);
+      shine = circle(17.5, 16.5, 2.2, "rgba(255,255,255,0.8)");
+      shine.setAttribute("fill-opacity", "0");
+    }
+    var name = HSF.el("div.dot-name", { text: label || kind });
+    var root = HSF.el("div.dot-cell", null, [svg, name]);
+
+    var lastKey = null;
+    return {
+      root: root,
+      set: function (pressed, lit, online) {
+        pressed = !!pressed;
+        lit = !!lit;
+        online = online !== false;
+        var key = pressed + "|" + lit + "|" + online;
+        if (key === lastKey) return;
+        lastKey = key;
+
+        /* 无数据 ⇒ 整按钮浅灰；否则面色=设备色，未亮=45% 亮度
+         *（与桌面 PanelButtonBmp 统一，亮/灭对比更明显）。 */
+        var faceColor = !online ? "#D5DAE0"
+          : mushroom ? (pressed ? "#8E1B1B" : baseColor)
+          : lit ? baseColor : shade(baseColor, 0.45);
+        face.setAttribute("fill", faceColor);
+        if (mushroom) {
+          /* 按下=帽缩小变深 + 底座投影加深（凹陷感）。 */
+          face.setAttribute("r", pressed ? 12 : 14);
+          face.setAttribute("cy", pressed ? 23 : 22);
+        } else {
+          /* 按下=面收小 3px（与桌面 shrink=3 同款）。 */
+          face.setAttribute("r", pressed ? 11 : 14);
+        }
+
+        /* 光晕：仅「在线 + 亮」时显示（桌面 _base_pixmap 同款）。 */
+        if (!mushroom && online && lit) {
+          glow.setAttribute("fill", faceColor);
+          glow.setAttribute("fill-opacity", "0.32");
+        } else {
+          glow.setAttribute("fill-opacity", "0");
+        }
+        /* 左上高光点：仅「在线 + 亮 + 未按下」时出现。 */
+        if (shine) {
+          shine.setAttribute("fill-opacity",
+            (online && lit && !pressed) ? "0.85" : "0");
+        }
+        /* 名字是静态设备名（与桌面 name_lbl 同款），不随状态变化。 */
+        setText(name, label || kind);
       },
     };
   }
@@ -507,6 +712,30 @@
       HSF.el("div.stat-grid.cols-3", null,
              [vfdPower.root, vfdTorque.root, vfdMtemp.root]),
     ]);
+    /* [搅拌泵叶轮 2026-12-11 用户「搅拌泵的动画还没做」] 与桌面同位置：
+     * 卡片**右上角**悬浮叶轮（桌面 Card.set_corner_widget），不占布局
+     * 高度（首页一屏预算不受影响）。转速驱动：rpm 越高转越快，0 ⇒ 静止，
+     * 反转 ⇒ 逆时针（refreshVfd 里随读数下发，与 vfdRpm 同源）。 */
+    var vfdImp = makePumpImpeller();
+    vfdImp.el.setAttribute("width", "26");
+    vfdImp.el.setAttribute("height", "26");
+    vfdImp.el.style.verticalAlign = "0";
+    vfdImp.el.classList.add("vfd-corner-imp");
+    /* [角标定位 2026-12-11 实锅] 原先给叶轮 `position:absolute` 且期望
+     * 卡片 relative，但 `getComputedStyle(vfdCard).position` 在**元素尚未
+     * 插入 DOM 时**取不到真实值（返回 static 之外还可能被内联样式影响）
+     * ⇒ 叶轮相对**最近的 positioned 祖先**（没有 ⇒ 整个页面）定位，
+     * 实测跑到页面右上角 `x=1244,y=8`，完全不在搅拌泵卡里（用户截图
+     * 「搅拌泵位图动画 web 端还是没有」）。
+     * 修法：**不给叶轮 absolute**，直接做成**正常流内元素**放进卡片，
+     * 用一个独立的标题行承载（卡标题 + 叶轮同排，靠 margin-left:auto 推
+     * 到右侧）——这样不依赖任何 positioned 祖先，永远在卡片内。 */
+    var vfdTitleRow = HSF.el("div.card-title.hsf-vfd-title-row", null, [
+      HSF.el("span", { text: "搅拌泵" }),
+      vfdImp.el,
+    ]);
+    vfdImp.el.style.marginLeft = "auto";
+    vfdCard.replaceChild(vfdTitleRow, vfdCard.querySelector(".card-title"));
 
     var hTotal = statBlock("设备总数", "台", 34);
     var hFault = statBlock("故障", "台", 34);
@@ -520,6 +749,366 @@
       HSF.el("div.stat-grid.cols-3", null,
              [hTotal.root, hFault.root, hOffline.root]),
     ]);
+
+    /* ---- 调节阀开度浮层（2026-12-10 用户加的功能） ----
+     * 内嵌 div（position:fixed 遮罩+面板）⇒ 不新建浏览器窗口/不碰任务栏；
+     * 点遮罩或 × 关闭。滑块复用页 07 的 .sv-slider 样式。 */
+    var regShade = HSF.el("div.reg-shade.hidden");
+    var regPanel = HSF.el("div.reg-panel", null);
+    var regTitle = HSF.el("div.reg-title", { text: "调节阀开度" });
+    var regClose = HSF.el("button.reg-close", { text: "×" });
+    regClose.addEventListener("click", closeRegPopup);
+    var regHead = HSF.el("div.reg-head", null, [regTitle, regClose]);
+    var regSlider = HSF.el("input.sv-slider", {
+      type: "range", min: "0", max: "100", step: "0.5" });
+    var regValue = HSF.el("div.reg-value", { text: "--" });
+    var regHint = HSF.el("div.card-note", { text: "" });
+    regPanel.appendChild(regHead);
+    regPanel.appendChild(regValue);
+    regPanel.appendChild(regSlider);
+    regPanel.appendChild(regHint);
+    regShade.appendChild(regPanel);
+    regShade.addEventListener("click", function (ev) {
+      if (ev.target === regShade) closeRegPopup();
+    });
+    document.body.appendChild(regShade);
+    var regIndex = null, regBusy = false, regDrag = null, regTimer = null;
+
+    /* ---- 加药卡详情浮层（2026-12-13 用户「点击加药卡片弹出更详细信息，
+     * 手动模式拖滑块调加药计量泵频率」）----
+     * 与调节阀浮层同款 **内嵌 fixed 遮罩+面板**（不新建浏览器窗口 ⇒
+     * 不碰任务栏）；点遮罩或 × 关闭。内容：计量泵状态/频率滑块/最大流量/
+     * 加药流量三行/搅拌泵状态/连接参数；手动模式下拖滑块+启停按钮。 */
+    var dpShade = HSF.el("div.reg-shade.hidden");
+    var dpPanel = HSF.el("div.reg-panel");
+    var dpTitle = HSF.el("div.reg-title", { text: "加药计量泵" });
+    var dpClose = HSF.el("button.reg-close", { text: "×" });
+    dpClose.addEventListener("click", closeDppPopup);
+    dpPanel.appendChild(HSF.el("div.reg-head", null, [dpTitle, dpClose]));
+    var dpState = HSF.el("div.reg-value", { text: "--" });
+    /* [2026-12-14 用户拍板满量程 180=100%] 原厂家口径 200 实测被固件钳到
+     * 180 ⇒ 满量程就是 180，滑块上限回到 100%（原 90）。 */
+    var dpSlider = HSF.el("input.sv-slider",
+                          { type: "range", min: "0", max: "100", step: "1" });
+    var dpVal = HSF.el("div.card-note", { text: "频率 --" });
+    var dpMax = HSF.el("div.card-note", { text: "最大流量 --" });
+    var dpFlow = HSF.el("div.card-note", { text: "加药流量 --" });
+    var dpTotal = HSF.el("div.card-note", { text: "加药量 --" });
+    var dpStir = HSF.el("div.card-note", { text: "加药搅拌泵 --" });
+    /* [2026-12-14 对齐桌面弹卡] 72px 叶轮位图动画（makePumpImpeller
+     * paddle 三态，与桌面弹卡 _dpp_imp 同款口径）：单击启/停（手动模式）、
+     * 运行才转且速度∝频率、停止灰停、无数据浅灰。放在弹卡顶部居中。 */
+    var dpImp = makePumpImpeller();
+    dpImp.el.setAttribute("width", "72");
+    dpImp.el.setAttribute("height", "72");
+    dpImp.el.style.verticalAlign = "0";
+    dpImp.el.style.cursor = "pointer";
+    dpImp.el.title = "单击启/停加药计量泵（手动模式下可用）";
+    dpImp.el.addEventListener("click", function () {
+      var dp = store.get("dosingpump") || {};
+      if (!(dp.updatedMs && dp.fresh) || !dp.online) {
+        HSF.statusMessage("加药计量泵离线/无数据，无法启停");
+        return;
+      }
+      dppSend({ running: !dp.running }, "计量泵启停");
+    });
+    var dpImpWrap = HSF.el("div", { style: { textAlign: "center",
+                                            margin: "2px 0 2px" } },
+                           [dpImp.el,
+                            HSF.el("div", { text: "加药计量泵",
+                                            style: { fontSize: "13px",
+                                                     color: "var(--text-secondary)" } })]);
+    var dpAddr = HSF.el("div.card-note", { text: "连接 --" });
+    /* [2026-12-14 用户口径三则] ① 弹卡不再放「启动/停止」按钮——启停
+     * 直接**点叶轮**（客户端同款）；② 滑块旁加**微调框**直接输频率，
+     * 微调框**前加单位下拉**（百分比/频率/流量，按所选单位输入与回显，
+     * 下发统一换算成 dutyPct）；③ 频率下方并排显示**换算后的流量**
+     * （duty% ÷100 × 最大流量，L/min——随最大流量/频率联动）。
+     * [空框实锅] 微调框创建时无初值 + 回显被「焦点在微调框」判据跳过
+     * ⇒ 打开弹卡是空框。修：创建带初值 0 + 打开弹卡时无条件回填一次。 */
+    var dpUnitSel = HSF.el("select.ctrl", null, [
+      HSF.el("option", { value: "pct", text: "百分比 %" }),
+      HSF.el("option", { value: "freq", text: "频率" }),
+      HSF.el("option", { value: "flow", text: "流量 L/min" }),
+    ]);
+    dpUnitSel.title = "选择微调框的输入单位（百分比/频率/流量）";
+    var dpSpin = HSF.el("input.ctrl", { type: "number", min: "0",
+                                        max: "100", step: "1", value: "0" });
+    dpSpin.title = "按左侧单位输入，回车/失焦下发（自动换算）";
+    var dpSpinRow = HSF.el("div.form-row", null, [
+      dpUnitSel, dpSpin]);
+    var dpCalc = HSF.el("div.card-note", { text: "换算流量 --" });
+    var dpHint = HSF.el("div.card-note", { text: "" });
+    dpPanel.appendChild(dpImpWrap);
+    dpPanel.appendChild(dpState);
+    dpPanel.appendChild(dpVal);
+    dpPanel.appendChild(dpSlider);
+    dpPanel.appendChild(dpSpinRow);
+    dpPanel.appendChild(dpCalc);
+    dpPanel.appendChild(dpMax);
+    dpPanel.appendChild(dpFlow);
+    dpPanel.appendChild(dpTotal);
+    dpPanel.appendChild(dpStir);
+    dpPanel.appendChild(dpAddr);
+    dpPanel.appendChild(dpHint);
+    dpShade.appendChild(dpPanel);
+    dpShade.addEventListener("click", function (ev) {
+      if (ev.target === dpShade) closeDppPopup();
+    });
+    document.body.appendChild(dpShade);
+    var dppOpen = false, dppBusy = false;
+
+    function openDppPopup() {
+      dppOpen = true;
+      refreshDppPopup();
+      /* [打开即回填 2026-12-14] 打开瞬间焦点可能落在微调框 ⇒ 普通回显
+       * 被"输入中不覆盖"判据跳过 ⇒ 空框（用户实测）。打开时强制回填。 */
+      dppSpinEcho(true);
+      dpShade.classList.remove("hidden");
+    }
+    function closeDppPopup() {
+      dppOpen = false;
+      dpShade.classList.add("hidden");
+    }
+    function refreshDppPopup() {
+      if (!dppOpen) return;
+      var dp = store.get("dosingpump") || {};
+      var fl = store.get("dosingflow") || {};
+      var known = !!(dp.updatedMs && dp.fresh);
+      var duty = (typeof dp.dutyPct === "number")
+        ? dp.dutyPct.toFixed(1) + "%" : "--";
+      /* [2026-12-14 用户口径] 百分比旁并排显示具体频率数（寄存器 0x0002
+       * 原值，180=100%）。缺键（老服务端）不显示括号。 */
+      var freq = (typeof dp.freqRaw === "number") ? "（" + dp.freqRaw + "）" : "";
+      if (known) {
+        var online = dp.online ? "在线"
+          : (dp.disabled ? "已停用" : "离线");
+        dpState.textContent = "加药计量泵：" + online + " · "
+          + (dp.running ? "运行" : "停止") + " · 频率 " + duty + freq;
+        dpVal.textContent = "频率 " + duty + freq;
+        if (document.activeElement !== dpSlider) {
+          dpSlider.value = String(typeof dp.dutyPct === "number"
+            ? Math.round(dp.dutyPct) : 0);
+        }
+        /* [叶轮驱动 2026-12-14 对齐桌面 _dpp_imp] **running 且 duty>0 才
+         * 绿转**（速度∝频率，duty 当 rpm、rated=100：100% ≈ 0.9 圈/s）；
+         * running 但 duty=0 ⇒ 灰停（set_rpm(0) 内部即转 stop 态，与桌面
+         * 同款）；停止/残留频率 ⇒ 灰停（2026-12-13 实锅：不看 duty 残留）。
+         * 弹卡关（hidden）后 offsetParent=null ⇒ rAF 自动停。 */
+        var _d = (typeof dp.dutyPct === "number") ? dp.dutyPct : 0;
+        if (dp.running && _d > 0) {
+          dpImp.setState("run");
+          dpImp.setRpm(_d, 100);
+        } else {
+          dpImp.setRpm(0);
+          dpImp.setState("stop");
+        }
+      } else {
+        dpState.textContent = "加药计量泵：--";
+        dpImp.setRpm(0);
+        dpImp.setState("na");
+      }
+      dpMax.textContent = "最大流量 " +
+        (typeof dp.maxFlowLpm === "number"
+          ? dp.maxFlowLpm.toFixed(2) + " L/min" : "--");
+      if (fl.fresh && fl.online) {
+        var u = (fl.unitText && fl.unitText !== "?") ? fl.unitText : "L";
+        dpFlow.textContent = "加药流量 " +
+          (fl.instant == null ? "--" : Number(fl.instant).toFixed(2)) +
+          " " + u + "/" + (fl.timeUnit === 1 ? "h" : "min");
+        dpTotal.textContent = "加药量 " +
+          (fl.total == null ? "--" : fmtCum(fl.total)) + " " + u;
+      } else {
+        dpFlow.textContent = "加药流量 --";
+        dpTotal.textContent = "加药量 --";
+      }
+      var pumpDoc = store.get("pump") || {};
+      var pit = (pumpDoc.items || [])[1];
+      dpStir.textContent = "加药搅拌泵 " +
+        (pumpDoc.fresh && pit && pit.ready
+          ? (pit.on ? "运行" : "停止") : "--");
+      dpAddr.textContent = "连接 " +
+        (known && dp.bus ? dp.bus + " · 站 " + dp.unitId : "--");
+      var reason = HSF.controlBlockedReason(
+        ctx.canPerm(HSF.app.PERM.DEVICE_CONTROL));
+      var can = !reason && known && dp.online && !dp.disabled;
+      dpSlider.disabled = !can;
+      dpSpin.disabled = !can;
+      /* [换算流量 2026-12-14] duty% ÷100 × 最大流量（maxFlow 变/回读变
+       * 都随本函数刷新）。 */
+      if (typeof dp.dutyPct === "number" && typeof dp.maxFlowLpm === "number") {
+        dpCalc.textContent = "换算流量 " +
+          (dp.dutyPct / 100 * dp.maxFlowLpm).toFixed(2) + " L/min";
+      } else {
+        dpCalc.textContent = "换算流量 --";
+      }
+      dppSpinEcho(false);
+      dpHint.textContent = reason ||
+        "手动模式下拖滑块/输入频率、点叶轮启停；自动模式下由系统驱动。" +
+        "点浮层外或 × 关闭";
+    }
+    function dppGate(verb) {
+      var reason = HSF.controlBlockedReason(
+        ctx.canPerm(HSF.app.PERM.DEVICE_CONTROL));
+      if (reason) { HSF.statusMessage("禁止操作：" + reason); return false; }
+      var dp = store.get("dosingpump") || {};
+      if (!dp.fresh) {
+        HSF.statusMessage("加药计量泵数据未就绪，暂不能操作"); return false;
+      }
+      if (dp.disabled) {
+        HSF.statusMessage("加药计量泵已停用（本地设置·采集开关）");
+        return false;
+      }
+      if (!dp.online) {
+        HSF.statusMessage("加药计量泵离线，暂不能操作"); return false;
+      }
+      if (dppBusy) {
+        HSF.statusMessage("加药计量泵控制仍在进行，请稍候"); return false;
+      }
+      return true;
+    }
+    function dppSend(payload, verb) {
+      if (!dppGate(verb)) return;
+      dppBusy = true;
+      HSF.statusMessage("加药计量泵 → 正在" + verb + "…");
+      HSF.api.dosingPumpControl(payload).then(function (doc) {
+        dppBusy = false;
+        if (doc && doc.ok) {
+          /* 服务端 api 成功即广播 dosingpump（to_json 全量）⇒ SSE 回来
+           * store 更新，renderAll→refreshDppPopup 跟着刷弹卡。 */
+          HSF.statusMessage("加药计量泵：" + verb + "成功");
+        } else {
+          HSF.statusMessage("加药计量泵" + verb + "失败：" +
+            ((doc && doc.err) || "未知原因"));
+        }
+      }, function (err) {
+        dppBusy = false;
+        HSF.statusMessage("加药计量泵" + verb + "失败：" + err);
+      });
+    }
+    dpSlider.addEventListener("change", function () {
+      if (!dppOpen) return;
+      dppSend({ dutyPct: Number(dpSlider.value) }, "频率下发");
+      dppSpinEcho(false);
+    });
+    /* ---- 微调框单位换算（百分比/频率/流量 ⇄ dutyPct）----
+     * 频率 = 寄存器原值（180=100%）；流量 = duty%÷100×最大流量。
+     * 下发统一换算成 dutyPct（0x0126 只收百分比）。 */
+    var DP_SPIN_RANGES = {
+      pct:  { min: 0, max: 100, step: 1 },
+      freq: { min: 1, max: 180, step: 1 },
+      flow: { min: 0, max: 100000, step: 0.1 },
+    };
+    function dppSpinMaxFlow() {
+      var dp = store.get("dosingpump") || {};
+      return (typeof dp.maxFlowLpm === "number" && dp.maxFlowLpm > 0)
+        ? dp.maxFlowLpm : 10;
+    }
+    function dppSpinFactor() {
+      var dp = store.get("dosingpump") || {};
+      return (typeof dp.pctFactor === "number" && dp.pctFactor > 0)
+        ? dp.pctFactor : 1;
+    }
+    function dppSpinToPct(v) {
+      var u = dpUnitSel.value;
+      /* 频率(raw)→%：raw/180×100×系数；流量(L/min)→%：v÷maxFlow×100。 */
+      if (u === "freq") return v / 180 * 100 * dppSpinFactor();
+      if (u === "flow") return v / dppSpinMaxFlow() * 100;
+      return v;
+    }
+    function dppPctToSpin(pct) {
+      var u = dpUnitSel.value;
+      if (u === "freq") return pct / 100 * 180 / dppSpinFactor();
+      if (u === "flow") return pct / 100 * dppSpinMaxFlow();
+      return pct;
+    }
+    function dppSpinApplyRange() {
+      var u = dpUnitSel.value, r = DP_SPIN_RANGES[u];
+      dpSpin.min = String(r.min);
+      dpSpin.max = String(u === "flow"
+        ? dppSpinMaxFlow().toFixed(1) : r.max);
+      dpSpin.step = String(r.step);
+    }
+    function dppSpinEcho(force) {
+      /* 打开弹卡/切单位 ⇒ 无条件回填；普通刷新 ⇒ 焦点在框内不覆盖
+       * （不打断输入）。 */
+      if (!force && document.activeElement === dpSpin) return;
+      var dp = store.get("dosingpump") || {};
+      var pct = (typeof dp.dutyPct === "number") ? dp.dutyPct : 0;
+      dppSpinApplyRange();
+      dpSpin.value = String(Math.round(dppPctToSpin(pct) * 10) / 10);
+    }
+    dpUnitSel.addEventListener("change", function () {
+      dppSpinApplyRange();
+      dppSpinEcho(true);
+    });
+    dpSpin.addEventListener("change", function () {
+      if (!dppOpen) return;
+      var v = Number(dpSpin.value);
+      if (!isFinite(v)) { HSF.statusMessage("频率数值不合法"); return; }
+      var pct = dppSpinToPct(v);
+      if (pct < 0 || pct > 100) {
+        HSF.statusMessage("换算后的百分比超出 0~100%，请检查输入");
+        return;
+      }
+      dpSlider.value = String(Math.round(pct));
+      dppSend({ dutyPct: pct }, "频率下发");
+    });
+    /* [2026-12-14 弹卡去按钮] 「启动/停止」按钮已删（启停直接点叶轮，
+     * 客户端同款）⇒ dpStart/dpStop 的两个监听一并删除——漏删监听时
+     * dpStart 未定义 ReferenceError 在 mountPage 中段崩死 ⇒ router 吞
+     * 异常落占位 ⇒ 首页整页空（本机 CDP 实锅一轮）。 */
+    /* [整卡可点] 点加药卡（叶轮热区除外）⇒ 弹详情浮层。
+     * [挂接位置] doseCard/dosePumpRoot 在后面才定义 ⇒ 挂接挪到它们创建
+     * 之后（这里提前引用会 ReferenceError，整页 JS 崩 ⇒ 首页挂不上，
+     * webui 门禁 12 条 home-DOM 红的根因）。 */
+
+    function openRegPopup(idx) {
+      var reason = HSF.controlBlockedReason(
+        ctx.canPerm(HSF.app.PERM.DEVICE_CONTROL));
+      if (reason) { HSF.statusMessage("禁止操作：" + reason); return; }
+      var doc = idx === 0
+        ? (store.get("smartvalve") || {})
+        : (store.get("dosingvalve") || {});
+      var pos = Number(doc.pos);
+      if (!isFinite(pos) || pos < 0) { pos = 0; }
+      regIndex = idx;
+      regTitle.textContent = (idx === 0 ? "进水调节阀" : "加药调节阀") + " 开度";
+      regSlider.value = String(pos);
+      regValue.textContent = "当前 " + pos.toFixed(1) + "%";
+      regHint.textContent = "手动模式下拖动调节；点浮层外或 × 关闭";
+      regShade.classList.remove("hidden");
+    }
+    function closeRegPopup() {
+      regIndex = null; regDrag = null; regBusy = false;
+      if (regTimer) { clearTimeout(regTimer); regTimer = null; }
+      regShade.classList.add("hidden");
+    }
+    regSlider.addEventListener("input", function () {
+      if (regIndex === null) return;
+      regDrag = Number(regSlider.value);
+      regValue.textContent = "目标 " + regDrag.toFixed(1) + "%";
+    });
+    regSlider.addEventListener("change", function () {
+      if (regIndex === null || regDrag === null) return;
+      var idx = regIndex, pos = regDrag; regDrag = null;
+      if (regBusy) return;
+      var reason = HSF.controlBlockedReason(
+        ctx.canPerm(HSF.app.PERM.DEVICE_CONTROL));
+      if (reason) { HSF.statusMessage("禁止操作：" + reason); return; }
+      regBusy = true;
+      var name = idx === 0 ? "进水调节阀" : "加药调节阀";
+      regHint.textContent = name + " → 正在下发 " + pos.toFixed(1) + "%…";
+      var api = idx === 0 ? HSF.api.smartValveControl
+                          : HSF.api.dosingValveControl;
+      var payload = idx === 0 ? { index: 0, pos: pos } : { pos: pos };
+      api(payload).then(function (doc) {
+        regBusy = false;
+        regHint.textContent = doc && doc.ok
+          ? (name + "：已下发 " + pos.toFixed(1) + "%")
+          : (name + " 下发失败：" + ((doc && doc.err) || "未知原因"));
+      });
+    });
 
     /* ---- 第二排：压差（压差 / 压力1 / 压力2 三栏） / 流量计 / 电动球阀 ----
      * [三栏 2026-11-23 用户口径] 新增两台压力传感器（名字「压力1」「压力2」，
@@ -557,9 +1146,20 @@
      * 空白；文本内容不变（无报警时就是产水量/清洗量一行）。 */
     fmSub.style.fontSize = "18px";
     fmSub.style.fontWeight = "600";
-    var fmCard = HSF.el("div.card", null, [
-      HSF.el("div.card-title", { text: "流量计" }),
-      fmRow, fmSub,
+    /* [水流动画 2026-12-11 用户「水流还没做」] 与桌面同位置：流量计卡
+     * 数值行下方一条水流动画条（速度 ∝ 瞬时流量）。 */
+    var fmWater = makeWaterFlowStrip();
+    /* [2026-12-14 用户「过滤卡水流条没贴底边」→「再往下点对齐右边」]
+     * 过滤卡内容少、下方有剩余空间 ⇒ 水流条不会自然落底。卡改 flex 列
+     * + 水流条 margin-top:auto 推到卡底，与加药卡（同款处理）等高对齐。 */
+    fmWater.root.classList.add("flush-bottom");
+    var fmCard = HSF.el("div.card", { style: {
+      display: "flex", flexDirection: "column",
+    } }, [
+      /* [2026-12-13 用户「这个标题名字也该改改」] 卡内是瞬时流量/滤速/
+       * 产水量/清洗量（过滤工艺量）⇒ 标题「过滤」，与「加药」同口径。 */
+      HSF.el("div.card-title", { text: "过滤" }),
+      fmRow, fmSub, fmWater.root,
     ]);
 
     /* [加药卡片 2026-12-05 用户「主界面制作加药卡片，显示瞬时、平均、
@@ -571,8 +1171,165 @@
      * 三列窄格放不下「数值 + L/min」⇒ 一行一项（标签+数值+单位同行、
      * 满卡宽），标题用全名「瞬时流量/平均流量/加药量」（2026-12-09 用户
      * 口径「累计改成加药量」，桌面客户端同批）。 */
-    /* 进水泵/加药搅拌泵叶轮工厂（2026-12-09 位图动画）：内联 SVG 六扇叶；
-     * run=绿旋转（CSS @keyframes）/ stop=灰静止 / na=浅灰。样式注入一次。 */
+    /* [水流动画条 2026-12-11 用户「水流还没做」] 与桌面
+     * widgets.WaterFlowStrip 同口径：横向管路里一串水珠向右流动，
+     * **速度 ∝ 瞬时流量**。
+     *
+     * 桌面口径（WaterFlowStrip）：
+     *   · 管路 = 圆角浅槽 #DCE8F5，高 8px；
+     *   · 水珠 = 5.2×6.4 竖椭圆，间距 26px；
+     *   · 速度 px/拍(50ms) = min(12, max(1.5, value / ref × 3.2))，
+     *     ref 随单位码（m³/h=6 / L/min=60 / L/h=600，其它回落 6）；
+     *   · 颜色：有流量 蓝 #4FA3E0 / 流量 0 或无数值 灰 #B9C6D4；
+     *   · 定时器 50ms，只在**可见且有流量**时跑（隐藏/离页零开销）。
+     *
+     * 网页用 rAF 按真实帧间隔推进 offset（等价 20 拍/秒的位移速率），
+     * 判据/配色/间距与桌面逐项一致。 */
+    function makeWaterFlowStrip() {
+      if (!document.getElementById("hsf-flow-css")) {
+        var st = document.createElement("style");
+        st.id = "hsf-flow-css";
+        st.textContent =
+          ".hsf-flow-strip{position:relative;width:100%;height:10px;" +
+          "margin-top:2px;overflow:hidden}" +
+          ".hsf-flow-track{position:absolute;left:0;right:0;top:1px;" +
+          "height:8px;border-radius:4px;background:#DCE8F5}" +
+          ".hsf-flow-svg{position:absolute;left:0;top:0;height:10px;" +
+          "width:100%}" +
+          /* [2026-12-14 过滤卡贴底] 抵消 .card 底部 7px padding，让
+           * 水流条（含浅槽）紧贴卡片下边沿；margin-top:auto 在父卡为
+           * flex 列时把水流条推到卡底（内容少的卡也能贴底，与加药卡
+           * 对齐——用户「再往下点对齐右边的」）；普通流下 auto=0 无害。 */
+          ".hsf-flow-strip.flush-bottom{margin-top:auto;" +
+          "margin-bottom:-7px}";
+        document.head.appendChild(st);
+      }
+      var NS = "http://www.w3.org/2000/svg";
+      var root = HSF.el("div.hsf-flow-strip");
+      var track = HSF.el("div.hsf-flow-track");
+      root.appendChild(track);
+      var svg = document.createElementNS(NS, "svg");
+      svg.setAttribute("class", "hsf-flow-svg");
+      svg.setAttribute("preserveAspectRatio", "none");
+      root.appendChild(svg);
+
+      var SPACING = 26;          /* 水珠间距（px，桌面同值） */
+      var BEAD_W = 5.2, BEAD_H = 6.4;
+      var _value = null;         /* 数值（None/undefined = 无数据） */
+      var _unit = "";
+      var _pxPerTick = 0;        /* 桌面口径：px / 50ms 拍 */
+      var _offset = 0;
+      var _last = 0;
+      var _raf = 0;
+      var _dead = false;
+      var _beads = [];           /* 缓存的水珠 ellipse（按需重建） */
+      var _built = -1;           /* 已建水珠数量（宽度变化时重建） */
+
+      function _refFor(unit) {
+        if (unit.indexOf("L/min") >= 0) return 60.0;
+        if (unit.indexOf("L/h") >= 0) return 600.0;
+        return 6.0;
+      }
+
+      /* 建水珠：数量 = ceil(宽度 / 间距) + 2（两侧各留一颗防边缘露白）。 */
+      function _rebuild() {
+        var w = root.clientWidth || 0;
+        if (w <= 0) return;
+        var n = Math.ceil(w / SPACING) + 2;
+        if (n === _built) return;
+        while (svg.firstChild) svg.removeChild(svg.firstChild);
+        _beads = [];
+        for (var i = 0; i < n; i++) {
+          var e = document.createElementNS(NS, "ellipse");
+          e.setAttribute("rx", String(BEAD_W / 2));
+          e.setAttribute("ry", String(BEAD_H / 2));
+          e.setAttribute("cy", "5");
+          svg.appendChild(e);
+          _beads.push(e);
+        }
+        _built = n;
+      }
+
+      function _paint() {
+        var moving = (_value !== null && _value !== undefined
+                      && _value > 0);
+        var col = moving ? "#4FA3E0" : "#B9C6D4";
+        var w = root.clientWidth || 0;
+        _rebuild();
+        for (var i = 0; i < _beads.length; i++) {
+          var x = (i * SPACING - _offset) % (SPACING * _beads.length);
+          if (x < -SPACING) x += SPACING * _beads.length;
+          if (x >= -BEAD_W && x <= w + BEAD_W) {
+            _beads[i].setAttribute("cx", x.toFixed(1));
+            _beads[i].setAttribute("fill", col);
+            _beads[i].style.display = "";
+          } else {
+            _beads[i].style.display = "none";
+          }
+        }
+      }
+
+      function _visible() {
+        return !document.hidden && root.offsetParent !== null;
+      }
+      function _frame(ts) {
+        _raf = 0;
+        if (_dead || !_visible() || _pxPerTick <= 0) return;
+        if (!_last) _last = ts;
+        var dtMs = Math.min(100, Math.max(0, ts - _last));
+        _last = ts;
+        /* 桌面是 50ms 一拍位移 _pxPerTick ⇒ 速率 = _pxPerTick/50 ms。 */
+        _offset = (_offset + _pxPerTick * dtMs / 50.0) % SPACING;
+        _paint();
+        _raf = requestAnimationFrame(_frame);
+      }
+      function _kick() {
+        if (!_dead && _pxPerTick > 0 && _visible() && !_raf) {
+          _last = 0;
+          _raf = requestAnimationFrame(_frame);
+        }
+      }
+      function _stop() {
+        if (_raf) { cancelAnimationFrame(_raf); _raf = 0; }
+        _last = 0;
+      }
+      var _visHandler = function () {
+        if (document.hidden) _stop(); else _kick();
+      };
+      document.addEventListener("visibilitychange", _visHandler);
+      /* 宽度变化（窗口缩放/换页）⇒ 重建水珠数量。 */
+      var _ro = (typeof ResizeObserver === "function")
+        ? new ResizeObserver(function () { _built = -1; _paint(); })
+        : null;
+      if (_ro) _ro.observe(root);
+
+      return {
+        root: root,
+        /* 与桌面同签名 set_flow(value, unitText)。 */
+        setFlow: function (value, unitText) {
+          var v = (value === null || value === undefined)
+            ? null : Math.max(0, Number(value));
+          var unit = String(unitText || "");
+          var ref = _refFor(unit);
+          var px = 0;
+          if (v) px = Math.min(12, Math.max(1.5, v / ref * 3.2));
+          /* 同值早退（桌面同口径：稳态零重排）。 */
+          if (v === _value && unit === _unit && px === _pxPerTick) return;
+          _value = v; _unit = unit; _pxPerTick = px;
+          if (px > 0) _kick(); else _stop();
+          _paint();
+        },
+        destroy: function () {
+          _dead = true;
+          _stop();
+          if (_ro) { try { _ro.disconnect(); } catch (e) { /* ignore */ } }
+          document.removeEventListener("visibilitychange", _visHandler);
+        },
+      };
+    }
+
+    /* 进水泵/加药搅拌泵叶轮工厂（2026-12-09 位图动画）：内联 SVG 三角桨叶；
+     * run=绿旋转（rAF 驱动，2026-12-11 起跟转速）/ stop=灰静止 / na=浅灰。 */
     function makePumpImpeller() {
       function polar(cx, cy, r, deg) {
         var a = (deg - 90) * Math.PI / 180;
@@ -582,9 +1339,7 @@
       if (!document.getElementById("hsf-pump-css")) {
         var st = document.createElement("style");
         st.id = "hsf-pump-css";
-        st.textContent = "@keyframes hsfPumpSpin{to{transform:rotate(360deg)}}"
-          + ".hsf-pump-imp.run{animation:hsfPumpSpin 1.2s linear infinite}"
-          + ".hsf-pump-imp.na{opacity:45%}";
+        st.textContent = ".hsf-pump-imp.na{opacity:45%}";
         document.head.appendChild(st);
       }
       var NS = "http://www.w3.org/2000/svg";
@@ -617,14 +1372,83 @@
       hub.setAttribute("cx", "10"); hub.setAttribute("cy", "10");
       hub.setAttribute("r", "2.2"); hub.setAttribute("fill", "#FFFFFF");
       svg.appendChild(hub);
+      svg.style.transformOrigin = "50% 50%";
+
+      /* ---- 转速驱动旋转（2026-12-11 用户「搅拌泵的动画还没做」）----
+       * 桌面口径 widgets.PumpImpeller.set_rpm：每拍 100ms 转角 =
+       * clamp(rpm/rated × 45°, 1°, 45°)，rated=1440 ⇒ 额定 ≈450°/s；
+       * reverse=True ⇒ 逆时针。
+       * 网页用 rAF 按**真实帧间隔**累积（不依赖 CSS 定速动画）：
+       *   deg/s = clamp(rpm/rated × 450, 10, 450)
+       * rpm<=0 / 元素不可见 / 页面隐藏 ⇒ 停 rAF（零开销）。 */
+      var RPM_RATED = 1440;
+      var _rpm = 0;
+      var _rev = false;
+      var _angle = 0;
+      var _last = 0;
+      var _raf = 0;
+      var _dead = false;
+
+      function _visible() {
+        return !document.hidden && svg.offsetParent !== null;
+      }
+      function _frame(ts) {
+        _raf = 0;
+        if (_dead || !_visible() || _rpm <= 0) return;
+        if (!_last) _last = ts;
+        var dt = Math.min(0.1, Math.max(0, (ts - _last) / 1000));
+        _last = ts;
+        var dps = Math.max(10, Math.min(450, _rpm / RPM_RATED * 450));
+        _angle = (_angle + dps * dt * (_rev ? -1 : 1)) % 360;
+        svg.style.transform = "rotate(" + _angle.toFixed(1) + "deg)";
+        _raf = requestAnimationFrame(_frame);
+      }
+      function _kick() {
+        if (!_dead && _rpm > 0 && _visible() && !_raf) {
+          _last = 0;
+          _raf = requestAnimationFrame(_frame);
+        }
+      }
+      function _stop() {
+        if (_raf) { cancelAnimationFrame(_raf); _raf = 0; }
+        _last = 0;
+      }
+      var _visHandler = function () {
+        if (document.hidden) _stop(); else _kick();
+      };
+      document.addEventListener("visibilitychange", _visHandler);
+
       return { el: svg,
                setState: function (s) {
                  svg.setAttribute("class", "hsf-pump-imp" +
-                   (s === "run" ? " run" : "") + (s === "na" ? " na" : ""));
+                   (s === "na" ? " na" : ""));
                  var fill = PUMP_COLORS[s] || C_OFFLINE;
                  for (var j = 0; j < blades.length; j++) {
                    blades[j].setAttribute("fill", fill);
                  }
+                 /* 三态没有转速：run 给满速兜底（旧调用点行为不变——
+                  * 转起来且肉眼可见），stop/na 停。有真实转速的调用点
+                  * 应用 setRpm()。 */
+                 if (s === "run") {
+                   if (_rpm <= 0) { _rpm = RPM_RATED; _kick(); }
+                 } else {
+                   _rpm = 0; _stop();
+                 }
+               },
+               /* 与桌面同签名 set_rpm(rpm, rated=1440, reverse=False)。 */
+               setRpm: function (rpm, rated, reverse) {
+                 var v = Number(rpm) || 0;
+                 RPM_RATED = Number(rated) || 1440;
+                 _rev = !!reverse;
+                 if (v <= 0) { _rpm = 0; _stop(); return; }
+                 _rpm = v;
+                 _kick();
+               },
+               destroy: function () {
+                 _dead = true;
+                 _stop();
+                 document.removeEventListener("visibilitychange",
+                                              _visHandler);
                } };
     }
     var PUMP_COLORS = { run: C_OK, stop: C_OFFLINE, na: "#C3CAD2" };
@@ -653,28 +1477,85 @@
      * index1=加药搅拌泵 DO10）。泵只有输出点、无运行反馈 → on 是命令
      * 回显，不是实测转速。卡片显隐零改动：行在卡内（doseRows 末尾），
      * 离线/停用仍走既有 doseNote，不新增显隐分支。 */
-    /* [2026-12-09 用户「这个也修改为位图动画」] 加药搅拌泵行与进水泵同款
-     * 叶轮：转（绿）=运行中 / 静止（灰）=已停止 / 浅灰=无数据（--不编造）。 */
+    /* [2026-12-11 用户「照客户端那样做，放右边」] 桌面加药卡是**两列**：
+     * 左列三行数据（瞬时/平均/加药量），右列一个大叶轮（64px）+ 名字在
+     * 下方。网页早先是把小叶轮塞进"加药搅拌泵"文字行里（占整行），与
+     * 客户端不一致。这里改成同款两列：叶轮放大到 64、名字移到叶轮下方，
+     * 整块放卡片右侧；点击/长按拖拽豁免/三态刷新口径全部不变。 */
     var dosePumpImp = makePumpImpeller();
+    dosePumpImp.el.setAttribute("width", "64");
+    dosePumpImp.el.setAttribute("height", "64");
     var dosePumpLabel = HSF.el("span.dose-label", { text: "加药搅拌泵" });
-    var dosePumpRoot = HSF.el("div.dose-row", null,
-      [dosePumpLabel, dosePumpImp.el]);
+    var dosePumpRoot = HSF.el("div.dose-pump-side", null,
+      [dosePumpImp.el, dosePumpLabel]);
+    dosePumpRoot.style.cursor = "pointer";
+    dosePumpRoot.title = "单击启停加药搅拌泵（手动模式下可用）";
+    /* [pump-toggle-row] 长按拖拽豁免标记：触摸按住泵行是"准备点按"，
+     * 不是拖卡片——见 page pointerdown 的豁免过滤。 */
+    dosePumpRoot.classList.add("pump-toggle-row");
+    dosePumpRoot.addEventListener("click", function () { pumpToggle(1); });
     var dosePump = {
       root: dosePumpRoot,
       set_state: function (s) { dosePumpImp.setState(s); },
     };
-    var doseRows = HSF.el("div.dose-rows", null,
-      [doseInstant.root, doseAvg.root, doseTotal.root, dosePump.root]);
+    var doseDataCol = HSF.el("div.dose-data-col", null,
+      [doseInstant.root, doseAvg.root, doseTotal.root]);
+    var doseRows = HSF.el("div.dose-two-col", null,
+      [doseDataCol, dosePump.root]);
+    /* [水流动画 2026-12-11 用户「水流还没做」] 加药卡同一条：速度按
+     * L/min 量纲（ref=60），见 makeWaterFlowStrip._refFor。 */
+    var doseWater = makeWaterFlowStrip();
+    doseWater.root.classList.add("flush-bottom");
     var doseNote = HSF.el("div.card-note", { text: "无数据" });
-    var doseCard = HSF.el("div.card.dose-card", null, [
-      HSF.el("div.card-title", { text: "加药流量计" }),
-      doseRows, doseNote,
+    /* [加药计量泵状态/频率 2026-12-13] 与桌面「加药」卡同款：状态行放
+     * 在流量备注下方，数据源 = store 的 dosingpump 文档（0x00010010）。 */
+    var doseDpp = HSF.el("div.card-note", { text: "加药计量泵：--" });
+    var doseCard = HSF.el("div.card.dose-card", { style: {
+      display: "flex", flexDirection: "column",
+    } }, [
+      /* [2026-12-13 用户「卡片标题是不是应该只写加药更符合」] 卡内并排放
+       * 流量三行 + 加药搅拌泵叶轮 ⇒ 标题「加药」比「加药流量计」准确。 */
+      HSF.el("div.card-title", { text: "加药" }),
+      doseRows, doseNote, doseDpp, doseWater.root,
     ]);
+    /* [整卡可点 2026-12-13] 点加药卡（叶轮热区除外）⇒ 弹详情浮层。
+     * [挂接位置] 必须在 doseCard/dosePumpRoot 创建之后（提前引用会
+     * ReferenceError ⇒ 整页 JS 崩、首页挂不上——webui 门禁 12 条 home
+     * DOM 红的根因，本轮实锅）。 */
+    doseCard.addEventListener("click", function (ev) {
+      if (ev.target === dosePumpImp.el || dosePumpRoot.contains(ev.target)) {
+        return;                       /* 叶轮是启停热区，走原有分支 */
+      }
+      openDppPopup();
+    });
 
     var valveCells = [];
     var valveGrid = HSF.el("div.dot-grid.cols-3");
     for (var vi = 0; vi < VALVE_COUNT; vi++) {
-      var cell = dotCell();
+      var cell = (function () {
+        var bmp = makeValveBmp();
+        var name = HSF.el("div.dot-name", { text: "-" });
+        var root = HSF.el("div.dot-cell", null, [bmp.el, name]);
+        return {
+          root: root,
+          set: function (text, color, newName, moving, wantOpen, progress) {
+            bmp.set(color, !!moving, !!wantOpen, progress);
+            setText(name, newName);
+          },
+        };
+      })();
+      /* [2026-12-10 用户加的功能] 首页阀位图触摸/单击切换开关（手动模式）。
+       * 热区=整格（状态圆点+阀名）；与页 07 同通路 valveControl({index,on})。
+       * [2026-12-13] target 改由**最近命令 openCmd** 取反（动作中再点即
+       * 反向；旧口径按反馈态取反，正在打开的阀再点还是发开 ⇒ 像没反应）。 */
+      cell.root.classList.add("valve-toggle-cell");
+      cell.root.style.cursor = "pointer";
+      cell.root.title = "单击开/关该电动球阀（手动模式下可用）";
+      (function (idx) {
+        cell.root.addEventListener("click", function () {
+          toggleHomeValve(idx);
+        });
+      })(vi);
       valveCells.push(cell);
     }
     /* [摆放顺序 2026-12-01 用户口径「第一排 3 2 4，第二排 1 5 6」]
@@ -685,36 +1566,67 @@
     VALVE_GRID_ORDER.forEach(function (vi) {
       valveGrid.appendChild(valveCells[vi].root);
     });
+    /* [2026-12-10 用户加的功能] 阀卡下方两台调节阀的当前开度标签行，
+     * 单击弹出内嵌滑块浮层（手动模式拖动调开度）。 */
+    var regLabels = [];
+    var regRow = HSF.el("div.reg-row", null);
+    ["进水调节阀", "加药调节阀"].forEach(function (name, idx) {
+      var lbl = HSF.el("div.reg-label", { text: name + " --" });
+      lbl.style.cursor = "pointer";
+      lbl.title = "单击调节" + name + "开度（手动模式下可用）";
+      lbl.addEventListener("click", function () { openRegPopup(idx); });
+      regLabels.push(lbl);
+      regRow.appendChild(lbl);
+    });
     var valveCard = HSF.el("div.card", null, [
-      HSF.el("div.card-title", { text: "电动球阀" }), valveGrid]);
+      HSF.el("div.card-title", { text: "电动球阀" }), valveGrid, regRow]);
 
     /* ---- 第三排：浊度仪 / 按钮组系统状态 ---- */
     var turbBlocks = [];
     var turbTemps = [];
     var turbGrid = HSF.el("div.stat-grid.cols-2");
     for (var ti = 0; ti < TURBIDITY_COUNT; ti++) {
-      /* [数字放大 2026-11-23 用户「浊度仪卡片的数字可以大点」] 32 → 36；
-       * [900 档回落 32 2026-11-24 多尺寸门禁实测] 900 宽三列卡内容宽
-       * 311.5px，36px 两列需求 335.3px ⇒ 卡片横向溢出（347>336）。窗口
-       * 窄于 1200 时回落 32px（该档基线不溢出），宽屏仍 36px。 */
-      var turbPx = (window.innerWidth < 1200) ? 32 : 36;
-      var block = statBlock("浊度仪" + (ti + 1), "NTU", turbPx);
-      var temp = HSF.el("div.card-note.hidden");
-      var wrap = HSF.el("div", null, [block.root, temp]);
+      /* [数字放大 2026-11-23] 32 → 36；[900 档回落 32]；[2026-12-11 单位
+       * 收小 + 三档] 桌面口径 TURB_VALUE_SIZE=42 / TURB_UNIT_SIZE=22：
+       * 数值放大后单位不能一起占宽（155px 列宽实测 36px 数值+36px 单位
+       * =167px 裁字）。网页同款：数值三档 42/34/28（按窗宽），单位恒 22。
+       * 42px 数值 ≈113px + 22px 单位 ≈47px = 160？不对——22px 单位实测
+       * ~47px、42×1.3 数值 ≈108px ⇒ 合计 ~155 恰好放下（与桌面一致）。 */
+      var turbPx = (window.innerWidth < 1200) ? 28
+        : (window.innerWidth < 1366) ? 34 : 42;
+      var block = statBlock("浊度仪" + (ti + 1), "NTU", turbPx, 22);
       turbBlocks.push(block);
-      turbTemps.push(temp);
-      turbGrid.appendChild(wrap);
+      turbGrid.appendChild(block.root);
     }
+    /* [浊度仪底部行 2026-12-11 用户「照客户端优化」] 桌面口径：
+     * 水温靠左 — stretch — 说明文字居中 — stretch —「进水泵」+30px叶轮
+     * 靠右，一行两端对齐填满卡宽（水温不再藏在各自数值列下方，进水泵
+     * 也不再单独挤在说明行）。这里先把水温从各列 wrap 里抽出来统一
+     * 放底部行；两列的数值格只留数值本身。 */
+    var turbRow = HSF.el("div.turb-bottom-row");
+    /* 水温标签（带温度机型才有，缺键隐藏）——放底部行左侧。 */
+    for (var tti = 0; tti < TURBIDITY_COUNT; tti++) {
+      var tt = HSF.el("span.turb-temp.hidden");
+      turbTemps.push(tt);
+      turbRow.appendChild(tt);
+    }
+    /* 中间说明文字（罕见；无数据时显示故障说明）。 */
     var turbNote = HSF.el("div.card-note.hidden");
+    turbRow.appendChild(turbNote);
     var turbCard = HSF.el("div.card", null, [
       HSF.el("div.card-title", { text: "浊度仪" }),
-      turbGrid, turbNote]);
+      turbGrid, turbRow]);
 
+    /* [2026-12-11 用户「改成客户端的动画样式」] 4 台带灯按钮位图：
+     * 急停(黄底座红蘑菇)/启动(绿)/停止(红)/复位(蓝)，名字在下小字；
+     * slot 4~6 灯位（DO）在桌面端与前三台是同一台设备的灯 ⇒ 这里只画
+     * 4 台按钮，灯通过 set() 的 lit 参数合并进同一台（见 refreshButtons）。 */
+    var PANEL_BTN_KINDS = ["estop", "start", "stop", "reset"];
     var btnCells = [];
     var btnGrid = HSF.el("div.dot-grid.cols-4");
-    for (var bi = 0; bi < BTN_SLOT_COUNT; bi++) {
-      var bcell = dotCell();
-      bcell.set("--", C_NA, BTN_SLOT_LABELS[bi]);
+    for (var bi = 0; bi < 4; bi++) {
+      var bcell = makePanelButton(PANEL_BTN_KINDS[bi], BTN_SLOT_LABELS[bi]);
+      bcell.set(false, false, false);
       btnCells.push(bcell);
       btnGrid.appendChild(bcell.root);
     }
@@ -1202,6 +2114,13 @@
     page.addEventListener("pointerdown", function (ev) {
       if (ev.pointerType === "mouse" && ev.button !== 0) return;
       if (isDragging()) return;
+      /* [泵行豁免 2026-12-10] 泵行单击=启停控制；触摸按住 >550ms 会进
+       * 卡片长按拖拽 ⇒ 松手后 click 被 suppressUntil 吞掉（触摸"按住再
+       * 松"的习惯正好踩中，实测点击无动作）。泵行不参与卡片排序，
+       * 直接不进拖拽状态机。 */
+      if (ev.target && ev.target.closest &&
+          (ev.target.closest(".pump-toggle-row") ||
+           ev.target.closest(".valve-toggle-cell"))) return;
       var card = cardOfNode(ev.target);
       if (!card) return;
       beginLongPress(card, ev);
@@ -1448,6 +2367,7 @@
           vfdState.set("无数据", C_OFFLINE);
           vfdFreq.set("--"); vfdRpm.set("--");
           vfdPower.set("--"); vfdTorque.set("--");
+          vfdImp.setRpm(0);          /* 无数据 ⇒ 叶轮静止（桌面同口径） */
         }
         return;
       }
@@ -1523,6 +2443,11 @@
                            doc.speedRangeMax) || C_TEXT)
           : C_TEXT;
         vfdRpm.set(rpmText, rpmColor);
+        /* [搅拌泵叶轮跟随转速 2026-12-11] 与桌面 vfd_imp.set_rpm 同口径：
+         * 用**与读数同一取数**的 rpmNum（稳态对齐给定）驱动，方向跟随
+         * doc.reverse（反转运行/反转点动 ⇒ 逆时针）。rpm=0/无值 ⇒ 静止。 */
+        vfdImp.setRpm(rpmNum == null ? 0 : rpmNum, 1440,
+                      doc.reverse === true);
         vfdPower.set(power);
         vfdTorque.set(torque);
         vfdMtemp.set(mtemp, mtempColor);
@@ -1747,6 +2672,7 @@
       if (!doc.fresh) {
         fmFlow.set("--", C_TEXT, "");
         fmVel.set("--", C_TEXT, "m/h");
+        fmWater.setFlow(null);          /* 无数据 ⇒ 水珠浅灰静止 */
         setNote(fmSub, "无数据", C_OFFLINE);
         return;
       }
@@ -1754,6 +2680,10 @@
       var flowShow = (typeof doc.flow === "number"
         && Math.abs(doc.flow) < 0.005) ? 0 : doc.flow;
       fmFlow.set(fmt2(flowShow), C_TEXT, doc.flowUnitText || "");
+      /* [水流动画 2026-12-11] 与桌面同一取数（flowShow 已收负零）：
+       * 速度随瞬时流量、单位码决定基准速率。 */
+      fmWater.setFlow(flowShow == null ? null : flowShow,
+                      doc.flowUnitText || "");
       /* [滤速 2026-11-25] 服务端算好；未配面积 ⇒ null ⇒ "--"（不是 0）。
        * [负号 2026-11-25 用户实报「-0.00」] 负向流量不算过滤方向滤速 ⇒
        * 夹到 0，界面不出现负号。 */
@@ -1799,6 +2729,7 @@
         doseInstant.set("--", C_TEXT, "");
         doseAvg.set("--", C_TEXT, "");
         doseTotal.set("--", C_TEXT, "");
+        doseWater.setFlow(null);        /* 无数据 ⇒ 水珠浅灰静止 */
         setNote(doseNote, !fresh ? "无数据"
           : (doc.text || "离线：从站失联"), C_OFFLINE);
         /* 加药搅拌泵行与流量计数据无关（独立 pump 文档），离线也照刷。 */
@@ -1812,8 +2743,48 @@
       doseInstant.set(fmt2(doc.instant), C_TEXT, speedUnit);
       doseAvg.set(fmt2(doc.avg), C_TEXT, speedUnit);
       doseTotal.set(fmtCum(doc.total), C_TEXT, u);
+      /* [水流动画 2026-12-11] 瞬时流量 + 速度单位（L/min | L/h）。 */
+      doseWater.setFlow(doc.instant == null ? null : Number(doc.instant),
+                        speedUnit);
       setNote(doseNote, "", C_SUB);
       refreshDosePump();
+    }
+
+    /* [加药计量泵状态/频率 2026-12-13] 数据源 = store 的 dosingpump。
+     * 口径与桌面 _refresh_dose_dpp 同源：
+     *   · 未收到/过期 ⇒ 「--」；停用灰、离线红、未就绪橙；
+     *   · 在线 ⇒ 「运行/停止 · 频率 xx%」（dutyPct 服务端已换算 0~100）。 */
+    function refreshDoseDpp(doc) {
+      doc = doc || {};
+      var text = "加药计量泵：--";
+      var color = C_SUB;
+      if (doc.updatedMs && doc.fresh) {
+        if (doc.disabled) {
+          text = "加药计量泵：已停用";
+          color = C_OFFLINE;
+        } else if (!doc.online) {
+          text = "加药计量泵：离线";
+          color = C_FAULT;
+        } else if (!doc.ready) {
+          text = "加药计量泵：未就绪";
+          color = C_WARN;
+        } else {
+          var duty = doc.dutyPct == null
+            ? "--" : Number(doc.dutyPct).toFixed(1) + "%";
+          /* [2026-12-14 用户口径] 百分比旁并排显示具体频率数（180=100%）。 */
+          var freq = (typeof doc.freqRaw === "number")
+            ? "（" + doc.freqRaw + "）" : "";
+          if (doc.running) {
+            text = "加药计量泵：运行 · 频率 " + duty + freq;
+            color = C_OK;
+          } else {
+            text = "加药计量泵：停止 · 频率 " + duty + freq;
+            color = C_SUB;
+          }
+        }
+      }
+      if (doseDpp.textContent !== text) doseDpp.textContent = text;
+      doseDpp.style.color = color;
     }
 
     /* [加药搅拌泵状态行 2026-12-07] 数据源 = store 的 pump 文档 items[1]
@@ -1825,19 +2796,119 @@
      *     泵只有输出点无反馈，on 是命令回显（与桌面同款口径）；
      *   · pump 文档整体不新鲜 ⇒ 「--」。
      * 名字用服务端下发的 item.name（配置即加药搅拌泵），缺省兜底同名。 */
+    /* [2026-12-10 用户加的功能] 手动模式下单击泵行（叶轮动画）切换启停。
+     * 通路与泵页（page18 requestPump）同款：/api/pump/control，index
+     * 0=进水泵 / 1=加药搅拌泵；闸文案逐字同源（HSF.controlBlockedReason：
+     * 未连接/自动模式/权限不足都会被拒，服务端还有同款闸兜底）。
+     * 目标值取当前**显示口径**取反：进水泵=数字量 DO 反馈优先（与叶轮
+     * 显示一致），加药搅拌泵=命令回显 item.on。 */
+    var pumpToggleBusy = false;
+    function pumpToggle(index) {
+      var label = index === 1 ? "加药搅拌泵" : "进水泵";
+      var reason = HSF.controlBlockedReason(
+        ctx.canPerm(HSF.app.PERM.DEVICE_CONTROL));
+      if (reason) {
+        HSF.statusMessage("禁止操作：" + reason);
+        return;
+      }
+      if (pumpToggleBusy) return;
+      var pump = store.get("pump") || {};
+      var item = (pump.items || [])[index] || null;
+      var on;
+      if (index === 0) {
+        var fb = pumpDoState(digitalDocs());
+        on = (fb.on !== null) ? fb.on : !!(item && item.on);
+      } else {
+        on = !!(item && item.on);
+      }
+      var wantOn = !on;
+      pumpToggleBusy = true;
+      HSF.statusMessage(label + " → 正在" + (wantOn ? "启动" : "停止") + "…");
+      HSF.api.pumpControl({ index: index, on: !!wantOn }).then(function (doc) {
+        pumpToggleBusy = false;
+        if (doc && doc.ok) {
+          HSF.statusMessage(label + "：" + (wantOn ? "已启动" : "已停止"));
+        } else {
+          HSF.statusMessage(label + "操作失败：" +
+            ((doc && doc.err) || "未知原因"));
+        }
+      });
+    }
+
     function refreshDosePump() {
       var pump = store.get("pump") || {};
       var item = (pump.items || [])[1] || null;
       var usable = !!pump.fresh && (pump.count || 0) > 1 && item;
+      /* [2026-12-09 修] dosePump 已换成叶轮动画（set_state 三态：
+       * run=绿转 / stop=灰静止 / na=浅灰无数据，与进水泵 refreshTurbPump
+       * 同款口径）——旧的文本三参 set() 已不存在（定义漏改的调用点，
+       * dosePump.set is not a function ⇒ 整个首页渲染抛异常白屏）。 */
       if (!usable || item.ready === false) {
-        dosePump.set("--", C_NA, "");
+        dosePump.set_state("na");
         return;
       }
       if (item.on) {
-        dosePump.set("● 运行中", C_OK, "");
+        dosePump.set_state("run");
       } else {
-        dosePump.set("○ 已停止", "var(--valve-closed)", "");
+        dosePump.set_state("stop");
       }
+    }
+
+    /* ---- 首页阀开/关（2026-12-10 用户加的功能） ----
+     * 三态终态文案与页 07 requestControl 同款；服务端还有同款闸兜底。 */
+    var valveToggleBusy = false;
+    function toggleHomeValve(index) {
+      var reason = HSF.controlBlockedReason(
+        ctx.canPerm(HSF.app.PERM.DEVICE_CONTROL));
+      if (reason) {
+        HSF.statusMessage("禁止操作：" + reason);
+        return;
+      }
+      if (valveToggleBusy) return;
+      var st = store.get("valve") || {};
+      var items = st.items || [];
+      var item = st.fresh ? items[index] : null;
+      if (!item || item.ready === false) {
+        HSF.statusMessage("电动球阀" + (index + 1) + "数据未就绪，暂不能操作");
+        return;
+      }
+      var name = item.name || (VALVE_FALLBACK_NAMES[index] || ("电动球阀" + (index + 1)));
+      /* [2026-12-13 用户「点击动作中的阀有时候不会切换状态」] 目标改用
+       * **最近命令**（openCmd）取反：阀动作中按反馈态一律当"未开" ⇒
+       * 正在打开的阀再点还是发开 ⇒ 看起来没反应。openCmd 是服务端记录
+       * 的最近一次命令（动作中也成立）⇒ 动作中再点即反向。
+       * 老服务端缺 openCmd ⇒ 回落旧的到位态口径（state===2 ⇒ 关）。 */
+      var wantOn = (item.openCmd == null)
+        ? ((item.state | 0) !== 2)
+        : (!(item.openCmd === true || item.openCmd === 1));
+      valveToggleBusy = true;
+      HSF.statusMessage(name + " → 正在" + (wantOn ? "开阀" : "关阀") + "…");
+      HSF.api.valveControl({ index: index, on: !!wantOn }).then(function (doc) {
+        valveToggleBusy = false;
+        if (doc && doc.ok) {
+          HSF.statusMessage(name + (wantOn ? "：开阀命令已受理" : "：关阀命令已受理"));
+        } else {
+          HSF.statusMessage(name + "操作失败：" +
+            ((doc && doc.err) || "未知原因"));
+        }
+      });
+    }
+
+    /* [2026-12-11] 两台调节阀开度取值：smartvalve 的 pos 在 items[0]
+     * 里（多台合帧），dosingvalve 的 pos 在顶层；统一判 fresh，
+     * 读不到/非数/负值一律 null ⇒ 显示 "--"（不拿陈旧值充数）。 */
+    function regulatorPos(key) {
+      var st = store.get(key) || {};
+      if (!st.fresh) return null;
+      var v;
+      if (key === "smartvalve") {
+        var it = (st.items || [])[0];
+        v = it ? it.pos : null;
+      } else {
+        v = st.pos;
+      }
+      v = Number(v);
+      return isFinite(v) && v >= 0 ? v : null;
     }
 
     function refreshValves(doc) {
@@ -1860,8 +2931,18 @@
           text = "--";
           tone = "unconfigured";
         }
-        valveCells[i].set(text, TONE_COLOR[tone] || C_NA, name);
+        var openCmd = item ? !!item.openCmd : false;
+        var progress = item ? item.progress : null;
+        valveCells[i].set(text, TONE_COLOR[tone] || C_NA, name,
+                          tone === "moving", openCmd, progress);
       }
+      // [2026-12-10] 两台调节阀当前开度（点击弹滑块浮层）
+      [["smartvalve", 0, "进水调节阀"], ["dosingvalve", 1, "加药调节阀"]]
+        .forEach(function (entry) {
+          var p = regulatorPos(entry[0]);
+          regLabels[entry[1]].textContent = entry[2] + " " +
+            (p == null ? "--" : p.toFixed(1) + "%");
+        });
     }
 
     function refreshTurb(doc) {
@@ -1968,26 +3049,38 @@
       if (key === lastPumpKey) return;
       lastPumpKey = key;
       pumpImp.setState(state);
-      turbPumpEl.textContent = "";
-      turbPumpEl.appendChild(document.createTextNode("进水泵 "));
-      turbPumpEl.appendChild(pumpImp.el);
-      if (extra) {
-        turbPumpEl.appendChild(document.createTextNode(" " + extra));
+      /* [底部行 2026-12-11 重构] turbPumpEl = 固定三件套：
+       * span文本头("进水泵 ") + 叶轮 + extra文本节点——**元素只建一次**，
+       * 刷新只改 textContent / 显隐。早先"清空再重建"的写法把文本头
+       * 与叶轮来回摘挂（rAF 闭包脱链 + 文本头丢失），实锅两发。 */
+      if (turbPumpLabelNode) {
+        turbPumpLabelNode.textContent = "进水泵 ";
+      }
+      if (turbPumpExtraNode) {
+        turbPumpExtraNode.textContent = extra ? (" " + extra) : "";
       }
     }
 
     var turbNoteText = "";
     var lastPumpKey = null;
     var turbPumpEl = HSF.el("span");
-    /* 进水泵叶轮（内联 SVG 六扇叶；run=绿旋转 / stop=灰静止 / na=浅灰）。
-     * CSS 动画（hsfPumpSpin）注入一次；扇叶颜色 setState 时改 fill。 */
-    var pumpImp = makePumpImpeller();;
+    turbPumpEl.style.cursor = "pointer";
+    turbPumpEl.title = "单击启停进水泵（手动模式下可用）";
+    turbPumpEl.classList.add("pump-toggle-row");
+    turbPumpEl.addEventListener("click", function () { pumpToggle(0); });
+    /* 进水泵叶轮：**30px 扇形**（与桌面 _pump_spin 同款尺寸/样式）。
+     * [固定三件套 2026-12-11] 文本头 + 叶轮 + extra 一次性建好挂进
+     * turbRow，刷新只改文本内容（见 refreshTurbPump 尾部注释）。 */
+    var pumpImp = makePumpImpeller();
+    pumpImp.el.setAttribute("width", "30");
+    pumpImp.el.setAttribute("height", "30");
+    var turbPumpLabelNode = document.createTextNode("进水泵 ");
+    var turbPumpExtraNode = document.createTextNode("");
     (function placePumpLine() {
-      /* 进水泵状态并进浊度仪卡说明行（2026-11-12 参考口径）：与浊度说明
-       * 共用一行（turbNote 的兄弟），有数据时这行显示泵状态。 */
-      turbNote.parentNode.insertBefore(turbPumpEl, turbNote);
-      turbPumpEl.className = "card-note";
-      turbPumpEl.style.color = C_OFFLINE;
+      turbPumpEl.appendChild(turbPumpLabelNode);
+      turbPumpEl.appendChild(pumpImp.el);
+      turbPumpEl.appendChild(turbPumpExtraNode);
+      turbRow.appendChild(turbPumpEl);
     })();
 
     /** 在数字量模块里按服务端下发通道名找按钮组通道（参考
@@ -2037,39 +3130,39 @@
       return { dev: dev, chMap: chMap };
     }
 
+    /* [2026-12-11 带灯按钮位图] 4 台按钮 = 触点位（DI，极性按常开/常闭）
+     * + 灯位（DO 4..6）：面色=设备色恒定；灯亮=全亮+光晕；按下=凹陷。
+     * 急停红蘑菇恒亮红（pressed=急停生效）。数据源/通道名匹配不变。 */
     function refreshButtons(digitalDocs) {
       var found = findButtonChannels(digitalDocs);
       if (found === null) {
-        for (var i = 0; i < BTN_SLOT_COUNT; i++) {
-          btnCells[i].set("--", C_NA, BTN_SLOT_LABELS[i]);
+        for (var i = 0; i < btnCells.length; i++) {
+          btnCells[i].set(false, false, false);
         }
         setNote(btnNote, "未收到按钮组数据（数字量模块离线）", C_OFFLINE);
         return;
       }
       var dev = found.dev, chMap = found.chMap;
-      for (var slot = 0; slot < BTN_SLOT_COUNT; slot++) {
-        var text = "--", color = C_NA;
+      /* 设备面色顺序：0=急停红蘑菇 / 1=启动绿 / 2=停止红 / 3=复位蓝。
+       * 灯位（DO）映射：启动灯 slot4 → 启动按钮，停止灯 slot5 → 停止按钮，
+       * 复位灯 slot6 → 复位按钮；急停无灯（恒红）。 */
+      var lampSlot = [null, 4, 5, 6];
+      for (var slot = 0; slot < btnCells.length; slot++) {
+        /* 设备在线（found!==null）⇒ 每格都画设备色；缺通道只影响 pressed/
+         * lit 取默认 false（与桌面「缺通道=未按/灯灭」同款），不整格变灰。
+         * 整格浅灰只在上面设备离线分支出现。 */
+        var pressed = false, lit = false;
         var hit = chMap[slot];
         if (hit) {
-          if (hit.isDo) {
-            /* 灯：亮=绿，灭=灰。 */
-            text = dev.do && dev.do[hit.ch] && dev.do[hit.ch].on
-              ? "亮" : "灭";
-            color = (text === "亮") ? C_OK : C_NA;
-          } else {
-            var level = !!(dev.di && dev.di[hit.ch] && dev.di[hit.ch].on);
-            var pressed = BTN_NORMALLY_CLOSED[slot] ? !level : level;
-            if (slot === 0) {
-              /* 急停：常闭，1=回路正常；按下或断线 = 急停生效（红）。 */
-              text = pressed ? "急停" : "正常";
-              color = pressed ? C_FAULT : C_OK;
-            } else {
-              text = pressed ? "按下" : "未按";
-              color = pressed ? C_OK : C_NA;
-            }
-          }
+          var level = !!(dev.di && dev.di[hit.ch] && dev.di[hit.ch].on);
+          pressed = BTN_NORMALLY_CLOSED[slot] ? !level : level;
         }
-        btnCells[slot].set(text, color, BTN_SLOT_LABELS[slot]);
+        var lslot = lampSlot[slot];
+        var lhit = (lslot === null) ? null : chMap[lslot];
+        if (lhit) {
+          lit = !!(dev.do && dev.do[lhit.ch] && dev.do[lhit.ch].on);
+        }
+        btnCells[slot].set(pressed, lit, true);
       }
       var missing = [];
       for (var s2 = 0; s2 < BTN_SLOT_COUNT; s2++) {
@@ -2411,6 +3504,8 @@
       refreshDp(store.get("analog") || {});
       refreshFm(store.get("flowmeter") || {});
       refreshDosing(store.get("dosingflow") || {});
+      refreshDoseDpp(store.get("dosingpump") || {});
+      refreshDppPopup();
       refreshValves(store.get("valve") || {});
       var docs = digitalDocs();
       refreshTurb(store.get("turbidity") || {});
@@ -2419,9 +3514,22 @@
       refreshAutoCard();
     }
 
+    /* [性能 2026-12-13] SSE 触发的全页重算合并到下一帧：10 类遥测 ~10Hz
+     * 原本各调一次 renderAll（13 张卡片 + 全量按钮通道扫描），最坏每秒
+     * 上百次全页计算。store 已存最新文档，合并到 rAF 只丢"同一帧内的
+     * 重复重算"，数据不丢；200ms 兜底仍覆盖 rAF 暂停的后台标签页。 */
+    var renderQueued = false;
+    function scheduleRender() {
+      if (renderQueued) return;
+      renderQueued = true;
+      requestAnimationFrame(function () {
+        renderQueued = false;
+        renderAll();
+      });
+    }
     ["vfd", "temphum", "analog", "flowmeter", "turbidity", "pump",
-     "digital", "valve", "health"].forEach(function (kind) {
-      unsubs.push(store.on(kind, renderAll));
+     "digital", "valve", "health", "dosingpump"].forEach(function (kind) {
+      unsubs.push(store.on(kind, scheduleRender));
     });
     unsubs.push(store.on("mode", function (doc) {
       /* /api/mode 轮询与控制应答都会写回 store；这里只记最新文档。 */
@@ -2456,6 +3564,21 @@
 
     /* ---- unmount（router 调）：定时器/订阅/窗口+document 监听全清 ---- */
     activeUnmount = function () {
+      /* [2026-12-10] 调节阀浮层挂在 body 上（不在 page DOM 里）⇒ 单清浮层 */
+      if (regTimer) { clearTimeout(regTimer); regTimer = null; }
+      if (regShade.parentNode) regShade.parentNode.removeChild(regShade);
+      /* [加药卡浮层 2026-12-13] 同挂 body ⇒ 离页一并移除。 */
+      if (dpShade.parentNode) dpShade.parentNode.removeChild(dpShade);
+      /* [弹卡叶轮 2026-12-14] rAF + document 监听持有闭包 ⇒ 离页显式销毁
+       * （与上面 vfdImp 同款泄漏家族）。 */
+      try { dpImp.destroy(); } catch (e) { /* ignore */ }
+      /* [rAF 动画 2026-12-11] 三处动画（搅拌泵叶轮 / 两条水流）各自持有
+       * requestAnimationFrame + document 监听 ⇒ 离页必须显式销毁，否则
+       * rAF 持有旧 DOM 闭包、堆单调增长（与下面 2026-11-27 那批监听同款
+       * 泄漏家族）。 */
+      try { vfdImp.destroy(); } catch (e) { /* ignore */ }
+      try { fmWater.destroy(); } catch (e) { /* ignore */ }
+      try { doseWater.destroy(); } catch (e) { /* ignore */ }
       timers.forEach(function (t) { clearInterval(t); });
       timers = [];
       unsubs.forEach(function (off) { off(); });

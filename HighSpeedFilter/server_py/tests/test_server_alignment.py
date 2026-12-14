@@ -553,7 +553,13 @@ def nested_compare(name, c_doc, p_doc):
               "digitalHost", "digitalPort", "serialPorts",
               "vfdUnitId", "temphumUnitId", "turbidity1UnitId",
               "turbidity2UnitId", "flowmeterUnitId",
-              "dosingFlowUnitId", "dosingValveUnitId")),
+              "dosingFlowUnitId", "dosingValveUnitId",
+              # [加药计量泵 2026-12-12] PY 三端先行（C 端本批不同步）。
+              # [最大频率 2026-12-14] dosingPumpMaxFreq 同批 PY 先行。
+              "dosingPumpEnabled", "dosingPumpPollMs",
+              "dosingPumpSerialPort", "dosingPumpBaudrate",
+              "dosingPumpMaxFlowLpm", "dosingPumpMaxFreq",
+              "dosingPumpUnitId")),
             ("storage",
              ["enabled", "path", "sampleMs", "maxMb", "fullPolicy",
               "keepFiles", "historyTrigger"], ()),
@@ -629,7 +635,13 @@ def nested_compare(name, c_doc, p_doc):
                         "vfdUnitId", "temphumUnitId",
                         "turbidity1UnitId", "turbidity2UnitId",
                         "flowmeterUnitId", "dosingFlowUnitId",
-                        "dosingValveUnitId"},
+                        "dosingValveUnitId",
+                        # [加药计量泵 2026-12-12] PY 先行（C 端不同步）。
+                        # [最大频率 2026-12-14] dosingPumpMaxFreq 同批。
+                        "dosingPumpEnabled", "dosingPumpPollMs",
+                        "dosingPumpSerialPort", "dosingPumpBaudrate",
+                        "dosingPumpMaxFlowLpm", "dosingPumpMaxFreq",
+                        "dosingPumpUnitId"},
             "protect": {"flowmeterAlarmDebounceMs",
                         "motorOverTempEnabled", "motorOverTempLimitC",
                         "motorOverTempStop",

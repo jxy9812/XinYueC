@@ -91,6 +91,21 @@ K_MENU_BUTTON_STYLE = "menuButtonStyle"
 MENU_STYLE_TREE = "tree"
 MENU_STYLE_PAGE = "page"
 MENU_STYLES = (MENU_STYLE_TREE, MENU_STYLE_PAGE)
+#: [2026-12-13 用户「logo 也支持下动画，屏保那种」+ 追加「改多选」]
+#: 标题栏 Logo 动画改为**多选**（本地设置 → 悬浮窗 → 标题栏内容）：
+#: 可同时勾「呼吸 / 浮动 / 流光」任意组合；全不勾 = 静止。
+#: 存储值 = 逗号分隔的 id 串（如 "breath,flow"；"" = 静止）；
+#: 兼容旧单选值："off" ⇒ 静止、"breathMove" ⇒ 呼吸+浮动。
+K_LOGO_ANIM = "logoAnim"
+LOGO_ANIM_BREATH = "breath"
+LOGO_ANIM_FLOAT = "float"
+LOGO_ANIM_FLOW = "flow"
+LOGO_ANIM_IDS = (LOGO_ANIM_BREATH, LOGO_ANIM_FLOAT, LOGO_ANIM_FLOW)
+LOGO_ANIM_OPTIONS = ((LOGO_ANIM_BREATH, "呼吸"),
+                     (LOGO_ANIM_FLOAT, "浮动"),
+                     (LOGO_ANIM_FLOW, "流光"))
+#: 缺省勾「呼吸」：开箱即有一点点动效，又不至于在板端顶栏抢眼。
+K_LOGO_ANIM_DEF = LOGO_ANIM_BREATH
 #: 历史页 / 日志页每页条数。
 K_HIST_PAGE_SIZE = "histPageSize"
 K_LOG_PAGE_SIZE = "logPageSize"
@@ -217,6 +232,7 @@ _DEFAULTS = {
     K_TITLE_BADGES_LEFT: "clock",
     K_TITLE_BADGES_RIGHT: "th,health,mode,qr,camera,power",
     K_MENU_BUTTON_STYLE: MENU_STYLE_TREE,
+    K_LOGO_ANIM: K_LOGO_ANIM_DEF,   # "breath"（多选串缺省只勾呼吸）
     K_HIST_PAGE_SIZE: 0,        # 0 = 各页自己的缺省
     K_LOG_PAGE_SIZE: 0,
     K_CUM_DECIMALS: CUM_DECIMALS_DEF,  # 累计量显示位数（缺省 3 位）
@@ -349,6 +365,25 @@ def menu_button_style():
     """左上角 ☰ 的导航方式：`tree` 或 `page`（非法值回 `tree`，fail-safe）。"""
     v = get_str(K_MENU_BUTTON_STYLE, MENU_STYLE_TREE)
     return v if v in MENU_STYLES else MENU_STYLE_TREE
+
+
+def logo_anim_flags():
+    """标题栏 Logo 动画集合（set；空集 = 静止，fail-safe）。
+
+    [兼容旧单选值] "off" ⇒ 空集；"breathMove" ⇒ {breath, float}；
+    逗号串逐 token 认 LOGO_ANIM_IDS 里的 id，未知 token 丢弃。
+    """
+    raw = get_str(K_LOGO_ANIM, K_LOGO_ANIM_DEF)
+    if raw == "off":
+        return set()
+    if raw == "breathMove":
+        return {LOGO_ANIM_BREATH, LOGO_ANIM_FLOAT}
+    flags = set()
+    for tok in raw.split(","):
+        tok = tok.strip()
+        if tok in LOGO_ANIM_IDS:
+            flags.add(tok)
+    return flags
 
 
 def trend_ms():

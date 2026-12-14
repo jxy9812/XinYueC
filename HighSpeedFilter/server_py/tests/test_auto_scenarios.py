@@ -165,9 +165,13 @@ async def test_policy_matrix():
                     started = any(c[0] == proto.OP_START for c in vfd_calls)
                     acted = stopped or started
                 else:
-                    stopped = any(c[1] is False for c in pump_calls)
-                    started = any(c[1] is True for c in pump_calls)
-                    acted = bool(pump_calls)
+                    # [2026-12-13] 泵 bank 里 index 0=进水泵、1=加药搅拌泵
+                    # ⇒ 矩阵只认进水泵那一路。若不筛下标，换相策略替加药
+                    # 搅拌泵发的 STOP(1,False) 会被误当成"进水泵动了"。
+                    inlet_calls = [c for c in pump_calls if c[0] == 0]
+                    stopped = any(c[1] is False for c in inlet_calls)
+                    started = any(c[1] is True for c in inlet_calls)
+                    acted = bool(inlet_calls)
                 if policy == proto.AUTO_SWITCH_POLICY_STOP_RESTART:
                     ok = acted and stopped and not started
                     detail = "应当场停（vfd=%s pump=%s）" % (vfd_calls, pump_calls)

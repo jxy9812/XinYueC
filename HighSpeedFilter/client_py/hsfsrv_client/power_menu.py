@@ -29,6 +29,7 @@ from PyQt5.QtWidgets import (QHBoxLayout, QLabel, QPushButton, QVBoxLayout,
                              QWidget)
 
 from . import theme
+from .page_base import close_button
 
 __all__ = ["PowerBadge", "PowerMenuCard", "render_action_icon"]
 
@@ -213,15 +214,7 @@ class PowerMenuCard(QWidget):
             " background: transparent; }" % theme._tok("title_text"))
         head.addWidget(title)
         head.addStretch(1)
-        close_btn = QPushButton("×")
-        close_btn.setFixedSize(28, 28)
-        close_btn.setCursor(Qt.PointingHandCursor)
-        close_btn.setStyleSheet(
-            "QPushButton { background: transparent; border: none;"
-            " padding: 0px; color: %s; font-size: 22px; }"
-            "QPushButton:hover { background-color: %s; border-radius: 14px; }"
-            % (theme._tok("text_dim"), theme._tok("hover_bg")))
-        close_btn.clicked.connect(self.close)
+        close_btn = close_button("关闭", on_click=self.close)
         head.addWidget(close_btn)
         root.addLayout(head)
 

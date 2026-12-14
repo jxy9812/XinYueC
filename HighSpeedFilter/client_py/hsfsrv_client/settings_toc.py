@@ -115,7 +115,8 @@ REMOTE_GROUPS = (
     ("运行保护", ("水路保护", "温度与设备保护")),
     # [2026-12-05 拆卡] 顺序与页面视觉一致：设备参数卡在数据存储之前
     # （桌面构造序如此；scrollspy 从上往下高亮不能回头）。
-    ("设备参数", ("相机", "变频器参数", "加药流量计参数")),
+    ("设备参数", ("相机", "变频器参数", "加药流量计参数",
+                  "加药计量泵参数")),
     ("数据存储", ("数据存储",)),
     ("账户", ("登录策略",)),
 )
@@ -280,12 +281,23 @@ class SettingsToc(object):
         # [(三级按钮, 显示短名)]：建完二级/三级后统一按**面板既有宽度**收尾
         # （三级不参与 need，放不下的省略号——见 groups 循环之后的收窄段）。
         sub_fits = []
+        # [拆页后单组平铺 2026-12-10 用户「我说的显示全部不是展开，是
+        # 显示修改前的导航有全部」] 远端设置拆成 6 页后，每页只剩 1~3 张
+        # 卡 ⇒ `_grouped_cards()` 大多产出**恰好一个组**，而组是折叠的
+        # （默认收起）⇒ 左栏整列只看到一个组名（用户截图：只有「运行保护」）。
+        # 拆页的初衷就是"进页即见目标"，再多一层折叠是倒退。
+        # ⇒ **单组的页直接平铺该组所有卡**（不建组按钮、卡片常显、三级
+        # 小节仍可点）；多组的页维持原折叠口径（卡多到需要分组才用它）。
+        flat = len(groups) == 1
         for gname, items in groups:
+            # [单组平铺] 跳过组按钮，直接落到下面的二级条目循环。
+            if flat:
+                self._group_cards[gname] = []
             # [一级直达 2026-12-03] 恰好一个卡且 组名==卡短名 ⇒ 渲染成一个
             # 一级直达按钮（不走 toggle_group、无折叠二级条目）。该卡的小节
             # 也不铺三级——直达按钮没有「▸/▾」箭头开合区，三级默认隐藏会
             # 变成永远点不到的孤儿条目（组的收起同步收三级机制也轮不到它）。
-            if len(items) == 1 and card_short(items[0][0]) == gname:
+            if not flat and len(items) == 1 and card_short(items[0][0]) == gname:
                 short, card, full = items[0]
                 gbtn = QPushButton(gname)
                 gbtn.setObjectName(GROUP_ITEM_OBJ)
@@ -312,22 +324,24 @@ class SettingsToc(object):
                 need = max(need, QFontMetrics(bf).horizontalAdvance(
                     "▾ " + gname) + 12 * 2 + 4)
                 continue
-            gbtn = QPushButton("▸ " + gname)
-            gbtn.setObjectName(GROUP_ITEM_OBJ)
-            gbtn.setCheckable(True)
-            gbtn.setCursor(Qt.PointingHandCursor)
-            gbtn.setToolTip("展开/收起「%s」组" % gname)
-            gbtn.clicked.connect(
-                lambda _checked=False, g=gname: self.toggle_group(g))
-            tlay.addWidget(gbtn)
-            self._group_buttons.append((gname, gbtn))
-            self._group_items[gname] = []
-            self._group_cards[gname] = []
-            # 宽度实测：一级按 QSS 是粗体，用**加粗字体**量（不量会裁字）。
-            bf = QFont(gbtn.font())
-            bf.setBold(True)
-            need = max(need, QFontMetrics(bf).horizontalAdvance("▾ " + gname)
-                       + 12 * 2 + 4)
+            if not flat:
+                gbtn = QPushButton("▸ " + gname)
+                gbtn.setObjectName(GROUP_ITEM_OBJ)
+                gbtn.setCheckable(True)
+                gbtn.setCursor(Qt.PointingHandCursor)
+                gbtn.setToolTip("展开/收起「%s」组" % gname)
+                gbtn.clicked.connect(
+                    lambda _checked=False, g=gname: self.toggle_group(g))
+                tlay.addWidget(gbtn)
+                self._group_buttons.append((gname, gbtn))
+                self._group_items[gname] = []
+                self._group_cards[gname] = []
+                # 宽度实测：一级按 QSS 是粗体，用**加粗字体**量（不量会裁字）。
+                bf = QFont(gbtn.font())
+                bf.setBold(True)
+                need = max(need,
+                           QFontMetrics(bf).horizontalAdvance("▾ " + gname)
+                           + 12 * 2 + 4)
             for short, card, full in items:
                 # [三级小节] 卡 body 里扫得到 HsfSectionTitle ⇒ 卡按钮换
                 # _TocCardButton（左缘箭头命中区只折叠小节、其余照常跳卡），
@@ -357,11 +371,14 @@ class SettingsToc(object):
                 else:
                     btn.clicked.connect(
                         lambda _checked=False, c=card: self.jump(c))
-                btn.setVisible(False)          # [默认全收起]
+                # [单组平铺 ⇒ 卡片常显 2026-12-10] 本页只有一组时没有
+                # 组按钮可开合 ⇒ 卡片必须常显，否则整列空白（旧口径默认
+                # 全收起是配折叠组用的）。
+                btn.setVisible(flat)           # [默认全收起 / 单组常显]
                 tlay.addWidget(btn)
                 self._buttons.append((card, btn))
-                self._group_items[gname].append(btn)
-                self._group_cards[gname].append(short)
+                self._group_items.setdefault(gname, []).append(btn)
+                self._group_cards.setdefault(gname, []).append(short)
                 self._items_by_short.setdefault(short, btn)
                 # [宽度仍按短名实测] 有小节的卡按钮带「▸ 」前缀，但**不按
                 # 前缀量**——面板宽度是右侧卡区的既定预算，必须与没有三级

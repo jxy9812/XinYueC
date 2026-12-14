@@ -125,12 +125,17 @@ class VfdM512(object):
     """
 
     #: 读组（起始地址, 寄存器数）——按手册条目边界切分。
+    #: [砍组 2026-12-10 用户拍板「界面没用到的可以砍掉」] 原为 5 组 7 帧：
+    #: M512 从站每帧应答时延实测 ~300-550ms（从站 MCU 处理慢，与 115200
+    #: 波特率无关），7 帧 = 一拍 2.2~4s ⇒ 成功刷新间隔 2.6~4.4s，把旧阈值
+    #: 5000ms 顶穿 ⇒ 界面周期性「数据过期」。field_value 的位号映射只消费
+    #: 0x1000~0x1006（给定/频率/母线/电压/电流/功率/转矩，见下方位表）+
+    #: 0x3000 状态 + 0x8000 故障；AI1~AI3 / PID / 线速度·上电·运行时间 /
+    #: 主辅频率四组**零消费**（VFD_TELEMETRY_FIELDS 无对应位号）⇒ 全砍。
+    #: 7 帧 → 3 帧，一拍 ~0.95s。0x1007/0x1008（DI/DO 位）与 0x1000 组
+    #: 同帧顺手带回，不额外花帧。将来要用 AI/PID 再按需加回。
     READ_GROUPS = (
         (0x1000, 9),      # 1000~1008 给定/频率/母线/电压/电流/功率/转矩/DI/DO
-        (0x1009, 3),      # 1009~100B AI1~AI3
-        (0x1010, 4),      # 1010~1013 PID设定/反馈/PLC阶段/脉冲频率
-        (0x1019, 3),      # 1019~101B 线速度/上电时间/运行时间
-        (0x101F, 2),      # 101F~1020 主频率X/辅频率Y
     )
 
     ADDR_STATUS = 0x3000      # 运行状态：1正转 2反转 3停机（**数量必须=1**）
@@ -257,6 +262,13 @@ class VfdM512(object):
 
     # ---- 取数 ----
     async def poll(self, now_ms):
+        # [拍耗时诊断 2026-12-10] 「数据过期」每 ~7s 一轮而组失败为 0：
+        # 分辨「拍内被拖慢」还是「拍间被饿」——拍耗时=本拍 7 帧总时长，
+        # 距上拍=两次 poll 起点间隔（含 400ms 周期与调度延迟）。限频
+        # 每 10 拍打 1 条，量完可留（无害）。
+        _beat_t0 = time.monotonic()
+        _prev_start = getattr(self, "_beat_last_start", 0.0)
+        self._beat_last_start = _beat_t0
         """读一拍全部遥测 + 状态 + 故障码。
 
         任何一段失败都**不**清空已有数据：设备偶发丢帧时保留上一拍值，
@@ -352,6 +364,14 @@ class VfdM512(object):
         self._last_out_hz = self.output_freq_hz()
         self._mark_telemetry_valid()
         self.last_ok_ms = int(time.monotonic() * 1000)
+        self._beat_n = getattr(self, "_beat_n", 0) + 1
+        if self._beat_n % 10 == 1:
+            _done = time.monotonic()
+            _gap = ((_beat_t0 - _prev_start) * 1000.0
+                    if _prev_start > 0 else -1.0)
+            print("[vfd-beat] 拍耗时 %.0fms 距上拍 %.0fms 拍号 %d"
+                  % ((_done - _beat_t0) * 1000.0, _gap, self._beat_n),
+                  flush=True)
 
     def _note_group_failures(self, failed):
         """组级失败：限频打一行（含地址与异常码），**不冒泡成告警**。
@@ -1774,7 +1794,7 @@ class SmartValve(object):
     （同 TempHum 口径：RTU 下"非法请求"大多表现为静默超时，偶发一拍
     超时是常态，一失败就掉线会让健康表在「正常/失联」之间闪跳）。
 
-    [命令超时] 下发目标后若超 move_timeout_ms 仍未到位（|pos-target|>0.5），
+    [命令超时] 下发目标后若超 move_timeout_ms 仍未到位（|pos-target|>1.0），
     写停止 + 判 Fault——真机行程约 9s、20s 是两倍余量；卡死的执行器不能
     让它一直顶着力矩空转。下一次 set_position 清超时（重新计时）。
     """
@@ -1976,7 +1996,7 @@ class SmartValve(object):
 
         # ---- 命令跟踪：到位收口 / 超时判故障 ----
         if self._cmd_active and self._cmd_target is not None \
-                and abs(self.pos_pct - self._cmd_target) <= 0.5:
+                and abs(self.pos_pct - self._cmd_target) <= 1.0:
             self._cmd_active = False       # 已到位，不再计时
         if (self._cmd_active and self._cmd_target is not None
                 and (now_ms - self._cmd_at) > self.move_timeout_ms):
@@ -2131,8 +2151,12 @@ class ZxqSmartValve(object):
     REG_REMOTE = 0x0000
     #: 远程位的值。
     REMOTE_ON = 1
-    #: 到位阈值（百分点）：|pos - 目标| ≤ 0.5 视为到位（纯开度判据）。
-    ARRIVED_EPS = 0.5
+    #: 到位阈值（百分点）：|pos - 目标| ≤ 1.0 视为到位（纯开度判据）。
+    #: [2026-12-10 实锅 0.5→1.0] 现场 1%→100% 全行程下发，超时时刻
+    #: pos=99.4% vs 目标 100%——差 0.6% 被 0.5% 死区判成"未到位"⇒ 动作
+    #: 超时+故障锁存（1 秒后设备自己走到 100%，证明没坏、是端点爬行）。
+    #: 执行器端点机械精度就是 ±1% 量级，死区放宽到 1.0%。
+    ARRIVED_EPS = 1.0
     #: 连续失败多少拍才判离线（同 SmartValve；500ms 拍 → 约 1.5s）。
     FAILS_TO_OFFLINE = 3
 
@@ -2402,14 +2426,28 @@ class DosingFlowMeter(object):
       产品信息 0x01142C01 → "K24-0114-2C01"（word0/word1 各 4 位十六进制，
       拼 "K24-%04X-%04X"）；硬件/软件按 8 位十六进制原样显示。
 
-    [读法——避免超长帧] 每拍两帧：0x0009×14（0x0009~0x0016）+
-    0x0017×3（0x0017~0x0019）；产品/硬件/软件 0x0003×6 **只在首拍（或
-    info 未加载）读一次**——失败下拍重试，不阻塞主数据（信息区读不到
-    只影响"设备信息行"展示，主读数照常）。
+    [读法——分层轮询 2026-12-14] **每拍只读 1 帧** 0x0017×3（瞬时流速
+    +保留+时间单位，快变量=活性判据）；慢变量主数据 0x0009×14（计量值/
+    班累/总累/平均流速/单价/单位/系数/校正脉冲/时间戳）每
+    SLOW_EVERY_POLLS 拍读一次（poll 500ms ⇒ 10s；历史入库 60s/拍，绰绰
+    有余）；产品/硬件/软件 0x0003×6 **只在首拍（或 info 未加载）读
+    一次**——失败下拍重试，不阻塞主数据。
+
+    [为什么不再合并读/两帧都读 —— 2026-12-14 板端实锅] 2026-12-12 曾把
+    两帧合并成一帧 0x0009×17"省一帧"，但 K24 固件处理 17 连读的响应
+    **超过主站 400ms 超时** ⇒ 每拍首败无应答 + 重试第 2 次才成功 ≈ 每次
+    占线 800ms+，而 poll_ms=500 ⇒ 这台把共享的 ttyS3@115200 **整条总线
+    占死**：变频器 7 读组全被拖成超时重试（vfd-beat 一拍 50ms → 3.1s），
+    全链路数据刷新变慢，stale=5s 的设备在阈值边缘反复翻转 ⇒ 报警表每
+    分钟刷 74 条「设备离线/数据过期/已恢复正常」。A/B 实证：停用这台
+    后 vfd-beat 立刻回落 50ms、告警归 0。**慢从站的占线时间 ∝ 每拍读量
+    —— 共享总线上"读得少"比"读得巧"重要。**
 
     [在线判定] 连续 FAILS_TO_OFFLINE 拍失败才判离线，之前保留上一拍数据
     （同 SmartValve/TempHum 口径：RTU 下偶发一拍超时是常态，一失败就掉线
-    会让健康表在「正常/失联」之间闪跳）。
+    会让健康表在「正常/失联」之间闪跳）。活性判据只看**每拍的流速帧**；
+    慢变量帧失败保留旧值、不冒泡（只有从未成功过才按整拍失败计——
+    不能把"没读到"说成 0）。
 
     [只读] 本类不提供写控制（不暴露清零/改单价——单价/单位等 R/W 寄存器
     属仪表标定参数，远程误写等于改表；需要时再开专用命令面）。
@@ -2420,7 +2458,7 @@ class DosingFlowMeter(object):
     MAIN_ADDR = 0x0009
     MAIN_COUNT = 14
     #: 主数据第二帧：0x0017 起 3 个寄存器（瞬时流速 + 0x0018 保留 +
-    #: 时间单位，0x0017~0x0019）。
+    #: 时间单位，0x0017~0x0019）。**每拍读这一帧**（快变量=活性判据）。
     TAIL_ADDR = 0x0017
     TAIL_COUNT = 3
     #: 信息区：0x0003 起 6 个寄存器（产品 0x0003×2 / 硬件 0x0005×2 /
@@ -2429,6 +2467,15 @@ class DosingFlowMeter(object):
     INFO_COUNT = 6
     #: 连续失败多少拍才判离线（采集周期 1000ms ⇒ 约 3s）。
     FAILS_TO_OFFLINE = 3
+    #: [分层轮询 2026-12-14] 慢变量主数据（0x0009×14）每这么多拍读一次。
+    #: poll_ms=500 ⇒ 10s。**5s 节奏（10 拍）实测否决**：10:45 部署 10 拍
+    #: 版后 35 秒整条路A又被占死（vfd-beat 3.1s、全站翻转、重试也失败
+    #: 无 rtu-retry 日志），停用站7 立即恢复——14 连读上一发还没消化完
+    #: 又来一发，K24 固件被拖入超时恶性循环；10s 节奏下 18 分钟全程干净
+    #: （对照进程 6030）。历史入库 60s/拍，10s 刷新足够。**不再一帧连读
+    #: 0x0009×17**——那正是 2026-12-14 板端把整条路A占死的根因（见类
+    #: 注释「为什么不再合并读」）。
+    SLOW_EVERY_POLLS = 20
 
     def __init__(self, master_factory, unit_id, bus="b", name="加药流量计",
                  log=None):
@@ -2461,12 +2508,67 @@ class DosingFlowMeter(object):
         self.last_ok_ms = 0
         self.last_error = ""
         self._fail_streak = 0
+        #: [分层轮询 2026-12-14] 拍计数（驱动慢变量帧的「每 N 拍读一次」）
+        #: 与主数据帧「是否成功过」——没成功过时主数据失败按整拍失败计
+        #: （快照不能把"没读到"说成 0），成功过之后失败保留旧值不冒泡。
+        self._slow_tick = 0
+        self._main_ok = False
+        self._slow_fail_logged = False
+        # ---- 响应耗时标定（2026-12-14，见 _latency_report）----
+        self._latency = {}        #: 桶名 → [ms, ...]（打印后清空）
+        self._lat_next = 0        #: 下次打印时刻（首拍对齐 +30s）
 
     # ---- 连接 ----
     def _master_get(self):
         if self._master is None:
             self._master = self._master_factory()
+            # [响应耗时标定 2026-12-14] 真 master（RtuMaster）挂耗时钩子
+            # ——本从站每笔事务的实测耗时喂给 _on_latency（按帧分类：
+            # 流速/慢变/信息），每 30s 打一行汇总；master 层另有全站
+            # [rtu-latency] 汇总（modbus.LatencyWindow）。假/sim master
+            # 没有该属性，getattr 守卫跳过。
+            if hasattr(self._master, "latency_hook"):
+                self._master.latency_hook = self._on_latency
         return self._master
+
+    #: 耗时桶：寄存器地址 → 展示名（流速帧/慢变量帧/信息区）。
+    _LAT_BUCKETS = ((0x0017, "流速"), (0x0009, "慢变"), (0x0003, "信息"))
+
+    def _on_latency(self, unit, addr, elapsed_s):
+        """master 耗时钩子：只收本从站样本（共享 master 上别的站忽略）。"""
+        if unit != self.unit_id:
+            return
+        ms = float(elapsed_s) * 1000.0
+        for base, name in self._LAT_BUCKETS:
+            if addr == base:
+                self._latency.setdefault(name, []).append(ms)
+                return
+
+    def _latency_report(self, now_ms):
+        """每 30s 打一行实测耗时（P50/P95/max + 疑似超时截断个数）。
+
+        [为什么] K24 偶发首败（>400ms 超时→重试成功）——把超时从 400ms
+        标定成实测分布的稳妥值（用户口径：测出来后按这个时间直接用）。
+        标定完成后此打点保留（30s 一行，无害），持续盯着该表的响应健康。
+        """
+        if now_ms < self._lat_next:
+            return
+        self._lat_next = now_ms + 30000
+        parts = []
+        for _base, name in self._LAT_BUCKETS:
+            samples = self._latency.pop(name, None) or []
+            if not samples:
+                continue
+            s = sorted(samples)
+            n = len(s)
+            p50 = s[int(n * 0.5)]
+            p95 = s[min(n - 1, int(n * 0.95))]
+            near_cap = sum(1 for v in s if v >= 380.0)
+            parts.append("%s n=%d P50=%.0fms P95=%.0fms max=%.0fms"
+                         " ≥380ms:%d" % (name, n, p50, p95, s[-1],
+                                         near_cap))
+        if parts:
+            self._log("[k24-latency] %s" % "  ".join(parts))
 
     async def close(self):
         await close_master(self._master)
@@ -2501,49 +2603,93 @@ class DosingFlowMeter(object):
         self.software = self._info_text(vals[4], vals[5])
 
     # ---- 采集 ----
-    async def poll(self, now_ms):
-        """读一拍：主数据两帧 + （首拍/未加载）信息区一帧。
+    async def _read_main(self, master):
+        """读慢变量主数据 0x0009×14 并解码（分层轮询的低频腿）。
 
-        [失败语义] 任一帧失败按整拍失败计（fail streak）——主数据两帧是
-        同一刻快照，半帧成功会造成"计量值是这拍、瞬时流速是上拍"的错位；
-        连续 FAILS_TO_OFFLINE 拍才判离线，之前保留上一拍数据。信息区失败
-        **不**计失败（下拍重试，不阻塞主数据——规格 §3.1 口径）。
+        [失败语义] 成功过（_main_ok）之后失败只保留旧值、限频记一行，
+        **不冒泡**——活性判据是每拍的流速帧，慢变量一拍读不到不该把设备
+        打成离线。从未成功过则抛给调用方按整拍失败计（快照不能把
+        "没读到"说成 0）。
+        [retries=0 2026-12-14] 慢变量帧失败**不重试**——共享总线 105%
+        超饱和的尖峰来源就是它：慢态偶发超时走「400ms 超时 + 400ms 重试
+        + 冷却」≈ 单拍 800ms 占用（poll-plan 的 dur EWMA 被拉到 677ms）。
+        数据 20 拍（SLOW_EVERY_POLLS）后下一轮自然补上，无感；失败保留
+        旧值的语义不变。
+        """
+        vals = await master.read(3, self.MAIN_ADDR, self.MAIN_COUNT,
+                                 unit=self.unit_id, retries=0)
+        if len(vals) < self.MAIN_COUNT:
+            raise modbus.ModbusError(
+                "主数据读回不足（%d/%d）" % (len(vals), self.MAIN_COUNT))
+        v = vals
+        self.dose = self._long32(v[0], v[1]) / 1000.0          # 0x0009 ×2
+        self.shift_total = self._long32(v[2], v[3]) / 1000.0   # 0x000B ×2
+        self.grand_total = self._long32(v[4], v[5]) / 1000.0   # 0x000D ×2
+        self.avg = self._long32(v[6], v[7]) / 100.0            # 0x000F ×2
+        self.price = (int(v[8]) & 0xFFFF) / 100.0              # 0x0011
+        self.unit_code = int(v[9]) & 0xFFFF                    # 0x0012
+        self.coefficient = (int(v[10]) & 0xFFFF) / 1000.0      # 0x0013
+        self.pulse = int(v[11]) & 0xFFFF                       # 0x0014
+        self.timestamp = self._long32(v[12], v[13])            # 0x0015 ×2
+        self._main_ok = True
+        self._slow_fail_logged = False
+
+    async def poll(self, now_ms):
+        """读一拍（分层轮询 2026-12-14）：
+
+        · **每拍**：0x0017×3 流速帧（快变量）——失败按整拍失败计；
+        · **每 SLOW_EVERY_POLLS 拍**（首拍必读）：0x0009×14 主数据
+          （慢变量）——成功过之后失败保留旧值、不冒泡；
+        · **首拍/未加载**：0x0003×6 信息区——失败下拍重试，不冒泡。
+
+        [为什么] K24 固件处理 17 连读 >400ms ⇒ 每拍首败+重试 ≈ 800ms+
+        占线，poll 500ms 直接把共享总线占死（2026-12-14 板端实锅，见类
+        注释）。每拍只发 9 字节应答的小帧，占线降一个量级；慢变量 10~20s
+        刷一次对累计/参数展示足够（历史入库 60s/拍）。
         """
         master = self._master_get()
+        self._slow_tick += 1
         try:
-            main_vals = await master.read(3, self.MAIN_ADDR, self.MAIN_COUNT,
-                                          unit=self.unit_id)
-            if len(main_vals) < self.MAIN_COUNT:
-                raise modbus.ModbusError(
-                    "主数据读回不足（%d/%d）" % (len(main_vals), self.MAIN_COUNT))
-            tail_vals = await master.read(3, self.TAIL_ADDR, self.TAIL_COUNT,
-                                          unit=self.unit_id)
-            if len(tail_vals) < self.TAIL_COUNT:
-                raise modbus.ModbusError(
-                    "流速读回不足（%d/%d）" % (len(tail_vals), self.TAIL_COUNT))
+            t = await master.read(3, self.TAIL_ADDR, self.TAIL_COUNT,
+                                  unit=self.unit_id)
         except modbus.ModbusError as exc:
             self._fail_streak += 1
             self.last_error = str(exc)
             if self._fail_streak >= self.FAILS_TO_OFFLINE:
                 self.online = False
             raise
-        v = main_vals
-        self.dose = self._long32(v[0], v[1]) / 1000.0       # 0x0009 ×2
-        self.shift_total = self._long32(v[2], v[3]) / 1000.0  # 0x000B ×2
-        self.grand_total = self._long32(v[4], v[5]) / 1000.0  # 0x000D ×2
-        self.avg = self._long32(v[6], v[7]) / 100.0          # 0x000F ×2
-        self.price = (int(v[8]) & 0xFFFF) / 100.0            # 0x0011
-        self.unit_code = int(v[9]) & 0xFFFF                  # 0x0012
-        self.coefficient = (int(v[10]) & 0xFFFF) / 1000.0    # 0x0013
-        self.pulse = int(v[11]) & 0xFFFF                     # 0x0014
-        self.timestamp = self._long32(v[12], v[13])          # 0x0015 ×2
-        t = tail_vals
+        if len(t) < self.TAIL_COUNT:
+            self._fail_streak += 1
+            self.last_error = "流速读回不足（%d/%d）" % (len(t),
+                                                        self.TAIL_COUNT)
+            if self._fail_streak >= self.FAILS_TO_OFFLINE:
+                self.online = False
+            raise modbus.ModbusError(self.last_error)
         # [0x0017~0x0019 三字] 寄存器表是**紧凑排布**（每个 2 字量占两个
         # 连续地址：0x0015 时间戳×2 → 0x0017 瞬时流速×2 → 0x0019 时间
         # 单位）：t[0]=流速高字、t[1]=流速低字（"0x0018 忽略"按低字随
         # 拼装口径理解，不再单独解读）、t[2]=0x0019 时间单位。
         self.instant = self._long32(t[0], t[1]) / 100.0      # 0x0017 ×2
         self.time_unit = int(t[2]) & 0xFFFF                  # 0x0019
+        # ---- 慢变量腿：首拍必读，之后每 N 拍一次 ----
+        if self._slow_tick == 1 or (self._slow_tick % self.SLOW_EVERY_POLLS
+                                    == 0):
+            try:
+                await self._read_main(master)
+            except modbus.ModbusError as exc:
+                if not self._main_ok:
+                    # 从未成功过：按整拍失败计（不能把"没读到"报成 0）。
+                    self._fail_streak += 1
+                    self.last_error = "主数据 %s" % exc
+                    if self._fail_streak >= self.FAILS_TO_OFFLINE:
+                        self.online = False
+                    raise
+                # 成功过：保留旧值，限频记一行（10s 一轮，不刷屏）。
+                self.last_error = str(exc)
+                if not self._slow_fail_logged:
+                    self._slow_fail_logged = True
+                    self._log("%s 慢变量读失败（保留旧值，下轮重试）：%s"
+                              % (self.name, exc))
         # 信息区只在首拍（或尚未加载成功）读一次；失败不冒泡（下拍重试）。
         if not (self.product and self.hardware and self.software):
             try:
@@ -2554,11 +2700,12 @@ class DosingFlowMeter(object):
             except modbus.ModbusError as exc:
                 self._log("%s 设备信息读取失败（下拍重试）：%s"
                           % (self.name, exc))
-        # ---- 成功收口 ----
+        # ---- 成功收口（以每拍的流速帧为准）----
         self._fail_streak = 0
         self.online = True
         self.last_ok_ms = now_ms
         self.last_error = ""
+        self._latency_report(now_ms)
 
     # ---- 健康 ----
     def health(self, now_ms, stale_ms):
@@ -2889,3 +3036,187 @@ class DosingValve(object):
         if self.state == proto.HsfValveState.Fault:
             return proto.HEALTH_FAULT, 0, True, (self.fault_text or "调节阀故障")
         return proto.HEALTH_OK, 0, True, ""
+
+
+class DosingPump(object):
+    """雷德西浦电磁计量泵（Modbus-RTU，路 A 115200-N-8-1，站号缺省 9）。
+
+    [协议口径] 厂家说明书 V03（截图已核实）：FC03 读 / FC06 写，CRC16(A001)，
+    16 位寄存器。命令间隔 >20ms（master 已有站间 gap，本类不再加）。
+
+    寄存器：
+      0x0000 站号   R/W 1~250      -> 新设备固定站号 9（cfg 可改）
+      0x0001 波特率 R/W 1=9600/2=19200/3=115200
+      0x0002 运行频率 R/W 1~180    -> **180=100%（2026-12-14 用户拍板）**。
+                                     [口径演变] 厂家说明书 V03 曾说 1~200
+                                     （200=100%），板上受控写实测：写 200
+                                     固件钳到 180（回显 00b4）⇒ 实际满量程
+                                     就是 180，用户确认按 180=100% 口径。
+      0x0003 泵使能   R/W 0=停 1=工作
+
+    [换算] duty_pct = raw / 1.8（0~100%，180=100%）；写时
+    raw = clamp(round(pct*1.8),1,180)，在设备类内部先钳位（fail-closed），
+    不把超限值发给总线。pct_factor 系数在此基础上修正（见 raw_of/pct_of）。
+
+    [在线判定] 连续 FAILS_TO_OFFLINE(3) 拍失败才判离线，之前保留上一拍数据。
+    """
+
+    #: FC03 读 0x0002×2（频率+使能）一帧。
+    REG_DUTY = 0x0002
+    REG_ENABLE = 0x0003
+    #: 频率满量程原始值（180=100%；2026-12-14 用户拍板，原厂家口径 200
+    #: 实测被固件钳到 180 ⇒ 满量程就是 180）。RAW_MAX 与它合并（下发
+    #: 钳位、换算基数同一个值，UI 滑块上限同步 100%）。
+    RAW_FULL = 180
+    #: 连续失败多少拍才判离线（采集周期 1000ms ⇒ 约 3s）。
+    FAILS_TO_OFFLINE = 3
+
+    def __init__(self, master_factory, unit_id, bus="a", name="加药计量泵",
+                 log=None, poll_ms=1000, pct_factor=None):
+        self._master_factory = master_factory
+        self._master = None
+        self.unit_id = int(unit_id)
+        self.bus = bus if bus in ("a", "b") else "a"
+        self.name = name
+        self.poll_ms = proto.DOSING_POLL_MS_DEF if not isinstance(
+            poll_ms, int) or isinstance(poll_ms, bool) or poll_ms <= 0 \
+            else poll_ms
+        # [百分比换算系数 2026-12-14] 厂家说 1~200 是百分比(200=100%)，但
+        # 口径未必准 ⇒ 用系数修正：duty% = raw/200 * factor（读）、
+        # raw = duty%/factor * 200（写）。默认 1.0 = 老行为，非法回缺省。
+        # fail-closed：factor<=0 / 非数字 / 超范围一律回 1.0，绝不把 0
+        # 或负数带进除法。
+        try:
+            _f = float(pct_factor)
+        except (TypeError, ValueError):
+            _f = proto.DOSING_PUMP_PCT_FACTOR_DEF
+        if not (proto.DOSING_PUMP_PCT_FACTOR_MIN <= _f
+                <= proto.DOSING_PUMP_PCT_FACTOR_MAX):
+            _f = proto.DOSING_PUMP_PCT_FACTOR_DEF
+        self.pct_factor = _f
+        self._log = log or (lambda msg: None)
+        # ---- 工程值（上一拍快照）----
+        #: 运行频率百分比（0~100%，raw/1.8，180=100%）。
+        self.duty_pct = 0.0
+        #: 原始频率数（寄存器 0x0002 原值；主界面与百分比并排显示用）。
+        self.freq_raw = 0
+        #: 泵使能（bool；寄存器 0x0003）。
+        self.running = False
+        # ---- 通讯状态 ----
+        self.enabled = True           #: 装配处与 cfg 条目同步
+        self.online = False
+        self.last_ok_ms = 0
+        self.last_error = ""
+        self._fail_streak = 0
+
+    # ---- 连接 ----
+    def _master_get(self):
+        if self._master is None:
+            self._master = self._master_factory()
+        return self._master
+
+    async def close(self):
+        await close_master(self._master)
+        self._master = None
+
+    # ---- 换算 ----
+    def raw_of(self, pct):
+        """频率百分比 → 原始频率码。
+
+        [系数 2026-12-14] raw = pct / factor * 1.8（180=100%），再
+        clamp(1,180)。factor=1 时即满量程口径；factor>1 表示厂家百分比
+        偏大（同样 pct 需要更小的 raw），与 pct_of 严格互逆。
+        """
+        try:
+            # raw = pct / factor * (RAW_FULL/100) = pct/factor*1.8
+            raw = int(round(float(pct) * (self.RAW_FULL / 100.0)
+                            / self.pct_factor))
+        except (TypeError, ValueError, ZeroDivisionError):
+            raw = 1
+        return max(1, min(self.RAW_FULL, raw))
+
+    def pct_of(self, raw):
+        """原始频率码 → 百分比（raw/180*100*factor，夹 0~100）。"""
+        try:
+            return max(0.0, min(100.0,
+                                int(raw) / (self.RAW_FULL / 100.0)
+                                * self.pct_factor))
+        except (TypeError, ValueError):
+            return 0.0
+
+    # ---- 采集 ----
+    async def poll(self, now_ms):
+        """读一拍：FC03 读 0x0002×2 → 频率百分比 + 使能，状态收口。
+
+        失败与 DosingValve 同口径：连续 FAILS_TO_OFFLINE 拍才判离线，
+        失败沿调用链冒泡给 _poll_loop 记日志。
+        """
+        master = self._master_get()
+        try:
+            vals = await master.read(3, self.REG_DUTY, 2,
+                                     unit=self.unit_id)
+        except modbus.ModbusError as exc:
+            self._fail_streak += 1
+            self.last_error = str(exc)
+            if self._fail_streak >= self.FAILS_TO_OFFLINE:
+                self.online = False
+            raise
+        if not vals or len(vals) < 2:
+            self._fail_streak += 1
+            self.last_error = "频率/使能读回为空"
+            raise modbus.ModbusError(self.last_error)
+        self.duty_pct = self.pct_of(vals[0])
+        self.freq_raw = int(vals[0])
+        self.running = bool(int(vals[1]))
+        self._fail_streak = 0
+        self.online = True
+        self.last_ok_ms = now_ms
+        self.last_error = ""
+
+    # ---- 控制 ----
+    async def set_frequency_pct(self, pct):
+        """下发运行频率百分比（FC06 写 0x0002，
+        raw=clamp(round(pct*1.8),1,180)，180=100%）。
+
+        超限值在设备类内部先钳位（fail-closed），不把越界值发到总线。
+        :returns: (ok, err)
+        """
+        raw = self.raw_of(pct)
+        master = self._master_get()
+        try:
+            await master.write_single(6, self.REG_DUTY, raw,
+                                      unit=self.unit_id, priority=True)
+        except modbus.ModbusError as exc:
+            return False, "下发频率失败：%s" % exc
+        # [回读即真相] 写成功按 raw 更新工程值（下一拍 poll 再真回读校正）。
+        self.duty_pct = self.pct_of(raw)
+        self.freq_raw = raw
+        return True, ""
+
+    async def set_running(self, on):
+        """下发泵使能（FC06 写 0x0003=1/0）；回读值相同则跳过写（幂等）。
+
+        :returns: (ok, err)
+        """
+        want = bool(on)
+        if self.running == want:
+            return True, ""
+        master = self._master_get()
+        try:
+            await master.write_single(6, self.REG_ENABLE, 1 if want else 0,
+                                      unit=self.unit_id, priority=True)
+        except modbus.ModbusError as exc:
+            return False, "下发使能失败：%s" % exc
+        self.running = want
+        return True, ""
+
+    # ---- 健康 ----
+    def health(self, now_ms, stale_ms):
+        if not self.enabled:
+            return proto.HEALTH_OFFLINE, 0, False, "未配置"
+        if not self.online:
+            return proto.HEALTH_OFFLINE, 0, False, "从站失联"
+        if now_ms - self.last_ok_ms > stale_ms:
+            return proto.HEALTH_STALE, 0, True, "无有效数据"
+        return proto.HEALTH_OK, 0, True, ""
+

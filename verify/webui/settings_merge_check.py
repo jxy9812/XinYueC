@@ -371,16 +371,29 @@ return {ok: !!head && head.textContent.trim() === '本地设置'
         names = snap.get("names") or []
         nav = snap.get("nav") or []
         sub12 = (snap.get("subMenus") or {}).get("12") or []
+        sub14 = (snap.get("subMenus") or {}).get("14") or []
+        # [2026-12-11 远端设置拆 6 页] 页表 19 → 25（19~24 追加末尾）；
+        # **导航仍是 17 项**（六个子页在 NAV_HIDDEN_PAGES 里，只从
+        # 「设置 → 远端设置」的六个大卡进入）⇒ 这条同时锁页表齐与
+        # 「主导航不显示子页」。
         checker.run_py(
-            "B1 后端页表=19 页 / 页名 19 项 / 导航 17 项 / 无 16-17 旧残骸",
-            snap.get("count") == 19 and len(names) == 19 and len(nav) == 17
+            "B1 后端页表=25 页 / 页名 25 项 / 导航 17 项 / 无 16-17 旧残骸",
+            snap.get("count") == 25 and len(names) == 25 and len(nav) == 17
             and names[13] == "本地设置"
             and names[16] == "Web 设置" and names[17] == "相机"
             and names[18] == "流量"
+            and names[19:25] == ["运行控制", "采集与显示", "运行保护",
+                                 "设备参数", "数据存储", "账户"]
             and "悬浮窗设置" not in names and "窗口设置" not in names,
-            "count=%s names=%d nav=%d names[13]=%r names[16:19]=%r" %
+            "count=%s names=%d nav=%d names[13]=%r names[19:25]=%r" %
             (snap.get("count"), len(names), len(nav),
-             names[13] if len(names) > 13 else None, names[16:19]))
+             names[13] if len(names) > 13 else None, names[19:25]))
+        checker.run_py(
+            "B1b 远端设置（页 14）六个子项入口（19~24 逐项同序同号）",
+            [(e.get("name"), e.get("page")) for e in sub14] ==
+            [("运行控制", 19), ("采集与显示", 20), ("运行保护", 21),
+             ("设备参数", 22), ("数据存储", 23), ("账户", 24)],
+            "subMenus[14]=%r" % (sub14,))
         checker.run_py(
             "B2 设置菜单（页 12）只剩 3 个入口",
             len(sub12) == 3

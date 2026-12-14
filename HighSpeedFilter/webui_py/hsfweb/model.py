@@ -101,7 +101,9 @@ KIND_TEXT = {0: "变频器", 1: "温湿度", 2: "流量计", 3: "模拟量",
              8: "相机", 9: "进水调节阀",
              # [加药系统 2026-12-03] 类别 10/11（与 server_py / client_py
              # proto 逐值同步；报警页「类型」列与设备健康「类型」列共用）。
-             10: "加药流量计", 11: "加药调节阀"}
+             10: "加药流量计", 11: "加药调节阀",
+             # [2026-12-12] 加药计量泵（proto.KIND_DOSING_PUMP=12）。
+             12: "加药计量泵"}
 
 #: 告警**来源类别**（服务端 alarms 表的 kind 列）→ 「类型」列文案。
 #:
@@ -1619,6 +1621,10 @@ class ValveState(object):
                 "stateText": text if ready else "未配置",
                 "tone": tone if ready else "unconfigured",
                 "openCmd": bool(item.get("openCmd", False)),
+                # [行程进度 2026-12-10] 服务端按学到的行程时间推算的开度
+                # （-1=未知 ⇒ 前端按老口径匀速动画）。
+                "progress": (float(item.get("progress", -1))
+                             if item.get("progress") is not None else -1.0),
                 "openFb": bool(item.get("openFb", False)),
                 "closeFb": bool(item.get("closeFb", False)),
                 "valid": bool(item.get("valid", False)),
@@ -2084,6 +2090,111 @@ class DosingValveState(object):
         }
 
 
+class DosingPumpState(object):
+    """加药计量泵（雷德西浦 RTU 站号 9；2026-12-12）。
+
+    [来源帧] TOPIC_DOSING_PUMP_STATUS 推送 + 0x0124 快照 + 0x0125 参数
+    应答（三路同键空间，全落这里）。dutyPct 服务端已换算（raw/2）；
+    maxFlowLpm / maxFreq 是服务端配置（非泵寄存器），0x0125 写落盘
+    （maxFreq = 满标频率原始值，自动模式公式用它）。
+    """
+    FIELDS = (proto.DP_KEY_ONLINE, proto.DP_KEY_READY,
+              proto.DP_KEY_DISABLED, proto.DP_KEY_UNIT_ID,
+              proto.DP_KEY_BUS, proto.DP_KEY_DUTY_PCT,
+              proto.DP_KEY_RUNNING, proto.DP_KEY_MAX_FLOW_LPM,
+              proto.DP_KEY_MAX_FREQ,
+              proto.DP_KEY_PCT_FACTOR, proto.DP_KEY_FREQ_RAW,
+              proto.DP_KEY_TEXT)
+
+    def __init__(self):
+        self.clear()
+
+    def clear(self):
+        self.online = False
+        self.ready = False
+        self.disabled = False
+        self.unit_id = 0
+        self.bus = ""
+        self.duty_pct = None
+        self.running = False
+        self.max_flow_lpm = None
+        self.max_freq = None
+        self.pct_factor = None
+        self.freq_raw = None
+        self.text = ""
+        self.stale_ms = 5000
+        self.updated_ms = 0
+        self.present = set()
+
+    def apply(self, doc):
+        if not isinstance(doc, dict):
+            return
+        present = set(k for k in self.FIELDS if k in doc)
+        if not present:
+            return
+        self.present = present
+        for key, attr, kind in (
+                (proto.DP_KEY_ONLINE, "online", "bool"),
+                (proto.DP_KEY_READY, "ready", "bool"),
+                (proto.DP_KEY_DISABLED, "disabled", "bool"),
+                (proto.DP_KEY_UNIT_ID, "unit_id", "int"),
+                (proto.DP_KEY_BUS, "bus", "str"),
+                (proto.DP_KEY_DUTY_PCT, "duty_pct", "num"),
+                (proto.DP_KEY_RUNNING, "running", "bool"),
+                (proto.DP_KEY_MAX_FLOW_LPM, "max_flow_lpm", "num"),
+                (proto.DP_KEY_MAX_FREQ, "max_freq", "int"),
+                (proto.DP_KEY_PCT_FACTOR, "pct_factor", "num"),
+                (proto.DP_KEY_FREQ_RAW, "freq_raw", "int"),
+                (proto.DP_KEY_TEXT, "text", "str")):
+            if key not in doc:
+                continue
+            value = doc[key]
+            if kind == "str":
+                setattr(self, attr, str(value or ""))
+            elif kind == "bool":
+                setattr(self, attr, bool(value))
+            elif kind == "int":
+                setattr(self, attr, _int_or(value, 0) or 0)
+            elif isinstance(value, bool):
+                pass                    # bool 不算数值（坏值回落 None）
+            elif isinstance(value, (int, float)):
+                setattr(self, attr, value)
+        self.stale_ms = _int_or(doc.get("staleMs", 5000), 5000) or 5000
+        self.updated_ms = _now_ms()
+
+    def is_fresh(self, stale_ms=None):
+        threshold = stale_ms or self.stale_ms
+        return (self.updated_ms > 0
+                and (_now_ms() - self.updated_ms) < threshold)
+
+    def to_json(self):
+        fresh = self.is_fresh()
+        return {
+            "kind": "dosingpump",
+            "fresh": fresh,
+            "online": bool(self.online),
+            "ready": bool(self.ready),
+            "disabled": bool(self.disabled),
+            "unitId": self.unit_id,
+            "bus": self.bus or "",
+            "dutyPct": _round(self.duty_pct, 2)
+                       if isinstance(self.duty_pct, (int, float)) else None,
+            "running": bool(self.running),
+            "maxFlowLpm": _round(self.max_flow_lpm, 2)
+                          if isinstance(self.max_flow_lpm, (int, float))
+                          else None,
+            "maxFreq": self.max_freq
+                       if isinstance(self.max_freq, int) else None,
+            "pctFactor": _round(self.pct_factor, 4)
+                         if isinstance(self.pct_factor, (int, float))
+                         else None,
+            "freqRaw": self.freq_raw
+                       if isinstance(self.freq_raw, int) else None,
+            "text": self.text or "",
+            "updatedMs": self.updated_ms,
+        }
+
+
 # ============================================================================
 #                              设备健康
 # ============================================================================
@@ -2288,6 +2399,8 @@ class AppModel(object):
         #: [加药系统 2026-12-03] 加药流量计 / 加药调节阀（各一台单帧）。
         self.dosing_flow = DosingFlowState()
         self.dosing_valve = DosingValveState()
+        #: [计量泵 2026-12-12] 推送/快照/参数应答同键空间，全落这里。
+        self.dosing_pump = DosingPumpState()
         self.camera = CameraState()   # 相机画面（最新一帧 JPEG + 元信息）
         self.health = HealthSnapshot()
         self.run_mode = 0          # 0=手动 1=自动
@@ -2572,6 +2685,7 @@ class AppModel(object):
         # 器的实时值"，断链后清回未知（界面回 "--"，不挂旧值）。
         self.dosing_flow = DosingFlowState()
         self.dosing_valve = DosingValveState()
+        self.dosing_pump = DosingPumpState()
 
     def snapshot(self):
         """全量快照（GET /api/state 与 SSE 首帧用）。"""
@@ -2588,6 +2702,7 @@ class AppModel(object):
             "smartvalve": self.smart_valve.to_json(),
             "dosingflow": self.dosing_flow.to_json(),
             "dosingvalve": self.dosing_valve.to_json(),
+            "dosingpump": self.dosing_pump.to_json(),
             "health": self.health.to_json(),
             "mode": self.mode_json(),
             # [相机 2026-11-19] 只带**元信息**（帧本体在 /api/camera/frame

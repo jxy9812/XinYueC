@@ -456,6 +456,9 @@ class App(object):
         self.dosing_flow = None
         #: 加药调节阀（RS485 比例调节阀；同上口径）。
         self.dosing_valve = None
+        #: 加药计量泵（雷德西浦，路 A 115200·站 9；2026-12-12 接入）。
+        #: 装配恒建对象，enabled 只门控轮询（与加药两台同口径）。
+        self.dosing_pump = None
         #: 进水泵组（数字量模块上的一路 DO，只有输出无反馈）
         self.pump_bank = None
         self.analog = None
@@ -464,6 +467,9 @@ class App(object):
         self.valve_bank = None
         #: 按钮组（现场操作柱：DI12~15 输入 + DO7~9 三灯）
         self.button_station = None
+        #: 同拍内的掉线快照缓存（ms, dict）：供 ready 闸/掉线保护共用一次
+        # 全设备健康遍历（见 _dg_offline_cached）。仅同拍有效，不跨拍。
+        self._dg_now_cache = None
         # ---- 相机（2026-11-19 新增）----
         #: 相机采集器（RTSP → 板端硬解 → JPEG 帧队列）；未启用时为 None。
         self.camera = None
@@ -553,6 +559,9 @@ class App(object):
 
         # ---- 采集任务 ----
         self._poll_tasks = []
+        #: [485 轮询调度 2026-12-12] 每条总线（master 实例）一个 PollPlan：
+        #: 实测单台整轮耗时 + 按周期排序/相位，整轮串行化避免踩踏。
+        self._poll_plans = []
         #: 数字量通道名是否已变更（true ⇒ 下一拍主动下发一帧只含名字的
         #: full 帧）。对齐 C 侧 s_digitalNamesDirty /
         #: HsfServerApp_notifyChannelNamesChanged：名字是部署参数（点位
@@ -750,6 +759,18 @@ class App(object):
                     models[unit] = virtualdev.VirtualDosingValve(
                         unit=unit, travel_ms=getattr(
                             self.cfg, "sim_dosing_valve_travel_ms", 10000))
+            # [加药计量泵 2026-12-12] 固定挂路 A 115200·站 9（cfg 可改）。
+            # 与加药两台同口径：只挂启用的台；站号冲突响亮记日志 + 跳过。
+            # [必须按 bus 过滤] 本函数被路 A/路 B 都调用，只在 bus="a" 挂。
+            if bus == "a" and bool(getattr(self.cfg, "enable_dosing_pump",
+                                            True)):
+                unit = getattr(self.cfg, "dosing_pump_unit", 9)
+                if unit is None or unit in models:
+                    self._log("加药计量泵站号 %s 与该总线既有从站冲突"
+                              "（%s）：本台不建模（改 dosing_pump.unit 后重启）"
+                              % (unit, sorted(models)))
+                else:
+                    models[unit] = virtualdev.VirtualDosingPump(unit=unit)
 
         def make_rtu(unit_id, bus="a", dev=None, port=None, baudrate=None):
             """取（必要时创建）该串口的主站。
@@ -923,6 +944,10 @@ class App(object):
             return make_rtu(self.cfg.dosing_valve_unit,
                             self.cfg.dosing_valve_bus, "dosing_valve")
 
+        def make_dosing_pump_master():
+            """加药计量泵的 master 工厂（路 A 115200，站号 cfg 可改）。"""
+            return make_rtu(self.cfg.dosing_pump_unit, "a", "dosing_pump")
+
         if self.cfg.enable_serial:
             # [装配与启用解耦 2026-12-03] 路上各设备**一律建对象**：
             # enable_vfd/enable_temphum/enable_flowmeter 只门控**轮询**
@@ -1055,6 +1080,15 @@ class App(object):
                 poll_ms=self.cfg.dosing_valve_poll_ms)
             self.dosing_valve.enabled = bool(_dv.get("enabled", True))
             self._gates[proto.TOPIC_DOSING_VALVE_STATUS] = [
+                PushGate(self.DOSING_PUSH_MS)]
+            # [加药计量泵 2026-12-12] 对象恒建（开关只门控轮询）；master 懒建。
+            self.dosing_pump = devices.DosingPump(
+                make_dosing_pump_master, self.cfg.dosing_pump_unit,
+                bus=self.cfg.dosing_pump_bus, name="加药计量泵",
+                log=self._log, poll_ms=self.cfg.dosing_pump_poll_ms,
+                pct_factor=self.cfg.dosing_pump_pct_factor)
+            self.dosing_pump.enabled = bool(self.cfg.enable_dosing_pump)
+            self._gates[proto.TOPIC_DOSING_PUMP_STATUS] = [
                 PushGate(self.DOSING_PUSH_MS)]
             if self.dosing_flow.enabled or self.dosing_valve.enabled:
                 self._log("加药系统：流量计 路%s·站%s%s / 调节阀 路%s·站%s%s"
@@ -1514,29 +1548,39 @@ class App(object):
     #                         采集循环
     # ==================================================================
     async def start_polling(self):
-        """每台设备一个采集任务（互不阻塞：一台慢不影响另一台）。
+        """按 cfg 设备开关起轮询；每台一个任务，每条总线一个调度计划。
+
+        [互不阻塞] 仍是一台设备一个任务：一台慢只拖**同一条 485** 上的
+        下一轮，不拖其他总线（不同 master 各有各的 PollPlan）。
+
+        [2026-12-12 485 性能优化] 同一 master 上的整轮 poll 由 PollPlan
+        **串行化**并按「实测整轮耗时 + 采集间隔」排序/排相位 —— 同周期/
+        近周期设备不再同时醒来踩总线。首拍就按配置间隔正常采，顺带记录
+        耗时；全部设备都拿到正常耗时后才重排相位（见 poll_sched.py）。
 
         [开关口径] 装配在启动时定死（master/连接在此建立）；本函数按
         cfg 的各设备开关决定**轮不轮询**。被关的设备健康条目转数据过期
         —— 如实反映"不采了"，不装作在线。
         """
+        # 上一轮的计划先作废（老任务即使还卡在 IO 里也不会误用新计划）。
+        self._close_poll_plans()
+        #: (dev, period_ms, label, period_attr, period_dev_attr)
+        specs = []
         if self.vfd is not None:
             if self.cfg.enable_vfd:
-                self._poll_tasks.append(asyncio.ensure_future(
-                    # 日志名与健康条目同名（现场口径"搅拌泵"），
-                    # 否则日志说"变频器"、界面说"搅拌泵"，对不上号。
-                    # [单一事实源 2026-11-18] 标签取设备对象的 name，
-                    # 设备层自己的日志（组级失败限频打印）用同一个名字。
-                    self._poll_loop(self.vfd, self.cfg.vfd_poll_ms,
-                                    self.vfd.name, "vfd_poll_ms")))
+                # 日志名与健康条目同名（现场口径"搅拌泵"），否则日志说
+                # "变频器"、界面说"搅拌泵"，对不上号。
+                # [单一事实源 2026-11-18] 标签取设备对象的 name，设备层
+                # 自己的日志（组级失败限频打印）用同一个名字。
+                specs.append((self.vfd, self.cfg.vfd_poll_ms,
+                              self.vfd.name, "vfd_poll_ms", None))
             else:
                 self._log("%s采集已停用（配置 vfdEnabled=false）"
                           % self.vfd.name)
         if self.temphum is not None:
             if self.cfg.enable_temphum:
-                self._poll_tasks.append(asyncio.ensure_future(
-                    self._poll_loop(self.temphum, self.cfg.temphum_poll_ms,
-                                    "温湿度", "temphum_poll_ms")))
+                specs.append((self.temphum, self.cfg.temphum_poll_ms,
+                              "温湿度", "temphum_poll_ms", None))
             else:
                 self._log("温湿度采集已停用（配置 temphumEnabled=false）")
         if self.flowmeter is not None:
@@ -1545,9 +1589,8 @@ class App(object):
                 # （旧行为），显式设过就按它跑。
                 _fm_ms = (self.cfg.flowmeter_poll_ms
                           or self.cfg.temphum_poll_ms)
-                self._poll_tasks.append(asyncio.ensure_future(
-                    self._poll_loop(self.flowmeter, _fm_ms,
-                                    "流量计", "flowmeter_poll_ms")))
+                specs.append((self.flowmeter, _fm_ms,
+                              "流量计", "flowmeter_poll_ms", None))
             else:
                 self._log("流量计采集已停用（配置 flowmeterEnabled=false）")
         for idx, tdev in enumerate(self.turbidity):
@@ -1560,11 +1603,9 @@ class App(object):
             # [逐台周期 2026-11-10] 站1/站3 各按自己的周期跑。
             _t_ms = (self.cfg.turbidity1_poll_ms if idx == 0
                      else self.cfg.turbidity2_poll_ms)
-            self._poll_tasks.append(asyncio.ensure_future(
-                self._poll_loop(tdev, _t_ms,
-                                tdev.name,
-                                "turbidity1_poll_ms" if idx == 0
-                                else "turbidity2_poll_ms")))
+            specs.append((tdev, _t_ms, tdev.name,
+                          "turbidity1_poll_ms" if idx == 0
+                          else "turbidity2_poll_ms", None))
         # ---- 智能执行器（启用项各一个采集任务；停用项不轮询）----
         # [逐台开关 2026-12-03] 装配恒建对象，enabled 只在这里门控轮询：
         # 远程 itemsEnabled 改完 restart_polling ⇒ 立即生效（与浊度同款）。
@@ -1583,24 +1624,20 @@ class App(object):
                 self._log("%s 采集已停用（smart_valves.items[%d].enabled=false）"
                           % (getattr(sv_dev, "name", "智能执行器"), sv_i))
                 continue
-            self._poll_tasks.append(asyncio.ensure_future(
-                self._poll_loop(sv_dev,
-                                getattr(sv_dev, "poll_ms",
-                                        proto.SMART_VALVE_POLL_MS_DEF),
-                                sv_dev.name,
-                                period_dev_attr="poll_ms")))
+            specs.append((sv_dev,
+                          getattr(sv_dev, "poll_ms",
+                                  proto.SMART_VALVE_POLL_MS_DEF),
+                          sv_dev.name, None, "poll_ms"))
         if self.analog is not None:
             if self.cfg.enable_analog:
-                self._poll_tasks.append(asyncio.ensure_future(
-                    self._poll_loop(self.analog, self.cfg.analog_poll_ms,
-                                    "模拟量", "analog_poll_ms")))
+                specs.append((self.analog, self.cfg.analog_poll_ms,
+                              "模拟量", "analog_poll_ms", None))
             else:
                 self._log("模拟量采集已停用（配置 analogEnabled=false）")
         for dev in self.digital:
             if self.cfg.enable_digital:
-                self._poll_tasks.append(asyncio.ensure_future(
-                    self._poll_loop(dev, self.cfg.digital_poll_ms, dev.name,
-                                    "digital_poll_ms")))
+                specs.append((dev, self.cfg.digital_poll_ms, dev.name,
+                              "digital_poll_ms", None))
             else:
                 self._log("%s 采集已停用（配置 digitalEnabled=false）" % dev.name)
         # ---- 加药两台（2026-12-03）----
@@ -1620,9 +1657,8 @@ class App(object):
             df_dev.enabled = bool(getattr(self.cfg, "enable_dosing_flow",
                                           True))
             if df_dev.enabled:
-                self._poll_tasks.append(asyncio.ensure_future(
-                    self._poll_loop(df_dev, self.cfg.dosing_flow_poll_ms,
-                                    df_dev.name, "dosing_flow_poll_ms")))
+                specs.append((df_dev, self.cfg.dosing_flow_poll_ms,
+                              df_dev.name, "dosing_flow_poll_ms", None))
             else:
                 self._log("%s 采集已停用（配置 dosingFlowEnabled=false）"
                           % df_dev.name)
@@ -1634,12 +1670,118 @@ class App(object):
                 # [周期每拍重读] cfg 属性为准（period_attr）；设备对象
                 # poll_ms 同步自 cfg（SET 时），两处同源不漂移。
                 dv_dev.poll_ms = self.cfg.dosing_valve_poll_ms
-                self._poll_tasks.append(asyncio.ensure_future(
-                    self._poll_loop(dv_dev, self.cfg.dosing_valve_poll_ms,
-                                    dv_dev.name, "dosing_valve_poll_ms")))
+                specs.append((dv_dev, self.cfg.dosing_valve_poll_ms,
+                              dv_dev.name, "dosing_valve_poll_ms", None))
             else:
                 self._log("%s 采集已停用（配置 dosingValveEnabled=false）"
                           % dv_dev.name)
+        # ---- 加药计量泵（2026-12-12）----
+        # 装配恒建对象；enabled 只门控轮询。每进本函数按 cfg 重同步（同加药
+        # 两台口径：SET→restart_polling 后健康/快照/闭环三处不矛盾）。
+        dp_dev = getattr(self, "dosing_pump", None)
+        if dp_dev is not None:
+            dp_dev.enabled = bool(getattr(self.cfg, "enable_dosing_pump",
+                                          True))
+            dp_dev.poll_ms = self.cfg.dosing_pump_poll_ms
+            if dp_dev.enabled:
+                specs.append((dp_dev, self.cfg.dosing_pump_poll_ms,
+                              dp_dev.name, "dosing_pump_poll_ms", None))
+            else:
+                self._log("%s 采集已停用（配置 dosingPumpEnabled=false）"
+                          % dp_dev.name)
+        self._start_poll_specs(specs)
+
+    # ------------------------------------------------------------------
+    #                  轮询计划装配（485 性能优化 2026-12-12）
+    # ------------------------------------------------------------------
+    def _close_poll_plans(self):
+        """作废所有总线计划：老轮询任务在 wait_turn 里立即退出。"""
+        for plan in getattr(self, "_poll_plans", ()):
+            plan.close()
+        self._poll_plans = []
+
+    def _device_master(self, dev):
+        """取设备所属 master（用于按总线分组建计划）。
+
+        [懒建安全] 设备对象持的是 master 工厂（首次 poll 才真开串口），
+        这里调一次工厂只是把 master 建出来/复用缓存（RtuMaster/TcpMaster
+        构造不开口），真正 open 仍在首次事务里。
+        """
+        master = getattr(dev, "_master", None)
+        if master is not None:
+            return master
+        factory = getattr(dev, "_master_factory", None)
+        if callable(factory):
+            try:
+                return factory()
+            except Exception as exc:                    # noqa: BLE001
+                self._log("轮询计划：取 %s 的 master 失败（按单设备计划跑）：%s"
+                          % (getattr(dev, "name", "?"), exc))
+        return None
+
+    @staticmethod
+    def _master_name(master):
+        name = getattr(master, "name", None)
+        if name:
+            return str(name)
+        port = getattr(master, "port", None)
+        if port:
+            baud = getattr(master, "baudrate", None)
+            return "%s@%s" % (port, baud) if baud else str(port)
+        host = getattr(master, "host", None)
+        if host:
+            return "%s:%s" % (host, getattr(master, "port", "?"))
+        return "master-%d" % id(master)
+
+    def _start_poll_specs(self, specs):
+        """把采集规格按 master 分组：每条总线一个 PollPlan + 每台一个任务。
+
+        [为什么按 master 分组] 只有同一条 485（同一个 RtuMaster）上的从站
+        会互相踩总线；路 A/路 B 是两个 master，各排各的，互不拖累。
+        没有 master 的桩设备（单测）各自成组、单设备组**不起计划** ⇒
+        行为等价于原来的自走循环。
+        """
+        from .poll_sched import PollPlan
+        groups = {}                 # master_id -> [master, [spec, ...]]
+        for spec in specs:
+            dev = spec[0]
+            # 先把上一轮计划摘掉：本轮可能不再需要计划（单设备组）。
+            dev._poll_plan = None
+            master = self._device_master(dev)
+            key = id(master) if master is not None else id(dev)
+            slot = groups.get(key)
+            if slot is None:
+                slot = groups[key] = [master, []]
+            slot[1].append(spec)
+        now = self._now_ms()
+        for master, group in groups.values():
+            # [单设备总线不起计划] 没有同总线竞争者时整轮锁/排序都是空转，
+            # 保持原来的自走循环（也少一条"1 台设备调度就绪"的日志）。
+            if len(group) <= 1:
+                dev, period_ms, label, period_attr, period_dev_attr = group[0]
+                kwargs = {}
+                if period_dev_attr:
+                    kwargs["period_dev_attr"] = period_dev_attr
+                self._poll_tasks.append(asyncio.ensure_future(
+                    self._poll_loop(dev, period_ms, label, period_attr,
+                                    **kwargs)))
+                continue
+            plan = PollPlan(self._master_name(master), log=self._log)
+            for dev, period_ms, label, _pa, _pda in group:
+                plan.register(dev, period_ms, label, now)
+            self._poll_plans.append(plan)
+            for spec in group:
+                dev, period_ms, label, period_attr, period_dev_attr = spec
+                # [计划挂在设备上而不是加形参] 单测里有把 _poll_loop 换成
+                # 4 参 fake 的用例（test_turbidity_per_meter）；经属性传递
+                # 不改调用签名，兼容既有桩。
+                dev._poll_plan = plan
+                kwargs = {}
+                if period_dev_attr:
+                    kwargs["period_dev_attr"] = period_dev_attr
+                self._poll_tasks.append(asyncio.ensure_future(
+                    self._poll_loop(dev, period_ms, label, period_attr,
+                                    **kwargs)))
 
     async def restart_polling(self):
         """仅取消并重启**轮询任务**（采集开关被远程改后调用）。
@@ -1657,10 +1799,20 @@ class App(object):
         """
         tasks = list(self._poll_tasks)
         self._poll_tasks = []
+        # [计划先作废] 老任务即使取消延迟（卡在串口 IO）也不会在下一次
+        # wait_turn 里误用即将被替换的新计划。
+        self._close_poll_plans()
         for task in tasks:
             task.cancel()
         if tasks:
             done, pending = await asyncio.wait(tasks, timeout=3.0)
+            # 消费已结束任务的异常（计划作废的 PollTurnClosed / 取消），
+            # 否则解释器收尾时会打 "Task exception was never retrieved"。
+            for task in done:
+                try:
+                    task.result()
+                except (asyncio.CancelledError, Exception):  # noqa: BLE001
+                    pass
             if pending:
                 self._log("轮询重启：%d 个旧任务 3 秒内未退出（已换新任务）"
                           % len(pending))
@@ -1682,6 +1834,8 @@ class App(object):
             # 加药两台：各一台一帧，各一道闸。
             proto.TOPIC_DOSING_FLOW_STATUS: [PushGate(self.DOSING_PUSH_MS)],
             proto.TOPIC_DOSING_VALVE_STATUS: [PushGate(self.DOSING_PUSH_MS)],
+            # [加药计量泵 2026-12-12] 单台一帧推送，一道闸。
+            proto.TOPIC_DOSING_PUMP_STATUS: [PushGate(self.DOSING_PUSH_MS)],
         }
 
     async def rebuild_devices(self):
@@ -1723,14 +1877,50 @@ class App(object):
         **逐台周期**口径）：每拍重读 `dev.<属性>`，远程 itemPollMs SET 后
         同步的是各设备对象自己的属性 ⇒ 每台各按各的周期跑，同口径下拍
         生效。与 period_attr 二选一（都给时 cfg 键优先，现无这种用法）。
+
+        [2026-12-12 总线计划] `dev._poll_plan`（由 start_polling 挂上）负责
+        同一 master 上**整轮 poll 串行**、记录整轮耗时、全部设备有正常
+        样本后按「周期 + 耗时」重排相位；有计划的路径不再自己 sleep，
+        下一拍到点由 `plan.wait_turn` 统一等待（失败退避也由计划算）。
+        计划在任务启动时**捕获**：restart_polling 期间尚未退出的老任务
+        只会看到旧计划（已 close ⇒ 下一拍退出），不会误用新计划。
         """
-        period = max(20, period_ms) / 1000.0
-        backoff_period = max(period, 1.0)
+        from .poll_sched import PollTurnClosed
+        plan = getattr(dev, "_poll_plan", None)
         failures = 0
         while True:
-            started = self._now_ms()
+            # [周期每拍重读] 放在等锁**之前**：远程改周期后本拍就用新值；
+            # 智能执行器等逐台周期同款（period_dev_attr）。
+            # [0 = 跟随口径 2026-12-12 修正] flowmeter_poll_ms=0 表示"跟随
+            # 温湿度"（start_polling 已解析成 temphum 周期传进来）⇒ 每拍
+            # 重读读到 0 时不能压成 CFG_POLL_MS_MIN(50ms)，否则流量计被
+            # 按 50ms 猛轮询（实测总线占用被它一台顶到 200%+）。
+            period = max(proto.CFG_POLL_MS_MIN, int(period_ms))
+            try:
+                if period_attr:
+                    _p = int(getattr(self.cfg, period_attr, 0) or 0)
+                    if _p > 0:
+                        period = max(proto.CFG_POLL_MS_MIN, _p)
+                elif period_dev_attr:
+                    _p = int(getattr(dev, period_dev_attr, 0) or 0)
+                    if _p > 0:
+                        period = max(proto.CFG_POLL_MS_MIN, _p)
+            except (TypeError, ValueError):
+                pass                # 非法配置值：沿用上一拍周期
+            if plan is not None:
+                plan.set_period(dev, period)
+            started = None
+            ok = False
+            if plan is not None:
+                try:
+                    started = await plan.wait_turn(dev, self._now_ms)
+                except PollTurnClosed:
+                    return          # 计划作废（restart/stop）：老任务退出
+            else:
+                started = self._now_ms()
             try:
                 await dev.poll(started)
+                ok = True
                 if failures:
                     # 类别 = alarm：485 通信恢复与"故障"成对，运维要能在
                     # 日志页按 alarm 筛出整条通信质量时间线。
@@ -1738,6 +1928,8 @@ class App(object):
                                          % (label, failures),
                                          proto.LOG_CAT_ALARM)
                 failures = 0
+            except asyncio.CancelledError:
+                raise
             except Exception as exc:                    # noqa: BLE001
                 failures += 1
                 # 只在首次与每 60 次失败时打日志（约 1 分钟一条）。
@@ -1745,21 +1937,25 @@ class App(object):
                     self._log_with_store("%s 采集失败（连续 %d 次）：%s"
                                          % (label, failures, exc),
                                          proto.LOG_CAT_ALARM)
-            if period_attr:
-                period = max(proto.CFG_POLL_MS_MIN,
-                             int(getattr(self.cfg, period_attr,
-                                         period_ms))) / 1000.0
-                backoff_period = max(period, 1.0)
-            elif period_dev_attr:
-                period = max(proto.CFG_POLL_MS_MIN,
-                             int(getattr(dev, period_dev_attr,
-                                         period_ms))) / 1000.0
-                backoff_period = max(period, 1.0)
-            sleep_s = period if failures == 0 else backoff_period
+            finally:
+                if plan is not None and started is not None:
+                    # [必须在 finally] poll 抛异常/被取消也要释放整轮锁；
+                    # 只有成功轮才把耗时计入调度样本（失败的超时不污染）。
+                    ended = self._now_ms()
+                    plan.record(dev, started, ended - started, ok, period,
+                                ended)
+            if plan is not None:
+                # 下一拍到点由计划统一等待（含失败退避与相位排序）。
+                continue
+            # ---- 无计划（单测桩/极端回退）：保持原来的按周期 sleep ----
+            backoff_period = max(period / 1000.0, 1.0)
+            sleep_s = (period / 1000.0 if failures == 0 else backoff_period)
             elapsed = (self._now_ms() - started) / 1000.0
             await asyncio.sleep(max(0.001, sleep_s - elapsed))
 
     async def stop_polling(self):
+        # [计划先作废] 同 restart_polling：老任务 wait_turn 立即退出。
+        self._close_poll_plans()
         for task in self._poll_tasks:
             task.cancel()
         for task in self._poll_tasks:
@@ -1795,6 +1991,10 @@ class App(object):
         if dv_dev is not None:
             await dv_dev.close()
             self.dosing_valve = None
+        dp_dev = getattr(self, "dosing_pump", None)
+        if dp_dev is not None:
+            await dp_dev.close()
+            self.dosing_pump = None
         self.pump_bank = None
         if self.vfd is not None:
             await self.vfd.close()
@@ -2396,6 +2596,14 @@ class App(object):
             proto.CFGK_DOSING_FLOW_POLL_MS: int(c.dosing_flow_poll_ms),
             proto.CFGK_DOSING_VALVE_ENABLED: bool(c.enable_dosing_valve),
             proto.CFGK_DOSING_VALVE_POLL_MS: int(c.dosing_valve_poll_ms),
+            # [加药计量泵 2026-12-12] 采集开关/周期/站号/最大流量四键
+            # （前两键门控轮询；maxFlowLpm 是**设备参数页**写的同一份 cfg，
+            # 这里回显给采集卡只读展示，写仍走 0x0125）。
+            proto.CFGK_DOSING_PUMP_ENABLED: bool(c.enable_dosing_pump),
+            proto.CFGK_DOSING_PUMP_POLL_MS: int(c.dosing_pump_poll_ms),
+            proto.CFGK_DOSING_PUMP_MAX_FLOW_LPM:
+                float(c.dosing_pump_max_flow_lpm),
+            proto.CFGK_DOSING_PUMP_MAX_FREQ: int(c.dosing_pump_max_freq),
             # ---- 逐设备连接参数（2026-12-04 用户口径）----
             # 485：生效的 (串口号, 波特率)（覆盖优先、缺键 = 总线缺省）；
             # TCP：设备 IP/端口。客户端采集卡每行据此回显。
@@ -2427,6 +2635,10 @@ class App(object):
                 c.device_serial("dosing_valve")[0],
             proto.CFGK_DOSING_VALVE_BAUDRATE:
                 c.device_serial("dosing_valve")[1],
+            proto.CFGK_DOSING_PUMP_SERIAL_PORT:
+                c.device_serial("dosing_pump")[0],
+            proto.CFGK_DOSING_PUMP_BAUDRATE:
+                c.device_serial("dosing_pump")[1],
             proto.CFGK_ANALOG_HOST: str(c.analog.host),
             proto.CFGK_ANALOG_TCP_PORT: int(c.analog.port),
             proto.CFGK_DIGITAL_HOST: str(
@@ -2444,6 +2656,7 @@ class App(object):
             proto.CFGK_FLOWMETER_UNIT_ID: c.device_unit("flowmeter"),
             proto.CFGK_DOSING_FLOW_UNIT_ID: c.device_unit("dosing_flow"),
             proto.CFGK_DOSING_VALVE_UNIT_ID: c.device_unit("dosing_valve"),
+            proto.CFGK_DOSING_PUMP_UNIT_ID: c.device_unit("dosing_pump"),
             proto.CFGK_VFD_POLL_MS: int(c.vfd_poll_ms),
             proto.CFGK_TEMPHUM_POLL_MS: int(c.temphum_poll_ms),
             proto.CFGK_TURBIDITY_POLL_MS: int(c.turbidity_poll_ms),
@@ -4096,7 +4309,20 @@ class App(object):
                 proto.AUTO_STIR_MAX_RPM: int(self.cfg.stir_max_rpm),
                 proto.AUTO_PID_KEY: {
                     dev: dict(proto.clamp_valve_pid(dev, _pid_map.get(dev)))
-                    for dev in proto.AUTO_VC_DEVICES}}
+                    for dev in proto.AUTO_VC_DEVICES},
+                # [自学习 2026-12-10] jumpFlow 阈值（**逐阀**，单位随该阀
+                # 流量量纲：进水 m³/h / 加药 L/min）+ 两台阀样本表（GET 回显）
+                proto.AUTO_LEARN_KEY: {
+                    "jumpFlow": {
+                        dev: float((self.cfg.valve_learn.get("jumpFlow")
+                                    or {}).get(
+                                        dev, proto.default_learn_jump(dev)))
+                        for dev in proto.AUTO_VC_DEVICES},
+                    "tables": {
+                        dev: [[round(float(o), 3), round(float(f), 4)]
+                              for o, f in (self.cfg.valve_learn["tables"]
+                                           .get(dev) or [])]
+                        for dev in proto.AUTO_VC_DEVICES}}}
 
     def _cfg_take_snapshot(self):
         """抓一份 cfg 快照（供"整包失败即回滚"用）。
@@ -4135,7 +4361,10 @@ class App(object):
                     getattr(cfg, "smart_valves", {}) or {}),
                 # [485 站号 2026-12-04] 加药两台的站号写在 dosing 子字典里
                 # （就地改）⇒ 回滚必须深拷贝，否则冲突整包拒后站号已被改掉。
-                "dosing": copy.deepcopy(getattr(cfg, "dosing", {}) or {})}
+                "dosing": copy.deepcopy(getattr(cfg, "dosing", {}) or {}),
+                # [加药计量泵 2026-12-12] 同 dosing：就地改的字典 ⇒ 深拷贝。
+                "dosing_pump": copy.deepcopy(
+                    getattr(cfg, "dosing_pump", {}) or {})}
         for name in ("serial", "serial_b", "analog", "storage"):
             snap[name] = _cfg_obj_snapshot(getattr(cfg, name, None))
         return snap
@@ -4174,6 +4403,11 @@ class App(object):
         if isinstance(dosing, dict):
             dosing.clear()
             dosing.update(snap.get("dosing", {}))
+        # [加药计量泵 2026-12-12] 就地改的字典 ⇒ 回滚整体换内容。
+        dp = getattr(cfg, "dosing_pump", None)
+        if isinstance(dp, dict):
+            dp.clear()
+            dp.update(snap.get("dosing_pump", {}))
         for name in ("serial", "serial_b", "analog", "storage"):
             _cfg_obj_restore(getattr(cfg, name, None), snap.get(name))
 
@@ -4226,6 +4460,8 @@ class App(object):
             # dosing 字典，单一事实源）；值变了才 restart_polling（同口径）。
             proto.CFGK_DOSING_FLOW_ENABLED: "enable_dosing_flow",
             proto.CFGK_DOSING_VALVE_ENABLED: "enable_dosing_valve",
+            # [加药计量泵 2026-12-12] 采集开关同加药两台口径。
+            proto.CFGK_DOSING_PUMP_ENABLED: "enable_dosing_pump",
         }
         if key in bool_keys:
             if not isinstance(value, bool):
@@ -4251,6 +4487,10 @@ class App(object):
                     _dev.enabled = bool(value)
             elif key == proto.CFGK_DOSING_VALVE_ENABLED:
                 _dev = getattr(self, "dosing_valve", None)
+                if _dev is not None:
+                    _dev.enabled = bool(value)
+            elif key == proto.CFGK_DOSING_PUMP_ENABLED:
+                _dev = getattr(self, "dosing_pump", None)
                 if _dev is not None:
                     _dev.enabled = bool(value)
             return changed, changed
@@ -4283,6 +4523,7 @@ class App(object):
             # _clamp_dosing_poll_ms 口径，200~60000，规格 §1）。
             proto.CFGK_DOSING_FLOW_POLL_MS: (None, "dosing_flow_poll_ms"),
             proto.CFGK_DOSING_VALVE_POLL_MS: (None, "dosing_valve_poll_ms"),
+            proto.CFGK_DOSING_PUMP_POLL_MS: (None, "dosing_pump_poll_ms"),
         }
         if key in poll_keys:
             if isinstance(value, bool) or not isinstance(value, (int, float)):
@@ -4294,7 +4535,8 @@ class App(object):
             # 也是显式拒），夹取会让界面“输入 100 → 应用后变 200”，用户
             # 以为设置成功。⇒ 加药两键越界 raise，由 _h_config_set 整包回滚。
             if key in (proto.CFGK_DOSING_FLOW_POLL_MS,
-                       proto.CFGK_DOSING_VALVE_POLL_MS):
+                       proto.CFGK_DOSING_VALVE_POLL_MS,
+                       proto.CFGK_DOSING_PUMP_POLL_MS):
                 ms = int(value)
                 if not (proto.DOSING_POLL_MS_MIN
                         <= ms <= proto.DOSING_POLL_MS_MAX):
@@ -4315,6 +4557,10 @@ class App(object):
                 dv = getattr(self, "dosing_valve", None)
                 if dv is not None:
                     dv.poll_ms = ms
+            elif key == proto.CFGK_DOSING_PUMP_POLL_MS:
+                dp = getattr(self, "dosing_pump", None)
+                if dp is not None:
+                    dp.poll_ms = ms
             # [周期改了就重算新鲜度下限] 否则把周期调大后 stale 还停在旧值，
             # 又会出现「每拍之间必然过期」的周期闪烁（板端 2026-11-17 实锅）。
             try:
@@ -4322,6 +4568,39 @@ class App(object):
             except Exception:                        # noqa: BLE001
                 pass
             return changed, False         # 周期下一拍自然生效，无需重启
+        # [加药计量泵最大流量 2026-12-12] 主写入口是设备参数页（0x0125），
+        # 但 collect 节也回显本键（GET 快照）⇒ 接受同值/显式合法写（整包
+        # 仍是管理员闸）；0/非法明确拒（fail-closed，不许除零）。
+        if key == proto.CFGK_DOSING_PUMP_MAX_FLOW_LPM:
+            if isinstance(value, bool) or not isinstance(value, (int, float)):
+                raise ValueError("%s 需要数字（L/min）" % key)
+            val = float(value)
+            if not proto.DOSING_PUMP_MAX_FLOW_LPM_MIN <= val \
+                    <= proto.DOSING_PUMP_MAX_FLOW_LPM_MAX:
+                raise ValueError("%s 超出范围（%s~%s L/min）"
+                                 % (key, proto.DOSING_PUMP_MAX_FLOW_LPM_MIN,
+                                    proto.DOSING_PUMP_MAX_FLOW_LPM_MAX))
+            changed = abs(float(c.dosing_pump_max_flow_lpm) - val) > 1e-9
+            c.dosing_pump_max_flow_lpm = val
+            return changed, False
+        # [加药计量泵最大频率 2026-12-14] 与 maxFlowLpm 同一扇门：主写入口
+        # 是设备参数页（0x0125），collect 节也回显本键（GET 快照）⇒ 接受
+        # 同值/显式合法写（整包仍是管理员闸）；bool/非数/非整数值/越界
+        # 明确拒（fail-closed，不静默回落缺省）。
+        if key == proto.CFGK_DOSING_PUMP_MAX_FREQ:
+            if isinstance(value, bool) or not isinstance(value, (int, float)):
+                raise ValueError("%s 需要整数（1~180）" % key)
+            if isinstance(value, float) and not value.is_integer():
+                raise ValueError("%s 需要整数（1~180）" % key)
+            val = int(value)
+            if not proto.DOSING_PUMP_MAX_FREQ_MIN <= val \
+                    <= proto.DOSING_PUMP_MAX_FREQ_MAX:
+                raise ValueError("%s 超出范围（%d~%d）"
+                                 % (key, proto.DOSING_PUMP_MAX_FREQ_MIN,
+                                    proto.DOSING_PUMP_MAX_FREQ_MAX))
+            changed = int(c.dosing_pump_max_freq) != val
+            c.dosing_pump_max_freq = val
+            return changed, False
         # [压差计/温度传感器通道与量程 2026-11-20 远端可配；二改：量程=
         #  下限~上限（4mA→下限、20mA→上限），「温度满量程」废弃] 通道
         # 0..channels-1。改完重建 scales（模拟量页按新通道显示换算）。
@@ -4379,6 +4658,7 @@ class App(object):
             proto.CFGK_FLOWMETER_SERIAL_PORT: "flowmeter",
             proto.CFGK_DOSING_FLOW_SERIAL_PORT: "dosing_flow",
             proto.CFGK_DOSING_VALVE_SERIAL_PORT: "dosing_valve",
+            proto.CFGK_DOSING_PUMP_SERIAL_PORT: "dosing_pump",
         }
         serial_baud_keys = {
             proto.CFGK_VFD_BAUDRATE: "vfd",
@@ -4388,6 +4668,7 @@ class App(object):
             proto.CFGK_FLOWMETER_BAUDRATE: "flowmeter",
             proto.CFGK_DOSING_FLOW_BAUDRATE: "dosing_flow",
             proto.CFGK_DOSING_VALVE_BAUDRATE: "dosing_valve",
+            proto.CFGK_DOSING_PUMP_BAUDRATE: "dosing_pump",
         }
         if key in serial_port_keys:
             if not isinstance(value, str) or not value.strip():
@@ -4432,6 +4713,7 @@ class App(object):
             proto.CFGK_FLOWMETER_UNIT_ID: "flowmeter",
             proto.CFGK_DOSING_FLOW_UNIT_ID: "dosing_flow",
             proto.CFGK_DOSING_VALVE_UNIT_ID: "dosing_valve",
+            proto.CFGK_DOSING_PUMP_UNIT_ID: "dosing_pump",
         }
         if key in serial_unit_keys:
             unit = _parse_unit_id(value, key)
@@ -5034,6 +5316,8 @@ class App(object):
             max_doc = doc.get(proto.AUTO_STIR_MAX_RPM)
             # [PID 全局化 2026-12-09] 全局调节阀 PID（valvePid 子节）。
             pid_doc = doc.get(proto.AUTO_PID_KEY)
+            # [自学习 2026-12-10] jumpFlow 阈值 / 两台阀样本表（可单独下发）
+            learn_doc = doc.get(proto.AUTO_LEARN_KEY)
             # [modes / cycle / lights / stirMaxRpm 至少给一个] 客户端可以只改
             # 循环配置、只改按钮灯、只改最高转速，或一起下发。
             has_modes = isinstance(modes_doc, dict) and bool(modes_doc)
@@ -5041,11 +5325,12 @@ class App(object):
             has_lights = isinstance(lights_doc, dict) and bool(lights_doc)
             has_max = max_doc is not None
             has_pid = isinstance(pid_doc, dict) and bool(pid_doc)
+            has_learn = isinstance(learn_doc, dict) and bool(learn_doc)
             if not has_modes and not has_cycle and not has_lights \
-                    and not has_max and not has_pid:
+                    and not has_max and not has_pid and not has_learn:
                 await self._reply(session, request_id, msg_code, False,
                                   "载荷里没有 modes / cycle / lights / "
-                                  "stirMaxRpm / valvePid 配置")
+                                  "stirMaxRpm / valvePid / valveLearn 配置")
                 return
             known = set(proto.AUTO_DEVICE_IDS)
             # [整包失败即回滚 2026-11-15 审计] 这一节是**边校验边写**（每个
@@ -5250,13 +5535,104 @@ class App(object):
                 for _pdev, _pkv in _clean_pid.items():
                     self.cfg.valve_pid[_pdev] = proto.clamp_valve_pid(
                         _pdev, _pkv, base=self.cfg.valve_pid.get(_pdev))
+            # [自学习 2026-12-10] valveLearn：jumpFlow 逐阀 0.1~100
+            # （坏值 fail-closed；**旧单值**形状照收，两台共用——向后兼容）；
+            # tables 只认两台阀、每行 [开度, 流量] 数字（整包校验后写）。
+            if has_learn:
+                if "jumpFlow" in learn_doc:
+                    _jf_src = learn_doc["jumpFlow"]
+                    if isinstance(_jf_src, dict):
+                        _jf_new = dict(self.cfg.valve_learn["jumpFlow"])
+                        for _jdev in proto.AUTO_VC_DEVICES:
+                            if _jdev not in _jf_src:
+                                continue
+                            try:
+                                _jv = float(_jf_src[_jdev])
+                            except (TypeError, ValueError):
+                                await _fail(
+                                    "%s.jumpFlow.%s 需要数字"
+                                    % (proto.AUTO_LEARN_KEY, _jdev))
+                                return
+                            if not proto.AUTO_LEARN_JUMP_MIN <= _jv \
+                                    <= proto.AUTO_LEARN_JUMP_MAX:
+                                await _fail(
+                                    "%s.jumpFlow.%s 超出 %.1f~%.0f"
+                                    % (proto.AUTO_LEARN_KEY, _jdev,
+                                       proto.AUTO_LEARN_JUMP_MIN,
+                                       proto.AUTO_LEARN_JUMP_MAX))
+                                return
+                            _jf_new[_jdev] = _jv
+                        for _jdev in _jf_src:
+                            if _jdev not in proto.AUTO_VC_DEVICES:
+                                await _fail("%s.jumpFlow 的未知调节阀：%s"
+                                            % (proto.AUTO_LEARN_KEY, _jdev))
+                                return
+                        self.cfg.valve_learn["jumpFlow"] = _jf_new
+                    else:
+                        # 旧单值：两台共用（老客户端兼容）。
+                        try:
+                            _jf = float(_jf_src)
+                        except (TypeError, ValueError):
+                            await _fail("%s.jumpFlow 需要数字或按阀映射"
+                                        % proto.AUTO_LEARN_KEY)
+                            return
+                        if not proto.AUTO_LEARN_JUMP_MIN <= _jf \
+                                <= proto.AUTO_LEARN_JUMP_MAX:
+                            await _fail(
+                                "%s.jumpFlow 超出 %.1f~%.0f"
+                                % (proto.AUTO_LEARN_KEY,
+                                   proto.AUTO_LEARN_JUMP_MIN,
+                                   proto.AUTO_LEARN_JUMP_MAX))
+                            return
+                        self.cfg.valve_learn["jumpFlow"] = {
+                            _jdev: _jf for _jdev in proto.AUTO_VC_DEVICES}
+                if "tables" in learn_doc:
+                    _tables = learn_doc["tables"]
+                    if not isinstance(_tables, dict):
+                        await _fail("%s.tables 必须是对象" %
+                                    proto.AUTO_LEARN_KEY)
+                        return
+                    for _pdev, _rows in _tables.items():
+                        if _pdev not in proto.AUTO_VC_DEVICES:
+                            await _fail("%s.tables 的未知调节阀：%s"
+                                        % (proto.AUTO_LEARN_KEY, _pdev))
+                            return
+                        if not isinstance(_rows, (list, tuple)):
+                            await _fail("%s.tables.%s 必须是数组"
+                                        % (proto.AUTO_LEARN_KEY, _pdev))
+                            return
+                        for _row in _rows:
+                            if (not isinstance(_row, (list, tuple))
+                                    or len(_row) < 2):
+                                await _fail("%s.tables.%s 每行需 [开度,流量]"
+                                            % (proto.AUTO_LEARN_KEY, _pdev))
+                                return
+                            try:
+                                _o = float(_row[0]); _f = float(_row[1])
+                            except (TypeError, ValueError):
+                                await _fail("%s.tables.%s 需要数字"
+                                            % (proto.AUTO_LEARN_KEY, _pdev))
+                                return
+                            if not 0.0 <= _o <= 100.0 or _f < 0:
+                                await _fail("%s.tables.%s 越界"
+                                            % (proto.AUTO_LEARN_KEY, _pdev))
+                                return
+                        self.cfg.valve_learn["tables"][_pdev] = \
+                            proto.normalize_learn_table(_rows)
             self.cfg.save()
             mode_names = dict(proto.AUTO_CONFIG_MODES)
             # [modes_doc 可能是 None] 只改 cycle 时（不动子模式清单）它是
             # None ⇒ 迭代会炸（'NoneType' object is not iterable）。
             self._log("远程配置：自动模式配置已更新（%s）"
-                      % "、".join(mode_names[k] for k in (modes_doc or {})
-                                  if k in mode_names))
+                      % "、".join([k for k in
+                                  (["modes", "cycle", "lights", "stirMaxRpm",
+                                    "valvePid", "valveLearn"])
+                                  if (k == "modes" and has_modes)
+                                  or (k == "cycle" and has_cycle)
+                                  or (k == "lights" and has_lights)
+                                  or (k == "stirMaxRpm" and has_max)
+                                  or (k == "valvePid" and has_pid)
+                                  or (k == "valveLearn" and has_learn)]))
             await self._reply(session, request_id, msg_code, True, extra={
                 proto.CFG_SECTION_AUTO: self._config_auto_doc()})
         elif section == proto.CFG_SECTION_PROTECT:
@@ -5595,6 +5971,15 @@ class App(object):
                     await coro
             except Exception as exc:                    # noqa: BLE001
                 self._log_auto_error(exc, name)
+
+        # [性能 2026-12-13] 每拍开头算一次掉线快照供本拍三处消费者共享
+        # （启动闸/掉线保护/启动灯），从 3 次全设备遍历降到 1 次。
+        # 独立护栏：它坏只坏缓存，后续消费者自然回落现算。
+        try:
+            self._dg_now_cache = (now_ms, self._dg_offline_now(now_ms))
+        except Exception as exc:                        # noqa: BLE001
+            self._dg_now_cache = None
+            self._log_auto_error(exc, "掉线快照缓存")
 
         await _guard("遥测推送", self._publish_telemetry(now_ms))
         await _guard("点动看门狗", self._jog_watchdog(now_ms))
@@ -6341,6 +6726,11 @@ class App(object):
                 proto.TOPIC_DOSING_VALVE_STATUS, 0, now_ms):
             await self.server.publish(proto.TOPIC_DOSING_VALVE_STATUS,
                                       self.encode_dosing_valve())
+        dp_dev = getattr(self, "dosing_pump", None)
+        if dp_dev is not None and self._gate_due(
+                proto.TOPIC_DOSING_PUMP_STATUS, 0, now_ms):
+            await self.server.publish(proto.TOPIC_DOSING_PUMP_STATUS,
+                                      self.encode_dosing_pump())
         # ---- 进水泵 ----
         if self.pump_bank is not None:
             # 先刷新回显（可能被外部改动），再判推送闸
@@ -6422,6 +6812,10 @@ class App(object):
                 _auto_now = self.is_auto()
                 self._button_start_prompt = bool(
                     _auto_now and _ctl is not None and not _ctl.running)
+                # [性能 2026-12-13]  ready 判定每拍现算（设备恢复要立即亮，
+                # 不做时间节流）——最重的"12 类设备掉线全遍历"已由 B 的
+                # 同拍缓存（_dg_now_cache）降为每拍 1 次，这里走
+                # start_preconditions 命中的是同一份缓存，不再重复遍历。
                 _ready = False
                 if _ctl is not None and _auto_now and not _ctl.running:
                     _ok, _why = _ctl.start_preconditions(True)
@@ -7138,7 +7532,7 @@ class App(object):
         """电磁阀 6 路状态（键表见 proto.KEY_VALVE_*）。"""
         if self.valve_bank is None:
             return bson.encode({proto.KEY_VALVE_COUNT: 0})
-        return bson.encode(self.valve_bank.to_doc())
+        return bson.encode(self.valve_bank.to_doc(self._now_ms()))
 
     def _smart_valve_doc(self):
         """智能执行器快照字典（推送/快照/控制应答共用同一套键面）。
@@ -7301,9 +7695,61 @@ class App(object):
         """加药调节阀快照 BSON（推送/快照/控制应答共用同一套键面）。"""
         return bson.encode(self._dosing_valve_doc())
 
-    def encode_health(self):
-        """设备健康快照：{"devCount","seq","ts","dN_*"}（键名与 C 侧逐字一致）。"""
-        entries = self.collect_health(self._now_ms())
+    def _dosing_pump_doc(self):
+        """加药计量泵快照字典（键面 proto.DP_KEY_*；规格 §2/§4）。
+
+        [停用仍回快照] 与加药两台同口径：停用时回 ready=false/text=已停用
+        （客户端据此显示「已停用」，不把连接判死）。
+        """
+        doc = {}
+        dev = getattr(self, "dosing_pump", None)
+        cfg_en = bool(getattr(self.cfg, "enable_dosing_pump", True))
+        doc[proto.DP_KEY_UNIT_ID] = int(getattr(self.cfg, "dosing_pump_unit",
+                                                9) or 9)
+        doc[proto.DP_KEY_BUS] = str(getattr(self.cfg, "dosing_pump_bus", "a"))
+        doc[proto.DP_KEY_MAX_FLOW_LPM] = float(
+            getattr(self.cfg, "dosing_pump_max_flow_lpm", 10.0))
+        # [最大频率 2026-12-14] 满标频率原始值（服务端配置；自动模式公式
+        # flowSet / maxFlowLpm × maxFreq 用）。
+        doc[proto.DP_KEY_MAX_FREQ] = int(getattr(
+            self.cfg, "dosing_pump_max_freq",
+            proto.DOSING_PUMP_MAX_FREQ_DEF))
+        doc[proto.DP_KEY_PCT_FACTOR] = round(float(
+            getattr(self.cfg, "dosing_pump_pct_factor", 1.0)), 4)
+        if dev is None or not cfg_en:
+            doc[proto.DP_KEY_ONLINE] = False
+            doc[proto.DP_KEY_READY] = False
+            doc[proto.DP_KEY_DISABLED] = True
+            doc[proto.DP_KEY_DUTY_PCT] = 0.0
+            doc[proto.DP_KEY_FREQ_RAW] = 0
+            doc[proto.DP_KEY_RUNNING] = False
+            doc[proto.DP_KEY_TEXT] = "已停用" if not cfg_en else "未装配"
+            return doc
+        doc[proto.DP_KEY_ONLINE] = bool(dev.online)
+        doc[proto.DP_KEY_READY] = True
+        doc[proto.DP_KEY_DISABLED] = False
+        doc[proto.DP_KEY_DUTY_PCT] = round(float(dev.duty_pct), 1)
+        # [原始频率数 2026-12-14] 与百分比并排显示（用户口径「显示百分比
+        # 的地方再显示具体数值」；180=100% 满量程口径）。
+        doc[proto.DP_KEY_FREQ_RAW] = int(getattr(dev, "freq_raw", 0) or 0)
+        doc[proto.DP_KEY_RUNNING] = bool(dev.running)
+        if dev.last_error:
+            doc[proto.DP_KEY_TEXT] = str(dev.last_error)
+        return doc
+
+    def encode_dosing_pump(self):
+        """加药计量泵快照 BSON（推送/快照/参数应答共用同一套键面）。"""
+        return bson.encode(self._dosing_pump_doc())
+
+    def encode_health(self, entries=None):
+        """设备健康快照：{"devCount","seq","ts","dN_*"}（键名与 C 侧逐字一致）。
+
+        [性能 2026-12-13] 可选的 ``entries`` 让 ``_health_tick`` 复用它刚
+        采集到的那一份，避免同一拍里为编码再全量构造一遍 HealthEntry（12
+        类设备逐个拼地址串）。快照/首连补发等无参调用维持原样现采。
+        """
+        if entries is None:
+            entries = self.collect_health(self._now_ms())
         doc = {
             proto.KEY_DEV_COUNT: len(entries),
             proto.KEY_DEV_SEQ: self._health_seq,
@@ -7889,6 +8335,27 @@ class App(object):
                 dv_health, dv_err, dv_online, 0, dv_text,
                 self._addr_rtu_safe("dosing_valve_unit", dv_bus,
                                     "dosing_valve")))
+        # ---- 加药计量泵（2026-12-12）----
+        dp_dev = getattr(self, "dosing_pump", None)
+        dp_en = bool(getattr(self.cfg, "enable_dosing_pump", True))
+        dp_bus = getattr(self.cfg, "dosing_pump_bus", "a") or "a"
+        if not dp_en or dp_dev is None:
+            entries.append(HealthEntry(
+                "加药计量泵", proto.KIND_DOSING_PUMP, 0,
+                proto.HEALTH_OFFLINE, 0, False, 0,
+                "已停用" if not dp_en else "未装配",
+                self._addr_rtu_safe("dosing_pump_unit", dp_bus,
+                                    "dosing_pump"),
+                disabled=True))
+        else:
+            dp_dev.enabled = bool(dp_en)
+            dp_health, dp_err, dp_online, dp_text = dp_dev.health(
+                now_ms, self._dosing_stale_ms(dp_dev))
+            entries.append(HealthEntry(
+                "加药计量泵", proto.KIND_DOSING_PUMP, 0,
+                dp_health, dp_err, dp_online, 0, dp_text,
+                self._addr_rtu_safe("dosing_pump_unit", dp_bus,
+                                    "dosing_pump")))
         # ---- 网络相机（2026-11-20 进健康：动态 IP/断线也是运维要盯的
         #      事，与 485 设备同待遇）——只读采集器缓存，不发 IO ----
         # [始终显示 2026-11-20 用户口径「相机的连接情况加进入也没做」]
@@ -7976,7 +8443,7 @@ class App(object):
         # [健康边沿入库 2026-11-17] 边沿（正常→异常 / 异常→正常）写 alarms 表
         # ⇒ 客户端与网页端按 0x011A 取**同一份**历史（客户端重启不丢）。
         self._record_health_edges(entries, now_ms)
-        payload = self.encode_health()
+        payload = self.encode_health(entries)
         await self.server.publish(proto.TOPIC_DEVICE_HEALTH, payload)
         if grade_changes:
             detail = "、".join(
@@ -8085,6 +8552,10 @@ class App(object):
             if getattr(self, "dosing_valve", None) is None:
                 return None, None
             return self.encode_dosing_valve(), proto.DATATYPE_BSON
+        if topic == proto.TOPIC_DOSING_PUMP_STATUS:
+            if getattr(self, "dosing_pump", None) is None:
+                return None, None
+            return self.encode_dosing_pump(), proto.DATATYPE_BSON
         if topic == proto.TOPIC_PUMP_STATUS:
             if self.pump_bank is None:
                 return None, None
@@ -8270,6 +8741,11 @@ class App(object):
             proto.CMD_DOSING_VALVE_SNAPSHOT: self._h_dosing_valve_snapshot,
             proto.CMD_DOSING_VALVE_CONTROL: self._h_dosing_valve_control,
             proto.CMD_DOSING_FLOW_CONTROL: self._h_dosing_flow_control,
+            # [加药计量泵 2026-12-12] 快照（读=登录即可）/ 参数（读=登录,写=管理员）。
+            proto.CMD_DOSING_PUMP_SNAPSHOT: self._h_dosing_pump_snapshot,
+            proto.CMD_DOSING_PUMP_PARAMS: self._h_dosing_pump_params,
+            # [2026-12-13] 手动控制（频率滑块/启停；首页弹卡）。
+            proto.CMD_DOSING_PUMP_CONTROL: self._h_dosing_pump_control,
             proto.CMD_AUTO_CONTROL: self._h_auto_control,
             proto.CMD_CONFIG_GET: self._h_config_get,
             proto.CMD_CONFIG_SET: self._h_config_set,
@@ -8595,6 +9071,25 @@ class App(object):
         except Exception:                               # noqa: BLE001
             return False
 
+    def _dg_offline_cached(self, now_ms):
+        """同拍共享一次 ``_dg_offline_now`` 结果（性能 2026-12-13）。
+
+        [为什么] 掉线保护、启动闸（经 _offline_block_text）、启动灯 ready
+        在同一拍里各自调 ``_dg_offline_now`` —— 每调一次就把 12 类设备（含
+        数字量全部模块、智能执行器逐台）的健康判定全遍历一遍。现在由
+        ``__call__`` 每拍开头统一算一次存 ``_dg_now_cache``，本方法只读它。
+
+        [只同拍命中，不自行填充] 缓存戳必须与传入 ``now_ms`` **精确相等**
+        才复用；否则现算。绝不跨拍/跨 tick 沿用（跨拍会让掉线边沿看到旧
+        状态）。协议 handler 或被测试直接调用时没有本拍缓存 ⇒ 自然现算，
+        不存在"改了设备状态却读到旧缓存"的问题（250ms TTL 口径曾导致
+        test_device_guard 的掉线边沿 11 连红，已废弃）。
+        """
+        cached = getattr(self, "_dg_now_cache", None)
+        if cached is not None and cached[0] == now_ms:
+            return cached[1]
+        return self._dg_offline_now(now_ms)
+
     def _dg_offline_now(self, now_ms):
         """各设备**当前**是否掉线（只读缓存，不发 IO）。
 
@@ -8753,7 +9248,7 @@ class App(object):
         if latched is None:
             latched = self._dg_latched = set()
         try:
-            now_offline = self._dg_offline_now(now_ms)
+            now_offline = self._dg_offline_cached(now_ms)
         except Exception as exc:                        # noqa: BLE001
             self._log_auto_error(exc)
             return
@@ -8807,7 +9302,7 @@ class App(object):
         guard_cfg = getattr(self.cfg, "device_guard", None) or {}
         names = []
         try:
-            now_offline = self._dg_offline_now(self._now_ms())
+            now_offline = self._dg_offline_cached(self._now_ms())
         except Exception:                               # noqa: BLE001
             return ""
         for key, name, _kind in self._DG_DEVICES:
@@ -9607,7 +10102,7 @@ class App(object):
         # 读失败不影响应答（命令本身已下发成功），状态就是"动作中"。
         await self.refresh_valve_sources(force=True)
         self.valve_bank.poll(self._now_ms())
-        extra = self.valve_bank.to_doc()
+        extra = self.valve_bank.to_doc(self._now_ms())
         await self._reply(session, request_id, msg_code, ok, err or None,
                           extra=extra)
 
@@ -9884,6 +10379,218 @@ class App(object):
                                      proto.LOG_CAT_ALARM)
         await session.send_response(request_id, msg_code,
                                     self.encode_dosing_flow())
+
+    async def _h_dosing_pump_snapshot(self, session, request_id, msg_code,
+                                      payload):
+        """加药计量泵快照（读=登录即可；现读一帧，失败回上一拍+离线态）。
+
+        [停用也不拒] 与加药两台同口径：停用回 ready=false/text=已停用；
+        只有对象未装配（enable_serial 关、半初始化桩）才回否定应答。
+        """
+        dev = getattr(self, "dosing_pump", None)
+        if dev is None:
+            await self._reply(session, request_id, msg_code, False,
+                              "加药计量泵未装配")
+            return
+        if bool(getattr(self.cfg, "enable_dosing_pump", True)):
+            ok, err = await devices.read_fresh(dev, self._now_ms())
+            if not ok:
+                self._log_with_store("加药计量泵现读失败：%s" % err,
+                                     proto.LOG_CAT_ALARM)
+        await session.send_response(request_id, msg_code,
+                                    self.encode_dosing_pump())
+
+    async def _h_dosing_pump_params(self, session, request_id, msg_code,
+                                    payload):
+        """加药计量泵设备参数（读=登录即可；写=管理员）。
+
+        op=0 读 / op=1 写（{"op":1,"maxFlowLpm":...,"pctFactor":...,
+        "maxFreq":...}，三键至少一个；缺键沿用现值）。最大流量/最大频率是
+        **服务端配置**（不是泵寄存器）⇒ 写路径走 cfg + save() 落盘，写后回
+        全量快照键面（客户端拿到即可刷新）。
+        """
+        # [空载荷 = 读] 客户端读参数时发空载荷（b""）⇒ bson.decode 会抛
+        # ValueError；按缺省 op=读处理，不当解析失败。
+        try:
+            doc = bson.decode(payload) or {} if payload else {}
+        except ValueError as exc:
+            await self._reply(session, request_id, msg_code, False,
+                              "参数载荷解析失败：%s" % exc)
+            return
+        op = doc.get("op", proto.DOSING_PUMP_OP_READ)
+        try:
+            op = int(op)
+        except (TypeError, ValueError):
+            op = -1
+        if op == proto.DOSING_PUMP_OP_WRITE:
+            if not permissions.can(session, proto.PERM_ACCOUNT_ADMIN):
+                await self._reply(session, request_id, msg_code, False,
+                                  permissions.denied_text(
+                                      proto.PERM_ACCOUNT_ADMIN))
+                return
+            # [三键都可选 2026-12-14] maxFlowLpm/pctFactor/maxFreq 至少给
+            # 一个；各自独立校验，缺键=沿用现值（老客户端只写 maxFlowLpm
+            # 不受影响；只写系数/只写最大频率也合法）。非法值明确拒
+            # （fail-closed，不静默回落）。
+            _has_flow = proto.DP_KEY_MAX_FLOW_LPM in doc
+            _has_factor = proto.DP_KEY_PCT_FACTOR in doc
+            _has_freq = proto.DP_KEY_MAX_FREQ in doc
+            if not _has_flow and not _has_factor and not _has_freq:
+                await self._reply(session, request_id, msg_code, False,
+                                  "缺少参数（maxFlowLpm / pctFactor / maxFreq"
+                                  " 至少一个）")
+                return
+            if _has_flow:
+                value = doc.get(proto.DP_KEY_MAX_FLOW_LPM)
+                if isinstance(value, bool) or not isinstance(
+                        value, (int, float)):
+                    await self._reply(session, request_id, msg_code, False,
+                                      "maxFlowLpm 需要数字（L/min）")
+                    return
+                val = float(value)
+                if not proto.DOSING_PUMP_MAX_FLOW_LPM_MIN <= val \
+                        <= proto.DOSING_PUMP_MAX_FLOW_LPM_MAX:
+                    await self._reply(session, request_id, msg_code, False,
+                                      "maxFlowLpm 超出范围（%s~%s L/min）"
+                                      % (proto.DOSING_PUMP_MAX_FLOW_LPM_MIN,
+                                         proto.DOSING_PUMP_MAX_FLOW_LPM_MAX))
+                    return
+                self.cfg.dosing_pump_max_flow_lpm = val
+            if _has_factor:
+                fval = doc.get(proto.DP_KEY_PCT_FACTOR)
+                if isinstance(fval, bool) or not isinstance(
+                        fval, (int, float)):
+                    await self._reply(session, request_id, msg_code, False,
+                                      "pctFactor 需要数字")
+                    return
+                fval = float(fval)
+                if not proto.DOSING_PUMP_PCT_FACTOR_MIN <= fval \
+                        <= proto.DOSING_PUMP_PCT_FACTOR_MAX:
+                    await self._reply(session, request_id, msg_code, False,
+                                      "pctFactor 超出范围（%s~%s）"
+                                      % (proto.DOSING_PUMP_PCT_FACTOR_MIN,
+                                         proto.DOSING_PUMP_PCT_FACTOR_MAX))
+                    return
+                self.cfg.dosing_pump_pct_factor = fval
+                # 写后同步设备实例 ⇒ 运行期立即生效，不等重启。
+                _dp = getattr(self, "dosing_pump", None)
+                if _dp is not None:
+                    _dp.pct_factor = fval
+            if _has_freq:
+                # [最大频率 2026-12-14] 满标频率原始值（int 1~180，缺省
+                # 180）；自动模式公式 flowSet / maxFlowLpm × maxFreq。
+                fval = doc.get(proto.DP_KEY_MAX_FREQ)
+                if isinstance(fval, bool) or not isinstance(
+                        fval, (int, float)):
+                    await self._reply(session, request_id, msg_code, False,
+                                      "maxFreq 需要整数（1~180）")
+                    return
+                if isinstance(fval, float) and not fval.is_integer():
+                    await self._reply(session, request_id, msg_code, False,
+                                      "maxFreq 需要整数（1~180）")
+                    return
+                freq = int(fval)
+                if not proto.DOSING_PUMP_MAX_FREQ_MIN <= freq \
+                        <= proto.DOSING_PUMP_MAX_FREQ_MAX:
+                    await self._reply(session, request_id, msg_code, False,
+                                      "maxFreq 超出范围（1~180）")
+                    return
+                self.cfg.dosing_pump_max_freq = freq
+            self.cfg.save()
+            if _has_flow:
+                self._log("加药计量泵：最大流量已设为 %.3f L/min（落盘）"
+                          % float(doc[proto.DP_KEY_MAX_FLOW_LPM]))
+            if _has_factor:
+                self._log("加药计量泵：百分比换算系数已设为 %.3f（落盘）"
+                          % float(doc[proto.DP_KEY_PCT_FACTOR]))
+            if _has_freq:
+                self._log("加药计量泵：最大频率已设为 %d（落盘）"
+                          % int(doc[proto.DP_KEY_MAX_FREQ]))
+            # [写应答}] 客户端写路径按 {"ok":true, err, 快照键} 消费 ⇒
+            # 用 _reply 带 ok + 全量快照键面（含 maxFlowLpm/pctFactor）。
+            await self._reply(session, request_id, msg_code, True,
+                              "加药计量泵参数已保存",
+                              extra=self._dosing_pump_doc())
+            return
+        elif op != proto.DOSING_PUMP_OP_READ:
+            await self._reply(session, request_id, msg_code, False,
+                              "非法 op（0=读/1=写）")
+            return
+        # [读应答}] 纯设备文档（无 ok 键），与 0x0124 同款。
+        await session.send_response(request_id, msg_code,
+                                    self.encode_dosing_pump())
+
+    async def _h_dosing_pump_control(self, session, request_id, msg_code,
+                                     payload):
+        """加药计量泵手动控制（0x0126；2026-12-13 首页弹卡滑块）。
+
+        载荷 {"dutyPct":0..100}（写频率寄存器 0x0002）与/或
+        {"running":bool}（写使能 0x0003）；两者至少给一个。
+        [闸门] 自动模式拒（与阀/DO 同口径：自动模式下设备由序列驱动）；
+        停用拒（dosingPumpEnabled=false）；需 PERM_DEVICE_CONTROL。
+        应答 = ok/err + 全量快照键面（客户端拿到即刷）。
+        """
+        dev = getattr(self, "dosing_pump", None)
+        if dev is None:
+            await self._reply(session, request_id, msg_code, False,
+                              "加药计量泵未装配")
+            return
+        if self.is_auto():
+            self._log_with_store(
+                "控制命令 0x%04X 被拒（自动模式：远程控制已被禁用）"
+                % msg_code, proto.LOG_CAT_CTRL)
+            await self._reply(session, request_id, msg_code, False,
+                              "自动模式：远程控制已被禁用（输出点由自动逻辑驱动）")
+            return
+        if not bool(getattr(self.cfg, "enable_dosing_pump", True)):
+            await self._reply(session, request_id, msg_code, False,
+                              "加药计量泵已停用（dosingPumpEnabled=false）")
+            return
+        if not permissions.can(session, proto.PERM_DEVICE_CONTROL):
+            await self._reply(session, request_id, msg_code, False,
+                              permissions.denied_text(
+                                  proto.PERM_DEVICE_CONTROL))
+            return
+        try:
+            doc = bson.decode(payload) or {} if payload else {}
+        except ValueError as exc:
+            await self._reply(session, request_id, msg_code, False,
+                              "控制载荷解析失败：%s" % exc)
+            return
+        duty = doc.get(proto.DP_KEY_DUTY_PCT)
+        running = doc.get("running")
+        if duty is None and running is None:
+            await self._reply(session, request_id, msg_code, False,
+                              "控制载荷缺参数（dutyPct / running 至少一个）")
+            return
+        if duty is not None:
+            if isinstance(duty, bool) or not isinstance(duty, (int, float)):
+                await self._reply(session, request_id, msg_code, False,
+                                  "dutyPct 需要数字（0~100）")
+                return
+            if not 0 <= float(duty) <= 100:
+                await self._reply(session, request_id, msg_code, False,
+                                  "dutyPct 超范围（0~100）")
+                return
+        if running is not None and not isinstance(running, bool):
+            await self._reply(session, request_id, msg_code, False,
+                              "running 需要 bool（true=启动 / false=停止）")
+            return
+        # 先使能后频率（新启动的泵带上目标频率再转）。
+        if running is not None:
+            ok, err = await dev.set_running(bool(running))
+            if not ok:
+                await self._reply(session, request_id, msg_code, False,
+                                  err or "下发使能失败")
+                return
+        if duty is not None:
+            ok, err = await dev.set_frequency_pct(float(duty))
+            if not ok:
+                await self._reply(session, request_id, msg_code, False,
+                                  err or "下发频率失败")
+                return
+        await self._reply(session, request_id, msg_code, True, None,
+                          extra=self._dosing_pump_doc())
 
     async def _h_valve_autotune(self, session, request_id, msg_code,
                                 payload):

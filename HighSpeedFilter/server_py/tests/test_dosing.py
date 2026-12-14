@@ -62,6 +62,7 @@ from hsfsrv import bson, config as cfgmod    # noqa: E402
 from hsfsrv import devices, proto, virtualdev  # noqa: E402
 from hsfsrv import modbus                    # noqa: E402
 from hsfsrv import app as app_mod            # noqa: E402
+from hsfsrv import autocontrol               # noqa: E402
 from hsfsrv import xlink                     # noqa: E402
 from test_vfd_ops import Client, login_as    # noqa: E402
 
@@ -208,6 +209,34 @@ def section_a_config():
               abs(float((disk.get("sim") or {}).get("dosing_flow", 0))
                   - 3.5) < 1e-9,
               "%s" % ((disk.get("sim") or {}).get("dosing_flow"),))
+
+        # ---- [2026-12-14 计量泵最大频率] 缺省 / 非法值回缺省 / save 往返 ----
+        check("A13 缺省 dosing_pump_max_freq = 180",
+              cfg.dosing_pump_max_freq == 180,
+              "%s" % (cfg.dosing_pump_max_freq,))
+        # 非法值逐个 load：0/201 越界、"abc" 非数、true 布尔、90.5 非整数
+        # （90.5 是「非整数值回缺省」的关键用例）——全部 fail-closed 回 180。
+        with open(cfg.config_path, encoding="utf-8") as fh:
+            doc = json.load(fh)
+        dp_doc = doc.setdefault("dosing_pump", {})
+        bad_results = []
+        for bad in (0, 201, "abc", True, 90.5):
+            dp_doc["max_freq"] = bad
+            with open(cfg.config_path, "w", encoding="utf-8") as fh:
+                json.dump(doc, fh, ensure_ascii=False)
+            cfg_bad = _new_cfg(base)
+            cfg_bad.load()
+            bad_results.append((bad, cfg_bad.dosing_pump_max_freq))
+        check("A14 非法 max_freq（0/201/'abc'/true/90.5）逐个回 180",
+              all(v == 180 for _b, v in bad_results),
+              "%r" % (bad_results,))
+        # save 往返：设 90 → save → 新 cfg load → 90。
+        cfg.dosing_pump_max_freq = 90
+        cfg_rt = _new_cfg(base)
+        check("A15 max_freq save 往返（设 90 → save → 新 cfg load → 90）",
+              cfg.save() is True and cfg_rt.load() is True
+              and cfg_rt.dosing_pump_max_freq == 90,
+              "%s" % (cfg_rt.dosing_pump_max_freq,))
     finally:
         shutil.rmtree(base, ignore_errors=True)
 
@@ -217,20 +246,29 @@ def section_a_config():
 # ===========================================================================
 
 class FakeK24Master(object):
-    """K24 假 master：寄存器表 + 可注入超时/信息区失败。"""
+    """K24 假 master：寄存器表 + 可注入超时（按帧段）/信息区失败。"""
 
     def __init__(self):
         self.regs = {}
         self.fail_times = 0          #: >0 时 read 先抛这么多次超时
+        #: [分层轮询 2026-12-14] 只针对主数据帧（0x0009 起）的超时注入
+        #: ——锁「慢变量失败保留旧值不冒泡」口径用。
+        self.fail_main_times = 0
         self.fail_info_times = 0     #: >0 时信息区（0x0003 起）先抛超时
         self.reads = []
+        #: [retries 透传 2026-12-14] 设备层逐帧的重试覆盖（慢变量帧 0）。
+        self.retries_seen = []
 
     async def read(self, function, address, count, unit=None,
-                   priority=False):
+                   priority=False, retries=None):
         self.reads.append((function, address, count))
+        self.retries_seen.append(retries)
         if self.fail_times > 0:
             self.fail_times -= 1
             raise modbus.ModbusTimeout("假 master 注入超时")
+        if self.fail_main_times > 0 and address == 0x0009:
+            self.fail_main_times -= 1
+            raise modbus.ModbusTimeout("假 master 主数据注入超时")
         if self.fail_info_times > 0 and address == 0x0003:
             self.fail_info_times -= 1
             raise modbus.ModbusTimeout("假 master 信息区注入超时")
@@ -284,7 +322,7 @@ class FakeDosingValveMaster(object):
         self.fail_times = 0
 
     async def read(self, function, address, count, unit=None,
-                   priority=False):
+                   priority=False, retries=None):
         if self.fail_times > 0:
             self.fail_times -= 1
             raise modbus.ModbusTimeout("假 master 注入超时")
@@ -347,7 +385,81 @@ def section_b_devices():
         check("B1g 单位码 3 → L",
               proto.DOSING_FLOW_UNIT_TEXT.get(dev.unit_code) == "L",
               "%s" % (proto.DOSING_FLOW_UNIT_TEXT.get(dev.unit_code),))
+        # [分层轮询 2026-12-14] 每拍只读 0x0017×3 流速帧；主数据
+        # 0x0009×14 每 SLOW_EVERY_POLLS 拍一次（首拍必读）；信息区首拍
+        # 一次。**不再有 0x0009×17 一帧连读**——K24 固件处理 17 连读
+        # >400ms 超时，每拍首败+重试 ≈800ms 占线，2026-12-14 板端把
+        # 共享的 ttyS3 整条总线占死（报警每分钟刷 74 条），已删。
+        check("B1h 首拍三帧：主 0x0009×14 + 流速 0x0017×3 + 信息 "
+              "0x0003×6（无 17 连读）",
+              (3, 0x0009, 14) in m.reads
+              and (3, 0x0017, 3) in m.reads
+              and (3, 0x0003, 6) in m.reads
+              and not any(r[2] == 17 for r in m.reads),
+              "%s" % (m.reads,))
+        # [retries 透传 2026-12-14] 慢变量帧失败不重试（共享总线占用尖峰
+        # 来源：400 超时+400 重试=单拍 800ms），流速帧保持总线缺省重试。
+        seen = dict(zip(m.reads, m.retries_seen))
+        check("B1h2 慢变量帧 retries=0 / 流速帧保持缺省（None）",
+              seen.get((3, 0x0009, 14)) == 0
+              and seen.get((3, 0x0017, 3), "缺") is None,
+              "%s" % (m.retries_seen,))
     _run(b1())
+
+    # ---- B1i/B1j 分层节奏：非慢拍只读流速帧；第 20 拍主数据再读 ----
+    async def b1_layering():
+        dev, m = _make_flow_dev(_k24_regs())
+        await dev.poll(1000)
+        m.regs[0x0017], m.regs[0x0018] = 0x0000, 500   # 瞬时改 5.00
+        n_main = len([r for r in m.reads if r[:2] == (3, 0x0009)])
+        n_info = len([r for r in m.reads if r[1] == 0x0003])
+        await dev.poll(1100)
+        check("B1i 第二拍只读流速帧（主数据/信息区不再读），瞬时刷新",
+              len([r for r in m.reads if r[:2] == (3, 0x0009)]) == n_main
+              and len([r for r in m.reads if r[1] == 0x0003]) == n_info
+              and abs(dev.instant - 5.0) < 1e-9 and dev.online is True,
+              "reads=%s instant=%s" % (m.reads, dev.instant))
+        for i in range(2, devices.DosingFlowMeter.SLOW_EVERY_POLLS + 1):
+            await dev.poll(1000 + i * 100)
+        n_main20 = len([r for r in m.reads if r[:2] == (3, 0x0009)])
+        check("B1j 第 %d 拍（SLOW_EVERY_POLLS）慢变量帧再读一次"
+              % devices.DosingFlowMeter.SLOW_EVERY_POLLS,
+              n_main20 == n_main + 1
+              and abs(dev.instant - 5.0) < 1e-9,
+              "n_main=%d→%d" % (n_main, n_main20))
+    _run(b1_layering())
+
+    # ---- B1k/B1l 慢变量帧失败语义：成功过保留旧值不冒泡；从未成功过
+    #      按整拍失败（不能把"没读到"报成 0）----
+    async def b1_slow_fail():
+        dev, m = _make_flow_dev(_k24_regs())
+        await dev.poll(1000)
+        dose_before = dev.dose
+        dev._slow_tick = devices.DosingFlowMeter.SLOW_EVERY_POLLS - 1
+        m.fail_main_times = 1
+        await dev.poll(11000)
+        check("B1k 慢变量帧失败（成功过）：保留旧值、在线收口不冒泡",
+              dev.online is True and abs(dev.dose - dose_before) < 1e-9
+              and abs(dev.instant - 2.27) < 1e-9
+              and dev._slow_fail_logged is True,
+              "online=%r dose=%s instant=%s slow_logged=%r"
+              % (dev.online, dev.dose, dev.instant, dev._slow_fail_logged))
+    _run(b1_slow_fail())
+
+    async def b1_slow_first_fail():
+        dev, m = _make_flow_dev(_k24_regs())
+        m.fail_main_times = 1
+        try:
+            await dev.poll(1000)
+            raised = False
+        except modbus.ModbusError:
+            raised = True
+        check("B1l 首拍主数据失败：按整拍失败计（不收口、不报 0）",
+              raised and dev.online is False and dev.last_ok_ms == 0
+              and dev.dose == 0.0 and abs(dev.instant - 2.27) < 1e-9,
+              "raised=%r online=%r last_ok=%r dose=%s"
+              % (raised, dev.online, dev.last_ok_ms, dev.dose))
+    _run(b1_slow_first_fail())
 
     # ---- B2 信息区失败不阻塞主数据（下拍重试）----
     async def b2():
@@ -375,6 +487,8 @@ def section_b_devices():
         dev, m = _make_flow_dev(_k24_regs())
         await dev.poll(1000)
         last_instant = dev.instant
+        # [隔离 2026-12-14] 本段测的是"连续失败 3 拍才离线"（流速帧），
+        # 与慢变量帧无关（分层后失败注入直接命中每拍的 0x0017×3）。
         m.fail_times = 1
         try:
             await dev.poll(1100)
@@ -535,7 +649,7 @@ def section_d_virtual():
             self.unit = unit
 
         async def read(self, function, address, count, unit=None,
-                   priority=False):
+                   priority=False, retries=None):
             return self.model.read(function, address, count)
 
         async def write_single(self, function, address, value, unit=None,
@@ -561,9 +675,12 @@ def section_d_virtual():
               "%s/%s/%s/%s/%s" % (dev.price, dev.unit_code,
                                   dev.coefficient, dev.pulse,
                                   dev.time_unit))
-        # 累加：睡 120ms 再读，计量值应已增长（2.27 L/min × 0.12s ≈ 0.0045 L）
+        # 累加：睡 150ms 再读，计量值应已增长（2.27 L/min × 0.15s ≈ 0.006 L）
+        # [分层轮询 2026-12-14] 累计是慢变量（每 SLOW_EVERY_POLLS 拍读
+        # 一次）⇒ 拨到慢拍边界再读，锁的就是"慢变量拍能读到累加值"。
         d0 = dev.dose
         await asyncio.sleep(0.15)
+        dev._slow_tick = devices.DosingFlowMeter.SLOW_EVERY_POLLS - 1
         await dev.poll(1200)
         check("D1d 计量值/班累/总累随时间累加",
               dev.dose > d0 and dev.shift_total > 0 and dev.grand_total > 0,
@@ -843,6 +960,19 @@ def section_c_e2e():
             check("C2 快照含全部参数键（规格 §4 键面）",
                   not missing and flow_doc.get(proto.DF_KEY_READY) is True,
                   "missing=%r" % (missing,))
+            # [分层轮询 2026-12-14] 在线判据只看每拍流速帧；累计/参数是
+            # 慢变量（每 SLOW_EVERY_POLLS 拍 = sim poll 500ms×20 = 10s 刷
+            # 一次，首拍偶发失败还要再等一轮）⇒ 值断言前等慢变量首刷。
+            deadline = time.time() + 30.0
+            while time.time() < deadline:
+                flow_doc = {}
+                r = c.request(proto.CMD_DOSING_FLOW_SNAPSHOT, b"", wait=6.0)
+                if r and isinstance(r[1], dict):
+                    flow_doc = r[1]
+                if float(flow_doc.get(proto.DF_KEY_DOSE, 0) or 0) > 0.0 \
+                        and int(flow_doc.get(proto.DF_KEY_UNIT, 0) or 0) == 3:
+                    break
+                time.sleep(0.5)
             check("C3 参数值合理（瞬时 2.27 / 单位 3=L / 单价 5.00 / "
                   "产品 K24-0114-2C01 / 站7·路b）",
                   abs(float(flow_doc.get(proto.DF_KEY_INSTANT, 0)) - 2.27) < 0.2
@@ -1415,7 +1545,15 @@ def _g_flow_control_scenario(errors, port_holder, hooks):
               "ts=%s now=%.0f" % (follow_ts, time.time()))
 
         # ---- G7：清总累（total 归零或显著下降，允许 sim 持续累加小容差）----
-        before_total = float(_g_snapshot(c).get(proto.DF_KEY_TOTAL, 0) or 0)
+        # [分层轮询 2026-12-14] 累计是慢变量（10s 刷一次）⇒ 等首刷非零
+        # 再清（等的是产品分层节奏，不是放宽断言）。
+        deadline = time.time() + 30.0
+        before_total = 0.0
+        while time.time() < deadline:
+            before_total = float(_g_snapshot(c).get(proto.DF_KEY_TOTAL, 0) or 0)
+            if before_total > 0.0:
+                break
+            time.sleep(0.5)
         ok, err, doc = _g_control(c, {"op": proto.DOSING_FLOW_OP_CLEAR_TOTAL})
         after_total = float(doc.get(proto.DF_KEY_TOTAL, -1)
                             if doc.get(proto.DF_KEY_TOTAL) is not None else -1)
@@ -1510,6 +1648,94 @@ def section_g_flow_control():
         shutil.rmtree(base, ignore_errors=True)
 
 
+def section_h_pump_raw_range():
+    """加药计量泵频率换算：设备实测量程钳位（2026-12-14 板上写测试实锤）。
+
+    设备实际可接受 raw 上限 180（90%）：写 200 设备回显值被固件钳到
+    180 → 与请求对账 fail-closed「写应答与请求不符」（现场用户拖 100%
+    触发）；写 0 同样被钳到 1 ⇒ 下限即 1。换算基数 RAW_FULL=200 不变
+    （pct_of 读回 180 → 90% 语义正确），只有下发钳位用 RAW_MAX。
+    """
+    print("H. 加药计量泵频率换算（满量程=180，2026-12-14 用户拍板）")
+    dev = devices.DosingPump(lambda: None, 9, bus="a")
+    check("H1 raw_of(100) == 180（100% = 满量程）",
+          dev.raw_of(100) == 180, "%s" % (dev.raw_of(100),))
+    check("H2 raw_of(90) == 162（90% × 1.8）",
+          dev.raw_of(90) == 162, "%s" % (dev.raw_of(90),))
+    check("H3 raw_of(45) == 81（正常换算）",
+          dev.raw_of(45) == 81, "%s" % (dev.raw_of(45),))
+    check("H4 raw_of(0) 下限 1（设备把 0 钳到 1，下发侧先钳）",
+          dev.raw_of(0) == 1, "%s" % (dev.raw_of(0),))
+    check("H5 pct_of(180) == 100.0（读回语义：180=100% 满量程）",
+          abs(dev.pct_of(180) - 100.0) < 1e-9,
+          "%s" % (dev.pct_of(180),))
+
+
+def section_j_pump_max_freq():
+    """加药计量泵「最大频率」配置（2026-12-14 用户拍板做成配置）。
+
+    公式单一事实源 autocontrol.dosing_pump_freq_raw：
+    raw=clamp(round(flowSet/maxFlowLpm*maxFreq), 1, maxFreq)。maxFreq =
+    满标频率原始值（int 1~180，缺省 180=固件实测满量程），只改公式斜率；
+    maxFlowLpm（标称最大流量）与设备层 RAW_FULL/pct_of 一律不动。
+    """
+    print("J. 计量泵最大频率（公式 6 检：斜率 / 钳位 / 除零防御）")
+    f = autocontrol.dosing_pump_freq_raw
+    check("J1 (flowSet=10, max=10, maxFreq=180) → 180（满标）",
+          f(10, 10, 180) == 180, "%s" % (f(10, 10, 180),))
+    check("J2 (flowSet=10, max=10, maxFreq=90) → 90（斜率随 maxFreq）",
+          f(10, 10, 90) == 90, "%s" % (f(10, 10, 90),))
+    check("J3 (flowSet=5, max=10, maxFreq=90) → 45",
+          f(5, 10, 90) == 45, "%s" % (f(5, 10, 90),))
+    check("J4 (flowSet=20, max=10, maxFreq=90) → 90（钳上限=maxFreq）",
+          f(20, 10, 90) == 90, "%s" % (f(20, 10, 90),))
+    check("J5 (flowSet=0.001, max=10, maxFreq=180) → 1（钳下限）",
+          f(0.001, 10, 180) == 1, "%s" % (f(0.001, 10, 180),))
+    check("J6 (flowSet=10, max=0, maxFreq=90) → 1（除零防御不崩）",
+          f(10, 0, 90) == 1, "%s" % (f(10, 0, 90),))
+
+
+def section_i_rtu_latency_backoff():
+    """主站层观测/退避纯逻辑（2026-12-14，modbus.LatencyWindow/SlowBackoff）。
+
+    [背景] 执行器（阀/泵）收到写命令后固件动作，每帧响应 17ms→600ms+，
+    共享总线被拖垮（变频器一拍 50ms→3.1s）。观测=每站 30s 一行
+    [rtu-latency]；退避=「慢成功」的站下一笔事务前额外等 1.5s，恢复快态
+    自动退出；**失败不退避**（失败已占线 2×timeout，再加 gap 只拖慢
+    离线判定）。
+    """
+    print("I. 主站 rtu-latency 观测 + 慢态退避（纯逻辑）")
+    w = modbus.LatencyWindow()
+    r1 = [w.note(7, v, 1.0) for v in (35, 40, 412, 36, 38)]
+    check("I1 窗口未到期返回 None（不打印）", all(r is None for r in r1))
+    r2 = w.note(7, 37, 31.0)
+    check("I2 窗口到期汇总：n/P50/P95/max/≥380 计数正确",
+          r2 == (6, 38, 412, 412, 1), "%s" % (r2,))
+    check("I3 打印后窗口清空，下一窗独立累计",
+          w.note(7, 40, 32.0) is None
+          and w.note(7, 41, 61.0) == (2, 41, 41, 41, 0),
+          "%s" % (w._samples.get(7),))
+    b = modbus.SlowBackoff()
+    b.note_ok(8, 600)
+    check("I4 单笔慢成功不触发退避（偶发不折腾总线）",
+          b.extra_gap_ms(8) == 0)
+    b.note_ok(8, 620)
+    check("I5 连续 2 笔慢成功进入退避（下一笔前额外等）",
+          b.extra_gap_ms(8) == modbus.SlowBackoff.EXTRA_GAP_MS)
+    b.note_ok(8, 40)
+    check("I6 退避中一笔快成功不退出（需连续快）",
+          b.extra_gap_ms(8) == modbus.SlowBackoff.EXTRA_GAP_MS)
+    for _ in range(modbus.SlowBackoff.FAST_OK_STREAK):
+        b.note_ok(8, 35)
+    check("I7 连续快成功自动退出退避（慢态自动恢复）",
+          b.extra_gap_ms(8) == 0)
+    b.note_ok(8, 650)
+    b.note_ok(8, 655)
+    b.note_fail(8)
+    check("I8 超时/失败清退避（失败不退避，不拖慢离线判定）",
+          b.extra_gap_ms(8) == 0)
+
+
 def main():
     print("=" * 70)
     print("  加药系统（K24 流量计 + RS485 比例调节阀）回归")
@@ -1521,6 +1747,9 @@ def main():
     section_c_e2e()
     section_f_valve_fault()
     section_g_flow_control()
+    section_h_pump_raw_range()
+    section_i_rtu_latency_backoff()
+    section_j_pump_max_freq()
     print("\n汇总：PASS %d / FAIL %d" % (PASS, FAIL))
     return 0 if FAIL == 0 else 1
 

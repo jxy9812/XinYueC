@@ -756,7 +756,20 @@ async def _run_case(basedir, log):
                 # [让服务端把断开的会话回收掉] 会话清理是异步的 ⇒ 等一拍再量。
                 time.sleep(1.0)
                 after = _snapshot(loop)
-                snaps.append((before, after))
+                # [最后一轮再取两次「静置」快照 2026-12-13]
+                # 瞬态持有（典型：健康巡检正在 await publish 时，它的
+                # `entries` 局部量是一整份 38 个 HealthEntry）会让「按类
+                # 活对象」偶发 +38 ⇒ 假红（baseline 日志里 +30 同形）。
+                # 真泄漏是**持续**的 ⇒ 两次静置快照的**逐类最小值**仍会
+                # 显示增长；瞬态在 150ms 后已释放 ⇒ 最小值归零。
+                settle = None
+                if rnd == ROUNDS - 1:
+                    time.sleep(0.15)
+                    settle1 = _snapshot(loop)
+                    time.sleep(0.15)
+                    settle2 = _snapshot(loop)
+                    settle = (settle1, settle2)
+                snaps.append((before, after, settle))
                 d = _delta(before, after)
                 td = _type_delta(before, after)
                 tag = "预热" if rnd == 0 else "稳态"
@@ -771,7 +784,22 @@ async def _run_case(basedir, log):
             # 默认线程池懒建 8 条线程、SQLite 语句缓存），判它必假红；
             # 真泄漏是**每轮恒定**的 ⇒ 在第 3 轮的绝对增量里照样显形。
             d3 = _delta(snaps[2][0], snaps[2][1])
-            td3 = _type_delta(snaps[2][0], snaps[2][1])
+            _settle = snaps[2][2]
+            if _settle is not None:
+                # 逐类取两次静置快照的最小值（瞬态持有在两次都还挂着 =
+                # 真持有着，才算泄漏）。
+                _types_after = {
+                    _t: min(_settle[0]["types"].get(_t, 0),
+                            _settle[1]["types"].get(_t, 0))
+                    for _t in set(_settle[0]["types"]) | set(_settle[1]["types"])
+                }
+                td3 = {}
+                for _t, _cnt in _types_after.items():
+                    _d = _cnt - snaps[2][0]["types"].get(_t, 0)
+                    if _d > 0:
+                        td3[_t] = _d
+            else:
+                td3 = _type_delta(snaps[2][0], snaps[2][1])
             check("%s：稳态轮服务端堆每轮增量 ≤ %d B"
                   % (name, TOL_SERVER_BYTES),
                   d3["server"] <= TOL_SERVER_BYTES,

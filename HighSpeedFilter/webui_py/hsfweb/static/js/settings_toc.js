@@ -168,6 +168,17 @@
     }
 
     plan.forEach(function (g) {
+      /* [单组平铺 2026-12-11] `opts.flatSingle` 且**只有一个组** ⇒ 不渲染
+       * 组按钮，直接把该组每张卡当二级按钮铺出来（卡片按钮走下面
+       * **完整的**二级/三级逻辑：卡名 + 三级小节箭头）。
+       *
+       * [为什么不用「每卡一组」凑出来] 那条路会命中下面的「一级直达」
+       * 规则（组名==卡名 ⇒ 直达 button.settings-toc-group，且在扫描
+       * 小节**之前 return**）⇒ 卡按钮没有 toc-arrow、没有三级容器，
+       * 与桌面端 SettingsToc 的单组平铺（**平铺卡片 + 保留三级**）
+       * 不一致（真浏览器实测：页 19 只出 4 个直达、自动模式配置卡的
+       * 9 个小节整片丢失）。 */
+      var flat = !!opts.flatSingle && plan.length === 1;
       /* [一级直达 2026-12-03] 恰好一个卡且组名==该卡短名 ⇒ 该组渲染成
        * **直达按钮**：文本 = 组名（无 ▸/▾ 前缀）、无折叠容器、无隐藏二级
        * 条目，点击直接走 onJump 跳卡；样式仍用 .settings-toc-group（与
@@ -177,7 +188,7 @@
        * 折叠一级带 aria-expanded，直达一级不带。只有这条规则命中才直达；
        * 其它单卡组（组名≠卡名，如 账户→登录策略）保持折叠原样。 */
       var directIdx = -1;
-      if (g.idxs.length === 1) {
+      if (!flat && g.idxs.length === 1) {
         var only = cards[g.idxs[0]];
         if (String((only && only.label) || "").trim() === g.name) {
           directIdx = g.idxs[0];
@@ -200,16 +211,21 @@
                       buttons: [dBtn], direct: true });
         return;
       }
-      var button = HSF.el("button.settings-toc-group", {
-        type: "button",
-        "aria-expanded": "false",
-        "aria-label": "展开或收起分组" + g.name,
-      });
-      button.textContent = "▸ " + g.name;
+      var button = null;
+      if (!flat) {
+        button = HSF.el("button.settings-toc-group", {
+          type: "button",
+          "aria-expanded": "false",
+          "aria-label": "展开或收起分组" + g.name,
+        });
+        button.textContent = "▸ " + g.name;
+      }
       /* 二级容器：**初始 hidden = 默认全收起**（.hidden = display:none
-       * !important，theme.css 既有口径；测试以 offsetParent===null 判收起）。 */
+       * !important，theme.css 既有口径；测试以 offsetParent===null 判收起）。
+       * [单组平铺 flatSingle] 没有组按钮可开合 ⇒ 容器**不带 hidden**，
+       * 卡片按钮一进页就全可见（与桌面「单组平铺」同口径）。 */
       var kids = HSF.el("div.settings-toc-kids");
-      kids.classList.add("hidden");
+      if (!flat) kids.classList.add("hidden");
       g.idxs.forEach(function (i) {
         var it = cards[i];
         /* [三级扫描 2026-12-01] 卡内小节标题元素（.sec-title = 自动模式
@@ -284,13 +300,16 @@
       });
       /* [挂回 plan 项再接线] applyGroupOpen(g,…) 读 g.button/g.kids——
        * 必须先把这两个引用挂到 plan 项上，点击 toggle 才有东西可动
-       * （首版漏挂 ⇒ 点击抛 TypeError、分组永远展不开，被 CDP 门抓出）。 */
+       * （首版漏挂 ⇒ 点击抛 TypeError、分组永远展不开，被 CDP 门抓出）。
+       * [单组平铺] 没有组按钮 ⇒ button=null，不挂 toggle；kids 直接挂 root。 */
       g.button = button;
       g.kids = kids;
-      button.addEventListener("click", function () {
-        applyGroupOpen(g, !_expanded.has(g.name));
-      });
-      root.appendChild(button);
+      if (button) {
+        button.addEventListener("click", function () {
+          applyGroupOpen(g, !_expanded.has(g.name));
+        });
+        root.appendChild(button);
+      }
       root.appendChild(kids);
       groups.push({ name: g.name, button: button, kids: kids,
                     buttons: g.idxs.map(function (i) { return childButtons[i]; }) });

@@ -141,6 +141,11 @@ class ValveItem(object):
         self.cmd_at_ms = 0           #: 下发命令的时刻（超时判定用）
         #: 命令要去的目标位置（True=开、False=关）。用于判"到位了没有"。
         self.cmd_target_open = False
+        #: [行程时间学习 2026-12-10] 最近一次**完整**开/关行程耗时（ms）。
+        #: 到位时用 (now - cmd_at_ms) 更新；动作中据此推算开度进度供位图
+        #: 动画显示。0 = 还没学到（客户端按老口径匀速动画）。
+        self.travel_ms_open = 0
+        self.travel_ms_close = 0
         #: 是否**曾经**收到过到位反馈（区分"阀卡住"与"行程开关没接"）。
         self.ever_feedback = False
         #: 本次动作是否已经报过超时（**保证一次动作只告警一次**）。
@@ -180,6 +185,27 @@ class ValveItem(object):
         self.do = item_cfg.get("do")
         self.open_di = item_cfg.get("openDi")
         self.close_di = item_cfg.get("closeDi")
+
+    def progress_pct(self, now_ms):
+        """动作中的推算开度（0..100；-1=无行程时间可推算）。
+
+        [2026-12-10] 用最近学到的完整行程耗时把"动作中"映射成阀位：
+        开向 = elapsed/travel_open×100（0→100），关向 = 100−elapsed/
+        travel_close×100（100→0）。超时/未学到 ⇒ -1（客户端按老口径
+        匀速动画，不编造进度）。
+        """
+        if not self.cmd_at_ms:
+            return 100.0 if self.state == proto.HsfValveState.Open \
+                else (0.0 if self.state == proto.HsfValveState.Closed
+                      else -1.0)
+        travel = self.travel_ms_open if self.cmd_target_open \
+            else self.travel_ms_close
+        if not travel or travel <= 0:
+            return -1.0
+        elapsed = max(0, now_ms - self.cmd_at_ms)
+        frac = min(1.0, elapsed / float(travel))
+        return (frac * 100.0) if self.cmd_target_open \
+            else (100.0 - frac * 100.0)
 
     # ---- 状态判读 ----
     def arrived(self):
@@ -276,6 +302,17 @@ class ValveItem(object):
                                          proto.HsfValveState.Open else "关"),
                         now_ms)
                 self.conflict_reported = False
+                # [行程时间学习 2026-12-10] 到位即记本次耗时（掉线冻结已
+                # 补给 cmd_at_ms，故这是纯行程时间）。只对"从另一端走过来的
+                # 完整行程"采样：ever_feedback + 有命令时刻 + 耗时合理
+                # （>100ms 且 < move_timeout），异常值不污染学习。
+                if self.cmd_at_ms > 0:
+                    used = now_ms - self.cmd_at_ms
+                    if 100 <= used <= move_timeout_ms:
+                        if state == proto.HsfValveState.Open:
+                            self.travel_ms_open = used
+                        elif state == proto.HsfValveState.Closed:
+                            self.travel_ms_close = used
                 self.cmd_at_ms = 0          # 到位即结束本次动作计时
         self.state = state
         self.text = text
@@ -580,8 +617,11 @@ class ValveBank(object):
         return True, ""
 
     # ---- 载荷编码 ----
-    def to_doc(self):
-        """编码成 BSON 友好的 dict（键名见 proto.KEY_VALVE_*）。"""
+    def to_doc(self, now_ms=None):
+        """编码成 BSON 友好的 dict（键名见 proto.KEY_VALVE_*）。
+
+        :param now_ms: 动作中推算开度用（2026-12-10）；None=不写 progress 键。
+        """
         doc = {proto.KEY_VALVE_COUNT: len(self.items)}
         for item in self.items:
             i = item.index
@@ -590,6 +630,11 @@ class ValveBank(object):
             doc["v%d_%s" % (i, proto.KEY_VALVE_OPEN_FB)] = bool(item.open_fb)
             doc["v%d_%s" % (i, proto.KEY_VALVE_CLOSE_FB)] = bool(item.close_fb)
             doc["v%d_%s" % (i, proto.KEY_VALVE_STATE)] = int(item.state)
+            # [行程时间推算 2026-12-10] 动作中按已走时间/学到的行程时间
+            # 给开度进度；-1=未知（老客户端忽略该键即可，零回归）。
+            if now_ms is not None:
+                doc["v%d_%s" % (i, proto.KEY_VALVE_PROGRESS)] = \
+                    round(item.progress_pct(now_ms), 1)
             doc["v%d_%s" % (i, proto.KEY_VALVE_READY)] = bool(item.ready)
             doc["v%d_%s" % (i, proto.KEY_VALVE_VALID)] = bool(item.valid)
             if item.last_cmd_result:

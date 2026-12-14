@@ -666,6 +666,29 @@ def _qt_session(args, state):
         saved_w, saved_h = ui_settings.win_size()
         if saved_w > 0:
             size = (saved_w, saved_h)
+    # [窗口不得超出屏幕工作区 2026-12-11 实锅] 现场 1366×768 屏 + 任务栏
+    # 40px ⇒ 工作区只有 1366×728。本机存档里存过 1296×788（换过显示器/
+    # 改过分辨率）⇒ 窗口底部 **60px 被任务栏盖住** ⇒ 左侧导航最后几项
+    # （本地设置/远端设置）**用真实鼠标点不到**（WindowFromPoint 实测命中
+    # TaskListThumbnailWnd，即任务栏缩略图窗）。拆页后导航项从 15 → 18
+    # 条，这个遮挡才变得致命。
+    # 修法：`--size` 显式给的一律尊重（用户明确要那么大）；**还原存档**时
+    # 若超出工作区则夹到工作区（留 4px 给窗口装饰）。
+    try:
+        from PyQt5.QtWidgets import QApplication as _QA2
+        _scr = _QA2.primaryScreen()
+        if _scr is not None:
+            _av = _scr.availableGeometry()
+            _maxw = max(640, _av.width() - 4)
+            _maxh = max(420, _av.height() - 4)
+            if size[0] > _maxw or size[1] > _maxh:
+                print("[window] 存档尺寸 %dx%d 超出工作区 %dx%d ⇒ 夹到 %dx%d"
+                      % (size[0], size[1], _av.width(), _av.height(),
+                         min(size[0], _maxw), min(size[1], _maxh)),
+                      flush=True)
+                size = (min(size[0], _maxw), min(size[1], _maxh))
+    except Exception:                                   # noqa: BLE001
+        pass
     fullscreen = bool(args.fullscreen) or (
         args.size is None and ui_settings.get_bool(ui_settings.K_FULLSCREEN,
                                                    False))

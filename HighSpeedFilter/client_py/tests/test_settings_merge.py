@@ -230,16 +230,25 @@ def _run_all(check, section, skip, app, reg, S, LocalSettingsPage,
     # 17 个导航节点。页号契约：只追加不重排。
     # [2026-11-22 水质/流量拆分] 页 6 = 水质，页 18 = 流量（追加末尾）⇒
     # 19 页 / 18 个导航节点；C 端未拆。
-    check("A1 页总数 = 19（18 + Web 设置(16) + 相机(17) + 流量(18)）",
-          reg.PAGE_COUNT == 19, "count=%d" % reg.PAGE_COUNT)
+    # [2026-12-10 远端设置拆 6 页] 用户「红框中的每一项都是一个新界面」：
+    # 远端设置(14) 拆成 19 运行控制 / 20 采集与显示 / 21 运行保护 /
+    # 22 设备参数 / 23 数据存储 / 24 账户；14 本身变「选择子项」菜单页
+    # （同 12 号设置菜单）。页号**追加末尾、不重排既有 0..18** ⇒ 25 页。
+    # NAV_TREE 24 节点（18 + 6 子页），但**主导航只渲染 18 项**（6 子页
+    # 被 NAV_HIDDEN_PAGES 过滤——用户「在主导航不应该显示，因为层级不对」）。
+    check("A1 页总数 = 25（19 + 远端设置拆出的 6 个子页 19~24）",
+          reg.PAGE_COUNT == 25, "count=%d" % reg.PAGE_COUNT)
     check("A2 页名数量 = 页总数", len(reg.PAGE_NAMES) == reg.PAGE_COUNT)
     check("A3 页名里没有「悬浮窗设置」「窗口设置」",
           "悬浮窗设置" not in reg.PAGE_NAMES
           and "窗口设置" not in reg.PAGE_NAMES)
-    check("A4 导航树 18 节点且无越界页号",
-          len(reg.NAV_TREE) == 18
-          and all(node[1] <= reg.PAGE_MONITOR_FLOW for node in reg.NAV_TREE),
-          "nodes=%d" % len(reg.NAV_TREE))
+    check("A4 导航树 24 节点 / 主导航渲染 18 项（6 子页隐藏）",
+          len(reg.NAV_TREE) == 24
+          and len(reg.nav_tree_visible()) == 18
+          and all(node[1] <= reg.PAGE_SETTINGS_REMOTE_ACCOUNT
+                  for node in reg.NAV_TREE),
+          "nodes=%d visible=%d" % (len(reg.NAV_TREE),
+                                   len(reg.nav_tree_visible())))
     check("A5 设置分组子菜单 = 本地/远端/网络/Web 四项",
           [e[1] for e in reg.SUBMENU_ENTRIES[reg.PAGE_SETTINGS_MENU]]
           == [reg.PAGE_SETTINGS_LOCAL, reg.PAGE_SETTINGS_REMOTE,
@@ -967,6 +976,65 @@ def _run_all(check, section, skip, app, reg, S, LocalSettingsPage,
     check("F4 合并页没有吞掉邻页的页号（13/14/15 各建一页）",
           reg.PAGE_SETTINGS_REMOTE != reg.PAGE_SETTINGS_LOCAL
           and reg.PAGE_SETTINGS_NETWORK != reg.PAGE_SETTINGS_LOCAL)
+
+    # ==================================================================
+    section("G. 拆页后的导航与启动画面（2026-12-10）")
+    # [G1 主导航不显示 6 个子页] 用户口径「在主导航不应该显示，因为层级
+    # 不对」——它们会与「网络设置」「Web 设置」并排、层级语义错。
+    vis = reg.nav_tree_visible()
+    check("G1 主导航不渲染远端设置 6 子页（层级由 14 的「选择子项」承接）",
+          all(p not in reg.NAV_HIDDEN_PAGES for _c, p, _x in vis)
+          and len(vis) == len(reg.NAV_TREE) - 6,
+          "visible=%d tree=%d" % (len(vis), len(reg.NAV_TREE)))
+    # [G2 页内目录平铺] 每页只剩 1~4 张卡 ⇒ 目录必须直接列出全部卡
+    # （不再套折叠组；单卡页也要有目录——用户「显示所有组」）。
+    from hsfsrv_client.main_window import MainWindow as _MW
+    from hsfsrv_client.main_window import _build_page as _bp
+    _win = _MW(LinkBridge())
+    _toc_rows = []
+    for _i in range(reg.PAGE_SETTINGS_REMOTE_RUN,
+                    reg.PAGE_SETTINGS_REMOTE_ACCOUNT + 1):
+        _p = _bp(_i, make_ctx())
+        _toc = getattr(_p, "_settings_toc", None)
+        _shown = [b.text() for _w, b in _toc._buttons if not b.isHidden()] \
+            if _toc is not None else []
+        _toc_rows.append((_i, reg.page_name(_i), _shown))
+    check("G2 六个子页各自列出本页全部卡（单卡页也有目录）",
+          all(len(shown) >= 1 for _i, _n, shown in _toc_rows)
+          and sum(len(s) for _i, _n, s in _toc_rows) >= 13,
+          "%s" % [(_n, len(s)) for _i, _n, s in _toc_rows])
+    # [G3 启动画面页内细分自适应] 拆页后每页打点次数从 11 变成 6~8 ⇒
+    # subtotal 必须自适应，否则启动画面进度条只走到 64~73% 就被下一页顶掉。
+    # 用**真实** StartupSplash + 真实 MainWindow 的 _finish_prewarm_sync
+    # （不用桩：桩测不出 set_substage 里的 subtotal+1 换算）。
+    from hsfsrv_client import startup_splash as _ss
+    _sp = _ss.StartupSplash(_win)
+    _win._splash = _sp
+    _seen = []
+    _bar = _sp._bar
+    _orig = _bar.setValue
+
+    def _spy(v):
+        _seen.append(int(v))
+        return _orig(v)
+
+    _bar.setValue = _spy
+    _sp.set_prewarm_total(1)
+    _win._finish_prewarm_sync(_sp)
+    _mx = _bar.maximum()
+    _v = _spy.__self__ if False else _bar.value()
+    check("G3 启动画面进度条走到 100%（真实 StartupSplash + 真实预热）",
+          _v == _mx and _mx > 0,
+          "value=%d/%d" % (_v, _mx))
+    check("G4 进度条全程单调不减（无回退/无跳回）",
+          all(_seen[k] <= _seen[k + 1] for k in range(len(_seen) - 1))
+          and len(_seen) > 10,
+          "samples=%d" % len(_seen))
+    _missing = [_i for _i in _win.PREWARM_ORDER if _i not in _win.pages]
+    check("G5 预热覆盖全部非首页页号（拆页后 24 页一个不漏）",
+          not _missing,
+          "missing=%s" % _missing)
+    _win._splash = None
 
 
 def main():

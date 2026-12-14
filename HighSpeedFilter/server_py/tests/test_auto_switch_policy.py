@@ -94,6 +94,33 @@ class FakeVfd(object):
         return True, ""
 
 
+class FakeDosingPump(object):
+    """假加药计量泵：记录 set_running / set_frequency_pct。"""
+
+    def __init__(self):
+        self.calls = []
+
+    async def set_running(self, on):
+        self.calls.append(("running", bool(on)))
+        return True, ""
+
+    async def set_frequency_pct(self, pct):
+        self.calls.append(("pct", float(pct)))
+        return True, ""
+
+
+class FakeDosingValve(object):
+    """假加药调节阀（ctx.regulator 要求 enabled=True）。"""
+
+    def __init__(self):
+        self.enabled = True
+        self.calls = []
+
+    async def set_position(self, pct):
+        self.calls.append(float(pct))
+        return True, ""
+
+
 class FakeApp(object):
     """最小 app 夹具（自动模式配置 + 泵组 + 变频器 + 循环实例快照）。"""
 
@@ -105,6 +132,9 @@ class FakeApp(object):
         self.button_station = None
         self.pump_bank = FakePumpBank()
         self.vfd = FakeVfd()
+        # [加药计量泵/加药调节阀 2026-12-12] 默认不装配；需要时用例挂假件。
+        self.dosing_pump = None
+        self.dosing_valve = None
         self.cfg = type("C", (), {"auto": modes,
                                   "auto_cycle": cycle or {}})()
 
@@ -126,13 +156,19 @@ def _mk(instances, modes=None):
 
 
 def _inst(mode, devices=("valve1",), stir=None, inlet=None, rpm=None,
-          rev=None):
+          rev=None, dpump=None, dvalve=None, dstir=None):
     """一个模式实例（内部 snake_case 策略键＝配置面键名）。"""
     inst = {"mode": mode, "devices": list(devices)}
     if stir is not None:
         inst["stir_switch_policy"] = stir
     if inlet is not None:
         inst["inlet_switch_policy"] = inlet
+    if dpump is not None:
+        inst["dosing_pump_switch_policy"] = dpump
+    if dvalve is not None:
+        inst["dosing_valve_switch_policy"] = dvalve
+    if dstir is not None:
+        inst["dosing_stir_switch_policy"] = dstir
     if rpm is not None:
         inst["stir_rpm"] = rpm
     if rev is not None:
@@ -311,6 +347,144 @@ async def test_duplicate_target_instance_policy():
           "%s" % (cfg_now,))
 
 
+async def test_dosing_switch_safety():
+    """⑥ [2026-12-12 用户口径] 换相窗口加药泵/加药调节阀按阀门情况适配：
+    一律先停泵、调节阀回 0（目标模式选中则在泵相再按新模式启动/打开）。
+    """
+    # ⑥a 目标模式**不选**加药两件 ⇒ 换相必须停泵 + 关阀
+    insts = [_inst("produce", ["valve1", "dosingPump", "dosingValve"]),
+             _inst("backwash", ["valve2"])]
+    ctl = _mk(insts)
+    ctl.ctx._app.dosing_pump = FakeDosingPump()
+    ctl.ctx._app.dosing_valve = FakeDosingValve()
+    await _switch(ctl, "backwash")
+    check("⑥a 换相到不选加药的目标模式 ⇒ 计量泵停使能",
+          ("running", False) in ctl.ctx._app.dosing_pump.calls,
+          "%s" % (ctl.ctx._app.dosing_pump.calls,))
+    check("⑥a 换相到不选加药的目标模式 ⇒ 加药调节阀回 0",
+          ctl.ctx._app.dosing_valve.calls
+          and ctl.ctx._app.dosing_valve.calls[-1] == 0.0,
+          "%s" % (ctl.ctx._app.dosing_valve.calls,))
+    # ⑥b 目标模式**选中**加药两件 ⇒ 换相窗口仍先停/先关（防阀门行进中
+    # 向错误管路加药），泵相/运行相再按新模式重新启动/打开。
+    insts2 = [_inst("produce", ["valve1"]),
+              _inst("backwash", ["valve2", "dosingPump", "dosingValve"])]
+    ctl2 = _mk(insts2)
+    ctl2.ctx._app.dosing_pump = FakeDosingPump()
+    ctl2.ctx._app.dosing_valve = FakeDosingValve()
+    await _switch(ctl2, "backwash")
+    check("⑥b 目标模式选中加药件 ⇒ 换相窗口仍先停计量泵",
+          ("running", False) in ctl2.ctx._app.dosing_pump.calls,
+          "%s" % (ctl2.ctx._app.dosing_pump.calls,))
+    check("⑥b 目标模式选中加药件 ⇒ 换相窗口仍先关加药调节阀",
+          ctl2.ctx._app.dosing_valve.calls
+          and ctl2.ctx._app.dosing_valve.calls[-1] == 0.0,
+          "%s" % (ctl2.ctx._app.dosing_valve.calls,))
+
+    # ⑥c carry：目标模式选中 ⇒ 换相窗口不动泵、不动阀（保持上一模式）
+    insts3 = [_inst("produce", ["valve1", "dosingPump", "dosingValve"]),
+              _inst("backwash", ["valve2", "dosingPump", "dosingValve"],
+                    dpump=proto.AUTO_SWITCH_POLICY_CARRY,
+                    dvalve=proto.AUTO_SWITCH_POLICY_CARRY)]
+    ctl3 = _mk(insts3)
+    ctl3.ctx._app.dosing_pump = FakeDosingPump()
+    ctl3.ctx._app.dosing_valve = FakeDosingValve()
+    await _switch(ctl3, "backwash")
+    check("⑥c carry：换相不停加药计量泵",
+          not ctl3.ctx._app.dosing_pump.calls,
+          "%s" % (ctl3.ctx._app.dosing_pump.calls,))
+    check("⑥c carry：换相不动加药调节阀",
+          not ctl3.ctx._app.dosing_valve.calls,
+          "%s" % (ctl3.ctx._app.dosing_valve.calls,))
+
+    # ⑥d carry + 目标模式不选泵 ⇒ 换相不停（物理现状），但记待停集合，
+    # 由泵相收尾停（与搅拌泵 carry 同口径）。
+    insts4 = [_inst("produce", ["valve1", "dosingPump"]),
+              _inst("backwash", ["valve2"],
+                    dpump=proto.AUTO_SWITCH_POLICY_CARRY)]
+    ctl4 = _mk(insts4)
+    ctl4.ctx._app.dosing_pump = FakeDosingPump()
+    await _switch(ctl4, "backwash")
+    check("⑥d carry + 新模式不选泵 ⇒ 换相不立即停、记入待停集合",
+          not ctl4.ctx._app.dosing_pump.calls
+          and "dosingPump" in ctl4._carry_pending_stop,
+          "calls=%s pending=%s"
+          % (ctl4.ctx._app.dosing_pump.calls, ctl4._carry_pending_stop))
+
+    # ⑥e direct + 目标模式选中 ⇒ 换相立即按公式启动泵、阀开到目标开度
+    _vc = {"dosingValve": {"mode": "flow", "openPct": 50.0,
+                           "flowSet": 5.0}}
+    insts5 = [_inst("produce", ["valve1"]),
+              dict(_inst("backwash", ["valve2", "dosingPump", "dosingValve"],
+                         dpump=proto.AUTO_SWITCH_POLICY_DIRECT,
+                         dvalve=proto.AUTO_SWITCH_POLICY_DIRECT),
+                   valve_control=_vc)]
+    ctl5 = _mk(insts5)
+    ctl5.ctx._app.dosing_pump = FakeDosingPump()
+    ctl5.ctx._app.dosing_valve = FakeDosingValve()
+    await _switch(ctl5, "backwash")
+    check("⑥e direct：换相立即启动计量泵（先公式给频再开使能）",
+          ("pct", 50.0) in ctl5.ctx._app.dosing_pump.calls
+          and ("running", True) in ctl5.ctx._app.dosing_pump.calls,
+          "%s" % (ctl5.ctx._app.dosing_pump.calls,))
+    check("⑥e direct：换相立即把加药阀开到目标初始开度 50%",
+          ctl5.ctx._app.dosing_valve.calls
+          and ctl5.ctx._app.dosing_valve.calls[-1] == 50.0,
+          "%s" % (ctl5.ctx._app.dosing_valve.calls,))
+
+    # ⑥f direct + 目标模式不选 ⇒ 换相立即停泵、阀回 0
+    insts6 = [_inst("produce", ["valve1", "dosingPump", "dosingValve"]),
+              _inst("backwash", ["valve2"],
+                    dpump=proto.AUTO_SWITCH_POLICY_DIRECT,
+                    dvalve=proto.AUTO_SWITCH_POLICY_DIRECT)]
+    ctl6 = _mk(insts6)
+    ctl6.ctx._app.dosing_pump = FakeDosingPump()
+    ctl6.ctx._app.dosing_valve = FakeDosingValve()
+    await _switch(ctl6, "backwash")
+    check("⑥f direct + 新模式不选 ⇒ 换相立即停计量泵",
+          ("running", False) in ctl6.ctx._app.dosing_pump.calls,
+          "%s" % (ctl6.ctx._app.dosing_pump.calls,))
+    check("⑥f direct + 新模式不选 ⇒ 换相立即关加药调节阀",
+          ctl6.ctx._app.dosing_valve.calls
+          and ctl6.ctx._app.dosing_valve.calls[-1] == 0.0,
+          "%s" % (ctl6.ctx._app.dosing_valve.calls,))
+
+    # ⑥g 加药搅拌泵（DO10，PumpBank index 1）三选：
+    #   stopRestart（缺省）⇒ 换相窗口先停；
+    #   carry ⇒ 换相不动；direct ⇒ 选中立即启动 / 不选立即停。
+    _g_base = [_inst("produce", ["valve1", "dosingStirPump"]),
+               _inst("backwash", ["valve2", "dosingStirPump"])]
+    ctl7 = _mk(list(_g_base))
+    await _switch(ctl7, "backwash")
+    check("⑥g 加药搅拌泵缺省先停再启 ⇒ 换相窗口停 index1",
+          (1, False) in ctl7.ctx.pump_bank().calls,
+          "%s" % (ctl7.ctx.pump_bank().calls,))
+    _c_base = [_inst("produce", ["valve1", "dosingStirPump"]),
+               _inst("backwash", ["valve2", "dosingStirPump"],
+                     dstir=proto.AUTO_SWITCH_POLICY_CARRY)]
+    ctl8 = _mk(list(_c_base))
+    await _switch(ctl8, "backwash")
+    check("⑥h carry ⇒ 换相不停加药搅拌泵（窗口无 index1 动作）",
+          not [c for c in ctl8.ctx.pump_bank().calls if c[0] == 1],
+          "%s" % (ctl8.ctx.pump_bank().calls,))
+    _d_base = [_inst("produce", ["valve1"]),
+               _inst("backwash", ["valve2", "dosingStirPump"],
+                     dstir=proto.AUTO_SWITCH_POLICY_DIRECT)]
+    ctl9 = _mk(list(_d_base))
+    await _switch(ctl9, "backwash")
+    check("⑥i direct + 选中 ⇒ 换相立即启动加药搅拌泵",
+          (1, True) in ctl9.ctx.pump_bank().calls,
+          "%s" % (ctl9.ctx.pump_bank().calls,))
+    _d2 = [_inst("produce", ["valve1", "dosingStirPump"]),
+           _inst("backwash", ["valve2"],
+                 dstir=proto.AUTO_SWITCH_POLICY_DIRECT)]
+    ctl10 = _mk(list(_d2))
+    await _switch(ctl10, "backwash")
+    check("⑥j direct + 不选 ⇒ 换相立即停加药搅拌泵",
+          (1, False) in ctl10.ctx.pump_bank().calls,
+          "%s" % (ctl10.ctx.pump_bank().calls,))
+
+
 def test_config_layer():
     """⑤ 配置层：实例策略非法值 fail-closed、落盘往返一致（**实例键**）。"""
     cfg = cfgmod.Config()
@@ -322,6 +496,39 @@ def test_config_layer():
           _d["stir_switch_policy"] == proto.AUTO_SWITCH_POLICY_DEF
           and _d["inlet_switch_policy"] == proto.AUTO_SWITCH_POLICY_DEF,
           "%s" % (_d,))
+    # [2026-12-13] 加药两件策略也进实例缺省/归一（非法值回缺省）。
+    check("⑤ 缺省配置：加药泵/加药阀策略也是先停再启",
+          _d["dosing_pump_switch_policy"] == proto.AUTO_SWITCH_POLICY_DEF
+          and _d["dosing_valve_switch_policy"]
+          == proto.AUTO_SWITCH_POLICY_DEF
+          and _d["dosing_stir_switch_policy"]
+          == proto.AUTO_SWITCH_POLICY_DEF, "%s" % (_d,))
+    _dp_inst = proto.normalize_cycle_instances([{
+        "mode": "produce", "devices": ["valve1"],
+        "dosingPumpSwitchPolicy": proto.AUTO_SWITCH_POLICY_CARRY,
+        "dosingValveSwitchPolicy": proto.AUTO_SWITCH_POLICY_DIRECT,
+        "dosingStirPumpSwitchPolicy": proto.AUTO_SWITCH_POLICY_CARRY}])
+    check("⑤ 加药三策略归一（carry/direct/carry）",
+          _dp_inst[0]["dosing_pump_switch_policy"]
+          == proto.AUTO_SWITCH_POLICY_CARRY
+          and _dp_inst[0]["dosing_valve_switch_policy"]
+          == proto.AUTO_SWITCH_POLICY_DIRECT
+          and _dp_inst[0]["dosing_stir_switch_policy"]
+          == proto.AUTO_SWITCH_POLICY_CARRY,
+          "%s" % (_dp_inst[0],))
+    _dp_bad = proto.normalize_cycle_instances([{
+        "mode": "produce", "devices": ["valve1"],
+        "dosingPumpSwitchPolicy": "bad",
+        "dosingValveSwitchPolicy": 123,
+        "dosingStirPumpSwitchPolicy": None}])
+    check("⑤ 加药三策略非法值回缺省（fail-closed）",
+          _dp_bad[0]["dosing_pump_switch_policy"]
+          == proto.AUTO_SWITCH_POLICY_DEF
+          and _dp_bad[0]["dosing_valve_switch_policy"]
+          == proto.AUTO_SWITCH_POLICY_DEF
+          and _dp_bad[0]["dosing_stir_switch_policy"]
+          == proto.AUTO_SWITCH_POLICY_DEF,
+          "%s" % (_dp_bad[0],))
     check("⑤b 单模式 modes 缺省**不含**策略键（实例化后删）",
           proto.AUTO_MODE_STIR_SWITCH not in cfg.auto["produce"]
           and proto.AUTO_MODE_INLET_SWITCH not in cfg.auto["produce"],
@@ -355,6 +562,8 @@ def main():
         await test_two_pumps_independent()
         # [2026-11-26 复核回归锁] 目标=重复 mode 的非首个实例 ⇒ 按 #2 实例处置。
         await test_duplicate_target_instance_policy()
+        # [2026-12-12 用户口径] 换相窗口加药泵/加药调节阀的安全处置。
+        await test_dosing_switch_safety()
     asyncio.run(_all())
     test_config_layer()
     print("\n汇总：PASS %d / FAIL %d" % (PASS, FAIL))

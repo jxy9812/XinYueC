@@ -191,6 +191,22 @@
     dosingFlowSnapshot: function () { return request("POST", "/api/dosing-flow/snapshot", {}); },
     dosingValveSnapshot: function () { return request("POST", "/api/dosing-valve/snapshot", {}); },
     dosingValveControl: function (payload) { return request("POST", "/api/dosing-valve/control", payload); },
+    /* [计量泵 2026-12-12] 0x0124 快照（读=登录）/ 0x0125 写 maxFlowLpm
+     * （写=管理员；服务端配置落盘，非泵寄存器）。 */
+    dosingPumpParamsGet: function () {
+      return request("GET", "/api/dosing-pump/params");
+    },
+    dosingPumpParamsWrite: function (payload) {
+      return request("POST", "/api/dosing-pump/params", payload);
+    },
+    /* [手动控制 2026-12-13] 0x0126 转发（dutyPct/running；设备控制权限）。 */
+    dosingPumpControl: function (payload) {
+      return request("POST", "/api/dosing-pump/control", payload);
+    },
+    /* [K24 参数 2026-12-13] 0x0122 转发（op=1~7；写=PERM_DEVICE_CONTROL）。 */
+    dosingFlowControl: function (payload) {
+      return request("POST", "/api/dosing-flow/control", payload);
+    },
     pumpSnapshot: function () { return request("POST", "/api/pump/snapshot", {}); },
     pumpControl: function (payload) { return request("POST", "/api/pump/control", payload); },
     turbiditySnapshot: function () { return request("POST", "/api/turbidity/snapshot", {}); },

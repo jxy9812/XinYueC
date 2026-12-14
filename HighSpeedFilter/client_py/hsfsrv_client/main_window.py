@@ -21,7 +21,11 @@ from .pages_monitor import (AnalogPage, DigitalPage, FlowPage, VfdPage,
 from .pages_valve import ValvePage
 from .pages_other import (AlarmPage, HistoryPage, HomePage, LocalSettingsPage,
                           LogPage, MainMenuPage, NetworkPage,
-                          RemoteSettingsPage, SubMenuPage)
+                          RemoteSettingsAccountPage, RemoteSettingsCollectPage,
+                          RemoteSettingsDevicePage, RemoteSettingsPage,
+                          RemoteSettingsProtectPage,
+                          RemoteSettingsRunPage, RemoteSettingsStoragePage,
+                          SubMenuPage)
 from .pages_web import WebSettingsPage
 from .widgets import ChromeFrame, NavPanel
 
@@ -71,8 +75,23 @@ def _build_page(page_index, ctx):
         return AlarmPage(ctx)
     if page_index == reg.PAGE_SETTINGS_LOCAL:
         return LocalSettingsPage(ctx)
-    if page_index == reg.PAGE_SETTINGS_REMOTE:
-        return RemoteSettingsPage(ctx)
+    # [2026-12-10 远端设置拆 6 页] 页 14 改为「选择子项」菜单页（与
+    # PAGE_SETTINGS_MENU(12) 同款 SubMenuPage，由上面 SUBMENU_ENTRIES 的
+    # 通用分支建）；6 个拆出来的子页在 19~24 各自建。
+    # [注意分支顺序] 14 已在 SUBMENU_ENTRIES 里 ⇒ 那条通用分支先命中，
+    # 这里**不能再**返回 RemoteSettingsPage(ctx)（整页 12 张卡）。
+    if page_index == reg.PAGE_SETTINGS_REMOTE_RUN:
+        return RemoteSettingsRunPage(ctx)
+    if page_index == reg.PAGE_SETTINGS_REMOTE_COLLECT:
+        return RemoteSettingsCollectPage(ctx)
+    if page_index == reg.PAGE_SETTINGS_REMOTE_PROTECT:
+        return RemoteSettingsProtectPage(ctx)
+    if page_index == reg.PAGE_SETTINGS_REMOTE_DEVICE:
+        return RemoteSettingsDevicePage(ctx)
+    if page_index == reg.PAGE_SETTINGS_REMOTE_STORAGE:
+        return RemoteSettingsStoragePage(ctx)
+    if page_index == reg.PAGE_SETTINGS_REMOTE_ACCOUNT:
+        return RemoteSettingsAccountPage(ctx)
     if page_index == reg.PAGE_SETTINGS_NETWORK:
         return NetworkPage(ctx)
     # [2026-11-16] 网页服务独立页（仅 Python 客户端；C 端无此页）。
@@ -128,7 +147,11 @@ class MainWindow(QMainWindow):
         self.setWindowTitle(theme.APP_TITLE)
         self.resize(theme.WIN_DEFAULT_W, theme.WIN_DEFAULT_H)
 
-        self.chrome = ChromeFrame(theme.APP_TITLE, reg.NAV_TREE)
+        # [2026-12-10 远端设置拆 6 页] 左侧导航只渲染**可见**节点：
+        # 6 个远端子页不显示（层级不对——它们会与网络设置/Web 设置并排）；
+        # 进入路径唯一：设置 → 远端设置 → 六个大卡。全量 NAV_TREE 仍供
+        # menu_page_for/category_of/面包屑使用。
+        self.chrome = ChromeFrame(theme.APP_TITLE, reg.nav_tree_visible())
         self.setCentralWidget(self.chrome)
         # [大 QSS 挂"页面"而不是整窗/QApplication] 2026-11-17 板端实测：
         # app 级 setStyleSheet = 9.7s、整窗 = 1.7s、单页 = 0.2~0.4s
@@ -355,7 +378,19 @@ class MainWindow(QMainWindow):
     # 点远端设置都要整段阻塞——必须最先建。12-09 上午的顾虑（冻结
     # splash 动画）由 _build_page_warm 的「正在构建：<页名>」分段回调
     # 消化：splash 本来就为重页显示构建进度。
-    PREWARM_ORDER = (14, 5, 6, 18, 9, 11, 10, 3, 7, 4, 13, 15, 16, 1, 2, 8,
+    #
+    # [2026-12-10 远端设置拆 6 页] 页 14 现在是「选择子项」菜单页（SubMenuPage，
+    # 极轻），原先「14 最重必须排第 1」的理由随之转移：重的是 19~24 六个
+    # 子页（各自只建自己那组卡）。安排：
+    #   · **19~24 紧跟 14 之后**建（它们才是原来那页 5200 行的拆分产物；
+    #     14 留第 1 位，菜单页本身近乎零成本，但保持"远端设置系第一批就绪"
+    #     的既有现场口径不变）；
+    #   · 顺序同 PAGE_NAMES / REMOTE_GROUPS（19 运行控制 → 24 账户）；
+    #   · 预热清单必须覆盖**全部**非主页页号（回归 §39-D1/D2 锁这条）⇒
+    #     6 个新页一个都不能漏，漏一页首次进入仍付全款。
+    PREWARM_ORDER = (14,
+                     19, 20, 21, 22, 23, 24,
+                     5, 6, 18, 9, 11, 10, 3, 7, 4, 13, 15, 16, 1, 2, 8,
                      12, 17)
     #: 两次预热之间的间隔（毫秒）：给实时刷新留出事件循环。
     PREWARM_INTERVAL_MS = 1500
@@ -777,8 +812,6 @@ class MainWindow(QMainWindow):
         v.addLayout(row)
 
         card.setFixedWidth(520)
-        card.move((overlay.width() - card.sizeHint().width()) // 2,
-                  (overlay.height() - card.sizeHint().height()) // 2)
 
         loop = QEventLoop()
 
@@ -812,6 +845,14 @@ class MainWindow(QMainWindow):
         overlay.raise_()
         overlay.show()
         from PyQt5.QtWidgets import QApplication as _QA
+        _QA.processEvents()
+        # [居中 2026-12-13 用户「这个窗口不在父窗中间」] 原实现用
+        # `card.sizeHint().width()` 算 x，但卡片已被 `setFixedWidth(520)`
+        # ⇒ sizeHint 仍是内容宽（与固定宽不一致）⇒ 卡片偏离父窗中心
+        # （截图里右侧黑边明显更宽）。show 后布局已定型，改用**实际
+        # width()/height()**，并夹到 0 防小窗越界。
+        card.move(max(0, (overlay.width() - card.width()) // 2),
+                  max(0, (overlay.height() - card.height()) // 2))
         _QA.processEvents()
         loop.exec_()
         overlay.removeEventFilter(_guard)
@@ -1031,35 +1072,63 @@ class MainWindow(QMainWindow):
         # 断线后清订阅记录（重连时重新订）。
         self.bridge.stop_refresh()
 
+    #: [2026-12-10 远端设置拆 6 页] 承接原「远端设置(14)」配置回显首铺的
+    #: 六个子页（页 14 自己现在是 SubMenuPage，没有配置控件、没有
+    #: `_fetch_config`）。每页一条 GET，各自只回显自己那组卡。
+    REMOTE_CFG_PAGE_IDS = (reg.PAGE_SETTINGS_REMOTE_RUN,
+                           reg.PAGE_SETTINGS_REMOTE_COLLECT,
+                           reg.PAGE_SETTINGS_REMOTE_PROTECT,
+                           reg.PAGE_SETTINGS_REMOTE_DEVICE,
+                           reg.PAGE_SETTINGS_REMOTE_STORAGE,
+                           reg.PAGE_SETTINGS_REMOTE_ACCOUNT)
+
     def _prefetch_remote_cfg_when_built(self):
-        """连接后等远端设置页建好（预热）就替它拉一次配置回显。
+        """连接后等远端设置的 6 个子页建好（预热）就替它们拉一次配置回显。
 
         [为什么 2026-12-09] 进页首铺（同文档跳过建立前的那一次整树
         setValue/行重建）在板端是数百毫秒 UI 阻塞——留在用户**第一次
         点击远端设置**时发生，就会打断 xfce4-panel 的「全屏窗在用」
         判决 ⇒ 任务栏顶起（autohide=0 原配置下的唯一残余阻塞点）。
-        这里在连接建立后轮询等预热把页建好（重页排预热第 1 位，秒级
+        这里在连接建立后轮询等预热把页建好（重页排预热最前，秒级
         就绪），即拉 0x0116 一次——铺设发生在启动期（阻塞本被启动流程
         容忍），此后第一次点击即命中 _populate_if_changed 同文档跳过。
         预热「不取数」的口径不受影响（取数由连接层发起，预热本身照旧）；
         页始终没建（离屏回归/离线会话）轮询 120s 自行放弃。
+
+        [2026-12-10 拆页] 原目标是页 14 整页；现在页 14 是子菜单页（无
+        配置控件），承接首铺的是 19~24 六个子页 ⇒ 逐页各拉一次（每页
+        自己的 `configReady` 只喂自己的那几张卡，互不干扰）。
+        **一拍只拉一页**：6 条 GET 同拍连发会把链路瞬时塞满（每页都
+        各自 requestId 在途），何不每 500ms 一条——预热本来也是分步建页，
+        建好一页拉一页，节奏同源。
         """
         if getattr(self, "_prefetch_cfg_timer", None) is not None:
             return
-        from . import pages_registry as _reg
         timer = QTimer(self)
         timer.setInterval(500)
         state = {"tries": 0}
+        pending = list(self.REMOTE_CFG_PAGE_IDS)
 
         def _tick():
-            page = self.pages.get(_reg.PAGE_SETTINGS_REMOTE)
-            if page is not None:
-                timer.stop()
-                self._prefetch_cfg_timer = None
+            # 只挑**已建好**的页（预热是分步建页，未建的留到下一拍；
+            # 不能 pop 掉没建的，否则它永远等不到首铺）。
+            for _n, _idx in enumerate(pending):
+                page = self.pages.get(_idx)
+                if page is None:
+                    continue
+                pending.pop(_n)
+                # 已经拉过（用户抢先点了这页：on_enter → _fetch_config 置
+                # `_config_fetched`）⇒ 不重复发一条 GET。
+                if getattr(page, "_config_fetched", False):
+                    break
                 try:
                     page._fetch_config(silent=True)
                 except Exception:                   # noqa: BLE001
                     pass
+                break                       # 一拍只拉一页，下一拍接着拉
+            if not pending:
+                timer.stop()
+                self._prefetch_cfg_timer = None
                 return
             state["tries"] += 1
             if state["tries"] > 240:

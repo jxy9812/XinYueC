@@ -175,9 +175,11 @@ def section_a_config():
             shutil.rmtree(base2, ignore_errors=True)
 
         # ---- [485 站号 2026-12-04] 缺省 / 写入 / 落盘 / 同总线唯一 ----
+        # [计量泵 2026-12-12] SERIAL_DEVICE_BUS 末尾追加 dosing_pump（路 A
+        # 站 9，当前无人占用）⇒ 缺省站号序列同步多一个 9。
         check("A8b 缺省站号与配置文件 unit_ids 一致",
               [cfg.device_unit(d) for d in cfg.SERIAL_DEVICE_BUS]
-              == [2, 4, 1, 3, 5, 7, 8],
+              == [2, 4, 1, 3, 5, 7, 8, 9],
               "%s" % ([cfg.device_unit(d)
                        for d in cfg.SERIAL_DEVICE_BUS],))
         cfg.set_device_unit("vfd", 12)

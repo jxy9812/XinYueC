@@ -2149,6 +2149,30 @@ QFrame#HsfCard {
        "radius": RADIUS_CARD}
 
 
+def subcard_qss():
+    """卡内分组子面板（浅底 + 软描边 + 控件圆角；2026-12-11 用户口径）。
+
+    [为什么需要] 白卡里的多个同类配置块（自动模式的产水/反洗/顺洗/放水/
+    搅拌）原来只靠 21px 蓝色小节标题分隔，块与块之间**看不到边界**
+    （用户原话「边界看不到，增加边界感」）。给每块套一层比白卡略深的底
+    + 1px 软描边，块的范围一眼可辨。
+
+    [为什么用 disabled_bg 令牌] 五套主题（亮/深/ISA/护眼绿/高对比）都登记
+    了它 ⇒ 换主题自动跟随；白卡上的浅灰在深色主题里是比卡底更浅的一层，
+    同样有区分度。**选择器带 objectName**（`QFrame#HsfSubCard`）⇒ 不会
+    像裸 `background:…` 那样级联把块内下拉/多选刷成透明黑块（2026-11-11
+    实锅，见 `_build_auto_mode_block` 注释）。
+    """
+    return """
+QFrame#HsfSubCard {
+    background-color: %(disabled_bg)s;
+    border: 1px solid %(border_soft)s;
+    border-radius: %(radius)dpx;
+}
+""" % {"disabled_bg": _tok("disabled_bg"),
+       "border_soft": _tok("border_soft"), "radius": RADIUS_INPUT}
+
+
 def value_label_qss(color=None, size=20, bold=True):
     """数值大字号标签（监视页的核心读数）。
 

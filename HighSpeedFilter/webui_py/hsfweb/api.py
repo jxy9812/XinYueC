@@ -33,6 +33,10 @@
     POST  /api/smart-valve/control 智能执行器阀位控制 {index,pos}（0x011E 转发）
     POST  /api/smart-valve/snapshot 智能执行器快照（0x011D 转发）
     POST  /api/dosing-flow/snapshot  加药流量计快照（0x011F 转发）
+    POST  /api/dosing-flow/control   K24 参数写/校时/清累计（0x0122 转发；
+                                     PERM_DEVICE_CONTROL，op=1~7）
+    POST  /api/dosing-pump/control   加药计量泵手动控制（0x0126 转发；
+                                     PERM_DEVICE_CONTROL，dutyPct/running）
     POST  /api/dosing-valve/snapshot 加药调节阀快照（0x0120 转发）
     POST  /api/dosing-valve/control  加药调节阀开度 {pos}（0x0121 转发）
     POST  /api/pump/control        进水泵开关
@@ -163,7 +167,17 @@ PAGE_MONITOR_FLOW = 18
 # [2026-11-19] 相机页追加 ⇒ 页数 16 → 18（PAGE_COUNT=18），页号 0..17
 # （16 是保留槽位，不在导航树里）。
 # [2026-11-22 页 6 拆分] 流量页追加末尾 ⇒ 页数 18 → 19（页号 0..18）。
-PAGE_COUNT = 19
+# [2026-12-11 远端设置拆 6 页] 页 14 保留页号与名字（改成「选择子项」菜单
+# 页），六个子页追加末尾 19~24（与桌面 pages_registry 的
+# PAGE_SETTINGS_REMOTE_{RUN,COLLECT,PROTECT,DEVICE,STORAGE,ACCOUNT}
+# **逐号一致**；页号是操作手册契约，不重排既有 0..18）⇒ 页数 19 → 25。
+PAGE_SETTINGS_REMOTE_RUN = 19
+PAGE_SETTINGS_REMOTE_COLLECT = 20
+PAGE_SETTINGS_REMOTE_PROTECT = 21
+PAGE_SETTINGS_REMOTE_DEVICE = 22
+PAGE_SETTINGS_REMOTE_STORAGE = 23
+PAGE_SETTINGS_REMOTE_ACCOUNT = 24
+PAGE_COUNT = 25
 
 PAGE_NAMES = [
     "主界面", "主菜单", "设备", "数字量", "模拟量",
@@ -179,6 +193,9 @@ PAGE_NAMES = [
     "相机",
     # [2026-11-22] 流量页（页 6 拆分后追加末尾）：电磁流量计 + 进水泵。
     "流量",
+    # [2026-12-11 远端设置拆 6 页] 页号追加末尾 19~24、顺序同
+    # settings_toc 的六组（与桌面 pages_registry.PAGE_NAMES 逐字一致）。
+    "运行控制", "采集与显示", "运行保护", "设备参数", "数据存储", "账户",
 ]
 
 #: 导航树 (caption, page_index, child_of)；child_of=-1 为顶层。
@@ -203,8 +220,32 @@ NAV_TREE = [
     ("设置",       PAGE_SETTINGS_MENU,      -1),
     ("本地设置",   PAGE_SETTINGS_LOCAL,     13),
     ("远端设置",   PAGE_SETTINGS_REMOTE,    13),
+    # [2026-12-11 远端设置拆 6 页] 6 个子页挂在「远端设置」（下标 15）下。
+    # **保留在 NAV_TREE 里**（面包屑 / 页数断言 / 与桌面 pages_registry
+    # 同形都要用），但渲染时被 NAV_HIDDEN_PAGES 过滤掉 ⇒ 左侧主导航里
+    # 看不到（child_of 只有一级缩进语义，塞进来会与「网络设置」并排，
+    # 层级错 —— 桌面 2026-12-10 用户口径「主导航不应该显示」）。
+    ("运行控制",   PAGE_SETTINGS_REMOTE_RUN,     15),
+    ("采集与显示", PAGE_SETTINGS_REMOTE_COLLECT, 15),
+    ("运行保护",   PAGE_SETTINGS_REMOTE_PROTECT, 15),
+    ("设备参数",   PAGE_SETTINGS_REMOTE_DEVICE,  15),
+    ("数据存储",   PAGE_SETTINGS_REMOTE_STORAGE, 15),
+    ("账户",       PAGE_SETTINGS_REMOTE_ACCOUNT, 15),
     ("网络设置",   PAGE_SETTINGS_NETWORK,   13),
 ]
+
+#: 不渲染进左侧主导航的页（子项只从上级页的「选择子项」卡片进入）。
+#: [2026-12-11 远端设置拆 6 页，对齐桌面 pages_registry.NAV_HIDDEN_PAGES]
+#: 6 个远端子页保留注册表与导航树节点（面包屑/页数断言/同形检查都要用），
+#: 只在**渲染**时跳过 —— 进入路径唯一：设置 → 远端设置 → 六个大卡。
+NAV_HIDDEN_PAGES = frozenset((
+    PAGE_SETTINGS_REMOTE_RUN,
+    PAGE_SETTINGS_REMOTE_COLLECT,
+    PAGE_SETTINGS_REMOTE_PROTECT,
+    PAGE_SETTINGS_REMOTE_DEVICE,
+    PAGE_SETTINGS_REMOTE_STORAGE,
+    PAGE_SETTINGS_REMOTE_ACCOUNT,
+))
 
 #: 子菜单页的条目（与 client pages_registry.SUBMENU_ENTRIES 同源）。
 SUBMENU_ENTRIES = {
@@ -226,6 +267,18 @@ SUBMENU_ENTRIES = {
         ("本地设置", PAGE_SETTINGS_LOCAL),
         ("远端设置", PAGE_SETTINGS_REMOTE),
         ("网络设置", PAGE_SETTINGS_NETWORK),
+    ],
+    # [2026-12-11 远端设置拆 6 页] 页 14 自身变成「选择子项」菜单页，
+    # 条目 = 6 个拆出来的子页（顺序 = PAGE_NAMES / settings_toc 的六组；
+    # 与桌面 pages_registry.SUBMENU_ENTRIES[PAGE_SETTINGS_REMOTE] 逐项
+    # 同序同号）。前端 page14_remote.js 的页 14 模块只渲染这一份。
+    PAGE_SETTINGS_REMOTE: [
+        ("运行控制", PAGE_SETTINGS_REMOTE_RUN),
+        ("采集与显示", PAGE_SETTINGS_REMOTE_COLLECT),
+        ("运行保护", PAGE_SETTINGS_REMOTE_PROTECT),
+        ("设备参数", PAGE_SETTINGS_REMOTE_DEVICE),
+        ("数据存储", PAGE_SETTINGS_REMOTE_STORAGE),
+        ("账户", PAGE_SETTINGS_REMOTE_ACCOUNT),
     ],
 }
 
@@ -251,7 +304,10 @@ PAGE_TOPICS = {
                 proto.TOPIC_DIGITAL_STATUS, proto.TOPIC_VALVE_STATUS,
                 # [加药卡片 2026-12-05] 首页加药卡（瞬时/平均/总累计）的
                 # 数据源；漏订 = 卡恒 "--"。
-                proto.TOPIC_DOSING_FLOW_STATUS],
+                proto.TOPIC_DOSING_FLOW_STATUS,
+                # [加药计量泵状态/频率 2026-12-13] 同一张「加药」卡底部
+                # 状态行；漏订 = 状态行恒 "--"（与流量主题独立）。
+                proto.TOPIC_DOSING_PUMP_STATUS],
     PAGE_MONITOR_DIGITAL: [proto.TOPIC_DIGITAL_STATUS],
     PAGE_MONITOR_ANALOG: [proto.TOPIC_AI_STATUS],
     PAGE_MONITOR_VFD: [proto.TOPIC_VFD_STATUS],
@@ -619,6 +675,18 @@ class Router(object):
                 return await self._vfd_params_get(session)
             if method == "POST":
                 return await self._vfd_params_write(request, session)
+        # ---- 加药计量泵参数（0x0124 快照 / 0x0125 写；2026-12-12）----
+        if path == "/api/dosing-pump/params":
+            if method in ("GET", "HEAD"):
+                return await self._dosing_pump_params_get(session)
+            if method == "POST":
+                return await self._dosing_pump_params_write(request, session)
+        # ---- K24 参数写 / 校时 / 清累计（0x0122 转发；2026-12-13 补齐）----
+        if path == "/api/dosing-flow/control" and method == "POST":
+            return await self._dosing_flow_control(request, session)
+        # ---- 加药计量泵手动控制（0x0126 转发；2026-12-13）----
+        if path == "/api/dosing-pump/control" and method == "POST":
+            return await self._dosing_pump_control(request, session)
         if path == "/api/jog/start" and method == "POST":
             return await self._jog_start(request, session)
         if path == "/api/jog/stop" and method == "POST":
@@ -931,6 +999,12 @@ class Router(object):
     def _pages_json(self):
         navigable = []
         for caption, page, child_of in NAV_TREE:
+            # [2026-12-11 远端设置拆 6 页] 6 个子页不渲染进左侧主导航
+            # （child_of 只有一级缩进语义，塞进来会与「网络设置」并排 ⇒
+            # 层级错；桌面 2026-12-10 同口径）。它们仍留在 NAV_TREE /
+            # SUBMENU_ENTRIES 里：面包屑 / 页数断言 / subMenus["14"] 要用。
+            if page in NAV_HIDDEN_PAGES:
+                continue
             navigable.append({"caption": caption, "page": page,
                               "childOf": child_of})
         submenus = {}
@@ -1256,6 +1330,192 @@ class Router(object):
         result = await self.hub.vfd_params(op=proto.VFD_PARAM_OP_WRITE,
                                            values=values,
                                            timeout=VFD_PARAMS_WRITE_TIMEOUT_S)
+        return json_response(_with_ok(result))
+
+    # ==================================================================
+    #          加药计量泵参数（0x0124 快照 / 0x0125 写；2026-12-12）
+    # ==================================================================
+    async def _dosing_pump_params_get(self, session):
+        """读计量泵快照（0x0124；登录即可）。
+        [失败不洗白] 老服务端回「未知命令」⇒ `_with_ok` 原样透传。
+        """
+        self._require_view(session)
+        self._require_ready()
+        result = await self.hub.request(proto.CMD_DOSING_PUMP_SNAPSHOT,
+                                        None, timeout=5.0)
+        if result and result.get(proto.DP_KEY_ONLINE) is not None:
+            self.hub.model.dosing_pump.apply(result)
+            self.hub.broadcast("dosingpump",
+                               self.hub.model.dosing_pump.to_json())
+        return json_response(_with_ok(result))
+
+    async def _dosing_pump_params_write(self, request, session):
+        """写 maxFlowLpm（0x0125 op=1；管理员闸；服务端配置落盘）。"""
+        self._require_perm(session, proto.PERM_ACCOUNT_ADMIN)
+        self._require_ready()
+        body = request.json(default={}) or {}
+        try:
+            op = int(body.get("op", proto.DOSING_PUMP_OP_WRITE))
+        except (TypeError, ValueError):
+            raise HttpError(400, "op 非法（写参数用 op=1）")
+        if op != proto.DOSING_PUMP_OP_WRITE:
+            raise HttpError(400, "读参数请用 GET /api/dosing-pump/params")
+        try:
+            flow = float(body.get(proto.DP_KEY_MAX_FLOW_LPM))
+        except (TypeError, ValueError):
+            raise HttpError(400, "maxFlowLpm 必须是 0.1~1000 的数字")
+        if flow != flow or flow < 0.1 or flow > 1000.0:
+            raise HttpError(400, "maxFlowLpm 必须在 0.1~1000 之间")
+        # [百分比换算系数 2026-12-14] 可选键：缺键时服务端沿用现值。
+        payload = {"op": proto.DOSING_PUMP_OP_WRITE,
+                   proto.DP_KEY_MAX_FLOW_LPM: round(flow, 2)}
+        if proto.DP_KEY_PCT_FACTOR in body:
+            try:
+                factor = float(body.get(proto.DP_KEY_PCT_FACTOR))
+            except (TypeError, ValueError):
+                raise HttpError(400, "pctFactor 必须是 0.1~10 的数字")
+            if factor != factor or factor < 0.1 or factor > 10.0:
+                raise HttpError(400, "pctFactor 必须在 0.1~10 之间")
+            payload[proto.DP_KEY_PCT_FACTOR] = round(factor, 4)
+        # [最大频率 2026-12-14] 可选键：缺键沿用现值不发；有则 int 1~180
+        # 逐层拦（bool 拒 / 非数拒 / 非整数值拒 / 界外拒），服务端 0x0125 终审。
+        if proto.DP_KEY_MAX_FREQ in body:
+            freq_raw = body.get(proto.DP_KEY_MAX_FREQ)
+            if isinstance(freq_raw, bool) \
+                    or not isinstance(freq_raw, (int, float)):
+                raise HttpError(400, "maxFreq 必须是 1~180 的整数")
+            if isinstance(freq_raw, float) and not freq_raw.is_integer():
+                raise HttpError(400, "maxFreq 必须是 1~180 的整数")
+            freq = int(freq_raw)
+            if freq < 1 or freq > 180:
+                raise HttpError(400, "maxFreq 必须在 1~180 之间")
+            payload[proto.DP_KEY_MAX_FREQ] = freq
+        self.log.info("计量泵参数写入（%s）：maxFlowLpm=%.2f maxFreq=%s "
+                      "pctFactor=%s"
+                      % (session.user, flow,
+                         payload.get(proto.DP_KEY_MAX_FREQ, "沿用"),
+                         payload.get(proto.DP_KEY_PCT_FACTOR, "沿用")))
+        result = await self.hub.request(
+            proto.CMD_DOSING_PUMP_PARAMS, payload, timeout=5.0)
+        if result and result.get(proto.KEY_OK) is True \
+                and proto.DP_KEY_MAX_FLOW_LPM in result:
+            self.hub.model.dosing_pump.apply(result)
+            self.hub.broadcast("dosingpump",
+                               self.hub.model.dosing_pump.to_json())
+        return json_response(_with_ok(result))
+
+    # ==================================================================
+    #       K24 参数写 / 485 校时 / 清总累计（0x0122 转发；2026-12-13）
+    # ==================================================================
+    async def _dosing_flow_control(self, request, session):
+        """K24 参数写 / 校时 / 清累计（0x0122 转发；PERM_DEVICE_CONTROL）。
+
+        [载荷] {"op":1..7, ...参数}——键面与桌面客户端逐字同款：
+          1 price（元，0~655.35）/ 2 unit（1..7）/ 3 coefficient
+          （0.001~65.535）/ 4 pulse（0~65535）/ 5 timeUnit（0|1）/
+          6 校时 / 7 清总累计（危险，前端二次确认）。
+        [fail-closed] 范围/类型由网页层先拦一道，服务端 0x0122 终审；
+          应答带写后现读的全量快照 ⇒ 成功时喂 model + 广播 dosingflow。
+        """
+        self._require_perm(session, proto.PERM_DEVICE_CONTROL)
+        self._require_ready()
+        body = request.json(default={}) or {}
+        try:
+            op = int(body.get("op"))
+        except (TypeError, ValueError):
+            raise HttpError(400, "缺少 op 字段（1~7）")
+        doc = {"op": op}
+        if op == proto.DOSING_FLOW_OP_PRICE:
+            try:
+                price = float(body["price"])
+            except (KeyError, TypeError, ValueError):
+                raise HttpError(400, "price 缺失或非法（0~655.35）")
+            if not 0.0 <= price <= 655.35:
+                raise HttpError(400, "price 超范围（0~655.35）")
+            doc["price"] = round(price, 2)
+        elif op == proto.DOSING_FLOW_OP_UNIT:
+            try:
+                unit = int(body["unit"])
+            except (KeyError, TypeError, ValueError):
+                raise HttpError(400, "unit 缺失或非法（1~7）")
+            if not 1 <= unit <= 7:
+                raise HttpError(400, "unit 超范围（1~7）")
+            doc["unit"] = unit
+        elif op == proto.DOSING_FLOW_OP_COEFFICIENT:
+            try:
+                coeff = float(body["coefficient"])
+            except (KeyError, TypeError, ValueError):
+                raise HttpError(400, "coefficient 缺失或非法（0.001~65.535）")
+            if not 0.001 <= coeff <= 65.535:
+                raise HttpError(400, "coefficient 超范围（0.001~65.535）")
+            doc["coefficient"] = round(coeff, 3)
+        elif op == proto.DOSING_FLOW_OP_PULSE:
+            try:
+                pulse = int(body["pulse"])
+            except (KeyError, TypeError, ValueError):
+                raise HttpError(400, "pulse 缺失或非法（0~65535）")
+            if not 0 <= pulse <= 65535:
+                raise HttpError(400, "pulse 超范围（0~65535）")
+            doc["pulse"] = pulse
+        elif op == proto.DOSING_FLOW_OP_TIME_UNIT:
+            try:
+                tunit = int(body["timeUnit"])
+            except (KeyError, TypeError, ValueError):
+                raise HttpError(400, "timeUnit 缺失或非法（0=分钟 1=小时）")
+            if tunit not in (0, 1):
+                raise HttpError(400, "timeUnit 只能是 0（分钟）或 1（小时）")
+            doc["timeUnit"] = tunit
+        elif op in (proto.DOSING_FLOW_OP_SYNC_TIME,
+                    proto.DOSING_FLOW_OP_CLEAR_TOTAL):
+            pass                      # 无参数（清累计的危险确认在前端）
+        else:
+            raise HttpError(400, "op 非法（1~7）")
+        self.log.info("K24 参数控制（%s）：op=%d"
+                      % (session.user, op))
+        result = await self.hub.request(proto.CMD_DOSING_FLOW_CONTROL, doc,
+                                        timeout=8.0)
+        if result and result.get(proto.KEY_OK) is True:
+            # 应答带写后现读的全量快照 ⇒ 喂 model + 广播（首页/页 18 即刷）。
+            self.hub.model.dosing_flow.apply(result)
+            self.hub.broadcast("dosingflow",
+                               self.hub.model.dosing_flow.to_json())
+        return json_response(_with_ok(result))
+
+    # ==================================================================
+    #     加药计量泵手动控制（0x0126 转发；2026-12-13 首页弹卡滑块）
+    # ==================================================================
+    async def _dosing_pump_control(self, request, session):
+        """加药计量泵手动控制（0x0126 转发；PERM_DEVICE_CONTROL）。
+
+        载荷 {"dutyPct":0..100} 与/或 {"running":bool}（至少一个）；
+        网页层先拦类型/范围，自动模式/停用闸由服务端终审。应答带全量
+        快照键面 ⇒ 成功时喂 model + 广播 dosingpump（首页/弹卡即刷）。
+        """
+        self._require_perm(session, proto.PERM_DEVICE_CONTROL)
+        self._require_ready()
+        body = request.json(default={}) or {}
+        doc = {}
+        if "dutyPct" in body:
+            try:
+                duty = float(body["dutyPct"])
+            except (TypeError, ValueError):
+                raise HttpError(400, "dutyPct 需要数字（0~100）")
+            if not 0 <= duty <= 100:
+                raise HttpError(400, "dutyPct 超范围（0~100）")
+            doc[proto.DP_KEY_DUTY_PCT] = round(duty, 1)
+        if "running" in body:
+            if not isinstance(body["running"], bool):
+                raise HttpError(400, "running 需要 bool（true=启动/false=停止）")
+            doc["running"] = body["running"]
+        if not doc:
+            raise HttpError(400, "控制载荷缺参数（dutyPct / running 至少一个）")
+        self.log.info("加药计量泵控制（%s）：%s" % (session.user, doc))
+        result = await self.hub.request(proto.CMD_DOSING_PUMP_CONTROL, doc,
+                                        timeout=8.0)
+        if result and result.get(proto.KEY_OK) is True:
+            self.hub.model.dosing_pump.apply(result)
+            self.hub.broadcast("dosingpump",
+                               self.hub.model.dosing_pump.to_json())
         return json_response(_with_ok(result))
 
     async def _jog_start(self, request, session):

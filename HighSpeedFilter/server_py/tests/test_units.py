@@ -4146,7 +4146,7 @@ class TestHealthLogNoise(unittest.TestCase):
         obj._health_prev = {}
         logs = []
         obj._log = logs.append
-        obj.encode_health = lambda: b"health"
+        obj.encode_health = lambda *a, **kw: b"health"  # 容忍 encode_health(entries) 可选参
 
         class _Server(object):
             def __init__(self):
@@ -4184,7 +4184,7 @@ class TestHealthLogNoise(unittest.TestCase):
         obj = app_mod.App.__new__(app_mod.App)
         entries = [self._entry("搅拌泵", proto.HEALTH_OK)]
         obj.collect_health = lambda now: list(entries)
-        obj.encode_health = lambda: b"health"
+        obj.encode_health = lambda *a, **kw: b"health"  # 容忍 encode_health(entries) 可选参
         obj._health_seq = 0
         obj._health_last = None
         obj._health_primed = False

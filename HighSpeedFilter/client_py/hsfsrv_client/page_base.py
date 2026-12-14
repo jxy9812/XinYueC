@@ -611,21 +611,38 @@ class DataTable(QWidget):
         [为什么必须量] 列宽下限只按表头算 ⇒ 表头短、内容长的列会被截断
         （历史页「模式」列表头 2 字、内容"自动·产水"5 字 ⇒ 整列 "自动…"）。
         """
+        rows = min(self.table.rowCount(), self._MEASURE_ROWS)
+        cols = self.table.columnCount()
+        # [性能 2026-12-13] 先收集文本矩阵并做签名早退：200ms 一拍里
+        # 19 列 × 50 行 = 950 次 fm.width 实测，稳态数据没变时纯浪费
+        # （板端 UI 线程热点）。文本矩阵不变 ⇒ 直接复用上次量得的每列
+        # 最宽文本；变了才真正逐格量。注意：这里比的是"文本"而不是像素，
+        # 保留原注释里"秒数变了但宽度没变不重排"的语义由上层宽度签名负责。
+        grid = []
+        for r in range(rows):
+            row = []
+            for c in range(cols):
+                it = self.table.item(r, c)
+                row.append(it.text() if it is not None else "")
+            grid.append(tuple(row))
+        sig = tuple(grid)
+        if sig == getattr(self, "_content_grid_sig", None):
+            return dict(getattr(self, "_content_text_measured", {}) or {})
+        self._content_grid_sig = sig
         fm = QFontMetrics(self._base_font())
         out = {}
-        rows = min(self.table.rowCount(), self._MEASURE_ROWS)
-        for c in range(self.table.columnCount()):
+        for c in range(cols):
             best, bestw = "", 0
             for r in range(rows):
-                it = self.table.item(r, c)
-                if it is None:
+                t = grid[r][c]
+                if not t:
                     continue
-                t = it.text()
                 w = fm.width(t)
                 if w > bestw:
                     bestw, best = w, t
             if best:
                 out[c] = best
+        self._content_text_measured = dict(out)
         return out
 
     def _fit_font(self, scale=None):
@@ -2046,17 +2063,121 @@ def hint_label(text):
     return lbl
 
 
-def section_title(text):
-    """小节标题（比页标题小，比正文重）。"""
+def section_title(text, toc=True, compact=False):
+    """小节标题（比页标题小，比正文重；带整行底分隔线）。
+
+    :param toc: True（缺省）= 打 ``HsfSectionTitle`` 标记，设置页目录会把
+        它扫成三级条目；False = 只做视觉标题、不进目录。后者用于
+        「同一张卡里每个模式块内部再套的一级标题」——若也进目录，五个
+        模式块会各多一条同名「调节阀控制」，目录被重复项污染（T6a 实锅）。
+    :param compact: True = 卡内二级小节标题（17px）。卡片标题是 19px 的
+        一级标题 ⇒ 卡内小节必须再小一档，否则「小节比卡名还大」的层级
+        倒挂（2026-12-13 远端设置整页审计实见）。弹卡/无卡容器仍用缺省
+        21px 一级标题。
+    """
     lbl = QLabel(text)
     # [设置页目录三级扫描的识别标识] settings_toc.SettingsToc._scan_sections
     # 靠这个 objectName 把卡内小节标题收进卡片目录的第三级（全树 19 处调用
-    # 自动获得三级条目；弹卡——循环实例设置卡等——不在页卡 body 里，扫不到
+    # 自动获得三级条目；弹卡——循环实例设置卡等）不在页卡 body 里，扫不到
     # ⇒ 同名无害）。
-    lbl.setObjectName("HsfSectionTitle")
+    lbl.setObjectName("HsfSectionTitle" if toc else "HsfSectionTitleVisual")
+    # [标题层级 2026-12-13 用户「一级标题、二级标题这种」] 一级标题右侧原来
+    # 是整片空白，看起来像一行漏了控件；现在铺满整行 + 底部分隔线，和二级
+    # 小标题（sub_section_title）形成明确的两级层次。
+    lbl.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
     # [标题色跟主题] 用调色板角色 palette(link)（theme 把 Link 角色设成
     # 当前主题的标题色）⇒ 换主题时自动跟随，不必逐控件重刷。
     lbl.setStyleSheet(
-        "QLabel { color: palette(link); font-size: 21px; font-weight: bold;"
-        " background: transparent; }")
+        "QLabel { color: palette(link); font-size: %dpx; font-weight: bold;"
+        " background: transparent; padding: 0px 0px 4px 0px;"
+        " border-bottom: 1px solid palette(mid); }"
+        % (17 if compact else 21))
     return lbl
+
+
+def close_button(tooltip="关闭", on_click=None, size=None):
+    """统一的圆形无边框关闭按钮（×）。
+
+    [2026-12-13 用户「好多页面这个关闭按钮不好看」] 各弹卡各写一份
+    `QPushButton("×")`：有的没清 border/padding（默认胶囊 QSS 直接露出来，
+    截图里是一个竖长蓝框），有的会抢焦点出现焦点框。这里统一成：
+    透明底、无边框、悬停/按下圆形浅底、不抢焦点；尺寸随界面缩放走
+    （font_px(20)：1x=20px、1.5x=30px、2x=40px），触屏也好点。
+    """
+    _sz = int(size) if size else theme.font_px(20)
+    btn = QPushButton("×")
+    btn.setFixedSize(_sz, _sz)
+    btn.setCursor(Qt.PointingHandCursor)
+    btn.setToolTip(tooltip)
+    # QDialog 里的小按钮容易成 autoDefault/default ⇒ 显示系统默认钮边框；
+    # 焦点框同理。关闭按钮一律不抢键盘焦点（Esc 仍由弹卡内建处理）。
+    btn.setAutoDefault(False)
+    btn.setDefault(False)
+    btn.setFocusPolicy(Qt.NoFocus)
+    btn.setStyleSheet(
+        "QPushButton { background: transparent; border: none; padding: 0px;"
+        " outline: none; color: %s; font-size: %dpx; font-weight: 600;"
+        " border-radius: %dpx; }"
+        "QPushButton:hover { background-color: %s; color: %s; }"
+        "QPushButton:pressed { background-color: %s; }"
+        % (theme._tok("text_dim"), theme.font_px(15), _sz // 2,
+           theme._tok("hover_bg"), theme._tok("text"),
+           theme._tok("press_bg"))
+    )
+    if on_click is not None:
+        btn.clicked.connect(on_click)
+    return btn
+
+
+def sub_section_title(text):
+    """二级小节标题（一档小、颜色沉、左缘强调条）。
+
+    [2026-12-13 用户「一级标题、二级标题这种」] 调节阀控制里的
+    「进水调节阀/加药调节阀」原来和一级标题同字号同蓝色，看不出从属
+    关系；二级标题改用正文色 + 小一档字号，左侧竖条用标题色做视觉锚点。
+    """
+    row = QWidget()
+    lay = QHBoxLayout(row)
+    lay.setContentsMargins(0, 0, 0, 0)
+    lay.setSpacing(8)
+    bar = QFrame()
+    bar.setObjectName("HsfSubSectionBar")
+    bar.setFixedWidth(3)
+    bar.setMinimumHeight(18)
+    bar.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Expanding)
+    bar.setStyleSheet(
+        "QFrame#HsfSubSectionBar { background: palette(link);"
+        " border-radius: 1px; }")
+    lbl = QLabel(text)
+    lbl.setObjectName("HsfSubSectionTitle")
+    lbl.setStyleSheet(
+        "QLabel#HsfSubSectionTitle { color: palette(text); font-size: 18px;"
+        " font-weight: bold; background: transparent; }")
+    lay.addWidget(bar)
+    lay.addWidget(lbl)
+    lay.addStretch(1)
+    return row
+
+
+def sub_panel():
+    """卡内**同级别分段**的子面板（返回 ``(frame, layout)``）。
+
+    [2026-12-11 用户口径「产水模式/反洗模式等边界看不到，增加边界感」]
+    白卡里的多个并列小节原来只靠 21px 蓝标题分隔 ⇒ 分块范围不可辨。
+    子面板 = 浅底 + 软描边 + 控件圆角（theme.subcard_qss，五套主题跟随），
+    调用方往里 addWidget/addLayout 即可。
+
+    [样式表必须带 objectName 选择器] 无选择器的 `background:…` 会级联到
+    全部子孙控件——块里的下拉/多选没 own QSS，会被刷成透明黑块（2026-11-11
+    离屏截图实锅）。`QFrame#HsfSubCard` 只命中本面板自身。
+
+    [内边距/间距] 与自动模式块同口径（14/10/14/12、行距 6）⇒ 各子面板
+    视觉节奏一致；调用方需要更紧可自行改 layout。
+    """
+    frame = QFrame()
+    frame.setObjectName("HsfSubCard")
+    frame.setStyleSheet(theme.subcard_qss())
+    lay = QVBoxLayout(frame)
+    lay.setContentsMargins(14, 10, 14, 12)
+    lay.setSpacing(6)
+    return frame, lay

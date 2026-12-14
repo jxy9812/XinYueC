@@ -12,9 +12,9 @@ import os
 
 from PyQt5.QtCore import (QDateTime, QEvent, QPoint, QPointF, QRect, QRectF,
                           QSize, Qt, QTimer, pyqtSignal)
-from PyQt5.QtGui import (QBrush, QColor, QFont, QFontMetrics, QPainter,
-                         QPalette, QPen, QPixmap, QPolygonF, QRadialGradient,
-                         QPainterPath)
+from PyQt5.QtGui import (QBrush, QColor, QFont, QFontMetrics, QLinearGradient,
+                         QPainter, QPalette, QPen, QPixmap, QPolygonF,
+                         QRadialGradient, QPainterPath)
 from PyQt5.QtWidgets import (QFrame, QHBoxLayout, QLabel, QMenu, QPushButton,
                              QScrollArea, QSizePolicy, QSlider, QSplitter,
                              QStyle, QStyleOptionSlider, QVBoxLayout, QWidget)
@@ -918,8 +918,10 @@ class PanelButtonBmp(QWidget):
         c = QColor(self._color)
         if self._lit:
             return c                      # 灯亮：全亮面色
-        return QColor(int(c.red() * 55 / 100), int(c.green() * 55 / 100),
-                      int(c.blue() * 55 / 100))  # 未亮：暗一档（设备色）
+        # [亮灭对比 2026-12-11] 未亮 55%→45%（与网页统一）：配合按钮专用
+        # 亮色（Material 500 档），亮/灭一眼可辨；早先全局深绿两档都暗。
+        return QColor(int(c.red() * 45 / 100), int(c.green() * 45 / 100),
+                      int(c.blue() * 45 / 100))  # 未亮：暗一档（设备色）
 
     def _base_pixmap(self):
         gen = theme.generation()
@@ -1025,6 +1027,7 @@ class ValveBmp(QWidget):
         self._color = None
         self._angle = 0.0
         self._spin = False
+        self._spin_dir = 1          # 动作中旋转方向：1=开向 / -1=关向
         self._base = None
         self._base_key = None
         self.setFixedSize(self.SIZE, self.SIZE)
@@ -1033,19 +1036,38 @@ class ValveBmp(QWidget):
         self._timer.timeout.connect(self._tick)
 
     # ---- 对外 ----
-    def set_valve(self, color, angle=None, spin=False):
+    def set_valve(self, color, angle=None, spin=False, spin_dir=None,
+                  progress=None):
         """color=状态色（None=无数据浅灰）；angle=None=保持当前角度；
-        spin=True = 动作中（孔槽旋转，angle 忽略）。"""
+        spin=True = 动作中；spin_dir=1 开向 / -1 关向 / None 保持旧值；
+        progress=0..100 行程进度（2026-12-10）：给值时**按进度定位**孔槽
+        （开向 0→90° / 关向 90→0°），不再匀速空转；None=老口径匀速旋转
+        （兼容没有 progress 键的老服务端）。
+        """
         color = str(color) if color else None
         spin = bool(spin)
+        if spin_dir is not None:
+            self._spin_dir = 1 if spin_dir >= 0 else -1
         changed = (color != self._color) or (spin != self._spin)
-        if angle is not None and not spin:
+        if progress is not None and spin:
+            # [2026-12-10 修正] 孔槽角度**直接等于阀位**：0°=关（横槽）、
+            # 90°=开（竖槽）。progress 就是阀位百分比 ⇒ 开阀 0→90（顺时针）、
+            # 关阀 90→0（逆时针），方向自然相反。原先按 spin_dir 再翻一次
+            # 导致两向都从 0→90（看着一样）——spin_dir 只用于无进度的老口径
+            # 匀速动画，有真实进度时不参与。
+            p = max(0.0, min(100.0, float(progress)))
+            target = 90.0 * p / 100.0
+            changed = changed or (abs(target - self._angle) >= 0.5)
+            self._angle = target
+        elif angle is not None and not spin:
             angle = float(angle) % 360
             changed = changed or (angle != self._angle)
             self._angle = angle
         self._color = color
         self._spin = spin
-        if spin and self.isVisible():
+        # 有真实进度时按拍定位、不跑匀速定时器（progress 每 200ms 随推送来）。
+        use_timer = spin and progress is None
+        if use_timer and self.isVisible():
             if not self._timer.isActive():
                 self._timer.start()
         else:
@@ -1057,7 +1079,9 @@ class ValveBmp(QWidget):
         return self._color, round(self._angle) % 360, self._spin
 
     def _tick(self):
-        self._angle = (self._angle + 30) % 360
+        # [2026-12-10 用户「开是一个方向，关是另一个方向」] 动作中孔槽
+        # 旋转方向跟随命令意图（openCmd）：开=顺时针 / 关=逆时针。
+        self._angle = (self._angle + 30 * self._spin_dir) % 360
         self.update()
 
     # ---- 绘制 ----
@@ -1330,6 +1354,164 @@ class HealthLabel(QLabel):
         QLabel.mouseReleaseEvent(self, event)
 
 
+class LogoAnimLabel(QLabel):
+    """标题栏 Logo（支持「屏保那种」动画，本地设置可切）。
+
+    动画集合（settings.K_LOGO_ANIM 多选串，apply_overlay 统一下发）：
+      breath     呼吸（0.86~1.0 缓慢缩放，~3.6s 一轮）
+      float      浮动（上下 ±2px）
+      flow       流光（白色高光带沿徽章横向扫过，24 步循环——观感对齐
+                 屏保的渐变流光，但帧从**标题栏徽章**预生成，不换图）
+    空集合 = 静止（原静态位图）；三者可任意组合同时生效。
+    [形状修复 2026-12-13 用户截图「形状都没了」] 基类 QLabel 不 setPixmap
+    就没有 sizeHint ⇒ 布局把标签压成 0 宽，paintEvent 裁得只剩一条竖缝
+    ⇒ set_base_pixmap 里按位图尺寸 **setFixedSize**（含流光帧同尺寸）。
+    [零开销纪律] 定时器 33ms 仅在「有动画 ∧ 可见 ∧ 有位图」时跑；
+    空集合/隐藏即停；每帧只 `update()` 重绘 28px 小图（板端可忽略）。
+    """
+
+    FRAME_MS = 33
+    BREATH_MS = 3600.0
+    FLOAT_MS = 4200.0
+    SCALE_LO, SCALE_HI = 0.86, 1.0
+    FLOAT_PX = 2.0
+    FLOW_STEPS = 24
+    FLOW_CYCLE_MS = 2400.0
+
+    def __init__(self, parent=None):
+        QLabel.__init__(self, parent)
+        self.setStyleSheet("QLabel { background: transparent; }")
+        self.setAlignment(Qt.AlignCenter)
+        self._flags = frozenset()        # 生效动画集合（空 = 静止）
+        self._pm = None                  # 原始徽章位图
+        self._flow = []                  # 流光帧（从徽章预生成，同尺寸）
+        self._t0 = 0                     # 当前轮动画起点（切模式时重置）
+        self._timer = QTimer(self)
+        self._timer.setInterval(self.FRAME_MS)
+        self._timer.timeout.connect(self._tick)
+
+    # ---- 数据/模式 ----
+    def set_base_pixmap(self, pm):
+        self._pm = pm
+        self._flow = self._build_flow_frames(pm)
+        # [形状修复] QLabel 的 sizeHint 只认 setPixmap；本类自绘不走那条
+        # 路 ⇒ 不钉尺寸就会被布局压没（用户截图的"竖缝"根因）。
+        if pm is not None and not pm.isNull():
+            self.setFixedSize(pm.size())
+        self._sync_timer()
+        self.update()
+
+    def set_anims(self, flags):
+        """下发生效动画集合（iterable of settings.LOGO_ANIM_IDS）。"""
+        from . import settings as _settings
+        valid = frozenset(f for f in (flags or [])
+                          if f in _settings.LOGO_ANIM_IDS)
+        if valid != self._flags:
+            self._flags = valid
+            self._t0 = 0
+        self._sync_timer()
+        self.update()
+
+    def anims(self):
+        return set(self._flags)
+
+    def mode(self):
+        """调试/测试可读串（空集合 = "off"）。"""
+        return ",".join(sorted(self._flags)) if self._flags else "off"
+
+    # ---- 动画驱动 ----
+    def _sync_timer(self):
+        run = (bool(self._flags) and self._pm is not None
+               and self.isVisible() and not self._pm.isNull())
+        if run and not self._timer.isActive():
+            if self._t0 == 0:
+                import time as _t
+                self._t0 = int(_t.monotonic() * 1000)
+            self._timer.start()
+        elif not run and self._timer.isActive():
+            self._timer.stop()
+            self._t0 = 0
+
+    def showEvent(self, event):
+        QLabel.showEvent(self, event)
+        self._sync_timer()
+
+    def hideEvent(self, event):
+        QLabel.hideEvent(self, event)
+        self._sync_timer()
+
+    def _tick(self):
+        self.update()                    # 只重绘，不重排
+
+    # ---- 绘制 ----
+    def paintEvent(self, event):
+        painter = QPainter(self)
+        pm = self._pm
+        if pm is None or pm.isNull():
+            return
+        import time as _t
+        import math as _math
+        now = int(_t.monotonic() * 1000)
+        if self._t0 == 0:
+            self._t0 = now
+        scale = 1.0
+        dy = 0.0
+        flow_idx = -1
+        if "breath" in self._flags:
+            ph = (1.0 - _math.cos(2.0 * _math.pi
+                                  * ((now - self._t0) % self.BREATH_MS)
+                                  / self.BREATH_MS)) / 2.0
+            scale = self.SCALE_LO + (self.SCALE_HI - self.SCALE_LO) * ph
+        if "float" in self._flags:
+            ph = (1.0 - _math.cos(2.0 * _math.pi
+                                  * ((now - self._t0) % self.FLOAT_MS)
+                                  / self.FLOAT_MS)) / 2.0
+            dy = (ph - 0.5) * 2.0 * self.FLOAT_PX
+        if "flow" in self._flags:
+            flow_idx = int(((now - self._t0) % self.FLOW_CYCLE_MS)
+                           / self.FLOW_CYCLE_MS * self.FLOW_STEPS) \
+                % self.FLOW_STEPS
+        w = int(pm.width() * scale)
+        h = int(pm.height() * scale)
+        x = (self.width() - w) // 2
+        y = (self.height() - h) // 2 + int(round(dy))
+        if "flow" in self._flags and 0 <= flow_idx < len(self._flow):
+            src = self._flow[flow_idx]
+            painter.drawPixmap(x, y, w, h, src)
+        else:
+            painter.drawPixmap(x, y, w, h, pm)
+        painter.end()
+
+    @staticmethod
+    def _build_flow_frames(pm):
+        """从徽章位图预生成 24 帧流光（白色高光带横向扫过，SourceAtop）。
+
+        [为什么预生成] 每帧逐像素改色吃 CPU；28px 小图 24 帧一次性生成
+        （<5ms），运行时只切帧，与屏保「位图化」同一口径。
+        """
+        if pm is None or pm.isNull():
+            return []
+        frames = []
+        w, h = pm.width(), pm.height()
+        band = max(6, w // 2)
+        for i in range(LogoAnimLabel.FLOW_STEPS):
+            f = QPixmap(pm.size())
+            f.fill(Qt.transparent)
+            p = QPainter(f)
+            p.drawPixmap(0, 0, pm)
+            p.setCompositionMode(QPainter.CompositionMode_SourceAtop)
+            pos = i / float(LogoAnimLabel.FLOW_STEPS)
+            gx = -band + pos * (w + 2 * band)
+            g = QLinearGradient(gx, 0, gx + band, 0)
+            g.setColorAt(0.0, QColor(255, 255, 255, 0))
+            g.setColorAt(0.5, QColor(255, 255, 255, 150))
+            g.setColorAt(1.0, QColor(255, 255, 255, 0))
+            p.fillRect(0, 0, w, h, g)
+            p.end()
+            frames.append(f)
+        return frames
+
+
 class TitleBar(QWidget):
     """顶部标题栏：☰ + 居中标题 + 运行模式钮 + 健康 + 时钟 + 温湿度。
 
@@ -1432,7 +1614,9 @@ class TitleBar(QWidget):
         self._title_box = title_box
         tbox = QHBoxLayout(title_box)
         tbox.setContentsMargins(0, 0, 0, 0)
-        self.logo_label = QLabel()
+        # [2026-12-13 用户「logo 也支持下动画，屏保那种」] Logo 换成动画
+        # 标签（呼吸/浮动/流光可切，本地设置 → 悬浮窗 → 标题栏内容）。
+        self.logo_label = LogoAnimLabel()
         self.logo_label.setStyleSheet("QLabel { background: transparent; }")
         self.logo_label.setAlignment(Qt.AlignCenter)
         self._load_logo()
@@ -1696,9 +1880,18 @@ class TitleBar(QWidget):
         try:
             pm = QPixmap(path)
             if not pm.isNull():
-                self.logo_label.setPixmap(pm)
+                self.logo_label.set_base_pixmap(pm)
         except Exception:
             pass
+
+    def set_logo_anim(self, anims):
+        """切换 Logo 动画集合（本地设置/启动还原走 apply_overlay 同一通道）。
+
+        :param anims: id 集合（set/frozenset）；空集合 = 静止。
+        """
+        setter = getattr(self.logo_label, "set_anims", None)
+        if setter is not None:
+            setter(anims)
 
     def set_title(self, text):
         self.title.setText(text)

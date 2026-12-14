@@ -75,10 +75,28 @@
    * 分类归属从 /api/pages 的 nav（pages_registry.NAV_TREE 同源）推导，
    * 前端不硬编码页号表。断点值见 util.js 的 HSF.DRAWER_MAX_W。
    */
+  /* [2026-12-11 远端设置拆 6 页] 三级链：19~24 ⇒ 「远端设置」(14) ⇒ 主菜单(1)。
+   * 与桌面 pages_registry.menu_page_for 逐项同口径：
+   *   · 当前页本身是子菜单页（subMenus 里有它）⇒ 主菜单(1)；
+   *   · 当前页是某个子菜单页的子项（subMenus[父] 里有它）⇒ 父页；
+   *   · 其余 ⇒ 主菜单(1)。
+   * [为什么先查 subMenus 而不是 nav] 19~24 在 NAV_HIDDEN_PAGES 里、不下发
+   * 进 nav（前端拿不到它们的 parent），但 subMenus["14"] 里有它们 ⇒
+   * subMenus 是三级归属的**唯一可推导来源**（与后端单一事实源同源）。 */
   function menuPageFor(page) {
+    page = Number(page);
+    var subs = (app.registry && app.registry.subMenus) || {};
+    if (subs[String(page)]) return 1;              /* 本身是「选择子项」页 */
+    var keys = Object.keys(subs);
+    for (var k = 0; k < keys.length; k++) {
+      var entries = subs[keys[k]] || [];
+      for (var j = 0; j < entries.length; j++) {
+        if (Number(entries[j].page) === page) return Number(keys[k]);
+      }
+    }
     var nav = (app.registry && app.registry.nav) || [];
     for (var i = 0; i < nav.length; i++) {
-      if (Number(nav[i].page) !== Number(page)) continue;
+      if (Number(nav[i].page) !== page) continue;
       var e = nav[i];
       if (e.childOf >= 0 && nav[e.childOf]) {
         var parent = nav[e.childOf];

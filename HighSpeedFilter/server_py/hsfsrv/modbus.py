@@ -95,6 +95,94 @@ class ModbusException(ModbusError):
             "Modbus 异常应答 fc=0x%02X code=%d" % (function, code))
 
 
+class LatencyWindow(object):
+    """逐从站响应耗时窗口（2026-12-14 观测增强）。
+
+    [背景] 2026-12-14 板端一天三起「执行器收到写命令 → 固件动作 → 该站
+    每帧响应 17ms→600ms+ → 共享总线被拖垮（变频器一拍 50ms→3.1s）→
+    全站数据过期刷屏」。此前只有 K24 一台挂了耗时打点，站8/站9/搅拌泵
+    变频器全是盲区，每次「下发→过期」都抓不到现场。
+    [机制] 主站对**每一笔事务**（write→收完应答/超时）记实测耗时，按
+    unit 分窗（每 WINDOW_MS 打一行 `[rtu-latency]`：n/P50/P95/max/
+    ≥380ms 计数），打印即清窗。常驻无害（每站 30s 一行）。
+    """
+
+    WINDOW_S = 30.0
+    MAX_SAMPLES = 2000
+
+    def __init__(self):
+        self._samples = {}          # unit -> [ms, ...]（打印后清空）
+        self._next = {}             # unit -> 下次打印的 loop.time()
+
+    def note(self, unit, elapsed_ms, now_s):
+        """记一笔耗时；窗口到期返回 (n, p50, p95, mx, near_cap) 或 None。
+
+        [首窗语义] 某从站第一笔只开窗（now+WINDOW_S）不打印——否则每台
+        设备重启后第一笔就打一行 1 样本的汇总（噪音）。
+        """
+        lst = self._samples.setdefault(unit, [])
+        if len(lst) < self.MAX_SAMPLES:
+            lst.append(float(elapsed_ms))
+        nxt = self._next.get(unit)
+        if nxt is None:
+            self._next[unit] = now_s + self.WINDOW_S
+            return None
+        if now_s < nxt:
+            return None
+        self._next[unit] = now_s + self.WINDOW_S
+        if not lst:
+            return None
+        s = sorted(lst)
+        n = len(s)
+        out = (n, s[int(n * 0.5)], s[min(n - 1, int(n * 0.95))], s[-1],
+               sum(1 for v in s if v >= 380.0))
+        self._samples[unit] = []
+        return out
+
+
+class SlowBackoff(object):
+    """慢态退避（2026-12-14）：「上次慢成功」的从站，下一笔事务前多等。
+
+    [为什么] 动作中的执行器（阀/泵）每笔事务占线 600ms+，1s 轮询=占用
+    60%+，共享总线被拖垮。对「慢但成功」的从站，下一笔事务前额外等
+    EXTRA_GAP_MS ⇒ 它的有效轮询间隔被拉长、总线留出余量；它恢复快态
+    （连续 FAST_OK_STREAK 笔 ≤FAST_MS）后自动退出退避，无需人工干预
+    ——这就是慢态的「自动恢复」。
+    [只退避「慢成功」] 无应答/超时**不**退避：失败事务自身已占线
+    2×timeout，再加 gap 只会拖慢离线判定，不解决占线问题。
+    """
+
+    SLOW_MS = 300          #: 单笔耗时 ≥ 此值记「慢」（主站超时一般 400）
+    THRESHOLD = 2          #: 连续慢成功 ≥2 笔才进入退避（单笔偶发不触发）
+    EXTRA_GAP_MS = 1500    #: 进入退避后每笔事务前的额外等待
+    FAST_MS = 150          #: 单笔耗时 ≤ 此值记「快」
+    FAST_OK_STREAK = 5     #: 连续快成功 ≥5 笔退出退避
+
+    def __init__(self):
+        self._streak = {}       # unit -> 连续慢成功计数
+        self._fast = {}         # unit -> 连续快成功计数
+
+    def note_ok(self, unit, elapsed_ms):
+        if elapsed_ms >= self.SLOW_MS:
+            self._streak[unit] = self._streak.get(unit, 0) + 1
+            self._fast[unit] = 0
+        elif elapsed_ms <= self.FAST_MS:
+            f = self._fast.get(unit, 0) + 1
+            self._fast[unit] = f
+            if f >= self.FAST_OK_STREAK and self._streak.get(unit):
+                self._streak[unit] = 0      # 恢复快态，退出退避
+
+    def note_fail(self, unit):
+        """超时/失败：清退避（失败不退避，见类注释）。"""
+        self._streak[unit] = 0
+        self._fast[unit] = 0
+
+    def extra_gap_ms(self, unit):
+        """该从站下一笔事务前的额外等待毫秒数（0=不退避）。"""
+        return (self.EXTRA_GAP_MS
+                if self._streak.get(unit, 0) >= self.THRESHOLD else 0)
+
+
 # ============================================================================
 #                           Modbus TCP 主站
 # ============================================================================
@@ -343,6 +431,16 @@ class RtuMaster(object):
         #: [控制帧插队 2026-12-09] 正在等锁的控制帧数（>0 时普通事务让路）。
         #: 语义与 VirtualMultiMaster._prio_waiters 逐字对齐（sim/真机同款）。
         self._prio_waiters = 0
+        #: [响应耗时钩子 2026-12-14] None 或 callable(unit, addr, elapsed_s)
+        #: ——每次事务（write→收完应答/超时）实测耗时。只挂观察用的
+        #: 从站（如 K24 标定超时用），异常回调吞掉不影响事务。
+        self.latency_hook = None
+        #: [rtu-latency 观测 2026-12-14] 逐从站耗时窗口（每 30s 一行汇总）。
+        self._latwin = LatencyWindow()
+        #: [慢态退避 2026-12-14] 「上次慢成功」的从站下一笔前额外等待。
+        self._backoff = SlowBackoff()
+        #: 最近一笔事务的实测耗时（ms；_transact 写、_with_retry 读）。
+        self._last_tx_ms = 0.0
         #: [长帧条件 gap 2026-12-09] 最近一次**长帧读应答**收口时刻
         #: （loop.time()；0=还没有过）。200ms 保护的精确语义是「站1 请求
         #: 距长帧收口 ≥200ms」，而不是站1 每帧都等 200ms——站5 每 1000ms
@@ -565,7 +663,14 @@ class RtuMaster(object):
             delay = earliest - loop.time()
             if delay > 0:
                 await asyncio.sleep(delay)
+        # [慢态退避 2026-12-14] 「上次慢成功」的从站，下一笔事务前从上一笔
+        # 收口时刻起额外等 EXTRA_GAP_MS —— 动作中的执行器每笔占线 600ms+，
+        # 把它的有效轮询间隔拉长给整条总线留余量；它恢复快态后自动退出
+        # （见 SlowBackoff）。独立于上面的 min_tx_gap 段（gap=0 的总线也要生效）。
         request = append_crc(bytes([unit]) + pdu)
+        # [响应耗时钩子] 计时起点=真正发帧前（站间 gap/冷却睡完之后），
+        # 终点=收完应答或超时（见 _read_until_idle 返回后）。
+        _lat_t0 = loop.time()
         self._flush_input()
         try:
             # 一次 write 出完整帧：温湿度模块按 1.5ms 字符间隔判帧尾，
@@ -593,11 +698,30 @@ class RtuMaster(object):
         # 「读应答但长度不足」的帧做一次补齐读（最多 RTU_TOPUP_MS），把
         # 第二批收进来；多收的字节由下面的 CRC/长度校验自然丢弃。
         raw = await self._top_up_short_read(raw, deadline)
+        # [响应耗时观测 2026-12-14] 含超时（超时路径 elapsed≈预算值）。
+        # 记录到窗口（[rtu-latency] 每 30s 汇总一行）+ 存最近值供
+        # _with_retry 判「慢成功/失败」驱动退避。
+        _elapsed_ms = (loop.time() - _lat_t0) * 1000.0
+        self._last_tx_ms = _elapsed_ms
+        if self.latency_hook is not None:
+            try:
+                _addr = (struct.unpack(">H", pdu[1:3])[0]
+                         if len(pdu) >= 3 else 0)
+                self.latency_hook(unit, _addr, loop.time() - _lat_t0)
+            except Exception:                       # noqa: BLE001
+                pass
+        _rep = self._latwin.note(unit, _elapsed_ms, loop.time())
+        if _rep is not None:
+            print("[rtu-latency] unit=%d n=%d P50=%.0fms P95=%.0fms"
+                  " max=%.0fms ≥380ms:%d"
+                  % ((unit,) + _rep), flush=True)
         # [站间最小间隙] 收发完成时刻（后续只是解析，不再上总线）。
         self._last_tx_end = asyncio.get_event_loop().time()
         if not raw:
+            self._backoff.note_fail(unit)
             raise ModbusTimeout("无应答（0 字节）")
         if len(raw) < 2:
+            self._backoff.note_fail(unit)
             raise ModbusTimeout("应答不完整（%d 字节）" % len(raw))
         if raw[0] != unit:
             raise ModbusError("站号不符：期望 %d 实际 %d" % (unit, raw[0]))
@@ -717,7 +841,7 @@ class RtuMaster(object):
         raise ModbusError("不支持的功能码应答 0x%02X（%s）"
                           % (function, raw.hex()))
 
-    async def _with_retry(self, pdu, unit=None):
+    async def _with_retry(self, pdu, unit=None, retries=None):
         """按配置重试（重试能把滞留的错误帧冲掉——M512 实测必要）。
 
         [为什么「异常应答」也要重试 —— 2026-11-18 板端实锅]
@@ -734,9 +858,30 @@ class RtuMaster(object):
         fail-closed：绝不把「被拒」说成「成功」）。
         """
         last = None
-        for attempt in range(self.retries + 1):
+        # [重试成功诊断 2026-12-10] 「数据过期」拍耗时 2.9~4s 与
+        # 「每帧 400ms 超时+重试成功」公式吻合，但重试成功不留痕（组失败
+        # 0）。这里把「首次失败→重试成功」的事件计数并限频打出来（含
+        # 首次失败原因），定位帧首次失败的确切类型。量完可留（无害）。
+        _pdu_addr = (struct.unpack(">H", pdu[1:3])[0]
+                     if len(pdu) >= 3 else 0)
+        _retries = (self.retries if retries is None
+                    else max(0, int(retries)))
+        for attempt in range(_retries + 1):
             try:
-                return await self._transact(pdu, unit)
+                _data = await self._transact(pdu, unit)
+                # [慢态退避 2026-12-14] 成功事务按实测耗时驱动退避计数
+                # （≥SLOW_MS 记慢、≤FAST_MS 记快；失败已在 _transact 清零）。
+                self._backoff.note_ok(unit, self._last_tx_ms)
+                if attempt:
+                    self._retry_ok_n = (getattr(self, "_retry_ok_n", 0)
+                                        + 1)
+                    if self._retry_ok_n % 20 == 1:
+                        print("[rtu-retry] unit=%s 0x%04X 首败:%s "
+                              "重试第%d次成功（累计%d）"
+                              % (unit, _pdu_addr, last, attempt + 1,
+                                 self._retry_ok_n),
+                              flush=True)
+                return _data
             except ModbusException as exc:
                 # [链路位错 ⇒ 与超时同款处置：重发一次]
                 last = exc
@@ -753,25 +898,58 @@ class RtuMaster(object):
         raise last
 
     async def read(self, function, address, count, unit=None,
-                   priority=False):
+                   priority=False, retries=None):
         """读从站（FC01/02/03/04），返回寄存器值列表 / 位列表。
 
         :param unit: 从站号（None=实例缺省）。同总线多从站共享本 master 时
                      由设备层逐次传入。
         :param priority: 控制帧插队（2026-12-09，语义见 write_single）。
+        :param retries: 逐请求重试次数覆盖（2026-12-14）；None=总线缺省。
+            [慢变量帧 0 次重试的占用账] 共享总线 105% 超饱和的尖峰来源：
+            慢从站的偶发超时帧走「400ms 超时 + 400ms 重试 + 冷却」= 单拍
+            ~800ms 占用。低频帧（如 K24 慢变量 20s 一刷）失败不重试，
+            下一轮自然补上，数据无感、占用减半。
         """
         await self._yield_to_priority(priority)
-        pdu = struct.pack(">BHH", function, address, count)
-        loop = asyncio.get_event_loop()
-        deadline = loop.time() + 0.5
-        while True:
-            async with self._lock:
-                # [第二层让位] 已排进锁队列：拿到锁若发现有控制帧在等
-                # ⇒ 释放让位重排（控制帧直接 acquire 插到最前）。
-                if priority or self._prio_waiters == 0                         or loop.time() >= deadline:
-                    data = await self._with_retry(pdu, unit)
-                    break
-            await asyncio.sleep(0.005)
+        # [计数对称 2026-12-14 实锅] _yield_to_priority 对控制帧 +1 后
+        # **必须 finally -1**——此前真机版漏了递减（sim 版 VirtualMultiMaster
+        # 有 finally -1，抄的时候漏了）⇒ 第一个控制帧出现后 _prio_waiters
+        # 永久 ≥1 ⇒ **此后每笔轮询事务都让位等满 0.5s** ⇒ 一条总线的轮转
+        # 周期按事务数×0.5s 暴涨（板端实测：下发计量泵频率（priority 写）
+        # 后，同总线站7 轮询 1s→6s 数据过期、变频器一拍 50ms→3.1s——用户
+        # 「下发后才数据过期」+「插队后继续轮询要初始化时间」两条观察的
+        # 共同根因。重启暂时恢复=计数清零，下一个控制帧又复发。）
+        acquired = False
+        try:
+            # [慢态退避 2026-12-14] 「上次慢成功」的从站，下一笔事务**在
+            # 拿锁之前**从上一笔收口时刻起额外等 EXTRA_GAP_MS——动作中的
+            # 执行器每笔占线 600ms+，拉长它的有效轮询间隔给总线留余量。
+            # [为什么必须锁外] 首版放在 _transact 内=**持有 master 锁睡眠
+            # 1.5s**，实测站7/站8 双退避时整条 ttyS3 轮转被拖到 6s/笔
+            # （rtu-latency 全站样本数 30→5，数据过期反而加剧）——退避
+            # 自己成了新的占锁大户。锁外等待才是真「给总线留余量」。
+            _backoff_ms = self._backoff.extra_gap_ms(unit)
+            if _backoff_ms > 0:
+                _b_base = (self._last_tx_end if self._last_tx_end > 0
+                           else loop.time())
+                _b_delay = _b_base + _backoff_ms / 1000.0 - loop.time()
+                if _b_delay > 0:
+                    await asyncio.sleep(_b_delay)
+            pdu = struct.pack(">BHH", function, address, count)
+            loop = asyncio.get_event_loop()
+            deadline = loop.time() + 0.5
+            while True:
+                async with self._lock:
+                    # [第二层让位] 已排进锁队列：拿到锁若发现有控制帧在等
+                    # ⇒ 释放让位重排（控制帧直接 acquire 插到最前）。
+                    if priority or self._prio_waiters == 0                         or loop.time() >= deadline:
+                        data = await self._with_retry(pdu, unit, retries=retries)
+                        acquired = True
+                        break
+                await asyncio.sleep(0.005)
+        finally:
+            if priority:
+                self._prio_waiters -= 1
         if function in (1, 2):
             bits = []
             for i in range(count):
@@ -806,15 +984,24 @@ class RtuMaster(object):
                          （见 _yield_to_priority）；设备层控制下发用它。
         """
         await self._yield_to_priority(priority)
-        pdu = struct.pack(">BHH", function, address, value & 0xFFFF)
-        loop = asyncio.get_event_loop()
-        deadline = loop.time() + 0.5
-        while True:
-            async with self._lock:
-                if priority or self._prio_waiters == 0                         or loop.time() >= deadline:
-                    await self._with_retry(pdu, unit)
-                    return True
-            await asyncio.sleep(0.005)
+        # [计数对称 2026-12-14 实锅] 同 read：+1 后必须 finally -1（此前
+        # 真机版漏递减 → 第一个控制帧后 _prio_waiters 永久 ≥1 → 每笔轮询
+        # 事务让位等满 0.5s → 轮转周期暴涨，见 read 内注释）。
+        acquired = False
+        try:
+            pdu = struct.pack(">BHH", function, address, value & 0xFFFF)
+            loop = asyncio.get_event_loop()
+            deadline = loop.time() + 0.5
+            while True:
+                async with self._lock:
+                    if priority or self._prio_waiters == 0                         or loop.time() >= deadline:
+                        await self._with_retry(pdu, unit)
+                        acquired = True
+                        return True
+                await asyncio.sleep(0.005)
+        finally:
+            if priority:
+                self._prio_waiters -= 1
 
     async def write_registers(self, address, values, unit=None):
         """写多个寄存器(FC16)。values：寄存器值列表（各 0~0xFFFF）。

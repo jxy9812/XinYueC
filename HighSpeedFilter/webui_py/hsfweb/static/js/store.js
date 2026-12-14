@@ -26,6 +26,10 @@
   var KINDS = ["snapshot", "vfd", "temphum", "analog", "flowmeter",
                "turbidity", "pump", "digital", "valve", "smartvalve",
                "dosingflow", "dosingvalve",
+               /* [2026-12-14 实锅] 常驻订阅的计量泵状态：漏登记 ⇒ hub 推的
+                * dosingpump 事件全被 applyEvent 丢弃 ⇒ 首页加药卡那行永远
+                * 「--」，而 /api/state 里数据其实是好的。 */
+               "dosingpump",
                "health", "mode", "alarm", "link", "jog", "camera"];
 
   var store = {

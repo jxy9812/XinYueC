@@ -291,7 +291,8 @@
         dot.classList.toggle("lit",
           usable && (tone === "open" || tone === "moving" ||
                      tone === "fault"));
-        /* 站号/总线小注（"485-B #6"）；缺键不显示。 */
+        /* 站号/总线小注：从快照 item.bus/item.unit 读真实值（配置可改），
+         * 不写死 485-B #6/#8；缺键不显示。 */
         var busText = "";
         if (item.bus) busText = "485-" + String(item.bus).toUpperCase();
         if (typeof item.unit === "number" && item.unit > 0) {
@@ -445,7 +446,8 @@
         dot.classList.toggle("lit",
           usable && (tone === "open" || tone === "moving" ||
                      tone === "fault"));
-        /* 站号/总线小注（"485-B #8"）；缺键不显示。 */
+        /* 站号/总线小注：从快照 item.bus/item.unitId 读真实值（配置可改），
+         * 不写死 485-B #6/#8；缺键不显示。 */
         var busText = "";
         if (item.bus) busText = "485-" + String(item.bus).toUpperCase();
         if (typeof item.unitId === "number" && item.unitId > 0) {
@@ -661,6 +663,13 @@
       }
       svSection.classList.remove("hidden");
       ensureSvCards(count);
+      /* [卡片宽度按真实台数 2026-12-11 用户「进水调节阀大小也不对」]
+       * .sv-grid 原先固定 3 列 ⇒ 现场只配 1 台进水调节阀时它只占 1/3
+       * 宽（窄卡里「485-B #6」挤成一团），而加药调节阀是独立卡占满宽
+       * ⇒ 两个阀卡大小不一致。改为按**真实 count** 设列数：1 台占满宽
+       * / 2 台各半 / >=3 台三列（CSS 媒体查询窄屏仍回落单/双列）。 */
+      svGrid.style.gridTemplateColumns =
+        "repeat(" + Math.min(3, Math.max(1, count)) + ", minmax(0, 1fr))";
       var reason = blockedReason();
       var items = doc.items || [];
       for (var i = 0; i < svCards.length; i++) {

@@ -783,6 +783,15 @@ class Config(object):
         # （mode/openPct/flowSet），不再携带 kp/ki/kd。
         self.valve_pid = {dev: proto.default_valve_pid(dev)
                           for dev in proto.AUTO_VC_DEVICES}
+        # [阀开度→流量自学习 2026-12-10] auto 节 valveLearn：两台阀各一张
+        # 样本表（滚动自更新、落盘保留）+ jumpFlow 跃迁阈值（远端可配）。
+        # [逐阀阈值 2026-12-10] 两阀量纲不同（进水 m³/h、加药 L/min）⇒
+        # jumpFlow 是 {dev: 阈值}（与 tables 同键形），单位随该阀量纲。
+        self.valve_learn = {
+            "jumpFlow": {dev: proto.default_learn_jump(dev)
+                         for dev in proto.AUTO_VC_DEVICES},
+            "tables": {dev: [] for dev in proto.AUTO_VC_DEVICES},
+        }
         # ---- 自动循环（组合模式「自动」）配置（2026-11-12 用户定案）----
         #: 循环的**参与模式与顺序可配**（2026-11-18）：缺省＝产水 →（压差/
         #: 定时兜底）→ 反洗 →（定时）→ 顺洗 →（定时）→ 产水 ……直到人按停止。
@@ -940,6 +949,20 @@ class Config(object):
                 "unit": 8,
                 "poll_ms": proto.DOSING_POLL_MS_DEF,
             },
+        }
+        # ---- 加药计量泵（dosing_pump 节；2026-12-12）----
+        #: 雷德西浦电磁计量泵（路 A 115200·站 9）。enabled/poll_ms/unit 走
+        #: 远端 collect 节（0x0116）；max_flow_lpm 走设备参数页（0x0125）
+        #: 落盘（服务端配置，不是泵寄存器）。缺节 = 用缺省；非法值逐键回
+        #: 缺省（fail-closed）。
+        self.dosing_pump = {
+            "enabled": True,
+            "poll_ms": proto.DOSING_POLL_MS_DEF,
+            "unit": proto.DOSING_PUMP_UNIT_DEF,
+            "bus": "a",
+            "max_flow_lpm": proto.DOSING_PUMP_MAX_FLOW_LPM_DEF,
+            "max_freq": proto.DOSING_PUMP_MAX_FREQ_DEF,
+            "pct_factor": proto.DOSING_PUMP_PCT_FACTOR_DEF,
         }
         self._runtime = {}          # 运行期持久化（run_mode 等）
 
@@ -1290,6 +1313,8 @@ class Config(object):
         # 这里标 None（device_serial 里动态取）。
         "dosing_flow": None,
         "dosing_valve": None,
+        # [加药计量泵 2026-12-12] 固定路 A 115200（bus 在字典里，动态取）。
+        "dosing_pump": None,
     }
 
     def device_bus(self, dev):
@@ -1297,6 +1322,8 @@ class Config(object):
         bus = self.SERIAL_DEVICE_BUS.get(dev)
         if bus is not None:
             return bus
+        if dev == "dosing_pump":
+            return self.dosing_pump_bus
         return self.dosing_flow_bus if dev == "dosing_flow" \
             else self.dosing_valve_bus
 
@@ -1345,6 +1372,8 @@ class Config(object):
             return int(self.dosing_flow_unit)
         if dev == "dosing_valve":
             return int(self.dosing_valve_unit)
+        if dev == "dosing_pump":
+            return int(self.dosing_pump_unit)
         raise KeyError(dev)
 
     def set_device_unit(self, dev, unit):
@@ -1369,6 +1398,8 @@ class Config(object):
             self.dosing_flow_unit = u          # 有 setter（写 dosing 字典）
         elif dev == "dosing_valve":
             self.dosing_valve_unit = u
+        elif dev == "dosing_pump":
+            self.dosing_pump_unit = u
         else:
             raise KeyError(dev)
 
@@ -1562,6 +1593,100 @@ class Config(object):
     def dosing_valve_poll_ms(self, value):
         self._dosing_sub("valve")["poll_ms"] = int(value)
 
+    # ---- 加药计量泵（dosing_pump 节；单一事实源在字典里）----
+    def _dosing_pump_sub(self):
+        """取（必要时建）dosing_pump 字典（setter 落点）。"""
+        if not isinstance(getattr(self, "dosing_pump", None), dict):
+            self.dosing_pump = {}
+        return self.dosing_pump
+
+    @property
+    def enable_dosing_pump(self):
+        return bool(self._dosing_pump_sub().get("enabled", True))
+
+    @enable_dosing_pump.setter
+    def enable_dosing_pump(self, value):
+        self._dosing_pump_sub()["enabled"] = bool(value)
+
+    @property
+    def dosing_pump_bus(self):
+        bus = str(self._dosing_pump_sub().get("bus", "a") or "a")
+        return bus if bus in ("a", "b") else "a"
+
+    @property
+    def dosing_pump_unit(self):
+        return int(self._dosing_pump_sub().get(
+            "unit", proto.DOSING_PUMP_UNIT_DEF))
+
+    @dosing_pump_unit.setter
+    def dosing_pump_unit(self, value):
+        self._dosing_pump_sub()["unit"] = int(value)
+
+    @property
+    def dosing_pump_poll_ms(self):
+        return int(self._dosing_pump_sub().get(
+            "poll_ms", proto.DOSING_POLL_MS_DEF))
+
+    @dosing_pump_poll_ms.setter
+    def dosing_pump_poll_ms(self, value):
+        self._dosing_pump_sub()["poll_ms"] = int(value)
+
+    @property
+    def dosing_pump_max_flow_lpm(self):
+        try:
+            val = float(self._dosing_pump_sub().get(
+                "max_flow_lpm", proto.DOSING_PUMP_MAX_FLOW_LPM_DEF))
+        except (TypeError, ValueError):
+            return proto.DOSING_PUMP_MAX_FLOW_LPM_DEF
+        if not proto.DOSING_PUMP_MAX_FLOW_LPM_MIN <= val \
+                <= proto.DOSING_PUMP_MAX_FLOW_LPM_MAX:
+            return proto.DOSING_PUMP_MAX_FLOW_LPM_DEF
+        return val
+
+    @dosing_pump_max_flow_lpm.setter
+    def dosing_pump_max_flow_lpm(self, value):
+        self._dosing_pump_sub()["max_flow_lpm"] = float(value)
+
+    @property
+    def dosing_pump_max_freq(self):
+        """加药计量泵最大频率（fail-closed：bool/非数/非整数/越界回 180）。"""
+        raw = self._dosing_pump_sub().get(
+            "max_freq", proto.DOSING_PUMP_MAX_FREQ_DEF)
+        # bool 是 int 的子类 ⇒ 显式拒（true 不能当 1 用）。
+        if isinstance(raw, bool):
+            return proto.DOSING_PUMP_MAX_FREQ_DEF
+        try:
+            val = float(raw)
+        except (TypeError, ValueError):
+            return proto.DOSING_PUMP_MAX_FREQ_DEF
+        if val != int(val):
+            return proto.DOSING_PUMP_MAX_FREQ_DEF
+        if not proto.DOSING_PUMP_MAX_FREQ_MIN <= val \
+                <= proto.DOSING_PUMP_MAX_FREQ_MAX:
+            return proto.DOSING_PUMP_MAX_FREQ_DEF
+        return int(val)
+
+    @dosing_pump_max_freq.setter
+    def dosing_pump_max_freq(self, value):
+        self._dosing_pump_sub()["max_freq"] = int(value)
+
+    @property
+    def dosing_pump_pct_factor(self):
+        """加药计量泵百分比换算系数（fail-closed 0.1~10，缺省 1.0）。"""
+        try:
+            val = float(self._dosing_pump_sub().get(
+                "pct_factor", proto.DOSING_PUMP_PCT_FACTOR_DEF))
+        except (TypeError, ValueError):
+            return proto.DOSING_PUMP_PCT_FACTOR_DEF
+        if not proto.DOSING_PUMP_PCT_FACTOR_MIN <= val \
+                <= proto.DOSING_PUMP_PCT_FACTOR_MAX:
+            return proto.DOSING_PUMP_PCT_FACTOR_DEF
+        return val
+
+    @dosing_pump_pct_factor.setter
+    def dosing_pump_pct_factor(self, value):
+        self._dosing_pump_sub()["pct_factor"] = float(value)
+
     @staticmethod
     def _normalize_dosing_sub(doc, def_unit):
         """dosing 子节（flow/valve）逐键归一（load 用；fail-closed）。
@@ -1583,6 +1708,62 @@ class Config(object):
         if not proto.DOSING_POLL_MS_MIN <= out["poll_ms"] \
                 <= proto.DOSING_POLL_MS_MAX:
             out["poll_ms"] = proto.DOSING_POLL_MS_DEF
+        return out
+
+    @staticmethod
+    def _normalize_dosing_pump_sub(doc):
+        """dosing_pump 节逐键归一（load 用；fail-closed）。
+
+        enabled 严格布尔；bus 仅 a/b（缺省 a）；unit 1~254（缺省 9）；
+        poll_ms 200~60000（缺省 1000）；max_flow_lpm 严格 0.1~1000.0
+        （缺省 10.0，0/非法回缺省——不许除零）；max_freq 严格 int 1~180
+        （缺省 180，bool/非整数/越界回缺省）；pct_factor 严格 0.1~10.0
+        （缺省 1.0，0/负数/非法回缺省——除数不许为 0）。
+        """
+        out = {
+            "enabled": bool(doc.get("enabled", True))
+            if isinstance(doc.get("enabled", True), bool) else True,
+            "bus": str(doc.get("bus") or "a").strip().lower(),
+            "unit": _int(doc.get("unit"), proto.DOSING_PUMP_UNIT_DEF),
+            "poll_ms": _int(doc.get("poll_ms"), proto.DOSING_POLL_MS_DEF),
+            "max_flow_lpm": proto.DOSING_PUMP_MAX_FLOW_LPM_DEF,
+            "max_freq": proto.DOSING_PUMP_MAX_FREQ_DEF,
+            "pct_factor": proto.DOSING_PUMP_PCT_FACTOR_DEF,
+        }
+        if out["bus"] not in ("a", "b"):
+            out["bus"] = "a"
+        if not 1 <= out["unit"] <= 254:
+            out["unit"] = proto.DOSING_PUMP_UNIT_DEF
+        if not proto.DOSING_POLL_MS_MIN <= out["poll_ms"] \
+                <= proto.DOSING_POLL_MS_MAX:
+            out["poll_ms"] = proto.DOSING_POLL_MS_DEF
+        try:
+            _max = float(doc.get("max_flow_lpm",
+                                 proto.DOSING_PUMP_MAX_FLOW_LPM_DEF))
+        except (TypeError, ValueError):
+            _max = proto.DOSING_PUMP_MAX_FLOW_LPM_DEF
+        if proto.DOSING_PUMP_MAX_FLOW_LPM_MIN <= _max \
+                <= proto.DOSING_PUMP_MAX_FLOW_LPM_MAX:
+            out["max_flow_lpm"] = _max
+        # max_freq：bool/非数/非整数值（如 90.5）/越界一律回缺省 180。
+        _freq_raw = doc.get("max_freq", proto.DOSING_PUMP_MAX_FREQ_DEF)
+        if not isinstance(_freq_raw, bool):
+            try:
+                _freq = float(_freq_raw)
+                if _freq == int(_freq) \
+                        and proto.DOSING_PUMP_MAX_FREQ_MIN <= _freq \
+                        <= proto.DOSING_PUMP_MAX_FREQ_MAX:
+                    out["max_freq"] = int(_freq)
+            except (TypeError, ValueError):
+                pass
+        try:
+            _factor = float(doc.get("pct_factor",
+                                    proto.DOSING_PUMP_PCT_FACTOR_DEF))
+        except (TypeError, ValueError):
+            _factor = proto.DOSING_PUMP_PCT_FACTOR_DEF
+        if proto.DOSING_PUMP_PCT_FACTOR_MIN <= _factor \
+                <= proto.DOSING_PUMP_PCT_FACTOR_MAX:
+            out["pct_factor"] = _factor
         return out
 
     # ---- 路径解析 ----
@@ -2199,6 +2380,13 @@ class Config(object):
             self.dosing["valve"] = self._normalize_dosing_sub(
                 _section(dosing_doc, "valve"), 8)
 
+        # ---- 加药计量泵（dosing_pump 节；2026-12-12）----
+        # 缺节 = 用缺省（路 A·站 9·1000ms·max 10.0）。非法值逐键回缺省
+        # （fail-closed）：max_flow_lpm 严格 0.1~1000.0（0/野值回 10.0）。
+        dp_doc = _section(doc, proto.CFG_SECTION_DOSING_PUMP)
+        if dp_doc:
+            self.dosing_pump = self._normalize_dosing_pump_sub(dp_doc)
+
         # ---- 模拟器保真旋钮（--sim；ttyS4 2026-11-09 实测口径）----
         # 老配置文件没有 sim 节：沿用 __init__ 的实测缺省。需要压联调时长
         # 时在这里把任一档清零（时延单位毫秒；[min,max] 区间随机取值）。
@@ -2620,6 +2808,18 @@ class Config(object):
                         (proto.AUTO_VC_KD, proto.AUTO_VC_KD_DEF))):
                     self.valve_pid[dev] = proto.clamp_valve_pid(
                         dev, _old, base=self.valve_pid.get(dev))
+        # [阀开度→流量自学习 2026-12-10] auto 节 valveLearn：jumpFlow
+        # 可配（逐阀，0.1~100，坏值忽略保留缺省；**旧单值口径**由
+        # normalize_learn_jump 套用到两台，向后兼容），样本表宽松清洗。
+        _learn_doc = auto_doc.get(proto.AUTO_LEARN_KEY)
+        if isinstance(_learn_doc, dict):
+            self.valve_learn["jumpFlow"] = \
+                proto.normalize_learn_jump(_learn_doc)
+            _tables = _learn_doc.get("tables")
+            if isinstance(_tables, dict):
+                for dev in proto.AUTO_VC_DEVICES:
+                    self.valve_learn["tables"][dev] = \
+                        proto.normalize_learn_table(_tables.get(dev))
         # [限速收口] 旧配置里模式转速可能高于新上限 ⇒ 全部夹到上限（GET/
         # 运行期/落盘看到的是同一份有效值）。实例的 stir_rpm 同款夹取
         # （2026-11-26 实例化：instances 自带转速）。
@@ -2853,6 +3053,18 @@ class Config(object):
                     "poll_ms": int(self.dosing_valve_poll_ms),
                 },
             },
+            # [加药计量泵 2026-12-12] 与远端采集配置（dosingPump* 键）及
+            # 设备参数页（0x0125 的 maxFlowLpm/maxFreq）同源；0x0125 写后
+            # 立即 save。
+            proto.CFG_SECTION_DOSING_PUMP: {
+                "enabled": bool(self.enable_dosing_pump),
+                "poll_ms": int(self.dosing_pump_poll_ms),
+                "unit": int(self.dosing_pump_unit),
+                "bus": str(self.dosing_pump_bus),
+                "max_flow_lpm": float(self.dosing_pump_max_flow_lpm),
+                "max_freq": int(self.dosing_pump_max_freq),
+                "pct_factor": float(self.dosing_pump_pct_factor),
+            },
             "storage": {
                 "enabled": self.storage.enabled,
                 "path": self.storage.path,
@@ -2970,6 +3182,19 @@ class Config(object):
                     dev: dict(self.valve_pid.get(dev)
                               or proto.default_valve_pid(dev))
                     for dev in proto.AUTO_VC_DEVICES},
+                # [阀开度→流量自学习 2026-12-10] 两台阀各一张滚动样本表 +
+                # 远端可配的跃迁阈值（逐阀，单位随该阀量纲），落盘重启保留。
+                proto.AUTO_LEARN_KEY: {
+                    "jumpFlow": {
+                        dev: float((self.valve_learn.get("jumpFlow") or {})
+                                   .get(dev, proto.default_learn_jump(dev)))
+                        for dev in proto.AUTO_VC_DEVICES},
+                    "tables": {
+                        dev: [[round(float(o), 3), round(float(f), 4)]
+                              for o, f in self.valve_learn["tables"].get(
+                                  dev, [])]
+                        for dev in proto.AUTO_VC_DEVICES},
+                },
                 # [按钮灯闪烁 2026-11-24] 三盏灯各自亮/灭毫秒。
                 proto.CFG_AUTO_LIGHTS: {
                     key: int(self.auto_lights.get(

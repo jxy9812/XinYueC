@@ -51,15 +51,22 @@
    * （app.py/config.py 同口径）⇒ 上游未落地期间勾它再保存会被丢弃
    * ——已知且可接受。 */
   var DOSING_STIR_PUMP = { id: "dosingStirPump", name: "加药搅拌泵" };
+  /* [计量泵 2026-12-12] autoDevices 三端同源：server/client proto 已在
+   * AUTO_DEVICES 尾部追加 dosingPump；网页端按同款本地兜底合并，
+   * 顺序与三端一致（dosingStirPump 之后）。 */
+  var DOSING_PUMP = { id: "dosingPump", name: "加药计量泵" };
 
-  /** 设备清单合并：registry.autoDevices 末尾补 dosingStirPump（已有则
-   *  不重复）。纯函数，webui_check 抠出来在 node 里直跑。 */
+  /** 设备清单合并：registry.autoDevices 末尾补 dosingStirPump / dosingPump
+   * （已有则不重复，保持三端同序）。纯函数，webui_check 抠出来 node 直跑。 */
   function mergeDosingStirPump(devs) {
     var list = (devs || []).filter(function (d) {
       return d && typeof d.id === "string" && typeof d.name === "string";
     });
-    var has = list.some(function (d) { return d.id === DOSING_STIR_PUMP.id; });
-    return has ? list : list.concat([DOSING_STIR_PUMP]);
+    [DOSING_STIR_PUMP, DOSING_PUMP].forEach(function (extra) {
+      var has = list.some(function (d) { return d.id === extra.id; });
+      if (!has) list = list.concat([extra]);
+    });
+    return list;
   }
 
   var REMOTE_TOC_GROUPS = [
@@ -67,8 +74,47 @@
     ["采集与显示", ["采集配置", "模拟量与显示"]],
     ["运行保护", ["水路保护", "温度与设备保护"]],
     ["数据存储", ["数据存储"]],
-    ["设备参数", ["相机", "变频器参数"]],
+    ["设备参数", ["相机", "变频器参数", "加药流量计参数",
+                  "加药计量泵参数"]],
     ["账户", ["登录策略"]],
+  ];
+
+  /* ---- 远端设置拆 6 页（2026-12-11，对齐桌面 pages_registry）----
+   * [页号契约] 19~24 **追加在末尾、不重排既有 0..18**（页号是操作手册
+   * 契约，与桌面 Python 客户端逐号一致）。
+   * [页 14 保留] 页 14「远端设置」页号与名字不变，行为改成「选择子项」
+   * 菜单页（6 个大卡入口 ⇒ 本表的 6 个页）。
+   * [卡归属] 严格按 REMOTE_TOC_GROUPS 的**导航组即页**（用卡片标题
+   * label 精确匹配，与桌面 settings_toc.REMOTE_GROUPS 同口径）：
+   *   运行控制   运行模式 / 自动运行 / 自动模式配置 / 连接信息
+   *   采集与显示 采集配置 / 模拟量与显示
+   *   运行保护   水路保护 / 温度与设备保护
+   *   设备参数   相机 / 变频器参数 / 加药流量计参数 / 加药计量泵参数
+   *   数据存储   数据存储
+   *   账户       登录策略
+   * [不复制 5793 行] 六页共用**同一份** mountPage(host, ctx, cards, …)：
+   * cards = null 全建（向后兼容），cards = label 数组只建这些卡（守卫见
+   * mountPage 的 want()）。 */
+  var REMOTE_PAGES = [
+    { page: 19, title: "运行控制",
+      subtitle: "服务端运行模式与连接信息",
+      cards: ["运行模式", "自动运行", "自动模式配置", "连接信息"] },
+    { page: 20, title: "采集与显示",
+      subtitle: "采集设备、周期、串口与模拟量显示",
+      cards: ["采集配置", "模拟量与显示"] },
+    { page: 21, title: "运行保护",
+      subtitle: "空管、压差、超温与执行器/掉线保护",
+      cards: ["水路保护", "温度与设备保护"] },
+    { page: 22, title: "设备参数",
+      subtitle: "相机、变频器铭牌、加药流量计标定与计量泵参数",
+      cards: ["相机", "变频器参数", "加药流量计参数",
+              "加药计量泵参数"] },
+    { page: 23, title: "数据存储",
+      subtitle: "落盘开关、周期、容量上限与满额策略",
+      cards: ["数据存储"] },
+    { page: 24, title: "账户",
+      subtitle: "匿名登录、同账并发与会话上限",
+      cards: ["登录策略"] },
   ];
 
   /* [拆卡 2026-12-05] 「模拟量与显示」卡管的 collect 键：该卡单独应用时
@@ -352,6 +398,10 @@
       resetValvesOnEstop: false,
       stirSwitchPolicy: SWITCH_DEF,
       inletSwitchPolicy: SWITCH_DEF,
+      /* [2026-12-13 用户「像搅拌泵一样三选可配」] 加药计量泵/调节阀。 */
+      dosingPumpSwitchPolicy: SWITCH_DEF,
+      dosingValveSwitchPolicy: SWITCH_DEF,
+      dosingStirPumpSwitchPolicy: SWITCH_DEF,
       /* [统计归属 2026-12-01] 缺省按 mode 推导（产水→产水量、
        * 反洗/顺洗→清洗量、其它→不统计），用户可改。 */
       statMode: statModeDef(modeId),
@@ -506,6 +556,21 @@
     if (isp === "carry" || isp === "direct") {
       out.inletSwitchPolicy = isp;
     }
+    var dsp = pick(inst.dosingPumpSwitchPolicy,
+                   inst.dosing_pump_switch_policy);
+    if (dsp === "carry" || dsp === "direct") {
+      out.dosingPumpSwitchPolicy = dsp;
+    }
+    var dvs = pick(inst.dosingValveSwitchPolicy,
+                   inst.dosing_valve_switch_policy);
+    if (dvs === "carry" || dvs === "direct") {
+      out.dosingValveSwitchPolicy = dvs;
+    }
+    var dss = pick(inst.dosingStirPumpSwitchPolicy,
+                   inst.dosing_stir_switch_policy);
+    if (dss === "carry" || dss === "direct") {
+      out.dosingStirPumpSwitchPolicy = dss;
+    }
     /* [统计归属 2026-12-01] 服务端回显 statMode（camelCase；老服务端/组内
        children 可能给 snake_case）。**非法值回 ""**（不是静默回缺省——
        缺省由界面按 mode 推导，别把服务端的错值当成"用户就想要这个"）。 */
@@ -612,6 +677,11 @@
     ["加药调节阀", "dosingValveEnabled", "dosingValvePollMs", DOSING_POLL,
      ["serial", "dosingValveSerialPort", "dosingValveBaudrate",
       "dosingValveUnitId"]],
+    /* [计量泵 2026-12-12] 雷德西浦电磁计量泵（路 A 115200 / 站号 9，
+     * cfg 可改）。键走 proto.CFGK_DOSING_PUMP_*，与三端逐值同步。 */
+    ["加药计量泵", "dosingPumpEnabled", "dosingPumpPollMs", DOSING_POLL,
+     ["serial", "dosingPumpSerialPort", "dosingPumpBaudrate",
+      "dosingPumpUnitId"]],
   ];
   /* [设备掉线保护 2026-12-03] device_guard 节：12 个设备键 × 两复选框。
    * 键名（协议稳定 id）与显示名 = server_py / client_py 的
@@ -635,6 +705,7 @@
     ["smart", "进水调节阀"],
     ["dosing_flow", "加药流量计"],
     ["dosing_valve", "加药调节阀"],
+    ["dosing_pump", "加药计量泵"],
   ];
   var DG_STOP_KEY = "stop";
   var DG_BLOCK_KEY = "block";
@@ -683,14 +754,56 @@
 
   var activeUnmount = null;
 
+  /* [拆 6 页 2026-12-11] 页 14「远端设置」保留页号与名字，行为改成
+   * 「选择子项」菜单页（与页 12「设置」同款 SubMenuPage）：6 个大卡入口
+   * ⇒ 19~24。条目来自 /api/pages 的 subMenus["14"]（后端
+   * api.py 的 SUBMENU_ENTRIES 是唯一事实源，前端不硬编码页名/页号）。
+   * [cards=null 的旧形态不再挂从这里] 单页形态仍由 mountPage(host,ctx)
+   * 支持（cards 省略 = 全建），但页 14 现在只做菜单。 */
   HSF.router.register(14, {
     title: "远端设置",
     topics: [],
-    mount: function (host, ctx) { mountPage(host, ctx); },
-    unmount: function () {
-      if (activeUnmount) { activeUnmount(); activeUnmount = null; }
+    mount: function (host, ctx) {
+      var raw = (HSF.registry.subMenus && HSF.registry.subMenus["14"]) || [];
+      var entries = raw.length
+        ? raw.map(function (e) { return { name: e.name, page: e.page }; })
+        /* [页表未下发兜底] /api/pages 失败时 registry 可能为空 —— 用
+         * REMOTE_PAGES 兜（页名/页号是同一份契约，不编造）。 */
+        : REMOTE_PAGES.map(function (p) {
+            return { name: p.title, page: p.page };
+          });
+      var mod = HSF.buildMenuPage({
+        title: "远端设置", subtitle: "选择子项",
+        entries: entries, main: false,
+      });
+      mod.mount(host, ctx);
     },
   });
+
+  /* [拆 6 页 2026-12-11] 19~24：六页共用同一份 mountPage（只按 cards 选卡，
+   * 不复制实现）。页名/副标题与桌面 pages_registry 的 PAGE_TITLE /
+   * PAGE_SUBTITLE 逐字一致。
+   * [为什么逐条 register 而不是 REMOTE_PAGES.forEach] 每页一条注册是
+   * 路由契约的**显式清单**（看这段就知道网页端到底注册了哪 6 页，
+   * 不用跟着循环体推理）；页号/标题仍从 REMOTE_PAGES 取单源。 */
+  function remotePageModule(spec) {
+    return {
+      title: spec.title,
+      topics: [],
+      mount: function (host, ctx) {
+        mountPage(host, ctx, spec.cards, spec.title, spec.subtitle);
+      },
+      unmount: function () {
+        if (activeUnmount) { activeUnmount(); activeUnmount = null; }
+      },
+    };
+  }
+  HSF.router.register(19, remotePageModule(REMOTE_PAGES[0]));
+  HSF.router.register(20, remotePageModule(REMOTE_PAGES[1]));
+  HSF.router.register(21, remotePageModule(REMOTE_PAGES[2]));
+  HSF.router.register(22, remotePageModule(REMOTE_PAGES[3]));
+  HSF.router.register(23, remotePageModule(REMOTE_PAGES[4]));
+  HSF.router.register(24, remotePageModule(REMOTE_PAGES[5]));
 
   /* ==================== 小工具 ==================== */
   /** 实测一段文字的像素宽（探针 span，同字体）——不写死像素。 */
@@ -785,7 +898,11 @@
     if (need > cur) sel.style.minWidth = need + "px";
   }
 
+  /* [拆 6 页 2026-12-11] 控件/节点可能因「本页不建这张卡」而不存在
+   * （mountPage 的 want() 守卫）⇒ 两个通用写入口对 null 静默跳过，
+   * 共享代码（refreshBeat / populate / sync*）不必逐处判空。 */
   function setText(node, text) {
+    if (!node) return;
     text = String(text == null ? "" : text);
     if (node.textContent !== text) node.textContent = text;
   }
@@ -870,6 +987,7 @@
     return { cb: cb, row: row };
   }
   function setEnabled(el, on) {
+    if (!el) return;               /* [拆 6 页] 本页没建的卡不带控件 */
     if (el.disabled !== !on) el.disabled = !on;
   }
   function caption(text) { return HSF.el("div.caption", { text: text }); }
@@ -967,8 +1085,16 @@
     return text;
   }
 
-  /* ==================== 页面 ==================== */
-  function mountPage(host, ctx) {
+  /* ==================== 页面 ====================
+   * [拆 6 页 2026-12-11] cards = null ⇒ 全建（向后兼容：页 14 单页形态/
+   * 既有调用）；cards = label 数组 ⇒ 只把列出的卡挂到本页（其余卡元素
+   * 不构造，tocItems 同步过滤）。六页共用这一份 mountPage——
+   * 不许复制 6 份。 */
+  function mountPage(host, ctx, cards, pageTitle, pageSubtitle) {
+    var wantAll = !cards;
+    function want(label) {
+      return wantAll || cards.indexOf(label) >= 0;
+    }
     var store = HSF.store;
     var app = HSF.app;
     var PERM = app.PERM;
@@ -1027,6 +1153,7 @@
               "手动模式允许管理员远程操作。"),
       HSF.el("div.form-row", null, [btnManual, btnAuto]),
     ]);
+    if (!want("运行模式")) cardMode = null;
 
     /* ---- 卡 2：自动运行（与模式切换**分开**） ---- */
     var autoLabel = HSF.el("div.auto-big.dim", { text: "--" });
@@ -1039,6 +1166,7 @@
               "「启动自动运行」。服务端重启后控制器一律为停止状态。"),
       HSF.el("div.form-row", null, [btnAutoStart, btnAutoStop]),
     ]);
+    if (!want("自动运行")) cardAutoRun = null;
 
     /* ---- 卡 3：自动模式配置 + 自动循环（一次提交） ---- */
     /* [加药搅拌泵 2026-12-07] 设备清单经 mergeDosingStirPump 合并（模块
@@ -1108,23 +1236,25 @@
     cfgControls.push(btnAutoApply);       /* 无管理权限随整卡置灰（参考同款） */
     autoCardBody.push(HSF.el("div.form-row", null, [btnAutoApply]));
     var cardAutoCfg = HSF.el("div.card", null, autoCardBody);
+    if (!want("自动模式配置")) cardAutoCfg = null;
 
     /* ---- 卡 4：连接信息 ---- */
     var connLabel = HSF.el("div", { text: "--" });
     var cardConn = HSF.el("div.card", null, [
       HSF.el("div.card-title", { text: "连接信息" }), connLabel]);
+    if (!want("连接信息")) cardConn = null;
 
     /* ---- 卡 5：采集配置 ---- */
     /* [串口设置区 2026-12-07] 5 列模板（原 6 列的「波特率/端口」列随逐行
      * 波特率一起取消）：设备/采集/周期/串口|IP/站号|端口。
      * theme.css 的 .cfg-grid 仍是六列共享模板（变频器参数表等还在用）⇒
-     * 采集卡这里用内联样式覆写列模板（内联优先级高于样式表，窄屏只覆写
-     * template 一项——列宽/间距/站号整列隐藏的媒体查询规则不受影响）。
-     * 第 5 列窄屏仍走 .unit-input/.unit-head 的既有整列隐藏规则。 */
-    var grid = HSF.el("div.cfg-grid", { style: {
-      gridTemplateColumns: "minmax(6.5rem, auto) auto auto " +
-                           "minmax(7rem, 11rem) minmax(3.6rem, 5rem)",
-    } });
+     * 采集卡用 .collect-grid 类覆写列模板。
+     * [2026-12-14 手机档错排实锅] 原来用**内联 style** 覆写 template ——
+     * 内联优先级高于样式表 ⇒ ≤700px 断点的窄模板（4 列 + 隐藏站号列）
+     * 对本表**失效**，5 列宽模板挤进 ~400px 手机视口 ⇒ grid 自动折到
+     * 隐式行，标签/复选框/周期/串口全部错排（用户手机截图即此）。
+     * 改为类模板后，宽屏 5 列与窄屏断点都由 theme.css 单源接管。 */
+    var grid = HSF.el("div.cfg-grid.collect-grid");
     grid.appendChild(HSF.el("span.cfg-head", { text: "设备" }));
     grid.appendChild(HSF.el("span.cfg-head", { text: "采集" }));
     grid.appendChild(HSF.el("span.cfg-head", { text: "周期" }));
@@ -1139,7 +1269,11 @@
       /* [加药两行 2026-12-03] 行定义可带独立周期范围（def[3]）——
        * 加药两行 200~60000，其余沿用 POLL 50~60000。 */
       var rng = def[3] || POLL;
-      grid.appendChild(HSF.el("span", { text: def[0] }));
+      /* [2026-12-14 板端标签叠印] 设备标签加 .cfg-name：theme.css 里
+       * nowrap + 显式行高 —— 板端 chromium 在列宽临界时换行 + 行高异常
+       * 曾把「加药计量泵」几行字叠印在一起（本机各宽度不复现，属板端
+       * 字体/布局环境差异）；nowrap 后列宽 auto 上限自动扩列，不裁字。 */
+      grid.appendChild(HSF.el("span.cfg-name", { text: def[0] }));
       var cb = HSF.el("input.check", { type: "checkbox" });
       grid.appendChild(cb);
       var spin = numInput(rng.min, rng.max, 50, 200, true);
@@ -1932,7 +2066,10 @@
       HSF.el("span.lbl", { text: PRESS1_LABEL }), press1Grad.cb,
       HSF.el("span.lbl", { text: PRESS2_LABEL }), press2Grad.cb,
     ]);
-    var cardCollect = HSF.el("div.card", null, [
+    /* [2026-12-14 实机小屏显示不全] 采集表 5 列最小 ~520px，两列布局的
+     * 窄列装不下 ⇒ 采集卡自身横向滚动兜底（内容可达，触摸可滑），配合
+     * 下方 TWO_COL_MIN 上调（窄右区直接回单列全宽）。 */
+    var cardCollect = HSF.el("div.card", { style: { overflowX: "auto" } }, [
       HSF.el("div.card-title", { text: "采集配置" }),
       /* [串口设置区 2026-12-07] 小节在卡顶（口名只读 + 每口一个波特率
        * 下拉）；老服务端没枚举 serialPorts ⇒ 整节隐藏（行内波特率走
@@ -1947,6 +2084,7 @@
               "「已停用」。改开关立即生效，改周期下一拍生效。"),
       HSF.el("div.form-row", null, [btnCollectRefresh, btnCollectApply]),
     ]);
+    if (!want("采集配置")) cardCollect = null;
     /* [拆卡 2026-12-05] 压差来源 / 模拟量通道量程 / 显示渐变独立成卡：
      * 它们不是"采集哪些设备、多快采"，混在采集卡里位置不合理。 */
     var cardAnalog = HSF.el("div.card", null, [
@@ -1970,6 +2108,7 @@
               "下限必须小于上限。"),
       HSF.el("div.form-row", null, [btnAnalogRefresh, btnAnalogApply]),
     ]);
+    if (!want("模拟量与显示")) cardAnalog = null;
 
     /* ---- 卡 6：数据存储 ---- */
     var stEnable = checkRow("启用落盘", true);
@@ -2030,6 +2169,7 @@
       usageBar, usageLabel, dbPathLabel,
       HSF.el("div.form-row", null, [btnStorageSave]),
     ]);
+    if (!want("数据存储")) cardStorage = null;
     function syncPolicyUi() {
       var key = stPolicy.value || "ring";
       setText(stPolicyHint, STORAGE_POLICY_HINTS[key] || "");
@@ -2207,6 +2347,7 @@
       press2HighStop.row,
       HSF.el("div.form-row", null, [btnWaterApply]),
     ]);
+    if (!want("水路保护")) cardProtect = null;
 
     var cardDevice = HSF.el("div.card", null, [
       HSF.el("div.card-title", { text: "温度与设备保护" }),
@@ -2240,6 +2381,7 @@
       svFaultStop.row,
       HSF.el("div.form-row", null, [btnDeviceApply]),
     ]);
+    if (!want("温度与设备保护")) cardDevice = null;
 
     /* ---- 卡 6-3：相机（2026-11-19·对齐桌面客户端）----
      * 服务端自己去拉相机的 RTSP、解码、抽帧；客户端在「相机」页看画面。
@@ -2353,6 +2495,7 @@
         HSF.el("span.lbl", { text: "本端解码" }), camHw]),
       HSF.el("div.form-row", null, [btnCamApply, camState]),
     ]);
+    if (!want("相机")) cardCamera = null;
 
     /* ---- 卡 7：变频器参数（0x011B 读真实值/写/回读刷新）----
      * 显示值一律是**服务端从驱动器回读**的工程值（应答 params[].value）——
@@ -2379,6 +2522,105 @@
       vfdStatus,
       HSF.el("div.form-row", null, [btnVfdRefresh, btnVfdApply]),
     ]);
+    if (!want("变频器参数")) cardVfdParams = null;
+
+    /* ---- 卡：加药流量计参数（0x0122 写 K24 寄存器 / 485 校时；2026-12-13
+     * 三端补齐）---- 单价/单位/系数/校正脉冲/时间单位逐项发一条 op
+     * （服务端逐项 fail-closed）；「485 校时」把服务端当前时间写进表内；
+     * 清总累计是**危险操作**（前端二次确认）。写=PERM_DEVICE_CONTROL
+     * （操作者及以上，与桌面/服务端同闸；服务端终审）。 */
+    var dfpPrice = fixedInput(0, 655.35, 0, 2);
+    dfpPrice.title = "寄存器 0x0011（/100）；写后回读确认";
+    var dfpUnit = selectEl(
+      [[1, "夸脱 QTS"], [2, "品脱 PTS"], [3, "升 L"], [4, "加仑 GAL"],
+       [5, "压强 PA"], [6, "立方米 m³"], [7, "千克 KG"]],
+      "寄存器 0x0012 单位码；写后回读确认", "K24 单位");
+    var dfpCoeff = fixedInput(0.001, 65.535, 1, 3);
+    dfpCoeff.title = "寄存器 0x0013（/1000）；1000=1.000 不修正";
+    var dfpPulse = numInput(0, 65535, 1, 0);
+    dfpPulse.title = "寄存器 0x0014 校正脉冲数；写后回读确认";
+    var dfpTunit = selectEl([[0, "分钟"], [1, "小时"]],
+      "寄存器 0x0019；平均流速/时间戳的时间单位", "K24 时间单位");
+    var dfpState = caption("加药流量计：--");
+    var dfpStatus = caption("尚未读取（进页会自动拉一次快照）");
+    var btnDfpRefresh = HSF.el("button.btn",
+                               { type: "button", text: "回读当前参数" });
+    var btnDfpApply = HSF.el("button.btn",
+                             { type: "button", text: "应用参数（需操作者及以上）" });
+    var btnDfpSync = HSF.el("button.btn",
+                            { type: "button", text: "485 校时（需操作者及以上）" });
+    var btnDfpClear = HSF.el("button.btn",
+                             { type: "button", text: "清总累计（危险）" });
+    var cardDosingFlowParams = HSF.el("div.card", null, [
+      HSF.el("div.card-title", { text: "加药流量计参数" }),
+      caption("单价/单位/系数/校正脉冲/时间单位写仪表寄存器（写后自动回" +
+              "读，显示的始终是回读值）；「485 校时」把服务端当前时间写" +
+              "进流量计。清总累计会抹掉表内总累计读数（不可恢复）。"),
+      dfpState,
+      HSF.el("div.form-row", null, [
+        HSF.el("span.lbl", { text: "单价" }), dfpPrice,
+        HSF.el("span.caption", { text: "元" })]),
+      HSF.el("div.form-row", null, [
+        HSF.el("span.lbl", { text: "单位" }), dfpUnit]),
+      HSF.el("div.form-row", null, [
+        HSF.el("span.lbl", { text: "系数" }), dfpCoeff]),
+      HSF.el("div.form-row", null, [
+        HSF.el("span.lbl", { text: "校正脉冲" }), dfpPulse]),
+      HSF.el("div.form-row", null, [
+        HSF.el("span.lbl", { text: "时间单位" }), dfpTunit]),
+      dfpStatus,
+      HSF.el("div.form-row", null,
+             [btnDfpRefresh, btnDfpApply, btnDfpSync]),
+      HSF.el("div.form-row", null, [btnDfpClear]),
+    ]);
+    if (!want("加药流量计参数")) cardDosingFlowParams = null;
+
+    /* ---- 卡：加药计量泵参数（0x0124 快照 / 0x0125 写；2026-12-12）----
+     * maxFlowLpm / maxFreq 是服务端配置（不是泵寄存器，FC06 改不到），自动
+     * 模式按 flowSet / maxFlowLpm × maxFreq 公式给泵频率（服务端算，界面
+     * 只显示）。
+     * [回读不撒谎] 进页自动拉一次快照（dppFetched 闸），显示值取应答键面。 */
+    var dppMaxFlow = HSF.el("input.ctrl", {
+      type: "number", min: "0.1", max: "1000", step: "0.1", value: "10" });
+    dppMaxFlow.title = "最大流量 L/min（服务端配置，0.1~1000）";
+    /* [最大频率 2026-12-14] 满标频率原始值（int 1~180，缺省 180；
+     * 180=固件实测满量程，受控写 200 被固件钳到 180）。 */
+    var dppMaxFreq = HSF.el("input.ctrl", {
+      type: "number", min: "1", max: "180", step: "1", value: "180" });
+    dppMaxFreq.title = "满标频率原始值（1~180，缺省 180）";
+    /* [百分比换算系数 2026-12-14] 厂家说 200=100% 未必准 ⇒ 系数修正
+     * 设备原始码↔百分比换算（缺省 1.0=老口径）。 */
+    var dppPctFactor = HSF.el("input.ctrl", {
+      type: "number", min: "0.1", max: "10", step: "0.1", value: "1" });
+    dppPctFactor.title = "百分比换算系数（0.1~10，缺省 1.0）";
+    var dppState = caption("加药计量泵：--");
+    var dppStatus = caption("尚未读取（进页会自动拉一次快照）");
+    var btnDppRefresh = HSF.el("button.btn",
+                               { type: "button", text: "回读当前参数" });
+    var btnDppApply = HSF.el("button.btn",
+                             { type: "button", text: "应用参数（需管理员）" });
+    /* [2026-12-12 权限闸] 输入框 + 应用 + 回读钮全部随管理权限置灰
+     * （对齐桌面 A6vc6z 全页只读审计口径，不漏新增控件）。 */
+    cfgControls.push(dppMaxFlow, dppPctFactor, dppMaxFreq,
+                     btnDppApply, btnDppRefresh);
+    var cardDosingPumpParams = HSF.el("div.card", null, [
+      HSF.el("div.card-title", { text: "加药计量泵参数" }),
+      caption("最大流量与最大频率（原始值，缺省 180）是服务端配置，写后" +
+              "落盘；自动模式按 flowSet / 最大流量 × 最大频率 的公式给泵" +
+              "频率。在线状态来自设备采集，改动需管理员。"),
+      dppState,
+      HSF.el("div.form-row", null, [
+        HSF.el("span.lbl", { text: "最大流量" }), dppMaxFlow,
+        HSF.el("span.caption", { text: "L/min" })]),
+      HSF.el("div.form-row", null, [
+        HSF.el("span.lbl", { text: "最大频率" }), dppMaxFreq]),
+      HSF.el("div.form-row", null, [
+        HSF.el("span.lbl", { text: "换算系数" }), dppPctFactor,
+        HSF.el("span.caption", { text: "缺省 1.0" })]),
+      dppStatus,
+      HSF.el("div.form-row", null, [btnDppRefresh, btnDppApply]),
+    ]);
+    if (!want("加药计量泵参数")) cardDosingPumpParams = null;
 
     /* ---- 卡 8：登录策略 ---- */
     var loginAnon = checkRow("允许匿名登录（只读）", false);
@@ -2400,6 +2642,7 @@
               "已在线会话不受影响（关闭同账并发不会踢人）。"),
       HSF.el("div.form-row", null, [btnLoginSave]),
     ]);
+    if (!want("登录策略")) cardLogin = null;
 
     /* ==================== 页内导航（TOC）+ 宽屏两列 ====================
      * [2026-11-22 用户口径] PC 横屏此前只有 980px 上限（1600×900 下右侧
@@ -2427,8 +2670,16 @@
       { label: "数据存储", card: cardStorage },
       { label: "相机", card: cardCamera },
       { label: "变频器参数", card: cardVfdParams },
+      { label: "加药流量计参数", card: cardDosingFlowParams },
+      { label: "加药计量泵参数", card: cardDosingPumpParams },
       { label: "登录策略", card: cardLogin },
     ];
+    /* [拆 6 页 2026-12-11] 只留本页要建的卡（**不出现 card:null 的条目**：
+     * 空条目会让页内目录出现点不动的条目、scrollspy 拿 null 去量高度）。
+     * cards=null ⇒ 12 条全留（页 14 单页形态 / 旧调用逐字不变）。 */
+    tocItems = tocItems.filter(function (it) {
+      return it.card && (wantAll || want(it.label));
+    });
 
     var colLeft = HSF.el("div.settings-col");
     var colRight = HSF.el("div.settings-col");
@@ -2437,12 +2688,39 @@
 
     /* [2026-11-30 二级折叠目录] 平铺目录改「一级分组按钮（展开/收起，
      * 默认全收起）+ 二级卡片按钮（点击定位）」；工厂在 settings_toc.js
-     * （与页 13 本地设置共用一份）。tocGo/tocItems 逻辑原样保留。 */
+     * （与页 13 本地设置共用一份）。tocGo/tocItems 逻辑原样保留。
+     * [拆 6 页 2026-12-11] 页内目录的组按**本页实际留着的卡**过滤
+     * （REMOTE_TOC_GROUPS 是六组全集；本页只有 1~4 张卡）：
+     *   · 只剩一组 ⇒ 二级按钮**平铺**（组名仍作一级标题语义，但不再
+     *     要求先展开——单组折叠等于整列空白，用户要的是"导航看得见"）；
+     *   · 多组 ⇒ 照工厂的折叠原样。
+     * 组名与组内 label 一个都不删（labels 仍按精确匹配）。 */
+    var tocGroups = REMOTE_TOC_GROUPS.map(function (g) {
+      var kept = g[1].filter(function (label) {
+        return tocItems.some(function (it) { return it.label === label; });
+      });
+      return [g[0], kept];
+    }).filter(function (g) { return g[1].length > 0; });
+
+    /* [单组平铺 2026-12-11] 拆页后本页只剩一个导航组（19：运行控制 4 张 /
+     * 20：采集与显示 2 张 / 21：运行保护 2 张 / 22：设备参数 2 张 /
+     * 23·24：各 1 张）⇒ 「组名 + 先展开」在这一页没有分组信息量，只让
+     * 用户多点一次。改用工厂的 **flatSingle** 选项：不渲染组按钮，直接
+     * 平铺该组每张卡；卡片按钮走**完整的**二级/三级逻辑（卡名 + 三级小节
+     * 箭头）——与桌面端 SettingsToc 的单组平铺逐项同口径。
+     *
+     * [为什么不能「每卡一组」] 那条路让每张卡自成一组的直达按钮（工厂
+     * 「组名==卡名 ⇒ 直达」规则），该分支在扫描小节**之前 return** ⇒
+     * 卡按钮没有 toc-arrow、没有三级容器，自动模式配置卡的 9 个小节整片
+     * 丢失（真浏览器实测：页 19 只出 4 个直达）。 */
+    var flatSingle = (tocGroups.length === 1);
+
     var toc = HSF.buildSettingsToc({
       cards: tocItems.map(function (it) {
         return { label: it.label, card: it.card };
       }),
-      groups: REMOTE_TOC_GROUPS,
+      groups: tocGroups,
+      flatSingle: flatSingle,
       host: host,
       minWidth: 1100,
       onJump: function (card, idx) { tocGo(idx); },
@@ -2451,9 +2729,10 @@
 
     var page = HSF.el("div.settings-page.settings-page--toc", null, [
       HSF.el("div.settings-head", null, [
-        HSF.el("span.page-head-title", { text: "远端设置" }),
-        HSF.el("span.page-head-sub.caption",
-               { text: "服务端运行模式与连接信息" }),
+        HSF.el("span.page-head-title", { text: pageTitle || "远端设置" }),
+        HSF.el("span.page-head-sub.caption", {
+          text: pageSubtitle || "服务端运行模式与连接信息",
+        }),
       ]),
       tocRoot, cardsWrap,
     ]);
@@ -2469,7 +2748,11 @@
      * 平滑滚动窗口内抑制滚动重算（否则会一路闪过高亮）。 */
     var SCROLL_OFFSET = 10;
     var wideMq = window.matchMedia("(min-width: 1100px)");
-    var TWO_COL_MIN = 880;        /* 两列各 ≈435px（卡内 ≈410px）；再窄
+    /* [2026-12-14 实机小屏显示不全] 880 → 1160：板端 1356 触摸屏右区
+     * ≈950px，旧阈值走两列各 ≈470px，采集表（5 列最小 ~520px）被裁
+     * （「串口/IP」截断、站号列不可见）。1160 ⇒ 窄右区回单列全宽；
+     * 1920 宽屏右区 ≈1560 仍两列各 ≈775，不受影响。 */
+    var TWO_COL_MIN = 1160;       /* 两列各 ≈575px（卡内 ≈550px）；再窄
                                      「采集配置」的 cfg-grid（最小 ≈394px）
                                      会横向溢出 ⇒ 回落单列 */
     var lastWrapW = 0;
@@ -2785,7 +3068,11 @@
         }
         mode.addEventListener("change", syncRows);
         syncRows();
-        root.appendChild(HSF.el("div.sec-title", { text: nm }));
+        /* [2026-12-14 用户「导航树里这些阀子项不用显示」] 调节阀子标题
+         * 用 .valve-sub-title（样式同 .sec-title）而不是 .sec-title ——
+         * settings_toc.js 只扫描 .sec-title/.press-cfg-dev-title 生成
+         * 页内目录，换类后这些"进水/加药调节阀"子项不再挤进导航树。 */
+        root.appendChild(HSF.el("div.valve-sub-title", { text: nm }));
         root.appendChild(modeRow);
         root.appendChild(flowRow);
         controls.push(mode, openp, flow);
@@ -2865,6 +3152,30 @@
         ]));
         inner.appendChild(hintRow);
       });
+      /* [流量闭环自学习 2026-12-10 用户「阈值可以在远端设置」] 只暴露
+       * 跃迁阈值；学习表是服务端产物（GET 回显样本数，只读）。
+       * [逐阀 2026-12-10 用户「这个跃迁值是进水流量吧，那加药呢」] 两台
+       * 阀量纲不同（进水 m³/h / 加药 L/min）⇒ 阈值逐阀一份、各带单位。 */
+      var learnJumps = {};
+      var learnRow = HSF.el("div", null, null);
+      [["inletValve", "进水调节阀", "m³/h", 1.0],
+       ["dosingValve", "加药调节阀", "L/min", 0.3]].forEach(function (sp) {
+        var rid = sp[0];
+        var j = fixedInput(0.1, 100, sp[3], 2, false);
+        j.title = "闭环设定与实测流量偏差超过该值才用自学习预测值跃迁" +
+          "（0.1~100 " + sp[2] + "，缺省 " + sp[3].toFixed(2) +
+          "）；范围内偏差仍由 PID 逐拍调整";
+        learnJumps[rid] = j;
+        controls.push(j);
+        cfgControls.push(j);   /* 无管理权限随整卡置灰 */
+        learnRow.appendChild(HSF.el("div.form-row", null, [
+          HSF.el("span.lbl", { text: sp[1] + " 跃迁阈值" }),
+          HSF.el("span.spin-unit", null, [j,
+            HSF.el("span.spin-suffix", { text: " " + sp[2] })]),
+        ]));
+      });
+      var learnHint = HSF.el("span.caption", { text: "" });
+      learnRow.appendChild(HSF.el("div.form-row", null, [learnHint]));
       return {
         root: HSF.el("div", null, [
           HSF.el("div.sec-title", { text: "调节阀 PID（全局）" }),
@@ -2872,9 +3183,16 @@
                   "循环实例共用；模式块与循环实例只选控制方式、固定开度" +
                   "与流量设定。改完按卡底「应用自动配置」保存。"),
           inner,
+          HSF.el("div.sec-title", { text: "流量闭环自学习" }),
+          caption("服务端运行期自动学习「阀门开度 → 流量」对照表（每台" +
+                  "调节阀一本，随运行时间滚动更新）。偏差超过跃迁阈值时" +
+                  "直接跳到查表预测开度，再由 PID 细调。"),
+          learnRow,
         ]),
         pid: pid,
         controls: controls,
+        jumps: learnJumps,
+        learnHint: learnHint,
       };
     }
 
@@ -3282,6 +3600,21 @@
         "切到本实例时，进水泵在阀门切换期间怎么处理", "进水泵换相策略");
       inletSwitch.value = inst.inletSwitchPolicy === "carry" ? "carry"
         : (inst.inletSwitchPolicy === "direct" ? "direct" : SWITCH_DEF);
+      /* [2026-12-13 用户「像搅拌泵一样三选可配」] 加药计量泵/加药调节阀。 */
+      var dpSwitch = selectEl(SWITCH_POLICIES,
+        "切到本实例时，加药计量泵在阀门切换期间怎么处理", "加药泵换相策略");
+      dpSwitch.value = inst.dosingPumpSwitchPolicy === "carry" ? "carry"
+        : (inst.dosingPumpSwitchPolicy === "direct" ? "direct" : SWITCH_DEF);
+      var dvSwitch = selectEl(SWITCH_POLICIES,
+        "切到本实例时，加药调节阀在阀门切换期间怎么处理", "加药阀换相策略");
+      dvSwitch.value = inst.dosingValveSwitchPolicy === "carry" ? "carry"
+        : (inst.dosingValveSwitchPolicy === "direct" ? "direct" : SWITCH_DEF);
+      var dspSwitch = selectEl(SWITCH_POLICIES,
+        "切到本实例时，加药搅拌泵在阀门切换期间怎么处理", "加药搅拌泵换相策略");
+      dspSwitch.value = inst.dosingStirPumpSwitchPolicy === "carry"
+        ? "carry"
+        : (inst.dosingStirPumpSwitchPolicy === "direct" ? "direct"
+          : SWITCH_DEF);
       /* [统计归属 2026-12-01] 本实例运行期间的水量计入产水量/清洗量，或者
        * 不统计。服务端按它累加流量计帧的 produceTotal/cleanTotal，并落到
        * 历史表的「产水量(m³)/清洗量(m³)」两列。
@@ -3362,7 +3695,10 @@
         HSF.el("div.form-row", null, [
           HSF.el("span.lbl", { text: "换相策略" }),
           HSF.el("span.lbl", { text: "搅拌泵" }), stirSwitch,
-          HSF.el("span.lbl", { text: "进水泵" }), inletSwitch]),
+          HSF.el("span.lbl", { text: "进水泵" }), inletSwitch,
+          HSF.el("span.lbl", { text: "加药泵" }), dpSwitch,
+          HSF.el("span.lbl", { text: "加药阀" }), dvSwitch,
+          HSF.el("span.lbl", { text: "加药搅拌泵" }), dspSwitch]),
         HSF.el("div.form-row", null, [
           HSF.el("span.lbl", { text: "统计归属" }), statMode,
           HSF.el("span.caption", { text: "该实例运行期间的水量计入流量计的" +
@@ -3398,6 +3734,7 @@
         rpm: rpm, reverse: reverse, accel: accel,
         rstStop: rstStop.cb, rstEstop: rstEstop.cb,
         stirSwitch: stirSwitch, inletSwitch: inletSwitch,
+        dpSwitch: dpSwitch, dvSwitch: dvSwitch, dspSwitch: dspSwitch,
         /* [统计归属 2026-12-01] 行对象引用（载荷/摘要都读它，别另存值——
          * 值会与控件漂开）。 */
         statMode: statMode,
@@ -4017,6 +4354,10 @@
           resetValvesOnEstop: !!row.rstEstop.checked,
           stirSwitchPolicy: row.stirSwitch.value || SWITCH_DEF,
           inletSwitchPolicy: row.inletSwitch.value || SWITCH_DEF,
+          /* [2026-12-13] 加药计量泵/加药调节阀换相策略。 */
+          dosingPumpSwitchPolicy: row.dpSwitch.value || SWITCH_DEF,
+          dosingValveSwitchPolicy: row.dvSwitch.value || SWITCH_DEF,
+          dosingStirPumpSwitchPolicy: row.dspSwitch.value || SWITCH_DEF,
           /* [统计归属 2026-12-01] produce/clean/none（下拉只有三值；缺省
              按 mode 推导，见 statModeDef）⇒ 提交面永远合法。 */
           statMode: row.statMode.value,
@@ -4324,11 +4665,23 @@
           kd: isNaN(kd) ? 0 : Math.max(0, Math.min(1000, kd)),
         };
       });
+      /* [流量闭环自学习 2026-12-10] 只发跃迁阈值（逐阀），**不带 tables**
+         ——表是服务端学习产物，客户端回写会覆盖服务端最新学习值
+         （服务端对缺 tables 保持原表不动）。 */
+      var jumpOut = {};
+      ["inletValve", "dosingValve"].forEach(function (rid) {
+        var w = globalPidEd && globalPidEd.jumps
+          ? globalPidEd.jumps[rid] : null;
+        var v = w ? parseFloat(w.value) : NaN;
+        jumpOut[rid] = isNaN(v) ? 1.0 : Math.max(0.1, Math.min(100, v));
+      });
+      var learnOut = { jumpFlow: jumpOut };
       return {
         modes: sendModes,
         cycle: autoCycleValues(),
         lights: lights,
         valvePid: pidOut,
+        valveLearn: learnOut,
         /* [2026-11-25] 搅拌最高转速（auto 节顶层）。 */
         stirMaxRpm: stirMax
           ? clampInt(stirMax, STIRMAX.def, STIRMAX.min, STIRMAX.max)
@@ -4517,6 +4870,13 @@
         if (dvRow) {
           values.dosingValveEnabled = !!dvRow[1].checked;
           values.dosingValvePollMs = clampCollectPoll("dosingValvePollMs",
+            DOSING_POLL);
+        }
+        /* [计量泵 2026-12-12] 同门下发（新 CFGK_DOSING_PUMP_*）。 */
+        var dpRow = collectRowByName("dosingPumpEnabled");
+        if (dpRow) {
+          values.dosingPumpEnabled = !!dpRow[1].checked;
+          values.dosingPumpPollMs = clampCollectPoll("dosingPumpPollMs",
             DOSING_POLL);
         }
       }
@@ -4799,6 +5159,13 @@
     btnLoginSave.addEventListener("click", applyLogin);
     btnVfdRefresh.addEventListener("click", function () { fetchVfdParams(false); });
     btnVfdApply.addEventListener("click", applyVfdParams);
+    btnDppRefresh.addEventListener("click", function () { fetchDppParams(false); });
+    btnDppApply.addEventListener("click", applyDppParams);
+    /* [K24 参数 2026-12-13] 回读/逐项应用/校时/清累计（清累计二次确认）。 */
+    btnDfpRefresh.addEventListener("click", function () { fetchDfpParams(false); });
+    btnDfpApply.addEventListener("click", applyDfpParams);
+    btnDfpSync.addEventListener("click", syncDfpTime);
+    btnDfpClear.addEventListener("click", clearDfpTotal);
 
     /* ==================== 回显（局部应答只刷新自己那一节） ==================== */
     function populate(doc) {
@@ -4866,17 +5233,22 @@
         if (collect.dosingFlowEnabled !== undefined ||
             collect.dosingFlowPollMs !== undefined ||
             collect.dosingValveEnabled !== undefined ||
-            collect.dosingValvePollMs !== undefined) {
+            collect.dosingValvePollMs !== undefined ||
+            /* [计量泵 2026-12-12] 同门：缺键 = 老服务端 ⇒ 不随发。 */
+            collect.dosingPumpEnabled !== undefined ||
+            collect.dosingPumpPollMs !== undefined) {
           dosingSeen = true;
         }
         [collectRowByName("dosingFlowEnabled"),
-         collectRowByName("dosingValveEnabled")].forEach(function (row) {
+         collectRowByName("dosingValveEnabled"),
+         collectRowByName("dosingPumpEnabled")].forEach(function (row) {
           if (!row) return;
           var en = collect[row[0]];
           if (en !== undefined) row[1].checked = !!en;
         });
         [collectRowByName("dosingFlowPollMs"),
-         collectRowByName("dosingValvePollMs")].forEach(function (row) {
+         collectRowByName("dosingValvePollMs"),
+         collectRowByName("dosingPumpPollMs")].forEach(function (row) {
           if (!row) return;
           var ms = collect[row[2]];
           if (ms === undefined) return;
@@ -5287,6 +5659,41 @@
             });
         });
       }
+      /* [流量闭环自学习 2026-12-10] 应答带 valveLearn 才铺跃迁阈值（缺键
+         保持现值，A4 纪律）；tables 不铺控件，只把样本数写进提示
+         （让现场看得出表在长）。 */
+      if (globalPidEd && auto.valveLearn
+          && typeof auto.valveLearn === "object") {
+        var jv = auto.valveLearn.jumpFlow;
+        if (jv && typeof jv === "object" && globalPidEd.jumps) {
+          ["inletValve", "dosingValve"].forEach(function (rid) {
+            var w = globalPidEd.jumps[rid];
+            var v = parseFloat(jv[rid]);
+            if (w && !isNaN(v)) {
+              w.value = Math.max(0.1, Math.min(100, v)).toFixed(2);
+            }
+          });
+        } else if (jv != null && globalPidEd.jumps) {
+          /* 老服务端的标量形状：两台同值，不清空控件 */
+          var sv = parseFloat(jv);
+          if (!isNaN(sv)) {
+            sv = Math.max(0.1, Math.min(100, sv));
+            ["inletValve", "dosingValve"].forEach(function (rid) {
+              var w = globalPidEd.jumps[rid];
+              if (w) w.value = sv.toFixed(2);
+            });
+          }
+        }
+        var tabs = auto.valveLearn.tables;
+        if (tabs && typeof tabs === "object" && globalPidEd.learnHint) {
+          var nIn = Array.isArray(tabs.inletValve) ? tabs.inletValve.length : 0;
+          var nDo = Array.isArray(tabs.dosingValve)
+            ? tabs.dosingValve.length : 0;
+          setText(globalPidEd.learnHint,
+                  "已学样本：进水调节阀 " + nIn + " 点 / 加药调节阀 " +
+                  nDo + " 点");
+        }
+      }
       /* cycle 子节只在应答带它时铺（老服务端没有 ⇒ 保持缺省，不误改）。
          [实例化契约 2026-11-26] populateCycle 吃 instances（可编辑）；
          缺 instances 时用旧键派生视图合成只读显示（见 populateCycle）。 */
@@ -5581,6 +5988,228 @@
       }
     }
 
+    /* ==================== 加药计量泵参数（0x0124 / 0x0125） ==================== */
+    var dppFetched = false;       /* 入页自动读一次的闸（同 vfdFetched 纪律） */
+    var dppInflight = false;
+
+    function dppStatusText(doc) {
+      doc = doc || {};
+      var online = doc.online ? "在线" : (doc.disabled ? "停用" : "离线");
+      var duty = (typeof doc.dutyPct === "number")
+        ? doc.dutyPct.toFixed(1) + "%" : "--";
+      /* [2026-12-14 用户口径] 百分比旁并排显示具体频率数（180=100%）。 */
+      var freq = (typeof doc.freqRaw === "number")
+        ? "（" + doc.freqRaw + "）" : "";
+      return "加药计量泵：" + online + "；运行 " + (doc.running ? "是" : "否") +
+             "；频率 " + duty + freq;
+    }
+
+    /** 把快照/参数应答铺到卡片显示值（只铺服务端回的键，不编造）。 */
+    function applyDppDoc(doc) {
+      doc = doc || {};
+      setText(dppState, dppStatusText(doc));
+      if (typeof doc.maxFlowLpm === "number") {
+        dppMaxFlow.value = String(doc.maxFlowLpm);
+      }
+      /* [最大频率 2026-12-14] 满标频率原始值（缺键不编造，保持现值）。 */
+      if (typeof doc.maxFreq === "number") {
+        dppMaxFreq.value = String(doc.maxFreq);
+      }
+      if (typeof doc.pctFactor === "number") {
+        dppPctFactor.value = String(doc.pctFactor);
+      }
+    }
+
+    async function fetchDppParams(silent) {
+      if (!linkReady()) {
+        if (!silent) HSF.statusMessage("未连接服务端");
+        return;
+      }
+      dppFetched = true;         /* 发请求即置位（防 refreshBeat 200ms 轰炸） */
+      if (!silent) HSF.statusMessage("正在读取加药计量泵参数…");
+      var doc = await withTimeout(HSF.api.dosingPumpParamsGet(),
+                                  "读取加药计量泵参数");
+      if (doc && doc.ok && typeof doc.online === "boolean") {
+        applyDppDoc(doc);
+        setText(dppStatus, "已回读：" + dppStatusText(doc));
+        if (!silent) HSF.statusMessage("加药计量泵参数已回读");
+      } else {
+        var msg = failText("读取失败：", (doc && doc.err) || "服务端未回设备数据");
+        setText(dppStatus, msg);
+        if (!silent) HSF.statusMessage(msg);
+      }
+    }
+
+    async function applyDppParams() {
+      if (!linkReady()) { HSF.statusMessage("未连接服务端"); return; }
+      if (!canCfg()) { HSF.statusMessage("权限不足：写设备参数需要管理员账户"); return; }
+      if (dppInflight) { HSF.statusMessage("参数写入仍在进行，请稍候"); return; }
+      var v = Number(dppMaxFlow.value);
+      if (!isFinite(v) || v < 0.1 || v > 1000) {
+        HSF.statusMessage("最大流量必须在 0.1~1000 L/min 之间");
+        return;
+      }
+      var f = Number(dppPctFactor.value);
+      if (!isFinite(f) || f < 0.1 || f > 10) {
+        HSF.statusMessage("换算系数必须在 0.1~10 之间");
+        return;
+      }
+      /* [最大频率 2026-12-14] 满标频率原始值（1~180 的整数，缺省 180）。 */
+      var q = Number(dppMaxFreq.value);
+      if (!isFinite(q) || q < 1 || q > 180 || Math.floor(q) !== q) {
+        HSF.statusMessage("最大频率必须是 1~180 的整数");
+        return;
+      }
+      dppInflight = true;
+      HSF.statusMessage("正在应用加药计量泵参数…");
+      try {
+        var doc = await withTimeout(
+          HSF.api.dosingPumpParamsWrite({ op: 1, maxFlowLpm: v,
+                                          maxFreq: q, pctFactor: f }),
+          "应用加药计量泵参数");
+        if (doc && doc.ok) {
+          applyDppDoc(doc);
+          setText(dppStatus, "应用成功：" + dppStatusText(doc));
+          HSF.statusMessage("加药计量泵参数应用成功");
+        } else {
+          var msg = failText("应用失败：", (doc && doc.err) || "未知");
+          setText(dppStatus, msg);
+          HSF.statusMessage(msg);
+        }
+      } finally {
+        dppInflight = false;
+      }
+    }
+
+    /* ==================== 加药流量计参数（0x0122） ==================== */
+    var dfpFetched = false;       /* 入页自动读一次的闸（同 dppFetched） */
+    var dfpInflight = false;
+    var dfpApplied = {};          /* 最近一次回读/写入值（只发变更项） */
+
+    function dfpStateText(doc) {
+      doc = doc || {};
+      return "加药流量计：" + (doc.online ? "在线" : "离线");
+    }
+
+    /** 快照/写后应答铺显示值（只铺服务端回的键，不编造）。 */
+    function dfpPopulate(doc) {
+      doc = doc || {};
+      setText(dfpState, dfpStateText(doc));
+      if (doc.price != null) dfpPrice.value = Number(doc.price).toFixed(2);
+      if (doc.unit != null) dfpUnit.value = String(doc.unit);
+      if (doc.coefficient != null) {
+        dfpCoeff.value = Number(doc.coefficient).toFixed(3);
+      }
+      if (doc.pulse != null) dfpPulse.value = String(doc.pulse);
+      if (doc.timeUnit != null) dfpTunit.value = String(doc.timeUnit);
+      dfpApplied = {
+        price: doc.price, unit: doc.unit, coefficient: doc.coefficient,
+        pulse: doc.pulse, timeUnit: doc.timeUnit,
+      };
+    }
+
+    async function fetchDfpParams(silent) {
+      if (!linkReady()) {
+        if (!silent) HSF.statusMessage("未连接服务端");
+        return;
+      }
+      dfpFetched = true;
+      if (!silent) HSF.statusMessage("正在读取加药流量计参数…");
+      var doc = await withTimeout(HSF.api.dosingFlowSnapshot(),
+                                  "读取加药流量计参数");
+      if (doc && doc.ok && (doc.price != null || doc.unit != null)) {
+        dfpPopulate(doc);
+        setText(dfpStatus, "已回读：" + dfpStateText(doc));
+        if (!silent) HSF.statusMessage("加药流量计参数已回读");
+      } else {
+        var msg = failText("读取失败：",
+                           (doc && doc.err) || "服务端未回设备数据");
+        setText(dfpStatus, msg);
+        if (!silent) HSF.statusMessage(msg);
+      }
+    }
+
+    /** 单条 op 发送（权限/在途闸；应答带写后现读快照 ⇒ 回填显示）。 */
+    async function dfpSend(payload, verb) {
+      if (!linkReady()) { HSF.statusMessage("未连接服务端"); return false; }
+      if (!app.canPerm(PERM.DEVICE_CONTROL)) {
+        HSF.statusMessage("权限不足：" + verb + "需要操作者及以上账户");
+        return false;
+      }
+      if (dfpInflight) {
+        HSF.statusMessage("参数写入仍在进行，请稍候");
+        return false;
+      }
+      dfpInflight = true;
+      HSF.statusMessage("正在" + verb + "…");
+      try {
+        var doc = await withTimeout(HSF.api.dosingFlowControl(payload), verb);
+        if (doc && doc.ok) {
+          dfpPopulate(doc);
+          setText(dfpStatus, verb + "成功；当前：" + dfpStateText(doc));
+          HSF.statusMessage("加药流量计" + verb + "成功");
+          return true;
+        }
+        var msg = failText(verb + "失败：", (doc && doc.err) || "未知");
+        setText(dfpStatus, msg);
+        HSF.statusMessage(msg);
+        return false;
+      } finally {
+        dfpInflight = false;      /* 闸成对开合（失败也放行下一项） */
+      }
+    }
+
+    /** 应用参数：只发**变更项**（逐项一条 op，与桌面同款串行链）。 */
+    async function applyDfpParams() {
+      if (!linkReady()) { HSF.statusMessage("未连接服务端"); return; }
+      if (!app.canPerm(PERM.DEVICE_CONTROL)) {
+        HSF.statusMessage("权限不足：应用参数需要操作者及以上账户");
+        return;
+      }
+      if (dfpInflight) { HSF.statusMessage("参数写入仍在进行，请稍候"); return; }
+      var jobs = [];
+      var price = parseFloat(dfpPrice.value);
+      if (isFinite(price) && price !== dfpApplied.price) {
+        jobs.push({ op: 1, price: price });
+      }
+      var unit = parseInt(dfpUnit.value, 10);
+      if (isFinite(unit) && unit !== dfpApplied.unit) {
+        jobs.push({ op: 2, unit: unit });
+      }
+      var coeff = parseFloat(dfpCoeff.value);
+      if (isFinite(coeff) && coeff !== dfpApplied.coefficient) {
+        jobs.push({ op: 3, coefficient: coeff });
+      }
+      var pulse = parseInt(dfpPulse.value, 10);
+      if (isFinite(pulse) && pulse !== dfpApplied.pulse) {
+        jobs.push({ op: 4, pulse: pulse });
+      }
+      var tunit = parseInt(dfpTunit.value, 10);
+      if (isFinite(tunit) && tunit !== dfpApplied.timeUnit) {
+        jobs.push({ op: 5, timeUnit: tunit });
+      }
+      if (!jobs.length) {
+        HSF.statusMessage("参数没有变更（与当前值一致）");
+        return;
+      }
+      for (var i = 0; i < jobs.length; i++) {
+        await dfpSend(jobs[i],
+                      "参数写入（余 " + (jobs.length - i - 1) + " 项）");
+      }
+    }
+
+    async function syncDfpTime() {
+      await dfpSend({ op: 6 }, "485 校时");
+    }
+
+    async function clearDfpTotal() {
+      /* [危险] 清的是表内总累计（不可恢复）⇒ 浏览器原生 confirm 二次确认。 */
+      if (!window.confirm("确定清零加药流量计的总累计？该操作不可恢复。")) {
+        return;
+      }
+      await dfpSend({ op: 7 }, "清总累计");
+    }
+
     /* ==================== 节拍渲染（模式/自动/连接/置灰） ==================== */
     function linkReady() {
       var link = store.get("link") || {};
@@ -5602,6 +6231,12 @@
       setEnabled(btnAuto, canMode && !auto);
 
       var canCtrl = app.canPerm(PERM.AUTO_CONTROL) && auto;
+      /* [K24 参数 2026-12-13] 写面按钮随**操作者**权限置灰（回读登录即可，
+       * 不在 cfgControls 的管理闸里——那会把操作员也挡在外面）。 */
+      var canDev = app.canPerm(PERM.DEVICE_CONTROL);
+      setEnabled(btnDfpApply, canDev);
+      setEnabled(btnDfpSync, canDev);
+      setEnabled(btnDfpClear, canDev);
       if (!known) {
         setText(autoLabel, "未知");
         autoLabel.classList.remove("warn", "dim");
@@ -5663,14 +6298,24 @@
 
       /* 配置回显兜底：入页没连上时拉空过；连上后的第一拍补拉。
        * 变频器参数同样入页自动读一次（一次真实 485 读，不随节拍轮询——
-       * 周期读会砸总线；要看新值点「刷新（读真实值）」）。 */
+       * 周期读会砸总线；要看新值点「刷新（读真实值）」）。
+       * [拆 6 页 2026-12-11] 本页没有「变频器参数」卡 ⇒ **不发这次 485
+       * 读**（读一次就是一条真实总线事务；别的页不需要它）。 */
       if (!linkReady()) {
         configFetched = false;
         vfdFetched = false;
+        dppFetched = false;
+        dfpFetched = false;
       } else if (!configFetched) {
         fetchConfig(true);
-      } else if (!vfdFetched) {
+      } else if (!vfdFetched && want("变频器参数")) {
         fetchVfdParams(true);
+      } else if (!dppFetched && want("加药计量泵参数")) {
+        /* [2026-12-12] 进页自动拉一次 0x0124 快照。 */
+        fetchDppParams(true);
+      } else if (!dfpFetched && want("加药流量计参数")) {
+        /* [2026-12-13] 进页自动拉一次 0x011F 快照（K24 标定参数回显）。 */
+        fetchDfpParams(true);
       }
     }
 
@@ -5687,13 +6332,17 @@
     }, 200));
     /* 自动状态族 1s 轮询（参考 HomePage 同款；模式标签随它活）。
      * [同样加超时闸] 后台轮询的承诺若悬挂（网页服务器半开）会无限堆积 ⇒
-     * 这里也让超时闸兜住（超时后不再改 store）。 */
-    timers.push(setInterval(function () {
-      if (!linkReady()) return;
-      withTimeout(HSF.api.getMode(), "查询运行模式").then(function (doc) {
-        if (doc && doc.ok) store.applyEvent("mode", doc);
-      });
-    }, 1000));
+     * 这里也让超时闸兜住（超时后不再改 store）。
+     * [拆 6 页 2026-12-11] 只有显示「运行模式/自动运行」的页才轮询——
+     * 存储/账户/设备参数这些页每 1s 发一次 0x0105 纯属白烧上游带宽。 */
+    if (want("运行模式") || want("自动运行")) {
+      timers.push(setInterval(function () {
+        if (!linkReady()) return;
+        withTimeout(HSF.api.getMode(), "查询运行模式").then(function (doc) {
+          if (doc && doc.ok) store.applyEvent("mode", doc);
+        });
+      }, 1000));
+    }
 
     refreshBeat();
     void ctx;

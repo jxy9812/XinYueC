@@ -12,6 +12,15 @@
 浊度趋势），流量计/进水泵/流量趋势挪到**页 18「流量」**（页号**追加末尾、
 不重排既有页**）。**C 端未拆**（仍是一页 HsfMonitorFlowMeter），本页仅
 Python 客户端 + web 有 ⇒ 跨端页数差异多这一项。
+
+[2026-12-10 用户定案「远端设置拆成 6 页」] 原页 14（RemoteSettingsPage，
+12 张卡 / 500+ 控件 / 板端构建 14.8s）按 `settings_toc.REMOTE_GROUPS` 拆成
+**6 个独立页 19~24**（页号追加末尾、不重排既有 0..18）；页 14 保留页号与
+名字「远端设置」，行为改成**「选择子项」菜单页**（与 PAGE_SETTINGS_MENU(12)
+同款），6 个新页是它的子项。「**导航树 child_of 是父节点下标**」这层契约
+在三级页上第一次用到（19~24 → 15「远端设置」节点 → 14），`category_of`
+因此改成按 child_of **直接下标取**（旧实现反查顶层节点，三级页会落空）。
+C 端未拆 ⇒ 跨端页数差异再增 6 项。
 """
 
 # ============================================================================
@@ -60,7 +69,33 @@ PAGE_MONITOR_CAMERA = 17
 #: 进水泵与流量趋势挪到本页。**C 端未拆**（C 端仍是单页 HsfMonitorFlowMeter）
 #: ⇒ 本页仅 Python 客户端 + web 有；跨端页数差异多这一项（见回归 §B）。
 PAGE_MONITOR_FLOW = 18
-PAGE_COUNT = 19
+
+#: [2026-12-10 用户定案「远端设置拆成 6 页」] 原第 14 页（RemoteSettingsPage，
+#: 12 张卡 / 500+ 控件 / 板端构建 14.8s）按 settings_toc.REMOTE_GROUPS 的
+#: 六个导航组拆成 6 个独立页，页号**追加在末尾 19~24、不重排既有 0..18**
+#: （页号是操作手册契约）。
+#:
+#: 页 14「远端设置」**保留页号与名字**，行为改成「选择子项」菜单页
+#: （SubMenuPage，与 PAGE_SETTINGS_MENU(12) 同款），6 个新页作为它的子项：
+#: 导航树里 child_of 指向「远端设置」节点、SUBMENU_ENTRIES[14] 列这 6 项。
+#:
+#: 卡归属严格按 settings_toc.REMOTE_GROUPS（**导航组即页**，用 Card 标题
+#: 去括号短名）：
+#:   运行控制     运行模式 / 自动运行 / 自动模式配置 / 连接信息
+#:   采集与显示   采集配置 / 模拟量与显示
+#:   运行保护     水路保护 / 温度与设备保护
+#:   设备参数     相机 / 变频器参数 / 加药流量计参数
+#:   数据存储     数据存储（SQLite：历史/日志/报警）
+#:   账户         登录策略（账号）
+#: 仅 Python 客户端拆（C 端仍是单页 HsfSettingsRemote）⇒ 跨端页数差异
+#: 再增 6 项。
+PAGE_SETTINGS_REMOTE_RUN = 19
+PAGE_SETTINGS_REMOTE_COLLECT = 20
+PAGE_SETTINGS_REMOTE_PROTECT = 21
+PAGE_SETTINGS_REMOTE_DEVICE = 22
+PAGE_SETTINGS_REMOTE_STORAGE = 23
+PAGE_SETTINGS_REMOTE_ACCOUNT = 24
+PAGE_COUNT = 25
 
 #: 页名（标题栏/状态栏/导航同源）。与 C 端 kHsfPageNames 逐项一致。
 PAGE_NAMES = [
@@ -91,6 +126,14 @@ PAGE_NAMES = [
     # [2026-11-22] 流量页（设备组下；页号 18，追加末尾，仅 Python 客户端
     # + web；C 端未拆）。
     "流量",
+    # [2026-12-10 远端设置拆 6 页] 页号追加末尾 19~24、顺序同
+    # settings_toc.REMOTE_GROUPS（不重排既有 0..18）。
+    "运行控制",
+    "采集与显示",
+    "运行保护",
+    "设备参数",
+    "数据存储",
+    "账户",
 ]
 
 #: 导航树 (caption, page_index, child_of)。
@@ -118,10 +161,46 @@ NAV_TREE = [
     ("设置",       PAGE_SETTINGS_MENU,      -1),
     ("本地设置",   PAGE_SETTINGS_LOCAL,     13),
     ("远端设置",   PAGE_SETTINGS_REMOTE,    13),
+    # [2026-12-10 远端设置拆 6 页] 6 个子页挂在「远端设置」(下标 15) 下。
+    # **保留在 NAV_TREE 里**（`category_of` / 面包屑 / 页数断言都要用它们），
+    # 但渲染时被 `NAV_HIDDEN_PAGES` 过滤掉 ⇒ 左侧主导航里看不到，层级由
+    # 「设置 → 远端设置 → 六个大卡」承接（用户口径「主导航不应该显示，
+    # 因为层级不对」）。
+    ("运行控制",   PAGE_SETTINGS_REMOTE_RUN,     15),
+    ("采集与显示", PAGE_SETTINGS_REMOTE_COLLECT, 15),
+    ("运行保护",   PAGE_SETTINGS_REMOTE_PROTECT, 15),
+    ("设备参数",   PAGE_SETTINGS_REMOTE_DEVICE,  15),
+    ("数据存储",   PAGE_SETTINGS_REMOTE_STORAGE, 15),
+    ("账户",       PAGE_SETTINGS_REMOTE_ACCOUNT, 15),
     ("网络设置",   PAGE_SETTINGS_NETWORK,   13),
     # [2026-11-16] 网页服务从本地设置拆出的独立页（仅 Python 客户端）。
     ("Web 设置",   PAGE_SETTINGS_WEB,       13),
 ]
+
+#: 不渲染进左侧主导航的页（子项只从上级页的「选择子项」卡进入）。
+#:
+#: [2026-12-10 用户「在主导航不应该显示，因为层级不对」] NAV_TREE 的
+#: child_of 只有**一级缩进**语义（-1 顶层 / >=0 二级），表达不了「设置 →
+#: 远端设置 → 运行控制」这种三级；把 6 个远端子页按 child_of=15 塞进
+#: NAV_TREE 时，它们会与「网络设置」「Web 设置」并排显示（用户截图实见）
+#: ⇒ 层级语义错。这些页**保留注册表与导航树节点**（`menu_page_for` /
+#: `category_of` / 面包屑 / 页数断言都要用），只在这一处声明「渲染时跳过」。
+#: 进入路径唯一：设置 → 远端设置 → 六个大卡。
+NAV_HIDDEN_PAGES = frozenset((
+    PAGE_SETTINGS_REMOTE_RUN,
+    PAGE_SETTINGS_REMOTE_COLLECT,
+    PAGE_SETTINGS_REMOTE_PROTECT,
+    PAGE_SETTINGS_REMOTE_DEVICE,
+    PAGE_SETTINGS_REMOTE_STORAGE,
+    PAGE_SETTINGS_REMOTE_ACCOUNT,
+))
+
+
+def nav_tree_visible(tree=None):
+    """过滤掉 `NAV_HIDDEN_PAGES` 的导航树（左侧 NavPanel 用这一份）。"""
+    src = NAV_TREE if tree is None else tree
+    return [(cap, page, parent) for cap, page, parent in src
+            if page not in NAV_HIDDEN_PAGES]
 
 #: 主菜单页的条目（C 端 HsfMainMenu 同款三大分类入口 + 主界面）。
 #: [2026-11-22 用户定案「切换到菜单页后主界面没有在菜单上打不开了」]
@@ -159,6 +238,16 @@ SUBMENU_ENTRIES = {
         # [2026-11-16] 仅 Python 客户端（C 端无此页）。
         ("Web 设置", PAGE_SETTINGS_WEB),
     ],
+    # [2026-12-10 远端设置拆 6 页] 页 14 自身变成「选择子项」菜单页，
+    # 条目 = 6 个拆出来的子页（顺序 = PAGE_NAMES / REMOTE_GROUPS）。
+    PAGE_SETTINGS_REMOTE: [
+        ("运行控制", PAGE_SETTINGS_REMOTE_RUN),
+        ("采集与显示", PAGE_SETTINGS_REMOTE_COLLECT),
+        ("运行保护", PAGE_SETTINGS_REMOTE_PROTECT),
+        ("设备参数", PAGE_SETTINGS_REMOTE_DEVICE),
+        ("数据存储", PAGE_SETTINGS_REMOTE_STORAGE),
+        ("账户", PAGE_SETTINGS_REMOTE_ACCOUNT),
+    ],
 }
 
 
@@ -169,14 +258,28 @@ def page_name(index):
 
 
 def category_of(index):
-    """取该页所属的顶层分类（用于状态栏/面包屑）。"""
+    """取该页所属的**最近上级菜单页**（用于状态栏/面包屑/☰）。
+
+    · 顶层页（child_of == -1）⇒ 自身；
+    · 二级页（如数字量，child_of=1 指「设备」节点）⇒ 父节点的页号
+      （2/8/12 三个子菜单页）——**行为与旧实现逐项相同**；
+    · 三级页（[2026-12-10 远端设置拆 6 页] 19~24 的 child_of=15 指
+      「远端设置」节点，而 14 自己又是「设置」的子项）⇒ 父节点页号
+      **14**——14 本身就是「选择子项」菜单页（与 12 同款）⇒ ☰ 从
+      19~24 回 14，再点 ☰ 从 14 回主菜单（menu_page_for 的两级链）。
+
+    [为什么不再用 `NAV_TREE.index(...)` 反查] child_of 的契约就是
+    **父节点下标**（见 NAV_TREE 注释），直接下标取即可；旧实现绕
+    一层 index() 等价但只为顶层父节点成立（父节点自己是子项时反查
+    落空 ⇒ 三级页恒 -1 ⇒ ☰ 直接跳主菜单，跳过「远端设置」这一级）。
+    """
     for _caption, page, child_of in NAV_TREE:
         if page == index:
             if child_of < 0:
                 return page
-            for _c2, p2, c2 in NAV_TREE:
-                if c2 < 0 and NAV_TREE.index((_c2, p2, c2)) == child_of:
-                    return p2
+            if 0 <= child_of < len(NAV_TREE):
+                return NAV_TREE[child_of][1]
+            return -1
     return -1
 
 
@@ -184,7 +287,9 @@ def menu_page_for(index):
     """☰「菜单页」模式要打开的页：当前页所属**分类的子菜单页**。
 
     · 设备/数据/设置下的页（如数字量）⇒ 对应子菜单页（「设备 选择子项」）；
-    · 已在子菜单页（2/8/12）⇒ 主菜单页 1（再点 ☰ 是"返回上一级"）；
+    · 已在子菜单页（2/8/12/14）⇒ 主菜单页 1（再点 ☰ 是"返回上一级"）；
+    · 远端设置的 6 个子页（19~24）⇒ 14「远端设置 选择子项」（其父节点，
+      见 category_of 的三级说明；14 自己再按上一条回主菜单）；
     · 主界面/主菜单/未知页 ⇒ 主菜单页 1。
     """
     if index in SUBMENU_ENTRIES:

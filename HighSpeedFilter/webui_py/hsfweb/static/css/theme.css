@@ -1909,6 +1909,14 @@ body.viewport-fixed #app-shell {
   font-weight: bold;
   margin: 12px 0 6px;
 }
+/* 调节阀子标题（自动模式配置卡内每台阀的标签）：样式同 .sec-title，
+ * 但**不进**页内 TOC（settings_toc.js 只扫 .sec-title/.press-cfg-dev-title）。
+ * 2026-12-14 用户「导航树里这些阀子项不用显示」。 */
+.valve-sub-title {
+  color: var(--accent-line);
+  font-weight: bold;
+  margin: 12px 0 6px;
+}
 /* 采集配置网格（设备/采集/周期/串口·IP/波特率·端口 五列，表头独立行
  * ——参考 QGridLayout 教训）。后两列 2026-12-04 加：485 行走串口+波特率、
  * TCP 行走 IP+端口（用户口径「485设备可以设置串口号和波特率，tcp设备
@@ -1925,6 +1933,25 @@ body.viewport-fixed #app-shell {
   margin-bottom: 10px;
 }
 .cfg-grid .cfg-head { color: var(--text-secondary); }
+/* 设备标签列（COLLECT_ROWS 各行第一格）：禁止换行 + 显式行高。
+ * [2026-12-14 板端叠印实锅] 板端 chromium 在列宽临界换行 + 行高异常时
+ * 把「加药计量泵」多行字叠印（本机不复现）；nowrap 后列宽 auto 上限
+ * 自动扩列容纳完整文字，不裁字、任何环境不再叠。 */
+.cfg-grid > .cfg-name {
+  white-space: nowrap;
+  line-height: 1.4;
+}
+/* 采集配置卡专用 5 列模板（设备/采集/周期/串口·IP/站号·端口）。
+ * [2026-12-14 手机档错排实锅] 原来模板靠 JS 内联 style 覆写 ⇒ ≤700px
+ * 断点的窄模板（4 列 + 隐藏站号列）被内联压制失效 ⇒ 手机 ~400px 视口
+ * 里 5 列折到隐式行全盘错排。改类模板后断点单源接管：
+ *   · >700px：本规则 5 列（桌面/板端触摸屏）；
+ *   · ≤700px：下方断点的 4 列窄模板 + 隐藏站号列自动生效。 */
+.cfg-grid.collect-grid {
+  grid-template-columns: minmax(6.5rem, auto) auto auto
+                         minmax(7rem, 11rem) minmax(3.6rem, 5rem);
+  gap: 6px 22px;
+}
 /* 采集连接三列输入（串口号/IP、波特率/端口、站号；宽度跟随轨道可缩）
  * [宽度 10.5rem 2026-12-04 截图实测] 固定宽度在 20px 字号下要 ≥10.5rem
  * 才不裁 "192.168.0.13"（clientWidth 131 < 文本 136）⇒ 宽屏轨道上限
@@ -1964,7 +1991,12 @@ body.viewport-fixed #app-shell {
   margin-top: 4px;
   padding-left: 2px;
 }
-.sv-collect-row > span:first-child { min-width: 7rem; }
+.sv-collect-row > span:first-child {
+  min-width: 7rem;
+  /* 同 .cfg-name：防板端换行叠印（2026-12-14） */
+  white-space: nowrap;
+  line-height: 1.4;
+}
 .sv-collect-row .conn-input { width: 10.5rem; min-width: 6rem; }
 .sv-collect-row .unit-input { width: 4rem; min-width: 3rem; }
 /* 存储用量进度条 + 说明（[已停写] 换行显示） */
@@ -2614,6 +2646,20 @@ select.input { max-width: 100%; min-width: 0; }
               gap: 6px 8px; }
   .cfg-grid > .unit-input,
   .cfg-grid > .unit-head { display: none; }
+  /* [2026-12-14 手机档错排二段修] 393px 手机视口下 4 列网格仍放不下
+   * （标签 nowrap ~90 + 复选框 20 + 周期框 ~150 + 串口 67 > 容器）⇒
+   * 依旧折隐式行错排。采集表切 **flex 每设备两行**：设备名整行 +
+   * 复选框/周期/串口/站号流式折行——任何窄宽都不再错排。
+   * （覆盖本段上方的"隐藏站号列"：flex 下站号恢复显示，宽 4.5rem。） */
+  .cfg-grid.collect-grid { display: flex; flex-wrap: wrap;
+                           gap: 4px 10px; align-items: center; }
+  .cfg-grid.collect-grid > .cfg-head { display: none; }
+  .cfg-grid.collect-grid > .cfg-name { flex: 1 1 100%; font-weight: 600;
+                                       margin-top: 8px; }
+  .cfg-grid.collect-grid > span.spin-unit { flex: 0 1 auto; }
+  .cfg-grid.collect-grid > .conn-input { flex: 1 1 10rem; min-width: 0; }
+  .cfg-grid.collect-grid > .unit-input { display: block; flex: 0 0 4.5rem;
+                                         width: auto; }
   .cfg-grid .conn-input,
   .sv-collect-row .conn-input { width: 100%; min-width: 0; }
   .sv-collect-row .unit-input { width: 3.5rem; }
@@ -3179,11 +3225,24 @@ select.input { max-width: 100%; min-width: 0; }
   }
   /* 二级卡片按钮：相对一级缩进一级（折叠层级可辨）。 */
   .settings-toc-btn.child { padding-left: 18px; }
-  /* ---- [2026-12-01 三级小节] ----
+  /* ---- [2026-12-01 三级小节 / 2026-12-11 层级视觉] ----
    * 卡内小节按钮（.settings-toc-btn.child.sub，settings_toc.js 工厂产出）：
    * 比二级的 18px 再深一档（36px），层级可辨；span.toc-arrow（▸/▾）=
-   * 展开该卡的三级容器（点箭头不跳卡），点按钮其余区域仍跳卡。 */
-  .settings-toc-btn.sub { padding-left: 36px; }
+   * 展开该卡的三级容器（点箭头不跳卡），点按钮其余区域仍跳卡。
+   * [2026-12-11 用户「层级关系没了」] 光靠 padding 深浅不足以在截图里
+   * 看出挂靠关系（三级项与二级卡名挤在一起）⇒ 加一条左侧竖线引导线，
+   * 让三级项视觉上"挂"在父级下；字号再收一档、色略淡，层级一眼可辨。
+   * 只在本 @media(min-width:1100px) 块内生效（TOC 仅宽屏显示）。 */
+  .settings-toc-btn.sub {
+    padding-left: 36px;
+    border-left: 1px solid var(--border);  /* 父级引导竖线 */
+    margin-left: 8px;                      /* 竖线与父级按钮左缘拉开 */
+    font-size: 0.92em;                     /* 比二级略小 */
+    color: var(--text-secondary);          /* 比二级略淡 */
+  }
+  .settings-toc-btn.sub.active {
+    border-left-color: var(--accent-line); /* 选中态竖线随高亮变色 */
+  }
   .settings-toc-btn .toc-arrow {
     display: inline-block;
     min-width: 1em;
@@ -3288,4 +3347,110 @@ select.input { max-width: 100%; min-width: 0; }
     gap: 6px 10px;
     padding: 6px 8px;
   }
+}
+
+
+/* ---- 首页调节阀开度行 + 内嵌滑块浮层（2026-12-10 用户加的功能） ---- */
+.reg-row { display: flex; gap: 8px; margin-top: 6px; }
+.reg-label {
+  flex: 1; min-width: 0; text-align: center;
+  font-size: 0.85rem; color: var(--text-secondary);
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  padding: 4px 2px; border-radius: 6px;
+  background: rgba(128,138,148,8%);
+}
+.reg-label:hover { background: rgba(128,138,148,18%); }
+.reg-shade {
+  position: fixed; inset: 0; z-index: 900;
+  display: flex; align-items: center; justify-content: center;
+  background: rgba(0, 0, 0, 0.42);
+}
+.reg-shade.hidden { display: none; }
+.reg-panel {
+  width: min(420px, 88vw); padding: 16px 18px;
+  border-radius: 12px; background: #FFFFFF;
+  border: 1px solid var(--border-soft, #CBD5E1);
+  box-shadow: 0 10px 36px rgba(0,0,0,0.28);
+  display: flex; flex-direction: column; gap: 10px;
+}
+.reg-head { display: flex; align-items: center; justify-content: space-between; }
+.reg-title { font-weight: 700; font-size: 1.05rem; color: #1F4E79; }
+.reg-close {
+  border: none; background: transparent; cursor: pointer;
+  font-size: 1.4rem; line-height: 1; color: var(--text-secondary);
+  padding: 2px 8px;
+}
+.reg-value { font-size: 1rem; color: var(--text-primary); text-align: center; }
+
+/* 搅拌泵卡标题行（2026-12-11）：标题左、转速叶轮右（正常流内，不依赖
+ * positioned 祖先——原先 absolute 定位跑到页面右上角，见 page00_home.js
+ * 同段注释）。flex 让 margin-left:auto 把叶轮推到卡片右缘。 */
+.hsf-vfd-title-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+.hsf-vfd-title-row .hsf-pump-imp {
+  flex: 0 0 auto;
+  margin-left: auto;
+}
+
+/* 加药卡两列布局（2026-12-11「照客户端那样做，放右边」）：
+ * 左列三行数据 + 右列大叶轮(64px)+名字。与桌面 HsfHomePage 同款。
+ * 不写死高度：flex 让数据行在卡余高内均分，叶轮列贴右居中。 */
+.dose-two-col {
+  flex: 1 1 auto;
+  display: flex;
+  flex-direction: row;
+  align-items: stretch;
+  gap: 8px;
+  min-width: 0;
+}
+.dose-data-col {
+  /* [2026-12-13 用户「这个空白可以在收一点」] 与桌面同口径：数据列按
+   * 内容宽紧挨叶轮列，余宽落到最右（原来 flex:1 把空白吃在两列中间）。 */
+  flex: 0 1 auto;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  gap: 2px 0;
+  min-width: 0;
+}
+.dose-pump-side {
+  flex: 0 0 auto;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  min-width: 72px;
+}
+.dose-pump-side .hsf-pump-imp { display: block; }
+
+/* 浊度仪卡底部行（2026-12-11「照客户端优化」）：水温左 / 说明中 /
+ * 「进水泵」+30px 叶轮右，两端对齐填满卡宽（与桌面 _turb_row 同款）。 */
+.turb-bottom-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 4px;
+  min-width: 0;
+}
+.turb-bottom-row .turb-temp {
+  color: var(--text-secondary);
+  /* [2026-12-11 用户「水温字太小」] 0.9rem → 1.15rem（与桌面
+   * font_px(18) 同档）；进水泵行 1.0rem 同步提到 1.15rem，一行两
+   * 端字号一致。 */
+  font-size: 1.15rem;
+  white-space: nowrap;
+}
+.turb-bottom-row .card-note { flex: 0 1 auto; }
+.turb-bottom-row .pump-toggle-row {
+  margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 1.15rem;
+  color: var(--text-secondary);
+  white-space: nowrap;
 }

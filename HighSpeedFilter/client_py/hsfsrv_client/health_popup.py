@@ -25,6 +25,7 @@ except ImportError:                             # pragma: no cover
 
 from . import theme
 from .model import HEALTH_TEXT, KIND_TEXT, slim_addr
+from .page_base import close_button
 
 __all__ = ["HealthPopupCard"]
 
@@ -90,17 +91,7 @@ class HealthPopupCard(QWidget):
         self.summary.setStyleSheet(theme.caption_label_qss())
         head.addWidget(self.summary)
         head.addStretch(1)
-        close_btn = QPushButton("×")
-        close_btn.setFixedSize(28, 28)
-        close_btn.setCursor(Qt.PointingHandCursor)
-        # 28px 小按钮必须内联 padding:0（大 QSS 的胶囊 padding 会把 × 挤没，
-        # 与 qr_access 的 2026-11-19 实锅同款）。
-        close_btn.setStyleSheet(
-            "QPushButton { background: transparent; border: none;"
-            " padding: 0px; color: %s; font-size: 22px; }"
-            "QPushButton:hover { background-color: %s; border-radius: 14px; }"
-            % (theme._tok("text_dim"), theme._tok("hover_bg")))
-        close_btn.clicked.connect(self.close)
+        close_btn = close_button("关闭", on_click=self.close)
         head.addWidget(close_btn)
         root.addLayout(head)
 

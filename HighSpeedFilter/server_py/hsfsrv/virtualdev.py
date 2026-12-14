@@ -100,7 +100,7 @@ class VirtualMaster(object):
         self._poll_clock_debt_ms = 0
 
     async def read(self, function, address, count, unit=None,
-                   priority=False):
+                   priority=False, retries=None):
         """读寄存器/线圈/离散输入。
 
         :param priority: 与 VirtualMultiMaster 同名形参对齐（单模型总线
@@ -414,7 +414,7 @@ class VirtualMultiMaster(object):
         return model
 
     async def read(self, function, address, count, unit=None,
-                   priority=False):
+                   priority=False, retries=None):
         from . import modbus
         self._tick()
         if self.closed:
@@ -1867,6 +1867,69 @@ class VirtualDosingValve(object):
                            "addr=0x%04X" % (function, address))
         v = max(0, min(self.RAW_FULL, int(value)))
         self.target_raw = v
+
+
+class VirtualDosingPump(object):
+    """雷德西浦电磁计量泵的 4 寄存器视图（2026-12-12）。
+
+    0x0000 站号（缺省 9）/ 0x0001 波特率码（缺省 3=115200）/
+    0x0002 运行频率（1~180=百分比，180=100%——2026-12-14 用户拍板满量程
+    180，原厂家口径 200 实测被固件钳到 180；初值 0）/
+    0x0003 泵使能（0=停 / 1=工作；初值 0）。
+
+    [真值要求 2026-12-07 实锅] read / write_single **真写寄存器**：
+    sim 端到端断言必须读到真值（不是假成功）——set_frequency_pct /
+    set_running 经 master 写寄存器落值后 read 能回读；on_access 可选钩子
+    （本模型无需推进，留空即可）。
+    """
+
+    REG_UNIT = 0x0000
+    REG_BAUD = 0x0001
+    REG_DUTY = 0x0002
+    REG_ENABLE = 0x0003
+    #: [固件钳位模拟 2026-12-14] 真机写 0x0002 >180 会被固件钳到 180
+    #: （板上实测：写 200 回显 00b4=180）⇒ sim 同款钳位，端到端口径保真。
+    RAW_FULL = 180
+
+    def __init__(self, unit=9, baud_code=3):
+        self.unit = int(unit)
+        try:
+            baud = int(baud_code)
+        except (TypeError, ValueError):
+            baud = 3
+        if baud not in (1, 2, 3):
+            baud = 3
+        #: 0x0000~0x0003 的 4 字寄存器视图（规格第 1 条）。
+        self._registers = [max(1, min(250, int(unit))), baud, 0, 0]
+
+    def _regs(self):
+        """0x0000~0x0003 的 4 字视图（调试/断言用；与 read 同源）。"""
+        return list(self._registers)
+
+    def on_access(self):
+        """可选访问钩子：计量泵无行程/时钟推进，留空。"""
+        return None
+
+    def read(self, function, address, count):
+        if function == 3:
+            if address < 0 or address + count > 4:
+                raise KeyError("计量泵 FC03 越界 addr=0x%04X count=%d"
+                               % (address, count))
+            return [int(self._registers[i]) & 0xFFFF
+                    for i in range(address, address + count)]
+        raise KeyError("计量泵不支持 fc=%d addr=0x%04X" % (function, address))
+
+    def write_single(self, function, address, value):
+        if function != 6:
+            raise KeyError("计量泵只支持 FC06 写，收到 fc=%d" % function)
+        if address not in (0x0000, 0x0001, 0x0002, 0x0003):
+            raise KeyError("计量泵只支持写 0x0000~0x0003，收到 addr=0x%04X"
+                           % address)
+        v = max(0, min(0xFFFF, int(value)))
+        if address == self.REG_DUTY:
+            # 固件钳位：频率寄存器实际可接受 1~180（写 200 被钳 180）。
+            v = max(1, min(self.RAW_FULL, v))
+        self._registers[address] = v
 
 
 # ============================================================================

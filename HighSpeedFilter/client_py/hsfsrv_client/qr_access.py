@@ -20,6 +20,7 @@ from PyQt5.QtWidgets import (QDialog, QHBoxLayout, QLabel, QPushButton,
                              QVBoxLayout, QWidget)
 
 from . import settings, theme
+from .page_base import close_button
 
 __all__ = ["lan_url", "remote_url", "QrPopupCard"]
 
@@ -89,18 +90,7 @@ class QrPopupCard(QDialog):
             " background: transparent; }" % theme._tok("title_text"))
         head.addWidget(title)
         head.addStretch(1)
-        close_btn = QPushButton("×")
-        close_btn.setFixedSize(28, 28)
-        close_btn.setCursor(Qt.PointingHandCursor)
-        # [padding: 0 必须内联覆盖 2026-11-19] 大 QSS 的 QPushButton 有
-        # padding 8px 18px（胶囊）⇒ 28px 小按钮内容盒被挤成负 ⇒ × 字形
-        # 整个画没（用户「关闭按钮×没了」）。内联补 padding: 0。
-        close_btn.setStyleSheet(
-            "QPushButton { background: transparent; border: none;"
-            " padding: 0px; color: %s; font-size: 22px; }"
-            "QPushButton:hover { background-color: %s; border-radius: 14px; }"
-            % (theme._tok("text_dim"), theme._tok("hover_bg")))
-        close_btn.clicked.connect(self.close)
+        close_btn = close_button("关闭", on_click=self.close)
         head.addWidget(close_btn)
         root.addLayout(head)
 

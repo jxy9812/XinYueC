@@ -237,12 +237,17 @@ def main():
         if isinstance(pages, dict):
             names = pages.get("names") or []
             nav = pages.get("nav") or []
-            check("页名新口径（设备/搅拌泵/水质/电动球阀 + 页 18 流量）",
-                  len(names) == 19 and names[2] == "设备"
+            check("页名新口径（设备/搅拌泵/水质/电动球阀 + 页 18 流量 + "
+                  "19~24 远端六子页）",
+                  len(names) == 25 and names[2] == "设备"
                   and names[5] == "搅拌泵" and names[6] == "水质"
-                  and names[7] == "电动球阀" and names[18] == "流量",
+                  and names[7] == "电动球阀" and names[18] == "流量"
+                  and names[19:25] == ["运行控制", "采集与显示", "运行保护",
+                                       "设备参数", "数据存储", "账户"],
                   str(names))
-            check("导航树 17 项", len(nav) == 17, str(len(nav)))
+            # [2026-12-11 远端设置拆 6 页] 六个子页不进主导航 ⇒ 仍 17 项。
+            check("导航树 17 项（远端 6 子页不显示）", len(nav) == 17,
+                  str(len(nav)))
             pt = pages.get("pageTopics") or {}
             # [2026-11-22 页 6 拆分] 页 6 只订浊度；页 18（流量）订流量计+泵。
             check("pageTopics：页0 含浊度、页6 仅浊度、页18 流量+泵",

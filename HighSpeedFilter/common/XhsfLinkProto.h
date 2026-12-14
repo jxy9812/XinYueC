@@ -1248,6 +1248,10 @@ typedef enum HsfValveState {
 #define HSF_KEY_VALVE_CLOSE_FB      "closeFb"
 /** @brief 阀位状态（int，HsfValveState）。 */
 #define HSF_KEY_VALVE_STATE         "state"
+/** @brief 动作中推算开度（double 0..100；-1=未知，2026-12-10）。
+ *  服务端按学到的行程时间推算，供位图动画按真实进度显示；老服务端
+ *  没有该键 ⇒ 客户端按老口径匀速动画（不当成未知状态报错）。 */
+#define HSF_KEY_VALVE_PROGRESS      "progress"
 /** @brief 点位是否配置齐全（bool；false=未配置，控制被拒）。 */
 #define HSF_KEY_VALVE_READY         "ready"
 /** @brief 数据有效性（bool；服务端质量口径）。 */

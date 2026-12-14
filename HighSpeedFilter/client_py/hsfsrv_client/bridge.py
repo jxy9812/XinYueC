@@ -26,9 +26,12 @@ from .camera_frames import CameraAssembler
 from .model import AppModel
 
 
+_DEBUG = os.environ.get("HSF_CLIENT_DEBUG") == "1"
+
+
 def _dbg(msg):
     """临时调试输出（HSF_CLIENT_DEBUG=1 启用；定位设置页回显问题用）。"""
-    if os.environ.get("HSF_CLIENT_DEBUG") == "1":
+    if _DEBUG:
         print("[dbg %s] %s" % (time.strftime("%H:%M:%S"), msg),
               file=sys.stderr, flush=True)
 
@@ -80,6 +83,9 @@ class LinkBridge(QObject):
         # 的后果同上（推送静默丢弃、页面恒 "--"，流量计当年就漏过一次）。
         proto.TOPIC_DOSING_FLOW_STATUS: "dosingflow",
         proto.TOPIC_DOSING_VALVE_STATUS: "dosingvalve",
+        # [计量泵 2026-12-12] 漏登记的后果与上面两台一样：推送被静默丢弃、
+        # 设备参数卡的在线状态恒 "--"。
+        proto.TOPIC_DOSING_PUMP_STATUS: "dosingpump",
         proto.TOPIC_AUTO_ALARM: "autoalarm",
         # 相机画面（2026-11-19）：**RAW 二进制**载荷（分片），不是 BSON
         # ⇒ 走单独分支，不进 BSON 解码路径。
@@ -444,7 +450,10 @@ class LinkBridge(QObject):
         #   · 收到帧但值/有效位空 → 打出的 doc 里 vm 无位 / 没有 temp，
         #                         / tempValid=false，一眼可见
         # 只对最容易出问题、体积又小的两个主题打，避免刷屏。
-        if kind in ("vfd", "temphum"):
+        # [性能 2026-12-13] 调试串的实参在调用前无条件求值（sorted+join
+        # 每帧跑），而 _dbg 内部才检查开关 ⇒ 非调试模式白做。先判开关再
+        # 拼串（HSF_CLIENT_DEBUG 一般在启动时定，读一次模块级常量即可）。
+        if _DEBUG and kind in ("vfd", "temphum"):
             _dbg("pub %s keys=%s vm=%s temp=%s valid=%s"
                  % (kind, ",".join(sorted(doc.keys()))[:90],
                     doc.get("vm"), doc.get("temp"),
@@ -483,6 +492,10 @@ class LinkBridge(QObject):
             # 加药调节阀（2026-12-03）：推送 / 快照应答 / 控制应答同一键
             # 空间，全进 model.dosing_valve（页面把控制应答也写回这里）。
             self.model.dosing_valve.apply(doc)
+        elif kind == "dosingpump":
+            # 加药计量泵（2026-12-12）：推送 / 0x0124 快照 / 0x0125 参数应答
+            # 同一键空间，全进 model.dosing_pump。
+            self.model.dosing_pump.apply(doc)
         elif kind == "autoalarm":
             # [2026-11-17] 自动运行告警**不再**在客户端本地落表、也不再
             # 发信号：服务端已把这条告警写进 alarms 表 ⇒ 报警页按 0x011A

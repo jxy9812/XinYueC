@@ -54,6 +54,7 @@ RunLog（web 自身日志）与 AlarmLog（报警页边沿数据源）。
 """
 
 import asyncio
+import json
 import threading
 import time
 from collections import deque
@@ -87,6 +88,8 @@ TOPIC_KIND = {
     # 页 7「加药调节阀」卡）；漏登记 = 整页静默（同一族实锅）。
     proto.TOPIC_DOSING_FLOW_STATUS: "dosingflow",
     proto.TOPIC_DOSING_VALVE_STATUS: "dosingvalve",
+    # [计量泵 2026-12-12] 漏登记 = 设备参数卡在线状态恒 "--"（同族实锅）。
+    proto.TOPIC_DOSING_PUMP_STATUS: "dosingpump",
     proto.TOPIC_AUTO_ALARM: "alarm",      # 自动运行告警 → alarm 事件
     # 相机画面（2026-11-19）：**RAW 二进制**载荷（不是 BSON）⇒ 走单独的
     # 分片组帧分支，不进下面的 BSON 解码路径。
@@ -112,6 +115,33 @@ GLOBAL_TOPICS = (
     proto.TOPIC_TEMPHUM_STATUS,
     proto.TOPIC_DEVICE_HEALTH,
     proto.TOPIC_AUTO_ALARM,
+    # [主界面调节阀读数 2026-12-11 用户「这两个还是没有」] 主页电动球阀
+    # 卡下方有两台调节阀的当前开度（进水/加药），数据源是这两个主题；
+    # 但它们的订阅此前只在**页 7（电动球阀页）**的 PAGE_TOPICS 里 ⇒
+    # 用户停在主页时服务端按订阅门控根本不推 ⇒ 主页两个开度恒 "--"。
+    # 与下方 AUTO_ALARM 同一个"行数据源与订阅集合分离"坑 ⇒ 常驻订阅：
+    # 主页永远有数据，不依赖当前页。
+    proto.TOPIC_SMART_VALVE_STATUS,
+    proto.TOPIC_DOSING_VALVE_STATUS,
+    # [计量泵 2026-12-12] 设备参数卡在线状态/频率在任何页面都要实时
+    # （与加药调节阀同款「行数据源与订阅集合分离」坑）⇒ 常驻订阅。
+    proto.TOPIC_DOSING_PUMP_STATUS,
+    # [首页遥测常驻 2026-12-14 用户「主界面多个卡片无数据显示」] 主页的
+    # 变频器转速/浊度/流量/压力/电动球阀/泵/加药流量等**所有卡片行**的
+    # 数据源此前靠「当前页订阅」——用户切到设置/别的页后再回主页，订阅
+    # 退订期间服务端停推（12:28 板端日志实证退订 0x10001 等三主题），
+    # 回主页后要等下一拍才恢复；SSE 断线重连期间主页更是整面无数据。
+    # 主页是常驻首屏 ⇒ 首页所需遥测主题全部常驻订阅（与上方三笔同坑
+    # 同修法）。代价：服务端对这些主题恒构造推送——本机/板端上游同机
+    # 回环，量级 ~10Hz×小帧，可接受。
+    proto.TOPIC_VFD_STATUS,
+    proto.TOPIC_AI_STATUS,
+    proto.TOPIC_FLOWMETER_STATUS,
+    proto.TOPIC_TURBIDITY_STATUS,
+    proto.TOPIC_PUMP_STATUS,
+    proto.TOPIC_DIGITAL_STATUS,
+    proto.TOPIC_VALVE_STATUS,
+    proto.TOPIC_DOSING_FLOW_STATUS,
 )
 
 #: 点动看门狗：网页服务器在这个时长后强制停（浏览器崩了也不会一直点）。
@@ -146,9 +176,13 @@ class Subscriber(object):
         self.dropped = 0
         self.sent_bytes = 0
 
-    def offer(self, event, data):
-        """非阻塞投递一条事件（队列满则丢最旧）。"""
-        item = (event, data)
+    def offer(self, event, data, encoded=False):
+        """非阻塞投递一条事件（队列满则丢最旧）。
+
+        ``encoded=True`` 表示 ``data`` 已是 JSON 文本（由 broadcast 一次
+        序列化后共享给所有订阅者），sse_producer 直接写出不再重复编码。
+        """
+        item = (event, data, encoded)
         while True:
             try:
                 self.queue.put_nowait(item)
@@ -490,6 +524,12 @@ class WebHub(object):
             self.model.dosing_valve.apply(doc)
             self.broadcast("dosingvalve", self.model.dosing_valve.to_json())
             return
+        if kind == "dosingpump":
+            # [计量泵 2026-12-12] 推送/快照/参数应答同键空间 ⇒ 全落模，
+            # 广播给设备参数卡（开不开卡都收得到——常驻订阅）。
+            self.model.dosing_pump.apply(doc)
+            self.broadcast("dosingpump", self.model.dosing_pump.to_json())
+            return
 
     def _feed_auto_alarm(self, doc):
         """TOPIC_AUTO_ALARM → AlarmLog 存档 + alarm 事件。"""
@@ -548,9 +588,15 @@ class WebHub(object):
         """
         if not self.subscribers:
             return 0
+        # [性能 2026-12-13] 原来每个订阅者在 sse_producer 里各自
+        # json.dumps 一次 —— N 个浏览器 = N 次完整序列化（遥测 ~10Hz、
+        # N≤32 ⇒ 峰值约 320 次/秒）。广播本身不分主题（见 sse_producer
+        # 注释），序列化结果是不可变文本，一次编码后共享给所有队列即可。
+        payload = json.dumps(data, ensure_ascii=False,
+                             separators=(",", ":"))
         count = 0
         for sub in list(self.subscribers.values()):
-            if sub.offer(event, data):
+            if sub.offer(event, payload, encoded=True):
                 count += 1
         return count
 

@@ -1528,6 +1528,74 @@ class DosingValveState(object):
                 and (_now_ms() - self.updated_ms) < stale_ms)
 
 
+class DosingPumpState(object):
+    """加药计量泵（雷德西浦电磁计量泵，RTU 站号 9；2026-12-12）。
+
+    [来源帧] TOPIC_DOSING_PUMP_STATUS 周期推送 + 0x0124 快照 + 0x0125
+    参数应答（三路同键空间，全进这里）。键语义：
+      · dutyPct = 寄存器 0x0002 原值 /2（200=100%），服务端已换算好；
+      · running = 寄存器 0x0003；
+      · maxFlowLpm / maxFreq = **服务端配置**（非泵寄存器），0x0125 写落盘
+        （maxFreq = 满标频率原始值，自动模式公式用它）。
+    """
+    FIELDS = (proto.DP_KEY_ONLINE, proto.DP_KEY_READY,
+              proto.DP_KEY_DISABLED, proto.DP_KEY_UNIT_ID,
+              proto.DP_KEY_BUS, proto.DP_KEY_DUTY_PCT,
+              proto.DP_KEY_RUNNING, proto.DP_KEY_MAX_FLOW_LPM,
+              proto.DP_KEY_MAX_FREQ,
+              proto.DP_KEY_PCT_FACTOR, proto.DP_KEY_FREQ_RAW,
+              proto.DP_KEY_TEXT)
+
+    def __init__(self):
+        self.online = False
+        self.ready = False
+        self.disabled = False
+        self.unit_id = 0
+        self.bus = ""
+        self.duty_pct = None          #: 0..100（None = 未知）
+        self.running = False
+        self.max_flow_lpm = None      #: L/min（None = 未知；缺键不编造 0）
+        self.max_freq = None          #: 满标频率原始值（None = 未知；缺键不编造）
+        self.pct_factor = None        #: 百分比换算系数（None = 未知）
+        self.freq_raw = None          #: 原始频率数（None = 未知）
+        self.text = ""
+        self.known = False            #: 收到过任何设备字段才 True
+        self.updated_ms = 0
+
+    def apply(self, doc):
+        if not isinstance(doc, dict):
+            return
+        if not any(k in doc for k in self.FIELDS):
+            return
+        self.online = bool(doc.get(proto.DP_KEY_ONLINE, False))
+        self.ready = bool(doc.get(proto.DP_KEY_READY, False))
+        self.disabled = bool(doc.get(proto.DP_KEY_DISABLED, False))
+        try:
+            self.unit_id = int(doc.get(proto.DP_KEY_UNIT_ID, 0) or 0)
+        except (TypeError, ValueError):
+            pass
+        self.bus = str(doc.get(proto.DP_KEY_BUS) or "")
+        self.duty_pct = _f_or_none(doc.get(proto.DP_KEY_DUTY_PCT))
+        self.running = bool(doc.get(proto.DP_KEY_RUNNING, False))
+        self.max_flow_lpm = _f_or_none(doc.get(proto.DP_KEY_MAX_FLOW_LPM))
+        self.pct_factor = _f_or_none(doc.get(proto.DP_KEY_PCT_FACTOR))
+        try:
+            self.freq_raw = int(doc.get(proto.DP_KEY_FREQ_RAW))
+        except (TypeError, ValueError):
+            self.freq_raw = None
+        try:
+            self.max_freq = int(doc.get(proto.DP_KEY_MAX_FREQ))
+        except (TypeError, ValueError):
+            self.max_freq = None
+        self.text = str(doc.get(proto.DP_KEY_TEXT) or "")
+        self.known = True
+        self.updated_ms = _now_ms()
+
+    def is_fresh(self, stale_ms=5000):
+        return (self.updated_ms > 0
+                and (_now_ms() - self.updated_ms) < stale_ms)
+
+
 class DeviceHealth(object):
     """单条设备健康条目。"""
 
@@ -1571,7 +1639,9 @@ KIND_TEXT = {0: "变频器", 1: "温湿度", 2: "流量计", 3: "模拟量",
              9: "进水调节阀",
              # [加药 2026-12-03] K24 流量计 / RS485 比例调节阀
              # （proto.KIND_DOSING_FLOW=10 / KIND_DOSING_VALVE=11）。
-             10: "加药流量计", 11: "加药调节阀"}
+             10: "加药流量计", 11: "加药调节阀",
+             # [2026-12-12] 加药计量泵（proto.KIND_DOSING_PUMP=12）。
+             12: "加药计量泵"}
 
 #: 告警**来源类别**（服务端 alarms 表的 kind 列）→ 「类型」列文案。
 #:
@@ -1755,6 +1825,8 @@ class AppModel(object):
         #: 加药调节阀（RS485 角度控制，2026-12-03）。推送/快照/控制应答
         #: 同键空间，全落这里（页面把控制应答也写回来）。
         self.dosing_valve = DosingValveState()
+        #: 加药计量泵（雷德西浦，2026-12-12）。推送/快照/参数应答同键空间。
+        self.dosing_pump = DosingPumpState()
         self.camera = CameraState()   # 相机画面（最新一帧 JPEG + 元信息）
         self.health = HealthSnapshot()
         self.run_mode = 0          # 0=手动 1=自动
