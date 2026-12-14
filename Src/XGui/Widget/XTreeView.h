@@ -35,6 +35,19 @@ extern "C" {
 XCLASS_DEFINE_BEGING(XTreeView)
 XCLASS_DEFINE_EXTEND_END(XTreeView, XAbstractItemView)
 
+/** @brief viewItems 扁平化条目（大型子系统专项·波1；见 XTreeView 尾部
+ *         m_viewItems 注）。对齐 Qt QTreeViewPrivate::ViewItem 的骨架字段
+ *         （qtreeview_p.h:73-88 的 parent/children/level/expanded 子集）。 */
+typedef struct XTreeViewViewItem {
+    XModelIndex idx;        /**< 行模型索引（列 0；indexForRow 口径）。 */
+    int rootRow;            /**< 根级祖先的根行号（level==0 时 = 自身行）。 */
+    int level;              /**< 0=根级。 */
+    int parentItem;         /**< 父 viewItems 下标（-1=根级）。 */
+    int position;           /**< 父内位置（level>0 用）。 */
+    bool expanded;          /**< 展开态。 */
+    bool hasChildren;       /**< 模型侧有子节点。 */
+} XTreeViewViewItem;
+
 /** @brief 树视图对象；m_base 必须是第一个成员（嵌 XAbstractItemView）。 */
 typedef struct XTreeView
 {
@@ -142,6 +155,33 @@ typedef struct XTreeView
      * :2194-2202 reset 清空）。按行标记，随行状态数（m_rowStateCount）
      * 同步扩容；init/reset/copy/move/deinit 全生命周期维护。 */
     bool* m_firstColumnSpanned; /**< 行首列跨全行标记表（平行数组；对象拥有）。 */
+    /* [VIEWITEMS 2026-12-14 大型子系统专项·波1] viewItems 扁平化骨架
+     * （**尾部追加**；对齐 Qt QTreeViewPrivate::viewItems——全局可见行
+     * 展开列表）。**波1 只建表不改行为**：全部节点缺省折叠 ⇒ viewItems
+     * ≡ 根级行（与既有扁平口径逐项等价），既有门禁零扰动；子行插入/
+     * 缩进/depth 语义在后续波次解锁（expandRecursively depth、setAnimated
+     * 区域级动画均以本表为地基）。 */
+    XTreeViewViewItem* m_viewItems; /**< 可见行展开列表（对象拥有）。 */
+    int m_viewItemCount;            /**< viewItems 逻辑长度。 */
+    int m_viewItemCapacity;         /**< viewItems 容量。 */
+    /* [VIEWITEMS 波2 2026-12-14] 子节点展开态表（internalId 键；对象拥有）。
+     * 根级展开态仍走 m_expanded[rootRow]（既有 API/存档口径不变）；
+     * 子行（level>0）的展开态按模型节点 internalId 记账（Qt expandedIndexes
+     * 按持久索引同语义），随 rebuild 查询、析构释放。 */
+    struct XTreeViewChildExpanded { int internalId; bool expanded; };
+    struct XTreeViewChildExpanded* m_childExpanded; /**< 子节点展开态表。 */
+    int m_childExpandedCount;      /**< 子展开态逻辑长度。 */
+    int m_childExpandedCapacity;   /**< 子展开态容量。 */
+    /* [VIEWITEMS 波2] 惰性重建脏标记（模型/展开态变化即置位；消费前
+     * xtv_ensureViewItems 检查重建——旧 xtv_modelRows 无状态现算，镜像
+     * 表必须有等价的"消费时新鲜"保证）。 */
+    uint32_t m_viewItemsDirty : 1; /**< viewItems 待重建。 */
+    uint32_t m_renderChildren : 1; /**< [波2] 子行渲染开关（**缺省 false**=
+                                        既有扁平渲染全量保持；树形用例
+                                        迁移 + depth/animated 等锁改口径
+                                        后由专项翻缺省——见台账 §大型
+                                        子系统专项）。 */
+    uint32_t m_viUnused : 31;      /**< 保留位。 */
 } XTreeView;
 
 /* ==================== 生命周期 ==================== */

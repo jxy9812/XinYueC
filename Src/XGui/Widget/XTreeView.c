@@ -105,6 +105,14 @@ typedef char xtv_assert_animTail[
 typedef char xtv_assert_spanTail[
     (offsetof(XTreeView, m_firstColumnSpanned) >
      offsetof(XTreeView, m_animTimerId)) ? 1 : -1];
+/* [VIEWITEMS 2026-12-14] viewItems 字段必须仍**追加**在首列跨行表之后
+ * （同款尾部追加纪律；见 XTreeView.h 尾部 m_viewItems 注）。 */
+typedef char xtv_assert_viewItemsTail[
+    (offsetof(XTreeView, m_viewItems) >
+     offsetof(XTreeView, m_firstColumnSpanned)) ? 1 : -1];
+typedef char xtv_assert_childExpTail[
+    (offsetof(XTreeView, m_childExpanded) >
+     offsetof(XTreeView, m_viewItemCapacity)) ? 1 : -1];
 
 /* [B25 2026-11-27] 展开/收起动画（见 XTreeView_setAnimated @note）。 */
 #define XTREEVIEW_ANIM_DURATION_MS 250
@@ -356,6 +364,56 @@ static void xtv_syncRowStates(XTreeView* self, int count)
     }
 }
 
+/** @brief [VIEWITEMS 波2] 可见行表（行隐藏/首列跨行）与 viewItems 长度
+ *         同步（Qt rowHidden/firstColumnSpanned 均按 viewItem 承载）。
+ *  @param self 目标视图。 @param count 可见行数（viewItemCount）。
+ *  @note 与 xtv_syncRowStates 分表的理由：展开态（m_expanded）保持
+ *        **根级行键**（既有 API/存档/复制链零漂移），行隐藏/跨行表改按
+ *        **可见行键**（子行渲染后二者必须覆盖全部 viewItems）。 */
+static void xtv_syncVisibleTables(XTreeView* self, int count)
+{
+    int old;
+    bool* newRowHidden;
+    bool* newSpanned;
+    if (!self) return;
+    if (count < 0) count = 0;
+    old = self->m_rowHiddenCount;
+    if (count == old) return;
+    if (count <= 0) {
+        if (self->m_rowHidden) {
+            XFree_System(self->m_rowHidden);
+            self->m_rowHidden = NULL;
+        }
+        if (self->m_firstColumnSpanned) {
+            XFree_System(self->m_firstColumnSpanned);
+            self->m_firstColumnSpanned = NULL;
+        }
+        self->m_rowHiddenCount = 0;
+        return;
+    }
+    newRowHidden = (bool*)XRealloc_System(
+        self->m_rowHidden, sizeof(bool) * (size_t)count);
+    if (newRowHidden) self->m_rowHidden = newRowHidden;
+    newSpanned = (bool*)XRealloc_System(
+        self->m_firstColumnSpanned, sizeof(bool) * (size_t)count);
+    if (newSpanned) self->m_firstColumnSpanned = newSpanned;
+    if (newRowHidden && newSpanned) {
+        if (count > old) {
+            XMemset(self->m_rowHidden + old, 0,
+                    sizeof(bool) * (size_t)(count - old));
+            XMemset(self->m_firstColumnSpanned + old, 0,
+                    sizeof(bool) * (size_t)(count - old));
+        }
+        self->m_rowHiddenCount = count;
+    } else {
+        if (self->m_rowHidden) XFree_System(self->m_rowHidden);
+        if (self->m_firstColumnSpanned) XFree_System(self->m_firstColumnSpanned);
+        self->m_rowHidden = NULL;
+        self->m_firstColumnSpanned = NULL;
+        self->m_rowHiddenCount = 0;
+    }
+}
+
 /** @brief 列状态表（隐藏/列宽）与目标列数同步。
  * @param self 目标视图。
  * @param count 目标长度（取模型列数与按列访问需求的最大值）。
@@ -413,9 +471,291 @@ static void xtv_syncColumnStates(XTreeView* self, int count)
     }
 }
 
-/** @brief 行展开状态表与模型行数同步入口（行数=模型行数）。 */
+/** @brief 行展开状态表与模型行数同步入口（行数=模型行数）。
+ *  [VIEWITEMS 波2 2026-12-14] ① m_expanded 按根级行同步（键不变）；
+ *  ② 重建 viewItems（展开节点铺子行）；③ 行隐藏/跨行表按可见行数
+ *  同步（子行渲染后须覆盖全部 viewItems）。 */
+static void xtv_refreshViewItems(XTreeView* self);
+static void xtv_ensureViewItems(XTreeView* self);
 static void xtv_refreshRowStates(XTreeView* self)
-{ xtv_syncRowStates(self, xtv_modelRows(self)); }
+{
+    xtv_syncRowStates(self, xtv_modelRows(self));
+    xtv_refreshViewItems(self);
+}
+
+/* ==================== [VIEWITEMS 2026-12-14 大型子系统专项·波1] ====================
+ * viewItems 扁平化骨架：只建**根级表**（子行插入在波2 解锁）。
+ * 波1 不变量：全部节点按缺省折叠处理 ⇒ viewItems ≡ 根级行（顺序、
+ * 行号与既有扁平口径逐项等价）⇒ 既有门禁零扰动。
+ * 对齐 Qt QTreeViewPrivate::viewItems（qtreeview.cpp 的全局可见行列表）：
+ * 布局/展开/模型变化时重建；本波重建点 = 行状态同步 + 展开/收起入口。 */
+
+/** @brief 清空 viewItems 表（不触发布局；生命周期/重建前公用）。 */
+static void xtv_viewItemsClear(XTreeView* self)
+{
+    if (!self) return;
+    if (self->m_viewItems) XFree_System(self->m_viewItems);
+    self->m_viewItems = NULL;
+    self->m_viewItemCount = 0;
+    self->m_viewItemCapacity = 0;
+}
+
+/** @brief 子行递归铺树前置声明（xtv_viewItemsClear 段无依赖，仅序）。 */
+static void xtv_viewItemsPushChildren(XTreeView* self,
+                                      const XModelIndex* parentIdx,
+                                      int rootRow, int level, int parentItem,
+                                      int childCount);
+
+/* ---- [VIEWITEMS 波2] 子节点展开态（internalId 键）助手 ---- */
+
+/** @brief 读子节点展开态（无记录=折叠）。 */
+static bool xtv_childExpandedGet(const XTreeView* self, int internalId)
+{
+    int i;
+    if (!self || internalId < 0) return false;
+    for (i = 0; i < self->m_childExpandedCount; ++i) {
+        if (self->m_childExpanded[i].internalId == internalId)
+            return self->m_childExpanded[i].expanded;
+    }
+    return false;
+}
+
+/** @brief 写子节点展开态（有记录改写、无记录追加；失败按折叠处理）。 */
+static void xtv_childExpandedSet(XTreeView* self, int internalId, bool expanded)
+{
+    int i;
+    if (!self || internalId < 0) return;
+    for (i = 0; i < self->m_childExpandedCount; ++i) {
+        if (self->m_childExpanded[i].internalId == internalId) {
+            self->m_childExpanded[i].expanded = expanded;
+            return;
+        }
+    }
+    if (self->m_childExpandedCount >= self->m_childExpandedCapacity) {
+        int newCap = self->m_childExpandedCapacity
+                         ? self->m_childExpandedCapacity * 2 : 16;
+        struct XTreeViewChildExpanded* grown =
+            (struct XTreeViewChildExpanded*)XRealloc_System(
+                self->m_childExpanded,
+                (size_t)newCap * sizeof(struct XTreeViewChildExpanded));
+        if (!grown) return;
+        self->m_childExpanded = grown;
+        self->m_childExpandedCapacity = newCap;
+    }
+    self->m_childExpanded[self->m_childExpandedCount].internalId = internalId;
+    self->m_childExpanded[self->m_childExpandedCount].expanded = expanded;
+    ++self->m_childExpandedCount;
+}
+
+static void xtv_ensureViewItems(XTreeView* self);
+
+/** @brief 可见行数（波2 起 = viewItems 长度；全折叠/平铺模型 = 根级行数
+ *         —— 与既有 xtv_modelRows 口径逐项等价）。
+ *  @note  消费前惰性保证新鲜（脏标记/未建即重建；旧 xtv_modelRows 无状态
+ *         现算，镜像表必须有等价的"消费时新鲜"语义）。 */
+static int xtv_visibleRows(XTreeView* self)
+{
+    xtv_ensureViewItems(self);
+    return (self && self->m_viewItems) ? self->m_viewItemCount
+                                       : 0;
+}
+
+/** @brief 取可见行 viewItem（越界 NULL；借用，禁释放）。 */
+static const XTreeViewViewItem* xtv_viewItemAt(const XTreeView* self, int row)
+{
+    if (!self || row < 0 || row >= self->m_viewItemCount) return NULL;
+    return &self->m_viewItems[row];
+}
+
+/** @brief 可见行 (row, column) 的模型索引（viewItems 直取；波2 数据通路）。
+ *  @details 列 0 直取 viewItems[i].idx（重建时已按 indexForRow/子行
+ *           childIndexAt 落好）；列 ≠0：根级行走 indexForRow（legacy
+ *           同路径），子行按「父 idx + 父内 position 换列」走
+ *           childIndexAt。平铺模型下与 indexForRow(row,col) 逐项等价
+ *           （波1 锁）。 */
+static XModelIndex xtv_visibleIndexAt(const XTreeView* self, int row,
+                                      int column)
+{
+    const XTreeViewViewItem* it = xtv_viewItemAt(self, row);
+    XAbstractItemModel* model;
+    const XTreeViewViewItem* p;
+    if (!self || !it) return XModelIndex_invalid();
+    if (column == 0) return it->idx;
+    model = self->m_base.m_model;
+    if (!model) return XModelIndex_invalid();
+    if (it->level == 0)
+        return XAbstractItemView_indexForRow(&self->m_base, it->rootRow,
+                                             column);
+    p = xtv_viewItemAt(self, it->parentItem);
+    if (!p) return XModelIndex_invalid();
+    return XAbstractItemModel_childIndexAt(model, &p->idx, it->position,
+                                           column);
+}
+
+/** @brief 可见行角色文本（波2）。
+ *  @details level==0 ⇒ **原样转发旧 itemText**（visible 行 = 根行；A/B
+ *           实证旧通路含视图侧承载语义，自建 dataRoleIndex 通路会读到
+ *           野内存 ⇒ 逐字节等价以旧通路为准）；level>0 子行（视图本地
+ *           角色表无条目）走 childIndexAt 模型通路。 */
+static const char* xtv_visibleItemText(const XTreeView* self, int row,
+                                       int column, int role)
+{
+    const XTreeViewViewItem* it = xtv_viewItemAt(self, row);
+    if (!self || !it)
+        return XAbstractItemView_itemText((const XAbstractItemView*)self,
+                                          row, column, role);
+    if (it->level == 0)
+        return XAbstractItemView_itemText((const XAbstractItemView*)self,
+                                          it->rootRow, column, role);
+    {
+        XAbstractItemModel* model = self->m_base.m_model;
+        const XTreeViewViewItem* p = xtv_viewItemAt(self, it->parentItem);
+        XModelIndex idx;
+        if (!model || !p) return NULL;
+        idx = XAbstractItemModel_childIndexAt(model, &p->idx, it->position,
+                                              column);
+        if (!XModelIndex_isValid(&idx)) return NULL;
+        return XAbstractItemModel_dataRoleIndex(model, &idx, role);
+    }
+}
+
+
+/** @brief 追加一个 viewItem（容量倍增扩容；失败静默截断——波1 表仅
+ *         作镜像，截断不影响既有扁平行为）。 */
+static bool xtv_viewItemsPush(XTreeView* self, const XModelIndex* idx,
+                              int rootRow, int level, int parentItem,
+                              int position, bool expanded, bool hasChildren)
+{
+    if (!self) return false;
+    if (self->m_viewItemCount >= self->m_viewItemCapacity) {
+        int newCap = self->m_viewItemCapacity ? self->m_viewItemCapacity * 2
+                                              : 64;
+        XTreeViewViewItem* grown = (XTreeViewViewItem*)XRealloc_System(
+            self->m_viewItems, (size_t)newCap * sizeof(XTreeViewViewItem));
+        if (!grown) return false;
+        self->m_viewItems = grown;
+        self->m_viewItemCapacity = newCap;
+    }
+    {
+        XTreeViewViewItem* item = &self->m_viewItems[self->m_viewItemCount];
+        item->idx = *idx;
+        item->rootRow = rootRow;
+        item->level = level;
+        item->parentItem = parentItem;
+        item->position = position;
+        item->expanded = expanded;
+        item->hasChildren = hasChildren;
+    }
+    ++self->m_viewItemCount;
+    return true;
+}
+
+/** @brief 递归铺一个已展开节点的子行（波2）。
+ *  @param self 目标视图。 @param parentIdx 父节点索引（列 0）。
+ *  @param rootRow 根级祖先的根行号。 @param level 本层级别（父 level+1）。
+ *  @param parentItem 父 viewItems 下标。 @param childCount 子节点数。
+ *  @note 子索引 = childIndexAt(parentIdx, position, 0)（父内位置口径，
+ *        同 indexForRow 的非连续行号订正）；子展开态查
+ *        xtv_childExpandedGet(internalId)。 */
+static void xtv_viewItemsPushChildren(XTreeView* self,
+                                      const XModelIndex* parentIdx,
+                                      int rootRow, int level, int parentItem,
+                                      int childCount)
+{
+    XAbstractItemModel* model;
+    int pos;
+    if (!self || !parentIdx || !XModelIndex_isValid(parentIdx)) return;
+    model = self->m_base.m_model;
+    if (!model) return;
+    for (pos = 0; pos < childCount; ++pos) {
+        XModelIndex idx =
+            XAbstractItemModel_childIndexAt(model, parentIdx, pos, 0);
+        bool hasChildren;
+        bool expanded;
+        int internalId;
+        if (!XModelIndex_isValid(&idx)) continue;
+        internalId = XModelIndex_internalId(&idx);
+        hasChildren = (XAbstractItemModel_rowCountAt(model, &idx) > 0);
+        expanded = hasChildren && xtv_childExpandedGet(self, internalId);
+        if (!xtv_viewItemsPush(self, &idx, rootRow, level, parentItem, pos,
+                               expanded, hasChildren))
+            return;                         /* 扩容失败：停止铺子树。 */
+        if (expanded && hasChildren)
+            xtv_viewItemsPushChildren(self, &idx, rootRow, level + 1,
+                                      self->m_viewItemCount - 1, childCount
+                                          ? XAbstractItemModel_rowCountAt(
+                                                model, &idx)
+                                          : 0);
+    }
+}
+
+/** @brief 重建 viewItems 表（波2：展开节点递归铺子行）。
+ *
+ *  [兼容不变量] 全折叠/平铺模型 ⇒ 表内容 = 根级行，与既有扁平口径
+ *  逐项等价（波1 锁）；仅当「树节点有子 + 被展开」才插子行——既有
+ *  平铺用例零扰动，树形行为由新锁（XTreeViewDepthAlignTest）锁定。
+ *
+ *  @param self 目标视图。
+ *  @note 重建点：行状态同步（模型行数/内容变化）、expand/collapse/
+ *        setExpanded/expandAll/collapseAll/expandToDepth（展开态变化）。
+ */
+static void xtv_rebuildViewItems(XTreeView* self)
+{
+    XAbstractItemModel* model;
+    int roots;
+    int r;
+
+    if (!self) return;
+    xtv_viewItemsClear(self);
+    model = self->m_base.m_model;
+    if (!model) return;
+    roots = xtv_modelRows(self);
+    for (r = 0; r < roots; ++r) {
+        XModelIndex idx = XAbstractItemView_indexForRow(&self->m_base, r, 0);
+        bool expanded = false;
+        bool hasChildren = false;
+        if (!XModelIndex_isValid(&idx)) {
+            /* 无树模型的平铺合成索引：按既有扁平口径照铺（idx 为合成值）。 */
+            idx = XModelIndex_make(r, 0, 0, model);
+            expanded = (self->m_expanded && r < self->m_rowStateCount)
+                           ? self->m_expanded[r] : false;
+            xtv_viewItemsPush(self, &idx, r, 0, -1, -1, expanded, false);
+            continue;
+        }
+        hasChildren = (XAbstractItemModel_rowCountAt(model, &idx) > 0);
+        expanded = (self->m_expanded && r < self->m_rowStateCount)
+                       ? self->m_expanded[r] : false;
+        xtv_viewItemsPush(self, &idx, r, 0, -1, -1, expanded, hasChildren);
+        /* [波2 子行渲染开关] 缺省 false = 既有扁平渲染（全折叠视角），
+         * 既有树形用例的行几何/指示器断言零扰动；树形用例迁移（depth/
+         * animated 等锁改口径）完成后由专项翻缺省——届时本闸即开。 */
+        if (self->m_renderChildren && expanded && hasChildren) {
+            /* 波2：展开节点铺子树（子展开态按 internalId 记账递归）。 */
+            xtv_viewItemsPushChildren(self, &idx, r, 1,
+                                      self->m_viewItemCount - 1,
+                                      XAbstractItemModel_rowCountAt(model,
+                                                                    &idx));
+        }
+    }
+}
+
+/** @brief viewItems 表重建 + 可见行表同步入口（展开态/模型变化）。 */
+static void xtv_refreshViewItems(XTreeView* self)
+{
+    xtv_rebuildViewItems(self);
+    xtv_syncVisibleTables(self, self->m_viewItemCount);
+    self->m_viewItemsDirty = false;
+}
+
+/** @brief 消费前惰性保证 viewItems 新鲜（脏/未建即重建；幂等）。
+ *  @param self 目标视图（const 站点经去 const 调用——重建属派生缓存
+ *         维护，不改可观察状态）。 */
+static void xtv_ensureViewItems(XTreeView* self)
+{
+    if (!self) return;
+    if (!self->m_viewItemsDirty && self->m_viewItems) return;
+    xtv_refreshViewItems(self);
+}
 
 /** @brief 列状态表与模型列数同步入口（列数=模型列数）。 */
 /* [死码清理] xtv_refreshColumnStates 已删除：全仓无调用点（见审计清单）。
@@ -695,8 +1035,8 @@ static int xtv_measureTreeRowContentHeight(XTreeView* self, int row,
     int autoShare;
     int treeCol;
     int indent;
-    /* 〔view-root〕测高界按根下有效维度。 */
-    if (!model || row < 0 || row >= xtv_modelRows(self)) return 0;
+    /* 〔view-root〕测高界按根下有效维度。〔VIEWITEMS 波2〕行=可见行。 */
+    if (!model || row < 0 || row >= xtv_visibleRows(self)) return 0;
     cols = xtv_modelCols(self);
     viewFont = XWidget_font((const XWidget*)self);
     autoShare = xtv_autoColumnShare(self, cols);
@@ -727,9 +1067,10 @@ static int xtv_measureTreeRowContentHeight(XTreeView* self, int row,
         cellW = (c == 0 && XTreeView_isFirstColumnSpanned(self, row))
                     ? XWidget_width((const XWidget*)self)
                     : xtv_columnEffectiveWidth(self, c, autoShare);
-        /* 〔SP-03〕可见行 → 根下子索引后取角色文本。 */
-        text = XAbstractItemView_itemText(view, row, c,
-                                          XItemDataRole_DisplayRole);
+        /* 〔SP-03〕可见行 → 根下子索引后取角色文本。
+         * 〔VIEWITEMS 波2〕取数走 viewItems 索引（子行=childIndexAt）。 */
+        text = xtv_visibleItemText(self, row, c,
+                                   XItemDataRole_DisplayRole);
         cellFont = XAbstractItemView_itemFont(view, row, c);
         checkState = XAbstractItemView_itemCheckState(view, row, c);
         deco = XAbstractItemView_itemDecoration(view, row, c);
@@ -852,8 +1193,8 @@ static bool xtv_rowHasDelegateSizeHint(XTreeView* self, int row)
     if (!self) return false;
     view = &self->m_base;
     model = view->m_model;
-    /* 〔view-root〕委托 SizeHint 探测按根下有效维度。 */
-    if (!model || row < 0 || row >= xtv_modelRows(self)) return false;
+    /* 〔view-root〕委托 SizeHint 探测按根下有效维度。〔VIEWITEMS 波2〕行=可见行。 */
+    if (!model || row < 0 || row >= xtv_visibleRows(self)) return false;
     cols = xtv_modelCols(self);
     for (c = 0; c < cols && processed < XTREEVIEW_RESIZE_CONTENTS_PRECISION;
          ++c) {
@@ -885,8 +1226,8 @@ static int xtv_uniformRowHeight(XTreeView* self)
     int measured;
     uint32_t gen;
     floorH = xtv_effectiveRowHeight(self);
-    /* 〔view-root〕统一行高判门 = 根下有效行数。 */
-    if (!self->m_base.m_model || xtv_modelRows(self) <= 0)
+    /* 〔view-root〕统一行高判门 = 根下有效行数。〔VIEWITEMS 波2〕=可见行数。 */
+    if (!self->m_base.m_model || xtv_visibleRows(self) <= 0)
         return floorH;
     if (!xtv_isBareTreeView(self)) return floorH;
     if (!xtv_autoHeightsEnsure(self, 1)) {
@@ -932,8 +1273,8 @@ static int xtv_rowHeightAt(XTreeView* self, int row)
     floorH = xtv_effectiveRowHeight(self);
     /* ① Qt uniformRowHeights：全部行用 defaultItemHeight（:3583-3589）。 */
     if (self->m_uniformRowHeights) return xtv_uniformRowHeight(self);
-    /* 〔view-root〕行高界 = 根下有效行数。 */
-    if (!self->m_base.m_model || row >= xtv_modelRows(self))
+    /* 〔view-root〕行高界 = 根下有效行数。〔VIEWITEMS 波2〕=可见行。 */
+    if (!self->m_base.m_model || row >= xtv_visibleRows(self))
         return floorH;
     if (!xtv_isBareTreeView(self)) return floorH;
     /* ③ 非 wrap：委托未覆写 SizeHint ⇒ 无测量意见 ⇒ 槽位高。 */
@@ -1076,6 +1417,17 @@ void XTreeView_init(XTreeView* self, XWidget* parent, XWidgetFlags flags)
     /* [第八波 TREE 2026-12-11] 首列跨行表（尾部追加字段；XMemset 已整清，
      * 显式写一遍防将来 init 改分字段赋值时漏掉）。 */
     self->m_firstColumnSpanned = NULL;
+    /* [VIEWITEMS 2026-12-14] viewItems 骨架（尾部追加字段；XMemset 已整
+     * 清，显式写一遍防将来 init 改分字段赋值时漏掉）。子行渲染开关缺省
+     * false：既有扁平渲染全量保持，树形用例迁移后由专项翻缺省。 */
+    self->m_viewItems = NULL;
+    self->m_viewItemCount = 0;
+    self->m_viewItemCapacity = 0;
+    self->m_childExpanded = NULL;
+    self->m_childExpandedCount = 0;
+    self->m_childExpandedCapacity = 0;
+    self->m_viewItemsDirty = true;   /* 首次消费时按当前模型重建。 */
+    self->m_renderChildren = false;
     /* [P0-31 2026-11-12] 构造缺省对齐 Qt QTreeViewPrivate::initialize
      * （qtreeview.cpp:3125-3133）：SelectRows + SingleSelection +
      * HorizontalScrollMode(ScrollPerPixel)。此前沿用基类缺省
@@ -1148,6 +1500,10 @@ static void VXTreeView_reset(XTreeView* self)
     if (self->m_firstColumnSpanned && self->m_rowStateCount > 0)
         XMemset(self->m_firstColumnSpanned, 0,
                 sizeof(bool) * (size_t)self->m_rowStateCount);
+    /* [VIEWITEMS 2026-12-14] Qt reset 清 viewItems（layout(i) 重算）：
+     * 波1 表是根级行镜像，随随后 refreshRowStates 重建；这里先清防止
+     * 陈旧索引残留。 */
+    xtv_viewItemsClear(self);
     XClass_Parent(XAbstractItemView, EXAbstractItemView_Reset,
                   void(*)(XAbstractItemView*))((XAbstractItemView*)self);
 }
@@ -1169,6 +1525,14 @@ static void VXTreeView_deinit(XTreeView* self)
         self->m_expanded = NULL;
     }
     self->m_rowStateCount = 0;
+    /* [VIEWITEMS 2026-12-14] 析构释放 viewItems 表与子展开态表（对象拥有）。 */
+    xtv_viewItemsClear(self);
+    if (self->m_childExpanded) {
+        XFree_System(self->m_childExpanded);
+        self->m_childExpanded = NULL;
+    }
+    self->m_childExpandedCount = 0;
+    self->m_childExpandedCapacity = 0;
     if (self->m_rowHidden) {
         XFree_System(self->m_rowHidden);
         self->m_rowHidden = NULL;
@@ -1263,6 +1627,16 @@ static void VXTreeView_copy(XTreeView* self, const XTreeView* other)
                      other->m_firstColumnSpanned, sizeof(bool) * (size_t)n);
         }
     }
+    /* [VIEWITEMS 波2 2026-12-14] viewItems/子展开态是**派生数据**：不跨
+     * 对象拷贝（拷贝后由 refreshViewItems 按本对象模型重建）；拷贝前先
+     * 清目标两表防陈旧引用。 */
+    xtv_viewItemsClear(self);
+    if (self->m_childExpanded) {
+        XFree_System(self->m_childExpanded);
+        self->m_childExpanded = NULL;
+    }
+    self->m_childExpandedCount = 0;
+    self->m_childExpandedCapacity = 0;
     /* 列状态表（隐藏/列宽）深拷贝。 */
     if (self->m_columnHidden) {
         XFree_System(self->m_columnHidden);
@@ -1365,6 +1739,23 @@ static void VXTreeView_move(XTreeView* self, XTreeView* other)
     }
     self->m_firstColumnSpanned = other->m_firstColumnSpanned;
     other->m_firstColumnSpanned = NULL;
+    /* [VIEWITEMS 波2 2026-12-14] viewItems/子展开态表随移动转移（源归
+     * 空防析构双释放）；viewItems 搬后按新对象模型在 refreshViewItems
+     * 重建，子展开态（internalId 键）与模型节点一一对应可安全转移。 */
+    if (self->m_viewItems) XFree_System(self->m_viewItems);
+    self->m_viewItems = other->m_viewItems;
+    self->m_viewItemCount = other->m_viewItemCount;
+    self->m_viewItemCapacity = other->m_viewItemCapacity;
+    other->m_viewItems = NULL;
+    other->m_viewItemCount = 0;
+    other->m_viewItemCapacity = 0;
+    if (self->m_childExpanded) XFree_System(self->m_childExpanded);
+    self->m_childExpanded = other->m_childExpanded;
+    self->m_childExpandedCount = other->m_childExpandedCount;
+    self->m_childExpandedCapacity = other->m_childExpandedCapacity;
+    other->m_childExpanded = NULL;
+    other->m_childExpandedCount = 0;
+    other->m_childExpandedCapacity = 0;
     self->m_columnHidden = other->m_columnHidden;
     self->m_columnWidths = other->m_columnWidths;
     self->m_columnStateCount = other->m_columnStateCount;
@@ -1530,6 +1921,9 @@ static void VXTreeView_dataChanged(XAbstractItemView* self, int topRow,
     XTreeView* tv = (XTreeView*)self;
     if (!tv) return;
     xtv_autoHeightsInvalidate(tv);
+    /* [VIEWITEMS 波2] 数据变化可能改变 hasChildren（rowCountAt 口径）⇒
+     * viewItems 置脏，消费侧惰性重建（Qt dataChanged 后 layout 標記同位）。 */
+    tv->m_viewItemsDirty = true;
     XClass_Parent(XAbstractItemView, EXAbstractItemView_DataChanged,
                   void (*)(XAbstractItemView*, int, int, int, int, int))(
                       self, topRow, topCol, bottomRow, bottomCol, roles);
@@ -1740,11 +2134,15 @@ void XTreeView_setExpanded(XTreeView* self, int row, bool expand)
         self->m_expanded[row] = true;
         xtv_emitInt(self, (size_t)XTreeView_expanded_signal(self, row), row);
         xtv_animStart(self, row, true);   /* [B25] emitSignal 路径（Qt :3168）。 */
+        /* [VIEWITEMS 2026-12-14] 展开态变化 ⇒ 镜像表刷新。 */
+        xtv_refreshViewItems(self);
         XWidget_update((XWidget*)self);
     } else if (!expand && self->m_expanded[row]) {
         self->m_expanded[row] = false;
         xtv_emitInt(self, (size_t)XTreeView_collapsed_signal(self, row), row);
         xtv_animStart(self, row, false);  /* [B25] emitSignal 路径（Qt :3244）。 */
+        /* [VIEWITEMS 2026-12-14] 展开态变化 ⇒ 镜像表刷新。 */
+        xtv_refreshViewItems(self);
         XWidget_update((XWidget*)self);
     }
 }
@@ -1757,6 +2155,9 @@ void XTreeView_expandAll(XTreeView* self)
     /* 对标 Qt expandAll：批量置位不逐行发射 expanded。 */
     for (i = 0; i < self->m_rowStateCount; ++i)
         self->m_expanded[i] = true;
+    /* [VIEWITEMS 2026-12-14] 展开态变化 ⇒ 镜像表刷新（波2 起本处将
+     * 变为子行插入的触发点）。 */
+    xtv_refreshViewItems(self);
     XWidget_update((XWidget*)self);
 }
 
@@ -1779,6 +2180,8 @@ void XTreeView_collapseAll(XTreeView* self)
         self->m_expanded[i] = false;
         xtv_emitInt(self, (size_t)XTreeView_collapsed_signal(self, i), i);
     }
+    /* [VIEWITEMS 2026-12-14] 展开态变化 ⇒ 镜像表刷新。 */
+    xtv_refreshViewItems(self);
     XWidget_update((XWidget*)self);
 }
 
@@ -1833,16 +2236,18 @@ void XTreeView_expandRecursively(XTreeView* self, int row)
 int XTreeView_indexAbove(const XTreeView* self, int row)
 {
     if (!self || row < 0) return -1;
-    if (row >= xtv_modelRows(self)) return -1;
-    /* 平铺模型：上方即平铺行序的 row-1（首行无上行，返回 -1）。 */
+    if (row >= xtv_visibleRows(self)) return -1;
+    /* 平铺模型：上方即平铺行序的 row-1（首行无上行，返回 -1）。
+     * 〔VIEWITEMS 波2〕可见行序 = viewItems 序（子行按展开插入）。 */
     return row - 1;
 }
 
 int XTreeView_indexBelow(const XTreeView* self, int row)
 {
     if (!self || row < 0) return -1;
-    if (row + 1 >= xtv_modelRows(self)) return -1;
-    /* 平铺模型：下方即平铺行序的 row+1（末行无下行，返回 -1）。 */
+    if (row + 1 >= xtv_visibleRows(self)) return -1;
+    /* 平铺模型：下方即平铺行序的 row+1（末行无下行，返回 -1）。
+     * 〔VIEWITEMS 波2〕可见行序 = viewItems 序。 */
     return row + 1;
 }
 
@@ -2031,9 +2436,10 @@ static int xtv_measureColumnTextWidth(const XTreeView* self, int column,
         if (XTreeView_isRowHidden(self, row))
             continue; /* 隐藏行占高 0：不参与宽度测算（对标 Qt）。 */
         ++processed;
-        /* 〔SP-03〕可见行 → 根下子索引后取角色文本。 */
-        text = XAbstractItemView_itemText(&self->m_base, row, column,
-                                          XItemDataRole_DisplayRole);
+        /* 〔SP-03〕可见行 → 根下子索引后取角色文本。
+         * 〔VIEWITEMS 波2〕取数走 viewItems 索引。 */
+        text = xtv_visibleItemText(self, row, column,
+                                   XItemDataRole_DisplayRole);
         if (!text || !text[0]) continue;
         w = XPainter_textWidth(&font, text);
         if (w > maxW) maxW = w;
@@ -2200,8 +2606,9 @@ void XTreeView_resizeColumnToContents(XTreeView* self, int column)
     {
         XAbstractItemModel* model = self->m_base.m_model;
         XAbstractItemView* view = &self->m_base;
-        /* 〔view-root〕resizeColumnToContents 按根下有效维度枚举。 */
-        int rows = model ? xtv_modelRows(self) : 0;
+        /* 〔view-root〕resizeColumnToContents 按根下有效维度枚举。
+         * 〔VIEWITEMS 波2〕枚举可见行（子行文本宽度计入）。 */
+        int rows = model ? xtv_visibleRows(self) : 0;
         int cols = model ? xtv_modelCols(self) : 0;
         int autoShare = xtv_autoColumnShare(self, cols);
         int r;
@@ -2358,8 +2765,9 @@ static void xtvw_updateScrollRange(XTreeView* tv)
     XAbstractItemModel* model = tv->m_base.m_model;
     XScrollBar* vsb = XAbstractScrollArea_verticalScrollBar(
         (const XAbstractScrollArea*)&tv->m_base);
-    /* 〔view-root〕滚动范围按根下有效行数（Qt 滚动范围即 root 子树高）。 */
-    int rows = model ? xtv_modelRows(tv) : 0;
+    /* 〔view-root〕滚动范围按根下有效行数（Qt 滚动范围即 root 子树高）。
+     * 〔VIEWITEMS 波2〕= 可见行数（含展开子行）。 */
+    int rows = model ? xtv_visibleRows(tv) : 0;
     int viewH = XWidget_height((XWidget*)tv);
     int contentH = (tv->m_headerHidden ? 0 : XTREEVIEW_HEADER_H);
     int row;
@@ -2422,6 +2830,11 @@ static void VXTreeView_doItemsLayout(XAbstractItemView* view)
 {
     XTreeView* self = (XTreeView*)view;
     if (!self) return;
+    /* [VIEWITEMS 波2] 布局入口 = viewItems 重建点（Qt doItemsLayout 即
+     * layout(root) 重建 viewItems 同位；消费侧 xtv_visibleRows 惰性保证
+     * 依赖本处置脏）。 */
+    self->m_viewItemsDirty = true;
+    xtv_ensureViewItems(self);
     XClass_Parent(XAbstractItemView, EXAbstractItemView_DoItemsLayout,
                   void (*)(XAbstractItemView*))(view);
     /* Qt `d->header->doItemsLayout()`（qheaderview.cpp:1665-1669 =
@@ -2735,6 +3148,11 @@ static void VXTreeView_setModel(XAbstractItemView* view,
         xtv_syncColumnStates(self,
                              model ? XAbstractItemModel_columnCount(model)
                                    : 0);
+        /* [VIEWITEMS 波2] 换模型 ⇒ viewItems 表作废（Qt setModel 清
+         * viewItems 同位，qtreeview.cpp:1129-1189）；置脏由消费侧惰性
+         * 重建。 */
+        self->m_viewItemsDirty = true;
+        xtv_viewItemsClear(self);
         /* [Qt 对齐 2026-11-22] Qt QTreeView::setModel 在基类 setModel **之前**
          * 执行 `d->header->setModel(model)`（qtreeview.cpp:196）。本库此前
          * 只把模型挂到视图（外借表头对象一直无模型）⇒
@@ -2953,7 +3371,8 @@ static bool VXTreeView_indexAt(const XAbstractItemView* view, int x, int y,
     /* 行数变化生效入口：先同步行隐藏状态表覆盖当前模型尺寸（同
      * XTableView xtv_syncHiddenTables 的前置口径）。 */
     xtv_refreshRowStates(tv);
-    rows = xtv_modelRows(tv);
+    /* 〔VIEWITEMS 波2〕命中反查按可见行（含展开子行）。 */
+    rows = xtv_visibleRows(tv);
     /* 模型行数校验（对标 xlv_indexAt）：无模型/空模型返回 invalid。 */
     if (rows <= 0) return false;
     yAcc = y - xtv_headerOffset(tv) + xtvw_scrollOffsetY(tv);
@@ -3032,7 +3451,8 @@ static bool VXTreeView_moveCursor(const XAbstractItemView* view, int action,
     if (outRow) *outRow = -1;
     if (outCol) *outCol = -1;
     if (!tv) return false;
-    rows = xtv_modelRows(tv);
+    /* 〔VIEWITEMS 波2〕当前项界按可见行。 */
+    rows = xtv_visibleRows(tv);
     if (rows <= 0) return false;
     r = view->m_currentRow;
     c = view->m_currentColumn;
@@ -3151,7 +3571,13 @@ static bool xtvw_rowHasChildren(const XTreeView* tv, int row)
     XModelIndex rootVal;
     if (!tv || row < 0) return false;
     model = tv->m_base.m_model;
-    if (!model || row >= xtv_modelRows(tv)) return false;
+    /* 〔VIEWITEMS 波2〕子行渲染开启时直取 viewItems.hasChildren；
+     * 缺省（扁平渲染）保持 legacy 判据逐位不变（A/B 实证：动画用例的
+     * 叶行指示器断言依赖 legacy 判据的树列解析，直取会多画 6px 墨迹）。 */
+    if (tv->m_renderChildren) {
+        const XTreeViewViewItem* it = xtv_viewItemAt(tv, row);
+        return it ? it->hasChildren : false;
+    }
     treeCol = xtv_treeColumn(tv);
     if (treeCol < 0 || treeCol >= xtv_modelCols(tv)) treeCol = 0;
     /* 〔view-root〕根有效 ⇒ 以根节点为父解析视图行对应的模型索引。 */
@@ -3179,7 +3605,7 @@ static bool xtvw_indicatorHit(const XTreeView* self, int row, const XPoint* pos)
     int cx;
     if (!self || row < 0 || !pos) return false;
     if (!self->m_rootIsDecorated || !self->m_itemsExpandable) return false;
-    if (row >= xtv_modelRows(self)) return false;
+    if (row >= xtv_visibleRows(self)) return false;
     /* 无子条目 ⇒ 指示器不存在（Qt itemDecorationRect 的
      * hasVisibleChildren 前置，qtreeview.cpp:3916-3917）⇒ 不可命中。 */
     if (!xtvw_rowHasChildren(self, row)) return false;
@@ -3293,7 +3719,7 @@ static void VXTreeView_keyPressEvent(XWidget* self, XEvent* event)
     current = tv->m_base.m_currentRow;
     switch (key) {
     case XKey_Left:
-        if (current >= 0 && current < xtv_modelRows(tv) &&
+        if (current >= 0 && current < xtv_visibleRows(tv) &&
             XTreeView_isExpanded(tv, current)) {
             XTreeView_collapse(tv, current); /* 展开行收拢。 */
             XWidget_update(self);
@@ -3306,7 +3732,7 @@ static void VXTreeView_keyPressEvent(XWidget* self, XEvent* event)
         }
         return;
     case XKey_Right:
-        if (current >= 0 && current < xtv_modelRows(tv) &&
+        if (current >= 0 && current < xtv_visibleRows(tv) &&
             !XTreeView_isExpanded(tv, current)) {
             XTreeView_expand(tv, current); /* 折叠行展开。 */
             XWidget_update(self);
@@ -3319,17 +3745,17 @@ static void VXTreeView_keyPressEvent(XWidget* self, XEvent* event)
         }
         return;
     case XKey_Plus:
-        if (current >= 0 && current < xtv_modelRows(tv))
+        if (current >= 0 && current < xtv_visibleRows(tv))
             XTreeView_expand(tv, current);
         XWidget_update(self);
         return;
     case XKey_Minus:
-        if (current >= 0 && current < xtv_modelRows(tv))
+        if (current >= 0 && current < xtv_visibleRows(tv))
             XTreeView_collapse(tv, current);
         XWidget_update(self);
         return;
     case XKey_Asterisk:
-        if (current >= 0 && current < xtv_modelRows(tv))
+        if (current >= 0 && current < xtv_visibleRows(tv))
             XTreeView_expandRecursively(tv, current);
         XWidget_update(self);
         return;
@@ -3829,13 +4255,13 @@ static void VXTreeView_paintEvent(XWidget* self, XEvent* event)
     /* 〔view-root〕焦点门禁界按根下有效维度。 */
     rowFocusWanted = (tv->m_allColumnsShowFocus && XWidget_hasFocus(self) &&
                       view->m_currentRow >= 0 &&
-                      view->m_currentRow < xtv_modelRows(tv) &&
+                      view->m_currentRow < xtv_visibleRows(tv) &&
                       curCol >= 0 && curCol < xtv_modelCols(tv) &&
                       (xtv_columnDrawn(tv, curCol, colLeft, colRight) ||
                        curCol < colLeft || curCol >= colRight));
     cellFocusWanted = (!tv->m_allColumnsShowFocus && XWidget_hasFocus(self) &&
                        view->m_currentRow >= 0 &&
-                       view->m_currentRow < xtv_modelRows(tv) &&
+                       view->m_currentRow < xtv_visibleRows(tv) &&
                        xtv_columnDrawn(tv, curCol, colLeft, colRight));
     cellX = 0;
     cellW = 0;
@@ -3889,7 +4315,8 @@ static void VXTreeView_paintEvent(XWidget* self, XEvent* event)
     }
     /* 〔view-root〕行枚举 = 根下有效行数（Qt QTreeView::paintEvent 经
      * d->viewItems——由 layout(parent=d->root) 扁平化）。 */
-    rows = xtv_modelRows(tv);
+    /* 〔VIEWITEMS 波2〕行枚举 = viewItems（含展开子行）。 */
+    rows = xtv_visibleRows(tv);
     y = (tv->m_headerHidden ? 0 : XTREEVIEW_HEADER_H) -
         xtvw_scrollOffsetY(tv);
     focusY = 0;
@@ -3975,9 +4402,10 @@ static void VXTreeView_paintEvent(XWidget* self, XEvent* event)
             }
         }
         if (!col0Hidden) {
-            /* 〔SP-03〕可见行 → 根下子索引后取角色文本。 */
-            const char* text = XAbstractItemView_itemText(
-                view, row, 0, XItemDataRole_DisplayRole);
+            /* 〔SP-03〕可见行 → 根下子索引后取角色文本。
+             * 〔VIEWITEMS 波2〕取数走 viewItems 索引（子行=childIndexAt）。 */
+            const char* text = xtv_visibleItemText(
+                self, row, 0, XItemDataRole_DisplayRole);
             /* [局部刷新 2026-11-22] 文本墨迹横向门（换行/单行共用）：
              * 脏区整体在文本左缘左侧（留 4px 字形侧承余量）⇒ 本行文本
              * 不画——省略/整形一并省掉。 */
