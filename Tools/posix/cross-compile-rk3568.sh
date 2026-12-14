@@ -14,7 +14,7 @@
 #
 # 依赖: Windows 侧 Git Bash + WSL 发行版 Ubuntu(root)，
 #       内含 /root/toolchain-aarch64.cmake 与 /root/board-sysroot。
-# 踩坑实录见 docs/cross-compile-rk3568.md；本脚本固化其中 §4/§6 的结论：
+# 踩坑实录见 docs/cross-compile.md#chapter-1；本脚本固化其中 §4/§6 的结论：
 # 源码必须走 git archive（tar 直读 DrvFs 会静默丢文件）、
 # 必须补 gitignore 的 CMake_Config.cmake、产物 GLIBC 上限必须 ≤ 2.31。
 set -euo pipefail
@@ -43,7 +43,7 @@ SECONDS=0
 # ---------- 0. 环境预检 ----------
 wsl -d "$WSL_DISTRO" -u root -- bash -c \
     "test -f /root/toolchain-aarch64.cmake && test -d /root/board-sysroot" \
-    || { echo "错误: WSL/$WSL_DISTRO 不可用或缺 /root/toolchain-aarch64.cmake、/root/board-sysroot（见 docs/cross-compile-rk3568.md §2/§3）"; exit 1; }
+    || { echo "错误: WSL/$WSL_DISTRO 不可用或缺 /root/toolchain-aarch64.cmake、/root/board-sysroot（见 docs/cross-compile.md#chapter-1 §2/§3）"; exit 1; }
 
 # ---------- 1. 同步源码: git archive <快照> → WSL ----------
 # 快照来源：--worktree 时取**暂存区快照**（git write-tree），

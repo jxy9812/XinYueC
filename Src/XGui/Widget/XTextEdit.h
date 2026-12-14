@@ -175,6 +175,15 @@ typedef struct XTextEdit
        口径）⇒ 不得搬运，文档回落「按编辑缓冲重建」口径（既有行为）。
        仅在 autoFormatting 含 AutoBulletList 时为 true。 */
     bool m_autoBulletDocSync; /**< 增量镜像对齐位（见上）。 */
+    /* [SCROLLANCHOR 2026-12-10 尾部追加] 不可见期间挂起的锚点名（对标
+       QTextEditPrivate::anchorToScrollToWhenVisible，qtextedit_p.h:99；
+       行为 qtextedit.cpp:2379-2382 / :1895-1898）：scrollToAnchor 在
+       isVisible()==false 时**只记名不滚动**——不可见时滚动范围未建，
+       立即 setValue 会被钳成 0 且显示后无补滚，整次调用丢失。show
+       路径首帧消费：调 scrollToAnchor（此刻已可见，走真实滚动）后清空。
+       单槽位（后调盖前调）与 Qt 同口径；文档替换/预览态切换不清本槽
+       （Qt 只有两个写点：新挂起与消费），仅析构释放。 */
+    XString* m_pendingAnchor; /**< 挂起锚点名（对象拥有；NULL=无）。 */
 } XTextEdit;
 
 /** @brief X文本Editclassinit（对标 Qt 同名接口）。
@@ -949,6 +958,20 @@ bool XTextEdit_findRegex(XTextEdit* self, const char* pattern, int flags);
  */
 XRect XTextEdit_cursorRect(const XTextEdit* self);
 
+/** @brief 指定 (行, 列) 的光标矩形（对标 QTextEdit::cursorRect(const QTextCursor&)）。
+ * @details 委托内嵌编辑器 XPlainTextEdit_cursorRectAt：QTextCursor 在本库
+ *          窄化为 (可视行, 行内 UTF-8 字节列)，由编辑器做字体同步、
+ *          (行,列)->绝对位置换算与视口平移（行左留白 2px、扣水平/垂直
+ *          滚动），与本层 XTextEdit_cursorRect 同一套度量口径。不取当前
+ *          光标位置，NULL/越界返回零矩形；内嵌编辑器常驻 (0,0) 铺满本
+ *          控件，返回矩形直接作为本控件局部坐标使用。
+ * @param self 目标控件指针；NULL 或内嵌编辑器缺失时返回零矩形。
+ * @param line 可视行号（0 起）；负数或超出可视行数返回零矩形。
+ * @param col 行内 UTF-8 字节列（越界由编辑器/控制器钳位）；负数返回零矩形。
+ * @return 控件局部坐标的光标矩形。
+ */
+XRect XTextEdit_cursorRectAt(const XTextEdit* self, int line, int col);
+
 /** @brief 返回坐标 pos 处的超链接锚点（对标 QTextEdit::anchorAt）。
  * @details 以富文本文档片段的 anchorHref 为承载，与只读预览绘制路径
  *          （VX_textEdit_paintEvent 经 xte_walkRich）同一套逐块几何
@@ -1188,8 +1211,14 @@ int XTextEdit_currentCharFormat(const XTextEdit* self);
  *             toHtml 不重写 `<a name>`；Markdown 标题不自动建锚点（Qt
  *             6.8.0 探针：setMarkdown("# Title") 的 toHtml 无 `<a name`，
  *             scrollToAnchor("Title") 按未命中处理）。
- *             ④ 未实现 Qt 的「控件不可见时暂存锚点、showEvent 再滚」
- *             （qtextedit.cpp:1895-1898）：本层调用即按当前滚动条生效。
+ *             ④ 控件不可见时挂起锚点、show 首帧再滚（Qt
+ *             qtextedit.cpp:2379-2382 + showEvent :1892-1903）：isVisible()
+ *             为假时不碰滚动条（不可见时滚动范围未建，立即 setValue 会被
+ *             钳成 0 且显示后无补滚），只把锚点名存入 m_pendingAnchor
+ *             （后调盖前调）；Show 事件里已可见则走真实滚动并清空挂起槽。
+ *             承载差异：Qt 另有 showCursorOnInitialShow（首显滚到光标，
+ *             挂起锚点存在时抑制）——本壳首显本就不滚光标，无对应状态
+ *             可抑制，见 VX_textEdit_showEvent 注释。
  * @param self 目标控件指针；可为 NULL。
  * @param anchor 锚点名称（UTF-8）；NULL/空串无操作。
  * @return 无返回值。
@@ -1315,6 +1344,22 @@ void XTextEdit_print(XTextEdit* self, void* printer);
  *             释放）；创建失败返回 NULL。
  */
 XMenu* XTextEdit_createStandardContextMenu(XTextEdit* self);
+
+/**
+ * @brief      带右键位置的标准菜单（对标
+ *             QTextEdit::createStandardContextMenu(const QPoint&)）。
+ * @details    委托内嵌编辑器 XPlainTextEdit_createStandardContextMenu_2：
+ *             控件局部点由编辑器按 xpe_toContentPos 换成内容坐标，控制器
+ *             据此灰化位置敏感动作（选区/锚点）；本层不重做坐标换算。
+ *             无参版保持旧行为（不读位置）。
+ * @param      self 目标控件指针；可为 NULL（返回 NULL）。
+ * @param      pos 控件局部坐标点（与内嵌编辑器视口同坐标，编辑器常驻
+ *             (0,0) 铺满本控件）；NULL 时退回无参版语义。
+ * @return     新建的 XMenu*；所有权转移给调用方（用 XClassDelete
+ *             释放）；创建失败返回 NULL。
+ */
+XMenu* XTextEdit_createStandardContextMenu_2(XTextEdit* self,
+                                             const XPoint* pos);
 #endif /* XMENU_ON */
 /**
  * @brief      X文本Editset文本交互Flags（对标 Qt 同名接口）。

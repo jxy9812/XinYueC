@@ -78,7 +78,7 @@ bool XGuiRemoteProto_bannerIsValid(const uint8_t* bytes)
 {
     /* 冻结口径: memcmp 字节串比较(XGuiRemote.md §3.3), 不得用整数比较。 */
     if (!bytes) return false;
-    return memcmp(bytes, "XGR1", 4) == 0;
+    return XMemcmp(bytes, "XGR1", 4) == 0;
 }
 
 uint16_t XGuiRemoteProto_bannerVersion(const uint8_t* bytes)
@@ -103,7 +103,7 @@ int64_t XGuiRemoteProto_writeFrame(XIODevice* device, XGuiRemoteMsgType type,
     XGuiRemoteProto_putU32(frame, (uint32_t)payloadBytes);
     frame[4] = (uint8_t)type;
     if (payloadBytes != 0) {
-        memcpy(frame + XGUI_REMOTE_FRAME_HEADER_BYTES, payload, payloadBytes);
+        XMemcpy(frame + XGUI_REMOTE_FRAME_HEADER_BYTES, payload, payloadBytes);
     }
 
     int64_t accepted = XIODevice_write_1(device, (const char*)frame,
@@ -132,7 +132,7 @@ int64_t XGuiRemoteProto_writeFrame(XIODevice* device, XGuiRemoteMsgType type,
 void XGuiRemoteFrameReader_init(XGuiRemoteFrameReader* reader)
 {
     if (!reader) return;
-    memset(reader, 0, sizeof(*reader));
+    XMemset(reader, 0, sizeof(*reader));
 }
 
 void XGuiRemoteFrameReader_deinit(XGuiRemoteFrameReader* reader)
@@ -168,7 +168,7 @@ static bool frameReaderReserve(XGuiRemoteFrameReader* reader, size_t newCap)
     uint8_t* p = (uint8_t*)XMemory_malloc(grown, XMEMORY_TYPE_SYSTEM);
     if (!p) return false;
     if (reader->payload) {
-        memcpy(p, reader->payload, reader->payloadGot);
+        XMemcpy(p, reader->payload, reader->payloadGot);
         XMemory_free(reader->payload, XMEMORY_TYPE_SYSTEM);
     }
     reader->payload = p;
@@ -190,7 +190,7 @@ int XGuiRemoteFrameReader_feed(XGuiRemoteFrameReader* reader,
         /* 压实: 丢弃已消费前缀(此动作使上一帧 payload 借用指针失效,
          * 契约允许——"喂入新数据"即失效点)。 */
         if (reader->headerGot > 0) {
-            memmove(reader->payload, reader->payload + reader->headerGot,
+            XMemmove(reader->payload, reader->payload + reader->headerGot,
                     reader->payloadGot - reader->headerGot);
             reader->payloadGot -= reader->headerGot;
             reader->headerGot = 0;
@@ -201,7 +201,7 @@ int XGuiRemoteFrameReader_feed(XGuiRemoteFrameReader* reader,
                 return -1;
             }
         }
-        memcpy(reader->payload + reader->payloadGot, data, dataBytes);
+        XMemcpy(reader->payload + reader->payloadGot, data, dataBytes);
         reader->payloadGot += dataBytes;
     }
 
@@ -225,7 +225,7 @@ int XGuiRemoteFrameReader_feed(XGuiRemoteFrameReader* reader,
          * 兼作帧负载借用指针, 有效至下次 feed 返回 >0 或 deinit);
          * 拷贝目标 [0,len) 恒在已消费区间, 不触碰未解析字节。 */
         reader->type = (XGuiRemoteMsgType)head[4];
-        memmove(reader->payload, head + XGUI_REMOTE_FRAME_HEADER_BYTES,
+        XMemmove(reader->payload, head + XGUI_REMOTE_FRAME_HEADER_BYTES,
                 (size_t)payloadLen);
         reader->payloadLen = (size_t)payloadLen;
         reader->headerGot +=
@@ -450,7 +450,7 @@ bool XGuiRemoteProfile_dec(const uint8_t* payload, size_t len,
     if (!payload || !out) return false;
     if (len != PROFILE_BLOCK_BYTES) return false; /* 固定布局 */
 
-    memset(out, 0, sizeof(*out));
+    XMemset(out, 0, sizeof(*out));
     size_t off = 0;
     out->wireFormat = (XGuiRemotePixelFormat)payload[off++];
     out->codec = (XGuiRemoteCodecId)payload[off++];
@@ -534,7 +534,7 @@ static bool decString16(DecCursor* c, char* buf, size_t bufCap, uint16_t* lenOut
     if (!decU16(c, &n)) return false;
     if ((size_t)n > bufCap) return false;
     if (!decTake(c, n, &p)) return false;
-    if (n > 0) memcpy(buf, p, n);
+    if (n > 0) XMemcpy(buf, p, n);
     if ((size_t)n < bufCap) buf[n] = '\0'; /* 缓冲保证终止 */
     *lenOut = n;
     return true;
@@ -551,7 +551,7 @@ static size_t encStringLen(const uint16_t* declared, size_t bufCap)
 static void encString16(uint8_t* out, size_t off, const char* s, size_t n)
 {
     XGuiRemoteProto_putU16(out + off, (uint16_t)n);
-    if (n > 0) memcpy(out + off + 2, s, n);
+    if (n > 0) XMemcpy(out + off + 2, s, n);
 }
 
 static bool authMethodValid(uint8_t m)
@@ -601,7 +601,7 @@ bool XGuiRemoteProto_decHello(const uint8_t* payload, size_t len,
                               XGuiRemoteMsgHello* out)
 {
     if (!payload || !out) return false;
-    memset(out, 0, sizeof(*out));
+    XMemset(out, 0, sizeof(*out));
     DecCursor c = { payload, len, 0 };
     if (!decU16(&c, &out->protocolVersion)) return false;
     if (!decU32(&c, &out->capabilities)) return false;
@@ -625,7 +625,7 @@ size_t XGuiRemoteProto_encAuthChallenge(uint8_t* out, size_t cap,
     if (cap < needed) return 0;
     out[0] = msg->method;
     XGuiRemoteProto_putU16(out + 1, (uint16_t)nonceLen);
-    if (nonceLen > 0) memcpy(out + 3, msg->nonce, nonceLen);
+    if (nonceLen > 0) XMemcpy(out + 3, msg->nonce, nonceLen);
     return needed;
 }
 
@@ -633,7 +633,7 @@ bool XGuiRemoteProto_decAuthChallenge(const uint8_t* payload, size_t len,
                                       XGuiRemoteMsgAuthChallenge* out)
 {
     if (!payload || !out) return false;
-    memset(out, 0, sizeof(*out));
+    XMemset(out, 0, sizeof(*out));
     DecCursor c = { payload, len, 0 };
     if (!decU8(&c, &out->method)) return false;
     if (!authMethodValid(out->method)) return false; /* method: 封闭枚举 */
@@ -654,7 +654,7 @@ size_t XGuiRemoteProto_encAuthResponse(uint8_t* out, size_t cap,
     size_t needed = 2 + n;
     if (cap < needed) return 0;
     XGuiRemoteProto_putU16(out, (uint16_t)n);
-    if (n > 0) memcpy(out + 2, msg->response, n);
+    if (n > 0) XMemcpy(out + 2, msg->response, n);
     return needed;
 }
 
@@ -662,7 +662,7 @@ bool XGuiRemoteProto_decAuthResponse(const uint8_t* payload, size_t len,
                                      XGuiRemoteMsgAuthResponse* out)
 {
     if (!payload || !out) return false;
-    memset(out, 0, sizeof(*out));
+    XMemset(out, 0, sizeof(*out));
     DecCursor c = { payload, len, 0 };
     if (!decString16(&c, (char*)out->response, XGUI_REMOTE_AUTH_RESPONSE_BYTES,
                      &out->responseBytes)) return false;
@@ -688,7 +688,7 @@ bool XGuiRemoteProto_decAuthResult(const uint8_t* payload, size_t len,
                                    XGuiRemoteMsgAuthResult* out)
 {
     if (!payload || !out) return false;
-    memset(out, 0, sizeof(*out));
+    XMemset(out, 0, sizeof(*out));
     DecCursor c = { payload, len, 0 };
     if (!decU8(&c, &out->ok)) return false;
     if (!decString16(&c, out->text, XGUI_REMOTE_MAX_MSG_BYTES,
@@ -723,7 +723,7 @@ bool XGuiRemoteProto_decFbMeta(const uint8_t* payload, size_t len,
                                XGuiRemoteMsgFbMeta* out)
 {
     if (!payload || !out) return false;
-    memset(out, 0, sizeof(*out));
+    XMemset(out, 0, sizeof(*out));
     DecCursor c = { payload, len, 0 };
     if (!decU16(&c, &out->width)) return false;
     if (!decU16(&c, &out->height)) return false;
@@ -758,7 +758,7 @@ bool XGuiRemoteProto_decFbRequest(const uint8_t* payload, size_t len,
                                   XGuiRemoteMsgFbRequest* out)
 {
     if (!payload || !out) return false;
-    memset(out, 0, sizeof(*out));
+    XMemset(out, 0, sizeof(*out));
     DecCursor c = { payload, len, 0 };
     if (!decU8(&c, &out->mode)) return false;
     if (out->mode > 1) return false; /* mode: 封闭枚举(0=增量,1=全量) */
@@ -789,7 +789,7 @@ bool XGuiRemoteProto_decFbUpdate(const uint8_t* payload, size_t len,
 {
     if (!payload || !out) return false;
     if (len < XGUI_REMOTE_FB_UPDATE_HEADER_BYTES) return false;
-    memset(out, 0, sizeof(*out));
+    XMemset(out, 0, sizeof(*out));
     DecCursor c = { payload, len, 0 };
     if (!decU32(&c, &out->sequence)) return false;
     if (!decU16(&c, &out->tileCount)) return false;
@@ -821,7 +821,7 @@ size_t XGuiRemoteProto_encFbTile(uint8_t* out, size_t cap,
     out[9] = tile->flags;
     XGuiRemoteProto_putU32(out + 10, tile->payloadBytes);
     if (tile->payloadBytes > 0) {
-        memcpy(out + FB_TILE_FIXED_BYTES, encodedPixels, tile->payloadBytes);
+        XMemcpy(out + FB_TILE_FIXED_BYTES, encodedPixels, tile->payloadBytes);
     }
     return needed;
 }
@@ -833,7 +833,7 @@ bool XGuiRemoteProto_decFbTile(const uint8_t* payload, size_t len, size_t offset
     if (offset > len) return false;
     if (len - offset < FB_TILE_FIXED_BYTES) return false;
 
-    memset(tileOut, 0, sizeof(*tileOut));
+    XMemset(tileOut, 0, sizeof(*tileOut));
     DecCursor c = { payload, len, offset };
     if (!decU16(&c, &tileOut->x)) return false;
     if (!decU16(&c, &tileOut->y)) return false;
@@ -866,7 +866,7 @@ bool XGuiRemoteProto_decFbAck(const uint8_t* payload, size_t len,
                               XGuiRemoteMsgFbAck* out)
 {
     if (!payload || !out) return false;
-    memset(out, 0, sizeof(*out));
+    XMemset(out, 0, sizeof(*out));
     DecCursor c = { payload, len, 0 };
     if (!decU32(&c, &out->ackSequence)) return false;
     if (!decU32(&c, &out->windowBytes)) return false;
@@ -893,7 +893,7 @@ bool XGuiRemoteProto_decInputKey(const uint8_t* payload, size_t len,
                                  XGuiRemoteMsgInputKey* out)
 {
     if (!payload || !out) return false;
-    memset(out, 0, sizeof(*out));
+    XMemset(out, 0, sizeof(*out));
     DecCursor c = { payload, len, 0 };
     if (!decU8(&c, &out->action)) return false;
     if (out->action != XGUI_REMOTE_KEY_PRESS &&
@@ -927,7 +927,7 @@ bool XGuiRemoteProto_decInputPointer(const uint8_t* payload, size_t len,
                                      XGuiRemoteMsgInputPointer* out)
 {
     if (!payload || !out) return false;
-    memset(out, 0, sizeof(*out));
+    XMemset(out, 0, sizeof(*out));
     DecCursor c = { payload, len, 0 };
     if (!decU8(&c, &out->action)) return false;
     if (out->action > XGUI_REMOTE_PTR_DBL_CLICK) return false; /* 封闭枚举 */
@@ -967,7 +967,7 @@ bool XGuiRemoteProto_decInputWheel(const uint8_t* payload, size_t len,
                                    XGuiRemoteMsgInputWheel* out)
 {
     if (!payload || !out) return false;
-    memset(out, 0, sizeof(*out));
+    XMemset(out, 0, sizeof(*out));
     DecCursor c = { payload, len, 0 };
     uint16_t angleX, angleY, pixelX, pixelY, x, y;
     if (!decU16(&c, &angleX)) return false;
@@ -1023,7 +1023,7 @@ bool XGuiRemoteProto_decInputTouch(const uint8_t* payload, size_t len,
                                    XGuiRemoteMsgInputTouch* out)
 {
     if (!payload || !out) return false;
-    memset(out, 0, sizeof(*out));
+    XMemset(out, 0, sizeof(*out));
     DecCursor c = { payload, len, 0 };
     if (!decU8(&c, &out->action)) return false;
     if (out->action > XGUI_REMOTE_TOUCH_CANCEL) return false; /* 封闭枚举 */
@@ -1076,7 +1076,7 @@ bool XGuiRemoteProto_decInputIme(const uint8_t* payload, size_t len,
                                  XGuiRemoteMsgInputIme* out)
 {
     if (!payload || !out) return false;
-    memset(out, 0, sizeof(*out));
+    XMemset(out, 0, sizeof(*out));
     DecCursor c = { payload, len, 0 };
     if (!decString16(&c, out->preedit, XGUI_REMOTE_MAX_TEXT_BYTES,
                      &out->preeditBytes)) return false;
@@ -1113,7 +1113,7 @@ bool XGuiRemoteProto_decProfileSet(const uint8_t* payload, size_t len,
                                    XGuiRemoteMsgProfileSet* out)
 {
     if (!payload || !out) return false;
-    memset(out, 0, sizeof(*out));
+    XMemset(out, 0, sizeof(*out));
     DecCursor c = { payload, len, 0 };
     if (!decU8(&c, &out->profileId)) return false;
     if (!profileIdValid(out->profileId)) return false; /* 封闭枚举 */
@@ -1145,7 +1145,7 @@ bool XGuiRemoteProto_decProfileResult(const uint8_t* payload, size_t len,
                                       XGuiRemoteMsgProfileResult* out)
 {
     if (!payload || !out) return false;
-    memset(out, 0, sizeof(*out));
+    XMemset(out, 0, sizeof(*out));
     DecCursor c = { payload, len, 0 };
     if (!decU8(&c, &out->accepted)) return false;      /* 开放, 不校验 */
     if (!decU8(&c, &out->profileId)) return false;
@@ -1192,7 +1192,7 @@ bool XGuiRemoteProto_decUdpOffer(const uint8_t* payload, size_t len,
                                  XGuiRemoteMsgUdpOffer* out)
 {
     if (!payload || !out) return false;
-    memset(out, 0, sizeof(*out));
+    XMemset(out, 0, sizeof(*out));
     DecCursor c = { payload, len, 0 };
     if (!decU16(&c, &out->udpPort)) return false;
     if (!decU32(&c, &out->sessionToken)) return false;
@@ -1214,7 +1214,7 @@ bool XGuiRemoteProto_decUdpBind(const uint8_t* payload, size_t len,
                                 XGuiRemoteMsgUdpBind* out)
 {
     if (!payload || !out) return false;
-    memset(out, 0, sizeof(*out));
+    XMemset(out, 0, sizeof(*out));
     DecCursor c = { payload, len, 0 };
     if (!decU32(&c, &out->sessionToken)) return false;
     if (!decU16(&c, &out->clientUdpPort)) return false;
@@ -1234,7 +1234,7 @@ bool XGuiRemoteProto_decUdpResult(const uint8_t* payload, size_t len,
                                   XGuiRemoteMsgUdpResult* out)
 {
     if (!payload || !out) return false;
-    memset(out, 0, sizeof(*out));
+    XMemset(out, 0, sizeof(*out));
     DecCursor c = { payload, len, 0 };
     if (!decU8(&c, &out->active)) return false;
     return c.off == c.len;
@@ -1253,7 +1253,7 @@ bool XGuiRemoteProto_decUdpMode(const uint8_t* payload, size_t len,
                                 XGuiRemoteMsgUdpMode* out)
 {
     if (!payload || !out) return false;
-    memset(out, 0, sizeof(*out));
+    XMemset(out, 0, sizeof(*out));
     DecCursor c = { payload, len, 0 };
     if (!decU8(&c, &out->mode)) return false;
     return c.off == c.len;
@@ -1278,7 +1278,7 @@ bool XGuiRemoteProto_decBye(const uint8_t* payload, size_t len,
                             XGuiRemoteMsgBye* out)
 {
     if (!payload || !out) return false;
-    memset(out, 0, sizeof(*out));
+    XMemset(out, 0, sizeof(*out));
     DecCursor c = { payload, len, 0 };
     if (!decU8(&c, &out->reason)) return false;
     if (!decString16(&c, out->text, XGUI_REMOTE_MAX_MSG_BYTES,
@@ -1305,7 +1305,7 @@ bool XGuiRemoteProto_decError(const uint8_t* payload, size_t len,
                               XGuiRemoteMsgError* out)
 {
     if (!payload || !out) return false;
-    memset(out, 0, sizeof(*out));
+    XMemset(out, 0, sizeof(*out));
     DecCursor c = { payload, len, 0 };
     if (!decU16(&c, &out->code)) return false;
     if (!decString16(&c, out->text, XGUI_REMOTE_MAX_MSG_BYTES,

@@ -53,6 +53,22 @@
 static int s_highlighted;   /**< highlighted/textHighlighted 次数。 */
 static int s_lastRow;       /**< highlightedRow 载荷。 */
 static int s_popupDestroyed;/**< setPopup 接管删除弹层的 destroyed 探针。 */
+static int s_activated;     /**< activated(text) 次数。 */
+static int s_activatedRow;  /**< activatedIndex(row) 载荷。 */
+
+static void xc_slotActivated(XObject* receiver, XVarList* args)
+{
+    (void)receiver;
+    (void)args;
+    ++s_activated;
+}
+
+static void xc_slotActivatedIndex(XObject* receiver, XVarList* args)
+{
+    (void)receiver;
+    ++s_activated;
+    if (args) s_activatedRow = XVarList_arg(args, int);
+}
 
 static void xc_slotPopupDestroyed(XObject* receiver, XVarList* args)
 {
@@ -237,6 +253,17 @@ XQ_TEST(XCompleter, prefixFiltering)
     XQ_EQ_I64(XCompleter_completionCount(c), 1);
     XCompleter_setFilterMode(c, XCompleterFilterMode_StartsWith);
     XQ_EQ_I64(XCompleter_completionCount(c), 0);
+    /* Qt 6.8 qcompleter.cpp:1166-1183：同值早退（不重建，当前行不复位）；
+       非法值告警且原样保留。旧实现两路都重建并写入非法模式。 */
+    XCompleter_setCompletionPrefix_2(c, "");
+    XQ_EQ_I64(XCompleter_completionCount(c), 3);
+    XQ_CHECK(XCompleter_setCurrentRow(c, 1));
+    XCompleter_setFilterMode(c, XCompleterFilterMode_StartsWith); /* 同值。 */
+    XQ_EQ_I64(XCompleter_currentRow(c), 1);
+    XQ_EQ_I64(XCompleter_filterMode(c), XCompleterFilterMode_StartsWith);
+    XCompleter_setFilterMode(c, (XCompleterFilterMode)99);       /* 非法值。 */
+    XQ_EQ_I64(XCompleter_filterMode(c), XCompleterFilterMode_StartsWith);
+    XQ_EQ_I64(XCompleter_currentRow(c), 1);
 
     /* 大小写：默认敏感（未命中），切不敏感后命中。 */
     XCompleter_setCompletionPrefix_2(c, "Al");
@@ -782,7 +809,12 @@ XQ_TEST(XCompleter, setModelSameModelIsNoOp)
     XQ_REQUIRE(text != NULL);
     XQ_EQ_STR(text, "apple");
     XFree_System(text);
-    XQ_EQ_I64(s_highlighted, 0); /* setCurrentRow 不发 highlighted */
+    /* Qt 弹层当前导航/选择变化也发 highlighted（qcompleter.cpp:838-876
+       _q_completionSelected → _q_complete(index,true)）；X 的弹层导航走
+       setCurrentRow，故行真变时成对发 highlighted/highlightedRow。
+       旧断言「setCurrentRow 不发 highlighted」锁的是错行为，已订正。 */
+    XQ_EQ_I64(s_highlighted, 2); /* 两个探针槽各记一次（文本 + 行）。 */
+    XQ_EQ_I64(s_lastRow, 1);
 
     /* 同模型重设：Qt 同模型早退 ⇒ 状态原样、完成类信号零重发。 */
     XCompleter_setModel(c, a);
@@ -793,8 +825,8 @@ XQ_TEST(XCompleter, setModelSameModelIsNoOp)
     XQ_EQ_STR(text, "apple");                    /* 不被打回 apricot */
     XFree_System(text);
     XQ_EQ_I64(XCompleter_completionCount(c), 3); /* 候选不变 */
-    XQ_EQ_I64(s_highlighted, 0);                 /* highlighted 零重发 */
-    XQ_EQ_I64(s_lastRow, -1);                    /* highlightedRow 零发射 */
+    XQ_EQ_I64(s_highlighted, 2);  /* 同模型早退：不重发（保留导航值）。 */
+    XQ_EQ_I64(s_lastRow, 1);      /* highlightedRow 同样保留导航值。 */
     /* 连接表对账：同模型重设不摘/不挂 ⇒ 连接数不叠加（既有守卫语义保持）。 */
     XQ_EQ_I64(XObject_receivers((XObject*)a,
                XSignal(XAbstractItemModel_dataChanged_signal)), 1);
@@ -825,6 +857,70 @@ XQ_TEST(XCompleter, setModelSameModelIsNoOp)
     XClassDelete((XClass*)c);
     XClassDelete((XClass*)a);
     XClassDelete((XClass*)b);
+}
+
+/* ==================== 键盘采纳发 activated 对 ========================== */
+XQ_TEST(XCompleter, acceptCurrentEmitsActivatedPair)
+{
+    XAbstractItemModel* model = xc_makeModel();
+    XCompleter* c;
+    XQ_REQUIRE(model != NULL);
+    c = XCompleter_create_2(model, NULL);
+    XQ_REQUIRE(c != NULL);
+    XObject_connect((XObject*)c,
+                    (size_t)XCompleter_activated_signal(NULL, NULL),
+                    (XObject*)c, xc_slotActivated, XConnectionType_Direct);
+    XObject_connect((XObject*)c,
+                    (size_t)XCompleter_activatedIndex_signal(NULL, 0, 0),
+                    (XObject*)c, xc_slotActivatedIndex,
+                    XConnectionType_Direct);
+
+    /* Qt 6.8 qcompleter.cpp:1394-1400 的 Return/Enter/Tab 采纳与鼠标
+       点击同一发射点 _q_complete(index,false)：activated(index)+text。
+       旧 X 键盘路径只写回文本，零发射。 */
+    s_activated = 0;
+    s_activatedRow = -1;
+    XQ_CHECK(XCompleter_setCurrentRow(c, 1)); /* beta。 */
+    XCompleter_acceptCurrent(c);
+    XQ_EQ_I64(s_activated, 2);
+    XQ_EQ_I64(s_activatedRow, 1);
+
+    XClassDelete((XClass*)c);
+    XClassDelete((XClass*)model);
+}
+
+/* ==================== complete() 不重建/不重置当前行 ==================== */
+XQ_TEST(XCompleter, completeKeepsCurrentRow)
+{
+    XAbstractItemModel* model = xc_makeModel();
+    XCompleter* c;
+    char* text;
+    XQ_REQUIRE(model != NULL);
+    c = XCompleter_create_2(model, NULL);
+    XQ_REQUIRE(c != NULL);
+    XQ_EQ_I64(XCompleter_completionCount(c), 3);
+
+    /* Qt 6.8 qcompleter.cpp:1500-1526：complete() 不改当前行。旧 X 每次
+       complete 都 rebuild ⇒ 下面两断言必红（行被打回 0）。 */
+    XQ_CHECK(XCompleter_setCurrentRow(c, 2));
+    XCompleter_complete(c);
+    XQ_EQ_I64(XCompleter_currentRow(c), 2);
+    text = xc_current(c);
+    XQ_REQUIRE(text != NULL);
+    XQ_EQ_STR(text, "gamma");
+    XFree_System(text);
+
+    /* 前缀真变了才重建：当前行回 0、首项 beta。 */
+    XCompleter_setCompletionPrefix_2(c, "b");
+    XCompleter_complete(c);
+    XQ_EQ_I64(XCompleter_currentRow(c), 0);
+    text = xc_current(c);
+    XQ_REQUIRE(text != NULL);
+    XQ_EQ_STR(text, "beta");
+    XFree_System(text);
+
+    XClassDelete((XClass*)c);
+    XClassDelete((XClass*)model);
 }
 
 #endif /* XWIDGET_ON && XTABLEWIDGET_ON */

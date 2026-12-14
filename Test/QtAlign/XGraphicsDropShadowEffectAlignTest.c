@@ -269,20 +269,31 @@ XQ_TEST(XGraphicsDropShadowEffect, offsetOverloads)
     XGraphicsDropShadowEffect_setBlurRadius(shadow, 4.0f);
     XQ_EQ_I64(s_radiusCount, 1);
 
-    /* [P0-61 2026-11-11] **近等值**早退：Qt 用 qFuzzyCompare
-       （qgraphicseffect.cpp:954：
-        `if (qFuzzyCompare(d->filter->blurRadius(), blurRadius)) return;`）。
-       nextafterf(4,5) 与 4.0 相对差 1.2e-7 < 1e-5 ⇒ 视为同值：不发射、
-       不改存值。 */
+    /* [P0-61 2026-11-11 / 2026-12-10 订正] 早退判据 = Qt **double** 重载
+       qFuzzyCompare（qgraphicseffect.cpp:954：
+        `if (qFuzzyCompare(d->filter->blurRadius(), blurRadius)) return;`，
+        实参 qreal=double ⇒ 走 double 重载，qnumeric.h:388-391 因子 1e12）。
+       nextafterf(4,5) 与 4.0 相对差 ~1.2e-7 > 1e-12 → 判**不等**：与 Qt
+       一致发射并存新值；同值（相对差 0）才早退；0 与极小值不判等。 */
+    /* 1 ulp：Qt double 口径判不等 → 照发（旧 float 口径误早退）。 */
     XGraphicsDropShadowEffect_setBlurRadius(shadow, nextafterf(4.0f, 5.0f));
-    XQ_EQ_I64(s_radiusCount, 1);
-    XQ_CHECK_MSG(XGraphicsDropShadowEffect_blurRadius(shadow) == 4.0f,
-                 "近等值早退不得改写存储值");
-    /* 真差别（4.5 vs 4.0）必须照常发射；随后复位到包围盒用例用的 4.0。 */
-    XGraphicsDropShadowEffect_setBlurRadius(shadow, 4.5f);
     XQ_EQ_I64(s_radiusCount, 2);
-    XGraphicsDropShadowEffect_setBlurRadius(shadow, 4.0f);
+    XQ_CHECK(XGraphicsDropShadowEffect_blurRadius(shadow) ==
+             nextafterf(4.0f, 5.0f));
+    /* 同值早退：不发射、不改存值。 */
+    XGraphicsDropShadowEffect_setBlurRadius(shadow, nextafterf(4.0f, 5.0f));
+    XQ_EQ_I64(s_radiusCount, 2);
+    /* 0 与极小值不判等：置零保护下 0 → 1e-30 必须发射。 */
+    XGraphicsDropShadowEffect_setBlurRadius(shadow, 0.0f);
     XQ_EQ_I64(s_radiusCount, 3);
+    XGraphicsDropShadowEffect_setBlurRadius(shadow, 1e-30f);
+    XQ_EQ_I64(s_radiusCount, 4);
+    XQ_CHECK(XGraphicsDropShadowEffect_blurRadius(shadow) == 1e-30f);
+    /* 真差别（4.5 vs 1e-30）必须照常发射；随后复位到包围盒用例用的 4.0。 */
+    XGraphicsDropShadowEffect_setBlurRadius(shadow, 4.5f);
+    XQ_EQ_I64(s_radiusCount, 5);
+    XGraphicsDropShadowEffect_setBlurRadius(shadow, 4.0f);
+    XQ_EQ_I64(s_radiusCount, 6);
     XQ_CHECK(XGraphicsDropShadowEffect_blurRadius(shadow) == 4.0f);
 
     XColor_init_rgb(&color, 255, 0, 0, 200);

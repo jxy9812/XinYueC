@@ -130,3 +130,53 @@ XQ_TEST(XMemory, systemReallocPreservesContent)
 
     XFree_System(p);
 }
+
+/* ---- ⑤ 对齐分配契约：XAlignedMalloc_System ↔ XAlignedFree_System ----
+ * [2026-12-13] FatFS diskio 两平台曾把对齐块用 XFree_System 释放（对齐块
+ * 前 8B 是原始分配指针，按普通系统块头解析 ⇒ free 错地址 / invalid free）。
+ * 本用例锁框架对齐分配 API 的契约：返回指针满足请求对齐、内容可读写、
+ * 由 XAlignedFree_System 正常回收（漏释放由用例级泄漏门兜底）。 */
+XQ_TEST(XMemory, alignedMallocFreePairing)
+{
+    static const size_t kAligns[] = { 16, 64, 512 };
+    const size_t kSize = 2048;
+    size_t ai;
+    size_t i;
+
+    for (ai = 0; ai < sizeof(kAligns) / sizeof(kAligns[0]); ++ai) {
+        size_t align = kAligns[ai];
+        unsigned char* p =
+            (unsigned char*)XAlignedMalloc_System(kSize, align);
+        XQ_REQUIRE(p != NULL);
+        XQ_CHECK_MSG(((size_t)p % align) == 0,
+                     "返回指针必须按 %zu 字节对齐（实际地址 %p）",
+                     align, (void*)p);
+        for (i = 0; i < kSize; ++i)
+            p[i] = (unsigned char)(i ^ (unsigned char)align);
+        for (i = 0; i < kSize; ++i)
+            XQ_CHECK(p[i] == (unsigned char)(i ^ (unsigned char)align));
+        XAlignedFree_System(p);
+    }
+}
+
+/* ---- ⑥ 平台堆治理入口：XMemory_systemTrim 可调用且不影响后续分配 ----
+ * [2026-12-13] XGuiServer 会话关闭原直接 extern malloc_trim（glibc 专有、
+ * MSVC 无声明）。现收口到 XMemory_systemTrim：glibc 下调 malloc_trim(0)，
+ * 其他平台空操作。本用例锁定 API 存在、可重复调用，且 trim 后系统堆仍能
+ * 正常分配/读写/释放（trim 只归还空闲页，不得破坏在用块）。 */
+XQ_TEST(XMemory, systemTrimSmoke)
+{
+    unsigned char* p;
+    int i;
+
+    for (i = 0; i < 3; ++i)
+        XMemory_systemTrim();
+    p = (unsigned char*)XMalloc_System(256);
+    XQ_REQUIRE(p != NULL);
+    p[0] = 0x5A;
+    p[255] = 0xA5;
+    XQ_CHECK(p[0] == 0x5A);
+    XQ_CHECK(p[255] == 0xA5);
+    XFree_System(p);
+    XMemory_systemTrim();
+}

@@ -15,8 +15,11 @@
  *               setMinimumDuration/minimumDuration（默认 4000ms）、
  *               cancel()/wasCanceled、forceShow；
  *             - 打开：open_2（对标经 using QDialog::open 再导出的
- *               open(receiver,member)：窗口模态非阻塞显示 + 关闭自动
- *               断开；无参 open 由基类 XDialog_open 承接）；
+ *               open(receiver,member)：窗口模态非阻塞显示 + 把 receiver
+ *               槽连到 **canceled()**（非 finished(int)；
+ *               qprogressdialog.cpp:823-834），取消/reset/关闭后自动断开
+ *               （对标 reset→_q_disconnectOnClose，:565-571）；无参 open
+ *               由基类 XDialog_open 承接）；
  *             - 信号：canceled()（空参；**取消按钮点击 / Escape 快捷键**
  *               发射，与 Qt 的 clicked→canceled、QKeySequence::Cancel→
  *               canceled 同源；`cancel()` 本身不发信号，对齐
@@ -80,8 +83,9 @@ typedef struct XProgressDialog
                                       替换/析构时删除；NULL=未设置）。 */
     XLabel* m_label;             /**< 自定义标签控件（拥有；对标 setLabel）。 */
     XPushButton* m_cancelButton; /**< 自定义取消按钮（拥有；对标 setCancelButton）。 */
-    XObject* m_openReceiver;     /**< open_2 记录的接收对象（关闭时自动断开；
-                                     对标 QDialog::open 的
+    XObject* m_openReceiver;     /**< open_2 记录的接收对象（取消/reset/
+                                     关闭时自动断开 canceled 连接；对标
+                                     QDialog::open 的
                                      receiverToDisconnectOnClose）。 */
     XSlotFunc1 m_openMember;     /**< open_2 记录的槽函数。 */
     /* [内存治理 2026-10-11] 进度值/时长均为数值域 int（setRange/setValue/
@@ -399,12 +403,14 @@ void XProgressDialog_forceShow(XProgressDialog* self);
  *             `using QDialog::open` 再导出的 open(QObject *receiver,
  *             const char *member)；open 的重载形态，按数字后缀约定
  *             命名 _2，XMessageBox_open_2 同型）。
- * @details    连接 finished(int)（载荷：结果码 int）；成员槽以 C 函数
- *             指针给定（Qt 的 const char* 槽名元对象反射无 C 对应）。
- *             无参 open 形态由基类 XDialog_open 承接。对话框关闭（关闭
- *             事件被接受收口）时自动断开该连接；cancel() 仅隐藏不发
- *             finished、不断开（对标 Qt：hide/setVisible 不发射
- *             finished，连接仅经关闭收口或下一次 open_2 断开）。
+ * @details    连接 **canceled()**（空参；Qt qprogressdialog.cpp:828-834
+ *             连的不是 finished(int)，取消按钮点击/Escape/closeEvent 都
+ *             会发射它；C 无 const char* 槽名反射，成员槽以 XSlotFunc1
+ *             函数指针给定）。无参 open 形态由基类 XDialog_open 承接。
+ *             取消按钮点击（或 Escape）发 canceled → receiver 槽被调一次，
+ *             随后取消路径收口断开（对标 Qt reset→_q_disconnectOnClose，
+ *             qprogressdialog.cpp:565-571）；关闭事件被接受也兜底断开。
+ *             断开后再次取消不再回调；下一次 open_2 会先清旧连接再重连。
  * @param      self 目标对话框；NULL 或 member 空时不执行任何操作。
  * @param      receiver 槽所属对象；可为 NULL（此时不连接，仅显示）。
  * @param      member 槽函数（签名 void (*)(XObject*, XVarList*)）。
@@ -417,7 +423,9 @@ void XProgressDialog_open_2(XProgressDialog* self, XObject* receiver,
 
 /**
  * @brief      取消信号（对标 QProgressDialog::canceled；空参；
- *             cancel() 触发时发射，可手动触发供测试）。
+ *             取消按钮点击 / Escape 快捷键 / closeEvent 触发时发射，
+ *             cancel() 自身不发射，qprogressdialog.cpp:580-587；可手动
+ *             调用此入口发射供测试）。
  * @param      self 目标对话框。
  * @return     信号标识。
  */

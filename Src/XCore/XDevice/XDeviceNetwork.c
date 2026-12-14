@@ -209,7 +209,7 @@ XVtable* XDeviceNetwork_class_init(void)
 void XDeviceNetwork_init(XDeviceNetwork* self)
 {
     if (!self) return;
-    memset(((XDevice*)self) + 1, 0, sizeof(XDeviceNetwork) - sizeof(XDevice));
+    XMemset(((XDevice*)self) + 1, 0, sizeof(XDeviceNetwork) - sizeof(XDevice));
     XDevice_init(&self->m_base);
     XClassSetVtable(self, XDeviceNetwork);
     self->m_base.m_type = XDeviceType_Socket;
@@ -281,6 +281,14 @@ static XDeviceContext* VXDeviceNetwork_open(XDevice* self, const XDeviceOpenOpti
     ctx->m_owner = nopts->m_owner;
     ctx->m_isServer = nopts->m_operation == XDeviceNetworkOpen_Listen ||
                       nopts->m_operation == XDeviceNetworkOpen_ListenAdopt;
+    /* [2026-12-13 失败清理根修] serverHandle 的「无效」哨兵是 -1，不能沿用
+     * calloc 的 0：Listen/ListenAdopt 在**赋句柄之前**失败（如接管一个已
+     * 关闭的 fd，setNonBlocking 失败）时，失败清理 `XDeviceNetwork_serverClose(
+     * …, m_serverHandle)` 会把默认 0 当有效 fd ⇒ `close(0)` 关掉调用方的
+     * stdin。全量菜单扫批实测：TCP Server::setSocketDescriptor 用已关闭的
+     * 描述符接管失败 ⇒ fd0 被关 ⇒ 后续交互用例读 relay 管道永久阻塞。
+     * 各平台 createContext 都把 socket 初始化 -1，serverHandle 在此统一补。 */
+    ctx->m_endpoint.m_serverHandle = -1;
     if (!ctx->m_isServer && nopts->m_owner) {
         ctx->m_endpoint.m_socket = (XAbstractSocket*)nopts->m_owner;
     } else if (!ctx->m_isServer) {
@@ -651,7 +659,7 @@ static bool networkGetPropertyVariant(XFd fd, XDeviceNetworkProperty property,
     XVariant* value)
 {
     bool result;
-    memset(value, 0, sizeof(*value));
+    XMemset(value, 0, sizeof(*value));
     XVariant_init(value, NULL, 0, XVariantType_NULL);
     result = XDevice_getProperty(fd, (XDeviceProperty)property, value);
     if (!result)
@@ -664,7 +672,7 @@ static bool networkSetPropertyValue(XFd fd, XDeviceNetworkProperty property,
 {
     XVariant value;
     bool result;
-    memset(&value, 0, sizeof(value));
+    XMemset(&value, 0, sizeof(value));
     XVariant_init(&value, (void*)data, size, type);
     result = XDevice_setProperty(fd, (XDeviceProperty)property, &value);
     XClassDeinit((XClass*)&value);
@@ -1040,7 +1048,7 @@ static bool VXDeviceNetwork_control(XDevice* self, XDeviceContext* handle, uint3
             bool connected = ctx->m_isServer || ctx->m_connected;
             if (out->m_size != sizeof(bool))
                 return setContextError(ctx, XDeviceError_InvalidArgument);
-            memcpy(out->data, &connected, sizeof(connected));
+            XMemcpy(out->data, &connected, sizeof(connected));
             XVarList_start(out);
         }
         return true;
@@ -1089,7 +1097,7 @@ static bool VXDeviceNetwork_control(XDevice* self, XDeviceContext* handle, uint3
         option = XVarList_arg(arguments, int);
         result = XDeviceNetwork_socketGetOption(ctx->m_base.m_fd, option);
         if (!result) return setContextPlatformError(ctx);
-        memcpy(out->data, result, sizeof(int));
+        XMemcpy(out->data, result, sizeof(int));
         XVarList_start(out);
         return true;
     }
@@ -1116,7 +1124,7 @@ static bool VXDeviceNetwork_control(XDevice* self, XDeviceContext* handle, uint3
         if (in || !out || out->m_size != sizeof(buffer))
             return setContextError(ctx, XDeviceError_InvalidArgument);
         buffer = XDeviceNetwork_socketReadBuffer(ctx->m_base.m_fd);
-        memcpy(out->data, &buffer, sizeof(buffer));
+        XMemcpy(out->data, &buffer, sizeof(buffer));
         XVarList_start(out);
         return buffer != NULL;
     }
@@ -1142,7 +1150,7 @@ static bool VXDeviceNetwork_control(XDevice* self, XDeviceContext* handle, uint3
         written = XDeviceNetwork_socketWrite(ctx->m_base.m_fd, data, size,
             XDeviceNetwork_Udp, address, port, NULL);
         if (written < 0) return setContextPlatformError(ctx);
-        memcpy(out->data, &written, sizeof(written));
+        XMemcpy(out->data, &written, sizeof(written));
         XVarList_start(out);
         return true;
     }

@@ -329,9 +329,26 @@ void XPlainTextEdit_setUndoRedoEnabled(XPlainTextEdit* self, bool enable);
 XRect XPlainTextEdit_cursorRect(const XPlainTextEdit* self);
 
 /**
+ * @brief      指定 (行, 列) 的光标矩形（对标
+ *             QPlainTextEdit::cursorRect(const QTextCursor&)）。
+ * @details    QTextCursor 在本库窄化为 (可视行, 行内 UTF-8 字节列)：先同步
+ *             控制器字体，按 xpe_ctlLineColToPos 换成绝对位置，取
+ *             XTextControl_cursorRectAt（内容坐标），再复用无参版同一套
+ *             视口平移（行左留白 2px、扣水平/垂直滚动）。越界/NULL 返回
+ *             零矩形；无参版行为不变。
+ * @param      self 目标控件指针；NULL 时返回零矩形。
+ * @param      line 可视行号（0 起）；负数或超出可视行数返回零矩形。
+ * @param      col 行内 UTF-8 字节列（越界由控制器钳位）；负数返回零矩形。
+ * @return     控件局部坐标的光标矩形。
+ */
+XRect XPlainTextEdit_cursorRectAt(const XPlainTextEdit* self, int line, int col);
+
+/**
  * @brief      返回坐标 pos 处的超链接锚点（对标 QPlainTextEdit::anchorAt）。
- * @details    委托控制器 anchorAt：平铺纯文本无锚点时恒返回 0 长度
- *             字符串（经 appendHtml 等路径登记锚点后返回命中 href）。
+ * @details    先把控件局部点做视口→内容平移（行左留白 2px + 滚动取值，
+ *             与 cursorForPosition 同一 xpe_toContentPos），再委托控制器
+ *             XTextControl_anchorAtExact（ExactHit，未命中返回空串）。
+ *             平铺纯文本无锚点时恒返回 0 长度字符串。
  * @param      self 目标控件指针；可为 NULL。
  * @param      pos 控件局部坐标点；可为 NULL。
  * @return     堆上新建的 XString*，调用方以 XClassDelete 释放；
@@ -615,6 +632,19 @@ XPoint XPlainTextEdit_cursorForPosition(const XPlainTextEdit* self,
  *             释放）；创建失败返回 NULL。
  */
 XMenu* XPlainTextEdit_createStandardContextMenu(XPlainTextEdit* self);
+
+/**
+ * @brief      带右键位置的标准菜单（对标
+ *             QPlainTextEdit::createStandardContextMenu(const QPoint&)）。
+ * @details    先把控件局部点按 xpe_toContentPos 换成内容坐标，再委托控制器
+ *             XTextControl_createStandardContextMenuAt；位置敏感动作按点击
+ *             处的选区/锚点启用。无参版保持旧路径（不读位置）。
+ * @param      self 目标控件指针；可为 NULL（返回 NULL）。
+ * @param      pos 控件局部坐标点；NULL 时退回无参版语义。
+ * @return     新建的 XMenu*；所有权转移给调用方；创建失败返回 NULL。
+ */
+XMenu* XPlainTextEdit_createStandardContextMenu_2(XPlainTextEdit* self,
+                                                  const XPoint* pos);
 #endif /* XMENU_ON */
 
 /**

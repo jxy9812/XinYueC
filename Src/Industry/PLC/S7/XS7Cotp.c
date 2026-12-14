@@ -4,6 +4,7 @@
 #if XS7_ON
 #if XS7_CORE_ON
 #include "XS7Cotp.h"
+#include "XMemory.h"
 #include "XS7Tpkt.h"
 #include <string.h>
 
@@ -81,7 +82,7 @@ bool XS7Cotp_parseCc(const uint8_t* frame, size_t len, XS7CotpCcInfo* out)
     size_t paramEnd = 5 + (size_t)li;
     if (paramEnd > len) return false;
 
-    memset(out, 0, sizeof(*out));
+    XMemset(out, 0, sizeof(*out));
     bool hasC0 = false;
     size_t off = paramOff;
     while (off + 2 <= paramEnd) {

@@ -41,11 +41,31 @@
 static void xism_modelRowsAboutToBeMovedSlot(XObject* receiver,
                                              XVarList* args);
 static void xism_modelRowsMovedSlot(XObject* receiver, XVarList* args);
+/* 〔2026-12-09 B8③ 返修〕行删除前置槽（Qt initModel 首条连接，
+ * qitemselectionmodel.cpp:578-580）。 */
+static void xism_modelRowsAboutToBeRemovedSlot(XObject* receiver,
+                                               XVarList* args);
 static void xism_modelColsAboutToBeMovedSlot(XObject* receiver,
                                              XVarList* args);
 static void xism_modelColsMovedSlot(XObject* receiver, XVarList* args);
+/* [§sort 置换迁移 2026-12-10] layoutChanged(VerticalSortHint) 的选区/当前
+ * 项迁移槽（声明与接线见下方同注节）。 */
+static void xism_modelLayoutChangedSlot(XObject* receiver, XVarList* args);
+/* 〔2026-12-11 VIEW modelReset〕Qt QItemSelectionModel::initModel 把模型
+ * modelReset 直连 QItemSelectionModel::reset（qitemselectionmodel.cpp:590-591），
+ * reset = 信号阻塞下 clear() + clearCurrentIndex()（:1359-1363）。 */
+static void xism_modelResetSlot(XObject* receiver, XVarList* args);
 static void xism_connectModelMoves(XItemSelectionModel* self);
 static void xism_disconnectModelMoves(XItemSelectionModel* self);
+
+/* ---- [§sort 置换迁移 2026-12-10] 标准模型 sort 置换发布点的消费声明 ----
+ * 实现唯一落点在 XStandardItemModel.c（发布点私有，不进公共头）：
+ *   bool XStandardItemModel_lastSortPermutation(
+ *       const XAbstractItemModel* self, const int** outInv, int* outRows);
+ * 取「本模型最近一次 sort」的置换 inv[原行号]=重排后行号；非本模型的
+ * 最新发布 / 无置换返回 false。对齐依据见下方同注节。 */
+extern bool XStandardItemModel_lastSortPermutation(
+    const XAbstractItemModel* self, const int** outInv, int* outRows);
 
 /** @brief 单轴块映射：v∈源块随块搬移、夹段整体平移、块外不动。
  *  @details 与单次 moveRows/moveColumns 的行/列号映射一致（Qt destination
@@ -1121,6 +1141,15 @@ void XItemSelectionModel_reset(XItemSelectionModel* self)
     self->m_currentCol = -1;
 }
 
+/** @brief 模型整体复位信号槽：静默 clear + clearCurrentIndex（对标 Qt
+ *         QItemSelectionModel::reset 直连 modelReset，
+ *         qitemselectionmodel.cpp:590-591/1359-1363）。 */
+static void xism_modelResetSlot(XObject* receiver, XVarList* args)
+{
+    (void)args;
+    XItemSelectionModel_reset((XItemSelectionModel*)receiver);
+}
+
 /* ==================== [§4515 欠账②] move 四信号接线（Qt initModel 同位） ==================== */
 
 /** @brief 模型销毁槽（对标 Qt QItemSelectionModelPrivate::modelDestroyed，
@@ -1142,7 +1171,11 @@ static void xism_modelDestroyedSlot(XObject* receiver, XVarList* args)
 
 /** @brief 对绑定模型连接 move 族四信号（rows/columns AboutToBeMoved +
  *         Moved，Direct；qitemselectionmodel.cpp:578-585 的四条连接位）+
- *         destroyed（Qt qitemselectionmodel.cpp:592 同位）。 */
+ *         destroyed（Qt qitemselectionmodel.cpp:592 同位）+〔2026-12-09
+ *         B8③ 返修〕rowsAboutToBeRemoved（Qt initModel 首条连接，
+ *         qitemselectionmodel.cpp:578-580）+〔§sort 置换迁移 2026-12-10〕
+ *         layoutChanged（Qt initModel 的 layout 族连接后半，:588-589；
+ *         VerticalSortHint 时按模型发布置换迁移选区/当前项）。 */
 static void xism_connectModelMoves(XItemSelectionModel* self)
 {
     XObject* m;
@@ -1151,6 +1184,18 @@ static void xism_connectModelMoves(XItemSelectionModel* self)
     /* 模型销毁 ⇒ 置空绑定（Qt QPointer 语义的 X 等价物）。 */
     XObject_connect(m, XSignal(XObject_destroyed_signal),
                     (XObject*)self, xism_modelDestroyedSlot,
+                    XConnectionType_Direct);
+    /* 〔2026-12-11 VIEW modelReset〕静默复位选区与当前项（Qt
+     * qitemselectionmodel.cpp:590-591）。Unique：换模型重连不叠加。 */
+    XObject_connect(m, XSignal(XAbstractItemModel_modelReset_signal),
+                    (XObject*)self, xism_modelResetSlot,
+                    (XConnectionType)(XConnectionType_Direct |
+                                      XConnectionType_Unique));
+    /* 〔2026-12-09 B8③ 返修〕行删除前置：迁移当前索引 + 剔除/平移选区
+     * （Qt QItemSelectionModelPrivate::rowsAboutToBeRemoved，
+     * qitemselectionmodel.cpp:646-707）。此前本类完全没有该信号处理。 */
+    XObject_connect(m, XSignal(XAbstractItemModel_rowsAboutToBeRemoved_signal),
+                    (XObject*)self, xism_modelRowsAboutToBeRemovedSlot,
                     XConnectionType_Direct);
     XObject_connect(m, XSignal(XAbstractItemModel_rowsAboutToBeMoved_signal),
                     (XObject*)self, xism_modelRowsAboutToBeMovedSlot,
@@ -1164,9 +1209,19 @@ static void xism_connectModelMoves(XItemSelectionModel* self)
     XObject_connect(m, XSignal(XAbstractItemModel_columnsMoved_signal),
                     (XObject*)self, xism_modelColsMovedSlot,
                     XConnectionType_Direct);
+    /* [§sort 置换迁移 2026-12-10] layout 族 changed（Qt initModel 的
+     * layoutAboutToBeChanged/layoutChanged 两条连接的后半，:588-589；
+     * X 侧只需 changed——置换取自模型发布点，无 aboutTo 保存段）。
+     * Unique 防重复：copy/move 的同模型分支会重走本连接函数（move 四
+     * 信号既有同型），重复槽会把置换映射两次 ⇒ 本槽要求幂等连接。 */
+    XObject_connect(m, XSignal(XAbstractItemModel_layoutChanged_signal),
+                    (XObject*)self, xism_modelLayoutChangedSlot,
+                    (XConnectionType)(XConnectionType_Direct |
+                                      XConnectionType_Unique));
 }
 
-/** @brief 断开 move 族四信号（换模型 / deinit；Qt modelDestroyed 同款）。 */
+/** @brief 断开 move 族四信号 + rowsAboutToBeRemoved（换模型 / deinit；
+ *         Qt modelDestroyed 同款）。 */
 static void xism_disconnectModelMoves(XItemSelectionModel* self)
 {
     XObject* m;
@@ -1175,6 +1230,10 @@ static void xism_disconnectModelMoves(XItemSelectionModel* self)
     /* destroyed 连接同批断开（否则换模型后旧模型析构会清空新绑定）。 */
     XObject_disconnect(m, XSignal(XObject_destroyed_signal),
                        (XObject*)self, xism_modelDestroyedSlot);
+    XObject_disconnect(m, XSignal(XAbstractItemModel_modelReset_signal),
+                       (XObject*)self, xism_modelResetSlot);
+    XObject_disconnect(m, XSignal(XAbstractItemModel_rowsAboutToBeRemoved_signal),
+                       (XObject*)self, xism_modelRowsAboutToBeRemovedSlot);
     XObject_disconnect(m, XSignal(XAbstractItemModel_rowsAboutToBeMoved_signal),
                        (XObject*)self, xism_modelRowsAboutToBeMovedSlot);
     XObject_disconnect(m, XSignal(XAbstractItemModel_rowsMoved_signal),
@@ -1184,6 +1243,8 @@ static void xism_disconnectModelMoves(XItemSelectionModel* self)
                        (XObject*)self, xism_modelColsAboutToBeMovedSlot);
     XObject_disconnect(m, XSignal(XAbstractItemModel_columnsMoved_signal),
                        (XObject*)self, xism_modelColsMovedSlot);
+    XObject_disconnect(m, XSignal(XAbstractItemModel_layoutChanged_signal),
+                       (XObject*)self, xism_modelLayoutChangedSlot);
 }
 
 /** @brief aboutTo 槽公共体：记 (first,last,dest) 入 pending。
@@ -1251,6 +1312,181 @@ static void xism_modelColsAboutToBeMovedSlot(XObject* receiver, XVarList* args)
 static void xism_modelColsMovedSlot(XObject* receiver, XVarList* args)
 {
     xism_moveMovedSlotImpl((XItemSelectionModel*)receiver, args, 0);
+}
+
+/* ==================== [§sort 置换迁移 2026-12-10] layoutChanged(VerticalSortHint) 选区跟随 ====================
+ * 对标 Qt 6.8：模型排序发 layoutAboutToBeChanged/layoutChanged
+ * （VerticalSortHint）；QStandardItemModel::sortChildren 在 changed 落点
+ * 之前经 model->changePersistentIndexList(from,to) 把持久索引改指新位
+ * （qstandarditemmodel.cpp:2002-2016 收集 / :347 落点），QItemSelectionModel
+ * 的 layout 私有槽在 aboutTo 保存、changed 重建（qitemselectionmodel.cpp
+ * :837-871 保存 / :1003-1058 重建，VerticalSortHint 走 row-lengths +
+ * mergeRowLengths 通道）且**不发** selectionChanged。X 无持久索引子系统
+ * ⇒ 标准模型把排序置换发布在 XStandardItemModel_lastSortPermutation
+ * （inv[原行号]=重排后行号，XStandardItemModel.c 定义）；本类在
+ * layoutChanged(VerticalSortHint) 时按置换对选区全集与当前项逐格映射
+ * （行->inv[行]、列不变），再经 rebuildSelection（内部即 Qt 排序+合并，
+ * 等效 mergeRowLengths）重建。通道差异（信号载荷 + 模型查询 vs 持久
+ * 索引）已登记矩阵，等效性由 selectionFollowsStandardItemSort 锁定。
+ * fail-closed：hint 非 VerticalSortHint、发布点模型指针不匹配、置换域外
+ * （原行号 >= 置换行数的历史残留格）、数组分配失败——一律保持旧坐标。 */
+
+/** @brief 按排序置换对选区全集与当前项逐格映射（行->inv[行]，列不变）。
+ *  @details 前置条件：调用方已置 quiet（迁移静默，Qt 的 layoutChanged
+ *           重建段只重排不发信号，:1003-1058 同口径）。置换域外的格/
+ *           当前项保持旧坐标（Qt 只映射排序集合内的持久索引）。 */
+static void xism_followSortPermutation(XItemSelectionModel* self,
+                                       const int* inv, int rows)
+{
+    int n;
+    int* mapRows = NULL;
+    int* mapCols = NULL;
+    int i;
+    if (!self || !inv || rows <= 0) return;
+    n = XItemSelectionModel_selectedCount(self);
+    if (n > 0 && self->m_selected) {
+        mapRows = (int*)XMalloc_System(sizeof(int) * (size_t)n);
+        mapCols = (int*)XMalloc_System(sizeof(int) * (size_t)n);
+        if (mapRows && mapCols) {
+            n = XItemSelectionModel_selectedIndexes(self, mapRows, mapCols,
+                                                    n);
+            for (i = 0; i < n; ++i) {
+                if (mapRows[i] >= 0 && mapRows[i] < rows)
+                    mapRows[i] = inv[mapRows[i]];
+            }
+            (void)XItemSelectionModel_rebuildSelection(self, mapRows, mapCols,
+                                                       n);
+        }
+        if (mapRows) XFree_System(mapRows);
+        if (mapCols) XFree_System(mapCols);
+    }
+    if (self->m_currentRow >= 0 && self->m_currentCol >= 0 &&
+        self->m_currentRow < rows) {
+        self->m_currentRow = (int16_t)inv[self->m_currentRow];
+    }
+}
+
+/** @brief 模型 layoutChanged 槽：VerticalSortHint 且发布点匹配才迁移。 */
+static void xism_modelLayoutChangedSlot(XObject* receiver, XVarList* args)
+{
+    XItemSelectionModel* self = (XItemSelectionModel*)receiver;
+    const int* inv = NULL;
+    int rows = 0;
+    int hint = XLayoutChangeHint_NoLayoutChangeHint;
+    int wasQuiet;
+    if (!self || !self->m_model || !args) return;
+    /* 共享游标读前重置（同 move 族槽：视图侧并行消费槽与后续连接者
+     * 都要从头读）。 */
+    XVarList_start(args);
+    hint = XVarList_arg(args, int);
+    if (hint != XLayoutChangeHint_VerticalSortHint) return;
+    /* 只认「本模型的最新一次排序」的置换（发布点模型指针匹配；
+     * 匹配失败 = 本次 layoutChanged 无对应发布 ⇒ 保持旧坐标）。 */
+    if (!XStandardItemModel_lastSortPermutation(self->m_model, &inv, &rows))
+        return;
+    /* 迁移静默（保存/恢复外部 quiet，不吞外层静默窗口）。 */
+    wasQuiet = self->m_quiet;
+    XItemSelectionModel_setQuiet(self, true);
+    xism_followSortPermutation(self, inv, rows);
+    XItemSelectionModel_setQuiet(self, wasQuiet);
+}
+
+/** @brief 行删除前置槽（对标 Qt QItemSelectionModelPrivate::
+ *         rowsAboutToBeRemoved，qitemselectionmodel.cpp:646-707）。
+ *  @details 载荷是**删前**闭区间 first..last（模型行数尚未收缩）。
+ *           ① 当前索引（Qt :649-664）：在删除块内 ⇒ start-1 优先，
+ *              否则 end+1，否则无效；块后 ⇒ **静默**上移块长（Qt 的
+ *              currentIndex 是 QPersistentModelIndex，删除时由模型机制
+ *              自动跟随、不发信号）。块内迁移按 Qt 发射 currentChanged /
+ *              currentRowChanged /（列变化时）currentColumnChanged。
+ *           ② 选区（Qt :666-707）：删除块内的格剔除、块后的行整体上移
+ *              块长（Qt 范围表同样由持久索引自动跟随）⇒ 本库无持久
+ *              索引，必须显式换算到**删后**坐标后 rebuildSelection
+ *              （单次 selectionChanged）。
+ *           fail-closed：载荷越界/逆块直接忽略；选区数组分配失败保持
+ *           旧坐标（不按半份映射错位，与 move 跟随同纪律）。
+ *  @note   此前本类只接了 move 族四信号 + destroyed（无行删除处理）
+ *           ⇒ 删除块含当前行/选中行时选择模型停在已删行；2026-12-09
+ *           B8③ 返修补齐。
+ */
+static void xism_modelRowsAboutToBeRemovedSlot(XObject* receiver,
+                                               XVarList* args)
+{
+    XItemSelectionModel* self = (XItemSelectionModel*)receiver;
+    int first;
+    int last;
+    int rowCount;
+    int total;
+    int n;
+    int m;
+    int i;
+    int* rows = NULL;
+    int* cols = NULL;
+    if (!self || !self->m_model || !args) return;
+    XVarList_start(args);
+    first = XVarList_arg(args, int);
+    last = XVarList_arg(args, int);
+    rowCount = XAbstractItemModel_rowCount(self->m_model);
+    if (first < 0 || last < first || rowCount <= 0 || first >= rowCount)
+        return;
+    if (last >= rowCount) last = rowCount - 1;
+    total = last - first + 1;
+    /* ① 当前索引迁移（Qt qitemselectionmodel.cpp:649-664）。 */
+    if (self->m_currentRow >= 0) {
+        if (self->m_currentRow >= first && self->m_currentRow <= last) {
+            int prevRow = self->m_currentRow;
+            int prevCol = self->m_currentCol;
+            int newRow;
+            int emitRow;
+            if (first > 0)
+                newRow = first - 1;
+            else if (last < rowCount - 1)
+                newRow = last + 1;
+            else
+                newRow = -1;
+            /* 信号载荷用**删前**坐标（Qt 的持久索引在 endRemoveRows
+             * 之前仍是旧行号；块后目标行在删除完成后才上移）。 */
+            emitRow = newRow;
+            if (newRow > last) newRow -= total;
+            self->m_currentRow = (int16_t)newRow;
+            if (newRow < 0) self->m_currentCol = -1;
+            xism_emitCurrentChanged(self, emitRow,
+                                    emitRow < 0 ? -1 : prevCol, prevRow,
+                                    prevCol);
+            xism_emitInt2(self,
+                          (size_t)XItemSelectionModel_currentRowChanged_signal,
+                          emitRow, prevRow);
+            if (self->m_currentCol != prevCol)
+                xism_emitInt2(
+                    self,
+                    (size_t)XItemSelectionModel_currentColumnChanged_signal,
+                    self->m_currentCol, prevCol);
+        } else if (self->m_currentRow > last) {
+            /* 块后静默上移（Qt 持久索引自动跟随，不发信号）。 */
+            self->m_currentRow = (int16_t)(self->m_currentRow - total);
+        }
+    }
+    /* ② 选区裁剪/平移（Qt :666-707 的平铺等价）。 */
+    n = XItemSelectionModel_selectedCount(self);
+    if (n > 0) {
+        rows = (int*)XMalloc_System(sizeof(int) * (size_t)n);
+        cols = (int*)XMalloc_System(sizeof(int) * (size_t)n);
+        if (rows && cols) {
+            m = 0;
+            n = XItemSelectionModel_selectedIndexes(self, rows, cols, n);
+            for (i = 0; i < n; ++i) {
+                int row = rows[i];
+                if (row >= first && row <= last) continue; /* 删块内剔除。 */
+                if (row > last) row -= total;              /* 块后上移。 */
+                rows[m] = row;
+                cols[m] = cols[i];
+                ++m;
+            }
+            (void)XItemSelectionModel_rebuildSelection(self, rows, cols, m);
+        }
+        if (rows) XFree_System(rows);
+        if (cols) XFree_System(cols);
+    }
 }
 
 void XItemSelectionModel_setModel(XItemSelectionModel* self,

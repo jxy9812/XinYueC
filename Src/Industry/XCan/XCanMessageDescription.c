@@ -11,7 +11,7 @@
 void XCanMessageDescription_init(XCanMessageDescription* msg)
 {
     if (!msg) return;
-    memset(msg, 0, sizeof(XCanMessageDescription));
+    XMemset(msg, 0, sizeof(XCanMessageDescription));
     msg->m_uniqueId = 0;
     msg->m_size = 0;
 }
@@ -55,7 +55,7 @@ void XCanMessageDescription_move(XCanMessageDescription* dest, XCanMessageDescri
     dest->m_uniqueId = src->m_uniqueId;
     dest->m_size = src->m_size;
     /* 清空源对象，防止双重释放 */
-    memset(src, 0, sizeof(XCanMessageDescription));
+    XMemset(src, 0, sizeof(XCanMessageDescription));
 }
 
 bool XCanMessageDescription_isValid(const XCanMessageDescription* msg)

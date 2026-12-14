@@ -4,6 +4,7 @@
  */
 
 #include "XConsoleShell_Telnet.h"
+#include "XMemory.h"
 
 #if XCONSOLE_SHELL_ON && XCONSOLE_SHELL_IO_ON && XCONSOLE_SHELL_TELNET_PROTOCOL_ON
 
@@ -201,7 +202,7 @@ bool XConsoleShellTelnetAdapter_emitPrompt(XConsoleShellTelnetAdapter* adapter)
     len = XStrlen(user);
     if (len >= sizeof(prompt) - 2u)
         len = sizeof(prompt) - 2u;
-    memcpy(prompt, user, len);
+    XMemcpy(prompt, user, len);
     prompt[len++] = '>';
     prompt[len++] = ' ';
     return xcs_telnet_write(adapter, (const uint8_t*)prompt, len) == (int64_t)len;
@@ -253,7 +254,7 @@ void XConsoleShellTelnetAdapter_init(XConsoleShellTelnetAdapter* adapter,
                                      const XConsoleShellIo* transport)
 {
     if (!adapter) return;
-    memset(adapter, 0, sizeof(*adapter));
+    XMemset(adapter, 0, sizeof(*adapter));
     if (transport) adapter->transport = *transport;
     adapter->state = XConsoleShellTelnetState_Data;
     adapter->echoEnabled = true;
@@ -263,7 +264,7 @@ bool XConsoleShellTelnetAdapter_makeIo(XConsoleShellTelnetAdapter* adapter,
                                        XConsoleShellIo* io)
 {
     if (!adapter || !io || !adapter->transport.write) return false;
-    memset(io, 0, sizeof(*io));
+    XMemset(io, 0, sizeof(*io));
     io->write = xcs_telnet_write;
     io->flush = xcs_telnet_flush;
     io->cancelled = xcs_telnet_cancelled;

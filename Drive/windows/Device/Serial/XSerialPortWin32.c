@@ -162,7 +162,7 @@ static bool xspw32_readCompletion(XEventContext_IOCP* context, void* userData)
     if (!context->completed || context->nativeError != ERROR_SUCCESS) {
         DWORD errors = 0;
         COMSTAT status;
-        memset(&status, 0, sizeof(status));
+        XMemset(&status, 0, sizeof(status));
         (void)ClearCommError(owner->m_handle, &errors, &status);
     }
     xspw32_deliver(owner, bytes);
@@ -213,7 +213,7 @@ static void xspw32_armRead(XDeviceSerialPortWin32Context* owner)
     if (owner->m_closing) return; /* 关闭拆除中：不得续挂在途读（见 m_closing 注） */
     if (!owner->m_handle || owner->m_handle == INVALID_HANDLE_VALUE) return;
     if (!owner->m_readBuffer) return;
-    memset(&owner->m_readContext, 0, sizeof(owner->m_readContext));
+    XMemset(&owner->m_readContext, 0, sizeof(owner->m_readContext));
     owner->m_readContext.base.type = XEventContextType_Type_File;
     owner->m_readContext.base.fd = owner->m_fd;
     owner->m_readContext.socket =
@@ -234,7 +234,7 @@ static void xspw32_armRead(XDeviceSerialPortWin32Context* owner)
         DWORD lastError = GetLastError();
         DWORD errors = 0;
         COMSTAT status;
-        memset(&status, 0, sizeof(status));
+        XMemset(&status, 0, sizeof(status));
         (void)ClearCommError(owner->m_handle, &errors, &status);
         ++owner->m_readArmFailCount;
         if (owner->m_readArmFailCount <= 3)
@@ -329,7 +329,7 @@ static bool win32ApplyConfig(XDeviceSerialPortWin32Context* context)
 {
     DCB dcb;
     if (!context || context->m_handle == INVALID_HANDLE_VALUE) return false;
-    memset(&dcb, 0, sizeof(dcb));
+    XMemset(&dcb, 0, sizeof(dcb));
     dcb.DCBlength = sizeof(dcb);
     if (!GetCommState(context->m_handle, &dcb)) return false;
     dcb.BaudRate = context->m_base.m_baudRate;
@@ -442,10 +442,10 @@ bool XDeviceSerialPort_platformOpen(XFd fd, const XString* portName)
             if (context->m_handle == INVALID_HANDLE_VALUE) return false;
         }
     }
-    memset(&context->m_originalTimeouts, 0, sizeof(context->m_originalTimeouts));
+    XMemset(&context->m_originalTimeouts, 0, sizeof(context->m_originalTimeouts));
     context->m_haveOriginalTimeouts = GetCommTimeouts(context->m_handle,
                                                        &context->m_originalTimeouts) != FALSE;
-    memset(&timeouts, 0, sizeof(timeouts));
+    XMemset(&timeouts, 0, sizeof(timeouts));
     if (context->m_overlapped) {
         /* [2026-12-01 实锅] 原实现套用同步兜底的「立即返回」组合
          * （ReadIntervalTimeout=MAXDWORD，两个总超时=0）。对 overlapped
@@ -602,7 +602,7 @@ int64_t XDeviceSerialPort_platformWrite(XFd fd, const void* data, int64_t size)
          * ⇒ 直接拒绝本次写。上层会按写失败收口本回合，等完成包把
          * pending 清掉后恢复。 */
         if (context->m_writePending) return -1;
-        memset(&context->m_writeContext.base.overlapped, 0, sizeof(OVERLAPPED));
+        XMemset(&context->m_writeContext.base.overlapped, 0, sizeof(OVERLAPPED));
         context->m_writeContext.base.overlapped.hEvent = context->m_writeEvent;
         context->m_writeContext.base.type = XEventContextType_Type_File;
         context->m_writeContext.base.fd = fd;
@@ -934,7 +934,7 @@ bool XDeviceSerialPort_platformEnumeratePorts(XDeviceSerialPortPortCollector col
     manufacturerKey.fmtid = kDevicePropertyFmtId;
     manufacturerKey.pid = 13;
 
-    memset(&deviceInfoData, 0, sizeof(deviceInfoData));
+    XMemset(&deviceInfoData, 0, sizeof(deviceInfoData));
     deviceInfoData.cbSize = sizeof(deviceInfoData);
 
     while (SetupDiEnumDeviceInfo(deviceInfoSet, index++, &deviceInfoData)) {
@@ -969,7 +969,7 @@ bool XDeviceSerialPort_platformEnumeratePorts(XDeviceSerialPortPortCollector col
                                         (DWORD)(sizeof(instanceId) / sizeof(wchar_t)), NULL))
             win32ParseUsbIds(instanceId, &vendorId, &productId);
 
-        memset(&info, 0, sizeof(info));
+        XMemset(&info, 0, sizeof(info));
         info.m_portName = portNameUtf8;
         info.m_description = friendlyNameUtf8[0] ? friendlyNameUtf8 : NULL;
         info.m_manufacturer = manufacturerUtf8[0] ? manufacturerUtf8 : NULL;

@@ -248,7 +248,7 @@ XVtable* XSolenoidValve_class_init(void)
 void XSolenoidValve_init(XSolenoidValve* obj)
 {
     if (!obj) return;
-    memset(obj, 0, sizeof(XSolenoidValve));
+    XMemset(obj, 0, sizeof(XSolenoidValve));
     XObject_init((XObject*)obj);
     XClassSetVtable(obj, XSolenoidValve);
     obj->m_group = NULL;

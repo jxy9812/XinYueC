@@ -7,6 +7,7 @@
  *             TCP 连不上不算装配失败（Hub 重连自愈）。
  */
 #include "HsfServerIoAnalog.h"
+#include "XMemory.h"
 
 #include "XModbusHub.h"
 #include "XModbusMapping.h"
@@ -68,7 +69,7 @@ XVtable* HsfServerIoAnalog_class_init(void)
 void HsfServerIoAnalog_init(HsfServerIoAnalog* st)
 {
     if (!st) return;
-    memset(st, 0, sizeof(*st));
+    XMemset(st, 0, sizeof(*st));
     XObject_init((XObject*)st);
     XClassGetVtable(st) = HsfServerIoAnalog_class_init();
     st->m_devId = -1;

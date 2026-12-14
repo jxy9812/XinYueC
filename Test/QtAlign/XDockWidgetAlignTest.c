@@ -51,6 +51,12 @@
 #include "XString.h"
 #if XMAINWINDOW_ON
 #include "XMainWindow.h"
+/* [GroupedDragging 拖链锁 2026-12-12] 带全局坐标的合成鼠标注入：
+ * XMouseEvent/XEVENT_TYPE_MOUSE_*（XEvent.h）、sendEvent（XCoreApplication）、
+ * 拖动跟随 16ms 节流门外等待（XThread）。 */
+#include "XEvent.h"
+#include "XCoreApplication.h"
+#include "XThread.h"
 #endif
 
 /* ==================== 信号采样 ==================== */
@@ -158,20 +164,73 @@ XQ_TEST(XDockWidget, setWidgetOwnership)
     XDockWidget_setWidget(dock, c1);
     XQ_CHECK(XDockWidget_widget(dock) == c1);
 
-    /* 替换：旧件摘父链、**不删除**（所有权归还调用方）。 */
+    /* 替换：旧件**隐藏并让出内容槽、保持挂父**（qdockwidget.cpp:
+     * 1385-1389 setWidget → :408-417 setWidgetForRole：`old->hide() +
+     * removeWidget(old)` 不写 parent——旧件仍是 dock 的隐藏子件。
+     * 旧实现 setParent(NULL) 摘成顶层归调用方与 Qt 相反，2026-12
+     * 订正；旧断言 parentWidget(c1)==NULL 锁的是旧（错）行为，一并
+     * 订正为下两条）。 */
     XDockWidget_setWidget(dock, c2);
     XQ_CHECK(XDockWidget_widget(dock) == c2);
-    XQ_CHECK(XWidget_parentWidget(c1) == NULL);
+    XQ_CHECK(XWidget_parentWidget(c1) == (XWidget*)dock);
+    XQ_CHECK(XWidget_isHidden(c1));
     XQ_CHECK(XWidget_parentWidget(c2) == (XWidget*)dock);
+    XQ_CHECK(!XWidget_isHidden(c2));
 
-    /* 传 NULL 摘除内容（Qt setWidget(nullptr) 同义）。 */
+    /* 传 NULL 摘除内容（Qt setWidget(nullptr) → setWidgetForRole
+     * (Content, nullptr)：旧件同样只隐藏、保持挂父）。 */
     XDockWidget_setWidget(dock, NULL);
     XQ_CHECK(XDockWidget_widget(dock) == NULL);
-    XQ_CHECK(XWidget_parentWidget(c2) == NULL);
+    XQ_CHECK(XWidget_parentWidget(c2) == (XWidget*)dock);
+    XQ_CHECK(XWidget_isHidden(c2));
 
-    XClassDelete(c1);
-    XClassDelete(c2);
+    /* 旧件保持挂父 ⇒ 随 dock 析构级联回收（Qt 语义：dock 析构连带
+     * 删除内容），不得再单独删除（与级联双释放；XStatusBarAlignTest
+     * 同款纪律）。 */
     XClassDelete(dock);
+}
+
+/* ==================== ②-c setWidget：旧内容随面板析构连带 ============== */
+
+/* qdockwidget.cpp:408-417 setWidgetForRole：旧内容 hide+removeWidget、
+ * 不摘父 ⇒ 仍是 dock 子件，随 dock 析构连带删除（Qt 父子析构语义）。
+ * 旧实现摘父归还调用方 ⇒ dock 删除后旧件仍活——本锁锁死「随面板亡」
+ * （destroyed 记账套路同 XAbstractScrollAreaAlignTest [B8①]）。 */
+static int g_xdwOldContentDestroyed = 0;
+
+static void xdwSlot_oldContentDestroyed(XObject* receiver, XVarList* args)
+{
+    (void)receiver;
+    (void)args;
+    ++g_xdwOldContentDestroyed;
+}
+
+XQ_TEST(XDockWidget, setWidgetOldContentDiesWithDock)
+{
+    XDockWidget* dock = XDockWidget_create("dock", NULL, 0);
+    XWidget* c1;
+    XWidget* c2;
+    XQ_REQUIRE(dock != NULL);
+    c1 = XWidget_create(NULL, 0);
+    c2 = XWidget_create(NULL, 0);
+    XQ_REQUIRE(c1 != NULL && c2 != NULL);
+
+    XDockWidget_setWidget(dock, c1);
+    g_xdwOldContentDestroyed = 0;
+    XQ_CHECK(XObject_connect((XObject*)c1,
+                             XSignal(XObject_destroyed_signal),
+                             (XObject*)dock, xdwSlot_oldContentDestroyed,
+                             XConnectionType_Direct) != NULL);
+
+    /* 替换：旧件让槽不删除（归属面已由 setWidgetOwnership 锁）。 */
+    XDockWidget_setWidget(dock, c2);
+    XQ_CHECK(XWidget_parentWidget(c1) == (XWidget*)dock);
+    XQ_EQ_I64(g_xdwOldContentDestroyed, 0);
+
+    /* 面板析构连带旧件：旧实现摘父归还 ⇒ 计数 0 ⇒ 红。 */
+    XClassDelete(dock);
+    XQ_EQ_I64(g_xdwOldContentDestroyed, 1);
+    /* c2（在位内容）同随面板级联回收，不得再单独删除。 */
 }
 
 /* ==================== ③ isAreaAllowed 是包含判定（Qt 内联原文） ======= */
@@ -554,6 +613,164 @@ XQ_TEST(XDockWidget, programmaticRelayoutNeverAnimates)
     XQ_CHECK(mw->m_dockAnims == NULL);
 
     XClassDelete((XClass*)mw); /* 面板/内容随主窗级联释放 */
+}
+
+/* ==================== ⑫ GroupedDragging 拖链门（SP-08b 闭环锁） =======
+ * 对标 Qt 6.8 QDockWidgetPrivate::mouseMoveEvent（qdockwidget.cpp:1000
+ * `const DragScope scope = isTabbed() ? DragScope::Group
+ *  : DragScope::Widget;`）→ QMainWindowLayout::unplug
+ * （qmainwindowlayout.cpp:2839-2905：`scope==Group &&
+ * dockOptions & GroupedDragging && path.size()>3` 才 unplugGroup，
+ * :2784-2802）：GroupedDragging 关闭时同一标题条手势必须回落单面板
+ * 浮出；开启时同页签组整组拔出成容器，且容器随行标志在松手收口后
+ * 清位。本用例从 XDockWidget 拖动链直接锁开关两向（XMainWindow
+ * 侧另有 groupedDragging* 用例锁容器/落位语义）。 */
+
+/** @brief 带全局坐标/修饰键的合成鼠标注入（与 XMainWindowAlignTest 的
+ *         xmwTestDockPointer 同款路径）。 */
+static void xdwTestPointer(XWidget* w, XEventType type,
+                           XMouseButton button, XKeyboardModifier mods,
+                           XMouseButton buttons, int globalX, int globalY)
+{
+    XMouseEvent me;
+    XPoint local;
+    XPoint global;
+    XPoint zero;
+    XPoint origin;
+    if (!w) return;
+    XPoint_init(&zero, 0, 0);
+    origin = XWidget_mapToGlobal(w, &zero);
+    XPoint_init(&local, globalX - origin.x, globalY - origin.y);
+    XPoint_init(&global, globalX, globalY);
+    XMouseEvent_init(&me, type, button, mods, local);
+    XMouseEvent_setButtons(&me, buttons);
+    XMouseEvent_setGlobalPosition(&me, &global);
+    (void)XCoreApplication_sendEvent((XObject*)w, (XEvent*)&me);
+}
+
+/** @brief 面板标题条按下点全局坐标（标题条带内取 (20,10)）。 */
+static XPoint xdwTestTitlePress(XWidget* w)
+{
+    XPoint zero;
+    XPoint org;
+    XPoint_init(&zero, 0, 0);
+    org = XWidget_mapToGlobal(w, &zero);
+    XPoint_init(&org, org.x + 20, org.y + 10);
+    return org;
+}
+
+XQ_TEST(XDockWidget, groupedDraggingGateFromTitleBarDrag)
+{
+    /* ---- A. GroupedDragging 关：同手势单面板浮出、不建容器 ---- */
+    {
+        XMainWindow* mw = XMainWindow_create(NULL, 0);
+        XDockWidget *d1, *d2;
+        XPoint press;
+        XPoint rel;
+        XQ_REQUIRE(mw != NULL);
+        XWidget_setGeometry((XWidget*)mw, 0, 0, 600, 450);
+        XWidget_show((XWidget*)mw);
+        d1 = XDockWidget_create("d1", NULL, 0);
+        d2 = XDockWidget_create("d2", NULL, 0);
+        XQ_REQUIRE(d1 && d2);
+        /* 缺省 0x05（AnimatedDocks | AllowTabbedDocks），无 Grouped。 */
+        XQ_EQ_I64(XMainWindow_dockOptions(mw) &
+                      (int)XMainWindowDockOption_GroupedDragging, 0);
+        XMainWindow_addDockWidget(mw, (int)XDockWidgetArea_Left,
+                                  (XWidget*)d1);
+        XMainWindow_addDockWidget(mw, (int)XDockWidgetArea_Left,
+                                  (XWidget*)d2);
+        XMainWindow_tabifyDockWidget(mw, d1, d2);
+        press = xdwTestTitlePress((XWidget*)d2);
+        xdwTestPointer((XWidget*)d2, XEVENT_TYPE_MOUSE_BUTTON_PRESS,
+                       XMouseButton_LeftButton, XKeyboardModifier_NoModifier,
+                       XMouseButton_LeftButton, press.x, press.y);
+        XThread_msleep(20);
+        xdwTestPointer((XWidget*)d2, XEVENT_TYPE_MOUSE_MOVE,
+                       XMouseButton_NoButton, XKeyboardModifier_NoModifier,
+                       XMouseButton_LeftButton, press.x + 200, press.y);
+        /* 门关闭：无组容器、无随行标志，被拖面板自身浮出；余员留主窗。 */
+        XQ_EQ_I64(XVector_size_base(
+                      (const XContainer*)mw->m_dockFloatGroups), 0);
+        XQ_CHECK(d2->m_groupWindow == NULL);
+        XQ_CHECK(XDockWidget_isFloating(d2));
+        XQ_CHECK(XWidget_parentWidget((XWidget*)d2) == NULL);
+        XQ_CHECK(XWidget_parentWidget((XWidget*)d1) == (XWidget*)mw);
+        XQ_CHECK(!XDockWidget_isFloating(d1));
+        XQ_CHECK(XWidget_isVisible((XWidget*)d1));
+        /* 松手到宿主外：保持单浮窗，仍无容器。 */
+        rel = press;
+        rel.x += 200;
+        rel.y += 500;
+        XThread_msleep(20);
+        xdwTestPointer((XWidget*)d2, XEVENT_TYPE_MOUSE_BUTTON_RELEASE,
+                       XMouseButton_NoButton, XKeyboardModifier_NoModifier,
+                       XMouseButton_NoButton, rel.x, rel.y);
+        XQ_EQ_I64(XVector_size_base(
+                      (const XContainer*)mw->m_dockFloatGroups), 0);
+        XClassDelete((XClass*)d1);
+        XClassDelete((XClass*)d2);
+        XClassDelete((XClass*)mw);
+    }
+
+    /* ---- B. GroupedDragging 开：整组拔出成容器，松手清随行标志 ---- */
+    {
+        XMainWindow* mw = XMainWindow_create(NULL, 0);
+        XDockWidget *d3, *d4;
+        XWidget* container;
+        XPoint press;
+        XPoint rel;
+        XQ_REQUIRE(mw != NULL);
+        XWidget_setGeometry((XWidget*)mw, 0, 0, 600, 450);
+        XWidget_show((XWidget*)mw);
+        d3 = XDockWidget_create("d3", NULL, 0);
+        d4 = XDockWidget_create("d4", NULL, 0);
+        XQ_REQUIRE(d3 && d4);
+        XMainWindow_setDockOptions(mw,
+            (int)XMainWindowDockOption_AnimatedDocks |
+            (int)XMainWindowDockOption_AllowTabbedDocks |
+            (int)XMainWindowDockOption_GroupedDragging);
+        XMainWindow_addDockWidget(mw, (int)XDockWidgetArea_Left,
+                                  (XWidget*)d3);
+        XMainWindow_addDockWidget(mw, (int)XDockWidgetArea_Left,
+                                  (XWidget*)d4);
+        XMainWindow_tabifyDockWidget(mw, d3, d4);
+        press = xdwTestTitlePress((XWidget*)d4);
+        xdwTestPointer((XWidget*)d4, XEVENT_TYPE_MOUSE_BUTTON_PRESS,
+                       XMouseButton_LeftButton, XKeyboardModifier_NoModifier,
+                       XMouseButton_LeftButton, press.x, press.y);
+        XThread_msleep(20);
+        xdwTestPointer((XWidget*)d4, XEVENT_TYPE_MOUSE_MOVE,
+                       XMouseButton_NoButton, XKeyboardModifier_NoModifier,
+                       XMouseButton_LeftButton, press.x + 200, press.y);
+        XQ_EQ_I64(XVector_size_base(
+                      (const XContainer*)mw->m_dockFloatGroups), 1);
+        container = XVector_At_Base(mw->m_dockFloatGroups, 0, XWidget*);
+        XQ_REQUIRE(container != NULL);
+        XQ_CHECK(d4->m_groupWindow == container);
+        XQ_CHECK(XWidget_parentWidget((XWidget*)d3) == container);
+        XQ_CHECK(XWidget_parentWidget((XWidget*)d4) == container);
+        XQ_CHECK(!XDockWidget_isFloating(d3));
+        XQ_CHECK(!XDockWidget_isFloating(d4));
+        XQ_CHECK(XWidget_isWindow(container));
+        XQ_CHECK(XWidget_isVisible(container));
+        /* 松手到宿主外：组保持浮动，随行标志清位（成员不丢）。 */
+        rel = press;
+        rel.x += 200;
+        rel.y += 500;
+        XThread_msleep(20);
+        xdwTestPointer((XWidget*)d4, XEVENT_TYPE_MOUSE_BUTTON_RELEASE,
+                       XMouseButton_NoButton, XKeyboardModifier_NoModifier,
+                       XMouseButton_NoButton, rel.x, rel.y);
+        XQ_CHECK(d4->m_groupWindow == NULL);
+        XQ_EQ_I64(XVector_size_base(
+                      (const XContainer*)mw->m_dockFloatGroups), 1);
+        XQ_CHECK(XWidget_parentWidget((XWidget*)d3) == container);
+        XQ_CHECK(XWidget_parentWidget((XWidget*)d4) == container);
+        XClassDelete((XClass*)d3);
+        XClassDelete((XClass*)d4);
+        XClassDelete((XClass*)mw);
+    }
 }
 #endif /* XMAINWINDOW_ON */
 

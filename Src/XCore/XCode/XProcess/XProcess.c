@@ -133,7 +133,7 @@ void XProcess_init(XProcess* self)
     self->m_stderrClosed = false;
     self->m_stdinClosed = false;
     self->m_backend = NULL;
-    memset(&self->m_unixParameters, 0, sizeof(self->m_unixParameters));
+    XMemset(&self->m_unixParameters, 0, sizeof(self->m_unixParameters));
 #if XPROCESS_CREATE_PROCESS_ARGUMENTS_MODIFIER_ON
     self->m_createProcessArgsModifier = NULL;
     self->m_createProcessArgsModifierUserData = NULL;
@@ -870,7 +870,7 @@ XStringList* XProcess_splitCommand_static(const XString* command)
 XProcessUnixProcessParameters XProcess_unixProcessParameters(const XProcess* self)
 {
     XProcessUnixProcessParameters result;
-    memset(&result, 0, sizeof(result));
+    XMemset(&result, 0, sizeof(result));
 #if XPROCESS_UNIX_PARAMETERS_ON
     if (self) result = self->m_unixParameters;
 #else
@@ -899,7 +899,7 @@ bool XProcess_setUnixProcessParameters(XProcess* self,
 bool XProcess_setUnixProcessParameters_flags(XProcess* self, uint32_t flags)
 {
     XProcessUnixProcessParameters parameters;
-    memset(&parameters, 0, sizeof(parameters));
+    XMemset(&parameters, 0, sizeof(parameters));
     parameters.flags = flags;
     return XProcess_setUnixProcessParameters(self, &parameters);
 }

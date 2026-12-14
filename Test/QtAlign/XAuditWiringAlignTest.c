@@ -561,17 +561,36 @@ static void xawStyle_captureDrawControl(XStyle* self, int ce,
     (void)self;
     (void)painter;
     (void)widget;
-    if (ce == XStyleCE_Header && option &&
-        option->m_optionType == XStyleOptionType_Header) {
+    /* [2026-12-10 返修] 捕获面从单趟 CE_Header 扩成
+     * 「CE_Header ∨ CE_HeaderSection」：XTableWidget 的行号列段带自
+     * [ROWQSS 2026-12-10] 起直发两趟 CE_HeaderSection + CE_HeaderLabel
+     * （XTableWidget.c:6360/:6368 实读；选项 :6271 init 成
+     * CE_HeaderSection；widget 实参仍是宿主 XTableWidget）——探针原条件
+     * 只认 CE_Header，从此收不到行号列 ⇒ 本用例 4 条状态位断言失配
+     * （基线复现：--test qt-align --filter=XAuditWiring 报
+     * :688/:689/:701/:703 四条 FAIL）。
+     * Qt 依据（本机 6.8.3 源码实读）：QCommonStyle 的 CE_Header 分支
+     * 内部就是这两趟分派——qcommonstyle.cpp:2193 `case CE_Header:`、
+     * :2197 `proxy()->drawControl(CE_HeaderSection, header, p, widget);`、
+     * :2207 `proxy()->drawControl(CE_HeaderLabel, &subopt, p, widget);`
+     * ⇒ 单趟与两趟是同一绘制流的两种投递面，捕获面必须两者都认。
+     * CE_HeaderLabel 不记：与 Section 趟同一 option（同 state），重复
+     * 记录无增益；CE_Header 保留：裸视图 XHeaderView 仍单趟
+     * （XHeaderView.c:1325 init、:1482 draw，本机实读）。手法同
+     * XTableWidgetAlignTest.c ⑯ XQTwRowOldPathStyle 的捕获条件
+     * （该文件 :2063 `if (ce == XStyleCE_HeaderSection)`）。 */
+    if ((ce == XStyleCE_Header || ce == XStyleCE_HeaderSection) &&
+        option && option->m_optionType == XStyleOptionType_Header) {
         const XStyleOptionHeader* hdr = (const XStyleOptionHeader*)option;
         /* 只认**垂直**表头段：方向位 1 = Qt::Vertical（行号列）。
            方向位是 Qt `QStyleOptionHeader::orientation` 的同源字段
-           （qstyleoption.h）；Qt 画一个表头段走的是 CE_Header
-           （qheaderview.cpp:2958-2982 的 QHeaderView::paintSection →
-           `style()->drawControl(QStyle::CE_Header, ...)`），本框架的
-           XHeaderView 同款（XHeaderView.c:1424-1444）。
-           角按钮也走 CE_Header，但它 m_section = -1、m_orientation = 0
-           （XTableView.c:625-637）⇒ 本过滤把两者分开。 */
+           （qstyleoption.h）；Qt 的 QHeaderView::paintSection
+           （qheaderview.cpp:2958 `void QHeaderView::paintSection(...)`）
+           末尾 `style()->drawControl(QStyle::CE_Header, &opt, painter,
+           this)`（:2984，本机实读）经 QCommonStyle 内部折成上面两趟。
+           角按钮走 CE_Header（XTableView.c:753 init、:767 draw，本机
+           实读），但其 m_section 取 init 缺省 -1、m_orientation 取
+           缺省 0（XStyleOption.c:226/:235 实读）⇒ 本过滤把两者分开。 */
         if (hdr->m_orientation == 1 && hdr->m_section >= 0 &&
             hdr->m_section < 8) {
             g_xawVState[hdr->m_section] = (int)hdr->m_base.m_state;
@@ -606,8 +625,8 @@ static XAuditWiring_CaptureStyle* xawStyle_create(void)
 /** @brief 清空捕获缓冲。 */
 static void xawStyle_reset(void)
 {
-    memset(g_xawVState, 0, sizeof(g_xawVState));
-    memset(g_xawVSeen, 0, sizeof(g_xawVSeen));
+    XMemset(g_xawVState, 0, sizeof(g_xawVState));
+    XMemset(g_xawVSeen, 0, sizeof(g_xawVSeen));
 }
 
 /** @brief 离屏抓整表一遍（XWidget_grab 同步重绘 ⇒ 派发 paint）。 */
@@ -641,8 +660,13 @@ static bool xawStyle_renderOnce(XTableWidget* tw)
  *            3439-3442）：**垂直方向取 `isRowSelected`**。
  *          - 段带绘制走 CE_Header（Qt `QHeaderView::paintSection`
  *            末尾 `style()->drawControl(QStyle::CE_Header, &opt, painter,
- *            this)`，qheaderview.cpp:2958-2982；本框架 XHeaderView 同款，
- *            XHeaderView.c:1424-1444）。
+ *            this)`，qheaderview.cpp:2958/:2984 本机实读；QCommonStyle
+ *            在该趟内部再折成 CE_HeaderSection + CE_HeaderLabel 两趟，
+ *            qcommonstyle.cpp:2193/:2197/:2207 实读）。本框架：裸视图
+ *            XHeaderView 仍单趟 CE_Header（XHeaderView.c:1325/:1482
+ *            实读）；XTableWidget 的行号列自 [ROWQSS 2026-12-10] 直发
+ *            两趟（XTableWidget.c:6360/:6368 实读）⇒ 本探针同时捕获
+ *            两面（见 xawStyle_captureDrawControl 的返修注记）。
  *
  *          本机 Qt 6.8.0 offscreen 探针（/tmp/qtprobe/probe3.cpp）实测：
  *          Qt 自己的 Fusion 样式**不消费** State_On（CE_HeaderSection 只把

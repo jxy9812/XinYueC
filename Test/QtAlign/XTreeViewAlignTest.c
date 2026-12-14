@@ -632,14 +632,22 @@ XQ_TEST(XTreeView, resizeColumnIncludesHeaderText)
 
 /**
  * @brief resizeColumnToContents 的采样量读表头可配置精度（写死 1000 的
- *        红面对照）：-1 全量 / >0 截 N / ==0 视口窗（qtreeview.cpp:2946
+ *        红面对照）：-1 全量 / >0 尾锚窗截 N / ==0 视口窗
+ *        （qtreeview.cpp:2946
  *        `maximumProcessRows = d->header->resizeContentsPrecision()`）。
- * @details 夹具：视口 200×120（表头 20 ⇒ 内容区高 100，行高 24 ⇒ 可见
- *          4~5 行）、10 行单列；行 0~4 窄文本 "A"、行 5~9 宽文本（64×"W"，
- *          远超表头 minimumSectionSize 的字度量钳制宽——窄行三档都会被
- *          钳到同一最小段宽，宽行才能拉开差距）⇒ 三档可分辨：
- *            -1（与缺省 1000 同全量）⇒ 采样到宽行 ⇒ 列宽大；
- *            2  ⇒ 只采首 2 行（窄）⇒ 列宽小（最小段宽钳制）；
+ * @details 夹具：视口 200×120（表头 20 ⇒ 内容区高 100，行高 24 ⇒ 行
+ *          0..4 可见，ve=4）、10 行单列；行 0~4 窄文本 "A"、行 5~9 宽文
+ *          本（64×"W"，远超表头 minimumSectionSize 的字度量钳制宽——窄
+ *          行三档都会被钳到同一最小段宽，宽行才能拉开差距）⇒ 档位可分辨：
+ *            -1：全量（行 0..9 含宽行 5..9）⇒ 列宽大；
+ *            缺省 1000（>0 档）：尾锚窗 [0,ve=4]（qtreeview.cpp:2951-2963
+ *               锚最后可见行、start=max(0,end-N)）⇒ 只采可视窄行 ⇒ 列宽
+ *               小——宽行 5..9 在最后可见行之下，Qt 的上/下交替扩展
+ *               （:2980-3013）未做不采样（登记第二步）；旧行为（>0 档自
+ *               首行起采样 N 行，N=1000 覆盖全量）采到宽行 ⇒ 与 -1 同宽，
+ *               下方 wDefault < wMinus1 即红；
+ *            2  ⇒ 尾锚窗 [2,4] 截 2 ⇒ 实测行 2..3（窄）⇒ 列宽小（最小
+ *               段宽钳制）；
  *            0  ⇒ 视口窗 [首行..最后可见行]（滚动 0 时即行 0..4，全窄）
  *                 ⇒ 列宽小——宽行在视口之外不被采样（==0 档「自视口底
  *                 向上累退」的窗口语义，qtreeview.cpp:2955-2961）。
@@ -672,20 +680,24 @@ XQ_TEST(XTreeView, resizeColumnPrecisionThreeTiers)
     XQ_REQUIRE(hh != NULL);
     XQ_EQ_I64(XHeaderView_resizeContentsPrecision(hh), 1000); /* 缺省。 */
 
-    /* 缺省 1000 基线（宽行参与 ⇒ 列宽由宽文本决定）。 */
+    /* 缺省 1000（>0 档尾锚窗 [0,ve=4]）⇒ 只采可视窄行 ⇒ 列宽小。 */
     XTreeView_resizeColumnToContents(tv, 0);
     wDefault = XTreeView_columnWidth(tv, 0);
 
-    /* -1：不截断 ⇒ 与缺省 1000 同（10 行全采）。 */
+    /* -1：不截断 ⇒ 10 行全采（宽行 5..9 参与）⇒ 列宽大。 */
     XHeaderView_setResizeContentsPrecision(hh, -1);
     XQ_EQ_I64(XHeaderView_resizeContentsPrecision(hh), -1);
     XTreeView_resizeColumnToContents(tv, 0);
     wMinus1 = XTreeView_columnWidth(tv, 0);
-    XQ_CHECK_MSG(wMinus1 == wDefault,
-                 "precision=-1 全量采样应与缺省 1000 同宽（%d vs %d）",
-                 wMinus1, wDefault);
+    /* [L4881 2026-12-10] 缺省 1000 走 >0 档尾锚窗 [0,ve=4]：宽行 5..9 在
+     * 最后可见行之下不采样（Qt 交替扩展 ：2980-3013 未做——登记）⇒ 严格
+     * 小于全量。旧行为（>0 档自首行起采样、N 足够大即全量）两值同宽 ⇒ 红。 */
+    XQ_CHECK_MSG(wDefault < wMinus1,
+                 "precision=1000 尾锚窗只采可视行（%d）应小于全量（%d）",
+                 wDefault, wMinus1);
 
-    /* >0：截 N ⇒ 只采首 2 行（窄）⇒ 列宽明显小于全量。 */
+    /* >0：截 N ⇒ 尾锚窗 [2,4]（锚最后可见行 4）截 2 ⇒ 实测行 2..3（窄）
+     * ⇒ 列宽明显小于全量。 */
     XHeaderView_setResizeContentsPrecision(hh, 2);
     XTreeView_resizeColumnToContents(tv, 0);
     wTwo = XTreeView_columnWidth(tv, 0);
@@ -701,14 +713,132 @@ XQ_TEST(XTreeView, resizeColumnPrecisionThreeTiers)
                  "precision=0 视口窗只采可见窄行（%d）应小于全量宽（%d）",
                  wZero, wMinus1);
     XQ_CHECK_MSG(wZero == wTwo,
-                 "precision=0 窗内行（0..4 窄）与截 2（0..1 窄）的最大宽一致"
-                 "（%d vs %d）",
+                 "precision=0 窗内行（0..4 窄）与截 2 尾锚窗实测行（2..3 窄）"
+                 "的最大宽一致（%d vs %d）",
                  wZero, wTwo);
 
     /* 还原缺省：列宽回到基线（差异由精度驱动，不是控件坏了）。 */
     XHeaderView_setResizeContentsPrecision(hh, 1000);
     XTreeView_resizeColumnToContents(tv, 0);
     XQ_EQ_I64(XTreeView_columnWidth(tv, 0), wDefault);
+
+    XClassDelete((XClass*)tv);
+    XClassDelete((XClass*)m);
+}
+
+/* ============ [L4881] >0 档采样窗尾锚定（2026-12-10） ============ */
+
+/**
+ * @brief >0 档采样窗锚定最后可见行、向后截 N（对标 qtreeview.cpp:2949-2963），
+ *        杀死旧行为「起点恒 0、采前 N 行」。
+ * @details Qt 原文（qtreeview.cpp:2946-2964 实文）：
+ *          `const int maximumProcessRows = d->header->resizeContentsPrecision();
+ *           int offset = 0;
+ *           int start = d->firstVisibleItem(&offset);
+ *           int end = d->lastVisibleItem(start, offset);
+ *           if (start < 0 || end < 0 || end == viewItems.size() - 1) {
+ *               end = viewItems.size() - 1;
+ *               ...
+ *               } else {
+ *                   start = qMax(0, end - maximumProcessRows);
+ *               }`
+ *          主循环（:2969-2978）自 start 向下、:2976 rowsProcessed==N 收口
+ *          ⇒ 实测集 [end-N, end-1]。
+ *          夹具一：视口 200×120（表头 20 ⇒ 内容高 100、行高 24 ⇒ 行 0..4
+ *          可见，ve=4）、10 行单列；行 0..1 窄 / 行 2..3 宽（64×'W'）/
+ *          行 4..9 窄（行 4..9 把「错锚最后行 9」与「锚最后可见行 4」分开）：
+ *            precision=2 ⇒ 窗 [2,4]、截 2 ⇒ 实测行 2..3（宽）⇒ 与 -1 全量
+ *              同宽；旧行为实测行 0..1（窄）⇒ 红；错锚行 9 ⇒ 窗 [7,9]
+ *              实测行 7..8（窄）⇒ 红；
+ *            precision=1 ⇒ 窗 [3,4]、截 1 ⇒ 实测行 3（宽）⇒ 与 -1 同宽；
+ *              旧行为实测行 0（窄）⇒ 红。
+ *          夹具二（无可见回落最后行，:2951 start<0||end<0 支）：视口
+ *          200×20（表头 20 ⇒ 内容高 0 ⇒ 无可见行）、行 8 宽其余窄：
+ *            precision=2 ⇒ endRow=9、start=max(0,9-2)=7 ⇒ 窗 [7,9]、截 2
+ *              ⇒ 实测行 7..8（含宽行 8）⇒ 与 -1 全量同宽；旧行为实测行
+ *              0..1（窄）⇒ 红。
+ *          登记差异：Qt 可视窗未触底时「可视窗为锚 + 上/下交替扩展补足
+ *          N 行」（:2980-3013）本库未做——最后可见行之下的行 >0 档不采样。
+ */
+XQ_TEST(XTreeView, resizeColumnAboveZeroAnchorsTailWindow)
+{
+    XTreeView* tv = XTreeView_create_ex(XCLASS_DEFAULT_MEMORY_TYPE, NULL, 0);
+    XAbstractItemModel* m = XAbstractItemModel_create();
+    XHeaderView* hh;
+    int wAll;
+    int wP2;
+    int wP1;
+    int r;
+    char wide[80];
+    XQ_REQUIRE(tv != NULL && m != NULL);
+    XWidget_resize((XWidget*)tv, 200, 120);
+    XAbstractItemModel_setDimension(m, 10, 1);
+    XAbstractItemModel_setHeaderData_2(m, 0, 0, "H"); /* 表头不主导列宽。 */
+    for (r = 0; r < 2; ++r)
+        XAbstractItemModel_setData_2(m, r, 0, "A"); /* 窄行 0..1。 */
+    for (r = 0; r < 64; ++r) wide[r] = 'W';
+    wide[64] = 0;
+    for (r = 2; r < 4; ++r)
+        XAbstractItemModel_setData_2(m, r, 0, wide); /* 宽行 2..3。 */
+    for (r = 4; r < 10; ++r)
+        XAbstractItemModel_setData_2(m, r, 0, "A"); /* 窄行 4..9（含视口外）。 */
+    XAbstractItemView_setModel_base(&tv->m_base, m);
+    hh = XTreeView_header(tv);
+    XQ_REQUIRE(hh != NULL);
+
+    /* -1 全量基线：宽行 2..3 参与 ⇒ 列宽大。 */
+    XHeaderView_setResizeContentsPrecision(hh, -1);
+    XTreeView_resizeColumnToContents(tv, 0);
+    wAll = XTreeView_columnWidth(tv, 0);
+
+    /* precision=2：窗 [2,4]、截 2 ⇒ 实测行 2..3（宽）⇒ 与全量同宽。 */
+    XHeaderView_setResizeContentsPrecision(hh, 2);
+    XTreeView_resizeColumnToContents(tv, 0);
+    wP2 = XTreeView_columnWidth(tv, 0);
+    XQ_CHECK_MSG(wP2 == wAll,
+                 "precision=2 尾锚窗应采到宽行 2..3（%d 与全量 %d 同宽）",
+                 wP2, wAll);
+
+    /* precision=1：窗 [3,4]、截 1 ⇒ 实测行 3（宽）⇒ 与全量同宽。 */
+    XHeaderView_setResizeContentsPrecision(hh, 1);
+    XTreeView_resizeColumnToContents(tv, 0);
+    wP1 = XTreeView_columnWidth(tv, 0);
+    XQ_CHECK_MSG(wP1 == wAll,
+                 "precision=1 尾锚窗应采到宽行 3（%d 与全量 %d 同宽）",
+                 wP1, wAll);
+
+    XClassDelete((XClass*)tv);
+    XClassDelete((XClass*)m);
+
+    /* 无可见行回落最后行（qtreeview.cpp:2951 start<0||end<0 支）。 */
+    tv = XTreeView_create_ex(XCLASS_DEFAULT_MEMORY_TYPE, NULL, 0);
+    m = XAbstractItemModel_create();
+    XQ_REQUIRE(tv != NULL && m != NULL);
+    /* 表头带 20 ⇒ 内容高 0 ⇒ 无可见行。 */
+    XWidget_resize((XWidget*)tv, 200, 20);
+    XAbstractItemModel_setDimension(m, 10, 1);
+    XAbstractItemModel_setHeaderData_2(m, 0, 0, "H");
+    for (r = 0; r < 8; ++r)
+        XAbstractItemModel_setData_2(m, r, 0, "A"); /* 窄行 0..7。 */
+    XAbstractItemModel_setData_2(m, 8, 0, wide);    /* 宽行 8。 */
+    XAbstractItemModel_setData_2(m, 9, 0, "A");     /* 窄行 9。 */
+    XAbstractItemView_setModel_base(&tv->m_base, m);
+    hh = XTreeView_header(tv);
+    XQ_REQUIRE(hh != NULL);
+
+    XHeaderView_setResizeContentsPrecision(hh, -1);
+    XTreeView_resizeColumnToContents(tv, 0);
+    wAll = XTreeView_columnWidth(tv, 0);
+
+    /* precision=2：endRow=9、start=max(0,9-2)=7 ⇒ 窗 [7,9]、截 2 ⇒ 实测
+     * 行 7..8（含宽行 8）⇒ 与全量同宽。旧行为（起点恒 0）实测行 0..1
+     * （窄）⇒ 红；回落错成首行窗同红。 */
+    XHeaderView_setResizeContentsPrecision(hh, 2);
+    XTreeView_resizeColumnToContents(tv, 0);
+    wP2 = XTreeView_columnWidth(tv, 0);
+    XQ_CHECK_MSG(wP2 == wAll,
+                 "无可见行回落最后行：窗 [7,9] 应采到宽行 8（%d 与全量 %d 同宽）",
+                 wP2, wAll);
 
     XClassDelete((XClass*)tv);
     XClassDelete((XClass*)m);
@@ -2537,6 +2667,131 @@ XQ_TEST(XTreeView, setRootIndexChildDataFollowsRoot)
 
     XClassDelete((XClass*)tv);
     XClassDelete((XClass*)m);
+}
+
+/* ==================== 第八波 TREE：firstColumnSpanned / dataChanged ====================
+ * 取证：Qt 6.8 qtreeview.cpp:599-606（isFirstColumnSpanned）、
+ *       :617-637（setFirstColumnSpanned 落 spanningIndexes + viewport->update）、
+ *       :2194-2202（reset 清 spanningIndexes）、
+ *       :642-686（QTreeView::dataChanged 覆写：刷行高缓存 + 回落基类）、
+ *       qabstractitemview.cpp:4368-4400（基类 roles 门/编辑器/区间刷新）。
+ */
+
+/** @brief 首列跨行：真存储 + 查询 + 绘制消费 + 同值早退 + reset 清空。 */
+XQ_TEST(XTreeView, firstColumnSpannedStoresConsumesAndResets)
+{
+    XAbstractItemModel* model = NULL;
+    XTreeView* tv = xtq_makeTree(&model);
+    int hPlain;
+    int hSpan;
+    uint32_t epoch;
+    XQ_REQUIRE(tv != NULL && model != NULL);
+
+    /* 缺省逐行 false（Qt 空 spanningIndexes ⇒ false），越界/负值同。 */
+    XQ_CHECK(!XTreeView_isFirstColumnSpanned(tv, 0));
+    XQ_CHECK(!XTreeView_isFirstColumnSpanned(tv, 1));
+    XQ_CHECK(!XTreeView_isFirstColumnSpanned(tv, 99));
+    XQ_CHECK(!XTreeView_isFirstColumnSpanned(tv, -1));
+
+    /* wrap + 窄列：长文本换行增高。 */
+    XTreeView_setWordWrap(tv, true);
+    hPlain = XTreeView_visualRect(tv, 0, 0).height;
+    XQ_CHECK(hPlain > 24);
+
+    /* 跨行首格按视口全宽换行 ⇒ 行数减少、行高下降（旧行为恒 false、
+     * 不存储 ⇒ 此断言必不成立）。 */
+    XTreeView_setFirstColumnSpanned(tv, 0, true);
+    XQ_CHECK(XTreeView_isFirstColumnSpanned(tv, 0));
+    XQ_CHECK(!XTreeView_isFirstColumnSpanned(tv, 1));
+    hSpan = XTreeView_visualRect(tv, 0, 0).height;
+    XQ_CHECK_MSG(hSpan < hPlain,
+                 "跨行首格应按全宽测高（span=%d plain=%d）", hSpan, hPlain);
+
+    /* 同值早退：再置 true 不推进测高代数；真变化推进。 */
+    epoch = tv->m_autoHeightEpoch;
+    XTreeView_setFirstColumnSpanned(tv, 0, true);
+    XQ_EQ_I64(tv->m_autoHeightEpoch, epoch);
+    XTreeView_setFirstColumnSpanned(tv, 0, false);
+    XQ_CHECK(tv->m_autoHeightEpoch > epoch);
+    XQ_CHECK(!XTreeView_isFirstColumnSpanned(tv, 0));
+    XQ_EQ_I64(XTreeView_visualRect(tv, 0, 0).height, hPlain);
+
+    /* reset 清跨行态（Qt qtreeview.cpp:2199 spanningIndexes.clear()）。 */
+    XTreeView_setFirstColumnSpanned(tv, 1, true);
+    XQ_CHECK(XTreeView_isFirstColumnSpanned(tv, 1));
+    XAbstractItemView_reset(&tv->m_base);
+    XQ_CHECK(!XTreeView_isFirstColumnSpanned(tv, 0));
+    XQ_CHECK(!XTreeView_isFirstColumnSpanned(tv, 1));
+
+    XClassDelete((XClass*)tv);
+    XClassDelete((XClass*)model);
+}
+
+/** @brief 首列跨行表的 copy/move 全生命周期（深拷贝独立、move 转移并掏空源）。 */
+XQ_TEST(XTreeView, firstColumnSpannedFollowsCopyMove)
+{
+    XTreeView* src =
+        XTreeView_create_ex(XCLASS_DEFAULT_MEMORY_TYPE, NULL, 0);
+    XTreeView* dst =
+        XTreeView_create_ex(XCLASS_DEFAULT_MEMORY_TYPE, NULL, 0);
+    XTreeView* moved =
+        XTreeView_create_ex(XCLASS_DEFAULT_MEMORY_TYPE, NULL, 0);
+    XAbstractItemModel* ms = XAbstractItemModel_create();
+    XAbstractItemModel* md = XAbstractItemModel_create();
+    XQ_REQUIRE(src != NULL && dst != NULL && moved != NULL &&
+               ms != NULL && md != NULL);
+    XAbstractItemModel_setDimension(ms, 2, 1);
+    XAbstractItemModel_setDimension(md, 2, 1);
+    XAbstractItemView_setModel_base(&src->m_base, ms);
+    XAbstractItemView_setModel_base(&dst->m_base, md);
+    XTreeView_setFirstColumnSpanned(src, 0, true);
+    XQ_CHECK(XTreeView_isFirstColumnSpanned(src, 0));
+
+    /* 深拷贝：标记随副本走，且改源不影响副本（各自独立分配）。 */
+    XClassCopy((XClass*)dst, (const XClass*)src);
+    XQ_CHECK(XTreeView_isFirstColumnSpanned(dst, 0));
+    XQ_CHECK(!XTreeView_isFirstColumnSpanned(dst, 1));
+    XTreeView_setFirstColumnSpanned(src, 0, false);
+    XQ_CHECK(XTreeView_isFirstColumnSpanned(dst, 0));
+
+    /* move：标记随对象走，源归默认（旧行为无数组 ⇒ 两者恒 false）。 */
+    XTreeView_setFirstColumnSpanned(src, 0, true);
+    XClassMove((XClass*)moved, (XClass*)src);
+    XQ_CHECK(XTreeView_isFirstColumnSpanned(moved, 0));
+    XQ_CHECK(!XTreeView_isFirstColumnSpanned(src, 0));
+
+    XClassDelete((XClass*)moved);
+    XClassDelete((XClass*)dst);
+    XClassDelete((XClass*)src);
+    XClassDelete((XClass*)md);
+    XClassDelete((XClass*)ms);
+}
+
+/** @brief dataChanged 覆写槽：已注册 + 经基类虚表分派命中本类覆写。 */
+XQ_TEST(XTreeView, dataChangedVirtualSlotOverride)
+{
+    XAbstractItemModel* model = NULL;
+    XTreeView* tv = xtq_makeTree(&model);
+    uint32_t epoch;
+    XQ_REQUIRE(tv != NULL && model != NULL);
+
+    /* 旧行为：XTreeView 未挂 EXAbstractItemView_DataChanged ⇒ 槽位为空。 */
+    XQ_CHECK(XClassGetVirtualFunc(tv, EXAbstractItemView_DataChanged, bool)
+             != NULL);
+
+    /* 经基类 _base 分派必须命中覆写槽 ⇒ 逐行测高代数推进；旧行为走
+     * VXAbstractItemView_dataChanged（不碰树测高缓存）⇒ 代数不变。 */
+    epoch = tv->m_autoHeightEpoch;
+    XAbstractItemView_dataChanged_base(&tv->m_base, 0, 0, 0, 0, 0);
+    XQ_CHECK(tv->m_autoHeightEpoch > epoch);
+
+    /* 公开薄封装同样经虚表分派（不再自行整刷绕过 roles 门）。 */
+    epoch = tv->m_autoHeightEpoch;
+    XTreeView_dataChanged(tv, 0, 0, 0, 0);
+    XQ_CHECK(tv->m_autoHeightEpoch > epoch);
+
+    XClassDelete((XClass*)tv);
+    XClassDelete((XClass*)model);
 }
 
 #endif /* XGUI_ON && XWIDGET_ON && XTABLEWIDGET_ON */

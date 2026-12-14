@@ -21,6 +21,7 @@
  *             判据统一为「逐字节内容 + 帧数累计」，不用「收到了就算过」。
  */
 #include "XIOTest.h"
+#include "XMemory.h"
 #include "XTcpServer.h"
 #include "XTcpSocket.h"
 #include "XAbstractSocket.h"
@@ -287,7 +288,7 @@ static bool sst_idle_then_resume(void)
         SST_ASSERT(avail >= 9, "空闲后服务端只收到 %lld/9 字节",
                    (long long)avail);
         n = XIODevice_read_1((XIODevice*)srv, buf, 9);
-        SST_ASSERT(n == 9 && memcmp(buf, "AFTERIDLE", 9) == 0,
+        SST_ASSERT(n == 9 && XMemcmp(buf, "AFTERIDLE", 9) == 0,
                    "空闲后内容不符（n=%lld）", (long long)n);
     }
 
@@ -336,7 +337,7 @@ static bool sst_high_freq_small_frames(void)
 
     for (round = 0; round < kRounds; ++round) {
         char out[kLen];
-        memset(out, (int)('A' + (round % 26)), sizeof(out));
+        XMemset(out, (int)('A' + (round % 26)), sizeof(out));
         SST_ASSERT(XIODevice_write_1((XIODevice*)cli, out, kLen) == kLen,
                    "第%d轮客户端写失败", round);
         {
@@ -398,7 +399,7 @@ static bool sst_burst_then_drain(void)
     /* 狂发：只写不读，让接收侧积压。 */
     for (i = 0; i < kFrames; ++i) {
         char out[kLen];
-        memset(out, (int)('a' + (i % 26)), sizeof(out));
+        XMemset(out, (int)('a' + (i % 26)), sizeof(out));
         SST_ASSERT(XIODevice_write_1((XIODevice*)cli, out, kLen) == kLen,
                    "第%d帧写失败（背压丢写）", i);
     }
@@ -472,8 +473,8 @@ static bool sst_bidirectional(void)
     for (round = 0; round < kRounds; ++round) {
         char up[kLen];
         char down[kLen];
-        memset(up, (int)('A' + (round % 26)), sizeof(up));
-        memset(down, (int)('a' + (round % 26)), sizeof(down));
+        XMemset(up, (int)('A' + (round % 26)), sizeof(up));
+        XMemset(down, (int)('a' + (round % 26)), sizeof(down));
 
         SST_ASSERT(XIODevice_write_1((XIODevice*)cli, up, kLen) == kLen,
                    "第%d轮上行写失败", round);
@@ -555,7 +556,7 @@ static bool sst_reconnect_cycles(void)
                 }
             }
             XPrintf("\n");
-            SST_ASSERT(n == 4 && memcmp(peek, "PING", 4) == 0,
+            SST_ASSERT(n == 4 && XMemcmp(peek, "PING", 4) == 0,
                        "第%d轮收到 %.4s 而非 PING", cycle, peek);
         }
 
@@ -703,13 +704,13 @@ static bool sst_busy_and_quiet_links(void)
         char busy[kLen];
         char quiet[kLen];
 
-        memset(busy, (int)('A' + (i % 26)), sizeof(busy));
+        XMemset(busy, (int)('A' + (i % 26)), sizeof(busy));
         SST_ASSERT(XIODevice_write_1((XIODevice*)busyCli, busy, kLen) == kLen,
                    "第%d轮高频写失败", i);
 
         /* 低频：每 16 轮发一帧（模拟"切页时才发订阅"）。 */
         if ((i % 16) == 0) {
-            memset(quiet, (int)('a' + ((i / 16) % 26)), sizeof(quiet));
+            XMemset(quiet, (int)('a' + ((i / 16) % 26)), sizeof(quiet));
             SST_ASSERT(XIODevice_write_1((XIODevice*)quietCli, quiet, kLen)
                        == kLen, "第%d轮低频写失败", i);
 
@@ -811,8 +812,8 @@ static bool sst_multi_link_isolation(void)
     int i;
     int r;
 
-    memset(cli, 0, sizeof(cli));
-    memset(srv, 0, sizeof(srv));
+    XMemset(cli, 0, sizeof(cli));
+    XMemset(srv, 0, sizeof(srv));
 
     server = XTcpServer_create();
     SST_ASSERT(server, "创建服务端失败");
@@ -838,7 +839,7 @@ static bool sst_multi_link_isolation(void)
         char out[kLen];
         for (i = 0; i < kLinks; ++i) {
             /* 每条连接用自己的字符，串包立刻可辨。 */
-            memset(out, (int)('A' + i), sizeof(out));
+            XMemset(out, (int)('A' + i), sizeof(out));
             SST_ASSERT(XIODevice_write_1((XIODevice*)cli[i], out, kLen) == kLen,
                        "第%d轮第%d条写失败", r, i);
         }
@@ -911,7 +912,7 @@ static bool sst_push_heavy_then_small_uplink(void)
     for (i = 0; i < kPushRounds; ++i) {
         /* --- 服务端推送（高频、大帧） --- */
         char push[kPushLen];
-        memset(push, (int)('P'), sizeof(push));
+        XMemset(push, (int)('P'), sizeof(push));
         SST_ASSERT(XIODevice_write_1((XIODevice*)srv, push, kPushLen)
                    == kPushLen, "第%d轮服务端推送写失败", i);
         pushed += kPushLen;
@@ -932,7 +933,7 @@ static bool sst_push_heavy_then_small_uplink(void)
         if ((i % kUpEvery) == 0) {
             char up[kUpLen];
             char expect = (char)('a' + (upSent % 26));
-            memset(up, (int)expect, sizeof(up));
+            XMemset(up, (int)expect, sizeof(up));
             SST_ASSERT(XIODevice_write_1((XIODevice*)cli, up, kUpLen) == kUpLen,
                        "第%d轮客户端上行写失败", i);
             ++upSent;
@@ -1093,7 +1094,7 @@ static bool sst_wake_storm_keeps_reading(void)
                    "风暴下第%d轮写失败", round);
         SST_ASSERT(sst_read_exact((XIODevice*)srv, in, kLen, 3000) == kLen,
                    "风暴下第%d轮服务端没收满（完成包被唤醒包饿死）", round);
-        SST_ASSERT(memcmp(in, out, kLen) == 0, "风暴下第%d轮内容错", round);
+        SST_ASSERT(XMemcmp(in, out, kLen) == 0, "风暴下第%d轮内容错", round);
     }
 
     g_sstStormRun = 0;
@@ -1155,7 +1156,7 @@ static bool sst_immediate_reconnect_churn(void)
                    "第%d轮写失败", round);
         SST_ASSERT(sst_read_exact((XIODevice*)srv, in, kLen, 3000) == kLen,
                    "第%d轮服务端没收满（疑似完成包串代）", round);
-        SST_ASSERT(memcmp(in, out, kLen) == 0,
+        SST_ASSERT(XMemcmp(in, out, kLen) == 0,
                    "第%d轮内容错位（疑似旧连接完成包落进新连接）", round);
 
         /* 关键：不 pump、不排空，立刻拆掉两端进入下一轮。 */
@@ -1188,7 +1189,7 @@ static bool sst_peer_reset_detected(void)
     char junk[4096];
     uint64_t start;
 
-    memset(junk, 'R', sizeof(junk));
+    XMemset(junk, 'R', sizeof(junk));
     server = XTcpServer_create();
     SST_ASSERT(server, "创建服务端失败");
     SST_ASSERT(XTcpServer_listen(server, NULL, 0), "listen 失败");
@@ -1290,7 +1291,7 @@ static bool sst_large_block_integrity(void)
 
     SST_ASSERT(sst_read_exact((XIODevice*)srv, in, kTotal, 10000) == kTotal,
                "大块读不足（疑似写分片丢序）");
-    SST_ASSERT(memcmp(in, out, kTotal) == 0, "大块内容不符（疑似字节流乱序）");
+    SST_ASSERT(XMemcmp(in, out, kTotal) == 0, "大块内容不符（疑似字节流乱序）");
 
     XIODevice_close_base((XIODevice*)srv);
     XAbstractSocket_disconnectFromHost_base((XAbstractSocket*)cli);
@@ -1368,7 +1369,7 @@ static bool sst_read_buffer_pause_resume(void)
     /* 恢复期：应用持续消费，必须能收齐全部 8KB（恢复读通知生效）。 */
     SST_ASSERT(sst_read_exact((XIODevice*)cli, in, kTotal, 8000) == kTotal,
                "读缓冲暂停后未恢复（收不满 %d 字节）", kTotal);
-    SST_ASSERT(memcmp(in, out, kTotal) == 0, "暂停恢复后内容不符");
+    SST_ASSERT(XMemcmp(in, out, kTotal) == 0, "暂停恢复后内容不符");
 
     XIODevice_close_base((XIODevice*)srv);
     XAbstractSocket_disconnectFromHost_base((XAbstractSocket*)cli);
@@ -1654,7 +1655,7 @@ static bool sst_read_never_exceeds_request(void)
         sst_teardown_pair(cli, srv, server);
         return false;
     }
-    if (memcmp(in, out, kTotal) != 0) {
+    if (XMemcmp(in, out, kTotal) != 0) {
         XPrintf("  [失败] 内容不符（读回来的字节与写出去的不一致）\n");
         sst_teardown_pair(cli, srv, server);
         return false;
@@ -1801,7 +1802,7 @@ static bool sst_write_backpressure_full_1mb(void)
         sst_teardown_pair(cli, srv, server);
         return false;
     }
-    if (memcmp(in, out, kTotal) != 0) {
+    if (XMemcmp(in, out, kTotal) != 0) {
         XPrintf("  [失败] 1MB 内容不符（背压下错位/乱序）\n");
         sst_teardown_pair(cli, srv, server);
         return false;
@@ -1864,7 +1865,7 @@ static bool sst_ready_wakes_loop_latency(void)
     {
         char buf[8];
         int64_t n = XIODevice_read_1((XIODevice*)cli, buf, 6);
-        if (n != 6 || memcmp(buf, "WAKEUP", 6) != 0) {
+        if (n != 6 || XMemcmp(buf, "WAKEUP", 6) != 0) {
             XPrintf("  [失败] 唤醒后内容错（n=%lld）\n", (long long)n);
             sst_teardown_pair(cli, srv, server);
             return false;
@@ -1950,7 +1951,7 @@ static bool sst_read_buffer_cap_enforced(void)
         sst_teardown_pair(cli, srv, server);
         return false;
     }
-    if (memcmp(in, out, kTotal) != 0) {
+    if (XMemcmp(in, out, kTotal) != 0) {
         XPrintf("  [失败] 内容不符（暂停恢复后错位）\n");
         sst_teardown_pair(cli, srv, server);
         return false;
@@ -2139,14 +2140,14 @@ static bool sst_pair_exchange(XTcpSocket* cli, XTcpSocket* srv, int round)
     if (XIODevice_write_1((XIODevice*)cli, out, 16) != 16) return false;
     if (sst_wait_readable((XIODevice*)srv, 16, 2000) < 16) return false;
     if (sst_read_exact((XIODevice*)srv, in, 16, 2000) != 16) return false;
-    if (memcmp(in, out, 16) != 0) return false;
+    if (XMemcmp(in, out, 16) != 0) return false;
 
     for (i = 0; i < 16; ++i)
         out[i] = (char)((i * 17 + 3 + round) & 0xFF);
     if (XIODevice_write_1((XIODevice*)srv, out, 16) != 16) return false;
     if (sst_wait_readable((XIODevice*)cli, 16, 2000) < 16) return false;
     if (sst_read_exact((XIODevice*)cli, in, 16, 2000) != 16) return false;
-    return memcmp(in, out, 16) == 0;
+    return XMemcmp(in, out, 16) == 0;
 }
 
 /**
@@ -2195,8 +2196,8 @@ static bool sst_slot_table_overflow_still_works(void)
     uint16_t port;
     int i;
 
-    memset(cli, 0, sizeof(cli));
-    memset(srv, 0, sizeof(srv));
+    XMemset(cli, 0, sizeof(cli));
+    XMemset(srv, 0, sizeof(srv));
 
     server = XTcpServer_create();
     if (!server) {
@@ -2360,7 +2361,7 @@ static bool sst_peer_alive_but_silent(void)
         sst_teardown_pair(cli, srv, server);
         return false;
     }
-    memset(out, 'S', sizeof(out));
+    XMemset(out, 'S', sizeof(out));
 
     g_sstLastErrorCode = -999;
     XObject_connect_2((XObject*)cli,
@@ -2418,7 +2419,7 @@ static bool sst_write_after_peer_reset_fails(void)
         sst_teardown_pair(cli, srv, server);
         return false;
     }
-    memset(junk, 'R', sizeof(junk));
+    XMemset(junk, 'R', sizeof(junk));
 
     /* 客户端发一帧，服务端**不读**就关 ⇒ 接收队列有未读数据 ⇒ 对端发 RST
      * （不是 FIN）。 */
@@ -2471,39 +2472,31 @@ static bool sst_write_after_peer_reset_fails(void)
  */
 static bool sst_bind_address_in_use_reports_error(void)
 {
-    XTcpServer* server = NULL;
     XTcpSocket* first = NULL;
     XTcpSocket* second = NULL;
     XHostAddress loopback;
     uint16_t port;
 
-    server = XTcpServer_create();
-    if (!server) {
-        XPrintf("  [失败] 创建服务端失败\n");
-        return false;
-    }
-    if (!XTcpServer_listen(server, NULL, 0)) {
-        XPrintf("  [失败] listen 失败\n");
-        XTcpServer_deleteLater((XObject*)server);
-        return false;
-    }
-    port = XTcpServer_serverPort(server);
-
-    /* 第一个 socket 绑同一个端口（成功）。 */
+    /* [2026-12-12 平台订正] 旧实现先让 XTcpServer 监听 port，再让首个 socket
+     * bind(127.0.0.1, port) 期望成功——Linux 上监听 socket 已占该端口，
+     * 首个 bind 必 EADDRINUSE（普通/ASan 长期 1 红）。改为让首个 socket
+     * 自己 bind(loopback, 0) 取临时端口，再让第二个 socket 绑同一端口。 */
     XHostAddress_init(&loopback);
     XHostAddress_setAddressIPv4(&loopback, 0x7F000001);
     first = XTcpSocket_create();
     if (!first) {
         XPrintf("  [失败] 创建第一个 socket 失败\n");
-        XTcpServer_close(server);
-        XTcpServer_deleteLater((XObject*)server);
         return false;
     }
-    if (!XAbstractSocket_bind_base((XAbstractSocket*)first, &loopback, port, 0)) {
-        XPrintf("  [失败] 第一个 socket bind 失败（端口 %u）\n", (unsigned)port);
+    if (!XAbstractSocket_bind_base((XAbstractSocket*)first, &loopback, 0, 0)) {
+        XPrintf("  [失败] 第一个 socket bind(loopback, 0) 失败\n");
         XTcpSocket_deleteLater((XObject*)first);
-        XTcpServer_close(server);
-        XTcpServer_deleteLater((XObject*)server);
+        return false;
+    }
+    port = XAbstractSocket_localPort((XAbstractSocket*)first);
+    if (port == 0) {
+        XPrintf("  [失败] 第一个 socket 未拿到临时端口\n");
+        XTcpSocket_deleteLater((XObject*)first);
         return false;
     }
 
@@ -2512,8 +2505,6 @@ static bool sst_bind_address_in_use_reports_error(void)
     if (!second) {
         XPrintf("  [失败] 创建第二个 socket 失败\n");
         XTcpSocket_deleteLater((XObject*)first);
-        XTcpServer_close(server);
-        XTcpServer_deleteLater((XObject*)server);
         return false;
     }
     g_sstLastErrorCode = -999;
@@ -2526,8 +2517,6 @@ static bool sst_bind_address_in_use_reports_error(void)
                 "（要么后端开了 SO_REUSEADDR，要么 bind 失败被当成功）\n");
         XTcpSocket_deleteLater((XObject*)second);
         XTcpSocket_deleteLater((XObject*)first);
-        XTcpServer_close(server);
-        XTcpServer_deleteLater((XObject*)server);
         return false;
     }
     if (g_sstLastErrorCode != (int)XAbstractSocket_AddressInUseError) {
@@ -2536,15 +2525,13 @@ static bool sst_bind_address_in_use_reports_error(void)
                 g_sstLastErrorCode, (int)XAbstractSocket_AddressInUseError,
                 estr ? (XString_toUtf8(estr) ? XString_toUtf8(estr) : "?") : "(null)");
         if (estr) XClassDelete((XClass*)estr);
-        XTcpServer_close(server);
-        XTcpServer_deleteLater((XObject*)server);
+        XTcpSocket_deleteLater((XObject*)second);
+        XTcpSocket_deleteLater((XObject*)first);
         return false;
     }
 
     XTcpSocket_deleteLater((XObject*)second);
     XTcpSocket_deleteLater((XObject*)first);
-    XTcpServer_close(server);
-    XTcpServer_deleteLater((XObject*)server);
     SST_PASS("bind 已占用端口 ⇒ 报 AddressInUseError（不再什么都不报）");
     return true;
 }
@@ -2620,7 +2607,7 @@ static bool sst_udp_zero_length_datagram_not_eof(void)
         XClassDelete((XClass*)sock);
         return false;
     }
-    memset(&dst, 0, sizeof(dst));
+    XMemset(&dst, 0, sizeof(dst));
     dst.sin_family = AF_INET;
     dst.sin_port = htons(port);
     dst.sin_addr.s_addr = htonl(0x7F000001);   /* 127.0.0.1 */
@@ -2815,7 +2802,7 @@ static bool sst_fault_enobufs_then_full_delivery(void)
     {
         char buf[64 * 1024];
         int i;
-        memset(buf, 'Z', sizeof(buf));
+        XMemset(buf, 'Z', sizeof(buf));
         /* 第一次写可能只被受理一部分（ENOBUFS 那次不写），但连接不能被判死。 */
         (void)XIODevice_write_1((XIODevice*)cli, buf, (int)sizeof(buf));
         sst_pump(200);

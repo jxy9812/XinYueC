@@ -148,7 +148,7 @@ bool XFixedPool_init(XFixedPool* pool, void* memory, size_t total_bytes, size_t 
 
 void XFixedPool_deinit(XFixedPool* pool) {
     if (pool) {
-        memset(pool, 0, sizeof(XFixedPool));
+        XMemset(pool, 0, sizeof(XFixedPool));
     }
 }
 
@@ -192,19 +192,19 @@ void* XFixedPool_malloc(XFixedPool* pool) {
     return get_user_data_ptr(old_head_block);
 }
 
-void XFixedPool_free(XFixedPool* pool, void* user_ptr) {
-    if (!pool || !user_ptr) return;
-    if (!XFixedPool_is_from_pool(pool, user_ptr)) return;
+bool XFixedPool_free(XFixedPool* pool, void* user_ptr) {
+    if (!pool || !user_ptr) return false;
+    if (!XFixedPool_is_from_pool(pool, user_ptr)) return false;
 
     void* internal_block = get_internal_block_ptr(user_ptr);
     int64_t freed_index = ((char*)internal_block - (char*)pool->raw_memory) / pool->block_size;
     if (freed_index < 0 || freed_index >= pool->num_blocks) {
-        return; // Invalid pointer
+        return false; // Invalid pointer
     }
 
     // 【增强健壮性】检查是否是双重释放
     if (*(volatile size_t*)internal_block != XFIXEDPOOL_BLOCK_ALLOCATED) {
-        return;
+        return false;
     }
     // a. 读取当前头 (index + version)
     size_t old_head_packed = XAtomic_load_size_t(&pool->free_list_head_packed, XAtomic_MemoryOrder_Relaxed);
@@ -226,6 +226,7 @@ void XFixedPool_free(XFixedPool* pool, void* user_ptr) {
     
     // --- 原子增加空闲块计数 ---
     XAtomic_fetch_add_size_t(&pool->free_count, 1, XAtomic_MemoryOrder_Release);
+    return true;
 }
 
 bool XFixedPool_is_from_pool(const XFixedPool* pool, const void* ptr)
@@ -296,7 +297,7 @@ XFixedPool* XFixedPool_create(size_t block_size, size_t num_blocks) {
     if (!raw_memory) {
         return NULL;
     }
-    memset(raw_memory,0, total_bytes);
+    XMemset(raw_memory,0, total_bytes);
     XFixedPool* pool = XFixedPool_create_from_memory(raw_memory, total_bytes, block_size);
     if (pool) {
         pool->owns_memory = true; // 标记为完全拥有

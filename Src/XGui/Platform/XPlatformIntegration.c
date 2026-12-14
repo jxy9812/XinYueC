@@ -43,6 +43,7 @@
 #include "XAbstractEventDispatcher.h"
 #include "XThreadData.h"
 #include "XPlatformGraphics.h"
+#include "XGpuRenderBackend.h" /* GPU 按需启用：软件光栅下不建平台 GL 表面。 */
 #include "XPlatformFontDatabase.h"
 #include "XPlatformTheme.h"
 #include "XPlatformServices.h"
@@ -789,6 +790,18 @@ void* XPlatformIntegration_createPlatformOffscreenSurface(
         XPlatformIntegration* self, void* surface)
 {
     (void)self; (void)surface;
+#if XGUI_ON && XPLATFORMINTEGRATION_ON && XGPU_ON
+    /* [gate2 2026-12-11] GPU 按需启用（XGuiConfig.h 的设计口径：非 Windows
+       默认软件光栅）：未显式请求 GPU 后端时不得初始化平台 GL 驱动。离屏
+       GPU 表面只服务 GPU 栈；软件光栅下创建它会拉起 Mesa GLX/llvmpipe 的
+       进程级全局态，而该态**没有真实关闭路径**（XCloseDisplay 也不回收，
+       实测 100956B/449 分配全在 libGLX_mesa）。宿主以 --gpu /
+       XGUI_RENDER_BACKEND=gpu 显式请求后本分支照旧创建。
+       注：不能用 XPlatformGraphics_isOpenGLAvailable 做门——glXQueryVersion
+       只是扩展查询，不初始化 vendor，无法反映「驱动是否会被真的拉起」。 */
+    if (!XGpuRenderBackend_requested())
+        return NULL;
+#endif
     return (void*)XPlatformOffscreenSurface_create(1, 1);
 }
 

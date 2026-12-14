@@ -24,6 +24,7 @@
 #if XGUI_ON
 
 #include <stdint.h>
+#include "XMemory.h"
 #include <string.h>
 
 #if defined(__ARM_NEON__) && !defined(XRC_NEON_FORCE_OFF)
@@ -94,7 +95,7 @@ static inline size_t xrc_neon_run_count(const uint8_t* scan,
     }
     if (bpp == 2) {
         uint16_t uv;
-        memcpy(&uv, u, 2u); /* 单元广播(奇地址安全, 免对齐/别名)。 */
+        XMemcpy(&uv, u, 2u); /* 单元广播(奇地址安全, 免对齐/别名)。 */
         while (maxUnits - done >= 8u) {
             uint16x8_t x = vreinterpretq_u16_u8(vld1q_u8(scan));
             uint16x8_t eq = vceqq_u16(x, vdupq_n_u16(uv));
@@ -107,7 +108,7 @@ static inline size_t xrc_neon_run_count(const uint8_t* scan,
         }
         while (done < maxUnits) { /* 尾块标量(<8 单元)。 */
             uint16_t xv;
-            memcpy(&xv, scan, 2u);
+            XMemcpy(&xv, scan, 2u);
             if (xv != uv) {
                 break;
             }
@@ -118,7 +119,7 @@ static inline size_t xrc_neon_run_count(const uint8_t* scan,
     }
     if (bpp == 4) {
         uint32_t uv;
-        memcpy(&uv, u, 4u);
+        XMemcpy(&uv, u, 4u);
         while (maxUnits - done >= 4u) {
             uint32x4_t x = vreinterpretq_u32_u8(vld1q_u8(scan));
             uint32x4_t eq = vceqq_u32(x, vdupq_n_u32(uv));
@@ -131,7 +132,7 @@ static inline size_t xrc_neon_run_count(const uint8_t* scan,
         }
         while (done < maxUnits) { /* 尾块标量(<4 单元)。 */
             uint32_t xv;
-            memcpy(&xv, scan, 4u);
+            XMemcpy(&xv, scan, 4u);
             if (xv != uv) {
                 break;
             }

@@ -29,7 +29,11 @@ extern "C" {
 /**
  * @brief      日期文本层是否处于会话中（对标 Qt `m_dateFrame != null`）。
  * @details    开层（首个数字键入）到提交/取消之间为 true；Enter、失焦、
- *             到期提交、Esc、禁能之后必须为 false。
+ *             到期提交、Esc 之后必须为 false。禁能（dateEditEnabled=false /
+ *             NoSelection）**不立即收层**：Qt setNavigatorEnabled(false) 只
+ *             断开信号并移除事件过滤器，不停确认定时器、不 removeDateLabel
+ *             （qcalendarwidget.cpp:1713-1733 / 715-723）⇒ 在途会话留到原
+ *             到期点自然收层前仍为 true；禁能期新建键入才不开层。
  * @param      self 目标控件；NULL 返回 false。
  * @return     会话在途返回 true。
  */
@@ -40,8 +44,9 @@ bool XCalendarWidget_isDateEditActive(const XCalendarWidget* self);
  * @details    直接查调度器的定时器注册表
  *             （XAbstractEventDispatcher_timersForObject），不信任导航器
  *             缓存的 timer id——「kill 缺失但缓存已置 INVALID」的漏网也能
- *             被它抓住。Enter/失焦/禁能/到期提交之后此值必须为 false；
- *             会话在途（尚未到期）时必须为 true（负向对照）。
+ *             被它抓住。Enter/失焦/到期提交之后此值必须为 false；会话在途
+ *             （尚未到期，含禁能后留到原到期点的在途会话）必须为 true
+ *             （负向对照——禁能不停表，qcalendarwidget.cpp:1713-1733）。
  * @param      self 目标控件；NULL 或无导航器返回 false。
  * @return     导航器对象名下仍有注册定时器返回 true。
  */

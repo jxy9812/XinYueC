@@ -19,7 +19,7 @@ XConditionalFormatting* XConditionalFormatting_create(void)
 {
     XConditionalFormatting* self = (XConditionalFormatting*)XMalloc_System(sizeof(XConditionalFormatting));
     if (!self) return NULL;
-    memset(self, 0, sizeof(XConditionalFormatting));
+    XMemset(self, 0, sizeof(XConditionalFormatting));
     self->m_rules = XVector_create_ex(XCLASS_DEFAULT_MEMORY_TYPE, sizeof(XConditionalFormatting_Rule), true);
     self->m_ranges = XVector_create_ex(XCLASS_DEFAULT_MEMORY_TYPE, sizeof(XCellRange), true);
     if (!self->m_rules || !self->m_ranges) {
@@ -38,7 +38,7 @@ static void rule_deinit(XConditionalFormatting_Rule* rule)
     if (rule->m_text) XClassDelete(rule->m_text);
     if (rule->m_timePeriod) XClassDelete(rule->m_timePeriod);
     if (rule->m_format) XFormat_delete(rule->m_format);
-    memset(rule, 0, sizeof(*rule));
+    XMemset(rule, 0, sizeof(*rule));
 }
 
 static bool append_rule(XConditionalFormatting* self, XConditionalFormatting_Rule* rule)
@@ -60,7 +60,7 @@ XConditionalFormatting* XConditionalFormatting_copy(const XConditionalFormatting
     for (size_t i = 0; i < XVector_size_base(other->m_rules); ++i) {
         XConditionalFormatting_Rule* src = (XConditionalFormatting_Rule*)XVector_at_base(other->m_rules, i);
         XConditionalFormatting_Rule dst;
-        memset(&dst, 0, sizeof(dst));
+        XMemset(&dst, 0, sizeof(dst));
         dst.m_ruleType = src->m_ruleType;
         dst.m_highlightType = src->m_highlightType;
         /* BUG FIX: 之前是 dst.m_format = src->m_format; 浅拷贝指针会导致
@@ -136,7 +136,7 @@ bool XConditionalFormatting_addHighlightCellsRule(XConditionalFormatting* self,
     if (!self || !self->m_rules || type < XCF_Highlight_LessThan ||
         type > XCF_Highlight_Expression) return false;
     XConditionalFormatting_Rule rule;
-    memset(&rule, 0, sizeof(rule));
+    XMemset(&rule, 0, sizeof(rule));
     rule.m_ruleType = XCF_Rule_HighlightCellsRule;
     rule.m_highlightType = type;
     rule.m_format = copy_rule_format(format);
@@ -152,7 +152,7 @@ bool XConditionalFormatting_addHighlightCellsRule2(XConditionalFormatting* self,
     if (!self || !self->m_rules || type < XCF_Highlight_LessThan ||
         type > XCF_Highlight_Expression) return false;
     XConditionalFormatting_Rule rule;
-    memset(&rule, 0, sizeof(rule));
+    XMemset(&rule, 0, sizeof(rule));
     rule.m_ruleType = XCF_Rule_HighlightCellsRule;
     rule.m_highlightType = type;
     rule.m_format = copy_rule_format(format);
@@ -182,7 +182,7 @@ bool XConditionalFormatting_addHighlightCellsRule3(XConditionalFormatting* self,
     if (!self || !self->m_rules || type < XCF_Highlight_LessThan ||
         type > XCF_Highlight_Expression) return false;
     XConditionalFormatting_Rule rule;
-    memset(&rule, 0, sizeof(rule));
+    XMemset(&rule, 0, sizeof(rule));
     rule.m_ruleType = XCF_Rule_HighlightCellsRule;
     rule.m_highlightType = type;
     rule.m_format = copy_rule_format(format);
@@ -202,7 +202,7 @@ bool XConditionalFormatting_addDataBarRule(XConditionalFormatting* self,
 {
     if (!self || !self->m_rules || !color || !XColor_isValid(color)) return false;
     XConditionalFormatting_Rule rule;
-    memset(&rule, 0, sizeof(rule));
+    XMemset(&rule, 0, sizeof(rule));
     rule.m_ruleType = XCF_Rule_DataBar;
     rule.m_color1 = *color;
     rule.m_showData = showData;
@@ -221,7 +221,7 @@ bool XConditionalFormatting_addDataBarRuleEx(XConditionalFormatting* self,
         type1 < XCF_VOT_Formula || type1 > XCF_VOT_Percentile ||
         type2 < XCF_VOT_Formula || type2 > XCF_VOT_Percentile) return false;
     XConditionalFormatting_Rule rule;
-    memset(&rule, 0, sizeof(rule));
+    XMemset(&rule, 0, sizeof(rule));
     rule.m_ruleType = XCF_Rule_DataBar;
     rule.m_color1 = *color;
     rule.m_valType1 = type1;
@@ -243,7 +243,7 @@ bool XConditionalFormatting_add2ColorScaleRule(XConditionalFormatting* self,
     if (!self || !self->m_rules || !minColor || !maxColor ||
         !XColor_isValid(minColor) || !XColor_isValid(maxColor)) return false;
     XConditionalFormatting_Rule rule;
-    memset(&rule, 0, sizeof(rule));
+    XMemset(&rule, 0, sizeof(rule));
     rule.m_ruleType = XCF_Rule_ColorScale2;
     rule.m_color1 = *minColor;
     rule.m_color2 = *maxColor;
@@ -260,7 +260,7 @@ bool XConditionalFormatting_add3ColorScaleRule(XConditionalFormatting* self,
         !XColor_isValid(minColor) || !XColor_isValid(midColor) ||
         !XColor_isValid(maxColor)) return false;
     XConditionalFormatting_Rule rule;
-    memset(&rule, 0, sizeof(rule));
+    XMemset(&rule, 0, sizeof(rule));
     rule.m_ruleType = XCF_Rule_ColorScale3;
     rule.m_color1 = *minColor;
     rule.m_color2 = *midColor;

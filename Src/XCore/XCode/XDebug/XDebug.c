@@ -1,5 +1,6 @@
 ﻿#include "XPrintf.h"
 #include "XDebug.h"
+#include "XMemory.h"
 #include "XStringUtils.h"
 #include <stdio.h>
 #include <string.h>
@@ -399,7 +400,7 @@ XDebug* XDebug_flush_(XDebug* debug) {
     if (!output) return debug;
 
     // 复制缓冲区内容
-    memcpy(output, XContainerDataPtr(&debug->buffer), buf_size);
+    XMemcpy(output, XContainerDataPtr(&debug->buffer), buf_size);
     output[buf_size] = '\0';
 
     // 处理位置信息

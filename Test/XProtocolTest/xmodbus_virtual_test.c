@@ -32,6 +32,7 @@
 #include "XPrintf.h"
 #include "HsfServerIoDigital.h"
 #include "HsfServerIoValve.h"
+#include "XMemory.h"
 #include <string.h>
 
 #if XMODBUS_ON && XMODBUS_CLIENT_ON
@@ -44,6 +45,19 @@ static int g_fail = 0;
         if (cond) { g_pass++; XPrintf("[PASS] %s\n", desc); } \
         else      { g_fail++; XPrintf("[FAIL] %s\n", desc); } \
     } while (0)
+
+/* [2026-12-11 ASan] 虚拟模型没有公开 destroy API，但全部是
+ * XMemory_malloc(XCLASS_DEFAULT_MEMORY_TYPE) 分配的 POD（内部数组均内联、
+ * 各模型 vtable.destroy 目前均为 NULL）⇒ 夹具按分配池归还；若将来实现
+ * destroy，先走 vtable 再释放壳。旧注释「活到进程结束」在 ASan 门禁下
+ * 会报 Direct leak（digital 192B / vfd 120B）。 */
+static void xmvFreeModel(struct XModbusVirtualModel* model)
+{
+    if (!model) return;
+    if (model->m_vtable && model->m_vtable->destroy)
+        model->m_vtable->destroy(model->m_self ? model->m_self : (void*)model);
+    XMemory_free(model, XCLASS_DEFAULT_MEMORY_TYPE);
+}
 
 /** @brief 事件泵（Hub 轮询/信号派发）。 */
 static void spinMs(int64_t ms)
@@ -127,8 +141,8 @@ static void test_modelRegisterMap(void)
               modelReadReg(vfd, 0x1000) == 5000u);
     }
 
-    XPrintf("（模型对象由测试进程持有，不单独释放：无 destroy 实现的模型\n"
-            "  在单测里活到进程结束即可，避免为测试加释放路径。）\n");
+    xmvFreeModel(XVirtualModel_base(dig));
+    xmvFreeModel(XVirtualModel_base(vfd));
 }
 
 /* ---- 变频器便捷包装 ---- */
@@ -257,6 +271,7 @@ static void test_vfdReversalRamp(void)
     for (i = 0; i < 400; ++i) XVirtualModelVfd_tick(vfd);
     CHECK("停止覆盖换向：最终停机（状态字 3）",
           modelReadReg(vfd, 0x3000) == 3u && !XVirtualModelVfd_running(vfd));
+    xmvFreeModel(XVirtualModel_base(vfd));
 }
 
 /* ==================== ② 客户端：离线/空应答开关 ==================== */
@@ -289,6 +304,7 @@ static void test_clientSwitches(void)
     CHECK("空应答概率越界被夹紧（不崩）", true);
 
     XClassDelete((XClass*)c);
+    xmvFreeModel(XVirtualModel_base(dig));
 }
 
 /* ==================== ③ 全链路：Hub → 通道组 → 数字量站 ==================== */
@@ -312,6 +328,11 @@ static void test_fullChainDigitalStation(void)
     if (!model || !client || !st) return;
 
     HsfServerIoDigital_init(st);
+    /* [2026-12-11 ASan] st 是 XMemory_malloc 出来的堆壳，init 会把
+     * m_is_heap 复位；须按 create 路径补回归属位，下方 XClassDelete 才
+     * 真正释放壳（旧写法只 deinit ⇒ 304B/站泄漏）。 */
+    Set_Class_Memory(st, XCLASS_DEFAULT_MEMORY_TYPE);
+    Set_Class_IsHeap(st, true);
     /* [关键] 这里把虚拟客户端直接当设备客户端交给站模块——**装配代码
      * 不知道也不关心**它是真 TCP 还是进程内模型。这正是本次抽层的验证点。 */
     CHECK("数字量站用虚拟客户端装配成功",
@@ -370,6 +391,9 @@ static void test_fullChainDigitalStation(void)
     XClassDelete((XClass*)st);
     /* [不要删 client] 所有权已随 addDevice 转移给 Hub，Hub 在 unmount 里
      * 被释放时一并释放客户端。再删一次是双重释放（首版在此崩）。 */
+    /* [2026-12-11 ASan] 模型不归 client 所有（client deinit 只置空 m_model），
+     * 夹具按分配池归还。 */
+    xmvFreeModel(XVirtualModel_base(model));
 }
 
 /* ==================== ④ 阀组 + 虚拟数字量：动作与到位 ==================== */
@@ -398,6 +422,9 @@ static void test_valveWithVirtualDevice(void)
         return;
     }
     HsfServerIoDigital_init(dig);
+    /* [2026-12-11 ASan] 同 st：手动 malloc + init 必须补堆归属位。 */
+    Set_Class_Memory(dig, XCLASS_DEFAULT_MEMORY_TYPE);
+    Set_Class_IsHeap(dig, true);
     CHECK("数字量站用虚拟客户端装配",
           HsfServerIoDigital_mountWithClient(dig, (XModbusClient*)client,
                                              16, 0, 50, 500));
@@ -493,6 +520,7 @@ static void test_valveWithVirtualDevice(void)
     XClassDelete((XClass*)dig);
     /* [不要删 client] 所有权已在 mountWithClient → addDevice 转移给 Hub，
      * Hub 随 unmount 释放时一并释放客户端。再删一次＝双重释放。 */
+    xmvFreeModel(XVirtualModel_base(model));
 }
 
 /* ==================== ⑤ Hub 收口记账（2026-11-09 框架级根修的回归锁） ==================== */

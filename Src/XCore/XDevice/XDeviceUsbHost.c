@@ -136,7 +136,7 @@ XVtable* XDeviceUsbHost_class_init(void)
 void XDeviceUsbHost_init(XDeviceUsbHost* self)
 {
     if (!self) return;
-    memset(((XDevice*)self) + 1, 0, sizeof(*self) - sizeof(XDevice));
+    XMemset(((XDevice*)self) + 1, 0, sizeof(*self) - sizeof(XDevice));
     XDevice_init(&self->m_base);
     XClassSetVtable(self, XDeviceUsbHost);
     self->m_base.m_type = XDeviceType_Class;
@@ -178,8 +178,8 @@ static XDeviceContext* VXDeviceUsbHost_open(XDevice* self, const XDeviceOpenOpti
     if (!options) { usbSetOpenError(error, (int)XDeviceUsbError_InvalidArgument); return NULL; }
     usbOptions = (const XDeviceUsbOpenOptions*)options;
 
-    memset(&controllerConfig, 0, sizeof(controllerConfig));
-    memset(&selector, 0, sizeof(selector));
+    XMemset(&controllerConfig, 0, sizeof(controllerConfig));
+    XMemset(&selector, 0, sizeof(selector));
     controllerConfig.m_controller = usbOptions->m_controller.m_controller;
     controllerConfig.m_flags = usbOptions->m_controller.m_flags;
     selector = usbOptions->m_selector;
@@ -226,7 +226,7 @@ static XDeviceContext* VXDeviceUsbHost_open(XDevice* self, const XDeviceOpenOpti
     context->m_base.m_ioMode = (uint16_t)XDeviceIoMode_Sync;
     context->m_base.m_lastError = (int16_t)XDeviceError_None;
     if (!XDeviceUsbHost_platformDeviceGetInfo(device, &context->m_info))
-        memset(&context->m_info, 0, sizeof(context->m_info));
+        XMemset(&context->m_info, 0, sizeof(context->m_info));
     if (error) *error = (int)XDeviceError_None;
     return &context->m_base;
 }
@@ -422,7 +422,7 @@ static bool VXDeviceUsbHost_control(XDevice* self, XDeviceContext* handle, uint3
         transferred = XVarList_arg(input, size_t*);
         timeoutMs = XVarList_arg(input, int32_t);
         if ((data == NULL && capacity != 0) || capacity > 0xffffu) break;
-        memset(&request, 0, sizeof(request));
+        XMemset(&request, 0, sizeof(request));
         request.m_requestType = 0x80u;
         request.m_request = 6; /* GET_DESCRIPTOR */
         request.m_value = (uint16_t)(((uint16_t)descriptorType << 8) | descriptorIndex);
@@ -462,7 +462,7 @@ static bool VXDeviceUsbHost_control(XDevice* self, XDeviceContext* handle, uint3
         capacity = XVarList_arg(input, size_t);
         length = XVarList_arg(input, size_t*);
         timeoutMs = XVarList_arg(input, int32_t);
-        memset(&request, 0, sizeof(request));
+        XMemset(&request, 0, sizeof(request));
         request.m_requestType = 0x80u;
         request.m_request = 6; /* GET_DESCRIPTOR */
         request.m_value = (uint16_t)(0x0300u | descriptorIndex);

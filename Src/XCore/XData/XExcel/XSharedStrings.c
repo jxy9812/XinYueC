@@ -88,7 +88,7 @@ static bool XSharedStrings_rich_font_formats_equal(const XFormat* left, const XF
     XFormat_fontKey(left, &leftKey, &leftLength);
     XFormat_fontKey(right, &rightKey, &rightLength);
     bool equal = leftKey && rightKey && leftLength == rightLength &&
-        memcmp(leftKey, rightKey, leftLength) == 0;
+        XMemcmp(leftKey, rightKey, leftLength) == 0;
     if (leftKey) XFree_System(leftKey);
     if (rightKey) XFree_System(rightKey);
     return equal;
@@ -127,7 +127,7 @@ XSharedStrings* XSharedStrings_create(XAbstractOOXmlFile_CreateFlag flag)
 {
     XSharedStrings* self = (XSharedStrings*)XMalloc_System(sizeof(XSharedStrings));
     if (!self) return NULL;
-    memset(self, 0, sizeof(XSharedStrings));
+    XMemset(self, 0, sizeof(XSharedStrings));
     XAbstractOOXmlFile_init(&self->m_base, flag);
     self->m_stringTable = XMap_create(sizeof(XString*), sizeof(XlsxSharedStringInfo), XSharedStrings_str_compare);
     self->m_stringList = XVector_create(sizeof(XRichString*));
@@ -467,7 +467,7 @@ bool XSharedStrings_saveToXmlData(const XSharedStrings* self, uint8_t** outData,
     
     *outData = (uint8_t*)XMalloc_System(XByteArray_size_base(buf) + 1);
     if (*outData) {
-        memcpy(*outData, XByteArray_data(buf), XByteArray_size_base(buf));
+        XMemcpy(*outData, XByteArray_data(buf), XByteArray_size_base(buf));
         *outLen = XByteArray_size_base(buf);
         (*outData)[*outLen] = '\0';
     }

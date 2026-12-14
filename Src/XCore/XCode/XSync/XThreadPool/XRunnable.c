@@ -67,7 +67,7 @@ void XRunnable_init(XRunnable* runnable)
 	XAssert(runnable, "runnable is NULL");
 
 	// 清零内存
-	memset(runnable, 0, sizeof(XRunnable));
+	XMemset(runnable, 0, sizeof(XRunnable));
 	// 初始化基类
 	XClass_init(runnable);
 	XClassSetVtable(runnable, XRunnable);

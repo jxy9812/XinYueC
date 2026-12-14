@@ -49,7 +49,7 @@ const HsfServerIoSimModels* HsfServerIoSim_ensure(void)
 {
     if (s_simReady) return &s_sim;
 
-    memset(&s_sim, 0, sizeof(s_sim));
+    XMemset(&s_sim, 0, sizeof(s_sim));
     s_sim.m_vfd = XVirtualModelVfd_create(HSF_SIM_VFD_MAX_HZ);
     s_sim.m_tempHum = XVirtualModelTempHum_create();
     s_sim.m_flowMeter = XVirtualModelFlow_create();

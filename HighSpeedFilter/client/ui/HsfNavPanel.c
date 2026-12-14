@@ -279,7 +279,7 @@ static void hsfNavPanel_initEx(HsfNavPanel* self, XWidget* parent,
     int n = 0;
 
     if (!self) return;
-    memset(self, 0, sizeof(HsfNavPanel));
+    XMemset(self, 0, sizeof(HsfNavPanel));
     self->m_activePage = -1;
     self->m_mobile = mobile;
     self->m_expanded = -1;

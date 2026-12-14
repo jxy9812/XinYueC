@@ -260,4 +260,89 @@ XQ_TEST(XStatusBar, permanentWidgetsAndSizeGrip)
     XClassDelete((XClass*)bar);
 }
 
+/* ==================== ③ 显式隐藏闸（qstatusbar.cpp:274/335） ==================== */
+
+/* Qt 6.8 口径（本机源码原句）：
+ * - insertWidget 尾（qstatusbar.cpp:274）
+ *   `if (!QWidgetPrivate::get(widget)->isExplicitlyHidden()) widget->show();`
+ *   insertPermanentWidget 尾（qstatusbar.cpp:335）同句；
+ * - isExplicitlyHidden = isHidden && WA_WState_ExplicitShowHide
+ *   （qwidget.cpp:8426-8429）——「显式 hide() 过」才置 ExplicitShowHide，
+ *   构造初值（qwidget.cpp:989 只置 WA_WState_Hidden）不算：顶层新建、
+ *   从未 show/hide 过的控件 add 后照常 show；
+ * - setParent 穿透：explicitlyHidden 快照写回 ExplicitShowHide
+ *   （qwidget.cpp:10983/11020），换父不丢显式隐藏意图。 */
+
+XQ_TEST(XStatusBar, explicitlyHiddenGate)
+{
+    XStatusBar* bar = XStatusBar_create(NULL, 0);
+    XWidget* w1;
+    XWidget* w2;
+    XWidget* perm1;
+    XWidget* perm2;
+    XWidget* fresh;
+    XWidget* wMsg;
+
+    XQ_REQUIRE(bar != NULL);
+    XWidget_resize((XWidget*)bar, 320, 22);
+
+    w1 = XWidget_create(NULL, 0);
+    w2 = XWidget_create(NULL, 0);
+    perm1 = XWidget_create(NULL, 0);
+    perm2 = XWidget_create(NULL, 0);
+    wMsg = XWidget_create(NULL, 0);
+    XQ_REQUIRE(w1 != NULL && w2 != NULL && perm1 != NULL &&
+               perm2 != NULL && wMsg != NULL);
+
+    /* 先 hide() 再 add：保持隐藏（qstatusbar.cpp:274 闸；旧实现
+     * 无条件 setVisible(true) 会强翻显示——本断言锁死旧行为）。 */
+    XWidget_hide(w1);
+    XStatusBar_addWidget(bar, w1, 0);
+    XQ_CHECK(XObject_parent((XObject*)w1) == (XObject*)bar);
+    XQ_CHECK(XWidget_isHidden(w1));
+
+    XWidget_hide(w2);
+    XQ_EQ_I64(XStatusBar_insertWidget(bar, 0, w2, 0), 0);
+    XQ_CHECK(XWidget_isHidden(w2));
+
+    /* 永久区同款闸（qstatusbar.cpp:335）。 */
+    XWidget_hide(perm1);
+    XStatusBar_addPermanentWidget(bar, perm1, 0);
+    XQ_CHECK(XWidget_isHidden(perm1));
+
+    XWidget_hide(perm2);
+    XQ_EQ_I64(XStatusBar_insertPermanentWidget(bar, 0, perm2, 0), 0);
+    XQ_CHECK(XWidget_isHidden(perm2));
+
+    /* 消息循环不得把显式隐藏控件 show 回来：恢复只认消息致隐记账
+     * （对位 hideOrShow 恢复分支 qstatusbar.cpp:575-576 的
+     * !ExplicitShowHide 闸）。 */
+    XStatusBar_showMessage(bar, "temp", 0);
+    XStatusBar_clearMessage(bar);
+    XQ_CHECK(XWidget_isHidden(w1));
+    XQ_CHECK(XWidget_isHidden(w2));
+
+    /* 闸边界：顶层新建、从未 show/hide 过的控件不算显式隐藏
+     * （ExplicitShowHide 未置位；qwidget.cpp:989 init 只置
+     * WState_Hidden）=> 闸放行，addWidget 后不隐藏——既有契约
+     * 「顶层新建 add 后可见」继续成立，闸不得误伤。 */
+    fresh = XWidget_create(NULL, 0);
+    XQ_REQUIRE(fresh != NULL);
+    XStatusBar_addWidget(bar, fresh, 0);
+    XQ_CHECK(!XWidget_isHidden(fresh));
+
+    /* 消息在场时插入：插入即隐（qstatusbar.cpp:271-272）；该隐非
+     * 消息致隐记账，clearMessage 后保持隐藏（Qt 侧插入路径 hide()
+     * 置 ExplicitShowHide，恢复分支不放行，同口径；防回归锁）。 */
+    XStatusBar_showMessage(bar, "inflight", 0);
+    XStatusBar_addWidget(bar, wMsg, 0);
+    XQ_CHECK(XWidget_isHidden(wMsg));
+    XStatusBar_clearMessage(bar);
+    XQ_CHECK(XWidget_isHidden(wMsg));
+    /* 消息致隐的正常控件在清空后恢复（对照组：闸只拦显式隐藏）。 */
+    XQ_CHECK(!XWidget_isHidden(fresh));
+
+    XClassDelete((XClass*)bar);
+}
+
 #endif /* XGUI_ON && XWIDGET_ON && XSTATUSBAR_ON */

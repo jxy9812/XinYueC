@@ -45,7 +45,7 @@ void XATComm_init(XATComm* comm, XIODevice* io)
 {
     if (ISNULL(comm, "comm is NULL")) return;
 
-    memset(((XObject*)comm) + 1, 0, sizeof(XATComm) - sizeof(XObject));
+    XMemset(((XObject*)comm) + 1, 0, sizeof(XATComm) - sizeof(XObject));
     XObject_init(&comm->m_base);
     XClassGetVtable(comm) = XATComm_class_init();
 

@@ -30,8 +30,12 @@
  *             QAction 的 font **在内**（值成员 XFont + m_fontSet 显式位，
  *             字体类型来自 XCore/XData/XFont，不引入 XGui 依赖）；
  *             QKeySequence 的解析/注册/按键激活（shortcut(s)）、
- *             associatedObjects 与 showStatusText 不在本类提供，作为裁剪
- *             边界在 XGui.md 记录。
+ *             associatedObjects 的**对象列表**与 showStatusText 不在本类
+ *             提供，作为裁剪边界在 XGui.md 记录。QActionPrivate::
+ *             associatedObjects 的空判定语义以**计数形态**提供
+ *             （XAction_add/removeAssociatedObject 与
+ *             XAction_associatedObjectCount，供 QMenu::clear 的删除判据；
+ *             由 XMenu/XToolBar 的动作列表维护）。
  * @note       [SP-07 2026-12-04 / 2026-12-08 契约更新] 本类只承载**快捷键
  *             显示文本**：Qt 的 QAction::shortcut() 是 QKeySequence，XMenu
  *             的快捷键列取 `shortcut().toString(NativeText)` 的文本；XCore
@@ -173,6 +177,12 @@ typedef struct XAction
     uint16_t     m_shortcutVisibleInContextMenu : 1; /**< 上下文菜单中是否显示快捷键（对标 QAction::shortcutVisibleInContextMenu）。 */
     uint16_t     m_fontSet                : 1; /**< 是否经 setFont 显式设置过字体（对标 QActionPrivate::fontSet，qaction_p.h:82；QToolButton 据此决定是否把动作字体镜像到按钮）。 */
     uint16_t     m_reserved               : 3; /**< 保留位。 */
+    uint32_t     m_associatedObjectCount; /**< 当前展示本动作的动作容器数（对标
+                                               QActionPrivate::associatedObjects 的
+                                               非空判定；由 XMenu/XToolBar 在动作
+                                               列表 add/remove 时维护，0=无容器展示）。
+                                               **尾部追加字段**：不得前移（既有字段
+                                               布局不变）。 */
 } XAction;
 
 /* ==================== 类初始化与生命周期 ==================== */
@@ -755,8 +765,13 @@ void XAction_setEnabledByGroup(XAction* self, bool enabled);
 
 /**
  * @brief      静默解除组回指（框架内部接口，仅供 XActionGroup 析构使用）。
- * @details    只清空回指与组 enabled 缓存，并按「无组」重算有效启用态
- *             （显式值优先，否则默认启用，仍受 visible 约束）；
+ * @details    只清回指与组状态缓存（enabled/exclusive/checked），**不重算
+ *             有效启用态**：对标 Qt 6.8 `QActionGroup::~QActionGroup()
+ *             = default`（gui/kernel/qactiongroup.cpp:114）——组析构只由
+ *             QPointer<QActionGroup>（qaction_p.h:55）自动清回指，成员
+ *             的 enabled 保持组生前的现状（组禁用期间被禁用的成员在组
+ *             析构后仍禁用）。旧实现按「无组」重算 enabled=true 属 XGui
+ *             扩展，已撤销。
  *             **不发射任何信号**——组析构期间若发射 changed/enabledChanged，
  *             外部槽可能重入组操作（删动作/改成员表）导致迭代失效，
  *             故此处与 Qt QPointer 的自动置空一样保持静默。
@@ -880,6 +895,45 @@ void XAction_setData(XAction* self, const XVariant* data);
  * @return     无返回值；self 为 NULL 时保持原数据不变。
  */
 void XAction_setData_move(XAction* self, XVariant* data);
+
+/* ==================== 关联控件计数（框架内部接口） ==================== */
+
+/**
+ * @brief      登记一个展示本动作的动作容器（关联计数 +1）。
+ * @details    对标 Qt QActionPrivate::associatedObjects 的登记面
+ *             （QWidget::insertAction 调用 addAssociatedWidget）的**计数形态**。
+ *             唯一动机是复刻 QMenu::clear 的删除判据
+ *             （qmenu.cpp:2216-2225：`acts[i]->parent() == this &&
+ *             acts[i]->d_func()->associatedObjects.isEmpty()` 才 delete）——
+ *             XAction 位于 XCore，不保存 XGui 控件指针，故只记录非空/数量。
+ *             **当前维护点**：XMenu（add/insert/remove/clear）、
+ *             XToolBar（add/insert/remove/clear）、XWidget 通用动作列表
+ *             （insert/remove/deinit）与 XMenuBar（add/insert/remove/
+ *             clear/deinit）的动作列表。四类容器对同一动作各登记一次。
+ *             调用方必须与 XAction_removeAssociatedObject 成对，
+ *             同一容器对同一动作只登记一次。
+ * @param      self 目标动作对象；可为 NULL，NULL 时不执行操作。
+ * @return     无返回值；计数饱和于 UINT32_MAX。
+ */
+void XAction_addAssociatedObject(XAction* self);
+
+/**
+ * @brief      注销一个展示本动作的动作容器（关联计数 -1，下限 0）。
+ * @details    与 XAction_addAssociatedObject 成对；不得重复注销
+ *             （重复调用在 0 处饱和，不产生负数）。
+ * @param      self 目标动作对象；可为 NULL，NULL 时不执行操作。
+ * @return     无返回值。
+ */
+void XAction_removeAssociatedObject(XAction* self);
+
+/**
+ * @brief      查询当前展示本动作的动作容器数。
+ * @details    对标 QActionPrivate::associatedObjects.size()（Qt 只消费
+ *             isEmpty()）；0 表示没有任何动作容器展示本动作。
+ * @param      self 目标动作对象；可为 NULL。
+ * @return     关联计数；self 为 NULL 时返回 0。
+ */
+uint32_t XAction_associatedObjectCount(const XAction* self);
 
 /* ==================== 菜单关联（对标 QAction::menu/setMenu） ==================== */
 

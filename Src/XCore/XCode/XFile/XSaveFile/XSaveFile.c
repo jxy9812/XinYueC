@@ -1,5 +1,6 @@
 ﻿#include "XSaveFile.h"
 #include "XIODevice_Protected.h"
+#include "XMemory.h"
 #include "XDeviceFile.h"
 #include "XSystem.h"           /* XSystem_environment：TMPDIR 回退 */
 #include "XDateTime.h"         /* 唯一名时间戳（单调毫秒） */
@@ -11,7 +12,7 @@
 static XFd xsavefile_open_file(const XString* path, int mode, int* error)
 {
     XDeviceOpenOptions options;
-    memset(&options, 0, sizeof(options));
+    XMemset(&options, 0, sizeof(options));
     options.m_openMode = mode;
     options.m_target = path;
     return XDevice_open(XDeviceType_File, &options, error);

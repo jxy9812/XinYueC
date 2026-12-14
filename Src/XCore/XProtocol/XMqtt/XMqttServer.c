@@ -384,7 +384,7 @@ static XMqttServerClient* server_client_create(void* transport)
 {
     XMqttServerClient* client = (XMqttServerClient*)XMalloc_System(sizeof(XMqttServerClient));
     if (!client) return NULL;
-    memset(client, 0, sizeof(*client));
+    XMemset(client, 0, sizeof(*client));
     client->transport = transport;
     client->input = XByteArray_create();
     client->incomingQos2 = XVector_create_ex(XCLASS_DEFAULT_MEMORY_TYPE, sizeof(uint16_t), false);
@@ -443,7 +443,7 @@ static XMqttServerSession* server_session_create(const XString* clientId)
 {
     XMqttServerSession* session = (XMqttServerSession*)XMalloc_System(sizeof(XMqttServerSession));
     if (!session) return NULL;
-    memset(session, 0, sizeof(*session));
+    XMemset(session, 0, sizeof(*session));
     session->clientId = XString_create_copy(clientId);
     session->subscriptions = XVector_create_ex(XCLASS_DEFAULT_MEMORY_TYPE,
                                                sizeof(XMqttServerSubscription), false);
@@ -713,7 +713,7 @@ static bool server_parse_shared_filter(const XString* filter,
     if (!filter || !shareName || !actualFilter) return false;
     data = XString_toUtf8(filter);
     size = XString_toUtf8_length(filter);
-    if (size < 8 || memcmp(data, "$share/", 7) != 0) return false;
+    if (size < 8 || XMemcmp(data, "$share/", 7) != 0) return false;
     pos = 7;
     shareEnd = pos;
     while (shareEnd < size && data[shareEnd] != '/') ++shareEnd;
@@ -749,9 +749,9 @@ static XString* server_shared_key(const XString* shareName, const XString* actua
     if (shareLen + filterLen + 1 > UINT16_MAX) return NULL;
     buffer = (char*)XMalloc_System(shareLen + filterLen + 2);
     if (!buffer) return NULL;
-    memcpy(buffer, share, shareLen);
+    XMemcpy(buffer, share, shareLen);
     buffer[shareLen] = '/';
-    memcpy(buffer + shareLen + 1, filter, filterLen);
+    XMemcpy(buffer + shareLen + 1, filter, filterLen);
     buffer[shareLen + filterLen + 1] = '\0';
     key = XString_create_utf8(buffer);
     XFree_System(buffer);
@@ -1000,7 +1000,7 @@ static XVector* server_shared_build_selections(XMqttServer* server,
                 continue;
             {
                 XMqttServerSharedSelection sel;
-                memset(&sel, 0, sizeof(sel));
+                XMemset(&sel, 0, sizeof(sel));
                 sel.shareName = XString_create_copy(sub->shareName);
                 sel.actualFilter = XString_create_copy(sub->actualFilter);
                 if (!sel.shareName || !sel.actualFilter) {
@@ -1051,12 +1051,12 @@ static bool server_subscription_set(XMqttServerSession* session, XMqttServerSubs
             XString_equals(existing->filter, sub->filter, XChar_CaseSensitive)) {
             server_subscription_deinit(existing);
             *existing = *sub;
-            memset(sub, 0, sizeof(*sub));
+            XMemset(sub, 0, sizeof(*sub));
             return true;
         }
     }
     value = *sub;
-    memset(sub, 0, sizeof(*sub));
+    XMemset(sub, 0, sizeof(*sub));
     if (!XVector_push_back_1_base(session->subscriptions, &value)) {
         /* 入表失败时容器不持有条目，条目内字符串需就地释放（同
          * server_enqueue_message 的失败处理），否则 filter/actualFilter/
@@ -1092,7 +1092,7 @@ static XMqttServerQueuedMessage* server_enqueue_message(XMqttServerSession* sess
 {
     XMqttServerQueuedMessage value;
     if (!session || !session->queuedMessages || !topic) return NULL;
-    memset(&value, 0, sizeof(value));
+    XMemset(&value, 0, sizeof(value));
     value.topic = XString_create_copy(topic);
     value.payload = payload ? XByteArray_create_copy(payload) : XByteArray_create();
     value.properties = properties ? XMqttPublishProperties_create_copy(properties) : NULL;
@@ -1378,7 +1378,7 @@ static void server_discard_client(XMqttServer* server, void* transport, bool pub
             if (client->willDelay && client->protocolVersion == 5) {
                 /* 延迟遗嘱：登记到待发布列表，由定时器发布 */
                 XMqttServerPendingWill value;
-                memset(&value, 0, sizeof(value));
+                XMemset(&value, 0, sizeof(value));
                 value.timer = XTIMER_INVALID_ID;
                 value.clientId = XString_create_copy(client->clientId);
                 value.topic = XString_create_copy(client->willTopic);
@@ -1721,7 +1721,7 @@ static void server_handle_connect(XMqttServer* server, XMqttServerClient* client
             size_t passLen = (size_t)XByteArray_size_base(password);
             passBuf = (char*)XMemory_malloc(passLen + 1, XCLASS_DEFAULT_MEMORY_TYPE);
             if (passBuf) {
-                memcpy(passBuf, XByteArray_constData(password), passLen);
+                XMemcpy(passBuf, XByteArray_constData(password), passLen);
                 passBuf[passLen] = '\0';
                 passStr = passBuf;
             }
@@ -2031,7 +2031,7 @@ static void server_route_message(XMqttServer* server, XMqttServerClient* source,
                 (XMqttServerRetainedMessage*)XMalloc_System(sizeof(XMqttServerRetainedMessage));
             XString* topicCopy = XString_create_copy(topic);
             if (msg && topicCopy) {
-                memset(msg, 0, sizeof(*msg));
+                XMemset(msg, 0, sizeof(*msg));
                 msg->qos = qos;
                 msg->topic = topicCopy;
                 msg->payload = XByteArray_create_copy(payload);
@@ -2455,7 +2455,7 @@ static void server_handle_subscribe(XMqttServer* server, XMqttServerClient* clie
             ++reasonCount;
             continue;
         }
-        memset(&sub, 0, sizeof(sub));
+        XMemset(&sub, 0, sizeof(sub));
         sub.qos = qos;
         sub.noLocal = noLocal;
         sub.retainAsPublished = retainAsPublished;
@@ -2487,7 +2487,7 @@ static void server_handle_subscribe(XMqttServer* server, XMqttServerClient* clie
         }
         /* 订阅标识符（v5，属性在过滤器之前解析：实际在 SUBSCRIBE 属性块中） */
         if (XString_toUtf8_length(filter) >= 8 &&
-            memcmp(XString_toUtf8(filter), "$share/", 7) == 0) {
+            XMemcmp(XString_toUtf8(filter), "$share/", 7) == 0) {
             if (!server->m_sharedAvailable) {
                 XClassDelete(filter);
                 reason[reasonCount] = XMqtt_ReasonCode_SharedSubscriptionsNotSupported;
@@ -3004,7 +3004,7 @@ static XMqttServerPrivate* server_private_create(void)
     XMqttServerPrivate* priv;
     priv = (XMqttServerPrivate*)XMalloc_System(sizeof(XMqttServerPrivate));
     if (!priv) return NULL;
-    memset(priv, 0, sizeof(*priv));
+    XMemset(priv, 0, sizeof(*priv));
     priv->m_purgeTimer = XTIMER_INVALID_ID;
     priv->m_clients = XMap_Create(void*, XMqttServerClient*, server_transport_compare);
     priv->m_sessions = XMap_Create(XString*, XMqttServerSession*, server_string_key_compare);
@@ -3055,7 +3055,7 @@ XMqttServer* XMqttServer_create_ex(XMemoryType memory)
 void XMqttServer_init(XMqttServer* server)
 {
     if (!server) return;
-    memset(server, 0, sizeof(*server));
+    XMemset(server, 0, sizeof(*server));
     XObject_init((XObject*)server);
     XClassGetVtable(server) = XMqttServer_class_init();
     server->m_maximumPacketSize = 268435455U;

@@ -24,6 +24,7 @@
  * *_r221（与 SDK 打包 liblwip2-536.a 的 *_LWIP2 手法一致）。
  */
 #include "glue.h"                  /* esp2glue 与 glue2esp 契约 + lwip_xt_rsil */
+#include "XMemory.h"
 #include "lwip/opt.h"
 #include "lwip/init.h"
 #include "lwip/netif.h"
@@ -189,8 +190,8 @@ static err_t drv_linkoutput(struct netif* netif, struct pbuf* p)
     if (q->len < 60) {
         struct pbuf* np = pbuf_alloc(PBUF_RAW, 60, PBUF_RAM);
         if (np) {
-            memset(np->payload, 0, 60);
-            memcpy(np->payload, q->payload, q->len);
+            XMemset(np->payload, 0, 60);
+            XMemcpy(np->payload, q->payload, q->len);
             pbuf_free(q);
             q = np;
         }
@@ -260,7 +261,7 @@ static void drv_ensure_init(void)
      * 触发死循环（首轮实测 crash 点）。 */
     for (i = 0; i < 2; i++) {
         netif_lw[i].hwaddr_len = NETIF_MAX_HWADDR_LEN;
-        memset(netif_lw[i].hwaddr, 0, NETIF_MAX_HWADDR_LEN);
+        XMemset(netif_lw[i].hwaddr, 0, NETIF_MAX_HWADDR_LEN);
         /* 注意：这里绝不能调 wifi_get_macaddr——ensure 首次触发点是 blob 在
          * wifi boot 极早期调的 lwip_init，此时调 wifi_get_macaddr 会把该
          * 上下文卡死（实测：stack inited 打印自此消失，但 lwip_ready 已置位，
@@ -309,14 +310,14 @@ static void drv_netif_update(int idx, uint32_t ip, uint32_t mask, uint32_t gw,
 
     if (hwaddr && hwlen && hwlen <= NETIF_MAX_HWADDR_LEN) {
         netif->hwaddr_len = (u8_t)hwlen;
-        memcpy(netif->hwaddr, hwaddr, hwlen);
+        XMemcpy(netif->hwaddr, hwaddr, hwlen);
     }
     /* esp 侧可能传 hwlen=0（esp netif 的 hwaddr_len 尚未设置/布局错位）——
      * 用 SDK 权威 MAC 兜底，保证 etharp 的 hwaddr_len==6 断言恒成立 */
     if (netif->hwaddr_len != ETH_HWADDR_LEN) {
         uint8_t mac[NETIF_MAX_HWADDR_LEN];
         if (wifi_get_macaddr((uint8)idx, mac)) {
-            memcpy(netif->hwaddr, mac, ETH_HWADDR_LEN);
+            XMemcpy(netif->hwaddr, mac, ETH_HWADDR_LEN);
             netif->hwaddr_len = ETH_HWADDR_LEN;
             uart0_puts("[lwip] hwlen from esp invalid -> wifi_get_macaddr fallback\r\n");
         }
@@ -746,7 +747,7 @@ static void inject_frame(int idx, const unsigned char* frame, unsigned len)
         uart0_puts("[lwip] selftest alloc fail\r\n");
         return;
     }
-    memcpy(data, frame, len);
+    XMemcpy(data, frame, len);
     esp2glue_ethernet_input(idx, pb);
 }
 
@@ -761,14 +762,14 @@ void lwip_esp8266_selftest(void)
     uart0_puts("[lwip] selftest: inject ARP request (192.168.4.100->192.168.4.1)\r\n");
 
     /* --- 帧 1: ARP request（同时让 lwip ARP 表学习 192.168.4.100） --- */
-    memset(f, 0, sizeof f);
-    memcpy(f, bmac, 6); memcpy(f + 6, smac, 6);
+    XMemset(f, 0, sizeof f);
+    XMemcpy(f, bmac, 6); XMemcpy(f + 6, smac, 6);
     f[12] = 0x08; f[13] = 0x06;                 /* ethertype ARP */
     f[14] = 0x00; f[15] = 0x01;                 /* htype ethernet */
     f[16] = 0x08; f[17] = 0x00;                 /* ptype IPv4 */
     f[18] = 6; f[19] = 4;
     f[20] = 0x00; f[21] = 0x01;                 /* op = request */
-    memcpy(f + 22, smac, 6);
+    XMemcpy(f + 22, smac, 6);
     f[28] = 192; f[29] = 168; f[30] = 4; f[31] = 100;   /* spa */
     f[32] = 0; f[33] = 0; f[34] = 0; f[35] = 0;         /* tha */
     f[36] = 192; f[37] = 168; f[38] = 4; f[39] = 1;     /* tpa = 192.168.4.1 */
@@ -777,8 +778,8 @@ void lwip_esp8266_selftest(void)
     uart0_puts("[lwip] selftest: inject ICMP echo request\r\n");
 
     /* --- 帧 2: ICMP echo request --- */
-    memset(f, 0, sizeof f);
-    memcpy(f, bmac, 6); memcpy(f + 6, smac, 6);
+    XMemset(f, 0, sizeof f);
+    XMemcpy(f, bmac, 6); XMemcpy(f + 6, smac, 6);
     f[12] = 0x08; f[13] = 0x00;                 /* ethertype IPv4 */
     /* IPv4 header @14 */
     f[14] = 0x45; f[15] = 0x00;

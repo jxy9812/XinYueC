@@ -158,6 +158,16 @@ typedef struct XToolBar
      * 经 destroyed 信号自动摘链（防悬垂）；尾部追加（结构体初值串位
      * 铁律：中段插字段会平移后续初值）。 */
     XWidget* m_dockHost;
+    /* [Qt6.8 对齐 TOOLBARFLOAT 2026-12-10] 起拖时是否已是浮动窗（按下
+     * 那一刻的 isWindow 快照）。floatable=false 的 plug 失败收口是
+     * revert 回**原停靠位**（Qt qtoolbar.cpp:225-227 layout->revert；
+     * qmainwindowlayout.cpp:2457-2470 layoutState=savedState 后重 plug），
+     * 而起拖即浮的栏在 Qt 的 savedState 停靠布局里无条目 ⇒ revert
+     * 早退、保持浮动（qmainwindowlayout.cpp:2457-2463）——以本位承载
+     * 「revert 去处」判据，浮出预览（移动帧顶层化）不改变它。尾部追加
+     * （结构体初值串位铁律：中段插字段会平移后续初值）。 */
+    uint32_t m_dragWasFloating : 1; /**< 按下时已是顶层浮动态。 */
+    uint32_t m_dragFloatUnused : 31; /**< 保留位。 */
 } XToolBar;
 
 /* ==================== 生命周期 ==================== */

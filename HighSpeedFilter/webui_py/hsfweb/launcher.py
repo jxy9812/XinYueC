@@ -27,6 +27,7 @@ import json
 import os
 import subprocess
 import sys
+import time
 
 __all__ = [
     "DEFAULT_WEB_PORT", "DEFAULT_BIND", "LOG_NAME", "ERR_NAME",
@@ -236,11 +237,25 @@ def pid_alive(pid):
             return False
     try:
         os.kill(pid, 0)
-        return True
     except OSError:
         return False
     except Exception:                                   # noqa: BLE001
         return True
+    # [2026-12-14 僵尸态=已死] os.kill(pid,0) 对**僵尸进程**也成功（进程
+    # 表项还在，直到父进程 wait 收尸）⇒ stop_stale 发 SIGTERM 后立刻探活
+    # 恒 True（G5 回归实测 hit=True alive=True 而 Popen.poll()=-15——进程
+    # 其实已被信号杀掉，只差收尸）。Linux 下读 /proc/<pid>/stat 的状态位，
+    # `Z`（zombie）按已死处理；读不到 /proc（非 Linux）退回 kill(0) 口径。
+    try:
+        with open("/proc/%d/stat" % pid, "r") as fh:
+            # stat 的第 3 字段是状态；comm 字段可能含空格/括号 ⇒ 取最后一个
+            # ')' 之后的部分再按空白切，字段序才稳定。
+            after = fh.read().rpartition(")")[2].split()
+            if after and after[0] == "Z":
+                return False
+    except (OSError, IndexError, ValueError):
+        pass                                            # 非 Linux/已消失：走 kill(0) 结果
+    return True
 
 
 def stale_pid(log_dir=None):
@@ -303,5 +318,23 @@ def stop_stale(log_dir=None):
         os.kill(pid, 15)                   # SIGTERM（Windows=TerminateProcess）
     except Exception:                       # noqa: BLE001
         pass
+    # [2026-12-14 等真退出] SIGTERM 是异步的：网页服务要关 socket/退线程，
+    # 发完信号立刻查 pid_alive 仍可能活着（G5 回归实测 hit=True alive=True）
+    # ⇒ 「声称停掉了但进程还在」⇒ 下次 start 撞端口。有界等待退出；超时
+    # 升级 SIGKILL（硬杀，不留半死状态）。Windows 的 os.kill(15) 即
+    # TerminateProcess（同步语义），等待循环同样无害。
+    for _ in range(40):                     # 40 × 50ms = 2s 上限
+        if not pid_alive(pid):
+            break
+        time.sleep(0.05)
+    else:
+        try:
+            os.kill(pid, 9)                # SIGKILL（Windows 同 TerminateProcess）
+        except Exception:                   # noqa: BLE001
+            pass
+        for _ in range(20):                 # 硬杀后再给 1s 收尾
+            if not pid_alive(pid):
+                break
+            time.sleep(0.05)
     clear_pid(log_dir)
     return True

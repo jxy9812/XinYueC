@@ -8,7 +8,7 @@
 
 XSimpleOOXmlFile* XSimpleOOXmlFile_create(XAbstractOOXmlFile_CreateFlag flag) {
     XSimpleOOXmlFile* self = (XSimpleOOXmlFile*)XMalloc_System(sizeof(XSimpleOOXmlFile));
-    if (!self) return NULL; memset(self, 0, sizeof(XSimpleOOXmlFile));
+    if (!self) return NULL; XMemset(self, 0, sizeof(XSimpleOOXmlFile));
     XAbstractOOXmlFile_init(&self->m_base, flag);
     self->m_xmlData = XString_create();
     return self;
@@ -37,7 +37,7 @@ bool XSimpleOOXmlFile_saveToXmlData(const XSimpleOOXmlFile* self, uint8_t** data
     size_t byteLength = strlen(utf8);
     uint8_t* result = (uint8_t*)XMalloc_System(byteLength + 1);
     if (!result) return false;
-    if (byteLength > 0) memcpy(result, utf8, byteLength);
+    if (byteLength > 0) XMemcpy(result, utf8, byteLength);
     result[byteLength] = 0;
     *data = result;
     *length = byteLength;

@@ -31,7 +31,7 @@
 static intptr_t pairIntptrValue(const XPair* pair)
 {
     intptr_t value = 0;
-    if (pair) memcpy(&value, XPair_second((XPair*)pair), sizeof(value));
+    if (pair) XMemcpy(&value, XPair_second((XPair*)pair), sizeof(value));
     return value;
 }
 
@@ -78,7 +78,7 @@ static int XFormat_packColor(const XColor* c)
         ((uint32_t)XColor_red(c) << 16) |
         ((uint32_t)XColor_green(c) << 8) | (uint32_t)XColor_blue(c);
     int result = 0;
-    memcpy(&result, &packed, sizeof(result));
+    XMemcpy(&result, &packed, sizeof(result));
     return result;
 }
 
@@ -195,7 +195,7 @@ XFormat* XFormat_create(void)
 {
     XFormat* self = (XFormat*)XMalloc_System(sizeof(XFormat));
     if (!self) return NULL;
-    memset(self, 0, sizeof(XFormat));
+    XMemset(self, 0, sizeof(XFormat));
     self->m_fontIndex = -1;
     self->m_borderIndex = -1;
     self->m_fillIndex = -1;
@@ -944,7 +944,7 @@ static bool appendInt(uint8_t** buf, size_t* len, size_t* cap, int val)
         *buf = nb;
         *cap = (*cap + 4) * 2;
     }
-    memcpy(*buf + *len, &val, 4); *len += 4;
+    XMemcpy(*buf + *len, &val, 4); *len += 4;
     return true;
 }
 
@@ -993,7 +993,7 @@ void XFormat_fontKey(const XFormat* self, uint8_t** outKey, size_t* outLen)
             if (!nb) { XFree_System(buf); *outKey = NULL; *outLen = 0; return; } /* 失败时旧块保持有效，先释放再退出 */
             buf = nb; cap = (len + nameLen) * 2;
         }
-        memcpy(buf + len, name, nameLen); len += nameLen;
+        XMemcpy(buf + len, name, nameLen); len += nameLen;
     }
     *outKey = buf; *outLen = len;
 }
@@ -1052,7 +1052,7 @@ void XFormat_formatKey(const XFormat* self, uint8_t** outKey, size_t* outLen)
             if (!nb) { XFree_System(buf); *outKey = NULL; *outLen = 0; return; } /* 失败时旧块保持有效，先释放再退出 */
             buf = nb; cap = (len + nfLen) * 2;
         }
-        memcpy(buf + len, nf, nfLen); len += nfLen;
+        XMemcpy(buf + len, nf, nfLen); len += nfLen;
     }
     /* 字体 */
     if (!appendInt(&buf, &len, &cap, XFormat_fontSize(self))) { XFree_System(buf); *outKey = NULL; *outLen = 0; return; }
@@ -1139,7 +1139,7 @@ bool XFormat_equals(const XFormat* a, const XFormat* b)
     size_t lenA = 0, lenB = 0;
     XFormat_formatKey(a, &keyA, &lenA);
     XFormat_formatKey(b, &keyB, &lenB);
-    bool eq = (lenA == lenB) && (lenA == 0 || memcmp(keyA, keyB, lenA) == 0);
+    bool eq = (lenA == lenB) && (lenA == 0 || XMemcmp(keyA, keyB, lenA) == 0);
     XFree_System(keyA);
     XFree_System(keyB);
     return eq;

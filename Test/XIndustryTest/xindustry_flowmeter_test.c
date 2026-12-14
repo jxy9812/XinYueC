@@ -41,6 +41,24 @@
 static int g_pass = 0;
 static int g_fail = 0;
 
+/* [2026-12-11 ASan] XByteArray 载荷不保证 NUL 结尾（JSON 输出恰好 56B），
+ * 旧测试直接 strstr(constData, ...) ⇒ ASan heap-buffer-overflow（strstr 读到
+ * 56B 区域之后）。改为按长度有界查找。 */
+static bool flow_baContains(const XByteArray* ba, const char* needle)
+{
+    size_t n, size, i;
+    const uint8_t* data;
+    if (!ba || !needle) return false;
+    n = strlen(needle);
+    size = (size_t)XByteArray_size_base(ba);
+    data = (const uint8_t*)XByteArray_constData(ba);
+    if (!data || n == 0 || size < n) return false;
+    for (i = 0; i + n <= size; ++i) {
+        if (XMemcmp(data + i, needle, n) == 0) return true;
+    }
+    return false;
+}
+
 #define CHECK(desc, cond) \
     do { \
         if (cond) { g_pass++; XPrintf("[PASS] %s\n", desc); } \
@@ -133,7 +151,7 @@ typedef struct FlowFixture {
 static void flowFixtureInit(FlowFixture* fx)
 {
     int i;
-    memset(fx, 0, sizeof(*fx));
+    XMemset(fx, 0, sizeof(*fx));
     fx->m_group = XIoChannelGroup_create();
     for (i = 0; i < (int)XFlowMeterRole_Count; ++i) {
         XIoAnalogPoint_init(&fx->m_pts[i]);
@@ -184,7 +202,7 @@ static void feedU32(FlowFixture* fx, int hiRole, uint32_t bits)
 static void feedFloat(FlowFixture* fx, int hiRole, float f)
 {
     uint32_t bits;
-    memcpy(&bits, &f, sizeof(bits));
+    XMemcpy(&bits, &f, sizeof(bits));
     feedU32(fx, hiRole, bits);
 }
 
@@ -610,9 +628,9 @@ static void test_codec(void)
         json = XFlowMeterCodec_stateToJson(fx.m_dev, keys, 2);
         CHECK("裁剪编码成功", json != NULL);
         if (json) {
-            const char* text = (const char*)XByteArray_constData(json);
-            CHECK("裁剪：含 flow 键", strstr(text, "flow") != NULL);
-            CHECK("裁剪：不含 speed 键", strstr(text, "\"speed\"") == NULL);
+            /* 按长度有界查找（见 flow_baContains 注）。 */
+            CHECK("裁剪：含 flow 键", flow_baContains(json, "flow"));
+            CHECK("裁剪：不含 speed 键", !flow_baContains(json, "\"speed\""));
             XClassDelete((XClass*)json);
         }
     }

@@ -63,6 +63,7 @@
  * @author     XinYueC 团队
  ******************************************************************************/
 #include <stdio.h>
+#include "XMemory.h"
 #include <string.h>
 #include <stdlib.h> /* atoi */
 #include "XGuiConfig.h"
@@ -130,7 +131,7 @@ static DemoRemoteClientCliOptions s_rcCli;
 
 void demo_page_remote_client_cliDefaults(const DemoRemoteClientCliOptions* opts)
 {
-    memset(&s_rcCli, 0, sizeof(s_rcCli));
+    XMemset(&s_rcCli, 0, sizeof(s_rcCli));
     if (opts) s_rcCli = *opts;
 }
 
@@ -706,7 +707,7 @@ XWidget* demo_page_remote_client_build(XWidget* parent,
     /* demo 单实例：重复 build 前清空登记表（旧页面随旧父链析构;
      * CLI 预置 s_rcCli 不清, 由 demo_page_remote_client_cliDefaults
      * 显式重置）。 */
-    memset(&s_rc, 0, sizeof(s_rc));
+    XMemset(&s_rc, 0, sizeof(s_rc));
     s_rc.m_status = status;
     s_rc.m_user = user;
     s_rc.m_topLevel = parent; /* 主窗顶层（ext 页面注册以 m_base 为父）。 */

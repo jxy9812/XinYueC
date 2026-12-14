@@ -237,7 +237,7 @@ static XVfdLimitSlaveClient* XVfdLimitSlave_create(void)
         (XVfdLimitSlaveClient*)XMemory_malloc(sizeof(XVfdLimitSlaveClient),
                                                XCLASS_DEFAULT_MEMORY_TYPE);
     if (!c) return NULL;
-    memset(c, 0, sizeof(*c));
+    XMemset(c, 0, sizeof(*c));
     XModbusClient_init(&c->m_base);
     XClassGetVtable(c) = XVfdLimitSlave_class_init();
     Set_Class_Memory(c, XCLASS_DEFAULT_MEMORY_TYPE);
@@ -318,7 +318,7 @@ static bool XVfdLimitRig_build(XVfdLimitRig* rig, const XVfdLimitRange* ranges, 
 {
     XModbusMapping* map;
     int i;
-    memset(rig, 0, sizeof(*rig));
+    XMemset(rig, 0, sizeof(*rig));
     rig->m_devId = -1;
     rig->m_slave = XVfdLimitSlave_create();
     if (!rig->m_slave) return false;
@@ -499,13 +499,13 @@ static int caseMaxReadRegisters(void)
     int failBefore = g_fail;
 
     g_case = "maxReadRegisters";
-    memset(ranges, 0, sizeof(ranges));
+    XMemset(ranges, 0, sizeof(ranges));
     ranges[0].m_vstart = 0;
     ranges[0].m_count = 30;
     ranges[0].m_remote = 0x1000;
 
     /* 实验组：上限 12。 */
-    memset(&lim, 0, sizeof(lim));
+    XMemset(&lim, 0, sizeof(lim));
     lim.m_maxReadRegisters = 12;
     CHECK(XVfdLimitRig_build(&rig, ranges, 1, &lim, 1), "台架装配（读上限 12）");
     if (!rig.m_hub) return g_fail - failBefore;
@@ -552,7 +552,7 @@ static int caseRangeBarrier(void)
     int failBefore = g_fail;
 
     g_case = "rangeBarrier";
-    memset(ranges, 0, sizeof(ranges));
+    XMemset(ranges, 0, sizeof(ranges));
     ranges[0].m_vstart = 0;
     ranges[0].m_count = 8;
     ranges[0].m_remote = 0x1000;
@@ -561,7 +561,7 @@ static int caseRangeBarrier(void)
     ranges[1].m_remote = 0x1008;
 
     /* 实验组：组边界为硬边界。 */
-    memset(&lim, 0, sizeof(lim));
+    XMemset(&lim, 0, sizeof(lim));
     lim.m_rangeBarrier = true;
     CHECK(XVfdLimitRig_build(&rig, ranges, 2, &lim, 1), "台架装配（组边界约束）");
     if (!rig.m_hub) return g_fail - failBefore;
@@ -610,13 +610,13 @@ static int caseSingleWriteOnly(void)
     int failBefore = g_fail;
 
     g_case = "singleWriteOnly";
-    memset(ranges, 0, sizeof(ranges));
+    XMemset(ranges, 0, sizeof(ranges));
     ranges[0].m_vstart = 0;
     ranges[0].m_count = 2;
     ranges[0].m_remote = 0x2000;
 
     /* 实验组：只 FC06。 */
-    memset(&lim, 0, sizeof(lim));
+    XMemset(&lim, 0, sizeof(lim));
     lim.m_singleWriteOnly = true;
     CHECK(XVfdLimitRig_build(&rig, ranges, 1, &lim, 1), "台架装配（只 FC06 约束）");
     if (!rig.m_hub) return g_fail - failBefore;
@@ -808,7 +808,7 @@ static int caseM512SlaveSemantics(void)
     int failBefore = g_fail;
 
     g_case = "m512SlaveSemantics";
-    memset(&em, 0, sizeof(em));
+    XMemset(&em, 0, sizeof(em));
     CHECK(xvfdSlaveEmuCreate(&em, XVFD_EMU_M512, NULL), "M512 从站模拟器上线");
     /* ① 静态遥测项（单位按手册最小单位）。 */
     xvfdSlaveEmuTick(&em);
@@ -831,9 +831,10 @@ static int caseM512SlaveSemantics(void)
     CHECK(xvfdEmuGet(&em, 0x7022) == 45, "7022H 电机温度（1℃ 口径）");
     CHECK(xvfdEmuGet(&em, 0x3000) == 3, "3000H 初始状态 = 3（停机）");
     CHECK(xvfdEmuGet(&em, 0x8000) == 0, "8000H 初始无故障");
-    /* [2026-11-03 对齐真机 0.1Hz 口径] 模拟器已按实机标定（m_maxFreq=500=
-     * 50.0Hz，0.1Hz 定点；同 df7b7dac 的 M512 真机联调口径），本组断言原按
-     * 旧 0.01Hz 口径写（5000/2500/-1000），物理频率相同但原始码差 10 倍。 */
+    /* [2026-12-13 量纲分列订正] P0.10（F00A）是 **0.1Hz** 定点（500=50.0Hz）；
+     * 但运行频率 1001H 是 **0.01Hz**（2026-11-10 板端真机实测定案：给定 20%
+     * ⇒10.0Hz ⇒ raw=1000）。旧模拟器把 1001H 也按 0.1Hz 回 250，设备解码
+     * 成 2.5Hz ⇒ 恒"加速中"；本组断言随模拟器一并订正。 */
     CHECK(xvfdEmuGet(&em, 0xF00A) == 500, "F00AH P0.10 最大频率 50.0Hz（0.1Hz 口径）");
 
     /* ② 1000H 通讯设定值 → 101FH 主频率 X（P0.10 百分比换算）。
@@ -847,7 +848,7 @@ static int caseM512SlaveSemantics(void)
     CHECK(xvfdEmuGet(&em, 0x1001) == 0, "停机态 1001H 运行频率 = 0（真机：停了没有输出）");
     xvfdEmuPut(&em, 0x2000, 1);                  /* 起来（命令源已是通讯） */
     xvfdSlaveEmuTick(&em);
-    CHECK(xvfdEmuGet(&em, 0x1001) == 250, "运行态 1001H 运行频率跟随给定（250=25.0Hz）");
+    CHECK(xvfdEmuGet(&em, 0x1001) == 2500, "运行态 1001H 运行频率跟随给定（2500=25.0Hz，0.01Hz 口径）");
     xvfdEmuPut(&em, 0x2000, 6);                  /* 减速停机 → 状态停、输出归零 */
     xvfdSlaveEmuTick(&em);
     xvfdEmuPut(&em, 0x1000, (uint16_t)(-2000)); /* -20.00% → -10.0Hz */

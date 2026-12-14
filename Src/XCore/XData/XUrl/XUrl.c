@@ -409,7 +409,7 @@ XUrl* XUrl_create_ex(XMemoryType memory, const XString* urlString, XUrl_ParsingM
 void XUrl_init(XUrl* self)
 {
     if (!self) return;
-    memset(self, 0, sizeof(XUrl));
+    XMemset(self, 0, sizeof(XUrl));
     XClass_init((XClass*)self);
     XClassSetVtable(self, XUrl);
     self->m_scheme   = XString_create();
@@ -719,7 +719,7 @@ XString* XUrl_toDisplayString(const XUrl* self, int options)
             const char* sp = XStrstr(temp, "://");
             if (sp) {
                 size_t remain = XStrlen(sp + 3) + 1;
-                memmove(temp, sp + 3, remain);
+                XMemmove(temp, sp + 3, remain);
             }
         }
     }
@@ -728,7 +728,7 @@ XString* XUrl_toDisplayString(const XUrl* self, int options)
         const char* colon = XStrchr(temp, ':');
         if (colon && at && colon < at) {
             size_t remain = XStrlen(at) + 1;
-            memmove(temp + (colon - temp), at, remain);
+            XMemmove(temp + (colon - temp), at, remain);
         }
     }
     if (options & XUrl_RemoveFragment) {
@@ -811,12 +811,12 @@ void XUrl_resolved(const XUrl* self, const XString* relative, XUrl* out)
         return;
     }
     if (hasDirectoryPrefix)
-        memcpy(combinedUtf8, baseUtf8, prefixLength);
+        XMemcpy(combinedUtf8, baseUtf8, prefixLength);
     else {
-        memcpy(combinedUtf8, baseUtf8, baseLength);
+        XMemcpy(combinedUtf8, baseUtf8, baseLength);
         combinedUtf8[baseLength] = '/';
     }
-    memcpy(combinedUtf8 + prefixLength, relUtf8, relativeLength);
+    XMemcpy(combinedUtf8 + prefixLength, relUtf8, relativeLength);
     combinedUtf8[prefixLength + relativeLength] = '\0';
     XString* combined = XString_create_utf8(combinedUtf8);
     XFree_System(combinedUtf8);

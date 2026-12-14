@@ -5,6 +5,9 @@
 用法：
     python3 -I Tools/analysis/qt68_matrix_audit.py [矩阵路径]
         [--check=ref|virtual|state|claim|shape|flip|all] [--strict]
+    未知 `--check` 值 fail-closed（stderr 报错 + 退出码 2）：早先未知值不跑
+    任何检查、只打印「合计 0」并 return 0 ⇒ `--check=refsync` 空跑假绿
+    （2026-12-09 复核 B11-medium 实测修复）。
 
 「实测」数字复算口径（2026-11-29 工作树矩阵；本文件所有计数均按此复现）：
     m = docs/XQt68_API对齐矩阵_20261111.md（当前工作树），cwd = 仓库根；
@@ -200,6 +203,18 @@ STATE_MARKER = "〔state-only 2026-11-21〕"
 # value = {"kind": ..., "why": ..., "consumers": [(rel_path, host_func), ...]}
 STATE_REGISTRY = {
     # ---- 跨文件 / 跨函数真消费（setter 非死属性） ----
+    # 下面两条是「跨文件经公开 getter 消费」：审计器只在本类文件内扫 setters 字段
+    # 读点，看不到另一文件里的 getter 调用 ⇒ 按 documented 登记（证据在 why）。
+    ("XTextDocument_setSubScriptBaseline", "m_subScriptBaseline"): {
+        "kind": "documented",
+        "why": "跨文件经公开 getter 消费：XTextDocumentLayout.c 的 xtdl_drawRow:1099 调 "
+               "XTextDocument_subScriptBaseline(doc)，按 height*sub/100 下移（qtextlayout.cpp:2746-2750）"
+               "⇒ 非死属性，claim 审计跨文件假阳"},
+    ("XTextDocument_setBaselineOffset", "m_baselineOffset"): {
+        "kind": "documented",
+        "why": "跨文件经公开 getter 消费：XTextDocumentLayout.c 的 xtdl_drawRow:1100 调 "
+               "XTextDocument_baselineOffset(doc)，baseOffPct 参与 drawBase 上移（qtextlayout.cpp:2741-2755）"
+               "⇒ 非死属性，claim 审计跨文件假阳"},
     ("XWidget_setStyle", "m_styleSet"): {
         "kind": "cross", "why": "Qt WA_SetStyle：app 换样式据此跳过显式设样式的控件",
         "consumers": [("Src/XGui/Application/XApplication.c", "xapp_deliverStyleChange")]},
@@ -1204,8 +1219,10 @@ def range_anchor_report(cell, start, end, fname, a, body, xmap_syms, path=None,
         注释段锚）保留；
       · **代码段锚**（`符号，X.c:NNN-MMM`）：2026-11-30 补——若 Qt API 方法名
         + 文件主干能明确解析到目标符号（且该符号在本文件有定义/类型声明），
-        校验 N-M 是否落在该符号函数/类型块内，不在 ⇒ 待人工；解析不到目标
-        符号者维持原端点硬校验，**不新增待人工**（避免大面积误报）；
+        校验 N-M 是否落在该符号函数/类型块内，不在 ⇒ **提示级 hint（逐条
+        打印、不计入待人工/EXIT）**；解析不到目标符号者维持原端点硬校验，
+        **不新增任何计数**（避免大面积误报）。2026-12-09 复核 B11 定案：
+        hint 不是回刷授权（refsync 只在其锚旁无可归属符号时才按 hint 回刷）；
       · **其它**（`.h` 内的多声明区间、符号在本文件只有原型/宏）：起点本就
         不是符号声明行 ⇒ 不按符号判，只受端点硬校验。
     无法解析起始符号的声明锚（X 符号在本文件无声明）⇒ 待人工，不静默跳过。
@@ -1655,8 +1672,9 @@ def check_refs(matrix):
     if hint:
         print("   代码段锚归属提示（提示级，不计入 EXIT）：%d 处" % len(hint))
         print("     成因：① 工作树 C 源大量未提交重构、矩阵锚按 index 版本书写，"
-              "二者不同步（其中约 66 处在 index 源码里正确，纯工作树推移）；"
-              "② 其余约 171 处为历史遗留近似锚（index 也对不上）。")
+              "二者不同步（锚随后续源码推移）；② 历史遗留近似锚（index 也对"
+              "不上）。逐条计数以本次打印的 %d 处为准——旧文案里的 66/171 是"
+              "旧快照读数，不再复现。" % len(hint))
         print("     定性：已登记、待专门工作流按最终版本统一重钉的文档欠账，"
               "不是忽略、不是放宽判据；门禁级真错位（探测清单 10 条）已修。")
         for o, a in hint:
@@ -2292,9 +2310,25 @@ def main():
     args = [a for a in sys.argv[1:] if not a.startswith("--")]
     matrix = args[0] if args else os.path.join(REPO, "docs", "XQt68_API对齐矩阵_20261111.md")
     check = "all"
+    check_seen = False
     for a in sys.argv[1:]:
+        if a == "--check":
+            print("错误：--check 需要一个值（--check=ref|virtual|state|claim|"
+                  "shape|flip|flip-guard|all）", file=sys.stderr)
+            return 2
         if a.startswith("--check="):
             check = a.split("=", 1)[1]
+            check_seen = True
+    # 2026-12-09 返修（复核 B11-medium）：未知 --check 值早先不跑任何检查、
+    # 直接打印「合计 0」并 return 0 ⇒ 空跑假绿（`--check=refsync` 实测 rc=0、
+    # 无任何检查小节）。现 fail-closed：未知值明确报错 + 退出码 2，不再把
+    # 「没跑」冒充成「全绿」。
+    valid_checks = ("ref", "virtual", "state", "claim", "shape", "flip",
+                    "flip-guard", "all")
+    if check_seen and check not in valid_checks:
+        print("错误：未知 --check 值 %r（有效值：%s）"
+              % (check, "|".join(valid_checks)), file=sys.stderr)
+        return 2
     print("矩阵：%s" % matrix)
     total = 0
     if check in ("ref", "all"):

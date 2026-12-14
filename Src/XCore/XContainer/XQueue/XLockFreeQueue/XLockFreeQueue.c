@@ -212,11 +212,11 @@ bool VXLockFreeQueue_push(XLockFreeQueue* this_queue, void* pvValue, XCDataCreat
     void* write_slot = data_ptr + (old_tail_index * type_size);
 
     if (dataCreatMethod) {
-        memset(write_slot, 0, type_size);
+        XMemset(write_slot, 0, type_size);
         dataCreatMethod(write_slot, pvValue);
     }
     else {
-        memcpy(write_slot, pvValue, type_size);
+        XMemcpy(write_slot, pvValue, type_size);
     }
     XAtomic_fetch_add_size_t(&XContainerSize(this_queue),1, XAtomic_MemoryOrder_Relaxed);
     return true;
@@ -280,7 +280,7 @@ bool VXLockFreeQueue_receive(XLockFreeQueue* this_queue, void* pvBuffer)
             char* data_ptr = (char*)XContainerDataPtr(this_queue);
             size_t type_size = XContainerTypeSize(this_queue);
             void* read_slot = data_ptr + (old_head_index * type_size);
-            memcpy(pvBuffer, read_slot, type_size);
+            XMemcpy(pvBuffer, read_slot, type_size);
         }
 
         if (XAtomic_compare_exchange_strong_size_t(

@@ -58,7 +58,7 @@ XVtable* XUpgradeStore_class_init(void)
 void XUpgradeStore_init(XUpgradeStore* store)
 {
     if (!store) return;
-    memset(((unsigned char*)store) + sizeof(XObject), 0, sizeof(*store) - sizeof(XObject));
+    XMemset(((unsigned char*)store) + sizeof(XObject), 0, sizeof(*store) - sizeof(XObject));
     XObject_init((XObject*)store);
     XClassSetVtable(store, XUpgradeStore);
 }
@@ -67,7 +67,7 @@ XUpgradeStore* XUpgradeStore_create_ex(XMemoryType memory)
 {
     XUpgradeStore* store = (XUpgradeStore*)XMemory_malloc(sizeof(XUpgradeStore), memory);
     if (!store) return NULL;
-    memset(store, 0, sizeof(*store));
+    XMemset(store, 0, sizeof(*store));
     XUpgradeStore_init(store);
     Set_Class_Memory(store, memory); Set_Class_IsHeap(store, true);
     return store;

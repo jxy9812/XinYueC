@@ -144,7 +144,7 @@ static HsfStatBlock* hsfStatCreate(XWidget* parent, const char* caption,
     sb = (HsfStatBlock*)XMemory_malloc(sizeof(HsfStatBlock),
                                        XCLASS_DEFAULT_MEMORY_TYPE);
     if (!sb) return NULL;
-    memset(sb, 0, sizeof(*sb));
+    XMemset(sb, 0, sizeof(*sb));
     XWidget_init(&sb->m_base, parent, 0);
     Set_Class_Memory(sb, XCLASS_DEFAULT_MEMORY_TYPE);
     Set_Class_IsHeap(sb, true);
@@ -676,7 +676,7 @@ static HsfHomeDot* hsfHomeDotCreate(XWidget* parent, int diam,
     dot = (HsfHomeDot*)XMemory_malloc(sizeof(HsfHomeDot),
                                       XCLASS_DEFAULT_MEMORY_TYPE);
     if (!dot) return NULL;
-    memset(dot, 0, sizeof(*dot));
+    XMemset(dot, 0, sizeof(*dot));
     XWidget_init(&dot->m_base, parent, 0);
     XClassGetVtable(dot) = HsfHomeDot_class_init();
     Set_Class_Memory(dot, XCLASS_DEFAULT_MEMORY_TYPE);
@@ -1077,7 +1077,7 @@ static HsfHomeDial* hsfHomeDialCreate(XWidget* parent, int side)
     dial = (HsfHomeDial*)XMemory_malloc(sizeof(HsfHomeDial),
                                         XCLASS_DEFAULT_MEMORY_TYPE);
     if (!dial) return NULL;
-    memset(dial, 0, sizeof(*dial));
+    XMemset(dial, 0, sizeof(*dial));
     XWidget_init(&dial->m_base, parent, 0);
     XClassGetVtable(dial) = HsfHomeDial_class_init();
     Set_Class_Memory(dial, XCLASS_DEFAULT_MEMORY_TYPE);
@@ -1198,7 +1198,7 @@ static HsfHomeShade* hsfHomeShadeCreate(XWidget* parent, void (*fn)(void*),
     shade = (HsfHomeShade*)XMemory_malloc(sizeof(HsfHomeShade),
                                           XCLASS_DEFAULT_MEMORY_TYPE);
     if (!shade) return NULL;
-    memset(shade, 0, sizeof(*shade));
+    XMemset(shade, 0, sizeof(*shade));
     XWidget_init(&shade->m_base, parent, 0);
     XClassGetVtable(shade) = HsfHomeShade_class_init();
     Set_Class_Memory(shade, XCLASS_DEFAULT_MEMORY_TYPE);
@@ -1257,7 +1257,7 @@ static HsfHomeCard* hsfCardCreate(XWidget* parent, const char* title)
     card = (HsfHomeCard*)XMemory_malloc(sizeof(HsfHomeCard),
                                         XCLASS_DEFAULT_MEMORY_TYPE);
     if (!card) return NULL;
-    memset(card, 0, sizeof(*card));
+    XMemset(card, 0, sizeof(*card));
     XWidget_init(&card->m_base, parent, 0);
     XClassGetVtable(card) = HsfHomeCard_class_init();
     Set_Class_Memory(card, XCLASS_DEFAULT_MEMORY_TYPE);
@@ -3146,7 +3146,7 @@ XWidget* HsfHomePage_create(XWidget* parent, HsfMenuNavFn navFn,
     self = (HsfHomePage*)XMemory_malloc(sizeof(HsfHomePage),
                                         XCLASS_DEFAULT_MEMORY_TYPE);
     if (!self) return NULL;
-    memset(self, 0, sizeof(HsfHomePage));
+    XMemset(self, 0, sizeof(HsfHomePage));
     XWidget_init(&self->m_base, parent, 0);
     Set_Class_Memory(self, XCLASS_DEFAULT_MEMORY_TYPE);
     Set_Class_IsHeap(self, true);   /* 整块随主窗级联释放。 */
@@ -3926,7 +3926,7 @@ XWidget* HsfHomePage_create(XWidget* parent, HsfMenuNavFn navFn,
              * cdcd 未初始化堆模式，后续 addWidget/几何都会踩坏堆——实测
              * 启动即 _CrtIsValidHeapPointer 断言，2026-11-06）。 */
             XBoxLayout_init(fb, XBoxLayoutDirection_LeftToRight);
-            memset(t, 0, sizeof(*t));
+            XMemset(t, 0, sizeof(*t));
             XWidget_init(&t->m_base, &self->m_detailFloat->m_base, 0);
             HsfTheme_applyDefaultFont(&t->m_base);
             XBoxLayout_init(&t->m_box, XBoxLayoutDirection_TopToBottom);

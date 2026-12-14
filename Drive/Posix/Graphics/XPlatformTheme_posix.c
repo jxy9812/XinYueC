@@ -1,4 +1,5 @@
 #include "XPlatformTheme.h"
+#include "XMemory.h"
 /* [2026-10-24 平台补扫] 安卓不读 XDG 环境变量（沙箱无桌面壳），主题探测
  * 由 Drive/Android/Graphics/XPlatformTheme_android.c（JNI uiMode）承担。 */
 #if XPLATFORMINTEGRATION_ON && defined(__linux__) && !defined(__ANDROID__)
@@ -44,7 +45,7 @@ static void xplatform_icon_append_colon_paths(XStringList* out,
         if (!end) end = begin + strlen(begin);
         length = (size_t)(end - begin);
         if (length > 0 && length < sizeof(base)) {
-            memcpy(base, begin, length);
+            XMemcpy(base, begin, length);
             base[length] = '\0';
             xplatform_icon_append_path(out, base, suffix);
         }

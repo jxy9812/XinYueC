@@ -116,7 +116,7 @@ XVtable* XServerChanResult_class_init(void)
 void XServerChanResult_init(XServerChanResult* self)
 {
     if (!self) return;
-    memset(self, 0, sizeof(*self));
+    XMemset(self, 0, sizeof(*self));
     XClass_init((XClass*)self);
     XClassSetVtable(self, XServerChanResult);
     self->m_apiCode = -1;
@@ -412,7 +412,7 @@ XVtable* XServerChan_class_init(void)
 void XServerChan_init(XServerChan* self)
 {
     if (!self) return;
-    memset(self, 0, sizeof(*self));
+    XMemset(self, 0, sizeof(*self));
     XObject_init((XObject*)self);
     XClassSetVtable(self, XServerChan);
     self->m_manager = XNetworkAccessManager_create();

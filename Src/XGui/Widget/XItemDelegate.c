@@ -34,6 +34,8 @@
 #include "XIcon.h"         /* 缺省 Paint 的装饰（图标）绘制（XIcon_isNull/pixmap）。 */
 #include "XPixmap.h"       /* 同上（图标像素图承载）。 */
 #include "XCommonStyle.h"  /* 缺省 Paint 的文本省略（XCommonStyle_elideText）。 */
+#include "XStringUtils.h"  /* [LISTWRAP 2026-12-10] XStrlen/XStrncat（末可见
+                            * 行省略号的行文本拼装；同 XCommonStyle.c 用法）。 */
 #include "XTextLayout.h"   /* [Qt 对齐 2026-11-18] WrapText 换行布局（行表/
                             * 总高/行内对齐；QTextLayout 的有界子集）。 */
 #include "XTextOption.h"   /* 换行模式（WrapAtWordBoundaryOrAnywhere）。 */
@@ -563,12 +565,46 @@ void XItemDelegate_drawText(XPainter* painter,
         /* 换行（对标 QItemDelegate::drawDisplay 的 wrap 分支，
          * qitemdelegate.cpp:621-651）：布局引擎按列宽逐行断行，本函数只
          * 按行表落墨。模式取 WrapAtWordBoundaryOrAnywhere（任务书口径；
-         * XTextLayout 已实现「词界优先、超长词内任意断」的两段式）。 */
+         * XTextLayout 已实现「词界优先、超长词内任意断」的两段式）。
+         *
+         * [LISTWRAP 2026-12-10] 溢出截行 + 末可见行省略号（对标缺省链
+         * QCommonStylePrivate::calculateElidedText，
+         * qcommonstyle.cpp:889-962 / viewItemDrawText :1040-1060）：
+         * QListView::wordWrap 文档（qlistview.cpp:1671-1684）明写
+         * "It will print ellipsis for text that cannot be shown"——旧行为
+         * 整段逐行落墨、行高装不下时下一行被条目裁剪「腰斩」且无省略
+         * 号，未兑现该契约。现按可见高度截行：
+         * ① 整行在条目顶外（行底 ≤ rect.y）跳过（calculateElidedText
+         *    的 above visible rect 分支，:920-924）；
+         * ② 整行在条目底外（行顶 ≥ rect 底）停画（below visible text
+         *    can stop，:960-961）；
+         * ③ 「末可见行」= 最后一行**完整可见**（行底 ≤ rect 底）且其后
+         *    还有行——对其打省略号（Qt :944 `text += QChar(0x2026)` 后
+         *    :947 按 textElideMode 省略到可用宽；省略号走既有
+         *    XCommonStyle_elideText）；其后各行一律不画（腰斩行消灭）。
+         *    行高连一行都装不下时退化为首个可见行打省略号。
+         *    整段装得下（末行完整可见且其后无行）⇒ 全部逐行原样画、
+         *    无省略号（与改造前逐像素一致；XTableView/XTreeView 的 wrap
+         *    自动行高 ≥ 整段高，不走本截行分支，语义零漂移）。
+         *  有界差异（登记）：Qt 的省略落点随对齐分叉——VCenter 用
+         *  viewItemTextLayout 的 maxHeight 截断取「最后完整可见行」
+         *  （qcommonstyle.cpp:878-885），Top 用「下一行可见不足半行」
+         *  半行规则（:931-936）且 Qt 无逐条目裁剪、省略行可溢出到相邻
+         *  条目带；X 的缺省 Paint 逐条目裁剪（本文件 paint_base 的
+         *  m_clipPainting IntersectClip）下统取「最后完整可见行」，省略
+         *  号恒落在条目内可见带。
+         *  另一有界差异：Qt 缺省链条目高随 wrap 经委托 sizeHint 扩到整
+         *  段高（viewItemSize，qcommonstyle.cpp:970-1024）；X 的
+         *  XListView 缺省委托不覆写 SizeHint ⇒ 行高保持槽位下限
+         *  （XListView.c xlv_rowHeightAt），溢出场景即本分支的截行+
+         *  省略号（「行高不扩」已登记为有界差异）。 */
         XTextLayout layout;
         XTextOption textOpt;
         int lineCount;
         int totalH;
         int y0;
+        int rectBottom;
+        int elideIndex;
         int i;
         XTextOption_init(&textOpt);
         XTextOption_setWrapMode(&textOpt,
@@ -584,12 +620,76 @@ void XItemDelegate_drawText(XPainter* painter,
         lineCount = XTextLayout_lineCount(&layout);
         totalH = XTextLayout_totalHeight(&layout);
         y0 = rect.y + xiid_verticalOffset(flags, rect.height, totalH);
+        rectBottom = rect.y + rect.height;
+        /* 先定省略行：最后一行完整可见且其后还有行的行下标；找不到
+         * （行高装不下一行）取首个可见行。 */
+        elideIndex = -1;
+        {
+            int lastFull = -1;
+            int firstVisible = -1;
+            for (i = 0; i < lineCount; ++i) {
+                XTextLayoutLine line;
+                int lineTop;
+                if (!XTextLayout_lineAt(&layout, i, &line)) continue;
+                lineTop = y0 + line.m_y;
+                if (lineTop + line.m_height <= rect.y) continue;
+                if (lineTop >= rectBottom) break;
+                if (firstVisible < 0) firstVisible = i;
+                if (lineTop + line.m_height <= rectBottom) lastFull = i;
+            }
+            if (lastFull >= 0 && lastFull + 1 < lineCount)
+                elideIndex = lastFull;
+            else if (lastFull < 0 && firstVisible >= 0)
+                elideIndex = firstVisible;
+            /* lastFull 为末行（其后无行）⇒ 整段装得下或截断发生在头部
+             * （底对齐）⇒ 不打省略号（calculateElidedText 同判）。 */
+        }
         for (i = 0; i < lineCount; ++i) {
             XTextLayoutLine line;
+            int lineTop;
             if (!XTextLayout_lineAt(&layout, i, &line)) continue;
+            lineTop = y0 + line.m_y;
+            if (lineTop + line.m_height <= rect.y) continue;
+            if (lineTop >= rectBottom) break;
+            if (i == elideIndex) {
+                /* 末可见行：行文本 += U+2026 后按 m_textElideMode 省略
+                 * 到可用宽（Qt :944-947 同序）。XCommonStyle_elideText 只
+                 * 在截断时补省略号 ⇒ U+2026 必须先手工拼上：行+dots 装
+                 * 得下时保留为「截断指示」、装不下时被省略扫描裁掉并由
+                 * 其自补的省略号接管——两种结局恒有省略号。 */
+                char lineBuf[256];
+                char elideBuf[256];
+                const char* shown;
+                int len = line.m_end - line.m_start;
+                if (len > (int)sizeof(lineBuf) - 8)
+                    len = (int)sizeof(lineBuf) - 8;
+                while (len > 0 &&
+                       ((((unsigned char)text[line.m_start + len]) &
+                         0xC0u) == 0x80u))
+                    --len;   /* 不切断 UTF-8 码点（同 xiid_drawTextRange）。 */
+                XMemcpy(lineBuf, text + line.m_start, (size_t)len);
+                lineBuf[len] = '\0';
+                XStrncat(lineBuf, "\xe2\x80\xa6",
+                         (size_t)(sizeof(lineBuf) - 1));
+#if XSTYLE_ON
+                shown = XCommonStyle_elideText(elideBuf,
+                                               (int)sizeof(elideBuf),
+                                               lineBuf,
+                                               (int)option->m_textElideMode,
+                                               availW,
+                                               XPainter_font(painter));
+#else
+                shown = lineBuf;
+                (void)elideBuf;
+#endif /* XSTYLE_ON */
+                xiid_drawTextRange(painter, shown, 0, (int)XStrlen(shown),
+                                   contentX + line.m_x,
+                                   lineTop + line.m_baseline, textColor);
+                break;   /* 省略行之后不再画（腰斩行消灭）。 */
+            }
             xiid_drawTextRange(painter, text, line.m_start, line.m_end,
                                contentX + line.m_x,
-                               y0 + line.m_y + line.m_baseline, textColor);
+                               lineTop + line.m_baseline, textColor);
         }
         XClassDeinit((XClass*)&layout);
         return;
@@ -817,18 +917,30 @@ static void VXItemDelegate_defaultPaint(XItemDelegate* self, XPainter* painter,
                 &option->m_base, (const XWidget*)view);
             if (checkRect.width > 0 && checkRect.height > 0)
             {
-                XStyleOption check = option->m_base;
-                check.m_type = XStylePE_IndicatorItemViewItemCheck;
-                check.m_rect = checkRect;
-                check.m_state &= ~(uint32_t)XStyleState_HasFocus;
+                /* [gate1 2026-12-11 ASan unknown-crash 根修] 禁止基类切片：
+                 * 旧实现 `XStyleOption check = option->m_base;` 只拷 872 B
+                 * 基类，但 m_optionType 仍写着 ViewItem（952 B）⇒ 下游
+                 * XStyleSheetStyle_drawPrimitive → XStyleOption_copyAny 按
+                 * 类型整份读 952 B，越过栈对象（ASan: READ 952 @
+                 * XStyleOption.c:522，栈帧变量 check 仅 872 B）。
+                 * 按 XStyleOption.h「避免基类切片」的唯一正确入口：
+                 * 先整份拷进 XStyleOptionAny（联合体容量覆盖 ViewItem），
+                 * 再以基类视图改绘制字段——m_optionType 与实存对象一致，
+                 * 下游按类型整份读取不再越界。 */
+                XStyleOptionAny checkAny;
+                XStyleOption* check = &checkAny.m_base;
+                XStyleOption_copyAny(&checkAny, (const XStyleOption*)option);
+                check->m_type = XStylePE_IndicatorItemViewItemCheck;
+                check->m_rect = checkRect;
+                check->m_state &= ~(uint32_t)XStyleState_HasFocus;
                 if (option->m_checkState == 2)
-                    check.m_state |= XStyleState_On;
+                    check->m_state |= XStyleState_On;
                 else if (option->m_checkState == 1)
-                    check.m_state |= XStyleState_NoChange;
+                    check->m_state |= XStyleState_NoChange;
                 else
-                    check.m_state |= XStyleState_Off;
+                    check->m_state |= XStyleState_Off;
                 XStyle_drawPrimitive_base(
-                    style, XStylePE_IndicatorItemViewItemCheck, &check,
+                    style, XStylePE_IndicatorItemViewItemCheck, check,
                     painter, (const XWidget*)view);
                 /* 布局推进（Qt doLayout 的 checkRect → decoration →
                  * display 链，qitemdelegate.cpp:807-840）：勾选框画完后

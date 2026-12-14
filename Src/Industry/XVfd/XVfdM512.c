@@ -12,6 +12,7 @@
  *             2020-05-03 附录1（通信）+ 第三/四/五章（参数与故障）。
  */
 #include "XVfdM512.h"
+#include "XMemory.h"
 #if XVFD_ON
 #if XVFD_M512_ON
 
@@ -740,7 +741,7 @@ XVfdM512* XVfdM512_create_ex(XMemoryType memory)
 void XVfdM512_init(XVfdM512* dev)
 {
     if (!dev) return;
-    memset(dev, 0, sizeof(XVfdM512));
+    XMemset(dev, 0, sizeof(XVfdM512));
     XVfdCommandEnum_init(&dev->m_base);
     XClassGetVtable(dev) = XVfdM512_class_init();
     XVfdCommandEnum_setCommands(&dev->m_base, s_m512Commands, M512_COMMAND_COUNT);

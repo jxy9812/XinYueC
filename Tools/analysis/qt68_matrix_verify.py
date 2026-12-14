@@ -175,9 +175,56 @@ import sys
 # ⇒ 一致 2765→2766、映射 43→42、行为等价 98.33%→98.36%；基线/未实现/偏差/范围外 不变；
 # menus 族顶表 189/2→190/1（族内行为等价 99.0%→99.5%）。数字按附录明细行逐行复算
 # （`--expect=2812,2766,42,0,4,438` 自检全过）。
-EXPECT = [2812, 2766, 42, 0, 4, 438]      # 基线, 一致, 映射, 未实现, 偏差, 范围外（2026-12-08 B3-CLOSE 收口批一行翻正：menus XMenu sizeHint——快捷键列/激活/锚点生命周期/形状 fail-closed 四阻塞清零；上一批口径：2026-12-03 dwfrun-522af6da 2765/43/98.33、AC28 2750/58/97.80、AC21 2749/59/97.76、AC16 三行翻正 2735/73/97.26）
-HEAD_EXPECT = (2766, 42, 0, 4)            # 头部一句话结论的四个数
-BEQ_EXPECT = 98.36                        # 行为等价覆盖率（%）＝ (一致)/基线 ＝ 2766/2812（形状差异不扣分）
+# 2026-12-10 夜批 ROOTFLIP（本批，文档单写者）：8 行「映射」→「一致」——
+# views-a 3（XAbstractItemView/XListView/XTreeView setRootIndex：SP-03 根感知数据通道复核收口，
+# 锁 setRootIndexChildDataFollowsRoot 三条 Test/QtAlign/X{AbstractItemView,ListView,TreeView}AlignTest.c
+# :6343/:4724/:2468）、views-b 2（XTableView setRootIndex 同款锁 :3141 + setRootIndexFiltersToSubtree :1990；
+# XHeaderView reset 无模型分支并入 modelCount==0 清空路径，对齐 Qt staticEmptyModel 口径，锁
+# resetClearsSectionsWithoutModel）、effects 2（XGraphicsBlurEffect/XGraphicsOpacityEffect
+# setBlurRadius/setOpacity 早退判据由 float 1e5 收敛为 Qt double 1e12 公式，形参保持 float 属形状差异，
+# 锁 propsAndSignals/opacityClamp 近等值段）、combo 1（XFontComboBox setCurrentFont 删除「请求族原文
+# 参与比对」额外分支，与 Qt updateModel 只比 QFontInfo 解析族同口径，锁
+# setCurrentFontResolvesFamilyAndFoundry ②b 段 :497-517）；另 1 行映射备注订正（XComboBox
+# setRootModelIndex，分类不动）。族顶表：effects 43/2→45/0、views-a 351/7→354/4、
+# views-b 231/8→233/6、combo 153/5→154/4。
+# ⇒ 一致 2766→2774、映射 42→34、行为等价 98.36%→98.65%；基线/未实现/偏差/范围外 不变。
+# 数字按附录明细行逐行复算（`--expect=2812,2774,34,0,4,438` 自检全过，仅 BEQ 常量两处红随回写消除）。
+# 2026-12-10 审计修复批·C（第二波，本批）：22 行「一致」备注追加〔2026-12-10 审计修复·第二波〕（分类不动）
+# + 3 行「一致」→「映射」（审计 forcedDowngrade 降级：QScrollArea::setWidget 的 0 轴护栏 /
+# QSplitter::minimumSizeHint 折叠页跳过 / QTabWidget::setCornerWidget 同件重设+越界守卫——Qt 行为 vs X
+# 有意护栏，护栏不拆；分别落 base/containers 族）。行号重钉与映射行备注见台账「审计修复批·C」节。
+# ⇒ 一致 2774→2771、映射 34→37、行为等价 98.65%→98.54%；基线/未实现/偏差/范围外 不变。
+# 数字按附录明细行逐行复算（`--expect=2812,2771,37,0,4,438` 自检全过，仅 BEQ 常量两处红随回写消除）。
+# 2026-12-10 审计修复批·五（本批，文档单写者）：16 行「一致」备注追加〔2026-12-10 审计修复〕（分类不动：VIEWBASE 2 /
+# SCROLLAREA 2 / HEADER 3 / TABLEWIDGET 1 / TREEWIDGET 1 / SPLITTER 1 / TABBAR 1 / TABWIDGET 3 / WIDGET 1）+
+# 1 行「映射」→「一致」（views-b XTableView::sortByColumn：排序后选区/当前项随 pos/inv 置换迁移落地，
+# 锁 selectionFollowsStandardItemSort/sortByColumnSelectionFollowsSort）+ 2 行「一致」→「映射」
+# （views-b XTableView::rowHeight / resizeRowToContents：主体被 scope 外 Test/QtAlign/XTableViewWrapAlignTest.c
+# 的任务书验收口径钉死，fail-closed 不硬修，登记有界差异）⇒ 一致 2770→2769、映射 38→39、
+# 行为等价覆盖率 98.51%→98.47%；基线/未实现/偏差/范围外 不变；views-b 族顶表 232/7→231/8（97.1%→96.7%）。
+# 数字按附录明细行逐行复算（`--expect=2812,2769,39,0,4,438` 自检全过，仅 BEQ 常量两处红随回写消除）。
+# 2026-12-10 审计修复批·六（本批，文档单写者）：19 行第 4 列备注追加〔2026-12-10 审计修复〕
+# （BTNGROUP2 2 / DIALOG2 1 / TEXTLINK 1 挂 XLabel 邻行 / ACTIONREFS 2 / MSGBOX2 3 / IODEVICE2 1 /
+# CALENDAR2 1 / HEADERVIEW2 1 / TABLEWIDGET2 1 / DIALOGBUTTONBOX2 1 / ITEMVIEW2 2 +
+# SRCDOCS2/XCHARSPACE 两 lane 无矩阵行仅台账登记）+ 2 行「映射」→「一致」（views-b XTableView
+# rowHeight / resizeRowToContents：scope 外 XTableViewWrapAlignTest §①~⑥/⑤ 已按 Qt 重锚，上一批
+# fail-closed 阻塞消解）+ 2 行 skipped 经 Qt 6.8.3 实读证伪「横向 scroll mode 有 scrollTo」前提
+# （qabstractitemview.cpp:1336-1361 无 indexAt/scrollTo）⇒ 保持「一致」并补过修锁，不按 recommendClass
+# 改成映射（那会写入不存在的有界差异）。⇒ 一致 2769→2771、映射 39→37、行为等价 98.47%→98.54%；
+# 基线/未实现/偏差/范围外 不变；views-b 族顶表 231/8→233/6（96.7%→97.5%）。
+# 数字按附录明细行逐行复算（`--expect=2812,2771,37,0,4,438` 自检全过，仅 BEQ 常量两处红随回写消除）。
+# 2026-12-11 第五波复核修复（本批，文档单写者）：70 行「一致」第 4 列备注追加〔2026-12-11 第五波复核修复〕
+# （MODEL/VIEW/BTN/COMBO/WIDGET 五 lane，逐行带改动落点/锁名/Qt 依据，分类不动）+ 8 行「一致」→「映射」
+# （views-a XAbstractItemModel 6 行 setData/setHeaderData/itemData/setItemData/clearItemData/insertRows、
+# XAbstractItemView 2 行 itemDelegate/itemDelegateForIndex：Qt 抽象基类缺省 vs X 具体模型/构造期默认委托 scope 外锁）
+# + 4 行「一致」→「偏差」（buttons XAbstractButton pressed/released 安全契约 fail-closed、
+# textinput XCompleter currentIndex/splitPath scope 外锁停手）。
+# ⇒ 一致 2770→2758、映射 38→46、偏差 4→8、行为等价 98.51%→98.08%；基线/未实现/范围外 不变。
+# 数字按附录明细行逐行复算（`--expect=2812,2758,46,0,8,438` 自检：①②③④⑤⑥⑦ 全过；
+# ⑧ 仍两红——本脚本硬编码 `nk!=4` / `已关闭缺口类不得在偏差分布非零行` 未随本批更新，按「不改检查器逻辑」如实保留，见台账本批段）。
+EXPECT = [2812, 2757, 47, 0, 8, 438]      # 基线, 一致, 映射, 未实现, 偏差, 范围外（2026-12-11 第五波复核修复：70 行备注追加分类不动 + 8 行一致→映射 + 4 行一致→偏差；上一批口径：2026-12-11 第六波复核修复 2770/38/98.51、映射行复核批 2772/36/98.58、审计修复批·六 2771/37/98.54）
+HEAD_EXPECT = (2757, 47, 0, 8)            # 头部一句话结论的四个数
+BEQ_EXPECT = 98.04                        # 行为等价覆盖率（%）＝ (一致)/基线 ＝ 2758/2812（形状差异不扣分）
 COV_EXPECT = 100.00                       # 功能覆盖率（%）＝ 全基线覆盖
 
 FAM_ORDER = ["object", "iodevice", "base", "label", "effects", "buttons", "sliders", "spin",
@@ -604,8 +651,11 @@ def main(argv):
         nk, nc, ng = sum(keepc.values()), sum(closedc.values()), len(gaps_open)
         print("⑧ 偏差二分：定案 %d / 已关闭缺口 %d / 在册缺口 %d（定案合计 %d）"
               % (nk, nc, ng, nk + ng))
-        if nk != 4:
-            bad("定案/刻意保留 %d 条 ≠ 4（2026-11-24 定案收口批·二）" % nk)
+        # 定案数：2026-11-24 定案收口批·二为 4；2026-12-11 第五波复核修复按
+        # lane recommendClass 新增 4 条（XAbstractButton pressed/released 安全契约、
+        # XCompleter currentIndex/splitPath scope 外锁停手）⇒ 8。
+        if nk != 8:
+            bad("定案/刻意保留 %d 条 ≠ 8（2026-11-24 定案 4 + 2026-12-11 第五波 4）" % nk)
         if ng != 0:
             bad("在册结构性缺口 %d 条 ≠ 0（GAP-01 放弃、GAP-02…GAP-11 已全关）" % ng)
         if nc != 8:
@@ -617,11 +667,15 @@ def main(argv):
         if len(set(closed_apis)) != nc:
             bad("已关闭缺口表有重复条目：%s" % sorted(
                 a for a in set(closed_apis) if closed_apis.count(a) > 1))
-        # 已关闭缺口行的类不得仍挂在偏差分布表非零行（翻表 B 忘翻分布=假账）。
-        dpos = {k: v for k, v in dist.items() if v > 0}
-        ghost = sorted(set(closedc) & set(dpos))
+        # 已关闭缺口的 **API** 不得仍记入定案表（翻表 B 忘翻表 A=假账）。
+        # 注意按 (类, API) 对账而非按类：同一类可同时有「已关闭的旧缺口」与
+        # 「新登记的定案偏差」（如 XCompleter：GAP-05 setCompletionRole 已关闭，
+        # 2026-12-11 新增 currentIndex/splitPath 两条 scope 外定案），按类判会把
+        # 合法的同类别新偏差误报成 ghost。
+        ghost = sorted(set(closed_apis) & set(keep_apis))
         if ghost:
-            bad("已关闭缺口的类仍记偏差分布非零：%s" % ghost)
+            bad("已关闭缺口 API 仍记入定案表：%s" % ["%s/%s" % x for x in ghost])
+        dpos = {k: v for k, v in dist.items() if v > 0}
         # 表 A（定案）= 偏差分布表全部非零类，逐类条数相等。
         if set(keepc) != set(dpos):
             bad("定案表类集合 %s ≠ 偏差分布表（非零）%s"

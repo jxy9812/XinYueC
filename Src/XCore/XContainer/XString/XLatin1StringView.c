@@ -6,6 +6,7 @@
 * @note XLatin1StringView 是值类型，不分配堆内存，不涉及虚函数表。
 */
 #include "XLatin1StringView.h"
+#include "XMemory.h"
 #if XString_ON
 #include "XByteArrayView.h"   ///< 字节数组视图，用于从 XByteArrayView 构造
 #include "XStringView.h"      ///< 字符串视图，用于跨视图比较
@@ -549,7 +550,7 @@ bool XLatin1StringView_equal(const XLatin1StringView* self, const XLatin1StringV
 
     if (cs == 1) /* CaseSensitive */
     {
-        return (memcmp(self->m_data, other->m_data, (size_t)self->m_size) == 0);
+        return (XMemcmp(self->m_data, other->m_data, (size_t)self->m_size) == 0);
     }
 
     /* CaseInsensitive */

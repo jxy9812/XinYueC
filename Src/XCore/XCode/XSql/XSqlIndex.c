@@ -5,6 +5,7 @@
 #if XSQL_ON
 
 #include "XSqlIndex.h"
+#include "XMemory.h"
 
 #include <string.h>
 
@@ -25,7 +26,7 @@ XVtable* XSqlIndex_class_init(void)
 void XSqlIndex_init(XSqlIndex* index)
 {
     if (!index) return;
-    memset(((unsigned char*)index) + sizeof(XSqlRecord), 0, sizeof(*index) - sizeof(XSqlRecord));
+    XMemset(((unsigned char*)index) + sizeof(XSqlRecord), 0, sizeof(*index) - sizeof(XSqlRecord));
     XSqlRecord_init(&index->m_parent);
     XClassSetVtable(index, XSqlIndex);
 }
@@ -34,7 +35,7 @@ XSqlIndex* XSqlIndex_create_ex(XMemoryType memory)
 {
     XSqlIndex* index = (XSqlIndex*)XMemory_malloc(sizeof(XSqlIndex), memory);
     if (!index) return NULL;
-    memset(index, 0, sizeof(*index));
+    XMemset(index, 0, sizeof(*index));
     XSqlIndex_init(index);
     Set_Class_Memory(index, memory); Set_Class_IsHeap(index, true);
     return index;
@@ -101,7 +102,7 @@ static void VXSqlIndex_copy(XSqlIndex* dest, const XSqlIndex* src)
     dest->m_sortCapacity = src->m_sortCount;
     if (dest->m_sortCount) {
         dest->m_descending = (bool*)XMalloc_System(dest->m_sortCount * sizeof(bool));
-        if (dest->m_descending) memcpy(dest->m_descending, src->m_descending, dest->m_sortCount * sizeof(bool));
+        if (dest->m_descending) XMemcpy(dest->m_descending, src->m_descending, dest->m_sortCount * sizeof(bool));
         else dest->m_sortCount = dest->m_sortCapacity = 0;
     }
 }

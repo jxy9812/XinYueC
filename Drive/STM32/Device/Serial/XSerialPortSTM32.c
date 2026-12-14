@@ -220,7 +220,7 @@ bool XDeviceSerialPort_platformEnumeratePorts(XDeviceSerialPortPortCollector col
     if (!collector) return false;
     for (i = 0; i < count; ++i) {
         XDeviceSerialPortPortInfo info;
-        memset(&info, 0, sizeof(info));
+        XMemset(&info, 0, sizeof(info));
         info.m_portName = kPorts[i].m_name;
         info.m_description = kPorts[i].m_description;
         info.m_busy = false;

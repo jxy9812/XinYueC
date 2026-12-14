@@ -186,9 +186,11 @@ static QtaProbeWidget* QtaProbe_createEx(XWidget* parent, XWidgetFlags flags)
     QtaProbeWidget* self = (QtaProbeWidget*)
         XMemory_malloc(sizeof(QtaProbeWidget), XCLASS_DEFAULT_MEMORY_TYPE);
     if (!self) return NULL;
-    memset(self, 0, sizeof(*self));
+    XMemset(self, 0, sizeof(*self));
     XWidget_init(&self->m_base, parent, flags);
     XClassSetVtable(self, QtaProbeWidget);
+    Set_Class_Memory(self, XCLASS_DEFAULT_MEMORY_TYPE);
+    Set_Class_IsHeap(self, true);
     return self;
 }
 
@@ -235,7 +237,7 @@ static QtaCanaryLayout* QtaCanaryLayout_create(int* deadFlag)
     QtaCanaryLayout* self = (QtaCanaryLayout*)
         XMemory_malloc(sizeof(QtaCanaryLayout), XCLASS_DEFAULT_MEMORY_TYPE);
     if (!self) return NULL;
-    memset(self, 0, sizeof(*self));
+    XMemset(self, 0, sizeof(*self));
     XBoxLayout_init(&self->m_base, XBoxLayoutDirection_TopToBottom);
     XClassSetVtable(self, QtaCanaryLayout);
     Set_Class_IsHeap(self, true);
@@ -440,8 +442,9 @@ static void qta_test_geometry(void)
                "show 兑现后 PendingResizeEvent 挂起位清零");
     XWidget_setContentsMargins(&w->m_base, 0, 0, 0, 0);
 
-    /* setSizePolicy 两参重载只改两轴、保留 hfw 位（已登记偏差护栏；
-     * behavior_diff#21，qwidget.h:908-909 对照）。 */
+    /* setSizePolicy 两参重载 = QSizePolicy(h,v) 整体重建（Qt
+     * qwidget.h:908-909 + qsizepolicy.h:62-65）：stretch/hfw/retain 全复位。
+     * 旧「保留 hfw 位」登记偏差已随 2026-12-10 修复收口。 */
     {
         XWidgetSizePolicy policy = XWidgetSizePolicy_create();
         XWidgetSizePolicy got;
@@ -456,8 +459,8 @@ static void qta_test_geometry(void)
         qta_expect(got.m_horizontalPolicy == XWidgetSizePolicy_Fixed &&
                    got.m_verticalPolicy == XWidgetSizePolicy_Fixed,
                    "setSizePolicy 两参重载改两轴");
-        qta_expect(got.m_hasHeightForWidth,
-                   "setSizePolicy 两参重载保留 hfw 位（登记偏差：不整体复位）");
+        qta_expect(!got.m_hasHeightForWidth,
+                   "setSizePolicy 两参重载整体重建（hfw 位复位，Qt QSizePolicy(h,v) 口径）");
     }
 
     XClassDelete((XClass*)w);
@@ -2180,9 +2183,11 @@ static QtaOverrideProbe* QtaOverrideProbe_create(XWidget* parent)
     QtaOverrideProbe* self = (QtaOverrideProbe*)
         XMemory_malloc(sizeof(QtaOverrideProbe), XCLASS_DEFAULT_MEMORY_TYPE);
     if (!self) return NULL;
-    memset(self, 0, sizeof(*self));
+    XMemset(self, 0, sizeof(*self));
     XWidget_init(&self->m_base, parent, 0);
     XClassSetVtable(self, QtaOverrideProbe);
+    Set_Class_Memory(self, XCLASS_DEFAULT_MEMORY_TYPE);
+    Set_Class_IsHeap(self, true);
     return self;
 }
 
@@ -2227,9 +2232,11 @@ static QtaFrameProbe* QtaFrameProbe_create(XWidget* parent)
     QtaFrameProbe* self = (QtaFrameProbe*)
         XMemory_malloc(sizeof(QtaFrameProbe), XCLASS_DEFAULT_MEMORY_TYPE);
     if (!self) return NULL;
-    memset(self, 0, sizeof(*self));
+    XMemset(self, 0, sizeof(*self));
     XFrame_init(&self->m_base, parent, 0);
     XClassSetVtable(self, QtaFrameProbe);
+    Set_Class_Memory(self, XCLASS_DEFAULT_MEMORY_TYPE);
+    Set_Class_IsHeap(self, true);
     return self;
 }
 
@@ -2520,6 +2527,34 @@ bool XWidgetQtAlignTest_runAll(void)
     qta_test_batch6_contracts();
     qta_test_second_round_lifecycle();
     qta_test_second_round_traversal();
+
+    /* 探针堆所有权回归锁（194 分配泄漏根因，2026-12-11）：三处手写
+     * *_create 必须在 *_init 之后（XClass_init 已复位 m_is_heap）置
+     * Set_Class_Memory + Set_Class_IsHeap(true)，否则 XClassDelete 只
+     * 反初始化不释放结构体内存——所有权位回退即 [XWQ-FAIL]，
+     * 不依赖 ASan 才能钉住。 */
+    {
+        QtaProbeWidget* heapProbe = QtaProbe_create(NULL);
+        QtaOverrideProbe* overrideProbe =
+            QtaOverrideProbe_create(NULL);
+        QtaFrameProbe* frameProbe = QtaFrameProbe_create(
+            heapProbe ? &heapProbe->m_base : NULL);
+        qta_expect(heapProbe != NULL &&
+                       Class_IsHeap((XClass*)heapProbe),
+                   "探针所有权：QtaProbe_createEx 标记堆所有权"
+                   "（Set_Class_IsHeap，XClassDelete 才能释放内存）");
+        qta_expect(overrideProbe != NULL &&
+                       Class_IsHeap((XClass*)overrideProbe),
+                   "探针所有权：QtaOverrideProbe_create 标记堆所有权"
+                   "（Set_Class_IsHeap，XClassDelete 才能释放内存）");
+        qta_expect(frameProbe != NULL &&
+                       Class_IsHeap((XClass*)frameProbe),
+                   "探针所有权：QtaFrameProbe_create 标记堆所有权"
+                   "（Set_Class_IsHeap，XClassDelete 才能释放内存）");
+        if (frameProbe) XClassDelete((XClass*)frameProbe);
+        if (overrideProbe) XClassDelete((XClass*)overrideProbe);
+        if (heapProbe) XClassDelete((XClass*)heapProbe);
+    }
 
     {
         int failures = qta_failures;

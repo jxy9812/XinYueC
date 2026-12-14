@@ -8,7 +8,7 @@
 
 XTheme* XTheme_create(XAbstractOOXmlFile_CreateFlag flag) {
     XTheme* self = (XTheme*)XMalloc_System(sizeof(XTheme));
-    if (!self) return NULL; memset(self, 0, sizeof(XTheme));
+    if (!self) return NULL; XMemset(self, 0, sizeof(XTheme));
     XAbstractOOXmlFile_init(&self->m_base, flag);
     return self;
 }
@@ -43,7 +43,7 @@ bool XTheme_saveToXmlData(const XTheme* self, uint8_t** data, size_t* length) {
     size_t byteLength = strlen(utf8);
     uint8_t* result = (uint8_t*)XMalloc_System(byteLength + 1);
     if (!result) return false;
-    if (byteLength > 0) memcpy(result, utf8, byteLength);
+    if (byteLength > 0) XMemcpy(result, utf8, byteLength);
     result[byteLength] = 0;
     *data = result;
     *length = byteLength;

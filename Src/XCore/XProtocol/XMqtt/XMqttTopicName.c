@@ -60,7 +60,7 @@ XMqttTopicName* XMqttTopicName_create_copy(const XMqttTopicName* other)
 void XMqttTopicName_init(XMqttTopicName* name, const char* topic)
 {
     if (!name) return;
-    memset(name, 0, sizeof(XMqttTopicName));
+    XMemset(name, 0, sizeof(XMqttTopicName));
     XClass_init((XClass*)name);
     XClassGetVtable(name) = XMqttTopicName_class_init();
     name->m_name = XString_create_utf8(topic);

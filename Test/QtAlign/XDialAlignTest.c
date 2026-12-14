@@ -110,6 +110,17 @@ XQ_TEST(XDial, notchSize)
     /* 100x100、0..99、target 3.7 → 4（Qt 实测 4；公式见 qdial.cpp:346-363）。 */
     XQ_EQ_I64(XDial_notchSize(d), 4);
 
+    /* singleStep=0：Qt 公式无「抬到 1」保护——第 3 步
+     * `l*singleStep/(pageStep?pageStep:1)` 收敛为 0，`qMax(...,1)` 抬到 1，
+     * 末步 `singleStep*l` = 0（qdial.cpp:346-362；100x100/0..99、
+     * pageStep=10、target=3.7、singleStep=0 代入得 0×4=0）。旧实现把 0
+     * 抬成 1 ⇒ 本条读到 4，即红。 */
+    XDial_setSingleStep(d, 0);
+    XQ_EQ_I64(XDial_singleStep(d), 0);
+    XQ_EQ_I64(XDial_notchSize(d), 0);
+    XDial_setSingleStep(d, 1);
+    XQ_EQ_I64(XDial_notchSize(d), 4);
+
     /* [2026-11-22] 零尺寸边界：Qt 无 r<=0 早退，r=0 时 l=0 →
      * qMax(...,1)=1 → qRound(3.7/1)=4 ⇒ notchSize=4（Qt 6.8.3 探针
      * resize(0,0)、singleStep=1 实测 4）。旧实现早退返回 1。 */

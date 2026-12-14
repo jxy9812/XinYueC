@@ -906,6 +906,104 @@ static const char* xsss_objectName(const XObject* obj)
     return n ? XString_toUtf8(n) : NULL;
 }
 
+/** @brief 宿主表自绘表头的**虚拟节点**判定（仅供 `::section` 查询的
+ *         祖先链导航使用，不改绘制路径）。
+ *
+ *  Qt 架构：QTableView/QTableWidget 自建两个 QHeaderView 子控件
+ *  （qtableview.cpp:581-589 水平/垂直 `new QHeaderView(..., q)` +
+ *  `setHorizontalHeader/setVerticalHeader`），表头段由子控件
+ *  paintSection 绘制（qheaderview.cpp:2958-2982），故 QSS 选择器链的
+ *  节点关系是「QHeaderView 的 parent 为 QTableView/QTableWidget」。
+ *  本库 XTableWidget/XTableView 的行/列头是**宿主表自绘**（XTableWidget.c
+ *  的 VX_tableWidget_paintEvent 两趟 CE_HeaderSection/Label、widget
+ *  实参=宿主表），没有真实表头子件 ⇒ 选择器链若按真实 parent 导航，
+ *  `QTableWidget QHeaderView::section` 的末段（宿主表）与祖先段永远
+ *  落在同一条父链上，必不相遇。此判定把这类宿主表在 `::section` 查询
+ *  中视为「虚拟表头子件」：末段命中宿主表后，向祖先段导航的第一步
+ *  原地停留（虚拟子件的 parent 就是宿主表），后续再沿真实父链上溯。
+ *
+ *  **安全边界**：判定只被 xsss_selectorMatchesImpl 在末段伪元素为
+ *  section（收集态）或本次查询 want=="section"（查询态）时调用；
+ *  控件级查询（want==NULL）不进入本判定 ⇒ 不会把宿主表体当表头画。
+ *  独立 XHeaderView 有真实 parent，不走虚拟节点（返回 false）。 */
+static bool xsss_headerVirtualHost(const XObject* obj)
+{
+    if (!obj) return false;
+    if (XObject_inherits(obj, "XHeaderView")) return false;
+    return XObject_inherits(obj, "XTableWidget") ||
+           XObject_inherits(obj, "XTableView");
+}
+
+/** @brief 表头 `::section` 选择器的**受限元素名别名**（只影响 QSS
+ *         选择器匹配，不改控件类名/vtable 名/绘制路径）。
+ *
+ *  Qt 用户写 `QHeaderView::section` 期望命中表头段；本库表头段有两个
+ *  真实绘制 widget，二者都不是"独立子控件"：
+ *  - `XHeaderView`：独立表头控件（QSS 代理在 CE_Header 上补
+ *    Section/Label 两趟后命中，见 VXStyleSheetStyle_drawControl）；
+ *  - `XTableWidget`：行头/列头由宿主表两趟 CE_HeaderSection/Label 自绘
+ *    （widget 实参=宿主表本身，XTableWidget 不是 QHeaderView 子控件）。
+ *  `QTableCornerButton` 同理映射到真实子件 `XTableCornerButton`
+ *  （QSS 代理同样在 CE_Header 上补分趟）。
+ *
+ *  `QTableWidget` / `QTableView` 两个别名**只为后代链的祖先段**而设
+ *  （xsss_headerAncestorAlias，与末段别名分开）：Qt 的
+ *  `QTableWidget QHeaderView::section` / `QTableView QHeaderView::section`
+ *  里，祖先段是表头子控件的 parent（宿主表）；本库经
+ *  xsss_headerVirtualHost 把末段命中对象虚拟成表头子件后，祖先段要能
+ *  在**同一个宿主表对象**上匹配，故补这两个受限祖先别名（QTableWidget→
+ *  XTableWidget、QTableView→XTableView 含 XTableWidget 派生类；
+ *  qobjectdefs.h 的 inherits 口径同 XObject_inherits）。它们**不用于
+ *  末段**：Qt 的末段 node 是 QHeaderView/QTableCornerButton 子控件，
+ *  `QTableView::section` 之类并不会因宿主表派生自 QTableView 而命中
+ *  表头段——若混进末段别名会造成假命中。同样只在 `::section` 查询下
+ *  生效——控件级 `QTableWidget { ... }` 不由此扩面。
+ *
+ *  **受限范围**：仅当查询伪元素是 "section" 时启用（调用侧
+ *  allowHeaderAlias 开关；收集态按选择器末段伪元素判定，二者对同一
+ *  选择器等价——见 xsss_selectorMatchesImpl）。控件级规则（无伪元素）
+ *  不扩面：`QHeaderView { ... }` 若不设限会匹配宿主 XTableWidget 的
+ *  表体，把表格本体当表头画。`QHeaderView::up-arrow` /
+ *  `QHeaderView::down-arrow` 不在本别名范围（本库 XHeaderView 尚无
+ *  排序箭头绘制面，放行只会得到无消费端的假命中）——登记 residual。
+ *
+ *  命中目标按 `XObject_inherits`（类名沿 vtable 父链上溯，X 侧的
+ *  superClass() 等价物）判定，与 Qt `QStyleSheetStyleSelector::nodeNames`
+ *  逐级追加 className() 并上溯 superClass() 的口径一致
+ *  （qstylesheetstyle.cpp:1550-1565 实读）⇒ XTableWidget/XHeaderView 的
+ *  **派生类**同样命中 `QHeaderView`。既有 X 类名命中路径不变：先按
+ *  vtable 名精确比较，不等才查本表（`XTableWidget::section` /
+ *  `XHeaderView::section` / `XTableCornerButton::section` 逐字节原样
+ *  命中）。 */
+static bool xsss_headerSectionAlias(const XObject* obj, const char* want)
+{
+    if (!obj || !want) return false;
+    if (XStrcasecmp(want, "QHeaderView") == 0)
+        return XObject_inherits(obj, "XHeaderView") ||
+               XObject_inherits(obj, "XTableWidget");
+    if (XStrcasecmp(want, "QTableCornerButton") == 0)
+        return XObject_inherits(obj, "XTableCornerButton");
+    return false;
+}
+
+/** @brief `::section` 后代链**祖先段**的受限元素名别名（不用于末段）。
+ *
+ *  Qt 的表头子控件类名只有 QHeaderView / QTableCornerButton；宿主表
+ *  类名 QTableWidget/QTableView 只可能出现在选择器的祖先段
+ *  （`QTableWidget QHeaderView::section`）。末段若也放行这两个名字，
+ *  `QTableView::section` 会被错误地命中到宿主表自绘的段上（Qt 的末段
+ *  node 是表头子控件，不是宿主表）⇒ 本函数只由
+ *  xsss_basicMatches 的祖先段专用参数调用。 */
+static bool xsss_headerAncestorAlias(const XObject* obj, const char* want)
+{
+    if (!obj || !want) return false;
+    if (XStrcasecmp(want, "QTableWidget") == 0)
+        return XObject_inherits(obj, "XTableWidget");
+    if (XStrcasecmp(want, "QTableView") == 0)
+        return XObject_inherits(obj, "XTableView");
+    return false;
+}
+
 /** @brief 由 XStyleState 位映射伪类位（用于规则匹配）。
  *
  *  逐位对标 Qt 6.8.3 qstylesheetstyle.cpp 的 pseudoClass(QStyle::State)：
@@ -1085,16 +1183,33 @@ static bool xsss_pseudoElementMatches(const XCssBasicSelector* last,
     return xsss_pseudoElemTextMatches(last->m_pseudoElement, want);
 }
 
-/** @brief 单段基础选择器匹配（元素名=类名、#id 列表、伪类、属性全列）。 */
+/** @brief 单段基础选择器匹配（元素名=类名、#id 列表、伪类、属性全列）。
+ *
+ *  @param allowHeaderAlias 末段表头 `::section` 查询放行受限元素名别名
+ *         （`QHeaderView`→XHeaderView/XTableWidget、
+ *         `QTableCornerButton`→XTableCornerButton，见
+ *         xsss_headerSectionAlias）。普通查询/控件级规则传 false。
+ *  @param allowHeaderAncestorAlias 同一 section 查询的**祖先段**放行
+ *         宿主表元素名别名（`QTableWidget`→XTableWidget、
+ *         `QTableView`→XTableView 含 XTableWidget 派生类，见
+ *         xsss_headerAncestorAlias）。末段传 false（Qt 的末段 node 是
+ *         表头子控件，不是宿主表）。 */
 static bool xsss_basicMatches(const XCssBasicSelector* sel,
-                              const XObject* obj, uint32_t statePseudos)
+                              const XObject* obj, uint32_t statePseudos,
+                              bool allowHeaderAlias,
+                              bool allowHeaderAncestorAlias)
 {
     const char* cls;
     if (!sel) return false;
     if (sel->m_elementName) {
         const char* want = XString_toUtf8(sel->m_elementName);
         cls = xsss_className(obj);
-        if (!cls || !want || XStrcasecmp(cls, want) != 0) return false;
+        if (!cls || !want) return false;
+        if (XStrcasecmp(cls, want) != 0 &&
+            !(allowHeaderAlias && xsss_headerSectionAlias(obj, want)) &&
+            !(allowHeaderAncestorAlias &&
+              xsss_headerAncestorAlias(obj, want)))
+            return false;
     }
     if (!xsss_idsMatch(sel, obj)) return false;
     if (sel->m_pseudoClasses &&
@@ -1116,6 +1231,18 @@ static bool xsss_basicMatches(const XCssBasicSelector* sel,
  *    '+'/'~' 永不命中，本库按兄弟导航线 API 提供真实实现——行为超出
  *    而非偏离 Qt，对齐 QCss 遍历意图）。
  *  pseudoElementWant 见 xsss_pseudoElementMatches（只约束末段）。
+ *  表头 `::section` 查询另放行受限元素名别名（QHeaderView /
+ *  QTableCornerButton，见 xsss_headerSectionAlias 与函数内
+ *  allowHeaderAlias 口径）。
+ *
+ *  `::section` 查询下宿主表（XTableWidget/XTableView）是「虚拟表头
+ *  子件」：Qt 里表头段由 QHeaderView 子控件绘制，其 parent 是宿主表
+ *  （qtableview.cpp:581-589、qheaderview.cpp:2958-2982）；本库宿主表
+ *  自绘表头没有真实子件，故末段命中宿主表后第一次向祖先段导航原地
+ *  停留（虚拟子件的 parent = 宿主表），后续再沿真实父链上溯——见
+ *  xsss_headerVirtualHost。该规则只影响 section 选择器链的祖先段
+ *  匹配；'+'/'~' 兄弟关系在虚拟节点上无真实兄弟，按未命中收口（与
+ *  Qt 的 previousSiblingNode 恒空桩同向，属受限范围）。
  *
  *  收集模式（collectMode，身份规则表填充专用）：末段伪类恒按
  *  XSSS_PSEUDOS_ANY（不裁剪只记录）且跳过伪元素判定——两个谓词延迟
@@ -1133,14 +1260,41 @@ static bool xsss_selectorMatchesImpl(const XCssSelector* sel,
     const XObject* cur;
     int i;
     bool match;
+    bool allowHeaderAlias;
+    bool virtualHeaderPending;
     if (!sel || sel->m_basicCount <= 0) return false;
     if (outLast)
         *outLast = &sel->m_basics[sel->m_basicCount - 1];
+    /* 受限表头元素名别名的放行开关（见 xsss_headerSectionAlias）：
+     * - 收集态：伪元素/伪类判定被延迟到查询期，故按**选择器自身末段**
+     *   伪元素判定——末段是 `::section` 的选择器才容许别名命中，登记
+     *   的 m_pseudoElem 仍是 "section"，普通查询（want==NULL）在查询期
+     *   过滤掉，不会把 `QHeaderView::section` 泄漏成控件级规则；
+     * - 查询态：按**本次请求的伪元素**判定；want 非 "section" 的查询
+     *   （子控件等其他伪元素）不放行。
+     * 两者对同一选择器等价：末段伪元素与 want 必须等值（
+     * xsss_pseudoElementMatches），故别名命中集合在收集/查询两态一致，
+     * 身份规则表的集合代数不变量（头文件结构注）不被破坏。 */
+    if (collectMode) {
+        allowHeaderAlias = xsss_pseudoElemTextMatches(
+            sel->m_basics[sel->m_basicCount - 1].m_pseudoElement,
+            "section");
+    } else {
+        allowHeaderAlias = pseudoElementWant != NULL &&
+                           XStrcasecmp(pseudoElementWant, "section") == 0;
+    }
+    /* 宿主表在 section 查询中是虚拟表头子件（见
+     * xsss_headerVirtualHost）：仅多段链且末段确实走表头别名路径时
+     * 启用，向祖先段导航的第一步原地停留。单段链无导航，不需要。 */
+    virtualHeaderPending = allowHeaderAlias && sel->m_basicCount > 1 &&
+                           xsss_headerVirtualHost(obj);
     if (sel->m_basicCount == 1) {
-        /* 单段链：relationToPrev==None，无导航。 */
+        /* 单段链：relationToPrev==None，无导航。末段别名只放行
+         * QHeaderView/QTableCornerButton（祖先宿主表别名不参与）。 */
         return xsss_basicMatches(&sel->m_basics[0], obj,
                                  collectMode ? XSSS_PSEUDOS_ANY
-                                             : statePseudos) &&
+                                             : statePseudos,
+                                 allowHeaderAlias, false) &&
                (collectMode ||
                 xsss_pseudoElementMatches(&sel->m_basics[0],
                                           pseudoElementWant));
@@ -1151,12 +1305,17 @@ static bool xsss_selectorMatchesImpl(const XCssSelector* sel,
     for (;;) {
         /* Qt：末段必须命中；其余段在 Ancestor/IndirectAdjacent 关系下
          * 失败可沿导航继续重试（段 i 与 i+1 的关系存于本库后段的
-         * m_relationToPrev）。 */
+         * m_relationToPrev）。末段只放行表头子控件别名；祖先段只放行
+         * 宿主表祖先别名（QTableWidget/QTableView），两者不混用。 */
         match = xsss_basicMatches(&sel->m_basics[i], cur,
                                   i == sel->m_basicCount - 1
                                       ? (collectMode ? XSSS_PSEUDOS_ANY
                                                      : statePseudos)
-                                      : XSSS_PSEUDOS_ANY);
+                                      : XSSS_PSEUDOS_ANY,
+                                  i == sel->m_basicCount - 1
+                                      ? allowHeaderAlias : false,
+                                  i == sel->m_basicCount - 1
+                                      ? false : allowHeaderAlias);
         if (match && i == sel->m_basicCount - 1 && !collectMode &&
             !xsss_pseudoElementMatches(&sel->m_basics[i],
                                        pseudoElementWant))
@@ -1178,8 +1337,21 @@ static bool xsss_selectorMatchesImpl(const XCssSelector* sel,
             --i;
         if (i < 0) break;
         /* 段 i 与段 i+1 的关系驱动导航（对标 sel.relationToNext 分派）。 */
-        if (sel->m_basics[i + 1].m_relationToPrev == XCssRelation_Ancestor ||
-            sel->m_basics[i + 1].m_relationToPrev == XCssRelation_Parent) {
+        if (virtualHeaderPending && i + 1 == sel->m_basicCount - 1) {
+            /* 虚拟表头子件的一次性自环：末段在宿主表上命中后，祖先段
+             * 应先在同一宿主表上匹配（Qt 的表头子件 parent 即宿主表，
+             * qtableview.cpp:581-589），随后才沿真实父链上溯。兄弟
+             * 关系在虚拟节点上没有真实前兄弟 ⇒ 直接未命中。 */
+            virtualHeaderPending = false;
+            if (sel->m_basics[i + 1].m_relationToPrev !=
+                    XCssRelation_Ancestor &&
+                sel->m_basics[i + 1].m_relationToPrev !=
+                    XCssRelation_Parent)
+                cur = NULL;
+        } else if (sel->m_basics[i + 1].m_relationToPrev ==
+                       XCssRelation_Ancestor ||
+                   sel->m_basics[i + 1].m_relationToPrev ==
+                       XCssRelation_Parent) {
             cur = (const XObject*)XObject_parent((XObject*)cur);
         } else if (sel->m_basics[i + 1].m_relationToPrev ==
                        XCssRelation_DirectAdjacent ||
@@ -3041,6 +3213,64 @@ static bool xsssHdr_drawSectionHeader(XStyleSheetStyle* self,
                                       const XStyleOption* option,
                                       XPainter* painter,
                                       const XWidget* widget);
+static bool xsssHdr_hasSectionRule(XStyleSheetStyle* self,
+                                   const XStyleOption* option,
+                                   const XWidget* widget,
+                                   const char* pseudoElement,
+                                   uint32_t extraPseudos);
+static uint32_t xsssHdr_optionPositionPseudos(const XStyleOption* option);
+
+/** @brief drawControl 通用块：控件级盒（文本/字体/装饰/盒模型 + 背景/
+ *         边框）并转发底层样式。
+ *
+ *  自 VXStyleSheetStyle_drawControl 原位抽出，供两处复用：
+ *  - 普通控件绘制路径（抽前行为逐字节不变）；
+ *  - CE_Header 补分派后「::section 规则没写背景/边框」时 Section 趟的
+ *    底层回退（与 XTableWidget 列头 Section 趟 false 回退同口径）。
+ *
+ *  option==NULL 时直达底层转发（与原实现一致）；对象切片根修
+ *  （XStyleOption_copyAny）与判空口径原样保留。 */
+static void xsss_drawControlGeneric(XStyleSheetStyle* self, int ce,
+                                    const XStyleOption* option,
+                                    XPainter* painter,
+                                    const XWidget* widget)
+{
+    XStyle* src = xsss_source(self);
+    XStyleOptionAny optAny;
+    XStyleOption* opt = &optAny.m_base;
+    if (!option) {
+        if (src && src != (XStyle*)self)
+            XStyle_drawControl_base(src, ce, option, painter, widget);
+        return;
+    }
+    {
+        XCssLengthContext ctx =
+            xsss_lengthContext(painter, &option->m_rect);
+        /* 〔2026-11-21 根修：对象切片〕原为 `opt = *option;`（基类 872 B
+         * 接派生选项 ⇒ 派生字段丢失、m_optionType 仍写派生类型 ⇒ 下游强转
+         * 越界读，ASan 实锤 xcs_drawHeader 读 928 B 越过 872 B 栈对象）。
+         * 改按类型整份拷贝；opt 指向联合体基类视图（同址，派生字段完整）。 */
+        XStyleOption_copyAny(&optAny, option);
+        xsss_applyTextColor(self, (const XObject*)widget, opt);
+        xsss_applyFont(self, (const XObject*)widget, opt, painter);
+        xsss_applyTextDecoration(self, (const XObject*)widget, opt, painter);
+        /* G4：text-transform（option->m_text 通道纯字符串变换，见
+         * xsss_applyTextTransform 注释的消费面与不接入面登记）。 */
+        xsss_applyTextTransform(self, (const XObject*)widget, opt);
+        xsss_applyBoxModel(self, (const XObject*)widget, opt, &ctx);
+        if (src && src != (XStyle*)self)
+            XStyle_drawControl_base(src, ce, opt, painter, widget);
+        {
+            XRect box = xsss_boxRect(self, (const XObject*)widget,
+                                     option->m_state, &option->m_rect,
+                                     &ctx);
+            xsss_applyBackground(self, (const XObject*)widget, option,
+                                 painter, &box);
+            xsss_drawBorder(self, (const XObject*)widget, option, painter,
+                            &box, &ctx);
+        }
+    }
+}
 
 static void VXStyleSheetStyle_drawControl(XStyle* self, int ce,
                                           const XStyleOption* option,
@@ -3048,15 +3278,11 @@ static void VXStyleSheetStyle_drawControl(XStyle* self, int ce,
                                           const XWidget* widget)
 {
     XStyleSheetStyle* ss = (XStyleSheetStyle*)self;
-    XStyle* src = xsss_source(ss);
-    /* 全类型联合缓冲：见下方「对象切片」根修说明（XStyleOptionAny）。 */
-    XStyleOptionAny optAny;
-    XStyleOption* opt = &optAny.m_base;
     /* 表头段：QSS `...::section` 规则优先（对标 Qt
      * QStyleSheetStyle::drawControl 的 CE_HeaderSection 分支，
      * qstylesheetstyle.cpp:4103-4120）。命中即由该分支自绘背景/四边
      * 边框，并由随后的 CE_HeaderLabel 趟绘制标签（含 font-weight 与
-     * padding），**不再**走下方控件级盒路径，也不落底层
+     * padding），**不再**走控件级盒路径，也不落底层
      * xcs_drawHeaderSection 的 Button 底+双线；无 :section 规则时返回
      * false，行为与修复前逐字节一致。
      *
@@ -3067,36 +3293,44 @@ static void VXStyleSheetStyle_drawControl(XStyle* self, int ce,
         if (xsssHdr_drawSectionHeader(ss, ce, option, painter, widget))
             return;
     }
-    if (option) {
-        XCssLengthContext ctx =
-            xsss_lengthContext(painter, &option->m_rect);
-        /* 〔2026-11-21 根修：对象切片〕原为 `opt = *option;`（基类 872 B
-         * 接派生选项 ⇒ 派生字段丢失、m_optionType 仍写派生类型 ⇒ 下游强转
-         * 越界读，ASan 实锤 xcs_drawHeader 读 928 B 越过 872 B 栈对象）。
-         * 改按类型整份拷贝；opt 指向联合体基类视图（同址，派生字段完整）。 */
-        XStyleOption_copyAny(&optAny, option);
-        xsss_applyTextColor(ss, (const XObject*)widget, opt);
-        xsss_applyFont(ss, (const XObject*)widget, opt, painter);
-        xsss_applyTextDecoration(ss, (const XObject*)widget, opt, painter);
-        /* G4：text-transform（option->m_text 通道纯字符串变换，见
-         * xsss_applyTextTransform 注释的消费面与不接入面登记）。 */
-        xsss_applyTextTransform(ss, (const XObject*)widget, opt);
-        xsss_applyBoxModel(ss, (const XObject*)widget, opt, &ctx);
-        if (src && src != self)
-            XStyle_drawControl_base(src, ce, opt, painter, widget);
-        {
-            XRect box = xsss_boxRect(ss, (const XObject*)widget,
-                                     option->m_state, &option->m_rect,
-                                     &ctx);
-            xsss_applyBackground(ss, (const XObject*)widget, option,
-                                 painter, &box);
-            xsss_drawBorder(ss, (const XObject*)widget, option, painter,
-                            &box, &ctx);
+    /* CE_Header 补分派（独立表头/角按钮的 `::section` 命中通道）：
+     * Qt 的 QCommonStyle::drawControl(CE_Header) 内部经 proxy() 分派为
+     * CE_HeaderSection → CE_HeaderLabel 两趟（qcommonstyle.cpp:2192-2208
+     * 实读），QSS 代理由此才看得到 `::section`。本库 XHeaderView
+     * （独立表头）与 XTableCornerButton（角按钮）只发单趟 CE_Header
+     * （XHeaderView.c VXHeaderView_paintSection / XTableView.c
+     * VXTableCornerButton_paintEvent 实读）⇒ 在此按 Qt 代理语义补两趟：
+     *  - 命中 `::section` 规则（含受限别名 `QHeaderView::section` /
+     *    `QTableCornerButton::section`，以及后代链
+     *    `QTableWidget QHeaderView::section`
+     *    / `QTableView QHeaderView::section`
+     *    / `QTableWidget > QHeaderView::section`，见
+     *    xsss_headerSectionAlias / xsss_headerAncestorAlias /
+     *    xsss_headerVirtualHost）时
+     *     Section/Label 趟都由 HDR 分支自绘并返回；
+     *  - Section 规则没写背景/边框（如仅 color/font）时 Section 趟回
+     *    控件级盒+底层（与 XTableWidget 两趟的 false 回退同口径），
+     *    Label 趟仍由 HDR 画（颜色/字体声明由它消费）；
+     *  - 无 `::section` 规则时**原单趟转发**（像素基线与修复前逐像素
+     *    一致：不进入本分支，直接走通用块）。 */
+    if (ce == XStyleCE_Header && option && widget) {
+        if (xsssHdr_hasSectionRule(ss, option, widget, "section",
+                                   xsssHdr_optionPositionPseudos(option))) {
+            if (!xsssHdr_drawSectionHeader(ss, XStyleCE_HeaderSection,
+                                           option, painter, widget)) {
+                XStyleOptionAny secAny;
+                XStyleOption* sec = &secAny.m_base;
+                XStyleOption_copyAny(&secAny, option);
+                sec->m_type = XStyleCE_HeaderSection;
+                xsss_drawControlGeneric(ss, XStyleCE_HeaderSection, sec,
+                                        painter, widget);
+            }
+            (void)xsssHdr_drawSectionHeader(ss, XStyleCE_HeaderLabel,
+                                            option, painter, widget);
+            return;
         }
-        return;
     }
-    if (src && src != self)
-        XStyle_drawControl_base(src, ce, option, painter, widget);
+    xsss_drawControlGeneric(ss, ce, option, painter, widget);
 }
 
 /* G2 新增区（文件尾锚点之间）子控件分派入口的前置声明（定义在尾部）。 */
@@ -4119,6 +4353,15 @@ static void xsss2_dispatchSubControls(XStyleSheetStyle* self, int cc,
  * 端起不到作用，列头只能是 XCommonStyle::xcs_drawHeaderSection 的
  * 「Button 底 + 双线边框」。
  *
+ * 〔2026-12-12 别名批〕上面「QHeaderView::section 起不到作用」的历史
+ * 叙述已被收敛（保留作根因记录）：受限元素名别名把 QHeaderView 映射
+ * 到 XTableWidget/XHeaderView、QTableCornerButton 映射到
+ * XTableCornerButton（只对 `::section` 查询生效，见
+ * xsss_headerSectionAlias），且 VXStyleSheetStyle_drawControl 在
+ * CE_Header 上按 Qt 的 proxy 语义补 Section/Label 两趟 ⇒ 独立表头
+ * XHeaderView 与角按钮（只发单趟 CE_Header 的两处）也吃得到
+ * `::section`。
+ *
  * 对齐 Qt 6.8.3（逐条）：
  *  - qstylesheetstyle.cpp:4103-4119 CE_HeaderSection 分支：
  *    `QRenderRule subRule = renderRule(w, opt, PseudoElement_HeaderViewSection)`，
@@ -4168,6 +4411,43 @@ static uint32_t xsssHdr_positionPseudoClass(int section, int count)
     if (first) return XSSS_PSEUDOCLASS_FIRST;
     if (last) return XSSS_PSEUDOCLASS_LAST;
     return XSSS_PSEUDOCLASS_MIDDLE;
+}
+
+/** @brief 由表头选项的 position 派生 `::section` 位置伪类位。
+ *
+ *  仅 `XStyleOptionType_Header` 读取 m_position；其它 CE_Header 调用方
+ *  （角按钮 XTableCornerButton）按 Qt QTableCornerButton::paintEvent 的
+ *  OnlyOneSection 处理（qtableview.cpp:568）。供 CE_Header→Section/Label
+ *  补分派的规则存在性判定（VXStyleSheetStyle_drawControl）与
+ *  xsssHdr_drawSectionHeader 共用，保证两处位置语义同源。 */
+static uint32_t xsssHdr_optionPositionPseudos(const XStyleOption* option)
+{
+    const XStyleOptionHeader* hdr = NULL;
+    int section = 0;
+    int count = 1;
+    if (option && option->m_optionType == XStyleOptionType_Header)
+        hdr = (const XStyleOptionHeader*)option;
+    if (hdr) {
+        switch (hdr->m_position) {
+        case XStyleOptionHeaderSectionPosition_OnlyOneSection:
+            count = 1;
+            section = 0;
+            break;
+        case XStyleOptionHeaderSectionPosition_Beginning:
+            count = 3;
+            section = 0;
+            break;
+        case XStyleOptionHeaderSectionPosition_End:
+            count = 3;
+            section = 2;
+            break;
+        default: /* Middle */
+            count = 3;
+            section = 1;
+            break;
+        }
+    }
+    return xsssHdr_positionPseudoClass(section, count);
 }
 
 /** @brief 表头段伪元素上下文下的声明值文本（**声明级**级联）。
@@ -4763,35 +5043,15 @@ static bool xsssHdr_drawSectionHeader(XStyleSheetStyle* self,
     XRect labelRect;
     uint32_t extraPseudos;
     uint32_t textColor = 0;
-    int section = 0;
-    int count = 1;
     int textW;
     int textH;
     if (!self || !option || !painter || !widget) return false;
     if (self->m_sheet.m_ruleCount == 0) return false;
     if (option->m_optionType == XStyleOptionType_Header)
         hdr = (const XStyleOptionHeader*)option;
-    if (hdr) {
-        switch (hdr->m_position) {
-        case XStyleOptionHeaderSectionPosition_OnlyOneSection:
-            count = 1;
-            section = 0;
-            break;
-        case XStyleOptionHeaderSectionPosition_Beginning:
-            count = 3;
-            section = 0;
-            break;
-        case XStyleOptionHeaderSectionPosition_End:
-            count = 3;
-            section = 2;
-            break;
-        default: /* Middle */
-            count = 3;
-            section = 1;
-            break;
-        }
-    }
-    extraPseudos = xsssHdr_positionPseudoClass(section, count);
+    /* 位置伪类位与 CE_Header→Section/Label 补分派的存在性判定同源
+     * （见 xsssHdr_optionPositionPseudos 注释）。 */
+    extraPseudos = xsssHdr_optionPositionPseudos(option);
     XStyleOption_copyAny(&optAny, option);
     if (ce == XStyleCE_HeaderSection) {
         /* 段 chrome：背景 + 四边边框。 */

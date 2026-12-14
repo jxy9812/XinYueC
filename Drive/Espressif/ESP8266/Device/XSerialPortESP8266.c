@@ -345,7 +345,7 @@ bool XDeviceSerialPort_platformEnumeratePorts(XDeviceSerialPortPortCollector col
 {
     XDeviceSerialPortPortInfo info;
     if (!collector) return false;
-    memset(&info, 0, sizeof(info));
+    XMemset(&info, 0, sizeof(info));
     info.m_portName = "UART0";
     info.m_description = "ESP8266 UART0 (GPIO1/GPIO3)";
     info.m_busy = false;

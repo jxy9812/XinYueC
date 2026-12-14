@@ -1,5 +1,6 @@
 ﻿#include "XString.h"
 #include "XVariant.h"
+#include "XMemory.h"
 #include "XVariantTypeOps.h"
 #include <stdio.h>
 #include <string.h>
@@ -123,7 +124,7 @@ XString* XString_create_copy(const XString* other)
     XString* str = (XString*)XMemory_malloc(sizeof(XString),
         XContainer_memory_type((const XContainer*)other));
     if (!str) return NULL;
-    memset(str, 0, sizeof(XString));
+    XMemset(str, 0, sizeof(XString));
 
     XClassCopy(str, other);
     Set_Class_IsHeap(str, true);
@@ -137,7 +138,7 @@ XString* XString_create_move(XString* other)
     XString* str = (XString*)XMemory_malloc(sizeof(XString),
         XContainer_memory_type((const XContainer*)other));
     if (!str) return NULL;
-    memset(str, 0, sizeof(XString));
+    XMemset(str, 0, sizeof(XString));
     XClassMove(str,other);
     Set_Class_IsHeap(str, true);
     return str;
@@ -343,7 +344,7 @@ XString* XString_create_with_length_gbk(const char* gbk_str, size_t len)
     if (!temp_gbk) {
         return NULL;
     }
-    memcpy(temp_gbk, gbk_str, len); // 复制指定长度的GBK数据
+    XMemcpy(temp_gbk, gbk_str, len); // 复制指定长度的GBK数据
     temp_gbk[len] = '\0'; // 添加空终止符，适配XChar_from_gbk的要求
 
     // 步骤2：计算转换所需的XChar数量（首次调用获取长度）
@@ -767,7 +768,7 @@ bool XString_append(XString* str, const XString* app_str)
     XChar* dest_data = XString_data(str) + current_size;
 
     // 复制数据
-    memcpy(dest_data, app_data, app_len * sizeof(XChar));
+    XMemcpy(dest_data, app_data, app_len * sizeof(XChar));
 
     // 更新长度和终止符
     XContainerSize(str) = new_size;
@@ -872,7 +873,7 @@ bool XString_assign(XString* str, const XString* ass_str)
 
     // 复制数据到目标字符串
     XChar* dest_data = XString_data(str);
-    memcpy(dest_data, ass_data, ass_len * sizeof(XChar));
+    XMemcpy(dest_data, ass_data, ass_len * sizeof(XChar));
 
     // 更新长度和终止符
     XContainerSize(str) = ass_len;
@@ -998,10 +999,10 @@ bool XString_prepend(XString* str, const XString* pre_str)
     const XChar* pre_data = XString_cdata(pre_str);
 
     // 移动原有数据，为前置内容腾出空间
-    memmove(data + pre_len, data, current_len * sizeof(XChar));
+    XMemmove(data + pre_len, data, current_len * sizeof(XChar));
 
     // 复制前置内容到开头
-    memcpy(data, pre_data, pre_len * sizeof(XChar));
+    XMemcpy(data, pre_data, pre_len * sizeof(XChar));
 
     // 更新长度和终止符
     XContainerSize(str) = new_len;
@@ -1057,11 +1058,11 @@ bool XString_insert(XString* str, size_t pos, const XString* in_str)
 
     // 移动原有数据，为插入内容腾出空间
     if (original_len > pos) {
-        memmove(data + pos + in_len, data + pos, (original_len - pos) * sizeof(XChar));
+        XMemmove(data + pos + in_len, data + pos, (original_len - pos) * sizeof(XChar));
     }
 
     // 复制插入内容到指定位置
-    memcpy(data + pos, in_data, in_len * sizeof(XChar));
+    XMemcpy(data + pos, in_data, in_len * sizeof(XChar));
 
     // 更新长度和终止符
     XContainerSize(str) = new_len;
@@ -1091,8 +1092,8 @@ bool XString_insert_utf8(XString* str, size_t pos, const char* utf8_str)
     XString_reserve(str, new_size);
     XChar* data = XString_data(str);
 
-    memmove(data + pos + insert_len, data + pos, (original_size - pos) * sizeof(XChar));
-    memcpy(data + pos, XString_cdata(insert_str), insert_len * sizeof(XChar));
+    XMemmove(data + pos + insert_len, data + pos, (original_size - pos) * sizeof(XChar));
+    XMemcpy(data + pos, XString_cdata(insert_str), insert_len * sizeof(XChar));
 
     XContainerSize(str) = new_size;
     XString_data(str)[new_size]=0;
@@ -1721,7 +1722,7 @@ bool XString_reserve(XString* str, size_t capacity)
         XSharedData* sd = XSharedData_create_ex(NULL, bytes, XContainer_memory(str));
         if (sd)
         {
-            memset(sd->data, 0, bytes);
+            XMemset(sd->data, 0, bytes);
             XContainerSetDataPtr(str, sd);
         }
         else
@@ -1740,11 +1741,11 @@ bool XString_reserve(XString* str, size_t capacity)
         // 拷贝现有数据（包含结束符）
         if (XString_cdata(str))
         {
-            memcpy(newShared->data, XString_cdata(str), (XString_length_base(str) + 1) * sizeof(XChar));
+            XMemcpy(newShared->data, XString_cdata(str), (XString_length_base(str) + 1) * sizeof(XChar));
         }
         else
         {
-            memset(newShared->data, 0, bytes);
+            XMemset(newShared->data, 0, bytes);
         }
 
         XSharedData_release((XSharedData*)XContainerDataPtr(str), XContainer_memory(str));
@@ -1988,9 +1989,9 @@ void XString_detach(XString* str)
 
     // 复制现有数据（包含终止符）
     if (curr_size > 0 && XString_cdata(str))
-        memcpy(newShared->data, XString_cdata(str), (curr_size + 1) * sizeof(XChar));
+        XMemcpy(newShared->data, XString_cdata(str), (curr_size + 1) * sizeof(XChar));
     else
-        memset(newShared->data, 0, bytes);
+        XMemset(newShared->data, 0, bytes);
 
     // 减少旧引用，设置新引用
     XSharedData_release((XSharedData*)XContainerDataPtr(str), XContainer_memory(str));
@@ -2154,9 +2155,9 @@ void XString_squeeze(XString* str)
     if (!newShared) return;
 
     if (XString_cdata(str) && len > 0) {
-        memcpy(newShared->data, XString_cdata(str), bytes);
+        XMemcpy(newShared->data, XString_cdata(str), bytes);
     } else {
-        memset(newShared->data, 0, bytes);
+        XMemset(newShared->data, 0, bytes);
     }
 
     XSharedData_release((XSharedData*)XContainerDataPtr(str), XContainer_memory(str));
@@ -2174,7 +2175,7 @@ bool XString_slice(XString* str, size_t pos)
     XString_detach(str);
     size_t new_len = len - pos;
     XChar* data = XString_data(str);
-    memmove(data, data + pos, new_len * sizeof(XChar));
+    XMemmove(data, data + pos, new_len * sizeof(XChar));
     XContainerSize(str) = new_len;
     data[new_len] = 0;
     XString_deinitCache(str);
@@ -2188,7 +2189,7 @@ bool XString_slice_2(XString* str, size_t pos, size_t n)
 
     XString_detach(str);
     XChar* data = XString_data(str);
-    memmove(data, data + pos, n * sizeof(XChar));
+    XMemmove(data, data + pos, n * sizeof(XChar));
     XContainerSize(str) = n;
     data[n] = 0;
     XString_deinitCache(str);
@@ -2296,7 +2297,7 @@ XString* XString_rightJustified(const XString* str, size_t width, XChar fill, bo
     for (size_t i = 0; i < prefix; i++) {
         data[i] = fill;
     }
-    memcpy(data + prefix, XString_cdata(str), len * sizeof(XChar));
+    XMemcpy(data + prefix, XString_cdata(str), len * sizeof(XChar));
     XContainerSize(result) = width;
     data[width] = 0;
     XString_deinitCache(result);
@@ -2425,7 +2426,7 @@ bool XString_setUnicode(XString* str, const XChar* unicode, size_t size)
     XString_reserve(str, size);
 
     XChar* data = XString_data(str);
-    memcpy(data, unicode, size * sizeof(XChar));
+    XMemcpy(data, unicode, size * sizeof(XChar));
     XContainerSize(str) = size;
     data[size] = 0;
     XString_deinitCache(str);
@@ -2894,18 +2895,18 @@ XString* XString_arg(const XString* str, const XString* a, int fieldWidth, XChar
         }
         if (escape != min_escape) {
             size_t endpos = (i == len) ? len : j;
-            if (endpos > text_start) { memcpy(dst + di, data + text_start, (endpos - text_start) * sizeof(XChar)); di += endpos - text_start; }
+            if (endpos > text_start) { XMemcpy(dst + di, data + text_start, (endpos - text_start) * sizeof(XChar)); di += endpos - text_start; }
             i = endpos;
             if (i == len) break;
         } else {
             // 拷贝占位符之前的文本
-            if (i > text_start) { memcpy(dst + di, data + text_start, (i - text_start) * sizeof(XChar)); di += i - text_start; }
+            if (i > text_start) { XMemcpy(dst + di, data + text_start, (i - text_start) * sizeof(XChar)); di += i - text_start; }
             // 左填充（fieldWidth>0 右对齐）
             if (fieldWidth > 0 && (size_t)abs_fw > a_len) {
                 size_t pad = (size_t)abs_fw - a_len;
                 for (size_t p = 0; p < pad; p++) dst[di++] = fillChar;
             }
-            if (a_len) { memcpy(dst + di, asrc, a_len * sizeof(XChar)); di += a_len; }
+            if (a_len) { XMemcpy(dst + di, asrc, a_len * sizeof(XChar)); di += a_len; }
             // 右填充（fieldWidth<0 左对齐）
             if (fieldWidth < 0 && (size_t)abs_fw > a_len) {
                 size_t pad = (size_t)abs_fw - a_len;
@@ -2914,7 +2915,7 @@ XString* XString_arg(const XString* str, const XString* a, int fieldWidth, XChar
             i = j;
             repl++;
             if (repl == occurrences) {
-                if (len > i) { memcpy(dst + di, data + i, (len - i) * sizeof(XChar)); di += len - i; }
+                if (len > i) { XMemcpy(dst + di, data + i, (len - i) * sizeof(XChar)); di += len - i; }
                 i = len;
                 break;
             }

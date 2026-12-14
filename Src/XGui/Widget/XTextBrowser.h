@@ -80,8 +80,9 @@ typedef struct XTextBrowser
     /* [内存治理 2026-10-11] 标志位字：4 个 bool 合并 1 字。 */
     uint32_t m_openLinks : 1;       /**< 链接可点击（默认 true）。 */
     uint32_t m_openExternalLinks : 1; /**< 外链自动打开开关（默认 false；对标 openExternalLinks）。 */
-    uint32_t m_backwardAvailable : 1; /**< 上次发射的后退可用状态（变化才发信号）。 */
-    uint32_t m_forwardAvailable : 1;  /**< 上次发射的前进可用状态（变化才发信号）。 */
+    uint32_t m_backwardAvailable : 1; /**< 最近一次后退可用状态记录（Qt 同值
+                                         导航也发信号；此字段仅记录不抑制）。 */
+    uint32_t m_forwardAvailable : 1;  /**< 最近一次前进可用状态记录（同上）。 */
     uint32_t m_textBrowserFlagsUnused : 28; /**< 保留位。 */
     /* [B7 尾部追加] 历史条目标题（与 m_history 平行的环形数组；对象拥有；
      * 与 m_historyTypes 同一下标映射）。标题在导航时取文档 DocumentTitle
@@ -137,8 +138,9 @@ const char* XTextBrowser_source(const XTextBrowser* self);
  * @details    委托基类 XTextEdit_setHtml：以渲染子集（b/i/u/s、
  *             font color/size、br、p align、a href，嵌套上限一层）
  *             解析并进入只读富文本预览；浏览器编辑器恒只读。链接悬停
- *             高亮/手型光标随预览绘制生效，点击发射 anchorClicked 并按
- *             openLinks/openExternalLinks 决定导航或外开。
+ *             高亮/手型光标随预览绘制生效，点击按 Qt activateAnchor 决策
+ *             （qtextbrowser.cpp:199-238）：外链交平台外开且不发
+ *             anchorClicked，本地 scheme 内链导航并发信号。
  * @param      self 目标控件指针；NULL 无操作。
  * @param      html UTF-8 HTML 文本；NULL 视为空串。
  * @return     无返回值。
@@ -308,9 +310,12 @@ bool XTextBrowser_isForwardAvailable(const XTextBrowser* self);
 
 /**
  * @brief      设置外部链接是否自动打开（对标 setOpenExternalLinks）。
- * @details    开启后外链交由桌面打开（XPlatformServices）而不只发
- *             anchorClicked；由链接点击路径（VX_browser_eventFilter）
- *             在按下命中锚点时消费。
+ * @details    开启后**外部**链接交由桌面打开（XPlatformServices）且不发
+ *             anchorClicked；scheme 为 file/qrc（Android 另含 assets）
+ *             或相对链接且 currentURL 相对时仍内部导航并发信号
+ *             （qtextbrowser.cpp:219-229）。链接点击的两条路径
+ *             （基类 linkActivated 转发与 VX_browser_eventFilter）共用同一
+ *             决策，命中锚点时消费。
  */
 void XTextBrowser_setOpenExternalLinks(XTextBrowser* self, bool open);
 /**
@@ -340,10 +345,14 @@ XStringList* XTextBrowser_searchPaths(const XTextBrowser* self);
 void* XTextBrowser_sourceChanged_signal(XTextBrowser* self, const char* url);
 /**
  * @brief      后退可用信号（真发射）。
+ * @details    对标 QTextBrowser：每次导航状态刷新都发，即使 available
+ *             与上次相同（qtextbrowser.cpp:840/925/948/1204 无 if 闸）。
  */
 void* XTextBrowser_backwardAvailable_signal(XTextBrowser* self, bool available);
 /**
  * @brief      前进可用信号（真发射）。
+ * @details    同 backwardAvailable：同值也发（qtextbrowser.cpp:
+ *             844/847/926/949/1203）。
  */
 void* XTextBrowser_forwardAvailable_signal(XTextBrowser* self, bool available);
 
@@ -360,10 +369,12 @@ void* XTextBrowser_forwardAvailable_signal(XTextBrowser* self, bool available);
 void* XTextBrowser_historyChanged_signal(XTextBrowser* self);
 
 /** @brief anchorClicked(const char*) 信号（对标 QTextBrowser::anchorClicked；
- *         载荷：链接 URL UTF-8）。真实发射点：只读富文本预览态下鼠标
- *         点击命中锚点（基类 linkActivated → xtb_linkActivatedForward
- *         转发），默认 openLinks 语义下同时以该 URL 触发 setSource 导航，
- *         openExternalLinks 开启时改交平台服务按桌面方式打开。 */
+ *         载荷：链接 URL UTF-8）。真实发射点：两条链接点击路径（基类
+ *         linkActivated → xtb_linkActivatedForward 转发、编辑器
+ *         VX_browser_eventFilter）共用的 xtb_activateAnchor。
+ *         !openLinks ⇒ 只发信号不导航；外链（openExternalLinks 开且
+ *         scheme 非 file/qrc）⇒ 交平台外开且**不发**本信号；其余 ⇒ 发
+ *         信号后按该 URL 触发 setSource 导航（qtextbrowser.cpp:199-238）。 */
 void* XTextBrowser_anchorClicked_signal(XTextBrowser* self, const char* url);
 
 /**

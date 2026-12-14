@@ -201,17 +201,24 @@ bool XSpinBoxTest_runAll(void)
     XAbstractSpinBox_interpretText(base);
     sb_expect(strcmp(sb_text(base), "42") == 0, "非法文本提交后恢复");
 
-    /* 6. CorrectToNearestValue：非法文本取最近合法值。 */
+    /* 6. CorrectToNearestValue：fixup 后仍不可接受则提交 clamp(0)
+     *    （Qt QAbstractSpinBoxPrivate::interpret 的
+     *    `v = variantBound(minimum, getZeroVariant()=0, maximum)`，
+     *    qabstractspinbox.cpp:1902-1905；"500" 可解析但越界，validate
+     *    判 Invalid（qspinbox.cpp:1122-1134）；"abc" 全非法（:1120-1121）；
+     *    QSpinBox::fixup 只去千分位、对二者皆 no-op（qspinbox.cpp:539-543）
+     *    -> 统一落 0，不钳解析值、不回退旧值。〔2026-12-10 订正：旧行为
+     *    "钳到 max / 回退旧值"与 Qt 相反，用例期望随实现一并订正〕）。 */
     XAbstractSpinBox_setCorrectionMode(
         base, (int)XAbstractSpinBoxCorrectionMode_CorrectToNearestValue);
     XLineEdit_setText(edit, "500");
     sb_expect(XSpinBox_value(spin) == 42, "越界文本编辑中保持原值");
     XAbstractSpinBox_interpretText(base);
-    sb_expect(XSpinBox_value(spin) == 100, "CorrectToNearestValue 钳位到 max");
-    sb_expect(strcmp(sb_text(base), "100") == 0, "最近合法值显示同步");
+    sb_expect(XSpinBox_value(spin) == 0, "CorrectToNearestValue 提交 clamp(0)");
+    sb_expect(strcmp(sb_text(base), "0") == 0, "clamp(0) 显示同步");
     XLineEdit_setText(edit, "abc");
     XAbstractSpinBox_interpretText(base);
-    sb_expect(XSpinBox_value(spin) == 100, "完全非法文本回退上次有效值");
+    sb_expect(XSpinBox_value(spin) == 0, "完全非法文本同样提交 clamp(0)");
     XAbstractSpinBox_setCorrectionMode(
         base, (int)XAbstractSpinBoxCorrectionMode_CorrectToPreviousValue);
     sb_expect(XAbstractSpinBox_correctionMode(base) ==

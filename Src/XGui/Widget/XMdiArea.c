@@ -14,6 +14,8 @@
 #include "XVarList.h"
 #include "XPainter.h"
 #include "XGuiConfig.h"
+#include "XMessageHandler.h" /* qWarning 等价：setActiveSubWindow 空表/非成员拒绝
+                                （qmdiarea.cpp:1813-1820）。 */
 
 #include "XAlgorithm.h"
 #include "XStringUtils.h"
@@ -61,12 +63,18 @@ void XMdiArea_arrangeIcons(XMdiArea* self);
  *         QMdiSubWindowPrivate::iconSize）。enterMinimized 在定义点之前用。 */
 static void xmdi_iconSize(const XMdiSubWindow* sw, XSize* out);
 
-/** @brief Tabbed→SubWindow 退出几何快照条目（实现文件内部；字段
+/** @brief Tabbed→SubWindow 退出快照条目（实现文件内部；字段
  *         m_tabbedRestore 的元素类型，P3-53）。 */
 typedef struct XmdiTabRestore
 {
     XMdiSubWindow* m_sw;   /**< 快照所属子窗口（借用）。 */
     XRect m_geom;          /**< 进 Tabbed 前的几何（视口局部坐标）。 */
+    bool m_visible;        /**< 进 Tabbed 前的显式可见位（!isHidden）。
+                            *   Qt 的 setViewMode 无 un-hide/show
+                            *   （qmdiarea.cpp:1523-1597 对可见性零操作）
+                            *   ⇒ 退出时只 show 入场可见者，显式隐藏过
+                            *   的子窗切回平铺后仍隐藏（矩阵 7030 行；
+                            *   旧实现无条件 show 全部隐藏子窗）。 */
 } XmdiTabRestore;
 
 /**
@@ -2555,7 +2563,6 @@ static void VX_mdiArea_paintEvent(XWidget* self, XEvent* event)
     XPoint offset;
     XRect rect;
     XRect line;
-    uint32_t base;
     uint32_t mid;
     XMdiArea* area = (XMdiArea*)self;
     int w;
@@ -2578,14 +2585,10 @@ static void VX_mdiArea_paintEvent(XWidget* self, XEvent* event)
         XPalette palette = XWidget_palette(self);
         XColor c;
         c = XPalette_color(&palette, XPaletteColorGroup_Current,
-                           XPaletteColorRole_Base);
-        base = XColor_rgba(&c);
-        c = XPalette_color(&palette, XPaletteColorGroup_Current,
                            XPaletteColorRole_Mid);
         mid = XColor_rgba(&c);
     }
 #else
-    base = 0xFFFFFFFFu;
     mid = 0xFF808080u;
 #endif /* XPALETTE_ON */
     /* 脏区∩控件矩形：事件矩形可能越出控件边界，先收进自身范围
@@ -2599,8 +2602,13 @@ static void VX_mdiArea_paintEvent(XWidget* self, XEvent* event)
      * 「painter.fillRect(exposedRect, d->background)」】背景三态：
      * ① setBackground_2 设了非 NoBrush 画刷 ⇒ 按刷填充（纯色/渐变经
      *    XBrush_applyToPainter + fillRect_2，对标 QBrush）；
-     * ② 便捷色 m_background 非 0 ⇒ 按该 ARGB 填充；
-     * ③ 都缺省 ⇒ 调色板 Base（既有口径）。 */
+     * ② 便捷色 m_background 非 0 ⇒ 按该 ARGB 填充（画刷契约兜底）；
+     * ③ NoBrush ⇒ **不填充**——Qt 的 fillRect(exposedRect, NoBrush
+     *    QBrush) 即无操作（qmdiarea.cpp:2674 只灌 d->background，无
+     *    Base 回落）。本实现此前的「回落调色板 Base」是行为差距（矩阵
+     *    7024 行）；缺省底色已由构造器给成调色板 Dark（见
+     *    XMdiArea_init），NoBrush 只在显式清背景后出现。底边框 Mid 线
+     *    与背景无关，照画。 */
     if (rect.width > 0 && rect.height > 0) {
         if (area && XBrush_style(&area->m_backgroundBrush) !=
                         XBrushStyle_NoBrush) {
@@ -2608,8 +2616,6 @@ static void VX_mdiArea_paintEvent(XWidget* self, XEvent* event)
             XPainter_fillRect_2(&painter, &rect);
         } else if (area && area->m_background != 0) {
             XPainter_fillRect(&painter, &rect, area->m_background);
-        } else {
-            XPainter_fillRect(&painter, &rect, base);
         }
     }
     /* 底边框线（同基类的 Mid 1px 线）：仅绘制落在脏区内的段落。 */
@@ -2655,6 +2661,37 @@ static void VX_mdiArea_deinit(XMdiArea* self)
     XClass_Deinit_Parent(XAbstractScrollArea, (XAbstractScrollArea*)self);
 }
 
+/** @brief 区域显示事件：把「当前子窗」置活动（对标 QMdiArea::showEvent
+ *         尾步 qmdiarea.cpp:2399-2401
+ *         `d->setChildActivationEnabled(true);
+ *         d->activateCurrentWindow();`）。
+ * @details addSubWindow **不激活**（qmdiarea.cpp:1944-1977 无
+ *          show/setActive），激活推迟到这里：activateCurrentWindow 取
+ *          currentSubWindow() 并 setActive(true)，激活链最终发
+ *          subWindowActivated（qmdiarea.cpp:711-712/1051）。
+ *          showEvent 时点的 Qt 语义：d->isActivated 此刻必为 false
+ *          （WindowActivate 事件在 show 之后才派发）⇒ currentSubWindow
+ *          恒走回退分支 `active ?: indicesToActivatedChildren 首项`
+ *          （qmdiarea.cpp:1769-1778）——故此处不经
+ *          XMdiArea_currentSubWindow 的 isActiveWindow 静态闸，直接按
+ *          showEvent 时点取值。m_active 已有时 setActiveSubWindow 同值
+ *          早退（Qt isActive 已置同款不重发）。 */
+static void VX_mdiArea_showEvent(XWidget* self, XEvent* event)
+{
+    XMdiArea* area = (XMdiArea*)self;
+    XMdiSubWindow* current;
+    if (!self || !event || XEvent_type(event) != XEVENT_TYPE_SHOW) return;
+    if (!area->m_subWindows) return;
+    current = area->m_active;
+    if (!current && area->m_activationHistory &&
+        XVector_size_base((const XContainer*)area->m_activationHistory) > 0) {
+        XMdiSubWindow* const* slot = (XMdiSubWindow* const*)XVector_at_base(
+            (const XVector*)area->m_activationHistory, 0);
+        if (slot) current = *slot;
+    }
+    if (current) XMdiArea_setActiveSubWindow(area, current);
+}
+
 /* SizeHint 族虚槽（`VX*` 槽体，对标 QMdiArea::sizeHint/minimumSizeHint
  * P3-51/52，业务定义在本文件尾部；按《api命名风格》*_base 契约：业务
  * 逻辑只放 `VX*` 槽体，对外唯一入口是分派
@@ -2668,6 +2705,9 @@ XVtable* XMdiArea_class_init(void)
     XVTABLE_INHERIT_XCLASS(XAbstractScrollArea);
     XVTABLE_OVERLOAD_DEFAULT(EXWidget_ResizeEvent, VX_mdiArea_resizeEvent);
     XVTABLE_OVERLOAD_DEFAULT(EXWidget_PaintEvent, VX_mdiArea_paintEvent);
+    /* 显示事件：激活推迟到区域 show（对标 qmdiarea.cpp:2399-2401；
+     * 覆写基类继承的 ShowEvent 槽位，无新增槽/布局变更）。 */
+    XVTABLE_OVERLOAD_DEFAULT(EXWidget_ShowEvent, VX_mdiArea_showEvent);
     XVTABLE_OVERLOAD_DEFAULT(EXWidget_SizeHint, VXmdiArea_sizeHint);
     XVTABLE_OVERLOAD_DEFAULT(EXWidget_MinimumSizeHint,
                              VXmdiArea_minimumSizeHint);
@@ -2691,8 +2731,30 @@ void XMdiArea_init(XMdiArea* self, XWidget* parent, XWidgetFlags flags)
     self->m_tabBar = NULL;       /* Tabbed 视图页签条：惰性装配（P3-53）。 */
     self->m_tabbedRestore = NULL; /* 退出几何快照：进 Tabbed 时创建。 */
     self->m_viewMode = (int)XMdiAreaViewMode_SubWindowView;
-    self->m_background = 0;
-    XBrush_init(&self->m_backgroundBrush); /* NoBrush（P3-54；copy/release 构造侧）。 */
+    /* 【对标 qmdiarea.cpp:1676-1680 构造器
+     * `setBackground(palette().brush(QPalette::Dark));`】缺省背景 =
+     * 调色板 Dark 纯色刷（便捷 ARGB 同步同值）。此前的 NoBrush/0
+     * 缺省是行为差距（矩阵 7024 行）：Qt 缺省即有底色；且 NoBrush 在
+     * Qt 绘制层是不落色（见 paintEvent），不是「回落 Base」。构造期
+     * 快照一次——Qt 的 background 属性存值，调色板后改不回填。 */
+#if XPALETTE_ON
+    {
+        XPalette palette = XWidget_palette((const XWidget*)self);
+        XColor dark = XPalette_color(&palette, XPaletteColorGroup_Current,
+                                     XPaletteColorRole_Dark);
+        self->m_background = XColor_rgba(&dark);
+        self->m_backgroundBrush =
+            XBrush_create_color(dark, XBrushStyle_SolidPattern);
+    }
+#else
+    /* 无调色板配置：落与 paintEvent 缺省同族的暗灰常量。 */
+    self->m_background = 0xFF646464u;
+    {
+        XColor dark = XColor_create_rgb(0x64, 0x64, 0x64, 0xFF);
+        self->m_backgroundBrush =
+            XBrush_create_color(dark, XBrushStyle_SolidPattern);
+    }
+#endif /* XPALETTE_ON */
     self->m_tabPosition = 0;
     self->m_tabShape = 0;
     self->m_tabsMovable = false;
@@ -2791,9 +2853,18 @@ XMdiSubWindow* XMdiArea_addSubWindow_2(XMdiArea* self, XWidget* widget,
         XWidget_move((XWidget*)sw, swx, swy);
     }
     XVector_push_back_1_base(self->m_subWindows, &sw);
+    /* 激活史登记（对标 appendChild 的
+     * indicesToActivatedChildren.prepend，qmdiarea.cpp:812）：只给
+     * currentSubWindow 提供回退候选，**不等于激活**。 */
     xmdi_historyAdd(self, sw);
-    XWidget_show((XWidget*)sw);
-    XMdiArea_setActiveSubWindow(self, sw);
+    /* 【对标 qmdiarea.cpp:1944-1977】addSubWindow **不 show、不激活、
+     * 不发 subWindowActivated**——Qt 的实现 appendChild（不 show）+
+     * 归还焦点即返回（qmdiarea.cpp:1964-1977）；Qt 官方惯例由调用方
+     * `addSubWindow(widget)->show()` 显式显隐（tst_qmdiarea.cpp:322/
+     * 1007 同款），激活推迟到区域 showEvent 的 activateCurrentWindow
+     * （qmdiarea.cpp:2399-2401，X 侧见 VX_mdiArea_showEvent）。旧实现
+     * 在此 show + setActive 是行为差距（矩阵 7022 行）：add 即出现
+     * 且取得激活、发信号。 */
     return sw;
 }
 
@@ -2929,6 +3000,22 @@ void XMdiArea_setActiveSubWindow(XMdiArea* self, XMdiSubWindow* window)
         xmdi_emitActivated(self, NULL);
         /* Tabbed 视图（P3-53）：失活后页签条下标回 -1 口径由 sync 收口。 */
         xmdi_tabBarSync(self);
+        return;
+    }
+    /* 对标 QMdiArea::setActiveSubWindow（qmdiarea.cpp:1813-1822）：
+     *   空工作区 → qWarning("... workspace is empty") + 拒绝；
+     *   非本区域子窗 → qWarning("... window is not inside workspace") + 拒绝。
+     *   两者都**零状态变化**（不激活、不发 aboutToActivate/activated、
+     *   不动激活历史）。旧实现不查成员，任意指针都会被激活并置顶。 */
+    if (!self->m_subWindows ||
+        XVector_size_base((const XContainer*)self->m_subWindows) == 0) {
+        XMessageHandler_dispatch(XMessageHandlerType_Warning,
+            "QMdiArea::setActiveSubWindow: workspace is empty");
+        return;
+    }
+    if (xmdi_subWindowIndex(self, window) < 0) {
+        XMessageHandler_dispatch(XMessageHandlerType_Warning,
+            "QMdiArea::setActiveSubWindow: window is not inside workspace");
         return;
     }
     if (self->m_active == window) return;
@@ -3290,10 +3377,11 @@ void XMdiArea_setViewMode(XMdiArea* self, XMdiAreaViewMode mode)
         return; /* 同值早退（Qt d->setViewMode 首判同款）。 */
     if (mode == XMdiAreaViewMode_TabbedView) {
         XMdiSubWindow* current = self->m_active;
-        /* 【P3-53 进 Tabbed】捕获当前几何：Tabbed 期间活动子窗被布局
-         * 成铺满视口（对标 Qt showMaximized），退出时按本快照回放
-         * （对标 Qt 切回子窗视图对最大化子窗 showNormal 的还原语义）。
-         * 之后加入的子窗无快照，退出时保持页签布局几何。 */
+        /* 【P3-53 进 Tabbed】捕获当前几何与显式可见位：Tabbed 期间活动
+         * 子窗被布局成铺满视口（对标 Qt showMaximized），退出时按本快照
+         * 回放几何、且只 show 入场可见者（对标 Qt setViewMode 对可见性
+         * 零操作，qmdiarea.cpp:1523-1597）。之后加入的子窗无快照，退出
+         * 时保持页签布局几何且不 show。 */
         int64_t i;
         int64_t n = self->m_subWindows
                         ? XVector_size_base(
@@ -3310,6 +3398,7 @@ void XMdiArea_setViewMode(XMdiArea* self, XMdiAreaViewMode mode)
             if (!sw) continue;
             entry.m_sw = sw;
             entry.m_geom = XWidget_geometry((XWidget*)sw);
+            entry.m_visible = !XWidget_isHidden((XWidget*)sw);
             if (self->m_tabbedRestore)
                 XVector_push_back_1_base(self->m_tabbedRestore, &entry);
         }
@@ -3334,9 +3423,11 @@ void XMdiArea_setViewMode(XMdiArea* self, XMdiAreaViewMode mode)
         return;
     }
     /* 【P3-53 切回 SubWindowView】撤页签条 + 还视口边距 + 回放快照 +
-     * 恢复全部子窗可见（页签视图期间隐藏的非活动窗回到平铺）。
-     * closeAll 留下的隐藏子窗同样被恢复——页签视图的隐藏由本机制
-     * 承担，平铺视图不存在「登记但隐藏」的常态。 */
+     * 恢复**入场可见**的子窗（页签视图期间被本机制隐藏的非活动窗回到
+     * 平铺）。显式隐藏过的子窗（含 closeAll、调用方 hide()）保持隐藏
+     * ——【对标 qmdiarea.cpp:1523-1597】Qt 的 setViewMode 两个分支对
+     * 子窗可见性零操作（无 show/un-hide），可见位只归调用方（矩阵
+     * 7030 行；旧实现无条件 show 全部隐藏子窗是行为差距）。 */
     self->m_viewMode = (int)mode;
     xmdi_tabBarSync(self);
     /* 对标 Qt 6.8.3 qmdiarea.cpp:1587-1591（SubWindowView 分支）：
@@ -3354,23 +3445,14 @@ void XMdiArea_setViewMode(XMdiArea* self, XMdiAreaViewMode mode)
         for (i = 0; i < rn; ++i) {
             XmdiTabRestore* e =
                 (XmdiTabRestore*)XVector_at_base(self->m_tabbedRestore, i);
-            if (e && e->m_sw && xmdi_subWindowIndex(self, e->m_sw) >= 0)
+            if (e && e->m_sw && xmdi_subWindowIndex(self, e->m_sw) >= 0) {
                 XWidget_setGeometryRect((XWidget*)e->m_sw, &e->m_geom);
+                /* 只 show 入场可见者：入场隐藏的（显式位）保持隐藏。 */
+                if (e->m_visible && XWidget_isHidden((XWidget*)e->m_sw))
+                    XWidget_show((XWidget*)e->m_sw);
+            }
         }
         XVector_clear_base((XContainer*)self->m_tabbedRestore);
-    }
-    {
-        int64_t i;
-        int64_t n = self->m_subWindows
-                        ? XVector_size_base(
-                              (const XContainer*)self->m_subWindows)
-                        : 0;
-        for (i = 0; i < n; ++i) {
-            XMdiSubWindow* sw = XVector_At_Base(self->m_subWindows, i,
-                                                XMdiSubWindow*);
-            if (sw && XWidget_isHidden((XWidget*)sw))
-                XWidget_show((XWidget*)sw);
-        }
     }
 }
 
@@ -3443,7 +3525,9 @@ void XMdiArea_setBackground(XMdiArea* self, uint32_t color)
      * 再写入新值（纯色刷无纹理条目，无需记账）。 */
     XBrush_deinit(&self->m_backgroundBrush);
     /* 【P3-54】便捷色与画刷保持单一事实源：非 0 色即纯色刷（绘制期
-     * 走刷路径）；0 = 未设（NoBrush，回退调色板 Base）。 */
+     * 走刷路径）；0 = NoBrush（绘制不落色——Qt fillRect(NoBrush) 无
+     * 操作，qmdiarea.cpp:2669-2675；构造缺省为调色板 Dark，见
+     * XMdiArea_init）。 */
     if (color != 0) {
         XColor c = XColor_create_rgb((int)((color >> 16) & 0xFFu),
                                      (int)((color >> 8) & 0xFFu),

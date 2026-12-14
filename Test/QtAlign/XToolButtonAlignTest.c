@@ -57,6 +57,9 @@
 #include "XMenu.h"
 #include "XVector.h" /* [2026-11-22 矩阵 2536] XWidget_actions 值拷贝遍历。 */
 #include "XFont.h"   /* QAction::font / QToolButton 字体镜像（qtoolbutton.cpp:952）。 */
+#include "XEvent.h"  /* showMenu 回归：Escape 键事件合成（XKeyEvent_init）。 */
+#include "XCoreApplication.h" /* showMenu 阻塞 exec 内的 Escape 直发。 */
+#include "XTimer.h"  /* showMenu 阻塞期关菜单的单次定时器。 */
 #if XTOOLBAR_ON
 #include "XToolBar.h" /* P0-64：工具栏内的构造缺省值断言。 */
 #endif
@@ -867,6 +870,108 @@ XQ_TEST(XToolButton, defaultActionFontMirror)
     XClassDelete((XClass*)withFont);
     XClassDelete((XClass*)noFont);
     XClassDelete((XClass*)host); /* button 随父释放。 */
+}
+
+/* ============ showMenu：禁用直调仍弹出（Qt 不判 isEnabled） ============ */
+
+static XMenu* g_xtbShowMenuProbe;
+static XToolButton* g_xtbShowMenuButton;
+static int g_xtbShowMenuSawPopup;
+static int g_xtbShowMenuSawDown;
+
+/** @brief exec 阻塞期内观测弹层/down，再投 Escape 关闭菜单。
+ *  @details showMenu 走阻塞 XMenu_exec_2（qtoolbutton.cpp:659-661
+ *           「does not return until the popup menu has been closed」）；
+ *           本槽由**周期**定时器在嵌套事件循环里反复触发：弹层尚未建立
+ *           （popup 前奏段可能的早拍）直接返回等下一拍；建立后先记录
+ *           「弹层已开且 down 已置位」，再合成 Escape（VXMenu_keyPressEvent
+ *           的 Escape 分支 → xmenu_close：清 m_popupActive +
+ *           aboutToHide→down 复位）。 */
+static void xtb_escapeShowMenuSlot(XObject* receiver, XVarList* args)
+{
+    XKeyEvent key;
+    (void)receiver;
+    (void)args;
+    if (!g_xtbShowMenuProbe) return;
+    /* 早拍守卫：popup 完成前 m_popupActive 仍为 false，此时投 Escape
+       无意义（且单次定时器会把唯一机会浪费掉）⇒ 等下一拍。 */
+    if (!g_xtbShowMenuProbe->m_popupActive)
+        return;
+    g_xtbShowMenuSawPopup = 1;
+    g_xtbShowMenuSawDown =
+        XAbstractButton_isDown((XAbstractButton*)g_xtbShowMenuButton) ? 1 : 0;
+    XKeyEvent_init(&key, XEVENT_TYPE_KEY_PRESS, XKey_Escape, 0);
+    XCoreApplication_sendEvent((XObject*)g_xtbShowMenuProbe, (XEvent*)&key);
+}
+
+/**
+ * @brief 禁用按钮编程直调 showMenu ⇒ 仍弹出（Qt 不判 isEnabled）。
+ * @details Qt QToolButton::showMenu（qtoolbutton.cpp:657-673）只判
+ *          `!d->hasMenu()`（复位 menuButtonDown 后返回）与 `d->menuButtonDown`
+ *          防重入——**不判 isEnabled**；禁用挡的是用户输入路径
+ *          （onButtonPressed 不发射），编程直调照常置 down + 弹出。
+ *          旧实现在 hasMenu 之后多一条 `if (!XWidget_isEnabled(self))
+ *          return;` ⇒ 本用例「弹层已开 + down 已置位」两条观测在旧实现下
+ *          恒为 0（showMenu 立即返回、定时器没机会跑）⇒ 必红。
+ *          关闭后 down 经 aboutToHide 复位链归位（同
+ *          XPushButton.showMenuOnDisabledButtonStillPops 的收尾口径）。
+ */
+XQ_TEST(XToolButton, showMenuOnDisabledButtonStillPops)
+{
+    XWidget* host = XWidget_create(NULL, 0);
+    XToolButton* button;
+    XMenu* menu;
+    XAction* act;
+    XTimer* timer;
+
+    XQ_REQUIRE(host != NULL);
+    button = XToolButton_create(host, 0);
+    XQ_REQUIRE(button != NULL);
+    menu = XMenu_create();
+    XQ_REQUIRE(menu != NULL);
+    act = XMenu_addAction_2(menu, "打开");
+    XQ_REQUIRE(act != NULL);
+    XToolButton_setMenu(button, menu);
+
+    XWidget_setEnabled((XWidget*)button, false);
+    XQ_CHECK(!XWidget_isEnabled((XWidget*)button));
+    XQ_CHECK(!XAbstractButton_isDown((XAbstractButton*)button));
+    XQ_CHECK(!menu->m_popupActive);
+
+    g_xtbShowMenuProbe = menu;
+    g_xtbShowMenuButton = button;
+    g_xtbShowMenuSawPopup = 0;
+    g_xtbShowMenuSawDown = 0;
+    timer = XTimer_create();
+    XQ_REQUIRE(timer != NULL);
+    /* 周期定时器（不是单次）：popup 前奏段的早拍直接跳过，
+       直到弹层建立后由同一槽投 Escape（见槽注释）。 */
+    XTimer_setSingleShot(timer, false);
+    XTimer_setAutoDelete(timer, false);
+    XTimer_setInterval(timer, 10);
+    XTimer_callOnTimeout1(timer, (XObject*)host, xtb_escapeShowMenuSlot,
+                          XConnectionType_Direct);
+    XTimer_start_base(timer);
+
+    /* 禁用 + 编程直调：阻塞到定时器投 Escape 关闭菜单。旧 isEnabled
+       早退时本调用立即返回、定时器不触发 ⇒ 下面两条观测为 0。 */
+    XToolButton_showMenu(button);
+
+    XQ_CHECK_MSG(g_xtbShowMenuSawPopup,
+                 "disabled button showMenu must pop the menu");
+    XQ_CHECK_MSG(g_xtbShowMenuSawDown,
+                 "showMenu must set down regardless of enabled");
+    XQ_CHECK_MSG(!menu->m_popupActive,
+                 "escape must close the menu (exec returned)");
+    XQ_CHECK_MSG(!XAbstractButton_isDown((XAbstractButton*)button),
+                 "aboutToHide must reset down");
+
+    g_xtbShowMenuProbe = NULL;
+    g_xtbShowMenuButton = NULL;
+    XTimer_stop_base(timer);
+    XClassDelete((XClass*)timer);
+    XClassDelete((XClass*)menu);
+    XClassDelete((XClass*)host);
 }
 
 #endif /* XGUI_ON && XWIDGET_ON && XABSTRACTBUTTON_ON && XTOOLBUTTON_ON */

@@ -34,7 +34,7 @@
 static XFd xprocesstest_open_file(const XString* path, int mode, int* error)
 {
     XDeviceOpenOptions options;
-    memset(&options, 0, sizeof(options));
+    XMemset(&options, 0, sizeof(options));
     options.m_openMode = mode;
     options.m_target = path;
     return XDevice_open(XDeviceType_File, &options, error);
@@ -72,7 +72,7 @@ static bool XProcessTest_workingDirectoryMatches(XByteArray* output,
     if (!output || !expected || expected[0] == '\0') return false;
     size = XByteArray_size_base(output);
     if (size == 0u || size >= sizeof(actual)) return false;
-    memcpy(actual, XByteArray_data(output), size);
+    XMemcpy(actual, XByteArray_data(output), size);
     actual[size] = '\0';
     while (size > 0u && (actual[size - 1u] == '\n' || actual[size - 1u] == '\r'))
         actual[--size] = '\0';
@@ -176,10 +176,10 @@ static bool XProcessTest_output(void)
     error = XProcess_readAllStandardError(process);
     XPTEST_CHECK(output && error &&
                      XByteArray_size_base(output) == 3 &&
-                     memcmp(XByteArray_data(output), "out", 3) == 0,
+                     XMemcmp(XByteArray_data(output), "out", 3) == 0,
                  "stdout content");
     XPTEST_CHECK(XByteArray_size_base(error) == 3 &&
-                     memcmp(XByteArray_data(error), "err", 3) == 0,
+                     XMemcmp(XByteArray_data(error), "err", 3) == 0,
                  "stderr content");
     XPTEST_CHECK(XProcess_exitCode(process) == 7 &&
                      XProcess_exitStatus(process) == XProcessExitStatus_NormalExit,
@@ -216,7 +216,7 @@ static bool XProcessTest_environmentAndWorkingDirectory(void)
     XPTEST_CHECK(XProcess_waitForFinished(process, 3000), "wait environment process");
     output = XProcess_readAllStandardOutput(process);
     XPTEST_CHECK(output && XByteArray_size_base(output) == 14 &&
-                 memcmp(XByteArray_data(output), "environment-ok", 14) == 0,
+                 XMemcmp(XByteArray_data(output), "environment-ok", 14) == 0,
                  "environment child value");
     XClassDelete(output);
     XClassDelete(process);
@@ -234,7 +234,7 @@ static bool XProcessTest_environmentAndWorkingDirectory(void)
     XPTEST_CHECK(XProcess_waitForFinished(process, 3000), "wait set environment process");
     output = XProcess_readAllStandardOutput(process);
     XPTEST_CHECK(output && XByteArray_size_base(output) == 15 &&
-                     memcmp(XByteArray_data(output), "set-environment", 15) == 0,
+                     XMemcmp(XByteArray_data(output), "set-environment", 15) == 0,
                  "set environment child value");
     XClassDelete(output);
     XClassDelete(environmentList);
@@ -273,7 +273,7 @@ static bool XProcessTest_restart(void)
     {
         XByteArray* output = XProcess_readAllStandardOutput(process);
         XPTEST_CHECK(output && XByteArray_size_base(output) == 6 &&
-                         memcmp(XByteArray_data(output), "reused", 6) == 0,
+                         XMemcmp(XByteArray_data(output), "reused", 6) == 0,
                      "open process output");
         XClassDelete(output);
     }
@@ -283,7 +283,7 @@ static bool XProcessTest_restart(void)
         XPTEST_CHECK(XProcess_waitForFinished(process, 3000), "restart process wait");
         output = XProcess_readAllStandardOutput(process);
         XPTEST_CHECK(output && XByteArray_size_base(output) == 6 &&
-                         memcmp(XByteArray_data(output), "reused", 6) == 0,
+                         XMemcmp(XByteArray_data(output), "reused", 6) == 0,
                      "restart process output");
         XClassDelete(output);
     }
@@ -313,7 +313,7 @@ static bool XProcessTest_stdin(void)
     XPTEST_CHECK(XProcess_waitForFinished(process, 3000), "wait cat");
     output = XProcess_readAllStandardOutput(process);
     XPTEST_CHECK(output && XByteArray_size_base(output) == sizeof(text) - 1 &&
-                     memcmp(XByteArray_data(output), text, sizeof(text) - 1) == 0,
+                     XMemcmp(XByteArray_data(output), text, sizeof(text) - 1) == 0,
                  "cat output");
     XClassDelete(output);
     XClassDelete(process);
@@ -387,7 +387,7 @@ static bool XProcessTest_largeStdin(void)
     if (!XProcess_waitForFinished(process, 10000)) goto cleanup;
     output = XProcess_readAllStandardOutput(process);
     result = output && XByteArray_size_base(output) == dataSize &&
-             memcmp(XByteArray_data(output), XByteArray_data(input), dataSize) == 0;
+             XMemcmp(XByteArray_data(output), XByteArray_data(input), dataSize) == 0;
 cleanup:
     if (output) XClassDelete(output);
     if (input) XClassDelete(input);
@@ -412,7 +412,7 @@ static bool XProcessTest_outputProcess(void)
     XPTEST_CHECK(XProcess_waitForFinished(sink, 3000), "wait pipe sink");
     output = XProcess_readAllStandardOutput(sink);
     XPTEST_CHECK(output && XByteArray_size_base(output) == 5 &&
-                     memcmp(XByteArray_data(output), "piped", 5) == 0,
+                     XMemcmp(XByteArray_data(output), "piped", 5) == 0,
                  "pipe output");
     XClassDelete(output);
     XClassDelete(source);
@@ -456,7 +456,7 @@ static bool XProcessTest_redirect(void)
     XPTEST_CHECK(fd != XFD_INVALID, "redirect open");
     n = XDeviceFile_read(fd, buffer, sizeof(buffer) - 1);
     XDeviceFile_close(fd);
-    XPTEST_CHECK(n == 10 && memcmp(buffer, "redirected", 10) == 0, "redirect content");
+    XPTEST_CHECK(n == 10 && XMemcmp(buffer, "redirected", 10) == 0, "redirect content");
     XClassDelete(process);
     XDeviceFile_removePermanent(path);
     XClassDelete(path);
@@ -510,7 +510,7 @@ static bool XProcessTest_unixParameters(void)
     XProcessUnixProcessParameters parameters;
     XProcess* process = XProcess_create();
     XByteArray* output;
-    memset(&parameters, 0, sizeof(parameters));
+    XMemset(&parameters, 0, sizeof(parameters));
     parameters.flags = XProcessUnixProcessFlag_IgnoreSigPipe |
                        XProcessUnixProcessFlag_CloseFileDescriptors;
     parameters.lowestFileDescriptorToClose = 3;
@@ -520,7 +520,7 @@ static bool XProcessTest_unixParameters(void)
     XPTEST_CHECK(XProcess_waitForFinished(process, 3000), "unix process parameters wait");
     output = XProcess_readAllStandardOutput(process);
     XPTEST_CHECK(output && XByteArray_size_base(output) == 8 &&
-                     memcmp(XByteArray_data(output), "survived", 8) == 0,
+                     XMemcmp(XByteArray_data(output), "survived", 8) == 0,
                  "ignore SIGPIPE parameter");
     XClassDelete(output);
     XClassDelete(process);
@@ -580,9 +580,9 @@ static bool XProcessTest_windowsRunAll(void)
             "echo out& echo err 1>&2& exit /b 7", XIODevice_ReadOnly,
             &output, &error)) goto cleanup_process;
     if (!output || !error || XByteArray_size_base(output) != 5 ||
-        memcmp(XByteArray_data(output), "out\r\n", 5) != 0 ||
+        XMemcmp(XByteArray_data(output), "out\r\n", 5) != 0 ||
         XByteArray_size_base(error) != 6 ||
-        memcmp(XByteArray_data(error), "err \r\n", 6) != 0 ||
+        XMemcmp(XByteArray_data(error), "err \r\n", 6) != 0 ||
         XProcess_exitCode(process) != 7) {
         if (output) XClassDelete(output);
         if (error) XClassDelete(error);
@@ -605,7 +605,7 @@ static bool XProcessTest_windowsRunAll(void)
     if (!XProcessTest_windowsCommand(process, "echo %XPROCESS_ENV_TEST%",
                                      XIODevice_ReadOnly, &output, NULL) ||
         !output || XByteArray_size_base(output) != 16 ||
-        memcmp(XByteArray_data(output), "environment-ok\r\n", 16) != 0) {
+        XMemcmp(XByteArray_data(output), "environment-ok\r\n", 16) != 0) {
         if (output) XClassDelete(output);
         goto cleanup_process;
     }
@@ -626,7 +626,7 @@ static bool XProcessTest_windowsRunAll(void)
         !XProcessTest_windowsCommand(process, "echo %XPROCESS_SET_ENV_TEST%",
                                      XIODevice_ReadOnly, &output, NULL) ||
         !output || XByteArray_size_base(output) != 17 ||
-        memcmp(XByteArray_data(output), "set-environment\r\n", 17) != 0) {
+        XMemcmp(XByteArray_data(output), "set-environment\r\n", 17) != 0) {
         if (output) XClassDelete(output);
         if (environmentList) XClassDelete(environmentList);
         goto cleanup_process;
@@ -662,7 +662,7 @@ static bool XProcessTest_windowsRunAll(void)
             goto cleanup_process;
         output = XProcess_readAllStandardOutput(process);
         if (!output || XByteArray_size_base(output) != 8 ||
-            memcmp(XByteArray_data(output), "reused\r\n", 8) != 0) {
+            XMemcmp(XByteArray_data(output), "reused\r\n", 8) != 0) {
             if (output) XClassDelete(output);
             goto cleanup_process;
         }
@@ -685,7 +685,7 @@ static bool XProcessTest_windowsRunAll(void)
     if (!XProcess_waitForFinished(process, 3000)) goto cleanup_process;
     output = XProcess_readAllStandardOutput(process);
     if (!output || XByteArray_size_base(output) != 12 ||
-        memcmp(XByteArray_data(output), "stdin-data\r\n", 12) != 0) {
+        XMemcmp(XByteArray_data(output), "stdin-data\r\n", 12) != 0) {
         if (output) XClassDelete(output);
         goto cleanup_process;
     }
@@ -720,7 +720,7 @@ static bool XProcessTest_windowsRunAll(void)
         }
         output = XProcess_readAllStandardOutput(sink);
         if (!output || XByteArray_size_base(output) != 9 ||
-            memcmp(XByteArray_data(output), "piped\r\n\r\n", 9) != 0) {
+            XMemcmp(XByteArray_data(output), "piped\r\n\r\n", 9) != 0) {
             if (output) XClassDelete(output);
             XClassDelete(source);
             XClassDelete(sink);
@@ -749,7 +749,7 @@ static bool XProcessTest_windowsRunAll(void)
     fd = xprocesstest_open_file(redirectPath, XDeviceFile_ReadOnly, &fdError);
     fileSize = fd == XFD_INVALID ? -1 : XDeviceFile_read(fd, fileData, sizeof(fileData) - 1);
     if (fd != XFD_INVALID) XDeviceFile_close(fd);
-    if (fileSize != 12 || memcmp(fileData, "redirected\r\n", 12) != 0)
+    if (fileSize != 12 || XMemcmp(fileData, "redirected\r\n", 12) != 0)
         goto cleanup_redirect;
     XDeviceFile_removePermanent(redirectPath);
     XClassDelete(redirectPath);
@@ -816,7 +816,7 @@ bool XProcessTest_runAll(void)
     {
         XProcess* process = XProcess_create();
         XProcessUnixProcessParameters parameters;
-        memset(&parameters, 0, sizeof(parameters));
+        XMemset(&parameters, 0, sizeof(parameters));
         if (!process) return false;
 #if !XPROCESS_REDIRECT_ON
         if (XProcess_setStandardInputFile_utf8(process, "disabled-input")) {

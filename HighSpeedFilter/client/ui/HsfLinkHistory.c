@@ -8,6 +8,7 @@
  *             _server_row_texts 逐项对应（列序/格式/异常判据）。
  */
 #include "HsfLinkHistory.h"
+#include "XMemory.h"
 
 /* 线上列数（HSF_HISTORY_WIRE_COLS）在这里，与两端服务端共用一处定义。 */
 #include "XhsfLinkProto.h"
@@ -135,7 +136,7 @@ bool HsfHistoryPage_parse(const uint8_t* data, uint32_t len,
     /* [m_seq 跨解析保留] 本函数整结构清零重填，序号必须单独拎出来
      * 递增（否则永远停在 1，"等下一跳应答"的导出流程会永远等不到）。 */
     seq = out->m_seq;
-    memset(out, 0, sizeof(*out));
+    XMemset(out, 0, sizeof(*out));
     out->m_seq = seq;
     doc = XBsonDocument_create();
     if (!doc) return false;

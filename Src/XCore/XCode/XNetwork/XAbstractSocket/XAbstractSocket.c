@@ -46,6 +46,65 @@ static XFd socketDeviceFd(const XAbstractSocket* socket)
     return socket ? socket->m_deviceFd : XFD_INVALID;
 }
 
+/* =========================================================================
+ * 私有数据（PIMPL）：引擎批搬运游标
+ * =========================================================================
+ * [2026-12-13] 这些字段**不放公共结构体**：本仓 ninja 没有头文件依赖，
+ * 给 XAbstractSocket 加字段会让未重编的 TU 继续用旧 sizeof 分配（XTcpSocket/
+ * XUdpSocket 按值内嵌）⇒ XAbstractSocket_init 越界写 ⇒ 堆损坏（AGENTS 2026-11-14
+ * 实锅同款）。放 d_ptr 指向的堆块里，结构体布局与改动前逐字节一致，增删
+ * 本组状态不再要求全量重编。
+ * 语义：drainOffset=当前平台批次已搬进读环的字节数；drainBatch=该游标所属
+ * 批次长度（识别新批次）；drainPending=本批未搬完（禁止 ContinueRead，
+ * 否则平台展示槽被下一批覆写）。d_ptr 为 NULL（分配失败/极端环境）时退化为
+ * 「无游标」= 只要 reserve 成功就整段搬完并 ContinueRead。
+ */
+struct XAbstractSocketPrivate {
+    size_t drainOffset;
+    size_t drainBatch;
+    bool drainPending;
+    /* [2026-12-13] 本批已由 **非事件路径**（readData）完整搬进读环，但对应的
+     * SOCK_ACT 事件还没送达（ContinueRead 被驱动器的在飞读守卫挡回、平台
+     * finishedBytes 未清零）。迟到的事件**不能再搬第二遍**——重复整批会让
+     * 接收端文件 DATA 偏移错位 → 协议违例/会话复位。事件路径看到本标志且
+     * 批长一致时只补收尾（重挂读），清标志后不再搬。 */
+    bool drainDone;
+};
+
+static struct XAbstractSocketPrivate* socketPriv(const XAbstractSocket* socket)
+{
+    return socket ? socket->d_ptr : NULL;
+}
+
+static size_t socketDrainOffset(const XAbstractSocket* socket)
+{
+    const struct XAbstractSocketPrivate* p = socketPriv(socket);
+    return p ? p->drainOffset : 0;
+}
+
+static size_t socketDrainBatch(const XAbstractSocket* socket)
+{
+    const struct XAbstractSocketPrivate* p = socketPriv(socket);
+    return p ? p->drainBatch : 0;
+}
+
+static bool socketDrainPending(const XAbstractSocket* socket)
+{
+    const struct XAbstractSocketPrivate* p = socketPriv(socket);
+    return p ? p->drainPending : false;
+}
+
+static void socketDrainReset(XAbstractSocket* socket)
+{
+    struct XAbstractSocketPrivate* p = socketPriv(socket);
+    if (!p)
+        return;
+    p->drainBatch = 0;
+    p->drainOffset = 0;
+    p->drainPending = false;
+    p->drainDone = false;
+}
+
 static bool socketGetBoolProperty(const XAbstractSocket* socket, XDeviceProperty property, bool* value)
 {
     XVariant result;
@@ -58,7 +117,7 @@ static bool socketGetBoolProperty(const XAbstractSocket* socket, XDeviceProperty
      * 为栈残影——armel Release(-O3) 热栈槽残留陈旧非空指针, init 内直接
      * XFree_System(垃圾指针) → glibc "free(): invalid pointer" 启动即崩
      * (Debug 栈区恰逢全零故不现形; 真机复验: 5 处补 memset 后干净监听)。 */
-    memset(&result, 0, sizeof(result));
+    XMemset(&result, 0, sizeof(result));
     XVariant_init(&result, NULL, 0, XVariantType_NULL);
     if (!XDevice_getProperty(socketDeviceFd(socket), property, &result)) {
         XVariant_setValue_null(&result);
@@ -73,7 +132,7 @@ static bool socketGetSizeProperty(const XAbstractSocket* socket, XDeviceProperty
 {
     XVariant result;
     if (!socket || !value || socketDeviceFd(socket) == XFD_INVALID) return false;
-    memset(&result, 0, sizeof(result)); /* fix(r7crash): 见 socketGetBoolProperty 真机修复注。 */
+    XMemset(&result, 0, sizeof(result)); /* fix(r7crash): 见 socketGetBoolProperty 真机修复注。 */
     XVariant_init(&result, NULL, 0, XVariantType_NULL);
     if (!XDevice_getProperty(socketDeviceFd(socket), property, &result)) {
         XVariant_setValue_null(&result);
@@ -165,8 +224,15 @@ static int64_t socketEngineBytesAvailable(const XAbstractSocket* self)
         socketGetSizeProperty(self, (XDeviceProperty)XDeviceNetworkProperty_ReadFinishedBytes,
                               &finished)) {
         /* 0 = 平台已释放展示槽；等于已消费字节数 = 已搬过的旧批次。 */
-        if (finished != 0 && (int64_t)finished != self->m_engineConsumedBytes)
-            total += (int64_t)finished;
+        if (finished != 0 && (int64_t)finished != self->m_engineConsumedBytes) {
+            int64_t extra = (int64_t)finished;
+            /* [2026-12-13] 批次搬运中断（读环扩容失败）时，前缀已进读环：
+             * 平台侧待搬只剩 finished - 已搬偏移，不能再把前缀重复计入。 */
+            if (socketDrainPending(self) && finished == socketDrainBatch(self))
+                extra -= (int64_t)socketDrainOffset(self);
+            if (extra > 0)
+                total += extra;
+        }
     }
     /* ② 内核待读（§B15 FIONREAD 口径；后端不支持时属性查询失败 ⇒ 0）。 */
     if (socketGetSizeProperty(self, (XDeviceProperty)XDeviceNetworkProperty_PendingReadBytes,
@@ -176,42 +242,55 @@ static int64_t socketEngineBytesAvailable(const XAbstractSocket* self)
 }
 
 /**
- * @brief 把平台侧已收妥的一批数据搬进当前读通道的读环（引擎 → 读缓冲）。
- * @details 对应 Qt 引擎读缓冲的「内核 → QIODevice 读缓冲」那一步。readData
- *          与 SOCK_ACT 处理器共用本函数，保证 `bytesAvailable()` 报告的
- *          待读字节**真的能被 read 取到**（否则会出现「bytesAvailable>0 但
- *          read 返回 0」的伪可读）。
- * @param self 套接字。
- * @param fromEvent true 表示调用方是 SOCK_ACT 读完成处理器——此刻平台刚
- *        投递新批次，`ReadFinishedBytes` 必是本批大小，不做「旧批次」判定。
- * @return 搬入读环的字节数；无待搬数据、背压中或分配失败返回 0。
- * @note 写环只可能因内存不足部分写入（XRingBuffer_write 返回 < 请求），
- *       此时余下字节丢弃——与事件处理器原实现同口径；`ContinueRead` 只在
- *       整批处理完后调用（释放平台展示槽并重挂下一次读）。
+ * @brief [test-only] 消费一次性读侧故障注入 XNET_TEST_DRAIN_FAIL_ONCE。
+ * @details 质量门禁用它确定性命中「平台批次未搬完 → 保留断点（不
+ *          ContinueRead）→ readyRead 重试从断点续搬」路径。不设该环境
+ *          变量时对产品零影响（XLinkQualityTest §5.6）。
  */
-static int64_t socketDrainEngineReadBuffer(XAbstractSocket* self, bool fromEvent)
+static bool socketTestConsumeDrainFailOnce(void)
 {
-    size_t bytesTransferred = 0;
-    size_t afterContinue = 0;
-    size_t written;
-    const char* readBuf;
-    int channel;
-    struct XRingBuffer* rb;
+#if defined(_WIN32) || defined(__linux__) || defined(__APPLE__)
+    const char* v = getenv("XNET_TEST_DRAIN_FAIL_ONCE");
+    if (!v || v[0] == '\0')
+        return false;
+#if defined(_WIN32)
+    (void)_putenv_s("XNET_TEST_DRAIN_FAIL_ONCE", "");
+#else
+    (void)unsetenv("XNET_TEST_DRAIN_FAIL_ONCE");
+#endif
+    return true;
+#else
+    /* 无 POSIX 环境变量的嵌入式平台：不提供注入（产品路径零影响）。 */
+    return false;
+#endif
+}
 
-    if (!self || !self->base.m_d) return 0;
-    if (self->readPaused) return 0;   /* 该批已在读环里，见 socketEngineBytesAvailable 注 */
-    if (self->m_engineCountSticky && !fromEvent) return 0;
-    if (!socketGetSizeProperty(self, (XDeviceProperty)XDeviceNetworkProperty_ReadFinishedBytes,
-                               &bytesTransferred) || bytesTransferred == 0)
-        return 0;
-    if (!fromEvent && (int64_t)bytesTransferred == self->m_engineConsumedBytes)
-        return 0;                     /* 已搬过的旧批次（后端不清零），不再重复搬 */
-    readBuf = socketReadBuffer(self);
-    channel = XIODevice_currentReadChannel((XIODevice*)self);
-    rb = XIODevicePrivate_getOrCreateReadBuffer(self->base.m_d, channel);
-    if (!rb || !readBuf) return 0;
-    written = XRingBuffer_write(rb, readBuf, bytesTransferred);
-    if (written == 0) return 0;       /* 分配失败：平台缓冲原样保留，下次再搬 */
+/**
+ * @brief 一批数据已在读环后的统一收尾（背压判定 / 重挂读 / 后端清零探测）。
+ * @param self 套接字。
+ * @param bytesTransferred 刚搬完的平台批次长度。
+ * @param fromEvent true=本次由 SOCK_ACT 读完成事件驱动。
+ * @return bytesTransferred（供事件处理器判断本批有新数据可分发给应用）。
+ * @note 同时维护「迟到事件防重搬」标记：只有**非事件路径**（readData）且
+ *       ContinueRead 被驱动器在飞读守卫挡回（probe 看到 finishedBytes 未清零、
+ *       且此前不是已知 sticky 后端）时，才标记本批已搬完（drainDone=true）；
+ *       事件路径/清零后端一律清标记。这样既不会把迟到事件重搬第二遍，也
+ *       不会把「新到的同长批次」误当已搬完而漏搬。
+ */
+static int64_t socketDrainFinish(XAbstractSocket* self, size_t bytesTransferred,
+                                 bool fromEvent)
+{
+    size_t afterContinue = 0;
+    bool wasSticky;
+    struct XAbstractSocketPrivate* dp;
+
+    if (!self) return 0;
+    dp = self->d_ptr;
+    wasSticky = self->m_engineCountSticky;
+    if (dp) {
+        dp->drainOffset = 0;
+        dp->drainPending = false;
+    }
     self->m_engineConsumedBytes = (int64_t)bytesTransferred;
     /* 数据已在读环：按 setReadBufferSize 的背压语义决定是否重挂读
      * （qabstractsocket.cpp:616-622）。上限判断用**非虚**的基类
@@ -225,12 +304,160 @@ static int64_t socketDrainEngineReadBuffer(XAbstractSocket* self, bool fromEvent
          * （POSIX / IOCP），下一批即使与上一批等长也能识别；不清零的
          * 后端（win32-select）标记为 sticky，读环之外不再叠加待读字节。 */
         if (socketGetSizeProperty(self, (XDeviceProperty)XDeviceNetworkProperty_ReadFinishedBytes,
-                                  &afterContinue) && afterContinue == 0)
+                                  &afterContinue) && afterContinue == 0) {
             self->m_engineConsumedBytes = 0;
-        else
+            /* 清零后端不存在 sticky 语义；若曾在「ContinueRead 被在飞读守卫
+             * 挡回」的提前搬运里被误判为 sticky（probe 看到未清零的旧值），
+             * 这里复位，避免此后 readData 永远不再搬平台批次。 */
+            self->m_engineCountSticky = false;
+        } else {
             self->m_engineCountSticky = true;
+        }
     }
-    return (int64_t)written;
+    /* 迟到事件防重搬标记（见 @note）：仅「非事件路径 + ContinueRead 被在飞
+     * 读挡回 + 此前不是已知 sticky 后端」才成立。事件路径一律清标记。 */
+    if (dp) {
+        dp->drainDone = (!fromEvent && !wasSticky && afterContinue != 0);
+    }
+    return (int64_t)bytesTransferred;
+}
+
+/**
+ * @brief 把平台侧已收妥的一批数据搬进当前读通道的读环（引擎 → 读缓冲）。
+ * @details 对应 Qt 引擎读缓冲的「内核 → QIODevice 读缓冲」那一步。readData
+ *          与 SOCK_ACT 处理器共用本函数，保证 `bytesAvailable()` 报告的
+ *          待读字节**真的能被 read 取到**（否则会出现「bytesAvailable>0 但
+ *          read 返回 0」的伪可读）。
+ * @param self 套接字。
+ * @param fromEvent true 表示调用方是 SOCK_ACT 读完成处理器——此刻平台刚
+ *        投递新批次，`ReadFinishedBytes` 必是本批大小，不做「旧批次」判定。
+ * @return 本次真正搬入读环的字节数；无待搬数据、背压中或分配失败返回 0。
+ * @note 读环扩容可能失败：此时**一个字节都不写**、保留平台缓冲（fail-closed），
+ *       分批断点记在 PIMPL 的 drainOffset，下次从断点续搬；`ContinueRead` 只在
+ *       整批搬完后调用（释放平台展示槽并重挂下一次读），顺序不变、不重不丢。
+ */
+static int64_t socketDrainEngineReadBuffer(XAbstractSocket* self, bool fromEvent)
+{
+    size_t bytesTransferred = 0;
+    size_t need;
+    size_t written = 0;
+    size_t offset;
+    const char* readBuf;
+    int channel;
+    struct XRingBuffer* rb;
+    struct XAbstractSocketPrivate* dp;
+
+    if (!self || !self->base.m_d) return 0;
+    dp = self->d_ptr;
+    if (self->readPaused) return 0;   /* 该批已在读环里，见 socketEngineBytesAvailable 注 */
+    if (self->m_engineCountSticky && !fromEvent
+        && !(dp && dp->drainPending)) {
+        /* [2026-12-13 评审 6 轮·恢复路径可达性] 「旧批次」判定不是「什么都
+         * 不做」的许可：驱动侧 ContinueRead 幂等（真在飞/真空闲直接返回），
+         * 且能把「完成已落上下文、事件却被调度层丢弃」的停摆经计时看门狗
+         * 重投事件（见 XDeviceNetwork_posix.c 的 socketContinueRead）。
+         * 旧实现在这里直接返回 0 ⇒ 应用每次读空（readData 走本函数的
+         * sticky 分支）都不再调 ContinueRead ⇒ 恢复永不触发 ⇒ sticky 把
+         * 读链锁死到会话静默超时（门禁实测：rx 停在最初几帧、tx 全受理、
+         * protoErr=0，随后 session gone）。 */
+        socketControlNoArgs(self, XDeviceNetworkCommand_ContinueRead);
+        return 0;
+    }
+    if (!socketGetSizeProperty(self, (XDeviceProperty)XDeviceNetworkProperty_ReadFinishedBytes,
+                               &bytesTransferred) || bytesTransferred == 0) {
+        /* [2026-12-13 读链防断·评审 3 轮] 没有可搬的完成包时也确保读链上
+         * 仍有在飞 RECV。驱动侧的 socketContinueRead 是幂等的（已有在飞读
+         * 直接返回），所以这里无条件续挂不会双 RECV；但一旦某次漏挂（事件
+         * 丢失/时序错位），没有本行就永远不会再有读完成 → 发送端窗口填满、
+         * 双方空转到 idle timeout（门禁实测 tx 已全部受理、rx 只有最初几帧，
+         * session/protoErr 均正常）。
+         * [2026-12-13 评审 4 轮] 但「本批未搬完」（drainPending）时绝不能
+         * 续挂：平台展示槽会被下一批覆写，余量丢失；由 drain 完成后自行
+         * 重挂（同其它 ContinueRead 点）。 */
+        if (!socketDrainPending(self))
+            socketControlNoArgs(self, XDeviceNetworkCommand_ContinueRead);
+        return 0;
+    }
+    /* [test-only 2026-12-13] 一次性注入「读环扩容失败」：本批第一次搬运
+     * fail-closed（不写读环、保留平台批次、禁止 ContinueRead）。此后由
+     * readyRead 触发的读路径重试 drain，必须能从中断点续搬且逐字节一致。 */
+    if (socketTestConsumeDrainFailOnce()) {
+        if (dp) {
+            dp->drainBatch = bytesTransferred;
+            dp->drainOffset = 0;
+            dp->drainPending = true;
+            dp->drainDone = false;
+        }
+        self->m_engineConsumedBytes = 0;
+        return 0;
+    }
+    /* [2026-12-13 迟到事件防重搬] 本批已由非事件路径（readData）提前完整
+     * 搬入读环、但对应 SOCK_ACT 尚未送达（ContinueRead 当时被驱动器的在飞
+     * 读守卫挡回 ⇒ 平台 finishedBytes 未清零、consumed 仍==批长）。迟到的
+     * 事件**绝不能再写第二遍**：重复整批会让接收端文件 DATA 偏移错位/协议
+     * 违例（服务端定时器 pump 与 socket 完成同批投递时最容易命中）。 */
+    if (dp && dp->drainDone && dp->drainBatch == bytesTransferred) {
+        if (!fromEvent)
+            return 0;                 /* 已搬完的旧批，重复读不再搬 */
+        dp->drainDone = false;        /* 迟到事件：只补收尾，不搬 */
+        return socketDrainFinish(self, bytesTransferred, true);
+    }
+    /* [2026-12-13 引擎批搬运游标] 批次识别：长度变化 = 平台换了新一批
+     * （旧游标作废）。正常路径「未搬完不 ContinueRead」保证同一游标期间
+     * 平台展示槽不会被覆写，故同长度一定是同一批。 */
+    if (dp && bytesTransferred != dp->drainBatch) {
+        dp->drainBatch = bytesTransferred;
+        dp->drainOffset = 0;
+        dp->drainPending = false;
+        dp->drainDone = false;
+    }
+    if (!fromEvent && (int64_t)bytesTransferred == self->m_engineConsumedBytes
+        && (!dp || dp->drainOffset == 0))
+        return 0;                     /* 已搬过的旧批次（后端不清零），不再重复搬 */
+    readBuf = socketReadBuffer(self);
+    channel = XIODevice_currentReadChannel((XIODevice*)self);
+    rb = XIODevicePrivate_getOrCreateReadBuffer(self->base.m_d, channel);
+    if (!rb || !readBuf) {
+        /* 读环/平台缓冲不可用：整批保留在平台侧，不 ContinueRead，下轮重试。 */
+        if (dp)
+            dp->drainPending = true;
+        return 0;
+    }
+    /* 防御：断点不可能超过批长（批次变化时已在上面归零）。
+     * 若仍出现（内存损坏/后端异常），按「从头搬」处理并保留整批。 */
+    if (dp && dp->drainOffset > bytesTransferred)
+        dp->drainOffset = 0;
+    offset = dp ? dp->drainOffset : 0;
+    need = bytesTransferred - offset;
+    if (need > 0) {
+        /* [2026-12-13 余字节不丢根修] 先预扩容再整段写入：XRingBuffer_write
+         * 在扩容分配失败时会「写一半、返回部分」，旧实现把这种部分写直接
+         * 当整批已搬并 ContinueRead ⇒ 平台展示槽被下一批覆写，未写入的
+         * 余字节**静默丢失**（读侧帧流自此错位）。现在：容量不足就一个
+         * 字节都不写、保留平台缓冲（fail-closed）；写入短了保留断点，
+         * 下次从 readBuf + offset 续搬——顺序不变、不重不丢。 */
+        if (XRingBuffer_reserve(rb, need) < need) {
+            if (dp)
+                dp->drainPending = true;
+            return 0;
+        }
+        written = XRingBuffer_write(rb, readBuf + offset, need);
+        if (dp) {
+            dp->drainOffset += written;
+            if (written < need) {
+                /* 防御分支（预扩容后正常不可达）：保留断点，绝不丢余量。 */
+                dp->drainPending = true;
+                return (int64_t)written;
+            }
+        } else if (written < need) {
+            /* 无 PIMPL 游标（分配失败）：无法续搬 ⇒ 本批不回读环、也不
+             * ContinueRead（调用方按 bytesAvailable 仍能看到平台批次）。 */
+            return (int64_t)written;
+        }
+    }
+    /* 整批已入读环：统一收尾（背压/重挂读/后端清零探测；迟到事件防重搬
+     * 标记由 socketDrainFinish 依「非事件 + ContinueRead 是否被挡回」判定）。 */
+    return socketDrainFinish(self, bytesTransferred, fromEvent);
 }
 
 static void socketCloseDevice(XAbstractSocket* socket)
@@ -387,6 +614,12 @@ static void VXAbstractSocket_deinit(XAbstractSocket* sock)
     XClassDeinit((XHostAddress*)&sock->peerAddress);
     // 调用父类析构（XIODevice → XObject → XClass）
     XClass_Deinit_Parent(XIODevice, sock);
+    /* [2026-12-13 PIMPL] 释放引擎批搬运游标私有块（与 init 成对；放在父类
+     * 析构之后——父类析构若经虚表回调读取 d_ptr 时不至于悬空）。 */
+    if (sock->d_ptr) {
+        XFree_System(sock->d_ptr);
+        sock->d_ptr = NULL;
+    }
 }
 
 // ==================== 初始化函数 ====================
@@ -428,6 +661,12 @@ void XAbstractSocket_init(XAbstractSocket* sock, XAbstractSocket_SocketType type
     XNetworkProxy_init(&sock->proxy);
     sock->proxyHandshakeCtx = NULL;
     sock->d_ptr = NULL;
+    /* [2026-12-13 PIMPL] 引擎批搬运游标放在私有块：公共结构体大小与改动前
+     * 完全一致（本仓 ninja 无头文件依赖，结构体加字段会逼全量重编，否则
+     * 未重编 TU 用旧 sizeof 分配、init 越界写 ⇒ 堆损坏）。分配失败时 d_ptr
+     * 保持 NULL，drain 退化为「无游标」路径（reserve 成功则整段搬完）。 */
+    sock->d_ptr = (struct XAbstractSocketPrivate*)XCalloc_System(
+        1, sizeof(struct XAbstractSocketPrivate));
     sock->m_deviceFd = XFD_INVALID;
 }
 
@@ -662,30 +901,48 @@ void XAbstractSocket_setSocketState(XAbstractSocket* sock, XAbstractSocket_Socke
          * 应用侧看到空应答（实测 DDNS 15 项失败、XLink 文件传输全断）。
          * 显式关闭路径由 `VXAbstractSocket_close` → 基类 `XIODevice_close` 负责。 */
         sock->isValidFlag = false;
-        /* [2026-11-26 Qt 6.8 对齐] 读通道随连接结束而结束 ⇒ **先发
-         * readChannelFinished，再发 disconnected**。Qt 的
-         * `QAbstractSocket::disconnectFromHost`（qabstractsocket.cpp:2678-2684）
-         * 顺序为：`state = UnconnectedState` → `emit stateChanged(...)` →
-         * `emit readChannelFinished()`（源码原注 "we got an EOF"）→ 仅在
-         * previousState 为 Connected/Closing 时 `emit disconnected()`。
-         * 原实现只发 disconnected ⇒ 以 readChannelFinished 收尾读侧的调用方
-         * （QProcess 等子类的既有消费口径）永远等不到 EOF。
-         * 本仓的断开路径——显式 `disconnectFromHost`/`close`/`abort` 与远端
-         * FIN（SOCK_ACT 0 字节读、SOCK_CLOSE 事件）——**全部经本分支落到
-         * Unconnected**，故在此单一收口点补发，天然满足「每条断开路径恰好
-         * 一次」。基类 `XIODevice_close` 不发该信号（Qt 的 `QIODevice::close`
+        /* [2026-12-13] 链路作废：平台批次搬运游标归零（迟到的完成事件
+         * 不得把旧断点续到新链路上）。 */
+        socketDrainReset(sock);
+        /* [2026-11-26 Qt 6.8 对齐 / 2026-12-10 门控纠偏] 读通道随连接结束而
+         * 结束 ⇒ **先发 readChannelFinished，再发 disconnected**。Qt 的
+         * `QAbstractSocket::disconnectFromHost` 收尾块（qabstractsocket.cpp:
+         * 2676-2684）顺序为：`state = UnconnectedState` → `emit stateChanged(...)`
+         * → `emit readChannelFinished()`（:2680，源码原注 "we got an EOF"，
+         * **无条件发**）→ 仅在 `previousState == ConnectedState ||
+         * previousState == ClosingState` 时 `emit disconnected()`
+         * （:2682-2684，源码原注 "only emit disconnected if we were connected
+         * before"）。本仓的断开路径——显式 `disconnectFromHost`/`close`/
+         * `abort` 与远端 FIN（SOCK_ACT 0 字节读、SOCK_CLOSE 事件）——全部经
+         * 本分支落到 Unconnected，故在此单一收口点发射。
+         * 〔2026-12-10 纠偏（审计 SOCKET lane）〕2026-11-26 版把两个门装反了
+         * （readChannelFinished 按 oldState∈{Connected,Closing} 门控、
+         * disconnected 无条件），后果：
+         * ① 连接失败/解析失败/代理失败（oldState=Connecting/HostLookup）
+         *    多发 disconnected——消费方把「连不上」当「掉线」做重连/回收
+         *    （Qt 失败分支只发 stateChanged + errorOccurred：主机未找到
+         *    qabstractsocket.cpp:966、地址穷尽 :1004、连接超时 :1133）；
+         * ② Bound→Unconnected（已绑定再断）与 Connecting 下 abort
+         *    （abortCalled ⇒ Qt 跳过 Closing 过渡直达收尾块，
+         *    qabstractsocket.cpp:2638-2646）少发 readChannelFinished——
+         *    以 EOF 收尾读侧的调用方等不到。
+         * 现按 Qt 对齐：readChannelFinished 对本分支内所有非 Unconnected
+         * 起点都发；disconnected 仅 Connected/Closing 起点发。
+         * 残差说明（有意保留）：Qt 的连接失败分支不收 readChannelFinished；
+         * 本仓所有落 Unconnected 的路径共用本收口点，无法区分「失败」与
+         * 「真断开」，故失败路径也会发一条——从未连上的套接字读侧本就是
+         * EOF（Qt readData 在非 Connected 一律返回 EOF，
+         * qabstractsocket.cpp:2388-2390），且全 Src 无套接字侧消费方
+         * （grep readChannelFinished_signal 仅 XProcess 同族自发射），多发
+         * 无害；disconnected 的误发才是真故障，已在本分支根除。
+         * 基类 `XIODevice_close` 不发该信号（Qt 的 `QIODevice::close`
          * 只发 aboutToClose，qiodevice.cpp:779-799），信号归能感知 EOF 的
-         * 子类发射（XProcess.c:972-977 同口径）。
-         * 〔2026-11-26 S 批复核〕只对**真实断开**发该信号：Qt 全文件唯一
-         * 发射点在 disconnectFromHost 收尾块（qabstractsocket.cpp:2678-2684），
-         * 连接失败/主机解析失败/代理失败（oldState=Connecting/HostLookup）
-         * 不发（连接失败分支 :1004-1023 只发 stateChanged + errorOccurred）。
-         * 经本分支的路径一律收口到 Unconnected，故按 oldState 门控。 */
+         * 子类发射（XProcess.c:972-977 同口径）。 */
+        XIODevice_readChannelFinished_signal((XIODevice*)sock);
         if (oldState == XAbstractSocket_ConnectedState ||
             oldState == XAbstractSocket_ClosingState) {
-            XIODevice_readChannelFinished_signal((XIODevice*)sock);
+            XAbstractSocket_disconnected_signal(sock);
         }
-        XAbstractSocket_disconnected_signal(sock);
         if (sock->autoDeleteOnDisconnect) {
             XAbstractSocket_deleteLater(sock);
         }
@@ -1037,6 +1294,8 @@ static bool VXAbstractSocket_open(XAbstractSocket* self, XIODeviceBaseMode mode)
      * `QIODevice::open(mode)`，读/写通道数随之置 1（通道信号与
      * readChannelFinished 的前提）。原实现只写 m_openMode，通道数恒 0。 */
     if (!self) return false;
+    /* 新打开 = 新链路：平台批次搬运游标作废（迟到的旧完成事件不得续搬）。 */
+    socketDrainReset(self);
     return XIODevice_open((XIODevice*)self, mode);
 }
 
@@ -1045,6 +1304,8 @@ static void VXAbstractSocket_close(XAbstractSocket* self)
     if (!self) return;
     socketCancelHostLookup(self);
     self->disconnectPending = false;
+    /* 平台批次/搬运游标随连接作废（新链路不复用旧断点）。 */
+    socketDrainReset(self);
     if (socketDeviceFd(self) != XFD_INVALID) {
         socketCloseDevice(self);
         self->isValidFlag = false;
@@ -1093,7 +1354,10 @@ static int64_t VXAbstractSocket_readData(XAbstractSocket* self, char* data, int6
         && (self->readBufferSize <= 0
             || XIODevice_bytesAvailable((XIODevice*)self) < self->readBufferSize)) {
         self->readPaused = false;
-        socketControlNoArgs(self, XDeviceNetworkCommand_ContinueRead);
+        /* [2026-12-13] 平台批次未搬完时不得重挂读：ContinueRead 会覆写
+         * 平台展示槽，未搬余量丢失。由 drain 完成后自行重挂。 */
+        if (!socketDrainPending(self))
+            socketControlNoArgs(self, XDeviceNetworkCommand_ContinueRead);
     }
     if (maxlen == 0)
         return 0;
@@ -1126,7 +1390,8 @@ static int64_t VXAbstractSocket_readData(XAbstractSocket* self, char* data, int6
         && (self->readBufferSize <= 0
             || XIODevice_bytesAvailable((XIODevice*)self) < self->readBufferSize)) {
         self->readPaused = false;
-        socketControlNoArgs(self, XDeviceNetworkCommand_ContinueRead);
+        if (!socketDrainPending(self))
+            socketControlNoArgs(self, XDeviceNetworkCommand_ContinueRead);
     }
     return got;
 }
@@ -1230,6 +1495,11 @@ static bool VXAbstractSocket_waitForBytesWritten(XAbstractSocket* self, int msec
     deadline = (msecs < 0) ? 0 : (XDateTime_currentMSecsSinceEpoch() + (uint64_t)msecs);
     do {
         XCoreApplication_processEvents(XEventLoop_AllEvents);
+        /* [2026-12-13 评审根修] 短写余量在 SQ 无空槽时可能没有在途写 ⇒
+         * 不会再有完成事件来推进。每轮给驱动一次续写机会（ContinueWrite
+         * 幂等，无残留时无副作用），否则这里的等待只会空转到超时。 */
+        if (socketDeviceFd(self) != XFD_INVALID)
+            socketControlNoArgs(self, XDeviceNetworkCommand_ContinueWrite);
 
         buffered = XAbstractSocket_bytesToWrite_base(self);
         if (!socketGetBoolProperty(self,
@@ -1354,7 +1624,11 @@ static bool VXAbstractSocket_event(XAbstractSocket* self, XEvent* e)
                     XAbstractSocket_setSocketState(self, XAbstractSocket_ConnectedState);
                     XNetworkProxyHandshake_destroyContext(self->proxyHandshakeCtx);
                     self->proxyHandshakeCtx = NULL;
-                    socketControlNoArgs(self, XDeviceNetworkCommand_ContinueRead);
+                    /* [2026-12-13 评审根修] 与其它 ContinueRead 点同闸：平台
+                     * 批次未搬完时重挂读会覆写平台缓冲（余量丢失）；由
+                     * drain 完成后自行重挂。 */
+                    if (!socketDrainPending(self))
+                        socketControlNoArgs(self, XDeviceNetworkCommand_ContinueRead);
                 }
                 else if (hsState == XProxyHandshakeState_Failed) {
                     // 代理握手失败
@@ -1390,10 +1664,38 @@ static bool VXAbstractSocket_event(XAbstractSocket* self, XEvent* e)
                          * 到达时发射，通道号即当前读通道，见 gaps #32）。 */
                         XIODevice_channelReadyRead_signal((XIODevice*)self, channel);
                     } else {
-                        /* 无读环 / 写环分配失败：把平台展示槽还回去，别让
-                         * 这一批数据永远卡在平台侧。 */
-                        socketControlNoArgs(self, XDeviceNetworkCommand_ContinueRead);
+                        /* [2026-12-13] 本批没能（完整）搬进读环（读环分配失败
+                         * 或部分写入）：**不得** ContinueRead——平台展示槽
+                         * 一旦释放，readBuffer 会被下一批覆写，未搬的余量
+                         * 静默丢失。保留批次与断点，下一轮从断点续搬；
+                         * 持续失败时链路由会话静默超时 fail-closed 收口。
+                         * [2026-12-13 评审根修·自愈] 批次客观存在于平台缓冲
+                         * （bytesAvailable 已计入），仍发一次 readyRead：应用
+                         * 读路径会经 readData 再调 drain，瞬时分配失败下能从
+                         * 断点续搬成功（否则没有后续事件，只能等超时）。 */
+                        if (socketDrainPending(self)) {
+                            XIODevice_readyRead_signal((XIODevice*)self);
+                            XIODevice_channelReadyRead_signal((XIODevice*)self, channel);
+                        } else {
+                            socketControlNoArgs(self, XDeviceNetworkCommand_ContinueRead);
+                        }
                     }
+                } else if (self->d_ptr
+                           && ((struct XAbstractSocketPrivate*)self->d_ptr)->drainDone) {
+                    /* [2026-12-13 评审 4 轮·迟到事件不得误判 EOF]
+                     * 本批已由 readData 在事件送达前提前搬进读环（当时
+                     * ContinueRead 被在飞读挡回 ⇒ 置 drainDone）。事件到达时
+                     * ReadFinishedBytes 可能已被后续 ContinueRead 清零 ⇒ 旧
+                     * 逻辑会把「健康链路的迟到事件」当对端 FIN 关掉套接字
+                     * （会话随即复位、传输失败）。此处只补收尾（重挂读）并
+                     * 通知应用读环数据，drainDone 由 socketDrainFinish 清掉。 */
+                    struct XAbstractSocketPrivate* dp =
+                        (struct XAbstractSocketPrivate*)self->d_ptr;
+                    (void)socketDrainFinish(self, dp->drainBatch, true);
+                    XIODevice_readyRead_signal((XIODevice*)self);
+                    XIODevice_channelReadyRead_signal(
+                        (XIODevice*)self,
+                        XIODevice_currentReadChannel((XIODevice*)self));
                 } else {
                     /* [2026-11-05 对端 FIN 丢失根修] 这里收到的是
                      * 「0 字节读完成」，它的确切含义是
@@ -1487,7 +1789,11 @@ static bool VXAbstractSocket_event(XAbstractSocket* self, XEvent* e)
                 else {
                     // 无代理，直接连接成功
                     XAbstractSocket_setSocketState(self, XAbstractSocket_ConnectedState);
-                    socketControlNoArgs(self, XDeviceNetworkCommand_ContinueRead);
+                    /* [2026-12-13 评审根修] 与其它 ContinueRead 点同闸（防御性：
+                     * 新连接通常无待搬批次，但不得让「批次长度不变=同一批」的
+                     * 断点识别依赖调用顺序）。 */
+                    if (!socketDrainPending(self))
+                        socketControlNoArgs(self, XDeviceNetworkCommand_ContinueRead);
                 }
             }
             else {
@@ -1571,7 +1877,7 @@ static bool VXAbstractSocket_Bind(XAbstractSocket* self, const XHostAddress* add
     uint16_t actualPort;
     int error = XDeviceError_None;
     if (!self || !address) return false;
-    memset(&options, 0, sizeof(options));
+    XMemset(&options, 0, sizeof(options));
     options.m_base.m_openMode = XIODevice_ReadWrite;
     options.m_socketType = toNetworkSockType(self->socketType);
     options.m_protocol = (XDeviceNetworkProtocol)XHostAddress_protocol(address);
@@ -1606,7 +1912,7 @@ static bool VXAbstractSocket_Bind(XAbstractSocket* self, const XHostAddress* add
         }
         return false;
     }
-    memset(&value, 0, sizeof(value)); /* fix(r7crash): 见 socketGetBoolProperty 真机修复注。 */
+    XMemset(&value, 0, sizeof(value)); /* fix(r7crash): 见 socketGetBoolProperty 真机修复注。 */
     XVariant_init(&value, NULL, 0, XVariantType_NULL); /* 桶规约: 见 socketGetBoolProperty。 */
     if (!XDevice_getProperty(socketDeviceFd(self), (XDeviceProperty)XDeviceNetworkProperty_LocalPort, &value)) {
         XVariant_setValue_null(&value);
@@ -1663,6 +1969,14 @@ static bool socketWriteIdle(const XAbstractSocket* self)
 static void socketFinishDisconnectIfIdle(XAbstractSocket* self)
 {
     if (!self || !self->disconnectPending) return;
+    /* [2026-12-13 评审根修] 短写余量可能没有任何在途写（SQ 无空槽续发失败），
+     * 此时既不会再来写完成事件，空闲谓词若只看 writePending 就会把尾部当
+     * 「已空闲」直接关掉。先给驱动一次续写机会（ContinueWrite 幂等），再判
+     * 空闲；WritePending 现在也把 stash 计入（驱动 side），故仍有余量时
+     * 不会关套接字。 */
+    if (self->state != XAbstractSocket_UnconnectedState &&
+        socketDeviceFd(self) != XFD_INVALID)
+        socketControlNoArgs(self, XDeviceNetworkCommand_ContinueWrite);
     if (!socketWriteIdle(self)) return;
     self->disconnectPending = false;
     socketCloseDevice(self);
@@ -1690,7 +2004,7 @@ static bool socketStartConnect(XAbstractSocket* self, const XHostAddress* addres
         XAbstractSocket_setSocketState(self, XAbstractSocket_UnconnectedState);
         return false;
     }
-    memset(&options, 0, sizeof(options));
+    XMemset(&options, 0, sizeof(options));
     options.m_base.m_openMode = mode;
     options.m_base.m_target = target;
     options.m_socketType = toNetworkSockType(self->socketType);
@@ -1871,7 +2185,7 @@ static void VXAbstractSocket_ConnectToHost(XAbstractSocket* self, const char* ho
         // 先连接到代理服务器
         XAbstractSocket_setSocketState(self, XAbstractSocket_HostLookupState);
 
-        memset(&options, 0, sizeof(options));
+        XMemset(&options, 0, sizeof(options));
         options.m_base.m_openMode = mode;
         options.m_base.m_target = self->proxy.hostName;
         options.m_socketType = toNetworkSockType(self->socketType);
@@ -1953,9 +2267,12 @@ static void VXAbstractSocket_DisconnectFromHost(XAbstractSocket* self)
 
     XAbstractSocket_setSocketState(self, XAbstractSocket_ClosingState);
 
-    /* 有待写数据：延迟断开，写事件里由 socketFinishDisconnectIfIdle 收尾。 */
+    /* 有待写数据：延迟断开，写事件里由 socketFinishDisconnectIfIdle 收尾。
+     * [2026-12-13 评审根修] 先立刻尝试一次续写：短写余量可能没有在途写
+     * （不会有写事件），只能靠这里同步兜底送出后再判空闲。 */
     if (!socketWriteIdle(self)) {
         self->disconnectPending = true;
+        socketFinishDisconnectIfIdle(self);
         return;
     }
 
@@ -1967,7 +2284,7 @@ static intptr_t VXAbstractSocket_SocketDescriptor(const XAbstractSocket* self)
 {
     XVariant value;
     if (!self || socketDeviceFd(self) == XFD_INVALID) return -1;
-    memset(&value, 0, sizeof(value)); /* fix(r7crash): 见 socketGetBoolProperty 真机修复注。 */
+    XMemset(&value, 0, sizeof(value)); /* fix(r7crash): 见 socketGetBoolProperty 真机修复注。 */
     XVariant_init(&value, NULL, 0, XVariantType_NULL); /* 桶规约: 见 socketGetBoolProperty。 */
     if (!XDevice_getProperty(socketDeviceFd(self), XDeviceProperty_NativeHandle, &value)) {
         XVariant_setValue_null(&value);
@@ -1985,7 +2302,7 @@ static bool VXAbstractSocket_SetSocketDescriptor(XAbstractSocket* self, intptr_t
     XDeviceNetworkOpenOptions options;
     int error = XDeviceError_None;
     if (!self || socketDescriptor < 0) return false;
-    memset(&options, 0, sizeof(options));
+    XMemset(&options, 0, sizeof(options));
     options.m_base.m_openMode = openMode;
     options.m_socketType = toNetworkSockType(self->socketType);
     options.m_protocol = XDeviceNetwork_Any;
@@ -2055,11 +2372,11 @@ static void VXAbstractSocket_SetReadBufferSize(XAbstractSocket* self, int64_t si
         && (size <= 0
             || XIODevice_bytesAvailable((XIODevice*)self) < size)) {
         self->readPaused = false;
-        if (socketDeviceFd(self) != XFD_INVALID)
+        if (socketDeviceFd(self) != XFD_INVALID && !socketDrainPending(self))
             socketControlNoArgs(self, XDeviceNetworkCommand_ContinueRead);
     }
     if (socketDeviceFd(self) == XFD_INVALID) return;
-    memset(&value, 0, sizeof(value)); /* fix(r7crash): 见 socketGetBoolProperty 真机修复注。 */
+    XMemset(&value, 0, sizeof(value)); /* fix(r7crash): 见 socketGetBoolProperty 真机修复注。 */
     XVariant_init(&value, NULL, 0, XVariantType_NULL); /* 桶规约: 见 socketGetBoolProperty。 */
     XVariant_setValue_int64(&value, size);
     (void)XDevice_setProperty(socketDeviceFd(self),
@@ -2179,7 +2496,7 @@ bool XAbstractSocket_connectLocalStream_private(XAbstractSocket* sock,
     if (!sock || !endpoint || XString_length_base(endpoint) == 0) return false;
     path = XString_toUtf8(endpoint);
     if (!path) return false;
-    memset(&options, 0, sizeof(options));
+    XMemset(&options, 0, sizeof(options));
     options.m_base.m_openMode = XIODevice_ReadWrite;
     options.m_base.m_target = endpoint;
     options.m_socketType = toNetworkSockType(sock->socketType);

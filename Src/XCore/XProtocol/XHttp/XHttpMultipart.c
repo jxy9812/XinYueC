@@ -105,7 +105,7 @@ void XHttpPart_init(XHttpPart* self)
 {
     if (!self)
         return;
-    memset(self, 0, sizeof(*self));
+    XMemset(self, 0, sizeof(*self));
     XClass_init((XClass*)self);
     XClassSetVtable(self, XHttpPart);
     self->m_headers = XHttpHeaders_create();
@@ -290,7 +290,7 @@ void XHttpMultiPart_init(XHttpMultiPart* self, XHttpMultiPart_ContentType type)
 {
     if (!self)
         return;
-    memset(self, 0, sizeof(*self));
+    XMemset(self, 0, sizeof(*self));
     XObject_init((XObject*)self);
     XClassSetVtable(self, XHttpMultiPart);
     self->m_parts = XVector_create(sizeof(XHttpPart*));

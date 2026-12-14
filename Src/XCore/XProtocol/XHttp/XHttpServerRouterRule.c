@@ -34,7 +34,7 @@ static bool xhttp_router_match_path(const char* pattern,
     if (patternPos == patternSize)
         return pathPos == pathSize;
     if (patternPos + 5 <= patternSize &&
-        memcmp(pattern + patternPos, "<arg>", 5) == 0) {
+        XMemcmp(pattern + patternPos, "<arg>", 5) == 0) {
         size_t candidate;
         if (pathPos >= pathSize)
             return false;
@@ -73,7 +73,7 @@ XHttpServerRouterRule* XHttpServerRouterRule_create_ex(XMemoryType memory, const
     self = (XHttpServerRouterRule*)XMemory_malloc(sizeof(XHttpServerRouterRule), memory);
     if (!self)
         return NULL;
-    memset(self, 0, sizeof(*self));
+    XMemset(self, 0, sizeof(*self));
     XClass_init((XClass*)self);
     XClassSetVtable(self, XHttpServerRouterRule);
     self->m_pathPattern = XString_create_utf8(pathPattern);

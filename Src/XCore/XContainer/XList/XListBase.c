@@ -1,4 +1,5 @@
-﻿#include "XListBase.h"
+﻿#include "XMemory.h"
+#include "XListBase.h"
 #if XList_ON
 void XListBase_init(XListBase* this_list, size_t typeSize, bool useCow)
 {
@@ -127,7 +128,7 @@ void* XListBase_takeFirst_base(XListBase* this_list)
 	if (moveMethod)
 		moveMethod(result, frontData);
 	else
-		memcpy(result, frontData, typeSize);
+		XMemcpy(result, frontData, typeSize);
 	XListBase_pop_front_base(this_list);
 	return result;
 }
@@ -147,7 +148,7 @@ void* XListBase_takeLast_base(XListBase* this_list)
 	if (moveMethod)
 		moveMethod(result, backData);
 	else
-		memcpy(result, backData, typeSize);
+		XMemcpy(result, backData, typeSize);
 	XListBase_pop_back_base(this_list);
 	return result;
 }

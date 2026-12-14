@@ -1,4 +1,5 @@
 ﻿#include "XDeviceFileTest.h"
+#include "XMemory.h"
 #include "CXinYueConfig.h"
 #include "XDevice.h"
 #include "XDeviceFile.h"
@@ -36,8 +37,8 @@ static int XDeviceFileTest_sharedMemoryServer(const XString* name)
     if (fd == XFD_INVALID) goto cleanup;
     address = XDeviceFile_map(fd, 0, 256, 0x2);
     if (!address) goto cleanup;
-    memset(address, 0, 256);
-    memcpy(address, payload, sizeof(payload));
+    XMemset(address, 0, 256);
+    XMemcpy(address, payload, sizeof(payload));
     if (XDevice_write(fd, &signal, 1) != 1 ||
         XDevice_read(fd, &acknowledgement, 1) != 1 || acknowledgement != 1)
         goto cleanup;
@@ -105,7 +106,7 @@ static bool XDeviceFileTest_sharedMemory(void)
     }
     address = XDeviceFile_map(fd, 0, 256, 0);
     if (!address || XDevice_read(fd, &signal, 1) != 1 || signal != 1 ||
-        memcmp(address, payload, sizeof(payload)) != 0)
+        XMemcmp(address, payload, sizeof(payload)) != 0)
         goto acknowledge;
     acknowledgement = 1;
     ok = true;
@@ -164,8 +165,12 @@ bool XDeviceFileTest_runAll(void)
     const char* failedStep = NULL;
 
     if (!path) return false;
+    /* 回归锁（XDeviceFile 两处属性查询泄漏）：value 必须先零态，任何早跳
+       cleanup 时 XClassDeinit 才能安全空转（XClass.c:16-20 vtable 为 NULL
+       直接返回），不得读未初始化栈残影。 */
+    XMemset(&value, 0, sizeof(value));
     (void)XDeviceFile_removePermanent(path);
-    memset(&options, 0, sizeof(options));
+    XMemset(&options, 0, sizeof(options));
     options.m_openMode = XDeviceFile_ReadWrite |
                          XDeviceFile_Create |
                          XDeviceFile_Truncate;
@@ -184,14 +189,22 @@ bool XDeviceFileTest_runAll(void)
         failedStep = "flush or seek";
         goto cleanup;
     }
-    memset(readBuffer, 0, sizeof(readBuffer));
+    XMemset(readBuffer, 0, sizeof(readBuffer));
     if (XDevice_read(fd, readBuffer, (int64_t)strlen(firstData)) !=
             (int64_t)strlen(firstData) || strcmp(readBuffer, firstData) != 0) {
         failedStep = "read verification";
         goto cleanup;
     }
 
-    memset(&value, 0, sizeof(value));
+    XMemset(&value, 0, sizeof(value));
+    /* 桶规约：出参 value 必须 XVariant_init 建 vtable，否则
+       XVariant.c 的已初始化判据不成立、cleanup 的 XClassDeinit
+       直接返回，queryProperty 写入的属性载荷无人释放（ASan 24B）。 */
+    XVariant_init(&value, NULL, 0, XVariantType_NULL);
+    if (XClassGetVtable((XClass*)&value) != XVariant_class_init()) {
+        failedStep = "variant init (leak regression)";
+        goto cleanup;
+    }
     if (!XDevice_queryProperty(fd, XDeviceProperty_Size, &value) ||
         XVariant_toInt64(&value) != (int64_t)strlen(firstData)) {
         failedStep = "query size";
@@ -207,7 +220,7 @@ bool XDeviceFileTest_runAll(void)
         failedStep = "get size";
         goto cleanup;
     }
-    memset(&stat, 0, sizeof(stat));
+    XMemset(&stat, 0, sizeof(stat));
     commandOutput = XVarList_Create(XVar(XFileStat, stat));
     if (!commandOutput || !XDevice_control(fd, XDeviceFileCommand_GetFileStat,
                                             NULL, commandOutput)) {
@@ -227,18 +240,18 @@ bool XDeviceFileTest_runAll(void)
         failedStep = "map command";
         goto cleanup;
     }
-    if (!mapped || memcmp(mapped, firstData, 4) != 0) {
+    if (!mapped || XMemcmp(mapped, firstData, 4) != 0) {
         failedStep = "map result";
         goto cleanup;
     }
-    memcpy(mapped, "ABCD", 4);
+    XMemcpy(mapped, "ABCD", 4);
     if (!XDeviceFile_unmap(fd, mapped, 4)) {
         failedStep = "unmap command";
         goto cleanup;
     }
     mapped = NULL;
     if (!XDevice_flush(fd) || XDevice_seek(fd, 0, XDeviceSeekWhence_Begin) != 0 ||
-        XDevice_read(fd, readBuffer, 4) != 4 || memcmp(readBuffer, "ABCD", 4) != 0) {
+        XDevice_read(fd, readBuffer, 4) != 4 || XMemcmp(readBuffer, "ABCD", 4) != 0) {
         failedStep = "mapped writeback";
         goto cleanup;
     }
@@ -258,7 +271,7 @@ bool XDeviceFileTest_runAll(void)
     XDevice_close(fd);
     fd = XFD_INVALID;
 
-    memset(&options, 0, sizeof(options));
+    XMemset(&options, 0, sizeof(options));
     options.m_openMode = XDeviceFile_ReadOnly;
     options.m_flags = XDeviceOpenFlag_NonBlocking;
     options.m_target = path;
@@ -269,7 +282,10 @@ bool XDeviceFileTest_runAll(void)
         failedStep = "open non-blocking";
         goto cleanup;
     }
-    memset(&value, 0, sizeof(value));
+    /* 不得 memset（会抹掉已初始化 value 的 24B 载荷指针致泄漏）：
+       XVariant_init 对已初始化对象会 XFree_System 旧载荷再重置
+       （XVariant.c:133-140），bool 新载荷再由 cleanup 的 XClassDeinit 释放。 */
+    XVariant_init(&value, NULL, 0, XVariantType_NULL);
     if (!XDevice_getProperty(fd, XDeviceProperty_NonBlocking, &value) ||
         !XVariant_toBool(&value)) {
         failedStep = "non-blocking property";
@@ -284,7 +300,7 @@ bool XDeviceFileTest_runAll(void)
     }
 #endif
 
-    memset(&options, 0, sizeof(options));
+    XMemset(&options, 0, sizeof(options));
     options.m_openMode = XDeviceFile_ReadOnly;
     options.m_target = path;
     fd = XDevice_open(XDeviceType_File, &options, &error);
@@ -292,8 +308,8 @@ bool XDeviceFileTest_runAll(void)
         failedStep = "open read-only";
         goto cleanup;
     }
-    memset(readBuffer, 0, sizeof(readBuffer));
-    if (XDevice_read(fd, readBuffer, 2) != 2 || memcmp(readBuffer, "AB", 2) != 0) {
+    XMemset(readBuffer, 0, sizeof(readBuffer));
+    if (XDevice_read(fd, readBuffer, 2) != 2 || XMemcmp(readBuffer, "AB", 2) != 0) {
         failedStep = "read-only verification";
         goto cleanup;
     }
@@ -308,6 +324,16 @@ bool XDeviceFileTest_runAll(void)
     ok = true;
 
 cleanup:
+    /* 释放属性查询写入 value 的载荷（XVariant.c VXVariant_deinit）；
+       零态/未查询时 XClassDeinit 安全空转。回归断言：释放后 m_data
+       必须为 NULL——漏 init（vtable 为 NULL）或漏 deinit 时载荷指针
+       残留非 NULL，本测试直接 FAIL（与脚本统一跑的 ASan LeakSanitizer
+       门禁互为双锁；修前该门禁实测 24B+17B、rc=1）。 */
+    XClassDeinit((XClass*)&value);
+    if (value.m_data != NULL) {
+        if (!failedStep) failedStep = "variant deinit (leak regression)";
+        ok = false;
+    }
     if (commandInput) XVarList_delete(commandInput);
     if (commandOutput) XVarList_delete(commandOutput);
     if (mapped && fd != XFD_INVALID)

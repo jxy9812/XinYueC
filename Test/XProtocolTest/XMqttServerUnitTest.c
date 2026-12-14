@@ -114,7 +114,7 @@ static XMqttServerMock* mock_server_create(void)
     XMqttServerMock* mock =
         (XMqttServerMock*)XMemory_malloc(sizeof(XMqttServerMock), XCLASS_DEFAULT_MEMORY_TYPE);
     if (!mock) return NULL;
-    memset(mock, 0, sizeof(*mock));
+    XMemset(mock, 0, sizeof(*mock));
     XMqttServer_init(&mock->m_base);
     XClassGetVtable(mock) = XMqttServerMock_class_init();
     Set_Class_Memory(mock, XCLASS_DEFAULT_MEMORY_TYPE);
@@ -573,7 +573,7 @@ static bool mock_body_contains(const XByteArray* haystack, const uint8_t* needle
     size = (size_t)XByteArray_size_base(haystack);
     if (needleSize > size) return false;
     for (i = 0; i + needleSize <= size; ++i) {
-        if (memcmp(data + i, needle, needleSize) == 0) return true;
+        if (XMemcmp(data + i, needle, needleSize) == 0) return true;
     }
     return false;
 }
@@ -789,9 +789,9 @@ static void mock_test_publish_qos0(void)
         size_t topicSize = ((size_t)bytes[0] << 8) | bytes[1];
         MOCK_CHECK((header & 0x06U) == 0x00U && topicSize == 11 &&
                    size >= 2 + topicSize &&
-                   memcmp(bytes + 2, "topic/hello", 11) == 0 &&
+                   XMemcmp(bytes + 2, "topic/hello", 11) == 0 &&
                    size == 2 + topicSize + sizeof(payload) - 1 &&
-                   memcmp(bytes + 2 + topicSize, payload, sizeof(payload) - 1) == 0,
+                   XMemcmp(bytes + 2 + topicSize, payload, sizeof(payload) - 1) == 0,
                    "QoS0 PUBLISH 主题与载荷正确");
         XClassDelete(body);
         body = NULL;
@@ -851,7 +851,7 @@ static void mock_test_publish_qos1(void)
         size_t topicSize = ((size_t)bytes[0] << 8) | bytes[1];
         MOCK_CHECK(size >= 2 + topicSize + 2 &&
                    (header & 0x06U) == 0x02U &&
-                   memcmp(bytes + 2, "q1/msg", 6) == 0 &&
+                   XMemcmp(bytes + 2, "q1/msg", 6) == 0 &&
                    mock_body_u16(body, 2 + topicSize) > 0,
                    "QoS1 PUBLISH 标头/主题/报文标识符正确");
         XClassDelete(body);
@@ -1023,7 +1023,7 @@ static void mock_test_retained(void)
         size_t topicSize = ((size_t)bytes[0] << 8) | bytes[1];
         MOCK_CHECK((header & 0x01U) != 0 && topicSize == 9 &&
                    size >= 2 + topicSize &&
-                   memcmp(bytes + 2, "ret/state", 9) == 0,
+                   XMemcmp(bytes + 2, "ret/state", 9) == 0,
                    "保留消息带 RETAIN 标志且主题正确");
         XClassDelete(body);
         body = NULL;
@@ -1191,9 +1191,9 @@ static void mock_test_will(void)
         size_t size = (size_t)XByteArray_size_base(body);
         size_t topicSize = ((size_t)bytes[0] << 8) | bytes[1];
         MOCK_CHECK(topicSize == 10 && size >= 2 + topicSize &&
-                   memcmp(bytes + 2, "will/topic", 10) == 0 &&
+                   XMemcmp(bytes + 2, "will/topic", 10) == 0 &&
                    size == 2 + topicSize + 4 &&
-                   memcmp(bytes + 2 + topicSize, "gone", 4) == 0,
+                   XMemcmp(bytes + 2 + topicSize, "gone", 4) == 0,
                    "遗嘱主题与载荷正确");
         XClassDelete(body);
         body = NULL;
@@ -1379,7 +1379,7 @@ static void mock_test_server_publish(void)
         size_t size = (size_t)XByteArray_size_base(body);
         size_t topicSize = ((size_t)bytes[0] << 8) | bytes[1];
         MOCK_CHECK(topicSize == 9 && size >= 2 + topicSize &&
-                   memcmp(bytes + 2, "srv/hello", 9) == 0,
+                   XMemcmp(bytes + 2, "srv/hello", 9) == 0,
                    "服务端发布主题正确");
         XClassDelete(body);
         body = NULL;
@@ -1430,7 +1430,7 @@ static void mock_test_persistent_session(void)
         size_t size = (size_t)XByteArray_size_base(body);
         size_t topicSize = ((size_t)bytes[0] << 8) | bytes[1];
         MOCK_CHECK(topicSize == 10 && size >= 2 + topicSize + 2 &&
-                   memcmp(bytes + 2, "off/queued", 10) == 0,
+                   XMemcmp(bytes + 2, "off/queued", 10) == 0,
                    "离线队列消息主题正确");
         XClassDelete(body);
         body = NULL;
@@ -1574,7 +1574,7 @@ static void mock_test_topic_alias(void)
         const uint8_t* bytes = (const uint8_t*)XByteArray_constData(body);
         size_t size = (size_t)XByteArray_size_base(body);
         size_t topicSize = ((size_t)bytes[0] << 8) | bytes[1];
-        MOCK_CHECK(topicSize == 10 && memcmp(bytes + 2, "alias/long", 10) == 0,
+        MOCK_CHECK(topicSize == 10 && XMemcmp(bytes + 2, "alias/long", 10) == 0,
                    "别名解析回原主题");
         XClassDelete(body);
         body = NULL;
@@ -1845,14 +1845,14 @@ static void mock_on_message_received(XObject* receiver, XVarList* args)
     if (g_sigReceivedPayloadSize > sizeof(g_sigReceivedPayload))
         g_sigReceivedPayloadSize = sizeof(g_sigReceivedPayload);
     if (g_sigReceivedPayloadSize)
-        memcpy(g_sigReceivedPayload, XByteArray_constData((XByteArray*)payload),
+        XMemcpy(g_sigReceivedPayload, XByteArray_constData((XByteArray*)payload),
                g_sigReceivedPayloadSize);
     g_sigReceivedTopic[0] = '\0';
     if (topic) {
         const XString* name = XMqttTopicName_name_const(topic);
         size_t len = name ? XString_toUtf8_length(name) : 0;
         if (len >= sizeof(g_sigReceivedTopic)) len = sizeof(g_sigReceivedTopic) - 1;
-        if (len) memcpy(g_sigReceivedTopic, XString_toUtf8(name), len);
+        if (len) XMemcpy(g_sigReceivedTopic, XString_toUtf8(name), len);
         g_sigReceivedTopic[len] = '\0';
     }
 }
@@ -1903,7 +1903,7 @@ static void mock_test_signals(void)
     MOCK_CHECK(g_sigReceivedTransport == T1, "信号 transport 参数正确");
     MOCK_CHECK(strcmp(g_sigReceivedTopic, "sig/hello") == 0, "信号主题正确");
     MOCK_CHECK(g_sigReceivedPayloadSize == sizeof(payload) - 1 &&
-               memcmp(g_sigReceivedPayload, payload, sizeof(payload) - 1) == 0,
+               XMemcmp(g_sigReceivedPayload, payload, sizeof(payload) - 1) == 0,
                "信号载荷正确");
     XMqttServer_endClient(server, T1);
     MOCK_CHECK(g_sigDisconnectedCount >= 1, "clientDisconnected 信号触发");
@@ -2097,7 +2097,7 @@ static void mock_test_feature_switches(void)
     mock_clear_output(mock, T1);
     {
         uint8_t big[200];
-        memset(big, 0xAB, sizeof(big));
+        XMemset(big, 0xAB, sizeof(big));
         packet = mock_publish("sw/big", big, sizeof(big), 0, false, 0);
         MOCK_CHECK(packet != NULL, "构造超大 PUBLISH(200 字节)");
         if (packet) {
@@ -2152,7 +2152,7 @@ static void mock_test_data_layout(void)
     }
     {
         XMqttServerClient c;
-        memset(&c, 0, sizeof(c));
+        XMemset(&c, 0, sizeof(c));
         c.protocolVersion = 5; c.cleanSession = 1; c.connected = 1;
         c.disconnectReceived = 1; c.willQoS = 2; c.willRetain = 1;
         MOCK_CHECK(c.protocolVersion == 5 && c.cleanSession &&
@@ -2166,25 +2166,25 @@ static void mock_test_data_layout(void)
     }
     {
         XMqttServerSubscription sub;
-        memset(&sub, 0, sizeof(sub));
+        XMemset(&sub, 0, sizeof(sub));
         sub.qos = 2; sub.noLocal = 1; sub.retainAsPublished = 1; sub.retainHandling = 2;
         MOCK_CHECK(sub.qos == 2 && sub.noLocal && sub.retainAsPublished &&
                    sub.retainHandling == 2, "XMqttServerSubscription 位域往返一致");
         XMqttServerQueuedMessage qm;
-        memset(&qm, 0, sizeof(qm));
+        XMemset(&qm, 0, sizeof(qm));
         qm.qos = 1; qm.retain = 1; qm.stage = 1;
         MOCK_CHECK(qm.qos == 1 && qm.retain && qm.stage == 1,
                    "XMqttServerQueuedMessage 位域往返一致");
         XMqttServerPendingWill pw;
-        memset(&pw, 0, sizeof(pw));
+        XMemset(&pw, 0, sizeof(pw));
         pw.qos = 2; pw.retain = 1;
         MOCK_CHECK(pw.qos == 2 && pw.retain, "XMqttServerPendingWill 位域往返一致");
         XMqttServerRetainedMessage rm;
-        memset(&rm, 0, sizeof(rm));
+        XMemset(&rm, 0, sizeof(rm));
         rm.qos = 2;
         MOCK_CHECK(rm.qos == 2, "XMqttServerRetainedMessage 位域往返一致");
         XMqttServerSession sn;
-        memset(&sn, 0, sizeof(sn));
+        XMemset(&sn, 0, sizeof(sn));
         sn.persistent = 1;
         MOCK_CHECK(sn.persistent, "XMqttServerSession 位域往返一致");
     }

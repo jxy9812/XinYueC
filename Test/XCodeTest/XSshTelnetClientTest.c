@@ -62,7 +62,7 @@ static XSshTelnetTestDevice* xshtelnet_test_device_create_ex(XMemoryType memory)
 {
     XSshTelnetTestDevice* device = (XSshTelnetTestDevice*)XMemory_malloc(sizeof(XSshTelnetTestDevice), memory);
     if (!device) return NULL;
-    memset(device, 0, sizeof(*device));
+    XMemset(device, 0, sizeof(*device));
     XIODevice_init(&device->m_base);
     XClassGetVtable(device) = xshtelnet_test_device_class_init();
     device->output = XByteArray_create();
@@ -167,7 +167,7 @@ static void xshtelnet_client_data(XObject* receiver, XVarList* args)
         size_t copySize = size;
         if (copySize > sizeof(xshtelnet_client_payload) - xshtelnet_client_data_len)
             copySize = sizeof(xshtelnet_client_payload) - xshtelnet_client_data_len;
-        memcpy(xshtelnet_client_payload + xshtelnet_client_data_len, data, copySize);
+        XMemcpy(xshtelnet_client_payload + xshtelnet_client_data_len, data, copySize);
         xshtelnet_client_data_len += copySize;
     }
 }
@@ -248,7 +248,7 @@ static bool xshtelnet_test_ssh(void)
                                           xshtelnet_feed_ssh_client, client)) ready = false;
         ready = ready && xshtelnet_server_data_count > 0 &&
                 xshtelnet_client_data_len == 15 &&
-                memcmp(xshtelnet_client_payload, "input\r\noutput\r\n", 15) == 0;
+                XMemcmp(xshtelnet_client_payload, "input\r\noutput\r\n", 15) == 0;
     }
     if (ready) {
         /* SSH 客户端会把一个终端按键拆成多个 SSH 数据包；回显过滤器
@@ -261,7 +261,7 @@ static bool xshtelnet_test_ssh(void)
         };
         xshtelnet_client_data_len = 0;
         xshtelnet_server_data_count = 0;
-        memset(xshtelnet_client_payload, 0, sizeof(xshtelnet_client_payload));
+        XMemset(xshtelnet_client_payload, 0, sizeof(xshtelnet_client_payload));
         for (i = 0; i < sizeof(terminalInput) && ready; ++i) {
             ready = XSshClient_write(client, terminalInput + i, 1) == 1;
             if (ready) ready = xshtelnet_test_pump(clientDevice, &clientOffset,
@@ -280,7 +280,7 @@ static bool xshtelnet_test_ssh(void)
            `a<退格>` 合并在同一 SSH 数据包时，查询还必须发生在 a 已投喂之后。 */
         xshtelnet_client_data_len = 0;
         xshtelnet_server_line_length = 0;
-        memset(xshtelnet_client_payload, 0, sizeof(xshtelnet_client_payload));
+        XMemset(xshtelnet_client_payload, 0, sizeof(xshtelnet_client_payload));
         if (XSshClient_write(client, "\x7f", 1) != 1 ||
             !xshtelnet_test_pump(clientDevice, &clientOffset,
                                  xshtelnet_feed_ssh_server, server) ||
@@ -292,14 +292,14 @@ static bool xshtelnet_test_ssh(void)
     if (ready) {
         xshtelnet_client_data_len = 0;
         xshtelnet_server_line_length = 0;
-        memset(xshtelnet_client_payload, 0, sizeof(xshtelnet_client_payload));
+        XMemset(xshtelnet_client_payload, 0, sizeof(xshtelnet_client_payload));
         if (XSshClient_write(client, "a\x7f", 2) != 2 ||
             !xshtelnet_test_pump(clientDevice, &clientOffset,
                                  xshtelnet_feed_ssh_server, server) ||
             !xshtelnet_test_pump(serverDevice, &serverOffset,
                                  xshtelnet_feed_ssh_client, client) ||
             xshtelnet_client_data_len != 4 ||
-            memcmp(xshtelnet_client_payload, "a\b \b", 4) != 0 ||
+            XMemcmp(xshtelnet_client_payload, "a\b \b", 4) != 0 ||
             xshtelnet_server_line_length != 0)
             ready = false;
     }
@@ -338,7 +338,7 @@ static void xshtelnet_telnet_data(XObject* receiver, XVarList* args)
     XVarList_args_2(args, const void*, data, size_t, size);
     ++xshtelnet_client_data_count;
     if (data && size <= sizeof(xshtelnet_telnet_text) - xshtelnet_telnet_text_len) {
-        memcpy(xshtelnet_telnet_text + xshtelnet_telnet_text_len, data, size);
+        XMemcpy(xshtelnet_telnet_text + xshtelnet_telnet_text_len, data, size);
         xshtelnet_telnet_text_len += size;
     }
 }
@@ -421,7 +421,7 @@ static bool xshtelnet_test_telnet_server_echo(void)
         xshtelnet_telnet_server_line_length = 0;
         if (XTelnetServer_feedData(server, "a\x7f", 2) != XProtocolResult_Ok ||
             xshtelnet_test_output_size(device) != outputBefore + 4 ||
-            memcmp(xshtelnet_test_output_data(device) + outputBefore,
+            XMemcmp(xshtelnet_test_output_data(device) + outputBefore,
                    "a\b \b", 4) != 0 ||
             xshtelnet_telnet_server_line_length != 0)
             ok = false;
@@ -444,7 +444,7 @@ static bool xshtelnet_test_telnet(void)
     if (!device || !client) goto cleanup;
     xshtelnet_client_data_count = 0;
     xshtelnet_telnet_text_len = 0;
-    memset(xshtelnet_telnet_text, 0, sizeof(xshtelnet_telnet_text));
+    XMemset(xshtelnet_telnet_text, 0, sizeof(xshtelnet_telnet_text));
     XObject_connect((XObject*)client, XSignal(XTelnetClient_dataReceived_signal),
                       (XObject*)client, xshtelnet_telnet_data, XConnectionType_Direct);
     if (!XTelnetClient_setDevice(client, (XIODevice*)device) ||
@@ -454,10 +454,10 @@ static bool xshtelnet_test_telnet(void)
     if (XTelnetClient_write(client, "a\n\xff", 3) != 3) goto cleanup;
     output = xshtelnet_test_output_data(device);
     outputLen = xshtelnet_test_output_size(device);
-    if (outputLen < 5 || memcmp(output + outputLen - 5,
+    if (outputLen < 5 || XMemcmp(output + outputLen - 5,
                                 (const uint8_t*)"a\r\n\xff\xff", 5) != 0) goto cleanup;
     ok = xshtelnet_client_data_count >= 3 && xshtelnet_telnet_text_len == 4 &&
-         memcmp(xshtelnet_telnet_text, "hi\nx", 4) == 0;
+         XMemcmp(xshtelnet_telnet_text, "hi\nx", 4) == 0;
 cleanup:
     if (client) XClassDelete((XClass*)client);
     if (device) XClassDelete((XClass*)device);

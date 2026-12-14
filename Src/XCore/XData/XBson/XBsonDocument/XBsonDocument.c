@@ -29,7 +29,7 @@ static bool XBsonDocument_bufferHasNul(const char* data, size_t length)
 void XBsonElement_init(XBsonElement* element)
 {
 	if (!element) return;
-	memset(element, 0, sizeof(*element));
+	XMemset(element, 0, sizeof(*element));
 	XString_init(&element->m_key);
 	XBsonValue_init(&element->m_value, (XBsonType)0);
 }
@@ -208,7 +208,7 @@ bool XBsonDocument_insert_keyUtf8_string_ref(XBsonDocument* doc,
 	XBsonValue value;
 	if (!strValue)
 		return false;   /* NULL 入参不接管（AGENTS.md set/insert*_ref 三态） */
-	memset(&value, 0, sizeof(value));
+	XMemset(&value, 0, sizeof(value));
 	value.type = XBSON_TYPE_STRING;
 	value.data.str = strValue;   /* 指针接管：零分配 */
 	if (!doc || !key) {
@@ -226,7 +226,7 @@ bool XBsonDocument_insert_keyUtf8_array_ref(XBsonDocument* doc,
 	XBsonValue value;
 	if (!array)
 		return false;   /* NULL 入参不接管 */
-	memset(&value, 0, sizeof(value));
+	XMemset(&value, 0, sizeof(value));
 	value.type = XBSON_TYPE_ARRAY;
 	value.data.arr = array;      /* 指针接管：零分配 */
 	if (!doc || !key) {
@@ -243,7 +243,7 @@ bool XBsonDocument_insert_keyUtf8_document_ref(XBsonDocument* doc,
 	XBsonValue value;
 	if (!newDoc)
 		return false;   /* NULL 入参不接管 */
-	memset(&value, 0, sizeof(value));
+	XMemset(&value, 0, sizeof(value));
 	value.type = XBSON_TYPE_DOCUMENT;
 	value.data.doc = newDoc;     /* 指针接管：零分配 */
 	if (!doc || !key) {

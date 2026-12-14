@@ -191,7 +191,7 @@ static bool gs_read_bt_const(XCan* can, uint32_t* outFeature, uint32_t* outFclk,
 {
     uint8_t buf[XCAN_GS_BTC_SIZE];
     XDeviceUsbTransferResult r;
-    memset(buf, 0, sizeof(buf));
+    XMemset(buf, 0, sizeof(buf));
     r = gs_control(can, XCAN_GS_USB_BREQ_BT_CONST, can->m_channelIndex, true,
                    buf, (uint16_t)sizeof(buf));
     if (r != XDeviceUsbTransferResult_Ok) {
@@ -288,7 +288,7 @@ static bool gs_apply_bittiming(XCan* can, const XCanConfig* config)
                            sjwMax, brpMin, brpMax, brpInc,
                            &brp, &prop, &ps1, &ps2, &sjw))
         return false;
-    memset(bt, 0, sizeof(bt));
+    XMemset(bt, 0, sizeof(bt));
     gs_put_le32(bt + XCAN_GS_BT_OFF_PROP_SEG, prop);
     gs_put_le32(bt + XCAN_GS_BT_OFF_PHASE_SEG1, ps1);
     gs_put_le32(bt + XCAN_GS_BT_OFF_PHASE_SEG2, ps2);
@@ -309,7 +309,7 @@ static bool gs_set_mode(XCan* can, uint8_t mode, uint32_t flags)
 {
     uint8_t buf[XCAN_GS_MODE_SIZE];
     XDeviceUsbTransferResult r;
-    memset(buf, 0, sizeof(buf));
+    XMemset(buf, 0, sizeof(buf));
     gs_put_le32(buf + XCAN_GS_MODE_OFF_MODE, mode);
     gs_put_le32(buf + XCAN_GS_MODE_OFF_FLAGS, flags);
     r = gs_control(can, XCAN_GS_USB_BREQ_MODE, can->m_channelIndex, false,
@@ -421,8 +421,8 @@ bool xcan_open(XCan* can)
     if (!can) return false;
     if (can->m_open) { gs_error(can, XCanError_AlreadyOpen, 0); return false; }
 
-    memset(&options, 0, sizeof(options));
-    memset(&selector, 0, sizeof(selector));
+    XMemset(&options, 0, sizeof(options));
+    XMemset(&selector, 0, sizeof(selector));
     selector.m_vendorId = can->m_vendorId;
     selector.m_productId = can->m_productId;
     selector.m_deviceClass = 0xFFu;
@@ -431,7 +431,7 @@ bool xcan_open(XCan* can)
     /* candleLight 绑定 WinUSB 但用自定义设备接口类，必须按接口类 GUID 打开。 */
     {
         static const uint8_t gsGuid[16] = XCAN_GS_INTERFACE_GUID_BYTES;
-        memcpy(selector.m_interfaceGuid, gsGuid, sizeof(selector.m_interfaceGuid));
+        XMemcpy(selector.m_interfaceGuid, gsGuid, sizeof(selector.m_interfaceGuid));
     }
     options.m_selector = selector;
     options.m_ioEndpointIn = XDEVICE_USB_ENDPOINT_IN(XCAN_GS_EP_IN);
@@ -453,7 +453,7 @@ bool xcan_open(XCan* can)
     (void)XDeviceUsbHost_claimInterface(can->m_usbFd, can->m_interfaceNumber);
 
     /* 读 DEVICE_CONFIG 获取通道数与固件版本（能力来自 BT_CONST）。 */
-    memset(dc, 0, sizeof(dc));
+    XMemset(dc, 0, sizeof(dc));
     r = gs_control(can, XCAN_GS_USB_BREQ_DEVICE_CONFIG, can->m_channelIndex, true,
                    dc, (uint16_t)sizeof(dc));
     if (r == XDeviceUsbTransferResult_Ok) {
@@ -518,7 +518,7 @@ static XCanIoResult xcanGsSyncRx(XCan* can, XCanFrame* out, int32_t timeoutMs)
     XDeviceUsbTransferResult r;
     XCanFrame frame;
     uint32_t echoId = 0u;
-    memset(buf, 0, sizeof(buf));
+    XMemset(buf, 0, sizeof(buf));
     r = XDeviceUsbHost_transfer(can->m_usbFd,
                                 XDEVICE_USB_ENDPOINT_IN(XCAN_GS_EP_IN),
                                 buf, sizeof(buf), &transferred, timeoutMs);
@@ -560,7 +560,7 @@ static void xcanGsSubmitSlot(XCanGsRxJob* job)
 {
     XCan* can = job->m_can;
     XDeviceUsbTransferRequest request;
-    memset(&request, 0, sizeof(request));
+    XMemset(&request, 0, sizeof(request));
     request.m_endpoint = XDEVICE_USB_ENDPOINT_IN(XCAN_GS_EP_IN);
     request.m_transferType = XDeviceUsbTransferType_Bulk;
     request.m_data = job->m_buf;
@@ -812,7 +812,7 @@ static bool gs_parse_frame(const uint8_t* buf, size_t len, XCanFrame* out,
     dlc = buf[XCAN_GS_HF_OFF_DLC];
     flags = buf[XCAN_GS_HF_OFF_FLAGS];
     if (outEchoId) *outEchoId = echoId;
-    memset(out, 0, sizeof(*out));
+    XMemset(out, 0, sizeof(*out));
     if (id & XCAN_GS_EFF_FLAG) {
         out->m_idFormat = XCanIdFormat_Extended;
         out->m_id = id & XCAN_GS_EXT_ID_MASK;
@@ -850,7 +850,7 @@ XCanIoResult xcan_send(XCan* can, const XCanFrame* frame, int32_t timeoutMs)
         gs_error(can, XCanError_InvalidArgument, 0);
         return XCanIoResult_Error;
     }
-    memset(buf, 0, sizeof(buf));
+    XMemset(buf, 0, sizeof(buf));
     id = frame->m_id & (frame->m_idFormat == XCanIdFormat_Extended ?
                         XCAN_GS_EXT_ID_MASK : XCAN_GS_STD_ID_MASK);
     if (frame->m_idFormat == XCanIdFormat_Extended) id |= XCAN_GS_EFF_FLAG;
@@ -1038,7 +1038,7 @@ XCanProcessResult xcan_processEvents(XCan* can, int32_t timeoutMs)
             XFree_System(entry);
             if (can->m_callback) {
                 XCanEvent ev;
-                memset(&ev, 0, sizeof(ev));
+                XMemset(&ev, 0, sizeof(ev));
                 ev.m_type = XCanEventType_FrameReceived;
                 ev.m_context = XCanCallbackContext_Process;
                 ev.m_frame = frame;
@@ -1061,7 +1061,7 @@ XCanProcessResult xcan_processEvents(XCan* can, int32_t timeoutMs)
 bool xcan_getStatus(const XCan* can, XCanStatus* status)
 {
     if (!can || !status) return false;
-    memset(status, 0, sizeof(*status));
+    XMemset(status, 0, sizeof(*status));
     status->m_state = !can->m_open ? XCanBusState_Unknown :
                       (can->m_started ? XCanBusState_ErrorActive : XCanBusState_Stopped);
     status->m_receiveErrorCount = UINT32_MAX;
@@ -1082,7 +1082,7 @@ bool xcan_getStatus(const XCan* can, XCanStatus* status)
         request.m_value = can->m_channelIndex;
         request.m_index = 0u;
         request.m_length = (uint16_t)sizeof(buf);
-        memset(buf, 0, sizeof(buf));
+        XMemset(buf, 0, sizeof(buf));
         if (XDeviceUsbHost_controlTransfer(can->m_usbFd, &request, buf, sizeof(buf),
                                            &transferred, 200) ==
             XDeviceUsbTransferResult_Ok && transferred >= 12u) {

@@ -30,6 +30,7 @@
  * @author     XinYueC 团队
  ******************************************************************************/
 #include "XPlatformNativeWindow.h"
+#include "XMemory.h"
 
 #if defined(__ANDROID__) && XGUI_ON
 
@@ -249,7 +250,7 @@ typedef struct XPadState
  *           拿到 160 ⇒ **所有触摸被平移 −160 逻辑 px**（现场「点击整体
  *           偏左上、光标与落点差 320 物理 px」）+ 校准模式开机自启、
  *           吞掉前 4 个触摸。现象与根因取证见
- *           docs/DPR渲染层_Qt对齐_实施记录_20261109.md §八。
+ *           docs/Qt68对齐_整改台账_20261111.md#appendix-g §八。
  *           [清收 2026-11-12] 该误诊产物 runtime trim 通道（字段/逐点
  *           减法/XPad_setTouchCalibration 死函数）已按 AGENTS.md「补偿
  *           通道排除纪律」整批删除（a4d9af05 合规扫描 P1#9：全树零
@@ -613,7 +614,7 @@ XPAD_ALWAYS_INLINE uint16_t xpad_scaledLoad565(const uint8_t* s8, int srcBpp, in
 {
     if (srcBpp == 2) {
         uint16_t px;
-        memcpy(&px, s8 + (size_t)col * 2u, 2u);
+        XMemcpy(&px, s8 + (size_t)col * 2u, 2u);
         return px;
     }
     else {
@@ -797,7 +798,7 @@ static void xpad_scaledIntRow565(const XPadScaledPlan* p, int n)
                 ++s;
             }
             for (r = rr; r < rr2; ++r)
-                memcpy(p->m_dst + (size_t)(p->m_y0 + r) * p->m_dstBpl +
+                XMemcpy(p->m_dst + (size_t)(p->m_y0 + r) * p->m_dstBpl +
                            (size_t)(p->m_x0 + c0) * 2u,
                        tmp, (size_t)cn * 2u);
         }
@@ -838,7 +839,7 @@ static void xpad_scaledIntRow8888(const XPadScaledPlan* p, int n)
                 ++s;
             }
             for (r = rr; r < rr2; ++r)
-                memcpy(p->m_dst + (size_t)(p->m_y0 + r) * p->m_dstBpl +
+                XMemcpy(p->m_dst + (size_t)(p->m_y0 + r) * p->m_dstBpl +
                            (size_t)(p->m_x0 + c0) * 4u,
                        tmp, (size_t)cn * 4u);
         }
@@ -1100,7 +1101,7 @@ static void xpad_drawImage(ANativeWindow_Buffer* buf, const XImage* image,
                           (size_t)(y + row) * dstBpl + (size_t)x * 2u;
             int col;
             if (srcBpp == 2) {
-                memcpy(d8, s8, (size_t)w * 2u);
+                XMemcpy(d8, s8, (size_t)w * 2u);
             }
             else {
                 for (col = 0; col < w; ++col) {
@@ -1363,7 +1364,7 @@ static void xpad_clearRectPhys(ANativeWindow_Buffer* buf, int32_t winFmt,
     if (x1 <= x0 || y1 <= y0) return;
     rowBytes = (size_t)(x1 - x0) * bpp;
     for (r = y0; r < y1; ++r) {
-        memset((uint8_t*)buf->bits + (size_t)r * (size_t)buf->stride * bpp +
+        XMemset((uint8_t*)buf->bits + (size_t)r * (size_t)buf->stride * bpp +
                    (size_t)x0 * bpp,
                0, rowBytes);
     }
@@ -2006,7 +2007,7 @@ static bool xpad_present(XWindow* window, const XImage* image,
             size_t rowBytes = (size_t)buf.stride * bpp;
             int r;
             for (r = 0; r < buf.height; ++r)
-                memset(row8 + (size_t)r * rowBytes, 0, rowBytes);
+                XMemset(row8 + (size_t)r * rowBytes, 0, rowBytes);
 
             /*
              * 图层合成（画家算法）：按登记顺序把每个可见图层的最后提交
@@ -2551,6 +2552,30 @@ bool XPlatformNativeWindow_raise(XWindow* window)
 
 bool XPlatformNativeWindow_lower(XWindow* window)
 { (void)window; return true; }
+
+/* [2026-12-14 Android 构建补齐] 安卓没有桌面式「全局抓键/系统改尺寸会话」，
+ * 但契约符号必须存在（xguidemo.so 链接期 --no-undefined 报 undefined
+ * symbol: XPlatformNativeWindow_grabShortcut 等）。与 Unsupported 存根同
+ * 口径：能力不足如实返回 false，让上层降级到进程内匹配/置灰 UI，绝不假装
+ * 成功。 */
+bool XPlatformNativeWindow_grabShortcut(XWindow* window, int key,
+                                        XKeyboardModifiers modifiers)
+{ (void)window; (void)key; (void)modifiers; return false; }
+
+bool XPlatformNativeWindow_releaseShortcut(XWindow* window, int key,
+                                           XKeyboardModifiers modifiers)
+{ (void)window; (void)key; (void)modifiers; return false; }
+
+bool XPlatformNativeWindow_setShortcutEnabled(int key,
+                                              XKeyboardModifiers modifiers,
+                                              bool enabled)
+{ (void)key; (void)modifiers; (void)enabled; return false; }
+
+bool XPlatformNativeWindow_startSystemResize(XWindow* window, uint32_t edges)
+{ (void)window; (void)edges; return false; }
+
+bool XPlatformNativeWindow_startSystemMove(XWindow* window)
+{ (void)window; return false; }
 
 XPixmap* XPlatformNativeWindow_grabWindow(XWindowId window,
                                           int x, int y, int w, int h)

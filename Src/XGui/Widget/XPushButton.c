@@ -410,22 +410,35 @@ bool XPushButton_isDefault(const XPushButton* self)
     return self ? self->m_defaultButton : false;
 }
 
-/** @brief 递归清位：对话框子树内其他默认按钮解除 default 位。
- * @details 对标 Qt QPushButton::setDefault(true) 的
- *          dlg->findChildren<QPushButton*>() 清位循环。框架 vtable 无
- *          父类链可遍历（XVtable 无继承元数据），无法做「XPushButton
- *          及其派生」的通用 qobject_cast 等价判定，故按现役派生清单
- *          （XPushButton/XCommandLinkButton）精确匹配 vtable；新增
- *          派生类需在此补登记，否则其默认位不参与互斥（保守方向：
- *          只可能漏清位，不会误清非按钮对象）。 */
+/** @brief 递归清位：**同一窗口内**其他默认按钮解除 default 位。
+ * @details 对标 Qt QDialogPrivate::setDefault（qdialog.cpp:412-429）：
+ *          `QList<QPushButton*> list = q->findChildren<QPushButton*>();
+ *          for (...) { QPushButton *pb = list.at(i);
+ *          if (pb->window() == q) { ... if (pb != pushButton)
+ *          pb->setDefault(false); } }`——只清 `window()` 等于该对话框的
+ *          按钮；嵌套子窗（子对话框/弹层）里的按钮 `window()` 是那个
+ *          子窗 ⇒ **不动**。此前本实现整棵子树递归清位（含嵌套子窗），
+ *          与 Qt 不符。
+ *          框架 vtable 无父类链可遍历（XVtable 无继承元数据），无法做
+ *          「XPushButton 及其派生」的通用 qobject_cast 等价判定，故按
+ *          现役派生清单（XPushButton/XCommandLinkButton）精确匹配 vtable；
+ *          新增派生类需在此补登记，否则其默认位不参与互斥（保守方向：
+ *          只可能漏清位，不会误清非按钮对象）。
+ *          X 侧「window()」= 最近祖先窗口（XWidget_topLevelWidget，与
+ *          Qt QWidget::window 同口径）：子窗的顶层就是它自己（对话框
+ *          类型带 Window 位，XWindow.h:186 的 Dialog=0x3 含 0x1）⇒
+ *          顶层不同即整棵子树剪掉（更深的子孙只会离更近的子窗更近）。 */
 static void pushbutton_clearSiblingDefaults(XObject* object,
                                             XPushButton* except)
 {
     const XVector* children;
     XVector* kids;
+    XWidget* scope = NULL;
     int64_t i;
     int64_t n;
     if (!object) return;
+    if (object->m_is_widget)
+        scope = XWidget_topLevelWidget((const XWidget*)object);
     children = XObject_children(object);
     if (!children) return;
     kids = (XVector*)children;
@@ -436,6 +449,10 @@ static void pushbutton_clearSiblingDefaults(XObject* object,
         if (!slot) continue;
         child = *slot;
         if (!child) continue;
+        /* 同窗过滤（Qt `pb->window() == q`）：跨窗子树不参与本次清位。 */
+        if (scope && child->m_is_widget &&
+            XWidget_topLevelWidget((const XWidget*)child) != scope)
+            continue;
         if (child != (XObject*)except) {
             XVtable* vt = XClassGetVtable(child);
 
@@ -584,7 +601,12 @@ void XPushButton_showMenu(XPushButton* self)
     XPoint pos;
 
     if (!self || !self->m_menu) return;
-    if (!XWidget_isEnabled((XWidget*)self)) return;
+    /* [2026-12-10 showMenu 对齐] 只判「无菜单」，**不判禁用**（对标 Qt
+     * qpushbutton.cpp:560-567 showMenu：`if (!d || !d->menu) return;`
+     * 文档口径「没有菜单就什么都不做」——禁用只挡用户输入路径
+     * （pressed 不发射，见 pushbutton_popupPressedSlot 的闸），编程
+     * 直调 showMenu 照常 setDown(true) + 弹层；此前多一条 isEnabled
+     * 早退 ⇒ 禁用按钮直调不弹、down 不变，是对 Qt 的偏离）。 */
     /* 对标 Qt qpushbutton.cpp:560-568 showMenu→popupPressed：setDown(true)
      * 后弹层；aboutToHide 时恢复 down（同 XToolButton_showMenu 口径）。
      * 弹出位置取按钮全局坐标正下方（对标 adjustedMenuPosition 的按钮

@@ -1,5 +1,6 @@
 ﻿#include "XPrintf.h"
 #include"XPair.h"
+#include "XMemory.h"
 #include"XContainer.h"
 #include"XVariantTypeOps.h"
 #include"XVariant.h"
@@ -24,8 +25,8 @@ void XPair_init(XPair* this_pair, const size_t firstTypeSize, const size_t secon
 	this_pair->m_firstTypeSize = firstTypeSize;
 	this_pair->m_secondTypeSize = secondTypeSize;
 
-	memset(XPair_first(this_pair), 0, firstTypeSize);
-	memset(XPair_second(this_pair), 0, secondTypeSize);
+	XMemset(XPair_first(this_pair), 0, firstTypeSize);
+	XMemset(XPair_second(this_pair), 0, secondTypeSize);
 }
 XPair* XPair_create(const size_t firstTypeSize, const size_t secondTypeSize)
 {
@@ -67,18 +68,18 @@ void XPair_copy(XPair* this_pair, const XPair* copy)
 {
 	if (this_pair == NULL || copy == NULL||this_pair->m_firstTypeSize!=copy->m_firstTypeSize||this_pair->m_secondTypeSize!=copy->m_secondTypeSize)
 		return;
-	memcpy(XPair_first(this_pair), XPair_first((XPair*)copy), copy->m_firstTypeSize);
-	memcpy(XPair_second(this_pair), XPair_second((XPair*)copy), copy->m_secondTypeSize);
+	XMemcpy(XPair_first(this_pair), XPair_first((XPair*)copy), copy->m_firstTypeSize);
+	XMemcpy(XPair_second(this_pair), XPair_second((XPair*)copy), copy->m_secondTypeSize);
 }
 
 void XPair_move(XPair* this_pair, XPair* move)
 {
 	if (this_pair == NULL || move == NULL || this_pair->m_firstTypeSize != move->m_firstTypeSize || this_pair->m_secondTypeSize != move->m_secondTypeSize)
 		return;
-	memcpy(XPair_first(this_pair), XPair_first(move), move->m_firstTypeSize);
-	memcpy(XPair_second(this_pair), XPair_second(move), move->m_secondTypeSize);
-	memset(XPair_first(move), 0, move->m_firstTypeSize);
-	memset(XPair_second(move), 0, move->m_secondTypeSize);
+	XMemcpy(XPair_first(this_pair), XPair_first(move), move->m_firstTypeSize);
+	XMemcpy(XPair_second(this_pair), XPair_second(move), move->m_secondTypeSize);
+	XMemset(XPair_first(move), 0, move->m_firstTypeSize);
+	XMemset(XPair_second(move), 0, move->m_secondTypeSize);
 }
 
 void XPair_insert(XPair* this_pair, void* firstData, void* secondData)
@@ -92,9 +93,9 @@ void XPair_insertFirst(XPair* this_pair, void* firstData)
 	if (ISNULL(this_pair, ""))
 		return;
 	if(firstData)
-		memcpy(XPair_first(this_pair), firstData, this_pair->m_firstTypeSize);
+		XMemcpy(XPair_first(this_pair), firstData, this_pair->m_firstTypeSize);
 	else
-		memset(XPair_first(this_pair), 0, this_pair->m_firstTypeSize);
+		XMemset(XPair_first(this_pair), 0, this_pair->m_firstTypeSize);
 }
 
 void XPair_insertSecond(XPair* this_pair, void* secondData)
@@ -103,11 +104,11 @@ void XPair_insertSecond(XPair* this_pair, void* secondData)
 		return;
 	if(secondData!=NULL)
 	{
-		memcpy(XPair_second(this_pair), secondData, this_pair->m_secondTypeSize);
+		XMemcpy(XPair_second(this_pair), secondData, this_pair->m_secondTypeSize);
 	}
 	else
 	{
-		memset(XPair_second(this_pair), 0, this_pair->m_secondTypeSize);
+		XMemset(XPair_second(this_pair), 0, this_pair->m_secondTypeSize);
 	}
 }
 void* XPair_first(XPair* this_pair)
@@ -140,8 +141,8 @@ void XPair_delete(XPair* this_pair)
 
 int32_t XPair_compare(const XPair* lhs, const XPair* rhs)
 {
-	if (memcmp(XPair_first(lhs), XPair_first(rhs), lhs->m_firstTypeSize)==0&&
-		memcmp(XPair_second(lhs), XPair_second(rhs), lhs->m_secondTypeSize)==0)
+	if (XMemcmp(XPair_first(lhs), XPair_first(rhs), lhs->m_firstTypeSize)==0&&
+		XMemcmp(XPair_second(lhs), XPair_second(rhs), lhs->m_secondTypeSize)==0)
 		return XCompare_Equality;
 	return XCompare_Other;
 }

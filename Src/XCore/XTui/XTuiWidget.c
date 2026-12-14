@@ -4,6 +4,7 @@
  */
 
 #include "XTuiWidget.h"
+#include "XMemory.h"
 
 #if XTUI_ON && XTUI_WIDGET_ON
 #include <string.h>
@@ -69,7 +70,7 @@ static bool copyName(XTuiWidget* dest, const XTuiWidget* src)
     char* name = (char*)XMalloc_System(len + 1);
     if (!name)
         return false;
-    memcpy(name, src->m_name, len + 1);
+    XMemcpy(name, src->m_name, len + 1);
     if (dest->m_name)
         XFree_System(dest->m_name);
     dest->m_name = name;
@@ -138,7 +139,7 @@ void XTuiWidget_init(XTuiWidget* widget)
 {
     if (!widget)
         return;
-    memset(((XClass*)widget) + 1, 0, sizeof(XTuiWidget) - sizeof(XClass));
+    XMemset(((XClass*)widget) + 1, 0, sizeof(XTuiWidget) - sizeof(XClass));
     XClass_init(widget);
     XClassGetVtable(widget) = XTuiWidget_class_init();
     widget->m_rect.x = 0;
@@ -240,7 +241,7 @@ void XTuiWidget_setName(XTuiWidget* self, const char* name)
     char* copy = (char*)XMalloc_System(len + 1);
     if (!copy)
         return;
-    memcpy(copy, name, len + 1);
+    XMemcpy(copy, name, len + 1);
     if (self->m_name)
         XFree_System(self->m_name);
     self->m_name = copy;

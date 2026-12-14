@@ -7,7 +7,9 @@
  *             forceShow 直接 XWidget_show。setBar 接管进度条所有权（旧
  *             进度条删除、新进度条成为子控件；NULL 为无操作）。
  *             open_2 对标 QDialog::open(receiver,member)：窗口模态非阻
- *             塞显示 + finished 临时连接 + 关闭事件收口自动断开。
+ *             塞显示 + canceled 临时连接（Qt qprogressdialog.cpp:823-834
+ *             连的是 canceled() 而非 finished(int)）+ 取消/reset/关闭收口
+ *             自动断开（对标 reset→_q_disconnectOnClose，:565-571）。
  * @note       本文件不依赖任何平台 API；子控件布局与原生进度面板为后续扩展。
  * @author     XinYueC 团队
  */
@@ -44,6 +46,8 @@
 #endif
 
 /* ==================== 内部辅助 ==================== */
+
+static void xpd_openCleanup(XProgressDialog* self); /* open_2 收口（取消/reset/关闭共用）。 */
 
 /** @brief 对象字模行高（字库位图行高 × 像素缩放；XLabel label_lineHeight
  *         同源口径：scale = pixelSize>0 ? pixelSize : 位图行高）。 */
@@ -328,11 +332,14 @@ static XSize VXProgressDialog_sizeHintSlot(const XWidget* self)
 }
 
 #if XABSTRACTBUTTON_ON && XPUSHBUTTON_ON
-/** @brief 自定义取消按钮 clicked → 发 canceled() → cancel()（对标 Qt
- *         构造期 `connect(d->cancel, clicked, this, canceled)` 与
+/** @brief 自定义取消按钮 clicked → 发 canceled() → cancel() → open_2 收口
+ *         （对标 Qt 构造期 `connect(d->cancel, clicked, this, canceled)` 与
  *         `connect(canceled, cancel())` 两段链路，qprogressdialog.cpp:
- *         80/373）。2026-11-23 C1 起 cancel() 自身不再发射信号，故本槽
- *         按 Qt 次序先发射再收口。 */
+ *         80/373；cancel→reset→排队 `_q_disconnectOnClose`，:580-587/
+ *         565-571）。2026-11-23 C1 起 cancel() 自身不再发射信号，故本槽
+ *         按 Qt 次序先发射（open_2 的 receiver 槽此刻被调一次）再取消，
+ *         随后收口断开该临时连接——Qt 靠 reset 里的 Queued 断开，X 无
+ *         元对象队列，直接在取消路径同步收口（取消后再点不再误触发）。 */
 static void xprogressdialog_cancelClickedSlot(XObject* receiver, XVarList* args)
 {
     XProgressDialog* self = (XProgressDialog*)receiver;
@@ -340,6 +347,7 @@ static void xprogressdialog_cancelClickedSlot(XObject* receiver, XVarList* args)
     if (!self) return;
     xprogressdialog_emitVoid(self, (size_t)XProgressDialog_canceled_signal);
     XProgressDialog_cancel(self);
+    xpd_openCleanup(self);
 }
 #endif
 
@@ -412,27 +420,29 @@ static void VXProgressDialog_showEvent(XWidget* self, XEvent* event)
         xpd_timerStop(dlg);
 }
 
-/** @brief open_2 收口清理：断开临时连接并清空记录字段（对标
- *         QDialog::open 的 receiverToDisconnectOnClose 断开收尾；
- *         XMessageBox openCleanup 同型）。未 open 过或已清理时为空
- *         操作（幂等）。 */
+/** @brief open_2 收口清理：断开 canceled→receiver 临时连接并清空记录字段
+ *         （对标 QProgressDialogPrivate::_q_disconnectOnClose，
+ *         qprogressdialog.cpp:145-153 断的正是 SIGNAL(canceled())；
+ *         XMessageBox openCleanup 同型）。未 open 过或已清理时为空操作
+ *         （幂等）。取消/reset/关闭三条路径共用此收口。 */
 static void xpd_openCleanup(XProgressDialog* self)
 {
     if (!self) return;
     if (self->m_openReceiver && self->m_openMember) {
         XObject_disconnect((XObject*)self,
-                             (size_t)XDialog_finished_signal,
+                             (size_t)XProgressDialog_canceled_signal,
                              self->m_openReceiver, self->m_openMember);
     }
     self->m_openReceiver = NULL;
     self->m_openMember = NULL;
 }
 
-/** @brief 关闭事件：先走父类收口（[×] 经 reject→done 发射 finished——
- *         open_2 的 receiver 恰回调一次），随后断开 open_2 临时连接
- *         （对标 XMessageBox closeEvent 的健壮性收口：Qt 关闭路径自身
- *         不断开，此处按头文件契约「关闭时自动断开」补齐；事件被
- *         ignore 的未关闭不发 finished、连接保持武装）。 */
+/** @brief 关闭事件：先走父类收口，随后断开 open_2 临时连接（兜底）。
+ *         Qt 的 closeEvent 先 emit canceled()（qprogressdialog.cpp:744-748
+ *         ⇒ open_2 的 receiver 槽被调 + reset 排队断开），X 关闭路径不发
+ *         canceled，故此处保留健壮性兜底收口：即使取消按钮未被点击，
+ *         [×] 关闭也断开连接（对标 XMessageBox closeEvent 同型）；事件被
+ *         ignore 的未关闭维持连接武装。 */
 static void VXProgressDialog_closeEvent(XWidget* self, XEvent* event)
 {
     XClass_Parent(XDialog, EXWidget_CloseEvent,
@@ -926,7 +936,12 @@ void XProgressDialog_open_2(XProgressDialog* self, XObject* receiver,
     self->m_openReceiver = receiver;
     self->m_openMember = member;
     if (receiver) {
-        XObject_connect((XObject*)self, (size_t)XDialog_finished_signal,
+        /* Qt open(receiver,member) 连的是 canceled()（qprogressdialog.cpp:
+         * 828-834 `connect(this, SIGNAL(canceled()), receiver, member)`），
+         * 不是 finished(int)；取消按钮点击/Escape 发射 canceled 即回调
+         * receiver，取消/reset 后由 xpd_openCleanup 断开。 */
+        XObject_connect((XObject*)self,
+                          (size_t)XProgressDialog_canceled_signal,
                           receiver, member, XConnectionType_Direct);
     }
     /* 对标 QDialog::open：窗口模态显示并立即返回。 */

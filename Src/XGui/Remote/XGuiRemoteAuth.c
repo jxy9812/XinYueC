@@ -85,7 +85,7 @@ bool XGuiRemoteAuth_storeSetPassword(XGuiRemoteAuthServerStore* store,
         XClassDelete(digest);
         return false;
     }
-    memcpy(store->passwordHash, data, XGUI_REMOTE_AUTH_RESPONSE_BYTES);
+    XMemcpy(store->passwordHash, data, XGUI_REMOTE_AUTH_RESPONSE_BYTES);
     XClassDelete(digest);
     store->hasPassword = true;
     return true;
@@ -136,7 +136,7 @@ bool XGuiRemoteAuth_serverAccessPassword(
     if (has) {
         size_t n = sizeof(XGRA_PASSWORD_MASK) - 1;
         if (n > cap - 1) n = cap - 1;
-        memcpy(maskedOutUtf8, XGRA_PASSWORD_MASK, n);
+        XMemcpy(maskedOutUtf8, XGRA_PASSWORD_MASK, n);
         maskedOutUtf8[n] = '\0';
     }
     else {
@@ -202,7 +202,7 @@ bool XGuiRemoteAuth_clientSetPassword(char* buf, size_t cap,
     if (!passwordUtf8) return false;
     n = strlen(passwordUtf8);
     if (n >= cap) n = cap - 1;
-    memcpy(buf, passwordUtf8, n);
+    XMemcpy(buf, passwordUtf8, n);
     return true;
 }
 
@@ -231,8 +231,8 @@ bool XGuiRemoteAuth_clientComputeResponse(const char* passwordUtf8,
                                        passwordUtf8, strlen(passwordUtf8),
                                        XCryptographicHash_Sha256);
     if (view.m_size != (int64_t)sizeof(storedHash)) return false;
-    memcpy(concat, storedHash, sizeof(storedHash));
-    memcpy(concat + sizeof(storedHash), nonce, nonceBytes);
+    XMemcpy(concat, storedHash, sizeof(storedHash));
+    XMemcpy(concat + sizeof(storedHash), nonce, nonceBytes);
     /* 第二轮: response = SHA256(storedHash || nonce)。 */
     view = XCryptographicHash_hashInto((char*)outResponse,
                                        XGUI_REMOTE_AUTH_RESPONSE_BYTES,

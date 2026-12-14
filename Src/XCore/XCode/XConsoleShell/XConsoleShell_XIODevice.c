@@ -4,6 +4,7 @@
  */
 
 #include "XConsoleShell_XIODevice.h"
+#include "XMemory.h"
 
 #if XCONSOLE_SHELL_ON && XCONSOLE_SHELL_IO_ON && XCONSOLE_SHELL_XIODEVICE_BACKEND_ON
 
@@ -43,7 +44,7 @@ bool XConsoleShellXIODeviceAdapter_makeIo(
     XConsoleShellXIODeviceAdapter* adapter, XConsoleShellIo* io)
 {
     if (!adapter || !adapter->device || !io) return false;
-    memset(io, 0, sizeof(*io));
+    XMemset(io, 0, sizeof(*io));
     io->read = xcs_xiodevice_read;
     io->write = xcs_xiodevice_write;
     io->flush = xcs_xiodevice_flush;

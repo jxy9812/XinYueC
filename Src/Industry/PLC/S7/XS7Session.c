@@ -78,7 +78,7 @@ static void xs7SessionParseMore(XS7Session* session)
         case XS7Session_CrSent: {
             /* 期望 CC（连接确认） */
             XS7CotpCcInfo info;
-            memset(&info, 0, sizeof(info));
+            XMemset(&info, 0, sizeof(info));
             if (XS7Cotp_parseCc(data, total, &info)) {
                 /* CC 接受：状态保持 CrSent，等客户端调 buildNextHandshake 发 Setup */
                 XByteArray_remove_base(session->m_buffer, 0, (int64_t)total);
@@ -248,7 +248,7 @@ bool XS7Session_buildNextHandshake(XS7Session* session, XByteArray* outFrame)
 
         uint8_t dt[40];
         dt[0] = 0x02; dt[1] = XS7COTP_PDU_DT; dt[2] = 0x80;   /* COTP DT 头 */
-        memcpy(dt + 3, pdu, pduLen);
+        XMemcpy(dt + 3, pdu, pduLen);
 
         XByteArray_clear_base(outFrame);
         if (XS7Tpkt_wrap(outFrame, dt, 3 + pduLen) == 0) {

@@ -414,7 +414,7 @@ static DemoServer* demo_server_start(uint16_t port)
     DemoServer* ds = (DemoServer*)XMalloc_System(sizeof(DemoServer));
     if (!ds)
         return NULL;
-    memset(ds, 0, sizeof(DemoServer));
+    XMemset(ds, 0, sizeof(DemoServer));
 
     ds->srv = XLinkServer_create();
     if (!ds->srv) {

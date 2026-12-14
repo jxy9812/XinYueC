@@ -49,7 +49,7 @@ void XStepMotor_init(XStepMotor* motor, XSwitchDeviceBase* ENA, XSwitchDeviceBas
 	if (motor == NULL || PUL == NULL)
 		return NULL;
 	//开始初始化
-	memset(motor, 0, sizeof(XStepMotor));
+	XMemset(motor, 0, sizeof(XStepMotor));
 	XObject_init(motor);
 	XClassGetVtable(motor) = XStepMotor_class_init();
 	motor->m_ena = ENA;

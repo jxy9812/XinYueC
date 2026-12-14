@@ -141,10 +141,10 @@ bool XUpgradePackage_parseHeader(XUpgradePackageHeader* out, const uint8_t* byte
     if (!out || !bytes || size < XUPGRADE_PACKAGE_FIXED_HEADER_SIZE) {
         return false;                       /* 长度不足 */
     }
-    if (memcmp(bytes, XUPGRADE_PACKAGE_MAGIC, 4) != 0) {
+    if (XMemcmp(bytes, XUPGRADE_PACKAGE_MAGIC, 4) != 0) {
         return false;                       /* 魔数不为 "XUPK" */
     }
-    memset(&header, 0, sizeof(header));
+    XMemset(&header, 0, sizeof(header));
     header.m_format = xupgrade_le32(bytes + 4);
     if (header.m_format != XUPGRADE_PACKAGE_FORMAT) {
         return false;                       /* 只接受格式版本 1 */
@@ -158,7 +158,7 @@ bool XUpgradePackage_parseHeader(XUpgradePackageHeader* out, const uint8_t* byte
         return false;                       /* 数据区起点不得小于定长头 */
     }
     header.m_payloadSize = xupgrade_le64(bytes + 16);
-    memcpy(header.m_payloadSha256, bytes + 24, XUPGRADE_SHA256_BIN_SIZE);
+    XMemcpy(header.m_payloadSha256, bytes + 24, XUPGRADE_SHA256_BIN_SIZE);
     *out = header;
     return true;
 }
@@ -186,8 +186,8 @@ bool XUpgradePackage_parseEntry(XUpgradePackageEntry* out, const uint8_t* bytes,
     if (nameLen + xupgrade_entryFixedSize > size) {
         return false;                       /* 条目定长部分越界 */
     }
-    memset(&entry, 0, sizeof(entry));
-    memcpy(entry.m_name, bytes + 2, nameLen);   /* memset 已清零，NUL 结尾有保证 */
+    XMemset(&entry, 0, sizeof(entry));
+    XMemcpy(entry.m_name, bytes + 2, nameLen);   /* memset 已清零，NUL 结尾有保证 */
     if (!XUpgradePackage_checkEntryName(entry.m_name)) {
         return false;                       /* 路径逃逸/非法字符 */
     }
@@ -198,7 +198,7 @@ bool XUpgradePackage_parseEntry(XUpgradePackageEntry* out, const uint8_t* bytes,
     entry.m_rawSize = xupgrade_le64(bytes + 3u + nameLen);
     entry.m_compSize = xupgrade_le64(bytes + 11u + nameLen);
     entry.m_offset = xupgrade_le64(bytes + 19u + nameLen);
-    memcpy(entry.m_sha256, bytes + 27u + nameLen, XUPGRADE_SHA256_BIN_SIZE);
+    XMemcpy(entry.m_sha256, bytes + 27u + nameLen, XUPGRADE_SHA256_BIN_SIZE);
     if ((entry.m_flags & XUPGRADE_PACKAGE_FLAG_ZLIB) == 0u && entry.m_rawSize != entry.m_compSize) {
         return false;                       /* 未压缩条目两尺寸必须相等 */
     }
@@ -280,12 +280,12 @@ bool XUpgradePackage_writeHeader(uint8_t* out, size_t cap, size_t* used, const X
     if (cap < XUPGRADE_PACKAGE_FIXED_HEADER_SIZE) {
         return false;
     }
-    memcpy(out, XUPGRADE_PACKAGE_MAGIC, 4);
+    XMemcpy(out, XUPGRADE_PACKAGE_MAGIC, 4);
     xupgrade_put32(out + 4, header->m_format);
     xupgrade_put32(out + 8, header->m_entryCount);
     xupgrade_put32(out + 12, header->m_headerSize);
     xupgrade_put64(out + 16, header->m_payloadSize);
-    memcpy(out + 24, header->m_payloadSha256, XUPGRADE_SHA256_BIN_SIZE);
+    XMemcpy(out + 24, header->m_payloadSha256, XUPGRADE_SHA256_BIN_SIZE);
     *used = XUPGRADE_PACKAGE_FIXED_HEADER_SIZE;
     return true;
 }
@@ -317,12 +317,12 @@ bool XUpgradePackage_writeEntry(uint8_t* out, size_t cap, size_t* used, const XU
         return false;
     }
     xupgrade_put16(out, (uint16_t)nameLen);
-    memcpy(out + 2, entry->m_name, nameLen);
+    XMemcpy(out + 2, entry->m_name, nameLen);
     out[2u + nameLen] = entry->m_flags;
     xupgrade_put64(out + 3u + nameLen, entry->m_rawSize);
     xupgrade_put64(out + 11u + nameLen, entry->m_compSize);
     xupgrade_put64(out + 19u + nameLen, entry->m_offset);
-    memcpy(out + 27u + nameLen, entry->m_sha256, XUPGRADE_SHA256_BIN_SIZE);
+    XMemcpy(out + 27u + nameLen, entry->m_sha256, XUPGRADE_SHA256_BIN_SIZE);
     *used = nameLen + xupgrade_entryFixedSize;
     return true;
 }
@@ -422,7 +422,7 @@ extern bool XUpgradeVerify_sha256Digest(const uint8_t* data, size_t len, uint8_t
 /** @brief 比较两个二进制 SHA-256 摘要是否一致。 */
 static bool xupgrade_digestEqual(const uint8_t* a, const uint8_t* b)
 {
-    return memcmp(a, b, XUPGRADE_SHA256_BIN_SIZE) == 0;
+    return XMemcmp(a, b, XUPGRADE_SHA256_BIN_SIZE) == 0;
 }
 #endif /* XUPGRADE_VERIFY_ON */
 

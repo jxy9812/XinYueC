@@ -92,7 +92,7 @@ static void region_replace(XRegion* out, XRegion* replacement)
         (replacement->count == 0 || out->rects))
     {
         if (replacement->count > 0)
-            memcpy(out->rects, replacement->rects,
+            XMemcpy(out->rects, replacement->rects,
                    (size_t)replacement->count * sizeof(XRect));
         out->count = replacement->count;
         XRegion_deinit(replacement);
@@ -110,7 +110,7 @@ static void region_remove_at(XRegion* self, int index)
 {
     if (!self || index < 0 || index >= self->count) return;
     if (index + 1 < self->count)
-        memmove(&self->rects[index], &self->rects[index + 1],
+        XMemmove(&self->rects[index], &self->rects[index + 1],
                 (size_t)(self->count - index - 1) * sizeof(XRect));
     --self->count;
 }
@@ -638,7 +638,7 @@ void XRegion_copy(const XRegion* self, XRegion* out)
         return;
     }
     if (!region_reserve(out, self->count)) return;
-    memcpy(out->rects, self->rects, (size_t)self->count * sizeof(XRect));
+    XMemcpy(out->rects, self->rects, (size_t)self->count * sizeof(XRect));
     out->count = self->count;
 }
 

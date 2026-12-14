@@ -725,7 +725,7 @@ static bool imePhraseLoadBinary(char* blob, int32_t raw)
         return false;
     }
     entriesRegion = u + XIPB_HEADER_SIZE;
-    memcpy(slim, blob + XIPB_HEADER_SIZE + (size_t)entryCount * XIPB_ENTRY_SIZE,
+    XMemcpy(slim, blob + XIPB_HEADER_SIZE + (size_t)entryCount * XIPB_ENTRY_SIZE,
            (size_t)wordsLen);
     /* ⑧O(n) 逐条 walk：六规则的 bin 等价物，无生成期信任假设。 */
     for (i = 0; i < entryCount; ++i)

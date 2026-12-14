@@ -175,14 +175,19 @@ XDockWidget* XDockWidget_create_ex(XMemoryType memory,
                                    XWidget* parent, XWidgetFlags flags);
 
 /** @brief X停靠控件set控件（对标 Qt 同名接口）。
- * @details 对标 Qt setWidget 的替换语义：首次设置装入内容并立即摆到
- *          标题条以下全部区域；已有内容时二次调用先摘除旧控件（脱离本
- *          面板父链、不删除，所有权转移给调用方，对标 Qt 旧 widget 由
- *          调用方管理），再装入新控件。内容矩形随后随面板停靠/浮动/
- *          缩放恒跟随（标题条以下全部区域，经 ResizeEvent 重摆）。
+ * @details 对标 Qt setWidget 的替换语义（qdockwidget.cpp:1385-1389 →
+ *          setWidgetForRole:408-417）：首次设置装入内容并立即摆到标题
+ *          条以下全部区域；已有内容时二次调用**隐藏旧控件并让出内容槽**
+ *          （old->hide() + removeWidget(old)，不改父子关系）——旧件
+ *          仍是本面板的隐藏子件：parentWidget() 恒为本面板、随本面板
+ *          析构连带释放（QLayout::removeWidget 不写 parent；「旧 widget
+ *          由调用方管理」的旧口径与 Qt 相反，2026-12 订正）。
+ *          内容矩形随后随面板停靠/浮动/缩放恒跟随（标题条以下全部
+ *          区域，经 ResizeEvent 重摆）。
  * @param self 目标控件指针。
  * @param widget 子控件指针；传入与当前内容相同的指针时忽略（对齐 Qt
- *               setWidget 的同指针幂等）；可为 NULL 表示摘除当前内容。
+ *               setWidget 的同指针幂等）；可为 NULL 表示摘除当前内容
+ *               （旧内容同样只隐藏、保持挂父）。
  * @return 无返回值。
  */
 void XDockWidget_setWidget(XDockWidget* self, XWidget* widget);

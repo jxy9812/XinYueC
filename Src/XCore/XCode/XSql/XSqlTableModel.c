@@ -49,7 +49,7 @@ XVtable* XSqlTableModel_class_init(void)
 void XSqlTableModel_init(XSqlTableModel* model, const XSqlDatabase* database)
 {
     if (!model) return;
-    memset(((unsigned char*)model) + sizeof(XSqlQueryModel), 0, sizeof(*model) - sizeof(XSqlQueryModel));
+    XMemset(((unsigned char*)model) + sizeof(XSqlQueryModel), 0, sizeof(*model) - sizeof(XSqlQueryModel));
     XSqlQueryModel_init(&model->m_parent);
     XClassSetVtable(model, XSqlTableModel);
     model->m_strategy = XSqlTableEditStrategy_OnRowChange;
@@ -62,7 +62,7 @@ XSqlTableModel* XSqlTableModel_create_ex(XMemoryType memory, const XSqlDatabase*
 {
     XSqlTableModel* model = (XSqlTableModel*)XMemory_malloc(sizeof(XSqlTableModel), memory);
     if (!model) return NULL;
-    memset(model, 0, sizeof(*model));
+    XMemset(model, 0, sizeof(*model));
     XSqlTableModel_init(model, database);
     Set_Class_Memory(model, memory); Set_Class_IsHeap(model, true);
     return model;
@@ -115,15 +115,15 @@ static bool xsql_table_reserve_dirty(XSqlTableModel* model, size_t wanted)
         return false;
     }
     oldCapacity = model->m_dirtyCapacity;
-    memset(dirty, 0, capacity * sizeof(bool));
-    memset(inserted, 0, capacity * sizeof(bool));
-    memset(deleted, 0, capacity * sizeof(bool));
-    memset(originals, 0, capacity * sizeof(XSqlRecord*));
+    XMemset(dirty, 0, capacity * sizeof(bool));
+    XMemset(inserted, 0, capacity * sizeof(bool));
+    XMemset(deleted, 0, capacity * sizeof(bool));
+    XMemset(originals, 0, capacity * sizeof(XSqlRecord*));
     if (oldCapacity) {
-        memcpy(dirty, model->m_dirty, oldCapacity * sizeof(bool));
-        memcpy(inserted, model->m_inserted, oldCapacity * sizeof(bool));
-        memcpy(deleted, model->m_deleted, oldCapacity * sizeof(bool));
-        memcpy(originals, model->m_originalRows, oldCapacity * sizeof(XSqlRecord*));
+        XMemcpy(dirty, model->m_dirty, oldCapacity * sizeof(bool));
+        XMemcpy(inserted, model->m_inserted, oldCapacity * sizeof(bool));
+        XMemcpy(deleted, model->m_deleted, oldCapacity * sizeof(bool));
+        XMemcpy(originals, model->m_originalRows, oldCapacity * sizeof(XSqlRecord*));
     }
     if (model->m_dirty) XFree_System(model->m_dirty);
     if (model->m_inserted) XFree_System(model->m_inserted);
@@ -196,10 +196,10 @@ static void xsql_table_remove_row_state(XSqlTableModel* model, int row, size_t o
     tail = oldCount - (size_t)row - 1;
     xsql_table_clear_original(model, row);
     if (tail) {
-        memmove(&model->m_dirty[row], &model->m_dirty[row + 1], tail * sizeof(bool));
-        memmove(&model->m_inserted[row], &model->m_inserted[row + 1], tail * sizeof(bool));
-        memmove(&model->m_deleted[row], &model->m_deleted[row + 1], tail * sizeof(bool));
-        memmove(&model->m_originalRows[row], &model->m_originalRows[row + 1],
+        XMemmove(&model->m_dirty[row], &model->m_dirty[row + 1], tail * sizeof(bool));
+        XMemmove(&model->m_inserted[row], &model->m_inserted[row + 1], tail * sizeof(bool));
+        XMemmove(&model->m_deleted[row], &model->m_deleted[row + 1], tail * sizeof(bool));
+        XMemmove(&model->m_originalRows[row], &model->m_originalRows[row + 1],
                 tail * sizeof(XSqlRecord*));
     }
     model->m_dirty[oldCount - 1] = false;
@@ -356,7 +356,7 @@ bool XSqlTableModel_removeRows(XSqlTableModel* model, int row, int count)
         if (model->m_inserted[target]) {
             XClassDelete(model->m_parent.m_rows[target]);
             if (oldCount > (size_t)target + 1)
-                memmove(&model->m_parent.m_rows[target], &model->m_parent.m_rows[target + 1],
+                XMemmove(&model->m_parent.m_rows[target], &model->m_parent.m_rows[target + 1],
                         (oldCount - (size_t)target - 1) * sizeof(XSqlRecord*));
             xsql_table_remove_row_state(model, target, oldCount);
             --model->m_parent.m_rowCount;
@@ -382,7 +382,7 @@ bool XSqlTableModel_insertRows(XSqlTableModel* model, int row, int count)
         || !xsql_table_reserve_dirty(model, oldCount + (size_t)count)) return false;
     inserted = (XSqlRecord**)XMalloc_System((size_t)count * sizeof(XSqlRecord*));
     if (!inserted) return false;
-    memset(inserted, 0, (size_t)count * sizeof(XSqlRecord*));
+    XMemset(inserted, 0, (size_t)count * sizeof(XSqlRecord*));
     for (int i = 0; i < count; ++i) {
         inserted[i] = XSqlRecord_create_copy(&model->m_parent.m_record);
         if (!inserted[i]) {
@@ -393,15 +393,15 @@ bool XSqlTableModel_insertRows(XSqlTableModel* model, int row, int count)
         XSqlRecord_clearValues(inserted[i]);
     }
     if (oldCount > (size_t)row) {
-        memmove(&model->m_parent.m_rows[row + count], &model->m_parent.m_rows[row],
+        XMemmove(&model->m_parent.m_rows[row + count], &model->m_parent.m_rows[row],
                 (oldCount - (size_t)row) * sizeof(XSqlRecord*));
-        memmove(&model->m_dirty[row + count], &model->m_dirty[row],
+        XMemmove(&model->m_dirty[row + count], &model->m_dirty[row],
                 (oldCount - (size_t)row) * sizeof(bool));
-        memmove(&model->m_inserted[row + count], &model->m_inserted[row],
+        XMemmove(&model->m_inserted[row + count], &model->m_inserted[row],
                 (oldCount - (size_t)row) * sizeof(bool));
-        memmove(&model->m_deleted[row + count], &model->m_deleted[row],
+        XMemmove(&model->m_deleted[row + count], &model->m_deleted[row],
                 (oldCount - (size_t)row) * sizeof(bool));
-        memmove(&model->m_originalRows[row + count], &model->m_originalRows[row],
+        XMemmove(&model->m_originalRows[row + count], &model->m_originalRows[row],
                 (oldCount - (size_t)row) * sizeof(XSqlRecord*));
     }
     for (int i = 0; i < count; ++i) {
@@ -472,7 +472,7 @@ static void VXSqlTableModel_revertRow(XSqlTableModel* model, int row)
         oldCount = model->m_parent.m_rowCount;
         XClassDelete(model->m_parent.m_rows[row]);
         if (oldCount > (size_t)row + 1)
-            memmove(&model->m_parent.m_rows[row], &model->m_parent.m_rows[row + 1],
+            XMemmove(&model->m_parent.m_rows[row], &model->m_parent.m_rows[row + 1],
                     (oldCount - (size_t)row - 1) * sizeof(XSqlRecord*));
         xsql_table_remove_row_state(model, row, oldCount);
         --model->m_parent.m_rowCount;
@@ -763,7 +763,7 @@ bool XSqlTableModel_submitAll(XSqlTableModel* model)
         XClassDelete(row);
         --model->m_removedCount;
         if (model->m_removedCount)
-            memmove(&model->m_removedRows[0], &model->m_removedRows[1],
+            XMemmove(&model->m_removedRows[0], &model->m_removedRows[1],
                     model->m_removedCount * sizeof(XSqlRecord*));
         model->m_removedRows[model->m_removedCount] = NULL;
     }
@@ -787,7 +787,7 @@ bool XSqlTableModel_submitAll(XSqlTableModel* model)
     }
     return XSqlTableModel_select_base(model);
 }
-void XSqlTableModel_revertAll(XSqlTableModel* model) { if (!model) return; if (model->m_database && model->m_tableName) XSqlTableModel_select_base(model); else if (model->m_dirty) memset(model->m_dirty, 0, model->m_dirtyCapacity * sizeof(bool)); }
+void XSqlTableModel_revertAll(XSqlTableModel* model) { if (!model) return; if (model->m_database && model->m_tableName) XSqlTableModel_select_base(model); else if (model->m_dirty) XMemset(model->m_dirty, 0, model->m_dirtyCapacity * sizeof(bool)); }
 void XSqlTableModel_setPrimaryKey(XSqlTableModel* model, const XSqlIndex* key) { if (model && key) XClass_Parent(XSqlIndex, EXClass_Copy, void(*)(XSqlIndex*, const XSqlIndex*))(&model->m_primaryKey, key); }
 XSqlRecord* XSqlTableModel_primaryValues(const XSqlTableModel* model, int row) { return model && row >= 0 && (size_t)row < model->m_parent.m_rowCount ? XSqlRecord_keyValues(model->m_parent.m_rows[row], &model->m_primaryKey.m_parent) : XSqlRecord_create(); }
 

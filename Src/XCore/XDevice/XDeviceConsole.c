@@ -62,7 +62,7 @@ XVtable* XDeviceConsole_class_init(void)
 void XDeviceConsole_init(XDeviceConsole* self)
 {
     if (!self) return;
-    memset(((XDevice*)self) + 1, 0, sizeof(*self) - sizeof(XDevice));
+    XMemset(((XDevice*)self) + 1, 0, sizeof(*self) - sizeof(XDevice));
     XDevice_init(&self->m_base);
     XClassSetVtable(self, XDeviceConsole);
     self->m_base.m_type = XDeviceType_Console;
@@ -241,7 +241,7 @@ static bool VXDeviceConsole_getProperty(XDevice* self, XDeviceContext* handle,
 XFd XDeviceConsole_openStandardInput(int* error)
 {
     XDeviceConsoleOpenOptions options;
-    memset(&options, 0, sizeof(options));
+    XMemset(&options, 0, sizeof(options));
     return XDeviceConsole_open(&options, error);
 }
 

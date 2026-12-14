@@ -21,6 +21,9 @@
 #include "XAlignment.h"
 #include "XPainter.h"     /* 视口建议尺寸的字体度量（对标 fontMetrics）。 */
 #include "XDateTime.h"    /* 惯性/速度采样单调毫秒（约束文档时间源规则）。 */
+#include "XThreadData.h"  /* [B8①] setViewport 换装回收时机的派发期判定
+                           * （m_scopeLevel/m_loopLevel；XObject.c:1228-1231
+                           * 与 XDialog.c:21 同款 GUI 层直读先例）。 */
 
 #if XWIDGET_ON && XFRAME_ON && XSCROLLBAR_ON && XABSTRACTSCROLLAREA_ON
 
@@ -218,8 +221,18 @@ static void xasa_layout(XAbstractScrollArea* self);
  * 762-803）。本框架无容器类，用「条带类别」四值承载同一语义：
  *   - Left/Right → 水平条带（与水平条同一行），Left=条左侧、Right=右侧；
  *   - Top/Bottom → 垂直条带（与垂直条同一列），Top=条上方、Bottom=下方。
- * 判定顺序按 Qt：先看水平四位的存在性（Left 优先于 Right），再落到
- * 垂直条带（Right/Bottom 为「逻辑右/下」端点）。 */
+ * [2026-12-10 对齐根修] 判定按 Qt 的**两个正交位**逐句镜像
+ * （qabstractscrollarea.cpp:764-773）：
+ *   容器 = (Left||Right) ? 水平 : 垂直；
+ *   端点 = (Right||Bottom) ? LogicalRight : LogicalLeft。
+ * 垂直容器是 TopToBottom 布局、滚动条先入（cpp:151），LogicalLeft 插在
+ * 条前=条**上方**条带、LogicalRight=条**下方**（cpp:156-162）。
+ * 此前按「Left→Right→Top 首命中、兜底 BOTTOM」的级联判定有两类偏差：
+ *   ① 无/非四标志对齐（0、HCenter 等）：Qt 落垂直容器 LogicalLeft=
+ *      上条带，旧兜底却落 BOTTOM；
+ *   ② 组合对齐 Left|Bottom、Top|Bottom：Qt 按 Right/Bottom 的存在性定
+ *      端点（分别=水平右条带/下条带），旧级联按首命中位分别落
+ *      LEFT/TOP。 */
 #define XASA_SBW_LEFT   0x0001
 #define XASA_SBW_RIGHT  0x0002
 #define XASA_SBW_TOP    0x0004
@@ -228,10 +241,13 @@ static void xasa_layout(XAbstractScrollArea* self);
 /** @brief 对齐位 → 条带类别（四值之一）。 */
 static int xasa_sbWidgetCategory(int alignment)
 {
-    if (alignment & (int)XAlignment_Left) return XASA_SBW_LEFT;
-    if (alignment & (int)XAlignment_Right) return XASA_SBW_RIGHT;
-    if (alignment & (int)XAlignment_Top) return XASA_SBW_TOP;
-    return XASA_SBW_BOTTOM;
+    if (alignment & (int)(XAlignment_Left | XAlignment_Right))
+        return (alignment & (int)(XAlignment_Right | XAlignment_Bottom))
+                   ? XASA_SBW_RIGHT
+                   : XASA_SBW_LEFT;
+    return (alignment & (int)(XAlignment_Right | XAlignment_Bottom))
+               ? XASA_SBW_BOTTOM
+               : XASA_SBW_TOP;
 }
 
 /** @brief 控件的条带占宽/占高：优先现尺寸，无尺寸时取 sizeHint。 */
@@ -724,6 +740,49 @@ static void VX_asa_hideEvent(XWidget* self, XEvent* event)
                   XWidgetEventSlot)(self, event);
 }
 
+/** @brief 事件入口（对标 QAbstractScrollArea::event 的 QEvent::Show 分支）。
+ *  @note  [Qt 对齐 2026-12-10] Qt 在 QAbstractScrollArea::event 里处理
+ *         Show（qabstractscrollarea.cpp:909-914）：
+ *             if (!d->shownOnce && policy == AdjustToContentsOnFirstShow) {
+ *                 d->sizeHint = QSize();
+ *                 updateGeometry();
+ *             }
+ *             d->shownOnce = true;
+ *         即 OnFirstShow 档的「首次计算」锚定在**首次显示**而非首次
+ *         sizeHint 查询：显示前查出的缓存值在首显时作废一次，随后按
+ *         首显后的状态重算（首查与首显之间改变的输入在 show 后生效）。
+ *         此前 X 侧首次查询即缓存且永不失效（实为 OnFirstQuery）。
+ *         挂 EXObject_Event（本类 event() 缺省槽）而非 showEvent 槽：
+ *         与 Qt 同位——家族里子类 showEvent 链不齐（XScrollArea 直取
+ *         XWidget 槽、XTextEdit/XMdiArea 自有槽不回落基类）时本分支仍
+ *         生效；全家族事件都经本槽流入（XScrollArea 的 event 链
+ *         XClass_Parent(XAbstractScrollArea, EXObject_Event) 与未重载
+ *         event 的子类的继承槽，见 XScrollArea.c VXScrollArea_event）。
+ *  @note  父类槽按**真正拥有者** XFrame 取：继承链上本类之下该槽的缺省
+ *         实现是 VXFrame_event（XFrame.c class_init 挂表）；按
+ *         XAbstractScrollArea 取在挂表后即指回本函数 -> 自递归（同
+ *         VX_asa_hideEvent 上方的教训注释）。非 Show 事件纯透传，链路
+ *         行为与挂表前（继承 XFrame 槽）逐位一致。 */
+static bool VX_asa_event(XWidget* widget, XEvent* event)
+{
+    XAbstractScrollArea* self = (XAbstractScrollArea*)widget;
+    if (self && event && XEvent_type(event) == XEVENT_TYPE_SHOW) {
+        if (!self->m_shownOnce &&
+            self->m_sizeAdjustPolicy == (uint8_t)
+                XAbstractScrollAreaSizeAdjustPolicy_AdjustToContentsOnFirstShow) {
+            /* 作废缓存 + 请求重排（逐句镜像 d->sizeHint = QSize() +
+             * updateGeometry()，cpp:910-912）；缓存清后下一次 sizeHint
+             * 查询重算并重缓存——shownOnce 随即置位，无重入循环。 */
+            self->m_sizeHintCached = false;
+            XSize_init(&self->m_sizeHintCache, 0, 0);
+            XWidget_updateGeometry((XWidget*)self);
+        }
+        self->m_shownOnce = true;
+    }
+    return XClass_Parent(XFrame, EXObject_Event,
+                         bool (*)(XWidget*, XEvent*))((XWidget*)self, event);
+}
+
 /** @brief 依据策略与内容尺寸更新滚动条可见性与范围。
  *         pageStep/range 一律取「排布后视口终值」：此前按排布前视口
  *         尺寸写入，xasa_layout 收尾才把视口缩掉滚动条宽度，状态比
@@ -1078,6 +1137,10 @@ XVtable* XAbstractScrollArea_class_init(void)
     XVTABLE_OVERLOAD_DEFAULT(EXWidget_SizeHint, VXAbstractScrollArea_sizeHint);
     XVTABLE_OVERLOAD_DEFAULT(EXWidget_MinimumSizeHint,
                              VXAbstractScrollArea_minimumSizeHint);
+    /* [Qt 对齐 2026-12-10] event() 缺省槽（对标 QAbstractScrollArea::event
+     * 的 QEvent::Show 首显失效分支，qabstractscrollarea.cpp:909-914；
+     * 实现见 VX_asa_event）。 */
+    XVTABLE_OVERLOAD_DEFAULT(EXObject_Event, VX_asa_event);
     XVTABLE_OVERLOAD_DEFAULT(EXWidget_ResizeEvent, VX_asa_resizeEvent);
     XVTABLE_OVERLOAD_DEFAULT(EXWidget_PaintEvent, VX_asa_paintEvent);
     XVTABLE_OVERLOAD_DEFAULT(EXAbstractScrollArea_ScrollContentsBy,
@@ -1383,6 +1446,12 @@ void XAbstractScrollArea_addScrollBarWidget(XAbstractScrollArea* self,
     if (!self || !widget) return;
     for (i = 0; i < self->m_sbWidgetCount; ++i)
         if (self->m_sbWidgets[i] == widget) return; /* 去重 */
+    /* [有界登记 2026-12-10] Qt 侧同槽无上限（控件住容器布局，多少都收，
+     * qabstractscrollarea.cpp:774 只 addWidget）；X 侧登记表是定长数组
+     * （m_sbWidgets[8]/m_sbWidgetAligns[8]，见头文件），满 8 件后**静默
+     * 拒收**——行为可预期（不崩不截断已有件），超量属框架登记容量而非
+     * Qt 语义，消费方（xasa_layout/xasa_containerExtent/scrollBarWidgets
+     * 查询暂存 m_sbWidgetQuery[9]）均按 8 件有界口径实现。 */
     if (self->m_sbWidgetCount >= 8) return;
     XWidget_setParent(widget, (XWidget*)self, 0);
     self->m_sbWidgets[self->m_sbWidgetCount] = widget;
@@ -1461,12 +1530,42 @@ void XAbstractScrollArea_setViewport(XAbstractScrollArea* self,
     VX_asa_resizeEvent((XWidget*)self, NULL);
     XAbstractScrollArea_setupViewport_base(self, widget);
     if (oldViewport) {
-        /* 视口是滚动区输入/绘制事件的接收主体：在视口自身事件栈内
-           （视口事件→槽→setViewport）被换时，同步删会在其事件处理帧
-           返回途中释放结构体造成 UAF；延迟到事件循环归还后回收
-           （与 XWindowDecoration 控件释放契约同口径；Qt 为同步 delete，
-           此处仅回收时机不同，语义同为「旧视口随换装销毁」）。 */
-        XObject_deleteLater((XObject*)oldViewport);
+        /* [B8① 2026-12-08] 回收时机按「派发期」二分（台账 SP-09/B8 节
+         * 视图数据通道残差①）：Qt 6.8 为无条件同步 delete
+         * （qabstractscrollarea.cpp:512 `delete oldViewport`），本库此前
+         * 因「视口自身事件帧内被换会 UAF」一律 deleteLater——非派发期的
+         * 装配代码因此拿不到同步回收语义，且旧视口滞留到下一拍。
+         * 派发期判定（与 XObject_scheduleDeferredDelete 的 Qt 兜底推导
+         * 同源，XObject.c:1228-1231）：
+         * ① m_scopeLevel > 0 ⇒ 事件帧内（notify/notifyInternal2 在派发
+         *   期间自增，XCoreApplication.c:675/961；posted/timer 事件统一经
+         *   XThreadData_deliverPostedEvent→sendEvent→notifyInternal2 ⇒
+         *   视口自身事件栈（视口事件→槽→setViewport）必带 scope 帧）；
+         * ② 事件循环 exec 在跑（m_loopLevel > 0，XThreadData.c:375；与
+         *   XThread_loopLevel 同源同值——XThread.c:146-148 读的就是同一份
+         *   XThreadData::m_loopLevel）⇒ Qt qobject.cpp:2478-2482「scope==0
+         *   而 loopLevel!=0 = 非规范路径」兜底同口径，保守按帧内处理。
+         * 两者皆零（无循环的直排装配代码）⇒ 同步删对标 Qt。 */
+        XThreadData* td = XThreadData_current();
+        bool inDispatch =
+            td && (td->m_scopeLevel > 0 ||
+                   (int)XAtomic_load_size_t(&td->m_loopLevel,
+                                            XAtomic_MemoryOrder_Relaxed) > 0);
+        if (inDispatch) {
+            /* 视口是滚动区输入/绘制事件的接收主体：在视口自身事件栈内
+               （视口事件→槽→setViewport）被换时，同步删会在其事件处理帧
+               返回途中释放结构体造成 UAF（notify 的过滤器循环还握着
+               receiver 的 m_filters，XCoreApplication.c:990-1001）；延迟到
+               事件循环归还后回收（与 XWindowDecoration 控件释放契约同
+               口径；Qt 为同步 delete，此处仅回收时机不同，语义同为
+               「旧视口随换装销毁」）。 */
+            XObject_deleteLater((XObject*)oldViewport);
+        } else {
+            /* 非派发期：同步删（对标 qabstractscrollarea.cpp:512）。
+             * 析构内部先 removePostedEvents（XObject.c:62）并摘除本区
+             * 装在旧视口上的事件过滤器，无悬垂事件残留。 */
+            XClassDelete((XClass*)oldViewport);
+        }
     }
 }
 
@@ -1551,7 +1650,9 @@ static XSize VXAbstractScrollArea_sizeHint(const XAbstractScrollArea* self)
      *   （此前用 m_contentWidth/Height：Qt 从不读内容尺寸，视口建议
      *   尺寸才是口径，且子类可重载 viewportSizeHint）；
      * - OnFirstShow 首次计算后缓存（对标 Qt 的 d->sizeHint 缓存），
-     *   策略变更时由 setSizeAdjustPolicy 清除。 */
+     *   策略变更时由 setSizeAdjustPolicy 清除、首次 Show 事件时由
+     *   VX_asa_event 作废一次（qabstractscrollarea.cpp:909-914：
+     *   「首算」锚定首显，show 后按首显状态重算）。 */
     if (self->m_sizeAdjustPolicy ==
         XAbstractScrollAreaSizeAdjustPolicy_AdjustIgnored) {
         /* 回落基类：非虚读取（否则槽 → 本函数 → 槽 死循环）。 */

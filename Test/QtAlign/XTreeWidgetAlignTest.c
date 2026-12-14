@@ -1582,6 +1582,111 @@ XQ_TEST(XTreeWidget, sortRecursesIntoChildrenAndUsesGivenColumn)
     XClassDelete((XClass*)host);
 }
 
+/* ==================== setSelectionModel 换挂补发 itemSelectionChanged == */
+
+static int g_xtwSelHits; /**< itemSelectionChanged 命中次数。 */
+
+/** @brief itemSelectionChanged() 槽（无载荷）。 */
+static void xqXtw_selChangedSlot(XObject* receiver, XVarList* args)
+{
+    (void)receiver;
+    (void)args;
+    ++g_xtwSelHits;
+}
+
+/**
+ * @brief      换挂**带选区**的选择模型时 itemSelectionChanged 恰发一次。
+ * @details    Qt 6.8 原文（qtreewidget.cpp:3129-3136）：
+ *             ```
+ *             QTreeView::setSelectionModel(selectionModel);
+ *             QItemSelection newSelection = selectionModel->selection();
+ *             if (!newSelection.isEmpty())
+ *                 d->selectionChanged(newSelection, QItemSelection());
+ *             ```
+ *             Private::selectionChanged（qtreewidget.cpp:2377-2395）同步条目
+ *             选中标志后 `emit q->itemSelectionChanged()`。〔2026-12-10 修〕
+ *             XTreeWidget 此前无覆写（继承 XTreeView 只同步表头）⇒ 旧行为
+ *             换挂带选区模型**计数恒 0**（本用例核心断言 g_xtwSelHits==1
+ *             即杀旧行为）。Qt 的条目 `selected` 逐条目标志在 X 不存在
+ *             （选区单一承载于选择模型）⇒ 无标志可同步；基类的视图级
+ *             selectionChanged/currentChanged（qabstractitemview.cpp:825-826）
+ *             由 X 虚槽承载（形状差异），均不在本锁范围。
+ * @note       同指针幂等重挂：Qt 尾段无条件重走（选区非空再发一次）⇒
+ *             锁 hits==2；拒收路径（入参未绑定模型）：基类「状态零变化」
+ *             no-op ⇒ 锁不发（不发假信号）。
+ */
+XQ_TEST(XTreeWidget, setSelectionModelCarryingSelectionEmitsOnce)
+{
+    XWidget* host = XWidget_create(NULL, 0);
+    XTreeWidget* tw;
+    XItemSelectionModel* sm0;
+    XItemSelectionModel* sm2;
+    XItemSelectionModel* sm3;
+    XItemSelectionModel* orphan;
+    int rows[4];
+    XQ_REQUIRE(host != NULL);
+    tw = XTreeWidget_create_ex(XCLASS_DEFAULT_MEMORY_TYPE, host, 0);
+    XQ_REQUIRE(tw != NULL);
+    XQ_EQ_I64(XTreeWidget_addTopLevelItems(
+                  tw,
+                  (const char* const[]){ "a", "b", "c", NULL },
+                  3),
+              3);
+    sm0 = XAbstractItemView_selectionModel(&tw->m_base.m_base);
+    XQ_REQUIRE(sm0 != NULL);
+
+    /* 新选择模型绑定**同一**桥模型（基类模型门：坐标域不符即拒收）。 */
+    sm2 = XItemSelectionModel_create();
+    XQ_REQUIRE(sm2 != NULL);
+    XItemSelectionModel_setModel(sm2, tw->m_bridgeModel);
+    XQ_CHECK(XItemSelectionModel_select(
+        sm2, 1, 0, XItemSelectionModelSelectionFlag_ClearAndSelect));
+    XQ_CHECK(XItemSelectionModel_hasSelection(sm2));
+
+    XObject_connect((XObject*)tw,
+                    XSignal(XTreeWidget_itemSelectionChanged_signal),
+                    (XObject*)tw, xqXtw_selChangedSlot,
+                    XConnectionType_Direct);
+    g_xtwSelHits = 0;
+
+    /* 核心：带选区换挂 ⇒ 恰发一次（旧行为 0 次）。 */
+    XAbstractItemView_setSelectionModel(&tw->m_base.m_base, sm2);
+    XQ_CHECK(XAbstractItemView_selectionModel(&tw->m_base.m_base) == sm2);
+    XQ_EQ_I64(g_xtwSelHits, 1);
+    XQ_CHECK(XItemSelectionModel_isSelected(sm2, 1, 0));
+    /* selectedItems 读换挂后的模型 ⇒ 行 1（"b"）在选中集合。 */
+    rows[0] = rows[1] = rows[2] = rows[3] = -1;
+    XQ_EQ_I64(XTreeWidget_selectedItems(tw, rows, 4), 1);
+    XQ_EQ_I64(rows[0], 1);
+
+    /* 空选区换挂：`!newSelection.isEmpty()` 门 ⇒ 不发。 */
+    sm3 = XItemSelectionModel_create();
+    XQ_REQUIRE(sm3 != NULL);
+    XItemSelectionModel_setModel(sm3, tw->m_bridgeModel);
+    XAbstractItemView_setSelectionModel(&tw->m_base.m_base, sm3);
+    XQ_EQ_I64(g_xtwSelHits, 1);
+    XQ_CHECK(XAbstractItemView_selectionModel(&tw->m_base.m_base) == sm3);
+
+    /* 同指针重挂（此后选区非空）：Qt 尾段无条件重走 ⇒ 再发一次。 */
+    XQ_CHECK(XItemSelectionModel_select(
+        sm3, 2, 0, XItemSelectionModelSelectionFlag_ClearAndSelect));
+    XAbstractItemView_setSelectionModel(&tw->m_base.m_base, sm3);
+    XQ_EQ_I64(g_xtwSelHits, 2);
+
+    /* 拒收路径（未绑定模型入参）：基类状态零变化 ⇒ 不发假信号。 */
+    orphan = XItemSelectionModel_create();
+    XQ_REQUIRE(orphan != NULL);
+    XAbstractItemView_setSelectionModel(&tw->m_base.m_base, orphan);
+    XQ_EQ_I64(g_xtwSelHits, 2);
+    XQ_CHECK(XAbstractItemView_selectionModel(&tw->m_base.m_base) == sm3);
+
+    /* 外借模型归调用方释放（先于宿主，析构链只摘指针不删除）。 */
+    XClassDelete((XClass*)orphan);
+    XClassDelete((XClass*)sm3);
+    XClassDelete((XClass*)sm2);
+    XClassDelete((XClass*)host);
+}
+
 /* ==================== setColumnCount(0) 不绘条目文本（2026-11-22） ==================== */
 
 /**
@@ -2030,5 +2135,56 @@ XQ_TEST(XTreeWidget, partialPaintHonorsWordWrapRowHeights)
     XClassDelete((XClass*)tw);
 }
 #endif /* XWINDOWEVENT_ON */
+
+/* ==================== 第八波 TREE：findItems 缺省非递归 ====================
+ * 取证：Qt 6.8 qtreewidget.cpp:3082-3093（findItems 把 flags 原样交给
+ *       QAbstractItemModel::match）、qabstractitemmodel.cpp:2513-2534
+ *       （`bool recurse = flags.testAnyFlag(Qt::MatchRecursive)`）——
+ *       未置 MatchRecursive 时只遍历起始父（顶层）的子行。
+ */
+XQ_TEST(XTreeWidget, findItemsDefaultsToTopLevelOnly)
+{
+    XTreeWidget* tw =
+        XTreeWidget_create_ex(XCLASS_DEFAULT_MEMORY_TYPE, NULL, 0);
+    XTreeWidgetItem* top0;
+    XTreeWidgetItem* top1;
+    XTreeWidgetItem* kid0;
+    XTreeWidgetItem* kid1;
+    int rows[8];
+    XQ_REQUIRE(tw != NULL);
+    top0 = XTreeWidgetItem_create_2("alpha", NULL);
+    top1 = XTreeWidgetItem_create_2("beta", NULL);
+    kid0 = XTreeWidgetItem_create_2("alpha-kid", NULL);
+    kid1 = XTreeWidgetItem_create_2("beta-kid", NULL);
+    XQ_REQUIRE(top0 != NULL && top1 != NULL && kid0 != NULL && kid1 != NULL);
+    XQ_CHECK(XTreeWidgetItem_addChild(top0, kid0));
+    XQ_CHECK(XTreeWidgetItem_addChild(top1, kid1));
+    XQ_CHECK(XTreeWidget_addTopLevelItem(tw, top0));
+    XQ_CHECK(XTreeWidget_addTopLevelItem(tw, top1));
+
+    /* 缺省 flags=0（包含子串、非递归）：只顶层两条命中；旧行为恒递归整树
+     * ⇒ kid0/kid1 也含 'a' ⇒ 返 4，下面两条断言必杀旧行为。 */
+    XQ_EQ_I64(XTreeWidget_findItems(tw, "a", 0, rows, 8), 2);
+    XQ_EQ_I64(rows[0], 0);
+    XQ_EQ_I64(rows[1], 1);
+    /* 只在子条目出现的文本：缺省查不到。 */
+    XQ_EQ_I64(XTreeWidget_findItems(tw, "kid", 0, rows, 8), 0);
+
+    /* bit1=2（MatchRecursive）：递归子条目；行号为全树前序序号
+     * （top0=0, kid0=1, top1=2, kid1=3）。 */
+    XQ_EQ_I64(XTreeWidget_findItems(tw, "kid", 2, rows, 8), 2);
+    XQ_EQ_I64(rows[0], 1);
+    XQ_EQ_I64(rows[1], 3);
+    XQ_EQ_I64(XTreeWidget_findItems(tw, "a", 2, rows, 8), 4);
+
+    /* bit0=1 精确 + bit1=2 递归：精确模式不误命中子串子条目。 */
+    XQ_EQ_I64(XTreeWidget_findItems(tw, "alpha", 1, rows, 8), 1);
+    XQ_EQ_I64(rows[0], 0);
+    XQ_EQ_I64(XTreeWidget_findItems(tw, "alpha", 3, rows, 8), 1);
+    /* 大小写口径不变（区分大小写）。 */
+    XQ_EQ_I64(XTreeWidget_findItems(tw, "ALPHA", 0, rows, 8), 0);
+
+    XClassDelete((XClass*)tw);
+}
 
 #endif /* XGUI_ON && XWIDGET_ON && XTABLEWIDGET_ON */

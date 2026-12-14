@@ -1,5 +1,6 @@
 ﻿#include"XInterrupt.h"
 #include"XListSLinked.h"
+#include "XMemory.h"
 #include<string.h>
 typedef struct XInterruptNode
 {
@@ -38,7 +39,7 @@ void XInterrupt_init_stack(XInterrupt* interrupt, void** data, size_t size)
 		return;//仅初始化一次  
 	interrupt->m_data = data;
 	interrupt->m_size = size;
-	memset(data, 0, sizeof(void*) * size);
+	XMemset(data, 0, sizeof(void*) * size);
 }
 void XInterrupt_addCallback(XInterrupt* interrupt, uint8_t index, InterruptCallback callback, void* userData)
 {

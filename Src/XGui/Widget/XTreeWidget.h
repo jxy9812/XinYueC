@@ -13,6 +13,10 @@
  *             （对接展开状态承载）、indexOfTopLevelItem/itemAbove/
  *             itemBelow（平铺行反查）、setColumnCount（列数状态
  *             承载）与 setHeaderLabel（单标签转发批量族）。
+ *             setSelectionModel 虚槽覆写（对标 qtreewidget.cpp:3129-3136）：
+ *             换挂**带选区**的选择模型按 Qt 补发一次 itemSelectionChanged
+ *             （拒收/空选区不发；X 条目无独立 selected 标志，选区单一
+ *             承载于选择模型）。
  * @note       模块总开关 XTABLEWIDGET_ON；XTreeWidget→XTreeView。
  * @note       [B19 2026-11-20] 派生宿主真消费 wordWrap / allColumnsShowFocus：
  *             自绘路径逐**可见行**（含子条目）按内容测高（与裸 XTreeView
@@ -601,19 +605,25 @@ int XTreeWidget_selectedItems(const XTreeWidget* self, int* outRows,
 
 /* ==================== 便捷族二（查找/排序/命中/表头，对标 QTreeWidget） ==================== */
 
-/** @brief 按文本查找条目（对标 findItems；前序遍历全部行）。
+/** @brief 按文本查找条目（对标 findItems）。
  * @param self 目标控件。
  * @param text 匹配文本（UTF-8 借用；NULL 返回 0）。
- * @param flags 匹配方式：1=精确相等（MatchExactly），0=包含子串
- *              （MatchContains）；均区分大小写，其余值按 0 处理。
+ * @param flags 位标志：bit0(值1)=精确相等（MatchExactly），0=包含子串
+ *              （MatchContains）；bit1(值2)=递归子树（对应 Qt
+ *              MatchRecursive）。均区分大小写，其余位按 0 处理。
  * @param outRows 命中行号输出数组（调用方分配）；可为 NULL（只统计）。
  * @param maxCount 输出数组容量；<=0 表示只统计不写出。
- * @return 命中总数（遍历完整条目树后统计，可能大于 maxCount 表示
- *         输出被截断）；self 为 NULL 返回 0。
- * @note 前序遍历全部行：顶层行在前、子树随后逐层展开（整树参与
- *       匹配，对标 Qt findItems 经 QAbstractItemModel::match 的全树
- *       语义）。行号为全树前序序号：仅顶层条目构成的树与平铺顶层
- *       行号一致；子条目命中时平铺行模型无子行号，以本序号承载。
+ * @return 命中总数（可能大于 maxCount 表示输出被截断）；self 为 NULL
+ *         或 text 为 NULL 返回 0。
+ * @note [第八波 TREE 2026-12-11] **缺省只搜顶层**：Qt 6.8 QTreeWidget::
+ *       findItems（qtreewidget.cpp:3082-3093）把 flags 原样交给
+ *       QAbstractItemModel::match，`MatchRecursive` 未置位时只遍历
+ *       起始父节点（顶层）的子行（qabstractitemmodel.cpp:2513-2534 的
+ *       `bool recurse = flags.testAnyFlag(Qt::MatchRecursive)`）⇒
+ *       缺省非递归，置 bit1=2 才递归子条目。改前 X 恒递归整树（超集），
+ *       依赖旧递归口径的调用点必须显式传 2。行号为全树前序序号：
+ *       非递归遍历下顶层条目按 0..m_topCount-1 命中；递归时子条目按其
+ *       前序序号承载（平铺行模型无子行号）。
  */
 int XTreeWidget_findItems(const XTreeWidget* self, const char* text,
                           int flags, int* outRows, int maxCount);

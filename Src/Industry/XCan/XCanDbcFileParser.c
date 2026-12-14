@@ -159,7 +159,7 @@ static char* extractQuotedString(const char** p)
 void XCanDbcFileParser_init(XCanDbcFileParser* parser)
 {
     if (!parser) return;
-    memset(parser, 0, sizeof(XCanDbcFileParser));
+    XMemset(parser, 0, sizeof(XCanDbcFileParser));
     parser->m_error = XCanDbcFileParser_Error_None;
     parser->m_isProcessingMessage = false;
     parser->m_seenExtraData = false;
@@ -227,7 +227,7 @@ static void resetParser(XCanDbcFileParser* parser)
     parser->m_error = XCanDbcFileParser_Error_None;
     parser->m_seenExtraData = false;
     parser->m_lineOffset = 0;
-    memset(&parser->m_currentMessage, 0, sizeof(XCanMessageDescription));
+    XMemset(&parser->m_currentMessage, 0, sizeof(XCanMessageDescription));
 }
 
 // =============== 解析接口 ===============
@@ -776,7 +776,7 @@ static bool parseSignal(XCanDbcFileParser* parser, const char* data)
         XString_assign_utf8(&dummyKey, K_QT_DUMMY_SIGNAL);
 
         XCanSignalDescription_MultiplexValueRange muxRange;
-        memset(&muxRange, 0, sizeof(muxRange));
+        XMemset(&muxRange, 0, sizeof(muxRange));
 
         /* 经 XVariant_create_int 创建（失败返回 NULL，堆释放标记正确）；
            单个创建失败时释放已成功的另一个，避免部分分配泄漏 */
@@ -989,7 +989,7 @@ static void parseExtendedMux(XCanDbcFileParser* parser, const char* data)
     char* token = xStrtok(NULL, " ", &savePtr);
     while (token && token[0] != ';') {
         XCanSignalDescription_MultiplexValueRange range;
-        memset(&range, 0, sizeof(range));
+        XMemset(&range, 0, sizeof(range));
 
         char* dashPos = strchr(token, '-');
         if (dashPos) {
@@ -1092,7 +1092,7 @@ static void parseValueDescriptions(XCanDbcFileParser* parser, const char* data)
     if (!sigValueDesc) {
         /* 创建新的信号值描述映射表 */
         XCanDbcFileParser_SignalValueDescriptions newSigDesc;
-        memset(&newSigDesc, 0, sizeof(newSigDesc));
+        XMemset(&newSigDesc, 0, sizeof(newSigDesc));
         /* 使用 XMap_init 初始化 */
         XMap* tmpMap = XMap_create(sizeof(XString), sizeof(XCanDbcFileParser_ValueDescriptions), XString_compare);
         XMapBaseSetKeyCopyMethod(tmpMap, XClass_copy_base);
@@ -1143,7 +1143,7 @@ static void parseValueDescriptions(XCanDbcFileParser* parser, const char* data)
 
             if (!valDesc) {
                 XCanDbcFileParser_ValueDescriptions newValDesc;
-                memset(&newValDesc, 0, sizeof(newValDesc));
+                XMemset(&newValDesc, 0, sizeof(newValDesc));
                 XMap* tmpValMap = XMap_create(sizeof(uint32_t), sizeof(XString), Xuint32_t_compare);
                 /* 值是 XString，注册多态回调：插入 sigValueDesc 时 COW 共享而非字节浅拷，
                    XClassDelete(tmpValMap) 仅减引用计数，存入副本不再悬垂 */
@@ -1353,7 +1353,7 @@ static void addCurrentMessage(XCanDbcFileParser* parser)
     }
 
     XCanMessageDescription_deinit(&parser->m_currentMessage);
-    memset(&parser->m_currentMessage, 0, sizeof(XCanMessageDescription));
+    XMemset(&parser->m_currentMessage, 0, sizeof(XCanMessageDescription));
     parser->m_isProcessingMessage = false;
 }
 

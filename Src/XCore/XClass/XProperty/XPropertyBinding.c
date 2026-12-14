@@ -90,7 +90,7 @@ static XPropertyBinding* XPropertyBinding_alloc(void)
 {
     XPropertyBinding* self = (XPropertyBinding*)XNew(XPropertyBinding);
     if (!self) return NULL;
-    memset(self, 0, sizeof(XPropertyBinding));
+    XMemset(self, 0, sizeof(XPropertyBinding));
     XAtomic_init(self->m_ref, 1);
     XPropertyBindingSourceLocation_init(&self->m_location);
     XPropertyBindingError_init(&self->m_error);
@@ -245,7 +245,7 @@ void XPropertyBinding_evaluate(XPropertyBinding* binding)
     XPropertyBindingError_clear(&binding->m_error);
 
     XVariant result;
-    memset(&result, 0, sizeof(XVariant));   /* XVariant_init 会读旧 m_data,栈对象必须先清零 */
+    XMemset(&result, 0, sizeof(XVariant));   /* XVariant_init 会读旧 m_data,栈对象必须先清零 */
     XVariant_init(&result, NULL, 0, XVariantType_NULL);
     bool ok = true;
     if (binding->m_eval)
@@ -277,7 +277,7 @@ void XPropertyBinding_evaluate(XPropertyBinding* binding)
 void XPropertyBindingSourceLocation_init(XPropertyBindingSourceLocation* self)
 {
     if (!self) return;
-    memset(self, 0, sizeof(XPropertyBindingSourceLocation));
+    XMemset(self, 0, sizeof(XPropertyBindingSourceLocation));
 }
 
 /* ==================== 绑定错误对象（对标 QPropertyBindingError） ==================== */
@@ -335,15 +335,31 @@ XVtable* XPropertyBindingError_class_init(void)
 
 void XPropertyBindingError_init(XPropertyBindingError* self)
 {
+    XMemory* memory = NULL;
+    bool isHeap = false;
+    bool wasInited;
     if (!self) return;
     /* 防泄漏契约（同 XVariant_init）：已初始化对象重复 init 仍先释放旧数据。
      * 仅当本结构已是本类初始化对象（vtable 精确等于本类虚表）时，旧
      * m_description 才归本类托管、可安全释放；未初始化结构的 vtable/
      * m_description 均为垃圾值，直接清零兜底，杜绝误释放。 */
-    if (XClassGetVtable(self) == XPropertyBindingError_class_init() && self->m_description)
+    wasInited = XClassGetVtable(self) == XPropertyBindingError_class_init();
+    if (wasInited) {
+        /* [2026-12-11 ASan] create_ex 的路径是 create（已置 m_is_heap=true）
+         * 之后再调 init_ex → init；旧 init 经 XClass_init 把堆归属位复位，
+         * XClassDelete 只 deinit 不释放壳 ⇒ 每次 create_ex 漏 56B。与
+         * XXmlStreamEntityResolver/XSqlQuery 同款守卫：二次 init 保堆归属。 */
+        memory = Class_Memory(self);
+        isHeap = Class_IsHeap(self) != 0;
+    }
+    if (wasInited && self->m_description)
         XClassDelete((XClass*)self->m_description);
-    memset(self, 0, sizeof(XPropertyBindingError));
+    XMemset(self, 0, sizeof(XPropertyBindingError));
     XClass_init((XClass*)self);
+    if (wasInited) {
+        if (memory) Class_Memory(self) = memory;
+        Class_IsHeap(self) = isHeap;
+    }
     XClassSetVtable(self, XPropertyBindingError);
     self->m_type = XPropertyBindingError_NoError;
     self->m_description = NULL;
@@ -370,7 +386,7 @@ XPropertyBindingError* XPropertyBindingError_create(void)
     XPropertyBindingError* self =
         (XPropertyBindingError*)XMemory_malloc(sizeof(XPropertyBindingError), XCLASS_DEFAULT_MEMORY_TYPE);
     if (!self) return NULL;
-    memset(self, 0, sizeof(XPropertyBindingError));
+    XMemset(self, 0, sizeof(XPropertyBindingError));
     XPropertyBindingError_init(self);
     Set_Class_Memory(self, XCLASS_DEFAULT_MEMORY_TYPE);
     Set_Class_IsHeap(self, true);

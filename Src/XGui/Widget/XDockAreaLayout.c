@@ -812,7 +812,10 @@ static bool xdlFillMissing(XDockAreaLayout* l)
     /* G 步：**存在但尚未被组叶代表**的组 ⇒ 合并为一个组叶（成员=组向量
      * 首成员）。合并条件不能是「成员未覆盖」——tabify 后成员仍持各自
      * 旧普通叶（正是待吸收的残余），若按覆盖判定会漏合并、树里永远出
-     * 不来组叶（页签化区返回空就锁不住）。 */
+     * 不来组叶（页签化区返回空就锁不住）。
+     * 已被组叶代表的组也要走一趟成员残余叶吸收（见分支内注释）：成员
+     * 普通叶只在「组叶尚未建出」期间是合法过渡态，组叶在位后仍存在的
+     * 成员普通叶一律是垃圾（tabify 内部 addDockWidget 中间重排所建）。 */
     if (host->m_dockTabGroups) {
         gn = XVector_size_base((const XContainer*)host->m_dockTabGroups);
         for (g = 0; g < gn; ++g) {
@@ -829,7 +832,33 @@ static bool xdlFillMissing(XDockAreaLayout* l)
             if (!group) continue;
             m = XVector_size_base((const XContainer*)group);
             if (m < 2) continue;
-            if (xdlGroupRepresented(l, group)) continue;
+            if (xdlGroupRepresented(l, group)) {
+                /* 【残余成员叶吸收 2026-12】组已有组叶 ⇒ 组身份已表达；
+                 * 成员手里的**残余普通叶**必须吸收。来路：tabify/split
+                 * 进组路径对未登记面板先 addDockWidget 接入（此刻面板
+                 * **尚未成组**，D 步正当给它建普通叶），随后 attach 成
+                 * 组——下一轮对账 fixup 只查「已登记+同区」留着它，G 步
+                 * 又因组已 represented 直接 continue ⇒ 残余叶与组叶并排
+                 * 参与 fit：整组块被再二分一次，且组叶（写活动成员）与
+                 * 残余叶（写同一面板）同帧两次写同一几何，末次覆盖 ⇒
+                 * 活动页签矩形停在残余叶的半块上（实测
+                 * splitDockWidgetTrueBisection：组块 600 被切成 300/300，
+                 * 活动页签 g4=(300,y,300,h) ≠ 组块 g3=(0,y,600,h)）。
+                 * 吸收操作与下方新建组叶后的成员回收完全同款
+                 * （xdlDetachLeafDeep 只摘普通叶，组叶不匹配不可能自摘）。
+                 * 吸收仅动树不动登记/组表 ⇒ 本循环的组下标不受影响。 */
+                bool absorbed = false;
+                for (j = 0; j < m; ++j) {
+                    XDockWidget* d =
+                        XVector_At_Base(group, j, XDockWidget*);
+                    if (d && xdlFindNormalLeaf(l, d, NULL, NULL)) {
+                        xdlDetachLeafDeep(l, d);
+                        absorbed = true;
+                    }
+                }
+                if (absorbed) changed = true;
+                continue;
+            }
             for (j = 0; j < m; ++j) {
                 XDockWidget* d = XVector_At_Base(group, j, XDockWidget*);
                 int64_t idx;
@@ -1351,6 +1380,11 @@ bool xdl_splitAt(XDockAreaLayout* l, XDockWidget* base, XDockWidget* dock,
     int s;
     int baseSz;
     int dockSz;
+    /* 【tabified 基准 2026-12】base 为组叶（页签组基准）的退化路径由
+     * 宿主层拦截（XMainWindow_splitDockWidget 直接走 tabify 进组，对
+     * 标 qmainwindow.cpp:1072-1090 文档 Note + qdockarealayout.cpp:
+     * 3245-3257 info=path 容器语义）——本函数的 base 恒为普通叶，
+     * 切分发生在 base 所在格内。 */
     if (!l || !l->m_host || !base || !dock || base == dock) return false;
     orient = xdlOrientOf(orientCode);
     if (orient < 0) return false; /* 非法方向明确拒（fail-closed）。 */
@@ -1369,7 +1403,8 @@ bool xdl_splitAt(XDockAreaLayout* l, XDockWidget* base, XDockWidget* dock,
         return false;
     }
     if (baseParent->m_orient == orient) {
-        /* 同向：dock 叶插为 base 块的兄弟叶（容纳格=原父格）。
+        /* 同向：dock 叶插为 base 叶的兄弟（容纳格=原父格；普通叶基准，
+         * 组叶基准已由宿主层拦截——见函数头注释）。
          * [dock-options 2026-11-28] before=前插（Qt gapIndex 的
          * `<< item_index << 0` 同向分支）/after=后插（旧 xdl_split 口
          * 径，before=false 逐位一致）。 */

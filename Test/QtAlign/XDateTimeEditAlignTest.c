@@ -30,6 +30,7 @@
  * @author     XinYueC 团队
  */
 #include "xq_align.h"
+#include "XMemory.h"
 
 #include "XGuiConfig.h"
 
@@ -85,7 +86,7 @@ static void xq_dt_sectionText(const XDateTimeEdit* e, int section,
     if (out && cap > 0) {
         size_t n = u ? strlen(u) : 0;
         if (n >= cap) n = cap - 1;
-        if (n) memcpy(out, u, n);
+        if (n) XMemcpy(out, u, n);
         out[n] = '\0';
     }
     if (s) XClassDelete(s);
@@ -349,6 +350,47 @@ XQ_TEST(XDateTimeEdit, rangeClampAndSignalEmission)
     }
     d = XDateTimeEdit_date(e);
     XQ_EQ_I64(XDate_year(&d), 2024);
+
+    XClassDelete((XClass*)e);
+}
+
+/** @brief clear() 后光标保持调用前位置（qdatetimeedit.cpp:1978
+ *         `int cursorPos = edit->cursorPosition();` / :1989
+ *         `edit->setCursorPosition(cursorPos);`）。
+ *         旧实现清完分段把光标拉回该段段首（XDateTimeEdit.c:3963）——
+ *         本条把光标放在段首之外，旧实现读回段首即红。 */
+XQ_TEST(XDateTimeEdit, clearKeepsCursorPosition)
+{
+    XDateTimeEdit* e = XDateTimeEdit_create(NULL, 0);
+    XDateTime value;
+    XLineEdit* line;
+    XQ_REQUIRE(e != NULL);
+    line = XAbstractSpinBox_lineEdit((XAbstractSpinBox*)e);
+    XQ_REQUIRE(line != NULL);
+
+    /* 缺省格式 "yyyy/M/d HH:mm"（zh_CN 短格式，14 字符）：年段首 0、
+     * 月段首 5。 */
+    value = XDateTime_create_datetime(XDate_create_date(2024, 3, 5),
+                                      XTime_create_time(14, 25, 0, 0));
+    XDateTimeEdit_setDateTime(e, &value);
+    XDateTimeEdit_setCurrentSection(e, XDateTimeEditSection_YearSection);
+    /* 光标放在月段内（6），与当前年段段首（0）不同。 */
+    XLineEdit_setCursorPosition(line, 6);
+    XQ_EQ_I64(XLineEdit_cursorPosition(line), 6);
+    XDateTimeEdit_clear(e);
+    {
+        const char* text = XAbstractSpinBox_text((XAbstractSpinBox*)e);
+        XQ_CHECK(text != NULL);
+        if (text) XQ_CHECK(text[0] == ' '); /* 年段确已清空。 */
+    }
+    XQ_EQ_I64(XLineEdit_cursorPosition(line), 6);
+
+    /* 当前分段=月（段首 5），光标放段尾外一位（7）：旧实现回 5。 */
+    XDateTimeEdit_setCurrentSection(e, XDateTimeEditSection_MonthSection);
+    XLineEdit_setCursorPosition(line, 7);
+    XQ_EQ_I64(XLineEdit_cursorPosition(line), 7);
+    XDateTimeEdit_clear(e);
+    XQ_EQ_I64(XLineEdit_cursorPosition(line), 7);
 
     XClassDelete((XClass*)e);
 }
@@ -936,6 +978,106 @@ XQ_TEST(XDateTimeEdit, calendarJalaliPipeline)
         XDateTimeEdit_setCalendar(e, &g);
     }
     XQ_EQ_STR(XAbstractSpinBox_text((XAbstractSpinBox*)e), "2025/2/18 12:00");
+
+    XClassDelete((XClass*)e);
+}
+
+/* [2026-12-11 第五波 WIDGET] setDisplayFormat 保持段索引、越界夹末段：
+ * qdatetimeedit.cpp:950 `currentSectionIndex = qMin(index, nodes-1)`。
+ * 旧 X 按段码找、找不到落首段：6 段格式的「日」(index 2) 切到 2 段
+ * "HH:mm" 时 Qt 停在 minute(index 1)，旧实现回到 hour(index 0)。 */
+XQ_TEST(XDateTimeEdit, displayFormatKeepsSectionIndexClamped)
+{
+    XDateTimeEdit* e = XDateTimeEdit_create(NULL, 0);
+    XQ_REQUIRE(e != NULL);
+    XDateTimeEdit_setDisplayFormat(e, "yyyy-MM-dd HH:mm:ss");
+    XQ_EQ_I64(XDateTimeEdit_currentSectionIndex(e), 0);
+    XDateTimeEdit_setCurrentSectionIndex(e, 2); /* 「日」段 */
+    XQ_EQ_I64(XDateTimeEdit_currentSectionIndex(e), 2);
+    XDateTimeEdit_setCurrentSectionIndex(e, 5); /* 「秒」段（末段） */
+    XQ_EQ_I64(XDateTimeEdit_currentSectionIndex(e), 5);
+
+    XDateTimeEdit_setDisplayFormat(e, "HH:mm"); /* 只剩 2 段 */
+    XQ_EQ_I64(XDateTimeEdit_sectionCount(e), 2);
+    XQ_EQ_I64(XDateTimeEdit_currentSectionIndex(e), 1); /* 5 夹到末段 1 */
+    XQ_EQ_I64(XDateTimeEdit_currentSection(e),
+              XDateTimeEditSection_MinuteSection);
+
+    XClassDelete((XClass*)e);
+}
+
+/* [2026-12-11 第五波 WIDGET] dateChanged/timeChanged 受可见段掩码门控：
+ * Qt emitSignals 只在 sections & DateSectionMask / TimeSectionMask 时
+ * 发对应信号（qdatetimeedit.cpp:2294/2296/2308-2310）。旧 X 无门：纯
+ * 时间格式改时间也发 dateChanged、纯日期格式改日期也发 timeChanged。 */
+XQ_TEST(XDateTimeEdit, partSignalsGatedByVisibleSections)
+{
+    XDateTimeEdit* e = XDateTimeEdit_create(NULL, 0);
+    XTime t;
+    XDate d;
+    XQ_REQUIRE(e != NULL);
+    XObject_connect((XObject*)e,
+                    (size_t)XDateTimeEdit_dateChanged_signal(e, NULL),
+                    (XObject*)e, xq_dt_onDateChanged,
+                    XConnectionType_Direct);
+    XObject_connect((XObject*)e,
+                    (size_t)XDateTimeEdit_timeChanged_signal(e, NULL),
+                    (XObject*)e, xq_dt_onTimeChanged,
+                    XConnectionType_Direct);
+
+    /* 纯时间格式：改时间发 timeChanged，不发 dateChanged。 */
+    XDateTimeEdit_setDisplayFormat(e, "HH:mm");
+    t = XTime_create_time(9, 30, 0, 0);
+    XDateTimeEdit_setTime(e, &t);
+    xq_dt_dateChanged = 0;
+    xq_dt_timeChanged = 0;
+    t = XTime_create_time(10, 45, 0, 0);
+    XDateTimeEdit_setTime(e, &t);
+    XQ_EQ_I64(xq_dt_timeChanged, 1);
+    XQ_EQ_I64(xq_dt_dateChanged, 0);
+
+    /* 纯日期格式：改日期发 dateChanged，不发 timeChanged。
+       纯时间格式那一步把日期范围收窄到值日期，这里先放宽范围，
+       否则 setDate 全被钳到同一天、测不到变化。 */
+    XDateTimeEdit_setDisplayFormat(e, "yyyy-MM-dd");
+    {
+        XDate lo = XDate_create_date(2020, 1, 1);
+        XDate hi = XDate_create_date(2030, 12, 31);
+        XDateTimeEdit_setDateRange(e, &lo, &hi);
+    }
+    d = XDate_create_date(2025, 2, 18);
+    XDateTimeEdit_setDate(e, &d);
+    xq_dt_dateChanged = 0;
+    xq_dt_timeChanged = 0;
+    d = XDate_create_date(2025, 2, 19);
+    XDateTimeEdit_setDate(e, &d);
+    XQ_EQ_I64(xq_dt_dateChanged, 1);
+    XQ_EQ_I64(xq_dt_timeChanged, 0);
+
+    XClassDelete((XClass*)e);
+}
+
+/* [2026-12-11 第五波 WIDGET] QDateTimeEdit 的 minimumSizeHint 与
+ * sizeHint 同源（qdatetimeedit.cpp:1105-1107 "essentially make
+ * minimumSizeHint return the same as sizeHint"）。旧 X 最小宽只有
+ * textW/2，压缩布局下裁掉半个日期字段。 */
+XQ_TEST(XDateTimeEdit, minimumSizeHintEqualsSizeHint)
+{
+    XDateTimeEdit* e = XDateTimeEdit_create(NULL, 0);
+    XSize sh;
+    XSize mh;
+    XQ_REQUIRE(e != NULL);
+    sh = XWidget_sizeHint_base((XWidget*)e);
+    mh = XWidget_minimumSizeHint_base((XWidget*)e);
+    XQ_CHECK(sh.width > 0 && sh.height > 0);
+    XQ_EQ_I64(mh.width, sh.width);
+    XQ_EQ_I64(mh.height, sh.height);
+
+    XDateTimeEdit_setDisplayFormat(e, "yyyy-MM-dd HH:mm:ss.zzz");
+    sh = XWidget_sizeHint_base((XWidget*)e);
+    mh = XWidget_minimumSizeHint_base((XWidget*)e);
+    XQ_EQ_I64(mh.width, sh.width);
+    XQ_EQ_I64(mh.height, sh.height);
 
     XClassDelete((XClass*)e);
 }

@@ -1,5 +1,6 @@
 ﻿#include"XTreeNode.h"
 #include"XContainer.h"
+#include "XMemory.h"
 #include"XStack.h"
 #include"XAlgorithm.h"
 #include<stdlib.h>
@@ -12,12 +13,12 @@ void XTreeNode_init(XTreeNode* node, const uint8_t nodeCount, size_t treeNodeSiz
 	node->m_nodeCount = nodeCount;
 	//node->dataSize = dataSize;
 	//初始化孩子数组
-	memset(XTreeNode_GetNodes(node), 0, sizeof(XTreeNode*) * nodeCount);
+	XMemset(XTreeNode_GetNodes(node), 0, sizeof(XTreeNode*) * nodeCount);
 	node->m_parentNode = NULL;
 	if (pvData)
-		memcpy(XTreeNode_GetDataPtr(node), pvData, dataSize);
+		XMemcpy(XTreeNode_GetDataPtr(node), pvData, dataSize);
 	else
-		memset(XTreeNode_GetDataPtr(node), 0, dataSize);
+		XMemset(XTreeNode_GetDataPtr(node), 0, dataSize);
 }
 size_t XTreeNode_typeSize(const uint8_t nodeCount)
 {
@@ -49,7 +50,7 @@ bool XTreeNode_setData(XTreeNode* this_root, const void* pvData, size_t dataSize
 {
 	if(this_root==NULL||pvData==NULL)
 		return false;
-	memcpy((uint8_t*)(XTreeNode_GetDataPtr(this_root)), pvData, dataSize);
+	XMemcpy((uint8_t*)(XTreeNode_GetDataPtr(this_root)), pvData, dataSize);
 	return true;
 }
 const void* XTreeNode_data_const(const XTreeNode* this_root)

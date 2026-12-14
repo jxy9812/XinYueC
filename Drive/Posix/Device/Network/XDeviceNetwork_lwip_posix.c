@@ -215,7 +215,7 @@ static int tap_create(char* ifName, size_t ifNameSize)
     }
 
     struct ifreq ifr;
-    memset(&ifr, 0, sizeof(ifr));
+    XMemset(&ifr, 0, sizeof(ifr));
     ifr.ifr_flags = IFF_TAP | IFF_NO_PI;
 
 #if defined(LWIP_USE_DHCP)
@@ -238,7 +238,7 @@ static int tap_create(char* ifName, size_t ifNameSize)
     /* 设置 MTU */
     int sock = socket(AF_INET, SOCK_DGRAM, 0);
     if (sock >= 0) {
-        memset(&ifr, 0, sizeof(ifr));
+        XMemset(&ifr, 0, sizeof(ifr));
         strncpy(ifr.ifr_name, ifName, IFNAMSIZ - 1);
         ifr.ifr_mtu = TAP_MTU;
         if (ioctl(sock, SIOCSIFMTU, &ifr) < 0) {
@@ -259,21 +259,21 @@ static void tap_set_iface_addr(const char* ifName, const char* ipStr, const char
     struct ifreq ifr;
     struct sockaddr_in* addr;
 
-    memset(&ifr, 0, sizeof(ifr));
+    XMemset(&ifr, 0, sizeof(ifr));
     strncpy(ifr.ifr_name, ifName, IFNAMSIZ - 1);
     addr = (struct sockaddr_in*)&ifr.ifr_addr;
     addr->sin_family = AF_INET;
     inet_pton(AF_INET, ipStr, &addr->sin_addr);
     ioctl(sock, SIOCSIFADDR, &ifr);
 
-    memset(&ifr, 0, sizeof(ifr));
+    XMemset(&ifr, 0, sizeof(ifr));
     strncpy(ifr.ifr_name, ifName, IFNAMSIZ - 1);
     addr = (struct sockaddr_in*)&ifr.ifr_netmask;
     addr->sin_family = AF_INET;
     inet_pton(AF_INET, maskStr, &addr->sin_addr);
     ioctl(sock, SIOCSIFNETMASK, &ifr);
 
-    memset(&ifr, 0, sizeof(ifr));
+    XMemset(&ifr, 0, sizeof(ifr));
     strncpy(ifr.ifr_name, ifName, IFNAMSIZ - 1);
     ioctl(sock, SIOCGIFFLAGS, &ifr);
     ifr.ifr_flags |= IFF_UP | IFF_RUNNING;
@@ -288,13 +288,13 @@ static void tap_delete(const char* ifName)
     if (sock < 0) return;
 
     struct ifreq ifr;
-    memset(&ifr, 0, sizeof(ifr));
+    XMemset(&ifr, 0, sizeof(ifr));
     strncpy(ifr.ifr_name, ifName, IFNAMSIZ - 1);
     ioctl(sock, SIOCGIFFLAGS, &ifr);
     ifr.ifr_flags &= ~(IFF_UP | IFF_RUNNING);
     ioctl(sock, SIOCSIFFLAGS, &ifr);
 
-    memset(&ifr, 0, sizeof(ifr));
+    XMemset(&ifr, 0, sizeof(ifr));
     strncpy(ifr.ifr_name, ifName, IFNAMSIZ - 1);
     struct sockaddr_in* addr = (struct sockaddr_in*)&ifr.ifr_addr;
     addr->sin_family = AF_INET;
@@ -314,14 +314,14 @@ static int tap_create(char* ifName, size_t ifNameSize)
         int fd = socket(PF_SYSTEM, SOCK_DGRAM, SYSPROTO_CONTROL);
         if (fd < 0) continue;
 
-        memset(&ctlInfo, 0, sizeof(ctlInfo));
+        XMemset(&ctlInfo, 0, sizeof(ctlInfo));
         strncpy(ctlInfo.ctl_name, UTUN_CONTROL_NAME, sizeof(ctlInfo.ctl_name));
         if (ioctl(fd, CTLIOCGINFO, &ctlInfo) < 0) {
             close(fd);
             continue;
         }
 
-        memset(&sc, 0, sizeof(sc));
+        XMemset(&sc, 0, sizeof(sc));
         sc.sc_id = ctlInfo.ctl_id;
         sc.sc_unit = i + 1;
         sc.sc_family = AF_SYSTEM;
@@ -389,8 +389,8 @@ static bool test_tap_send(int tapFd)
     if (tapFd < 0) return false;
 
     uint8_t testFrame[60];
-    memset(testFrame, 0, sizeof(testFrame));
-    memset(testFrame, 0xFF, 6);           /* 目标 MAC：广播 */
+    XMemset(testFrame, 0, sizeof(testFrame));
+    XMemset(testFrame, 0xFF, 6);           /* 目标 MAC：广播 */
     gen_lwip_mac(testFrame + 6);          /* 源 MAC：随机 */
     testFrame[12] = 0x08;                 /* 以太网类型：IPv4 */
     testFrame[13] = 0x00;
@@ -507,7 +507,7 @@ static void pcapif_input_callback(u_char* user, const struct pcap_pkthdr* hdr, c
     bool forUs = false;
     if (dstMac[0] & 0x01) {
         forUs = true; /* 广播或多播 */
-    } else if (memcmp(dstMac, ctx->mac, 6) == 0) {
+    } else if (XMemcmp(dstMac, ctx->mac, 6) == 0) {
         forUs = true; /* 发往本机 */
     }
     if (!forUs) return;
@@ -541,7 +541,7 @@ static err_t phys_link_output(struct netif* netif, struct pbuf* p)
     u16_t offset = 0;
     for (struct pbuf* q = p; q && offset < sizeof(buf); q = q->next) {
         u16_t copyLen = (q->len <= sizeof(buf) - offset) ? q->len : (u16_t)(sizeof(buf) - offset);
-        memcpy(buf + offset, q->payload, copyLen);
+        XMemcpy(buf + offset, q->payload, copyLen);
         offset += copyLen;
     }
     if (offset == 0) return ERR_BUF;
@@ -575,14 +575,14 @@ static bool get_interface_mac(const char* ifName, uint8_t* mac)
     int fd = socket(AF_INET, SOCK_DGRAM, 0);
     if (fd < 0) return false;
     struct ifreq ifr;
-    memset(&ifr, 0, sizeof(ifr));
+    XMemset(&ifr, 0, sizeof(ifr));
     strncpy(ifr.ifr_name, ifName, IFNAMSIZ - 1);
     if (ioctl(fd, SIOCGIFHWADDR, &ifr) < 0) {
         close(fd);
         return false;
     }
     close(fd);
-    memcpy(mac, ifr.ifr_hwaddr.sa_data, 6);
+    XMemcpy(mac, ifr.ifr_hwaddr.sa_data, 6);
     return true;
 }
 
@@ -597,7 +597,7 @@ struct netif* XDeviceNetworkLwip_platform_init(void)
     LWIP_DBG("[平台初始化] 开始...\n");
 
     g_tapCtxCount = 0;
-    memset(g_tapCtxs, 0, sizeof(g_tapCtxs));
+    XMemset(g_tapCtxs, 0, sizeof(g_tapCtxs));
 
     /* lwIP already creates its own loopback interface when LWIP_HAVE_LOOPIF
      * is enabled.  Do not register a second one or promote it to the default
@@ -608,7 +608,7 @@ struct netif* XDeviceNetworkLwip_platform_init(void)
     {
         struct netif* lnif = (struct netif*)XMalloc_System(sizeof(struct netif));
         if (lnif) {
-            memset(lnif, 0, sizeof(struct netif));
+            XMemset(lnif, 0, sizeof(struct netif));
             ip4_addr_t ipaddr, netmask, gw;
             IP4_ADDR(&gw, 127, 0, 0, 1);
             IP4_ADDR(&ipaddr, 127, 0, 0, 1);
@@ -640,7 +640,7 @@ struct netif* XDeviceNetworkLwip_platform_init(void)
             LWIP_DBG("[物理网卡] 获取 MAC 地址失败\n");
             return g_loopbackNetif;
         }
-        memcpy(g_physCtxs[0].ifName, LWIP_PHYSICAL_IF_NAME, sizeof(LWIP_PHYSICAL_IF_NAME));
+        XMemcpy(g_physCtxs[0].ifName, LWIP_PHYSICAL_IF_NAME, sizeof(LWIP_PHYSICAL_IF_NAME));
 
         char errbuf[PCAP_ERRBUF_SIZE];
         pcap_t* pcap = pcap_open_live(LWIP_PHYSICAL_IF_NAME, 65536, 1, 10, errbuf);
@@ -672,8 +672,8 @@ struct netif* XDeviceNetworkLwip_platform_init(void)
             pcap_close(pcap);
             return g_loopbackNetif;
         }
-        memset(n, 0, sizeof(struct netif));
-        memcpy(n->hwaddr, g_physCtxs[0].mac, 6);
+        XMemset(n, 0, sizeof(struct netif));
+        XMemcpy(n->hwaddr, g_physCtxs[0].mac, 6);
 
         ip4_addr_t ipaddr, netmask, gw;
         IP4_ADDR(&ipaddr, 0, 0, 0, 0);
@@ -728,7 +728,7 @@ struct netif* XDeviceNetworkLwip_platform_init(void)
 #endif
     for (int i = 0; i < TAP_MAX_ADAPTERS && tapCount < TAP_MAX_CREATE; i++) {
         tap_ctx_t* ctx = &g_tapCtxs[tapCount];
-        memset(ctx, 0, sizeof(tap_ctx_t));
+        XMemset(ctx, 0, sizeof(tap_ctx_t));
 
         char ifName[IFNAMSIZ];
         int fd = tap_create(ifName, sizeof(ifName));
@@ -746,7 +746,7 @@ struct netif* XDeviceNetworkLwip_platform_init(void)
 
         struct netif* n = (struct netif*)XMalloc_System(sizeof(struct netif));
         if (n) {
-            memset(n, 0, sizeof(struct netif));
+            XMemset(n, 0, sizeof(struct netif));
             ip4_addr_t ipaddr, netmask, gw;
             IP4_ADDR(&ipaddr, 0, 0, 0, 0);
             IP4_ADDR(&netmask, 0, 0, 0, 0);

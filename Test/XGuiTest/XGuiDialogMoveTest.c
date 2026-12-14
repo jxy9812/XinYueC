@@ -77,7 +77,7 @@ static int t_panCalls;
 static bool t_probe(XPlatformDisplayInfo* outInfo)
 {
     if (!outInfo) return true;
-    memset(outInfo, 0, sizeof(*outInfo));
+    XMemset(outInfo, 0, sizeof(*outInfo));
     outInfo->m_width = T_PANEL_W;
     outInfo->m_height = T_PANEL_H;
     outInfo->m_format = XImageFormat_RGB16;
@@ -208,7 +208,7 @@ static int t_assertComposite(XWidget* parent, XWidget* dialog,
                     e = bitsP + (size_t)y * (size_t)imgBplP +
                         (size_t)x * (size_t)pb;
                 a = vis + (size_t)y * T_STRIDE + (size_t)x * (size_t)pb;
-                if (memcmp(a, e, (size_t)pb) != 0)
+                if (XMemcmp(a, e, (size_t)pb) != 0)
                 {
                     if (bad == 0)
                     {

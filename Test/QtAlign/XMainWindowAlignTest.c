@@ -98,12 +98,48 @@ XQ_TEST(XMainWindow, lazyMenuBarAndStatusBar)
         XQ_CHECK(XMainWindow_menuWidget(mw) == ext);
         XQ_CHECK(XWidget_parentWidget(ext) == (XWidget*)mw);
         /* 摘回（NULL 清空位置）：外部控件随替换被删除（Qt 探测
-         * oldalive=0），故此后不得再解引用 ext。 */
+         * oldalive=0；本框架 2026-12 对齐后走 hide+deleteLater 延迟
+         * 销毁，宿主收尾的 DeferredDelete 拍兑现），故此后不得再解
+         * 引用 ext。 */
         XMainWindow_setMenuWidget(mw, NULL);
         XQ_CHECK(XMainWindow_menuWidget(mw) == NULL);
     }
 
     XClassDelete(mw);
+}
+
+/* ============ ①-b 构造恒顶层（Qt flags|Window，parent 非空也顶层） ======
+ * Qt 原文 qmainwindow.cpp:327-331：
+ *   `QMainWindow::QMainWindow(QWidget *parent, Qt::WindowFlags flags)
+ *    : QWidget(..., parent, flags | Qt::Window)`
+ * 文档 :323-326 "QMainWindow sets the Qt::Window flag itself, and will
+ * hence always be created as a top-level widget."
+ * 旧 X 直接把 flags=0 转给 XWidget_init（有父 ⇒ m_isWindow=0），主窗口被
+ * 当作子控件——本用例的 isWindow/Window 位断言杀掉该旧行为。 */
+XQ_TEST(XMainWindow, constructorForcesWindowFlagWithParent)
+{
+    XWidget* host = XWidget_create(NULL, 0);
+    XMainWindow* mw;
+    XMainWindow* mwEx;
+    XQ_REQUIRE(host != NULL);
+    mw = XMainWindow_create(host, 0);
+    mwEx = XMainWindow_create_ex(XCLASS_DEFAULT_MEMORY_TYPE, host, 0);
+    XQ_REQUIRE(mw != NULL && mwEx != NULL);
+
+    XQ_CHECK(XWidget_isWindow((XWidget*)mw));
+    XQ_CHECK(XWidget_isWindow((XWidget*)mwEx));
+    /* 父链保持传入者（不是被改成 NULL 来"伪造"顶层）。 */
+    XQ_CHECK(XWidget_parentWidget((XWidget*)mw) == host);
+    XQ_CHECK(XWidget_parentWidget((XWidget*)mwEx) == host);
+    /* 补的是 Window 标志位本身（不是只翻 m_isWindow 一位）。 */
+    XQ_CHECK((XWidget_windowFlags((XWidget*)mw) &
+              (XWidgetFlags)XWindowType_Window) != 0);
+    XQ_CHECK((XWidget_windowFlags((XWidget*)mwEx) &
+              (XWidgetFlags)XWindowType_Window) != 0);
+
+    XClassDelete(mw);
+    XClassDelete(mwEx);
+    XClassDelete(host);
 }
 
 /* ==================== ② 中心控件所有权（替换删除 / take 摘父链） ======= */
@@ -125,8 +161,10 @@ XQ_TEST(XMainWindow, centralWidgetOwnership)
     XQ_CHECK(XMainWindow_centralWidget(mw) == c1);
     XQ_CHECK(XWidget_parentWidget(c1) == (XWidget*)mw);
 
-    /* 替换：旧中心控件被删除（Qt deleteLater 等价物为即时销毁），
-     * 新控件接管父链。c1 指针此后为悬垂值，只做指针比较不再解引用。 */
+    /* 替换：旧中心控件销毁（2026-12 对齐后 = hide + deleteLater 延迟
+     * 销毁，宿主收尾 DeferredDelete 拍兑现； Qt qmainwindow.cpp:598-601
+     * 原句），新控件接管父链。c1 指针此后为悬垂值，只做指针比较不再
+     * 解引用。 */
     XMainWindow_setCentralWidget(mw, c2);
     XQ_CHECK(XMainWindow_centralWidget(mw) == c2);
     XQ_CHECK(XWidget_parentWidget(c2) == (XWidget*)mw);
@@ -142,6 +180,104 @@ XQ_TEST(XMainWindow, centralWidgetOwnership)
     XQ_CHECK(XMainWindow_takeCentralWidget(mw) == NULL);
 
     XClassDelete(c2);
+    XClassDelete(mw);
+}
+
+/* ==================== ②-b set*Bar：旧条延迟销毁 + 新条显式隐藏闸 ======== */
+
+/* Qt 6.8 口径（本机源码原句）：
+ * - 替换旧条：hide() + deleteLater()（qmainwindow.cpp:571-573
+ *   setStatusBar / :598-601 setCentralWidget / :527-532 setMenuBar）
+ *   ——同帧再触碰旧条安全，兑现拍（DeferredDelete）才真正销毁；
+ * - 新条显示：needShow = !isExplicitlyHidden()（qlayout.cpp:862-867
+ *   addChildWidget 排队 _q_showIfNotHidden；qmainwindowlayout.cpp:
+ *   2745-2746；qwidget.cpp:8431-8435）——显式 hide 过的新条保持隐藏；
+ *   主窗可见性时机由 setVisible 的父链语义覆盖（挂到不可见父只生效
+ *   于父 show 后），顶层新建新条照常 show。 */
+
+/** @brief 遍历 mw 子表按指针找对象（不解引用目标；xsbTest_findGrip 同款）。 */
+static bool xmwTest_childPresent(const XMainWindow* mw, const void* obj)
+{
+    const XObject* object = (const XObject*)(const void*)mw;
+    int i;
+    int count;
+    if (!object || !object->m_children) return false;
+    count = XVector_size_base((const XContainer*)object->m_children);
+    for (i = 0; i < count; ++i) {
+        XObject* const* children =
+            (XObject* const*)XContainerDataAddr(object->m_children);
+        if (children[i] == (XObject*)(const void*)obj) return true;
+    }
+    return false;
+}
+
+XQ_TEST(XMainWindow, setBarsDeferredDeleteAndExplicitHiddenGate)
+{
+    XMainWindow* mw = XMainWindow_create(NULL, 0);
+    XWidget* sb1;
+    XWidget* sb2;
+    XWidget* sb3;
+    XWidget* sbFresh;
+    XWidget* cOld;
+    XWidget* cNew;
+    XQ_REQUIRE(mw != NULL);
+    XWidget_show((XWidget*)mw); /* 主窗在场：新条 show 时机放行。 */
+
+    sb1 = XWidget_create(NULL, 0);
+    sb2 = XWidget_create(NULL, 0);
+    sb3 = XWidget_create(NULL, 0);
+    sbFresh = XWidget_create(NULL, 0);
+    XQ_REQUIRE(sb1 != NULL && sb2 != NULL && sb3 != NULL &&
+               sbFresh != NULL);
+
+    /* 首条入位：顶层新建、从未 show/hide 过 = 非显式隐藏，show 生效。 */
+    XMainWindow_setStatusBar(mw, sb1);
+    XQ_CHECK(XMainWindow_statusBar(mw) == sb1);
+    XQ_CHECK(!XWidget_isHidden(sb1));
+
+    /* 替换：旧条 hide + 延迟销毁——同帧仍挂父链（Qt :571-573；旧实现
+     * 同步 XClassDelete 在此帧已摘父亡故，本断言锁死旧行为）。 */
+    XMainWindow_setStatusBar(mw, sb2);
+    XQ_CHECK(XMainWindow_statusBar(mw) == sb2);
+    XQ_CHECK(XWidget_parentWidget(sb1) == (XWidget*)mw);
+    XQ_CHECK(XWidget_isHidden(sb1));
+    /* 新条未被显式隐藏：show 生效（闸不误伤，对照组）。 */
+    XQ_CHECK(!XWidget_isHidden(sb2));
+
+    /* 新条显式 hide 过：保持隐藏（qlayout.cpp:862 isExplicitlyHidden
+     * 闸；旧实现无条件 show 强翻显示——本断言锁死旧行为）。 */
+    XWidget_hide(sb3);
+    XMainWindow_setStatusBar(mw, sb3);
+    XQ_CHECK(XMainWindow_statusBar(mw) == sb3);
+    XQ_CHECK(XWidget_isHidden(sb3));
+
+    /* 顶层新建、从未 show/hide 过的新条不算显式隐藏：照常 show。 */
+    XMainWindow_setStatusBar(mw, sbFresh);
+    XQ_CHECK(XMainWindow_statusBar(mw) == sbFresh);
+    XQ_CHECK(!XWidget_isHidden(sbFresh));
+
+    /* 中央控件同款：旧件延迟销毁 + 显式隐藏闸。 */
+    cOld = XWidget_create(NULL, 0);
+    cNew = XWidget_create(NULL, 0);
+    XQ_REQUIRE(cOld != NULL && cNew != NULL);
+    XMainWindow_setCentralWidget(mw, cOld);
+    XMainWindow_setCentralWidget(mw, cNew);
+    XQ_CHECK(XMainWindow_centralWidget(mw) == cNew);
+    XQ_CHECK(XWidget_parentWidget(cOld) == (XWidget*)mw);
+    XQ_CHECK(XWidget_isHidden(cOld));
+    XQ_CHECK(!XWidget_isHidden(cNew));
+
+    /* 兑现拍（Qt execCleanup 同款；宿主收尾亦兜底）：DeferredDelete
+     * 派发后旧条/旧件销毁并摘父——按指针查子表（不解引用已亡对象）。 */
+    XCoreApplication_sendPostedEvents(NULL, XEVENT_TYPE_DEFERRED_DELETE);
+    XQ_CHECK(!xmwTest_childPresent(mw, sb1));
+    XQ_CHECK(!xmwTest_childPresent(mw, sb2));
+    XQ_CHECK(!xmwTest_childPresent(mw, sb3));
+    XQ_CHECK(!xmwTest_childPresent(mw, cOld));
+    /* 在位条目不受兑现拍牵连。 */
+    XQ_CHECK(xmwTest_childPresent(mw, sbFresh));
+    XQ_CHECK(xmwTest_childPresent(mw, cNew));
+
     XClassDelete(mw);
 }
 
@@ -180,6 +316,68 @@ XQ_TEST(XMainWindow, toolBarAddMovesInsteadOfDuplicating)
     XQ_CHECK(XWidget_parentWidget(tb) == (XWidget*)mw);
     XClassDelete(mw);
 }
+
+/* ============ ③-b tabifiedDockWidgets 结果剔除自身 + 借用缓冲 ==========
+ * Qt 原文 qmainwindowlayout.cpp:2077-2087：
+ *   `QList<QDockWidget*> buddies = bar->dockWidgets();
+ *    // Return only other dock widgets associated with dockWidget in a tab
+ *    // bar. If dockWidget is alone in a tab bar, return an empty list.
+ *    buddies.removeOne(dockWidget); return buddies;`
+ * 旧 X 返回内部组数组本身（含 dock 自身、组内 <2 成员返回 NULL）——本
+ * 用例逐条杀掉这两点。 */
+#if XDOCKWIDGET_ON
+XQ_TEST(XMainWindow, tabifiedDockWidgetsReturnsOthersOnly)
+{
+    XMainWindow* mw = XMainWindow_create(NULL, 0);
+    XDockWidget *d1, *d2, *d3, *solo;
+    const XVector* others;
+    XQ_REQUIRE(mw != NULL);
+    d1 = XDockWidget_create("d1", NULL, 0);
+    d2 = XDockWidget_create("d2", NULL, 0);
+    d3 = XDockWidget_create("d3", NULL, 0);
+    solo = XDockWidget_create("solo", NULL, 0);
+    XQ_REQUIRE(d1 && d2 && d3 && solo);
+    XMainWindow_addDockWidget(mw, (int)XDockWidgetArea_Left, (XWidget*)d1);
+    XMainWindow_addDockWidget(mw, (int)XDockWidgetArea_Left, (XWidget*)d2);
+    XMainWindow_addDockWidget(mw, (int)XDockWidgetArea_Left, (XWidget*)d3);
+    XMainWindow_addDockWidget(mw, (int)XDockWidgetArea_Left, (XWidget*)solo);
+
+    /* 未成组仍返回 NULL（既有三态契约，xgui_regression/apitest 依赖）。 */
+    XQ_CHECK(XMainWindow_tabifiedDockWidgets(mw, solo) == NULL);
+
+    XMainWindow_tabifyDockWidget(mw, d1, d2);
+    others = XMainWindow_tabifiedDockWidgets(mw, d1);
+    XQ_REQUIRE(others != NULL);
+    XQ_EQ_I64(XVector_size_base((const XContainer*)others), 1);
+    XQ_CHECK(XVector_At_Base(others, 0, XDockWidget*) == d2);
+    XQ_CHECK(XVector_At_Base(others, 0, XDockWidget*) != d1);
+
+    /* 三员组：只含其它两名，自身不在结果里。 */
+    XMainWindow_tabifyDockWidget(mw, d1, d3);
+    others = XMainWindow_tabifiedDockWidgets(mw, d1);
+    XQ_REQUIRE(others != NULL);
+    XQ_EQ_I64(XVector_size_base((const XContainer*)others), 2);
+    XQ_CHECK(XVector_indexOf(others, &d1, 0) < 0);
+    XQ_CHECK(XVector_indexOf(others, &d2, 0) >= 0);
+    XQ_CHECK(XVector_indexOf(others, &d3, 0) >= 0);
+
+    /* 借用缓冲复用：换一个成员查询，上一次的指针内容同步改写（不累积）。 */
+    {
+        const XVector* again = XMainWindow_tabifiedDockWidgets(mw, d2);
+        XQ_CHECK(again == others);
+        XQ_EQ_I64(XVector_size_base((const XContainer*)again), 2);
+        XQ_CHECK(XVector_indexOf(again, &d2, 0) < 0);
+        XQ_CHECK(XVector_indexOf(again, &d1, 0) >= 0);
+        XQ_CHECK(XVector_indexOf(again, &d3, 0) >= 0);
+    }
+
+    XClassDelete(solo);
+    XClassDelete(d3);
+    XClassDelete(d2);
+    XClassDelete(d1);
+    XClassDelete(mw);
+}
+#endif /* XDOCKWIDGET_ON */
 
 /* ==================== ④ 停靠面板登记：重复添加视为移动 ================= */
 
@@ -808,12 +1006,22 @@ XQ_TEST(XMainWindow, iconSizeQSizeSemantics)
     s = XMainWindow_iconSize_2(mw);
     XQ_EQ_I64(s.width, 24);
     XQ_EQ_I64(s.height, 18);
+    /* 0×0 合法（QSize::isValid 是 >=0，qsize.h:127-128）：原样采纳 +
+     * explicit 置位（2026-12-10 订正：旧断言按「0 轴回退样式度量」
+     * 锁定，与 Qt 不符——Qt 对 {0,10} 采纳且 explicitIconSize=true）。 */
     XSize_init(&s, 0, 10);
+    XMainWindow_setIconSize_2(mw, s);
+    s = XMainWindow_iconSize_2(mw);
+    XQ_EQ_I64(s.width, 0);
+    XQ_EQ_I64(s.height, 10);
+    XQ_CHECK(mw->m_explicitIconSize);
+    /* 负轴仍无效 ⇒ 回退样式缺省并按**入参**清显式位
+     * （qmainwindow.cpp:413-417/:422）。 */
+    XSize_init(&s, -1, 10);
     XMainWindow_setIconSize_2(mw, s);
     s = XMainWindow_iconSize_2(mw);
     XQ_EQ_I64(s.width, metric);
     XQ_EQ_I64(s.height, metric);
-    /* 无效调用按**入参**清显式位（qmainwindow.cpp:422）。 */
     XQ_CHECK(!mw->m_explicitIconSize);
     XSize_init(&s, 20, 20);
     XMainWindow_setIconSize_2(mw, s);
@@ -893,9 +1101,26 @@ XQ_TEST(XMainWindow, iconSizeInheritanceOnAddToolBar)
     XQ_EQ_I64(w, 16); /* 显式位保护 */
     XQ_EQ_I64(h, 12);
 
-    /* 主窗非法尺寸 ⇒ 回退样式缺省并下发给继承者；显式工具栏仍不动
-     * （Qt qmainwindow.cpp:413-422）。 */
+    /* 主窗 0×0 合法（QSize::isValid 是 >=0）：原样采纳 + explicit 置位，
+     * 并沿 iconSizeChanged 下发——继承者跟到 {0,0}；显式工具栏不动
+     * （2026-12-10 订正：旧断言按「0×0 无效回退样式缺省」锁定，与 Qt
+     * 不符；下发路径 = applyParentIconSize，0×0 不再被拦）。 */
     XSize_init(&s, 0, 0);
+    XMainWindow_setIconSize_2(mw, s);
+    XQ_CHECK(mw->m_explicitIconSize);
+    s = XMainWindow_iconSize_2(mw);
+    XQ_EQ_I64(s.width, 0);
+    XQ_EQ_I64(s.height, 0);
+    XToolBar_iconSize_2(inheritBar, &w, &h);
+    XQ_EQ_I64(w, 0);
+    XQ_EQ_I64(h, 0);
+    XQ_CHECK(!inheritBar->m_explicitIconSize);
+    XToolBar_iconSize_2(explicitBar, &w, &h);
+    XQ_EQ_I64(w, 16);
+    XQ_EQ_I64(h, 12);
+    /* 负轴仍非法 ⇒ 回退样式缺省并下发给继承者；显式工具栏仍不动
+     * （Qt qmainwindow.cpp:413-422）。 */
+    XSize_init(&s, -1, -1);
     XMainWindow_setIconSize_2(mw, s);
     XQ_CHECK(!mw->m_explicitIconSize);
     XToolBar_iconSize_2(inheritBar, &w, &h);
@@ -1387,6 +1612,67 @@ XQ_TEST(XMainWindow, createPopupMenuContentAndSeparator)
     }
 #endif /* XDOCKWIDGET_ON && XTOOLBAR_ON */
 }
+
+/* 浮动面板不进弹出菜单（2026-12-10 lane MAINWIN-MDI-MENU）：
+ * Qt QMainWindow::createPopupMenu 以 findChildren<QDockWidget*> 后按
+ * `d->layout->layoutState.dockAreaLayout.indexOf(dockWidget).isEmpty()`
+ * 过滤——setFloating(true) 的面板已不在停靠布局 ⇒ 不挂 toggleViewAction
+ * （qmainwindow.cpp:1453-1496）。X 旧实现遍历 m_docks 时不看浮动态
+ * ⇒ 浮动面板的 toggleViewAction 也被填入。
+ * 〔有界差异〕Qt 的菜单存在性按 findChildren 的子控件数判定（浮动的
+ * 子件仍在计数内，全浮动时返回「仅分隔条」的菜单）；X 以 m_docks 登记集
+ * + 父链为模型（浮出即脱离主窗父链）⇒ 全浮动时返回 NULL，与本仓库
+ * 「无可填充项 ⇒ NULL」的既有契约一致。 */
+#if XDOCKWIDGET_ON
+XQ_TEST(XMainWindow, createPopupMenuSkipsFloatingDocks)
+{
+    XMainWindow* mw = XMainWindow_create(NULL, 0);
+    XDockWidget* docked;
+    XDockWidget* floating;
+    XMenu* popup;
+    const XVector* acts;
+
+    XQ_REQUIRE(mw != NULL);
+    docked = XDockWidget_create("docked", NULL, 0);
+    floating = XDockWidget_create("floating", NULL, 0);
+    XQ_REQUIRE(docked != NULL && floating != NULL);
+    XMainWindow_addDockWidget(mw, (int)XDockWidgetArea_Left,
+                              (XWidget*)docked);
+    XMainWindow_addDockWidget(mw, (int)XDockWidgetArea_Left,
+                              (XWidget*)floating);
+    XDockWidget_setFloating(floating, true);
+    XQ_CHECK(XDockWidget_isFloating(floating));
+
+    /* 填充：停靠面板 toggleViewAction + 分隔条 = 2（浮动面板跳过）。
+     * 旧实现把浮动面板也挂上 ⇒ 3 项，本断言即杀死旧行为。 */
+    popup = XMainWindow_createPopupMenu(mw);
+    XQ_REQUIRE(popup != NULL);
+    acts = XMenu_actions(popup);
+    XQ_REQUIRE(acts != NULL);
+    XQ_EQ_I64(XVector_size_base((const XContainer*)acts), 2);
+    if (XVector_size_base((const XContainer*)acts) >= 2) {
+        XAction* a0 = XVector_At_Base(acts, 0, XAction*);
+        XAction* a1 = XVector_At_Base(acts, 1, XAction*);
+        XQ_CHECK(a0 == XDockWidget_toggleViewAction(docked));
+        XQ_CHECK(a1 != NULL && XAction_isSeparator(a1));
+    }
+    XClassDelete((XClass*)popup);
+
+    /* 仅剩浮动面板：无可填充项 ⇒ NULL（旧实现返回非空菜单）。 */
+    XDockWidget_setFloating(docked, true);
+    XQ_CHECK(XDockWidget_isFloating(docked));
+    popup = XMainWindow_createPopupMenu(mw);
+    XQ_CHECK(popup == NULL);
+    if (popup) XClassDelete((XClass*)popup);
+
+    /* 清理：浮动态归位后再销毁（与既有浮动用例的清理序一致）。 */
+    XDockWidget_setFloating(floating, false);
+    XDockWidget_setFloating(docked, false);
+    XClassDelete((XClass*)docked);
+    XClassDelete((XClass*)floating);
+    XClassDelete((XClass*)mw);
+}
+#endif /* XDOCKWIDGET_ON */
 #endif /* XMENU_ON */
 
 /* ==================== ⑨ createPopupMenu 虚槽（2026-11-21 开放） ========== */
@@ -1698,20 +1984,27 @@ XQ_TEST(XMainWindow, splitDockWidgetTrueBisection)
     rowBandY = g3.y;
     XQ_REQUIRE(rowBandY > 0);
 
-    /* ---- A. after 在标签组：整组作块，不再退化 tabify ---- */
+    /* ---- A. after 在标签组：second 进组当新页签（2026-12 按 Qt 订正） ---- */
+    /* Qt 文档 Note 原句（qmainwindow.cpp:1082-1084）："if first is
+     * currently in a tabbed docked area, second will be added as a new
+     * tab, not as a neighbor of first"；qdockarealayout.cpp:3245-3257
+     * splitDockWidget 的 info=path 容器即页签组 ⇒ split 发生在组内。
+     * 旧实现「整组作块、d4 落组旁 300/300 二分」锁的是旧（错）行为，
+     * 已按 Qt 订正为本段。 */
     XMainWindow_tabifyDockWidget(mw, d2, d3);
+    g3 = XWidget_geometry((XWidget*)d3); /* 活动页签矩形 = 组块矩形 */
     XMainWindow_splitDockWidget(mw, d2, d4, 1 /* Horizontal */);
-    XQ_CHECK(XMainWindow_tabifiedDockWidgets(mw, d4) == NULL);
+    /* d4 进组：与 d2/d3 同组页签；d2 的组保持。 */
+    XQ_CHECK(XMainWindow_tabifiedDockWidgets(mw, d4) != NULL);
     XQ_CHECK(XMainWindow_tabifiedDockWidgets(mw, d2) != NULL);
     XQ_EQ_I64(XMainWindow_dockWidgetArea(mw, (XWidget*)d4),
               (int)XDockWidgetArea_Bottom);
-    /* 根兄弟 sep=0：S=组块旧宽 600 ⇒ 组 300 / d4 300（槽位和==S−0）。 */
-    g3 = XWidget_geometry((XWidget*)d3);
+    /* 组块不再二分：d4 为进组后的活动页签，矩形 == 组块矩形。 */
     g4 = XWidget_geometry((XWidget*)d4);
-    XQ_EQ_I64(g3.width, 300);
-    XQ_EQ_I64(g4.x, g3.x + g3.width);
-    XQ_EQ_I64(g4.width, 300);
-    XQ_EQ_I64(xmwTestSlotOf(mw, d3) + xmwTestSlotOf(mw, d4), 600);
+    XQ_EQ_I64(g4.x, g3.x);
+    XQ_EQ_I64(g4.y, g3.y);
+    XQ_EQ_I64(g4.width, g3.width);
+    XQ_EQ_I64(g4.height, g3.height);
 
     /* ---- B. 异向切分包成嵌套 CELL：真二分扣 sep=4 ---- */
     preD1 = XWidget_geometry((XWidget*)d1);
@@ -2655,8 +2948,12 @@ XQ_TEST(XMainWindow, groupedDraggingAllowedAreasGroupRule)
     XQ_CHECK(XWidget_parentWidget((XWidget*)d2) == container);
 
     /* ② 右区条带：成员 allowed 只含 Left，多成员组按 Qt 组窗分支任意区
-     * ⇒ 落位 Right（若按单面板 allowed 闸会拒 ⇒ 本断言红）。 */
+     * ⇒ 落位 Right（若按单面板 allowed 闸会拒 ⇒ 本断言红）。预览与
+     * 落位同源：hoverDrop 也必须按组窗口径报 Right（此前预览按单面板
+     * allowed 判会报无落点，与松手落位不一致）。 */
     rel = xmwTestDropPoint(mw, 560, 200); /* 右条带（>600-80）。 */
+    XQ_EQ_I64(XMainWindow_hoverDrop(mw, (XWidget*)d2, &rel),
+              (int)XDockWidgetArea_Right);
     XQ_EQ_I64(XMainWindow_finishGroupDrop(mw, d2, container, &rel),
               (int)XDockWidgetArea_Right);
     XQ_EQ_I64(XVector_size_base(
@@ -2673,6 +2970,123 @@ XQ_TEST(XMainWindow, groupedDraggingAllowedAreasGroupRule)
 
     XClassDelete((XClass*)d1);
     XClassDelete((XClass*)d2);
+    XClassDelete((XClass*)mw);
+}
+
+/* ---- C2. 整组拖出后并入另一页签组：All 落点（组窗项 plug） ---- */
+
+/* 对齐 Qt 6.8 qmainwindowlayout.cpp:647-655（QDockWidgetGroupWindow::
+ * apply 的最终 plug=整组布局并入目标页签化区）与 :1183-1198
+ * （QMainWindowLayoutState::plug）：拖动中的组浮窗落在另一现有页签组
+ * 上时，组内全部成员进该页签组，成员一个不丢；本用例同时锁
+ * 「拖回重新页签化」与「组内成员不丢」两条验收面。 */
+XQ_TEST(XMainWindow, groupedDraggingDropOntoTabbedGroupMerges)
+{
+    XMainWindow* mw = XMainWindow_create(NULL, 0);
+    XDockWidget *d1, *d2, *d3, *d4;
+    XWidget* container;
+    XRect g4;
+    XPoint press;
+    XPoint rel;
+    const XVector* merged;
+    int64_t i;
+    XQ_REQUIRE(mw != NULL);
+    XWidget_setGeometry((XWidget*)mw, 0, 0, 600, 450);
+    XWidget_show((XWidget*)mw);
+    d1 = XDockWidget_create("d1", NULL, 0);
+    d2 = XDockWidget_create("d2", NULL, 0);
+    d3 = XDockWidget_create("d3", NULL, 0);
+    d4 = XDockWidget_create("d4", NULL, 0);
+    XQ_REQUIRE(d1 && d2 && d3 && d4);
+    XMainWindow_setDockOptions(mw,
+        (int)XMainWindowDockOption_AnimatedDocks |
+        (int)XMainWindowDockOption_AllowTabbedDocks |
+        (int)XMainWindowDockOption_GroupedDragging);
+    /* 左组 {d1,d2}（拖出源）、右组 {d3,d4}（落点目标）。 */
+    XMainWindow_addDockWidget(mw, (int)XDockWidgetArea_Left,
+                              (XWidget*)d1);
+    XMainWindow_addDockWidget(mw, (int)XDockWidgetArea_Left,
+                              (XWidget*)d2);
+    XMainWindow_tabifyDockWidget(mw, d1, d2);
+    XMainWindow_addDockWidget(mw, (int)XDockWidgetArea_Right,
+                              (XWidget*)d3);
+    XMainWindow_addDockWidget(mw, (int)XDockWidgetArea_Right,
+                              (XWidget*)d4);
+    XMainWindow_tabifyDockWidget(mw, d3, d4);
+    XQ_CHECK(XMainWindow_tabifiedDockWidgets(mw, d4) != NULL);
+    g4 = XWidget_geometry((XWidget*)d4); /* 右组活动块（落点基准）。 */
+
+    /* 整组拖出：标题条按下 → 越阈值移动 ⇒ 容器成组随行。 */
+    press = xmwTestTitlePress((XWidget*)d2);
+    xmwTestDockPointer((XWidget*)d2, XEVENT_TYPE_MOUSE_BUTTON_PRESS,
+                       XMouseButton_LeftButton, XKeyboardModifier_NoModifier,
+                       XMouseButton_LeftButton, press.x, press.y);
+    XThread_msleep(20);
+    xmwTestDockPointer((XWidget*)d2, XEVENT_TYPE_MOUSE_MOVE,
+                       XMouseButton_NoButton, XKeyboardModifier_NoModifier,
+                       XMouseButton_LeftButton, press.x + 200, press.y);
+    XQ_EQ_I64(XVector_size_base(
+                  (const XContainer*)mw->m_dockFloatGroups), 1);
+    container = XVector_At_Base(mw->m_dockFloatGroups, 0, XWidget*);
+    XQ_REQUIRE(container != NULL);
+    XQ_CHECK(XWidget_parentWidget((XWidget*)d1) == container);
+    XQ_CHECK(XWidget_parentWidget((XWidget*)d2) == container);
+
+    /* 松手在右组活动块中心（非嵌套纵排列的中带 ⇒ 页签化 All 落点）：
+     * finishGroupDrop 把组内全部成员并入右组。 */
+    rel = xmwTestDropPoint(mw, g4.x + g4.width / 2,
+                           g4.y + g4.height / 2);
+    XThread_msleep(20);
+    xmwTestDockPointer((XWidget*)d2, XEVENT_TYPE_MOUSE_MOVE,
+                       XMouseButton_NoButton, XKeyboardModifier_NoModifier,
+                       XMouseButton_LeftButton, rel.x, rel.y);
+    XThread_msleep(20);
+    xmwTestDockPointer((XWidget*)d2, XEVENT_TYPE_MOUSE_BUTTON_RELEASE,
+                       XMouseButton_NoButton, XKeyboardModifier_NoModifier,
+                       XMouseButton_NoButton, rel.x, rel.y);
+
+    /* 容器清空自毁（组已整体并入右组）。 */
+    XQ_EQ_I64(XVector_size_base(
+                  (const XContainer*)mw->m_dockFloatGroups), 0);
+    /* 组内成员一个不丢：四员全部回主窗、非浮动、登记区为右区。 */
+    XQ_EQ_I64(XVector_size_base((const XContainer*)mw->m_docks), 4);
+    XQ_CHECK(XWidget_parentWidget((XWidget*)d1) == (XWidget*)mw);
+    XQ_CHECK(XWidget_parentWidget((XWidget*)d2) == (XWidget*)mw);
+    XQ_CHECK(XWidget_parentWidget((XWidget*)d3) == (XWidget*)mw);
+    XQ_CHECK(XWidget_parentWidget((XWidget*)d4) == (XWidget*)mw);
+    XQ_CHECK(!XDockWidget_isFloating(d1));
+    XQ_CHECK(!XDockWidget_isFloating(d2));
+    XQ_CHECK(!XDockWidget_isFloating(d3));
+    XQ_CHECK(!XDockWidget_isFloating(d4));
+    XQ_EQ_I64(XMainWindow_dockWidgetArea(mw, (XWidget*)d1),
+              (int)XDockWidgetArea_Right);
+    XQ_EQ_I64(XMainWindow_dockWidgetArea(mw, (XWidget*)d2),
+              (int)XDockWidgetArea_Right);
+    XQ_EQ_I64(XMainWindow_dockWidgetArea(mw, (XWidget*)d3),
+              (int)XDockWidgetArea_Right);
+    XQ_EQ_I64(XMainWindow_dockWidgetArea(mw, (XWidget*)d4),
+              (int)XDockWidgetArea_Right);
+    /* 重新页签化：两组合并为一组（d1 的其它成员恰为 d2/d3/d4 三员）。 */
+    merged = XMainWindow_tabifiedDockWidgets(mw, d1);
+    XQ_REQUIRE(merged != NULL);
+    XQ_EQ_I64(XVector_size_base((const XContainer*)merged), 3);
+    for (i = 0; i < 3; ++i) {
+        XDockWidget* other = XVector_At_Base(merged, i, XDockWidget*);
+        XQ_CHECK(other == d2 || other == d3 || other == d4);
+    }
+    XQ_CHECK(XMainWindow_tabifiedDockWidgets(mw, d2) != NULL);
+    XQ_CHECK(XMainWindow_tabifiedDockWidgets(mw, d3) != NULL);
+    XQ_CHECK(XMainWindow_tabifiedDockWidgets(mw, d4) != NULL);
+    /* 页签活动态：末次 tabify 激活 d2，同组其余隐藏。 */
+    XQ_CHECK(XWidget_isVisible((XWidget*)d2));
+    XQ_CHECK(XWidget_isHidden((XWidget*)d1));
+    XQ_CHECK(XWidget_isHidden((XWidget*)d3));
+    XQ_CHECK(XWidget_isHidden((XWidget*)d4));
+
+    XClassDelete((XClass*)d1);
+    XClassDelete((XClass*)d2);
+    XClassDelete((XClass*)d3);
+    XClassDelete((XClass*)d4);
     XClassDelete((XClass*)mw);
 }
 

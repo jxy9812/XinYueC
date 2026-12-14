@@ -5,6 +5,7 @@
 #if XSQL_ON
 
 #include "XSqlRecord.h"
+#include "XMemory.h"
 
 #include <string.h>
 
@@ -25,7 +26,7 @@ XVtable* XSqlRecord_class_init(void)
 void XSqlRecord_init(XSqlRecord* record)
 {
     if (!record) return;
-    memset(((unsigned char*)record) + sizeof(XClass), 0, sizeof(*record) - sizeof(XClass));
+    XMemset(((unsigned char*)record) + sizeof(XClass), 0, sizeof(*record) - sizeof(XClass));
     XClass_init((XClass*)record);
     XClassSetVtable(record, XSqlRecord);
 }
@@ -34,7 +35,7 @@ XSqlRecord* XSqlRecord_create_ex(XMemoryType memory)
 {
     XSqlRecord* record = (XSqlRecord*)XMemory_malloc(sizeof(XSqlRecord), memory);
     if (!record) return NULL;
-    memset(record, 0, sizeof(*record));
+    XMemset(record, 0, sizeof(*record));
     XSqlRecord_init(record);
     Set_Class_Memory(record, memory); Set_Class_IsHeap(record, true);
     return record;
@@ -301,7 +302,7 @@ bool XSqlRecord_insert(XSqlRecord* record, int index, const XSqlField* field)
     if (!record || !field || index < 0 || (size_t)index > record->m_count || !xsql_record_reserve(record, record->m_count + 1)) return false;
     XSqlField* copy = XSqlField_create_copy(field);
     if (!copy) return false;
-    memmove(&record->m_fields[index + 1], &record->m_fields[index], (record->m_count - (size_t)index) * sizeof(XSqlField*));
+    XMemmove(&record->m_fields[index + 1], &record->m_fields[index], (record->m_count - (size_t)index) * sizeof(XSqlField*));
     record->m_fields[index] = copy;
     ++record->m_count;
     return true;
@@ -311,7 +312,7 @@ bool XSqlRecord_remove(XSqlRecord* record, int index)
 {
     if (!record || index < 0 || (size_t)index >= record->m_count) return false;
     xsql_record_destroy_field(record->m_fields[index]);
-    memmove(&record->m_fields[index], &record->m_fields[index + 1], (record->m_count - (size_t)index - 1) * sizeof(XSqlField*));
+    XMemmove(&record->m_fields[index], &record->m_fields[index + 1], (record->m_count - (size_t)index - 1) * sizeof(XSqlField*));
     --record->m_count;
     return true;
 }

@@ -6,6 +6,7 @@
  *             机 ⇒ 无超时告警）。状态判读口径与 Python 侧 pumps.py 逐条对齐。
  */
 #include "HsfServerIoPump.h"
+#include "XMemory.h"
 
 #include "XPrintf.h"
 #include <string.h>
@@ -34,7 +35,7 @@ void HsfServerIoPump_init(HsfServerIoPump* st)
 {
     int i;
     if (!st) return;
-    memset(st, 0, sizeof(*st));
+    XMemset(st, 0, sizeof(*st));
     XObject_init((XObject*)st);
     XClassGetVtable(st) = HsfServerIoPump_class_init();
     for (i = 0; i < HSF_PUMP_COUNT; ++i)

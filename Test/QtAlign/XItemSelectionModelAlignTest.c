@@ -34,6 +34,8 @@
 #if XGUI_ON && XWIDGET_ON && XTABLEWIDGET_ON
 
 #include "XItemSelectionModel.h"
+#include "XStandardItemModel.h" /* [§sort 置换迁移 2026-12-10] 排序本体与
+                                 * 置换发布点在标准模型（基类 sort 空操作）。 */
 
 /* ==================== 信号探针 ==================== */
 
@@ -735,6 +737,145 @@ XQ_TEST(XItemSelectionModel, selectionFollowsColumnMove)
     XQ_CHECK(!XAbstractItemModel_moveColumns(m, 0, 2, 1));
     XQ_CHECK(XItemSelectionModel_isSelected(sm, 2, 0));
     XQ_EQ_I64(g_ismSelHits, 0);
+
+    XClassDelete((XClass*)sm);
+    XClassDelete((XClass*)m);
+}
+
+/* ==================== [§sort 置换迁移 2026-12-10] layoutChanged(VerticalSortHint) 选区跟随 ====================
+ * 对标 Qt 6.8：QStandardItemModel::sortChildren 经 changePersistentIndex
+ * List 把持久索引（选区范围 + currentIndex，qitemselectionmodel_p.h:82）
+ * 改指新位（qstandarditemmodel.cpp:2002-2016 收集 / :347 落点）；选择模型
+ * 的 layout 私有槽在 layoutChanged(VerticalSortHint) 重建且**不发**
+ * selectionChanged（qitemselectionmodel.cpp:1003-1058）。X 侧置换经
+ * XStandardItemModel_lastSortPermutation 发布（通道差异已登记矩阵）。
+ * 旧代码（layoutChanged 无接线）下本用例红：选区/当前项停旧行号。 */
+
+/** @brief 标准模型 sort 后选区与当前索引随置换迁移、迁移全程静默、
+ *         非发布模型的绑定不受影响。 */
+XQ_TEST(XItemSelectionModel, selectionFollowsStandardItemSort)
+{
+    XStandardItemModel* m = XStandardItemModel_create();
+    XItemSelectionModel* sm = XItemSelectionModel_create();
+    XItemSelectionModel* other = XItemSelectionModel_create();
+    XAbstractItemModel* otherModel = NULL;
+    int row = -1;
+    int col = -1;
+    XQ_REQUIRE(m != NULL && sm != NULL && other != NULL);
+    XAbstractItemModel_setDimension((XAbstractItemModel*)m, 3, 2);
+    XAbstractItemModel_setData_2((XAbstractItemModel*)m, 0, 0, "c");
+    XAbstractItemModel_setData_2((XAbstractItemModel*)m, 1, 0, "a");
+    XAbstractItemModel_setData_2((XAbstractItemModel*)m, 2, 0, "b");
+    XItemSelectionModel_setModel(sm, (XAbstractItemModel*)m);
+    g_ismSelHits = 0;
+
+    /* 整行 1（"a"）选中 + 当前 (1,1)。 */
+    XQ_CHECK(XItemSelectionModel_selectSelection(
+        sm, 1, 0, 1, 1, XItemSelectionModelSelectionFlag_ClearAndSelect));
+    XQ_EQ_I64(XItemSelectionModel_selectedCount(sm), 2);
+    XItemSelectionModel_setCurrentIndex(
+        sm, 1, 1, XItemSelectionModelSelectionFlag_NoUpdate);
+
+    /* 升序排：a(1)->0、b(2)->1、c(0)->2；选中与当前随条目迁到行 0。 */
+    XAbstractItemModel_sort((XAbstractItemModel*)m, 0, 0);
+    XQ_EQ_STR(XAbstractItemModel_data_2((XAbstractItemModel*)m, 0, 0), "a");
+    XQ_CHECK_MSG(XItemSelectionModel_isSelected(sm, 0, 0) &&
+                     XItemSelectionModel_isSelected(sm, 0, 1),
+                 "sort 后选区必须随置换迁到新行（Qt 持久索引语义）");
+    XQ_CHECK_MSG(!XItemSelectionModel_isSelected(sm, 1, 0),
+                 "旧行号不得残留选中");
+    XQ_EQ_I64(XItemSelectionModel_selectedCount(sm), 2);
+    /* 迁移全程静默（Qt layoutChanged 重建段不发 selectionChanged，
+     * qitemselectionmodel.cpp:1003-1058 同口径）。 */
+    XQ_EQ_I64(g_ismSelHits, 0);
+    XQ_CHECK(XItemSelectionModel_currentIndex(sm, &row, &col));
+    XQ_EQ_I64(row, 0);
+    XQ_EQ_I64(col, 1);
+
+    /* 降序排：现序 a,b,c -> c,b,a；选中行 2（"c"）迁到行 0。 */
+    XQ_CHECK(XItemSelectionModel_selectSelection(
+        sm, 2, 0, 2, 1, XItemSelectionModelSelectionFlag_ClearAndSelect));
+    XItemSelectionModel_setCurrentIndex(
+        sm, 2, 1, XItemSelectionModelSelectionFlag_NoUpdate);
+    XAbstractItemModel_sort((XAbstractItemModel*)m, 0, 1);
+    XQ_EQ_STR(XAbstractItemModel_data_2((XAbstractItemModel*)m, 0, 0), "c");
+    XQ_CHECK_MSG(XItemSelectionModel_isSelected(sm, 0, 0),
+                 "降序 sort 后选中条目（c）必须随置换迁到行 0");
+    XQ_CHECK(!XItemSelectionModel_isSelected(sm, 2, 0));
+    XQ_CHECK(XItemSelectionModel_currentIndex(sm, &row, &col));
+    XQ_EQ_I64(row, 0);
+    XQ_EQ_I64(col, 1);
+
+    /* 发布域外 fail-closed：绑定**另一模型**的选择模型不随本模型 sort
+     * 迁移（发布点模型指针不匹配 -> 保持旧坐标）。 */
+    otherModel = XAbstractItemModel_create();
+    XQ_REQUIRE(otherModel != NULL);
+    XAbstractItemModel_setDimension(otherModel, 2, 1);
+    XItemSelectionModel_setModel(other, otherModel);
+    XQ_CHECK(XItemSelectionModel_select(
+        other, 1, 0, XItemSelectionModelSelectionFlag_Select));
+    XAbstractItemModel_sort((XAbstractItemModel*)m, 0, 0);
+    XQ_CHECK_MSG(XItemSelectionModel_isSelected(other, 1, 0),
+                 "非发布模型的选区不得被连带迁移");
+
+    XClassDelete((XClass*)sm);
+    XClassDelete((XClass*)other);
+    XClassDelete((XClass*)otherModel);
+    XClassDelete((XClass*)m);
+}
+
+/* ==================== [2026-12-11 VIEW] modelReset → 静默复位 ==================== */
+/** Qt QItemSelectionModel::initModel 把模型 modelReset 直连
+ *  QItemSelectionModel::reset（qitemselectionmodel.cpp:590-591），reset =
+ *  QSignalBlocker + clear()（:1359-1363）⇒ 选区/当前索引清空且**不发任何
+ *  信号**。旧 X 选择模型不接该信号 ⇒ 复位后选区/当前项残留，必红。 */
+XQ_TEST(XItemSelectionModel, modelResetSilentlyClearsSelectionAndCurrent)
+{
+    XItemSelectionModel* sm = XItemSelectionModel_create();
+    XAbstractItemModel* m = xqIsm_makeModel(4, 3);
+    int r = -9;
+    int c = -9;
+    XQ_REQUIRE(sm != NULL && m != NULL);
+    XItemSelectionModel_setModel(sm, m);
+    XObject_connect((XObject*)sm,
+                    XSignal(XItemSelectionModel_selectionChanged_signal),
+                    (XObject*)sm, xqIsm_selSlot, XConnectionType_Direct);
+    XObject_connect((XObject*)sm,
+                    XSignal(XItemSelectionModel_currentChanged_signal),
+                    (XObject*)sm, xqIsm_curSlot, XConnectionType_Direct);
+    XObject_connect((XObject*)sm,
+                    XSignal(XItemSelectionModel_currentRowChanged_signal),
+                    (XObject*)sm, xqIsm_rowSlot, XConnectionType_Direct);
+    XObject_connect((XObject*)sm,
+                    XSignal(XItemSelectionModel_currentColumnChanged_signal),
+                    (XObject*)sm, xqIsm_colSlot, XConnectionType_Direct);
+
+    g_ismSelHits = 0;
+    g_ismCurHits = 0;
+    g_ismRowHits = 0;
+    g_ismColHits = 0;
+    XQ_CHECK(XItemSelectionModel_select(
+        sm, 2, 1, XItemSelectionModelSelectionFlag_ClearAndSelect));
+    XItemSelectionModel_setCurrentIndex(
+        sm, 2, 1, XItemSelectionModelSelectionFlag_NoUpdate);
+    XQ_CHECK(XItemSelectionModel_isSelected(sm, 2, 1));
+    XQ_CHECK(XItemSelectionModel_currentIndex(sm, &r, &c) && r == 2 && c == 1);
+
+    g_ismSelHits = 0;
+    g_ismCurHits = 0;
+    g_ismRowHits = 0;
+    g_ismColHits = 0;
+    XAbstractItemModel_beginResetModel(m);
+    XAbstractItemModel_endResetModel(m);
+
+    XQ_CHECK_MSG(!XItemSelectionModel_isSelected(sm, 2, 1),
+                 "modelReset 必须清空选区（旧无连接会残留）");
+    XQ_CHECK_MSG(!XItemSelectionModel_currentIndex(sm, &r, &c),
+                 "modelReset 必须清当前索引（旧无连接会残留）");
+    XQ_CHECK_MSG((g_ismSelHits) == (0), "reset 静默：selectionChanged 不得发");
+    XQ_CHECK_MSG((g_ismCurHits) == (0), "reset 静默：currentChanged 不得发");
+    XQ_CHECK_MSG((g_ismRowHits) == (0), "reset 静默：currentRowChanged 不得发");
+    XQ_CHECK_MSG((g_ismColHits) == (0), "reset 静默：currentColumnChanged 不得发");
 
     XClassDelete((XClass*)sm);
     XClassDelete((XClass*)m);

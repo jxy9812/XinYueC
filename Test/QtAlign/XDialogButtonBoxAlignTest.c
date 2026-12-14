@@ -787,11 +787,13 @@ XQ_TEST(XDialogButtonBox, clearDeletesInRoleAscendingRegistrationOrder)
 /* ==================== SP-01：hiddenButtons 隐藏成员层 ==================== */
 /** @brief 隐藏成员语义（对齐 Qt 6.8 qdialogbuttonbox.cpp:925-936 +
  *         :731-760 HideEvent 分支）：
- *         ① Hide ⇒ 移出角色桶（buttons() 不含）、buttonRole 仍报、父仍是盒；
+ *         ① Hide ⇒ 移出角色桶（buttons() 改为**尾部追加**仍列出，SP-02
+ *            allButtons 口径）、buttonRole 仍报、父仍是盒；
  *         ② Show ⇒ 按原角色回表；
  *         ③ 标准按钮隐藏 ⇒ standardButtons()/standardButton() 保留；
- *         ④ 隐藏后 clear() ⇒ 可见按钮全删、隐藏者存活（Qt clear 只遍历
- *            角色桶）；盒析构时隐藏者随子级联回收。 */
+ *         ④ 隐藏后 clear() ⇒ 可见按钮全删、隐藏者存活**且仍在 buttons()**
+ *            （Qt clear 只遍历角色桶、不触 hiddenButtons，qdialogbuttonbox
+ *            .cpp:642-657）；盒析构时隐藏者随子级联回收。 */
 XQ_TEST(XDialogButtonBox, hiddenButtonLayer)
 {
     XDialogButtonBox* box = XDialogButtonBox_create(NULL, 0);
@@ -817,10 +819,11 @@ XQ_TEST(XDialogButtonBox, hiddenButtonLayer)
     XWidget_show((XWidget*)box);
     XQ_CHECK(XWidget_isVisible((XWidget*)b));
 
-    /* ① Hide：移出 buttons()、角色仍可查、父保持为盒（Qt HideEvent 分支
-     *    不置 parent 0）。 */
+    /* ① Hide：buttons() 仍列出（〔SP-02 订正〕旧口径断 2 = 只含可见，
+     *    与 Qt allButtons 的增员语义不符——hide 成员改列尾部不减员）、
+     *    角色仍可查、父保持为盒（Qt HideEvent 分支不置 parent 0）。 */
     XWidget_hide((XWidget*)b);
-    XQ_EQ_I64(dbb_count(box), 2);
+    XQ_EQ_I64(dbb_count(box), 3);
     XQ_EQ_I64((int)XDialogButtonBox_buttonRole(box, (XAbstractButton*)b),
               (int)XDialogButtonBoxRole_RejectRole);
     XQ_CHECK_MSG(XWidget_parentWidget((XWidget*)b) == (XWidget*)box,
@@ -848,15 +851,224 @@ XQ_TEST(XDialogButtonBox, hiddenButtonLayer)
     XWidget_show((XWidget*)ok);
 
     /* ④ 隐藏一枚后 clear：可见按钮全删、隐藏者存活且角色仍可查
-     *    （Qt clear 只遍历 NRoles 桶，隐藏桶不删）。 */
+     *    （Qt clear 只遍历 NRoles 桶，隐藏桶不删）。
+     *    〔SP-02 订正〕旧口径断 hide 后 3 / clear 后 0 = buttons() 只含
+     *    可见；Qt buttons()=allButtons()（qdialogbuttonbox.cpp:681-688）
+     *    隐藏者尾部追加 ⇒ hide 后 4（a、b、ok 可见 + 隐藏的 c）、
+     *    clear 后 1（只剩隐藏的 c）。 */
     XWidget_hide((XWidget*)c);
-    XQ_EQ_I64(dbb_count(box), 3); /* 可见：a、b、ok */
+    XQ_EQ_I64(dbb_count(box), 4);
     XDialogButtonBox_clear(box);
-    XQ_EQ_I64(dbb_count(box), 0);
+    XQ_EQ_I64(dbb_count(box), 1);
     XQ_EQ_I64((int)XDialogButtonBox_buttonRole(box, (XAbstractButton*)c),
               (int)XDialogButtonBoxRole_HelpRole);
 
     /* 隐藏者随盒析构回收（父仍是盒 ⇒ 子级联释放，无需单独删）。 */
+    XClassDelete((XClass*)box);
+}
+
+/* ==================== SP-02：buttons() 全量视图（allButtons 层） ==================== */
+
+/** @brief buttons() 含隐藏成员且尾部追加（对齐 Qt 6.8
+ *         QDialogButtonBox::buttons() → QDialogButtonBoxPrivate::allButtons，
+ *         qdialogbuttonbox.cpp:664-668 + :681-688：
+ *         `ret(visibleButtons()); for (hiddenButtons) ret.push_back(it.first)`
+ *         ——Qt 文档 "Returns a list of all buttons that have been added to
+ *         the button box"，hide 不减员只改列位；qdialogbuttonbox.h:99 的
+ *         文档注 \sa buttonRole() 也以隐藏者可查（buttonRole :706 回查
+ *         hiddenButtons）为前提）。
+ *         角色数值：Accept=0/Reject=1/Help=4 ⇒ 可见桶序 [A,R,H]。
+ *         旧口径（buttons()==m_buttons 只含可见）在本用例首条计数断言即红
+ *         （hide 后旧读 2、新读 3）；顺序断言杀掉"隐藏成员留在原桶位"的
+ *         中间态实现（Qt 的隐藏段恒在**尾部**）。 */
+XQ_TEST(XDialogButtonBox, buttonsIncludesHiddenAtTail)
+{
+    XDialogButtonBox* box = XDialogButtonBox_create(NULL, 0);
+    const XVector* v;
+    XPushButton* a;
+    XPushButton* r;
+    XPushButton* h;
+    XQ_REQUIRE(box != NULL);
+    /* 登记序 A(Accept) -> R(Reject) -> H(Help)：分桶后可见序 [A,R,H]。 */
+    a = XDialogButtonBox_addButton_2(box, "A",
+                                     XDialogButtonBoxRole_AcceptRole);
+    r = XDialogButtonBox_addButton_2(box, "R",
+                                     XDialogButtonBoxRole_RejectRole);
+    h = XDialogButtonBox_addButton_2(box, "H",
+                                     XDialogButtonBoxRole_HelpRole);
+    XQ_REQUIRE(a != NULL && r != NULL && h != NULL);
+    /* 〔SP-01 测试前提〕Hide 跟踪以「可见->隐藏」事件为触发：先显示盒。 */
+    XWidget_show((XWidget*)box);
+    XQ_CHECK(XWidget_isVisible((XWidget*)r));
+    XQ_EQ_I64(dbb_count(box), 3);
+    XQ_CHECK(XDialogButtonBox_buttons(box) ==
+             XDialogButtonBox_buttons(box)); /* 借用指针：同一内部视图。 */
+
+    /* ① hide(R)：计数不变（3；旧口径读 2 即红），R 从桶位移到尾部。
+     *    Qt allButtons = visibleButtons() + hiddenButtons 尾部追加。 */
+    XWidget_hide((XWidget*)r);
+    v = XDialogButtonBox_buttons(box);
+    XQ_EQ_I64((int)XVector_size_base((const XContainer*)v), 3);
+    XQ_CHECK(*(XAbstractButton**)XVector_at_base(v, 0) ==
+             (XAbstractButton*)a);
+    XQ_CHECK(*(XAbstractButton**)XVector_at_base(v, 1) ==
+             (XAbstractButton*)h);
+    XQ_CHECK(*(XAbstractButton**)XVector_at_base(v, 2) ==
+             (XAbstractButton*)r);
+
+    /* ② hide(A)：隐藏段按隐藏次序尾部追加（R 先 A 后），可见段只剩 H。 */
+    XWidget_hide((XWidget*)a);
+    v = XDialogButtonBox_buttons(box);
+    XQ_EQ_I64((int)XVector_size_base((const XContainer*)v), 3);
+    XQ_CHECK(*(XAbstractButton**)XVector_at_base(v, 0) ==
+             (XAbstractButton*)h);
+    XQ_CHECK(*(XAbstractButton**)XVector_at_base(v, 1) ==
+             (XAbstractButton*)r);
+    XQ_CHECK(*(XAbstractButton**)XVector_at_base(v, 2) ==
+             (XAbstractButton*)a);
+
+    /* ③ show(A)：回 Accept 桶首（可见段恢复桶序），R 仍在隐藏段尾部。 */
+    XWidget_show((XWidget*)a);
+    v = XDialogButtonBox_buttons(box);
+    XQ_EQ_I64((int)XVector_size_base((const XContainer*)v), 3);
+    XQ_CHECK(*(XAbstractButton**)XVector_at_base(v, 0) ==
+             (XAbstractButton*)a);
+    XQ_CHECK(*(XAbstractButton**)XVector_at_base(v, 1) ==
+             (XAbstractButton*)h);
+    XQ_CHECK(*(XAbstractButton**)XVector_at_base(v, 2) ==
+             (XAbstractButton*)r);
+
+    /* ④ show(R)：全员可见，桶序完全恢复 [A,R,H]（隐藏表已空）。 */
+    XWidget_show((XWidget*)r);
+    v = XDialogButtonBox_buttons(box);
+    XQ_EQ_I64((int)XVector_size_base((const XContainer*)v), 3);
+    XQ_CHECK(*(XAbstractButton**)XVector_at_base(v, 0) ==
+             (XAbstractButton*)a);
+    XQ_CHECK(*(XAbstractButton**)XVector_at_base(v, 1) ==
+             (XAbstractButton*)r);
+    XQ_CHECK(*(XAbstractButton**)XVector_at_base(v, 2) ==
+             (XAbstractButton*)h);
+
+    /* ⑤ removeButton 是真摘除（Qt removeButton 同时清角色桶与
+     *    hiddenButtons，qdialogbuttonbox.cpp:736-739）：从视图消失。 */
+    XDialogButtonBox_removeButton(box, (XAbstractButton*)r);
+    XQ_EQ_I64(dbb_count(box), 2);
+    XClassDelete((XClass*)r); /* removeButton 已摘父归还调用方。 */
+
+    /* ⑥ hide + clear：clear 只删角色桶（不触隐藏表，qdialogbuttonbox
+     *    .cpp:642-657 无 hiddenButtons 清理）⇒ buttons() 只剩隐藏的 H
+     *    （旧口径读 0 即红）。 */
+    XWidget_hide((XWidget*)h);
+    XQ_EQ_I64(dbb_count(box), 2); /* A 可见 + H 隐藏 */
+    XDialogButtonBox_clear(box);
+    v = XDialogButtonBox_buttons(box);
+    XQ_EQ_I64((int)XVector_size_base((const XContainer*)v), 1);
+    XQ_CHECK(*(XAbstractButton**)XVector_at_base(v, 0) ==
+             (XAbstractButton*)h);
+    XQ_EQ_I64((int)XDialogButtonBox_buttonRole(box, (XAbstractButton*)h),
+              (int)XDialogButtonBoxRole_HelpRole);
+
+    /* ⑦ clear 后再登记：视图同步收口（成员进可见段，隐藏的 H 仍在尾部）。 */
+    {
+        XPushButton* a2 = XDialogButtonBox_addButton_2(
+            box, "A2", XDialogButtonBoxRole_AcceptRole);
+        XQ_REQUIRE(a2 != NULL);
+        v = XDialogButtonBox_buttons(box);
+        XQ_EQ_I64((int)XVector_size_base((const XContainer*)v), 2);
+        XQ_CHECK(*(XAbstractButton**)XVector_at_base(v, 0) ==
+                 (XAbstractButton*)a2);
+        XQ_CHECK(*(XAbstractButton**)XVector_at_base(v, 1) ==
+                 (XAbstractButton*)h);
+    }
+
+    /* 隐藏的 H 父仍是盒，随盒析构级联回收（A2 由盒自建同批带走）。 */
+    XClassDelete((XClass*)box);
+}
+
+/* ==================== setStandardButtons 同步释放口径（DIALOGBUTTONBOX2 审计修复） ==================== */
+
+/** @brief setStandardButtons 重设标准按钮时对旧标准按钮走**同步**释放
+ *         （对标 Qt 6.8.3 qdialogbuttonbox.cpp:825-827
+ *         `const auto oldButtons = d->standardButtonMap.keys();
+ *          d->standardButtonMap.clear(); qDeleteAll(oldButtons);`），不再像
+ *         旧口径 XObject_deleteLater 那样拖到下一事件循环拍（旧按钮同拍内
+ *         仍在对象树、可被默认按钮遍历命中——F2 登记的相邻偏差源头）。
+ *         判据（旧实现必红）：
+ *         ① 函数返回那一刻旧标准按钮已析构，无需排事件；
+ *         ② 排空事件后不重复析构（桥接延迟回收不二次删按钮）；
+ *         ③ 用户经 addButton 登记的按钮不在删除之列（只删标准按钮）；
+ *         ④ setStandardButtons(0) 同样同步清空并释放。 */
+XQ_TEST(XDialogButtonBox, setStandardButtonsDeletesOldStandardsSync)
+{
+    XDialogButtonBox* box = XDialogButtonBox_create(NULL, 0);
+    XPushButton* ok;
+    XPushButton* cancel;
+    XPushButton* custom;
+    XQ_REQUIRE(box != NULL);
+
+    /* 首设 Ok|Cancel，另登记一枚用户按钮（ActionRole）。 */
+    XDialogButtonBox_setStandardButtons(
+        box, (int)(XDialogButtonBoxStandard_Ok |
+                   XDialogButtonBoxStandard_Cancel));
+    ok = XDialogButtonBox_button(box, XDialogButtonBoxStandard_Ok);
+    cancel = XDialogButtonBox_button(box, XDialogButtonBoxStandard_Cancel);
+    XQ_REQUIRE(ok != NULL && cancel != NULL);
+    custom = XPushButton_create(NULL, 0);
+    XQ_REQUIRE(custom != NULL);
+    XDialogButtonBox_addButton(box, (XAbstractButton*)custom,
+                               XDialogButtonBoxRole_ActionRole);
+    XQ_EQ_I64(dbb_count(box), 3);
+
+    /* ① 重设为 Ok：两枚旧标准按钮当拍同步释放。 */
+    dbb_destroyed = 0;
+    XObject_connect((XObject*)ok, XSignal(XObject_destroyed_signal),
+                    (XObject*)box, dbb_destroyedSlot, XConnectionType_Direct);
+    XObject_connect((XObject*)cancel, XSignal(XObject_destroyed_signal),
+                    (XObject*)box, dbb_destroyedSlot, XConnectionType_Direct);
+    XDialogButtonBox_setStandardButtons(
+        box, (int)XDialogButtonBoxStandard_Ok);
+    /* 关键：返回瞬间已析构==2。旧 deleteLater 口径此处读到 0 -> 红。 */
+    XQ_EQ_I64(dbb_destroyed, 2);
+    /* ③ 用户按钮存活、父仍是盒、角色不变；掩码只剩 Ok。 */
+    XQ_EQ_I64((int)XDialogButtonBox_buttonRole(box,
+                                               (XAbstractButton*)custom),
+              (int)XDialogButtonBoxRole_ActionRole);
+    XQ_CHECK(XWidget_parentWidget((XWidget*)custom) == (XWidget*)box);
+    XQ_CHECK(XDialogButtonBox_button(box,
+                                     XDialogButtonBoxStandard_Ok) != NULL);
+    XQ_EQ_I64(XDialogButtonBox_standardButtons(box),
+              (int)XDialogButtonBoxStandard_Ok);
+    XQ_EQ_I64(dbb_count(box), 2);
+
+    /* ② 排空事件：桥接延迟回收不二次删按钮，销毁计数保持 2。 */
+    (void)XCoreApplication_processEvents(XEventLoop_AllEvents);
+    XCoreApplication_sendPostedEvents(NULL, XEVENT_TYPE_DEFERRED_DELETE);
+    XQ_EQ_I64(dbb_destroyed, 2);
+    XQ_EQ_I64(dbb_count(box), 2);
+
+    /* ④ setStandardButtons(0)：新 Ok 也同步释放，用户按钮仍在。 */
+    {
+        XPushButton* ok2 = XDialogButtonBox_button(
+            box, XDialogButtonBoxStandard_Ok);
+        XQ_REQUIRE(ok2 != NULL);
+        dbb_destroyed = 0;
+        XObject_connect((XObject*)ok2, XSignal(XObject_destroyed_signal),
+                        (XObject*)box, dbb_destroyedSlot,
+                        XConnectionType_Direct);
+        XDialogButtonBox_setStandardButtons(box, 0);
+        XQ_EQ_I64(dbb_destroyed, 1);
+        XQ_EQ_I64(XDialogButtonBox_standardButtons(box), 0);
+        XQ_EQ_I64(dbb_count(box), 1);
+        XQ_EQ_I64((int)XDialogButtonBox_buttonRole(
+                      box, (XAbstractButton*)custom),
+                  (int)XDialogButtonBoxRole_ActionRole);
+    }
+    (void)XCoreApplication_processEvents(XEventLoop_AllEvents);
+    XCoreApplication_sendPostedEvents(NULL, XEVENT_TYPE_DEFERRED_DELETE);
+    XQ_EQ_I64(dbb_destroyed, 1);
+    XQ_EQ_I64(dbb_count(box), 1);
+
+    /* 自定义按钮父是盒，随盒析构回收。 */
     XClassDelete((XClass*)box);
 }
 

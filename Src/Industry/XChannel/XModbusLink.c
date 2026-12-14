@@ -83,7 +83,7 @@ static bool areaMapBind(XModbusLinkAreaMap* map, uint16_t addr, uint16_t role)
         }
         if (map->m_roleByAddr) {
             /* 旧内容平移到新位置（保持 addr - base 的对应关系）。 */
-            memcpy(table + (map->m_base - newBase), map->m_roleByAddr,
+            XMemcpy(table + (map->m_base - newBase), map->m_roleByAddr,
                    sizeof(uint16_t) * map->m_span);
             XMemory_free(map->m_roleByAddr, XCLASS_DEFAULT_MEMORY_TYPE);
         }
@@ -447,7 +447,7 @@ void XModbusLink_init(XModbusLink* link, XModbusHub* hub)
     if (!link) return;
     XIoLink_init(&link->m_base);
     XClassGetVtable(link) = XModbusLink_class_init();
-    memset(link->m_maps, 0, sizeof(link->m_maps));
+    XMemset(link->m_maps, 0, sizeof(link->m_maps));
     link->m_hub = hub;
     link->m_valueConn = NULL;
     link->m_doneConn = NULL;
@@ -460,7 +460,7 @@ void XModbusLink_init(XModbusLink* link, XModbusHub* hub)
         size_t i;
         for (i = 0; i < n; ++i) link->m_roleArea[i] = (uint16_t)0xFFFFu;
     }
-    if (link->m_roleAddr) memset(link->m_roleAddr, 0, sizeof(uint16_t) * n);
+    if (link->m_roleAddr) XMemset(link->m_roleAddr, 0, sizeof(uint16_t) * n);
 }
 
 XModbusLink* XModbusLink_create(XModbusHub* hub)

@@ -163,7 +163,7 @@ static bool iv_streaming(void* ud) { (void)ud;
 static bool iv_setup(IvTopo* e)
 {
     XGuiRemoteLoopbackDevice* devB = NULL;
-    memset(e, 0, sizeof(*e));
+    XMemset(e, 0, sizeof(*e));
     (void)XGuiApplication_create_ex(XCLASS_DEFAULT_MEMORY_TYPE, 0, NULL);
     iv_cur = e;
 
@@ -284,7 +284,7 @@ static void iv_teardown(IvTopo* e)
     if (e->top) XClassDelete(e->top);
     if (e->host) XClassDelete(e->host);
     if (iv_cur == e) iv_cur = NULL;
-    memset(e, 0, sizeof(*e));
+    XMemset(e, 0, sizeof(*e));
 }
 
 /* ==================== 事件合成 ==================== */
@@ -569,6 +569,12 @@ int main(void)
         iv_sendKey(e.client, 'a', false);
         iv_sendKey(e.client, '1', true);
         iv_sendKey(e.client, '1', false);
+        /* [2026-12-13 同进程回环焦点根修] 单应用里两个顶层窗共享激活
+         * 态：上一步把焦点给了客户端窗 ⇒ 服务端顶层处于非激活，直接
+         * setFocus(edit) 只记窗口内焦点、hasFocus 仍 false（实测
+         * client=1/edit=0，按键落不到编辑框）。跨进程部署两窗各自激活，
+         * 无此约束；同进程夹具需显式 activateWindow(服务端顶层)。 */
+        XWidget_activateWindow(e.top);
         XWidget_setFocus((XWidget*)e.edit);   /* 服务端派发焦点落位。 */
         iv_pumpFor(300);
         {

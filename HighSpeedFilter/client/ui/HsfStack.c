@@ -3,6 +3,7 @@
  * @brief      堆栈窗口实现：宿主 + XStackedLayout 装配与切页收口。
  */
 #include "HsfStack.h"
+#include "XMemory.h"
 
 #include <string.h>
 
@@ -12,7 +13,7 @@
 void HsfStack_init(HsfStack* self, XWidget* parent)
 {
     if (!self) return;
-    memset(self, 0, sizeof(HsfStack));
+    XMemset(self, 0, sizeof(HsfStack));
     XWidget_init(&self->m_host, parent, 0);
     /* 中段宿主缺省 sizePolicy 改双向 Expanding（同 XGuiDemo：布局按
      * hint 落尺寸会让余量整段留白，中段必须吃满伸展）。 */

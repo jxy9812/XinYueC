@@ -68,7 +68,7 @@ static bool xcryptographic_xof_enabled(XCryptographic_XofAlgorithm algorithm)
 static void xcryptographic_xof_init_state(XCryptographic_XofOperation* operation,
                                                XCryptographic_XofAlgorithm algorithm)
 {
-    memset(operation, 0, sizeof(*operation));
+    XMemset(operation, 0, sizeof(*operation));
     operation->algorithm = algorithm;
     operation->delimitedSuffix = 0x1F; /* SHAKE 使用 0x1F 分隔符 */
     /* 速率 = (1600 - 2*安全强度) / 8 */
@@ -95,7 +95,7 @@ static void xcryptographic_xof_absorb(XCryptographic_XofOperation* operation,
                 operation->state[i] ^= ((uint64_t*)operation->block)[i];
             XCryptographicHash_keccakPermute(operation->state);
             operation->blockLen = 0;
-            memset(operation->block, 0, operation->rate);
+            XMemset(operation->block, 0, operation->rate);
         }
     }
 }
@@ -124,7 +124,7 @@ static void xcryptographic_xof_squeeze(XCryptographic_XofOperation* operation,
         {
             size_t copySize = operation->rate - operation->outputOffset;
             if (copySize > outputSize - produced) copySize = outputSize - produced;
-            memcpy(output + produced, (uint8_t*)operation->state + operation->outputOffset, copySize);
+            XMemcpy(output + produced, (uint8_t*)operation->state + operation->outputOffset, copySize);
             operation->outputOffset += copySize;
             produced += copySize;
         }
@@ -166,7 +166,7 @@ XByteArrayView XCryptographic_xofOutputInto(
 
 void XCryptographic_xofAbort(XCryptographic_XofOperation* operation)
 {
-    if (operation) memset(operation, 0, sizeof(*operation));
+    if (operation) XMemset(operation, 0, sizeof(*operation));
 }
 
 /* ==================== 对称加密与密钥算法 ==================== */
@@ -215,7 +215,7 @@ static void xcryptographic_aes_shift_rows(uint8_t state[16])
 {
     uint8_t temp[16];
     size_t row, col;
-    memcpy(temp, state, sizeof(temp));
+    XMemcpy(temp, state, sizeof(temp));
     for (row = 0; row < 4; ++row)
         for (col = 0; col < 4; ++col)
             state[row + 4 * col] = temp[row + 4 * ((col + row) & 3u)];
@@ -244,11 +244,11 @@ static void xcryptographic_aes_expand(const uint8_t* key, size_t keyLen,
     size_t words = keyLen / 4;
     size_t totalWords = 4 * (words + 7);
     size_t i;
-    memcpy(roundKeys, key, keyLen);
+    XMemcpy(roundKeys, key, keyLen);
     for (i = words; i < totalWords; ++i) {
         uint8_t temp[4];
         size_t j;
-        memcpy(temp, roundKeys + 4 * (i - 1), 4);
+        XMemcpy(temp, roundKeys + 4 * (i - 1), 4);
         if (i % words == 0) {
             uint8_t t = temp[0];
             temp[0] = xcryptographic_aes_sbox[temp[1]] ^ rcon[i / words - 1];
@@ -270,7 +270,7 @@ static void xcryptographic_aes_block(const uint8_t roundKeys[240],
 {
     uint8_t state[16];
     uint8_t round;
-    memcpy(state, input, sizeof(state));
+    XMemcpy(state, input, sizeof(state));
     xcryptographic_aes_add_round(state, roundKeys);
     for (round = 1; round < rounds; ++round) {
         xcryptographic_aes_sub_bytes(state);
@@ -281,7 +281,7 @@ static void xcryptographic_aes_block(const uint8_t roundKeys[240],
     xcryptographic_aes_sub_bytes(state);
     xcryptographic_aes_shift_rows(state);
     xcryptographic_aes_add_round(state, roundKeys + 16 * rounds);
-    memcpy(output, state, sizeof(state));
+    XMemcpy(output, state, sizeof(state));
 }
 
 static uint8_t xcryptographic_aes_inv_sbox(uint8_t value)
@@ -314,7 +314,7 @@ static void xcryptographic_aes_inv_shift_rows(uint8_t state[16])
 {
     uint8_t temp[16];
     size_t row, col;
-    memcpy(temp, state, sizeof(temp));
+    XMemcpy(temp, state, sizeof(temp));
     for (row = 0; row < 4; ++row)
         for (col = 0; col < 4; ++col)
             state[row + 4 * col] = temp[row + 4 * ((col + 4u - row) & 3u)];
@@ -343,7 +343,7 @@ static void xcryptographic_aes_inv_block(const uint8_t roundKeys[240],
 {
     uint8_t state[16];
     uint8_t round;
-    memcpy(state, input, sizeof(state));
+    XMemcpy(state, input, sizeof(state));
     xcryptographic_aes_add_round(state, roundKeys + 16 * rounds);
     for (round = rounds; round > 1; --round) {
         xcryptographic_aes_inv_shift_rows(state);
@@ -354,7 +354,7 @@ static void xcryptographic_aes_inv_block(const uint8_t roundKeys[240],
     xcryptographic_aes_inv_shift_rows(state);
     xcryptographic_aes_inv_sub_bytes(state);
     xcryptographic_aes_add_round(state, roundKeys);
-    memcpy(output, state, sizeof(state));
+    XMemcpy(output, state, sizeof(state));
 }
 
 
@@ -621,7 +621,7 @@ static void xcryptographic_aria_setkey_enc(uint32_t rk[68], uint8_t* nr,
     w[0][1] = xcryptographic_load_u32_le_aria(key + 4);
     w[0][2] = xcryptographic_load_u32_le_aria(key + 8);
     w[0][3] = xcryptographic_load_u32_le_aria(key + 12);
-    memset(w[1], 0, sizeof(w[1]));
+    XMemset(w[1], 0, sizeof(w[1]));
     if (keyLen >= 24) {
         w[1][0] = xcryptographic_load_u32_le_aria(key + 16);
         w[1][1] = xcryptographic_load_u32_le_aria(key + 20);
@@ -648,7 +648,7 @@ static void xcryptographic_aria_setkey_enc(uint32_t rk[68], uint8_t* nr,
         xcryptographic_aria_rot128(&rk[(i + 12) * 4], w[i], w2, 31);
     }
     xcryptographic_aria_rot128(&rk[16 * 4], w[0], w[1], 19);
-    memset(w, 0, sizeof(w));
+    XMemset(w, 0, sizeof(w));
 }
 
 static void xcryptographic_aria_setkey_dec(uint32_t rk[68], uint8_t* nr,
@@ -992,7 +992,7 @@ static void xcryptographic_camellia_setkey_enc(uint32_t rk[68], uint8_t* nr,
     uint32_t tk[20] = { 0 };
     unsigned char t[64] = { 0 };
 
-    memset(rk, 0, 68 * sizeof(uint32_t));
+    XMemset(rk, 0, 68 * sizeof(uint32_t));
     if (keyLen == 16) {
         *nr = 3;
         idx = 0;
@@ -1001,7 +1001,7 @@ static void xcryptographic_camellia_setkey_enc(uint32_t rk[68], uint8_t* nr,
         idx = 1;
     }
 
-    memcpy(t, key, keyLen);
+    XMemcpy(t, key, keyLen);
     if (keyLen == 24) {
         for (i = 0; i < 8; i++) t[24 + i] = (unsigned char)~t[16 + i];
     }
@@ -1011,7 +1011,7 @@ static void xcryptographic_camellia_setkey_enc(uint32_t rk[68], uint8_t* nr,
         sigma[i][1] = xcryptographic_load_u32_be_cam(xcryptographic_camellia_sigma[i] + 4);
     }
 
-    memset(kc, 0, sizeof(kc));
+    XMemset(kc, 0, sizeof(kc));
     for (i = 0; i < 8; i++) kc[i] = xcryptographic_load_u32_be_cam(t + i * 4);
 
     for (i = 0; i < 4; ++i) kc[8 + i] = kc[i] ^ kc[4 + i];
@@ -1037,10 +1037,10 @@ static void xcryptographic_camellia_setkey_enc(uint32_t rk[68], uint8_t* nr,
             rk[32 + 12 * idx + i] = rk[xcryptographic_camellia_transposes[idx][i]];
         }
     }
-    memset(t, 0, sizeof(t));
-    memset(sigma, 0, sizeof(sigma));
-    memset(kc, 0, sizeof(kc));
-    memset(tk, 0, sizeof(tk));
+    XMemset(t, 0, sizeof(t));
+    XMemset(sigma, 0, sizeof(sigma));
+    XMemset(kc, 0, sizeof(kc));
+    XMemset(tk, 0, sizeof(tk));
 }
 
 static void xcryptographic_camellia_setkey_dec(uint32_t rk[68], uint8_t* nr,
@@ -1053,7 +1053,7 @@ static void xcryptographic_camellia_setkey_dec(uint32_t rk[68], uint8_t* nr,
     uint32_t* rkp = rk;
     uint32_t* skp;
 
-    memset(sk, 0, sizeof(sk));
+    XMemset(sk, 0, sizeof(sk));
     xcryptographic_camellia_setkey_enc(sk, &cty_nr, key, keyLen);
     *nr = cty_nr;
     idx = (cty_nr == 4);
@@ -1072,7 +1072,7 @@ static void xcryptographic_camellia_setkey_dec(uint32_t rk[68], uint8_t* nr,
     *rkp++ = *skp++;
     *rkp++ = *skp++;
     *rkp++ = *skp++;
-    memset(sk, 0, sizeof(sk));
+    XMemset(sk, 0, sizeof(sk));
 }
 
 static void xcryptographic_camellia_crypt(const uint32_t rk[68], uint8_t nr,
@@ -1160,9 +1160,9 @@ static bool xcryptographic_aes_ctr_import_key(const void* key, size_t keyLen,
                                                    XCryptographic_Key* result)
 {
     if (!key || !result || !xcryptographic_aes_ctr_enabled(keyLen)) return false;
-    memset(result, 0, sizeof(*result));
+    XMemset(result, 0, sizeof(*result));
     result->type = XCryptographic_KeyType_AesCtr;
-    memcpy(result->symmetricKey, key, keyLen);
+    XMemcpy(result->symmetricKey, key, keyLen);
     result->symmetricKeyLen = keyLen;
     return true;
 }
@@ -1173,10 +1173,10 @@ static bool xcryptographic_aes_ctr_setup(XCryptographic_CipherOperation* operati
 {
     if (!operation || key.type != XCryptographic_KeyType_AesCtr || !iv || ivLen != 16)
         return false;
-    memset(operation, 0, sizeof(*operation));
+    XMemset(operation, 0, sizeof(*operation));
     xcryptographic_aes_expand(key.symmetricKey, key.symmetricKeyLen,
                                    operation->roundKeys, &operation->rounds);
-    memcpy(operation->counter, iv, 16);
+    XMemcpy(operation->counter, iv, 16);
     operation->streamOffset = 16;
     operation->active = true;
     (void)encrypt;
@@ -1208,7 +1208,7 @@ static bool xcryptographic_aes_ctr_update(XCryptographic_CipherOperation* operat
 
 void XCryptographic_aesCtrAbort(XCryptographic_CipherOperation* operation)
 {
-    if (operation) memset(operation, 0, sizeof(*operation));
+    if (operation) XMemset(operation, 0, sizeof(*operation));
 }
 
 static bool xcryptographic_aes_block_enabled(size_t keyLen,
@@ -1307,7 +1307,7 @@ bool XCryptographic_blockCipherSetup(
         !xcryptographic_block_enabled((size_t)key.m_size, mode, algorithm)) {
         return false;
     }
-    memset(operation, 0, sizeof(*operation));
+    XMemset(operation, 0, sizeof(*operation));
     operation->algorithm = algorithm;
     if (algorithm == XCryptographic_BlockCipherAlgorithm_Aria) {
         xcryptographic_aria_setkey_enc(operation->keySchedule,
@@ -1350,7 +1350,7 @@ bool XCryptographic_blockCipherSetIv(
         iv.m_size != 16 || !iv.m_data) {
         return false;
     }
-    memcpy(operation->iv, iv.m_data, sizeof(operation->iv));
+    XMemcpy(operation->iv, iv.m_data, sizeof(operation->iv));
     if (operation->mode == XCryptographic_BlockCipherMode_Xts) {
         xcryptographic_aes_block(operation->xtsRoundKeys, operation->xtsRounds,
                                  operation->iv, operation->tweak);
@@ -1378,7 +1378,7 @@ static void xcryptographic_block_cipher_crypt(
                                       input, output);
         break;
     default:
-        memset(output, 0, 16);
+        XMemset(output, 0, 16);
         break;
     }
 }
@@ -1401,7 +1401,7 @@ static void xcryptographic_block_cipher_inv_crypt(
                                       input, output);
         break;
     default:
-        memset(output, 0, 16);
+        XMemset(output, 0, 16);
         break;
     }
 }
@@ -1416,11 +1416,11 @@ static void xcryptographic_block_cipher_process(
     if (operation->mode == XCryptographic_BlockCipherMode_Xts) {
         xcryptographic_xts_crypt_block(operation, operation->tweak, input, output);
         xcryptographic_xts_mul_x(operation->tweak);
-        memset(block, 0, sizeof(block));
+        XMemset(block, 0, sizeof(block));
         return;
     }
     if (operation->encrypt) {
-        memcpy(block, input, sizeof(block));
+        XMemcpy(block, input, sizeof(block));
         if (operation->mode == XCryptographic_BlockCipherMode_CbcNoPadding ||
             operation->mode == XCryptographic_BlockCipherMode_CbcPkcs7) {
             for (index = 0; index < sizeof(block); ++index) block[index] ^= operation->iv[index];
@@ -1428,18 +1428,18 @@ static void xcryptographic_block_cipher_process(
         xcryptographic_block_cipher_crypt(operation, block, output);
         if (operation->mode == XCryptographic_BlockCipherMode_CbcNoPadding ||
             operation->mode == XCryptographic_BlockCipherMode_CbcPkcs7)
-            memcpy(operation->iv, output, sizeof(operation->iv));
+            XMemcpy(operation->iv, output, sizeof(operation->iv));
     } else {
         xcryptographic_block_cipher_inv_crypt(operation, input, block);
         if (operation->mode == XCryptographic_BlockCipherMode_CbcNoPadding ||
             operation->mode == XCryptographic_BlockCipherMode_CbcPkcs7) {
             for (index = 0; index < sizeof(block); ++index) output[index] = block[index] ^ operation->iv[index];
-            memcpy(operation->iv, input, sizeof(operation->iv));
+            XMemcpy(operation->iv, input, sizeof(operation->iv));
         } else {
-            memcpy(output, block, sizeof(block));
+            XMemcpy(output, block, sizeof(block));
         }
     }
-    memset(block, 0, sizeof(block));
+    XMemset(block, 0, sizeof(block));
 }
 
 XByteArrayView XCryptographic_blockCipherUpdateInto(
@@ -1464,7 +1464,7 @@ XByteArrayView XCryptographic_blockCipherUpdateInto(
                 xcryptographic_block_cipher_crypt(operation, operation->iv,
                                                   operation->stream);
                 if (operation->mode == XCryptographic_BlockCipherMode_Ofb) {
-                    memcpy(operation->iv, operation->stream, sizeof(operation->iv));
+                    XMemcpy(operation->iv, operation->stream, sizeof(operation->iv));
                 }
                 operation->streamOffset = 0;
             }
@@ -1497,18 +1497,18 @@ XByteArrayView XCryptographic_blockCipherUpdateInto(
             size_t need = sizeof(block);
             if (takePending > need) takePending = need;
             if (takePending != 0) {
-                memcpy(block, operation->pending + pendingOffset, takePending);
+                XMemcpy(block, operation->pending + pendingOffset, takePending);
                 pendingOffset += takePending;
                 need -= takePending;
             }
             if (need != 0) {
-                memcpy(block + sizeof(block) - need, data.m_data + inputOffset, need);
+                XMemcpy(block + sizeof(block) - need, data.m_data + inputOffset, need);
                 inputOffset += need;
             }
             xcryptographic_block_cipher_process(operation, block,
                                                 (uint8_t*)buffer + produced);
             produced += sizeof(block);
-            memset(block, 0, sizeof(block));
+            XMemset(block, 0, sizeof(block));
         }
         {
             size_t tailSize = total - produce;
@@ -1517,11 +1517,11 @@ XByteArrayView XCryptographic_blockCipherUpdateInto(
                 tail[tailOffset++] = operation->pending[pendingOffset++];
             if (tailOffset < tailSize) {
                 size_t count = tailSize - tailOffset;
-                memcpy(tail + tailOffset, data.m_data + inputOffset, count);
+                XMemcpy(tail + tailOffset, data.m_data + inputOffset, count);
             }
-            memcpy(operation->pending, tail, tailSize);
+            XMemcpy(operation->pending, tail, tailSize);
             operation->pendingSize = tailSize;
-            memset(tail, 0, sizeof(tail));
+            XMemset(tail, 0, sizeof(tail));
         }
         result.m_size = (int64_t)produced;
         return result;
@@ -1545,7 +1545,7 @@ XByteArrayView XCryptographic_blockCipherUpdateInto(
         while (operation->pendingSize < 16 && consumed < dataLen) {
             size_t copySize = 16 - operation->pendingSize;
             if (copySize > dataLen - consumed) copySize = dataLen - consumed;
-            memcpy(operation->pending + operation->pendingSize,
+            XMemcpy(operation->pending + operation->pendingSize,
                    data.m_data + consumed, copySize);
             operation->pendingSize += copySize;
             consumed += copySize;
@@ -1566,7 +1566,7 @@ XByteArrayView XCryptographic_blockCipherUpdateInto(
             produced += 16;
         }
         if (remaining > 0) {
-            memcpy(operation->pending, data.m_data + consumed, remaining);
+            XMemcpy(operation->pending, data.m_data + consumed, remaining);
             operation->pendingSize = remaining;
             consumed += remaining;
         }
@@ -1576,7 +1576,7 @@ XByteArrayView XCryptographic_blockCipherUpdateInto(
     while (consumed < (size_t)data.m_size) {
         size_t copySize = 16 - operation->pendingSize;
         if (copySize > (size_t)data.m_size - consumed) copySize = (size_t)data.m_size - consumed;
-        memcpy(operation->pending + operation->pendingSize, data.m_data + consumed, copySize);
+        XMemcpy(operation->pending + operation->pendingSize, data.m_data + consumed, copySize);
         operation->pendingSize += copySize;
         consumed += copySize;
         if (operation->pendingSize == 16) {
@@ -1615,29 +1615,29 @@ XByteArrayView XCryptographic_blockCipherFinishInto(
         } else {
             size_t index;
             uint8_t* output = (uint8_t*)buffer;
-            memcpy(currentTweak, operation->tweak, sizeof(currentTweak));
-            memcpy(nextTweak, currentTweak, sizeof(nextTweak));
+            XMemcpy(currentTweak, operation->tweak, sizeof(currentTweak));
+            XMemcpy(nextTweak, currentTweak, sizeof(nextTweak));
             xcryptographic_xts_mul_x(nextTweak);
             if (operation->encrypt) {
                 uint8_t cc[16];
                 xcryptographic_xts_crypt_block(operation, currentTweak,
                                                operation->pending, cc);
-                memcpy(output + 16, cc, partial);
-                memcpy(block, operation->pending + 16, partial);
-                memcpy(block + partial, cc + partial, 16 - partial);
+                XMemcpy(output + 16, cc, partial);
+                XMemcpy(block, operation->pending + 16, partial);
+                XMemcpy(block + partial, cc + partial, 16 - partial);
                 xcryptographic_xts_crypt_block(operation, nextTweak, block, output);
-                memset(cc, 0, sizeof(cc));
+                XMemset(cc, 0, sizeof(cc));
             } else {
                 uint8_t pp[16];
                 xcryptographic_xts_crypt_block(operation, nextTweak,
                                                operation->pending, pp);
-                memcpy(block, operation->pending + 16, partial);
-                memcpy(block + partial, pp + partial, 16 - partial);
+                XMemcpy(block, operation->pending + 16, partial);
+                XMemcpy(block + partial, pp + partial, 16 - partial);
                 xcryptographic_xts_crypt_block(operation, currentTweak, block, output);
-                memcpy(output + 16, pp, partial);
-                memset(pp, 0, sizeof(pp));
+                XMemcpy(output + 16, pp, partial);
+                XMemset(pp, 0, sizeof(pp));
             }
-            memset(block, 0, sizeof(block));
+            XMemset(block, 0, sizeof(block));
         }
         XCryptographic_blockCipherAbort(operation);
         return XByteArrayView_create_data((const uint8_t*)buffer,
@@ -1655,7 +1655,7 @@ XByteArrayView XCryptographic_blockCipherFinishInto(
             padSize = 16 - operation->pendingSize;
             if (padSize == 0) padSize = 16;
             padValue = (uint8_t)padSize;
-            memcpy(block, operation->pending, operation->pendingSize);
+            XMemcpy(block, operation->pending, operation->pendingSize);
             for (index = operation->pendingSize; index < 16; ++index)
                 block[index] = padValue;
             if (bufferSize < 16) return empty;
@@ -1673,7 +1673,7 @@ XByteArrayView XCryptographic_blockCipherFinishInto(
                 if (padValue == 0 || padValue > 16) return empty;
                 for (index = 16 - padValue; index < 16; ++index)
                     if (lastBlock[index] != padValue) return empty;
-                memcpy(buffer, lastBlock, 16 - padValue);
+                XMemcpy(buffer, lastBlock, 16 - padValue);
                 result = XByteArrayView_create_data((const uint8_t*)buffer,
                                                     16 - (size_t)padValue);
             }
@@ -1692,7 +1692,7 @@ XByteArrayView XCryptographic_blockCipherFinishInto(
 void XCryptographic_blockCipherAbort(
     XCryptographic_BlockCipherOperation* operation)
 {
-    if (operation) memset(operation, 0, sizeof(*operation));
+    if (operation) XMemset(operation, 0, sizeof(*operation));
 }
 
 static void xcryptographic_key_wrap_xor_t(uint8_t a[8], uint64_t t)
@@ -1743,11 +1743,11 @@ bool XCryptographic_aesKeyWrapInto(
     if (mode == XCryptographic_KeyWrapMode_Kw) {
         if (inputSize < 16 || (inputSize & 7u) != 0 || inputSize > SIZE_MAX - 8u) goto cleanup;
         paddedSize = inputSize;
-        memcpy(a, kwIcv, sizeof(a));
+        XMemcpy(a, kwIcv, sizeof(a));
     } else if (mode == XCryptographic_KeyWrapMode_Kwp) {
         if (inputSize == 0 || inputSize > UINT32_MAX || inputSize > SIZE_MAX - 15u) goto cleanup;
         paddedSize = (inputSize + 7u) & ~(size_t)7u;
-        memcpy(a, kwpIcvPrefix, 4);
+        XMemcpy(a, kwpIcvPrefix, 4);
         a[4] = (uint8_t)(inputSize >> 24);
         a[5] = (uint8_t)(inputSize >> 16);
         a[6] = (uint8_t)(inputSize >> 8);
@@ -1756,39 +1756,39 @@ bool XCryptographic_aesKeyWrapInto(
         goto cleanup;
     }
     if (bufferSize < paddedSize + 8u) goto cleanup;
-    memmove((uint8_t *)buffer + 8, input.m_data, inputSize);
-    if (paddedSize > inputSize) memset((uint8_t *)buffer + 8 + inputSize, 0, paddedSize - inputSize);
+    XMemmove((uint8_t *)buffer + 8, input.m_data, inputSize);
+    if (paddedSize > inputSize) XMemset((uint8_t *)buffer + 8 + inputSize, 0, paddedSize - inputSize);
     r = (uint8_t *)buffer + 8;
     semiblocks = paddedSize / 8u;
 
     if (mode == XCryptographic_KeyWrapMode_Kwp && semiblocks == 1) {
-        memcpy(block, a, 8);
-        memcpy(block + 8, r, 8);
+        XMemcpy(block, a, 8);
+        XMemcpy(block + 8, r, 8);
         xcryptographic_aes_block(roundKeys, rounds, block, encrypted);
-        memcpy(buffer, encrypted, 16);
+        XMemcpy(buffer, encrypted, 16);
         *outputSize = 16;
         result = true;
         goto cleanup;
     }
     for (j = 0; j < 6; ++j) {
         for (i = 1; i <= semiblocks; ++i) {
-            memcpy(block, a, 8);
-            memcpy(block + 8, r + (i - 1u) * 8u, 8);
+            XMemcpy(block, a, 8);
+            XMemcpy(block + 8, r + (i - 1u) * 8u, 8);
             xcryptographic_aes_block(roundKeys, rounds, block, encrypted);
-            memcpy(a, encrypted, 8);
+            XMemcpy(a, encrypted, 8);
             t = (uint64_t)(semiblocks * j + i);
             xcryptographic_key_wrap_xor_t(a, t);
-            memcpy(r + (i - 1u) * 8u, encrypted + 8, 8);
+            XMemcpy(r + (i - 1u) * 8u, encrypted + 8, 8);
         }
     }
-    memcpy(buffer, a, 8);
+    XMemcpy(buffer, a, 8);
     *outputSize = paddedSize + 8u;
     result = true;
 
 cleanup:
     if (!result && buffer && paddedSize <= bufferSize && paddedSize <= SIZE_MAX - 8u)
-        memset(buffer, 0, paddedSize + 8u);
-    memset(roundKeys, 0, sizeof(roundKeys));
+        XMemset(buffer, 0, paddedSize + 8u);
+    XMemset(roundKeys, 0, sizeof(roundKeys));
     return result;
 }
 
@@ -1834,23 +1834,23 @@ bool XCryptographic_aesKeyUnwrapInto(
     }
     if (bufferSize < outputLength) goto failure;
     if (mode == XCryptographic_KeyWrapMode_Kwp && semiblocks == 1) {
-        memcpy(block, input.m_data, 16);
+        XMemcpy(block, input.m_data, 16);
         xcryptographic_aes_inv_block(roundKeys, rounds, block, decrypted);
-        memcpy(a, decrypted, 8);
-        memcpy(buffer, decrypted + 8, 8);
+        XMemcpy(a, decrypted, 8);
+        XMemcpy(buffer, decrypted + 8, 8);
     } else {
-        memcpy(a, input.m_data, 8);
-        memmove(buffer, input.m_data + 8, outputLength);
+        XMemcpy(a, input.m_data, 8);
+        XMemmove(buffer, input.m_data + 8, outputLength);
         r = (uint8_t *)buffer + outputLength - 8u;
         for (j = 6; j-- > 0;) {
             for (i = semiblocks; i > 0; --i) {
                 t = (uint64_t)(semiblocks * j + i);
-                memcpy(block, a, 8);
+                XMemcpy(block, a, 8);
                 xcryptographic_key_wrap_xor_t(block, t);
-                memcpy(block + 8, r, 8);
+                XMemcpy(block + 8, r, 8);
                 xcryptographic_aes_inv_block(roundKeys, rounds, block, decrypted);
-                memcpy(a, decrypted, 8);
-                memcpy(r, decrypted + 8, 8);
+                XMemcpy(a, decrypted, 8);
+                XMemcpy(r, decrypted + 8, 8);
                 r = (r == (uint8_t *)buffer) ?
                     (uint8_t *)buffer + outputLength - 8u : r - 8u;
             }
@@ -1873,8 +1873,8 @@ bool XCryptographic_aesKeyUnwrapInto(
     }
     result = true;
 failure:
-    if (!result && buffer && outputLength != 0) memset(buffer, 0, outputLength);
-    memset(roundKeys, 0, sizeof(roundKeys));
+    if (!result && buffer && outputLength != 0) XMemset(buffer, 0, outputLength);
+    XMemset(roundKeys, 0, sizeof(roundKeys));
     return result;
 }
 
@@ -1883,9 +1883,9 @@ bool XCryptographic_chacha20Setup(XCryptographic_ChaCha20Operation* operation,
 {
     if (!operation || !XCRYPTOGRAPHIC_CHACHA20_ON || key.m_size != 32 ||
         nonce.m_size != 12 || !key.m_data || !nonce.m_data) return false;
-    memset(operation, 0, sizeof(*operation));
-    memcpy(operation->key, key.m_data, sizeof(operation->key));
-    memcpy(operation->nonce, nonce.m_data, sizeof(operation->nonce));
+    XMemset(operation, 0, sizeof(*operation));
+    XMemcpy(operation->key, key.m_data, sizeof(operation->key));
+    XMemcpy(operation->nonce, nonce.m_data, sizeof(operation->nonce));
     operation->counter = 0;
     operation->streamOffset = 64;
     operation->active = true;
@@ -1916,7 +1916,7 @@ XByteArrayView XCryptographic_chacha20UpdateInto(
 
 void XCryptographic_chacha20Abort(XCryptographic_ChaCha20Operation* operation)
 {
-    if (operation) memset(operation, 0, sizeof(*operation));
+    if (operation) XMemset(operation, 0, sizeof(*operation));
 }
 
 static bool xcryptographic_aes_cmac_enabled(size_t keyLen)
@@ -1975,21 +1975,21 @@ XByteArrayView XCryptographic_aesCmacInto(
         size_t finalSize = message.m_size == 0 ? 0 : (size_t)message.m_size - (blockCount - 1u) * 16u;
         size_t i;
         if (finalSize == 16) {
-            memcpy(last, message.m_data + (blockCount - 1u) * 16u, 16);
+            XMemcpy(last, message.m_data + (blockCount - 1u) * 16u, 16);
             for (i = 0; i < 16; ++i) last[i] ^= firstSubkey[i];
         } else {
-            if (finalSize != 0) memcpy(last, message.m_data + (blockCount - 1u) * 16u, finalSize);
+            if (finalSize != 0) XMemcpy(last, message.m_data + (blockCount - 1u) * 16u, finalSize);
             last[finalSize] = 0x80;
             for (i = 0; i < 16; ++i) last[i] ^= secondSubkey[i];
         }
         for (i = 0; i < 16; ++i) state[i] ^= last[i];
     }
     xcryptographic_aes_block(roundKeys, rounds, state, (uint8_t*)buffer);
-    memset(roundKeys, 0, sizeof(roundKeys));
-    memset(firstSubkey, 0, sizeof(firstSubkey));
-    memset(secondSubkey, 0, sizeof(secondSubkey));
-    memset(state, 0, sizeof(state));
-    memset(last, 0, sizeof(last));
+    XMemset(roundKeys, 0, sizeof(roundKeys));
+    XMemset(firstSubkey, 0, sizeof(firstSubkey));
+    XMemset(secondSubkey, 0, sizeof(secondSubkey));
+    XMemset(state, 0, sizeof(state));
+    XMemset(last, 0, sizeof(last));
     return result;
 }
 
@@ -2013,7 +2013,7 @@ bool XCryptographic_aesCmacSetup(XCryptographic_CmacOperation* operation,
         !xcryptographic_aes_cmac_enabled((size_t)key.m_size)) {
         return false;
     }
-    memset(operation, 0, sizeof(*operation));
+    XMemset(operation, 0, sizeof(*operation));
     xcryptographic_aes_expand(key.m_data, (size_t)key.m_size,
                               operation->roundKeys, &operation->rounds);
     xcryptographic_aes_block(operation->roundKeys, operation->rounds,
@@ -2060,13 +2060,13 @@ XByteArrayView XCryptographic_aesCmacFinishInto(
         return empty;
     }
     if (operation->pendingSize == sizeof(operation->pending)) {
-        memcpy(last, operation->pending, sizeof(last));
+        XMemcpy(last, operation->pending, sizeof(last));
         for (index = 0; index < sizeof(last); ++index) {
             last[index] ^= operation->firstSubkey[index];
         }
     } else {
         if (operation->pendingSize != 0) {
-            memcpy(last, operation->pending, operation->pendingSize);
+            XMemcpy(last, operation->pending, operation->pendingSize);
         }
         last[operation->pendingSize] = 0x80;
         for (index = 0; index < sizeof(last); ++index) {
@@ -2078,7 +2078,7 @@ XByteArrayView XCryptographic_aesCmacFinishInto(
     }
     xcryptographic_aes_block(operation->roundKeys, operation->rounds,
                              operation->state, (uint8_t*)buffer);
-    memset(last, 0, sizeof(last));
+    XMemset(last, 0, sizeof(last));
     XCryptographic_aesCmacAbort(operation);
     return result;
 }
@@ -2086,7 +2086,7 @@ XByteArrayView XCryptographic_aesCmacFinishInto(
 void XCryptographic_aesCmacAbort(XCryptographic_CmacOperation* operation)
 {
     if (operation) {
-        memset(operation, 0, sizeof(*operation));
+        XMemset(operation, 0, sizeof(*operation));
     }
 }
 
@@ -2129,7 +2129,7 @@ static void xcryptographic_gcm_multiply(uint8_t value[16], const uint8_t hashSub
     uint8_t product[16] = { 0 };
     uint8_t factor[16];
     size_t bit;
-    memcpy(factor, hashSubkey, sizeof(factor));
+    XMemcpy(factor, hashSubkey, sizeof(factor));
     for (bit = 0; bit < 128; ++bit) {
         size_t byteIndex = bit / 8;
         uint8_t bitMask = (uint8_t)(0x80u >> (bit & 7u));
@@ -2146,9 +2146,9 @@ static void xcryptographic_gcm_multiply(uint8_t value[16], const uint8_t hashSub
             if (carry) factor[0] ^= 0xe1u;
         }
     }
-    memcpy(value, product, sizeof(product));
-    memset(product, 0, sizeof(product));
-    memset(factor, 0, sizeof(factor));
+    XMemcpy(value, product, sizeof(product));
+    XMemset(product, 0, sizeof(product));
+    XMemset(factor, 0, sizeof(factor));
 }
 
 static void xcryptographic_gcm_ghash_update(uint8_t state[16],
@@ -2165,10 +2165,10 @@ static void xcryptographic_gcm_ghash_update(uint8_t state[16],
     if (dataLen != 0) {
         uint8_t block[16] = { 0 };
         size_t i;
-        memcpy(block, data, dataLen);
+        XMemcpy(block, data, dataLen);
         for (i = 0; i < 16; ++i) state[i] ^= block[i];
         xcryptographic_gcm_multiply(state, hashSubkey);
-        memset(block, 0, sizeof(block));
+        XMemset(block, 0, sizeof(block));
     }
 }
 
@@ -2257,7 +2257,7 @@ static bool xcryptographic_gcm_initial_counter(const uint8_t* nonce, size_t nonc
 {
     if (!nonce || nonceLen == 0) return false;
     if (nonceLen == 12) {
-        memcpy(initialCounter, nonce, nonceLen);
+        XMemcpy(initialCounter, nonce, nonceLen);
         initialCounter[12] = 0;
         initialCounter[13] = 0;
         initialCounter[14] = 0;
@@ -2268,12 +2268,12 @@ static bool xcryptographic_gcm_initial_counter(const uint8_t* nonce, size_t nonc
         uint8_t lengthBlock[16] = { 0 };
         uint64_t nonceBits;
         if (!xcryptographic_length_to_bits(nonceLen, &nonceBits)) return false;
-        memset(initialCounter, 0, 16);
+        XMemset(initialCounter, 0, 16);
         xcryptographic_gcm_ghash_update(initialCounter, hashSubkey, nonce, nonceLen);
         xcryptographic_store_u64_be(lengthBlock + 8, nonceBits);
         xcryptographic_gcm_ghash_update(initialCounter, hashSubkey, lengthBlock,
                                         sizeof(lengthBlock));
-        memset(lengthBlock, 0, sizeof(lengthBlock));
+        XMemset(lengthBlock, 0, sizeof(lengthBlock));
     }
     return true;
 }
@@ -2299,7 +2299,7 @@ static bool xcryptographic_aes_gcm_crypt(XCryptographic_Key key,
     size_t offset = 0;
     bool ok = false;
 
-    memset(&blockOperation, 0, sizeof(blockOperation));
+    XMemset(&blockOperation, 0, sizeof(blockOperation));
     if (!xcryptographic_aead_block_key_algorithm(key, true, &algorithm) ||
         !nonce || nonceLen == 0 || (!associatedData && associatedDataLen != 0) ||
         (!input && inputLen != 0) || !output || outputCap < inputLen ||
@@ -2314,7 +2314,7 @@ static bool xcryptographic_aes_gcm_crypt(XCryptographic_Key key,
     xcryptographic_aead_block_crypt(&blockOperation, zero, hashSubkey);
     if (!xcryptographic_gcm_initial_counter(nonce, nonceLen, hashSubkey, initialCounter))
         goto cleanup;
-    memcpy(counter, initialCounter, sizeof(counter));
+    XMemcpy(counter, initialCounter, sizeof(counter));
     xcryptographic_increment_counter32(counter);
 
     while (offset < inputLen) {
@@ -2324,7 +2324,7 @@ static bool xcryptographic_aes_gcm_crypt(XCryptographic_Key key,
         if (blockSize > sizeof(stream)) blockSize = sizeof(stream);
         xcryptographic_aead_block_crypt(&blockOperation, counter, stream);
         for (i = 0; i < blockSize; ++i) output[offset + i] = input[offset + i] ^ stream[i];
-        memset(stream, 0, sizeof(stream));
+        XMemset(stream, 0, sizeof(stream));
         xcryptographic_increment_counter32(counter);
         offset += blockSize;
     }
@@ -2340,12 +2340,12 @@ static bool xcryptographic_aes_gcm_crypt(XCryptographic_Key key,
 
 cleanup:
     XCryptographic_blockCipherAbort(&blockOperation);
-    memset(hashSubkey, 0, sizeof(hashSubkey));
-    memset(initialCounter, 0, sizeof(initialCounter));
-    memset(counter, 0, sizeof(counter));
-    memset(auth, 0, sizeof(auth));
-    memset(lengthBlock, 0, sizeof(lengthBlock));
-    memset(encryptedInitialCounter, 0, sizeof(encryptedInitialCounter));
+    XMemset(hashSubkey, 0, sizeof(hashSubkey));
+    XMemset(initialCounter, 0, sizeof(initialCounter));
+    XMemset(counter, 0, sizeof(counter));
+    XMemset(auth, 0, sizeof(auth));
+    XMemset(lengthBlock, 0, sizeof(lengthBlock));
+    XMemset(encryptedInitialCounter, 0, sizeof(encryptedInitialCounter));
     return ok;
 }
 
@@ -2368,7 +2368,7 @@ static bool xcryptographic_aes_gcm_tag(XCryptographic_Key key,
     size_t i;
     bool result = false;
 
-    memset(&blockOperation, 0, sizeof(blockOperation));
+    XMemset(&blockOperation, 0, sizeof(blockOperation));
     if (!xcryptographic_aead_block_key_algorithm(key, true, &algorithm) ||
         !nonce || nonceLen == 0 ||
         (!associatedData && associatedDataLen != 0) ||
@@ -2394,11 +2394,11 @@ static bool xcryptographic_aes_gcm_tag(XCryptographic_Key key,
 
 cleanup:
     XCryptographic_blockCipherAbort(&blockOperation);
-    memset(hashSubkey, 0, sizeof(hashSubkey));
-    memset(initialCounter, 0, sizeof(initialCounter));
-    memset(auth, 0, sizeof(auth));
-    memset(lengthBlock, 0, sizeof(lengthBlock));
-    memset(encryptedInitialCounter, 0, sizeof(encryptedInitialCounter));
+    XMemset(hashSubkey, 0, sizeof(hashSubkey));
+    XMemset(initialCounter, 0, sizeof(initialCounter));
+    XMemset(auth, 0, sizeof(auth));
+    XMemset(lengthBlock, 0, sizeof(lengthBlock));
+    XMemset(encryptedInitialCounter, 0, sizeof(encryptedInitialCounter));
     return result;
 }
 
@@ -2421,7 +2421,7 @@ static bool xcryptographic_aes_gcm_authenticate(XCryptographic_Key key,
             difference |= (uint8_t)(tag[i] ^ calculatedTag[i]);
         result = difference == 0;
     }
-    memset(calculatedTag, 0, sizeof(calculatedTag));
+    XMemset(calculatedTag, 0, sizeof(calculatedTag));
     return result;
 }
 
@@ -2438,7 +2438,7 @@ static bool xcryptographic_aes_gcm_decrypt(XCryptographic_Key key,
     uint8_t zero[16] = { 0 };
     size_t offset = 0;
     bool result = false;
-    memset(&blockOperation, 0, sizeof(blockOperation));
+    XMemset(&blockOperation, 0, sizeof(blockOperation));
     if (!xcryptographic_aead_block_key_algorithm(key, true, &algorithm) ||
         !nonce || nonceLen == 0 ||
         (!cipherText && cipherTextLen != 0) || !output || outputCap < cipherTextLen ||
@@ -2449,7 +2449,7 @@ static bool xcryptographic_aes_gcm_decrypt(XCryptographic_Key key,
     xcryptographic_aead_block_crypt(&blockOperation, zero, hashSubkey);
     if (!xcryptographic_gcm_initial_counter(nonce, nonceLen, hashSubkey, initialCounter))
         goto cleanup;
-    memcpy(counter, initialCounter, sizeof(counter));
+    XMemcpy(counter, initialCounter, sizeof(counter));
     xcryptographic_increment_counter32(counter);
     while (offset < cipherTextLen) {
         uint8_t stream[16];
@@ -2458,16 +2458,16 @@ static bool xcryptographic_aes_gcm_decrypt(XCryptographic_Key key,
         if (blockSize > sizeof(stream)) blockSize = sizeof(stream);
         xcryptographic_aead_block_crypt(&blockOperation, counter, stream);
         for (i = 0; i < blockSize; ++i) output[offset + i] = cipherText[offset + i] ^ stream[i];
-        memset(stream, 0, sizeof(stream));
+        XMemset(stream, 0, sizeof(stream));
         xcryptographic_increment_counter32(counter);
         offset += blockSize;
     }
     result = true;
 cleanup:
     XCryptographic_blockCipherAbort(&blockOperation);
-    memset(hashSubkey, 0, sizeof(hashSubkey));
-    memset(initialCounter, 0, sizeof(initialCounter));
-    memset(counter, 0, sizeof(counter));
+    XMemset(hashSubkey, 0, sizeof(hashSubkey));
+    XMemset(initialCounter, 0, sizeof(initialCounter));
+    XMemset(counter, 0, sizeof(counter));
     return result;
 }
 
@@ -2495,7 +2495,7 @@ static void xcryptographic_ccm_mac_block(XCryptographic_BlockCipherOperation* op
     size_t i;
     for (i = 0; i < sizeof(input); ++i) input[i] = state[i] ^ block[i];
     xcryptographic_aead_block_crypt(operation, input, state);
-    memset(input, 0, sizeof(input));
+    XMemset(input, 0, sizeof(input));
 }
 
 static void xcryptographic_ccm_mac_data(XCryptographic_BlockCipherOperation* operation,
@@ -2508,9 +2508,9 @@ static void xcryptographic_ccm_mac_data(XCryptographic_BlockCipherOperation* ope
     }
     if (dataLen != 0) {
         uint8_t block[16] = { 0 };
-        memcpy(block, data, dataLen);
+        XMemcpy(block, data, dataLen);
         xcryptographic_ccm_mac_block(operation, state, block);
-        memset(block, 0, sizeof(block));
+        XMemset(block, 0, sizeof(block));
     }
 }
 
@@ -2543,12 +2543,12 @@ static bool xcryptographic_ccm_mac_aad(XCryptographic_BlockCipherOperation* oper
     }
     firstCopy = associatedDataLen;
     if (firstCopy > sizeof(firstBlock) - prefixSize) firstCopy = sizeof(firstBlock) - prefixSize;
-    memcpy(firstBlock + prefixSize, associatedData, firstCopy);
+    XMemcpy(firstBlock + prefixSize, associatedData, firstCopy);
     xcryptographic_ccm_mac_block(operation, state, firstBlock);
     associatedData += firstCopy;
     associatedDataLen -= firstCopy;
     xcryptographic_ccm_mac_data(operation, state, associatedData, associatedDataLen);
-    memset(firstBlock, 0, sizeof(firstBlock));
+    XMemset(firstBlock, 0, sizeof(firstBlock));
     return true;
 }
 
@@ -2568,7 +2568,7 @@ static bool xcryptographic_aes_ccm_mac(XCryptographic_Key key,
     size_t i;
     bool result = false;
 
-    memset(&blockOperation, 0, sizeof(blockOperation));
+    XMemset(&blockOperation, 0, sizeof(blockOperation));
     if (!xcryptographic_aead_block_key_algorithm(key, false, &algorithm) || !nonce ||
         nonceLen < 7 || nonceLen > 13 || (!associatedData && associatedDataLen != 0) ||
         (!plainText && plainTextLen != 0) || !xcryptographic_aes_ccm_tag_size_valid(tagSize) ||
@@ -2581,7 +2581,7 @@ static bool xcryptographic_aes_ccm_mac(XCryptographic_Key key,
 
     block[0] = (uint8_t)((associatedDataLen != 0 ? 0x40u : 0u) |
                          (((tagSize - 2u) / 2u) << 3) | (q - 1u));
-    memcpy(block + 1, nonce, nonceLen);
+    XMemcpy(block + 1, nonce, nonceLen);
     xcryptographic_ccm_store_length(block + 16 - q, q, plainTextLen);
     xcryptographic_ccm_mac_block(&blockOperation, state, block);
     if (!xcryptographic_ccm_mac_aad(&blockOperation, state, associatedData, associatedDataLen))
@@ -2589,17 +2589,17 @@ static bool xcryptographic_aes_ccm_mac(XCryptographic_Key key,
     xcryptographic_ccm_mac_data(&blockOperation, state, plainText, plainTextLen);
 
     counter[0] = (uint8_t)(q - 1u);
-    memcpy(counter + 1, nonce, nonceLen);
+    XMemcpy(counter + 1, nonce, nonceLen);
     xcryptographic_aead_block_crypt(&blockOperation, counter, stream);
     for (i = 0; i < tagSize; ++i) tag[i] = state[i] ^ stream[i];
     result = true;
 
 cleanup:
     XCryptographic_blockCipherAbort(&blockOperation);
-    memset(block, 0, sizeof(block));
-    memset(state, 0, sizeof(state));
-    memset(counter, 0, sizeof(counter));
-    memset(stream, 0, sizeof(stream));
+    XMemset(block, 0, sizeof(block));
+    XMemset(state, 0, sizeof(state));
+    XMemset(counter, 0, sizeof(counter));
+    XMemset(stream, 0, sizeof(stream));
     return result;
 }
 
@@ -2614,7 +2614,7 @@ static bool xcryptographic_aes_ccm_crypt(XCryptographic_Key key,
     size_t q;
     size_t offset = 0;
     bool result = false;
-    memset(&blockOperation, 0, sizeof(blockOperation));
+    XMemset(&blockOperation, 0, sizeof(blockOperation));
     if (!xcryptographic_aead_block_key_algorithm(key, false, &algorithm) || !nonce ||
         nonceLen < 7 || nonceLen > 13 || (!input && inputLen != 0) ||
         !output || outputCap < inputLen)
@@ -2624,7 +2624,7 @@ static bool xcryptographic_aes_ccm_crypt(XCryptographic_Key key,
     if (!xcryptographic_aead_block_setup(&blockOperation, key, algorithm))
         goto cleanup;
     counter[0] = (uint8_t)(q - 1u);
-    memcpy(counter + 1, nonce, nonceLen);
+    XMemcpy(counter + 1, nonce, nonceLen);
     while (offset < inputLen) {
         uint8_t stream[16];
         size_t i;
@@ -2633,13 +2633,13 @@ static bool xcryptographic_aes_ccm_crypt(XCryptographic_Key key,
         xcryptographic_ccm_store_length(counter + 16 - q, q, offset / 16u + 1u);
         xcryptographic_aead_block_crypt(&blockOperation, counter, stream);
         for (i = 0; i < blockSize; ++i) output[offset + i] = input[offset + i] ^ stream[i];
-        memset(stream, 0, sizeof(stream));
+        XMemset(stream, 0, sizeof(stream));
         offset += blockSize;
     }
     result = true;
 cleanup:
     XCryptographic_blockCipherAbort(&blockOperation);
-    memset(counter, 0, sizeof(counter));
+    XMemset(counter, 0, sizeof(counter));
     return result;
 }
 
@@ -2667,13 +2667,13 @@ static bool xcryptographic_aes_ccm_decrypt_authenticated(
     for (i = 0; i < tagSize; ++i)
         difference |= (uint8_t)(tag[i] ^ calculatedTag[i]);
     if (difference != 0) goto free_plain_text;
-    if (cipherTextLen != 0) memcpy(output, plainText, cipherTextLen);
+    if (cipherTextLen != 0) XMemcpy(output, plainText, cipherTextLen);
     result = true;
 free_plain_text:
-    memset(plainText, 0, cipherTextLen == 0 ? 1 : cipherTextLen);
+    XMemset(plainText, 0, cipherTextLen == 0 ? 1 : cipherTextLen);
     XFree_System(plainText);
 cleanup:
-    memset(calculatedTag, 0, sizeof(calculatedTag));
+    XMemset(calculatedTag, 0, sizeof(calculatedTag));
     return result;
 }
 
@@ -2688,18 +2688,18 @@ bool XCryptographic_aesCcmStarNoTagSetup(
         (key.m_size != 16 && key.m_size != 24 && key.m_size != 32) ||
         nonce.m_size != 13 || !key.m_data || !nonce.m_data) return false;
     q = 15u - (size_t)nonce.m_size;
-    memset(operation, 0, sizeof(*operation));
+    XMemset(operation, 0, sizeof(*operation));
     xcryptographic_aes_expand(key.m_data, (size_t)key.m_size, roundKeys, &rounds);
-    memcpy(operation->roundKeys, roundKeys, sizeof(operation->roundKeys));
-    memcpy(operation->key, key.m_data, (size_t)key.m_size);
+    XMemcpy(operation->roundKeys, roundKeys, sizeof(operation->roundKeys));
+    XMemcpy(operation->key, key.m_data, (size_t)key.m_size);
     operation->keyLen = (uint8_t)key.m_size;
     operation->rounds = rounds;
     operation->counter[0] = (uint8_t)(q - 1u);
-    memcpy(operation->counter + 1, nonce.m_data, (size_t)nonce.m_size);
+    XMemcpy(operation->counter + 1, nonce.m_data, (size_t)nonce.m_size);
     operation->streamOffset = 16;
     operation->blockCounter = 0;
     operation->active = true;
-    memset(roundKeys, 0, sizeof(roundKeys));
+    XMemset(roundKeys, 0, sizeof(roundKeys));
     return true;
 }
 
@@ -2732,7 +2732,7 @@ XByteArrayView XCryptographic_aesCcmStarNoTagUpdateInto(
 void XCryptographic_aesCcmStarNoTagAbort(
     XCryptographic_CcmStarNoTagOperation* operation)
 {
-    if (operation) memset(operation, 0, sizeof(*operation));
+    if (operation) XMemset(operation, 0, sizeof(*operation));
 }
 
 static uint32_t xcryptographic_load_u32_le(const uint8_t* input)
@@ -2793,13 +2793,13 @@ static void xcryptographic_chacha20_block(const uint8_t key[32], uint32_t counte
     uint32_t state[16];
     uint32_t working[16];
     size_t i;
-    memcpy(state, constants, sizeof(constants));
+    XMemcpy(state, constants, sizeof(constants));
     for (i = 0; i < 8; ++i) state[4 + i] = xcryptographic_load_u32_le(key + i * 4);
     state[12] = counter;
     state[13] = xcryptographic_load_u32_le(nonce);
     state[14] = xcryptographic_load_u32_le(nonce + 4);
     state[15] = xcryptographic_load_u32_le(nonce + 8);
-    memcpy(working, state, sizeof(working));
+    XMemcpy(working, state, sizeof(working));
     for (i = 0; i < 10; ++i) {
         xcryptographic_chacha20_quarter_round(working, 0, 4, 8, 12);
         xcryptographic_chacha20_quarter_round(working, 1, 5, 9, 13);
@@ -2811,8 +2811,8 @@ static void xcryptographic_chacha20_block(const uint8_t key[32], uint32_t counte
         xcryptographic_chacha20_quarter_round(working, 3, 4, 9, 14);
     }
     for (i = 0; i < 16; ++i) xcryptographic_store_u32_le(output + i * 4, working[i] + state[i]);
-    memset(state, 0, sizeof(state));
-    memset(working, 0, sizeof(working));
+    XMemset(state, 0, sizeof(state));
+    XMemset(working, 0, sizeof(working));
 }
 
 static void xcryptographic_poly1305_init(XCryptographic_Poly1305* context,
@@ -2826,8 +2826,8 @@ static void xcryptographic_poly1305_init(XCryptographic_Poly1305* context,
     context->pad[1] = xcryptographic_load_u32_le(key + 20);
     context->pad[2] = xcryptographic_load_u32_le(key + 24);
     context->pad[3] = xcryptographic_load_u32_le(key + 28);
-    memset(context->h, 0, sizeof(context->h));
-    memset(context->buffer, 0, sizeof(context->buffer));
+    XMemset(context->h, 0, sizeof(context->h));
+    XMemset(context->buffer, 0, sizeof(context->buffer));
     context->bufferLen = 0;
 }
 
@@ -2882,7 +2882,7 @@ static void xcryptographic_poly1305_update(XCryptographic_Poly1305* context,
     if (context->bufferLen != 0) {
         copySize = sizeof(context->buffer) - context->bufferLen;
         if (copySize > messageLen) copySize = messageLen;
-        memcpy(context->buffer + context->bufferLen, message, copySize);
+        XMemcpy(context->buffer + context->bufferLen, message, copySize);
         context->bufferLen += copySize;
         message += copySize;
         messageLen -= copySize;
@@ -2899,7 +2899,7 @@ static void xcryptographic_poly1305_update(XCryptographic_Poly1305* context,
         messageLen -= fullLen;
     }
     if (messageLen != 0) {
-        memcpy(context->buffer, message, messageLen);
+        XMemcpy(context->buffer, message, messageLen);
         context->bufferLen = messageLen;
     }
 }
@@ -2913,10 +2913,10 @@ static void xcryptographic_poly1305_finish(XCryptographic_Poly1305* context,
     uint32_t h3 = context->h[3], h4 = context->h[4];
     if (context->bufferLen != 0) {
         uint8_t block[16] = { 0 };
-        memcpy(block, context->buffer, context->bufferLen);
+        XMemcpy(block, context->buffer, context->bufferLen);
         block[context->bufferLen] = 1;
         xcryptographic_poly1305_blocks(context, block, sizeof(block), false);
-        memset(block, 0, sizeof(block));
+        XMemset(block, 0, sizeof(block));
         context->bufferLen = 0;
         h0 = context->h[0]; h1 = context->h[1]; h2 = context->h[2];
         h3 = context->h[3]; h4 = context->h[4];
@@ -2940,7 +2940,7 @@ static void xcryptographic_poly1305_finish(XCryptographic_Poly1305* context,
     xcryptographic_store_u32_le(tag + 4, h1);
     xcryptographic_store_u32_le(tag + 8, h2);
     xcryptographic_store_u32_le(tag + 12, h3);
-    memset(context, 0, sizeof(*context));
+    XMemset(context, 0, sizeof(*context));
 }
 
 static bool xcryptographic_chacha20_crypt(XCryptographic_Key key, const uint8_t nonce[12],
@@ -2960,7 +2960,7 @@ static bool xcryptographic_chacha20_crypt(XCryptographic_Key key, const uint8_t 
         if (blockSize > sizeof(stream)) blockSize = sizeof(stream);
         xcryptographic_chacha20_block(key.symmetricKey, counter++, nonce, stream);
         for (i = 0; i < blockSize; ++i) output[offset + i] = input[offset + i] ^ stream[i];
-        memset(stream, 0, sizeof(stream));
+        XMemset(stream, 0, sizeof(stream));
         offset += blockSize;
     }
     return true;
@@ -2982,7 +2982,7 @@ static bool xcryptographic_chacha20_poly1305_tag(XCryptographic_Key key, const u
         (!cipherText && cipherTextLen != 0) || !tag)
         return false;
     xcryptographic_chacha20_block(key.symmetricKey, 0, nonce, firstBlock);
-    memcpy(polyKey, firstBlock, sizeof(polyKey));
+    XMemcpy(polyKey, firstBlock, sizeof(polyKey));
     xcryptographic_poly1305_init(&poly, polyKey);
     xcryptographic_poly1305_update(&poly, associatedData, associatedDataLen);
     if ((associatedDataLen & 15u) != 0) {
@@ -2999,8 +2999,8 @@ static bool xcryptographic_chacha20_poly1305_tag(XCryptographic_Key key, const u
     xcryptographic_poly1305_update(&poly, lengths, sizeof(lengths));
     xcryptographic_poly1305_finish(&poly, tag);
     for (i = 0; i < sizeof(firstBlock); ++i) firstBlock[i] = 0;
-    memset(polyKey, 0, sizeof(polyKey));
-    memset(lengths, 0, sizeof(lengths));
+    XMemset(polyKey, 0, sizeof(polyKey));
+    XMemset(lengths, 0, sizeof(lengths));
     return true;
 }
 
@@ -3036,10 +3036,10 @@ bool XCryptographic_aeadImportKey(XCryptographic_AeadAlgorithm algorithm,
         return false;
     }
     if (!enabled) return false;
-    memset(result, 0, sizeof(*result));
+    XMemset(result, 0, sizeof(*result));
     result->type = keyType;
     result->symmetricKeyLen = (size_t)key.m_size;
-    memcpy(result->symmetricKey, key.m_data, result->symmetricKeyLen);
+    XMemcpy(result->symmetricKey, key.m_data, result->symmetricKeyLen);
     return true;
 }
 
@@ -3059,7 +3059,7 @@ static void xcryptographic_aead_gcm_auth_update(XCryptographic_AeadOperation* op
     while (dataLen != 0) {
         copySize = sizeof(operation->gcmPending) - operation->gcmPendingLen;
         if (copySize > dataLen) copySize = dataLen;
-        memcpy(operation->gcmPending + operation->gcmPendingLen, data, copySize);
+        XMemcpy(operation->gcmPending + operation->gcmPendingLen, data, copySize);
         operation->gcmPendingLen += copySize;
         data += copySize;
         dataLen -= copySize;
@@ -3074,11 +3074,11 @@ static void xcryptographic_aead_gcm_auth_flush(XCryptographic_AeadOperation* ope
 {
     uint8_t block[16] = { 0 };
     if (operation->gcmPendingLen != 0) {
-        memcpy(block, operation->gcmPending, operation->gcmPendingLen);
+        XMemcpy(block, operation->gcmPending, operation->gcmPendingLen);
         xcryptographic_aead_gcm_auth_block(operation, block);
         operation->gcmPendingLen = 0;
     }
-    memset(block, 0, sizeof(block));
+    XMemset(block, 0, sizeof(block));
 }
 
 static void xcryptographic_aead_gcm_auth_finish(XCryptographic_AeadOperation* operation)
@@ -3092,7 +3092,7 @@ static void xcryptographic_aead_gcm_auth_finish(XCryptographic_AeadOperation* op
     xcryptographic_store_u64_be(block, associatedDataBits);
     xcryptographic_store_u64_be(block + 8, dataBits);
     xcryptographic_aead_gcm_auth_block(operation, block);
-    memset(block, 0, sizeof(block));
+    XMemset(block, 0, sizeof(block));
 }
 
 static bool xcryptographic_aead_ccm_feed(XCryptographic_AeadOperation* operation,
@@ -3103,7 +3103,7 @@ static bool xcryptographic_aead_ccm_feed(XCryptographic_AeadOperation* operation
     while (dataLen != 0) {
         copySize = sizeof(operation->ccmPending) - operation->ccmPendingLen;
         if (copySize > dataLen) copySize = dataLen;
-        memcpy(operation->ccmPending + operation->ccmPendingLen, data, copySize);
+        XMemcpy(operation->ccmPending + operation->ccmPendingLen, data, copySize);
         operation->ccmPendingLen += copySize;
         data += copySize;
         dataLen -= copySize;
@@ -3121,12 +3121,12 @@ static bool xcryptographic_aead_ccm_finish_aad(XCryptographic_AeadOperation* ope
     uint8_t block[16] = { 0 };
     if (operation->associatedDataFinalized) return true;
     if (operation->ccmPendingLen != 0) {
-        memcpy(block, operation->ccmPending, operation->ccmPendingLen);
+        XMemcpy(block, operation->ccmPending, operation->ccmPendingLen);
         xcryptographic_ccm_mac_block(&operation->blockCipher, operation->ccmState, block);
         operation->ccmPendingLen = 0;
     }
     operation->associatedDataFinalized = true;
-    memset(block, 0, sizeof(block));
+    XMemset(block, 0, sizeof(block));
     return true;
 }
 
@@ -3140,7 +3140,7 @@ static bool xcryptographic_aead_ccm_init_lengths(XCryptographic_AeadOperation* o
     if (!xcryptographic_ccm_message_length_valid(operation->expectedDataLength, q)) return false;
     block[0] = (uint8_t)((operation->expectedAssociatedDataLength != 0 ? 0x40u : 0u) |
                          (((operation->tagSize - 2u) / 2u) << 3) | (q - 1u));
-    memcpy(block + 1, operation->nonce, operation->nonceLen);
+    XMemcpy(block + 1, operation->nonce, operation->nonceLen);
     xcryptographic_ccm_store_length(block + 16u - q, q, operation->expectedDataLength);
     xcryptographic_ccm_mac_block(&operation->blockCipher, operation->ccmState, block);
     operation->ccmPendingLen = 0;
@@ -3168,10 +3168,10 @@ static bool xcryptographic_aead_ccm_init_lengths(XCryptographic_AeadOperation* o
         }
     }
     operation->ccmCounter[0] = (uint8_t)(q - 1u);
-    memcpy(operation->ccmCounter + 1, operation->nonce, operation->nonceLen);
+    XMemcpy(operation->ccmCounter + 1, operation->nonce, operation->nonceLen);
     operation->ccmBlockCounter = 1;
     operation->ccmStreamOffset = sizeof(operation->ccmStream);
-    memset(block, 0, sizeof(block));
+    XMemset(block, 0, sizeof(block));
     return true;
 }
 
@@ -3181,7 +3181,7 @@ bool XCryptographic_aeadSetup(XCryptographic_AeadOperation* operation,
 {
     XCryptographic_BlockCipherAlgorithm blockAlgorithm;
     if (!operation) return false;
-    memset(operation, 0, sizeof(*operation));
+    XMemset(operation, 0, sizeof(*operation));
     operation->algorithm = algorithm;
     operation->key = key;
     operation->encrypt = encrypt;
@@ -3197,7 +3197,7 @@ bool XCryptographic_aeadSetup(XCryptographic_AeadOperation* operation,
             algorithm == XCryptographic_AeadAlgorithm_CamelliaGcm,
             &blockAlgorithm) ||
         !xcryptographic_aead_block_setup(&operation->blockCipher, key, blockAlgorithm)) {
-        memset(operation, 0, sizeof(*operation));
+        XMemset(operation, 0, sizeof(*operation));
         return false;
     }
     return true;
@@ -3223,26 +3223,26 @@ bool XCryptographic_aeadSetNonce(XCryptographic_AeadOperation* operation,
         uint8_t hashSubkey[16];
         if (nonce.m_size == 0 || (!nonce.m_data && nonce.m_size != 0)) return false;
         operation->nonceLen = (size_t)nonce.m_size;
-        memcpy(operation->nonce, nonce.m_data, operation->nonceLen);
+        XMemcpy(operation->nonce, nonce.m_data, operation->nonceLen);
         if (operation->algorithm == XCryptographic_AeadAlgorithm_AesCcm ||
             operation->algorithm == XCryptographic_AeadAlgorithm_AriaCcm ||
             operation->algorithm == XCryptographic_AeadAlgorithm_CamelliaCcm) {
             operation->nonceLen = (size_t)nonce.m_size;
         } else {
             xcryptographic_aead_block_crypt(&operation->blockCipher, zero, hashSubkey);
-            memcpy(operation->gcmHashSubkey, hashSubkey, sizeof(hashSubkey));
+            XMemcpy(operation->gcmHashSubkey, hashSubkey, sizeof(hashSubkey));
             if (!xcryptographic_gcm_initial_counter(operation->nonce, operation->nonceLen,
                                                      operation->gcmHashSubkey,
                                                      operation->gcmInitialCounter)) return false;
-            memcpy(operation->gcmCounter, operation->gcmInitialCounter, 16);
+            XMemcpy(operation->gcmCounter, operation->gcmInitialCounter, 16);
             xcryptographic_increment_counter32(operation->gcmCounter);
             operation->gcmStreamOffset = sizeof(operation->gcmStream);
-            memset(hashSubkey, 0, sizeof(hashSubkey));
+            XMemset(hashSubkey, 0, sizeof(hashSubkey));
         }
     }
     operation->nonceLen = (size_t)nonce.m_size;
-    memset(zero, 0, sizeof(zero));
-    memset(firstBlock, 0, sizeof(firstBlock));
+    XMemset(zero, 0, sizeof(zero));
+    XMemset(firstBlock, 0, sizeof(firstBlock));
     return true;
 }
 
@@ -3414,21 +3414,21 @@ bool XCryptographic_aeadFinishInto(XCryptographic_AeadOperation* operation,
     } else {
         if (!xcryptographic_aead_ccm_finish_aad(operation)) return false;
         if (operation->ccmPendingLen != 0) {
-            memset(block, 0, sizeof(block));
-            memcpy(block, operation->ccmPending, operation->ccmPendingLen);
+            XMemset(block, 0, sizeof(block));
+            XMemcpy(block, operation->ccmPending, operation->ccmPendingLen);
             xcryptographic_ccm_mac_block(&operation->blockCipher, operation->ccmState, block);
             operation->ccmPendingLen = 0;
         }
-        memset(operation->ccmCounter, 0, sizeof(operation->ccmCounter));
+        XMemset(operation->ccmCounter, 0, sizeof(operation->ccmCounter));
         operation->ccmCounter[0] = (uint8_t)(15u - operation->nonceLen - 1u);
-        memcpy(operation->ccmCounter + 1, operation->nonce, operation->nonceLen);
+        XMemcpy(operation->ccmCounter + 1, operation->nonce, operation->nonceLen);
         xcryptographic_aead_block_crypt(&operation->blockCipher, operation->ccmCounter, block);
         for (i = 0; i < sizeof(fullTag); ++i) fullTag[i] = operation->ccmState[i] ^ block[i];
     }
-    memcpy(tag, fullTag, operation->tagSize);
+    XMemcpy(tag, fullTag, operation->tagSize);
     *tagLength = operation->tagSize;
-    memset(fullTag, 0, sizeof(fullTag));
-    memset(block, 0, sizeof(block));
+    XMemset(fullTag, 0, sizeof(fullTag));
+    XMemset(block, 0, sizeof(block));
     return true;
 }
 
@@ -3437,7 +3437,7 @@ void XCryptographic_aeadAbort(XCryptographic_AeadOperation* operation)
     if (operation) {
         XCryptographic_blockCipherAbort(&operation->blockCipher);
         XCryptographic_chacha20Abort(&operation->chacha20);
-        memset(operation, 0, sizeof(*operation));
+        XMemset(operation, 0, sizeof(*operation));
     }
 }
 
@@ -3565,7 +3565,7 @@ XByteArrayView XCryptographic_aeadDecryptInto(
             return empty;
         for (i = 0; i < sizeof(calculatedTag); ++i)
             difference |= (uint8_t)(calculatedTag[i] ^ encryptedData.m_data[cipherTextLen + i]);
-        memset(calculatedTag, 0, sizeof(calculatedTag));
+        XMemset(calculatedTag, 0, sizeof(calculatedTag));
         if (difference != 0 || !xcryptographic_chacha20_crypt(
                 key, nonce.m_data, encryptedData.m_data, cipherTextLen,
                 (uint8_t*)buffer, bufferSize))
@@ -3634,7 +3634,7 @@ XByteArrayView XCryptographic_hkdfExtractInto(
         (size_t)(salt.m_size == 0 ? hashLength : salt.m_size),
         (const char*)inputKeyMaterial.m_data, (size_t)inputKeyMaterial.m_size,
         hashAlgorithm);
-    memset(zeroSalt, 0, sizeof(zeroSalt));
+    XMemset(zeroSalt, 0, sizeof(zeroSalt));
     if (!result.m_data || result.m_size != hashLength) return empty;
     return result;
 }
@@ -3667,11 +3667,11 @@ XByteArrayView XCryptographic_hkdfExpandInto(
         size_t messageSize = 0;
         size_t copySize;
         if (previousSize != 0) {
-            memcpy(message, previous, previousSize);
+            XMemcpy(message, previous, previousSize);
             messageSize = previousSize;
         }
         if (info.m_size != 0) {
-            memcpy(message + messageSize, info.m_data, (size_t)info.m_size);
+            XMemcpy(message + messageSize, info.m_data, (size_t)info.m_size);
             messageSize += (size_t)info.m_size;
         }
         message[messageSize++] = counter++;
@@ -3683,17 +3683,17 @@ XByteArrayView XCryptographic_hkdfExpandInto(
         previousSize = (size_t)hashLength;
         copySize = outputSize - outputOffset;
         if (copySize > previousSize) copySize = previousSize;
-        memcpy(buffer + outputOffset, previous, copySize);
+        XMemcpy(buffer + outputOffset, previous, copySize);
         outputOffset += copySize;
     }
-    memset(previous, 0, sizeof(previous));
-    memset(message, 0, (size_t)hashLength + (size_t)info.m_size + 1u);
+    XMemset(previous, 0, sizeof(previous));
+    XMemset(message, 0, (size_t)hashLength + (size_t)info.m_size + 1u);
     xcryptographic_hash_free(message);
     return XByteArrayView_create_data((const uint8_t*)buffer, (int64_t)outputSize);
 cleanup:
-    memset(previous, 0, sizeof(previous));
+    XMemset(previous, 0, sizeof(previous));
     if (message) {
-        memset(message, 0, (size_t)hashLength + (size_t)info.m_size + 1u);
+        XMemset(message, 0, (size_t)hashLength + (size_t)info.m_size + 1u);
         xcryptographic_hash_free(message);
     }
     return empty;
@@ -3715,7 +3715,7 @@ XByteArrayView XCryptographic_hkdfInto(
     result = XCryptographic_hkdfExpandInto(
         XByteArrayView_create_data(prk, hashLength), info, hashAlgorithm,
         outputSize, buffer, bufferSize);
-    memset(prk, 0, sizeof(prk));
+    XMemset(prk, 0, sizeof(prk));
     return result;
 }
 
@@ -3747,7 +3747,7 @@ XByteArrayView XCryptographic_pbkdf2HmacInto(
     message = (uint8_t*)xcryptographic_hash_malloc(
         (size_t)salt.m_size + sizeof(saltCounter));
     if (!message) goto cleanup;
-    if (salt.m_size != 0) memcpy(message, salt.m_data, (size_t)salt.m_size);
+    if (salt.m_size != 0) XMemcpy(message, salt.m_data, (size_t)salt.m_size);
     while (outputOffset < outputSize) {
         uint32_t iteration;
         size_t copySize;
@@ -3756,7 +3756,7 @@ XByteArrayView XCryptographic_pbkdf2HmacInto(
         saltCounter[1] = (uint8_t)(blockIndex >> 16);
         saltCounter[2] = (uint8_t)(blockIndex >> 8);
         saltCounter[3] = (uint8_t)blockIndex;
-        memcpy(message + salt.m_size, saltCounter, sizeof(saltCounter));
+        XMemcpy(message + salt.m_size, saltCounter, sizeof(saltCounter));
         if (!XCryptographicHash_hmacInto((char*)first, (size_t)hashLength,
                                          (const char*)password.m_data, (size_t)password.m_size,
                                          (const char*)message, (size_t)salt.m_size + sizeof(saltCounter),
@@ -3773,24 +3773,24 @@ XByteArrayView XCryptographic_pbkdf2HmacInto(
         }
         copySize = outputSize - outputOffset;
         if (copySize > (size_t)hashLength) copySize = (size_t)hashLength;
-        memcpy(buffer + outputOffset, first, copySize);
+        XMemcpy(buffer + outputOffset, first, copySize);
         outputOffset += copySize;
         if (blockIndex == UINT32_MAX && outputOffset < outputSize) goto cleanup;
         blockIndex++;
     }
-    memset(first, 0, sizeof(first));
-    memset(next, 0, sizeof(next));
-    memset(message, 0, (size_t)salt.m_size + sizeof(saltCounter));
+    XMemset(first, 0, sizeof(first));
+    XMemset(next, 0, sizeof(next));
+    XMemset(message, 0, (size_t)salt.m_size + sizeof(saltCounter));
     xcryptographic_hash_free(message);
     {
         XByteArrayView result = { (const uint8_t*)buffer, (int64_t)outputSize };
         return result;
     }
 cleanup:
-    memset(first, 0, sizeof(first));
-    memset(next, 0, sizeof(next));
+    XMemset(first, 0, sizeof(first));
+    XMemset(next, 0, sizeof(next));
     if (message) {
-        memset(message, 0, (size_t)salt.m_size + sizeof(saltCounter));
+        XMemset(message, 0, (size_t)salt.m_size + sizeof(saltCounter));
         xcryptographic_hash_free(message);
     }
     return empty;
@@ -3827,17 +3827,17 @@ XByteArrayView XCryptographic_tls12PrfInto(
     if (seedSize > SIZE_MAX - (size_t)hashLength) return empty;
     message = (uint8_t*)xcryptographic_hash_malloc(seedSize + (size_t)hashLength);
     if (!message) goto cleanup;
-    if (label.m_size != 0) memcpy(message, label.m_data, (size_t)label.m_size);
-    if (seed.m_size != 0) memcpy(message + (size_t)label.m_size, seed.m_data, (size_t)seed.m_size);
+    if (label.m_size != 0) XMemcpy(message, label.m_data, (size_t)label.m_size);
+    if (seed.m_size != 0) XMemcpy(message + (size_t)label.m_size, seed.m_data, (size_t)seed.m_size);
     if (!XCryptographicHash_hmacInto((char*)a, sizeof(a),
                                      (const char*)secret.m_data, (size_t)secret.m_size,
                                      (const char*)message, seedSize, hashAlgorithm).m_data)
         goto cleanup;
     while (outputOffset < outputSize) {
         size_t copySize;
-        memcpy(message, a, (size_t)hashLength);
-        if (label.m_size != 0) memcpy(message + (size_t)hashLength, label.m_data, (size_t)label.m_size);
-        if (seed.m_size != 0) memcpy(message + (size_t)hashLength + (size_t)label.m_size,
+        XMemcpy(message, a, (size_t)hashLength);
+        if (label.m_size != 0) XMemcpy(message + (size_t)hashLength, label.m_data, (size_t)label.m_size);
+        if (seed.m_size != 0) XMemcpy(message + (size_t)hashLength + (size_t)label.m_size,
                                      seed.m_data, (size_t)seed.m_size);
         messageSize = (size_t)hashLength + seedSize;
         if (!XCryptographicHash_hmacInto((char*)outputBlock, sizeof(outputBlock),
@@ -3846,7 +3846,7 @@ XByteArrayView XCryptographic_tls12PrfInto(
             goto cleanup;
         copySize = outputSize - outputOffset;
         if (copySize > (size_t)hashLength) copySize = (size_t)hashLength;
-        memcpy(buffer + outputOffset, outputBlock, copySize);
+        XMemcpy(buffer + outputOffset, outputBlock, copySize);
         outputOffset += copySize;
         if (outputOffset < outputSize) {
             if (!XCryptographicHash_hmacInto((char*)nextA, sizeof(nextA),
@@ -3854,21 +3854,21 @@ XByteArrayView XCryptographic_tls12PrfInto(
                                              (const char*)a, (size_t)hashLength,
                                              hashAlgorithm).m_data)
                 goto cleanup;
-            memcpy(a, nextA, (size_t)hashLength);
+            XMemcpy(a, nextA, (size_t)hashLength);
         }
     }
-    memset(a, 0, sizeof(a));
-    memset(nextA, 0, sizeof(nextA));
-    memset(outputBlock, 0, sizeof(outputBlock));
-    memset(message, 0, seedSize + (size_t)hashLength);
+    XMemset(a, 0, sizeof(a));
+    XMemset(nextA, 0, sizeof(nextA));
+    XMemset(outputBlock, 0, sizeof(outputBlock));
+    XMemset(message, 0, seedSize + (size_t)hashLength);
     xcryptographic_hash_free(message);
     return XByteArrayView_create_data((const uint8_t*)buffer, (int64_t)outputSize);
 cleanup:
-    memset(a, 0, sizeof(a));
-    memset(nextA, 0, sizeof(nextA));
-    memset(outputBlock, 0, sizeof(outputBlock));
+    XMemset(a, 0, sizeof(a));
+    XMemset(nextA, 0, sizeof(nextA));
+    XMemset(outputBlock, 0, sizeof(outputBlock));
     if (message) {
-        memset(message, 0, seedSize + (size_t)hashLength);
+        XMemset(message, 0, seedSize + (size_t)hashLength);
         xcryptographic_hash_free(message);
     }
     return empty;
@@ -3908,22 +3908,22 @@ XByteArrayView XCryptographic_tls12PskToMsInto(
     if (otherSecret.m_size > 0) {
         pms[offset++] = (uint8_t)((size_t)otherSecret.m_size >> 8);
         pms[offset++] = (uint8_t)(size_t)otherSecret.m_size;
-        memcpy(pms + offset, otherSecret.m_data, (size_t)otherSecret.m_size);
+        XMemcpy(pms + offset, otherSecret.m_data, (size_t)otherSecret.m_size);
         offset += (size_t)otherSecret.m_size;
     } else {
         pms[offset++] = (uint8_t)((size_t)psk.m_size >> 8);
         pms[offset++] = (uint8_t)(size_t)psk.m_size;
-        memset(pms + offset, 0, (size_t)psk.m_size);
+        XMemset(pms + offset, 0, (size_t)psk.m_size);
         offset += (size_t)psk.m_size;
     }
     pms[offset++] = (uint8_t)((size_t)psk.m_size >> 8);
     pms[offset++] = (uint8_t)(size_t)psk.m_size;
-    memcpy(pms + offset, psk.m_data, (size_t)psk.m_size);
+    XMemcpy(pms + offset, psk.m_data, (size_t)psk.m_size);
     offset += (size_t)psk.m_size;
     result = XCryptographic_tls12PrfInto(
         XByteArrayView_create_data(pms, (int64_t)offset), label, seed, hashAlgorithm,
         outputSize, buffer, bufferSize);
-    memset(pms, 0, pmsSize);
+    XMemset(pms, 0, pmsSize);
     xcryptographic_hash_free(pms);
     return result;
 }
@@ -3950,7 +3950,7 @@ XByteArrayView XCryptographic_pbkdf2AesCmacPrf128Into(
     message = (uint8_t*)xcryptographic_hash_malloc(
         (size_t)salt.m_size + sizeof(saltCounter));
     if (!message) goto cleanup;
-    if (salt.m_size != 0) memcpy(message, salt.m_data, (size_t)salt.m_size);
+    if (salt.m_size != 0) XMemcpy(message, salt.m_data, (size_t)salt.m_size);
     while (outputOffset < outputSize) {
         uint32_t iteration;
         size_t copySize;
@@ -3959,12 +3959,12 @@ XByteArrayView XCryptographic_pbkdf2AesCmacPrf128Into(
         saltCounter[1] = (uint8_t)(blockIndex >> 16);
         saltCounter[2] = (uint8_t)(blockIndex >> 8);
         saltCounter[3] = (uint8_t)blockIndex;
-        memcpy(message + (size_t)salt.m_size, saltCounter, sizeof(saltCounter));
+        XMemcpy(message + (size_t)salt.m_size, saltCounter, sizeof(saltCounter));
         if (!XCryptographic_aesCmacInto(password,
                                         XByteArrayView_create_data(message, (int64_t)((size_t)salt.m_size + sizeof(saltCounter))),
                                         (char*)blockU, sizeof(blockU)).m_data)
             goto cleanup;
-        memcpy(acc, blockU, sizeof(acc));
+        XMemcpy(acc, blockU, sizeof(acc));
         for (iteration = 1; iteration < iterations; ++iteration) {
             if (!XCryptographic_aesCmacInto(password,
                                             XByteArrayView_create_data(blockU, sizeof(blockU)),
@@ -3977,25 +3977,25 @@ XByteArrayView XCryptographic_pbkdf2AesCmacPrf128Into(
         }
         copySize = outputSize - outputOffset;
         if (copySize > sizeof(acc)) copySize = sizeof(acc);
-        memcpy(buffer + outputOffset, acc, copySize);
-        memset(acc, 0, sizeof(acc));
+        XMemcpy(buffer + outputOffset, acc, copySize);
+        XMemset(acc, 0, sizeof(acc));
         outputOffset += copySize;
         if (blockIndex++ == UINT32_MAX) goto cleanup;
     }
-    memset(blockU, 0, sizeof(blockU));
-    memset(nextU, 0, sizeof(nextU));
-    memset(message, 0, (size_t)salt.m_size + sizeof(saltCounter));
+    XMemset(blockU, 0, sizeof(blockU));
+    XMemset(nextU, 0, sizeof(nextU));
+    XMemset(message, 0, (size_t)salt.m_size + sizeof(saltCounter));
     xcryptographic_hash_free(message);
     {
         XByteArrayView result = { (const uint8_t*)buffer, (int64_t)outputSize };
         return result;
     }
 cleanup:
-    memset(blockU, 0, sizeof(blockU));
-    memset(nextU, 0, sizeof(nextU));
-    memset(acc, 0, sizeof(acc));
+    XMemset(blockU, 0, sizeof(blockU));
+    XMemset(nextU, 0, sizeof(nextU));
+    XMemset(acc, 0, sizeof(acc));
     if (message) {
-        memset(message, 0, (size_t)salt.m_size + sizeof(saltCounter));
+        XMemset(message, 0, (size_t)salt.m_size + sizeof(saltCounter));
         xcryptographic_hash_free(message);
     }
     return empty;
@@ -4007,13 +4007,13 @@ typedef struct XCryptographic_Bn {
 
 static void xcryptographic_bn_zero(XCryptographic_Bn* a)
 {
-    memset(a, 0, sizeof(*a));
+    XMemset(a, 0, sizeof(*a));
 }
 
 static void xcryptographic_bn_copy(XCryptographic_Bn* dst,
                                         const XCryptographic_Bn* src)
 {
-    memcpy(dst, src, sizeof(*dst));
+    XMemcpy(dst, src, sizeof(*dst));
 }
 
 static int xcryptographic_bn_cmp(const XCryptographic_Bn* a,
@@ -4224,7 +4224,7 @@ typedef struct XCryptographic_Bn384 {
 
 static void xcryptographic_bn384_zero(XCryptographic_Bn384* a)
 {
-    memset(a, 0, sizeof(*a));
+    XMemset(a, 0, sizeof(*a));
 }
 
 static int xcryptographic_bn384_cmp(const XCryptographic_Bn384* a,
@@ -4406,7 +4406,7 @@ typedef struct XCryptographic_Bn521 {
 
 static void xcryptographic_bn521_zero(XCryptographic_Bn521* a)
 {
-    memset(a, 0, sizeof(*a));
+    XMemset(a, 0, sizeof(*a));
 }
 
 static int xcryptographic_bn521_cmp(const XCryptographic_Bn521* a,
@@ -4899,7 +4899,7 @@ static void xcryptographic_p521_order(XCryptographic_Bn521* out)
 
 static void xcryptographic_p256_point_infinity(XCryptographic_EcPoint* point)
 {
-    memset(point, 0, sizeof(*point));
+    XMemset(point, 0, sizeof(*point));
     point->infinity = true;
 }
 
@@ -4935,7 +4935,7 @@ static void xcryptographic_brainpool_p256r1_point_base(XCryptographic_EcPoint* p
 
 static void xcryptographic_p384_point_infinity(XCryptographic_EcPoint384* point)
 {
-    memset(point, 0, sizeof(*point));
+    XMemset(point, 0, sizeof(*point));
     point->infinity = true;
 }
 
@@ -4949,7 +4949,7 @@ static void xcryptographic_p384_point_base(XCryptographic_EcPoint384* point)
 }
 
 static void xcryptographic_brainpool_p384r1_point_infinity(XCryptographic_EcPointBrainpool384* point)
-{ memset(point, 0, sizeof(*point)); point->infinity = true; }
+{ XMemset(point, 0, sizeof(*point)); point->infinity = true; }
 static void xcryptographic_brainpool_p384r1_point_base(XCryptographic_EcPointBrainpool384* point)
 {
     xcryptographic_bn384_const(&point->x, xcryptographic_brainpool_p384r1_gx_bytes);
@@ -4958,7 +4958,7 @@ static void xcryptographic_brainpool_p384r1_point_base(XCryptographic_EcPointBra
 }
 
 static void xcryptographic_brainpool_p512r1_point_infinity(XCryptographic_EcPointBrainpool512* point)
-{ memset(point, 0, sizeof(*point)); point->infinity = true; }
+{ XMemset(point, 0, sizeof(*point)); point->infinity = true; }
 
 static void xcryptographic_brainpool_p512r1_point_base(XCryptographic_EcPointBrainpool512* point)
 {
@@ -4971,7 +4971,7 @@ static void xcryptographic_brainpool_p512r1_point_base(XCryptographic_EcPointBra
 
 static void xcryptographic_p521_point_infinity(XCryptographic_EcPoint521* point)
 {
-    memset(point, 0, sizeof(*point));
+    XMemset(point, 0, sizeof(*point));
     point->infinity = true;
 }
 
@@ -6152,11 +6152,11 @@ static bool xcryptographic_x25519(const uint8_t scalarBytes[32],
     size_t i;
     uint32_t swap = 0;
     xcryptographic_x25519_prime(&prime);
-    memcpy(scalar, scalarBytes, 32);
+    XMemcpy(scalar, scalarBytes, 32);
     scalar[0] &= 248;
     scalar[31] &= 127;
     scalar[31] |= 64;
-    memcpy(uBytes, publicBytes, 32);
+    XMemcpy(uBytes, publicBytes, 32);
     uBytes[31] &= 127;
     xcryptographic_bn_from_le(&x1, uBytes);
     if (xcryptographic_bn_cmp(&x1, &prime) >= 0) {
@@ -6240,8 +6240,8 @@ static bool xcryptographic_x448(const uint8_t scalarBytes[56],const uint8_t publ
 {
     XCryptographic_Bn521 prime,a24,x1,x2,z2,x3,z3,a,aa,b,bb,e,c,d,da,db,t0,t1,inv;
     uint8_t scalar[56],uBytes[56]; size_t i; uint32_t swap=0;
-    xcryptographic_x448_prime(&prime); memcpy(scalar,scalarBytes,56); scalar[0]&=252; scalar[55]|=128;
-    memcpy(uBytes,publicBytes,56); xcryptographic_bn521_from_le56(&x1,uBytes);
+    xcryptographic_x448_prime(&prime); XMemcpy(scalar,scalarBytes,56); scalar[0]&=252; scalar[55]|=128;
+    XMemcpy(uBytes,publicBytes,56); xcryptographic_bn521_from_le56(&x1,uBytes);
     if(xcryptographic_bn521_cmp(&x1,&prime)>=0) xcryptographic_bn521_sub_raw(&x1,&x1,&prime);
     xcryptographic_bn521_zero(&x2);x2.d[0]=1; xcryptographic_bn521_zero(&z2); x3=x1; xcryptographic_bn521_zero(&z3);z3.d[0]=1;
     xcryptographic_bn521_zero(&a24);a24.d[0]=39081;
@@ -6513,7 +6513,7 @@ static bool xcryptographic_ecjpake_hash(const XCryptographic_EcPoint *base,
         affine = *points[i];
         if (!xcryptographic_p256_to_affine(&affine) ||
             (size_t)(end - position) < 69) {
-            memset(encoded, 0, sizeof(encoded));
+            XMemset(encoded, 0, sizeof(encoded));
             return false;
         }
         position[0] = 0;
@@ -6529,18 +6529,18 @@ static bool xcryptographic_ecjpake_hash(const XCryptographic_EcPoint *base,
     position[2] = 0;
     position[3] = (uint8_t)id_size;
     position += 4;
-    memcpy(position, identifier, id_size);
+    XMemcpy(position, identifier, id_size);
     position += id_size;
     if (!XCryptographicHash_hashInto((char *)digest, sizeof(digest),
                                      (const char *)encoded,
                                      (size_t)(position - encoded),
                                      XCryptographicHash_Sha256).m_data) {
-        memset(encoded, 0, sizeof(encoded));
+        XMemset(encoded, 0, sizeof(encoded));
         return false;
     }
     xcryptographic_ecjpake_mod_from_bytes(result, digest, sizeof(digest));
-    memset(digest, 0, sizeof(digest));
-    memset(encoded, 0, sizeof(encoded));
+    XMemset(digest, 0, sizeof(digest));
+    XMemset(encoded, 0, sizeof(encoded));
     return true;
 }
 
@@ -6572,14 +6572,14 @@ static bool xcryptographic_ecjpake_write_zkp(const XCryptographic_EcPoint *base,
     while (scalar_size > 1 && scalar[32 - scalar_size] == 0) --scalar_size;
     if (end < *position || (size_t)(end - *position) < scalar_size + 1) goto cleanup;
     *(*position)++ = (uint8_t)scalar_size;
-    memcpy(*position, scalar + 32 - scalar_size, scalar_size);
+    XMemcpy(*position, scalar + 32 - scalar_size, scalar_size);
     *position += scalar_size;
-    memset(random, 0, sizeof(random));
-    memset(scalar, 0, sizeof(scalar));
+    XMemset(random, 0, sizeof(random));
+    XMemset(scalar, 0, sizeof(scalar));
     return true;
 cleanup:
-    memset(random, 0, sizeof(random));
-    memset(scalar, 0, sizeof(scalar));
+    XMemset(random, 0, sizeof(random));
+    XMemset(scalar, 0, sizeof(scalar));
     return false;
 }
 
@@ -6601,11 +6601,11 @@ static bool xcryptographic_ecjpake_read_zkp(const XCryptographic_EcPoint *base,
     scalar_size = *(*position)++;
     if (scalar_size == 0 || scalar_size > 32 || (size_t)(end - *position) < scalar_size)
         return false;
-    memcpy(scalar + 32 - scalar_size, *position, scalar_size);
+    XMemcpy(scalar + 32 - scalar_size, *position, scalar_size);
     *position += scalar_size;
     xcryptographic_p256_order(&order);
     xcryptographic_bn_from_be(&r, scalar);
-    memset(scalar, 0, sizeof(scalar));
+    XMemset(scalar, 0, sizeof(scalar));
     if (xcryptographic_bn_cmp(&r, &order) >= 0 ||
         !xcryptographic_ecjpake_hash(base, &proof_public, public_key, identifier, &h))
         return false;
@@ -6626,7 +6626,7 @@ static bool xcryptographic_ecjpake_write_key_pair(const XCryptographic_EcPoint *
     uint8_t random[32];
     if (!xcryptographic_random_scalar(random)) return false;
     xcryptographic_bn_from_be(private_key, random);
-    memset(random, 0, sizeof(random));
+    XMemset(random, 0, sizeof(random));
     xcryptographic_p256_scalar_mul(public_key, base, private_key);
     if (!xcryptographic_ecjpake_write_tls_point(public_key, position, end) ||
         !xcryptographic_ecjpake_write_zkp(base, private_key, public_key,
@@ -6645,12 +6645,12 @@ XCryptographic_EcjPakeContext* XCryptographic_ecjPakeCreate(
         return NULL;
     context = (XCryptographic_EcjPakeContext *)XMalloc_System(sizeof(*context));
     if (!context) return NULL;
-    memset(context, 0, sizeof(*context));
+    XMemset(context, 0, sizeof(*context));
     context->role = role;
     xcryptographic_ecjpake_mod_from_bytes(&context->secret, password.m_data,
                                           (size_t)password.m_size);
     if (xcryptographic_bn_is_zero(&context->secret)) {
-        memset(context, 0, sizeof(*context));
+        XMemset(context, 0, sizeof(*context));
         XFree_System(context);
         return NULL;
     }
@@ -6660,7 +6660,7 @@ XCryptographic_EcjPakeContext* XCryptographic_ecjPakeCreate(
 void XCryptographic_ecjPakeDestroy(XCryptographic_EcjPakeContext *context)
 {
     if (context) {
-        memset(context, 0, sizeof(*context));
+        XMemset(context, 0, sizeof(*context));
         XFree_System(context);
     }
 }
@@ -6808,7 +6808,7 @@ bool XCryptographic_ecdhGenerateKey(XCryptographic_EcdhAlgorithm algorithm,
     XCryptographic_EcPoint base, publicPoint;
     uint8_t baseU[32] = { 9 };
     if (!result) return false;
-    memset(result, 0, sizeof(*result));
+    XMemset(result, 0, sizeof(*result));
     if (algorithm == XCryptographic_EcdhAlgorithm_X25519) {
         if (!XCRYPTOGRAPHIC_X25519_ON ||
             !xcryptographic_random(result->privateKey, 32) ||
@@ -6925,11 +6925,11 @@ bool XCryptographic_ecdhImportPrivateKey(XCryptographic_EcdhAlgorithm algorithm,
     XCryptographic_EcPoint base, publicPoint;
 
     if (!result || privateKey.m_size < 0 || !privateKey.m_data) return false;
-    memset(result, 0, sizeof(*result));
+    XMemset(result, 0, sizeof(*result));
     if (algorithm == XCryptographic_EcdhAlgorithm_X25519) {
         uint8_t baseU[32] = { 9 };
         if (privateKey.m_size != 32 || !XCRYPTOGRAPHIC_X25519_ON) return false;
-        memcpy(result->privateKey, privateKey.m_data, 32);
+        XMemcpy(result->privateKey, privateKey.m_data, 32);
         if (!xcryptographic_x25519(result->privateKey, baseU, result->publicKey)) return false;
         result->type = XCryptographic_KeyType_X25519;
         result->publicKeyLen = 32;
@@ -6938,7 +6938,7 @@ bool XCryptographic_ecdhImportPrivateKey(XCryptographic_EcdhAlgorithm algorithm,
     if (algorithm == XCryptographic_EcdhAlgorithm_X448) {
         uint8_t baseU[56] = { 5 };
         if (privateKey.m_size!=56 || !XCRYPTOGRAPHIC_X448_ON) return false;
-        memcpy(result->privateKey,privateKey.m_data,56);
+        XMemcpy(result->privateKey,privateKey.m_data,56);
         if (!xcryptographic_x448(result->privateKey,baseU,result->publicKey)) return false;
         result->type=XCryptographic_KeyType_X448; result->publicKeyLen=56; return true;
     }
@@ -6946,7 +6946,7 @@ bool XCryptographic_ecdhImportPrivateKey(XCryptographic_EcdhAlgorithm algorithm,
         XCryptographic_Bn384 scalar;
         XCryptographic_EcPoint384 base384, publicPoint384;
         if (privateKey.m_size != 48 || !XCRYPTOGRAPHIC_ECC_SECP384R1_ON) return false;
-        memcpy(result->privateKey, privateKey.m_data, 48);
+        XMemcpy(result->privateKey, privateKey.m_data, 48);
         if (!xcryptographic_p384_scalar_valid(result->privateKey)) return false;
         xcryptographic_p384_point_base(&base384);
         xcryptographic_bn384_from_be(&scalar, result->privateKey);
@@ -6961,7 +6961,7 @@ bool XCryptographic_ecdhImportPrivateKey(XCryptographic_EcdhAlgorithm algorithm,
         XCryptographic_Bn521 scalar;
         XCryptographic_EcPoint521 base521, publicPoint521;
         if (privateKey.m_size != 66 || !XCRYPTOGRAPHIC_ECC_SECP521R1_ON) return false;
-        memcpy(result->privateKey, privateKey.m_data, 66);
+        XMemcpy(result->privateKey, privateKey.m_data, 66);
         if (!xcryptographic_p521_scalar_valid(result->privateKey)) return false;
         xcryptographic_p521_point_base(&base521);
         xcryptographic_bn521_from_be(&scalar, result->privateKey);
@@ -6975,7 +6975,7 @@ bool XCryptographic_ecdhImportPrivateKey(XCryptographic_EcdhAlgorithm algorithm,
     if (algorithm == XCryptographic_EcdhAlgorithm_BrainpoolP384r1) {
         XCryptographic_Bn384 scalar; XCryptographic_EcPointBrainpool384 base, publicPoint;
         if (privateKey.m_size != 48 || !XCRYPTOGRAPHIC_ECC_BRAINPOOL_P384R1_ON) return false;
-        memcpy(result->privateKey,privateKey.m_data,48);
+        XMemcpy(result->privateKey,privateKey.m_data,48);
         if (!xcryptographic_brainpool_p384r1_scalar_valid(result->privateKey)) return false;
         xcryptographic_brainpool_p384r1_point_base(&base); xcryptographic_bn384_from_be(&scalar,result->privateKey);
         xcryptographic_brainpool_p384r1_scalar_mul(&publicPoint,&base,&scalar);
@@ -6987,7 +6987,7 @@ bool XCryptographic_ecdhImportPrivateKey(XCryptographic_EcdhAlgorithm algorithm,
         XCryptographic_Bn521 scalar;
         XCryptographic_EcPointBrainpool512 base, publicPoint;
         if (privateKey.m_size != 64 || !XCRYPTOGRAPHIC_ECC_BRAINPOOL_P512R1_ON) return false;
-        memcpy(result->privateKey, privateKey.m_data, 64);
+        XMemcpy(result->privateKey, privateKey.m_data, 64);
         if (!xcryptographic_brainpool_p512r1_scalar_valid(result->privateKey)) return false;
         xcryptographic_brainpool_p512r1_point_base(&base);
         xcryptographic_bn521_from_be64(&scalar, result->privateKey);
@@ -7000,7 +7000,7 @@ bool XCryptographic_ecdhImportPrivateKey(XCryptographic_EcdhAlgorithm algorithm,
     }
     if (algorithm == XCryptographic_EcdhAlgorithm_Secp256k1) {
         if (privateKey.m_size != 32 || !XCRYPTOGRAPHIC_ECC_SECP256K1_ON) return false;
-        memcpy(result->privateKey, privateKey.m_data, 32);
+        XMemcpy(result->privateKey, privateKey.m_data, 32);
         if (!xcryptographic_secp256k1_scalar_valid(result->privateKey)) return false;
         xcryptographic_bn_from_be(&scalar, result->privateKey);
         xcryptographic_secp256k1_point_base(&base);
@@ -7014,7 +7014,7 @@ bool XCryptographic_ecdhImportPrivateKey(XCryptographic_EcdhAlgorithm algorithm,
     if (algorithm == XCryptographic_EcdhAlgorithm_BrainpoolP256r1) {
         if (privateKey.m_size != 32 || !XCRYPTOGRAPHIC_ECC_BRAINPOOL_P256R1_ON)
             return false;
-        memcpy(result->privateKey, privateKey.m_data, 32);
+        XMemcpy(result->privateKey, privateKey.m_data, 32);
         if (!xcryptographic_brainpool_p256r1_scalar_valid(result->privateKey)) return false;
         xcryptographic_bn_from_be(&scalar, result->privateKey);
         xcryptographic_brainpool_p256r1_point_base(&base);
@@ -7027,7 +7027,7 @@ bool XCryptographic_ecdhImportPrivateKey(XCryptographic_EcdhAlgorithm algorithm,
     }
     if (algorithm != XCryptographic_EcdhAlgorithm_NistP256 ||
         privateKey.m_size != 32 || !XCRYPTOGRAPHIC_ECDH_NISTP256_ON) return false;
-    memcpy(result->privateKey, privateKey.m_data, 32);
+    XMemcpy(result->privateKey, privateKey.m_data, 32);
     xcryptographic_bn_from_be(&scalar, result->privateKey);
     if (!xcryptographic_scalar_valid(result->privateKey)) return false;
     xcryptographic_p256_point_base(&base);
@@ -7046,15 +7046,15 @@ bool XCryptographic_ecdhImportPublicKey(XCryptographic_EcdhAlgorithm algorithm,
     if (!result || publicKey.m_size < 0 || !publicKey.m_data) return false;
     if (algorithm == XCryptographic_EcdhAlgorithm_X25519) {
         if (publicKey.m_size != 32 || !XCRYPTOGRAPHIC_X25519_ON) return false;
-        memset(result, 0, sizeof(*result));
-        memcpy(result->publicKey, publicKey.m_data, 32);
+        XMemset(result, 0, sizeof(*result));
+        XMemcpy(result->publicKey, publicKey.m_data, 32);
         result->publicKeyLen = 32;
         result->type = XCryptographic_KeyType_X25519;
         return true;
     }
     if (algorithm == XCryptographic_EcdhAlgorithm_X448) {
         if (publicKey.m_size!=56 || !XCRYPTOGRAPHIC_X448_ON) return false;
-        memset(result,0,sizeof(*result));memcpy(result->publicKey,publicKey.m_data,56);
+        XMemset(result,0,sizeof(*result));XMemcpy(result->publicKey,publicKey.m_data,56);
         result->publicKeyLen=56;result->type=XCryptographic_KeyType_X448;return true;
     }
     if (algorithm == XCryptographic_EcdhAlgorithm_NistP384 &&
@@ -7063,8 +7063,8 @@ bool XCryptographic_ecdhImportPublicKey(XCryptographic_EcdhAlgorithm algorithm,
         if (!xcryptographic_p384_parse(publicKey.m_data, (size_t)publicKey.m_size, &point)) {
             return false;
         }
-        memset(result, 0, sizeof(*result));
-        memcpy(result->publicKey, publicKey.m_data, 97);
+        XMemset(result, 0, sizeof(*result));
+        XMemcpy(result->publicKey, publicKey.m_data, 97);
         result->publicKeyLen = 97;
         result->type = XCryptographic_KeyType_EcdhNistP384;
         return true;
@@ -7074,8 +7074,8 @@ bool XCryptographic_ecdhImportPublicKey(XCryptographic_EcdhAlgorithm algorithm,
         XCryptographic_EcPoint521 point;
         if (!xcryptographic_p521_parse(publicKey.m_data, (size_t)publicKey.m_size, &point))
             return false;
-        memset(result, 0, sizeof(*result));
-        memcpy(result->publicKey, publicKey.m_data, 133);
+        XMemset(result, 0, sizeof(*result));
+        XMemcpy(result->publicKey, publicKey.m_data, 133);
         result->publicKeyLen = 133;
         result->type = XCryptographic_KeyType_EcdhNistP521;
         return true;
@@ -7084,7 +7084,7 @@ bool XCryptographic_ecdhImportPublicKey(XCryptographic_EcdhAlgorithm algorithm,
         publicKey.m_size == 97 && XCRYPTOGRAPHIC_ECC_BRAINPOOL_P384R1_ON) {
         XCryptographic_EcPointBrainpool384 point;
         if (!xcryptographic_brainpool_p384r1_parse(publicKey.m_data,(size_t)publicKey.m_size,&point)) return false;
-        memset(result,0,sizeof(*result)); memcpy(result->publicKey,publicKey.m_data,97);
+        XMemset(result,0,sizeof(*result)); XMemcpy(result->publicKey,publicKey.m_data,97);
         result->publicKeyLen=97; result->type=XCryptographic_KeyType_EcdhBrainpoolP384r1; return true;
     }
     if (algorithm == XCryptographic_EcdhAlgorithm_BrainpoolP512r1 &&
@@ -7092,8 +7092,8 @@ bool XCryptographic_ecdhImportPublicKey(XCryptographic_EcdhAlgorithm algorithm,
         XCryptographic_EcPointBrainpool512 point;
         if (!xcryptographic_brainpool_p512r1_parse(
                 publicKey.m_data, (size_t)publicKey.m_size, &point)) return false;
-        memset(result, 0, sizeof(*result));
-        memcpy(result->publicKey, publicKey.m_data, 129);
+        XMemset(result, 0, sizeof(*result));
+        XMemcpy(result->publicKey, publicKey.m_data, 129);
         result->publicKeyLen = 129;
         result->type = XCryptographic_KeyType_EcdhBrainpoolP512r1;
         return true;
@@ -7104,8 +7104,8 @@ bool XCryptographic_ecdhImportPublicKey(XCryptographic_EcdhAlgorithm algorithm,
         if (!xcryptographic_p256_parse(publicKey.m_data, (size_t)publicKey.m_size, &point)) {
             return false;
         }
-        memset(result, 0, sizeof(*result));
-        memcpy(result->publicKey, publicKey.m_data, 65);
+        XMemset(result, 0, sizeof(*result));
+        XMemcpy(result->publicKey, publicKey.m_data, 65);
         result->publicKeyLen = 65;
         result->type = XCryptographic_KeyType_EcdhNistP256;
         return true;
@@ -7115,8 +7115,8 @@ bool XCryptographic_ecdhImportPublicKey(XCryptographic_EcdhAlgorithm algorithm,
         XCryptographic_EcPoint point;
         if (!xcryptographic_secp256k1_parse(publicKey.m_data,
                                              (size_t)publicKey.m_size, &point)) return false;
-        memset(result, 0, sizeof(*result));
-        memcpy(result->publicKey, publicKey.m_data, 65);
+        XMemset(result, 0, sizeof(*result));
+        XMemcpy(result->publicKey, publicKey.m_data, 65);
         result->publicKeyLen = 65;
         result->type = XCryptographic_KeyType_EcdhSecp256k1;
         return true;
@@ -7126,8 +7126,8 @@ bool XCryptographic_ecdhImportPublicKey(XCryptographic_EcdhAlgorithm algorithm,
         XCryptographic_EcPoint point;
         if (!xcryptographic_brainpool_p256r1_parse(publicKey.m_data,
                                                     (size_t)publicKey.m_size, &point)) return false;
-        memset(result, 0, sizeof(*result));
-        memcpy(result->publicKey, publicKey.m_data, 65);
+        XMemset(result, 0, sizeof(*result));
+        XMemcpy(result->publicKey, publicKey.m_data, 65);
         result->publicKeyLen = 65;
         result->type = XCryptographic_KeyType_EcdhBrainpoolP256r1;
         return true;
@@ -7141,7 +7141,7 @@ static bool xcryptographic_export_public_key(XCryptographic_Key key,
 {
     if (!output || !outputLen || key.publicKeyLen == 0 ||
         key.publicKeyLen > outputCap) return false;
-    memcpy(output, key.publicKey, key.publicKeyLen);
+    XMemcpy(output, key.publicKey, key.publicKeyLen);
     *outputLen = key.publicKeyLen;
     return true;
 }
@@ -7254,8 +7254,8 @@ static bool xcryptographic_ecdsa_p256_import_private_key(
     XCryptographic_Bn scalar;
     if (!XCRYPTOGRAPHIC_ECDSA_NISTP256_ON || !key || !result || keyLen != 32 ||
         !xcryptographic_scalar_valid((const uint8_t*)key)) return false;
-    memset(result, 0, sizeof(*result));
-    memcpy(result->privateKey, key, 32);
+    XMemset(result, 0, sizeof(*result));
+    XMemcpy(result->privateKey, key, 32);
     xcryptographic_p256_point_base(&base);
     xcryptographic_bn_from_be(&scalar, result->privateKey);
     xcryptographic_p256_scalar_mul(&point, &base, &scalar);
@@ -7272,8 +7272,8 @@ static bool xcryptographic_ecdsa_p256_import_public_key(
     XCryptographic_EcPoint point;
     if (!XCRYPTOGRAPHIC_ECDSA_NISTP256_ON || !result ||
         !xcryptographic_p256_parse((const uint8_t*)key, keyLen, &point)) return false;
-    memset(result, 0, sizeof(*result));
-    memcpy(result->publicKey, key, keyLen);
+    XMemset(result, 0, sizeof(*result));
+    XMemcpy(result->publicKey, key, keyLen);
     result->publicKeyLen = keyLen;
     result->type = XCryptographic_KeyType_EcdsaNistP256Public;
     return true;
@@ -7286,7 +7286,7 @@ static void xcryptographic_scalar_from_hash(XCryptographic_Bn* out,
     uint8_t bytes[32] = { 0 };
     XCryptographic_Bn temp;
     if (hashLen > 32) hashLen = 32;
-    memcpy(bytes + 32 - hashLen, hash, hashLen);
+    XMemcpy(bytes + 32 - hashLen, hash, hashLen);
     xcryptographic_bn_from_be(&temp, bytes);
     if (xcryptographic_bn_cmp(&temp, order) >= 0)
         xcryptographic_bn_sub_raw(&temp, &temp, order);
@@ -7302,20 +7302,20 @@ static bool xcryptographic_rfc6979_k(
     XCryptographic_Bn kbn, hbn;
     if (!kOut || !key || !hash || !order) return false;
     if (key->type != privateType) return false;
-    memset(V, 0x01, sizeof(V));
-    memset(K, 0x00, sizeof(K));
-    memcpy(x, key->privateKey, 32);
+    XMemset(V, 0x01, sizeof(V));
+    XMemset(K, 0x00, sizeof(K));
+    XMemcpy(x, key->privateKey, 32);
     /* bits2octets(h1)：先 bits2int 再取模 n，输出 32 字节。 */
-    memset(h, 0, sizeof(h));
+    XMemset(h, 0, sizeof(h));
     if (hashLen > 32) hashLen = 32;
-    memcpy(h + 32 - hashLen, hash, hashLen);
+    XMemcpy(h + 32 - hashLen, hash, hashLen);
     xcryptographic_bn_from_be(&hbn, h);
     if (xcryptographic_bn_cmp(&hbn, order) >= 0)
         xcryptographic_bn_sub_raw(&hbn, &hbn, order);
     xcryptographic_bn_to_be(&hbn, h);
     /* K = HMAC_K(V || 0x00 || int2octets(x) || bits2octets(h1)) */
-    memcpy(buf, V, 32); buf[32] = 0x00;
-    memcpy(buf + 33, x, 32); memcpy(buf + 65, h, 32);
+    XMemcpy(buf, V, 32); buf[32] = 0x00;
+    XMemcpy(buf + 33, x, 32); XMemcpy(buf + 65, h, 32);
     if (!XCryptographicHash_hmacInto((char*)K, sizeof(K), (const char*)K, 32,
                                      (const char*)buf, 97, XCryptographicHash_Sha256).m_data)
         return false;
@@ -7324,8 +7324,8 @@ static bool xcryptographic_rfc6979_k(
                                      (const char*)V, 32, XCryptographicHash_Sha256).m_data)
         return false;
     /* K = HMAC_K(V || 0x01 || int2octets(x) || bits2octets(h1)) */
-    memcpy(buf, V, 32); buf[32] = 0x01;
-    memcpy(buf + 33, x, 32); memcpy(buf + 65, h, 32);
+    XMemcpy(buf, V, 32); buf[32] = 0x01;
+    XMemcpy(buf + 33, x, 32); XMemcpy(buf + 65, h, 32);
     if (!XCryptographicHash_hmacInto((char*)K, sizeof(K), (const char*)K, 32,
                                      (const char*)buf, 97, XCryptographicHash_Sha256).m_data)
         return false;
@@ -7338,15 +7338,15 @@ static bool xcryptographic_rfc6979_k(
         if (!XCryptographicHash_hmacInto((char*)V, sizeof(V), (const char*)K, 32,
                                          (const char*)V, 32, XCryptographicHash_Sha256).m_data)
             return false;
-        memcpy(kOut, V, 32);
+        XMemcpy(kOut, V, 32);
         xcryptographic_bn_from_be(&kbn, kOut);
         if (!xcryptographic_bn_is_zero(&kbn) && xcryptographic_bn_cmp(&kbn, order) < 0) {
-            memset(V, 0, sizeof(V)); memset(K, 0, sizeof(K));
-            memset(x, 0, sizeof(x)); memset(h, 0, sizeof(h)); memset(buf, 0, sizeof(buf));
+            XMemset(V, 0, sizeof(V)); XMemset(K, 0, sizeof(K));
+            XMemset(x, 0, sizeof(x)); XMemset(h, 0, sizeof(h)); XMemset(buf, 0, sizeof(buf));
             return true;
         }
         /* K = HMAC_K(V || 0x00) */
-        memcpy(buf, V, 32); buf[32] = 0x00;
+        XMemcpy(buf, V, 32); buf[32] = 0x00;
         if (!XCryptographicHash_hmacInto((char*)K, sizeof(K), (const char*)K, 32,
                                          (const char*)buf, 33, XCryptographicHash_Sha256).m_data)
             return false;
@@ -7355,8 +7355,8 @@ static bool xcryptographic_rfc6979_k(
                                          (const char*)V, 32, XCryptographicHash_Sha256).m_data)
             return false;
     }
-    memset(V, 0, sizeof(V)); memset(K, 0, sizeof(K));
-    memset(x, 0, sizeof(x)); memset(h, 0, sizeof(h)); memset(buf, 0, sizeof(buf));
+    XMemset(V, 0, sizeof(V)); XMemset(K, 0, sizeof(K));
+    XMemset(x, 0, sizeof(x)); XMemset(h, 0, sizeof(h)); XMemset(buf, 0, sizeof(buf));
     return false;
 }
 
@@ -7473,8 +7473,8 @@ static bool xcryptographic_ecdsa_secp256k1_import_private_key(
     XCryptographic_Bn scalar;
     if (!XCRYPTOGRAPHIC_ECDSA_SECP256K1_ON || !key || !result || keyLen != 32 ||
         !xcryptographic_secp256k1_scalar_valid((const uint8_t*)key)) return false;
-    memset(result, 0, sizeof(*result));
-    memcpy(result->privateKey, key, 32);
+    XMemset(result, 0, sizeof(*result));
+    XMemcpy(result->privateKey, key, 32);
     xcryptographic_secp256k1_point_base(&base);
     xcryptographic_bn_from_be(&scalar, result->privateKey);
     xcryptographic_secp256k1_scalar_mul(&point, &base, &scalar);
@@ -7491,8 +7491,8 @@ static bool xcryptographic_ecdsa_secp256k1_import_public_key(
     XCryptographic_EcPoint point;
     if (!XCRYPTOGRAPHIC_ECDSA_SECP256K1_ON || !result ||
         !xcryptographic_secp256k1_parse((const uint8_t*)key, keyLen, &point)) return false;
-    memset(result, 0, sizeof(*result));
-    memcpy(result->publicKey, key, keyLen);
+    XMemset(result, 0, sizeof(*result));
+    XMemcpy(result->publicKey, key, keyLen);
     result->publicKeyLen = keyLen;
     result->type = XCryptographic_KeyType_EcdsaSecp256k1Public;
     return true;
@@ -7581,8 +7581,8 @@ static bool xcryptographic_ecdsa_brainpool_p256r1_import_private_key(
     XCryptographic_Bn scalar;
     if (!XCRYPTOGRAPHIC_ECDSA_BRAINPOOL_P256R1_ON || !key || !result || keyLen != 32 ||
         !xcryptographic_brainpool_p256r1_scalar_valid((const uint8_t*)key)) return false;
-    memset(result, 0, sizeof(*result));
-    memcpy(result->privateKey, key, 32);
+    XMemset(result, 0, sizeof(*result));
+    XMemcpy(result->privateKey, key, 32);
     xcryptographic_brainpool_p256r1_point_base(&base);
     xcryptographic_bn_from_be(&scalar, result->privateKey);
     xcryptographic_brainpool_p256r1_scalar_mul(&point, &base, &scalar);
@@ -7599,8 +7599,8 @@ static bool xcryptographic_ecdsa_brainpool_p256r1_import_public_key(
     XCryptographic_EcPoint point;
     if (!XCRYPTOGRAPHIC_ECDSA_BRAINPOOL_P256R1_ON || !result ||
         !xcryptographic_brainpool_p256r1_parse((const uint8_t*)key, keyLen, &point)) return false;
-    memset(result, 0, sizeof(*result));
-    memcpy(result->publicKey, key, keyLen);
+    XMemset(result, 0, sizeof(*result));
+    XMemcpy(result->publicKey, key, keyLen);
     result->publicKeyLen = keyLen;
     result->type = XCryptographic_KeyType_EcdsaBrainpoolP256r1Public;
     return true;
@@ -7689,7 +7689,7 @@ static void xcryptographic_p384_scalar_from_hash(XCryptographic_Bn384* out,
     uint8_t bytes[48] = { 0 };
     XCryptographic_Bn384 temp;
     if (hashLen > 48) hashLen = 48;
-    if (hashLen != 0) memcpy(bytes + 48 - hashLen, hash, hashLen);
+    if (hashLen != 0) XMemcpy(bytes + 48 - hashLen, hash, hashLen);
     xcryptographic_bn384_from_be(&temp, bytes);
     if (xcryptographic_bn384_cmp(&temp, order) >= 0)
         xcryptographic_bn384_sub_raw(&temp, &temp, order);
@@ -7707,26 +7707,26 @@ static bool xcryptographic_p384_rfc6979_k(uint8_t output[48],
     if (!output || !key || !hash || !order ||
         (key->type != XCryptographic_KeyType_EcdsaNistP384Private &&
          key->type != XCryptographic_KeyType_EcdsaBrainpoolP384r1Private)) return false;
-    memset(v, 0x01, sizeof(v));
-    memset(k, 0x00, sizeof(k));
-    memcpy(x, key->privateKey, sizeof(x));
-    memset(h, 0, sizeof(h));
+    XMemset(v, 0x01, sizeof(v));
+    XMemset(k, 0x00, sizeof(k));
+    XMemcpy(x, key->privateKey, sizeof(x));
+    XMemset(h, 0, sizeof(h));
     if (hashLen > sizeof(h)) hashLen = sizeof(h);
-    memcpy(h + sizeof(h) - hashLen, hash, hashLen);
+    XMemcpy(h + sizeof(h) - hashLen, hash, hashLen);
     xcryptographic_bn384_from_be(&hbn, h);
     if (xcryptographic_bn384_cmp(&hbn, order) >= 0)
         xcryptographic_bn384_sub_raw(&hbn, &hbn, order);
     xcryptographic_bn384_to_be(&hbn, h);
-    memcpy(buffer, v, 48); buffer[48] = 0;
-    memcpy(buffer + 49, x, 48); memcpy(buffer + 97, h, 48);
+    XMemcpy(buffer, v, 48); buffer[48] = 0;
+    XMemcpy(buffer + 49, x, 48); XMemcpy(buffer + 97, h, 48);
     if (!XCryptographicHash_hmacInto((char*)k, sizeof(k), (const char*)k, sizeof(k),
                                      (const char*)buffer, 145,
                                      XCryptographicHash_Sha384).m_data) return false;
     if (!XCryptographicHash_hmacInto((char*)v, sizeof(v), (const char*)k, sizeof(k),
                                      (const char*)v, sizeof(v),
                                      XCryptographicHash_Sha384).m_data) return false;
-    memcpy(buffer, v, 48); buffer[48] = 1;
-    memcpy(buffer + 49, x, 48); memcpy(buffer + 97, h, 48);
+    XMemcpy(buffer, v, 48); buffer[48] = 1;
+    XMemcpy(buffer + 49, x, 48); XMemcpy(buffer + 97, h, 48);
     if (!XCryptographicHash_hmacInto((char*)k, sizeof(k), (const char*)k, sizeof(k),
                                      (const char*)buffer, 145,
                                      XCryptographicHash_Sha384).m_data) return false;
@@ -7737,15 +7737,15 @@ static bool xcryptographic_p384_rfc6979_k(uint8_t output[48],
         if (!XCryptographicHash_hmacInto((char*)v, sizeof(v), (const char*)k, sizeof(k),
                                          (const char*)v, sizeof(v),
                                          XCryptographicHash_Sha384).m_data) return false;
-        memcpy(output, v, 48);
+        XMemcpy(output, v, 48);
         xcryptographic_bn384_from_be(&candidate, output);
         if (!xcryptographic_bn384_is_zero(&candidate) &&
             xcryptographic_bn384_cmp(&candidate, order) < 0) {
-            memset(v, 0, sizeof(v)); memset(k, 0, sizeof(k));
-            memset(x, 0, sizeof(x)); memset(h, 0, sizeof(h)); memset(buffer, 0, sizeof(buffer));
+            XMemset(v, 0, sizeof(v)); XMemset(k, 0, sizeof(k));
+            XMemset(x, 0, sizeof(x)); XMemset(h, 0, sizeof(h)); XMemset(buffer, 0, sizeof(buffer));
             return true;
         }
-        memcpy(buffer, v, 48); buffer[48] = 0;
+        XMemcpy(buffer, v, 48); buffer[48] = 0;
         if (!XCryptographicHash_hmacInto((char*)k, sizeof(k), (const char*)k, sizeof(k),
                                          (const char*)buffer, 49,
                                          XCryptographicHash_Sha384).m_data) return false;
@@ -7753,8 +7753,8 @@ static bool xcryptographic_p384_rfc6979_k(uint8_t output[48],
                                          (const char*)v, sizeof(v),
                                          XCryptographicHash_Sha384).m_data) return false;
     }
-    memset(v, 0, sizeof(v)); memset(k, 0, sizeof(k));
-    memset(x, 0, sizeof(x)); memset(h, 0, sizeof(h)); memset(buffer, 0, sizeof(buffer));
+    XMemset(v, 0, sizeof(v)); XMemset(k, 0, sizeof(k));
+    XMemset(x, 0, sizeof(x)); XMemset(h, 0, sizeof(h)); XMemset(buffer, 0, sizeof(buffer));
     return false;
 }
 
@@ -7765,8 +7765,8 @@ static bool xcryptographic_ecdsa_p384_import_private_key(
     XCryptographic_EcPoint384 base, point;
     if (!XCRYPTOGRAPHIC_ECDSA_NISTP384_ON || !key || !result || keyLen != 48 ||
         !xcryptographic_p384_scalar_valid((const uint8_t*)key)) return false;
-    memset(result, 0, sizeof(*result));
-    memcpy(result->privateKey, key, 48);
+    XMemset(result, 0, sizeof(*result));
+    XMemcpy(result->privateKey, key, 48);
     xcryptographic_bn384_from_be(&scalar, result->privateKey);
     xcryptographic_p384_point_base(&base);
     xcryptographic_p384_scalar_mul(&point, &base, &scalar);
@@ -7783,8 +7783,8 @@ static bool xcryptographic_ecdsa_p384_import_public_key(
     XCryptographic_EcPoint384 point;
     if (!XCRYPTOGRAPHIC_ECDSA_NISTP384_ON || !result ||
         !xcryptographic_p384_parse((const uint8_t*)key, keyLen, &point)) return false;
-    memset(result, 0, sizeof(*result));
-    memcpy(result->publicKey, key, keyLen);
+    XMemset(result, 0, sizeof(*result));
+    XMemcpy(result->publicKey, key, keyLen);
     result->publicKeyLen = keyLen;
     result->type = XCryptographic_KeyType_EcdsaNistP384Public;
     return true;
@@ -7864,7 +7864,7 @@ static bool xcryptographic_ecdsa_brainpool_p384r1_import_private_key(const void*
 {
     XCryptographic_Bn384 scalar; XCryptographic_EcPointBrainpool384 base, point;
     if (!XCRYPTOGRAPHIC_ECDSA_BRAINPOOL_P384R1_ON || !key || !result || keyLen!=48 || !xcryptographic_brainpool_p384r1_scalar_valid((const uint8_t*)key)) return false;
-    memset(result,0,sizeof(*result)); memcpy(result->privateKey,key,48);
+    XMemset(result,0,sizeof(*result)); XMemcpy(result->privateKey,key,48);
     xcryptographic_bn384_from_be(&scalar,result->privateKey); xcryptographic_brainpool_p384r1_point_base(&base);
     xcryptographic_brainpool_p384r1_scalar_mul(&point,&base,&scalar); if (!xcryptographic_brainpool_p384r1_to_affine(&point)) return false;
     xcryptographic_brainpool_p384r1_serialize(&point,result->publicKey); result->publicKeyLen=97; result->type=XCryptographic_KeyType_EcdsaBrainpoolP384r1Private; return true;
@@ -7873,7 +7873,7 @@ static bool xcryptographic_ecdsa_brainpool_p384r1_import_public_key(const void* 
 {
     XCryptographic_EcPointBrainpool384 point;
     if (!XCRYPTOGRAPHIC_ECDSA_BRAINPOOL_P384R1_ON || !result || !xcryptographic_brainpool_p384r1_parse((const uint8_t*)key,keyLen,&point)) return false;
-    memset(result,0,sizeof(*result)); memcpy(result->publicKey,key,keyLen); result->publicKeyLen=keyLen; result->type=XCryptographic_KeyType_EcdsaBrainpoolP384r1Public; return true;
+    XMemset(result,0,sizeof(*result)); XMemcpy(result->publicKey,key,keyLen); result->publicKeyLen=keyLen; result->type=XCryptographic_KeyType_EcdsaBrainpoolP384r1Public; return true;
 }
 static bool xcryptographic_ecdsa_brainpool_p384r1_sign_hash(XCryptographic_Key key,const void* hash,size_t hashLen,void* signature,size_t signatureCap,size_t* signatureLen,bool deterministic)
 {
@@ -7904,7 +7904,7 @@ static void xcryptographic_brainpool_p512r1_scalar_from_hash(
     uint8_t bytes[64] = { 0 };
     XCryptographic_Bn521 temp;
     if (hashLen > sizeof(bytes)) hashLen = sizeof(bytes);
-    if (hashLen != 0) memcpy(bytes + sizeof(bytes) - hashLen, hash, hashLen);
+    if (hashLen != 0) XMemcpy(bytes + sizeof(bytes) - hashLen, hash, hashLen);
     xcryptographic_bn521_from_be64(&temp, bytes);
     if (xcryptographic_bn521_cmp(&temp, order) >= 0)
         xcryptographic_bn521_sub_raw(&temp, &temp, order);
@@ -7920,26 +7920,26 @@ static bool xcryptographic_brainpool_p512r1_rfc6979_k(
     uint32_t attempts;
     if (!output || !key || !hash || !order ||
         key->type != XCryptographic_KeyType_EcdsaBrainpoolP512r1Private) return false;
-    memset(v, 0x01, sizeof(v));
-    memset(k, 0x00, sizeof(k));
-    memcpy(x, key->privateKey, sizeof(x));
-    memset(h, 0, sizeof(h));
+    XMemset(v, 0x01, sizeof(v));
+    XMemset(k, 0x00, sizeof(k));
+    XMemcpy(x, key->privateKey, sizeof(x));
+    XMemset(h, 0, sizeof(h));
     if (hashLen > sizeof(h)) hashLen = sizeof(h);
-    memcpy(h + sizeof(h) - hashLen, hash, hashLen);
+    XMemcpy(h + sizeof(h) - hashLen, hash, hashLen);
     xcryptographic_bn521_from_be64(&hbn, h);
     if (xcryptographic_bn521_cmp(&hbn, order) >= 0)
         xcryptographic_bn521_sub_raw(&hbn, &hbn, order);
     xcryptographic_bn521_to_be64(&hbn, h);
-    memcpy(buffer, v, 64); buffer[64] = 0;
-    memcpy(buffer + 65, x, 64); memcpy(buffer + 129, h, 64);
+    XMemcpy(buffer, v, 64); buffer[64] = 0;
+    XMemcpy(buffer + 65, x, 64); XMemcpy(buffer + 129, h, 64);
     if (!XCryptographicHash_hmacInto((char*)k, sizeof(k), (const char*)k, sizeof(k),
                                      (const char*)buffer, sizeof(buffer),
                                      XCryptographicHash_Sha512).m_data) return false;
     if (!XCryptographicHash_hmacInto((char*)v, sizeof(v), (const char*)k, sizeof(k),
                                      (const char*)v, sizeof(v),
                                      XCryptographicHash_Sha512).m_data) return false;
-    memcpy(buffer, v, 64); buffer[64] = 1;
-    memcpy(buffer + 65, x, 64); memcpy(buffer + 129, h, 64);
+    XMemcpy(buffer, v, 64); buffer[64] = 1;
+    XMemcpy(buffer + 65, x, 64); XMemcpy(buffer + 129, h, 64);
     if (!XCryptographicHash_hmacInto((char*)k, sizeof(k), (const char*)k, sizeof(k),
                                      (const char*)buffer, sizeof(buffer),
                                      XCryptographicHash_Sha512).m_data) return false;
@@ -7950,15 +7950,15 @@ static bool xcryptographic_brainpool_p512r1_rfc6979_k(
         if (!XCryptographicHash_hmacInto((char*)v, sizeof(v), (const char*)k, sizeof(k),
                                          (const char*)v, sizeof(v),
                                          XCryptographicHash_Sha512).m_data) return false;
-        memcpy(output, v, sizeof(v));
+        XMemcpy(output, v, sizeof(v));
         xcryptographic_bn521_from_be64(&candidate, output);
         if (!xcryptographic_bn521_is_zero(&candidate) &&
             xcryptographic_bn521_cmp(&candidate, order) < 0) {
-            memset(v, 0, sizeof(v)); memset(k, 0, sizeof(k));
-            memset(x, 0, sizeof(x)); memset(h, 0, sizeof(h)); memset(buffer, 0, sizeof(buffer));
+            XMemset(v, 0, sizeof(v)); XMemset(k, 0, sizeof(k));
+            XMemset(x, 0, sizeof(x)); XMemset(h, 0, sizeof(h)); XMemset(buffer, 0, sizeof(buffer));
             return true;
         }
-        memcpy(buffer, v, 64); buffer[64] = 0;
+        XMemcpy(buffer, v, 64); buffer[64] = 0;
         if (!XCryptographicHash_hmacInto((char*)k, sizeof(k), (const char*)k, sizeof(k),
                                          (const char*)buffer, 65,
                                          XCryptographicHash_Sha512).m_data) return false;
@@ -7966,8 +7966,8 @@ static bool xcryptographic_brainpool_p512r1_rfc6979_k(
                                          (const char*)v, sizeof(v),
                                          XCryptographicHash_Sha512).m_data) return false;
     }
-    memset(v, 0, sizeof(v)); memset(k, 0, sizeof(k));
-    memset(x, 0, sizeof(x)); memset(h, 0, sizeof(h)); memset(buffer, 0, sizeof(buffer));
+    XMemset(v, 0, sizeof(v)); XMemset(k, 0, sizeof(k));
+    XMemset(x, 0, sizeof(x)); XMemset(h, 0, sizeof(h)); XMemset(buffer, 0, sizeof(buffer));
     return false;
 }
 
@@ -7978,8 +7978,8 @@ static bool xcryptographic_ecdsa_brainpool_p512r1_import_private_key(
     XCryptographic_EcPointBrainpool512 base, point;
     if (!XCRYPTOGRAPHIC_ECDSA_BRAINPOOL_P512R1_ON || !key || !result || keyLen != 64 ||
         !xcryptographic_brainpool_p512r1_scalar_valid((const uint8_t*)key)) return false;
-    memset(result, 0, sizeof(*result));
-    memcpy(result->privateKey, key, 64);
+    XMemset(result, 0, sizeof(*result));
+    XMemcpy(result->privateKey, key, 64);
     xcryptographic_bn521_from_be64(&scalar, result->privateKey);
     xcryptographic_brainpool_p512r1_point_base(&base);
     xcryptographic_brainpool_p512r1_scalar_mul(&point, &base, &scalar);
@@ -7996,8 +7996,8 @@ static bool xcryptographic_ecdsa_brainpool_p512r1_import_public_key(
     XCryptographic_EcPointBrainpool512 point;
     if (!XCRYPTOGRAPHIC_ECDSA_BRAINPOOL_P512R1_ON || !result ||
         !xcryptographic_brainpool_p512r1_parse((const uint8_t*)key, keyLen, &point)) return false;
-    memset(result, 0, sizeof(*result));
-    memcpy(result->publicKey, key, keyLen);
+    XMemset(result, 0, sizeof(*result));
+    XMemcpy(result->publicKey, key, keyLen);
     result->publicKeyLen = keyLen;
     result->type = XCryptographic_KeyType_EcdsaBrainpoolP512r1Public;
     return true;
@@ -8082,7 +8082,7 @@ static void xcryptographic_p521_scalar_from_hash(XCryptographic_Bn521* out,
     uint8_t bytes[66] = { 0 };
     XCryptographic_Bn521 temp;
     if (hashLen > sizeof(bytes)) hashLen = sizeof(bytes);
-    if (hashLen != 0) memcpy(bytes + sizeof(bytes) - hashLen, hash, hashLen);
+    if (hashLen != 0) XMemcpy(bytes + sizeof(bytes) - hashLen, hash, hashLen);
     bytes[0] &= 1u;
     xcryptographic_bn521_from_be(&temp, bytes);
     if (xcryptographic_bn521_cmp(&temp, order) >= 0)
@@ -8101,71 +8101,71 @@ static bool xcryptographic_p521_rfc6979_k(uint8_t output[66],
     uint32_t attempts;
     if (!output || !key || !hash || !order ||
         key->type != XCryptographic_KeyType_EcdsaNistP521Private) return false;
-    memset(v, 0x01, sizeof(v));
-    memset(k, 0x00, sizeof(k));
-    memcpy(x, key->privateKey, sizeof(x));
-    memset(h, 0, sizeof(h));
+    XMemset(v, 0x01, sizeof(v));
+    XMemset(k, 0x00, sizeof(k));
+    XMemcpy(x, key->privateKey, sizeof(x));
+    XMemset(h, 0, sizeof(h));
     if (hashLen > sizeof(h)) hashLen = sizeof(h);
-    memcpy(h + sizeof(h) - hashLen, hash, hashLen);
+    XMemcpy(h + sizeof(h) - hashLen, hash, hashLen);
     h[0] &= 1u;
     xcryptographic_bn521_from_be(&hbn, h);
     if (xcryptographic_bn521_cmp(&hbn, order) >= 0)
         xcryptographic_bn521_sub_raw(&hbn, &hbn, order);
     xcryptographic_bn521_to_be(&hbn, h);
-    memcpy(buffer, v, sizeof(v)); buffer[64] = 0;
-    memcpy(buffer + 65, x, 66); memcpy(buffer + 131, h, 66);
+    XMemcpy(buffer, v, sizeof(v)); buffer[64] = 0;
+    XMemcpy(buffer + 65, x, 66); XMemcpy(buffer + 131, h, 66);
     if (!XCryptographicHash_hmacInto((char*)digest, sizeof(digest), (const char*)k, sizeof(k),
                                      (const char*)buffer, 197,
                                      XCryptographicHash_Sha512).m_data) return false;
-    memcpy(k, digest, sizeof(k));
+    XMemcpy(k, digest, sizeof(k));
     if (!XCryptographicHash_hmacInto((char*)digest, sizeof(digest), (const char*)k, sizeof(k),
                                      (const char*)v, sizeof(v),
                                      XCryptographicHash_Sha512).m_data) return false;
-    memcpy(v, digest, sizeof(v));
-    memcpy(buffer, v, sizeof(v)); buffer[64] = 1;
-    memcpy(buffer + 65, x, 66); memcpy(buffer + 131, h, 66);
+    XMemcpy(v, digest, sizeof(v));
+    XMemcpy(buffer, v, sizeof(v)); buffer[64] = 1;
+    XMemcpy(buffer + 65, x, 66); XMemcpy(buffer + 131, h, 66);
     if (!XCryptographicHash_hmacInto((char*)digest, sizeof(digest), (const char*)k, sizeof(k),
                                      (const char*)buffer, 197,
                                      XCryptographicHash_Sha512).m_data) return false;
-    memcpy(k, digest, sizeof(k));
+    XMemcpy(k, digest, sizeof(k));
     if (!XCryptographicHash_hmacInto((char*)digest, sizeof(digest), (const char*)k, sizeof(k),
                                      (const char*)v, sizeof(v),
                                      XCryptographicHash_Sha512).m_data) return false;
-    memcpy(v, digest, sizeof(v));
+    XMemcpy(v, digest, sizeof(v));
     for (attempts = 0; attempts < 1024; ++attempts) {
         if (!XCryptographicHash_hmacInto((char*)digest, sizeof(digest), (const char*)k, sizeof(k),
                                          (const char*)v, sizeof(v),
                                          XCryptographicHash_Sha512).m_data) return false;
-        memcpy(v, digest, sizeof(v));
-        memcpy(t, v, sizeof(v));
+        XMemcpy(v, digest, sizeof(v));
+        XMemcpy(t, v, sizeof(v));
         if (!XCryptographicHash_hmacInto((char*)digest, sizeof(digest), (const char*)k, sizeof(k),
                                          (const char*)v, sizeof(v),
                                          XCryptographicHash_Sha512).m_data) return false;
-        memcpy(v, digest, sizeof(v));
-        memcpy(t + sizeof(v), v, sizeof(v));
-        memcpy(output, t, 66);
+        XMemcpy(v, digest, sizeof(v));
+        XMemcpy(t + sizeof(v), v, sizeof(v));
+        XMemcpy(output, t, 66);
         output[0] &= 1u;
         xcryptographic_bn521_from_be(&candidate, output);
         if (!xcryptographic_bn521_is_zero(&candidate) &&
             xcryptographic_bn521_cmp(&candidate, order) < 0) {
-            memset(v, 0, sizeof(v)); memset(k, 0, sizeof(k));
-            memset(x, 0, sizeof(x)); memset(h, 0, sizeof(h));
-            memset(t, 0, sizeof(t)); memset(buffer, 0, sizeof(buffer)); memset(digest, 0, sizeof(digest));
+            XMemset(v, 0, sizeof(v)); XMemset(k, 0, sizeof(k));
+            XMemset(x, 0, sizeof(x)); XMemset(h, 0, sizeof(h));
+            XMemset(t, 0, sizeof(t)); XMemset(buffer, 0, sizeof(buffer)); XMemset(digest, 0, sizeof(digest));
             return true;
         }
-        memcpy(buffer, v, sizeof(v)); buffer[64] = 0;
+        XMemcpy(buffer, v, sizeof(v)); buffer[64] = 0;
         if (!XCryptographicHash_hmacInto((char*)digest, sizeof(digest), (const char*)k, sizeof(k),
                                          (const char*)buffer, 65,
                                          XCryptographicHash_Sha512).m_data) return false;
-        memcpy(k, digest, sizeof(k));
+        XMemcpy(k, digest, sizeof(k));
         if (!XCryptographicHash_hmacInto((char*)digest, sizeof(digest), (const char*)k, sizeof(k),
                                          (const char*)v, sizeof(v),
                                          XCryptographicHash_Sha512).m_data) return false;
-        memcpy(v, digest, sizeof(v));
+        XMemcpy(v, digest, sizeof(v));
     }
-    memset(v, 0, sizeof(v)); memset(k, 0, sizeof(k));
-    memset(x, 0, sizeof(x)); memset(h, 0, sizeof(h));
-    memset(t, 0, sizeof(t)); memset(buffer, 0, sizeof(buffer)); memset(digest, 0, sizeof(digest));
+    XMemset(v, 0, sizeof(v)); XMemset(k, 0, sizeof(k));
+    XMemset(x, 0, sizeof(x)); XMemset(h, 0, sizeof(h));
+    XMemset(t, 0, sizeof(t)); XMemset(buffer, 0, sizeof(buffer)); XMemset(digest, 0, sizeof(digest));
     return false;
 }
 
@@ -8176,8 +8176,8 @@ static bool xcryptographic_ecdsa_p521_import_private_key(
     XCryptographic_EcPoint521 base, point;
     if (!XCRYPTOGRAPHIC_ECDSA_NISTP521_ON || !key || !result || keyLen != 66 ||
         !xcryptographic_p521_scalar_valid((const uint8_t*)key)) return false;
-    memset(result, 0, sizeof(*result));
-    memcpy(result->privateKey, key, 66);
+    XMemset(result, 0, sizeof(*result));
+    XMemcpy(result->privateKey, key, 66);
     xcryptographic_bn521_from_be(&scalar, result->privateKey);
     xcryptographic_p521_point_base(&base);
     xcryptographic_p521_scalar_mul(&point, &base, &scalar);
@@ -8194,8 +8194,8 @@ static bool xcryptographic_ecdsa_p521_import_public_key(
     XCryptographic_EcPoint521 point;
     if (!XCRYPTOGRAPHIC_ECDSA_NISTP521_ON || !result ||
         !xcryptographic_p521_parse((const uint8_t*)key, keyLen, &point)) return false;
-    memset(result, 0, sizeof(*result));
-    memcpy(result->publicKey, key, keyLen);
+    XMemset(result, 0, sizeof(*result));
+    XMemcpy(result->publicKey, key, keyLen);
     result->publicKeyLen = keyLen;
     result->type = XCryptographic_KeyType_EcdsaNistP521Public;
     return true;
@@ -8273,7 +8273,7 @@ static bool xcryptographic_ecdsa_p521_verify_hash(
 
 void XCryptographic_destroyKey(XCryptographic_Key* key)
 {
-    if (key) memset(key, 0, sizeof(*key));
+    if (key) XMemset(key, 0, sizeof(*key));
 }
 
 /* RFC 7919 有限域 Diffie-Hellman 素数（大端字节序）。 */
@@ -8539,7 +8539,7 @@ static void xcbig_free(XCryptographic_BigInt *a)
 {
     if (!a) return;
     if (a->d) {
-        memset(a->d, 0, a->cap * sizeof(uint32_t));
+        XMemset(a->d, 0, a->cap * sizeof(uint32_t));
         XFree_System(a->d);
     }
     a->d = NULL;
@@ -8552,7 +8552,7 @@ static bool xcbig_alloc(XCryptographic_BigInt *a, size_t cap)
     if (!a) return false;
     a->d = (uint32_t *)XMalloc_System(cap * sizeof(uint32_t));
     if (!a->d) return false;
-    memset(a->d, 0, cap * sizeof(uint32_t));
+    XMemset(a->d, 0, cap * sizeof(uint32_t));
     a->n = 0;
     a->cap = cap;
     return true;
@@ -8591,7 +8591,7 @@ static bool xcbig_from_be(XCryptographic_BigInt *out, const uint8_t *data, size_
         uint32_t *nd = (uint32_t *)XMalloc_System(nlimbs * sizeof(uint32_t));
         if (!nd) return false;
         if (out->d) {
-            memset(out->d, 0, out->cap * sizeof(uint32_t));
+            XMemset(out->d, 0, out->cap * sizeof(uint32_t));
             XFree_System(out->d);
         }
         out->d = nd;
@@ -8612,7 +8612,7 @@ static void xcbig_to_be(const XCryptographic_BigInt *in, uint8_t *data, size_t l
 {
     size_t i;
     if (!in || !data) return;
-    memset(data, 0, len);
+    XMemset(data, 0, len);
     for (i = 0; i < len; ++i) {
         size_t limb = (len - 1 - i) / 4;
         size_t shift = (size_t)((len - 1 - i) % 4) * 8;
@@ -8631,7 +8631,7 @@ static void xcbig_add(XCryptographic_BigInt *out, const XCryptographic_BigInt *a
         uint32_t *nd = (uint32_t *)XMalloc_System((n + 1) * sizeof(uint32_t));
         if (!nd) return;
         if (out->d) {
-            memset(out->d, 0, out->cap * sizeof(uint32_t));
+            XMemset(out->d, 0, out->cap * sizeof(uint32_t));
             XFree_System(out->d);
         }
         out->d = nd;
@@ -8660,7 +8660,7 @@ static void xcbig_sub(XCryptographic_BigInt *out, const XCryptographic_BigInt *a
         uint32_t *nd = (uint32_t *)XMalloc_System(n * sizeof(uint32_t));
         if (!nd) return;
         if (out->d) {
-            memset(out->d, 0, out->cap * sizeof(uint32_t));
+            XMemset(out->d, 0, out->cap * sizeof(uint32_t));
             XFree_System(out->d);
         }
         out->d = nd;
@@ -8680,8 +8680,8 @@ static void xcbig_copy_into(XCryptographic_BigInt *dst, const XCryptographic_Big
 {
     if (!dst || !src) return;
     if (dst->cap < src->n) return;
-    memset(dst->d, 0, dst->cap * sizeof(uint32_t));
-    memcpy(dst->d, src->d, src->n * sizeof(uint32_t));
+    XMemset(dst->d, 0, dst->cap * sizeof(uint32_t));
+    XMemcpy(dst->d, src->d, src->n * sizeof(uint32_t));
     dst->n = src->n;
 }
 
@@ -8758,7 +8758,7 @@ static void xcbig_mont_mul(uint32_t *out, const uint32_t *a, const uint32_t *b,
     size_t i, j, k;
     uint32_t *T = (uint32_t *)XMalloc_System((2 * n + 1) * sizeof(uint32_t));
     if (!T) return;
-    memset(T, 0, (2 * n + 1) * sizeof(uint32_t));
+    XMemset(T, 0, (2 * n + 1) * sizeof(uint32_t));
     /* T = a*b（2n limb，carry 逐位传播） */
     for (i = 0; i < n; ++i) {
         uint64_t carry = 0;
@@ -8796,12 +8796,12 @@ static void xcbig_mont_mul(uint32_t *out, const uint32_t *a, const uint32_t *b,
             T[j] = T[j + 1];
         T[2 * n] = 0;
     }
-    memcpy(out, T, n * sizeof(uint32_t));
+    XMemcpy(out, T, n * sizeof(uint32_t));
     if (T[n] != 0)
         xcbig_arr_sub(out, out, m, n);
     if (xcbig_arr_cmp(out, m, n) >= 0)
         xcbig_arr_sub(out, out, m, n);
-    memset(T, 0, (2 * n + 1) * sizeof(uint32_t));
+    XMemset(T, 0, (2 * n + 1) * sizeof(uint32_t));
     XFree_System(T);
 }
 
@@ -8849,27 +8849,27 @@ static bool xcbig_mont_exp(XCryptographic_BigInt *out,
     B = (uint32_t *)XMalloc_System(n * sizeof(uint32_t));
     T = (uint32_t *)XMalloc_System(n * sizeof(uint32_t));
     if (!M || !R || !B || !T) goto cleanup;
-    memcpy(M, m->d, n * sizeof(uint32_t));
+    XMemcpy(M, m->d, n * sizeof(uint32_t));
     if (!xcbig_mont_r2(&r2, m)) goto cleanup;
     /* R = toMont(1) = 1*R mod m = MontMul(1, R2) */
-    memset(R, 0, n * sizeof(uint32_t));
+    XMemset(R, 0, n * sizeof(uint32_t));
     R[0] = 1;
     {
         uint32_t *R2 = (uint32_t *)XMalloc_System(n * sizeof(uint32_t));
         if (!R2) goto cleanup;
-        memset(R2, 0, n * sizeof(uint32_t));
-        memcpy(R2, r2.d, (r2.n < n ? r2.n : n) * sizeof(uint32_t));
+        XMemset(R2, 0, n * sizeof(uint32_t));
+        XMemcpy(R2, r2.d, (r2.n < n ? r2.n : n) * sizeof(uint32_t));
         xcbig_mont_mul(R, R, R2, M, n0inv, n);
         XFree_System(R2);
     }
     /* B = toMont(base) */
-    memset(B, 0, n * sizeof(uint32_t));
-    memcpy(B, base->d, (base->n < n ? base->n : n) * sizeof(uint32_t));
+    XMemset(B, 0, n * sizeof(uint32_t));
+    XMemcpy(B, base->d, (base->n < n ? base->n : n) * sizeof(uint32_t));
     {
         uint32_t *R2b = (uint32_t *)XMalloc_System(n * sizeof(uint32_t));
         if (!R2b) goto cleanup;
-        memset(R2b, 0, n * sizeof(uint32_t));
-        memcpy(R2b, r2.d, (r2.n < n ? r2.n : n) * sizeof(uint32_t));
+        XMemset(R2b, 0, n * sizeof(uint32_t));
+        XMemcpy(R2b, r2.d, (r2.n < n ? r2.n : n) * sizeof(uint32_t));
         xcbig_mont_mul(B, B, R2b, M, n0inv, n);
         XFree_System(R2b);
     }
@@ -8878,19 +8878,19 @@ static bool xcbig_mont_exp(XCryptographic_BigInt *out,
         size_t limb = i / 32;
         size_t bit = i % 32;
         if ((exp->d[limb] >> bit) & 1u) {
-            memcpy(T, R, n * sizeof(uint32_t));
+            XMemcpy(T, R, n * sizeof(uint32_t));
             xcbig_mont_mul(R, T, B, M, n0inv, n);
         }
-        memcpy(T, B, n * sizeof(uint32_t));
+        XMemcpy(T, B, n * sizeof(uint32_t));
         xcbig_mont_mul(B, T, T, M, n0inv, n);
     }
     /* out = fromMont(R) = MontMul(R, 1) */
     {
         uint32_t *One = (uint32_t *)XMalloc_System(n * sizeof(uint32_t));
         if (!One) goto cleanup;
-        memset(One, 0, n * sizeof(uint32_t));
+        XMemset(One, 0, n * sizeof(uint32_t));
         One[0] = 1;
-        memcpy(T, R, n * sizeof(uint32_t));
+        XMemcpy(T, R, n * sizeof(uint32_t));
         xcbig_mont_mul(R, T, One, M, n0inv, n);
         XFree_System(One);
     }
@@ -8899,13 +8899,13 @@ static bool xcbig_mont_exp(XCryptographic_BigInt *out,
         uint32_t *nd = (uint32_t *)XMalloc_System(n * sizeof(uint32_t));
         if (!nd) goto cleanup;
         if (out->d) {
-            memset(out->d, 0, out->cap * sizeof(uint32_t));
+            XMemset(out->d, 0, out->cap * sizeof(uint32_t));
             XFree_System(out->d);
         }
         out->d = nd;
         out->cap = n;
     }
-    memcpy(out->d, R, n * sizeof(uint32_t));
+    XMemcpy(out->d, R, n * sizeof(uint32_t));
     out->n = n;
     xcbig_trim(out);
     ok = true;
@@ -8960,7 +8960,7 @@ bool XCryptographic_ffdhGeneratePrivateKeyInto(char* buffer, size_t bufferSize)
         break;
     }
 cleanup:
-    if (tmp) { memset(tmp, 0, bufferSize); XFree_System(tmp); }
+    if (tmp) { XMemset(tmp, 0, bufferSize); XFree_System(tmp); }
     xcbig_free(&P); xcbig_free(&X); xcbig_free(&one);
     return ok;
 }
@@ -9301,7 +9301,7 @@ XByteArrayView XCryptographic_ecdsaExportPrivateKeyInto(
     XByteArrayView empty = { NULL, 0 };
     size_t keySize = xcryptographic_ecdsa_private_key_size(key.type);
     if (!buffer || keySize == 0 || bufferSize < keySize) return empty;
-    memcpy(buffer, key.privateKey, keySize);
+    XMemcpy(buffer, key.privateKey, keySize);
     return XByteArrayView_create_data(buffer, (int64_t)keySize);
 }
 
@@ -9490,14 +9490,14 @@ static bool xcbig_assign(XCryptographic_BigInt *dst, const XCryptographic_BigInt
         uint32_t *nd = (uint32_t *)XMalloc_System(src->n * sizeof(uint32_t));
         if (!nd) return false;
         if (dst->d) {
-            memset(dst->d, 0, dst->cap * sizeof(uint32_t));
+            XMemset(dst->d, 0, dst->cap * sizeof(uint32_t));
             XFree_System(dst->d);
         }
         dst->d = nd;
         dst->cap = src->n;
     }
-    memset(dst->d, 0, dst->cap * sizeof(uint32_t));
-    memcpy(dst->d, src->d, src->n * sizeof(uint32_t));
+    XMemset(dst->d, 0, dst->cap * sizeof(uint32_t));
+    XMemcpy(dst->d, src->d, src->n * sizeof(uint32_t));
     dst->n = src->n;
     return true;
 }
@@ -9512,7 +9512,7 @@ static bool xcbig_add_bool(XCryptographic_BigInt *out, const XCryptographic_BigI
         uint32_t *nd = (uint32_t *)XMalloc_System((n + 1) * sizeof(uint32_t));
         if (!nd) return false;
         if (out->d) {
-            memset(out->d, 0, out->cap * sizeof(uint32_t));
+            XMemset(out->d, 0, out->cap * sizeof(uint32_t));
             XFree_System(out->d);
         }
         out->d = nd;
@@ -9541,7 +9541,7 @@ static bool xcbig_sub_bool(XCryptographic_BigInt *out, const XCryptographic_BigI
         uint32_t *nd = (uint32_t *)XMalloc_System(n * sizeof(uint32_t));
         if (!nd) return false;
         if (out->d) {
-            memset(out->d, 0, out->cap * sizeof(uint32_t));
+            XMemset(out->d, 0, out->cap * sizeof(uint32_t));
             XFree_System(out->d);
         }
         out->d = nd;
@@ -9569,7 +9569,7 @@ static bool xcbig_mul(XCryptographic_BigInt *out, const XCryptographic_BigInt *a
     n = a->n + b->n;
     tmp = (uint32_t *)XMalloc_System(n * sizeof(uint32_t));
     if (!tmp) return false;
-    memset(tmp, 0, n * sizeof(uint32_t));
+    XMemset(tmp, 0, n * sizeof(uint32_t));
     for (i = 0; i < a->n; ++i) {
         carry = 0;
         for (j = 0; j < b->n; ++j) {
@@ -9588,22 +9588,22 @@ static bool xcbig_mul(XCryptographic_BigInt *out, const XCryptographic_BigInt *a
     if (out->cap < n) {
         uint32_t *nd = (uint32_t *)XMalloc_System(n * sizeof(uint32_t));
         if (!nd) {
-            memset(tmp, 0, n * sizeof(uint32_t));
+            XMemset(tmp, 0, n * sizeof(uint32_t));
             XFree_System(tmp);
             return false;
         }
         if (out->d) {
-            memset(out->d, 0, out->cap * sizeof(uint32_t));
+            XMemset(out->d, 0, out->cap * sizeof(uint32_t));
             XFree_System(out->d);
         }
         out->d = nd;
         out->cap = n;
     }
-    memset(out->d, 0, out->cap * sizeof(uint32_t));
-    memcpy(out->d, tmp, n * sizeof(uint32_t));
+    XMemset(out->d, 0, out->cap * sizeof(uint32_t));
+    XMemcpy(out->d, tmp, n * sizeof(uint32_t));
     out->n = n;
     xcbig_trim(out);
-    memset(tmp, 0, n * sizeof(uint32_t));
+    XMemset(tmp, 0, n * sizeof(uint32_t));
     XFree_System(tmp);
     return true;
 }
@@ -9930,16 +9930,16 @@ static bool xcbig_is_prime(const XCryptographic_BigInt *n, unsigned rounds)
         unsigned r;
         if (!buf) goto cleanup;
         if (!xcryptographic_random(buf, bytes)) {
-            memset(buf, 0, bytes);
+            XMemset(buf, 0, bytes);
             XFree_System(buf);
             goto cleanup;
         }
         if (!xcbig_from_be(&a, buf, bytes)) {
-            memset(buf, 0, bytes);
+            XMemset(buf, 0, bytes);
             XFree_System(buf);
             goto cleanup;
         }
-        memset(buf, 0, bytes);
+        XMemset(buf, 0, bytes);
         XFree_System(buf);
         /* a = 2 + (a mod (n-3))，保证 [2, n-2] */
         if (!xcbig_mod(&a, &a, &nm1)) goto cleanup;
@@ -9993,17 +9993,17 @@ static bool xcbig_gen_prime(XCryptographic_BigInt *out, unsigned bits)
         buf[0] |= (uint8_t)(1u << ((bits - 2) % 8));
         buf[bytes - 1] |= 1u;
         if (!xcbig_alloc(&p, (bytes + 3) / 4)) {
-            memset(buf, 0, bytes);
+            XMemset(buf, 0, bytes);
             XFree_System(buf);
             return false;
         }
         if (!xcbig_from_be(&p, buf, bytes)) {
-            memset(buf, 0, bytes);
+            XMemset(buf, 0, bytes);
             XFree_System(buf);
             xcbig_free(&p);
             return false;
         }
-        memset(buf, 0, bytes);
+        XMemset(buf, 0, bytes);
         XFree_System(buf);
         prime = xcbig_is_prime(&p, 40);
         if (prime && xcbig_bitlen(&p) == bits) {
@@ -10157,13 +10157,13 @@ static void xcrsa_key_free(XCryptographic_RsaKey *key)
     xcbig_free(&key->dp);
     xcbig_free(&key->dq);
     xcbig_free(&key->qinv);
-    memset(key, 0, sizeof(*key));
+    XMemset(key, 0, sizeof(*key));
 }
 
 static bool xcrsa_key_init(XCryptographic_RsaKey *key)
 {
     if (!key) return false;
-    memset(key, 0, sizeof(*key));
+    XMemset(key, 0, sizeof(*key));
     if (!xcbig_alloc(&key->n, 1) || !xcbig_alloc(&key->e, 1) ||
         !xcbig_alloc(&key->d, 1) || !xcbig_alloc(&key->p, 1) ||
         !xcbig_alloc(&key->q, 1) || !xcbig_alloc(&key->dp, 1) ||
@@ -10407,17 +10407,17 @@ static bool xcmgf1(uint8_t *out, size_t out_len, const uint8_t *seed, size_t see
         views[1].m_size = 4;
         hv = XCryptographicHash_hashInto_1((char *)tmp, h_len, views, 2, hash_alg);
         if (!hv.m_data || (size_t)hv.m_size != h_len) {
-            memset(tmp, 0, h_len);
+            XMemset(tmp, 0, h_len);
             XFree_System(tmp);
             return false;
         }
         if (done + h_len <= out_len) {
-            memcpy(out + done, tmp, h_len);
+            XMemcpy(out + done, tmp, h_len);
         } else {
-            memcpy(out + done, tmp, out_len - done);
+            XMemcpy(out + done, tmp, out_len - done);
         }
         done += h_len;
-        memset(tmp, 0, h_len);
+        XMemset(tmp, 0, h_len);
         XFree_System(tmp);
         ++counter;
         if (counter == 0) return false; /* 溢出 */
@@ -10443,7 +10443,7 @@ static bool xcrsa_pkcs1_v15_encrypt_pad(uint8_t *em, size_t k, const uint8_t *in
         em[2 + i] = b;
     }
     em[2 + ps_len] = 0x00;
-    memcpy(em + 3 + ps_len, input, input_len);
+    XMemcpy(em + 3 + ps_len, input, input_len);
     return true;
 }
 
@@ -10460,7 +10460,7 @@ static bool xcrsa_pkcs1_v15_decrypt_unpad(const uint8_t *em, size_t k,
     if (i >= k - 1) return false; /* 至少一个数据字节 */
     msg_start = i + 1;
     if (k - msg_start > output_size) return false;
-    memcpy(output, em + msg_start, k - msg_start);
+    XMemcpy(output, em + msg_start, k - msg_start);
     *output_len = k - msg_start;
     return true;
 }
@@ -10478,10 +10478,10 @@ static bool xcrsa_pkcs1_v15_sign_pad(uint8_t *em, size_t k, XCryptographicHash_A
     ps_len = k - 3 - di_len - hash_len;
     em[0] = 0x00;
     em[1] = 0x01;
-    memset(em + 2, 0xff, ps_len);
+    XMemset(em + 2, 0xff, ps_len);
     em[2 + ps_len] = 0x00;
-    memcpy(em + 3 + ps_len, di, di_len);
-    memcpy(em + 3 + ps_len + di_len, hash, hash_len);
+    XMemcpy(em + 3 + ps_len, di, di_len);
+    XMemcpy(em + 3 + ps_len + di_len, hash, hash_len);
     return true;
 }
 
@@ -10502,10 +10502,10 @@ static bool xcrsa_pkcs1_v15_verify_unpad(const uint8_t *em, size_t k,
     if (i < 8 || i >= k || em[i] != 0x00) return false;
     di_pos = i + 1;
     if (di_pos + di_len > k) return false;
-    if (memcmp(em + di_pos, di, di_len) != 0) return false;
+    if (XMemcmp(em + di_pos, di, di_len) != 0) return false;
     hash_pos = di_pos + di_len;
     if (hash_pos + hash_len != k) return false;
-    return memcmp(em + hash_pos, hash, hash_len) == 0;
+    return XMemcmp(em + hash_pos, hash, hash_len) == 0;
 }
 
 static bool xcrsa_oaep_pad(uint8_t *em, size_t k, XCryptographicHash_Algorithm alg,
@@ -10528,7 +10528,7 @@ static bool xcrsa_oaep_pad(uint8_t *em, size_t k, XCryptographicHash_Algorithm a
     if (!seed || !db || !db_mask || !seed_mask) {  goto cleanup; }
     if (!xcryptographic_random(seed, h_len)) {  goto cleanup; }
 
-    memset(em, 0, k);
+    XMemset(em, 0, k);
     /* lHash */
     {
         uint8_t *lh = (uint8_t *)XMalloc_System(h_len);
@@ -10537,18 +10537,18 @@ static bool xcrsa_oaep_pad(uint8_t *em, size_t k, XCryptographicHash_Algorithm a
                                           label ? (const char *)label : (const char *)"",
                                           label_len, alg).m_data) {
 
-            memset(lh, 0, h_len);
+            XMemset(lh, 0, h_len);
             XFree_System(lh);
             goto cleanup;
         }
-        memcpy(db, lh, h_len);
-        memset(lh, 0, h_len);
+        XMemcpy(db, lh, h_len);
+        XMemset(lh, 0, h_len);
         XFree_System(lh);
     }
 
-    memset(db + h_len, 0, ps_len);
+    XMemset(db + h_len, 0, ps_len);
     db[h_len + ps_len] = 0x01;
-    memcpy(db + h_len + ps_len + 1, input, input_len);
+    XMemcpy(db + h_len + ps_len + 1, input, input_len);
     /* dbMask = MGF1(seed, db_len); maskedDB = db XOR dbMask */
     if (!xcmgf1(db_mask, db_len, seed, h_len, alg)) goto cleanup;
     {
@@ -10563,14 +10563,14 @@ static bool xcrsa_oaep_pad(uint8_t *em, size_t k, XCryptographicHash_Algorithm a
     }
     /* 0x00 || maskedSeed || maskedDB */
     em[0] = 0x00;
-    memcpy(em + 1, seed_mask, h_len);
-    memcpy(em + 1 + h_len, db, db_len);
+    XMemcpy(em + 1, seed_mask, h_len);
+    XMemcpy(em + 1 + h_len, db, db_len);
     ok = true;
 cleanup:
-    if (seed) { memset(seed, 0, h_len); XFree_System(seed); }
-    if (db) { memset(db, 0, db_len); XFree_System(db); }
-    if (db_mask) { memset(db_mask, 0, db_len); XFree_System(db_mask); }
-    if (seed_mask) { memset(seed_mask, 0, h_len); XFree_System(seed_mask); }
+    if (seed) { XMemset(seed, 0, h_len); XFree_System(seed); }
+    if (db) { XMemset(db, 0, db_len); XFree_System(db); }
+    if (db_mask) { XMemset(db_mask, 0, db_len); XFree_System(db_mask); }
+    if (seed_mask) { XMemset(seed_mask, 0, h_len); XFree_System(seed_mask); }
     return ok;
 }
 
@@ -10602,16 +10602,16 @@ static bool xcrsa_oaep_unpad(const uint8_t *em, size_t k, XCryptographicHash_Alg
                                           label ? (const char *)label : (const char *)"",
                                           label_len, alg).m_data) {
 
-            memset(lh, 0, h_len);
+            XMemset(lh, 0, h_len);
             XFree_System(lh);
             goto cleanup;
         }
-        if (memcmp(lh, db, h_len) != 0) {
-            memset(lh, 0, h_len);
+        if (XMemcmp(lh, db, h_len) != 0) {
+            XMemset(lh, 0, h_len);
             XFree_System(lh);
             goto cleanup;
         }
-        memset(lh, 0, h_len);
+        XMemset(lh, 0, h_len);
         XFree_System(lh);
     }
 
@@ -10621,12 +10621,12 @@ static bool xcrsa_oaep_unpad(const uint8_t *em, size_t k, XCryptographicHash_Alg
     if (i >= db_len || db[i] != 0x01) {  goto cleanup; }
     ++i;
     if (db_len - i > output_size) goto cleanup;
-    memcpy(output, db + i, db_len - i);
+    XMemcpy(output, db + i, db_len - i);
     *output_len = db_len - i;
     ok = true;
 cleanup:
-    if (seed_mask) { memset(seed_mask, 0, h_len); XFree_System(seed_mask); }
-    if (db) { memset(db, 0, db_len); XFree_System(db); }
+    if (seed_mask) { XMemset(seed_mask, 0, h_len); XFree_System(seed_mask); }
+    if (db) { XMemset(db, 0, db_len); XFree_System(db); }
     return ok;
 }
 
@@ -10646,17 +10646,17 @@ static bool xcrsa_pss_encode(uint8_t *em, size_t k, XCryptographicHash_Algorithm
     db_mask = (uint8_t *)XMalloc_System(db_len);
     h2 = (uint8_t *)XMalloc_System(h_len);
     if (!db || !db_mask || !h2) goto cleanup;
-    memset(db, 0, ps_len);
+    XMemset(db, 0, ps_len);
     db[ps_len] = 0x01;
-    memcpy(db + ps_len + 1, salt, salt_len);
+    XMemcpy(db + ps_len + 1, salt, salt_len);
     /* H = Hash(0x00 00 00 00 00 00 00 00 || hash || salt) */
     {
         uint8_t *buf = (uint8_t *)XMalloc_System(8 + h_len + salt_len);
         XByteArrayView views[3];
         if (!buf) goto cleanup;
-        memset(buf, 0, 8);
-        memcpy(buf + 8, hash, h_len);
-        memcpy(buf + 8 + h_len, salt, salt_len);
+        XMemset(buf, 0, 8);
+        XMemcpy(buf + 8, hash, h_len);
+        XMemcpy(buf + 8 + h_len, salt, salt_len);
         views[0].m_data = buf;
         views[0].m_size = 8;
         views[1].m_data = hash;
@@ -10664,11 +10664,11 @@ static bool xcrsa_pss_encode(uint8_t *em, size_t k, XCryptographicHash_Algorithm
         views[2].m_data = salt;
         views[2].m_size = (int64_t)salt_len;
         if (!XCryptographicHash_hashInto_1((char *)h2, h_len, views, 3, alg).m_data) {
-            memset(buf, 0, 8 + h_len + salt_len);
+            XMemset(buf, 0, 8 + h_len + salt_len);
             XFree_System(buf);
             goto cleanup;
         }
-        memset(buf, 0, 8 + h_len + salt_len);
+        XMemset(buf, 0, 8 + h_len + salt_len);
         XFree_System(buf);
     }
     /* dbMask = MGF1(H, db_len); maskedDB = DB XOR dbMask */
@@ -10680,14 +10680,14 @@ static bool xcrsa_pss_encode(uint8_t *em, size_t k, XCryptographicHash_Algorithm
     /* 清掉 maskedDB 最高位（用于非整字节模数，模数高位为 0）。 */
     db[0] &= 0x7f;
     /* EM = maskedDB || H || 0xbc */
-    memcpy(em, db, db_len);
-    memcpy(em + db_len, h2, h_len);
+    XMemcpy(em, db, db_len);
+    XMemcpy(em + db_len, h2, h_len);
     em[k - 1] = 0xbc;
     ok = true;
 cleanup:
-    if (db) { memset(db, 0, db_len); XFree_System(db); }
-    if (db_mask) { memset(db_mask, 0, db_len); XFree_System(db_mask); }
-    if (h2) { memset(h2, 0, h_len); XFree_System(h2); }
+    if (db) { XMemset(db, 0, db_len); XFree_System(db); }
+    if (db_mask) { XMemset(db_mask, 0, db_len); XFree_System(db_mask); }
+    if (h2) { XMemset(h2, 0, h_len); XFree_System(h2); }
     return ok;
 }
 
@@ -10707,7 +10707,7 @@ static bool xcrsa_pss_verify(uint8_t *em, size_t k, XCryptographicHash_Algorithm
     db_mask = (uint8_t *)XMalloc_System(db_len);
     h2 = (uint8_t *)XMalloc_System(h_len);
     if (!db || !db_mask || !h2) goto cleanup;
-    memcpy(db, em, db_len);
+    XMemcpy(db, em, db_len);
     /* dbMask = MGF1(H, db_len); H 在 em 中位于 db 之后 */
     if (!xcmgf1(db_mask, db_len, em + db_len, h_len, alg)) goto cleanup;
     {
@@ -10730,9 +10730,9 @@ static bool xcrsa_pss_verify(uint8_t *em, size_t k, XCryptographicHash_Algorithm
         /* H = Hash(8 zero bytes || hash || salt) */
         buf = (uint8_t *)XMalloc_System(8 + h_len + salt_len);
         if (!buf) goto cleanup;
-        memset(buf, 0, 8);
-        memcpy(buf + 8, hash, h_len);
-        memcpy(buf + 8 + h_len, salt_in_db, salt_len);
+        XMemset(buf, 0, 8);
+        XMemcpy(buf + 8, hash, h_len);
+        XMemcpy(buf + 8 + h_len, salt_in_db, salt_len);
         views[0].m_data = buf;
         views[0].m_size = 8;
         views[1].m_data = hash;
@@ -10740,19 +10740,19 @@ static bool xcrsa_pss_verify(uint8_t *em, size_t k, XCryptographicHash_Algorithm
         views[2].m_data = salt_in_db;
         views[2].m_size = (int64_t)salt_len;
         if (!XCryptographicHash_hashInto_1((char *)h2, h_len, views, 3, alg).m_data) {
-            memset(buf, 0, 8 + h_len + salt_len);
+            XMemset(buf, 0, 8 + h_len + salt_len);
             XFree_System(buf);
             goto cleanup;
         }
-        memset(buf, 0, 8 + h_len + salt_len);
+        XMemset(buf, 0, 8 + h_len + salt_len);
         XFree_System(buf);
     }
-    if (memcmp(h2, em + db_len, h_len) != 0) goto cleanup;
+    if (XMemcmp(h2, em + db_len, h_len) != 0) goto cleanup;
     ok = true;
 cleanup:
-    if (db) { memset(db, 0, db_len); XFree_System(db); }
-    if (db_mask) { memset(db_mask, 0, db_len); XFree_System(db_mask); }
-    if (h2) { memset(h2, 0, h_len); XFree_System(h2); }
+    if (db) { XMemset(db, 0, db_len); XFree_System(db); }
+    if (db_mask) { XMemset(db_mask, 0, db_len); XFree_System(db_mask); }
+    if (h2) { XMemset(h2, 0, h_len); XFree_System(h2); }
     return ok;
 }
 
@@ -10825,7 +10825,7 @@ XCryptographic_RsaKey *XCryptographic_rsaImportPrivateKey(XByteArrayView der)
     if (der.m_size < 0 || !XCRYPTOGRAPHIC_RSA_ON) return NULL;
     result = (XCryptographic_RsaKey *)XMalloc_System(sizeof(*result));
     if (!result) return NULL;
-    memset(result, 0, sizeof(*result));
+    XMemset(result, 0, sizeof(*result));
     if (!xcrsa_key_init(result)) {
         XFree_System(result);
         return NULL;
@@ -10844,7 +10844,7 @@ XCryptographic_RsaKey *XCryptographic_rsaImportPublicKey(XByteArrayView der)
     if (der.m_size < 0 || !XCRYPTOGRAPHIC_RSA_ON) return NULL;
     result = (XCryptographic_RsaKey *)XMalloc_System(sizeof(*result));
     if (!result) return NULL;
-    memset(result, 0, sizeof(*result));
+    XMemset(result, 0, sizeof(*result));
     if (!xcrsa_key_init(result)) {
         XFree_System(result);
         return NULL;
@@ -10859,7 +10859,13 @@ XCryptographic_RsaKey *XCryptographic_rsaImportPublicKey(XByteArrayView der)
 
 void XCryptographic_rsaDestroyKey(XCryptographic_RsaKey *key)
 {
-    if (key) xcrsa_key_free(key);
+    if (!key) return;
+    /* [2026-12-11 ASan] rsaImport / rsaGenerateKey 返回的是 XMalloc_System
+     * 分配的完整密钥壳（Opaque 类型，调用方无法栈分配）；旧实现只
+     * xcrsa_key_free 释放内部大整数、memset 清零，却不释放壳本身 ⇒
+     * 每个密钥漏 sizeof(壳)=224B（ASan xcryptographic 4×224B）。 */
+    xcrsa_key_free(key);
+    XFree_System(key);
 }
 
 size_t XCryptographic_rsaKeyBytes(const XCryptographic_RsaKey *key)
@@ -10892,12 +10898,12 @@ XByteArrayView XCryptographic_rsaExportPublicKeyInto(char *buffer, size_t buffer
     pos = xcder_write_integer(tmp, pos, &key->n);
     pos = xcder_write_integer(tmp, pos, &key->e);
     if (pos != total_len) {
-        memset(tmp, 0, total_len);
+        XMemset(tmp, 0, total_len);
         XFree_System(tmp);
         return empty;
     }
-    memcpy(buffer, tmp, total_len);
-    memset(tmp, 0, total_len);
+    XMemcpy(buffer, tmp, total_len);
+    XMemset(tmp, 0, total_len);
     XFree_System(tmp);
     result.m_data = (const uint8_t *)buffer;
     result.m_size = (int64_t)total_len;
@@ -10939,12 +10945,12 @@ XByteArrayView XCryptographic_rsaExportPrivateKeyInto(
     tmp[pos++] = 0x00;
     for (i = 0; i < 8; ++i) pos = xcder_write_integer(tmp, pos, fields[i]);
     if (pos != total_len) {
-        memset(tmp, 0, total_len);
+        XMemset(tmp, 0, total_len);
         XFree_System(tmp);
         return empty;
     }
-    memcpy(buffer, tmp, total_len);
-    memset(tmp, 0, total_len);
+    XMemcpy(buffer, tmp, total_len);
+    XMemset(tmp, 0, total_len);
     XFree_System(tmp);
     result.m_data = (const uint8_t *)buffer;
     result.m_size = (int64_t)total_len;
@@ -11000,7 +11006,7 @@ XCryptographic_RsaKey *XCryptographic_rsaGenerateKey(unsigned bits, uint32_t exp
     if (!XCRYPTOGRAPHIC_RSA_ON) return NULL;
     result = (XCryptographic_RsaKey *)XMalloc_System(sizeof(*result));
     if (!result) return NULL;
-    memset(result, 0, sizeof(*result));
+    XMemset(result, 0, sizeof(*result));
     if (!xcrsa_key_init(result)) {
         XFree_System(result);
         return NULL;
@@ -11054,7 +11060,7 @@ XByteArrayView XCryptographic_rsaEncryptInto(char *buffer, size_t bufferSize,
     result.m_data = (const uint8_t *)buffer;
     result.m_size = (int64_t)k;
 cleanup:
-    if (em) { memset(em, 0, k); XFree_System(em); }
+    if (em) { XMemset(em, 0, k); XFree_System(em); }
     xcbig_free(&m);
     xcbig_free(&c);
     return result;
@@ -11131,7 +11137,7 @@ XByteArrayView XCryptographic_rsaDecryptInto(char *buffer, size_t bufferSize,
     result.m_data = (const uint8_t *)buffer;
     result.m_size = (int64_t)plain_len;
 cleanup:
-    if (em) { memset(em, 0, k); XFree_System(em); }
+    if (em) { XMemset(em, 0, k); XFree_System(em); }
     xcbig_free(&c);
     xcbig_free(&m);
     return result;
@@ -11194,16 +11200,16 @@ XByteArrayView XCryptographic_rsaSignHashInto(char *buffer, size_t bufferSize,
         uint8_t *salt = (uint8_t *)XMalloc_System(salt_len);
         if (!salt) goto cleanup;
         if (!xcryptographic_random(salt, salt_len)) {
-            memset(salt, 0, salt_len);
+            XMemset(salt, 0, salt_len);
             XFree_System(salt);
             goto cleanup;
         }
         if (!xcrsa_pss_encode(em, k, hash_alg, salt, salt_len, hash.m_data, h_len)) {
-            memset(salt, 0, salt_len);
+            XMemset(salt, 0, salt_len);
             XFree_System(salt);
             goto cleanup;
         }
-        memset(salt, 0, salt_len);
+        XMemset(salt, 0, salt_len);
         XFree_System(salt);
     } else {
         goto cleanup;
@@ -11215,7 +11221,7 @@ XByteArrayView XCryptographic_rsaSignHashInto(char *buffer, size_t bufferSize,
     result.m_data = (const uint8_t *)buffer;
     result.m_size = (int64_t)k;
 cleanup:
-    if (em) { memset(em, 0, k); XFree_System(em); }
+    if (em) { XMemset(em, 0, k); XFree_System(em); }
     xcbig_free(&m);
     xcbig_free(&s);
     return result;
@@ -11281,7 +11287,7 @@ bool XCryptographic_rsaVerifyHash(const XCryptographic_RsaKey *key,
         ok = xcrsa_pss_verify(em, k, hash_alg, NULL, salt_len, hash.m_data, h_len);
     }
 cleanup:
-    if (em) { memset(em, 0, k); XFree_System(em); }
+    if (em) { XMemset(em, 0, k); XFree_System(em); }
     xcbig_free(&s);
     xcbig_free(&m);
     return ok;

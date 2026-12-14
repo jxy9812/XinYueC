@@ -912,7 +912,7 @@ bool XAndroid_clipboardGetText(char** outText)
     len = (*env)->GetStringUTFLength(env, jstr);
     copy = (char*)XMalloc_System((size_t)len + 1u);
     if (copy) {
-        memcpy(copy, utf, (size_t)len);
+        XMemcpy(copy, utf, (size_t)len);
         copy[len] = '\0';
         *outText = copy;
     }
@@ -1162,7 +1162,7 @@ bool XAndroid_netDhcpInfo(XAndroidDhcpInfo* outInfo)
     jfieldID fid;
 
     if (!outInfo) return false;
-    memset(outInfo, 0, sizeof(*outInfo));
+    XMemset(outInfo, 0, sizeof(*outInfo));
     env = xsys_androidEnv();
     if (!env) return false;
     mgr = xsys_systemService(env, "wifi");
@@ -1419,7 +1419,7 @@ int XAndroid_wifiScanResults(XAndroidWifiScanItem* items, int max)
             continue;
         }
         resCls = (*env)->GetObjectClass(env, result);
-        memset(&items[i], 0, sizeof(items[i]));
+        XMemset(&items[i], 0, sizeof(items[i]));
         fid = (*env)->GetFieldID(env, resCls, "SSID",
                                  "Ljava/lang/String;");
         if (fid) {
@@ -1518,7 +1518,7 @@ bool XAndroid_wifiConnection(char* outSsid, int ssidCap,
         if (end > begin) {
             size_t n = end - begin;
             if (n >= (size_t)ssidCap) n = (size_t)ssidCap - 1u;
-            memcpy(outSsid, utf + begin, n);
+            XMemcpy(outSsid, utf + begin, n);
             outSsid[n] = '\0';
         }
     }

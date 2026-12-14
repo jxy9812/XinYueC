@@ -179,7 +179,7 @@ static void xgpio_v2_config(const XGpioConfig* config,
                             bool includeEdges,
                             struct gpio_v2_line_config* result)
 {
-    memset(result, 0, sizeof(*result));
+    XMemset(result, 0, sizeof(*result));
     result->flags = xgpio_v2_flags(config, includeEdges);
     if (config->m_direction == XGpioDirection_Output) {
         result->attrs[result->num_attrs].attr.id = GPIO_V2_LINE_ATTR_ID_OUTPUT_VALUES;
@@ -199,11 +199,11 @@ static bool xgpio_v2_request(int chipFd, const XGpioConfig* config,
                              XGpioLevel outputLevel, int* lineFd, int* errorValue)
 {
     struct gpio_v2_line_request request;
-    memset(&request, 0, sizeof(request));
+    XMemset(&request, 0, sizeof(request));
     request.offsets[0] = config->m_pin.m_line;
     request.num_lines = 1u;
     request.event_buffer_size = 16u;
-    memcpy(request.consumer, XGPIO_CONSUMER, sizeof(XGPIO_CONSUMER));
+    XMemcpy(request.consumer, XGPIO_CONSUMER, sizeof(XGPIO_CONSUMER));
     xgpio_v2_config(config, outputLevel, false, &request.config);
     if (ioctl(chipFd, GPIO_V2_GET_LINE_IOCTL, &request) < 0) {
         if (errorValue) *errorValue = errno;
@@ -238,12 +238,12 @@ static bool xgpio_v1_request(int chipFd, const XGpioConfig* config,
     struct gpiohandle_request request;
     uint32_t flags = config->m_direction == XGpioDirection_Input
                    ? GPIOHANDLE_REQUEST_INPUT : GPIOHANDLE_REQUEST_OUTPUT;
-    memset(&request, 0, sizeof(request));
+    XMemset(&request, 0, sizeof(request));
     request.lineoffsets[0] = config->m_pin.m_line;
     request.lines = 1u;
     request.flags = flags;
     request.default_values[0] = outputLevel == XGpioLevel_High ? 1u : 0u;
-    memcpy(request.consumer_label, XGPIO_CONSUMER, sizeof(XGPIO_CONSUMER));
+    XMemcpy(request.consumer_label, XGPIO_CONSUMER, sizeof(XGPIO_CONSUMER));
     if (ioctl(chipFd, GPIO_GET_LINEHANDLE_IOCTL, &request) < 0) {
         if (errorValue) *errorValue = errno;
         return false;
@@ -257,7 +257,7 @@ static bool xgpio_read_fd(bool v2, int lineFd, XGpioLevel* level, int* errorValu
     if (v2) {
 #if XGPIO_HAVE_V2
         struct gpio_v2_line_values values;
-        memset(&values, 0, sizeof(values));
+        XMemset(&values, 0, sizeof(values));
         values.mask = 1u;
         if (ioctl(lineFd, GPIO_V2_LINE_GET_VALUES_IOCTL, &values) < 0) {
             if (errorValue) *errorValue = errno;
@@ -271,7 +271,7 @@ static bool xgpio_read_fd(bool v2, int lineFd, XGpioLevel* level, int* errorValu
 #endif
     } else {
         struct gpiohandle_data values;
-        memset(&values, 0, sizeof(values));
+        XMemset(&values, 0, sizeof(values));
         if (ioctl(lineFd, GPIOHANDLE_GET_LINE_VALUES_IOCTL, &values) < 0) {
             if (errorValue) *errorValue = errno;
             return false;
@@ -286,7 +286,7 @@ static bool xgpio_write_fd(bool v2, int lineFd, XGpioLevel level, int* errorValu
     if (v2) {
 #if XGPIO_HAVE_V2
         struct gpio_v2_line_values values;
-        memset(&values, 0, sizeof(values));
+        XMemset(&values, 0, sizeof(values));
         values.bits = level == XGpioLevel_High ? 1u : 0u;
         values.mask = 1u;
         if (ioctl(lineFd, GPIO_V2_LINE_SET_VALUES_IOCTL, &values) < 0) {
@@ -300,7 +300,7 @@ static bool xgpio_write_fd(bool v2, int lineFd, XGpioLevel level, int* errorValu
 #endif
     } else {
         struct gpiohandle_data values;
-        memset(&values, 0, sizeof(values));
+        XMemset(&values, 0, sizeof(values));
         values.values[0] = level == XGpioLevel_High ? 1u : 0u;
         if (ioctl(lineFd, GPIOHANDLE_SET_LINE_VALUES_IOCTL, &values) < 0) {
             if (errorValue) *errorValue = errno;
@@ -382,7 +382,7 @@ static bool xgpio_open_config(XGpio* gpio, const XGpioConfig* config,
     }
     if (chipFd < 0)
         return xgpio_fail(gpio, xgpio_error_from_errno(errno), errno);
-    memset(&chipInfo, 0, sizeof(chipInfo));
+    XMemset(&chipInfo, 0, sizeof(chipInfo));
     if (ioctl(chipFd, GPIO_GET_CHIPINFO_IOCTL, &chipInfo) < 0) {
         errorValue = errno;
         close(chipFd);

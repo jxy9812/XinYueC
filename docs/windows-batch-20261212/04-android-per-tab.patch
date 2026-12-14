@@ -1,0 +1,603 @@
+diff --git a/Drive/Android/Graphics/XAndroidA11yNodes.h b/Drive/Android/Graphics/XAndroidA11yNodes.h
+index 92957793..b2845871 100644
+--- a/Drive/Android/Graphics/XAndroidA11yNodes.h
++++ b/Drive/Android/Graphics/XAndroidA11yNodes.h
+@@ -18,6 +18,7 @@
+ #define XA11Y_FLAG_VISIBLE    0x0008
+ #define XA11Y_FLAG_EDITABLE   0x0010
+ #define XA11Y_FLAG_CHECKED    0x0020
++#define XA11Y_FLAG_SELECTED   0x0040  /* [2026-12-12] 页签/列表项选中态。 */
+ 
+ /** 读屏器动作（Java 投递 → 渲染线程消费）。 */
+ #define XA11Y_ACTION_CLICK     1
+@@ -28,6 +29,9 @@ typedef struct XAndroidA11yNode {
+     int parent;            /**< 父节点下标；根为 -1。 */
+     int firstChild;        /**< 首个子节点下标；无子为 -1。 */
+     int childCount;        /**< 子节点数。 */
++    int childIndex;        /**< [2026-12-12] 控件内子槽位下标：-1=控件节点
++                            *   自身；>=0=XAccessibleChildProvider 的槽位
++                            *   （页签条的第 n 个页签/滚动按钮）。 */
+     int flags;             /**< XA11Y_FLAG_* 位集。 */
+     int x, y, w, h;        /**< 屏幕物理像素矩形。 */
+     char className[48];    /**< 安卓类名（如 android.widget.Button）。 */
+diff --git a/Drive/Android/Graphics/XPlatformAccessibilityJNI_android.c b/Drive/Android/Graphics/XPlatformAccessibilityJNI_android.c
+index 65c5b694..378f5e62 100644
+--- a/Drive/Android/Graphics/XPlatformAccessibilityJNI_android.c
++++ b/Drive/Android/Graphics/XPlatformAccessibilityJNI_android.c
+@@ -55,14 +55,14 @@ static jobjectArray xa11y_nativeNodeInfo(JNIEnv* env, jclass cls,
+     jobjectArray result;
+     char flagsText[16];
+     char numText[16];
+-    jstring items[11];
++    jstring items[12];
+ 
+     (void)cls;
+     if (!XAndroid_a11yNodeInfo((int)index, &node)) return NULL;
+ 
+     stringClass = (*env)->FindClass(env, "java/lang/String");
+     if (!stringClass) return NULL;
+-    result = (*env)->NewObjectArray(env, 11, stringClass, NULL);
++    result = (*env)->NewObjectArray(env, 12, stringClass, NULL);
+     if (!result) return NULL;
+ 
+     snprintf(flagsText, sizeof(flagsText), "%d", node.flags);
+@@ -85,8 +85,12 @@ static jobjectArray xa11y_nativeNodeInfo(JNIEnv* env, jclass cls,
+     items[9] = (*env)->NewStringUTF(env, numText);
+     snprintf(numText, sizeof(numText), "%d", node.childCount);
+     items[10] = (*env)->NewStringUTF(env, numText);
++    /* [2026-12-12] 第 12 项：控件内子槽位下标（-1=控件节点自身；
++     * >=0=页签/滚动按钮槽位，动作回投用）。 */
++    snprintf(numText, sizeof(numText), "%d", node.childIndex);
++    items[11] = (*env)->NewStringUTF(env, numText);
+ 
+-    for (int i = 0; i < 11; ++i) {
++    for (int i = 0; i < 12; ++i) {
+         if (!items[i]) items[i] = (*env)->NewStringUTF(env, "");
+         (*env)->SetObjectArrayElement(env, result, i, items[i]);
+     }
+diff --git a/Drive/Android/Graphics/XPlatformAccessibility_android.c b/Drive/Android/Graphics/XPlatformAccessibility_android.c
+index 4f968220..dbdb868b 100644
+--- a/Drive/Android/Graphics/XPlatformAccessibility_android.c
++++ b/Drive/Android/Graphics/XPlatformAccessibility_android.c
+@@ -22,6 +22,11 @@
+  *             安卓类名用官方 android.widget.* 名称，读屏器据此播报
+  *             "按钮/编辑框/文本"。
+  *
++ *             [2026-12-12 草案] 消费 XAccessibleChildProvider：控件内子槽位
++ *             （页签条的页签/滚动按钮）作为合成节点进快照（childIndex 记入
++ *             XAndroidA11yNode），动作回投走 provider->pressChild；容器角色
++ *             PageTabList 映射 android.widget.TabWidget。
++ *
+  *             坐标口径：控件全局逻辑坐标（XWidget_mapToGlobal）→ 安卓需要
+  *             **屏幕物理像素**：× dpr + 窗口屏幕原点。原点与触摸通道
+  *             **同源同口**（C-1 统一 2026-11-14）：经 XPad_inputOrigin
+@@ -86,6 +91,10 @@ static XAndroidA11ySnapshot g_xa11yPublished; /**< 已发布副本（Java 读）
+ static XAndroidA11ySnapshot g_xa11yBuilding;  /**< 渲染线程构建中。 */
+ static XWidget** g_xa11yPublishedWidgets = NULL; /**< 已发布：节点→控件。 */
+ static XWidget** g_xa11yBuildingWidgets = NULL;  /**< 构建中：节点→控件。 */
++/* [2026-12-12] 与 widgets 同序的子槽位下标：-1=控件节点自身；>=0=
++ * XAccessibleChildProvider 槽位。动作回投要据此分派 pressChild。 */
++static int* g_xa11yPublishedChildIndexes = NULL;
++static int* g_xa11yBuildingChildIndexes = NULL;
+ static int g_xa11yPublishedWidgetCapacity = 0;
+ static int g_xa11yBuildingWidgetCapacity = 0;
+ static bool g_xa11yDirty = true;              /**< 树变化待重建标志。 */
+@@ -123,7 +132,8 @@ void XPad_inputOrigin(int* outX, int* outY);
+ typedef struct XAndroidA11yBuilder {
+     XAndroidA11ySnapshot* snapshot;
+     XWidget** widgets;     /**< 节点→控件指针（与 snapshot 同序）。 */
+-    int widgetCapacity;    /**< widgets 容量。 */
++    int* childIndexes;     /**< 节点→子槽位下标（与 snapshot 同序）。 */
++    int widgetCapacity;    /**< widgets/childIndexes 容量。 */
+     float dpr;              /**< 设备像素比（逻辑→物理）。 */
+     int originX, originY;   /**< 窗口屏幕原点（物理像素）。 */
+ } XAndroidA11yBuilder;
+@@ -134,7 +144,7 @@ static int xa11y_appendNode(XAndroidA11ySnapshot* snapshot,
+ {
+     if (snapshot->count >= snapshot->capacity) {
+         int newCapacity = snapshot->capacity ? snapshot->capacity * 2 : 64;
+-        XAndroidA11yNode* grown = (XAndroidA11yNode*)realloc(
++        XAndroidA11yNode* grown = (XAndroidA11yNode*)XRealloc_System(
+             snapshot->nodes, (size_t)newCapacity * sizeof(XAndroidA11yNode));
+         if (!grown) return -1;
+         snapshot->nodes = grown;
+@@ -144,6 +154,30 @@ static int xa11y_appendNode(XAndroidA11ySnapshot* snapshot,
+     return snapshot->count++;
+ }
+ 
++/** @brief 记录节点→控件/子槽位映射（动作回投用；与快照同序扩容）。
++ *  @details widgets 与 childIndexes 必须同容量；两数组任一 realloc 失败
++ *           时不推进容量（已成功的那一只保留新地址但按旧容量使用，
++ *           后续再扩容仍安全）。 */
++static void xa11y_trackNode(XAndroidA11yBuilder* builder, int index,
++                            XWidget* widget, int childIndex)
++{
++    if (!builder || index < 0) return;
++    if (index >= builder->widgetCapacity) {
++        int newCap = builder->widgetCapacity ? builder->widgetCapacity * 2
++                                             : 64;
++        XWidget** grownWidgets = (XWidget**)XRealloc_System(
++            builder->widgets, (size_t)newCap * sizeof(XWidget*));
++        int* grownIndexes = (int*)XRealloc_System(
++            builder->childIndexes, (size_t)newCap * sizeof(int));
++        if (grownWidgets) builder->widgets = grownWidgets;
++        if (grownIndexes) builder->childIndexes = grownIndexes;
++        if (!grownWidgets || !grownIndexes) return;
++        builder->widgetCapacity = newCap;
++    }
++    builder->widgets[index] = widget;
++    builder->childIndexes[index] = childIndex;
++}
++
+ /** @brief 控件 → 安卓类名（角色判定；未知者按通用 View）。
+  *  @details 按钮族用 **XAbstractButton_isInstance**（走框架的派生类登记
+  *           表）而非 vtable 身份相等——后者只认 XPushButton/XCheckBox 本身，
+@@ -201,7 +235,7 @@ static void xa11y_copyUtf8(char* out, const char* src, size_t cap)
+             continue;
+         }
+         if (i + len + 1 > cap) break;   /* 整字放不下：舍弃，保 NUL 位。 */
+-        memcpy(out + i, src + i, len);
++        XMemcpy(out + i, src + i, len);
+         i += len;
+     }
+     out[i] = '\0';
+@@ -303,10 +337,11 @@ static int xa11y_emitWidget(XAndroidA11yBuilder* builder, XWidget* widget,
+     if (!widget || !builder || !builder->snapshot) return -1;
+     if (!XWidget_isVisible(widget)) return -1;
+ 
+-    memset(&node, 0, sizeof(node));
++    XMemset(&node, 0, sizeof(node));
+     node.parent = parentIndex;
+     node.firstChild = -1;
+     node.childCount = 0;
++    node.childIndex = -1;
+     node.flags = XA11Y_FLAG_VISIBLE;
+     if (XWidget_isEnabled(widget)) node.flags |= XA11Y_FLAG_ENABLED;
+     if (XWidget_focusPolicy(widget) != XWidgetFocusPolicy_NoFocus)
+@@ -314,6 +349,18 @@ static int xa11y_emitWidget(XAndroidA11yBuilder* builder, XWidget* widget,
+ 
+     strncpy(node.className, xa11y_classNameOf(widget),
+             sizeof(node.className) - 1u);
++    /* [2026-12-12] 容器角色：页签条按 XAccessibleChildProvider 的
++     * containerRole 报 android.widget.TabWidget（TalkBack 据此念
++     * "标签页列表"；子槽位则按页签报 Button）。 */
++    {
++        const XAccessibleChildProvider* provider =
++            XPlatformAccessibility_childProviderFor(widget);
++        if (provider && provider->containerRole &&
++            provider->containerRole(widget) ==
++                XAccessibleChildRole_PageTabList)
++            strncpy(node.className, "android.widget.TabWidget",
++                    sizeof(node.className) - 1u);
++    }
+     xa11y_readText(widget, node.className, node.text, sizeof(node.text));
+     xa11y_readDescription(widget, node.description,
+                            sizeof(node.description));
+@@ -350,16 +397,91 @@ static int xa11y_emitWidget(XAndroidA11yBuilder* builder, XWidget* widget,
+ 
+     index = xa11y_appendNode(builder->snapshot, &node);
+     if (index < 0) return -1;
+-    /* 记录节点→控件指针（动作回投用；同序增长）。 */
+-    if (index >= builder->widgetCapacity) {
+-        int newCap = builder->widgetCapacity ? builder->widgetCapacity * 2 : 64;
+-        XWidget** grown = (XWidget**)realloc(builder->widgets,
+-                                             (size_t)newCap * sizeof(XWidget*));
+-        if (!grown) return index;
+-        builder->widgets = grown;
+-        builder->widgetCapacity = newCap;
++    /* 记录节点→控件指针/子槽位（动作回投用；同序增长）。 */
++    xa11y_trackNode(builder, index, widget, -1);
++    return index;
++}
++
++/** @brief 发射一个控件内子槽位节点（页签/滚动按钮）。
++ *  @details [2026-12-12] 消费 XAccessibleChildProvider：控件树快照此前只
++ *           展开 XObject 子控件，页签条内部的页签在 TalkBack 里不可见
++ *           （只能听到"页签条"整体）。本函数把 childInfo 的角色/名称/
++ *           描述/矩形/状态映射成 Android 节点；childIndex 记入节点快照，
++ *           动作回投据此调 pressChild（与 posix AT-SPI 的 per-tab 动作
++ *           同源）。不可用/不可见的滚动按钮直接跳过（未溢出时与 Qt 的
++ *           hide 口径一致）。
++ *  @return 节点下标；跳过返回 -1。 */
++static int xa11y_emitChild(XAndroidA11yBuilder* builder, XWidget* widget,
++                           int parentIndex, int childIndex)
++{
++    XAndroidA11yNode node;
++    XAccessibleChildInfo info;
++    const XAccessibleChildProvider* provider;
++    int index;
++
++    if (!builder || !builder->snapshot || !widget || childIndex < 0)
++        return -1;
++    provider = XPlatformAccessibility_childProviderFor(widget);
++    if (!provider || !provider->childInfo(widget, childIndex, &info))
++        return -1;
++    /* 滚动按钮在未溢出时不可用：与 Qt 的 hide 口径一致，跳过噪音节点；
++     * 页签即使状态位缺 VISIBLE 也保留（父可见即应可读）。 */
++    if (info.role == XAccessibleChildRole_Button && !info.actionable) {
++        if (info.name) XClassDelete((XClass*)info.name);
++        if (info.description) XClassDelete((XClass*)info.description);
++        if (info.help) XClassDelete((XClass*)info.help);
++        return -1;
+     }
+-    builder->widgets[index] = widget;
++
++    XMemset(&node, 0, sizeof(node));
++    node.parent = parentIndex;
++    node.firstChild = -1;
++    node.childCount = 0;
++    node.childIndex = childIndex;
++    if (info.state & XACCESSIBLE_STATE_VISIBLE)
++        node.flags |= XA11Y_FLAG_VISIBLE;
++    if (info.state & XACCESSIBLE_STATE_SHOWING)
++        node.flags |= XA11Y_FLAG_VISIBLE;
++    if (info.state & XACCESSIBLE_STATE_ENABLED)
++        node.flags |= XA11Y_FLAG_ENABLED;
++    if (info.state & XACCESSIBLE_STATE_FOCUSABLE)
++        node.flags |= XA11Y_FLAG_FOCUSABLE;
++    if (info.actionable)
++        node.flags |= XA11Y_FLAG_CLICKABLE;
++    if (info.state & XACCESSIBLE_STATE_SELECTED)
++        node.flags |= XA11Y_FLAG_SELECTED;
++    /* 页签/滚动按钮都是可点击语义；未知角色按通用 View。 */
++    strncpy(node.className,
++            info.role == XAccessibleChildRole_PageTab ||
++                    info.role == XAccessibleChildRole_Button
++                ? "android.widget.Button" : "android.view.View",
++            sizeof(node.className) - 1u);
++    if (info.name) {
++        const char* utf8 = XString_toUtf8(info.name);
++        if (utf8) xa11y_copyUtf8(node.text, utf8, sizeof(node.text));
++    }
++    if (info.description) {
++        const char* utf8 = XString_toUtf8(info.description);
++        if (utf8) xa11y_copyUtf8(node.description, utf8,
++                                 sizeof(node.description));
++    } else if (info.help) {
++        const char* utf8 = XString_toUtf8(info.help);
++        if (utf8) xa11y_copyUtf8(node.description, utf8,
++                                 sizeof(node.description));
++    }
++    /* 子槽位矩形由提供者给全局逻辑坐标（XTabBar 的 mapToGlobal 口径），
++     * 与控件节点同一条 dpr+屏幕原点链。 */
++    node.x = (int)((float)info.x * builder->dpr) + builder->originX;
++    node.y = (int)((float)info.y * builder->dpr) + builder->originY;
++    node.w = (int)((float)info.width * builder->dpr);
++    node.h = (int)((float)info.height * builder->dpr);
++
++    index = xa11y_appendNode(builder->snapshot, &node);
++    if (index >= 0)
++        xa11y_trackNode(builder, index, widget, childIndex);
++    if (info.name) XClassDelete((XClass*)info.name);
++    if (info.description) XClassDelete((XClass*)info.description);
++    if (info.help) XClassDelete((XClass*)info.help);
+     return index;
+ }
+ 
+@@ -396,18 +518,20 @@ static XVector* xa11y_collectTopWidgets(void)
+ /** @brief 构建整棵快照（渲染线程调用）——见 xa11y_buildSnapshotBfs 实现。
+  *  @param widgets **节点→控件指针数组的指针**（进出参）：数组在扩容时会
+  *         realloc 换地址，必须把新地址回写给调用方——否则调用方发布出去的
+- *         是扩容前的旧指针（首轮扩容即 realloc(NULL,…) → 旧值 NULL），
++ *         是扩容前的旧指针（首轮扩容即 XRealloc_System(NULL,…) → 旧值 NULL），
+  *         动作回投查表恒空 → 读屏器点按钮落不到控件（真机探针实证：
+  *         baseline 直接 click 槽被调 1 次，a11y 动作回投 0 次）。
+  */
+ static void xa11y_buildSnapshotBfs(XAndroidA11ySnapshot* snapshot,
+-                                   XWidget*** widgets, int* widgetCapacity,
++                                   XWidget*** widgets, int** childIndexes,
++                                   int* widgetCapacity,
+                                    float dpr, int originX, int originY);
+ 
+ /** @brief 队列项（BFS 遍历用）。 */
+ typedef struct XAndroidA11yQueueItem {
+     XWidget* widget;   /**< 待处理控件；NULL = 合成根节点。 */
+     int parent;        /**< 父节点下标。 */
++    int childIndex;    /**< >=0=控件内子槽位；-1=控件节点自身。 */
+ } XAndroidA11yQueueItem;
+ 
+ /** @brief 广度优先构建快照（渲染线程调用）。
+@@ -424,7 +548,8 @@ typedef struct XAndroidA11yQueueItem {
+  *           场景下顶层控件不止一个，Java 侧需要唯一根来挂载整棵树。
+  */
+ static void xa11y_buildSnapshotBfs(XAndroidA11ySnapshot* snapshot,
+-                                   XWidget*** widgets, int* widgetCapacity,
++                                   XWidget*** widgets, int** childIndexes,
++                                   int* widgetCapacity,
+                                    float dpr, int originX, int originY)
+ {
+     XAndroidA11yBuilder builder;
+@@ -439,6 +564,7 @@ static void xa11y_buildSnapshotBfs(XAndroidA11ySnapshot* snapshot,
+     snapshot->count = 0;
+     builder.snapshot = snapshot;
+     builder.widgets = *widgets;
++    builder.childIndexes = *childIndexes;
+     builder.widgetCapacity = *widgetCapacity;
+     builder.dpr = (dpr > 0.0f) ? dpr : 1.0f;
+     builder.originX = originX;
+@@ -447,7 +573,7 @@ static void xa11y_buildSnapshotBfs(XAndroidA11ySnapshot* snapshot,
+     /* ---- 合成根节点（index 0）---- */
+     {
+         XAndroidA11yNode root;
+-        memset(&root, 0, sizeof(root));
++        XMemset(&root, 0, sizeof(root));
+         root.parent = -1;
+         root.firstChild = -1;
+         root.childCount = 0;
+@@ -458,27 +584,18 @@ static void xa11y_buildSnapshotBfs(XAndroidA11ySnapshot* snapshot,
+         if (rootIndex < 0) {
+             *widgetCapacity = builder.widgetCapacity;
+             *widgets = builder.widgets;
++            *childIndexes = builder.childIndexes;
+             return;
+         }
+-        /* 根节点无对应控件：动作回投查表时按 NULL 跳过。 */
+-        if (rootIndex >= builder.widgetCapacity) {
+-            int newCap = builder.widgetCapacity ? builder.widgetCapacity * 2
+-                                                : 64;
+-            XWidget** grown = (XWidget**)realloc(
+-                builder.widgets, (size_t)newCap * sizeof(XWidget*));
+-            if (grown) {
+-                builder.widgets = grown;
+-                builder.widgetCapacity = newCap;
+-            }
+-        }
+-        if (rootIndex < builder.widgetCapacity)
+-            builder.widgets[rootIndex] = NULL;
++        /* 根节点无对应控件：动作回投查表时按 NULL/-1 跳过。 */
++        xa11y_trackNode(&builder, rootIndex, NULL, -1);
+     }
+ 
+     topWidgets = xa11y_collectTopWidgets();
+     if (!topWidgets) {
+         *widgetCapacity = builder.widgetCapacity;
+         *widgets = builder.widgets;
++        *childIndexes = builder.childIndexes;
+         return;
+     }
+ 
+@@ -489,7 +606,7 @@ static void xa11y_buildSnapshotBfs(XAndroidA11ySnapshot* snapshot,
+         if (queueCount >= queueCapacity) {
+             int newCap = queueCapacity ? queueCapacity * 2 : 64;
+             XAndroidA11yQueueItem* grown =
+-                (XAndroidA11yQueueItem*)realloc(
++                (XAndroidA11yQueueItem*)XRealloc_System(
+                     queue, (size_t)newCap * sizeof(XAndroidA11yQueueItem));
+             if (!grown) break;
+             queue = grown;
+@@ -497,6 +614,7 @@ static void xa11y_buildSnapshotBfs(XAndroidA11ySnapshot* snapshot,
+         }
+         queue[queueCount].widget = widget;
+         queue[queueCount].parent = rootIndex;
++        queue[queueCount].childIndex = -1;
+         ++queueCount;
+     }
+     XClassDelete((XClass*)topWidgets);
+@@ -510,9 +628,43 @@ static void xa11y_buildSnapshotBfs(XAndroidA11ySnapshot* snapshot,
+         size_t total;
+ 
+         ++head;
++        if (queue[head - 1].childIndex >= 0) {
++            /* [2026-12-12] 控件内子槽位（页签/滚动按钮）：叶子节点，
++             * 不展开 XObject 子树。 */
++            (void)xa11y_emitChild(&builder, widget, parentIndex,
++                                  queue[head - 1].childIndex);
++            continue;
++        }
+         index = xa11y_emitWidget(&builder, widget, parentIndex);
+         if (index < 0) continue; /* 不可见控件：连同子树一起剪掉。 */
+ 
++        /* 先入队控件内子槽位（页签/滚动按钮），再入队 XObject 子控件：
++         * BFS 出队序即发射序 ⇒ 同一父节点的直接子节点下标仍连续。 */
++        {
++            const XAccessibleChildProvider* provider =
++                XPlatformAccessibility_childProviderFor(widget);
++            if (provider) {
++                int childCount = provider->childCount(widget);
++                int ci;
++                for (ci = 0; ci < childCount; ++ci) {
++                    if (queueCount >= queueCapacity) {
++                        int newCap = queueCapacity ? queueCapacity * 2 : 64;
++                        XAndroidA11yQueueItem* grown =
++                            (XAndroidA11yQueueItem*)XRealloc_System(
++                                queue, (size_t)newCap *
++                                           sizeof(XAndroidA11yQueueItem));
++                        if (!grown) break;
++                        queue = grown;
++                        queueCapacity = newCap;
++                    }
++                    queue[queueCount].widget = widget;
++                    queue[queueCount].parent = index;
++                    queue[queueCount].childIndex = ci;
++                    ++queueCount;
++                }
++            }
++        }
++
+         children = XObject_children((const XObject*)widget);
+         if (!children) continue;
+         total = XVector_size_base((const XContainer*)children);
+@@ -522,7 +674,7 @@ static void xa11y_buildSnapshotBfs(XAndroidA11ySnapshot* snapshot,
+             if (queueCount >= queueCapacity) {
+                 int newCap = queueCapacity ? queueCapacity * 2 : 64;
+                 XAndroidA11yQueueItem* grown =
+-                    (XAndroidA11yQueueItem*)realloc(
++                    (XAndroidA11yQueueItem*)XRealloc_System(
+                         queue, (size_t)newCap * sizeof(XAndroidA11yQueueItem));
+                 if (!grown) break;
+                 queue = grown;
+@@ -530,6 +682,7 @@ static void xa11y_buildSnapshotBfs(XAndroidA11ySnapshot* snapshot,
+             }
+             queue[queueCount].widget = (XWidget*)child;
+             queue[queueCount].parent = index;
++            queue[queueCount].childIndex = -1;
+             ++queueCount;
+         }
+     }
+@@ -539,8 +692,8 @@ static void xa11y_buildSnapshotBfs(XAndroidA11ySnapshot* snapshot,
+      * 供 Java 侧按 (firstChild, childCount) 取子节点。 */
+     {
+         int n = snapshot->count;
+-        int* first = (int*)calloc((size_t)(n > 0 ? n : 1), sizeof(int));
+-        int* count = (int*)calloc((size_t)(n > 0 ? n : 1), sizeof(int));
++        int* first = (int*)XCalloc_System((size_t)(n > 0 ? n : 1), sizeof(int));
++        int* count = (int*)XCalloc_System((size_t)(n > 0 ? n : 1), sizeof(int));
+         if (first && count) {
+             for (i = 0; i < (size_t)n; ++i) {
+                 int p = snapshot->nodes[i].parent;
+@@ -555,13 +708,14 @@ static void xa11y_buildSnapshotBfs(XAndroidA11ySnapshot* snapshot,
+                 snapshot->nodes[p].childCount = count[p];
+             }
+         }
+-        if (first) free(first);
+-        if (count) free(count);
++        if (first) XFree_System(first);
++        if (count) XFree_System(count);
+     }
+ 
+-    if (queue) free(queue);
++    if (queue) XFree_System(queue);
+     *widgetCapacity = builder.widgetCapacity;
+     *widgets = builder.widgets;
++    *childIndexes = builder.childIndexes;
+ }
+ 
+ /* =========================================================================
+@@ -581,7 +735,7 @@ bool XPlatformAccessibilityDriver_start(XPlatformAccessibility* bridge,
+     if (!nativeState) return false;
+     state = (XPlatformAccessibilityAndroid*)XMalloc_System(sizeof(*state));
+     if (!state) return false;
+-    memset(state, 0, sizeof(*state));
++    XMemset(state, 0, sizeof(*state));
+     state->active = true;
+     *nativeState = state;
+     return true;
+@@ -595,15 +749,19 @@ void XPlatformAccessibilityDriver_stop(void* nativeState)
+     XFree_System(state);
+     /* 释放已发布快照（避免进程退出前残留堆块）。 */
+     pthread_mutex_lock(&g_xa11yMutex);
+-    if (g_xa11yPublished.nodes) free(g_xa11yPublished.nodes);
+-    memset(&g_xa11yPublished, 0, sizeof(g_xa11yPublished));
+-    if (g_xa11yPublishedWidgets) free(g_xa11yPublishedWidgets);
++    if (g_xa11yPublished.nodes) XFree_System(g_xa11yPublished.nodes);
++    XMemset(&g_xa11yPublished, 0, sizeof(g_xa11yPublished));
++    if (g_xa11yPublishedWidgets) XFree_System(g_xa11yPublishedWidgets);
+     g_xa11yPublishedWidgets = NULL;
++    if (g_xa11yPublishedChildIndexes) XFree_System(g_xa11yPublishedChildIndexes);
++    g_xa11yPublishedChildIndexes = NULL;
+     g_xa11yPublishedWidgetCapacity = 0;
+-    if (g_xa11yBuilding.nodes) free(g_xa11yBuilding.nodes);
+-    memset(&g_xa11yBuilding, 0, sizeof(g_xa11yBuilding));
+-    if (g_xa11yBuildingWidgets) free(g_xa11yBuildingWidgets);
++    if (g_xa11yBuilding.nodes) XFree_System(g_xa11yBuilding.nodes);
++    XMemset(&g_xa11yBuilding, 0, sizeof(g_xa11yBuilding));
++    if (g_xa11yBuildingWidgets) XFree_System(g_xa11yBuildingWidgets);
+     g_xa11yBuildingWidgets = NULL;
++    if (g_xa11yBuildingChildIndexes) XFree_System(g_xa11yBuildingChildIndexes);
++    g_xa11yBuildingChildIndexes = NULL;
+     g_xa11yBuildingWidgetCapacity = 0;
+     pthread_mutex_unlock(&g_xa11yMutex);
+ }
+@@ -686,6 +844,7 @@ void xa11y_pumpSnapshot(void)
+     /* 构建到 building（渲染线程私有），完成后整体发布。
+        widgets 数组进出参：扩容后地址会变，必须回写 g_xa11yBuildingWidgets。 */
+     xa11y_buildSnapshotBfs(&g_xa11yBuilding, &g_xa11yBuildingWidgets,
++                        &g_xa11yBuildingChildIndexes,
+                         &g_xa11yBuildingWidgetCapacity, dpr, originX, originY);
+ #ifdef __ANDROID__
+     /* 诊断（一次性）：节点数与首节点角色，logcat tag=XPad。 */
+@@ -702,13 +861,16 @@ void xa11y_pumpSnapshot(void)
+     }
+ #endif
+     pthread_mutex_lock(&g_xa11yMutex);
+-    if (g_xa11yPublished.nodes) free(g_xa11yPublished.nodes);
+-    if (g_xa11yPublishedWidgets) free(g_xa11yPublishedWidgets);
++    if (g_xa11yPublished.nodes) XFree_System(g_xa11yPublished.nodes);
++    if (g_xa11yPublishedWidgets) XFree_System(g_xa11yPublishedWidgets);
++    if (g_xa11yPublishedChildIndexes) XFree_System(g_xa11yPublishedChildIndexes);
+     g_xa11yPublished = g_xa11yBuilding;
+     g_xa11yPublishedWidgets = g_xa11yBuildingWidgets;
++    g_xa11yPublishedChildIndexes = g_xa11yBuildingChildIndexes;
+     g_xa11yPublishedWidgetCapacity = g_xa11yBuildingWidgetCapacity;
+-    memset(&g_xa11yBuilding, 0, sizeof(g_xa11yBuilding));
++    XMemset(&g_xa11yBuilding, 0, sizeof(g_xa11yBuilding));
+     g_xa11yBuildingWidgets = NULL;
++    g_xa11yBuildingChildIndexes = NULL;
+     g_xa11yBuildingWidgetCapacity = 0;
+     pthread_mutex_unlock(&g_xa11yMutex);
+ }
+@@ -780,6 +942,7 @@ static void xa11y_consumePendingAction(void)
+ {
+     int action;
+     int index;
++    int childIndex = -1;
+     XWidget* widget = NULL;
+     pthread_mutex_lock(&g_xa11yMutex);
+     action = g_xa11yPendingAction;
+@@ -787,11 +950,28 @@ static void xa11y_consumePendingAction(void)
+     g_xa11yPendingAction = 0;
+     g_xa11yPendingIndex = -1;
+     if (action != 0 && index >= 0 && index < g_xa11yPublished.count &&
+-        g_xa11yPublishedWidgets)
++        g_xa11yPublishedWidgets) {
+         widget = g_xa11yPublishedWidgets[index];
++        if (g_xa11yPublishedChildIndexes)
++            childIndex = g_xa11yPublishedChildIndexes[index];
++    }
+     pthread_mutex_unlock(&g_xa11yMutex);
+     if (!widget) return;
+ 
++    /* [2026-12-12] 控件内子槽位：动作落 XAccessibleChildProvider
++     * pressChild（页签 ⇒ setCurrentIndex / 滚动按钮 ⇒ 步进），与 posix
++     * AT-SPI 的 per-tab 动作同源；焦点仍落父控件。 */
++    if (childIndex >= 0) {
++        const XAccessibleChildProvider* provider =
++            XPlatformAccessibility_childProviderFor(widget);
++        if (action == 1 && provider && provider->pressChild) {
++            (void)provider->pressChild(widget, childIndex);
++        } else if (action == 2) {
++            XWidget_setFocus(widget);
++        }
++        return;
++    }
++
+     if (action == 1) {
+         /* 点击：按钮走 XAbstractButton_click（触发 clicked 信号，与真点击
+            同路径）；其它控件退化为聚焦。判定用 isInstance（覆盖
+diff --git a/Drive/Android/java/com/XGuiA11yBridge.java b/Drive/Android/java/com/XGuiA11yBridge.java
+index 3ecdfef7..6d170377 100644
+--- a/Drive/Android/java/com/XGuiA11yBridge.java
++++ b/Drive/Android/java/com/XGuiA11yBridge.java
+@@ -16,6 +16,7 @@ public final class XGuiA11yBridge {
+     public static final int FLAG_VISIBLE   = 0x0008;
+     public static final int FLAG_EDITABLE  = 0x0010;
+     public static final int FLAG_CHECKED   = 0x0020;
++    public static final int FLAG_SELECTED  = 0x0040; /* 2026-12-12 页签选中态 */
+ 
+     private XGuiA11yBridge() {
+     }
+@@ -24,10 +25,11 @@ public final class XGuiA11yBridge {
+      * 取节点信息。
+      *
+      * @param index native 快照下标
+-     * @return 11 元字符串数组（下标越界返回 null）：
++     * @return 12 元字符串数组（下标越界返回 null）：
+      *         [0]=安卓类名 [1]=文本 [2]=描述 [3]=标志位(十进制)
+      *         [4]=x [5]=y [6]=宽 [7]=高
+      *         [8]=父下标 [9]=首子下标 [10]=子数
++     *         [11]=控件内子槽位下标（-1=控件节点自身；>=0=页签/滚动按钮）
+      */
+     static native String[] nativeNodeInfo(int index);
+ 
+diff --git a/Drive/Android/java/com/XGuiA11yHost.java b/Drive/Android/java/com/XGuiA11yHost.java
+index c7f3707f..c34b2f37 100644
+--- a/Drive/Android/java/com/XGuiA11yHost.java
++++ b/Drive/Android/java/com/XGuiA11yHost.java
+@@ -133,6 +133,7 @@ public class XGuiA11yHost extends View {
+             info.setFocusable((flags & XGuiA11yBridge.FLAG_FOCUSABLE) != 0);
+             info.setEditable((flags & XGuiA11yBridge.FLAG_EDITABLE) != 0);
+             info.setChecked((flags & XGuiA11yBridge.FLAG_CHECKED) != 0);
++            info.setSelected((flags & XGuiA11yBridge.FLAG_SELECTED) != 0);
+             info.setClickable((flags & XGuiA11yBridge.FLAG_CLICKABLE) != 0);
+             info.setScrollable(false);
+             attachChildren(info, index);

@@ -490,7 +490,7 @@ void XObject_init(XObject* object)
 {
 	if (object == NULL)
 		return;
-	memset(((XClass*)object)+1,0,sizeof(XObject)-sizeof(XClass));
+	XMemset(((XClass*)object)+1,0,sizeof(XObject)-sizeof(XClass));
 	XClass_init(object);
 	XClassGetVtable(object) = XObject_class_init();
 	XAtomic_init(object->m_threadData, 0);

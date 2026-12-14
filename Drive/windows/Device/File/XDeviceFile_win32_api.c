@@ -119,7 +119,7 @@ static void XDeviceFile_notifyConsoleInput(XWin32ConsoleInputState* state)
     if (!state || state->fd == XFD_INVALID) return;
     ring = XAbstractNetIoRing_global();
     if (!ring || !XAbstractNetIoRing_isEnabled(ring)) return;
-    memset(&entry, 0, sizeof(entry));
+    XMemset(&entry, 0, sizeof(entry));
     entry.m_fd = state->fd;
     entry.m_events = XSocketActType_Read;
     entry.m_sourceType = XAbstractNetIoRing_Source_Custom;
@@ -201,7 +201,7 @@ static DWORD WINAPI XDeviceFile_consoleInputThread(LPVOID parameter)
                 state->data = data;
                 state->capacity = capacity;
             }
-            memcpy(state->data + state->size, input, (size_t)bytesRead);
+            XMemcpy(state->data + state->size, input, (size_t)bytesRead);
             state->size = required;
         }
         ReleaseSRWLockExclusive(&state->lock);
@@ -339,7 +339,7 @@ static bool fillFileStatUtf8(const char* path, WIN32_FILE_ATTRIBUTE_DATA* attrDa
 {
     if (!path || !stat) return false;
     
-    memset(stat, 0, sizeof(XFileStat));
+    XMemset(stat, 0, sizeof(XFileStat));
     
     /* 转换为宽字符 */
     int len = MultiByteToWideChar(CP_UTF8, 0, path, -1, NULL, 0);
@@ -629,10 +629,10 @@ int64_t XDeviceFile_legacyRead(XFd fd, void* buf, int64_t len)
             return stateError ? -1 : 0;
         }
         count = (size_t)len < state->size ? (size_t)len : state->size;
-        memcpy(buf, state->data, count);
+        XMemcpy(buf, state->data, count);
         state->size -= count;
         if (state->size)
-            memmove(state->data, state->data + count, state->size);
+            XMemmove(state->data, state->data + count, state->size);
         ReleaseSRWLockExclusive(&state->lock);
         return (int64_t)count;
     }
@@ -717,7 +717,7 @@ int64_t XDeviceFile_legacyWrite(XFd fd, const void* buf, int64_t len)
 
                 eventHandle = CreateEventW(NULL, TRUE, FALSE, NULL);
                 if (!eventHandle) return -1;
-                memset(&overlapped, 0, sizeof(overlapped));
+                XMemset(&overlapped, 0, sizeof(overlapped));
                 /* 防止该内部写请求在已关联的 IOCP 上产生无法识别的完成包。 */
                 overlapped.hEvent = (HANDLE)((ULONG_PTR)eventHandle | 1u);
                 ok = WriteFile(mapping->signalPipe,
@@ -813,7 +813,7 @@ bool XDeviceFile_legacyFstat(XFd fd, XFileStat* stat)
     BY_HANDLE_FILE_INFORMATION info;
     if (!GetFileInformationByHandle(h, &info)) return false;
     
-    memset(stat, 0, sizeof(XFileStat));
+    XMemset(stat, 0, sizeof(XFileStat));
     stat->exists = true;
     stat->isDir = (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
     stat->isFile = !stat->isDir;
@@ -855,7 +855,7 @@ bool XDeviceFile_remove(const XString* path, XRemoveMode mode, XString* trashPat
         XFree_System(wpath);
 
         SHFILEOPSTRUCTW shfos;
-        memset(&shfos, 0, sizeof(shfos));
+        XMemset(&shfos, 0, sizeof(shfos));
         shfos.wFunc = FO_DELETE;
         shfos.pFrom = wpathDouble;
         shfos.fFlags = FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_SILENT;
@@ -1430,7 +1430,7 @@ static bool xfs_win32_shm_armRead(XFd fdx, XFileSharedMemoryWin32* m)
     ring = XAbstractNetIoRing_global();
     if (!ring || !xfs_win32_shm_associate(m)) return false;
 
-    memset(&m->m_read, 0, sizeof(m->m_read));
+    XMemset(&m->m_read, 0, sizeof(m->m_read));
     m->m_read.base.type = XEventContextType_Type_File;
     m->m_read.base.fd = fdx;
     m->m_read.socket = XSocketDescriptor_fromIntptr((intptr_t)m->signalPipe);
@@ -1501,7 +1501,7 @@ static int64_t xfs_win32_shm_blockingRead(XFileSharedMemoryWin32* m,
     if (!m || !m->signalPipe || m->signalPipe == INVALID_HANDLE_VALUE) return -1;
     ev = CreateEventW(NULL, TRUE, FALSE, NULL);
     if (!ev) return -1;
-    memset(&ov, 0, sizeof(ov));
+    XMemset(&ov, 0, sizeof(ov));
     ov.hEvent = ev;
     ok = ReadFile(m->signalPipe, buf, (DWORD)len, NULL, &ov);
     if (!ok && GetLastError() == ERROR_IO_PENDING) {
@@ -1560,7 +1560,7 @@ static int64_t xfs_win32_shmRead(XFd fdx, XFileSharedMemoryWin32* m,
           异步读，保证信令通道始终有常驻接收请求（与网络套接字一致）。 */
     if (m->m_rxCount > 0) {
         n = ((size_t)len < m->m_rxCount) ? (size_t)len : m->m_rxCount;
-        memcpy(buf, m->m_readBuffer + m->m_rxOffset, n);
+        XMemcpy(buf, m->m_readBuffer + m->m_rxOffset, n);
         m->m_rxOffset += n;
         m->m_rxCount -= n;
         if (m->m_rxCount == 0)
@@ -1596,7 +1596,7 @@ static int64_t xfs_win32_shmRead(XFd fdx, XFileSharedMemoryWin32* m,
         m->m_rxCount = (size_t)res;
         m->m_rxOffset = 0;
         n = ((size_t)len < m->m_rxCount) ? (size_t)len : m->m_rxCount;
-        memcpy(buf, m->m_readBuffer, n);
+        XMemcpy(buf, m->m_readBuffer, n);
         m->m_rxOffset = n;
         m->m_rxCount -= n;
         if (m->m_rxCount == 0)
@@ -1669,7 +1669,7 @@ XFd XDeviceFile_openSharedMemory(const XString* name, bool create, int64_t maxSi
            同样视为成功（与网络套接字 accept 语义一致）。 */
         {
             OVERLAPPED ov;
-            memset(&ov, 0, sizeof(ov));
+            XMemset(&ov, 0, sizeof(ov));
             ov.hEvent = CreateEventW(NULL, TRUE, FALSE, NULL);
             if (!ov.hEvent) {
                 lastError = GetLastError();

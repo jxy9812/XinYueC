@@ -41,7 +41,7 @@
  *               （qcalendarwidget.cpp:2178-2184 实测 320x172）。
  * @note        dateEditEnabled/dateEditAcceptDelay 的 QCalendarTextNavigator
  *             行为已接线（数字键入开层、停手 dateEditAcceptDelay 提交、
- *             Enter 立即提交、禁能取消），本文件用真事件调度器
+ *             Enter 立即提交、禁能抑制提交且在到期自然收层），本文件用真事件调度器
  *             （XCoreApplication_processEvents）锁 199/210ms 边界、Enter
  *             立即提交、运行期改延迟与禁能不提交；并用
  *             XCalendarWidget_Protected.h 的「会话开层 / 定时器真注册态」
@@ -218,6 +218,19 @@ static void xq_cal_click(XCalendarWidget* cal, int x, int y)
     xq_cal_release(cal, x, y);
 }
 
+/** @brief 注入一次左键双击（Qt QCalendarView::mouseDoubleClickEvent 路径）。 */
+static void xq_cal_doubleClick(XCalendarWidget* cal, int x, int y)
+{
+    XMouseEvent me;
+    XPoint pos;
+    if (!cal) return;
+    XPoint_init(&pos, x, y);
+    XMouseEvent_init(&me, XEVENT_TYPE_MOUSE_BUTTON_DBL_CLICK,
+                     XMouseButton_LeftButton,
+                     XKeyboardModifier_NoModifier, pos);
+    XObject_event_base((XObject*)cal, (XEvent*)&me);
+}
+
 /** @brief 构造默认值（Qt 6.8 探针逐项实测）。 */
 XQ_TEST(XCalendarWidget, constructorDefaults)
 {
@@ -328,8 +341,9 @@ XQ_TEST(XCalendarWidget, firstDayOfWeekLocaleMapping)
     XQ_EQ_I64(XLocale_firstDayOfWeekClamped("zh_CN"), 1);
 }
 
-/** @brief [GAP-02] 构造缺省等于当前区域期望 + 显式设置优先 + LocaleChange
- *         重设并旋转列序（对标 qcalendarwidget.cpp:945/3102）。
+/** @brief [GAP-02] 构造缺省等于当前区域期望 + 显式设置不粘滞（LocaleChange
+ *         无条件覆盖）+ LocaleChange 重设并旋转列序（对标
+ *         qcalendarwidget.cpp:945/3101-3102）。
  * @details qt-align 宿主只有 XCoreApplication（无 XGuiApplication）⇒
  *          平台区域为空时构造期望 = CLDR 默认 Monday(1)，与 XLocale 直接解析
  *          同口径；LocaleChange 走 XWidget_setLocale 注入控件 locale，经
@@ -374,15 +388,25 @@ XQ_TEST(XCalendarWidget, firstDayOfWeekLocaleAndExplicit)
     XQ_EQ_I64(XDate_dayOfWeek(&cell), 6);
     XClassDelete((XClass*)loc);
 
-    /* ⑤ 显式设置优先：setFirstDayOfWeek 后再 LocaleChange 不覆盖。 */
+    /* ⑤ 显式设置不粘滞：setFirstDayOfWeek 后再 LocaleChange，Qt 无条件按
+     *    新区域重设（qcalendarwidget.cpp:3101-3102 直接
+     *    `setFirstColumnDay(locale().firstDayOfWeek())`，没有任何「显式
+     *    设置」标志）。旧行为（显式值保留 3）在此必红。 */
     XCalendarWidget_setFirstDayOfWeek(cal, 3);
     XQ_EQ_I64(XCalendarWidget_firstDayOfWeek(cal), 3);
     loc = XString_create_utf8("en_US");
     XQ_REQUIRE(loc != NULL);
     XWidget_setLocale((XWidget*)cal, loc);
-    XQ_EQ_I64(XCalendarWidget_firstDayOfWeek(cal), 3);
+    XQ_EQ_I64(XCalendarWidget_firstDayOfWeek(cal), 7);
     cell = XCalendarWidget_dateAt(cal, 0, 0);
-    XQ_EQ_I64(XDate_dayOfWeek(&cell), 3);
+    XQ_EQ_I64(XDate_dayOfWeek(&cell), 7);
+    /* 再次显式设 3，换 zh_CN 仍被区域覆盖回 1（列序同步）。 */
+    XCalendarWidget_setFirstDayOfWeek(cal, 3);
+    XString_assign_utf8(loc, "zh_CN");
+    XWidget_setLocale((XWidget*)cal, loc);
+    XQ_EQ_I64(XCalendarWidget_firstDayOfWeek(cal), 1);
+    cell = XCalendarWidget_dateAt(cal, 0, 0);
+    XQ_EQ_I64(XDate_dayOfWeek(&cell), 1);
     XClassDelete((XClass*)loc);
 
     /* ⑥ 显式设置读回 + 越界钳位。 */
@@ -895,7 +919,9 @@ XQ_TEST(XCalendarWidget, weekColumnAndSizeHint)
 
 /** @brief 日期文本导航器（对标 QCalendarTextNavigator）：数字键入开层，
  *         停手 dateEditAcceptDelay 提交；Enter/焦点离开立即提交；运行期
- *         改延迟重启定时器；禁能取消在途会话且不再开层。
+ *         改延迟只存值、在途定时器不重启（2026-12-11 第五波 WIDGET 订正）；
+ *         禁能抑制在途提交（不停表/不收层，到期只收层不落日期，重新使能
+ *         则到期照常提交）且不再开层。
  * @details 定时器由**真事件调度器**驱动（XCoreApplication_processEvents），
  *          与 XScrollBarHoverAlignTest 的 H 段同口径，不手工派发
  *          XTimerEvent。键入序列口径：ISO yyyy-MM-dd，年/月/日字段按 Qt
@@ -1028,7 +1054,10 @@ XQ_TEST(XCalendarWidget, dateEditNavigatorCommit)
     XQ_CHECK(!XCalendarWidget_isDateEditTimerActive(cal));
     XClassDelete((XClass*)cal);
 
-    /* ③ 运行期改 delay 生效（重启在途定时器）；同值重设早退（不重启）。 */
+    /* ③ [2026-12-11 第五波 WIDGET 订正] 运行期改 delay 只存值，在途
+     * 定时器仍按旧延迟到期（Qt qcalendarwidget.cpp:777-780）。旧用例
+     * 锁的是「重启在途定时器」的错误行为，现按 Qt 口径改写：5000ms
+     * 会话在途改成 200ms 后，340ms 时仍不提交；新值只影响下一次会话。 */
     cal = XCalendarWidget_create(NULL, 0);
     XQ_REQUIRE(cal != NULL);
     {
@@ -1046,30 +1075,40 @@ XQ_TEST(XCalendarWidget, dateEditNavigatorCommit)
         XQ_CHECK_MSG(XDate_year(&s) == 2024,
                      "5000ms 延迟未到期不应提交");
     }
-    /* 改 200ms ⇒ 在途定时器按新延迟重启（约 t0+300 到期）。 */
+    /* 改 200ms：只写值，在途定时器仍按 5000ms 截止。 */
     XCalendarWidget_setDateEditAcceptDelay(cal, 200);
+    XQ_EQ_I64(XCalendarWidget_dateEditAcceptDelay(cal), 200);
     xq_cal_spinUntil(t0, 260);
+    XCalendarWidget_setDateEditAcceptDelay(cal, 200); /* 同值亦不改在途截止 */
+    xq_cal_spinUntil(t0, 340);
     {
         XDate s = XCalendarWidget_selectedDate(cal);
         XQ_CHECK_MSG(XDate_year(&s) == 2024,
-                     "改延迟后 260ms（新到期约 300ms）不应提交");
+                     "在途改延迟不重启定时器：340ms 仍应停在旧选中日期");
     }
-    /* 同值重设 200：早退，不重启（到期仍约 t0+300）。 */
-    XCalendarWidget_setDateEditAcceptDelay(cal, 200);
-    XQ_EQ_I64(XCalendarWidget_dateEditAcceptDelay(cal), 200);
-    xq_cal_spinUntil(t0, 340);
+    XQ_CHECK(XCalendarWidget_isDateEditTimerActive(cal));
+    /* Esc 收掉在途会话（不提交），改用新的 200ms 延迟开下一拍。 */
+    xq_cal_key(cal, XKey_Escape);
+    XQ_CHECK(!XCalendarWidget_isDateEditTimerActive(cal));
+    t0 = XDateTime_currentMSecsSinceEpoch();
+    xq_cal_digits(cal, "2026");
+    xq_cal_spinUntil(t0, 260);
     {
         XDate s = XCalendarWidget_selectedDate(cal);
         XQ_CHECK_MSG(XDate_year(&s) == 2026 && XDate_month(&s) == 1 &&
                      XDate_day(&s) == 15,
-                     "改延迟后应提交 2026-01-15（实得 %d-%d-%d）",
+                     "新会话按新延迟 200ms 提交 2026-01-15（实得 %d-%d-%d）",
                      XDate_year(&s), XDate_month(&s), XDate_day(&s));
     }
     XQ_CHECK(!XCalendarWidget_isDateEditActive(cal));
     XQ_CHECK(!XCalendarWidget_isDateEditTimerActive(cal));
     XClassDelete((XClass*)cal);
 
-    /* ④ dateEditEnabled=false：不开层、不提交；会话中途禁能取消会话。 */
+    /* ④ dateEditEnabled=false：禁能时不接受新会话；**在途会话不被打断**
+     *    （Qt setNavigatorEnabled(false) 只断开 dateChanged/editingFinished
+     *    并移除事件过滤器，不停 m_acceptTimer、不 removeDateLabel）——
+     *    文本层与确认定时器留到原到期点：到期不提交、自然收层
+     *    （qcalendarwidget.cpp:1713-1733 / 652-693 / 765-771）。 */
     cal = XCalendarWidget_create(NULL, 0);
     XQ_REQUIRE(cal != NULL);
     {
@@ -1091,26 +1130,61 @@ XQ_TEST(XCalendarWidget, dateEditNavigatorCommit)
                      "禁能后键入不得提交（实得 %d-%d-%d）",
                      XDate_year(&s), XDate_month(&s), XDate_day(&s));
     }
-    /* 重新启用 + 长延迟：开层后中途禁能 ⇒ 会话取消，到期不提交。 */
+    /* 会话在途时禁能：不立即收层、不停表——文本层与定时器留到原到期点，
+     * 到期只收层不提交（旧行为「立即停表收层」在此必红）。 */
     XCalendarWidget_setDateEditEnabled(cal, true);
     XQ_CHECK(XCalendarWidget_isDateEditEnabled(cal));
-    XCalendarWidget_setDateEditAcceptDelay(cal, 5000);
+    XCalendarWidget_setDateEditAcceptDelay(cal, 300);
     xq_cal_digits(cal, "2026");
     XQ_CHECK(XCalendarWidget_isDateEditActive(cal));
     XQ_CHECK(XCalendarWidget_isDateEditTimerActive(cal));
     xq_cal_spin(50);
     XCalendarWidget_setDateEditEnabled(cal, false);
-    /* 会话中途禁能：立即停表收层——定时器必须真注销（而不是等 5000ms
-     * 到期槽自己去撞 m_open=0）。 */
-    XQ_CHECK(!XCalendarWidget_isDateEditActive(cal));
-    XQ_CHECK_MSG(!XCalendarWidget_isDateEditTimerActive(cal),
-                 "禁能取消会话后确认定时器必须已从调度器注销");
-    xq_cal_spin(300);
+    XQ_CHECK_MSG(XCalendarWidget_isDateEditActive(cal),
+                 "禁能不得立即收起在途文本层（Qt 留到确认定时器到期）");
+    XQ_CHECK_MSG(XCalendarWidget_isDateEditTimerActive(cal),
+                 "禁能不得停掉在途确认定时器（Qt 到期才 removeDateLabel）");
+    xq_cal_spin(400); /* 越过原约 300ms 到期点 */
     {
         XDate s = XCalendarWidget_selectedDate(cal);
-        XQ_CHECK_MSG(XDate_year(&s) == 2024 && XDate_month(&s) == 1,
-                     "会话中途禁能应取消会话（不提交），实得 %d-%d-%d",
+        XQ_CHECK_MSG(XDate_year(&s) == 2024 && XDate_month(&s) == 1 &&
+                     XDate_day(&s) == 15,
+                     "禁能抑制的在途会话到期不得提交（实得 %d-%d-%d）",
                      XDate_year(&s), XDate_month(&s), XDate_day(&s));
+    }
+    XQ_CHECK(!XCalendarWidget_isDateEditActive(cal));
+    XQ_CHECK_MSG(!XCalendarWidget_isDateEditTimerActive(cal),
+                 "禁能抑制的会话到期自然收层后确认定时器必须已从调度器注销");
+    /* 到期点前重新使能（Qt setNavigatorEnabled(true) 重连 dateChanged）
+     * ⇒ 原定时器到期照常提交。 */
+    XCalendarWidget_setDateEditEnabled(cal, true);
+    XCalendarWidget_setDateEditAcceptDelay(cal, 300);
+    xq_cal_digits(cal, "2026");
+    XQ_CHECK(XCalendarWidget_isDateEditActive(cal));
+    xq_cal_spin(50);
+    XCalendarWidget_setDateEditEnabled(cal, false);
+    XQ_CHECK(XCalendarWidget_isDateEditActive(cal));
+    /* 禁能期键入不得被导航器吞掉/续命（Qt 已移除事件过滤器）：此时缓冲的
+     * 活动段是月（"2026" 后自动前进），若仍喂入 '9' 会把月改成 9，到期
+     * 提交就不是 2026-01-15。 */
+    xq_cal_digits(cal, "9");
+    xq_cal_spin(50);
+    XCalendarWidget_setDateEditEnabled(cal, true);
+    XQ_CHECK(XCalendarWidget_isDateEditEnabled(cal));
+    xq_cal_spin(400); /* 越过原约 300ms 到期点 */
+    {
+        XDate s = XCalendarWidget_selectedDate(cal);
+        XQ_CHECK_MSG(XDate_year(&s) == 2026 && XDate_month(&s) == 1 &&
+                     XDate_day(&s) == 15,
+                     "重新使能后到期应提交 2026-01-15（实得 %d-%d-%d）",
+                     XDate_year(&s), XDate_month(&s), XDate_day(&s));
+    }
+    XQ_CHECK(!XCalendarWidget_isDateEditActive(cal));
+    XQ_CHECK(!XCalendarWidget_isDateEditTimerActive(cal));
+    /* 复位选中日期，后续 NoSelection/Esc 断言按 2024-01-15 基线。 */
+    {
+        XDate d = XDate_create_date(2024, 1, 15);
+        XCalendarWidget_setSelectedDate(cal, &d);
     }
     /* NoSelection 同样禁用导航器（Qt setNavigatorEnabled 使能式）。 */
     XCalendarWidget_setDateEditEnabled(cal, true);
@@ -1129,6 +1203,65 @@ XQ_TEST(XCalendarWidget, dateEditNavigatorCommit)
     }
     XCalendarWidget_setSelectionMode(cal,
                                      XCalendarSelectionMode_SingleSelection);
+
+    /* CALENDAR2：setSelectionMode(NoSelection) 在途会话只抑制提交、不立即
+     * 收层停表（对齐 Qt setNavigatorEnabled(false)，复用 F2 m_suppressCommit）。
+     * 旧行为「切 NoSelection 即 xcal_navCancel」在前两条断言必红。 */
+    XCalendarWidget_setDateEditAcceptDelay(cal, 300);
+    xq_cal_digits(cal, "2026"); /* 年=2026，月/日沿用选中 1/15；段前进到月 */
+    XQ_CHECK(XCalendarWidget_isDateEditActive(cal));
+    XQ_CHECK(XCalendarWidget_isDateEditTimerActive(cal));
+    xq_cal_spin(50);
+    XCalendarWidget_setSelectionMode(cal, XCalendarSelectionMode_NoSelection);
+    XQ_CHECK_MSG(XCalendarWidget_isDateEditActive(cal),
+                 "切 NoSelection 不得立即收起在途文本层（Qt 留到定时器到期）");
+    XQ_CHECK_MSG(XCalendarWidget_isDateEditTimerActive(cal),
+                 "切 NoSelection 不得停掉在途确认定时器（Qt 到期才 removeDateLabel）");
+    /* 抑制期键入不归导航器（Qt 已移除事件过滤器）：此时活动段是月，若仍
+     * 喂 '9' 会改缓冲，重新使能后到期提交就不是 2026-01-15。 */
+    xq_cal_digits(cal, "9");
+    xq_cal_spin(400); /* 越过原约 300ms 到期点 */
+    {
+        XDate s = XCalendarWidget_selectedDate(cal);
+        XQ_CHECK_MSG(XDate_year(&s) == 2024 && XDate_month(&s) == 1 &&
+                     XDate_day(&s) == 15,
+                     "NoSelection 抑制的在途会话到期不得提交（实得 %d-%d-%d）",
+                     XDate_year(&s), XDate_month(&s), XDate_day(&s));
+    }
+    XQ_CHECK(!XCalendarWidget_isDateEditActive(cal));
+    XQ_CHECK_MSG(!XCalendarWidget_isDateEditTimerActive(cal),
+                 "NoSelection 抑制会话到期收层后定时器必须已注销");
+    /* 到期点前切回 SingleSelection（Qt setNavigatorEnabled(true) 重连）：
+     * 原定时器到期照常提交，且抑制期键入未改缓冲（月仍为 1）。
+     * 注意：上一子段的 NoSelection 抑制会话到期后并未改回模式，此处必须先
+     * 显式切回 SingleSelection（等价于 setNavigatorEnabled(true) 重连），
+     * 否则键入不归导航器、根本不会开层，后续断言全失去前提。 */
+    XCalendarWidget_setSelectionMode(cal, XCalendarSelectionMode_SingleSelection);
+    XCalendarWidget_setDateEditAcceptDelay(cal, 300);
+    xq_cal_digits(cal, "2026");
+    XQ_CHECK(XCalendarWidget_isDateEditActive(cal));
+    XQ_CHECK(XCalendarWidget_isDateEditTimerActive(cal));
+    xq_cal_spin(50);
+    XCalendarWidget_setSelectionMode(cal, XCalendarSelectionMode_NoSelection);
+    XQ_CHECK(XCalendarWidget_isDateEditActive(cal));
+    xq_cal_digits(cal, "9"); /* 抑制期不得续命/改缓冲 */
+    xq_cal_spin(50);
+    XCalendarWidget_setSelectionMode(cal, XCalendarSelectionMode_SingleSelection);
+    xq_cal_spin(400); /* 越过原约 300ms 到期点 */
+    {
+        XDate s = XCalendarWidget_selectedDate(cal);
+        XQ_CHECK_MSG(XDate_year(&s) == 2026 && XDate_month(&s) == 1 &&
+                     XDate_day(&s) == 15,
+                     "切回 SingleSelection 后到期应提交 2026-01-15（实得 %d-%d-%d）",
+                     XDate_year(&s), XDate_month(&s), XDate_day(&s));
+    }
+    XQ_CHECK(!XCalendarWidget_isDateEditActive(cal));
+    XQ_CHECK(!XCalendarWidget_isDateEditTimerActive(cal));
+    /* 复位选中日期供后续 Esc 断言用 2024-01-15 基线。 */
+    {
+        XDate d = XDate_create_date(2024, 1, 15);
+        XCalendarWidget_setSelectedDate(cal, &d);
+    }
 
     /* Esc 取消：不提交，且定时器必须真注销。 */
     xq_cal_digits(cal, "2026");
@@ -2172,6 +2305,95 @@ XQ_TEST(XCalendarWidget, calendarJalali)
         XQ_EQ_I64(XCalendarWidget_yearShown(cal), 1402);
         XQ_EQ_I64(XCalendarWidget_monthShown(cal), 12);
     }
+
+    XClassDelete((XClass*)cal);
+}
+
+/* [2026-12-11 第五波 WIDGET] 运行期改延迟不重启在途定时器：
+ * Qt QCalendarTextNavigator::setDateEditAcceptDelay 只写 m_editDelay
+ * （qcalendarwidget.cpp:777-780），旧定时器的截止时刻不变。旧 X 在
+ * 在途时重启定时器 ⇒ 把延迟从 5000 改成 200 后 200ms 就提交。 */
+XQ_TEST(XCalendarWidget, acceptDelayChangeKeepsInflightDeadline)
+{
+    XCalendarWidget* cal = XCalendarWidget_create(NULL, 0);
+    XDate d;
+    int64_t t0;
+    XQ_REQUIRE(cal != NULL);
+    d = XDate_create_date(2024, 1, 15);
+    XCalendarWidget_setSelectedDate(cal, &d);
+    XCalendarWidget_setDateEditAcceptDelay(cal, 5000);
+    t0 = XDateTime_currentMSecsSinceEpoch();
+    xq_cal_digits(cal, "20250308");
+    XQ_CHECK(XCalendarWidget_isDateEditActive(cal));
+    XQ_CHECK(XCalendarWidget_isDateEditTimerActive(cal));
+
+    /* 在途把延迟改小：只写值，不动在途定时器。 */
+    XCalendarWidget_setDateEditAcceptDelay(cal, 200);
+    XQ_EQ_I64(XCalendarWidget_dateEditAcceptDelay(cal), 200);
+
+    xq_cal_spinUntil(t0, 260);
+    {
+        XDate s = XCalendarWidget_selectedDate(cal);
+        XQ_CHECK_MSG(XDate_year(&s) == 2024 && XDate_month(&s) == 1 &&
+                     XDate_day(&s) == 15,
+                     "在途改延迟不应重启定时器：260ms 仍应停在旧选中日期");
+    }
+    XQ_CHECK(XCalendarWidget_isDateEditTimerActive(cal));
+
+    XClassDelete((XClass*)cal);
+}
+
+/* [2026-12-11 第五波 WIDGET] 双击当前日期发 activated（Qt
+ * QCalendarView::mouseDoubleClickEvent → editingFinished → activated，
+ * qcalendarwidget.cpp:1452-1466/2007-2010）；旧 X 只有键盘/导航器路径。
+ * 双击非当前日期不发；双击本身不重复发 clicked。 */
+XQ_TEST(XCalendarWidget, doubleClickCurrentDateEmitsActivated)
+{
+    XCalendarWidget* cal = XCalendarWidget_create(NULL, 0);
+    XDate sel;
+    int rowY = 52;   /* 导航 22 + 表头 18 ⇒ 第一行中心。 */
+    int day1Start = -1;
+    int day2Start = -1;
+    int x;
+    int day1Center;
+    int day2Center;
+    XQ_REQUIRE(cal != NULL);
+
+    XObject_connect((XObject*)cal,
+                    (size_t)XCalendarWidget_activated_signal(cal, NULL),
+                    (XObject*)cal, xq_cal_onActivated,
+                    XConnectionType_Direct);
+    XObject_connect((XObject*)cal,
+                    (size_t)XCalendarWidget_clicked_signal(cal, NULL),
+                    (XObject*)cal, xq_cal_onClicked,
+                    XConnectionType_Direct);
+    XCalendarWidget_setCurrentPage(cal, 2024, 1);
+    /* 黑盒扫描第一行找 1 号/2 号格子中心（同 gridClickSelectionOnRelease）。 */
+    for (x = 0; x < 200; ++x) {
+        xq_cal_click(cal, x, rowY);
+        sel = XCalendarWidget_selectedDate(cal);
+        if (day1Start < 0 && XDate_day(&sel) == 1) day1Start = x;
+        else if (day1Start >= 0 && day2Start < 0 && XDate_day(&sel) == 2)
+            day2Start = x;
+        if (day2Start >= 0) break;
+    }
+    XQ_REQUIRE(day1Start > 0 && day2Start > day1Start);
+    day1Center = (day1Start + day2Start) / 2;
+    day2Center = day2Start + (day2Start - day1Start) / 2;
+
+    /* 先让 1 号成为当前选中日期。 */
+    xq_cal_click(cal, day1Center, rowY);
+    xq_cal_activated = 0;
+    xq_cal_clicked = 0;
+    xq_cal_doubleClick(cal, day1Center, rowY);
+    XQ_EQ_I64(xq_cal_activated, 1);
+    /* 双击只补 activated，不重复发 clicked（clicked 由 press/release 发）。 */
+    XQ_EQ_I64(xq_cal_clicked, 0);
+
+    /* 双击非当前日期（2 号）不发 activated。 */
+    xq_cal_activated = 0;
+    xq_cal_doubleClick(cal, day2Center, rowY);
+    XQ_EQ_I64(xq_cal_activated, 0);
 
     XClassDelete((XClass*)cal);
 }

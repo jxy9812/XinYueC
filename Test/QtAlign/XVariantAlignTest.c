@@ -82,7 +82,7 @@ static size_t xv_memNow(void)
  *          位就位），再把数据三元组写成想要的（可能是垃圾的）值。 */
 static void xv_forge(XVariant* v, int type, void* data, size_t dataSize)
 {
-    memset(v, 0, sizeof(*v));
+    XMemset(v, 0, sizeof(*v));
     XClass_init((XClass*)v);
     XClassGetVtable(v) = XVariant_class_init();
     v->m_type = type;
@@ -110,7 +110,7 @@ XQ_TEST(XVariant, initOnA5StackJunk)
     long long delta;
 
     XVariant_class_init(); /* 预热懒建虚表，一次性增长不计入本用例账目 */
-    memset(&junk, 0xA5, sizeof(junk));
+    XMemset(&junk, 0xA5, sizeof(junk));
     /* 前置：这确实是一个「未初始化 + 残值虚表/残值指针」的对象 */
     XQ_CHECK(XClassGetVtable(&junk) != XVariant_class_init());
     XQ_CHECK(junk.m_data != NULL);
@@ -163,7 +163,7 @@ XQ_TEST(XVariant, initOnForgedVtablePoison)
     pre = xv_memNow();
     sentinel = XMalloc_System(64);
     XQ_REQUIRE(sentinel != NULL);
-    memset(sentinel, 0x5A, 64);
+    XMemset(sentinel, 0x5A, 64);
     xv_forge(&poison, 0xA5, sentinel, 64);
     base = xv_memNow();
     XVariant_init(&poison, &value, sizeof(value), XVariantType_Int32);
@@ -181,8 +181,8 @@ XQ_TEST(XVariant, initOnForgedVtablePoison)
     pre = xv_memNow();
     sentinel = XMalloc_System(48);
     XQ_REQUIRE(sentinel != NULL);
-    memset(sentinel, 0x3C, 48);
-    memset(&src, 0, sizeof(src));
+    XMemset(sentinel, 0x3C, 48);
+    XMemset(&src, 0, sizeof(src));
     XVariant_init(&src, &seed, sizeof(seed), XVariantType_Int32);
     xv_forge(&poison, XVariantType_Int32, sentinel, 0);
     base = xv_memNow();
@@ -216,7 +216,7 @@ XQ_TEST(XVariant, initSetDeinitRoundtrip)
     XVariant_class_init();
     pre = xv_memNow();
 
-    memset(&v, 0, sizeof(v));
+    XMemset(&v, 0, sizeof(v));
     XVariant_init(&v, &seed, sizeof(seed), XVariantType_Int32);
     XQ_EQ_I64(XVariant_toInt32(&v), seed);
 
@@ -233,7 +233,7 @@ XQ_TEST(XVariant, initSetDeinitRoundtrip)
     XQ_CHECK(XVariant_isValid(&v));
 
     /* Variant 间拷贝（深拷贝）：Double → Int32 换型分支 */
-    memset(&src, 0, sizeof(src));
+    XMemset(&src, 0, sizeof(src));
     XVariant_init(&src, &seed, sizeof(seed), XVariantType_Int32);
     XVariant_setValue(&v, &src);
     XQ_EQ_I64(XVariant_type(&v), XVariantType_Int32);
@@ -266,7 +266,7 @@ XQ_TEST(XVariant, reinitFreesOldPayloadOnce)
     XVariant_class_init();
     pre = xv_memNow();
 
-    memset(&v, 0, sizeof(v));
+    XMemset(&v, 0, sizeof(v));
     XVariant_init(&v, &a, sizeof(a), XVariantType_Int32);
     afterFirst = xv_memNow();
     XQ_CHECK(afterFirst > pre);
@@ -305,22 +305,22 @@ XQ_TEST(XVariant, userTypeBoundary)
     pre = xv_memNow();
 
     /* 37 = XVariantType_User：init → 裸字节载荷 → copy → deinit 往返 */
-    memset(&v, 0, sizeof(v));
+    XMemset(&v, 0, sizeof(v));
     XVariant_init(&v, &payload, sizeof(payload), XVariantType_User);
     XQ_EQ_I64(XVariantType_User, 37);
     XQ_EQ_I64(XVariant_type(&v), XVariantType_User);
     XQ_EQ_SIZE(XVariant_dataSize(&v), sizeof(payload));
     XQ_CHECK_PTR(XVariant_data(&v));
-    XQ_CHECK(memcmp(XVariant_data(&v), &payload, sizeof(payload)) == 0);
+    XQ_CHECK(XMemcmp(XVariant_data(&v), &payload, sizeof(payload)) == 0);
     XQ_CHECK(XVariant_isValid(&v)); /* 只判「类型 != NULL」：User 是有效类型 */
 
-    memset(&copy, 0, sizeof(copy));
+    XMemset(&copy, 0, sizeof(copy));
     XVariant_init(&copy, NULL, 0, XVariantType_NULL);
     XClassCopy(&copy, &v);
     XQ_EQ_I64(XVariant_type(&copy), XVariantType_User);
     XQ_EQ_SIZE(XVariant_dataSize(&copy), sizeof(payload));
     XQ_CHECK(copy.m_data != v.m_data);
-    XQ_CHECK(memcmp(XVariant_data(&copy), &payload, sizeof(payload)) == 0);
+    XQ_CHECK(XMemcmp(XVariant_data(&copy), &payload, sizeof(payload)) == 0);
     XClassDeinit(&copy);
     XClassDeinit(&v);
 
@@ -333,7 +333,7 @@ XQ_TEST(XVariant, userTypeBoundary)
     /* 边界对拍 A：m_type = 37（白名单内 + 虚表真 + 有大小）⇒ 视为已初始化 */
     sentinel = XMalloc_System(32);
     XQ_REQUIRE(sentinel != NULL);
-    memset(sentinel, 0x11, 32);
+    XMemset(sentinel, 0x11, 32);
     xv_forge(&v, XVariantType_User, sentinel, 32);
     base = xv_memNow();
     XVariant_init(&v, &payload, sizeof(payload), XVariantType_Int32);
@@ -346,7 +346,7 @@ XQ_TEST(XVariant, userTypeBoundary)
     /* 边界对拍 B：m_type = 38（白名单外）⇒ 视为未知，哨兵不被释放 */
     sentinel = XMalloc_System(32);
     XQ_REQUIRE(sentinel != NULL);
-    memset(sentinel, 0x22, 32);
+    XMemset(sentinel, 0x22, 32);
     xv_forge(&v, XVariantType_User + 1, sentinel, 32);
     base = xv_memNow();
     XVariant_init(&v, &payload, sizeof(payload), XVariantType_Int32);
@@ -417,10 +417,10 @@ XQ_TEST(XVariant, setDataRefOnPoisonTargetNoFree)
     /* (a) 虚表真 + m_type 垃圾（白名单外）+ 垃圾 dataSize */
     sentinel = XMalloc_System(64);
     XQ_REQUIRE(sentinel != NULL);
-    memset(sentinel, 0x5A, 64);
+    XMemset(sentinel, 0x5A, 64);
     payload = XMalloc_System(32);
     XQ_REQUIRE(payload != NULL);
-    memset(payload, 0x33, 32);
+    XMemset(payload, 0x33, 32);
     xv_forge(&poison, 0xA5, sentinel, 64);
     base = xv_memNow();
     XVariant_setDataRef(&poison, payload, 32, XVariantType_User);
@@ -430,7 +430,7 @@ XQ_TEST(XVariant, setDataRefOnPoisonTargetNoFree)
     XQ_CHECK(poison.m_data == payload);
     XQ_EQ_SIZE(poison.m_dataSize, 32);
     XQ_EQ_I64(poison.m_type, XVariantType_User);
-    XQ_CHECK(memcmp(XVariant_data(&poison), payload, 32) == 0);
+    XQ_CHECK(XMemcmp(XVariant_data(&poison), payload, 32) == 0);
     /* 哨兵没被误 free ⇒ 仍归用例回收；被接管的 payload 归变体。 */
     XFree_System(sentinel);
     XClassDeinit(&poison);
@@ -440,10 +440,10 @@ XQ_TEST(XVariant, setDataRefOnPoisonTargetNoFree)
     /* (b) 虚表真 + 白名单内类型 + m_data≠NULL 但 m_dataSize==0 */
     sentinel = XMalloc_System(48);
     XQ_REQUIRE(sentinel != NULL);
-    memset(sentinel, 0x3C, 48);
+    XMemset(sentinel, 0x3C, 48);
     payload = XMalloc_System(16);
     XQ_REQUIRE(payload != NULL);
-    memset(payload, 0x21, 16);
+    XMemset(payload, 0x21, 16);
     xv_forge(&poison, XVariantType_Int32, sentinel, 0);
     base = xv_memNow();
     XVariant_setDataRef(&poison, payload, 16, XVariantType_User);
@@ -479,7 +479,7 @@ XQ_TEST(XVariant, setDataRefTakeoverRoundtrip)
     XVariant_class_init();
     pre = xv_memNow();
 
-    memset(&v, 0, sizeof(v));
+    XMemset(&v, 0, sizeof(v));
     XVariant_init(&v, &seed, sizeof(seed), XVariantType_Int32);
     XQ_EQ_I64(XVariant_toInt32(&v), seed);
     XQ_CHECK_PTR(v.m_data);
@@ -487,12 +487,12 @@ XQ_TEST(XVariant, setDataRefTakeoverRoundtrip)
     /* 接管外部块：旧载荷（Int32）按旧类型释放，外部块所有权移交变体。 */
     payload = XMalloc_System(64);
     XQ_REQUIRE(payload != NULL);
-    memset(payload, 0x77, 64);
+    XMemset(payload, 0x77, 64);
     XVariant_setDataRef(&v, payload, 64, XVariantType_User);
     XQ_CHECK(v.m_data == payload);
     XQ_EQ_SIZE(v.m_dataSize, 64);
     XQ_EQ_I64(v.m_type, XVariantType_User);
-    XQ_CHECK(memcmp(XVariant_data(&v), payload, 64) == 0);
+    XQ_CHECK(XMemcmp(XVariant_data(&v), payload, 64) == 0);
     XQ_CHECK(XVariant_isValid(&v));
 
     /* 自接管（同一指针）：只更新大小与类型，不释放、不重取。 */
@@ -542,7 +542,7 @@ XQ_TEST(XVariant, setDataRefAfterSetValueNullNoLeak)
     XVariant_class_init();
     pre = xv_memNow();
 
-    memset(&v, 0, sizeof(v));
+    XMemset(&v, 0, sizeof(v));
     /* 类型为 NULL 但带载荷：init 允许（m_data≠NULL、m_dataSize>0）。 */
     XVariant_init(&v, &payload, sizeof(payload), XVariantType_NULL);
     XQ_CHECK_PTR(v.m_data);
@@ -558,7 +558,7 @@ XQ_TEST(XVariant, setDataRefAfterSetValueNullNoLeak)
     /* 接管外部块：外部块在 base 之前分配 ⇒ 计数变化只反映旧载荷去留。 */
     ext = XMalloc_System(32);
     XQ_REQUIRE(ext != NULL);
-    memset(ext, 0x33, 32);
+    XMemset(ext, 0x33, 32);
     base = xv_memNow();
     XVariant_setDataRef(&v, ext, 32, XVariantType_User);
     delta = (long long)xv_memNow() - (long long)base;
@@ -609,7 +609,7 @@ XQ_TEST(XVariant, setDataRefOnHeapPoisonKeepsShellOwnership)
 
     ext = XMalloc_System(48);
     XQ_REQUIRE(ext != NULL);
-    memset(ext, 0x44, 48);
+    XMemset(ext, 0x44, 48);
     XVariant_setDataRef(hv, ext, 48, XVariantType_User);
     XQ_CHECK(hv->m_data == ext);
     XQ_EQ_SIZE(hv->m_dataSize, 48);

@@ -40,7 +40,7 @@ XMqttLastWillProperties* XMqttLastWillProperties_create_copy(const XMqttLastWill
 void XMqttLastWillProperties_init(XMqttLastWillProperties* prop)
 {
     if (!prop) return;
-    memset(prop, 0, sizeof(XMqttLastWillProperties));
+    XMemset(prop, 0, sizeof(XMqttLastWillProperties));
     XClass_init((XClass*)prop);
     XClassGetVtable(prop) = XMqttLastWillProperties_class_init();
 }
@@ -150,7 +150,7 @@ XMqttConnectionProperties* XMqttConnectionProperties_create_copy(const XMqttConn
 void XMqttConnectionProperties_init(XMqttConnectionProperties* prop)
 {
     if (!prop) return;
-    memset(prop, 0, sizeof(XMqttConnectionProperties));
+    XMemset(prop, 0, sizeof(XMqttConnectionProperties));
     XClass_init((XClass*)prop);
     XClassGetVtable(prop) = XMqttConnectionProperties_class_init();
     prop->m_maximumReceive = UINT16_MAX;
@@ -269,7 +269,7 @@ XMqttServerConnectionProperties* XMqttServerConnectionProperties_create_copy(con
 void XMqttServerConnectionProperties_init(XMqttServerConnectionProperties* prop)
 {
     if (!prop) return;
-    memset(prop, 0, sizeof(XMqttServerConnectionProperties));
+    XMemset(prop, 0, sizeof(XMqttServerConnectionProperties));
     XMqttConnectionProperties_init((XMqttConnectionProperties*)prop);
     XClassGetVtable(prop) = XMqttServerConnectionProperties_class_init();
     prop->m_maximumQoS = 2;

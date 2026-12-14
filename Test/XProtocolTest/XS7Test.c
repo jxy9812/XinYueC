@@ -56,7 +56,7 @@
  *   金样，DB1.DBW10 → 02 00 02）；位传输 transport=0x01、count=位数
  *
  * @note 规范遵循：C99、UTF-8 BOM；禁 malloc/printf/sprintf/clock/time/ctype，
- *       一律 XMemory_/XPrintf_/XDateTime_/XChar（docs/dependency-mapping.md；
+ *       一律 XMemory_/XPrintf_/XDateTime_/XChar（docs/xgui/architecture/架构与设计合订本.md#chapter-10；
  *       string.h 的 memcpy/memcmp/memmove/memset 属第九章裸内存白名单）。
  */
 
@@ -181,7 +181,7 @@ static bool xs7uBytesEq(int* passed, int* failed, const char* what,
                         const uint8_t* expect, size_t expectLen)
 {
     if (got != NULL && expect != NULL && gotLen == expectLen &&
-        memcmp(got, expect, expectLen) == 0) {
+        XMemcmp(got, expect, expectLen) == 0) {
         ++(*passed);
         return true;
     }
@@ -288,7 +288,7 @@ void XS7TpktTest()
     {
         static uint8_t big[XS7_MAX_FRAME];   /* 静态区避免栈占用 */
         XByteArray* out = XByteArray_create();
-        memset(big, 0xAA, sizeof(big));
+        XMemset(big, 0xAA, sizeof(big));
         XS7U_CHECK(passed, failed, XS7Tpkt_wrap(out, big, XS7_MAX_FRAME - 3) == 0,
                    "wrap(总长 8193 > XS7_MAX_FRAME) 返回 0");
         XS7U_CHECK(passed, failed,
@@ -444,7 +444,7 @@ void XS7CotpTest()
             0xC0, 0x01, 0x0A, 0xC1, 0x02, 0x01, 0x02, 0xC2, 0x02, 0x01, 0x00
         };
         XS7CotpCcInfo info;
-        memset(&info, 0xCD, sizeof(info));
+        XMemset(&info, 0xCD, sizeof(info));
         XS7U_CHECK(passed, failed, XS7Cotp_parseCc(ccOk, sizeof(ccOk), &info),
                    "parseCc(含 C0/C1/C2 的 CC) 接受");
         XS7U_CHECK(passed, failed, info.tpduSizeCode == 0x0A, "CC tpduSizeCode = 0x0A");
@@ -460,7 +460,7 @@ void XS7CotpTest()
             0xC0, 0x01, 0x0A, 0x50, 0x01, 0x02
         };
         XS7CotpCcInfo info;
-        memset(&info, 0, sizeof(info));
+        XMemset(&info, 0, sizeof(info));
         XS7U_CHECK(passed, failed, !XS7Cotp_parseCc(ccReject, sizeof(ccReject), &info),
                    "parseCc(含 0x50 拒绝参数) 拒绝");
     }
@@ -471,7 +471,7 @@ void XS7CotpTest()
             0x03, 0x00, 0x00, 0x0A, 0x02, 0xF0, 0x80, 0x32, 0x01, 0x00
         };
         XS7CotpCcInfo info;
-        memset(&info, 0, sizeof(info));
+        XMemset(&info, 0, sizeof(info));
         XS7U_CHECK(passed, failed, !XS7Cotp_parseCc(crSlot1, sizeof(crSlot1), &info),
                    "parseCc(误喂 CR 帧 0xE0) 拒绝");
         XS7U_CHECK(passed, failed, !XS7Cotp_parseCc(dtHdr, sizeof(dtHdr), &info),
@@ -484,7 +484,7 @@ void XS7CotpTest()
             0x03, 0x00, 0x00, 0x09, 0x04, 0xD0, 0x00, 0x00, 0x00
         };
         XS7CotpCcInfo info;
-        memset(&info, 0, sizeof(info));
+        XMemset(&info, 0, sizeof(info));
         XS7U_CHECK(passed, failed, !XS7Cotp_parseCc(ccShort, sizeof(ccShort), &info),
                    "parseCc(帧长 < 10) 拒绝");
         XS7U_CHECK(passed, failed, !XS7Cotp_parseCc(crSlot1, 11, &info),
@@ -559,7 +559,7 @@ void XS7PduTest_Read()
         };
         XS7Address addr;
         uint8_t buf[64];
-        memset(&addr, 0, sizeof(addr));
+        XMemset(&addr, 0, sizeof(addr));
         if (XS7Address_parse_2(&addr, "DB1.DBW10")) {
             size_t n = XS7Pdu_buildRead(buf, 0x0001, &addr, 1);
             XS7U_CHECK(passed, failed, n == 24, "buildRead(DB1.DBW10) 返回 24（19+12）");
@@ -583,7 +583,7 @@ void XS7PduTest_Read()
         };
         XS7Address addr;
         uint8_t buf[64];
-        memset(&addr, 0, sizeof(addr));
+        XMemset(&addr, 0, sizeof(addr));
         if (XS7Address_parse_2(&addr, "M10.2")) {
             size_t n = XS7Pdu_buildRead(buf, 0x0001, &addr, 1);
             XS7U_CHECK(passed, failed, n == 24, "buildRead(M10.2) 返回 24");
@@ -601,7 +601,7 @@ void XS7PduTest_Read()
     {
         XS7Address items[2];
         uint8_t buf[96];
-        memset(items, 0, sizeof(items));
+        XMemset(items, 0, sizeof(items));
         if (XS7Address_parse_2(&items[0], "DB1.DBW10") &&
             XS7Address_parse_2(&items[1], "MW0")) {
             size_t n = XS7Pdu_buildRead(buf, 0x0002, items, 2);
@@ -629,7 +629,7 @@ void XS7PduTest_Read()
     {
         XS7Address addr;
         uint8_t buf[64];
-        memset(&addr, 0, sizeof(addr));
+        XMemset(&addr, 0, sizeof(addr));
         if (XS7Address_parse_2(&addr, "DB1.DBW10")) {
             XS7U_CHECK(passed, failed, XS7Pdu_buildRead(NULL, 1, &addr, 1) == 0,
                        "buildRead(NULL out) 返回 0");
@@ -657,7 +657,7 @@ void XS7PduTest_Read()
         };
         XS7PduHeader hdr;
         uint8_t bad[12];
-        memset(&hdr, 0xCD, sizeof(hdr));
+        XMemset(&hdr, 0xCD, sizeof(hdr));
         XS7U_CHECK(passed, failed, XS7Pdu_parseHeader(job, sizeof(job), &hdr),
                    "parseHeader(Job) 成功");
         XS7U_CHECK(passed, failed,
@@ -674,7 +674,7 @@ void XS7PduTest_Read()
                    "parseHeader(len<10) 拒绝");
         XS7U_CHECK(passed, failed, !XS7Pdu_parseHeader(ackData, 11, &hdr),
                    "parseHeader(Ack len<12) 拒绝");
-        memcpy(bad, job, sizeof(bad));
+        XMemcpy(bad, job, sizeof(bad));
         bad[1] = 0x99;   /* 非法 ROSCTR */
         XS7U_CHECK(passed, failed, !XS7Pdu_parseHeader(bad, sizeof(bad), &hdr),
                    "parseHeader(rosctr=0x99) 拒绝");
@@ -691,7 +691,7 @@ void XS7PduTest_Read()
             0x04, 0x01, 0xFF, 0x04, 0x00, 0x10, 0x12, 0x34   /* 长度=16 位=2 字节 */
         };
         XS7ReadItem items[2];
-        memset(items, 0, sizeof(items));
+        XMemset(items, 0, sizeof(items));
         XS7U_CHECK(passed, failed, XS7Pdu_parseReadAck(ack, sizeof(ack), items, 2),
                    "parseReadAck(FF 04 单项) 成功");
         XS7U_CHECK(passed, failed,
@@ -710,7 +710,7 @@ void XS7PduTest_Read()
             0x04, 0x01, 0x05, 0x00, 0x00, 0x00   /* 错误项固定 4B（长度字段 0） */
         };
         XS7ReadItem items[2];
-        memset(items, 0, sizeof(items));
+        XMemset(items, 0, sizeof(items));
         XS7U_CHECK(passed, failed, XS7Pdu_parseReadAck(ack, sizeof(ack), items, 2),
                    "parseReadAck(05 00 错误项) 结构合法返回 true");
         XS7U_CHECK(passed, failed, items[0].returnCode == XS7_RETURN_DATA_ERROR,
@@ -727,7 +727,7 @@ void XS7PduTest_Read()
             0xFF, 0x04, 0x00, 0x10, 0x56, 0x78    /* 长度=16 位 */
         };
         XS7ReadItem items[2];
-        memset(items, 0, sizeof(items));
+        XMemset(items, 0, sizeof(items));
         XS7U_CHECK(passed, failed, XS7Pdu_parseReadAck(ack, sizeof(ack), items, 2),
                    "parseReadAck(双 item) 成功");
         XS7U_CHECK(passed, failed,
@@ -747,7 +747,7 @@ void XS7PduTest_Read()
             0xFF, 0x04, 0x00, 0x10, 0x56, 0x78    /* 长度=16 位 */
         };
         XS7ReadItem items[2];
-        memset(items, 0, sizeof(items));
+        XMemset(items, 0, sizeof(items));
         XS7U_CHECK(passed, failed, !XS7Pdu_parseReadAck(ack, sizeof(ack), items, 1),
                    "parseReadAck(容量 1 < 实际 2 项) 拒绝");
         XS7U_CHECK(passed, failed, !XS7Pdu_parseReadAck(ack, 14, items, 2),
@@ -809,7 +809,7 @@ void XS7PduTest_Write()
         uint16_t bitCounts[1];
         const uint8_t* datas[1];
         uint8_t buf[64];
-        memset(&addr, 0, sizeof(addr));
+        XMemset(&addr, 0, sizeof(addr));
         bitCounts[0] = 8;
         datas[0] = &data1;
         if (XS7Address_parse_2(&addr, "DB1.DBB0")) {
@@ -840,7 +840,7 @@ void XS7PduTest_Write()
         uint16_t bitCounts[1];
         const uint8_t* datas[1];
         uint8_t buf[64];
-        memset(&addr, 0, sizeof(addr));
+        XMemset(&addr, 0, sizeof(addr));
         bitCounts[0] = 1;
         datas[0] = &data1;
         if (XS7Address_parse_2(&addr, "M0.0")) {
@@ -874,8 +874,8 @@ void XS7PduTest_Write()
         uint16_t bitCounts[1];
         const uint8_t* datas[1];
         uint8_t buf[128];
-        memset(&addr, 0, sizeof(addr));
-        memset(strBytes, 0, sizeof(strBytes));
+        XMemset(&addr, 0, sizeof(addr));
+        XMemset(strBytes, 0, sizeof(strBytes));
         strBytes[0] = 16;
         strBytes[1] = 2;
         strBytes[2] = 'A';
@@ -906,7 +906,7 @@ void XS7PduTest_Write()
         uint16_t bitCounts[1];
         const uint8_t* datas[1];
         uint8_t buf[64];
-        memset(&addr, 0, sizeof(addr));
+        XMemset(&addr, 0, sizeof(addr));
         bitCounts[0] = 8;
         datas[0] = &data1;
         if (XS7Address_parse_2(&addr, "DB1.DBB0")) {
@@ -933,7 +933,7 @@ void XS7PduTest_Write()
             0x05, 0x01, 0xFF
         };
         uint8_t rcs[2];
-        memset(rcs, 0xCD, sizeof(rcs));
+        XMemset(rcs, 0xCD, sizeof(rcs));
         XS7U_CHECK(passed, failed, XS7Pdu_parseWriteAck(ack, sizeof(ack), 1, rcs),
                    "parseWriteAck(FF) 成功");
         XS7U_CHECK(passed, failed, rcs[0] == XS7_RETURN_OK, "写应答项返回码 = 0xFF");
@@ -947,7 +947,7 @@ void XS7PduTest_Write()
             0x05, 0x01, 0x05
         };
         uint8_t rcs[2];
-        memset(rcs, 0xCD, sizeof(rcs));
+        XMemset(rcs, 0xCD, sizeof(rcs));
         XS7U_CHECK(passed, failed, XS7Pdu_parseWriteAck(ack, sizeof(ack), 1, rcs),
                    "parseWriteAck(05) 结构合法");
         XS7U_CHECK(passed, failed, rcs[0] == XS7_RETURN_DATA_ERROR,
@@ -1027,7 +1027,7 @@ void XS7PduTest_Setup()
     /* 3. buildSetupCommunication 参数保护 */
     {
         uint8_t buf[32];
-        memset(buf, 0, sizeof(buf));
+        XMemset(buf, 0, sizeof(buf));
         XS7U_CHECK(passed, failed,
                    XS7Pdu_buildSetupCommunication(NULL, 1, 1, 960) == 0 && buf[0] == 0x00,
                    "buildSetupCommunication(NULL) 返回 0 且不写缓冲");
@@ -1070,7 +1070,7 @@ void XS7PduTest_Setup()
             0x00, 0x00,
             0xF0, 0x00, 0x00, 0x01, 0x00, 0x01, 0x01, 0xE0
         };
-        memcpy(bad, ack480, sizeof(bad));
+        XMemcpy(bad, ack480, sizeof(bad));
         bad[12] = 0x04;   /* 功能码被篡改为 Read */
         XS7U_CHECK(passed, failed, !XS7Pdu_parseSetupAck(bad, sizeof(bad), &pdu, &amq),
                    "parseSetupAck(func!=0xF0) 拒绝");
@@ -1108,7 +1108,7 @@ void XS7AddressTest()
     XPrintf("========== XS7Address 单元测试开始 ==========\n");
 
     /* 1. DB 区：DB1.DBW10 → 0x84/db1/off=80/Word */
-    memset(&addr, 0, sizeof(addr));
+    XMemset(&addr, 0, sizeof(addr));
     if (XS7Address_parse_2(&addr, "DB1.DBW10")) {
         XS7U_CHECK(passed, failed,
                    addr.area == XS7Area_DB && addr.dbNumber == 1 &&
@@ -1124,7 +1124,7 @@ void XS7AddressTest()
     }
 
     /* 2. DB 位：DB1.DBX0.1 → Bool/off=1 */
-    memset(&addr, 0, sizeof(addr));
+    XMemset(&addr, 0, sizeof(addr));
     if (XS7Address_parse_2(&addr, "DB1.DBX0.1")) {
         XS7U_CHECK(passed, failed,
                    addr.area == XS7Area_DB && addr.dbNumber == 1 &&
@@ -1136,7 +1136,7 @@ void XS7AddressTest()
     }
 
     /* 3. DB 字节/双字：DB1.DBB0 → Byte；DB1.DBD6 → DWord/off=48 */
-    memset(&addr, 0, sizeof(addr));
+    XMemset(&addr, 0, sizeof(addr));
     if (XS7Address_parse_2(&addr, "DB1.DBB0")) {
         XS7U_CHECK(passed, failed,
                    addr.type == XS7Value_Byte && addr.bitOffset == 0u,
@@ -1145,7 +1145,7 @@ void XS7AddressTest()
         ++failed;
         XPrintf("  [失败] DB1.DBB0 解析失败\n");
     }
-    memset(&addr, 0, sizeof(addr));
+    XMemset(&addr, 0, sizeof(addr));
     if (XS7Address_parse_2(&addr, "DB1.DBD6")) {
         XS7U_CHECK(passed, failed,
                    addr.type == XS7Value_DWord && addr.bitOffset == 48u,
@@ -1156,7 +1156,7 @@ void XS7AddressTest()
     }
 
     /* 4. D10 简写 → DB10（s-pms 语义：D<块号>） */
-    memset(&addr, 0, sizeof(addr));
+    XMemset(&addr, 0, sizeof(addr));
     if (XS7Address_parse_2(&addr, "D10")) {
         XS7U_CHECK(passed, failed, addr.area == XS7Area_DB && addr.dbNumber == 10,
                    "D10 → DB10（简写）");
@@ -1166,7 +1166,7 @@ void XS7AddressTest()
     }
 
     /* 5. M 区：M100 无后缀只断言 area/off；MX/MB/MW/MD 断言类型 */
-    memset(&addr, 0, sizeof(addr));
+    XMemset(&addr, 0, sizeof(addr));
     if (XS7Address_parse_2(&addr, "M100")) {
         XS7U_CHECK(passed, failed, addr.area == XS7Area_M && addr.bitOffset == 800u,
                    "M100 → M 区/off=800");
@@ -1174,7 +1174,7 @@ void XS7AddressTest()
         ++failed;
         XPrintf("  [失败] M100 解析失败\n");
     }
-    memset(&addr, 0, sizeof(addr));
+    XMemset(&addr, 0, sizeof(addr));
     if (XS7Address_parse_2(&addr, "MX0.1")) {
         XS7U_CHECK(passed, failed,
                    addr.area == XS7Area_M && addr.type == XS7Value_Bool &&
@@ -1184,7 +1184,7 @@ void XS7AddressTest()
         ++failed;
         XPrintf("  [失败] MX0.1 解析失败\n");
     }
-    memset(&addr, 0, sizeof(addr));
+    XMemset(&addr, 0, sizeof(addr));
     if (XS7Address_parse_2(&addr, "MB100")) {
         XS7U_CHECK(passed, failed,
                    addr.type == XS7Value_Byte && addr.bitOffset == 800u,
@@ -1193,7 +1193,7 @@ void XS7AddressTest()
         ++failed;
         XPrintf("  [失败] MB100 解析失败\n");
     }
-    memset(&addr, 0, sizeof(addr));
+    XMemset(&addr, 0, sizeof(addr));
     if (XS7Address_parse_2(&addr, "MW100")) {
         XS7U_CHECK(passed, failed,
                    addr.type == XS7Value_Word && addr.bitOffset == 800u,
@@ -1202,7 +1202,7 @@ void XS7AddressTest()
         ++failed;
         XPrintf("  [失败] MW100 解析失败\n");
     }
-    memset(&addr, 0, sizeof(addr));
+    XMemset(&addr, 0, sizeof(addr));
     if (XS7Address_parse_2(&addr, "MD100")) {
         XS7U_CHECK(passed, failed,
                    addr.type == XS7Value_DWord && addr.bitOffset == 800u,
@@ -1213,7 +1213,7 @@ void XS7AddressTest()
     }
 
     /* 6. I/Q 区：IW0 → I/Word；IB2 → I/Byte/off=16；QB0 → Q/Byte */
-    memset(&addr, 0, sizeof(addr));
+    XMemset(&addr, 0, sizeof(addr));
     if (XS7Address_parse_2(&addr, "IW0")) {
         XS7U_CHECK(passed, failed,
                    addr.area == XS7Area_I && addr.type == XS7Value_Word &&
@@ -1223,7 +1223,7 @@ void XS7AddressTest()
         ++failed;
         XPrintf("  [失败] IW0 解析失败\n");
     }
-    memset(&addr, 0, sizeof(addr));
+    XMemset(&addr, 0, sizeof(addr));
     if (XS7Address_parse_2(&addr, "IB2")) {
         XS7U_CHECK(passed, failed,
                    addr.area == XS7Area_I && addr.type == XS7Value_Byte &&
@@ -1233,7 +1233,7 @@ void XS7AddressTest()
         ++failed;
         XPrintf("  [失败] IB2 解析失败\n");
     }
-    memset(&addr, 0, sizeof(addr));
+    XMemset(&addr, 0, sizeof(addr));
     if (XS7Address_parse_2(&addr, "QB0")) {
         XS7U_CHECK(passed, failed, addr.area == XS7Area_Q && addr.type == XS7Value_Byte,
                    "QB0 → Q/Byte");
@@ -1243,7 +1243,7 @@ void XS7AddressTest()
     }
 
     /* 7. V 区（S7-200/SMART）：VD20 → 线码 0x84/DWord/off=160 */
-    memset(&addr, 0, sizeof(addr));
+    XMemset(&addr, 0, sizeof(addr));
     if (XS7Address_parse_2(&addr, "VD20")) {
         XS7U_CHECK(passed, failed,
                    addr.area == XS7Area_V && addr.type == XS7Value_DWord &&
@@ -1255,7 +1255,7 @@ void XS7AddressTest()
     }
 
     /* 8. T/C 区（字访问，序号直入位偏移字段） */
-    memset(&addr, 0, sizeof(addr));
+    XMemset(&addr, 0, sizeof(addr));
     if (XS7Address_parse_2(&addr, "T100")) {
         XS7U_CHECK(passed, failed,
                    addr.area == XS7Area_T && addr.bitOffset == 100u &&
@@ -1265,7 +1265,7 @@ void XS7AddressTest()
         ++failed;
         XPrintf("  [失败] T100 解析失败\n");
     }
-    memset(&addr, 0, sizeof(addr));
+    XMemset(&addr, 0, sizeof(addr));
     if (XS7Address_parse_2(&addr, "C100")) {
         XS7U_CHECK(passed, failed,
                    addr.area == XS7Area_C && addr.bitOffset == 100u &&
@@ -1277,7 +1277,7 @@ void XS7AddressTest()
     }
 
     /* 9. 大小写不敏感 */
-    memset(&addr, 0, sizeof(addr));
+    XMemset(&addr, 0, sizeof(addr));
     XS7U_CHECK(passed, failed,
                XS7Address_parse_2(&addr, "db1.dbw10") && addr.dbNumber == 1,
                "db1.dbw10 小写解析通过");
@@ -1285,7 +1285,7 @@ void XS7AddressTest()
     /* 10. 主版本 XString 入口 */
     {
         XString* s = XString_create_utf8("DB1.DBW10");
-        memset(&addr, 0, sizeof(addr));
+        XMemset(&addr, 0, sizeof(addr));
         XS7U_CHECK(passed, failed, XS7Address_parse(&addr, s) && addr.dbNumber == 1,
                    "parse(XString 版) 与 _2 转发一致");
         xs7uStrDelete(s);
@@ -1294,14 +1294,14 @@ void XS7AddressTest()
     /* 11. toString 往返：非空且可再解析回同字段 */
     {
         XS7Address src;
-        memset(&src, 0, sizeof(src));
+        XMemset(&src, 0, sizeof(src));
         if (XS7Address_parse_2(&src, "DB1.DBW10")) {
             XString* s = XS7Address_toString(&src);
             if (s != NULL) {
                 XS7Address back;
                 XPrintf("  [通过] toString(DB1.DBW10) = \"%s\"\n", XString_toUtf8(s));
                 ++passed;
-                memset(&back, 0, sizeof(back));
+                XMemset(&back, 0, sizeof(back));
                 if (XS7Address_parse(&back, s)) {
                     XS7U_CHECK(passed, failed,
                                back.area == src.area && back.dbNumber == src.dbNumber &&
@@ -1331,7 +1331,7 @@ void XS7AddressTest()
         };
         size_t i;
         for (i = 0; i < sizeof(badAddrs) / sizeof(badAddrs[0]); ++i) {
-            memset(&addr, 0, sizeof(addr));
+            XMemset(&addr, 0, sizeof(addr));
             if (!XS7Address_parse_2(&addr, badAddrs[i])) {
                 ++passed;
             } else {
@@ -1339,7 +1339,7 @@ void XS7AddressTest()
                 XPrintf("  [失败] 非法地址 \"%s\" 被误接受\n", badAddrs[i]);
             }
         }
-        memset(&addr, 0, sizeof(addr));
+        XMemset(&addr, 0, sizeof(addr));
         XS7U_CHECK(passed, failed, !XS7Address_parse_2(NULL, "DB1.DBW10") &&
                                    !XS7Address_parse_2(&addr, NULL),
                    "parse_2(NULL) 保护");
@@ -1347,10 +1347,10 @@ void XS7AddressTest()
 
     /* 13. isValid 非法结构 */
     {
-        memset(&addr, 0, sizeof(addr));
+        XMemset(&addr, 0, sizeof(addr));
         addr.area = 0x00;           /* 非法区域 */
         XS7U_CHECK(passed, failed, !XS7Address_isValid(&addr), "isValid(area=0x00) 拒绝");
-        memset(&addr, 0, sizeof(addr));
+        XMemset(&addr, 0, sizeof(addr));
         addr.area = XS7Area_DB;
         addr.dbNumber = 0;          /* DB 缺块号 */
         XS7U_CHECK(passed, failed, !XS7Address_isValid(&addr), "isValid(DB 无块号) 拒绝");
@@ -1572,6 +1572,10 @@ void XS7ValueTest()
             XByteArray_push_back_1(blob, bits[k]);
         }
         XByteArray_setVariant_move(v, blob);   /* 变体接管字节数组 */
+        /* [2026-12-11 ASan] XClassMove 只转移内容、不释放源壳；blob 壳仍归
+         * 调用方 ⇒ 必须显式删除，否则漏 104B（v 的内容已为空壳，删除安全）。 */
+        xs7uBaDelete(blob);
+        blob = NULL;
         ok = XS7Value_encode(XS7Value_Bool, 10, v, out);
         XS7U_CHECK(passed, failed, ok && xs7uBaSize(out) == 2,
                    "encode(Bool×10) 打包为 ceil(10/8)=2 字节");
@@ -1664,7 +1668,7 @@ void XS7ValueTest()
                 XByteArray* re = XByteArray_create();
                 if (XS7Value_encode(XS7Value_String, 8, rd, re) &&
                     xs7uBaSize(re) == sizeof(raw) &&
-                    memcmp(XByteArray_data(re), raw, sizeof(raw)) == 0) {
+                    XMemcmp(XByteArray_data(re), raw, sizeof(raw)) == 0) {
                     XPrintf("  [通过] STRING 解码→再编码往返字节一致\n");
                     ++passed;
                 } else {
@@ -1685,7 +1689,7 @@ void XS7ValueTest()
         XByteArray* out = XByteArray_create();
         XVariant* rd = XVariant_create_null();
         uint8_t tmp[4];
-        memset(tmp, 0, sizeof(tmp));
+        XMemset(tmp, 0, sizeof(tmp));
         XS7U_CHECK(passed, failed, !XS7Value_decode(XS7Value_Word, 1, tmp, 1, rd),
                    "decode(Word 长度不足) 拒绝");
         XS7U_CHECK(passed, failed, !XS7Value_decode(XS7Value_DWord, 1, tmp, 3, rd),
@@ -1700,6 +1704,8 @@ void XS7ValueTest()
                    "encode(非法类型) 拒绝");
         xs7uBaDelete(out);
         xs7uVarDelete(v);
+        /* [2026-12-11 ASan] rd 是本块的 decode 目标变体，旧收尾漏删。 */
+        xs7uVarDelete(rd);
     }
 
     xs7uFinish("Value", passed, failed);
@@ -1961,7 +1967,7 @@ void XS7SessionTest()
              * 断言，ref 字段取实际值并单独断言非 0 */
             uint8_t masked[25];
             const uint8_t* actual = XByteArray_data(frame);
-            memcpy(masked, dtSetupGolden, sizeof(masked));
+            XMemcpy(masked, dtSetupGolden, sizeof(masked));
             masked[11] = actual[11];
             masked[12] = actual[12];
             xs7uBytesEq(&passed, &failed, "DT(Setup) 帧 == TPKT+DT 头+Setup 金样（ref 掩码）",
@@ -1991,10 +1997,10 @@ void XS7SessionTest()
             uint8_t twin[54];
             twin[0] = 0x03; twin[1] = 0x00; twin[2] = 0x00; twin[3] = 0x1B;
             twin[4] = 0x02; twin[5] = 0xF0; twin[6] = 0x80;
-            memcpy(twin + 7, s7Ack, 20);
+            XMemcpy(twin + 7, s7Ack, 20);
             twin[27] = 0x03; twin[28] = 0x00; twin[29] = 0x00; twin[30] = 0x1B;
             twin[31] = 0x02; twin[32] = 0xF0; twin[33] = 0x80;
-            memcpy(twin + 34, s7Ack, 20);
+            XMemcpy(twin + 34, s7Ack, 20);
             XS7U_CHECK(passed, failed, XS7Session_feed(s, twin, sizeof(twin)),
                        "feed(双帧粘包 54B) 接受");
             XS7U_CHECK(passed, failed, XS7Session_takeEvent(s) == XS7SessionEv_S7Frame,
@@ -2161,7 +2167,7 @@ void XPlcReplyPublicApiTest()
     }
     g_repFinCount = g_repErrCount = g_repStateCount = g_repIeCount = 0;
     g_repOrderN = 0;
-    memset(g_repOrder, 0, sizeof(g_repOrder));
+    XMemset(g_repOrder, 0, sizeof(g_repOrder));
 
     /* 信号接线（Direct：单元测试无事件循环，需同步触发） */
     XObject_connect((XObject*)r, XSignal(XPlcReply_finished_signal), (XObject*)r,
@@ -2215,7 +2221,7 @@ void XPlcReplyPublicApiTest()
         cp = XPlcReply_rawResult(r);
         XS7U_CHECK(passed, failed, cp != NULL &&
                                    xs7uBaSize(cp) == 4 &&
-                                   memcmp(XByteArray_data(cp), raw, sizeof(raw)) == 0,
+                                   XMemcmp(XByteArray_data(cp), raw, sizeof(raw)) == 0,
                    "rawResult() 深拷贝长度与内容一致");
         if (cp != NULL) {
             xs7uBaDelete(cp);
@@ -2526,7 +2532,7 @@ static void xs7fakeSendDt(XTcpSocket* sock, const uint8_t* s7, size_t len)
     frame[0] = 0x02;
     frame[1] = XS7COTP_PDU_DT;
     frame[2] = 0x80;
-    memcpy(frame + 3, s7, len);
+    XMemcpy(frame + 3, s7, len);
     xs7fakeSend(sock, frame, len + 3);   /* 单一 TPKT：DT 头与 S7 段不可拆帧 */
 }
 
@@ -2576,7 +2582,7 @@ static size_t xs7fakePushReadItem(uint8_t* out, size_t pos, uint8_t returnCode,
         out[pos++] = (uint8_t)(nbits & 0xFF);
     }
     if (data != NULL && n > 0) {
-        memcpy(out + pos, data, n);
+        XMemcpy(out + pos, data, n);
         pos += n;
         if ((n & 1u) != 0u) {
             out[pos++] = 0x00;                /* 奇数长度偶对齐填充 */
@@ -2665,7 +2671,7 @@ static void xs7fakeDispatchS7(XTcpSocket* sock, const uint8_t* s7, size_t len)
                                      ? count : (uint16_t)(XS7FAKE_READ_MAX * 8);
                 uint16_t k;
                 size_t nbytes = (size_t)((nbits + 7) / 8);
-                memset(packed, 0, sizeof(packed));
+                XMemset(packed, 0, sizeof(packed));
                 for (k = 0; k < nbits; ++k) {
                     uint32_t ba = bitAddr + k;
                     if ((mem[(ba >> 3) % areaSize] >> (ba & 7)) & 1u) {
@@ -2701,7 +2707,7 @@ static void xs7fakeDispatchS7(XTcpSocket* sock, const uint8_t* s7, size_t len)
         xs7fakeAckHeader(out, hdr.pduRef, 2, dataLen);
         out[12] = XS7_FUNC_READ;
         out[13] = (uint8_t)itemCount;
-        memcpy(out + 14, items, ipos);
+        XMemcpy(out + 14, items, ipos);
         xs7fakeSendDt(sock, out, 14 + ipos);
         return;
     }
@@ -2754,7 +2760,7 @@ static void xs7fakeDispatchS7(XTcpSocket* sock, const uint8_t* s7, size_t len)
                     }
                 }
             } else if (off + nbytes <= areaSize) {
-                memcpy(mem + off, d + 4, nbytes);
+                XMemcpy(mem + off, d + 4, nbytes);
             } else {
                 rcs[it] = XS7_RETURN_RANGE_ERROR;
             }
@@ -2763,7 +2769,7 @@ static void xs7fakeDispatchS7(XTcpSocket* sock, const uint8_t* s7, size_t len)
         xs7fakeAckHeader(out, hdr.pduRef, 2, (uint16_t)itemCount);
         out[12] = XS7_FUNC_WRITE;
         out[13] = (uint8_t)itemCount;
-        memcpy(out + 14, rcs, (size_t)itemCount);
+        XMemcpy(out + 14, rcs, (size_t)itemCount);
         xs7fakeSendDt(sock, out, 14 + (size_t)itemCount);
         return;
     }
@@ -2804,7 +2810,7 @@ static void xs7fakeOnReadyRead(XObject* receiver, XVarList* args)
         data = XByteArray_data(cli->rx);
         if (!XS7Tpkt_peekLength(data, bufLen, &total)) {
             /* 坏头：丢 1 字节重同步（与 XS7Session_feed 同约定） */
-            memmove(XByteArray_data(cli->rx), XByteArray_data(cli->rx) + 1, bufLen - 1);
+            XMemmove(XByteArray_data(cli->rx), XByteArray_data(cli->rx) + 1, bufLen - 1);
             xs7uBaResize(cli->rx, bufLen - 1);
             continue;
         }
@@ -2829,7 +2835,7 @@ static void xs7fakeOnReadyRead(XObject* receiver, XVarList* args)
             }
         }
         /* 精确推进读指针 */
-        memmove(XByteArray_data(cli->rx), XByteArray_data(cli->rx) + total,
+        XMemmove(XByteArray_data(cli->rx), XByteArray_data(cli->rx) + total,
                 bufLen - total);
         xs7uBaResize(cli->rx, bufLen - total);
     }
@@ -3201,7 +3207,7 @@ static void integ_pushWrite(const char* addr, XS7ValueType type, int count,
         return;
     }
     op = &g_integOps[g_integOpCount++];
-    memset(op, 0, sizeof(*op));
+    XMemset(op, 0, sizeof(*op));
     xs7uCopyStr(op->addr, sizeof(op->addr), addr);
     op->type = type;
     op->count = count;
@@ -3221,7 +3227,7 @@ static void integ_pushRead(const char* addr, XS7ValueType type, int count,
         return;
     }
     op = &g_integOps[g_integOpCount++];
-    memset(op, 0, sizeof(*op));
+    XMemset(op, 0, sizeof(*op));
     xs7uCopyStr(op->addr, sizeof(op->addr), addr);
     op->type = type;
     op->count = count;
@@ -3229,7 +3235,7 @@ static void integ_pushRead(const char* addr, XS7ValueType type, int count,
     op->hasExpect = hasExpect && expectLen > 0;
     op->expectLen = expectLen;
     if (op->hasExpect && expect != NULL) {
-        memcpy(op->expect, expect, (size_t)expectLen);
+        XMemcpy(op->expect, expect, (size_t)expectLen);
     }
 }
 
@@ -3346,7 +3352,7 @@ static void integ_onReplyFinished(XObject* sender, XVarList* args)
         integ_printRaw(op->addr, d, n);
         if (op->hasExpect && op->expectLen > 0) {
             if (d != NULL && n >= (size_t)op->expectLen &&
-                memcmp(d, op->expect, (size_t)op->expectLen) == 0) {
+                XMemcmp(d, op->expect, (size_t)op->expectLen) == 0) {
                 XPrintf("  [XS7] 读回比对一致（%s）\n", op->addr);
             } else {
                 XPlcReply* rr;
@@ -3400,7 +3406,7 @@ static void integ_onRecheckRead(XObject* sender, XVarList* args)
         xs7uCopyStr(rawAddr, sizeof(rawAddr), op->addr);
         integ_printRaw(rawAddr, d, n);
         if (d != NULL && n >= (size_t)op->expectLen &&
-            memcmp(d, op->expect, (size_t)op->expectLen) == 0) {
+            XMemcmp(d, op->expect, (size_t)op->expectLen) == 0) {
             XPrintf("  [XS7] 二次读回一致（%s）——写生效存在 PLC 周期延迟，断言按成立计\n",
                     op->addr);
             g_integCaseBad[g_integRunningCase] = false;
@@ -3596,6 +3602,10 @@ static void integ_buildCase(XS7IntegCase c)
             XVariant* v = XVariant_create_null();
             xs7uBaAppend(blob, pattern, sizeof(pattern));
             XByteArray_setVariant_move(v, blob);   /* 变体接管字节数组 */
+        /* [2026-12-11 ASan] XClassMove 只转移内容、不释放源壳；blob 壳仍归
+         * 调用方 ⇒ 必须显式删除，否则漏 104B（v 的内容已为空壳，删除安全）。 */
+        xs7uBaDelete(blob);
+        blob = NULL;
             integ_pushWrite("DB2.DBB100", XS7Value_Byte, 1024, v);
         }
         integ_pushRead("DB2.DBB100", XS7Value_Byte, 1024, !g_integReadback,
@@ -4325,18 +4335,37 @@ bool XS7Test_integration_run(void)
         xs7fakeStop();
         return false;
     }
-    XPlcDevice_setConnectionParameter((XPlcDevice*)g_integClient,
+    /* [2026-12-11 ASan] setConnectionParameter 是**深拷贝**语义（头文件明示
+     * 调用者可安全释放原 value）；旧写法把 create 出来的临时变体直接内联
+     * 传入 ⇒ 4×64B（v 壳 + 内部 20B/112B）无人释放。逐笔接住再释放。 */
+    {
+        XVariant* param = XVariant_create_utf8_str(g_integIp);
+        XPlcDevice_setConnectionParameter((XPlcDevice*)g_integClient,
                                           XPlcDevice_NetworkAddressParameter,
-                                          XVariant_create_utf8_str(g_integIp));
-    XPlcDevice_setConnectionParameter((XPlcDevice*)g_integClient,
+                                          param);
+        if (param) XClassDelete((XClass*)param);
+    }
+    {
+        XVariant* param = XVariant_create_int((int)g_integPort);
+        XPlcDevice_setConnectionParameter((XPlcDevice*)g_integClient,
                                           XPlcDevice_NetworkPortParameter,
-                                          XVariant_create_int((int)g_integPort));
-    XPlcDevice_setConnectionParameter((XPlcDevice*)g_integClient,
+                                          param);
+        if (param) XClassDelete((XClass*)param);
+    }
+    {
+        XVariant* param = XVariant_create_int(0);
+        XPlcDevice_setConnectionParameter((XPlcDevice*)g_integClient,
                                           XPlcDevice_RackParameter,
-                                          XVariant_create_int(0));
-    XPlcDevice_setConnectionParameter((XPlcDevice*)g_integClient,
+                                          param);
+        if (param) XClassDelete((XClass*)param);
+    }
+    {
+        XVariant* param = XVariant_create_int(g_integSlotSeq[0]);
+        XPlcDevice_setConnectionParameter((XPlcDevice*)g_integClient,
                                           XPlcDevice_SlotParameter,
-                                          XVariant_create_int(g_integSlotSeq[0]));
+                                          param);
+        if (param) XClassDelete((XClass*)param);
+    }
     XPlcClient_setTimeout((XPlcClient*)g_integClient, 2000);
     XPlcClient_setNumberOfRetries((XPlcClient*)g_integClient, 1);
     XPlcClient_setReconnectInterval((XPlcClient*)g_integClient, 300);

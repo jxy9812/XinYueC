@@ -1,5 +1,6 @@
 ﻿#include "XHashMap.h"
 #include "XVariantTypeOps.h"
+#include "XMemory.h"
 #if XHashMap_ON
 #include "XAlgorithm.h"
 #include "XVector.h"
@@ -175,13 +176,13 @@ static void XHashMap_discard_pair_on_failure(XHashMap* map, XPair* pair,
         if (XMapBaseKeyDeinitMethod(map))
             XMapBaseKeyDeinitMethod(map)(XPair_first(pair));
     } else if (XMapBaseKeyDeinitMethod(map)) {
-        memset(XPair_first(pair), 0, ((XMapBase*)map)->m_keyTypeSize);
+        XMemset(XPair_first(pair), 0, ((XMapBase*)map)->m_keyTypeSize);
     }
     if (dataCreatMethod) {
         if (XContainerDataDeinitMethod(map))
             XContainerDataDeinitMethod(map)(XPair_second(pair));
     } else if (XContainerDataDeinitMethod(map)) {
-        memset(XPair_second(pair), 0, XContainerTypeSize(map));
+        XMemset(XPair_second(pair), 0, XContainerTypeSize(map));
     }
 }
 
@@ -193,14 +194,14 @@ static void XHashMap_release_pair_after_copy(XHashMap* map, XPair* pair)
             XMapBaseKeyDeinitMethod(map)(XPair_first(pair));
     }
     else if (XMapBaseKeyDeinitMethod(map)) {
-        memset(XPair_first(pair), 0, ((XMapBase*)map)->m_keyTypeSize);
+        XMemset(XPair_first(pair), 0, ((XMapBase*)map)->m_keyTypeSize);
     }
     if (XContainerDataCopyMethod(map)) {
         if (XContainerDataDeinitMethod(map))
             XContainerDataDeinitMethod(map)(XPair_second(pair));
     }
     else if (XContainerDataDeinitMethod(map)) {
-        memset(XPair_second(pair), 0, XContainerTypeSize(map));
+        XMemset(XPair_second(pair), 0, XContainerTypeSize(map));
     }
 }
 
@@ -211,11 +212,11 @@ static void XHashMap_copy_pair_to_node(XHashMap* map, XPair* source, XRBTreeNode
     if (XMapBaseKeyCopyMethod(map))
         XMapBaseKeyCopyMethod(map)(XPair_first(target), XPair_first(source));
     else
-        memcpy(XPair_first(target), XPair_first(source), source->m_firstTypeSize);
+        XMemcpy(XPair_first(target), XPair_first(source), source->m_firstTypeSize);
     if (XContainerDataCopyMethod(map))
         XContainerDataCopyMethod(map)(XPair_second(target), XPair_second(source));
     else
-        memcpy(XPair_second(target), XPair_second(source), source->m_secondTypeSize);
+        XMemcpy(XPair_second(target), XPair_second(source), source->m_secondTypeSize);
 }
 
 static XPair* XHashMap_pair_buffer(XHashMap* this_hash)
@@ -271,7 +272,7 @@ static bool VXHashMapDetachIfNeeded(XHashMap* this_hash)
     XSharedData* newShared = XSharedData_create_ex(NULL, newSize, XContainer_memory(this_hash));
     if (!newShared) return false;
     XRBTreeNode** newBuckets = (XRBTreeNode**)newShared->data;
-    memset(newBuckets, 0, newSize);
+    XMemset(newBuckets, 0, newSize);
 
     for (size_t i = 0; i < capacity; i++) {
         XRBTreeNode* root = oldBuckets[i];
@@ -307,13 +308,13 @@ static bool VXHashMapDetachIfNeeded(XHashMap* this_hash)
                 if (XMapBaseKeyCopyMethod(this_hash))
                     XMapBaseKeyCopyMethod(this_hash)(XPair_first(newPair), XPair_first(oldPair));
                 else
-                    memcpy(XPair_first(newPair), XPair_first(oldPair), keyTypeSize);
+                    XMemcpy(XPair_first(newPair), XPair_first(oldPair), keyTypeSize);
                 if (XContainerDataCopyMethod(this_hash))
                     XContainerDataCopyMethod(this_hash)(XPair_second(newPair), XPair_second(oldPair));
                 else
-                    memcpy(XPair_second(newPair), XPair_second(oldPair), typeSize);
+                    XMemcpy(XPair_second(newPair), XPair_second(oldPair), typeSize);
                 XRBTree_SetRed(newNode);
-                memset(XTreeNode_GetNodes(newNode), 0, sizeof(XTreeNode*) * ((XTreeNode*)newNode)->m_nodeCount);
+                XMemset(XTreeNode_GetNodes(newNode), 0, sizeof(XTreeNode*) * ((XTreeNode*)newNode)->m_nodeCount);
                 ((XTreeNode*)newNode)->m_parentNode = NULL;
                 XRBTree_insertNode(&newBuckets[i], XContainerCompare(this_hash), XCompareRuleTwo_XMap, newNode, XContainer_memory(this_hash));
             }
@@ -355,7 +356,7 @@ static bool XHashMap_resize(XHashMap* map, size_t new_capacity)
         newBuckets = (XRBTreeNode**)XContainer_malloc(map, newSize);
         if (!newBuckets) return false;
     }
-    memset(newBuckets, 0, newSize);
+    XMemset(newBuckets, 0, newSize);
 
     XRBTreeNode** oldBuckets = XHashMap_buckets(map);
     size_t oldCap = XContainerCapacity(map);
@@ -381,7 +382,7 @@ static bool XHashMap_resize(XHashMap* map, size_t new_capacity)
                 XPair* pair = XBTreeNode_GetDataPtr(node);
                 size_t idx = map->m_hash(XPair_first(pair), ((XMapBase*)map)->m_keyTypeSize) % new_capacity;
                 XRBTree_SetRed(node);
-                memset(XTreeNode_GetNodes(node), 0, sizeof(XTreeNode*) * ((XTreeNode*)node)->m_nodeCount);
+                XMemset(XTreeNode_GetNodes(node), 0, sizeof(XTreeNode*) * ((XTreeNode*)node)->m_nodeCount);
                 ((XTreeNode*)node)->m_parentNode = NULL;
                 XRBTree_insertNode(&newBuckets[idx], XContainerCompare(map), XCompareRuleTwo_XMap, node, XContainer_memory(map));
             }
@@ -415,7 +416,7 @@ bool VXMap_insert(XHashMap* this_hash, const void* pvKey, const void* pvValue,
             size_t size = DEFAULT_CAPACITY * sizeof(XRBTreeNode*);
             XSharedData* sd = XSharedData_create_ex(NULL, size, XContainer_memory(this_hash));
             if (!sd) return false;
-            memset(sd->data, 0, size);
+            XMemset(sd->data, 0, size);
             XContainerSetDataPtr(this_hash, sd);
             XContainerCapacity(this_hash) = DEFAULT_CAPACITY;
         }
@@ -424,7 +425,7 @@ bool VXMap_insert(XHashMap* this_hash, const void* pvKey, const void* pvValue,
             size_t size = DEFAULT_CAPACITY * sizeof(XRBTreeNode*);
             void* buckets = XContainer_malloc(this_hash, size);
             if (!buckets) return false;
-            memset(buckets, 0, size);
+            XMemset(buckets, 0, size);
             XContainerDataPtr(this_hash) = buckets;
             XContainerCapacity(this_hash) = DEFAULT_CAPACITY;
         }
@@ -623,10 +624,10 @@ void VXMap_clear(XHashMap* this_hash)
     }
     if (XContainerIsCow(this_hash)) {
         if ((XSharedData*)XContainerDataPtr(this_hash))
-            memset(XContainerSharedDataPtr(this_hash), 0, cap * sizeof(XRBTreeNode*));
+            XMemset(XContainerSharedDataPtr(this_hash), 0, cap * sizeof(XRBTreeNode*));
     } else {
         if (XContainerDataPtr(this_hash))
-            memset(XContainerDataPtr(this_hash), 0, cap * sizeof(XRBTreeNode*));
+            XMemset(XContainerDataPtr(this_hash), 0, cap * sizeof(XRBTreeNode*));
     }
     XContainerSize(this_hash) = 0;
     // 注意：不清空容量，保留以便重用
@@ -685,7 +686,7 @@ void VXClass_copy(XHashMap* object, const XHashMap* src)
         size_t keySize = ((XMapBase*)src)->m_keyTypeSize;
         XRBTreeNode** newBuckets = (XRBTreeNode**)XContainer_malloc(object, cap * sizeof(XRBTreeNode*));
         if (!newBuckets) return;
-        memset(newBuckets, 0, cap * sizeof(XRBTreeNode*));
+        XMemset(newBuckets, 0, cap * sizeof(XRBTreeNode*));
         for (size_t i = 0; i < cap; i++) {
             if (srcBuckets[i]) {
                 XVector* nodes = XVector_create_ex(XContainer_memory_type(object), sizeof(XRBTreeNode*), true);
@@ -719,13 +720,13 @@ void VXClass_copy(XHashMap* object, const XHashMap* src)
                     if (XMapBaseKeyCopyMethod(object))
                         XMapBaseKeyCopyMethod(object)(XPair_first(newPair), XPair_first(oldPair));
                     else
-                        memcpy(XPair_first(newPair), XPair_first(oldPair), keySize);
+                        XMemcpy(XPair_first(newPair), XPair_first(oldPair), keySize);
                     if (XContainerDataCopyMethod(object))
                         XContainerDataCopyMethod(object)(XPair_second(newPair), XPair_second(oldPair));
                     else
-                        memcpy(XPair_second(newPair), XPair_second(oldPair), typeSize);
+                        XMemcpy(XPair_second(newPair), XPair_second(oldPair), typeSize);
                     XRBTree_SetRed(newNode);
-                    memset(XTreeNode_GetNodes(newNode), 0, sizeof(XTreeNode*) * ((XTreeNode*)newNode)->m_nodeCount);
+                    XMemset(XTreeNode_GetNodes(newNode), 0, sizeof(XTreeNode*) * ((XTreeNode*)newNode)->m_nodeCount);
                     ((XTreeNode*)newNode)->m_parentNode = NULL;
                     XRBTree_insertNode(&newBuckets[i], XContainerCompare(object), XCompareRuleTwo_XMap, newNode, XContainer_memory(object));
                 }
@@ -876,13 +877,13 @@ bool XHashMap_reserve(XHashMap* this_hash, size_t size)
             size_t szBytes = DEFAULT_CAPACITY * sizeof(XRBTreeNode*);
             XSharedData* sd = XSharedData_create_ex(NULL, szBytes, XContainer_memory(this_hash));
             if (!sd) return false;
-            memset(sd->data, 0, szBytes);
+            XMemset(sd->data, 0, szBytes);
             XContainerSetDataPtr(this_hash, sd);
         } else {
             size_t szBytes = DEFAULT_CAPACITY * sizeof(XRBTreeNode*);
             void* p2 = XContainer_malloc(this_hash, szBytes);
             if (!p2) return false;
-            memset(p2, 0, szBytes);
+            XMemset(p2, 0, szBytes);
             XContainerDataPtr(this_hash) = p2;
         }
         XContainerCapacity(this_hash) = DEFAULT_CAPACITY;

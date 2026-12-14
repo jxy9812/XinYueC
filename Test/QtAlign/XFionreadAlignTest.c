@@ -34,6 +34,7 @@
  * @author     XinYueC 团队
  */
 #include "xq_align.h"
+#include "XMemory.h"
 
 #include "XGuiConfig.h"
 
@@ -62,7 +63,7 @@
 static XFd xfion_openUdp(XDeviceNetworkOpenOptions* options, int* error)
 {
     XHostAddress address;
-    memset(options, 0, sizeof(*options));
+    XMemset(options, 0, sizeof(*options));
     XHostAddress_init(&address);
     XHostAddress_setAddressSpecial(&address, XHostAddress_LocalHostSpecial);
     options->m_base.m_openMode = XIODevice_ReadWrite;
@@ -129,7 +130,7 @@ XQ_TEST(XDeviceNetwork, pendingReadBytesCountsKernelBytes)
     const int64_t kLen = (int64_t)(sizeof(payload) - 1);
     bool queried;
 
-    memset(&value, 0, sizeof(value));
+    XMemset(&value, 0, sizeof(value));
     XVariant_init(&value, NULL, 0, XVariantType_NULL);
     XHostAddress_init(&address);
     XHostAddress_setAddressSpecial(&address, XHostAddress_LocalHostSpecial);
@@ -161,7 +162,7 @@ XQ_TEST(XDeviceNetwork, pendingReadBytesCountsKernelBytes)
     /* 发送端：UDP Connect 到回环 + 对端端口。 */
     loopback = XString_create_utf8("127.0.0.1");
     XQ_REQUIRE(loopback != NULL);
-    memset(&sendOptions, 0, sizeof(sendOptions));
+    XMemset(&sendOptions, 0, sizeof(sendOptions));
     sendOptions.m_base.m_openMode = XIODevice_ReadWrite;
     sendOptions.m_socketType = XDeviceNetwork_Udp;
     sendOptions.m_protocol = XDeviceNetwork_IPv4;

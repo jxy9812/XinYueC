@@ -210,7 +210,7 @@ void XLinkFileClient_init(XLinkFileClient* obj)
 {
     if (!obj)
         return;
-    memset(obj, 0, sizeof(*obj));
+    XMemset(obj, 0, sizeof(*obj));
     XObject_init((XObject*)obj);
     XClassSetVtable(obj, XLinkFileClient);
     obj->m_client = NULL;

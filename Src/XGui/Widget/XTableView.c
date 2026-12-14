@@ -71,6 +71,18 @@ static void xtv_connectHeaderSignals(XTableView* self, XHeaderView* header,
                                      bool horizontal);
 static void xtv_autoHeightsInvalidate(XTableView* self);
 static void xtv_modelHeightSourceSlot(XObject* receiver, XVarList* args);
+/* [TABLESPAN 2026-12-10] 模型四信号 → 合并区间迁移槽（Qt setModel 的
+ * modelConnections，qtableview.cpp:1272-1281）与表头手柄双击 →
+ * resize*ToContents（horHeaderConnections/verHeaderConnections 里的
+ * sectionHandleDoubleClicked 条目，qtableview.cpp:1392-1393 / :1434-1435）。 */
+static void xtv_spanRowsInsertedSlot(XObject* receiver, XVarList* args);
+static void xtv_spanColumnsInsertedSlot(XObject* receiver, XVarList* args);
+static void xtv_spanRowsRemovedSlot(XObject* receiver, XVarList* args);
+static void xtv_spanColumnsRemovedSlot(XObject* receiver, XVarList* args);
+static void xtv_hHeaderHandleDoubleClickedSlot(XObject* receiver,
+                                               XVarList* args);
+static void xtv_vHeaderHandleDoubleClickedSlot(XObject* receiver,
+                                               XVarList* args);
 static bool xtv_isBareTableView(const XTableView* self);
 /** [B7 2026-11-18] 行头区/角按钮入口（实现见几何/绘制节）。 */
 static int xtv_vHeaderW(const XTableView* self);
@@ -184,7 +196,13 @@ static bool xtv_ensureBoolTable(bool** table, int* count, int need)
  * @param self 目标视图。
  * @note 在绘制与命中反查入口调用，保证状态表覆盖当前模型行/列数；
  *       表按需增长、不随模型缩小回收（状态保留语义见
- *       xtv_ensureBoolTable）。 */
+ *       xtv_ensureBoolTable）。
+ * @note [TABLESPAN 2026-12-10] 单一事实源收口：自管旗标可以早于表头段
+ *       出生（裸配置先隐藏、后挂模型扩段）⇒ 同步时把存量旗标补推
+ *       setSectionHidden，令表头段隐藏态与视图读取入口一致。Qt 中
+ *       isRowHidden = verticalHeader->isSectionHidden（qtableview.cpp:
+ *       2669-2672），表头即事实源；本库自管表是入口存储，补推后两处
+ *       同步收敛（setSectionHidden 幂等：状态相同不发射）。 */
 static void xtv_syncHiddenTables(XTableView* self)
 {
     XAbstractItemModel* model;
@@ -196,6 +214,26 @@ static void xtv_syncHiddenTables(XTableView* self)
     cols = model ? xtv_effectiveCols(self) : 0;
     (void)xtv_ensureBoolTable(&self->m_rowHidden, &self->m_rowHiddenCount, rows);
     (void)xtv_ensureBoolTable(&self->m_colHidden, &self->m_colHiddenCount, cols);
+    if (self->m_verticalHeader) {
+        int vhCount = XHeaderView_count(self->m_verticalHeader);
+        int r;
+        for (r = 0; r < self->m_rowHiddenCount && r < vhCount; ++r) {
+            if (self->m_rowHidden[r] !=
+                XHeaderView_isSectionHidden(self->m_verticalHeader, r))
+                XHeaderView_setSectionHidden(self->m_verticalHeader, r,
+                                             self->m_rowHidden[r]);
+        }
+    }
+    if (self->m_horizontalHeader) {
+        int hhCount = XHeaderView_count(self->m_horizontalHeader);
+        int c;
+        for (c = 0; c < self->m_colHiddenCount && c < hhCount; ++c) {
+            if (self->m_colHidden[c] !=
+                XHeaderView_isSectionHidden(self->m_horizontalHeader, c))
+                XHeaderView_setSectionHidden(self->m_horizontalHeader, c,
+                                             self->m_colHidden[c]);
+        }
+    }
 }
 
 /* ==================== [GAP-07 2026-11-23] 根索引可见行数收口 ==================== */
@@ -1090,16 +1128,14 @@ static uint32_t xtv_rowRoleSignature(const XTableView* self, int row)
 }
 
 /** @brief 取（并按需缓存）未覆写行的自动行高（不低于单行缺省行高）。
- *  @details 非 wordWrap 的**隐式**查询直接返回缺省行高（单行基线）；
- *           显式 resizeRowToContents（bypass=true）即使 wrap 关闭也测
- *           单行文本 + 委托 SizeHint（Qt sizeHintForRow 与 wordWrap 无关）。
- *           分配失败退化为缺省行高（绝不因缓存失败破坏几何口径）。
- *           `m_autoHeightSuspend` 置位时（resize*ToContents 进行中）返回
- *           缺省行高：视觉矩形/滚动步进等**隐式**行高查询不得在测算内部
- *           再触发一轮自动测高（会让委托 SizeHint 重复计数、大表 O(行²)）。
- *           显式测高走 xtv_autoRowHeightEx(bypass=true)，不受此闸影响。
- *           派生宿主（XTableWidget）的**隐式**查询同样旁路（见
- *           xtv_isBareTableView）；显式 resizeRowToContents 仍按请求测算。
+ *  @details [TABLEVIEW2 2026-12-10] 唯一调用方是显式 resizeRowToContents
+ *           （bypass=true）：Qt sizeHintForRow 与 wordWrap 无关，故即使
+ *           wrap 关闭也测单行文本 + 委托 SizeHint。rowHeight 查询路径已
+ *           不再测内容，下面几处 bypassSuspend=false 的旁路分支随隐式
+ *           路径退役成为死分支（保留以免牵动 kernels/geometry 契约）：
+ *           wrap=false / m_autoHeightSuspend / 派生宿主（XTableWidget）曾
+ *           分别让隐式查询直接回落缺省行高。分配失败退化为缺省行高
+ *           （绝不因缓存失败破坏几何口径）。
  */
 static int xtv_autoRowHeightEx(XTableView* self, int row, bool bypassSuspend)
 {
@@ -1135,23 +1171,20 @@ static int xtv_autoRowHeightEx(XTableView* self, int row, bool bypassSuspend)
     return measured;
 }
 
-/** @brief 自动行高查询（隐式路径；测算保护闸生效）。 */
-static int xtv_autoRowHeight(XTableView* self, int row)
-{
-    return xtv_autoRowHeightEx(self, row, false);
-}
+/* [TABLEVIEW2 2026-12-10] 旧的隐式自动测高包装 xtv_autoRowHeight 已移除：
+ * rowHeight 查询路径不再测内容（见 XTableView_rowHeight），自动测高只由
+ * resizeRowToContents 以 bypass=true 调 xtv_autoRowHeightEx 显式驱动。 */
 
 /** @brief 模型数据/结构变化 → 置脏自动行高缓存。
  *  @details 只推进代数；结构信号本身会整视图重绘（XAbstractItemView.c
  *           的 xaiv_modelRefreshSlot），dataChanged 由基类窄化到变更格。
- *           **例外（[局部刷新 2026-11-22]）**：本视图 `m_wordWrap` 缺省为
- *           true，裸视图（非 XTableWidget 宿主）的未覆写行高由文本内容
- *           自动测高（XTableView_rowHeight → xtv_autoRowHeight）⇒ 一次
- *           文本变更可能改变行高、使其后所有行整体移位；基类的「变更格
- *           矩形」是按**旧**行高算的，窄化重绘会在后续行留下旧像素。
- *           故 wrap + 裸视图时补一次整视图更新（与引入脏区裁剪前的
- *           全量重绘同口径，像素不变、只是重绘范围变大）；wrap 关闭时
- *           行高恒定，窄化重绘仍成立，派生宿主有自己的尺寸引擎不在此列。 */
+ *           **例外（[局部刷新 2026-11-22]）**：wrap + 裸视图时补一次整视图
+ *           更新（与引入脏区裁剪前的全量重绘同口径，像素不变、只是重绘范围
+ *           变大）；wrap 关闭时行高恒定，窄化重绘仍成立，派生宿主有自己的
+ *           尺寸引擎不在此列。[TABLEVIEW2 2026-12-10] 该整视图更新在此前
+ *           是为「文本变更改变自动行高」兜底；rowHeight 查询路径现不测内容
+ *           （恒缺省/覆写），行高不再随文本变化，此分支作为保守重绘保留，
+ *           只为不牵动既有脏区契约，不是行高来源。 */
 static void xtv_modelHeightSourceSlot(XObject* receiver, XVarList* args)
 {
     XTableView* self = (XTableView*)receiver;
@@ -1168,6 +1201,68 @@ static void xtv_modelHeightSourceSlot(XObject* receiver, XVarList* args)
         if ((int)self->m_vHeaderWidth != oldW)
             xtv_vHeaderGeometryChanged(self, oldW);
     }
+}
+
+/* ==================== [TABLESPAN 2026-12-10] 模型四信号 → span 迁移 ====================
+ * 对标 QTableView::setModel 的 modelConnections（qtableview.cpp:1259-1289）：
+ * 换模型时断开旧模型、接通新模型的 rowsInserted/columnsInserted/
+ * rowsRemoved/columnsRemoved 四条**后置**信号（不是 aboutTo 前置——Qt 依据：
+ * :1272-1281 的四个连接全部落在 rowsInserted/…/columnsRemoved；后置发射时
+ * 模型结构已生效，槽只按闭区间 [start,end] 对既有区间做平移/收缩）。Qt 的
+ * 槽体是 QTableViewPrivate::updateSpanInsertedRows/…/updateSpanRemovedColumns
+ * （qtableview.cpp:978-1012），转手 QSpanCollection::updateInsertedRows
+ * （:185）/updateRemovedRows（:310）；本库槽内复用同式的
+ * XTableView_shiftSpansForInsert/Delete（P0-32 已按 QSpanCollection 公式
+ * 实现，XTableWidget 插删行列同款调用）。 */
+
+/** @brief 迁移收口：迁移 + 自动测高作废 + 重绘（XTableWidget 插删行同款）。 */
+static void xtv_spanShiftApply(XTableView* self, bool rows, bool insert,
+                               int start, int end)
+{
+    if (!self) return;
+    if (insert)
+        XTableView_shiftSpansForInsert(self, rows, start, end);
+    else
+        XTableView_shiftSpansForDelete(self, rows, start, end);
+    /* 区间位置变化 ⇒ 合并宽/高口径变化 + 视口重绘。 */
+    xtv_autoHeightsInvalidate(self);
+    XWidget_update((XWidget*)self);
+}
+
+/** @brief rowsInserted(first,last) → 行轴区间平移（后置；闭区间）。 */
+static void xtv_spanRowsInsertedSlot(XObject* receiver, XVarList* args)
+{
+    XTableView* self = (XTableView*)receiver;
+    if (!self || !args) return;
+    XVarList_args_2(args, int, first_, int, last_);
+    xtv_spanShiftApply(self, true, true, first_, last_);
+}
+
+/** @brief columnsInserted(first,last) → 列轴区间平移（后置；闭区间）。 */
+static void xtv_spanColumnsInsertedSlot(XObject* receiver, XVarList* args)
+{
+    XTableView* self = (XTableView*)receiver;
+    if (!self || !args) return;
+    XVarList_args_2(args, int, first_, int, last_);
+    xtv_spanShiftApply(self, false, true, first_, last_);
+}
+
+/** @brief rowsRemoved(first,last) → 行轴区间收缩/删除（后置；闭区间）。 */
+static void xtv_spanRowsRemovedSlot(XObject* receiver, XVarList* args)
+{
+    XTableView* self = (XTableView*)receiver;
+    if (!self || !args) return;
+    XVarList_args_2(args, int, first_, int, last_);
+    xtv_spanShiftApply(self, true, false, first_, last_);
+}
+
+/** @brief columnsRemoved(first,last) → 列轴区间收缩/删除（后置；闭区间）。 */
+static void xtv_spanColumnsRemovedSlot(XObject* receiver, XVarList* args)
+{
+    XTableView* self = (XTableView*)receiver;
+    if (!self || !args) return;
+    XVarList_args_2(args, int, first_, int, last_);
+    xtv_spanShiftApply(self, false, false, first_, last_);
 }
 
 
@@ -1257,16 +1352,18 @@ static void xtv_headerGeometrySlot(XObject* receiver, XVarList* args)
 }
 
 /**
- * @brief 把表头的几何信号接到视图（重复接线前先断开同名连接）。
+ * @brief 把表头的几何/双击信号接到视图（重复接线前先断开同名连接）。
  *
  *        对标 Qt QTableView::setHorizontalHeader/setVerticalHeader 的
  *        horHeaderConnections/verHeaderConnections（qtableview.cpp:1385-1395、
  *        1425-1438）：sectionResized/sectionMoved/sectionCountChanged/
- *        geometriesChanged 四条（sectionEntered→selectRow/Column 与
- *        sectionHandleDoubleClicked→resize*ToContents 属选择/内容测算；
- *        水平表头的 pressed/entered→selectColumn 由 setSortingEnabled(false)
+ *        geometriesChanged 四条几何信号 + sectionHandleDoubleClicked →
+ *        resizeColumnToContents/resizeRowToContents（[TABLESPAN 2026-12-10]
+ *        补齐：水平 = :1392-1393、垂直 = :1434-1435，双击手柄按内容自适应）。
+ *        sectionEntered→selectRow/Column 属选择接线：水平表头的
+ *        pressed/entered→selectColumn 由 setSortingEnabled(false)
  *        动态接线，垂直表头的 pressed/entered→selectRow 是 setVerticalHeader
- *        的固定接线，qt:1432-1439，故此处只给垂直表头补这两条）。
+ *        的固定接线，qt:1432-1439，故此处只给垂直表头补这两条。
  *
  * @param self 目标视图。
  * @param header 表头（可为 NULL：仅清空）。
@@ -1295,6 +1392,17 @@ static void xtv_connectHeaderSignals(XTableView* self, XHeaderView* header,
     XObject_connect((XObject*)header,
                       XSignal(XHeaderView_geometriesChanged_signal),
                       (XObject*)self, xtv_headerGeometrySlot,
+                      XConnectionType_Direct);
+    /* [TABLESPAN 2026-12-10] Qt horHeaderConnections/verHeaderConnections
+     * 的 sectionHandleDoubleClicked 条目（qtableview.cpp:1392-1393、
+     * :1434-1435）。信号只由 Interactive 段的分隔手柄双击发射
+     * （XHeaderView.c:980，对标 Qt 同门槛），槽内越界段号由
+     * resize*ToContents 早退兜底。 */
+    XObject_connect((XObject*)header,
+                      XSignal(XHeaderView_sectionHandleDoubleClicked_signal),
+                      (XObject*)self,
+                      horizontal ? xtv_hHeaderHandleDoubleClickedSlot
+                                 : xtv_vHeaderHandleDoubleClickedSlot,
                       XConnectionType_Direct);
     if (!horizontal) {
         /* Qt setVerticalHeader 的 verHeaderConnections（qtableview.cpp:
@@ -1931,6 +2039,23 @@ static void VXTableView_setModel(XAbstractItemView* view,
             XObject_disconnect(oldM,
                 XSignal(XAbstractItemModel_modelReset_signal),
                 (XObject*)self, xtv_modelHeightSourceSlot);
+            /* [TABLESPAN 2026-12-10] Qt setModel 先断旧模型的 span 维护
+             * 四连接（qtableview.cpp:1264-1267：`for (const
+             * QMetaObject::Connection &connection : d->modelConnections)
+             * disconnect(connection);`）——残留接线会让旧模型的增删继续
+             * 平移本视图的 span 表（换模型后旧模型已与本视图无关）。 */
+            XObject_disconnect(oldM,
+                XSignal(XAbstractItemModel_rowsInserted_signal),
+                (XObject*)self, xtv_spanRowsInsertedSlot);
+            XObject_disconnect(oldM,
+                XSignal(XAbstractItemModel_columnsInserted_signal),
+                (XObject*)self, xtv_spanColumnsInsertedSlot);
+            XObject_disconnect(oldM,
+                XSignal(XAbstractItemModel_rowsRemoved_signal),
+                (XObject*)self, xtv_spanRowsRemovedSlot);
+            XObject_disconnect(oldM,
+                XSignal(XAbstractItemModel_columnsRemoved_signal),
+                (XObject*)self, xtv_spanColumnsRemovedSlot);
         }
         if (model) {
             XObject* m = (XObject*)model;
@@ -1950,6 +2075,38 @@ static void VXTableView_setModel(XAbstractItemView* view,
                 XSignal(XAbstractItemModel_modelReset_signal),
                 (XObject*)self, xtv_modelHeightSourceSlot,
                 XConnectionType_Direct);
+            /* [TABLESPAN 2026-12-10] Qt setModel 给**新**模型接 span 维护
+             * 四连接（qtableview.cpp:1272-1281）：后置信号
+             * rowsInserted/columnsInserted/rowsRemoved/columnsRemoved，
+             * 槽体 QTableViewPrivate::updateSpanInsertedRows/…/
+             * updateSpanRemovedColumns（:978-1012）→ QSpanCollection::
+             * updateInsertedRows/…（:185/:231/:310/:435）。
+             * **只挂裸视图**：派生宿主（XTableWidget）在自己的插删行列
+             * 入口已经直接调 XTableView_shiftSpansForInsert/Delete
+             * （P0-32，XTableWidget.c:2630/:2659/:2691/:2736），且宿主的
+             * 内建模型挂在 base 视图上（XTableWidget.c:2230）⇒ 宿主上再接
+             * 本组信号会把同一次插删平移两次（setDimension 也发射后置
+             * 信号）。Qt 只有模型信号一条路；本库宿主/裸视图双机制并存
+             * 的现状下，信号路只服务裸视图（与 xtv_updateScrollRanges、
+             * xtv_autoRowHeightEx 的裸视图闸同款）。 */
+            if (xtv_isBareTableView(self)) {
+                XObject_connect(m,
+                    XSignal(XAbstractItemModel_rowsInserted_signal),
+                    (XObject*)self, xtv_spanRowsInsertedSlot,
+                    XConnectionType_Direct);
+                XObject_connect(m,
+                    XSignal(XAbstractItemModel_columnsInserted_signal),
+                    (XObject*)self, xtv_spanColumnsInsertedSlot,
+                    XConnectionType_Direct);
+                XObject_connect(m,
+                    XSignal(XAbstractItemModel_rowsRemoved_signal),
+                    (XObject*)self, xtv_spanRowsRemovedSlot,
+                    XConnectionType_Direct);
+                XObject_connect(m,
+                    XSignal(XAbstractItemModel_columnsRemoved_signal),
+                    (XObject*)self, xtv_spanColumnsRemovedSlot,
+                    XConnectionType_Direct);
+            }
         }
     }
     xtv_autoHeightsInvalidate(self);
@@ -2282,23 +2439,29 @@ int XTableView_rowHeight(const XTableView* self, int row)
     /* 对齐 Qt 6.8 QTableView::rowHeight（qtableview.cpp:2611-2615）：
      * verticalHeader->sectionSize(row)。**隐藏段返回 0**（Qt 6.8.0 实测
      * setRowHidden(1,true) 后 rowHeight(1)==0；本机 QTableWidget 同值），
-     * 覆写表只在段可见时参与（gap 168）。 */
+     * 覆写表只在段可见时参与（gap 168）。
+     * [TABLESPAN 2026-12-10] row<0 返 0：QHeaderView::sectionSize 对越界
+     * 段恒返 0（qheaderview.cpp:604-606 `if (logicalIndex < 0 ||
+     * logicalIndex >= count()) return 0;`），rowHeight 直传 ⇒ 负行号同
+     * 值。旧行为负行号回落缺省高（24）。 */
     if (!self) return XTV_DEFAULT_ROW_HEIGHT;
-    if (row >= 0 && XTableView_isRowHidden(self, row)) return 0;
+    if (row < 0) return 0;
+    if (XTableView_isRowHidden(self, row)) return 0;
     /* 覆写表 -1 值＝"未覆写"哨兵（数组扩容填 0xFF，见
      * xtv_ensureRowHeights），>= 0 即真覆写（含 0 高行——Qt 只拒负值，
      * qtableview.cpp:2600-2604）。 */
     if (row >= 0 && row < self->m_rowHeightCount && self->m_rowHeights &&
         self->m_rowHeights[row] >= 0)
         return self->m_rowHeights[row];
-    /* [Qt 对齐 2026-11-18] 未覆写行：wordWrap=true 时按列宽换行内容自动
-     * 测高（结果缓存，见 xtv_autoRowHeight；不低于缺省行高）。逐行覆写
-     * 优先于自动测高——上面已先行返回，与 Qt verticalHeader sectionSize
-     * 的「显式 resizeSection 覆盖 sizeHint 缺省」同序。wrap=false 时不
-     * 测高，直接回落单行缺省高（像素恢复）。const 查询在这里写的是
-     * 派生缓存（mutable 语义），不改任何对外状态。 */
-    if (row >= 0 && self->m_wordWrap)
-        return xtv_autoRowHeight((XTableView*)self, row);
+    /* [TABLEVIEW2 2026-12-10] 未覆写行恒回落缺省段高：Qt 6.8
+     * QTableView::rowHeight = `d->verticalHeader->sectionSize(row)`
+     * （qtableview.cpp:2611-2615）——段尺寸缺省值就是缺省行高，查询路径
+     * **不**按内容测高，换行文本被裁剪/省略而行高不变。此前本入口在
+     * wordWrap 时走 xtv_autoRowHeight 做隐式内容测高（任务书旧口径），
+     * 与 Qt 不符；本批把隐式自动测高移出查询路径——只有显式
+     * resizeRowToContents（bypass=true 的 xtv_autoRowHeightEx）才量内容
+     * 并写逐行覆写，setWordWrap 仍置脏缓存供后续显式测高重算。const 查询
+     * 不再写任何派生缓存。 */
     return xtv_defaultRowHeight(self);
 }
 
@@ -2427,29 +2590,31 @@ void XTableView_resizeRowToContents(XTableView* self, int row)
 {
     XAbstractItemModel* model;
     int height;
+    int headerHint;
     if (!self) return;
     model = self->m_base.m_model;
     if (!model || row < 0 || row >= xtv_effectiveRows(self)) return;
-    /* [Qt 对齐 2026-11-18] 与 wordWrap 自动测高**同一入口**：wrap 时按
-     * 列宽换行后的内容高（XTextLayout），非 wrap 单行；委托 SizeHint/
-     * 勾选框/装饰在 xtv_measureRowContentHeight 内一并取最大（Qt
-     * sizeHintForRow 的 max 口径，qtableview.cpp:2419-2441）。结果已含
-     * 2×VMARGIN，且不低于单行缺省行高（本视图的行高基线）。 */
+    /* [Qt 对齐 2026-11-18] 与内容测高**同一入口**（bypass=true，wrap
+     * 无关）：wrap 时按列宽换行后的内容高（XTextLayout），非 wrap 单行；
+     * 委托 SizeHint/勾选框/装饰在 xtv_measureRowContentHeight 内一并取
+     * 最大（Qt sizeHintForRow 的 max 口径，qtableview.cpp:2419-2441）。
+     * 结果已含 2×VMARGIN，且不低于单行缺省行高（本视图的行高基线）。 */
     height = xtv_autoRowHeightEx(self, row, true);
-    /* [Qt 对齐 2026-11-18] 单行结果不写覆写表：本视图缺省行高 24，而
-     * 垂直表头 minimumSectionSize 由字体派生（本机 12pt ≈31）
-     * ——setRowHeight 会把它钳到 31，反而比自动口径高。无覆写且结果
-     * 不超过单行缺省高时直接保持「未覆写」，rowHeight 仍按自动/缺省
-     * 返回同值（resizeRowsToContents 与自动口径一致）。实现约束：逐行
-     * 覆写只承载「比缺省更高」的换行/委托高。 */
-    if (!(row < self->m_rowHeightCount && self->m_rowHeights &&
-          self->m_rowHeights[row] >= 0) &&
-        height <= xtv_defaultRowHeight(self)) {
-        XWidget_update((XWidget*)self);
-        return;
-    }
-    /* 统一行高承载：单行调整即整体行高（与 setRowHeight 同一存储）。
-     * 写覆写表后本行不再走自动测高（逐行覆写优先）。 */
+    /* [TABLEVIEW2 2026-12-10] 对齐 Qt 6.8 QTableView::resizeRowToContents
+     * （qtableview.cpp:3316-3320）：
+     *   `resizeSection(row, qMax(sizeHintForRow(row),
+     *                            verticalHeader->sectionSizeHint(row)))`。
+     * ① 下限取**垂直表头**的 sectionSizeHint（对标 XHeaderView_sectionSizeHint
+     *    / QHeaderView::sectionSizeHint，qheaderview.cpp:527-541）：隐藏段 0、
+     *    越界/无模型 -1（qMax 自然忽略）、其余钳到 [min,max]；此前下限只取
+     *    defaultRowHeight(24)，漏掉表头一侧（短文本行 Qt 仍会被表头 hint
+     *    顶到 ≥minimumSectionSize）。② **恒写覆写**：Qt resizeSection 无
+     *    条件调用，短内容不再早退保留「未覆写」态（旧行为早退使这类行
+     *    rowHeight 仍走缺省）；无模型/越界由入口早退兜底，与 Qt 的
+     *    sectionSizeHint(-1) 不改写语义一致。两处一并翻回 Qt 口径。 */
+    headerHint = self->m_verticalHeader
+        ? XHeaderView_sectionSizeHint(self->m_verticalHeader, row) : -1;
+    if (headerHint > height) height = headerHint;
     XTableView_setRowHeight(self, row, height);
     XWidget_update((XWidget*)self);
 }
@@ -2464,8 +2629,8 @@ void XTableView_resizeRowsToContents(XTableView* self)
     rows = model ? xtv_effectiveRows(self) : 0;
     /* [Qt 对齐 2026-11-18] 逐行 resize 期间暂停滚动范围的自动测高：
      * 每次 setRowHeight 都会更新滚动范围，若不暂停就是 O(行²) 的整表
-     * 重复测高。显式测高（resizeRowToContents 的 xtv_autoRowHeight）
-     * 不受此位影响，所以逐行结果仍是换行内容高。 */
+     * 重复测高。显式测高（resizeRowToContents 的 xtv_autoRowHeightEx,
+     * bypass=true）不受此位影响，所以逐行结果仍是换行内容高。 */
     self->m_autoHeightSuspend = 1;
     for (row = 0; row < rows; ++row)
         XTableView_resizeRowToContents(self, row);
@@ -2700,6 +2865,42 @@ static void xtv_vHeaderSectionEnteredSlot(XObject* receiver, XVarList* args)
     XVarList_args_1(args, int, r_);
     row = r_;
     XTableView_selectRow_2(self, row, false);
+}
+
+/** @brief [TABLESPAN 2026-12-10] 水平表头 sectionHandleDoubleClicked →
+ *         resizeColumnToContents（Qt setHorizontalHeader 的
+ *         horHeaderConnections 第 4 条，qtableview.cpp:1392-1393：
+ *         `connect(d->horizontalHeader, &QHeaderView::
+ *         sectionHandleDoubleClicked, this, &QTableView::
+ *         resizeColumnToContents)`——双击列宽手柄即按内容自适应该列）。 */
+static void xtv_hHeaderHandleDoubleClickedSlot(XObject* receiver,
+                                               XVarList* args)
+{
+    XTableView* self = (XTableView*)receiver;
+    int column = -1;
+    if (!self || !args) return;
+    XVarList_args_1(args, int, s_);
+    column = s_;
+    XTableView_resizeColumnToContents(self, column);
+}
+
+/** @brief [TABLESPAN 2026-12-10] 垂直表头 sectionHandleDoubleClicked →
+ *         resizeRowToContents（Qt setVerticalHeader 的
+ *         verHeaderConnections 第 5 条，qtableview.cpp:1434-1435：
+ *         `connect(d->verticalHeader, &QHeaderView::
+ *         sectionHandleDoubleClicked, this, &QTableView::
+ *         resizeRowToContents)`）。越界段号由 resize*ToContents 自身的
+ *         越界早退兜底（resizeRowToContents 的 row >= effectiveRows、
+ *         resizeColumnToContents 的测算 -1 分支）。 */
+static void xtv_vHeaderHandleDoubleClickedSlot(XObject* receiver,
+                                               XVarList* args)
+{
+    XTableView* self = (XTableView*)receiver;
+    int row = -1;
+    if (!self || !args) return;
+    XVarList_args_1(args, int, r_);
+    row = r_;
+    XTableView_resizeRowToContents(self, row);
 }
 
 /** @brief 断开 setSortingEnabled 维护的三条动态表头接线（对标 Qt 断
@@ -3419,7 +3620,19 @@ XRect XTableView_visualRect(const XTableView* self, int row, int column)
 
 void XTableView_setRowHidden(XTableView* self, int row, bool hide)
 {
+    int vhCount;
     if (!self || row < 0) return;
+    /* [TABLESPAN 2026-12-10] 对齐 QTableView::setRowHidden 的边界钳制
+     * （qtableview.cpp:2680-2686）：`if (row < 0 || row >= d->verticalHeader
+     * ->count()) return;`——表头段数（模型行数的镜像）以外的行号一律拒绝，
+     * 不再收进自管表后静默等待模型扩行生效（旧行为：row 越段仍写表并
+     * isRowHidden 立即真，与表头段隐藏态两条读取入口打架）。
+     * 段数为 0（裸配置/未挂模型）时保留本库扩展：先收进自管状态表，
+     * 待维度同步把存量旗标补推 setSectionHidden（xtv_syncHiddenTables）。 */
+    vhCount = self->m_verticalHeader
+                  ? XHeaderView_count(self->m_verticalHeader)
+                  : 0;
+    if (vhCount > 0 && row >= vhCount) return;
     /* 状态表按需扩容到 row+1（与列宽容量表同风格，可先于模型配置）。 */
     if (!xtv_ensureBoolTable(&self->m_rowHidden, &self->m_rowHiddenCount,
                              row + 1))
@@ -3447,7 +3660,21 @@ bool XTableView_isRowHidden(const XTableView* self, int row)
 
 void XTableView_setColumnHidden(XTableView* self, int column, bool hide)
 {
+    int hhCount;
     if (!self || column < 0) return;
+    /* [TABLESPAN 2026-12-10] 对齐 QTableView::setColumnHidden 的边界钳制
+     * （qtableview.cpp:2705-2711）：`if (column < 0 || column >= d->
+     * horizontalHeader->count()) return;`——与行侧（:2680-2686，已修）
+     * 同构：表头段数（模型列数的镜像）以外的列号一律拒绝，不再收进
+     * 自管表后静默等待模型扩列生效（旧行为：列越段仍写表并
+     * isColumnHidden 立即真，与表头段隐藏态两条读取入口打架）。
+     * 段数为 0（裸配置/未挂模型）时保留本库扩展：先收进自管状态表，
+     * 待维度同步把存量旗标补推 setSectionHidden（xtv_syncHiddenTables
+     * 已同步列侧）。 */
+    hhCount = self->m_horizontalHeader
+                  ? XHeaderView_count(self->m_horizontalHeader)
+                  : 0;
+    if (hhCount > 0 && column >= hhCount) return;
     if (!xtv_ensureBoolTable(&self->m_colHidden, &self->m_colHiddenCount,
                              column + 1))
         return;
@@ -3491,26 +3718,41 @@ void XTableView_setSpan(XTableView* self, int row, int column,
 {
     int i;
     if (!self || row < 0 || column < 0) return;
-    /* 对齐 Qt 6.8（qtableview.cpp:3436）：仅负值拒绝。 */
-    if (rowSpan < 0 || columnSpan < 0) return;
+    /* [TABLESPAN 2026-12-10] 0 跨度拒绝：公开入口只拦负值（Qt
+     * qtableview.cpp:3429-3432 `rowSpan < 0 || columnSpan < 0`），0 落到
+     * 私有闸 QTableViewPrivate::setSpan 的 `rowSpan <= 0 || columnSpan
+     * <= 0`（qtableview.cpp:706-711）⇒ 净语义 = 0/负全拒。旧行为放行
+     * 0 跨度入库（跨度 0 的区间不覆盖任何格，纯垃圾条目）。 */
+    if (rowSpan <= 0 || columnSpan <= 0) return;
     for (i = 0; i < self->m_spanCount; ++i) {
         XTableViewSpan* s = &self->m_spans[i];
-        if (s->row != row || s->column != column) continue;
-        if (rowSpan == 1 && columnSpan == 1) {
-            /* 对标 Qt：均 1 即取消合并（后序区间前移补位）。 */
-            if (i < self->m_spanCount - 1)
-                XMemmove(&self->m_spans[i], &self->m_spans[i + 1],
-                         sizeof(XTableViewSpan) *
-                             (size_t)(self->m_spanCount - 1 - i));
-            --self->m_spanCount;
-        } else {
-            s->rowSpan = rowSpan;
-            s->columnSpan = columnSpan;
+        if (s->row == row && s->column == column) {
+            if (rowSpan == 1 && columnSpan == 1) {
+                /* 对标 Qt：均 1 即取消合并（后序区间前移补位）。 */
+                if (i < self->m_spanCount - 1)
+                    XMemmove(&self->m_spans[i], &self->m_spans[i + 1],
+                             sizeof(XTableViewSpan) *
+                                 (size_t)(self->m_spanCount - 1 - i));
+                --self->m_spanCount;
+            } else {
+                s->rowSpan = rowSpan;
+                s->columnSpan = columnSpan;
+            }
+            /* [Qt 对齐 2026-11-18] 合并宽可变 ⇒ wordWrap 测高的可用宽变化。 */
+            xtv_autoHeightsInvalidate(self);
+            XWidget_update((XWidget*)self);
+            return;
         }
-        /* [Qt 对齐 2026-11-18] 合并宽可变 ⇒ wordWrap 测高的可用宽变化。 */
-        xtv_autoHeightsInvalidate(self);
-        XWidget_update((XWidget*)self);
-        return;
+        /* [TABLESPAN 2026-12-10] 任意区域相交即拒：Qt 以
+         * spans.spanAt(原点) 覆盖命中判重叠（qtableview.cpp:713-718——
+         * 命中的既有区间若非同原点即告警 "span cannot overlap" 并拒）；
+         * 本库按矩形相交判定（覆盖命中是其子集，另拦住 Qt 覆盖查不到的
+         * 交叉情形，fail-closed）。旧行为只查同原点替换、交叉重叠静默
+         * 共存（绘制/命中按区间表序先到先得）。 */
+        if (row < s->row + s->rowSpan && s->row < row + rowSpan &&
+            column < s->column + s->columnSpan &&
+            s->column < column + columnSpan)
+            return;
     }
     if (rowSpan == 1 && columnSpan == 1) return; /* 取消未存在的合并：无操作。 */
     if (!xtv_ensureSpanTable(self, self->m_spanCount + 1)) return;
@@ -3784,6 +4026,13 @@ void XTableView_setHorizontalHeader(XTableView* self, XHeaderView* header)
         XObject_disconnect((XObject*)old,
                              XSignal(XHeaderView_geometriesChanged_signal),
                              (XObject*)self, xtv_headerGeometrySlot);
+        /* [TABLESPAN 2026-12-10] 手柄双击接线随解挂断开（Qt horHeaderConnections
+         * 整体 disconnect，qtableview.cpp:1369-1371），否则外部表头被换下后
+         * 双击仍驱动本视图列宽。 */
+        XObject_disconnect((XObject*)old,
+                             XSignal(XHeaderView_sectionHandleDoubleClicked_signal),
+                             (XObject*)self,
+                             xtv_hHeaderHandleDoubleClickedSlot);
         if (header && XWidget_parentWidget((XWidget*)old) == (XWidget*)self) {
             XClassDelete((XClass*)old);
             self->m_horizontalHeader = NULL;
@@ -3839,6 +4088,12 @@ void XTableView_setVerticalHeader(XTableView* self, XHeaderView* header)
         XObject_disconnect((XObject*)old,
                              XSignal(XHeaderView_sectionEntered_signal),
                              (XObject*)self, xtv_vHeaderSectionEnteredSlot);
+        /* [TABLESPAN 2026-12-10] 手柄双击 → resizeRowToContents 同批断开
+         * （verHeaderConnections 整体 disconnect，qtableview.cpp:1416-1418）。 */
+        XObject_disconnect((XObject*)old,
+                             XSignal(XHeaderView_sectionHandleDoubleClicked_signal),
+                             (XObject*)self,
+                             xtv_vHeaderHandleDoubleClickedSlot);
         if (header && XWidget_parentWidget((XWidget*)old) == (XWidget*)self) {
             XClassDelete((XClass*)old);
             self->m_verticalHeader = NULL;

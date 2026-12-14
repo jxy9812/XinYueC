@@ -73,6 +73,11 @@ static void VXNtpClient_deinit(XClass* object)
         XFree_System(d);
         self->m_d = NULL;
     }
+    /* [2026-12-11 ASan] 本类 deinit 旧实现没有回调父类 XObject ⇒
+     * m_signalSlot（connect_2 的连接管理器）永不释放（ASan ntp 712B/6：
+     * 48B 管理器 + HashMap/Vector/桶缓冲）。XObject 派生类的 deinit 必须
+     * 以 XClass_Deinit_Parent 收尾，否则基类资源整体泄漏。 */
+    XClass_Deinit_Parent(XObject, object);
 }
 
 /**
@@ -135,7 +140,7 @@ void XNtpClient_init(XNtpClient* obj)
 {
     if (!obj)
         return;
-    memset(obj, 0, sizeof(XNtpClient));
+    XMemset(obj, 0, sizeof(XNtpClient));
     XObject_init((XObject*)obj);
     XClassSetVtable(obj, XNtpClient);
     obj->m_d = (XNtpClientPrivate*)XCalloc_System(1, sizeof(XNtpClientPrivate));

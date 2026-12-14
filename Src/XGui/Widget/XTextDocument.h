@@ -352,6 +352,35 @@ typedef enum XTDListStyle
                                               （qtextdocumentlayout.cpp:
                                               2152-2154 直接 return）。 */
 
+/* ---- [B9/SP-04 2026-12-08] CSS 盒面三属性（margin/padding/line-height）
+ * 的承载枚举 ----
+ * Qt 口径：CSS margin/padding 经 ValueExtractor::extractBox 落
+ * QTextBlockFormat 的 BlockTopMargin 等属性（qcssparser.cpp:528-557），
+ * line-height 落 BlockLineHeight（qtexthtmlparser.cpp:1284-1311）。本层
+ * 在 XTDBlock 尾部以纯值字段承载（getter 见 XTextDocument_blockMargin
+ * 族）；**布局/绘制端不消费**（行距与段距的布局实现属布局 lane），
+ * 解析落值先行可查（台账 SP-04 leftover 登记）。 */
+
+/** @brief 盒面边序号（margin/padding 四边；CSS/Qt 展开顺序
+ *         top/right/bottom/left，qcssparser.cpp:448-470）。 */
+typedef enum XTDBoxSide
+{
+    XTDBoxSide_Top = 0,
+    XTDBoxSide_Right = 1,
+    XTDBoxSide_Bottom = 2,
+    XTDBoxSide_Left = 3
+} XTDBoxSide;
+
+/** @brief 行高类型（Qt QTextBlockFormat::LineHeightTypes 的本层子集：
+ *         未设/比例/固定；Qt 的 Minimum/LineDistance 两档本层无消费面，
+ *         px 固定值统一落 FixedPx 档）。 */
+typedef enum XTDLineHeightType
+{
+    XTDLineHeightType_Unset = 0,       /**< 未设（回落布局缺省行距）。 */
+    XTDLineHeightType_Proportional = 1,/**< 比例：值为百分数（100=单倍）。 */
+    XTDLineHeightType_FixedPx = 2      /**< 固定：值为像素。 */
+} XTDLineHeightType;
+
 /** @brief 段落（对标 QTextBlock）。 */
 typedef struct XTDBlock
 {
@@ -409,6 +438,21 @@ typedef struct XTDBlock
     /* [B5 列表属性 2026-11-17] 尾部追加（结构体初值铁律）：列表起始序号
        （对标 QTextListFormat::Start，Qt 6.6+）。listStartSet=0 时无意义。 */
     int16_t listStart;         /**< 列表起始序号（listStartSet 有效时）。 */
+    /* [B9/SP-04 2026-12-08 尾部追加（结构体初值铁律：块一律 XMemset 清零
+       ⇒ 全 0 = 全未设）] CSS 盒面三属性解析落点（Qt 落 QTextBlockFormat
+       的 Block*Margin/LineHeight 属性，qcssparser.cpp:528-557 +
+       qtexthtmlparser.cpp:1284-1311）。HTML 导入按块级标签（p/div/h1-h6/
+       td/th）与样式表级联两条路写入（xtd_applyCssBoxDeclarations）；
+       布局/绘制端不消费（行距段距的布局实现属布局 lane，leftover 登记）。
+       margin/padding 单位 px（可负）；line-height 值按类型解释
+       （比例档=百分数 100=单倍 / 固定档=px）。 */
+    uint16_t marginSetMask;    /**< 位 XTDBoxSide：margin 各边已设。 */
+    uint16_t paddingSetMask;   /**< 位 XTDBoxSide：padding 各边已设。 */
+    uint8_t lineHeightType;    /**< XTDLineHeightType（0=未设）。 */
+    uint8_t blockBoxUnused;    /**< 保留（对齐与后续盒面扩展）。 */
+    double lineHeightValue;    /**< 比例档=百分数 / 固定档=px。 */
+    double margin[4];          /**< [XTDBoxSide] px（已设边才有效）。 */
+    double padding[4];         /**< [XTDBoxSide] px（已设边才有效）。 */
 } XTDBlock;
 
 /* ---- [B3 可编辑表格容器 2026-11-17] 对标 QTextTable / QTextTableCell ----
@@ -1388,8 +1432,16 @@ int XTextDocument_lineCount(const XTextDocument* self);
 const XTDBlock* XTextDocument_findBlock(const XTextDocument* self, int position);
 /** @brief 按块号取块（对标 findBlockByNumber）。越界返回 NULL。 */
 const XTDBlock* XTextDocument_findBlockByNumber(const XTextDocument* self, int blockNumber);
-/** @brief 按行号取块（对标 findBlockByLineNumber）。
- * @details 子集无换行布局：每块即一行，行号与块号一一对应。
+/**
+ * @brief 按**视觉行号**取块（对标 QTextDocument::findBlockByLineNumber）。
+ * @details Qt 6.8 qtextdocument.cpp:1687-1691 按 `findNode(lineNumber, 2)`
+ *          找覆盖该视觉行的块（field 2 = 每块视觉行数，
+ *          qtextobject.cpp:1393-1410）⇒ **软折行时多行同属一块**（不是把
+ *          行号当块号）；越界/负行号返回 NULL。
+ *          X 走文档级布局器的全局行表映射（每行一条、带 m_blockIndex）。
+ *          **有界差异**：无布局器（创建失败/解绑）或无行表
+ *          （layoutEnabled=false 未排版/内存失败）时回落旧块号口径
+ *          （每块一行），此时软折行场景不精确。
  */
 const XTDBlock* XTextDocument_findBlockByLineNumber(const XTextDocument* self, int lineNumber);
 /** @brief 首块（对标 firstBlock）。 */
@@ -2299,6 +2351,31 @@ void XTextDocument_setBlockIndentLevel(XTextDocument* self, int blockIndex, int 
 int XTextDocument_blockIndentLevel(const XTextDocument* self, int blockIndex);
 void XTextDocument_setBlockListItem(XTextDocument* self, int blockIndex, bool isItem, bool ordered);
 
+/* ---- [B9/SP-04 2026-12-08] CSS 盒面三属性读取（margin/padding/
+ * line-height；写入面在 HTML/CSS 导入路径，本组只读）----
+ * 「已设」与「未设」可辨：margin/padding 按边位（setMask），line-height
+ * 按类型档。未设边的取值 getter 恒返 0（不要拿 0 当"已设 0"——先查
+ * Set）。当前消费面是解析后可查（台账锁定项）；布局/绘制端消费属布局
+ * lane（leftover 登记）。 */
+/** @brief 块的 margin 某边是否已设（CSS 声明命中过）。 */
+bool XTextDocument_blockMarginSet(const XTextDocument* self, int blockIndex,
+                                  int side);
+/** @brief 块的 margin 某边值（px；未设返回 0，可用 Set 辨别）。 */
+double XTextDocument_blockMargin(const XTextDocument* self, int blockIndex,
+                                 int side);
+/** @brief 块的 padding 某边是否已设。 */
+bool XTextDocument_blockPaddingSet(const XTextDocument* self, int blockIndex,
+                                   int side);
+/** @brief 块的 padding 某边值（px；未设返回 0）。 */
+double XTextDocument_blockPadding(const XTextDocument* self, int blockIndex,
+                                  int side);
+/** @brief 块的行高类型（XTDLineHeightType；未设=0）。 */
+int XTextDocument_blockLineHeightType(const XTextDocument* self,
+                                      int blockIndex);
+/** @brief 块的行高值（比例档=百分数 100=单倍 / 固定档=px；未设返回 0）。 */
+double XTextDocument_blockLineHeight(const XTextDocument* self,
+                                     int blockIndex);
+
 /* ---- 列表格式三属性（对标 QTextListFormat::Style/Start/NumberSuffix）----
  * 与 setBlockListItem 同族：块级标量、非列表块也可写（渲染层只在
  * isListItem 时消费）；三个 setter 各自压一步撤销快照并发一次变更。 */
@@ -2885,7 +2962,12 @@ void* XTextDocument_undoCommandAdded_signal(XTextDocument* self);
  *               再绑定本文档）；
  *             - 新布局器**绑定本文档**（XTextDocumentLayout_setDocument）
  *               并立即生效（页面尺寸沿用文档当前 pageSize）；
- *             - 发射 documentLayoutChanged 信号；
+ *             - 发射 documentLayoutChanged 信号；随后按 Qt setLayout 的
+ *               收尾两步（qtextdocument_p.cpp:280-286）补发
+ *               **contentsChange(0, 0, characterCount)** 并对新布局器调
+ *               **documentChanged(0, 0, characterCount)**（订阅
+ *               contentsChange 的调用方按「整篇换血」收到通知；新布局器
+ *               为 NULL 时无 documentChanged 可调）；
  *             - NULL 入参**不接管**任何对象：仅清空当前布局器（释放自建
  *               布局器）并置 m_layout = NULL（此后文档级几何/分页入口
  *               返回缺省值）。
@@ -2901,7 +2983,9 @@ void XTextDocument_setDocumentLayout_ref(XTextDocument* self,
 /**
  * @brief      设置文档布局器（**借用**语义；文档**不**取得所有权）。
  * @details    与 `_ref` 版同款接线（绑定文档/继承页面尺寸/发
- *             documentLayoutChanged），但**不接管**所有权：文档析构时
+ *             documentLayoutChanged + contentsChange(0,0,characterCount) +
+ *             新布局器 documentChanged，见 `_ref` 的 @details），但**不
+ *             接管**所有权：文档析构时
  *             不释放该布局器 ⇒ 调用方必须保证其存活期覆盖文档，且
  *             **不得**在文档存活期内自行释放（会留下悬垂指针）。
  *             适用场景：多个文档共享同一布局器，或布局器由外部容器
@@ -3143,22 +3227,17 @@ bool XTextDocument_object(const XTextDocument* self, int objectIndex,
 /**
  * @brief      按格式取对象（对标 QTextDocument::objectForFormat，
  *             qtextdocument.cpp:1653-1658）。
- * @details    **匹配规则（实现口径，逐条可验）**：
- *             ① **ObjectIndex**（Qt 口径）：格式含
- *                `XTextFormatProperty_ObjectIndex` ⇒ 按该索引取对象
- *                （Qt：objectForFormat(f) = objectForIndex(f.objectIndex())，
- *                qtextdocument_p.cpp:1600-1603）。索引越界 ⇒ 未命中。
- *             ② **ObjectType**：格式含
- *                `XTextFormatProperty_ObjectType` 且值为
- *                ImageObject(1) ⇒ 返回**首个图片对象**；值为
- *                TableCellObject(3) ⇒ 返回**首个表格单元格对象**
- *                （Qt 枚举值 qtextformat.h:263-270）。
- *             ③ **ImageName**：格式含 `XTextFormatProperty_ImageName` ⇒
- *                返回**资源名相同**的图片对象；**无同名图片时回落首个
- *                图片对象**（Qt 的图片格式以 ImageName 标识对象）。
- *             三条规则按 ①②③ 顺序判定，命中即返回；全部未命中返回
- *             false（Qt 侧 objectForFormat 同样是「按格式定位对象」，
- *             定位不到即无对象）。
+ * @details    **唯一判据 = ObjectIndex**（Qt 6.8 严格语义）：
+ *             objectForFormat(f) ≡ objectForIndex(f.objectIndex())
+ *             （qtextdocument_p.cpp:1600-1603）。格式含
+ *             `XTextFormatProperty_ObjectIndex` 且索引 >= 0 ⇒ 按该索引取
+ *             对象（索引越界/无对象 ⇒ 未命中）；无该属性或索引为负 ⇒
+ *             未命中（Qt 的 objectIndex() 缺属性返回 -1，
+ *             qtextformat.cpp:1277-1285；objectForIndex(-1) 返回 nullptr，
+ *             qtextdocument_p.cpp:1580-1583）。
+ *             **[Q68 对齐 2026-12-11]** 删除旧实现的 ObjectType→首个图片/
+ *             单元格、ImageName→同名/首个图片两条回落——Qt 不按这两类
+ *             属性定位对象，回落会让同一入参得到与 Qt 不同的对象。
  * @param      self 目标文档；NULL 返回 false。
  * @param      fmt 判定格式（XTextFormat 值）；NULL 返回 false。
  * @param      out 输出（值拷贝）；可为 NULL。

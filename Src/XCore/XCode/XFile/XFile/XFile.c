@@ -1,5 +1,6 @@
 ﻿#include "XFile.h"
 #include "XDeviceFile.h"
+#include "XMemory.h"
 #include "XIODevice_Protected.h"  /* XIODevice_setFd */
 #include <stdlib.h>
 #include <string.h>
@@ -115,7 +116,7 @@ static bool VXFile_open(XIODevice* device, XIODeviceBaseMode mode)
      * errorString.clear()，qfiledevice.cpp:35-39）。 */
     XFileDevice_unsetError(&file->m_parent);
 
-    memset(&options, 0, sizeof(options));
+    XMemset(&options, 0, sizeof(options));
     options.m_openMode = (int)mode;
     options.m_target = file->m_fileName;
     fd = XDevice_open(XDeviceType_File, &options, &error);
@@ -524,7 +525,7 @@ XString* XFile_decodeName(const XByteArray* localFileName)
     /* XByteArray 不保证 NUL 终止, 拷贝到临时 NUL 终止缓冲再 assign */
     char* tmp = (char*)XMalloc_System((size_t)sz + 1);
     if (!tmp) return XString_create();
-    memcpy(tmp, data, (size_t)sz);
+    XMemcpy(tmp, data, (size_t)sz);
     tmp[sz] = '\0';
     XString* s = XString_create_utf8(tmp);
     XFree_System(tmp);

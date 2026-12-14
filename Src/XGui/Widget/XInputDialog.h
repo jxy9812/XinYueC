@@ -706,8 +706,11 @@ XString* XInputDialog_getItem_3(XWidget* parent, const char* title,
  *             textValueSelected/intValueSelected/doubleValueSelected，
  *             兜底 finished/accepted）；C 无签名反射，以 openSignal
  *             显式指定。对话框关闭（确定/取消按钮点击或 [×] 关闭
- *             收口，收口时 receiver 恰回调一次）后自动断开该连接；
- *             重复 open 先清旧记录防叠连。
+ *             收口）后由 done 自动断开该连接（qinputdialog.cpp:1104-
+ *             1109）——接 finished 的接收者在收口时回调恰一次；
+ *             接 *ValueSelected 的接收者仅在接受时回调（拒绝不发确认
+ *             信号），随后连接同样被断开、不再回调。重复 open 先清旧
+ *             记录防叠连。
  * @param      self 目标对话框；NULL 或 member 空时不执行任何操作。
  * @param      receiver 槽所属对象；可为 NULL（此时不连接，仅显示）。
  * @param      member 槽函数（签名 void (*)(XObject*, XVarList*)）。
@@ -800,10 +803,15 @@ void* XInputDialog_doubleValueSelected_signal(XInputDialog* self,
                                               double value);
 /**
  * @brief      关闭对话框并设置结果码（对标 QInputDialog::done 覆写）。
- * @details    对标 qinputdialog.cpp:1101-1121：先调 QDialog::done(result)
- *             完成隐藏与 accepted/rejected/finished 收口，再在
- *             result != 0（接受）时按当前输入模式发射
- *             textValueSelected/intValueSelected/doubleValueSelected。
+ * @details    对标 qinputdialog.cpp:1086-1110：先调 QDialog::done(result)
+ *             （经 XDialog 基类 done 槽默认实现，不得走会再分派的公共
+ *             XDialog_done）完成隐藏与 accepted/rejected/finished 收口，
+ *             再在 result != 0（接受）时按当前输入模式发射
+ *             textValueSelected/intValueSelected/doubleValueSelected，
+ *             最后断开 open_2 记录的 receiver 连接并清记录（
+ *             qinputdialog.cpp:1104-1109）——accept()/reject()/二次 done
+ *             都经本覆写（QDialog::done 为虚函数，qdialog.h:54；本类在
+ *             EXDialog_Done 槽登记覆写），收口后 receiver 不再被回调。
  *             程序化 accept()/done(1) 与内部「确定」按钮走同一发射点
  *             ——此前只有内部按钮槽发射确认信号，外部直接 done(Accepted)
  *             收不到确认信号（本机 Qt 6.8 实测 done(1)→

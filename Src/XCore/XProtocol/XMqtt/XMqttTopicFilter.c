@@ -37,7 +37,7 @@ XMqttTopicFilter* XMqttTopicFilter_create_copy(const XMqttTopicFilter* other)
 void XMqttTopicFilter_init(XMqttTopicFilter* filter, const char* f)
 {
     if (!filter) return;
-    memset(filter, 0, sizeof(XMqttTopicFilter));
+    XMemset(filter, 0, sizeof(XMqttTopicFilter));
     XClass_init((XClass*)filter);
     XClassGetVtable(filter) = XMqttTopicFilter_class_init();
     filter->m_filter = XString_create_utf8(f);
@@ -118,7 +118,7 @@ bool XMqttTopicFilter_isValid(const XMqttTopicFilter* filter)
         p++;
     }
 
-    if (bytes >= 7 && memcmp(s, "$share/", 7) == 0) {
+    if (bytes >= 7 && XMemcmp(s, "$share/", 7) == 0) {
         const char* slash = XStrchr(s + 7, '/');
         if (!slash || slash == s + 7) return false;
     }
@@ -148,7 +148,7 @@ bool XMqttTopicFilter_match(const XMqttTopicFilter* filter, const XMqttTopicName
 
     size_t flen = XString_toUtf8_length(filter->m_filter);
     size_t tlen = XString_toUtf8_length(name->m_name);
-    if (flen == tlen && memcmp(f, t, flen) == 0) return true;
+    if (flen == tlen && XMemcmp(f, t, flen) == 0) return true;
 
     if ((matchOptions & XMqttTopicFilter_WildcardsDontMatchDollarTopicMatchOption) &&
         t[0] == '$' && (f[0] == '+' || (flen == 1 && f[0] == '#') ||
@@ -160,7 +160,7 @@ bool XMqttTopicFilter_match(const XMqttTopicFilter* filter, const XMqttTopicName
     while (XMqttTopicFilter_nextLevel(f, flen, &fp, &fl, &fn)) {
         if (fn == 1 && fl[0] == '#') return true;
         if (!XMqttTopicFilter_nextLevel(t, tlen, &tp, &tl, &tn)) return false;
-        if (!(fn == 1 && fl[0] == '+') && (fn != tn || memcmp(fl, tl, fn) != 0))
+        if (!(fn == 1 && fl[0] == '+') && (fn != tn || XMemcmp(fl, tl, fn) != 0))
             return false;
     }
     return !XMqttTopicFilter_nextLevel(t, tlen, &tp, &tl, &tn);

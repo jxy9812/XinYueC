@@ -547,7 +547,7 @@ static void clear_default_attributes(XXmlStreamReaderPrivate* d)
         XClassDelete(d->m_defaultAttributes[i].m_elementName);
         XClassDelete(d->m_defaultAttributes[i].m_attributeName);
         XClassDelete(d->m_defaultAttributes[i].m_value);
-        memset(&d->m_defaultAttributes[i], 0, sizeof(XmlDefaultAttribute));
+        XMemset(&d->m_defaultAttributes[i], 0, sizeof(XmlDefaultAttribute));
     }
     d->m_defaultAttributeCount = 0;
 }
@@ -573,7 +573,7 @@ static bool append_default_attribute(XXmlStreamReaderPrivate* d,
         XmlDefaultAttribute* items = (XmlDefaultAttribute*)XRealloc_System(
             d->m_defaultAttributes, (size_t)capacity * sizeof(XmlDefaultAttribute));
         if (!items) return false;
-        memset(items + d->m_defaultAttributeCapacity, 0,
+        XMemset(items + d->m_defaultAttributeCapacity, 0,
                (size_t)(capacity - d->m_defaultAttributeCapacity) * sizeof(XmlDefaultAttribute));
         d->m_defaultAttributes = items;
         d->m_defaultAttributeCapacity = capacity;
@@ -587,7 +587,7 @@ static bool append_default_attribute(XXmlStreamReaderPrivate* d,
         XClassDelete(item->m_elementName);
         XClassDelete(item->m_attributeName);
         XClassDelete(item->m_value);
-        memset(item, 0, sizeof(*item));
+        XMemset(item, 0, sizeof(*item));
         return false;
     }
     ++d->m_defaultAttributeCount;
@@ -810,7 +810,7 @@ static void free_notation_entry(XXmlStreamNotationDeclaration* entry)
     if (entry->m_name) XClassDelete(entry->m_name);
     if (entry->m_systemId) XClassDelete(entry->m_systemId);
     if (entry->m_publicId) XClassDelete(entry->m_publicId);
-    memset(entry, 0, sizeof(*entry));
+    XMemset(entry, 0, sizeof(*entry));
 }
 
 static void free_entity_entry(XXmlStreamEntityDeclaration* entry)
@@ -821,7 +821,7 @@ static void free_entity_entry(XXmlStreamEntityDeclaration* entry)
     if (entry->m_systemId) XClassDelete(entry->m_systemId);
     if (entry->m_publicId) XClassDelete(entry->m_publicId);
     if (entry->m_value) XClassDelete(entry->m_value);
-    memset(entry, 0, sizeof(*entry));
+    XMemset(entry, 0, sizeof(*entry));
 }
 
 static void clear_dtd_declarations(XXmlStreamReaderPrivate* d)
@@ -854,13 +854,13 @@ static bool append_notation_declaration(XXmlStreamReaderPrivate* d,
         XXmlStreamNotationDeclaration* items = (XXmlStreamNotationDeclaration*)XRealloc_System(
             list->m_declarations, capacity * sizeof(*items));
         if (!items) return false;
-        memset(items + list->m_capacity, 0,
+        XMemset(items + list->m_capacity, 0,
                (capacity - list->m_capacity) * sizeof(*items));
         list->m_declarations = items;
         list->m_capacity = capacity;
     }
     XXmlStreamNotationDeclaration* item = &list->m_declarations[list->m_count];
-    memset(item, 0, sizeof(*item));
+    XMemset(item, 0, sizeof(*item));
     item->m_name = XString_create_copy(name);
     item->m_systemId = systemId ? XString_create_copy(systemId) : XString_create();
     item->m_publicId = publicId ? XString_create_copy(publicId) : XString_create();
@@ -883,13 +883,13 @@ static bool append_entity_declaration(XXmlStreamReaderPrivate* d,
         XXmlStreamEntityDeclaration* items = (XXmlStreamEntityDeclaration*)XRealloc_System(
             list->m_declarations, capacity * sizeof(*items));
         if (!items) return false;
-        memset(items + list->m_capacity, 0,
+        XMemset(items + list->m_capacity, 0,
                (capacity - list->m_capacity) * sizeof(*items));
         list->m_declarations = items;
         list->m_capacity = capacity;
     }
     XXmlStreamEntityDeclaration* item = &list->m_declarations[list->m_count];
-    memset(item, 0, sizeof(*item));
+    XMemset(item, 0, sizeof(*item));
     item->m_name = XString_create_copy(name);
     item->m_notationName = notationName ? XString_create_copy(notationName) : XString_create();
     item->m_systemId = systemId ? XString_create_copy(systemId) : XString_create();
@@ -1176,13 +1176,13 @@ static bool append_namespace(XmlNamespaceDeclaration** declarations, int* count,
 {
     if (!ensure_namespace_capacity(declarations, capacity, *count + 1)) return false;
     XmlNamespaceDeclaration* declaration = &(*declarations)[*count];
-    memset(declaration, 0, sizeof(*declaration));
+    XMemset(declaration, 0, sizeof(*declaration));
     declaration->m_prefix = XString_create_utf8(prefix ? prefix : "");
     declaration->m_namespaceUri = XString_create_utf8(namespaceUri ? namespaceUri : "");
     if (!declaration->m_prefix || !declaration->m_namespaceUri) {
         if (declaration->m_prefix) XClassDelete(declaration->m_prefix);
         if (declaration->m_namespaceUri) XClassDelete(declaration->m_namespaceUri);
-        memset(declaration, 0, sizeof(*declaration));
+        XMemset(declaration, 0, sizeof(*declaration));
         return false;
     }
     (*count)++;
@@ -1198,7 +1198,7 @@ static void truncate_namespace_bindings(XXmlStreamReaderPrivate* d, int count)
             &d->m_namespaceBindings[d->m_namespaceBindingCount - 1];
         if (declaration->m_prefix) XClassDelete(declaration->m_prefix);
         if (declaration->m_namespaceUri) XClassDelete(declaration->m_namespaceUri);
-        memset(declaration, 0, sizeof(*declaration));
+        XMemset(declaration, 0, sizeof(*declaration));
         d->m_namespaceBindingCount--;
     }
 }
@@ -1259,7 +1259,7 @@ static bool parse_namespace_declaration(XXmlStreamReaderPrivate* d, const XStrin
             &d->m_namespaceDeclarations[--d->m_namespaceDeclarationCount];
         XClassDelete(declaration->m_prefix);
         XClassDelete(declaration->m_namespaceUri);
-        memset(declaration, 0, sizeof(*declaration));
+        XMemset(declaration, 0, sizeof(*declaration));
         return false;
     }
     return true;
@@ -1339,7 +1339,7 @@ static bool parse_attributes(XXmlStreamReaderPrivate* d, const char** ptr, const
         if (colon) {
             size_t prefixLength = (size_t)(colon - qualifiedName);
             if (prefixLength == 0 || prefixLength >= sizeof(prefix)) goto cleanup;
-            memcpy(prefix, qualifiedName, prefixLength);
+            XMemcpy(prefix, qualifiedName, prefixLength);
             if (d->m_namespaceProcessing) {
                 namespaceUri = namespace_for_prefix(d, prefix);
                 if (!namespaceUri) goto cleanup;
@@ -1516,7 +1516,7 @@ static bool parse_start_element(XXmlStreamReaderPrivate* d, const char** ptr, co
             d->m_tagStackCapacity = newCap;
         }
         XmlTag* tag = &d->m_tagStack[d->m_tagStackSize];
-        memset(tag, 0, sizeof(XmlTag));
+        XMemset(tag, 0, sizeof(XmlTag));
         tag->m_name = XString_create_copy(d->m_name);
         tag->m_qualifiedName = XString_create_copy(d->m_qualifiedName);
         tag->m_prefix = XString_create_copy(d->m_prefix);
@@ -1527,7 +1527,7 @@ static bool parse_start_element(XXmlStreamReaderPrivate* d, const char** ptr, co
             if (tag->m_qualifiedName) XClassDelete(tag->m_qualifiedName);
             if (tag->m_prefix) XClassDelete(tag->m_prefix);
             if (tag->m_namespaceUri) XClassDelete(tag->m_namespaceUri);
-            memset(tag, 0, sizeof(*tag));
+            XMemset(tag, 0, sizeof(*tag));
             truncate_namespace_bindings(d, namespaceBindingCountBefore);
             return false;
         }
@@ -1579,7 +1579,7 @@ static bool parse_end_element(XXmlStreamReaderPrivate* d, const char** ptr, cons
                 XClassDelete(tag->m_qualifiedName);
                 XClassDelete(tag->m_prefix);
                 XClassDelete(tag->m_namespaceUri);
-                memset(tag, 0, sizeof(XmlTag));
+                XMemset(tag, 0, sizeof(XmlTag));
                 d->m_tagStackSize--;
                 truncate_namespace_bindings(d, namespaceBindingCountBefore);
                 if (d->m_tagStackSize == 0) d->m_finishedRootElement = true;
@@ -1616,7 +1616,7 @@ static const XXmlStreamEntityDeclaration* find_entity_declaration(
             &d->m_entityDeclarations->m_declarations[i];
         const char* declaredName = XString_toUtf8(declaration->m_name);
         if (declaredName && strlen(declaredName) == nameLength &&
-            memcmp(declaredName, name, nameLength) == 0)
+            XMemcmp(declaredName, name, nameLength) == 0)
             return declaration;
     }
     return NULL;
@@ -1715,15 +1715,15 @@ static bool expand_entity_value(XXmlStreamReaderPrivate* d, const char* value,
         const char* entity = p + 1;
         size_t entityLength = (size_t)(semicolon - entity);
         bool predefined = false;
-        if (entityLength == 3 && memcmp(entity, "amp", 3) == 0) {
+        if (entityLength == 3 && XMemcmp(entity, "amp", 3) == 0) {
             predefined = XString_append_utf8(output, "&");
-        } else if (entityLength == 2 && memcmp(entity, "lt", 2) == 0) {
+        } else if (entityLength == 2 && XMemcmp(entity, "lt", 2) == 0) {
             predefined = XString_append_utf8(output, "<");
-        } else if (entityLength == 2 && memcmp(entity, "gt", 2) == 0) {
+        } else if (entityLength == 2 && XMemcmp(entity, "gt", 2) == 0) {
             predefined = XString_append_utf8(output, ">");
-        } else if (entityLength == 4 && memcmp(entity, "quot", 4) == 0) {
+        } else if (entityLength == 4 && XMemcmp(entity, "quot", 4) == 0) {
             predefined = XString_append_utf8(output, "\"");
-        } else if (entityLength == 4 && memcmp(entity, "apos", 4) == 0) {
+        } else if (entityLength == 4 && XMemcmp(entity, "apos", 4) == 0) {
             predefined = XString_append_utf8(output, "'");
         }
 
@@ -2098,7 +2098,7 @@ static void set_error(XXmlStreamReaderPrivate* d, XXmlStreamError error, const c
  */
 static void private_init(XXmlStreamReaderPrivate* d)
 {
-    memset(d, 0, sizeof(XXmlStreamReaderPrivate));
+    XMemset(d, 0, sizeof(XXmlStreamReaderPrivate));
     d->m_name = XString_create();
     d->m_qualifiedName = XString_create();
     d->m_prefix = XString_create();
@@ -2264,7 +2264,7 @@ static bool contains_sequence(const char* start, const char* end, const char* se
 {
     if (!start || !end || !sequence || length == 0) return false;
     for (const char* p = start; p + length <= end; ++p) {
-        if (memcmp(p, sequence, length) == 0) return true;
+        if (XMemcmp(p, sequence, length) == 0) return true;
     }
     return false;
 }
@@ -2394,7 +2394,7 @@ static bool normalize_input(XXmlStreamReaderPrivate* d, const char* data, size_t
     }
     if (!d->m_inputInitialized) {
         if (inputLength < 4) {
-            memcpy(d->m_pendingInput, inputData, inputLength);
+            XMemcpy(d->m_pendingInput, inputData, inputLength);
             d->m_pendingInputLength = inputLength;
             XClassDelete(combined);
             return true;
@@ -2458,7 +2458,7 @@ static bool normalize_input(XXmlStreamReaderPrivate* d, const char* data, size_t
         size_t byteCount = d->m_pendingInputLength;
         uint16_t pendingHigh = d->m_pendingUtf16High;
         bool hasPendingHigh = d->m_hasPendingUtf16High;
-        if (byteCount > 0) memcpy(bytes, d->m_pendingInput, byteCount);
+        if (byteCount > 0) XMemcpy(bytes, d->m_pendingInput, byteCount);
         for (size_t i = offset; ok && i < inputLength; ++i) {
             bytes[byteCount++] = (uint8_t)inputData[i];
             if (byteCount < 2) continue;
@@ -2496,7 +2496,7 @@ static bool normalize_input(XXmlStreamReaderPrivate* d, const char* data, size_t
                d->m_inputEncoding == XML_INPUT_UTF32BE) {
         uint8_t bytes[4];
         size_t byteCount = d->m_pendingInputLength;
-        if (byteCount > 0) memcpy(bytes, d->m_pendingInput, byteCount);
+        if (byteCount > 0) XMemcpy(bytes, d->m_pendingInput, byteCount);
         for (size_t i = offset; ok && i < inputLength; ++i) {
             bytes[byteCount++] = (uint8_t)inputData[i];
             if (byteCount < 4) continue;
@@ -2509,7 +2509,7 @@ static bool normalize_input(XXmlStreamReaderPrivate* d, const char* data, size_t
             ok = append_normalized_codepoint(normalized, codepoint);
         }
         d->m_pendingInputLength = byteCount;
-        if (byteCount > 0) memcpy(d->m_pendingInput, bytes, byteCount);
+        if (byteCount > 0) XMemcpy(d->m_pendingInput, bytes, byteCount);
     }
 
     if (ok && XByteArray_size_base(normalized) > 0)
@@ -2605,7 +2605,7 @@ int XXmlStreamReader_readNext(XXmlStreamReader* self)
             XClassDelete(tag->m_qualifiedName);
             XClassDelete(tag->m_prefix);
             XClassDelete(tag->m_namespaceUri);
-            memset(tag, 0, sizeof(XmlTag));
+            XMemset(tag, 0, sizeof(XmlTag));
                 d->m_tagStackSize--;
                 truncate_namespace_bindings(d, namespaceBindingCountBefore);
                 if (d->m_tagStackSize == 0) d->m_finishedRootElement = true;
@@ -2627,7 +2627,7 @@ int XXmlStreamReader_readNext(XXmlStreamReader* self)
     if (!d->m_startedDocument) {
         d->m_startedDocument = true;
         if (ptr && end && ptr < end && *ptr == '<' &&
-            (size_t)(end - ptr) >= 5 && memcmp(ptr, "<?xml", 5) == 0 &&
+            (size_t)(end - ptr) >= 5 && XMemcmp(ptr, "<?xml", 5) == 0 &&
             (ptr + 5 == end || ptr[5] == ' ' || ptr[5] == '\t' ||
              ptr[5] == '\r' || ptr[5] == '\n' || ptr[5] == '?')) {
             ptr += 5;
@@ -2866,7 +2866,7 @@ static void private_copy(XXmlStreamReader* destObject,
 
     /* 释放目标已有资源（如果之前有） */
     private_deinit(dest);
-    memset(dest, 0, sizeof(*dest));
+    XMemset(dest, 0, sizeof(*dest));
 
     /* 深拷贝所有 XString 字段 */
     if (src->m_name)                         dest->m_name = XString_create_copy(src->m_name);
@@ -2929,7 +2929,7 @@ static void private_copy(XXmlStreamReader* destObject,
         dest->m_namespaceBindings = (XmlNamespaceDeclaration*)XMalloc_System(
             sizeof(XmlNamespaceDeclaration) * (size_t)dest->m_namespaceBindingCapacity);
         if (dest->m_namespaceBindings) {
-            memset(dest->m_namespaceBindings, 0,
+            XMemset(dest->m_namespaceBindings, 0,
                    sizeof(XmlNamespaceDeclaration) * (size_t)dest->m_namespaceBindingCapacity);
             for (int i = 0; i < src->m_namespaceBindingCount; ++i) {
                 dest->m_namespaceBindings[i].m_prefix =
@@ -3051,7 +3051,7 @@ static void private_copy(XXmlStreamReader* destObject,
     dest->m_entityResolver = src->m_entityResolver;
     dest->m_inputEncoding = src->m_inputEncoding;
     dest->m_inputInitialized = src->m_inputInitialized;
-    memcpy(dest->m_pendingInput, src->m_pendingInput, sizeof(dest->m_pendingInput));
+    XMemcpy(dest->m_pendingInput, src->m_pendingInput, sizeof(dest->m_pendingInput));
     dest->m_pendingInputLength = src->m_pendingInputLength;
     dest->m_pendingUtf16High = src->m_pendingUtf16High;
     dest->m_hasPendingUtf16High = src->m_hasPendingUtf16High;
@@ -3079,7 +3079,7 @@ static void private_move(XXmlStreamReader* destObject,
 
     /* 释放目标已有资源 */
     private_deinit(dest);
-    memset(dest, 0, sizeof(*dest));
+    XMemset(dest, 0, sizeof(*dest));
 
     /* 转移所有 XString 字段 */
     dest->m_name = src->m_name;                         src->m_name = NULL;
@@ -3166,7 +3166,7 @@ static void private_move(XXmlStreamReader* destObject,
     dest->m_defaultAttributeCapacity = src->m_defaultAttributeCapacity;
     dest->m_inputEncoding = src->m_inputEncoding;
     dest->m_inputInitialized = src->m_inputInitialized;
-    memcpy(dest->m_pendingInput, src->m_pendingInput, sizeof(dest->m_pendingInput));
+    XMemcpy(dest->m_pendingInput, src->m_pendingInput, sizeof(dest->m_pendingInput));
     dest->m_pendingInputLength = src->m_pendingInputLength;
     dest->m_pendingUtf16High = src->m_pendingUtf16High;
     dest->m_hasPendingUtf16High = src->m_hasPendingUtf16High;
@@ -3305,7 +3305,7 @@ void XXmlStreamReader_init(XXmlStreamReader* self)
 {
     if (ISNULL(self, "XXmlStreamReader"))
         return;
-    memset(self, 0, sizeof(XXmlStreamReader) + sizeof(XXmlStreamReaderPrivate));
+    XMemset(self, 0, sizeof(XXmlStreamReader) + sizeof(XXmlStreamReaderPrivate));
     XClass_init(&self->m_class);
     XClassSetVtable(self, XXmlStreamReader);
     XXmlStreamReaderPrivate* d = (XXmlStreamReaderPrivate*)(self + 1);
@@ -3644,7 +3644,7 @@ XXmlStreamAttribute* XXmlStreamAttribute_create(const XString* qualifiedName, co
 {
     XXmlStreamAttribute* self = (XXmlStreamAttribute*)XClass_Malloc(XXmlStreamAttribute);
     if (!self) return NULL;
-    memset(self, 0, sizeof(XXmlStreamAttribute));
+    XMemset(self, 0, sizeof(XXmlStreamAttribute));
     self->m_qualifiedName = qualifiedName ? XString_create_copy(qualifiedName) : NULL;
     self->m_prefix = XString_create();
     if (qualifiedName) {
@@ -3666,7 +3666,7 @@ XXmlStreamAttribute* XXmlStreamAttribute_create_ex(const XString* namespaceUri, 
 {
     XXmlStreamAttribute* self = (XXmlStreamAttribute*)XClass_Malloc(XXmlStreamAttribute);
     if (!self) return NULL;
-    memset(self, 0, sizeof(XXmlStreamAttribute));
+    XMemset(self, 0, sizeof(XXmlStreamAttribute));
     self->m_namespaceUri = namespaceUri ? XString_create_copy(namespaceUri) : NULL;
     self->m_name = name ? XString_create_copy(name) : NULL;
     /* 无前缀时，qualifiedName 等于 name（带前缀时上层负责补齐） */
@@ -3698,7 +3698,7 @@ static XXmlStreamAttribute* xxml_stream_attribute_copy_private(
     XXmlStreamAttribute* copy = (XXmlStreamAttribute*)XMalloc_System(
         sizeof(XXmlStreamAttribute));
     if (!copy) return NULL;
-    memset(copy, 0, sizeof(XXmlStreamAttribute));
+    XMemset(copy, 0, sizeof(XXmlStreamAttribute));
     copy->m_namespaceUri = source->m_namespaceUri ?
         XString_create_copy(source->m_namespaceUri) : NULL;
     copy->m_name = source->m_name ? XString_create_copy(source->m_name) : NULL;
@@ -3722,7 +3722,7 @@ XXmlStreamAttributes* XXmlStreamAttributes_create(void)
 {
     XXmlStreamAttributes* self = (XXmlStreamAttributes*)XClass_Malloc(XXmlStreamAttributes);
     if (!self) return NULL;
-    memset(self, 0, sizeof(XXmlStreamAttributes));
+    XMemset(self, 0, sizeof(XXmlStreamAttributes));
     self->m_items = NULL;
     self->m_count = 0;
     self->m_capacity = 0;
@@ -3950,7 +3950,7 @@ bool XXmlStreamAttributes_insert(XXmlStreamAttributes* self, int index,
         return false;
     }
     if (index < self->m_count) {
-        memmove(&self->m_items[index + 1], &self->m_items[index],
+        XMemmove(&self->m_items[index + 1], &self->m_items[index],
                 (size_t)(self->m_count - index) * sizeof(*self->m_items));
     }
     self->m_items[index] = copy;
@@ -3963,7 +3963,7 @@ bool XXmlStreamAttributes_removeAt(XXmlStreamAttributes* self, int index)
     if (!self || index < 0 || index >= self->m_count) return false;
     XXmlStreamAttribute_delete(self->m_items[index]);
     if (index + 1 < self->m_count) {
-        memmove(&self->m_items[index], &self->m_items[index + 1],
+        XMemmove(&self->m_items[index], &self->m_items[index + 1],
                 (size_t)(self->m_count - index - 1) * sizeof(*self->m_items));
     }
     --self->m_count;
@@ -3999,7 +3999,7 @@ XXmlStreamNamespaceDeclaration* XXmlStreamNamespaceDeclaration_create(const XStr
 {
     XXmlStreamNamespaceDeclaration* self = (XXmlStreamNamespaceDeclaration*)XClass_Malloc(XXmlStreamNamespaceDeclaration);
     if (!self) return NULL;
-    memset(self, 0, sizeof(XXmlStreamNamespaceDeclaration));
+    XMemset(self, 0, sizeof(XXmlStreamNamespaceDeclaration));
     self->m_prefix = prefix ? XString_create_copy(prefix) : NULL;
     self->m_namespaceUri = namespaceUri ? XString_create_copy(namespaceUri) : NULL;
     return self;
@@ -4157,7 +4157,7 @@ static bool xxml_stream_namespace_declarations_reserve(
         (XXmlStreamNamespaceDeclaration*)XRealloc_System(
             self->m_items, sizeof(XXmlStreamNamespaceDeclaration) * (size_t)capacity);
     if (!items) return false;
-    memset(items + self->m_capacity, 0,
+    XMemset(items + self->m_capacity, 0,
            sizeof(XXmlStreamNamespaceDeclaration) * (size_t)(capacity - self->m_capacity));
     self->m_items = items;
     self->m_capacity = capacity;
@@ -4170,7 +4170,7 @@ XXmlStreamNamespaceDeclarations* XXmlStreamNamespaceDeclarations_create(void)
         (XXmlStreamNamespaceDeclarations*)XMalloc_System(
             sizeof(XXmlStreamNamespaceDeclarations));
     if (!self) return NULL;
-    memset(self, 0, sizeof(*self));
+    XMemset(self, 0, sizeof(*self));
     self->m_ownsItems = true;
     return self;
 }
@@ -4231,7 +4231,7 @@ bool XXmlStreamNamespaceDeclarations_insert(XXmlStreamNamespaceDeclarations* sel
         return false;
     }
     if (index < self->m_count) {
-        memmove(&self->m_items[index + 1], &self->m_items[index],
+        XMemmove(&self->m_items[index + 1], &self->m_items[index],
                 (size_t)(self->m_count - index) * sizeof(*self->m_items));
     }
     self->m_items[index].m_prefix = prefix;
@@ -4246,11 +4246,11 @@ bool XXmlStreamNamespaceDeclarations_removeAt(XXmlStreamNamespaceDeclarations* s
     if (!self || !self->m_ownsItems || index < 0 || index >= self->m_count) return false;
     xxml_stream_namespace_declaration_clear_private(&self->m_items[index]);
     if (index + 1 < self->m_count) {
-        memmove(&self->m_items[index], &self->m_items[index + 1],
+        XMemmove(&self->m_items[index], &self->m_items[index + 1],
                 (size_t)(self->m_count - index - 1) * sizeof(*self->m_items));
     }
     --self->m_count;
-    memset(&self->m_items[self->m_count], 0, sizeof(*self->m_items));
+    XMemset(&self->m_items[self->m_count], 0, sizeof(*self->m_items));
     return true;
 }
 
@@ -4450,7 +4450,7 @@ XXmlStreamNotationDeclaration* XXmlStreamNotationDeclaration_create(void)
 {
     XXmlStreamNotationDeclaration* self = (XXmlStreamNotationDeclaration*)XClass_Malloc(XXmlStreamNotationDeclaration);
     if (!self) return NULL;
-    memset(self, 0, sizeof(XXmlStreamNotationDeclaration));
+    XMemset(self, 0, sizeof(XXmlStreamNotationDeclaration));
     XXmlStreamNotationDeclaration_init(self);
     return self;
 }
@@ -4507,7 +4507,7 @@ XXmlStreamEntityDeclaration* XXmlStreamEntityDeclaration_create(void)
 {
     XXmlStreamEntityDeclaration* self = (XXmlStreamEntityDeclaration*)XClass_Malloc(XXmlStreamEntityDeclaration);
     if (!self) return NULL;
-    memset(self, 0, sizeof(XXmlStreamEntityDeclaration));
+    XMemset(self, 0, sizeof(XXmlStreamEntityDeclaration));
     XXmlStreamEntityDeclaration_init(self);
     return self;
 }
@@ -4582,7 +4582,7 @@ XXmlStreamNotationDeclarations* XXmlStreamNotationDeclarations_create(void)
 {
     XXmlStreamNotationDeclarations* self = (XXmlStreamNotationDeclarations*)XClass_Malloc(XXmlStreamNotationDeclarations);
     if (!self) return NULL;
-    memset(self, 0, sizeof(XXmlStreamNotationDeclarations));
+    XMemset(self, 0, sizeof(XXmlStreamNotationDeclarations));
     return self;
 }
 
@@ -4639,7 +4639,7 @@ static void xxml_stream_notation_clear_private(XXmlStreamNotationDeclaration* de
     XClassDelete(declaration->m_name);
     XClassDelete(declaration->m_systemId);
     XClassDelete(declaration->m_publicId);
-    memset(declaration, 0, sizeof(*declaration));
+    XMemset(declaration, 0, sizeof(*declaration));
 }
 
 static bool xxml_stream_notation_reserve(XXmlStreamNotationDeclarations* self,
@@ -4656,7 +4656,7 @@ static bool xxml_stream_notation_reserve(XXmlStreamNotationDeclarations* self,
         (XXmlStreamNotationDeclaration*)XRealloc_System(
             self->m_declarations, sizeof(*declarations) * capacity);
     if (!declarations) return false;
-    memset(declarations + self->m_capacity, 0,
+    XMemset(declarations + self->m_capacity, 0,
            sizeof(*declarations) * (capacity - self->m_capacity));
     self->m_declarations = declarations;
     self->m_capacity = capacity;
@@ -4687,7 +4687,7 @@ bool XXmlStreamNotationDeclarations_insert(XXmlStreamNotationDeclarations* self,
         return false;
     }
     if (index < self->m_count) {
-        memmove(&self->m_declarations[index + 1], &self->m_declarations[index],
+        XMemmove(&self->m_declarations[index + 1], &self->m_declarations[index],
                 (self->m_count - index) * sizeof(*self->m_declarations));
     }
     self->m_declarations[index].m_name = name;
@@ -4703,11 +4703,11 @@ bool XXmlStreamNotationDeclarations_removeAt(XXmlStreamNotationDeclarations* sel
     if (!self || index >= self->m_count) return false;
     xxml_stream_notation_clear_private(&self->m_declarations[index]);
     if (index + 1 < self->m_count) {
-        memmove(&self->m_declarations[index], &self->m_declarations[index + 1],
+        XMemmove(&self->m_declarations[index], &self->m_declarations[index + 1],
                 (self->m_count - index - 1) * sizeof(*self->m_declarations));
     }
     --self->m_count;
-    memset(&self->m_declarations[self->m_count], 0, sizeof(*self->m_declarations));
+    XMemset(&self->m_declarations[self->m_count], 0, sizeof(*self->m_declarations));
     return true;
 }
 
@@ -4722,7 +4722,7 @@ XXmlStreamEntityDeclarations* XXmlStreamEntityDeclarations_create(void)
 {
     XXmlStreamEntityDeclarations* self = (XXmlStreamEntityDeclarations*)XClass_Malloc(XXmlStreamEntityDeclarations);
     if (!self) return NULL;
-    memset(self, 0, sizeof(XXmlStreamEntityDeclarations));
+    XMemset(self, 0, sizeof(XXmlStreamEntityDeclarations));
     return self;
 }
 
@@ -4783,7 +4783,7 @@ static void xxml_stream_entity_clear_private(XXmlStreamEntityDeclaration* declar
     XClassDelete(declaration->m_systemId);
     XClassDelete(declaration->m_publicId);
     XClassDelete(declaration->m_value);
-    memset(declaration, 0, sizeof(*declaration));
+    XMemset(declaration, 0, sizeof(*declaration));
 }
 
 static bool xxml_stream_entity_reserve(XXmlStreamEntityDeclarations* self,
@@ -4800,7 +4800,7 @@ static bool xxml_stream_entity_reserve(XXmlStreamEntityDeclarations* self,
         (XXmlStreamEntityDeclaration*)XRealloc_System(
             self->m_declarations, sizeof(*declarations) * capacity);
     if (!declarations) return false;
-    memset(declarations + self->m_capacity, 0,
+    XMemset(declarations + self->m_capacity, 0,
            sizeof(*declarations) * (capacity - self->m_capacity));
     self->m_declarations = declarations;
     self->m_capacity = capacity;
@@ -4836,7 +4836,7 @@ bool XXmlStreamEntityDeclarations_insert(XXmlStreamEntityDeclarations* self,
         return false;
     }
     if (index < self->m_count) {
-        memmove(&self->m_declarations[index + 1], &self->m_declarations[index],
+        XMemmove(&self->m_declarations[index + 1], &self->m_declarations[index],
                 (self->m_count - index) * sizeof(*self->m_declarations));
     }
     self->m_declarations[index].m_name = name;
@@ -4854,11 +4854,11 @@ bool XXmlStreamEntityDeclarations_removeAt(XXmlStreamEntityDeclarations* self,
     if (!self || index >= self->m_count) return false;
     xxml_stream_entity_clear_private(&self->m_declarations[index]);
     if (index + 1 < self->m_count) {
-        memmove(&self->m_declarations[index], &self->m_declarations[index + 1],
+        XMemmove(&self->m_declarations[index], &self->m_declarations[index + 1],
                 (self->m_count - index - 1) * sizeof(*self->m_declarations));
     }
     --self->m_count;
-    memset(&self->m_declarations[self->m_count], 0, sizeof(*self->m_declarations));
+    XMemset(&self->m_declarations[self->m_count], 0, sizeof(*self->m_declarations));
     return true;
 }
 
@@ -4918,8 +4918,32 @@ XXmlStreamEntityResolver* XXmlStreamEntityResolver_create(void)
 
 void XXmlStreamEntityResolver_init(XXmlStreamEntityResolver* self)
 {
+    XMemory* memory = NULL;
+    bool isHeap = false;
+    bool wasInited;
     if (!self) return;
+    /* [2026-12-11 xdata-leak 根修] 二次 init 必须保住「堆壳归属」。
+     * XClass_init 会把虚表复位成 XClass 虚表、分配器复位成缺省，并把
+     * m_is_heap 清 0（XClass_virtual.c:23）；而 create 是 init 之后再
+     * Set_Class_IsHeap(true)（见本文件 XXmlStreamEntityResolver_create）
+     * ⇒ 对 create 出来的对象再调一次 init 就把归属位冲掉 ⇒ 之后
+     * XClassDelete 走 XClass_delete_base 的 `if (!is_heap) return;`
+     * （XClass.c:37/42）只析构不释放壳 ⇒ 每次漏 sizeof(壳)+16 字节
+     * （ASan 实测 1×64B）。与 XSqlQuery_init_database（XSqlQuery.c:43-63）
+     * 及 XVariant_setDataRef（XVariant.c:851-878）的同款根修同源：
+     * 虚表仍是本类（XClass 虚表）才保留分配器与归属位，全新栈对象/
+     * 别的类残留不复用（比照 XVariant 的 isOurClass 守卫，读到的只是
+     * 指针值，不解引用，不会碰坏未初始化内存）。 */
+    wasInited = XClassGetVtable((XClass*)self) == XClass_class_init();
+    if (wasInited) {
+        memory = Class_Memory(self);
+        isHeap = Class_IsHeap(self) != 0;
+    }
     XClass_init(&self->m_class);
+    if (wasInited) {
+        if (memory) Class_Memory(self) = memory;
+        Class_IsHeap(self) = isHeap;
+    }
     self->m_userData = NULL;
     self->m_resolveEntityCallback = NULL;
     self->m_resolveUndeclaredEntityCallback = NULL;

@@ -9,6 +9,7 @@
  *             本文件内没有任何按点查找的循环。
  */
 #include "XIoPoint.h"
+#include "XMemory.h"
 
 #if XINDUSTRY_ON && XINDUSTRY_CHANNEL_ON
 
@@ -35,7 +36,7 @@ void XIoPoint_init(XIoPoint* point)
     XClass_init((XClass*)point);
     XClassGetVtable(point) = XIoPoint_class_init();
     /* 尾段清零：锚定首个派生成员之后的区域（XClass 段已由 XClass_init 处理）。 */
-    memset((char*)point + sizeof(XClass), 0, sizeof(XIoPoint) - sizeof(XClass));
+    XMemset((char*)point + sizeof(XClass), 0, sizeof(XIoPoint) - sizeof(XClass));
     point->m_type = (uint16_t)XIoPoint_DigitalInput;
 }
 

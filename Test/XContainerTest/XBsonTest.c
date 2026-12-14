@@ -1,4 +1,5 @@
 ﻿#include "XPrintf.h"
+#include "XMemory.h"
 #include "XDataStructTest.h"
 #if DEMOTEST_ON
 
@@ -135,14 +136,14 @@ static bool XBsonTest_bytesEqualData(const XByteArray* bytes,
 		                                  size_t expectedSize)
 {
 	return bytes && expected && XByteArray_size_base(bytes) == expectedSize &&
-		memcmp(XContainerDataAddr(bytes), expected, expectedSize) == 0;
+		XMemcmp(XContainerDataAddr(bytes), expected, expectedSize) == 0;
 }
 
 static bool XBsonTest_bytesEqual(const XByteArray* left,
 		                              const XByteArray* right)
 {
 	return left && right && XByteArray_size_base(left) == XByteArray_size_base(right) &&
-		memcmp(XContainerDataAddr(left), XContainerDataAddr(right),
+		XMemcmp(XContainerDataAddr(left), XContainerDataAddr(right),
 			XByteArray_size_base(left)) == 0;
 }
 
@@ -778,7 +779,7 @@ static void XBsonTest_invalidInputs(void)
 static void XBsonTest_runSelected(bool standard, bool document,
 		                               bool value, bool json, bool invalid)
 {
-	memset(&g_bsonTestState, 0, sizeof(g_bsonTestState));
+	XMemset(&g_bsonTestState, 0, sizeof(g_bsonTestState));
 	if (standard) XBsonTest_standardAndTypes();
 	if (document) XBsonTest_documentApi();
 	if (value) XBsonTest_valueApi();

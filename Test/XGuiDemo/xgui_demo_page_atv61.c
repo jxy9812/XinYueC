@@ -25,6 +25,7 @@
  *      详见 docs/ATV61_485变频器面板改造与调试指南.md。
  */
 #include <stdio.h>
+#include "XMemory.h"
 #include <stdlib.h>
 #include <string.h>
 
@@ -310,7 +311,7 @@ static void atv_onConnClicked(XObject* receiver, XVarList* args)
         XVfdDevice_detach(s_atv.m_dev);            /* 退订通道组信号、停定时器 */
         if (s_atv.m_assembled) {
             xvfdHarnessDestroy(&s_atv.m_harness);  /* 收组（托管点随之释放）+ 收 Hub */
-            memset(&s_atv.m_harness, 0, sizeof(s_atv.m_harness));
+            XMemset(&s_atv.m_harness, 0, sizeof(s_atv.m_harness));
             s_atv.m_assembled = false;
         }
         XModbusDevice_disconnectDevice(dev);
@@ -392,7 +393,7 @@ static void atv_onConnClicked(XObject* receiver, XVarList* args)
                               specs, specCount, XVfdAtv61_modbusBinding())) {
             atv_status("装配失败（设备/点绑定）");
             xvfdHarnessDestroy(&s_atv.m_harness);
-            memset(&s_atv.m_harness, 0, sizeof(s_atv.m_harness));
+            XMemset(&s_atv.m_harness, 0, sizeof(s_atv.m_harness));
             s_atv.m_assembled = false;
             XModbusDevice_disconnectDevice(dev);
             atv_refreshConnState();
@@ -527,7 +528,7 @@ XWidget* demo_page_atv61_build(XWidget* parent,
     int rowIdx = 0;
 
     if (!parent) return NULL;
-    memset(&s_atv, 0, sizeof(s_atv));
+    XMemset(&s_atv, 0, sizeof(s_atv));
     {
         /* [整页竖滚 2026-10-27 立项②] 页宿主=scroll（返回值），内容根=
          * 原页面根：窄档翻竖排后总高远超视口，由竖滚条承担（底部说明

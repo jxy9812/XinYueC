@@ -4,6 +4,7 @@
  */
 
 #include "XCryptographicPrimitiveTest.h"
+#include "XMemory.h"
 
 #if DEMOTEST_ON
 
@@ -54,23 +55,23 @@ static bool XCryptographicPrimitive_test_aes_gcm(void)
         xcryptographic_test_view(plainText, sizeof(plainText)), 16);
     XCRYPTO_PRIMITIVE_REQUIRE(encrypted != NULL && XCRYPTO_PRIMITIVE_SIZE(encrypted) == sizeof(expected),
                               "AES-GCM encrypt", "加密失败或长度错误");
-    XCRYPTO_PRIMITIVE_REQUIRE(memcmp(XByteArray_data(encrypted), expected, sizeof(expected)) == 0,
+    XCRYPTO_PRIMITIVE_REQUIRE(XMemcmp(XByteArray_data(encrypted), expected, sizeof(expected)) == 0,
                               "AES-GCM NIST vector", "NIST SP 800-38D 向量不匹配");
     decrypted = XCryptographic_aeadDecrypt(
         key, xcryptographic_test_view(nonce, sizeof(nonce)), empty,
         XByteArrayView_create_bytearray(encrypted), 16);
     XCRYPTO_PRIMITIVE_REQUIRE(decrypted != NULL && XCRYPTO_PRIMITIVE_SIZE(decrypted) == sizeof(plainText) &&
-                                  memcmp(XByteArray_data(decrypted), plainText, sizeof(plainText)) == 0,
+                                  XMemcmp(XByteArray_data(decrypted), plainText, sizeof(plainText)) == 0,
                               "AES-GCM decrypt", "验签解密结果错误");
 
     ((uint8_t*)XByteArray_data(encrypted))[sizeof(expected) - 1] ^= 1u;
-    memset(unchanged, 0xa5, sizeof(unchanged));
+    XMemset(unchanged, 0xa5, sizeof(unchanged));
     result = XCryptographic_aeadDecryptInto(
         key, xcryptographic_test_view(nonce, sizeof(nonce)), empty,
         XByteArrayView_create_bytearray(encrypted), 16,
         (char*)unchanged, sizeof(unchanged));
     XCRYPTO_PRIMITIVE_REQUIRE(result.m_data == NULL &&
-                                  memcmp(unchanged, (const uint8_t[16]){
+                                  XMemcmp(unchanged, (const uint8_t[16]){
                                       0xa5, 0xa5, 0xa5, 0xa5, 0xa5, 0xa5, 0xa5, 0xa5,
                                       0xa5, 0xa5, 0xa5, 0xa5, 0xa5, 0xa5, 0xa5, 0xa5
                                   }, sizeof(unchanged)) == 0,
@@ -105,7 +106,7 @@ static bool XCryptographicPrimitive_test_aes_gcm_nonstandard_nonce(void)
         xcryptographic_test_view(NULL, 0),
         xcryptographic_test_view(plainText, sizeof(plainText)), 16);
     XCRYPTO_PRIMITIVE_REQUIRE(encrypted != NULL && XCRYPTO_PRIMITIVE_SIZE(encrypted) == sizeof(expected) &&
-                                  memcmp(XByteArray_data(encrypted), expected, sizeof(expected)) == 0,
+                                  XMemcmp(XByteArray_data(encrypted), expected, sizeof(expected)) == 0,
                               "AES-GCM nonstandard nonce", "非 12 字节 nonce 向量不匹配");
     XCryptographic_destroyKey(&key);
     XCRYPTO_PRIMITIVE_DELETE(encrypted);
@@ -142,7 +143,7 @@ static bool XCryptographicPrimitive_test_aes_gcm_key_sizes(void)
                                            xcryptographic_test_view(NULL, 0),
                                            xcryptographic_test_view(plainText, sizeof(plainText)), 16);
     XCRYPTO_PRIMITIVE_REQUIRE(encrypted != NULL && XCRYPTO_PRIMITIVE_SIZE(encrypted) == sizeof(expected192) &&
-                                  memcmp(XByteArray_data(encrypted), expected192, sizeof(expected192)) == 0,
+                                  XMemcmp(XByteArray_data(encrypted), expected192, sizeof(expected192)) == 0,
                               "AES-192-GCM vector", "AES-192-GCM 向量不匹配");
     XCRYPTO_PRIMITIVE_DELETE(encrypted);
     XCryptographic_destroyKey(&key);
@@ -155,7 +156,7 @@ static bool XCryptographicPrimitive_test_aes_gcm_key_sizes(void)
                                            xcryptographic_test_view(NULL, 0),
                                            xcryptographic_test_view(plainText, sizeof(plainText)), 16);
     XCRYPTO_PRIMITIVE_REQUIRE(encrypted != NULL && XCRYPTO_PRIMITIVE_SIZE(encrypted) == sizeof(expected256) &&
-                                  memcmp(XByteArray_data(encrypted), expected256, sizeof(expected256)) == 0,
+                                  XMemcmp(XByteArray_data(encrypted), expected256, sizeof(expected256)) == 0,
                               "AES-256-GCM vector", "AES-256-GCM 向量不匹配");
     XCRYPTO_PRIMITIVE_DELETE(encrypted);
     XCryptographic_destroyKey(&key);
@@ -233,7 +234,7 @@ static bool XCryptographicPrimitive_test_aria_camellia_aead(void)
             (char*)encrypted_buffer, sizeof(encrypted_buffer));
         XCRYPTO_PRIMITIVE_REQUIRE(encrypted.m_data != NULL &&
                                       encrypted.m_size == (int64_t)expected_size &&
-                                      memcmp(encrypted_buffer, expected[index], expected_size) == 0,
+                                      XMemcmp(encrypted_buffer, expected[index], expected_size) == 0,
                                   "ARIA/Camellia AEAD reference vector",
                                   "GCM/CCM 参考向量不匹配");
         decrypted = XCryptographic_aeadDecryptInto(
@@ -242,10 +243,10 @@ static bool XCryptographicPrimitive_test_aria_camellia_aead(void)
             encrypted, 16, (char*)decrypted_buffer, sizeof(decrypted_buffer));
         XCRYPTO_PRIMITIVE_REQUIRE(decrypted.m_data != NULL &&
                                       decrypted.m_size == (int64_t)plain_text_size &&
-                                      memcmp(decrypted_buffer, plain_text, plain_text_size) == 0,
+                                      XMemcmp(decrypted_buffer, plain_text, plain_text_size) == 0,
                                   "ARIA/Camellia AEAD decrypt", "认证解密结果不一致");
         encrypted_buffer[expected_size - 1u] ^= 1u;
-        memset(decrypted_buffer, 0xa5, sizeof(decrypted_buffer));
+        XMemset(decrypted_buffer, 0xa5, sizeof(decrypted_buffer));
         decrypted = XCryptographic_aeadDecryptInto(
             cryptographic_key, xcryptographic_test_view(nonce, nonce_size),
             xcryptographic_test_view(associated_data, associated_data_size),
@@ -328,7 +329,7 @@ static bool XCryptographicPrimitive_test_ecjpake(void)
                                   client_shared_view.m_size == 65 &&
                                   server_shared_view.m_size == 65,
                               "ECJPAKE shared point", "ECJPAKE 共享点导出失败");
-    XCRYPTO_PRIMITIVE_REQUIRE(memcmp(client_shared, server_shared, 65) == 0,
+    XCRYPTO_PRIMITIVE_REQUIRE(XMemcmp(client_shared, server_shared, 65) == 0,
                               "ECJPAKE shared point match", "相同密码未得到相同共享点");
 
     /* 使用不同密码再完整执行一次交换。 */
@@ -369,8 +370,8 @@ static bool XCryptographicPrimitive_test_ecjpake(void)
                                                  sizeof(wrong_shared)).m_data &&
             XCryptographic_ecjPakeWriteSharedKeyInto(wrong_server, (char *)wrong_server_shared,
                                                      sizeof(wrong_server_shared)).m_data &&
-            memcmp(wrong_shared, wrong_server_shared, 65) == 0 &&
-            memcmp(client_shared, wrong_shared, 65) != 0,
+            XMemcmp(wrong_shared, wrong_server_shared, 65) == 0 &&
+            XMemcmp(client_shared, wrong_shared, 65) != 0,
         "ECJPAKE password separation", "不同密码得到相同共享点");
 
     XCryptographic_ecjPakeDestroy(client);
@@ -410,7 +411,7 @@ static bool XCryptographicPrimitive_test_hkdf_sha256(void)
         xcryptographic_test_view(info, sizeof(info)), XCryptographicHash_Sha256, sizeof(output),
         (char*)output, sizeof(output));
     XCRYPTO_PRIMITIVE_REQUIRE(result.m_data != NULL && result.m_size == (int64_t)sizeof(expected) &&
-                                  memcmp(output, expected, sizeof(expected)) == 0,
+                                  XMemcmp(output, expected, sizeof(expected)) == 0,
                               "HKDF-SHA-256 RFC 5869 vector", "RFC 5869 测试向量不匹配");
     XCRYPTO_PRIMITIVE_PASS("HKDF-SHA-256 RFC 5869 vector");
     return true;
@@ -457,18 +458,18 @@ static bool XCryptographicPrimitive_test_aes_ccm(void)
         xcryptographic_test_view(associatedData, sizeof(associatedData)),
         xcryptographic_test_view(plainText, sizeof(plainText)), 8);
     XCRYPTO_PRIMITIVE_REQUIRE(encrypted != NULL && XCRYPTO_PRIMITIVE_SIZE(encrypted) == sizeof(expected) &&
-                                  memcmp(XByteArray_data(encrypted), expected, sizeof(expected)) == 0,
+                                  XMemcmp(XByteArray_data(encrypted), expected, sizeof(expected)) == 0,
                               "AES-CCM RFC 3610 vector", "RFC 3610 向量不匹配");
     decrypted = XCryptographic_aeadDecrypt(
         key, xcryptographic_test_view(nonce, sizeof(nonce)),
         xcryptographic_test_view(associatedData, sizeof(associatedData)),
         XByteArrayView_create_bytearray(encrypted), 8);
     XCRYPTO_PRIMITIVE_REQUIRE(decrypted != NULL && XCRYPTO_PRIMITIVE_SIZE(decrypted) == sizeof(plainText) &&
-                                  memcmp(XByteArray_data(decrypted), plainText, sizeof(plainText)) == 0,
+                                  XMemcmp(XByteArray_data(decrypted), plainText, sizeof(plainText)) == 0,
                               "AES-CCM decrypt", "验签解密结果错误");
 
     ((uint8_t*)XByteArray_data(encrypted))[sizeof(expected) - 1] ^= 1u;
-    memset(unchanged, 0xa5, sizeof(unchanged));
+    XMemset(unchanged, 0xa5, sizeof(unchanged));
     result = XCryptographic_aeadDecryptInto(
         key, xcryptographic_test_view(nonce, sizeof(nonce)),
         xcryptographic_test_view(associatedData, sizeof(associatedData)),
@@ -553,16 +554,16 @@ static bool XCryptographicPrimitive_test_chacha20_poly1305(void)
                                            xcryptographic_test_view(associatedData, sizeof(associatedData)),
                                            xcryptographic_test_view(plainText, sizeof(plainText)), 16);
     XCRYPTO_PRIMITIVE_REQUIRE(encrypted != NULL && XCRYPTO_PRIMITIVE_SIZE(encrypted) == sizeof(expected) &&
-                                  memcmp(XByteArray_data(encrypted), expected, sizeof(expected)) == 0,
+                                  XMemcmp(XByteArray_data(encrypted), expected, sizeof(expected)) == 0,
                               "ChaCha20-Poly1305 RFC 8439 vector", "RFC 8439 向量不匹配");
     decrypted = XCryptographic_aeadDecrypt(key, xcryptographic_test_view(nonce, sizeof(nonce)),
                                            xcryptographic_test_view(associatedData, sizeof(associatedData)),
                                            XByteArrayView_create_bytearray(encrypted), 16);
     XCRYPTO_PRIMITIVE_REQUIRE(decrypted != NULL && XCRYPTO_PRIMITIVE_SIZE(decrypted) == sizeof(plainText) &&
-                                  memcmp(XByteArray_data(decrypted), plainText, sizeof(plainText)) == 0,
+                                  XMemcmp(XByteArray_data(decrypted), plainText, sizeof(plainText)) == 0,
                               "ChaCha20-Poly1305 decrypt", "ChaCha20-Poly1305 解密错误");
     ((uint8_t*)XByteArray_data(encrypted))[sizeof(expected) - 1] ^= 1u;
-    memset(unchanged, 0xa5, sizeof(unchanged));
+    XMemset(unchanged, 0xa5, sizeof(unchanged));
     result = XCryptographic_aeadDecryptInto(
         key, xcryptographic_test_view(nonce, sizeof(nonce)),
         xcryptographic_test_view(associatedData, sizeof(associatedData)),
@@ -590,7 +591,7 @@ static bool XCryptographicPrimitive_test_ripemd160(void)
     XByteArrayView result = XCryptographicHash_hashInto(
         (char*)output, sizeof(output), "abc", 3, XCryptographicHash_Ripemd160);
     XCRYPTO_PRIMITIVE_REQUIRE(result.m_data != NULL && result.m_size == (int64_t)sizeof(expected) &&
-                                  memcmp(output, expected, sizeof(expected)) == 0,
+                                  XMemcmp(output, expected, sizeof(expected)) == 0,
                               "RIPEMD-160 abc vector", "RIPEMD-160 测试向量不匹配");
     XCRYPTO_PRIMITIVE_PASS("RIPEMD-160 abc vector");
     return true;
@@ -616,7 +617,7 @@ static bool XCryptographicPrimitive_test_aes_cmac(void)
         xcryptographic_test_view(message, sizeof(message)),
         (char*)output, sizeof(output));
     XCRYPTO_PRIMITIVE_REQUIRE(result.m_data != NULL && result.m_size == (int64_t)sizeof(expected) &&
-                                  memcmp(output, expected, sizeof(expected)) == 0,
+                                  XMemcmp(output, expected, sizeof(expected)) == 0,
                               "AES-CMAC RFC 4493 vector", "AES-CMAC 测试向量不匹配");
     XCRYPTO_PRIMITIVE_PASS("AES-CMAC RFC 4493 vector");
     return true;
@@ -673,7 +674,7 @@ static bool XCryptographicPrimitive_test_aes_ecb_cbc(void)
         &operation, (char*)output, sizeof(output), xcryptographic_test_view(plainText, sizeof(plainText)));
     XCRYPTO_PRIMITIVE_REQUIRE(result.m_data && result.m_size == (int64_t)sizeof(output) &&
                               XCryptographic_blockCipherFinishInto(&operation, NULL, 0).m_data &&
-                              memcmp(output, ecbExpected, sizeof(output)) == 0,
+                              XMemcmp(output, ecbExpected, sizeof(output)) == 0,
                               "AES-ECB NIST vector", "ECB 加密向量不匹配");
     XCRYPTO_PRIMITIVE_REQUIRE(XCryptographic_blockCipherSetup(&operation, XCryptographic_BlockCipherAlgorithm_Aes, xcryptographic_test_view(keyBytes, sizeof(keyBytes)),
                                   XCryptographic_BlockCipherMode_EcbNoPadding, false),
@@ -682,7 +683,7 @@ static bool XCryptographicPrimitive_test_aes_ecb_cbc(void)
         &operation, (char*)output, sizeof(output), xcryptographic_test_view(ecbExpected, sizeof(ecbExpected)));
     XCRYPTO_PRIMITIVE_REQUIRE(result.m_data && result.m_size == (int64_t)sizeof(output) &&
                               XCryptographic_blockCipherFinishInto(&operation, NULL, 0).m_data &&
-                              memcmp(output, plainText, sizeof(output)) == 0,
+                              XMemcmp(output, plainText, sizeof(output)) == 0,
                               "AES-ECB decrypt", "ECB 解密向量不匹配");
     XCRYPTO_PRIMITIVE_REQUIRE(XCryptographic_blockCipherSetup(&operation, XCryptographic_BlockCipherAlgorithm_Aes, xcryptographic_test_view(keyBytes, sizeof(keyBytes)),
                                   XCryptographic_BlockCipherMode_CbcNoPadding, true) &&
@@ -697,7 +698,7 @@ static bool XCryptographicPrimitive_test_aes_ecb_cbc(void)
         xcryptographic_test_view(plainText + 21, sizeof(plainText) - 21));
     XCRYPTO_PRIMITIVE_REQUIRE(result.m_data && result.m_size == 48 &&
                               XCryptographic_blockCipherFinishInto(&operation, NULL, 0).m_data &&
-                              memcmp(output, cbcExpected, sizeof(output)) == 0,
+                              XMemcmp(output, cbcExpected, sizeof(output)) == 0,
                               "AES-CBC NIST vector", "CBC 加密向量不匹配");
     XCRYPTO_PRIMITIVE_REQUIRE(XCryptographic_blockCipherSetup(&operation, XCryptographic_BlockCipherAlgorithm_Aes, xcryptographic_test_view(keyBytes, sizeof(keyBytes)),
                                   XCryptographic_BlockCipherMode_CbcNoPadding, false) &&
@@ -707,7 +708,7 @@ static bool XCryptographicPrimitive_test_aes_ecb_cbc(void)
         &operation, (char*)output, sizeof(output), xcryptographic_test_view(cbcExpected, sizeof(cbcExpected)));
     XCRYPTO_PRIMITIVE_REQUIRE(result.m_data && result.m_size == (int64_t)sizeof(output) &&
                               XCryptographic_blockCipherFinishInto(&operation, NULL, 0).m_data &&
-                              memcmp(output, plainText, sizeof(output)) == 0,
+                              XMemcmp(output, plainText, sizeof(output)) == 0,
                               "AES-CBC decrypt", "CBC 解密向量不匹配");
     XCRYPTO_PRIMITIVE_PASS("AES-ECB/CBC NIST SP 800-38A vectors");
     return true;
@@ -773,7 +774,7 @@ static bool XCryptographicPrimitive_test_aes_xts(void)
     result = XCryptographic_blockCipherFinishInto(&operation, (char*)output + 16,
         sizeof(output) - 16);
     XCRYPTO_PRIMITIVE_REQUIRE(result.m_data && result.m_size == 16 &&
-        memcmp(output, p1619_cipher, sizeof(p1619_cipher)) == 0,
+        XMemcmp(output, p1619_cipher, sizeof(p1619_cipher)) == 0,
         "AES-XTS IEEE P1619 vector", "AES-XTS 整块向量不匹配");
 
     XCRYPTO_PRIMITIVE_REQUIRE(
@@ -794,7 +795,7 @@ static bool XCryptographicPrimitive_test_aes_xts(void)
     result = XCryptographic_blockCipherFinishInto(&operation, (char*)output,
         sizeof(output));
     XCRYPTO_PRIMITIVE_REQUIRE(result.m_data && result.m_size == 17 &&
-        memcmp(output, partial_cipher, sizeof(partial_cipher)) == 0,
+        XMemcmp(output, partial_cipher, sizeof(partial_cipher)) == 0,
         "AES-XTS ciphertext stealing vector", "AES-XTS 窃取向量不匹配");
 
     XCRYPTO_PRIMITIVE_REQUIRE(
@@ -811,7 +812,7 @@ static bool XCryptographicPrimitive_test_aes_xts(void)
     result = XCryptographic_blockCipherFinishInto(&operation, (char*)output,
         sizeof(output));
     XCRYPTO_PRIMITIVE_REQUIRE(result.m_data && result.m_size == 17 &&
-        memcmp(output, partial_plain, sizeof(partial_plain)) == 0,
+        XMemcmp(output, partial_plain, sizeof(partial_plain)) == 0,
         "AES-XTS decrypt vector", "AES-XTS 窃取解密结果不匹配");
     XCRYPTO_PRIMITIVE_PASS("AES-XTS IEEE P1619 and ciphertext stealing vectors");
     return true;
@@ -866,7 +867,7 @@ static bool XCryptographicPrimitive_test_aes_key_wrap(void)
             xcryptographic_test_view(kw_plain_text, sizeof(kw_plain_text)),
             (char *) wrapped, sizeof(wrapped), &output_size) &&
         output_size == sizeof(kw_expected) &&
-        memcmp(wrapped, kw_expected, sizeof(kw_expected)) == 0,
+        XMemcmp(wrapped, kw_expected, sizeof(kw_expected)) == 0,
         "AES-KW RFC 3394 vector", "AES-KW 封装向量不匹配");
     XCRYPTO_PRIMITIVE_REQUIRE(
         XCryptographic_aesKeyUnwrapInto(
@@ -875,7 +876,7 @@ static bool XCryptographicPrimitive_test_aes_key_wrap(void)
             xcryptographic_test_view(kw_expected, sizeof(kw_expected)),
             (char *) unwrapped, sizeof(unwrapped), &output_size) &&
         output_size == sizeof(kw_plain_text) &&
-        memcmp(unwrapped, kw_plain_text, sizeof(kw_plain_text)) == 0,
+        XMemcmp(unwrapped, kw_plain_text, sizeof(kw_plain_text)) == 0,
         "AES-KW RFC 3394 unwrap", "AES-KW 解封结果不匹配");
 
     XCRYPTO_PRIMITIVE_REQUIRE(
@@ -885,7 +886,7 @@ static bool XCryptographicPrimitive_test_aes_key_wrap(void)
             xcryptographic_test_view(kwp_plain_text, sizeof(kwp_plain_text)),
             (char *) wrapped, sizeof(wrapped), &output_size) &&
         output_size == sizeof(kwp_expected) &&
-        memcmp(wrapped, kwp_expected, sizeof(kwp_expected)) == 0,
+        XMemcmp(wrapped, kwp_expected, sizeof(kwp_expected)) == 0,
         "AES-KWP RFC 5649 vector", "AES-KWP 封装向量不匹配");
     XCRYPTO_PRIMITIVE_REQUIRE(
         XCryptographic_aesKeyUnwrapInto(
@@ -894,7 +895,7 @@ static bool XCryptographicPrimitive_test_aes_key_wrap(void)
             xcryptographic_test_view(kwp_expected, sizeof(kwp_expected)),
             (char *) unwrapped, sizeof(unwrapped), &output_size) &&
         output_size == sizeof(kwp_plain_text) &&
-        memcmp(unwrapped, kwp_plain_text, sizeof(kwp_plain_text)) == 0,
+        XMemcmp(unwrapped, kwp_plain_text, sizeof(kwp_plain_text)) == 0,
         "AES-KWP RFC 5649 unwrap", "AES-KWP 解封结果不匹配");
 
     XCRYPTO_PRIMITIVE_REQUIRE(
@@ -904,7 +905,7 @@ static bool XCryptographicPrimitive_test_aes_key_wrap(void)
             xcryptographic_test_view(kwp_short_plain_text, sizeof(kwp_short_plain_text)),
             (char *) wrapped, sizeof(wrapped), &output_size) &&
         output_size == sizeof(kwp_short_expected) &&
-        memcmp(wrapped, kwp_short_expected, sizeof(kwp_short_expected)) == 0,
+        XMemcmp(wrapped, kwp_short_expected, sizeof(kwp_short_expected)) == 0,
         "AES-KWP RFC 5649 single-block vector", "AES-KWP 单块封装向量不匹配");
     XCRYPTO_PRIMITIVE_REQUIRE(
         XCryptographic_aesKeyUnwrapInto(
@@ -913,12 +914,12 @@ static bool XCryptographicPrimitive_test_aes_key_wrap(void)
             xcryptographic_test_view(kwp_short_expected, sizeof(kwp_short_expected)),
             (char *) unwrapped, sizeof(unwrapped), &output_size) &&
         output_size == sizeof(kwp_short_plain_text) &&
-        memcmp(unwrapped, kwp_short_plain_text, sizeof(kwp_short_plain_text)) == 0,
+        XMemcmp(unwrapped, kwp_short_plain_text, sizeof(kwp_short_plain_text)) == 0,
         "AES-KWP RFC 5649 single-block unwrap", "AES-KWP 单块解封结果不匹配");
 
-    memcpy(wrapped, kwp_expected, sizeof(kwp_expected));
+    XMemcpy(wrapped, kwp_expected, sizeof(kwp_expected));
     wrapped[0] ^= 0x01;
-    memset(unwrapped, 0xa5, sizeof(unwrapped));
+    XMemset(unwrapped, 0xa5, sizeof(unwrapped));
     XCRYPTO_PRIMITIVE_REQUIRE(
         !XCryptographic_aesKeyUnwrapInto(
             XCryptographic_KeyWrapMode_Kwp,
@@ -995,7 +996,7 @@ static bool XCryptographicPrimitive_test_aes_cfb_ofb(void)
             xcryptographic_test_view(plainText + 23, sizeof(plainText) - 23));
         XCRYPTO_PRIMITIVE_REQUIRE(result.m_data && result.m_size == 41 &&
                                   XCryptographic_blockCipherFinishInto(&operation, NULL, 0).m_data &&
-                                  memcmp(output, expected[index], sizeof(output)) == 0,
+                                  XMemcmp(output, expected[index], sizeof(output)) == 0,
                                   "AES-CFB/OFB NIST vector", "流密码模式加密向量不匹配");
         XCRYPTO_PRIMITIVE_REQUIRE(XCryptographic_blockCipherSetup(&operation, XCryptographic_BlockCipherAlgorithm_Aes, xcryptographic_test_view(keyBytes, sizeof(keyBytes)),
                                       modes[index], false) &&
@@ -1007,7 +1008,7 @@ static bool XCryptographicPrimitive_test_aes_cfb_ofb(void)
             xcryptographic_test_view(expected[index], sizeof(output)));
         XCRYPTO_PRIMITIVE_REQUIRE(result.m_data && result.m_size == (int64_t)sizeof(output) &&
                                   XCryptographic_blockCipherFinishInto(&operation, NULL, 0).m_data &&
-                                  memcmp(output, plainText, sizeof(output)) == 0,
+                                  XMemcmp(output, plainText, sizeof(output)) == 0,
                                   "AES-CFB/OFB decrypt", "流密码模式解密向量不匹配");
     }
     XCRYPTO_PRIMITIVE_PASS("AES-CFB/OFB NIST SP 800-38A vectors");
@@ -1078,7 +1079,7 @@ static bool XCryptographicPrimitive_test_aes_cbc_pkcs7(void)
                               "AES-CBC-PKCS7 streaming", "第二段输出长度错误");
     result = XCryptographic_blockCipherFinishInto(&operation, (char*)output + 16, sizeof(output) - 16);
     XCRYPTO_PRIMITIVE_REQUIRE(result.m_data && result.m_size == 16 &&
-                              memcmp(output, expected21, sizeof(expected21)) == 0,
+                              XMemcmp(output, expected21, sizeof(expected21)) == 0,
                               "AES-CBC-PKCS7 NIST vector", "CBC-PKCS7 加密向量不匹配");
 
     XCRYPTO_PRIMITIVE_REQUIRE(XCryptographic_blockCipherSetup(&operation, XCryptographic_BlockCipherAlgorithm_Aes, xcryptographic_test_view(keyBytes, sizeof(keyBytes)),
@@ -1092,7 +1093,7 @@ static bool XCryptographicPrimitive_test_aes_cbc_pkcs7(void)
                               "AES-CBC-PKCS7 decrypt update", "CBC-PKCS7 解密更新失败");
     result = XCryptographic_blockCipherFinishInto(&operation, (char*)output + 16, sizeof(output) - 16);
     XCRYPTO_PRIMITIVE_REQUIRE(result.m_data && result.m_size == 5 &&
-                              memcmp(output, plainText21, sizeof(plainText21)) == 0,
+                              XMemcmp(output, plainText21, sizeof(plainText21)) == 0,
                               "AES-CBC-PKCS7 decrypt", "CBC-PKCS7 解密向量不匹配");
 
     /* 64 字节整块明文：PKCS7 仍补一整块，输出 80 字节。 */
@@ -1107,7 +1108,7 @@ static bool XCryptographicPrimitive_test_aes_cbc_pkcs7(void)
                               "AES-CBC-PKCS7 full-block update", "CBC-PKCS7 整块更新失败");
     result = XCryptographic_blockCipherFinishInto(&operation, (char*)output + 64, sizeof(output) - 64);
     XCRYPTO_PRIMITIVE_REQUIRE(result.m_data && result.m_size == 16 &&
-                              memcmp(output, expected80, sizeof(expected80)) == 0,
+                              XMemcmp(output, expected80, sizeof(expected80)) == 0,
                               "AES-CBC-PKCS7 full-block vector", "CBC-PKCS7 整块加密向量不匹配");
 
     XCRYPTO_PRIMITIVE_REQUIRE(XCryptographic_blockCipherSetup(&operation, XCryptographic_BlockCipherAlgorithm_Aes, xcryptographic_test_view(keyBytes, sizeof(keyBytes)),
@@ -1121,13 +1122,13 @@ static bool XCryptographicPrimitive_test_aes_cbc_pkcs7(void)
                               "AES-CBC-PKCS7 full-block decrypt update", "CBC-PKCS7 整块解密更新失败");
     result = XCryptographic_blockCipherFinishInto(&operation, (char*)output + 64, sizeof(output) - 64);
     XCRYPTO_PRIMITIVE_REQUIRE(result.m_data && result.m_size == 0 &&
-                              memcmp(output, plainText64, sizeof(plainText64)) == 0,
+                              XMemcmp(output, plainText64, sizeof(plainText64)) == 0,
                               "AES-CBC-PKCS7 full-block decrypt", "CBC-PKCS7 整块解密向量不匹配");
 
     /* 填充校验：篡改最后一个填充字节应被拒绝。 */
     {
         uint8_t bad[sizeof(expected21)];
-        memcpy(bad, expected21, sizeof(bad));
+        XMemcpy(bad, expected21, sizeof(bad));
         bad[31] ^= 1u;
         XCRYPTO_PRIMITIVE_REQUIRE(XCryptographic_blockCipherSetup(&operation, XCryptographic_BlockCipherAlgorithm_Aes, xcryptographic_test_view(keyBytes, sizeof(keyBytes)),
                                       XCryptographic_BlockCipherMode_CbcPkcs7, false) &&
@@ -1265,7 +1266,7 @@ static bool XCryptographicPrimitive_test_aria_block_cipher(void)
             &operation, (char*)output, sizeof(output), xcryptographic_test_view(ecbPt, sizeof(ecbPt)));
         XCRYPTO_PRIMITIVE_REQUIRE(result.m_data && result.m_size == 16 &&
                                   XCryptographic_blockCipherFinishInto(&operation, NULL, 0).m_data &&
-                                  memcmp(output, ecbCt[keyLen], 16) == 0,
+                                  XMemcmp(output, ecbCt[keyLen], 16) == 0,
                                   "ARIA-ECB RFC 5794 vector", "ARIA-ECB 加密向量不匹配");
         XCRYPTO_PRIMITIVE_REQUIRE(XCryptographic_blockCipherSetup(
                                       &operation,
@@ -1278,7 +1279,7 @@ static bool XCryptographicPrimitive_test_aria_block_cipher(void)
             &operation, (char*)output, sizeof(output), xcryptographic_test_view(ecbCt[keyLen], 16));
         XCRYPTO_PRIMITIVE_REQUIRE(result.m_data && result.m_size == 16 &&
                                   XCryptographic_blockCipherFinishInto(&operation, NULL, 0).m_data &&
-                                  memcmp(output, ecbPt, sizeof(ecbPt)) == 0,
+                                  XMemcmp(output, ecbPt, sizeof(ecbPt)) == 0,
                                   "ARIA-ECB decrypt", "ARIA-ECB 解密向量不匹配");
     }
 
@@ -1312,7 +1313,7 @@ static bool XCryptographicPrimitive_test_aria_block_cipher(void)
                 xcryptographic_test_view(modePt + 17, sizeof(modePt) - 17));
             XCRYPTO_PRIMITIVE_REQUIRE(result.m_data && result.m_size == (int64_t)secondLen &&
                                       XCryptographic_blockCipherFinishInto(&operation, NULL, 0).m_data &&
-                                      memcmp(output, expected[index], sizeof(modePt)) == 0,
+                                      XMemcmp(output, expected[index], sizeof(modePt)) == 0,
                                       "ARIA-CBC/CFB vector", "ARIA 分组模式向量不匹配");
             XCRYPTO_PRIMITIVE_REQUIRE(XCryptographic_blockCipherSetup(
                                           &operation,
@@ -1327,7 +1328,7 @@ static bool XCryptographicPrimitive_test_aria_block_cipher(void)
                 xcryptographic_test_view(expected[index], sizeof(modePt)));
             XCRYPTO_PRIMITIVE_REQUIRE(result.m_data && result.m_size == (int64_t)sizeof(modePt) &&
                                       XCryptographic_blockCipherFinishInto(&operation, NULL, 0).m_data &&
-                                      memcmp(output, modePt, sizeof(modePt)) == 0,
+                                      XMemcmp(output, modePt, sizeof(modePt)) == 0,
                                       "ARIA-CBC/CFB decrypt", "ARIA 分组模式解密向量不匹配");
         }
     }
@@ -1473,7 +1474,7 @@ static bool XCryptographicPrimitive_test_camellia_block_cipher(void)
                 &operation, (char*)output, sizeof(output), xcryptographic_test_view(ecbPt[i], 16));
             XCRYPTO_PRIMITIVE_REQUIRE(result.m_data && result.m_size == 16 &&
                                       XCryptographic_blockCipherFinishInto(&operation, NULL, 0).m_data &&
-                                      memcmp(output, ecbCt[keyLen][i], 16) == 0,
+                                      XMemcmp(output, ecbCt[keyLen][i], 16) == 0,
                                       "Camellia-ECB vector", "Camellia-ECB 加密向量不匹配");
             XCRYPTO_PRIMITIVE_REQUIRE(XCryptographic_blockCipherSetup(
                                           &operation,
@@ -1486,7 +1487,7 @@ static bool XCryptographicPrimitive_test_camellia_block_cipher(void)
                 &operation, (char*)output, sizeof(output), xcryptographic_test_view(ecbCt[keyLen][i], 16));
             XCRYPTO_PRIMITIVE_REQUIRE(result.m_data && result.m_size == 16 &&
                                       XCryptographic_blockCipherFinishInto(&operation, NULL, 0).m_data &&
-                                      memcmp(output, ecbPt[i], 16) == 0,
+                                      XMemcmp(output, ecbPt[i], 16) == 0,
                                       "Camellia-ECB decrypt", "Camellia-ECB 解密向量不匹配");
         }
     }
@@ -1506,20 +1507,20 @@ static bool XCryptographicPrimitive_test_camellia_block_cipher(void)
             &operation, (char*)output, sizeof(output),
             xcryptographic_test_view(cbcPt[0], sizeof(cbcPt[0])));
         XCRYPTO_PRIMITIVE_REQUIRE(result.m_data && result.m_size == 16 &&
-                                  memcmp(output, cbcCt[keyLen][0], 16) == 0,
+                                  XMemcmp(output, cbcCt[keyLen][0], 16) == 0,
                                   "Camellia-CBC block1", "Camellia-CBC 第 1 块不匹配");
         result = XCryptographic_blockCipherUpdateInto(
             &operation, (char*)output + 16, sizeof(output) - 16,
             xcryptographic_test_view(cbcPt[1], sizeof(cbcPt[1])));
         XCRYPTO_PRIMITIVE_REQUIRE(result.m_data && result.m_size == 16 &&
-                                  memcmp(output + 16, cbcCt[keyLen][1], 16) == 0,
+                                  XMemcmp(output + 16, cbcCt[keyLen][1], 16) == 0,
                                   "Camellia-CBC block2", "Camellia-CBC 第 2 块不匹配");
         result = XCryptographic_blockCipherUpdateInto(
             &operation, (char*)output + 32, sizeof(output) - 32,
             xcryptographic_test_view(cbcPt[2], sizeof(cbcPt[2])));
         XCRYPTO_PRIMITIVE_REQUIRE(result.m_data && result.m_size == 16 &&
                                   XCryptographic_blockCipherFinishInto(&operation, NULL, 0).m_data &&
-                                  memcmp(output, cbcCt[keyLen], sizeof(cbcPt)) == 0,
+                                  XMemcmp(output, cbcCt[keyLen], sizeof(cbcPt)) == 0,
                                   "Camellia-CBC vector", "Camellia-CBC 加密向量不匹配");
         XCRYPTO_PRIMITIVE_REQUIRE(XCryptographic_blockCipherSetup(
                                       &operation,
@@ -1535,7 +1536,7 @@ static bool XCryptographicPrimitive_test_camellia_block_cipher(void)
             xcryptographic_test_view(cbcCt[keyLen][0], sizeof(cbcPt)));
         XCRYPTO_PRIMITIVE_REQUIRE(result.m_data && result.m_size == (int64_t)sizeof(cbcPt) &&
                                   XCryptographic_blockCipherFinishInto(&operation, NULL, 0).m_data &&
-                                  memcmp(output, cbcPt, sizeof(cbcPt)) == 0,
+                                  XMemcmp(output, cbcPt, sizeof(cbcPt)) == 0,
                                   "Camellia-CBC decrypt", "Camellia-CBC 解密向量不匹配");
     }
     for (keyLen = 0; keyLen < 3; ++keyLen) {
@@ -1546,9 +1547,9 @@ static bool XCryptographicPrimitive_test_camellia_block_cipher(void)
         };
         const uint8_t* expected[] = { cfbCt[keyLen], ofbCt[keyLen] };
         uint8_t camPt[48];
-        memcpy(camPt, cbcPt[0], 16);
-        memcpy(camPt + 16, cbcPt[1], 16);
-        memcpy(camPt + 32, cbcPt[2], 16);
+        XMemcpy(camPt, cbcPt[0], 16);
+        XMemcpy(camPt + 16, cbcPt[1], 16);
+        XMemcpy(camPt + 32, cbcPt[2], 16);
         for (index_slot = 0; index_slot < 2; ++index_slot) {
             size_t firstLen = 17u;
             size_t secondLen = 31u;
@@ -1569,7 +1570,7 @@ static bool XCryptographicPrimitive_test_camellia_block_cipher(void)
                 xcryptographic_test_view(camPt + 17, 31));
             XCRYPTO_PRIMITIVE_REQUIRE(result.m_data && result.m_size == (int64_t)secondLen &&
                                       XCryptographic_blockCipherFinishInto(&operation, NULL, 0).m_data &&
-                                      memcmp(output, expected[index_slot], sizeof(camPt)) == 0,
+                                      XMemcmp(output, expected[index_slot], sizeof(camPt)) == 0,
                                       "Camellia-CFB/OFB vector", "Camellia CFB/OFB 向量不匹配");
             XCRYPTO_PRIMITIVE_REQUIRE(XCryptographic_blockCipherSetup(
                                           &operation,
@@ -1584,7 +1585,7 @@ static bool XCryptographicPrimitive_test_camellia_block_cipher(void)
                 xcryptographic_test_view(expected[index_slot], sizeof(camPt)));
             XCRYPTO_PRIMITIVE_REQUIRE(result.m_data && result.m_size == (int64_t)sizeof(camPt) &&
                                       XCryptographic_blockCipherFinishInto(&operation, NULL, 0).m_data &&
-                                      memcmp(output, camPt, sizeof(camPt)) == 0,
+                                      XMemcmp(output, camPt, sizeof(camPt)) == 0,
                                       "Camellia-CFB/OFB decrypt", "Camellia CFB/OFB 解密向量不匹配");
         }
     }
@@ -1638,7 +1639,7 @@ static bool XCryptographicPrimitive_test_aes_ccm_star_no_tag(void)
         &operation, (char*)output + 17, sizeof(output) - 17,
         xcryptographic_test_view(plainText + 17, sizeof(plainText) - 17));
     XCRYPTO_PRIMITIVE_REQUIRE(result.m_data && result.m_size == 47 &&
-                              memcmp(output, expected, sizeof(expected)) == 0,
+                              XMemcmp(output, expected, sizeof(expected)) == 0,
                               "AES-CCM*-no-tag vector", "CCM*-无标签加密向量不匹配");
     XCryptographic_aesCcmStarNoTagAbort(&operation);
     XCRYPTO_PRIMITIVE_PASS("AES-CCM*-no-tag keystream vector (AES-128)");
@@ -1679,7 +1680,7 @@ static bool XCryptographicPrimitive_test_chacha20(void)
         &operation, (char*)output + 17, sizeof(output) - 17,
         xcryptographic_test_view(plainText + 17, sizeof(plainText) - 17));
     XCRYPTO_PRIMITIVE_REQUIRE(result.m_data && result.m_size == 79 &&
-                              memcmp(output, expected, sizeof(output)) == 0,
+                              XMemcmp(output, expected, sizeof(output)) == 0,
                               "ChaCha20 RFC 7539 vector", "ChaCha20 测试向量不匹配");
     XCryptographic_chacha20Abort(&operation);
 
@@ -1696,7 +1697,7 @@ static bool XCryptographicPrimitive_test_chacha20(void)
         &operation, (char*)output + 64, sizeof(output) - 64,
         xcryptographic_test_view(plainText + 64, sizeof(plainText) - 64));
     XCRYPTO_PRIMITIVE_REQUIRE(result.m_data && result.m_size == 32 &&
-                              memcmp(output, expected, sizeof(output)) == 0,
+                              XMemcmp(output, expected, sizeof(output)) == 0,
                               "ChaCha20 boundary split", "跨 64 字节边界向量不匹配");
     XCryptographic_chacha20Abort(&operation);
     XCRYPTO_PRIMITIVE_PASS("ChaCha20 RFC 7539 vector");
@@ -1717,7 +1718,7 @@ static bool XCryptographicPrimitive_test_pbkdf2_hmac_sha256(void)
         xcryptographic_test_view((const uint8_t*)"salt", 4), 1, XCryptographicHash_Sha256,
         sizeof(output), (char*)output, sizeof(output));
     XCRYPTO_PRIMITIVE_REQUIRE(result.m_data != NULL && result.m_size == (int64_t)sizeof(expected) &&
-                                  memcmp(output, expected, sizeof(expected)) == 0,
+                                  XMemcmp(output, expected, sizeof(expected)) == 0,
                               "PBKDF2-HMAC-SHA-256 vector", "PBKDF2-HMAC-SHA-256 测试向量不匹配");
     {
         static const uint8_t sha512_expected[64] = {
@@ -1737,7 +1738,7 @@ static bool XCryptographicPrimitive_test_pbkdf2_hmac_sha256(void)
             XCryptographicHash_Sha512, sizeof(sha512_output),
             (char *) sha512_output, sizeof(sha512_output));
         XCRYPTO_PRIMITIVE_REQUIRE(result.m_data != NULL &&
-                                  memcmp(sha512_output, sha512_expected,
+                                  XMemcmp(sha512_output, sha512_expected,
                                          sizeof(sha512_expected)) == 0,
                                   "PBKDF2-HMAC-SHA-512 vector", "PBKDF2-HMAC-SHA-512 测试向量不匹配");
     }
@@ -1778,7 +1779,7 @@ static bool XCryptographicPrimitive_test_shake(void)
         "SHAKE128 empty update", "空输入更新失败");
     result = XCryptographic_xofOutputInto(&operation, (char*)output, sizeof(output), 32);
     XCRYPTO_PRIMITIVE_REQUIRE(result.m_data != NULL && result.m_size == 32 &&
-                                  memcmp(output, emptyExpected128, sizeof(emptyExpected128)) == 0,
+                                  XMemcmp(output, emptyExpected128, sizeof(emptyExpected128)) == 0,
                               "SHAKE128 empty vector", "SHAKE-128 空输入向量不匹配");
     XCryptographic_xofAbort(&operation);
 
@@ -1790,7 +1791,7 @@ static bool XCryptographicPrimitive_test_shake(void)
         "SHAKE128 abc update", "SHAKE-128 输入失败");
     result = XCryptographic_xofOutputInto(&operation, (char*)output, sizeof(output), 32);
     XCRYPTO_PRIMITIVE_REQUIRE(result.m_data != NULL && result.m_size == 32 &&
-                                  memcmp(output, abcExpected128, sizeof(abcExpected128)) == 0,
+                                  XMemcmp(output, abcExpected128, sizeof(abcExpected128)) == 0,
                               "SHAKE128 abc vector", "SHAKE-128 abc 向量不匹配");
     XCryptographic_xofAbort(&operation);
 
@@ -1802,7 +1803,7 @@ static bool XCryptographicPrimitive_test_shake(void)
         "SHAKE256 abc update", "SHAKE-256 输入失败");
     result = XCryptographic_xofOutputInto(&operation, (char*)output, sizeof(output), 32);
     XCRYPTO_PRIMITIVE_REQUIRE(result.m_data != NULL && result.m_size == 32 &&
-                                  memcmp(output, abcExpected256, sizeof(abcExpected256)) == 0,
+                                  XMemcmp(output, abcExpected256, sizeof(abcExpected256)) == 0,
                               "SHAKE256 abc vector", "SHAKE-256 abc 向量不匹配");
     XCryptographic_xofAbort(&operation);
 
@@ -1830,7 +1831,7 @@ static bool XCryptographicPrimitive_test_shake(void)
                                   "SHAKE128 split first", "分段输出第一段失败");
         result = XCryptographic_xofOutputInto(&operation, (char*)output + 40, sizeof(output) - 40, 24);
         XCRYPTO_PRIMITIVE_REQUIRE(result.m_data != NULL && result.m_size == 24 &&
-                                      memcmp(output, expected, sizeof(expected)) == 0,
+                                      XMemcmp(output, expected, sizeof(expected)) == 0,
                                   "SHAKE128 split vector", "SHAKE-128 分段输出向量不匹配");
         XCryptographic_xofAbort(&operation);
     }
@@ -1912,7 +1913,7 @@ static bool XCryptographicPrimitive_test_kdf_batch(void)
         xcryptographic_test_view(ikm, sizeof(ikm)), XCryptographicHash_Sha256,
         (char*)prk, sizeof(prk));
     XCRYPTO_PRIMITIVE_REQUIRE(result.m_data != NULL && result.m_size == 32 &&
-                                  memcmp(prk, expectedPrk, sizeof(expectedPrk)) == 0,
+                                  XMemcmp(prk, expectedPrk, sizeof(expectedPrk)) == 0,
                               "HKDF-extract SHA-256 RFC 5869 PRK", "HKDF 提取阶段向量不匹配");
 
     result = XCryptographic_hkdfExpandInto(
@@ -1920,7 +1921,7 @@ static bool XCryptographicPrimitive_test_kdf_batch(void)
         xcryptographic_test_view(info, sizeof(info)), XCryptographicHash_Sha256, sizeof(okm),
         (char*)okm, sizeof(okm));
     XCRYPTO_PRIMITIVE_REQUIRE(result.m_data != NULL && result.m_size == (int64_t)sizeof(okm) &&
-                                  memcmp(okm, expectedOkM, sizeof(expectedOkM)) == 0,
+                                  XMemcmp(okm, expectedOkM, sizeof(expectedOkM)) == 0,
                               "HKDF-expand SHA-256 RFC 5869 OKM", "HKDF 展开阶段向量不匹配");
 
     result = XCryptographic_tls12PrfInto(
@@ -1929,7 +1930,7 @@ static bool XCryptographicPrimitive_test_kdf_batch(void)
         xcryptographic_test_view((const uint8_t*)"seed", 4), XCryptographicHash_Sha256,
         sizeof(tls12), (char*)tls12, sizeof(tls12));
     XCRYPTO_PRIMITIVE_REQUIRE(result.m_data != NULL && result.m_size == 48 &&
-                                  memcmp(tls12, expectedTls12Prf, sizeof(expectedTls12Prf)) == 0,
+                                  XMemcmp(tls12, expectedTls12Prf, sizeof(expectedTls12Prf)) == 0,
                               "TLS1.2 PRF SHA-256 vector", "TLS1.2 PRF 向量不匹配");
 
     result = XCryptographic_tls12PskToMsInto(
@@ -1939,7 +1940,7 @@ static bool XCryptographicPrimitive_test_kdf_batch(void)
         xcryptographic_test_view((const uint8_t*)"seed", 4), XCryptographicHash_Sha256,
         sizeof(psk), (char*)psk, sizeof(psk));
     XCRYPTO_PRIMITIVE_REQUIRE(result.m_data != NULL && result.m_size == 48 &&
-                                  memcmp(psk, expectedPskPure, sizeof(expectedPskPure)) == 0,
+                                  XMemcmp(psk, expectedPskPure, sizeof(expectedPskPure)) == 0,
                               "TLS1.2 PSK-to-MS pure vector", "TLS1.2 纯 PSK 主密钥向量不匹配");
 
     result = XCryptographic_tls12PskToMsInto(
@@ -1949,7 +1950,7 @@ static bool XCryptographicPrimitive_test_kdf_batch(void)
         xcryptographic_test_view((const uint8_t*)"seed", 4), XCryptographicHash_Sha256,
         sizeof(psk), (char*)psk, sizeof(psk));
     XCRYPTO_PRIMITIVE_REQUIRE(result.m_data != NULL && result.m_size == 48 &&
-                                  memcmp(psk, expectedPskMixed, sizeof(expectedPskMixed)) == 0,
+                                  XMemcmp(psk, expectedPskMixed, sizeof(expectedPskMixed)) == 0,
                               "TLS1.2 PSK-to-MS mixed vector", "TLS1.2 混合 PSK 主密钥向量不匹配");
 
     result = XCryptographic_pbkdf2AesCmacPrf128Into(
@@ -1957,7 +1958,7 @@ static bool XCryptographicPrimitive_test_kdf_batch(void)
         xcryptographic_test_view((const uint8_t*)"salt", 4), 5,
         sizeof(pbkdf2), (char*)pbkdf2, sizeof(pbkdf2));
     XCRYPTO_PRIMITIVE_REQUIRE(result.m_data != NULL && result.m_size == 32 &&
-                                  memcmp(pbkdf2, expectedPbkdf2, sizeof(expectedPbkdf2)) == 0,
+                                  XMemcmp(pbkdf2, expectedPbkdf2, sizeof(expectedPbkdf2)) == 0,
                               "PBKDF2-AES-CMAC-PRF-128 vector", "PBKDF2-AES-CMAC 向量不匹配");
 
     XCRYPTO_PRIMITIVE_PASS("HKDF-ext/expand, TLS1.2 PRF/PSK-to-MS, PBKDF2-AES-CMAC vectors");
@@ -1992,7 +1993,7 @@ static bool XCryptographicPrimitive_test_hmac_stream(void)
         "HMAC-SHA-384 streaming update", "HMAC 流式更新失败");
     result = XCryptographic_hmacFinishInto(&operation, (char*)output, sizeof(output));
     XCRYPTO_PRIMITIVE_REQUIRE(result.m_data != NULL &&
-                              memcmp(output, expected, sizeof(expected)) == 0,
+                              XMemcmp(output, expected, sizeof(expected)) == 0,
                               "HMAC-SHA-384 streaming vector", "RFC 4231 向量不匹配");
     XCryptographic_hmacAbort(&operation);
     XCRYPTO_PRIMITIVE_PASS("HMAC-SHA-384 streaming RFC 4231 vector");
@@ -2058,7 +2059,7 @@ static bool XCryptographicPrimitive_test_ffdh(void)
         (char*)publicKey, sizeof(publicKey),
         (const char*)privateKey, sizeof(privateKey));
     XCRYPTO_PRIMITIVE_REQUIRE(result.m_data != NULL && result.m_size == 256 &&
-                                  memcmp(publicKey, expectedPublic, sizeof(expectedPublic)) == 0,
+                                  XMemcmp(publicKey, expectedPublic, sizeof(expectedPublic)) == 0,
                               "FFDH ffdhe2048 export G^X mod P", "RFC 7919 公钥向量不匹配");
 
     XCRYPTO_PRIMITIVE_REQUIRE(XCryptographic_ffdhGeneratePrivateKeyInto((char*)privA, sizeof(privA)) &&
@@ -2085,10 +2086,10 @@ static bool XCryptographicPrimitive_test_ffdh(void)
         (const char*)privB, sizeof(privB),
         (const char*)pubA, sizeof(pubA));
     XCRYPTO_PRIMITIVE_REQUIRE(result.m_data != NULL && result.m_size == 256 &&
-                                  memcmp(secretA, secretB, sizeof(secretA)) == 0,
+                                  XMemcmp(secretA, secretB, sizeof(secretA)) == 0,
                               "FFDH agree both directions", "双方共享密钥不一致");
 
-    memset(invalidPublic, 0, sizeof(invalidPublic));
+    XMemset(invalidPublic, 0, sizeof(invalidPublic));
     invalidPublic[255] = 1;
     result = XCryptographic_ffdhAgreeInto(
         (char*)secretA, sizeof(secretA),
@@ -2242,7 +2243,7 @@ static bool XCryptographicPrimitive_test_rsa(void)
                                            XCryptographicHash_Sha256,
                                            emptyLabel, ctView, &ptLen);
     XCRYPTO_PRIMITIVE_REQUIRE(ptView.m_data != NULL && ptLen == inputView.m_size &&
-                                  memcmp(pt, rsaMsg, ptLen) == 0,
+                                  XMemcmp(pt, rsaMsg, ptLen) == 0,
                               "RSA OAEP decrypt", "OAEP 解密结果不一致");
 
     /* PKCS#1 v1.5 签名/验签 */
@@ -2295,7 +2296,7 @@ static bool XCryptographicPrimitive_test_rsa(void)
                 uint8_t gPub2Buf[512];
                 XByteArrayView gPub2 = XCryptographic_rsaExportPublicKeyInto((char*)gPub2Buf, sizeof(gPub2Buf), gpub);
                 if (!gPub2.m_data || gPub2.m_size != gPubDer.m_size ||
-                    memcmp(gPub2Buf, gPubBuf, (size_t)gPub2.m_size) != 0) {
+                    XMemcmp(gPub2Buf, gPubBuf, (size_t)gPub2.m_size) != 0) {
                     XPrintf("[RSA压力] 公钥再导出不一致 iter=%d\n", iter);
                     XCryptographic_rsaDestroyKey(gpriv);
                     XCryptographic_rsaDestroyKey(gpub);
@@ -2328,7 +2329,7 @@ static bool XCryptographicPrimitive_test_rsa(void)
                                                 XCryptographicHash_Sha256,
                                                 emptyLabel, gCt, &gPtLen);
             if (!gPt.m_data || gPtLen != inputView.m_size ||
-                memcmp(gPtBuf, rsaMsg, gPtLen) != 0) {
+                XMemcmp(gPtBuf, rsaMsg, gPtLen) != 0) {
                 size_t ii;
                 XPrintf("[RSA压力] 加解密往返失败 iter=%d pt=%d ptlen=%u msg_size=%u\n",
                         iter, gPt.m_data?1:0, (unsigned)gPtLen, (unsigned)inputView.m_size);
@@ -2394,7 +2395,7 @@ static bool XCryptographicPrimitive_test_ecdsa_deterministic(void)
         (char*)sig, sizeof(sig), key, hashView, true);
     XCRYPTO_PRIMITIVE_REQUIRE(sigView.m_data != NULL && sigView.m_size == 64,
                               "ECDSA deterministic sign", "RFC6979 确定性签名失败");
-    XCRYPTO_PRIMITIVE_REQUIRE(memcmp(sig, expR, 32) == 0 && memcmp(sig + 32, expS, 32) == 0,
+    XCRYPTO_PRIMITIVE_REQUIRE(XMemcmp(sig, expR, 32) == 0 && XMemcmp(sig + 32, expS, 32) == 0,
                               "ECDSA deterministic vector", "RFC6979 P-256 SHA-256 向量不匹配");
     {
         XCryptographic_Key pub;
@@ -2469,7 +2470,7 @@ static bool XCryptographicPrimitive_test_secp256k1_ecdh(void)
     second_view = XCryptographic_exportPublicKeyInto(
         (char*)second_public, sizeof(second_public), second);
     XCRYPTO_PRIMITIVE_REQUIRE(first_view.m_data && first_view.m_size == 65 &&
-                              memcmp(first_public, base_public, sizeof(base_public)) == 0,
+                              XMemcmp(first_public, base_public, sizeof(base_public)) == 0,
                               "secp256k1 base point", "私钥 1 未导出规范基点");
     XCRYPTO_PRIMITIVE_REQUIRE(second_view.m_data && second_view.m_size == 65,
                               "secp256k1 public key", "私钥 2 公钥导出失败");
@@ -2478,8 +2479,8 @@ static bool XCryptographicPrimitive_test_secp256k1_ecdh(void)
                                      second_view).m_data &&
         XCryptographic_ecdhAgreeInto((char*)second_shared, sizeof(second_shared), second,
                                      first_view).m_data &&
-        memcmp(first_shared, second_shared, sizeof(first_shared)) == 0 &&
-        memcmp(first_shared, expected_shared, sizeof(expected_shared)) == 0,
+        XMemcmp(first_shared, second_shared, sizeof(first_shared)) == 0 &&
+        XMemcmp(first_shared, expected_shared, sizeof(expected_shared)) == 0,
         "secp256k1 ECDH vector", "共享密钥不匹配 2G 的 x 坐标");
     second_public[1] ^= 1u;
     XCRYPTO_PRIMITIVE_REQUIRE(!XCryptographic_ecdhImportPublicKey(
@@ -2573,7 +2574,7 @@ static bool XCryptographicPrimitive_test_brainpool_p256r1_ecdh(void)
     second_view = XCryptographic_exportPublicKeyInto(
         (char*)second_public, sizeof(second_public), second);
     XCRYPTO_PRIMITIVE_REQUIRE(first_view.m_data && first_view.m_size == 65 &&
-                              memcmp(first_public, base_public, sizeof(base_public)) == 0,
+                              XMemcmp(first_public, base_public, sizeof(base_public)) == 0,
                               "brainpoolP256r1 base point", "私钥 1 未导出 RFC 5639 基点");
     XCRYPTO_PRIMITIVE_REQUIRE(second_view.m_data && second_view.m_size == 65,
                               "brainpoolP256r1 public key", "私钥 2 公钥导出失败");
@@ -2582,8 +2583,8 @@ static bool XCryptographicPrimitive_test_brainpool_p256r1_ecdh(void)
                                      second_view).m_data &&
         XCryptographic_ecdhAgreeInto((char*)second_shared, sizeof(second_shared), second,
                                      first_view).m_data &&
-        memcmp(first_shared, second_shared, sizeof(first_shared)) == 0 &&
-        memcmp(first_shared, expected_shared, sizeof(expected_shared)) == 0,
+        XMemcmp(first_shared, second_shared, sizeof(first_shared)) == 0 &&
+        XMemcmp(first_shared, expected_shared, sizeof(expected_shared)) == 0,
         "brainpoolP256r1 ECDH vector", "共享密钥不匹配 OpenSSL 2G 的 x 坐标");
     second_public[1] ^= 1u;
     XCRYPTO_PRIMITIVE_REQUIRE(!XCryptographic_ecdhImportPublicKey(
@@ -2690,18 +2691,18 @@ static bool XCryptographicPrimitive_test_p384_ecdh(void)
     second_view = XCryptographic_exportPublicKeyInto(
         (char*)second_public, sizeof(second_public), second);
     XCRYPTO_PRIMITIVE_REQUIRE(first_view.m_data && first_view.m_size == 97 &&
-                              memcmp(first_public, base_public, sizeof(base_public)) == 0,
+                              XMemcmp(first_public, base_public, sizeof(base_public)) == 0,
                               "P-384 base point", "私钥 1 未导出标准 P-384 基点");
     XCRYPTO_PRIMITIVE_REQUIRE(second_view.m_data && second_view.m_size == 97 &&
-                              memcmp(second_public, twice_public, sizeof(twice_public)) == 0,
+                              XMemcmp(second_public, twice_public, sizeof(twice_public)) == 0,
                               "P-384 double point", "私钥 2 未导出 OpenSSL 2G 点");
     XCRYPTO_PRIMITIVE_REQUIRE(
         XCryptographic_ecdhAgreeInto((char*)first_shared, sizeof(first_shared), first,
                                      second_view).m_data &&
         XCryptographic_ecdhAgreeInto((char*)second_shared, sizeof(second_shared), second,
                                      first_view).m_data &&
-        memcmp(first_shared, second_shared, sizeof(first_shared)) == 0 &&
-        memcmp(first_shared, twice_public + 1, sizeof(first_shared)) == 0,
+        XMemcmp(first_shared, second_shared, sizeof(first_shared)) == 0 &&
+        XMemcmp(first_shared, twice_public + 1, sizeof(first_shared)) == 0,
         "P-384 ECDH vector", "共享密钥不匹配 OpenSSL 2G 的 x 坐标");
     second_public[1] ^= 1u;
     XCRYPTO_PRIMITIVE_REQUIRE(!XCryptographic_ecdhImportPublicKey(
@@ -2737,7 +2738,7 @@ static bool XCryptographicPrimitive_test_p384_ecdh(void)
         XCryptographic_ecdsaSignHashInto(
             (char*)deterministic_signature, sizeof(deterministic_signature), first,
             xcryptographic_test_view(hash, sizeof(hash)), true).m_data &&
-        memcmp(signature, deterministic_signature, sizeof(signature)) == 0 &&
+        XMemcmp(signature, deterministic_signature, sizeof(signature)) == 0 &&
         XCryptographic_ecdsaVerifyHash(
             second, xcryptographic_test_view(hash, sizeof(hash)),
             xcryptographic_test_view(signature, sizeof(signature))),
@@ -2807,22 +2808,22 @@ static bool XCryptographicPrimitive_test_p521_ecdh(void)
         "P-521 ECDH import", "P-521 私钥导入失败");
     first_view = XCryptographic_exportPublicKeyInto((char*)first_public, sizeof(first_public), first);
     second_view = XCryptographic_exportPublicKeyInto((char*)second_public, sizeof(second_public), second);
-    XCRYPTO_PRIMITIVE_REQUIRE(first_view.m_data && memcmp(first_public, base_public, sizeof(base_public)) == 0,
+    XCRYPTO_PRIMITIVE_REQUIRE(first_view.m_data && XMemcmp(first_public, base_public, sizeof(base_public)) == 0,
                               "P-521 base point", "私钥 1 未导出标准 P-521 基点");
-    XCRYPTO_PRIMITIVE_REQUIRE(second_view.m_data && memcmp(second_public, twice_public, sizeof(twice_public)) == 0,
+    XCRYPTO_PRIMITIVE_REQUIRE(second_view.m_data && XMemcmp(second_public, twice_public, sizeof(twice_public)) == 0,
                               "P-521 double point", "私钥 2 未导出 OpenSSL 2G 点");
     XCRYPTO_PRIMITIVE_REQUIRE(
         XCryptographic_ecdhAgreeInto((char*)first_shared, sizeof(first_shared), first, second_view).m_data &&
         XCryptographic_ecdhAgreeInto((char*)second_shared, sizeof(second_shared), second, first_view).m_data &&
-        memcmp(first_shared, second_shared, sizeof(first_shared)) == 0 &&
-        memcmp(first_shared, twice_public + 1, sizeof(first_shared)) == 0,
+        XMemcmp(first_shared, second_shared, sizeof(first_shared)) == 0 &&
+        XMemcmp(first_shared, twice_public + 1, sizeof(first_shared)) == 0,
         "P-521 ECDH vector", "共享密钥不匹配 OpenSSL 2G 的 x 坐标");
     second_public[1] ^= 1u;
     XCRYPTO_PRIMITIVE_REQUIRE(!XCryptographic_ecdhImportPublicKey(
         XCryptographic_EcdhAlgorithm_NistP521,
         xcryptographic_test_view(second_public, sizeof(second_public)), &(XCryptographic_Key){0}),
         "P-521 public-key rejection", "非法曲线点未被拒绝");
-    memset(hash, 0x5a, sizeof(hash));
+    XMemset(hash, 0x5a, sizeof(hash));
     XCRYPTO_PRIMITIVE_REQUIRE(
         XCryptographic_ecdsaImportPrivateKey(XCryptographic_EcdsaAlgorithm_NistP521,
             xcryptographic_test_view(private_one, sizeof(private_one)), &first) &&
@@ -2842,8 +2843,8 @@ static bool XCryptographicPrimitive_test_p521_ecdh(void)
         XCryptographic_ecdsaSignHashInto(
             (char*)deterministic_signature, sizeof(deterministic_signature), first,
             xcryptographic_test_view(hash, sizeof(hash)), true).m_data &&
-        memcmp(signature, deterministic_signature, sizeof(signature)) == 0 &&
-        memcmp(signature, deterministic_signature_expected, sizeof(signature)) == 0 &&
+        XMemcmp(signature, deterministic_signature, sizeof(signature)) == 0 &&
+        XMemcmp(signature, deterministic_signature_expected, sizeof(signature)) == 0 &&
         XCryptographic_ecdsaVerifyHash(
             second, xcryptographic_test_view(hash, sizeof(hash)),
             xcryptographic_test_view(signature, sizeof(signature))),
@@ -2899,16 +2900,16 @@ static bool XCryptographicPrimitive_test_brainpool_p512r1_ecdh(void)
     first_view = XCryptographic_exportPublicKeyInto((char*)first_public, sizeof(first_public), first);
     second_view = XCryptographic_exportPublicKeyInto((char*)second_public, sizeof(second_public), second);
     XCRYPTO_PRIMITIVE_REQUIRE(first_view.m_data &&
-                              memcmp(first_public, base_public, sizeof(base_public)) == 0,
+                              XMemcmp(first_public, base_public, sizeof(base_public)) == 0,
                               "brainpoolP512r1 base point", "私钥 1 未导出 RFC 5639 基点");
     XCRYPTO_PRIMITIVE_REQUIRE(second_view.m_data &&
-                              memcmp(second_public, twice_public, sizeof(twice_public)) == 0,
+                              XMemcmp(second_public, twice_public, sizeof(twice_public)) == 0,
                               "brainpoolP512r1 double point", "私钥 2 未导出独立库 2G 点");
     XCRYPTO_PRIMITIVE_REQUIRE(
         XCryptographic_ecdhAgreeInto((char*)first_shared, sizeof(first_shared), first, second_view).m_data &&
         XCryptographic_ecdhAgreeInto((char*)second_shared, sizeof(second_shared), second, first_view).m_data &&
-        memcmp(first_shared, second_shared, sizeof(first_shared)) == 0 &&
-        memcmp(first_shared, twice_public + 1, sizeof(first_shared)) == 0,
+        XMemcmp(first_shared, second_shared, sizeof(first_shared)) == 0 &&
+        XMemcmp(first_shared, twice_public + 1, sizeof(first_shared)) == 0,
         "brainpoolP512r1 ECDH vector", "共享密钥不匹配 2G 的 x 坐标");
     second_public[1] ^= 1u;
     XCRYPTO_PRIMITIVE_REQUIRE(!XCryptographic_ecdhImportPublicKey(
@@ -2919,7 +2920,7 @@ static bool XCryptographicPrimitive_test_brainpool_p512r1_ecdh(void)
         uint8_t hash[64];
         uint8_t signature[128];
         uint8_t deterministic_signature[128];
-        memset(hash, 0x5a, sizeof(hash));
+        XMemset(hash, 0x5a, sizeof(hash));
         XCRYPTO_PRIMITIVE_REQUIRE(
             XCryptographic_ecdsaImportPrivateKey(XCryptographic_EcdsaAlgorithm_BrainpoolP512r1,
                 xcryptographic_test_view(private_one, sizeof(private_one)), &first) &&
@@ -2939,7 +2940,7 @@ static bool XCryptographicPrimitive_test_brainpool_p512r1_ecdh(void)
             XCryptographic_ecdsaSignHashInto(
                 (char*)deterministic_signature, sizeof(deterministic_signature), first,
                 xcryptographic_test_view(hash, sizeof(hash)), true).m_data &&
-            memcmp(signature, deterministic_signature, sizeof(signature)) == 0 &&
+            XMemcmp(signature, deterministic_signature, sizeof(signature)) == 0 &&
             XCryptographic_ecdsaVerifyHash(
                 second, xcryptographic_test_view(hash, sizeof(hash)),
                 xcryptographic_test_view(signature, sizeof(signature))),
@@ -2980,12 +2981,12 @@ static bool XCryptographicPrimitive_test_brainpool_p384_ecdh(void)
         "brainpoolP384r1 ECDH import", "私钥导入失败");
     first_view = XCryptographic_exportPublicKeyInto((char*)first_public, sizeof(first_public), first);
     second_view = XCryptographic_exportPublicKeyInto((char*)second_public, sizeof(second_public), second);
-    XCRYPTO_PRIMITIVE_REQUIRE(first_view.m_data && memcmp(first_public, base_public, sizeof(base_public)) == 0,
+    XCRYPTO_PRIMITIVE_REQUIRE(first_view.m_data && XMemcmp(first_public, base_public, sizeof(base_public)) == 0,
                               "brainpoolP384r1 base point", "私钥 1 未导出 RFC 5639 基点");
     XCRYPTO_PRIMITIVE_REQUIRE(second_view.m_data &&
                               XCryptographic_ecdhAgreeInto((char*)first_shared, sizeof(first_shared), first, second_view).m_data &&
                               XCryptographic_ecdhAgreeInto((char*)second_shared, sizeof(second_shared), second, first_view).m_data &&
-                              memcmp(first_shared, second_shared, sizeof(first_shared)) == 0,
+                              XMemcmp(first_shared, second_shared, sizeof(first_shared)) == 0,
                               "brainpoolP384r1 ECDH", "双方共享密钥不一致");
     second_public[1] ^= 1u;
     XCRYPTO_PRIMITIVE_REQUIRE(!XCryptographic_ecdhImportPublicKey(
@@ -2995,7 +2996,7 @@ static bool XCryptographicPrimitive_test_brainpool_p384_ecdh(void)
                               "brainpoolP384r1 public-key rejection", "非法曲线点未被拒绝");
     {
         uint8_t hash[48], signature[96], deterministic_signature[96];
-        memset(hash, 0x5a, sizeof(hash));
+        XMemset(hash, 0x5a, sizeof(hash));
         XCRYPTO_PRIMITIVE_REQUIRE(
             XCryptographic_ecdsaImportPrivateKey(XCryptographic_EcdsaAlgorithm_BrainpoolP384r1,
                 xcryptographic_test_view(private_one, sizeof(private_one)), &first) &&
@@ -3015,7 +3016,7 @@ static bool XCryptographicPrimitive_test_brainpool_p384_ecdh(void)
             XCryptographic_ecdsaSignHashInto(
                 (char*)deterministic_signature, sizeof(deterministic_signature), first,
                 xcryptographic_test_view(hash, sizeof(hash)), true).m_data &&
-            memcmp(signature, deterministic_signature, sizeof(signature)) == 0 &&
+            XMemcmp(signature, deterministic_signature, sizeof(signature)) == 0 &&
             XCryptographic_ecdsaVerifyHash(
                 second, xcryptographic_test_view(hash, sizeof(hash)),
                 xcryptographic_test_view(signature, sizeof(signature))),
@@ -3064,14 +3065,14 @@ static bool XCryptographicPrimitive_test_x448(void)
         XCryptographic_exportPublicKeyInto((char*)second_public,sizeof(second_public),second).m_data,
         "X448 public-key export", "X448 公钥导出失败");
     XCRYPTO_PRIMITIVE_REQUIRE(
-        memcmp(first_public,public_four,sizeof(public_four))==0 &&
-        memcmp(second_public,public_eight,sizeof(public_eight))==0,
+        XMemcmp(first_public,public_four,sizeof(public_four))==0 &&
+        XMemcmp(second_public,public_eight,sizeof(public_eight))==0,
         "X448 RFC 7748 public vectors", "X448 公钥向量不匹配");
     XCRYPTO_PRIMITIVE_REQUIRE(
         XCryptographic_ecdhAgreeInto((char*)first_shared,sizeof(first_shared),first,xcryptographic_test_view(second_public,sizeof(second_public))).m_data &&
         XCryptographic_ecdhAgreeInto((char*)second_shared,sizeof(second_shared),second,xcryptographic_test_view(first_public,sizeof(first_public))).m_data &&
-        memcmp(first_shared,second_shared,sizeof(first_shared))==0 &&
-        memcmp(first_shared,shared_four_eight,sizeof(shared_four_eight))==0,
+        XMemcmp(first_shared,second_shared,sizeof(first_shared))==0 &&
+        XMemcmp(first_shared,shared_four_eight,sizeof(shared_four_eight))==0,
         "X448 ECDH", "X448 双方共享密钥不一致");
     XCryptographic_destroyKey(&first); XCryptographic_destroyKey(&second);
     XCRYPTO_PRIMITIVE_PASS("X448 RFC 7748 vectors"); return true;
@@ -3100,7 +3101,7 @@ static bool XCryptographicPrimitive_test_lms(void)
     uint8_t candidate[32];
     size_t index;
 
-    memset(lmots_signature, 0, sizeof(lmots_signature));
+    XMemset(lmots_signature, 0, sizeof(lmots_signature));
     lmots_signature[3] = 4;
     for (index = 32; index < sizeof(lmots_signature); ++index) {
         lmots_signature[index] = (uint8_t)(index * 37u + 11u);
@@ -3111,12 +3112,12 @@ static bool XCryptographicPrimitive_test_lms(void)
             xcryptographic_test_view(message, sizeof(message) - 1),
             xcryptographic_test_view(lmots_signature, sizeof(lmots_signature)),
             candidate, sizeof(candidate)) &&
-        memcmp(candidate, expected_candidate, sizeof(candidate)) == 0,
+        XMemcmp(candidate, expected_candidate, sizeof(candidate)) == 0,
         "LM-OTS candidate", "RFC 8554 SHA256_N32_W8 候选公钥不匹配");
 
-    memset(lms_signature, 0, sizeof(lms_signature));
+    XMemset(lms_signature, 0, sizeof(lms_signature));
     lms_signature[3] = 42;
-    memcpy(lms_signature + 4, lmots_signature, sizeof(lmots_signature));
+    XMemcpy(lms_signature + 4, lmots_signature, sizeof(lmots_signature));
     lms_signature[1131] = 6;
     for (index = 0; index < 10 * 32; ++index) {
         size_t height = index / 32;

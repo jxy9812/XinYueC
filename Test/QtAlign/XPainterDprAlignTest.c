@@ -2,7 +2,7 @@
  * @file       XPainterDprAlignTest.c
  * @brief      XPainter DPR 渲染链 × Qt 6.8 对齐契约测试。
  * @details    对齐依据（docs/Qt68对齐_整改台账_20261111.md 附录B.2〔原
- *             docs/Qt68对齐_远端a4d9af05合规扫描_20261112.md，2026-11-14 并入〕
+ *             远端合规扫描/整改施工记录，2026-11-14 并入、2026-12-13 源文件删除〕
  *             「合并后整改清单」P0-1/P0-2 与 ASan 实锤项）：
  *             - Qt 6.8.3 源码 qtbase/src/gui/painting/qpaintengine_raster.cpp
  *               drawTextItem（:3084-3091）：逻辑笔点经
@@ -50,6 +50,7 @@
  * @author     XinYueC 团队
  */
 #include "xq_align.h"
+#include "XMemory.h"
 
 #include "XGuiConfig.h"
 
@@ -91,7 +92,7 @@ static uint32_t xpd_rawPixel(const XImage* img, int x, int y)
     bpl = (size_t)XImage_bytesPerLine(img);
     if (!base || bpl < (size_t)XImage_width(img) * 4u)
         return 0u;
-    memcpy(&value, base + (size_t)y * bpl + (size_t)x * 4u, sizeof(value));
+    XMemcpy(&value, base + (size_t)y * bpl + (size_t)x * 4u, sizeof(value));
     return value;
 }
 
@@ -189,7 +190,7 @@ XQ_TEST(XPainterDpr, glyphPenDevicePositionDpr2WorldTranslate)
        缺省 ../Library/XFont + exe 目录前缀变体）——否则 drawText 退化
        到点阵回退链、锁不到轮廓 DPR 纯缩放分支，必须响失败。 */
     XFont_init_ex(&probe, "XFontOutlineCommon", 16, -1, false);
-    memset(&info, 0, sizeof(info));
+    XMemset(&info, 0, sizeof(info));
     if (!(XFontFt_fileInfo(&probe, &info) && info.unitsPerEm > 0))
     {
         XClassDeinit((XClass*)&probe);
@@ -232,7 +233,7 @@ XQ_TEST(XPainterDpr, glyphPenDevicePositionDpr2WorldTranslate)
         XQ_CHECK_MSG(XImage_bytesPerLine(&imgA) ==
                          XImage_bytesPerLine(&imgB),
                      "A/B bytesPerLine 一致");
-        XQ_CHECK_MSG(memcmp(bitsA, bitsB, plane) == 0,
+        XQ_CHECK_MSG(XMemcmp(bitsA, bitsB, plane) == 0,
                      "dpr=2+translate(100,50) 的字形渲染与 dx=0 参照位"
                      "逐字节相等（设备笔点=x*devScale+dx）");
     }

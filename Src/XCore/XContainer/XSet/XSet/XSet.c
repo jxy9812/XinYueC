@@ -1,6 +1,7 @@
 ﻿#include "XSet.h"
 #if XSet_ON
 #include <string.h>
+#include "XMemory.h"
 #include "XRedBlackTree.h"
 #include "XAlgorithm.h"
 
@@ -41,7 +42,7 @@ static void XSet_copy_data_to_node(XSet* set, void* source, XRBTreeNode* node)
     if (XContainerDataCopyMethod(set))
         XContainerDataCopyMethod(set)(target, source);
     else
-        memcpy(target, source, XContainerTypeSize(set));
+        XMemcpy(target, source, XContainerTypeSize(set));
 }
 
 static void XSet_deinit_data(XSet* set, void* data)
@@ -57,7 +58,7 @@ static void XSet_release_data_after_copy(XSet* set, void* data)
             XContainerDataDeinitMethod(set)(data);
     }
     else if (XContainerDataDeinitMethod(set)) {
-        memset(data, 0, XContainerTypeSize(set));
+        XMemset(data, 0, XContainerTypeSize(set));
     }
 }
 
@@ -113,9 +114,9 @@ static bool VXSetDetachIfNeeded(XSet* this_set)
         if (XContainerDataCopyMethod(this_set))
             XContainerDataCopyMethod(this_set)(newData, oldData);
         else
-            memcpy(newData, oldData, typeSize);
+            XMemcpy(newData, oldData, typeSize);
         XRBTree_SetRed(newNode);
-        memset(XTreeNode_GetNodes(newNode), 0, sizeof(XTreeNode*) * ((XTreeNode*)newNode)->m_nodeCount);
+        XMemset(XTreeNode_GetNodes(newNode), 0, sizeof(XTreeNode*) * ((XTreeNode*)newNode)->m_nodeCount);
         ((XTreeNode*)newNode)->m_parentNode = NULL;
         XRBTree_insertNode(&newRoot, XContainerCompare(this_set), XCompareRuleTwo_XSet, newNode, XContainer_memory(this_set));
     }
@@ -251,9 +252,9 @@ void VXClass_copy(XSet* object, const XSet* src)
                 if (XContainerDataCopyMethod(object))
                     XContainerDataCopyMethod(object)(newData, oldData);
                 else
-                    memcpy(newData, oldData, typeSize);
+                    XMemcpy(newData, oldData, typeSize);
                 XRBTree_SetRed(newNode);
-                memset(XTreeNode_GetNodes(newNode), 0, sizeof(XTreeNode*) * ((XTreeNode*)newNode)->m_nodeCount);
+                XMemset(XTreeNode_GetNodes(newNode), 0, sizeof(XTreeNode*) * ((XTreeNode*)newNode)->m_nodeCount);
                 ((XTreeNode*)newNode)->m_parentNode = NULL;
                 XRBTree_insertNode(&newRoot, XContainerCompare(object), XCompareRuleTwo_XSet, newNode, XContainer_memory(object));
             }
@@ -379,7 +380,7 @@ bool VXSet_insert(XSet* this_set, const void* pvKey, XCDataCreatMethod dataCreat
             {
                 /* 插入成功后再深拷贝：节点负载先清零，恢复拷贝方法要求的
                    “新建节点”初值（与创建节点时的 memset 0 等价） */
-                memset(XBTreeNode_GetDataPtr(insertNode), 0, XContainerTypeSize(this_set));
+                XMemset(XBTreeNode_GetDataPtr(insertNode), 0, XContainerTypeSize(this_set));
                 XSet_copy_data_to_node(this_set, temp, insertNode);
             }
             XSet_release_data_after_copy(this_set, temp);

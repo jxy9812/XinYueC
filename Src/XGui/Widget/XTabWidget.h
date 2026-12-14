@@ -49,13 +49,15 @@ typedef struct XTabWidget
                                           insertTab 即 reparent 进页容器，随本
                                           容器析构；removeTab 后仍以本容器为
                                           父并隐藏，对标 Qt 页栈父关系）。 */
-    XWidget* m_cornerWidgetLeft;     /**< 左上/左下角部件（借用，不拥有；
-                                          对标 QTabWidgetPrivate::
-                                          leftCornerWidget，两个「左」角共用
-                                          同一槽位）。 */
-    XWidget* m_cornerWidgetRight;    /**< 右上/右下角部件（借用，不拥有；
-                                          对标 rightCornerWidget，两个「右」
-                                          角共用同一槽位）。 */
+    XWidget* m_cornerWidgetLeft;     /**< 左上/左下角部件（登记表借用；setter
+                                          reparent 为本控件子控件，按 Qt 语义
+                                          随本控件析构删除，除非调用方另行
+                                          reparent 接管——qtabwidget.cpp:582-584；
+                                          对标 QTabWidgetPrivate::leftCornerWidget，
+                                          两个「左」角共用同一槽位）。 */
+    XWidget* m_cornerWidgetRight;    /**< 右上/右下角部件（同上登记借用、父子链
+                                          级联释放；对标 rightCornerWidget，
+                                          两个「右」角共用同一槽位）。 */
     /* [内存治理 2026-10-11] 短整型：页数/容量收 int16_t；currentIndex
        有 -1 哨兵（XTabWidget.c:326 无页时复位 -1），int16_t 保留符号。 */
     int16_t m_count;                 /**< 页数。 */
@@ -244,6 +246,9 @@ void XTabWidget_setTabWhatsThis(XTabWidget* self, int index,
 void XTabWidget_setTabWhatsThis_2(XTabWidget* self, int index,
                                   const char* text);
 /** @brief 设置页签可见（对标 setTabVisible）。
+ * @details Qt 6.8 语义（qtabwidget.cpp:553-568）：隐藏时显式隐藏对应页
+ *          widget（全部隐藏后无可见页）；从全隐藏态复显任一页签时走
+ *          setCurrentIndex 改选并显页。
  * @param self 目标控件。
  * @param index 页签号。
  * @param visible true 显示。
@@ -402,7 +407,7 @@ const XString* XTabWidget_tabWhatsThis(const XTabWidget* self, int index);
 #define XTABWIDGET_CORNER_BOTTOMLEFT  2
 #define XTABWIDGET_CORNER_BOTTOMRIGHT 3
 
-/** @brief 读取指定角的角部件（对标 QTabWidget::cornerWidget；借用，不拥有）。
+/** @brief 读取指定角的角部件（对标 QTabWidget::cornerWidget；借用指针）。
  * @details 四角落两个槽位：含 TopRightCorner 位取右槽，否则取左槽
  *          （TopLeft 与 BottomLeft 返回同一控件），同 Qt。
  * @param self 目标控件；传入 NULL 时返回 NULL。
@@ -410,10 +415,14 @@ const XString* XTabWidget_tabWhatsThis(const XTabWidget* self, int index);
  * @return 角部件借用指针；该角未设置时返回 NULL，不得释放。
  */
 XWidget* XTabWidget_cornerWidget(const XTabWidget* self, int corner);
-/** @brief 设置指定角的角部件（对标 QTabWidget::setCornerWidget；借用挂载）。
- * @details 角部件按借用语义挂到本控件（reparent 为子控件，本体生命期
- *          归调用方管理）；同槽旧部件被隐藏并解除登记（不销毁，Qt 同
- *          语义）。widget 传 NULL 等价于清除该角。
+/** @brief 设置指定角的角部件（对标 QTabWidget::setCornerWidget）。
+ * @details 角部件 reparent 为本控件子控件：按 Qt 文档「All widgets set here
+ *          will be deleted by the tab widget when it is destroyed unless you
+ *          separately reparent the widget」（qtabwidget.cpp:582-584）——登记表
+ *          是借用记录，但本体经父子链随本控件析构级联释放，调用方要保留须在
+ *          设置其它角/NULL 后另行 reparent 接管；不再是旧文案「生命期归调用
+ *          方管理」。同槽旧部件只 hide 不销毁（Qt 同语义）；widget 传 NULL
+ *          等价于清除该角。
  * @note    槽位按 Qt 二选一：含 TopRightCorner 位落右槽，否则落左槽
  *          （故 setCornerWidget(w, BottomLeftCorner) 会替换掉原先的
  *          TopLeft 部件——Qt 本机实测同）。内部几何：左右槽都放在页签条

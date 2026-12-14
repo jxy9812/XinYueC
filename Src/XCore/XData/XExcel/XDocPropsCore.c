@@ -41,7 +41,7 @@ XDocPropsCore* XDocPropsCore_create(XAbstractOOXmlFile_CreateFlag flag)
 {
     XDocPropsCore* self = (XDocPropsCore*)XMalloc_System(sizeof(XDocPropsCore));
     if (!self) return NULL;
-    memset(self, 0, sizeof(XDocPropsCore));
+    XMemset(self, 0, sizeof(XDocPropsCore));
     XAbstractOOXmlFile_init(&self->m_base, flag);
     self->m_properties = XMap_Create(XString*, XString*, XDocPropsCore_str_compare);
     return self;
@@ -266,7 +266,7 @@ bool XDocPropsCore_saveToXmlData(const XDocPropsCore* self, uint8_t** outData, s
     if (!XXmlStreamWriter_hasError(writer) && size > 0) {
         *outData = (uint8_t*)XMalloc_System(size + 1);
         if (*outData) {
-            memcpy(*outData, XByteArray_data(buffer), size);
+            XMemcpy(*outData, XByteArray_data(buffer), size);
             (*outData)[size] = '\0';
             *outLen = size;
         }

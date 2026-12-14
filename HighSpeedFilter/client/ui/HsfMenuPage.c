@@ -63,7 +63,7 @@ XWidget* HsfMenuPage_create(XWidget* parent, const char* headText,
                                         XCLASS_DEFAULT_MEMORY_TYPE);
     if (!self)
         return NULL;
-    memset(self, 0, sizeof(HsfMenuPage));
+    XMemset(self, 0, sizeof(HsfMenuPage));
     XWidget_init(&self->m_base, parent, 0);
     Set_Class_Memory(self, XCLASS_DEFAULT_MEMORY_TYPE);
     Set_Class_IsHeap(self, true); /* 整块随主窗级联释放。 */

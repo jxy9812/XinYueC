@@ -130,7 +130,7 @@ XWidget* HsfDataTablePage_create(XWidget* parent,
     self = (HsfDataTablePage*)XMemory_malloc(sizeof(HsfDataTablePage),
                                              XCLASS_DEFAULT_MEMORY_TYPE);
     if (!self) return NULL;
-    memset(self, 0, sizeof(HsfDataTablePage));
+    XMemset(self, 0, sizeof(HsfDataTablePage));
     XWidget_init(&self->m_base, parent, 0);
     Set_Class_Memory(self, XCLASS_DEFAULT_MEMORY_TYPE);
     Set_Class_IsHeap(self, true); /* 整块随主窗级联释放。 */
@@ -183,7 +183,7 @@ XWidget* HsfDataTablePage_create(XWidget* parent,
 
     /* 图表视图占位（自绘提示；与表格同格二选一显隐——显隐已对标 Qt
      * 触发父布局失效，无需手工重排）。 */
-    memset(&self->m_chart, 0, sizeof(self->m_chart));
+    XMemset(&self->m_chart, 0, sizeof(self->m_chart));
     XWidget_init(&self->m_chart.m_base, &self->m_base, 0);
     XClassGetVtable(&self->m_chart) = HsfChartPlaceholder_class_init();
     self->m_chart.m_text = "图表视图待数据接入"; /* 图表视图待数据接入 */

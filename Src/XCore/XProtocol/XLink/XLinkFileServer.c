@@ -223,7 +223,7 @@ static void xfs_rejectOpen(XLinkFileServer* fs, XLinkSession* session,
         return;
     if (textLen > XLINK_FILE_TEXT_BYTES)
         textLen = XLINK_FILE_TEXT_BYTES;
-    memset(&ack, 0, sizeof(ack));
+    XMemset(&ack, 0, sizeof(ack));
     ack.m_accepted = 0;
     ack.m_status = status;
     ack.m_textLen = (uint16_t)textLen;
@@ -232,7 +232,7 @@ static void xfs_rejectOpen(XLinkFileServer* fs, XLinkSession* session,
     ack.m_windowBytes = fs ? fs->m_policy.m_windowBytes
                            : XLINK_FILE_WINDOW_BYTES;
     if (textLen > 0)
-        memcpy(ack.m_text, text, textLen);
+        XMemcpy(ack.m_text, text, textLen);
     if (!XLinkFile_encodeOpenAck(&ack, buf, sizeof(buf), &len))
         return;
     out.m_payloadLen = (uint32_t)len;
@@ -329,7 +329,7 @@ static void xfs_onOpen(XLinkFileServer* fs, XLinkSession* session,
         size_t ackLen = 0;
         if (resolved)
             XClassDelete((XClass*)resolved);
-        memset(&ackAgain, 0, sizeof(ackAgain));
+        XMemset(&ackAgain, 0, sizeof(ackAgain));
         ackAgain.m_accepted = 1;
         ackAgain.m_status = XLinkFileStatus_Ok;
         ackAgain.m_textLen = 0;
@@ -340,7 +340,7 @@ static void xfs_onOpen(XLinkFileServer* fs, XLinkSession* session,
         if (XLinkFile_encodeOpenAck(&ackAgain, ackBuf, sizeof(ackBuf),
                                     &ackLen)) {
             XLinkFrameHeader out;
-            memset(&out, 0, sizeof(out));
+            XMemset(&out, 0, sizeof(out));
             out.m_payloadLen = (uint32_t)ackLen;
             out.m_msgClass = XLinkMsgClass_File;
             out.m_msgCode = XLinkFileCode_OpenAck;
@@ -515,7 +515,7 @@ void XLinkFileServer_init(XLinkFileServer* fs)
     int i;
     if (!fs)
         return;
-    memset(fs, 0, sizeof(*fs));
+    XMemset(fs, 0, sizeof(*fs));
     fs->m_policy.m_rootDir = NULL;
     fs->m_policy.m_maxFileBytes = XLINK_FILE_MAX_BYTES;
     fs->m_policy.m_chunkBytes = XLINK_FILE_CHUNK_BYTES;

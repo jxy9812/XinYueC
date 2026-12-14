@@ -1,4 +1,5 @@
 #include "XDeviceSerialPortTest.h"
+#include "XMemory.h"
 #include "XDevice.h"
 #include "XDeviceSerialPort.h"
 #include "XFileDescriptor.h"
@@ -23,7 +24,7 @@ static bool checkDevicePropertyInt(XFd fd, uint32_t property, int expected)
 {
     XVariant value;
     bool ok;
-    memset(&value, 0, sizeof(value));
+    XMemset(&value, 0, sizeof(value));
     XVariant_init(&value, NULL, 0, XVariantType_NULL);
     ok = XDevice_getProperty(fd, (XDeviceProperty)property, &value) &&
          XVariant_toInt(&value) == expected;
@@ -218,7 +219,7 @@ bool XDeviceSerialPortTest_runAll(void)
         !checkDevicePropertyInt(fd, XDeviceSerialPortProperty_FlowControl, XSerialPort_NoFlowControl))
         goto cleanup;
 
-    memset(&value, 0, sizeof(value));
+    XMemset(&value, 0, sizeof(value));
     XVariant_init(&value, NULL, 0, XVariantType_NULL);
     XVariant_setValue_int(&value, XSerialPort_Baud115200);
     if (!XDevice_setProperty(fd, (XDeviceProperty)XDeviceSerialPortProperty_BaudRate, &value) ||
@@ -231,10 +232,10 @@ bool XDeviceSerialPortTest_runAll(void)
 
     if (write(master, incoming, sizeof(incoming) - 1) != (ssize_t)(sizeof(incoming) - 1) ||
         XDevice_read(fd, buffer, sizeof(incoming) - 1) != (int64_t)(sizeof(incoming) - 1) ||
-        memcmp(buffer, incoming, sizeof(incoming) - 1) != 0 ||
+        XMemcmp(buffer, incoming, sizeof(incoming) - 1) != 0 ||
         XDevice_write(fd, outgoing, sizeof(outgoing) - 1) != (int64_t)(sizeof(outgoing) - 1) ||
         read(master, buffer, sizeof(outgoing) - 1) != (ssize_t)(sizeof(outgoing) - 1) ||
-        memcmp(buffer, outgoing, sizeof(outgoing) - 1) != 0)
+        XMemcmp(buffer, outgoing, sizeof(outgoing) - 1) != 0)
         goto cleanup;
 
     clearArgs = XVarList_Create(XVar(XSerialPort_Direction, directions));
@@ -253,10 +254,10 @@ bool XDeviceSerialPortTest_runAll(void)
     if (XSerialPort_handle(&serial) == (XHandle)-1) goto cleanup_serial;
     if (write(master, highIncoming, sizeof(highIncoming) - 1) != (ssize_t)(sizeof(highIncoming) - 1) ||
         XSerialPort_read_base(&serial.base, buffer, sizeof(highIncoming) - 1) != (int64_t)(sizeof(highIncoming) - 1) ||
-        memcmp(buffer, highIncoming, sizeof(highIncoming) - 1) != 0 ||
+        XMemcmp(buffer, highIncoming, sizeof(highIncoming) - 1) != 0 ||
         XSerialPort_write_base(&serial.base, highOutgoing, sizeof(highOutgoing) - 1) != (int64_t)(sizeof(highOutgoing) - 1) ||
         read(master, buffer, sizeof(highOutgoing) - 1) != (ssize_t)(sizeof(highOutgoing) - 1) ||
-        memcmp(buffer, highOutgoing, sizeof(highOutgoing) - 1) != 0)
+        XMemcmp(buffer, highOutgoing, sizeof(highOutgoing) - 1) != 0)
         goto cleanup_serial;
     (void)XSerialPort_setDataTerminalReady(&serial, true);
     (void)XSerialPort_setRequestToSend(&serial, true);

@@ -103,7 +103,7 @@ static bool flowMeterAssemble(const XFlowMeter* self, int q, double* outValue)
     bits = ((uint32_t)(uint16_t)hiRaw << 16) | (uint32_t)(uint16_t)loRaw;
     if (qr->m_isFloat) {
         float f;
-        memcpy(&f, &bits, sizeof(f));
+        XMemcpy(&f, &bits, sizeof(f));
         *outValue = (double)f;
     } else {
         *outValue = (double)bits;
@@ -343,7 +343,7 @@ void XFlowMeter_init(XFlowMeter* obj)
 {
     int i;
     if (!obj) return;
-    memset(obj, 0, sizeof(XFlowMeter));
+    XMemset(obj, 0, sizeof(XFlowMeter));
     XObject_init((XObject*)obj);
     XClassSetVtable(obj, XFlowMeter);
     obj->m_group = NULL;

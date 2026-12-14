@@ -15,7 +15,7 @@
 void XCanFrameProcessor_ParseResult_init(XCanFrameProcessor_ParseResult* result)
 {
     if (!result) return;
-    memset(result, 0, sizeof(XCanFrameProcessor_ParseResult));
+    XMemset(result, 0, sizeof(XCanFrameProcessor_ParseResult));
     result->m_uniqueId = 0;
     result->m_signalValues = XMap_create(sizeof(XString), sizeof(XVariant), XString_compare);
     XMapBaseSetKeyCopyMethod(result->m_signalValues, XClass_copy_base);
@@ -42,7 +42,7 @@ void XCanFrameProcessor_ParseResult_deinit(XCanFrameProcessor_ParseResult* resul
 void XCanFrameProcessor_init(XCanFrameProcessor* processor)
 {
     if (!processor) return;
-    memset(processor, 0, sizeof(XCanFrameProcessor));
+    XMemset(processor, 0, sizeof(XCanFrameProcessor));
     processor->m_error = XCanFrameProcessor_Error_None;
     XCanUniqueIdDescription_init(&processor->m_uidDesc);
 }
@@ -151,14 +151,14 @@ void XCanFrameProcessor_uniqueIdDescription(const XCanFrameProcessor* processor,
     XCanUniqueIdDescription* out)
 {
     if (!processor || !out) return;
-    memcpy(out, &processor->m_uidDesc, sizeof(XCanUniqueIdDescription));
+    XMemcpy(out, &processor->m_uidDesc, sizeof(XCanUniqueIdDescription));
 }
 
 void XCanFrameProcessor_setUniqueIdDescription(XCanFrameProcessor* processor,
     const XCanUniqueIdDescription* description)
 {
     if (!processor || !description) return;
-    memcpy(&processor->m_uidDesc, description, sizeof(XCanUniqueIdDescription));
+    XMemcpy(&processor->m_uidDesc, description, sizeof(XCanUniqueIdDescription));
 }
 
 // =============== 核心功能（简化实现） ===============

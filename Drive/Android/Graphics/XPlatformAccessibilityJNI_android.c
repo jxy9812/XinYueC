@@ -55,14 +55,14 @@ static jobjectArray xa11y_nativeNodeInfo(JNIEnv* env, jclass cls,
     jobjectArray result;
     char flagsText[16];
     char numText[16];
-    jstring items[11];
+    jstring items[12];
 
     (void)cls;
     if (!XAndroid_a11yNodeInfo((int)index, &node)) return NULL;
 
     stringClass = (*env)->FindClass(env, "java/lang/String");
     if (!stringClass) return NULL;
-    result = (*env)->NewObjectArray(env, 11, stringClass, NULL);
+    result = (*env)->NewObjectArray(env, 12, stringClass, NULL);
     if (!result) return NULL;
 
     snprintf(flagsText, sizeof(flagsText), "%d", node.flags);
@@ -85,8 +85,12 @@ static jobjectArray xa11y_nativeNodeInfo(JNIEnv* env, jclass cls,
     items[9] = (*env)->NewStringUTF(env, numText);
     snprintf(numText, sizeof(numText), "%d", node.childCount);
     items[10] = (*env)->NewStringUTF(env, numText);
+    /* [2026-12-12] 第 12 项：控件内子槽位下标（-1=控件节点自身；
+     * >=0=页签/滚动按钮槽位，动作回投用）。 */
+    snprintf(numText, sizeof(numText), "%d", node.childIndex);
+    items[11] = (*env)->NewStringUTF(env, numText);
 
-    for (int i = 0; i < 11; ++i) {
+    for (int i = 0; i < 12; ++i) {
         if (!items[i]) items[i] = (*env)->NewStringUTF(env, "");
         (*env)->SetObjectArrayElement(env, result, i, items[i]);
     }

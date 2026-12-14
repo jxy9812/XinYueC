@@ -602,7 +602,7 @@ static void xgc_scaledRescaleRect(XGuiClientPrivate* d,
                     uint16_t v;
                     unsigned b5, g6, r5;
                     if (sx >= fw) sx = fw - 1;
-                    memcpy(&v, srcRow + (size_t)sx * 2u, sizeof(v));
+                    XMemcpy(&v, srcRow + (size_t)sx * 2u, sizeof(v));
                     b5 = (unsigned)(v & 0x1Fu);
                     g6 = (unsigned)((v >> 5) & 0x3Fu);
                     r5 = (unsigned)((v >> 11) & 0x1Fu);
@@ -615,7 +615,7 @@ static void xgc_scaledRescaleRect(XGuiClientPrivate* d,
                 for (dx = dx0; dx < dx1; ++dx) {
                     int sx = d->m_scaledMap[dx];
                     if (sx >= fw) sx = fw - 1;
-                    memcpy(&dstRow[dx], srcRow + (size_t)sx * 4u, 4u);
+                    XMemcpy(&dstRow[dx], srcRow + (size_t)sx * 4u, 4u);
                 }
             }
         }
@@ -788,7 +788,7 @@ static bool xgc_fitScaleSelfTest(void)
             (XImage_bytesPerLine(&cacheA) != XImage_bytesPerLine(&cacheB) ||
              XImage_width(&cacheA) != XImage_width(&cacheB) ||
              XImage_height(&cacheA) != XImage_height(&cacheB) ||
-             memcmp(XImage_bits(&cacheA), XImage_bits(&cacheB),
+             XMemcmp(XImage_bits(&cacheA), XImage_bits(&cacheB),
                     (size_t)XImage_bytesPerLine(&cacheA) *
                         (size_t)XImage_height(&cacheA)) != 0))
             pass = 0;
@@ -808,7 +808,7 @@ static bool xgc_fitScaleSelfTest(void)
             if (pass &&
                 (XImage_bytesPerLine(&painted) !=
                      XImage_bytesPerLine(&cacheA) ||
-                 memcmp(XImage_bits(&painted), XImage_bits(&cacheA),
+                 XMemcmp(XImage_bits(&painted), XImage_bits(&cacheA),
                         (size_t)XImage_bytesPerLine(&cacheA) *
                             (size_t)XImage_height(&cacheA)) != 0))
                 pass = 0;
@@ -957,7 +957,7 @@ static bool xgc_outboxEnqueue(XGuiClientPrivate* d,
         /* 压实: 已写出前缀丢弃, 余量搬到队头。 */
         size_t pending = d->m_outboxLen - d->m_outboxOff;
         if (pending > 0) {
-            memmove(d->m_outbox, d->m_outbox + d->m_outboxOff, pending);
+            XMemmove(d->m_outbox, d->m_outbox + d->m_outboxOff, pending);
         }
         d->m_outboxLen = pending;
         d->m_outboxOff = 0;
@@ -973,7 +973,7 @@ static bool xgc_outboxEnqueue(XGuiClientPrivate* d,
         d->m_outbox = p;
         d->m_outboxCap = cap;
     }
-    memcpy(d->m_outbox + d->m_outboxLen, bytes, count);
+    XMemcpy(d->m_outbox + d->m_outboxLen, bytes, count);
     d->m_outboxLen += count;
     return true;
 }
@@ -1018,7 +1018,7 @@ static bool xgc_sendFrame(XGuiClient* self, XGuiRemoteMsgType type,
         if (payloadBytes + 1 <= sizeof(dg)) {
             dg[0] = (uint8_t)type;
             if (payloadBytes != 0)
-                memcpy(dg + 1, payload, payloadBytes);
+                XMemcpy(dg + 1, payload, payloadBytes);
             if (XGuiRemoteUdpChannel_sendInput(d->m_udp, dg,
                                                payloadBytes + 1)) {
                 d->m_stats.bytesSent +=
@@ -1035,7 +1035,7 @@ static bool xgc_sendFrame(XGuiClient* self, XGuiRemoteMsgType type,
     XGuiRemoteProto_putU32(frame, (uint32_t)payloadBytes);
     frame[4] = (uint8_t)type;
     if (payloadBytes != 0) {
-        memcpy(frame + XGUI_REMOTE_FRAME_HEADER_BYTES, payload, payloadBytes);
+        XMemcpy(frame + XGUI_REMOTE_FRAME_HEADER_BYTES, payload, payloadBytes);
     }
 
     if (d->m_outboxLen > d->m_outboxOff) {
@@ -1132,7 +1132,7 @@ static void xgc_sendHello(XGuiClient* self)
     n = XStrlen(name);
     if (n > XGUI_REMOTE_MAX_NAME_BYTES) n = XGUI_REMOTE_MAX_NAME_BYTES;
     hello.nameBytes = (uint16_t)n;
-    memcpy(hello.name, name, n);
+    XMemcpy(hello.name, name, n);
     /* 冻结契约(XGuiRemoteProto.h "严禁把结构体整块 cast 上网"): 先经 enc*
      * 显式小端序列化再上网(修复: 原直发 sizeof(struct) 含 padding 且字段
      * 错位, 服务端严格 dec(off==len) 必拒 → 握手必败)。 */
@@ -1728,7 +1728,7 @@ static void xgc_handleFbMeta(XGuiClient* self, const XGuiRemoteMsgFbMeta* meta)
     if (meta->flags & 0x01u) {
         int n = meta->titleBytes;
         if (n > XGUI_REMOTE_MAX_NAME_BYTES) n = XGUI_REMOTE_MAX_NAME_BYTES;
-        if (n > 0) memcpy(d->m_title, meta->title, (size_t)n);
+        if (n > 0) XMemcpy(d->m_title, meta->title, (size_t)n);
         d->m_title[n] = '\0';
         d->m_titleBytes = n;
     } else {
@@ -2356,7 +2356,7 @@ static void xgc_pumpRead(XGuiClient* self)
             size_t need = (size_t)(XGUI_REMOTE_BANNER_BYTES -
                                    d->m_bannerGotBytes);
             size_t take = n < need ? n : need;
-            memcpy(d->m_bannerBuf + d->m_bannerGotBytes, p, take);
+            XMemcpy(d->m_bannerBuf + d->m_bannerGotBytes, p, take);
             d->m_bannerGotBytes += (int)take;
             p += take;
             n -= take;
@@ -3283,14 +3283,14 @@ static void VX_xgc_inputMethodEvent(XWidget* self, XEvent* event)
         n = utf8 ? XStrlen(utf8) : 0;
         if (n > XGUI_REMOTE_MAX_TEXT_BYTES) n = XGUI_REMOTE_MAX_TEXT_BYTES;
         msg.preeditBytes = (uint16_t)n;
-        if (n > 0) memcpy(msg.preedit, utf8, n);
+        if (n > 0) XMemcpy(msg.preedit, utf8, n);
     }
     if (ime->m_commitString) {
         utf8 = XString_toUtf8(ime->m_commitString);
         n = utf8 ? XStrlen(utf8) : 0;
         if (n > XGUI_REMOTE_MAX_TEXT_BYTES) n = XGUI_REMOTE_MAX_TEXT_BYTES;
         msg.commitBytes = (uint16_t)n;
-        if (n > 0) memcpy(msg.commit, utf8, n);
+        if (n > 0) XMemcpy(msg.commit, utf8, n);
     }
     msg.replacementStart = ime->m_replacementStart;
     msg.replacementLength = ime->m_replacementLength;
@@ -3503,7 +3503,7 @@ void XGuiClient_connectToHost(XGuiClient* self, const char* hostUtf8,
     d = (XGuiClientPrivate*)self->m_d;
     n = XStrlen(hostUtf8);
     if (n >= XGC_HOST_CAP) n = XGC_HOST_CAP - 1;
-    memcpy(d->m_host, hostUtf8, n);
+    XMemcpy(d->m_host, hostUtf8, n);
     d->m_host[n] = '\0';
     d->m_port = port;
     d->m_peerName[0] = '\0';
@@ -3524,12 +3524,12 @@ void XGuiClient_connectToHostEncrypted(XGuiClient* self, const char* hostUtf8,
     d = (XGuiClientPrivate*)self->m_d;
     n = XStrlen(hostUtf8);
     if (n >= XGC_HOST_CAP) n = XGC_HOST_CAP - 1;
-    memcpy(d->m_host, hostUtf8, n);
+    XMemcpy(d->m_host, hostUtf8, n);
     d->m_host[n] = '\0';
     if (peerNameUtf8 && peerNameUtf8[0] != '\0') {
         n = XStrlen(peerNameUtf8);
         if (n >= XGC_HOST_CAP) n = XGC_HOST_CAP - 1;
-        memcpy(d->m_peerName, peerNameUtf8, n);
+        XMemcpy(d->m_peerName, peerNameUtf8, n);
         d->m_peerName[n] = '\0';
     } else {
         d->m_peerName[0] = '\0';
@@ -3696,7 +3696,7 @@ int XGuiClient_remoteTitle(const XGuiClient* self, char* buffer, int cap)
     n = d->m_titleBytes;
     if (!buffer || cap <= 0) return n;
     copy = n < cap - 1 ? n : cap - 1;
-    if (copy > 0) memcpy(buffer, d->m_title, (size_t)copy);
+    if (copy > 0) XMemcpy(buffer, d->m_title, (size_t)copy);
     buffer[copy] = '\0';
     return n;
 }

@@ -36,7 +36,11 @@ static XTcpSocket* connect_client(uint16_t port, int timeoutMs)
 {
     XTcpSocket* client = XTcpSocket_create();
     if (!client) return NULL;
-    XTcpSocket_init(client);
+    /* [2026-12-11 xtcpserver-leak] 不可再调 XTcpSocket_init：create 内部已
+     * init 并 Set_Class_IsHeap(true)，二次 init 经 XClass_init 把堆归属位
+     * 复位（XClass_virtual.c:23）⇒ XClassDelete 只 deinit 不释放壳，每个
+     * 客户端漏 448B 壳 + 104B XIODevicePrivate（ASan 实测 60 连接全中）。
+     * 与 XXmlStreamEntityResolver 的二次 init 根修同一教训。 */
 
     XAbstractSocket_connectToHost_base((XAbstractSocket*)client,
         "127.0.0.1", port, XIODevice_ReadWrite, XAbstractSocket_AnyIPProtocol);
@@ -148,6 +152,10 @@ static bool test_create_destroy(void)
     XTcpServer_init(&stackServer);
     TEST_ASSERT(XTcpServer_isListening(&stackServer) == false, "栈初始化后不应在监听");
     XTcpServer_close(&stackServer);
+    /* [2026-12-11 xtcpserver-leak] 栈对象必须配对析构：XTcpServer_init 建了
+     * 内部 XVector（以及后续协议栈簿记），只 close 不 deinit 会把容器壳
+     * 整片留给 ASan（实测 104B/1）。 */
+    XClassDeinit(&stackServer);
 
     TEST_PASS("创建/销毁测试");
     return true;
@@ -864,7 +872,7 @@ static bool test_multi_frame_transfer(void)
         int64_t n;
 
         /* --- 客户端 -> 服务端 --- */
-        memset(out, 'A' + (round % 26), (size_t)kFrameLen);
+        XMemset(out, 'A' + (round % 26), (size_t)kFrameLen);
         out[kFrameLen] = '\0';
         TEST_ASSERT(XIODevice_write_1((XIODevice*)client, out, kFrameLen)
                     == kFrameLen, "客户端写应完整");
@@ -884,7 +892,7 @@ static bool test_multi_frame_transfer(void)
             break;
         }
         n = XIODevice_read_1((XIODevice*)accepted, s_buf, kFrameLen);
-        if (n != kFrameLen || memcmp(s_buf, out, (size_t)kFrameLen) != 0) {
+        if (n != kFrameLen || XMemcmp(s_buf, out, (size_t)kFrameLen) != 0) {
             XPrintf("  [失败] 第%d轮 c2s 内容不符（n=%lld）\n", round,
                     (long long)n);
             break;
@@ -892,7 +900,7 @@ static bool test_multi_frame_transfer(void)
         ++c2s;
 
         /* --- 服务端 -> 客户端 --- */
-        memset(out, 'a' + (round % 26), (size_t)kFrameLen);
+        XMemset(out, 'a' + (round % 26), (size_t)kFrameLen);
         out[kFrameLen] = '\0';
         TEST_ASSERT(XIODevice_write_1((XIODevice*)accepted, out, kFrameLen)
                     == kFrameLen, "服务端写应完整");
@@ -911,7 +919,7 @@ static bool test_multi_frame_transfer(void)
             break;
         }
         n = XIODevice_read_1((XIODevice*)client, s_buf, kFrameLen);
-        if (n != kFrameLen || memcmp(s_buf, out, (size_t)kFrameLen) != 0) {
+        if (n != kFrameLen || XMemcmp(s_buf, out, (size_t)kFrameLen) != 0) {
             XPrintf("  [失败] 第%d轮 s2c 内容不符（n=%lld）\n", round,
                     (long long)n);
             break;
@@ -1101,6 +1109,11 @@ int XTcpServerTest_run(void)
             XPrintf("  [失败] %s\n", kCases[i].name);
         }
     }
+    /* [2026-12-11 xtcpserver-leak] 各用例用 deleteLater 收尾，但
+     * processEvents 不保证排空 DeferredDelete 投递事件；套件末尾显式冲刷
+     * 一次，把仍排队待删的客户端/服务器兑现，避免进程退出时被 LSan 记为
+     * 泄漏。 */
+    XCoreApplication_sendPostedEvents(NULL, XEVENT_TYPE_DEFERRED_DELETE);
     XPrintf("\n========== XTcpServer 回归完成: %d 通过, %d 失败 ==========\n",
             n - failed, failed);
     return failed;

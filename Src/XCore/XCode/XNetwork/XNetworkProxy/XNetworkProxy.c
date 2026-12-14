@@ -90,7 +90,7 @@ XVtable* XNetworkProxyQuery_class_init(void) {
 
 void XNetworkProxyQuery_init(XNetworkProxyQuery* query) {
     if (!query) return;
-    memset(((XClass*)query) + 1, 0, sizeof(XNetworkProxyQuery) - sizeof(XClass));
+    XMemset(((XClass*)query) + 1, 0, sizeof(XNetworkProxyQuery) - sizeof(XClass));
     XClass_init(&query->base);
     XClassGetVtable(query) = XNetworkProxyQuery_class_init();
     query->queryType = XNetworkProxyQuery_TcpSocket;
@@ -300,7 +300,7 @@ XVtable* XNetworkProxy_class_init(void) {
 
 void XNetworkProxy_init(XNetworkProxy* proxy) {
     if (!proxy) return;
-    memset(((XClass*)proxy) + 1, 0, sizeof(XNetworkProxy) - sizeof(XClass));
+    XMemset(((XClass*)proxy) + 1, 0, sizeof(XNetworkProxy) - sizeof(XClass));
     XClass_init(&proxy->base);
     XClassGetVtable(proxy) = XNetworkProxy_class_init();
     proxy->type = XNetworkProxy_DefaultProxy;
@@ -530,7 +530,7 @@ XVtable* XNetworkProxyFactory_class_init(void) {
 
 void XNetworkProxyFactory_init(XNetworkProxyFactory* factory, XNetworkProxyFactory_QueryFunc queryFunc) {
     if (!factory) return;
-    memset(((XClass*)factory) + 1, 0, sizeof(XNetworkProxyFactory) - sizeof(XClass));
+    XMemset(((XClass*)factory) + 1, 0, sizeof(XNetworkProxyFactory) - sizeof(XClass));
     XClass_init(&factory->base);
     XClassGetVtable(factory) = XNetworkProxyFactory_class_init();
     factory->queryProxy = queryFunc;

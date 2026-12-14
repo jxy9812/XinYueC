@@ -49,8 +49,12 @@ static void VXDdnsClient_deinit(XClass* object)
         return;
     self = (XDdnsClient*)object;
     d = self->m_d;
-    if (!d)
+    if (!d) {
+        /* [2026-12-11 ASan] 私有块缺失也必须回调父类，否则基类
+         * m_signalSlot 等资源泄漏。 */
+        XClass_Deinit_Parent(XObject, object);
         return;
+    }
     if (d->m_checkTimer) {
         XObject_killTimer((XObject*)self, d->m_checkTimer);
         d->m_checkTimer = 0;
@@ -76,6 +80,10 @@ static void VXDdnsClient_deinit(XClass* object)
 #undef XDNS_FREE_STR
     XFree_System(d);
     self->m_d = NULL;
+    /* [2026-12-11 ASan] XObject 派生类 deinit 必须以父类回调收尾：旧实现
+     * 到此直接 return ⇒ connect_2 建的 m_signalSlot 与基类资源永不释放
+     * （ASan ddns 2112B/20：4 套管理器 + HashMap/Vector/桶缓冲）。 */
+    XClass_Deinit_Parent(XObject, object);
 }
 
 static void VXDdnsClient_timerEvent(XObject* obj, XTimerEvent* event)
@@ -103,7 +111,7 @@ void XDdnsClient_init(XDdnsClient* obj)
 {
     if (!obj)
         return;
-    memset(obj, 0, sizeof(XDdnsClient));
+    XMemset(obj, 0, sizeof(XDdnsClient));
     XObject_init((XObject*)obj);
     XClassSetVtable(obj, XDdnsClient);
     obj->m_d = (XDdnsClientPrivate*)XCalloc_System(
@@ -206,7 +214,7 @@ static bool xdns_scan_first_ipv4(const char* body, char* outIp, size_t cap)
             if (matched && o[0] != 0u) {
                 size_t len = (size_t)(q - p);
                 if (len < cap) {
-                    memcpy(outIp, p, len);
+                    XMemcpy(outIp, p, len);
                     outIp[len] = '\0';
                     return true;
                 }
@@ -246,7 +254,7 @@ static bool xdns_extract_ip(const char* body, XDdnsRecordType type,
     len = (size_t)(end - begin);
     if (len == 0 || len >= cap)
         return false;
-    memcpy(outIp, begin, len);
+    XMemcpy(outIp, begin, len);
     outIp[len] = '\0';
 
     /* 形态校验：必须解析为 IP，且与记录类型同族（A↔IPv4，AAAA↔IPv6）。 */
@@ -445,14 +453,14 @@ bool XDdnsClient_checkNow(XDdnsClient* self)
     }
 
     d->m_state = (uint32_t)XDdnsClientState_Updating;
-    memset(&ctx, 0, sizeof(ctx));
+    XMemset(&ctx, 0, sizeof(ctx));
     ctx.m_accessKeyId = keyId;
     ctx.m_accessSecret = keySecret;
     ctx.m_domain = domain;
     ctx.m_rr = rr;
     ctx.m_type = d->m_type;
     ctx.m_endpoint = endpoint;
-    memset(&record, 0, sizeof(record));
+    XMemset(&record, 0, sizeof(record));
 
     /* 1) 查询现有记录 */
     if (!d->m_provider->buildQueryUrl(&ctx, url, sizeof(url))

@@ -15,6 +15,7 @@
  *             独立 vbase 避开。
  */
 #include "HsfServerIoVfd.h"
+#include "XMemory.h"
 
 #include "HsfServerBus.h"
 #include "HsfServerConfig.h"
@@ -223,7 +224,7 @@ static bool vfdMountBrand(HsfServerIoVfd* st)
          * 只有变频器这一处漏了。
          * 框架侧另有兜底（setUnitLimits 夹住离谱值 + 静默闸饥饿逃逸），
          * 但根因在本处 ⇒ 本处必须清零。 */
-        memset(&lim, 0, sizeof(lim));
+        XMemset(&lim, 0, sizeof(lim));
         lim.m_maxReadRegisters = bind->m_protocol->m_maxReadRegisters;
         lim.m_rangeBarrier = bind->m_protocol->m_rangeBarrier;
         lim.m_singleWriteOnly = bind->m_protocol->m_singleWriteOnly;
@@ -259,7 +260,7 @@ XVtable* HsfServerIoVfd_class_init(void)
 void HsfServerIoVfd_init(HsfServerIoVfd* st)
 {
     if (!st) return;
-    memset(st, 0, sizeof(*st));
+    XMemset(st, 0, sizeof(*st));
     XObject_init((XObject*)st);
     XClassGetVtable(st) = HsfServerIoVfd_class_init();
     st->m_unitId = -1;
@@ -333,8 +334,8 @@ void HsfServerIoVfd_unmount(HsfServerIoVfd* st)
     st->m_bus = NULL;
     st->m_map = NULL;
     st->m_unitId = -1;
-    memset(st->m_vbaseBuilt, 0, sizeof(st->m_vbaseBuilt));
-    memset(st->m_vbase, 0, sizeof(st->m_vbase));
+    XMemset(st->m_vbaseBuilt, 0, sizeof(st->m_vbaseBuilt));
+    XMemset(st->m_vbase, 0, sizeof(st->m_vbase));
     st->m_mounted = false;
 }
 

@@ -154,7 +154,7 @@ static bool test_init_deinit(void)
     /* 与 XXmlStreamReader_create 一致：struct + 私有数据 */
     XXmlStreamReader* r = (XXmlStreamReader*)XMalloc_System(sizeof(XXmlStreamReader) + 4096);
     if (!r) { TEST_FAIL("XMalloc_System", "内存分配失败"); return false; }
-    memset(r, 0, sizeof(XXmlStreamReader) + 4096);
+    XMemset(r, 0, sizeof(XXmlStreamReader) + 4096);
     XXmlStreamReader_init(r);
     TEST_PASS("XXmlStreamReader_init");
     XClassDeinit(r);
@@ -332,6 +332,13 @@ static bool test_entity_resolver(void)
 
     XXmlStreamEntityResolver_init(resolver);
     TEST_PASS("EntityResolver_init");
+    /* [xdata-leak 防回潮] 对 create 出来的对象二次 init 后仍须保持「堆壳归属」：
+     * XClassDelete 在 XClass_delete_base 里对 !is_heap 早退（只析构不释放壳）
+     * ⇒ 归属位一旦被二次 init 复位，解析器壳每次漏 64B（ASan 基线实测）。 */
+    if (resolver) {
+        if (Class_IsHeap(resolver)) TEST_PASS("EntityResolver_init 保堆归属");
+        else { TEST_FAIL("EntityResolver_init 堆归属", "二次 init 复位了 m_is_heap"); all_pass = false; }
+    }
 
     XXmlStreamReader_setEntityResolver(r, resolver);
     if (XXmlStreamReader_entityResolver(r) == resolver) TEST_PASS("set/get EntityResolver");
@@ -1749,8 +1756,8 @@ static bool test_uninitialized_copy_move(void)
         XClassDelete(source);
         return false;
     }
-    memset(copied, 0, sizeof(XXmlStreamReader) + 4096);
-    memset(moved, 0, sizeof(XXmlStreamReader) + 4096);
+    XMemset(copied, 0, sizeof(XXmlStreamReader) + 4096);
+    XMemset(moved, 0, sizeof(XXmlStreamReader) + 4096);
 
     XClassCopy((XClass*)copied, (const XClass*)source);
     if (XXmlStreamReader_tokenType(copied) == XXmlStream_StartElement &&

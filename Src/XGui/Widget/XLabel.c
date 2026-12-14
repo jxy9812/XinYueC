@@ -26,10 +26,11 @@
  *               激活时焦点转交伙伴（抽象按钮改 animateClick）；
  *             - 交互：LinksAccessibleByMouse 下悬停发 linkHovered、
  *               按下再释放于同一链接发 linkActivated；openExternalLinks
- *               置真时交平台服务外开（XPlatformServices_openUrlOnce），
- *               外开被受理则**不再发 linkActivated**（对标 Qt
- *               qwidgettextcontrol.cpp:2957-2962），打开失败（内嵌/无桌面
- *               后端恒 false）仍兜底发 linkActivated；
+ *               置真时交平台服务外开（XPlatformServices_openUrlOnce）并
+ *               **不再发 linkActivated**（对标 Qt qwidgettextcontrol.cpp:
+ *               2956-2962：openUrl 的返回值被忽略，外开失败同样不发）；
+ *               无平台集成（XPLATFORMINTEGRATION_ON == 0，⇔ Qt 的
+ *               QT_NO_DESKTOPSERVICES）时恒发 linkActivated；
  *             - 选择：setSelection 为程序化子集（UTF-16 码元偏移），并
  *               支持鼠标拖选、左键双击选词及方向键/Home/End/Ctrl+A
  *               键盘选择；选区状态机自 2026-09-19 审计对齐迁移起由
@@ -783,29 +784,43 @@ static void label_emitHoverLeave(XLabel* self)
 }
 
 /**
- * @brief      链接激活统一出口（外链开关 + 兜底）。
+ * @brief      链接激活统一出口（外链开关 + 无平台集成回落）。
  * @details    对标 Qt QWidgetTextControlPrivate::activateLinkUnderCursor
- *             （qwidgettextcontrol.cpp:2957-2962）：openExternalLinks 为
- *             真时交桌面服务外开（QDesktopServices::openUrl）**且不发
- *             linkActivated**，为假时才发信号。X 的 P0-12 兜底口径：平台
- *             外开**失败**（嵌入式/无桌面后端恒 false）仍发 linkActivated，
- *             不静默丢信号——与 Qt 的 QT_NO_DESKTOPSERVICES 编译口径
- *             （qwidgettextcontrol.cpp:2956 的 #ifndef QT_NO_DESKTOPSERVICES
- *             把整段外开裁掉、恒发信号）等价。
+ *             （qwidgettextcontrol.cpp:2956-2962）：
+ *             ```cpp
+ *             #ifndef QT_NO_DESKTOPSERVICES
+ *                 if (openExternalLinks)
+ *                     QDesktopServices::openUrl(href);   // 返回值被忽略
+ *                 else
+ *             #endif
+ *                     emit linkActivated(href);
+ *             ```
+ *             即 openExternalLinks 为真时**只调外开、无论成功与否都不发
+ *             linkActivated**（Qt 不看 openUrl 的 bool 结果）；为假才发信号。
+ *             编译期没有桌面服务（Qt 的 QT_NO_DESKTOPSERVICES ⇔ 本框架的
+ *             XPLATFORMINTEGRATION_ON == 0）时整段外开被裁掉 ⇒ 恒发信号。
+ *             X 旧实现把「外开被拒」也兜底成 linkActivated，与外链开关的
+ *             文档契约（"instead of emitting the linkActivated() signal"，
+ *             qlabel.cpp:619-633）相反，已按 Qt 原文订正。
  * @note       壳的两条激活路径（鼠标释放命中链接、键盘回车命中选区）都
- *             经本函数，标志语义与内持控制器（XTextControl 的同名开关，
- *             xtc_activateLinkUnderCursor）保持一致。
+ *             经本函数，XLabel 的可观察行为以本函数为准。内持
+ *             XTextControl 的同名开关只作标志同步；其
+ *             xtc_activateLinkUnderCursor 仍保留「外开失败兜底发信号」的
+ *             旧口径（该控制器不在 QLabel 对齐范围，登记为遗留）。
  */
 static void label_activateLink(XLabel* label, const XString* href)
 {
-    bool opened = false;
     if (!label || !href) return;
-    if (label->m_openExternalLinks) {
 #if XPLATFORMINTEGRATION_ON
-        opened = XPlatformServices_openUrlOnce(XString_toUtf8(href));
-#endif /* XPLATFORMINTEGRATION_ON */
-        if (opened) return; /* 外开已受理 ⇒ 不再发 linkActivated。 */
+    if (label->m_openExternalLinks) {
+        /* Qt 6.8：openUrl 的返回值被忽略——外开失败也不发 linkActivated
+         * （不把外链误当内链派发给应用）。 */
+        XPlatformServices_openUrlOnce(XString_toUtf8(href));
+        return;
     }
+#else
+    /* 无平台集成（⇔ QT_NO_DESKTOPSERVICES）：外开整段裁掉，落下去发信号。 */
+#endif /* XPLATFORMINTEGRATION_ON */
     label_emitLinkSignal(label, (size_t)XLabel_linkActivated_signal, href);
 }
 
@@ -3111,7 +3126,8 @@ static void VXLabel_mousePressEvent(XWidget* self, XEvent* event)
     XEvent_ignore(event);
 }
 
-/** @brief 鼠标释放：按下与释放命中同一链接时发 linkActivated。 */
+/** @brief 鼠标释放：按下与释放命中同一链接时交 label_activateLink
+ *         （外链开关为真则外开、不发 linkActivated；否则发 linkActivated）。 */
 static void VXLabel_mouseReleaseEvent(XWidget* self, XEvent* event)
 {
     XLabel* label = (XLabel*)self;
@@ -3215,8 +3231,9 @@ static void VXLabel_mouseDoubleClickEvent(XWidget* self, XEvent* event)
 /**
  * @brief      光标处链接激活（键盘回车路径，增量：LinksAccessibleByKeyboard）。
  * @details    对标控制器回车分支：有选区即消费事件；选区与链接区间
- *             相交时发射 linkActivated（使用标签自有 href 保真，见
- *             label_buildControlHtml 的 href 承载说明）。
+ *             相交时交 label_activateLink 按外链开关处置（为真则平台外开、
+ *             不再发信号；为假发 linkActivated；使用标签自有 href 保真，
+ *             见 label_buildControlHtml 的 href 承载说明）。
  * @return     事件是否被消费（有选区即 true，对标控制器无条件 accept）。
  */
 static bool label_activateLinkAtCursor(XLabel* label)
@@ -4318,7 +4335,8 @@ void XLabel_setTextInteractionFlags(XLabel* self,
 
 void XLabel_setSelection(XLabel* self, int start, int length)
 {
-    int total;
+    int total, end;
+    bool applied = false;
     if (!self) return;
     /* QLabelPrivate::needTextControl() keeps a control for rich text, for
        selectable text, or whenever the label has a non-NoFocus policy (for
@@ -4331,30 +4349,37 @@ void XLabel_setSelection(XLabel* self, int start, int length)
           XLabelTextInteraction_TextSelectableByKeyboard)) == 0u &&
         XWidget_focusPolicy((XWidget*)self) == XWidgetFocusPolicy_NoFocus)
         return;
+    if (!self->m_textControl || !self->m_displayText) return;
     self->m_textSelecting = false;
-    if (start < 0 || length < 0) {
-        /* 任一参数为 -1：清除选择（塌陷控制器光标）。 */
-        label_collapseSelection(self);
-        XWidget_update((XWidget*)self);
-        return;
-    }
     total = (int)XString_length_base((XContainer*)self->m_displayText);
-    /* 对标 QLabel::setSelection（qlabel.cpp:700-710）走 QTextCursor
-       两次 setPosition：起点越界时 Qt 不动光标（保持现状）；终点越界
-       时 KeepAnchor 的 setPosition 被拒绝，光标停在起点 ⇒ 无选区。
-       此前两端各自钳位会得到"截短选区"，与 Qt 可观察结果不同。 */
-    if (start > total)
-        return;
-    if (start + length > total) {
+    /* 对标 QLabel::setSelection（qlabel.cpp:700-710）：对 QTextCursor 做
+       两次独立 setPosition——先 setPosition(start)（MoveAnchor，锚点并到
+       起点），再 setPosition(start + length, KeepAnchor)。QTextCursor::
+       setPosition 对每次调用单独判越界（qtextcursor.cpp:1121-1144：
+       `pos < 0 || pos >= d->priv->length()` 时告警并 return，不改光标；
+       文档 length = 文本长度 + 1 ⇒ 合法位置为 [0, total]），因此：
+       ① start 越界 ⇒ 第一次被拒，光标保持原状；
+       ② start + length 越界 ⇒ 第二次被拒，保留第一次的结果（光标停在
+          start、无选区）；
+       ③ 第二次有效而第一次被拒 ⇒ 位置按 KeepAnchor 相对**原锚点**移动
+          （两次调用各自独立判界）；
+       两次都越界才是整体无操作（不清既有选区、不重绘）。
+       旧实现把「任一参数为 -1」当作清选区，与 Qt 不符——Qt 的 -1 只是
+       越界位置被拒，既有选区原样保留。 */
+    if (start >= 0 && start <= total) {
         int at = label_utf16ToByte(self, start);
-        label_setCursorSelection(self, at, at);
-        XWidget_update((XWidget*)self);
-        return;
+        label_setCursorSelection(self, at, at);   /* setPosition(start), MoveAnchor */
+        applied = true;
     }
-    /* 选区承载迁控制器：锚点=起点、光标=终点（UTF-16 → 文档字节）。 */
-    label_setCursorSelection(self, label_utf16ToByte(self, start + length),
-                             label_utf16ToByte(self, start));
-    XWidget_update((XWidget*)self);
+    end = start + length;
+    if (end >= 0 && end <= total) {
+        int anchor = 0;
+        label_ctlCursor(self, NULL, &anchor);     /* KeepAnchor：锚点保持不动 */
+        label_setCursorSelection(self, label_utf16ToByte(self, end), anchor);
+        applied = true;
+    }
+    if (applied)
+        XWidget_update((XWidget*)self);
 }
 
 bool XLabel_hasSelectedText(const XLabel* self)

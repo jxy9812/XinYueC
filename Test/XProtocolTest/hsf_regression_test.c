@@ -362,7 +362,7 @@ typedef struct {
 static bool hubFixtureMake(HubFixture* fx)
 {
     if (!fx) return false;
-    memset(fx, 0, sizeof(*fx));
+    XMemset(fx, 0, sizeof(*fx));
     fx->model = XVirtualModelDigital_create(16);
     fx->client = XModbusVirtualClient_create(fx->model);
     fx->hub = XModbusHub_create();
@@ -690,7 +690,7 @@ static void testB_historyParseContract(void)
     XPrintf("--- B 客户端历史应答解析契约 ---\n");
     CHECK("B 载荷构造成功", bytes != NULL);
     if (!bytes) return;
-    memset(&page, 0, sizeof(page));
+    XMemset(&page, 0, sizeof(page));
     CHECK("B 解析成功",
           HsfHistoryPage_parse(XByteArray_constData(bytes),
                               (uint32_t)XByteArray_size_base(bytes), &page));
@@ -938,7 +938,7 @@ static void testD1_sectionDoubleClickedEmits(void)
     XHeaderView* hh;
 
     XPrintf("--- D1 表头双击信号（真实发射点 + 载荷）---\n");
-    memset(&g_hdrProbe, 0, sizeof(g_hdrProbe));
+    XMemset(&g_hdrProbe, 0, sizeof(g_hdrProbe));
     hh = XHeaderView_create(NULL, 0, 0);
     CHECK("D1 表头建成", hh != NULL);
     if (!hh) return;
@@ -986,7 +986,7 @@ static void testD2_sectionEnteredEmits(void)
     XHeaderView* hh;
 
     XPrintf("--- D2 表头悬停进入信号（真实发射点 + 载荷）---\n");
-    memset(&g_hdrProbe, 0, sizeof(g_hdrProbe));
+    XMemset(&g_hdrProbe, 0, sizeof(g_hdrProbe));
     hh = XHeaderView_create(NULL, 0, 0);
     CHECK("D2 表头建成", hh != NULL);
     if (!hh) return;
@@ -1033,7 +1033,7 @@ static void testD3_sortIndicatorFlipsOnRelease(void)
     XHeaderView* hh;
 
     XPrintf("--- D3/D4 排序指示器（释放时翻转 + 可读）---\n");
-    memset(&g_hdrProbe, 0, sizeof(g_hdrProbe));
+    XMemset(&g_hdrProbe, 0, sizeof(g_hdrProbe));
     hh = XHeaderView_create(NULL, 0, 0);
     CHECK("D3 表头建成", hh != NULL);
     if (!hh) return;
@@ -1329,7 +1329,7 @@ static void testD7_nullSignalIdContract(void)
     int before = 0;
 
     XPrintf("--- D7 信号函数 NULL 取 id 约定（不崩、不发射）---\n");
-    memset(&g_hdrProbe, 0, sizeof(g_hdrProbe));
+    XMemset(&g_hdrProbe, 0, sizeof(g_hdrProbe));
 
     /* ① 以 NULL 调用取 id：不得崩。 */
     id = XObject_signalIdOf(
@@ -1688,7 +1688,7 @@ static void testE2_clientParserVsPythonPayload(void)
     bytes = hexDecode(kPyHistoryHex, &len);
     CHECK("E2 固化载荷解码成功", bytes != NULL && len > 0);
     if (!bytes) return;
-    memset(&page, 0, sizeof(page));
+    XMemset(&page, 0, sizeof(page));
     CHECK("E2 真实载荷解析成功",
           HsfHistoryPage_parse(bytes, len, &page));
     CHECK("E2 total 解析正确（10）", page.m_total == 10,
@@ -2018,7 +2018,7 @@ static void testE4_frameworkVsAppLineConsistency(void)
     int waited;
 
     XPrintf("--- E4(d) 框架 Hub 回填 ↔ app 设备站读值 ---\n");
-    memset(&bus, 0, sizeof(bus));
+    XMemset(&bus, 0, sizeof(bus));
     HsfServerIoTempHum_init(&station);
 
     model = XVirtualModelTempHum_create();
@@ -2131,13 +2131,13 @@ static int64_t logCaptureWrite(void* userData, const char* data, size_t size)
         nb = (char*)XMalloc_System(cap);
         if (!nb) { c->m_failed = true; return -1; }
         if (c->m_buf) {
-            memcpy(nb, c->m_buf, c->m_len);
+            XMemcpy(nb, c->m_buf, c->m_len);
             XFree_System(c->m_buf);
         }
         c->m_buf = nb;
         c->m_cap = cap;
     }
-    memcpy(c->m_buf + c->m_len, data, size);
+    XMemcpy(c->m_buf + c->m_len, data, size);
     c->m_len += size;
     c->m_buf[c->m_len] = '\0';
     return (int64_t)size;
@@ -2167,8 +2167,8 @@ static void testF1F2_failureObservabilityAndStallDiag(void)
     XPrintfOutputScope scope;
 
     XPrintf("--- F1/F2 失败可观测日志 + 块级陈旧诊断 ---\n");
-    memset(&cap, 0, sizeof(cap));
-    memset(&scope, 0, sizeof(scope));
+    XMemset(&cap, 0, sizeof(cap));
+    XMemset(&scope, 0, sizeof(scope));
 
     CHECK("F1 装配（虚拟从站 + Hub）", hubFixtureMake(&fx));
     if (fx.devId < 0) { hubFixtureFree(&fx); return; }
@@ -2511,7 +2511,7 @@ static void testI1_aiSnapshotResponse(void)
     CHECK("I1 分发成功", iDispatch(HSF_CMD_AI_SNAPSHOT, bytes));
     CHECK("I1 订阅者被通知一次（应答不再被静默丢弃）", s_iAiCb == 1,
           "cb=%d", s_iAiCb);
-    memset(ua, 0, sizeof(ua));
+    XMemset(ua, 0, sizeof(ua));
     n = HsfLinkClient_aiValues(ua, &mask);
     CHECK("I1 通道数被应答刷新", n == 2, "n=%d", n);
     CHECK("I1 有效位掩码被应答刷新", mask == 0x1, "mask=0x%X",
@@ -2667,7 +2667,7 @@ static void testI5_vfdSnapshotResponse(void)
     const XVfdStatus* got;
 
     XPrintf("--- I5 变频器快照应答 ---\n");
-    memset(&st, 0, sizeof(st));
+    XMemset(&st, 0, sizeof(st));
     st.m_validMask = XVfdField_RunState | XVfdField_Running |
                      XVfdField_OutputFreqHz | XVfdField_SpeedRpm;
     st.m_valid = true;
@@ -2739,7 +2739,7 @@ static void testI6_malformedPayloads(void)
         CHECK("I6 空载荷分发不崩（按命令码）",
               HsfLinkClient_testDispatchResponse(cmds[i], NULL, 0));
     }
-    memset(ua, 0, sizeof(ua));
+    XMemset(ua, 0, sizeof(ua));
     CHECK("I6 畸形载荷后模拟量 model 保持原值",
           HsfLinkClient_aiValues(ua, &mask) == 2 && ua[0] == 1500 &&
               ua[1] == 4000,
@@ -2766,7 +2766,7 @@ static void testI6_malformedPayloads(void)
         if (errBytes) {
             CHECK("I6 模拟量失败包络分发不崩",
                   iDispatch(HSF_CMD_AI_SNAPSHOT, errBytes));
-            memset(ua, 0, sizeof(ua));
+            XMemset(ua, 0, sizeof(ua));
             CHECK("I6 模拟量失败包络不清空 model（仍 2 通道）",
                   HsfLinkClient_aiValues(ua, &mask) == 2 && ua[0] == 1500,
                   "n=%d ua0=%d", HsfLinkClient_aiValues(ua, &mask), ua[0]);
@@ -2921,8 +2921,8 @@ static void leakFailureLogPath(void)
     LogCapture cap;
     XPrintfOutputScope scope;
 
-    memset(&cap, 0, sizeof(cap));
-    memset(&scope, 0, sizeof(scope));
+    XMemset(&cap, 0, sizeof(cap));
+    XMemset(&scope, 0, sizeof(scope));
     /* 虚拟从站单次最多 16 点 ⇒ 读 17 点必回异常帧 ⇒ 触发「读组失败」日志
      * （每设备每秒限频一条；夹具每轮新建 ⇒ lastErrLogMs=0 ⇒ 恰好一条）。
      * 同时走一遍日志捕获作用域（push/pop 的管路生命周期也归本工作集）。 */
@@ -2994,7 +2994,7 @@ static void leakWorkload(void)
         uint8_t* bytes = hexDecode(kPyHistoryHex, &len);
         if (bytes) {
             HsfHistoryPage page;
-            memset(&page, 0, sizeof(page));
+            XMemset(&page, 0, sizeof(page));
             (void)HsfHistoryPage_parse(bytes, len, &page);
             XFree_System(bytes);
         }
@@ -3075,9 +3075,12 @@ static XByteArray* buildHistoryRowPayload(int64_t ts, double pressMpa,
     XBsonArray_append_move_base(row, v);
     XBsonValue_delete(v);
     for (i = 8; i < 12; ++i) {           /* flow..total_unit */
-        v = XBsonValue_create_null();
+        /* [119 分配泄漏根修] i==10 且有值时**直接**建 double，不先建
+         * null 壳再覆盖 —— 旧写法那只 null 壳无人释放（48B/次）。 */
         if (i == 10 && flowTotal >= 0.0) {   /* flow_total（显示列 10） */
             v = XBsonValue_create_double(flowTotal);
+        } else {
+            v = XBsonValue_create_null();
         }
         XBsonArray_append_move_base(row, v);
         XBsonValue_delete(v);
@@ -3175,7 +3178,7 @@ static void testN6_historyTsAndAbnormalCriteria(void)
     bytes = buildHistoryRowPayload(ts, -1.0, NULL, -1.0, -1.0);
     CHECK("§N6 造载荷成功", bytes != NULL);
     if (bytes) {
-        memset(&page, 0, sizeof(page));
+        XMemset(&page, 0, sizeof(page));
         CHECK("§N6 解析成功",
               HsfHistoryPage_parse(XByteArray_constData(bytes),
                                    (uint32_t)XByteArray_size_base(bytes), &page));
@@ -3185,20 +3188,23 @@ static void testN6_historyTsAndAbnormalCriteria(void)
                   strcmp(page.m_rows[0].m_cells[0], expect) == 0,
                   "显示=%s 期望=%s", page.m_rows[0].m_cells[0], expect);
         }
-        XFree_System(bytes);
+        /* [119 分配泄漏根修] toBson 返回 XByteArray_create 堆对象
+         * (XBsonDocument.c) ⇒ 须 XClassDelete 释放其共享数据缓冲；
+         * XFree_System 只放壳、漏数据 (5 处同)。 */
+        XClassDelete((XClass*)bytes);
     }
 
     /* ---- ② 异常行：有压差数值但**无越限说明** ⇒ 不是异常行 ---- */
     bytes = buildHistoryRowPayload(0, 0.4992, "", -1.0, -1.0);
     if (bytes) {
-        memset(&page, 0, sizeof(page));
+        XMemset(&page, 0, sizeof(page));
         (void)HsfHistoryPage_parse(XByteArray_constData(bytes),
                                    (uint32_t)XByteArray_size_base(bytes), &page);
         CHECK("§N6 有压差数值但无越限说明 ⇒ 不标异常行",
               page.m_count == 1 && !page.m_rows[0].m_abnormal,
               "count=%d abnormal=%d", page.m_count,
               page.m_count ? (int)page.m_rows[0].m_abnormal : -1);
-        XFree_System(bytes);
+        XClassDelete((XClass*)bytes);   /* 119 泄漏根修：同首处 */
     }
 
     /* ---- ②b 异常行：**正累计有值**（显示列 10）但无压差越限 ⇒ 仍不是异常行
@@ -3207,40 +3213,40 @@ static void testN6_historyTsAndAbnormalCriteria(void)
      * 锁住"有正累计 ≠ 异常"。 */
     bytes = buildHistoryRowPayload(0, 0.4992, "", -1.0, 119.36);
     if (bytes) {
-        memset(&page, 0, sizeof(page));
+        XMemset(&page, 0, sizeof(page));
         (void)HsfHistoryPage_parse(XByteArray_constData(bytes),
                                    (uint32_t)XByteArray_size_base(bytes), &page);
         CHECK("§N6 正累计有值但无压差越限 ⇒ 不标异常行（旧判据会整表误标）",
               page.m_count == 1 && !page.m_rows[0].m_abnormal,
               "count=%d abnormal=%d", page.m_count,
               page.m_count ? (int)page.m_rows[0].m_abnormal : -1);
-        XFree_System(bytes);
+        XClassDelete((XClass*)bytes);   /* 119 泄漏根修：同首处 */
     }
 
     /* ---- ③ 异常行：压差**有越限说明** ⇒ 标异常行 ---- */
     bytes = buildHistoryRowPayload(0, 0.4992, "超上限", -1.0, -1.0);
     if (bytes) {
-        memset(&page, 0, sizeof(page));
+        XMemset(&page, 0, sizeof(page));
         (void)HsfHistoryPage_parse(XByteArray_constData(bytes),
                                    (uint32_t)XByteArray_size_base(bytes), &page);
         CHECK("§N6 压差有越限说明 ⇒ 标异常行",
               page.m_count == 1 && page.m_rows[0].m_abnormal,
               "count=%d abnormal=%d", page.m_count,
               page.m_count ? (int)page.m_rows[0].m_abnormal : -1);
-        XFree_System(bytes);
+        XClassDelete((XClass*)bytes);   /* 119 泄漏根修：同首处 */
     }
 
     /* ---- ④ 异常行：浊度越限（≥20 NTU）⇒ 标异常行（口径不变，防回归） ---- */
     bytes = buildHistoryRowPayload(0, -1.0, "", 25.0, -1.0);
     if (bytes) {
-        memset(&page, 0, sizeof(page));
+        XMemset(&page, 0, sizeof(page));
         (void)HsfHistoryPage_parse(XByteArray_constData(bytes),
                                    (uint32_t)XByteArray_size_base(bytes), &page);
         CHECK("§N6 浊度越限 ⇒ 标异常行",
               page.m_count == 1 && page.m_rows[0].m_abnormal,
               "count=%d abnormal=%d", page.m_count,
               page.m_count ? (int)page.m_rows[0].m_abnormal : -1);
-        XFree_System(bytes);
+        XClassDelete((XClass*)bytes);   /* 119 泄漏根修：同首处 */
     }
 }
 
@@ -3334,8 +3340,8 @@ static bool jAuthRespond(void* userData,
     (void)userData;
     (void)challenge;
     if (methodOut) *methodOut = (uint8_t)XLinkAuthMethod_IteratedHmac;
-    memset(responseOut, 0x5A, XLINK_AUTH_NONCE_BYTES);
-    memset(hashOut, 0x5A, XLINK_AUTH_NONCE_BYTES);
+    XMemset(responseOut, 0x5A, XLINK_AUTH_NONCE_BYTES);
+    XMemset(hashOut, 0x5A, XLINK_AUTH_NONCE_BYTES);
     return true;
 }
 
@@ -3347,8 +3353,8 @@ static int jAuthLookupRejected(void* userData, const char* user,
                                uint8_t* roleOut)
 {
     (void)userData; (void)user; (void)iterationsOut; (void)roleOut;
-    memset(saltOut, 0x11, XLINK_AUTH_SALT_BYTES);
-    memset(hashOut, 0x22, XLINK_AUTH_NONCE_BYTES);
+    XMemset(saltOut, 0x11, XLINK_AUTH_SALT_BYTES);
+    XMemset(hashOut, 0x22, XLINK_AUTH_NONCE_BYTES);
     return XLinkSessionAuthLookup_Rejected;
 }
 
@@ -3360,8 +3366,8 @@ static int jAuthLookupBadUser(void* userData, const char* user,
                               uint8_t* roleOut)
 {
     (void)userData; (void)user; (void)iterationsOut; (void)roleOut;
-    memset(saltOut, 0x11, XLINK_AUTH_SALT_BYTES);
-    memset(hashOut, 0x22, XLINK_AUTH_NONCE_BYTES);
+    XMemset(saltOut, 0x11, XLINK_AUTH_SALT_BYTES);
+    XMemset(hashOut, 0x22, XLINK_AUTH_NONCE_BYTES);
     return XLinkSessionAuthLookup_BadUser;
 }
 
@@ -3488,7 +3494,7 @@ static void testJ_policyRejectSemantics(void)
 static double kBitsToFloat(uint32_t bits)
 {
     float f;
-    memcpy(&f, &bits, sizeof(f));
+    XMemcpy(&f, &bits, sizeof(f));
     return (double)f;
 }
 
@@ -3674,7 +3680,7 @@ static bool testK3_simRouteBFidelityOnce(void)
     int waited;
     bool mounted;
 
-    memset(&bus, 0, sizeof(bus));
+    XMemset(&bus, 0, sizeof(bus));
     HsfServerIoTurbidity_init(&t1);
     HsfServerIoTurbidity_init(&t2);
     HsfServerIoFlowMeter_init(&fs);
@@ -3834,13 +3840,13 @@ static void testK5_preTxQuietGate(void)
                 cQ = NULL;      /* 所有权已随 Hub。 */
                 map = XModbusMapping_create();
                 if (map) {
-                    memset(&lim, 0, sizeof(lim));
+                    XMemset(&lim, 0, sizeof(lim));
                     lim.m_preTxQuietMs = 200;   /* 只有浊度仪带闸。 */
                     /* 流量计必须带真实节拍（500ms，对齐 HSF_FLOWMETER_MIN_
                      * POLL_MS）：否则它每拍都到期，总线永远不静默，闸等不到
                      * 满足——真机装配里流量计有自己的分级节拍，闸正是在
                      * 「流量计收口后、下一轮到期前」的空窗里放行浊度仪的。 */
-                    memset(&limFlow, 0, sizeof(limFlow));
+                    XMemset(&limFlow, 0, sizeof(limFlow));
                     limFlow.m_minPollIntervalMs = 500;
                     XModbusMapping_addRangeEx(map, XModbusInputRegisters,
                                               0x0200, 22, devId, 2, 0x1010, 0, 0);
@@ -4288,7 +4294,7 @@ static void testK8_station2FunctionCodeQuirk(void)
         d4 = kReplyData(fc4Reply, &n4);
         CHECK("K8 FC04 应答数据与 FC03 逐字节一致（同一份寄存器）",
               d3 != NULL && d4 != NULL && n3 == 9 && n4 == 9 &&
-              memcmp(d3, d4, (size_t)n3) == 0,
+              XMemcmp(d3, d4, (size_t)n3) == 0,
               "fc3=%d 字节 fc4=%d 字节", n3, n4);
         /* [数据口径] DCBA：浊度 <f(0..3)、温度 <f(4..7)——基准 0.045/19.3
          * 与 K3 同源（怪癖只动功能码，不动数据）。 */
@@ -4351,7 +4357,7 @@ static void testK9_microWobbleBands(void)
     bool allInBand = true;
     bool tempInBand = true;
 
-    XPrintf("--- K9 数值微抖动（站1 恒定 / 站2 ±0.001+温度漂移 / 站5 ±2%）---\n");
+    XPrintf("--- K9 数值微抖动（站1 恒定 / 站2 ±0.001+温度漂移 / 站5 ±2%%）---\n");
 
     /* ---- 站 2：0.045±0.001 缓慢波动 + 温度 19.3±0.05 漂移 ---- */
     t2m = XVirtualModelTurbidity_create(1);
@@ -4395,7 +4401,7 @@ static void testK9_microWobbleBands(void)
             (void)XModbusVirtualModel_read(XVirtualModel_base(t2m), 0x03,
                                            0x0000, 4, b, 4, &n);
             CHECK("K9 站2 幅 0 后两拍逐位恒定（站1 同款口径可用在任一台）",
-                  memcmp(a, b, sizeof(a)) == 0);
+                  XMemcmp(a, b, sizeof(a)) == 0);
         }
     } else {
         CHECK("K9 站2 夹具建成", false);
@@ -4673,7 +4679,7 @@ static void testN5_collectPollKeysPerDevice(void)
           strcmp(HSF_CFGK_FLOWMETER_POLL_MS, "flowmeterPollMs") == 0);
     CHECK("N5 兼容键仍在（旧客户端只发 turbidityPollMs 时两台照它跑）",
           strcmp(HSF_CFGK_TURBIDITY_POLL_MS, "turbidityPollMs") == 0);
-    memset(&cfg, 0, sizeof(cfg));
+    XMemset(&cfg, 0, sizeof(cfg));
     HsfServerIo_collectConfig(&cfg);
     /* 未配 INI 时取宏缺省：两台浊度继承共同缺省，流量计取自己的宏。 */
     CHECK("N5 缺省：两台浊度取共同缺省、流量计取独立宏",
@@ -4778,7 +4784,7 @@ static void testN7_collectApplyRuntime(void)
     /* ---- ② 生效值 = 写入值（vfd 留缺省：0 = 不限制，合法） ---- */
     {
         HsfCollectConfig cfg;
-        memset(&cfg, 0, sizeof(cfg));
+        XMemset(&cfg, 0, sizeof(cfg));
         HsfServerIo_collectConfig(&cfg);
         CHECK("N7 INI 值 → collectConfig 生效值（7 周期键，vfd 缺省 0）",
               cfg.vfdPollMs == 0 &&
@@ -4810,7 +4816,7 @@ static void testN7_collectApplyRuntime(void)
     devB = HsfServerIo_busDeviceId(HsfSide_B);
     if (hubA && hubB && devA >= 0 && devB >= 0) {
         XModbusHubUnitLimits lim;
-        memset(&lim, 0, sizeof(lim));
+        XMemset(&lim, 0, sizeof(lim));
         CHECK("N7 温湿度从站约束 = 1500（写入值落到 Hub）",
               XModbusHub_getUnitLimits(hubA, devA, HSF_TEMPHUM_UNIT_ID,
                                        &lim) &&
@@ -4825,7 +4831,7 @@ static void testN7_collectApplyRuntime(void)
               "得到=%u 编译期=%d",
               (unsigned)XModbusHub_pollInterval(hubA, devA),
               (int)HSF_BUS_A_SCAN_MS);
-        memset(&lim, 0, sizeof(lim));
+        XMemset(&lim, 0, sizeof(lim));
         CHECK("N7 浊度1/浊度2/流量计从站约束 = 1300/1700/1900",
               XModbusHub_getUnitLimits(hubB, devB, HSF_TURBIDITY1_UNIT_ID,
                                        &lim) &&
@@ -4862,7 +4868,7 @@ static void testN7_collectApplyRuntime(void)
     CHECK("N7 应用停采（变频器）", HsfServerIo_applyCollectConfig(NULL));
     {
         XModbusHubUnitLimits lim;
-        memset(&lim, 0, sizeof(lim));
+        XMemset(&lim, 0, sizeof(lim));
         CHECK("N7 变频器停采 ⇒ 从站约束顶天文数字（hubUnitDue 永不到期）",
               XModbusHub_getUnitLimits(hubA, devA, HSF_VFD_UNIT_ID, &lim) &&
               lim.m_minPollIntervalMs >= kDisabledMs,
@@ -4875,7 +4881,7 @@ static void testN7_collectApplyRuntime(void)
     CHECK("N7 应用停采（温湿度）", HsfServerIo_applyCollectConfig(NULL));
     {
         XModbusHubUnitLimits lim;
-        memset(&lim, 0, sizeof(lim));
+        XMemset(&lim, 0, sizeof(lim));
         CHECK("N7 温湿度停采 ⇒ 从站约束顶天文数字",
               XModbusHub_getUnitLimits(hubA, devA, HSF_TEMPHUM_UNIT_ID,
                                        &lim) &&
@@ -4887,7 +4893,7 @@ static void testN7_collectApplyRuntime(void)
           HsfServerIo_applyCollectConfig(NULL));
     {
         XModbusHubUnitLimits lim;
-        memset(&lim, 0, sizeof(lim));
+        XMemset(&lim, 0, sizeof(lim));
         CHECK("N7 温湿度恢复后约束 = 1500",
               XModbusHub_getUnitLimits(hubA, devA, HSF_TEMPHUM_UNIT_ID,
                                        &lim) &&
@@ -4899,7 +4905,7 @@ static void testN7_collectApplyRuntime(void)
     CHECK("N7 应用停采（流量计）", HsfServerIo_applyCollectConfig(NULL));
     {
         XModbusHubUnitLimits lim;
-        memset(&lim, 0, sizeof(lim));
+        XMemset(&lim, 0, sizeof(lim));
         CHECK("N7 流量计停采 ⇒ 从站约束顶天文数字",
               XModbusHub_getUnitLimits(hubB, devB, HSF_FLOWMETER_UNIT_ID,
                                        &lim) &&
@@ -4914,8 +4920,8 @@ static void testN7_collectApplyRuntime(void)
     {
         XModbusHubUnitLimits lim1;
         XModbusHubUnitLimits lim2;
-        memset(&lim1, 0, sizeof(lim1));
-        memset(&lim2, 0, sizeof(lim2));
+        XMemset(&lim1, 0, sizeof(lim1));
+        XMemset(&lim2, 0, sizeof(lim2));
         CHECK("N7 浊度1 停采 ⇒ 约束顶天文数字",
               XModbusHub_getUnitLimits(hubB, devB, HSF_TURBIDITY1_UNIT_ID,
                                        &lim1) &&
@@ -4932,7 +4938,7 @@ static void testN7_collectApplyRuntime(void)
           HsfServerIo_applyCollectConfig(NULL));
     {
         XModbusHubUnitLimits lim;
-        memset(&lim, 0, sizeof(lim));
+        XMemset(&lim, 0, sizeof(lim));
         CHECK("N7 浊度1 恢复后约束 = 1300",
               XModbusHub_getUnitLimits(hubB, devB, HSF_TURBIDITY1_UNIT_ID,
                                        &lim) &&
@@ -5095,7 +5101,7 @@ static void testN8_turbidityColdStartLiveness(void)
     {
         /* 阈值口径前置自检：站 1 约束里静默期 = 200（站 1 是唯一配闸者）。 */
         XModbusHubUnitLimits lim;
-        memset(&lim, 0, sizeof(lim));
+        XMemset(&lim, 0, sizeof(lim));
         CHECK("N8 站 1 静默期登记 = 200ms（本段热总线的前提）",
               XModbusHub_getUnitLimits(hubB, devB, HSF_TURBIDITY1_UNIT_ID,
                                        &lim) &&
@@ -5159,7 +5165,7 @@ static void testN8_turbidityColdStartLiveness(void)
         uint64_t byRound;
         uint32_t want1;
         uint32_t want2;
-        memset(&lim, 0, sizeof(lim));
+        XMemset(&lim, 0, sizeof(lim));
         if (XModbusHub_getUnitLimits(hubB, devB, HSF_TURBIDITY1_UNIT_ID, &lim))
             quiet1 = lim.m_preTxQuietMs;
         byRound = (tickMs > 0 && groups > 0)
@@ -5956,7 +5962,7 @@ static XMSilentSlaveClient* XMSilentSlave_create(int silentUnit)
         (XMSilentSlaveClient*)XMemory_malloc(sizeof(XMSilentSlaveClient),
                                              XCLASS_DEFAULT_MEMORY_TYPE);
     if (!c) return NULL;
-    memset(c, 0, sizeof(*c));
+    XMemset(c, 0, sizeof(*c));
     XModbusClient_init(&c->m_base);
     XClassGetVtable(c) = XMSilentSlave_class_init();
     c->m_silentUnit = silentUnit;
@@ -6132,7 +6138,7 @@ static void testM3_quietGateStarvationEscape(void)
     XModbusHub_setMapping(hub, map);
     map = NULL;
     /* 站 1 配**离谱**的静默期（未初始化栈垃圾的等效值）。 */
-    memset(&lim, 0, sizeof(lim));
+    XMemset(&lim, 0, sizeof(lim));
     lim.m_preTxQuietMs = 0xFFFFFFFFu;
     CHECK("M3 站 1 静默期登记（离谱值）",
           XModbusHub_setUnitLimits(hub, devId, 1, &lim));
@@ -6452,7 +6458,7 @@ static void testQ5_chunkBandDisjointFromPageSizes(void)
 static void testR1_rowVisibleBasics(void)
 {
     HsfAlarmFilter f;
-    memset(&f, 0, sizeof(f));
+    XMemset(&f, 0, sizeof(f));
     /* 无条件（NULL filter）= 全部可见（防御口径）。 */
     CHECK("R1 filter=NULL 恒可见（不崩）",
           HsfAlarmLogic_rowVisible(NULL, 1000, "变频器", "M512", "数据过期"));
@@ -6478,7 +6484,7 @@ static void testR1_rowVisibleBasics(void)
 static void testR2_timeWindow(void)
 {
     HsfAlarmFilter f;
-    memset(&f, 0, sizeof(f));
+    XMemset(&f, 0, sizeof(f));
     CHECK("R2 无界可见", HsfAlarmLogic_rowVisible(&f, 5000, "k", "n", "s"));
     f.m_loTs = 2000;
     CHECK("R2 下界拦早于", !HsfAlarmLogic_rowVisible(&f, 1000, "k", "n", "s"));
@@ -6504,7 +6510,7 @@ static void testR2_timeWindow(void)
 static void testR3_keywordMatch(void)
 {
     HsfAlarmFilter f;
-    memset(&f, 0, sizeof(f));
+    XMemset(&f, 0, sizeof(f));
     /* NULL/空关键字 = 不筛。 */
     CHECK("R3 kw=NULL 不筛",
           HsfAlarmLogic_rowVisible(&f, 1000, "变频器", "M512", "数据过期"));
@@ -6542,7 +6548,7 @@ static void testR3_keywordMatch(void)
 static void testR4_combinedMatrix(void)
 {
     HsfAlarmFilter f;
-    memset(&f, 0, sizeof(f));
+    XMemset(&f, 0, sizeof(f));
     f.m_kindText = "变频器";
     f.m_loTs = 2000;
     f.m_hiTs = 8000;
@@ -6790,9 +6796,9 @@ static void sAutoDrainAlarms(void)
 {
     XAutoController* ctl = HsfServerAutoMode_controller();
     XAutoControlAlarm a;
-    memset(&a, 0, sizeof(a));         /* 栈上结构体交框架：先 memset。 */
+    XMemset(&a, 0, sizeof(a));         /* 栈上结构体交框架：先 memset。 */
     while (ctl && XAutoController_takeAlarm(ctl, &a)) {
-        memset(&a, 0, sizeof(a));
+        XMemset(&a, 0, sizeof(a));
     }
 }
 
@@ -6943,7 +6949,7 @@ static bool sAutoCfgEcho(const XBsonDocument* root, const char* mid,
     size_t n;
     size_t k;
 
-    memset(outDev, 0, HSF_AUTO_DEVICE_COUNT * sizeof(bool));
+    XMemset(outDev, 0, HSF_AUTO_DEVICE_COUNT * sizeof(bool));
     *outRpm = -1;
     *outRev = false;
     if (!one) return false;
@@ -7012,7 +7018,7 @@ static void testS1_produceFullCycle(void)
     if (cfgDoc) {
         CHECK("S1 SET 回显：devices/rpm/reverse 与写入一致",
               sAutoCfgEcho(cfgDoc, "produce", gotDev, &gotRpm, &gotRev) &&
-              memcmp(gotDev, kWantDev, sizeof(gotDev)) == 0 &&
+              XMemcmp(gotDev, kWantDev, sizeof(gotDev)) == 0 &&
               gotRpm == 720 && gotRev == true,
               "rpm=%d rev=%d", gotRpm, gotRev ? 1 : 0);
         CHECK("S1 未配置模式 = 空清单（缺省口径，与 Python 同）",
@@ -7033,7 +7039,7 @@ static void testS1_produceFullCycle(void)
     CHECK("S1 落盘→重启→回读：stirRpm=720 不回缺省（落盘序列化含转速）",
           cfgDoc != NULL &&
           sAutoCfgEcho(cfgDoc, "produce", gotDev, &gotRpm, &gotRev) &&
-          memcmp(gotDev, kWantDev, sizeof(gotDev)) == 0 &&
+          XMemcmp(gotDev, kWantDev, sizeof(gotDev)) == 0 &&
           gotRpm == 720 && gotRev == true,
           "rpm=%d dev0=%d", gotRpm, gotDev[0] ? 1 : 0);
     if (cfgDoc) XClassDelete((XClass*)cfgDoc);
@@ -7162,7 +7168,7 @@ static void testS2_valveTimeoutAlarmAndFaultLatch(void)
           sAutoWaitUntil(4000, true, sCondFaultLatched, NULL));
 
     ctl = HsfServerAutoMode_controller();
-    memset(&a, 0, sizeof(a));         /* 栈上结构体交框架：先 memset。 */
+    XMemset(&a, 0, sizeof(a));         /* 栈上结构体交框架：先 memset。 */
     while (ctl && XAutoController_takeAlarm(ctl, &a)) {
         if (a.m_kind == HSF_AUTO_ALARM_VALVE_TIMEOUT) {
             snprintf(text, sizeof(text), "%s", a.m_text);
@@ -7170,7 +7176,7 @@ static void testS2_valveTimeoutAlarmAndFaultLatch(void)
             if (strstr(text, "阀3") != NULL && strstr(text, "超时") != NULL)
                 sawValveName = true;
         }
-        memset(&a, 0, sizeof(a));
+        XMemset(&a, 0, sizeof(a));
     }
     CHECK("S2 收到 kind=5 阀超时告警", sawTimeoutAlarm);
     CHECK("S2 告警文字点名阀号（阀3）+「超时」", sawValveName,
@@ -7433,13 +7439,13 @@ static void testS7_alarmChain(void)
     CHECK("S7 首次急停受理",
           HsfServerAutoMode_requestEstop("S7 急停",
                                          (uint64_t)XDateTime_currentMSecsSinceEpoch()));
-    memset(&a, 0, sizeof(a));         /* 栈上结构体交框架：先 memset。 */
+    XMemset(&a, 0, sizeof(a));         /* 栈上结构体交框架：先 memset。 */
     while (XAutoController_takeAlarm(ctl, &a)) {
         ++got;
         if (a.m_kind == HSF_AUTO_ALARM_ESTOP &&
             strstr(a.m_text, "急停") != NULL && a.m_atMs > 0)
             estopTextOk = true;
-        memset(&a, 0, sizeof(a));
+        XMemset(&a, 0, sizeof(a));
     }
     CHECK("S7 压急停恰好一条告警（kind=4、文字带急停语义、时刻非零）",
           got == 1 && estopTextOk, "got=%d", got);
@@ -7469,7 +7475,7 @@ static void testS7_alarmChain(void)
     CHECK("S7 队列容量恒 8（满挤最旧）",
           XAutoController_pendingAlarmCount(ctl) == XAUTO_CONTROL_ALARM_CAPACITY,
           "pending=%d", XAutoController_pendingAlarmCount(ctl));
-    memset(&a, 0, sizeof(a));
+    XMemset(&a, 0, sizeof(a));
     CHECK("S7 最旧 3 条被挤掉（队首=第3条）",
           XAutoController_takeAlarm(ctl, &a) &&
           strstr(a.m_text, "第3条") != NULL,
@@ -7477,10 +7483,10 @@ static void testS7_alarmChain(void)
     {
         char last[128];
         last[0] = '\0';
-        memset(&a, 0, sizeof(a));
+        XMemset(&a, 0, sizeof(a));
         while (XAutoController_takeAlarm(ctl, &a)) {
             snprintf(last, sizeof(last), "%s", a.m_text);
-            memset(&a, 0, sizeof(a));
+            XMemset(&a, 0, sizeof(a));
         }
         CHECK("S7 最新一条必须保留（第10条）",
               strstr(last, "第10条") != NULL, "tail=%s", last);
@@ -7502,7 +7508,7 @@ static void testS7_alarmChain(void)
     CHECK("S7 超长文字入队受理（永不因满丢新告警）",
           XAutoController_raiseAlarm(ctl, HSF_AUTO_ALARM_CUSTOM, big,
                                      (uint64_t)XDateTime_currentMSecsSinceEpoch()));
-    memset(&a, 0, sizeof(a));
+    XMemset(&a, 0, sizeof(a));
     CHECK("S7 截断后文字不超过 128 字节",
           XAutoController_takeAlarm(ctl, &a) && strlen(a.m_text) <= 128,
           "len=%u", (unsigned)strlen(a.m_text));
@@ -8072,7 +8078,7 @@ static bool s14ButtonsEcho(const XBsonDocument* root, int* outDebounce,
     size_t n;
     size_t k;
     *outDebounce = -1;
-    memset(outNc, 0, 3 * sizeof(bool));
+    XMemset(outNc, 0, 3 * sizeof(bool));
     if (!b) return false;
     {
         const XBsonValue* vD = XBsonDocument_value_keyUtf8(
@@ -8837,7 +8843,7 @@ static void testT_remoteSettingsSectionGuards(void)
     XByteArray* bytes;
 
     /* ① 全量应答：四节 + 统计全在 ⇒ 五个标志全真。 */
-    memset(&cfg, 0, sizeof(cfg));
+    XMemset(&cfg, 0, sizeof(cfg));
     bytes = buildConfigPayload(1, 1, 1, 1, 1);
     CHECK("T 全量应答解析成功", bytes != NULL);
     if (bytes) {
@@ -8854,7 +8860,7 @@ static void testT_remoteSettingsSectionGuards(void)
 
     /* ② 局部应答（只带 login）：其余四节标志必须为 false——
      *    这是「点应用登录策略不清空别的卡」的数据前提。 */
-    memset(&cfg, 0, sizeof(cfg));
+    XMemset(&cfg, 0, sizeof(cfg));
     bytes = buildConfigPayload(0, 0, 1, 0, 0);
     CHECK("T 局部应答解析成功", bytes != NULL);
     if (bytes) {
@@ -8870,7 +8876,7 @@ static void testT_remoteSettingsSectionGuards(void)
     CHECK("T 局部：统计节**不**存在", !cfg.m_statsPresent);
 
     /* ③ 老服务端（无 auto 节）：auto 标志必须保持 false（界面不铺三模式块）。 */
-    memset(&cfg, 0, sizeof(cfg));
+    XMemset(&cfg, 0, sizeof(cfg));
     bytes = buildConfigPayload(1, 1, 1, 0, 1);
     if (bytes) {
         (void)HsfConfig_parse(XByteArray_constData(bytes),
@@ -8884,7 +8890,7 @@ static void testT_remoteSettingsSectionGuards(void)
 
     /* ④ 局部应答后：存储侧的库路径与统计必须保持「未收到」语义
      *    （m_dbPath 为空 ⇒ 界面不刷新用量行）。 */
-    memset(&cfg, 0, sizeof(cfg));
+    XMemset(&cfg, 0, sizeof(cfg));
     bytes = buildConfigPayload(0, 0, 1, 0, 0);
     if (bytes) {
         (void)HsfConfig_parse(XByteArray_constData(bytes),
@@ -8932,7 +8938,7 @@ static void testS17_protectInletNoFlow(void)
     (void)HsfServerIo_pumpSet(0, true, err, (int)sizeof(err));
     s17SetFlowAlarm(2, true);           /* 空管 */
     sAutoRunFor(400, false);            /* 暖一拍：流量计被 Hub 采到 */
-    memset(&ev, 0, sizeof(ev));
+    XMemset(&ev, 0, sizeof(ev));
     CHECK("S17 保护关闭：不产生事件",
           !HsfServerProtect_tick(now + 1000, &ev) && !ev.m_hasAlarm);
 
@@ -8941,16 +8947,16 @@ static void testS17_protectInletNoFlow(void)
     HsfServerProtect_reset();
     /* [基线] 首帧只记基线（启动就挂着空管不算"新发生的报警"）⇒ 先跑一拍
      * 让它把当前位图记成基线。 */
-    memset(&ev, 0, sizeof(ev));
+    XMemset(&ev, 0, sizeof(ev));
     (void)HsfServerProtect_tick(now + 1100, &ev);
     CHECK("S17 首帧只记基线：不报（启动噪音不算事件）",
           !ev.m_hasAlarm);
 
-    memset(&ev, 0, sizeof(ev));
+    XMemset(&ev, 0, sizeof(ev));
     (void)HsfServerProtect_tick(now + 1200, &ev);
     CHECK("S17 未到时限：不动作", !ev.m_hasAlarm);
 
-    memset(&ev, 0, sizeof(ev));
+    XMemset(&ev, 0, sizeof(ev));
     (void)HsfServerProtect_tick(now + 2000, &ev);
     CHECK("S17 到时限：出一条告警事件（kind=流量计 + dev=流量计）",
           ev.m_hasAlarm
@@ -8979,11 +8985,11 @@ static void testS17_protectInletNoFlow(void)
     HsfServerSettings_setInt("protect/inletNoFlowStop", 0);
     HsfServerProtect_reset();
     (void)HsfServerIo_pumpSet(0, true, err, (int)sizeof(err));
-    memset(&ev, 0, sizeof(ev));
+    XMemset(&ev, 0, sizeof(ev));
     (void)HsfServerProtect_tick(now + 3000, &ev);   /* 基线 */
-    memset(&ev, 0, sizeof(ev));
+    XMemset(&ev, 0, sizeof(ev));
     (void)HsfServerProtect_tick(now + 3100, &ev);
-    memset(&ev, 0, sizeof(ev));
+    XMemset(&ev, 0, sizeof(ev));
     (void)HsfServerProtect_tick(now + 4000, &ev);
     CHECK("S17 只报警模式：到时限出事件",
           ev.m_hasAlarm && ev.m_kind == HSF_AUTO_ALARM_FLOWMETER,
@@ -9006,9 +9012,9 @@ static void testS17_protectInletNoFlow(void)
     (void)HsfServerIo_pumpSet(0, true, err, (int)sizeof(err));
     s17SetFlowAlarm(2, false);          /* 清掉空管位 */
     sAutoRunFor(400, false);
-    memset(&ev, 0, sizeof(ev));
+    XMemset(&ev, 0, sizeof(ev));
     (void)HsfServerProtect_tick(now + 5000, &ev);
-    memset(&ev, 0, sizeof(ev));
+    XMemset(&ev, 0, sizeof(ev));
     (void)HsfServerProtect_tick(now + 6000, &ev);
     CHECK("S17 无空管位：不动作", !ev.m_hasAlarm);
 
@@ -9060,7 +9066,7 @@ static void testS18_deviceFaultLatch(void)
         CHECK("S18 故障后：报警锁存已置位",
               HsfServerAutoMode_faultLatched());
         /* 告警入队（App 每拍 take → 推送 + 入 alarms 表）。 */
-        memset(&alarm, 0, sizeof(alarm));
+        XMemset(&alarm, 0, sizeof(alarm));
         CHECK("S18 故障后：告警入队（kind=设备故障）",
               XAutoController_takeAlarm(HsfServerAutoMode_controller(), &alarm)
               && alarm.m_kind == HSF_AUTO_ALARM_DEVICE_FAULT,
@@ -9118,17 +9124,17 @@ static void testS19_pressHighProtect(void)
     HsfServerSettings_setInt("protect/pressHighStop", 1);
     HsfServerProtect_reset();
     (void)HsfServerAutoMode_clearFault();
-    memset(&ev, 0, sizeof(ev));
+    XMemset(&ev, 0, sizeof(ev));
     CHECK("S19 未启用：不动作",
           !HsfServerProtect_tick(now, &ev) && !ev.m_hasAlarm);
 
     /* ② 启用 + 超上限：未到去抖时长不动作；到时动作（告警 + 锁存）。 */
     HsfServerSettings_setInt("protect/pressHighEnabled", 1);
     HsfServerProtect_reset();
-    memset(&ev, 0, sizeof(ev));
+    XMemset(&ev, 0, sizeof(ev));
     (void)HsfServerProtect_tick(now, &ev);
     CHECK("S19 未到去抖时长：不动作", !ev.m_hasAlarm);
-    memset(&ev, 0, sizeof(ev));
+    XMemset(&ev, 0, sizeof(ev));
     (void)HsfServerProtect_tick(now + 3000, &ev);
     CHECK("S19 到去抖时长：出告警（kind=压差过高 + dev=模拟量）",
           ev.m_hasAlarm
@@ -9142,7 +9148,7 @@ static void testS19_pressHighProtect(void)
           HsfServerAutoMode_faultLatched());
     /* [锁存未解 ⇒ 不重复报警] 压差还高着时每 2 秒报一次会把报警表刷爆
      * （实锅：一次超压 ⇒ 连续两条告警 + 两次全停）。 */
-    memset(&ev, 0, sizeof(ev));
+    XMemset(&ev, 0, sizeof(ev));
     (void)HsfServerProtect_tick(now + 4000, &ev);
     (void)HsfServerProtect_tick(now + 8000, &ev);
     CHECK("S19 锁存未解：不重复报警（等人工复位）", !ev.m_hasAlarm);
@@ -9151,7 +9157,7 @@ static void testS19_pressHighProtect(void)
     /* ③ 压差未超上限 ⇒ 不动作。 */
     s19PressValue = 0.3;
     HsfServerProtect_reset();
-    memset(&ev, 0, sizeof(ev));
+    XMemset(&ev, 0, sizeof(ev));
     (void)HsfServerProtect_tick(now + 5000, &ev);
     (void)HsfServerProtect_tick(now + 9000, &ev);
     CHECK("S19 压差未超上限：不动作", !ev.m_hasAlarm);
@@ -9160,7 +9166,7 @@ static void testS19_pressHighProtect(void)
     s19PressValue = 0.9;
     s19PressValid = false;
     HsfServerProtect_reset();
-    memset(&ev, 0, sizeof(ev));
+    XMemset(&ev, 0, sizeof(ev));
     (void)HsfServerProtect_tick(now + 11000, &ev);
     (void)HsfServerProtect_tick(now + 15000, &ev);
     CHECK("S19 压差读不到：不判定、不动作", !ev.m_hasAlarm);
@@ -9170,9 +9176,9 @@ static void testS19_pressHighProtect(void)
     HsfServerSettings_setInt("protect/pressHighStop", 0);
     HsfServerProtect_reset();
     (void)HsfServerAutoMode_clearFault();
-    memset(&ev, 0, sizeof(ev));
+    XMemset(&ev, 0, sizeof(ev));
     (void)HsfServerProtect_tick(now + 17000, &ev);
-    memset(&ev, 0, sizeof(ev));
+    XMemset(&ev, 0, sizeof(ev));
     (void)HsfServerProtect_tick(now + 20000, &ev);
     CHECK("S19 只报警：出告警但文案写明未停设备",
           ev.m_hasAlarm && strstr(ev.m_text, "未停设备") != NULL,
@@ -9368,8 +9374,13 @@ static void testS21_exportSkipCount(void)
          *（同 webui_check 的「无浏览器即跳过」口径），不假绿也不误红。 */
         CHECK("S21a 落盘库可开（造夹具；开不了即跳过本段）", true,
               "path=%s 开不了 ⇒ 本段跳过（环境问题，不是缺陷）", path);
-        HsfServerStore_close(&st);
-        if (dbPath) XClassDelete((XClass*)dbPath);
+        /* [119 分配泄漏根修] 三出口统一经 clear 释放自有成员
+         * (m_connName 及其 utf8 缓存、m_path=dbPath) 并关库；不再手工
+         * close 加 Delete(dbPath) —— dbPath 已移交 st.m_path 拥有，手工
+         * 删是双重释放路径，且漏 m_connName。 */
+        HsfServerStore_clear(&st);
+        dbPath = NULL;
+        XSqlDatabase_removeDatabase_2("s21_test_conn");
         if (pWal) XClassDelete((XClass*)pWal);
         if (pShm) XClassDelete((XClass*)pShm);
         return;
@@ -9411,16 +9422,22 @@ static void testS21_exportSkipCount(void)
         }
     }
 
-    rows1 = (HsfHistoryQueryRow*)calloc(HSF_HISTORY_PAGE_MAX,
+    rows1 = (HsfHistoryQueryRow*)XCalloc_System(HSF_HISTORY_PAGE_MAX,
                                          sizeof(HsfHistoryQueryRow));
-    rows2 = (HsfHistoryQueryRow*)calloc(HSF_HISTORY_PAGE_MAX,
+    rows2 = (HsfHistoryQueryRow*)XCalloc_System(HSF_HISTORY_PAGE_MAX,
                                          sizeof(HsfHistoryQueryRow));
     if (!rows1 || !rows2) {
+        struct XSqlDatabase* dbShell = st.m_db;
         CHECK("S21b 行缓冲可分配", false);
-        if (rows1) free(rows1);
-        if (rows2) free(rows2);
-        HsfServerStore_close(&st);
-        if (dbPath) XClassDelete((XClass*)dbPath);
+        if (rows1) XFree_System(rows1);
+        if (rows2) XFree_System(rows2);
+        /* [119 分配泄漏根修] 同早退出口：clear 统一释放自有成员；
+         * 另保存的连接壳在 removeDatabase 摘注册后由本夹具删除
+         * (Qt 引用语义：removeDatabase 只释放注册表那份引用)。 */
+        HsfServerStore_clear(&st);
+        dbPath = NULL;
+        XSqlDatabase_removeDatabase_2("s21_test_conn");
+        if (dbShell) XClassDelete((XClass*)dbShell);
         if (pWal) XClassDelete((XClass*)pWal);
         if (pShm) XClassDelete((XClass*)pShm);
         return;
@@ -9561,20 +9578,32 @@ static void testS21_exportSkipCount(void)
               "批数=%d 应=%d", batches, (kRows + kChunk - 1) / kChunk);
     }
 
-    free(rows1);
-    free(rows2);
-    HsfServerStore_close(&st);
-    /* [把连接从全局注册表摘掉] XSqlDatabase_close 只关连接、**不删注册项**
-     * ⇒ 注册表里会永久留下这个连接对象。⇒ close 之后再 removeDatabase
-     * 把注册项也摘掉（用**独立连接名**，不碰生产的 "hsf_store"）。 */
-    XSqlDatabase_removeDatabase_2("s21_test_conn");
-    /* [删文件用 C 标准 remove] **不能**再用 dbPath/pWal/pShm 删：它们
-     * 已被 XClassDelete 释放 ⇒ 再拿就是 use-after-free（本轮实锅：段错误
-     * 就出在这一行）。 */
+    XFree_System(rows1);
+    XFree_System(rows2);
+    {
+        /* [119 分配泄漏根修] clear 前先保存连接壳：clear 只关库并释放
+         * 自有成员 (m_path/m_connName)，不负责删借用的连接壳。 */
+        struct XSqlDatabase* dbShell = st.m_db;
+        HsfServerStore_clear(&st);
+        dbPath = NULL;   /* 已随 st.m_path 一并释放，本地别名置空 */
+        /* 回归锁 (119)：clear 后自有成员必须已释放并置 NULL。
+         * 若 clear 回潮为「只删 m_connName 不删 m_path」，本条即红。 */
+        CHECK("S21m clear 后 m_path/m_connName 已释放置空（119 分配泄漏回归锁）",
+              st.m_path == NULL && st.m_connName == NULL,
+              "m_path=%p m_connName=%p",
+              (void*)st.m_path, (void*)st.m_connName);
+        /* [Qt 引用语义] removeDatabase 只摘注册表那份引用
+         * (Qt qsqldatabase.cpp removeDatabase 把 connections.take(name)
+         * 交给 invalidateDb)；本夹具保存的壳引用须摘注册后自行删除，
+         * 否则 48B 壳泄漏。close 只关不反注册 (HsfServerStore.h)。 */
+        XSqlDatabase_removeDatabase_2("s21_test_conn");
+        if (dbShell) XClassDelete((XClass*)dbShell);
+    }
+    /* [删文件用 C 标准 remove 字面量] dbPath/pWal/pShm 已释放或将释放，
+     * 不能再拿它们拼路径 (用后即焚，本轮实锅：段错误就出在这一行)。 */
     (void)remove("s21_hist.db");
     (void)remove("s21_hist.db-wal");
     (void)remove("s21_hist.db-shm");
-    if (dbPath) XClassDelete((XClass*)dbPath);
     if (pWal) XClassDelete((XClass*)pWal);
     if (pShm) XClassDelete((XClass*)pShm);
 }

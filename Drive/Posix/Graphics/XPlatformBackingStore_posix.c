@@ -1599,7 +1599,7 @@ static bool xpbs_presentToDisplayDriver(const XImage* image,
         g_xpbsFbRotInit = true;
         if (g_xpbsFbFirstPresent)
         {
-            memset((uint8_t*)info.m_frameBuffer, 0, info.m_frameBufferSize);
+            XMemset((uint8_t*)info.m_frameBuffer, 0, info.m_frameBufferSize);
             g_xpbsFbFirstPresent = false;
 #if XCURSOR_ON
             xpbs_swCursorInvalidate(); /* 整段清零把精灵一并抹掉：在画

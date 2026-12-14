@@ -9,6 +9,7 @@
  *             纯值语义：Windows/WSL 任意平台可跑（`--test xmodbus-core`）。
  */
 #include "CXinYueConfig.h"
+#include "XMemory.h"
 #include "XCoreApplication.h"
 #include "XPrintf.h"
 #include "XModbusPdu.h"
@@ -53,7 +54,7 @@ static void testPdu(void)
           "setData/data 长度往返");
     {
         const uint8_t* dp = (const uint8_t*)XContainerDataAddr((XContainer*)bytes);
-        CHECK(bytes != NULL && dp != NULL && memcmp(dp, data, 4) == 0,
+        CHECK(bytes != NULL && dp != NULL && XMemcmp(dp, data, 4) == 0,
               "setData/data 内容往返");
     }
     if (bytes) XClassDelete(bytes);
@@ -117,7 +118,7 @@ static void testAdu(void)
     CHECK(adu != NULL && XModbusAdu_size(adu) == 6, "size=地址+FC+数据");
     if (adu) {
         XModbusPdu out;
-        memset(&out, 0, sizeof(out));
+        XMemset(&out, 0, sizeof(out));
         CHECK(XModbusAdu_pdu(adu, &out) &&
               (int)XModbusPdu_functionCode(&out) == (int)XModbusPdu_ReadHoldingRegisters,
               "pdu() 提取 FC");
@@ -127,7 +128,7 @@ static void testAdu(void)
         XModbusAdu_delete(adu);
     }
     /* CRC 篡改 1 字节 → checksumValid=false（不拒收，标记）。 */
-    memcpy(frame, fp, 8);
+    XMemcpy(frame, fp, 8);
     XClassDelete(frameBytes);
     frame[3] ^= 0xFF;
     adu = XModbusAdu_parseRtu(frame, 8);
@@ -144,7 +145,7 @@ static void testAdu(void)
     {
         const uint8_t* ap = (const uint8_t*)XContainerDataAddr((XContainer*)frameBytes);
         CHECK(asize >= 9 && ap != NULL && ap[0] == ':', "ASCII 帧以 ':' 起始");
-        if (ap) memcpy(ascii, ap, asize);
+        if (ap) XMemcpy(ascii, ap, asize);
     }
     adu = XModbusAdu_parseAscii(ascii, asize);
     CHECK(adu != NULL && adu->m_checksumValid, "ASCII parse 往返 LRC 通过");
@@ -210,7 +211,7 @@ static void testCommEvent(void)
           "create(SentEvent=0x40) 原样存储");
 
     /* NULL 容错。 */
-    memset(&evNull, 0, sizeof(evNull));
+    XMemset(&evNull, 0, sizeof(evNull));
     CHECK(XModbusCommEvent_toUint8(NULL) == 0, "NULL toUint8=0");
     (void)evNull;
 }
@@ -227,7 +228,7 @@ static void testDeviceIdentification(void)
     size_t i;
 
     for (i = 0; i < sizeof(payload); ++i) payload[i] = (uint8_t)('A' + (i % 26));
-    memset(big245, 'B', sizeof(big245));
+    XMemset(big245, 'B', sizeof(big245));
 
     CHECK(id != NULL, "identification create");
     CHECK(id != NULL && !XModbusDeviceIdentification_isValid(id),
@@ -262,7 +263,7 @@ static void testDeviceIdentification(void)
                 XModbusDeviceIdentification_VendorNameObjectId) : NULL;
     CHECK(vendor != NULL &&
           XByteArray_size_base((XContainer*)vendor) == 5 &&
-          memcmp((const uint8_t*)XContainerDataAddr((XContainer*)vendor),
+          XMemcmp((const uint8_t*)XContainerDataAddr((XContainer*)vendor),
                  "XTest", 5) == 0,
           "value 内容往返");
     if (vendor) XClassDelete(vendor);

@@ -48,7 +48,7 @@ bool XGroupBoxTest_runAll(void)
     gb_expect(strcmp(XGroupBox_title(box), "网络设置") == 0, "setTitle 生效");
     {
         char longTitle[100];
-        memset(longTitle, 'A', sizeof(longTitle));
+        XMemset(longTitle, 'A', sizeof(longTitle));
         longTitle[sizeof(longTitle) - 1] = '\0';
         XGroupBox_setTitle(box, longTitle);
         gb_expect(strlen(XGroupBox_title(box)) == 99, "超长标题不截断（XString 全量保留）");

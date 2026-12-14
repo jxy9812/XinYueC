@@ -51,7 +51,7 @@ XFtpCommand* XFtpCommand_create_ex(XMemoryType memory, int id, XFtpCommand_Type 
     /* 必须按 XFtpCommand 大小分配，否则后续填字段会越界写堆 */
     XFtpCommand* cmd = (XFtpCommand*)XMemory_malloc(sizeof(XFtpCommand), memory);
     if (!cmd) return NULL;
-    memset(cmd, 0, sizeof(XFtpCommand));
+    XMemset(cmd, 0, sizeof(XFtpCommand));
     // 初始化基类 XObject
     XObject_init((XObject*)cmd);
     XClassGetVtable(cmd) = XFtpCommand_class_init();

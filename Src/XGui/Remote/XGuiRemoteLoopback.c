@@ -81,8 +81,8 @@ static void loopbackRingWrite(LoopbackRing* r, const uint8_t* src, size_t n)
     size_t pos = (r->head + r->count) % r->cap;
     size_t tail = r->cap - pos;
     size_t first = n < tail ? n : tail;
-    memcpy(r->data + pos, src, first);
-    if (n > first) memcpy(r->data, src + first, n - first);
+    XMemcpy(r->data + pos, src, first);
+    if (n > first) XMemcpy(r->data, src + first, n - first);
     r->count += n;
 }
 
@@ -92,8 +92,8 @@ static size_t loopbackRingRead(LoopbackRing* r, uint8_t* dst, size_t n)
     if (n > r->count) n = r->count;
     size_t tail = r->cap - r->head;
     size_t first = n < tail ? n : tail;
-    memcpy(dst, r->data + r->head, first);
-    if (n > first) memcpy(dst + first, r->data, n - first);
+    XMemcpy(dst, r->data + r->head, first);
+    if (n > first) XMemcpy(dst + first, r->data, n - first);
     r->head = (r->head + n) % r->cap;
     r->count -= n;
     return n;
@@ -113,7 +113,7 @@ static LoopbackShared* loopbackSharedCreate(XMemoryType memType)
     LoopbackShared* shared =
         (LoopbackShared*)XMemory_malloc(sizeof(LoopbackShared), memType);
     if (!shared) return NULL;
-    memset(shared, 0, sizeof(*shared));
+    XMemset(shared, 0, sizeof(*shared));
     shared->lock = XMutex_create(XLock_NonRecursive);
     if (!shared->lock) {
         XMemory_free(shared, memType);
@@ -301,7 +301,7 @@ void XGuiRemoteLoopbackDevice_init(XGuiRemoteLoopbackDevice* self,
                                    size_t ringCapacity)
 {
     if (!self) return;
-    memset(self, 0, sizeof(*self)); /* 清零内存(标准 init 形态)。 */
+    XMemset(self, 0, sizeof(*self)); /* 清零内存(标准 init 形态)。 */
 
     /* 基类初始化(内部会把 vtable 设为 XIODevice, 随后覆写为本类)。 */
     XIODevice_init(&self->m_parent);
@@ -359,7 +359,7 @@ XGuiRemoteLoopbackDevice* XGuiRemoteLoopbackDevice_createPair_ex(
         (XGuiRemoteLoopbackDevice*)XMemory_malloc(
             sizeof(XGuiRemoteLoopbackDevice), memory);
     if (!a) return NULL;
-    memset(a, 0, sizeof(*a));
+    XMemset(a, 0, sizeof(*a));
 
     XGuiRemoteLoopbackDevice* b = NULL;
     if (peerOut) {
@@ -369,7 +369,7 @@ XGuiRemoteLoopbackDevice* XGuiRemoteLoopbackDevice_createPair_ex(
             XMemory_free(a, memory);
             return NULL;
         }
-        memset(b, 0, sizeof(*b));
+        XMemset(b, 0, sizeof(*b));
     }
 
     /* 端 A 建块, 端 B 加入(对端指针未初始化时 A 先落槽 0)。 */

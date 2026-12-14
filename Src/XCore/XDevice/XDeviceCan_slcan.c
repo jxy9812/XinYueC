@@ -185,7 +185,7 @@ bool XCanSlcan_parseLine(const char* line, uint32_t len, XCanFrame* out)
     if (dlc > XCAN_CLASSIC_DATA_LENGTH) return false;
     ++pos;
 
-    memset(out, 0, sizeof(*out));
+    XMemset(out, 0, sizeof(*out));
     out->m_id = id;
     out->m_idFormat = (head == 'T' || head == 'R') ? XCanIdFormat_Extended
                                                    : XCanIdFormat_Standard;
@@ -297,7 +297,7 @@ static bool slcan_transact(XCanSlcan* c, const char* cmd, int32_t timeoutMs)
     if (!c || c->m_fd == XFD_INVALID) return false;
     n = (int)strlen(cmd);
     if (n < 0 || (uint32_t)n + 1u > sizeof(tx)) return false;
-    memcpy(tx, cmd, (size_t)n);
+    XMemcpy(tx, cmd, (size_t)n);
     tx[n] = '\r';
     if (XDevice_write(c->m_fd, tx, (int64_t)n + 1) != (int64_t)n + 1) {
         slcan_error(c, XCanError_Io, 0);
@@ -358,7 +358,7 @@ static bool slcan_query(XCanSlcan* c, const char* cmd,
     resp[0] = '\0';
     n = (int)strlen(cmd);
     if (n < 0 || (uint32_t)n + 1u > sizeof(tx)) return false;
-    memcpy(tx, cmd, (size_t)n);
+    XMemcpy(tx, cmd, (size_t)n);
     tx[n] = '\r';
     if (XDevice_write(c->m_fd, tx, (int64_t)n + 1) != (int64_t)n + 1) {
         slcan_error(c, XCanError_Io, 0);
@@ -394,7 +394,7 @@ static bool slcan_query(XCanSlcan* c, const char* cmd,
             /* 空行/信息行都是有效应答；帧行（已入队）继续等 */
             if (cls != SLCAN_RESP_FRAME) {
                 if (lineLen >= respCap) lineLen = respCap - 1u;
-                memcpy(resp, line, lineLen);
+                XMemcpy(resp, line, lineLen);
                 resp[lineLen] = '\0';
                 return true;
             }
@@ -426,7 +426,7 @@ static bool slcan_parseTarget(XCanSlcan* c, const char* target, int* error)
         if (error) *error = (int)XDeviceError_InvalidArgument;
         return false;
     }
-    memcpy(buf, p, len + 1u);
+    XMemcpy(buf, p, len + 1u);
 
     /* '@' 切段：段1=端口名；后续段 纯数字=串口波特率、btr=HHHH=显式 BTR */
     {
@@ -442,7 +442,7 @@ static bool slcan_parseTarget(XCanSlcan* c, const char* target, int* error)
                     if (error) *error = (int)XDeviceError_InvalidArgument;
                     return false;
                 }
-                memcpy(c->m_port, seg, plen + 1u);
+                XMemcpy(c->m_port, seg, plen + 1u);
             } else if (strncmp(seg, "btr=", 4) == 0) {
                 const char* hex = seg + 4;
                 if (strlen(hex) != 4u ||
@@ -451,7 +451,7 @@ static bool slcan_parseTarget(XCanSlcan* c, const char* target, int* error)
                     if (error) *error = (int)XDeviceError_InvalidArgument;
                     return false;
                 }
-                memcpy(c->m_btr, hex, 5u);
+                XMemcpy(c->m_btr, hex, 5u);
             } else {
                 int baud = atoi(seg);
                 if (baud <= 0) {
@@ -555,8 +555,8 @@ static bool slcan_open(void* ctx)
      * 不在码表且无 BTR 就明确拒，绝不猜"接近"值（错误波特率会把
      * 对端模块打进 BUS-OFF，2026-12-05 实锅口径）。 */
     if (c->m_btr[0]) {
-        memcpy(cmd, "s", 1u);
-        memcpy(cmd + 1, c->m_btr, 4u);
+        XMemcpy(cmd, "s", 1u);
+        XMemcpy(cmd + 1, c->m_btr, 4u);
         cmd[5] = '\0';
     } else {
         idx = XCanSlcan_baudIndex(c->m_config.m_nominalTiming.m_bitrate);
@@ -696,7 +696,7 @@ static bool slcan_getStatus(void* ctx, XCanStatus* status)
 
     if (!c || !status) return false;
     if (!c->m_serialOpen) return false;
-    memset(status, 0, sizeof(*status));
+    XMemset(status, 0, sizeof(*status));
     status->m_receiveErrorCount = UINT32_MAX;   /* 协议无 TEC/REC */
     status->m_transmitErrorCount = UINT32_MAX;
     status->m_txPending = UINT32_MAX;
@@ -748,8 +748,8 @@ static bool slcan_recoverBus(void* ctx)
     (void)slcan_transact(c, "C", SLCAN_SYNC_MS);
     c->m_started = false;
     if (c->m_btr[0]) {
-        memcpy(cmd, "s", 1u);
-        memcpy(cmd + 1, c->m_btr, 4u);
+        XMemcpy(cmd, "s", 1u);
+        XMemcpy(cmd + 1, c->m_btr, 4u);
         cmd[5] = '\0';
     } else {
         int idx = XCanSlcan_baudIndex(c->m_config.m_nominalTiming.m_bitrate);

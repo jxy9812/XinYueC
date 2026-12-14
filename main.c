@@ -165,6 +165,15 @@ static int main_run_test_dispatch(const char* testPath, int subArgc, char** subA
 #endif
     if (strcmp(testPath, "xdevice-file") == 0)
         return XDeviceFileTest_runAll() ? 0 : 1;
+    /* [2026-12-08 补·门禁缺口 OLD-RED] XFile 完整 API 回归（Test/XIOTest/
+       XFileTest.c）。与上面的 xdevice-file 是两套不同口径：xdevice-file 走
+       XDeviceFileTest_runAll（XDevice_open 平台 API），而 XFileTest.c 的断言
+       （含 test_channels 的 readChannelCount/writeChannelCount）此前唯一的
+       调用点是交互菜单（XTestMenu_XFileTest）=> `--test xdevice-file` 与
+       `--test xconsole-shell` 都不会执行它，产品 open 的通道语义被改坏也
+       不会红。补本命名入口把那套断言接进自动化门禁。 */
+    if (strcmp(testPath, "xfile") == 0)
+        return XFileTest_runAll() ? 0 : 1;
     if (strcmp(testPath, "xdevice-network") == 0)
         return XDeviceNetworkTest_runAll() ? 0 : 1;
     /* UDP 定向收发红线：驱动 UDP 目的地址/connect/源地址修复的回归闸门。 */
@@ -498,6 +507,7 @@ static void main_print_test_list(void)
     XPrintf("  --test esp8266-unit\n");
     XPrintf("  --test esp8266-auto\n");
     XPrintf("  --test xdevice-file\n");
+    XPrintf("  --test xfile (XFile 完整 API 回归；含 open 通道数断言)\n");
     XPrintf("  --test xdevice-network\n");
     XPrintf("  --test xdevice-serial-port\n");
     XPrintf("  --test xsocket-stall (套接字读挂起/背压/重连/并发等回归)\n");
@@ -613,7 +623,7 @@ int main(int argc, char* args[])
        分配失败（极端兜底）同样退回旧行为。 */
     if (main_qtAlignRequested(argc, args)) {
         int j;
-        subArgv = (char**)malloc(sizeof(char*) * (size_t)argc);
+        subArgv = (char**)XMalloc_System(sizeof(char*) * (size_t)argc);
         if (subArgv) {
             subArgv[0] = args[0];
             subArgc = 1;
@@ -624,7 +634,7 @@ int main(int argc, char* args[])
             if (subArgc == 1) {
                 /* 无 runner 参数：(0, NULL) 与 (1, {argv0}) 等价，省一次
                    透传；数组即刻归还（剔除闸见下，同样自动关闭）。 */
-                free(subArgv);
+                XFree_System(subArgv);
                 subArgv = NULL;
                 subArgc = 0;
             }
@@ -634,7 +644,7 @@ int main(int argc, char* args[])
     if (argc > 1) {
         arguments = XStringList_create();
         if (!arguments) {
-            free(subArgv);
+            XFree_System(subArgv);
             XCommandLineParser_delete(parser);
             XClassDelete(app);
             return 1;
@@ -649,7 +659,7 @@ int main(int argc, char* args[])
         if (!XCommandLineParser_parse(parser, arguments)) {
             XPrintf("错误: %s\n", XCommandLineParser_errorText(parser));
             XPrintf("使用 --help 查看帮助信息。\n");
-            free(subArgv);
+            XFree_System(subArgv);
             XClassDelete(arguments);
             XCommandLineParser_delete(parser);
             XClassDelete(app);
@@ -662,7 +672,7 @@ int main(int argc, char* args[])
                 XPrintf("%s\n", XString_toUtf8(help));
                 XClassDelete(help);
             }
-            free(subArgv);
+            XFree_System(subArgv);
             XClassDelete(arguments);
             XCommandLineParser_delete(parser);
             XClassDelete(app);
@@ -671,7 +681,7 @@ int main(int argc, char* args[])
         if (XCommandLineParser_isSet_2(parser, "list") ||
             XCommandLineParser_isSet_2(parser, "l")) {
             main_print_test_list();
-            free(subArgv);
+            XFree_System(subArgv);
             XClassDelete(arguments);
             XCommandLineParser_delete(parser);
             XClassDelete(app);
@@ -681,7 +691,7 @@ int main(int argc, char* args[])
             XCommandLineParser_isSet_2(parser, "t")) {
             result = main_run_test_path(XCommandLineParser_value_2(parser, "test"),
                                         subArgc, subArgv);
-            free(subArgv);
+            XFree_System(subArgv);
             XClassDelete(arguments);
             XCommandLineParser_delete(parser);
             XClassDelete(app);
@@ -689,7 +699,7 @@ int main(int argc, char* args[])
         }
         XClassDelete(arguments);
     }
-    free(subArgv);
+    XFree_System(subArgv);
     XCommandLineParser_delete(parser);
 
 #if XCONSOLE_SHELL_ON && XCONSOLE_SHELL_COMMAND_ON && XCONSOLE_SHELL_IO_ON && \

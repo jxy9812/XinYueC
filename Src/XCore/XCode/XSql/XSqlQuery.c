@@ -5,6 +5,7 @@
 #if XSQL_ON
 
 #include "XSqlQuery.h"
+#include "XMemory.h"
 
 #include <string.h>
 
@@ -35,7 +36,7 @@ XVtable* XSqlQuery_class_init(void)
 void XSqlQuery_init(XSqlQuery* query)
 {
     if (!query) return;
-    memset(((unsigned char*)query) + sizeof(XClass), 0, sizeof(*query) - sizeof(XClass));
+    XMemset(((unsigned char*)query) + sizeof(XClass), 0, sizeof(*query) - sizeof(XClass));
     XClass_init((XClass*)query);
     XClassSetVtable(query, XSqlQuery);
 }
@@ -77,7 +78,7 @@ XSqlQuery* XSqlQuery_create_ex(XMemoryType memory)
 {
     XSqlQuery* query = (XSqlQuery*)XMemory_malloc(sizeof(XSqlQuery), memory);
     if (!query) return NULL;
-    memset(query, 0, sizeof(*query));
+    XMemset(query, 0, sizeof(*query));
     XSqlQuery_init(query);
     Set_Class_Memory(query, memory); Set_Class_IsHeap(query, true);
     return query;

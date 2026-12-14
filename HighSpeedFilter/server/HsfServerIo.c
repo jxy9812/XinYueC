@@ -17,6 +17,7 @@
  *             HSF_BUS_B_ENABLED 置 1 并在该路挂上浊度仪/流量计站即可。
  */
 #include "HsfServerIo.h"
+#include "XMemory.h"
 #include "HsfServerIoSim.h"     /* 模拟设备工厂（--sim / HSF_SIM_MODE）。 */
 #include "HsfServerSettings.h"  /* collect/* 采集节拍（INI 覆盖编译期宏） */
 
@@ -189,7 +190,7 @@ static uint32_t hsfIoTurbRoundStaleMs(XModbusHub* hub, int devId, int unitId)
     groups = XModbusHub_readGroupCount(hub, devId);
     if (tickMs == 0 || groups <= 0) return 0;
     v = (uint64_t)tickMs * (uint64_t)groups;      /* 轮转 = 组数 × 拍长。 */
-    memset(&lim, 0, sizeof(lim));
+    XMemset(&lim, 0, sizeof(lim));
     if (XModbusHub_getUnitLimits(hub, devId, unitId, &lim))
         v += (uint64_t)lim.m_preTxQuietMs;        /* + 该站发帧前静默期。 */
     v *= 2u;
@@ -389,7 +390,7 @@ bool HsfServerIo_start(void)
     HsfServerIoState* io = &s_io;
 
     if (io->m_started) return true;
-    memset(io, 0, sizeof(*io));
+    XMemset(io, 0, sizeof(*io));
     HsfServerIoAnalog_init(&io->m_analog);
 
     /* ---- 路 A：现役（变频器 + 温湿度共用同一条 485） ---- */

@@ -262,15 +262,25 @@ void XGraphicsEffect_setEnabled(XGraphicsEffect* self, bool enable)
 
 bool XGraphicsEffect_fuzzyCompare(float a, float b)
 {
-    /* 对标 Qt 6.8 qFuzzyCompare(float, float)（corelib/global/qnumeric.h:
-       393-396）：`qAbs(p1-p2) * 100000.f <= min(qAbs(p1), qAbs(p2))`。
-       容差取 1e5（Qt 的 **float** 重载；double 重载才是 1e12——X 的效果
-       属性全用 float 存值，故用 float 重载口径）。
+    double da = (double)a;
+    double db = (double)b;
+    /* 对标 Qt 6.8 qFuzzyCompare(double, double)（corelib/global/qnumeric.h:
+       388-391）：`qAbs(p1 - p2) * 1000000000000. <= min(qAbs(p1),
+       qAbs(p2))`。判据取 double 重载（因子 1e12）：Qt 三个效果 setter
+       （qgraphicseffect.cpp:763/:954/:1091）的实参都是 qreal=double
+       （qtypes.h:205），走的是 double 重载；X 形参保持 float 不改 API，
+       比较在 double 域做（float→double 升位精确无舍入），与 Qt 对同一
+       float 输入的判定逐例一致——任意两个不同 float 的相对差
+       ≥ 2^-24 ≈ 5.96e-8 ≫ 1e-12，判不等（1 ulp 也发信号）；相等 float
+       判等。属性存储仍是 float，与 Qt qreal 的窄化属形状差异（计一致）。
+       [2026-12-10 订正] 旧口径取 float 重载因子 1e5（qnumeric.h:393-396）
+       会把 1 ulp 近等值（如 2.0 与 nextafterf(2,3)，相对差 1.19e-7）误判
+       等值而早退不发信号，Qt 会发。
        置零保护同 Qt：min(|a|,|b|)==0 时相对容差无意义，只认精确相等
        （否则 0 与 1e-30 会被判"相等"，setOpacity(0→极小值) 会被误早退）。 */
     if (a == b) return true;
     if (a == 0.0f || b == 0.0f) return false;
-    return fabsf(a - b) * 100000.0f <= fminf(fabsf(a), fabsf(b));
+    return fabs(da - db) * 1000000000000. <= fmin(fabs(da), fabs(db));
 }
 
 void XGraphicsEffect_update(XGraphicsEffect* self)

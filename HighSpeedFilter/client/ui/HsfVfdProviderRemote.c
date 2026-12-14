@@ -11,6 +11,7 @@
  *             查 XVfdM512 品牌表（客户端同链 Industry 库）。
  */
 #include "HsfVfdProviderRemote.h"
+#include "XMemory.h"
 
 #if XVFD_ON
 
@@ -99,7 +100,7 @@ static bool remoteCommandError(void* userData, int* outSeq,
         const char* err = HsfLinkClient_lastCommandError();
         size_t n = err ? strlen(err) : 0;
         if (n >= cap) n = cap - 1;
-        memcpy(outErrUtf8, err, n);
+        XMemcpy(outErrUtf8, err, n);
         outErrUtf8[n] = '\0';
     }
     return HsfLinkClient_commandSeq() > 0;
@@ -128,7 +129,7 @@ static bool remoteSetControlEnabled(void* userData, bool enabled)
 static bool remoteSendControl(XVfdOperation op, bool reverse, double hz)
 {
     XVfdControlRequest req;
-    memset(&req, 0, sizeof(req));
+    XMemset(&req, 0, sizeof(req));
     req.m_op = op;
     req.m_reverse = reverse;
     req.m_valueHz = hz;

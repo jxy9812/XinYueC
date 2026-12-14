@@ -18,6 +18,7 @@
  * @author     XinYueC 团队
  ******************************************************************************/
 #include "CXinYueConfig.h"
+#include "XMemory.h"
 
 #if defined(__ANDROID__) && XAbstractNetIoRing_ON
 
@@ -47,7 +48,7 @@ static void xnetIoProbeSigSysHandler(int sig, siginfo_t* info, void* uctx)
 int XAndroid_netIoUringSetup(unsigned entries, struct io_uring_params* params)
 {
     struct sigaction trapSa, oldSa;
-    memset(&trapSa, 0, sizeof(trapSa));
+    XMemset(&trapSa, 0, sizeof(trapSa));
     trapSa.sa_sigaction = xnetIoProbeSigSysHandler;
     trapSa.sa_flags = SA_SIGINFO;
     sigemptyset(&trapSa.sa_mask);

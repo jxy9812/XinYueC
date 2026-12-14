@@ -367,8 +367,12 @@ static XUpgradeError VXUpgradeStoreDir_stageBegin(XUpgradeStore* self, const cha
         }
     }
     rootDir = XDir_create_2(store->m_installRoot);
-    if (!rootDir || !XDir_mkpath(rootDir, stagingRel)) {
-        xups_set_err(errText, "create staging directory failed");
+    if (!rootDir) {
+        xups_set_err(errText, "create staging directory failed (root handle)");
+        goto cleanup;
+    }
+    if (!XDir_mkpath(rootDir, stagingRel)) {
+        xups_set_err(errText, "create staging directory failed (mkpath)");
         goto cleanup;
     }
 

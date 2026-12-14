@@ -1,5 +1,6 @@
 ﻿#include "XESP8266Wifi.h"
 #include "XIODevice.h"
+#include "XMemory.h"
 #include "XCoreApplication.h"
 #include "XEventLoop.h"
 #include "XLockFreeQueue.h"
@@ -107,7 +108,7 @@ static bool parseIPFromBuf_cmd(const char* buf, const char* prefix, char* out, s
     if (!ipEnd || ipEnd == ipStart) return false;
     size_t len = (size_t)(ipEnd - ipStart);
     if (len >= outLen) return false;
-    memcpy(out, ipStart, len);
+    XMemcpy(out, ipStart, len);
     out[len] = '\0';
     return true;
 }
@@ -121,7 +122,7 @@ bool GetLocalIP(XESP8266Wifi* device) {
         size_t dataLen = AT_RESPONSE_SIZE;
         char* buf = XMalloc_System(dataLen + 1);
         if (!buf) return true;
-        memcpy(buf, AT_RESPONSE_DATA, dataLen);
+        XMemcpy(buf, AT_RESPONSE_DATA, dataLen);
         buf[dataLen] = '\0';
         const char* data = buf;
         if (parseIPFromBuf_cmd(data, "+CIPSTA:netmask:", ipStr, sizeof(ipStr)) &&
@@ -405,7 +406,7 @@ bool recvData(XESP8266Wifi* device, const char* buffer)
          * 载荷的字节供下一次解析。 */
         if ((size_t)size < responseLen) {
             char* mutableBase = (char*)base;
-            memmove(mutableBase, buffer + size, responseLen - (size_t)size);
+            XMemmove(mutableBase, buffer + size, responseLen - (size_t)size);
             XByteArray_resize_base(device->m_base.m_responseBuffer,
                 responseLen - (size_t)size);
             mutableBase[responseLen - (size_t)size] = '\0';
@@ -455,7 +456,7 @@ bool recvData(XESP8266Wifi* device, const char* buffer)
         size_t consumed = (size_t)(pdata - base) + (size_t)recvNow;
         if (consumed < responseLen) {
             char* mutableBase = (char*)base;
-            memmove(mutableBase, base + consumed, responseLen - consumed);
+            XMemmove(mutableBase, base + consumed, responseLen - consumed);
             XByteArray_resize_base(device->m_base.m_responseBuffer,
                 responseLen - consumed);
             mutableBase[responseLen - consumed] = '\0';

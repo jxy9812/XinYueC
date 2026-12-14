@@ -37,6 +37,7 @@
 
 #define XDEVICE_USB_PLATFORM_STUB_GADGET_ONLY
 #include "../../../XDeviceUsb_platform_stub.inc"
+#include "XMemory.h"
 #undef XDEVICE_USB_PLATFORM_STUB_GADGET_ONLY
 
 #define XWINUSB_MAX_INTERFACES 32u
@@ -171,8 +172,8 @@ static wchar_t* xwinusbDuplicatePath(const wchar_t* path)
     wchar_t* copy;
     if (!path) return NULL;
     length = wcslen(path) + 1u;
-    copy = (wchar_t*)calloc(length, sizeof(wchar_t));
-    if (copy) memcpy(copy, path, length * sizeof(wchar_t));
+    copy = (wchar_t*)XCalloc_System(length, sizeof(wchar_t));
+    if (copy) XMemcpy(copy, path, length * sizeof(wchar_t));
     return copy;
 }
 
@@ -236,8 +237,8 @@ static void xwinusbFreeSnapshot(XWinUsbController* controller)
     size_t i;
     if (!controller) return;
     for (i = 0; i < controller->m_snapshotCount; ++i)
-        free(controller->m_snapshot[i].m_path);
-    free(controller->m_snapshot);
+        XFree_System(controller->m_snapshot[i].m_path);
+    XFree_System(controller->m_snapshot);
     controller->m_snapshot = NULL;
     controller->m_snapshotCount = 0;
 }
@@ -245,8 +246,8 @@ static void xwinusbFreeSnapshot(XWinUsbController* controller)
 static void xwinusbFreeSnapshotEntries(XWinUsbHotplugEntry* entries, size_t count)
 {
     size_t i;
-    for (i = 0; i < count; ++i) free(entries[i].m_path);
-    free(entries);
+    for (i = 0; i < count; ++i) XFree_System(entries[i].m_path);
+    XFree_System(entries);
 }
 
 static bool xwinusbAppendSnapshot(HDEVINFO deviceInfo, const GUID* interfaceGuid,
@@ -265,14 +266,14 @@ static bool xwinusbAppendSnapshot(HDEVINFO deviceInfo, const GUID* interfaceGuid
              : (backend == 2u ? xwinusbOpenCdcPath(deviceInfo, path)
                                : xwinusbOpenPath(path));
         if (!device) {
-            free(path);
+            XFree_System(path);
             continue;
         }
-        resized = (XWinUsbHotplugEntry*)realloc(*entries,
+        resized = (XWinUsbHotplugEntry*)XRealloc_System(*entries,
                     (*entryCount + 1u) * sizeof(**entries));
         if (!resized) {
             xwinusbCloseDevice(device);
-            free(path);
+            XFree_System(path);
             return false;
         }
         *entries = resized;
@@ -350,7 +351,7 @@ static size_t xwinusbFindSnapshotPath(const XWinUsbHotplugEntry* snapshot,
 static bool xwinusbSnapshotInfoEqual(const XDeviceUsbDeviceInfo* left,
                                      const XDeviceUsbDeviceInfo* right)
 {
-    return left && right && memcmp(left, right, sizeof(*left)) == 0;
+    return left && right && XMemcmp(left, right, sizeof(*left)) == 0;
 }
 
 static bool xwinusbSelectorMatches(const XDeviceUsbDeviceSelector* selector,
@@ -376,16 +377,16 @@ static bool xwinusbUtf16MatchesUtf8(const WCHAR* value, int length, const char* 
     utf8Length = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, value, length,
                                      NULL, 0, NULL, NULL);
     if (utf8Length <= 0) return false;
-    utf8 = (char*)calloc((size_t)utf8Length + 1u, sizeof(char));
+    utf8 = (char*)XCalloc_System((size_t)utf8Length + 1u, sizeof(char));
     if (!utf8) return false;
     if (WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, value, length, utf8,
                             utf8Length, NULL, NULL) != utf8Length) {
-        free(utf8);
+        XFree_System(utf8);
         return false;
     }
     matches = strlen(wanted) == (size_t)utf8Length &&
-              memcmp(wanted, utf8, (size_t)utf8Length) == 0;
-    free(utf8);
+              XMemcmp(wanted, utf8, (size_t)utf8Length) == 0;
+    XFree_System(utf8);
     return matches;
 }
 
@@ -442,7 +443,7 @@ static XWinUsbDevice* xwinusbOpenMatchingDevice(HDEVINFO deviceInfo,
         device = backend == 1u ? xwinusbOpenHidPath(path)
              : (backend == 2u ? xwinusbOpenCdcPath(deviceInfo, path)
                                : xwinusbOpenPath(path));
-        free(path);
+        XFree_System(path);
         if (!device) continue;
         if (xwinusbDeviceMatchesSelector(device, selector) &&
             (*matchIndex)++ == selector->m_index)
@@ -463,7 +464,7 @@ static bool xwinusbGetInterfacePath(HDEVINFO deviceInfo, const GUID* interfaceGu
 
     if (!path) return false;
     *path = NULL;
-    memset(&interfaceData, 0, sizeof(interfaceData));
+    XMemset(&interfaceData, 0, sizeof(interfaceData));
     interfaceData.cbSize = sizeof(interfaceData);
     if (!interfaceGuid || !SetupDiEnumDeviceInterfaces(deviceInfo, NULL, interfaceGuid,
                                      index, &interfaceData))
@@ -471,19 +472,19 @@ static bool xwinusbGetInterfacePath(HDEVINFO deviceInfo, const GUID* interfaceGu
     SetupDiGetDeviceInterfaceDetailW(deviceInfo, &interfaceData, NULL, 0, &required, NULL);
     if (!required) return false;
     detailSize = required;
-    detail = (SP_DEVICE_INTERFACE_DETAIL_DATA_W*)calloc(1, detailSize);
+    detail = (SP_DEVICE_INTERFACE_DETAIL_DATA_W*)XCalloc_System(1, detailSize);
     if (!detail) return false;
     detail->cbSize = sizeof(*detail);
     if (SetupDiGetDeviceInterfaceDetailW(deviceInfo, &interfaceData, detail,
                                          detailSize, &required, NULL)) {
         size_t length = wcslen(detail->DevicePath) + 1u;
-        *path = (wchar_t*)calloc(length, sizeof(wchar_t));
+        *path = (wchar_t*)XCalloc_System(length, sizeof(wchar_t));
         if (*path) {
-            memcpy(*path, detail->DevicePath, length * sizeof(wchar_t));
+            XMemcpy(*path, detail->DevicePath, length * sizeof(wchar_t));
             ok = true;
         }
     }
-    free(detail);
+    XFree_System(detail);
     return ok;
 }
 
@@ -500,23 +501,23 @@ static bool xwinusbFindDeviceInfo(HDEVINFO deviceSet, const GUID* interfaceGuid,
         SP_DEVINFO_DATA candidate;
         DWORD required = 0;
         bool match = false;
-        memset(&interfaceData, 0, sizeof(interfaceData));
+        XMemset(&interfaceData, 0, sizeof(interfaceData));
         interfaceData.cbSize = sizeof(interfaceData);
         if (!SetupDiEnumDeviceInterfaces(deviceSet, NULL, interfaceGuid,
                                          index, &interfaceData)) break;
         SetupDiGetDeviceInterfaceDetailW(deviceSet, &interfaceData,
                                          NULL, 0, &required, NULL);
         if (!required) continue;
-        detail = (SP_DEVICE_INTERFACE_DETAIL_DATA_W*)calloc(1, required);
+        detail = (SP_DEVICE_INTERFACE_DETAIL_DATA_W*)XCalloc_System(1, required);
         if (!detail) return false;
         detail->cbSize = sizeof(*detail);
-        memset(&candidate, 0, sizeof(candidate));
+        XMemset(&candidate, 0, sizeof(candidate));
         candidate.cbSize = sizeof(candidate);
         if (SetupDiGetDeviceInterfaceDetailW(deviceSet, &interfaceData,
                                              detail, required, &required, &candidate) &&
             _wcsicmp(detail->DevicePath, path) == 0)
             match = true;
-        free(detail);
+        XFree_System(detail);
         if (match) {
             *deviceInfo = candidate;
             return true;
@@ -545,7 +546,7 @@ static bool xwinusbRestartDevice(XWinUsbDevice* device)
         xwinusbSetDeviceError(device, ERROR_NOT_FOUND);
         return false;
     }
-    memset(&change, 0, sizeof(change));
+    XMemset(&change, 0, sizeof(change));
     change.ClassInstallHeader.cbSize = sizeof(change.ClassInstallHeader);
     change.ClassInstallHeader.InstallFunction = DIF_PROPERTYCHANGE;
     change.Scope = DICS_FLAG_GLOBAL;
@@ -612,8 +613,8 @@ static void xwinusbCloseDevice(XWinUsbDevice* device)
             next = transfer->m_next;
             if (transfer->m_isochBuffer)
                 WinUsb_UnregisterIsochBuffer(transfer->m_isochBuffer);
-            free(transfer->m_isochPackets);
-            free(transfer);
+            XFree_System(transfer->m_isochPackets);
+            XFree_System(transfer);
             transfer = next;
         }
         /* 复用池（已派发记录）统一释放：此后本设备不再有完成包投递 */
@@ -625,8 +626,8 @@ static void xwinusbCloseDevice(XWinUsbDevice* device)
             next = transfer->m_next;
             if (transfer->m_isochBuffer)
                 WinUsb_UnregisterIsochBuffer(transfer->m_isochBuffer);
-            free(transfer->m_isochPackets);
-            free(transfer);
+            XFree_System(transfer->m_isochPackets);
+            XFree_System(transfer);
             transfer = next;
         }
         DeleteCriticalSection(&device->m_transferLock);
@@ -637,18 +638,18 @@ static void xwinusbCloseDevice(XWinUsbDevice* device)
         CloseHandle(device->m_file);
         device->m_file = INVALID_HANDLE_VALUE;
     }
-    free(device->m_path);
-    free(device->m_configuration);
-    free(device);
+    XFree_System(device->m_path);
+    XFree_System(device->m_configuration);
+    XFree_System(device);
 }
 
 static void xwinusbClearConfiguration(XWinUsbDevice* device)
 {
     if (!device) return;
-    free(device->m_configuration);
+    XFree_System(device->m_configuration);
     device->m_configuration = NULL;
     device->m_configurationLength = 0u;
-    memset(&device->m_configurationDescriptor, 0, sizeof(device->m_configurationDescriptor));
+    XMemset(&device->m_configurationDescriptor, 0, sizeof(device->m_configurationDescriptor));
 }
 
 static bool xwinusbReadConfiguration(XWinUsbDevice* device, uint8_t descriptorIndex)
@@ -666,13 +667,13 @@ static bool xwinusbReadConfiguration(XWinUsbDevice* device, uint8_t descriptorIn
         SetLastError(ERROR_INVALID_DATA);
         return false;
     }
-    memcpy(&descriptor, header, sizeof(descriptor));
+    XMemcpy(&descriptor, header, sizeof(descriptor));
     totalLength = descriptor.wTotalLength;
     if (totalLength < sizeof(USB_CONFIGURATION_DESCRIPTOR) || totalLength > 65535u) {
         SetLastError(ERROR_INVALID_DATA);
         return false;
     }
-    configuration = (uint8_t*)calloc(1, totalLength);
+    configuration = (uint8_t*)XCalloc_System(1, totalLength);
     if (!configuration) {
         SetLastError(ERROR_NOT_ENOUGH_MEMORY);
         return false;
@@ -680,10 +681,10 @@ static bool xwinusbReadConfiguration(XWinUsbDevice* device, uint8_t descriptorIn
     if (!WinUsb_GetDescriptor(device->m_interfaces[0], USB_CONFIGURATION_DESCRIPTOR_TYPE,
                               descriptorIndex, 0, configuration, totalLength, &transferred) ||
         transferred < totalLength) {
-        free(configuration);
+        XFree_System(configuration);
         return false;
     }
-    free(device->m_configuration);
+    XFree_System(device->m_configuration);
     device->m_configuration = configuration;
     device->m_configurationDescriptor = descriptor;
     device->m_configurationLength = totalLength;
@@ -715,12 +716,12 @@ static bool xwinusbFillInfo(XWinUsbDevice* device)
     WINUSB_SETUP_PACKET setup;
     UCHAR activeConfiguration = 0;
 
-    memset(&device->m_deviceDescriptor, 0, sizeof(device->m_deviceDescriptor));
+    XMemset(&device->m_deviceDescriptor, 0, sizeof(device->m_deviceDescriptor));
     if (!WinUsb_GetDescriptor(device->m_interfaces[0], USB_DEVICE_DESCRIPTOR_TYPE, 0, 0,
                               (PUCHAR)&device->m_deviceDescriptor,
                               sizeof(device->m_deviceDescriptor), &length))
         return false;
-    memset(&setup, 0, sizeof(setup));
+    XMemset(&setup, 0, sizeof(setup));
     setup.RequestType = 0x80u;
     setup.Request = 8u; /* GET_CONFIGURATION */
     setup.Length = 1u;
@@ -728,7 +729,7 @@ static bool xwinusbFillInfo(XWinUsbDevice* device)
                                 sizeof(activeConfiguration), &length, NULL) || length != 1u)
         return false;
     if (!xwinusbReadConfigurationByValue(device, activeConfiguration)) return false;
-    memset(&device->m_info, 0, sizeof(device->m_info));
+    XMemset(&device->m_info, 0, sizeof(device->m_info));
     device->m_info.m_backendId = xwinusbHashPath(device->m_path);
     device->m_info.m_vendorId = device->m_deviceDescriptor.idVendor;
     device->m_info.m_productId = device->m_deviceDescriptor.idProduct;
@@ -760,7 +761,7 @@ static XWinUsbDevice* xwinusbOpenPath(const wchar_t* path)
                        FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING,
                        FILE_FLAG_OVERLAPPED, NULL);
     if (file == INVALID_HANDLE_VALUE) return NULL;
-    device = (XWinUsbDevice*)calloc(1, sizeof(*device));
+    device = (XWinUsbDevice*)XCalloc_System(1, sizeof(*device));
     if (!device) {
         CloseHandle(file);
         SetLastError(ERROR_NOT_ENOUGH_MEMORY);
@@ -770,13 +771,13 @@ static XWinUsbDevice* xwinusbOpenPath(const wchar_t* path)
     InitializeCriticalSection(&device->m_transferLock);
     device->m_transferLockInitialized = true;
     device->m_nextTransferId = 1;
-    device->m_path = (wchar_t*)calloc(wcslen(path) + 1u, sizeof(wchar_t));
+    device->m_path = (wchar_t*)XCalloc_System(wcslen(path) + 1u, sizeof(wchar_t));
     if (!device->m_path) {
         xwinusbCloseDevice(device);
         SetLastError(ERROR_NOT_ENOUGH_MEMORY);
         return NULL;
     }
-    memcpy(device->m_path, path, (wcslen(path) + 1u) * sizeof(wchar_t));
+    XMemcpy(device->m_path, path, (wcslen(path) + 1u) * sizeof(wchar_t));
     if (!WinUsb_Initialize(file, &device->m_interfaces[0])) {
         error = GetLastError();
         xwinusbCloseDevice(device);
@@ -819,7 +820,7 @@ static XWinUsbDevice* xwinusbOpenHidPath(const wchar_t* path)
                            NULL, OPEN_EXISTING, FILE_FLAG_OVERLAPPED, NULL);
     }
     if (file == INVALID_HANDLE_VALUE) return NULL;
-    device = (XWinUsbDevice*)calloc(1, sizeof(*device));
+    device = (XWinUsbDevice*)XCalloc_System(1, sizeof(*device));
     if (!device) {
         CloseHandle(file);
         SetLastError(ERROR_NOT_ENOUGH_MEMORY);
@@ -836,7 +837,7 @@ static XWinUsbDevice* xwinusbOpenHidPath(const wchar_t* path)
         SetLastError(ERROR_NOT_ENOUGH_MEMORY);
         return NULL;
     }
-    memset(&attributes, 0, sizeof(attributes));
+    XMemset(&attributes, 0, sizeof(attributes));
     attributes.Size = sizeof(attributes);
     if (!HidD_GetAttributes(file, &attributes) ||
         !HidD_GetPreparsedData(file, &preparsed)) {
@@ -852,7 +853,7 @@ static XWinUsbDevice* xwinusbOpenHidPath(const wchar_t* path)
         SetLastError(ERROR_INVALID_DATA);
         return NULL;
     }
-    memset(&device->m_info, 0, sizeof(device->m_info));
+    XMemset(&device->m_info, 0, sizeof(device->m_info));
     device->m_info.m_backendId = xwinusbHashPath(device->m_path);
     device->m_info.m_vendorId = attributes.VendorID;
     device->m_info.m_productId = attributes.ProductID;
@@ -875,11 +876,11 @@ static bool xwinusbGetDeviceProperty(HDEVINFO deviceSet, SP_DEVINFO_DATA* device
     SetupDiGetDeviceRegistryPropertyW(deviceSet, deviceInfo, property, &type,
                                       NULL, 0, &required);
     if (required == 0u) return false;
-    buffer = (wchar_t*)calloc(1, required + sizeof(wchar_t));
+    buffer = (wchar_t*)XCalloc_System(1, required + sizeof(wchar_t));
     if (!buffer) return false;
     if (!SetupDiGetDeviceRegistryPropertyW(deviceSet, deviceInfo, property, &type,
                                            (PBYTE)buffer, required, &required)) {
-        free(buffer);
+        XFree_System(buffer);
         return false;
     }
     *value = buffer;
@@ -900,7 +901,7 @@ static bool xwinusbIsCdcDevice(HDEVINFO deviceSet, SP_DEVINFO_DATA* deviceInfo)
             break;
         }
     }
-    free(compatibleIds);
+    XFree_System(compatibleIds);
     return isCdc;
 }
 
@@ -940,7 +941,7 @@ static void xwinusbGetCdcHardwareIds(HDEVINFO deviceSet, SP_DEVINFO_DATA* device
         if (marker) (void)xwinusbParseHex16(marker + 4u, &info->m_bcdDevice);
         if (info->m_vendorId != 0u || info->m_productId != 0u) break;
     }
-    free(hardwareIds);
+    XFree_System(hardwareIds);
 }
 
 static bool xwinusbGetCdcPortName(HDEVINFO deviceSet, SP_DEVINFO_DATA* deviceInfo,
@@ -961,7 +962,7 @@ static bool xwinusbGetCdcPortName(HDEVINFO deviceSet, SP_DEVINFO_DATA* deviceInf
         RegCloseKey(key);
         return false;
     }
-    value = (wchar_t*)calloc(1, size + sizeof(wchar_t));
+    value = (wchar_t*)XCalloc_System(1, size + sizeof(wchar_t));
     if (!value) {
         RegCloseKey(key);
         return false;
@@ -969,7 +970,7 @@ static bool xwinusbGetCdcPortName(HDEVINFO deviceSet, SP_DEVINFO_DATA* deviceInf
     result = RegQueryValueExW(key, L"PortName", NULL, &type, (BYTE*)value, &size);
     RegCloseKey(key);
     if (result != ERROR_SUCCESS) {
-        free(value);
+        XFree_System(value);
         return false;
     }
     *portName = value;
@@ -991,9 +992,9 @@ static XWinUsbDevice* xwinusbOpenCdcPath(HDEVINFO deviceSet, const wchar_t* path
         !xwinusbGetCdcPortName(deviceSet, &deviceInfo, &portName))
         return NULL;
     length = wcslen(portName) + 5u;
-    openPath = (wchar_t*)calloc(length, sizeof(wchar_t));
+    openPath = (wchar_t*)XCalloc_System(length, sizeof(wchar_t));
     if (!openPath) {
-        free(portName);
+        XFree_System(portName);
         SetLastError(ERROR_NOT_ENOUGH_MEMORY);
         return NULL;
     }
@@ -1001,15 +1002,15 @@ static XWinUsbDevice* xwinusbOpenCdcPath(HDEVINFO deviceSet, const wchar_t* path
     file = CreateFileW(openPath, GENERIC_READ | GENERIC_WRITE,
                        FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING,
                        FILE_FLAG_OVERLAPPED, NULL);
-    free(openPath);
+    XFree_System(openPath);
     if (file == INVALID_HANDLE_VALUE) {
-        free(portName);
+        XFree_System(portName);
         return NULL;
     }
-    device = (XWinUsbDevice*)calloc(1, sizeof(*device));
+    device = (XWinUsbDevice*)XCalloc_System(1, sizeof(*device));
     if (!device) {
         CloseHandle(file);
-        free(portName);
+        XFree_System(portName);
         SetLastError(ERROR_NOT_ENOUGH_MEMORY);
         return NULL;
     }
@@ -1020,22 +1021,22 @@ static XWinUsbDevice* xwinusbOpenCdcPath(HDEVINFO deviceSet, const wchar_t* path
     device->m_nextTransferId = 1;
     device->m_path = xwinusbDuplicatePath(path);
     if (!device->m_path) {
-        free(portName);
+        XFree_System(portName);
         xwinusbCloseDevice(device);
         SetLastError(ERROR_NOT_ENOUGH_MEMORY);
         return NULL;
     }
-    memset(&dcb, 0, sizeof(dcb));
+    XMemset(&dcb, 0, sizeof(dcb));
     dcb.DCBlength = sizeof(dcb);
     if (!GetCommState(file, &dcb)) {
         DWORD error = GetLastError();
-        free(portName);
+        XFree_System(portName);
         xwinusbCloseDevice(device);
         SetLastError(error);
         return NULL;
     }
     SetupComm(file, 4096u, 4096u);
-    memset(&device->m_info, 0, sizeof(device->m_info));
+    XMemset(&device->m_info, 0, sizeof(device->m_info));
     device->m_info.m_backendId = xwinusbHashPath(device->m_path);
     device->m_info.m_deviceClass = 2u;
     device->m_info.m_deviceSubClass = 2u;
@@ -1043,7 +1044,7 @@ static XWinUsbDevice* xwinusbOpenCdcPath(HDEVINFO deviceSet, const wchar_t* path
     device->m_info.m_configurationCount = 1u;
     device->m_info.m_activeConfiguration = 1u;
     xwinusbGetCdcHardwareIds(deviceSet, &deviceInfo, &device->m_info);
-    free(portName);
+    XFree_System(portName);
     return device;
 }
 
@@ -1137,7 +1138,7 @@ static bool xwinusbHidEndpointInfo(const XWinUsbDevice* device, size_t index,
     bool hasInput;
     if (!device || !device->m_isHid || !endpoint) return false;
     hasInput = device->m_hidCaps.InputReportByteLength != 0u;
-    memset(endpoint, 0, sizeof(*endpoint));
+    XMemset(endpoint, 0, sizeof(*endpoint));
     endpoint->m_transferType = XDeviceUsbTransferType_Interrupt;
     endpoint->m_interfaceNumber = 0u;
     endpoint->m_alternateSetting = 0u;
@@ -1242,7 +1243,7 @@ static XDeviceUsbTransferResult xwinusbCdcControlTransfer(
     if (request->m_request == 0x20u) {
         if ((request->m_requestType & 0x80u) != 0u || !data || request->m_length != 7u ||
             capacity < 7u) return XDeviceUsbTransferResult_InvalidArgument;
-        memset(&dcb, 0, sizeof(dcb));
+        XMemset(&dcb, 0, sizeof(dcb));
         dcb.DCBlength = sizeof(dcb);
         if (!GetCommState(device->m_file, &dcb)) goto error;
         dcb.BaudRate = (DWORD)bytes[0] | ((DWORD)bytes[1] << 8u) |
@@ -1262,7 +1263,7 @@ static XDeviceUsbTransferResult xwinusbCdcControlTransfer(
     if (request->m_request == 0x21u) {
         if ((request->m_requestType & 0x80u) == 0u || !data || request->m_length != 7u ||
             capacity < 7u) return XDeviceUsbTransferResult_InvalidArgument;
-        memset(&dcb, 0, sizeof(dcb));
+        XMemset(&dcb, 0, sizeof(dcb));
         dcb.DCBlength = sizeof(dcb);
         if (!GetCommState(device->m_file, &dcb)) goto error;
         bytes[0] = (uint8_t)dcb.BaudRate;
@@ -1393,9 +1394,9 @@ static XWinUsbTransfer* xwinusbAllocRecord(XWinUsbDevice* device)
     if (device->m_deadPool) {
         transfer = device->m_deadPool;
         device->m_deadPool = transfer->m_next;
-        memset(transfer, 0, sizeof(*transfer));
+        XMemset(transfer, 0, sizeof(*transfer));
     } else {
-        transfer = (XWinUsbTransfer*)calloc(1, sizeof(*transfer));
+        transfer = (XWinUsbTransfer*)XCalloc_System(1, sizeof(*transfer));
         if (!transfer) return NULL;
     }
     transfer->m_device = device;
@@ -1407,7 +1408,7 @@ static XWinUsbTransfer* xwinusbAllocRecord(XWinUsbDevice* device)
     EnterCriticalSection(&device->m_transferLock);
     if (device->m_closing) {
         LeaveCriticalSection(&device->m_transferLock);
-        free(transfer);
+        XFree_System(transfer);
         return NULL;
     }
     transfer->m_id = device->m_nextTransferId++;
@@ -1427,7 +1428,7 @@ static void xwinusbAbortRecord(XWinUsbDevice* device, XWinUsbTransfer* transfer)
     while (*cursor && *cursor != transfer) cursor = &(*cursor)->m_next;
     if (*cursor == transfer) *cursor = transfer->m_next;
     LeaveCriticalSection(&device->m_transferLock);
-    free(transfer);
+    XFree_System(transfer);
 }
 
 static XDeviceUsbTransferResult xwinusbControlTransfer(XWinUsbDevice* device,
@@ -1445,7 +1446,7 @@ static XDeviceUsbTransferResult xwinusbControlTransfer(XWinUsbDevice* device,
         return xwinusbHidControlTransfer(device, request, data, capacity, transferred);
     if (device->m_isCdc)
         return xwinusbCdcControlTransfer(device, request, data, capacity, transferred);
-    memset(&setup, 0, sizeof(setup));
+    XMemset(&setup, 0, sizeof(setup));
     setup.RequestType = request->m_requestType;
     setup.Request = request->m_request;
     setup.Value = request->m_value;
@@ -1606,12 +1607,12 @@ static XDeviceUsbTransferResult xwinusbIsochTransfer(XWinUsbDevice* device,
     packetCount = (ULONG)((length + pipe.MaximumPacketSize - 1u) /
                           pipe.MaximumPacketSize);
     if (packetCount == 0) packetCount = 1;
-    packets = (PUSBD_ISO_PACKET_DESCRIPTOR)calloc(packetCount, sizeof(*packets));
+    packets = (PUSBD_ISO_PACKET_DESCRIPTOR)XCalloc_System(packetCount, sizeof(*packets));
     if (!packets) return XDeviceUsbTransferResult_ResourceError;
     if (!WinUsb_RegisterIsochBuffer(interfaceHandle, endpoint, (PUCHAR)data,
                                     (ULONG)length, &bufferHandle)) {
         DWORD error = GetLastError();
-        free(packets);
+        XFree_System(packets);
         xwinusbSetDeviceError(device, error);
         return xwinusbMapTransferError(error);
     }
@@ -1627,7 +1628,7 @@ static XDeviceUsbTransferResult xwinusbIsochTransfer(XWinUsbDevice* device,
         actual = ok ? (ULONG)length : 0;
     }
     WinUsb_UnregisterIsochBuffer(bufferHandle);
-    free(packets);
+    XFree_System(packets);
     if (!ok) {
         DWORD error = GetLastError();
         xwinusbSetDeviceError(device, error);
@@ -1700,8 +1701,8 @@ static bool xwinusbIoCompletion(XEventContext_IOCP* context, void* userData)
         if (!closing && callback) callback(device, transferId, &event, callbackUserData);
         if (transfer->m_isochBuffer)
             WinUsb_UnregisterIsochBuffer(transfer->m_isochBuffer);
-        free(transfer->m_isochPackets);
-        free(transfer);
+        XFree_System(transfer->m_isochPackets);
+        XFree_System(transfer);
         return false;
     }
     transfer->m_next = device->m_deadPool;
@@ -1837,7 +1838,7 @@ static bool xwinusbSubmitPipe(XWinUsbTransfer* transfer)
                               pipe.MaximumPacketSize);
         if (packetCount == 0) packetCount = 1;
         transfer->m_isochPackets = (PUSBD_ISO_PACKET_DESCRIPTOR)
-            calloc(packetCount, sizeof(*transfer->m_isochPackets));
+            XCalloc_System(packetCount, sizeof(*transfer->m_isochPackets));
         if (!transfer->m_isochPackets) {
             xwinusbSetDeviceError(device, ERROR_NOT_ENOUGH_MEMORY);
             return xwinusbPostFailedTransfer(transfer, ERROR_NOT_ENOUGH_MEMORY);
@@ -1908,7 +1909,7 @@ static void xwinusbExpireTransfers(XWinUsbDevice* device)
 
 void* XDeviceUsbHost_platformControllerCreate(const XDeviceUsbControllerConfig* config, int* error)
 {
-    XWinUsbController* controller = (XWinUsbController*)calloc(1, sizeof(*controller));
+    XWinUsbController* controller = (XWinUsbController*)XCalloc_System(1, sizeof(*controller));
     if (!controller) {
         if (error) *error = (int)XDeviceUsbError_Resource;
         return NULL;
@@ -1949,7 +1950,7 @@ bool XDeviceUsbHost_platformControllerOpen(void* handle,
     {
         CM_NOTIFY_FILTER filter;
         CONFIGRET configResult;
-        memset(&filter, 0, sizeof(filter));
+        XMemset(&filter, 0, sizeof(filter));
         filter.cbSize = sizeof(filter);
         filter.FilterType = CM_NOTIFY_FILTER_TYPE_DEVICEINTERFACE;
         filter.u.DeviceInterface.ClassGuid = GUID_DEVINTERFACE_USB_DEVICE;
@@ -1962,7 +1963,7 @@ bool XDeviceUsbHost_platformControllerOpen(void* handle,
     {
         CM_NOTIFY_FILTER filter;
         CONFIGRET configResult;
-        memset(&filter, 0, sizeof(filter));
+        XMemset(&filter, 0, sizeof(filter));
         filter.cbSize = sizeof(filter);
         filter.FilterType = CM_NOTIFY_FILTER_TYPE_DEVICEINTERFACE;
         filter.u.DeviceInterface.ClassGuid = controller->m_hidInterfaceGuid;
@@ -1975,7 +1976,7 @@ bool XDeviceUsbHost_platformControllerOpen(void* handle,
     {
         CM_NOTIFY_FILTER filter;
         CONFIGRET configResult;
-        memset(&filter, 0, sizeof(filter));
+        XMemset(&filter, 0, sizeof(filter));
         filter.cbSize = sizeof(filter);
         filter.FilterType = CM_NOTIFY_FILTER_TYPE_DEVICEINTERFACE;
         filter.u.DeviceInterface.ClassGuid = GUID_DEVINTERFACE_COMPORT;
@@ -2026,7 +2027,7 @@ void XDeviceUsbHost_platformControllerDelete(void* handle)
     XWinUsbController* controller = (XWinUsbController*)handle;
     if (!controller) return;
     XDeviceUsbHost_platformControllerClose(controller);
-    free(controller);
+    XFree_System(controller);
 }
 
 void* XDeviceUsbHost_platformDeviceOpen(void* controllerHandle,
@@ -2047,7 +2048,7 @@ void* XDeviceUsbHost_platformDeviceOpen(void* controllerHandle,
      * 枚举——否则永远找不到（框架 USB Host 的能力缺口，2026-12-01 补）。 */
     if (XDeviceUsbSelector_hasInterfaceGuid(selector)) {
         GUID interfaceGuid;
-        memcpy(&interfaceGuid, selector->m_interfaceGuid, sizeof(interfaceGuid));
+        XMemcpy(&interfaceGuid, selector->m_interfaceGuid, sizeof(interfaceGuid));
         deviceInfo = SetupDiGetClassDevsW(&interfaceGuid, NULL, NULL,
                                           DIGCF_PRESENT | DIGCF_DEVICEINTERFACE);
         if (deviceInfo != INVALID_HANDLE_VALUE) {
@@ -2131,7 +2132,7 @@ bool XDeviceUsbHost_platformDeviceSetConfiguration(void* handle, uint8_t value)
         return false;
     }
     if (value == device->m_info.m_activeConfiguration) return true;
-    memset(&request, 0, sizeof(request));
+    XMemset(&request, 0, sizeof(request));
     request.m_requestType = 0x00u;
     request.m_request = 9u;
     request.m_value = value;
@@ -2154,7 +2155,7 @@ bool XDeviceUsbHost_platformDeviceSetConfiguration(void* handle, uint8_t value)
         xwinusbSetDeviceError(device, GetLastError());
         return false;
     }
-    memset(device->m_currentAlternate, 0, sizeof(device->m_currentAlternate));
+    XMemset(device->m_currentAlternate, 0, sizeof(device->m_currentAlternate));
     device->m_info.m_activeConfiguration = value;
     return true;
 }
@@ -2275,7 +2276,7 @@ bool XDeviceUsbHost_platformDeviceGetEndpointInfo(void* handle,
     }
     if (device && device->m_isCdc) {
         if (!endpoint || interfaceNumber != 0u || alternate != 0u || index >= 2u) return false;
-        memset(endpoint, 0, sizeof(*endpoint));
+        XMemset(endpoint, 0, sizeof(*endpoint));
         endpoint->m_address = index == 0u ? 0x81u : 0x01u;
         endpoint->m_transferType = XDeviceUsbTransferType_Bulk;
         endpoint->m_maxPacketSize = 64u;
@@ -2289,7 +2290,7 @@ bool XDeviceUsbHost_platformDeviceGetEndpointInfo(void* handle,
         index >= descriptor.bNumEndpoints ||
         !WinUsb_QueryPipe(interfaceHandle, alternate, (UCHAR)index, &pipe))
         return false;
-    memset(endpoint, 0, sizeof(*endpoint));
+    XMemset(endpoint, 0, sizeof(*endpoint));
     endpoint->m_address = pipe.PipeId;
     endpoint->m_maxPacketSize = pipe.MaximumPacketSize;
     endpoint->m_interval = pipe.Interval;
@@ -2380,9 +2381,9 @@ XDeviceUsbTransferId XDeviceUsbHost_platformDeviceSubmitTransfer(
     if (device->m_deadPool) {
         transfer = device->m_deadPool;
         device->m_deadPool = transfer->m_next;
-        memset(transfer, 0, sizeof(*transfer));
+        XMemset(transfer, 0, sizeof(*transfer));
     } else {
-        transfer = (XWinUsbTransfer*)calloc(1, sizeof(*transfer));
+        transfer = (XWinUsbTransfer*)XCalloc_System(1, sizeof(*transfer));
     }
     if (!transfer) {
         xwinusbSetDeviceError(device, ERROR_NOT_ENOUGH_MEMORY);
@@ -2395,11 +2396,11 @@ XDeviceUsbTransferId XDeviceUsbHost_platformDeviceSubmitTransfer(
     if (request->m_timeoutMs > 0)
         transfer->m_deadlineTick = GetTickCount64() + (ULONGLONG)request->m_timeoutMs;
     if (!xwinusbEnsureIocp(device)) {
-        free(transfer);
+        XFree_System(transfer);
         xwinusbSetDeviceError(device, ERROR_NOT_SUPPORTED);
         return XDEVICE_USB_INVALID_TRANSFER_ID;
     }
-    memset(&transfer->m_io, 0, sizeof(transfer->m_io));
+    XMemset(&transfer->m_io, 0, sizeof(transfer->m_io));
     transfer->m_io.base.type = XEventContextType_Type_File;
     transfer->m_io.base.fd = XFD_INVALID;
     transfer->m_io.socket = XSocketDescriptor_fromIntptr((intptr_t)device->m_file);
@@ -2410,7 +2411,7 @@ XDeviceUsbTransferId XDeviceUsbHost_platformDeviceSubmitTransfer(
     EnterCriticalSection(&device->m_transferLock);
     if (device->m_closing) {
         LeaveCriticalSection(&device->m_transferLock);
-        free(transfer);
+        XFree_System(transfer);
         return XDEVICE_USB_INVALID_TRANSFER_ID;
     }
     transfer->m_id = device->m_nextTransferId++;
@@ -2430,7 +2431,7 @@ XDeviceUsbTransferId XDeviceUsbHost_platformDeviceSubmitTransfer(
         transfer->m_active = false;
         LeaveCriticalSection(&device->m_transferLock);
         if (!transfer->m_forcedFailure)
-            free(transfer);
+            XFree_System(transfer);
         return XDEVICE_USB_INVALID_TRANSFER_ID;
     }
     LeaveCriticalSection(&device->m_transferLock);
@@ -2587,7 +2588,7 @@ XDeviceUsbProcessResult XDeviceUsbHost_platformControllerProcessEvents(void* han
         if (xwinusbFindSnapshotPath(current, currentCount,
                                     controller->m_snapshot[i].m_path) == currentCount) {
             XDeviceUsbHotplugEvent event;
-            memset(&event, 0, sizeof(event));
+            XMemset(&event, 0, sizeof(event));
             event.m_type = XDeviceUsbHotplugEventType_Removed;
             event.m_device = controller->m_snapshot[i].m_info;
             controller->m_hotplugCallback(controller, &event,
@@ -2601,7 +2602,7 @@ XDeviceUsbProcessResult XDeviceUsbHost_platformControllerProcessEvents(void* han
                                                   current[i].m_path);
         XDeviceUsbHotplugEvent event;
         if (oldIndex == controller->m_snapshotCount) {
-            memset(&event, 0, sizeof(event));
+            XMemset(&event, 0, sizeof(event));
             event.m_type = XDeviceUsbHotplugEventType_Arrived;
             event.m_device = current[i].m_info;
             controller->m_hotplugCallback(controller, &event,
@@ -2609,7 +2610,7 @@ XDeviceUsbProcessResult XDeviceUsbHost_platformControllerProcessEvents(void* han
             changed = true;
         } else if (!xwinusbSnapshotInfoEqual(&controller->m_snapshot[oldIndex].m_info,
                                              &current[i].m_info)) {
-            memset(&event, 0, sizeof(event));
+            XMemset(&event, 0, sizeof(event));
             event.m_type = XDeviceUsbHotplugEventType_Changed;
             event.m_device = current[i].m_info;
             controller->m_hotplugCallback(controller, &event,

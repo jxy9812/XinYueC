@@ -3,6 +3,7 @@
  * @brief      SQL 抽象驱动和公共类回归测试。
  */
 #include "XPrintf.h"
+#include "XMemory.h"
 #include "XSqlTest.h"
 #include "XSqlMySqlTest.h"
 #include "XSql.h"
@@ -736,7 +737,7 @@ static bool XSqlTest_run_sqlite(void)
     nameText = nameValue ? XVariant_toString(nameValue) : NULL;
     blob = value ? XByteArray_fromVariant(value) : NULL;
     ok = ok && blob && XByteArray_size_base(blob) == 2
-        && memcmp(XByteArray_data(blob), "xy", 2) == 0
+        && XMemcmp(XByteArray_data(blob), "xy", 2) == 0
         && nameText && XString_equals_utf8(nameText, "Alice", XChar_CaseSensitive);
     if (blob) XClassDelete(blob);
     if (value) XClassDelete(value);

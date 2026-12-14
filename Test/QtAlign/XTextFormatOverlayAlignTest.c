@@ -288,7 +288,7 @@ static char* xfo_plainUtf8(XTextEdit* te)
         size_t n = strlen(u8);
         out = (char*)XMalloc_System(n + 1);
         if (out) {
-            memcpy(out, u8, n);
+            XMemcpy(out, u8, n);
             out[n] = '\0';
         }
     }
@@ -1128,6 +1128,155 @@ XQ_TEST(XTextEdit, editingSetHtmlDocumentSizeSignal)
 
     XClassDelete((XClass*)base);
     XClassDelete((XClass*)ctl);
+}
+
+/* ==== ⑯ [B5 2026-12-08 ③] 跨块 <b>A<br>B</b>C：每块分别生成段 ==========
+ * 台账 SP-02B 残差⑥（探针 P8：当时只生成 [0,1)）在本轮复核**不复现**：
+ * B6（2026-12-07）归一化段位置（xtc_plainByteLenOf）落地后，块 1 的粗体
+ * fragment 已按块分别派生。本用例把「两段都带 bold」钉成回归锁。 */
+XQ_TEST(XTextEdit, editingSetHtmlCrossBlockSpanBothBold)
+{
+    XTextControl* ctl = XTextControl_create();
+    XTextControl* ctl3 = XTextControl_create();
+    XTextDocument* doc = XTextDocument_create();
+    XTextControlFormatSpanInfo info;
+    char* plain;
+    XQ_REQUIRE(ctl && ctl3 && doc);
+
+    /* setHtml 路径：<b>A<br>B</b>C ⇒ 纯文本 "A\nBC"（块间 '\n'），
+       段 = [0,1) 粗体 + [2,3) 粗体（块 1 的 B 不得丢格式）。 */
+    XTextControl_setTextWidth(ctl, 400);
+    XTextControl_setHtml(ctl, "<b>A<br>B</b>C");
+    plain = XTextControl_toPlainText(ctl);
+    XQ_REQUIRE(plain != NULL);
+    XQ_CHECK_MSG(strcmp(plain, "A\nBC") == 0,
+                 "跨块纯文本应为 A\\nBC（实得 \"%s\"）", plain);
+    XFree_System(plain);
+    XQ_CHECK_MSG(XTextControl_formatSpanCount(ctl) == 2,
+                 "跨块应生成两段（实得 %d）",
+                 XTextControl_formatSpanCount(ctl));
+    XMemset(&info, 0, sizeof(info));
+    XQ_CHECK_MSG(XTextControl_formatSpanAt(ctl, 0, &info),
+                 "块 0 粗体段应存在");
+    XQ_EQ_I64(info.end, 1);
+    XQ_CHECK_MSG(info.weight == 700, "块 0 段应为粗体（实得 %d）",
+                 info.weight);
+    XQ_CHECK_MSG(!XTextControl_formatSpanAt(ctl, 1, NULL),
+                 "块间 '\\n' 不应落在段内");
+    XMemset(&info, 0, sizeof(info));
+    XQ_CHECK_MSG(XTextControl_formatSpanAt(ctl, 2, &info),
+                 "块 1 的 B 粗体段应存在（跨块不得只留首块段）");
+    XQ_EQ_I64(info.end, 3);
+    XQ_CHECK_MSG(info.weight == 700, "块 1 段应为粗体（实得 %d）",
+                 info.weight);
+    XQ_CHECK_MSG(!XTextControl_formatSpanAt(ctl, 3, NULL),
+                 "</b> 之后的 C 不应落在段内");
+
+    /* setDocument 路径同口径：镜像文档 fragment → 段逐块派生。 */
+    XTextDocument_setHtml(doc, "<b>A<br>B</b>C");
+    XTextControl_setTextWidth(ctl3, 400);
+    XTextControl_setDocument(ctl3, doc);
+    XQ_CHECK_MSG(XTextControl_formatSpanCount(ctl3) == 2,
+                 "setDocument 跨块同样应两段（实得 %d）",
+                 XTextControl_formatSpanCount(ctl3));
+    XMemset(&info, 0, sizeof(info));
+    XQ_CHECK_MSG(XTextControl_formatSpanAt(ctl3, 2, &info),
+                 "setDocument 块 1 的 B 段应存在");
+    XQ_CHECK_MSG(info.weight == 700, "setDocument 块 1 段应为粗体");
+
+    XClassDelete((XClass*)ctl);
+    XClassDelete((XClass*)ctl3);
+    XClassDelete((XClass*)doc);
+}
+
+/* ==== ⑰ [B5 2026-12-08 ②] 行盒跟随段内最大字号 + 基行高下限 =========
+ * Qt 6.8 qtextlayout.cpp:1886-1898（layout_helper 逐 item qMax）同构：
+ * 行盒 ascent/descent = max(基字体, 行内各段字体)；下限 = 基字体行盒
+ * （Qt 无此下限——本层光标/滚动以基行高为基准，有界差异已登记）。
+ * 本用例锁三件事：小字号段不压行高（== 基行高）、大字号段行盒跟随
+ * （> 基行高）、段撤销后行盒回落基行高（纯函数重算无残留——台账残差
+ * ③「只增高不缩小」的动态残留不存在）。 */
+XQ_TEST(XTextEdit, editingInsertFormatSpanRowHeightFollowsMaxFont)
+{
+    XTextControl* base = XTextControl_create();
+    XTextControl* small = XTextControl_create();
+    XTextControl* big = XTextControl_create();
+    int baseH;
+    int smallH;
+    int bigH;
+    int afterUndoH;
+    XQ_REQUIRE(base && small && big);
+
+    XTextControl_setPlainText(base, "XY");
+    XTextControl_setTextWidth(base, 400);
+    baseH = XTextControl_cursorRectAt(base, 0).height;
+    XQ_CHECK_MSG(baseH > 0, "基线行高应 > 0（实得 %d）", baseH);
+
+    /* 小字号段：行盒不跟随缩小（基行高下限保留）。 */
+    XTextControl_setPlainText(small, "");
+    XTextControl_setTextWidth(small, 400);
+    xfo_mergeInsertFormat(small, NULL, 8.0, 0, -1, -1);
+    XTextControl_insertPlainText(small, "x");
+    smallH = XTextControl_cursorRectAt(small, 0).height;
+    XQ_CHECK_MSG(smallH == baseH,
+                 "8pt 段行高应 == 基行高（下限，实得 %d vs %d）",
+                 smallH, baseH);
+
+    /* 大字号段：行盒跟随段内最大字号。 */
+    XTextControl_setPlainText(big, "");
+    XTextControl_setTextWidth(big, 400);
+    xfo_mergeInsertFormat(big, NULL, 30.0, 0, -1, -1);
+    XTextControl_insertPlainText(big, "X");
+    bigH = XTextControl_cursorRectAt(big, 0).height;
+    XQ_CHECK_MSG(bigH > baseH,
+                 "30pt 段行盒应跟随增高：%d 应 > %d", bigH, baseH);
+
+    /* 段随文本撤销后行盒回落（无「只增高不缩小」残留）。 */
+    XTextControl_setTextInteractionFlags(
+        big, (int)XTextControlInteraction_TextEditorInteraction |
+                 (int)XTextControlInteraction_TextEditable);
+    XTextControl_undo(big);
+    afterUndoH = XTextControl_cursorRectAt(big, 0).height;
+    XQ_CHECK_MSG(afterUndoH == baseH,
+                 "撤销 30pt 段后行高应回落基行高：%d vs %d",
+                 afterUndoH, baseH);
+
+    XClassDelete((XClass*)base);
+    XClassDelete((XClass*)small);
+    XClassDelete((XClass*)big);
+}
+
+/* ==== ⑱ [B5 2026-12-08 ①] 段派生 fail-closed 计数器（负断言） ========
+ * xtc_formatSpansFromDocument 的文本口径 fail-closed（片段累计字节 !=
+ * toPlainText 归一长度 ⇒ 清空段）触发时进程级计数 +1 并打诊断日志。
+ * 真实触发需要「派生与归一口径漂移」才可达（派生端与 toPlainText 同源
+ * 同链——XTextDocument_addFragment 经 XString_create_utf8 存内码缓冲，
+ * 两条链逐 fragment 同源 ⇒ 公开 API 构造不出触发输入），故本用例锁
+ * **负断言**：正常装载（setHtml/setDocument/setMarkdown）计数恒不递增
+ * ——fail-closed 不得误报（误报 = 格式悄悄消失，正是本计数器要暴露的）。
+ * 递增路径留待口径漂移回归自然触发（届时日志 + 计数同时可观测）。 */
+XQ_TEST(XTextEdit, editingFormatSpanDeriveFailCounterNormalInputStaysZero)
+{
+    XTextControl* ctl = XTextControl_create();
+    XTextDocument* doc = XTextDocument_create();
+    int before;
+    XQ_REQUIRE(ctl && doc);
+
+    before = XTextControl_formatSpanDeriveFailedCount();
+    XTextControl_setTextWidth(ctl, 400);
+    XTextControl_setHtml(ctl, "<b>AB</b>CD");
+    XTextControl_setHtml(ctl, "A&nbsp;<b>B</b>C");
+    XTextControl_setHtml(ctl, "<b>A<br>B</b>C");
+    XTextDocument_setHtml(doc, "<b>A\xE2\x80\xA8" "B</b>C");
+    XTextControl_setDocument(ctl, doc);
+    XTextControl_setMarkdown(ctl, "**bold** and *italic*");
+    XTextControl_setPlainText(ctl, "plain");
+    XQ_CHECK_MSG(XTextControl_formatSpanDeriveFailedCount() == before,
+                 "正常装载不得触发 fail-closed（计数 %d → %d）",
+                 before, XTextControl_formatSpanDeriveFailedCount());
+
+    XClassDelete((XClass*)ctl);
+    XClassDelete((XClass*)doc);
 }
 
 /* ==== ⑭ NoWrap 内容宽按段字体度量（横向滚动可达） ===================== */

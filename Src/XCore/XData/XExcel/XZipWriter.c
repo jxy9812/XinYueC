@@ -77,7 +77,7 @@ static uint8_t* compress_data(const uint8_t* input, size_t input_size, size_t* o
         XFree_System(zlib_buf);
         return NULL;
     }
-    memcpy(raw, zlib_buf + 2, raw_len);
+    XMemcpy(raw, zlib_buf + 2, raw_len);
     XFree_System(zlib_buf);
     *output_size = raw_len;
     return raw;
@@ -98,7 +98,7 @@ typedef struct ZipFileEntry {
 XZipWriter* XZipWriter_create(const XString* fileName) {
     XZipWriter* self = (XZipWriter*)XMalloc_System(sizeof(XZipWriter));
     if (!self) return NULL;
-    memset(self, 0, sizeof(XZipWriter));
+    XMemset(self, 0, sizeof(XZipWriter));
     if (fileName) {
         self->m_fileName = XString_create();
         if (self->m_fileName) XString_append(self->m_fileName, fileName);
@@ -153,11 +153,11 @@ bool XZipWriter_addDirectory(XZipWriter* self, const XString* path) {
     const char* pathUtf8 = XString_toUtf8(path);
     if (!pathUtf8 || !pathUtf8[0] || XStrlen(pathUtf8) + 1 > UINT16_MAX) return false;
     ZipFileEntry entry;
-    memset(&entry, 0, sizeof(entry));
+    XMemset(&entry, 0, sizeof(entry));
     size_t len = XStrlen(pathUtf8);
     entry.m_path = (char*)XMalloc_System(len + 2);
     if (!entry.m_path) return false;
-    memcpy(entry.m_path, pathUtf8, len);
+    XMemcpy(entry.m_path, pathUtf8, len);
     /* 确保目录名以 / 结尾 */
     if (len == 0 || pathUtf8[len-1] != '/') {
         entry.m_path[len] = '/';
@@ -191,7 +191,7 @@ bool XZipWriter_addFile(XZipWriter* self, const XString* path, const uint8_t* da
             return false;
     }
     ZipFileEntry entry;
-    memset(&entry, 0, sizeof(entry));
+    XMemset(&entry, 0, sizeof(entry));
     entry.m_path = (char*)XMalloc_System(XStrlen(pathUtf8) + 1);
     if (!entry.m_path) return false;
     XStrcpy(entry.m_path, pathUtf8);
@@ -199,7 +199,7 @@ bool XZipWriter_addFile(XZipWriter* self, const XString* path, const uint8_t* da
     entry.m_size = size;
     entry.m_data = (uint8_t*)XMalloc_System(size ? size : 1);
     if (!entry.m_data && size > 0) { XFree_System(entry.m_path); return false; }
-    if (size > 0) memcpy(entry.m_data, data, size);
+    if (size > 0) XMemcpy(entry.m_data, data, size);
     entry.m_crc32 = calc_crc32(data, size);
     if (size > 0) {
         entry.m_compressed = compress_data(data, size, &entry.m_compressed_size);
@@ -265,7 +265,7 @@ bool XZipWriter_close(XZipWriter* self) {
 
         size_t name_len = XStrlen(entry->m_path);
         uint8_t header[30];
-        memset(header, 0, 30);
+        XMemset(header, 0, 30);
         write_le32(header, ZIP_LOCAL_FILE_HEADER_SIG);
         write_le16(header + 4, 20);   /* 版本 2.0 */
         write_le16(header + 6, 0x0800); /* 文件名使用 UTF-8 */
@@ -301,7 +301,7 @@ bool XZipWriter_close(XZipWriter* self) {
         ZipFileEntry* entry = (ZipFileEntry*)XVector_at_base((XVector*)self->m_entries, i);
         size_t name_len = XStrlen(entry->m_path);
         uint8_t cd_header[46];
-        memset(cd_header, 0, 46);
+        XMemset(cd_header, 0, 46);
         write_le32(cd_header, ZIP_CENTRAL_DIR_SIG);
         write_le16(cd_header + 4, 20);    /* 创建版本 */
         write_le16(cd_header + 6, 20);    /* 提取版本 */
@@ -332,7 +332,7 @@ bool XZipWriter_close(XZipWriter* self) {
         goto write_failed;
     uint32_t central_dir_size = (uint32_t)(endPosition - central_dir_offset);
     uint8_t eocd[22];
-    memset(eocd, 0, 22);
+    XMemset(eocd, 0, 22);
     write_le32(eocd, ZIP_END_CENTRAL_DIR_SIG);
     write_le16(eocd + 4, 0);              /* 磁盘号 */
     write_le16(eocd + 6, 0);              /* 中央目录起始磁盘 */

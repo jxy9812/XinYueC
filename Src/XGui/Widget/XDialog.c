@@ -42,7 +42,6 @@
 #if XMESSAGEBOX_ON
 #include "XMessageBox.h" /* xdlg_dialogCode 的消息盒角色映射（向下识别）。 */
 #endif
-#include "XProgressDialog.h" /* open 模态门例外识别（r2#4 非模态默认）。 */
 #if XWIZARD_ON
 #include "XWizard.h" /* CSD 避让自管理识别（同消息盒先例，见避让函数注）。 */
 #endif
@@ -963,13 +962,17 @@ static void VXDialog_showEvent(XWidget* self, XEvent* event)
              * setAttribute(WA_Moved, false)），下次 show 仍重新居中。 */
             XWidget_setAttribute(self, XWidgetAttribute_Moved, false);
         }
-        /* 对标 Qt modal 属性语义（qdialog.cpp:996-1008「等价
-         * windowModality=ApplicationModal」+ qwidget.cpp:11438-11452
-         * WA_ShowModal 置位即同步模态）：setModal(true) 的对话框经裸
-         * XWidget_show 显示（非 exec/open）时登记应用模态门，补齐
-         * 「show 消费 modal 属性」缺口。exec/open 已各自无条件登记，
-         * 同为对全局门的覆写，重复登记无害。 */
-        if (dialog->m_modal)
+        /* show 路径的应用模态全局门只按「当前 windowModality」决定，
+         * 不读 m_modal 属性位——对标 Qt：setModal(true) 经
+         * qwidget.cpp:11438-11452 把窗口模态同步为 ApplicationModal，裸
+         * XWidget_show 显示时门随之生效；而 open() 临时把窗口模态改为
+         * WindowModal（qdialog.cpp:509-526），即便 setModal(true) 置了
+         * m_modal，show 期间也只按 WindowModal 阻断父窗链，绝不登记应用
+         * 模态全局门（旧实现读 m_modal ⇒ setModal(true)+open 期间异根
+         * 顶层窗被全局门误堵，2026-12-10 对齐订正）。exec 期间窗口模态
+         * 同为 ApplicationModal，此处与 exec 的显式登记重复无害；done
+         * 恢复原 modality 后，后续复显仍由本谓词按真 modality 决定门。 */
+        if (XWidget_windowModality(self) == XWindowModality_ApplicationModal)
             XWidget_setApplicationModalWidget(self);
         /* CSD 内容避让（装饰条让位）：顶层首显建窗（XWidget_create
          * Window→XWindowDecoration_syncWindow 落盘 frameMargins）早于
@@ -1239,10 +1242,15 @@ static void VXDialog_deinit(XDialog* self)
     XClass_Deinit_Parent(XWidget, (XWidget*)self);
 }
 
+/* done 虚槽默认实现（对标 QDialog::done，qdialog.cpp:608-626）；定义在
+ * XDialog_done 之后，class_init 需要其地址故先行声明。 */
+static void VXDialog_done(XDialog* self, int result);
+
 XVtable* XDialog_class_init(void)
 {
     XVTABLE_INIT_DEFAULT(XDialog)
     XVTABLE_INHERIT_XCLASS(XWidget);
+    XVTABLE_OVERLOAD_DEFAULT(EXDialog_Done, VXDialog_done);
     XVTABLE_OVERLOAD_DEFAULT(EXClass_Deinit, VXDialog_deinit);
     XVTABLE_OVERLOAD_DEFAULT(EXWidget_PaintEvent, VXDialog_paintEvent);
     XVTABLE_OVERLOAD_DEFAULT(EXWidget_KeyPressEvent, VXDialog_keyPressEvent);
@@ -1533,7 +1541,12 @@ int XDialog_exec(XDialog* self)
     return result;
 }
 
-void XDialog_done(XDialog* self, int result)
+/** @brief done 虚槽默认实现（对标 QDialog::done，qdialog.cpp:608-626）：
+ *  先 xdlg_close（setResult、退出 exec 循环、清应用模态门、恢复
+ *  open() 临时窗口模态、隐藏），再按结果码发射 accepted()/rejected()，
+ *  最后发射 finished(result)。派生覆写经 XClass_Parent(XDialog,
+ *  EXDialog_Done, ...) 调用本实现（对标 Qt 派生类里的 QDialog::done）。 */
+static void VXDialog_done(XDialog* self, int result)
 {
     int dialogCode;
     if (!self) return;
@@ -1547,6 +1560,26 @@ void XDialog_done(XDialog* self, int result)
     else if (dialogCode == (int)XDialogCode_Rejected)
         xdlg_emitVoid(self, (size_t)XDialog_rejected_signal);
     xdlg_emitFinished(self, result);
+}
+
+void XDialog_done(XDialog* self, int result)
+{
+    if (!self) return;
+    /* 对标 QDialog 的 `virtual void done(int)`（qdialog.h:54）：经
+       EXDialog_Done 虚槽分派到最派生覆写——QDialog::accept()/reject()
+       在 Qt 里就是 `done(Accepted/Rejected)`（qdialog.cpp:634-637/
+       645-648），故派生类（如 QInputDialog）覆写 done 后，外部
+       accept()/reject() 同样走派生收口。槽位在 XDialog 枚举尾部追加
+       （XDialog.h），既有槽序不变；未绑定虚表或槽位为空时回落默认实现。 */
+    if (((const XClass*)self)->m_vtable) {
+        void (*slot)(XDialog*, int) =
+            XClassGetVirtualFunc(self, EXDialog_Done, void (*)(XDialog*, int));
+        if (slot) {
+            slot(self, result);
+            return;
+        }
+    }
+    VXDialog_done(self, result);
 }
 
 void XDialog_accept(XDialog* self)
@@ -1631,18 +1664,14 @@ void XDialog_open(XDialog* self)
     xdlg_applyContentAvoidance(self);
     if (selfw->m_layout)
         XLayout_activate(selfw->m_layout);
-    /* 项目模态门（应用模态为窗口模态阻塞的既定等价物，demo 约定
-       "模态门照常生效"）：open 显示期间登记，done/close 解除。
-       例外=进度对话框（账本 dialogs-r2 #4，对标 Qt 6.8.3
-       qprogressdialog.cpp 全文无 setModal/setWindowModality——非模
-       态默认）：demo「再点推进 10%」约定交互要求 open 后页面触发钮
-       仍可达，模态门下实测不可达（r2 a-51：二次点击后 winbuf 仍
-       10%）。识别=vtable 向下识别先例（xdlg_applyContentAvoidance
-       的消息盒同款）；exec 路径不受影响（XDialog_exec 无条件应用模
-       态，对标 QDialog::exec）。 */
-    if (XClassGetVtable((const XObject*)self) !=
-        XProgressDialog_class_init())
-        XWidget_setApplicationModalWidget(selfw);
+    /* 对标 QDialog::open（qdialog.cpp:509-526）：open 只临时把窗口模态
+       改成 WindowModal，不登记应用模态——阻断面由 WindowModal 在册表
+       的单源谓词（XWidget_modalityBlockingTopFor）按 Qt isWindowBlocked
+       口径给出：父窗链被阻断，模态窗自身/后代与异根顶层窗不被阻断。
+       旧实现此处另登记应用模态全局门（含进度对话框豁免）⇒ 异根顶层窗
+       一并被堵，与 Qt open 的窗口模态语义不符（2026-12-10 对齐：删除
+       全局门，进度对话框的豁免分支随门同源删除；exec 路径不受影响，
+       XDialog_exec 仍按 QDialog::exec 无条件应用模态）。 */
     dialog_grabInitialFocus(self);
 }
 

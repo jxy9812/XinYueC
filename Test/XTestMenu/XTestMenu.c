@@ -184,7 +184,7 @@ void XTestMenuData_init(XTestMenuData* data, const char* title)
 		if (len > 0)
 		{
 			str = XMalloc_System(len);
-			memcpy(str, title, len);
+			XMemcpy(str, title, len);
 		}
 	}
 	data->title = str;
@@ -205,7 +205,7 @@ void XTestMenuData_setTitle(XTestMenuData* data, const char* title)
 		if (len > 0)
 		{
 			str = XMalloc_System(len);
-			memcpy(str, title, len);
+			XMemcpy(str, title, len);
 		}
 	}
 	data->title = str;

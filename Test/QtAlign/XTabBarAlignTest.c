@@ -53,6 +53,16 @@
  *               count+2（complexwidgets.cpp:250-254）、QAccessibleTabButton
  *               的 Name/Description/Help/rect/state/press 面（:57-160）、
  *               qt_accStripAmp 助记符剥离（qaccessiblewidget.cpp:66-103）。
+ *             - [拖拽切页闸 2026-12-10] 源码另加：
+ *               setCurrentIndex 首闸「拖拽换位进行中整体忽略」
+ *               （qtabbar.cpp:1400-1404 `if (d->dragInProgress &&
+ *               d->pressedIndex != -1) return;`——不切换、不发
+ *               currentChanged）、removeTab 先收拖拽态（:1014-1015 →
+ *               moveTabFinished :2296-2298）⇒ 删除引发的重选不被闸拦；
+ *               本实现 m_dragActive 按下即置（拖拽起手处，兼作 pressed
+ *               标记；Qt 的 dragInProgress 在 move 越过 startDragDistance
+ *               才置位，:2170-2173）⇒ 按下未起拖的窗口本闸比 Qt 严一档，
+ *               偏差登记在 XTabBar_setCurrentIndex 实现注释。
  * @author     XinYueC 团队
  */
 #include "xq_align.h"
@@ -747,9 +757,12 @@ XQ_TEST(XTabBar, moveTabPropertiesAndCloseButton)
 {
     XTabBar* bar = XTabBar_create(NULL, 0);
     XAbstractButton* button;
+    XAbstractButton* leftButton;
     XAbstractButton* closeButton;
     XString* text;
     XRect rt;
+    XRect bg;
+    int natural0;
 
     XQ_REQUIRE(bar != NULL);
     XWidget_setGeometry((XWidget*)bar, 0, 0, 400, TAB_ALIGN_TAB_H);
@@ -781,22 +794,61 @@ XQ_TEST(XTabBar, moveTabPropertiesAndCloseButton)
     if (text) XClassDelete((XClass*)text);
 
     /* 自定义角按钮：reparent 归页签条（Qt setTabButton 接管语义），
-     * removeTab 时该槽位按钮延迟销毁。 */
+     * removeTab 时该槽位按钮延迟销毁。[Qt 对齐 setTabButton 2026-12-10]
+     * 挂接钮宽计入页签自然宽（qtabbar.cpp:159-160 读槽位控件 size()、
+     * :1583-1593 每非空槽 +4 padding 并加按钮宽）、setTabButton 尾部立即
+     * 重排（:2812-2814 layoutTabs+refresh+update）且按钮保持自身尺寸落位
+     * （右钮 x = tab 右缘 - 钮宽 - 2、左钮 x = tab.x + 2、按自身高垂直
+     * 居中，qcommonstyle.cpp:2928/2930）——旧实现页签宽不随钮变、钮被
+     * 钉死 14×14、只重绘不重排，下列断言逐一杀死旧行为。 */
     button = (XAbstractButton*)XPushButton_create(NULL, 0);
     XQ_REQUIRE(button != NULL);
+    XWidget_setFixedSize((XWidget*)button, 40, 20);
+    natural0 = XTabBar_tabSizeHint_base(bar, 0).width;
     XTabBar_setTabButton(bar, 0, XTabBarButtonPosition_RightSide, button);
     XQ_CHECK(XTabBar_tabButton(bar, 0, XTabBarButtonPosition_RightSide) ==
              button);
     XQ_CHECK(XTabBar_tabButtonRight(bar, 0) == button); /* RightSide 便捷版同槽 */
     XQ_CHECK(XWidget_parentWidget((XWidget*)button) == (XWidget*)bar);
-    /* NULL 清除槽位。 */
+    /* ① 页签自然宽随按钮宽增长：+40 + 每侧 padding 4（旧实现原样返回）。 */
+    XQ_EQ_I64(XTabBar_tabSizeHint_base(bar, 0).width, natural0 + 40 + 4);
+    /* ② 钮保持自身尺寸 40x20（旧实现 setGeometry 钉死 14x14）。 */
+    bg = XWidget_geometry((XWidget*)button);
+    XQ_EQ_I64(bg.width, 40);
+    XQ_EQ_I64(bg.height, 20);
+    /* ③ setTabButton 立即重排：钮已落位页签右缘并垂直居中（旧实现只
+     *    重绘不动几何；按钉死的 14 算时 x/y 都与本式不符）。 */
+    rt = XTabBar_tabRect(bar, 0);
+    XQ_CHECK(!XRect_isNull(&rt));
+    XQ_EQ_I64(bg.x, rt.x + rt.width - 40 - 2);
+    XQ_EQ_I64(bg.y, rt.y + (TAB_ALIGN_TAB_H - 20) / 2);
+    /* ④ NULL 清槽 ⇒ 同一条重排路径的另一向：自然宽缩回。 */
+    XTabBar_setTabButton(bar, 0, XTabBarButtonPosition_RightSide, NULL);
+    XQ_CHECK(XTabBar_tabButtonRight(bar, 0) == NULL);
+    XQ_EQ_I64(XTabBar_tabSizeHint_base(bar, 0).width, natural0);
+    /* 左槽同款：宽度计入、落位页签左缘（qcommonstyle.cpp:2928）。 */
+    leftButton = (XAbstractButton*)XPushButton_create(NULL, 0);
+    XQ_REQUIRE(leftButton != NULL);
+    XWidget_setFixedSize((XWidget*)leftButton, 30, 12);
+    XTabBar_setTabButton(bar, 0, XTabBarButtonPosition_LeftSide, leftButton);
+    XQ_EQ_I64(XTabBar_tabSizeHint_base(bar, 0).width, natural0 + 30 + 4);
+    bg = XWidget_geometry((XWidget*)leftButton);
+    rt = XTabBar_tabRect(bar, 0);
+    XQ_CHECK(!XRect_isNull(&rt));
+    XQ_EQ_I64(bg.x, rt.x + 2);
+    XQ_EQ_I64(bg.y, rt.y + (TAB_ALIGN_TAB_H - 12) / 2);
+    /* ⑤ 双侧同挂：padding 累加（qtabbar.cpp:1583-1593 每侧各 +4）。 */
+    XTabBar_setTabButton(bar, 0, XTabBarButtonPosition_RightSide, button);
+    XQ_EQ_I64(XTabBar_tabSizeHint_base(bar, 0).width,
+              natural0 + 30 + 40 + 4 + 4);
+    /* 清空双侧自定义按钮（对象仍挂父链，随条析构回收），后续用例在
+     * 干净槽位上验证 tabsClosable 的自动关闭按钮。 */
     XTabBar_setTabButton(bar, 0, XTabBarButtonPosition_LeftSide, NULL);
     XQ_CHECK(XTabBar_tabButton(bar, 0, XTabBarButtonPosition_LeftSide) ==
              NULL);
-    /* 清空右角自定义按钮（对象仍挂父链，随条析构回收），后续用例在
-     * 干净槽位上验证 tabsClosable 的自动关闭按钮。 */
     XTabBar_setTabButton(bar, 0, XTabBarButtonPosition_RightSide, NULL);
     XQ_CHECK(XTabBar_tabButtonRight(bar, 0) == NULL);
+    XQ_EQ_I64(XTabBar_tabSizeHint_base(bar, 0).width, natural0);
 
     /* moveTab：换位、发射 tabMoved、当前索引跟随并补发 currentChanged
      * （qtabbar.cpp:2087-2089；本机 Qt 实测同）。加第三签使「不涉及当前页
@@ -832,7 +884,7 @@ XQ_TEST(XTabBar, moveTabPropertiesAndCloseButton)
         rt = XTabBar_tabRect(bar, 0);
         XQ_CHECK(!XRect_isNull(&rt));
         {
-            XRect bg = XWidget_geometry((XWidget*)closeButton);
+            bg = XWidget_geometry((XWidget*)closeButton);
             XQ_CHECK(bg.x + bg.width <= rt.x + rt.width);
             XQ_CHECK(bg.x >= rt.x);
         }
@@ -2659,6 +2711,91 @@ XQ_TEST(XTabBar, accessibleTabNamePerTabEvents)
     XQ_EQ_I64(tb_a11y.count, before);
     XQ_EQ_STR(XTabBar_accessibleTabName_2(bar, 0), "乙");
     if (bridgeOwned) XClassDelete((XClass*)bridge); /* 自建的收尾自删 */
+
+    XClassDelete((XClass*)bar);
+}
+
+/* ==================== ⑫ setCurrentIndex 拖拽闸（Qt 对齐 2026-12-10） ==
+ * 对齐依据（Qt 6.8.3 源码，本机源码树）：
+ *   · QTabBar::setCurrentIndex 首闸（qtabbar.cpp:1400-1404）：
+ *     `if (d->dragInProgress && d->pressedIndex != -1) return;`——用户
+ *     拖动换位中程序化切页**整体忽略**：不切换、不发 currentChanged
+ *     （Qt 自己的 changeCurrentOnDrag 定时器路径 :2481 同样被挡）；
+ *   · removeTab 先收拖拽态（qtabbar.cpp:1014-1015
+ *     `if (d->dragInProgress) d->moveTabFinished(d->pressedIndex);`，
+ *     moveTabFinished 置 dragInProgress=false / pressedIndex=-1，
+ *     :2296-2298）⇒ 删除引发的内部 setCurrentIndex 重选照常生效；
+ *   · 本实现 m_dragActive 按下即置位（拖拽起手，兼作 pressed 标记；
+ *     Qt 的 dragInProgress 在 move 越过 startDragDistance 才置位，
+ *     :2170-2173）⇒ 按下未起拖的窗口本闸比 Qt 严一档（偏差登记见
+ *     XTabBar_setCurrentIndex 实现注释）。
+ * 旧行为（修复前）：拖拽按住期间 setCurrentIndex 照常切换并发射
+ * currentChanged——下面 ② 段前四条断言即可杀死旧行为。
+ */
+XQ_TEST(XTabBar, setCurrentIndexIgnoredDuringMovableDrag)
+{
+    XTabBar* bar = XTabBar_create(NULL, 0);
+    XRect r0;
+    XRect r1;
+
+    XQ_REQUIRE(bar != NULL);
+    XWidget_setGeometry((XWidget*)bar, 0, 0, 400, TAB_ALIGN_TAB_H);
+    XQ_EQ_I64(XTabBar_addTab_2(bar, "aa"), 0);
+    XQ_EQ_I64(XTabBar_addTab_2(bar, "bb"), 1);
+    XQ_EQ_I64(XTabBar_addTab_2(bar, "cc"), 2);
+    XTabBar_setMovable(bar, true);
+    XQ_CHECK(XTabBar_isMovable(bar)); /* 前置：拖拽起手才置 m_dragActive。 */
+    r0 = XTabBar_tabRect(bar, 0);
+    r1 = XTabBar_tabRect(bar, 1);
+    XQ_REQUIRE(!XRect_isNull(&r0));
+    XQ_REQUIRE(!XRect_isNull(&r1));
+    tb_reset();
+    tb_attach(bar);
+
+    /* ① 拖拽起手：按下页签 1（movable ⇒ m_dragActive 置位 + 按下即切页）。 */
+    tb_mouseButton((XWidget*)bar, XEVENT_TYPE_MOUSE_BUTTON_PRESS,
+                   XMouseButton_LeftButton, r1.x + r1.width / 2,
+                   r1.y + r1.height / 2);
+    XQ_EQ_I64(XTabBar_currentIndex(bar), 1);
+    tb_reset(); /* 清掉按下自身发的那次 currentChanged。 */
+
+    /* ② 拖拽中程序化切页：整体忽略——不切换、零信号（qtabbar.cpp:
+     *    1403-1404 首闸；修复前此段前四条必红：current 被切走 + 发信号；
+     *    末条 movedCount 两态皆 0（无 move 注入），只作换位卫生检查）。 */
+    XTabBar_setCurrentIndex(bar, 2);
+    XQ_EQ_I64(XTabBar_currentIndex(bar), 1);
+    XQ_EQ_I64(tb_currentChanged, 0);
+    XQ_EQ_I64(tb_lastCurrent, -2); /* 复位哨兵：确实一次都没发。 */
+    XTabBar_setCurrentIndex(bar, 0);
+    XQ_EQ_I64(XTabBar_currentIndex(bar), 1);
+    XQ_EQ_I64(tb_movedCount, 0); /* 无 move 事件注入 ⇒ 拖拽本身也没换位。 */
+
+    /* ③ 松开鼠标 ⇒ 拖拽态清（release 置 m_dragActive=false）⇒ 恢复放行
+     *    （证明拦截来自拖拽态而不是 setter 坏了）。 */
+    tb_mouseButton((XWidget*)bar, XEVENT_TYPE_MOUSE_BUTTON_RELEASE,
+                   XMouseButton_LeftButton, r1.x + r1.width / 2,
+                   r1.y + r1.height / 2);
+    XTabBar_setCurrentIndex(bar, 2);
+    XQ_EQ_I64(XTabBar_currentIndex(bar), 2);
+    XQ_EQ_I64(tb_currentChanged, 1);
+    XQ_EQ_I64(tb_lastCurrent, 2);
+
+    /* ④ removeTab 先收拖拽态（qtabbar.cpp:1014-1015）：拖拽按住期间删
+     *    当前页，重选照常生效并发信号；若只加闸不收态，这里 current 会
+     *    停在 -1 且零信号（重选经 setCurrentIndex，会被自己的闸拦住）。 */
+    tb_mouseButton((XWidget*)bar, XEVENT_TYPE_MOUSE_BUTTON_PRESS,
+                   XMouseButton_LeftButton, r1.x + r1.width / 2,
+                   r1.y + r1.height / 2);
+    XQ_EQ_I64(XTabBar_currentIndex(bar), 1); /* 按下切回页签 1（"bb"）。 */
+    tb_reset();
+    XTabBar_removeTab(bar, 1); /* 删当前页 ⇒ SelectRightTab（缺省）选原 "cc"。 */
+    XQ_EQ_I64(XTabBar_count(bar), 2);
+    XQ_EQ_I64(XTabBar_currentIndex(bar), 1);
+    XQ_EQ_I64(tb_currentChanged, 1); /* 重选发过 currentChanged。 */
+    XQ_EQ_I64(tb_lastCurrent, 1);
+    XTabBar_setCurrentIndex(bar, 0); /* 拖拽态已收 ⇒ 程序化切页放行。 */
+    XQ_EQ_I64(XTabBar_currentIndex(bar), 0);
+    XQ_EQ_I64(tb_currentChanged, 2);
 
     XClassDelete((XClass*)bar);
 }

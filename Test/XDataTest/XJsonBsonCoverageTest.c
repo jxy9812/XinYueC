@@ -97,7 +97,7 @@ static bool bytesEq(const XByteArray* b, const char* expected)
     n = strlen(expected);
     if (XByteArray_size_base(b) != n)
         return false;
-    return memcmp(XByteArray_constData(b), expected, n) == 0;
+    return XMemcmp(XByteArray_constData(b), expected, n) == 0;
 }
 
 static bool bytesTextEq(const XByteArray* b, const XString* s)
@@ -105,7 +105,7 @@ static bool bytesTextEq(const XByteArray* b, const XString* s)
     if (!b || !s)
         return false;
     return XByteArray_size_base(b) == XString_toUtf8_length(s) &&
-           memcmp(XByteArray_constData(b), XString_toUtf8(s),
+           XMemcmp(XByteArray_constData(b), XString_toUtf8(s),
                   XByteArray_size_base(b)) == 0;
 }
 
@@ -1097,7 +1097,7 @@ static void scenario_bson_value_all_types(void)
     }
     CHECK("bsonvalue: objectId", void_ && XBsonValue_isObjectId(void_) &&
           XBsonValue_toObjectId(void_) &&
-          memcmp(XBsonValue_toObjectId(void_), oid, 12) == 0);
+          XMemcmp(XBsonValue_toObjectId(void_), oid, 12) == 0);
     CHECK("bsonvalue: datetime", vdate && XBsonValue_isDatetime(vdate) &&
           XBsonValue_toDatetime(vdate, 0) == 1700000000123);
     CHECK("bsonvalue: regex", vregex && XBsonValue_isRegex(vregex) &&
@@ -1105,7 +1105,7 @@ static void scenario_bson_value_all_types(void)
           utf8Eq(XBsonValue_toRegexOptions(vregex), "im"));
     CHECK("bsonvalue: dbpointer", vdbptr && XBsonValue_isDbpointer(vdbptr) &&
           utf8Eq(XBsonValue_toDbpointerNamespace(vdbptr), "db.coll") &&
-          memcmp(XBsonValue_toDbpointerObjectId(vdbptr), oid, 12) == 0);
+          XMemcmp(XBsonValue_toDbpointerObjectId(vdbptr), oid, 12) == 0);
     CHECK("bsonvalue: javascript", vjs && XBsonValue_isJavascript(vjs) &&
           utf8Eq(XBsonValue_toString(vjs), "function(){}"));
     CHECK("bsonvalue: javascript_scope", vscope && XBsonValue_isJavascriptScope(vscope) &&
@@ -1117,7 +1117,7 @@ static void scenario_bson_value_all_types(void)
           XBsonValue_timestamp(vts) == 123456);
     CHECK("bsonvalue: decimal128", vdec && XBsonValue_isDecimal128(vdec) &&
           XBsonValue_toDecimal128(vdec) &&
-          memcmp(XBsonValue_toDecimal128(vdec), decimal, 16) == 0);
+          XMemcmp(XBsonValue_toDecimal128(vdec), decimal, 16) == 0);
     CHECK("bsonvalue: min_key", vmin && XBsonValue_isMinKey(vmin));
     CHECK("bsonvalue: max_key", vmax && XBsonValue_isMaxKey(vmax));
     CHECK("bsonvalue: is_type", XBsonValue_is_type(vbool, XBSON_TYPE_BOOL) &&
@@ -1302,7 +1302,7 @@ static void scenario_bson_value_setters(void)
 
     XBsonValue_setObjectId(&value, oid);
     CHECK("bsonvalue: setObjectId", XBsonValue_isObjectId(&value) &&
-          memcmp(XBsonValue_toObjectId(&value), oid, 12) == 0);
+          XMemcmp(XBsonValue_toObjectId(&value), oid, 12) == 0);
     XBsonValue_setDatetime(&value, -55);
     CHECK("bsonvalue: setDatetime", XBsonValue_isDatetime(&value) &&
           XBsonValue_toDatetime(&value, 0) == -55);
@@ -1438,7 +1438,7 @@ static bool bytesSame(const XByteArray* left, const XByteArray* right)
     if (!left || !right)
         return left == right;
     return XByteArray_size_base(left) == XByteArray_size_base(right) &&
-           memcmp(XByteArray_constData(left), XByteArray_constData(right),
+           XMemcmp(XByteArray_constData(left), XByteArray_constData(right),
                   XByteArray_size_base(left)) == 0;
 }
 
@@ -2211,12 +2211,16 @@ static void scenario_json_ref_apis(void)
         XJsonValue_deinit(&item);
         XJsonObject_insert_keyUtf8_int(nested, "n", 3);
 
-        CHECK("ref: object insert string_ref",
-              XJsonObject_insert_keyUtf8_string_ref(object, "s", str));
-        CHECK("ref: object insert array_ref",
-              XJsonObject_insert_keyUtf8_array_ref(object, "a", arr));
-        CHECK("ref: object insert object_ref",
-              XJsonObject_insert_keyUtf8_object_ref(object, "o", nested));
+        /* 转移调用必须在 CHECK 外无条件执行：预热轮不评估 CHECK 条件，
+           若转移只在 CHECK 内发生，源对象永不被接管即泄漏。 */
+        {
+            bool okStr = XJsonObject_insert_keyUtf8_string_ref(object, "s", str);
+            bool okArr = XJsonObject_insert_keyUtf8_array_ref(object, "a", arr);
+            bool okObj = XJsonObject_insert_keyUtf8_object_ref(object, "o", nested);
+            CHECK("ref: object insert string_ref", okStr);
+            CHECK("ref: object insert array_ref", okArr);
+            CHECK("ref: object insert object_ref", okObj);
+        }
         CHECK("ref: object 回读", jsonObjectHasUtf8(object, "s", "obj-ref") &&
               jsonObjectHasArraySize(object, "a", 1) &&
               jsonObjectNestedHasInt(object, "o", "n", 3));
@@ -2229,26 +2233,38 @@ static void scenario_json_ref_apis(void)
         XJsonArray* array = XJsonArray_create();
         XJsonDocument* doc = XJsonDocument_create();
         XJsonObject_insert_keyUtf8_int(object, "k", 4);
-        CHECK("ref: document setObject_ref",
-              XJsonDocument_setObject_ref(doc, object) &&
-              XJsonDocument_isObject(doc) &&
-              jsonObjectHasInt(XJsonDocument_object(doc), "k", 4));
-        CHECK("ref: document setArray_ref",
-              XJsonDocument_setArray_ref(doc, array) &&
-              XJsonDocument_isArray(doc));
+        {
+            bool okObj = XJsonDocument_setObject_ref(doc, object);
+            CHECK("ref: document setObject_ref",
+                  okObj && XJsonDocument_isObject(doc) &&
+                  jsonObjectHasInt(XJsonDocument_object(doc), "k", 4));
+            bool okArr = XJsonDocument_setArray_ref(doc, array);
+            CHECK("ref: document setArray_ref",
+                  okArr && XJsonDocument_isArray(doc));
+        }
         XClassDelete((XClass*)doc);
     }
 
-    /* NULL 参数不接管：源仍归调用方。 */
+    /* 非 NULL 源调用即移交所有权（无论成败）：目标/键非法返回 false 时
+       源已由被调方释放（XJsonObject.h 头注契约），调用方不得再访问/释放，
+       故每次失败调用各新建一个源串、调用后不再碰它（旧夹具复用 keep 再删
+       构成双删 UAF）。NULL 源则不接管、无可释放对象。 */
     {
-        XString* keep = XString_create_utf8("keep");
         XJsonObject* object = XJsonObject_create();
-        CHECK("ref: json NULL 对象不接管",
-              !XJsonObject_insert_keyUtf8_string_ref(NULL, "k", keep));
-        CHECK("ref: json NULL 键不接管",
-              !XJsonObject_insert_keyUtf8_string_ref(object, NULL, keep));
+        XString* nullObjSrc = XString_create_utf8("null-obj-src");
+        XString* nullKeySrc = XString_create_utf8("null-key-src");
+        /* 转移调用无条件执行（预热轮不评估 CHECK，见上）：非NULL源
+           在两轮都由被调方接管释放，指针置空防误用。 */
+        bool failObj = !XJsonObject_insert_keyUtf8_string_ref(NULL, "k", nullObjSrc);
+        bool failKey = !XJsonObject_insert_keyUtf8_string_ref(object, NULL, nullKeySrc);
+        bool failNull = !XJsonObject_insert_keyUtf8_string_ref(object, "k", NULL);
+        nullObjSrc = NULL;
+        nullKeySrc = NULL;
+        CHECK("ref: json NULL 对象返回失败且源已接管释放", failObj);
+        CHECK("ref: json NULL 键返回失败且源已接管释放", failKey);
+        CHECK("ref: json NULL 源不接管未插入",
+              failNull && XJsonObject_size_base(object) == 0);
         XClassDelete((XClass*)object);
-        XClassDelete((XClass*)keep);
     }
 }
 
@@ -2287,12 +2303,14 @@ static void scenario_bson_ref_apis(void)
         XBsonDocument_insert_keyUtf8_int32(nested, "n", 2);
         bsonArrayAppendValue(arr2, XBsonValue_create_int32(3));
 
-        CHECK("ref: bson doc insert string_ref",
-              XBsonDocument_insert_keyUtf8_string_ref(target, "s", str));
-        CHECK("ref: bson doc insert array_ref",
-              XBsonDocument_insert_keyUtf8_array_ref(target, "a", arr2));
-        CHECK("ref: bson doc insert document_ref",
-              XBsonDocument_insert_keyUtf8_document_ref(target, "d", nested));
+        {
+            bool okStr = XBsonDocument_insert_keyUtf8_string_ref(target, "s", str);
+            bool okArr = XBsonDocument_insert_keyUtf8_array_ref(target, "a", arr2);
+            bool okDoc = XBsonDocument_insert_keyUtf8_document_ref(target, "d", nested);
+            CHECK("ref: bson doc insert string_ref", okStr);
+            CHECK("ref: bson doc insert array_ref", okArr);
+            CHECK("ref: bson doc insert document_ref", okDoc);
+        }
         v = XBsonDocument_value_keyUtf8(target, "s");
         CHECK("ref: bson doc 回读 string", v && XBsonValue_isString(v) &&
               utf8Eq(XBsonValue_toString(v), "doc-ref"));
@@ -2305,16 +2323,22 @@ static void scenario_bson_ref_apis(void)
         XClassDelete((XClass*)target);
     }
 
-    /* NULL 参数不接管。 */
+    /* 同 JSON 契约：非 NULL 源调用即移交，文档/键非法时源已由被调方释放，
+       不得复用再删；NULL 源不接管。 */
     {
-        XString* keep = XString_create_utf8("keep");
         XBsonDocument* target = XBsonDocument_create();
-        CHECK("ref: bson NULL 文档不接管",
-              !XBsonDocument_insert_keyUtf8_string_ref(NULL, "k", keep));
-        CHECK("ref: bson NULL 键不接管",
-              !XBsonDocument_insert_keyUtf8_string_ref(target, NULL, keep));
+        XString* nullDocSrc = XString_create_utf8("null-doc-src");
+        XString* nullKeySrc = XString_create_utf8("null-key-src");
+        bool failDoc = !XBsonDocument_insert_keyUtf8_string_ref(NULL, "k", nullDocSrc);
+        bool failKey = !XBsonDocument_insert_keyUtf8_string_ref(target, NULL, nullKeySrc);
+        bool failNull = !XBsonDocument_insert_keyUtf8_string_ref(target, "k", NULL);
+        nullDocSrc = NULL;
+        nullKeySrc = NULL;
+        CHECK("ref: bson NULL 文档返回失败且源已接管释放", failDoc);
+        CHECK("ref: bson NULL 键返回失败且源已接管释放", failKey);
+        CHECK("ref: bson NULL 源不接管未插入",
+              failNull && XBsonDocument_size_base(target) == 0);
         XClassDelete((XClass*)target);
-        XClassDelete((XClass*)keep);
     }
 }
 

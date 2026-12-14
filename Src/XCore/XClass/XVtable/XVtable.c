@@ -1,5 +1,6 @@
 ﻿#include"XVtable.h"
 #include"XContainer.h"
+#include "XMemory.h"
 #include"XClass.h"
 #include<stdlib.h>
 #include<string.h>
@@ -85,16 +86,16 @@ void XVtable_insert(XVtable* this_vtable, int64_t index, const void* func)
 	{
 		int64_t size = (char*)(&this_vtable->m_data[this_vtable->m_size - 1]) - (char*)ptr + typeSize;
 		void* temp = XMalloc_System(size);
-		memcpy(temp, ptr, size);
+		XMemcpy(temp, ptr, size);
 		int64_t sizen = ((char*)ptr - (char*)this_vtable->m_data) / typeSize;
 		for (size_t i = 0; i < 1; i++)
 		{
 			XVtableEnlargeCapacity(this_vtable);
-			memcpy(this_vtable->m_data + sizen, &func, typeSize);
+			XMemcpy(this_vtable->m_data + sizen, &func, typeSize);
 			sizen++;
 			this_vtable->m_size++;
 		}
-		memcpy(this_vtable->m_data + sizen, temp, size);
+		XMemcpy(this_vtable->m_data + sizen, temp, size);
 		XFree_System(temp);
 	}
 }
@@ -110,16 +111,16 @@ void XVtable_insert_array(XVtable* this_vtable, int64_t index, void* const* begi
 	{
 		int64_t size = (char*)(&this_vtable->m_data[this_vtable->m_size-1]) - (char*)ptr + typeSize;
 		void* temp = XMalloc_System(size);
-		memcpy(temp, ptr, size);
+		XMemcpy(temp, ptr, size);
 		int64_t sizen = ((char*)ptr - (char*)this_vtable->m_data) / typeSize;
 		for (size_t i = 0; i < n; i++)
 		{
 			XVtableEnlargeCapacity(this_vtable);
-			memcpy(this_vtable->m_data + sizen, (char*)begin + i * typeSize, typeSize);
+			XMemcpy(this_vtable->m_data + sizen, (char*)begin + i * typeSize, typeSize);
 			sizen++;
 			this_vtable->m_size++;
 		}
-		memcpy(this_vtable->m_data + sizen, temp, size);
+		XMemcpy(this_vtable->m_data + sizen, temp, size);
 		XFree_System(temp);
 	}
 	
@@ -171,7 +172,7 @@ void XVtable_push_back(XVtable* this_vtable, const void* func)
 		return;
 	}
 	char* ptr = (char*)this_vtable->m_data + this_vtable->m_size * sizeof(void*);
-	memcpy(ptr, &func, sizeof(void*));
+	XMemcpy(ptr, &func, sizeof(void*));
 	++this_vtable->m_size;
 }
 

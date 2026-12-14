@@ -8,8 +8,10 @@
  *             文本变化实时解析——合法且界内则更新 value 并发射
  *             valueChanged/textChanged；非法或越界保持原值，Return/
  *             失焦提交时按 correctionMode 修正（CorrectToPreviousValue
- *             恢复上次有效值；CorrectToNearestValue 剥离非法字符后
- *             钳位到最近合法值）。显示文本 = prefix + 按
+ *             恢复上次有效值；CorrectToNearestValue 在 fixup 后仍不可
+ *             接受时提交 clamp(0)，对标 Qt interpret 的
+ *             variantBound(minimum, getZeroVariant()=0, maximum)，
+ *             qabstractspinbox.cpp:1902-1905）。显示文本 = prefix + 按
  *             displayIntegerBase/千分位格式化的数值 + suffix；
  *             value==minimum 且设置特殊值文本时整段显示特殊值文本。
  * @author     XinYueC 团队
@@ -940,18 +942,28 @@ static int VXSpinBox_stepEnabled(XAbstractSpinBox* self)
     return flags;
 }
 
-/** @brief 提交虚槽：校验/修正当前文本并应用值语义（对标 Qt 私有 interpret）。 */
+/** @brief 提交虚槽：校验/修正当前文本并应用值语义（对标 Qt 私有 interpret，
+ *         qabstractspinbox.cpp:1881-1914）。
+ *  @details Qt 三分支：validate 可接受 → valueFromText 提交；不可接受 →
+ *           fixup → 重验可接受 → 仍按新文本 valueFromText 提交（:1893-1901
+ *           的 doInterpret 条件「文本有变且可接受」在 fixup 未改动文本时
+ *           与「重验可接受」等价——未改动即原文，原文已验不可接受）；
+ *           重验仍不可接受 → CorrectToNearestValue 提交
+ *           variantBound(minimum, getZeroVariant()=0, maximum)（:1902-1905；
+ *           getZeroVariant 对整型即 0，:1832-1841）、CorrectToPreviousValue
+ *           提交当前值。可解析但越界（"999999"/"500"，validate 判 Invalid，
+ *           qspinbox.cpp:1122-1134）与全非法（"abc"，:1120-1121）在
+ *           QSpinBox::fixup（只去千分位，qspinbox.cpp:539-543）下原样
+ *           保留 ⇒ 统一落 0 的钳位——不钳解析值、不回退旧值。 */
 static void VXSpinBox_interpret(XAbstractSpinBox* self)
 {
     XSpinBox* spin = (XSpinBox*)self;
     XLineEdit* edit;
     char buf[1024];
-    char core[1024];
     const char* t;
     int pos = 0;
     XValidatorState st;
     int v;
-    bool ok;
     if (!spin) return;
     edit = self->m_lineEdit;
     if (!edit) return;
@@ -970,7 +982,7 @@ static void VXSpinBox_interpret(XAbstractSpinBox* self)
     }
     if (self->m_correctionMode ==
         XAbstractSpinBoxCorrectionMode_CorrectToNearestValue) {
-        /* 先 fixup 再校验。 */
+        /* 先 fixup 再校验（Qt :1893-1901）。 */
         XAbstractSpinBox_fixup_base(self, buf, sizeof(buf));
         if (XAbstractSpinBox_validate_base(self, buf, &pos) ==
             XValidatorState_Acceptable) {
@@ -978,19 +990,12 @@ static void VXSpinBox_interpret(XAbstractSpinBox* self)
             spinbox_setValueInternal(spin, spinbox_clamp(spin, v));
             return;
         }
-        /* 修正后仍非法：尝试剥离后直接钳位解析（取最近合法值）。 */
-        if (spinbox_stripText(spin, buf, core, sizeof(core))) {
-            v = spinbox_parseValue(spin, core, &ok);
-            if (ok) {
-                spinbox_setValueInternal(spin, spinbox_clamp(spin, v));
-                return;
-            }
-        }
-        /* 完全无法解析：回退上次有效值。 */
-        spinbox_setValueInternal(spin, spin->m_value);
+        /* 修正后仍不可接受：提交 clamp(0)（Qt 同款
+         * `variantBound(minimum, getZeroVariant(), maximum)`）。 */
+        spinbox_setValueInternal(spin, spinbox_clamp(spin, 0));
         return;
     }
-    /* CorrectToPreviousValue：恢复上次有效值显示。 */
+    /* CorrectToPreviousValue：恢复上次有效值显示（Qt 的 `v = value`）。 */
     spinbox_setValueInternal(spin, spin->m_value);
 }
 
@@ -1591,9 +1596,12 @@ int XSpinBox_stepType(const XSpinBox* self)
 void XSpinBox_setStepType(XSpinBox* self, int stepType)
 {
     if (!self) return;
-    if (stepType != XAbstractSpinBoxStepType_DefaultStepType &&
-        stepType != XAbstractSpinBoxStepType_AdaptiveDecimalStepType)
-        return;
+    /* 对标 Qt QSpinBox::setStepType（qspinbox.cpp:409-413）：
+       `d->stepType = stepType;`——**无合法性校验**，任意 int 原样存储并
+       经 stepType() 原样回读（qspinbox.cpp:422-426 直接返回 d->stepType）。
+       旧实现非法值早退 ⇒ 回读仍是旧值，且 m_stepType 仅 2 位存不下野值。
+       步进消费是 `switch (stepType) { case Adaptive…; default: singleStep; }`
+       （qabstractspinbox.cpp:629-637）⇒ 野值自然按固定单步步进。 */
     self->m_stepType = stepType;
 }
 

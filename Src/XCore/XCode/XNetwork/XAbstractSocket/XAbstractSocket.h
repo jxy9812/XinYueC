@@ -192,6 +192,10 @@ typedef struct XAbstractSocket {
     int64_t readBufferSize;                         ///< 读缓冲区大小（字节），-1 表示无限制
     int64_t m_engineConsumedBytes;                  ///< 已搬进读环的最近一批平台字节数（防重搬/重复计数，见 XAbstractSocket.c 的 socketEngineBytesAvailable）
     bool m_engineCountSticky;                       ///< 后端在 ContinueRead 后不清零 ReadFinishedBytes（win32-select）：读环之外不叠加待读字节
+    /* [2026-12-13 引擎批搬运游标] 平台批次的「已搬入读环前缀」记账放在
+     * d_ptr 指向的 XAbstractSocketPrivate 里（PIMPL，**不进公共结构体**）：
+     * 本仓 ninja 无头文件依赖，公共结构体加字段会逼全量重编，否则新旧
+     * sizeof 混用会越界写（详见 XAbstractSocket.c 的实现注）。 */
 } XAbstractSocket;
 
 // =============== 继承自 XIODevice 的 API（符号重命名，无参数包装）===============
@@ -500,11 +504,14 @@ void XAbstractSocket_setPeerName(XAbstractSocket* sock, const char* name);
  * @details 对齐 Qt `QAbstractSocket` 的状态机：进入 ConnectedState 发
  *          connected；进入 UnconnectedState（非自 Unconnected）的收口顺序为
  *          **stateChanged → readChannelFinished → disconnected**——Qt 的
- *          `disconnectFromHost`（qabstractsocket.cpp:2678-2684）在置
- *          UnconnectedState 后先发 `readChannelFinished()`（"we got an EOF"）
- *          再发 `disconnected()`。显式 `disconnectFromHost`/`close`/`abort`
- *          与远端 FIN（读 0 字节/SOCK_CLOSE 事件）都经此处，故
- *          `readChannelFinished` 对每条断开路径恰好发一次。
+ *          `disconnectFromHost`（qabstractsocket.cpp:2676-2684）在置
+ *          UnconnectedState 后先发 `readChannelFinished()`（:2680，
+ *          "we got an EOF"，无条件），**仅在 previousState 为 Connected/
+ *          Closing 时**再发 `disconnected()`（:2682-2684）。显式
+ *          `disconnectFromHost`/`close`/`abort` 与远端 FIN（读 0 字节/
+ *          SOCK_CLOSE 事件）都经此处，故 `readChannelFinished` 对每条断开
+ *          路径恰好发一次；连接失败/解析失败路径（Qt :966/:1004/:1133 只发
+ *          stateChanged + errorOccurred）不误发 disconnected。
  * @note 基类 `XIODevice_close` **不**发 readChannelFinished（Qt 的
  *       `QIODevice::close` 只发 aboutToClose）；该信号由能感知 EOF 的子类
  *       （本类与 XProcess）发射。
@@ -564,7 +571,9 @@ void* XAbstractSocket_connected_signal(XAbstractSocket* sock);
  * @brief 信号：连接已断开。
  * @param sock 套接字实例（可为 NULL，此时不 emit）
  * @return 函数指针自身
- * @emits 当连接被对端关闭、本地 abort 或正常 disconnect 时触发
+ * @emits 当连接被对端关闭、本地 abort 或正常 disconnect 时触发；仅当
+ *        断开前处于 Connected/Closing（Qt :2682-2684 的门）——连接失败/
+ *        解析失败不触发本信号。
  * @note Qt 6.8 的发射顺序是 `stateChanged(UnconnectedState)` →
  *       `readChannelFinished` → `disconnected`（qabstractsocket.cpp:2678-2684）：
  *       本信号**晚于**读通道结束信号，消费方在槽里读到的状态已是 Unconnected。

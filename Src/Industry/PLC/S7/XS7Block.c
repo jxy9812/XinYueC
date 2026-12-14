@@ -4,6 +4,7 @@
 #if XS7_ON
 #if XS7_BLOCK_ON
 #include "XS7Block.h"
+#include "XMemory.h"
 #include "XS7Pdu.h"
 #include "XS7Tpkt.h"
 #include <string.h>
@@ -263,7 +264,7 @@ bool XS7Block_parseListBlocksAck(const uint8_t* s7, size_t len, XVector* outBloc
             else return false;
             type = (hi << 4) | lo;
 
-            memset(&info, 0, sizeof(info));
+            XMemset(&info, 0, sizeof(info));
             switch (type) {
             case 0x08: info.name[0]='O'; info.name[1]='B'; break;   /* OB */
             case 0x0A: info.name[0]='D'; info.name[1]='B'; break;   /* DB */
@@ -379,7 +380,7 @@ bool XS7Block_parseUploadAck(const uint8_t* s7, size_t len, XByteArray* outData,
             /* 扩容 + 直写缓冲 */
             size_t old = xs7BlockSize(outData);
             if (!xs7BlockResize(outData, old + sliceLen)) return false;
-            memcpy(XByteArray_data(outData) + old, s7 + off + 4, sliceLen);
+            XMemcpy(XByteArray_data(outData) + old, s7 + off + 4, sliceLen);
         }
     }
     return true;

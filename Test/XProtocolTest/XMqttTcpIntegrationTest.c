@@ -1,4 +1,5 @@
 ﻿#include "XProtocolTest.h"
+#include "XMemory.h"
 #include "XMqttTcpServer.h"
 #include "XMqttClient.h"
 #include "XMqttTopicFilter.h"
@@ -61,7 +62,7 @@ static bool interop_bytes_contains(const uint8_t* data, size_t size, const char*
     needleLen = strlen(needle);
     if (!needleLen || size < needleLen) return false;
     for (i = 0; i + needleLen <= size; ++i) {
-        if (memcmp(data + i, needle, needleLen) == 0) return true;
+        if (XMemcmp(data + i, needle, needleLen) == 0) return true;
     }
     return false;
 }
@@ -147,13 +148,13 @@ static void interop_client_message(XObject* receiver, XVarList* args)
         size_t len = XString_toUtf8_length(name);
         if (len >= sizeof(g_mqttInteropTopic))
             len = sizeof(g_mqttInteropTopic) - 1;
-        memcpy(g_mqttInteropTopic, XString_toUtf8(name), len);
+        XMemcpy(g_mqttInteropTopic, XString_toUtf8(name), len);
         g_mqttInteropTopic[len] = '\0';
     }
     if (payloadSize >= sizeof(g_mqttInteropPayload))
         payloadSize = sizeof(g_mqttInteropPayload) - 1;
     if (payloadSize)
-        memcpy(g_mqttInteropPayload, XByteArray_constData((XByteArray*)payloadArg), payloadSize);
+        XMemcpy(g_mqttInteropPayload, XByteArray_constData((XByteArray*)payloadArg), payloadSize);
     g_mqttInteropPayload[payloadSize] = '\0';
     ++g_mqttInteropReceived;
     if (g_mqttInteropReceived >= 4)
@@ -572,12 +573,12 @@ static void tcp_api_on_server_message(XObject* receiver, XVarList* args)
         const XString* name = XMqttTopicName_name_const(topic);
         size_t len = name ? XString_toUtf8_length(name) : 0;
         if (len >= sizeof(g_tcpApiTopic)) len = sizeof(g_tcpApiTopic) - 1;
-        if (len) memcpy(g_tcpApiTopic, XString_toUtf8(name), len);
+        if (len) XMemcpy(g_tcpApiTopic, XString_toUtf8(name), len);
         g_tcpApiTopic[len] = '\0';
     }
     size = payload ? (size_t)XByteArray_size_base(payload) : 0;
     if (size >= sizeof(g_tcpApiPayload)) size = sizeof(g_tcpApiPayload) - 1;
-    if (size) memcpy(g_tcpApiPayload, XByteArray_constData((XByteArray*)payload), size);
+    if (size) XMemcpy(g_tcpApiPayload, XByteArray_constData((XByteArray*)payload), size);
     g_tcpApiPayload[size] = '\0';
 }
 
@@ -596,12 +597,12 @@ static void tcp_api_on_client_message(XObject* receiver, XVarList* args)
         const XString* name = XMqttTopicName_name_const(topic);
         size_t len = name ? XString_toUtf8_length(name) : 0;
         if (len >= sizeof(g_tcpApiClientTopic)) len = sizeof(g_tcpApiClientTopic) - 1;
-        if (len) memcpy(g_tcpApiClientTopic, XString_toUtf8(name), len);
+        if (len) XMemcpy(g_tcpApiClientTopic, XString_toUtf8(name), len);
         g_tcpApiClientTopic[len] = '\0';
     }
     size = payload ? (size_t)XByteArray_size_base(payload) : 0;
     if (size >= sizeof(g_tcpApiClientPayload)) size = sizeof(g_tcpApiClientPayload) - 1;
-    if (size) memcpy(g_tcpApiClientPayload, XByteArray_constData((XByteArray*)payload), size);
+    if (size) XMemcpy(g_tcpApiClientPayload, XByteArray_constData((XByteArray*)payload), size);
     g_tcpApiClientPayload[size] = '\0';
 }
 

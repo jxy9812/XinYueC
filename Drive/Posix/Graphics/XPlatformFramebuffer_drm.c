@@ -50,6 +50,7 @@
  * @author     XinYueC 团队
  ******************************************************************************/
 #include "XPlatformFramebuffer_drm.h"
+#include "XMemory.h"
 
 #if defined(__linux__) && XGUI_ON && XPLATFORM_FBDEV_ON && XPLATFORM_DRM_ON
 
@@ -289,13 +290,13 @@ static bool xpdrm_createDumbChain(int fd, uint32_t crtcId,
     struct xpdrm_mode_map_dumb mapReq;
     struct xpdrm_mode_crtc crtc;
     void* map;
-    memset(&create, 0, sizeof(create));
+    XMemset(&create, 0, sizeof(create));
     create.height = mode->vdisplay;
     create.width = mode->hdisplay;
     create.bpp = bpp;
     if (ioctl(fd, XPDRM_IOCTL_MODE_CREATE_DUMB, &create) != 0)
         return false;
-    memset(&fb, 0, sizeof(fb));
+    XMemset(&fb, 0, sizeof(fb));
     fb.width = mode->hdisplay;
     fb.height = mode->vdisplay;
     fb.pitch = create.pitch;
@@ -307,12 +308,12 @@ static bool xpdrm_createDumbChain(int fd, uint32_t crtcId,
     if (ioctl(fd, XPDRM_IOCTL_MODE_ADDFB, &fb) != 0)
     {
         struct xpdrm_mode_destroy_dumb destroy;
-        memset(&destroy, 0, sizeof(destroy));
+        XMemset(&destroy, 0, sizeof(destroy));
         destroy.handle = create.handle;
         ioctl(fd, XPDRM_IOCTL_MODE_DESTROY_DUMB, &destroy);
         return false;
     }
-    memset(&mapReq, 0, sizeof(mapReq));
+    XMemset(&mapReq, 0, sizeof(mapReq));
     mapReq.handle = create.handle;
     if (ioctl(fd, XPDRM_IOCTL_MODE_MAP_DUMB, &mapReq) != 0 ||
         (map = mmap(NULL, (size_t)create.size, PROT_READ | PROT_WRITE,
@@ -321,13 +322,13 @@ static bool xpdrm_createDumbChain(int fd, uint32_t crtcId,
         ioctl(fd, XPDRM_IOCTL_MODE_RMFB, &fb);
         {
             struct xpdrm_mode_destroy_dumb destroy;
-            memset(&destroy, 0, sizeof(destroy));
+            XMemset(&destroy, 0, sizeof(destroy));
             destroy.handle = create.handle;
             ioctl(fd, XPDRM_IOCTL_MODE_DESTROY_DUMB, &destroy);
         }
         return false;
     }
-    memset(&crtc, 0, sizeof(crtc));
+    XMemset(&crtc, 0, sizeof(crtc));
     g_xpdrmSetConnId = connectorId;
     crtc.set_connectors_ptr = (uint64_t)(uintptr_t)&g_xpdrmSetConnId;
     crtc.count_connectors = 1;
@@ -343,7 +344,7 @@ static bool xpdrm_createDumbChain(int fd, uint32_t crtcId,
         ioctl(fd, XPDRM_IOCTL_MODE_RMFB, &fb);
         {
             struct xpdrm_mode_destroy_dumb destroy;
-            memset(&destroy, 0, sizeof(destroy));
+            XMemset(&destroy, 0, sizeof(destroy));
             destroy.handle = create.handle;
             ioctl(fd, XPDRM_IOCTL_MODE_DESTROY_DUMB, &destroy);
         }
@@ -354,7 +355,7 @@ static bool xpdrm_createDumbChain(int fd, uint32_t crtcId,
     g_xpdrmMapSize = (size_t)create.size;
     g_xpdrmDumbHandle = create.handle;
     g_xpdrmFbId = fb.fb_id;
-    memset(&g_xpdrmInfo, 0, sizeof(g_xpdrmInfo));
+    XMemset(&g_xpdrmInfo, 0, sizeof(g_xpdrmInfo));
     g_xpdrmInfo.m_width = (int)mode->hdisplay;
     g_xpdrmInfo.m_height = (int)mode->vdisplay;
     /* 单 dumb buffer 直写即可见：双缓冲页翻转待 PAGE_FLIP 事件泵落地
@@ -389,7 +390,7 @@ static bool xpdrm_probeDevice(void)
         return false; /* 无 /dev/dri 环境（开发机）：预期失败路径。 */
 
     /* 两步 GETRESOURCES：先取计数，再挂静态数组取 id 清单。 */
-    memset(&res, 0, sizeof(res));
+    XMemset(&res, 0, sizeof(res));
     if (ioctl(fd, XPDRM_IOCTL_MODE_GETRESOURCES, &res) != 0)
     {
         close(fd);
@@ -424,7 +425,7 @@ static bool xpdrm_probeDevice(void)
         uint32_t encId;
         uint32_t crtcId;
         int crtcIdx;
-        memset(&conn, 0, sizeof(conn));
+        XMemset(&conn, 0, sizeof(conn));
         conn.connector_id = g_xpdrmConnIds[ci];
         conn.count_modes = 1; /* 计数轮口径（见 g_xpdrmProbeMode 注）。 */
         conn.modes_ptr = (uint64_t)(uintptr_t)&g_xpdrmProbeMode;
@@ -464,7 +465,7 @@ static bool xpdrm_probeDevice(void)
             encId = g_xpdrmEncIds[0];
         if (encId == 0)
             continue;
-        memset(&enc, 0, sizeof(enc));
+        XMemset(&enc, 0, sizeof(enc));
         enc.encoder_id = encId;
         if (ioctl(fd, XPDRM_IOCTL_MODE_GETENCODER, &enc) != 0)
             continue;
@@ -513,7 +514,7 @@ static void xpdrm_shutdown(void)
         if (g_xpdrmFbId != 0)
         {
             struct xpdrm_mode_fb_cmd fb;
-            memset(&fb, 0, sizeof(fb));
+            XMemset(&fb, 0, sizeof(fb));
             fb.fb_id = g_xpdrmFbId;
             ioctl(g_xpdrmFd, XPDRM_IOCTL_MODE_RMFB, &fb);
             g_xpdrmFbId = 0;
@@ -521,7 +522,7 @@ static void xpdrm_shutdown(void)
         if (g_xpdrmDumbHandle != 0)
         {
             struct xpdrm_mode_destroy_dumb destroy;
-            memset(&destroy, 0, sizeof(destroy));
+            XMemset(&destroy, 0, sizeof(destroy));
             destroy.handle = g_xpdrmDumbHandle;
             ioctl(g_xpdrmFd, XPDRM_IOCTL_MODE_DESTROY_DUMB, &destroy);
             g_xpdrmDumbHandle = 0;
@@ -530,7 +531,7 @@ static void xpdrm_shutdown(void)
         g_xpdrmFd = -1;
     }
     g_xpdrmDeviceReady = false;
-    memset(&g_xpdrmInfo, 0, sizeof(g_xpdrmInfo));
+    XMemset(&g_xpdrmInfo, 0, sizeof(g_xpdrmInfo));
 }
 
 /* ==================== 契约六钩子实现 ==================== */
@@ -542,7 +543,7 @@ static bool xpdrm_probe(XPlatformDisplayInfo* outInfo)
 {
     if (!xpdrm_probeDevice())
     {
-        if (outInfo) memset(outInfo, 0, sizeof(*outInfo));
+        if (outInfo) XMemset(outInfo, 0, sizeof(*outInfo));
         return false;
     }
     if (outInfo) *outInfo = g_xpdrmInfo;
@@ -630,7 +631,7 @@ static bool xpdrm_waitVsync(int timeoutMilliseconds)
     limit = timeoutMilliseconds > 0 ? (unsigned)timeoutMilliseconds : 100u;
     while (elapsed < limit)
     {
-        memset(&vbl, 0, sizeof(vbl));
+        XMemset(&vbl, 0, sizeof(vbl));
         vbl.request.type = XPDRM_VBLANK_RELATIVE;
         vbl.request.sequence = 0; /* 纯查询：立即返回当前计数。 */
         if (ioctl(g_xpdrmFd, XPDRM_IOCTL_WAIT_VBLANK, &vbl) == 0)

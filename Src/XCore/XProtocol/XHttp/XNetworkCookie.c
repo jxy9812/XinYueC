@@ -158,7 +158,7 @@ void XNetworkCookie_init(XNetworkCookie* self)
 {
     if (!self)
         return;
-    memset(self, 0, sizeof(*self));
+    XMemset(self, 0, sizeof(*self));
     XClass_init((XClass*)self);
     XClassSetVtable(self, XNetworkCookie);
     self->m_name = XByteArray_create();
@@ -566,7 +566,7 @@ void XNetworkCookieJar_init(XNetworkCookieJar* self)
 {
     if (!self)
         return;
-    memset(self, 0, sizeof(*self));
+    XMemset(self, 0, sizeof(*self));
     XObject_init((XObject*)self);
     XClassSetVtable(self, XNetworkCookieJar);
     self->m_cookies = XVector_Create(XNetworkCookie*);
@@ -674,7 +674,7 @@ static bool xcookie_path_match(const XByteArray* requestPath, const XByteArray* 
     const uint8_t* requestData = requestPath ? XByteArray_constData((XByteArray*)requestPath) : NULL;
     const uint8_t* cookieData = cookiePath ? XByteArray_constData((XByteArray*)cookiePath) : NULL;
     if (!cookieData || cookieSize == 0) return true;
-    if (!requestData || requestSize < cookieSize || memcmp(requestData, cookieData, cookieSize) != 0) return false;
+    if (!requestData || requestSize < cookieSize || XMemcmp(requestData, cookieData, cookieSize) != 0) return false;
     return requestSize == cookieSize || cookieData[cookieSize - 1] == '/' || requestData[cookieSize] == '/';
 }
 

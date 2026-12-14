@@ -40,7 +40,7 @@ static int64_t mqtt_mock_read(XIODevice* device, char* data, int64_t maxlen)
     available = (size_t)mqtt_mock_bytes_available(device);
     count = available < (size_t)maxlen ? available : (size_t)maxlen;
     if (!count) return 0;
-    memcpy(data, (const uint8_t*)XByteArray_constData(mock->input) + mock->readOffset,
+    XMemcpy(data, (const uint8_t*)XByteArray_constData(mock->input) + mock->readOffset,
            count);
     mock->readOffset += count;
     return (int64_t)count;
@@ -77,7 +77,7 @@ static XMqttMockDevice* mqtt_mock_create_ex(XMemoryType memory)
 {
     XMqttMockDevice* mock = (XMqttMockDevice*)XMemory_malloc(sizeof(XMqttMockDevice), memory);
     if (!mock) return NULL;
-    memset(mock, 0, sizeof(*mock));
+    XMemset(mock, 0, sizeof(*mock));
     XIODevice_init(&mock->m_base);
     XClassGetVtable(mock) = mqtt_mock_class_init();
     mock->input = XByteArray_create();
@@ -109,7 +109,7 @@ static bool mqtt_mock_output_ends_with(const XMqttMockDevice* mock,
     size_t total = mock && mock->output ? XByteArray_size_base(mock->output) : 0;
     const uint8_t* data = mock && mock->output ?
         (const uint8_t*)XByteArray_constData(mock->output) : NULL;
-    return data && total >= size && memcmp(data + total - size, suffix, size) == 0;
+    return data && total >= size && XMemcmp(data + total - size, suffix, size) == 0;
 }
 
 static int mqtt_received_count;
@@ -131,7 +131,7 @@ static void mqtt_test_received(XObject* receiver, XVarList* args)
         mqtt_received_topic[sizeof(mqtt_received_topic) - 1] = '\0';
     }
     if (size >= sizeof(mqtt_received_payload)) size = sizeof(mqtt_received_payload) - 1;
-    if (size) memcpy(mqtt_received_payload, XByteArray_constData(payload), size);
+    if (size) XMemcpy(mqtt_received_payload, XByteArray_constData(payload), size);
     mqtt_received_payload[size] = '\0';
 }
 
@@ -267,8 +267,8 @@ int XMqttPublicApiTest_run(void)
 
     mqtt_received_count = mqtt_subscription_received_count = 0;
     mqtt_sent_count = mqtt_ping_count = 0;
-    memset(mqtt_received_topic, 0, sizeof(mqtt_received_topic));
-    memset(mqtt_received_payload, 0, sizeof(mqtt_received_payload));
+    XMemset(mqtt_received_topic, 0, sizeof(mqtt_received_topic));
+    XMemset(mqtt_received_payload, 0, sizeof(mqtt_received_payload));
     XObject_connect((XObject*)client, XSignal(XMqttClient_messageReceived_signal),
                       (XObject*)client, mqtt_test_received, XConnectionType_Direct);
     XObject_connect((XObject*)client, XSignal(XMqttClient_messageSent_signal),

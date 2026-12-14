@@ -251,9 +251,13 @@ static void xtb_emitVoid(XTextBrowser* self, size_t signal)
 }
 
 /**
- * @brief      按当前历史索引重算后退/前进可用性并只在变化时发信号。
- * @details    对标 QTextBrowser 内部 navigation 面板状态刷新：状态翻转
- *             时分别发射 backwardAvailable(bool)/forwardAvailable(bool)。
+ * @brief      按当前历史索引重算后退/前进可用性，每次调用都发两个信号。
+ * @details    对标 QTextBrowser：doSetSource/backward/forward/clear 的
+ *             `emit backwardAvailable(...)` / `emit forwardAvailable(...)`
+ *             均无 `if` 闸（qtextbrowser.cpp:840/844/847、925/926、
+ *             948/949、1203/1204）——**同值导航也照发**，依赖每次导航
+ *             刷新的槽不会漏调用。m_backwardAvailable/m_forwardAvailable
+ *             仅作状态记录，不再用于抑制发射。
  * @param      self 目标控件；NULL 时无操作。
  * @return     无返回值。
  */
@@ -264,14 +268,10 @@ static void xtb_updateNavigationState(XTextBrowser* self)
     if (!self) return;
     back = (self->m_historyIndex > 0);
     forward = (self->m_historyIndex < self->m_historyCount - 1);
-    if (back != self->m_backwardAvailable) {
-        self->m_backwardAvailable = back;
-        xtb_emitBool(self, (size_t)XTextBrowser_backwardAvailable_signal, back);
-    }
-    if (forward != self->m_forwardAvailable) {
-        self->m_forwardAvailable = forward;
-        xtb_emitBool(self, (size_t)XTextBrowser_forwardAvailable_signal, forward);
-    }
+    self->m_backwardAvailable = back;
+    self->m_forwardAvailable = forward;
+    xtb_emitBool(self, (size_t)XTextBrowser_backwardAvailable_signal, back);
+    xtb_emitBool(self, (size_t)XTextBrowser_forwardAvailable_signal, forward);
 }
 
 static void VXTextBrowser_deinit(XTextBrowser* self)
@@ -334,12 +334,72 @@ static void xtb_emitText(XTextBrowser* self, size_t signal, const char* text)
                        XEVENT_PRIORITY_NORMAL);
 }
 
-/** @brief 基类 linkActivated → 浏览器导航语义转发槽（预览态链接路径）。
- * @details 对标 QTextBrowserPrivate::activateAnchor（qtextbrowser.cpp:
- *          202-213）：恒先发 anchorClicked(url)（openLinks=false 只发不
- *          导航，anchorClicked 与导航解耦）；openLinks 开启时才按
- *          openExternalLinks 外开 / setSource 导航分派（与编辑器事件
- *          过滤器路径 VX_browser_eventFilter 同一套决策，两路一致）。 */
+/** @brief URL 是否带 scheme（对标 QUrl::isRelative 的反向）。
+ *  Qt 的 scheme 是首个 ':' 之前的非空段，且须在 '/','?','#' 之前出现；
+ *  XUrl 的解析器只认 "://"，qrc:/、file:/、assets:/ 这类单斜线形态会
+ *  被误判为相对，故这里按 Qt 口径就地判定。 */
+static bool xtb_urlHasScheme(const char* url)
+{
+    const char* p;
+    if (!url || !url[0]) return false;
+    for (p = url; *p; ++p) {
+        if (*p == ':') return p != url;
+        if (*p == '/' || *p == '?' || *p == '#') return false;
+    }
+    return false;
+}
+
+/** @brief URL scheme 是否等于给定值（大小写敏感，与 QUrl 比较同口径）。 */
+static bool xtb_urlSchemeIs(const char* url, const char* scheme)
+{
+    size_t n;
+    if (!url || !scheme) return false;
+    n = XStrlen(scheme);
+    return XStrncmp(url, scheme, n) == 0 && url[n] == ':';
+}
+
+/** @brief 按 Qt 6.8 activateAnchor 重排的链接激活决策（两条点击路径共用）。
+ * @details 原文 qtextbrowser.cpp:199-238：① !openLinks ⇒ 只发
+ *          anchorClicked 后返回；② 取 url 与 currentURL 的相对性、
+ *          file/qrc（Android 另含 assets）scheme；③ 外链条件成立 ⇒
+ *          QDesktopServices::openUrl 并 **return（不发 anchorClicked）**；
+ *          ④ 否则发 anchorClicked 后 setSource(currentURL 跟踪用 m_source)。
+ *          openExternalLinks 不再「一律外开」：file/qrc 恒内部导航。 */
+static void xtb_activateAnchor(XTextBrowser* browser, const char* url)
+{
+    const char* src;
+    bool urlRelative, currentRelative, isFileScheme;
+
+    if (!browser || !url || !url[0]) return;
+
+    if (!browser->m_openLinks) {
+        xtb_emitText(browser, (size_t)XTextBrowser_anchorClicked_signal, url);
+        return;
+    }
+
+    urlRelative = !xtb_urlHasScheme(url);
+    src = XTextBrowser_source(browser);
+    currentRelative = !(src && src[0] && xtb_urlHasScheme(src));
+    isFileScheme = xtb_urlSchemeIs(url, "file") ||
+                   xtb_urlSchemeIs(url, "qrc")
+#if defined(__ANDROID__)
+                   || xtb_urlSchemeIs(url, "assets")
+#endif
+                   ;
+
+    if ((browser->m_openExternalLinks && !isFileScheme && !urlRelative) ||
+        (urlRelative && !currentRelative && !isFileScheme)) {
+        XPlatformServices_openUrlOnce(url);
+        return; /* 外开路径不发 anchorClicked（qtextbrowser.cpp:227-229）。 */
+    }
+
+    xtb_emitText(browser, (size_t)XTextBrowser_anchorClicked_signal, url);
+    XTextBrowser_setSource(browser, url);
+}
+
+/** @brief 基类 linkActivated → 浏览器链接激活语义转发槽（预览态链接路径）。
+ * @details 与编辑器事件过滤器路径 VX_browser_eventFilter 共用
+ *          xtb_activateAnchor，两路决策单一事实源。 */
 static void xtb_linkActivatedForward(XObject* receiver, XVarList* args)
 {
     XTextBrowser* browser = (XTextBrowser*)receiver;
@@ -348,13 +408,7 @@ static void xtb_linkActivatedForward(XObject* receiver, XVarList* args)
     if (!browser || !args) return;
     url = (link && XString_toUtf8(link)) ? XString_toUtf8(link) : "";
     if (!url[0]) return;
-    xtb_emitText(browser, (size_t)XTextBrowser_anchorClicked_signal, url);
-    if (!browser->m_openLinks) return; /* Qt：!openLinks 发完即返回。 */
-    if (browser->m_openExternalLinks) {
-        XPlatformServices_openUrlOnce(url);
-    } else {
-        XTextBrowser_setSource(browser, url);
-    }
+    xtb_activateAnchor(browser, url);
 }
 
 /** @brief 基类 linkHovered → highlighted 转发槽（离开链接载荷空串）。 */
@@ -387,21 +441,11 @@ static bool VX_browser_eventFilter(XObject* self, XObject* watched,
         if (!anchor) return false;
         url = XString_toUtf8(anchor);
         if (url && url[0]) {
-            /* 对标 QTextBrowserPrivate::activateAnchor（qtextbrowser.cpp:
-             * 202-213）：anchorClicked 与导航解耦——openLinks=false 时仍
-             * 发射 anchorClicked 后返回，不丢弃观察点。 */
-            xtb_emitText(browser,
-                         XSignal(XTextBrowser_anchorClicked_signal),
-                         url);
-            if (browser->m_openLinks) {
-                if (browser->m_openExternalLinks) {
-                    /* 外链开关：交平台服务按桌面方式打开（不作为源导航）。 */
-                    XPlatformServices_openUrlOnce(url);
-                } else {
-                    /* 对标 openLinks 默认：链接作为浏览源触发导航。 */
-                    XTextBrowser_setSource(browser, url);
-                }
-            }
+            /* 与基类 linkActivated 路径共用 xtb_activateAnchor（Qt
+               activateAnchor qtextbrowser.cpp:199-238 单一口径）：
+               !openLinks 只发信号；外链交平台外开且**不发** anchorClicked；
+               file/qrc 等本地 scheme 即使开了外链开关仍内部导航并发信号。 */
+            xtb_activateAnchor(browser, url);
         }
         XClassDelete(anchor);
     } else if (XEvent_type(event) == XEVENT_TYPE_MOUSE_MOVE) {

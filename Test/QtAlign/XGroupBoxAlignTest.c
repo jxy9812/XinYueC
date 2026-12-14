@@ -16,7 +16,9 @@
  *               禁子控件）、
  *               minimumSizeHint（:456-480 标题宽 + 空格，可勾选时再加
  *               PM_IndicatorWidth + PM_CheckBoxLabelSpacing、高取指示器高
- *               与字高较大者）、setFlat/setAlignment 均 updateGeometry+update；
+ *               与字高较大者；**空标题也加空格宽**，非 flat 再经样式
+ *               sizeFromContents(CT_GroupBox) 加 16，qcommonstyle.cpp:
+ *               5016-5019）、setFlat/setAlignment 均 updateGeometry+update；
  *             - 本机 Qt 6.8.0 + Fusion + offscreen 实测：默认 isChecked()
  *               false、setCheckable(true) 后 checked=true 且 toggled 计数 0、
  *               setCheckable(false) **不**发 toggled、再 setCheckable(true)
@@ -49,6 +51,7 @@
 #include "XClass.h"
 #include "XImage.h" /* XWidget_grab 的像素比对（勾选框绘制断言）。 */
 #include "XStyle.h" /* XWidget_style（缺省样式恒非 NULL）。 */
+#include "XPainter.h" /* XPainter_textWidth：最小尺寸提示按当前字体实测复算。 */
 #if XWINDOWEVENT_ON
 #include "XWindowEvent.h" /* [局部刷新 2026-11-22] XPaintEvent 注入。 */
 #endif
@@ -155,6 +158,73 @@ XQ_TEST(XGroupBox, defaultsTitleAndMinHint)
     XQ_EQ_I64(XGroupBox_alignment(box), 0x00FF);
     XGroupBox_setAlignment(box, XAlignment_Left);
 
+    XClassDelete((XClass*)box);
+}
+
+/* ==================== ①b 最小尺寸提示：空标题含空格宽 + 非 flat +16 === */
+
+/**
+ * @brief QGroupBox::minimumSizeHint 的「空标题也加空格宽」与「非 flat +16」。
+ * @details Qt 6.8 qgroupbox.cpp:456-473：
+ *          `int baseWidth = metrics.horizontalAdvance(d->title) +
+ *                          metrics.horizontalAdvance(u' ');`
+ *          ——空标题 horizontalAdvance(QString()) 为 0，空格项**无条件**
+ *          相加；随后 `style()->sizeFromContents(QStyle::CT_GroupBox,
+ *          &option, QSize(baseWidth, baseHeight), this)`，QCommonStyle 在
+ *          CT_GroupBox 分支对非 flat 加 `QSize(16, 0)`
+ *          （qcommonstyle.cpp:5016-5019：
+ *          `size += QSize(groupBoxOpt->features.testFlag(
+ *                        QStyleOptionFrame::Flat) ? 0 : 16, 0);`）。
+ *          旧实现：`if (title && title[0])` 才加标题+空格、从不加 16
+ *          -> 空标题少一个空格宽，非 flat 少 16px。
+ *          断言按**当前字体实测**（XPainter_textWidth，与实现同一度量源）
+ *          精确复算，不硬编码像素。
+ */
+XQ_TEST(XGroupBox, minimumSizeHintSpaceAndFlatMargin)
+{
+    XGroupBox* box = XGroupBox_create(NULL, 0);
+    XFont font;
+    int spaceW;
+    int titleW;
+
+    XQ_REQUIRE(box != NULL);
+    font = XWidget_font((XWidget*)box);
+    spaceW = XPainter_textWidth(&font, " ");
+    titleW = XPainter_textWidth(&font, "ABC");
+    XQ_CHECK_MSG(spaceW > 0, "空格度量必须为正（实际 %d）", spaceW);
+
+    /* 空标题 / 非 flat：空格宽 + 16（旧实现 0）。 */
+    XQ_EQ_I64(XWidget_minimumSizeHint_base((XWidget*)box).width,
+              spaceW + 16);
+
+    /* flat：空格宽 + 0（旧实现 0）。 */
+    XGroupBox_setFlat(box, true);
+    XQ_CHECK(XGroupBox_isFlat(box));
+    XQ_EQ_I64(XWidget_minimumSizeHint_base((XWidget*)box).width, spaceW);
+
+    /* 有标题 / flat：标题宽 + 空格宽。 */
+    XGroupBox_setTitle(box, "ABC");
+    XQ_EQ_I64(XWidget_minimumSizeHint_base((XWidget*)box).width,
+              titleW + spaceW);
+
+    /* 有标题 / 非 flat：再 +16（旧实现缺这 16）。 */
+    XGroupBox_setFlat(box, false);
+    XQ_CHECK(!XGroupBox_isFlat(box));
+    XQ_EQ_I64(XWidget_minimumSizeHint_base((XWidget*)box).width,
+              titleW + spaceW + 16);
+
+    /* 可勾选：再 + 指示器 12 + 间距 4（既有用例同口径）。 */
+    XGroupBox_setCheckable(box, true);
+    XQ_EQ_I64(XWidget_minimumSizeHint_base((XWidget*)box).width,
+              titleW + spaceW + 16 + 16);
+
+    /* 清空标题回空串：空格宽 + 非 flat 16 + 可勾选 16（标题宽项消失，
+     * 其余项保留）。 */
+    XGroupBox_setTitle(box, "");
+    XQ_EQ_I64(XWidget_minimumSizeHint_base((XWidget*)box).width,
+              spaceW + 16 + 16);
+
+    XClassDeinit((XClass*)&font);
     XClassDelete((XClass*)box);
 }
 

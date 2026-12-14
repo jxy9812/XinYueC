@@ -3,6 +3,7 @@
  * @brief      属性别名实现（对标 QPropertyAlias）。
  */
 #include "XPropertyAlias.h"
+#include "XMemory.h"
 #if XPROPERTY_ON
 
 #include <string.h>
@@ -31,7 +32,7 @@ static bool XPropertyAlias_attachTo(XPropertyAlias* self, XPropertyData* data)
 void XPropertyAlias_init(XPropertyAlias* self)
 {
     if (!self) return;
-    memset(self, 0, sizeof(XPropertyAlias));
+    XMemset(self, 0, sizeof(XPropertyAlias));
     XPropertyObserver_init(&self->m_observer);
     self->m_finalData = NULL;
 }

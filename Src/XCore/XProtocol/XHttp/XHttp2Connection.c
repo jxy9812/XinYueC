@@ -546,7 +546,7 @@ XVtable* XHttp2Connection_class_init(void)
 void XHttp2Connection_init(XHttp2Connection* self)
 {
     if (!self) return;
-    memset(self, 0, sizeof(*self));
+    XMemset(self, 0, sizeof(*self));
     XClass_init((XClass*)self);
     XClassSetVtable(self, XHttp2Connection);
     self->m_configuration = XHttp2Configuration_create();
@@ -611,7 +611,7 @@ static XHttpReply* xhttp2_connection_send_request(XHttp2Connection* self,
     if (!wire || !id) { if (wire) XClassDelete((XClass*)wire); return NULL; }
     stream = (XHttp2Stream*)XMalloc_System(sizeof(*stream));
     if (!stream) { XClassDelete((XClass*)wire); XHttp2ClientSession_markStreamClosed(self->m_session); return NULL; }
-    memset(stream, 0, sizeof(*stream));
+    XMemset(stream, 0, sizeof(*stream));
     stream->m_reply = reply ? reply : XHttpReply_create(request);
     stream->m_replyOwned = replyOwned;
     stream->m_headerBlock = XByteArray_create();
@@ -669,7 +669,7 @@ bool XHttp2Connection_adoptUpgradedRequest(XHttp2Connection* self,
         XHttp2ClientSession_markStreamClosed(self->m_session);
         return false;
     }
-    memset(stream, 0, sizeof(*stream));
+    XMemset(stream, 0, sizeof(*stream));
     stream->m_reply = reply;
     stream->m_wire = wire;
     stream->m_headerBlock = XByteArray_create();
@@ -826,7 +826,7 @@ static bool xhttp2_connection_process_frame(XHttp2Connection* self, const XHttp2
             !xhttp2_connection_payload(frame, 4, &data, &size)) return xhttp2_connection_fail(self, XHTTP2_CONNECTION_PROTOCOL_ERROR);
         pushed = (XHttp2Stream*)XMalloc_System(sizeof(*pushed));
         if (!pushed) return false;
-        memset(pushed, 0, sizeof(*pushed));
+        XMemset(pushed, 0, sizeof(*pushed));
         pushed->m_id = promised; pushed->m_pushed = true; pushed->m_state = XHttp2Stream_ReservedRemote;
         pushed->m_reply = XHttpReply_create(NULL); pushed->m_replyOwned = true;
         pushed->m_headerBlock = XByteArray_create();

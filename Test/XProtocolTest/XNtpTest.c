@@ -166,7 +166,7 @@ static void ntp_test_reply_validation(void)
     XNtpTimestamp zero;
 
     NTP_SECTION("二、应答合法性闸门");
-    memset(&zero, 0, sizeof(zero));
+    XMemset(&zero, 0, sizeof(zero));
 
     XNtpTimestamp_fromUnixMs(&t1, 1700000000000ULL);
     XNtpPacket_makeClientRequest(&reply, &t1);

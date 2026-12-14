@@ -9,6 +9,7 @@
  */
 
 #include "XConsoleShell_Protected.h"
+#include "XMemory.h"
 #if !XCONSOLE_SHELL_ASYNC_ON
 #include "XThread.h"
 #endif
@@ -330,7 +331,7 @@ static int xcsn_ping(XConsoleShell* shell, XConsoleShellSession* session,
         }
     }
 #if XCONSOLE_SHELL_ASYNC_ON
-    memset(&shell->m_ping, 0, sizeof(shell->m_ping));
+    XMemset(&shell->m_ping, 0, sizeof(shell->m_ping));
     shell->m_pingTimer = XTIMER_INVALID_ID;
     shell->m_ping.m_info = info;
     shell->m_ping.m_target = target;
@@ -529,7 +530,7 @@ static void xcsn_ping_cleanup(XConsoleShell* shell)
 #if XCONSOLE_SHELL_LOGIN_ON || XCONSOLE_SHELL_EDITOR_ON
     shell->m_session.suppressPrompt = false;
 #endif
-    memset(state, 0, sizeof(*state));
+    XMemset(state, 0, sizeof(*state));
 }
 
 void XConsoleShellNetwork_pingTick(XConsoleShell* shell)

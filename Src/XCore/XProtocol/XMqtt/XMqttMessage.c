@@ -52,7 +52,7 @@ XMqttMessage* XMqttMessage_create_copy(const XMqttMessage* other)
 void XMqttMessage_init(XMqttMessage* msg)
 {
     if (!msg) return;
-    memset(msg, 0, sizeof(XMqttMessage));
+    XMemset(msg, 0, sizeof(XMqttMessage));
     XClass_init((XClass*)msg);
     XClassGetVtable(msg) = XMqttMessage_class_init();
 }

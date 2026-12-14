@@ -39,6 +39,7 @@
  * @author     XinYueC 团队
  ******************************************************************************/
 #include <stdio.h>
+#include "XMemory.h"
 #include <string.h>
 #include <stdlib.h>
 #include "XGuiConfig.h"
@@ -1493,7 +1494,7 @@ XWidget* demo_page_network_build(XWidget* parent,
                                  DemoPageStatusFn status, void* user)
 {
     /* demo 单实例：重复 build 前清空登记表（旧页面随旧父链析构）。 */
-    memset(&s_net, 0, sizeof(s_net));
+    XMemset(&s_net, 0, sizeof(s_net));
     s_net.m_status = status;
     s_net.m_user = user;
     if (!parent) return (XWidget*)0;

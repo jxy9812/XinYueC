@@ -3195,8 +3195,8 @@ int main(int argc, char** argv)
             XGpuRenderBackend_addRequestedOverride(false);
     }
 
-    memset(g_valves, 0, sizeof(g_valves));
-    memset(g_mod, 0, sizeof(g_mod));
+    XMemset(g_valves, 0, sizeof(g_valves));
+    XMemset(g_mod, 0, sizeof(g_mod));
     g_valves[0].unit = 10;
     g_valves[1].unit = 11;
     g_valves[0].lastFeedbackMs = -1;

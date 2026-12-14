@@ -2,36 +2,40 @@
  * @file       XTableViewWrapAlignTest.c
  * @brief      XTableView::setWordWrap × Qt 6.8 QTableView 换行/行高契约测试。
  * @details    对齐依据（Qt 6.8.3 源 + 本机 Qt 6.8.0 offscreen 探针）：
+ *             - `QTableView::rowHeight`（qtableview.cpp:2611-2615）恒返回
+ *               `verticalHeader->sectionSize(row)`：**查询路径不按内容测高**，
+ *               未覆写行返回段缺省尺寸（换行文本被裁剪/省略、行高不变）；
+ *             - `QTableView::resizeRowToContents`（qtableview.cpp:3316-3320）
+ *               = `resizeSection(row, qMax(sizeHintForRow(row),
+ *               verticalHeader->sectionSizeHint(row)))`，下限含表头段 hint
+ *               且**恒写覆写**；
  *             - `QTableView::setWordWrap`（qtableview.cpp:2824-2832）只置
- *               wrapItemText 并请求 verticalHeader/horizontalHeader
- *               `resizeSections()`；`QAbstractItemView::initViewItemOption`
- *               在 wrapItemText 为真时给 option 置
- *               `QStyleOptionViewItem::WrapText`（qabstractitemview.cpp:
- *               3926-3927）；
- *             - `QItemDelegate::drawDisplay` 按 option.features 的 WrapText
- *               选 `QTextOption::WordWrap`（qitemdelegate.cpp:609-651），
- *               `QCommonStylePrivate::viewItemSize` 用 option.rect.width()
- *               作为换行宽测算高度（qcommonstyle.cpp:973-1043）；
- *             - 本机 Qt 6.8.0 探针（QTableWidget 2 行 2 列、列宽 80、
- *               长中文文本）：`wordWrap()` 缺省 true；缺省行高 30；
- *               `resizeRowsToContents()` 后长文本行 73、短行 22；
- *               `setWordWrap(false)` **不**自动回落（仍是 73），再
- *               `resizeRowsToContents()` 才回 22。
- *             本框架按任务书验收口径把「未覆写行的换行自动测高」并入
- *             `XTableView_rowHeight`（裸视图无可见垂直表头段驱动；
- *             机制仍是 Qt 的 sizeHintForRow 同源测算），并让
- *             `setWordWrap(false)` 直接回落单行缺省高——差异登记在
- *             XTableView.h 的 setWordWrap @note。
+ *               wrapItemText 并请求 headers `resizeSections()`，**不**直接改
+ *               行高（探针：缺省模式下行高不变，需 resizeRowsToContents 才
+ *               按换行内容长高/回落）；`QAbstractItemView::initViewItemOption`
+ *               在 wrapItemText 为真时给 option 置 WrapText
+ *               （qabstractitemview.cpp:3926-3927）；
+ *             - `QItemDelegate::drawDisplay` 按 WrapText 选 WordWrap
+ *               （qitemdelegate.cpp:609-651），`QCommonStylePrivate::viewItemSize`
+ *               用 option.rect.width() 作换行宽测算高（qcommonstyle.cpp:
+ *               973-1043）。
  *
- *             覆盖：① 长文本 wrap 时行高增长且真画出 2 行以上像素；
- *             ② wrap=false 回落单行 24px + 单行省略（视图/委托同原语，
- *             列右缘外无溢出墨迹）；
- *             ③ 列宽变化后行高随之重算；④ 逐行手设行高优先于自动测高；
- *             ⑤ resizeRowsToContents 与自动口径一致；⑥ 逐行测高缓存
- *             （第二次绘制不再问委托 SizeHint，列宽变化才重测）；
- *             ⑦ 缺省委托 Paint/文本测高 helper 的 WrapText 分支；
- *             ⑧ 行高对「换行文本 / 委托 SizeHint / 装饰」取最大不叠加
- *             （复核反证：hint=91 + 多行文本不得相加）；
+ *             [TABLEVIEW2 2026-12-10 重锚] 本文件原先按「任务书旧口径」把
+ *             换行自动测高并入 rowHeight、并让 wrap=false 自动回落 24px，
+ *             钉死的是与 Qt 相反的行为。现按上面 Qt 原文重锚：行高只由
+ *             rowHeight 的段尺寸（缺省/逐行覆写）决定；内容测高只由显式
+ *             resizeRowToContents 驱动；setWordWrap 不自行改行高。
+ *
+ *             覆盖：① wrap 缺省下 rowHeight 不增长（短/长文本同样缺省高），
+ *             显式 resize 后按换行内容长高且真画出 2 行以上像素；
+ *             ② wrap=false 置位不改已有覆写，再 resize 才回落到单行 +
+ *             省略（列右缘外无溢出墨迹）；③ 列宽变化不自动改行高，需显式
+ *             resize 才重算；④ 逐行手设行高优先、列宽变化不覆盖；
+ *             ⑤ resizeRow(s)ToContents 恒写覆写、与表头 sectionSizeHint
+ *             取最大（短文本行 Qt 仍顶到 >= minimumSectionSize）；
+ *             ⑥ 逐行测高缓存（重复 resize 不再问委托 SizeHint，列宽变化
+ *             才重测）；⑦ 缺省委托 Paint/文本测高 helper 的 WrapText 分支；
+ *             ⑧ 行高对「换行文本 / 委托 SizeHint / 装饰」取最大不叠加；
  *             ⑨ wrap=false 的显式 resize 仍询问委托 SizeHint（Qt
  *             resizeRowToContents 与 wordWrap 无关）。
  *
@@ -156,23 +160,36 @@ static XTableView* xqw_makeTable(XAbstractItemModel** outModel, int rows,
     return tv;
 }
 
-/* ==================== ① 长文本 wrap：行高增长 + 真画多行 ==================== */
+/* ==================== ① 长文本 wrap：查询不测高，显式 resize 才长高 + 真画多行 ==================== */
 
-/** @brief 长文本在 wrap 缺省（true）时行高按列宽增长，且像素上画出多行。 */
+/** @brief 长文本 wrap 缺省下 rowHeight 仍是段缺省高（短/长同样），显式 resize
+ *         后按换行内容长高且像素上画出多行。
+ *  @details [TABLEVIEW2] Qt qtableview.cpp:2611-2615 的 rowHeight 恒返回
+ *           verticalHeader->sectionSize；wrap 只影响绘制换行与 sizeHintForRow，
+ *           不自行改行高。旧用例断言「建表即 h>24」，锁的是已推翻的隐式测高，
+ *           现改为先断言查询路径恒 24，再显式 resize 才增长。
+ */
 XQ_TEST(XTableViewWrap, longTextWrapsAndGrowsRow)
 {
     XAbstractItemModel* model = NULL;
     XTableView* tv = xqw_makeTable(&model, 1, 80, true);
     XImage* shot;
+    int hQuery;
     int h;
     int bands;
     uint32_t bg;
     XQ_REQUIRE(tv != NULL && model != NULL);
     XQ_CHECK(XTableView_wordWrap(tv));
 
+    /* 查询路径不按内容测高：未覆写行恒缺省段高（Qt sectionSize 缺省）。 */
+    hQuery = XTableView_rowHeight(tv, 0);
+    XQ_EQ_I64(hQuery, XQW_SINGLE_LINE_H);
+
+    /* 只有显式 resizeRowToContents 才量换行内容并写覆写。 */
+    XTableView_resizeRowToContents(tv, 0);
     h = XTableView_rowHeight(tv, 0);
     XQ_CHECK_MSG(h > XQW_SINGLE_LINE_H,
-                 "wrap=true 时长文本行高应高于单行基线（h=%d）", h);
+                 "显式 resize 后长文本行高应高于单行基线（h=%d）", h);
 
     shot = XWidget_grab((XWidget*)tv);
     XQ_REQUIRE(shot != NULL);
@@ -188,39 +205,55 @@ XQ_TEST(XTableViewWrap, longTextWrapsAndGrowsRow)
     XClassDelete((XClass*)model);
 }
 
-/* ==================== ② wrap=false：回落单行 + 省略号 ==================== */
+/* ==================== ② wrap=false：置位不改行高，显式 resize 才回落单行 + 省略号 ==================== */
 
-/** @brief setWordWrap(false) 后行高回落单行缺省高、像素只画一行。 */
+/** @brief setWordWrap(false) 只置标志位、不改已有覆写；再显式 resize 才回落
+ *         单行并画一行 + 省略号。
+ *  @details [TABLEVIEW2] Qt qtableview.cpp:2824-2832 的 setWordWrap 不直接
+ *           改行高（探针：关 wrap 后仍是 73，需 resizeRowsToContents 才回
+ *           22）。旧用例断言「关 wrap 立即回落 24」，锁的是已推翻的口径。
+ */
 XQ_TEST(XTableViewWrap, wrapOffRestoresSingleLine)
 {
     XAbstractItemModel* model = NULL;
     XTableView* tv = xqw_makeTable(&model, 1, 80, true);
     XImage* shot;
-    int hWrap;
-    int hOff;
+    int hGrown;
+    int hKept;
+    int hSingle;
     int bands;
     uint32_t bg;
     XQ_REQUIRE(tv != NULL && model != NULL);
 
-    hWrap = XTableView_rowHeight(tv, 0);
-    XQ_CHECK(hWrap > XQW_SINGLE_LINE_H);
+    /* 先显式按换行内容测高（wrap=true）得长行。 */
+    XTableView_resizeRowToContents(tv, 0);
+    hGrown = XTableView_rowHeight(tv, 0);
+    XQ_CHECK(hGrown > XQW_SINGLE_LINE_H);
 
     XTableView_setWordWrap(tv, false);
     XQ_CHECK(!XTableView_wordWrap(tv));
-    hOff = XTableView_rowHeight(tv, 0);
-    XQ_EQ_I64(hOff, XQW_SINGLE_LINE_H);
+    /* 关 wrap 不自动回落：覆写仍在，行高保持（Qt 同款）。 */
+    hKept = XTableView_rowHeight(tv, 0);
+    XQ_EQ_I64(hKept, hGrown);
+
+    /* 再次显式 resize（wrap=false 只量单行）才回落。 */
+    XTableView_resizeRowToContents(tv, 0);
+    hSingle = XTableView_rowHeight(tv, 0);
+    XQ_CHECK_MSG(hSingle < hGrown,
+                 "wrap=false 再 resize 行高应回落（hSingle=%d, hGrown=%d）",
+                 hSingle, hGrown);
 
     shot = XWidget_grab((XWidget*)tv);
     XQ_REQUIRE(shot != NULL);
     bg = XImage_pixel(shot, 1, XQW_HEADER_H + 1);
     bands = xqw_inkBands(shot, 1, XTableView_columnWidth(tv, 0) - 1,
-                         XQW_HEADER_H, XQW_HEADER_H + hOff, bg);
+                         XQW_HEADER_H, XQW_HEADER_H + hSingle, bg);
     XQ_CHECK_MSG(bands == 1, "wrap=false 时文本应只画一行（bands=%d）",
                  bands);
     /* 单行省略/裁剪：列右缘之外（只有 1 列，故格右缘 = 列宽）不得有文本
      * 墨迹——长文本溢出到相邻列是「未省略」的典型症状。 */
     XQ_EQ_I64(xqw_inkBands(shot, XTableView_columnWidth(tv, 0) + 1, 319,
-                           XQW_HEADER_H, XQW_HEADER_H + hOff, bg),
+                           XQW_HEADER_H, XQW_HEADER_H + hSingle, bg),
               0);
     XClassDelete((XClass*)shot);
 
@@ -246,39 +279,56 @@ XQ_TEST(XTableViewWrap, wrapOffRestoresSingleLine)
     }
 #endif /* XSTYLE_ON */
 
-    /* 再开回 wrap：缓存置脏后行高恢复（不是一次性状态）。 */
+    /* 再开回 wrap 并显式 resize：缓存置脏后长行恢复（不是一次性状态）。 */
     XTableView_setWordWrap(tv, true);
-    XQ_EQ_I64(XTableView_rowHeight(tv, 0), hWrap);
+    XTableView_resizeRowToContents(tv, 0);
+    XQ_EQ_I64(XTableView_rowHeight(tv, 0), hGrown);
 
     XClassDelete((XClass*)tv);
     XClassDelete((XClass*)model);
 }
 
-/* ==================== ③ 列宽变化 → 行高重算 ==================== */
+/* ==================== ③ 列宽变化不自动改行高，显式 resize 才重算 ==================== */
 
-/** @brief 列宽变窄后换行更多、行高随之增长（缓存按列宽失效）。 */
+/** @brief 列宽变化不改动已有覆写/缺省段高；显式 resize 后按新列宽换行重测。
+ *  @details [TABLEVIEW2] 旧用例断言「列宽变窄后 rowHeight 自动增长」，锁的是
+ *           已推翻的隐式测高；现拆成「查询不变 + 显式 resize 才增长」两段。
+ */
 XQ_TEST(XTableViewWrap, rowHeightFollowsColumnWidth)
 {
     XAbstractItemModel* model = NULL;
     XTableView* tv = xqw_makeTable(&model, 2, 160, true);
+    int hQuery;
     int hWide;
+    int hKept;
     int hNarrow;
     int hRow1;
     XQ_REQUIRE(tv != NULL && model != NULL);
 
+    /* 查询路径：未覆写行恒缺省段高，与列宽/内容无关。 */
+    hQuery = XTableView_rowHeight(tv, 0);
+    XQ_EQ_I64(hQuery, XQW_SINGLE_LINE_H);
+
+    /* 显式 resize（宽列）得长行；行 1 短文本未覆写仍是缺省。 */
+    XTableView_resizeRowToContents(tv, 0);
     hWide = XTableView_rowHeight(tv, 0);
     XQ_CHECK(hWide > XQW_SINGLE_LINE_H);
-    /* 行 1 只有短文本：自动测高保持在单行基线（不被行 0 的行高污染）。 */
     hRow1 = XTableView_rowHeight(tv, 1);
     XQ_EQ_I64(hRow1, XQW_SINGLE_LINE_H);
 
+    /* 列宽变窄：已有覆写不被列宽变化改写（Qt 语义，缓存置脏但查询不测）。 */
     XTableView_setColumnWidth(tv, 0, 60);
+    hKept = XTableView_rowHeight(tv, 0);
+    XQ_EQ_I64(hKept, hWide);
+
+    /* 再次显式 resize：按新列宽换行更多、行高增长。 */
+    XTableView_resizeRowToContents(tv, 0);
     hNarrow = XTableView_rowHeight(tv, 0);
     XQ_CHECK_MSG(hNarrow > hWide,
-                 "列宽 160→60 后换行应更多（hWide=%d, hNarrow=%d）",
+                 "列宽 160->60 再 resize 后换行应更多（hWide=%d, hNarrow=%d）",
                  hWide, hNarrow);
 
-    /* 列宽本身/行 1 不受 wrap 自动测高影响（表头高度/列宽契约）。 */
+    /* 列宽本身/行 1 不受影响（表头高度/列宽契约）。 */
     XQ_EQ_I64(XTableView_columnWidth(tv, 0), 60);
     XQ_EQ_I64(XTableView_rowHeight(tv, 1), XQW_SINGLE_LINE_H);
 
@@ -286,30 +336,32 @@ XQ_TEST(XTableViewWrap, rowHeightFollowsColumnWidth)
     XClassDelete((XClass*)model);
 }
 
-/* ==================== ④ 逐行覆写优先于自动测高 ==================== */
+/* ==================== ④ 逐行覆写优先于缺省段高 ==================== */
 
-/** @brief setRowHeight 的逐行覆写优先于 wordWrap 自动测高（Qt sectionSize 口径）。 */
+/** @brief setRowHeight 的逐行覆写优先于缺省段高，且不被列宽变化覆盖
+ *         （Qt sectionSize 口径）。 */
 XQ_TEST(XTableViewWrap, manualRowHeightWinsOverAuto)
 {
     XAbstractItemModel* model = NULL;
     XTableView* tv = xqw_makeTable(&model, 2, 80, true);
-    int autoH;
+    int defaultH;
     int manualH;
     int vhMin;
     XQ_REQUIRE(tv != NULL && model != NULL);
 
-    autoH = XTableView_rowHeight(tv, 0);
-    XQ_CHECK(autoH > XQW_SINGLE_LINE_H);
+    /* 未覆写行恒缺省段高（不再按内容自动测高）。 */
+    defaultH = XTableView_rowHeight(tv, 0);
+    XQ_EQ_I64(defaultH, XQW_SINGLE_LINE_H);
 
     vhMin = XHeaderView_minimumSectionSize(XTableView_verticalHeader(tv));
     manualH = vhMin + 9; /* 高于表头最小区间尺寸，保证真覆写（既有夹具口径）。 */
-    XQ_CHECK(manualH != autoH);
+    XQ_CHECK(manualH != defaultH);
     XTableView_setRowHeight(tv, 0, manualH);
     XQ_EQ_I64(XTableView_rowHeight(tv, 0), manualH);
     XQ_EQ_I64(XTableView_rowViewportPosition(tv, 1),
               XQW_HEADER_H + manualH);
 
-    /* 列宽再变窄（自动测高会更大）也不得覆盖逐行覆写。 */
+    /* 列宽再变窄也不得覆盖逐行覆写（查询路径不按内容重算）。 */
     XTableView_setColumnWidth(tv, 0, 60);
     XQ_EQ_I64(XTableView_rowHeight(tv, 0), manualH);
     XQ_EQ_I64(XTableView_rowViewportPosition(tv, 1),
@@ -319,40 +371,72 @@ XQ_TEST(XTableViewWrap, manualRowHeightWinsOverAuto)
     XClassDelete((XClass*)model);
 }
 
-/* ==================== ⑤ resizeRowsToContents 与自动口径一致 ==================== */
+/* ==================== ⑤ resizeRow(s)ToContents：表头 hint 取最大 + 恒写覆写 ==================== */
 
-/** @brief resizeRow(s)ToContents 写回的高 = 同条件下自动测高的高。 */
+/**
+ * @brief resizeRow(s)ToContents 写回的高 = qMax(内容高, 垂直表头 sectionSizeHint)，
+ *        且**恒写逐行覆写**（含短内容行）。
+ * @details [TABLEVIEW2] Qt qtableview.cpp:3316-3320 原文：
+ *          `resizeSection(row, qMax(sizeHintForRow(row),
+ *          verticalHeader->sectionSizeHint(row)))`。旧用例「写回高 = 自动测高高、
+ *          短行早退不写」锁的是两处已推翻的偏差：
+ *          ① 短文本行旧实现早退保留未覆写 ⇒ rowHeight 仍 24；Qt 由表头 hint
+ *             顶到 >= minimumSectionSize（本锁显式比对 sectionSizeHint）。
+ *          ② 长/短内容未覆写时 rowHeight 同为缺省段高（查询不测内容）。
+ */
 XQ_TEST(XTableViewWrap, resizeToContentsMatchesAuto)
 {
     XAbstractItemModel* model = NULL;
     XTableView* tv = xqw_makeTable(&model, 2, 80, true);
-    int autoH0;
-    int autoH1;
+    XHeaderView* vh;
+    int defaultH0;
+    int defaultH1;
+    int grown0;
+    int grown1;
+    int headerHint1;
     XQ_REQUIRE(tv != NULL && model != NULL);
+    vh = XTableView_verticalHeader(tv);
+    XQ_REQUIRE(vh != NULL);
 
-    autoH0 = XTableView_rowHeight(tv, 0);
-    autoH1 = XTableView_rowHeight(tv, 1);
-    XQ_CHECK(autoH0 > XQW_SINGLE_LINE_H);
-    XQ_EQ_I64(autoH1, XQW_SINGLE_LINE_H);
+    /* 补锁：短内容 / 长内容未覆写时同样行高（查询路径恒缺省段高）。 */
+    defaultH0 = XTableView_rowHeight(tv, 0);
+    defaultH1 = XTableView_rowHeight(tv, 1);
+    XQ_EQ_I64(defaultH0, XQW_SINGLE_LINE_H);
+    XQ_EQ_I64(defaultH1, XQW_SINGLE_LINE_H);
+    XQ_EQ_I64(defaultH0, defaultH1);
 
+    /* 长文本行：显式 resize 后按换行内容增长（覆写优先）。 */
     XTableView_resizeRowToContents(tv, 0);
-    XQ_EQ_I64(XTableView_rowHeight(tv, 0), autoH0);
-    XTableView_resizeRowsToContents(tv);
-    XQ_EQ_I64(XTableView_rowHeight(tv, 0), autoH0);
-    XQ_EQ_I64(XTableView_rowHeight(tv, 1), autoH1);
+    grown0 = XTableView_rowHeight(tv, 0);
+    XQ_CHECK_MSG(grown0 > XQW_SINGLE_LINE_H,
+                 "长文本行显式 resize 后应增长（h=%d）", grown0);
 
-    /* 逐行覆写已在（resize 写覆写表）：关 wrap 不改变这些行高——
-     * 与 Qt 探针「setWordWrap(false) 后行高仍 73，需 resizeRowsToContents
-     * 才回落」同口径（逐行覆写优先的必然结果）。 */
+    /* 短文本行：内容只有单行，Qt 仍由表头 sectionSizeHint 顶到下限，且
+     * 恒写覆写。旧行为早退不写 ⇒ rowHeight 仍 24，与本断言相杀。 */
+    XTableView_resizeRowToContents(tv, 1);
+    headerHint1 = XHeaderView_sectionSizeHint(vh, 1);
+    XQ_REQUIRE(headerHint1 > 0);
+    grown1 = XTableView_rowHeight(tv, 1);
+    XQ_EQ_I64(grown1, headerHint1);
+    XQ_CHECK_MSG(grown1 < grown0,
+                 "短文本行高(%d) 应小于长文本行高(%d)", grown1, grown0);
+
+    /* resizeRowsToContents 逐行同口径，重复调用稳定（覆写已固化）。 */
+    XTableView_resizeRowsToContents(tv);
+    XQ_EQ_I64(XTableView_rowHeight(tv, 0), grown0);
+    XQ_EQ_I64(XTableView_rowHeight(tv, 1), grown1);
+
+    /* 逐行覆写已在：关 wrap 不改变行高（Qt 探针同口径：关 wrap 后仍 73，
+     * 需 resizeRowsToContents 才回落；覆写存在的必然结果）。 */
     XTableView_setWordWrap(tv, false);
-    XQ_EQ_I64(XTableView_rowHeight(tv, 0), autoH0);
-    XQ_EQ_I64(XTableView_rowHeight(tv, 1), autoH1);
+    XQ_EQ_I64(XTableView_rowHeight(tv, 0), grown0);
+    XQ_EQ_I64(XTableView_rowHeight(tv, 1), grown1);
 
     XClassDelete((XClass*)tv);
     XClassDelete((XClass*)model);
 }
 
-/* ==================== ⑥ 测高缓存：绘制不重复问委托 ==================== */
+/* ==================== ⑥ 测高缓存：重复显式 resize 不重复问委托 ==================== */
 
 /** @brief 只覆写 SizeHint 的探针委托（统计自动测高的咨询次数）。 */
 XCLASS_DEFINE_BEGING(XQWrapHintDelegate)
@@ -394,7 +478,11 @@ static XVtable* XQWrapHintDelegate_class_init(void)
     return XVTABLE_DEFAULT;
 }
 
-/** @brief 自动测高按行缓存：第二次绘制不复测；列宽变化才失效重测。 */
+/** @brief 显式测高按行缓存：重复 resizeRowToContents 不复测；列宽变化才失效
+ *         重测；wrap=false 的显式 resize 仍问委托（Qt sizeHintForRow 与 wrap 无关）。
+ *  @details [TABLEVIEW2] 旧用例靠「绘制经 rowHeight 隐式测高」驱动咨询次数，
+ *           查询路径现不测内容、绘制不再问委托，故改由显式 resize 驱动。
+ *           Qt heightHintForIndex 同源：option 带 WrapText + 宽度 = 列宽。 */
 XQ_TEST(XTableViewWrap, autoHeightCacheSkipsRemeasure)
 {
     XAbstractItemModel* model = NULL;
@@ -413,52 +501,37 @@ XQ_TEST(XTableViewWrap, autoHeightCacheSkipsRemeasure)
     g_xqwHintCalls = 0;
     XAbstractItemView_setItemDelegate(&tv->m_base, &probe.m_base);
 
+    /* 首次显式 resize：按行问委托 SizeHint。 */
     g_xqwHintCalls = 0;
-    {
-        XImage* shot = XWidget_grab((XWidget*)tv);
-        XQ_REQUIRE(shot != NULL);
-        XClassDelete((XClass*)shot);
-    }
+    XTableView_resizeRowToContents(tv, 0);
     callsFirst = g_xqwHintCalls;
-    XQ_CHECK_MSG(callsFirst > 0, "首次绘制应按行问委托 SizeHint（calls=%d）",
+    XQ_CHECK_MSG(callsFirst > 0, "首次 resize 应按行问委托 SizeHint（calls=%d）",
                  callsFirst);
-    /* Qt heightHintForIndex 同源：option 带 WrapText + 宽度 = 列宽。 */
     XQ_CHECK_MSG(g_xqwHintSawWrap,
                  "测高委托 sizeHint 的 option 未带 WrapText 特征位");
     XQ_EQ_I64(g_xqwHintWidth, XTableView_columnWidth(tv, 0));
 
-    /* 同一几何/文本再画一次：缓存命中，不得再问委托（任务书性能条款）。 */
+    /* 同一几何/文本再次 resize：缓存命中，不得再问委托（性能条款）。 */
     g_xqwHintCalls = 0;
-    {
-        XImage* shot = XWidget_grab((XWidget*)tv);
-        XQ_REQUIRE(shot != NULL);
-        XClassDelete((XClass*)shot);
-    }
+    XTableView_resizeRowToContents(tv, 0);
     callsSecond = g_xqwHintCalls;
     XQ_EQ_I64(callsSecond, 0);
 
     /* 列宽变化 ⇒ 生成号变化 ⇒ 必须重测。 */
     XTableView_setColumnWidth(tv, 0, 60);
     g_xqwHintCalls = 0;
-    {
-        XImage* shot = XWidget_grab((XWidget*)tv);
-        XQ_REQUIRE(shot != NULL);
-        XClassDelete((XClass*)shot);
-    }
+    XTableView_resizeRowToContents(tv, 0);
     callsAfterWidth = g_xqwHintCalls;
     XQ_CHECK_MSG(callsAfterWidth > 0,
                  "列宽变化后应失效重测（calls=%d）", callsAfterWidth);
 
-    /* wrap=false ⇒ 自动测高整条路径旁路，不再问 SizeHint。 */
+    /* wrap=false 的显式 resize 仍按 Qt sizeHintForRow 问委托（与 wrap 无关）。 */
     XTableView_setWordWrap(tv, false);
     g_xqwHintCalls = 0;
-    {
-        XImage* shot = XWidget_grab((XWidget*)tv);
-        XQ_REQUIRE(shot != NULL);
-        XClassDelete((XClass*)shot);
-    }
+    XTableView_resizeRowToContents(tv, 0);
     callsWrapOff = g_xqwHintCalls;
-    XQ_EQ_I64(callsWrapOff, 0);
+    XQ_CHECK_MSG(callsWrapOff > 0,
+                 "wrap=false 的显式 resize 仍应问委托（calls=%d）", callsWrapOff);
 
     XAbstractItemView_setItemDelegate(&tv->m_base, NULL);
     XClassDeinit((XClass*)&probe);
@@ -474,7 +547,7 @@ XQ_TEST(XTableViewWrap, autoHeightCacheSkipsRemeasure)
  * 反证（复核）：旧实现先 base=max(单行/勾选/装饰/SizeHint)、再
  * return base + 2×VMARGIN + (行数−1)×lineH ⇒ 委托 hint=91 + 5 行长文本
  * 被算成 91+4+4×24=191；正确口径 = max(换行文本总高+边距, hint)=124。
- * 本用例同时锁自动测高与 resizeRowToContents 两条路径。
+ * [TABLEVIEW2] 现只锁显式 resizeRowToContents 一条路径（查询路径不测内容）。
  */
 XQ_TEST(XTableViewWrap, rowHeightTakesMaxOfTextAndHint)
 {
@@ -483,8 +556,10 @@ XQ_TEST(XTableViewWrap, rowHeightTakesMaxOfTextAndHint)
     XQWrapHintDelegate probe;
     XFont font;
     XStyleOptionViewItem opt;
+    int defaultH;
     int textH;
     int expected;
+    int headerHint;
     int h;
 
     XQ_REQUIRE(tv != NULL && model != NULL);
@@ -511,10 +586,19 @@ XQ_TEST(XTableViewWrap, rowHeightTakesMaxOfTextAndHint)
         &font);
     XQ_CHECK_MSG(textH > XQW_SINGLE_LINE_H,
                  "前提：长文本应换行（textH=%d）", textH);
-    /* 换行文本贡献 = 布局总高 + 2×VMARGIN(2)；行高 = max(该值, hint)。 */
+    /* 换行文本贡献 = 布局总高 + 2×VMARGIN(2)；行高 = max(该值, hint,
+     * 表头 sectionSizeHint)，三者互不叠加。 */
     expected = textH > XQW_SINGLE_LINE_H ? textH + 4 : XQW_SINGLE_LINE_H;
     if (expected < 91) expected = 91;
+    headerHint = XHeaderView_sectionSizeHint(XTableView_verticalHeader(tv), 0);
+    if (expected < headerHint) expected = headerHint;
 
+    /* 查询路径不测内容：未覆写行恒缺省段高（不再等于 expected）。 */
+    defaultH = XTableView_rowHeight(tv, 0);
+    XQ_EQ_I64(defaultH, XQW_SINGLE_LINE_H);
+
+    /* 显式 resize 才写覆写，行高取三者最大不叠加。 */
+    XTableView_resizeRowToContents(tv, 0);
     h = XTableView_rowHeight(tv, 0);
     XQ_EQ_I64(h, expected);
     XQ_CHECK_MSG(h < textH + 91,
@@ -533,6 +617,7 @@ XQ_TEST(XTableViewWrap, rowHeightTakesMaxOfTextAndHint)
         XQ_REQUIRE(!XImage_isNull(&deco));
         XAbstractItemView_setItemDecoration(&tv->m_base, 0, 0, &deco);
         XAbstractItemView_setItemCheckState(&tv->m_base, 0, 0, -1);
+        XTableView_resizeRowToContents(tv, 0);
         h = XTableView_rowHeight(tv, 0);
         XQ_EQ_I64(h, 400);
         XQ_CHECK_MSG(h < 400 + textH,
@@ -541,10 +626,6 @@ XQ_TEST(XTableViewWrap, rowHeightTakesMaxOfTextAndHint)
         XAbstractItemView_setItemDecoration(&tv->m_base, 0, 0, NULL);
         XClassDeinit((XClass*)&deco);
     }
-
-    /* 显式 resize 同口径（同一测高入口），不得再叠一份 hint。 */
-    XTableView_resizeRowToContents(tv, 0);
-    XQ_EQ_I64(XTableView_rowHeight(tv, 0), expected);
 
     XClassDeinit((XClass*)&font);
     XAbstractItemView_setItemDelegate(&tv->m_base, NULL);
@@ -558,8 +639,8 @@ XQ_TEST(XTableViewWrap, rowHeightTakesMaxOfTextAndHint)
 /**
  * @brief wordWrap=false 时 resizeRowToContents 仍按 Qt sizeHintForRow 询问
  *        委托（Qt qtableview.cpp:2408/3315-3320 无条件走 sizeHintForRow，
- *        与 wordWrap 无关）；只有**隐式** rowHeight 自动测高在 wrap=false
- *        时旁路。
+ *        与 wordWrap 无关）；rowHeight 查询路径恒缺省段高、从不问委托。
+ *        [TABLEVIEW2] 显式 resize 结果另与垂直表头 sectionSizeHint 取最大。
  */
 XQ_TEST(XTableViewWrap, wrapOffResizeHonorsDelegateHint)
 {
@@ -576,15 +657,21 @@ XQ_TEST(XTableViewWrap, wrapOffResizeHonorsDelegateHint)
     XAbstractItemView_setItemDelegate(&tv->m_base, &probe.m_base);
     XTableView_setWordWrap(tv, false);
 
-    /* 隐式查询：wrap 关 ⇒ 自动测高旁路，不回委托。 */
+    /* 查询路径恒缺省段高（wrap 无关、不回委托）。 */
     XQ_EQ_I64(XTableView_rowHeight(tv, 0), XQW_SINGLE_LINE_H);
     XQ_EQ_I64(g_xqwHintCalls, 0);
 
-    /* 显式 resize：仍询问委托并采用 SizeHint 高（91 > 单行 24）。 */
+    /* 显式 resize：仍询问委托并采用 SizeHint 高（91 > 单行 24），
+     * 且与垂直表头 sectionSizeHint 取最大（TABLEVIEW2 新口径）。 */
     XTableView_resizeRowToContents(tv, 0);
     XQ_CHECK_MSG(g_xqwHintCalls > 0,
                  "wrap=false 的 resizeRowToContents 未询问委托 SizeHint");
-    XQ_EQ_I64(XTableView_rowHeight(tv, 0), 91);
+    {
+        int headerHint = XHeaderView_sectionSizeHint(
+            XTableView_verticalHeader(tv), 0);
+        int want = 91 > headerHint ? 91 : headerHint;
+        XQ_EQ_I64(XTableView_rowHeight(tv, 0), want);
+    }
 
     XAbstractItemView_setItemDelegate(&tv->m_base, NULL);
     XClassDeinit((XClass*)&probe);

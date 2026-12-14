@@ -249,7 +249,7 @@ static void btnTestLinkInit(XBtnTestLink* obj)
     if (!obj) return;
     XIoLink_init(&obj->m_base);
     XClassGetVtable(obj) = XBtnTestLink_class_init();
-    memset(&obj->m_lastRaw, 0, sizeof(XBtnTestLink) - sizeof(XIoLink));
+    XMemset(&obj->m_lastRaw, 0, sizeof(XBtnTestLink) - sizeof(XIoLink));
 }
 
 /* ==================== 夹具 ==================== */
@@ -266,7 +266,7 @@ typedef struct ButtonFixture {
 static void buttonFixtureInit(ButtonFixture* fx)
 {
     int e;
-    memset(fx, 0, sizeof(*fx));
+    XMemset(fx, 0, sizeof(*fx));
     fx->m_group = XIoChannelGroup_create();
     fx->m_link = (XBtnTestLink*)XMemory_malloc(sizeof(XBtnTestLink),
                                                XCLASS_DEFAULT_MEMORY_TYPE);

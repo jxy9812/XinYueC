@@ -481,7 +481,7 @@ static XSqliteResult* XSqliteResult_create_ex(XMemoryType memory, const XSqlDriv
 {
     XSqliteResult* result = (XSqliteResult*)XMemory_malloc(sizeof(XSqliteResult), memory);
     if (!result) return NULL;
-    memset(result, 0, sizeof(*result));
+    XMemset(result, 0, sizeof(*result));
     XSqlResult_init(&result->m_parent, driver);
     XClassSetVtable(result, XSqliteResult);
     Set_Class_Memory(result, memory); Set_Class_IsHeap(result, true);
@@ -508,7 +508,7 @@ static void VXSqliteResult_copy(XSqliteResult* dest, const XSqliteResult* src)
     if (!dest || !src || dest == src) return;
     if (XClassIsVtableNull(dest)) {
         /* 未 init 的目标兜底完整初始化：派生成员在 XSqlResult_init 范围之外，必须先清零 */
-        memset(dest, 0, sizeof(*dest));
+        XMemset(dest, 0, sizeof(*dest));
         XSqlResult_init(&dest->m_parent, src->m_parent.m_driver);
         XClassSetVtable(dest, XSqliteResult);
     }
@@ -556,7 +556,7 @@ static void VXSqliteResult_move(XSqliteResult* dest, XSqliteResult* src)
     if (!dest || !src || dest == src) return;
     if (XClassIsVtableNull(dest)) {
         /* 未 init 的目标兜底完整初始化：派生成员在 XSqlResult_init 范围之外，必须先清零 */
-        memset(dest, 0, sizeof(*dest));
+        XMemset(dest, 0, sizeof(*dest));
         XSqlResult_init(&dest->m_parent, src->m_parent.m_driver);
         XClassSetVtable(dest, XSqliteResult);
     }
@@ -983,7 +983,7 @@ XSqlDriver* XSqliteDriver_create_ex(XMemoryType memory)
 {
     XSqliteDriver* driver = (XSqliteDriver*)XMemory_malloc(sizeof(XSqliteDriver), memory);
     if (!driver) return NULL;
-    memset(driver, 0, sizeof(*driver));
+    XMemset(driver, 0, sizeof(*driver));
     XSqlDriver_init(&driver->m_parent, XSqlDriverType_Sqlite, XSqlDbmsType_Sqlite);
     XClassSetVtable(driver, XSqliteDriver);
     Set_Class_Memory(driver, memory); Set_Class_IsHeap(driver, true);

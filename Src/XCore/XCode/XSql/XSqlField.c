@@ -5,6 +5,7 @@
 #if XSQL_ON
 
 #include "XSqlField.h"
+#include "XMemory.h"
 
 #include <string.h>
 
@@ -25,7 +26,7 @@ XVtable* XSqlField_class_init(void)
 void XSqlField_init(XSqlField* field)
 {
     if (!field) return;
-    memset(((unsigned char*)field) + sizeof(XClass), 0, sizeof(*field) - sizeof(XClass));
+    XMemset(((unsigned char*)field) + sizeof(XClass), 0, sizeof(*field) - sizeof(XClass));
     XClass_init((XClass*)field);
     XClassSetVtable(field, XSqlField);
     XVariant_init(&field->m_value, NULL, 0, XVariantType_NULL);

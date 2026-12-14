@@ -289,7 +289,7 @@ XVtable* XNetworkRequestFactory_class_init(void)
 void XNetworkRequestFactory_init(XNetworkRequestFactory* self)
 {
     if (!self) return;
-    memset(self, 0, sizeof(*self));
+    XMemset(self, 0, sizeof(*self));
     XClass_init((XClass*)self);
     XClassSetVtable(self, XNetworkRequestFactory);
     self->m_commonHeaders = XHttpHeaders_create();

@@ -23,9 +23,6 @@
 #include <stdio.h>
 #include "XObject_Protected.h"
 #include <stdarg.h> /* demo_log：va_list 转发 vprintf（诊断行立即落盘）。 */
-#if defined(__GLIBC__) /* mallopt(内存驻留治理)——glibc 专有, MSVC 无此 API。 */
-#include <malloc.h>
-#endif
 #include <stdlib.h>
 #include <stdint.h>
 #include <string.h>
@@ -501,7 +498,7 @@ static void demo_applyWindowIcon(XWidget* win)
     XPainter_deinit(&painter);
     XPixmap_fromImage(&img, 0, &pm);
     XClassDeinit(&img);
-    memset(&icon, 0, sizeof(icon));
+    XMemset(&icon, 0, sizeof(icon));
     XIcon_init(&icon);
     XIcon_init_pixmap(&icon, &pm);
     XWidget_setWindowIcon(win, &icon);
@@ -1707,7 +1704,7 @@ static bool demo_copyStaticTile(const XImage* scene, XImage* tile,
               (size_t)targetX * 4u;
     rowBytes = (size_t)tileRect->width * 4u;
     for (row = 0; row < tileRect->height; ++row) {
-        memcpy(target + (size_t)row * (size_t)XImage_bytesPerLine(tile),
+        XMemcpy(target + (size_t)row * (size_t)XImage_bytesPerLine(tile),
                source + (size_t)(tileRect->y + row) *
                             (size_t)XImage_bytesPerLine(scene) +
                             (size_t)tileRect->x * 4u,
@@ -6306,7 +6303,7 @@ static DemoWin* DemoWin_create(void)
     DemoWin* self = (DemoWin*)XMemory_malloc(
         sizeof(DemoWin), XCLASS_DEFAULT_MEMORY_TYPE);
     if (!self) return NULL;
-    memset(self, 0, sizeof(DemoWin));
+    XMemset(self, 0, sizeof(DemoWin));
     XWidget_init(&self->m_base, NULL, 0);
     XClassSetVtable(self, DemoWin);
     Set_Class_Memory(self, XCLASS_DEFAULT_MEMORY_TYPE);
@@ -7176,8 +7173,14 @@ static DemoWin* DemoWin_create(void)
         XLabel* m1 = XLabel_create((XWidget*)&self->m_mdiArea, 0);
         XLabel_setText_2(m0, "文档 1");
         XLabel_setText_2(m1, "文档 2");
-        XMdiArea_addSubWindow(&self->m_mdiArea, (XWidget*)m0);
-        XMdiArea_addSubWindow(&self->m_mdiArea, (XWidget*)m1);
+        /* 对标 Qt 惯例 addSubWindow(widget)->show()：addSubWindow 只
+         * 摆位不 show 不激活（qmdiarea.cpp:1944-1977），子窗外壳必须
+         * 显式 show；激活随区域 showEvent 推迟（qmdiarea.cpp:2399-2401，
+         * 本区域在下方 XWidget_show 处触发）。 */
+        XWidget_show((XWidget*)XMdiArea_addSubWindow(&self->m_mdiArea,
+                                                     (XWidget*)m0));
+        XWidget_show((XWidget*)XMdiArea_addSubWindow(&self->m_mdiArea,
+                                                     (XWidget*)m1));
         XWidget_show((XWidget*)m0);
         XWidget_show((XWidget*)m1);
     }
@@ -7857,17 +7860,14 @@ int xgui_demo_main(int argc, char* argv[])
      * _IONBF 全无缓冲：每个 XPrintf 即写即达，harness 探针行不再依赖
      * flush 运气（本行即 2165 注释所述问题的最终收口）。 */
     setvbuf(stdout, NULL, _IONBF, 1024);
-#if defined(__linux__) || defined(__GLIBC__) || defined(__BIONIC__)
     /* 【内存驻留治理 2026-10-06】glibc 阈值调优: 换页/拖动/编码每步 churn
      * 1-3MB 分配释放(静态场景重建+tile 差带+镜像编码), 缺省阈值下 glibc
      * 把释放块滞留主堆不还系统——A33(56MB 无 swap)实测导航点击 RSS
      * +125MB 不回落直至 OOM(用户实测吃满)。mmap 阈值 128KB=大块走
-     * mmap/munmap 即时归还; trim 阈值同步收紧。仅影响本进程。 */
-#if defined(__GLIBC__)
-    mallopt(M_TRIM_THRESHOLD, 128 * 1024);
-    mallopt(M_MMAP_THRESHOLD, 128 * 1024);
-#endif
-#endif /* __linux__ || __GLIBC__ || __BIONIC__ */
+     * mmap/munmap 即时归还; trim 阈值同步收紧。仅影响本进程。
+     * [2026-12-13] 平台专有 mallopt 已收口到 XMemory 适配层，测试壳不再
+     * 直接 include <malloc.h>/调用 libc 分配器控制 API。 */
+    XMemory_systemConfigureArena(128 * 1024, 128 * 1024);
     {
         /* 虚拟键盘面板开关(联调口; XPWN_VK=none/0 关——远程注入聚焦编辑框
          * 时面板会遮挡页面, 对齐平台层 XPWN_IME 环境约定纪律)。 */
@@ -7951,8 +7951,8 @@ int xgui_demo_main(int argc, char* argv[])
     orientOpt = -1;   /* 默认不切方向。 */
     switchPageOpt = -1; /* 默认不延迟切页。 */
     switchPageMs = 3000; /* 默认延迟 3s（给首帧/自动连接留时间）。 */
-    memset(&remoteCli, 0, sizeof(remoteCli)); /* --remote-* 全默认。 */
-    memset(&remoteClientCli, 0, sizeof(remoteClientCli)); /* --remote-client 族全默认。 */
+    XMemset(&remoteCli, 0, sizeof(remoteCli)); /* --remote-* 全默认。 */
+    XMemset(&remoteClientCli, 0, sizeof(remoteClientCli)); /* --remote-client 族全默认。 */
     for (argi = 1; argi < argc; ++argi) {
         if (strcmp(argv[argi], "--benchmark") == 0 && argi + 1 < argc) {
             benchmarkSeconds = atoi(argv[++argi]);
@@ -8300,7 +8300,7 @@ int xgui_demo_main(int argc, char* argv[])
                 }
                 {
                     XDeviceWiFiConnectionInfo conn;
-                    memset(&conn, 0, sizeof(conn));
+                    XMemset(&conn, 0, sizeof(conn));
                     if (XDeviceWiFi_queryConnection(probeWifiFd, "wlan0",
                                                     &conn)) {
                         snprintf(msg, sizeof(msg),

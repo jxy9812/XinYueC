@@ -19,6 +19,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include "XMemory.h"
 
 #define FTP_TEST_HOST   "127.0.0.1"
 #define FTP_TEST_PORT   2121
@@ -129,7 +130,7 @@ static void on_rawCommandReply(XObject* receiver, XVarList* args)
     if (text) {
         size_t n = strlen(text);
         if (n >= sizeof(s_last_raw_text)) n = sizeof(s_last_raw_text) - 1;
-        memcpy(s_last_raw_text, text, n);
+        XMemcpy(s_last_raw_text, text, n);
         s_last_raw_text[n] = '\0';
     } else {
         s_last_raw_text[0] = '\0';
@@ -275,9 +276,9 @@ static bool verify_public_api_contract(void)
     }
 
     XFtp* signalFtp = XFtp_create();
-    memset(&s_signal_probe, 0, sizeof(s_signal_probe));
+    XMemset(&s_signal_probe, 0, sizeof(s_signal_probe));
     XFileInfo info;
-    memset(&info, 0, sizeof(info));
+    XMemset(&info, 0, sizeof(info));
     ok = ok && signalFtp;
     if (signalFtp) {
         ok = ok && XObject_connect((XObject*)signalFtp, XSignal(XFtp_stateChanged_signal),
@@ -572,7 +573,7 @@ static bool t_resume(XFtp* ftp)
             int64_t gotsz = XByteArray_size_base(content);
             int64_t expect = sz - offset;  /* 38 */
             ok = (gotsz == expect) &&
-                 (memcmp(XByteArray_data(content), data + offset, (size_t)expect) == 0);
+                 (XMemcmp(XByteArray_data(content), data + offset, (size_t)expect) == 0);
             XPrintf("    [断点续传 offset=%lld: 期望 %lld 字节，实得 %lld 字节，内容%s]\n",
                 (long long)offset, (long long)expect, (long long)gotsz,
                 ok ? "正确" : "错误");
@@ -623,7 +624,7 @@ static bool download_verify(XFtp* ftp, const char* remote,
         if (c) {
             int64_t gotsz = XByteArray_size_base(c);
             ok = (gotsz == expectLen) &&
-                 (memcmp(XByteArray_data(c), expect, (size_t)expectLen) == 0);
+                 (XMemcmp(XByteArray_data(c), expect, (size_t)expectLen) == 0);
             XClassDelete(c);
         }
         XIODevice_close_base((XIODevice*)rf);
@@ -701,19 +702,19 @@ static bool t_port_active(XFtp* ftp)
 static bool t_large_file(XFtp* ftp)
 {
     const int64_t N = 256 * 1024;  /* 256KB */
-    char* buf = (char*)malloc((size_t)N);
+    char* buf = (char*)XMalloc_System((size_t)N);
     if (!buf) return false;
     for (int64_t i = 0; i < N; i++) buf[i] = (char)((i * 31 + 7) & 0xFF);
 
     int id = XFtp_put(ftp, "xftp_large.bin", buf, N);
     bool putOk = (id >= 0) && wait_cmd(15000, id);
-    if (!putOk) { free(buf); return false; }
+    if (!putOk) { XFree_System(buf); return false; }
 
     bool getOk = download_verify(ftp, "xftp_large.bin", buf, N);
     XPrintf("    [大文件 %lld KB: PUT=%s, GET 校验=%s]\n",
         (long long)(N / 1024), putOk ? "OK" : "失败", getOk ? "OK" : "失败");
 
-    free(buf);
+    XFree_System(buf);
     id = XFtp_remove(ftp, "xftp_large.bin");
     if (id >= 0) wait_cmd(2000, id);
     return getOk;
@@ -724,11 +725,11 @@ static bool t_abor(XFtp* ftp)
 {
     /* 准备一个稍大的文件，让传输有窗口被中断 */
     const int64_t N = 64 * 1024;
-    char* buf = (char*)malloc((size_t)N);
+    char* buf = (char*)XMalloc_System((size_t)N);
     if (!buf) return false;
-    memset(buf, 0x5A, (size_t)N);
+    XMemset(buf, 0x5A, (size_t)N);
     int id = XFtp_put(ftp, "xftp_abor.bin", buf, N);
-    free(buf);
+    XFree_System(buf);
     if (id < 0 || !wait_cmd(8000, id)) return false;
 
     /* 发起 GET，立即中断传输 */

@@ -30,6 +30,7 @@
  *             不动（同类：框架 click() = 按下+抬起合成）。
  */
 #include <stdio.h>
+#include "XMemory.h"
 #include <string.h>
 
 #include "XGuiApplication.h"
@@ -471,7 +472,7 @@ int main(void)
      * 与 --no-login 生产路径同一装配函数（hsfUiMakeWin→hsf_win_create）：
      * 标题栏 + 分割条[导航|堆栈] + 黑色状态栏 + 18 页全建。 */
     printf("[A] 离线主窗装配\n");
-    memset(&opts, 0, sizeof(opts));
+    XMemset(&opts, 0, sizeof(opts));
     opts.noLogin = 1;
     opts.shotWidth = 1280;
     opts.shotHeight = 720;

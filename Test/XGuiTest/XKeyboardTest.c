@@ -488,7 +488,7 @@ static void xkb_pumpGuardTick(XVirtualKeyboard* kb)
 {
     XTimerEvent te;
     if (!kb || kb->m_guardTimer == XTIMER_INVALID_ID) return;
-    memset(&te, 0, sizeof(te));
+    XMemset(&te, 0, sizeof(te));
     XEvent_init(&te.m_base, XEVENT_TYPE_TIMER);
     te.timerId = kb->m_guardTimer;
     XObject_event_base((XObject*)kb, (XEvent*)&te);

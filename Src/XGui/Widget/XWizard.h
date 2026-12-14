@@ -585,7 +585,12 @@ typedef struct XWizard
                                    默认 AutoText==2）。 */
     bool m_hasCustomLayout;     /**< setButtonLayout 是否生效（对标
                                    QWizardPrivate::buttonsHaveCustomLayout）。 */
-    bool m_visited[XWIZARD_MAX_PAGES]; /**< 已访问标记（与 m_pages 同序）。 */
+    bool m_visited[XWIZARD_MAX_PAGES]; /**< 逐页访问缓存（与 m_pages 同序，
+                                     addPage/removePage/reset 同步维护）。
+                                     **不再是** hasVisitedPage/visitedIds 的
+                                     事实源——这两个公开查询改查 m_visitOrder
+                                     （顺序表能表达「back 把当前页移出」，
+                                     逐页 bool 不能；2026-12-11 第八波对齐）。 */
     /* [内存治理 2026-10-11] 窄整型：页数/索引/计数容量上限
        XWIZARD_MAX_PAGES=16 与字段表 32 条，均 ≤127，uint8_t 足够；
        currentIndex 有 -1 哨兵（XWizard.c:1112 无页面复位），用
@@ -604,6 +609,13 @@ typedef struct XWizard
     uint8_t m_fieldCount;       /**< 字段数。 */
     uint8_t m_style;            /**< 向导样式（XWizardStyle 0..3）。 */
     uint8_t m_historyCount;     /**< 历史栈深度（0..XWIZARD_MAX_PAGES）。 */
+    /* [2026-12-11 第八波 WIZARD 对齐] 访问顺序表：**尾部追加**，不改既有布局。
+     * 对标 QWizardPrivate::history（qwizard.cpp:553）：前进 append **新页 id**
+     * （:787）、back 弹末项（:773）、reset 清空（:697）、removePage 按四情形
+     * 维护（:2244-2266）。visitedIds/hasVisitedPage 的单一事实源。 */
+    int m_visitOrder[XWIZARD_MAX_PAGES]; /**< 访问顺序表（页 id，按访问先后；
+                                    含当前页为末项，对标 Qt history）。 */
+    uint8_t m_visitOrderCount;  /**< 访问顺序表有效长度（0..MAX_PAGES）。 */
 } XWizard;
 
 /** @brief XWizardclassinit（对标 Qt 同名接口）。
@@ -728,18 +740,25 @@ void XWizard_setStartId(XWizard* self, int id);
  */
 int XWizard_startId(const XWizard* self);
 /** @brief XWizardhasVisited页（对标 Qt 同名接口）。
+ * @details 查**访问顺序表** m_visitOrder 是否含该 id（对标
+ *          qwizard.cpp:2312 `history.contains(theid)`），不再读逐页
+ *          m_visited——back() 会把离开的当前页从表末弹出，故刚退回的
+ *          页判为未访问（qwizard.cpp:2305 的 "Pressing Back marks the
+ *          current page as 'unvisited' again"；2026-12-11 第八波对齐）。
  * @param self 目标控件指针。
  * @param id 稳定页 id（非页表下标；对标 QWizard::hasVisitedPage(int id)
- *           按页 id 查询，实现按 id 定位页表项读访问位）。
+ *           按页 id 在访问顺序表中查找）。
  * @return 条件成立返回 true，否则返回 false。
  */
 bool XWizard_hasVisitedPage(const XWizard* self, int id);
 /** @brief 汇总已访问页 id 列表（对标 QWizard::visitedIds）。
- * @details 输出**稳定页 id**（不是页表下标；页删除后 id 不左移，
- *          见 XWizard_addPage 注）；输出按页表顺序（id 单调分配故同
- *          id 升序）。outIds 为 NULL 或 maxCount <= 0 时为"计数查询"
- *          模式，仅返回已访问页总数；否则最多写入 maxCount 个 id 并
- *          返回实际写入个数。
+ * @details 输出**稳定页 id**（不是页表下标；多页删除后二者不同，
+ *          见 XWizard_addPage 注）；**按访问先后**输出（对标
+ *          qwizard.cpp:2323-2327 `return d->history`，不是 pageMap 键序）。
+ *          back() 弹末项后刚离开的页不再出现在列表中（qwizard.cpp:773）。
+ *          outIds 为 NULL 或 maxCount <= 0 时为"计数查询"模式，仅返回
+ *          已访问页总数；否则最多写入 maxCount 个 id 并返回实际写入个数。
+
  * @param self 目标向导指针；NULL 时返回 0。
  * @param outIds 调用方提供的 int 缓冲；可为 NULL（仅计数，不写入）。
  * @param maxCount 缓冲容量（个数）；outIds 为 NULL 时不生效。

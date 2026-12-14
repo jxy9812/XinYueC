@@ -255,6 +255,46 @@ XQ_TEST(XActionGroup, checkedActionCacheAndExclusive)
     XClassDelete((XClass*)group);
 }
 
+/** @brief 重复加入已选中成员仍刷新 checkedAction 缓存（审计 6118 行差距）。 */
+XQ_TEST(XActionGroup, repeatAddCheckedRefreshesCheckedActionCache)
+{
+    XActionGroup* group = XActionGroup_create(NULL);
+    XAction* a;
+    XAction* b;
+
+    XQ_REQUIRE(group != NULL);
+    a = XAction_create_ex(XCLASS_DEFAULT_MEMORY_TYPE, NULL, "甲");
+    b = XAction_create_ex(XCLASS_DEFAULT_MEMORY_TYPE, NULL, "乙");
+    XQ_REQUIRE(a != NULL && b != NULL);
+    XAction_setCheckable(a, true);
+    XAction_setCheckable(b, true);
+
+    /* 非互斥组：两成员可同时 checked（Qt 语义），缓存随最后一次选中变化。 */
+    XActionGroup_setExclusive(group, false);
+    XActionGroup_addAction(group, a);
+    XActionGroup_addAction(group, b);
+    XAction_setChecked(a, true);
+    XAction_setChecked(b, true);
+    XQ_CHECK(XAction_isChecked(a));
+    XQ_CHECK(XAction_isChecked(b));
+    /* 非互斥时 changed 路径不跟踪缓存（Qt 策略闸，见上节 205-211）。 */
+    XQ_CHECK(XActionGroup_checkedAction(group) == NULL);
+
+    /* 关键：重复加入**已选中**的 a。Qt addAction 的
+       `if (a->isChecked()) d->current = a;`（qactiongroup.cpp:138-139）
+       位于 `if (!d->actions.contains(a))` 门（:129）之外 -> 无条件把缓存
+       刷成 a。旧实现把缓存块放在 indexOf<0 门内，重复加入会跳过 -> 仍
+       是 NULL，本断言红。 */
+    XQ_CHECK(XActionGroup_addAction(group, a) == a);
+    XQ_CHECK(XActionGroup_checkedAction(group) == a);
+    /* 重复加入不新增成员。 */
+    XQ_EQ_I64(xag_count(group), 2);
+
+    XClassDelete((XClass*)a);
+    XClassDelete((XClass*)b);
+    XClassDelete((XClass*)group);
+}
+
 /* ==================== ③ 组启用裁决：显式启用位（qaction.cpp:940-951） ==================== */
 
 static int g_xagMemberTriggered;
@@ -424,8 +464,12 @@ XQ_TEST(XActionGroup, groupBackPointerAndRemoveKeepsEnabled)
     XQ_CHECK(XAction_actionGroup(borrowed) == NULL);
     XQ_CHECK(XAction_isEnabled(borrowed));
 
-    /* 组析构（QPointer 语义，qaction_p.h:55/77）：组禁用期间经由组强制
-       禁用的 late，组删除后回指清空并静默恢复启用态；动作对象仍可用。 */
+    /* 组析构对标 Qt 6.8 `QActionGroup::~QActionGroup() = default`
+       （qactiongroup.cpp:114）：只由 QPointer（qaction_p.h:55）清回指，
+       **不重算成员启用态**。组禁用期间经由组强制禁用的 late，组删除后
+       回指清空但**仍保持禁用**；动作对象仍可用。
+       旧实现在 detachGroupQuiet 里按「无组」重算 enabled=true ⇒ 本断言
+       变红（审计 6117 行差距的回归锁）。 */
     XActionGroup_setEnabled(group, false);
     XQ_CHECK(!XAction_isEnabled(late));
     XClassDelete((XClass*)group);
@@ -434,7 +478,7 @@ XQ_TEST(XActionGroup, groupBackPointerAndRemoveKeepsEnabled)
     XQ_CHECK(XAction_actionGroup(late) == NULL);
     XQ_CHECK(XAction_isEnabled(borrowed));
     XQ_CHECK(!XAction_isEnabled(explicitOff));
-    XQ_CHECK(XAction_isEnabled(late));
+    XQ_CHECK(!XAction_isEnabled(late));
 
     XClassDelete((XClass*)borrowed);
     XClassDelete((XClass*)explicitOff);

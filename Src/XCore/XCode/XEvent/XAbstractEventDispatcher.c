@@ -147,7 +147,7 @@ static XConsoleShell* create_shell(MainConsoleTransport* transport)
 {
     XConsoleShellIo io;
     XConsoleShell* shell;
-    memset(&io, 0, sizeof(io));
+    XMemset(&io, 0, sizeof(io));
 #if XCONSOLE_SHELL_CONSOLE_ON
     io.read = console_read;
     io.write = console_write;
@@ -928,7 +928,7 @@ static void VXAbstractEventDispatcher_registerTimer(XAbstractEventDispatcher* di
         XFd_free(timerId);
         return;
     }
-    memset(timerInfo, 0, sizeof(XAbstractEventDispatcher_TimerInfo));
+    XMemset(timerInfo, 0, sizeof(XAbstractEventDispatcher_TimerInfo));
     timerInfo->timerId = timerId;
     timerInfo->interval = intervalNs;
     timerInfo->timerType = timerType;

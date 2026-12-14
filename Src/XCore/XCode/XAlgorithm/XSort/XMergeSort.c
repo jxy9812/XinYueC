@@ -94,7 +94,7 @@ void XMergeSort(void* LParray, const size_t nSize, const size_t TypeSize, XCompa
 				begtmp += TypeSize;//指向tmp数组的下一个元素
 			}
 		}
-		memcpy(LParray, temp, nSize * TypeSize);//将临时数组保存的数据考回原数组
+		XMemcpy(LParray, temp, nSize * TypeSize);//将临时数组保存的数据考回原数组
 		//memset(tmp, 0, n * size);
 		gap *= 2;
 	}

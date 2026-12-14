@@ -1,5 +1,6 @@
 ﻿#include "XFileDevice.h"
 #include "XDeviceFile.h"
+#include "XMemory.h"
 #include "XIODevice_Protected.h"  /* XIODevice_setFd */
 #include "XIODevicePrivate.h"   /* XIODevicePrivate_getOrCreateReadBuffer */
 #include "XRingBuffer.h"        /* XRingBuffer_available */
@@ -29,7 +30,7 @@ static bool xfiledevice_getFileStat(XFd fd, XFileStat* stat)
     XVarList* output;
     bool ok;
     if (!stat) return false;
-    memset(&result, 0, sizeof(result));
+    XMemset(&result, 0, sizeof(result));
     output = XVarList_Create(XVar(XFileStat, result));
     if (!output) return false;
     ok = XDevice_control(fd, XDeviceFileCommand_GetFileStat, NULL, output);
@@ -707,7 +708,7 @@ bool XFileDevice_setFileTime(XFileDevice* device, const XDateTime* newDate, XFil
     if (!fileName) return false;
     int openErr = 0;
     XDeviceOpenOptions options;
-    memset(&options, 0, sizeof(options));
+    XMemset(&options, 0, sizeof(options));
     options.m_openMode = XDeviceFile_WriteOnly;
     options.m_target = fileName;
     XFd tempFd = XDevice_open(XDeviceType_File, &options, &openErr);

@@ -38,6 +38,7 @@
  * @author     XinYueC 团队
  ******************************************************************************/
 #include "XNetwork_config.h"
+#include "XMemory.h"
 
 #if XDEVICE_ON && XDEVICE_WIFI_ON
 
@@ -159,7 +160,7 @@ bool XDeviceWiFi_platformEnumAdapters(XVector** outAdapters)
         *outAdapters = NULL;
         return false;
     }
-    memset(info, 0, sizeof(*info));
+    XMemset(info, 0, sizeof(*info));
     info->id = XString_create_utf8(XDEVWIFI_ANDROID_ADAPTER_ID);
     info->name = XString_create_utf8("Wi-Fi");
     info->description = XString_create_utf8("Android WifiManager");
@@ -216,7 +217,7 @@ bool XDeviceWiFi_platformTakeScanResults(const char* adapterId,
         XDeviceWiFiNetworkInfo* info =
             (XDeviceWiFiNetworkInfo*)XMalloc_System(sizeof(*info));
         if (!info) break;
-        memset(info, 0, sizeof(*info));
+        XMemset(info, 0, sizeof(*info));
         if (items[i].ssid[0])
             info->ssid = XString_create_utf8(items[i].ssid);
         if (items[i].bssid[0])
@@ -295,7 +296,7 @@ bool XDeviceWiFi_platformQueryConnection(const char* adapterId,
     if (!outInfo || !g_xdevWifiAndroid.open ||
         !xdevwifi_android_adapterMatch(adapterId))
         return false;
-    memset(outInfo, 0, sizeof(*outInfo));
+    XMemset(outInfo, 0, sizeof(*outInfo));
     outInfo->signalStrength = -1;
     outInfo->security = XDeviceWiFi_SecurityUnknown;
     outInfo->state = XDeviceWiFi_ConnectIdle;

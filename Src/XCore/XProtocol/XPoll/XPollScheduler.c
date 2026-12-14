@@ -3,6 +3,7 @@
  * @brief 通用总线轮询计划表实现（传输无关纯逻辑；时刻一律由调用方注入 nowMs）。
  */
 #include "XPollScheduler.h"
+#include "XMemory.h"
 #if XPOLL_SCHEDULER_ON
 
 #include <string.h>
@@ -52,7 +53,7 @@ void XPollScheduler_init(XPollScheduler* sched)
         XClassDelete(sched->m_entries);
         sched->m_entries = NULL;
     }
-    memset(sched, 0, sizeof(XPollScheduler));
+    XMemset(sched, 0, sizeof(XPollScheduler));
     sched->m_maxFails = XPOLL_SCHED_DEFAULT_MAX_FAILS;
     sched->m_muteMs = XPOLL_SCHED_DEFAULT_MUTE_MS;
 }
@@ -64,7 +65,7 @@ void XPollScheduler_deinit(XPollScheduler* sched)
         XClassDelete(sched->m_entries);
         sched->m_entries = NULL;
     }
-    memset(sched, 0, sizeof(XPollScheduler));
+    XMemset(sched, 0, sizeof(XPollScheduler));
 }
 
 /* =============== 内部查找 =============== */
@@ -104,7 +105,7 @@ int XPollScheduler_register(XPollScheduler* sched, XObject* owner, void* userDat
     if (!sched || !owner || !dueFunc) return -1;
     if (schedFind(sched, owner)) return -1; /* 同设备重复登记拒绝 */
     if (!schedEnsureTable(sched)) return -1;
-    memset(&e, 0, sizeof(e));
+    XMemset(&e, 0, sizeof(e));
     e.m_owner = owner;
     e.m_userData = userData;
     e.m_due = dueFunc;
@@ -141,7 +142,7 @@ int XPollScheduler_registerKey(XPollScheduler* sched, int key, uint32_t interval
     if (!sched || key < 0) return -1;
     if (schedFindByKey(sched, key)) return -1; /* 同键重复登记拒绝 */
     if (!schedEnsureTable(sched)) return -1;
-    memset(&e, 0, sizeof(e));
+    XMemset(&e, 0, sizeof(e));
     e.m_unitId = key;             /* owner/due 恒空：纯簿记条目，tick 恒跳过 */
     e.m_intervalMs = intervalMs;
     if (!XVector_push_back_1_base(sched->m_entries, &e)) return -1;

@@ -22,6 +22,7 @@
  *             ⚠ 信号槽约定：外部连接一律 connect_2（无 receiver 簿记）。
  */
 #include <stdio.h>
+#include "XMemory.h"
 #include <stdlib.h>
 #include <string.h>
 #include <stdarg.h>
@@ -286,7 +287,7 @@ int XVfdAtv61Test_runEx(const char* ptyOverride)
     int devId = -1;
     bool ok = false;
 
-    memset(&harness, 0, sizeof(harness));
+    XMemset(&harness, 0, sizeof(harness));
     g_bootMs = XDateTime_currentMSecsSinceEpoch();
     (void)ptyOverride;
     printf("=== ATV61 变频器 XVfd 通道化设备层闭环测试（进程内 TCP 从站）===\n"); fflush(stdout);

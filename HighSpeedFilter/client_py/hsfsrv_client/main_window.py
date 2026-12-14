@@ -411,13 +411,25 @@ class MainWindow(QMainWindow):
         成本留到点击那一刻，已尽量前置）。
         [不做 on_enter] 预热只建界面，**不取数、不订阅**（那是进入页
         的事 ⇒ 预热不该产生网络流量）。
+        [2026-12-14 卸载竞态兜底] 窗口 deleteLater 与预热定时器超时在同
+        一个事件循环批次里竞争时，最后一拍可能在 C++ 对象已析构后才派发
+        （回归 home 组实测 2 条 RuntimeError: wrapped C/C++ object …）。
+        预热是纯性能优化 ⇒ 摸到已删对象就静默停表收队，绝不外抛。
         """
-        if not self._prewarm_queue:
-            self._prewarm_timer.stop()
-            return
-        idx = self._prewarm_queue.pop(0)
-        self._build_page_warm(idx)
-        self._build_page_warm(idx)
+        try:
+            if not self._prewarm_queue:
+                self._prewarm_timer.stop()
+                return
+            idx = self._prewarm_queue.pop(0)
+            self._build_page_warm(idx)
+            self._build_page_warm(idx)
+        except RuntimeError:
+            # 包装器已删（窗口析构竞态）：停表清队，本次预热作废。
+            self._prewarm_queue = []
+            try:
+                self._prewarm_timer.stop()
+            except RuntimeError:
+                pass
 
     def _build_page_warm(self, idx):
         """建一页 + polish + 布局激活（**不切过去**），供后台/同步预热共用。

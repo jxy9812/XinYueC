@@ -471,7 +471,7 @@ XWidget* demo_page_effects_build(XWidget* parent,
                                  DemoPageStatusFn status, void* user)
 {
     /* demo 单实例：重复 build 前清空登记表（旧页面随旧父链析构）。 */
-    memset(&s_page, 0, sizeof(s_page));
+    XMemset(&s_page, 0, sizeof(s_page));
     s_page.m_status = status;
     s_page.m_user = user;
 

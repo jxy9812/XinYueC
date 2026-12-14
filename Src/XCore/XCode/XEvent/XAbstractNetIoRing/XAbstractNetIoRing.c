@@ -302,7 +302,7 @@ void XAbstractNetIoRing_init(XAbstractNetIoRing* ring) {
     if (!ring) return;
 
     /* 清零基类部分（子类应已先 memset 清零整个子类结构体） */
-    memset(ring, 0, sizeof(XAbstractNetIoRing));
+    XMemset(ring, 0, sizeof(XAbstractNetIoRing));
 
     /* 初始化 XClass 基类（设置 m_vtable 和默认 m_memory） */
     XClass_init(ring);

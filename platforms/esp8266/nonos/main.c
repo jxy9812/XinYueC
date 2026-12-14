@@ -146,12 +146,12 @@ static void ICACHE_FLASH_ATTR net_init(void)
 
     wifi_softap_dhcps_stop();
     if (!wifi_softap_get_config(&ap)) {
-        memset(&ap, 0, sizeof ap);
+        XMemset(&ap, 0, sizeof ap);
         ap.channel = 1;
         ap.beacon_interval = 100;
         uart0_puts("[final] softap_get_config FAIL, using zeroed cfg\r\n");
     }
-    memcpy(ap.ssid, "XinYueAP", 8);
+    XMemcpy(ap.ssid, "XinYueAP", 8);
     ap.ssid_len = 8;
     ap.password[0] = 0;
     ap.authmode = AUTH_OPEN;
@@ -162,7 +162,7 @@ static void ICACHE_FLASH_ATTR net_init(void)
     uart0_puts(wifi_softap_set_config_current(&ap) ?
                "[final] softap set_config OK\r\n" : "[final] softap set_config FAIL\r\n");
 
-    memset(&ip, 0, sizeof ip);
+    XMemset(&ip, 0, sizeof ip);
     {
         unsigned char* b;
         b = (unsigned char*)&ip.ip.addr;     b[0]=192; b[1]=168; b[2]=4; b[3]=1;
@@ -211,7 +211,7 @@ static int console_init_once(void)
         return 0;
     }
 
-    memset(&s_staticIo, 0, sizeof(s_staticIo));
+    XMemset(&s_staticIo, 0, sizeof(s_staticIo));
     s_staticIo.read = xesp_console_read;
     s_staticIo.write = xesp_console_write;
     s_staticIo.flush = xesp_console_flush;

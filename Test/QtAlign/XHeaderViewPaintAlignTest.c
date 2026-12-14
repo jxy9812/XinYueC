@@ -44,6 +44,9 @@
 #include "XObject_Protected.h" /* XObject_event_base（事件注入路径）。 */
 #include "XAbstractItemModel.h"/* 模型：headerData_2 / setHeaderData_2 供内容测算。 */
 #include "XVarList.h"          /* XVarList_args_3（sectionResized 载荷读取）。 */
+#include "XStyle.h"            /* [QSS ::section 别名锁] 样式挂/换（XWidget_setStyle）。 */
+#include "XCommonStyle.h"      /* [QSS ::section 别名锁] 底层样式（像素基线对照帧）。 */
+#include "XStyleSheetStyle.h"  /* [QSS ::section 别名锁] QSS 代理 + setStyleSheet。 */
 
 /* ==================== 信号探针 ==================== */
 
@@ -139,7 +142,11 @@ XQ_TEST(XHeaderViewPaint, sectionSizeFromContentsHasModel)
     XAbstractItemModel_setDimension(model, 1, 3);
     XAbstractItemModel_setHeaderData_2(model, 0, 0, "名称");
     XAbstractItemModel_setHeaderData_2(model, 1, 0, "M");
-    /* 段 2 不设文本 ⇒ 空格文本（内容宽只应剩左右 margin）。 */
+    /* 〔2026-12-11 第五波复核修复订正〕Qt 基类 headerData 的 DisplayRole
+     * 在**未设置**时回 section+1（qabstractitemmodel.cpp:2697-2702），X 已
+     * 按此补缺省 ⇒ 「不设文本」的段 2 会显示 "3" 而非空。要测纯 margin
+     * 空段，必须**显式写入空串**（有效值不再走 section+1 回落）。 */
+    XAbstractItemModel_setHeaderData_2(model, 2, 0, "");
     XHeaderView_setModel(hh, model);
     cjk = XHeaderView_sectionSizeFromContents_base(hh, 0);
     ascii = XHeaderView_sectionSizeFromContents_base(hh, 1);
@@ -314,6 +321,104 @@ XQ_TEST(XHeaderViewPaint, paintSectionActuallyDrawsUnderGrab)
     XClassDelete((XClass*)hh);
     if (model) XClassDelete((XClass*)model);
 }
+
+/* ==================== [QSS `::section` 别名] 独立表头命中 ====================
+ * 矩阵 L5140「选择器名」残差在独立表头一侧的闭合锁（2026-12-12）：
+ *  - Qt 用户写 `QHeaderView::section`；本库独立表头控件是 XHeaderView，
+ *    其 paintSection 只发单趟 CE_Header（XHeaderView.c
+ *    VXHeaderView_paintSection 实读）；
+ *  - Qt 的 QCommonStyle CE_Header 经 proxy() 分派为 CE_HeaderSection +
+ *    CE_HeaderLabel 两趟（qcommonstyle.cpp:2192-2208），QSS 代理由此才
+ *    能看到 `::section`；X 的 QSS 代理（XStyleSheetStyle.c
+ *    VXStyleSheetStyle_drawControl）按同一代理语义在 CE_Header 上补两趟
+ *    ⇒ 独立表头从此吃得到 `::section`；
+ *  - 元素名按受限别名表放行 `QHeaderView`→XHeaderView（只对 `::section`
+ *    查询生效，控件级规则不扩面；见 xsss_headerSectionAlias）。
+ *
+ *  锁三条：① `XHeaderView::section { background: … }` 命中段带（元素名
+ *  走**精确类名**、别名不介入——X 名称路径不回归；段带命中由本轮
+ *  CE_Header 补两趟通道开启，改前单趟 CE_Header 吃不到）；②
+ *  `QHeaderView::section { 同声明 }` 与 ① 出图**逐像素一致**（命中
+ *  一致）；③ 两条规则相对无 QSS 对照帧确有像素变化（规则真上屏，非
+ *  空壳）。 */
+#if XSTYLE_ON
+/** @brief 区间内等于指定 ARGB 的像素数（段带规则底色取证）。 */
+static int xqp_countColor(const XImage* img, int x0, int y0, int x1, int y1,
+                          uint32_t color)
+{
+    int n = 0;
+    int x;
+    int y;
+    int w;
+    int h;
+    if (!img) return 0;
+    w = XImage_width(img);
+    h = XImage_height(img);
+    if (x0 < 0) x0 = 0;
+    if (y0 < 0) y0 = 0;
+    if (x1 > w) x1 = w;
+    if (y1 > h) y1 = h;
+    for (y = y0; y < y1; ++y)
+        for (x = x0; x < x1; ++x)
+            if (XImage_pixel(img, x, y) == color) ++n;
+    return n;
+}
+
+XQ_TEST(XHeaderViewPaint, qHeaderViewSectionAliasPaintsBand)
+{
+    XHeaderView* hh = XHeaderView_create(NULL, 0, 0);
+    XCommonStyle* base;
+    XStyleSheetStyle* qss;
+    XImage* plainImg;
+    XImage* xShot;
+    XImage* qShot;
+    XQ_REQUIRE(hh != NULL);
+    XHeaderView_setCount(hh, 4);
+    XHeaderView_setSectionSize(hh, 0, 100);
+    XHeaderView_setSectionSize(hh, 1, 150);
+    XHeaderView_setSectionSize(hh, 2, 200);
+    XHeaderView_setSectionSize(hh, 3, 100);
+    XWidget_setGeometry((XWidget*)hh, 0, 0, 550, 30);
+    base = XCommonStyle_create();
+    qss = XStyleSheetStyle_create();
+    XQ_REQUIRE(base != NULL && qss != NULL);
+    /* 底层样式借用（setSourceStyle 不取得所有权 ⇒ 自己释放）。 */
+    XStyleSheetStyle_setSourceStyle(qss, (XStyle*)base);
+
+    /* 对照帧：普通底样式（无 QSS）。 */
+    XWidget_setStyle((XWidget*)hh, (XStyle*)base);
+    plainImg = XWidget_grab((XWidget*)hh);
+    XQ_REQUIRE(plainImg != NULL);
+    XWidget_setStyle((XWidget*)hh, (XStyle*)qss);
+
+    /* ① 既有 X 类名路径：`XHeaderView::section` 命中段带。 */
+    XQ_REQUIRE(XStyleSheetStyle_setStyleSheet(
+        qss, "XHeaderView::section { background: #00FF00; }\n"));
+    xShot = XWidget_grab((XWidget*)hh);
+    XQ_REQUIRE(xShot != NULL);
+    XQ_CHECK_MSG(xqp_countColor(xShot, 0, 0, 550, 30, 0xFF00FF00u) > 0,
+                 "独立表头未命中 XHeaderView::section（既有路径回归）");
+    XQ_CHECK_MSG(xqp_diffPixels(plainImg, xShot) > 0,
+                 "::section 规则未改变独立表头像素（段带未上规则底色）");
+
+    /* ② Qt 选择器名：同一控件、同一声明 ⇒ 与 ① 逐像素一致。 */
+    XQ_REQUIRE(XStyleSheetStyle_setStyleSheet(
+        qss, "QHeaderView::section { background: #00FF00; }\n"));
+    qShot = XWidget_grab((XWidget*)hh);
+    XQ_REQUIRE(qShot != NULL);
+    XQ_CHECK_MSG(xqp_countColor(qShot, 0, 0, 550, 30, 0xFF00FF00u) > 0,
+                 "独立表头未命中 QHeaderView::section（受限别名未闭合）");
+    XQ_EQ_I64(xqp_diffPixels(xShot, qShot), 0);
+
+    XClassDelete((XClass*)qShot);
+    XClassDelete((XClass*)xShot);
+    XClassDelete((XClass*)plainImg);
+    XWidget_setStyle((XWidget*)hh, NULL);
+    XClassDelete((XClass*)qss);
+    XClassDelete((XClass*)base);
+    XClassDelete((XClass*)hh);
+}
+#endif /* XSTYLE_ON */
 
 /* ==================== [L5257 2026-11-30] defaultAlignment 绘制消费 ====================
  * 对齐依据（Qt 6.8.3 实证，/home/xinyue/Qt-src/6.8.3）：
@@ -781,6 +886,107 @@ XQ_TEST(XHeaderViewPaint, nonCascadingResizeKeepsNeighbor)
     xqp_mouse(hh, XEVENT_TYPE_MOUSE_BUTTON_RELEASE, 150, 0);
     XQ_EQ_I64(XHeaderView_sectionSize(hh, 0), 150);
     XQ_EQ_I64(XHeaderView_sectionSize(hh, 1), 150); /* 邻居不动（旧口径）。 */
+    XClassDelete((XClass*)hh);
+}
+
+/* ==================== K-74 级联钳制口径（2026-12-10 对齐 Qt） ====================
+ * Qt 6.8.3 依据（qheaderview.cpp）：
+ *  - cascadingResize（:3737-3845）全函数**无 maximumSectionSize 引用**：
+ *    本段目标只有 qMax(newSize, minimumSize) 下限（:3768-3772/:3820）；
+ *    归还目标 = currentSectionSize ± delta **不钳快照原宽**——「到量移除」
+ *    被显式写成 `&& false` 死代码（:3761-3762/:3819-3822）⇒ 归还可越过
+ *    原宽、段一直留在快照表里。
+ *  - mouseMoveEvent 级联分支（:2569-2573）把**原始**目标
+ *    headerSectionSize+delta 直接交给 cascadingResize，调用点零钳制；
+ *    qBound(min, originalSize+delta, max) 只在**非级联**分支（:2575）。
+ *  - resizeSectionItem（:3900-3906）直写 sectionItems + 发
+ *    sectionResized，无二次钳制。
+ *  - clearCascadingSections 在每次 mousePress 收尾（:2543）⇒ 快照不跨
+ *    手势：归还类用例必须**同一手势内多拍 MOVE** 完成。 */
+
+XQ_TEST(XHeaderViewPaint, cascadeRestoreOvershootsSnapshot)
+{
+    XHeaderView* hh = XHeaderView_create(NULL, 0, 0);
+    XQ_REQUIRE(hh != NULL);
+    XHeaderView_setCount(hh, 4);
+    XHeaderView_setSectionSize(hh, 0, 100);
+    XHeaderView_setSectionSize(hh, 1, 150);
+    XHeaderView_setSectionSize(hh, 2, 200);
+    XHeaderView_setSectionSize(hh, 3, 100);
+    XHeaderView_setMinimumSectionSize(hh, 40);
+    XHeaderView_setSectionResizeModeAt(hh, 0, XHeaderViewResizeMode_Interactive);
+    XHeaderView_setSectionResizeModeAt(hh, 1, XHeaderViewResizeMode_Interactive);
+    XHeaderView_setSectionResizeModeAt(hh, 2, XHeaderViewResizeMode_Interactive);
+    XHeaderView_setSectionResizeModeAt(hh, 3, XHeaderViewResizeMode_Interactive);
+    XHeaderView_setCascadingSectionResizes(hh, true);
+    /* 同一手势两拍：先拉大段 0（+100）⇒ 段 1 被级联收缩 150→50 并记
+     * 快照 150；再向左拖 130（目标 70）⇒ 归还目标 = 50+130 = 180，
+     * **越过快照原宽 150**（Qt 不钳 orig；旧行为钳到 150 ⇒ 断言杀）。 */
+    xqp_mouse(hh, XEVENT_TYPE_MOUSE_BUTTON_PRESS, 100, 0);
+    xqp_mouse(hh, XEVENT_TYPE_MOUSE_MOVE, 200, 0); /* 段0→200，段1→50(快照150)。 */
+    xqp_mouse(hh, XEVENT_TYPE_MOUSE_MOVE, 70, 0);  /* delta=-130：归还 180。 */
+    xqp_mouse(hh, XEVENT_TYPE_MOUSE_BUTTON_RELEASE, 70, 0);
+    XQ_EQ_I64(XHeaderView_sectionSize(hh, 0), 70);  /* 自身落下限无关钳。 */
+    XQ_EQ_I64(XHeaderView_sectionSize(hh, 1), 180); /* 越过快照 150（旧=150 ⇒ 杀）。 */
+    XQ_EQ_I64(XHeaderView_sectionSize(hh, 2), 200); /* 后段未被波及。 */
+    XQ_EQ_I64(XHeaderView_sectionSize(hh, 3), 100);
+    XClassDelete((XClass*)hh);
+}
+
+XQ_TEST(XHeaderViewPaint, cascadeRestoreBelowSnapshotLandsAtDelta)
+{
+    XHeaderView* hh = XHeaderView_create(NULL, 0, 0);
+    XQ_REQUIRE(hh != NULL);
+    XHeaderView_setCount(hh, 4);
+    XHeaderView_setSectionSize(hh, 0, 100);
+    XHeaderView_setSectionSize(hh, 1, 150);
+    XHeaderView_setSectionSize(hh, 2, 200);
+    XHeaderView_setSectionSize(hh, 3, 100);
+    XHeaderView_setMinimumSectionSize(hh, 40);
+    XHeaderView_setSectionResizeModeAt(hh, 0, XHeaderViewResizeMode_Interactive);
+    XHeaderView_setSectionResizeModeAt(hh, 1, XHeaderViewResizeMode_Interactive);
+    XHeaderView_setSectionResizeModeAt(hh, 2, XHeaderViewResizeMode_Interactive);
+    XHeaderView_setSectionResizeModeAt(hh, 3, XHeaderViewResizeMode_Interactive);
+    XHeaderView_setCascadingSectionResizes(hh, true);
+    /* 对照组（钳不生效区间）：归还目标 = 70+30 = 100 < 快照 150 ⇒ 与
+     * 快照原宽无关、恰好落在 current+delta（防「删钳误删归还」）。 */
+    xqp_mouse(hh, XEVENT_TYPE_MOUSE_BUTTON_PRESS, 100, 0);
+    xqp_mouse(hh, XEVENT_TYPE_MOUSE_MOVE, 180, 0); /* 段0→180，段1→70(快照150)。 */
+    xqp_mouse(hh, XEVENT_TYPE_MOUSE_MOVE, 150, 0); /* delta=-30：归还 100。 */
+    xqp_mouse(hh, XEVENT_TYPE_MOUSE_BUTTON_RELEASE, 150, 0);
+    XQ_EQ_I64(XHeaderView_sectionSize(hh, 0), 150);
+    XQ_EQ_I64(XHeaderView_sectionSize(hh, 1), 100);
+    XClassDelete((XClass*)hh);
+}
+
+XQ_TEST(XHeaderViewPaint, cascadeSelfTargetIgnoresMaximumSectionSize)
+{
+    XHeaderView* hh = XHeaderView_create(NULL, 0, 0);
+    XQ_REQUIRE(hh != NULL);
+    XHeaderView_setCount(hh, 4);
+    /* 上限必须先落（setter 会把既有段宽钳到新上限），再设超出上限的
+     * 段宽——与 Qt resizeSection 不同，setSectionSize 直写无钳。 */
+    XHeaderView_setMinimumSectionSize(hh, 40);
+    XHeaderView_setMaximumSectionSize(hh, 120);
+    XHeaderView_setSectionSize(hh, 0, 100);
+    XHeaderView_setSectionSize(hh, 1, 150);
+    XHeaderView_setSectionSize(hh, 2, 200);
+    XHeaderView_setSectionSize(hh, 3, 100);
+    XHeaderView_setSectionResizeModeAt(hh, 0, XHeaderViewResizeMode_Interactive);
+    XHeaderView_setSectionResizeModeAt(hh, 1, XHeaderViewResizeMode_Interactive);
+    XHeaderView_setSectionResizeModeAt(hh, 2, XHeaderViewResizeMode_Interactive);
+    XHeaderView_setSectionResizeModeAt(hh, 3, XHeaderViewResizeMode_Interactive);
+    XHeaderView_setCascadingSectionResizes(hh, true);
+    /* 拖段 0 由 100 到 200（目标越过 maximumSectionSize=120）⇒ 级联本段
+     * 无 max 钳：段 0 落 200、段 1 吸走全部 delta（150→50）。旧行为把
+     * 目标钳到 120（段0=120、段1=130）⇒ 断言杀。 */
+    xqp_mouse(hh, XEVENT_TYPE_MOUSE_BUTTON_PRESS, 100, 0);
+    xqp_mouse(hh, XEVENT_TYPE_MOUSE_MOVE, 200, 0);
+    xqp_mouse(hh, XEVENT_TYPE_MOUSE_BUTTON_RELEASE, 200, 0);
+    XQ_EQ_I64(XHeaderView_sectionSize(hh, 0), 200); /* 无 max 钳（旧=120 ⇒ 杀）。 */
+    XQ_EQ_I64(XHeaderView_sectionSize(hh, 1), 50);  /* delta 全额级联（旧=130）。 */
+    XQ_EQ_I64(XHeaderView_sectionSize(hh, 2), 200);
+    XQ_EQ_I64(XHeaderView_sectionSize(hh, 3), 100);
     XClassDelete((XClass*)hh);
 }
 

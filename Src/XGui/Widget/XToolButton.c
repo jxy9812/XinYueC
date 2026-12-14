@@ -845,11 +845,12 @@ void XToolButton_showMenu(XToolButton* self)
     if (!self)
         return;
     /* 对标 QToolButton::showMenu（qtoolbutton.cpp:657-673）：!hasMenu()
-     * 直接返回——defaultAction->menu() 同样算有菜单（见 hasMenu）。 */
+     * 直接返回——defaultAction->menu() 同样算有菜单（见 hasMenu）。
+     * **不判 isEnabled**（Qt 该函数只判 hasMenu/menuButtonDown；
+     * 禁用只挡用户输入路径——onButtonPressed 不发射——编程直调照常
+     * 置 down + 弹出，与 QPushButton::showMenu 同口径）。 */
     menu = toolbutton_menuToShow(self);
     if (!menu)
-        return;
-    if (!XWidget_isEnabled((XWidget*)self))
         return;
     /* 防重入闸（对标 qtoolbutton.cpp:665-668 的 menuButtonDown 分支
      * 「prevent recursions spinning another event loop」）：阻塞 exec 的

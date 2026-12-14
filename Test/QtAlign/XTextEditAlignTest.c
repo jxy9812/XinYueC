@@ -46,8 +46,10 @@
  *               **不做**平均字符宽的像素折算；本机 Qt 6.8.0 offscreen
  *               探针：FixedColumnWidth(10) 每行恰好 10 字、列宽 0 时每行
  *               1 字、词界口径（WordWrap）每行 8 字）；
- *             - **XTextControl 文档所有权**（P0-28）与 **外开链接兜底**
- *               （P0-12）：控制器层契约（XLabel.h/.c 注释订正由 B5b 批改）；
+ *             - **XTextControl 文档所有权**（P0-28）与 **外开链接路由**
+ *               （P0-12）：openExternalLinks 为真时只外开、无论成败都不发
+ *               linkActivated（对标 qwidgettextcontrol.cpp:2956-2962，与
+ *               XLabelAlignTest 同口径；旧「失败兜底发信号」已订正）；
  *             - **文档承载属性**（2026-11-22，qt-align 矩阵 :3405-3408/3454）：
  *               setDocumentTitle/documentTitle 走文档元信息
  *               （qtextedit.h:111-114）、setHtml 的 `<title>` 经
@@ -67,9 +69,14 @@
 #include "XTextCursor.h" /* B16：charFormatInline 读片段格式取证。 */
 #endif
 #include "XWidget.h"
+#include "XAbstractScrollArea.h" /* cursorRectAt 委托版滚动平移锁读内嵌编辑器滚动条。 */
+#include "XScrollBar.h"
 #include "XClass.h"
 #include "XString.h"
 #include "XStringUtils.h"
+#include "XMenu.h"    /* createStandardContextMenuAt 灰化断言。 */
+#include "XAction.h"
+#include "XVector.h"
 #include "XMemory.h"
 #include "XEvent.h"
 #include "XPainter.h"
@@ -91,6 +98,7 @@
 
 #include <stdio.h>
 #include <string.h>
+#include <stdint.h>
 
 #if XWIDGET_ON && XABSTRACTSCROLLAREA_ON && XPLAINTEXTEDIT_ON && XTEXTEDIT_ON
 
@@ -1149,6 +1157,57 @@ static int xte_imgRowInkRight(const XImage* img, int bandTop, int bandBottom,
         }
     }
     return right;
+}
+
+/** @brief 从已渲染 widget 图像取子区域 [x0,x1)×[y0,y1) 内最左非白像素 x
+ *  （无墨迹返回 -1；区域钳制到图像内）。 */
+/** @brief 两图在 band 内最左**差异**像素（基线 vs 有标记帧）。
+ *
+ *  [B2 2026-12-12] 比“与纯白比”稳健：边框/背景/光标在基线帧同样存在，
+ *  差图只剩新增的列表标记；同尺寸要求或按最小宽高交集处理。返回 -1=无差异。 */
+static int xte_imgDiffLeftInBand(const XImage* base, const XImage* img,
+                                 int x0, int x1, int y0, int y1)
+{
+    int x;
+    int y;
+    int left = -1;
+    int w;
+    int h;
+    if (!base || !img) return -1;
+    w = XImage_width(base) < XImage_width(img) ? XImage_width(base)
+                                                : XImage_width(img);
+    h = XImage_height(base) < XImage_height(img) ? XImage_height(base)
+                                                  : XImage_height(img);
+    if (x0 < 0) x0 = 0;
+    if (y0 < 0) y0 = 0;
+    if (x1 > w) x1 = w;
+    if (y1 > h) y1 = h;
+    for (y = y0; y < y1; ++y) {
+        for (x = x0; x < x1; ++x) {
+            if (XImage_pixel(base, x, y) != XImage_pixel(img, x, y)) {
+                if (left < 0 || x < left) left = x;
+            }
+        }
+    }
+    return left;
+}
+
+/** @brief 两幅同尺寸图像逐像素相等（不同尺寸/空指针返回 false）。 */
+static bool xte_imgPixelEqual(const XImage* a, const XImage* b)
+{
+    int w;
+    int h;
+    int x;
+    int y;
+    if (!a || !b) return false;
+    w = XImage_width(a);
+    h = XImage_height(a);
+    if (w != XImage_width(b) || h != XImage_height(b)) return false;
+    for (y = 0; y < h; ++y)
+        for (x = 0; x < w; ++x)
+            if (XImage_pixel(a, x, y) != XImage_pixel(b, x, y))
+                return false;
+    return true;
 }
 
 /** @brief 把控制器绘制到 w×h 白底图像并取样一点（XImage 用毕即释放）。 */
@@ -2298,7 +2357,8 @@ XQ_TEST(XTextControl, documentOwnershipExternal)
 }
 #endif /* XTEXTDOCUMENT_ON */
 
-/* ---- P0-12：openExternalLinks 外开判定 + 打开失败兜底 linkActivated ---- */
+/* ---- P0-12：openExternalLinks 外开路由（开关为真只外开、不发
+       linkActivated；与 XLabelAlignTest 同口径） ---- */
 
 static int g_xqcLinkActivated;
 static char g_xqcLastLink[64];
@@ -2319,7 +2379,23 @@ static void xqc_linkActivatedSlot(XObject* receiver, XVarList* args)
 #include <stdlib.h>
 #endif
 
-XQ_TEST(XTextControl, linkOpenExternalFallback)
+/**
+ * @brief      XTextControl 层 openExternalLinks 路由：开关为真时只外开、
+ *             **无论成败都不发 linkActivated**；为假才发。
+ * @details    对标 Qt 6.8 QWidgetTextControlPrivate::activateLinkUnderCursor
+ *             （qwidgettextcontrol.cpp:2956-2962）：
+ *             `if (openExternalLinks) QDesktopServices::openUrl(href); else
+ *             emit linkActivated(href);` ——openUrl 的返回值被忽略，外开失败
+ *             （无桌面后端）也照样不发信号；与 XLabelAlignTest 的
+ *             openExternalLinksRouting 同口径。Qt 的 QT_NO_DESKTOPSERVICES
+ *             编译口径把整段外开裁掉 ⇒ 恒发信号，对应 XPLATFORMINTEGRATION_ON==0。
+ *             旧用例（linkOpenExternalFallback）在摘掉 DISPLAY 后断言「外开
+ *             失败兜底发 linkActivated」，锁的是与 Qt 相反的旧行为，已订正：
+ *             摘/挂 DISPLAY 两支都必须**不发**信号（摘掉那支专门杀死旧兜底）。
+ * @note      本文件是 XTextControl 链接用例的实际承载文件；施工单指向的
+ *             XTextFormatOverlayAlignTest.c 只覆盖格式覆盖段、无链接用例。
+ */
+XQ_TEST(XTextControl, linkOpenExternalRouting)
 {
     XTextControl* ctl = XTextControl_create();
     XPoint pos;
@@ -2350,11 +2426,26 @@ XQ_TEST(XTextControl, linkOpenExternalFallback)
     XMouseEvent_init(&release, XEVENT_TYPE_MOUSE_BUTTON_RELEASE,
                      XMouseButton_LeftButton, 0, pos);
 
+    /* ① 开关关 ⇒ 激活必发 linkActivated（契约反面锁，证明信号通路有效）。 */
+    XTextControl_setOpenExternalLinks(ctl, false);
+    g_xqcLinkActivated = 0;
+    g_xqcLastLink[0] = '\0';
+    XTextControl_processEvent(ctl, (XEvent*)&press);
+    XTextControl_processEvent(ctl, (XEvent*)&release);
+    XQ_EQ_I64(g_xqcLinkActivated, 1);
+    XQ_EQ_STR(g_xqcLastLink, "xq://ctl");
+
+    /* ② 开关开 ⇒ 只外开、无论成败都不发 linkActivated。 */
+    XTextControl_setOpenExternalLinks(ctl, true);
+    XQ_CHECK(XTextControl_openExternalLinks(ctl));
+
+#if XPLATFORMINTEGRATION_ON
 #if defined(__linux__) && !defined(__ANDROID__)
     {
-        /* posix 平台后端可用性由 DISPLAY/WAYLAND_DISPLAY 决定：摘掉环境
-           ⇒ XPlatformServices_openUrl_2 恒 false ⇒ P0-12 兜底必须仍发
-           linkActivated（内嵌端不得静默丢信号）。用毕恢复进程环境。 */
+        /* posix 后端可用性由 DISPLAY/WAYLAND_DISPLAY 决定：挂假 DISPLAY
+           ⇒ 外开被受理；摘掉 ⇒ openUrlOnce 恒 false（外开失败）。Qt 忽略
+           返回值 ⇒ 两支都不得发信号；摘掉那支专门杀死旧兜底行为。
+           用毕恢复进程环境。 */
         const char* oldDisplay = getenv("DISPLAY");
         const char* oldWayland = getenv("WAYLAND_DISPLAY");
         char displayBuf[256];
@@ -2369,21 +2460,49 @@ XQ_TEST(XTextControl, linkOpenExternalFallback)
             strncpy(waylandBuf, oldWayland, sizeof(waylandBuf) - 1u);
             waylandBuf[sizeof(waylandBuf) - 1u] = '\0';
         }
-        unsetenv("DISPLAY");
+
+        setenv("DISPLAY", ":0", 1);
         unsetenv("WAYLAND_DISPLAY");
+        g_xqcLinkActivated = 0;
+        g_xqcLastLink[0] = '\0';
         XTextControl_processEvent(ctl, (XEvent*)&press);
         XTextControl_processEvent(ctl, (XEvent*)&release);
-        XQ_EQ_I64(g_xqcLinkActivated, 1);
-        XQ_EQ_STR(g_xqcLastLink, "xq://ctl");
+        XQ_EQ_I64(g_xqcLinkActivated, 0);
+        XQ_EQ_STR(g_xqcLastLink, "");
+
+        unsetenv("DISPLAY");
+        unsetenv("WAYLAND_DISPLAY");
+        g_xqcLinkActivated = 0;
+        g_xqcLastLink[0] = '\0';
+        XTextControl_processEvent(ctl, (XEvent*)&press);
+        XTextControl_processEvent(ctl, (XEvent*)&release);
+        XQ_EQ_I64(g_xqcLinkActivated, 0);
+        XQ_EQ_STR(g_xqcLastLink, "");
+
         if (displayBuf[0] != '\0') setenv("DISPLAY", displayBuf, 1);
         else unsetenv("DISPLAY");
         if (waylandBuf[0] != '\0') setenv("WAYLAND_DISPLAY", waylandBuf, 1);
         else unsetenv("WAYLAND_DISPLAY");
     }
 #else
-    /* 非 Linux（Windows ShellExecute 会真开浏览器）：只覆盖开关往返与
-       事件路径不崩，激活兜底断言仅在 posix 平台执行。 */
-#endif
+    /* 非 Linux（Windows ShellExecute 会真开浏览器）：外开被受理，同样
+       不得发 linkActivated（qwidgettextcontrol.cpp:2956-2962）。 */
+    g_xqcLinkActivated = 0;
+    g_xqcLastLink[0] = '\0';
+    XTextControl_processEvent(ctl, (XEvent*)&press);
+    XTextControl_processEvent(ctl, (XEvent*)&release);
+    XQ_EQ_I64(g_xqcLinkActivated, 0);
+    XQ_EQ_STR(g_xqcLastLink, "");
+#endif /* defined(__linux__) && !defined(__ANDROID__) */
+#else
+    /* 无平台集成（⇔ QT_NO_DESKTOPSERVICES）：外开整段裁掉，恒发信号。 */
+    g_xqcLinkActivated = 0;
+    g_xqcLastLink[0] = '\0';
+    XTextControl_processEvent(ctl, (XEvent*)&press);
+    XTextControl_processEvent(ctl, (XEvent*)&release);
+    XQ_EQ_I64(g_xqcLinkActivated, 1);
+    XQ_EQ_STR(g_xqcLastLink, "xq://ctl");
+#endif /* XPLATFORMINTEGRATION_ON */
 
     XClassDelete((XClass*)ctl);
 }
@@ -3722,6 +3841,257 @@ XQ_TEST(XTextEdit, autoBulletAfterPlainTyping)
 }
 
 /**
+ * @brief      ⑨ 纯文本文档的编辑态像素不因块视觉 provider 漂移。
+ * @details    [B2 2026-12-12] 编辑态块缩进/列表标记由 XTextControl 的
+ *             blockVisual provider 提供（XTextEdit 装配，见 XTextEdit.c
+ *             的 xte_editBlockVisual）。provider 只在「文档是富结构真源
+ *             且行号==块号、该块是列表项」时返回非零；纯文本文档的
+ *             provider 输出恒全 0 ⇒ 行起笔 x、折行宽、对齐余量、标记
+ *             落笔全部与改前逐像素一致。
+ *             锁法：同一纯文本控件在 indentWidth 40→100 前后各抓一幅图，
+ *             要求逐像素相等（provider 若误把非列表块当缩进块，两幅图
+ *             会因文本左移而不同）；另锁纯文本行首光标 x 仍为行左留白
+ *             2px（XPlainTextEdit 的 XPE_TEXT_LEFT 口径）。
+ */
+XQ_TEST(XTextEdit, editPlainTextPixelsUnaffectedByBlockVisualProvider)
+{
+    XWidget* host = XWidget_create(NULL, 0);
+    XTextEdit* te;
+    XTextDocument* doc;
+    XImage* before;
+    XImage* after;
+    XRect cr;
+    XFont f;
+    XQ_REQUIRE(host != NULL);
+    te = XTextEdit_create(host, 0);
+    XQ_REQUIRE(te != NULL);
+    f = XWidget_font((XWidget*)te);
+    XFont_setPixelSize(&f, 24);
+    XWidget_setFont((XWidget*)te, &f);
+    XClassDeinit((XClass*)&f);
+    XWidget_resize((XWidget*)te, 320, 140);
+    XWidget_show((XWidget*)te);
+    XWidget_clearFocus((XWidget*)te->m_editor); /* 光标不闪，像素比较确定性。 */
+    XTextEdit_setPlainText(te, "MMMM");
+    doc = XTextEdit_document(te);
+    XQ_REQUIRE(doc != NULL);
+
+    /* 纯文本行首光标 = 行左留白 2px（块缩进 0）。 */
+    cr = XPlainTextEdit_cursorRectAt(te->m_editor, 0, 0);
+    XQ_CHECK_MSG(cr.x == 2,
+                 "纯文本行首光标应在行左留白 2px（实测 x=%d）", cr.x);
+
+    before = XWidget_grab((const XWidget*)te);
+    XQ_REQUIRE(before != NULL);
+    /* 改 indentWidth：文档无列表项 ⇒ 编辑态不得有任何像素变化。 */
+    XTextDocument_setIndentWidth(doc, 100.0);
+    XQ_EQ_I64((int)(XTextDocument_indentWidth(doc) + 0.5), 100);
+    after = XWidget_grab((const XWidget*)te);
+    XQ_REQUIRE(after != NULL);
+    XQ_CHECK_MSG(xte_imgPixelEqual(before, after),
+                 "纯文本编辑态像素随 indentWidth 漂移（provider 误缩进）");
+    XClassDelete((XClass*)after);
+    XClassDelete((XClass*)before);
+
+    /* 第二态：富结构真源 + **非列表块**（provider 已激活但输出必须全 0）。
+       setHtml 后文档/缓冲同文（"MMMM"），行号==块号守卫通过、块
+       isListItem=0 ⇒ 改 indentWidth 仍不得有任何像素变化。 */
+    XTextEdit_setHtml(te, "<b>MMMM</b>");
+    XQ_EQ_I64(XTextDocument_blockCount(doc), 1);
+    before = XWidget_grab((const XWidget*)te);
+    XQ_REQUIRE(before != NULL);
+    XTextDocument_setIndentWidth(doc, 40.0);
+    after = XWidget_grab((const XWidget*)te);
+    XQ_REQUIRE(after != NULL);
+    XQ_CHECK_MSG(xte_imgPixelEqual(before, after),
+                 "非列表富文本块像素随 indentWidth 漂移（provider 误缩进）");
+
+    XClassDelete((XClass*)after);
+    XClassDelete((XClass*)before);
+    XClassDelete((XClass*)host); /* 父子所有权：连带销毁 te。 */
+}
+
+/**
+ * @brief      ⑩ setIndentWidth 改变编辑态列表缩进像素（层级 × indentWidth）。
+ * @details    [B2 2026-12-12] Qt blockIndent = indent 单位数 ×
+ *             document->indentWidth()（qtextdocumentlayout.cpp:842-858），
+ *             排版左界计入 totalLeftMargin（:3448-3450）。本框架编辑态
+ *             由 XTextControl 的 blockVisual provider 兑现：行起笔 x =
+ *             块缩进 + 对齐余量，光标/命中/选区同源。
+ *             锁法：自动项目符号建层级 1 列表项后，行首光标 x 从
+ *             「2 + 40」变到「2 + 100」（indentWidth 40→100）；同时抓图
+ *             断言圆点标记整体右移 60px（物理像素按 dpr 折算）。
+ */
+XQ_TEST(XTextEdit, editListIndentFollowsIndentWidth)
+{
+    XWidget* host = XWidget_create(NULL, 0);
+    XTextEdit* te;
+    XTextDocument* doc;
+    XImage* shot40;
+    XImage* shot100;
+    XImage* plainShot;
+    XRect r40;
+    XRect r100;
+    const XTDBlock* b;
+    int left40;
+    int left100;
+    int dpr = 1;
+    int imgW;
+    int w;
+    XQ_REQUIRE(host != NULL);
+    te = XTextEdit_create(host, 0);
+    XQ_REQUIRE(te != NULL);
+    {
+        XFont f = XWidget_font((XWidget*)te);
+        XFont_setPixelSize(&f, 24);
+        XWidget_setFont((XWidget*)te, &f);
+        XClassDeinit((XClass*)&f);
+    }
+    XWidget_resize((XWidget*)te, 400, 200);
+    XWidget_show((XWidget*)te);
+    XWidget_clearFocus((XWidget*)te->m_editor); /* 光标不闪，标记带只含圆点。 */
+    /* [B2] 无列表基线帧：后续用差图定位标记，背景/边框/光标在基线中同样存在。 */
+    plainShot = XWidget_grab((const XWidget*)te->m_editor);
+    XQ_REQUIRE(plainShot != NULL);
+
+    /* 自动项目符号建列表项（层级 1、ListDisc；空正文）。 */
+    XTextEdit_setAutoFormatting(te, XTextEditAutoFormatting_AutoBulletList);
+    xte_autoBulletKey(te, '-');
+    b = xte_autoBulletBlock(te, 0);
+    XQ_REQUIRE(b != NULL);
+    XQ_EQ_I64((int)b->isListItem, 1);
+    XQ_EQ_I64((int)b->indentLevel, 1);
+    doc = XTextEdit_document(te);
+    XQ_REQUIRE(doc != NULL);
+    XQ_EQ_I64((int)(XTextDocument_indentWidth(doc) + 0.5), 40);
+
+    /* 行首光标 = 2（行左留白）+ 1 × 40。 */
+    r40 = XPlainTextEdit_cursorRectAt(te->m_editor, 0, 0);
+    XQ_CHECK_MSG(r40.x == 2 + 40,
+                 "层级 1 列表项行首光标应为 2+40（实测 x=%d）", r40.x);
+    shot40 = XWidget_grab((const XWidget*)te->m_editor);
+    XQ_REQUIRE(shot40 != NULL);
+    w = XWidget_width((XWidget*)te->m_editor);
+    imgW = XImage_width(shot40);
+    if (w > 0 && imgW >= w) dpr = (imgW + w - 1) / w;
+    /* 圆点画在正文左侧（正文为空 ⇒ 该带内只有标记）；带坐标按 dpr 折算。 */
+    left40 = xte_imgDiffLeftInBand(plainShot, shot40, 0, r40.x * dpr,
+                                   0, (r40.height + 1) * dpr);
+    XQ_CHECK_MSG(left40 > 0, "层级 1 列表项应绘制圆点标记（left=%d）",
+                 left40);
+
+    /* indentWidth 40→100：光标与圆点都应右移 60px。 */
+    XTextDocument_setIndentWidth(doc, 100.0);
+    r100 = XPlainTextEdit_cursorRectAt(te->m_editor, 0, 0);
+    XQ_CHECK_MSG(r100.x == 2 + 100,
+                 "indentWidth 100 时行首光标应为 2+100（实测 x=%d）",
+                 r100.x);
+    shot100 = XWidget_grab((const XWidget*)te->m_editor);
+    XQ_REQUIRE(shot100 != NULL);
+    left100 = xte_imgDiffLeftInBand(plainShot, shot100, 0, r100.x * dpr,
+                                    0, (r100.height + 1) * dpr);
+    XQ_CHECK_MSG(left100 > 0, "改宽后圆点仍应绘制（left=%d）", left100);
+    XQ_CHECK_MSG(left100 - left40 == 60 * dpr,
+                 "列表缩进应随 indentWidth 位移 60px（实测 %d，dpr=%d）",
+                 left100 - left40, dpr);
+
+    XClassDelete((XClass*)plainShot);
+    XClassDelete((XClass*)shot100);
+    XClassDelete((XClass*)shot40);
+    XClassDelete((XClass*)host);
+}
+
+/**
+ * @brief      ⑪ AutoBulletList 键 '-' 后编辑态出现标记（空列表项回车消失）。
+ * @details    [B2 2026-12-12] 锁「编辑态可见性」而不是只锁文档结构：
+ *             - 空文档键入 '-' ⇒ 字符被吞（toPlainText()==""），文档块变
+ *               ListDisc/层级 1（qtextedit.cpp:1390-1405 触发、
+ *               :105-119 createAutoBulletList）；
+ *             - 编辑态抓图在正文左侧出现圆点（Qt 编辑态由 drawListItem
+ *               绘制，qtextdocumentlayout.cpp:2098-2235；本框架经
+ *               XTextControl blockVisual provider 同拍兑现）；
+ *             - 空列表项回车 ⇒ 块格式复位、不插新块
+ *               （qwidgettextcontrol.cpp:3194-3241）⇒ 圆点在编辑态消失。
+ *             纯文本层无标记（Qt 同：标记是绘制面不是字符），本用例的
+ *             圆点像素与 toPlainText 空串同时成立才是「编辑态可见」。
+ */
+XQ_TEST(XTextEdit, editAutoBulletMarkerVisible)
+{
+    XWidget* host = XWidget_create(NULL, 0);
+    XTextEdit* te;
+    XImage* plainShot;
+    XImage* bulletShot;
+    XImage* endedShot;
+    XRect cr;
+    char* plain;
+    int inkPlain;
+    int inkBullet;
+    int inkEnded;
+    int dpr = 1;
+    int imgW;
+    int w;
+    XQ_REQUIRE(host != NULL);
+    te = XTextEdit_create(host, 0);
+    XQ_REQUIRE(te != NULL);
+    {
+        XFont f = XWidget_font((XWidget*)te);
+        XFont_setPixelSize(&f, 24);
+        XWidget_setFont((XWidget*)te, &f);
+        XClassDeinit((XClass*)&f);
+    }
+    XWidget_resize((XWidget*)te, 320, 140);
+    XWidget_show((XWidget*)te);
+    XWidget_clearFocus((XWidget*)te->m_editor); /* 光标不闪，基态无墨迹。 */
+    XTextEdit_setAutoFormatting(te, XTextEditAutoFormatting_AutoBulletList);
+
+    /* 基态：空文档、无标记、无正文。 */
+    plainShot = XWidget_grab((const XWidget*)te->m_editor);
+    XQ_REQUIRE(plainShot != NULL);
+    w = XWidget_width((XWidget*)te->m_editor);
+    imgW = XImage_width(plainShot);
+    if (w > 0 && imgW >= w) dpr = (imgW + w - 1) / w;
+    cr = XPlainTextEdit_cursorRectAt(te->m_editor, 0, 0);
+    inkPlain = xte_imgDiffLeftInBand(plainShot, plainShot, 0, cr.x * dpr,
+                                     0, (cr.height + 1) * dpr);
+    XQ_CHECK_MSG(inkPlain < 0,
+                 "空文档编辑态正文左侧不应有墨迹（left=%d）", inkPlain);
+
+    /* 块首键入 '-' ⇒ 列表项 + 编辑态圆点（字符不进正文）。 */
+    xte_autoBulletKey(te, '-');
+    plain = xte_plain(te);
+    XQ_REQUIRE(plain != NULL);
+    XQ_EQ_STR(plain, "");
+    XFree_System(plain);
+    bulletShot = XWidget_grab((const XWidget*)te->m_editor);
+    XQ_REQUIRE(bulletShot != NULL);
+    cr = XPlainTextEdit_cursorRectAt(te->m_editor, 0, 0);
+    inkBullet = xte_imgDiffLeftInBand(plainShot, bulletShot, 0, cr.x * dpr,
+                                      0, (cr.height + 1) * dpr);
+    XQ_CHECK_MSG(inkBullet >= 2 * dpr && inkBullet < cr.x * dpr,
+                 "列表项正文左侧应出现圆点标记（left=%d，正文起笔=%d，dpr=%d）",
+                 inkBullet, cr.x, dpr);
+
+    /* 空列表项回车 ⇒ 结束列表（不插块）⇒ 编辑态圆点随之消失。 */
+    xte_autoBulletKey(te, XKey_Return);
+    plain = xte_plain(te);
+    XQ_REQUIRE(plain != NULL);
+    XQ_EQ_STR(plain, "");
+    XFree_System(plain);
+    endedShot = XWidget_grab((const XWidget*)te->m_editor);
+    XQ_REQUIRE(endedShot != NULL);
+    cr = XPlainTextEdit_cursorRectAt(te->m_editor, 0, 0);
+    inkEnded = xte_imgDiffLeftInBand(plainShot, endedShot, 0, cr.x * dpr,
+                                     0, (cr.height + 1) * dpr);
+    XQ_CHECK_MSG(inkEnded < 0,
+                 "结束列表后编辑态圆点应消失（left=%d）", inkEnded);
+
+    XClassDelete((XClass*)endedShot);
+    XClassDelete((XClass*)bulletShot);
+    XClassDelete((XClass*)plainShot);
+    XClassDelete((XClass*)host);
+}
+
+/**
  * @brief      zoomIn/zoomOut 的零值/负值/越界口径（Qt 口径）。
  * @details    对标 Qt QTextEdit::zoomInF（qtextedit.cpp:2418-2428）：
  *             `if (range == 0) return; newSize = pointSizeF + range;
@@ -3753,6 +4123,42 @@ XQ_TEST(XTextEdit, zoomSemanticsMatchQt)
     /* 减到 ≤0 ⇒ 整体不动（保持原值）。 */
     XTextEdit_zoomOut(te, 1000);
     XQ_CHECK(XTextEdit_fontPointSize(te) == base + 1.0);
+
+    XClassDelete((XClass*)te);
+}
+
+/**
+ * @brief      zoomIn/zoomOut 无上沿钳（Qt 口径）。
+ * @details    对标 Qt QTextEdit::zoomInF（qtextedit.cpp:2418-2428）：全函数
+ *             只有 `if (range == 0.f) return;` 与 `if (newSize <= 0) return;`
+ *             两个出口，newSize 直落 `f.setPointSizeF(newSize); setFont(f);`
+ *             ——**上沿无上限**；同文件 setFontPointSize（XTextEdit.c:4277）
+ *             也只拒非正、不钳上沿。此前本库在 zoomIn/zoomOut 各挂
+ *             「>100 钳 100」：setFontPointSize(150) 后 zoomOut(1) 得 100pt
+ *             而 Qt 得 149pt（未登记分歧）。〔2026-12-10 审计订正〕删钳，
+ *             本用例锁上沿语义（旧钳行为下两条上沿断言必红）。
+ */
+XQ_TEST(XTextEdit, zoomNoUpperClampMatchQt)
+{
+    XTextEdit* te = XTextEdit_create(NULL, 0);
+    XQ_REQUIRE(te != NULL);
+
+    /* 铺 150pt 基础（setFontPointSize 本身无上沿）。 */
+    XTextEdit_setFontPointSize(te, 150.0);
+    XQ_CHECK(XTextEdit_fontPointSize(te) == 150.0);
+
+    /* 上沿：zoomOut(1) 必须 149pt（旧行为钳 100pt，此断言杀之）。 */
+    XTextEdit_zoomOut(te, 1);
+    XQ_CHECK(XTextEdit_fontPointSize(te) == 149.0);
+
+    /* 同基点 zoomIn(1) 必须 151pt（旧行为钳 100pt，此断言杀之）。 */
+    XTextEdit_setFontPointSize(te, 150.0);
+    XTextEdit_zoomIn(te, 1);
+    XQ_CHECK(XTextEdit_fontPointSize(te) == 151.0);
+
+    /* 下沿语义不随本改动变化：减到 ≤0 整体不动（保持 151pt）。 */
+    XTextEdit_zoomOut(te, 1000);
+    XQ_CHECK(XTextEdit_fontPointSize(te) == 151.0);
 
     XClassDelete((XClass*)te);
 }
@@ -3867,5 +4273,280 @@ XQ_TEST(XTextEdit, loadResourceIsVirtual)
 
     XClassDelete((XClass*)base);
 }
+
+/* ==================== 第七波 SHELL：控制器层精确命中/带位置菜单 ====================
+ * Qt 依据：QPlainTextEdit::anchorAt 走 hitTest(ExactHit)（qplaintextedit.cpp:
+ * 1377-1390）；QWidgetTextControl::createStandardContextMenu(pos) 用
+ * anchorAt(pos) 决定位置敏感动作（qwidgettextcontrol.cpp:2314-2325）。 */
+
+XQ_TEST(XTextControl, anchorAtExactVsFuzzy)
+{
+    XTextControl* ctl = XTextControl_create();
+    XString* href;
+    XRect r;
+    XPoint pt;
+    XQ_REQUIRE(ctl != NULL);
+
+    XTextControl_setPlainText(ctl, "head");
+    XTextControl_appendHtml(ctl, "<a href=\"http://example.com\">link</a>");
+    r = XTextControl_cursorRectAt(ctl, 5); /* 锚点 [5,9) 起点。 */
+    XQ_REQUIRE(r.height > 0);
+
+    /* 落在首字形内：两口都返回 href。 */
+    pt.x = r.x + 1;
+    pt.y = r.y + r.height / 2;
+    href = XTextControl_anchorAtExact(ctl, &pt);
+    XQ_REQUIRE(href != NULL);
+    XQ_EQ_STR(XString_toUtf8(href), "http://example.com");
+    XClassDelete((XClass*)href);
+
+    /* 文本左侧（x<0）：ExactHit 未命中 -> 空串；FuzzyHit 钳位到起点 ->
+       href。这条杀死「ExactHit 只是转发 FuzzyHit」的假实现。 */
+    pt.x = -1;
+    href = XTextControl_anchorAtExact(ctl, &pt);
+    XQ_REQUIRE(href != NULL);
+    XQ_CHECK_MSG(XString_toUtf8(href) == NULL || XString_toUtf8(href)[0] == '\0',
+                 "ExactHit 文本左侧应返回空串");
+    XClassDelete((XClass*)href);
+    href = XTextControl_anchorAt(ctl, &pt);
+    XQ_REQUIRE(href != NULL);
+    XQ_EQ_STR(XString_toUtf8(href), "http://example.com");
+    XClassDelete((XClass*)href);
+
+    /* NULL 入参两口都返回空串。 */
+    href = XTextControl_anchorAtExact(ctl, NULL);
+    XQ_REQUIRE(href != NULL);
+    XQ_CHECK(XString_toUtf8(href) == NULL || XString_toUtf8(href)[0] == '\0');
+    XClassDelete((XClass*)href);
+    href = XTextControl_anchorAtExact(NULL, &pt);
+    XQ_REQUIRE(href != NULL);
+    XQ_CHECK(XString_toUtf8(href) == NULL || XString_toUtf8(href)[0] == '\0');
+    XClassDelete((XClass*)href);
+
+    XClassDelete((XClass*)ctl);
+}
+
+/* ==================== 第八波 TEXT 差距回归锁：XTextEdit 指定行列光标矩形 ====
+ * Qt 原文：qtextedit.h:152 `QRect cursorRect(const QTextCursor &cursor) const`、
+ *          qtextedit.cpp:1992-2005（NULL cursor -> 空矩形，按 cursor 取矩形
+ *          再 translate(-horizontalOffset, -verticalOffset)）。
+ * XTextEdit 原只有无参版 XTextEdit_cursorRect，无法查指定行列；本锁调用
+ * XTextEdit_cursorRectAt，断言它按 (line,col) 取值而非当前光标、与"设当前
+ * 光标到同一行列再读无参版"逐项一致、越界/NULL 返回零矩形、滚动平移同口径。 */
+
+XQ_TEST(XTextEdit, cursorRectAtDelegatesPosition)
+{
+    XTextEdit* te = XTextEdit_create(NULL, 0);
+    XPlainTextEdit* pte;
+    XScrollBar* vsb;
+    XRect rAt;
+    XRect rCur;
+    XRect z;
+    int yBefore;
+    XQ_REQUIRE(te != NULL);
+    pte = te->m_editor;
+    XQ_REQUIRE(pte != NULL);
+
+    XTextEdit_setPlainText(te, "alpha\nbeta\ngamma");
+    /* 当前光标停在 line 2：带位置版必须按 (line,col) 取值、不得读当前光标。 */
+    XTextEdit_setTextCursor(te, 2, 0);
+    rCur = XTextEdit_cursorRect(te);
+    rAt = XTextEdit_cursorRectAt(te, 1, 2);
+    XQ_CHECK_MSG(rAt.width > 0 && rAt.height > 0,
+                 "指定位置光标矩形应有正宽高（w=%d h=%d）",
+                 rAt.width, rAt.height);
+    XQ_CHECK_MSG(!(rAt.x == rCur.x && rAt.y == rCur.y),
+                 "带位置版不得返回当前光标矩形（(%d,%d) vs (%d,%d)）",
+                 rAt.x, rAt.y, rCur.x, rCur.y);
+    yBefore = rAt.y;
+
+    /* 与「把当前光标设到同一 (line,col) 后读无参版」逐项一致（委托同一口径）。 */
+    XTextEdit_setTextCursor(te, 1, 2);
+    rCur = XTextEdit_cursorRect(te);
+    XQ_EQ_I64(rAt.x, rCur.x);
+    XQ_EQ_I64(rAt.y, rCur.y);
+    XQ_EQ_I64(rAt.width, rCur.width);
+    XQ_EQ_I64(rAt.height, rCur.height);
+
+    /* 越界 / NULL 返回零矩形（不伪装成文首光标）。 */
+    z = XTextEdit_cursorRectAt(te, -1, 0);
+    XQ_CHECK(z.x == 0 && z.y == 0 && z.width == 0 && z.height == 0);
+    z = XTextEdit_cursorRectAt(te, 99, 0);
+    XQ_CHECK(z.x == 0 && z.y == 0 && z.width == 0 && z.height == 0);
+    z = XTextEdit_cursorRectAt(NULL, 0, 0);
+    XQ_CHECK(z.x == 0 && z.y == 0 && z.width == 0 && z.height == 0);
+
+    /* 视口平移与无参版同口径：滚动值扣在输出 y 上（编辑器常驻 (0,0)，
+       故读内嵌编辑器滚动条与读本层结果一致）。 */
+    vsb = XAbstractScrollArea_verticalScrollBar((XAbstractScrollArea*)pte);
+    XQ_REQUIRE(vsb != NULL);
+    XScrollBar_setRange(vsb, 0, 10000);
+    XScrollBar_setValue(vsb, 40);
+    rAt = XTextEdit_cursorRectAt(te, 1, 2);
+    XQ_EQ_I64(rAt.y, yBefore - 40);
+    XClassDelete((XClass*)te);
+}
+
+#if XMENU_ON
+/** @brief 按文案子串定位菜单动作（XString_toUtf8 空串返回 NULL）。 */
+static XAction* xq_ctlMenuAction(const XMenu* menu, const char* needle)
+{
+    const XVector* v;
+    size_t i;
+    size_t n;
+    if (!menu) return NULL;
+    v = XMenu_actions(menu);
+    n = v ? XVector_size_base((const XContainer*)v) : 0;
+    for (i = 0; i < n; ++i) {
+        XAction* a = *(XAction**)XVector_at_base(v, (int64_t)i);
+        const XString* s = a ? XAction_text_const(a) : NULL;
+        const char* t = s ? XString_toUtf8(s) : NULL;
+        if (t && strstr(t, needle)) return a;
+    }
+    return NULL;
+}
+
+XQ_TEST(XTextControl, createStandardContextMenuAtPosition)
+{
+    XTextControl* ctl = XTextControl_create();
+    XTextControl* linkCtl = XTextControl_create();
+    XMenu* menu;
+    XAction* copy;
+    XRect r;
+    XPoint pt;
+    XQ_REQUIRE(ctl != NULL && linkCtl != NULL);
+
+    XTextControl_setPlainText(ctl, "alpha\nbeta\ngamma");
+    XTextControl_setTextCursor(ctl, 10, 6, false); /* 选区 [6,10) = beta。 */
+
+    /* 无参版：按全局选区，复制可用。 */
+    menu = XTextControl_createStandardContextMenu(ctl);
+    XQ_REQUIRE(menu != NULL);
+    copy = xq_ctlMenuAction(menu, "复制");
+    XQ_REQUIRE(copy != NULL);
+    XQ_CHECK(XAction_isEnabled(copy));
+    XClassDelete((XClass*)menu);
+
+    /* 带位置：选区内 (9) -> 复制可用；选区外 (2) -> 复制灰化。
+       后一条杀死「忽略 contentPos 直接建无参菜单」的旧行为。 */
+    r = XTextControl_cursorRectAt(ctl, 9);
+    pt.x = r.x + 1;
+    pt.y = r.y + r.height / 2;
+    menu = XTextControl_createStandardContextMenuAt(ctl, &pt);
+    XQ_REQUIRE(menu != NULL);
+    copy = xq_ctlMenuAction(menu, "复制");
+    XQ_REQUIRE(copy != NULL);
+    XQ_CHECK_MSG(XAction_isEnabled(copy), "选区内 -> 复制可用");
+    XClassDelete((XClass*)menu);
+
+    r = XTextControl_cursorRectAt(ctl, 2);
+    pt.x = r.x + 1;
+    pt.y = r.y + r.height / 2;
+    menu = XTextControl_createStandardContextMenuAt(ctl, &pt);
+    XQ_REQUIRE(menu != NULL);
+    copy = xq_ctlMenuAction(menu, "复制");
+    XQ_REQUIRE(copy != NULL);
+    XQ_CHECK_MSG(!XAction_isEnabled(copy), "选区外 -> 复制灰化");
+    XClassDelete((XClass*)menu);
+
+    /* NULL 位置退回无参版语义。 */
+    menu = XTextControl_createStandardContextMenuAt(ctl, NULL);
+    XQ_REQUIRE(menu != NULL);
+    copy = xq_ctlMenuAction(menu, "复制");
+    XQ_REQUIRE(copy != NULL);
+    XQ_CHECK(XAction_isEnabled(copy));
+    XClassDelete((XClass*)menu);
+
+    /* 无选区但位置命中锚点：映射 Qt 的「复制链接地址」-> 复制可用；
+       无参版此刻复制灰化。这条锁定锚点状态参与位置敏感判定。 */
+    XTextControl_setPlainText(linkCtl, "head");
+    XTextControl_appendHtml(linkCtl, "<a href=\"http://example.com\">link</a>");
+    r = XTextControl_cursorRectAt(linkCtl, 6); /* 锚点内第二个字形。 */
+    pt.x = r.x + 1;
+    pt.y = r.y + r.height / 2;
+    menu = XTextControl_createStandardContextMenu(linkCtl);
+    XQ_REQUIRE(menu != NULL);
+    copy = xq_ctlMenuAction(menu, "复制");
+    XQ_REQUIRE(copy != NULL);
+    XQ_CHECK(!XAction_isEnabled(copy));
+    XClassDelete((XClass*)menu);
+    menu = XTextControl_createStandardContextMenuAt(linkCtl, &pt);
+    XQ_REQUIRE(menu != NULL);
+    copy = xq_ctlMenuAction(menu, "复制");
+    XQ_REQUIRE(copy != NULL);
+    XQ_CHECK_MSG(XAction_isEnabled(copy), "锚点处 -> 复制（链接）可用");
+    XClassDelete((XClass*)menu);
+
+    XQ_CHECK(XTextControl_createStandardContextMenuAt(NULL, &pt) == NULL);
+    XClassDelete((XClass*)linkCtl);
+    XClassDelete((XClass*)ctl);
+}
+
+/* ==================== 第八波 TEXT 差距回归锁：XTextEdit 带位置右键菜单 ====
+ * Qt 原文：qtextedit.h:147-148（无参 / const QPoint& 两版）、
+ *          qtextedit.cpp:1956-1976（无参版 QPointF() 不带位置；带位置版
+ *          position 传 control，据点击处启用位置敏感动作）。
+ * XTextEdit 原只有无参版 XTextEdit_createStandardContextMenu，无法按点击点
+ * 灰化选区动作；本锁调用 XTextEdit_createStandardContextMenu_2，断言选区内
+ * 复制可用、选区外复制灰化（杀死「忽略位置」旧行为），并验 NULL 退回无参版。 */
+
+XQ_TEST(XTextEdit, standardContextMenuAtUsesClickPosition)
+{
+    XTextEdit* te = XTextEdit_create(NULL, 0);
+    XMenu* menu;
+    XAction* copy;
+    XRect r;
+    XPoint pt;
+    XQ_REQUIRE(te != NULL);
+    XQ_REQUIRE(te->m_editor != NULL);
+    XQ_REQUIRE(te->m_editor->m_control != NULL);
+
+    XTextEdit_setPlainText(te, "alpha\nbeta\ngamma");
+    /* 选区 [6,10) = "beta"（控制器签名 (position, anchor, ...)）。 */
+    XTextControl_setTextCursor(te->m_editor->m_control, 10, 6, false);
+
+    /* 无参版：全局有选区 ⇒ 复制可用（旧路径保持不变）。 */
+    menu = XTextEdit_createStandardContextMenu(te);
+    XQ_REQUIRE(menu != NULL);
+    copy = xq_ctlMenuAction(menu, "复制");
+    XQ_REQUIRE(copy != NULL);
+    XQ_CHECK(XAction_isEnabled(copy));
+    XClassDelete((XClass*)menu);
+
+    /* 带位置：点在选区内 (1,3) -> 绝对 9 ⇒ 复制可用。
+       XTextEdit_cursorRectAt 的 x 含行左留白 2px，+1 落入该字形。 */
+    r = XTextEdit_cursorRectAt(te, 1, 3);
+    pt.x = r.x + 1;
+    pt.y = r.y + r.height / 2;
+    menu = XTextEdit_createStandardContextMenu_2(te, &pt);
+    XQ_REQUIRE(menu != NULL);
+    copy = xq_ctlMenuAction(menu, "复制");
+    XQ_REQUIRE(copy != NULL);
+    XQ_CHECK_MSG(XAction_isEnabled(copy), "选区内右键 -> 复制应可用");
+    XClassDelete((XClass*)menu);
+
+    /* 带位置：点在选区外 (0,2) -> 绝对 2 ⇒ 复制灰化。这条杀死「XTextEdit
+       无带位置入口 / 忽略位置直接转发无参版」的旧行为（那时复制仍启用）。 */
+    r = XTextEdit_cursorRectAt(te, 0, 2);
+    pt.x = r.x + 1;
+    pt.y = r.y + r.height / 2;
+    menu = XTextEdit_createStandardContextMenu_2(te, &pt);
+    XQ_REQUIRE(menu != NULL);
+    copy = xq_ctlMenuAction(menu, "复制");
+    XQ_REQUIRE(copy != NULL);
+    XQ_CHECK_MSG(!XAction_isEnabled(copy), "选区外右键 -> 复制应灰化");
+    XClassDelete((XClass*)menu);
+
+    /* NULL 位置退回无参版语义（仍有选区 ⇒ 复制可用）；NULL 控件返回 NULL。 */
+    menu = XTextEdit_createStandardContextMenu_2(te, NULL);
+    XQ_REQUIRE(menu != NULL);
+    copy = xq_ctlMenuAction(menu, "复制");
+    XQ_REQUIRE(copy != NULL);
+    XQ_CHECK(XAction_isEnabled(copy));
+    XClassDelete((XClass*)menu);
+    XQ_CHECK(XTextEdit_createStandardContextMenu_2(NULL, &pt) == NULL);
+    XClassDelete((XClass*)te);
+}
+#endif /* XMENU_ON */
 
 #endif /* XWIDGET_ON && XABSTRACTSCROLLAREA_ON && XPLAINTEXTEDIT_ON && XTEXTEDIT_ON */

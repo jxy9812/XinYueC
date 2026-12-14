@@ -309,7 +309,7 @@ XQ_TEST(XProcess, channelSignalsEndToEnd)
     XQ_REQUIRE(out != NULL);
     XQ_EQ_I64((long long)XByteArray_size_base((const XContainer*)out), 3);
     XQ_CHECK(XByteArray_data(out) != NULL
-             && memcmp(XByteArray_data(out), "hi\n", 3) == 0);
+             && XMemcmp(XByteArray_data(out), "hi\n", 3) == 0);
     XClassDelete((XClass*)out);
 
     /* close 之后不得重发 readChannelFinished（基类 close 的通道收口不能

@@ -139,9 +139,9 @@ static void xfocusframe_updateSize(XFocusFrame* self)
     xfocusframe_applyMask(self, geom.width, geom.height, hmargin, vmargin);
 }
 
-/** @brief 重挂父级并按目标几何/显隐同步（对标 QFocusFramePrivate::
- *         update，qfocusframe.cpp:31-46：setParent(frameParent) +
- *         updateSize + show/stackUnder）。 */
+/** @brief 重挂父级并按目标几何贴合、按「父矩形相交」判显隐（对标
+ *         QFocusFramePrivate::update，qfocusframe.cpp:31-45：setParent
+ *         (frameParent) + updateSize + show/stackUnder）。 */
 static void xfocusframe_update(XFocusFrame* self)
 {
     XWidget* frameParent;
@@ -157,11 +157,16 @@ static void xfocusframe_update(XFocusFrame* self)
                           XWidget_parentWidget(self->m_widget), 0);
     xfocusframe_updateSize(self);
     frameParent = XWidget_parentWidget((XWidget*)self);
-    /* 显隐判据对齐 Qt（qfocusframe.cpp:36-44）：目标未隐藏**且**框体与父
-     * 控件矩形相交才显示，否则隐藏——目标被滚出视口/挪到父控件外时，
-     * Qt 收框，本实现此前只按目标显隐位判定，框体留在父控件外仍被画出。 */
-    showFrame = !XWidget_isHidden(self->m_widget);
-    if (showFrame && frameParent) {
+    /* 显隐判据对齐 Qt（qfocusframe.cpp:36-44）：**只**看框体与父控件矩形
+     * 是否相交，相交即显示、否则隐藏——无目标 isHidden 项（Qt 原文
+     * `if (q->parentWidget()->rect().intersects(q->geometry()))`，对已
+     * 隐藏目标 setWidget 框体同样 show；而目标本就隐藏、之后不会再收到
+     * Hide 事件，收框只能由 eventFilter 的 Hide/StyleChange 分支承担，
+     * qfocusframe.cpp:252-255（即本文件 VXFocusFrame_eventFilter 的
+     * HIDE/STYLE_CHANGE 分支）。目标被滚出视口/挪到父控件外时父矩形
+     * 不相交，仍在此收框。 */
+    showFrame = false;
+    if (frameParent) {
         XRect parentRect = XWidget_rect(frameParent);
         XRect frameGeom = XWidget_geometry((const XWidget*)self);
         showFrame = XRect_intersects(&parentRect, &frameGeom) != 0;

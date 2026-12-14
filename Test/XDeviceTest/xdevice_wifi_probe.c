@@ -24,6 +24,7 @@
  *                - 扫描 0 条且 4 秒超时       周边无可用 AP（正常）
  */
 #include <stdio.h>
+#include "XMemory.h"
 #include <stdlib.h>
 #include <string.h>
 
@@ -90,7 +91,7 @@ static void probeDeviceContract(XFd fd)
     int err;
 
     /* 属性读写：合法属性（能力位）应读得出。 */
-    memset(&variant, 0, sizeof(variant));
+    XMemset(&variant, 0, sizeof(variant));
     XVariant_init(&variant, NULL, 0, XVariantType_NULL);
     ok = XDevice_getProperty(fd, XDeviceWiFiProperty_Capabilities, &variant);
     printf("== L0 契约: 读属性 %s caps=0x%04x\n", ok ? "成功" : "失败",
@@ -98,7 +99,7 @@ static void probeDeviceContract(XFd fd)
     XClassDeinit((XClass*)&variant);
 
     /* 属性写入：无线属性均为只读，写入应被拒并留下错误码。 */
-    memset(&variant, 0, sizeof(variant));
+    XMemset(&variant, 0, sizeof(variant));
     XVariant_init(&variant, NULL, 0, XVariantType_NULL);
     XVariant_setValue_int(&variant, 1);
     ok = XDevice_setProperty(fd, XDeviceWiFiProperty_Capabilities, &variant);
@@ -109,7 +110,7 @@ static void probeDeviceContract(XFd fd)
            ok ? "被接受" : "被拒", err, (int)XDeviceError_InvalidArgument);
 
     /* 未知属性应失败。 */
-    memset(&variant, 0, sizeof(variant));
+    XMemset(&variant, 0, sizeof(variant));
     XVariant_init(&variant, NULL, 0, XVariantType_NULL);
     ok = XDevice_getProperty(fd, 0x7FFFFF00u, &variant);
     XClassDeinit((XClass*)&variant);

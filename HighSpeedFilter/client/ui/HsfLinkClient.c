@@ -224,7 +224,7 @@ static void hsfLcParseEnvelope(const uint8_t* data, uint32_t len,
                 if (u8) {
                     size_t n = strlen(u8);
                     if (n >= errCap) n = errCap - 1;
-                    memcpy(outErr, u8, n);
+                    XMemcpy(outErr, u8, n);
                     outErr[n] = '\0';
                 }
             }
@@ -730,7 +730,7 @@ static void hsfLcOnAutoAlarm(const uint8_t* data, uint32_t len)
         return;
     }
     /* [栈上局部结构体交给框架：先 memset]（AGENTS 铁律）。 */
-    memset(&alarm, 0, sizeof(alarm));
+    XMemset(&alarm, 0, sizeof(alarm));
     alarm.m_dev = -1;        /* 缺键（老服务端）⇒ 按"自动运行"显示。 */
     v = XBsonDocument_value_keyUtf8(doc, HSF_KEY_AUTOALARM_KIND);
     if (v) alarm.m_kind = XBsonValue_toInt32(v, 0);
@@ -1523,7 +1523,7 @@ bool HsfLinkClient_testDispatchResponse(uint16_t msgCode,
     XLinkFrameHeader frame;
 
     if (!payload && len > 0) return false;
-    memset(&frame, 0, sizeof(frame));
+    XMemset(&frame, 0, sizeof(frame));
     frame.m_msgClass = XLinkMsgClass_Response;
     frame.m_msgCode = msgCode;
     frame.m_payloadLen = len;
@@ -1653,19 +1653,19 @@ static void hsfLcResetConnectionState(void)
     int i;
     /* 遥测解码快照（新连接尚无任何数据）。 */
 #if XVFD_ON
-    memset(&s_lc.m_vfdStatus, 0, sizeof(s_lc.m_vfdStatus));
+    XMemset(&s_lc.m_vfdStatus, 0, sizeof(s_lc.m_vfdStatus));
 #endif
     s_lc.m_vfdValid = false;
     s_lc.m_vfdLastMs = 0;          /* 新连线：新鲜度与补拍节流从头计。 */
-    memset(s_lc.m_aiUa, 0, sizeof(s_lc.m_aiUa));
+    XMemset(s_lc.m_aiUa, 0, sizeof(s_lc.m_aiUa));
     s_lc.m_aiMask = 0;
     s_lc.m_aiCount = 0;
     s_lc.m_aiValid = false;
     s_lc.m_aiLastMs = 0;
-    memset(s_lc.m_tempHumState, 0, sizeof(s_lc.m_tempHumState));
+    XMemset(s_lc.m_tempHumState, 0, sizeof(s_lc.m_tempHumState));
     s_lc.m_lastTempHumReqMs = 0;   /* 新连线：补拍节流重新起算。 */
-    memset(s_lc.m_flowMeterState, 0, sizeof(s_lc.m_flowMeterState));
-    memset(s_lc.m_lastSnapReqMs, 0, sizeof(s_lc.m_lastSnapReqMs));
+    XMemset(s_lc.m_flowMeterState, 0, sizeof(s_lc.m_flowMeterState));
+    XMemset(s_lc.m_lastSnapReqMs, 0, sizeof(s_lc.m_lastSnapReqMs));
     /* 应答观测。 */
     s_lc.m_lastCmdOk = false;
     s_lc.m_lastCmdErr[0] = '\0';
@@ -1686,7 +1686,7 @@ static void hsfLcResetConnectionState(void)
     s_lc.m_autoStageTotalMs = 0;
     s_lc.m_autoStageKnown = false;
     /* 设备健康。 */
-    memset(s_lc.m_dev, 0, sizeof(s_lc.m_dev));
+    XMemset(s_lc.m_dev, 0, sizeof(s_lc.m_dev));
     s_lc.m_devCount = 0;
     s_lc.m_devSeq = 0;
     /* 首连判定：新连线重新计（登录窗靠它区分「首连失败」与「断线重连」）。 */
@@ -2182,7 +2182,7 @@ static bool hsfLcParseValves(const uint8_t* data, uint32_t len)
             HsfLinkValveAlarm alarm;
             char key[32];
             XBsonValue* av;
-            memset(&alarm, 0, sizeof(alarm));
+            XMemset(&alarm, 0, sizeof(alarm));
             alarm.m_index = -1;
             snprintf(key, sizeof(key), "a%d_%s", i, HSF_KEY_ALARM_VALVE_INDEX);
             av = XBsonDocument_value_keyUtf8(doc, key);
@@ -2713,7 +2713,7 @@ bool HsfLinkClient_vfdJogRelease(void)
      * 超时（600ms）。旧实现发普通 Stop——也能停，但语义不清（服务端会把
      * 它当"减速停机"命令），且与 Python 客户端的 {"op":101} 不一致。 */
     XVfdControlRequest req;
-    memset(&req, 0, sizeof(req));
+    XMemset(&req, 0, sizeof(req));
     req.m_op = (XVfdOperation)HSF_OP_JOG_RELEASE;
     return HsfLinkClient_vfdControl(&req);
 }
@@ -2960,7 +2960,7 @@ static bool hsfLcParseLogPage(const uint8_t* data, uint32_t len)
     int i;
     uint32_t seq = s_lc.m_logPage.m_seq;
 
-    memset(&s_lc.m_logPage, 0, sizeof(s_lc.m_logPage));
+    XMemset(&s_lc.m_logPage, 0, sizeof(s_lc.m_logPage));
     s_lc.m_logPage.m_seq = seq;
     if (!data || len == 0) return false;
     doc = XBsonDocument_create();

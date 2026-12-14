@@ -40,7 +40,7 @@ XMqttPublishProperties* XMqttPublishProperties_create_copy(const XMqttPublishPro
 void XMqttPublishProperties_init(XMqttPublishProperties* prop)
 {
     if (!prop) return;
-    memset(prop, 0, sizeof(XMqttPublishProperties));
+    XMemset(prop, 0, sizeof(XMqttPublishProperties));
     XClass_init((XClass*)prop);
     XClassGetVtable(prop) = XMqttPublishProperties_class_init();
 }
@@ -189,7 +189,7 @@ XMqttMessageStatusProperties* XMqttMessageStatusProperties_create_copy(const XMq
 void XMqttMessageStatusProperties_init(XMqttMessageStatusProperties* prop)
 {
     if (!prop) return;
-    memset(prop, 0, sizeof(XMqttMessageStatusProperties));
+    XMemset(prop, 0, sizeof(XMqttMessageStatusProperties));
     XClass_init((XClass*)prop);
     XClassGetVtable(prop) = XMqttMessageStatusProperties_class_init();
 }

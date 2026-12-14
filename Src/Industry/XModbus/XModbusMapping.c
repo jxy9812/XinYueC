@@ -63,7 +63,7 @@ void XModbusMapping_init(XModbusMapping* map)
     if (!map) return;
     XClass_init(map);
     XClassGetVtable(map) = XModbusMapping_class_init();
-    memset(((XClass*)map) + 1, 0, sizeof(XModbusMapping) - sizeof(XClass));
+    XMemset(((XClass*)map) + 1, 0, sizeof(XModbusMapping) - sizeof(XClass));
     for (int i = 0; i < 4; ++i) {
         map->m_ranges[i] = XVector_create_ex(XCLASS_DEFAULT_MEMORY_TYPE,
                                              sizeof(XModbusMapRange), false);
@@ -234,7 +234,7 @@ int XModbusMapping_resolveSegments_const(const XModbusMapping* map,
         needed++;
         if (produced < outCap) {
             XModbusMapSegment* s = &out[produced++];
-            memset(s, 0, sizeof(*s));
+            XMemset(s, 0, sizeof(*s));
             s->type = (uint16_t)type;
             s->range = *r;
             s->virtualStart = (uint16_t)segStart;

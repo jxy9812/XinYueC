@@ -841,10 +841,19 @@ static void xdt_emitPartChanged(XDateTimeEdit* self, const XDateTime* old)
         XTime_compare(&old->m_time, &self->m_dateTime.m_time) != 0;
     if (dateChanged || timeChanged)
         xdt_emitChanged(self);
-    if (dateChanged)
-        xdt_emitDate(self);
-    if (timeChanged)
-        xdt_emitTime(self);
+    /* [2026-12-11 第五波 WIDGET] Qt 的 emitSignals 只在
+     * `dodate = sections & DateSectionMask` / `dotime = sections &
+     * TimeSectionMask` 时才发对应信号（qdatetimeedit.cpp:2294/2296/
+     * 2308-2310）。此前 X 无段掩码门：纯时间格式改值也发 dateChanged、
+     * 纯日期格式改值也发 timeChanged（订阅方收到「没显示的段变了」）。
+     * 按当前 displayFormat 的可见段门控。 */
+    {
+        int sections = XDateTimeEdit_displayedSections(self);
+        if (dateChanged && (sections & XDT_DATE_SECTION_MASK))
+            xdt_emitDate(self);
+        if (timeChanged && (sections & XDT_TIME_SECTION_MASK))
+            xdt_emitTime(self);
+    }
 #if XCALENDARWIDGET_ON
     xdt_syncPopupValue(self);
 #endif
@@ -3930,8 +3939,8 @@ static void VXDateTimeEdit_focusInEvent(XWidget* self, XEvent* event)
 
 /** @brief 清空虚槽重载（对标 QDateTimeEdit::clear() → QDateTimeEditPrivate::
  *         clearSection qdatetimeedit.cpp:1975-1991）：仅把当前分段的显示
- *         文本替换为等宽空格（值不动、光标回段首），非基类的「清空全部
- *         文本+cleared 待解释」语义。分段不在格式中时不动作。 */
+ *         文本替换为等宽空格（值不动、**光标保持调用前的位置**），非基类
+ *         的「清空全部文本+cleared 待解释」语义。分段不在格式中时不动作。 */
 static void VXDateTimeEdit_clear(XAbstractSpinBox* self)
 {
     XDateTimeEdit* edit = (XDateTimeEdit*)self;
@@ -3944,10 +3953,15 @@ static void VXDateTimeEdit_clear(XAbstractSpinBox* self)
     int index = -1;
     int i;
     int bStart;
+    int cursorPos;
     if (!edit) return;
     xdt_commitTyping(edit, false);
     line = XAbstractSpinBox_lineEdit(self);
     if (!line) return;
+    /* Qt clearSection 先记光标位（qdatetimeedit.cpp:1978
+     * `int cursorPos = edit->cursorPosition();`），替换后再恢复原位
+     * （:1989 `edit->setCursorPosition(cursorPos);`）——不跳段首。 */
+    cursorPos = XLineEdit_cursorPosition(line);
     xdt_render(edit, buf, sizeof(buf), ranges, XDT_SECTION_MAX, &count);
     n = xdt_tokenizeTyped(xdt_effectiveFormat(edit), toks, XDT_SECTION_MAX,
                       xdt_tokenParserType(edit));
@@ -3960,7 +3974,7 @@ static void VXDateTimeEdit_clear(XAbstractSpinBox* self)
      * t.replace(pos, size, spaces)）。 */
     for (i = 0; i < ranges[index].len; ++i) buf[bStart + i] = ' ';
     XLineEdit_setText(line, buf);
-    XLineEdit_setCursorPosition(line, ranges[index].start);
+    XLineEdit_setCursorPosition(line, cursorPos);
 }
 
 /** @brief 按样式取下拉箭头子矩形（无样式回退右缘 16px 列，与回退
@@ -4091,7 +4105,13 @@ static XSize VXDateTimeEdit_minimumSizeHintSlot(const XWidget* self)
 {
     if (!self) { XSize out; XSize_init(&out, -1, -1); return out; }
     xdatetimeedit_updateSizeHint((XDateTimeEdit*)self);
-    return XClass_Parent(XWidget, EXWidget_MinimumSizeHint,
+    /* [2026-12-11 第五波 WIDGET] QDateTimeEdit 不覆写 minimumSizeHint：
+     * 它的 sizeHint 缓存时把 cachedMinimumSizeHint 一并写为同值
+     * （qdatetimeedit.cpp:1105-1107 注释原文 "essentially make
+     * minimumSizeHint return the same as sizeHint for datetimeedits"）。
+     * 此前本库另算 (textW/2, textH) ⇒ 最小宽只有一半，压缩布局下把日期
+     * 文本裁掉半个字段。现经基类尺寸提示路径回落到同一 sizeHint。 */
+    return XClass_Parent(XWidget, EXWidget_SizeHint,
                          XSize (*)(const XWidget*))(self);
 }
 
@@ -4217,7 +4237,10 @@ static void xdatetimeedit_updateSizeHint(XDateTimeEdit* self)
         hint.height = textH + fw * 2;
     }
     XWidget_setSizeHint((XWidget*)self, &hint);
-    XSize_init(&minHint, textW / 2, textH);
+    /* [2026-12-11 第五波 WIDGET] Qt QDateTimeEdit::sizeHint 同时把
+     * cachedMinimumSizeHint 写为同值（qdatetimeedit.cpp:1105-1107），
+     * 故两枚提示同源。旧实现另算 (textW/2, textH) 与 Qt 不符。 */
+    minHint = hint;
     XWidget_setMinimumSizeHint((XWidget*)self, &minHint);
 }
 
@@ -4715,6 +4738,7 @@ void XDateTimeEdit_setDateTimeRange(XDateTimeEdit* self,
 void XDateTimeEdit_setDisplayFormat(XDateTimeEdit* self,
                                     const char* utf8)
 {
+    int oldIndex;
     if (!self) return;
     /* 对标 Qt setDisplayFormat 的 parseFormat 守卫（qdatetimeedit.cpp:929
      * `if (d->parseFormat(format))`）：不含任何可识别分段的格式不设置、
@@ -4725,29 +4749,31 @@ void XDateTimeEdit_setDisplayFormat(XDateTimeEdit* self,
                               xdt_tokenParserType(self)) == 0)
             return;
     }
+    /* [2026-12-11 第五波 WIDGET] 先记旧格式下的段索引（改格式前取），
+     * Qt 的语义是保持索引位置、越界夹末段（qdatetimeedit.cpp:950
+     * `d->currentSectionIndex = qMin(d->currentSectionIndex,
+     * d->sectionNodes.size() - 1)`）。 */
+    oldIndex = XDateTimeEdit_currentSectionIndex(self);
     if (!self->m_displayFormat) self->m_displayFormat = XString_create();
     if (self->m_displayFormat)
         XString_assign_utf8(self->m_displayFormat, utf8 ? utf8 : "");
     /* 格式变化后键入累积段的序号/位宽失配：丢弃中间态（下次键入按
      * 新格式重启）。 */
     xdt_resetTyping(self);
-    /* 对标 qdatetimeedit.cpp:950：currentSectionIndex 越段回正——当前
-     * 分段不在新格式中时落到首段（否则点击/步进定位错段）。 */
+    /* 对标 qdatetimeedit.cpp:950：保持 currentSectionIndex 位置并夹到
+     * 新格式末段；此前按段码找、找不到落首段，与 Qt 不符（例如格式从
+     * "yyyy-MM-dd hh:mm:ss" 切到 "hh:mm" 时 Qt 仍停在第 3 段=秒/末段，
+     * 旧实现回落到首段=时）。 */
     {
         XdtSectionTok toks[XDT_SECTION_MAX];
         int n = xdt_tokenizeTyped(xdt_effectiveFormat(self), toks,
                                   XDT_SECTION_MAX,
                                   xdt_tokenParserType(self));
         if (n > 0) {
-            int i;
-            bool found = false;
-            for (i = 0; i < n; ++i) {
-                if (toks[i].code == self->m_currentSection) {
-                    found = true;
-                    break;
-                }
-            }
-            if (!found) self->m_currentSection = toks[0].code;
+            int index = oldIndex;
+            if (index < 0) index = 0;
+            if (index >= n) index = n - 1;
+            self->m_currentSection = toks[index].code;
         }
     }
     /* 对标 qdatetimeedit.cpp:951-965：按新格式的分段构成收窄范围与值。

@@ -1,4 +1,5 @@
 ﻿#include"XVariantTest.h"
+#include "XMemory.h"
 #include"XVariant.h"
 #include"XString.h"
 #include"XTestMenu.h"
@@ -171,7 +172,7 @@ static bool test_reinit_releases_old(void)
 	XVariant v;
 	bool ok = true;
 	uint32_t a = 0xAAAA1111u, b = 0xBBBB2222u;
-	memset(&v, 0, sizeof(v));
+	XMemset(&v, 0, sizeof(v));
 	XVariant_init(&v, &a, sizeof(a), XVariantType_Uint32);
 	if (XVariant_toUint32(&v) != a)
 	{
@@ -233,7 +234,7 @@ static bool test_heap_ownership_contract(void)
 		size_t* blob = (size_t*)XMalloc_System(sizeof(size_t) * 4);
 		if (blob)
 		{
-			memset(blob, 0x5A, sizeof(size_t) * 4);
+			XMemset(blob, 0x5A, sizeof(size_t) * 4);
 			XVariant_setDataRef(m, blob, sizeof(size_t) * 4, XVariantType_Ptr);
 			if (XVariant_dataSize(m) != sizeof(size_t) * 4 ||
 				XVariant_data(m) != (void*)blob)
@@ -263,7 +264,7 @@ static bool test_zeroed_path_unchanged(void)
 	XVariant v;
 	bool ok = true;
 	int src = 4321;
-	memset(&v, 0, sizeof(v));
+	XMemset(&v, 0, sizeof(v));
 	XVariant_init(&v, &src, sizeof(src), XVariantType_Int);
 	if (XVariant_toInt(&v) != 4321)
 	{
@@ -274,7 +275,7 @@ static bool test_zeroed_path_unchanged(void)
 	/* XProperty 等模块的既有 memset+init 用法 */
 	{
 		XVariant z;
-		memset(&z, 0, sizeof(z));
+		XMemset(&z, 0, sizeof(z));
 		XVariant_init(&z, NULL, 0, XVariantType_NULL);
 		if (XVariant_data(&z) != NULL)
 		{

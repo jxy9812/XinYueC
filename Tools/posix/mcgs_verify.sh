@@ -127,7 +127,7 @@ if want scroll; then
 fi
 
 # ---- 4b. 缺陷 A：短 tap 不得被误合成为「长按→右键」（button=2）----
-# 判据来源：docs/xgui/2026-10-29-文件对话框点击卡死与CPU占满排查.md §缺陷A
+# 判据来源：docs/xgui/history/归档合订本_202609-202611.md#chapter-10 §缺陷A
 # （设备上真人短 tap 频繁落成 mousePress button=2，用户「点了等于没点」）。
 if want tapright; then
     if demo_alive; then

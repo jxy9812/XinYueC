@@ -160,9 +160,9 @@ static void xesp_softap_start(void)
 
     wifi_softap_dhcps_stop();
     if (!wifi_softap_get_config(&ap)) {
-        memset(&ap, 0, sizeof ap);
+        XMemset(&ap, 0, sizeof ap);
     }
-    memcpy(ap.ssid, "XinYueAP", 8);
+    XMemcpy(ap.ssid, "XinYueAP", 8);
     ap.ssid_len = 8;
     ap.password[0] = 0;
     ap.authmode = AUTH_OPEN;
@@ -172,7 +172,7 @@ static void xesp_softap_start(void)
     if (ap.beacon_interval < 100 || ap.beacon_interval > 60000) ap.beacon_interval = 100;
     wifi_softap_set_config_current(&ap);
 
-    memset(&ip, 0, sizeof ip);
+    XMemset(&ip, 0, sizeof ip);
     IP4_ADDR(&ip.ip,      192, 168, 4, 1);
     IP4_ADDR(&ip.netmask, 255, 255, 255, 0);
     IP4_ADDR(&ip.gw,      192, 168, 4, 1);
@@ -233,7 +233,7 @@ static XEspConnSlot* xesp_slot_alloc(void)
 {
     for (int i = 1; i < XESP_NET_SLOTS; ++i) {
         if (!g_slots[i].m_inUse) {
-            memset(&g_slots[i], 0, sizeof(XEspConnSlot));
+            XMemset(&g_slots[i], 0, sizeof(XEspConnSlot));
             g_slots[i].m_inUse = true;
             return &g_slots[i];
         }
@@ -248,8 +248,8 @@ static XEspConnSlot* xesp_slot_alloc(void)
 void XDeviceNetwork_ensureInit(void)
 {
     if (g_inited) return;
-    memset(g_slots, 0, sizeof g_slots);
-    memset(&g_rxRing, 0, sizeof g_rxRing);
+    XMemset(g_slots, 0, sizeof g_slots);
+    XMemset(&g_rxRing, 0, sizeof g_rxRing);
     xesp_softap_start();
     g_inited = true;
 }
@@ -321,12 +321,12 @@ XDeviceNetworkServerHandle XDeviceNetwork_serverCreate(XFd deviceFd,
     XEspConnSlot* s = &g_slots[XESP_SERVER_SLOT];
     if (s->m_inUse) return -1;       /* 单 server 用例 */
 
-    memset(s, 0, sizeof *s);
+    XMemset(s, 0, sizeof *s);
     s->m_inUse = true;
     s->m_conn.type = ESPCONN_TCP;
     s->m_conn.state = ESPCONN_NONE;
     s->m_conn.proto.tcp = &s->m_tcp;
-    memset(&s->m_tcp, 0, sizeof s->m_tcp);
+    XMemset(&s->m_tcp, 0, sizeof s->m_tcp);
     s->m_tcp.local_port = port;
     espconn_regist_connectcb(&s->m_conn, xesp_onConnect);
     espconn_regist_reconcb(&s->m_conn, xesp_onDisconnect);
@@ -491,7 +491,7 @@ bool XDeviceNetwork_queryInterfaceConfig(uint32_t ifIndex,
                                          XDeviceNetworkInterfaceConfig* config)
 {
     if (ifIndex != 1 || !config) return false;
-    memset(config, 0, sizeof *config);
+    XMemset(config, 0, sizeof *config);
     struct ip_info ip;
     wifi_get_ip_info(SOFTAP_IF, &ip);
     /* 具体字段按 XDeviceNetworkInterfaceConfig 布局填——IPv4 地址/掩码/网关 */

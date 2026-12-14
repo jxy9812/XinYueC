@@ -1,0 +1,517 @@
+diff --git a/Src/XCore/XCode/XDateTime/XTimeZone.c b/Src/XCore/XCode/XDateTime/XTimeZone.c
+--- a/Src/XCore/XCode/XDateTime/XTimeZone.c
++++ b/Src/XCore/XCode/XDateTime/XTimeZone.c
+@@ -38,6 +38,22 @@
+  *             动态数组用 XMalloc_System/XFree_System（异质记录，手写解析缓冲
+  *             合理）；字符串用 XStrlen/XString_toUtf8_length（XStringUtils.h）。
+  */
++#if defined(_WIN32)
++/* Windows 动态 DST 后端需要 Vista+ 的 DYNAMIC_TIME_ZONE_INFORMATION /
++ * GetTimeZoneInformationForYear 声明；版本宏必须在 windows.h 之前落定。
++ * 其余平台此段整体不编译，Linux 构建路径零变化。 */
++#ifndef WIN32_LEAN_AND_MEAN
++#define WIN32_LEAN_AND_MEAN
++#endif
++#ifndef NOMINMAX
++#define NOMINMAX   /* 本文件有 `int max` 形参；windows.h 的 max 宏会破坏它。 */
++#endif
++#if !defined(_WIN32_WINNT) || _WIN32_WINNT < 0x0600
++#undef _WIN32_WINNT
++#define _WIN32_WINNT 0x0600   /* GetTimeZoneInformationForYear 的最低版本。 */
++#endif
++#endif
++
+ #include "XTimeZone.h"
+ #include "XStringUtils.h"
+ #include "XDeviceFile.h"
+@@ -47,6 +63,10 @@
+ /* 儒略日存取（XDate_toJulianDay/fromJulianDay）已正式公开在 XDate.h
+  * （XDateTime.h 依赖链已含），原过渡桥 XDateTimeJdn_Protected.h 已删除。 */
+ #include <string.h>
++#if defined(_WIN32)
++#include <windows.h>
++#include <stdlib.h>   /* qsort：Windows 合成 transition 表排序。 */
++#endif
+ 
+ /* ---- 常量（对标 Qt qtimezoneprivate.cpp） ---- */
+ #define XTZ_MIN_OFFSET_SECS (-16 * 3600)
+@@ -1244,6 +1264,398 @@
+     return tz;
+ }
+ 
++#if defined(_WIN32)
++/* ==================== Windows 动态 DST 后端（2026-12-12 批次草案） ====================
++ * 对标 Qt 6.8 QWinTimeZonePrivate（qtimezoneprivate_win.cpp）：
++ *   - 当前规则/名称：GetTimeZoneInformation；
++ *   - 时区 id：GetDynamicTimeZoneInformation 的 TimeZoneKeyName（Vista+，
++ *     与注册表 "Time Zones\\<key>" 的键名同源）；
++ *   - 逐年历史/未来规则：GetTimeZoneInformationForYear（Vista+；内部读
++ *     注册表 Dynamic DST 的 TZI。pdtzi=NULL 表示当前系统时区）。
++ *
++ * 本库求值器只认「transition 表 + POSIX 规则外推」两种承载
++ * （XTimeZonePrivate）⇒ 这里把逐年的两条 Windows 规则合成为 transition
++ * 表：每年标准时切换/夏令时切换各一条，覆盖 1900..2037（与 TZif 32 位
++ * 惯例同代界）；2037 之后沿用最后一年的 POSIX M 规则外推，复用既有
++ * xtz_posixYearTransitionList 求值器，不新增第二套算法。
++ *
++ * 两个 Windows 特有口径：
++ *   - SYSTEMTIME 年度规则的 wDay 是「第 n 个星期几」，1..4 + 5=最后一个，
++ *     wDayOfWeek 0=Sunday；与 POSIX Mm.w.d 同义，直接复用
++ *     xtz_monthWeekDowDay。
++ *   - 无 DST 年份的标准时变更在 Windows API 里表现为「年初假 DST」；
++ *     这里按 01-01 00:00 本地时刻补一条标准时 transition，避免跨年偏移
++ *     跳变丢失（Qt TransitionTimePair 的 fakesDst 同义）。
++ *
++ * 失败路径一律返回 invalid（fail-closed），不伪装成零偏移 UTC。
++ * 本段只在 _WIN32 编译；Linux 构建不会看到 windows.h 或这些符号。
++ */
++
++/** @brief UTF-16 → UTF-8（含终止符；截断到 cap-1）。 */
++static void xtz_winCopyUtf8(const WCHAR* src, char* out, int cap)
++{
++    int n;
++    if (!out || cap <= 0) return;
++    out[0] = '\0';
++    if (!src) return;
++    n = WideCharToMultiByte(CP_UTF8, 0, src, -1, out, cap - 1, NULL, NULL);
++    if (n > 0)
++        out[n < cap ? n : cap - 1] = '\0';
++}
++
++/** @brief UTF-8 串截断拷贝（不切断多字节序列；cap 含 NUL）。 */
++static void xtz_winCopyUtf8Trunc(char* dst, int cap, const char* src)
++{
++    int i = 0;
++    if (!dst || cap <= 0) return;
++    dst[0] = '\0';
++    if (!src) return;
++    while (src[i] != '\0' && i + 1 < cap) {
++        unsigned char c = (unsigned char)src[i];
++        int len = 1;
++        if ((c & 0xE0u) == 0xC0u) len = 2;
++        else if ((c & 0xF0u) == 0xE0u) len = 3;
++        else if ((c & 0xF8u) == 0xF0u) len = 4;
++        if (i + len >= cap) break;
++        XMemcpy(dst + i, src + i, (size_t)len);
++        i += len;
++    }
++    dst[i] = '\0';
++}
++
++/** @brief SYSTEMTIME 年度规则 → 该年实际日期。
++ * @details wYear 非 0 为绝对日期；否则按「该月第 n 个星期几」求值
++ *          （wDay 1..4、5=最后一个；wDayOfWeek 0=Sunday）。 */
++static bool xtz_winRuleDate(const SYSTEMTIME* st, int year, XDate* out)
++{
++    int week;
++    int dom;
++    if (!st || !out || st->wMonth < 1 || st->wMonth > 12) return false;
++    if (st->wYear != 0) {
++        *out = XDate_create_date((int)st->wYear, (int)st->wMonth,
++                                 (int)st->wDay);
++        return XDate_isValid(out);
++    }
++    week = (int)st->wDay;
++    if (week < 1) week = 1;
++    if (week > 4) week = 5;   /* Qt qtimezoneprivate_win.cpp 同款夹取。 */
++    dom = xtz_monthWeekDowDay(year, (int)st->wMonth, week,
++                              (int)st->wDayOfWeek);
++    if (dom <= 0) return false;
++    *out = XDate_create_date(year, (int)st->wMonth, dom);
++    return XDate_isValid(out);
++}
++
++/** @brief 规则墙上时刻 → UTC 毫秒。
++ * @param beforeOffSecs 转换**前**生效的偏移（标准时起跳传 stdOff、夏令时
++ *        结束传 dstOff；本库偏移东正，与 Qt calculateTransitionForYear 的
++ *        西正 bias 方向相反）。 */
++static int64_t xtz_winRuleMs(const SYSTEMTIME* st, int year,
++                             int beforeOffSecs, bool* ok)
++{
++    XDate date;
++    int64_t ms;
++    if (ok) *ok = false;
++    if (!xtz_winRuleDate(st, year, &date)) return 0;
++    ms = (XDate_toJulianDay(&date) - XTZ_UNIX_EPOCH_JD) * 86400000LL
++       + (int64_t)st->wHour * 3600000LL
++       + (int64_t)st->wMinute * 60000LL
++       + (int64_t)st->wSecond * 1000LL
++       + (int64_t)st->wMilliseconds
++       - (int64_t)beforeOffSecs * 1000LL;
++    if (ok) *ok = true;
++    return ms;
++}
++
++/** @brief 年初本地 00:00 的 UTC 毫秒（标准时变更的假 DST 锚点）。 */
++static int64_t xtz_winYearStartMs(int year, int stdOffSecs)
++{
++    XDate jan1 = XDate_create_date(year, 1, 1);
++    if (!XDate_isValid(&jan1)) return 0;
++    return (XDate_toJulianDay(&jan1) - XTZ_UNIX_EPOCH_JD) * 86400000LL
++         - (int64_t)stdOffSecs * 1000LL;
++}
++
++/** @brief 合成 transition 记录（排序前的临时行）。 */
++typedef struct XTzWinRec
++{
++    int64_t atUtcMs;
++    int stdOff;   /**< 该段标准时偏移（秒，东正）。 */
++    int dstOff;   /**< 该段夏令时偏移（秒，东正）。 */
++    int isDst;    /**< 1=进入夏令时；0=进入标准时。 */
++} XTzWinRec;
++
++static int xtz_winRecCmp(const void* a, const void* b)
++{
++    const XTzWinRec* x = (const XTzWinRec*)a;
++    const XTzWinRec* y = (const XTzWinRec*)b;
++    if (x->atUtcMs < y->atUtcMs) return -1;
++    if (x->atUtcMs > y->atUtcMs) return 1;
++    return 0;
++}
++
++/** @brief 追加记录（容量翻倍；失败由调用方整体作废）。 */
++static bool xtz_winRecAppend(XTzWinRec** recs, int* count, int* cap,
++                             int64_t atUtcMs, int stdOff, int dstOff,
++                             int isDst)
++{
++    XTzWinRec* grown;
++    if (!recs || !count || !cap) return false;
++    if (*count >= *cap) {
++        int newCap = *cap > 0 ? *cap * 2 : 64;
++        grown = (XTzWinRec*)XRealloc_System(*recs,
++                                            (size_t)newCap * sizeof(XTzWinRec));
++        if (!grown) return false;
++        *recs = grown;
++        *cap = newCap;
++    }
++    (*recs)[*count].atUtcMs = atUtcMs;
++    (*recs)[*count].stdOff = stdOff;
++    (*recs)[*count].dstOff = dstOff;
++    (*recs)[*count].isDst = isDst;
++    ++*count;
++    return true;
++}
++
++/** @brief 构造 Windows 系统本地时区；失败返回 invalid（fail-closed）。 */
++static XTimeZone xtz_winSystemLocal(void)
++{
++    TIME_ZONE_INFORMATION cur;
++    DYNAMIC_TIME_ZONE_INFORMATION dyn;
++    PDYNAMIC_TIME_ZONE_INFORMATION pdtzi;
++    XTimeZone tz;
++    XTimeZonePrivate* priv;
++    XTzWinRec* recs = NULL;
++    int recCount = 0;
++    int recCap = 0;
++    int year;
++    int i;
++    int baseStdOff;
++    int lastStdOff = 0;
++    int lastDstOff = 0;
++    bool lastHasDst = false;
++    SYSTEMTIME lastStart;
++    SYSTEMTIME lastEnd;
++    char idUtf8[128];
++    char stdName[128];
++    char dstName[128];
++    int stdLen;
++    int dstLen;
++    bool dynOk;
++    bool failed = false;
++
++    XMemset(&cur, 0, sizeof(cur));
++    XMemset(&dyn, 0, sizeof(dyn));
++    XMemset(&lastStart, 0, sizeof(lastStart));
++    XMemset(&lastEnd, 0, sizeof(lastEnd));
++    if (GetTimeZoneInformation(&cur) == TIME_ZONE_ID_INVALID)
++        return XTimeZone_createInvalid();
++    dynOk = (GetDynamicTimeZoneInformation(&dyn) != TIME_ZONE_ID_INVALID);
++    pdtzi = dynOk ? &dyn : NULL;
++    xtz_winCopyUtf8(dynOk && dyn.TimeZoneKeyName[0]
++                        ? dyn.TimeZoneKeyName : cur.StandardName,
++                    idUtf8, (int)sizeof(idUtf8));
++    if (idUtf8[0] == '\0')
++        XSnprintf(idUtf8, sizeof(idUtf8), "Windows Local");
++    xtz_winCopyUtf8(cur.StandardName, stdName, (int)sizeof(stdName));
++    xtz_winCopyUtf8(cur.DaylightName, dstName, (int)sizeof(dstName));
++    if (stdName[0] == '\0')
++        XSnprintf(stdName, sizeof(stdName), "Local");
++    if (dstName[0] == '\0')
++        XSnprintf(dstName, sizeof(dstName), "%s", stdName);
++    /* UTC 快路径：偏置全 0 且无 DST（Windows "UTC" 键）。 */
++    if (cur.Bias == 0 && cur.StandardBias == 0 && cur.DaylightBias == 0 &&
++        cur.DaylightDate.wMonth == 0 && XStrcmp(idUtf8, "UTC") == 0)
++        return XTimeZone_createUtc();
++    baseStdOff = -((int)cur.Bias + (int)cur.StandardBias) * 60;
++
++    for (year = 1900; year <= 2037; ++year) {
++        TIME_ZONE_INFORMATION tzi;
++        int stdOff;
++        int dstOff;
++        bool hasDst;
++        bool okStart = false;
++        bool okEnd = false;
++        XMemset(&tzi, 0, sizeof(tzi));
++        if (!GetTimeZoneInformationForYear((USHORT)year, pdtzi, &tzi))
++            tzi = cur;
++        stdOff = -((int)tzi.Bias + (int)tzi.StandardBias) * 60;
++        dstOff = -((int)tzi.Bias + (int)tzi.DaylightBias) * 60;
++        hasDst = (tzi.StandardDate.wMonth != 0 &&
++                  tzi.DaylightDate.wMonth != 0);
++        if (year == 1900) baseStdOff = stdOff;
++        if (hasDst) {
++            int64_t startAt = xtz_winRuleMs(&tzi.DaylightDate, year, stdOff,
++                                            &okStart);
++            int64_t endAt = xtz_winRuleMs(&tzi.StandardDate, year, dstOff,
++                                          &okEnd);
++            if (okStart &&
++                !xtz_winRecAppend(&recs, &recCount, &recCap, startAt,
++                                  stdOff, dstOff, 1)) {
++                failed = true;
++                break;
++            }
++            if (okEnd &&
++                !xtz_winRecAppend(&recs, &recCount, &recCap, endAt,
++                                  stdOff, dstOff, 0)) {
++                failed = true;
++                break;
++            }
++            /* 南半球首年：起始日晚于结束日 ⇒ 年初仍在 DST，补一条
++             * 01-01 00:00 的 DST 状态（否则 1900 年初按标准时读）。 */
++            if (year == 1900 && okStart && okEnd && startAt > endAt) {
++                int64_t jan1 = xtz_winYearStartMs(year, dstOff);
++                if (!xtz_winRecAppend(&recs, &recCount, &recCap, jan1,
++                                      stdOff, dstOff, 1)) {
++                    failed = true;
++                    break;
++                }
++            }
++        } else if (year > 1900 && stdOff != lastStdOff) {
++            /* 无 DST 年份的标准时变更：补年初标准时 transition。 */
++            int64_t jan1 = xtz_winYearStartMs(year, stdOff);
++            if (!xtz_winRecAppend(&recs, &recCount, &recCap, jan1,
++                                  stdOff, dstOff, 0)) {
++                failed = true;
++                break;
++            }
++        }
++        lastStdOff = stdOff;
++        lastDstOff = dstOff;
++        lastHasDst = hasDst;
++        lastStart = tzi.DaylightDate;
++        lastEnd = tzi.StandardDate;
++    }
++    if (failed) {
++        if (recs) XFree_System(recs);
++        return XTimeZone_createInvalid();
++    }
++    /* 按 UTC 排序 + 同一时刻去重（保留后一条，语义同 Qt 规则迭代）。 */
++    if (recCount > 1) {
++        int w = 0;
++        qsort(recs, (size_t)recCount, sizeof(XTzWinRec), xtz_winRecCmp);
++        for (i = 0; i < recCount; ++i) {
++            if (w > 0 && recs[w - 1].atUtcMs == recs[i].atUtcMs)
++                recs[w - 1] = recs[i];
++            else
++                recs[w++] = recs[i];
++        }
++        recCount = w;
++    }
++
++    tz = xtz_makeIanaHolder(idUtf8);
++    priv = (XTimeZonePrivate*)tz.m_data;
++    if (!tz.m_id || !priv) {
++        if (recs) XFree_System(recs);
++        XTimeZone_release(&tz);
++        return XTimeZone_createInvalid();
++    }
++    /* 缩写池：标准时名 + '\0' + 夏令时名 + '\0'。 */
++    stdLen = (int)XStrlen(stdName);
++    dstLen = (int)XStrlen(dstName);
++    priv->m_abbrSize = stdLen + 1 + dstLen + 1;
++    priv->m_abbr = (char*)XMalloc_System((size_t)priv->m_abbrSize);
++    if (!priv->m_abbr) {
++        if (recs) XFree_System(recs);
++        XTimeZone_release(&tz);
++        return XTimeZone_createInvalid();
++    }
++    for (i = 0; i < stdLen; ++i) priv->m_abbr[i] = stdName[i];
++    priv->m_abbr[stdLen] = '\0';
++    for (i = 0; i < dstLen; ++i) priv->m_abbr[stdLen + 1 + i] = dstName[i];
++    priv->m_abbr[stdLen + 1 + dstLen] = '\0';
++
++    /* 类型表：type[0] 固定为基线标准时（xtz_resolve 的 beforeFirst 用
++     * type[0]）；其余逐 transition 按 (offset, isDst, abbr) 复用。 */
++    priv->m_types = (XTzType*)XMalloc_System(
++        sizeof(XTzType) * (size_t)(recCount + 1));
++    priv->m_baseStdOffset = baseStdOff;
++    if (!priv->m_types) {
++        if (recs) XFree_System(recs);
++        XTimeZone_release(&tz);
++        return XTimeZone_createInvalid();
++    }
++    priv->m_types[0].offset = baseStdOff;
++    priv->m_types[0].isDst = 0;
++    priv->m_types[0].abbrIndex = 0;
++    priv->m_typeCount = 1;
++    if (recCount > 0) {
++        priv->m_transAt = (int64_t*)XMalloc_System(
++            sizeof(int64_t) * (size_t)recCount);
++        priv->m_transType = (int*)XMalloc_System(
++            sizeof(int) * (size_t)recCount);
++        priv->m_transStd = (int*)XMalloc_System(
++            sizeof(int) * (size_t)recCount);
++        priv->m_transDst = (int*)XMalloc_System(
++            sizeof(int) * (size_t)recCount);
++        if (!priv->m_transAt || !priv->m_transType ||
++            !priv->m_transStd || !priv->m_transDst) {
++            if (recs) XFree_System(recs);
++            xtz_freeArrays(priv);
++            XTimeZone_release(&tz);
++            return XTimeZone_createInvalid();
++        }
++        for (i = 0; i < recCount; ++i) {
++            int targetOff = recs[i].isDst ? recs[i].dstOff : recs[i].stdOff;
++            int targetAbbr = recs[i].isDst ? (stdLen + 1) : 0;
++            int ti;
++            for (ti = 0; ti < priv->m_typeCount; ++ti) {
++                if (priv->m_types[ti].offset == targetOff &&
++                    priv->m_types[ti].isDst == recs[i].isDst &&
++                    priv->m_types[ti].abbrIndex == targetAbbr)
++                    break;
++            }
++            if (ti == priv->m_typeCount) {
++                priv->m_types[ti].offset = targetOff;
++                priv->m_types[ti].isDst = recs[i].isDst;
++                priv->m_types[ti].abbrIndex = targetAbbr;
++                ++priv->m_typeCount;
++            }
++            priv->m_transAt[i] = recs[i].atUtcMs / 1000;
++            priv->m_transType[i] = ti;
++            priv->m_transStd[i] = recs[i].stdOff;
++            priv->m_transDst[i] = recs[i].isDst
++                ? recs[i].dstOff - recs[i].stdOff : 0;
++        }
++        priv->m_transCount = recCount;
++    }
++    if (recs) XFree_System(recs);
++
++    /* 2037 之后的 POSIX 外推：取最后一年的规则（与 TZif 尾段同承载）。 */
++    priv->m_posixStdOffset = lastStdOff;
++    priv->m_posixDstOffset = lastDstOff;
++    priv->m_posixStdHasOffset = true;
++    xtz_winCopyUtf8Trunc(priv->m_posixStdName,
++                         (int)sizeof(priv->m_posixStdName), stdName);
++    xtz_winCopyUtf8Trunc(priv->m_posixDstName,
++                         (int)sizeof(priv->m_posixDstName), dstName);
++    priv->m_hasPosixDst = lastHasDst;
++    if (lastHasDst) {
++        priv->m_posixStartMonth = (int)lastStart.wMonth;
++        priv->m_posixStartWeek = (lastStart.wDay < 1)
++                                     ? 1
++                                     : (lastStart.wDay > 4 ? 5
++                                                           : (int)lastStart.wDay);
++        priv->m_posixStartDow = (int)lastStart.wDayOfWeek;
++        priv->m_posixStartSecs = (int)lastStart.wHour * 3600
++                               + (int)lastStart.wMinute * 60
++                               + (int)lastStart.wSecond;
++        priv->m_posixEndMonth = (int)lastEnd.wMonth;
++        priv->m_posixEndWeek = (lastEnd.wDay < 1)
++                                   ? 1
++                                   : (lastEnd.wDay > 4 ? 5
++                                                       : (int)lastEnd.wDay);
++        priv->m_posixEndDow = (int)lastEnd.wDayOfWeek;
++        priv->m_posixEndSecs = (int)lastEnd.wHour * 3600
++                             + (int)lastEnd.wMinute * 60
++                             + (int)lastEnd.wSecond;
++        priv->m_posixStartRule = XTZ_POSIX_RULE_M;
++        priv->m_posixEndRule = XTZ_POSIX_RULE_M;
++    }
++    return tz;
++}
++#endif /* _WIN32 */
++
+ XTimeZone XTimeZone_createSystemLocal(void)
+ {
+     const char* env = XSystem_environment("TZ");
+@@ -1262,7 +1674,14 @@
+             /* TZ=":"（只有冒号）= 实现缺省 ⇒ 与未设置同口径，走 ②。 */
+         }
+     }
++#if defined(_WIN32)
++    /* Windows：POSIX 的 TZ 档已在上面尝试过（便于 CI 固定口径）；这里
++     * 走动态 DST 后端（GetTimeZoneInformation / 逐年 TZI 合成 transition
++     * 表）。/etc/localtime 在 Windows 不存在，不再走文件回落。 */
++    tz = xtz_winSystemLocal();
++#else
+     tz = xtz_systemLocalFromFile();
++#endif
+     if (XTimeZone_isValid(&tz)) return tz;
+     XTimeZone_release(&tz);
+     /* ④ 全部失败 ⇒ fail-closed：返回无效时区（调用方按既有零偏移），
+diff --git a/Src/XCore/XCode/XDateTime/XTimeZone.h b/Src/XCore/XCode/XDateTime/XTimeZone.h
+--- a/Src/XCore/XCode/XDateTime/XTimeZone.h
++++ b/Src/XCore/XCode/XDateTime/XTimeZone.h
+@@ -24,8 +24,8 @@
+  *               偏移查询 0）；需要「系统本地时区」时走
+  *               **XTimeZone_createSystemLocal**（对标 Qt
+  *               QTimeZone::systemTimeZone()/QTimeZone(QTimeZone::LocalTime)，
+- *               2026-12-04 接线：POSIX 读 TZ + /etc/localtime 的 TZif，
+- *               Windows 后端未接线，见 openNotes）。
++ *               2026-12-04 接线：POSIX 读 TZ + /etc/localtime 的 TZif；
++ *               Windows 动态 DST 后端 2026-12-12 草案接入，见 openNotes）。
+  *
+  *             【本轮交付的最小可信子集，且完整可用、有断言、不破坏既有
+  *             XDateTime 行为】
+@@ -55,10 +55,13 @@
+  *
+  *             【未落地 / 范围外，见 openNotes】（不塞空壳）：
+  *             comment/territory、asBackendZone、availableTimeZoneIds 全量枚举、
+- *             fromSecondsAheadOfUtc 别名、**Windows 系统本地时区后端**
+- *             （QWinTimeZonePrivate 的 GetTimeZoneInformation + 注册表 TZI
+- *             动态 DST；本库只有固定偏移/TZif 两种承载，硬接会跨 DST 错一小时
+- *             ⇒ 现 fail-closed 为零偏移，不假称已对齐）、
++ *             fromSecondsAheadOfUtc 别名、**Windows 系统本地时区后端已接
++ *             （2026-12-12 草案）**——GetTimeZoneInformation /
++ *             GetDynamicTimeZoneInformation 取当前规则与 TimeZoneKeyName，
++ *             GetTimeZoneInformationForYear 逐年读 Dynamic DST 规则并合成
++ *             transition 表（1900..2037），2037 后走 POSIX M 规则外推；
++ *             失败 fail-closed 为 invalid（不伪造零偏移 UTC）。**该分支只在
++ *             Windows 编译，待 Windows 真机验证 DST 边界后才可翻矩阵**、
+  *             isTimeZoneIdAvailable 全库扫描（需遍历 zoneinfo 目录）、
+  *             CLDR 本地化长名（displayName 的 Default/Long 档，需 XLocale）。
+  * @warning    spec=TimeZone 的对象由 XTimeZone_create_iana* 创建，调用方
+@@ -165,9 +168,11 @@
+  *          ④ **全部失败 ⇒ 返回无效时区（fail-closed）**：调用方按既有
+  *             零偏移口径处理，不伪造「本地=UTC」的成功（与
+  *             XTimeZone_createIana 的失败口径一致）。
+- * @note Windows 后端**未接线**（本库无注册表 TZI 动态 DST 承载，硬接会在
+- *       DST 边界错一小时）⇒ Windows 上通常返回无效（零偏移），已在文件头
+- *       openNotes 登记；TZ 为绝对 TZif 路径时 Windows 亦可解析。
++ * @note Windows 后端（2026-12-12 草案）走 GetTimeZoneInformation /
++ *       GetDynamicTimeZoneInformation + GetTimeZoneInformationForYear 的
++ *       动态 DST 合成实现（见文件内 xtz_winSystemLocal）；解析失败返回
++ *       invalid（fail-closed），不伪造零偏移 UTC。TZ 为绝对 TZif 路径时
++ *       Windows 亦可解析；该分支待 Windows 真机 DST 边界验证。
+  * @return 成功返回 spec=TimeZone 的**拥有堆资源**句柄（**调用方必须
+  *         XTimeZone_release**；TZ 为 UTC 别名且无 zoneinfo 时为 spec=UTC
+  *         值对象，release 为 no-op）；失败返回 spec=LocalTime 的无效值
+diff --git a/Src/XGui/Widget/XDateTimeEdit.h b/Src/XGui/Widget/XDateTimeEdit.h
+--- a/Src/XGui/Widget/XDateTimeEdit.h
++++ b/Src/XGui/Widget/XDateTimeEdit.h
+@@ -64,9 +64,12 @@
+  *               `/etc/localtime` 解析 TZif（`XTimeZone_createSystemLocal`），
+  *               LocalTime 的偏移/缩写与首次换区的旧时区均按系统本地时区
+  *               （Qt 同语义）；解析失败 fail-closed 零偏移。**Windows
+- *               动态 DST 后端未接线**（GetTimeZoneInformation 需动态偏移
+- *               承载，现 fail-closed 零偏移，见 XTimeZone.h openNotes）；
+- *               裸 POSIX TZ 规则串（如 TZ=CST-8）不解析、回落 /etc/localtime。
++ *               动态 DST 后端已接（2026-12-12 草案）**：
++ *               GetTimeZoneInformation / GetDynamicTimeZoneInformation +
++ *               GetTimeZoneInformationForYear 逐年规则合成 transition 表，
++ *               2037 后 POSIX 外推；失败 fail-closed 零偏移。该分支只在
++ *               Windows 编译，待真机 DST 边界验证（见 XTimeZone.h openNotes）；
++ *               POSIX 裸 TZ 规则串已由 B10a 接线。
+  *               [B4 批补齐] displayFormat 的 **'t' 时区记号**已落地
+  *               （对标 Qt 6.8：QDateTimeParser::parseFormat 的 't' 分支
+  *               qdatetimeparser.cpp:554-563 + QLocale::toString 的 't'

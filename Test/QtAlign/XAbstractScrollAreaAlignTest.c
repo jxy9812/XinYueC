@@ -250,7 +250,18 @@ XQ_TEST(XAbstractScrollArea, scrollBarWidgetsAndCorner)
     XClassDelete((XClass*)area);
 }
 
-/* ==================== ④ 视口换装（含 NULL 建缺省视口） ==================== */
+/* ==================== ④ 视口换装（含 NULL 建缺省视口 + 回收时机二分） ==================== */
+
+/* [B8①] 旧视口 destroyed 记账（同 XObjectAlignTest 的 xqSlot_destroyed
+ * 套路；Direct 连接 ⇒ 槽体与析构同帧，可区分同步删与 deleteLater）。 */
+static int g_asaViewportDestroyedHits = 0;
+
+static void xqAsaSlot_viewportDestroyed(XObject* receiver, XVarList* args)
+{
+    (void)receiver;
+    (void)args;
+    ++g_asaViewportDestroyedHits;
+}
 
 XQ_TEST(XAbstractScrollArea, viewportReplacement)
 {
@@ -262,26 +273,133 @@ XQ_TEST(XAbstractScrollArea, viewportReplacement)
     oldViewport = XAbstractScrollArea_viewport(area);
     XQ_REQUIRE(oldViewport != NULL);
 
-    /* 显式新视口：接管并 reparent、设为焦点代理，旧视口延迟回收
-     * （qabstractscrollarea.cpp:491-514）。 */
+    /* 显式新视口：接管并 reparent、设为焦点代理；旧视口回收（回收时机
+     * 按派发期二分，qabstractscrollarea.cpp:491-514 + B8①）。 */
     newViewport = XWidget_create(NULL, 0);
     XQ_REQUIRE(newViewport != NULL);
+    g_asaViewportDestroyedHits = 0;
+    XQ_CHECK(XObject_connect((XObject*)oldViewport,
+                             XSignal(XObject_destroyed_signal),
+                             (XObject*)area, xqAsaSlot_viewportDestroyed,
+                             XConnectionType_Direct) != NULL);
+    /* 直排装配代码 = 非派发期 ⇒ 同步删：destroyed 在 setViewport 调用
+     * 内帧同步到达（对标 qabstractscrollarea.cpp:512 `delete oldViewport`）。 */
     XAbstractScrollArea_setViewport(area, newViewport);
+    XQ_EQ_I64(g_asaViewportDestroyedHits, 1);
     XQ_CHECK(XAbstractScrollArea_viewport(area) == newViewport);
     XQ_CHECK(XWidget_parentWidget(newViewport) == (XWidget*)area);
     XQ_CHECK(XWidget_focusProxy(newViewport) == (XWidget*)area);
 
-    /* NULL ⇒ 新建缺省视口（Qt 明确支持；此前直接忽略）。 */
+    /* NULL ⇒ 新建缺省视口（Qt 明确支持；此前直接忽略）；上一轮的
+     * newViewport 同步回收（同非派发期口径）。 */
+    g_asaViewportDestroyedHits = 0;
+    XQ_CHECK(XObject_connect((XObject*)newViewport,
+                             XSignal(XObject_destroyed_signal),
+                             (XObject*)area, xqAsaSlot_viewportDestroyed,
+                             XConnectionType_Direct) != NULL);
     XAbstractScrollArea_setViewport(area, NULL);
+    XQ_EQ_I64(g_asaViewportDestroyedHits, 1);
     XQ_CHECK(XAbstractScrollArea_viewport(area) != NULL);
     XQ_CHECK(XAbstractScrollArea_viewport(area) != newViewport);
     XQ_CHECK(XWidget_parentWidget(XAbstractScrollArea_viewport(area)) ==
              (XWidget*)area);
 
-    /* 旧视口走 deleteLater：先冲刷延迟删除（旧视口届时仍是本控件子控件，
-     * 晚于容器析构才冲刷会走「父析构摘表」路径，回收时机不直观）。 */
-    XCoreApplication_sendPostedEvents(NULL, XEVENT_TYPE_DEFERRED_DELETE);
     XClassDelete((XClass*)area);
+}
+
+/** @brief [B8①] 派发期换装子类：在视口自身的事件钩子里换视口——复刻
+ *         UAF 高危栈「视口事件 → viewportEvent 槽 → setViewport」（sendEvent
+ *         到视口 → 事件过滤器 → viewportEvent 虚槽，过滤器/notify 帧在
+ *         setViewport 返回后还要碰视口对象）。 */
+XCLASS_DEFINE_BEGING(XQViewportSwapArea)
+XCLASS_DEFINE_EXTEND_END(XQViewportSwapArea, XAbstractScrollArea)
+
+typedef struct XQViewportSwapArea
+{
+    XAbstractScrollArea m_base; /**< 基类；必须是第一个。 */
+    XWidget* pendingViewport;   /**< 钩子内换装的目标视口（借用；NULL=不换）。 */
+    int swaps;                  /**< 换装执行计数。 */
+} XQViewportSwapArea;
+
+static bool xq_vpSwap_viewportEvent(XAbstractScrollArea* self, XEvent* event)
+{
+    XQViewportSwapArea* area = (XQViewportSwapArea*)self;
+    if (!area || !event) return false;
+    if (XEvent_type(event) == XEVENT_TYPE_USER && area->pendingViewport) {
+        XAbstractScrollArea_setViewport(self, area->pendingViewport);
+        area->pendingViewport = NULL;
+        ++area->swaps;
+        return true;
+    }
+    return false;
+}
+
+XVtable* XQViewportSwapArea_class_init(void)
+{
+    XVTABLE_INIT_DEFAULT(XQViewportSwapArea)
+    XVTABLE_INHERIT_XCLASS(XAbstractScrollArea);
+    XVTABLE_OVERLOAD_DEFAULT(EXAbstractScrollArea_ViewportEvent,
+                             xq_vpSwap_viewportEvent);
+    return XVTABLE_DEFAULT;
+}
+
+static void xq_vpSwap_init(XQViewportSwapArea* self)
+{
+    XMemset(self, 0, sizeof(*self));
+    XAbstractScrollArea_init(&self->m_base, NULL, 0);
+    XClassSetVtable(self, XQViewportSwapArea);
+    Set_Class_Memory(self, XCLASS_DEFAULT_MEMORY_TYPE);
+    Set_Class_IsHeap(self, false);
+}
+
+/** @brief [B8①] 派发期二分锁：非派发期同步删（旧指针失效、无崩溃），
+ *         派发期（视口自身事件帧内被换）仍 deleteLater 防 UAF。 */
+XQ_TEST(XAbstractScrollArea, viewportReplacementSyncDeleteInDispatch)
+{
+    XQViewportSwapArea area;
+    XWidget* vp0;
+    XWidget* vp1;
+    XWidget* vp2;
+    XEvent ev;
+
+    xq_vpSwap_init(&area);
+    XWidget_resize((XWidget*)&area, 200, 200);
+    vp0 = XAbstractScrollArea_viewport(&area.m_base);
+    XQ_REQUIRE(vp0 != NULL);
+
+    /* ① 非派发期（直排装配代码）：换上 vp1 ⇒ vp0 同步删——destroyed
+     * 在调用内帧到达（无需冲刷），换装后新视口立即就位。 */
+    vp1 = XWidget_create(NULL, 0);
+    XQ_REQUIRE(vp1 != NULL);
+    g_asaViewportDestroyedHits = 0;
+    XQ_CHECK(XObject_connect((XObject*)vp0, XSignal(XObject_destroyed_signal),
+                             (XObject*)&area, xqAsaSlot_viewportDestroyed,
+                             XConnectionType_Direct) != NULL);
+    XAbstractScrollArea_setViewport(&area.m_base, vp1);
+    XQ_EQ_I64(g_asaViewportDestroyedHits, 1);   /* vp0 已同步销毁（失效）。 */
+    XQ_CHECK(XAbstractScrollArea_viewport(&area.m_base) == vp1);
+
+    /* ② 派发期：在 vp1 自己的事件帧内换上 vp2 ⇒ vp1 必须 deleteLater
+     * （帧返回途中过滤器循环/notify 还要碰视口结构体，同步删即 UAF）。
+     * 旧指针失效判据 = destroyed 尚未到（对象还活着）+ 冲刷后才到。 */
+    vp2 = XWidget_create(NULL, 0);
+    XQ_REQUIRE(vp2 != NULL);
+    XQ_CHECK(XObject_connect((XObject*)vp1, XSignal(XObject_destroyed_signal),
+                             (XObject*)&area, xqAsaSlot_viewportDestroyed,
+                             XConnectionType_Direct) != NULL);
+    area.pendingViewport = vp2;
+    XEvent_init(&ev, XEVENT_TYPE_USER);
+    (void)XCoreApplication_sendEvent((XObject*)vp1, &ev);
+    XClassDeinit((XClass*)&ev);
+    XQ_EQ_I64(area.swaps, 1);
+    XQ_EQ_I64(g_asaViewportDestroyedHits, 1);   /* 派发期内 vp1 未被删。 */
+    XQ_CHECK(XAbstractScrollArea_viewport(&area.m_base) == vp2);
+
+    /* ③ 冲刷延迟删除：vp1 的 destroyed 此刻才到（deferred 语义兑现）。 */
+    XCoreApplication_sendPostedEvents(NULL, XEVENT_TYPE_DEFERRED_DELETE);
+    XQ_EQ_I64(g_asaViewportDestroyedHits, 2);
+
+    XClassDeinit((XClass*)&area);
 }
 
 /* ==================== ⑤ 视口事件入口 viewportEvent（gap #171） ======== */
@@ -583,6 +701,174 @@ XQ_TEST(XAbstractScrollArea, scrollBarVisibilityConverges)
     XQ_CHECK(!XWidget_isHidden(vbar));
     XQ_CHECK(!XWidget_isHidden(hbar));
     XQ_CHECK(!XWidget_isHidden(corner));
+
+    XClassDelete((XClass*)area);
+}
+
+/* ==================== ⑩ 附加条控件对齐分类：Qt 两正交位镜像 ==========
+ * [2026-12-10 对齐根修] 对标 qabstractscrollarea.cpp:764-773：
+ *   容器 = (Left||Right) ? 水平 : 垂直；端点 = (Right||Bottom) ?
+ *   LogicalRight : LogicalLeft；垂直容器 LogicalLeft = 条**上方**条带
+ *   （TopToBottom 布局、条先入，cpp:151/156-162）。
+ * 锁死三类旧行为（首命中级联 + BOTTOM 兜底）：
+ *   ① 无四标志对齐（0）旧兜底落 BOTTOM => 新必须落 TOP 条带；
+ *   ② 非四标志对齐（HCenter，两未设位与 0 同空）同 ①；
+ *   ③ Left|Bottom 旧首命中 LEFT、Top|Bottom 旧落 TOP => 新必须按
+ *      端点式分别落水平右条带/垂直下条带。 */
+XQ_TEST(XAbstractScrollArea, scrollBarWidgetAlignmentBands)
+{
+    XAbstractScrollArea* area = XAbstractScrollArea_create(NULL, 0);
+    XWidget* noneWidget;   /* 无四标志对齐（0）。 */
+    XWidget* centerWidget; /* 非四标志对齐（HCenter）。 */
+    XWidget* comboWidget;  /* Left|Bottom 组合。 */
+    XWidget* vcomboWidget; /* Top|Bottom 组合。 */
+    XWidget* vbar;
+    XWidget* hbar;
+    const XWidget** list;
+
+    XQ_REQUIRE(area != NULL);
+    XWidget_resize((XWidget*)area, 200, 200);
+    XAbstractScrollArea_setVerticalScrollBarPolicy(area,
+                                                   XScrollBarPolicy_AlwaysOn);
+    XAbstractScrollArea_setHorizontalScrollBarPolicy(area,
+                                                     XScrollBarPolicy_AlwaysOn);
+    vbar = (XWidget*)XAbstractScrollArea_verticalScrollBar(area);
+    hbar = (XWidget*)XAbstractScrollArea_horizontalScrollBar(area);
+    XQ_REQUIRE(vbar != NULL && hbar != NULL);
+    noneWidget = XWidget_create(NULL, 0);
+    centerWidget = XWidget_create(NULL, 0);
+    comboWidget = XWidget_create(NULL, 0);
+    vcomboWidget = XWidget_create(NULL, 0);
+    XQ_REQUIRE(noneWidget && centerWidget && comboWidget && vcomboWidget);
+    XWidget_resize(noneWidget, 24, 20);
+    XWidget_resize(centerWidget, 24, 20);
+    XWidget_resize(comboWidget, 24, 20);
+    XWidget_resize(vcomboWidget, 24, 20);
+
+    /* ① 无对齐（0）：查询面按 scrollBarWidgets 四类过滤
+     * （qabstractscrollarea.cpp:787-803，AlignTop <-> 垂直容器
+     * LogicalLeft）——Top 掩码可枚举、Bottom 掩码枚举不到。 */
+    XAbstractScrollArea_addScrollBarWidget(area, noneWidget, 0);
+    list = XAbstractScrollArea_scrollBarWidgets(area, XAlignment_Top);
+    XQ_CHECK(list && list[0] == noneWidget && list[1] == NULL);
+    list = XAbstractScrollArea_scrollBarWidgets(area, XAlignment_Bottom);
+    XQ_CHECK(list && list[0] == NULL);
+
+    /* ② HCenter（0x04）：orientation 看 Left/Right、position 看
+     * Right/Bottom 的存在性（cpp:764-773）=> 同落垂直上条带，且与
+     * ① 按登记序并列。 */
+    XAbstractScrollArea_addScrollBarWidget(area, centerWidget,
+                                           (int)XAlignment_HCenter);
+    list = XAbstractScrollArea_scrollBarWidgets(area, XAlignment_Top);
+    XQ_CHECK(list && list[0] == noneWidget && list[1] == centerWidget &&
+             list[2] == NULL);
+
+    /* ③ Left|Bottom：容器=水平（Left 在）、端点=逻辑右（Bottom 在）
+     * => 水平右条带（旧级联首命中 Left 落左条带）。 */
+    XAbstractScrollArea_addScrollBarWidget(area, comboWidget,
+                                           (int)XAlignment_Left |
+                                               (int)XAlignment_Bottom);
+    list = XAbstractScrollArea_scrollBarWidgets(area, XAlignment_Right);
+    XQ_CHECK(list && list[0] == comboWidget && list[1] == NULL);
+    list = XAbstractScrollArea_scrollBarWidgets(area, XAlignment_Left);
+    XQ_CHECK(list && list[0] == NULL);
+
+    /* ④ Top|Bottom：容器=垂直、端点=逻辑右 => 垂直下条带（旧级联落
+     * TOP）。 */
+    XAbstractScrollArea_addScrollBarWidget(area, vcomboWidget,
+                                           (int)XAlignment_Top |
+                                               (int)XAlignment_Bottom);
+    list = XAbstractScrollArea_scrollBarWidgets(area, XAlignment_Bottom);
+    XQ_CHECK(list && list[0] == vcomboWidget && list[1] == NULL);
+    list = XAbstractScrollArea_scrollBarWidgets(area, XAlignment_Top);
+    XQ_CHECK(list && list[0] == noneWidget && list[1] == centerWidget &&
+             list[2] == NULL);
+
+    /* 几何面（AlwaysOn 下条带随排布落位）：① 的件与竖条同列同顶
+     * （xasa_layout 垂直条带 TOP 分支 y=条顶 oy；旧行为落 y=oy+h-ch）；
+     * ③ 的件贴行右缘（RIGHT 条带 x=ox+w-cw；旧行为落 x=ox 左端）；
+     * ④ 的件贴列底缘（BOTTOM 条带 y=oy+h-ch；旧行为落 y=oy 顶）。
+     * 帧宽缺省 0、边距缺省 0 => 条带缘 = 控件全幅缘。 */
+    XAbstractScrollArea_resizeEvent_base(area);
+    XQ_CHECK(XWidget_x(noneWidget) == XWidget_x(vbar));
+    XQ_CHECK(XWidget_y(noneWidget) == XWidget_y(vbar));
+    XQ_CHECK(XWidget_y(noneWidget) <
+             XWidget_height((XWidget*)area) / 2);
+    {
+        XQ_CHECK(XWidget_x(comboWidget) + XWidget_width(comboWidget) ==
+                 XWidget_width((XWidget*)area));
+        XQ_CHECK(XWidget_y(comboWidget) == XWidget_y(hbar));
+        XQ_CHECK(XWidget_x(vcomboWidget) == XWidget_x(vbar));
+        XQ_CHECK(XWidget_y(vcomboWidget) + XWidget_height(vcomboWidget) ==
+                 XWidget_height((XWidget*)area));
+    }
+
+    XClassDelete((XClass*)noneWidget);
+    XClassDelete((XClass*)centerWidget);
+    XClassDelete((XClass*)comboWidget);
+    XClassDelete((XClass*)vcomboWidget);
+    XClassDelete((XClass*)area);
+}
+
+/* ==================== ⑪ sizeHint OnFirstShow：首显作废一次缓存 =====
+ * [2026-12-10 对齐根修] 对标 QAbstractScrollArea::event 的 Show 分支
+ * （qabstractscrollarea.cpp:909-914）：AdjustToContentsOnFirstShow 档
+ * 首次 Show 作废 sizeHint 缓存并 updateGeometry、随后 shownOnce 置位
+ * ——「首算」锚定**首显**而非首次查询。锁死旧行为（OnFirstQuery）：
+ * 首查与首显之间改变的输入，show 后仍返回旧缓存值。 */
+XQ_TEST(XAbstractScrollArea, sizeHintFirstShowInvalidatesCache)
+{
+    XAbstractScrollArea* area = XAbstractScrollArea_create(NULL, 0);
+    XWidget* viewport;
+    XSize hint;
+    XSize vpHint;
+
+    XQ_REQUIRE(area != NULL);
+    viewport = XAbstractScrollArea_viewport(area);
+    XQ_REQUIRE(viewport != NULL);
+    /* 双条 AlwaysOff => sizeHint = 帧(缺省 0) + viewportSizeHint，判据
+     * 确定（viewportSizeHint 取视口自身 sizeHint，cpp:1450-1462）。 */
+    XAbstractScrollArea_setVerticalScrollBarPolicy(area,
+                                                   XScrollBarPolicy_AlwaysOff);
+    XAbstractScrollArea_setHorizontalScrollBarPolicy(area,
+                                                     XScrollBarPolicy_AlwaysOff);
+    XAbstractScrollArea_setSizeAdjustPolicy(
+        area,
+        XAbstractScrollAreaSizeAdjustPolicy_AdjustToContentsOnFirstShow);
+
+    /* 首次查询：计算并缓存（Qt 同：!d->sizeHint.isValid() 分支，
+     * cpp:1432-1441——缓存不问显隐）。 */
+    XSize_init(&vpHint, 100, 40);
+    XWidget_setSizeHint(viewport, &vpHint);
+    hint = XWidget_sizeHint_base((const XWidget*)area);
+    XQ_EQ_I64(hint.width, 100);
+    XQ_EQ_I64(hint.height, 40);
+
+    /* 首查与首显之间改变输入：OnFirstShow 档查询面仍走缓存（Qt 同：
+     * 缓存有效即返回）。 */
+    XSize_init(&vpHint, 200, 80);
+    XWidget_setSizeHint(viewport, &vpHint);
+    hint = XWidget_sizeHint_base((const XWidget*)area);
+    XQ_EQ_I64(hint.width, 100);
+    XQ_EQ_I64(hint.height, 40);
+
+    /* 首显：Show 分支作废缓存 + updateGeometry（cpp:910-912）=> 下一次
+     * 查询按首显后的状态重算——**杀死旧行为**（旧：缓存永不失效，
+     * 仍返回 100x40）。 */
+    XWidget_show((XWidget*)area);
+    hint = XWidget_sizeHint_base((const XWidget*)area);
+    XQ_EQ_I64(hint.width, 200);
+    XQ_EQ_I64(hint.height, 80);
+
+    /* shownOnce 已置位：再次改输入 + 隐/显往返都不再失效（首显后冻结，
+     * Qt 的单次语义；QEvent::Show 分支由 !d->shownOnce 门控）。 */
+    XSize_init(&vpHint, 300, 60);
+    XWidget_setSizeHint(viewport, &vpHint);
+    XWidget_hide((XWidget*)area);
+    XWidget_show((XWidget*)area);
+    hint = XWidget_sizeHint_base((const XWidget*)area);
+    XQ_EQ_I64(hint.width, 200);
+    XQ_EQ_I64(hint.height, 80);
 
     XClassDelete((XClass*)area);
 }

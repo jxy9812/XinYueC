@@ -200,7 +200,7 @@ XVtable* ValveDot_class_init(void)
 static void valveDotInit(ValveDot* dot, XWidget* parent, ValveDotKind kind,
                          int diam)
 {
-    memset(dot, 0, sizeof(*dot));
+    XMemset(dot, 0, sizeof(*dot));
     XWidget_init(&dot->m_base, parent, 0);
     XClassGetVtable(dot) = ValveDot_class_init();
     dot->m_kind = kind;
@@ -534,7 +534,7 @@ static ValveCard* valveCardCreate(XWidget* parent, int index)
     card = (ValveCard*)XMemory_malloc(sizeof(ValveCard),
                                       XCLASS_DEFAULT_MEMORY_TYPE);
     if (!card) return NULL;
-    memset(card, 0, sizeof(ValveCard));
+    XMemset(card, 0, sizeof(ValveCard));
     XWidget_init(&card->m_base, parent, 0);
     XClassGetVtable(card) = ValveCard_class_init();
     Set_Class_Memory(card, XCLASS_DEFAULT_MEMORY_TYPE);
@@ -850,7 +850,7 @@ XWidget* HsfMonitorValve_create(XWidget* parent, HsfMenuNavFn navFn,
     self = (HsfMonitorValvePage*)XMemory_malloc(sizeof(HsfMonitorValvePage),
                                                 XCLASS_DEFAULT_MEMORY_TYPE);
     if (!self) return NULL;
-    memset(self, 0, sizeof(HsfMonitorValvePage));
+    XMemset(self, 0, sizeof(HsfMonitorValvePage));
     XWidget_init(&self->m_base, parent, 0);
     Set_Class_Memory(self, XCLASS_DEFAULT_MEMORY_TYPE);
     Set_Class_IsHeap(self, true);   /* 整块随主窗级联释放。 */

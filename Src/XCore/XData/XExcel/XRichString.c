@@ -69,17 +69,17 @@ static XString* XRichString_decode_html_text(const char* text, size_t length)
         if (i > start) XString_append_with_length_utf8(result, text + start, i - start);
         const char* replacement = NULL;
         size_t consumed = 1;
-        if (i + 5 <= length && memcmp(text + i, "&amp;", 5) == 0) {
+        if (i + 5 <= length && XMemcmp(text + i, "&amp;", 5) == 0) {
             replacement = "&"; consumed = 5;
-        } else if (i + 4 <= length && memcmp(text + i, "&lt;", 4) == 0) {
+        } else if (i + 4 <= length && XMemcmp(text + i, "&lt;", 4) == 0) {
             replacement = "<"; consumed = 4;
-        } else if (i + 4 <= length && memcmp(text + i, "&gt;", 4) == 0) {
+        } else if (i + 4 <= length && XMemcmp(text + i, "&gt;", 4) == 0) {
             replacement = ">"; consumed = 4;
-        } else if (i + 6 <= length && memcmp(text + i, "&quot;", 6) == 0) {
+        } else if (i + 6 <= length && XMemcmp(text + i, "&quot;", 6) == 0) {
             replacement = "\""; consumed = 6;
-        } else if (i + 6 <= length && memcmp(text + i, "&apos;", 6) == 0) {
+        } else if (i + 6 <= length && XMemcmp(text + i, "&apos;", 6) == 0) {
             replacement = "'"; consumed = 6;
-        } else if (i + 5 <= length && memcmp(text + i, "&#39;", 5) == 0) {
+        } else if (i + 5 <= length && XMemcmp(text + i, "&#39;", 5) == 0) {
             replacement = "'"; consumed = 5;
         }
         if (replacement) XString_append_utf8(result, replacement);
@@ -106,7 +106,7 @@ XRichString* XRichString_create(void)
 {
     XRichString* self = (XRichString*)XMalloc_System(sizeof(XRichString));
     if (!self) return NULL;
-    memset(self, 0, sizeof(XRichString));
+    XMemset(self, 0, sizeof(XRichString));
     return self;
 }
 
@@ -298,7 +298,7 @@ void XRichString_setHtml(XRichString* self, const XString* text)
                         size_t tagLength = (size_t)(tagEnd - tag + 1);
                         char* style = (char*)XMalloc_System(tagLength + 1);
                         if (style) {
-                            memcpy(style, tag, tagLength);
+                            XMemcpy(style, tag, tagLength);
                             style[tagLength] = '\0';
                             if (strstr(style, "font-weight:bold")) XFormat_setFontBold(format, true);
                             if (strstr(style, "font-style:italic")) XFormat_setFontItalic(format, true);
@@ -371,7 +371,7 @@ void XRichString_addFragment(XRichString* self, const XString* text, const XForm
     if (!self->m_fragments) return;
 
     XRichStringFragment frag;
-    memset(&frag, 0, sizeof(frag));
+    XMemset(&frag, 0, sizeof(frag));
     frag.m_text = XString_create_copy(text);
     if (!frag.m_text) return;
     if (format)
@@ -426,7 +426,7 @@ void XRichString_setText(XRichString* self, const XString* text)
         XRichString_clear_fragments(self);
         /* 压入一个空格式的新片段 */
         XRichStringFragment frag;
-        memset(&frag, 0, sizeof(frag));
+        XMemset(&frag, 0, sizeof(frag));
         frag.m_text = XString_create_copy(self->m_plainText);
         /* 不复制格式引用，setText 不带格式 */
         if (frag.m_text && !XVector_push_back_1_base(self->m_fragments, &frag))

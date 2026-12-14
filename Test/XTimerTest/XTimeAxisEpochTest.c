@@ -30,6 +30,7 @@
  * 用法：XTimeAxisEpochTest [观察窗毫秒]（缺省 1200）。退出码 = 失败断言数。
  */
 #include <stdio.h>
+#include "XMemory.h"
 #include <stdlib.h>
 #include <stddef.h>
 #include <string.h>
@@ -179,7 +180,7 @@ static void testWheelColdStart(int64_t windowMs)
     }
 
     /* ---- C2：冷启动 + 立即注册的定时器不被提前兑现 ---- */
-    memset(&data, 0, sizeof(data));
+    XMemset(&data, 0, sizeof(data));
     XTimerData_setTimeout(&data, (size_t)intervalMs);
     XTimerData_setSingleShot(&data, true);
     XTimerData_setTimerCallback(&data, coldCallback);

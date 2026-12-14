@@ -1606,6 +1606,12 @@ static void VX_mainWindow_deinit(XMainWindow* self)
         XClassDelete(self->m_dockTabBarPool);
         self->m_dockTabBarPool = NULL;
     }
+    /* [第六波 MAINWIN 2026-12-11] tabifiedDockWidgets 借用结果缓冲（只
+     * 持借用面板指针，不拥有面板；与其余平行向量同套路析构）。 */
+    if (self->m_tabifiedOthers) {
+        XClassDelete(self->m_tabifiedOthers);
+        self->m_tabifiedOthers = NULL;
+    }
     /* [GroupedDragging 组浮窗容器 2026-12-06 SP-08b] 容器是**无父顶层窗**
      * （不在主窗口子链上），析构必须显式摘净：成员面板所有权归调用方
      * （m_docks 借用指针登记契约，removeDockWidget 头注同口径）⇒ 先把
@@ -1702,6 +1708,17 @@ void XMainWindow_init(XMainWindow* self, XWidget* parent,
 {
     if (!self) return;
     XMemset(self, 0, sizeof(*self));
+    /* [第六波 MAINWIN 构造语义 2026-12-11] Qt 原文
+     * qmainwindow.cpp:327-331：
+     *   `QMainWindow::QMainWindow(QWidget *parent, Qt::WindowFlags flags)
+     *    : QWidget(..., parent, flags | Qt::Window)`
+     * 且文档原句 "QMainWindow sets the Qt::Window flag itself, and will
+     * hence always be created as a top-level widget."（:323-326）。
+     * 故 parent 非 NULL 且 flags=0 时也必须补 Window 位——XWidget_init
+     * 只在无父或 flags 带 Window 时置 m_isWindow（XWidget.c:5656-5658），
+     * 不补位则主窗口被当作子控件（m_isWindow=0），「恒顶层」契约破。
+     * create_ex 共用本 init（:1800-1809），无需另改。 */
+    flags |= (XWidgetFlags)XWindowType_Window;
     XWidget_init(&self->m_base, parent, flags);
     XClassSetVtable(self, XMainWindow);
     Set_Class_Memory(self, XCLASS_DEFAULT_MEMORY_TYPE);
@@ -1727,6 +1744,9 @@ void XMainWindow_init(XMainWindow* self, XWidget* parent,
      * ——saveState 也按 findChildren<FindDirectChildrenOnly> 遍历浮窗组
      * :1224-1232；X 以平行向量承载）。 */
     self->m_dockFloatGroups = XVector_Create(XWidget*);
+    /* [第六波 MAINWIN 2026-12-11] tabifiedDockWidgets 借用结果缓冲（空表
+     * 起步；每次查询先清后填，见函数实现）。 */
+    self->m_tabifiedOthers = XVector_Create(XDockWidget*);
     /* [停靠布局内核 2026-11-24 GAP-08] 与上方 XVector 平行登记套路同款：
      * 布局树内核对象 + saveState 侧落表向量（GAP-10 消费，本轮占位）。 */
     self->m_dockTree =
@@ -1811,6 +1831,36 @@ XMainWindow* XMainWindow_create_ex(XMemoryType memory, XWidget* parent,
 
 /* ==================== 菜单栏与状态栏 ==================== */
 
+/** @brief Qt QWidgetPrivate::isExplicitlyHidden 的框架对位（与
+ *  XStatusBar.c 的 xsb_isExplicitlyHidden 同式）。
+ *  对标 Qt 6.8 qwidget.cpp:8426-8429：
+ *    `return q->isHidden() && q->testAttribute(Qt::WA_WState_ExplicitShowHide);`
+ *  ——仅「显式 hide() 过」的控件算数；构造初值（XWidget_init 顶层
+ *  Hidden 位 / Qt qwidget.cpp:989）不算，顶层新建条照常 show。 */
+static bool xmw_isExplicitlyHidden(const XWidget* widget)
+{
+    return widget && XWidget_isHidden(widget) &&
+           XWidget_testAttribute(widget, XWidgetAttribute_ExplicitShowHide);
+}
+
+/** @brief set* 替换旧条的延迟销毁（hide + deleteLater 的框架对位）。
+ *  对标 Qt 6.8 qmainwindow.cpp:570-573（setStatusBar）/ :598-601
+ *  （setCentralWidget）/ :527-532（setMenuBar）：旧条 hide 后
+ *  deleteLater——同帧内调用方与旧条上的挂接（信号槽/定时器）仍可安全
+ *  走到帧尾；同步销毁会让帧内再触碰旧条直接 UAF。堆对象走
+ *  XObject_deleteLater（兑现时释放内存，Qt deleteLater 同款）；栈/成员
+ *  对象走 XObject_deinitLater（只反初始化，与 XClass_delete_base 的
+ *  栈分支同口径，XClass.h:242「栈对象仅反初始化，不释放结构体」）。 */
+static void xmw_deleteOldBarLater(XWidget* old)
+{
+    if (!old) return;
+    XWidget_hide(old);
+    if (Class_IsHeap(old))
+        XObject_deleteLater((XObject*)old);
+    else
+        XObject_deinitLater((XObject*)old);
+}
+
 XWidget* XMainWindow_menuBar(XMainWindow* self)
 {
     if (!self) return NULL;
@@ -1831,21 +1881,30 @@ void XMainWindow_setMenuBar(XMainWindow* self, XWidget* menuBar)
     if (!self) return;
     old = self->m_menuBar;
     if (old && old != menuBar) {
-        /* 对标 Qt（qmainwindow.cpp:527-534 setMenuWidget / 566-575
-         * setStatusBar / 594-602 setCentralWidget）：替换时**旧控件隐藏
-         * 并销毁**（Qt 用 deleteLater；本框架用等价即时销毁——控件析构
-         * 即从父链摘除，主窗析构级联不会二次释放）。
+        /* 对标 Qt（qmainwindow.cpp:527-532 setMenuBar）：替换时**旧控件
+         * 隐藏并延迟销毁**（hide + deleteLater，xmw_deleteOldBarLater）。
          * 旧实现「仅内部创建的才删、外部控件保留」与 Qt 不一致：外部
          * 控件经 setParent 已挂到本窗（所有权已转移），替换后留着即成
-         * 无主控件（泄漏 + 调用方持陈旧指针）。 */
-        XWidget_hide(old);
-        XClassDelete((XClass*)old);
+         * 无主控件（泄漏 + 调用方持陈旧指针）。
+         * Qt 额外的 setParent(nullptr)（qmainwindow.cpp:529）不做：
+         * 延迟销毁下旧条挂父到兑现无观测差异，而 X 顶层化路径会立即
+         * 建窗（见 XWidget_setParent 的 [顶层化建窗] 注释）。 */
+        xmw_deleteOldBarLater(old);
     }
     self->m_menuBar = menuBar;
     self->m_menuBarOwned = false;
     if (menuBar) {
         XWidget_setParent(menuBar, (XWidget*)self, 0);
-        XWidget_show(menuBar);
+        /* 对标 qlayout.cpp:862-867 needShow（QLayout::setMenuBar →
+         * reparentChildWidgets 排队 _q_showIfNotHidden，qwidget.cpp:
+         * 8431-8435 `if (!isExplicitlyHidden()) q->setVisible(true);`）：
+         * 仅「未被显式隐藏」才 show。Qt 的 mw->isVisible() 前半条件在
+         * X 显隐模型下由 setVisible 自身的父链语义覆盖（挂到不可见父
+         * 只生效于父 show 之后），不重复判定——避免顶层新建新条的
+         * Hidden 位滞留（X setParent 不清构造初值 Hidden，滞留会让
+         * 主窗后续 show 带不出状态栏）。 */
+        if (!xmw_isExplicitlyHidden(menuBar))
+            XWidget_show(menuBar);
     }
     xmw_layout(self);
 }
@@ -1865,10 +1924,18 @@ void XMainWindow_setMenuWidget(XMainWindow* self, XWidget* menuWidget)
 #if XMENU_ON
 /** @brief 右键弹出菜单虚槽的**基类缺省实现**（对标
  *         QMainWindow::createPopupMenu，qmainwindow.cpp:1453-1496）。
- *  @details 缺省口径与 Qt 逐条一致：菜单从 NULL 起步，先挂各停靠面板的
- *           toggleViewAction（借用挂接，动作本体仍归停靠面板/工具栏）、
- *           再加分隔条，最后挂各工具栏的 toggleViewAction；既无停靠面板
- *           也无工具栏时返回 NULL（对齐 Qt 返回 nullptr，不建空菜单）。
+ *  @details 缺省口径与 Qt 逐条一致：菜单从 NULL 起步，先挂各**停靠中**
+ *           面板的 toggleViewAction（借用挂接，动作本体仍归停靠面板/
+ *           工具栏）、再加分隔条，最后挂各工具栏的 toggleViewAction；
+ *           浮动面板（XDockWidget_isFloating）两项都跳过（Qt 以
+ *           dockAreaLayout.indexOf 过滤，qmainwindow.cpp:1465-1471）；
+ *           既无停靠面板也无工具栏时返回 NULL（对齐 Qt 返回 nullptr，
+ *           不建空菜单）。
+ *           〔有界差异〕Qt 的菜单存在性按 findChildren 的**子控件数**
+ *           判定，连未登记进布局的 QDockWidget 子控件也算（qmainwindow.cpp:
+ *           1455-1477）；X 的主窗以 m_docks 登记表为布局事实源，未登记
+ *           子控件不可见 ⇒ 维持「无可填充项 ⇒ NULL」不变（差异已在矩阵
+ *           台账登记）。
  *           新建菜单的父对象设为本主窗口（未释放时随主窗口析构级联
  *           销毁），**所有权归调用方**（Qt 同款：ownership of the popup
  *           menu is transferred to the caller，qmainwindow.cpp:1446-1448）。
@@ -1895,7 +1962,14 @@ static XMenu* VXMainWindow_createPopupMenu(XMainWindow* self)
         for (i = 0; i < n; ++i) {
             XDockWidget* dock =
                 *(XDockWidget**)XVector_at_base(self->m_docks, i);
-            if (dock) ++dockCount;
+            /* 浮动面板不参与弹出菜单：Qt 的填充循环按
+             * `dockAreaLayout.indexOf(dockWidget).isEmpty()` 过滤——浮出后
+             * 面板已不在停靠布局（qmainwindow.cpp:1465-1471）；本框架浮出
+             * 即脱离主窗父链（XDockWidget_isFloating == isWindow），登记表
+             * 计数与填充两处都要排除，否则浮动面板会多出/toggleViewAction
+             * 让「无可填充项 ⇒ NULL」判据失真。 */
+            if (!dock || XDockWidget_isFloating(dock)) continue;
+            ++dockCount;
         }
     }
 #endif
@@ -1923,9 +1997,11 @@ static XMenu* VXMainWindow_createPopupMenu(XMainWindow* self)
         for (i = 0; i < n; ++i) {
             XDockWidget* dock =
                 *(XDockWidget**)XVector_at_base(self->m_docks, i);
-            if (dock)
-                XMenu_insertAction(menu, NULL,
-                                   XDockWidget_toggleViewAction(dock));
+            /* 浮动面板跳过（与上方计数同判据；Qt qmainwindow.cpp:
+             * 1465-1471 的 dockAreaLayout.indexOf 过滤）。 */
+            if (!dock || XDockWidget_isFloating(dock)) continue;
+            XMenu_insertAction(menu, NULL,
+                               XDockWidget_toggleViewAction(dock));
         }
         if (dockCount > 0) XMenu_addSeparator(menu);
     }
@@ -1985,15 +2061,23 @@ void XMainWindow_setStatusBar(XMainWindow* self, XWidget* statusBar)
     old = self->m_statusBar;
     if (old && old != statusBar) {
         /* 对标 Qt（qmainwindow.cpp:566-575）：替换时旧状态栏隐藏并
-         * 销毁（Qt deleteLater ≡ 本框架即时销毁，理由同 setMenuBar）。 */
-        XWidget_hide(old);
-        XClassDelete((XClass*)old);
+         * **延迟销毁**（hide + deleteLater，xmw_deleteOldBarLater）——
+         * 同帧内调用方再触碰旧条安全；旧实现同步 XClassDelete，同帧
+         * 触碰即 UAF。 */
+        xmw_deleteOldBarLater(old);
     }
     self->m_statusBar = statusBar;
     self->m_statusBarOwned = false;
     if (statusBar) {
         XWidget_setParent(statusBar, (XWidget*)self, 0);
-        XWidget_show(statusBar);
+        /* 对标 qlayout.cpp:862-867 needShow（QMainWindowLayout::
+         * setStatusBar → addChildWidget 排队 _q_showIfNotHidden，
+         * qmainwindowlayout.cpp:2745-2746 + qwidget.cpp:8431-8435）：
+         * 仅「未被显式隐藏」才 show——显式 hide 过的新条保持隐藏；
+         * 主窗不可见的时机条件由 setVisible 的父链语义覆盖（注释同
+         * setMenuBar），顶层新建新条照常 show。 */
+        if (!xmw_isExplicitlyHidden(statusBar))
+            XWidget_show(statusBar);
     }
     xmw_layout(self);
 }
@@ -2007,17 +2091,22 @@ void XMainWindow_setCentralWidget(XMainWindow* self, XWidget* widget)
     old = self->m_central;
     if (old && old != widget) {
         /* 对标 Qt（qmainwindow.cpp:594-602 setCentralWidget）：替换时旧
-         * 中央控件隐藏并销毁（Qt deleteLater ≡ 本框架即时销毁，理由同
-         * setMenuBar）；「QMainWindow takes ownership of the widget
-         * pointer and deletes it at the appropriate time」——所有权随
-         * setParent 转移，替换即销毁，不留无主控件。 */
-        XWidget_hide(old);
-        XClassDelete((XClass*)old);
+         * 中央控件隐藏并**延迟销毁**（hide + deleteLater，
+         * xmw_deleteOldBarLater）；「QMainWindow takes ownership of the
+         * widget pointer and deletes it at the appropriate time」——
+         * 所有权随 setParent 转移，替换即销毁（延迟到帧尾兑现），不留
+         * 无主控件。 */
+        xmw_deleteOldBarLater(old);
     }
     self->m_central = widget;
     if (widget) {
         XWidget_setParent(widget, (XWidget*)self, 0);
-        XWidget_show(widget);
+        /* 对标 qlayout.cpp:862-867 needShow（QMainWindowLayout::
+         * setCentralWidget → addChildWidget 排队 _q_showIfNotHidden）：
+         * 仅「未被显式隐藏」才 show（时机条件由 setVisible 的父链语义
+         * 覆盖，注释同 setMenuBar）。 */
+        if (!xmw_isExplicitlyHidden(widget))
+            XWidget_show(widget);
     }
     xmw_layout(self);
 }
@@ -2259,7 +2348,10 @@ void XMainWindow_addToolBar(XMainWindow* self, int area, XWidget* toolbar)
      *    addToolBar(Bottom) 仍成功，toolBarArea 返回 Bottom(8)。X 的
      *    落点消费已落地（XMainWindow_plugToolBarAt：拖拽释放经落点分区
      *    + isAreaAllowed 校验，非法 ⇒ plug 失败 ⇒ 保持浮动）；本挂载点
-     *    拒收是 X 的移植口径（比 Qt 严一档，约束程序化挂载），保留。 */
+     *    拒收是 X 的移植口径（比 Qt 严一档，约束程序化挂载），保留。
+     *    [第六波 2026-12-11] 该拒收与 Qt 不符，但订正需同步改
+     *    Test/QtAlign/XToolBarAlignTest.c:777 的旧行为锁（该文件不在本
+     *    lane 允许清单），按纪律④停下、登记为 skipped。 */
     if (!xmw_toolBarAreaAllowed(toolbar, areaVal)) {
         XPrintf("QMainWindow::addToolBar: toolbar does not allow this "
                 "area\n");
@@ -2381,9 +2473,12 @@ void XMainWindow_setIconSize_2(XMainWindow* self, XSize size)
      *       PM_ToolBarIconSize, nullptr, this); sz = QSize(metric, metric); }
      *   if (d->iconSize != sz) { d->iconSize = sz; emit iconSizeChanged(sz); }
      *   d->explicitIconSize = iconSize.isValid();
-     * X 的 int 语义把「任一轴 <= 0」视为无效（QSize::isValid 只排除 <0，
-     * 但 0px 图标无实际意义；有界差异登记在头文件）。 */
-    valid = (size.width > 0 && size.height > 0);
+     * 有效性判据与 QSize::isValid 同边界（qsize.h:127-128
+     * `wd >= 0 && ht >= 0`）：**0×0 合法并被原样采纳**（iconSize()=
+     * {0,0}、explicit=true、图标缩为 0），只有**负轴**才回退样式缺省
+     * 〔2026-12-10 订正：旧实现把「任一轴 <= 0」都当无效，0×0 被误
+     * 回退成样式缺省 24，与 Qt 不符〕。 */
+    valid = (size.width >= 0 && size.height >= 0);
     outWidth = size.width;
     outHeight = size.height;
     if (!valid) {
@@ -3049,11 +3144,30 @@ void XMainWindow_splitDockWidget(XMainWindow* self, XDockWidget* after,
         return; /* 非法方向明确拒（fail-closed，与内核 xdl_split 同口径） */
     ai = xmw_dockIndex(self, after);
     if (ai < 0) return; /* 对齐 Qt：基准不在布局中即不动作 */
-    /* 【GAP-09 真二分】原块 fit 尺寸 S 预捕获：after 所在块（组内成员
-     * ⇒ 组叶，整组作块）当前树矩形沿切分轴的尺寸。必须在任何扰动布局
-     * 之前取——未登记面板先 addDockWidget 会触发中间重排，把树矩形重
-     * 写成插入后的均分值，事后读不再等于原块尺寸（实测：Bottom 组块被
-     * 重写为 300，二分变 150/150 且行尾空 300）。 */
+    /* 【tabified 基准 2026-12 对齐 Qt】after 在标签组 ⇒ second **进组当
+     * 新页签**，不做整组二分。对标 qmainwindow.cpp:1072-1090 文档 Note
+     * 原句（"if \a first is currently in a tabbed docked area, \a second
+     * will be added as a new tab, not as a neighbor of \a first"）与
+     * qdockarealayout.cpp:3245-3257 QDockAreaLayout::splitDockWidget
+     * （info=path 容器即页签组本身，split 发生在组内）+ :1720-1735
+     * QDockAreaLayoutInfo::split（组内同层插入）。X 组叶是宿主级组表
+     * （树上单叶 + m_dockTabGroups 成员表，无组内分栏表达力）⇒ 异向
+     * 的「组内嵌套对」（qdockarealayout.cpp:1729-1735）以「进组新页签」
+     * 近似（文档口径），台账挂账；复用 tabify 成员路径（attach + 激活
+     * 信号 + sync 收口），未登记 second 由 tabify 自行接入。 */
+    if (self->m_dockTree) {
+        XDockAreaItem* leaf = xdl_findDockPath(self->m_dockTree, after,
+                                               NULL, NULL);
+        if (leaf && leaf->m_tabbed) {
+            XMainWindow_tabifyDockWidget(self, after, dock);
+            return;
+        }
+    }
+    /* 【GAP-09 真二分】原块 fit 尺寸 S 预捕获：after 所在块当前树矩形
+     * 沿切分轴的尺寸（组叶基准已在上方拦截，此处 base 恒为普通叶）。
+     * 必须在任何扰动布局之前取——未登记面板先 addDockWidget 会触发
+     * 中间重排，把树矩形重写成插入后的均分值，事后读不再等于原块尺寸
+     * （实测：Bottom 组块被重写为 300，二分变 150/150 且行尾空 300）。 */
     if (self->m_dockTree) {
         baseLeaf = xdl_findDockPath(self->m_dockTree, after, NULL, NULL);
         if (baseLeaf) {
@@ -3166,11 +3280,29 @@ const XVector* XMainWindow_tabifiedDockWidgets(const XMainWindow* self,
                                                const XDockWidget* dock)
 {
     XVector* group;
-    if (!self || !dock) return NULL;
+    int64_t i;
+    int64_t n;
+    if (!self || !dock || !self->m_tabifiedOthers) return NULL;
     group = xmw_dockGroupOf(self, dock);
-    if (!group) return NULL;
-    if (XVector_size_base((const XContainer*)group) < 2) return NULL;
-    return group;
+    if (!group) return NULL; /* 未成组/组已解散：沿用既有 NULL 契约。 */
+    /* [第六波 MAINWIN 2026-12-11] Qt 原文 qmainwindowlayout.cpp:2077-2087：
+     *   `QList<QDockWidget*> buddies = bar->dockWidgets();
+     *    // Return only other dock widgets associated with dockWidget in a
+     *    // tab bar. If dockWidget is alone in a tab bar, return an empty
+     *    // list.
+     *    buddies.removeOne(dockWidget);
+     *    return buddies;`
+     * 结果集必须剔除 dock 自身；独占（或组内仅 dock）返回**空表**而非
+     * NULL。X 无 QList，用结构尾部新增的借用缓冲承载：先清后填，返回的
+     * 表只含其它成员；调用方拿到的指针在下次调用/布局变更后失效。 */
+    XVector_clear_base(self->m_tabifiedOthers);
+    n = XVector_size_base((const XContainer*)group);
+    for (i = 0; i < n; ++i) {
+        XDockWidget* d = XVector_At_Base(group, i, XDockWidget*);
+        if (d && d != dock)
+            XVector_push_back_1_base(self->m_tabifiedOthers, &d);
+    }
+    return self->m_tabifiedOthers;
 }
 
 /** @brief 查面板的 saveState 侧落表项（GAP-10；借用指针，随表失效）。 */
@@ -3350,8 +3482,15 @@ void XMainWindow_setDockOptions(XMainWindow* self, int options)
      * Qt QDockAreaLayoutInfo::apply(animate) + QWidgetAnimator 同款）；
      * AllowNestedDocks/ForceTabbedDocks=拖放落点计划的嵌套插入点/强制
      * 页签化（xmw_dropPlanAt → xdl_gapIndex/dockPosHelper 移植）；
-     * GroupedDragging=整组浮窗拖拽（Qt 需 QDockWidgetGroupWindow 机器，
-     * X 无浮窗页签组容器，暂存位不消费——有界差异已登记）。 */
+     * GroupedDragging=整组浮窗拖拽（[SP-08b 最小闭环] 协作者
+     * XMainWindow_floatGroupUnplug/finishGroupDrop + XDockWidget 拖动链
+     * 的 m_groupWindow 随行；容器为 XWidget 顶层窗，等价
+     * QDockWidgetGroupWindow 的多成员归属/末员自毁生命周期。Qt 原文
+     * qdockwidget.cpp:1000 的 DragScope::Group 判据与
+     * qmainwindowlayout.cpp:2784-2802 unplugGroup、:2839-2905 整组
+     * unplug、:647-655 组窗项 plug 均已按最小口径消费）。残余有界
+     * 差异（容器内页签条/组内布局、拖中 gap、组窗持久化）见保护头
+     * 组窗接口注与对齐锁 groupedDragging*。 */
     if ((int)self->m_dockOptions == options) return;
     verticalChanged =
         ((int)self->m_dockOptions &
@@ -4075,12 +4214,29 @@ static int xmw_dropPlanAt(XMainWindow* self, const XDockWidget* dock,
 }
 
 /** @brief 按区域码返回拖动落点的目标区域与指示器矩形（xmw_dropPlanAt
- *         的区域码薄壳；hoverDrop 消费）。 */
+ *         的区域码薄壳；hoverDrop 消费）。
+ *  @details [GroupedDragging 预览同源 2026-12-12] 拖动中的面板若随组浮
+ *           在容器内且容器成员 >= 2，allowedAreas 门按 Qt 组窗口径放开
+ *           （qmainwindowlayout.cpp:1644-1668 isAreaAllowed 的
+ *           QDockWidgetGroupWindow 分支：多成员组任意区）。此前预览恒按
+ *           单面板 allowed 判，而 finishGroupDrop 按组窗口径放行 ⇒
+ *           同一落点「预览无落点、松手却落位」；现两处同源（hoverDrop
+ *           与 xmwFinishGroupDrop 的 anyAreaAllowed 都由同一成员计数
+ *           推出）。 */
 static int xmw_dropAreaAt(XMainWindow* self, const XDockWidget* dock,
                           const XPoint* globalPos, XRect* outIndicator)
 {
     XmwDropPlan plan;
-    return xmw_dropPlanAt(self, dock, globalPos, &plan, outIndicator, false);
+    bool anyAreaAllowed = false;
+    if (self && dock) {
+        XWidget* group = xmwFloatGroupOf(self, (const XWidget*)dock);
+        if (group) {
+            XDockWidget* members[16];
+            anyAreaAllowed = xmwFloatGroupMembers(self, group, members) >= 2;
+        }
+    }
+    return xmw_dropPlanAt(self, dock, globalPos, &plan, outIndicator,
+                          anyAreaAllowed);
 }
 
 /* 指示器旧位当帧重合成（定义在 hoverDrop 一节；xmwFinishGroupDrop 的

@@ -47,7 +47,7 @@ XVtable* XRegularExpressionValidator_class_init(void)
 void XRegularExpressionValidator_init(XRegularExpressionValidator* validator)
 {
     if (!validator) return;
-    memset(validator, 0, sizeof(*validator));
+    XMemset(validator, 0, sizeof(*validator));
     XClass_init(validator);
     XClassSetVtable(validator, XRegularExpressionValidator);
     XRegularExpression_init(&validator->m_originalExpression);

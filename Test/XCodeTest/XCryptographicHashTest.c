@@ -21,7 +21,7 @@ static void print_hash_hex(const char* label, const uint8_t* hash, int len)
 // 辅助函数：比较哈希值
 static bool compare_hash(const uint8_t* hash1, const uint8_t* hash2, int len)
 {
-    return memcmp(hash1, hash2, len) == 0;
+    return XMemcmp(hash1, hash2, len) == 0;
 }
 
 static uint64_t read_u64_le(const uint8_t* data)

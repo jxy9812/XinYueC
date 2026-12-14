@@ -16,6 +16,7 @@
  *             （与 server_py/hsfsrv/proto.py 的 KEY_AUTO_RUN_MS 逐值同步）。
  */
 #include "HsfServerAutoMode.h"
+#include "XMemory.h"
 
 #include "HsfServerIo.h"          /* 阀/泵/数字量门面 + HsfServerConfig 点位宏。 */
 #include "HsfServerSettings.h"    /* auto/<模式id> 配置落盘（getString/setString）。 */
@@ -323,9 +324,9 @@ static uint64_t amValveMoveTimeoutMs(void)
 /** @brief 作废模式序列中间状态（Python _clear_phase_state）。 */
 static void amClearPhaseState(void)
 {
-    memset(s_valveInTable, 0, sizeof(s_valveInTable));
-    memset(s_valveOpen, 0, sizeof(s_valveOpen));
-    memset(s_valveAcked, 0, sizeof(s_valveAcked));
+    XMemset(s_valveInTable, 0, sizeof(s_valveInTable));
+    XMemset(s_valveOpen, 0, sizeof(s_valveOpen));
+    XMemset(s_valveAcked, 0, sizeof(s_valveAcked));
     s_valveCount = 0;
     s_phaseAtMs = 0;
     s_valveDeadlineMs = 0;
@@ -445,7 +446,7 @@ int HsfServerAutoMode_stopAllDevicesEx(const char* reason, bool resetValves)
             XVfdControlRequest req;    /* 栈上结构体交框架：先 memset。 */
             bool ok;
             char item[96];
-            memset(&req, 0, sizeof(req));
+            XMemset(&req, 0, sizeof(req));
             req.m_op = XVfdOperation_Stop;
             ok = XVfdCodec_applyControl(dev, &req);
             if (ok) {
@@ -740,7 +741,7 @@ static void amStepPumps(uint64_t now)
             amAbort(now, HSF_AUTO_ALARM_DEVICE_UNAVAIL, text);
             return;
         }
-        memset(&req, 0, sizeof(req));
+        XMemset(&req, 0, sizeof(req));
         req.m_op = XVfdOperation_Start;
         req.m_reverse = cfg->m_stirReverse;
         req.m_valueRpm = (double)cfg->m_stirRpm;
@@ -809,7 +810,7 @@ static void amStopStirPump(void)
         XVfdDevice* dev = HsfServerIo_vfdDevice(side);
         XVfdControlRequest req;    /* 栈上结构体交框架：先 memset。 */
         if (!dev) continue;
-        memset(&req, 0, sizeof(req));
+        XMemset(&req, 0, sizeof(req));
         req.m_op = XVfdOperation_Stop;
         (void)XVfdCodec_applyControl(dev, &req);
     }
@@ -1322,7 +1323,7 @@ static void amBuildValveTargets(uint64_t nowMs)
     const HsfServerIoValve* bank = HsfServerIo_valves();
     int i;
     s_valveCount = bank ? HsfServerIoValve_count(bank) : 0;
-    memset(s_valveAcked, 0, sizeof(s_valveAcked));
+    XMemset(s_valveAcked, 0, sizeof(s_valveAcked));
     for (i = 0; i < HSF_VALVE_COUNT; ++i) {
         s_valveInTable[i] = i < s_valveCount && amValveReady(bank, i);
         s_valveOpen[i] = cfg->m_devices[i];
@@ -1838,7 +1839,7 @@ bool HsfServerAutoMode_applyModeDoc(const char* modeId,
          * 远端设置取消勾选不生效、空数组也清不掉——两种意图都被静默
          * 忽略。现从零起步：收到 devices 数组即整体替换（未知 id 丢弃、
          * 「有内容且全未知」仍拒）。 */
-        memset(newDevices, 0, sizeof(newDevices));
+        XMemset(newDevices, 0, sizeof(newDevices));
         v = XBsonDocument_value_keyUtf8((XBsonDocument*)doc, "devices");
         if (v) {
             const XBsonArray* arr = XBsonValue_toArray((XBsonValue*)v);
@@ -1954,7 +1955,7 @@ bool HsfServerAutoMode_applyModeDoc(const char* modeId,
             }
         }
         if (!why[0] && haveDevices) {
-            memcpy(target->m_devices, newDevices, sizeof(newDevices));
+            XMemcpy(target->m_devices, newDevices, sizeof(newDevices));
         }
         if (!why[0]) amSaveModeCfg(idx);   /* 立即生效 + 落盘。 */
     }
@@ -2122,7 +2123,7 @@ static void amLoadModeCfg(int modeIdx, const char* json)
     arr = v ? XBsonValue_toArray((XBsonValue*)v) : NULL;
     if (arr) {
         bool devices[HSF_AUTO_DEVICE_COUNT];
-        memset(devices, 0, sizeof(devices));
+        XMemset(devices, 0, sizeof(devices));
         n = XBsonArray_size_base((XBsonArray*)arr);
         for (k = 0; k < n; ++k) {
             const XBsonValue* el = XBsonArray_at_base((XBsonArray*)arr, k);
@@ -2135,7 +2136,7 @@ static void amLoadModeCfg(int modeIdx, const char* json)
             di = HsfServerAutoMode_deviceIndex(XString_toUtf8(s));
             if (di >= 0) devices[di] = true;
         }
-        memcpy(target->m_devices, devices, sizeof(devices));
+        XMemcpy(target->m_devices, devices, sizeof(devices));
     }
     v = XBsonDocument_value_keyUtf8(doc, "stirRpm");
     if (v) {
@@ -2733,7 +2734,7 @@ bool HsfServerAutoMode_setup(void)
             snprintf(s_mode, sizeof(s_mode), "%s", buf);
     }
     for (m = 0; m < HSF_AUTO_MODE_COUNT; ++m) {
-        memset(&s_cfg[m], 0, sizeof(s_cfg[m]));
+        XMemset(&s_cfg[m], 0, sizeof(s_cfg[m]));
         s_cfg[m].m_stirRpm = HSF_AUTO_STIR_RPM_DEF;
         s_cfg[m].m_stirReverse = false;
         /* [阀复位缺省 2026-11-12] 停止=关回（既有口径）、急停=保持现状。 */
@@ -2751,7 +2752,7 @@ bool HsfServerAutoMode_setup(void)
      * s_cycleCfg 是静态变量，残留上次运行期的值会被 loadConfig 的"缺键=
      * 保持现值"当有效配置沿用（Python 是新建对象 ⇒ 天然回缺省）。与上面
      * 三模式的 memset+DEF 同款：先回宏缺省，再交给 loadConfig 按文件覆盖。 */
-    memset(&s_cycleCfg, 0, sizeof(s_cycleCfg));
+    XMemset(&s_cycleCfg, 0, sizeof(s_cycleCfg));
     s_cycleCfg.m_enabled = (bool)HSF_AUTO_CYCLE_ENABLED_DEF;
     s_cycleCfg.m_pressThreshold = HSF_AUTO_CYCLE_PRESS_THRESHOLD_DEF;
     snprintf(s_cycleCfg.m_pressCompare, sizeof(s_cycleCfg.m_pressCompare),
@@ -2778,7 +2779,7 @@ bool HsfServerAutoMode_setup(void)
     s_runStartMs = 0;
     s_runPersistAtMs = 0;
     s_prevStart = s_prevStop = s_prevReset = -1;
-    memset(s_lastEdgeMs, 0, sizeof(s_lastEdgeMs));
+    XMemset(s_lastEdgeMs, 0, sizeof(s_lastEdgeMs));
     s_stopAllSeq = 0;
     if (!XAutoController_setStepHandler(&s_ctl, amStepEntry, NULL)) {
         XPrintf("HsfServerAutoMode: 步进回调注册失败（安全默认：不动作）\n");

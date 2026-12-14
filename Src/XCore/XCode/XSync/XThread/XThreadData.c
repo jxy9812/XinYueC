@@ -234,7 +234,7 @@ bool XThreadData_canWaitLocked(XThreadData* data)
 void XThreadData_init(XThreadData* data, XThread* thread)
 {
     if (!data)return;
-    memset(data,0,sizeof(XThreadData));
+    XMemset(data,0,sizeof(XThreadData));
     data->m_mutex = XMutex_create(XLock_NonRecursive);
     XAssert(data->m_mutex, "Memory allocation failed");
 #if XSEMAPHORE_ON

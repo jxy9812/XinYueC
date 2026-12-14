@@ -303,7 +303,7 @@ XVtable* XTelnetClient_class_init(void)
 void XTelnetClient_init(XTelnetClient* self)
 {
     if (!self) return;
-    memset(self, 0, sizeof(*self));
+    XMemset(self, 0, sizeof(*self));
     XObject_init(&self->m_class);
     XClassSetVtable(self, XTelnetClient);
     self->m_state = XTelnetClientState_Data;

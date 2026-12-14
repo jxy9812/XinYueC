@@ -23,7 +23,7 @@ XWorkbook* XWorkbook_create(XAbstractOOXmlFile_CreateFlag flag)
 {
     XWorkbook* self = (XWorkbook*)XMalloc_System(sizeof(XWorkbook));
     if (!self) return NULL;
-    memset(self, 0, sizeof(XWorkbook));
+    XMemset(self, 0, sizeof(XWorkbook));
     XAbstractOOXmlFile_init(&self->m_base, flag);
     self->m_sheets = XVector_Create(XAbstractSheet*);
     self->m_sharedStrings = XSharedStrings_create(flag);
@@ -301,7 +301,7 @@ bool XWorkbook_defineName(XWorkbook* self, const XString* name, const XString* f
         XString_isEmpty_base((const XContainer*)name) ||
         XString_isEmpty_base((const XContainer*)formula)) return false;
     XWorkbook_DefineName dn;
-    memset(&dn, 0, sizeof(dn));
+    XMemset(&dn, 0, sizeof(dn));
     dn.m_name = XString_create_copy(name);
     dn.m_formula = XString_create_copy(formula);
     if (comment) { dn.m_comment = XString_create_copy(comment); }
@@ -356,7 +356,7 @@ void XWorkbook_addMediaFile(XWorkbook* self, XMediaFile* media, bool force) {
             const uint8_t* existingContents = XMediaFile_contents(existing);
             bool contentEqual = contentsSize == 0 ||
                 (contents && existingContents &&
-                 memcmp(contents, existingContents, contentsSize) == 0);
+                 XMemcmp(contents, existingContents, contentsSize) == 0);
             if (contentEqual) {
                 XMediaFile_setIndex(media, (int)i);
                 return;
@@ -601,7 +601,7 @@ bool XWorkbook_saveToXmlData(const XWorkbook* self, uint8_t** outData, size_t* o
     
     *outData = (uint8_t*)XMalloc_System(XByteArray_size_base(buf) + 1);
     if (*outData) {
-        memcpy(*outData, XByteArray_data(buf), XByteArray_size_base(buf));
+        XMemcpy(*outData, XByteArray_data(buf), XByteArray_size_base(buf));
         *outLen = XByteArray_size_base(buf);
         (*outData)[*outLen] = '\0';
     }

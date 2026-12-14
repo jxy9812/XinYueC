@@ -167,6 +167,11 @@ static int xtw_rowHeight(const XTableWidget* self)
 }
 /** @brief 确保垂直表头指针数组容量（新增区域清零）。 */
 static bool xtw_ensureVHeaders(XTableWidget* self, int count);
+/** @brief 确保水平表头条目数组容量（新增区域清零，2026-12-11）。 */
+static bool xtw_ensureHHeaderItems(XTableWidget* self, int count);
+/** [table-hheader 条目对象化 2026-12-11] 反查水平表头条目所在列（通知面）。 */
+static int xtw_hHeaderColumnOf(const XTableWidget* self,
+                               const XTableWidgetItem* item);
 /** @brief 挂载部件表：按 (row,col) 查找条目下标；无则返回 -1。 */
 static int xtw_cwFind(const XTableWidget* self, int row, int col);
 /** @brief 重摆全部挂件（滚动/结构变化后；实现见单元格挂载节）。 */
@@ -561,6 +566,19 @@ static void xtw_itemNotifyChanged(XTableWidgetItem* self, int role)
     if (!self) return;
     view = self->m_view;
     if (!view) return;
+    /* [table-hheader 条目对象化 2026-12-11] 水平表头条目分支（Qt
+     * QTableModel::itemChanged 的 headerItem 分支同构，qtablewidget.cpp:
+     * 784-797）：DisplayRole 镜像进内建模型 Horizontal 面并请求重绘；
+     * 其余 role 只重绘（绘制层直读条目 role，与垂直侧同款有界差异）。 */
+    col = xtw_hHeaderColumnOf(view, self);
+    if (col >= 0) {
+        if (role == XItemDataRole_DisplayRole && view->m_model)
+            XAbstractItemModel_setHeaderData_2(
+                view->m_model, col, 0,
+                XTableWidgetItem_text_toUtf8(self));
+        XWidget_update((XWidget*)view);
+        return;
+    }
     /* [table-header 条目对象化 2026-11-28] 表头条目分支（Qt
      * QTableModel::itemChanged 的 headerItem 分支同构，
      * qtablewidget.cpp:784-797：headerDataChanged 替代 dataChanged）。
@@ -1558,6 +1576,27 @@ static bool xtw_ensureVHeaders(XTableWidget* self, int count)
     return true;
 }
 
+/** @brief 确保水平表头条目数组容量（新增区域清零；成功 true）。
+ *  [table-hheader 条目对象化 2026-12-11] QTableModel::horizontalHeaderItems
+ *  同构（qtablewidget.cpp:17-18）；与垂直侧 xtw_ensureVHeaders 同款：
+ *  新增区必须清零（realloc 未初始化内存是野指针）。 */
+static bool xtw_ensureHHeaderItems(XTableWidget* self, int count)
+{
+    int cap;
+    XTableWidgetItem** hh;
+    if (count <= self->m_hHeaderItemCapacity) return true;
+    cap = xtw_growCap(self->m_hHeaderItemCapacity, count, 16);
+    hh = (XTableWidgetItem**)XRealloc_System(
+        self->m_hHeaderItems, sizeof(XTableWidgetItem*) * (size_t)cap);
+    if (!hh) return false;
+    XMemset(hh + self->m_hHeaderItemCapacity, 0,
+            sizeof(XTableWidgetItem*) *
+                (size_t)(cap - self->m_hHeaderItemCapacity));
+    self->m_hHeaderItems = hh;
+    self->m_hHeaderItemCapacity = cap;
+    return true;
+}
+
 /** @brief 取单元格条目（越界返回 NULL）。 */
 static XTableWidgetItem* xtw_cell(const XTableWidget* self, int row, int col)
 {
@@ -1951,6 +1990,17 @@ static void VXTableWidget_deinit(XTableWidget* self)
         XFree_System(self->m_hHeaders);
         self->m_hHeaders = NULL;
     }
+    if (self->m_hHeaderItems) {
+        for (i = 0; i < self->m_hHeaderItemCapacity; ++i) {
+            if (self->m_hHeaderItems[i]) {
+                XClassDelete((XClass*)self->m_hHeaderItems[i]);
+                self->m_hHeaderItems[i] = NULL;
+            }
+        }
+        XFree_System(self->m_hHeaderItems);
+        self->m_hHeaderItems = NULL;
+        self->m_hHeaderItemCapacity = 0;
+    }
     if (self->m_vHeaders) {
         for (i = 0; i < self->m_vHeaderCapacity; ++i) {
             if (self->m_vHeaders[i]) {
@@ -2066,6 +2116,14 @@ static void xtw_releaseCellsAndHeaders(XTableWidget* self)
             }
         }
     }
+    if (self->m_hHeaderItems) {
+        for (i = 0; i < self->m_hHeaderItemCapacity; ++i) {
+            if (self->m_hHeaderItems[i]) {
+                XClassDelete((XClass*)self->m_hHeaderItems[i]);
+                self->m_hHeaderItems[i] = NULL;
+            }
+        }
+    }
     if (self->m_vHeaders) {
         for (i = 0; i < self->m_vHeaderCapacity; ++i) {
             if (self->m_vHeaders[i]) {
@@ -2144,6 +2202,22 @@ static void VXTableWidget_copy(XTableWidget* self, const XTableWidget* other)
                 XClassCopy(self->m_hHeaders[c], other->m_hHeaders[c]);
         }
     }
+    for (c = 0; c < other->m_columns && other->m_hHeaderItems &&
+                c < other->m_hHeaderItemCapacity; ++c) {
+        if (!other->m_hHeaderItems[c]) continue;
+        if (!xtw_ensureHHeaderItems(self, c + 1)) break;
+        if (!self->m_hHeaderItems[c]) {
+            XTableWidgetItem* clone =
+                XTableWidgetItem_create_copy(other->m_hHeaderItems[c]);
+            if (!clone) break;
+            clone->m_view = self;
+            self->m_hHeaderItems[c] = clone;
+        } else {
+            XClassCopy((XClass*)self->m_hHeaderItems[c],
+                       (const XClass*)other->m_hHeaderItems[c]);
+            self->m_hHeaderItems[c]->m_view = self;
+        }
+    }
     for (r = 0; r < other->m_rows && other->m_vHeaders &&
                 r < other->m_vHeaderCapacity; ++r) {
         if (!other->m_vHeaders[r]) continue;
@@ -2187,6 +2261,16 @@ static void VXTableWidget_move(XTableWidget* self, XTableWidget* other)
     /* 接管源资源。 */
     self->m_cells = other->m_cells;
     self->m_hHeaders = other->m_hHeaders;
+    self->m_hHeaderItems = other->m_hHeaderItems;
+    self->m_hHeaderItemCapacity = other->m_hHeaderItemCapacity;
+    /* 条目 m_view 回写新宿主（Qt setHorizontalHeaderItem 的 view 归属同款；
+     * 源表的旧借用指针随资源一并转移）。 */
+    if (self->m_hHeaderItems) {
+        int c;
+        for (c = 0; c < self->m_hHeaderItemCapacity; ++c)
+            if (self->m_hHeaderItems[c])
+                self->m_hHeaderItems[c]->m_view = self;
+    }
     self->m_vHeaders = other->m_vHeaders;
     self->m_cellWidgets = other->m_cellWidgets;
     self->m_itemPrototype = other->m_itemPrototype;
@@ -2205,6 +2289,8 @@ static void VXTableWidget_move(XTableWidget* self, XTableWidget* other)
     /* 源归空（可安全析构）。 */
     other->m_cells = NULL;
     other->m_hHeaders = NULL;
+    other->m_hHeaderItems = NULL;
+    other->m_hHeaderItemCapacity = 0;
     other->m_vHeaders = NULL;
     other->m_cellWidgets = NULL;
     other->m_itemPrototype = NULL;
@@ -2225,6 +2311,21 @@ void XTableWidget_init(XTableWidget* self, XWidget* parent, XWidgetFlags flags)
     if (!self) return;
     XMemset(self, 0, sizeof(*self));
     XTableView_init(&self->m_base, parent, flags);
+    /* [TABLESPAN 2026-12-10 根修] 虚表必须**先于**「内建模型挂 base 视图」
+     * 置位。模型挂接经 XAbstractItemView_setModel_base 按**对象虚表**派发
+     * 进 XTableView 的 SetModel 覆写，其中 span 维护四信号的连接以
+     * xtv_isBareTableView（虚表指针判定）作裸视图闸——若此刻虚表还是
+     * XTableView 的，闸误放行 ⇒ 宿主插删行列时「宿主入口直接迁移（P0-32，
+     * 本文件 :2630/:2659/:2691/:2736）+ setDimension 尾区间后置信号槽」
+     * 各平移一次（rowsInserted(末位区间) 还会把覆盖末行的区间底边再推
+     * 一格）⇒ 合并区间多移一行且行数虚涨。先置虚表再挂模型，闸即按设计
+     * 拒绝宿主；本类未覆写 SetModel，派发仍落继承的 XTableView 实现，
+     * 仅闸判定归位（与外部对宿主调 XAbstractItemView_setModel 时同口径）。
+     * 内存属性同步提前：create_ex 在 init 返回后会按实参覆写这两项，
+     * 栈上实例保持缺省口径，值不变、只提前。 */
+    XClassSetVtable(self, XTableWidget);
+    Set_Class_Memory(self, XCLASS_DEFAULT_MEMORY_TYPE);
+    Set_Class_IsHeap(self, false);
     self->m_model = XAbstractItemModel_create();
     if (self->m_model)
         XAbstractItemView_setModel_base(&self->m_base.m_base, self->m_model);
@@ -2238,9 +2339,18 @@ void XTableWidget_init(XTableWidget* self, XWidget* parent, XWidgetFlags flags)
     /* [K-68 残留 b 2026-11-14] 对标 Qt：horizontalHeader::geometriesChanged
      * → QTableView::updateGeometries（qtableview.cpp:1394-1395）——
      * QAbstractItemView::updateGeometries 尾段承载 editor/index-widget
-     * （setCellWidget 挂件）几何。本库段移动/调宽/段数都发射
-     * geometriesChanged ⇒ 拖拽换位后挂件重摆到**视觉**位置
-     * （visualItemRect 已走本类 visualRect 虚槽的视觉序几何）。
+     * （setCellWidget 挂件）几何。调宽/段数仍发射 geometriesChanged ⇒
+     * 挂件重摆到**视觉**位置（visualItemRect 已走本类 visualRect 虚槽的
+     * 视觉序几何）。
+     * [审计修复合批 2026-12-10] geometriesChanged 按 Qt 6.8.3 收敛为
+     * **仅事件处理路径**（Resize/FontChange/StyleChange/Hide/Show）发射，
+     * moveSection/swapSections 不再发它（XHeaderView.c:2165/:2216），
+     * 只发 sectionMoved。Qt 侧拖拽换位的挂件重摆走
+     * sectionMoved → columnMoved → updateGeometries（qtableview.cpp:
+     * 1390-1391），故本钩补接 sectionMoved 承接这条链——否则换位后挂件
+     * 停在旧视觉位（cellWidgetFollowsVisualOrder）、外部隐藏的挂件也不会
+     * 被重摆补 show（cellWidgetRelayoutVisibilitySync）。重摆幂等，调宽
+     * 仍只走 geometriesChanged 一条，不重复。
      * 只挂内建表头；setHorizontalHeader 换头由 Qt 的 setHorizontalHeader
      * 重接（qtableview.cpp:1394-1395），本类未覆写该入口。**XTableWidget
      * 实例上换头零调用点**（全库 XTableView_setHorizontalHeader 的 9 处
@@ -2249,14 +2359,18 @@ void XTableWidget_init(XTableWidget* self, XWidget* parent, XWidgetFlags flags)
      * 但那是 :3151 起的第 8 节代码块、与换头调用的 :2935 裸视图块互不相干；
      * Test/QtAlign/XTableViewAlignTest.c:357/372/607/615/622/635 全在
      * XTableView* tv 上。裸视图无本钩、不受影响）——登记差异，不改行为。 */
-    if (self->m_base.m_horizontalHeader)
+    if (self->m_base.m_horizontalHeader) {
         XObject_connect((XObject*)self->m_base.m_horizontalHeader,
                           XSignal(XHeaderView_geometriesChanged_signal),
                           (XObject*)self, xtwHeaderGeometriesChanged,
                           XConnectionType_Direct);
-    XClassSetVtable(self, XTableWidget);
-    Set_Class_Memory(self, XCLASS_DEFAULT_MEMORY_TYPE);
-    Set_Class_IsHeap(self, false);
+        XObject_connect((XObject*)self->m_base.m_horizontalHeader,
+                          XSignal(XHeaderView_sectionMoved_signal),
+                          (XObject*)self, xtwHeaderGeometriesChanged,
+                          XConnectionType_Direct);
+    }
+    /* 虚表/内存属性已提前到「挂内建模型」之前（见本函数头部
+     * [TABLESPAN 2026-12-10 根修] 注），此处不再重复置位。 */
     self->m_base.m_base.m_currentRow = -1;
     self->m_base.m_base.m_currentColumn = -1;
     self->m_base.m_rowHeight = XTW_DEFAULT_ROW_HEIGHT;
@@ -2277,6 +2391,11 @@ void XTableWidget_init(XTableWidget* self, XWidget* parent, XWidgetFlags flags)
     self->m_enteredColumn = -2;
     self->m_selectionRow = -1;
     self->m_selectionColumn = -1;
+    /* [table-click-release 2026-12-11] 按压格快照从「无」起步；Qt 的
+       pressedIndex 缺省为无效索引。 */
+    self->m_pressedRow = -1;
+    self->m_pressedColumn = -1;
+    self->m_releaseFromDoubleClick = 0;
     self->m_itemPrototype = NULL;
     /* [§B4 2026-11-15] 选择模型双向桥接线：对标 Qt QTableWidget 构造里的
      * 选择信号接线（qtablewidget.cpp:1634-1637：currentChanged →
@@ -2469,6 +2588,15 @@ void XTableWidget_setColumnCount(XTableWidget* self, int columns)
             if (self->m_hHeaders[i]) {
                 XClassDelete((XClass*)self->m_hHeaders[i]);
                 self->m_hHeaders[i] = NULL;
+            }
+        }
+        /* [table-hheader 条目对象化 2026-12-11] 收缩列同时移除被删列的
+         * 表头条目（对齐 QTableModel::removeColumns :91-112 的逐列 take+delete）。 */
+        for (i = columns; self->m_hHeaderItems &&
+                          i < self->m_hHeaderItemCapacity; ++i) {
+            if (self->m_hHeaderItems[i]) {
+                XClassDelete((XClass*)self->m_hHeaderItems[i]);
+                self->m_hHeaderItems[i] = NULL;
             }
         }
         xtw_cwTruncateColumns(self, columns);
@@ -2667,6 +2795,12 @@ void XTableWidget_insertColumn(XTableWidget* self, int column)
             self->m_hHeaders[i] = self->m_hHeaders[i - 1];
         self->m_hHeaders[column] = NULL;
     }
+    /* [table-hheader 条目对象化 2026-12-11] 条目随列插入右移（新槽 NULL）。 */
+    if (xtw_ensureHHeaderItems(self, self->m_columns)) {
+        for (i = self->m_columns - 1; i > column; --i)
+            self->m_hHeaderItems[i] = self->m_hHeaderItems[i - 1];
+        self->m_hHeaderItems[column] = NULL;
+    }
     xtw_syncHeaders(self);
     xtw_updateContentSize(self);
     XWidget_update((XWidget*)self);
@@ -2747,6 +2881,17 @@ void XTableWidget_removeColumn(XTableWidget* self, int column)
         for (i = column; i < self->m_columns; ++i)
             self->m_hHeaders[i] = self->m_hHeaders[i + 1];
         self->m_hHeaders[self->m_columns] = NULL;
+    }
+    /* [table-hheader 条目对象化 2026-12-11] 条目随列删除释放并左移。
+       容量防御：条目数组可能只在低列设过而列数后来增长，故先 ensure。 */
+    if (xtw_ensureHHeaderItems(self, self->m_columns + 1)) {
+        if (self->m_hHeaderItems[column]) {
+            XClassDelete((XClass*)self->m_hHeaderItems[column]);
+            self->m_hHeaderItems[column] = NULL;
+        }
+        for (i = column; i < self->m_columns; ++i)
+            self->m_hHeaderItems[i] = self->m_hHeaderItems[i + 1];
+        self->m_hHeaderItems[self->m_columns] = NULL;
     }
     /* [§B4 复核修订 / 返工⑤] 当前列就近迁移（Qt columnsAboutToBeRemoved
      * :735-751 同款；区间外不动，视图/快照由 selSyncDone 派生）。
@@ -3301,22 +3446,64 @@ void XTableWidget_setVerticalHeaderLabels(XTableWidget* self,
     XWidget_update((XWidget*)self);
 }
 
-XString* XTableWidget_horizontalHeaderItem(const XTableWidget* self,
-                                           int column)
+/** @brief 反查水平表头条目所在列（QTableModel::horizontalHeaderItems 的
+ *  indexOf 同构，qtablewidget.cpp:247-251；线性扫，表头量级小）。
+ *  @return 列号；未命中返回 -1。 */
+static int xtw_hHeaderColumnOf(const XTableWidget* self,
+                               const XTableWidgetItem* item)
 {
-    XString* out;
-    if (!self || column < 0 || column >= self->m_columns)
-        return XString_create();
+    int c;
+    if (!self || !item || !self->m_hHeaderItems) return -1;
+    for (c = 0; c < self->m_columns && c < self->m_hHeaderItemCapacity; ++c)
+        if (self->m_hHeaderItems[c] == item) return c;
+    return -1;
+}
+
+/** @brief 水平表头 DisplayRole 文本视图（QTableModel::headerData 的
+ *  Horizontal 分支同构，qtablewidget.cpp:701-719）：条目在位 ⇒ 条目
+ *  DisplayRole 文本；无条目但有旧文本槽（批量标签/文本便捷入口）⇒
+ *  该文本；两者皆无 ⇒ `column + 1` 的 1 基列号（Qt 缺省）。
+ *  @note 返回借用/线程局部缓冲指针，调用方不释放；条目在位但 DisplayRole
+ *        缺失 ⇒ 空串也算数（Qt 对「有条目无该角色值」返回空 QVariant，
+ *        不回落 section+1）。 */
+static const char* xtw_hHeaderDisplayText(const XTableWidget* self, int column,
+                                          char* buf, size_t size)
+{
+    if (!self || column < 0 || column >= self->m_columns) {
+        if (buf && size > 0) buf[0] = '\0';
+        return buf ? buf : "";
+    }
+    if (self->m_hHeaderItems && column < self->m_hHeaderItemCapacity &&
+        self->m_hHeaderItems[column])
+        return XTableWidgetItem_text_toUtf8(self->m_hHeaderItems[column]);
     if (self->m_hHeaders && column < self->m_base.m_colCapacity &&
         self->m_hHeaders[column])
-        return XString_create_copy(self->m_hHeaders[column]);
-    /* 对齐 Qt：无 header item 时 DisplayRole 返回 section + 1。 */
+        return XString_toUtf8(self->m_hHeaders[column]);
+    xtw_headerIndexText(column, buf, size);
+    return buf;
+}
+
+XTableWidgetItem* XTableWidget_horizontalHeaderItem(const XTableWidget* self,
+                                                    int column)
+{
+    /* [table-hheader 条目对象化 2026-12-11] 对齐 Qt
+       `horizontalHeaderItems.value(column)`（qtablewidget.cpp:325-328）：
+       无条目/越界返回 NULL——没有回落文本分支；column+1 只在 DisplayRole
+       读取面（本 helper xtw_hHeaderDisplayText / 模型镜像）。 */
+    if (!self || column < 0 || column >= self->m_columns) return NULL;
+    if (!self->m_hHeaderItems || column >= self->m_hHeaderItemCapacity)
+        return NULL;
+    return self->m_hHeaderItems[column];
+}
+
+XString* XTableWidget_horizontalHeaderItemText(const XTableWidget* self,
+                                               int column)
+{
+    XString* out;
+    char buf[16];
+    const char* text = xtw_hHeaderDisplayText(self, column, buf, sizeof(buf));
     out = XString_create();
-    if (out) {
-        char buf[16];
-        xtw_headerIndexText(column, buf, sizeof(buf));
-        XString_assign_utf8(out, buf);
-    }
+    if (out && text) XString_assign_utf8(out, text);
     return out;
 }
 
@@ -3372,10 +3559,56 @@ XTableWidgetItem* XTableWidget_verticalHeaderItem(const XTableWidget* self,
 }
 
 void XTableWidget_setHorizontalHeaderItem(XTableWidget* self, int column,
-                                          const XString* text)
+                                          XTableWidgetItem* item)
+{
+    XTableWidgetItem* old;
+    /* [table-hheader 条目对象化 2026-12-11] 对齐 Qt
+       QTableWidget::setHorizontalHeaderItem（qtablewidget.cpp:2096-2105）
+       → QTableModel::setHorizontalHeaderItem（:255-275）：NULL 路径 =
+       delete takeHorizontalHeaderItem(column)（全程无信号）；非 NULL =
+       同条目早退 → 旧条目解绑删除 → 新条目接管（view 回写本表）→
+       落槽 → headerDataChanged（本库经模型镜像 setHeaderData 落库即发）。
+       Qt 文档「必要时扩列到 column+1」按 qtablewidget.cpp:2091-2105 落码。 */
+    if (!self || column < 0) return;
+    if (!item) {
+        XTableWidgetItem* taken = XTableWidget_takeHorizontalHeaderItem(self,
+                                                                        column);
+        if (taken) XClassDelete((XClass*)taken);
+        return;
+    }
+    if (item->m_view && item->m_view != self) return; /* 已属它表：拒收。 */
+    if (column >= self->m_columns) {
+        XTableWidget_setColumnCount(self, column + 1);
+        if (column >= self->m_columns) return; /* 扩列失败：fail-closed。 */
+    }
+    if (!xtw_ensureHHeaderItems(self, column + 1)) return;
+    old = self->m_hHeaderItems[column];
+    if (old == item) return;
+    /* 条目一旦接管该列，旧文本槽同步让位（语义上它是同一表头面的旧
+       承载）：take 后回落 1 基列号，不会让旧文本「复活」。 */
+    if (self->m_hHeaders && column < self->m_base.m_colCapacity &&
+        self->m_hHeaders[column]) {
+        XClassDelete((XClass*)self->m_hHeaders[column]);
+        self->m_hHeaders[column] = NULL;
+    }
+    if (old) {
+        old->m_view = NULL;
+        XClassDelete((XClass*)old);
+    }
+    item->m_view = self;
+    self->m_hHeaderItems[column] = item;
+    XWidget_update((XWidget*)self);
+    if (self->m_model)
+        XAbstractItemModel_setHeaderData_2(
+            self->m_model, column, 0,
+            XTableWidgetItem_text_toUtf8(item));
+}
+
+void XTableWidget_setHorizontalHeaderItemText(XTableWidget* self, int column,
+                                              const XString* text)
 {
     const char* utf8;
-    /* 对齐 Qt（qtablewidget.cpp:2096-2105）：越界 section 直接忽略。 */
+    /* 旧文本承载便捷入口（2026-12-11 改名，不占 Qt 同名）。 */
     if (!self || column < 0 || column >= self->m_columns) return;
     if (!self->m_hHeaders || column >= self->m_base.m_colCapacity) return;
     if (!self->m_hHeaders[column])
@@ -3409,7 +3642,11 @@ void XTableWidget_setVerticalHeaderItem(XTableWidget* self, int row,
         /* NULL = delete takeVerticalHeaderItem(row)（Qt :2063-2064）。
            槽位本已 NULL ⇒ take 落空、无状态变化无信号（Qt 同：
            QTableModel::takeVerticalHeaderItem 的 if(itm) 门 +
-           item==oldItem 早退口径，qtablewidget.cpp:281-283/312-323）。 */
+           item==oldItem 早退口径，qtablewidget.cpp:281-283/312-323）。
+           [2026-12-10 收口] take 已改为全程无信号 ⇒ 非 NULL 槽的
+           NULL-set 也**不再发射** headerDataChanged——Qt 同款（NULL
+           分支只走 delete take，不进 QTableModel::setVerticalHeaderItem
+           的无条件 emit :296；:2057-2066 的分支结构是唯一事实源）。 */
         XTableWidgetItem* taken = XTableWidget_takeVerticalHeaderItem(self, row);
         if (taken) XClassDelete((XClass*)taken);
         return;
@@ -3434,9 +3671,43 @@ void XTableWidget_setVerticalHeaderItem(XTableWidget* self, int row,
                                            XTableWidgetItem_text_toUtf8(item));
 }
 
-XString* XTableWidget_takeHorizontalHeaderItem(XTableWidget* self, int column)
+XTableWidgetItem* XTableWidget_takeHorizontalHeaderItem(XTableWidget* self,
+                                                        int column)
+{
+    XTableWidgetItem* taken;
+    bool modelBlocked;
+    if (!self || column < 0 || column >= self->m_columns) return NULL;
+    if (!self->m_hHeaderItems || column >= self->m_hHeaderItemCapacity)
+        return NULL;
+    taken = self->m_hHeaderItems[column];
+    if (!taken) return NULL;
+    taken->m_view = NULL; /* 所有权移交调用方（Qt :305-306 同构）。 */
+    self->m_hHeaderItems[column] = NULL;
+    XWidget_update((XWidget*)self);
+    /* 模型镜像复位**全程无信号**（[2026-12-10 按 Qt 收口，与
+       takeVerticalHeaderItem 同款）：QTableModel::takeHorizontalHeaderItem
+       （qtablewidget.cpp:299-310）只清槽解绑、**无任何 emit**，
+       QTableWidget::takeHorizontalHeaderItem（:2111-2118）同；headerData
+       直接取自条目本身，条目移走后无需信号即回落 section+1。镜像写经
+       setHeaderData 落库即发 headerDataChanged（XAbstractItemModel.c:
+       2538-2541），故沿 F1 takeVerticalHeaderItem 同款套路阻塞模型信号
+       包住写动作，退出**恢复进入前阻塞态**（布尔位语义，正常流程计数
+       归 0，绝不留悬挂阻塞）。 */
+    if (self->m_model)
+    {
+        modelBlocked = XObject_signalsBlocked((XObject*)self->m_model);
+        XObject_blockSignals((XObject*)self->m_model, true);
+        XAbstractItemModel_setHeaderData_2(self->m_model, column, 0, "");
+        XObject_blockSignals((XObject*)self->m_model, modelBlocked);
+    }
+    return taken;
+}
+
+XString* XTableWidget_takeHorizontalHeaderItemText(XTableWidget* self,
+                                                   int column)
 {
     XString* taken;
+    bool modelBlocked;
     if (!self || column < 0 || !self->m_hHeaders ||
         column >= self->m_base.m_colCapacity || !self->m_hHeaders[column])
         return NULL;
@@ -3444,7 +3715,12 @@ XString* XTableWidget_takeHorizontalHeaderItem(XTableWidget* self, int column)
     self->m_hHeaders[column] = NULL; /* 所有权移交调用方（XClassDelete 释放）。 */
     XWidget_update((XWidget*)self);
     if (self->m_model)
+    {
+        modelBlocked = XObject_signalsBlocked((XObject*)self->m_model);
+        XObject_blockSignals((XObject*)self->m_model, true);
         XAbstractItemModel_setHeaderData_2(self->m_model, column, 0, "");
+        XObject_blockSignals((XObject*)self->m_model, modelBlocked);
+    }
     return taken;
 }
 
@@ -3452,21 +3728,33 @@ XTableWidgetItem* XTableWidget_takeVerticalHeaderItem(XTableWidget* self,
                                                      int row)
 {
     XTableWidgetItem* taken;
+    bool modelBlocked;
     if (!self || row < 0 || row >= self->m_rows) return NULL;
     if (!self->m_vHeaders || row >= self->m_vHeaderCapacity) return NULL;
     taken = self->m_vHeaders[row];
     if (!taken) return NULL;
     taken->m_view = NULL; /* 所有权移交调用方（Qt :316-319 同构）。 */
     self->m_vHeaders[row] = NULL;
+    /* 表头带重绘走内部 update（不靠模型信号驱动）。 */
     XWidget_update((XWidget*)self);
-    /* 模型镜像复位（[有界差异 2026-11-28，登记不改] 本框架为「条目+
-       模型」双存储，take 经 setHeaderData 复位模型 face ⇒ 会发射
-       headerDataChanged（XAbstractItemModel.c 落库即发射）；Qt 的
+    /* 模型镜像复位（本框架「条目+模型」双存储：face 复位后条目面/
+       绘制层回落 1 基行号）。**全程无信号**——[2026-12-10 按 Qt 收口，
+       取代 2026-11-28「有界差异，登记不改」]：Qt 的
        QTableModel::takeVerticalHeaderItem（qtablewidget.cpp:312-323）
-       **不**发该信号——Qt headerData 直接取自条目本身，条目移走后无需
-       信号即回落 section+1。发射行为既有且无害（驱动表头重绘），保持。 */
+       只清槽解绑、**不发射任何信号**，QTableWidget::takeVerticalHeaderItem
+       （:2072-2078）同；headerData 直接取自条目本身，条目移走后无需
+       信号即回落 section+1。镜像写经 setHeaderData 落库即发
+       headerDataChanged（XAbstractItemModel.c:2538-2541），故按
+       XFileDialog 批量写同款套路（:3134-3162）阻塞模型信号包住写动作，
+       退出**恢复进入前阻塞态**（布尔位语义，XObject.h:314-328——正常
+       流程计数归 0，绝不留悬挂阻塞）。 */
     if (self->m_model)
+    {
+        modelBlocked = XObject_signalsBlocked((XObject*)self->m_model);
+        XObject_blockSignals((XObject*)self->m_model, true);
         XAbstractItemModel_setHeaderData_2(self->m_model, row, 1, "");
+        XObject_blockSignals((XObject*)self->m_model, modelBlocked);
+    }
     return taken;
 }
 
@@ -3495,7 +3783,10 @@ static void xtwHeaderClicked(XObject* receiver, XVarList* args)
  *  尾段的 QAbstractItemView::updateGeometries 承载 editor/index-widget
  *  几何）：拖拽换位后挂件跟随**视觉**位置——visualItemRect 已走本类
  *  visualRect 虚槽的视觉序几何，本槽补上「谁来重摆」的触发链。无挂件
- *  时空跑近零开销；调宽引发的批量重排每列各发一次，重摆是幂等摆位。 */
+ *  时空跑近零开销；调宽引发的批量重排每列各发一次，重摆是幂等摆位。
+ *  [审计修复合批 2026-12-10] 本槽同时挂在 geometriesChanged（调宽/段数）
+ *  与 sectionMoved（moveSection/swapSections——Qt 6.8.3 后二者不再发
+ *  geometriesChanged，见 :2259 注）两条信号上；重摆幂等。 */
 static void xtwHeaderGeometriesChanged(XObject* receiver, XVarList* args)
 {
     XTableWidget* self = (XTableWidget*)receiver;
@@ -3687,7 +3978,7 @@ void XTableWidget_sortItems(XTableWidget* self, int column, int order)
             rowsTmp[i] = self->m_cells[keys[i].row];
             if (keys[i].row != i) moved = true;
         }
-        memcpy(self->m_cells, rowsTmp,
+        XMemcpy(self->m_cells, rowsTmp,
                sizeof(XTableWidgetItem**) * (size_t)self->m_rows);
         XFree_System(rowsTmp);
         rowsTmp = NULL;
@@ -3776,6 +4067,14 @@ void XTableWidget_clear(XTableWidget* self)
             if (self->m_hHeaders[i]) {
                 XClassDelete((XClass*)self->m_hHeaders[i]);
                 self->m_hHeaders[i] = NULL;
+            }
+        }
+    }
+    if (self->m_hHeaderItems) {
+        for (i = 0; i < self->m_hHeaderItemCapacity; ++i) {
+            if (self->m_hHeaderItems[i]) {
+                XClassDelete((XClass*)self->m_hHeaderItems[i]);
+                self->m_hHeaderItems[i] = NULL;
             }
         }
     }
@@ -5835,7 +6134,10 @@ static void VX_tableWidget_paintEvent(XWidget* self, XEvent* event)
 #if XSTYLE_ON
         style = XWidget_style((const XWidget*)self);
 #endif
-        label = XTableWidget_horizontalHeaderItem(tw, col);
+        /* [table-hheader 条目对象化 2026-12-11] 绘制读 DisplayRole 文本：
+           条目在位取条目文本（含 role 数据面），无条目回落旧文本槽或
+           1 基列号（Qt headerData 缺省，qtablewidget.cpp:701-719）。 */
+        label = XTableWidget_horizontalHeaderItemText(tw, col);
         if (style != NULL) {
             /* Fusion/公共风格接管：列头走 CE_HeaderSection/HeaderLabel。
              *
@@ -5975,12 +6277,22 @@ static void VX_tableWidget_paintEvent(XWidget* self, XEvent* event)
          * 无隐藏行保持原来的算术快路径（与 2026-11-08 的重绘优化同口径）。 */
         int anyHiddenRow = 0;
         int visRows = 0;
+        /* [ROWQSS 2026-12-10] 行头段 ::first/:last 判据用的「视觉首/末
+         * 可见行」（逻辑号）——与列头 K-68 同款口径：Qt 的
+         * isFirstVisibleSection/isLastVisibleSection（qheaderview.cpp:
+         * 3448-3462）按可见段判定，隐藏段不参与 ::first/::last；本表
+         * 隐藏行 0 高不绘制（下方循环 continue 跳过），故在既有预扫
+         * 循环里顺带记首末可见行号，零额外遍历。 */
+        int firstVisRow = -1;
+        int lastVisRow = -1;
         int first;
         int last;
         int cy;
         int i;
         for (i = 0; i < tw->m_rows; ++i) {
             if (xtw_rowHidden(tw, i)) { anyHiddenRow = 1; continue; }
+            if (firstVisRow < 0) firstVisRow = i;
+            lastVisRow = i;
             ++visRows;
         }
         if (!anyHiddenRow) {
@@ -6181,22 +6493,29 @@ static void VX_tableWidget_paintEvent(XWidget* self, XEvent* event)
         if (xtw_vHeaderW(tw) > 0) {
             int vhw = xtw_vHeaderW(tw);
             /* [B25-⑤ 2026-11-21] 行号列（垂直表头）段带改走**框架既有的
-             * 表头段原语**（`XStyleCE_Header` + XStyleOptionHeader），并按
-             * Qt 6.8 垂直表头的状态位口径补选中态。此前该段只填底色 +
-             * 画行号文本，**完全不查选择模型** ⇒ 行向对称消费端缺失
+             * 表头段原语**（XStyleOptionHeader），并按 Qt 6.8 垂直表头
+             * 的状态位口径补选中态。此前该段只填底色 + 画行号文本，
+             * **完全不查选择模型** ⇒ 行向对称消费端缺失
              * （`XItemSelectionModel_rowIntersectsSelection` /
              * `isRowSelected` 生产零消费）。
              *
-             * 选用 CE_Header（而非 CE_HeaderSection）的依据：
+             * [ROWQSS 2026-12-10 订正] CE 类型从单趟 `XStyleCE_Header`
+             * 改为 `CE_HeaderSection` + `CE_HeaderLabel` 两趟（原「选用
+             * CE_Header」的依据保留作历史，效力止于 2026-12-09）：
              * - Qt 6.8 `QHeaderView::paintSection`（qheaderview.cpp:
-             *   2958-2982）末尾 `style()->drawControl(QStyle::CE_Header,
-             *   &opt, painter, this);` ⇒ Qt 画**一个表头段**走的正是
-             *   CE_Header（CE_HeaderSection/CE_HeaderLabel 是 QCommonStyle
-             *   在 CE_Header 内部再分派的两趟，qcommonstyle.cpp:2193-2214）；
-             * - 本框架的 XHeaderView（裸视图的真实表头控件）同样走
-             *   CE_Header（XHeaderView.c:1424-1444：选项由
-             *   `xhv_initSectionOption` 构造、`m_orientation` 按控件方向
-             *   赋值），故本类行号列与它同款。
+             *   2958-2984）末尾 `style()->drawControl(QStyle::CE_Header,
+             *   &opt, painter, this);` 不变——但那趟 CE_Header 在
+             *   QCommonStyle 内部**就是**先 CE_HeaderSection 再
+             *   CE_HeaderLabel 的两趟分派（qcommonstyle.cpp:2192-2208
+             *   实读：`proxy()->drawControl(CE_HeaderSection, header, p,
+             *   widget); … proxy()->drawControl(CE_HeaderLabel, &subopt,
+             *   p, widget);`）；本类直发两趟与 Qt 终态一致，且让 QSS
+             *   代理的 `::section` 命中分支（只认这两趟）能吃到行头段；
+             * - 本框架的 XHeaderView（裸视图的真实表头控件）仍走单趟
+             *   CE_Header（XHeaderView.c:1325 `XStyleOptionHeader_init(
+             *   opt, XStyleCE_Header)`、:1482 单趟绘制，本机实读）
+             *   ——**不在本项范围**，矩阵 L5130 的裸视图侧残差
+             *   另行登记。
              *
              * 状态位口径（Qt 6.8 原文）：
              * - QHeaderView::initStyleOptionForIndex（qheaderview.cpp:
@@ -6232,6 +6551,14 @@ static void VX_tableWidget_paintEvent(XWidget* self, XEvent* event)
 #if XSTYLE_ON
             vstyle = XWidget_style((const XWidget*)tw);
 #endif
+            /* [ROWQSS 2026-12-10] 选项首趟类型从 CE_Header 改
+             * CE_HeaderSection（绘制仍两趟，见下方调用点）：QSS 代理
+             * （XStyleSheetStyle）只对 CE_HeaderSection / CE_HeaderLabel
+             * 两趟做 `::section` 伪元素命中（VXStyleSheetStyle_drawControl
+             * 的 `ce == XStyleCE_HeaderSection || ce == XStyleCE_HeaderLabel`
+             * 分支），单趟 CE_Header 会绕开该分支 ⇒ 行头完全吃不到
+             * `::section` 规则（矩阵 L5130 残差）。列头既有写法同款
+             * （XStyleOptionHeader_init(&hs, XStyleCE_HeaderSection)）。 */
             /* [table-header 条目对象化 2026-11-28] 绘制层改读**条目对象**
              * 的 role 数据面（QHeaderView::initStyleOptionForIndex 经
              * model->headerData 消费 Display/Decoration/Font/Foreground/
@@ -6243,7 +6570,7 @@ static void VX_tableWidget_paintEvent(XWidget* self, XEvent* event)
             vitem = XTableWidget_verticalHeaderItem(tw, row);
             vtext = xtw_vHeaderDisplayText(tw, row, vidxBuf,
                                            sizeof(vidxBuf));
-            XStyleOptionHeader_init(&vs, XStyleCE_Header);
+            XStyleOptionHeader_init(&vs, XStyleCE_HeaderSection);
             XRect_init(&vs.m_base.m_rect, 0, cy, vhw, rh);
             vs.m_base.m_state = XWidget_isEnabled((XWidget*)tw)
                 ? XStyleState_Enabled : 0;
@@ -6276,6 +6603,25 @@ static void VX_tableWidget_paintEvent(XWidget* self, XEvent* event)
             }
 #endif
             vs.m_section = row;
+            /* [ROWQSS 2026-12-10] 段位置（::first/:last/:only-one 伪类
+             * 判据）：按**可见行**首末判定（上方预扫描出的 firstVisRow/
+             * lastVisRow，隐藏行不参与）——列头 K-68 同款（预计算成逻辑
+             * 号、循环内比对）；Qt 侧 QStyleOptionHeader::position 由
+             * QHeaderView::initStyleOptionForIndex 派生（qheaderview.cpp:
+             * 2922-2934），垂直段语义与水平同源。QSS 层把 Beginning/
+             * End/Middle/OnlyOneSection 折算成 :first/:last/:middle/
+             * :only-one（XStyleSheetStyle.c xsssHdr_drawSectionHeader 的
+             * switch (hdr->m_position)）。 */
+            if (firstVisRow < 0 || firstVisRow == lastVisRow)
+                vs.m_position =
+                    XStyleOptionHeaderSectionPosition_OnlyOneSection;
+            else if (row == firstVisRow)
+                vs.m_position =
+                    XStyleOptionHeaderSectionPosition_Beginning;
+            else if (row == lastVisRow)
+                vs.m_position = XStyleOptionHeaderSectionPosition_End;
+            else
+                vs.m_position = XStyleOptionHeaderSectionPosition_Middle;
             vs.m_text = ""; /* 段文本由本类手绘（见上）。 */
             vs.m_orientation = 1; /* 垂直（Qt::Vertical）。 */
             vs.m_textAlignment = XPAINTER_TEXT_ALIGN_LEFT |
@@ -6283,7 +6629,52 @@ static void VX_tableWidget_paintEvent(XWidget* self, XEvent* event)
             vs.m_textElideMode = (XAbstractItemViewTextElideMode)
                 XAbstractItemView_textElideMode(&tw->m_base.m_base);
             if (vstyle) {
-                XStyle_drawControl_base(vstyle, XStyleCE_Header,
+                /* [ROWQSS 2026-12-10] 行头段绘制从单趟 CE_Header 拆成
+                 * CE_HeaderSection + CE_HeaderLabel 两趟（对标列头既有
+                 * 写法与 Qt CE_Header 的内部分派：QCommonStyle::drawControl
+                 * 的 CE_Header 分支就是先 drawControl(CE_HeaderSection)
+                 * 再 drawControl(CE_HeaderLabel) 两趟——qcommonstyle.cpp:
+                 * 2192-2208 实读原文「proxy()->drawControl(CE_HeaderSection,
+                 * header, p, widget); … proxy()->drawControl(CE_HeaderLabel,
+                 * &subopt, p, widget);」）。两趟同矩形（m_rect = 行头段
+                 * 矩形），列头同款。
+                 *
+                 * 像素恒等依据（无 QSS / 无 ::section 规则时零漂移）：
+                 * - 基类（XCommonStyle）CE_Header 内部就是「Section 趟
+                 *   （rect=option->m_rect）+ Label 趟（SE_HeaderLabel 矩形，
+                 *   m_text 空 ⇒ if (option->m_text && option->m_text[0])
+                 *   不成立 ⇒ 不产出像素）」（XCommonStyle.c xcs_drawHeader
+                 *   / xcs_drawHeaderLabel 实读）⇒ 两趟直调与单趟
+                 *   CE_Header 逐像素一致；
+                 * - QSS 代理未命中 ::section 时逐趟回底层（返回 false，
+                 *   XStyleSheetStyle.c xsssHdr_drawSectionHeader 契约）
+                 *   ⇒ 同上。
+                 * 命中 ::section 时：Section 趟由 xsssHdr_drawSection 画
+                 * 规则背景/四边边框（对齐 Qt CE_HeaderSection 的
+                 * subRule.drawRule(p, opt->rect)，qstylesheetstyle.cpp:
+                 * 4103-4120 实读）——行头从此吃到 `::section`。
+                 *
+                 * [2026-12-12 受限别名] `QHeaderView::section` 已由 QSS 受限
+                 * 元素名别名命中（见 XStyleSheetStyle.c 的
+                 * xsss_headerSectionAlias + CE_Header 两趟补全），与
+                 * `XTableWidget::section` 逐像素一致；后代链
+                 * `QTableWidget QHeaderView::section` / `QTableView
+                 * QHeaderView::section` 由 xsss_headerVirtualHost（宿主表在
+                 * ::section 查询中视为虚拟表头子件）+ xsss_headerAncestorAlias
+                 * 命中（锁 XTableWidgetAlignTest.c 的
+                 * qHeaderViewDescendantChainMatchesSection）。仍存在的架构
+                 * 差异：行头不是独立 XHeaderView 子控件 ⇒ 控件级
+                 * `QHeaderView {…}` / 对象名与真实子件事件/几何语义不等价
+                 * ⇒ 矩阵 L5140 维持映射（SP-10 未落地）。 */
+                XStyle_drawControl_base(vstyle, XStyleCE_HeaderSection,
+                                        (const XStyleOption*)&vs, &painter,
+                                        (XWidget*)tw);
+                /* 趟二：标签。m_text 恒空（行号文本仍由本类手绘，见
+                 * 下方 vink/drawText 块——样式层标签趟对空文本不落墨，
+                 * 不产生双绘；QSS 命中时该趟只应用 ::section 的字体
+                 * 声明并跳过控件级盒路径，与列头同款）。 */
+                vs.m_base.m_type = XStyleCE_HeaderLabel;
+                XStyle_drawControl_base(vstyle, XStyleCE_HeaderLabel,
                                         (const XStyleOption*)&vs, &painter,
                                         (XWidget*)tw);
             } else {
@@ -6440,7 +6831,6 @@ static void xtw_cellAt(const XTableWidget* self, int x, int y,
     }
 }
 
-/** @brief 按下：选中单元格 + cellClicked。 */
 /** @brief 命中在**表头带**（y < headerHeight）⇒ 把事件换算成表头局部
  *  坐标转发给水平表头（真实点击路径：段按压/释放/双击的发射点都在表头
  *  自己的虚槽里；表头子件是隐藏的、事件先落在表格上）。
@@ -6538,6 +6928,13 @@ static void VX_tableWidget_mousePressEvent(XWidget* self, XEvent* event)
         XEvent_type(event) != XEVENT_TYPE_MOUSE_BUTTON_PRESS) return;
     me = (XMouseEvent*)event;
     if (XMouseEvent_button(me) != XMouseButton_LeftButton) return;
+    /* [table-click-release 2026-12-11] 按压只发 itemPressed/cellPressed；
+       clicked 移到 mouseReleaseEvent 的同格释放判据（Qt qabstractitemview.cpp:
+       1965/1983-1985）。按压格快照每次左键按压从「无」重建，双击尾随释放
+       记账一并清掉（防止无尾随释放的测试注入残留到下一次点击）。 */
+    tw->m_pressedRow = -1;
+    tw->m_pressedColumn = -1;
+    tw->m_releaseFromDoubleClick = 0;
     pos = XMouseEvent_position(me);
     /* [table-header 子控件化 2026-11-28] 角矩形守卫：角按钮是覆盖该角
      * 的真实子控件（按压态/点击全选在子件的 XAbstractButton 状态机里，
@@ -6578,20 +6975,25 @@ static void VX_tableWidget_mousePressEvent(XWidget* self, XEvent* event)
             (size_t)XTableWidget_cellPressed_signal, row, col);
         xtw_emitItemSignal(tw,
             (size_t)XTableWidget_itemPressed_signal, cell);
-        xtw_emitItemSignal(tw,
-            (size_t)XTableWidget_itemClicked_signal, cell);
-        xtw_emitCellSignal(tw,
-            (size_t)XTableWidget_cellClicked_signal, row, col);
+        /* 独立快照：后续移动/选区变化不得改写 clicked 的判据。 */
+        tw->m_pressedRow = row;
+        tw->m_pressedColumn = col;
     }
     XEvent_accept(event);
 }
 
 /** @brief 释放：表头带转发（指示器翻转/段点击收口在表头虚槽内）；
- *  单元格区暂无释放语义（与改前行为一致），接受即可。 */
+ *  单元格区左键**同格释放**才发 itemClicked/cellClicked（Qt
+ *  QAbstractItemView::mouseReleaseEvent :1965/1983-1985：`clicked` 判据
+ *  `index == pressedIndex && valid && !releaseFromDoubleClick`；按下后移出
+ *  再释放不发；双击尾随释放也不发）。 */
 static void VX_tableWidget_mouseReleaseEvent(XWidget* self, XEvent* event)
 {
     XTableWidget* tw = (XTableWidget*)self;
     XMouseEvent* me;
+    XPoint pos;
+    int row = -1;
+    int col = -1;
     if (!tw || !event ||
         XEvent_type(event) != XEVENT_TYPE_MOUSE_BUTTON_RELEASE) return;
     me = (XMouseEvent*)event;
@@ -6602,6 +7004,21 @@ static void VX_tableWidget_mouseReleaseEvent(XWidget* self, XEvent* event)
     if (xtw_forwardHeaderBand(tw, event)) {
         XEvent_accept(event);
         return;
+    }
+    /* 双击尾随释放：消费标记后不重复发 clicked（Qt releaseFromDoubleClick）。 */
+    if (tw->m_releaseFromDoubleClick) {
+        tw->m_releaseFromDoubleClick = 0;
+        XEvent_accept(event);
+        return;
+    }
+    pos = XMouseEvent_position(me);
+    xtw_cellAt(tw, pos.x, pos.y, &row, &col);
+    if (row >= 0 && col >= 0 && row == tw->m_pressedRow &&
+        col == tw->m_pressedColumn) {
+        xtw_emitItemSignal(tw,
+            (size_t)XTableWidget_itemClicked_signal, xtw_cell(tw, row, col));
+        xtw_emitCellSignal(tw,
+            (size_t)XTableWidget_cellClicked_signal, row, col);
     }
     XEvent_accept(event);
 }
@@ -6639,7 +7056,10 @@ static void VX_tableWidget_mouseMoveEvent(XWidget* self, XEvent* event)
     XEvent_accept(event);
 }
 
-/** @brief 双击：先基类 doubleClicked 再 cellDoubleClicked，并补编辑触发位。 */
+/** @brief 双击：先基类 doubleClicked 再 cellDoubleClicked，并补编辑触发位；
+ *  Qt 缺省（单击激活样式提示 SH_ItemView_ActivateItemOnSingleClick 关闭）
+ *  双击同条目还发 itemActivated/cellActivated（qabstractitemview.cpp:
+ *  2020-2024），且尾随释放不得再发 clicked（:2024 的 releaseFromDoubleClick）。 */
 static void VX_tableWidget_mouseDoubleClickEvent(XWidget* self, XEvent* event)
 {
     XTableWidget* tw = (XTableWidget*)self;
@@ -6657,6 +7077,7 @@ static void VX_tableWidget_mouseDoubleClickEvent(XWidget* self, XEvent* event)
                &row, &col);
     if (row >= 0 && col >= 0) {
         XTableWidgetItem* cell = xtw_cell(tw, row, col);
+        bool edited = false;
         /* 对齐 Qt mouseDoubleClickEvent：先基类 doubleClicked(row,col)
            再 QTableWidget 层 cellDoubleClicked/itemDoubleClicked。 */
         XAbstractItemView_doubleClicked_signal(&tw->m_base.m_base, row, col);
@@ -6664,11 +7085,21 @@ static void VX_tableWidget_mouseDoubleClickEvent(XWidget* self, XEvent* event)
            （edit(row,col) 自带 NoEditTriggers/itemsEditable/单编辑器会话门禁）。 */
         if (tw->m_base.m_base.m_editTriggers &
                 XAbstractItemViewEditTrigger_DoubleClicked)
-            XAbstractItemView_edit(&tw->m_base.m_base, row, col);
+            edited = XAbstractItemView_edit(&tw->m_base.m_base, row, col);
         xtw_emitCellSignal(tw,
             (size_t)XTableWidget_cellDoubleClicked_signal, row, col);
         xtw_emitItemSignal(tw,
             (size_t)XTableWidget_itemDoubleClicked_signal, cell);
+        /* [table-click-release 2026-12-11] 双击激活：缺省单键激活关闭 ⇒
+           未进入编辑时发 activated；键盘 Return/Enter 路径是另一事件，
+           本分支只在此处发一次（互斥：edited 成功即不发，Qt :2021-2023）。 */
+        if (!edited) {
+            xtw_emitItemSignal(tw,
+                (size_t)XTableWidget_itemActivated_signal, cell);
+            xtw_emitCellSignal(tw,
+                (size_t)XTableWidget_cellActivated_signal, row, col);
+        }
+        tw->m_releaseFromDoubleClick = 1;
     }
     XEvent_accept(event);
 }

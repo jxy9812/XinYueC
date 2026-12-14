@@ -59,7 +59,10 @@ typedef struct XListWidget
                                        setter/getter 往返契约，保持 int）。 */
     /* ---- 2 字节组 ---- */
     int16_t m_enteredRow;         /**< 上次发射 itemEntered 的行号；
-                                       -2=尚未进入任何行（差分判重哨兵）。 */
+                                       -2=尚未进入任何行（差分判重哨兵）；
+                                       鼠标 Leave 视口亦复位为 -2（对标 Qt
+                                       viewportEvent Leave 分支清 enteredIndex，
+                                       再进入同一行须重新发射）。 */
     /* ---- 位域组（2 个布尔打包 1 字节） ---- */
     uint8_t m_sortingEnabled : 1; /**< 排序使能（setSortingEnabled 承载；
                                        开启时插入条目按 m_sortOrder
@@ -173,6 +176,12 @@ const char* XListWidget_item_2(const XListWidget* self, int row);
  * @return 被取出条目的文本副本（堆上 XString*，由调用方用
  *         XClassDelete 释放；空文本行返回空串对象）；
  *         该行自列表移除，其后条目整体前移。
+ * @note 当前项联动（2026-12-10 按 Qt 6.8 返修，对齐
+ *       qabstractitemview.cpp:3480-3560 + qitemselectionmodel.cpp:
+ *       646-668）：取的正是当前行 ⇒ 当前项落到**相邻合法行**（下方
+ *       行优先，无下方回退上方，删空才 -1），载荷用删前坐标；
+ *       取当前行上方 ⇒ 当前项静默上移一行（不发当前项族信号）；
+ *       取当前行下方 ⇒ 当前项不动。
  */
 XString* XListWidget_takeItem(XListWidget* self, int row);
 /** @brief 清空全部条目（同时释放行级部件承载表）。 @param self 目标控件。 */

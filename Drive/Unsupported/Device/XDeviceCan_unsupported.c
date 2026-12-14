@@ -86,7 +86,7 @@ bool XDeviceCan_platformGetStatus(void* platform, XCanStatus* status)
 {
     XDeviceCanStub* stub = (XDeviceCanStub*)platform;
     if (!status) return false;
-    memset(status, 0, sizeof(*status));
+    XMemset(status, 0, sizeof(*status));
     status->m_state = stub && stub->m_started ? XCanBusState_Stopped
                                               : XCanBusState_Unknown;
     status->m_receiveErrorCount = UINT32_MAX;

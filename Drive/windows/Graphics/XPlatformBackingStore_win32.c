@@ -185,7 +185,7 @@ static bool xpbs_win32_createSurface(struct XWin32BackingStoreNative* state,
 #endif
     void* bits = NULL;
     if (!state || w <= 0 || h <= 0) return false;
-    memset(&bmi, 0, sizeof(bmi));
+    XMemset(&bmi, 0, sizeof(bmi));
     bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
     bmi.bmiHeader.biWidth = w;
     bmi.bmiHeader.biHeight = -h; /* 自顶向下：行 0 与 XImage 顶部一致。 */
@@ -216,7 +216,7 @@ static bool xpbs_win32_createSurface(struct XWin32BackingStoreNative* state,
        该契约 ⇒ 用 m_everCreated 区分首建与扩容。 */
     if (!state->m_everCreated)
     {
-        memset(bits, 0xFF, (size_t)XPBS_WIN32_DIB_ROW_STRIDE(w) * (DWORD)h);
+        XMemset(bits, 0xFF, (size_t)XPBS_WIN32_DIB_ROW_STRIDE(w) * (DWORD)h);
         state->m_everCreated = 1;
     }
     state->m_memDC = CreateCompatibleDC(NULL);
@@ -261,7 +261,7 @@ static void xpbs_win32_syncDirtyRect(struct XWin32BackingStoreNative* state,
     bpl = XImage_bytesPerLine(image);
     if (!sbuf || !dbuf || bpl <= 0) return;
     for (row = 0; row < rect->height; ++row)
-        memcpy(dbuf + (int64_t)(rect->y + row) * bpl +
+        XMemcpy(dbuf + (int64_t)(rect->y + row) * bpl +
                    (int64_t)rect->x * XPBS_WIN32_PIXEL_BYTES,
                sbuf + (int64_t)(rect->y + row) * bpl +
                    (int64_t)rect->x * XPBS_WIN32_PIXEL_BYTES,
@@ -324,7 +324,7 @@ static void xpbs_win32_blitRectScaled(HDC hdc, const XRect* rect, void* src,
                        rect->x, rect->y, rect->width, rect->height, SRCCOPY);
         return;
     }
-    memset(&bmi, 0, sizeof(bmi));
+    XMemset(&bmi, 0, sizeof(bmi));
     bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
     bmi.bmiHeader.biWidth = rect->width;
     bmi.bmiHeader.biHeight = -rect->height; /* 自顶向下：行 0 为矩形首行。 */
@@ -639,7 +639,7 @@ void XPlatformBackingStoreDriver_present(void* nativeState, XWindow* window,
                 if (!buf) break;
             }
             for (row = 0; row < rect->height; ++row)
-                memcpy(buf + (size_t)row * XPBS_WIN32_DIB_ROW_STRIDE(rect->width),
+                XMemcpy(buf + (size_t)row * XPBS_WIN32_DIB_ROW_STRIDE(rect->width),
                        sbuf + (size_t)(rect->y + row) * (size_t)bpl +
                               (size_t)x0 * XPBS_WIN32_PIXEL_BYTES,
                        (size_t)rect->width * XPBS_WIN32_PIXEL_BYTES);

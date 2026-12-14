@@ -52,12 +52,12 @@ bool XPlatformGraphicsDriver_createOpenGL(XWindow* window, void** nativeState)
     if (!window || !nativeState) return false;
     state = (XWin32OpenGLState*)XMalloc_System(sizeof(*state));
     if (!state) return false;
-    memset(state, 0, sizeof(*state));
+    XMemset(state, 0, sizeof(*state));
     state->m_window = (HWND)(uintptr_t)XWindow_winId(window);
     if (!state->m_window || !IsWindow(state->m_window)) goto failed;
     state->m_dc = GetDC(state->m_window);
     if (!state->m_dc) goto failed;
-    memset(&descriptor, 0, sizeof(descriptor));
+    XMemset(&descriptor, 0, sizeof(descriptor));
     descriptor.nSize = sizeof(descriptor);
     descriptor.nVersion = 1;
     descriptor.dwFlags = PFD_DRAW_TO_WINDOW | PFD_SUPPORT_OPENGL | PFD_DOUBLEBUFFER;
@@ -177,7 +177,7 @@ bool XPlatformGraphicsDriver_createVulkanWindowSurface(void* instance,
     if (connectionType != XPlatformNativeWindowConnection_Win32 ||
         !instanceHandle || !windowHandle || !IsWindow(windowHandle))
         return false;
-    memset(&createInfo, 0, sizeof(createInfo));
+    XMemset(&createInfo, 0, sizeof(createInfo));
     createInfo.sType = VK_STRUCTURE_TYPE_WIN32_SURFACE_CREATE_INFO_KHR;
     createInfo.hinstance = instanceHandle;
     createInfo.hwnd = windowHandle;
@@ -208,16 +208,16 @@ bool XPlatformGraphicsDriver_windowOnVirtualDisplay(XWindow* window)
     if (!windowHandle || !IsWindow(windowHandle)) return false;
     monitor = MonitorFromWindow(windowHandle, MONITOR_DEFAULTTONEAREST);
     if (!monitor) return false;
-    memset(&monitorInfo, 0, sizeof(monitorInfo));
+    XMemset(&monitorInfo, 0, sizeof(monitorInfo));
     monitorInfo.cbSize = sizeof(monitorInfo);
     if (!GetMonitorInfoW(monitor, (MONITORINFO*)&monitorInfo)) return false;
-    memset(&adapter, 0, sizeof(adapter));
+    XMemset(&adapter, 0, sizeof(adapter));
     adapter.cb = sizeof(adapter);
     while (EnumDisplayDevicesW(NULL, adapterIndex, &adapter, 0))
     {
         if (lstrcmpiW(adapter.DeviceName, monitorInfo.szDevice) == 0)
         {
-            memset(&monitorDevice, 0, sizeof(monitorDevice));
+            XMemset(&monitorDevice, 0, sizeof(monitorDevice));
             monitorDevice.cb = sizeof(monitorDevice);
             if (EnumDisplayDevicesW(adapter.DeviceName, 0, &monitorDevice, 0))
             {
@@ -242,7 +242,7 @@ bool XPlatformGraphicsDriver_windowOnVirtualDisplay(XWindow* window)
                 return true;
             return false;
         }
-        memset(&adapter, 0, sizeof(adapter));
+        XMemset(&adapter, 0, sizeof(adapter));
         adapter.cb = sizeof(adapter);
         adapterIndex += 1;
     }
@@ -280,19 +280,19 @@ bool XPlatformGraphicsDriver_createVulkan(void** nativeState,
     enumerateVersion = (PFN_vkEnumerateInstanceVersion)vkGetInstanceProcAddr(
         VK_NULL_HANDLE, "vkEnumerateInstanceVersion");
     if (enumerateVersion) (void)enumerateVersion(&version);
-    memset(&applicationInfo, 0, sizeof(applicationInfo));
+    XMemset(&applicationInfo, 0, sizeof(applicationInfo));
     applicationInfo.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO;
     applicationInfo.pApplicationName = "XinYueC";
     applicationInfo.applicationVersion = 1;
     applicationInfo.pEngineName = "XinYueC";
     applicationInfo.engineVersion = 1;
     applicationInfo.apiVersion = version;
-    memset(&createInfo, 0, sizeof(createInfo));
+    XMemset(&createInfo, 0, sizeof(createInfo));
     createInfo.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;
     createInfo.pApplicationInfo = &applicationInfo;
     state = (XWin32VulkanState*)XMalloc_System(sizeof(*state));
     if (!state) return false;
-    memset(state, 0, sizeof(*state));
+    XMemset(state, 0, sizeof(*state));
     result = vkCreateInstance(&createInfo, NULL, &state->m_instance);
     if (result != VK_SUCCESS) {
         XFree_System(state);
@@ -356,7 +356,7 @@ static void xpgraphics_win32_fillFormat(HDC dc, int format,
     if (!outFormat) return;
     XPlatformSurfaceFormat_init(outFormat);
     if (!dc || format <= 0) return;
-    memset(&actual, 0, sizeof(actual));
+    XMemset(&actual, 0, sizeof(actual));
     got = DescribePixelFormat(dc, format, sizeof(actual), &actual);
     if (got <= 0) return;
     outFormat->redBufferSize = (int)actual.cRedBits;
@@ -400,14 +400,14 @@ bool XPlatformGraphicsDriver_createOffscreen(uint32_t width, uint32_t height,
     h = height > 0 ? (int)height : 1;
     state = (XWin32OffscreenState*)XMalloc_System(sizeof(*state));
     if (!state) return false;
-    memset(state, 0, sizeof(*state));
+    XMemset(state, 0, sizeof(*state));
     state->m_window = CreateWindowExW(0, L"STATIC", L"XinYueC Offscreen",
                                       WS_POPUP, 0, 0, w, h, NULL, NULL,
                                       GetModuleHandleW(NULL), NULL);
     if (!state->m_window) goto failed;
     state->m_dc = GetDC(state->m_window);
     if (!state->m_dc) goto failed;
-    memset(&descriptor, 0, sizeof(descriptor));
+    XMemset(&descriptor, 0, sizeof(descriptor));
     descriptor.nSize = sizeof(descriptor);
     descriptor.nVersion = 1;
     descriptor.dwFlags = PFD_DRAW_TO_WINDOW | PFD_SUPPORT_OPENGL | PFD_DOUBLEBUFFER;

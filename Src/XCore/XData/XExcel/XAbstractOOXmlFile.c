@@ -10,7 +10,7 @@
 void XAbstractOOXmlFile_init(XAbstractOOXmlFile* self, XAbstractOOXmlFile_CreateFlag flag)
 {
     if (!self) return;
-    memset(self, 0, sizeof(XAbstractOOXmlFile));
+    XMemset(self, 0, sizeof(XAbstractOOXmlFile));
     self->m_createFlag = flag;
     self->m_relationships = XRelationships_create();
 }

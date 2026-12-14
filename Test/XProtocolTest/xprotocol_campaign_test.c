@@ -41,6 +41,7 @@
  *             本程序一律 connect_2（第一参=真 sender）。
  */
 #include <stdio.h>
+#include "XMemory.h"
 #include <stdlib.h>
 #include <string.h>
 #include <stdarg.h>
@@ -267,7 +268,7 @@ static void onWatchFinished(XObject* sender, XVarList* args)
 
 static void watch(int slot, XModbusReply* r)
 {
-    memset(&g_watches[slot], 0, sizeof(ReplyWatch));
+    XMemset(&g_watches[slot], 0, sizeof(ReplyWatch));
     g_watches[slot].reply = r;
     g_watches[slot].lastError = -1;
     g_watches[slot].nInter = -1;

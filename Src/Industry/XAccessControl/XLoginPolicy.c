@@ -49,7 +49,7 @@ XVtable* XLoginPolicy_class_init(void)
 void XLoginPolicy_init(XLoginPolicy* obj)
 {
     if (!obj) return;
-    memset(obj, 0, sizeof(*obj));
+    XMemset(obj, 0, sizeof(*obj));
     XObject_init((XObject*)obj);
     XClassGetVtable(obj) = XLoginPolicy_class_init();
     obj->m_allowAnonymous = false;
@@ -202,7 +202,7 @@ static XFd policyOpen(const char* path, int mode, int* error)
     target = XString_create_utf8(path);
     if (!target)
         return XFD_INVALID;
-    memset(&options, 0, sizeof(options));
+    XMemset(&options, 0, sizeof(options));
     options.m_openMode = mode;
     options.m_target = target;
     fd = XDevice_open(XDeviceType_File, &options, error);
@@ -220,7 +220,7 @@ bool XLoginPolicy_setPath(XLoginPolicy* lp, const char* path)
     }
     n = strlen(path);
     if (n >= sizeof(lp->m_path)) return false;
-    memcpy(lp->m_path, path, n + 1);
+    XMemcpy(lp->m_path, path, n + 1);
     return true;
 }
 
@@ -353,7 +353,7 @@ bool XLoginPolicy_save(XLoginPolicy* lp)
 void XLoginPolicy_snapshot(const XLoginPolicy* lp, XLoginPolicySnapshot* out)
 {
     if (!out) return;
-    memset(out, 0, sizeof(*out));
+    XMemset(out, 0, sizeof(*out));
     if (!lp) return;
     out->m_allowAnonymous = lp->m_allowAnonymous;
     out->m_allowConcurrent = lp->m_allowConcurrent;

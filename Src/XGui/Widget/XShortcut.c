@@ -202,7 +202,6 @@ void XShortcut_setSequences(XShortcut* self, const XKeySequence* sequences,
                             int count)
 {
     int i;
-    int kept = 0;
     bool same;
     if (!self) return;
     if (!self->m_keys) {
@@ -228,44 +227,34 @@ void XShortcut_setSequences(XShortcut* self, const XKeySequence* sequences,
     }
     if (same) return;
 
-    /* id 与序列一一对应：先把旧 id 逐条搬到临时栈区（最多 4 条），
-     * 重排时同位置序列沿用旧 id（对标 QShortcut::setKey 换键不换 id 的
-     * 实际表现——Qt 的 redoGrab 按 sc_sequences 下标复用 sc_ids）。 */
+    /* id 与序列一一对应：对标 Qt 的 redoGrab（qshortcut.cpp:122-147）——
+     * 先把旧 id 逐条 removeShortcut、清空 sc_ids，再对每条**非空**序列经
+     * QShortcutMap::addShortcut 取**全新**递减 id（qshortcutmap.cpp:129
+     * `QShortcutEntry newEntry(..., --(d->currentId), ...)`）⇒ 内容一变
+     * id() 必 ≠ 旧 id（同值早退由上方闸挡住，id 不动）。旧实现
+     * 「同位置序列沿用旧 id」是对 redoGrab 的误读，[2026-12-10] 翻正。 */
     {
-        int oldIds[XKEYSEQUENCE_MAX_LENGTH];
-        int oldCount = (int)XVector_size_base(
-                           (const XContainer*)self->m_ids);
-        for (i = 0; i < XKEYSEQUENCE_MAX_LENGTH; ++i) {
-            int* v = (i < oldCount)
-                         ? (int*)XVector_at_base(self->m_ids, i) : NULL;
-            oldIds[i] = v ? *v : 0;
-        }
         /* 已全局抓键：先释放旧序列在平台层的抓键（Qt 的 redoGrab 前半段）。
          * 注意先把标志存到局部：setGlobal(false) 会把 m_global 清掉，直接
          * 之后再用 self->m_global 判断会永远为假、热键永不重抓。 */
-        {
-            bool wasGlobal = self->m_global;
-            if (wasGlobal)
-                XShortcut_setGlobal(self, false);
+        bool wasGlobal = self->m_global;
+        if (wasGlobal)
+            XShortcut_setGlobal(self, false);
 
-            XVector_clear_base((XContainer*)self->m_keys);
-            XVector_clear_base((XContainer*)self->m_ids);
-            if (sequences && count > 0) {
-                for (i = 0; i < count; ++i) {
-                    int id;
-                    const XKeySequence* item = &sequences[i];
-                    if (XKeySequence_isEmpty(item)) continue;
-                    XVector_push_back_1_base(self->m_keys, (void*)item);
-                    /* 逐条保留旧 id；不足则新分配（新序列拿新号）。 */
-                    id = (kept < oldCount && oldIds[kept] != 0)
-                             ? oldIds[kept] : xshortcut_allocId();
-                    XVector_push_back_1_base(self->m_ids, &id);
-                    ++kept;
-                }
+        XVector_clear_base((XContainer*)self->m_keys);
+        XVector_clear_base((XContainer*)self->m_ids);
+        if (sequences && count > 0) {
+            for (i = 0; i < count; ++i) {
+                int id;
+                const XKeySequence* item = &sequences[i];
+                if (XKeySequence_isEmpty(item)) continue;
+                XVector_push_back_1_base(self->m_keys, (void*)item);
+                id = xshortcut_allocId(); /* 全部新分配（递减、跳 0）。 */
+                XVector_push_back_1_base(self->m_ids, &id);
             }
-            if (wasGlobal)
-                XShortcut_setGlobal(self, true); /* 重抓（失败即静默降级）。 */
         }
+        if (wasGlobal)
+            XShortcut_setGlobal(self, true); /* 重抓（失败即静默降级）。 */
     }
 }
 

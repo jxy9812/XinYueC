@@ -334,7 +334,7 @@ bool XVfdCodec_statusFromBson_2(XVfdStatus* out, int* outSide,
 {
     XBsonDocument* doc;
     if (!out) return false;
-    memset(out, 0, sizeof(*out));
+    XMemset(out, 0, sizeof(*out));
     if (outSide) *outSide = 0;          /* 缺省侧 A（协议缺键时的口径）。 */
     if (!data || size == 0) return false;
     doc = XBsonDocument_create();
@@ -388,7 +388,7 @@ bool XVfdCodec_statusFromJson(XVfdStatus* out, const uint8_t* data, size_t size)
 {
     XBsonDocument* doc;
     if (!out) return false;
-    memset(out, 0, sizeof(*out));
+    XMemset(out, 0, sizeof(*out));
     if (!data || size == 0) return false;
     doc = xvfdCodecJsonToDoc(data, size);
     if (!doc) return false;
@@ -536,7 +536,7 @@ bool XVfdCodec_controlFromBson(XVfdControlRequest* out, const uint8_t* data, siz
     XBsonDocument* doc;
     bool ok = false;
     if (!out) return false;
-    memset(out, 0, sizeof(*out));
+    XMemset(out, 0, sizeof(*out));
     if (!data || size == 0) return false;
     doc = XBsonDocument_create();
     if (!doc) return false;
@@ -552,7 +552,7 @@ bool XVfdCodec_controlFromJson(XVfdControlRequest* out, const uint8_t* data, siz
     XBsonDocument* doc;
     bool ok = false;
     if (!out) return false;
-    memset(out, 0, sizeof(*out));
+    XMemset(out, 0, sizeof(*out));
     if (!data || size == 0) return false;
     doc = xvfdCodecJsonToDoc(data, size);
     if (!doc) return false;

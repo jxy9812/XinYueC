@@ -95,7 +95,7 @@ XVariant* XVariant_create_ex(XMemoryType memory, void* data, size_t dataSize, in
 	XVariant* var = (XVariant*)XMemory_malloc(sizeof(XVariant), memory);
 	if (!var) return NULL;
 	/* 重要：必须先把 var 清零，避免 XVariant_init 读到未初始化的 m_data 等指针 */
-	memset(var, 0, sizeof(XVariant));
+	XMemset(var, 0, sizeof(XVariant));
 	XVariant_init(var, data, dataSize, type);
 	Set_Class_Memory(var, memory); Set_Class_IsHeap(var, true);
 	return var;
@@ -130,7 +130,7 @@ void XVariant_init(XVariant* var, void* data, size_t dataSize, int type)
 	 *    语义不变：已初始化对象重复 init 仍先释放旧数据（防泄漏契约保持）。 */
 	if (!xvariant_isInited(var))
 	{
-		memset(var, 0, sizeof(XVariant));
+		XMemset(var, 0, sizeof(XVariant));
 	}
 	else if (var->m_data && var->m_dataSize > 0)
 	{
@@ -152,7 +152,7 @@ void XVariant_init(XVariant* var, void* data, size_t dataSize, int type)
 			return;
 		}
 		if (data != NULL)
-			memcpy(var->m_data, data, dataSize);
+			XMemcpy(var->m_data, data, dataSize);
 	}
 	else
 	{
@@ -518,7 +518,7 @@ static void setValue(XVariant* var, void* data, size_t size, int type)
 		var->m_dataSize = size;
 	}
 	if(XVariant_DataPtr(var)&&data&&size)
-		memcpy(XVariant_DataPtr(var), data, size);
+		XMemcpy(XVariant_DataPtr(var), data, size);
 	var->m_type = type;
 }
 void XVariant_setValue(XVariant* var,const XVariant* newVar)
@@ -657,10 +657,10 @@ void VXVariant_copy(XVariant* var, const XVariant* src)
 		if (ops->copy)
 			ops->copy(XVariant_DataPtr(var), XVariant_DataPtr(src));
 		else
-			memcpy(XVariant_DataPtr(var), XVariant_DataPtr(src), src->m_dataSize);
+			XMemcpy(XVariant_DataPtr(var), XVariant_DataPtr(src), src->m_dataSize);
 		return;
 	}
-	memcpy(XVariant_DataPtr(var), XVariant_DataPtr(src), src->m_dataSize);
+	XMemcpy(XVariant_DataPtr(var), XVariant_DataPtr(src), src->m_dataSize);
 }
 
 void VXVariant_move(XVariant* var, XVariant* src)
@@ -728,10 +728,10 @@ void XVariant_clear(XVariant* var)
 		if (ops->clear)
 			ops->clear(XVariant_DataPtr(var));
 		else
-			memset(XVariant_DataPtr(var), 0, var->m_dataSize);
+			XMemset(XVariant_DataPtr(var), 0, var->m_dataSize);
 		return;
 	}
-	memset(XVariant_DataPtr(var), 0, var->m_dataSize);
+	XMemset(XVariant_DataPtr(var), 0, var->m_dataSize);
 }
 
 void XVariant_swap(XVariant* var, XVariant* other)
@@ -868,7 +868,7 @@ void XVariant_setDataRef(XVariant* var, void* data, size_t dataSize, int type)
 			memory = Class_Memory(var);
 			isHeap = Class_IsHeap(var) != 0;
 		}
-		memset(var, 0, sizeof(XVariant));
+		XMemset(var, 0, sizeof(XVariant));
 		XClass_init((XClass*)var);
 		XClassGetVtable(var) = XVariant_class_init();
 		if (isOurClass)

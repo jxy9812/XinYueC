@@ -171,7 +171,7 @@ static XQRunResult xq_run_case(const XQTestCase* tc, long long tolerance)
     clock_t t0;
     int firstFailures;
 
-    memset(&r, 0, sizeof(r));
+    XMemset(&r, 0, sizeof(r));
     before = xq_mem_now();
     t0 = clock();
     firstFailures = xq_run_once(tc);

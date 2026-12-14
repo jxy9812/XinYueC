@@ -47,6 +47,7 @@
  * 退出码：0=全部到位且无故障；2=故障/精度超限。
  */
 #include <stdio.h>
+#include "XMemory.h"
 #include <stdlib.h>
 #include <string.h>
 #include <stdint.h>
@@ -538,7 +539,7 @@ int main(int argc, char** argv)
     int simStartMs = -1;
     int fail = 0;
 
-    memset(&g_mv, 0, sizeof(g_mv));
+    XMemset(&g_mv, 0, sizeof(g_mv));
     g_mv.unit = 10;
     g_mv.fullStrokeMs = 9000;
     g_mv.startDeadMs = 150;

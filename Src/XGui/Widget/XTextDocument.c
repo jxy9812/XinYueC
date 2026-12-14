@@ -1012,7 +1012,7 @@ static void xtd_poolElemCopyCb(void* data, const void* sData)
     if (!data || !sData || data == sData) return;
     d = (XTextFormat*)data;
     s = (const XTextFormat*)sData;
-    memset(d, 0, sizeof(XTextFormat)); /* 新槽清零（虚表空 → copy 走 init+深拷贝） */
+    XMemset(d, 0, sizeof(XTextFormat)); /* 新槽清零（虚表空 → copy 走 init+深拷贝） */
     XTextFormat_copy(d, s);
 }
 
@@ -1023,9 +1023,9 @@ static void xtd_poolElemMoveCb(void* data, const void* sData)
     if (!data || !sData || data == sData) return;
     d = (XTextFormat*)data;
     s = (XTextFormat*)sData;
-    memset(d, 0, sizeof(XTextFormat));
+    XMemset(d, 0, sizeof(XTextFormat));
     *d = *s;                        /* 结构浅转：属性表缓冲随之转移 */
-    memset(s, 0, sizeof(XTextFormat)); /* 源置空 */
+    XMemset(s, 0, sizeof(XTextFormat)); /* 源置空 */
 }
 
 /** @brief 惰性建池（元素=XTextFormat 值；useCow=false——元素含堆资源）。 */
@@ -1589,13 +1589,15 @@ char* XTextDocument_toRawText(const XTextDocument* self)
 
 /* ==================== HTML 解析（富文本渲染子集） ==================== */
 
-/* 内联标签嵌套上限（GAP-03/04 提升）。原上限=栈深 3（仅两层格式同时
- * 生效），现提到 16 层（覆盖 Qt 6.8 常见富文本嵌套：b/i/u/s/font/span/
- * a/sup/sub 交替十余层）；更深层的开启标签仍整体忽略，其闭合标签按
- * 溢出计数平衡丢弃（有界简化，不追求 Qt 的无限深度）。栈深即格式栈数
- * 组容量——所有使用点（xtd_parseHtml 的 stack[]、别名扫描循环）都按本
- * 宏取长度，无第二处硬编码需同步。 */
-#define XTD_INLINE_STACK 16
+/* 内联标签嵌套上限（GAP-03/04 提升；[B9/SP-04 2026-12-08] 改**倍增
+ * 扩容**）。初容量 16 层，栈满倍增至 128 层顶（Qt QTextHtmlParser 的
+ * 节点栈无上限——qtexthtmlparser.cpp 的 std::vector，本层有界简化）；
+ * 超顶或扩容失败的开启标签整体忽略、按溢出计数平衡丢弃，**解析收尾
+ * 统一打一条日志**（不再静默，见 xtd_parseHtml 收尾 styleOverflow 同款
+ * 口径）。栈为堆缓冲（XTDCharFormat × 128 ≈ 10KB，不占栈帧）；别名
+ * 扫描循环仍按当前深度遍历，无第二处硬编码需同步。 */
+#define XTD_INLINE_STACK_MIN 16
+#define XTD_INLINE_STACK_MAX 128
 
 /* 嵌套列表深度上限（§8.0g5）：超深 li 钳制在本层渲染（有界简化）。 */
 #define XTD_LIST_MAX_DEPTH 4
@@ -2313,6 +2315,214 @@ static bool xtd_cssListStyleValue(const char* style, int* out)
     return true;
 }
 
+/* ===== [B9/SP-04 2026-12-08] CSS 盒面三属性（margin/padding/line-height）
+ * 落块（XTDBlock 尾部盒字段）。Qt 口径：
+ * - margin/padding：ValueExtractor::extractBox 收 margin(-top/right/
+ *   bottom/left) 与 padding(-…)（qcssparser.cpp:528-557），简写经
+ *   lengthValues 按 CSS 顺序 top/right/bottom/left 展开 1~4 值
+ *   （qcssparser.cpp:448-470）；Qt 把 node margin 落到
+ *   QTextBlockFormat 的 Block*Margin 属性。本层 `%`/`em`/`pt` 等其它
+ *   单位不收（无布局承载，登记）；绘制/布局端不消费（leftover）。
+ * - line-height：`<n>px` ⇒ 固定行高（Qt MinimumHeight 档）、`<n>%` ⇒
+ *   比例行高（ProportionalHeight）、无单位纯数 ⇒ ×100 比例
+ *   （qtexthtmlparser.cpp:1284-1311）；非法值不改（Qt SingleHeight 同效）。
+ * ========================================================================= */
+
+/** @brief 盒面长度取值：`<n>px` 与无单位纯数（CSS 仅 0 可无单位，本层
+ *         按 Qt lengthValue 的宽松口径同收纯数按 px）；`%`/`em`/`pt`
+ *         等其它单位不收（返回 false 保持未设）。 */
+static bool xtd_cssBoxLength(const char* val, double* out)
+{
+    const char* s;
+    const char* e;
+    if (!val || !out) return false;
+    if (xtd_cssUnitValue(val, "px", out)) return true;
+    s = val;
+    while (*s == ' ' || *s == '\t') ++s;
+    e = s + XStrlen(s);
+    while (e > s && (e[-1] == ' ' || e[-1] == '\t')) --e;
+    if (s >= e) return false;
+    return xtd_cssNumber(s, e, out);
+}
+
+/** @brief 单边落值（isMargin 选 margin/padding 组；side 为 XTDBoxSide）。 */
+static void xtd_cssBoxSideSet(XTDBlock* blk, bool isMargin, int side, double v)
+{
+    if (!blk || side < 0 || side > 3) return;
+    if (isMargin) {
+        blk->margin[side] = v;
+        blk->marginSetMask |= (uint16_t)(1u << side);
+    } else {
+        blk->padding[side] = v;
+        blk->paddingSetMask |= (uint16_t)(1u << side);
+    }
+}
+
+/** @brief margin/padding 简写展开（1~4 值；顺序照 Qt lengthValues 的
+ *         top/right/bottom/left，qcssparser.cpp:448-470）。
+ *  @details 任一 token 非法 ⇒ 整条声明弃置（fail-closed，不猜半边）。 */
+static void xtd_cssBoxShorthandApply(XTDBlock* blk, bool isMargin,
+                                     const char* val)
+{
+    double v[4];
+    int n = 0;
+    const char* p = val;
+    if (!blk || !val) return;
+    while (*p && n < 4) {
+        char tok[64];
+        const char* s;
+        size_t len;
+        while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') ++p;
+        if (!*p) break;
+        s = p;
+        while (*p && *p != ' ' && *p != '\t' && *p != '\r' && *p != '\n') ++p;
+        len = (size_t)(p - s);
+        if (len == 0 || len >= sizeof(tok)) return;
+        XMemcpy(tok, s, len);
+        tok[len] = '\0';
+        if (!xtd_cssBoxLength(tok, &v[n])) return; /* 非法 token：整条弃。 */
+        ++n;
+    }
+    if (n <= 0) return;
+    if (n == 1) {
+        xtd_cssBoxSideSet(blk, isMargin, 0, v[0]);
+        xtd_cssBoxSideSet(blk, isMargin, 1, v[0]);
+        xtd_cssBoxSideSet(blk, isMargin, 2, v[0]);
+        xtd_cssBoxSideSet(blk, isMargin, 3, v[0]);
+    } else if (n == 2) {
+        xtd_cssBoxSideSet(blk, isMargin, 0, v[0]);
+        xtd_cssBoxSideSet(blk, isMargin, 2, v[0]);
+        xtd_cssBoxSideSet(blk, isMargin, 1, v[1]);
+        xtd_cssBoxSideSet(blk, isMargin, 3, v[1]);
+    } else if (n == 3) {
+        xtd_cssBoxSideSet(blk, isMargin, 0, v[0]);
+        xtd_cssBoxSideSet(blk, isMargin, 1, v[1]);
+        xtd_cssBoxSideSet(blk, isMargin, 2, v[2]);
+        xtd_cssBoxSideSet(blk, isMargin, 3, v[1]);
+    } else {
+        xtd_cssBoxSideSet(blk, isMargin, 0, v[0]);
+        xtd_cssBoxSideSet(blk, isMargin, 1, v[1]);
+        xtd_cssBoxSideSet(blk, isMargin, 2, v[2]);
+        xtd_cssBoxSideSet(blk, isMargin, 3, v[3]);
+    }
+}
+
+/** @brief [返修-B9 2026-12-09] 声明名区间与 NUL 串比较（大小写不敏感；
+ *         仅用于盒面属性名，name 必须是小写字面量）。 */
+static bool xtd_cssNameIs(const char* s, const char* e, const char* name)
+{
+    size_t n = (size_t)(e - s);
+    size_t i;
+    if (!s || !name || n != XStrlen(name)) return false;
+    for (i = 0; i < n; ++i) {
+        char a = s[i];
+        if (a >= 'A' && a <= 'Z') a = (char)(a - 'A' + 'a');
+        if (a != name[i]) return false;
+    }
+    return true;
+}
+
+/** @brief CSS 声明串的盒面三属性落块（内联 style 与样式表级联共用底层；
+ *         调用方按级联序（低→高）逐条喂 ⇒ 后者覆盖前者，CSS 语义）。
+ *  @details [返修-B9 2026-12-09 复核实锅] 旧实现固定「先简写、后长手」，
+ *           与声明在串里的真实先后无关 ⇒ `style="margin-left:7px;
+ *           margin:10px"` 得到 left=7（CSS/Qt 应为 10），`line-height`
+ *           也取**第一个**匹配。Qt 的 ValueExtractor::extractBox 按
+ *           declarations 顺序遍历、同属性**后者胜**
+ *           （qcssparser.cpp:528-557：for 循环逐条 switch，无「简写先」
+ *           的次序特权），QTextHtmlParser 的 QCss::LineHeight 分支同理
+ *           （qtexthtmlparser.cpp:1284-1311）⇒ 本层同构：单趟**按声明
+ *           原文顺序**解析，简写在出现位置展开、长手/line-height 各自
+ *           落值（后写覆盖先写）。 */
+static void xtd_applyCssBoxDeclarations(XTDBlock* blk, const char* style)
+{
+    static const char* const marginNames[4] = {
+        "margin-top", "margin-right", "margin-bottom", "margin-left"
+    };
+    static const char* const paddingNames[4] = {
+        "padding-top", "padding-right", "padding-bottom", "padding-left"
+    };
+    const char* p;
+    if (!blk || !style || !*style) return;
+    p = style;
+    while (*p) {
+        const char* nameBegin;
+        const char* nameEnd;
+        const char* v;
+        const char* ve;
+        char valBuf[128];
+        size_t n;
+        double d;
+        int side;
+        bool hit = false;
+        while (*p == ' ' || *p == '\t' || *p == ';') ++p;
+        if (!*p) break;
+        nameBegin = p;
+        while (*p && *p != ':') ++p;
+        if (*p != ':') break; /* 无冒号的残片：同 xtd_styleValue 的收口。 */
+        nameEnd = p;
+        ++p;
+        while (*p == ' ' || *p == '\t') ++p;
+        v = p;
+        while (*p && *p != ';') ++p;
+        ve = p;
+        while (ve > v && (ve[-1] == ' ' || ve[-1] == '\t' ||
+                          ve[-1] == '\r' || ve[-1] == '\n'))
+            --ve;
+        n = (size_t)(ve - v);
+        if (n >= sizeof(valBuf)) n = sizeof(valBuf) - 1; /* 超长截断。 */
+        XMemcpy(valBuf, v, n);
+        valBuf[n] = '\0';
+        if (xtd_cssNameIs(nameBegin, nameEnd, "margin")) {
+            xtd_cssBoxShorthandApply(blk, true, valBuf);
+            hit = true;
+        } else if (xtd_cssNameIs(nameBegin, nameEnd, "padding")) {
+            xtd_cssBoxShorthandApply(blk, false, valBuf);
+            hit = true;
+        } else {
+            for (side = 0; side < 4; ++side) {
+                if (xtd_cssNameIs(nameBegin, nameEnd, marginNames[side])) {
+                    if (xtd_cssBoxLength(valBuf, &d))
+                        xtd_cssBoxSideSet(blk, true, side, d);
+                    hit = true;
+                    break;
+                }
+                if (xtd_cssNameIs(nameBegin, nameEnd, paddingNames[side])) {
+                    if (xtd_cssBoxLength(valBuf, &d))
+                        xtd_cssBoxSideSet(blk, false, side, d);
+                    hit = true;
+                    break;
+                }
+            }
+        }
+        if (hit) continue;
+        if (!xtd_cssNameIs(nameBegin, nameEnd, "line-height")) continue;
+        if (xtd_cssUnitValue(valBuf, "px", &d)) {
+            blk->lineHeightType = (uint8_t)XTDLineHeightType_FixedPx;
+            blk->lineHeightValue = d;
+        } else if (xtd_cssUnitValue(valBuf, "%", &d)) {
+            blk->lineHeightType = (uint8_t)XTDLineHeightType_Proportional;
+            blk->lineHeightValue = d;
+        } else {
+            const char* s = valBuf;
+            const char* e;
+            while (*s == ' ' || *s == '\t') ++s;
+            e = s + XStrlen(s);
+            while (e > s && (e[-1] == ' ' || e[-1] == '\t')) --e;
+            /* 无单位纯数 ⇒ 比例档 ×100（qtexthtmlparser.cpp:1296-1301）；
+             * `normal`/非法值不改（Qt SingleHeight 同效）。 */
+            if (xtd_cssNumber(s, e, &d) && d > 0.0) {
+                blk->lineHeightType = (uint8_t)XTDLineHeightType_Proportional;
+                blk->lineHeightValue = d * 100.0;
+            }
+        }
+    }
+}
+
+/** @brief 样式表级联的盒面落块（命中规则按权重升序逐条喂底层 helper ⇒
+ *         高权重规则后应用、同属性覆盖低者——xtd_cssApplyAlign 同款
+ *         迭代口径）。定义在 xtd_cssPickMatched 之后（见该函数下方）。 */
+
 /** @brief 只应用**可继承**的字符级声明（祖先继承路径）。
  *  @details QCss `isInheritable`（qcssparser.cpp:365-388）的可继承集里本层
  *           承载的：font-size / font-family（另一入口）/ font-weight /
@@ -2381,6 +2591,283 @@ static void xtd_applyCssInheritableFontFamily(XTDCharFormat* fmt,
     xtd_setFontFamilyName(fmt, stack, depth, buf);
 }
 
+/* ===== [B9B 2026-12-10] `font` 简写（拆 style/weight/size/family 四键） =====
+ * [宏前置] XTD_CSS_DECL_MAX 在此提前定义（本段是该宏最早的使用者——
+ * xtd_applyCssFontShorthand 的前/后段缓冲；下方「缺省样式表规则数上限」
+ * 块的其余宏仍留在原位）。
+ * Qt 口径（本机 Qt 6.8.3 源码取证）：
+ * - 解析：qcssparser.cpp:1295-1319 parseShorthandFontProperty——先
+ *   **重置** style=StyleNormal/weight=Normal/sizeAdjust=-255（原文
+ *   `font->setStyle(QFont::StyleNormal); font->setWeight(QFont::Normal);
+ *   *fontSizeAdjustment = -255;`），再按序吃前导 font-style
+ *   （normal/italic/oblique，setFontStyleFromValue :1168-1180）与
+ *   font-weight（normal/bold + 数值 0..1001，setFontWeightFromValue
+ *   :1194-1208）——两类可任意次序混排、各可多次；然后**一个**
+ *   font-size（px/pt 长度或 small..xx-large 关键字，:1131-1166）；剩余
+ *   全部值给 font-family（setFontFamilyFromValues :1216-1245，逗号
+ *   分列表）。消费点 extractFont :1364 `case Font:`。
+ * - 可继承：`Font` 在 QCss isInheritable 集（qcssparser.cpp:368-369）。
+ * - 简写值里的 `/行距` 分量：parseShorthandFontProperty 没有任何行距
+ *   消费代码 ⇒ 该分量在 Qt 端同样不落任何字段，丢弃 = 同款。
+ * 本层实现（复用既有单属性路径，不重写解析器）：
+ * - 风格/字重/字号三键合成 `font-style:…;font-weight:…;font-size:…`
+ *   串喂 xtd_applyCssDeclarations（与单属性完全同一路径与钳制口径，
+ *   含 px→pt 折算 (n*3+2)/4 与字号关键字不支持的有界差异）；
+ * - 字族经 xtd_cssFontFamily 归一（去引号/逗号取首族）后走
+ *   xtd_setFontFamilyName（别名防双释放，同单属性家族路径）；
+ * - **源序语义**：简写声明在 style 串里前后的其它声明按源序生效
+ *   （前段全量应用 → 简写（含重置）→ 后段全量应用）——与 Qt
+ *   extractFont 按声明源序逐条 apply（qcssparser.cpp:1349-1372 的
+ *   for 循环）一致。前/后段复用全量入口 ⇒ 同一串会被应用两次，
+ *   全部是**绝对赋值** ⇒ 幂等无害。 */
+
+/** @brief 单条规则声明块应用缓冲（超出截到最后一个 ';' 边界）。
+ *  [B9B 2026-12-10] 提前定义（上方 `font` 简写段是最早使用者）。 */
+#define XTD_CSS_DECL_MAX  512
+
+/** @brief 在 style 串里定位名为 `font` 的声明（源序位置 + 值区间）。
+ *  @return true=找到；各出参指向 style 串内部（declStart=声明名起、
+ *          declEnd=值尾分号或串尾之后、valStart/valEnd=值去首尾空白）。 */
+static bool xtd_cssFindFontDecl(const char* style, const char** declStart,
+                                const char** declEnd, const char** valStart,
+                                const char** valEnd)
+{
+    const char* p = style;
+    if (!style) return false;
+    while (*p) {
+        const char* nameBegin;
+        const char* q;
+        const char* v;
+        const char* e;
+        while (*p == ' ' || *p == '\t' || *p == ';') ++p;
+        if (!*p) break;
+        nameBegin = p;
+        q = p;
+        while (*q && *q != ':') ++q;
+        if (*q != ':') break;
+        /* 名比较大小写不敏感、精确等于 "font"（不含 font-xxx）。 */
+        {
+            const char* nb = nameBegin;
+            const char* ne = q;
+            size_t n = (size_t)(ne - nb);
+            bool match = (n == 4);
+            size_t i;
+            for (i = 0; match && i < n; ++i) {
+                char c = nb[i];
+                if (c >= 'A' && c <= 'Z') c = (char)(c - 'A' + 'a');
+                if (c != "font"[i]) match = false;
+            }
+            if (!match) {
+                p = q + 1;
+                while (*p && *p != ';') ++p;
+                continue;
+            }
+        }
+        v = q + 1;
+        while (*v == ' ' || *v == '\t') ++v;
+        e = v;
+        while (*e && *e != ';') ++e;
+        while (e > v && (e[-1] == ' ' || e[-1] == '\t')) --e;
+        if (e == v) return false;
+        if (declStart) *declStart = nameBegin;
+        if (declEnd) *declEnd = (*e == ';') ? e + 1 : e;
+        if (valStart) *valStart = v;
+        if (valEnd) *valEnd = e;
+        return true;
+    }
+    return false;
+}
+
+/** @brief `font` 简写核心：对一个**纯值**（`italic bold 12px "Arial"`）
+ *         按口径拆四键落到 fmt。返回是否落了任何键。
+ *  @param valEnd 值的终点（**不含**）：指向本声明值尾的 `';'` 或串尾
+ *         NUL。**[返修-B9B 2026-12-10] 新增**——此前只收 valStart，
+ *         字族分支按 XStrlen 扫到串尾，把 `';'` 与其后的其它声明并进
+ *         字族名。Qt 口径：简写只作用于**本声明**的值列表——声明按
+ *         `';'` 切分（parseRuleset 的 `} while (test(SEMICOLON));`，
+ *         qcssparser.cpp:2599-2622）⇒ 值列表不含 `';'`；字族只吃
+ *         parseShorthandFontProperty（qcssparser.cpp:1295，入参即
+ *         `const QList<QCss::Value> &values`＝单声明值列表）剩余的
+ *         Value（setFontFamilyFromValues(values, font, i)，
+ *         qcssparser.cpp:1316）。 */
+static bool xtd_cssFontShorthandCore(XTDCharFormat* fmt,
+                                     const XTDCharFormat* stack, int depth,
+                                     const char* val, const char* valEnd)
+{
+    char synth[160];
+    int sn = 0;
+    const char* p = val;
+    bool skipNumber = false; /* 独立 `/` 后的行距数字：丢弃（无消费方）。 */
+    if (!fmt || !val || !*val) return false;
+    if (!valEnd || valEnd < val) valEnd = val + XStrlen(val);
+    /* Qt 重置口径：出现 font 简写即清 style/weight（qcssparser.cpp:
+     * 1297-1299），未带分量 = 显式 Normal。 */
+    fmt->italic = false;
+    fmt->bold = false;
+    synth[0] = '\0';
+    for (;;) {
+        const char* s;
+        const char* e;
+        char tok[64];
+        size_t n;
+        /* 扫描一律以 valEnd 为界（值内没有 ';'，越界即吞后续声明）。 */
+        while (p < valEnd &&
+               (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n'))
+            ++p;
+        if (p >= valEnd) break;
+        s = p;
+        while (p < valEnd && *p != ' ' && *p != '\t' &&
+               *p != '\r' && *p != '\n')
+            ++p;
+        e = p;
+        n = (size_t)(e - s);
+        if (n >= sizeof(tok)) {
+            /* 超长 token 只可能是字族（含引号/逗号的长串）：字族从此起。 */
+            p = s;
+            break;
+        }
+        XMemcpy(tok, s, n);
+        tok[n] = '\0';
+        if (tok[0] == '/') {
+            /* `/行距` 独立成 token：本 token 丢弃，紧随的行距数字丢弃。 */
+            skipNumber = true;
+            continue;
+        }
+        if (skipNumber) {
+            /* 行距数字 token：丢弃（Qt parseShorthandFontProperty 无行距
+             * 消费方）；非数字则按字族处理并清标记。 */
+            const char* t = tok;
+            bool isNum = (*t >= '0' && *t <= '9');
+            if (isNum) continue;
+            skipNumber = false;
+            p = s;
+            break;
+        }
+        if (xtd_ieqStr(tok, "italic") || xtd_ieqStr(tok, "oblique") ||
+            xtd_ieqStr(tok, "normal")) {
+            /* font-style 分量（normal 与字重 normal 同形——两者都先按
+             * style 吃，Qt 的短路序 setFontStyleFromValue || setWeight
+             * 同款）。 */
+            if (sn < (int)sizeof(synth) - 40)
+                sn += XSnprintf(synth + sn, sizeof(synth) - (size_t)sn,
+                                "font-style:%s;", tok);
+            continue;
+        }
+        {
+            /* font-weight 分量：关键字或**纯数字**（Qt 要求 Value::Number
+             * ——setFontWeightFromValue qcssparser.cpp:1194-1208；带单位
+             * 的 "12px" 是 Length，归字号分支）。数值走既有单属性口径：
+             * 400/normal 清粗、700/800/900/bolder 置粗，其余数值不改
+             * （有界差异随单属性路径继承；Qt 端任意数值落绝对字重）。 */
+            const char* t = tok;
+            bool pureNum = (*t != '\0');
+            while (pureNum && *t) {
+                if (*t < '0' || *t > '9') pureNum = false;
+                else ++t;
+            }
+            if (xtd_ieqStr(tok, "bold") || xtd_ieqStr(tok, "bolder") ||
+                xtd_ieqStr(tok, "lighter") || pureNum) {
+                if (sn < (int)sizeof(synth) - 40)
+                    sn += XSnprintf(synth + sn, sizeof(synth) - (size_t)sn,
+                                    "font-weight:%s;", tok);
+                continue;
+            }
+        }
+        {
+            /* font-size 尝试：可带 `/行距` 后缀（分量丢弃）。 */
+            char sizeTok[64];
+            const char* slash = strchr(tok, '/');
+            int pt = 0;
+            if (slash) {
+                size_t sn2 = (size_t)(slash - tok);
+                if (sn2 == 0 || sn2 >= sizeof(sizeTok)) {
+                    /* 空尺寸或超长：按字族处理。 */
+                } else {
+                    XMemcpy(sizeTok, tok, sn2);
+                    sizeTok[sn2] = '\0';
+                    if (xtd_cssFontSize(sizeTok, &pt)) {
+                        if (sn < (int)sizeof(synth) - 40)
+                            sn += XSnprintf(synth + sn,
+                                            sizeof(synth) - (size_t)sn,
+                                            "font-size:%s;", sizeTok);
+                        continue; /* 行距分量随 '/' 丢弃。 */
+                    }
+                }
+            } else if (xtd_cssFontSize(tok, &pt)) {
+                if (sn < (int)sizeof(synth) - 40)
+                    sn += XSnprintf(synth + sn, sizeof(synth) - (size_t)sn,
+                                    "font-size:%s;", tok);
+                continue;
+            }
+        }
+        /* 其余 ⇒ 字族从此处起（含引号/逗号列表原样交归一）。 */
+        p = s;
+        break;
+    }
+    if (sn > 0) xtd_applyCssDeclarations(fmt, NULL, synth);
+    if (p < valEnd) {
+        /* 字族归一（去引号/逗号取首族，同单属性路径 xtd_cssFontFamily）
+         * 后走别名安全替换。[返修-B9B 2026-12-10] 长度按 valEnd 截断：
+         * 简写的值止于本声明的 ';'（Qt parseRuleset 按 ';' 切声明、
+         * 值列表不含 ';'，qcssparser.cpp:2599-2622），';' 及其后的
+         * 其它声明不属于字族——此前 XStrlen 扫到串尾，把
+         * `; color:…` 整段并进字族名。 */
+        char famBuf[128];
+        const char* famSrc = p;
+        size_t fn = (size_t)(valEnd - p);
+        XString* fam;
+        const char* u;
+        while (fn > 0 && (famSrc[fn - 1] == ' ' || famSrc[fn - 1] == '\t' ||
+                          famSrc[fn - 1] == '\r' || famSrc[fn - 1] == '\n'))
+            --fn;
+        if (fn == 0) return sn > 0;
+        if (fn >= sizeof(famBuf)) fn = sizeof(famBuf) - 1;
+        XMemcpy(famBuf, famSrc, fn);
+        famBuf[fn] = '\0';
+        fam = xtd_cssFontFamily(famBuf);
+        if (!fam) return sn > 0;
+        u = XString_toUtf8(fam);
+        if (u && u[0]) xtd_setFontFamilyName(fmt, stack, depth, u);
+        XClassDelete(fam);
+        return true;
+    }
+    return sn > 0;
+}
+
+/** @brief `font` 简写全量入口：style 串按源序「前段 → font 简写 → 后段」
+ *         应用（前/后段复用全量单属性入口，绝对赋值幂等）。 */
+static void xtd_applyCssFontShorthand(XTDCharFormat* fmt,
+                                      const XTDCharFormat* stack, int depth,
+                                      const char* style)
+{
+    const char* declStart;
+    const char* declEnd;
+    const char* valStart;
+    const char* valEnd;
+    char part[XTD_CSS_DECL_MAX];
+    size_t n;
+    if (!fmt || !style) return;
+    if (!xtd_cssFindFontDecl(style, &declStart, &declEnd, &valStart, &valEnd))
+        return;
+    /* 前段（font 声明之前的声明先生效）。 */
+    n = (size_t)(declStart - style);
+    if (n > 0 && n < sizeof(part)) {
+        XMemcpy(part, style, n);
+        part[n] = '\0';
+        xtd_applyCssDeclarations(fmt, NULL, part);
+        xtd_applyCssFontFamily(fmt, stack, depth, part);
+    }
+    xtd_cssFontShorthandCore(fmt, stack, depth, valStart, valEnd);
+    /* 后段（font 声明之后的声明覆盖简写——源序语义）。 */
+    n = (size_t)(XStrlen(style) - (size_t)(declEnd - style));
+    if (n > 0 && n < sizeof(part)) {
+        XMemcpy(part, declEnd, n);
+        part[n] = '\0';
+        xtd_applyCssDeclarations(fmt, NULL, part);
+        xtd_applyCssFontFamily(fmt, stack, depth, part);
+    }
+}
+
 /* ==================== [T2 2026-11-24] defaultStyleSheet 导入期应用 ==========
  * Qt 6.8 口径（qtextdocument.cpp:952-983 + qtexthtmlparser.cpp）：
  * `QTextDocument::setDefaultStyleSheet(sheet)` 不只存值——它把 sheet 解析成
@@ -2398,8 +2885,17 @@ static void xtd_applyCssInheritableFontFamily(XTDCharFormat* fmt,
  *   （`>`）组合器**按上下文栈匹配；**兄弟 `+`（紧邻前一个元素兄弟）/
  *   `~`（任意前序元素兄弟）**按每层已开子元素列表匹配（SP-05 2026-12-05；
  *   顶层元素无父节点 ⇒ 不匹配，与 Qt previousSiblingNode 同；每层保留
- *   最近 8 个兄弟 ⇒ `~` 有界子集）；**`[href]`**（存在性/非空值）与
- *   **`:link`**（`<a>` 且带 href）；其余伪类/伪元素不支持。
+ *   最近 8 个兄弟 ⇒ `~` 有界子集）；**属性选择器 `[attr]`（存在性）/
+ *   `[attr=val]`（值相等、大小写敏感）**按元素属性对表匹配（B9B
+ *   2026-12-10 通用化——Qt 查节点全量属性表 qtexthtmlparser.cpp:
+ *   1957-1962；本层定长 4 对、超出丢弃，名比较大小写不敏感为微小
+ *   超集）；**`:link`**（`<a>` 且带 href；Qt hasHref 判非空值，
+ *   qtexthtmlparser.cpp:1033-1037）；其余伪类/伪元素**不做**——
+ *   本机 Qt 6.8.3 源码取证：`first-child`/`nth-child`/`last-child`/
+ *   `only-child` 在 qcssparser.cpp / qtexthtmlparser.cpp /
+ *   qcssparser_p.h 三文件 grep **零命中**，伪类表
+ *   （qcssparser.cpp:261-307）只含 widget 状态类 ⇒ Qt 的 qtext CSS
+ *   解析器不支持结构性伪类，X 不做才是对齐（B9B 2026-12-10 取证）。
  * - 声明：复用 xtd_applyCssDeclarations 属性集合（color /
  *   background-color / font-size / font-family / font-weight /
  *   font-style / text-decoration（underline/overline/line-through 可
@@ -2410,20 +2906,87 @@ static void xtd_applyCssInheritableFontFamily(XTDCharFormat* fmt,
  *   排序（id > class/属性/伪类 > tag，同分后者胜）。`capitalize`（大小写
  *   值）在 Qt CSS 无对应关键字故不解析；`font-stretch` 绘制端无字体选面
  *   消费（X 无 QTextEngine），仅属性往返可验证，见 leftover。
+ *   [B9/SP-04 2026-12-08] 块级盒面补 **margin / padding / line-height**
+ *   三项（xtd_applyCssBoxDeclarations：块级标签 p/div/h1-h6/td/th 与
+ *   样式表级联同路落 XTDBlock；Qt 落 QTextBlockFormat 的 Block*Margin /
+ *   LineHeight 属性，qcssparser.cpp:528-557 + qtexthtmlparser.cpp:
+ *   1284-1311）；布局/绘制端不消费（行距与段距的布局实现属布局 lane，
+ *   本层只落可查模型值，leftover 登记）。
+ *   [B9B 2026-12-10] 补 **`font` 简写**（拆 style/weight/size/family
+ *   四键、按源序生效，Qt parseShorthandFontProperty
+ *   qcssparser.cpp:1295-1319；`/行距` 分量两端都无消费方 ⇒ 丢弃）。
+ *   [返修-B9B 2026-12-10] 简写只作用于**本声明的值区间**（止于 ';'
+ *   ——Qt parseRuleset 按 `test(SEMICOLON)` 逐声明切分、值列表不含
+ *   ';'，qcssparser.cpp:2599-2622；字族只吃单声明值列表的剩余
+ *   Value，setFontFamilyFromValues qcssparser.cpp:1316）⇒ `font`
+ *   非末声明时字族不吞 `;` 之后的其它声明（锁：fontShorthandFamily
+ *   StopsAtSemicolon）。
+ * - **border 面（B9B 2026-12-10 部分落地）**：`border` 简写与
+ *   `border-width` 长手的**宽度分量**落**表格**边框槽（Qt 只把
+ *   border 落 frame/table 级 tableBorder/borderBrush/borderStyle
+ *   与 td/th 的 tableCellBorder*，qtexthtmlparser.cpp:1232-1243/
+ *   1195-1199；本层表格只有整数宽度槽 ⇒ 色/线型与 td/th 单元格
+ *   边框无承载，登记渲染层缺口）；字符/块级无边框槽 ⇒ 普通
+ *   p/span/div 的 border 两端都不渲染（Qt rich text 同）。逐边
+ *   简写（border-top 等）Qt 的 applyCssDeclarations 亦不消费
+ *   （switch 无逐边 case）⇒ 两端一致不落。
+ *   [返修-B9B 2026-12-10] 宽度提取**逐声明扫描**：Qt 对规则内每条
+ *   声明都 apply（applyCssDeclarations 的
+ *   `for (int i = 0; i < declarations.size(); ++i)`，
+ *   qtexthtmlparser.cpp:1207）⇒ 多声明规则的 border/border-width
+ *   同样生效、同块多条按源序后者胜（锁：borderWidthFromNonFirst
+ *   Declaration）。
+ * - **只登记不改**（2026-12-08 台账 SP-04 复核 + 2026-12-10 B9B
+ *   复核收敛）：border 色/线型与单元格边框（无格式槽，渲染层
+ *   缺口）、`:link` 之外的伪类/伪元素（**已证 Qt 亦不支持结构性
+ *   伪类**，见选择器条）。
  * - `@media` 按文档 `CssMedia` 过滤（整串、大小写不敏感；非 @media
- *   恒生效、未设 CssMedia 则不匹配，qcssparser.cpp:2234）。
+ *   恒生效、未设 CssMedia 则不匹配，qcssparser.cpp:2234）。嵌套 @media
+ *   取**最内层**媒体名、深度钳 XTD_CSS_MEDIA_MAX_DEPTH（超限整块跳过
+ *   并打日志；「多层媒体同时成立」成本高，只登记——XtdCssEnv 注）。
+ *   [B9B 2026-12-10 取证] 本机 Qt 6.8.3 的 @media 是**顶层扁平列表**：
+ *   parseStyleSheet 把 MediaRule append 进 `styleSheet->mediaRules`
+ *   （qcssparser.cpp:2423-2425），匹配侧扁平遍历（:2233-2236）；
+ *   parseMedia（:2487-2503）块内只 `testRuleset()` 收 StyleRule——
+ *   媒体块内再遇 @media 会使 `next(RBRACE)` 失败 ⇒ 整张样式表解析
+ *   失败。**无嵌套结构** ⇒ 本层「嵌套取最内层媒体名」是有界超集，
+ *   扁平语义与 Qt 同款，不再改。
  * - 内联元素字符级声明经内联栈成域；块级/未知标签不回收（既有
  *   有界差异）；块级 text-align 逐块生效。
  * ========================================================================= */
 
-/** @brief 缺省样式表规则数上限（超出的规则丢弃；典型用法远小于此）。 */
-#define XTD_CSS_MAX_RULES 32
-/** @brief 单条规则声明块应用缓冲（超出截到最后一个 ';' 边界）。 */
-#define XTD_CSS_DECL_MAX  512
-/** @brief 级联来源数上限（1 个缺省样式表 + 最多 7 个 `<style>` 块）。
+/** @brief 缺省样式表规则数上限（超出的规则丢弃；典型用法远小于此）。
+ *  [B9/SP-04 2026-12-08] 32→128（倍增；来源表随之改堆分配，命中位图随之
+ *  加宽为每来源 XTD_CSS_RULE_WORDS 个 uint32_t——见 XtdCssEnv/
+ *  XtdCssMatched 注）。
+ *  [返修-B9 2026-12-09 复核实锅] 上限提到 128 后**命中位图仍是每来源
+ *  1 个 uint32_t**，`1u << i`（i 最大 127）在 C 里移位数 ≥ 位宽是 UB
+ *  （x86/ARM64 按 i%32 回卷）⇒ 规则 32..127 与 0..31 共用同一批位、
+ *  级联张冠李戴（探针：idx32 的 `b{color:red}` 让 idx0 的 `.zzz` 背景
+ *  在 `<p>` 上生效）。故位图按 32 位字分槽：位下标 = i/32、字内位 =
+ *  i%32（XTD_CSS_RULE_WORDS）。 */
+#define XTD_CSS_MAX_RULES 128
+/** @brief [返修-B9 2026-12-09] 命中位图每条来源的 32 位字数
+ *         （128 条规则 ⇒ 4 字；规则下标 i 的位在 [i/32] 的第 i%32 位）。 */
+#define XTD_CSS_RULE_WORDS ((XTD_CSS_MAX_RULES + 31) / 32)
+/* [B9B 2026-12-10] XTD_CSS_DECL_MAX 已提前到上方 `font` 简写段前
+ * （该段是最早使用者；值不变仍为 512）。 */
+/** @brief 级联来源数上限（1 个缺省样式表 + 最多 31 个 `<style>` 块）。
  *  @details Qt 的 inlineStyleSheets 无上限；本层按定长有界（超出的
- *           `<style>` 块整块不参与级联，解析期记一次日志）。 */
-#define XTD_CSS_MAX_SOURCES 8
+ *           `<style>` 块整块不参与级联，解析收尾记一次日志）。
+ *           [B9/SP-04 2026-12-08] 8→32（倍增）；来源表随之改堆分配
+ *           （XtdCssEnv 注）。 */
+#define XTD_CSS_MAX_SOURCES 32
+/** @brief [B9/SP-04 2026-12-08] `@media` 嵌套深度上限（登记项）。
+ *  @details Qt QCss 的 @media 是**顶层扁平列表**（mediaRules append，
+ *           qcssparser.cpp:2423-2425；parseMedia :2487-2503 块内只收
+ *           ruleset，块内再遇 @media ⇒ next(RBRACE) 失败 ⇒ 整表解析
+ *           失败——B9B 2026-12-10 取证，**无嵌套递归**）。本层「嵌套
+ *           @media 取**最内层**媒体名」是有界超集，递归深度钳在本上限
+ *           （超过整块跳过并打日志，防畸形嵌套把递归栈打穿）。成本高的
+ *           「多层媒体同时成立」语义不做——按登记处理（台账 SP-04
+ *           leftover）。 */
+#define XTD_CSS_MEDIA_MAX_DEPTH 4
 /** @brief 级联来源（对标 QCss::StyleSheetOrigin，数值逐值一致：
  *         UserAgent=1 / Author=3 / Inline=4；qcssparser_p.h:610-616）。
  *         来源**先于**特异性比较——Qt matchRule 的权重
@@ -2462,12 +3025,25 @@ typedef struct XtdCssSheet
  *           只对其后出现的节点生效**（Qt 在解析到 `</style>` 时才
  *           `inlineStyleSheets.append`，:632-639；本机 Qt 6.8.0 探针
  *           probe13 实测 `<p>x</p><style>p{color:red}</style><p>y</p>`
- *           ⇒ x 黑、y 红）⇒ 本层也按「解析位置已收集到的来源」参与匹配。 */
+ *           ⇒ x 黑、y 红）⇒ 本层也按「解析位置已收集到的来源」参与匹配。
+ *           [B9/SP-04 2026-12-08] 来源表改**堆数组**（XTD_CSS_MAX_SOURCES
+ *           8→32 后 32×128 规则 × 48B ≈ 196KB，不能压在解析函数栈帧上）；
+ *           分配失败 ⇒ m_count 恒 0 = 整场级联关闭（正文不受影响），由
+ *           xtd_cssEnvRelease 统一释放。 */
 typedef struct XtdCssEnv
 {
-    XtdCssSheet m_sheets[XTD_CSS_MAX_SOURCES]; /**< 来源表。 */
-    int m_count;                               /**< 已用来源数。 */
+    XtdCssSheet* m_sheets; /**< 来源表（堆数组，容量=XTD_CSS_MAX_SOURCES）。 */
+    int m_count;           /**< 已用来源数。 */
 } XtdCssEnv;
+
+/** @brief 释放级联来源表（解析收尾/早期退出共用；指针置空防双释放）。 */
+static void xtd_cssEnvRelease(XtdCssEnv* env)
+{
+    if (!env || !env->m_sheets) return;
+    XFree_System(env->m_sheets);
+    env->m_sheets = NULL;
+    env->m_count = 0;
+}
 
 /** @brief 兄弟组合器（`+`/`~`）的已开元素兄弟记录（tag/class/id/href）。
  *  @details Qt `QTextHtmlStyleSelector::previousSiblingNode`
@@ -2478,12 +3054,39 @@ typedef struct XtdCssEnv
  *           本层每层保留**最近 8 个**已开元素兄弟（超过丢最老 ⇒ `~` 的
  *           有界子集；`+` 只看最近一个，恒精确）。 */
 #define XTD_CSS_SIB_MAX 8
+
+/* ---- [B9B 2026-12-10] 通用属性选择器 `[attr]`/`[attr=val]` ----
+ * Qt 口径（本机 Qt 6.8.3 源码取证）：
+ * - 解析：qcssparser.cpp:2707-2737 parseAttrib——`[name]`（无值判存在）、
+ *   `[name=val]`（MatchEqual）等六判据；rich text 消费侧
+ *   QTextHtmlStyleSelector::attributeValue（qtexthtmlparser.cpp:1957-1962）
+ *   直接查**节点属性表**（parseAttributes :1654-1677 填的 name→value
+ *   名值对，任意属性不止 href）。
+ * - 属性表口径：parseAttributes :1660 裸属性取值 `"1"`、:1673 空值
+ *   `continue`（不入表 ⇒ `[attr=""]` 不命中）、:1661 名字 toLower()；
+ *   值比较大小写**敏感**（qcssparser.cpp:2121-2124 MatchEqual
+ *   `attrValue != a.value`）。
+ * 本层承载：解析期把开标签属性收进**定长名值对表**（超出的属性丢弃，
+ * 有界子集），匹配期按名查表。名字沿用本层 HTML 侧小写化、比较大小写
+ * 不敏感（`[HREF]` 也命中——Qt findAttribute 是大小写敏感 indexOf
+ * 对小写键 ⇒ 本层是微小超集，登记）；值比较大小写敏感。 */
+#define XTD_CSS_ATTR_MAX 4 /**< 每元素承载的属性对上限（超出丢弃）。 */
+typedef struct XtdCssAttr
+{
+    char m_name[16]; /**< 属性名（小写）。 */
+    char m_val[48];  /**< 属性值（裸属性 = "1"，Qt parseAttributes 同款）。 */
+} XtdCssAttr;
+
 typedef struct XtdCssSib
 {
     char m_tag[16];    /**< 标签名（小写）。 */
     char m_cls[128];   /**< class 属性值（空白分隔多值）。 */
     char m_id[64];     /**< id 属性值。 */
     uint8_t m_hasHref; /**< 是否带 href（`[href]`/`:link` 判据）。 */
+    /* [B9B 2026-12-10] 属性对表（`[attr]`/`[attr=val]` 对兄弟记录同样
+     * 生效——`p[title] + p` 的左段按兄弟记录匹配）。 */
+    XtdCssAttr m_attrs[XTD_CSS_ATTR_MAX]; /**< 名值对（≤4）。 */
+    uint8_t m_attrCount;                  /**< 有效属性对数。 */
 } XtdCssSib;
 
 /**
@@ -2510,6 +3113,12 @@ typedef struct XtdCssCtx
     uint8_t m_hasHref; /**< 是否带 href（`a:link` / `a[href]` 判据：
                             Qt 对 `<a href>` 传 extraPseudo="link"，
                             qtexthtmlparser.cpp:2240-2245）。 */
+    /* [B9B 2026-12-10] 通用属性对表（`[attr]`/`[attr=val]` 判据）。
+     * Qt 的 QTextHtmlStyleSelector::attributeValue 查节点属性表全量
+     * （qtexthtmlparser.cpp:1957-1962）；本层定长有界（4 对，超出
+     * 丢弃——有界子集，登记）。 */
+    XtdCssAttr m_attrs[XTD_CSS_ATTR_MAX]; /**< 名值对（≤4）。 */
+    uint8_t m_attrCount;                  /**< 有效属性对数。 */
     int8_t m_whiteSpace; /**< 本元素声明的 white-space（-1=未声明；
                               0=normal 1=pre、2=nowrap——继承口径见
                               xtd_cssCtxWhiteSpace）。 */
@@ -2545,6 +3154,14 @@ static void xtd_cssSibRegister(XtdCssCtx* stack, int cssDepth, XtdCssCtx* cx)
     XStrncpy(self.m_cls, cx->m_cls, sizeof(self.m_cls) - 1);
     XStrncpy(self.m_id, cx->m_id, sizeof(self.m_id) - 1);
     self.m_hasHref = cx->m_hasHref;
+    /* [B9B 2026-12-10] 属性对表随兄弟记录留存（`p[title] + p` 等左段
+     * 属性判据）。 */
+    {
+        int ac = cx->m_attrCount;
+        if (ac > XTD_CSS_ATTR_MAX) ac = XTD_CSS_ATTR_MAX;
+        for (i = 0; i < ac; ++i) self.m_attrs[i] = cx->m_attrs[i];
+        self.m_attrCount = (uint8_t)ac;
+    }
     cx->m_prevCount = 0;
     cx->m_kidCount = 0;
     if (!stack || cssDepth <= 0) return;
@@ -2561,6 +3178,119 @@ static void xtd_cssSibRegister(XtdCssCtx* stack, int cssDepth, XtdCssCtx* cx)
         }
         parent->m_kids[parent->m_kidCount++] = self;
     }
+}
+
+/** @brief [B9B 2026-12-10] 从开标签属性区收名值对（定长有界）。
+ *  @details 分词口径与 xtd_attrValue 同（空白分 token、`名=值`、引号值）。
+ *           Qt parseAttributes（qtexthtmlparser.cpp:1654-1677）对齐：
+ *           名字小写化；裸属性值 = "1"；空值不入表（:1673）；
+ *           `<tag` 首 token 与 `/`、`>` 跳过。超出的属性丢弃。 */
+static int xtd_cssAttrsFill(const char* begin, const char* end,
+                            XtdCssAttr* out, int cap)
+{
+    const char* q = begin;
+    int n = 0;
+    if (!begin || !end || !out || cap <= 0) return 0;
+    while (q < end && n < cap) {
+        const char* ns;
+        const char* ne;
+        char quote = 0;
+        size_t nl;
+        while (q < end && (*q == ' ' || *q == '\t' || *q == '\r' ||
+                           *q == '\n'))
+            ++q;
+        if (q >= end) break;
+        if (*q == '<' || *q == '/' || *q == '>') {
+            /* 标签名 token（'<' 粘首名）/ 自闭斜杠 / 孤立 '>'：跳过。 */
+            while (q < end && *q != ' ' && *q != '\t' && *q != '\r' &&
+                   *q != '\n')
+                ++q;
+            continue;
+        }
+        /* 名 token（到空白或 '='）。 */
+        ns = q;
+        while (q < end && *q != '=' && *q != ' ' && *q != '\t' &&
+               *q != '\r' && *q != '\n')
+            ++q;
+        ne = q;
+        nl = (size_t)(ne - ns);
+        if (nl == 0) {
+            /* 防御：非标识字符（如 '='）开头的残片——推进一格防死循环。 */
+            ++q;
+            continue;
+        }
+        if (nl >= sizeof(out[n].m_name)) nl = sizeof(out[n].m_name) - 1;
+        {
+            size_t i;
+            for (i = 0; i < nl; ++i) {
+                char c = ns[i];
+                if (c >= 'A' && c <= 'Z') c = (char)(c - 'A' + 'a');
+                out[n].m_name[i] = c;
+            }
+            out[n].m_name[nl] = '\0';
+        }
+        /* 值：`=` 直跟，或空白后跟 `=`（xtd_attrValue 的容错口径）；
+         * 都没有 ⇒ 裸属性，值 = "1"（Qt parseAttributes :1660）。 */
+        if (q < end && *q != '=') {
+            const char* v = q;
+            while (v < end && (*v == ' ' || *v == '\t' || *v == '\r' ||
+                               *v == '\n'))
+                ++v;
+            if (v < end && *v == '=') q = v;
+        }
+        if (q < end && *q == '=') {
+            const char* vs;
+            size_t vn;
+            ++q;
+            while (q < end && (*q == ' ' || *q == '\t')) ++q;
+            if (q < end && (*q == '"' || *q == '\'')) quote = *q++;
+            vs = q;
+            while (q < end) {
+                if (quote) {
+                    if (*q == quote) break;
+                } else if (*q == ' ' || *q == '\t' || *q == '\r' ||
+                           *q == '\n') {
+                    break;
+                }
+                ++q;
+            }
+            vn = (size_t)(q - vs);
+            if (quote && q < end) ++q;
+            if (vn == 0) {
+                /* 空值不入表（Qt parseAttributes :1673 空值 continue）。 */
+                continue;
+            }
+            if (vn >= sizeof(out[n].m_val)) vn = sizeof(out[n].m_val) - 1;
+            XMemcpy(out[n].m_val, vs, vn);
+            out[n].m_val[vn] = '\0';
+        } else {
+            out[n].m_val[0] = '1';
+            out[n].m_val[1] = '\0';
+        }
+        ++n;
+    }
+    return n;
+}
+
+/** @brief [B9B 2026-12-10] 属性对表查找：`[name]`（存在性）与
+ *         `[name=val]`（值相等，大小写敏感——Qt MatchEqual
+ *         qcssparser.cpp:2121-2124）。名比较大小写不敏感（表内已
+ *         小写化；本层沿用 `[href]` 既有口径，微小超集见上注）。 */
+static bool xtd_cssAttrListLookup(const XtdCssAttr* attrs, int count,
+                                  const char* name, const char* nameEnd,
+                                  const char* val, const char* valEnd)
+{
+    int i;
+    if (!attrs || count <= 0) return false;
+    for (i = 0; i < count; ++i) {
+        if (!xtd_cssIdentEq(name, nameEnd, attrs[i].m_name,
+                            XStrlen(attrs[i].m_name)))
+            continue;
+        if (!val) return true; /* `[name]` 存在性即命中。 */
+        return (size_t)(valEnd - val) == XStrlen(attrs[i].m_val) &&
+               XStrncmp(val, attrs[i].m_val, (size_t)(valEnd - val)) == 0;
+    }
+    return false;
 }
 
 /** @brief CSS 标识符字符判定（字母/数字/'-'/'_'；够用即可）。 */
@@ -2601,10 +3331,14 @@ static const char* xtd_cssBlockEnd(const char* p, const char* end)
     return end;
 }
 
-/** @brief 解析一段规则集（顶层或 `@media` 块内共用）。 */
+/** @brief 解析一段规则集（顶层或 `@media` 块内共用）。
+ *  @param depth 当前 `@media` 嵌套深度（顶层 0；[B9/SP-04 2026-12-08]
+ *         起有界：超过 XTD_CSS_MEDIA_MAX_DEPTH 的更深嵌套整块跳过并打
+ *         日志——Qt 侧取最内层媒体名、无深度上限，本层防畸形输入打穿
+ *         递归栈，登记为有界差异）。 */
 static void xtd_cssParseRules(const char** pp, const char* end,
                               const char* media, const char* mediaEnd,
-                              XtdCssSheet* out)
+                              XtdCssSheet* out, int depth)
 {
     const char* p = *pp;
     while (p < end && out->m_count < XTD_CSS_MAX_RULES) {
@@ -2627,7 +3361,16 @@ static void xtd_cssParseRules(const char** pp, const char* end,
                 if (mEnd < end && *mEnd == '{') {
                     const char* inner = mEnd + 1;
                     const char* innerEnd = xtd_cssBlockEnd(inner, end);
-                    xtd_cssParseRules(&inner, innerEnd, mBegin, mEnd, out);
+                    if (depth >= XTD_CSS_MEDIA_MAX_DEPTH) {
+                        /* [B9/SP-04] 嵌套过深：整块跳过（取最内层媒体名
+                         * 的既有语义保留在深度上限内；过深层登记+日志）。 */
+                        XPrintf("[XTextDocument] @media 嵌套超过 %d 层，"
+                                "更深嵌套块整块跳过\n",
+                                XTD_CSS_MEDIA_MAX_DEPTH);
+                    } else {
+                        xtd_cssParseRules(&inner, innerEnd, mBegin, mEnd,
+                                          out, depth + 1);
+                    }
                     p = (innerEnd < end) ? innerEnd + 1 : innerEnd;
                     continue;
                 }
@@ -2684,7 +3427,7 @@ static void xtd_cssParseSheet(const char* sheet, XtdCssSheet* out, int origin,
     if (countLimit <= 0 || countLimit > XTD_CSS_MAX_RULES)
         countLimit = XTD_CSS_MAX_RULES;
     end = sheet + XStrlen(sheet);
-    xtd_cssParseRules(&p, end, NULL, NULL, out);
+    xtd_cssParseRules(&p, end, NULL, NULL, out, 0);
     if (out->m_count > countLimit) out->m_count = countLimit;
 }
 
@@ -2768,24 +3511,48 @@ static bool xtd_cssSimpleMatches(const char* s, const char* e,
             p = n;
             any = true;
         } else if (*p == '[') {
-            /* 属性选择器：只支持 `[name]`（存在性）与 `[name=value]`
-             * （值大小写不敏感）。本层只承载 href（a[href] 的判据），
-             * 其它属性按「不存在」不匹配。 */
+            /* [B9B 2026-12-10] 属性选择器（通用化）：`[name]`（存在性）
+             * 与 `[name=value]`（值相等，大小写敏感）——判据同 Qt
+             * parseAttrib（qcssparser.cpp:2707-2737）与 MatchEqual
+             * （:2121-2124）；查本元素属性对表（Qt 查节点属性表，
+             * qtexthtmlparser.cpp:1957-1962）。`[href]` 走同一张表
+             * （href 在表内；`<a href>` 裸属性值 "1" 同样命中存在性）。 */
             const char* n = ++p;
             const char* nameEnd;
             const char* close;
+            const char* val = NULL;
+            const char* valEnd = NULL;
             while (n < e && xtd_cssIdentChar(*n)) ++n;
             nameEnd = n;
             while (n < e && (*n == ' ' || *n == '\t')) ++n;
-            close = n;
-            while (close < e && *close != ']') ++close;
-            if (close >= e) return false;
-            if (!xtd_cssIdentEq(p, nameEnd, "href", 4)) return false;
-            if (!ctx->m_hasHref) return false;
-            if (n < close && *n == '=') {
-                /* 值比较：只认 `href` 非空（精确值比较对解析期拿不到值的
-                 * 情形无意义）——存在性即满足。 */
+            if (n < e && *n == '=') {
+                ++n;
+                while (n < e && (*n == ' ' || *n == '\t')) ++n;
+                if (n >= e) return false;
+                val = n;
+                close = val;
+                while (close < e && *close != ']') ++close;
+                if (close >= e) return false;
+                valEnd = close;
+                /* 去值首尾空白与成对引号（CSS 字符串字面量）。 */
+                while (val < valEnd && (*val == ' ' || *val == '\t')) ++val;
+                while (valEnd > val && (valEnd[-1] == ' ' ||
+                                        valEnd[-1] == '\t'))
+                    --valEnd;
+                if (valEnd > val && (*val == '"' || *val == '\'') &&
+                    valEnd[-1] == *val && valEnd - val >= 2) {
+                    ++val;
+                    --valEnd;
+                }
+                if (val >= valEnd) return false; /* 空值不命中（Qt 同）。 */
+            } else {
+                close = n;
+                while (close < e && *close != ']') ++close;
+                if (close >= e) return false;
             }
+            if (!xtd_cssAttrListLookup(ctx->m_attrs, ctx->m_attrCount,
+                                       p, nameEnd, val, valEnd))
+                return false;
             p = close + 1;
             any = true;
         } else if (*p == ':') {
@@ -2805,17 +3572,24 @@ static bool xtd_cssSimpleMatches(const char* s, const char* e,
     return any;
 }
 
-/** @brief 简单选择器对**兄弟记录**匹配（临时上下文只填 tag/cls/id/href）。 */
+/** @brief 简单选择器对**兄弟记录**匹配（临时上下文只填 tag/cls/id/href
+ *         与属性对表）。 */
 static bool xtd_cssSimpleMatchesSib(const char* s, const char* e,
                                     const XtdCssSib* sib)
 {
     XtdCssCtx tmp;
+    int i;
+    int ac;
     if (!sib) return false;
     XMemset(&tmp, 0, sizeof(tmp));
     XStrncpy(tmp.m_tag, sib->m_tag, sizeof(tmp.m_tag) - 1);
     XStrncpy(tmp.m_cls, sib->m_cls, sizeof(tmp.m_cls) - 1);
     XStrncpy(tmp.m_id, sib->m_id, sizeof(tmp.m_id) - 1);
     tmp.m_hasHref = sib->m_hasHref;
+    ac = sib->m_attrCount; /* [B9B 2026-12-10] 属性对表随兄弟记录生效。 */
+    if (ac > XTD_CSS_ATTR_MAX) ac = XTD_CSS_ATTR_MAX;
+    for (i = 0; i < ac; ++i) tmp.m_attrs[i] = sib->m_attrs[i];
+    tmp.m_attrCount = (uint8_t)ac;
     return xtd_cssSimpleMatches(s, e, &tmp);
 }
 
@@ -2987,12 +3761,29 @@ static int xtd_cssCtxWhiteSpace(const XtdCssCtx* ctx, int depth)
  *           QMultiMap（qcssparser.cpp:2174-2187），逐来源进级联。 */
 typedef struct XtdCssMatched
 {
-    uint32_t m_mask[XTD_CSS_MAX_SOURCES]; /**< 来源 s 的位 i = 规则 i 命中。 */
+    uint32_t m_mask[XTD_CSS_MAX_SOURCES]
+                   [XTD_CSS_RULE_WORDS]; /**< 来源 s 的规则 i 命中：
+                                              m_mask[s][i/32] 的第 i%32 位。 */
     uint32_t m_spec[XTD_CSS_MAX_SOURCES][XTD_CSS_MAX_RULES]; /**< 命中分句的
                                                                   最高特异性
                                                                   （未命中
                                                                   为 0）。 */
 } XtdCssMatched;
+
+/** @brief [返修-B9 2026-12-09] 命中位图置位（规则下标 i 的位分槽）。
+ *  @details 旧写法每来源仅 1 个 uint32_t 却按 `1u << i`（i 可达 127）
+ *           移位数 ≥ 位宽 ⇒ UB（x86/ARM64 按 i%32 回卷）⇒ 规则 32..127
+ *           与 0..31 共用同一批位。现按字分槽，且**不依赖 i < 32**。 */
+static void xtd_cssMaskSet(uint32_t* words, int i)
+{
+    words[i / 32] |= ((uint32_t)1u << (i % 32));
+}
+
+/** @brief [返修-B9 2026-12-09] 命中位图取位（与 xtd_cssMaskSet 同源）。 */
+static bool xtd_cssMaskGet(const uint32_t* words, int i)
+{
+    return (words[i / 32] & ((uint32_t)1u << (i % 32))) != 0;
+}
 
 /** @brief 本标签是否由解析器的**内联分支**应用字符格式（这些标签在
  *         压栈后应用缺省样式表 ⇒ 作用域天然回收；通用钩子须跳过）。 */
@@ -3191,7 +3982,9 @@ static uint32_t xtd_cssMatchMask(const XtdCssEnv* env,
             if (xtd_cssSelectorListMatchedSpec(r->m_sel, r->m_selEnd, ctx,
                                                depth, &spec)) {
                 if (out) {
-                    out->m_mask[s] |= ((uint32_t)1u << i);
+                    /* [返修-B9 2026-12-09] 位图按字分槽（见 XtdCssMaskSet
+                     * 注）：规则下标 i 可到 127，不能写 `1u << i`。 */
+                    xtd_cssMaskSet(out->m_mask[s], i);
                     out->m_spec[s][i] = spec;
                 }
                 any = 1;
@@ -3244,8 +4037,11 @@ static bool xtd_cssRuleDeclText(const XtdCssRule* r, char* buf, size_t cap)
  *                 故同键时**先入者最后应用=胜**——本层对此按「同键先
  *                 入者胜」实现，见下）。
  *           depth 是 `@media` 深度（本层恒 0）。
- *           **权重比较的位宽**：origin ≤4、rule.order ≤31 ⇒ 均在
- *           `0x100000`/`0x100` 位段内，不溢出 32 bit。 */
+ *           **权重比较的位宽**：origin ≤4、rule.order ≤127
+ *           （[返修-B9 2026-12-09] 规则上限 32→128 后 order 最大 127，
+ *           仍 < 0x100 ⇒ 不冲进特异性的 `0x100` 位段）、特异性 ≤
+ *           `0x10000` 量级，均在 `0x100000`/`0x100` 位段内，不溢出
+ *           32 bit。 */
 static int xtd_cssPickMatched(const XtdCssEnv* env,
                               const XtdCssMatched* matched,
                               uint8_t* used, int* outSource, int* outRule,
@@ -3262,7 +4058,7 @@ static int xtd_cssPickMatched(const XtdCssEnv* env,
         uint32_t origin = (uint32_t)sheet->m_origin;
         for (i = 0; i < sheet->m_count && i < XTD_CSS_MAX_RULES; ++i) {
             uint32_t weight;
-            if ((matched->m_mask[s] & ((uint32_t)1u << i)) == 0 ||
+            if (!xtd_cssMaskGet(matched->m_mask[s], i) ||
                 used[s * XTD_CSS_MAX_RULES + i])
                 continue;
             weight = origin * 0x100000u + matched->m_spec[s][i] * 0x100u +
@@ -3350,11 +4146,25 @@ static void xtd_cssApplyCharsEx(const XtdCssEnv* env,
                                                 listStyleOut);
             if (cur)
                 xtd_applyCssInheritableFontFamily(cur, stack, depth, buf);
+            /* [B9B 2026-12-10] `font` 简写在 QCss isInheritable 集
+             * （qcssparser.cpp:368-369 case Font）⇒ 祖先规则命中的
+             * 简写同样按口径拆四键下传（只动简写自身的四键，不走
+             * 前后段全量——可继承路径不得漏不可继承属性）。 */
+            if (cur) {
+                char fv[128];
+                /* [返修-B9B 2026-12-10] xtd_styleValueFull 已把值按 ';'
+                 * 截出成 NUL 串 ⇒ valEnd = fv 尾（同值边界口径）。 */
+                if (xtd_styleValueFull(buf, "font", fv, sizeof(fv)))
+                    xtd_cssFontShorthandCore(cur, stack, depth, fv,
+                                             fv + XStrlen(fv));
+            }
             continue;
         }
         if (cur) {
             xtd_applyCssDeclarations(cur, NULL, buf);
             xtd_applyCssFontFamily(cur, stack, depth, buf);
+            /* [B9B 2026-12-10] `font` 简写（源序语义：前段→简写→后段）。 */
+            xtd_applyCssFontShorthand(cur, stack, depth, buf);
         }
         if (whiteSpaceOut && xtd_cssWhiteSpaceValue(buf, &ws))
             *whiteSpaceOut = ws;
@@ -3394,6 +4204,154 @@ static int xtd_cssApplyAlign(const XtdCssEnv* env,
         xtd_applyCssDeclarations(NULL, &align, buf);
     }
     return align;
+}
+
+/** @brief 样式表级联的盒面落块（命中规则按权重升序逐条喂底层 helper ⇒
+ *         高权重规则后应用、同属性覆盖低者——xtd_cssApplyAlign 同款
+ *         迭代口径；[B9/SP-04 2026-12-08] margin/padding/line-height 的
+ *         样式表路径）。 */
+static void xtd_cssApplyBox(const XtdCssEnv* env,
+                            const XtdCssMatched* matched, XTDBlock* blk)
+{
+    char buf[XTD_CSS_DECL_MAX];
+    uint8_t used[XTD_CSS_MAX_SOURCES * XTD_CSS_MAX_RULES];
+    int spec;
+    int src;
+    int idx;
+    if (!env || !matched || !blk) return;
+    XMemset(used, 0, sizeof(used));
+    for (;;) {
+        if (xtd_cssPickMatched(env, matched, used, &src, &idx, &spec) < 0)
+            break;
+        (void)spec;
+        if (!xtd_cssRuleDeclText(&env->m_sheets[src].m_rules[idx], buf,
+                                 sizeof(buf)))
+            continue;
+        xtd_applyCssBoxDeclarations(blk, buf);
+    }
+}
+
+/* ===== [B9B 2026-12-10] `border` 简写 → 表格边框宽槽 =====
+ * Qt 口径（本机 Qt 6.8.3 源码取证）：
+ * - 简写展开：qcssparser.cpp:640-647 `case Border:` —— borderValue()
+ *   先落 LeftEdge 再把宽/样式/色**四边复制**；borderValue
+ *   （:971-1020）按「长度→样式→颜色」序逐段可缺解析（长度认
+ *   Length/Number，px 与裸数）。
+ * - rich text 消费落点：qtexthtmlparser.cpp:1179
+ *   QTextHtmlParserNode::applyCssDeclarations 的 `case QCss::Border:`
+ *   （:1232-1243）——只落 **tableBorder（宽）/borderBrush（色）/
+ *   borderStyle（线型）** 三个 frame/table 级字段与 td/th 的
+ *   tableCellBorder*（:1199）；`case QCss::BorderWidth:`（:1228-1231）
+ *   同落 tableBorder=borders[0]。**字符/块级格式没有任何边框槽** ⇒
+ *   普通 p/span/div 上的 border 简写在 Qt rich text 同样无承载
+ *   （渲染层缺口，两端一致不做）。
+ * - HTML border 属性与 CSS 的先后：qtexthtmlparser.cpp:1810-1811
+ *   `if (key == "border" && !node->tableBorder)` —— **CSS 已给非零宽
+ *   时 HTML border 属性被跳过**（attr 只补零值）。
+ * 本层承载：X 只有表格级整数 `border`（XTDTable::border，像素宽）；
+ *   色/线型无槽（登记渲染层缺口）⇒ 只落**宽度分量**，口径：
+ *   样式表命中规则（UA→author 按级联权重升序）→ 内联 style →
+ *   HTML border 属性仅在前两者皆未给非零宽时补（Qt attr 守卫同款）。 */
+
+/** @brief border 值串取**宽度分量**（首 token 的 px/裸数；色/线型分量
+ *         无槽忽略——`border: none` 无宽度 ⇒ 不改）。 */
+static bool xtd_cssBorderWidthPx(const char* val, int* outPx)
+{
+    const char* p = val;
+    long n = 0;
+    bool hasDigit = false;
+    if (!val || !outPx) return false;
+    while (*p == ' ' || *p == '\t') ++p;
+    while (*p >= '0' && *p <= '9') {
+        n = n * 10 + (*p - '0');
+        if (n > 100000) return false;
+        hasDigit = true;
+        ++p;
+    }
+    if (!hasDigit) return false;
+    if ((p[0] == 'p' || p[0] == 'P') && (p[1] == 'x' || p[1] == 'X'))
+        p += 2;
+    if (*p && *p != ' ' && *p != '\t' && *p != ';') {
+        /* 单位后缀不是 px/裸数：Qt 的 lengthValue 对 pt 等非 QCss 长度
+         * 单位解析失败 ⇒ 宽度按 0（不落）；本层同款不落。 */
+        return false;
+    }
+    *outPx = (int)n; /* px 与裸数在 QCss lengthValueFromData 同按像素承载。 */
+    return true;
+}
+
+/** @brief 命中规则声明文本若是 `border` 简写 / `border-width` 长手，
+ *         取其宽度分量（其余 border-* 声明不落——色/线型无槽，
+ *         逐边简写 Qt 的 applyCssDeclarations 本就不消费）。
+ *  @details **[返修-B9B 2026-12-10] 逐声明扫描**——此前只比对首个 ':'
+ *           之前的名字，多声明规则（`color:red; border:3px solid`）的
+ *           border 被静默丢弃。Qt 对规则内**每条**声明都 apply：
+ *           applyCssDeclarations 的
+ *           `for (int i = 0; i < declarations.size(); ++i)`
+ *           （qtexthtmlparser.cpp:1207，case QCss::BorderWidth /
+ *           QCss::Border 同在该循环内）⇒ 声明按**源序**逐条覆盖、
+ *           后者胜。这里同口径：整块文本按 ';' 迭代声明，命中
+ *           border / border-width 即覆盖 outPx（同块多条按源序
+ *           最后一条胜），任一条取到宽度则返回 true。 */
+static bool xtd_cssBorderDeclWidthPx(const char* declText, int* outPx)
+{
+    const char* p = declText;
+    bool found = false;
+    if (!declText || !outPx) return false;
+    while (*p) {
+        const char* nameEnd;
+        const char* v;
+        while (*p == ' ' || *p == '\t' || *p == ';') ++p;
+        if (!*p) break;
+        nameEnd = p;
+        while (*nameEnd && *nameEnd != ':' && *nameEnd != ';') ++nameEnd;
+        if (*nameEnd != ':') {
+            /* 无 ':' 的残声明（含空名';'）：整条跳过——Qt 解析失败的
+             * 声明同样不入 declarations（parseNextDeclaration 失败时
+             * rewind/until(SEMICOLON) 跳过，qcssparser.cpp:2606-2620）。 */
+            while (*p && *p != ';') ++p;
+            continue;
+        }
+        {
+            size_t n = (size_t)(nameEnd - p);
+            if ((n == 6 && xtd_cssIdentEq(p, nameEnd, "border", 6)) ||
+                (n == 12 &&
+                 xtd_cssIdentEq(p, nameEnd, "border-width", 12))) {
+                v = nameEnd + 1;
+                while (*v == ' ' || *v == '\t') ++v;
+                if (xtd_cssBorderWidthPx(v, outPx)) found = true;
+            }
+        }
+        /* 推进过本条声明（停在 ';' 或 NUL）。 */
+        p = nameEnd + 1;
+        while (*p && *p != ';') ++p;
+    }
+    return found;
+}
+
+/** @brief 样式表级联的表格边框宽落槽（命中规则按权重升序逐条 ⇒ 高权重
+ *         后应用；xtd_cssApplyBox 同款迭代口径）。 */
+static void xtd_cssApplyTableBorder(const XtdCssEnv* env,
+                                    const XtdCssMatched* matched,
+                                    int* borderPx)
+{
+    char buf[XTD_CSS_DECL_MAX];
+    uint8_t used[XTD_CSS_MAX_SOURCES * XTD_CSS_MAX_RULES];
+    int spec;
+    int src;
+    int idx;
+    int px;
+    if (!env || !matched || !borderPx) return;
+    XMemset(used, 0, sizeof(used));
+    for (;;) {
+        if (xtd_cssPickMatched(env, matched, used, &src, &idx, &spec) < 0)
+            break;
+        (void)spec;
+        if (!xtd_cssRuleDeclText(&env->m_sheets[src].m_rules[idx], buf,
+                                 sizeof(buf)))
+            continue;
+        if (xtd_cssBorderDeclWidthPx(buf, &px)) *borderPx = px;
+    }
 }
 
 /**
@@ -3757,6 +4715,11 @@ static void xtd_advanceBlock(XTextDocument* self, int* blockIdx,
     self->m_blocks[*blockIdx].isOrdered = ordered;
 }
 
+/** @brief [返修-B9 2026-12-09] 格内标题帧记录上限（格内 h1-h6 嵌套层数；
+ *         超出按「未记录」处理——该 `</hN>` 不动内联栈，与格外游离闭合
+ *         同口径，宁可少弹不误弹）。 */
+#define XTD_CELL_HEADING_MAX 8
+
 /** @brief h1-h6 标签名识别：命中返回级别 1-6，否则 0。 */
 static int xtd_headingName(const char* p)
 {
@@ -3768,18 +4731,63 @@ static int xtd_headingName(const char* p)
     return 0;
 }
 
-/** @brief 开启内联标签：栈未满压栈（浅拷贝：标量复制+对象指针共享）后
- *         由调用方应用变更；超出 XTD_INLINE_STACK 上限则溢出计数
- *         （标签整体忽略，闭合时按溢出计数平衡丢弃）。 */
-static bool xtd_openInline(XTDCharFormat* cur, XTDCharFormat* stack,
-                           int* depth, int* overflow)
+/** @brief [B9/SP-04 2026-12-08] 标题的**字符级**字号分级（格内 <hN> 用；
+ *         格外标题走块级 headingLevel + 渲染层千分比缩放，不走这里）。
+ *  @details Qt 给 h1-h5 注入 font-weight:bold 与 font-size 关键字
+ *           XXLarge/XLarge/Large/Medium/Small（qtexthtmlparser.cpp:
+ *           2086-2119），QCss 关键字换算 FontSizeAdjustment 步进
+ *           +3/+2/+1/0/-1（qcssparser.cpp:1136-1140），以
+ *           FontSizeAdjustment 属性落在字符格式（qtexthtmlparser.cpp:
+ *           1510-1511）；步进按标准字号表（本层 xtd_fontSizeTable 同表
+ *           {8,10,12,14,18,24,36}）以 medium=12pt 档换算 ⇒
+ *           h1=24 / h2=18 / h3=14 / h4=不变 / h5=10；h6 无 font-size
+ *           声明（:2112-2119 的 case 表无 h6 ⇒ default break）⇒ 只加粗。
+ *           调用方（格内标题分支）先压内联栈再改 ⇒ </hN> 弹栈成域回收。 */
+static void xtd_applyHeadingCharGrade(XTDCharFormat* cur, int level)
 {
-    if (!cur || !stack || !depth || !overflow) return false;
-    if (*depth >= XTD_INLINE_STACK) {
-        (*overflow)++;
+    /* h1..h6 的目标磅值；0 = 不改字号（h4=medium 档即正文缺省、
+     * h6 无 font-size 声明）。 */
+    static const int headingPt[6] = { 24, 18, 14, 0, 10, 0 };
+    if (!cur || level < 1 || level > 6) return;
+    cur->bold = true;
+    if (headingPt[level - 1] > 0)
+        cur->fontPointSize = (uint16_t)headingPt[level - 1];
+}
+
+/** @brief 开启内联标签：栈未满压栈（浅拷贝：标量复制+对象指针共享）后
+ *         由调用方应用变更；栈满先**倍增扩容**（初容 16 → 顶 128，
+ *         [B9/SP-04 2026-12-08]），超顶/扩容失败则溢出计数（标签整体
+ *         忽略，闭合时按溢出计数平衡丢弃；解析收尾统一打日志）。
+ *  @param stack 栈缓冲指针（堆，可随扩容搬迁——调用方持有的是本指针
+ *         的宿主变量，别名扫描等后续使用点自动拿到新缓冲）。 */
+static bool xtd_openInline(XTDCharFormat** stack, int* cap, XTDCharFormat* cur,
+                           int* depth, int* overflow, int* overflowTotal)
+{
+    if (!stack || !cap || !cur || !depth || !overflow || !overflowTotal)
         return false;
+    if (*depth >= *cap) {
+        /* [B9/SP-04] 倍增扩容：初容 16，每次 ×2，顶格 128。 */
+        int newCap = (*cap > 0) ? (*cap * 2) : XTD_INLINE_STACK_MIN;
+        XTDCharFormat* grown;
+        if (newCap > XTD_INLINE_STACK_MAX) {
+            /* overflow 计数服务「平衡闭合丢弃」；overflowTotal 只增不减，
+             * 供解析收尾判定「本次解析发生过溢出」并打日志（平衡闭合会把
+             * overflow 归零，不能拿它当留痕）。 */
+            (*overflow)++;
+            (*overflowTotal)++;
+            return false;
+        }
+        grown = (XTDCharFormat*)XRealloc_System(
+            *stack, sizeof(XTDCharFormat) * (size_t)newCap);
+        if (!grown) {
+            (*overflow)++; /* 扩容失败：本标签按溢出处理（原栈仍有效）。 */
+            (*overflowTotal)++;
+            return false;
+        }
+        *stack = grown;
+        *cap = newCap;
     }
-    stack[(*depth)++] = *cur;
+    (*stack)[(*depth)++] = *cur;
     return true;
 }
 
@@ -3814,6 +4822,25 @@ static void xtd_closeInline(XTDCharFormat* cur, XTDCharFormat* stack,
         if (!aliased) XClassDelete(cur->fontFamily);
     }
     *cur = top;
+}
+
+/** @brief [返修-B9 2026-12-09] 单元格作用域收口：把内联格式栈弹回开格
+ *         时的栈深。
+ *  @details Qt 的 parseCloseTag 命中 `td`/`th`/`tr`/`table` 节点后
+ *           `newNode(at(p).parent)`（qtexthtmlparser.cpp:707-737）——
+ *           该格内开过的**所有**子节点（含未闭合的 b/span/hN）随格关闭
+ *           一并结束；旧实现只按单个 bool 弹一层标题帧，泄漏的内联帧会
+ *           让后续 `</b>`/`</td>` 弹错层，把标题字号/粗体串到后面的文本
+ *           甚至下一个单元格（复核探针实锅）。本函数按栈深收口，未闭合
+ *           的内联帧一律随格结束。
+ *  @param baseDepth 开格时的内联栈深（<0 = 不在格内，无操作）。
+ *  @note 溢出计数优先消耗（与逐标签闭合同口径）；循环每步必减
+ *        depth 或 overflow，二者均有限 ⇒ 不会死循环。 */
+static void xtd_closeCellScope(XTDCharFormat* cur, XTDCharFormat* stack,
+                               int* depth, int* overflow, int baseDepth)
+{
+    if (!cur || !stack || !depth || !overflow || baseDepth < 0) return;
+    while (*depth > baseDepth) xtd_closeInline(cur, stack, depth, overflow);
 }
 
 /** @brief 文档起始的空首块占用（对标 Qt：文档起始的 <p>/<li> 直接使用
@@ -3868,11 +4895,19 @@ static int xtd_htmlOpenCell(XTextDocument* self, int* blockIdx,
  *           任何单元格 ⇒ 相邻格判据断裂、整张表被拆成每格一张表，表属性
  *           与格文本一并丢失（复核实锅：`<td>a<br>b</td>` ⇒ 2 张表、
  *           cell00="a"、父表 2/3/5 属性丢失）。
- *  @param separator true=原块边界需要词间隔（br/标题/列表项/hr）⇒ 格块
- *                   已有文本时先补一个空格（块内无换行字符：'\n' 是块
- *                   分隔符，不能进片段文本）。
- *  @note  不处理对齐/标题级样式（块级属性，一格一块无子块承载 ⇒ 有界
- *         降级，见各调用点注释与任务书 leftover 登记）。 */
+ *  @param separator true=原块边界需要词间隔（标题/列表项/hr/格内段落）
+ *                   ⇒ 格块已有文本时先补一个空格（块内无换行字符：
+ *                   '\n' 是块分隔符，不能进片段文本）。
+ *  @note  [B9/SP-04 2026-12-08 登记收口] 格内块级标签的承载现状：
+ *         - `<br>`：**已改真软换行**（U+2028 进格块文本，Qt 同字符
+ *           口径；不再走本 helper 的空格并入——见解析 br 分支）；
+ *         - `<h1>-<h6>`：压内联栈 + 字符级字号分级（xtd_applyHeadingCharGrade）
+ *           + 对齐仍落格块；
+ *         - `<pre>`/`<hr>`/`<li>`：维持空格并入的**有界降级，只登记**
+ *           （pre 的空白保真在格内仍由 inPre 分支逐字节直载；hr 的
+ *           块位/绘制与 li 的标记缩进需要格内子块承载，模型外，
+ *           台账 SP-04 leftover 继续）；
+ *         - `<p>`/`<div>`：文本并格块 + 对齐/盒面三属性落格块。 */
 static void xtd_htmlCellMergeBlockStart(XTextDocument* self, int blockIdx,
                                         XTDCharFormat* cur, bool separator)
 {
@@ -4391,10 +5426,12 @@ static void xtd_scaleFontSize(XTextDocument* self, XTDCharFormat* cur,
  *          **Qt 6.8.3 全表 258 条**（qtexthtmlparser.cpp:28-289）+
  *          `&#NN;`/`&#xHH;` **任意码点**（多字节/代理对，含 0x80..0x9F 的
  *          windows-1252 映射）、注释 `<!-- … -->` 整段跳过。内联嵌套
- *          上限 XTD_INLINE_STACK=16 层（GAP-03/04 提升），更深层忽略并
- *          平衡闭合；另支持 table/tr/td/th 基础表格（单元格块注册进
+ *          上限**倍增扩容**：初容 16 层、顶 128 层（[B9/SP-04 2026-12-08]
+ *          ，XTD_INLINE_STACK_MIN/MAX），超顶的开启标签忽略并平衡闭合、
+ *          收尾打日志；另支持 table/tr/td/th 基础表格（单元格块注册进
  *          XTDTable 容器）与 span/font/div 的常见 CSS 内联样式
- *          （color/background-color/font-size/font-family/text-align）。
+ *          （color/background-color/font-size/font-family/text-align）；
+ *          块级标签另落盒面三属性 margin/padding/line-height（[B9④]）。
  *          源空白
  *          按 HTML 语义折叠（对标 QTextHtmlParser）：空格/制表/回车/
  *          换行的连续串折叠为单个空格，块级标签（p/div/h1-h6/li/br）
@@ -4408,9 +5445,16 @@ static void xtd_parseHtml(XTextDocument* self, const char* html,
 {
     const char* p;
     XTDCharFormat cur;
-    XTDCharFormat stack[XTD_INLINE_STACK];
+    /* [B9/SP-04 2026-12-08] 内联格式栈改**堆缓冲 + 倍增扩容**（初容
+     * XTD_INLINE_STACK_MIN=16、顶 XTD_INLINE_STACK_MAX=128；Qt 的解析
+     * 节点栈无上限——std::vector，本层有界）。溢出（超顶/扩容失败）
+     * 计数、收尾统一打日志（原先静默）。 */
+    XTDCharFormat* stack = NULL;
+    int stackCap = 0;
     int depth = 0;
     int overflow = 0;
+    int overflowTotal = 0; /* [B9/SP-04] 溢出**事件**总数（只增不减；
+                              overflow 会被平衡闭合消耗归零，留痕用本值）。 */
     int blockIdx;
     XTDListCtx listStack[XTD_LIST_MAX_DEPTH]; /* 嵌套列表上下文栈。 */
     int listDepth = 0;
@@ -4438,7 +5482,25 @@ static void xtd_parseHtml(XTextDocument* self, const char* html,
     int tableRow = -1;         /* 当前单元格行号（<tr> 递增）。 */
     int tableCol = 0;          /* 当前单元格列号（<td>/<th> 递增）。 */
     bool cellOpen = false;     /* 当前 <td>/<th> 已开块（文本内容进去）。 */
-    bool headerCellOpen = false; /* <th> 开格压了一层内联（粗体），</th> 弹回。 */
+    /* [返修-B9 2026-12-09] <th> 的粗体压栈不再用单独 bool 记：格内
+     * 所有内联帧统一由 cellScopeDepth 收口（</th>/</td>/</tr>/</table>
+     * 与新格开标签都弹回开格栈深）。 */
+    /* [返修-B9 2026-12-09 复核实锅] 格内 <h1>-<h6> 改**逐帧记录**（取代
+     * 单个 bool cellHeadingOpen）：
+     *   - 单个 bool 只能记「有没有压过」——`<td><h1>a<h3>b</td>` 多压一层
+     *     就丢账（`</h3>` 把 bool 清掉后 `</td>` 不再弹 h1 帧）⇒ 标题字号/
+     *     粗体串到下一格；`<td><b><h1>…</h1>x</b>y</td>` 的 `</b>` 会弹到
+     *     泄漏的 h1 帧、y 退不掉粗体（复核探针两向实测）。
+     *   - 每项记「级别 + 压栈前栈深」，`</hN>` 按级别找最近项并弹回该栈深
+     *     （嵌套标题各自成域）；格关闭时按 cellScopeDepth 全量收口。
+     *   - Qt：parseCloseTag 沿 parent 链找对应开节点后 newNode(其 parent)
+     *     （qtexthtmlparser.cpp:707-737）——嵌套/未闭合子节点随格结束。 */
+    int cellHeadingLevel[XTD_CELL_HEADING_MAX];
+    int cellHeadingBase[XTD_CELL_HEADING_MAX];
+    int cellHeadingCount = 0;
+    /* 开格时的内联栈深（-1 = 不在格内）：`</td>/</th>/</tr>/</table>`
+     * 与新格开标签都按它把格内未闭合的内联帧一并弹回（防跨格泄漏）。 */
+    int cellScopeDepth = -1;
     /* [SP-04 2026-12-05] 表格基础属性/跨度解析态。表级缺省按 Qt 6.8.0
      * offscreen 探针（无属性 `<table>` ⇒ border=0/spacing=2/padding=0/
      * align=0）；htmlTableIndex=当前表的容器下标（首格建容器后回填），
@@ -4489,11 +5551,24 @@ static void xtd_parseHtml(XTextDocument* self, const char* html,
     const char* docMedia;
 
     if (!self || !html || !self->m_blocks) return;
+    /* [B9/SP-04 2026-12-08] 内联格式栈初容分配（倍增扩容见 xtd_openInline）；
+     * 分配失败 ⇒ cap=0 ⇒ 全部开启标签按溢出处理（收尾统一打日志），
+     * 正文不受影响。 */
+    stack = (XTDCharFormat*)XMalloc_System(
+        sizeof(XTDCharFormat) * (size_t)XTD_INLINE_STACK_MIN);
+    if (stack) stackCap = XTD_INLINE_STACK_MIN;
     XMemset(&sheet, 0, sizeof(sheet));
+    /* [B9/SP-04] 级联来源表堆分配（32 来源 × 128 规则 ≈ 196KB 不上栈）；
+     * 失败 ⇒ m_count 恒 0 = 级联整场关闭，正文不受影响。 */
+    sheet.m_sheets = (XtdCssSheet*)XMalloc_System(
+        sizeof(XtdCssSheet) * (size_t)XTD_CSS_MAX_SOURCES);
+    if (sheet.m_sheets)
+        XMemset(sheet.m_sheets, 0,
+                sizeof(XtdCssSheet) * (size_t)XTD_CSS_MAX_SOURCES);
     XMemset(styleBufs, 0, sizeof(styleBufs));
     XMemset(cssStack, 0, sizeof(cssStack));
     XMemset(htmlRowSpanUntil, 0, sizeof(htmlRowSpanUntil));
-    if (self->m_defaultStyleSheet) {
+    if (self->m_defaultStyleSheet && sheet.m_sheets) {
         const char* defCls = XString_toUtf8(self->m_defaultStyleSheet);
         if (defCls && defCls[0]) {
             xtd_cssParseSheet(defCls, &sheet.m_sheets[0],
@@ -4518,7 +5593,12 @@ static void xtd_parseHtml(XTextDocument* self, const char* html,
         xtd_ensureCapacity(self, self->m_blockCount > 0 ? self->m_blockCount : 1);
         blockIdx = self->m_blockCount - 1;
         if (blockIdx < 0) blockIdx = 0;
-        if (blockIdx >= self->m_capacity) return;
+        if (blockIdx >= self->m_capacity) {
+            /* 早期退出也必须收掉堆上的解析态（[B9/SP-04] 栈/来源表）。 */
+            if (stack) XFree_System(stack);
+            xtd_cssEnvRelease(&sheet);
+            return;
+        }
         /* 末块非空：另起新段追加（对标 QTextDocument::appendHtml）。 */
         if (self->m_blocks[blockIdx].fragmentCount > 0)
             xtd_advanceBlock(self, &blockIdx, 0, 0, false, false);
@@ -4672,6 +5752,27 @@ static void xtd_parseHtml(XTextDocument* self, const char* html,
                     xtd_nameAt(p, "var") || xtd_nameAt(p, "cite") ||
                     xtd_nameAt(p, "big") || xtd_nameAt(p, "small")) {
                     xtd_closeInline(&cur, stack, &depth, &overflow);
+                } else if (xtd_headingName(p) > 0) {
+                    /* [返修-B9 2026-12-09 复核实锅] </h1>-</h6>：按**逐帧
+                     * 记录**（级别 + 压栈前栈深）找最近的同级别帧弹回。
+                     * - 嵌套：`<td><h1>a<h3>b</h3>c</h1>` 两个帧各自成域；
+                     * - 多压的帧（`<td><h1>a<h3>b</td>`）由格关闭的
+                     *   cellScopeDepth 收口，本分支不猜；
+                     * - 格外标题走块级承载未压栈 ⇒ 无记录 ⇒ 游离闭合不动
+                     *   内联栈（防误弹外层未闭合的内联格式）。
+                     * Qt：parseCloseTag 沿 parent 链找对应 tag 的开节点后
+                     * newNode(其 parent)（qtexthtmlparser.cpp:707-737）
+                     * ⇒ 闭合只结束该节点及其后代。 */
+                    int hi;
+                    for (hi = cellHeadingCount - 1; hi >= 0; --hi) {
+                        if (cellHeadingLevel[hi] == xtd_headingName(p)) {
+                            while (depth > cellHeadingBase[hi])
+                                xtd_closeInline(&cur, stack, &depth,
+                                                &overflow);
+                            cellHeadingCount = hi;
+                            break;
+                        }
+                    }
                 } else if (xtd_nameAt(p, "ul") || xtd_nameAt(p, "ol")) {
                     /* 嵌套列表逐层弹栈（§8.0g5；越界闭合钳在 0）。 */
                     if (listDepth > 0) --listDepth;
@@ -4702,19 +5803,25 @@ static void xtd_parseHtml(XTextDocument* self, const char* html,
                     atBlockStart = true;  /* 退出 pre 恢复折叠，行首空白剥离。 */
                 } else if (xtd_nameAt(p, "td") || xtd_nameAt(p, "th")) {
                     /* [GAP-03/04] 单元格闭合：关格标记（不另起块——下一格
-                     * 由 <td>/<th> 开标签另起新块）；<th> 的粗体压栈弹回。 */
-                    if (headerCellOpen) {
-                        xtd_closeInline(&cur, stack, &depth, &overflow);
-                        headerCellOpen = false;
-                    }
+                     * 由 <td>/<th> 开标签另起新块）；<th> 的粗体压栈弹回。
+                     * [返修-B9 2026-12-09] 格内**所有未闭合的内联帧**
+                     * （b/span/hN/…）按开格时的栈深全量收口——不再靠
+                     * 单个 bool 猜层数（泄漏帧会让后续闭合弹错层、格式
+                     * 串格）。Qt：parseCloseTag 命中 td 节点后
+                     * newNode(parent) 结束整棵子树（qtexthtmlparser.cpp:
+                     * 707-737）。 */
+                    xtd_closeCellScope(&cur, stack, &depth, &overflow,
+                                       cellScopeDepth);
+                    cellHeadingCount = 0;
+                    cellScopeDepth = -1;
                     cellOpen = false;
                     pendingSpace = false;
                     atBlockStart = true;
                 } else if (xtd_nameAt(p, "tr")) {
-                    if (headerCellOpen) {
-                        xtd_closeInline(&cur, stack, &depth, &overflow);
-                        headerCellOpen = false;
-                    }
+                    xtd_closeCellScope(&cur, stack, &depth, &overflow,
+                                       cellScopeDepth);
+                    cellHeadingCount = 0;
+                    cellScopeDepth = -1;
                     if (inTable && cellOpen) cellOpen = false;
                     /* [SP-04] 行底色作用域结束（只作用于本 <tr> 的格）。 */
                     htmlRowBgSet = false;
@@ -4722,10 +5829,10 @@ static void xtd_parseHtml(XTextDocument* self, const char* html,
                     atBlockStart = true;
                 } else if (xtd_nameAt(p, "table")) {
                     /* 表格闭合：回退到普通段落流，后续文本另起块。 */
-                    if (headerCellOpen) {
-                        xtd_closeInline(&cur, stack, &depth, &overflow);
-                        headerCellOpen = false;
-                    }
+                    xtd_closeCellScope(&cur, stack, &depth, &overflow,
+                                       cellScopeDepth);
+                    cellHeadingCount = 0;
+                    cellScopeDepth = -1;
                     inTable = false;
                     cellOpen = false;
                     tableRow = -1;
@@ -4813,7 +5920,7 @@ static void xtd_parseHtml(XTextDocument* self, const char* html,
                     const char* cssBegin = (openEnd && openEnd < close)
                                                ? openEnd + 1 : close;
                     size_t cssLen = (size_t)(close - cssBegin);
-                    if (sheet.m_count < XTD_CSS_MAX_SOURCES) {
+                    if (sheet.m_sheets && sheet.m_count < XTD_CSS_MAX_SOURCES) {
                         char* buf = (char*)XMalloc_System(cssLen + 1);
                         if (buf) {
                             XtdCssSheet* dst = &sheet.m_sheets[sheet.m_count];
@@ -4924,6 +6031,11 @@ static void xtd_parseHtml(XTextDocument* self, const char* html,
                     if (xtd_attrValue(content, tagEnd, "href", attrBuf,
                                       sizeof(attrBuf)) && attrBuf[0])
                         cx->m_hasHref = 1;
+                    /* [B9B 2026-12-10] 通用属性对表（`[attr]`/`[attr=val]`
+                     * 判据；Qt 查节点全量属性表
+                     * qtexthtmlparser.cpp:1957-1962，本层定长 4 对）。 */
+                    cx->m_attrCount = (uint8_t)xtd_cssAttrsFill(
+                        content, tagEnd, cx->m_attrs, XTD_CSS_ATTR_MAX);
                     /* [SP-05 2026-12-05] 兄弟组合器数据：本元素入父的
                      * 已开子元素列表 + 取父列表快照为本元素前序兄弟
                      * （必须在下面 depth+1 的选择器匹配之前）。 */
@@ -4997,41 +6109,43 @@ static void xtd_parseHtml(XTextDocument* self, const char* html,
                                       sizeof(styleBuf))) {
                         xtd_applyCssDeclarations(&cur, NULL, styleBuf);
                         xtd_applyCssFontFamily(&cur, stack, depth, styleBuf);
+                        /* [B9B 2026-12-10] `font` 简写（源序语义）。 */
+                        xtd_applyCssFontShorthand(&cur, stack, depth, styleBuf);
                     }
                 }
                 if (xtd_nameAt(p, "b") || xtd_nameAt(p, "strong")) {
-                    if (xtd_openInline(&cur, stack, &depth, &overflow)) {
+                    if (xtd_openInline(&stack, &stackCap, &cur, &depth, &overflow, &overflowTotal)) {
                         xtd_cssApplyChars(&sheet, &sheetMatch, &cur, stack,
                                           depth);
                         cur.bold = true;
                     }
                 } else if (xtd_nameAt(p, "i") || xtd_nameAt(p, "em")) {
-                    if (xtd_openInline(&cur, stack, &depth, &overflow)) {
+                    if (xtd_openInline(&stack, &stackCap, &cur, &depth, &overflow, &overflowTotal)) {
                         xtd_cssApplyChars(&sheet, &sheetMatch, &cur, stack,
                                           depth);
                         cur.italic = true;
                     }
                 } else if (xtd_nameAt(p, "u")) {
-                    if (xtd_openInline(&cur, stack, &depth, &overflow)) {
+                    if (xtd_openInline(&stack, &stackCap, &cur, &depth, &overflow, &overflowTotal)) {
                         xtd_cssApplyChars(&sheet, &sheetMatch, &cur, stack,
                                           depth);
                         cur.underline = true;
                     }
                 } else if (xtd_nameAt(p, "s") || xtd_nameAt(p, "strike") ||
                            xtd_nameAt(p, "del")) {
-                    if (xtd_openInline(&cur, stack, &depth, &overflow)) {
+                    if (xtd_openInline(&stack, &stackCap, &cur, &depth, &overflow, &overflowTotal)) {
                         xtd_cssApplyChars(&sheet, &sheetMatch, &cur, stack,
                                           depth);
                         cur.strikeOut = true;
                     }
                 } else if (xtd_nameAt(p, "sup")) {
-                    if (xtd_openInline(&cur, stack, &depth, &overflow)) {
+                    if (xtd_openInline(&stack, &stackCap, &cur, &depth, &overflow, &overflowTotal)) {
                         xtd_cssApplyChars(&sheet, &sheetMatch, &cur, stack,
                                           depth);
                         cur.superScript = true;
                     }
                 } else if (xtd_nameAt(p, "sub")) {
-                    if (xtd_openInline(&cur, stack, &depth, &overflow)) {
+                    if (xtd_openInline(&stack, &stackCap, &cur, &depth, &overflow, &overflowTotal)) {
                         xtd_cssApplyChars(&sheet, &sheetMatch, &cur, stack,
                                           depth);
                         cur.subScript = true;
@@ -5044,7 +6158,7 @@ static void xtd_parseHtml(XTextDocument* self, const char* html,
                      * `font-family:monospace`；本机 Qt 6.8.0 探针：
                      * 三者 font().family()=="monospace"、字号沿用正文
                      * 9pt）。压栈后设置 ⇒ 闭合弹回原字族。 */
-                    if (xtd_openInline(&cur, stack, &depth, &overflow)) {
+                    if (xtd_openInline(&stack, &stackCap, &cur, &depth, &overflow, &overflowTotal)) {
                         xtd_cssApplyChars(&sheet, &sheetMatch, &cur, stack,
                                           depth);
                         xtd_setFontFamilyName(&cur, stack, depth, "monospace");
@@ -5052,7 +6166,7 @@ static void xtd_parseHtml(XTextDocument* self, const char* html,
                 } else if (xtd_nameAt(p, "var") || xtd_nameAt(p, "cite")) {
                     /* 视觉语义：斜体（Qt 探针 var/cite/dfn/address 均
                      * italic；本层只补任务点名的 var/cite）。 */
-                    if (xtd_openInline(&cur, stack, &depth, &overflow)) {
+                    if (xtd_openInline(&stack, &stackCap, &cur, &depth, &overflow, &overflowTotal)) {
                         xtd_cssApplyChars(&sheet, &sheetMatch, &cur, stack,
                                           depth);
                         cur.italic = true;
@@ -5060,7 +6174,7 @@ static void xtd_parseHtml(XTextDocument* self, const char* html,
                 } else if (xtd_nameAt(p, "big") || xtd_nameAt(p, "small")) {
                     /* 相对字号：big=×1.2、small=×0.8（Qt 探针 9pt ⇒
                      * 10.8 / 7.2）。压栈后改 ⇒ 闭合弹回原字号。 */
-                    if (xtd_openInline(&cur, stack, &depth, &overflow)) {
+                    if (xtd_openInline(&stack, &stackCap, &cur, &depth, &overflow, &overflowTotal)) {
                         xtd_cssApplyChars(&sheet, &sheetMatch, &cur, stack,
                                           depth);
                         if (xtd_nameAt(p, "big"))
@@ -5080,7 +6194,7 @@ static void xtd_parseHtml(XTextDocument* self, const char* html,
                      * 子集边界（无栈、无格式）。 */
                 } else if (xtd_nameAt(p, "font")) {
                     char buf[256];
-                    if (xtd_openInline(&cur, stack, &depth, &overflow)) {
+                    if (xtd_openInline(&stack, &stackCap, &cur, &depth, &overflow, &overflowTotal)) {
                         uint32_t color;
                         xtd_cssApplyChars(&sheet, &sheetMatch, &cur, stack,
                                           depth);
@@ -5097,6 +6211,8 @@ static void xtd_parseHtml(XTextDocument* self, const char* html,
                                           sizeof(buf))) {
                             xtd_applyCssDeclarations(&cur, NULL, buf);
                             xtd_applyCssFontFamily(&cur, stack, depth, buf);
+                            /* [B9B 2026-12-10] `font` 简写（源序语义）。 */
+                            xtd_applyCssFontShorthand(&cur, stack, depth, buf);
                         }
                     }
                 } else if (xtd_nameAt(p, "a")) {
@@ -5112,7 +6228,7 @@ static void xtd_parseHtml(XTextDocument* self, const char* html,
                         nameBuf[0])
                         xtd_anchorRegister(self, nameBuf,
                                            xtd_parsePosition(self, blockIdx));
-                    if (xtd_openInline(&cur, stack, &depth, &overflow)) {
+                    if (xtd_openInline(&stack, &stackCap, &cur, &depth, &overflow, &overflowTotal)) {
                         xtd_cssApplyChars(&sheet, &sheetMatch, &cur, stack,
                                           depth);
                         if (xtd_attrValue(content, tagEnd, "href", buf,
@@ -5142,13 +6258,23 @@ static void xtd_parseHtml(XTextDocument* self, const char* html,
                     /* br 继承当前段对齐/标题（对标 Qt：同段内软换行）。 */
                     if (inTable && cellOpen && blockIdx >= 0 &&
                         blockIdx < self->m_blockCount) {
-                        /* [SP-04 leftover C 2026-12-05 复核] 格内 <br>：
-                         * Qt 是块内软换行；本层块内无换行字符（'\n' 是块
-                         * 分隔符）⇒ 并入当前格块、以空格分隔（不另起块，
-                         * 否则表被拆散、格文本丢失）。 */
-                        xtd_htmlCellMergeBlockStart(self, blockIdx, &cur,
-                                                    true);
-                        atBlockStart = true;
+                        /* [B9/SP-04 2026-12-08] 格内 <br> 改**真软换行**：
+                         * Qt 的 Html_br 就是往当前块文本里插一个
+                         * LineSeparator(U+2028) 字符（qtexthtmlparser.cpp:
+                         * 1092-1093 `text = QChar(QChar::LineSeparator)`），
+                         * 一格一块的约束不妨碍**块内字符**承载——'\n' 是块
+                         * 分隔符不能进片段，但 U+2028 可以（XString 的
+                         * UTF-8 校验按合法码点收；toPlainText 侧 U+2028→
+                         * '\n' 归一，见 xtd_exportJoinedText 注 ⇒ 格文本
+                         * 真换行可查）。旧实现退格成空格（登记项就此收口）。
+                         * 渲染端把 U+2028 画成可视换行属布局 lane（leftover）。 */
+                        if (pendingSpace && !atBlockStart) {
+                            xtd_appendByte(self, blockIdx, ' ', &cur);
+                            pendingSpace = false;
+                        }
+                        xtd_appendSpan(self, blockIdx, "\xE2\x80\xA8", 3,
+                                       &cur);
+                        atBlockStart = true; /* br 后行首空白剥离（块界同款）。 */
                     } else {
                         int align = 0;
                         int heading = 0;
@@ -5273,8 +6399,20 @@ static void xtd_parseHtml(XTextDocument* self, const char* html,
                                              false, false);
                         atBlockStart = true; /* 块界：剥离后续行首空白。 */
                     }
+                    /* [B9/SP-04 2026-12-08] 盒面三属性（margin/padding/
+                     * line-height）：样式表命中基线 + 内联 style 覆盖，
+                     * 落到本标签承载的块（格内段落到格块——有界承载）。
+                     * 布局端暂不消费（leftover 登记）。 */
+                    if (blockIdx >= 0 && blockIdx < self->m_blockCount) {
+                        xtd_cssApplyBox(&sheet, &sheetMatch,
+                                        &self->m_blocks[blockIdx]);
+                        if (xtd_attrValue(content, tagEnd, "style", buf,
+                                          sizeof(buf)))
+                            xtd_applyCssBoxDeclarations(
+                                &self->m_blocks[blockIdx], buf);
+                    }
                 } else if (xtd_headingName(p) > 0) {
-                    char buf[32];
+                    char buf[256];
                     int level = xtd_headingName(p);
                     /* [T2] 同上：缺省样式表 text-align 先、align 属性覆盖。 */
                     int align = xtd_cssApplyAlign(&sheet, &sheetMatch, 0);
@@ -5286,11 +6424,43 @@ static void xtd_parseHtml(XTextDocument* self, const char* html,
                         /* [SP-04 leftover C 2026-12-05 复核] 格内标题：
                          * 标题级（块级 headingLevel）样式无格内子块承载
                          * ⇒ 文本并入当前格块、只落对齐（有界降级，登记）；
-                         * 不另起块（否则表被拆散、格文本丢失）。 */
+                         * 不另起块（否则表被拆散、格文本丢失）。
+                         * [B9/SP-04 2026-12-08] 字号分级改走**字符格式**
+                         * （压栈成域 + Qt FontSizeAdjustment 步进换算，
+                         * 见 xtd_applyHeadingCharGrade）——格内 h1-h6 与
+                         * 混排共存时只有标题段变字号，比整格块级分级更
+                         * 贴近 Qt 的可见行为。 */
                         xtd_htmlCellMergeBlockStart(self, blockIdx, &cur,
                                                     true);
                         if (align != 0)
                             self->m_blocks[blockIdx].alignment = align;
+                        /* [返修-B9 2026-12-09] 逐帧记录（级别 + 压栈前栈
+                         * 深），取代单个 bool：多压/嵌套的 <hN> 各成一帧，
+                         * `</hN>` 按级别弹回本帧基线、格关闭按
+                         * cellScopeDepth 全量收口（见声明处注）。 */
+                        if (cellHeadingCount < XTD_CELL_HEADING_MAX) {
+                            int base = depth;
+                            if (xtd_openInline(&stack, &stackCap, &cur,
+                                               &depth, &overflow,
+                                               &overflowTotal)) {
+                                xtd_cssApplyChars(&sheet, &sheetMatch, &cur,
+                                                  stack, depth);
+                                xtd_applyHeadingCharGrade(&cur, level);
+                                cellHeadingLevel[cellHeadingCount] = level;
+                                cellHeadingBase[cellHeadingCount] = base;
+                                ++cellHeadingCount;
+                            }
+                        } else {
+                            /* 记录满：仍按标题分级落格式（可见行为不退
+                             * 化），只是 `</hN>` 无从配对——由格关闭收口。 */
+                            if (xtd_openInline(&stack, &stackCap, &cur,
+                                               &depth, &overflow,
+                                               &overflowTotal)) {
+                                xtd_cssApplyChars(&sheet, &sheetMatch, &cur,
+                                                  stack, depth);
+                                xtd_applyHeadingCharGrade(&cur, level);
+                            }
+                        }
                         atBlockStart = true;
                     } else {
                         if (!(clearFirst &&
@@ -5300,6 +6470,16 @@ static void xtd_parseHtml(XTextDocument* self, const char* html,
                             xtd_advanceBlock(self, &blockIdx, align, level,
                                              false, false);
                         atBlockStart = true; /* 块界：剥离后续行首空白。 */
+                    }
+                    /* [B9/SP-04 2026-12-08] 盒面三属性（同 p/div；格内标题
+                     * 落格块——有界承载）。 */
+                    if (blockIdx >= 0 && blockIdx < self->m_blockCount) {
+                        xtd_cssApplyBox(&sheet, &sheetMatch,
+                                        &self->m_blocks[blockIdx]);
+                        if (xtd_attrValue(content, tagEnd, "style", buf,
+                                          sizeof(buf)))
+                            xtd_applyCssBoxDeclarations(
+                                &self->m_blocks[blockIdx], buf);
                     }
                 } else if (xtd_nameAt(p, "ul")) {
                     /* 嵌套列表（§8.0g5）：上下文栈逐层下压（超深钳制
@@ -5408,12 +6588,14 @@ static void xtd_parseHtml(XTextDocument* self, const char* html,
                     char sbuf[256];
                     bool hasStyle = xtd_attrValue(content, tagEnd, "style",
                                                   sbuf, sizeof(sbuf));
-                    if (xtd_openInline(&cur, stack, &depth, &overflow)) {
+                    if (xtd_openInline(&stack, &stackCap, &cur, &depth, &overflow, &overflowTotal)) {
                         xtd_cssApplyChars(&sheet, &sheetMatch, &cur, stack,
                                           depth);
                         if (hasStyle) {
                             xtd_applyCssDeclarations(&cur, NULL, sbuf);
                             xtd_applyCssFontFamily(&cur, stack, depth, sbuf);
+                            /* [B9B 2026-12-10] `font` 简写（源序语义）。 */
+                            xtd_applyCssFontShorthand(&cur, stack, depth, sbuf);
                         }
                     }
                 } else if (xtd_nameAt(p, "title")) {
@@ -5501,7 +6683,31 @@ static void xtd_parseHtml(XTextDocument* self, const char* html,
                     htmlTableCellPadding = 0;
                     htmlTableAlign = 0;
                     htmlTableCollapse = false;
-                    if (xtd_attrValue(content, tagEnd, "border", abuf,
+                    /* [B9B 2026-12-10] CSS `border` 简写 / `border-width`
+                     * 长手的**宽度分量** → 表格边框槽。级联序与 Qt 一致：
+                     * 样式表（UA→author 按权重升序）→ 内联 style →
+                     * HTML border 属性仅在前两者未给非零宽时补
+                     * （Qt attr 守卫 qtexthtmlparser.cpp:1810-1811
+                     * `if (key == "border" && !node->tableBorder)`）。
+                     * 色/线型分量 X 无槽（渲染层缺口，登记）。 */
+                    xtd_cssApplyTableBorder(&sheet, &sheetMatch,
+                                            &htmlTableBorder);
+                    if (xtd_attrValue(content, tagEnd, "style", sbuf,
+                                      sizeof(sbuf))) {
+                        if (xtd_styleValue(sbuf, "border", abuf,
+                                           sizeof(abuf)) &&
+                            xtd_cssBorderWidthPx(abuf, &iv))
+                            htmlTableBorder = iv < 0 ? 0 : iv;
+                        if (xtd_styleValue(sbuf, "border-width", abuf,
+                                           sizeof(abuf)) &&
+                            xtd_cssBorderWidthPx(abuf, &iv))
+                            htmlTableBorder = iv < 0 ? 0 : iv;
+                        if (xtd_styleValue(sbuf, "border-collapse", abuf,
+                                           sizeof(abuf)))
+                            htmlTableCollapse = xtd_ieqStr(abuf, "collapse");
+                    }
+                    if (htmlTableBorder == 0 &&
+                        xtd_attrValue(content, tagEnd, "border", abuf,
                                       sizeof(abuf))) {
                         iv = xtd_parseIntAttr(abuf, 0);
                         htmlTableBorder = iv < 0 ? 0 : iv;
@@ -5519,11 +6725,6 @@ static void xtd_parseHtml(XTextDocument* self, const char* html,
                     if (xtd_attrValue(content, tagEnd, "align", abuf,
                                       sizeof(abuf)))
                         htmlTableAlign = xtd_parseAlign(abuf);
-                    if (xtd_attrValue(content, tagEnd, "style", sbuf,
-                                      sizeof(sbuf)) &&
-                        xtd_styleValue(sbuf, "border-collapse", abuf,
-                                       sizeof(abuf)))
-                        htmlTableCollapse = xtd_ieqStr(abuf, "collapse");
                     pendingSpace = false;
                     atBlockStart = true;
                 } else if (xtd_nameAt(p, "tr")) {
@@ -5670,6 +6871,17 @@ static void xtd_parseHtml(XTextDocument* self, const char* html,
                             opened = true;
                         }
                         if (opened) {
+                            /* [返修-B9 2026-12-09] 新格开：上一格若没写
+                             * `</td>`（HTML 容错常见），格内未闭合的内联帧
+                             * 必须在此收口，否则会串进本格（Qt 开 td 节点
+                             * 时 newNode 到表/行节点下，前一格的兄弟子树
+                             * 自然结束，qtexthtmlparser.cpp:660-706）。
+                             * cellScopeDepth 记本格开格时的栈深，供
+                             * `</td>/</th>/</tr>/</table>` 与新格全量收口。 */
+                            xtd_closeCellScope(&cur, stack, &depth, &overflow,
+                                               cellScopeDepth);
+                            cellHeadingCount = 0;
+                            cellScopeDepth = depth;
                             cellOpen = true;
                             /* 非手工路径首格后容器才存在：回填下标（手工
                              * 路径已由 place helper 建容器并回填）。 */
@@ -5710,11 +6922,21 @@ static void xtd_parseHtml(XTextDocument* self, const char* html,
                                             .fmt.bgColor = bg;
                                 }
                             }
-                            if (header && xtd_openInline(&cur, stack, &depth,
-                                                          &overflow)) {
+                            if (header &&
+                                xtd_openInline(&stack, &stackCap, &cur, &depth,
+                                               &overflow, &overflowTotal)) {
                                 cur.bold = true;
-                                headerCellOpen = true;
                             }
+                            /* [B9/SP-04 2026-12-08] 单元格块同样接收盒面
+                             * 三属性（`<td style="padding:…">` 与样式表
+                             * `td{…}` 命中）：样式表基线先、内联 style 后
+                             * （CSS 级联序，与 p/div 同款）。 */
+                            xtd_cssApplyBox(&sheet, &sheetMatch,
+                                            &self->m_blocks[blockIdx]);
+                            if (xtd_attrValue(content, tagEnd, "style", sbuf,
+                                              sizeof(sbuf)))
+                                xtd_applyCssBoxDeclarations(
+                                    &self->m_blocks[blockIdx], sbuf);
                         }
                     }
                     pendingSpace = false;
@@ -5837,6 +7059,8 @@ static void xtd_parseHtml(XTextDocument* self, const char* html,
             if (styleBufs[sbi]) XFree_System(styleBufs[sbi]);
             styleBufs[sbi] = NULL;
         }
+        /* [B9/SP-04] 来源表本身（堆数组）随解析收尾释放。 */
+        xtd_cssEnvRelease(&sheet);
     }
     /* [SP-04] 文末未闭合的 <table> 同样收口（按已出现的实际 <tr> 数钳
      * 跨度；Qt 无闭合标签时解析器仍按已见 row 节点建表）。 */
@@ -5896,6 +7120,21 @@ static void xtd_parseHtml(XTextDocument* self, const char* html,
                 cssStack[ci].m_savedFamily = NULL;
             }
         }
+    }
+    /* [B9/SP-04] 内联嵌套溢出**打日志**（不再静默——倍增扩容到
+     * XTD_INLINE_STACK_MAX=128 层后仍溢出的开启标签按事件计数进
+     * overflowTotal；Qt 侧解析栈无上限，本层有界差异显式留痕）。
+     * 放在全部栈别名扫描之后（inPre/cur.fontFamily 的防双释放扫描
+     * 还要读栈条目）。 */
+    if (overflowTotal > 0) {
+        XPrintf("[XTextDocument] 内联嵌套超出 %d 层上限（溢出 %d 个标签，"
+                "已按平衡闭合丢弃）\n", XTD_INLINE_STACK_MAX, overflowTotal);
+    }
+    /* [B9/SP-04] 内联格式栈（堆缓冲，可能经倍增搬迁）收尾释放。 */
+    if (stack) {
+        XFree_System(stack);
+        stack = NULL;
+        stackCap = 0;
     }
     /* [text-document 2026-11-29] 内部装载路径的**合并信号形状**：
      * setHtml 只发一条 `contentsChange(0, 旧字符数, 新字符数)`
@@ -6093,11 +7332,31 @@ static void xtd_hPut(char* out, size_t cap, size_t* o, const char* fmt, ...)
     if (*o >= cap) *o = cap - 1;
 }
 
-/** @brief 文本转义写入（& < > 与可选引号；对标 toHtml 实体转义）。 */
+/** @brief 文本转义写入（& < > 与可选引号；对标 toHtml 实体转义）。
+ *  @details [返修-B9 2026-12-09 复核实锅] **U+2028（LINE SEPARATOR，
+ *           UTF-8 E2 80 A8）导出为 `<br />`**：Qt 的 QTextHtmlExporter
+ *           对片段文本先 toHtmlEscaped 再 `replace(LineSeparator,
+ *           "<br />")`（qtextdocument.cpp:3038-3041），否则格内 `<br>`
+ *           导入成的 U+2028 在本层导出里是裸 E2 80 A8 字节——任何非本层
+ *           消费者（浏览器/其它导入器）看到的是不可见字符而不是换行。
+ *           本层同构；E2 80 A8 为三字节定长序列，逐字节扫描时整体跳过
+ *           （不依赖 XString 解码，片段文本恒为 UTF-8）。
+ *  @note 只处理 U+2028（本层 `<br>` 的承载字符）；U+2029（段落分隔）
+ *        不出现在片段文本内（是块边界），字节级不会误配——E2 80 A9 的
+ *        第三字节不同。 */
 static void xtd_hEscape(char* out, size_t cap, size_t* o, const char* s,
                         bool escapeQuote)
 {
     for (; s && *s; ++s) {
+        /* 只在**正文**路径转换（属性值 href/src 里出现 U+2028 应当原样
+         * 保留，不能变成标签文本）。 */
+        if (!escapeQuote && (unsigned char)s[0] == 0xE2u &&
+            (unsigned char)s[1] == 0x80u &&
+            (unsigned char)s[2] == 0xA8u) {
+            xtd_hPut(out, cap, o, "<br />");
+            s += 2;
+            continue;
+        }
         switch (*s) {
         case '<':
             xtd_hPut(out, cap, o, "&lt;");
@@ -6660,6 +7919,61 @@ int XTextDocument_blockAlignment(const XTextDocument* self, int blockIndex)
 {
     if (!self || blockIndex < 0 || blockIndex >= self->m_blockCount) return 0;
     return self->m_blocks[blockIndex].alignment;
+}
+
+/* ---- [B9/SP-04 2026-12-08] CSS 盒面三属性读取（margin/padding/
+ * line-height）---- HTML/CSS 导入落值（xtd_applyCssBoxDeclarations），
+ * 本组只读；越界块/未设边按「未设」口径返回（0/false）。 */
+
+bool XTextDocument_blockMarginSet(const XTextDocument* self, int blockIndex,
+                                  int side)
+{
+    if (!self || blockIndex < 0 || blockIndex >= self->m_blockCount ||
+        side < 0 || side > 3)
+        return false;
+    return (self->m_blocks[blockIndex].marginSetMask & (1u << side)) != 0;
+}
+
+double XTextDocument_blockMargin(const XTextDocument* self, int blockIndex,
+                                 int side)
+{
+    if (!self || blockIndex < 0 || blockIndex >= self->m_blockCount ||
+        side < 0 || side > 3)
+        return 0.0;
+    return self->m_blocks[blockIndex].margin[side];
+}
+
+bool XTextDocument_blockPaddingSet(const XTextDocument* self, int blockIndex,
+                                   int side)
+{
+    if (!self || blockIndex < 0 || blockIndex >= self->m_blockCount ||
+        side < 0 || side > 3)
+        return false;
+    return (self->m_blocks[blockIndex].paddingSetMask & (1u << side)) != 0;
+}
+
+double XTextDocument_blockPadding(const XTextDocument* self, int blockIndex,
+                                  int side)
+{
+    if (!self || blockIndex < 0 || blockIndex >= self->m_blockCount ||
+        side < 0 || side > 3)
+        return 0.0;
+    return self->m_blocks[blockIndex].padding[side];
+}
+
+int XTextDocument_blockLineHeightType(const XTextDocument* self,
+                                      int blockIndex)
+{
+    if (!self || blockIndex < 0 || blockIndex >= self->m_blockCount)
+        return (int)XTDLineHeightType_Unset;
+    return (int)self->m_blocks[blockIndex].lineHeightType;
+}
+
+double XTextDocument_blockLineHeight(const XTextDocument* self, int blockIndex)
+{
+    if (!self || blockIndex < 0 || blockIndex >= self->m_blockCount)
+        return 0.0;
+    return self->m_blocks[blockIndex].lineHeightValue;
 }
 
 void XTextDocument_setBlockHeadingLevel(XTextDocument* self, int blockIndex, int level)
@@ -7802,6 +9116,14 @@ static bool xtd_blockSplitAt(XTextDocument* self, int bi, int offset)
     nb->listStartSet = blk->listStartSet;
     nb->listSuffixParen = blk->listSuffixParen;
     nb->listStart = blk->listStart;
+    /* [B9/SP-04 2026-12-08] 拆出的后半段同属一段 ⇒ 盒面三属性随块继承
+     * （Qt 拆块两半共享同一 blockFormat，margin/line-height 同值）。 */
+    nb->marginSetMask = blk->marginSetMask;
+    nb->paddingSetMask = blk->paddingSetMask;
+    nb->lineHeightType = blk->lineHeightType;
+    nb->lineHeightValue = blk->lineHeightValue;
+    XMemcpy(nb->margin, blk->margin, sizeof(nb->margin));
+    XMemcpy(nb->padding, blk->padding, sizeof(nb->padding));
     if (blk->blockFormat)
         nb->blockFormat = XString_create_copy(blk->blockFormat);
     moved = blk->fragmentCount - insertIdx;
@@ -12720,8 +14042,28 @@ const XTDBlock* XTextDocument_findBlockByNumber(const XTextDocument* self, int b
 
 const XTDBlock* XTextDocument_findBlockByLineNumber(const XTextDocument* self, int lineNumber)
 {
-    /* 子集无换行布局：每块即一行，行号与块号一一对应。 */
-    return XTextDocument_findBlockByNumber(self, lineNumber);
+    XTextDocumentLayout* lay;
+    XTextDocLayoutRow row;
+    int rows;
+
+    if (!self) return NULL;
+    lay = self->m_layout;
+    /* [Q68 对齐 2026-12-11] 无布局器（创建失败/显式解绑）⇒ 回落旧块号
+     * 口径（有界差异，见头文件契约注）。 */
+    if (!lay) return XTextDocument_findBlockByNumber(self, lineNumber);
+    (void)XTextDocumentLayout_ensureLayout(lay);
+    rows = XTextDocumentLayout_rowCount(lay);
+    /* 无行表（layoutEnabled=false 从未排版/内存失败）⇒ 同样回落旧口径。 */
+    if (rows <= 0) return XTextDocument_findBlockByNumber(self, lineNumber);
+    /* Qt 6.8 qtextdocument.cpp:1687-1691：findBlockByLineNumber(line) =
+     * blockMap().findNode(line, 2)，field 2 是每块**视觉行数**
+     * （qtextobject.cpp:1393-1397 setLineCount / :1406-1410 lineCount）——
+     * 软折行时多行同属一块；越界/负行号 ⇒ 无效块（NULL）。
+     * X 的全局行表每行一条（xtdl_rebuild 逐 XTextLayout 行 pushRow），
+     * 行号即行表下标，m_blockIndex 即该视觉行所属块。 */
+    if (lineNumber < 0 || lineNumber >= rows) return NULL;
+    if (!XTextDocumentLayout_rowAt(lay, lineNumber, &row)) return NULL;
+    return XTextDocument_findBlockByNumber(self, row.m_blockIndex);
 }
 
 const XTDBlock* XTextDocument_findBlock(const XTextDocument* self, int position)
@@ -12864,8 +14206,17 @@ void XTextDocument_setIndentWidth(XTextDocument* self, double width)
      * [indent 2026-12-03] XTextDocumentLayout **已消费** indentWidth：块上下文
      * 按 indentLevel × indentWidth 计算缩进（断行宽扣减 + 行表 x/宽平移，
      * 对齐 Qt blockIndent qtextdocumentlayout.cpp:842-859 / :3448-3450），
-     * 变值通知即整篇重排。残留有界差异：编辑态平铺纯文本面不可见缩进、
-     * 负缩进钳 0、无页宽时 idealWidth 右缘不含缩进（矩阵 L4362/L4363 登记）。 */
+     * 变值通知即整篇重排。
+     * [B2 2026-12-12] **编辑态也消费**：XTextEdit 经 XTextControl 块视觉
+     * provider 按「行号==块号且同文」把「indentLevel × indentWidth」投到
+     * 编辑面行起笔 x（标记/光标/命中/选区同源，XTextEdit.c 的
+     * xte_editBlockVisual），纯文本/非列表块输出 0 ⇒ 零漂移。
+     * 残留有界差异：① 编辑缓冲与文档不同文（HTML 多 `<li>` 剥标签后
+     * 行数 ≠ 块数）时 provider fail-closed、编辑态不显示缩进；② 普通
+     * 键入清 m_docRichSource 后同上停用（AutoBulletList 增量镜像路径
+     * 例外）；③ 外部改 indentWidth 时行起笔 x/标记即时更新，但既有
+     * 软折行宽要等下一次布局失效才按新缩进重算；④ 负缩进钳 0；⑤ 无
+     * 页宽时 idealWidth 右缘不含缩进（矩阵 L4362/L4363 登记）。 */
     if (!self || self->m_indentWidth == width) return;
     self->m_indentWidth = width;
     if (self->m_layout) {
@@ -14475,6 +15826,14 @@ XTextDocument* XTextDocument_clone(const XTextDocument* self)
            格式，BlockTrailingHorizontalRulerWidth 同带）。 */
         dst->isHorizontalRule = src->isHorizontalRule;
         dst->headingLevel = src->headingLevel;
+        /* [B9/SP-04 2026-12-08] CSS 盒面三属性随 clone 继承（Qt clone 复制
+           块格式，Block*Margin/LineHeight 同带）。 */
+        dst->marginSetMask = src->marginSetMask;
+        dst->paddingSetMask = src->paddingSetMask;
+        dst->lineHeightType = src->lineHeightType;
+        dst->lineHeightValue = src->lineHeightValue;
+        XMemcpy(dst->margin, src->margin, sizeof(dst->margin));
+        XMemcpy(dst->padding, src->padding, sizeof(dst->padding));
         if (src->blockFormat)
             dst->blockFormat = XString_create_copy(src->blockFormat);
         for (j = 0; j < src->fragmentCount; ++j) {
@@ -14876,6 +16235,18 @@ static void xtd_layoutAttach(XTextDocument* self, XTextDocumentLayout* layout,
     /* Qt：setDocumentLayout → documentLayoutChanged（qtextdocument.cpp:
      * 1129-1136 setLayout → emit documentLayoutChanged）。 */
     xtd_emitVoid(self, (size_t)XTextDocument_documentLayoutChanged_signal);
+    /* Qt setLayout 的收尾两步（qtextdocument_p.cpp:280-286）：换布局器还发
+     * contentsChange(0, 0, length())——length() 即本库 characterCount 的
+     * UTF-16 口径（同单位，见 XTextDocument_characterCount 注），订阅
+     * contentsChange 的调用方按「整篇换血」口径收到通知（Qt 的
+     * inContentsChange 只是内部递归防护，信号对外照发）；随后对**新**
+     * 布局器调 documentChanged(0, 0, length()) ⇒ 旧行表作废、下次查询
+     * 整篇重排（新布局器为 NULL 时只发信号，与 Qt 的 if (lout) 同）。 */
+    xtd_emitContentsChange(self, 0, 0, XTextDocument_characterCount(self));
+    if (self->m_layout) {
+        XTextDocumentLayout_documentChanged(self->m_layout, 0, 0,
+                                            XTextDocument_characterCount(self));
+    }
 }
 
 void XTextDocument_setDocumentLayout_ref(XTextDocument* self,
@@ -17094,109 +18465,22 @@ int XTextDocument_objectCacheCount(const XTextDocument* self)
     return (int)XVector_size_base((const XContainer*)self->m_objCache);
 }
 
-/**
- * @brief      找首个指定类型的对象（type：1=图片、3=表格单元格）。
- * @details    对象编号与 XTextDocument_object 同口径（图片片段与表格
- *             单元格块按文档顺序连续编号，见 xtd_ensureObjectCache）。
- * @param      self 目标文档；NULL 返回 false。
- * @param      type  1=ImageObject（Qt QTextFormat::ImageObject，
- *                     qtextformat.h:265）；3=TableCellObject（Qt
- *                     qtextformat.h:267，值为 3）。
- * @param      out  输出（值拷贝）；可为 NULL。
- * @return     命中返回 true 并写 out（非 NULL）。
- */
-static bool xtd_findFirstObjectOfType(const XTextDocument* self, int type,
-                                      XTextObject* out)
-{
-    XVector* vec;
-    int i;
-    int n;
-    if (!self) return false;
-    /* [T1 2026-12-03] 改走对象索引缓存（命中即 O(1) 逐项读，不再每次
-     * O(n) 遍历块/片段重建；失效见 xtd_invalidateObjectCache）。 */
-    vec = xtd_ensureObjectCache(self);
-    if (!vec) return false;
-    n = (int)XVector_size_base((const XContainer*)vec);
-    for (i = 0; i < n; ++i) {
-        const XTDCachedObject* e =
-            (const XTDCachedObject*)XVector_at_base(vec, (int64_t)i);
-        if (e && e->obj.m_type == type) {
-            if (out) *out = e->obj;
-            return true;
-        }
-    }
-    return false;
-}
-
-/**
- * @brief      找资源名相同的图片对象（ImageName 匹配）。
- * @param      self 目标文档；NULL 返回 false。
- * @param      name 资源名（UTF-8）；NULL/空串返回 false。
- * @param      out  输出（值拷贝）；可为 NULL。
- * @return     命中返回 true 并写 out（非 NULL）。
- */
-static bool xtd_findImageByName(const XTextDocument* self, const char* name,
-                                XTextObject* out)
-{
-    XVector* vec;
-    int i;
-    int n;
-    if (!self || !name || !name[0]) return false;
-    /* [T1 2026-12-03] 改走对象索引缓存：图片的来源片段借用指针存在
-     * XTDCachedObject.frag 里，按 ImageName 比对即可（命中即返回缓存值）。 */
-    vec = xtd_ensureObjectCache(self);
-    if (!vec) return false;
-    n = (int)XVector_size_base((const XContainer*)vec);
-    for (i = 0; i < n; ++i) {
-        const XTDCachedObject* e =
-            (const XTDCachedObject*)XVector_at_base(vec, (int64_t)i);
-        const char* iname;
-        if (!e || e->obj.m_type != 1 || !e->frag || !e->frag->imageName)
-            continue;
-        iname = XString_toUtf8(e->frag->imageName);
-        if (iname && XStrcmp(iname, name) == 0) {
-            if (out) *out = e->obj;
-            return true;
-        }
-    }
-    return false;
-}
-
 bool XTextDocument_objectForFormat(const XTextDocument* self,
                                    const XTextFormat* fmt, XTextObject* out)
 {
-    /* [T1 2026-12-03] 三条规则（ObjectIndex/ObjectType/ImageName）口径不变，
-     * 但底层查询全部改走对象索引缓存：规则①经 XTextDocument_object（缓存
-     * 按索引 O(1)），规则②/③经 xtd_findFirstObjectOfType/xtd_findImageByName
-     * （缓存顺序扫描）。对象 m_position 为精确片段位置（见缓存构建注）。 */
+    /* [Q68 对齐 2026-12-11] 严格按 Qt 6.8 语义：objectForFormat(f)
+     * ≡ objectForIndex(f.objectIndex())（qtextdocument_p.cpp:1600-1603），
+     * 只有 **ObjectIndex** 一个判据；Qt 的 objectIndex() 无该属性/非 int
+     * 时返回 -1（qtextformat.cpp:1277-1285），objectForIndex(-1) 返回
+     * nullptr（:1580-1583）⇒ 无 ObjectIndex 必未命中。
+     * 删去旧实现的 ObjectType→首个图片/单元格、ImageName→同名/首个图片
+     * 两条回落：那会让同一入参在 X 与 Qt 得到不同对象（行为差距）。
+     * 底层查询经 XTextDocument_object（对象索引缓存按索引 O(1)）；对象
+     * m_position 为精确片段位置（见缓存构建注）。 */
     if (!self || !fmt) return false;
-    /* ① Qt 口径：objectForFormat(f) = objectForIndex(f.objectIndex())
-     * （qtextdocument_p.cpp:1600-1603）——按格式里的 **ObjectIndex**
-     * 属性定位对象。 */
     if (XTextFormat_hasProperty(fmt, XTextFormatProperty_ObjectIndex)) {
         int idx = XTextFormat_intProperty(fmt, XTextFormatProperty_ObjectIndex);
         if (idx >= 0) return XTextDocument_object(self, idx, out);
-    }
-    /* ② ObjectType 口径：ImageObject(1) ⇒ 首个图片对象；
-     *    TableCellObject(3) ⇒ 首个表格单元格对象（Qt 枚举值见
-     *    qtextformat.h:263-270）。 */
-    if (XTextFormat_hasProperty(fmt, XTextFormatProperty_ObjectType)) {
-        int objType = XTextFormat_intProperty(fmt,
-                                               XTextFormatProperty_ObjectType);
-        if (objType == 1)
-            return xtd_findFirstObjectOfType(self, 1, out);
-        if (objType == 3)
-            return xtd_findFirstObjectOfType(self, 3, out);
-    }
-    /* ③ ImageName 口径：资源名相同者优先；**无同名图片时回落首个图片
-     * 对象**（Qt 的图片格式即以 ImageName 标识对象，X 侧同名即同对象）。 */
-    if (XTextFormat_hasProperty(fmt, XTextFormatProperty_ImageName)) {
-        const char* name = XTextFormat_stringProperty(
-            fmt, XTextFormatProperty_ImageName);
-        if (name && name[0] &&
-            xtd_findImageByName(self, name, out))
-            return true;
-        return xtd_findFirstObjectOfType(self, 1, out);
     }
     return false;
 }

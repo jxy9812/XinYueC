@@ -1694,16 +1694,29 @@ void XDockWidget_setWidget(XDockWidget* self, XWidget* widget)
 {
     if (!self || self->m_widget == widget) return;
     if (self->m_widget) {
-        /* 对标 Qt setWidget 的替换语义：已有内容时先摘除旧控件（转独立
-         * 顶层即脱离本面板父链），所有权转移给调用方、由调用方决定释放
-         * （Qt 中旧 widget 脱离 dock 后归调用方管理，dock 不再删除）。 */
-        XWidget_setParent(self->m_widget, NULL, 0);
+        /* 对标 Qt setWidget 的替换语义（qdockwidget.cpp:1385-1389
+         * QDockWidget::setWidget → :408-417 setWidgetForRole：旧内容
+         * `old->hide()` + `removeWidget(old)`——QLayout::removeWidget
+         * （qlayout.cpp:1323-1336）只摘布局条目、**不写 parent**）：旧
+         * 件隐藏并让出内容槽，父子关系保持——parentWidget() 仍为本
+         * 面板、随本面板析构连带释放。旧实现 setParent(NULL) 摘成
+         * 顶层归调用方，与 Qt 相反（parentWidget()/析构连带/再 show
+         * 位置三处可观测不同），已订正。 */
+        XWidget_setVisible(self->m_widget, false);
     }
     self->m_widget = widget;
-    if (widget)
+    if (widget) {
         XWidget_setParent(widget, (XWidget*)self, 0);
-    /* 对标 Qt：新内容立即摆到标题条以下全部区域。 */
-    xdw_layoutContent(self);
+        /* 对标 Qt：新内容立即摆到标题条以下全部区域。 */
+        xdw_layoutContent(self);
+        /* 对标 Qt setWidgetForRole 的 `w->show()`（qdockwidget.cpp:415-419
+         * `addChildWidget(w); item_list[r] = new QWidgetItemV2(w);
+         * w->show();`）：新内容必须显式 show——无父构造的内容件在
+         * XWidget_init 即带顶层 WState_Hidden 位，只挂父不清该位 ⇒
+         * 面板显示后 showChildren 的自动显示被 Hidden 位拦住，内容
+         * 永不可见。与 setTitleBarWidget 的新条 show 同口径。 */
+        XWidget_show(widget);
+    }
 }
 
 XWidget* XDockWidget_widget(const XDockWidget* self)

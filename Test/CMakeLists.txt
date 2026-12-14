@@ -1154,6 +1154,11 @@ if(XGUI_ON AND ANDROID)
         "${CMAKE_CURRENT_LIST_DIR}/XGuiDemo/xgui_demo_page_modbus.c"
         "${CMAKE_CURRENT_LIST_DIR}/XGuiDemo/xgui_demo_page_window.c"
         "${CMAKE_CURRENT_LIST_DIR}/XGuiDemo/xgui_demo_page_timeddns.c"
+        # [2026-12-14 安卓构建补齐] 窗口页与 xgui_window_demo.c 无条件引用
+        # demo_global_font_px/demo_set_global_font_px/demo_scale_apply
+        # （守卫是功能宏不是平台宏）⇒ 安卓目标必须一并编译字号缩放模块，
+        # 否则链接期 --no-undefined 报 undefined symbol。
+        "${CMAKE_CURRENT_LIST_DIR}/XGuiDemo/xgui_demo_fontscale.c"
         # [2026-10-26 补漏] ATV61 页（xgui_window_demo.c 无条件引用其
         # build/adapt/autotest 符号）此前只进了桌面目标列表，安卓目标
         # 漏列 → 链接期 undefined symbol: demo_page_atv61_build 等三个

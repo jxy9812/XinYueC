@@ -56,11 +56,11 @@ static bool xsql_relational_reserve(XSqlRelationalTableModel* model, size_t want
         if (relationModels) XFree_System(relationModels);
         return false;
     }
-    memset(relations, 0, capacity * sizeof(XSqlRelation*));
-    memset(relationModels, 0, capacity * sizeof(XSqlTableModel*));
+    XMemset(relations, 0, capacity * sizeof(XSqlRelation*));
+    XMemset(relationModels, 0, capacity * sizeof(XSqlTableModel*));
     if (model->m_relationCount) {
-        memcpy(relations, model->m_relations, model->m_relationCount * sizeof(XSqlRelation*));
-        memcpy(relationModels, model->m_relationModels,
+        XMemcpy(relations, model->m_relations, model->m_relationCount * sizeof(XSqlRelation*));
+        XMemcpy(relationModels, model->m_relationModels,
                model->m_relationCount * sizeof(XSqlTableModel*));
     }
     if (model->m_relations) XFree_System(model->m_relations);
@@ -95,7 +95,7 @@ XVtable* XSqlRelationalTableModel_class_init(void)
 void XSqlRelationalTableModel_init(XSqlRelationalTableModel* model, const XSqlDatabase* database)
 {
     if (!model) return;
-    memset(((unsigned char*)model) + sizeof(XSqlTableModel), 0, sizeof(*model) - sizeof(XSqlTableModel));
+    XMemset(((unsigned char*)model) + sizeof(XSqlTableModel), 0, sizeof(*model) - sizeof(XSqlTableModel));
     XSqlTableModel_init(&model->m_parent, database);
     XClassSetVtable(model, XSqlRelationalTableModel);
     XSqlRecord_init(&model->m_baseRecord);
@@ -106,7 +106,7 @@ XSqlRelationalTableModel* XSqlRelationalTableModel_create_ex(XMemoryType memory,
 {
     XSqlRelationalTableModel* model = (XSqlRelationalTableModel*)XMemory_malloc(sizeof(XSqlRelationalTableModel), memory);
     if (!model) return NULL;
-    memset(model, 0, sizeof(*model));
+    XMemset(model, 0, sizeof(*model));
     XSqlRelationalTableModel_init(model, database);
     Set_Class_Memory(model, memory); Set_Class_IsHeap(model, true);
     return model;
@@ -231,8 +231,8 @@ bool XSqlRelationalTableModel_removeColumns(XSqlRelationalTableModel* model, int
             if (model->m_relations[i]) XClassDelete(model->m_relations[i]);
             if (model->m_relationModels[i]) XClassDelete(model->m_relationModels[i]);
         }
-        memmove(&model->m_relations[column], &model->m_relations[end], (model->m_relationCount - end) * sizeof(XSqlRelation*));
-        memmove(&model->m_relationModels[column], &model->m_relationModels[end],
+        XMemmove(&model->m_relations[column], &model->m_relations[end], (model->m_relationCount - end) * sizeof(XSqlRelation*));
+        XMemmove(&model->m_relationModels[column], &model->m_relationModels[end],
                 (model->m_relationCount - end) * sizeof(XSqlTableModel*));
         model->m_relationCount -= end - (size_t)column;
         for (size_t i = model->m_relationCount; i < model->m_relationCapacity; ++i) {

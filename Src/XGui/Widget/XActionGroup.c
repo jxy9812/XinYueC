@@ -389,9 +389,11 @@ static void VX_actionGroup_deinit(XActionGroup* self)
         }
     }
     if (self->m_actions) {
-        /* 组析构先清成员回指（对标 QActionPrivate::group 的 QPointer
-           自动置空，qaction_p.h:55/77）：外部借用动作可能比组活得久，
-           不清空会留下悬垂的 m_group；同时恢复被组强制的启用态。
+        /* 组析构只清成员回指（对标 QActionPrivate::group 的 QPointer
+           自动置空，qaction_p.h:55/77；Qt 析构 `= default`，
+           qactiongroup.cpp:114）：外部借用动作可能比组活得久，不清空会
+           留下悬垂的 m_group。**不重算成员启用态**——组禁用期间被禁用
+           的成员在组析构后仍保持禁用（detachQuiet 仅摘回指与缓存）。
            桥的 m_groupDead 已在上方置位，changed 槽会据它早退。 */
         int64_t i;
         int64_t n = XVector_size_base((const XContainer*)self->m_actions);
@@ -463,12 +465,14 @@ XActionGroup* XActionGroup_create_ex(XMemoryType memory, XObject* parent)
 XAction* XActionGroup_addAction(XActionGroup* self, XAction* action)
 {
     struct XActionGroup* oldGroup;
+    bool added;
     /* 头文件契约：self/action 任一为 NULL 返回 NULL（C 侧 NULL 入参
      * 防御口径；Qt 的成员函数无法表达 NULL this）。此前 self==NULL 时
      * 原样返回 action，调用方会误以为加入成功。 */
     if (!self || !action)
         return NULL;
-    if (xactiongroup_indexOf(self, action) < 0) {
+    added = xactiongroup_indexOf(self, action) < 0;
+    if (added) {
         if (!self->m_actions || !self->m_bridges) return NULL;
         /* 对标 qactiongroup.cpp:139-146：动作已属其它组时先从旧组摘除
            （旧组不再引用该动作；本库的摘除同时恢复被旧组强制的启用态）。 */
@@ -481,28 +485,34 @@ XAction* XActionGroup_addAction(XActionGroup* self, XAction* action)
                 xactiongroup_connectAction(self, action);
             XVector_push_back_1_base(self->m_bridges, &bridge);
         }
-        if (XAction_isChecked(action)) {
-            /* 对标 QActionGroup::addAction（qactiongroup.cpp:127-137）：
-             *   `if (a->isChecked()) d->current = a;`
-             * ——**只记缓存、不取消其它已选中成员**。Qt 的互斥收敛只发生
-             * 在 `_q_actionChanged`（成员选中态变化）路径；加入一个已
-             * 选中的外部动作时既有成员保持选中，checkedAction() 返回新
-             * 成员（本机 Qt 6.8 探针：a/b 均 checked、checkedAction=b）。
-             * 旧实现此处走 applyExclusive 取消其余成员（gaps 205）。
-             * P0-38：缓存换主时同步新旧动作的「组选中位」缓存（旧主失去
-             * 守卫资格，尽管其 checked 位保持真——Qt 同口径：守卫还要求
-             * group->checkedAction()==this）。 */
-            XAction* previous = self->m_checkedAction;
-            self->m_checkedAction = action;
-            if (previous != action) {
-                if (previous)
-                    XAction_setGroupCheckedByGroup(previous, false);
-                XAction_setGroupCheckedByGroup(action, true);
-            }
+    }
+    /* 对标 QActionGroup::addAction（qactiongroup.cpp:138-139）：
+     *   `if (a->isChecked()) d->current = a;`
+     * 位于 `if (!d->actions.contains(a))` **门之外** —— 重复加入一个已
+     * 选中的成员时 Qt 仍刷新 checkedAction 缓存。旧实现把本块放在
+     * indexOf<0 门内，重复加入会跳过缓存刷新（审计 6118 行差距）。
+     * **只记缓存、不取消其它已选中成员**：Qt 的互斥收敛只发生在
+     * `_q_actionChanged`（成员选中态变化）路径；加入一个已选中的外部动作
+     * 时既有成员保持选中，checkedAction() 返回新成员（本机 Qt 6.8 探针：
+     * a/b 均 checked、checkedAction=b）。
+     * P0-38：缓存换主时同步新旧动作的「组选中位」缓存（旧主失去守卫
+     * 资格，尽管其 checked 位保持真——Qt 同口径：守卫还要求
+     * group->checkedAction()==this）。 */
+    if (XAction_isChecked(action)) {
+        XAction* previous = self->m_checkedAction;
+        self->m_checkedAction = action;
+        if (previous != action) {
+            if (previous)
+                XAction_setGroupCheckedByGroup(previous, false);
+            XAction_setGroupCheckedByGroup(action, true);
         }
-        /* 组回指（对标 QActionPrivate::group，qaction_p.h:55）：
-           bind 内部按组 enabled 走 byGroup 路径裁决，不写显式启用位；
-           P0-38 起同时写入「组策略 Exclusive」「组选中位」两个守卫缓存。 */
+    }
+    if (added) {
+        /* 组回指（对标 QActionPrivate::group，qaction_p.h:55；Qt 在
+           qactiongroup.cpp:140-145 于缓存更新之后才写 group 回指并发
+           sendDataChanged）：bind 内部按组 enabled 走 byGroup 路径裁决，
+           不写显式启用位；P0-38 起同时写入「组策略 Exclusive」「组选中位」
+           两个守卫缓存。groupChecked 入参必须取更新后的缓存。 */
         XAction_bindGroup(action, self, self->m_enabled,
                           self->m_exclusionPolicy ==
                               XActionGroupExclusionPolicy_Exclusive,

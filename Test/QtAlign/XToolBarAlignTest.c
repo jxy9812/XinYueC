@@ -330,18 +330,29 @@ XQ_TEST(XToolBar, actionWidgetManagement)
         XQ_EQ_I64(w, 32);
         XQ_EQ_I64(h, 20);
         XQ_EQ_I64(XToolBar_iconSize(bar), 32); /* 非方形时 int 视图取宽 */
-        /* 非法尺寸（任一轴 <= 0）按 Qt 口径**回退**样式度量（无主窗
-         * 父级 ⇒ PM_ToolBarIconSize），不再保持上次值；方边入口 0 同。
-         * 对标 qtoolbar.cpp:679-699。 */
+        /* 任一轴为 0 的 QSize **合法**（QSize::isValid 是 >=0，
+         * qsize.h:127-128）：原样采纳、不回退（2026-12-10 订正：旧断言
+         * 按「任一轴 <= 0 回退样式度量」锁定，与 Qt 不符）。 */
         XToolBar_setIconSize_2(bar, 0, 18);
         XToolBar_iconSize_2(bar, &w, &h);
-        XQ_EQ_I64(w, 24);
-        XQ_EQ_I64(h, 24);
+        XQ_EQ_I64(w, 0);
+        XQ_EQ_I64(h, 18);
         XToolBar_setIconSize_2(bar, 18, 0);
+        XToolBar_iconSize_2(bar, &w, &h);
+        XQ_EQ_I64(w, 18);
+        XQ_EQ_I64(h, 0);
         XToolBar_setIconSize(bar, 0);
+        XToolBar_iconSize_2(bar, &w, &h);
+        XQ_EQ_I64(w, 0);
+        XQ_EQ_I64(h, 0);
+        XQ_CHECK(bar->m_explicitIconSize); /* 0×0 也是显式设置 */
+        /* 负轴仍按 Qt 无效口径**回退**样式度量（无主窗父级 ⇒
+         * PM_ToolBarIconSize）并清 explicit 位（qtoolbar.cpp:681-712）。 */
+        XToolBar_setIconSize_2(bar, -1, 18);
         XToolBar_iconSize_2(bar, &w, &h);
         XQ_EQ_I64(w, 24);
         XQ_EQ_I64(h, 24);
+        XQ_CHECK(!bar->m_explicitIconSize);
         XToolBar_iconSize_2(bar, NULL, NULL); /* 输出参数可为 NULL */
     }
     XToolBar_setFloatable(bar, false);
@@ -437,6 +448,86 @@ XQ_TEST(XToolBar, actionWidgetManagement)
         XQ_EQ_STR(XString_toUtf8((XString*)XAction_text_const(kept)),
                   "保留"); /* 动作未被 delete */
     }
+
+    XClassDelete((XClass*)bar);
+}
+
+/* ==================== ②b 条目显隐随动作 setVisible（addWidget 契约） ==
+ * Qt 文档契约（qtoolbar.cpp:805-806）：widget 条目的显隐要用**返回动作**
+ * 的 setVisible 改，QWidget::setVisible「does not work」；布局按
+ * QToolBarItem::isEmpty（qtoolbarlayout.cpp:39-42）跳过不可见条目并把
+ * 条目控件 hide/show（qtoolbarlayout.cpp:488-491/508-514/540-543），
+ * ActionChanged ⇒ invalidate（qtoolbar.cpp:889-891）。 */
+XQ_TEST(XToolBar, widgetItemVisibilityCollapsesLayout)
+{
+    XToolBar* bar = XToolBar_create(NULL, 0);
+    XAction* actionA;
+    XAction* actionW;
+    XAction* actionB;
+    XWidget* hosted;
+    XWidget* btnA;
+    XRect geoW;
+    XRect geoB;
+    XPoint pin;
+
+    XQ_REQUIRE(bar != NULL);
+    XWidget_resize((XWidget*)bar, 240, 40);
+
+    /* 条目：按钮(32) + 附加控件(60) + 按钮(32)；顶层未挂主窗 ⇒ 把手 0，
+     * 起点留白 2，条目间距 4 ⇒ 基线 前(2..34) 控件(38..98) 后(102..134)。 */
+    actionA = XToolBar_addAction_2(bar, "前");
+    XQ_REQUIRE(actionA != NULL);
+    hosted = XWidget_create(NULL, 0);
+    XQ_REQUIRE(hosted != NULL);
+    XWidget_resize(hosted, 60, 24);
+    actionW = XToolBar_addWidget(bar, hosted);
+    XQ_CHECK_PTR(actionW);
+    actionB = XToolBar_addAction_2(bar, "后");
+    XQ_REQUIRE(actionB != NULL);
+
+    /* addWidget 契约：登记动作可见 ⇒ 控件随首排布显示（不再带顶层
+       构造的 Hidden 位）。 */
+    XQ_CHECK(!XWidget_isHidden(hosted));
+    geoW = XToolBar_actionGeometry(bar, actionW);
+    XQ_EQ_I64(geoW.x, 38);
+    geoB = XToolBar_actionGeometry(bar, actionB);
+    XQ_EQ_I64(geoB.x, 102);
+
+    /* 隐藏附加控件的动作 ⇒ 条目收拢：控件同步隐藏、后续条目前移、
+       空条目几何归零、命中区让给后继条目（2026-12-10 前旧实现：控件
+       恒显示、占位恒占宽、setVisible 无任何联动）。 */
+    XAction_setVisible(actionW, false);
+    XQ_CHECK(XWidget_isHidden(hosted));
+    geoW = XToolBar_actionGeometry(bar, actionW);
+    XQ_EQ_I64(geoW.width, 0);
+    XQ_EQ_I64(geoW.height, 0);
+    geoB = XToolBar_actionGeometry(bar, actionB);
+    XQ_EQ_I64(geoB.x, 38);
+    XPoint_init(&pin, 50, 10);
+    XQ_CHECK(XToolBar_actionAt(bar, &pin) == actionB);
+
+    /* 恢复可见 ⇒ 控件复显、几何回基线（动作 setVisible 是唯一开关）。 */
+    XAction_setVisible(actionW, true);
+    XQ_CHECK(!XWidget_isHidden(hosted));
+    geoW = XToolBar_actionGeometry(bar, actionW);
+    XQ_EQ_I64(geoW.x, 38);
+    geoB = XToolBar_actionGeometry(bar, actionB);
+    XQ_EQ_I64(geoB.x, 102);
+
+    /* 普通动作的 setVisible 同样收拢条目（isEmpty 不分条目种类）：
+       隐藏「前」⇒ 呈现按钮隐藏、控件与「后」前移。 */
+    btnA = XToolBar_widgetForAction(bar, actionA);
+    XQ_REQUIRE(btnA != NULL);
+    XAction_setVisible(actionA, false);
+    XQ_CHECK(XWidget_isHidden(btnA));
+    geoW = XToolBar_actionGeometry(bar, actionW);
+    XQ_EQ_I64(geoW.x, 2);
+    geoB = XToolBar_actionGeometry(bar, actionB);
+    XQ_EQ_I64(geoB.x, 66);
+    XAction_setVisible(actionA, true);
+    XQ_CHECK(!XWidget_isHidden(btnA));
+    geoB = XToolBar_actionGeometry(bar, actionB);
+    XQ_EQ_I64(geoB.x, 102);
 
     XClassDelete((XClass*)bar);
 }
@@ -623,11 +714,14 @@ XQ_TEST(XToolBar, iconSizeFallbackAndExplicit)
     XQ_EQ_I64(w, metric);
     XQ_EQ_I64(h, metric);
     XQ_CHECK(!bar->m_explicitIconSize);
+    /* 0×0 合法（QSize::isValid 是 >=0，qsize.h:127-128）：原样采纳 +
+     * explicit 置位（2026-12-10 订正：旧断言按「0 回退样式度量」锁定，
+     * 与 Qt 不符——Qt 对 {0,0} 采纳且 explicitIconSize=true）。 */
     XToolBar_setIconSize(bar, 0);
     XToolBar_iconSize_2(bar, &w, &h);
-    XQ_EQ_I64(w, metric);
-    XQ_EQ_I64(h, metric);
-    XQ_CHECK(!bar->m_explicitIconSize);
+    XQ_EQ_I64(w, 0);
+    XQ_EQ_I64(h, 0);
+    XQ_CHECK(bar->m_explicitIconSize);
 
     /* 合法尺寸：读回两轴并置 explicit 位（主窗回填不再覆盖的依据）。 */
     XToolBar_setIconSize_2(bar, 30, 18);
@@ -659,12 +753,19 @@ XQ_TEST(XToolBar, iconSizeFallbackAndExplicit)
         XToolBar_iconSize_2(docked, &w, &h);
         XQ_EQ_I64(w, 40);
         XQ_EQ_I64(h, 36);
-        /* 无效入参 ⇒ 回退主窗值（不是样式度量 24）。 */
-        XToolBar_setIconSize_2(docked, 0, 0);
+        /* 无效入参（负轴）⇒ 回退主窗值（不是样式度量 24）。 */
+        XToolBar_setIconSize_2(docked, -1, -1);
         XToolBar_iconSize_2(docked, &w, &h);
         XQ_EQ_I64(w, 40);
         XQ_EQ_I64(h, 36);
         XQ_CHECK(!docked->m_explicitIconSize);
+        /* 0×0 合法 ⇒ 原样采纳（不回退主窗值，2026-12-10 订正：旧断言
+         * 按「0 回退主窗」锁定，与 Qt 的 QSize::isValid 不符）。 */
+        XToolBar_setIconSize_2(docked, 0, 0);
+        XToolBar_iconSize_2(docked, &w, &h);
+        XQ_EQ_I64(w, 0);
+        XQ_EQ_I64(h, 0);
+        XQ_CHECK(docked->m_explicitIconSize);
         XClassDelete((XClass*)mw); /* 工具栏随主窗级联释放 */
     }
 #endif /* XMAINWINDOW_ON */
@@ -960,17 +1061,27 @@ XQ_TEST(XToolBar, derivedMainWindowHostMovableAndIconSize)
     XQ_EQ_I64(geo.x, 2 + metric);
 
     /* ④ iconSize 继承（qtoolbar.cpp:682-694 的主窗分支，qobject_cast
-     *    同语义）：主窗 iconSize=40x36 下无效 setIconSize 回退主窗值，
-     *    不是样式度量 24。 */
+     *    同语义）：主窗 iconSize=40x36 下无效（负轴，qsize.h:127-128
+     *    `wd>=0 && ht>=0`）setIconSize 回退主窗值，不是样式度量 24。 */
     {
         XSize mwIcon;
         XSize_init(&mwIcon, 40, 36);
         XMainWindow_setIconSize_2((XMainWindow*)dmw, mwIcon);
     }
-    XToolBar_setIconSize_2(docked, 0, 0);
+    XToolBar_setIconSize_2(docked, -1, -1);
     XToolBar_iconSize_2(docked, &w, &h);
     XQ_EQ_I64(w, 40);
     XQ_EQ_I64(h, 36);
+    XQ_CHECK(!docked->m_explicitIconSize); /* 无效调用清显式位 */
+    /* 0×0 合法 ⇒ 原样采纳、不回退主窗值（派生宿主与基类主窗同 Qt；
+     * qtoolbar.cpp:704 `d->explicitIconSize = iconSize.isValid()`。
+     * 2026-12-10 订正：旧断言按「0 回退主窗」锁定，与 Qt 的
+     * QSize::isValid 不符）。 */
+    XToolBar_setIconSize_2(docked, 0, 0);
+    XToolBar_iconSize_2(docked, &w, &h);
+    XQ_EQ_I64(w, 0);
+    XQ_EQ_I64(h, 0);
+    XQ_CHECK(docked->m_explicitIconSize); /* 0×0 也是显式设置 */
 
     XClassDelete((XClass*)dmw); /* 工具栏随主窗级联释放 */
 }

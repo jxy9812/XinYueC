@@ -47,7 +47,12 @@
  *             表头 offset（QTableView 四条派生覆写口径）、
  *             〔2026-11-25 G4〕initViewItemOption 覆写把
  *             `showDecorationSelected` 恒置真（委托选项端到端 + 选中行
- *             图标底板 = 高亮色的像素锁，含 Qt 委托样式面板路径）。
+ *             图标底板 = 高亮色的像素锁，含 Qt 委托样式面板路径）；
+ *             [TABLESPAN 2026-12-10] 模型插删行列端到端驱动 span 迁移
+ *             （setModel 断旧接新四后置信号，qtableview.cpp:1259-1289）、
+ *             表头手柄双击 → resize*ToContents（:1392-1393/:1434-1435）、
+ *             setRowHidden 越段钳制与裸配置旗标的维度同步补推
+ *             （:2680-2686）。
  * @note       C99；视图/模型/宿主全部释放，漏删即运行器判 `[LEAK]`。
  * @note       xgui_demo_apitest_views.c:2842 反向锁着 wordWrap=false 与
  *             :3507/3509/3614-3617 的旧段尺寸/0 尺寸/越界段口径，均属
@@ -198,6 +203,303 @@ XQ_TEST(XTableView, headerForwarding)
 
     XClassDelete((XClass*)tv);
     XClassDelete((XClass*)model);
+}
+
+/* ==================== [TABLESPAN 2026-12-10] setRowHidden 边界钳制 ==================== */
+
+/**
+ * @brief setRowHidden 的越段钳制与裸配置旗标的维度同步补推。
+ * @details Qt 依据：QTableView::setRowHidden（qtableview.cpp:2680-2686）
+ *          `if (row < 0 || row >= d->verticalHeader->count()) return;`
+ *          ——表头段数以外的行号直接拒绝；isRowHidden = verticalHeader->
+ *          isSectionHidden（:2669-2672），表头段隐藏态即事实源。
+ *          旧行为：越段 row 照写自管状态表并立即 isRowHidden==true，
+ *          模型日后扩行时静默生效、表头段隐藏态不置位（两条读取入口
+ *          打架）。裸配置（表头段数 0）保留本库扩展：先收自管表，扩段
+ *          后由维度同步把存量旗标补推 setSectionHidden（单一事实源）。
+ */
+XQ_TEST(XTableView, setRowHiddenClampsToHeaderCount)
+{
+    XTableView* tv = XTableView_create(NULL, 0);
+    XAbstractItemModel* m = XAbstractItemModel_create();
+    XTableView* bare = XTableView_create(NULL, 0);
+    XHeaderView* vh;
+    int row = -9;
+    int col = -9;
+    XQ_REQUIRE(tv != NULL && m != NULL && bare != NULL);
+    XAbstractItemModel_setDimension(m, 3, 2);
+    XAbstractItemView_setModel_base(&tv->m_base, m);
+    vh = XTableView_verticalHeader(tv);
+    XQ_REQUIRE(vh != NULL);
+    XQ_EQ_I64(XHeaderView_count(vh), 3);
+
+    /* ① 越段拒绝（旧行为：isRowHidden(5) 立即真——本断言杀死旧行为）。 */
+    XTableView_setRowHidden(tv, 5, true);
+    XQ_CHECK(!XTableView_isRowHidden(tv, 5));
+    XQ_CHECK(!XHeaderView_isSectionHidden(vh, 5));
+
+    /* ② 段内照常生效（状态表与表头段同写），且越段请求不扰动既有状态。 */
+    XTableView_setRowHidden(tv, 1, true);
+    XQ_CHECK(XTableView_isRowHidden(tv, 1));
+    XQ_CHECK(XHeaderView_isSectionHidden(vh, 1));
+    XQ_EQ_I64(XHeaderView_sectionSize(vh, 1), 0);
+    XTableView_setRowHidden(tv, 5, true);
+    XQ_CHECK(XTableView_isRowHidden(tv, 1));
+    XQ_CHECK(XHeaderView_isSectionHidden(vh, 1));
+    XTableView_setRowHidden(tv, 1, false);
+    XQ_CHECK(!XTableView_isRowHidden(tv, 1));
+
+    /* ③ 裸配置扩展保留：表头段数 0（未挂模型）时先收自管表。 */
+    XQ_EQ_I64(XHeaderView_count(XTableView_verticalHeader(bare)), 0);
+    XTableView_setRowHidden(bare, 2, true);
+    XQ_CHECK(XTableView_isRowHidden(bare, 2));
+
+    /* ④ 裸视图挂模型扩段 ⇒ 维度同步把存量旗标补推表头段（旧行为：表头
+     *    段隐藏态不置位——本断言杀死旧行为）。 */
+    {
+        XAbstractItemModel* m4 = XAbstractItemModel_create();
+        XHeaderView* bvh;
+        XQ_REQUIRE(m4 != NULL);
+        XAbstractItemModel_setDimension(m4, 4, 2);
+        XAbstractItemView_setModel_base(&bare->m_base, m4);
+        bvh = XTableView_verticalHeader(bare);
+        XQ_REQUIRE(bvh != NULL);
+        XQ_EQ_I64(XHeaderView_count(bvh), 4);
+        /* 行/列数变化生效入口（虚入口内先跑维度同步），再读表头段。 */
+        (void)XAbstractItemView_indexAt_base(&bare->m_base, 5, 5, &row, &col);
+        XQ_CHECK_MSG(XHeaderView_isSectionHidden(bvh, 2),
+                     "裸配置旗标应在扩段同步时补推表头段");
+        XQ_CHECK(XTableView_isRowHidden(bare, 2));
+        XClassDelete((XClass*)m4);
+    }
+
+    XClassDelete((XClass*)bare);
+    XClassDelete((XClass*)tv);
+    XClassDelete((XClass*)m);
+}
+
+/* ==================== [TABLESPAN 2026-12-10] setColumnHidden 边界钳制 ==================== */
+
+/**
+ * @brief setColumnHidden 的越段钳制与裸配置旗标的维度同步补推。
+ * @details Qt 依据：QTableView::setColumnHidden（qtableview.cpp:2705-2711）
+ *          `if (column < 0 || column >= d->horizontalHeader->count())
+ *          return;`——与行侧（:2680-2686）同构，表头段数以外的列号直接
+ *          拒绝。旧行为：越段 column 照写自管状态表并立即
+ *          isColumnHidden==true，模型日后扩列时静默生效、表头段隐藏态
+ *          不置位（两条读取入口打架）。裸配置（表头段数 0）保留本库
+ *          扩展：先收自管表，扩列后由维度同步把存量旗标补推
+ *          setSectionHidden（xtv_syncHiddenTables 已覆盖列侧）。
+ */
+XQ_TEST(XTableView, setColumnHiddenClampsToHeaderCount)
+{
+    XTableView* tv = XTableView_create(NULL, 0);
+    XAbstractItemModel* m = XAbstractItemModel_create();
+    XTableView* bare = XTableView_create(NULL, 0);
+    XHeaderView* hh;
+    int row = -9;
+    int col = -9;
+    XQ_REQUIRE(tv != NULL && m != NULL && bare != NULL);
+    XAbstractItemModel_setDimension(m, 2, 3);
+    XAbstractItemView_setModel_base(&tv->m_base, m);
+    hh = XTableView_horizontalHeader(tv);
+    XQ_REQUIRE(hh != NULL);
+    XQ_EQ_I64(XHeaderView_count(hh), 3);
+
+    /* ① 越段拒绝（旧行为：isColumnHidden(5) 立即真——本断言杀死旧行为）。 */
+    XTableView_setColumnHidden(tv, 5, true);
+    XQ_CHECK(!XTableView_isColumnHidden(tv, 5));
+    XQ_CHECK(!XHeaderView_isSectionHidden(hh, 5));
+
+    /* ② 段内照常生效（状态表与表头段同写），越段请求不扰动既有状态。 */
+    XTableView_setColumnHidden(tv, 1, true);
+    XQ_CHECK(XTableView_isColumnHidden(tv, 1));
+    XQ_CHECK(XHeaderView_isSectionHidden(hh, 1));
+    XQ_EQ_I64(XTableView_columnWidth(tv, 1), 0);
+    XTableView_setColumnHidden(tv, 5, true);
+    XQ_CHECK(XTableView_isColumnHidden(tv, 1));
+    XQ_CHECK(XHeaderView_isSectionHidden(hh, 1));
+    XTableView_setColumnHidden(tv, 1, false);
+    XQ_CHECK(!XTableView_isColumnHidden(tv, 1));
+
+    /* ③ 裸配置扩展保留：表头段数 0（未挂模型）时先收自管表。 */
+    XQ_EQ_I64(XHeaderView_count(XTableView_horizontalHeader(bare)), 0);
+    XTableView_setColumnHidden(bare, 2, true);
+    XQ_CHECK(XTableView_isColumnHidden(bare, 2));
+
+    /* ④ 裸视图挂模型扩段 ⇒ 维度同步把存量旗标补推表头段（旧行为：表头
+     *    段隐藏态不置位——本断言杀死旧行为）。 */
+    {
+        XAbstractItemModel* m4 = XAbstractItemModel_create();
+        XHeaderView* bhh;
+        XQ_REQUIRE(m4 != NULL);
+        XAbstractItemModel_setDimension(m4, 2, 4);
+        XAbstractItemView_setModel_base(&bare->m_base, m4);
+        bhh = XTableView_horizontalHeader(bare);
+        XQ_REQUIRE(bhh != NULL);
+        XQ_EQ_I64(XHeaderView_count(bhh), 4);
+        /* 行/列数变化生效入口（虚入口内先跑维度同步），再读表头段。 */
+        (void)XAbstractItemView_indexAt_base(&bare->m_base, 5, 5, &row, &col);
+        XQ_CHECK_MSG(XHeaderView_isSectionHidden(bhh, 2),
+                     "裸配置列旗标应在扩段同步时补推表头段");
+        XQ_CHECK(XTableView_isColumnHidden(bare, 2));
+        XClassDelete((XClass*)m4);
+    }
+
+    XClassDelete((XClass*)bare);
+    XClassDelete((XClass*)tv);
+    XClassDelete((XClass*)m);
+}
+
+/* ==================== [TABLESPAN 2026-12-10] setSpan 的 0 跨度与相交闸 ==================== */
+
+/**
+ * @brief setSpan 拒 0 跨度、拒任意区域相交，同原点替换/移除不受影响。
+ * @details Qt 依据：公开入口只拦负值（qtableview.cpp:3429-3432），0 落
+ *          私有闸 QTableViewPrivate::setSpan 的 `rowSpan <= 0 ||
+ *          columnSpan <= 0`（qtableview.cpp:706-711）⇒ 净语义 = 0/负全
+ *          拒；重叠判据 = spanAt(原点) 覆盖命中且非同原点即拒
+ *          （qtableview.cpp:713-718 "span cannot overlap"），同原点则
+ *          原地替换（:719-726）；未命中既有区间的 1×1 跨度同样不入库
+ *          （qtableview.cpp:727-730 "single cell span won't be added"）
+ *          ⇒ 「只行相交」的探针必须用非 1×1 跨度。旧行为：0 跨度入库成
+ *          不覆盖任何格的垃圾条目、相交只查同原点（交叉重叠静默共存）。
+ */
+XQ_TEST(XTableView, setSpanRejectsZeroAndOverlap)
+{
+    XTableView* tv = XTableView_create(NULL, 0);
+    XAbstractItemModel* m = XAbstractItemModel_create();
+    XQ_REQUIRE(tv != NULL && m != NULL);
+    XAbstractItemModel_setDimension(m, 4, 4);
+    XAbstractItemView_setModel_base(&tv->m_base, m);
+
+    /* ① 0/负跨度拒绝：不入库（旧行为 m_spanCount 会 +1——本断言杀死
+     *    旧行为），查询仍报 1。 */
+    XTableView_setSpan(tv, 0, 0, 0, 2);
+    XQ_EQ_I64(tv->m_spanCount, 0);
+    XQ_EQ_I64(XTableView_rowSpan(tv, 0, 0), 1);
+    XTableView_setSpan(tv, 0, 0, 2, 0);
+    XQ_EQ_I64(tv->m_spanCount, 0);
+    XTableView_setSpan(tv, 0, 0, -1, 2);
+    XQ_EQ_I64(tv->m_spanCount, 0);
+
+    /* ② 正常区间入库 + 被覆盖格查询同源。 */
+    XTableView_setSpan(tv, 0, 0, 2, 2);
+    XQ_EQ_I64(tv->m_spanCount, 1);
+    XQ_EQ_I64(XTableView_rowSpan(tv, 1, 1), 2);
+    XQ_EQ_I64(XTableView_columnSpan(tv, 1, 1), 2);
+
+    /* ③ 任意相交拒绝（旧行为静默共存入库——count/原区间两断言杀死）。 */
+    XTableView_setSpan(tv, 1, 1, 2, 2); /* 与 (0,0,2,2) 相交 */
+    XQ_EQ_I64(tv->m_spanCount, 1);
+    XQ_EQ_I64(XTableView_rowSpan(tv, 1, 1), 2); /* 原区间未被改写 */
+    /* 行相交但列不相交 ⇒ 矩形不相交 ⇒ 照常入库。探针用 2×1 而非 1×1：
+     * 未命中既有区间的 1×1 单格跨度 Qt 不入库（:727-730）。 */
+    XTableView_setSpan(tv, 0, 3, 2, 1); /* 行 0 ∈ [0,2)，列 3 ∉ [0,2) */
+    XQ_EQ_I64(tv->m_spanCount, 2);
+    XQ_EQ_I64(XTableView_rowSpan(tv, 1, 3), 2); /* 新区间确实覆盖 (1,3) */
+    XTableView_setSpan(tv, 3, 0, 1, 3); /* 行 3 ∉ [0,2) ⇒ 不相交 */
+    XQ_EQ_I64(tv->m_spanCount, 3);
+    XQ_EQ_I64(XTableView_columnSpan(tv, 3, 2), 3);
+    /* 未覆盖单格 1×1 = 空操作（Qt :727-730），不得撑大区间表。 */
+    XTableView_setSpan(tv, 2, 3, 1, 1);
+    XQ_EQ_I64(tv->m_spanCount, 3);
+
+    /* ④ 同原点替换/移除不受相交闸影响（Qt :719-726 同口径）。 */
+    XTableView_setSpan(tv, 0, 0, 3, 3);
+    XQ_EQ_I64(tv->m_spanCount, 3);
+    XQ_EQ_I64(XTableView_rowSpan(tv, 0, 0), 3);
+    XTableView_setSpan(tv, 0, 0, 1, 1);
+    XQ_EQ_I64(tv->m_spanCount, 2); /* 移除 (0,0) */
+    XQ_EQ_I64(XTableView_rowSpan(tv, 0, 0), 1);
+
+    XTableView_clearSpans(tv);
+    XQ_EQ_I64(tv->m_spanCount, 0);
+    XClassDelete((XClass*)tv);
+    XClassDelete((XClass*)m);
+}
+
+/* ==================== [TABLESPAN 2026-12-10] rowHeight 负行号返 0 ==================== */
+
+/**
+ * @brief rowHeight(row<0) 必须返 0（Qt sectionSize 越界段恒 0）。
+ * @details Qt 依据：QTableView::rowHeight = verticalHeader->sectionSize
+ *          （qtableview.cpp:2611-2615），sectionSize 对
+ *          `logicalIndex < 0 || logicalIndex >= count()` 恒返 0
+ *          （qheaderview.cpp:604-606）。旧行为负行号回落缺省高 24
+ *          （本断言杀死旧行为）。
+ * @note    未覆写行的回落口径（[TABLEVIEW2 2026-12-10] 本库已按 Qt 翻回
+ *          恒返回段缺省尺寸，查询路径不测内容；显式 resize 才写覆写，
+ *          锁在 XTableViewWrapAlignTest）不在本用例射程内。
+ */
+XQ_TEST(XTableView, rowHeightNegativeReturnsZero)
+{
+    XTableView* tv = XTableView_create(NULL, 0);
+    XAbstractItemModel* m = XAbstractItemModel_create();
+    XQ_REQUIRE(tv != NULL && m != NULL);
+    XAbstractItemModel_setDimension(m, 2, 2);
+    XAbstractItemView_setModel_base(&tv->m_base, m);
+    XQ_EQ_I64(XTableView_rowHeight(tv, -1), 0);
+    XQ_EQ_I64(XTableView_rowHeight(tv, -7), 0);
+    XQ_EQ_I64(XTableView_rowHeight(tv, 0), 24); /* 有效行不受影响 */
+    XClassDelete((XClass*)tv);
+    XClassDelete((XClass*)m);
+}
+
+/* ==================== [§sort 置换迁移 2026-12-10] sortByColumn 选区跟随 ==================== */
+
+/**
+ * @brief 视图入口 sortByColumn 排模型后，视图选择模型的选区与当前项
+ *        随置换迁移、迁移静默。
+ * @details Qt 依据：QTableView::sortByColumn 尾段 model->sort(column,
+ *          order)（qtableview.cpp:3375-3385）⇒ QStandardItemModel
+ *          sortChildren 经 changePersistentIndexList 迁移持久索引
+ *          （qstandarditemmodel.cpp:2002-2016/:347），选择模型在
+ *          layoutChanged(VerticalSortHint) 重建且不发 selectionChanged
+ *          （qitemselectionmodel.cpp:1003-1058）。旧代码（无接线）下
+ *          本用例红：选区/当前项停旧行号。模型级置换通道的直锁在
+ *          XItemSelectionModelAlignTest.selectionFollowsStandardItemSort。
+ */
+XQ_TEST(XTableView, sortByColumnSelectionFollowsSort)
+{
+    XTableView* tv = XTableView_create(NULL, 0);
+    XAbstractItemModel* m = (XAbstractItemModel*)XStandardItemModel_create();
+    XHeaderView* hh;
+    XItemSelectionModel* sm;
+    int row = -1;
+    int col = -1;
+    XQ_REQUIRE(tv != NULL && m != NULL);
+    XAbstractItemModel_setDimension(m, 3, 2);
+    XAbstractItemModel_setData_2(m, 0, 0, "c");
+    XAbstractItemModel_setData_2(m, 1, 0, "a");
+    XAbstractItemModel_setData_2(m, 2, 0, "b");
+    XAbstractItemView_setModel_base(&tv->m_base, m);
+    hh = XTableView_horizontalHeader(tv);
+    sm = XAbstractItemView_selectionModel(&tv->m_base);
+    XQ_REQUIRE(hh != NULL && sm != NULL);
+
+    /* 整行 1（"a"）选中 + 当前 (1,1)。 */
+    XTableView_selectRow(tv, 1);
+    XQ_EQ_I64(XItemSelectionModel_selectedCount(sm), 2);
+    XItemSelectionModel_setCurrentIndex(
+        sm, 1, 1, XItemSelectionModelSelectionFlag_NoUpdate);
+
+    /* sortByColumn 升序：a(1)->0；选区与当前项随条目迁到行 0。 */
+    XTableView_sortByColumn(tv, 0, 0);
+    XQ_EQ_I64(XHeaderView_sortIndicatorSection(hh), 0);
+    XQ_EQ_STR(XAbstractItemModel_data_2(m, 0, 0), "a");
+    XQ_CHECK_MSG(XItemSelectionModel_isSelected(sm, 0, 0) &&
+                     XItemSelectionModel_isSelected(sm, 0, 1),
+                 "sortByColumn 后选区必须随置换迁到新行（Qt 持久索引语义）");
+    XQ_CHECK_MSG(!XItemSelectionModel_isSelected(sm, 1, 0),
+                 "旧行号不得残留选中");
+    XQ_EQ_I64(XItemSelectionModel_selectedCount(sm), 2);
+    XQ_CHECK(XItemSelectionModel_currentIndex(sm, &row, &col));
+    XQ_EQ_I64(row, 0);
+    XQ_EQ_I64(col, 1);
+
+    XClassDelete((XClass*)tv);
+    XClassDelete((XClass*)m);
 }
 
 /* ==================== 命中/几何（rowAt/columnAt/visualRect/indexAt） ==================== */
@@ -553,6 +855,98 @@ XQ_TEST(XTableView, spanMigration)
 
     XClassDelete((XClass*)tv);
     XClassDelete((XClass*)m);
+}
+
+/* ==================== [TABLESPAN 2026-12-10] span 随模型增删迁移（端到端） ==================== */
+
+/**
+ * @brief 模型插删行列（后置信号）端到端驱动 span 表迁移；换模型断旧接线。
+ * @details Qt 依据：QTableView::setModel（qtableview.cpp:1259-1289）断旧
+ *          模型连接、给新模型接 rowsInserted/columnsInserted/rowsRemoved/
+ *          columnsRemoved 四条**后置**信号（:1272-1281，非 aboutTo 前置）
+ *          → QTableViewPrivate::updateSpanInsertedRows/…/updateSpanRemoved
+ *          Columns（:978-1012）→ QSpanCollection::updateInsertedRows（:185）
+ *          /updateRemovedRows（:310）平移/收缩。旧行为：裸视图 span 表
+ *          只在 setSpan/clearSpans/XTableWidget 内部插删时维护——模型
+ *          插删后合并格错位、删行残留失效坐标（本用例各断言均杀死旧行为）。
+ */
+XQ_TEST(XTableView, spanFollowsModelInsertRemove)
+{
+    XTableView* tv = XTableView_create(NULL, 0);
+    XAbstractItemModel* m1 = XAbstractItemModel_create();
+    XAbstractItemModel* m2 = XAbstractItemModel_create();
+    XQ_REQUIRE(tv != NULL && m1 != NULL && m2 != NULL);
+    XAbstractItemModel_setDimension(m1, 4, 3);
+    XAbstractItemView_setModel_base(&tv->m_base, m1);
+
+    /* 前置：区间原点 (1,1) 跨 2×2（行 1..2 / 列 1..2）。 */
+    XTableView_setSpan(tv, 1, 1, 2, 2);
+    XQ_EQ_I64(XTableView_rowSpan(tv, 1, 1), 2);
+
+    /* ① 模型插行（rowsInserted 后置）→ 行轴整体平移。旧实现 span 表不动
+     *    ⇒ rowSpan(1,1) 仍 2、rowSpan(2,1) 仍 1（前两条断言杀死旧行为）。 */
+    XQ_REQUIRE(XAbstractItemModel_insertRows(m1, 0, 1));
+    XQ_EQ_I64(XTableView_rowSpan(tv, 1, 1), 1);    /* 旧原点清空 */
+    XQ_EQ_I64(XTableView_rowSpan(tv, 2, 1), 2);    /* 平移到行 2..3 */
+    XQ_EQ_I64(XTableView_columnSpan(tv, 2, 1), 2); /* 列轴不受行插入影响 */
+
+    /* ② 插在区间内部（底边 >= 插入位）⇒ 底边推进，区间 2..3 拉长为 2..5。 */
+    XQ_REQUIRE(XAbstractItemModel_insertRows(m1, 3, 2));
+    XQ_EQ_I64(XTableView_rowSpan(tv, 2, 1), 4);
+
+    /* ③ 删行（rowsRemoved 后置）→ 区间收缩：2..5 删行 4..5 ⇒ 2..3。 */
+    XQ_REQUIRE(XAbstractItemModel_removeRows(m1, 4, 2));
+    XQ_EQ_I64(XTableView_rowSpan(tv, 2, 1), 2);
+
+    /* ④ 列轴对称：插列 0 ⇒ 列 1..2 → 2..3；删列 2 ⇒ 收缩为列 2..2
+     *    （行轴仍 2 跨、非 1×1 ⇒ 区间存活）。 */
+    XQ_REQUIRE(XAbstractItemModel_insertColumns(m1, 0, 1));
+    XQ_EQ_I64(XTableView_columnSpan(tv, 2, 2), 2);
+    XQ_REQUIRE(XAbstractItemModel_removeColumns(m1, 2, 1));
+    XQ_EQ_I64(XTableView_columnSpan(tv, 2, 2), 1);
+    XQ_EQ_I64(XTableView_rowSpan(tv, 2, 2), 2);
+
+    /* ⑤ 换模型 ⇒ 旧模型接线必须断开：再对 m1 插行不得再动 span 表
+     *    （残留接线旧行为：区间被再次平移到行 3..4——本断言杀死）。 */
+    XAbstractItemModel_setDimension(m2, 4, 3);
+    XAbstractItemView_setModel_base(&tv->m_base, m2);
+    XQ_REQUIRE(XAbstractItemModel_insertRows(m1, 0, 1));
+    XQ_EQ_I64(XTableView_rowSpan(tv, 2, 2), 2); /* 未动（行 2..3） */
+    /* (3,2) 是存活区间的**被覆盖格**：rowSpan 按包含查询回报同一区间高
+     * （xtv_spanFind 原点/覆盖格均命中，对标 Qt spanAt；与本用例 ⑦ 的
+     * rowSpan(4,1)==2 同一语义）——若区间真被残留接线平移到行 3..4，
+     * 上一条 rowSpan(2,2) 已变 1（杀死点在那里）。 */
+    XQ_EQ_I64(XTableView_rowSpan(tv, 3, 2), 2);
+
+    /* ⑥ 新模型接线生效：对 m2 插行 ⇒ 区间平移到行 3..4。 */
+    XQ_REQUIRE(XAbstractItemModel_insertRows(m2, 0, 1));
+    XQ_EQ_I64(XTableView_rowSpan(tv, 3, 2), 2);
+    XQ_EQ_I64(XTableView_rowSpan(tv, 2, 2), 1);
+
+    /* ⑦ [双路维护闸] 派生宿主（XTableWidget）在自己插删入口已直接迁移
+     *    span（P0-32，XTableWidget.c:2630/2659/2691/2736），信号路只挂
+     *    裸视图——若误挂宿主，setDimension 发射的 rowsInserted(末位区间)
+     *    会把覆盖末行的区间底边再推一格（双重平移，本断言杀死）。 */
+    {
+        XTableWidget* tw =
+            XTableWidget_create_ex(XCLASS_DEFAULT_MEMORY_TYPE, NULL, 0);
+        XQ_REQUIRE(tw != NULL);
+        XTableWidget_setRowCount(tw, 4);
+        XTableWidget_setColumnCount(tw, 3);
+        XTableView_setSpan(&tw->m_base, 2, 1, 2, 1); /* 行 2..3（含末行） */
+        XTableWidget_insertRow(tw, 0);
+        /* 仅宿主直接迁移一次 → 行 3..4；双重平移会变行 3..5（跨度 3）。 */
+        XQ_EQ_I64(XTableView_rowSpan(&tw->m_base, 3, 1), 2);
+        XQ_EQ_I64(XTableView_rowSpan(&tw->m_base, 4, 1), 2);
+        XQ_EQ_I64(XTableView_rowSpan(&tw->m_base, 5, 1), 1);
+        XTableWidget_removeRow(tw, 0);
+        XQ_EQ_I64(XTableView_rowSpan(&tw->m_base, 2, 1), 2);
+        XClassDelete((XClass*)tw);
+    }
+
+    XClassDelete((XClass*)tv);
+    XClassDelete((XClass*)m1);
+    XClassDelete((XClass*)m2);
 }
 
 /* ==================== 排序（P0-33 / P0-73） ==================== */
@@ -1227,6 +1621,84 @@ XQ_TEST(XTableView, resizeColumnIncludesHeaderText)
     XQ_CHECK_MSG(XTableView_columnWidth(tv, 1) < headerHint,
                  "短表头列宽(%d) 应远小于长表头列(%d) 的 hint(%d)",
                  XTableView_columnWidth(tv, 1), headerHint, headerHint);
+
+    XClassDelete((XClass*)tv);
+    XClassDelete((XClass*)model);
+}
+
+/* ==================== [TABLESPAN 2026-12-10] 表头手柄双击 → resize*ToContents ==================== */
+
+/**
+ * @brief sectionHandleDoubleClicked 必须落到 resize*ToContents（双侧接线）。
+ * @details Qt 依据：setHorizontalHeader 的 horHeaderConnections 里
+ *          `sectionHandleDoubleClicked → QTableView::resizeColumnToContents`
+ *          （qtableview.cpp:1392-1393），setVerticalHeader 的
+ *          verHeaderConnections 里 `sectionHandleDoubleClicked →
+ *          resizeRowToContents`（:1434-1435）——双击分隔手柄即按内容
+ *          自适应该列/该行。旧行为：信号有发射源（XHeaderView.c:980）
+ *          但视图无消费端，双击无效果（各断言均杀死旧行为）。
+ * @note 解挂侧：setHorizontalHeader(NULL) 后旧表头再发信号不得驱动视图
+ *       （Qt horHeaderConnections 整体 disconnect，qtableview.cpp:1369-1371；
+ *       传 NULL 解挂是本库扩展、登记为有意分歧，见 XTableView.h）。
+ */
+XQ_TEST(XTableView, headerHandleDoubleClickResizesToContents)
+{
+    XTableView* tv = XTableView_create(NULL, 0);
+    XAbstractItemModel* model = XAbstractItemModel_create();
+    XHeaderView* hh;
+    XHeaderView* vh;
+    XFont font;
+    int textW;
+    int w0;
+    XQ_REQUIRE(tv != NULL && model != NULL);
+    XWidget_resize((XWidget*)tv, 480, 240);
+    XAbstractItemModel_setDimension(model, 2, 2);
+    XAbstractItemModel_setData_2(model, 0, 0, "AAAAAAAAAAAAAAAAAAAA");
+    XAbstractItemModel_setData_2(model, 1, 0, "BBBBBBBBBBBBBBBBBBBB");
+    XAbstractItemView_setModel_base(&tv->m_base, model);
+    hh = XTableView_horizontalHeader(tv);
+    vh = XTableView_verticalHeader(tv);
+    XQ_REQUIRE(hh != NULL && vh != NULL);
+
+    /* ① 水平：压窄列 0 后双击列 0 手柄 ⇒ resizeColumnToContents。
+     *    旧行为无消费端 ⇒ 列宽保持压窄值（本断言杀死旧行为）。 */
+    XTableView_setColumnWidth(tv, 0, 40);
+    w0 = XTableView_columnWidth(tv, 0); /* resizeSection 钳制后的实宽 */
+    font = XWidget_font((const XWidget*)tv);
+    textW = XPainter_textWidth(&font, "AAAAAAAAAAAAAAAAAAAA");
+    XClassDeinit((XClass*)&font);
+    XQ_REQUIRE(textW + 8 > w0); /* 内容宽必须大于压窄列，否则失去区分力 */
+    XHeaderView_sectionHandleDoubleClicked_signal(hh, 0);
+    XQ_CHECK_MSG(XTableView_columnWidth(tv, 0) >= textW,
+                 "双击列 0 手柄后列宽(%d) 应 >= 单元格文本宽(%d)",
+                 XTableView_columnWidth(tv, 0), textW);
+
+    /* ② 垂直：窄列 + 长文本（wordWrap 缺省 true）；双击行 0 手柄 ⇒
+     *    resizeRowToContents。
+     *    [TABLEVIEW2 2026-12-10 前提订正] rowHeight 查询路径现恒返回段
+     *    缺省高（Qt qtableview.cpp:2611-2615），换行文本被裁剪、不自动
+     *    长高；未覆写行直接读 h0 恒为 24。先压一档手工行高（setRowHeight
+     *    写覆写表；24 经 resizeSection 钳到表头最小段宽，读回 h0 为实值），
+     *    双击后 resizeRowToContents 必须把手工覆写顶回换行内容高（与表头
+     *    sectionSizeHint 取最大、恒写覆写）——信号无消费端（旧行为）时
+     *    覆写原值不动，断言照红。 */
+    XTableView_setColumnWidth(tv, 0, 60);
+    {
+        int h0;
+        XTableView_setRowHeight(tv, 0, 24);
+        h0 = XTableView_rowHeight(tv, 0);
+        XHeaderView_sectionHandleDoubleClicked_signal(vh, 0);
+        XQ_CHECK_MSG(XTableView_rowHeight(tv, 0) > h0,
+                     "双击行 0 手柄后行高(%d) 应大于压窄前(%d)",
+                     XTableView_rowHeight(tv, 0), h0);
+    }
+
+    /* ③ 解挂后旧表头再发信号 ⇒ 不再驱动视图（断开侧锁）。 */
+    XTableView_setHorizontalHeader(tv, NULL);
+    XTableView_setColumnWidth(tv, 0, 40);
+    w0 = XTableView_columnWidth(tv, 0);
+    XHeaderView_sectionHandleDoubleClicked_signal(hh, 0);
+    XQ_EQ_I64(XTableView_columnWidth(tv, 0), w0);
 
     XClassDelete((XClass*)tv);
     XClassDelete((XClass*)model);
@@ -2132,15 +2604,28 @@ static XQCurrentProbeView* XQCurrentProbeView_create(void)
  *             （编辑中的上一格被提交并关闭，qabstractitemview.cpp:
  *             3822-3828）；④ 双表头仍绑定视图同一选择模型（高亮数据源）。
  */
-/* 〔2026-12-08 泄漏归因〕过滤档（--filter=XTableView 或单跑本用例）下首遍
-   +7.79MB 是字体子系统**首次触达**的进程级懒初始化，不是本用例泄漏：
-   setModel→表头 sectionSizeFromContents→XPainter_textHeight 与
-   edit→编辑器文本布局→XPainter_textWidthRange 各经 XFontFt_ensureFamily
+/* 〔2026-12-08 泄漏归因 / 2026-12-10 根修〕过滤档（--filter=XTableView
+   或单跑本用例）下首遍 +7.79MB 是字体子系统**首次触达**的进程级懒初始化，
+   不是本用例泄漏：setModel→表头 sectionSizeFromContents→XPainter_textHeight
+   与 edit→编辑器文本布局→XPainter_textWidthRange 各经 XFontFt_ensureFamily
    首读 XFontOutlineCommon-Bold.otf(3602376B)/XFontOutlineCommon.otf(3511584B)
-   进进程期字族缓存（XFontFt.c:778 m_blob 注释明记「进程期持有」）；
-   实测复核遍 +2656B、第 3~5 遍 +0；全量档与 --filter=iew 下该首读由
-   更早的 XAbstractItemView.derivedOverridesVirtualSlots /
-   derivedViewsKeepOwnKeyPaths 以 [INIT] 承担，本用例 [OK] 0 增长。 */
+   进进程期字族缓存（XFontFt.c 家族槽节注释明记「进程期持有」）。全量档与
+   --filter=iew 下该首读由更早的 XAbstractItemView.derivedOverridesVirtualSlots /
+   derivedViewsKeepOwnKeyPaths 以 [INIT] 承担，本用例 [OK] 0 增长。
+   〔2026-12-10 复核遍 +2656B 根修〕2026-12-08 记录的「复核遍 +2656B、
+   第 3~5 遍 +0」已随根修消失（复核遍 +0，判 [INIT]）：+2656B 是 Bold
+   家族槽 face 的**首次字形装载**残留在 face 上的 FT 常驻 scratch
+   （CFF 解释器实例 CF2_FontRec 656B + FT_GlyphLoader 点阵扩容 640/1280B，
+   FreeType 契约「CF2 data is saved here across glyphs」，随 face 进程期
+   持有，与 XFontFt.c 临时态节注「已知例外：TTF bytecode 上下文随 face
+   常驻」同类——CFF 亦有此例外）。它原先落在**复核遍**的根因是
+   XFont_face 的 FT 分支：fileInfo 经 ensureFamilyWeighted 开出
+   「XFontOutlineCommon-Bold」变体槽后，XFontFt_fileFace 仍按**基础家族
+   名**精确查槽 ⇒ 首遍返回 NULL ⇒ painterBitmapFontBuild 拿全 0 度量表
+   且 Bold face 首装被推迟到复核遍。根修＝XFontFt_fileFace 补与
+   ensureFamilyWeighted 同序的变体名探测（只查不装载，XFontFt.c
+   XFontFt_findFamilyWeighted），首遍即解析到 Bold 槽 face，首装残留在
+   首遍一次付清，复核遍归零。 */
 XQ_TEST(XTableView, currentChangedOverrideRegistered)
 {
     XQCurrentProbeView* v = XQCurrentProbeView_create();

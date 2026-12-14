@@ -450,11 +450,13 @@ void XAction_detachGroupQuiet(XAction* self)
     /* P0-38：组析构同步清反选守卫缓存（脱离组后守卫条件不再成立）。 */
     self->m_groupExclusive = false;
     self->m_groupChecked = false;
-    /* 直接重算而非走 xaction_updateEnabled：组析构路径不得发射信号
-     * （外部槽可能重入组操作，令析构方的成员表迭代失效）。 */
-    self->m_enabled = self->m_visible &&
-                      (!self->m_explicitEnabled ||
-                       self->m_explicitEnabledValue);
+    /* 对标 Qt 6.8 `QActionGroup::~QActionGroup() = default`
+     * （gui/kernel/qactiongroup.cpp:114）：析构只由成员的
+     * QPointer<QActionGroup>（qaction_p.h:55）自动清回指，**不重算成员
+     * 启用态**——组禁用期间被组强制禁用的成员，在组析构后仍保持禁用。
+     * 旧实现在此按「无组」重算 enabled=true（静默、无信号），属 XGui
+     * 扩展；按 API 全量对齐口径撤销。此处不发任何信号（组析构期外部槽
+     * 可能重入组操作，令析构方的成员表迭代失效）。 */
 }
 
 bool XAction_isVisible(const XAction* self)
@@ -578,6 +580,41 @@ void XAction_setData_move(XAction* self, XVariant* data)
         XClassDelete(self->m_data);
     self->m_data = data;        /* 接管调用者指针所有权（_move 语义） */
     xaction_sendChanged(self);
+}
+
+/* ==================== 关联控件计数 ==================== */
+
+/*
+ * 对标 Qt QActionPrivate::associatedObjects 的**计数**形态：Qt 由
+ * QWidget::insertAction/removeAction 调 addAssociatedWidget /
+ * removeAssociatedWidget 维护对象列表，QMenu::clear 只消费
+ * `associatedObjects.isEmpty()`（qmenu.cpp:2216-2225）。XAction 在 XCore，
+ * 不保存 XGui 控件指针，故只记录非空/数量，删除判据由 XMenu_clear 使用。
+ *
+ * 该计数是**外部登记**而非动作值域：XClassCopy/XClassMove 不复制/转移它
+ * （副本或移动目标是否被某个控件展示，由该控件自己的动作列表决定；
+ * 动作对象身份改变不会迁移外部登记）。新建对象由 XAction_init 的 memset
+ * 清零。
+ */
+void XAction_addAssociatedObject(XAction* self)
+{
+    if (!self)
+        return;
+    if (self->m_associatedObjectCount != UINT32_MAX)
+        ++self->m_associatedObjectCount;
+}
+
+void XAction_removeAssociatedObject(XAction* self)
+{
+    if (!self)
+        return;
+    if (self->m_associatedObjectCount > 0)
+        --self->m_associatedObjectCount;
+}
+
+uint32_t XAction_associatedObjectCount(const XAction* self)
+{
+    return self ? self->m_associatedObjectCount : 0;
 }
 
 /* ==================== 菜单关联 ==================== */
@@ -967,7 +1004,7 @@ void XAction_init(XAction* self)
 {
     if (!self)
         return;
-    memset(self, 0, sizeof(XAction));
+    XMemset(self, 0, sizeof(XAction));
     XObject_init(&self->m_class);
     XClassSetVtable(self, XAction);
     /* 字体值成员：memset 已清指针，XFont_init 重建缺省家族串/度量默认值
@@ -1015,7 +1052,7 @@ XAction* XAction_create_ex(XMemoryType memory, XObject* parent,
 
     if (!self)
         return NULL;
-    memset(self, 0, sizeof(XAction));
+    XMemset(self, 0, sizeof(XAction));
     XAction_init_2(self, parent, utf8Text);
     Set_Class_Memory(self, memory);
     Set_Class_IsHeap(self, true);

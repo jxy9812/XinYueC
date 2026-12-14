@@ -58,7 +58,7 @@ typedef struct XProcessDetachedMessage {
 static XFd xpp_open_file(const XString* path, int mode, int* error)
 {
     XDeviceOpenOptions options;
-    memset(&options, 0, sizeof(options));
+    XMemset(&options, 0, sizeof(options));
     options.m_openMode = mode;
     options.m_target = path;
     return XDevice_open(XDeviceType_File, &options, error);
@@ -164,7 +164,7 @@ static int xpp_open_redirect(const XString* path, bool write, bool append)
         XVariant nativeHandle;
         int raw = -1;
         int duplicate;
-        memset(&nativeHandle, 0, sizeof(nativeHandle));
+        XMemset(&nativeHandle, 0, sizeof(nativeHandle));
         /* 净态 init：装上 vtable，收尾 setValue_null 的 XClassDeinit 才能走
            虚表释放 Ptr 载荷（XTcpServer_socketDescriptor 同款双保险）。 */
         XVariant_init(&nativeHandle, NULL, 0, XVariantType_NULL);
@@ -389,10 +389,10 @@ static void xpp_exec_search(const char* program, char* const* argv, char* const*
         if (directoryLength + 1 + programLength < sizeof(candidate)) {
             if (end && end == begin) candidate[0] = '.';
             else if (!end && begin[0] == '\0') candidate[0] = '.';
-            else memcpy(candidate, begin, directoryLength);
+            else XMemcpy(candidate, begin, directoryLength);
             if (begin[0] == '\0') candidate[0] = '.';
             candidate[directoryLength] = '/';
-            memcpy(candidate + directoryLength + 1, program, programLength + 1);
+            XMemcpy(candidate + directoryLength + 1, program, programLength + 1);
             execve(candidate, argv, envp);
             if (errno != ENOENT && errno != ENOTDIR) savedError = errno;
         } else {

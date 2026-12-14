@@ -246,7 +246,7 @@ static bool append_namespace_binding(XXmlStreamWriter* self, const char* prefix,
         XmlWriterNamespaceBinding* bindings = (XmlWriterNamespaceBinding*)XRealloc_System(
             self->m_namespaceBindings, (size_t)capacity * sizeof(XmlWriterNamespaceBinding));
         if (!bindings) return false;
-        memset(bindings + self->m_namespaceBindingCapacity, 0,
+        XMemset(bindings + self->m_namespaceBindingCapacity, 0,
                (size_t)(capacity - self->m_namespaceBindingCapacity) * sizeof(XmlWriterNamespaceBinding));
         self->m_namespaceBindings = bindings;
         self->m_namespaceBindingCapacity = capacity;
@@ -312,7 +312,7 @@ static bool push_element_state(XXmlStreamWriter* self, const char* qualifiedName
         XString** stack = (XString**)XRealloc_System(
             self->m_elementNameStack, (size_t)capacity * sizeof(XString*));
         if (!stack) return false;
-        memset(stack + self->m_elementNameStackCapacity, 0,
+        XMemset(stack + self->m_elementNameStackCapacity, 0,
                (size_t)(capacity - self->m_elementNameStackCapacity) * sizeof(XString*));
         self->m_elementNameStack = stack;
         self->m_elementNameStackCapacity = capacity;
@@ -472,7 +472,7 @@ static void VXXmlStreamWriter_copy(XXmlStreamWriter* obj, const XXmlStreamWriter
         XmlWriterNamespaceBinding* bindings = (XmlWriterNamespaceBinding*)XMalloc_System(
             (size_t)src->m_namespaceBindingCapacity * sizeof(XmlWriterNamespaceBinding));
         if (bindings) {
-            memset(bindings, 0, (size_t)src->m_namespaceBindingCapacity * sizeof(XmlWriterNamespaceBinding));
+            XMemset(bindings, 0, (size_t)src->m_namespaceBindingCapacity * sizeof(XmlWriterNamespaceBinding));
             obj->m_namespaceBindings = bindings;
             obj->m_namespaceBindingCapacity = src->m_namespaceBindingCapacity;
             for (int i = 0; i < src->m_namespaceBindingCount; ++i) {
@@ -487,7 +487,7 @@ static void VXXmlStreamWriter_copy(XXmlStreamWriter* obj, const XXmlStreamWriter
         obj->m_namespaceScopeStack = (int*)XMalloc_System(
             (size_t)src->m_namespaceScopeStackCapacity * sizeof(int));
         if (obj->m_namespaceScopeStack) {
-            memcpy(obj->m_namespaceScopeStack, src->m_namespaceScopeStack,
+            XMemcpy(obj->m_namespaceScopeStack, src->m_namespaceScopeStack,
                    (size_t)src->m_namespaceScopeStackCapacity * sizeof(int));
             obj->m_namespaceScopeStackCapacity = src->m_namespaceScopeStackCapacity;
         }
@@ -977,7 +977,7 @@ void XXmlStreamWriter_init(XXmlStreamWriter* self)
     if (ISNULL(self, "XXmlStreamWriter")) return;
     
     /* 清零对象字段，建立确定的初始状态。 */
-    memset(self, 0, sizeof(XXmlStreamWriter));
+    XMemset(self, 0, sizeof(XXmlStreamWriter));
     
     /* 初始化继承的 XClass 基类。 */
     XClass_init((XClass*)self);

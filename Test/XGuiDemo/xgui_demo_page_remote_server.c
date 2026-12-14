@@ -43,6 +43,7 @@
  * @author     XinYueC 团队
  ******************************************************************************/
 #include <stdio.h>
+#include "XMemory.h"
 #include <string.h>
 #include <stdlib.h> /* atoi */
 #include "XGuiConfig.h"
@@ -160,7 +161,7 @@ static DemoRemoteServerCliOptions s_rsCli;
 
 void demo_page_remote_server_cliDefaults(const DemoRemoteServerCliOptions* opts)
 {
-    memset(&s_rsCli, 0, sizeof(s_rsCli));
+    XMemset(&s_rsCli, 0, sizeof(s_rsCli));
     if (opts) s_rsCli = *opts;
 }
 
@@ -404,7 +405,7 @@ static void rs_refreshSessionLabel(void)
             int len = nl ? (int)(nl - p) : (int)strlen(p);
             char row[192];
             if (len >= (int)sizeof(row)) len = (int)sizeof(row) - 1;
-            memcpy(row, p, (size_t)len);
+            XMemcpy(row, p, (size_t)len);
             row[len] = '\0';
             if (lineIdx == 0) {
                 XLabel_setText_2(s_rs.m_sessionLabel, row);
@@ -509,7 +510,7 @@ static void rs_refreshAddrLabel(void)
             int firstLen = (int)(rest - addrs);
             if (firstLen >= (int)sizeof(first))
                 firstLen = (int)sizeof(first) - 1;
-            memcpy(first, addrs, (size_t)firstLen);
+            XMemcpy(first, addrs, (size_t)firstLen);
             first[firstLen] = '\0';
             snprintf(buf, sizeof(buf), "服务地址: %s:%d\n%s",
                      first, port, rest + 1);
@@ -982,7 +983,7 @@ XWidget* demo_page_remote_server_build(XWidget* parent,
         XClassDeinit((XClass*)&s_rs.m_rowPing);
         XClassDeinit((XClass*)&s_rs.m_rowEcho);
     }
-    memset(&s_rs, 0, sizeof(s_rs));
+    XMemset(&s_rs, 0, sizeof(s_rs));
     s_rs.m_status = status;
     s_rs.m_user = user;
     s_rs.m_topLevel = parent; /* 主窗顶层（ext 页面注册以 m_base 为父）。 */

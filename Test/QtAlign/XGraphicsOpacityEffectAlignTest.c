@@ -112,27 +112,39 @@ XQ_TEST(XGraphicsOpacityEffect, opacityClamp)
     XGraphicsOpacityEffect_setOpacity(effect, 0.3f);
     XQ_EQ_I64(s_opacityCount, 1);
 
-    /* [P0-62 2026-11-11] **近等值**早退：Qt 先 qBound(0,opacity,1) 再
-       qFuzzyCompare（qgraphicseffect.cpp:1089-1092）。nextafterf(0.3,1)
-       与 0.3 相对差 1e-7 < 1e-5 ⇒ 视为同值：不发射、不改存值。 */
+    /* [P0-62 2026-11-11 / 2026-12-10 订正] Qt 先 qBound(0,opacity,1) 再
+       qFuzzyCompare（qgraphicseffect.cpp:1089-1092），判据走 **double**
+       重载（实参 qreal=double，qnumeric.h:388-391，因子 1e12）。
+       nextafterf(0.3,1) 与 0.3 相对差 ~1e-7 > 1e-12 → 判**不等**：
+       与 Qt 一致发射并存新值；同值（相对差 0）才早退；0 与极小值
+       不判等（0 vs 1e-30 发射）。 */
+    /* 1 ulp：Qt double 口径判不等 → 照发（旧 float 口径误早退）。 */
     XGraphicsOpacityEffect_setOpacity(effect, nextafterf(0.3f, 1.0f));
-    XQ_EQ_I64(s_opacityCount, 1);
-    XQ_CHECK_MSG(XGraphicsOpacityEffect_opacity(effect) == 0.3f,
-                 "近等值早退不得改写存储值");
-    /* 真差别必须照常发射（0.31 vs 0.3）。 */
-    XGraphicsOpacityEffect_setOpacity(effect, 0.31f);
     XQ_EQ_I64(s_opacityCount, 2);
+    XQ_CHECK(XGraphicsOpacityEffect_opacity(effect) == nextafterf(0.3f, 1.0f));
+    /* 同值早退：不发射、不改存值。 */
+    XGraphicsOpacityEffect_setOpacity(effect, nextafterf(0.3f, 1.0f));
+    XQ_EQ_I64(s_opacityCount, 2);
+    /* 0 与极小值不判等：置零保护下 0 → 1e-30 必须发射。 */
+    XGraphicsOpacityEffect_setOpacity(effect, 0.0f);
+    XQ_EQ_I64(s_opacityCount, 3);
+    XGraphicsOpacityEffect_setOpacity(effect, 1e-30f);
+    XQ_EQ_I64(s_opacityCount, 4);
+    XQ_CHECK(XGraphicsOpacityEffect_opacity(effect) == 1e-30f);
+    /* 真差别必须照常发射（0.31 vs 1e-30）。 */
+    XGraphicsOpacityEffect_setOpacity(effect, 0.31f);
+    XQ_EQ_I64(s_opacityCount, 5);
 
     /* 下越界钳 0：Qt 实测 -1 → 0；载荷是钳位后的值。 */
     XGraphicsOpacityEffect_setOpacity(effect, -1.0f);
     XQ_CHECK(XGraphicsOpacityEffect_opacity(effect) == 0.0f);
-    XQ_EQ_I64(s_opacityCount, 3);
+    XQ_EQ_I64(s_opacityCount, 6);
     XQ_CHECK(s_opacityLast == 0.0f);
 
     /* 上越界钳 1。 */
     XGraphicsOpacityEffect_setOpacity(effect, 2.0f);
     XQ_CHECK(XGraphicsOpacityEffect_opacity(effect) == 1.0f);
-    XQ_EQ_I64(s_opacityCount, 4);
+    XQ_EQ_I64(s_opacityCount, 7);
     XQ_CHECK(s_opacityLast == 1.0f);
 
     /* NULL 安全：缺省返回 1.0（"不改变画面"的中性值）。 */

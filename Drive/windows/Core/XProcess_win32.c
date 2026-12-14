@@ -48,7 +48,7 @@ typedef struct XProcessWin32Backend {
 static XFd xpw_open_file(const XString* path, int mode, int* error)
 {
     XDeviceOpenOptions options;
-    memset(&options, 0, sizeof(options));
+    XMemset(&options, 0, sizeof(options));
     options.m_openMode = mode;
     options.m_target = path;
     return XDevice_open(XDeviceType_File, &options, error);
@@ -227,7 +227,7 @@ static HANDLE xpw_open_redirect(const XString* path, bool write, bool append)
     {
         XVariant nativeHandle;
         void* raw;
-        memset(&nativeHandle, 0, sizeof(nativeHandle));
+        XMemset(&nativeHandle, 0, sizeof(nativeHandle));
         /* 净态 init：装上 vtable，收尾 setValue_null 的 XClassDeinit 才能走
            虚表释放 Ptr 载荷（XTcpServer_socketDescriptor 同款双保险）。 */
         XVariant_init(&nativeHandle, NULL, 0, XVariantType_NULL);
@@ -273,7 +273,7 @@ static bool xpw_append_environment_entry(wchar_t* target, size_t capacity,
         XFree_System(wide);
         return false;
     }
-    memcpy(target + *used, wide, length * sizeof(wchar_t));
+    XMemcpy(target + *used, wide, length * sizeof(wchar_t));
     *used += length;
     target[(*used)++] = L'\0';
     XFree_System(wide);
@@ -350,7 +350,7 @@ static bool xpw_append_wide_environment_entry(wchar_t* target, size_t capacity,
     if (!target || !used || !entry) return false;
     length = wcslen(entry);
     if (*used + length + 1 > capacity) return false;
-    memcpy(target + *used, entry, length * sizeof(wchar_t));
+    XMemcpy(target + *used, entry, length * sizeof(wchar_t));
     *used += length;
     target[(*used)++] = L'\0';
     return true;
@@ -516,10 +516,10 @@ bool XProcess_backend_start(XProcess* self, XIODeviceBaseMode mode, bool detache
     security.nLength = sizeof(security);
     security.lpSecurityDescriptor = NULL;
     security.bInheritHandle = TRUE;
-    memset(&startup, 0, sizeof(startup));
+    XMemset(&startup, 0, sizeof(startup));
     startup.cb = sizeof(startup);
     startup.dwFlags = STARTF_USESTDHANDLES;
-    memset(&processInfo, 0, sizeof(processInfo));
+    XMemset(&processInfo, 0, sizeof(processInfo));
 
     if (self->m_standardInputFile && !XString_isEmpty_base(self->m_standardInputFile)) {
         childInput = xpw_open_redirect(self->m_standardInputFile, false, false);

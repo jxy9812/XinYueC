@@ -1,5 +1,6 @@
 ﻿#include "XDevice.h"
 #include "XDeviceFile.h"
+#include "XMemory.h"
 #include "XDeviceNetwork.h"
 #include "XDeviceSerialPort.h"
 #include "XDeviceTimer.h"
@@ -86,7 +87,7 @@ XVtable* XDevice_class_init(void)
 void XDevice_init(XDevice* self)
 {
 	if (!self) return;
-	memset(((XClass*)self) + 1, 0, sizeof(XDevice) - sizeof(XClass));
+	XMemset(((XClass*)self) + 1, 0, sizeof(XDevice) - sizeof(XClass));
 	XClass_init(&self->m_class);
 	XClassSetVtable(self, XDevice);
 	self->m_type = XDeviceType_Free;
@@ -425,7 +426,7 @@ XFd XDevice_openClass(const char* className, const XDeviceOpenOptions* opts, int
 	} else if (device->m_defaultOpenOptions) {
 		effectiveOpts = device->m_defaultOpenOptions;
 	} else {
-		memset(&defaultOpts, 0, sizeof(defaultOpts));
+		XMemset(&defaultOpts, 0, sizeof(defaultOpts));
 		effectiveOpts = &defaultOpts;
 	}
 
@@ -654,7 +655,7 @@ bool XDevice_control(XFd fd, uint32_t command, const XVarList* in, XVarList* out
 				return false;
 			address = XDeviceFile_legacyMap(fd, offset, size, flags);
 			if (!address) return false;
-			memcpy(out->data, &address, sizeof(address));
+			XMemcpy(out->data, &address, sizeof(address));
 			XVarList_start(out);
 			return true;
 		}

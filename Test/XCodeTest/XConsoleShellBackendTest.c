@@ -55,7 +55,7 @@ static bool xcs_backend_read_contains(XTcpSocket* socket, const char* expected,
     size_t length = 0;
     uint64_t start;
     if (!socket || !expected) return false;
-    memset(output, 0, sizeof(output));
+    XMemset(output, 0, sizeof(output));
     start = XDateTime_currentMSecsSinceEpoch();
     while (XDateTime_currentMSecsSinceEpoch() - start < (uint64_t)timeoutMsecs) {
         int64_t available;
@@ -87,7 +87,7 @@ static bool xcs_backend_test_ssh_banner(void)
     XConsoleShellXTcpServerAdapter adapter;
     bool ok = false;
 
-    memset(&adapter, 0, sizeof(adapter));
+    XMemset(&adapter, 0, sizeof(adapter));
     server = XTcpServer_create();
     shell = XConsoleShell_create(NULL);
     XCS_BACKEND_CHECK(server != NULL && shell != NULL,
@@ -150,8 +150,8 @@ static bool xcs_backend_test_ssh_multi_connect_close(void)
     unsigned round;
     bool ok = false;
 
-    memset(clients, 0, sizeof(clients));
-    memset(&adapter, 0, sizeof(adapter));
+    XMemset(clients, 0, sizeof(clients));
+    XMemset(&adapter, 0, sizeof(adapter));
     server = XTcpServer_create();
     shell = XConsoleShell_create(NULL);
     XCS_BACKEND_CHECK(server != NULL && shell != NULL,
@@ -287,7 +287,7 @@ static bool xcs_backend_test_telnet_basic(void)
     const char command[] = "echo telnet-ok\n";
     const char exitCommand[] = "exit\n";
 
-    memset(&adapter, 0, sizeof(adapter));
+    XMemset(&adapter, 0, sizeof(adapter));
     server = XTcpServer_create();
     shell = XConsoleShell_create(NULL);
     XCS_BACKEND_CHECK(server != NULL && shell != NULL,
@@ -397,8 +397,8 @@ static bool xcs_backend_test_telnet_multi_connect_close(void)
     unsigned round;
     bool ok = false;
 
-    memset(clients, 0, sizeof(clients));
-    memset(&adapter, 0, sizeof(adapter));
+    XMemset(clients, 0, sizeof(clients));
+    XMemset(&adapter, 0, sizeof(adapter));
     server = XTcpServer_create();
     shell = XConsoleShell_create(NULL);
     XCS_BACKEND_CHECK(server != NULL && shell != NULL,
@@ -521,8 +521,8 @@ static bool xcs_backend_test_ssh_telnet_simultaneous(void)
     XConsoleShellXTcpServerAdapter telnetAdapter;
     bool ok = false;
 
-    memset(&sshAdapter, 0, sizeof(sshAdapter));
-    memset(&telnetAdapter, 0, sizeof(telnetAdapter));
+    XMemset(&sshAdapter, 0, sizeof(sshAdapter));
+    XMemset(&telnetAdapter, 0, sizeof(telnetAdapter));
     shell = XConsoleShell_create(NULL);
     sshServer = XTcpServer_create();
     telnetServer = XTcpServer_create();
@@ -613,7 +613,7 @@ static bool xcs_backend_test_roundtrip(void)
     const char command[] = "echo tcp-shell\n";
     bool ok = false;
 
-    memset(&adapter, 0, sizeof(adapter));
+    XMemset(&adapter, 0, sizeof(adapter));
     server = XTcpServer_create();
     shell = XConsoleShell_create(NULL);
     XCS_BACKEND_CHECK(server != NULL && shell != NULL, "创建 server 或 Shell 失败");

@@ -11,7 +11,7 @@
 
 XChartsheet* XChartsheet_create(const XString* sheetName, int sheetId, void* book, XAbstractOOXmlFile_CreateFlag flag) {
     XChartsheet* self = (XChartsheet*)XMalloc_System(sizeof(XChartsheet));
-    if (!self) return NULL; memset(self, 0, sizeof(XChartsheet));
+    if (!self) return NULL; XMemset(self, 0, sizeof(XChartsheet));
     XAbstractSheet_init(&self->m_base, sheetName, sheetId, (XWorkbook*)book, flag);
     self->m_base.m_sheetType = XAbstractSheet_ST_ChartSheet;
     return self;
@@ -53,7 +53,7 @@ bool XChartsheet_saveToXmlData(const XChartsheet* self, uint8_t** outData, size_
     if (!XXmlStreamWriter_hasError(writer) && size > 0) {
         *outData = (uint8_t*)XMalloc_System(size + 1);
         if (*outData) {
-            memcpy(*outData, XByteArray_data(bytes), size);
+            XMemcpy(*outData, XByteArray_data(bytes), size);
             (*outData)[size] = '\0';
             *outLen = size;
         }

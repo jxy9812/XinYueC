@@ -4,6 +4,7 @@
  *             剩余宽省略）与右下角账户文本（右对齐避让）。
  */
 #include "HsfStatusBar.h"
+#include "XMemory.h"
 
 #include "HsfTheme.h"
 #include "HsfUi.h"             /* hsfUi_fontPx（chrome 字号折算，只乘全局） */
@@ -291,7 +292,7 @@ void HsfStatusBar_init(HsfStatusBar* self, XWidget* parent,
     if (!self) return;
     /* RTC1 红线：m_user 随后会被 strcmp 读（setUser 同值早退），先清零。
      * 放在 XLabel_init 之前（与 HsfTitleBar_init 同款次序）。 */
-    memset(self, 0, sizeof(HsfStatusBar));
+    XMemset(self, 0, sizeof(HsfStatusBar));
     XLabel_init(&self->m_base, parent, flags);
     XClassSetVtable(self, HsfStatusBar);
 

@@ -19,6 +19,7 @@
  *             事件循环内调用。
  */
 #include "HsfServerIoDigital.h"
+#include "XMemory.h"
 #include "HsfServerConfig.h"   /* HSF_DIG_CHANNELS / HSF_DIG_HOST_EXT 等 */
 
 #include "XModbusHub.h"
@@ -149,7 +150,7 @@ XVtable* HsfServerIoDigital_class_init(void)
 void HsfServerIoDigital_init(HsfServerIoDigital* st)
 {
     if (!st) return;
-    memset(st, 0, sizeof(*st));
+    XMemset(st, 0, sizeof(*st));
     XObject_init((XObject*)st);
     XClassGetVtable(st) = HsfServerIoDigital_class_init();
     st->m_devId = -1;

@@ -400,6 +400,11 @@ static void VXHeaderView_mouseMoveEvent(XWidget* self, XEvent* event);
 static void VXHeaderView_resizeEvent(XWidget* self, XEvent* event);
 static void VXHeaderView_mouseReleaseEvent(XWidget* self, XEvent* event);
 static void VXHeaderView_mouseDoubleClickEvent(XWidget* self, XEvent* event);
+/* [第六波 HEADER lane] 两个新增虚槽的默认实现定义在文件后段（原普通 C
+ * 函数体原地改名），class_init 挂表处需前置声明：对标 Qt 的
+ * QHeaderView::setModel/doItemsLayout override（qheaderview.h:51/:134）。 */
+static void VXHeaderView_setModel(XHeaderView* self, void* model);
+static void VXHeaderView_doItemsLayout(XHeaderView* self);
 
 /* [K-74 2026-11-15] 级联调整快照表（对标 QHeaderViewPrivate::
  * cascadingSectionSize，qheaderview_p.h:246）。按视觉序号索引的 int 表：
@@ -482,15 +487,21 @@ static void xhv_cascadeApply(XHeaderView* self, int visual, int newSize)
  * @brief 交互式拖拽的级联调整（K-74；对标
  *        QHeaderViewPrivate::cascadingResize，qheaderview.cpp:3737-3842）。
  *
- *        visual = 被拖拽段的视觉序号，newSize = 拖拽目标尺寸（已由调用方
- *        按 [min,max] 钳制）。delta>0（拉大）时：先尝试把空间归还给此前
- *        被本段级联收缩过的段（restore old sizes），否则直接改本段；再把
+ *        visual = 被拖拽段的视觉序号，newSize = 拖拽目标尺寸（对标 Qt
+ *        mouseMoveEvent 级联分支的**原始**值 headerSectionSize+delta，
+ *        qheaderview.cpp:2569-2573——调用点不钳制；本段自改尺寸时按
+ *        qMax(newSize, minimumSectionSize) 落下限，maximumSectionSize
+ *        在级联路径不生效）。delta>0（拉大）时：先尝试把空间归还给此前
+ *        被本段级联收缩过的段（restore old sizes；归还目标
+ *        currentSize+delta **不钳快照原宽**，Qt 的到量移除是 `&& false`
+ *        死代码，qheaderview.cpp:3757-3762），否则直接改本段；再把
  *        「多占的 delta」向后续可见 Interactive 段逐一收缩（每段最多压到
  *        minimumSectionSize，记快照），delta 分尽即停。delta<0（缩回）时：
- *        优先把空间归还曾收缩过的后续段，再改本段；若目标尺寸已触底
- *        minimumSectionSize，则向前一段借空间；最后把本段让出的空间给
- *        下一个可级联段。关闭级联（m_cascadingResizes=false）时不调用本
- *        函数，鼠标移动路径退化为普通 resizeSection（旧行为）。
+ *        优先把空间归还曾收缩过的后续段（同不钳原宽），再改本段；若目标
+ *        尺寸已触底 minimumSectionSize，则向前一段借空间；最后把本段让出
+ *        的空间给下一个可级联段。关闭级联（m_cascadingResizes=false）时
+ *        不调用本函数，鼠标移动路径退化为普通 resizeSection
+ *        （qBound(min, originalSize+delta, max)，旧行为）。
  */
 static void xhv_cascadeResize(XHeaderView* self, int visual, int newSize)
 {
@@ -516,8 +527,11 @@ static void xhv_cascadeResize(XHeaderView* self, int visual, int newSize)
                         XHeaderView_logicalIndex(self, i));
             if (cur < 0) continue;
             if (cur < orig) {
+                /* 对标 Qt（qheaderview.cpp:3757-3759）：归还目标 =
+                 * currentSectionSize + delta，**不钳 orig**——Qt 的
+                 * 「到量移除」被显式写成 `&& false` 死代码（:3761-3762）
+                 * ⇒ 归还可越过原快照宽，段被一直记在快照表里。 */
                 int target = cur + delta;
-                if (target > orig) target = orig;
                 xhv_cascadeApply(self, i, target);
                 restored = true;
                 break;
@@ -556,8 +570,10 @@ static void xhv_cascadeResize(XHeaderView* self, int visual, int newSize)
             cur = XHeaderView_sectionSize(self,
                       XHeaderView_logicalIndex(self, i));
             if (cur < 0 || cur >= orig) continue;
+            /* 对标 Qt（qheaderview.cpp:3814-3821）：归还目标 =
+             * currentSectionSize - delta，**不钳 orig**（同上，Qt 的
+             * 到量移除是 `&& false` 死代码 :3819-3822）。 */
             target = cur - delta;   /* delta<0 ⇒ 加回空间 */
-            if (target > orig) target = orig;
             xhv_cascadeApply(self, i, target);
             restored = true;
             break;
@@ -731,10 +747,16 @@ static void VXHeaderView_mouseMoveEvent(XWidget* self, XEvent* event)
             int cur = XHeaderView_sectionSize(header, gSection);
             int newSize = cur + delta;
             XhvResizeState* after;
-            if (newSize < XHeaderView_minimumSectionSize(header))
-                newSize = XHeaderView_minimumSectionSize(header);
-            if (newSize > header->m_maximumSectionSize)
-                newSize = header->m_maximumSectionSize;
+            /* 对标 Qt（qheaderview.cpp:2569-2573）：级联分支把**原始**
+             * 目标（headerSectionSize(visual)+delta）直接交给
+             * cascadingResize，调用点不做任何钳制——min 下限由
+             * xhv_cascadeResize 自改步骤的 qMax(newSize, min) 承担
+             * （:3768-3772/:3820），而低于下限的拖拽正是 Qt
+             * 「向前一段借空间」闸（:3811-3812 `newSize < minimumSize`）
+             * 的进入条件；maximumSectionSize 在级联路径**不生效**
+             * （级联本段无 max 钳，qheaderview.cpp:3737-3845 全函数无
+             * maximumSectionSize 引用）。max 钳只在**非级联**分支
+             * qBound(min, originalSize+delta, max)（:2575）出现。 */
             if (visual >= 0)
                 xhv_cascadeResize(header, visual, newSize);
             after = xhv_resizeGet(header);   /* 动作后重新查表（防悬垂）。 */
@@ -1379,42 +1401,51 @@ static void xhv_initSectionOption(XHeaderView* self,
     fm.m_spaceWidth = XPainter_textWidth(&font, " ");
     XStyleOption_setFontMetrics(&opt->m_base, &fm);
     XClassDeinit(&font);
-    /* 按压态（对标 K-69 的 initStyleOptionForIndex，qheaderview.cpp:
-     * 2868-2872：clickable 开启时按压段补 State_Sunken）。 */
-    if (self->m_sectionsClickable && xhv_pressGet(self) == logicalIndex)
-        opt->m_base.m_state |= (uint32_t)XStyleState_Sunken;
-    /* [B26 2026-11-23] highlightSections 真消费（补齐 Qt
-     * initStyleOptionForIndex 的 else if 分支，qheaderview.cpp:
-     * 2872-2878）：
-     *   - 按压段优先（Qt 的 if/else if 结构：pressed ⇒ 只 Sunken）；
-     *   - 否则 highlightSelected（= m_highlightSections）开启且**有选择
-     *     模型**时，段内与选区**相交** ⇒ State_On；**整段选中**再补
-     *     State_Sunken（两个独立 if，可与 On 叠加）；
-     *   - 水平表头取列语义（columnIntersectsSelection/isColumnSelected），
-     *     垂直表头取行语义（rowIntersectsSelection/isRowSelected）——
-     *     Qt QHeaderViewPrivate::sectionIntersectsSelection 按方向分派
-     *     （qheaderview_p.h:115-117）、isSectionSelected 垂直取
-     *     isRowSelected（qheaderview.cpp:3439-3442）。
-     *   选择模型为**借用**（XHeaderView_setSelectionModel；Qt 中经
-     *   QAbstractItemView 自带 selectionModel 等价承载）：NULL 即 Qt 的
-     *   「表头无选择模型」⇒ 不补位。空选区短路（O(1)），避免逐段
-     *   线性扫选区。 */
-    else if (self->m_highlightSections && self->m_selectionModel &&
-             XItemSelectionModel_selectedCount(self->m_selectionModel) > 0) {
-        if (self->m_orientation == 0) {
-            if (XItemSelectionModel_columnIntersectsSelection(
-                    self->m_selectionModel, logicalIndex))
-                opt->m_base.m_state |= (uint32_t)XStyleState_On;
-            if (XItemSelectionModel_isColumnSelected(
-                    self->m_selectionModel, logicalIndex))
-                opt->m_base.m_state |= (uint32_t)XStyleState_Sunken;
-        } else {
-            if (XItemSelectionModel_rowIntersectsSelection(
-                    self->m_selectionModel, logicalIndex))
-                opt->m_base.m_state |= (uint32_t)XStyleState_On;
-            if (XItemSelectionModel_isRowSelected(
-                    self->m_selectionModel, logicalIndex))
-                opt->m_base.m_state |= (uint32_t)XStyleState_Sunken;
+    /* 按压态与 highlight 补位共用 clickableSections 门（对标 Qt
+     * initStyleOptionForIndex，qheaderview.cpp:2864-2880：整个
+     * pressed/highlightSelected 链都在 `if (d->clickableSections)` 内
+     * ⇒ clickable=false 时无论 highlight 开关如何都**不补**
+     * State_On/State_Sunken）。 */
+    if (self->m_sectionsClickable) {
+        /* 按压段优先（K-69，qheaderview.cpp:2872-2873：pressed ⇒ 只
+         * Sunken）。 */
+        if (xhv_pressGet(self) == logicalIndex)
+            opt->m_base.m_state |= (uint32_t)XStyleState_Sunken;
+        /* [B26 2026-11-23] highlightSections 真消费（Qt 的 else if 分支，
+         * qheaderview.cpp:2873-2879；2026-12-10 移入 clickable 门内对齐
+         * Qt 的嵌套结构——旧版 else-if 游离门外，clickable=false+
+         * highlight=true 时错误补位）：
+         *   - 否则 highlightSelected（= m_highlightSections）开启且**有
+         *     选择模型**时，段内与选区**相交** ⇒ State_On；**整段选中**
+         *     再补 State_Sunken（两个独立 if，可与 On 叠加）；
+         *   - 水平表头取列语义（columnIntersectsSelection/
+         *     isColumnSelected），垂直表头取行语义（rowIntersectsSelection/
+         *     isRowSelected）——Qt QHeaderViewPrivate::
+         *     sectionIntersectsSelection 按方向分派（qheaderview_p.h:
+         *     115-117）、isSectionSelected 垂直取 isRowSelected
+         *     （qheaderview.cpp:3439-3442）。
+         *   选择模型为**借用**（XHeaderView_setSelectionModel；Qt 中经
+         *   QAbstractItemView 自带 selectionModel 等价承载）：NULL 即 Qt
+         *   的「表头无选择模型」⇒ 不补位。空选区短路（O(1)），避免逐段
+         *   线性扫选区。 */
+        else if (self->m_highlightSections && self->m_selectionModel &&
+                 XItemSelectionModel_selectedCount(self->m_selectionModel)
+                     > 0) {
+            if (self->m_orientation == 0) {
+                if (XItemSelectionModel_columnIntersectsSelection(
+                        self->m_selectionModel, logicalIndex))
+                    opt->m_base.m_state |= (uint32_t)XStyleState_On;
+                if (XItemSelectionModel_isColumnSelected(
+                        self->m_selectionModel, logicalIndex))
+                    opt->m_base.m_state |= (uint32_t)XStyleState_Sunken;
+            } else {
+                if (XItemSelectionModel_rowIntersectsSelection(
+                        self->m_selectionModel, logicalIndex))
+                    opt->m_base.m_state |= (uint32_t)XStyleState_On;
+                if (XItemSelectionModel_isRowSelected(
+                        self->m_selectionModel, logicalIndex))
+                    opt->m_base.m_state |= (uint32_t)XStyleState_Sunken;
+            }
         }
     }
 }
@@ -1653,6 +1684,13 @@ XVtable* XHeaderView_class_init(void)
                              VXHeaderView_paintSection);
     XVTABLE_OVERLOAD_DEFAULT(EXHeaderView_SectionSizeFromContents,
                              VXHeaderView_sectionSizeFromContents);
+    /* [第六波 HEADER lane] Qt 的 setModel / doItemsLayout 是
+     * QAbstractItemView 虚函数、QHeaderView 覆写（qheaderview.h:51/:134），
+     * 派生表头可再覆写；X 侧登记两个**尾部追加**虚槽，默认实现复用原
+     * 普通 C 函数体，公开入口保留为 *_base 薄封装。 */
+    XVTABLE_OVERLOAD_DEFAULT(EXHeaderView_SetModel, VXHeaderView_setModel);
+    XVTABLE_OVERLOAD_DEFAULT(EXHeaderView_DoItemsLayout,
+                             VXHeaderView_doItemsLayout);
     return XVTABLE_DEFAULT;
 }
 
@@ -1929,6 +1967,13 @@ static void xhv_setCount(XHeaderView* self, int count, bool emitGeometry)
     xhv_mapSyncCount(self, count);
     if (count == oldCount) return; /* 对标 Qt：段数未变不发信号。 */
     self->m_count = count;
+    /* [第六波 HEADER lane] restoreState 应用期静默闸：Qt QHeaderViewPrivate::
+     * read 对段数是**直写**（qheaderview.cpp:4150-4176），整条 read 路径
+     * 不发任何信号；restoreState 只在 read 成功后无条件发一次
+     * sortIndicatorChanged（qheaderview.cpp:1747-1750）。故闸内只落段数字段，
+     * sectionCountChanged/geometriesChanged 一律不发；stretch 随动交给
+     * restore 尾部按 Qt read 尾部的重排统一处理（本函数上层已置闸）。 */
+    if (self->m_stateRestoring) return;
     /* 对标 Qt emitSectionCountChanged（:1933/:2231/:2313）。 */
     xhv_emitInt2(self, (size_t)XHeaderView_sectionCountChanged_signal(
                       self, oldCount, count), oldCount, count);
@@ -2136,7 +2181,13 @@ void XHeaderView_swapSections(XHeaderView* self, int first, int second)
     xhv_emitInt3(self, (size_t)XHeaderView_sectionMoved_signal(
                       self, secondLogical, second, first), secondLogical,
                   second, first);
-    xhv_emitVoid(self, (size_t)XHeaderView_geometriesChanged_signal(self));
+    /* 对标 Qt 6.8.3：swapSections **不发 geometriesChanged**——
+     * qheaderview.cpp:761-807 全函数只有 viewport->update() + 两条
+     * sectionMoved + 末段随动，无任何几何信号（全文件唯一发射点在
+     * event() 的 Resize/FontChange/StyleChange/Hide/Show 分支，
+     * qheaderview.cpp:2816-2828）；视觉序互换不改变段长分布 ⇒ 段几何
+     * 事实上未变。重绘/布局由 xhv_stretchMaybe 与宿主同步承担
+     * （moveSection 同款口径，见 :2184 注）。 */
     /* [K-73] 对标 Qt swapSections 尾部的末段随动（同 moveSection 的
      * K-73 注；swap 若把末段换出，引擎统一复原/重排）。 */
     xhv_stretchMaybe(self);
@@ -2181,7 +2232,13 @@ void XHeaderView_moveSection(XHeaderView* self, int from, int to)
     self->m_sectionsMovedFlag = 1;
     xhv_emitInt3(self, (size_t)XHeaderView_sectionMoved_signal(
                       self, logical, from, to), logical, from, to);
-    xhv_emitVoid(self, (size_t)XHeaderView_geometriesChanged_signal(self));
+    /* 对标 Qt 6.8.3：moveSection **不发 geometriesChanged**——
+     * qheaderview.cpp:699-752 全函数只有 viewport->update() + 一条
+     * sectionMoved + 末段随动，无任何几何信号（全文件唯一发射点在
+     * event() 的 Resize/FontChange/StyleChange/Hide/Show 分支，
+     * qheaderview.cpp:2817-2828）；视觉序移动不改变段长分布 ⇒ 段几何
+     * 事实上未变。重绘/布局由 xhv_stretchMaybe 与宿主同步承担
+     * （swapSections 同款口径，见 :2165 注）。 */
     /* [K-73] 对标 Qt moveSection 尾部的
      * maybeRestorePrevLastSectionAndStretchLast（qheaderview.cpp:757-759，
      * from/to 撞末段时旧末段复原、新末段吃满余量）：末段身份的比对与
@@ -2231,6 +2288,10 @@ void XHeaderView_setSortIndicatorClearable(XHeaderView* self, bool clearable)
 {
     if (!self || self->m_sortIndicatorClearable == clearable) return;
     self->m_sortIndicatorClearable = clearable;
+    /* [第六波 HEADER lane] restoreState 应用期静默闸：Qt read 对该字段
+     * 是直写（qheaderview.cpp:4170-4171/4217-4219），不 emit；恢复段
+     * 唯一的信号是 restoreState 成功后那一次 sortIndicatorChanged。 */
+    if (self->m_stateRestoring) return;
     /* 对标 Qt：状态实际变化时发射 sortIndicatorClearableChanged。 */
     xhv_emitBool(self, (size_t)XHeaderView_sortIndicatorClearableChanged_signal(
                           self, clearable), clearable);
@@ -2624,9 +2685,24 @@ void XHeaderView_setSectionResizeModeAt(XHeaderView* self, int section,
     n = (int)XVector_size_base((const XContainer*)self->m_sections);
     if (section >= n || !self->m_sectionModes) return;
     XVector_At_Base(self->m_sectionModes, (int64_t)section, int) = mode;
-    /* [K-73] 对标 Qt setSectionResizeMode(int,int) 尾部的
-     * doDelayedResizeSections（qheaderview.cpp:1218）：单段模式变化
-     * 影响末段的池归属（Interactive ⇄ Stretch），随动重排末段。 */
+    /* [HV6 2026-12-10] 对标 Qt setSectionResizeMode(int,int) 尾部的
+     * doDelayedResizeSections（qheaderview.cpp:1210-1211：mode 改成
+     * ResizeToContents 时 contentsSections++ ⇒ hasAutoResizeSections
+     * 恒真 ⇒ :1217-1218 调度）：该段的宽要按内容**重测并真实写回**
+     * （Qt 池路径 contents 分支 qheaderview.cpp:3575-3583 测算 +
+     * qBound，:3642-3643 逐段发 sectionResized）。旧实现只落模式
+     * 字段、段宽原地不动也无内容重测——单段 RTC 形同虚设
+     * （xhv_resizeContentsSections 的唯一调用点原本只挂在
+     * setMinimumSectionSize 的自动重排闸下）。本库同步收敛（与全局
+     * 重载 setSectionResizeMode 的既有同步化先例同口径）：逐段重测经
+     * resizeSection 发 sectionResized/geometriesChanged；
+     * restoreState 应用期静默闸在 xhv_resizeContentsSections 内自带
+     * （本文件 :2322），restore 途中经本入口不会误发。 */
+    if (mode == (int)XHeaderViewResizeMode_ResizeToContents)
+        xhv_resizeContentsSections(self);
+    /* [K-73] 单段模式变化影响末段的池归属（Interactive ⇄ Stretch），
+     * 随动重排；放在内容重测**之后**（Qt resizeSections 先按各段新
+     * 尺寸算池 :3555-3595，再统一应用）。 */
     xhv_stretchMaybe(self);
 }
 
@@ -2680,12 +2756,17 @@ bool XHeaderView_isFirstSectionMovable(const XHeaderView* self)
 /* ==================== reset：按模型重建段（对标 Qt 6.8 QHeaderView::reset） ==================== */
 
 /** @brief 取模型在该方向上的段数（对标 Qt QHeaderViewPrivate::modelSectionCount）。
- *  @details Qt 6.8.3（qheaderview_p.h modelSectionCount()）：水平表头取
- *           model->columnCount(root)、垂直表头取 model->rowCount(root)。
+ *  @details Qt 6.8.3（qheaderview_p.h:205-209）：水平表头取
+ *           model->columnCount(root)、垂直表头取 model->rowCount(root)；
+ *           Qt 的 model 恒非空——QAbstractItemViewPrivate 构造即挂
+ *           staticEmptyModel（qabstractitemview.cpp:45），setModel(nullptr)
+ *           也回落 staticEmptyModel（qabstractitemview.cpp:724）⇒ 无模型时
+ *           modelSectionCount()==0，段清空。
  *
- *           本库用 **-1 表示「无模型」**，与「模型存在但为空（0 段）」区分：
- *           Qt 的表头必依附模型（无模型时 count() 恒 0），本库允许表头
- *           脱离模型独立存在（纯几何表头），故用哨兵让调用方分两条路径。
+ *           本库用 **-1 表示「无模型」**，与「模型存在但为空（0 段）」
+ *           区分来源；[2026-12-10 翻正] 两条路径的行为已收口一致（都按
+ *           Qt staticEmptyModel 口径清空段），哨兵仅用于注释可读与来源
+ *           区分，不再产生行为分歧。
  */
 static int xhv_modelSectionCount(const XHeaderView* self)
 {
@@ -2719,11 +2800,13 @@ static void xhv_initializeSections(XHeaderView* self)
     if (!self) return;
     oldCount = self->m_count;
     modelCount = xhv_modelSectionCount(self);
-    if (modelCount < 0) {
-        /* 无模型：Qt 无模型时 count() 恒 0（表头必依附模型），不存在
-           「模型为空 ⇒ 清空」分支；本库纯几何表头可无模型独立存在 ⇒
-           保持现段数，不清空。 */
-    } else if (modelCount <= 0) {
+    if (modelCount <= 0) {
+        /* [2026-12-10 翻正] 无模型（-1）与模型为空（0）同一清空路径——
+           Qt 的 model 恒为 staticEmptyModel 而非空指针（qabstractitemview.cpp:
+           45/:724），无模型时 modelSectionCount()==0 ⇒ initializeSections 走
+           newCount<=0 ⇒ d->clear()（qheaderview.cpp:2224-2234）⇒ 段清零。
+           本库 -1 哨兵只区分来源，不产生行为分歧（探针实证：
+           setModel(nullptr) ⇒ count==0）。 */
         /* Qt d->clear()：段、视觉序映射、隐藏簿记全清。 */
         xhv_setCount(self, 0, false);
         /* 隐藏计数归零（setCount 已按移除段递减，此处兜底自愈）。 */
@@ -2762,7 +2845,10 @@ void XHeaderView_reset(XHeaderView* self)
      *     d->invalidateCachedSizeHint();
      * ① 视图级复位（选区/当前项/编辑器释放）：XHeaderView 是独立控件
      *    （非 QAbstractItemView 派生），无选区/当前项/编辑器状态 ⇒ 无对应面。
-     * ② initializeSections()：按模型重建段（xhv_initializeSections）。
+     * ② initializeSections()：按模型重建段（xhv_initializeSections）；
+     *    无模型时 Qt 的 model 是 staticEmptyModel（columnCount==0，
+     *    qabstractitemview.cpp:45/:724）⇒ 段清零（qheaderview.cpp:
+     *    2224-2234 newCount<=0 ⇒ d->clear()），本库同口径。
      * ③ invalidateCachedSizeHint()：本库 sizeHint 为「即时算 + 存控件」
      *    （xheaderview_updateSizeHint），作废等价于按当前段几何重算一次。
      *
@@ -2856,21 +2942,42 @@ int XHeaderView_resizeContentsPrecision(const XHeaderView* self)
 
 /* ==================== 布局与状态持久化（对标 doItemsLayout/saveState/restoreState） ==================== */
 
-void XHeaderView_doItemsLayout(XHeaderView* self)
+/** @brief doItemsLayout 默认槽（对标 QHeaderView::doItemsLayout override，
+ *         qheaderview.cpp:1665-1669）。原 XHeaderView_doItemsLayout 函数体
+ *         **逐字复用**：派生表头可经 XVTABLE_OVERLOAD_DEFAULT 覆写本槽。 */
+static void VXHeaderView_doItemsLayout(XHeaderView* self)
 {
     if (!self) return;
     /* 对标 Qt 6.8 QHeaderView::doItemsLayout（qheaderview.cpp:1665-1669）：
      *     initializeSections();
      *     QAbstractItemView::doItemsLayout();
      * 即**先按模型重建段**，再走基类布局。本库：
-     * ① xhv_initializeSections 与 Qt 同口径——无模型（纯几何表头）保持
-     *    现段数、段数未变自动早退、模型为空清空段、模型段数变化按
-     *    defaultSectionSize/全局模式增删段；
+     * ① xhv_initializeSections 与 Qt 同口径——无模型/模型为空清空段
+     *    （Qt 无模型即 staticEmptyModel，columnCount/rowCount==0）、
+     *    段数未变自动早退、模型段数变化按 defaultSectionSize/全局模式
+     *    增删段；
      * ② 基类布局（QAbstractItemView::doItemsLayout）在本项目收敛为整控件
      *    全量重绘（XAbstractItemView 固定网格无独立布局阶段），故末尾
      *    XWidget_update 即对应「基类布局」这一拍。 */
     xhv_initializeSections(self);
     XWidget_update((XWidget*)self);
+}
+
+/** @brief doItemsLayout 虚分派唯一公开入口（_base 契约）。
+ *  @note  只有空/虚表守卫 + 一次 XClassGetVirtualFunc 查槽分派；无业务、
+ *         无二级转发桥。默认槽 VXHeaderView_doItemsLayout 经 class_init
+ *         XVTABLE_OVERLOAD_DEFAULT 挂表（EXHeaderView_DoItemsLayout）。 */
+void XHeaderView_doItemsLayout_base(XHeaderView* self)
+{
+    if (ISNULL(self, "") || ISNULL(XClassGetVtable(self), "")) return;
+    XClassGetVirtualFunc(self, EXHeaderView_DoItemsLayout,
+                         void (*)(XHeaderView*))(self);
+}
+
+/** @brief 公开入口：保留原 API 名，薄封装到 _base（虚分派）。 */
+void XHeaderView_doItemsLayout(XHeaderView* self)
+{
+    XHeaderView_doItemsLayout_base(self);
 }
 
 #if XByteArray_ON
@@ -3294,9 +3401,18 @@ bool XHeaderView_restoreState(XHeaderView* self, const XByteArray* state)
     self->m_resizeContentsPrecision = precision;
     XHeaderView_setDefaultAlignment(self, alignment);
     XHeaderView_setSortIndicatorClearable(self, sortClearable);
-    /* 恢复排序指示器：setSortIndicator 在状态实际变化时发射
-     * sortIndicatorChanged（Qt 恢复后无条件发射，此处收敛为变化才发）。 */
-    XHeaderView_setSortIndicator(self, sortSection, sortOrder);
+    /* [第六波 HEADER lane] 恢复排序指示器：Qt 6.8 restoreState 在 d->read()
+     * 成功后 `emit sortIndicatorChanged(d->sortIndicatorSection,
+     * d->sortIndicatorOrder)`（qheaderview.cpp:1747-1750）——**无条件发、
+     * 无同值早退**（区别于 setSortIndicator 的 qheaderview.cpp:1345-1346
+     * `if (old == logicalIndex && order == d->sortIndicatorOrder) return`）。
+     * 旧实现经 XHeaderView_setSortIndicator 恢复 ⇒ 同值零发射，属登记差距。
+     * 现按 Qt 语义：read 段直写两个字段（read 本身不 emit，
+     * qheaderview.cpp:4150-4176），随后无条件发一次 sortIndicatorChanged。 */
+    self->m_sortIndicatorSection = sortSection;
+    self->m_sortIndicatorOrder = (uint8_t)sortOrder;
+    xhv_emitInt2(self, (size_t)XHeaderView_sortIndicatorChanged_signal(
+                           self, sortSection, sortOrder), sortSection, sortOrder);
     XHeaderView_setSortIndicatorShown(self, sortShown);
     /* 逐段直写尺寸/隐藏/模式：不逐段发 sectionResized（对标 Qt 恢复
      * 路径仅整体刷新），几何有实际变化时追加一次 geometriesChanged。 */
@@ -3444,11 +3560,19 @@ int XHeaderView_sectionPosition(const XHeaderView* self, int section)
     int vis;
     if (!self || !self->m_sections || section < 0) return -1;
     if (section >= xhv_mapCount(self)) return -1;
-    /* 对标 QHeaderView::sectionPosition：隐藏段返回 -1（本项目口径，
-     * 见头文件 @note）；可见段位置按**视觉序**累加本次实现
-     * （sectionSize 已按隐藏段计 0），与 Qt 的 logicalIndex→visualIndex
+    /* 对标 QHeaderView::sectionPosition **实现**（qheaderview.cpp:625-635）：
+     * 仅 visualIndex==-1（段号无效）才返回 -1；隐藏段**不**返回 -1——
+     * visualIndex 不受隐藏影响（:1045「Note that the visualIndex is not
+     * affected by hidden sections.」），隐藏段与可见段一样落
+     * headerSectionPosition（:3915-3923）＝该槽的**累加起始位**
+     * （recalcSectionStartPos :3890-3898 逐段累加 size、隐藏段 size=0
+     * 计入累加基；Qt 自家用例 task248050_hideRow 实证：缺省 17、
+     * hideSection(1) 后 sectionPosition(2)==17，tst_qheaderview.cpp:
+     * 2303-2304）。旧口径「隐藏段返回 -1」源自文档注释（:616-617
+     * 「or -1 if the section is hidden」），与实现不符，2026-12-10 按
+     * 实现订正。位置统一按**视觉序**累加本次实现（sectionSize 已按
+     * 隐藏段计 0），与 Qt 的 logicalIndex→visualIndex
      * →headerSectionPosition 同构。 */
-    if (XHeaderView_isSectionHidden(self, section)) return -1;
     vis = XHeaderView_visualIndex(self, section);
     if (vis < 0) return -1;
     pos = 0;
@@ -3464,12 +3588,14 @@ int XHeaderView_sectionViewportPosition(const XHeaderView* self, int section)
 {
     int position;
     /* [K-64 2026-11-15] 对齐 Qt 6.8 sectionViewportPosition
-     * （qheaderview.cpp:645-656）：越界（>=count）返回 -1；隐藏段
-     * sectionPosition 返回 -1 时原样回传；否则 position − offset。
-     * offset==0 时与 sectionPosition 恒等（旧口径）。 */
+     * （qheaderview.cpp:645-657）：越界（>=count）返回 -1；
+     * sectionPosition 返回负值时原样回传（Qt :651-652 分支；其注释
+     * 「the section was hidden」是旧措辞——2026-12-10 起 sectionPosition
+     * 对隐藏段返回累加起始位，落此分支的只剩无效段号 -1）；否则
+     * position − offset。offset==0 时与 sectionPosition 恒等（旧口径）。 */
     if (!self || section >= self->m_count) return -1;
     position = XHeaderView_sectionPosition(self, section);
-    if (position < 0) return position;   /* 隐藏段（Qt「was hidden」分支）。 */
+    if (position < 0) return position;   /* 无效段号（Qt 原样回传分支）。 */
     return position - self->m_offset;
 }
 
@@ -4063,7 +4189,11 @@ void XHeaderView_setOffsetToSectionPosition(XHeaderView* self, int index)
     XHeaderView_setOffset(self, pos);
 }
 
-void XHeaderView_setModel(XHeaderView* self, void* model)
+/** @brief setModel 默认槽（对标 QHeaderView::setModel override，
+ *         qheaderview.h:51；Qt 原文 qheaderview.cpp:321 起）。原
+ *         XHeaderView_setModel 函数体**逐字复用**：派生表头可经
+ *         XVTABLE_OVERLOAD_DEFAULT 覆写 EXHeaderView_SetModel 槽。 */
+static void VXHeaderView_setModel(XHeaderView* self, void* model)
 {
     /* 对标 Qt QHeaderView::setModel 的信号接线：模型 headerDataChanged
      * 信号 → 表头 headerDataChanged 槽（驱动段文本变化后的重绘）；模型
@@ -4102,9 +4232,30 @@ void XHeaderView_setModel(XHeaderView* self, void* model)
     /* 对标 Qt QHeaderView::setModel 尾部的 initializeSections()
      * （qheaderview.cpp "Users want to set sizes and modes before the
      * widget is shown. Thus, we have to initialize when the model is set"）：
-     * 挂模型即按模型重建段（段数随模型的列/行数）。无模型时保持现段数
-     * （纯几何表头；Qt 无模型时 count() 恒 0，见 xhv_modelSectionCount）。 */
+     * 挂模型即按模型重建段（段数随模型的列/行数）。无模型（NULL）时
+     * Qt 回落 staticEmptyModel（qabstractitemview.cpp:724）⇒ 段数 0 ⇒
+     * 清空段（探针实证：3 段表 setModel(nullptr) ⇒ count==0）；本库
+     * 同口径（xhv_initializeSections 的 modelCount<=0 路径）。 */
     xhv_initializeSections(self);
+}
+
+/** @brief setModel 虚分派唯一公开入口（_base 契约）。
+ *  @note  只有空/虚表守卫 + 一次 XClassGetVirtualFunc 查槽分派；无业务、
+ *         无二级转发桥。默认槽 VXHeaderView_setModel 经 class_init
+ *         XVTABLE_OVERLOAD_DEFAULT 挂表（EXHeaderView_SetModel）。
+ *  @note  **不引入 XAbstractItemView 依赖**：本表头是 XWidget 派生，模型
+ *         仅以借用 void* 承载（与 Qt 的继承关系差异收敛在槽位层）。 */
+void XHeaderView_setModel_base(XHeaderView* self, void* model)
+{
+    if (ISNULL(self, "") || ISNULL(XClassGetVtable(self), "")) return;
+    XClassGetVirtualFunc(self, EXHeaderView_SetModel,
+                         void (*)(XHeaderView*, void*))(self, model);
+}
+
+/** @brief 公开入口：保留原 API 名，薄封装到 _base（虚分派）。 */
+void XHeaderView_setModel(XHeaderView* self, void* model)
+{
+    XHeaderView_setModel_base(self, model);
 }
 
 void* XHeaderView_model(const XHeaderView* self)
@@ -4253,7 +4404,10 @@ static void xhv_modelHeaderDataChangedSlot(XObject* receiver, XVarList* args)
     /* ⑤ 区间局部视口刷新（Qt :1787-1804）：把 [first,last] 折成视觉序
      *    首末，按视口位置（sectionViewportPosition，已扣 offset，与
      *    VXHeaderView_paintEvent 的绘制坐标同源）构造脏矩形；任何一端
-     *    无效（隐藏段/空区间）则回落整控件重绘，保证表头文本必被刷新。 */
+     *    无效或区间零宽（隐藏段起止、空区间）则回落整控件重绘，保证
+     *    表头文本必被刷新。（2026-12-10 起 sectionPosition 对隐藏段
+     *    返回累加起始位，隐藏段不再经 -1 落此处，而是经 end==begin
+     *    的零宽门回落，兜底口径不变。） */
     firstVisual = header->m_count;
     lastVisual = -1;
     for (v = first; v <= last; ++v) {

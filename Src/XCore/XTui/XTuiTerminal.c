@@ -4,6 +4,7 @@
  */
 
 #include "XTuiTerminal.h"
+#include "XMemory.h"
 
 #if XTUI_ON && XTUI_TERMINAL_ON
 #include <string.h>
@@ -99,7 +100,7 @@ void XTuiTerminal_init(XTuiTerminal* terminal)
 {
     if (!terminal)
         return;
-    memset(((XClass*)terminal) + 1, 0, sizeof(XTuiTerminal) - sizeof(XClass));
+    XMemset(((XClass*)terminal) + 1, 0, sizeof(XTuiTerminal) - sizeof(XClass));
     XClass_init(terminal);
     XClassGetVtable(terminal) = XTuiTerminal_class_init();
     terminal->m_width = 80;

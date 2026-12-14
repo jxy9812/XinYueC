@@ -297,7 +297,7 @@ static void xupgrade_ab_metaSerialize(const XUpgradeBootMeta* meta, uint8_t* out
     xupgrade_ab_storeU32(out + 12, meta->m_requestedSlot);
     xupgrade_ab_storeU32(out + 16, meta->m_bootAttempts);
     xupgrade_ab_storeU32(out + 20, meta->m_maxAttempts);
-    memcpy(out + 24, meta->m_imageSha256, XUPGRADE_SHA256_BIN_SIZE);
+    XMemcpy(out + 24, meta->m_imageSha256, XUPGRADE_SHA256_BIN_SIZE);
     xupgrade_ab_storeU32(out + 56, meta->m_sequence);
 }
 
@@ -316,7 +316,7 @@ static bool xupgrade_ab_metaDeserialize(const uint8_t* in, XUpgradeBootMeta* out
     out->m_requestedSlot = xupgrade_ab_loadU32(in + 12);
     out->m_bootAttempts = xupgrade_ab_loadU32(in + 16);
     out->m_maxAttempts = xupgrade_ab_loadU32(in + 20);
-    memcpy(out->m_imageSha256, in + 24, XUPGRADE_SHA256_BIN_SIZE);
+    XMemcpy(out->m_imageSha256, in + 24, XUPGRADE_SHA256_BIN_SIZE);
     out->m_sequence = xupgrade_ab_loadU32(in + 56);
     return true;
 }
@@ -377,7 +377,7 @@ static bool xupgrade_ab_metaValid(const XUpgradeBootMeta* meta)
 static void xupgrade_ab_metaInitFactory(XUpgradeBootMeta* meta)
 {
     if (!meta) return;
-    memset(meta, 0, sizeof(*meta));
+    XMemset(meta, 0, sizeof(*meta));
     meta->m_magic = XUPGRADE_BOOT_META_MAGIC;
     meta->m_activeSlot = 0;
     meta->m_requestedSlot = 0;
@@ -611,7 +611,7 @@ static XString* xupgrade_ab_buildPath(const XString* base, const char* part1,
             return false;
         }
     }
-    memcpy(out, &data[begin], length);
+    XMemcpy(out, &data[begin], length);
     out[length] = '\0';
     return true;
 }
@@ -917,7 +917,7 @@ static XUpgradeError VXUpgradeStoreAb_stageEnd(XUpgradeStore* self, const char**
     }
 #if XUPGRADE_VERIFY_ON
     /* 后端级校验：整槽回读哈希（可配默认开）；失败=staging 流作废。 */
-    memset(readback, 0, sizeof(readback));
+    XMemset(readback, 0, sizeof(readback));
     result = xupgrade_ab_readbackSha(store, store->m_stageSlot,
                                      store->m_stageOffset, readback);
     if (result != XUpgradeError_Ok) {
@@ -927,7 +927,7 @@ static XUpgradeError VXUpgradeStoreAb_stageEnd(XUpgradeStore* self, const char**
     }
     shaValid = true;
 #else
-    memset(readback, 0, sizeof(readback));
+    XMemset(readback, 0, sizeof(readback));
 #endif /* XUPGRADE_VERIFY_ON */
 
     /* 记录最近一次完成的 staging（activate 的依据）：槽位、回读摘要与版本
@@ -935,7 +935,7 @@ static XUpgradeError VXUpgradeStoreAb_stageEnd(XUpgradeStore* self, const char**
     store->m_stagedValid = true;
     store->m_stagedSlot = store->m_stageSlot;
     store->m_stagedShaValid = shaValid;
-    memcpy(store->m_stagedSha, readback, XUPGRADE_SHA256_BIN_SIZE);
+    XMemcpy(store->m_stagedSha, readback, XUPGRADE_SHA256_BIN_SIZE);
     if (store->m_stagedVersion) {
         XClassDelete(store->m_stagedVersion);
     }
@@ -1009,9 +1009,9 @@ static XUpgradeError VXUpgradeStoreAb_activate(XUpgradeStore* self, const char* 
     newState.m_bootAttempts = 0;
     newState.m_maxAttempts = xupgrade_ab_effectiveMaxAttempts(&winner);
     if (store->m_stagedShaValid) {
-        memcpy(newState.m_imageSha256, store->m_stagedSha, XUPGRADE_SHA256_BIN_SIZE);
+        XMemcpy(newState.m_imageSha256, store->m_stagedSha, XUPGRADE_SHA256_BIN_SIZE);
     } else {
-        memset(newState.m_imageSha256, 0, XUPGRADE_SHA256_BIN_SIZE);
+        XMemset(newState.m_imageSha256, 0, XUPGRADE_SHA256_BIN_SIZE);
     }
     xupgrade_ab_metaUpdateCrc(&newState);
     err = xupgrade_ab_metaWriteBoth(store->m_backend, winnerIndex, &newState);
@@ -1371,7 +1371,7 @@ static XUpgradeError xupgrade_ab_sim_read(void* userData, uint32_t slotIndex, ui
     /* 文件缺失=擦除态（全 0xFF）；存在但打开失败才是 Io。 */
     path = xupgrade_ab_simFilePath(name);
     if (!path) return XUpgradeError_Io;
-    memset(out, XUPGRADE_AB_FLASH_ERASED, len);
+    XMemset(out, XUPGRADE_AB_FLASH_ERASED, len);
     if (XFileInfo_exists_static(path)) {
         file = XFile_create_2(path);
         if (!file || !XFile_open_2(file, XIODevice_ReadOnly, 0)) {
@@ -1388,7 +1388,7 @@ static XUpgradeError xupgrade_ab_sim_read(void* userData, uint32_t slotIndex, ui
     }
     /* 截断/越界尾部按擦除态补 0xFF（文件语义与 flash 对齐）。 */
     if (got < len) {
-        memset(out + got, XUPGRADE_AB_FLASH_ERASED, len - got);
+        XMemset(out + got, XUPGRADE_AB_FLASH_ERASED, len - got);
     }
     XClassDelete(path);
     return XUpgradeError_Ok;
@@ -1476,7 +1476,7 @@ static XUpgradeError xupgrade_ab_sim_metaRead(void* userData, uint32_t metaIndex
     name = xupgrade_ab_simFileName(metaIndex, true);
     if (!name) return XUpgradeError_InvalidArgument;
 
-    memset(buf, XUPGRADE_AB_FLASH_ERASED, sizeof(buf));
+    XMemset(buf, XUPGRADE_AB_FLASH_ERASED, sizeof(buf));
     path = xupgrade_ab_simFilePath(name);
     if (!path) return XUpgradeError_Io;
     if (XFileInfo_exists_static(path)) {
@@ -1494,7 +1494,7 @@ static XUpgradeError xupgrade_ab_sim_metaRead(void* userData, uint32_t metaIndex
         XClassDelete(file);
     }
     if (got < sizeof(buf)) {
-        memset(buf + got, XUPGRADE_AB_FLASH_ERASED, sizeof(buf) - got);
+        XMemset(buf + got, XUPGRADE_AB_FLASH_ERASED, sizeof(buf) - got);
     }
     (void)xupgrade_ab_metaDeserialize(buf, out);
     XClassDelete(path);
@@ -1561,7 +1561,7 @@ static bool xupgrade_ab_simEnsureSlotFile(uint32_t slotIndex)
         goto cleanup;
     }
     opened = true;
-    memset(zero, XUPGRADE_AB_FLASH_ERASED, sizeof(zero));
+    XMemset(zero, XUPGRADE_AB_FLASH_ERASED, sizeof(zero));
     {
         uint64_t remain = g_xupgrade_ab_simState->m_slotSize;
         while (remain > 0) {

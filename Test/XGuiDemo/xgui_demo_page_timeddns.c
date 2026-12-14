@@ -28,6 +28,7 @@
  * @author     XinYueC 团队
  */
 #include <stdio.h>
+#include "XMemory.h"
 #include <string.h>
 #include "XGuiConfig.h"
 #include "XPrintf.h"
@@ -530,7 +531,7 @@ XWidget* demo_page_timeddns_build(XWidget* parent,
     (void)parent; (void)status; (void)user;
     return (XWidget*)0;
 #else
-    memset(&s_td, 0, sizeof(s_td));
+    XMemset(&s_td, 0, sizeof(s_td));
     s_td.m_status = status;
     s_td.m_user = user;
     if (!parent)

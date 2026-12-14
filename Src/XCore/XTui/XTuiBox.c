@@ -4,6 +4,7 @@
  */
 
 #include "XTuiBox.h"
+#include "XMemory.h"
 
 #if XTUI_ON && XTUI_WIDGET_ON
 #include <string.h>
@@ -80,7 +81,7 @@ static bool copyTitle(XTuiBox* dest, const XTuiBox* src)
     char* title = (char*)XMalloc_System(len + 1);
     if (!title)
         return false;
-    memcpy(title, src->m_title, len + 1);
+    XMemcpy(title, src->m_title, len + 1);
     if (dest->m_title)
         XFree_System(dest->m_title);
     dest->m_title = title;
@@ -140,7 +141,7 @@ void XTuiBox_init(XTuiBox* box)
 {
     if (!box)
         return;
-    memset(((XClass*)box) + 1, 0, sizeof(XTuiBox) - sizeof(XClass));
+    XMemset(((XClass*)box) + 1, 0, sizeof(XTuiBox) - sizeof(XClass));
     XTuiWidget_init((XTuiWidget*)box);
     XClassGetVtable(box) = XTuiBox_class_init();
     box->m_borderFg = XColor_create();
@@ -175,7 +176,7 @@ void XTuiBox_setTitle(XTuiBox* box, const char* title)
     char* copy = (char*)XMalloc_System(len + 1);
     if (!copy)
         return;
-    memcpy(copy, title, len + 1);
+    XMemcpy(copy, title, len + 1);
     if (box->m_title)
         XFree_System(box->m_title);
     box->m_title = copy;

@@ -667,7 +667,7 @@ static void sa2addr(const struct sockaddr_storage* ss, XHostAddress* addr, uint1
          * 还原，否则上层会拿到 "::ffff:127.0.0.1" 而匹配不上 IPv4 地址。 */
         if (IN6_IS_ADDR_V4MAPPED(&s6->sin6_addr)) {
             uint32_t v4;
-            memcpy(&v4, &s6->sin6_addr.s6_addr[12], sizeof(v4));
+            XMemcpy(&v4, &s6->sin6_addr.s6_addr[12], sizeof(v4));
             XHostAddress_setAddressIPv4(addr, ntohl(v4));
         } else {
             XHostAddress_setAddressIPv6(addr, (const uint8_t*)&s6->sin6_addr);
@@ -707,10 +707,10 @@ static void xw32_mapV4Dest(SOCKET s, const XHostAddress* destAddr, uint16_t port
         mapped.sin6_port = htons(port);
         mapped.sin6_addr.s6_addr[10] = 0xFF;
         mapped.sin6_addr.s6_addr[11] = 0xFF;
-        memcpy(&mapped.sin6_addr.s6_addr[12],
+        XMemcpy(&mapped.sin6_addr.s6_addr[12],
                &((struct sockaddr_in*)ss)->sin_addr.s_addr, 4);
         XMemset(ss, 0, sizeof(*ss));
-        memcpy(ss, &mapped, sizeof(mapped));
+        XMemcpy(ss, &mapped, sizeof(mapped));
         *ssLen = (int)sizeof(mapped);
     }
 }

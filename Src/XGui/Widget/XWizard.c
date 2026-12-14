@@ -1140,9 +1140,14 @@ static void xwiz_layoutCurrentPage(XWizard* self);
  *             （XWizard_cleanupPage_base/XWizard_initializePage_base——
  *             P1-33/34
  *             已对齐 Qt 名，默认转发到页级虚槽，子类可定制）。
- *             前进（Forward）时把旧页 id 压入导航历史栈（对标
- *             QWizardPrivate::history：Qt 的 back() 退的是历史栈顶而不是
+ *             前进（Forward）时把旧页 id 压入导航历史栈（本机 m_history，
+ *             只存 back() 的返回目标；Qt 的 back() 退的是历史栈顶而不是
  *             上一个 id；本机 6.8.3 实测 0→2 直接跳页后 back() 回到 0）。
+ *             另维护**访问顺序表** m_visitOrder（对标 Qt 的真
+ *             QWizardPrivate::history）：Forward 把**新页 id** append 到表
+ *             末（qwizard.cpp:787）、Backward 把离开的当前页从表末弹出
+ *             （qwizard.cpp:772-774）——它是 visitedIds/hasVisitedPage 的
+ *             事实源（2026-12-11 第八波对齐）。
  * @param      self 目标向导指针；NULL 或未知 id 时忽略。
  * @param      id 目标页 id。
  * @param      direction 导航方向。
@@ -1173,6 +1178,14 @@ static void xwiz_switchTo(XWizard* self, int id,
             XWizard_cleanupPage_base(self, oldId);
             oldPage->m_initialized = false;
         }
+        /* Backward：离开的当前页从访问顺序表末弹出（对标
+         * qwizard.cpp:772-774 `history.removeLast()`——Pressing Back
+         * marks the current page as "unvisited" again, :2305）。与
+         * IndependentPages 无关：Qt 的 removeLast 在该选项门之外。 */
+        if (direction == XWizardNavDirection_Backward &&
+            self->m_visitOrderCount > 0) {
+            self->m_visitOrderCount--;
+        }
     }
     /* 前进压栈（后退由 XWizard_back 弹栈，不再压入）。 */
     if (direction == XWizardNavDirection_Forward && oldPage &&
@@ -1183,6 +1196,12 @@ static void xwiz_switchTo(XWizard* self, int id,
         if (!newPage->m_initialized) {
             newPage->m_initialized = true;
             XWizard_initializePage_base(self, id);
+        }
+        /* Forward：把**新页** id append 到访问顺序表末（对标
+         * qwizard.cpp:787 `history.append(current)`）。 */
+        if (direction == XWizardNavDirection_Forward &&
+            self->m_visitOrderCount < (uint8_t)XWIZARD_MAX_PAGES) {
+            self->m_visitOrder[self->m_visitOrderCount++] = id;
         }
         XWidget_setVisible((XWidget*)newPage, true);
     }
@@ -2284,6 +2303,7 @@ void XWizard_init(XWizard* self, XWidget* parent, XWidgetFlags flags)
     self->m_startId = -1;
     self->m_startSetByUser = false;
     self->m_historyCount = 0;
+    self->m_visitOrderCount = 0; /* 构造即空访问史（对标 QWizard 空 history）。 */
     self->m_style = (int)XWizardStyle_ClassicStyle;
     self->m_options = 0;
     XWidget_resize((XWidget*)self, 480, 320);
@@ -2458,6 +2478,9 @@ static void xwiz_reset(XWizard* self)
         }
     }
     self->m_historyCount = 0;
+    /* 对标 QWizardPrivate::reset 的 `history.clear()`（qwizard.cpp:697）：
+     * 访问顺序表一并清空——reset 后 visitedIds 为空、hasVisitedPage 全假。 */
+    self->m_visitOrderCount = 0;
     for (i = 0; i < self->m_pageCount; ++i) {
         if (self->m_pages[i]) self->m_pages[i]->m_initialized = false;
         self->m_visited[i] = false;
@@ -2490,6 +2513,21 @@ void XWizard_setPage(XWizard* self, int id, XWizardPage* page)
     xwiz_emitInt(self, (size_t)XWizard_pageAdded_signal, id);
 }
 
+/** @brief 从访问顺序表移除**首个**等于 id 的条目（对标 Qt 的
+ *         `d->history.removeOne(id)`，qwizard.cpp:2251——removePage 情形 2：
+ *         历史中的非当前页被删时只摘该页，其余访问顺序不变）。 */
+static void xwiz_visitOrderRemoveOne(XWizard* self, int id)
+{
+    int i;
+    int out = 0;
+    if (!self) return;
+    for (i = 0; i < (int)self->m_visitOrderCount; ++i) {
+        if (self->m_visitOrder[i] == id) continue;
+        self->m_visitOrder[out++] = self->m_visitOrder[i];
+    }
+    self->m_visitOrderCount = (uint8_t)out;
+}
+
 void XWizard_removePage(XWizard* self, int id)
 {
     int i;
@@ -2506,11 +2544,13 @@ void XWizard_removePage(XWizard* self, int id)
     wasCurrent = (index == curIdx);
     /* 本库导航历史不含当前页 ⇒ 四情形判据（对标 qwizard.cpp:2244-2265）：
      * ① 非历史页（未访问或非当前且不在历史）→ 摘除后仅刷新按钮态；
-     * ② 历史非当前 → 摘除 + 摘历史条目；
+     * ② 历史非当前 → 摘除 + 摘历史条目 + 访问顺序表 removeOne；
      * ③ 当前页且历史仅剩自己（Qt history.size()==1 ⇔ 本库历史空）→
-     *    reset() + 摘页 + 有剩余页 restart()；
+     *    reset()（清访问顺序表）+ 摘页 + 有剩余页 restart()（重建 [start]）；
      * ④ 当前页且非历史首条 → back()（内部对被删页 cleanup 并切到历史
-     *    栈顶）+ 摘页。 */
+     *    栈顶，同时把该页从访问顺序表末弹出）+ 摘页。
+     * 四情形分别对标 Qt 对 d->history 的 removeOne/clear/back 处理，
+     * visitedIds/hasVisitedPage 之后查的就是这份表（2026-12-11 对齐）。 */
     inHistory = false;
     for (i = 0; i < (int)self->m_historyCount; ++i) {
         if (self->m_history[i] == id) { inHistory = true; break; }
@@ -2551,6 +2591,10 @@ void XWizard_removePage(XWizard* self, int id)
             self->m_history[out++] = self->m_history[h];
         }
         self->m_historyCount = (uint8_t)out;
+        /* 访问顺序表同样 removeOne（qwizard.cpp:2251）——不是整表清空：
+         * 其余已访问页的先后顺序与成员都保留。情形 3 经 xwiz_reset 清表、
+         * 情形 4 经 XWizard_back→switchTo(Backward) 弹末项；情形 1 不动表。 */
+        xwiz_visitOrderRemoveOne(self, id);
     }
     /* 情形 1（非历史非当前）：无导航动作，仅摘除后刷新按钮态。 */
     if (removed && removed->m_initialized) {
@@ -2695,18 +2739,24 @@ int XWizard_startId(const XWizard* self)
 
 bool XWizard_hasVisitedPage(const XWizard* self, int id)
 {
-    int index;
+    int i;
     if (!self) return false;
-    index = xwiz_indexOfId(self, id);
-    if (index < 0) return false;
-    return self->m_visited[index];
+    /* 对标 qwizard.cpp:2309-2312 `return d->history.contains(theid)`：
+     * 查访问顺序表，不再读逐页 m_visited——back() 已把离开的当前页从
+     * 表末弹出，刚退回的页判为未访问（qwizard.cpp:2305）。 */
+    for (i = 0; i < (int)self->m_visitOrderCount; ++i) {
+        if (self->m_visitOrder[i] == id) return true;
+    }
+    return false;
 }
 
 /**
  * @brief      汇总已访问页 id 列表（对标 QWizard::visitedIds）。
  * @details    输出**稳定页 id**（不是页表下标；多页删除后二者不同，
- *             账本 236）；顺序按页表顺序（Qt 的 visitedIds 按 pageMap
- *             键序即 id 升序）。outIds 为 NULL 或 maxCount <= 0 时为
+ *             账本 236）；**按访问先后**输出（对标 qwizard.cpp:2323-2327
+ *             `return d->history`——不是 pageMap 键序/id 升序）。刚被
+ *             back() 退出的页已从表末弹出、不再出现（:773）。
+ *             outIds 为 NULL 或 maxCount <= 0 时为
  *             "计数查询"模式，只统计不写入。
  * @param      self 目标向导指针；NULL 时返回 0。
  * @param      outIds 调用方提供的 int 缓冲；可为 NULL（仅计数）。
@@ -2718,13 +2768,12 @@ int XWizard_visitedIds(const XWizard* self, int* outIds, int maxCount)
     int i;
     int count = 0;
     if (!self) return 0;
-    if (!outIds || maxCount <= 0) {
-        for (i = 0; i < self->m_pageCount; ++i)
-            if (self->m_visited[i]) count++;
-        return count;
-    }
-    for (i = 0; i < self->m_pageCount && count < maxCount; ++i) {
-        if (self->m_visited[i]) outIds[count++] = self->m_pageIds[i];
+    /* 计数查询：访问顺序表长度即已访问页数（含当前页为末项）。 */
+    if (!outIds || maxCount <= 0) return (int)self->m_visitOrderCount;
+    /* 写入模式：按访问先后逐项输出（可能含重复 id——setCurrentId 向前
+     * 跳到已在表中的页时 Qt history 亦会 append，逐页 bool 表达不了）。 */
+    for (i = 0; i < (int)self->m_visitOrderCount && count < maxCount; ++i) {
+        outIds[count++] = self->m_visitOrder[i];
     }
     return count;
 }

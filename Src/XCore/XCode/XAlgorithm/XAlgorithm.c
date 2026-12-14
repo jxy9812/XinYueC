@@ -1,5 +1,6 @@
 ﻿#include"XAlgorithm.h"
 #include"XClass.h"
+#include "XMemory.h"
 #include"XStack.h"
 #include"XVector.h"
 #include<string.h>
@@ -40,9 +41,9 @@ void XMemory_swap(void* valOne, void* valTwo, const int typeSize)//交换任意�
 		{
 			void* valMiddle = XMalloc_System(typeSize);
 			XAssert(valMiddle, "交换函数创建p临时空间失败");
-			memcpy(valMiddle, valOne, typeSize);
-			memcpy(valOne, valTwo, typeSize);
-			memcpy(valTwo, valMiddle, typeSize);
+			XMemcpy(valMiddle, valOne, typeSize);
+			XMemcpy(valOne, valTwo, typeSize);
+			XMemcpy(valTwo, valMiddle, typeSize);
 			XFree_System(valMiddle);
 		}
 	}

@@ -101,7 +101,7 @@ static void hsfProcessBuffer(XhsfServer* srv, int slot)
     }
     /* 半行搬回到缓冲头。 */
     if (start > 0) {
-        memmove(buf, buf + start, (size_t)(*len - start));
+        XMemmove(buf, buf + start, (size_t)(*len - start));
         *len -= start;
     }
 }
@@ -212,7 +212,7 @@ void XhsfServer_init(XhsfServer* srv)
 {
     int i;
     if (!srv) return;
-    memset(srv, 0, sizeof(*srv));
+    XMemset(srv, 0, sizeof(*srv));
     XObject_init((XObject*)srv);
     XClassSetVtable(srv, XhsfServer);
     srv->m_alpha = 0.5;

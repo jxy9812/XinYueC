@@ -580,7 +580,7 @@ static void srAutoApplySlot(XObject* receiver, XVarList* args)
         return;
     }
     /* [栈上局部结构体先 memset] /RTC1 口径：结构体交给框架/发送前一律清零。 */
-    memset(&cfg, 0, sizeof(cfg));
+    XMemset(&cfg, 0, sizeof(cfg));
     for (m = 0; m < SR_AUTO_MODES; ++m) {
         uint32_t mask = srAutoDevMask(self, m);
         cfg.m_modes[m].m_stirRpm =
@@ -670,7 +670,7 @@ static void srCfgApplySlot(XObject* receiver, XVarList* args)
         srStatus(self, "权限不足：修改服务端配置需要管理员账户");
         return;
     }
-    memset(&c, 0, sizeof(c));
+    XMemset(&c, 0, sizeof(c));
     c.m_vfdEnabled = XCheckBox_isChecked(&self->m_collect[0].m_chk);
     c.m_temphumEnabled = XCheckBox_isChecked(&self->m_collect[1].m_chk);
     /* [逐台开关 2026-11-10] 两台浊度仪是两台独立设备（站1/站3）：行 2/3
@@ -720,7 +720,7 @@ static void srProtectApplySlot(XObject* receiver, XVarList* args)
         srStatus(self, "权限不足：修改运行保护需要管理员账户");
         return;
     }
-    memset(&p, 0, sizeof(p));
+    XMemset(&p, 0, sizeof(p));
     /* [界面用秒、协议用毫秒] 现场口径是"泵开着多久"（分钟级），秒好读。 */
     p.m_inletNoFlowTimeoutMs = XSpinBox_value(&self->m_protectTimeout) * 1000;
     p.m_inletNoFlowStop = XCheckBox_isChecked(&self->m_protectStop);
@@ -863,7 +863,7 @@ static void srLoginSaveSlot(XObject* receiver, XVarList* args)
         srStatus(self, "权限不足：修改登录策略需要管理员账户");
         return;
     }
-    memset(&login, 0, sizeof(login));
+    XMemset(&login, 0, sizeof(login));
     login.m_allowAnonymous = XCheckBox_isChecked(&self->m_loginAnon);
     login.m_allowConcurrent = XCheckBox_isChecked(&self->m_loginConcur);
     login.m_maxSessions = XSpinBox_value(&self->m_loginMax);
@@ -1895,7 +1895,7 @@ static HsfSrCard* srCardCreate(XWidget* parent, const char* title)
     card = (HsfSrCard*)XMemory_malloc(sizeof(HsfSrCard),
                                       XCLASS_DEFAULT_MEMORY_TYPE);
     if (!card) return NULL;
-    memset(card, 0, sizeof(*card));
+    XMemset(card, 0, sizeof(*card));
     XWidget_init(&card->m_base, parent, 0);
     XClassGetVtable(card) = HsfSrCard_class_init();
     Set_Class_Memory(card, XCLASS_DEFAULT_MEMORY_TYPE);
@@ -1942,7 +1942,7 @@ XWidget* HsfSettingsRemote_create(XWidget* parent, HsfMenuNavFn navFn,
     self = (HsfSettingsRemote*)XMemory_malloc(sizeof(HsfSettingsRemote),
                                              XCLASS_DEFAULT_MEMORY_TYPE);
     if (!self) return NULL;
-    memset(self, 0, sizeof(*self));
+    XMemset(self, 0, sizeof(*self));
     self->m_statusUser = userData;
     XWidget_init(&self->m_base, parent, 0);
     Set_Class_Memory(self, XCLASS_DEFAULT_MEMORY_TYPE);
@@ -2108,7 +2108,7 @@ XWidget* HsfSettingsRemote_create(XWidget* parent, HsfMenuNavFn navFn,
                 /* [多选组件文案三态] 全勾=「全部设备」、全不勾=「未选择」、
                  * 部分=勾中的名字顿号连接（对齐 Python MultiCheckCombo）；
                  * 允许全不勾（min_checked=0，Python 同值）。 */
-                memset(&cfg, 0, sizeof(cfg));
+                XMemset(&cfg, 0, sizeof(cfg));
                 cfg.items = kAutoDevNames;
                 cfg.count = SR_AUTO_DEVS;
                 cfg.initialMask = 0u;   /* Python initial="none"：缺省全不勾。 */

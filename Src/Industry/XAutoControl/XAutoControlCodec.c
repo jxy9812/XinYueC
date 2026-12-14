@@ -108,7 +108,7 @@ static XBsonDocument* xautoCtlCodecBuildStatusDoc(const XAutoControlStatus* st,
     int i;
     if (!doc) return NULL;
     if (!src) {
-        memset(&zero, 0, sizeof(zero));
+        XMemset(&zero, 0, sizeof(zero));
         src = &zero;
     }
     for (i = 0; keys && i < count; ++i) {
@@ -272,7 +272,7 @@ bool XAutoControlCodec_statusFromBson(XAutoControlStatus* out,
 {
     XBsonDocument* doc;
     if (!out) return false;
-    memset(out, 0, sizeof(*out));
+    XMemset(out, 0, sizeof(*out));
     if (!data || size == 0) return false;
     doc = XBsonDocument_create();
     if (!doc) return false;
@@ -290,7 +290,7 @@ bool XAutoControlCodec_statusFromJson(XAutoControlStatus* out,
 {
     XBsonDocument* doc;
     if (!out) return false;
-    memset(out, 0, sizeof(*out));
+    XMemset(out, 0, sizeof(*out));
     if (!data || size == 0) return false;
     doc = xautoCtlCodecJsonToDoc(data, size);
     if (!doc) return false;
@@ -328,7 +328,7 @@ bool XAutoControlCodec_alarmFromBson(XAutoControlAlarm* out,
 {
     XBsonDocument* doc;
     if (!out) return false;
-    memset(out, 0, sizeof(*out));
+    XMemset(out, 0, sizeof(*out));
     if (!data || size == 0) return false;
     doc = XBsonDocument_create();
     if (!doc) return false;
@@ -346,7 +346,7 @@ bool XAutoControlCodec_alarmFromJson(XAutoControlAlarm* out,
 {
     XBsonDocument* doc;
     if (!out) return false;
-    memset(out, 0, sizeof(*out));
+    XMemset(out, 0, sizeof(*out));
     if (!data || size == 0) return false;
     doc = xautoCtlCodecJsonToDoc(data, size);
     if (!doc) return false;

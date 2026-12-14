@@ -356,7 +356,7 @@ static mode_t xPermsToUnixMode(XFilePermissions perms) {
 }
 
 static void fillStat(struct stat* st, XFileStat* out) {
-    memset(out, 0, sizeof(*out));
+    XMemset(out, 0, sizeof(*out));
     out->exists = true;
     out->size = st->st_size;
     out->metadataChangeTime = st->st_ctime;
@@ -380,7 +380,7 @@ bool XDeviceFile_stat(const XString* path, XFileStat* out) {
     if (!path || !out) return false;
     struct stat st;
     if (stat(XString_toUtf8(path), &st) != 0) {
-        memset(out, 0, sizeof(*out));
+        XMemset(out, 0, sizeof(*out));
         out->exists = false;
         return false;
     }
@@ -393,7 +393,7 @@ bool XDeviceFile_legacyFstat(XFd fdx, XFileStat* out) {
     if (fd < 0 || !out) return false;
     struct stat st;
     if (fstat(fd, &st) != 0) {
-        memset(out, 0, sizeof(*out));
+        XMemset(out, 0, sizeof(*out));
         out->exists = false;
         return false;
     }
@@ -657,7 +657,7 @@ static bool XFS_normalizeAbsolutePath(const char* path, char* result, size_t cap
     if (path[0] == '/') {
         length = strlen(path);
         if (length >= sizeof(absolute)) return false;
-        memcpy(absolute, path, length + 1);
+        XMemcpy(absolute, path, length + 1);
     } else {
         if (!getcwd(absolute, sizeof(absolute))) return false;
         length = strlen(absolute);
@@ -696,7 +696,7 @@ static bool XFS_normalizeAbsolutePath(const char* path, char* result, size_t cap
         } else if (output + partLength >= capacity) {
             return false;
         }
-        memcpy(result + output, begin, partLength);
+        XMemcpy(result + output, begin, partLength);
         output += partLength;
         result[output] = '\0';
     }
@@ -879,7 +879,7 @@ static int xfs_posix_signalListen(const char* path)
     /* 清理上一次运行遗留的同名路径（不存在时忽略）。 */
     unlink(path);
 
-    memset(&addr, 0, sizeof(addr));
+    XMemset(&addr, 0, sizeof(addr));
     addr.sun_family = AF_UNIX;
     if (strlen(path) >= sizeof(addr.sun_path)) { close(fd); return -1; }
     strncpy(addr.sun_path, path, sizeof(addr.sun_path) - 1);
@@ -903,7 +903,7 @@ static int xfs_posix_signalConnect(const char* path)
     int attempt;
     struct sockaddr_un addr;
 
-    memset(&addr, 0, sizeof(addr));
+    XMemset(&addr, 0, sizeof(addr));
     addr.sun_family = AF_UNIX;
     if (strlen(path) >= sizeof(addr.sun_path)) return -1;
     strncpy(addr.sun_path, path, sizeof(addr.sun_path) - 1);
@@ -948,7 +948,7 @@ static bool xfs_posix_shm_armRead(XFd fdx, XFileSharedMemoryPosix* m)
     sqe = XNetIoRingPosix_getSqe((XNetIoRingPosix*)ring);
     if (!sqe) return false;
 
-    memset(&m->m_read, 0, sizeof(m->m_read));
+    XMemset(&m->m_read, 0, sizeof(m->m_read));
     m->m_read.base.type = XEventContextType_Type_File;
     m->m_read.base.fd = fdx;
     m->m_read.base.opcode = IORING_OP_RECV;
@@ -958,14 +958,16 @@ static bool xfs_posix_shm_armRead(XFd fdx, XFileSharedMemoryPosix* m)
     m->m_read.base.result = XFS_SHM_READ_PENDING; /* 哨兵：尚未完成 */
     m->m_read.socket = XSocketDescriptor_fromIntptr(m->signalFd);
 
-    memset(sqe, 0, sizeof(*sqe));
+    XMemset(sqe, 0, sizeof(*sqe));
     sqe->opcode = IORING_OP_RECV;
     sqe->fd = m->signalFd;
     sqe->addr = (uint64_t)(uintptr_t)m->m_readBuffer;
     sqe->len = (uint32_t)sizeof(m->m_readBuffer);
     sqe->user_data = (uint64_t)(uintptr_t)&m->m_read.base;
 
-    XNetIoRingPosix_submitSqe((XNetIoRingPosix*)ring, 1);
+    /* [2026-12-14] 提交未受理 ⇒ 不置 m_readPending（否则等待片空转到超时）。 */
+    if (!XNetIoRingPosix_submitSqe((XNetIoRingPosix*)ring, 1))
+        return false;
     m->m_readPending = true;
     return true;
 #else
@@ -1029,11 +1031,13 @@ static void xfs_posix_shm_cancelRead(XFileSharedMemoryPosix* m)
     sqe = XNetIoRingPosix_getSqe((XNetIoRingPosix*)ring);
     if (!sqe) { m->m_readPending = false; return; }
 
-    memset(sqe, 0, sizeof(*sqe));
+    XMemset(sqe, 0, sizeof(*sqe));
     sqe->opcode = IORING_OP_ASYNC_CANCEL;
     sqe->addr = (uint64_t)(uintptr_t)&m->m_read.base;
     sqe->user_data = 0; /* 取消包本身不携带事件上下文，其 CQE 直接忽略 */
-    XNetIoRingPosix_submitSqe((XNetIoRingPosix*)ring, 1);
+    /* 取消包未受理不影响下面「有界等待 + 强制收口」——结果只用于诊断，
+     * 故显式丢弃返回值。 */
+    (void)XNetIoRingPosix_submitSqe((XNetIoRingPosix*)ring, 1);
 
     while (m->m_read.base.result == XFS_SHM_READ_PENDING
            && tries < XFS_SHM_CANCEL_RECLAIM_TRIES) {
@@ -1063,7 +1067,7 @@ static int64_t xfs_posix_shmRead(XFd fdx, XFileSharedMemoryPosix* m,
           异步读，保证信令通道始终有常驻接收请求（与网络套接字一致）。 */
     if (m->m_rxCount > 0) {
         n = ((size_t)len < m->m_rxCount) ? (size_t)len : m->m_rxCount;
-        memcpy(buf, m->m_readBuffer + m->m_rxOffset, n);
+        XMemcpy(buf, m->m_readBuffer + m->m_rxOffset, n);
         m->m_rxOffset += n;
         m->m_rxCount -= n;
         if (m->m_rxCount == 0)
@@ -1099,7 +1103,7 @@ static int64_t xfs_posix_shmRead(XFd fdx, XFileSharedMemoryPosix* m,
         m->m_rxCount = (size_t)res;
         m->m_rxOffset = 0;
         n = ((size_t)len < m->m_rxCount) ? (size_t)len : m->m_rxCount;
-        memcpy(buf, m->m_readBuffer, n);
+        XMemcpy(buf, m->m_readBuffer, n);
         m->m_rxOffset = n;
         m->m_rxCount -= n;
         if (m->m_rxCount == 0)
@@ -1298,7 +1302,7 @@ bool XDeviceFile_enumerateDrives(XDeviceFileDriveCallback callback, void* userDa
 
 bool XDeviceFile_getStorageInfo(const XString* path, XStorageInfoData* info) {
     if (!path || !info) return false;
-    memset(info, 0, sizeof(*info));
+    XMemset(info, 0, sizeof(*info));
 
     const char* p = XString_toUtf8(path);
     if (!p) return false;

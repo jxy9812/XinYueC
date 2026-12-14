@@ -1,6 +1,7 @@
 ﻿#include "XBitArray.h"
 #if XBitArray_ON
 #include <string.h>
+#include "XMemory.h"
 #include "XVtable.h"
 
 // 计算存储指定比特数所需的字节数（向上取整）
@@ -45,7 +46,7 @@ static bool VXBitArrayDetachIfNeeded(XBitArray* array)
     // 拷贝数据
     const void* oldData = XContainerSharedDataPtr(array);
     if (oldData && byteCount > 0)
-        memcpy(newShared->data, oldData, byteCount);
+        XMemcpy(newShared->data, oldData, byteCount);
 
     XSharedData_release(sd, XContainer_memory(array));
     XContainerSetDataPtr(array, newShared);
@@ -87,7 +88,7 @@ void VXBitArray_copy(XBitArray* dest, const XBitArray* src)
     }
 
     // 拷贝元数据（包括 m_useCow、容量、大小等）
-    memcpy((XClass*)dest + 1, (XClass*)src + 1, sizeof(XBitArray) - sizeof(XClass));
+    XMemcpy((XClass*)dest + 1, (XClass*)src + 1, sizeof(XBitArray) - sizeof(XClass));
     // 兜底初始化的目标沿用源的分配器；切换必须发生在旧缓冲释放之后
     if (target_uninitialized)
         Class_Memory(dest) = Class_Memory(src);
@@ -105,7 +106,7 @@ void VXBitArray_copy(XBitArray* dest, const XBitArray* src)
             size_t bytes = BYTE_COUNT(XContainerSize(src));
             void* newData = XContainer_malloc(dest, bytes);
             if (newData) {
-                memcpy(newData, XContainerDataPtr(src), bytes);
+                XMemcpy(newData, XContainerDataPtr(src), bytes);
                 XContainerDataPtr(dest) = newData;
             }
             else {
@@ -141,7 +142,7 @@ void VXBitArray_move(XBitArray* dest, XBitArray* src)
     }
 
     // 转移所有权
-    memcpy((XClass*)dest + 1, (XClass*)src + 1, sizeof(XBitArray) - sizeof(XClass));
+    XMemcpy((XClass*)dest + 1, (XClass*)src + 1, sizeof(XBitArray) - sizeof(XClass));
     Class_Memory(dest) = source_memory;
 
     // 清空源对象
@@ -268,7 +269,7 @@ static void XBitArray_init_with_memory(XBitArray* array, size_t initialBitCount,
         XSharedData* sd = XSharedData_create_ex(NULL, initialBytes, XContainer_memory(array));
         if (sd) {
             XContainerSetDataPtr(array, sd);
-            memset(sd->data, 0, initialBytes);
+            XMemset(sd->data, 0, initialBytes);
         }
         else {
             XContainerSetDataPtr(array, NULL);
@@ -278,7 +279,7 @@ static void XBitArray_init_with_memory(XBitArray* array, size_t initialBitCount,
         void* raw = XContainer_malloc(array, initialBytes);
         if (raw) {
             XContainerDataPtr(array) = raw;
-            memset(raw, 0, initialBytes);
+            XMemset(raw, 0, initialBytes);
         }
         else {
             XContainerDataPtr(array) = NULL;
@@ -352,7 +353,7 @@ bool XBitArray_resize(XBitArray* array, size_t newBitCount)
             // 拷贝旧数据
             void* oldData = XContainerSharedDataPtr(array);
             if (oldData && oldBytes > 0)
-                memcpy(newSd->data, oldData, oldBytes);
+                XMemcpy(newSd->data, oldData, oldBytes);
             XSharedData_release((XSharedData*)XContainerDataPtr(array), XContainer_memory(array));
             XContainerSetDataPtr(array, newSd);
         }
@@ -379,7 +380,7 @@ void XBitArray_fill(XBitArray* array, bool value)
     size_t remBits = XBitArray_count(array) % 8;
     uint8_t* data = (uint8_t*)XBitArray_data(array);
 
-    memset(data, value ? 0xFF : 0x00, fullBytes);
+    XMemset(data, value ? 0xFF : 0x00, fullBytes);
     if (remBits > 0) {
         uint8_t mask = (0xFF << (8 - remBits)) & 0xFF;
         data[fullBytes] = value ? mask : 0x00;
@@ -451,7 +452,7 @@ bool XBitArray_readBits(const XBitArray* array, size_t startIndex, size_t bitCou
     size_t requiredBytes = (bitCount + 7) / 8;
     if (destByteLen < requiredBytes) return false;
 
-    memset(dest, 0, requiredBytes);
+    XMemset(dest, 0, requiredBytes);
     const uint8_t* data = (const uint8_t*)XBitArray_data_const(array);
     XBitOrder bitOrder = array->m_bitOrder;
 

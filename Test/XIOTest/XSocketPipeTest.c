@@ -29,6 +29,7 @@
  * @note 非 Windows 平台没有命名管道 ⇒ 整套跳过（不算失败）。
  */
 #include "XIOTest.h"
+#include "XMemory.h"
 #include "XTcpSocket.h"
 #include "XAbstractSocket.h"
 /* 私有头：本地流连接的唯一入口（MySQL 客户端也用它）。
@@ -86,7 +87,7 @@ static void sp_make_name(char* buf, size_t n, int idx)
 /** @brief 建管道服务端实例（还不 accept）。 */
 static bool sp_server_create(SpServer* s, const char* path)
 {
-    memset(s, 0, sizeof(*s));
+    XMemset(s, 0, sizeof(*s));
     snprintf(s->path, sizeof(s->path), "%s", path);
     s->hPipe = CreateNamedPipeA(path,
                                 PIPE_ACCESS_DUPLEX,
@@ -234,9 +235,9 @@ static bool sp_connect_and_bidirectional(void)
         sp_server_close(&server);
         return false;
     }
-    memset(in, 0, sizeof(in));
+    XMemset(in, 0, sizeof(in));
     got = sp_server_read(&server, in, kLen);
-    if (got != kLen || memcmp(in, out, kLen) != 0) {
+    if (got != kLen || XMemcmp(in, out, kLen) != 0) {
         XPrintf("  [失败] 服务端收到的 %d 字节与发出不符\n", got);
         sp_client_close(cli);
         sp_server_close(&server);
@@ -250,7 +251,7 @@ static bool sp_connect_and_bidirectional(void)
         sp_server_close(&server);
         return false;
     }
-    memset(in, 0, sizeof(in));
+    XMemset(in, 0, sizeof(in));
     got = 0;
     {
         /* 管道读是同步的：框架侧没有就绪事件 ⇒ 只能靠「读环空时直取内核」
@@ -267,7 +268,7 @@ static bool sp_connect_and_bidirectional(void)
             XThread_msleep(2);
         }
     }
-    if (got != kLen || memcmp(in, out, kLen) != 0) {
+    if (got != kLen || XMemcmp(in, out, kLen) != 0) {
         XPrintf("  [失败] 客户端只收到 %d/%d 字节（管道读方向没交付数据）\n",
                 got, kLen);
         XPrintf("  [诊断] 管道读路径：后端 XDeviceNetwork_socketRead 对 namedPipe "
@@ -423,7 +424,7 @@ static bool sp_large_block_no_truncation(void)
         sp_server_close(&server);
         return false;
     }
-    if (memcmp(in, out, kTotal) != 0) {
+    if (XMemcmp(in, out, kTotal) != 0) {
         XPrintf("  [失败] 64KB 内容不符（截断/错位）\n");
         sp_client_close(cli);
         sp_server_close(&server);
@@ -454,7 +455,7 @@ static bool sp_large_block_no_truncation(void)
             }
             XThread_msleep(2);
         }
-        if (n != kBack || memcmp(in, back, kBack) != 0) {
+        if (n != kBack || XMemcmp(in, back, kBack) != 0) {
             XPrintf("  [失败] 客户端反向只收到 %lld/%d 字节（管道读方向没交付数据）\n",
                     (long long)n, kBack);
             sp_client_close(cli);
@@ -554,7 +555,7 @@ static bool sp_write_backpressure_full(void)
         sp_server_close(&server);
         return false;
     }
-    if (memcmp(in, out, kTotal) != 0) {
+    if (XMemcmp(in, out, kTotal) != 0) {
         XPrintf("  [失败] 1MB 内容不符（背压续发后乱序/损坏）\n");
         sp_client_close(cli);
         sp_server_close(&server);

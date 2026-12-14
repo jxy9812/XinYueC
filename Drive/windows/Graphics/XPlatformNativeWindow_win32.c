@@ -131,6 +131,14 @@
 #include "XMemory.h"
 #include "XAbstractNetIoRing.h"
 #include <windows.h>
+#if XACCESSIBLE_ON && XPLATFORMACCESSIBILITY_UIA_ON
+/* 2026-12-12 Windows 批次：UIA 根 provider 入口（定义在
+ * XPlatformAccessibility_win32.c；该单元只在 Windows + UIA 开时编译）。
+ * 不在公共头暴露 HWND 类型（公共层禁含 windows.h）。 */
+bool XPlatformAccessibilityWin32_handleGetObject(HWND hwnd, WPARAM wParam,
+                                                 LPARAM lParam,
+                                                 LRESULT* outResult);
+#endif
 #include <imm.h>
 #include <shellapi.h>
 #include <string.h>
@@ -556,7 +564,7 @@ static bool xpwn_ensureInstance(void)
     g_xpwnInstance = GetModuleHandleW(NULL);
     if (!g_xpwnInstance) return false;
     if (g_xpwnClassRegistered) return true;
-    memset(&wc, 0, sizeof(wc));
+    XMemset(&wc, 0, sizeof(wc));
     wc.cbSize = sizeof(wc);
     wc.style = CS_HREDRAW | CS_VREDRAW | CS_DBLCLKS; /* CS_DBLCLKS：接收双击系列消息。 */
     wc.lpfnWndProc = xpwn_wndProc;
@@ -1638,7 +1646,7 @@ static bool xpwn_handlePointerTouch(HWND hwnd, XWNPendingEntry* entry,
         return false;
     }
 
-    memset(pts, 0, sizeof(pts));
+    XMemset(pts, 0, sizeof(pts));
     if (pointerType == PT_TOUCH) {
         XPwnPointerTouchInfo frame[XPWN_MAX_POINTER_FRAME];
         UINT32 frameCount = 0;
@@ -1697,7 +1705,7 @@ static bool xpwn_handlePointerTouch(HWND hwnd, XWNPendingEntry* entry,
     } else {
         XPwnPointerPenInfo penInfo;
         int penCanceled;
-        memset(&penInfo, 0, sizeof(penInfo));
+        XMemset(&penInfo, 0, sizeof(penInfo));
         if (!g_xpwnGetPointerPenInfo(pointerId, &penInfo))
             return true; /* 取笔信息失败：仍消费（抑制提升）。 */
         /* 帧去重同触摸分支：笔信息取走后丢弃同帧其余排队消息。 */
@@ -1800,6 +1808,17 @@ static LRESULT CALLBACK xpwn_wndProc(HWND hwnd, UINT msg,
     if (entry) window = entry->m_window;
 
     switch (msg) {
+    case WM_GETOBJECT:
+    {
+        LRESULT uiaResult = 0;
+#if XACCESSIBLE_ON && XPLATFORMACCESSIBILITY_UIA_ON
+        if (XPlatformAccessibilityWin32_handleGetObject(hwnd, wParam, lParam,
+                                                        &uiaResult))
+            return uiaResult;
+#endif
+        (void)uiaResult;
+        break; /* 非 UiaRootObjectId：交 DefWindowProc 的默认处理。 */
+    }
     case WM_PAINT:
     {
         PAINTSTRUCT ps;
@@ -2270,7 +2289,7 @@ static LRESULT CALLBACK xpwn_wndProc(HWND hwnd, UINT msg,
                 XWindowSystemInterface_handleEnterEvent(
                     entry->m_window, position, &globalPosition);
                 entry->m_mouseInside = true;
-                memset(&tme, 0, sizeof(tme));
+                XMemset(&tme, 0, sizeof(tme));
                 tme.cbSize = sizeof(tme);
                 tme.dwFlags = TME_LEAVE;
                 tme.hwndTrack = hwnd;
@@ -2617,7 +2636,7 @@ static void xpwn_screenFill(XScreen* screen, const wchar_t* deviceName,
     name[sizeof(name) - 1] = '\0';
     if (name[0] == '\\' && name[1] == '\\' &&
         name[2] == '.' && name[3] == '\\')
-        memmove(name, name + 4, strlen(name + 4) + 1);
+        XMemmove(name, name + 4, strlen(name + 4) + 1);
     XScreen_setName_2(screen, name);
     XScreen_setGeometry(screen, &geometry);
     XScreen_setAvailableGeometry(screen, &available);
@@ -2712,7 +2731,7 @@ static BOOL CALLBACK xpwn_monitorEnumProc(HMONITOR monitor, HDC dc,
 static void xpwn_screensInit(void)
 {
     XPwnScreenEnumState state;
-    memset(&state, 0, sizeof(state));
+    XMemset(&state, 0, sizeof(state));
     if (g_xpwnScreensInitDone) return;
     g_xpwnScreensInitDone = true;
     /* R19 时序契约：本函数创建屏幕 DC（xpwn_screenFill → CreateDCW），
@@ -2767,7 +2786,7 @@ static void xpwn_screensRefresh(void)
     int i;
     if (!g_xpwnScreensInitDone) return; /* 未登记过：交给惰性 init。 */
     if (!xpwn_dpiAwarenessEnabled()) return; /* unaware 旧行为。 */
-    memset(&state, 0, sizeof(state));
+    XMemset(&state, 0, sizeof(state));
     EnumDisplayMonitors(NULL, NULL, xpwn_monitorEnumProc, (LPARAM)&state);
     if (state.m_seen <= 0) return;
     /* 消失监视器：倒序移除+压实，保证 memmove 不影响未处理槽位。 */
@@ -2859,20 +2878,20 @@ static void xpwn_screenRemove(XScreen* screen)
     XClassDelete((XClass*)screen);
     /* 4) R22 槽位压实：尾段前移 + count−−（对标 posix 数组管理）。 */
     if (index < g_xpwnScreenCount - 1) {
-        memmove(&g_xpwnScreens[index], &g_xpwnScreens[index + 1],
+        XMemmove(&g_xpwnScreens[index], &g_xpwnScreens[index + 1],
                 sizeof(XScreen*) * (size_t)(g_xpwnScreenCount - 1 - index));
-        memmove(&g_xpwnScreenDevices[index], &g_xpwnScreenDevices[index + 1],
+        XMemmove(&g_xpwnScreenDevices[index], &g_xpwnScreenDevices[index + 1],
                 sizeof(g_xpwnScreenDevices[0]) *
                     (size_t)(g_xpwnScreenCount - 1 - index));
-        memmove(&g_xpwnScreenNativeRects[index],
+        XMemmove(&g_xpwnScreenNativeRects[index],
                 &g_xpwnScreenNativeRects[index + 1],
                 sizeof(RECT) * (size_t)(g_xpwnScreenCount - 1 - index));
     }
     --g_xpwnScreenCount;
     g_xpwnScreens[g_xpwnScreenCount] = NULL;
-    memset(&g_xpwnScreenDevices[g_xpwnScreenCount], 0,
+    XMemset(&g_xpwnScreenDevices[g_xpwnScreenCount], 0,
            sizeof(g_xpwnScreenDevices[0]));
-    memset(&g_xpwnScreenNativeRects[g_xpwnScreenCount], 0, sizeof(RECT));
+    XMemset(&g_xpwnScreenNativeRects[g_xpwnScreenCount], 0, sizeof(RECT));
     /* 5) R20-④ 复查簿记：残留 m_screen 清零（防复用槽投毒）。 */
     for (k = 0; k < XPWN_MAX_WINDOWS; ++k) {
         if (g_xpwnEntries[k].m_screen == screen)
@@ -3560,7 +3579,7 @@ static int xpwn_clipHtmlHeaderValue(const char* payload, int payloadLen,
     if (limit > 512) limit = 512; /* 协议头区域恒在载荷前部。 */
     for (i = 0; i < limit; ++i) {
         if (payload[i] == key[0] &&
-            memcmp(payload + i, key, (size_t)keyLen) == 0) {
+            XMemcmp(payload + i, key, (size_t)keyLen) == 0) {
             int value = 0;
             int j = i + keyLen;
             if (j >= payloadLen || payload[j] != ':') continue;
@@ -4138,7 +4157,7 @@ bool XPlatformNativeWindow_attachForeign(XWindow* window, XWindowId nativeId)
         oldProc = NULL;
     }
     /* memset 全零覆盖含 R20-① 的 m_screen（attachForeign 语义=全新簿记）。 */
-    memset(entry, 0, sizeof(*entry));
+    XMemset(entry, 0, sizeof(*entry));
     entry->m_hwnd = hwnd;
     entry->m_window = window;
     entry->m_oldProc = oldProc;
@@ -4924,7 +4943,7 @@ XPixmap* XPlatformNativeWindow_grabWindow(XWindowId window,
         ReleaseDC(hwnd, sourceDc);
         return NULL;
     }
-    memset(&info, 0, sizeof(info));
+    XMemset(&info, 0, sizeof(info));
     info.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
     info.bmiHeader.biWidth = width;
     info.bmiHeader.biHeight = -height;
@@ -5047,7 +5066,7 @@ static bool xpwn_presentRect(XWNPendingEntry* entry, const XImage* image,
                       (size_t)srect->x * XPWN_PIXEL_BYTES,
                (size_t)w * XPWN_PIXEL_BYTES);
     }
-    memset(&bmi, 0, sizeof(bmi));
+    XMemset(&bmi, 0, sizeof(bmi));
     bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
     bmi.bmiHeader.biWidth = w;
     /* 负高度 = 自顶向下 DIB：与 XImage 每行自顶向下的内存布局一致。 */
@@ -5132,7 +5151,7 @@ static bool xpwn_presentRectRotated(XWNPendingEntry* entry,
                     XPWN_PIXEL_BYTES);
         }
     }
-    memset(&bmi, 0, sizeof(bmi));
+    XMemset(&bmi, 0, sizeof(bmi));
     bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
     bmi.bmiHeader.biWidth = w;
     bmi.bmiHeader.biHeight = -h; /* top-down：设备像素下标 y 向下。 */

@@ -854,14 +854,22 @@ static XWidget* xtabwidget_cornerSlot(const XTabWidget* self, int corner)
                                             : self->m_cornerWidgetLeft;
 }
 
-/** @brief 指定角部件的尺寸提示（未设置 ⇒ (0,0)；minimum=true 取最小值提示）。 */
+/** @brief 指定角部件的尺寸提示（未设置或不可见 ⇒ (0,0)；
+ *         minimum=true 取最小值提示）。
+ * @details Qt 只统计**可见**角部件——三处尺寸计算都带
+ *          `&& leftCornerWidget->isVisible()` / `rightCornerWidget->isVisible()`
+ *          闸：sizeHint qtabwidget.cpp:845-848、minimumSizeHint :885-888、
+ *          heightForWidth :921-924。XWidget_isVisible 即
+ *          QWidget::isVisible 的生效可见性（XWidget.c:9432 /
+ *          XWidget_effectiveVisible），故这一处闸同时覆盖
+ *          sizeHint/minimumSizeHint/heightForWidth 三条路径。 */
 static XSize xtabwidget_cornerHint(const XTabWidget* self, int corner,
                                    bool minimum)
 {
     XSize out;
     XWidget* widget = xtabwidget_cornerSlot(self, corner);
     XSize_init(&out, 0, 0);
-    if (!widget) return out;
+    if (!widget || !XWidget_isVisible(widget)) return out;
     out = minimum ? XWidget_minimumSizeHint_base(widget)
                   : XWidget_sizeHint_base(widget);
     if (out.width < 0) out.width = 0;
@@ -1037,13 +1045,13 @@ static int xtabwidget_heightForWidth(XTabWidget* self, int width)
     rc = xtabwidget_cornerHint(self, XTABWIDGET_CORNER_TOPRIGHT, false);
     t = xtabwidget_barHint(self);
     horizontal = xtabwidget_barIsHorizontal(self);
-    /* qtabwidget.cpp:939：contentsWidth = width - padding.width()。 */
+    /* qtabwidget.cpp:939：contentsWidth = width - padding.width()。
+     * Qt 原文对退化输入不钳位（宽度可小于 padding ⇒ 内容宽为负，直接交给
+     * 页栈 heightForWidth），此处逐字同式，不提前钳 0。 */
     contentsWidth = width - padding.width;
-    if (contentsWidth < 0) contentsWidth = 0;
     stackWidth = contentsWidth;
     if (!horizontal)
         stackWidth -= xtabwidget_max3(t.width, lc.width, rc.width);
-    if (stackWidth < 0) stackWidth = 0;
     for (i = 0; i < self->m_count; ++i) {
         XSize pageMin;
         int hfw;
@@ -1549,7 +1557,42 @@ void XTabWidget_setTabWhatsThis_2(XTabWidget* self, int index,
 
 void XTabWidget_setTabVisible(XTabWidget* self, int index, bool visible)
 {
-    if (self) XTabBar_setTabVisible(self->m_tabBarActive, index, visible);
+    XWidget* page;
+    bool currentVisible;
+    if (!self || !self->m_tabBarActive) return;
+    if (index < 0 || index >= self->m_count) return;
+    /* 对标 QTabWidget::setTabVisible（qtabwidget.cpp:553-568 原文四步）：
+     *   QWidget *widget = d->stack->widget(index);
+     *   bool currentVisible = d->tabs->isTabVisible(d->tabs->currentIndex());
+     *   d->tabs->setTabVisible(index, visible);
+     *   if (!visible) { if (widget) widget->setVisible(false); }
+     *   else if (!currentVisible) { setCurrentIndex(index);
+     *                               if (widget) widget->setVisible(true); }
+     *   setUpLayout();
+     * X 的页栈条目 = m_pages[index]（页容器；m_clients[index] 是由
+     * xtabwidget_showCurrent 随切页联动的内容控件）。currentVisible 必须
+     * 在转发**之前**取：隐藏当前页签时页签条会改选右邻（可见）页签并发
+     * currentChanged ⇒ 页面显隐由转发槽更新；但当**全部页签都隐藏**时
+     * QTabBar 不改选、不发信号（XTabBar.c:4008-4018 同 Qt 口径），此刻
+     * 页面必须由本函数显式隐藏；反之从全隐藏态复显任页签时 currentVisible
+     * 为 false ⇒ 按 Qt 走 setCurrentIndex(index) 改选并显页（若页签条当前
+     * 索引恰好仍是该页签，setCurrentIndex 同值早退不发信号 ⇒ 显式显页是
+     * 必须的，Qt 原文 :564-565 同款）。 */
+    page = self->m_pages[index];
+    currentVisible =
+        XTabBar_isTabVisible(self->m_tabBarActive,
+                             XTabBar_currentIndex(self->m_tabBarActive));
+    XTabBar_setTabVisible(self->m_tabBarActive, index, visible);
+    if (!visible) {
+        if (page) XWidget_setVisible(page, false);
+    } else if (!currentVisible) {
+        XTabWidget_setCurrentIndex(self, index);
+        if (page) XWidget_setVisible(page, true);
+    }
+    /* Qt 尾部 setUpLayout()（qtabwidget.cpp:567）：页签显隐改变页签条/页
+     * 首选尺寸，刷容器缓存并通知父布局（同 setTabText/setTabIcon 的落法）。 */
+    xtabwidget_updateSizeHint(self);
+    XWidget_updateGeometry((XWidget*)self);
 }
 bool XTabWidget_isTabVisible(const XTabWidget* self, int index)
 {

@@ -160,7 +160,7 @@ void XGuiRemoteCodec_convertPixels(const uint8_t* src,
         return; /* 线上枚举仅两个值, 非法组合(不存在)按防御性空操作。 */
     }
     if (srcFormat == dstFormat) {
-        memcpy(dst, src, (size_t)pixelCount * (size_t)sb);
+        XMemcpy(dst, src, (size_t)pixelCount * (size_t)sb);
         return;
     }
 
@@ -222,7 +222,7 @@ static int xrc_raw_encode(const uint8_t* wire, int wireStride,
         return -XGUI_REMOTE_CODEC_ERR_DST_TOO_SMALL;
     }
     for (int y = 0; y < h; ++y) {
-        memcpy(dst + (size_t)y * rowBytes,
+        XMemcpy(dst + (size_t)y * rowBytes,
                wire + (size_t)y * (size_t)(unsigned int)wireStride,
                rowBytes);
     }
@@ -248,7 +248,7 @@ static void xrc_rle_put(XrcRleSink* s, const uint8_t* bytes, size_t n)
         s->overflow = true;
         return;
     }
-    memcpy(s->dst + s->pos, bytes, n);
+    XMemcpy(s->dst + s->pos, bytes, n);
     s->pos += n;
 }
 
@@ -263,7 +263,7 @@ static bool xrc_px_eq(const uint8_t* a, const uint8_t* b, int bpp)
         return a[0] == b[0] && a[1] == b[1] &&
                a[2] == b[2] && a[3] == b[3];
     }
-    return memcmp(a, b, (size_t)bpp) == 0;
+    return XMemcmp(a, b, (size_t)bpp) == 0;
 }
 
 /** @brief 冲刷一段待定字面量[start, start+count), 补控制字节后按行分块
@@ -487,7 +487,7 @@ static bool xrc_writer_repeat(XrcTileWriter* t, const uint8_t* unit, size_t coun
         uint8_t* out = t->dst + (size_t)t->row * (size_t)(unsigned int)t->stride +
                        (size_t)t->col * (size_t)(unsigned int)t->db;
         for (size_t k = 0; k < take; ++k) {
-            memcpy(out + k * (size_t)(unsigned int)t->db, one,
+            XMemcpy(out + k * (size_t)(unsigned int)t->db, one,
                    (size_t)(unsigned int)t->db);
         }
         t->col += (int)take;
@@ -614,7 +614,7 @@ int XGuiRemoteCodec_encodeTile(const uint8_t* srcPixels, int srcStrideBytes,
         }
         haveScratch = true;
         for (int y = 0; y < h; ++y) { /* zlib 需连续源: 去行填充。 */
-            memcpy(tmp + (size_t)y * (size_t)(unsigned int)w * (size_t)(unsigned int)sb,
+            XMemcpy(tmp + (size_t)y * (size_t)(unsigned int)w * (size_t)(unsigned int)sb,
                    srcPixels + (size_t)y * (size_t)(unsigned int)srcStrideBytes,
                    (size_t)(unsigned int)w * (size_t)(unsigned int)sb);
         }

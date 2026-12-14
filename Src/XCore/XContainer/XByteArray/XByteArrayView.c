@@ -6,6 +6,7 @@
 * @note XByteArrayView 是值类型，不分配堆内存，不涉及虚函数表。
 */
 #include "XByteArrayView.h"
+#include "XMemory.h"
 #if XByteArray_ON
 #include "XByteArray.h"      ///< XByteArray 容器，用于从 XByteArray 构造视图
 #include <string.h>          ///< memcmp、memchr、strlen 等内存操作
@@ -339,7 +340,7 @@ int64_t XByteArrayView_indexOf(const XByteArrayView* self, const XByteArrayView*
     int64_t searchEnd = self->m_size - a->m_size;
     for (int64_t i = from; i <= searchEnd; i++)
     {
-        if (memcmp(self->m_data + i, a->m_data, (size_t)a->m_size) == 0)
+        if (XMemcmp(self->m_data + i, a->m_data, (size_t)a->m_size) == 0)
             return i;
     }
     return -1;
@@ -388,7 +389,7 @@ int64_t XByteArrayView_lastIndexOf_from(const XByteArrayView* self, const XByteA
 
     for (int64_t i = from; i >= 0; i--)
     {
-        if (memcmp(self->m_data + i, a->m_data, (size_t)a->m_size) == 0)
+        if (XMemcmp(self->m_data + i, a->m_data, (size_t)a->m_size) == 0)
             return i;
     }
     return -1;
@@ -464,7 +465,7 @@ bool XByteArrayView_startsWith(const XByteArrayView* self, const XByteArrayView*
         return false;
     if (other->m_size == 0)
         return true;
-    return (memcmp(self->m_data, other->m_data, (size_t)other->m_size) == 0);
+    return (XMemcmp(self->m_data, other->m_data, (size_t)other->m_size) == 0);
 }
 
 bool XByteArrayView_startsWith_char(const XByteArrayView* self, uint8_t c)
@@ -482,7 +483,7 @@ bool XByteArrayView_endsWith(const XByteArrayView* self, const XByteArrayView* o
         return false;
     if (other->m_size == 0)
         return true;
-    return (memcmp(self->m_data + (self->m_size - other->m_size),
+    return (XMemcmp(self->m_data + (self->m_size - other->m_size),
                    other->m_data, (size_t)other->m_size) == 0);
 }
 
@@ -521,7 +522,7 @@ int32_t XByteArrayView_compare(const XByteArrayView* self, const XByteArrayView*
     else
     {
         /* 大小写敏感比较 */
-        cmp = minSize > 0 ? memcmp(self->m_data, a->m_data, (size_t)minSize) : 0;
+        cmp = minSize > 0 ? XMemcmp(self->m_data, a->m_data, (size_t)minSize) : 0;
         if (cmp != 0)
             return (cmp < 0) ? -1 : 1;
     }
@@ -543,7 +544,7 @@ bool XByteArrayView_equal(const XByteArrayView* lhs, const XByteArrayView* rhs)
         return false;
     if (lhs->m_size == 0)
         return true;
-    return (memcmp(lhs->m_data, rhs->m_data, (size_t)lhs->m_size) == 0);
+    return (XMemcmp(lhs->m_data, rhs->m_data, (size_t)lhs->m_size) == 0);
 }
 
 /* ============================== 裁剪操作 ============================== */
@@ -592,7 +593,7 @@ static const char* view_to_cstr(const XByteArrayView* self, char* buf, size_t bu
         return NULL;
     if ((size_t)self->m_size >= bufsize)
         return NULL;
-    memcpy(buf, self->m_data, (size_t)self->m_size);
+    XMemcpy(buf, self->m_data, (size_t)self->m_size);
     buf[self->m_size] = '\0';
     return buf;
 }

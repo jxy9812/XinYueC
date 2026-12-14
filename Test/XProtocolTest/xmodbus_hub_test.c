@@ -718,10 +718,12 @@ int XModbusHubTest_runEx(int portA, int portB)
         CHECK(waitUntil(predValEq, &pir, 5000), "IR v0 == 7 (A i=0)");
     }
     {
-        /* C 的 RTU RX 待办：占位验收（查询接口不崩溃）。 */
+        /* C 的 RTU RX 待办：占位验收（查询接口不崩溃）。映射槽存在但从未
+         * 回填时缓存初值是 0（不是未映射的 0xFFFF）——同样算「可用」。 */
         uint16_t v16 = 0xFFFF;
         XModbusHub_value(hub, XModbusInputRegisters, 16, &v16);
-        CHECK(v16 == 7 || v16 == 0xFFFF, "IR v16 查询接口可用(RTU RX 待办)");
+        CHECK(v16 == 7 || v16 == 0 || v16 == 0xFFFF,
+              "IR v16 查询接口可用(RTU RX 待办)");
     }
     CHECK(g_cnt.valueChangedDi > 0, "valueChanged 信号(type=DI)已发射");
 

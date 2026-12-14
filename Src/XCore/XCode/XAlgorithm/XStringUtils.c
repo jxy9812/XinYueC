@@ -390,7 +390,7 @@ ConvStatus float_to_str(float num, char* buf, size_t buf_size, int precision) {
                         }
                         else {
                             // 最高位进位，需要插入新数字
-                            memmove(temp_buf + 1, temp_buf, temp_ptr - temp_buf);
+                            XMemmove(temp_buf + 1, temp_buf, temp_ptr - temp_buf);
                             temp_buf[0] = '1';
                             temp_ptr++;
                             break;
@@ -486,7 +486,7 @@ ConvStatus float_to_str(float num, char* buf, size_t buf_size, int precision) {
 
                         if (carry_ptr < temp_buf) {
                             // 整数部分全是9，需要在开头加1
-                            memmove(temp_buf + 1, temp_buf, temp_ptr - temp_buf);
+                            XMemmove(temp_buf + 1, temp_buf, temp_ptr - temp_buf);
                             temp_buf[0] = '1';
                             temp_ptr++;
                         }
@@ -526,7 +526,7 @@ ConvStatus float_to_str(float num, char* buf, size_t buf_size, int precision) {
     if (is_negative) {
         *ptr++ = '-';
     }
-    memcpy(ptr, temp_buf, temp_ptr - temp_buf);
+    XMemcpy(ptr, temp_buf, temp_ptr - temp_buf);
     ptr += temp_ptr - temp_buf;
     *ptr = '\0';  // 添加终止符
 
@@ -660,7 +660,7 @@ ConvStatus double_to_str(double num, char* buf, size_t buf_size, int precision) 
                         }
                         else {
                             // 最高位进位，需要插入新数字
-                            memmove(temp_buf + 1, temp_buf, temp_ptr - temp_buf);
+                            XMemmove(temp_buf + 1, temp_buf, temp_ptr - temp_buf);
                             temp_buf[0] = '1';
                             temp_ptr++;
                             break;
@@ -756,7 +756,7 @@ ConvStatus double_to_str(double num, char* buf, size_t buf_size, int precision) 
 
                         if (carry_ptr < temp_buf) {
                             // 整数部分全是9，需要在开头加1
-                            memmove(temp_buf + 1, temp_buf, temp_ptr - temp_buf);
+                            XMemmove(temp_buf + 1, temp_buf, temp_ptr - temp_buf);
                             temp_buf[0] = '1';
                             temp_ptr++;
                         }
@@ -796,7 +796,7 @@ ConvStatus double_to_str(double num, char* buf, size_t buf_size, int precision) 
     if (is_negative) {
         *ptr++ = '-';
     }
-    memcpy(ptr, temp_buf, temp_ptr - temp_buf);
+    XMemcpy(ptr, temp_buf, temp_ptr - temp_buf);
     ptr += temp_ptr - temp_buf;
     *ptr = '\0';  // 添加终止符
 

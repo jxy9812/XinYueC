@@ -45,8 +45,12 @@
 
 /* ==================== 客户端落账 ==================== */
 
-/** 最近一条应答的命令号与载荷（分发回调落账，主流程轮询比对）。 */
+/** 最近一条应答的命令号与载荷（分发回调落账，主流程轮询比对）。
+ *  [2026-12-13] 必须按 requestId 过滤：PING 应答因超时重发可能出现
+ *  重复帧，如果只看「任意 Response」，延迟到达的旧 PING 应答会把
+ *  ADD 的等待条件抢先置位（cmd 不匹配 ⇒ 误判 ADD 失败）。 */
 static uint16_t g_cliRespCmd;
+static uint32_t g_cliExpectReqId; /**< 当前等待的 requestId（0=不过滤）。 */
 static uint8_t g_cliRespBuf[8];
 static uint32_t g_cliRespLen;
 /** 收到的状态推送条数与最后 counter。 */
@@ -72,6 +76,7 @@ static uint32_t g_fileLastPercent; /**< 已打印到的进度（每 25% 一条�
 static void demo_client_reset(void)
 {
     g_cliRespCmd = 0;
+    g_cliExpectReqId = 0;
     g_cliRespLen = 0;
     g_cliStateCount = 0;
     g_cliLastStateCounter = 0;
@@ -102,11 +107,13 @@ static void demo_client_dispatch(XLinkSession* self,
         return;
 
     if (frame->m_msgClass == XLinkMsgClass_Response) {
+        if (g_cliExpectReqId != 0 && frame->m_requestId != g_cliExpectReqId)
+            return; /* 旧请求的迟到/重复应答：不是当前等待的那一帧。 */
         g_cliRespCmd = frame->m_msgCode;
         g_cliRespLen = frame->m_payloadLen < sizeof(g_cliRespBuf)
                            ? frame->m_payloadLen : sizeof(g_cliRespBuf);
         if (payload && g_cliRespLen)
-            memcpy(g_cliRespBuf, payload, g_cliRespLen);
+            XMemcpy(g_cliRespBuf, payload, g_cliRespLen);
     } else if (frame->m_msgClass == XLinkMsgClass_Publish) {
         uint32_t topic = 0;
         uint32_t tick = 0;
@@ -458,6 +465,7 @@ int XLinkDemo_client_flow(uint16_t port)
         DEMO_LOG0("client", "PING 下发失败");
         goto fail;
     }
+    g_cliExpectReqId = reqId;
     DEMO_LOG("client", "CMD_PING seq=42 已下发（reqId=%u）", reqId);
     if (!demo_client_wait(demo_cond_resp, 2000)
         || g_cliRespCmd != XLINK_DEMO_CMD_PING || g_cliRespLen < 1
@@ -476,6 +484,7 @@ int XLinkDemo_client_flow(uint16_t port)
     XMemory_write_data(&out[4], XBYTE_ORDER_LITTLE_ENDIAN,
                        (const uint8_t*)&wire32, sizeof(wire32));
     XLinkSession_sendRequest(session, XLINK_DEMO_CMD_ADD, out, 8, &reqId);
+    g_cliExpectReqId = reqId;
     DEMO_LOG("client", "CMD_ADD 3+4 已下发（reqId=%u）", reqId);
     if (!demo_client_wait(demo_cond_resp, 2000)
         || g_cliRespCmd != XLINK_DEMO_CMD_ADD || g_cliRespLen < 4) {
@@ -494,6 +503,7 @@ int XLinkDemo_client_flow(uint16_t port)
     /* --- 3) SLOW：异步应答（600ms 后补回执，期间状态推送照常到达） --- */
     g_cliRespCmd = 0;
     XLinkSession_sendRequest(session, XLINK_DEMO_CMD_SLOW, NULL, 0, &reqId);
+    g_cliExpectReqId = reqId;
     DEMO_LOG("client", "CMD_SLOW 已下发（reqId=%u）", reqId);
     if (!demo_client_wait(demo_cond_resp, 3000)
         || g_cliRespCmd != XLINK_DEMO_CMD_SLOW) {

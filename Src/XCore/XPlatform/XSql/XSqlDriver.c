@@ -5,6 +5,7 @@
 #if XSQL_ON
 
 #include "XSqlDriver.h"
+#include "XMemory.h"
 
 #include "XByteArray.h"
 #include "XDate.h"
@@ -291,7 +292,7 @@ XVtable* XSqlDriver_class_init(void)
 void XSqlDriver_init(XSqlDriver* driver, XSqlDriverType driverType, XSqlDbmsType dbmsType)
 {
     if (!driver) return;
-    memset(((unsigned char*)driver) + sizeof(XObject), 0, sizeof(*driver) - sizeof(XObject));
+    XMemset(((unsigned char*)driver) + sizeof(XObject), 0, sizeof(*driver) - sizeof(XObject));
     XObject_init((XObject*)driver);
     XClassSetVtable(driver, XSqlDriver);
     driver->m_driverType = driverType;
@@ -304,7 +305,7 @@ XSqlDriver* XSqlDriver_create_ex(XMemoryType memory, XSqlDriverType driverType, 
 {
     XSqlDriver* driver = (XSqlDriver*)XMemory_malloc(sizeof(XSqlDriver), memory);
     if (!driver) return NULL;
-    memset(driver, 0, sizeof(*driver));
+    XMemset(driver, 0, sizeof(*driver));
     XSqlDriver_init(driver, driverType, dbmsType);
     Set_Class_Memory(driver, memory); Set_Class_IsHeap(driver, true);
     return driver;

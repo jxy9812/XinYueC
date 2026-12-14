@@ -291,7 +291,7 @@ void XTestMenu_XTcpSocketTest(XTestMenu* root)
         XTestMenu_setActionFunction(action, XTcpSocketConnectTest);
     }
     {
-        XAction* action = XTestMenu_addAction(menu, "TCP客户端");
+        XAction* action = XTestMenu_addAction(menu, "TCP客户端（需交互输入）");
         XTestMenu_setActionFunction(action, XTcpSocketClientTest);
     }
 }

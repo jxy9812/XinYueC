@@ -99,7 +99,7 @@ static void imageDisplaySize(const XMediaFile* media, int* width, int* height)
     const uint8_t* bytes = media ? XMediaFile_contents(media) : NULL;
     size_t size = media ? XMediaFile_contentsSize(media) : 0;
     static const uint8_t pngSignature[8] = { 0x89, 'P', 'N', 'G', 0x0d, 0x0a, 0x1a, 0x0a };
-    if (bytes && size >= 24 && memcmp(bytes, pngSignature, sizeof(pngSignature)) == 0) {
+    if (bytes && size >= 24 && XMemcmp(bytes, pngSignature, sizeof(pngSignature)) == 0) {
         uint32_t pngWidth = readBigEndianUInt32(bytes + 16);
         uint32_t pngHeight = readBigEndianUInt32(bytes + 20);
         if (pngWidth > 0 && pngHeight > 0 && pngWidth <= 100000 && pngHeight <= 100000) {
@@ -136,7 +136,7 @@ static bool saveWorksheetDrawing(XZipWriter* zip, const XWorksheet* ws,
         "xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\">");
 
     XRelationships drawingRels;
-    memset(&drawingRels, 0, sizeof(drawingRels));
+    XMemset(&drawingRels, 0, sizeof(drawingRels));
     drawingRels.m_relationships = XVector_Create(XlsxRelationship);
 
     bool ok = drawingRels.m_relationships != NULL;
@@ -282,7 +282,7 @@ static bool saveChartsheetDrawing(XZipWriter* zip, const XChartsheet* chartsheet
     if (!ok) return false;
 
     XRelationships relations;
-    memset(&relations, 0, sizeof(relations));
+    XMemset(&relations, 0, sizeof(relations));
     relations.m_relationships = XVector_Create(XlsxRelationship);
     char target[128];
     snprintf(target, sizeof(target), "../charts/chart%d.xml", chartIndex);
@@ -317,7 +317,7 @@ XDocument* XDocument_create(void)
 {
     XDocument* self = (XDocument*)XMalloc_System(sizeof(XDocument));
     if (!self) return NULL;
-    memset(self, 0, sizeof(XDocument));
+    XMemset(self, 0, sizeof(XDocument));
     self->m_workbook = XWorkbook_create(XAbstractOOXmlFile_F_NewFromScratch);
     self->m_docPropsApp = XDocPropsApp_create(XAbstractOOXmlFile_F_NewFromScratch);
     self->m_docPropsCore = XDocPropsCore_create(XAbstractOOXmlFile_F_NewFromScratch);
@@ -789,7 +789,7 @@ static bool documentSaveToZip(const XDocument* self, XZipWriter* zip) {
     /* ========== 创建根目录 .rels ========== */
     XRelationships rootRels;
     /* 初始化 */
-    memset(&rootRels, 0, sizeof(rootRels));
+    XMemset(&rootRels, 0, sizeof(rootRels));
     rootRels.m_relationships = XVector_Create(XlsxRelationship);
     if (!rootRels.m_relationships) return false;
     
@@ -808,7 +808,7 @@ static bool documentSaveToZip(const XDocument* self, XZipWriter* zip) {
     
     /* ========== 创建 xl/_rels/workbook.xml.rels ========== */
     XRelationships workbookRels;
-    memset(&workbookRels, 0, sizeof(workbookRels));
+    XMemset(&workbookRels, 0, sizeof(workbookRels));
     workbookRels.m_relationships = XVector_Create(XlsxRelationship);
     if (!workbookRels.m_relationships) return false;
     
@@ -905,7 +905,7 @@ static bool documentSaveToZip(const XDocument* self, XZipWriter* zip) {
         
         /* 写入工作表关系 (空的) */
         XRelationships wsRels;
-        memset(&wsRels, 0, sizeof(wsRels));
+        XMemset(&wsRels, 0, sizeof(wsRels));
         wsRels.m_relationships = XVector_Create(XlsxRelationship);
         size_t worksheetChartCount = ws && ws->m_chartFiles
             ? XVector_size_base((XContainer*)ws->m_chartFiles) : 0;
@@ -1277,7 +1277,7 @@ static XRelationships* loadPartRelationships(const XZipReader* zip, const XStrin
     char relationshipPath[512];
     size_t directoryLength = (size_t)(slash - part);
     if (directoryLength + strlen(slash + 1) + 14 >= sizeof(relationshipPath)) return NULL;
-    memcpy(relationshipPath, part, directoryLength);
+    XMemcpy(relationshipPath, part, directoryLength);
     relationshipPath[directoryLength] = '\0';
     snprintf(relationshipPath + directoryLength,
         sizeof(relationshipPath) - directoryLength, "/_rels/%s.rels", slash + 1);
@@ -1315,7 +1315,7 @@ static XString* resolvePartTarget(const XString* sourcePart, const XString* targ
         XClassDelete(relative);
         return NULL;
     }
-    memcpy(directory, source, directoryLength);
+    XMemcpy(directory, source, directoryLength);
     directory[directoryLength] = '\0';
     while (XString_startsWith_utf8(relative, "../", XChar_CaseSensitive)) {
         char* parent = strrchr(directory, '/');
@@ -1654,7 +1654,7 @@ static char* find_sheet_path_in_zip(const char* zipPath, const XString* sheetNam
     typedef struct { char rid[32]; char path[256]; } RelEntry;
     RelEntry rels[32];
     int relCount = 0;
-    memset(rels, 0, sizeof(rels));
+    XMemset(rels, 0, sizeof(rels));
 
     XString* relsPathStr = XString_create_utf8("xl/_rels/workbook.xml.rels");
     XByteArray* relXml = XZipReader_fileData(zip, relsPathStr);
@@ -1688,8 +1688,8 @@ static char* find_sheet_path_in_zip(const char* zipPath, const XString* sheetNam
                     if (idE && tgtE && idE > idS && tgtE > tgtS) {
                         size_t rl = (size_t)(idE - idS) < 31 ? (size_t)(idE - idS) : 31;
                         size_t tl = (size_t)(tgtE - tgtS) < 255 ? (size_t)(tgtE - tgtS) : 255;
-                        memcpy(rels[relCount].rid, idS, rl); rels[relCount].rid[rl] = '\0';
-                        memcpy(rels[relCount].path, tgtS, tl); rels[relCount].path[tl] = '\0';
+                        XMemcpy(rels[relCount].rid, idS, rl); rels[relCount].rid[rl] = '\0';
+                        XMemcpy(rels[relCount].path, tgtS, tl); rels[relCount].path[tl] = '\0';
                         /* 转换为绝对路径 */
                         if (rels[relCount].path[0] != '/') {
                             char tmp[256];
@@ -1743,8 +1743,8 @@ static char* find_sheet_path_in_zip(const char* zipPath, const XString* sheetNam
                 size_t rrl = (size_t)(ridE - ridS);
                 char tmpName[256] = {0}; char tmpRid[32] = {0};
                 if (nl < sizeof(tmpName) && rrl < sizeof(tmpRid)) {
-                    memcpy(tmpName, nameS, nl); tmpName[nl] = '\0';
-                    memcpy(tmpRid, ridS, rrl); tmpRid[rrl] = '\0';
+                    XMemcpy(tmpName, nameS, nl); tmpName[nl] = '\0';
+                    XMemcpy(tmpRid, ridS, rrl); tmpRid[rrl] = '\0';
                     XString* tmpRidStr = XString_create_utf8(tmpRid);
                     bool match = false;
                     if (sheetName && XString_equals_utf8(sheetName, tmpName, XChar_CaseSensitive)) match = true;
@@ -1754,7 +1754,7 @@ static char* find_sheet_path_in_zip(const char* zipPath, const XString* sheetNam
                             if (XString_equals_utf8(tmpRidStr, rels[i].rid, XChar_CaseSensitive)) {
                                 size_t pathLen = strlen(rels[i].path);
                                 result = (char*)XMalloc_System(pathLen + 1);
-                                if (result) { memcpy(result, rels[i].path, pathLen + 1); }
+                                if (result) { XMemcpy(result, rels[i].path, pathLen + 1); }
                                 break;
                             }
                         }
@@ -1853,7 +1853,7 @@ bool XDocument_saveAsCsv(const XDocument* self, const XString* csvFileName)
     /* 构建值矩阵（1索引 -> 0索引） */
     char*** matrix = (char***)XMalloc_System((size_t)maxRow * sizeof(char**));
     if (!matrix) { XFree_System(locs); return false; }
-    memset(matrix, 0, (size_t)maxRow * sizeof(char**));
+    XMemset(matrix, 0, (size_t)maxRow * sizeof(char**));
     for (int r = 0; r < maxRow; r++) {
         matrix[r] = (char**)XMalloc_System((size_t)maxCol * sizeof(char*));
         if (!matrix[r]) {
@@ -1862,7 +1862,7 @@ bool XDocument_saveAsCsv(const XDocument* self, const XString* csvFileName)
             XFree_System(locs);
             return false;
         }
-        memset(matrix[r], 0, (size_t)maxCol * sizeof(char*));
+        XMemset(matrix[r], 0, (size_t)maxCol * sizeof(char*));
     }
 
     for (int i = 0; i < count; i++) {
@@ -1875,7 +1875,7 @@ bool XDocument_saveAsCsv(const XDocument* self, const XString* csvFileName)
                 const char* valCstr = XString_toUtf8(val);
                 size_t vlen = strlen(valCstr);
                 matrix[r][c] = (char*)XMalloc_System(vlen + 1);
-                if (matrix[r][c]) memcpy(matrix[r][c], valCstr, vlen + 1);
+                if (matrix[r][c]) XMemcpy(matrix[r][c], valCstr, vlen + 1);
             }
         }
     }
@@ -1978,7 +1978,7 @@ bool XDocument_autosizeColumnWidth(XDocument* self, int colFirst, int colLast)
     /* 初始化每列最大宽度为8（默认宽度） */
     double* maxWidth = (double*)XMalloc_System((size_t)(colLast - colFirst + 1) * sizeof(double));
     if (!maxWidth) { XFree_System(locs); return false; }
-    memset(maxWidth, 0, (size_t)(colLast - colFirst + 1) * sizeof(double));
+    XMemset(maxWidth, 0, (size_t)(colLast - colFirst + 1) * sizeof(double));
     for (int c = colFirst; c <= colLast; c++) maxWidth[c - colFirst] = 8.0;
 
     for (int i = 0; i < count; i++) {
@@ -2026,7 +2026,7 @@ bool XDocument_autosizeColumnWidthAll(XDocument* self)
 
     double* maxWidth = (double*)XMalloc_System((size_t)maxCol * sizeof(double));
     if (!maxWidth) { XFree_System(locs); return false; }
-    memset(maxWidth, 0, (size_t)maxCol * sizeof(double));
+    XMemset(maxWidth, 0, (size_t)maxCol * sizeof(double));
     for (int c = 0; c < maxCol; c++) maxWidth[c] = 8.0;
 
     for (int i = 0; i < count; i++) {

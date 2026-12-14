@@ -13,6 +13,7 @@
  * 返回失败断言数（0=通过）。
  */
 #include "XHrTimerGroup.h"
+#include "XMemory.h"
 #include "XCoreApplication.h"
 #include "XPrintf.h"
 #include "XThread.h"
@@ -63,7 +64,7 @@ int XHrTimerStressTest(void)
         for (i = 0; i < N; ++i)
         {
             XTimerData data;
-            memset(&data, 0, sizeof(data));
+            XMemset(&data, 0, sizeof(data));
             slots[i].magic = (int)(size_t)&slots[i] ^ (int)(i * 2654435761u);
             slots[i].fire_count = 0;
             slots[i].expect_remove = 0;
@@ -140,7 +141,7 @@ int XHrTimerStressTest(void)
             for (i = 0; i < P; ++i)
             {
                 XTimerData data;
-                memset(&data, 0, sizeof(data));
+                XMemset(&data, 0, sizeof(data));
                 pslots[i].magic = 0;
                 pslots[i].fire_count = 0;
                 pslots[i].expect_remove = 0;

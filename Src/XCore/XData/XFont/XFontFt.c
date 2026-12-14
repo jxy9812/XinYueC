@@ -225,7 +225,7 @@ static void* xfontft_ftRealloc(FT_Memory memory, long cur_size,
         if (block)
         {
             long copy = (cur_size < new_size) ? cur_size : new_size;
-            memcpy(newBlock, block, (size_t)copy);
+            XMemcpy(newBlock, block, (size_t)copy);
             if (g_ftAllocTemp) xfontft_liveDel(block);
             XFree_Hybrid(block);
         }
@@ -604,7 +604,7 @@ static bool XFontFt_strCopy(char* buf, size_t cap, const char* s)
     size_t length = strlen(s);
     if (length + 1u > cap)
         return false;
-    memcpy(buf, s, length + 1u);
+    XMemcpy(buf, s, length + 1u);
     return true;
 }
 
@@ -617,10 +617,10 @@ static bool XFontFt_pathJoin(char* buf, size_t cap, const char* a,
     bool sep = la > 0u && a[la - 1u] != '/' && a[la - 1u] != '\\';
     if (la + (sep ? 1u : 0u) + lb + 1u > cap)
         return false;
-    memcpy(buf, a, la);
+    XMemcpy(buf, a, la);
     if (sep)
         buf[la] = '/';
-    memcpy(buf + la + (sep ? 1u : 0u), b, lb + 1u);
+    XMemcpy(buf + la + (sep ? 1u : 0u), b, lb + 1u);
     return true;
 }
 
@@ -630,7 +630,7 @@ static bool XFontFt_pathAppend(char* buf, size_t cap, const char* ext)
     size_t add = strlen(ext);
     if (len + add + 1u > cap)
         return false;
-    memcpy(buf + len, ext, add + 1u);
+    XMemcpy(buf + len, ext, add + 1u);
     return true;
 }
 
@@ -749,11 +749,11 @@ static bool XFontFt_magicOk(const unsigned char m[4])
 {
     if (m[0] == 0x00 && m[1] == 0x01 && m[2] == 0x00 && m[3] == 0x00)
         return true;                                    /* TrueType */
-    if (memcmp(m, "true", 4) == 0)
+    if (XMemcmp(m, "true", 4) == 0)
         return true;                                    /* Apple TrueType */
-    if (memcmp(m, "OTTO", 4) == 0)
+    if (XMemcmp(m, "OTTO", 4) == 0)
         return true;                                    /* OpenType/CFF */
-    if (memcmp(m, "ttcf", 4) == 0)
+    if (XMemcmp(m, "ttcf", 4) == 0)
         return true;                                    /* TrueType 集合 */
     return false;
 }
@@ -1076,7 +1076,7 @@ static XFontFtFamilySlot* XFontFt_fillFamilyInner(const char* family)
             return NULL;
         }
         slot = &g_ftFamilies[g_ftFamilyCount];
-        memset(slot, 0, sizeof(*slot));
+        XMemset(slot, 0, sizeof(*slot));
         XFontFt_strCopy(slot->m_family, sizeof(slot->m_family), family);
         slot->m_blob = bytes;
         slot->m_info = info;
@@ -1466,12 +1466,45 @@ bool XFontFt_fileLoadGlyphScaled(const XFont* font, float scale,
                                          sink);
 }
 
+/** @brief 家族名 → 槽（只查不装载，含字重变体名探测）。
+ *  @details XFont_face 的 FT 分支先经 fileInfo ⇒ ensureFamilyWeighted
+ *           成功（粗体字体此时命中的是**带 -Bold 后缀的变体槽**，槽键=
+ *           变体名），随后按**基础家族名**取 face——只按精确名查在
+ *           「变体槽已开、基础槽未开」的时刻必落空 ⇒ fileFace 返回
+ *           NULL ⇒ XFont_face 返回 NULL（memo 只存成功路径，不存
+ *           NULL），painterBitmapFontBuild 拿到全 0 度量表，且变体槽
+ *           face 的首次字形装载被推迟到下一次解析（2026-12-10 泄漏门
+ *           过滤档 XTableView.currentChangedOverrideRegistered 复核遍
+ *           +2656B 的归因：首遍 Bold 槽不触达、复核遍才首装）。此处
+ *           补齐与 ensureFamilyWeighted 同序的变体名探测（findFamily
+ *           只查语义不变，绝不在此装载文件）。
+ *  @param family 家族名（可为 NULL/空 = 默认家族，fileFace 同款口径）。 */
+static XFontFtFamilySlot* XFontFt_findFamilyWeighted(const char* family)
+{
+    XFontFtFamilySlot* slot = XFontFt_findFamily(family);
+    int i;
+    if (slot || !family || !family[0])
+        return slot;
+    for (i = 0; i < XFONT_FT_BOLD_SUFFIX_COUNT; ++i)
+    {
+        char variant[XFONT_EXTERNAL_FONT_PATH_MAX];
+        if (!XFontFt_strCopy(variant, sizeof(variant), family) ||
+            !XFontFt_pathAppend(variant, sizeof(variant),
+                                g_ftBoldSuffixes[i]))
+            break;
+        slot = XFontFt_findFamily(variant); /* 只查不装载（fileFace 契约）。 */
+        if (slot)
+            return slot;
+    }
+    return NULL;
+}
+
 const XFontFace* XFontFt_fileFace(const char* family)
 {
     XFontFtFamilySlot* slot;
     if (!family || !family[0])
         family = XFONT_DEFAULT_FAMILY;
-    slot = XFontFt_findFamily(family); /* 只查不装载：fileInfo 先行（P2.4）。 */
+    slot = XFontFt_findFamilyWeighted(family); /* 只查不装载：fileInfo 先行（P2.4）。 */
     if (!slot)
         return NULL;
     return &slot->m_face.m_class;
@@ -1514,7 +1547,7 @@ bool XFontFt_fileMaxAdvance(const XFont* font, int pixelSize, int* outPx)
 void XFontFt_stats(XFontFtStats* out)
 {
     if (out)
-        memset(out, 0, sizeof(*out));
+        XMemset(out, 0, sizeof(*out));
 }
 
 bool XFontFt_fileInfo(const XFont* font, XFontOutlineInfo* info)

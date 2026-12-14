@@ -9,6 +9,7 @@
  */
 
 #include "XTask.h"
+#include "XMemory.h"
 #include "XThread.h"
 #include "XString.h"
 #include "XStringUtils.h" /* strncpy 直出改经 XStrncpy（外部依赖约束） */
@@ -81,7 +82,7 @@ static void xtask_copy_snapshot(XTaskSnapshot* snapshot, XThread* thread, size_t
     const XString* objectName;
     const char* name;
     if (!snapshot || !thread) return;
-    memset(snapshot, 0, sizeof(*snapshot));
+    XMemset(snapshot, 0, sizeof(*snapshot));
     snapshot->info.id = (uint32_t)(id + 1u);
 #if XTHREAD_ON
     snapshot->info.priority = (int32_t)XThread_priority(thread);

@@ -251,6 +251,49 @@ typedef enum XTextControlAlignmentFlag
  */
 typedef int (*XTextControlLineAlignmentFunc)(void* ud, int line);
 
+/**
+ * @brief      编辑态块视觉信息（左缩进 + 列表项标记；XTextEdit 提供）。
+ * @details    [B2 2026-12-12] Qt 的 QTextEdit 编辑态由文档排版绘制：块左
+ *             缩进 = blockFormat.indent() + listFormat.indent() 的
+ *             单位数 × document->indentWidth()（QTextDocumentLayoutPrivate
+ *             ::blockIndent，qtextdocumentlayout.cpp:842-858），排版左界
+ *             计入 totalLeftMargin（:3448-3450）；列表项标记由
+ *             drawListItem 画在首行正文左侧（:2098-2235，标记宽 =
+ *             行距/3 的圆点/圆/方块 或 itemText 实测宽）。
+ *             本框架编辑面是平铺纯文本控制器（无块格式），故由壳
+ *             （XTextEdit）以本回调按逻辑行号提供「该块缩进多少像素 +
+ *             是否列表项/标记形状/编号文本」；provider 为 NULL 时
+ *             全部行按 0 缩进、无标记（XPlainTextEdit/XLineEdit 等既有
+ *             调用方零感知，行为逐字节不变）。
+ * @note       markerText 非空 ⇒ 按编号文本绘制（有序列表）；为空且
+ *             bulletStyle 非 0 ⇒ 按几何标记绘制（无序列表：1=实心圆点、
+ *             2=空心圆、3=实心方块，对应 Qt ListDisc/ListCircle/
+ *             ListSquare，qtextdocumentlayout.cpp:2216-2234）。两者都空
+ *             ⇒ 无标记。缩进作用于行起笔 x、对齐余量与光标/命中/选区
+ *             的同一几何源；不写入文档、不改变纯文本。
+ */
+typedef struct XTextControlBlockVisual
+{
+    int indentPx;      /**< 块左缩进（像素，>=0；0=无缩进）。 */
+    int bulletStyle;   /**< 无序标记形状（0=无/非无序；1=Disc/2=Circle/
+                            3=Square，数值为本层私有口径）。 */
+    char markerText[32]; /**< 有序标记文本（如 "1."）；空串=无文本标记。 */
+} XTextControlBlockVisual;
+
+/**
+ * @brief      块视觉 provider（可选；XTextEdit 编辑态块缩进/列表标记源）。
+ * @details    回调按**逻辑行号**（0 起，与 XTextControl 平铺行一一对应）
+ *             填充 out；未识别的行必须 memset 为 0（无缩进/无标记）。
+ *             几何读点在绘制/光标/命中/选区/折行处调用；provider 必须
+ *             廉价且无分配（壳侧只查文档块）。
+ * @param      ud   注册时透传的用户数据（壳传自身指针）。
+ * @param      line 逻辑行号（0 起）。
+ * @param      out  输出块视觉信息（调用方已清零；回调可整体覆盖）。
+ * @return     无返回值。
+ */
+typedef void (*XTextControlBlockVisualFunc)(void* ud, int line,
+                                           XTextControlBlockVisual* out);
+
 /* ========================================================================== */
 /*                          平铺行模型数据结构                                */
 /* ========================================================================== */
@@ -618,6 +661,11 @@ typedef struct XTextControl
     int m_formatSpanCount;                 /**< 段数。 */
     int m_formatSpanCap;                   /**< 段数组容量。 */
 #endif
+    /* [B2 2026-12-12 尾部追加] 块视觉 provider（编辑态块缩进/列表标记）：
+       NULL = 无 provider（全部行零缩进、无标记，既有调用方零感知）。
+       字段尾部追加，不影响既有字段偏移；init 的 XMemset 已清零。 */
+    XTextControlBlockVisualFunc m_blockVisualFn; /**< 块视觉回调。 */
+    void* m_blockVisualUd; /**< 块视觉回调透传数据。 */
 } XTextControl;
 
 /* ========================================================================== */
@@ -804,6 +852,18 @@ bool XTextControl_formatSpanAt(const XTextControl* self, int position,
  * @param      self 目标控件；NULL 返回 0。
  */
 int XTextControl_formatSpanCount(const XTextControl* self);
+
+/**
+ * @brief      段派生 fail-closed 触发计数（B5 2026-12-08，诊断观测）。
+ * @details    xtc_formatSpansFromDocument 的文本口径 fail-closed（片段累计
+ *             字节 != toPlainText 归一长度 ⇒ 清空全部覆盖段）触发时 +1。
+ *             **进程级累计**（非实例字段，避免动公共结构体布局）：正常
+ *             输入恒 0，递增即「片段派生与归一口径失配」——配套诊断日志
+ *             同时落 stdout。裁剪档（XTEXTDOCUMENT_ON=0）无派生入口，
+ *             恒 0。对齐差异：Qt 的 fragment 模型格式随文档承载，无本层
+ *             「覆盖段派生」步骤，无对应口径（qtextdocument.cpp fragment）。
+ */
+int XTextControl_formatSpanDeriveFailedCount(void);
 #endif /* XTEXTDOCUMENT_ON */
 
 /**
@@ -873,6 +933,21 @@ XVariant* XTextControl_loadResource(XTextControl* self, int type, const char* na
  *             XPlainTextEdit）；无可菜单化内容时返回 NULL。
  */
 XMenu* XTextControl_createStandardContextMenu(XTextControl* self);
+/**
+ * @brief      带点击位置的标准右键菜单（对标
+ *             createStandardContextMenu(const QPoint&)）。
+ * @details    pos 为控制器内容坐标（壳层先做视口→内容平移）。Qt 的带位置
+ *             版本以 anchorAt(pos) 决定位置敏感的「复制链接地址」动作
+ *             （qwidgettextcontrol.cpp:2320-2322）；本库菜单无独立链接项，
+ *             故映射到「复制」动作。另按 hitTest 判点击处是否属于当前选区，
+ *             复制/剪切/删除据此灰化；撤销/重做/粘贴/全选沿用无参版口径。
+ *             contentPos 为 NULL 时退回无参版语义。
+ * @param      self 目标控件；可为 NULL。
+ * @param      contentPos 内容坐标点击点；NULL = 无参版。
+ * @return     新建 XMenu*，调用方拥有；创建失败返回 NULL。
+ */
+XMenu* XTextControl_createStandardContextMenuAt(XTextControl* self,
+                                                const XPoint* contentPos);
 #endif
 int XTextControl_cursorForPosition(const XTextControl* self, const XPoint* pos);
 /**
@@ -931,6 +1006,17 @@ XRect XTextControl_selectionRect(const XTextControl* self);
  * @return     堆上新建 XString*，调用方 XClassDelete 释放。
  */
 XString* XTextControl_anchorAt(const XTextControl* self, const XPoint* pos);
+/**
+ * @brief      精确命中版 anchorAt（对标 QPlainTextEdit::anchorAt 的 ExactHit）。
+ * @details    与 XTextControl_anchorAt（FuzzyHit，保留给悬浮等既有调用点）
+ *             同形，但命中测试传 XTextControlHitTestAccuracy_ExactHit：
+ *             落点在文本行外（行尾右侧/文本左侧）时 hitTest 返回 -1，
+ *             按 Qt anchorAt 口径返回空串，不钳位误命中锚点
+ *             （qplaintextedit.cpp:1380-1384）。
+ * @return     堆上新建 XString*，调用方 XClassDelete 释放。
+ */
+XString* XTextControl_anchorAtExact(const XTextControl* self,
+                                    const XPoint* pos);
 /**
  * @brief      按名称查找命名锚点位置（对标 anchorPosition；返回 (0, y)）。
  */
@@ -1013,9 +1099,12 @@ XSize XTextControl_size(const XTextControl* self);
 /**
  * @brief      设置链接外开开关（对标 QWidgetTextControl::openExternalLinks；
  *             QLabel/QTextBrowser 的同名属性下发到控制器）。
- * @details    true 时链接激活经 XPlatformServices_openUrl_2 交平台外开；
- *             **打开失败（内嵌/无桌面后端恒 false）仍兜底发射
- *             linkActivated**，不静默丢信号（P0-12）。false 时直接发
+ * @details    true 时链接激活经 XPlatformServices_openUrlOnce 交平台外开，
+ *             **无论打开成功与否都不发 linkActivated**（对标 Qt 6.8
+ *             qwidgettextcontrol.cpp:2956-2962：openUrl 的返回值被忽略；
+ *             与 XLabel 同口径，P0-12）。编译期无平台集成
+ *             （XPLATFORMINTEGRATION_ON == 0 ⇔ QT_NO_DESKTOPSERVICES）时
+ *             外开整段裁掉、恒发 linkActivated。false 时直接发
  *             linkActivated 交应用层决定。
  * @param      self 目标控件；NULL 无操作。
  * @param      open true = 交平台外开。
@@ -1140,6 +1229,38 @@ void XTextControl_setLineAlignmentProvider(XTextControl* self,
  * @return     该行对齐位组合（恒非 0，至少 Left）。
  */
 int XTextControl_lineAlignment(const XTextControl* self, int line);
+
+/**
+ * @brief      注册/注销块视觉 provider（XTextEdit 编辑态缩进/列表标记）。
+ * @details    回调按逻辑行返回 XTextControlBlockVisual（缩进像素 + 列表
+ *             标记）。provider 非 NULL 时：行起笔 x = 缩进 + 对齐余量
+ *             （对齐余量按「页面宽 − 缩进」计，Qt 排版左/右界含
+ *             totalLeftMargin，qtextdocumentlayout.cpp:3448-3450）；折行
+ *             宽按「页面宽 − 缩进」扣减；绘制在首可视行正文左侧画列表
+ *             标记（Qt drawListItem，:2098-2235 的尺寸/位置口径）。纯
+ *             文本/无标记行 provider 返回全 0 ⇒ 与注册前逐像素相同。
+ *             注册/注销会失效布局缓存（折行宽随缩进变）并发重绘请求 +
+ *             microFocusChanged。
+ * @param      self 目标控件；NULL 无操作。
+ * @param      fn   块视觉回调；NULL = 注销。
+ * @param      ud   回调透传用户数据（借用，生命周期由注册方保证）。
+ * @return     无返回值。
+ */
+void XTextControl_setBlockVisualProvider(XTextControl* self,
+                                         XTextControlBlockVisualFunc fn,
+                                         void* ud);
+
+/**
+ * @brief      通知块视觉数据已变（provider 输出变化但文本未变时调用）。
+ * @details    [B2 2026-12-12] 自动项目符号的「块首键入 '-' ⇒ 建列表项」
+ *             与「空列表项回车 ⇒ 结束列表」只改文档块格式、不改编辑
+ *             缓冲文本（XTextControl 的行模型不变）⇒ 折行宽/缩进需按新
+ *             provider 输出重排。本入口失效布局缓存并发重绘请求 +
+ *             microFocusChanged；既有纯文本路径无调用点，零行为影响。
+ * @param      self 目标控件；NULL 无操作。
+ * @return     无返回值。
+ */
+void XTextControl_blockVisualChanged(XTextControl* self);
 
 /* ========================================================================== */
 /*                          编辑槽（对标 public slots）                       */

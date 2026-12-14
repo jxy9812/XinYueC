@@ -73,7 +73,7 @@ static int t_panCalls;
 static bool t_probe(XPlatformDisplayInfo* outInfo)
 {
     if (!outInfo) return true;
-    memset(outInfo, 0, sizeof(*outInfo));
+    XMemset(outInfo, 0, sizeof(*outInfo));
     outInfo->m_width = T_PANEL_W;
     outInfo->m_height = T_PANEL_H;
     outInfo->m_format = XImageFormat_RGB16;
@@ -181,7 +181,7 @@ static void t_dumpPpm(const char* tag)
 
 static uint16_t* t_captureVisible(void)
 {
-    uint16_t* buf = (uint16_t*)malloc((size_t)T_PANEL_W * T_PANEL_H *
+    uint16_t* buf = (uint16_t*)XMalloc_System((size_t)T_PANEL_W * T_PANEL_H *
                                        sizeof(uint16_t));
     const uint8_t* vis;
     int x;
@@ -571,13 +571,13 @@ static int t_runMouseScenario(TScene* sc, const char* tag)
     if (!v1 || !v2 || !v3)
     {
         fprintf(stderr, "[DD-FAIL] capture frames\n");
-        free(v0); free(v1); free(v2); free(v3);
+        XFree_System(v0); XFree_System(v1); XFree_System(v2); XFree_System(v3);
         return 1;
     }
     bad = t_checkVacated(&vacRegion, v1, v2, v3, tag);
     if (t_debug())
         fprintf(stderr, "[DD:%s] mouse mismatch=%d\n", tag, bad);
-    free(v0); free(v1); free(v2); free(v3);
+    XFree_System(v0); XFree_System(v1); XFree_System(v2); XFree_System(v3);
     return bad;
 }
 
@@ -672,14 +672,14 @@ static int t_runTouchScenario(TScene* sc, const char* tag)
     if (!v1 || !v2 || !v3)
     {
         fprintf(stderr, "[DD-FAIL] capture frames (touch)\n");
-        free(v1); free(v2); free(v3);
+        XFree_System(v1); XFree_System(v2); XFree_System(v3);
         return 1;
     }
     bad = t_checkVacated(&vacRegion, v1, v2, v3, tag);
     if (t_debug())
         fprintf(stderr, "[DD:%s] touch mismatch=%d dragging=%d\n", tag, bad,
                 sc->dock->m_dragging);
-    free(v1); free(v2); free(v3);
+    XFree_System(v1); XFree_System(v2); XFree_System(v3);
     return bad;
 }
 
@@ -933,8 +933,8 @@ static int t_runTwoDockScenario(const char* tag)
         if (v && baseline)
             bad += t_checkHostArea(&hostRect, v, baseline, floats, floatCount,
                                    tag);
-        free(v);
-        free(baseline);
+        XFree_System(v);
+        XFree_System(baseline);
         v = NULL;
         baseline = NULL;
     }
@@ -1079,8 +1079,8 @@ static int t_runCycleScenario(const char* tag, int rounds)
         if (v && baseline)
             bad += t_checkHostArea(&hostRect, v, baseline, floats, floatCount,
                                    tag);
-        free(v);
-        free(baseline);
+        XFree_System(v);
+        XFree_System(baseline);
     }
     if (outer) XClassDelete((XClass*)outer);
     return bad;
@@ -1587,9 +1587,9 @@ static int t_runLetResidueScenario(const char* tag)
         fprintf(stderr, "[DD-FAIL] let-residue: 抓帧失败\n");
         bad = -1;
     }
-    free(vMid);
-    free(vPost);
-    free(vFinal);
+    XFree_System(vMid);
+    XFree_System(vPost);
+    XFree_System(vFinal);
     fprintf(stderr, "[DD] LET_RESIDUE mismatch=%d\n", bad < 0 ? 999999 : bad);
     t_destroyScene(&sc);
     XGuiApplication_processEvents(XEventLoop_AllEvents);
@@ -1774,16 +1774,16 @@ static int t_runTabifyScenario(const char* tag)
     if (!v || !baseline)
     {
         fprintf(stderr, "[DD-FAIL] %s: capture frames\n", tag);
-        free(v);
-        free(baseline);
+        XFree_System(v);
+        XFree_System(baseline);
         return 1;
     }
     bad += t_checkHostArea(&hostRect, v, baseline, floats, floatCount, tag);
     bad += t_checkHostArea(&belowRect, v, baseline, floats, floatCount, tag);
     if (t_debug())
         fprintf(stderr, "[DD:%s] mismatch=%d\n", tag, bad);
-    free(v);
-    free(baseline);
+    XFree_System(v);
+    XFree_System(baseline);
     if (outer) XClassDelete((XClass*)outer);
     return bad;
 }
@@ -1941,14 +1941,14 @@ static int t_runFloatDragScenario(const char* tag)
     if (!v1 || !baseline)
     {
         fprintf(stderr, "[DD-FAIL] %s: capture frames\n", tag);
-        free(v1);
-        free(baseline);
+        XFree_System(v1);
+        XFree_System(baseline);
         return 1;
     }
     bad = t_diffRegionExcept(v1, baseline, &oldRect, &newRect, tag,
                               "浮窗拖动腾空区");
-    free(v1);
-    free(baseline);
+    XFree_System(v1);
+    XFree_System(baseline);
     if (outer) XClassDelete((XClass*)outer);
     return bad;
 }
@@ -2068,8 +2068,8 @@ static int t_runIndicatorSwapScenario(const char* tag)
     if (!v || !baseline)
     {
         fprintf(stderr, "[DD-FAIL] %s: capture frames\n", tag);
-        free(v);
-        free(baseline);
+        XFree_System(v);
+        XFree_System(baseline);
         if (outer) XClassDelete((XClass*)outer);
         return 1;
     }
@@ -2142,8 +2142,8 @@ static int t_runIndicatorSwapScenario(const char* tag)
                 bad += mism;
             }
         }
-        free(v);
-        free(baseline);
+        XFree_System(v);
+        XFree_System(baseline);
     }
     if (outer) XClassDelete((XClass*)outer);
     return bad;

@@ -16,6 +16,7 @@
 #if defined(__ANDROID__)
 
 #include <android/native_activity.h>
+#include "XMemory.h"
 #include <android/native_window.h>
 #include <android/asset_manager.h>
 #include <android/log.h>
@@ -95,7 +96,7 @@ static bool xpad_mkdirs(const char* path)
     if (!path || !path[0]) return false;
     len = strlen(path);
     if (len >= sizeof(buf)) return false;
-    memcpy(buf, path, len + 1u);
+    XMemcpy(buf, path, len + 1u);
     for (i = 1; i < len; ++i) {
         if (buf[i] != '/') continue;
         buf[i] = '\0';

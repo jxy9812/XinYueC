@@ -1529,7 +1529,7 @@ static HsfWin* hsf_win_create(int autoSeconds, const char* shotPath,
     self = (HsfWin*)XMemory_malloc(sizeof(HsfWin),
                                    XCLASS_DEFAULT_MEMORY_TYPE);
     if (!self) return NULL;
-    memset(self, 0, sizeof(HsfWin));
+    XMemset(self, 0, sizeof(HsfWin));
     XWidget_init(&self->m_base, NULL, 0);
     XClassSetVtable(self, HsfWin);
     Set_Class_Memory(self, XCLASS_DEFAULT_MEMORY_TYPE);
@@ -2848,7 +2848,7 @@ int HsfUi_start(const HsfUiOptions* opts)
     int result;
 
     if (!opts) {
-        memset(&defOpts, 0, sizeof(defOpts));
+        XMemset(&defOpts, 0, sizeof(defOpts));
         defOpts.startPage = -1;
         defOpts.thenPage = -1;
         opts = &defOpts;
@@ -2866,7 +2866,7 @@ int HsfUi_start(const HsfUiOptions* opts)
         return 1;
     }
 
-    memset(&ctx, 0, sizeof(ctx));
+    XMemset(&ctx, 0, sizeof(ctx));
     ctx.m_opts = opts;
 
     if (opts->noLogin) {

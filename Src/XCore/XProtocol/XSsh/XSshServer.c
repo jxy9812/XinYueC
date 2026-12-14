@@ -261,7 +261,7 @@ static void xssh_get_u32(const uint8_t* p, uint32_t* v);
 static XFd xssh_open_file(const XString* path, int mode, int* error)
 {
     XDeviceOpenOptions options;
-    memset(&options, 0, sizeof(options));
+    XMemset(&options, 0, sizeof(options));
     options.m_openMode = mode;
     options.m_target = path;
     return XDevice_open(XDeviceType_File, &options, error);
@@ -414,7 +414,7 @@ static void xssh_write_string(uint8_t* buf, size_t* off, const uint8_t* data, si
 {
     xssh_write_u32(buf + *off, (uint32_t)len);
     *off += 4;
-    if (len) memcpy(buf + *off, data, len);
+    if (len) XMemcpy(buf + *off, data, len);
     *off += len;
 }
 
@@ -445,7 +445,7 @@ static bool xssh_send_raw(XSshServer* adapter,
         XSSH_DATA(adapter)->closed = true;
         return false;
     }
-    if (size) memcpy(XSSH_DATA(adapter)->txOut + XSSH_DATA(adapter)->txOutLen, data, size);
+    if (size) XMemcpy(XSSH_DATA(adapter)->txOut + XSSH_DATA(adapter)->txOutLen, data, size);
     XSSH_DATA(adapter)->txOutLen += size;
     return true;
 }
@@ -474,7 +474,7 @@ static bool xssh_flush(XSshServer* adapter)
     if (XSSH_DATA(adapter)->txOutOffset == XSSH_DATA(adapter)->txOutLen) {
         XSSH_DATA(adapter)->txOutOffset = XSSH_DATA(adapter)->txOutLen = 0;
     } else if (XSSH_DATA(adapter)->txOutOffset > 0) {
-        memmove(XSSH_DATA(adapter)->txOut, XSSH_DATA(adapter)->txOut + XSSH_DATA(adapter)->txOutOffset,
+        XMemmove(XSSH_DATA(adapter)->txOut, XSSH_DATA(adapter)->txOut + XSSH_DATA(adapter)->txOutOffset,
                 XSSH_DATA(adapter)->txOutLen - XSSH_DATA(adapter)->txOutOffset);
         XSSH_DATA(adapter)->txOutLen -= XSSH_DATA(adapter)->txOutOffset;
         XSSH_DATA(adapter)->txOutOffset = 0;
@@ -500,7 +500,7 @@ static bool xssh_send_packet(XSshServer* adapter,
 
     xssh_write_u32(frame, (uint32_t)(payloadLen + 1 + padLen));
     frame[4] = (uint8_t)padLen;
-    memcpy(frame + 5, payload, payloadLen);
+    XMemcpy(frame + 5, payload, payloadLen);
     if (!XRandomGenerator_fillSecure(frame + 5 + payloadLen, padLen)) {
         XSSH_DATA(adapter)->closed = true;
         return false;
@@ -515,7 +515,7 @@ static bool xssh_send_packet(XSshServer* adapter,
          * unencrypted packet (RFC 4253 section 6.4).  CTR encryption is
          * applied only after the MAC has been computed. */
         xssh_write_u32(macInput, XSSH_DATA(adapter)->sendSeq);
-        memcpy(macInput + 4, frame, total);
+        XMemcpy(macInput + 4, frame, total);
         if (!xssh_hmac_sha256(XSSH_DATA(adapter)->macKeyS2C,
                               sizeof(XSSH_DATA(adapter)->macKeyS2C),
                               macInput, 4 + total, mac)) {
@@ -554,16 +554,16 @@ static bool xssh_derive_key(XSshServer* adapter, char letter,
      * length prefix.  The exchange hash uses the same representation. */
     xssh_write_u32(input + off, (uint32_t)XSSH_DATA(adapter)->sharedSecretLen);
     off += 4;
-    memcpy(input + off, XSSH_DATA(adapter)->sharedSecret, XSSH_DATA(adapter)->sharedSecretLen);
+    XMemcpy(input + off, XSSH_DATA(adapter)->sharedSecret, XSSH_DATA(adapter)->sharedSecretLen);
     off += XSSH_DATA(adapter)->sharedSecretLen;
-    memcpy(input + off, XSSH_DATA(adapter)->exchangeHash, XSSH_HASH_LEN);
+    XMemcpy(input + off, XSSH_DATA(adapter)->exchangeHash, XSSH_HASH_LEN);
     off += XSSH_HASH_LEN;
     input[off++] = (uint8_t)letter;
-    memcpy(input + off, XSSH_DATA(adapter)->sessionId, XSSH_HASH_LEN);
+    XMemcpy(input + off, XSSH_DATA(adapter)->sessionId, XSSH_HASH_LEN);
     off += XSSH_HASH_LEN;
     if (!xssh_hash_sha256(input, off, hash))
         return false;
-    memcpy(out, hash, outLen);
+    XMemcpy(out, hash, outLen);
     return true;
 }
 
@@ -592,8 +592,8 @@ static bool xssh_setup_keys(XSshServer* adapter)
         !XCryptographic_aesCtrImportKey(XByteArrayView_create_data( encS2C, (int64_t)encS2CLen ),
                                         &XSSH_DATA(adapter)->cipherKeyS2C))
         return false;
-    memcpy(XSSH_DATA(adapter)->macKeyC2S, macC2S, sizeof(macC2S));
-    memcpy(XSSH_DATA(adapter)->macKeyS2C, macS2C, sizeof(macS2C));
+    XMemcpy(XSSH_DATA(adapter)->macKeyC2S, macC2S, sizeof(macC2S));
+    XMemcpy(XSSH_DATA(adapter)->macKeyS2C, macS2C, sizeof(macS2C));
 
     if (!XCryptographic_aesCtrSetup(&XSSH_DATA(adapter)->encOp,
                                     XSSH_DATA(adapter)->cipherKeyS2C, true,
@@ -634,7 +634,7 @@ static bool xssh_generate_host_key(XSshServer* adapter)
     if (xssh_key_is_valid(&g_xssh_hostKey)) {
         XSSH_DATA(adapter)->hostKey = g_xssh_hostKey;
         XSSH_DATA(adapter)->hostKeyShared = true;
-        memcpy(XSSH_DATA(adapter)->hostKeyBlob, g_xssh_hostKeyBlob,
+        XMemcpy(XSSH_DATA(adapter)->hostKeyBlob, g_xssh_hostKeyBlob,
                g_xssh_hostKeyBlobLen);
         XSSH_DATA(adapter)->hostKeyBlobLen = g_xssh_hostKeyBlobLen;
         ++g_xssh_hostKeyRefs;
@@ -646,7 +646,7 @@ static bool xssh_generate_host_key(XSshServer* adapter)
         bool imported = XCryptographic_ecdsaImportPrivateKey(XCryptographic_EcdsaAlgorithm_NistP256,
             XByteArrayView_create_data( privateBytes, (int64_t)privateLen ),
             &XSSH_DATA(adapter)->hostKey);
-        memset(privateBytes, 0, sizeof(privateBytes));
+        XMemset(privateBytes, 0, sizeof(privateBytes));
         if (imported) {
             if ((pointLen = (size_t)XCryptographic_exportPublicKeyInto(
                     (char*)point, sizeof(point), XSSH_DATA(adapter)->hostKey).m_size) &&
@@ -655,7 +655,7 @@ static bool xssh_generate_host_key(XSshServer* adapter)
                                     sizeof(XSSH_DATA(adapter)->hostKeyBlob),
                                     &XSSH_DATA(adapter)->hostKeyBlobLen)) {
                 g_xssh_hostKey = XSSH_DATA(adapter)->hostKey;
-                memcpy(g_xssh_hostKeyBlob, XSSH_DATA(adapter)->hostKeyBlob,
+                XMemcpy(g_xssh_hostKeyBlob, XSSH_DATA(adapter)->hostKeyBlob,
                        XSSH_DATA(adapter)->hostKeyBlobLen);
                 g_xssh_hostKeyBlobLen = XSSH_DATA(adapter)->hostKeyBlobLen;
                 g_xssh_hostKeyRefs = 1;
@@ -682,7 +682,7 @@ static bool xssh_generate_host_key(XSshServer* adapter)
     }
     if (!xssh_hostkey_save(privateBytes, privateLen))
         XSSH_DBG("hostkey: save failed (host key will not persist)\n");
-    memset(privateBytes, 0, sizeof(privateBytes));
+    XMemset(privateBytes, 0, sizeof(privateBytes));
 
     pointLen = (size_t)XCryptographic_exportPublicKeyInto(
         (char*)point, sizeof(point), XSSH_DATA(adapter)->hostKey).m_size;
@@ -692,7 +692,7 @@ static bool xssh_generate_host_key(XSshServer* adapter)
         goto fail;
 
     g_xssh_hostKey = XSSH_DATA(adapter)->hostKey;
-    memcpy(g_xssh_hostKeyBlob, XSSH_DATA(adapter)->hostKeyBlob, XSSH_DATA(adapter)->hostKeyBlobLen);
+    XMemcpy(g_xssh_hostKeyBlob, XSSH_DATA(adapter)->hostKeyBlob, XSSH_DATA(adapter)->hostKeyBlobLen);
     g_xssh_hostKeyBlobLen = XSSH_DATA(adapter)->hostKeyBlobLen;
     g_xssh_hostKeyRefs = 1;
     XSSH_DATA(adapter)->hostKeyShared = true;
@@ -705,7 +705,7 @@ fail:
             XCryptographic_destroyKey(&g_xssh_hostKey);
             XCryptographic_destroyKey(&g_xssh_hostKey);
             g_xssh_hostKeyBlobLen = 0;
-            memset(g_xssh_hostKeyBlob, 0, sizeof(g_xssh_hostKeyBlob));
+            XMemset(g_xssh_hostKeyBlob, 0, sizeof(g_xssh_hostKeyBlob));
         }
     } else {
         XCryptographic_destroyKey(&XSSH_DATA(adapter)->hostKey);
@@ -797,7 +797,7 @@ static bool xssh_send_kexinit(XSshServer* adapter)
         !XRandomGenerator_fillSecure(cookie, sizeof(cookie)))
         return false;
     msg[off++] = SSH_MSG_KEXINIT;
-    memcpy(msg + off, cookie, sizeof(cookie));
+    XMemcpy(msg + off, cookie, sizeof(cookie));
     off += sizeof(cookie);
     xssh_write_string(msg, &off, kex, kexLen);
     xssh_write_string(msg, &off, host, hostLen);
@@ -813,7 +813,7 @@ static bool xssh_send_kexinit(XSshServer* adapter)
     msg[off++] = 0; msg[off++] = 0; msg[off++] = 0; msg[off++] = 0; /* reserved */
 
     if (off > sizeof(XSSH_DATA(adapter)->serverKexInit)) return false;
-    memcpy(XSSH_DATA(adapter)->serverKexInit, msg, off);
+    XMemcpy(XSSH_DATA(adapter)->serverKexInit, msg, off);
     XSSH_DATA(adapter)->serverKexInitLen = off;
     XSSH_DBG("server kexinit payload len=%u\n", (unsigned)off);
     return xssh_send_packet(adapter, msg, off);
@@ -874,8 +874,8 @@ static bool xssh_der_ecdsa_to_rs(const uint8_t* der, size_t derLen,
         ilen2 = ilen;
         if (ib[0] == 0) { ++ib; --ilen2; }
         if (ilen2 > 32) return false;
-        memset(dst, 0, 32);
-        memcpy(dst + 32 - ilen2, ib, ilen2);
+        XMemset(dst, 0, 32);
+        XMemcpy(dst + 32 - ilen2, ib, ilen2);
         off += ilen;
     }
     return off == contentEnd;
@@ -900,11 +900,11 @@ static bool xssh_store_shared_secret_mpint(XSshServer* adapter,
     if (encoded[start] & 0x80u) {
         if (length >= sizeof(XSSH_DATA(adapter)->sharedSecret)) return false;
         XSSH_DATA(adapter)->sharedSecret[0] = 0;
-        memcpy(XSSH_DATA(adapter)->sharedSecret + 1u, encoded + start, length);
+        XMemcpy(XSSH_DATA(adapter)->sharedSecret + 1u, encoded + start, length);
         ++length;
     } else {
         if (length > sizeof(XSSH_DATA(adapter)->sharedSecret)) return false;
-        memcpy(XSSH_DATA(adapter)->sharedSecret, encoded + start, length);
+        XMemcpy(XSSH_DATA(adapter)->sharedSecret, encoded + start, length);
     }
     XSSH_DATA(adapter)->sharedSecretLen = length;
     return true;
@@ -970,7 +970,7 @@ static const uint32_t xssh_dh14_r2[XSSH_BN_LIMBS] = {
 
 static void xssh_bn_zero(XSshBn* a)
 {
-    if (a) memset(a, 0, sizeof(*a));
+    if (a) XMemset(a, 0, sizeof(*a));
 }
 
 /* [死码清理] xssh_bn_copy 已删除：全仓无调用点（见审计清单）。
@@ -1075,7 +1075,7 @@ static void xssh_bn_mont_mul(XSshBn* out, const XSshBn* a, const XSshBn* b,
     uint64_t T[2u * XSSH_BN_LIMBS + 4u];
     size_t i, j;
     if (!out || !a || !b || !mod) return;
-    memset(T, 0, sizeof(T));
+    XMemset(T, 0, sizeof(T));
     /* T = a*b */
     for (i = 0; i < XSSH_BN_LIMBS; ++i) {
         uint64_t carry = 0;
@@ -1163,11 +1163,11 @@ static size_t xssh_bn_to_mpint(const XSshBn* in, uint8_t* out, size_t outCap)
     if ((be[start] & 0x80u) != 0) {
         if (outCap < len + 1u) return 0;
         out[0] = 0;
-        memcpy(out + 1, be + start, len);
+        XMemcpy(out + 1, be + start, len);
         return len + 1u;
     }
     if (outCap < len) return 0;
-    memcpy(out, be + start, len);
+    XMemcpy(out, be + start, len);
     return len;
 }
 
@@ -1184,7 +1184,7 @@ static bool xssh_ffdh_generate_key(XSshServer* adapter,
     if (!XRandomGenerator_fillSecure(priv, sizeof(priv))) return false;
     priv[0] |= 0x80u;               /* 保证 256 位私钥与 2048 位群安全强度匹配 */
     xssh_bn_from_be(priv, sizeof(priv), &privBn);
-    memcpy(XSSH_DATA(adapter)->ffdhPriv, priv, sizeof(priv));
+    XMemcpy(XSSH_DATA(adapter)->ffdhPriv, priv, sizeof(priv));
     XSSH_DATA(adapter)->ffdhPrivLen = sizeof(priv);
     xssh_bn_set_u32(&base, 2u);     /* g = 2 */
     xssh_bn_pow_mod(&f, &base, &privBn,
@@ -1229,7 +1229,7 @@ static bool xssh_ffdh_agree(XSshServer* adapter,
 static void xssh_ffdh_destroy_key(XSshServer* adapter)
 {
     if (!adapter) return;
-    memset(XSSH_DATA(adapter)->ffdhPriv, 0, sizeof(XSSH_DATA(adapter)->ffdhPriv));
+    XMemset(XSSH_DATA(adapter)->ffdhPriv, 0, sizeof(XSSH_DATA(adapter)->ffdhPriv));
     XSSH_DATA(adapter)->ffdhPrivLen = 0;
 }
 
@@ -1309,7 +1309,7 @@ static XProtocolResult xssh_handle_kex_ecdh_init(XSshServer* adapter,
         return XProtocolResult_Failed;
     }
 
-    memcpy(XSSH_DATA(adapter)->clientPublicBlob, qcString, qcStringLen);
+    XMemcpy(XSSH_DATA(adapter)->clientPublicBlob, qcString, qcStringLen);
     XSSH_DATA(adapter)->clientPublicBlobLen = qcStringLen;
 
     /* 生成服务端临时密钥并执行 ECDH/X25519 或有限域 DH 原始密钥协商。 */
@@ -1377,21 +1377,21 @@ static XProtocolResult xssh_handle_kex_ecdh_init(XSshServer* adapter,
         /* V_C/V_S 按 SSH string 编码（RFC 4253 §8：string V_C、string V_S） */
         xssh_write_u32(hashInput + hashOff, (uint32_t)vcLen);
         hashOff += 4;
-        memcpy(hashInput + hashOff, vc, vcLen);
+        XMemcpy(hashInput + hashOff, vc, vcLen);
         hashOff += vcLen;
         xssh_write_u32(hashInput + hashOff, (uint32_t)vsLen);
         hashOff += 4;
-        memcpy(hashInput + hashOff, vs, vsLen);
+        XMemcpy(hashInput + hashOff, vs, vsLen);
         hashOff += vsLen;
     }
     /* I_C/I_S 为 SSH string，内容为“消息类型 + KEXINIT 体”。 */
     xssh_write_u32(hashInput + hashOff, (uint32_t)XSSH_DATA(adapter)->clientKexInitLen);
     hashOff += 4;
-    memcpy(hashInput + hashOff, XSSH_DATA(adapter)->clientKexInit, XSSH_DATA(adapter)->clientKexInitLen);
+    XMemcpy(hashInput + hashOff, XSSH_DATA(adapter)->clientKexInit, XSSH_DATA(adapter)->clientKexInitLen);
     hashOff += XSSH_DATA(adapter)->clientKexInitLen;
     xssh_write_u32(hashInput + hashOff, (uint32_t)XSSH_DATA(adapter)->serverKexInitLen);
     hashOff += 4;
-    memcpy(hashInput + hashOff, XSSH_DATA(adapter)->serverKexInit, XSSH_DATA(adapter)->serverKexInitLen);
+    XMemcpy(hashInput + hashOff, XSSH_DATA(adapter)->serverKexInit, XSSH_DATA(adapter)->serverKexInitLen);
     hashOff += XSSH_DATA(adapter)->serverKexInitLen;
     xssh_write_string(hashInput, &hashOff, XSSH_DATA(adapter)->hostKeyBlob, XSSH_DATA(adapter)->hostKeyBlobLen);
     xssh_write_string(hashInput, &hashOff, XSSH_DATA(adapter)->clientPublicBlob, XSSH_DATA(adapter)->clientPublicBlobLen);
@@ -1399,7 +1399,7 @@ static XProtocolResult xssh_handle_kex_ecdh_init(XSshServer* adapter,
     /* K 为 SSH mpint，需带 4 字节长度前缀 */
     xssh_write_u32(hashInput + hashOff, (uint32_t)XSSH_DATA(adapter)->sharedSecretLen);
     hashOff += 4;
-    memcpy(hashInput + hashOff, XSSH_DATA(adapter)->sharedSecret, XSSH_DATA(adapter)->sharedSecretLen);
+    XMemcpy(hashInput + hashOff, XSSH_DATA(adapter)->sharedSecret, XSSH_DATA(adapter)->sharedSecretLen);
     hashOff += XSSH_DATA(adapter)->sharedSecretLen;
 
     {
@@ -1414,7 +1414,7 @@ static XProtocolResult xssh_handle_kex_ecdh_init(XSshServer* adapter,
     }
     if (!xssh_hash_sha256(hashInput, hashOff, XSSH_DATA(adapter)->exchangeHash))
     { XSSH_DBG("hash failed\n"); return XProtocolResult_Failed; }
-    memcpy(XSSH_DATA(adapter)->sessionId, XSSH_DATA(adapter)->exchangeHash, XSSH_HASH_LEN);
+    XMemcpy(XSSH_DATA(adapter)->sessionId, XSSH_DATA(adapter)->exchangeHash, XSSH_HASH_LEN);
 
     if (!xssh_setup_keys(adapter)) { XSSH_DBG("setup keys failed\n"); return XProtocolResult_Failed; }
 
@@ -1439,8 +1439,8 @@ static XProtocolResult xssh_handle_kex_ecdh_init(XSshServer* adapter,
              (unsigned)sigLen, sig[0], sig[1], sig[2], sig[3]);
     if (sigLen == 64) {
         /* mbedTLS PSA 的 ECDSA 签名直接返回 r||s 各 32 字节 */
-        memcpy(r, sig, 32);
-        memcpy(sx, sig + 32, 32);
+        XMemcpy(r, sig, 32);
+        XMemcpy(sx, sig + 32, 32);
     } else if (!xssh_der_ecdsa_to_rs(sig, sigLen, r, sx)) {
         XSSH_DBG("ECDSA signature parse failed sigLen=%u first=%02x\n",
                  (unsigned)sigLen, sig[0]);
@@ -1461,11 +1461,11 @@ static XProtocolResult xssh_handle_kex_ecdh_init(XSshServer* adapter,
         /* mpint r：若最高位为 1 则前置 0x00 */
         xssh_write_u32(inner + innerLen, (uint32_t)rStored); innerLen += 4;
         if (rBits) inner[innerLen++] = 0;
-        memcpy(inner + innerLen, r, 32); innerLen += 32;
+        XMemcpy(inner + innerLen, r, 32); innerLen += 32;
         /* mpint s */
         xssh_write_u32(inner + innerLen, (uint32_t)sStored); innerLen += 4;
         if (sBits) inner[innerLen++] = 0;
-        memcpy(inner + innerLen, sx, 32); innerLen += 32;
+        XMemcpy(inner + innerLen, sx, 32); innerLen += 32;
         xssh_write_string(sigBlob, &so, (const uint8_t*)"ecdsa-sha2-nistp256", 19);
         xssh_write_string(sigBlob, &so, inner, innerLen);
         sigBlobLen = so;
@@ -1512,7 +1512,7 @@ static XProtocolResult xssh_handle_service_request(XSshServer* adapter,
     uint8_t reply[32];
     size_t o = 0;
     if (!xssh_get_string(payload, len, &off, &name, &nameLen)) return XProtocolResult_Failed;
-    if (nameLen != 12 || memcmp(name, "ssh-userauth", 12) != 0) return XProtocolResult_Failed;
+    if (nameLen != 12 || XMemcmp(name, "ssh-userauth", 12) != 0) return XProtocolResult_Failed;
     reply[o++] = SSH_MSG_SERVICE_ACCEPT;
     xssh_write_string(reply, &o, (const uint8_t*)"ssh-userauth", 12);
     if (!xssh_send_packet(adapter, reply, o)) return XProtocolResult_Failed;
@@ -1531,13 +1531,13 @@ static XProtocolResult xssh_handle_userauth_request(XSshServer* adapter,
     if (!xssh_get_string(payload, len, &off, &user, &userLen)) return XProtocolResult_Failed;
     if (!xssh_get_string(payload, len, &off, &service, &serviceLen)) return XProtocolResult_Failed;
     if (!xssh_get_string(payload, len, &off, &method, &methodLen)) return XProtocolResult_Failed;
-    if (serviceLen != 14 || memcmp(service, "ssh-connection", 14) != 0)
+    if (serviceLen != 14 || XMemcmp(service, "ssh-connection", 14) != 0)
         return xssh_fail_password_auth(adapter);
 
-    if (methodLen == 4 && memcmp(method, "none", 4) == 0)
+    if (methodLen == 4 && XMemcmp(method, "none", 4) == 0)
         return xssh_send_userauth_failure(adapter);
 
-    if (methodLen == 8 && memcmp(method, "password", 8) == 0) {
+    if (methodLen == 8 && XMemcmp(method, "password", 8) == 0) {
         bool change;
         const uint8_t* passwd;
         size_t passwdLen;
@@ -1551,19 +1551,19 @@ static XProtocolResult xssh_handle_userauth_request(XSshServer* adapter,
         if (userLen == 0 || userLen >= sizeof(userBuf) ||
             passwdLen > XSSH_LOGIN_PASSWORD_SIZE)
             return xssh_fail_password_auth(adapter);
-        memcpy(userBuf, user, userLen);
+        XMemcpy(userBuf, user, userLen);
         userBuf[userLen] = 0;
-        memcpy(passBuf, passwd, passwdLen);
+        XMemcpy(passBuf, passwd, passwdLen);
         passBuf[passwdLen] = 0;
         if (!adapter->m_data) {
-            memset(passBuf, 0, sizeof(passBuf));
+            XMemset(passBuf, 0, sizeof(passBuf));
             return XProtocolResult_Failed;
         }
         if (!xssh_query_authenticate(adapter, userBuf, passBuf)) {
-            memset(passBuf, 0, sizeof(passBuf));
+            XMemset(passBuf, 0, sizeof(passBuf));
             return xssh_fail_password_auth(adapter);
         }
-        memset(passBuf, 0, sizeof(passBuf));
+        XMemset(passBuf, 0, sizeof(passBuf));
         XSSH_DATA(adapter)->authDone = true;
         XSSH_DATA(adapter)->state = XSshState_Channel;
         {
@@ -1679,7 +1679,7 @@ static XProtocolResult xssh_handle_channel_open(XSshServer* adapter,
             return XProtocolResult_Failed;
         return XProtocolResult_Ok;
     }
-    if (typeLen != 7 || memcmp(type, "session", 7) != 0) {
+    if (typeLen != 7 || XMemcmp(type, "session", 7) != 0) {
         if (!xssh_send_channel_open_failure(adapter, sender, 3,
                                             "unsupported channel type"))
             return XProtocolResult_Failed;
@@ -1727,7 +1727,7 @@ static XProtocolResult xssh_handle_channel_request(XSshServer* adapter,
     wantReply = payload[off++] != 0;
     if (!XSSH_DATA(adapter)->channelOpen || recipient != XSSH_DATA(adapter)->localChannel)
         return xssh_channel_protocol_error(adapter);
-    if (typeLen == 5 && memcmp(type, "shell", 5) == 0) {
+    if (typeLen == 5 && XMemcmp(type, "shell", 5) == 0) {
         if (off != len || XSSH_DATA(adapter)->shellStarted) {
             replyMsg = SSH_MSG_CHANNEL_FAILURE;
             if (wantReply && xssh_send_channel_success(adapter, replyMsg) != XProtocolResult_Ok)
@@ -1743,7 +1743,7 @@ static XProtocolResult xssh_handle_channel_request(XSshServer* adapter,
         return XProtocolResult_Ok;
     }
 
-    if (typeLen == 7 && memcmp(type, "pty-req", 7) == 0) {
+    if (typeLen == 7 && XMemcmp(type, "pty-req", 7) == 0) {
         const uint8_t* term;
         const uint8_t* modes;
         size_t termLen;
@@ -1752,7 +1752,7 @@ static XProtocolResult xssh_handle_channel_request(XSshServer* adapter,
             off + 16 > len || termLen == 0 || termLen >= sizeof(XSSH_DATA(adapter)->ptyTerm)) {
             return xssh_channel_protocol_error(adapter);
         }
-        memcpy(XSSH_DATA(adapter)->ptyTerm, term, termLen);
+        XMemcpy(XSSH_DATA(adapter)->ptyTerm, term, termLen);
         XSSH_DATA(adapter)->ptyTerm[termLen] = '\0';
         xssh_get_u32(payload + off, &XSSH_DATA(adapter)->ptyColumns); off += 4;
         xssh_get_u32(payload + off, &XSSH_DATA(adapter)->ptyRows); off += 4;
@@ -1780,7 +1780,7 @@ static XProtocolResult xssh_handle_channel_request(XSshServer* adapter,
             XSSH_DATA(adapter)->terminalSizeChanged(
                 XSSH_DATA(adapter)->terminalSizeChangedUserData);
         replyMsg = SSH_MSG_CHANNEL_SUCCESS;
-    } else if (typeLen == 3 && memcmp(type, "env", 3) == 0) {
+    } else if (typeLen == 3 && XMemcmp(type, "env", 3) == 0) {
         const uint8_t* name;
         const uint8_t* value;
         size_t nameLen;
@@ -1793,7 +1793,7 @@ static XProtocolResult xssh_handle_channel_request(XSshServer* adapter,
         (void)value;
         replyMsg = SSH_MSG_CHANNEL_SUCCESS;
     } else if (typeLen == sizeof("window-change") - 1u &&
-               memcmp(type, "window-change", sizeof("window-change") - 1u) == 0) {
+               XMemcmp(type, "window-change", sizeof("window-change") - 1u) == 0) {
         if (off + 16 != len) return xssh_channel_protocol_error(adapter);
         xssh_get_u32(payload + off, &XSSH_DATA(adapter)->ptyColumns); off += 4;
         xssh_get_u32(payload + off, &XSSH_DATA(adapter)->ptyRows); off += 4;
@@ -2092,7 +2092,7 @@ static XProtocolResult xssh_handle_payload(XSshServer* adapter,
     case XSshState_KexInit:
         if (msg != SSH_MSG_KEXINIT) return XProtocolResult_Failed;
         if (len > sizeof(XSSH_DATA(adapter)->clientKexInit)) return XProtocolResult_Failed;
-        memcpy(XSSH_DATA(adapter)->clientKexInit, payload, len);
+        XMemcpy(XSSH_DATA(adapter)->clientKexInit, payload, len);
         XSSH_DATA(adapter)->clientKexInitLen = len;
         if (!xssh_check_kexinit(adapter)) return XProtocolResult_Failed;
         XSSH_DATA(adapter)->state = XSshState_KexEcdh;
@@ -2135,7 +2135,7 @@ static void xssh_channel_pending_compact(XSshServer* adapter)
     if (!adapter) return;
     pending = xssh_channel_pending_size(adapter);
     if (pending && XSSH_DATA(adapter)->channelTxPendingOffset)
-        memmove(XSSH_DATA(adapter)->channelTxPending,
+        XMemmove(XSSH_DATA(adapter)->channelTxPending,
                 XSSH_DATA(adapter)->channelTxPending + XSSH_DATA(adapter)->channelTxPendingOffset, pending);
     XSSH_DATA(adapter)->channelTxPendingOffset = 0;
     XSSH_DATA(adapter)->channelTxPendingLen = pending;
@@ -2283,11 +2283,11 @@ bool XSshServer_emitPrompt(XSshServer* adapter)
          * 不引入 string.h 白名单外的 strlen（外部依赖约束）。 */
         len = sizeof(XSSH_DEFAULT_PROMPT_NAME) - 1u;
         if (len >= sizeof(name)) len = sizeof(name) - 1u;
-        memcpy(name, def, len);
+        XMemcpy(name, def, len);
     }
     if (len >= sizeof(prompt) - 2u)
         len = sizeof(prompt) - 2u;
-    memcpy(prompt, name, len);
+    XMemcpy(prompt, name, len);
     prompt[len++] = '>';
     prompt[len++] = ' ';
     return XSshServer_write(adapter, prompt, len) == (int64_t)len;
@@ -2358,7 +2358,7 @@ static size_t xssh_query_user_name(XSshServer* adapter,
         adapter, adapter->m_userNameResult, sizeof(adapter->m_userNameResult));
     n = adapter->m_userNameResultLen;
     if (n >= capacity) n = capacity - 1u;
-    if (n) memcpy(buffer, adapter->m_userNameResult, n);
+    if (n) XMemcpy(buffer, adapter->m_userNameResult, n);
     buffer[n] = '\0';
     return n;
 }
@@ -2400,13 +2400,13 @@ static XProtocolResult xssh_process_one(XSshServer* adapter)
         }
         lineLen = (size_t)(nl - XSSH_DATA(adapter)->rxBuf) + 1;
         if (lineLen < 9 ||
-            (memcmp(XSSH_DATA(adapter)->rxBuf, "SSH-2.0-", 8) != 0 &&
-             memcmp(XSSH_DATA(adapter)->rxBuf, "SSH-1.99-", 9) != 0))
+            (XMemcmp(XSSH_DATA(adapter)->rxBuf, "SSH-2.0-", 8) != 0 &&
+             XMemcmp(XSSH_DATA(adapter)->rxBuf, "SSH-1.99-", 9) != 0))
             return XProtocolResult_Failed;
         if (lineLen > sizeof(XSSH_DATA(adapter)->clientVersion)) return XProtocolResult_Failed;
-        memcpy(XSSH_DATA(adapter)->clientVersion, XSSH_DATA(adapter)->rxBuf, lineLen);
+        XMemcpy(XSSH_DATA(adapter)->clientVersion, XSSH_DATA(adapter)->rxBuf, lineLen);
         XSSH_DATA(adapter)->clientVersionLen = lineLen;
-        memmove(XSSH_DATA(adapter)->rxBuf, XSSH_DATA(adapter)->rxBuf + lineLen, XSSH_DATA(adapter)->rxLen - lineLen);
+        XMemmove(XSSH_DATA(adapter)->rxBuf, XSSH_DATA(adapter)->rxBuf + lineLen, XSSH_DATA(adapter)->rxLen - lineLen);
         XSSH_DATA(adapter)->rxLen -= lineLen;
         XSSH_DATA(adapter)->state = XSshState_KexInit;
         XSSH_DBG("version parsed len=%u remaining=%u\n", (unsigned)XSSH_DATA(adapter)->clientVersionLen, (unsigned)XSSH_DATA(adapter)->rxLen);
@@ -2456,14 +2456,14 @@ static XProtocolResult xssh_process_one(XSshServer* adapter)
             XSSH_DATA(adapter)->closed = true;
             return XProtocolResult_Failed;
         }
-        memcpy(plain, XSSH_DATA(adapter)->lenPlain, 4);
+        XMemcpy(plain, XSSH_DATA(adapter)->lenPlain, 4);
 
         /* The MAC covers the sequence number and the complete plaintext
          * packet, including packet_length, padding_length, payload, and
          * padding.  The encrypted packet must be decrypted before checking
          * the MAC; otherwise CTR ciphertext bytes are authenticated. */
         xssh_write_u32(macInput, XSSH_DATA(adapter)->recvSeq);
-        memcpy(macInput + 4, plain, totalCipher);
+        XMemcpy(macInput + 4, plain, totalCipher);
         if (!xssh_hmac_sha256(XSSH_DATA(adapter)->macKeyC2S,
                               sizeof(XSSH_DATA(adapter)->macKeyC2S),
                               macInput, 4 + totalCipher, macCalc) ||
@@ -2472,7 +2472,7 @@ static XProtocolResult xssh_process_one(XSshServer* adapter)
             return XProtocolResult_Failed;
         }
 
-        memmove(XSSH_DATA(adapter)->rxBuf, XSSH_DATA(adapter)->rxBuf + totalCipher + XSSH_MAC_LEN,
+        XMemmove(XSSH_DATA(adapter)->rxBuf, XSSH_DATA(adapter)->rxBuf + totalCipher + XSSH_MAC_LEN,
                 XSSH_DATA(adapter)->rxLen - (totalCipher + XSSH_MAC_LEN));
         XSSH_DATA(adapter)->rxLen -= totalCipher + XSSH_MAC_LEN;
         XSSH_DATA(adapter)->packetLenKnown = false;
@@ -2488,7 +2488,7 @@ static XProtocolResult xssh_process_one(XSshServer* adapter)
             XSSH_DATA(adapter)->closed = true;
             return XProtocolResult_Failed;
         }
-        memcpy(XSSH_DATA(adapter)->payloadBuf, plain + 5, payloadLen);
+        XMemcpy(XSSH_DATA(adapter)->payloadBuf, plain + 5, payloadLen);
         return xssh_handle_payload(adapter, XSSH_DATA(adapter)->payloadBuf, payloadLen);
     } else {
         uint32_t plen;
@@ -2503,8 +2503,8 @@ static XProtocolResult xssh_process_one(XSshServer* adapter)
         if (padLen < 4 || (size_t)padLen >= plen) return XProtocolResult_Failed;
         payloadLen = plen - padLen - 1;
         if (payloadLen > sizeof(XSSH_DATA(adapter)->payloadBuf)) return XProtocolResult_Failed;
-        memcpy(XSSH_DATA(adapter)->payloadBuf, XSSH_DATA(adapter)->rxBuf + 5, payloadLen);
-        memmove(XSSH_DATA(adapter)->rxBuf, XSSH_DATA(adapter)->rxBuf + 4 + plen, XSSH_DATA(adapter)->rxLen - (4 + plen));
+        XMemcpy(XSSH_DATA(adapter)->payloadBuf, XSSH_DATA(adapter)->rxBuf + 5, payloadLen);
+        XMemmove(XSSH_DATA(adapter)->rxBuf, XSSH_DATA(adapter)->rxBuf + 4 + plen, XSSH_DATA(adapter)->rxLen - (4 + plen));
         XSSH_DATA(adapter)->rxLen -= 4 + plen;
         ++XSSH_DATA(adapter)->recvSeq;
         return xssh_handle_payload(adapter, XSSH_DATA(adapter)->payloadBuf, payloadLen);
@@ -2544,7 +2544,7 @@ static void vxssh_server_cleanup_keys(XSshServer* adapter)
         if (g_xssh_hostKeyRefs == 0 && xssh_key_is_valid(&g_xssh_hostKey)) {
             XCryptographic_destroyKey(&g_xssh_hostKey);
             g_xssh_hostKeyBlobLen = 0;
-            memset(g_xssh_hostKeyBlob, 0, sizeof(g_xssh_hostKeyBlob));
+            XMemset(g_xssh_hostKeyBlob, 0, sizeof(g_xssh_hostKeyBlob));
         }
     } else {
         XCryptographic_destroyKey(&XSSH_DATA(adapter)->hostKey);
@@ -2552,8 +2552,8 @@ static void vxssh_server_cleanup_keys(XSshServer* adapter)
     XCryptographic_destroyKey(&XSSH_DATA(adapter)->ecdhKey);
     XCryptographic_destroyKey(&XSSH_DATA(adapter)->cipherKeyC2S);
     XCryptographic_destroyKey(&XSSH_DATA(adapter)->cipherKeyS2C);
-    memset(XSSH_DATA(adapter)->macKeyC2S, 0, sizeof(XSSH_DATA(adapter)->macKeyC2S));
-    memset(XSSH_DATA(adapter)->macKeyS2C, 0, sizeof(XSSH_DATA(adapter)->macKeyS2C));
+    XMemset(XSSH_DATA(adapter)->macKeyC2S, 0, sizeof(XSSH_DATA(adapter)->macKeyC2S));
+    XMemset(XSSH_DATA(adapter)->macKeyS2C, 0, sizeof(XSSH_DATA(adapter)->macKeyS2C));
 }
 
 static void xssh_device_ready_read(XObject* receiver, XVarList* args)
@@ -2577,7 +2577,7 @@ bool XSshServer_setDevice(XSshServer* self, XIODevice* device)
     XSshServer_stop(self);
     self->m_device = device;
     if (self->m_data) {
-        memset(self->m_data, 0, sizeof(XSshServerData));
+        XMemset(self->m_data, 0, sizeof(XSshServerData));
         XSSH_DATA(self)->state = XSshState_Version;
         XSSH_DATA(self)->localChannel = 0;
         XSSH_DATA(self)->inputEcho = true;
@@ -2628,7 +2628,7 @@ XProtocolResult XSshServer_feedData(XSshServer* adapter,
         XSSH_DATA(adapter)->closed = true;
         return XProtocolResult_ResourceLimit;
     }
-    if (size) memcpy(XSSH_DATA(adapter)->rxBuf + XSSH_DATA(adapter)->rxLen, bytes, size);
+    if (size) XMemcpy(XSSH_DATA(adapter)->rxBuf + XSSH_DATA(adapter)->rxLen, bytes, size);
     XSSH_DATA(adapter)->rxLen += size;
 
     while (!XSSH_DATA(adapter)->closed) {
@@ -2765,7 +2765,7 @@ void XSshServer_setUserNameResult(XSshServer* self,
     if (!name || len == 0) return;
     if (len >= sizeof(self->m_userNameResult))
         len = sizeof(self->m_userNameResult) - 1u;
-    memcpy(self->m_userNameResult, name, len);
+    XMemcpy(self->m_userNameResult, name, len);
     self->m_userNameResult[len] = '\0';
     self->m_userNameResultLen = len;
 }
@@ -2794,7 +2794,7 @@ XVtable* XSshServer_class_init(void)
 void XSshServer_init(XSshServer* self)
 {
     if (!self) return;
-    memset(self, 0, sizeof(*self));
+    XMemset(self, 0, sizeof(*self));
     XObject_init(&self->m_class);
     XClassSetVtable(self, XSshServer);
     self->m_data = XCalloc_System(1, sizeof(XSshServerData));

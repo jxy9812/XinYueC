@@ -1024,7 +1024,7 @@ XWidget* HsfDataLog_create(XWidget* parent, HsfMenuNavFn navFn,
     self = (HsfDataLogPage*)XMemory_malloc(sizeof(HsfDataLogPage),
                                            XCLASS_DEFAULT_MEMORY_TYPE);
     if (!self) return NULL;
-    memset(self, 0, sizeof(*self));
+    XMemset(self, 0, sizeof(*self));
     XWidget_init(&self->m_base, parent, 0);
     Set_Class_Memory(self, XCLASS_DEFAULT_MEMORY_TYPE);
     Set_Class_IsHeap(self, true);

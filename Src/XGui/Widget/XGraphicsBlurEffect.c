@@ -186,7 +186,12 @@ void XGraphicsBlurEffect_setBlurRadius(XGraphicsBlurEffect* self, float radius)
        （XGraphicsEffect_fuzzyCompare）：Qt qgraphicseffect.cpp:763-764
        用 `qFuzzyCompare(d->filter->radius(), radius)`；精确比较会让
        5.0 与 5.000001f 这类近等值多发 blurRadiusChanged、并白跑一次
-       updateBoundingRect() 重绘。 */
+       updateBoundingRect() 重绘。
+       [2026-12-10 订正] Qt 实参 qreal=double，判据走 qFuzzyCompare 的
+       **double** 重载（qnumeric.h:388-391，因子 1e12；不是 float 重载的
+       1e5）：1 ulp 近等值（相对差 ~1.2e-7）判不等、照发信号，只有相对
+       差 <= 1e-12 才早退。X 形参保持 float（属性存储是 float，与 Qt
+       qreal 的窄化属形状差异），判定细节见 XGraphicsEffect_fuzzyCompare。 */
     if (XGraphicsEffect_fuzzyCompare(self->m_blurRadius, radius)) return;
     self->m_blurRadius = radius;
     /* 对标 Qt：setBlurRadius 实际变化即 updateBoundingRect()（包围盒随

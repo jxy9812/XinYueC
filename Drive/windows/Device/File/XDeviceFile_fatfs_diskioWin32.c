@@ -196,11 +196,15 @@ static BYTE* ensureAlignedBuf(BYTE pdrv, UINT size)
     if (pdrv >= FF_VOLUMES) return NULL;
     if (g_alignedBuf[pdrv] && g_alignedBufSize[pdrv] >= size) return g_alignedBuf[pdrv];
     if (g_alignedBuf[pdrv]) {
-        XFree_System(g_alignedBuf[pdrv]);
+        /* [2026-12-13 配对根修] XAlignedMalloc_System 的指针**不能**用
+         * XFree_System 释放：对齐块前 8 字节存的是原始分配指针，XFree_System
+         * 会按普通系统块头解析并 free 错地址（glibc invalid pointer）。必须
+         * 用 XAlignedFree_System（XMemory.h:218 的契约）。 */
+        XAlignedFree_System(g_alignedBuf[pdrv]);
         g_alignedBuf[pdrv] = NULL;
         g_alignedBufSize[pdrv] = 0;
     }
-    /* 使用 XinYueC 对齐分配器，保证释放函数与分配函数匹配。 */
+    /* 使用 XinYueC 对齐分配器，保证释放函数与分配函数匹配（见上）。 */
     g_alignedBuf[pdrv] = (BYTE*)XAlignedMalloc_System(size, FF_MAX_SS);
     if (g_alignedBuf[pdrv]) g_alignedBufSize[pdrv] = size;
     return g_alignedBuf[pdrv];
@@ -234,9 +238,9 @@ DRESULT disk_read(BYTE pdrv, BYTE* buff, LBA_t sector, UINT count)
             return RES_ERROR;
         }
         if (bytesRead < size) {
-            memset(alignedBuf + bytesRead, 0, size - bytesRead);
+            XMemset(alignedBuf + bytesRead, 0, size - bytesRead);
         }
-        memcpy(buff, alignedBuf, size);
+        XMemcpy(buff, alignedBuf, size);
     }
 #else
     /* 文件镜像模式：顺序 I/O */
@@ -248,7 +252,7 @@ DRESULT disk_read(BYTE pdrv, BYTE* buff, LBA_t sector, UINT count)
         DWORD bytesRead;
         if (!ReadFile(g_diskHandles[pdrv], buff, count * FF_MAX_SS, &bytesRead, NULL)) return RES_ERROR;
         if (bytesRead < count * FF_MAX_SS) {
-            memset(buff + bytesRead, 0, count * FF_MAX_SS - bytesRead);
+            XMemset(buff + bytesRead, 0, count * FF_MAX_SS - bytesRead);
         }
     }
 #endif
@@ -277,7 +281,7 @@ DRESULT disk_write(BYTE pdrv, const BYTE* buff, LBA_t sector, UINT count)
         UINT size = count * FF_MAX_SS;
         BYTE* alignedBuf = ensureAlignedBuf(pdrv, size);
         if (!alignedBuf) return RES_ERROR;
-        memcpy(alignedBuf, buff, size);
+        XMemcpy(alignedBuf, buff, size);
 
         LARGE_INTEGER offset;
         offset.QuadPart = (LONGLONG)sector * FF_MAX_SS;
@@ -378,7 +382,7 @@ int XFATFS_platformDrivePrefixToIndex(const char* prefix)
     size_t prefixLen = strlen(prefix);
     for (int i = 0; i < XFILE_FATFS_FILEMODE_DRIVE_COUNT; i++) {
         size_t driveLen = strlen(g_fileDrivePrefixes[i]);
-        if (prefixLen >= driveLen && memcmp(prefix, g_fileDrivePrefixes[i], driveLen) == 0) {
+        if (prefixLen >= driveLen && XMemcmp(prefix, g_fileDrivePrefixes[i], driveLen) == 0) {
             return i;
         }
     }

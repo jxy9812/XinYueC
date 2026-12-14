@@ -16,7 +16,7 @@
 void XPropertyObserver_init(XPropertyObserver* self)
 {
     if (!self) return;
-    memset(self, 0, sizeof(XPropertyObserver));
+    XMemset(self, 0, sizeof(XPropertyObserver));
     self->m_kind = XPropertyObserverKind_Invalid;
 }
 

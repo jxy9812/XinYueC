@@ -105,7 +105,7 @@ static uint8_t xmysql_shm_pending_take(XMySqlSharedMemory* shared, uint32_t mask
         uint32_t m = xmysql_shm_signal_mask(shared->m_pending[i]);
         if (m != 0u && ((mask & m) != 0u || (m & closeMask) != 0u)) {
             uint8_t sig = shared->m_pending[i];
-            memmove(&shared->m_pending[i], &shared->m_pending[i + 1],
+            XMemmove(&shared->m_pending[i], &shared->m_pending[i + 1],
                     shared->m_pendingCount - i - 1);
             --shared->m_pendingCount;
             return sig;
@@ -358,7 +358,7 @@ bool XMySqlSharedMemory_read(XMySqlSharedMemory* shared, void* data,
             /* 服务器块超出本次请求长度，说明流失步，视为协议错误。 */
             return false;
         }
-        memcpy(target + offset, channel->data, (size_t)length);
+        XMemcpy(target + offset, channel->data, (size_t)length);
         offset += (size_t)length;
         /* 块消费完毕，许可服务器写入下一块。 */
         XAtomic_store_uint32(&channel->status, XMYSQL_SHM_STATUS_IDLE,
@@ -394,7 +394,7 @@ bool XMySqlSharedMemory_write(XMySqlSharedMemory* shared, const void* data,
         }
         chunk = size - offset;
         if (chunk > XMYSQL_SHARED_MEMORY_DATA_SIZE) chunk = XMYSQL_SHARED_MEMORY_DATA_SIZE;
-        memcpy(channel->data, source + offset, chunk);
+        XMemcpy(channel->data, source + offset, chunk);
         /* 先写数据再写块长与状态，最后发送信令：Release 保证对端收到
            信令后读取 length/data 能看到完整内容。 */
         XAtomic_store_uint32(&channel->length, (uint32_t)chunk, XAtomic_MemoryOrder_Release);

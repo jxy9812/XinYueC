@@ -5,6 +5,7 @@
 #if XSQL_ON
 
 #include "XSqlDatabase.h"
+#include "XMemory.h"
 #include "XSqlQuery.h"
 #include "XMySqlDriver.h"
 #include "XSqliteDriver.h"
@@ -88,7 +89,7 @@ XVtable* XSqlDriverCreator_class_init(void)
 void XSqlDriverCreator_init(XSqlDriverCreator* creator, XSqlDriverCreateMethod createMethod)
 {
     if (!creator) return;
-    memset(creator, 0, sizeof(*creator));
+    XMemset(creator, 0, sizeof(*creator));
     XClass_init((XClass*)&creator->m_class);
     XClassSetVtable(&creator->m_class, XSqlDriverCreator);
     creator->m_class.m_create = createMethod;
@@ -186,7 +187,7 @@ XVtable* XSqlDatabase_class_init(void)
 void XSqlDatabase_init(XSqlDatabase* database)
 {
     if (!database) return;
-    memset(((unsigned char*)database) + sizeof(XClass), 0, sizeof(*database) - sizeof(XClass));
+    XMemset(((unsigned char*)database) + sizeof(XClass), 0, sizeof(*database) - sizeof(XClass));
     XClass_init((XClass*)database);
     XClassSetVtable(database, XSqlDatabase);
 }
@@ -195,7 +196,7 @@ XSqlDatabase* XSqlDatabase_create_ex(XMemoryType memory)
 {
     XSqlDatabase* database = (XSqlDatabase*)XMemory_malloc(sizeof(XSqlDatabase), memory);
     if (!database) return NULL;
-    memset(database, 0, sizeof(*database));
+    XMemset(database, 0, sizeof(*database));
     XSqlDatabase_init(database);
     Set_Class_Memory(database, memory); Set_Class_IsHeap(database, true);
     return database;
@@ -321,7 +322,7 @@ static void xsql_remove_connection_entry(size_t index)
     if (index >= g_connectionEntryCount) return;
     if (g_connectionEntries[index].m_name) XClassDelete(g_connectionEntries[index].m_name);
     xsql_database_private_release(g_connectionEntries[index].m_private);
-    memmove(&g_connectionEntries[index], &g_connectionEntries[index + 1], (g_connectionEntryCount - index - 1) * sizeof(XSqlConnectionEntry));
+    XMemmove(&g_connectionEntries[index], &g_connectionEntries[index + 1], (g_connectionEntryCount - index - 1) * sizeof(XSqlConnectionEntry));
     --g_connectionEntryCount;
 }
 

@@ -44,6 +44,7 @@
 #include "XStyleOption.h"
 #include "XMemory.h"
 #include "XMenu.h" /* 菜单 destroyed 自摘用例（借用指针生命周期）。 */
+#include "XCoreApplication.h" /* 禁用按钮 showMenu 用例的 release 直发。 */
 
 #include <string.h>
 
@@ -257,6 +258,62 @@ XQ_TEST(XPushButton, dialogDefaultFollowsFocus)
     XClassDelete((XClass*)dialog);
 }
 
+/* ==================== ②-b 默认位互斥只清「同一窗口」 ==================== */
+
+/**
+ * @brief setDefault(true) 的抢占清位只作用于**同窗**按钮（Qt window() 判据）。
+ * @details Qt QDialogPrivate::setDefault（qdialog.cpp:412-429）：
+ *          `for (QPushButton *pb : q->findChildren<QPushButton*>())
+ *             if (pb->window() == q) pb->setDefault(false);`
+ *          ——嵌套子对话框（`QDialog(parent)` 仍带 Qt::Window 位 ⇒ 它自己
+ *          就是 `window()`）里的按钮**不参与**外层对话框的默认位互斥。
+ *          旧实现从对话框对象整棵子树递归清位 ⇒ 会把嵌套子窗里的默认
+ *          按钮一并清掉（本用例第三步直接红）。
+ *          同时锁住「同窗、隔一层普通容器」的按钮**仍被清**，防止过滤
+ *          条件写宽成「只清直接子级」。
+ * @note  X 侧对话框类型含 Window 位（XWindow.h:186 Dialog=0x00000003，
+ *        与 Qt::Dialog = Qt::Window|0x2 同构）⇒ 嵌套子对话框
+ *        `XWidget_topLevelWidget` 就是它自己，与 Qt `window()` 同口径。
+ */
+XQ_TEST(XPushButton, setDefaultClearsOnlySameWindow)
+{
+    XWidget* outer = XWidget_create(NULL, XWindowType_Dialog);
+    XWidget* box;
+    XWidget* inner;
+    XPushButton* outerBtn;
+    XPushButton* siblingBtn;
+    XPushButton* innerBtn;
+
+    XQ_REQUIRE(outer != NULL);
+    XWidget_resize(outer, 320, 240);
+    outerBtn = XPushButton_create(outer, 0);
+    box = XWidget_create(outer, 0);           /* 同窗普通容器（非窗口）。 */
+    siblingBtn = XPushButton_create(box, 0);  /* 同窗、隔一层容器的按钮。 */
+    inner = XWidget_create(outer, XWindowType_Dialog); /* 嵌套子对话框。 */
+    innerBtn = XPushButton_create(inner, 0);
+    XQ_REQUIRE(outerBtn != NULL && siblingBtn != NULL && innerBtn != NULL);
+    XQ_REQUIRE(XWidget_isWindow(inner));
+    XQ_CHECK(!XWidget_isWindow((XWidget*)box));
+
+    /* 前置：两个窗口各有一个默认按钮（跨窗互不清，Qt 同款）。 */
+    XPushButton_setDefault(outerBtn, true);
+    XPushButton_setDefault(innerBtn, true);
+    XQ_CHECK(XPushButton_isDefault(outerBtn));
+    XQ_CHECK(XPushButton_isDefault(innerBtn));
+
+    /* 同窗兄弟抢占：清外层窗口内的默认位（含隔一层普通容器者），
+       但**不碰**嵌套子对话框里的按钮（旧实现整树递归 ⇒ innerBtn 被清）。 */
+    XPushButton_setDefault(siblingBtn, true);
+    XQ_CHECK_MSG(XPushButton_isDefault(siblingBtn),
+                 "same-window button must become default");
+    XQ_CHECK_MSG(!XPushButton_isDefault(outerBtn),
+                 "same-window sibling default must be cleared");
+    XQ_CHECK_MSG(XPushButton_isDefault(innerBtn),
+                 "nested child dialog default must NOT be cleared");
+
+    XClassDelete((XClass*)outer); /* 四个子控件随父释放。 */
+}
+
 /* ==================== ③ flat/menu 属性 + 继承的点击路径 ==================== */
 
 XQ_TEST(XPushButton, flatMenuAndClick)
@@ -432,5 +489,63 @@ XQ_TEST(XPushButton, menuDestroyedSelfClears)
     /* 菜单先销毁 ⇒ 借用指针必须自摘（Qt QPointer 语义）。 */
     XClassDelete((XClass*)menu);
     XQ_CHECK(XPushButton_menu(button) == NULL);
+    XClassDelete((XClass*)host);
+}
+
+/**
+ * @brief 禁用按钮编程直调 showMenu ⇒ 仍弹层 + down 置位；菜单收起后 down 复位。
+ * @details Qt qpushbutton.cpp:560-567 showMenu 只判 `if (!d || !d->menu)
+ *          return;`——**不判 isEnabled**（文档：「如果没有菜单，本函数
+ *          不做任何事」；禁用挡的是用户输入路径——pressed 不发射，
+ *          编程直调照常 `setDown(true); d->popupPressed();`）。
+ *          回归背景：X 此前在 showMenu 多一条 isEnabled 早退 ⇒ 禁用
+ *          按钮直调不弹层、down 不变（对 Qt 的偏离）⇒ 本用例
+ *          「弹层 + down 置位」两条断言在旧实现下直接红。
+ *          末段走动作 release 收起菜单，锁 aboutToHide->down 复位链
+ *          仍完好（同 XMenuAlignTest 的 release 关闭口径）。
+ */
+XQ_TEST(XPushButton, showMenuOnDisabledButtonStillPops)
+{
+    XWidget* host = XWidget_create(NULL, 0);
+    XPushButton* button;
+    XMenu* menu;
+    XAction* act;
+    XRect geo;
+    XPoint relPos;
+    XMouseEvent rel;
+
+    XQ_REQUIRE(host != NULL);
+    button = XPushButton_create(host, 0);
+    XQ_REQUIRE(button != NULL);
+    menu = XMenu_create();
+    XQ_REQUIRE(menu != NULL);
+    act = XMenu_addAction_2(menu, "打开");
+    XQ_REQUIRE(act != NULL);
+    XPushButton_setMenu(button, menu);
+
+    XWidget_setEnabled((XWidget*)button, false);
+    XQ_CHECK(!XWidget_isEnabled((XWidget*)button));
+    XQ_CHECK(!XAbstractButton_isDown((XAbstractButton*)button));
+    XQ_CHECK(!menu->m_popupActive);
+
+    /* 禁用 + 编程直调：弹层 + down 置位（旧 isEnabled 早退下两条全红）。 */
+    XPushButton_showMenu(button);
+    XQ_CHECK_MSG(menu->m_popupActive,
+                 "disabled button showMenu must still pop the menu");
+    XQ_CHECK_MSG(XAbstractButton_isDown((XAbstractButton*)button),
+                 "showMenu must set down regardless of enabled");
+
+    /* release 命中动作 ⇒ 菜单收起并触发 aboutToHide -> down 复位。 */
+    geo = XMenu_actionGeometry(menu, act);
+    XPoint_init(&relPos, geo.x + 2, geo.y + 2);
+    XMouseEvent_init(&rel, XEVENT_TYPE_MOUSE_BUTTON_RELEASE,
+                     XMouseButton_LeftButton, XKeyboardModifier_NoModifier,
+                     relPos);
+    XQ_CHECK(XCoreApplication_sendEvent((XObject*)menu, (XEvent*)&rel));
+    XQ_CHECK(!menu->m_popupActive);
+    XQ_CHECK_MSG(!XAbstractButton_isDown((XAbstractButton*)button),
+                 "aboutToHide must reset down");
+
+    XClassDelete((XClass*)menu);
     XClassDelete((XClass*)host);
 }

@@ -1264,6 +1264,147 @@ XQ_TEST(XWizard, defaultPropertyClosestClass)
     XClassDelete((XClass*)field);
 }
 
+/** @brief 第八波 WIZARD（矩阵行 6802）：visitedIds 按**访问先后**输出、
+ *         back() 把离开的当前页移出访问史、hasVisitedPage 查同一张表。
+ *  @details Qt 原文：QWizardPrivate::history（qwizard.cpp:553）是访问顺序
+ *           表——Forward `history.append(current)`（:787）、Backward
+ *           `history.removeLast()`（:772-774）、`hasVisitedPage` 为
+ *           `history.contains(theid)`（:2309-2312）、`visitedIds` 直接
+ *           `return d->history`（:2323-2327）；文档明确 "Pressing Back
+ *           marks the current page as 'unvisited' again"（:2305）。
+ *           旧 X 实现逐页 m_visited 只置不清、visitedIds 按页表 id 升序，
+ *           下面三组断言分别杀死「成员错」「顺序错」「查询源错」。
+ */
+XQ_TEST(XWizard, visitedOrderTracksHistory)
+{
+    /* ---- A：back() 把当前页移出访问史（成员 + 查询源） ---- */
+    {
+        int ids[8];
+        XWizard* wiz = XWizard_create(NULL, 0);
+        XWizardPage* p0 = XWizardPage_create(NULL, 0);
+        XWizardPage* p1 = XWizardPage_create(NULL, 0);
+        XWizardPage* p2 = XWizardPage_create(NULL, 0);
+        XQ_REQUIRE(wiz && p0 && p1 && p2);
+        XWizard_addPage(wiz, p0);
+        XWizard_addPage(wiz, p1);
+        XWizard_addPage(wiz, p2);
+        XWizard_restart(wiz);  /* 访问史 [0] */
+        XWizard_next(wiz);     /* [0,1] */
+        XWizard_next(wiz);     /* [0,1,2] */
+        XQ_EQ_I64(XWizard_currentId(wiz), 2);
+        XQ_EQ_I64(XWizard_visitedIds(wiz, NULL, 0), 3);
+        XWizard_back(wiz);     /* removeLast -> [0,1] */
+        XQ_EQ_I64(XWizard_currentId(wiz), 1);
+        /* 旧实现逐页 bool 不清 ⇒ 此处 count 会是 3、hasVisitedPage(2)
+         * 会为 true（两条断言同时杀死旧行为）。 */
+        XQ_EQ_I64(XWizard_visitedIds(wiz, NULL, 0), 2);
+        XQ_EQ_I64(XWizard_visitedIds(wiz, ids, 8), 2);
+        XQ_EQ_I64(ids[0], 0);
+        XQ_EQ_I64(ids[1], 1);
+        XQ_CHECK(!XWizard_hasVisitedPage(wiz, 2));
+        XQ_CHECK(XWizard_hasVisitedPage(wiz, 0));
+        XQ_CHECK(XWizard_hasVisitedPage(wiz, 1));
+        XWizard_back(wiz);     /* 再到 0 -> [0] */
+        XQ_EQ_I64(XWizard_currentId(wiz), 0);
+        XQ_EQ_I64(XWizard_visitedIds(wiz, NULL, 0), 1);
+        XQ_EQ_I64(XWizard_visitedIds(wiz, ids, 8), 1);
+        XQ_EQ_I64(ids[0], 0);
+        XQ_CHECK(!XWizard_hasVisitedPage(wiz, 1));
+        /* 向前跳页重新进入 2 ⇒ 重新 append 成为末项。 */
+        XWizard_setCurrentId(wiz, 2);
+        XQ_EQ_I64(XWizard_currentId(wiz), 2);
+        XQ_EQ_I64(XWizard_visitedIds(wiz, NULL, 0), 2);
+        XQ_EQ_I64(XWizard_visitedIds(wiz, ids, 8), 2);
+        XQ_EQ_I64(ids[0], 0);
+        XQ_EQ_I64(ids[1], 2);
+        XQ_CHECK(XWizard_hasVisitedPage(wiz, 2));
+        XClassDelete((XClass*)wiz);
+    }
+
+    /* ---- B：按访问先后，不是页表 id 升序 ---- */
+    {
+        int ids[8];
+        XWizard* wiz = XWizard_create(NULL, 0);
+        XWizardPage* p0 = XWizardPage_create(NULL, 0);
+        XWizardPage* p1 = XWizardPage_create(NULL, 0);
+        XWizardPage* p2 = XWizardPage_create(NULL, 0);
+        XWizardPage* p3 = XWizardPage_create(NULL, 0);
+        XQ_REQUIRE(wiz && p0 && p1 && p2 && p3);
+        XWizard_addPage(wiz, p0);
+        XWizard_addPage(wiz, p1);
+        XWizard_addPage(wiz, p2);
+        XWizard_addPage(wiz, p3);
+        XWizard_restart(wiz);         /* [0] */
+        XWizard_setCurrentId(wiz, 2); /* [0,2]（页 1 未访问） */
+        XWizard_setCurrentId(wiz, 1); /* X 的 setCurrentId 归一为 Forward:
+                                       [0,2,1]；页 1 此刻才首次访问 */
+        XQ_EQ_I64(XWizard_currentId(wiz), 1);
+        XQ_CHECK(!XWizard_hasVisitedPage(wiz, 3));
+        XQ_EQ_I64(XWizard_visitedIds(wiz, NULL, 0), 3);
+        XQ_EQ_I64(XWizard_visitedIds(wiz, ids, 8), 3);
+        /* 旧实现按页表 id 升序 ⇒ ids[1]==1、ids[2]==2（本组全红）。 */
+        XQ_EQ_I64(ids[0], 0);
+        XQ_EQ_I64(ids[1], 2);
+        XQ_EQ_I64(ids[2], 1);
+        /* 缓冲截断：只写前两项，第三项保持原值。 */
+        ids[2] = -1;
+        XQ_EQ_I64(XWizard_visitedIds(wiz, ids, 2), 2);
+        XQ_EQ_I64(ids[0], 0);
+        XQ_EQ_I64(ids[1], 2);
+        XQ_EQ_I64(ids[2], -1);
+        /* restart 清空访问史并重建 [start]。 */
+        XWizard_restart(wiz);
+        XQ_EQ_I64(XWizard_visitedIds(wiz, NULL, 0), 1);
+        XQ_EQ_I64(XWizard_visitedIds(wiz, ids, 8), 1);
+        XQ_EQ_I64(ids[0], 0);
+        XQ_CHECK(!XWizard_hasVisitedPage(wiz, 1));
+        XQ_CHECK(!XWizard_hasVisitedPage(wiz, 2));
+        XClassDelete((XClass*)wiz);
+    }
+
+    /* ---- C：removePage 四情形同步维护访问顺序表 ---- */
+    {
+        int ids[8];
+        XWizard* wiz = XWizard_create(NULL, 0);
+        XWizardPage* p0 = XWizardPage_create(NULL, 0);
+        XWizardPage* p1 = XWizardPage_create(NULL, 0);
+        XWizardPage* p2 = XWizardPage_create(NULL, 0);
+        XWizardPage* p3 = XWizardPage_create(NULL, 0);
+        XQ_REQUIRE(wiz && p0 && p1 && p2 && p3);
+        XWizard_addPage(wiz, p0);
+        XWizard_addPage(wiz, p1);
+        XWizard_addPage(wiz, p2);
+        XWizard_addPage(wiz, p3);
+        XWizard_restart(wiz);
+        XWizard_next(wiz);
+        XWizard_next(wiz);          /* [0,1,2]，back 历史 [0,1] */
+        XWizard_back(wiz);          /* [0,1]，页 2 已移出 */
+        XQ_CHECK(!XWizard_hasVisitedPage(wiz, 2));
+        XWizard_removePage(wiz, 0); /* 情形 2：历史非当前 ⇒ 表 removeOne(0) */
+        XQ_EQ_I64(XWizard_currentId(wiz), 1);
+        XQ_EQ_I64(XWizard_visitedIds(wiz, NULL, 0), 1);
+        XQ_EQ_I64(XWizard_visitedIds(wiz, ids, 8), 1);
+        /* 旧实现 m_visited 左移（back 又不清页 2）⇒ [1,2,3]（红）。 */
+        XQ_EQ_I64(ids[0], 1);
+        XQ_CHECK(!XWizard_hasVisitedPage(wiz, 0));
+        XQ_CHECK(XWizard_hasVisitedPage(wiz, 1));
+        XQ_CHECK(!XWizard_hasVisitedPage(wiz, 2));
+        XQ_CHECK(!XWizard_hasVisitedPage(wiz, 3));
+        XClassDelete((XClass*)p0); /* 已解绑，自行释放 */
+        /* 情形 3：删当前页且历史空（当前 1、m_history 已空）⇒ reset + 摘页
+         * + restart 进新起始页 2，访问史重建为 [2]。 */
+        XWizard_removePage(wiz, 1);
+        XQ_EQ_I64(XWizard_currentId(wiz), 2);
+        XQ_EQ_I64(XWizard_visitedIds(wiz, NULL, 0), 1);
+        XQ_EQ_I64(XWizard_visitedIds(wiz, ids, 8), 1);
+        XQ_EQ_I64(ids[0], 2);
+        XQ_CHECK(XWizard_hasVisitedPage(wiz, 2));
+        XQ_CHECK(!XWizard_hasVisitedPage(wiz, 1));
+        XClassDelete((XClass*)p1);
+        XClassDelete((XClass*)wiz);
+    }
+}
+
 #endif /* XGUI_ON && XWIDGET_ON && XDIALOG_ON && XWIZARD_ON */
 
 /**

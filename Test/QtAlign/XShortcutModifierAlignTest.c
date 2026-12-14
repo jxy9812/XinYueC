@@ -481,6 +481,7 @@ XQ_TEST(XShortcut, sequencesIdsAndParentWidget)
     XKeySequence seqs[2];
     int id0;
     int id1;
+    int id2;
 
     XQ_REQUIRE(host != NULL);
     sc = XShortcut_create((XObject*)host);
@@ -526,10 +527,25 @@ XQ_TEST(XShortcut, sequencesIdsAndParentWidget)
     XQ_EQ_I64(XShortcut_sequenceId(sc, 0), id0);
     XQ_EQ_I64(XShortcut_sequenceId(sc, 1), id1);
 
-    /* 单序列替换（setKeySequence）⇒ 只剩一条、id 沿用首条。 */
+    /* 单序列替换（setKeySequence）⇒ 只剩一条、id **全新递减**（Qt redoGrab
+     * qshortcut.cpp:122-147：序列内容一变 ⇒ 旧 id 全部 removeShortcut、
+     * 剩余序列经 addShortcut 取全新递减 id（qshortcutmap.cpp:129
+     * `--(d->currentId)`）⇒「沿用首条旧 id」是旧实现对 redoGrab 的误读，
+     * 只有同值早退（上方闸，qshortcut.cpp:382）才保 id）。 */
     XShortcut_setKeySequence(sc, &seqs[0]);
     XQ_EQ_I64(XShortcut_sequenceCount(sc), 1);
-    XQ_EQ_I64(XShortcut_sequenceId(sc, 0), id0);
+    id2 = XShortcut_sequenceId(sc, 0);
+    XQ_CHECK(id2 != 0);
+    XQ_CHECK_MSG(id2 != id0 && id2 != id1,
+                 "content change must reallocate ids: %d/%d -> %d",
+                 id0, id1, id2);
+    XQ_CHECK(id2 < id1); /* 递减分配器：新号必更小。 */
+    XQ_EQ_I64(XShortcut_id(sc), id2); /* Qt: sc_ids.first()（qshortcut.cpp:543-549）。 */
+    /* 替换后映射跟随：Ctrl+K 仍命中、Ctrl+L 不再命中。 */
+    XQ_CHECK(XShortcut_match_2((int)XKey_K, XKeyboardModifier_ControlModifier,
+                               XShortcutContext_WidgetShortcut, host) == sc);
+    XQ_CHECK(XShortcut_match_2((int)XKey_L, XKeyboardModifier_ControlModifier,
+                               XShortcutContext_WidgetShortcut, host) == NULL);
 
     /* 清空 ⇒ id 归 0。 */
     XShortcut_setSequences(sc, NULL, 0);

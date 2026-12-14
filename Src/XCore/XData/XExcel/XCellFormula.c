@@ -16,7 +16,7 @@ XCellFormula* XCellFormula_create(void)
 {
     XCellFormula* self = (XCellFormula*)XMalloc_System(sizeof(XCellFormula));
     if (!self) return NULL;
-    memset(self, 0, sizeof(XCellFormula));
+    XMemset(self, 0, sizeof(XCellFormula));
     self->m_sharedIndex = -1;
     self->m_type = XCellFormula_Normal;
     XCellRange_init(&self->m_reference);

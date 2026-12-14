@@ -3,6 +3,7 @@
  * @brief      可绑定门面实现（对标 QUntypedBindable/QBindable）。
  */
 #include "XBindable.h"
+#include "XMemory.h"
 #if XPROPERTY_ON
 
 #include <string.h>
@@ -15,7 +16,7 @@
 void XUntypedBindable_init(XUntypedBindable* self)
 {
     if (!self) return;
-    memset(self, 0, sizeof(XUntypedBindable));
+    XMemset(self, 0, sizeof(XUntypedBindable));
 }
 
 void XUntypedBindable_init_ex(XUntypedBindable* self, XPropertyData* data, const XBindableInterface* interface)
@@ -115,7 +116,7 @@ bool XBindable_value(XBindable* self, XVariant* out)
     if (!value) return false;
     if (XClassIsVtableNull(out))
     {
-        memset(out, 0, sizeof(XVariant));
+        XMemset(out, 0, sizeof(XVariant));
         XVariant_init(out, NULL, 0, XVariantType_NULL);
     }
     XClassCopy((XClass*)out, (const XClass*)value);

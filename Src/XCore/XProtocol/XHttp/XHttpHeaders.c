@@ -186,7 +186,7 @@ static bool xhttp_reserve(XHttpHeaders* self, size_t minimum)
         self->m_fields, capacity * sizeof(XHttpHeaderField));
     if (!fields)
         return false;
-    memset(fields + self->m_capacity, 0,
+    XMemset(fields + self->m_capacity, 0,
            (capacity - self->m_capacity) * sizeof(XHttpHeaderField));
     self->m_fields = fields;
     self->m_capacity = capacity;
@@ -263,7 +263,7 @@ void XHttpHeaders_init(XHttpHeaders* self)
 {
     if (!self)
         return;
-    memset(self, 0, sizeof(*self));
+    XMemset(self, 0, sizeof(*self));
     XClass_init((XClass*)self);
     XClassSetVtable(self, XHttpHeaders);
 }
@@ -341,7 +341,7 @@ bool XHttpHeaders_insert(XHttpHeaders* self, size_t index, const XByteArray* nam
     if (!xhttp_field_assign(&field, name, value))
         return false;
     if (index < self->m_size) {
-        memmove(&self->m_fields[index + 1], &self->m_fields[index],
+        XMemmove(&self->m_fields[index + 1], &self->m_fields[index],
                 (self->m_size - index) * sizeof(XHttpHeaderField));
     }
     self->m_fields[index] = field;
@@ -569,11 +569,11 @@ void XHttpHeaders_removeAt(XHttpHeaders* self, size_t index)
         return;
     xhttp_field_deinit(&self->m_fields[index]);
     if (index + 1 < self->m_size) {
-        memmove(&self->m_fields[index], &self->m_fields[index + 1],
+        XMemmove(&self->m_fields[index], &self->m_fields[index + 1],
                 (self->m_size - index - 1) * sizeof(XHttpHeaderField));
     }
     --self->m_size;
-    memset(&self->m_fields[self->m_size], 0, sizeof(XHttpHeaderField));
+    XMemset(&self->m_fields[self->m_size], 0, sizeof(XHttpHeaderField));
 }
 
 void XHttpHeaders_removeAll(XHttpHeaders* self, const XByteArray* name)

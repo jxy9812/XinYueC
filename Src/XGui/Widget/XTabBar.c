@@ -64,6 +64,9 @@ XVtable* XTabWidget_class_init(void);
 #define XTABBAR_CLOSE_W 16
 /** @brief 图标与文字间距。 */
 #define XTABBAR_ICON_GAP 4
+/** @brief 槽位按钮每侧 padding（qtabbar.cpp:1585/1590 每个**非空**槽位
+ *         `padding += 4`；双侧同挂累加）。 */
+#define XTABBAR_BUTTON_PAD 4
 /** @brief 图标缺省尺寸（样式 PM_TabBarIconSize；Qt 6.8 Fusion 实测 16x16；
  *         宽、高各自缺省，QSize 口径）。 */
 #define XTABBAR_DEFAULT_ICON_SIZE 16
@@ -395,7 +398,27 @@ static XSize VXTabBar_tabSizeHint(const XTabBar* self, int index)
         const char* path = XString_toUtf8(self->m_tabIcons[index]);
         if (path && path[0]) w += xtabbar_iconWidth(self) + XTABBAR_ICON_GAP;
     }
-    if (self->m_tabsClosable) w += XTABBAR_CLOSE_W + XTABBAR_ICON_GAP;
+    /* [Qt 对齐 setTabButton 2026-12-10] 槽位按钮计入自然宽：qtabbar.cpp:159-160
+     * `leftButtonSize/rightButtonSize = 槽位控件 size()`，:1583-1593 每个
+     * **非空**尺寸 +4 padding 并加按钮宽（双侧同挂累加）。用户挂接钮按
+     * 自身几何宽参与；tabsClosable 的自动关闭钮保持既有 16px 固定档
+     * （Fusion 实测自然宽 +24 ≈ 16 钮 + 4 padding + 4 间隙，不动）——
+     * 用户钮覆盖自动钮后（m_tabCloseOwned 已清）按用户钮宽计。槽位空但
+     * 开关仍开的原固定档兜底保留。旧实现页签宽不随挂接钮变，已废。 */
+    if (self->m_tabLeftButtons && self->m_tabLeftButtons[index]) {
+        XRect lbg = XWidget_geometry((XWidget*)self->m_tabLeftButtons[index]);
+        if (lbg.width > 0) w += lbg.width + XTABBAR_BUTTON_PAD;
+    }
+    if (self->m_tabButtons && self->m_tabButtons[index]) {
+        if (self->m_tabCloseOwned && self->m_tabCloseOwned[index])
+            w += XTABBAR_CLOSE_W + XTABBAR_ICON_GAP; /* 自动关闭钮原档。 */
+        else {
+            XRect rbg = XWidget_geometry((XWidget*)self->m_tabButtons[index]);
+            if (rbg.width > 0) w += rbg.width + XTABBAR_BUTTON_PAD;
+        }
+    } else if (self->m_tabsClosable) {
+        w += XTABBAR_CLOSE_W + XTABBAR_ICON_GAP;
+    }
     if (w < XTABBAR_MIN_TAB_W) w = XTABBAR_MIN_TAB_W;
     if (w > 32000) w = 32000;
     /* 自然宽只吃图标**宽**；页签**高**按图标高撑高（Qt 同口径）。 */
@@ -894,41 +917,62 @@ static void xtabbar_syncCloseButtons(XTabBar* self)
     }
 }
 
-/** @brief 把各页右角按钮放到页签矩形右端（垂直居中）。
- * @details Qt 由样式 SE_TabBarTabRightButton 定位；本库统一 14×14、
- *          距右缘 2px。隐藏页签的按钮一并隐藏（显式比较可见位，避免
- *          每拍 setVisible 触发父布局失效，AGENTS.md 红线）。 */
+/** @brief 单个槽位按钮落位（对标 QTabBarPrivate::layoutTab 的单侧分支，
+ *  qtabbar.cpp:718-752：左/右钮 move 到样式 SE_TabBarTabLeftButton/
+ *  SE_TabBarTabRightButton 的 topLeft）。
+ * @details Qt 横排矩形公式（qcommonstyle.cpp:2928/2930）：左钮
+ *          `x = tab.x + hpadding`、右钮 `x = rect.right() - w - hpadding`、
+ *          y 取 `midHeight`（按**钮自身高**垂直居中）；本库 hpadding 沿用
+ *          既有关闭钮的右缘距 2px。**只移位不缩放**：Qt 挂接钮以自身
+ *          尺寸参与排版（qtabbar.cpp:159-160 直接读 `size()`）——自动
+ *          关闭钮创建时已 setFixedSize(14,14)（原档不变），用户挂接钮
+ *          保持自身几何（旧实现把所有钮 setGeometry 钉死 14×14，已废）。
+ *          隐藏页签的按钮一并隐藏（显式比较可见位，避免每拍 setVisible
+ *          触发父布局失效，AGENTS.md 红线）。 */
+static void xtabbar_placeSlotButton(XTabBar* self, XAbstractButton* btn,
+                                    const XRect* tab, bool leftSide,
+                                    bool scrollMode, int viewX, int viewW)
+{
+    XRect cur;
+    int bx;
+    int by;
+    bool want;
+    if (!self || !btn || !tab) return;
+    want = !XRect_isNull(tab) && tab->width > 0;
+    /* 滚动模式下只显示视口内页签的按钮（否则会压到端部滚动按钮上）。 */
+    if (want && scrollMode)
+        want = (tab->x + tab->width > viewX) && (tab->x < viewX + viewW);
+    if (XWidget_isHidden((XWidget*)btn) == want)
+        XWidget_setVisible((XWidget*)btn, want);
+    if (!want) return;
+    cur = XWidget_geometry((XWidget*)btn);
+    bx = leftSide ? tab->x + 2 : tab->x + tab->width - cur.width - 2;
+    by = tab->y + (xtabbar_tabHeight(self) - cur.height) / 2;
+    if (cur.x != bx || cur.y != by)
+        XWidget_move((XWidget*)btn, bx, by);
+}
+
+/** @brief 把各页槽位按钮放到页签矩形内（左/右两槽，Qt layoutWidgets）。
+ * @details 自动关闭钮 14×14 档不变（创建时定死，这里只移位）；用户挂接
+ *          钮按自身几何落位（右缘对齐/左缘对齐、垂直居中），不再钉死
+ *          14×14。 */
 static void xtabbar_layoutButtons(XTabBar* self)
 {
     int i;
     int tW, cW, btnW, viewX, viewW, maxOff;
     bool scrollMode;
-    if (!self || !self->m_tabButtons) return;
+    if (!self || (!self->m_tabButtons && !self->m_tabLeftButtons)) return;
     xtabbar_ensureLayout(self);
     scrollMode = xtabbar_scrollLayout(self, &tW, &cW, &btnW, &viewX, &viewW,
                                       &maxOff);
     for (i = 0; i < self->m_count; ++i) {
-        XAbstractButton* btn = self->m_tabButtons[i];
-        XRect tab;
-        bool want;
-        if (!btn) continue;
-        tab = XTabBar_tabRect(self, i);
-        want = !XRect_isNull(&tab) && tab.width > 0;
-        /* 滚动模式下只显示视口内页签的按钮（否则会压到端部滚动按钮上）。 */
-        if (want && scrollMode)
-            want = (tab.x + tab.width > viewX) && (tab.x < viewX + viewW);
-        if (XWidget_isHidden((XWidget*)btn) == want)
-            XWidget_setVisible((XWidget*)btn, want);
-        if (!want) continue;
-        {
-            int bx = tab.x + tab.width - XTABBAR_CLOSE_BTN_PX - 2;
-            int by = tab.y + (xtabbar_tabHeight(self) - XTABBAR_CLOSE_BTN_PX) / 2;
-            XRect cur = XWidget_geometry((XWidget*)btn);
-            if (cur.x != bx || cur.y != by)
-                XWidget_setGeometry((XWidget*)btn, bx, by,
-                                    XTABBAR_CLOSE_BTN_PX,
-                                    XTABBAR_CLOSE_BTN_PX);
-        }
+        XRect tab = XTabBar_tabRect(self, i);
+        if (self->m_tabButtons && self->m_tabButtons[i])
+            xtabbar_placeSlotButton(self, self->m_tabButtons[i], &tab, false,
+                                    scrollMode, viewX, viewW);
+        if (self->m_tabLeftButtons && self->m_tabLeftButtons[i])
+            xtabbar_placeSlotButton(self, self->m_tabLeftButtons[i], &tab,
+                                    true, scrollMode, viewX, viewW);
     }
 }
 
@@ -2644,6 +2688,16 @@ void XTabBar_removeTab(XTabBar* self, int index)
 {
     int removedLastTab;
     if (!self || index < 0 || index >= self->m_count) return;
+    /* [Qt 对齐 2026-12-10] 删页签先收拖拽态（qtabbar.cpp:1014-1015：
+     * `if (d->dragInProgress) d->moveTabFinished(d->pressedIndex);`——
+     * moveTabFinished 置 dragInProgress=false / pressedIndex=-1
+     * （:2296-2298）⇒ 删除引发的内部 setCurrentIndex 重选不被拖拽闸
+     * 拦住（本文件 setCurrentIndex 的 m_dragActive 闸，2026-12-10 起
+     * 生效）；不收的话拖拽按住期间 removeTab 的重选会整体失效）。 */
+    if (self->m_dragActive) {
+        self->m_dragActive = false;
+        self->m_dragIndex = -1;
+    }
     /* 被删页签自己的 lastTab 须在数组搬移前快照（SelectPreviousTab 用）。 */
     removedLastTab = self->m_lastTabs ? (int)self->m_lastTabs[index] : -1;
     if (removedLastTab > index) --removedLastTab; /* 其后页签左移一格。 */
@@ -2807,6 +2861,18 @@ void XTabBar_setCurrentIndex(XTabBar* self, int index)
 {
     int old;
     if (!self || index < 0 || index >= self->m_count) return;
+    /* [Qt 对齐 2026-12-10] 拖拽换位进行中整体忽略程序化切页（qtabbar.cpp:
+     * 1400-1404 首闸：`if (d->dragInProgress && d->pressedIndex != -1)
+     * return;`——用户拖动期间索引语义由拖拽状态机独占，外部切页既不生效
+     * 也不发 currentChanged；Qt 自己的 changeCurrentOnDrag 定时器路径
+     * （:2481 switchTabCurrentIndex）同样被这道闸挡住，本实现对齐）。
+     * [登记偏差] 本实现 m_dragActive 在鼠标**按下**即置位（:1894，兼作
+     * 拖拽状态机的 pressed 标记）；Qt 的 dragInProgress 在 mouseMoveEvent
+     * 越过 startDragDistance 才置位（:2170-2173）⇒ 按下未起拖的窗口内
+     * 本闸比 Qt 严一档（Qt 此时仍放行）。不改按 press 置位的状态机：
+     * move 阶段以 m_dragActive 判按下（:1986）且悬停抑制（:1981，[P3-61]
+     * 锁定）同依赖它，重构置位时机会连带改这两处已锁行为。 */
+    if (self->m_dragActive) return;
     if (index == self->m_currentIndex) return;
     old = self->m_currentIndex;
     self->m_currentIndex = index;
@@ -3833,7 +3899,19 @@ static void xtabbar_setButtonSlot(XTabBar* self, int index,
     if (position == XTabBarButtonPosition_RightSide && self->m_tabCloseOwned &&
         !owned)
         self->m_tabCloseOwned[index] = false; /* 用户自定义按钮不归关闭开关管。 */
+    /* [Qt 对齐 setTabButton 2026-12-10] 尾部 = layoutTabs + refresh + update
+     * （qtabbar.cpp:2812-2814）：槽位按钮有无/宽窄变化 ⇒ 自然宽重算（每
+     * 非空槽 +4 padding 并加按钮宽，qtabbar.cpp:1583-1593）+ 布局宽/按钮
+     * 落位重排（layoutTabs 尾部 layoutWidgets + tabLayoutChange，
+     * qtabbar.cpp:573-575）+ refresh 尾部 updateGeometry（qtabbar.cpp:842）。
+     * 旧实现只 update ⇒ 页签宽不随按钮变、挂接钮钉死 14×14，已废。
+     * （刷新编排与本文件 setTabText 的既有 refresh 套路同款。） */
+    xtabbar_invalidateLayout(self);
+    xtabbar_updateSizeHint((XTabBar*)self);
+    xtabbar_layoutButtons(self);
+    XTabBar_tabLayoutChange_base(self);
     XWidget_update((XWidget*)self);
+    XWidget_updateGeometry((XWidget*)self);
 }
 
 void XTabBar_setTabButton(XTabBar* self, int index,

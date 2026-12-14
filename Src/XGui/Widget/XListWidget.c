@@ -32,6 +32,7 @@ static void VXListWidget_mouseReleaseEvent(XWidget* self, XEvent* event);
 static void VXListWidget_mouseDoubleClickEvent(XWidget* self,
                                                XEvent* event);
 static void VXListWidget_mouseMoveEvent(XWidget* self, XEvent* event);
+static void VXListWidget_leaveEvent(XWidget* self, XEvent* event);
 static void VXListWidget_keyPressEvent(XWidget* self, XEvent* event);
 static void VXListWidget_paintEvent(XWidget* self, XEvent* event);
 
@@ -308,6 +309,9 @@ XVtable* XListWidget_class_init(void)
                              VXListWidget_mouseDoubleClickEvent);
     XVTABLE_OVERLOAD_DEFAULT(EXWidget_MouseMoveEvent,
                              VXListWidget_mouseMoveEvent);
+    /* 离开视口复位 itemEntered 差分基准（对标 Qt viewportEvent Leave 分支
+     * `enteredIndex = QModelIndex()`，qabstractitemview.cpp:1749-1759）。 */
+    XVTABLE_OVERLOAD_DEFAULT(EXWidget_LeaveEvent, VXListWidget_leaveEvent);
     XVTABLE_OVERLOAD_DEFAULT(EXWidget_KeyPressEvent,
                              VXListWidget_keyPressEvent);
     /* 〔2026-11-25 G 批终审 H0a；2026-11-27 view-base；2026-12-03 Qt 6.8
@@ -619,6 +623,9 @@ XString* XListWidget_takeItem(XListWidget* self, int row)
     int rows;
     int i;
     int previous;
+    int target;
+    int emitRow;
+    bool selChanged;
     const XString* cell;
     XString* out;
     if (!self || !self->m_model) return NULL;
@@ -628,33 +635,69 @@ XString* XListWidget_takeItem(XListWidget* self, int row)
     /* 文本所有权转移：返回模型文本的堆副本，由调用方释放。 */
     out = cell ? XString_create_copy(cell) : XString_create();
     if (!out) return NULL;
-    /* 其后条目整体前移（读 i+1 写 i），再收缩尾行（批量改写置数据
-     * 保护：内部平移不逐行发 itemChanged）。 */
+    /* 其后条目整体前移（读 i+1 写 i；批量改写置数据保护：内部平移不
+     * 逐行发 itemChanged）。 */
     self->m_dataGuard = true;
     for (i = row; i < rows - 1; ++i) {
         const XString* carry =
             XAbstractItemModel_data(self->m_model, i + 1, 0);
         XAbstractItemModel_setData(self->m_model, i, 0, carry);
     }
-    XAbstractItemModel_setDimension(self->m_model, rows - 1, 1);
     self->m_dataGuard = false;
-    /* 部件表同步：借用指针前移并清尾（不删除部件本体）。 */
-    xlw_rowWidgetsRemoveAt(self, row, rows);
-    /* 选择联动：被移除行取消选中、其后选中行前移；变化时发射
-     * itemSelectionChanged（选择变化路径真实发射点）。 */
-    if (xlw_selectionShiftAfterRemove(self, row, rows))
-        XListWidget_itemSelectionChanged_signal(self);
-    /* 当前行联动：当前项被移除则失效；当前行在被移除行之后则前移
-     * 一位（逻辑当前条目随行平移），两者均成对发射当前项族信号。 */
+    /* 〔2026-12-09 B8③ 返修〕选择/当前联动必须**先于**维度收缩：本函数
+     * 用「拷贝前移 + setDimension(rows-1)」模拟行删除，收缩尾行会发
+     * rowsAboutToBeRemoved(rows-1, rows-1)。框架现已按 Qt
+     * （qitemselectionmodel.cpp:646-707 / qabstractitemview.cpp:3536）在
+     * 该信号里自动迁移 current/裁剪选区 ⇒ 若先收缩再手工平移，会把自动
+     * 迁移的结果**再平移一次**（实测：3 条 [a,b,c]、current=2、
+     * takeItem(1) ⇒ current 变 -1 而非 1）。故手工联动提前到收缩前：
+     * 平移后的行号仍在旧维度内且不落在尾行删除块，收缩侧自动处理变为
+     * 幂等空操作（当前项终态的 Qt 口径见下方〔2026-12-10〕注）。 */
+    selChanged = xlw_selectionShiftAfterRemove(self, row, rows);
+    if (selChanged) XListWidget_itemSelectionChanged_signal(self);
     previous = self->m_base.m_base.m_currentRow;
     if (previous == row) {
-        XAbstractItemView_setCurrentIndex(&self->m_base.m_base, -1, -1);
-        xlw_emitCurrentChanged(self, -1, previous);
+        /* 〔2026-12-10 takeItem 返修〕取的正是当前行：Qt 终态是**相邻
+         * 合法行**而不是无当前项。视图侧 rowsAboutToBeRemoved 先于选择
+         * 模型接线（QAbstractItemView::setModel :733 连视图槽、:759 才
+         * 建选择模型 ⇒ 视图口径为最终态）：SingleSelection 下先**向下**
+         * 找相邻行（qabstractitemview.cpp:3536-3560 row=end+1 优先、
+         * 无下方回退 row=start-1）；选择模型只在视图不动作（整表删空）
+         * 时收口为无当前项（qitemselectionmodel.cpp:657-666）。
+         * 坐标口径与框架迁移一致（XItemSelectionModel.c 的
+         * rowsAboutToBeRemoved 槽）：存储用**删后**坐标、信号载荷用
+         * **删前**坐标（Qt 信号在 beginRemoveRows 里发出、持久索引到
+         * endRemoveRows 之后才上移）。 */
+        if (row + 1 < rows) {
+            target = row;      /* 删前 row+1 的行删除后上移到 row。 */
+            emitRow = row + 1;
+        } else if (row > 0) {
+            target = row - 1;  /* 无下方行 ⇒ 回退上方相邻行。 */
+            emitRow = row - 1;
+        } else {
+            target = -1;       /* 整表删空 ⇒ 无当前项。 */
+            emitRow = -1;
+        }
+        /* 重选目标行：平移路径已发过 itemSelectionChanged 时置内部改写
+         * 闸（本函数该信号总数仍 1，同 setCurrentRow/clear 的闸口径）；
+         * 平移未发（取出行本就未选中）时由桥转发这次重选——Qt 的
+         * setCurrentIndex(next, ClearAndSelect) 同样发一次选择变化。 */
+        if (target >= 0 && selChanged) self->m_selGuard = 1;
+        XAbstractItemView_setCurrentIndex(&self->m_base.m_base, target,
+                                          target < 0 ? -1 : 0);
+        self->m_selGuard = 0;
+        xlw_emitCurrentChanged(self, emitRow, previous);
     } else if (previous > row) {
+        /* 取当前行**上方**：Qt 的持久索引静默跟随（currentIndex 上移
+         * 一行，**不发射**——currentChanged 族只在当前项落在删除块内时
+         * 才发，qitemselectionmodel.cpp:649-664）。此前平移后多发一组
+         * 当前项族信号（〔2026-12-10〕gap ②）。 */
         XAbstractItemView_setCurrentIndex(&self->m_base.m_base,
                                           previous - 1, 0);
-        xlw_emitCurrentChanged(self, previous - 1, previous);
     }
+    XAbstractItemModel_setDimension(self->m_model, rows - 1, 1);
+    /* 部件表同步：借用指针前移并清尾（不删除部件本体）。 */
+    xlw_rowWidgetsRemoveAt(self, row, rows);
     XWidget_update((XWidget*)self);
     return out;
 }
@@ -667,8 +710,10 @@ void XListWidget_clear(XListWidget* self)
     if (!self || !self->m_model) return;
     selection = self->m_base.m_base.m_selectionModel;
     previous = self->m_base.m_base.m_currentRow;
-    XAbstractItemModel_setDimension(self->m_model, 0, 1);
-    /* 选择联动：全部选中随条目清空（变化时发射 itemSelectionChanged）。 */
+    /* 〔2026-12-09 B8③ 返修〕同 takeItem：先手工清选择/当前，再缩维度。
+     * 收缩触发的 rowsAboutToBeRemoved 会被框架按 Qt 自动收口；若先缩，
+     * 选择模型会先迁移/清空一次，本函数随后又发一次当前项族信号 ⇒
+     * currentItemChanged 重复。先清后缩时自动收口变为幂等空操作。 */
     if (selection) {
         self->m_selGuard = 1;   /* 内部改写：桥不重复转发（本函数自己发）。 */
         selectionChanged = XItemSelectionModel_clear(selection);
@@ -677,6 +722,7 @@ void XListWidget_clear(XListWidget* self)
     /* 当前行随条目清空失效（与 XTreeWidget_clear 同一复位模式）。 */
     if (previous >= 0)
         XAbstractItemView_setCurrentIndex(&self->m_base.m_base, -1, -1);
+    XAbstractItemModel_setDimension(self->m_model, 0, 1);
     /* 行级部件为借用：只释放承载表（部件本体由调用方管理）。 */
     if (self->m_rowWidgets) {
         XFree_System(self->m_rowWidgets);
@@ -1286,6 +1332,27 @@ static void VXListWidget_mouseMoveEvent(XWidget* self, XEvent* event)
         lw->m_enteredRow = row;
         XListWidget_itemEntered_signal(lw, row);
     }
+}
+
+/** @brief 离开视口：复位 itemEntered 差分基准（不发信号）。
+ *  @details 对标 Qt 6.8 QAbstractItemView::viewportEvent 的 Leave 分支
+ *           （qabstractitemview.cpp:1749-1759：
+ *           `d->enteredIndex = QModelIndex();`）——鼠标离开视口即把上次
+ *           进入索引清成无效值，故再进入**同一行**时 checkMouseMove 的
+ *           `enteredIndex != index` 成立、重新发射 entered（经 QListWidget
+ *           私有 emitItemEntered 转成 itemEntered）。本库把该基准落在
+ *           `m_enteredRow`，此处复位为 -2（无有效行等于该哨兵 ⇒ 下一次
+ *           进入任意行都重新发射），否则再次进入同一行会被移动路径的
+ *           差分判重吞掉。基类 Leave 链照旧转发（复位 XAbstractItemView
+ *           悬停旁表 + XAbstractScrollArea），不重复造事件分发。 */
+static void VXListWidget_leaveEvent(XWidget* self, XEvent* event)
+{
+    XListWidget* lw = (XListWidget*)self;
+    if (!lw) return;
+    if (event && XEvent_type(event) == XEVENT_TYPE_LEAVE)
+        lw->m_enteredRow = -2;
+    XClass_Parent(XListView, EXWidget_LeaveEvent,
+                  void (*)(XWidget*, XEvent*))(self, event);
 }
 
 /** @brief 键盘：基类 Enter 激活/键盘搜索后对 Enter/Return 补发

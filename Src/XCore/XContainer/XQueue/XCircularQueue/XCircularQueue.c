@@ -1,6 +1,7 @@
 ﻿#include "XCircularQueue.h"
 #if XCircularQueue_ON
 #include <string.h>
+#include "XMemory.h"
 #include "XAlgorithm.h"
 
 // =============== 虚函数前置声明 ===============
@@ -86,7 +87,7 @@ static bool enlargeCapacity(XCircularQueue* this_queue)
 
     for (size_t i = 0; i < count; i++)
     {
-        memcpy(newData + i * typeSize,
+        XMemcpy(newData + i * typeSize,
             oldData + src_index * typeSize,
             typeSize);
         src_index = (src_index + 1) % old_capacity;
@@ -175,12 +176,12 @@ static bool VXCircularQueue_push(XCircularQueue* this_queue, void* pvValue, XCDa
     // 写入数据
     if (dataCreatMethod)
     {
-        memset(buffer + this_queue->m_tail * typeSize, 0, typeSize);
+        XMemset(buffer + this_queue->m_tail * typeSize, 0, typeSize);
         dataCreatMethod(buffer + this_queue->m_tail * typeSize, pvValue);
     }
     else
     {
-        memcpy(buffer + this_queue->m_tail * typeSize, pvValue, typeSize);
+        XMemcpy(buffer + this_queue->m_tail * typeSize, pvValue, typeSize);
     }
 
     // 移动尾指针
@@ -228,7 +229,7 @@ static bool VXCircularQueue_receive(XCircularQueue* this_queue, void* pvBuffer)
 
     // 复制数据到缓冲区
     void* pvTop = buffer + this_queue->m_head * typeSize;
-    memcpy(pvBuffer, pvTop, typeSize);
+    XMemcpy(pvBuffer, pvTop, typeSize);
 
     // 调用析构函数
     if (XContainerDataDeinitMethod(this_queue))
@@ -281,7 +282,7 @@ static void VXCircularQueue_copy(XCircularQueue* object, const XCircularQueue* s
             if (copyMethod)
                 copyMethod(dstElem, srcElem);
             else
-                memcpy(dstElem, srcElem, typeSize);
+                XMemcpy(dstElem, srcElem, typeSize);
             src_index = (src_index + 1) % capacity;
         }
 
@@ -318,7 +319,7 @@ static void VXCircularQueue_copy(XCircularQueue* object, const XCircularQueue* s
         if (copyMethod)
             copyMethod(dstElem, srcElem);
         else
-            memcpy(dstElem, srcElem, typeSize);
+            XMemcpy(dstElem, srcElem, typeSize);
         src_index = (src_index + 1) % capacity;
     }
 
@@ -345,7 +346,7 @@ static void VXCircularQueue_move(XCircularQueue* object, XCircularQueue* src)
     }
 
     // 转移所有权（直接复制所有成员）
-    memcpy((XClass*)object + 1, (XClass*)src + 1, sizeof(XCircularQueue) - sizeof(XClass));
+    XMemcpy((XClass*)object + 1, (XClass*)src + 1, sizeof(XCircularQueue) - sizeof(XClass));
     Class_Memory(object) = source_memory;
 
     // 清空源对象
@@ -527,7 +528,7 @@ size_t XCircularQueue_remove(XCircularQueue* this_queue, const void* value, size
                 size_t after = this_queue->m_tail - idx - 1;
                 if (after > 0)
                 {
-                    memmove(buffer + idx * typeSize,
+                    XMemmove(buffer + idx * typeSize,
                         buffer + (idx + 1) * typeSize,
                         after * typeSize);
                 }
@@ -540,16 +541,16 @@ size_t XCircularQueue_remove(XCircularQueue* this_queue, const void* value, size
                     size_t after_first = capacity - idx - 1;
                     if (after_first > 0)
                     {
-                        memmove(buffer + idx * typeSize,
+                        XMemmove(buffer + idx * typeSize,
                             buffer + (idx + 1) * typeSize,
                             after_first * typeSize);
                     }
                     if (this_queue->m_tail > 0)
                     {
-                        memcpy(buffer + (capacity - 1) * typeSize, buffer, typeSize);
+                        XMemcpy(buffer + (capacity - 1) * typeSize, buffer, typeSize);
                         if (this_queue->m_tail > 1)
                         {
-                            memmove(buffer, buffer + typeSize,
+                            XMemmove(buffer, buffer + typeSize,
                                 (this_queue->m_tail - 1) * typeSize);
                         }
                         this_queue->m_tail--;
@@ -564,7 +565,7 @@ size_t XCircularQueue_remove(XCircularQueue* this_queue, const void* value, size
                     size_t after_second = this_queue->m_tail - idx - 1;
                     if (after_second > 0)
                     {
-                        memmove(buffer + idx * typeSize,
+                        XMemmove(buffer + idx * typeSize,
                             buffer + (idx + 1) * typeSize,
                             after_second * typeSize);
                     }

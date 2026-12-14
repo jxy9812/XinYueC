@@ -406,7 +406,7 @@ bool XCanOpenMaster_addHeartbeatConsumer(XCanOpenMaster* master, uint8_t nodeId,
     }
     {
         XCanOpenMasterNode node;
-        memset(&node, 0, sizeof(node));
+        XMemset(&node, 0, sizeof(node));
         node.m_nodeId = nodeId;
         /* 初态取 BootUp 位形（0）：boot-up/真实心跳（0x04/0x05/0x7F）都与之
          * 不同 ⇒ 首帧必发状态沿；boot-up 首帧会被映射为 PreOperational。 */
@@ -580,7 +580,7 @@ int XCanOpenMaster_addRpdo(XCanOpenMaster* master, uint8_t nodeId, int pdoNum,
     if (nodeId < XCANOPEN_NODE_ID_MIN || nodeId > XCANOPEN_NODE_ID_MAX) return -1;
     if (pdoNum < 1 || pdoNum > 4) return -1;
     if (masterRpdoFind(master->m_rpdos, nodeId, pdoNum) >= 0) return -1; /* 重复登记 */
-    memset(&entry, 0, sizeof(entry));
+    XMemset(&entry, 0, sizeof(entry));
     if (!masterPdoValidateMaps(maps, mapCount, entry.m_maps, &entry.m_mapCount,
                                &entry.m_bitTotal)) {
         return -1;
@@ -603,7 +603,7 @@ int XCanOpenMaster_addTpdo(XCanOpenMaster* master, uint8_t nodeId, int pdoNum,
     if (nodeId < XCANOPEN_NODE_ID_MIN || nodeId > XCANOPEN_NODE_ID_MAX) return -1;
     if (pdoNum < 1 || pdoNum > 4) return -1;
     if (masterTpdoFind(master->m_tpdos, nodeId, pdoNum) >= 0) return -1; /* 重复登记 */
-    memset(&entry, 0, sizeof(entry));
+    XMemset(&entry, 0, sizeof(entry));
     if (!masterPdoValidateMaps(maps, mapCount, entry.m_maps, &entry.m_mapCount,
                                &entry.m_bitTotal)) {
         return -1;
@@ -829,7 +829,7 @@ int XCanOpenMaster_configurePdoViaSdo(XCanOpenMaster* master, int pdoHandle, uin
     if (!master || !master->m_cfgSessions || !master->m_sdo || !master->m_device) return -1;
     if (pdoHandle < 0) return -1;
 
-    memset(&session, 0, sizeof(session));
+    XMemset(&session, 0, sizeof(session));
     session.m_transferType = transferType;
     if (pdoHandle >= XCANOPEN_MASTER_TPDO_HANDLE_BASE) {
         const int idx = pdoHandle - XCANOPEN_MASTER_TPDO_HANDLE_BASE;
@@ -1025,9 +1025,9 @@ static void masterDispatchFrame(XCanOpenMaster* master, const XCanBusFrame* fram
     load = frame->m_load;
     dlc = load ? (uint8_t)XByteArray_size_base((const XContainer*)(const void*)load) : 0u;
     if (dlc > XCANOPEN_PDU_MAX) dlc = XCANOPEN_PDU_MAX;
-    memset(data8, 0, sizeof(data8));
+    XMemset(data8, 0, sizeof(data8));
     if (dlc > 0u && load) {
-        memcpy(data8, XByteArray_data((XByteArray*)(uintptr_t)load), (size_t)dlc);
+        XMemcpy(data8, XByteArray_data((XByteArray*)(uintptr_t)load), (size_t)dlc);
     }
     frameId = XCanBusFrame_frameId(frame);
     kind = XCanOpenPdu_classifyCob((uint16_t)frameId, &nodeId);

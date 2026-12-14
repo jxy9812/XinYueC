@@ -1044,7 +1044,7 @@ XQ_TEST(XTextDocument, renderFieldsUnchanged)
  *         随后 init/deinit 按 m_size=0xA5A5A5A5A5A5A5A5 遍历野属性表。 */
 static void xtf_poisonStaleVector(XTextFormat* f)
 {
-    memset(f, 0xA5, sizeof(*f));
+    XMemset(f, 0xA5, sizeof(*f));
     XClassGetVtable(&f->m_props) = XVector_class_init();
 }
 
@@ -1054,7 +1054,7 @@ XQ_TEST(XTextFormat, uninitStackGuards)
 {
     XTextFormat f;
 
-    memset(&f, 0xA5, sizeof(f)); /* 未 init 的栈垃圾（虚表/类型都非真值） */
+    XMemset(&f, 0xA5, sizeof(f)); /* 未 init 的栈垃圾（虚表/类型都非真值） */
     /* 读侧：按「无属性表」回落，不 deref 垃圾（旧实现这里就读野计数了） */
     XQ_EQ_I64(XTextFormat_propertyCount(&f), 0);
     XQ_CHECK(!XTextFormat_hasProperty(&f, XTextFormatProperty_FontWeight));
@@ -1130,7 +1130,7 @@ XQ_TEST(XTextFormat, stalePropsPoison)
         static const int kBadTypes[3] = { 0, 4, 0x5A5A5A5A };
         int i;
         for (i = 0; i < 3; ++i) {
-            memset(&f, 0, sizeof(f));
+            XMemset(&f, 0, sizeof(f));
             XVector_init(&f.m_props, sizeof(XTextFormatProperty), false);
             f.m_type = kBadTypes[i]; /* 假类型（0xA5/0xFF 系填充同属此列） */
             XQ_EQ_I64(XTextFormat_propertyCount(&f), 0);

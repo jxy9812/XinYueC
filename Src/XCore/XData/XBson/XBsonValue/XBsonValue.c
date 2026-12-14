@@ -426,7 +426,7 @@ void XBsonValue_init(XBsonValue* value, XBsonType type)
 	if (!value) return;
 	/* 与 XJsonValue_init 统一：只设置类型标签，不分配容器载荷；
 	   需要空容器的调用方使用 XBsonValue_create(type)。 */
-	memset(value, 0, sizeof(*value));
+	XMemset(value, 0, sizeof(*value));
 	value->type = type;
 }
 
@@ -434,7 +434,7 @@ void XBsonValue_deinit(XBsonValue* value)
 {
 	if (!value) return;
 	if (!XBsonValue_isKnownType(value->type)) {
-		memset(value, 0, sizeof(*value));
+		XMemset(value, 0, sizeof(*value));
 		return;
 	}
 	switch (value->type) {
@@ -466,7 +466,7 @@ void XBsonValue_deinit(XBsonValue* value)
 	default:
 		break;
 	}
-	memset(value, 0, sizeof(*value));
+	XMemset(value, 0, sizeof(*value));
 }
 
 void XBsonValue_delete(XBsonValue* value)
@@ -505,20 +505,20 @@ void XBsonValue_clear(XBsonValue* value)
 	case XBSON_TYPE_DBPOINTER:
 		if (value->data.dbpointer.m_namespace)
 			XString_clear_base(value->data.dbpointer.m_namespace);
-		memset(value->data.dbpointer.oid, 0, sizeof(value->data.dbpointer.oid));
+		XMemset(value->data.dbpointer.oid, 0, sizeof(value->data.dbpointer.oid));
 		break;
 	case XBSON_TYPE_JAVASCRIPT_SCOPE:
 		if (value->data.str) XString_clear_base(value->data.str);
 		if (value->data.doc) XBsonDocument_clear_base(value->data.doc);
 		break;
 	case XBSON_TYPE_OBJECT_ID:
-		memset(value->data.oid, 0, sizeof(value->data.oid));
+		XMemset(value->data.oid, 0, sizeof(value->data.oid));
 		break;
 	case XBSON_TYPE_DECIMAL128:
-		memset(value->data.decimal, 0, sizeof(value->data.decimal));
+		XMemset(value->data.decimal, 0, sizeof(value->data.decimal));
 		break;
 	default:
-		memset(&value->data, 0, sizeof(value->data));
+		XMemset(&value->data, 0, sizeof(value->data));
 		break;
 	}
 }
@@ -672,7 +672,7 @@ void XBsonValue_setObjectId(XBsonValue* value, const uint8_t* oid)
 	if (!value || !oid) return;
 	XBsonValue_deinit(value);
 	value->type = XBSON_TYPE_OBJECT_ID;
-	memcpy(value->data.oid, oid, sizeof(value->data.oid));
+	XMemcpy(value->data.oid, oid, sizeof(value->data.oid));
 }
 
 void XBsonValue_setDatetime(XBsonValue* value, int64_t timestamp)
@@ -700,7 +700,7 @@ void XBsonValue_setDbpointer(XBsonValue* value, const XString* namespace_name,
 	XBsonValue_deinit(value);
 	value->type = XBSON_TYPE_DBPOINTER;
 	value->data.dbpointer.m_namespace = XString_create_copy(namespace_name);
-	memcpy(value->data.dbpointer.oid, oid, sizeof(value->data.dbpointer.oid));
+	XMemcpy(value->data.dbpointer.oid, oid, sizeof(value->data.dbpointer.oid));
 }
 
 void XBsonValue_setJavascript(XBsonValue* value, const XString* code)
@@ -736,7 +736,7 @@ void XBsonValue_setDecimal128(XBsonValue* value, const uint8_t* decimal)
 	if (!value || !decimal) return;
 	XBsonValue_deinit(value);
 	value->type = XBSON_TYPE_DECIMAL128;
-	memcpy(value->data.decimal, decimal, sizeof(value->data.decimal));
+	XMemcpy(value->data.decimal, decimal, sizeof(value->data.decimal));
 }
 
 void XBsonValue_setMin_key(XBsonValue* value)
@@ -913,7 +913,7 @@ void XBsonValue_copy(XBsonValue* dest, const XBsonValue* src)
 		dest->data.binary.data = XByteArray_create_copy(src->data.binary.data);
 		break;
 	case XBSON_TYPE_OBJECT_ID:
-		memcpy(dest->data.oid, src->data.oid, sizeof(dest->data.oid));
+		XMemcpy(dest->data.oid, src->data.oid, sizeof(dest->data.oid));
 		break;
 	case XBSON_TYPE_BOOL: dest->data.boolean = src->data.boolean; break;
 	case XBSON_TYPE_DATETIME: dest->data.datetime = src->data.datetime; break;
@@ -923,7 +923,7 @@ void XBsonValue_copy(XBsonValue* dest, const XBsonValue* src)
 		break;
 	case XBSON_TYPE_DBPOINTER:
 		dest->data.dbpointer.m_namespace = XString_create_copy(src->data.dbpointer.m_namespace);
-		memcpy(dest->data.dbpointer.oid, src->data.dbpointer.oid,
+		XMemcpy(dest->data.dbpointer.oid, src->data.dbpointer.oid,
 			sizeof(dest->data.dbpointer.oid));
 		break;
 	case XBSON_TYPE_JAVASCRIPT_SCOPE:
@@ -934,7 +934,7 @@ void XBsonValue_copy(XBsonValue* dest, const XBsonValue* src)
 	case XBSON_TYPE_TIMESTAMP: dest->data.ts = src->data.ts; break;
 	case XBSON_TYPE_INT64: dest->data.int64 = src->data.int64; break;
 	case XBSON_TYPE_DECIMAL128:
-		memcpy(dest->data.decimal, src->data.decimal, sizeof(dest->data.decimal));
+		XMemcpy(dest->data.decimal, src->data.decimal, sizeof(dest->data.decimal));
 		break;
 	default:
 		break;
@@ -946,7 +946,7 @@ void XBsonValue_move(XBsonValue* dest, XBsonValue* src)
 	if (!dest || !src || dest == src || !XBsonValue_isKnownType(src->type)) return;
 	XBsonValue_deinit(dest);
 	*dest = *src;
-	memset(src, 0, sizeof(*src));
+	XMemset(src, 0, sizeof(*src));
 }
 
 XBsonType XBsonValue_type(const XBsonValue* value)
@@ -1456,7 +1456,7 @@ XBsonValue* XBsonValue_deserialize(const uint8_t** ptr, const uint8_t* end,
 		}
 		result = XByteArray_resize_base(value->data.binary.data, data_length);
 		if (result && data_length != 0)
-			memcpy(XContainerDataAddr(value->data.binary.data), *ptr, data_length);
+			XMemcpy(XContainerDataAddr(value->data.binary.data), *ptr, data_length);
 		if (result) *ptr += data_length;
 		break;
 	}
@@ -1464,7 +1464,7 @@ XBsonValue* XBsonValue_deserialize(const uint8_t** ptr, const uint8_t* end,
 		break;
 	case XBSON_TYPE_OBJECT_ID:
 		if ((size_t)(end - *ptr) < 12) result = false;
-		else { memcpy(value->data.oid, *ptr, 12); *ptr += 12; }
+		else { XMemcpy(value->data.oid, *ptr, 12); *ptr += 12; }
 		break;
 	case XBSON_TYPE_BOOL:
 		if (*ptr >= end || **ptr > 1) result = false;
@@ -1495,7 +1495,7 @@ XBsonValue* XBsonValue_deserialize(const uint8_t** ptr, const uint8_t* end,
 	case XBSON_TYPE_DBPOINTER:
 		result = XBsonValue_readString(ptr, end, value->data.dbpointer.m_namespace) &&
 			(size_t)(end - *ptr) >= 12;
-		if (result) { memcpy(value->data.dbpointer.oid, *ptr, 12); *ptr += 12; }
+		if (result) { XMemcpy(value->data.dbpointer.oid, *ptr, 12); *ptr += 12; }
 		break;
 	case XBSON_TYPE_JAVASCRIPT_SCOPE: {
 		const uint8_t* value_start = *ptr;
@@ -1527,7 +1527,7 @@ XBsonValue* XBsonValue_deserialize(const uint8_t** ptr, const uint8_t* end,
 		break;
 	case XBSON_TYPE_DECIMAL128:
 		if ((size_t)(end - *ptr) < 16) result = false;
-		else { memcpy(value->data.decimal, *ptr, 16); *ptr += 16; }
+		else { XMemcpy(value->data.decimal, *ptr, 16); *ptr += 16; }
 		break;
 	case XBSON_TYPE_MIN_KEY:
 	case XBSON_TYPE_MAX_KEY:

@@ -4,6 +4,7 @@
 #if XS7_ON
 #if XS7_CORE_ON
 #include "XS7Pdu.h"
+#include "XMemory.h"
 #include "XS7Tpkt.h"
 #include <string.h>
 
@@ -387,7 +388,7 @@ size_t XS7Pdu_buildWrite(uint8_t* out, uint16_t pduRef, const XS7Address* items,
             xs7PduWriteBe16(out + off + 2, xs7PduWriteLengthField(&items[i], bitCounts[i]));
             off += 4;
             n = xs7PduWriteDataBytes(&items[i], bitCounts[i]);
-            memcpy(out + off, datas[i], n);
+            XMemcpy(out + off, datas[i], n);
             off += n;
         }
         return total;

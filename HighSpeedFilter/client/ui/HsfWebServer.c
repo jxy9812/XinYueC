@@ -22,6 +22,7 @@
  *             其它本地设置同一份文件、同一个落盘纪律。
  */
 #include "HsfWebServer.h"
+#include "XMemory.h"
 
 #include "HsfLinkClient.h"
 #include "HsfSettingsStore.h"
@@ -98,7 +99,7 @@ static void webJoinPath(char* out, int cap, const char* dir, const char* leaf)
     if (dir && dir[0]) {
         n = strlen(dir);
         if (n >= (size_t)cap) n = (size_t)cap - 1;
-        memcpy(out, dir, n);
+        XMemcpy(out, dir, n);
         out[n] = '\0';
     }
     if (leaf && leaf[0]) {
@@ -162,7 +163,7 @@ static void webUpstream(char* host, int hostCap, int* port)
         if (colon) {
             size_t n = (size_t)(colon - addr);
             if (n > 0 && n < (size_t)hostCap) {
-                memcpy(host, addr, n);
+                XMemcpy(host, addr, n);
                 host[n] = '\0';
             }
             *port = atoi(colon + 1);
@@ -211,7 +212,7 @@ static void webLogTailOf(const char* name, char* out, int cap)
         return;
     }
     size = st.size;
-    memset(&options, 0, sizeof(options));
+    XMemset(&options, 0, sizeof(options));
     options.m_openMode = XIODevice_ReadOnly;
     options.m_target = sp;
     fd = XDevice_open(XDeviceType_File, &options, &error);

@@ -1133,7 +1133,7 @@ XWidget* HsfMonitorDigital_create(XWidget* parent, HsfMenuNavFn navFn,
     self = (HsfMonitorDigital*)XMemory_malloc(sizeof(HsfMonitorDigital),
                                               XCLASS_DEFAULT_MEMORY_TYPE);
     if (!self) return NULL;
-    memset(self, 0, sizeof(*self));
+    XMemset(self, 0, sizeof(*self));
     XWidget_init(&self->m_base, parent, 0);
     Set_Class_Memory(self, XCLASS_DEFAULT_MEMORY_TYPE);
     Set_Class_IsHeap(self, true); /* 整块随主窗级联释放。 */
@@ -1147,7 +1147,7 @@ XWidget* HsfMonitorDigital_create(XWidget* parent, HsfMenuNavFn navFn,
         XFree_System(self);
         return NULL;
     }
-    memset(board, 0, sizeof(*board));
+    XMemset(board, 0, sizeof(*board));
     XWidget_init(&board->m_base, &self->m_base, 0);
     XClassSetVtable(board, HsfDigitalBoard);
     Set_Class_Memory(board, XCLASS_DEFAULT_MEMORY_TYPE);
@@ -1259,7 +1259,7 @@ void HsfMonitorDigital_setCount(int count)
             (size_t)count * sizeof(HsfDigitalPoint),
             XCLASS_DEFAULT_MEMORY_TYPE);
         if (!next) return; /* 分配失败保持旧模型（安全降级）。 */
-        memset(next, 0, (size_t)count * sizeof(HsfDigitalPoint));
+        XMemset(next, 0, (size_t)count * sizeof(HsfDigitalPoint));
         /* 共同前缀逐点迁移（状态与名称指针；扩点新增 OFF）。 */
         for (i = 0; i < count && i < s_digital.m_count; ++i)
             next[i] = s_digital.m_points[i];
@@ -1332,7 +1332,7 @@ void HsfMonitorDigital_setName(int index, const char* name)
         size_t bytes = strlen(name) + 1;
         copy = (char*)XMemory_malloc(bytes, XCLASS_DEFAULT_MEMORY_TYPE);
         if (!copy) return;
-        memcpy(copy, name, bytes);
+        XMemcpy(copy, name, bytes);
     }
     XFree_System(s_digital.m_points[index].m_name);
     s_digital.m_points[index].m_name = copy;

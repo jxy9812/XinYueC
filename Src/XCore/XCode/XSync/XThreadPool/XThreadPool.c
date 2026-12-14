@@ -1,5 +1,6 @@
 ﻿#include"XThreadPool.h"
 #include<string.h>
+#include "XMemory.h"
 #include"XMutex.h"
 #include"XWaitCondition.h"
 #include"XThread.h"
@@ -129,7 +130,7 @@ void XThreadPool_init(XThreadPool* pool, XObject* parent)
     XAssert(pool, "pool is NULL");
 
     // 清零内存
-    memset(pool, 0, sizeof(XThreadPool));
+    XMemset(pool, 0, sizeof(XThreadPool));
     // 初始化基类
     XObject_init(pool);
     XClassSetVtable(pool, XThreadPool);

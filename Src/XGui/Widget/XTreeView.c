@@ -100,6 +100,11 @@ typedef char xtv_assert_autoExpandTail[
  * （offsetof 严格递增，防止将来把新字段插到中段导致既有初值串位）。 */
 typedef char xtv_assert_animTail[
     (offsetof(XTreeView, m_animTimerId) > offsetof(XTreeView, m_autoExpandTimerId)) ? 1 : -1];
+/* [第八波 TREE 2026-12-11] 首列跨行状态表必须仍**追加**在动画字段之后
+ * （结构体只许尾部追加；中段插字段会让位置初始化器/既有偏移整体串位）。 */
+typedef char xtv_assert_spanTail[
+    (offsetof(XTreeView, m_firstColumnSpanned) >
+     offsetof(XTreeView, m_animTimerId)) ? 1 : -1];
 
 /* [B25 2026-11-27] 展开/收起动画（见 XTreeView_setAnimated @note）。 */
 #define XTREEVIEW_ANIM_DURATION_MS 250
@@ -115,6 +120,12 @@ typedef char xtv_assert_animTail[
 static void VXTreeView_deinit(XTreeView* self);
 /* 〔2026-11-21〕reset 虚槽覆写（定义在后段，虚表注册处在前）。 */
 static void VXTreeView_reset(XTreeView* self);
+/* [第八波 TREE 2026-12-11] dataChanged 虚槽覆写（对标 QTreeView::
+ * dataChanged public slot override）：先置脏逐行测高，再回落基类；
+ * 定义在后段，虚表注册处在前。 */
+static void VXTreeView_dataChanged(XAbstractItemView* self, int topRow,
+                                   int topCol, int bottomRow, int bottomCol,
+                                   int roles);
 static void VXTreeView_paintEvent(XWidget* self, XEvent* event);
 static void VXTreeView_scrollContentsBy(XAbstractScrollArea* area, int dx,
                                         int dy)
@@ -272,20 +283,23 @@ static int xtv_rowLevel(const XTreeView* self, int row)
     return 0;
 }
 
-/** @brief 行状态表（展开/行隐藏）与模型行数同步（扩容新增行默认折叠且可见）。
+/** @brief 行状态表（展开/行隐藏/首列跨行）与模型行数同步（新增行默认
+ *         折叠、可见、不跨行）。
  * @param self 目标视图。
  * @param count 目标长度（<0 视为 0）。
- * @note 同步入口：expand 族/行隐藏族按行访问前、绘制前；copy/move/deinit
- *       全路径另行接管数组生命周期（参照 XHeaderView m_hidden 模式）。
- *       展开（m_expanded）与行隐藏（m_rowHidden）两表共用同一行数入口，
- *       长度恒同步；任一表扩容失败时两表整体回退为未分配（同
- *       xtv_syncColumnStates 的失败收敛口径）。
+ * @note 同步入口：expand 族/行隐藏族/跨列合并族按行访问前、绘制前；
+ *       copy/move/deinit 全路径另行接管数组生命周期（参照 XHeaderView
+ *       m_hidden 模式）。三张表共用同一行数入口，长度恒同步；任一张
+ *       扩容失败时三张整体回退为未分配（同 xtv_syncColumnStates 的失败
+ *       收敛口径）。[第八波 TREE] 新增 m_firstColumnSpanned，按同一
+ *       入口扩容/回退（结构体尾部追加）。
  */
 static void xtv_syncRowStates(XTreeView* self, int count)
 {
     int old;
     bool* newExpanded;
     bool* newRowHidden;
+    bool* newSpanned;
     if (!self) return;
     if (count < 0) count = 0;
     old = self->m_rowStateCount;
@@ -298,6 +312,10 @@ static void xtv_syncRowStates(XTreeView* self, int count)
         if (self->m_rowHidden) {
             XFree_System(self->m_rowHidden);
             self->m_rowHidden = NULL;
+        }
+        if (self->m_firstColumnSpanned) {
+            XFree_System(self->m_firstColumnSpanned);
+            self->m_firstColumnSpanned = NULL;
         }
         self->m_rowStateCount = 0;
         self->m_rowHiddenCount = 0;
@@ -312,11 +330,16 @@ static void xtv_syncRowStates(XTreeView* self, int count)
     newRowHidden = (bool*)XRealloc_System(
         self->m_rowHidden, sizeof(bool) * (size_t)count);
     if (newRowHidden) self->m_rowHidden = newRowHidden;
-    if (newExpanded && newRowHidden) {
+    newSpanned = (bool*)XRealloc_System(
+        self->m_firstColumnSpanned, sizeof(bool) * (size_t)count);
+    if (newSpanned) self->m_firstColumnSpanned = newSpanned;
+    if (newExpanded && newRowHidden && newSpanned) {
         if (count > old) {
             XMemset(self->m_expanded + old, 0,
                     sizeof(bool) * (size_t)(count - old));
             XMemset(self->m_rowHidden + old, 0,
+                    sizeof(bool) * (size_t)(count - old));
+            XMemset(self->m_firstColumnSpanned + old, 0,
                     sizeof(bool) * (size_t)(count - old));
         }
         self->m_rowStateCount = count;
@@ -324,8 +347,10 @@ static void xtv_syncRowStates(XTreeView* self, int count)
     } else {
         if (self->m_expanded) XFree_System(self->m_expanded);
         if (self->m_rowHidden) XFree_System(self->m_rowHidden);
+        if (self->m_firstColumnSpanned) XFree_System(self->m_firstColumnSpanned);
         self->m_expanded = NULL;
         self->m_rowHidden = NULL;
+        self->m_firstColumnSpanned = NULL;
         self->m_rowStateCount = 0;
         self->m_rowHiddenCount = 0;
     }
@@ -696,7 +721,12 @@ static int xtv_measureTreeRowContentHeight(XTreeView* self, int row,
         XSize sh;
         if (XTreeView_isColumnHidden(self, c)) continue;
         ++processed;
-        cellW = xtv_columnEffectiveWidth(self, c, autoShare);
+        /* [第八波 TREE] 首列跨行的条目按**视口全宽**测高/绘制（对标 Qt
+         * spanning 行只画首格且该格跨全列，qtreeview.cpp:1476/:3895）：
+         * 只有第 0 列且其行标记跨行时才改用控件全宽，其余列/行口径不变。 */
+        cellW = (c == 0 && XTreeView_isFirstColumnSpanned(self, row))
+                    ? XWidget_width((const XWidget*)self)
+                    : xtv_columnEffectiveWidth(self, c, autoShare);
         /* 〔SP-03〕可见行 → 根下子索引后取角色文本。 */
         text = XAbstractItemView_itemText(view, row, c,
                                           XItemDataRole_DisplayRole);
@@ -982,6 +1012,13 @@ XVtable* XTreeView_class_init(void)
     /* 〔2026-11-21〕reset 覆写：清展开/行隐藏/列隐藏/列宽（对标
        QTreeView::reset 清 expanded/hidden/spanning，qtreeview.cpp:2194-2202）。 */
     XVTABLE_OVERLOAD_DEFAULT(EXAbstractItemView_Reset, VXTreeView_reset);
+    /* [第八波 TREE 2026-12-11] dataChanged 覆写槽（对标 QTreeView::
+     * dataChanged public virtual slot，qtreeview.cpp:642-686）：
+     * 模型 dataChanged 信号经基类 xaiv_dataChangedSlot 按本虚表分派到
+     * VXTreeView_dataChanged（置脏逐行测高 + 回落基类），外部直调
+     * XTreeView_dataChanged 也走同一条链。 */
+    XVTABLE_OVERLOAD_DEFAULT(EXAbstractItemView_DataChanged,
+                             VXTreeView_dataChanged);
     return XVTABLE_DEFAULT;
 }
 
@@ -1036,6 +1073,9 @@ void XTreeView_init(XTreeView* self, XWidget* parent, XWidgetFlags flags)
     self->m_animForward = false;
     self->m_animUnused = 0;
     self->m_animTimerId = XTIMER_INVALID_ID;
+    /* [第八波 TREE 2026-12-11] 首列跨行表（尾部追加字段；XMemset 已整清，
+     * 显式写一遍防将来 init 改分字段赋值时漏掉）。 */
+    self->m_firstColumnSpanned = NULL;
     /* [P0-31 2026-11-12] 构造缺省对齐 Qt QTreeViewPrivate::initialize
      * （qtreeview.cpp:3125-3133）：SelectRows + SingleSelection +
      * HorizontalScrollMode(ScrollPerPixel)。此前沿用基类缺省
@@ -1103,6 +1143,11 @@ static void VXTreeView_reset(XTreeView* self)
     if (self->m_rowHidden && self->m_rowStateCount > 0)
         XMemset(self->m_rowHidden, 0,
                 sizeof(bool) * (size_t)self->m_rowStateCount);
+    /* [第八波 TREE] Qt QTreeView::reset 清 spanningIndexes
+       （qtreeview.cpp:2199 d->spanningIndexes.clear()）：跨行态清零。 */
+    if (self->m_firstColumnSpanned && self->m_rowStateCount > 0)
+        XMemset(self->m_firstColumnSpanned, 0,
+                sizeof(bool) * (size_t)self->m_rowStateCount);
     XClass_Parent(XAbstractItemView, EXAbstractItemView_Reset,
                   void(*)(XAbstractItemView*))((XAbstractItemView*)self);
 }
@@ -1129,6 +1174,11 @@ static void VXTreeView_deinit(XTreeView* self)
         self->m_rowHidden = NULL;
     }
     self->m_rowHiddenCount = 0;
+    /* [第八波 TREE] 首列跨行表随析构释放（对象拥有的平行数组）。 */
+    if (self->m_firstColumnSpanned) {
+        XFree_System(self->m_firstColumnSpanned);
+        self->m_firstColumnSpanned = NULL;
+    }
     if (self->m_columnHidden) {
         XFree_System(self->m_columnHidden);
         self->m_columnHidden = NULL;
@@ -1197,6 +1247,20 @@ static void VXTreeView_copy(XTreeView* self, const XTreeView* other)
             XMemmove(self->m_rowHidden, other->m_rowHidden,
                      sizeof(bool) * (size_t)n);
             self->m_rowHiddenCount = n;
+        }
+    }
+    /* [第八波 TREE] 首列跨行表深拷贝（与展开/行隐藏表同长同入口）。 */
+    if (self->m_firstColumnSpanned) {
+        XFree_System(self->m_firstColumnSpanned);
+        self->m_firstColumnSpanned = NULL;
+    }
+    n = other->m_rowStateCount;
+    if (n > 0 && other->m_firstColumnSpanned) {
+        self->m_firstColumnSpanned =
+            (bool*)XMalloc_System(sizeof(bool) * (size_t)n);
+        if (self->m_firstColumnSpanned) {
+            XMemmove(self->m_firstColumnSpanned,
+                     other->m_firstColumnSpanned, sizeof(bool) * (size_t)n);
         }
     }
     /* 列状态表（隐藏/列宽）深拷贝。 */
@@ -1294,6 +1358,13 @@ static void VXTreeView_move(XTreeView* self, XTreeView* other)
     self->m_rowHiddenCount = other->m_rowHiddenCount;
     other->m_rowHidden = NULL;
     other->m_rowHiddenCount = 0;
+    /* [第八波 TREE] 首列跨行表随移动转移（源归空）。 */
+    if (self->m_firstColumnSpanned) {
+        XFree_System(self->m_firstColumnSpanned);
+        self->m_firstColumnSpanned = NULL;
+    }
+    self->m_firstColumnSpanned = other->m_firstColumnSpanned;
+    other->m_firstColumnSpanned = NULL;
     self->m_columnHidden = other->m_columnHidden;
     self->m_columnWidths = other->m_columnWidths;
     self->m_columnStateCount = other->m_columnStateCount;
@@ -1438,26 +1509,41 @@ void XTreeView_setRowHeight(XTreeView* self, int height)
 int XTreeView_rowHeight(const XTreeView* self)
 { return self ? self->m_rowHeight : XTREEVIEW_DEFAULT_ROW_H; }
 
-/* ==================== 模型变化槽（对标 QAbstractItemView::dataChanged） ==================== */
+/* ==================== 模型变化槽（对标 QTreeView::dataChanged 覆写） ==================== */
+
+/** @brief dataChanged 虚槽覆写：Qt QTreeView 同款「先刷行高缓存、再回落基类」。
+ *  @details 对标 qtreeview.cpp:642-686：Qt 先按 topViewIndex 失效逐行
+ *           heightCache（sizeChanged 时 updateScrollBars + viewport->update），
+ *           最后 `QAbstractItemView::dataChanged(...)`。本库的 scrollbar
+ *           收口由基类区间 updateRect 承担（有界差异）：先
+ *           xtv_autoHeightsInvalidate（与列宽/内容变化同源的 O(1) 置脏），
+ *           再 XClass_Parent 回落基类缺省槽——保留 roles 差异门（B8②）、
+ *           区间编辑器刷新、区间 updateRect（qabstractitemview.cpp:4368-4400）。
+ *           **不可直接调 VXAbstractItemView_dataChanged**（会跳过本类覆写、
+ *           丢失逐行测高置脏，旧缺口），也不可调 XAbstractItemView_dataChanged_base
+ *           （经虚表重入本槽形成自递归）。
+ */
+static void VXTreeView_dataChanged(XAbstractItemView* self, int topRow,
+                                   int topCol, int bottomRow, int bottomCol,
+                                   int roles)
+{
+    XTreeView* tv = (XTreeView*)self;
+    if (!tv) return;
+    xtv_autoHeightsInvalidate(tv);
+    XClass_Parent(XAbstractItemView, EXAbstractItemView_DataChanged,
+                  void (*)(XAbstractItemView*, int, int, int, int, int))(
+                      self, topRow, topCol, bottomRow, bottomCol, roles);
+}
 
 void XTreeView_dataChanged(XTreeView* self, int topRow, int leftCol,
                            int bottomRow, int rightCol)
 {
-    XAbstractItemModel* model;
     if (!self) return;
-    if (topRow < 0 || leftCol < 0 || bottomRow < topRow || rightCol < leftCol)
-        return; /* 无效区间（逆序/负值）：对标 Qt 丢弃语义。 */
-    model = self->m_base.m_model;
-    /* 〔view-root〕区间越界判按根下有效维度（Qt 视图只消费 root 子索引的
-     * dataChanged；根外区间对本视图无几何意义）。 */
-    if (model && (topRow >= xtv_modelRows(self) ||
-                  leftCol >= xtv_modelCols(self)))
-        return; /* 区间完全越出模型范围：无有效单元格。 */
-    /* [B18 2026-11-20] 文本内容变化 ⇒ 换行测高缓存置脏（下一次行高查询/
-     * 绘制按新文本重排）。 */
-    xtv_autoHeightsInvalidate(self);
-    /* 视图绘制管线为全量帧：区间校验后整体重绘（Qt 局部刷新的收敛）。 */
-    XWidget_update((XWidget*)self);
+    /* 薄封装：经 _base 按对象虚表分派到 VXTreeView_dataChanged；
+     * roles=0 = 未指明/全部角色（对标模型发射侧缺省）。区间合法性/
+     * 越界收敛由基类缺省槽统一处理（对标 Qt 无效区间语义）。 */
+    XAbstractItemView_dataChanged_base(&self->m_base, topRow, leftCol,
+                                       bottomRow, rightCol, 0);
 }
 
 /* ==================== 展开/收起动画（[B25 2026-11-27]） ====================
@@ -1970,6 +2056,10 @@ static int xtv_measureColumnTextWidth(const XTreeView* self, int column,
  *           隐藏行不占带 ⇒ 累退时跳过，与 paint/indexAt 的行带几何同源）。
  *           布局同 paintEvent（表头带 − 滚动偏移起排）。输出含端点的
  *           [startRow,endRow]；无可见行时 startRow > endRow ⇒ 采样空。
+ *           [L4881 2026-12-10] >0 档复用本函数取 outEnd（最后可见行，
+ *           对标 ：2949-2950 firstVisibleItem/lastVisibleItem 的可视窗
+ *           底界；无可见行 outEnd=-1 ⇒ 调用方回落最后行），outStart
+ *           忽略（==0 档专用的向上累退结果）。
  */
 static void xtv_resizeViewportRows(const XTreeView* self, int rows,
                                    int* outStart, int* outEnd)
@@ -2040,6 +2130,31 @@ void XTreeView_resizeColumnToContents(XTreeView* self, int column)
         endRow = rows0 - 1;
         if (precision0 == 0)
             xtv_resizeViewportRows(self, rows0, &startRow, &endRow);
+        else if (precision0 > 0) {
+            /* [L4881 2026-12-10] >0 档窗口锚定（对标 qtreeview.cpp:2949-2963
+             * 实文）：Qt 先取可视窗 `start = d->firstVisibleItem(&offset);
+             * end = d->lastVisibleItem(start, offset);`（:2949-2950），可视窗
+             * 触底或无可见（:2951 `if (start < 0 || end < 0 ||
+             * end == viewItems.size() - 1)`）时
+             * `end = viewItems.size() - 1; ... start = qMax(0, end -
+             * maximumProcessRows);`（:2952-2963）。本库统一锚**最后可见行**
+             * （无可见行回落最后行——即 :2951 两支的并集；可视窗行界几何
+             * 复用 xtv_resizeViewportRows 的逐行带扫描）：
+             * `endRow = 最后可见行; startRow = qMax(0, endRow - N)`。
+             * 主循环（:2969-2978）自 start 向下、:2976
+             * `rowsProcessed == maximumProcessRows` 收口 ⇒ 实测集
+             * [end-N, end-1]，与 Qt 主循环逐行一致（文本测算与下方委托
+             * 循环共用同一 startRow/endRow 窗）。
+             * **登记（第二步未做）**：Qt 可视窗未触底时以可视窗为锚，再
+             * 上/下**交替扩展**补足 N 行（:2980-3013 while 循环）——本库
+             * 未做：最后可见行之下的行在 >0 档不被采样。 */
+            int vsRow = 0;
+            int veRow = -1;
+            xtv_resizeViewportRows(self, rows0, &vsRow, &veRow);
+            endRow = (veRow >= 0) ? veRow : rows0 - 1;
+            startRow = endRow - precision0;
+            if (startRow < 0) startRow = 0;
+        }
         content = xtv_measureColumnTextWidth(self, column, startRow, endRow,
                                              precision0);
     }
@@ -2062,9 +2177,14 @@ void XTreeView_resizeColumnToContents(XTreeView* self, int column)
      * 同款）形成两口径，旧注释「Qt 的树视图路径本身不截断」与
      * :2946 实文相反，一并订正）：
      *   -1 ⇒ 不截断（:2953-2954 start=0 全量采样）；
-     *   >0 ⇒ 截 N（:2962-2964 start=qMax(0,end-N) + :2976
-     *         rowsProcessed==N 收口；本库自首行起采样 N 行——历史口径，
-     *         N 足够大时两向等价）；
+     *   >0 ⇒ 窗锚最后可见行（[L4881 2026-12-10] qtreeview.cpp:2949-2963
+     *         实文：可视窗触底/无可见时 end=viewItems.size()-1、
+     *         start=qMax(0,end-N)；本库 end=最后可见行（无可见回落最后
+     *         行）、start=max(0,end-N)，:2976 rowsProcessed==N 收口 ⇒
+     *         实测集 [end-N,end-1] 与 Qt 主循环逐行一致。Qt 可视窗未触
+     *         底时的上/下交替扩展（:2980-3013）本库未做——登记第二步，
+     *         最后可见行之下的行 >0 档不采样；旧口径「自首行起采样 N 行」
+     *         已废）；
      *   ==0 ⇒ 视口窗采样（:2955-2961，xtv_resizeViewportRows：自视口底
      *         向上累退，plan 订正方向「自视口底向上」而非自顶向下）。
      * 同文件 :580/:666/:807 的同名宏属**行高/role 签名**路径（Qt 行高
@@ -2504,19 +2624,21 @@ bool XTreeView_isRowHidden(const XTreeView* self, int row)
 
 void XTreeView_setFirstColumnSpanned(XTreeView* self, int row, bool span)
 {
-    (void)row;
-    (void)span;
-    /* @note 扁平行模型恒单列渲染：跨列合并不可表达，空操作保留（同
-     *       XTableView setRowSpan/setColumnSpan 先例），不存储、不发信号。 */
-    (void)self;
+    if (!self || row < 0) return;
+    xtv_refreshRowStates(self);
+    if (row >= self->m_rowStateCount || !self->m_firstColumnSpanned) return;
+    if (self->m_firstColumnSpanned[row] == span) return; /* 同值早退。 */
+    self->m_firstColumnSpanned[row] = span;
+    /* 跨行首格按视口全宽换行 ⇒ 逐行测高缓存整体失效（同列宽变化）。 */
+    xtv_autoHeightsInvalidate(self);
+    XWidget_update((XWidget*)self);
 }
 
 bool XTreeView_isFirstColumnSpanned(const XTreeView* self, int row)
 {
-    (void)self;
-    (void)row;
-    /* 平铺模型无跨列能力：恒返回 false（同 Qt 对未合并单元格）。 */
-    return false;
+    if (!self || !self->m_firstColumnSpanned || row < 0) return false;
+    if (row >= self->m_rowStateCount) return false;
+    return self->m_firstColumnSpanned[row];
 }
 
 /* ==================== 表头对象挂接（对标 QTreeView setHeader/header） ==================== */
@@ -2637,9 +2759,10 @@ static void VXTreeView_setModel(XAbstractItemView* view,
     if (previous != model) {
         if (previous) {
             XObject* oldM = (XObject*)previous;
-            XObject_disconnect(oldM,
-                XSignal(XAbstractItemModel_dataChanged_signal),
-                (XObject*)self, xtv_modelHeightSourceSlot);
+            /* [第八波 TREE] dataChanged 的逐行测高置脏已迁入重写的
+             * EXAbstractItemView_DataChanged 覆写槽（基类 xaiv_dataChangedSlot
+             * 按虚表分派），本类原直连 xtv_modelHeightSourceSlot 已撤——
+             * 保留会做两遍置脏；结构信号仍由本槽接（不进 dataChanged 覆写）。 */
             XObject_disconnect(oldM,
                 XSignal(XAbstractItemModel_rowsInserted_signal),
                 (XObject*)self, xtv_modelHeightSourceSlot);
@@ -2667,10 +2790,9 @@ static void VXTreeView_setModel(XAbstractItemView* view,
         }
         if (model) {
             XObject* m = (XObject*)model;
-            XObject_connect(m,
-                XSignal(XAbstractItemModel_dataChanged_signal),
-                (XObject*)self, xtv_modelHeightSourceSlot,
-                XConnectionType_Direct);
+            /* [第八波 TREE] dataChanged 不接本槽（覆写槽经基类信号链分派，
+             * 与 XAbstractItemView 的 xaiv_dataChangedSlot 去重）；其余结构
+             * 信号仍接 xtv_modelHeightSourceSlot。 */
             XObject_connect(m,
                 XSignal(XAbstractItemModel_rowsInserted_signal),
                 (XObject*)self, xtv_modelHeightSourceSlot,
@@ -3890,8 +4012,12 @@ static void VXTreeView_paintEvent(XWidget* self, XEvent* event)
                 XItemDelegate* cellDelegate =
                     XAbstractItemView_resolveDelegate(view, row, 0);
                 XStyleOptionViewItem opt;
+                /* [第八波 TREE] 跨行首格用视口全宽（与测高同源）；
+                 * 非跨行维持既有「wrap=列宽 / 单行=视口宽」口径。 */
+                bool rowSpanned = XTreeView_isFirstColumnSpanned(tv, row);
                 int rightEdge =
-                    (tv->m_wordWrap && col0W > 0) ? col0W : r.width;
+                    (tv->m_wordWrap && col0W > 0 && !rowSpanned)
+                        ? col0W : r.width;
                 int itemAlign =
                     XAbstractItemView_itemTextAlignment(view, row, 0);
                 int itemCheck = XAbstractItemView_itemCheckState(view, row, 0);

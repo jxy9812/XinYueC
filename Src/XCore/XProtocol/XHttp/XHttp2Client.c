@@ -104,7 +104,7 @@ XVtable* XHttp2ClientSession_class_init(void)
 void XHttp2ClientSession_init(XHttp2ClientSession* self)
 {
     if (!self) return;
-    memset(self, 0, sizeof(*self));
+    XMemset(self, 0, sizeof(*self));
     XClass_init((XClass*)self);
     XClassSetVtable(self, XHttp2ClientSession);
     self->m_configuration = XHttp2Configuration_create();
@@ -322,12 +322,12 @@ static bool xhttp2_client_is_forbidden_header(const XByteArray* name)
 {
     const char* text = name ? (const char*)XByteArray_constData((XByteArray*)name) : NULL;
     size_t size = name ? XByteArray_size_base(name) : 0;
-    return (size == 10 && memcmp(text, "connection", 10) == 0) ||
-           (size == 10 && memcmp(text, "keep-alive", 10) == 0) ||
-           (size == 16 && memcmp(text, "proxy-connection", 16) == 0) ||
-           (size == 17 && memcmp(text, "transfer-encoding", 17) == 0) ||
-           (size == 7 && memcmp(text, "upgrade", 7) == 0) ||
-           (size == 14 && memcmp(text, "http2-settings", 14) == 0);
+    return (size == 10 && XMemcmp(text, "connection", 10) == 0) ||
+           (size == 10 && XMemcmp(text, "keep-alive", 10) == 0) ||
+           (size == 16 && XMemcmp(text, "proxy-connection", 16) == 0) ||
+           (size == 17 && XMemcmp(text, "transfer-encoding", 17) == 0) ||
+           (size == 7 && XMemcmp(text, "upgrade", 7) == 0) ||
+           (size == 14 && XMemcmp(text, "http2-settings", 14) == 0);
 }
 
 static bool xhttp2_client_append_string(XHttp2HeaderList* headers,

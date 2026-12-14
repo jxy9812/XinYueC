@@ -71,6 +71,7 @@
  * 在本进程内完成桩的指针切换（测试负载不覆盖运行中自身文件，安全）。 */
 extern int XUpgradeApplyStub_main(int argc, char* argv[]);
 #include "xgui_demo_pages.h"
+#include "XMemory.h"
 
 /*
  * 控件段宏守卫：引擎依赖 XUPGRADE_ON，页面控件依赖 Label/PushButton/
@@ -488,7 +489,7 @@ static const char* upd_serverUrl(char* outBuf, size_t cap)
         len = 0;
         while (env[len] != '\0') ++len;
         if (len >= cap) return NULL;
-        memcpy(outBuf, env, len + 1);
+        XMemcpy(outBuf, env, len + 1);
         return outBuf;
     }
     return UPD_DEFAULT_URL;
@@ -541,11 +542,11 @@ static bool upd_ensureStarted(void)
     urlLen = urlText ? strlen(urlText) : 0;
     if (urlLen >= sizeof(url)) urlLen = sizeof(url) - 1u;
     if (urlLen > 0) {
-        memcpy(url, urlText, urlLen);
+        XMemcpy(url, urlText, urlLen);
     }
     url[urlLen] = '\0';
     XUpgrade_setListener(upd_listener, NULL); /* 可先于 init 注册（契约）。 */
-    memset(&config, 0, sizeof(config));
+    XMemset(&config, 0, sizeof(config));
     config.m_updateUrl = url;             /* 界面输入行当前值（可含 {channel}）。 */
     config.m_channel = "stable";
 #ifdef _WIN32
@@ -598,12 +599,12 @@ static void upd_listener(void* userData, const XUpgradeEvent* event)
     XUpgradeEvent* snapshot;
     (void)userData;
     if (!event || !s_upd.m_root) return;
-    snapshot = (XUpgradeEvent*)malloc(sizeof(*snapshot));
+    snapshot = (XUpgradeEvent*)XMalloc_System(sizeof(*snapshot));
     if (!snapshot) return; /* 快照分配失败：丢本条（进度类后续事件自会补上）。 */
     *snapshot = *event;
     if (!XCoreApplication_postInvoke((XObject*)s_upd.m_root,
                                      upd_applyEventCb, snapshot)) {
-        free(snapshot); /* 编组失败回调永不兑现：调用方自回收（原语契约）。 */
+        XFree_System(snapshot); /* 编组失败回调永不兑现：调用方自回收（原语契约）。 */
     }
 }
 
@@ -613,7 +614,7 @@ static void upd_applyEventCb(void* userData)
     XUpgradeEvent* snapshot = (XUpgradeEvent*)userData;
     if (!snapshot) return;
     upd_applyEvent(snapshot);
-    free(snapshot);
+    XFree_System(snapshot);
 }
 
 static bool upd_applyAndSwitch(void); /* 弹窗「是」分支先于定义调用（前向声明） */
@@ -955,7 +956,7 @@ XWidget* demo_page_update_build(XWidget* parent,
     /* demo 单实例：重复 build 前先收口上一实例的非控件资源（定时器/
      * 互斥/引擎无父，不随父链级联析构），再清空登记表。 */
     demo_page_update_shutdown();
-    memset(&s_upd, 0, sizeof(s_upd));
+    XMemset(&s_upd, 0, sizeof(s_upd));
     s_upd.m_status = status;
     s_upd.m_user = user;
     if (!parent) return (XWidget*)0;
@@ -1532,7 +1533,7 @@ int demo_page_update_autotest(XWidget* page)
 /** @brief autotest 注入：真实 listener 投递 + 页根定向冲刷（与引擎线程
  *  共用同一段编组/落控件代码，仅免去线程时序）。 */
 #define UPD_INJECT(type_, state_, phase_, percent_, policy_, gray_, ver_) \
-    do { memset(&event, 0, sizeof(event)); \
+    do { XMemset(&event, 0, sizeof(event)); \
          event.m_type = (type_); event.m_state = (state_); \
          event.m_phase = (phase_); event.m_percent = (percent_); \
          event.m_policy = (policy_); event.m_gray = (gray_); \
@@ -1655,7 +1656,7 @@ int demo_page_update_autotest(XWidget* page)
                "\xE8\xBD\xAF\xE4\xBB\xB6\xE6\x9B\xB4\xE6\x96\xB0\xE9\xA1\xB5: \xE5\x9B\x9E\xE6\xBB\x9A\xE5\x90\x8E\xE5\xBE\x85\xE5\xBA\x94\xE7\x94\xA8\xE6\x80\x81\xE6\x94\xB6\xE5\x8F\xA3");
 
     /* ---- CheckFailed：状态行静默显示（URL 空检查失败口径） ---- */
-    memset(&event, 0, sizeof(event));
+    XMemset(&event, 0, sizeof(event));
     event.m_type = XUpgradeEventType_CheckFailed;
     event.m_state = XUpgradeState_CheckFailed;
     upd_listener(NULL, &event);
@@ -1663,7 +1664,7 @@ int demo_page_update_autotest(XWidget* page)
                                       XEVENT_TYPE_FUNC_RUN);
     UPD_EXPECT(strstr(s_upd.m_lastStatus, "\xE6\x9A\x82\xE6\x97\xA0\xE6\x9B\xB4\xE6\x96\xB0") != NULL,
                "\xE8\xBD\xAF\xE4\xBB\xB6\xE6\x9B\xB4\xE6\x96\xB0\xE9\xA1\xB5: CheckFailed \xE6\x97\xA0\xE8\xAF\xB4\xE6\x98\x8E\xE8\x90\xBD\xE3\x80\x8C\xE6\x9A\x82\xE6\x97\xA0\xE6\x9B\xB4\xE6\x96\xB0\xE3\x80\x8D"); /* 暂无更新 */
-    memset(&event, 0, sizeof(event));
+    XMemset(&event, 0, sizeof(event));
     event.m_type = XUpgradeEventType_CheckFailed;
     event.m_state = XUpgradeState_CheckFailed;
     snprintf(event.m_detail, sizeof(event.m_detail), "%s", "url empty");

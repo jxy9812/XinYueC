@@ -238,7 +238,7 @@ XTestMenuTestRemoteResult XTestMenuTestRemoteSession_processLine(
 	MenuData* data;
 	if (!session || (!line && length) || length >= sizeof(command))
 		return XTestMenuTestRemoteResult_Error;
-	memcpy(command, line, length);
+	XMemcpy(command, line, length);
 	command[length] = '\0';
 	command[strcspn(command, "\r\n")] = '\0';
 	if (strcmp(command, "q") == 0 || strcmp(command, "Q") == 0)

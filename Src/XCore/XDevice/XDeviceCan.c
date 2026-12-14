@@ -66,7 +66,7 @@ static XDeviceContext* VXDeviceCan_open(XDevice* self, const XDeviceOpenOptions*
         return NULL;
     }
 
-    memset(&config, 0, sizeof(config));
+    XMemset(&config, 0, sizeof(config));
     config = (XCanConfig)XCAN_CONFIG_INIT;
     config.m_channel.m_channel = canOptions->m_channel;
     config.m_nominalTiming.m_bitrate = bitrate;
@@ -89,7 +89,7 @@ static XDeviceContext* VXDeviceCan_open(XDevice* self, const XDeviceOpenOptions*
             if (u8 && u8[0]) {
                 size_t len = strlen(u8);
                 if (len >= sizeof(nameUtf8)) len = sizeof(nameUtf8) - 1u;
-                memcpy(nameUtf8, u8, len);
+                XMemcpy(nameUtf8, u8, len);
                 nameUtf8[len] = '\0';
                 namePtr = nameUtf8;
             }
@@ -279,7 +279,7 @@ XVtable* XDeviceCan_class_init(void)
 void XDeviceCan_init(XDeviceCan* self)
 {
     if (!self) return;
-    memset(((XDevice*)self) + 1, 0, sizeof(*self) - sizeof(XDevice));
+    XMemset(((XDevice*)self) + 1, 0, sizeof(*self) - sizeof(XDevice));
     XDevice_init(self);
     XClassGetVtable(self) = XDeviceCan_class_init();
     self->m_base.m_type = XDeviceType_Class;
@@ -310,7 +310,7 @@ bool XDeviceCan_register(void)
 void XDeviceCanOpenOptions_init(XDeviceCanOpenOptions* options)
 {
     if (!options) return;
-    memset(options, 0, sizeof(*options));
+    XMemset(options, 0, sizeof(*options));
     options->m_bitrate = XDEVICE_CAN_BITRATE_DEF;
     options->m_samplePointPermille = XDEVICE_CAN_SAMPLEPOINT_DEF;
     options->m_mode = XCanMode_Normal;

@@ -5,6 +5,7 @@
 #if XSQL_ON
 
 #include "XSqlQueryModel.h"
+#include "XMemory.h"
 
 #include <string.h>
 
@@ -31,7 +32,7 @@ XVtable* XSqlQueryModel_class_init(void)
 void XSqlQueryModel_init(XSqlQueryModel* model)
 {
     if (!model) return;
-    memset(((unsigned char*)model) + sizeof(XObject), 0, sizeof(*model) - sizeof(XObject));
+    XMemset(((unsigned char*)model) + sizeof(XObject), 0, sizeof(*model) - sizeof(XObject));
     XObject_init((XObject*)model);
     XClassSetVtable(model, XSqlQueryModel);
     XSqlQuery_init(&model->m_query);
@@ -43,7 +44,7 @@ XSqlQueryModel* XSqlQueryModel_create_ex(XMemoryType memory)
 {
     XSqlQueryModel* model = (XSqlQueryModel*)XMemory_malloc(sizeof(XSqlQueryModel), memory);
     if (!model) return NULL;
-    memset(model, 0, sizeof(*model));
+    XMemset(model, 0, sizeof(*model));
     XSqlQueryModel_init(model);
     Set_Class_Memory(model, memory); Set_Class_IsHeap(model, true);
     return model;
@@ -245,7 +246,7 @@ bool XSqlQueryModel_removeColumns(XSqlQueryModel* model, int column, int count)
         if (header->m_section >= column && header->m_section < column + count) {
             if (header->m_value) XClassDelete(header->m_value);
             if (i + 1 < model->m_headerCount)
-                memmove(header, header + 1,
+                XMemmove(header, header + 1,
                         (model->m_headerCount - i - 1) * sizeof(XSqlModelHeaderValue));
             --model->m_headerCount;
             model->m_headers[model->m_headerCount].m_section = -1;

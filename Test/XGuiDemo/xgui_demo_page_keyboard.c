@@ -408,7 +408,7 @@ XWidget* demo_page_keyboard_build(XWidget* parent,
        ResizeEvent 入口随堆叠几何分配重跑宽度分档（见「宽度分档自适应」
        节注；views 页根子类同型）。s_kbd 先清零再建：创建期任何重入事件
        经分档入口读到的是零值态而非上一页残留。 */
-    memset(&s_kbd, 0, sizeof(s_kbd));
+    XMemset(&s_kbd, 0, sizeof(s_kbd));
     page = (XWidget*)XMemory_malloc(sizeof(KbdPageRootWidget),
                                     XCLASS_DEFAULT_MEMORY_TYPE);
     if (!page) return NULL;

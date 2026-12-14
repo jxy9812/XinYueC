@@ -17,6 +17,7 @@
 #include "XGeometry.h"
 #if XPLATFORMINTEGRATION_ON
 #include "XPlatformGraphics.h"
+#include "XGpuRenderBackend.h" /* GPU 按需启用：软件光栅下不建平台 GL 表面。 */
 #endif
 
 #if XWINDOW_ON && XSCREEN_ON && XSURFACEFORMAT_ON
@@ -85,6 +86,13 @@ static void* xoffscr_createPlatform(const XOffscreenSurface* self)
 {
     if (!self) return NULL;
 #if XPLATFORMINTEGRATION_ON
+#if XGUI_ON && XGPU_ON
+    /* [gate2 2026-12-11] 同上（XPlatformIntegration_createPlatformOffscreen
+       Surface）：软件光栅下不初始化平台 GL 驱动。调用方
+       XOffscreenSurface_createSurface 的「逻辑有效」语义不变——平台申请
+       失败本就把 isValid 记 true（无 GL/无显示的裁剪环境同路）。 */
+    if (!XGpuRenderBackend_requested()) return NULL;
+#endif
     return (void*)XPlatformOffscreenSurface_create(
         self->m_size.width > 0 ? (uint32_t)self->m_size.width : 1u,
         self->m_size.height > 0 ? (uint32_t)self->m_size.height : 1u);

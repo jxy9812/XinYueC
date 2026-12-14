@@ -24,6 +24,7 @@
  *             并在装配日志里打出来。
  */
 #include "HsfServerIoTurbidity.h"
+#include "XMemory.h"
 
 #include "HsfServerConfig.h"
 #include "HsfServerBus.h"
@@ -235,7 +236,7 @@ XVtable* HsfServerIoTurbidity_class_init(void)
 void HsfServerIoTurbidity_init(HsfServerIoTurbidity* st)
 {
     if (!st) return;
-    memset(st, 0, sizeof(*st));
+    XMemset(st, 0, sizeof(*st));
     XObject_init((XObject*)st);
     XClassGetVtable(st) = HsfServerIoTurbidity_class_init();
     st->m_bus = NULL;
@@ -308,7 +309,7 @@ bool HsfServerIoTurbidity_mount(HsfServerIoTurbidity* st, HsfServerBus* bus,
      *    发帧前总线静默期（站 1=200ms：流量计 49 字节长帧后的恢复期，
      *    ttyS4 实测 §8；站 2 免疫=0）。本站只读不写，无 singleWriteOnly
      *    需求之外的写约束。 */
-    memset(&limits, 0, sizeof(limits));
+    XMemset(&limits, 0, sizeof(limits));
     limits.m_maxReadRegisters = (uint16_t)regCount;
     limits.m_rangeBarrier = true;      /* 一帧不跨通信组边界。 */
     limits.m_singleWriteOnly = true;   /* 本站无写路径；保持与其它站一致。 */

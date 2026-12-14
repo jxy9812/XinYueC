@@ -103,7 +103,7 @@ static void sh_appendLen(const char* text, size_t len)
             return; /* 超 256KB 上限：丢增量。 */
         }
     }
-    memcpy(s_sh.buf + s_sh.bufLen, text, len);
+    XMemcpy(s_sh.buf + s_sh.bufLen, text, len);
     s_sh.bufLen += len;
     s_sh.buf[s_sh.bufLen] = '\0';
     XLabel_setText_2(&s_sh.output, s_sh.buf);
@@ -182,7 +182,7 @@ static void sh_toggleClicked(XObject* sender, XVarList* args)
     (void)args;
     if (!s_sh.shellOn) {
         XConsoleShellIo io;
-        memset(&io, 0, sizeof(io));
+        XMemset(&io, 0, sizeof(io));
         io.write = sh_shellWrite;
         s_sh.shell = XConsoleShell_create(&io);
         if (s_sh.shell) {
@@ -233,7 +233,7 @@ XWidget* demo_page_shell_build(XWidget* parent,
     XScrollArea* pageScroll;
 
     (void)status; (void)user;
-    memset(&s_sh, 0, sizeof(s_sh));
+    XMemset(&s_sh, 0, sizeof(s_sh));
 
     /* [页宿主=scroll] 与 ATV61/测试菜单页同口径：堆叠铺满 scroll，
      * 内容根由 widgetResizable 接管几何。 */

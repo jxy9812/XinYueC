@@ -7,6 +7,7 @@
  * 因此命令执行期间不会为每条命令分配堆内存。
  */
 #include "XConsoleShell_Protected.h"
+#include "XMemory.h"
 
 #if XCONSOLE_SHELL_ON && XCONSOLE_SHELL_COMMAND_ON && XCONSOLE_SHELL_IO_ON && \
     XCONSOLE_SHELL_CAN_ON
@@ -158,7 +159,7 @@ static bool xcc_copy_name(char* destination, size_t capacity,
     if (!source) return true;
     length = XStrlen(source);
     if (length >= capacity) return false;
-    memcpy(destination, source, length + 1u);
+    XMemcpy(destination, source, length + 1u);
     return true;
 }
 
@@ -341,7 +342,7 @@ static int xcc_close(XConsoleShell* shell, XConsoleShellSession* session,
     if (!xcc_authorized(shell, session, &channel,
                         XConsoleShellCanOperation_Close, true)) return xcc_denied(shell);
     XDeviceCan_canClose(slot->fd);
-    memset(slot, 0, sizeof(*slot));
+    XMemset(slot, 0, sizeof(*slot));
     return XConsoleShell_writeUtf8(shell, "can: 关闭: 成功\n")
                ? XConsoleResult_Ok : XConsoleResult_IoError;
 }
@@ -427,7 +428,7 @@ static int xcc_info(XConsoleShell* shell, XConsoleShellSession* session,
         if (result != XConsoleResult_Ok) return result;
     }
     if (!XDeviceCan_getStatus(slot->fd, &status)) {
-        memset(&status, 0, sizeof(status));
+        XMemset(&status, 0, sizeof(status));
         status.m_state = XCanBusState_Unknown;
         status.m_receiveErrorCount = UINT32_MAX;
         status.m_transmitErrorCount = UINT32_MAX;
@@ -775,7 +776,7 @@ void XConsoleShellCan_deinit(XConsoleShell* shell)
     for (i = 0u; i < XCONSOLE_SHELL_CAN_SLOT_CAPACITY; ++i) {
         if (shell->m_canSlots[i].fd != XFD_INVALID)
             XDeviceCan_canClose(shell->m_canSlots[i].fd);
-        memset(&shell->m_canSlots[i], 0, sizeof(shell->m_canSlots[i]));
+        XMemset(&shell->m_canSlots[i], 0, sizeof(shell->m_canSlots[i]));
     }
     shell->m_canAuthorize = NULL;
     shell->m_canAuthorizeUserData = NULL;

@@ -1,5 +1,6 @@
 ﻿#include "XPrintf.h"
 #include "XBalancedBinaryTree.h"
+#include "XMemory.h"
 #include "XContainer.h"
 #include "XStack.h"
 #include <string.h>
@@ -94,7 +95,7 @@ static void TwoChild_erase(XBBTreeNode** this_root, XBBTreeNode* eraseNode, size
 		//与左子树数据交换
 		//XTreeNode_SetDataPtr(eraseNode, XTreeNode_GetDataPtr(preCursor));
 		//XTreeNode_SetDataPtr(preCursor,NULL);
-		memcpy(XTreeNode_GetDataPtr(eraseNode), XTreeNode_GetDataPtr(preCursor), dataSize);
+		XMemcpy(XTreeNode_GetDataPtr(eraseNode), XTreeNode_GetDataPtr(preCursor), dataSize);
 
 		XBBTreeNode* freeNode = preCursor;
 		preCursor = XBTreeNode_GetLChild(preCursor);//左子树的左子树
@@ -116,7 +117,7 @@ static void TwoChild_erase(XBBTreeNode** this_root, XBBTreeNode* eraseNode, size
 		{
 			//char* tempBuffer = XMalloc_System(dataSize); //创建临时缓冲区
 			//memcpy(tempBuffer, XTreeNode_GetDataPtr(eraseNode), dataSize);
-			memcpy(XTreeNode_GetDataPtr(eraseNode), XTreeNode_GetDataPtr(preCursor), dataSize);
+			XMemcpy(XTreeNode_GetDataPtr(eraseNode), XTreeNode_GetDataPtr(preCursor), dataSize);
 			//memcpy(XTreeNode_GetDataPtr(LPreplace), tempBuffer, dataSize);
 			//XFree_System(dataSize);
 		}

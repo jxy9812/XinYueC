@@ -38,6 +38,7 @@
 
 #include "XDialog.h"
 #include "XWidget.h"
+#include "XWidget_Protected.h" /* XWidget_applicationModalWidget（open 不登记应用模态锁）。 */
 #include "XObject.h"
 #include "XObject_Protected.h"
 #include "XEvent.h"
@@ -138,7 +139,7 @@ static XDialogAlignSig g_xdlgSig;
 /** @brief 清空计数（每用例起始调用）。 */
 static void xdlgSigReset(void)
 {
-    memset(&g_xdlgSig, 0, sizeof(g_xdlgSig));
+    XMemset(&g_xdlgSig, 0, sizeof(g_xdlgSig));
 }
 
 static void xdlgAcceptedSlot(XObject* receiver, XVarList* args)
@@ -592,6 +593,100 @@ XQ_TEST(XDialog, windowModalBlockingPredicate)
     XClassDelete((XClass*)d);
     XClassDelete(a);
     XClassDelete(b);
+}
+
+/* ==================== open() 只置 WindowModal（不登记应用模态） ==========
+ * 对标 QDialog::open（qdialog.cpp:509-526）：open 只把 windowModality
+ * 临时改为 WindowModal，不设应用模态；阻断面 = Qt isWindowBlocked 的
+ * WindowModal 口径（父窗链被阻断，异根顶层窗不受影响）。旧实现
+ * XDialog_open 另登记应用模态全局门（旧实现 XDialog.c 的 open 应用模态门）
+ * -> 异根顶层窗一并被堵——本用例断言能杀死该旧行为。 */
+
+XQ_TEST(XDialog, openUsesWindowModalOnly)
+{
+    XWidget* a = XWidget_create(NULL, 0);  /* 父窗 */
+    XWidget* b = XWidget_create(NULL, 0);  /* 异根顶层窗 */
+    XDialog* d = XDialog_create(a, 0);     /* 窗形态对话框（父=a） */
+    int i;
+    XQ_REQUIRE(a != NULL && b != NULL && d != NULL);
+
+    XDialog_open(d);
+    for (i = 0; i < 4; ++i)
+        (void)XCoreApplication_processEvents(XEventLoop_AllEvents);
+
+    /* qdialog.cpp:513-518：open 的临时窗口模态。 */
+    XQ_EQ_I64((long long)XWidget_windowModality((XWidget*)d),
+              (long long)XWindowModality_WindowModal);
+    /* 旧行为：XDialog_open 登记应用模态全局门 -> 此断言为 d。 */
+    XQ_CHECK(XWidget_applicationModalWidget() == NULL);
+    /* WindowModal 父窗链口径：父窗被阻断、模态窗自身豁免。 */
+    XQ_CHECK(XWidget_modalityBlockingTopFor(a) == (XWidget*)d);
+    XQ_CHECK(XWidget_modalityBlockingTopFor((XWidget*)d) == NULL);
+    /* 异根顶层窗不被阻断（旧应用模态门会返回 d）。 */
+    XQ_CHECK(XWidget_modalityBlockingTopFor(b) == NULL);
+
+    /* done 收口恢复 open 前的窗口模态（qdialog.cpp:458-471），且不残留
+     * 应用模态登记。 */
+    XDialog_done(d, (int)XDialogCode_Rejected);
+    XQ_CHECK(XWidget_applicationModalWidget() == NULL);
+    XQ_EQ_I64((long long)XWidget_windowModality((XWidget*)d),
+              (long long)XWindowModality_NonModal);
+    XQ_CHECK(XWidget_modalityBlockingTopFor(a) == NULL);
+
+    XClassDelete((XClass*)d);
+    XClassDelete((XClass*)a);
+    XClassDelete((XClass*)b);
+}
+
+/* ==================== setModal(true)+open 不登记应用模态全局门 ==========
+ * 对标 QDialog::open（qdialog.cpp:509-526）+ qwidget.cpp:11438-11452：
+ * setModal(true) 置 WA_ShowModal（窗口模态同步为 ApplicationModal），open()
+ * 临时改 WindowModal，show 期间只按 WindowModal 阻断父窗链，不登记应用
+ * 模态全局门；done 恢复原 modality（ApplicationModal）。旧实现 showEvent
+ * 读 m_modal -> setModal(true)+open 期间异根顶层窗被全局门误堵——本用例
+ * 的 activeModalWidget==NULL 与异根窗不被阻断两条断言能杀死该旧行为。 */
+
+XQ_TEST(XDialog, setModalThenOpenNoAppModalGate)
+{
+    XWidget* a = XWidget_create(NULL, 0);  /* 父窗 */
+    XWidget* b = XWidget_create(NULL, 0);  /* 异根顶层窗 */
+    XDialog* d = XDialog_create(a, 0);     /* 窗形态对话框（父=a） */
+    int i;
+    XQ_REQUIRE(a != NULL && b != NULL && d != NULL);
+
+    /* setModal(true)：m_modal=1、窗口模态=ApplicationModal；隐藏态不登记门。 */
+    XDialog_setModal(d, true);
+    XQ_EQ_I64((long long)XWidget_windowModality((XWidget*)d),
+              (long long)XWindowModality_ApplicationModal);
+    XQ_CHECK(XWidget_applicationModalWidget() == NULL);
+
+    /* open()：临时改 WindowModal（qdialog.cpp:513-518），show 期间门按
+     * 真 modality 决定。 */
+    XDialog_open(d);
+    for (i = 0; i < 4; ++i)
+        (void)XCoreApplication_processEvents(XEventLoop_AllEvents);
+
+    XQ_EQ_I64((long long)XWidget_windowModality((XWidget*)d),
+              (long long)XWindowModality_WindowModal);
+    /* 旧 showEvent 读 m_modal -> 此处登记全局门=d；本断言杀之。 */
+    XQ_CHECK(XWidget_applicationModalWidget() == NULL);
+    /* WindowModal 父窗链口径：父窗被阻断、模态窗自身豁免。 */
+    XQ_CHECK(XWidget_modalityBlockingTopFor(a) == (XWidget*)d);
+    XQ_CHECK(XWidget_modalityBlockingTopFor((XWidget*)d) == NULL);
+    /* 旧全局门下异根顶层窗 b 被 d 阻断 -> 本断言杀之。 */
+    XQ_CHECK(XWidget_modalityBlockingTopFor(b) == NULL);
+
+    /* done 恢复 open 前原 modality（ApplicationModal），不残留全局门。 */
+    XDialog_done(d, (int)XDialogCode_Rejected);
+    XQ_CHECK(XWidget_applicationModalWidget() == NULL);
+    XQ_EQ_I64((long long)XWidget_windowModality((XWidget*)d),
+              (long long)XWindowModality_ApplicationModal);
+    XQ_CHECK(XWidget_modalityBlockingTopFor(a) == NULL);
+    XQ_CHECK(XWidget_modalityBlockingTopFor(b) == NULL);
+
+    XClassDelete((XClass*)d);
+    XClassDelete((XClass*)a);
+    XClassDelete((XClass*)b);
 }
 
 #endif /* XGUI_ON && XWIDGET_ON && XDIALOG_ON */

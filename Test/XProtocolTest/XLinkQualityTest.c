@@ -22,6 +22,7 @@
 #include "XLinkClient.h"
 #include "XLinkFileServer.h"
 #include "XLinkFileClient.h"
+#include "XRingBuffer.h"   /* 读环「引擎批/帧边界」压力用例（2026-12-13） */
 #include "XFile.h"
 #include "XDir.h"
 #include "XDeviceFile.h"
@@ -30,12 +31,15 @@
 #include "XTcpSocket.h"
 #include "XCoreApplication.h"
 #include "XMemory.h"
+#include "XIODevice_Protected.h"   /* XIODevice_bytesAvailable（诊断采样） */
+#include "XDeviceNetwork.h"         /* XDeviceNetwork_getWritePending（诊断采样） */
 #include "XDateTime.h"
 #include "XThread.h"
 #include "XSystem.h"   /* 计时精度回归锁：XSystem_timerPrecision */
 #include "XPrintf.h"
 #include <string.h>
 #include <stdio.h>
+#include <stdlib.h>   /* setenv/unsetenv/getenv（短写故障注入开关，POSIX）/ _putenv_s（Windows） */
 #if defined(_WIN32)
 #include <windows.h>   /* QueryPerformanceCounter：仅基准统计用 */
 #endif
@@ -172,7 +176,7 @@ static void xlink_q_server_churn_round(int* pass)
         int drain;
         for (drain = 0;
              drain < 5
-             && XTcpSocket_waitForBytesWritten_base((XAbstractSocket*)sock,
+             && XTcpSocket_waitForBytesWritten_base((XIODevice*)sock,
                                                     100);
              drain++) {}
         XClassDelete((XClass*)sock);
@@ -448,7 +452,7 @@ static void xlink_qtest_performance(void)
             uint32_t t0;
             uint32_t t1;
             int i;
-            memset(payload, 0xAB, sizeof(payload));
+            XMemset(payload, 0xAB, sizeof(payload));
             g_benchRecvCount = 0;
             g_benchChecksum = 0;
 
@@ -500,7 +504,7 @@ static void xlink_qtest_performance(void)
             int sent = 0;
             XLINK_QCHECK(payload != NULL, "大载荷缓冲申请成功");
             if (payload && xlink_q_benchSetup(&a2, &b2, &srv2, &cli2)) {
-                memset(payload, 0xCD, 4096);
+                XMemset(payload, 0xCD, 4096);
                 XLinkSession_setDispatchCallback(cli2, xlink_q_benchDispatch, NULL);
                 g_benchRecvCount = 0;
                 g_benchChecksum = 0;
@@ -556,7 +560,7 @@ static void xlink_qtest_performance(void)
             {
                 int i;
                 uint8_t payload[64];
-                memset(payload, 0x5A, sizeof(payload));
+                XMemset(payload, 0x5A, sizeof(payload));
                 for (i = 0; i < 500; i++) {
                     XLinkSession_sendPublish(srv, XLINK_TOPIC_USER_BASE + 3,
                                              payload, sizeof(payload));
@@ -605,7 +609,7 @@ static void xlink_qtest_throughput(void)
         int i;
         uint32_t acc = 0; /* 防止编译器把循环优化掉 */
 
-        memset(&h, 0, sizeof(h)); /* dataType/保留位必须确定 */
+        XMemset(&h, 0, sizeof(h)); /* dataType/保留位必须确定 */
         h.m_payloadLen = 16;
         h.m_msgClass = XLinkMsgClass_Publish;
         h.m_msgCode = 1;
@@ -657,7 +661,7 @@ static void xlink_qtest_throughput(void)
                 double t0u;
                 double t1u;
                 int sent = 0;
-                memset(payload, 0x33, len);
+                XMemset(payload, 0x33, len);
                 XLinkSession_setDispatchCallback(cli, xlink_q_benchDispatch, NULL);
                 g_benchRecvCount = 0;
                 g_benchChecksum = 0;
@@ -769,7 +773,7 @@ static void xlink_qtest_boundary(void)
                 int before;
                 int i;
                 bool sentOk;
-                memset(big, 0x7E, XLINK_MAX_PAYLOAD);
+                XMemset(big, 0x7E, XLINK_MAX_PAYLOAD);
                 XLinkSession_setDispatchCallback(cli, xlink_q_advDispatch, NULL);
                 before = g_advRecvCount;
                 sentOk = XLinkSession_sendPublish(srv,
@@ -938,6 +942,115 @@ static void xlink_qtest_boundary(void)
 }
 
 /* ========================================================================== */
+/*      四·补、读环「引擎批 / 帧边界」压力（2026-12-13 根修回归锁）            */
+/* ========================================================================== */
+
+/**
+ * @brief 引擎 8192 批 + 协议帧 4120 的读环压力：逐字节保序、不丢不重。
+ * @details 锁的是读环层的交接（**不是** socket 短写余量路径，后者由 5.5 的
+ *          SO_SNDBUF 用例确定性覆盖）：
+ *          ① 平台读批（8192）与 XLink DATA 帧（16 帧头 + 8 偏移 + 4096 块
+ *             = 4120）非整倍数 —— 每两帧跨一次批边界，余 48 字节
+ *             （2×4120 − 8192 = 48）；用例按真实节拍「写一批 → 按 4120
+ *             帧读空 → 再写下一批」，覆盖 chunk（4096）边界与该错位边界；
+ *          ② 读环扩容失败的「部分写入」必须被 XRingBuffer_reserve 预扩容
+ *             挡在写入之前（否则余字节会在 ContinueRead 时被平台缓冲覆写
+ *             丢弃）。
+ */
+static void xlink_qtest_ring_boundary(void)
+{
+    XLINK_QSECTION("四·补、引擎批/帧边界读环压力");
+
+    /* --- (a) 精确 48 字节缝：8240 = 8192 + 48（两帧跨一批） --- */
+    {
+        enum { BATCH = 8192, FRAME = 4120, SEAM = 8240 };
+        XRingBuffer* rb = XRingBuffer_create(4096);
+        uint8_t* src = (uint8_t*)XMalloc_System(SEAM);
+        uint8_t* out = (uint8_t*)XMalloc_System(FRAME);
+        uint8_t* peeked = (uint8_t*)XMalloc_System(BATCH);
+        bool ok = rb && src && out && peeked;
+        if (ok) {
+            size_t i;
+            for (i = 0; i < SEAM; ++i)
+                src[i] = (uint8_t)((i * 7u) ^ (i >> 3));
+            ok = XRingBuffer_reserve(rb, BATCH) >= BATCH
+                 && XRingBuffer_write(rb, src, BATCH) == BATCH;
+            /* [2026-12-13 跨 chunk peek 根修锁] 8192 批跨两个 4096 chunk；
+             * peek 只读不改游标，必须仍然返回**完整且不重复**的源字节。
+             * 旧实现不推进临时 chunk 游标 ⇒ 这里会反复复制首块。 */
+            if (ok)
+                ok = XRingBuffer_peek(rb, peeked, BATCH) == BATCH
+                     && XMemcmp(peeked, src, BATCH) == 0
+                     && XRingBuffer_available(rb) == BATCH;
+            /* 读第一帧 4120：留 48 字节给第二批（它必须接在帧尾之后） */
+            if (ok)
+                ok = XRingBuffer_read(rb, out, FRAME) == FRAME
+                     && XMemcmp(out, src, FRAME) == 0;
+            if (ok)
+                ok = XRingBuffer_reserve(rb, SEAM - BATCH) >= (SEAM - BATCH)
+                     && XRingBuffer_write(rb, src + BATCH, SEAM - BATCH)
+                            == (SEAM - BATCH);
+            if (ok)
+                ok = XRingBuffer_read(rb, out, FRAME) == FRAME
+                     && XMemcmp(out, src + FRAME, FRAME) == 0;
+            if (ok)
+                ok = XRingBuffer_available(rb) == 0;
+        }
+        XLINK_QCHECK(ok, "读环 48 字节缝：8240=8192+48 两帧跨批逐字节保序");
+        if (rb) XClassDelete((XClass*)rb);
+        if (src) XFree_System(src);
+        if (out) XFree_System(out);
+        if (peeked) XFree_System(peeked);
+    }
+
+    /* --- (b) 1MB 长跑：8192 批 ⇄ 4120 帧交替读写，整段逐字节对账 --- */
+    {
+        enum { BATCH = 8192, FRAME = 4120, TOTAL = 1024 * 1024 };
+        XRingBuffer* rb = XRingBuffer_create(4096);
+        uint8_t* src = (uint8_t*)XMalloc_System(TOTAL);
+        uint8_t* out = (uint8_t*)XMalloc_System(FRAME);
+        bool ok = rb && src && out;
+        if (ok) {
+            size_t i;
+            size_t off = 0;
+            size_t consumed = 0;
+            for (i = 0; i < TOTAL; ++i)
+                src[i] = (uint8_t)((i * 13u) + (i >> 8));
+            while (ok && off < TOTAL) {
+                size_t batch = TOTAL - off;
+                size_t accepted;
+                size_t w;
+                if (batch > BATCH) batch = BATCH;
+                accepted = XRingBuffer_reserve(rb, batch);
+                if (accepted < batch) { ok = false; break; }
+                w = XRingBuffer_write(rb, src + off, batch);
+                if (w != batch) { ok = false; break; }
+                off += batch;
+                /* 按 4120 帧读；末段不足一帧时读剩余（半帧跨批由后续批补齐） */
+                while (ok) {
+                    size_t avail = XRingBuffer_available(rb);
+                    size_t want;
+                    size_t r;
+                    if (avail == 0) break;
+                    want = (avail < FRAME) ? avail : FRAME;
+                    r = XRingBuffer_read(rb, out, want);
+                    if (r != want) { ok = false; break; }
+                    if (XMemcmp(out, src + consumed, r) != 0) { ok = false; break; }
+                    consumed += r;
+                }
+            }
+            if (ok) ok = consumed == TOTAL && XRingBuffer_available(rb) == 0;
+            XLINK_QCHECK(ok, "读环 1MB：8192 批/4120 帧交替逐字节保序（不丢不重）");
+        } else {
+            XLINK_QCHECK(false, "读环 1MB：测试缓冲分配成功");
+        }
+        if (rb) XClassDelete((XClass*)rb);
+        if (src) XFree_System(src);
+        if (out) XFree_System(out);
+    }
+}
+
+/* ========================================================================== */
 /*                        五、文件传输质量（XLINK_FILE_ON）                   */
 /* ========================================================================== */
 
@@ -951,6 +1064,11 @@ static void xlink_qtest_boundary(void)
 #define XLINK_Q_FILE_CHURN_BYTES (16u * 1024u)
 /** @brief 吞吐基准载荷（4MB：取 1~4MB 口径的上限）。 */
 #define XLINK_Q_FILE_BENCH_BYTES (4u * 1024u * 1024u)
+/** @brief 256KB 边界载荷（2026-12-13 大文件停滞的现场量级；+48 只是刻意让
+ *         文件尾不落在 4120 帧/4096 块整边上。注意：4120 帧跨 8192 引擎批
+ *         是**帧尺寸的固有比例**，不随文件尾 +48 改变；确定性的批/帧缝锁在
+ *         xlink_qtest_ring_boundary()，socket 短写余量锁在 5.5 的 SO_SNDBUF 用例。 */
+#define XLINK_Q_FILE_EDGE_BYTES (256u * 1024u + 48u)
 /** @brief 单方向传输等待上限（毫秒）：挂死保护，非性能断言。 */
 #define XLINK_Q_FILE_WAIT_MS 45000u
 /** @brief 客户端握手等待上限（毫秒）。 */
@@ -1009,9 +1127,394 @@ static bool xlink_q_file_writeFile(const char* path, uint32_t size,
     written = XIODevice_write_1((XIODevice*)file, (const char*)buffer,
                                 (int64_t)size);
     XFree_System(buffer);
-    XFile_flush(file);
+    XFileDevice_flush((XFileDevice*)file);
     XClassDelete((XClass*)file);
     return written == (int64_t)size;
+}
+
+/**
+ * @brief 逐字节比较两个文件（大小必须一致）。
+ * @details 2026-12-13 大文件停滞回归的终局判据：传输状态 Done 只说明
+ *          引擎收尾，**字节流是否不丢不重**必须整段对账才算数（短写余量
+ *          丢失/读环错位都可能让「状态 Done」掩盖内容损坏）。
+ */
+static bool xlink_q_file_identical(const char* pathA, const char* pathB,
+                                   uint32_t size)
+{
+    XString* nameA = XString_create_utf8(pathA);
+    XString* nameB = XString_create_utf8(pathB);
+    XFile* fa = NULL;
+    XFile* fb = NULL;
+    uint8_t* bufA = NULL;
+    uint8_t* bufB = NULL;
+    int64_t ra = -1;
+    int64_t rb = -1;
+    bool ok = false;
+
+    if (!nameA || !nameB)
+        goto done;
+    fa = XFile_create_2(nameA);
+    fb = XFile_create_2(nameB);
+    if (!fa || !fb)
+        goto done;
+    if (!XFile_open_2(fa, XIODevice_ReadOnly, 0))
+        goto done;
+    if (!XFile_open_2(fb, XIODevice_ReadOnly, 0))
+        goto done;
+    bufA = (uint8_t*)XMalloc_System(size ? size : 1u);
+    bufB = (uint8_t*)XMalloc_System(size ? size : 1u);
+    if (!bufA || !bufB)
+        goto done;
+    ra = XIODevice_readAll_1((XIODevice*)fa, (char*)bufA, (int64_t)size);
+    rb = XIODevice_readAll_1((XIODevice*)fb, (char*)bufB, (int64_t)size);
+    ok = ra == (int64_t)size && rb == (int64_t)size
+         && XMemcmp(bufA, bufB, (size_t)size) == 0;
+done:
+    if (bufA) XFree_System(bufA);
+    if (bufB) XFree_System(bufB);
+    if (fa) XClassDelete((XClass*)fa);
+    if (fb) XClassDelete((XClass*)fb);
+    if (nameA) XClassDelete((XClass*)nameA);
+    if (nameB) XClassDelete((XClass*)nameB);
+    return ok;
+}
+
+/**
+ * @brief 设置/清除本进程环境变量（跨平台；NULL 值表示清除）。
+ * @details 质量门禁用它开关驱动器的测试用故障注入：
+ *          `XNET_TEST_SEND_CAP=<n>`（短写：SEND 只提交 n 字节，驱动器按
+ *          逻辑长度补发余量）与 `XNET_TEST_DRAIN_FAIL_ONCE`（读侧：下一批
+ *          引擎数据搬运强制 fail-closed 一次，验证断点续搬）。
+ *          两类注入均只在显式设置时生效，产品默认零影响。
+ * @return 设置/清除是否成功。
+ */
+static bool xlink_q_set_env(const char* name, const char* value)
+{
+#if defined(_WIN32)
+    return _putenv_s(name, value ? value : "") == 0;
+#else
+    if (!value)
+        return unsetenv(name) == 0;
+    return setenv(name, value, 1) == 0;
+#endif
+}
+
+/**
+ * @brief 文件传输失败诊断（stderr）：把终局状态/原因/会话统计打到门禁日志。
+ * @details 门禁摘要把 FAIL 行按 stderr 汇总；本条紧贴失败断言之前输出，
+ *          让下一轮能区分「session gone / unexpected offset / sha256 mismatch /
+ *          open timeout」等具体原因，而不是只看到状态 Done 断言红。
+ */
+
+/* [2026-12-13 诊断] 服务端文件传输终局记账：槽位被 xfs_tick 释放后
+ * slotState/slotStatus 归零，失败原因再也看不到。给服务端所有槽位的传输
+ * 引擎挂终局回调，把**最后一次**终局结果留住供 [DIAG] 打印
+ * （成功=1/失败=2），下一轮日志可直接区分 unexpected offset / data gap /
+ * write failed / sha256 / idle timeout。 */
+static int g_qSrvFileOutcome;      /* 0=未终局 1=ok 2=fail */
+static unsigned g_qSrvFileStatus;
+static char g_qSrvFileText[160];
+
+/* [2026-12-13 诊断] 失败时服务端会话可能已被 reset/reap（sessionAt 返 NULL）
+ * ⇒ 事后读不到任何收包证据。等待循环里持续采样「最后一次仍存在的服务端
+ * 会话」统计，供 [DIAG] 在会话消失后仍能回答「服务端到底收到了多少字节、
+ * 何时停止」（区分「服务端没收够」与「服务端收了但没 ACK」）。 */
+static int g_qSrvLastState = -1;
+static unsigned long long g_qSrvLastTx;
+static unsigned long long g_qSrvLastRx;
+static unsigned long long g_qSrvLastErr;
+static bool g_qSrvLastValid;
+
+#if defined(__linux__)
+/* [2026-12-13 诊断] 驱动读/写侧原始状态（只读，定义在
+   Drive/Posix/Device/Network/XDeviceNetwork_posix.c）：定位停摆卡在
+   「在飞未重挂」「完成已落但事件未派发」「已搬进读环但应用没读」「在途背压」
+   哪一层。 */
+extern bool XDeviceNetwork_socketReadPendingDiag(XFd xfd);
+extern size_t XDeviceNetwork_socketReadFinishedDiag(XFd xfd);
+extern uint64_t XDeviceNetwork_socketReadArmTickDiag(XFd xfd);
+extern int64_t XDeviceNetwork_socketReadResultDiag(XFd xfd);
+extern int64_t XDeviceNetwork_socketWriteResultDiag(XFd xfd);
+extern size_t XDeviceNetwork_socketWriteFinishedDiag(XFd xfd);
+extern bool XDeviceNetwork_socketConnectedDiag(XFd xfd);
+/* 内核待读字节（FIONREAD）：公开包装仅在 XDeviceNetwork.c 内部声明，
+ * 驱动符号可直接 extern（诊断段仅 Linux 编译）。 */
+extern bool XDeviceNetwork_socketPendingReadBytes(XFd xfd, size_t* value);
+#endif
+
+/* 服务端/客户端会话最后一次仍存在时的完整套接字状态（会话被 reap 后仍可读）。
+ * 统一由 xlink_q_fmtSockState 格式化成一行，DIAG 直接 %s 输出。 */
+static char g_qSrvLastSockText[320];
+static char g_qCliLastSockText[320];
+/* 客户端采样入口：runTransfer 只拿到 fc，客户端对象在 setup 时记到本静态。 */
+static XLinkClient* g_qSampleCliClient;
+
+/**
+ * @brief 把一侧的会话+套接字状态格式化成一行（DIAG 直接 %s 输出）。
+ * @details 字段口径：
+ *   rp/re  读侧在飞守卫/原始结果（INT64_MIN=PENDING 哨兵）
+ *   rf/fion/ring  最近完成字节数 / 内核待读(FIONREAD) / 应用读环可读
+ *   tow/wp/wr/wf  设备层待写字节 / 在飞(含 stash) / 写原始结果 / 最近完成
+ *   conn  平台连接位
+ *   valid=0 表示该侧会话已不在（字段全 0/-1）。
+ */
+static void xlink_q_fmtSockState(char* out, size_t cap, XIODevice* dev,
+                                 bool have, int state,
+                                 unsigned long long tx,
+                                 unsigned long long rx,
+                                 unsigned long long err)
+{
+    int rp = -1;
+    int wp = -1;
+    int conn = -1;
+    long long rr = 0;
+    long long wr = 0;
+    unsigned long long rf = 0;
+    unsigned long long wf = 0;
+    unsigned long long fion = 0;
+    unsigned long long ring = 0;
+    unsigned long long tow = 0;
+
+    if (!out || cap == 0)
+        return;
+    if (dev && ((XAbstractSocket*)dev)->m_deviceFd != XFD_INVALID) {
+#if defined(__linux__)
+        XFd fd = ((XAbstractSocket*)dev)->m_deviceFd;
+        size_t v = 0;
+        bool w = false;
+        rp = XDeviceNetwork_socketReadPendingDiag(fd) ? 1 : 0;
+        rr = (long long)XDeviceNetwork_socketReadResultDiag(fd);
+        rf = (unsigned long long)XDeviceNetwork_socketReadFinishedDiag(fd);
+        if (XDeviceNetwork_socketPendingReadBytes(fd, &v))
+            fion = (unsigned long long)v;
+        ring = (unsigned long long)XIODevice_bytesAvailable(dev);
+        tow = (unsigned long long)XIODevice_bytesToWrite_base(dev);
+        if (XDeviceNetwork_getWritePending(fd, &w))
+            wp = w ? 1 : 0;
+        wr = (long long)XDeviceNetwork_socketWriteResultDiag(fd);
+        wf = (unsigned long long)XDeviceNetwork_socketWriteFinishedDiag(fd);
+        conn = XDeviceNetwork_socketConnectedDiag(fd) ? 1 : 0;
+#endif
+    }
+    snprintf(out, cap,
+             "valid=%d state=%d tx=%llu rx=%llu err=%llu "
+             "rp=%d rr=%lld rf=%llu fion=%llu ring=%llu tow=%llu "
+             "wp=%d wr=%lld wf=%llu conn=%d",
+             have ? 1 : 0, state, tx, rx, err, rp, rr, rf, fion, ring,
+             tow, wp, wr, wf, conn);
+}
+
+static void xlink_q_sampleSrvSession(XLinkServer* srv)
+{
+    XLinkSession* sess;
+    XLinkSessionStats st;
+    XIODevice* dev;
+    if (!srv)
+        return;
+    sess = XLinkServer_sessionAt(srv, 0);
+    if (!sess)
+        return;
+    XMemset(&st, 0, sizeof(st));
+    if (!XLinkSession_stats(sess, &st))
+        return;
+    g_qSrvLastState = (int)XLinkSession_state(sess);
+    g_qSrvLastTx = (unsigned long long)st.m_bytesSent;
+    g_qSrvLastRx = (unsigned long long)st.m_bytesReceived;
+    g_qSrvLastErr = (unsigned long long)st.m_protocolErrors;
+    g_qSrvLastValid = true;
+    dev = XLinkSession_device(sess);
+    if (dev)
+        xlink_q_fmtSockState(g_qSrvLastSockText, sizeof(g_qSrvLastSockText),
+                             dev, true, g_qSrvLastState, g_qSrvLastTx,
+                             g_qSrvLastRx, g_qSrvLastErr);
+}
+
+static void xlink_q_sampleCliSession(XLinkClient* cli)
+{
+    XLinkSession* sess;
+    XLinkSessionStats st;
+    XIODevice* dev;
+    if (!cli)
+        return;
+    sess = XLinkClient_session(cli);
+    if (!sess)
+        return;
+    XMemset(&st, 0, sizeof(st));
+    if (!XLinkSession_stats(sess, &st))
+        return;
+    dev = XLinkSession_device(sess);
+    if (dev)
+        xlink_q_fmtSockState(g_qCliLastSockText, sizeof(g_qCliLastSockText),
+                             dev, true, (int)XLinkSession_state(sess),
+                             (unsigned long long)st.m_bytesSent,
+                             (unsigned long long)st.m_bytesReceived,
+                             (unsigned long long)st.m_protocolErrors);
+}
+
+
+static void xlink_q_srvFileFinished(void* userData, uint32_t transferId,
+                                    bool ok, uint8_t status, const char* text)
+{
+    size_t n;
+    (void)userData;
+    (void)transferId;
+    g_qSrvFileOutcome = ok ? 1 : 2;
+    g_qSrvFileStatus = (unsigned)status;
+    n = text ? strlen(text) : 0u;
+    if (n >= sizeof(g_qSrvFileText))
+        n = sizeof(g_qSrvFileText) - 1u;
+    if (n)
+        XMemcpy(g_qSrvFileText, text, n);
+    g_qSrvFileText[n] = '\0';
+}
+
+static void xlink_q_file_diag(const char* tag, XLinkServer* srv,
+                              XLinkFileServer* fs, XLinkClient* cli,
+                              XLinkFileClient* fc)
+{
+    XLinkFileTransfer* t = fc ? XLinkFileClient_transfer(fc) : NULL;
+    XLinkSession* sess = cli ? XLinkClient_session(cli) : NULL;
+    XLinkSession* srvSess = srv ? XLinkServer_sessionAt(srv, 0) : NULL;
+    XLinkSessionStats cst;
+    XLinkSessionStats sst;
+    XLinkFileTransfer* srvT = NULL;
+    int srvCount = srv ? XLinkServer_sessionCount(srv) : 0;
+    int i;
+    int64_t cliToWrite = 0;
+    int64_t srvToWrite = 0;
+    bool cliWp = false;
+    bool srvWp = false;
+    XIODevice* srvDev;
+    char desc[1024];
+    char cliSock[320];
+    char srvSock[320];
+    const char* resetReason = XLinkSession_lastResetReason();
+
+    cliSock[0] = '\0';
+    srvSock[0] = '\0';
+
+    XMemset(&cst, 0, sizeof(cst));
+    XMemset(&sst, 0, sizeof(sst));
+    if (sess)
+        (void)XLinkSession_stats(sess, &cst);
+    if (srvSess)
+        (void)XLinkSession_stats(srvSess, &sst);
+    srvDev = srvSess ? XLinkSession_device(srvSess) : NULL;
+    if (cli && cli->m_socket) {
+        cliToWrite = XIODevice_bytesToWrite_base((XIODevice*)cli->m_socket);
+        if (((XAbstractSocket*)cli->m_socket)->m_deviceFd != XFD_INVALID)
+            (void)XDeviceNetwork_getWritePending(
+                ((XAbstractSocket*)cli->m_socket)->m_deviceFd, &cliWp);
+    }
+    if (srvDev) {
+        srvToWrite = XIODevice_bytesToWrite_base(srvDev);
+        if (((XAbstractSocket*)srvDev)->m_deviceFd != XFD_INVALID)
+            (void)XDeviceNetwork_getWritePending(
+                ((XAbstractSocket*)srvDev)->m_deviceFd, &srvWp);
+        xlink_q_fmtSockState(srvSock, sizeof(srvSock), srvDev, true,
+                             srvSess ? (int)XLinkSession_state(srvSess) : -1,
+                             (unsigned long long)sst.m_bytesSent,
+                             (unsigned long long)sst.m_bytesReceived,
+                             (unsigned long long)sst.m_protocolErrors);
+    }
+    if (cli && cli->m_socket) {
+        xlink_q_fmtSockState(cliSock, sizeof(cliSock),
+                             (XIODevice*)cli->m_socket, sess != NULL,
+                             sess ? (int)XLinkSession_state(sess) : -1,
+                             (unsigned long long)cst.m_bytesSent,
+                             (unsigned long long)cst.m_bytesReceived,
+                             (unsigned long long)cst.m_protocolErrors);
+    }
+    if (fs) {
+        for (i = 0; i < (int)XLINK_FILE_MAX_TRANSFERS; ++i) {
+            if (fs->m_slots[i].m_used) {
+                srvT = &fs->m_slots[i].m_transfer;
+                break;
+            }
+        }
+    }
+    fprintf(stderr,
+            "  [DIAG] %s: client{state=%d status=%u text=\"%s\" busy=%d "
+            "off=%llu ack=%llu total=%llu sess=%p tx=%llu rx=%llu err=%llu "
+            "toWrite=%lld wp=%d} "
+            "server{sessions=%d state=%d sess=%p tx=%llu rx=%llu err=%llu "
+            "toWrite=%lld wp=%d slotUsed=%d slotState=%d slotStatus=%u "
+            "slotOff=%llu slotAck=%llu slotTotal=%llu slotText=\"%s\" "
+            "srvLast{valid=%d state=%d tx=%llu rx=%llu err=%llu} "
+            "srvFile{outcome=%d status=%u text=\"%s\"}} "
+            "rd{cli=%s srv=%s lastSrv=%s lastCli=%s reset=\"%s\"}\n",
+            tag,
+            t ? (int)t->m_state : -1,
+            t ? (unsigned)t->m_status : 0u,
+            t ? t->m_statusText : "",
+            fc ? (int)XLinkFileClient_isBusy(fc) : -1,
+            t ? (unsigned long long)t->m_offset : 0ull,
+            t ? (unsigned long long)t->m_ackOffset : 0ull,
+            t ? (unsigned long long)t->m_totalSize : 0ull,
+            (void*)sess,
+            (unsigned long long)cst.m_bytesSent,
+            (unsigned long long)cst.m_bytesReceived,
+            (unsigned long long)cst.m_protocolErrors,
+            (long long)cliToWrite,
+            (int)cliWp,
+            srvCount,
+            srvSess ? (int)XLinkSession_state(srvSess) : -1,
+            (void*)srvSess,
+            (unsigned long long)sst.m_bytesSent,
+            (unsigned long long)sst.m_bytesReceived,
+            (unsigned long long)sst.m_protocolErrors,
+            (long long)srvToWrite,
+            (int)srvWp,
+            fs ? (int)fs->m_slots[0].m_used : -1,
+            srvT ? (int)srvT->m_state : -1,
+            srvT ? (unsigned)srvT->m_status : 0u,
+            srvT ? (unsigned long long)srvT->m_offset : 0ull,
+            srvT ? (unsigned long long)srvT->m_ackOffset : 0ull,
+            srvT ? (unsigned long long)srvT->m_totalSize : 0ull,
+            srvT ? srvT->m_statusText : "",
+            g_qSrvLastValid, g_qSrvLastState, g_qSrvLastTx, g_qSrvLastRx,
+            g_qSrvLastErr,
+            g_qSrvFileOutcome, g_qSrvFileStatus, g_qSrvFileText,
+            cliSock, srvSock, g_qSrvLastSockText, g_qCliLastSockText,
+            resetReason);
+    fflush(stderr);
+    /* 再以动态 FAIL 文案进入门禁摘要：即使门禁只保留 CHECK 行，也能看到
+     * 具体终局原因（session gone / unexpected offset / sha256 mismatch …）。 */
+    snprintf(desc, sizeof(desc),
+             "文件传输失败诊断 %s：client{state=%d status=%u text=\"%s\" "
+             "session=%s off=%llu ack=%llu total=%llu err=%llu toWrite=%lld "
+             "wp=%d} server{sessions=%d state=%d rx=%llu err=%llu toWrite=%lld "
+             "wp=%d slotState=%d slotStatus=%u slotOff=%llu slotText=\"%s\" "
+             "srvLast{valid=%d state=%d tx=%llu rx=%llu err=%llu} "
+             "srvFile{outcome=%d status=%u text=\"%s\"}} "
+             "rd{cli=%s srv=%s lastSrv=%s lastCli=%s reset=\"%s\"}",
+             tag,
+             t ? (int)t->m_state : -1,
+             t ? (unsigned)t->m_status : 0u,
+             t ? t->m_statusText : "",
+             sess ? "alive" : "gone",
+             t ? (unsigned long long)t->m_offset : 0ull,
+             t ? (unsigned long long)t->m_ackOffset : 0ull,
+             t ? (unsigned long long)t->m_totalSize : 0ull,
+             (unsigned long long)cst.m_protocolErrors,
+             (long long)cliToWrite,
+             (int)cliWp,
+             srvCount,
+             srvSess ? (int)XLinkSession_state(srvSess) : -1,
+             (unsigned long long)sst.m_bytesReceived,
+             (unsigned long long)sst.m_protocolErrors,
+             (long long)srvToWrite,
+             (int)srvWp,
+             srvT ? (int)srvT->m_state : -1,
+             srvT ? (unsigned)srvT->m_status : 0u,
+             srvT ? (unsigned long long)srvT->m_offset : 0ull,
+             srvT ? srvT->m_statusText : "",
+             g_qSrvLastValid, g_qSrvLastState, g_qSrvLastTx, g_qSrvLastRx,
+             g_qSrvLastErr,
+             g_qSrvFileOutcome, g_qSrvFileStatus, g_qSrvFileText,
+             cliSock, srvSock, g_qSrvLastSockText, g_qCliLastSockText,
+             resetReason);
+    XLINK_QCHECK(false, desc);
 }
 
 /** @brief 删除测试目录（尽力而为；先恢复可写权限，见 XLinkTest.c 说明）。 */
@@ -1097,6 +1600,25 @@ static bool xlink_q_file_setup(XLinkServer** outSrv, XLinkClient** outCli,
         XLinkFileServer_setMaxFileBytes(fs, 0); /* 沙箱内测试文件不限大小 */
         XLinkServer_setCapability(srv, XLinkCapability_Zlib);
         ok = XLinkFileServer_attach(fs, srv);
+        if (ok) {
+            int slot;
+            /* 服务端终局回调（诊断用）：槽位释放后仍能留住最后一次失败原因。 */
+            g_qSrvFileOutcome = 0;
+            g_qSrvFileStatus = 0;
+            g_qSrvFileText[0] = '\0';
+            g_qSrvLastState = -1;
+            g_qSrvLastTx = 0;
+            g_qSrvLastRx = 0;
+            g_qSrvLastErr = 0;
+            g_qSrvLastValid = false;
+            g_qSrvLastSockText[0] = '\0';
+            g_qCliLastSockText[0] = '\0';
+            g_qSampleCliClient = cli;
+            for (slot = 0; slot < (int)XLINK_FILE_MAX_TRANSFERS; ++slot)
+                (void)XLinkFileTransfer_setCallbacks(
+                    &fs->m_slots[slot].m_transfer, NULL,
+                    xlink_q_srvFileFinished, NULL);
+        }
     }
     if (ok)
         ok = XLinkServer_listen(srv, "127.0.0.1", 0);
@@ -1142,10 +1664,14 @@ static XLinkFileTransferState xlink_q_file_runTransfer(XLinkServer* srv,
     while (XLinkFileClient_isBusy(fc) && waited < budgetMs) {
         XCoreApplication_processEvents(XEventLoop_AllEvents);
         XLinkServer_pump(srv, xlink_q_nowMs());
+        xlink_q_sampleSrvSession(srv);
+        xlink_q_sampleCliSession(g_qSampleCliClient);
         XLinkFileClient_pump(fc, xlink_q_nowMs());
         XThread_msleep(2);
         waited += 2;
     }
+    xlink_q_sampleSrvSession(srv);
+    xlink_q_sampleCliSession(g_qSampleCliClient);
     return XLinkFileClient_state(fc);
 }
 
@@ -1173,6 +1699,8 @@ static int xlink_q_file_churnRound(void)
                                         XLINK_Q_FILE_DIR "/dl.bin", 1, NULL)
                && xlink_q_file_runTransfer(srv, fc, XLINK_Q_FILE_WAIT_MS)
                       == XLinkFileTransferState_Done;
+    if (!pass)
+        xlink_q_file_diag("churn round", srv, fs, cli, fc);
     xlink_q_file_teardown(srv, cli, fs, fc);
     return pass ? 1 : 0;
 }
@@ -1270,6 +1798,8 @@ static void xlink_qtest_file(void)
             state = xlink_q_file_runTransfer(srv, fc, XLINK_Q_FILE_WAIT_MS);
         XLINK_QCHECK(state == XLinkFileTransferState_Done,
                      "4MB 上传完成（状态 Done）");
+        if (state != XLinkFileTransferState_Done)
+            xlink_q_file_diag("4MB upload", srv, fs, cli, fc);
         state = XLinkFileTransferState_Failed;
         if (XLinkFileClient_download(fc, "bench_up.bin",
                                      XLINK_Q_FILE_DIR "/bench_dl.bin", 1, NULL))
@@ -1277,6 +1807,8 @@ static void xlink_qtest_file(void)
         t1u = xlink_q_nowUs();
         XLINK_QCHECK(state == XLinkFileTransferState_Done,
                      "4MB 下载完成（状态 Done）");
+        if (state != XLinkFileTransferState_Done)
+            xlink_q_file_diag("4MB download", srv, fs, cli, fc);
 
         ms = (t1u > t0u ? (t1u - t0u) : 1.0) / 1000.0;
         mbps = (2.0 * (double)XLINK_Q_FILE_BENCH_BYTES * 8.0 / 1024.0 / 1024.0)
@@ -1286,6 +1818,18 @@ static void xlink_qtest_file(void)
                 ms, mbps, XLINK_Q_FILE_MIN_MBPS);
         XLINK_QCHECK(mbps >= XLINK_Q_FILE_MIN_MBPS,
                      "4MB 上传+下载组合吞吐 >= 1 Mbps（宽松下限，防数量级退化）");
+
+        /* --- 5.2b 4MB 内容对账（2026-12-13 停滞根修回归的终局判据） ---
+           「状态 Done」只代表引擎收尾；短写余量丢失/读环错位会让收尾看似
+           正常而内容少字节。上传落盘与下载落盘都要与源文件整段逐字节对账。 */
+        XLINK_QCHECK(xlink_q_file_identical(XLINK_Q_FILE_DIR "/bench.bin",
+                                            XLINK_Q_FILE_DIR "/bench_up.bin",
+                                            XLINK_Q_FILE_BENCH_BYTES),
+                     "4MB 上传后逐字节一致（短写余量未丢）");
+        XLINK_QCHECK(xlink_q_file_identical(XLINK_Q_FILE_DIR "/bench.bin",
+                                            XLINK_Q_FILE_DIR "/bench_dl.bin",
+                                            XLINK_Q_FILE_BENCH_BYTES),
+                     "4MB 下载后逐字节一致（8192 批/4120 帧边界无丢字节）");
 
         /* --- 5.3 会话统计冒烟：传输完成后字节数/帧数落在合理区间 ---
            区间推演（P=4MB，C=协商块大小帧数 ceil(P/chunk)，默认 4096 块
@@ -1304,7 +1848,7 @@ static void xlink_qtest_file(void)
             XLinkSessionStats st;
             bool statsOk;
 
-            memset(&st, 0, sizeof(st));
+            XMemset(&st, 0, sizeof(st));
             XLINK_QCHECK(sess != NULL, "统计冒烟：客户端会话可访问");
             statsOk = (sess != NULL) && XLinkSession_stats(sess, &st);
             XLINK_QCHECK(statsOk, "统计冒烟：XLinkSession_stats 读取成功");
@@ -1333,6 +1877,407 @@ static void xlink_qtest_file(void)
                          "统计冒烟：接收帧数 <= 2×数据块帧数+余量");
             XLINK_QCHECK(st.m_protocolErrors == 0,
                          "统计冒烟：全程无协议违例");
+        }
+
+        /* --- 5.4 256KB 边界（现场 demo 量级） ---
+           量级对齐 XLinkDemo 的 256KB 用例（原症状：status=8 session gone）；
+           传输方向 + 内容逐字节对账都锁。批/帧错位的确定性覆盖在四·补
+           （ring 层）与 5.5（socket 短写层），本条只锁现场量级端到端。 */
+        {
+            bool edgeSrc = xlink_q_file_writeFile(
+                XLINK_Q_FILE_DIR "/edge.bin", XLINK_Q_FILE_EDGE_BYTES, 0xC3);
+            XLinkFileTransferState edgeState = XLinkFileTransferState_Failed;
+            uint32_t settle = 0;
+
+            /* Done 与 busy 清零之间有一拍差：先泵到引擎空闲再发起下一笔
+               （口径同 XLinkTest.c 的 settle 段）。 */
+            while (XLinkFileClient_isBusy(fc) && settle < 2000u) {
+                XCoreApplication_processEvents(XEventLoop_AllEvents);
+                XLinkServer_pump(srv, xlink_q_nowMs());
+                XLinkFileClient_pump(fc, xlink_q_nowMs());
+                XThread_msleep(2);
+                settle += 2;
+            }
+
+            XLINK_QCHECK(edgeSrc, "256KB(+48) 边界源文件准备成功");
+            if (edgeSrc
+                && XLinkFileClient_upload(fc, XLINK_Q_FILE_DIR "/edge.bin",
+                                          "edge_up.bin", 1, NULL))
+                edgeState = xlink_q_file_runTransfer(srv, fc,
+                                                    XLINK_Q_FILE_WAIT_MS);
+            XLINK_QCHECK(edgeState == XLinkFileTransferState_Done,
+                         "256KB(+48) 上传完成（状态 Done）");
+            if (edgeState != XLinkFileTransferState_Done)
+                xlink_q_file_diag("256KB upload", srv, fs, cli, fc);
+            XLINK_QCHECK(edgeSrc
+                         && xlink_q_file_identical(
+                                XLINK_Q_FILE_DIR "/edge.bin",
+                                XLINK_Q_FILE_DIR "/edge_up.bin",
+                                XLINK_Q_FILE_EDGE_BYTES),
+                         "256KB(+48) 上传后逐字节一致（无短写余量丢失）");
+
+            edgeState = XLinkFileTransferState_Failed;
+            if (edgeSrc
+                && XLinkFileClient_download(fc, "edge_up.bin",
+                                            XLINK_Q_FILE_DIR "/edge_dl.bin",
+                                            1, NULL))
+                edgeState = xlink_q_file_runTransfer(srv, fc,
+                                                    XLINK_Q_FILE_WAIT_MS);
+            XLINK_QCHECK(edgeState == XLinkFileTransferState_Done,
+                         "256KB(+48) 下载完成（状态 Done）");
+            if (edgeState != XLinkFileTransferState_Done)
+                xlink_q_file_diag("256KB download", srv, fs, cli, fc);
+            XLINK_QCHECK(edgeSrc
+                         && xlink_q_file_identical(
+                                XLINK_Q_FILE_DIR "/edge.bin",
+                                XLINK_Q_FILE_DIR "/edge_dl.bin",
+                                XLINK_Q_FILE_EDGE_BYTES),
+                         "256KB(+48) 下载后逐字节一致（批/帧边界无丢字节）");
+        }
+
+        /* --- 5.5 确定性短写回归（驱动器故障注入：SEND 只完成 2048 < 8192） ---
+           4MB/5.4 的短写是否发生取决于内核发送缓冲被填满的时序；本段打开
+           驱动器测试钩子 `XNET_TEST_SEND_CAP=2048`（仅截 TCP 异步 SEND 的
+           提交长度，bufferSize 仍记逻辑长度），使每笔 8192 staging SEND
+           **确定性**只完成 2048 ⇒ 必然走「短写余量 → stash → 优先续发」。
+           旧实现（finishedBytes 被覆写后 sent<total 恒不成立）会每笔丢
+           6144B ⇒ 下列逐字节对账必红；新实现必须逐字节一致。
+           （该钩子只在显式设置环境变量时生效，产品默认零影响。） */
+        {
+            bool capSet = xlink_q_set_env("XNET_TEST_SEND_CAP", "2048");
+            XLinkFileTransferState shortState = XLinkFileTransferState_Failed;
+            uint32_t settle2 = 0;
+            bool shortSrc;
+
+            XLINK_QCHECK(capSet, "短写回归：XNET_TEST_SEND_CAP=2048 已注入");
+
+            /* 等 5.4 的下载引擎真正空闲（Done 与 busy 清零有一拍差）。 */
+            while (XLinkFileClient_isBusy(fc) && settle2 < 2000u) {
+                XCoreApplication_processEvents(XEventLoop_AllEvents);
+                XLinkServer_pump(srv, xlink_q_nowMs());
+                XLinkFileClient_pump(fc, xlink_q_nowMs());
+                XThread_msleep(2);
+                settle2 += 2;
+            }
+
+            shortSrc = xlink_q_file_writeFile(XLINK_Q_FILE_DIR "/short.bin",
+                                              XLINK_Q_FILE_EDGE_BYTES, 0xE7);
+            XLINK_QCHECK(shortSrc, "短写回归源文件准备成功（256KB+48）");
+            if (shortSrc
+                && XLinkFileClient_upload(fc, XLINK_Q_FILE_DIR "/short.bin",
+                                          "short_up.bin", 1, NULL))
+                shortState = xlink_q_file_runTransfer(srv, fc,
+                                                     XLINK_Q_FILE_WAIT_MS);
+            XLINK_QCHECK(shortState == XLinkFileTransferState_Done,
+                         "短写回归：上传完成（部分 SEND 被 stash 补齐）");
+            if (shortState != XLinkFileTransferState_Done)
+                xlink_q_file_diag("short-write upload", srv, fs, cli, fc);
+            XLINK_QCHECK(shortSrc
+                         && xlink_q_file_identical(
+                                XLINK_Q_FILE_DIR "/short.bin",
+                                XLINK_Q_FILE_DIR "/short_up.bin",
+                                XLINK_Q_FILE_EDGE_BYTES),
+                         "短写回归：上传逐字节一致（短写余量未丢）");
+
+            shortState = XLinkFileTransferState_Failed;
+            if (shortSrc
+                && XLinkFileClient_download(fc, "short_up.bin",
+                                            XLINK_Q_FILE_DIR "/short_dl.bin",
+                                            1, NULL))
+                shortState = xlink_q_file_runTransfer(srv, fc,
+                                                     XLINK_Q_FILE_WAIT_MS);
+            XLINK_QCHECK(shortState == XLinkFileTransferState_Done,
+                         "短写回归：下载完成（部分 SEND 被 stash 补齐）");
+            if (shortState != XLinkFileTransferState_Done)
+                xlink_q_file_diag("short-write download", srv, fs, cli, fc);
+            XLINK_QCHECK(shortSrc
+                         && xlink_q_file_identical(
+                                XLINK_Q_FILE_DIR "/short.bin",
+                                XLINK_Q_FILE_DIR "/short_dl.bin",
+                                XLINK_Q_FILE_EDGE_BYTES),
+                         "短写回归：下载逐字节一致（短写余量未丢）");
+
+            /* 门禁结束必须清除注入：同一进程后续用例/其它门禁不得继承。 */
+            (void)xlink_q_set_env("XNET_TEST_SEND_CAP", NULL);
+            XLINK_QCHECK(getenv("XNET_TEST_SEND_CAP") == NULL,
+                         "短写回归：故障注入已清除");
+        }
+
+        /* --- 5.6 确定性读侧「批次未搬完」回归 ---
+           `XNET_TEST_DRAIN_FAIL_ONCE` 让下一批引擎数据搬运 fail-closed 一次
+           （不写读环、保留平台批次、禁止 ContinueRead），验证：
+           ① 断点/待搬状态不丢字节（bytesAvailable 扣前缀、批次身份）；
+           ② 事件层 readyRead 自愈：应用读路径重试 drain 后从断点续搬；
+           ③ 清掉注入后整条链路逐字节一致。旧实现（部分写即 ContinueRead）
+           会在这里丢掉平台缓冲里的整批/余量，对账必红。 */
+        {
+            bool drainInjected = xlink_q_set_env("XNET_TEST_DRAIN_FAIL_ONCE",
+                                                 "1");
+            XLinkFileTransferState drainState = XLinkFileTransferState_Failed;
+            uint32_t settle3 = 0;
+            bool drainSrc;
+
+            XLINK_QCHECK(drainInjected,
+                         "读侧回归：XNET_TEST_DRAIN_FAIL_ONCE=1 已注入");
+
+            while (XLinkFileClient_isBusy(fc) && settle3 < 2000u) {
+                XCoreApplication_processEvents(XEventLoop_AllEvents);
+                XLinkServer_pump(srv, xlink_q_nowMs());
+                XLinkFileClient_pump(fc, xlink_q_nowMs());
+                XThread_msleep(2);
+                settle3 += 2;
+            }
+
+            drainSrc = xlink_q_file_writeFile(XLINK_Q_FILE_DIR "/drain.bin",
+                                              XLINK_Q_FILE_EDGE_BYTES, 0x9B);
+            XLINK_QCHECK(drainSrc, "读侧回归源文件准备成功（256KB+48）");
+            if (drainSrc
+                && XLinkFileClient_upload(fc, XLINK_Q_FILE_DIR "/drain.bin",
+                                          "drain_up.bin", 1, NULL))
+                drainState = xlink_q_file_runTransfer(srv, fc,
+                                                     XLINK_Q_FILE_WAIT_MS);
+            XLINK_QCHECK(drainState == XLinkFileTransferState_Done,
+                         "读侧回归：上传完成（失败批次续搬后收尾）");
+            if (drainState != XLinkFileTransferState_Done)
+                xlink_q_file_diag("drain-fail upload", srv, fs, cli, fc);
+            XLINK_QCHECK(drainSrc
+                         && xlink_q_file_identical(
+                                XLINK_Q_FILE_DIR "/drain.bin",
+                                XLINK_Q_FILE_DIR "/drain_up.bin",
+                                XLINK_Q_FILE_EDGE_BYTES),
+                         "读侧回归：上传逐字节一致（平台批次未丢）");
+
+            drainState = XLinkFileTransferState_Failed;
+            if (drainSrc
+                && XLinkFileClient_download(fc, "drain_up.bin",
+                                            XLINK_Q_FILE_DIR "/drain_dl.bin",
+                                            1, NULL))
+                drainState = xlink_q_file_runTransfer(srv, fc,
+                                                     XLINK_Q_FILE_WAIT_MS);
+            XLINK_QCHECK(drainState == XLinkFileTransferState_Done,
+                         "读侧回归：下载完成（失败批次续搬后收尾）");
+            if (drainState != XLinkFileTransferState_Done)
+                xlink_q_file_diag("drain-fail download", srv, fs, cli, fc);
+            XLINK_QCHECK(drainSrc
+                         && xlink_q_file_identical(
+                                XLINK_Q_FILE_DIR "/drain.bin",
+                                XLINK_Q_FILE_DIR "/drain_dl.bin",
+                                XLINK_Q_FILE_EDGE_BYTES),
+                         "读侧回归：下载逐字节一致（平台批次未丢）");
+
+            /* 注入应已被第一次搬运消费；无论是否命中都在收尾清除。 */
+            XLINK_QCHECK(getenv("XNET_TEST_DRAIN_FAIL_ONCE") == NULL,
+                         "读侧回归：故障注入已被消费（批次未搬完路径已命中）");
+            (void)xlink_q_set_env("XNET_TEST_DRAIN_FAIL_ONCE", NULL);
+        }
+
+        /* --- 5.7 确定性「读完成事件被调度层丢弃」回归 ---
+           `XNET_TEST_RECV_LOST_ONCE` 在驱动侧模拟：RECV 提交被 io_uring 短提交
+           回滚（io_uring_enter 未接纳）——startAsyncRead 已置 readPending，
+           但完成永远不会来，读上下文停在 PENDING 哨兵、finishedBytes=0。旧实现此后所有 ContinueRead 都被在飞闸挡回 ⇒
+           读链永久停摆（门禁实测 rx 停在最初几帧、tx 全受理、protoErr=0、
+           session 仍活）。新实现必须在下一次 ContinueRead 识别陈旧守卫并
+           重挂读；本段用完整传输逐字节对账锁住该自愈。 */
+        {
+            bool eagainInjected = xlink_q_set_env(
+                "XNET_TEST_RECV_LOST_ONCE", "1");
+            XLinkFileTransferState egState = XLinkFileTransferState_Failed;
+            uint32_t settle4 = 0;
+            bool egSrc;
+
+            XLINK_QCHECK(eagainInjected,
+                         "读提交丢失回归：XNET_TEST_RECV_LOST_ONCE=1 已注入");
+
+            while (XLinkFileClient_isBusy(fc) && settle4 < 2000u) {
+                XCoreApplication_processEvents(XEventLoop_AllEvents);
+                XLinkServer_pump(srv, xlink_q_nowMs());
+                XLinkFileClient_pump(fc, xlink_q_nowMs());
+                XThread_msleep(2);
+                settle4 += 2;
+            }
+
+            egSrc = xlink_q_file_writeFile(XLINK_Q_FILE_DIR "/egain.bin",
+                                           XLINK_Q_FILE_EDGE_BYTES, 0xA5);
+            XLINK_QCHECK(egSrc, "读提交丢失回归源文件准备成功（256KB+48）");
+            if (egSrc
+                && XLinkFileClient_upload(fc, XLINK_Q_FILE_DIR "/egain.bin",
+                                          "egain_up.bin", 1, NULL))
+                egState = xlink_q_file_runTransfer(srv, fc,
+                                                  XLINK_Q_FILE_WAIT_MS);
+            XLINK_QCHECK(egState == XLinkFileTransferState_Done,
+                         "读提交丢失回归：上传完成（提交丢失看门狗自愈后收尾）");
+            if (egState != XLinkFileTransferState_Done)
+                xlink_q_file_diag("recv-eagain upload", srv, fs, cli, fc);
+            XLINK_QCHECK(egSrc
+                         && xlink_q_file_identical(
+                                XLINK_Q_FILE_DIR "/egain.bin",
+                                XLINK_Q_FILE_DIR "/egain_up.bin",
+                                XLINK_Q_FILE_EDGE_BYTES),
+                         "读提交丢失回归：上传逐字节一致（读链未停摆）");
+
+            egState = XLinkFileTransferState_Failed;
+            if (egSrc
+                && XLinkFileClient_download(fc, "egain_up.bin",
+                                            XLINK_Q_FILE_DIR "/egain_dl.bin",
+                                            1, NULL))
+                egState = xlink_q_file_runTransfer(srv, fc,
+                                                  XLINK_Q_FILE_WAIT_MS);
+            XLINK_QCHECK(egState == XLinkFileTransferState_Done,
+                         "读提交丢失回归：下载完成（提交丢失看门狗自愈后收尾）");
+            if (egState != XLinkFileTransferState_Done)
+                xlink_q_file_diag("recv-eagain download", srv, fs, cli, fc);
+            XLINK_QCHECK(egSrc
+                         && xlink_q_file_identical(
+                                XLINK_Q_FILE_DIR "/egain.bin",
+                                XLINK_Q_FILE_DIR "/egain_dl.bin",
+                                XLINK_Q_FILE_EDGE_BYTES),
+                         "读提交丢失回归：下载逐字节一致（读链未停摆）");
+
+            XLINK_QCHECK(getenv("XNET_TEST_RECV_LOST_ONCE") == NULL,
+                         "读提交丢失回归：故障注入已被消费（丢弃路径已命中）");
+            (void)xlink_q_set_env("XNET_TEST_RECV_LOST_ONCE", NULL);
+        }
+
+        /* --- 5.8 确定性「读完成事件被调度层丢弃」回归 ---
+           `XNET_TEST_SWALLOW_READ_EVENT_ONCE` 在驱动侧模拟：读完成已落进上下文
+           （result/finishedBytes>0），但设备层没收到事件（调度层 0 字节裁决 /
+           投递失败把条目丢了）。旧实现：在飞守卫永挂 + socketDrainFinish 探到
+           finishedBytes 未清零而置 sticky ⇒ readData 路径的搬运与 ContinueRead
+           全被关掉 ⇒ 读链永久停摆（门禁实测 rx 停在最初几帧、tx 全受理、
+           protoErr=0，随后 session gone）。新实现：sticky 分支仍给驱动一次
+           幂等 ContinueRead（恢复路径可达），驱动侧于停摆阈值后重投读事件；
+           本段用完整传输逐字节对账锁住该自愈（未丢/未重）。 */
+        {
+            bool swallowInjected = xlink_q_set_env(
+                "XNET_TEST_SWALLOW_READ_EVENT_ONCE", "1");
+            XLinkFileTransferState swState = XLinkFileTransferState_Failed;
+            uint32_t settle5 = 0;
+            bool swSrc;
+
+            XLINK_QCHECK(swallowInjected,
+                         "丢弃事件回归：XNET_TEST_SWALLOW_READ_EVENT_ONCE=1 已注入");
+
+            while (XLinkFileClient_isBusy(fc) && settle5 < 2000u) {
+                XCoreApplication_processEvents(XEventLoop_AllEvents);
+                XLinkServer_pump(srv, xlink_q_nowMs());
+                XLinkFileClient_pump(fc, xlink_q_nowMs());
+                XThread_msleep(2);
+                settle5 += 2;
+            }
+
+            swSrc = xlink_q_file_writeFile(XLINK_Q_FILE_DIR "/swallow.bin",
+                                           XLINK_Q_FILE_EDGE_BYTES, 0xB6);
+            XLINK_QCHECK(swSrc, "丢弃事件回归源文件准备成功（256KB+48）");
+            if (swSrc
+                && XLinkFileClient_upload(fc, XLINK_Q_FILE_DIR "/swallow.bin",
+                                          "swallow_up.bin", 1, NULL))
+                swState = xlink_q_file_runTransfer(srv, fc,
+                                                   XLINK_Q_FILE_WAIT_MS);
+            XLINK_QCHECK(swState == XLinkFileTransferState_Done,
+                         "丢弃事件回归：上传完成（事件重投后自愈）");
+            if (swState != XLinkFileTransferState_Done)
+                xlink_q_file_diag("swallow upload", srv, fs, cli, fc);
+            XLINK_QCHECK(swSrc
+                         && xlink_q_file_identical(
+                                XLINK_Q_FILE_DIR "/swallow.bin",
+                                XLINK_Q_FILE_DIR "/swallow_up.bin",
+                                XLINK_Q_FILE_EDGE_BYTES),
+                         "丢弃事件回归：上传逐字节一致（事件重投未丢未重）");
+
+            /* 下载方向再注入一次：上传段的首条读事件可能已把注入消费掉。 */
+            swallowInjected = xlink_q_set_env(
+                "XNET_TEST_SWALLOW_READ_EVENT_ONCE", "1");
+            XLINK_QCHECK(swallowInjected,
+                         "丢弃事件回归：下载前再次注入成功");
+            swState = XLinkFileTransferState_Failed;
+            if (swSrc
+                && XLinkFileClient_download(fc, "swallow_up.bin",
+                                            XLINK_Q_FILE_DIR "/swallow_dl.bin",
+                                            1, NULL))
+                swState = xlink_q_file_runTransfer(srv, fc,
+                                                   XLINK_Q_FILE_WAIT_MS);
+            XLINK_QCHECK(swState == XLinkFileTransferState_Done,
+                         "丢弃事件回归：下载完成（事件重投后自愈）");
+            if (swState != XLinkFileTransferState_Done)
+                xlink_q_file_diag("swallow download", srv, fs, cli, fc);
+            XLINK_QCHECK(swSrc
+                         && xlink_q_file_identical(
+                                XLINK_Q_FILE_DIR "/swallow.bin",
+                                XLINK_Q_FILE_DIR "/swallow_dl.bin",
+                                XLINK_Q_FILE_EDGE_BYTES),
+                         "丢弃事件回归：下载逐字节一致（事件重投未丢未重）");
+
+            XLINK_QCHECK(getenv("XNET_TEST_SWALLOW_READ_EVENT_ONCE") == NULL,
+                         "丢弃事件回归：故障注入已被消费（事件丢弃路径已命中）");
+            (void)xlink_q_set_env("XNET_TEST_SWALLOW_READ_EVENT_ONCE", NULL);
+        }
+
+        /* --- 5.9 确定性「io_uring 提交短提交」回归 ---
+           `XNET_TEST_SUBMIT_SHORT_ONCE` 让 ioSubmitEntries 回滚 tail 并返回
+           false（模拟 io_uring_enter 一字未提交）。旧实现该函数返回 void：
+           调用方仍置 readPending/writePending ⇒ 没有在途请求就没有完成事件
+           ⇒ 只能等「提交丢失看门狗」超时断链。新实现按受理结果置位，未受理
+           时读链由下一次幂等 ContinueRead 重试、写数据留 stash 下一拍重发；
+           本段用完整上传/下载逐字节对账锁住该自愈。 */
+        {
+            bool shortSubmitInjected = xlink_q_set_env(
+                "XNET_TEST_SUBMIT_SHORT_ONCE", "1");
+            XLinkFileTransferState ssState = XLinkFileTransferState_Failed;
+            uint32_t settle6 = 0;
+            bool ssSrc;
+
+            XLINK_QCHECK(shortSubmitInjected,
+                         "提交短提交回归：XNET_TEST_SUBMIT_SHORT_ONCE=1 已注入");
+
+            while (XLinkFileClient_isBusy(fc) && settle6 < 2000u) {
+                XCoreApplication_processEvents(XEventLoop_AllEvents);
+                XLinkServer_pump(srv, xlink_q_nowMs());
+                XLinkFileClient_pump(fc, xlink_q_nowMs());
+                XThread_msleep(2);
+                settle6 += 2;
+            }
+
+            ssSrc = xlink_q_file_writeFile(XLINK_Q_FILE_DIR "/shortsubmit.bin",
+                                           XLINK_Q_FILE_EDGE_BYTES, 0xC7);
+            XLINK_QCHECK(ssSrc, "提交短提交回归源文件准备成功（256KB+48）");
+            if (ssSrc
+                && XLinkFileClient_upload(fc,
+                                          XLINK_Q_FILE_DIR "/shortsubmit.bin",
+                                          "shortsubmit_up.bin", 1, NULL))
+                ssState = xlink_q_file_runTransfer(srv, fc,
+                                                  XLINK_Q_FILE_WAIT_MS);
+            XLINK_QCHECK(ssState == XLinkFileTransferState_Done,
+                         "提交短提交回归：上传完成（未受理不置在飞、重试后收尾）");
+            if (ssState != XLinkFileTransferState_Done)
+                xlink_q_file_diag("short-submit upload", srv, fs, cli, fc);
+            XLINK_QCHECK(ssSrc
+                         && xlink_q_file_identical(
+                                XLINK_Q_FILE_DIR "/shortsubmit.bin",
+                                XLINK_Q_FILE_DIR "/shortsubmit_up.bin",
+                                XLINK_Q_FILE_EDGE_BYTES),
+                         "提交短提交回归：上传逐字节一致（未丢未重）");
+
+            ssState = XLinkFileTransferState_Failed;
+            if (ssSrc
+                && XLinkFileClient_download(fc, "shortsubmit_up.bin",
+                                            XLINK_Q_FILE_DIR "/shortsubmit_dl.bin",
+                                            1, NULL))
+                ssState = xlink_q_file_runTransfer(srv, fc,
+                                                  XLINK_Q_FILE_WAIT_MS);
+            XLINK_QCHECK(ssState == XLinkFileTransferState_Done,
+                         "提交短提交回归：下载完成（读链未停摆）");
+            if (ssState != XLinkFileTransferState_Done)
+                xlink_q_file_diag("short-submit download", srv, fs, cli, fc);
+            XLINK_QCHECK(ssSrc
+                         && xlink_q_file_identical(
+                                XLINK_Q_FILE_DIR "/shortsubmit.bin",
+                                XLINK_Q_FILE_DIR "/shortsubmit_dl.bin",
+                                XLINK_Q_FILE_EDGE_BYTES),
+                         "提交短提交回归：下载逐字节一致（读链未停摆）");
+
+            XLINK_QCHECK(getenv("XNET_TEST_SUBMIT_SHORT_ONCE") == NULL,
+                         "提交短提交回归：故障注入已被消费（短提交路径已命中）");
+            (void)xlink_q_set_env("XNET_TEST_SUBMIT_SHORT_ONCE", NULL);
         }
 
         xlink_q_file_teardown(srv, cli, fs, fc);
@@ -1384,6 +2329,7 @@ int XLinkQualityTest_run(void)
     xlink_qtest_performance();
     xlink_qtest_throughput();
     xlink_qtest_boundary();
+    xlink_qtest_ring_boundary();
 #if XLINK_FILE_ON && XLINK_CLIENT_ON
     xlink_qtest_file();
 #endif

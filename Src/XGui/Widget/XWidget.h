@@ -581,6 +581,17 @@ XCLASS_DEFINE_ENUM(XWidget, HideEvent),
                                       void(XWidget*, bool visible)）。默认实现
                                       走基类显隐逻辑；对话框/浮层类可覆写
                                       接管显隐时机。 */
+    XCLASS_DEFINE_ENUM(XWidget, SetWindowModality), /**< 窗口模态扩展槽
+                                      （【2026-12-10 尾部追加】对标
+                                      QWidget::setWindowModality；Qt 中
+                                      QMessageBox 以同名成员函数遮蔽基类
+                                      （qmessagebox.cpp:2721-2730，无平台
+                                      守卫：setParent(Sheet/Dialog) 全量
+                                      换 flags + 重设默认按钮），C 侧经
+                                      本虚槽分派兑现该遮蔽。签名
+                                      void(XWidget*, XWindowModality)；
+                                      默认实现走基类存档逻辑。槽位只在
+                                      枚举尾部追加，既有槽位序不变。 */
 XCLASS_DEFINE_END(XWidget)
 
 /**
@@ -1284,13 +1295,18 @@ bool XWidget_hasHeightForWidth(const XWidget* self);
 XWidgetSizePolicy XWidget_sizePolicy(const XWidget* self);
 /**
  * @brief      设置尺寸策略（对标 QWidget::setSizePolicy(Policy,Policy)）。
- * @details    **本接口只改两轴策略**，其余字段（stretch / heightForWidth /
- *             widthForHeight / retainSizeWhenHidden / controlType）保持
- *             不变——这是与 Qt 的**已登记偏差**：Qt 的两参重载等价于
- *             `setSizePolicy(QSizePolicy(hor, ver))`（qwidget.h:908-909），
- *             会把 stretch/hfw/retain 复位为 0/false/false。本适配保留
- *             其余字段，便于增量调整策略而不丢失既有配置；需要 Qt 的
- *             "全新策略"语义时用 XWidget_setSizePolicyFull。
+ * @details    与 Qt 同构（qwidget.h:908-909）：等价于先构造**全新**策略
+ *             ——对标 QSizePolicy(hor, ver)（qsizepolicy.h:62-65，
+ *             stretch / heightForWidth / widthForHeight /
+ *             retainSizeWhenHidden 全部复位为 0/false，controlType=
+ *             DefaultType）——再整体走 XWidget_setSizePolicyFull
+ *             （qwidget.cpp:10380-10385 单参重载语义：先置
+ *             WA_WState_OwnSizePolicy，再按 operator== 全字段比较同值
+ *             早退）。故已带 stretch/hfw/retain 的控件调本接口时，
+ *             即使两轴不变，其余字段也会被复位并通知布局。
+ *             需要「只调两轴、保留其余字段」的增量口径时，先取
+ *             XWidget_sizePolicy、改两轴字段后走
+ *             XWidget_setSizePolicyFull。
  * @param      self 目标控件；可为 NULL。
  * @param      horizontal 水平策略。
  * @param      vertical 垂直策略。
@@ -1730,7 +1746,12 @@ void XWidget_setWindowState(XWidget* self, XWindowStates state);
 void XWidget_overrideWindowState(XWidget* self, XWindowStates state);
 /** @brief 查询窗口模态（对标 QWidget::windowModality）。 */
 XWindowModality XWidget_windowModality(const XWidget* self);
-/** @brief 设置窗口模态（对标 QWidget::setWindowModality）。 */
+/** @brief 设置窗口模态（对标 QWidget::setWindowModality）。
+ * @details 【2026-12-10 提为虚槽】经 EXWidget_SetWindowModality 槽位
+ *          分派（槽位为空回落基类默认实现）。Qt 6.8 中 QMessageBox 以
+ *          同名成员函数遮蔽基类（qmessagebox.cpp:2721-2730：基类收口
+ *          → setParent(parent, Sheet/Dialog) 全量替换窗口 flags →
+ *          重设默认按钮并移焦点），X 侧由 XMessageBox 覆写本槽兑现。 */
 void XWidget_setWindowModality(XWidget* self, XWindowModality modality);
 /** @brief 请求激活顶层窗口（对标 QWidget::activateWindow）。 */
 void XWidget_activateWindow(XWidget* self);
@@ -2851,13 +2872,15 @@ XGraphicsProxyWidget* XWidget_graphicsProxyWidget(const XWidget* self);
 /**
  * @brief      把原生窗口嵌入容器（对标 QWidget::createWindowContainer）。
  * @details    Qt 6.8 qwindowcontainer.cpp:182-197：若 window 是某 QWidget
- *              的原生窗口（QWidgetWindow），直接返回那个 QWidget；否则
- *              new QWindowContainer 包装。X 侧同语义：先经 XWidget_find
- *              （桥接窗口→归属顶层控件反查）命中归属控件则直接返回它；
+ *              的原生窗口（QWidgetWindow），先把该 QWidget 重挂到 parent
+ *              （`widget->setParent(parent)` :193）再返回它（:194），不建
+ *              容器、flags 被忽略；否则 new QWindowContainer 包装。X 侧
+ *              同语义：先经 XWidget_find（桥接窗口→归属顶层控件反查）命中
+ *              归属控件，parent 非空时按 XWidget_setParent 重挂后再返回；
  *              否则新建 XWindowContainer（XWidget 派生，持有 window）包装。
  * @param      window 待嵌入的窗口（借用传入；新建容器分支所有权转移给
  *                     容器，命中原控件分支不取得所有权）；可为 NULL（返回 NULL）。
- * @param      parent 容器宿主控件借用指针；可为 NULL。
+ * @param      parent 容器宿主控件借用指针；可为 NULL（命中分支保持原状）。
  * @param      flags  容器窗口标志（作为子控件通常传 0）。
  * @return     归属控件或新建容器（借用指针，归对象树/调用方管理）；失败 NULL。
  */
@@ -2929,18 +2952,36 @@ void XWidget_scrollRect(XWidget* self, int dx, int dy, const XRect* rect);
 int XWidget_devType(const XWidget* self);
 
 /**
- * @brief      返回控件内部绘制引擎描述（对标 QPaintDevice::paintEngine）。
+ * @brief      控件绘制引擎入口（对标 QWidget::paintEngine）。
+ * @details    Qt 6.8（qwidget.cpp:12598-12621）的基类实现**恒告警**并
+ *             **返回 nullptr**（「Should no longer be called」）——该函数
+ *             仅供子类覆写，不应被显式调用。X 本批对齐此语义：调用即告警
+ *             并恒返回 NULL。需要取引擎描述的专有路径改走
+ *             XWidget_paintEngineDescriptor。
+ * @param      self 目标控件；可为 NULL。
+ * @return     恒为 NULL。
+ * @note       与 XPixmap_paintEngine/XPicture_paintEngine 的「有设备即返回
+ *             指针」口径不同：此处对齐的是 QWidget 基类语义，不是
+ *             QPaintDevice 的通用 paintEngine 入口。
+ */
+void* XWidget_paintEngine(const XWidget* self);
+
+/**
+ * @brief      返回控件内嵌绘制引擎描述（专有路径，非 Qt API）。
  * @details    返回控件内嵌 XPaintDevice 的 XPaintEngine 引擎描述借用指针
  *             （XGui 默认 Raster 软件光栅引擎，能力位
- *             XPaintEngineFeature_AllFeatures）；本仓库绘制命令由
- *             XPainter 承担，该描述仅提供 type/isActive/hasFeature 查询。
+ *             XPaintEngineFeature_AllFeatures），与
+ *             XPaintDevice_paintEngine(XWidget_paintDevice(self)) 同一对象；
+ *             本仓库绘制命令由 XPainter 承担，该描述仅提供
+ *             type/isActive/hasFeature 查询。XWidget_paintEngine 按 Qt
+ *             语义改为恒告警返回 NULL 后，需要引擎描述的内部/专有路径用
+ *             本入口（无对应 QWidget 成员）。
  * @param      self 目标控件；可为 NULL。
  * @return     内部 XPaintEngine 借用指针（void* 承载，调用方按
  *             XPaintEngine* 解释，不得释放）；XPAINTDEVICE_ON 关闭或
- *             参数无效返回 NULL（返回类型与 XPixmap_paintEngine/
- *             XPicture_paintEngine 的既有约定一致）。
+ *             参数无效返回 NULL。
  */
-void* XWidget_paintEngine(const XWidget* self);
+void* XWidget_paintEngineDescriptor(const XWidget* self);
 
 /* ==================== 快照与离屏渲染（对标 QWidget grab/render） ==================== */
 
@@ -3279,7 +3320,13 @@ const XLayout* XWidget_layout_const(const XWidget* self);
  *               现有布局不变**（Qt 不提供摘挂入口，takeLayout 在
  *               qwidget.h:738 是 private）；
  *             - 已挂同一布局 ⇒ 幂等返回；
- *             - 已挂不同布局 ⇒ 告警并**保留首个**。
+ *             - 已挂不同布局 ⇒ 告警并**保留首个**；
+ *             - 【2026-12-10】布局已有父布局（经 addLayout 挂进另一布局，
+ *               m_parentLayout 非空）⇒ 告警并**拒装**：Qt 对 parent 是
+ *               布局（非控件）的子布局同样告警 return
+ *               （qwidget.cpp:10305-10316 "when the QLayout already has
+ *               a parent"），布局留在父布局、控件 layout() 仍为 NULL；
+ *               Qt 只对 parent 是控件的布局 takeLayout() 抢挂。
  * @note       与 Qt 语义的差异（已登记偏差，intentional）：Qt 的
  *             QWidget::setLayout **接管**布局所有权（qwidget.cpp:10284/10322
  *             明确 `l->setParent(this)`，布局随控件销毁）。本适配保留
@@ -3307,9 +3354,10 @@ void XWidget_setLayout(XWidget* self, XLayout* layout);
  *             级联」描述的机制不存在，已订正。
  *             与借用版 XWidget_setLayout 的差别即在此：借用版布局归
  *             调用方所有、控件不释放。
- *             NULL/重复/异布局三分支与借用版同口径（Qt 只有一个
- *             setLayout，qwidget.cpp:10262-10287）：NULL 告警且不摘挂、
- *             同布局幂等、异布局告警保留首个。
+ *             NULL/重复/异布局/父布局拒装四分支与借用版同口径（Qt 只有
+ *             一个 setLayout，qwidget.cpp:10262-10287）：NULL 告警且不
+ *             摘挂、同布局幂等、异布局告警保留首个、已有父布局拒装
+ *             （【2026-12-10】qwidget.cpp:10305-10316）。
  * @param      self 目标控件；可为 NULL。
  * @param      layout 待接管的布局指针（所有权转移给控件）；不可为 NULL
  *             （Qt 同口径：告警并忽略）。

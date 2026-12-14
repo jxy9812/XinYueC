@@ -15,7 +15,7 @@
 
 XExcelChart* XExcelChart_create(XAbstractSheet* parent, XAbstractOOXmlFile_CreateFlag flag) {
     XExcelChart* self = (XExcelChart*)XMalloc_System(sizeof(XExcelChart));
-    if (!self) return NULL; memset(self, 0, sizeof(XExcelChart));
+    if (!self) return NULL; XMemset(self, 0, sizeof(XExcelChart));
     XAbstractOOXmlFile_init(&self->m_base, flag);
     self->m_chartType = XExcelChart_NoStatementChart;
     self->m_chartStyle = -1;
@@ -73,7 +73,7 @@ void XExcelChart_delete(XExcelChart* self) {
 }
 void XExcelChart_addSeries(XExcelChart* self, const XCellRange* range, bool headerH, bool headerV, bool swapHeaders) {
     if (!self || !range) return;
-    XExcelChart_Series s; memset(&s, 0, sizeof(s)); s.m_range = *range; s.m_headerH = headerH; s.m_headerV = headerV; s.m_swapHeaders = swapHeaders;
+    XExcelChart_Series s; XMemset(&s, 0, sizeof(s)); s.m_range = *range; s.m_headerH = headerH; s.m_headerV = headerV; s.m_swapHeaders = swapHeaders;
     XVector_push_back_2(self->m_series, &s, 1);
 }
 void XExcelChart_setDataSheetName(XExcelChart* self, const XString* name) {
@@ -424,7 +424,7 @@ bool XExcelChart_saveToXmlData(XExcelChart* self, uint8_t** outData, size_t* out
     if (size > 0) {
         *outData = (uint8_t*)XMalloc_System(size + 1);
         if (*outData) {
-            memcpy(*outData, XByteArray_data(bytes), size);
+            XMemcpy(*outData, XByteArray_data(bytes), size);
             (*outData)[size] = '\0';
             *outLen = size;
         }
@@ -498,7 +498,7 @@ bool XExcelChart_loadFromXmlData(XExcelChart* self, const uint8_t* bytes, size_t
     XClassDelete(data);
     XVector_clear_base(self->m_series);
     XExcelChart_Series pending;
-    memset(&pending, 0, sizeof(pending));
+    XMemset(&pending, 0, sizeof(pending));
     pending.m_range = XCellRange_create();
     bool inSeries = false;
     bool inTitle = false;
@@ -515,7 +515,7 @@ bool XExcelChart_loadFromXmlData(XExcelChart* self, const uint8_t* bytes, size_t
                     XXmlStream_ReadElementTextBehaviour_IncludeChildElements);
                 XExcelChart_setChartTitle(self, title);
             } else if (name && XString_equals_utf8(name, "ser", XChar_CaseSensitive)) {
-                memset(&pending, 0, sizeof(pending));
+                XMemset(&pending, 0, sizeof(pending));
                 pending.m_range = XCellRange_create();
                 const XXmlStreamAttributes* attributes = XXmlStreamReader_attributes(reader);
                 const XString* flag = XExcelChart_chart_attribute(attributes, "headerH");

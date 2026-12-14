@@ -205,7 +205,7 @@ XVtable* XDiffPressureGauge_class_init(void)
 void XDiffPressureGauge_init(XDiffPressureGauge* obj)
 {
     if (!obj) return;
-    memset(obj, 0, sizeof(XDiffPressureGauge));
+    XMemset(obj, 0, sizeof(XDiffPressureGauge));
     XObject_init((XObject*)obj);
     XClassSetVtable(obj, XDiffPressureGauge);
     obj->m_group = NULL;

@@ -86,7 +86,7 @@ static bool xqVr_readRect(const XVariant* v, XRectF* out)
     if (!v || !out) return false;
     if (XVariant_type((XVariant*)v) != XVariantType_User) return false;
     if (XVariant_dataSize((XVariant*)v) != sizeof(XRectF)) return false;
-    memcpy(out, XVariant_data((XVariant*)v), sizeof(*out));
+    XMemcpy(out, XVariant_data((XVariant*)v), sizeof(*out));
     return true;
 }
 
@@ -317,13 +317,23 @@ XQ_TEST(XViewResidual, viewInputMethodQueryForwardsEditor)
     XAbstractItemView_setModel_base(v, m);
     XWidget_setGeometry((XWidget*)v, 0, 0, 240, 120);
     XAbstractItemView_setItemsEditable(v, true);
+    /* 〔2026-12-11 第五波复核修复订正〕Qt 只在 `d->waitForIMCommit` 为真时
+     * 才把查询转发当前编辑器（qabstractitemview.cpp:890-908）；该位缺省
+     * false。旧用例没打开它却断言转发 ⇒ 锁的是「有编辑器就无条件转发」的
+     * 旧行为。按 Qt 先置位，再验证转发。 */
+    XAbstractItemView_setWaitForIMCommit(v, true);
 
     /* 未编辑：周边文本无承载（基类缺省 = 无效变体 NULL）。 */
     XQ_CHECK(XWidget_inputMethodQuery_base((const XWidget*)v,
                                            XInputMethodQuery_ImSurroundingText)
              == NULL);
 
-    /* 编辑中：转发编辑器 ⇒ 周边文本 = 条目文本。 */
+    /* 编辑中：转发编辑器 ⇒ 周边文本 = 条目文本。
+     * 〔2026-12-11 第五波复核修复订正〕Qt 的编辑器转发门是
+     * `editorForIndex(currentIndex())`（qabstractitemview.cpp:893-898）——
+     * 当前索引必须就是编辑格；旧用例没设当前索引（current=-1）就 edit，
+     * 在 Qt 下也转不出去。先置当前索引再编辑。 */
+    XAbstractItemView_setCurrentIndex(v, 0, 0);
     XQ_CHECK(XAbstractItemView_edit(v, 0, 0));
     XQ_CHECK(XAbstractItemView_isEditing(v));
     var = XWidget_inputMethodQuery_base((const XWidget*)v,

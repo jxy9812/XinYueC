@@ -56,7 +56,7 @@ static bool xhttp_server_range_equals(const XByteArray* data,
         return false;
     length = strlen(text);
     return length == end - begin &&
-           memcmp(XByteArray_data((XByteArray*)data) + begin, text, length) == 0;
+           XMemcmp(XByteArray_data((XByteArray*)data) + begin, text, length) == 0;
 }
 
 static bool xhttp_server_range_equals_ci(const XByteArray* data,
@@ -552,7 +552,7 @@ static void xhttp_server_new_connection(XObject* receiver, XVarList* args)
         XAbstractSocket_abort((XAbstractSocket*)socket);
         return;
     }
-    memset(connection, 0, sizeof(*connection));
+    XMemset(connection, 0, sizeof(*connection));
     connection->m_socket = socket;
     connection->m_server = self;
     connection->m_input = XByteArray_create();
@@ -676,7 +676,7 @@ XHttpServerRequest* XHttpServerRequest_create_ex(XMemoryType memory)
 {
     XHttpServerRequest* self = (XHttpServerRequest*)XMemory_malloc(sizeof(XHttpServerRequest), memory);
     if (!self) return NULL;
-    memset(self, 0, sizeof(*self));
+    XMemset(self, 0, sizeof(*self));
     XClass_init((XClass*)self);
     XClassSetVtable(self, XHttpServerRequest);
     self->m_method = XHttpServerRequest_Unknown;
@@ -688,7 +688,7 @@ XHttpServerResponse* XHttpServerResponse_create_status(XHttpServerResponse_Statu
 {
     XHttpServerResponse* self = (XHttpServerResponse*)XClass_Malloc(XHttpServerResponse);
     if (!self) return NULL;
-    memset(self, 0, sizeof(*self));
+    XMemset(self, 0, sizeof(*self));
     XClass_init((XClass*)self);
     XClassSetVtable(self, XHttpServerResponse);
     self->m_headers = XHttpHeaders_create();
@@ -793,7 +793,7 @@ bool XHttpServerResponder_writeStatus(XHttpServerResponder* responder,
 void XHttpServer_init(XHttpServer* self)
 {
     if (!self) return;
-    memset(self, 0, sizeof(*self));
+    XMemset(self, 0, sizeof(*self));
     XObject_init(&self->m_class);
     XClassSetVtable(self, XHttpServer);
     self->m_tcpServer = XTcpServer_create();

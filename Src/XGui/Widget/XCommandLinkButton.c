@@ -14,15 +14,19 @@
  *                 描述折行行数计算（对标 :309-317；折行以
  *                 ceil(描述宽/可用宽) 轻量等价 QTextLayout）；
  *               - drawContents 绘制 Window 背景 + 左侧大图标 + 标题/描述
- *                 双行文本（双行块垂直居中，描述使用次要角色色）+
- *                 右侧大号右向箭头（对标 SP_CommandLink→SP_ArrowRight）；
- *               - 重载 ContentChanged 刷新双行 sizeHint；
+ *                 双行文本（双行块垂直居中，描述使用次要角色色）；
+ *                 图标为构造/StyleChange 时经
+ *                 style()->standardIcon(SP_CommandLink) 取得的图标对象
+ *                 （QCommonStyle 将 SP_CommandLink 映射为 SP_ArrowRight，
+ *                 qcommonstyle.cpp:5976-5980），无图标对象时降级自绘
+ *                 14x14 右向三角兜底；
+ *               - 重载 ContentChanged 刷新双行 sizeHint、ChangeEvent 在
+ *                 StyleChange 时重取标准图标（对标
+ *                 QCommandLinkButton::event 的 StyleChange 分支）；
  *             - 不依赖任何平台 API；嵌入式由 XCOMMANDLINKBUTTON_ON 裁剪，
  *               且依赖 XPUSHBUTTON_ON。
  * @note       近似边界：heightForWidth 的描述折行为 ceil 除法估算（Qt
- *             经 QTextLayout 逐行断词），逐词断行边界可能有出入；SP_CommandLink
- *             标准图标未以图标对象接入（drawContents 以 14x14 实心右向
- *             三角直接绘制）。
+ *             经 QTextLayout 逐行断词），逐词断行边界可能有出入。
  * @author     XinYueC 团队
  ******************************************************************************/
 #if XGUI_ON
@@ -97,6 +101,40 @@ static XSize commandlink_iconSize(const XCommandLinkButton* self)
     }
     return out;
 }
+
+#if XSTYLE_ON
+/**
+ * @brief      从当前样式取 SP_CommandLink 标准图标写入控件。
+ * @details    对标 Qt 6.8 QCommandLinkButtonPrivate::init（构造取图标，
+ *             qcommandlinkbutton.cpp:189-192：setIconSize(20,20) 后
+ *             `setIcon(style()->standardIcon(SP_CommandLink, &opt, q))`）
+ *             与 QCommandLinkButton::event 的 StyleChange 分支（换样式
+ *             重取，qcommandlinkbutton.cpp:277-286，同样经 initStyleOption
+ *             组装选项）。QCommonStyle::standardIcon 把 SP_CommandLink
+ *             映射为右向箭头（qcommonstyle.cpp:5976-5980，rtl 时左向；
+ *             本库 Arrow 族不做 rtl 分支，同组取右向）。样式未提供
+ *             SP_CommandLink（返回 NULL）时保持现状（Qt 同口径：图标
+ *             维持原值，drawContents 走无图标兜底）。
+ */
+static void commandlink_refreshStandardIcon(XCommandLinkButton* self)
+{
+    XStyle* style;
+    XStyleOptionButton opt;
+    XIcon* icon;
+
+    if (!self) return;
+    style = XWidget_style((XWidget*)self);
+    if (!style) return;
+    /* Qt 6.8 qcommandlinkbutton.cpp:281 的 `initStyleOption(&opt)` 是虚调用
+       （public virtual），经虚分派入口走派生覆写。 */
+    XCommandLinkButton_initStyleOption_base(self, &opt);
+    icon = XStyle_standardIcon_base(style, XStyleSP_CommandLink,
+                                    &opt.m_base, (const XWidget*)self);
+    if (!icon) return;
+    XAbstractButton_setIcon((XAbstractButton*)self, icon);
+    XClassDelete((XClass*)icon);
+}
+#endif /* XSTYLE_ON */
 
 /** @brief 按标题+描述双行与左侧图标计算建议尺寸。 */
 static XSize commandlink_computeSizeHint(const XCommandLinkButton* self)
@@ -390,6 +428,29 @@ void XCommandLinkButton_initStyleOption(const XCommandLinkButton* self,
     option->m_iconSize = commandlink_iconSize(self);
 }
 
+void XCommandLinkButton_initStyleOption_base(const XCommandLinkButton* self,
+                                             XStyleOptionButton* option)
+{
+    XCommandLinkButtonInitStyleOptionSlot slot;
+
+    if (!self || !option)
+        return;
+    /* XVtableGetFunc 不查界，先按 XAbstractButton_*_base 同款守卫：
+       虚表为空或未登记该尾部槽时回落默认填充体。 */
+    if (!XClassGetVtable(self) ||
+        XVtable_size(XClassGetVtable(self)) <=
+            (size_t)EXCommandLinkButton_InitStyleOption) {
+        XCommandLinkButton_initStyleOption(self, option);
+        return;
+    }
+    slot = XClassGetVirtualFunc(self, EXCommandLinkButton_InitStyleOption,
+                                XCommandLinkButtonInitStyleOptionSlot);
+    if (slot)
+        slot(self, option);
+    else
+        XCommandLinkButton_initStyleOption(self, option);
+}
+
 void XCommandLinkButton_drawContents(XCommandLinkButton* self,
                                      XPainter* painter)
 {
@@ -439,15 +500,15 @@ void XCommandLinkButton_drawContents(XCommandLinkButton* self,
     if (XWidget_style((const XWidget*)self) != NULL) {
         /* Fusion/公共风格接管：面板走 CE_PushButton（xcs 内部画
          * PE_PanelButtonCommand 悬停渐变/按下反转 + 焦点框），标题/
-         * 描述/图标保留本控件绘制。选项经
-         * XCommandLinkButton_initStyleOption 填充（P3-02，对标
-         * QCommandLinkButton::paintEvent 先 initStyleOption 再绘制的
-         * 调用序，qcommandlinkbutton.cpp:276-282）；text/icon 置空由
-         * 本控件自绘（Qt 同款 option.text=QString();
+         * 描述/图标保留本控件绘制。选项经虚分派入口
+         * XCommandLinkButton_initStyleOption_base 填充（对标 Qt
+         * QCommandLinkButton::paintEvent 的 `initStyleOption(&opt)`
+         * public virtual 调用，qcommandlinkbutton.cpp:326）；text/icon
+         * 置空由本控件自绘（Qt 同款 option.text=QString();
          * option.icon=QIcon()，qcommandlinkbutton.cpp:328-329）。 */
         XStyle* style = XWidget_style((const XWidget*)self);
         XStyleOptionButton opt;
-        XCommandLinkButton_initStyleOption(self, &opt);
+        XCommandLinkButton_initStyleOption_base(self, &opt);
         opt.m_base.m_text = NULL;
         opt.m_base.m_icon = NULL;
         opt.m_icon = NULL;
@@ -516,14 +577,15 @@ xcl_style_label:
         }
     }
 
-    /* 右侧大号右向箭头（14x14 实心三角，垂直居中）。
-     * 对标 Qt 6.8 QCommandLinkButton：构造时以
-     * style()->standardIcon(SP_CommandLink) 为默认图标（图标尺寸
-     * 20x20），而 QCommonStyle::standardIcon 将 SP_CommandLink 映射为
-     * SP_ArrowRight 右向箭头（qcommonstyle.cpp case SP_CommandLink）；
-     * 旧实现仅 5x5 小三角，在按钮右缘视觉上只是一个针尖大的"+"状
-     * 斑点，与 Qt 的大号箭头图标观感不符。 */
-    if (rect.width >= COMMANDLINK_MARGIN * 2 + COMMANDLINK_ARROW_WIDTH) {
+    /* 右侧大号右向箭头（14x14 实心三角，垂直居中）——**无图标兜底**。
+     * Qt 6.8 QCommandLinkButton 构造/StyleChange 即持有
+     * style()->standardIcon(SP_CommandLink) 图标对象（图标尺寸
+     * 20x20），绘制只走左缘图标路径（qcommandlinkbutton.cpp:338-345
+     * 的 `if (!icon().isNull())`），右缘**不再**另画箭头；本库仅在
+     * 图标对象为空（样式未提供 SP_CommandLink，或被显式 setIcon(NULL)
+     * 清掉）时保留旧的自绘右缘三角，避免"箭头彻底消失"的退化。 */
+    if (XIcon_isNull(&ab->m_icon) &&
+        rect.width >= COMMANDLINK_MARGIN * 2 + COMMANDLINK_ARROW_WIDTH) {
         int arrowX = rect.x + rect.width - COMMANDLINK_MARGIN -
                      COMMANDLINK_ARROW_WIDTH;
         int arrowY = rect.y + (rect.height - COMMANDLINK_ARROW_WIDTH) / 2;
@@ -556,6 +618,28 @@ static void VXCommandLinkButton_contentChanged(XAbstractButton* base)
 
     if (self)
         commandlink_refreshSizeHint(self);
+}
+
+/** @brief 重载 ChangeEvent 保护槽：StyleChange 重取 SP_CommandLink 标准图标。
+ *  @details XWidget 把 XEVENT_TYPE_STYLE_CHANGE 路由进 EXWidget_ChangeEvent
+ *           槽（XWidget.c case XEVENT_TYPE_STYLE_CHANGE →
+ *           XWidget_changeEvent_base），即 Qt QWidget::event 的
+ *           `case QEvent::StyleChange: changeEvent(e)` 同位路径；Qt 侧
+ *           QCommandLinkButton::event 在该事件里无条件重取标准图标
+ *           （qcommandlinkbutton.cpp:277-286）——本类在 ChangeEvent 槽里
+ *           做同一件事（换样式后图标跟随新样式，连用户 setIcon 的图标
+ *           也被覆盖，Qt 同口径）。 */
+static void VXCommandLinkButton_changeEvent(XWidget* self, XEvent* event)
+{
+#if XSTYLE_ON
+    if (self && event && XEvent_type(event) == XEVENT_TYPE_STYLE_CHANGE)
+        commandlink_refreshStandardIcon((XCommandLinkButton*)self);
+#else
+    (void)self;
+    (void)event;
+#endif /* XSTYLE_ON */
+    XClass_Parent(XPushButton, EXWidget_ChangeEvent,
+                  void(*)(XWidget*, XEvent*))((XWidget*)self, event);
 }
 
 static void VXCommandLinkButton_paintEvent(XWidget* self, XEvent* event)
@@ -649,11 +733,16 @@ XVtable* XCommandLinkButton_class_init(void)
     XVTABLE_OVERLOAD_DEFAULT(EXWidget_MinimumSizeHint, VXCommandLinkButton_minimumSizeHint);
     XVTABLE_OVERLOAD_DEFAULT(EXAbstractButton_ContentChanged,
                              VXCommandLinkButton_contentChanged);
+    XVTABLE_OVERLOAD_DEFAULT(EXWidget_ChangeEvent,
+                             VXCommandLinkButton_changeEvent);
     XVTABLE_OVERLOAD_DEFAULT(EXWidget_PaintEvent,
                              VXCommandLinkButton_paintEvent);
     XVTABLE_OVERLOAD_DEFAULT(EXClass_Copy, VXCommandLinkButton_copy);
     XVTABLE_OVERLOAD_DEFAULT(EXClass_Move, VXCommandLinkButton_move);
     XVTABLE_OVERLOAD_DEFAULT(EXClass_Deinit, VXCommandLinkButton_deinit);
+    /* 尾部追加槽的默认实现 = 现 public 填充体（Qt public virtual 覆写点）。 */
+    XVTABLE_OVERLOAD_DEFAULT(EXCommandLinkButton_InitStyleOption,
+                             XCommandLinkButton_initStyleOption);
     /* 登记派生虚表：XAbstractButton 的自动互斥/实例识别依赖该登记表。 */
     XAbstractButton_registerClass(XVTABLE_DEFAULT);
     return XVTABLE_DEFAULT;
@@ -683,6 +772,13 @@ void XCommandLinkButton_init(XCommandLinkButton* self, XWidget* parent,
                                      NULL);
     XSize_init(&iconSize, 20, 20);
     XAbstractButton_setIconSize((XAbstractButton*)self, &iconSize);
+    /* 构造即带 SP_CommandLink 标准图标（qcommandlinkbutton.cpp:189-192：
+     * setIconSize(20,20) 后 setIcon(style()->standardIcon(SP_CommandLink))，
+     * icon() 非空、绘于左缘）。样式层裁剪时跳过（drawContents 走无图标
+     * 兜底）。 */
+#if XSTYLE_ON
+    commandlink_refreshStandardIcon(self);
+#endif /* XSTYLE_ON */
     commandlink_refreshSizeHint(self);
 }
 

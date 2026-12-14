@@ -13,7 +13,7 @@
 #include "XMemory.h"
 #include "XDeviceNetwork.h"
 #include "XRandomGenerator.h"
-#include "XSystem.h"                 /* XSystem_environment：替代 getenv（docs/dependency-mapping.md 第八章） */
+#include "XSystem.h"                 /* XSystem_environment：替代 getenv（docs/xgui/architecture/架构与设计合订本.md#chapter-10 第八章） */
 #include <stdlib.h>
 #include <string.h>
 #include <stdio.h>
@@ -250,9 +250,9 @@ int XSocks5_buildAuthRequest(
     
     buffer[0] = 0x01; // 子协商版本
     buffer[1] = (uint8_t)ulen;
-    memcpy(buffer + 2, username, ulen);
+    XMemcpy(buffer + 2, username, ulen);
     buffer[2 + ulen] = (uint8_t)plen;
-    memcpy(buffer + 3 + ulen, password, plen);
+    XMemcpy(buffer + 3 + ulen, password, plen);
     
     return (int)totalLen;
 }
@@ -317,12 +317,12 @@ int XSocks5_buildRequest(
                     part = 0;
                 }
             }
-            memcpy(buffer + offset, ip, 4);
+            XMemcpy(buffer + offset, ip, 4);
             offset += 4;
         } else if (isIPv6) {
             buffer[offset++] = XSocks5Atyp_IPv6;
             // IPv6地址解析（简化处理，填充0）
-            memset(buffer + offset, 0, 16);
+            XMemset(buffer + offset, 0, 16);
             offset += 16;
         } else {
             // 域名
@@ -331,13 +331,13 @@ int XSocks5_buildRequest(
             }
             buffer[offset++] = XSocks5Atyp_DomainName;
             buffer[offset++] = (uint8_t)hostLen;
-            memcpy(buffer + offset, host, hostLen);
+            XMemcpy(buffer + offset, host, hostLen);
             offset += hostLen;
         }
     } else {
         // UDP ASSOCIATE时可以为空地址
         buffer[offset++] = XSocks5Atyp_IPv4;
-        memset(buffer + offset, 0, 4);
+        XMemset(buffer + offset, 0, 4);
         offset += 4;
     }
     
@@ -457,21 +457,21 @@ int XSocks5_buildUdpDatagram(
                 part = 0;
             }
         }
-        memcpy(buffer + offset, ip, 4);
+        XMemcpy(buffer + offset, ip, 4);
         offset += 4;
     } else if (atyp == XSocks5Atyp_DomainName) {
         buffer[offset++] = (uint8_t)hostLen;
-        memcpy(buffer + offset, host, hostLen);
+        XMemcpy(buffer + offset, host, hostLen);
         offset += hostLen;
     } else if (atyp == XSocks5Atyp_IPv6) {
-        memset(buffer + offset, 0, 16);
+        XMemset(buffer + offset, 0, 16);
         offset += 16;
     }
     
     buffer[offset++] = (uint8_t)(port >> 8);
     buffer[offset++] = (uint8_t)(port & 0xFF);
     
-    memcpy(buffer + offset, data, dataLen);
+    XMemcpy(buffer + offset, data, dataLen);
     
     return (int)(offset + dataLen);
 }
@@ -512,7 +512,7 @@ bool XSocks5_parseUdpDatagram(
         }
         
         if (outHost) {
-            memcpy(outHost, buffer + offset, domainLen);
+            XMemcpy(outHost, buffer + offset, domainLen);
             outHost[domainLen] = '\0';
         }
         offset += domainLen;
@@ -614,7 +614,7 @@ bool XHttpProxy_parseResponse(
         size_t headersLen = responseLen - (headers - response);
         *outHeaders = (char*)XMalloc_System(headersLen + 1);
         if (*outHeaders) {
-            memcpy(*outHeaders, headers, headersLen);
+            XMemcpy(*outHeaders, headers, headersLen);
             (*outHeaders)[headersLen] = '\0';
         }
     }
@@ -642,7 +642,7 @@ bool XHttpProxy_parseResponse(
                 size_t authLen = authEnd - authStart;
                 *outAuthHeader = (char*)XMalloc_System(authLen + 1);
                 if (*outAuthHeader) {
-                    memcpy(*outAuthHeader, authStart, authLen);
+                    XMemcpy(*outAuthHeader, authStart, authLen);
                     (*outAuthHeader)[authLen] = '\0';
                 }
             }
@@ -679,7 +679,7 @@ bool XHttpProxy_parseAuthHeader(
             if (outParams->algorithm) XFree_System(outParams->algorithm);
             if (outParams->qop) XFree_System(outParams->qop);
             if (outParams->cnonce) XFree_System(outParams->cnonce);
-            memset(outParams, 0, sizeof(XHttpDigestParams));
+            XMemset(outParams, 0, sizeof(XHttpDigestParams));
             
             const char* p = authHeader + 6;
             while (*p == ' ') p++;
@@ -933,7 +933,7 @@ static void ntlmHash(const char* password, uint8_t* hashOut) {
         const char* data = XByteArray_data(hash);
         size_t len = XByteArray_size_base(hash);
         if (len >= 16) {
-            memcpy(hashOut, data, 16);
+            XMemcpy(hashOut, data, 16);
         }
         XClassDelete(hash);
     }
@@ -979,7 +979,7 @@ static void ntlm2Hash(const char* password, const char* username, const char* do
         const char* data = XByteArray_data(hmacResult);
         size_t len = XByteArray_size_base(hmacResult);
         if (len >= 16) {
-            memcpy(hashOut, data, 16);
+            XMemcpy(hashOut, data, 16);
         }
         XClassDelete(hmacResult);
     }
@@ -996,10 +996,10 @@ int XHttpProxy_buildNtlmType1(
     }
     
     // NTLM Type-1消息最小16字节
-    memset(buffer, 0, bufferSize);
+    XMemset(buffer, 0, bufferSize);
     
     // 签名 "NTLMSSP\0"
-    memcpy(buffer, "NTLMSSP", 8);
+    XMemcpy(buffer, "NTLMSSP", 8);
     buffer[8] = 0x01; // 消息类型 Type-1
     buffer[9] = 0x00;
     buffer[10] = 0x00;
@@ -1033,7 +1033,7 @@ bool XHttpProxy_parseNtlmType2(
     }
     
     // 验证签名
-    if (memcmp(buffer, "NTLMSSP", 7) != 0) {
+    if (XMemcmp(buffer, "NTLMSSP", 7) != 0) {
         return false;
     }
     
@@ -1067,10 +1067,10 @@ int XHttpProxy_buildNtlmType3(
         return -1;
     }
     
-    memset(buffer, 0, bufferSize);
+    XMemset(buffer, 0, bufferSize);
     
     // 签名
-    memcpy(buffer, "NTLMSSP", 8);
+    XMemcpy(buffer, "NTLMSSP", 8);
     buffer[8] = 0x03; // Type-3
     
     // 从Type-2获取challenge（偏移24，8字节）。type2Message 是 XByteArray 容器对象，
@@ -1117,14 +1117,14 @@ int XHttpProxy_buildNtlmType3(
     // 填充响应数据
     if (bufferSize >= offset + 48 + userLen) {
         // LM响应（填充0）
-        memset(buffer + offset, 0, 24);
+        XMemset(buffer + offset, 0, 24);
         
         // NTLM响应（简化：使用challenge和hash）
-        memcpy(buffer + offset + 24, challenge, 8);
-        memcpy(buffer + offset + 32, ntlmHash, 16);
+        XMemcpy(buffer + offset + 24, challenge, 8);
+        XMemcpy(buffer + offset + 32, ntlmHash, 16);
         
         // 用户名
-        memcpy(buffer + offset + 48, username, userLen);
+        XMemcpy(buffer + offset + 48, username, userLen);
         
         return (int)(offset + 48 + userLen);
     }
@@ -1993,7 +1993,7 @@ bool XNetworkProxy_isBypassed(
     if (!listCopy) {
         return false;
     }
-    memcpy(listCopy, bypassList, listLen + 1);
+    XMemcpy(listCopy, bypassList, listLen + 1);
     
     bool result = false;
     char* savePtr = NULL;

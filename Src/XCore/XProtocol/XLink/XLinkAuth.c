@@ -53,7 +53,7 @@ bool XLinkAuth_encodeRequest(const XLinkAuthRequestPayload* msg, uint8_t* buf,
     if (capacity < 1u + nameLen)
         return false;
     buf[0] = (uint8_t)nameLen;
-    memcpy(&buf[1], msg->m_name, nameLen);
+    XMemcpy(&buf[1], msg->m_name, nameLen);
     if (outLen)
         *outLen = 1u + nameLen;
     return true;
@@ -70,9 +70,9 @@ bool XLinkAuth_decodeRequest(const uint8_t* buf, size_t length,
         return false;
     if (length < 1u + (size_t)nameLen)
         return false;
-    memset(out, 0, sizeof(*out));
+    XMemset(out, 0, sizeof(*out));
     out->m_nameLen = nameLen;
-    memcpy(out->m_name, &buf[1], nameLen);
+    XMemcpy(out->m_name, &buf[1], nameLen);
     /* 便于 C 侧按字符串取用；m_nameLen 才是权威长度。 */
     if (nameLen < XLINK_AUTH_NAME_BYTES)
         out->m_name[nameLen] = '\0';
@@ -93,8 +93,8 @@ bool XLinkAuth_encodeChallenge(const XLinkAuthChallengePayload* msg,
     XMemory_write_data(&buf[4], XBYTE_ORDER_LITTLE_ENDIAN,
                        (const uint8_t*)&msg->m_iterations,
                        sizeof(msg->m_iterations));
-    memcpy(&buf[8], msg->m_salt, XLINK_AUTH_SALT_BYTES);
-    memcpy(&buf[8 + XLINK_AUTH_SALT_BYTES], msg->m_nonce,
+    XMemcpy(&buf[8], msg->m_salt, XLINK_AUTH_SALT_BYTES);
+    XMemcpy(&buf[8 + XLINK_AUTH_SALT_BYTES], msg->m_nonce,
            XLINK_AUTH_NONCE_BYTES);
     if (outLen)
         *outLen = total;
@@ -117,13 +117,13 @@ bool XLinkAuth_decodeChallenge(const uint8_t* buf, size_t length,
                       (uint8_t*)&iterations, sizeof(iterations));
     if (iterations == 0)
         return false;
-    memset(out, 0, sizeof(*out));
+    XMemset(out, 0, sizeof(*out));
     out->m_method = buf[0];
     out->m_saltLen = buf[1];
     out->m_reserved = 0;
     out->m_iterations = iterations;
-    memcpy(out->m_salt, &buf[8], XLINK_AUTH_SALT_BYTES);
-    memcpy(out->m_nonce, &buf[8 + XLINK_AUTH_SALT_BYTES],
+    XMemcpy(out->m_salt, &buf[8], XLINK_AUTH_SALT_BYTES);
+    XMemcpy(out->m_nonce, &buf[8 + XLINK_AUTH_SALT_BYTES],
            XLINK_AUTH_NONCE_BYTES);
     return true;
 }
@@ -139,7 +139,7 @@ bool XLinkAuth_encodeResponse(const XLinkAuthResponsePayload* msg, uint8_t* buf,
     buf[1] = 0;
     XMemory_write_data(&buf[2], XBYTE_ORDER_LITTLE_ENDIAN,
                        (const uint8_t*)&respLen, sizeof(respLen));
-    memcpy(&buf[4], msg->m_response, XLINK_AUTH_NONCE_BYTES);
+    XMemcpy(&buf[4], msg->m_response, XLINK_AUTH_NONCE_BYTES);
     if (outLen)
         *outLen = total;
     return true;
@@ -157,10 +157,10 @@ bool XLinkAuth_decodeResponse(const uint8_t* buf, size_t length,
         return false;
     if (length < XLINK_AUTH_RESPONSE_HEADER + (size_t)respLen)
         return false;
-    memset(out, 0, sizeof(*out));
+    XMemset(out, 0, sizeof(*out));
     out->m_method = buf[0];
     out->m_len = respLen;
-    memcpy(out->m_response, &buf[XLINK_AUTH_RESPONSE_HEADER], respLen);
+    XMemcpy(out->m_response, &buf[XLINK_AUTH_RESPONSE_HEADER], respLen);
     return true;
 }
 
@@ -184,8 +184,8 @@ bool XLinkAuth_encodeResult(const XLinkAuthResultPayload* msg, uint8_t* buf,
     XMemory_write_data(&buf[2], XBYTE_ORDER_LITTLE_ENDIAN,
                        (const uint8_t*)&textLenU16, sizeof(textLenU16));
     if (textLen > 0)
-        memcpy(&buf[XLINK_AUTH_RESULT_HEADER], msg->m_text, textLen);
-    memcpy(&buf[XLINK_AUTH_RESULT_HEADER + textLen], msg->m_serverProof,
+        XMemcpy(&buf[XLINK_AUTH_RESULT_HEADER], msg->m_text, textLen);
+    XMemcpy(&buf[XLINK_AUTH_RESULT_HEADER + textLen], msg->m_serverProof,
            XLINK_AUTH_NONCE_BYTES);
     if (outLen)
         *outLen = total;
@@ -206,16 +206,16 @@ bool XLinkAuth_decodeResult(const uint8_t* buf, size_t length,
     need = XLINK_AUTH_RESULT_HEADER + (size_t)textLen + XLINK_AUTH_NONCE_BYTES;
     if (length < need)
         return false;
-    memset(out, 0, sizeof(*out));
+    XMemset(out, 0, sizeof(*out));
     out->m_status = buf[0];
     out->m_role = buf[1];
     out->m_textLen = textLen;
     if (textLen > 0) {
-        memcpy(out->m_text, &buf[XLINK_AUTH_RESULT_HEADER], textLen);
+        XMemcpy(out->m_text, &buf[XLINK_AUTH_RESULT_HEADER], textLen);
         if (textLen < XLINK_AUTH_TEXT_BYTES)
             out->m_text[textLen] = '\0';
     }
-    memcpy(out->m_serverProof,
+    XMemcpy(out->m_serverProof,
            &buf[XLINK_AUTH_RESULT_HEADER + textLen], XLINK_AUTH_NONCE_BYTES);
     return true;
 }
@@ -265,10 +265,10 @@ bool XLinkAuth_deriveHash(const char* password,
             XLinkAuth_secureZero(&current, sizeof(current));
             return false;
         }
-        memcpy(previous.bytes, current.bytes, sizeof(previous.bytes));
+        XMemcpy(previous.bytes, current.bytes, sizeof(previous.bytes));
     }
 
-    memcpy(outHash, previous.bytes, XLINK_AUTH_NONCE_BYTES);
+    XMemcpy(outHash, previous.bytes, XLINK_AUTH_NONCE_BYTES);
     XLinkAuth_secureZero(&previous, sizeof(previous));
     XLinkAuth_secureZero(&current, sizeof(current));
     return true;
@@ -299,7 +299,7 @@ bool XLinkAuth_computeServerProof(
     XByteArrayView view;
     if (!hash || !nonce || !outProof)
         return false;
-    memcpy(message, nonce, XLINK_AUTH_NONCE_BYTES);
+    XMemcpy(message, nonce, XLINK_AUTH_NONCE_BYTES);
     message[XLINK_AUTH_NONCE_BYTES] = XLINK_AUTH_PROOF_DOMAIN;
     view = XCryptographicHash_hmacInto(
         (char*)outProof, XLINK_AUTH_NONCE_BYTES,

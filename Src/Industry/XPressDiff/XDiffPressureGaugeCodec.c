@@ -53,7 +53,7 @@ static const XDiffPressureGaugeField s_diffPressureAllKeys[] = {
 static void diffCodecMakeSnapshot(XDiffPressureGaugeSnapshot* out,
                                   const XDiffPressureGauge* gauge)
 {
-    memset(out, 0, sizeof(*out));
+    XMemset(out, 0, sizeof(*out));
     if (!gauge) return;
     /* 值恒带出（无效时为 0），质量位由设备判定——解码方按需展示。 */
     (void)XDiffPressureGauge_value(gauge, &out->m_valueEng);
@@ -190,7 +190,7 @@ bool XDiffPressureGaugeCodec_stateFromBson(XDiffPressureGaugeSnapshot* out,
 {
     XBsonDocument* doc;
     if (!out) return false;
-    memset(out, 0, sizeof(*out));
+    XMemset(out, 0, sizeof(*out));
     if (!data || size == 0) return false;
     doc = XBsonDocument_create();
     if (!doc) return false;
@@ -208,7 +208,7 @@ bool XDiffPressureGaugeCodec_stateFromJson(XDiffPressureGaugeSnapshot* out,
 {
     XBsonDocument* doc;
     if (!out) return false;
-    memset(out, 0, sizeof(*out));
+    XMemset(out, 0, sizeof(*out));
     if (!data || size == 0) return false;
     doc = diffCodecJsonToDoc(data, size);
     if (!doc) return false;

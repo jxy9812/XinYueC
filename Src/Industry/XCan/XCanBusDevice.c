@@ -76,7 +76,7 @@ static bool nativeToPlatform(const XCanBusFrame* frame, XCanFrame* out)
     payload = XCanBusFrame_payload_const(frame);
     length = payload ? XByteArray_size_base(payload) : 0u;
     if (length > XCAN_CLASSIC_DATA_LENGTH) return false;   /* CAN FD 未支持 */
-    memset(out, 0, sizeof(*out));
+    XMemset(out, 0, sizeof(*out));
     out->m_id = XCanBusFrame_frameId(frame) &
                 (XCanBusFrame_hasExtendedFrameFormat(frame) ?
                  XCAN_EXTENDED_ID_MAX : XCAN_STANDARD_ID_MAX);
@@ -87,7 +87,7 @@ static bool nativeToPlatform(const XCanBusFrame* frame, XCanFrame* out)
     out->m_dlc = XCAN_DLC_AUTO;
     out->m_length = (uint8_t)length;
     if (length > 0u && payload)
-        memcpy(out->m_data, XByteArray_data((XByteArray*)(uintptr_t)payload), length);
+        XMemcpy(out->m_data, XByteArray_data((XByteArray*)(uintptr_t)payload), length);
     return true;
 }
 

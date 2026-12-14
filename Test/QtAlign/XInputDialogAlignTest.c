@@ -659,6 +659,73 @@ XQ_TEST(XInputDialog, doneEmitsValueSelected)
     XClassDelete(dlg);
 }
 
+/* ==================== ③b done 断开 open_2 接收者（QInputDialog::done） ===
+ * 对标 qinputdialog.cpp:1086-1110：QInputDialog::done 在 QDialog::done 与
+ * *ValueSelected 之后断开 receiverToDisconnectOnClose 并清记录。QDialog
+ * 的 done 是虚函数（qdialog.h:54），QDialog::accept/reject 即
+ * done(Accepted/Rejected)（qdialog.cpp:634-637/645-648）-> accept/reject
+ * 与二次 done 都经派生覆写、收口后 receiver 不再回调。旧实现 done 无
+ * 收口且 accept/reject 直调基类 done 绕过覆写 -> receiver 残留、二次
+ * done 重复回调——本用例逐条杀死旧行为。 */
+
+XQ_TEST(XInputDialog, doneDisconnectsOpenReceiver)
+{
+    XInputDialog* dlg = XInputDialog_create(NULL, 0);
+    XString* t;
+    XQ_REQUIRE(dlg != NULL);
+
+    /* ① open_2 记录 receiver；done(Accepted) 回调恰一次，随后断开。 */
+    xidSigReset();
+    t = XString_create_utf8("first");
+    XQ_REQUIRE(t != NULL);
+    XInputDialog_setTextValue(dlg, t);
+    XClassDelete((XClass*)t);
+    XInputDialog_open_2(dlg, (XObject*)dlg, xidTextSelSlot,
+                        XInputDialog_OpenTextValueSelected);
+    XInputDialog_done(dlg, (int)XDialogCode_Accepted);
+    XQ_EQ_I64(g_xidTextSel, 1);
+    XQ_EQ_STR(g_xidText, "first");
+    /* 二次 done：open_2 连接已在 done 内断开 -> 不再回调（旧实现计数 2）。 */
+    XInputDialog_done(dlg, (int)XDialogCode_Accepted);
+    XQ_EQ_I64(g_xidTextSel, 1);
+
+    /* ② 基类 accept() = done(Accepted) 虚分派（qdialog.cpp:634-637）：
+     * 必须走本类覆写（发确认信号并断开接收者）。旧实现直调基类 done
+     * -> 确认信号 0 次。 */
+    xidSigReset();
+    t = XString_create_utf8("accept");
+    XQ_REQUIRE(t != NULL);
+    XInputDialog_setTextValue(dlg, t);
+    XClassDelete((XClass*)t);
+    XInputDialog_open_2(dlg, (XObject*)dlg, xidTextSelSlot,
+                        XInputDialog_OpenTextValueSelected);
+    XDialog_accept((XDialog*)dlg);
+    XQ_EQ_I64(g_xidTextSel, 1);
+    XQ_EQ_STR(g_xidText, "accept");
+    XQ_EQ_I64(XDialog_result(&dlg->m_base), (int)XDialogCode_Accepted);
+    /* 收口后接收者已断开：再次 done 不重复回调（旧实现残留连接 -> 2）。 */
+    XInputDialog_done(dlg, (int)XDialogCode_Accepted);
+    XQ_EQ_I64(g_xidTextSel, 1);
+
+    /* ③ 基类 reject() = done(Rejected) 虚分派（qdialog.cpp:645-648）：
+     * 不发确认信号，但同样断开接收者（qinputdialog.cpp:1104-1109）。 */
+    xidSigReset();
+    t = XString_create_utf8("reject");
+    XQ_REQUIRE(t != NULL);
+    XInputDialog_setTextValue(dlg, t);
+    XClassDelete((XClass*)t);
+    XInputDialog_open_2(dlg, (XObject*)dlg, xidTextSelSlot,
+                        XInputDialog_OpenTextValueSelected);
+    XDialog_reject((XDialog*)dlg);
+    XQ_EQ_I64(g_xidTextSel, 0);
+    XQ_EQ_I64(XDialog_result(&dlg->m_base), (int)XDialogCode_Rejected);
+    /* 接收者已断开：随后 done(Accepted) 不再回调（旧实现残留连接 -> 1）。 */
+    XInputDialog_done(dlg, (int)XDialogCode_Accepted);
+    XQ_EQ_I64(g_xidTextSel, 0);
+
+    XClassDelete(dlg);
+}
+
 /* ==================== ④ 文本属性往返（不触发模态 exec） ==================== */
 
 XQ_TEST(XInputDialog, textPropertiesRoundTrip)

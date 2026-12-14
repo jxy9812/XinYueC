@@ -20,8 +20,11 @@
 #include "XRegularExpression.h" /* findRegex：正则版 find 复用框架正则引擎
                                   * （与 XTableWidget.c:42 的 findItems 同款；
                                   * 头文件自带 XRegularExpression_ON 守卫）。 */
-/* 链接外开（openExternalLinks=true）的平台服务；不可用时
-   XPlatformServices_openUrl_2 恒 false，激活路径兜底发 linkActivated。 */
+/* 链接外开（openExternalLinks=true）的平台服务。对标 Qt 6.8
+   qwidgettextcontrol.cpp:2956-2962：开关为真时只调外开、**无论成败都不
+   发 linkActivated**（Qt 忽略 openUrl 的返回值）；无平台集成
+   （XPLATFORMINTEGRATION_ON == 0 ⇔ QT_NO_DESKTOPSERVICES）时整段裁掉、
+   恒发 linkActivated。 */
 #include "XPlatformServices.h"
 
 #if XINPUTMETHOD_ON
@@ -215,6 +218,42 @@ static void xtc_invalidateLayout(XTextControl* self)
 }
 
 /**
+ * @brief      取逻辑行的块视觉信息（缩进/列表标记；无 provider 时全 0）。
+ * @details    [B2 2026-12-12] provider 由 XTextEdit 壳注册（对标 Qt
+ *             QTextBlockFormat/QTextListFormat 的绘制消费面）：
+ *             - 缩进 = blockIndent()（qtextdocumentlayout.cpp:842-858），
+ *               排版左界计入 totalLeftMargin（:3448-3450）；
+ *             - 标记由 drawListItem 绘制（:2098-2235）。
+ *             provider 缺省 NULL ⇒ out 保持全 0（既有 XPlainTextEdit/
+ *             XLineEdit 调用方逐像素不变）。out 恒被整块清零，provider
+ *             可以只填关心的字段。
+ * @param      self 目标控件；NULL 时 out 清零。
+ * @param      line 逻辑行号（0 起）。
+ * @param      out 输出块视觉信息（不得为 NULL）。
+ * @return     无返回值。
+ */
+static void xtc_blockVisualOf(const XTextControl* self, int line,
+                              XTextControlBlockVisual* out)
+{
+    if (!out) return;
+    XMemset(out, 0, sizeof(*out));
+    if (!self || !self->m_blockVisualFn || line < 0 ||
+        line >= self->m_lineCount)
+        return;
+    self->m_blockVisualFn(self->m_blockVisualUd, line, out);
+    if (out->indentPx < 0) out->indentPx = 0;
+}
+
+/** @brief 该逻辑行的块左缩进（px；provider 缺省/无缩进为 0）。 */
+static int xtc_blockIndentOf(const XTextControl* self, int line)
+{
+    XTextControlBlockVisual v;
+    if (!self || !self->m_blockVisualFn) return 0; /* 热路径零开销。 */
+    xtc_blockVisualOf(self, line, &v);
+    return v.indentPx;
+}
+
+/**
  * @brief      折行宽度（px）：按换行模式给出口径；0 = 不折。
  * @details    对标 Qt 6.8 QTextEditPrivate::relayoutDocument
  *             （qtextedit.cpp:1536-1544）：
@@ -329,10 +368,11 @@ static void xtc_resetDocument(XTextControl* self, const char* text,
 /**
  * @brief      可视行 [from,to) 的行盒度量（基字体 + 覆盖段最大字号）。
  * @details    SP-02B：行盒按该行各段字体的 ascent/descent 取最大值
- *             （只增高不缩小，保持既有基行盒下限）。对标 Qt QTextLine 的
+ *             （跟随段内最大字号；基行盒保留下限）。对标 Qt QTextLine 的
  *             行高口径：逐 item 取字体 ascent/descent 后行盒为
  *             max(ascent)+max(descent)（qtextlayout.cpp:1942-1965 的
- *             字体度量链与 :2747-2748 的 ascent+descent 口径）。
+ *             字体度量链与 :2747-2748 的 ascent+descent 口径；B5 订正：
+ *             6.8.3 实码 merge 点在 :1886-1898 的逐 item qMax）。
  *             裁剪档（XTEXTDOCUMENT_ON=0）无覆盖段 ⇒ 恒基字体度量。
  *             [B6 2026-12-07] 行盒构造逐段消费格式段（xtc_formatRowMetrics
  *             按段 xtc_formatFontFromSpan 取 ascent/descent）；段级前景/
@@ -375,7 +415,13 @@ static void xtc_rowFontMetrics(const XTextControl* self, int line,
     (void)from;
     (void)to;
 #endif
-    /* 只增高不缩小：基行盒是下限（有界子集，避免小字号段压缩既有行高）。 */
+    /* [B5 2026-12-08 口径订正] 行盒 = max(基行盒, 段内最大字号行盒)：
+       行高**跟随段内最大字号**（段字体 ascent/descent 已在
+       xtc_formatRowMetrics 分别并入 max——Qt 6.8 qtextlayout.cpp:1886-1898
+       的 layout_helper 逐 item `qMax` 同构），同时基行盒是下限（有界子集，
+       避免行内全为小字号段时行高压缩到基行盒之下——Qt 的行盒纯由行内
+       item 决定、无此下限；本层光标/滚动以基行高为基准，登记为有界差异，
+       台账 SP-02 残差「无 Qt leading 精确行高」同源）。 */
     if (self) {
         if (ascent < self->m_lineAscent) ascent = self->m_lineAscent;
         if (ascent + descent < self->m_lineHeight)
@@ -458,16 +504,25 @@ static int xtc_rowAlignOffset(const XTextControl* self,
                               const XTextControlVisualRow* row)
 {
     int avail;
+    int indent;
     int slack;
     int alignment;
     if (!self || !row) return 0;
+    /* [B2 2026-12-12] 块左缩进先行：Qt 排版左界 = x_left + totalLeftMargin
+       （blockFormat.leftMargin + blockIndent，qtextdocumentlayout.cpp:
+       3448-3450），对齐余量在扣掉缩进后的内容盒内计算。无 provider/
+       非列表行 indent=0 ⇒ 与改前逐像素相同。 */
+    indent = xtc_blockIndentOf(self, row->line);
     avail = self->m_textWidth;
-    if (avail <= 0 || row->width >= avail) return 0;
+    if (avail <= 0) return indent;
+    avail -= indent;
+    if (avail < 0) avail = 0;
+    if (row->width >= avail) return indent;
     slack = avail - row->width;
     alignment = xtc_lineAlignmentOf(self, row->line);
-    if (alignment & (int)XTextControlAlign_Right) return slack;
-    if (alignment & (int)XTextControlAlign_HCenter) return slack / 2;
-    return 0;
+    if (alignment & (int)XTextControlAlign_Right) return indent + slack;
+    if (alignment & (int)XTextControlAlign_HCenter) return indent + slack / 2;
+    return indent;
 }
 
 /* ==================== 两端对齐（P0-26，对标 QTextEngine::justify） ==== */
@@ -521,6 +576,7 @@ static XtcRowJustify xtc_rowJustifyOf(const XTextControl* self,
 {
     XtcRowJustify jc;
     int rowEnd;
+    int avail;
     int p;
     int extra;
     XMemset(&jc, 0, sizeof(jc));
@@ -537,9 +593,12 @@ static XtcRowJustify xtc_rowJustifyOf(const XTextControl* self,
     if (rowIndex + 1 >= self->m_visualCount ||
         self->m_visualRows[rowIndex + 1].line != row->line)
         return jc;
-    /* 行溢出/无可用宽：不分摊（Qt need<0 早退同口径）。 */
-    if (self->m_textWidth <= 0 || row->width >= self->m_textWidth) return jc;
     rowEnd = row->start + row->len;
+    /* 行溢出/无可用宽：不分摊（Qt need<0 早退同口径）。块左缩进从可用宽
+       扣减（[B2 2026-12-12]：Qt justify 的 line width = right−left，
+       left 含 totalLeftMargin，qtextdocumentlayout.cpp:3448-3450）。 */
+    avail = self->m_textWidth - xtc_blockIndentOf(self, row->line);
+    if (avail <= 0 || row->width >= avail) return jc;
     /* 行尾空白不参与分摊（Qt :2459-2466 去尾随空白）。 */
     while (rowEnd > row->start && xtc_isSpaceByte(vtext[rowEnd - 1]))
         --rowEnd;
@@ -547,7 +606,7 @@ static XtcRowJustify xtc_rowJustifyOf(const XTextControl* self,
     for (p = row->start; p < rowEnd; ++p)
         if (xtc_isSpaceByte(vtext[p])) ++jc.gapTotal;
     if (jc.gapTotal <= 0) return jc; /* 无词间空隙：无处分摊，保持原宽。 */
-    extra = self->m_textWidth - row->width;
+    extra = avail - row->width;
     jc.bonus = extra / jc.gapTotal;
     jc.rem = extra % jc.gapTotal;
     jc.active = true;
@@ -1052,7 +1111,15 @@ static void xtc_rebuildLayout(XTextControl* self)
         const char* text = xtc_visualLineText(self, i, &heap);
         int len = xtc_visualLineLen(self, i);
         bool ok;
-        if (wrapW <= 0 && maxCols < 0) {
+        /* [B2 2026-12-12] 块左缩进从折行宽扣减：Qt 排版每行可用宽 =
+           right − left，left 含 totalLeftMargin（blockIndent），
+           qtextdocumentlayout.cpp:3448-3461。无缩进行逐值不变。 */
+        int lineWrapW = wrapW;
+        if (lineWrapW > 0) {
+            lineWrapW -= xtc_blockIndentOf(self, i);
+            if (lineWrapW < 0) lineWrapW = 0;
+        }
+        if (lineWrapW <= 0 && maxCols < 0) {
             /* 不折行：可视行与逻辑行 1:1（对标 NoWrap）。 */
             XFont font;
             int w;
@@ -1065,8 +1132,8 @@ static void xtc_rebuildLayout(XTextControl* self)
         } else {
             ok = xtc_layoutLine(self, self->m_wordWrapMode, &self->m_font,
                                 &self->m_visualRows, &self->m_visualCount,
-                                &self->m_visualCap, i, text, len, wrapW,
-                                maxCols);
+                                &self->m_visualCap, i, text, len,
+                                lineWrapW, maxCols);
         }
         /* 释放先行于失败收口：组合行堆缓冲不能随 break 逃逸
            （对照增量路径 xtc_incrementalLayoutLine 的统一收尾）。 */
@@ -1165,6 +1232,11 @@ static bool xtc_incrementalLayoutLine(XTextControl* self, int line)
         return false;
     wrapW = xtc_wrapWidthOf(self);
     maxCols = xtc_wrapColumnsOf(self);
+    /* [B2 2026-12-12] 与全量重建同口径：块左缩进从该行折行宽扣减。 */
+    if (wrapW > 0) {
+        wrapW -= xtc_blockIndentOf(self, line);
+        if (wrapW < 0) wrapW = 0;
+    }
     text = xtc_visualLineText(self, line, &heap);
     len = xtc_visualLineLen(self, line);
     if (wrapW <= 0 && maxCols < 0) {
@@ -2333,6 +2405,13 @@ static void xtc_afterContentsChanged(XTextControl* self, int oldLineCount,
 #if XTEXTDOCUMENT_ON
 #define XTC_FORMAT_SPAN_MAX 512
 
+/* [B5 2026-12-08] 段派生 fail-closed 触发计数（进程级累计，诊断观测用；
+ * 正常输入恒 0——片段字节累计与 toPlainText 归一长度完全同源，只有
+ * 未来口径漂移/分配异常才会递增。公开查询口
+ * XTextControl_formatSpanDeriveFailedCount 供回归观测（负断言），
+ * 对齐 Qt 无此口径（Qt 的 fragment 模型不存在本层覆盖段派生这一步）。 */
+static int s_formatSpanDeriveFailCount = 0;
+
 /** @brief 清空覆盖段（释放族名堆串；保留数组容量）。 */
 static void xtc_formatSpansClear(XTextControl* self)
 {
@@ -3003,13 +3082,26 @@ static void xtc_formatSpansFromDocument(XTextControl* self)
     }
     /* fail-closed：累计位置必须等于编辑行模型纯文本长度（toPlainText 与
        片段字节在归一/图片占位上完全对齐）；不等则清空段，宁可无格式也
-       不把段贴到错误字符。 */
+       不把段贴到错误字符。
+       [B5 2026-12-08] 触发不再静默：进程级计数 +1 并打一条诊断日志
+       （XPrintf 同款，XTextDocument.c:5828 的 <style> 上限日志先例）——
+       正常输入永不触发，触发即「派生算法与归一口径失配」，无日志时
+       表现只是「格式悄悄消失」无从排查。回归经
+       XTextControl_formatSpanDeriveFailedCount 锁**负断言**（正常装载
+       不递增）：触发路径需两条链归一口径漂移才可达（片段经
+       XString_create_utf8 存内码缓冲，派生与 toPlainText 同源），
+       届时日志与计数同时可观测。 */
     {
         char* lineText = XTextControl_toPlainText(self);
         if (lineText) {
             int expect = (int)XStrlen(lineText);
             XFree_System(lineText);
             if (pos != expect) {
+                XPrintf("[XTextControl] 段派生 fail-closed：片段累计字节 %d"
+                        " != 纯文本字节 %d，清空 %d 个覆盖段（宁可无格式"
+                        "也不贴错字符）\n", pos, expect,
+                        self->m_formatSpanCount);
+                ++s_formatSpanDeriveFailCount;
                 xtc_formatSpansClear(self);
                 xtc_invalidateLayout(self);
                 return;
@@ -4267,20 +4359,30 @@ static void xtc_activateLinkUnderCursor(XTextControl* self)
     }
     xtc_repaintOldAndNewSelection(self, self->m_cursorPosition,
                                   self->m_cursorPosition);
-    /* openExternalLinks（P0-12，对标 QLabel/QTextBrowser 的同名开关）：
-       true 时交平台服务外开（XPlatformServices_openUrlOnce）；
-       **打开失败（无桌面后端/内嵌平台恒 false）仍兜底发 linkActivated**，
-       不静默丢信号。false 时直接发 linkActivated 由应用层决定。 */
-    if (self->m_openExternalLinks) {
-        bool opened = false;
+    /* openExternalLinks（P0-12，对标 QLabel/QTextBrowser 的同名开关；
+       Qt 原文 qwidgettextcontrol.cpp:2956-2962）：
+       ```
+       #ifndef QT_NO_DESKTOPSERVICES
+           if (openExternalLinks)
+               QDesktopServices::openUrl(href);   // 返回值被忽略
+           else
+       #endif
+               emit linkActivated(href);
+       ```
+       即开关为真时只交平台服务外开，**无论成功与否都不发 linkActivated**
+       （Qt 不看 openUrl 的 bool 结果，与 XLabel::label_activateLink 同口径）；
+       为假才发信号。编译期无平台集成（XPLATFORMINTEGRATION_ON == 0 ⇔ Qt 的
+       QT_NO_DESKTOPSERVICES）时整段外开被裁掉 ⇒ 恒发信号。
+       旧实现的「外开失败兜底发 linkActivated」与外链开关契约相反，已订正。 */
 #if XPLATFORMINTEGRATION_ON
-        opened = XPlatformServices_openUrlOnce(href);
-#endif /* XPLATFORMINTEGRATION_ON */
-        if (opened) {
-            XFree_System(href);
-            return;
-        }
+    if (self->m_openExternalLinks) {
+        XPlatformServices_openUrlOnce(href);
+        XFree_System(href);
+        return;
     }
+#else
+    /* 无平台集成（⇔ QT_NO_DESKTOPSERVICES）：外开整段裁掉，落下去发信号。 */
+#endif /* XPLATFORMINTEGRATION_ON */
     xtc_emitString(self, XTextControl_linkActivated_signal, href);
     XFree_System(href);
 }
@@ -5570,6 +5672,91 @@ static int xtc_drawRun(XTextControl* self, XPainter* painter, int line,
 }
 
 /**
+ * @brief      绘制列表项标记（编辑态块缩进的可见面；对标 Qt drawListItem）。
+ * @details    [B2 2026-12-12] Qt 的 QTextEdit 编辑态按文档排版绘制：
+ *             drawList 在首行正文左侧画标记（qtextdocumentlayout.cpp:
+ *             2059 调 drawListItem、:2098-2234 实现）——无序标记尺寸 =
+ *             行距/3（:2147-2148），右缘贴「正文左缘 − 一个空格宽 −
+ *             标记宽」（:2158-2162 xoff），垂直在行内居中；有序标记 =
+ *             QTextList::itemText 实测宽（:2139-2142）按首行基线绘制
+ *             （:2210-2214）。
+ *             本函数只在**首可视行**绘制一次（Qt 取 layout lineAt(0)），
+ *             纯文本/无标记行 provider 返回全 0 ⇒ 不落任何像素。
+ * @param      self 目标控件；NULL 无操作。
+ * @param      painter 活动画刷；NULL 无操作。
+ * @param      row 当前可视行；NULL 无操作。
+ * @param      rowIndex 可视行下标（判是否首可视行）。
+ * @param      rowTop 行顶 y（内容坐标）。
+ * @param      rowH 行高。
+ * @param      alignX 行起笔 x（已含块缩进与对齐余量）。
+ * @param      textColor 正文色（标记同色，Qt 用块字符格式前景/调色板
+ *             Text）。
+ * @return     无返回值。
+ */
+static void xtc_drawBlockMarker(const XTextControl* self, XPainter* painter,
+                                const XTextControlVisualRow* row,
+                                int rowIndex, int rowTop, int rowH,
+                                int alignX, uint32_t textColor)
+{
+    XTextControlBlockVisual v;
+    XFont font;
+    int mkW;
+    int x;
+    if (!self || !painter || !row || rowIndex < 0) return;
+    /* 同一逻辑行只在首可视行画一次（Qt drawListItem 只取 lineAt(0)）。 */
+    if (rowIndex > 0 && self->m_visualRows &&
+        self->m_visualRows[rowIndex - 1].line == row->line)
+        return;
+    xtc_blockVisualOf(self, row->line, &v);
+    if (!v.markerText[0] && v.bulletStyle == 0) return;
+    XMemcpy(&font, &self->m_font, sizeof(XFont));
+    if (v.markerText[0]) {
+        mkW = XPainter_textWidthRange(&font, v.markerText, 0,
+                                      (int)XStrlen(v.markerText));
+    } else {
+        mkW = self->m_lineHeight / 3; /* Qt：lineSpacing()/3（:2147-2148）。 */
+        if (mkW < 3) mkW = 3;
+    }
+    /* 右缘贴正文左缘前一个空格（Qt xoff ", -spaceW,-markerW"，:2158-2162）；
+       空格实测宽为 0 的位图档退化为紧贴。 */
+    x = alignX - XPainter_textWidthRange(&font, " ", 0, 1) - mkW;
+    if (x < 0) x = 0;
+    XPainter_save(painter);
+    if (v.markerText[0]) {
+        /* 有序标记：按首行基线绘制（Qt :2210-2214 用 QTextLayout 画
+           itemText，基线即正文行基线）。 */
+        XPainter_setFont(painter, &font);
+        XPainter_drawText(painter, x, rowTop + xtc_rowAscentOf(self, rowIndex),
+                          v.markerText, textColor);
+        XPainter_restore(painter);
+        return;
+    }
+    {
+        XRect b;
+        int by = rowTop + (rowH - mkW) / 2; /* 行内垂直居中（Qt :2161）。 */
+        XRect_init(&b, x, by, mkW, mkW);
+        if (v.bulletStyle == 3) {
+            /* ListSquare：实心方块（Qt :2217-2219 fillRect）。 */
+            XPainter_fillRect(painter, &b, textColor);
+        } else {
+#if XPAINTER_BRUSH_ON
+            /* Disc 填充、Circle 只描边（QBrush::NoBrush 语义）。 */
+            if (v.bulletStyle == 1)
+                XPainter_setBrush(painter, textColor);
+            else
+                XPainter_setBrush_2(painter, XPainterBrushStyle_NoBrush);
+#endif /* XPAINTER_BRUSH_ON */
+            XPainter_setPen(painter, textColor);
+            XPainter_drawEllipse(painter, &b);
+#if XPAINTER_BRUSH_ON
+            XPainter_setBrush_2(painter, XPainterBrushStyle_NoBrush);
+#endif /* XPAINTER_BRUSH_ON */
+        }
+    }
+    XPainter_restore(painter);
+}
+
+/**
  * @brief      绘制入口（对标 drawContents → layout draw + PaintContext）。
  * @details    逐可视行渲染（软换行后一行逻辑行折为多可视行，对标
  *             QTextLayout 逐 Line 绘制）：组合行先把 preedit splice 进
@@ -5727,6 +5914,13 @@ void XTextControl_draw(XTextControl* self, XPainter* painter, const XRect* rect)
             }
         }
 
+        /* 0.5) 列表项标记（[B2 2026-12-12] 编辑态块缩进的可见面）：与
+           Qt drawListItem 同拍——在首可视行正文左侧、行带裁剪内绘制
+           （qtextdocumentlayout.cpp:2059/:2098-2235）；无 provider/无标记
+           行零操作（XPlainTextEdit/XLineEdit 逐字节不变）。 */
+        if (self->m_blockVisualFn)
+            xtc_drawBlockMarker(self, painter, row, r, rowTop, rowH, alignX,
+                                textColor);
         /* 1) 文本底色覆盖（XTextEdit::setTextBackgroundColor 下发，P0-25）：
            叠加顺序 = 壳控件背景 → 文本底色 → 选区/额外选择集 → 文字。
            justify 行底色与撑宽后的文字同宽（rowDrawW）。 */
@@ -6250,6 +6444,16 @@ bool XTextControl_formatSpanAt(const XTextControl* self, int position,
 int XTextControl_formatSpanCount(const XTextControl* self)
 {
     return self ? self->m_formatSpanCount : 0;
+}
+
+int XTextControl_formatSpanDeriveFailedCount(void)
+{
+    /* [B5 2026-12-08] 段派生 fail-closed 触发计数（进程级累计）。 */
+#if XTEXTDOCUMENT_ON
+    return s_formatSpanDeriveFailCount;
+#else
+    return 0; /* 裁剪档无覆盖段 ⇒ 派生入口不存在，恒不触发。 */
+#endif
 }
 
 void XTextControl_currentCharFormatEx(const XTextControl* self,
@@ -7219,6 +7423,9 @@ XSize XTextControl_size(const XTextControl* self)
            基字体度量会让大字号段的可达宽度偏小（横向滚动不可达）。 */
         int w = xtc_rowMeasureRange(self, i, &font, xtc_lineText(self, i), 0,
                                     xtc_lineLen(self, i));
+        /* [B2 2026-12-12] 块左缩进计入可见内容宽（NoWrap 下缩进 + 正文
+           决定横向滚动范围；纯文本 indent=0 ⇒ 逐值不变）。 */
+        w += xtc_blockIndentOf(self, i);
         if (w > contentWidth) contentWidth = w;
     }
     /* 浅拷贝不拥有堆串:无需释放(所有权在 self->m_font)。 */
@@ -7444,6 +7651,23 @@ XString* XTextControl_anchorAt(const XTextControl* self, const XPoint* pos)
     if (!self || !pos) return XString_create_utf8("");
     posHit = XTextControl_hitTest(self, pos,
                                   (int)XTextControlHitTestAccuracy_FuzzyHit);
+    href = xtc_anchorHit(self, posHit);
+    out = XString_create_utf8(href ? href : "");
+    if (href) XFree_System(href);
+    return out;
+}
+
+XString* XTextControl_anchorAtExact(const XTextControl* self, const XPoint* pos)
+{
+    char* href;
+    XString* out;
+    int posHit;
+    if (!self || !pos) return XString_create_utf8("");
+    posHit = XTextControl_hitTest(self, pos,
+                                  (int)XTextControlHitTestAccuracy_ExactHit);
+    /* Qt anchorAt：hitTest(ExactHit) 未命中返回 -1 ⇒ 空串
+       （qplaintextedit.cpp:1380-1384），不把行尾/字形间隙钳位到锚点。 */
+    if (posHit < 0) return XString_create_utf8("");
     href = xtc_anchorHit(self, posHit);
     out = XString_create_utf8(href ? href : "");
     if (href) XFree_System(href);
@@ -7946,6 +8170,30 @@ int XTextControl_lineAlignment(const XTextControl* self, int line)
     return xtc_lineAlignmentOf(self, line);
 }
 
+void XTextControl_setBlockVisualProvider(XTextControl* self,
+                                         XTextControlBlockVisualFunc fn,
+                                         void* ud)
+{
+    if (!self) return;
+    if (self->m_blockVisualFn == fn && self->m_blockVisualUd == ud) return;
+    self->m_blockVisualFn = fn;
+    self->m_blockVisualUd = ud;
+    /* [B2 2026-12-12] 块缩进参与折行宽（行起笔 x 与对齐余量在绘制/查询
+       时按 provider 实时算，但折行结果是缓存）⇒ 与逐行对齐 provider 的
+       「只重绘」不同，这里必须失效布局缓存并触发整树重排。 */
+    xtc_invalidateLayout(self);
+    xtc_emitRect(self, XTextControl_updateRequest_signal, NULL);
+    xtc_emitVoid(self, XTextControl_microFocusChanged_signal);
+}
+
+void XTextControl_blockVisualChanged(XTextControl* self)
+{
+    if (!self) return;
+    xtc_invalidateLayout(self);
+    xtc_emitRect(self, XTextControl_updateRequest_signal, NULL);
+    xtc_emitVoid(self, XTextControl_microFocusChanged_signal);
+}
+
 /* ==================== 公共 API：标准右键菜单 ==================== */
 
 #if XMENU_ON
@@ -8001,6 +8249,117 @@ XMenu* XTextControl_createStandardContextMenu(XTextControl* self)
     ops.selectAll = xtc_menuSelectAll;
     ops.canSelectAll = xtc_menuCanSelectAll;
     return XTextMenu_createStandard(&ops);
+}
+
+/**
+ * @brief 带位置菜单的动作判定上下文（XObject 派生，随菜单析构级联释放）。
+ * @details m_base 必须是第一个成员；判定回调在 XTextMenu_createStandard 内
+ *          同步调用，动作回调在菜单触发时才调，故 ud 需要活到菜单析构。
+ */
+typedef struct XtcMenuAtCtx
+{
+    XObject m_base;        /**< 基类成员；必须是第一个。 */
+    XTextControl* ctl;     /**< 控件 self（动作回调透传）。 */
+    bool selAtPos;         /**< 点击处落在当前选区内。 */
+    bool linkAtPos;        /**< 点击处命中锚点（映射 Qt 的链接复制动作）。 */
+} XtcMenuAtCtx;
+
+/* 撤销/重做/粘贴/全选沿用无参版判定，仅把 ud 从控件换成上下文。 */
+static bool xtc_menuAtCanUndo(void* ud)
+{ return xtc_menuCanUndo(((XtcMenuAtCtx*)ud)->ctl); }
+static bool xtc_menuAtCanRedo(void* ud)
+{ return xtc_menuCanRedo(((XtcMenuAtCtx*)ud)->ctl); }
+static bool xtc_menuAtCanPaste(void* ud)
+{ return xtc_menuCanPaste(((XtcMenuAtCtx*)ud)->ctl); }
+static bool xtc_menuAtCanSelectAll(void* ud)
+{ return xtc_menuCanSelectAll(((XtcMenuAtCtx*)ud)->ctl); }
+static void xtc_menuAtUndo(void* ud) { xtc_menuUndo(((XtcMenuAtCtx*)ud)->ctl); }
+static void xtc_menuAtRedo(void* ud) { xtc_menuRedo(((XtcMenuAtCtx*)ud)->ctl); }
+static void xtc_menuAtPaste(void* ud) { xtc_menuPaste(((XtcMenuAtCtx*)ud)->ctl); }
+static void xtc_menuAtSelectAll(void* ud)
+{ xtc_menuSelectAll(((XtcMenuAtCtx*)ud)->ctl); }
+
+/** @brief 点击处有选区或锚点才允许复制/剪切/删除（位置敏感）。 */
+static bool xtc_menuAtCanCopy(void* ud)
+{
+    XtcMenuAtCtx* c = (XtcMenuAtCtx*)ud;
+    return c->selAtPos || c->linkAtPos;
+}
+static bool xtc_menuAtCanCut(void* ud)
+{ return ((XtcMenuAtCtx*)ud)->selAtPos; }
+static bool xtc_menuAtCanDelete(void* ud)
+{ return ((XtcMenuAtCtx*)ud)->selAtPos; }
+static void xtc_menuAtCopy(void* ud) { xtc_menuCopy(((XtcMenuAtCtx*)ud)->ctl); }
+static void xtc_menuAtCut(void* ud) { xtc_menuCut(((XtcMenuAtCtx*)ud)->ctl); }
+static void xtc_menuAtDelete(void* ud)
+{ xtc_menuDelete(((XtcMenuAtCtx*)ud)->ctl); }
+
+XMenu* XTextControl_createStandardContextMenuAt(XTextControl* self,
+                                                const XPoint* contentPos)
+{
+    XMenu* menu;
+    XtcMenuAtCtx* ctx;
+    XTextMenuOps ops;
+    bool editable;
+    int hit;
+    int exact;
+    int lo;
+    int hi;
+    char* href;
+    if (!self || !contentPos)
+        return XTextControl_createStandardContextMenu(self);
+    editable = (self->m_interactionFlags &
+                (int)XTextControlInteraction_TextEditable) != 0;
+    ctx = (XtcMenuAtCtx*)XMalloc_System(sizeof(*ctx));
+    if (!ctx) return NULL;
+    XObject_init(&ctx->m_base);
+    Set_Class_Memory(&ctx->m_base, XCLASS_DEFAULT_MEMORY_TYPE);
+    Set_Class_IsHeap(&ctx->m_base, true);
+    ctx->ctl = self;
+    ctx->selAtPos = false;
+    ctx->linkAtPos = false;
+    /* 选区判定走 FuzzyHit（与 cursorForPosition 同口径），锚点判定走
+       ExactHit（与 QPlainTextEdit::anchorAt 同口径）。 */
+    hit = XTextControl_hitTest(self, contentPos,
+                               (int)XTextControlHitTestAccuracy_FuzzyHit);
+    if (hit >= 0) {
+        lo = self->m_cursorPosition < self->m_cursorAnchor
+                 ? self->m_cursorPosition : self->m_cursorAnchor;
+        hi = self->m_cursorPosition < self->m_cursorAnchor
+                 ? self->m_cursorAnchor : self->m_cursorPosition;
+        ctx->selAtPos = (hi > lo) && (hit >= lo) && (hit < hi);
+    }
+    exact = XTextControl_hitTest(self, contentPos,
+                                 (int)XTextControlHitTestAccuracy_ExactHit);
+    if (exact >= 0) {
+        href = xtc_anchorHit(self, exact);
+        ctx->linkAtPos = (href && href[0] != '\0');
+        if (href) XFree_System(href);
+    }
+    XMemset(&ops, 0, sizeof(ops));
+    ops.ud = ctx;
+    if (editable) {
+        ops.undo = xtc_menuAtUndo;
+        ops.canUndo = xtc_menuAtCanUndo;
+        ops.redo = xtc_menuAtRedo;
+        ops.canRedo = xtc_menuAtCanRedo;
+        ops.cut = xtc_menuAtCut;
+        ops.canCut = xtc_menuAtCanCut;
+        ops.paste = xtc_menuAtPaste;
+        ops.canPaste = xtc_menuAtCanPaste;
+        ops.del = xtc_menuAtDelete;
+        ops.canDel = xtc_menuAtCanDelete;
+    }
+    ops.copy = xtc_menuAtCopy;
+    ops.canCopy = xtc_menuAtCanCopy;
+    ops.selectAll = xtc_menuAtSelectAll;
+    ops.canSelectAll = xtc_menuAtCanSelectAll;
+    menu = XTextMenu_createStandard(&ops);
+    if (menu)
+        XObject_setParent(&ctx->m_base, (XObject*)menu);
+    else
+        XClassDelete((XClass*)ctx);
+    return menu;
 }
 
 #endif /* XMENU_ON */

@@ -50,6 +50,7 @@
 
 #if defined(__linux__)
 #include <sys/file.h>
+#include "XMemory.h"
 #endif
 
 /* ==========================================================================
@@ -131,11 +132,11 @@ static char* xlfnPathToUtf8(const uint16_t* path)
         ++units;
     /* UTF-8 最坏 4 字节/码元 + 结尾 NUL */
     need = units * 4 + 1;
-    buf = (char*)malloc(need);
+    buf = (char*)XMalloc_System(need);
     if (!buf)
         return NULL;
     if (xlfnUtf16ToUtf8(path, buf, need) == 0 && units > 0) {
-        free(buf);
+        XFree_System(buf);
         return NULL;
     }
     return buf;
@@ -204,7 +205,7 @@ XLockFileNativeResult XLockFileNative_openExclusive(const uint16_t* path,
 
     /* O_EXCL 是锁语义的基础：已存在必失败（对标 Qt 的 CREATE_NEW） */
     fd = open(pathUtf8, O_RDWR | O_CREAT | O_EXCL, 0666);
-    free(pathUtf8);
+    XFree_System(pathUtf8);
     if (fd < 0) {
         switch (errno) {
         case EEXIST:
@@ -272,7 +273,7 @@ bool XLockFileNative_readContents(const uint16_t* path, char* buffer,
     if (!pathUtf8)
         return false;
     fd = open(pathUtf8, O_RDONLY);
-    free(pathUtf8);
+    XFree_System(pathUtf8);
     if (fd < 0)
         return false;
 
@@ -307,7 +308,7 @@ bool XLockFileNative_removeFile(const uint16_t* path)
     if (!pathUtf8)
         return false;
     rc = unlink(pathUtf8);
-    free(pathUtf8);
+    XFree_System(pathUtf8);
     return rc == 0;
 }
 
@@ -321,7 +322,7 @@ bool XLockFileNative_fileExists(const uint16_t* path)
     if (!pathUtf8)
         return false;
     rc = access(pathUtf8, F_OK);
-    free(pathUtf8);
+    XFree_System(pathUtf8);
     return rc == 0;
 }
 
@@ -482,10 +483,10 @@ bool XLockFileNative_fileAgeMsecs(const uint16_t* path, int64_t* msecsOut)
     if (!pathUtf8)
         return false;
     if (stat(pathUtf8, &st) != 0) {
-        free(pathUtf8);
+        XFree_System(pathUtf8);
         return false;
     }
-    free(pathUtf8);
+    XFree_System(pathUtf8);
     if (clock_gettime(CLOCK_REALTIME, &now) != 0)
         return false;
     ageMs = ((int64_t)now.tv_sec - (int64_t)st.st_mtime) * 1000

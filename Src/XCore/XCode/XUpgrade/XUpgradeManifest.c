@@ -86,7 +86,7 @@ static int XUpgradeManifest_compareBytes(const char* lhs, const char* rhs, size_
     int order;
     if (length == 0)
         return 0;
-    order = memcmp(lhs, rhs, length);
+    order = XMemcmp(lhs, rhs, length);
     if (order < 0)
         return -1;
     if (order > 0)
@@ -268,7 +268,7 @@ static bool XUpgradeManifest_storeString(char* dst, uint32_t cap, const char* ut
     }
     if (mode == XUpgradeManifestCopy_Token && !XUpgradeManifest_isValidPathToken(utf8, length))
         return false;
-    memcpy(dst, utf8, length);
+    XMemcpy(dst, utf8, length);
     dst[length] = '\0';
     return true;
 }
@@ -585,7 +585,7 @@ static bool XUpgradeManifest_parseComponent(XUpgradeManifestComponent* component
     if (ok)
         ok = XUpgradeManifest_isValidSha256Hex(sha256Text);
     if (ok)
-        memcpy(component->m_sha256, sha256Text, XUPGRADE_SHA256_HEX_MAX);
+        XMemcpy(component->m_sha256, sha256Text, XUPGRADE_SHA256_HEX_MAX);
     if (ok) {
         found = XUpgradeManifest_findValue(object, "requires", &requires);
         if (found < 0)
@@ -724,7 +724,7 @@ bool XUpgradeManifest_parse(XUpgradeManifest* out, const char* jsonUtf8, size_t 
     bool ok;
     if (!out)
         return false;
-    memset(out, 0, sizeof(XUpgradeManifest));
+    XMemset(out, 0, sizeof(XUpgradeManifest));
     if (!jsonUtf8 || lengthBytes == 0)
         return false;
     /* 契约输入不必以 NUL 结尾：按精确长度拷贝后交给解析器，
@@ -747,7 +747,7 @@ bool XUpgradeManifest_parse(XUpgradeManifest* out, const char* jsonUtf8, size_t 
     XClassDelete(document);
     if (!ok) {
         XERROR_PRINTF("XUpgradeManifest: manifest invalid (schema/field/rule), rejected");
-        memset(out, 0, sizeof(XUpgradeManifest));
+        XMemset(out, 0, sizeof(XUpgradeManifest));
     }
     return ok;
 }
@@ -899,7 +899,7 @@ static void XUpgradeManifest_canonWriteRaw(XUpgradeManifestCanonWriter* writer,
         writer->overflow = true;
         return;
     }
-    memcpy(writer->buffer + writer->length, bytes, length);
+    XMemcpy(writer->buffer + writer->length, bytes, length);
     writer->length += (uint32_t)length;
 }
 

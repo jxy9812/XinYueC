@@ -4,6 +4,7 @@
  */
 
 #include "XPrintf.h"
+#include "XMemory.h"
 #include "XServerChanTest.h"
 
 #include "XCoreApplication.h"
@@ -28,7 +29,7 @@ static bool xserverchan_test_bytes_equal(const XByteArray* value, const char* ex
 {
     size_t expectedSize = expected ? strlen(expected) : 0;
     return value && XByteArray_size_base(value) == expectedSize &&
-        (expectedSize == 0 || memcmp(XByteArray_constData((XByteArray*)value),
+        (expectedSize == 0 || XMemcmp(XByteArray_constData((XByteArray*)value),
                                      expected, expectedSize) == 0);
 }
 
@@ -37,7 +38,7 @@ static bool xserverchan_test_bytes_starts_with(const XByteArray* value, const ch
     size_t valueSize = value ? XByteArray_size_base(value) : 0;
     size_t expectedSize = expected ? strlen(expected) : 0;
     return value && valueSize >= expectedSize &&
-        (expectedSize == 0 || memcmp(XByteArray_constData((XByteArray*)value),
+        (expectedSize == 0 || XMemcmp(XByteArray_constData((XByteArray*)value),
                                      expected, expectedSize) == 0);
 }
 
@@ -151,12 +152,12 @@ static void xserverchan_test_live_send(void)
     XPrintf("请输入 SendKey（不会打印或保存到源码）：");
     fflush(stdout);
     if (scanf("%255s", sendKey) != 1 || !sendKey[0]) {
-        memset(sendKey, 0, sizeof(sendKey));
+        XMemset(sendKey, 0, sizeof(sendKey));
         XPrintf("未读取到 SendKey，跳过真实发送测试\n");
         return;
     }
     client = XServerChan_create_ex(XCLASS_DEFAULT_MEMORY_TYPE, sendKey);
-    memset(sendKey, 0, sizeof(sendKey));
+    XMemset(sendKey, 0, sizeof(sendKey));
     if (!client) {
         XPrintf("SendKey 无效，跳过真实发送测试\n");
         return;

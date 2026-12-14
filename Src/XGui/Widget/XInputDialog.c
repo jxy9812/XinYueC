@@ -282,10 +282,20 @@ static void VXInputDialog_deinit(XInputDialog* self)
     XClass_Deinit_Parent(XDialog, (XDialog*)self);
 }
 
+/** @brief done 虚槽入口（对标 QInputDialog::done 覆写，qinputdialog.h:160）：
+ *  XDialog::done 在 Qt 里是虚函数（qdialog.h:54），accept()/reject() 经
+ *  `done(Accepted/Rejected)` 分派到本覆写；C 侧由本槽兑现同一分派
+ *  （XDialog_done → EXDialog_Done → 本函数）。 */
+static void VXInputDialog_doneSlot(XDialog* self, int result)
+{
+    XInputDialog_done((XInputDialog*)self, result);
+}
+
 XVtable* XInputDialog_class_init(void)
 {
     XVTABLE_INIT_DEFAULT(XInputDialog)
     XVTABLE_INHERIT_XCLASS(XDialog);
+    XVTABLE_OVERLOAD_DEFAULT(EXDialog_Done, VXInputDialog_doneSlot);
     XVTABLE_OVERLOAD_DEFAULT(EXWidget_ShowEvent, VXInputDialog_showEvent);
     XVTABLE_OVERLOAD_DEFAULT(EXWidget_SetVisible, VXInputDialog_setVisible);
     XVTABLE_OVERLOAD_DEFAULT(EXWidget_CloseEvent, VXInputDialog_closeEvent);
@@ -669,12 +679,14 @@ static void xid_rejectSlot(XObject* receiver, XVarList* args)
         if (!((XInputDialog*)receiver)->m_openReceiver)
             xid_detachInputRecursive(
                 &((XInputDialog*)receiver)->m_base.m_base);
-        XDialog_reject((XDialog*)receiver);
+        /* 对标 QInputDialog 的继承链：QDialog::reject = done(Rejected)
+         * （qdialog.cpp:645-648），而 done 是虚函数（qdialog.h:54）⇒
+         * 必须经 XInputDialog 的 done 覆写收口（确认信号不发、open_2
+         * 连接在覆写内断开，qinputdialog.cpp:1104-1109），不得直调基类
+         * done 绕过。 */
+        XInputDialog_done((XInputDialog*)receiver,
+                          (int)XDialogCode_Rejected);
     }
-    /* open_2 连接收口：reject→done 发射 finished 时连接仍在（receiver
-     * 恰回调一次），收口后断开，防连接与记录跨关闭存活（XMessageBox
-     * 按钮点击路径同款）。 */
-    xid_openCleanup((XInputDialog*)receiver);
 }
 
 /* ==================== 实例级懒建输入控件与布局 ====================
@@ -1852,7 +1864,7 @@ static void xid_acceptSlot(XObject* receiver, XVarList* args)
     (void)args;
     if (!dlg) return;
     /* Qt 语义下 *ValueSelected 由 done(result!=0) 发射（被调方
-     * QInputDialog::done，qinputdialog.cpp:1101-1121）。本槽先把输入
+     * QInputDialog::done，qinputdialog.cpp:1086-1110）。本槽先把输入
      * 控件当前值结算进存储属性，再经 XInputDialog_done 走统一发射点
      * ——程序化 accept()/done(1) 与按钮点击共用同一条信号路径。
      * 结算按承载控件类型分派（实例路径读 m_inputWidget，静态便捷
@@ -1865,24 +1877,28 @@ static void xid_acceptSlot(XObject* receiver, XVarList* args)
     if (!dlg->m_openReceiver)
         xid_detachInputRecursive(&dlg->m_base.m_base);
     XInputDialog_done(dlg, (int)XDialogCode_Accepted);
-    /* open_2 连接收口：done 发射 finished 时连接仍在（receiver 恰回调
-     * 一次），收口后断开（XMessageBox 按钮点击路径同款）。 */
-    xid_openCleanup(dlg);
+    /* open_2 连接收口已并入 XInputDialog_done（对标 qinputdialog.cpp:
+     * 1104-1109：done 内断开 receiverToDisconnectOnClose）——确认信号
+     * 发射期间 receiver 恰回调一次，随后由 done 断开并清记录。 */
 }
 
 void XInputDialog_done(XInputDialog* self, int result)
 {
     if (!self) return;
-    /* 对标 QInputDialog::done（qinputdialog.cpp:1101-1121）：先
+    /* 对标 QInputDialog::done（qinputdialog.cpp:1086-1110）：先
      * QDialog::done(result)，再在 result != 0 时按当前输入模式发射
      * *ValueSelected（本机 Qt 6.8 实测：done(1)→textValueSelected、
      * done(0)→无确认信号）。ComboBoxInput 是 X 扩展模式，其下拉值走
      * textValue 通道。
      * 程序化 done(1) 也要先把控件当前值结算进存储（Qt 的 intValue()
-     * 等直接读控件，本库读存储，故统一在收口点结算一次）。 */
+     * 等直接读控件，本库读存储，故统一在收口点结算一次）。
+     * 基类 done 必须走 XDialog 虚表的默认实现（XClass_Parent）：公共
+     * XDialog_done 会经 EXDialog_Done 再分派回本覆写，直接调用即无界
+     * 递归。 */
     if (result)
         xid_settleFromInputWidget(self);
-    XDialog_done(&self->m_base, result);
+    XClass_Parent(XDialog, EXDialog_Done, void (*)(XDialog*, int))(
+        &self->m_base, result);
     if (result) {
         switch (self->m_inputMode) {
         case XInputDialog_IntInput:
@@ -1898,6 +1914,11 @@ void XInputDialog_done(XInputDialog* self, int result)
             break;
         }
     }
+    /* 对标 qinputdialog.cpp:1104-1109：done 收口断开
+     * receiverToDisconnectOnClose 并清记录（accept/reject/二次 done 都
+     * 经此；二次 done 时记录已空——open_2 建立的连接只在收口时回调
+     * 恰一次，之后不再回调）。 */
+    xid_openCleanup(self);
 }
 
 /** @brief 创建临时实例并按静态参数应用存储 setter（无模态执行）。

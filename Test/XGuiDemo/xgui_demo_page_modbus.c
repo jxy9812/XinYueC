@@ -153,7 +153,7 @@ static bool mb_envCopy(char* dst, size_t cap, const char* name)
     if (!v || !v[0]) return false;
     n = strlen(v);
     if (n >= cap) n = cap - 1;
-    memcpy(dst, v, n);
+    XMemcpy(dst, v, n);
     dst[n] = '\0';
     return true;
 }

@@ -8,6 +8,7 @@
  *             状态判读口径与 Python 侧 valves.py 逐条对齐（见头文件注释）。
  */
 #include "HsfServerIoValve.h"
+#include "XMemory.h"
 
 #include "XPrintf.h"
 #include <string.h>
@@ -38,7 +39,7 @@ void HsfServerIoValve_init(HsfServerIoValve* st)
 {
     int i;
     if (!st) return;
-    memset(st, 0, sizeof(*st));
+    XMemset(st, 0, sizeof(*st));
     XObject_init((XObject*)st);
     XClassGetVtable(st) = HsfServerIoValve_class_init();
     for (i = 0; i < HSF_VALVE_COUNT; ++i) {

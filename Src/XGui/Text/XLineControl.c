@@ -3623,7 +3623,8 @@ void XLineControl_processKeyEvent(XLineControl* self, XKeyEvent* event)
              * Return 并以 activated(QString)→QLineEdit::setText 回填）：
              * 弹层可见时 Return/Enter 采纳当前候选并收层，随后落入
              * 下方公共 Return 路径发射 accepted/editingFinished。 */
-            if (key == XKey_Return || key == XKey_Enter) {
+            if (key == XKey_Return || key == XKey_Enter ||
+                key == XKey_Tab) {
                 XString* activated =
                     XCompleter_currentCompletion(self->m_completer);
                 if (activated) {
@@ -3631,6 +3632,11 @@ void XLineControl_processKeyEvent(XLineControl* self, XKeyEvent* event)
                                          XString_toUtf8(activated));
                     XClassDelete((XClass*)activated);
                 }
+                /* Qt 6.8 qcompleter.cpp:1394-1400：键盘 Return/Enter/Tab
+                   采纳走与鼠标点击同一发射点 _q_complete(index,false) ⇒
+                   成对发 activated(index)/activated(text)。旧 X 只写回
+                   文本，采纳事件对调用方完全静默。 */
+                XCompleter_acceptCurrent(self->m_completer);
                 XCompleter_hidePopup(self->m_completer);
             }
             /* 对标 QCompleter popup 键盘导航：弹层可见时 Up/Down 环绕

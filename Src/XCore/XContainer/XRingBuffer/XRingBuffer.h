@@ -74,6 +74,18 @@ void XRingBuffer_init(XRingBuffer* buffer, size_t chunkSize);
 size_t XRingBuffer_write(XRingBuffer* buffer, const void* data, size_t size);
 
 /**
+ * @brief 预扩容：确保「队尾再写入 size 字节」不会因 chunk 分配失败而短写。
+ * @details 逐块补齐写入链（容量口径与 XRingBuffer_write 的自动扩容一致），
+ *          分配失败即停止并返回当前可写总量。调用方据此实现**全或无**写入：
+ *          返回值 >= size 时，紧随其后的 XRingBuffer_write(size) 不会再失败，
+ *          避免「部分写入后余量被丢弃」的数据丢失路径。
+ * @param buffer XRingBuffer实例指针
+ * @param size 期望的额外写入字节数
+ * @return 预扩容后从当前写位置起可写入的总字节数（>= size 表示可安全整段写入）。
+ */
+size_t XRingBuffer_reserve(XRingBuffer* buffer, size_t size);
+
+/**
  * @brief 从环形缓冲区读取数据
  * @details 从缓冲区中读取指定大小的数据到目标地址。读取操作会更新内部读指针和总大小。
  * @param buffer XRingBuffer实例指针

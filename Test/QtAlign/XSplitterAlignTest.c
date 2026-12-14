@@ -20,6 +20,7 @@
  * @author     XinYueC 团队
  */
 #include "xq_align.h"
+#include "XMemory.h"
 
 #include "XGuiConfig.h"
 
@@ -27,6 +28,7 @@
 
 #include "XSplitter.h"
 #include "XSplitterHandle.h"
+#include "XFrame.h" /* HLine/VLine 页（hint 单轴 -1）：sizeHint 双轴闸用例。 */
 #include "XWidget.h"
 #include "XWidget_Protected.h" /* XWidget_setSizeHint（模拟子类提供 sizeHint）。 */
 #include "XObject.h"
@@ -346,6 +348,128 @@ XQ_TEST(XSplitter, handlesAndHints)
     XClassDelete((XClass*)sp);
 }
 
+/** @brief 单页分割器（页 hint 由调用方指定）：sizeHint 双轴闸用例专用。
+ * @details CHILD_ADDED 自动收页，仍按本文件既有套路显式 addWidget 收口。 */
+static XSplitter* xq_makeHintedOnePageSplitter(XWidget** page, int w, int h)
+{
+    XSplitter* sp = XSplitter_create(NULL, 0);
+    if (!sp) return NULL;
+    *page = XWidget_create((XWidget*)sp, 0);
+    if (!*page) {
+        XClassDelete((XClass*)sp);
+        *page = NULL;
+        return NULL;
+    }
+    XWidget_setSizeHint(*page, &(XSize){w, h});
+    XSplitter_addWidget(sp, *page);
+    return sp;
+}
+
+/** @brief sizeHint 的「有效页」判定是双轴闸：任一轴 <0 整页跳过。
+ * @details Qt `QSplitter::sizeHint()` 逐页 `QSize s = w->sizeHint();
+ *          if (s.isValid()) { l += d->pick(s); t = qMax(t, d->trans(s)); }`
+ *          （qsplitter.cpp:1500-1504）；QSize::isValid() = 宽>=0 且 高>=0
+ *          （qsize.h:127-128）。XFrame HLine 页 hint=(-1,3)、VLine 页
+ *          hint=(3,-1)（XFrame.c:811-812）——单页无论横竖朝向，双轴闸都
+ *          判无效，Qt 整页跳过得 (0,0)。旧 X 只闸主轴（>0）、副轴无条件
+ *          取 max -> HLine 页在水平分割器得 (0,3)、VLine 页得 (3,0)
+ *          （2026-12-10 审计确认的行为差距，已订正）。 */
+XQ_TEST(XSplitter, sizeHintSkipsPageInvalidOnEitherAxis)
+{
+    XSplitter* sp = NULL;
+    XWidget* page = NULL;
+    XFrame* line = NULL;
+    XSize hint;
+
+    /* HLine 页（hint (-1,3)）单页·水平：主轴=宽=-1、副轴=高=3，
+     * Qt (0,0)；旧 X (0,3)。 */
+    XQ_REQUIRE((sp = XSplitter_create(NULL, 0)) != NULL);
+    XQ_REQUIRE((line = XFrame_create((XWidget*)sp, 0)) != NULL);
+    XFrame_setFrameShape(line, XFrameShape_HLine);
+    XSplitter_addWidget(sp, (XWidget*)line);
+    hint = XWidget_sizeHint_base((XWidget*)line);
+    XQ_EQ_I64(hint.width, -1);
+    XQ_EQ_I64(hint.height, 3);
+    hint = XWidget_sizeHint_base((XWidget*)sp);
+    XQ_EQ_I64(hint.width, 0);
+    XQ_EQ_I64(hint.height, 0);
+    XClassDelete((XClass*)sp);
+
+    /* HLine 页单页·垂直：主轴=高=3、副轴=宽=-1，双轴闸仍整页跳过，
+     * Qt (0,0)；旧 X (0,3)。 */
+    XQ_REQUIRE((sp = XSplitter_create(NULL, 0)) != NULL);
+    XQ_REQUIRE((line = XFrame_create((XWidget*)sp, 0)) != NULL);
+    XFrame_setFrameShape(line, XFrameShape_HLine);
+    XSplitter_addWidget(sp, (XWidget*)line);
+    XSplitter_setOrientation(sp, XGuiOrientation_Vertical);
+    hint = XWidget_sizeHint_base((XWidget*)sp);
+    XQ_EQ_I64(hint.width, 0);
+    XQ_EQ_I64(hint.height, 0);
+    XClassDelete((XClass*)sp);
+
+    /* VLine 页（hint (3,-1)）单页·水平：主轴=宽=3、副轴=高=-1，
+     * Qt (0,0)；旧 X (3,0)。 */
+    XQ_REQUIRE((sp = XSplitter_create(NULL, 0)) != NULL);
+    XQ_REQUIRE((line = XFrame_create((XWidget*)sp, 0)) != NULL);
+    XFrame_setFrameShape(line, XFrameShape_VLine);
+    XSplitter_addWidget(sp, (XWidget*)line);
+    hint = XWidget_sizeHint_base((XWidget*)line);
+    XQ_EQ_I64(hint.width, 3);
+    XQ_EQ_I64(hint.height, -1);
+    hint = XWidget_sizeHint_base((XWidget*)sp);
+    XQ_EQ_I64(hint.width, 0);
+    XQ_EQ_I64(hint.height, 0);
+    XClassDelete((XClass*)sp);
+
+    /* VLine 页单页·垂直：主轴=高=-1、副轴=宽=3，Qt (0,0)；旧 X (3,0)。 */
+    XQ_REQUIRE((sp = XSplitter_create(NULL, 0)) != NULL);
+    XQ_REQUIRE((line = XFrame_create((XWidget*)sp, 0)) != NULL);
+    XFrame_setFrameShape(line, XFrameShape_VLine);
+    XSplitter_addWidget(sp, (XWidget*)line);
+    XSplitter_setOrientation(sp, XGuiOrientation_Vertical);
+    hint = XWidget_sizeHint_base((XWidget*)sp);
+    XQ_EQ_I64(hint.width, 0);
+    XQ_EQ_I64(hint.height, 0);
+    XClassDelete((XClass*)sp);
+
+    /* 混合页：有效页 (40,2) + HLine 页 (-1,3) 水平。Qt：HLine 页整页
+     * 跳过，只并有效页的主轴和与副轴最大 (40,2)；旧 X 副轴被 HLine 的
+     * 高 3 顶成 (40,3)。 */
+    XQ_REQUIRE((sp = XSplitter_create(NULL, 0)) != NULL);
+    XQ_REQUIRE((page = XWidget_create((XWidget*)sp, 0)) != NULL);
+    XWidget_setSizeHint(page, &(XSize){40, 2});
+    XQ_REQUIRE((line = XFrame_create((XWidget*)sp, 0)) != NULL);
+    XFrame_setFrameShape(line, XFrameShape_HLine);
+    XSplitter_addWidget(sp, page);
+    XSplitter_addWidget(sp, (XWidget*)line);
+    hint = XWidget_sizeHint_base((XWidget*)sp);
+    XQ_EQ_I64(hint.width, 40);
+    XQ_EQ_I64(hint.height, 2);
+    /* 同一分割器翻垂直：HLine 页仍整页跳过（旧 X 会把其高 3 并进主轴
+     * 和，得 (40,5)）。 */
+    XSplitter_setOrientation(sp, XGuiOrientation_Vertical);
+    hint = XWidget_sizeHint_base((XWidget*)sp);
+    XQ_EQ_I64(hint.width, 40);
+    XQ_EQ_I64(hint.height, 2);
+    XClassDelete((XClass*)sp);
+
+    /* 副轴无效页：hint (5,-1) 单页·水平，Qt 整页跳过 (0,0)（主轴的 5
+     * 也不并）；旧 X (5,0)。 */
+    XQ_REQUIRE((sp = xq_makeHintedOnePageSplitter(&page, 5, -1)) != NULL);
+    hint = XWidget_sizeHint_base((XWidget*)sp);
+    XQ_EQ_I64(hint.width, 0);
+    XQ_EQ_I64(hint.height, 0);
+    XClassDelete((XClass*)sp);
+
+    /* 双轴 >=0 的边界：主轴=0 仍算有效页（hint (0,4) 水平，
+     * Qt l += pick(s)=0、t = max(t, 4)），(0,4)。 */
+    XQ_REQUIRE((sp = xq_makeHintedOnePageSplitter(&page, 0, 4)) != NULL);
+    hint = XWidget_sizeHint_base((XWidget*)sp);
+    XQ_EQ_I64(hint.width, 0);
+    XQ_EQ_I64(hint.height, 4);
+    XClassDelete((XClass*)sp);
+}
+
 /** @brief 尺寸意图、落位与 moveSplitter + splitterMoved 信号。 */
 XQ_TEST(XSplitter, sizesAndMoveSplitter)
 {
@@ -528,7 +652,7 @@ XQ_TEST(XSplitter, saveRestoreState)
             XQ_EQ_SIZE(n, 35);
             XQ_CHECK_MSG(
                 n == 35 &&
-                    memcmp((const void*)XByteArray_data(mine),
+                    XMemcmp((const void*)XByteArray_data(mine),
                            (const void*)XByteArray_data(fixtureBytes),
                            35) == 0,
                 "X saveState 与 Qt 6.8.0 saveState 同配置逐字节相等");
@@ -580,7 +704,7 @@ XQ_TEST(XSplitter, saveRestoreState)
                 XQ_CHECK_MSG(
                     XByteArray_size_base((const XContainer*)freshBytes) ==
                             35 &&
-                        memcmp((const void*)XByteArray_data(freshBytes),
+                        XMemcmp((const void*)XByteArray_data(freshBytes),
                                (const void*)XByteArray_data(fixtureUnset),
                                35) == 0,
                     "X 全新分割器 saveState 与 Qt unset fixture 逐字节相等");
@@ -640,7 +764,7 @@ XQ_TEST(XSplitter, saveRestoreState)
             XQ_EQ_SIZE(n, 39);
             XQ_CHECK_MSG(
                 n == 39 &&
-                    memcmp((const void*)XByteArray_data(mixedBytes),
+                    XMemcmp((const void*)XByteArray_data(mixedBytes),
                            (const void*)XByteArray_data(qtMixed), 39) == 0,
                 "X 混合态（3 页定尺寸+1 页未设定）saveState 与 Qt dump 逐字节相等");
             XClassDelete((XClass*)mixedBytes);

@@ -11,6 +11,7 @@
  *             「raw>=10000 表示负数」的分段映射。
  */
 #include "HsfServerIoTempHum.h"
+#include "XMemory.h"
 
 #include "HsfServerConfig.h"
 #include "HsfServerBus.h"
@@ -241,7 +242,7 @@ XVtable* HsfServerIoTempHum_class_init(void)
 void HsfServerIoTempHum_init(HsfServerIoTempHum* st)
 {
     if (!st) return;
-    memset(st, 0, sizeof(*st));
+    XMemset(st, 0, sizeof(*st));
     XObject_init((XObject*)st);
     XClassGetVtable(st) = HsfServerIoTempHum_class_init();
     st->m_bus = NULL;
@@ -299,7 +300,7 @@ bool HsfServerIoTempHum_mount(HsfServerIoTempHum* st, HsfServerBus* bus,
         goto fail;
     }
     /* ② 从站协议约束（作用域=从站）：块读上限 20 + 只 FC06 写 + 分级节拍。 */
-    memset(&limits, 0, sizeof(limits));
+    XMemset(&limits, 0, sizeof(limits));
     limits.m_maxReadRegisters = (uint16_t)HSF_TEMPHUM_MAX_READ_REGS;
     limits.m_rangeBarrier = true;      /* 一帧不跨通信组边界。 */
     limits.m_singleWriteOnly = true;   /* 不支持 FC10。 */

@@ -1461,18 +1461,27 @@ static XSize VXSplitter_sizeHint(const XWidget* self)
      * Qt 6.8.0 + Fusion 实测：两页 QLabel（hint 27/30）→ sizeHint=57
      * （=27+30，未加 handleWidth=4）；两页仅设 minimumSize 的空控件 →
      * sizeHint=0x0（无效 hint 不计）。故此前「+ 可见把手宽」的口径
-     * 与 Qt 相反，已删去。 */
+     * 与 Qt 相反，已删去。
+     * 「有效」= `s.isValid()`——QSize::isValid() 是**双轴闸**：宽>=0 且
+     * 高>=0（qsize.h:127-128），任一轴 <0 整页跳过，主轴、副轴都**不**
+     * 并入（qsplitter.cpp:1500-1504 原文：`QSize s = w->sizeHint();
+     * if (s.isValid()) { l += d->pick(s); t = qMax(t, d->trans(s)); }`）。
+     * 此前 X 只闸主轴（>0）、副轴无条件取 max ⇒ XFrame HLine 页（hint
+     * (-1,3)）在水平分割器里 Qt=(0,0)、X=(0,3)，已按 Qt 订正（副轴无效
+     * 的页同理整页跳过）。双轴 >=0 与框架 `XSize_isValid`
+     * （XGeometry.c:196-199）逐值同语义，直接复用。 */
     count = xsp_childCount(sp);
     for (i = 0; i < count; ++i) {
         XWidget* ch = xsp_childAt(sp, i);
         XSize sh;
         if (!ch || XWidget_isHidden(ch) || xsp_isCollapsed(sp, i)) continue;
         sh = XWidget_sizeHint_base(ch);
+        if (!XSize_isValid(&sh)) continue; /* 双轴闸：整页跳过。 */
         if (xsp_horiz(sp)) {
-            if (sh.width > 0) len += sh.width;
+            len += sh.width;
             if (sh.height > trans) trans = sh.height;
         } else {
-            if (sh.height > 0) len += sh.height;
+            len += sh.height;
             if (sh.width > trans) trans = sh.width;
         }
     }

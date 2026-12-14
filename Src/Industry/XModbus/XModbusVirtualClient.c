@@ -9,6 +9,7 @@
  *                 回"功能码|0x80 + 异常码"。
  */
 #include "XModbusVirtualClient.h"
+#include "XMemory.h"
 
 #if XMODBUS_ON && XMODBUS_CLIENT_ON
 
@@ -73,13 +74,13 @@ void XModbusVirtualClient_init(XModbusVirtualClient* client,
     XModbusClient_init(&client->m_base);
     XClassGetVtable(client) = XModbusVirtualClient_class_init();
     client->m_model = model;
-    memset(client->m_units, 0, sizeof(client->m_units));
+    XMemset(client->m_units, 0, sizeof(client->m_units));
     client->m_dropRate = 0.0;
     client->m_forceOffline = false;
     client->m_requestCount = 0;
     client->m_dropCount = 0;
-    memset(client->m_latencyLoMs, 0, sizeof(client->m_latencyLoMs));
-    memset(client->m_latencyHiMs, 0, sizeof(client->m_latencyHiMs));
+    XMemset(client->m_latencyLoMs, 0, sizeof(client->m_latencyLoMs));
+    XMemset(client->m_latencyHiMs, 0, sizeof(client->m_latencyHiMs));
     client->m_longFrameUnit = -1;
     client->m_blockedUnit = -1;
     client->m_recoveryWindowMs = 0;

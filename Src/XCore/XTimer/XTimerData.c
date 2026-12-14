@@ -18,7 +18,7 @@ void XTimerData_init(XTimerData* timer, XVtable* vtable)
 	if (timer == NULL)
 		return;
 	//开始初始化
-	memset(timer, 0, sizeof(XTimerData));
+	XMemset(timer, 0, sizeof(XTimerData));
 	//XObject_init(timer);
 	//XClassGetVtable(timer) = vtable;
 	timer->m_autoDelete = false;

@@ -211,6 +211,64 @@ size_t XRingBuffer_write(XRingBuffer* buffer, const void* data, size_t size)
     return written;
 }
 
+/**
+ * @brief 预扩容：保证队尾再写入 size 字节不会因 chunk 分配失败而短写。
+ * @details 与 XRingBuffer_write 的扩容口径逐条一致（新 chunk 尺寸取 0 号
+ *          chunk 的容量），区别只在于**先补齐 chunk、再交给调用方写入**：
+ *          返回值 >= size 时，XRingBuffer_write(size) 的循环里不会再走
+ *          addChunk 分支，故不会出现「写了一部分、余量返回 0」的中途失败。
+ * @note 分配不出来时返回已达成部分（调用方必须按 < size 走 fail-closed：
+ *       不写入、保留源数据，而不是先写一部分再丢弃余量）。
+ */
+size_t XRingBuffer_reserve(XRingBuffer* buffer, size_t size)
+{
+    size_t chunkSize = 1024;
+    size_t writable = 0;
+    size_t count;
+    size_t i;
+
+    if (ISNULL(buffer, "") || !buffer->m_chunks || size == 0)
+        return 0;
+
+    count = XVector_size_base(buffer->m_chunks);
+    if (count > 0)
+    {
+        XRingChunk** firstChunkPtr =
+            (XRingChunk**)XVector_at_base(buffer->m_chunks, 0);
+        if (firstChunkPtr && *firstChunkPtr)
+        {
+            size_t cap = XRingChunk_capacity_base(*firstChunkPtr);
+            if (cap > 0)
+                chunkSize = cap;
+        }
+    }
+
+    /* 从当前写 chunk 到队尾的剩余可写总量（常态只有最后一块未满，
+     * 前面的块已被写指针越过）。 */
+    for (i = buffer->m_currentWriteChunk; i < count; ++i)
+    {
+        XRingChunk** chunkPtr =
+            (XRingChunk**)XVector_at_base(buffer->m_chunks, i);
+        size_t capacity;
+        size_t used;
+        if (!chunkPtr || !*chunkPtr)
+            continue;
+        capacity = XRingChunk_capacity_base(*chunkPtr);
+        used = XRingChunk_available(*chunkPtr);
+        if (used < capacity)
+            writable += capacity - used;
+    }
+
+    while (writable < size)
+    {
+        if (!XRingBuffer_addChunk(buffer, chunkSize))
+            break;   /* 分配失败：把已达成部分如实返回，由调用方 fail-closed。 */
+        writable += chunkSize;
+    }
+
+    return writable;
+}
+
 size_t XRingBuffer_read(XRingBuffer* buffer, void* buffer_out, size_t size)
 {
     if (ISNULL(buffer, "") || ISNULL(buffer_out, "") || ISNULL(size, ""))
@@ -300,6 +358,13 @@ size_t XRingBuffer_peek(XRingBuffer* buffer, void* buffer_out, size_t size)
 
         if (actuallyPeeked < toPeek)
             break;
+
+        /* [2026-12-13 跨 chunk peek 根修] peek 不改 chunk 的读取游标/已用
+         * 字节数 ⇒ chunkAvailable 不会自然变 0。旧循环因此在本 chunk 上反复
+         * 复制同一段，跨 4KB 边界的 peek 会把首块重复填满余下请求（实测
+         * XLink 8192 批 peek 在 4096 处重复帧头，接收端协议违例）。读到本
+         * chunk 末尾后必须显式推进临时游标；ring 本体状态不变。 */
+        tempReadChunk++;
     }
 
     return peeked;
@@ -600,7 +665,7 @@ static void VXClass_move(XRingBuffer* object, XRingBuffer* src)
     else if (object->m_chunks)
         XClassDelete(object->m_chunks);
 
-    memcpy((XClass*)object + 1, (XClass*)src + 1, sizeof(XRingBuffer) - sizeof(XClass));
+    XMemcpy((XClass*)object + 1, (XClass*)src + 1, sizeof(XRingBuffer) - sizeof(XClass));
     Class_Memory(object) = source_memory;
 
     // 重置源对象

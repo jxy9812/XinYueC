@@ -11,6 +11,7 @@
  *             本文件不出现任何传输/编帧符号。
  */
 #include "XVfdAtv61.h"
+#include "XMemory.h"
 #if XVFD_ON
 #if XVFD_ATV61_ON
 
@@ -387,7 +388,7 @@ XVfdAtv61* XVfdAtv61_create_ex(XMemoryType memory)
 void XVfdAtv61_init(XVfdAtv61* dev)
 {
     if (!dev) return;
-    memset(dev, 0, sizeof(XVfdAtv61));
+    XMemset(dev, 0, sizeof(XVfdAtv61));
     XVfdCiA402_init(&dev->m_base);
     XClassGetVtable(dev) = XVfdAtv61_class_init();
     XVfdCiA402_setProfile(&dev->m_base, &s_atv61Profile);

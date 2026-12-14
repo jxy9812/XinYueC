@@ -242,7 +242,12 @@ void XGraphicsOpacityEffect_setOpacity(XGraphicsOpacityEffect* self,
     /* [P0-62 2026-11-11] 先 qBound(0,opacity,1) 再 qFuzzyCompare 早退——
        与 Qt qgraphicseffect.cpp:1089-1092 逐行同构（X 原先钳位后用精确
        ==，0.7 与 0.7000001f 这类近等值会多发 opacityChanged 并多标一次
-       脏区）。 */
+       脏区）。
+       [2026-12-10 订正] Qt 实参 qreal=double，判据走 qFuzzyCompare 的
+       **double** 重载（qnumeric.h:388-391，因子 1e12；不是 float 重载的
+       1e5）：1 ulp 近等值（相对差 ~1e-7）判不等、照发信号，只有相对差
+       <= 1e-12 才早退。X 形参保持 float（属性存储是 float，与 Qt qreal
+       的窄化属形状差异），判定细节见 XGraphicsEffect_fuzzyCompare。 */
     if (XGraphicsEffect_fuzzyCompare(self->m_opacity, opacity)) return;
     self->m_opacity = opacity;
     /* 对标 Qt：setOpacity 实际变化即触发源重绘并发射

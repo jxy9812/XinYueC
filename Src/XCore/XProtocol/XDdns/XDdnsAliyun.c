@@ -20,6 +20,7 @@
  * @author     XinYueC 团队
  */
 #include "XDdnsAliyun.h"
+#include "XMemory.h"
 
 #if XDDNS_ON && XDDNS_ALIYUN_ON
 
@@ -86,7 +87,7 @@ static bool xdns_aliyun_percent_encode(const char* input, char* out, size_t cap)
     utf8 = XString_toUtf8(encoded);
     if (!utf8 || XStrlen(utf8) >= cap)
         goto cleanup;
-    memcpy(out, utf8, XStrlen(utf8) + 1); /* 长度已校验 < cap */
+    XMemcpy(out, utf8, XStrlen(utf8) + 1); /* 长度已校验 < cap */
     ok = true;
 cleanup:
     if (in) XClassDelete(in);
@@ -119,7 +120,7 @@ static void xdns_aliyun_nonce(char* out, size_t cap)
         return;
     if (!XRandomGenerator_fillSecure(raw, sizeof(raw))) {
         XRandomGenerator_random();
-        memcpy(raw, &raw, 0); /* 无害占位：fillSecure 失败极罕见 */
+        XMemcpy(raw, &raw, 0); /* 无害占位：fillSecure 失败极罕见 */
     }
     XSnprintf(out, cap, "%02x%02x%02x%02x%02x%02x%02x%02x",
               raw[0], raw[1], raw[2], raw[3],
@@ -188,10 +189,10 @@ static bool xdns_aliyun_canonical(const XDdnsAliyunParam* params, int count,
         if (i)
             out[used++] = '&';
         /* 长度已预先校验（len 计入分隔符与结尾 NUL），memcpy 安全 */
-        memcpy(out + used, encName, XStrlen(encName));
+        XMemcpy(out + used, encName, XStrlen(encName));
         used += XStrlen(encName);
         out[used++] = '=';
-        memcpy(out + used, encValue, XStrlen(encValue));
+        XMemcpy(out + used, encValue, XStrlen(encValue));
         used += XStrlen(encValue);
     }
     out[used] = '\0';
@@ -225,15 +226,15 @@ static bool xdns_aliyun_append_signature(const char* canonical,
                                     stringToSign + strlen("GET&%2F&"),
                                     sizeof(stringToSign) - strlen("GET&%2F&")))
         return false;
-    memcpy(stringToSign, "GET&", 4);
-    memcpy(stringToSign + 4, encPath, strlen(encPath));
+    XMemcpy(stringToSign, "GET&", 4);
+    XMemcpy(stringToSign + 4, encPath, strlen(encPath));
     stringToSign[4 + strlen(encPath)] = '&';
 
     /* HMAC-SHA1(StringToSign, AccessSecret + "&") → Base64 */
     keyLen = XStrlen(secret);
     if (keyLen + 2 > sizeof(keyBuf))
         return false;
-    memcpy(keyBuf, secret, keyLen);
+    XMemcpy(keyBuf, secret, keyLen);
     keyBuf[keyLen] = '&';
     keyBuf[keyLen + 1] = '\0';
     digest = XCryptographicHash_hmac(keyBuf, keyLen + 1, stringToSign,
@@ -249,9 +250,9 @@ static bool xdns_aliyun_append_signature(const char* canonical,
             size_t used = XStrlen(outUrl);
             if (used + 1 + 10 + XStrlen(encSign) + 1 <= cap) {
                 outUrl[used++] = '&';
-                memcpy(outUrl + used, "Signature=", 10);
+                XMemcpy(outUrl + used, "Signature=", 10);
                 used += 10;
-                memcpy(outUrl + used, encSign, XStrlen(encSign) + 1);
+                XMemcpy(outUrl + used, encSign, XStrlen(encSign) + 1);
                 ok = true;
             }
         }
@@ -314,9 +315,9 @@ static bool xdns_aliyun_finish_url(const XDdnsRequestContext* ctx,
     endpoint = (ctx->m_endpoint && ctx->m_endpoint[0])
                    ? ctx->m_endpoint : XDDNS_ALIYUN_ENDPOINT;
     /* 容量已校验（endpoint + "/?" + canonical + NUL），memcpy 安全 */
-    memcpy(outUrl, endpoint, XStrlen(endpoint));
-    memcpy(outUrl + XStrlen(endpoint), "/?", 2);
-    memcpy(outUrl + XStrlen(endpoint) + 2, canonical, XStrlen(canonical) + 1);
+    XMemcpy(outUrl, endpoint, XStrlen(endpoint));
+    XMemcpy(outUrl + XStrlen(endpoint), "/?", 2);
+    XMemcpy(outUrl + XStrlen(endpoint) + 2, canonical, XStrlen(canonical) + 1);
     return xdns_aliyun_append_signature(canonical, ctx->m_accessSecret,
                                         outUrl, cap);
 }

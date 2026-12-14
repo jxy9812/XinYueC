@@ -35,7 +35,7 @@ static uint64_t cellKey(int row, int col) { return ((uint64_t)(uint32_t)row << 3
 static void* pairPointerValue(XPair* pair)
 {
     void* value = NULL;
-    if (pair) memcpy(&value, XPair_second(pair), sizeof(value));
+    if (pair) XMemcpy(&value, XPair_second(pair), sizeof(value));
     return value;
 }
 
@@ -75,7 +75,7 @@ XWorksheet* XWorksheet_create(const XString* sheetName, int sheetId, XWorkbook* 
 {
     XWorksheet* self = (XWorksheet*)XMalloc_System(sizeof(XWorksheet));
     if (!self) return NULL;
-    memset(self, 0, sizeof(XWorksheet));
+    XMemset(self, 0, sizeof(XWorksheet));
     XAbstractSheet_init(&self->m_base, sheetName, sheetId, book, flag);
     self->m_base.m_sheetType = XAbstractSheet_ST_WorkSheet;
     self->m_cellTable = XMap_create_ex(XCLASS_DEFAULT_MEMORY_TYPE, sizeof(uint64_t), sizeof(XCell*), Xuint64_t_compare, false);
@@ -188,7 +188,7 @@ XWorksheet* XWorksheet_copy(const XWorksheet* self, const XString* distName, int
                 (XWorksheet_Hyperlink*)XVector_at_base(self->m_hyperlinks, i);
             if (!source) continue;
             XWorksheet_Hyperlink copy;
-            memset(&copy, 0, sizeof(copy));
+            XMemset(&copy, 0, sizeof(copy));
             copy.m_range = source->m_range;
             copy.m_url = source->m_url ? XString_create_copy(source->m_url) : NULL;
             copy.m_relationshipId = source->m_relationshipId
@@ -623,7 +623,7 @@ bool XWorksheet_writeHyperlink(XWorksheet* self, int row, int column, const XStr
     if (display) { XCell_setValue(cell, display); cell->m_cellType = XCell_SharedStringType; }
     /* 添加超链接 */
     XWorksheet_Hyperlink hl;
-    memset(&hl, 0, sizeof(hl));
+    XMemset(&hl, 0, sizeof(hl));
     XCellRange_setCell(&hl.m_range, row, column);
     hl.m_url = url ? XString_create_copy(url) : XString_create();
     if (display) { hl.m_display = XString_create_copy(display); }
@@ -919,7 +919,7 @@ static XWorksheet_ColumnInfo* getOrCreateColInfo(XWorksheet* self, int col)
     }
     XWorksheet_ColumnInfo* ci = (XWorksheet_ColumnInfo*)XMalloc_System(sizeof(XWorksheet_ColumnInfo));
     if (!ci) return NULL;
-    memset(ci, 0, sizeof(XWorksheet_ColumnInfo));
+    XMemset(ci, 0, sizeof(XWorksheet_ColumnInfo));
     ci->m_width = -1.0;
     if (!XMap_insert_base((XMapBase*)self->m_colInfoMap, &col, &ci)) {
         XFree_System(ci);
@@ -1038,7 +1038,7 @@ static XWorksheet_RowInfo* getOrCreateRowInfo(XWorksheet* self, int row)
     }
     XWorksheet_RowInfo* ri = (XWorksheet_RowInfo*)XMalloc_System(sizeof(XWorksheet_RowInfo));
     if (!ri) return NULL;
-    memset(ri, 0, sizeof(XWorksheet_RowInfo));
+    XMemset(ri, 0, sizeof(XWorksheet_RowInfo));
     ri->m_height = -1.0;
     if (!XMap_insert_base((XMapBase*)self->m_rowInfoMap, &row, &ri)) {
         XFree_System(ri);
@@ -1220,7 +1220,7 @@ static void colNumToLetters(int col, char* buf, size_t bufSize) {
         char c = (char)('A' + (temp % 26));
         size_t len = XStrlen(buf);
         if (len < bufSize - 1) {
-            memmove(buf + 1, buf, len + 1);
+            XMemmove(buf + 1, buf, len + 1);
             buf[0] = c;
         }
         temp /= 26;
@@ -1915,7 +1915,7 @@ skip_data_validations:;
     
     *outData = (uint8_t*)XMalloc_System(XByteArray_size_base((const XContainer*)buf) + 1);
     if (*outData) {
-        memcpy(*outData, XByteArray_data(buf), XByteArray_size_base((const XContainer*)buf));
+        XMemcpy(*outData, XByteArray_data(buf), XByteArray_size_base((const XContainer*)buf));
         *outLen = XByteArray_size_base((const XContainer*)buf);
         (*outData)[*outLen] = '\0';
     }
@@ -1976,7 +1976,7 @@ static void parseRangeList(XVector* ranges, const XString* text)
             size_t length = (size_t)(end - input);
             char* token = (char*)XMalloc_System(length + 1);
             if (token) {
-                memcpy(token, input, length);
+                XMemcpy(token, input, length);
                 token[length] = '\0';
                 XCellRange range = XCellRange_create_str_utf8(token);
                 if (XCellRange_isValid(&range)) XVector_push_back_2(ranges, &range, 1);
@@ -2171,7 +2171,7 @@ bool XWorksheet_loadFromXmlData(XWorksheet* self, const uint8_t* data, size_t le
     XDataValidation* pendingValidation = NULL;
     XConditionalFormatting* pendingFormatting = NULL;
     XConditionalFormatting_Rule pendingRule;
-    memset(&pendingRule, 0, sizeof(pendingRule));
+    XMemset(&pendingRule, 0, sizeof(pendingRule));
     bool inConditionalRule = false;
     int cfvoIndex = 0;
     int colorIndex = 0;
@@ -2263,7 +2263,7 @@ bool XWorksheet_loadFromXmlData(XWorksheet* self, const uint8_t* data, size_t le
                 if (pendingRule.m_text) XClassDelete(pendingRule.m_text);
                 if (pendingRule.m_timePeriod) XClassDelete(pendingRule.m_timePeriod);
                 if (pendingRule.m_format) XFormat_delete(pendingRule.m_format);
-                memset(&pendingRule, 0, sizeof(pendingRule));
+                XMemset(&pendingRule, 0, sizeof(pendingRule));
                 inConditionalRule = true;
                 cfvoIndex = 0;
                 colorIndex = 0;
@@ -2364,7 +2364,7 @@ bool XWorksheet_loadFromXmlData(XWorksheet* self, const uint8_t* data, size_t le
                 if (!relationId) relationId = worksheetAttribute(attributes, "id");
                 if (XCellRange_isValid(&range) && (location || relationId)) {
                     XWorksheet_Hyperlink hyperlink;
-                    memset(&hyperlink, 0, sizeof(hyperlink));
+                    XMemset(&hyperlink, 0, sizeof(hyperlink));
                     hyperlink.m_range = range;
                     if (location) {
                         hyperlink.m_url = XString_create_utf8("#");
@@ -2474,7 +2474,7 @@ bool XWorksheet_loadFromXmlData(XWorksheet* self, const uint8_t* data, size_t le
                     if (pendingRule.m_timePeriod) XClassDelete(pendingRule.m_timePeriod);
                     if (pendingRule.m_format) XFormat_delete(pendingRule.m_format);
                 }
-                memset(&pendingRule, 0, sizeof(pendingRule));
+                XMemset(&pendingRule, 0, sizeof(pendingRule));
                 inConditionalRule = false;
             } else if (element && pendingFormatting &&
                        XString_equals_utf8(element, "conditionalFormatting", XChar_CaseSensitive)) {

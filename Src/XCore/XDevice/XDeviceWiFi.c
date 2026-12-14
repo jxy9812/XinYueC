@@ -228,7 +228,7 @@ static bool VXDeviceWiFi_control(XDevice* self, XDeviceContext* handle,
             return wifiSetError(ctx, XDeviceError_InvalidArgument);
         state = (int)XDeviceWiFi_platformScanState(adapterId);
         XVarList_start(out);
-        memcpy(out->data, &state, sizeof(state));
+        XMemcpy(out->data, &state, sizeof(state));
         XVarList_start(out);
         return true;
     }
@@ -297,7 +297,7 @@ static bool VXDeviceWiFi_control(XDevice* self, XDeviceContext* handle,
             return wifiSetError(ctx, XDeviceError_InvalidArgument);
         state = (int)XDeviceWiFi_platformConnectState(adapterId);
         XVarList_start(out);
-        memcpy(out->data, &state, sizeof(state));
+        XMemcpy(out->data, &state, sizeof(state));
         XVarList_start(out);
         return true;
     }
@@ -365,7 +365,7 @@ static bool wifiGetPropertyVariant(XFd fd, XDeviceWiFiProperty property,
                                    XVariant* value)
 {
     bool result;
-    memset(value, 0, sizeof(*value));
+    XMemset(value, 0, sizeof(*value));
     XVariant_init(value, NULL, 0, XVariantType_NULL);
     result = XDevice_getProperty(fd, (XDeviceProperty)property, value);
     if (!result)
@@ -633,7 +633,7 @@ XVtable* XDeviceWiFi_class_init(void)
 void XDeviceWiFi_init(XDeviceWiFi* self)
 {
     if (!self) return;
-    memset(((XDevice*)self) + 1, 0, sizeof(XDeviceWiFi) - sizeof(XDevice));
+    XMemset(((XDevice*)self) + 1, 0, sizeof(XDeviceWiFi) - sizeof(XDevice));
     XDevice_init(&self->m_base);
     XClassSetVtable(self, XDeviceWiFi);
     self->m_base.m_type = XDeviceType_Class;

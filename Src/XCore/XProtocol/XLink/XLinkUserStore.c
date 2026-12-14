@@ -85,7 +85,7 @@ static XFd xus_open(const char* path, int mode, int* error)
     target = XString_create_utf8(path);
     if (!target)
         return XFD_INVALID;
-    memset(&options, 0, sizeof(options));
+    XMemset(&options, 0, sizeof(options));
     options.m_openMode = mode;
     options.m_target = target;
     fd = XDevice_open(XDeviceType_File, &options, error);
@@ -131,7 +131,7 @@ static bool xus_setPassword(XLinkUserRecord* record, const char* password)
     if (!XLinkAuth_randomFill(record->m_salt, XLINK_AUTH_SALT_BYTES))
         return false;
     record->m_iterations = XLINK_AUTH_HASH_ITERATIONS;
-    memset(record->m_hash, 0, sizeof(record->m_hash));
+    XMemset(record->m_hash, 0, sizeof(record->m_hash));
     if (!XLinkAuth_deriveHash(password, record->m_salt, record->m_iterations,
                               record->m_hash)) {
         XLinkAuth_secureZero(record->m_hash, sizeof(record->m_hash));
@@ -250,7 +250,7 @@ void XLinkUserStore_init(XLinkUserStore* store)
 {
     if (!store)
         return;
-    memset(store, 0, sizeof(*store));
+    XMemset(store, 0, sizeof(*store));
 }
 
 void XLinkUserStore_clear(XLinkUserStore* store)
@@ -531,13 +531,13 @@ bool XLinkUserStore_remove(XLinkUserStore* store, const char* user)
         return false;
     xus_resetRecord(&store->m_users[index]);
     if ((uint32_t)index + 1u < store->m_count) {
-        memmove(&store->m_users[index], &store->m_users[index + 1],
+        XMemmove(&store->m_users[index], &store->m_users[index + 1],
                 (size_t)(store->m_count - (uint32_t)index - 1u)
                     * sizeof(store->m_users[0]));
     }
     store->m_count--;
     if (store->m_count < XLINK_AUTH_USER_SLOTS)
-        memset(&store->m_users[store->m_count], 0, sizeof(store->m_users[0]));
+        XMemset(&store->m_users[store->m_count], 0, sizeof(store->m_users[0]));
     return true;
 }
 
@@ -596,7 +596,7 @@ int XLinkUserStore_verify(XLinkUserStore* store, const char* user,
     if (!password[0])
         return 3;
 
-    memset(computed, 0, sizeof(computed));
+    XMemset(computed, 0, sizeof(computed));
     if (!XLinkAuth_deriveHash(password, record->m_salt, record->m_iterations,
                               computed)) {
         XLinkAuth_secureZero(computed, sizeof(computed));

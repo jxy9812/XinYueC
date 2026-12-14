@@ -101,10 +101,10 @@ void* XDeviceCan_platformCreateContext(const XCanConfig* config,
     if (interfaceName_utf8 && interfaceName_utf8[0]) {
         size_t len = strlen(interfaceName_utf8);
         if (len >= IFNAMSIZ) len = IFNAMSIZ - 1u;
-        memcpy(plat->m_ifName, interfaceName_utf8, len);
+        XMemcpy(plat->m_ifName, interfaceName_utf8, len);
         plat->m_ifName[len] = '\0';
     } else {
-        memcpy(plat->m_ifName, XDEVICE_CAN_IFNAME_DEF, sizeof(XDEVICE_CAN_IFNAME_DEF));
+        XMemcpy(plat->m_ifName, XDEVICE_CAN_IFNAME_DEF, sizeof(XDEVICE_CAN_IFNAME_DEF));
     }
     plat->m_error = XCanError_None;
     if (error) *error = (int)XDeviceError_None;
@@ -132,7 +132,7 @@ bool XDeviceCan_platformOpen(void* platform)
         posix_error(plat, XCanError_PermissionDenied);
         return false;
     }
-    memset(&ifr, 0, sizeof(ifr));
+    XMemset(&ifr, 0, sizeof(ifr));
     strncpy(ifr.ifr_name, plat->m_ifName, IFNAMSIZ - 1u);
     if (ioctl(plat->m_socketFd, SIOCGIFINDEX, &ifr) < 0) {
         posix_error(plat, XCanError_Hardware);   /* 接口不存在（未加载/未插） */
@@ -140,7 +140,7 @@ bool XDeviceCan_platformOpen(void* platform)
         plat->m_socketFd = -1;
         return false;
     }
-    memset(&addr, 0, sizeof(addr));
+    XMemset(&addr, 0, sizeof(addr));
     addr.can_family = AF_CAN;
     addr.can_ifindex = ifr.ifr_ifindex;
     if (bind(plat->m_socketFd, (struct sockaddr*)&addr, sizeof(addr)) < 0) {
@@ -198,7 +198,7 @@ bool XDeviceCan_platformStart(void* platform)
     if (rc > 0 && (size_t)rc < sizeof(cmd)) (void)posix_system_cmd(cmd);
 
     /* 接口 up 确认 */
-    memset(&ifr, 0, sizeof(ifr));
+    XMemset(&ifr, 0, sizeof(ifr));
     strncpy(ifr.ifr_name, plat->m_ifName, IFNAMSIZ - 1u);
     if (ioctl(plat->m_socketFd, SIOCGIFFLAGS, &ifr) < 0 ||
         (ifr.ifr_flags & IFF_UP) == 0) {
@@ -240,14 +240,14 @@ XCanIoResult XDeviceCan_platformSend(void* platform, const XCanFrame* frame, int
     }
     length = frame->m_length > XCAN_CLASSIC_DATA_LENGTH ?
              XCAN_CLASSIC_DATA_LENGTH : frame->m_length;
-    memset(&cf, 0, sizeof(cf));
+    XMemset(&cf, 0, sizeof(cf));
     cf.can_id = frame->m_id & (frame->m_idFormat == XCanIdFormat_Extended ?
                                XCAN_EXTENDED_ID_MAX : XCAN_STANDARD_ID_MAX);
     if (frame->m_idFormat == XCanIdFormat_Extended) cf.can_id |= CAN_EFF_FLAG;
     if (frame->m_type == XCanFrameType_Remote) cf.can_id |= CAN_RTR_FLAG;
     cf.can_dlc = (uint8_t)length;
     if (frame->m_type != XCanFrameType_Remote && length > 0u)
-        memcpy(cf.data, frame->m_data, length);
+        XMemcpy(cf.data, frame->m_data, length);
     /* SocketCAN 写路径：内核 txq 满时阻塞；timeoutMs>0 的限时发送经
      * SO_SNDTIMEO 全局近似（CAN 网卡发送亚毫秒级，第一版从简）。 */
     (void)timeoutMs;
@@ -294,7 +294,7 @@ XCanIoResult XDeviceCan_platformReceive(void* platform, XCanFrame* frame, int32_
         posix_error(plat, XCanError_Io);
         return XCanIoResult_Error;
     }
-    memset(frame, 0, sizeof(*frame));
+    XMemset(frame, 0, sizeof(*frame));
     if (cf.can_id & CAN_EFF_FLAG) {
         frame->m_idFormat = XCanIdFormat_Extended;
         frame->m_id = cf.can_id & XCAN_EXTENDED_ID_MAX;
@@ -309,7 +309,7 @@ XCanIoResult XDeviceCan_platformReceive(void* platform, XCanFrame* frame, int32_
     frame->m_dlc = cf.can_dlc;
     frame->m_timestampUs = XCAN_TIMESTAMP_INVALID;
     if (frame->m_length > 0u && frame->m_type == XCanFrameType_Data)
-        memcpy(frame->m_data, cf.data, frame->m_length);
+        XMemcpy(frame->m_data, cf.data, frame->m_length);
     posix_error(plat, XCanError_None);
     return XCanIoResult_Success;
 }
@@ -385,7 +385,7 @@ bool XDeviceCan_platformRemoveFilter(void* platform, uint32_t filterId)
     uint32_t idx;
     if (!plat || filterId == 0u || filterId > plat->m_filterCount) return false;
     idx = filterId - 1u;
-    memmove(&plat->m_filters[idx], &plat->m_filters[idx + 1u],
+    XMemmove(&plat->m_filters[idx], &plat->m_filters[idx + 1u],
             (plat->m_filterCount - idx - 1u) * sizeof(struct can_filter));
     --plat->m_filterCount;
     posix_apply_filters(plat);
@@ -414,7 +414,7 @@ bool XDeviceCan_platformGetStatus(void* platform, XCanStatus* status)
 {
     struct XDeviceCanPlatform* plat = (struct XDeviceCanPlatform*)platform;
     if (!plat || !status) return false;
-    memset(status, 0, sizeof(*status));
+    XMemset(status, 0, sizeof(*status));
     status->m_state = !plat->m_open ? XCanBusState_Unknown :
                       (plat->m_started ? XCanBusState_ErrorActive : XCanBusState_Stopped);
     /* 真实错误计数扩展点：/sys/class/net/<if>/statistics/{rx,tx}_errors。

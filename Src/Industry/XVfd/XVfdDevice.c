@@ -12,6 +12,7 @@
  *             协议细节全部在品牌子类与点实现中。
  */
 #include "XVfdDevice.h"
+#include "XMemory.h"
 #if XVFD_ON
 #if XVFD_DEVICE_ON
 
@@ -399,7 +400,7 @@ XVfdDevice* XVfdDevice_create_ex(XMemoryType memory)
 void XVfdDevice_init(XVfdDevice* dev)
 {
     if (!dev) return;
-    memset(dev, 0, sizeof(XVfdDevice));
+    XMemset(dev, 0, sizeof(XVfdDevice));
     XObject_init(&dev->m_class);
     XClassGetVtable(dev) = XVfdDevice_class_init();
     dev->m_statusIntervalMs = XVFD_DEFAULT_STATUS_INTERVAL_MS;
@@ -456,9 +457,9 @@ void XVfdDevice_detach(XVfdDevice* dev)
         dev->m_statusTimer = XTIMER_INVALID_ID;
     }
     XVfdDevice_stopActionTimer(dev);
-    memset(dev->m_slots, 0, sizeof(dev->m_slots));
+    XMemset(dev->m_slots, 0, sizeof(dev->m_slots));
     if (dev->m_paramPoints) {
-        memset(dev->m_paramPoints, 0, sizeof(XIoPoint*) * (size_t)dev->m_paramCount);
+        XMemset(dev->m_paramPoints, 0, sizeof(XIoPoint*) * (size_t)dev->m_paramCount);
     }
     dev->m_boundCount = 0;
     dev->m_busy = false;
@@ -594,7 +595,7 @@ bool XVfdDevice_bindParamPoint(XVfdDevice* dev, uint16_t paramId, XIoPoint* poin
             dev->m_lastError = XVfdError_ParamRejected;
             return false;
         }
-        memset(dev->m_paramPoints, 0, bytes);
+        XMemset(dev->m_paramPoints, 0, bytes);
     }
     dev->m_paramPoints[paramId] = point;
     return true;
@@ -1209,7 +1210,7 @@ static void xvfdKeepErrorText(XVfdDevice* dev, const char* text)
     if (!dev || !text || !text[0]) return;
     size_t n = strlen(text);
     if (n >= sizeof(dev->m_lastErrorText)) n = sizeof(dev->m_lastErrorText) - 1;
-    memcpy(dev->m_lastErrorText, text, n);
+    XMemcpy(dev->m_lastErrorText, text, n);
     dev->m_lastErrorText[n] = '\0';
     dev->m_hasErrorText = true;
 }
@@ -1225,7 +1226,7 @@ void XVfdDevice_emitError(XVfdDevice* dev, const char* message)
     if (message && message[0]) {
         size_t n = strlen(message);
         if (n >= sizeof(dev->m_lastErrorText)) n = sizeof(dev->m_lastErrorText) - 1;
-        memcpy(dev->m_lastErrorText, message, n);
+        XMemcpy(dev->m_lastErrorText, message, n);
         dev->m_lastErrorText[n] = '\0';
         dev->m_hasErrorText = true;
     }

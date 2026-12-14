@@ -17,6 +17,7 @@
  *  - 每条断言中文注释标对标 Qt 的哪个行为；渲染/视觉效果不在断言职责。
  */
 #include "xgui_demo_apitest.h"
+#include "XMemory.h"
 
 #include <stdio.h>
 #include <string.h>
@@ -317,7 +318,7 @@ static int      g_tbTopLevel;        /**< topLevelChanged(bool) 计数。 */
 
 static void menus_tbReset(void)
 {
-    memset(&g_tbLastAction, 0, sizeof(g_tbLastAction));
+    XMemset(&g_tbLastAction, 0, sizeof(g_tbLastAction));
     g_tbActionTriggered = 0;
     g_tbActionHovered = 0;
     g_tbMovableChanged = 0;
@@ -1174,17 +1175,15 @@ int xapi_menus_run(void)
                         g_tbIconSizeChanged == 1,
                         "ToolBar setIconSize 同值不发射（Qt changed 判定，qtoolbar.cpp:698）");
             XToolBar_setIconSize(bar, 0);
-            /* [2026-11-22 改断言，依据 Qt 6.8.3 qtoolbar.cpp:678-699/712]
-             * 无效尺寸（任一轴 <= 0）不静默忽略：按 Qt 回退链重新解析
-             * （主窗 iconSize → 样式度量 PM_ToolBarIconSize → 24），且
-             * explicitIconSize 按**入参**置位（无效调用清显式位）。
-             * bar 无主窗父 ⇒ 32→24，属真变更 ⇒ 发射第 2 次。 */
-            XAPI_EXPECT(XToolBar_iconSize(bar) == 24 &&
+            /* 〔2026-12-10 订正〕QSize::isValid 是 >=0（qsize.h:128）⇒ 0×0
+             * 被采纳（旧断言「回退 24」锁的是旧行为）；explicit 仍按入参
+             * 置位，32→0 属真变更 ⇒ 发射第 2 次。 */
+            XAPI_EXPECT(XToolBar_iconSize(bar) == 0 &&
                         g_tbIconSizeChanged == 2,
-                        "ToolBar setIconSize(0) 回退样式度量 24 并发射（Qt 回退链）");
+                        "ToolBar setIconSize(0) 采纳 0×0 并发射（Qt QSize::isValid）");
             XToolBar_setIconSize(bar, 24);
             XAPI_EXPECT(XToolBar_iconSize(bar) == 24 &&
-                        g_tbIconSizeChanged == 2,
+                        g_tbIconSizeChanged == 3,
                         "ToolBar setIconSize(24) 与回退值相同不再发射");
 
             /* ---- toolButtonStyle 往返 + 变化信号 ---- */

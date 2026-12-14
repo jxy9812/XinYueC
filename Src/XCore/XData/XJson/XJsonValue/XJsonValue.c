@@ -130,7 +130,7 @@ void XJsonValue_init(XJsonValue* var, XJsonValueType type)
     if (var) 
     {
         var->type = type;
-        memset(&var->data, 0, sizeof(var->data));
+        XMemset(&var->data, 0, sizeof(var->data));
     }
 }
 
@@ -159,11 +159,11 @@ void XJsonValue_move(XJsonValue* var, XJsonValue* src)
 {
     if (var == src) return;
     XJsonValue_deinit(var);
-    memcpy(var, src, sizeof(XJsonValue));
+    XMemcpy(var, src, sizeof(XJsonValue));
     /* 与 XBsonValue_move 统一：源类型清零（Invalid，数值 0），
        不把 Null 当作「已移动」标记——Null 是合法的 JSON 值。 */
     src->type = XJsonValue_Invalid;
-    memset(&src->data, 0, sizeof(src->data));
+    XMemset(&src->data, 0, sizeof(src->data));
 }
 
 void XJsonValue_deinit(XJsonValue* value)
@@ -193,7 +193,7 @@ void XJsonValue_deinit(XJsonValue* value)
      default:
          break;
      }
-     memset(value,0,sizeof(XJsonValue));
+     XMemset(value,0,sizeof(XJsonValue));
      value->type = XJsonValue_Invalid;
 }
 

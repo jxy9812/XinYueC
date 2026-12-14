@@ -45,7 +45,7 @@ XStyles* XStyles_create(XAbstractOOXmlFile_CreateFlag flag)
 {
     XStyles* self = (XStyles*)XMalloc_System(sizeof(XStyles));
     if (!self) return NULL;
-    memset(self, 0, sizeof(*self));
+    XMemset(self, 0, sizeof(*self));
     XAbstractOOXmlFile_init(&self->m_class, flag);
     self->m_fontsList = XVector_create(sizeof(XFormat*));
     self->m_fillsList = XVector_create(sizeof(XFormat*));
@@ -495,7 +495,7 @@ bool XStyles_saveToXmlData(const XStyles* self, uint8_t** outData, size_t* outLe
     if (!XXmlStreamWriter_hasError(writer) && size > 0) {
         *outData = (uint8_t*)XMalloc_System(size + 1);
         if (*outData) {
-            memcpy(*outData, XByteArray_data(buffer), size);
+            XMemcpy(*outData, XByteArray_data(buffer), size);
             (*outData)[size] = '\0';
             *outLen = size;
         }

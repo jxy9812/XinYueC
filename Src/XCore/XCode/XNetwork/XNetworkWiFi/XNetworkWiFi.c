@@ -120,7 +120,7 @@ static void VXNetworkWiFiAdapter_move(XNetworkWiFiAdapter* dest,
 void XNetworkWiFiAdapter_init(XNetworkWiFiAdapter* adapter)
 {
     if (!adapter) return;
-    memset(((XClass*)adapter) + 1, 0,
+    XMemset(((XClass*)adapter) + 1, 0,
            sizeof(XNetworkWiFiAdapter) - sizeof(XClass));
     XClass_init((XClass*)adapter);
     XClassGetVtable(adapter) = XNetworkWiFiAdapter_class_init();
@@ -238,7 +238,7 @@ static void VXNetworkWiFiNetwork_move(XNetworkWiFiNetwork* dest,
 void XNetworkWiFiNetwork_init(XNetworkWiFiNetwork* network)
 {
     if (!network) return;
-    memset(((XClass*)network) + 1, 0,
+    XMemset(((XClass*)network) + 1, 0,
            sizeof(XNetworkWiFiNetwork) - sizeof(XClass));
     XClass_init((XClass*)network);
     XClassGetVtable(network) = XNetworkWiFiNetwork_class_init();
@@ -354,7 +354,7 @@ static void VXNetworkWiFiConnection_move(XNetworkWiFiConnection* dest,
 void XNetworkWiFiConnection_init(XNetworkWiFiConnection* connection)
 {
     if (!connection) return;
-    memset(((XClass*)connection) + 1, 0,
+    XMemset(((XClass*)connection) + 1, 0,
            sizeof(XNetworkWiFiConnection) - sizeof(XClass));
     XClass_init((XClass*)connection);
     XClassGetVtable(connection) = XNetworkWiFiConnection_class_init();
@@ -432,7 +432,7 @@ static void VXNetworkWiFi_deinit(XNetworkWiFi* wifi)
 void XNetworkWiFi_init(XNetworkWiFi* wifi)
 {
     if (!wifi) return;
-    memset(((XClass*)wifi) + 1, 0, sizeof(XNetworkWiFi) - sizeof(XClass));
+    XMemset(((XClass*)wifi) + 1, 0, sizeof(XNetworkWiFi) - sizeof(XClass));
     XClass_init((XClass*)wifi);
     XClassGetVtable(wifi) = XNetworkWiFi_class_init();
     wifi->m_fd = XFD_INVALID;
@@ -637,7 +637,7 @@ XNetworkWiFiConnection* XNetworkWiFi_queryConnection(
     if (!wifi || wifi->m_fd == XFD_INVALID) return NULL;
     id = wifiAdapterIdText(adapter);
     if (!id) return NULL;
-    memset(&info, 0, sizeof(info));
+    XMemset(&info, 0, sizeof(info));
     if (!XDeviceWiFi_queryConnection(wifi->m_fd, id, &info)) return NULL;
     connection = XNetworkWiFiConnection_create();
     if (!connection) {

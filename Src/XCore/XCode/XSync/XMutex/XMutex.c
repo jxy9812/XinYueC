@@ -1,5 +1,6 @@
 ﻿#include "XMutex.h"
 #include <string.h>
+#include "XMemory.h"
 #include "XThread.h"
 #include "XDateTime.h"
 #if XSYNC_ON
@@ -88,7 +89,7 @@ size_t XMutex_typetSize(XLock_Type type)
 void XMutex_init(XMutex* mutex, XLock_Type type)
 {
     if (!mutex) return;
-    memset(mutex, 0, XMutex_typetSize(type));
+    XMemset(mutex, 0, XMutex_typetSize(type));
     mutex->type = type;
     if (!is_spin_mode(type))
     {

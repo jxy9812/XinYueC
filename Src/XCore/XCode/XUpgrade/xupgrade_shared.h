@@ -138,16 +138,31 @@ static inline int xups_valid_name(const char* name, size_t maxBytes)
 
 /** @brief 以 base 为前缀拼路径（'/' 分隔，跳过 NULL 段，至多 4 段）。
  *  @return 新路径字符串（堆上 XString，调用方 XClassDelete 释放）；失败 NULL。 */
+static inline bool xups_append_path_part(XString* path, const char* part)
+{
+    if (!part) return true;
+    /* [2026-12-12 全量回归根修] 仅在已有内容时插入分隔符：base=NULL 的
+     * 相对路径（staging/pointer 相对名）不得带**前导 '/'**——XDir_filePath
+     * 把前导 '/' 视为绝对名并原样返回（QDir::filePath 语义），于是
+     * mkpath 打到系统根 "/update/..." ⇒ 非 root 进程必失败（实测
+     * XUpgradeStore_DirStore 单测 stageBegin 恒 Io）。 */
+    if (XString_size_base(path) > 0
+        && !XString_append_utf8(path, "/")) {
+        return false;
+    }
+    return XString_append_utf8(path, part);
+}
+
 static inline XString* xups_build_path(const XString* base, const char* part1,
                                        const char* part2, const char* part3,
                                        const char* part4)
 {
     XString* path = XString_create_utf8(base ? XString_toUtf8(base) : "");
     if (!path) return NULL;
-    if ((part1 && (!XString_append_utf8(path, "/") || !XString_append_utf8(path, part1)))
-        || (part2 && (!XString_append_utf8(path, "/") || !XString_append_utf8(path, part2)))
-        || (part3 && (!XString_append_utf8(path, "/") || !XString_append_utf8(path, part3)))
-        || (part4 && (!XString_append_utf8(path, "/") || !XString_append_utf8(path, part4)))) {
+    if (!xups_append_path_part(path, part1)
+        || !xups_append_path_part(path, part2)
+        || !xups_append_path_part(path, part3)
+        || !xups_append_path_part(path, part4)) {
         XClassDelete(path);
         return NULL;
     }
@@ -181,7 +196,7 @@ static inline int xups_extract_version(const unsigned char* data, size_t size,
             return 0;
         }
     }
-    memcpy(out, &data[begin], length);
+    XMemcpy(out, &data[begin], length);
     out[length] = '\0';
     return 1;
 }
@@ -201,7 +216,7 @@ static inline int xups_sha256_bytes(const unsigned char* data, size_t len,
         XCryptographicHash_deinit(&hash);
         return 0;
     }
-    memcpy(out, XByteArrayView_data(&view), XUPGRADE_SHA256_BIN_SIZE);
+    XMemcpy(out, XByteArrayView_data(&view), XUPGRADE_SHA256_BIN_SIZE);
     XCryptographicHash_deinit(&hash);
     return 1;
 }

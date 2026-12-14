@@ -407,7 +407,7 @@ XFont* XFont_create_ex(XMemoryType memory, const char* family, int pointSize, in
 void XFont_init(XFont* self)
 {
     if (!self) return;
-    memset(self, 0, sizeof(XFont));
+    XMemset(self, 0, sizeof(XFont));
     XClass_init((XClass*)self);
     XClassSetVtable(self, XFont);
     /* 默认值 */
@@ -578,7 +578,7 @@ static bool XFont_fileSection(const unsigned char* data, size_t size,
         return false;
     sectionLength = XFont_fileLe32(data + start);
     if (sectionLength < 8u || sectionLength > size - start ||
-        memcmp(data + start + 4u, label, 4u) != 0)
+        XMemcmp(data + start + 4u, label, 4u) != 0)
         return false;
     *length = (size_t)sectionLength;
     return true;
@@ -795,7 +795,7 @@ static bool XFont_load_lvgl_bin_glyph(const char* filePath, uint32_t cp,
     descriptorBits = advanceBits + 2u * xyBits + 2u * whBits;
     if (descriptorBits > (recordEnd - recordStart) * 8u)
         goto failed;
-    memset(dsc, 0, sizeof(*dsc));
+    XMemset(dsc, 0, sizeof(*dsc));
     if (advanceBits == 0u)
         dsc->adv_w = XFont_fileLe16(data + 30u);
     else if (!XFont_fileReadBits(&reader, advanceBits, &raw))
@@ -844,7 +844,7 @@ static bool XFont_load_lvgl_bin_glyph(const char* filePath, uint32_t cp,
         reader.m_bit > recordEnd * 8u ||
         (compression == 0u && bitmapBits > recordEnd * 8u - reader.m_bit))
         goto failed;
-    memset(out, 0, (size_t)rowBytes * dsc->box_h);
+    XMemset(out, 0, (size_t)rowBytes * dsc->box_h);
     if (compression == 0u)
     {
         int y, x;
@@ -863,7 +863,7 @@ static bool XFont_load_lvgl_bin_glyph(const char* filePath, uint32_t cp,
         XFontFileRleReader rle;
         size_t pixelCount = (size_t)dsc->box_w * dsc->box_h;
         size_t p;
-        memset(&rle, 0, sizeof(rle));
+        XMemset(&rle, 0, sizeof(rle));
         rle.m_bits = reader;
         rle.m_bpp = bpp;
         for (p = 0u; p < pixelCount; ++p)
@@ -944,14 +944,14 @@ bool XFontBitmapFace_fileInfo(const XFont* self, XFontBitmapInfo* info)
                 }
         }
     }
-    memset(&fileInfo, 0, sizeof(fileInfo));
+    XMemset(&fileInfo, 0, sizeof(fileInfo));
     if (XFont_externalBinPath(family, filePath, sizeof(filePath)) &&
         XFont_load_lvgl_bin_glyph(filePath, 0u, &fileInfo, NULL, NULL, 0u))
     {
         *info = fileInfo;
         if (slot)
         {
-            memcpy(slot->m_family, family, strlen(family) + 1u);
+            XMemcpy(slot->m_family, family, strlen(family) + 1u);
             slot->m_info = fileInfo;
             slot->m_present = true;
             slot->m_stamp = ++g_binProbeStamp;
@@ -960,7 +960,7 @@ bool XFontBitmapFace_fileInfo(const XFont* self, XFontBitmapInfo* info)
     }
     if (slot)
     {
-        memcpy(slot->m_family, family, strlen(family) + 1u);
+        XMemcpy(slot->m_family, family, strlen(family) + 1u);
         slot->m_present = false;
         slot->m_stamp = ++g_binProbeStamp;
     }
@@ -984,7 +984,7 @@ bool XFontBitmapFace_fileLoadGlyph(const XFont* self, uint32_t codepoint,
         return false;
     if (!family || !family[0])
         family = XFONT_DEFAULT_FAMILY;
-    memset(&fileInfo, 0, sizeof(fileInfo));
+    XMemset(&fileInfo, 0, sizeof(fileInfo));
     return XFont_externalBinPath(family, filePath, sizeof(filePath)) &&
            XFont_load_lvgl_bin_glyph(filePath, codepoint, &fileInfo, dsc,
                                      out, outSize);

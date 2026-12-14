@@ -5,6 +5,7 @@
 #if XSQL_ON
 
 #include "XSqlRelation.h"
+#include "XMemory.h"
 
 #include <string.h>
 
@@ -25,7 +26,7 @@ XVtable* XSqlRelation_class_init(void)
 void XSqlRelation_init(XSqlRelation* relation)
 {
     if (!relation) return;
-    memset(((unsigned char*)relation) + sizeof(XClass), 0, sizeof(*relation) - sizeof(XClass));
+    XMemset(((unsigned char*)relation) + sizeof(XClass), 0, sizeof(*relation) - sizeof(XClass));
     XClass_init(&relation->m_class);
     XClassSetVtable(relation, XSqlRelation);
 }
@@ -54,7 +55,7 @@ XSqlRelation* XSqlRelation_create_ex(XMemoryType memory)
 {
     XSqlRelation* relation = (XSqlRelation*)XMemory_malloc(sizeof(XSqlRelation), memory);
     if (!relation) return NULL;
-    memset(relation, 0, sizeof(*relation));
+    XMemset(relation, 0, sizeof(*relation));
     XSqlRelation_init(relation);
     Set_Class_Memory(relation, memory); Set_Class_IsHeap(relation, true);
     return relation;

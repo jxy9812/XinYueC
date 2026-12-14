@@ -568,7 +568,7 @@ static int xmysql_find_bound_name(const XSqlResult* result, const char* name, si
     char buffer[128];
     if (!result || !name || size == 0) return -1;
     if (size >= sizeof(buffer)) return -1;
-    memcpy(buffer, name, size);
+    XMemcpy(buffer, name, size);
     buffer[size] = 0;
     for (index = 0; index < result->m_boundCount; ++index) {
         const char* bound = result->m_boundNames[index]
@@ -727,7 +727,7 @@ static bool xmysql_make_bind(const XVariant* value, XSqlParamType type,
 {
     int variantType;
     if (!bind) return false;
-    memset(bind, 0, sizeof(*bind));
+    XMemset(bind, 0, sizeof(*bind));
     bind->m_isNull = !value || !XVariant_isValid(value)
         || XVariant_type(value) == XVariantType_NULL;
     if (bind->m_isNull) {

@@ -4,6 +4,7 @@
 #if XS7_ON
 #if XS7_CONTROL_ON
 #include "XS7Control.h"
+#include "XMemory.h"
 #include "XS7Pdu.h"
 #include <string.h>
 
@@ -53,7 +54,7 @@ static void xs7ControlBuildJobHeader(uint8_t* out, uint16_t pduRef,
 static size_t xs7ControlAppendLenString(uint8_t* out, size_t off, const char* text, uint8_t len)
 {
     out[off] = len;
-    memcpy(out + off + 1, text, len);
+    XMemcpy(out + off + 1, text, len);
     return off + 1 + (size_t)len;
 }
 

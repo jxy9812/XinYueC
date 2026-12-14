@@ -17,8 +17,10 @@
  *             依赖 XPUSHBUTTON_ON（父类裁剪时本类一并裁剪）；绘制使用
  *             XPainter，不依赖任何平台 API。
  * @note       近似边界：heightForWidth 的描述折行为 ceil 除法估算（Qt
- *             经 QTextLayout 逐行断词，见 XCommandLinkButton_heightForWidth）；
- *             SP_CommandLink 标准图标未接入（无图标时只绘制文本）；
+ *             经 QTextLayout 逐词断词，见 XCommandLinkButton_heightForWidth）；
+ *             SP_CommandLink 标准图标经 style()->standardIcon 接入
+ *             （构造与 StyleChange 时取，QCommonStyle 映射为右向箭头；
+ *             样式未提供时 drawContents 以 14x14 自绘右缘三角兜底）；
  *             标题助记符 '&' 的显示/度量与 Alt+字符 shortcut 文本已实现
  *             （激活受 XShortcut 单键注册表限制，暂不登记裸键绑定），
  *             命中区随 XPushButton 走 style()->subElementRect(
@@ -50,12 +52,18 @@ extern "C" {
 
 /**
  * @brief XCommandLinkButton 虚函数表枚举。
- * @details 槽位数量与 XPushButton 完全一致；XCommandLinkButton 不新增槽位，
- *          仅重载 XAbstractButton 的 ContentChanged 保护槽、XWidget 的
+ * @details 尾部追加 InitStyleOption 一个虚槽（对标 Qt 6.8
+ *          qcommandlinkbutton.h:36 的 `void initStyleOption(QStyleOptionButton*)
+ *          const override`——public virtual，样式子类可覆写，绘制经虚调用）；
+ *          其余仅重载 XAbstractButton 的 ContentChanged 保护槽、XWidget 的
+ *          ChangeEvent（StyleChange 重取 SP_CommandLink 标准图标）、
  *          PaintEvent 与 XClass 的 Copy/Move/Deinit。
+ *          追加为尾部槽位（编号 = XCLASS_VTABLE_GET_SIZE(XPushButton)），
+ *          XPushButton 既有槽序不变。
  */
 XCLASS_DEFINE_BEGING(XCommandLinkButton)
-XCLASS_DEFINE_EXTEND_END(XCommandLinkButton, XPushButton)
+XCLASS_DEFINE_ENUM(XCommandLinkButton, InitStyleOption) = XCLASS_VTABLE_GET_SIZE(XPushButton),
+XCLASS_DEFINE_END(XCommandLinkButton)
 
 /* ==================== 控件对象（对标 QCommandLinkButton : QPushButton） ==================== */
 
@@ -262,13 +270,20 @@ int XCommandLinkButton_heightForWidth(const XCommandLinkButton* self,
 
 /* ==================== 样式选项填充（对标 QCommandLinkButton::initStyleOption） ==================== */
 
+/** @brief initStyleOption 虚槽函数指针（对标 Qt public virtual 覆写点）。 */
+typedef void (*XCommandLinkButtonInitStyleOptionSlot)(
+    const XCommandLinkButton* self, XStyleOptionButton* option);
+
 /**
  * @brief      填充按钮样式选项（对标 QCommandLinkButton::initStyleOption，
  *             qcommandlinkbutton.h:36 / qcommandlinkbutton.cpp:232-236）。
  * @details    Qt 的 initStyleOption 声明在 **public** 段（Qt 6.8
- *             qcommandlinkbutton.h:36），是样式子类可覆写的公开虚函数；
- *             C 侧无虚表，以具名公开函数表达（XFrame/XLineEdit/
- *             XProgressBar 的 X*_initStyleOption 同款公开先例）。
+ *             qcommandlinkbutton.h:36），是 public virtual（`override`），
+ *             绘制路径经虚调用（`paintEvent` qcommandlinkbutton.cpp:326、
+ *             `event`/图标刷新 :281 都调 `initStyleOption(&opt)`）。
+ *             本函数为**默认填充体**（虚槽默认实现，语义同
+ *             XFrame/XLineEdit/XProgressBar 的 X*_initStyleOption）；
+ *             需要虚分派时走 XCommandLinkButton_initStyleOption_base。
  *             填充内容：initFrom 承载 state/rect/palette/字体度量；
  *             features 按 XStyleOptionButtonFeature 位序
  *             （qstyleoption.h:219-222）落 Flat/HasMenu/
@@ -287,6 +302,18 @@ int XCommandLinkButton_heightForWidth(const XCommandLinkButton* self,
  */
 void XCommandLinkButton_initStyleOption(const XCommandLinkButton* self,
                                         XStyleOptionButton* option);
+
+/**
+ * @brief      initStyleOption 的**虚分派入口**（对标 Qt 绘制路径的虚调用）。
+ * @details    经尾部追加的 EXCommandLinkButton_InitStyleOption 槽取实现：
+ *             派生类（样式/子类）在自身虚表重载该槽即可改变选项填充，
+ *             绘制路径（drawContents / 图标刷新）与本入口一致经槽调用。
+ *             槽未注册时回落到默认填充体 XCommandLinkButton_initStyleOption。
+ * @param      self 命令链接按钮对象；NULL 无操作。
+ * @param      option 目标选项；NULL 无操作。
+ */
+void XCommandLinkButton_initStyleOption_base(const XCommandLinkButton* self,
+                                             XStyleOptionButton* option);
 
 /* ==================== 离屏绘制入口（对标 QCommandLinkButton::paintEvent 内容） ==================== */
 /**

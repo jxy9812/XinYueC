@@ -539,7 +539,7 @@ struct XVirtualModelVfd* XVirtualModelVfd_create(double maxHz)
     XVirtualModelVfd* m = (XVirtualModelVfd*)XMemory_malloc(
         sizeof(XVirtualModelVfd), XCLASS_DEFAULT_MEMORY_TYPE);
     if (!m) return NULL;
-    memset(m, 0, sizeof(*m));
+    XMemset(m, 0, sizeof(*m));
     m->m_base.m_vtable = &s_vfdVtable;
     m->m_base.m_self = m;
     m->m_maxHz = (maxHz > 0.0) ? maxHz : 50.0;
@@ -773,7 +773,7 @@ struct XVirtualModelDigital* XVirtualModelDigital_create(int channels)
     m = (XVirtualModelDigital*)XMemory_malloc(sizeof(XVirtualModelDigital),
                                               XCLASS_DEFAULT_MEMORY_TYPE);
     if (!m) return NULL;
-    memset(m, 0, sizeof(*m));
+    XMemset(m, 0, sizeof(*m));
     m->m_base.m_vtable = &s_digVtable;
     m->m_base.m_self = m;
     m->m_channels = channels;
@@ -910,7 +910,7 @@ struct XVirtualModelAnalog* XVirtualModelAnalog_create(int channels)
     m = (XVirtualModelAnalog*)XMemory_malloc(sizeof(XVirtualModelAnalog),
                                              XCLASS_DEFAULT_MEMORY_TYPE);
     if (!m) return NULL;
-    memset(m, 0, sizeof(*m));
+    XMemset(m, 0, sizeof(*m));
     m->m_base.m_vtable = &s_anaVtable;
     m->m_base.m_self = m;
     m->m_channels = channels;
@@ -1105,7 +1105,7 @@ static void flowSplitFloat(double value, uint16_t* hi, uint16_t* lo)
 {
     float f = (float)value;
     uint32_t bits = 0;
-    memcpy(&bits, &f, sizeof(bits));
+    XMemcpy(&bits, &f, sizeof(bits));
     *hi = (uint16_t)(bits >> 16);
     *lo = (uint16_t)(bits & 0xFFFFu);
 }
@@ -1228,7 +1228,7 @@ struct XVirtualModelFlow* XVirtualModelFlow_create(void)
     XVirtualModelFlow* m = (XVirtualModelFlow*)XMemory_malloc(
         sizeof(XVirtualModelFlow), XCLASS_DEFAULT_MEMORY_TYPE);
     if (!m) return NULL;
-    memset(m, 0, sizeof(*m));
+    XMemset(m, 0, sizeof(*m));
     m->m_base.m_vtable = &s_flowVtable;
     m->m_base.m_self = m;
     m->m_forwardTotal = 0.0;
@@ -1375,7 +1375,7 @@ static uint32_t turbModelBits(const XVirtualModelTurbidity* m)
 {
     float f = (float)turbModelNtuNow(m);
     uint32_t bits = 0;
-    memcpy(&bits, &f, sizeof(bits));
+    XMemcpy(&bits, &f, sizeof(bits));
     return bits;
 }
 
@@ -1387,7 +1387,7 @@ static uint32_t turbModelTempBits(const XVirtualModelTurbidity* m)
     const double t = turbModelTempNow(m);
     if (!m || t < 0.0) return 0u;
     f = (float)t;
-    memcpy(&bits, &f, sizeof(bits));
+    XMemcpy(&bits, &f, sizeof(bits));
     return bits;
 }
 

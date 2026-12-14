@@ -134,13 +134,13 @@ size_t XRingChunk_write(XRingChunk* chunk, const void* data, size_t size)
     size_t firstPart = physicalCap - chunk->m_writePos;
     if (firstPart > size)
     {
-        memcpy((uint8_t*)XContainerDataPtr(chunk) + chunk->m_writePos, data, size);
+        XMemcpy((uint8_t*)XContainerDataPtr(chunk) + chunk->m_writePos, data, size);
         chunk->m_writePos = (chunk->m_writePos + size) % physicalCap;
     }
     else
     {
-        memcpy((uint8_t*)XContainerDataPtr(chunk) + chunk->m_writePos, data, firstPart);
-        memcpy(XContainerDataPtr(chunk), (const uint8_t*)data + firstPart, size - firstPart);
+        XMemcpy((uint8_t*)XContainerDataPtr(chunk) + chunk->m_writePos, data, firstPart);
+        XMemcpy(XContainerDataPtr(chunk), (const uint8_t*)data + firstPart, size - firstPart);
         chunk->m_writePos = (size - firstPart) % physicalCap;
     }
 
@@ -171,13 +171,13 @@ size_t XRingChunk_read(XRingChunk* chunk, void* buffer, size_t size)
     size_t firstPart = physicalCap - chunk->m_readPos;
     if (firstPart > size)
     {
-        memcpy(buffer, (uint8_t*)XContainerDataPtr(chunk) + chunk->m_readPos, size);
+        XMemcpy(buffer, (uint8_t*)XContainerDataPtr(chunk) + chunk->m_readPos, size);
         chunk->m_readPos = (chunk->m_readPos + size) % physicalCap;
     }
     else
     {
-        memcpy(buffer, (uint8_t*)XContainerDataPtr(chunk) + chunk->m_readPos, firstPart);
-        memcpy((uint8_t*)buffer + firstPart, XContainerDataPtr(chunk), size - firstPart);
+        XMemcpy(buffer, (uint8_t*)XContainerDataPtr(chunk) + chunk->m_readPos, firstPart);
+        XMemcpy((uint8_t*)buffer + firstPart, XContainerDataPtr(chunk), size - firstPart);
         chunk->m_readPos = (size - firstPart) % physicalCap;
     }
 
@@ -208,12 +208,12 @@ size_t XRingChunk_peek(XRingChunk* chunk, void* buffer, size_t size)
     size_t firstPart = physicalCap - chunk->m_readPos;
     if (firstPart > size)
     {
-        memcpy(buffer, (uint8_t*)XContainerDataPtr(chunk) + chunk->m_readPos, size);
+        XMemcpy(buffer, (uint8_t*)XContainerDataPtr(chunk) + chunk->m_readPos, size);
     }
     else
     {
-        memcpy(buffer, (uint8_t*)XContainerDataPtr(chunk) + chunk->m_readPos, firstPart);
-        memcpy((uint8_t*)buffer + firstPart, XContainerDataPtr(chunk), size - firstPart);
+        XMemcpy(buffer, (uint8_t*)XContainerDataPtr(chunk) + chunk->m_readPos, firstPart);
+        XMemcpy((uint8_t*)buffer + firstPart, XContainerDataPtr(chunk), size - firstPart);
     }
 
     return size;
@@ -317,14 +317,14 @@ size_t XRingChunk_unget(XRingChunk* chunk, const void* data, size_t size)
     // 3. 处理可能的环绕写入
     if (physicalWritePos + size <= physicalCap) {
         // 情况A: 写入区域是连续的
-        memcpy(buffer + physicalWritePos, data, size);
+        XMemcpy(buffer + physicalWritePos, data, size);
     }
     else {
         // 情况B: 写入区域跨越了缓冲区末尾
         size_t firstPartLen = physicalCap - physicalWritePos;
         size_t secondPartLen = size - firstPartLen;
-        memcpy(buffer + physicalWritePos, data, firstPartLen);
-        memcpy(buffer, (const uint8_t*)data + firstPartLen, secondPartLen);
+        XMemcpy(buffer + physicalWritePos, data, firstPartLen);
+        XMemcpy(buffer, (const uint8_t*)data + firstPartLen, secondPartLen);
     }
 
     // 4. 更新状态
@@ -379,7 +379,7 @@ static void VXClass_copy(XRingChunk* object, const XRingChunk* src)
     }
 
     // 复制整个物理内存块
-    memcpy(XContainerDataPtr(object), XContainerDataPtr(src), srcPhysicalCap);
+    XMemcpy(XContainerDataPtr(object), XContainerDataPtr(src), srcPhysicalCap);
 
     // 复制状态
     XContainerSize(object) = XContainerSize(src);
@@ -399,7 +399,7 @@ static void VXClass_move(XRingChunk* object, XRingChunk* src)
     else if (XContainerDataPtr(object))
         XContainer_free(object, XContainerDataPtr(object));
 
-    memcpy((XClass*)object + 1, (XClass*)src + 1, sizeof(XRingChunk) - sizeof(XClass));
+    XMemcpy((XClass*)object + 1, (XClass*)src + 1, sizeof(XRingChunk) - sizeof(XClass));
     Class_Memory(object) = source_memory;
 
     // 重置源对象

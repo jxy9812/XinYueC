@@ -234,7 +234,7 @@ void XHttpRequest_init(XHttpRequest* self)
 {
     if (!self)
         return;
-    memset(self, 0, sizeof(*self));
+    XMemset(self, 0, sizeof(*self));
     XClass_init((XClass*)self);
     XClassSetVtable(self, XHttpRequest);
     self->m_headers = XHttpHeaders_create();

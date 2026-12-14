@@ -8,7 +8,7 @@
  *                  是应用私有目录（根 CMakeLists 安卓分支注入
  *                  XAPP_PRIVATE_FILES_DIR，与字体释放目录同源派生）。
  *               1) <程序目录>/cfg/hsf_client.ini —— 主用。沿用仓库既有
- *                  部署约定（docs/cross-compile-rk3506.md:114 已为 demo
+ *                  部署约定（docs/cross-compile.md#chapter-2:114 已为 demo
  *                  预留 cfg/ 目录）；板端 /data/cfg 与 exe 同级，便于随包
  *                  升级/备份。
  *               2) <程序目录>/hsf_client.ini —— 程序目录可写但不能建子目录
@@ -21,6 +21,7 @@
  *             「含 '/' 的键找名字为其前缀的最长节」）→ 形如 [Window] / [Overlay]。
  */
 #include "HsfSettingsStore.h"
+#include "XMemory.h"
 
 #include "XSettings.h"
 #include "XVariant.h"
@@ -382,7 +383,7 @@ bool HsfSettingsStore_getString(const char* key, char* out, size_t cap)
             if (u8) {
                 size_t n = strlen(u8);
                 if (n >= cap) n = cap - 1;
-                memcpy(out, u8, n);
+                XMemcpy(out, u8, n);
                 out[n] = '\0';
                 ok = (n > 0);
             }

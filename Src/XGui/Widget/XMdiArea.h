@@ -364,17 +364,23 @@ typedef struct XMdiArea
                               *   setActiveSubWindow、tabCloseRequested →
                               *   关闭对应子窗、tabMoved → 子窗表平移；
                               *   P3-53，对标 Qt 页签视图的内部 QTabBar）。 */
-    XVector* m_tabbedRestore; /**< 进 Tabbed 视图时的子窗几何快照（元素
-                               *   为实现文件内部的 {子窗指针, XRect} 对，
-                               *   进 Tabbed 捕获、切回 SubWindowView 回放
-                               *   后清空；对标 Qt 切回子窗视图对最大化
-                               *   子窗 showNormal 的还原语义，P3-53）。 */
+    XVector* m_tabbedRestore; /**< 进 Tabbed 视图时的子窗快照（元素为
+                               *   实现文件内部的 {子窗指针, XRect, 可见位}
+                               *   条目，进 Tabbed 捕获、切回 SubWindowView
+                               *   回放后清空；几何还原对标 Qt 切回子窗视图
+                               *   对最大化子窗 showNormal 的还原语义，
+                               *   可见位只 show 入场可见者（Qt setViewMode
+                               *   无 un-hide，qmdiarea.cpp:1523-1597），
+                               *   P3-53）。 */
     /* ---- 8 字节组：背景画刷值句柄 ---- */
-    XBrush m_backgroundBrush; /**< 背景画刷（值句柄；NoBrush=未设，
+    XBrush m_backgroundBrush; /**< 背景画刷（值句柄；构造缺省=调色板
+                               *   Dark 纯色刷（qmdiarea.cpp:1679），
+                               *   NoBrush 只在显式清背景后出现；
                                *   绘制期优先于 m_background 便捷色；
                                *   对标 QBrush background，P3-54）。 */
     /* ---- 4 字节组 ---- */
-    uint32_t m_background; /**< 背景画刷色（ARGB；0=默认；纯色画刷视图，
+    uint32_t m_background; /**< 背景画刷色（ARGB；纯色画刷视图；构造缺省
+                            *   =调色板 Dark，0=NoBrush（绘制不落色），
                             *   见 setBackground/setBackground_2）。 */
     /* ---- 1 字节组 ---- */
     uint8_t m_viewMode;      /**< 视图模式（XMdiAreaViewMode，0=SubWindow/1=Tabbed）。 */
@@ -424,7 +430,13 @@ XMdiArea* XMdiArea_create_ex(XMemoryType memory, XWidget* parent,
  *             ② widget **本身已是 XMdiSubWindow** ⇒ 直接接管（父链挂到
  *                视口并入列），不新建外壳、不动其内容件、不置
  *                DeleteOnClose；已在区域内时原样返回（Qt 同）。
- *             新子窗按级联步进摆放并取得激活。
+ *             新子窗按级联步进摆放；**不 show、不激活、不发
+ *             subWindowActivated**（qmdiarea.cpp:1944-1977 无
+ *             show/setActive，Qt 官方惯例由调用方
+ *             `addSubWindow(widget)->show()` 显式显隐，tst_qmdiarea
+ *             同款）；激活推迟到区域 showEvent 的 activateCurrentWindow
+ *             （qmdiarea.cpp:2399-2401）或调用方显式
+ *             setActiveSubWindow。
  * @param self 目标区域；NULL 或 widget 为 NULL 时返回 NULL。
  * @param widget 内容控件或子窗口借用指针（所有权转交区域）。
  * @return 子窗口指针（区域拥有）；失败返回 NULL。
@@ -501,7 +513,7 @@ XVector* XMdiArea_subWindowList_2(const XMdiArea* self, int order);
 XMdiSubWindow* XMdiArea_currentSubWindow(const XMdiArea* self);
 /** @brief 设置背景画刷色（对标 setBackground；ARGB）。
  * @param self 目标区域。
- * @param color ARGB；0=默认。
+ * @param color ARGB；0=NoBrush（绘制不落色；构造缺省为调色板 Dark）。
  * @return 无返回值。
  */
 void XMdiArea_setBackground(XMdiArea* self, uint32_t color);
@@ -512,7 +524,8 @@ uint32_t XMdiArea_background(const XMdiArea* self);
  *          XBrush_applyToPainter）；纯色刷同时把便捷色视图
  *          （XMdiArea_background）同步为刷色，非纯色刷（渐变/纹理）
  *          便捷色视图归 0。NoBrush 等价 XMdiArea_setBackground(0)
- *          （回退调色板 Base）。
+ *          （Qt fillRect(NoBrush) 无操作——绘制不落色，qmdiarea.cpp:
+ *          2669-2675）。
  * @param self 目标区域；可为 NULL。
  * @param brush 画刷值借用指针；NULL 等价清除（NoBrush）。
  * @return 无返回值。
@@ -521,7 +534,8 @@ void XMdiArea_setBackground_2(XMdiArea* self, const XBrush* brush);
 /** @brief 查询背景画刷（对标 background() 返回 QBrush 的形态）。
  * @param self 目标区域；可为 NULL。
  * @return 内部画刷借用指针（值句柄，随 setBackground(_2) 变化）；self
- *         为 NULL 返回 NULL。未设置时样式为 NoBrush。
+ *         为 NULL 返回 NULL。构造缺省为调色板 Dark 纯色刷
+ *         （qmdiarea.cpp:1679）；NoBrush 只在显式清背景后出现。
  */
 const XBrush* XMdiArea_background_2(const XMdiArea* self);
 /** @brief 设置页签位置（Tabbed 模式；对标 setTabPosition）。
@@ -612,7 +626,13 @@ bool XMdiArea_documentMode(const XMdiArea* self);
  */
 XMdiSubWindow* XMdiArea_activeSubWindow(const XMdiArea* self);
 /**
- * @brief      设置活动子窗口。
+ * @brief      设置活动子窗口（对标 QMdiArea::setActiveSubWindow）。
+ * @details    window 为 NULL ⇒ 失活当前窗（等义 activateWindow(nullptr)）；
+ *             非 NULL 且本区域为空 / window 不是本区域子窗时按 Qt
+ *             口径告警并**拒绝**（qmdiarea.cpp:1813-1820，零状态变化）。
+ * @param self 目标区域；可为 NULL。
+ * @param window 目标子窗借用指针；可为 NULL。
+ * @return 无返回值。
  */
 void XMdiArea_setActiveSubWindow(XMdiArea* self, XMdiSubWindow* window);
 /**

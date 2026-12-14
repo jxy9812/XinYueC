@@ -6,6 +6,7 @@
 * @note XStringView 是值类型，不分配堆内存，不涉及虚函数表。
 */
 #include "XStringView.h"
+#include "XMemory.h"
 #if XString_ON
 #include "XString.h"           ///< XString 字符串容器，用于从 XString 构造视图和 toString
 #if XRegularExpression_ON
@@ -708,7 +709,7 @@ bool XStringView_equal(const XStringView* self, const XStringView* other, int cs
 
     if (cs == 1) /* CaseSensitive */
     {
-        return (memcmp(self->m_data, other->m_data,
+        return (XMemcmp(self->m_data, other->m_data,
                        (size_t)self->m_size * sizeof(XChar)) == 0);
     }
 

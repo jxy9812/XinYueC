@@ -1,5 +1,6 @@
 ﻿#include "XByteArray.h"
 #include "XVariant.h"
+#include "XMemory.h"
 #include "XVariantTypeOps.h"
 #if XByteArray_ON
 #include "XString.h"
@@ -129,7 +130,7 @@ void XByteArray_setVariant_data(XVariant* var, const void* data, size_t size)
 	if (!data || size == 0 || !XByteArray_prepareVariant(var))
 		return;
 	XByteArray_resize_base(XVariant_data(var), size);
-	memcpy(XByteArray_data(XVariant_data(var)), data, size);
+	XMemcpy(XByteArray_data(XVariant_data(var)), data, size);
 }
 
 XVariant* XByteArray_toVariant_data(const void* data, size_t size)
@@ -142,7 +143,7 @@ XVariant* XByteArray_toVariant_data(const void* data, size_t size)
 		return NULL;
 	XByteArray_init((XByteArray*)XVariant_data(var), true);
 	XByteArray_resize_base(XVariant_data(var), size);
-	memcpy(XByteArray_data(XVariant_data(var)), data, size);
+	XMemcpy(XByteArray_data(XVariant_data(var)), data, size);
 	return var;
 }
 
@@ -457,7 +458,7 @@ XByteArray* XByteArray_fill(XByteArray* array, uint8_t byte, int64_t size)
     }
     size_t n = XByteArray_size_base(array);
     uint8_t* d = XByteArray_data(array);
-    if (d && n > 0) memset(d, byte, n);
+    if (d && n > 0) XMemset(d, byte, n);
     return array;
 }
 
@@ -533,7 +534,7 @@ size_t XByteArray_replace(XByteArray* array,
         size_t n = XByteArray_size_base(array);
         if (i + beforeLen > n) break;
         const uint8_t* d = XByteArray_data(array);
-        if (memcmp(d + i, before, beforeLen) == 0) {
+        if (XMemcmp(d + i, before, beforeLen) == 0) {
             /* 删除 before, 插入 after */
             XVector_remove_base((XVector*)array, (int64_t)i, (int64_t)beforeLen);
             if (afterLen > 0) {

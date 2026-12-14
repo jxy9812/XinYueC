@@ -118,7 +118,7 @@ size_t XModbusTcpServer_buildResponseFrame(uint8_t* buf, size_t bufSize,
     buildMbapHeader(buf, transactionId, (uint16_t)(2 + respPduSize), unitId);
     buf[7] = (uint8_t)XModbusPdu_functionCodeRaw((const XModbusPdu*)response);
     if (respPduSize > 0) {
-        memcpy(buf + 8, XContainerDataAddr(respPdu), respPduSize);
+        XMemcpy(buf + 8, XContainerDataAddr(respPdu), respPduSize);
     }
     return frameSize;
 }

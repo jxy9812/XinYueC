@@ -5,6 +5,7 @@
 #if XSQL_ON
 
 #include "XSqlDriverPlugin.h"
+#include "XMemory.h"
 
 #include <string.h>
 
@@ -24,7 +25,7 @@ XVtable* XSqlDriverPlugin_class_init(void)
 void XSqlDriverPlugin_init(XSqlDriverPlugin* plugin)
 {
     if (!plugin) return;
-    memset(plugin, 0, sizeof(*plugin));
+    XMemset(plugin, 0, sizeof(*plugin));
     XObject_init((XObject*)plugin);
     XClassSetVtable(plugin, XSqlDriverPlugin);
 }

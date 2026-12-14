@@ -124,7 +124,7 @@ typedef struct TurbFixture {
 static void turbFixtureInit(TurbFixture* fx)
 {
     int i;
-    memset(fx, 0, sizeof(*fx));
+    XMemset(fx, 0, sizeof(*fx));
     fx->m_group = XIoChannelGroup_create();
     for (i = 0; i < (int)XTurbidityMeterRole_Count; ++i) {
         XIoAnalogPoint_init(&fx->m_pts[i]);
@@ -175,7 +175,7 @@ static void feedWords(TurbFixture* fx, uint16_t w0, uint16_t w1)
 static uint32_t floatBits(float f)
 {
     uint32_t bits;
-    memcpy(&bits, &f, sizeof(bits));
+    XMemcpy(&bits, &f, sizeof(bits));
     return bits;
 }
 

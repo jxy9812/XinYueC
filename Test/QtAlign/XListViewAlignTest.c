@@ -2041,18 +2041,28 @@ static int xqLv_textBandHeight(XListView* lv, int w, int h)
 }
 
 /** @brief wordWrap：行高装得下 ⇒ 文本换到第二行（多行可见）；装不下 ⇒
- *        整段退化为单行省略（Qt 委托溢出分支同款）。
+ *        按 rect.height 截行 + 末可见行省略号（[LISTWRAP 2026-12-10]
+ *        对齐缺省链 calculateElidedText）。
  *
  *  @details Qt 6.8.3 真值：
  *           - `QListView::wordWrap` 文档（qlistview.cpp:1671-1684）：换行
  *             **不扩行高**——"the cell will not be expanded to make room for
  *             the text. It will print ellipsis for text that cannot be
  *             shown"；
- *           - 委托侧（qitemdelegate.cpp:621-660）：按列宽词换行布局，
- *             **装得下** ⇒ 逐行全画；**装不下** ⇒ 整段替换为单行省略。
- *           ⇒ 本库同款（XListView.c 的 xlv_drawWrappedRowText）：
- *             高行（60px）⇒ 两行墨迹（跨度 > 单行）；低行（24px 缺省）
- *             ⇒ 单行省略（跨度与关闭换行同款）。
+ *           - 缺省链委托侧（QCommonStylePrivate::calculateElidedText，
+ *             qcommonstyle.cpp:889-962）：按可见高度截行，末可见行
+ *             `text += QChar(0x2026)` 后按 textElideMode 省略（:944-947），
+ *             其后的行不画（:960-961）。
+ *           ⇒ 本库同款（XItemDelegate_drawText 的 WrapText 分支，
+ *             [LISTWRAP 2026-12-10] 截行+省略号）：
+ *             高行（60px）⇒ 整段换行逐行全画（跨度 > 单行）；低行
+ *             （24px 缺省）⇒ 墨带止于第 1 行（第 1 行带省略号、其后
+ *             行不画）。
+ *           [订正 2026-12-10] 旧注释「装不下 ⇒ 整段退化为单行省略
+ *           （xlv_drawWrappedRowText）」描述的绘制路径已不存在（行为
+ *           收敛进 XItemDelegate_drawText 后该函数已删）；断言本身保留
+ *           ——③ 的「低行墨带 ≤ 单行 +2」在新口径下同样成立，且正好
+ *           杀死改造前「第二行腰斩、墨带顶到条目底」的旧行为。
  */
 XQ_TEST(XListView, wordWrapWrapsOnlyWhenRowHeightFits)
 {
@@ -2083,8 +2093,9 @@ XQ_TEST(XListView, wordWrapWrapsOnlyWhenRowHeightFits)
     XQ_CHECK_MSG(hTall > hNoWrap,
                  "高行下换行应比单行省略画出更多竖直跨度（换行真生效）");
 
-    /* ③ 低行（缺省 24px）+ 换行开 ⇒ **不扩行高**，装不下 ⇒ 退化单行
-       省略（Qt 溢出分支）⇒ 跨度与关闭换行同款。 */
+    /* ③ 低行（缺省 24px）+ 换行开 ⇒ **不扩行高**，装不下 ⇒ 截行：
+       第 1 行带省略号、其后行不画（[LISTWRAP 2026-12-10]）⇒ 墨带与
+       关闭换行同款（都止于单行）。 */
     XListView_setRowHeight(lv, 24);
     XListView_setWordWrap(lv, true);
     hNarrow = xqLv_textBandHeight(lv, 120, 90);
@@ -2151,6 +2162,172 @@ static bool xqLv_firstInkBand(const XImage* img, int w, int h,
     return true;
 }
 
+/* ==================== wordWrap 溢出：截行 + 末可见行省略号 ==================== */
+
+/**
+ * @brief wordWrap 溢出（行高装不下整段）：末可见行打省略号、其后行不画。
+ *
+ *  @details [LISTWRAP 2026-12-10] Qt 6.8.3 真值（QListView::wordWrap
+ *           文档，qlistview.cpp:1671-1684）："It will print ellipsis for
+ *           text that cannot be shown"。缺省链实现 =
+ *           QCommonStylePrivate::calculateElidedText
+ *           （qcommonstyle.cpp:889-962）：按可见高度截行，末可见行
+ *           `text += QChar(0x2026)` 后按 textElideMode 省略（:944-947），
+ *           其后的行不再画（below visible text, can stop，:960-961）。
+ *           改造前旧行为：整段逐行落墨，第二行被条目矩形裁剪「腰斩」
+ *           （上半截字形墨迹）且无省略号。
+ *           取证口径（不 show，grab 走同步重绘恒新帧，同
+ *           wordWrapNarrowColumnBreaksAtTextMargin 的纪律）：文本 = 3 组
+ *           k 个 'M'（空格分隔），可用宽 = 组宽 wk + 省略号宽 ellW + 3
+ *           ⇒ 组 + 省略号整行装得下（省略号不被二次截断、恒画在组宽
+ *           之外），而两组加空格装不下 ⇒ 每行恰一组、共 3 行。
+ *           [订正 2026-12-10] 「每行恰一组」的守卫不变量 = **两组加
+ *           空格装不进可用宽**（spaceW + wk > ellW + 3 ⇔
+ *           2wk + spaceW > 可用宽）：换行布局按**词原子**整词摆放
+ *           （XTextLayout_scanWord 原子尾判溢出，词内不判）⇒ 空格 +
+ *           单字形落进余量无害——旧守卫 spaceW + glyphW > ellW + 3 把
+ *           「不拆词」错当「不进字」，在本机实字库（U+2026=16、
+ *           'M'=13、空格=4 ⇒ 17 ≤ 19）上恒假、测试被前提误杀。
+ *           ① 矮行（lineH+6，装不下 3 行）：整图墨带必须止于第 1 行
+ *              （band ≤ lineH+2；旧行为第二行腰斩把墨带顶到条目底
+ *              lineH+6，此断言杀之）；且第 1 行右缘墨必须越过 k 个 'M'
+ *              的组宽右缘 +1（省略号墨迹；旧行为无省略号、右缘 = 组宽
+ *              内，杀之）。
+ *           ② 高行（3×lineH+4，整段装得下）：墨带 ≥ 2×lineH+2（多行
+ *              可见，杀「整段退化单行」的旧口径）；且第 1 行右缘墨
+ *              ≤ 组宽 + 1（装得下不打省略号，杀「恒打省略号」的偷懒
+ *              实现；前提 ellW ≥ 4 保证省略号墨迹可越过该上限）。
+ */
+XQ_TEST(XListView, wordWrapOverflowElidesLastVisibleLine)
+{
+    XListView* lv = XListView_create(NULL, 0);
+    XAbstractItemModel* m = XAbstractItemModel_create();
+    XFont viewFont;
+    char word[128];
+    char group[48];
+    int inset;
+    int lineH;
+    int ellW2026;
+    int ellW;
+    int glyphW;
+    int spaceW;
+    int k = 0;
+    int wk = 0;
+    int W;
+    int i;
+    XQ_REQUIRE(lv != NULL && m != NULL);
+    inset = xqLv_wrapHMargin();
+    viewFont = XWidget_font((XWidget*)lv);
+    lineH = XPainter_textHeight(&viewFont);
+
+    /* 省略号字形宽（镜像 XCommonStyle_elideText 的缺字回退：U+2026 测
+       不出宽时回退 "..."）。断言前提：字形宽 ≥ 4（省略号墨迹必须既能
+       越过「无省略号」右缘 +1 的下限，也能越过「装得下不打省略号」
+       组宽 +1 的上限）。 */
+    ellW2026 = XPainter_textWidth(&viewFont, "\xe2\x80\xa6");
+    if (ellW2026 > 0)
+        ellW = ellW2026;
+    else
+        ellW = XPainter_textWidth(&viewFont, "...");
+    XQ_CHECK_MSG(ellW >= 4,
+                 "测试前提：省略号字形宽应可辨（U+2026宽=%d 回退宽=%d）",
+                 ellW2026, ellW);
+    glyphW = XPainter_textWidth(&viewFont, "M");
+    spaceW = XPainter_textWidth(&viewFont, " ");
+    (void)glyphW;   /* [订正 2026-12-10] 守卫不再依赖单字形宽（见上）。 */
+
+    /* 取 k：组宽 ≥ 24 且可用宽（wk+ellW+3）加两侧内缩 ≤ 200。 */
+    for (i = 4; i <= 40 && k == 0; ++i) {
+        int wi;
+        XMemset(group, 0, sizeof(group));
+        XMemset(group, 'M', (size_t)i);
+        wi = XPainter_textWidth(&viewFont, group);
+        if (wi >= 24 && wi + ellW + 3 + 2 * inset <= 200) {
+            k = i;
+            wk = wi;
+        }
+    }
+    XQ_CHECK_MSG(k > 0 && wk >= 24,
+                 "测试前提：应能取到组宽（k=%d wk=%d）", k, wk);
+    XQ_CHECK_MSG(lineH >= 10,
+                 "测试前提：行高 lineH=%d 应大于 6（矮行 lineH+6 必须"
+                 "装不下第 2 行）", lineH);
+    /* [订正 2026-12-10] 「每行恰一组」的真不变量 = 两组加空格装不进
+     * 可用宽（2wk + spaceW > wk + ellW + 3）。词级原子不拆词 ⇒
+     * 「空格+单字形」落进余量（17 ≤ 19）不产生跨组并置行。 */
+    XQ_CHECK_MSG(spaceW + wk > ellW + 3,
+                 "测试前提：两组加空格应装不进可用宽"
+                 "（space=%d 组宽=%d ell=%d，保证每行恰一组）",
+                 spaceW, wk, ellW);
+    if (k == 0 || ellW < 4 || lineH < 10 ||
+        spaceW + wk <= ellW + 3) {
+        XClassDelete((XClass*)lv);
+        XClassDelete((XClass*)m);
+        return;
+    }
+
+    /* 文本 = 3 组 k 个 'M'，空格分隔；可用宽 = wk + ellW + 3。 */
+    XMemset(group, 0, sizeof(group));
+    XMemset(group, 'M', (size_t)k);
+    XSnprintf(word, sizeof(word), "%s %s %s", group, group, group);
+    XAbstractItemModel_setDimension(m, 1, 1);
+    XAbstractItemModel_setData_2(m, 0, 0, word);
+    XAbstractItemView_setModel_base(&lv->m_base, m);
+    W = wk + ellW + 3 + 2 * inset;
+    XWidget_resize((XWidget*)lv, W, 90);
+
+    /* ① 矮行（lineH+6）：装不下 3 行 -> 截行 + 第 1 行省略号。 */
+    XListView_setRowHeight(lv, lineH + 6);
+    XListView_setWordWrap(lv, true);
+    {
+        XImage* img = XWidget_grab((XWidget*)lv);
+        int band;
+        int minY = -1;
+        int maxX = -1;
+        XQ_REQUIRE(img != NULL);
+        band = xqLv_textBandHeight(lv, W, 90);
+        XQ_CHECK_MSG(band > 0, "溢出换行应出墨");
+        XQ_CHECK_MSG(band <= lineH + 2,
+                     "行高装不下时墨带应止于第 1 行（band=%d 上限=%d；"
+                     "旧行为第二行腰斩把墨带顶到条目底 %d）",
+                     band, lineH + 2, lineH + 6);
+        if (xqLv_firstInkBand(img, W, 90, &minY, &maxX)) {
+            XQ_CHECK_MSG(maxX >= inset + wk + 1,
+                         "第 1 行右缘应带省略号墨迹（maxX=%d 组宽右缘=%d）",
+                         maxX, inset + wk);
+        } else {
+            XQ_CHECK_MSG(false, "溢出换行首行应出墨");
+        }
+        XClassDelete((XClass*)img);
+    }
+
+    /* ② 高行（3×lineH+4）：整段装得下 -> 逐行全画、无省略号。 */
+    XListView_setRowHeight(lv, 3 * lineH + 4);
+    XWidget_update((XWidget*)lv);
+    {
+        XImage* img = XWidget_grab((XWidget*)lv);
+        int band;
+        int minY = -1;
+        int maxX = -1;
+        XQ_REQUIRE(img != NULL);
+        band = xqLv_textBandHeight(lv, W, 90);
+        XQ_CHECK_MSG(band >= 2 * lineH + 2,
+                     "高行装得下时应画出多行墨带（band=%d 下限=%d）",
+                     band, 2 * lineH + 2);
+        if (xqLv_firstInkBand(img, W, 90, &minY, &maxX)) {
+            XQ_CHECK_MSG(maxX <= inset + wk + 1,
+                         "装得下时第 1 行不得带省略号（maxX=%d 上限=%d）",
+                         maxX, inset + wk + 1);
+        } else {
+            XQ_CHECK_MSG(false, "高行换行应出墨");
+        }
+        XClassDelete((XClass*)img);
+    }
+
+    XClassDelete((XClass*)lv);
+    XClassDelete((XClass*)m);
+}
+
 /**
  * @brief 窄列换行的**断行位置**随 textMargin 内缩口径位移 + 换行路径
  *        竖直**顶对齐**（缺省剔除 VCENTER）。
@@ -2167,6 +2344,18 @@ static bool xqLv_firstInkBand(const XImage* img, int w, int h,
  *          少一个字形）⇒ 首行墨右缘必须越过旧口径天花板（差 ≥ 一个
  *          字形 advance−slack，字形级 ~8-16px，抗锯齿余量 2px 可辨）。
  *          摘接线（回 4/侧）即红。
+ *
+ *          ①-2 **行高必须 ≥ 两行**（[LISTWRAP 2026-12-10 订正]）：同批
+ *          换行溢出口径（XItemDelegate_drawText WrapText 分支）落地后，
+ *          「行高只装一行」的首行就是**末可见行** → 拼上 U+2026 再按
+ *          textElideMode 省略到可用宽（Qt calculateElidedText 同判，
+ *          qcommonstyle.cpp:889-962：viewItemTextLayout 的 maxHeight=
+ *          textRect.height ⇒ lastVisibleLine=0，:944-947 截行省略）——
+ *          首行墨右缘被省略截短到「MM…」，textMargin 断行位置探针被
+ *          省略号污染（缺省行高 24 实测 maxX=43 ≤ 旧口径天花板 44）。
+ *          故行高取 2×lineH+4（两整行可见 ⇒ 首行不是末可见行、原样
+ *          落墨），断言本身不变：maxX 仍必须越过旧口径天花板（4/侧
+ *          首行只装 k−1 字形，模拟复算 ink≈41 ≤ 天花板 44，摘接线即红）。
  *
  *          ② **竖直顶对齐**：Qt 换行路径缺省不竖直居中——displayAlignment
  *          的缺省 VCENTER 在基类 initViewItemOption 写入
@@ -2190,6 +2379,8 @@ XQ_TEST(XListView, wordWrapNarrowColumnBreaksAtTextMargin)
     char word[80];
     char prefix[80];
     int inset;
+    int lineH;
+    int rowH;
     int i;
     int k = 0;
     int wk = 0;
@@ -2197,6 +2388,8 @@ XQ_TEST(XListView, wordWrapNarrowColumnBreaksAtTextMargin)
     XQ_REQUIRE(lv != NULL && m != NULL);
     inset = xqLv_wrapHMargin();
     viewFont = XWidget_font((XWidget*)lv);
+    lineH = XPainter_textHeight(&viewFont);
+    rowH = 2 * lineH + 4;   /* ≥ 两整行可见 ⇒ 首行不是末可见行（见①-2）。 */
 
     /* ① 窄列断行位置：找 k 使槽宽 = w_k + 7（k≥4，槽宽 ≤ 200）。 */
     for (i = 4; i <= 40 && k == 0; ++i) {
@@ -2238,13 +2431,14 @@ XQ_TEST(XListView, wordWrapNarrowColumnBreaksAtTextMargin)
     XAbstractItemModel_setData_2(m, 0, 0, word);
     XAbstractItemView_setModel_base(&lv->m_base, m);
     XWidget_resize((XWidget*)lv, wk + 7, 90);
+    XListView_setRowHeight(lv, rowH);
     XListView_setWordWrap(lv, true);
     {
         XImage* img = XWidget_grab((XWidget*)lv);
         int minY = -1;
         int maxX = -1;
         XQ_REQUIRE(img != NULL);
-        if (xqLv_firstInkBand(img, wk + 7, 24, &minY, &maxX)) {
+        if (xqLv_firstInkBand(img, wk + 7, rowH, &minY, &maxX)) {
             /* 首行墨右缘越过「旧口径（4/侧）天花板」= 第 k 个字形收进
                第 1 行（新口径 rect−6）。旧口径首行只有 k−1 字形，
                墨右缘 ≤ inset+wPrev+2（抗锯齿余量）⇒ 摘接线即红。 */
@@ -2258,7 +2452,7 @@ XQ_TEST(XListView, wordWrapNarrowColumnBreaksAtTextMargin)
                          "（maxX=%d 上限=%d）", maxX, inset + wk + 3);
         } else {
             XQ_CHECK_MSG(false,
-                         "窄列换行应出墨（缺省行高 24 内首行可见）");
+                         "窄列换行应出墨（行高 %d 内首行可见）", rowH);
         }
         XClassDelete((XClass*)img);
     }
@@ -2800,20 +2994,29 @@ XQ_TEST(XListView, delegatePaintSkipsOffViewportItems)
 XCLASS_DEFINE_BEGING(XQLvDropModel)
 XCLASS_DEFINE_EXTEND_END(XQLvDropModel, XAbstractItemModel)
 
-/** @brief 最小派生模型（只重载 flags/supportedDropActions）。 */
+/** @brief 最小派生模型（只重载 flags/supportedDropActions）。
+ *  @details [B8B 2026-12-10] 增 m_dropEnabled 开关：DragDrop 三分判锁要
+ *           分别测「无 DropEnabled（OnItem 降级/不可落）」与「有
+ *           DropEnabled（OnItem 满格框）」两侧；init 缺省 1 = 既有口径
+ *           （既有用例行为逐字不变）。 */
 typedef struct XQLvDropModel
 {
     XAbstractItemModel m_base;   /**< 基类成员；必须是第一个。 */
+    int m_dropEnabled;           /**< 1 = 有效条目 flags 带 ItemIsDropEnabled。 */
 } XQLvDropModel;
 
-/** @brief flags 槽：回落父类再补 DragEnabled/DropEnabled。 */
+/** @brief flags 槽：回落父类再补 DragEnabled（m_dropEnabled 时再补
+ *         DropEnabled）。 */
 static int xqLvDropModel_flags(const XAbstractItemModel* self, int row,
                                int col)
 {
+    XQLvDropModel* d = (XQLvDropModel*)self;
     int base = XClass_Parent(XAbstractItemModel, EXAbstractItemModel_Flags,
                              int (*)(const XAbstractItemModel*, int, int))
                    (self, row, col);
     if (base == XItemFlag_NoItemFlags) return base;
+    if (!d->m_dropEnabled)
+        return base | XItemFlag_ItemIsDragEnabled;
     return base | XItemFlag_ItemIsDragEnabled | XItemFlag_ItemIsDropEnabled;
 }
 
@@ -2846,13 +3049,16 @@ static XVtable* XQLvDropModel_class_init(void)
     return XVTABLE_DEFAULT;
 }
 
-/** @brief 栈上初始化派生模型（rows×1 列；析构用 XClassDeinit）。 */
-static void xqLvDropModel_init(XQLvDropModel* self, int rows)
+/** @brief 栈上初始化派生模型（rows×1 列；析构用 XClassDeinit）。
+ *  @param dropEnabled 条目 flags 是否带 ItemIsDropEnabled（既有用例传
+ *         1 = 既有口径；B8B 三分判锁的 DropEnabled=0 侧传 0）。 */
+static void xqLvDropModel_init(XQLvDropModel* self, int rows, int dropEnabled)
 {
     if (!self) return;
     XAbstractItemModel_init(&self->m_base);
     XClassSetVtable(self, XQLvDropModel);
     XAbstractItemModel_setDimension(&self->m_base, rows, 1);
+    self->m_dropEnabled = dropEnabled;
 }
 
 /**
@@ -2982,7 +3188,7 @@ XQ_TEST(XListView, internalMoveDropReordersRowsAndSelectionFollows)
     XItemSelectionModel* sm;
     XRect r3;
     XQ_REQUIRE(lv != NULL);
-    xqLvDropModel_init(&dm, 5);
+    xqLvDropModel_init(&dm, 5, 1);
     XAbstractItemModel_setData_2(&dm.m_base, 0, 0, "r0");
     XAbstractItemModel_setData_2(&dm.m_base, 1, 0, "r1");
     XAbstractItemModel_setData_2(&dm.m_base, 2, 0, "r2");
@@ -3160,7 +3366,7 @@ XQ_TEST(XListWidget, internalMoveDropFallsBackForHost)
     XDropEvent* ev;
     XRect r3;
     XQ_REQUIRE(lw != NULL);
-    xqLvDropModel_init(&dm, 5);
+    xqLvDropModel_init(&dm, 5, 1);
     XAbstractItemModel_setData_2(&dm.m_base, 0, 0, "r0");
     XAbstractItemModel_setData_2(&dm.m_base, 1, 0, "r1");
     XAbstractItemModel_setData_2(&dm.m_base, 2, 0, "r2");
@@ -4331,6 +4537,730 @@ XQ_TEST(XListView, iconDragSecondSessionReseedsStart)
     r = XListView_visualRect(lv, 0);
     XQ_CHECK_MSG(r.x == 30 && r.y == 10,
                  "第二次拖放必须按新按下点算 delta（%d,%d != 30,10）",
+                 r.x, r.y);
+
+    XClassDelete((XClass*)lv);
+    XClassDelete((XClass*)m);
+    XClassDeinit((XClass*)&probe);
+}
+
+/** @brief [B8④] contentsSize 收缩分支：落位只向原点搬 ⇒ 并集外维不增长
+ *         而真实包围盒收缩，内容尺寸按全表扫描收口（Qt qlistview.cpp:
+ *         2966-2973 `if (contentsSize != contents) { if (…<=…) updateContentsSize(); }
+ *         viewUpdateGeometries(); }`，updateContentsSize = :3403-3409）。
+ *  @details 场景：行 2 预摆到 (500,0)（并集 W 涨到 ~580 且含**旧位外延**），
+ *           再把行 2 拖向 (10,100)——本轮并集只有 H 增长、W 因旧位外延
+ *           滞留 ⇒ 内层「W 未增长」命中 ⇒ 全表扫真实包围盒收口。
+ *           **判据窗口**：收口断言必须在 DROP 返回后、任何会触发
+ *           ensureLayout 的查询（visualRect/indexAt）之前读
+ *           m_contentWidth/H——下一布局趟会按全表扫描自然收敛出同一
+ *           值（Qt 同款「下一趟自然收敛」），窗口外读数判不出分支在不在。
+ *           期望值由 DROP 前捕获的各行矩形 + 落位点推出（滚动偏移 0 ⇒
+ *           视口坐标 = 内容坐标），不触发任何布局查询。 */
+XQ_TEST(XListView, iconDropShrinksContentsSize)
+{
+    XQLvSizeDelegate probe;
+    XListView* lv;
+    XAbstractItemModel* m = NULL;
+    XRect r;
+    XRect before2;
+    XRect others[4];
+    XDropEvent* ev;
+    int wBefore;
+    int hBefore;
+    int expW;
+    int expH;
+    int i;
+    xqLv_sizeDelegateInit(&probe);
+    lv = xqLv_makeIconDrag(&probe, XListViewMovement_Free, &m);
+    XQ_REQUIRE(lv != NULL && m != NULL);
+
+    /* 行 2 预摆到 (500,0)：并集 W 涨到 500+宽（含旧位外延）。 */
+    XListView_setPositionForIndex(lv, 500, 0, 2);
+    before2 = XListView_visualRect(lv, 2);
+    XQ_CHECK(before2.x == 500 && before2.y == 0 && before2.width > 0);
+    wBefore = lv->m_contentWidth;
+    hBefore = lv->m_contentHeight;
+    XQ_CHECK_MSG(wBefore >= 500 + before2.width,
+                 "预摆后内容宽应含行 2 外延（wBefore=%d）", wBefore);
+
+    /* 选中行 2 + 按下 (504,4)（行 2 矩形内；indexAt 无视口裁剪）。 */
+    XAbstractItemView_setCurrentIndex(&lv->m_base, 2, 0);
+    xqLv_sendMouse(lv, XEVENT_TYPE_MOUSE_BUTTON_PRESS, 504, 4,
+                   XMouseButton_LeftButton, XMouseButton_LeftButton);
+
+    /* DROP 前捕获其余行矩形（此刻布局干净；按下会跑 ensureLayout，但
+     * 矩形与内容尺寸不因按下变化）⇒ 推出收口期望值。 */
+    for (i = 0; i < 4; ++i) others[i] = XListView_visualRect(lv, i);
+    expW = 10 + before2.width;
+    expH = 100 + before2.height;
+    for (i = 0; i < 4; ++i) {
+        if (i == 2) continue;
+        if (others[i].width <= 0 || others[i].height <= 0) continue;
+        if (others[i].x + others[i].width > expW)
+            expW = others[i].x + others[i].width;
+        if (others[i].y + others[i].height > expH)
+            expH = others[i].y + others[i].height;
+    }
+
+    /* 放置 (14,104)：delta = (-490,+100) ⇒ 行 2 落 (10,100)。 */
+    g_lvMovedHits = 0;
+    XObject_connect((XObject*)lv, XSignal(XListView_indexesMoved_signal),
+                    (XObject*)lv, xqLv_indexesMovedSlot,
+                    XConnectionType_Direct);
+    ev = xqLv_makeDropEvent(XEVENT_TYPE_DROP, 14, 104, XDropAction_MoveAction,
+                            XDropAction_MoveAction);
+    XQ_REQUIRE(ev != NULL);
+    (void)XCoreApplication_sendEvent((XObject*)lv, (XEvent*)ev);
+    XQ_CHECK_MSG(XEvent_isAccepted((XEvent*)ev), "放置应接受");
+    XClassDelete((XClass*)ev);
+    XQ_EQ_I64(g_lvMovedHits, 1);
+
+    /* 收口断言（DROP 返回后立即读，未经任何布局查询）：本轮并集仅 H
+     * 增长、W 因旧位外延滞留 wBefore ⇒ 收缩分支命中，W 必须回落到真实
+     * 包络（expW < wBefore），H = 落位后的真实包络（expH）。 */
+    XQ_CHECK_MSG(wBefore > expW, "前置：旧位外延应大于真实包络（%d vs %d）",
+                 wBefore, expW);
+    XQ_EQ_I64(lv->m_contentWidth, expW);
+    XQ_EQ_I64(lv->m_contentHeight, expH);
+
+    /* 终态（此后布局查询自然收敛同值）：行 2 矩形在 (10,100) 尺寸不变。 */
+    r = XListView_visualRect(lv, 2);
+    XQ_CHECK_MSG(r.x == 10 && r.y == 100 && r.width == before2.width &&
+                     r.height == before2.height,
+                 "行 2 应落 (10,100) 且尺寸不变（%d,%d,%d,%d）", r.x, r.y,
+                 r.width, r.height);
+
+    XClassDelete((XClass*)lv);
+    XClassDelete((XClass*)m);
+    XClassDeinit((XClass*)&probe);
+}
+
+/* ==================== [B8B 2026-12-10] dragMove 落点三分判 ====================
+ * Qt 6.8.3 依据（本机源码现场 grep/sed -n 实读；任务书旧记 :2993-2999
+ * 是错误行号，已按实读订正）：
+ * - QListView::dragMoveEvent（qlistview.cpp:862-871）：先交
+ *   commonListView->filterDragMoveEvent，false 才回落基链。
+ * - QIconModeViewBase::filterDragMoveEvent（qlistview.cpp:2983-3024）：
+ *   :2990-2994 外部源（`e->source() != qq`）⇒ 恢复接受态 + return false
+ *   （= 基链闸裁决）；:3000 会话坐标先记；:3013-3018 接受三分判——
+ *   自身选中项 / DropEnabled 条目 / 空区（`!index.isValid()`）三枝 accept，
+ *   其余保持 ignore。
+ * - 基链 OnViewport（qabstractitemview.cpp:2110-2115）：`dropIndicatorRect
+ *   = QRect()` 且 `isIndexDropEnabled(rootIndex())` 才 accept——root 不可
+ *   落即空区不 accept、指示线清空；Qt 缺省模型 flags(无效索引) = 空位集
+ *   （qabstractitemmodel.cpp:2457-2462）⇒ 缺省下空区确实不可落。
+ * 本组锁定：① 内部源 item 命中 ⇒ accept + 指示线非空；② 内部源空区 ⇒
+ * 不 accept + 指示线清空；③ 外部源（×InternalMove）⇒ ignore 且不残留
+ * 指示线（对照段：同点内部源 accept，证源闸是唯一变量）；④ 外部源 +
+ * DropEnabled=1 ⇒ 基链闸 accept（图标链不接管）。
+ * **差异登记（详注见 VXListView_dragMoveEvent 函数头）**：① 枝放宽
+ * （Qt 要求自身选中或 DropEnabled，X 收「命中即收」以保 SP-09b 锁①）；
+ * ② 枝从紧（Qt 图标链 :3017-3018 空区显式 accept，X 按任务书锁定②不
+ * accept）。
+ */
+
+/* 派生模型复用本文件既有的 XQLvDropModel（:2800 起，flags 的
+ * ItemIsDropEnabled 已在本批加 m_dropEnabled 开关、init 第三参缺省侧
+ * 传 1 = 既有口径；supportedDropActions 含 Move）。下面四个用例各自
+ * 补条目文本（a/bb/ccc/dddd，与 xqLv_makeMeasured 同款 ⇒ 复用测量探针
+ * 时条目几何与既有图标夹具逐像素一致）。 */
+
+/** @brief 锁①：内部源 dragMove 落在条目上 ⇒ accept + 指示线非空。
+ *  @details Qt 三分判第①枝（qlistview.cpp:3013-3016 自身选中/
+ *           DropEnabled ⇒ accept）；指示线由基类先行置位（X 架构：
+ *           基类 dragMove 在前、图标链在后，见 VXListView_dragMoveEvent
+ *           复审③注），DropEnabled=1 ⇒ OnItem 满格框不降级
+ *           （qabstractitemview.cpp:2109-2111）。source 不设（§B6 口径：
+ *           空 = 内部拖源）。 */
+XQ_TEST(XListView, dragMoveInternalOnItemAcceptsKeepsIndicator)
+{
+    XQLvSizeDelegate probe;
+    XListView* lv;
+    XAbstractItemModel* mMeasured = NULL;
+    XQLvDropModel dm;
+    XRect r0;
+    XDropEvent* ev;
+    int dx = -1;
+    int dy = -1;
+    int dw = -1;
+    int dh = -1;
+    xqLv_sizeDelegateInit(&probe);
+    lv = xqLv_makeIconDrag(&probe, XListViewMovement_Free, &mMeasured);
+    XQ_REQUIRE(lv != NULL && mMeasured != NULL);
+    xqLvDropModel_init(&dm, 4, 1);
+    XAbstractItemModel_setData_2(&dm.m_base, 0, 0, "a");
+    XAbstractItemModel_setData_2(&dm.m_base, 1, 0, "bb");
+    XAbstractItemModel_setData_2(&dm.m_base, 2, 0, "ccc");
+    XAbstractItemModel_setData_2(&dm.m_base, 3, 0, "dddd");
+    XAbstractItemView_setModel_base(&lv->m_base, (XAbstractItemModel*)&dm);
+    r0 = XListView_visualRect(lv, 0);
+    XQ_CHECK(r0.width > 0 && r0.height > 0);
+
+    ev = xqLv_makeDropEvent(XEVENT_TYPE_DRAG_MOVE, r0.x + r0.width / 2,
+                            r0.y + r0.height / 2, XDropAction_MoveAction,
+                            XDropAction_MoveAction);
+    XQ_REQUIRE(ev != NULL);
+    (void)XCoreApplication_sendEvent((XObject*)lv, (XEvent*)ev);
+    XQ_CHECK_MSG(XEvent_isAccepted((XEvent*)ev),
+                 "内部源 item 命中应接受（qlistview.cpp:3013-3016）");
+    XQ_CHECK_MSG(XAbstractItemView_dropIndicatorRect(&lv->m_base, &dx, &dy,
+                                                     &dw, &dh),
+                 "item 命中应持有非空指示线");
+    XQ_EQ_I64(XAbstractItemView_dropIndicatorPosition(&lv->m_base),
+              XAbstractItemViewDropIndicatorPosition_OnItem);
+    /* OnItem 满格框 = 条目本体矩形（qabstractitemview.cpp:2106-2108
+     * `d->dropIndicatorRect = rect`）。 */
+    XQ_EQ_I64(dx, r0.x);
+    XQ_EQ_I64(dy, r0.y);
+    XQ_EQ_I64(dw, r0.width);
+    XQ_EQ_I64(dh, r0.height);
+    XClassDelete((XClass*)ev);
+
+    XClassDelete((XClass*)lv);
+    XClassDelete((XClass*)mMeasured);
+    XClassDeinit((XClass*)&dm);
+    XClassDeinit((XClass*)&probe);
+}
+
+/** @brief 锁②：内部源 dragMove 落在空区 ⇒ 不 accept + 指示线清空。
+ *  @details Qt 基链 OnViewport 口径（qabstractitemview.cpp:2110-2115）：
+ *           dropIndicatorRect=QRect() 且 root 不可落即不 accept；本框架
+ *           xaiv_isIndexDropEnabled 对 row<0 恒 false。**差异登记**：
+ *           Qt 图标链 :3017-3018 空区显式 accept（"allow dropping in
+ *           empty areas"），本库按任务书锁定②从紧不 accept。会话坐标
+ *           仍记录（Qt :3000 draggedItemsPos 在接受判定之前无条件更新）
+ *           ⇒ 空区悬停不打断拖动会话。 */
+XQ_TEST(XListView, dragMoveInternalOnEmptyRejectsAndClearsIndicator)
+{
+    XQLvSizeDelegate probe;
+    XListView* lv;
+    XAbstractItemModel* mMeasured = NULL;
+    XQLvDropModel dm;
+    XDropEvent* ev;
+    int dx = -1;
+    int dy = -1;
+    int dw = -1;
+    int dh = -1;
+    int hr = -1;
+    int hc = -1;
+    xqLv_sizeDelegateInit(&probe);
+    lv = xqLv_makeIconDrag(&probe, XListViewMovement_Free, &mMeasured);
+    XQ_REQUIRE(lv != NULL && mMeasured != NULL);
+    xqLvDropModel_init(&dm, 4, 1);
+    XAbstractItemModel_setData_2(&dm.m_base, 0, 0, "a");
+    XAbstractItemModel_setData_2(&dm.m_base, 1, 0, "bb");
+    XAbstractItemModel_setData_2(&dm.m_base, 2, 0, "ccc");
+    XAbstractItemModel_setData_2(&dm.m_base, 3, 0, "dddd");
+    XAbstractItemView_setModel_base(&lv->m_base, (XAbstractItemModel*)&dm);
+    /* (150,100)：远离条目带（条目都在 x<60）、也远离边缘自动滚动带。 */
+    XQ_REQUIRE(!XAbstractItemView_indexAt_base(&lv->m_base, 150, 100,
+                                               &hr, &hc));
+
+    ev = xqLv_makeDropEvent(XEVENT_TYPE_DRAG_MOVE, 150, 100,
+                            XDropAction_MoveAction, XDropAction_MoveAction);
+    XQ_REQUIRE(ev != NULL);
+    (void)XCoreApplication_sendEvent((XObject*)lv, (XEvent*)ev);
+    XQ_CHECK_MSG(!XEvent_isAccepted((XEvent*)ev),
+                 "内部源空区不得接受（qabstractitemview.cpp:2110-2115）");
+    XQ_CHECK_MSG(!XAbstractItemView_dropIndicatorRect(&lv->m_base, &dx, &dy,
+                                                      &dw, &dh),
+                 "空区必须清空指示线矩形");
+    XQ_EQ_I64(XAbstractItemView_dropIndicatorPosition(&lv->m_base),
+              XAbstractItemViewDropIndicatorPosition_OnViewport);
+    /* 会话仍激活且坐标已记（Qt :3000）：后续 DROP 能按 delta 摆位。 */
+    XQ_EQ_I64(lv->m_dragPosValid, 1);
+    XQ_EQ_I64(lv->m_dragCurX, 150);
+    XQ_EQ_I64(lv->m_dragCurY, 100);
+    XClassDelete((XClass*)ev);
+
+    XClassDelete((XClass*)lv);
+    XClassDelete((XClass*)mMeasured);
+    XClassDeinit((XClass*)&dm);
+    XClassDeinit((XClass*)&probe);
+}
+
+/** @brief 锁③：外部源 × InternalMove ⇒ ignore 且不残留指示线；对照段
+ *         同点换内部源 ⇒ accept（证「源」是唯一变量）。
+ *  @details Qt 链路：图标链 :2990-2994 外部源 return false ⇒ 基链
+ *           qabstractitemview.cpp:2062-2065 InternalMove 按
+ *           `event->source() != this` 早退（bare return，净结果=未接受）。
+ *           本框架基链读不到 source（§B6 差异登记①：平台恒填接收窗口）
+ *           ⇒ 该闸在 XListView 图标链收口（源判定 helper 同 §B6 口径：
+ *           source 空/自身/顶层控件/窗口句柄均视为内部）。DropEnabled=0
+ *           按锁定③口径布置（同点 DropEnabled=0 时基链 Above/Below 插入
+ *           原本会 accept，恰好证外部源闸把它翻回 ignore）。 */
+XQ_TEST(XListView, dragMoveExternalSourceInternalMoveIgnored)
+{
+    XQLvSizeDelegate probe;
+    XListView* lv;
+    XAbstractItemModel* mMeasured = NULL;
+    XQLvDropModel dm;
+    XRect r0;
+    XDropEvent* ev;
+    xqLv_sizeDelegateInit(&probe);
+    lv = xqLv_makeIconDrag(&probe, XListViewMovement_Free, &mMeasured);
+    XQ_REQUIRE(lv != NULL && mMeasured != NULL);
+    xqLvDropModel_init(&dm, 4, 0);
+    XAbstractItemModel_setData_2(&dm.m_base, 0, 0, "a");
+    XAbstractItemModel_setData_2(&dm.m_base, 1, 0, "bb");
+    XAbstractItemModel_setData_2(&dm.m_base, 2, 0, "ccc");
+    XAbstractItemModel_setData_2(&dm.m_base, 3, 0, "dddd");
+    XAbstractItemView_setModel_base(&lv->m_base, (XAbstractItemModel*)&dm);
+    XAbstractItemView_setDragDropMode(
+        &lv->m_base, XAbstractItemViewDragDropMode_InternalMove);
+    r0 = XListView_visualRect(lv, 0);
+    XQ_CHECK(r0.width > 0 && r0.height > 0);
+
+    /* 外部源：挂在测量模型对象上（非视图/窗口/句柄 ⇒ 外部）。 */
+    ev = xqLv_makeDropEvent(XEVENT_TYPE_DRAG_MOVE, r0.x + r0.width / 2,
+                            r0.y + r0.height / 2, XDropAction_MoveAction,
+                            XDropAction_MoveAction);
+    XQ_REQUIRE(ev != NULL);
+    XDropEvent_setSource(ev, (XObject*)mMeasured);
+    (void)XCoreApplication_sendEvent((XObject*)lv, (XEvent*)ev);
+    XQ_CHECK_MSG(!XEvent_isAccepted((XEvent*)ev),
+                 "外部源 × InternalMove 必须 ignore（Qt :2062-2065）");
+    {
+        int dx = -1;
+        int dy = -1;
+        int dw = -1;
+        int dh = -1;
+        XQ_CHECK_MSG(!XAbstractItemView_dropIndicatorRect(&lv->m_base, &dx,
+                                                          &dy, &dw, &dh),
+                     "外部源闸必须清掉基链可能置位的指示线");
+    }
+    XClassDelete((XClass*)ev);
+
+    /* 对照段：同落点、同事件形状，只把 source 摘掉（空=内部）⇒ 图标链
+     * ①枝接管 accept。两段互证「源闸是唯一变量」。 */
+    ev = xqLv_makeDropEvent(XEVENT_TYPE_DRAG_MOVE, r0.x + r0.width / 2,
+                            r0.y + r0.height / 2, XDropAction_MoveAction,
+                            XDropAction_MoveAction);
+    XQ_REQUIRE(ev != NULL);
+    (void)XCoreApplication_sendEvent((XObject*)lv, (XEvent*)ev);
+    XQ_CHECK_MSG(XEvent_isAccepted((XEvent*)ev),
+                 "同点内部源应接受（对照：外部源闸是唯一变量）");
+    XClassDelete((XClass*)ev);
+
+    XClassDelete((XClass*)lv);
+    XClassDelete((XClass*)mMeasured);
+    XClassDeinit((XClass*)&dm);
+    XClassDeinit((XClass*)&probe);
+}
+
+/** @brief 锁④：外部源 + DropEnabled=1（DragDrop 档）⇒ 基链 DropEnabled
+ *         闸 accept（OnItem 满格框），图标链不接管。
+ *  @details Qt 链路：图标链 :2990-2994 外部源 return false ⇒ 基链
+ *           OnItem 且 isIndexDropEnabled(index) ⇒ accept + 满格框
+ *           （qabstractitemview.cpp:2106-2108）。图标链对外部源接受态
+ *           零覆盖（与改前一致——外部源从不享受摆位链强制放行）。 */
+XQ_TEST(XListView, dragMoveExternalSourceDropEnabledAcceptedOnItem)
+{
+    XQLvSizeDelegate probe;
+    XListView* lv;
+    XAbstractItemModel* mMeasured = NULL;
+    XQLvDropModel dm;
+    XRect r0;
+    XDropEvent* ev;
+    int dx = -1;
+    int dy = -1;
+    int dw = -1;
+    int dh = -1;
+    xqLv_sizeDelegateInit(&probe);
+    lv = xqLv_makeIconDrag(&probe, XListViewMovement_Free, &mMeasured);
+    XQ_REQUIRE(lv != NULL && mMeasured != NULL);
+    xqLvDropModel_init(&dm, 4, 1);
+    XAbstractItemModel_setData_2(&dm.m_base, 0, 0, "a");
+    XAbstractItemModel_setData_2(&dm.m_base, 1, 0, "bb");
+    XAbstractItemModel_setData_2(&dm.m_base, 2, 0, "ccc");
+    XAbstractItemModel_setData_2(&dm.m_base, 3, 0, "dddd");
+    XAbstractItemView_setModel_base(&lv->m_base, (XAbstractItemModel*)&dm);
+    /* DragDrop（非 InternalMove）⇒ 不进 ③ 的源×模式闸，外部源交基链闸。 */
+    XAbstractItemView_setDragDropMode(
+        &lv->m_base, XAbstractItemViewDragDropMode_DragDrop);
+    r0 = XListView_visualRect(lv, 0);
+    XQ_CHECK(r0.width > 0 && r0.height > 0);
+
+    ev = xqLv_makeDropEvent(XEVENT_TYPE_DRAG_MOVE, r0.x + r0.width / 2,
+                            r0.y + r0.height / 2, XDropAction_MoveAction,
+                            XDropAction_MoveAction);
+    XQ_REQUIRE(ev != NULL);
+    XDropEvent_setSource(ev, (XObject*)mMeasured);
+    (void)XCoreApplication_sendEvent((XObject*)lv, (XEvent*)ev);
+    XQ_CHECK_MSG(XEvent_isAccepted((XEvent*)ev),
+                 "外部源 + DropEnabled=1 应被基链闸接受（:2106-2108）");
+    XQ_EQ_I64(XAbstractItemView_dropIndicatorPosition(&lv->m_base),
+              XAbstractItemViewDropIndicatorPosition_OnItem);
+    XQ_CHECK_MSG(XAbstractItemView_dropIndicatorRect(&lv->m_base, &dx, &dy,
+                                                     &dw, &dh),
+                 "OnItem 应持有满格指示线");
+    XQ_EQ_I64(dx, r0.x);
+    XQ_EQ_I64(dy, r0.y);
+    XQ_EQ_I64(dw, r0.width);
+    XQ_EQ_I64(dh, r0.height);
+    XClassDelete((XClass*)ev);
+
+    XClassDelete((XClass*)lv);
+    XClassDelete((XClass*)mMeasured);
+    XClassDeinit((XClass*)&dm);
+    XClassDeinit((XClass*)&probe);
+}
+
+/* ==================== [B3 2026-12-12] Free/Snap 拖放摆位闭合锁 ====================
+ * Qt 6.8.3 依据（本机源码 /home/xinyue/Qt-src/6.8.3/Src/qtbase/src/
+ * widgets/itemviews/qlistview.cpp）：
+ * - QListView::dragMoveEvent :862-871 → QIconModeViewBase::
+ *   filterDragMoveEvent :2983-3024：:3000 先记 draggedItemsPos；
+ *   Snap 用 `QRect(snapToGrid(pos+offset), gridSize())` 调
+ *   intersectingSet 取末位（:3005-3008）；Free 用 indexAt（:3010）。
+ * - QListView::dropEvent :886-951 → filterDropEvent :2932-2974：
+ *   end = position + offset（:2939）；delta = Snap ?
+ *   snapToGrid(end) - snapToGrid(start) : end - start（:2947-2948）；
+ *   逐选中行 dest = topLeft + delta → moveItem（:2950-2958）；
+ *   emitIndexesMoved + accept（:2961-2969）。
+ * - moveItem :3338-3356：只改 topLeft、尺寸不变、contentsSize 并集、
+ *   `moved.setBit(index, true)`（:3353-3355，delta=0 也无条件置位）。
+ * 本组新增锁：① Free delta 取 DROP−按下点（不是最后 dragMove 点）且
+ * 选区保持；② Snap 落点走网格候选集（指针点 indexAt 不中也可能命中）
+ * 且 DROP 逐轴对齐网格；③ Static 不摆位、moved 位恒 false；④ 外部拖源
+ * 不写会话坐标、不落位、不发 indexesMoved；⑤ delta=0 仍置 moved 位并
+ * 在后续布局变化中保持自定义 topLeft。
+ */
+
+/** @brief 锁①：Free 拖动 delta = DROP − 按下点（不是最后 dragMove 点），
+ *         选中行落位后仍选中、moved 位置位。 */
+XQ_TEST(XListView, iconDragFreeDropUsesPointerDeltaAndKeepsSelection)
+{
+    XQLvSizeDelegate probe;
+    XListView* lv;
+    XAbstractItemModel* m = NULL;
+    XRect r0;
+    XRect r1;
+    XRect r;
+    XDropEvent* ev;
+    xqLv_sizeDelegateInit(&probe);
+    lv = xqLv_makeIconDrag(&probe, XListViewMovement_Free, &m);
+    XQ_REQUIRE(lv != NULL && m != NULL);
+    r0 = XListView_visualRect(lv, 0);
+    r1 = XListView_visualRect(lv, 1);
+    XQ_CHECK(r0.width > 0 && r1.width > 0);
+
+    /* 选中行 0；真实按下播种 (34,4)（Qt pressedPosition 同点位）。 */
+    XAbstractItemView_setCurrentIndex(&lv->m_base, 0, 0);
+    XQ_CHECK(xqLv_rowSelected(lv, 0));
+    xqLv_sendMouse(lv, XEVENT_TYPE_MOUSE_BUTTON_PRESS, 34, 4,
+                   XMouseButton_LeftButton, XMouseButton_LeftButton);
+
+    /* dragMove 到 (40,30)（行 2 上）：会话坐标跟随，但落位不得用该点。 */
+    ev = xqLv_makeDropEvent(XEVENT_TYPE_DRAG_MOVE, 40, 30,
+                            XDropAction_MoveAction, XDropAction_MoveAction);
+    XQ_REQUIRE(ev != NULL);
+    (void)XCoreApplication_sendEvent((XObject*)lv, (XEvent*)ev);
+    XQ_CHECK(XEvent_isAccepted((XEvent*)ev));
+    XClassDelete((XClass*)ev);
+    XQ_EQ_I64(lv->m_dragCurX, 40);
+    XQ_EQ_I64(lv->m_dragCurY, 30);
+
+    /* DROP 到 (40,90)：delta = (40,90) − (34,4) = (6,86)；若误用最后
+     * dragMove 点 (40,30) ⇒ delta=(6,26)，落位 (36,26)（本锁即红）。 */
+    g_lvMovedHits = 0;
+    g_lvMovedCount = -1;
+    XObject_connect((XObject*)lv, XSignal(XListView_indexesMoved_signal),
+                    (XObject*)lv, xqLv_indexesMovedSlot,
+                    XConnectionType_Direct);
+    ev = xqLv_makeDropEvent(XEVENT_TYPE_DROP, 40, 90, XDropAction_MoveAction,
+                            XDropAction_MoveAction);
+    XQ_REQUIRE(ev != NULL);
+    (void)XCoreApplication_sendEvent((XObject*)lv, (XEvent*)ev);
+    XQ_CHECK_MSG(XEvent_isAccepted((XEvent*)ev), "Free 内部放置应接受");
+    XClassDelete((XClass*)ev);
+    r = XListView_visualRect(lv, 0);
+    XQ_CHECK_MSG(r.x == r0.x + 6 && r.y == r0.y + 86,
+                 "Free delta 必须用 DROP−按下点（%d,%d != %d,%d）", r.x, r.y,
+                 r0.x + 6, r0.y + 86);
+    XQ_EQ_I64(r.width, r0.width);
+    XQ_EQ_I64(r.height, r0.height);
+    /* 非选中行不搬（Qt :2950 selectedIndexes 限定搬运集合）。 */
+    r = XListView_visualRect(lv, 1);
+    XQ_CHECK(r.x == r1.x && r.y == r1.y);
+    /* moved 位：落位行被标记（:3353-3355），后续布局不再回流槽位。 */
+    XQ_CHECK_MSG(lv->m_itemMoved != NULL && lv->m_itemMoved[0],
+                 "Free 放置必须置 moved 位（qlistview.cpp:3353-3355）");
+    /* 选区保持（几何搬移不改模型行序）。 */
+    XQ_CHECK_MSG(xqLv_rowSelected(lv, 0),
+                 "放置只搬几何，原选中行必须仍选中");
+    XQ_EQ_I64(g_lvMovedHits, 1);
+    XQ_EQ_I64(g_lvMovedCount, 1);
+
+    XClassDelete((XClass*)lv);
+    XClassDelete((XClass*)m);
+    XClassDeinit((XClass*)&probe);
+}
+
+/** @brief 锁②：Snap 落点候选 = snapToGrid(指针) + gridSize 的相交集；
+ *         指针点 indexAt 不命中时，网格候选命中即接受（Qt :3005-3008）；
+ *         DROP 后目标坐标逐轴对齐网格（:2947-2948）。 */
+XQ_TEST(XListView, iconSnapDragHitUsesGridCandidateAndDropAligns)
+{
+    XQLvSizeDelegate probe;
+    XListView* lv;
+    XAbstractItemModel* m = NULL;
+    XRect before[4];
+    XRect r;
+    XDropEvent* ev;
+    int hr = -1;
+    int hc = -1;
+    int i;
+    xqLv_sizeDelegateInit(&probe);
+    lv = xqLv_makeIconDrag(&probe, XListViewMovement_Snap, &m);
+    XQ_REQUIRE(lv != NULL && m != NULL);
+
+    /* 行 1 预摆到 (0,100)：指针 (75,100) 不在任何条目内，但
+     * snap(75,100)=(0,96) 的 80×24 网格矩形与行 1 相交 ⇒ 候选命中。 */
+    XListView_setPositionForIndex(lv, 0, 100, 1);
+    r = XListView_visualRect(lv, 1);
+    XQ_CHECK(r.x == 0 && r.y == 100 && r.width > 0 && r.height > 0);
+    for (i = 0; i < 4; ++i) before[i] = XListView_visualRect(lv, i);
+    XQ_CHECK(!XAbstractItemView_indexAt_base(&lv->m_base, 75, 100, &hr, &hc));
+
+    XAbstractItemView_setCurrentIndex(&lv->m_base, 0, 0);
+    XQ_CHECK(xqLv_rowSelected(lv, 0));
+    xqLv_sendMouse(lv, XEVENT_TYPE_MOUSE_BUTTON_PRESS, 34, 4,
+                   XMouseButton_LeftButton, XMouseButton_LeftButton);
+
+    ev = xqLv_makeDropEvent(XEVENT_TYPE_DRAG_MOVE, 75, 100,
+                            XDropAction_MoveAction, XDropAction_MoveAction);
+    XQ_REQUIRE(ev != NULL);
+    (void)XCoreApplication_sendEvent((XObject*)lv, (XEvent*)ev);
+    XQ_CHECK_MSG(XEvent_isAccepted((XEvent*)ev),
+                 "Snap 网格候选命中应接受（indexAt 不中不等于无候选）");
+    XClassDelete((XClass*)ev);
+    XQ_EQ_I64(lv->m_dragCurX, 75);
+    XQ_EQ_I64(lv->m_dragCurY, 100);
+    /* 拖动中不改任何矩形。 */
+    for (i = 0; i < 4; ++i) {
+        r = XListView_visualRect(lv, i);
+        XQ_CHECK_MSG(r.x == before[i].x && r.y == before[i].y,
+                     "dragMove 不得改行 %d 矩形", i);
+    }
+
+    /* DROP 到 (165,70)：snap(165,70)=(160,48)、按下 snap(34,4)=(0,0)
+     * ⇒ delta=(160,48)；行 0 从 (30,0) 落 (190,48)，两轴均为网格倍数。 */
+    g_lvMovedHits = 0;
+    g_lvMovedCount = -1;
+    XObject_connect((XObject*)lv, XSignal(XListView_indexesMoved_signal),
+                    (XObject*)lv, xqLv_indexesMovedSlot,
+                    XConnectionType_Direct);
+    ev = xqLv_makeDropEvent(XEVENT_TYPE_DROP, 165, 70, XDropAction_MoveAction,
+                            XDropAction_MoveAction);
+    XQ_REQUIRE(ev != NULL);
+    (void)XCoreApplication_sendEvent((XObject*)lv, (XEvent*)ev);
+    XQ_CHECK_MSG(XEvent_isAccepted((XEvent*)ev), "Snap 放置应接受");
+    XClassDelete((XClass*)ev);
+    r = XListView_visualRect(lv, 0);
+    XQ_CHECK_MSG(r.x == before[0].x + 160 && r.y == before[0].y + 48,
+                 "Snap delta 必须逐轴吸附（%d,%d != %d,%d）", r.x, r.y,
+                 before[0].x + 160, before[0].y + 48);
+    XQ_CHECK_MSG((r.x - before[0].x) % 80 == 0 &&
+                     (r.y - before[0].y) % 24 == 0,
+                 "Snap 位移必须逐轴对齐 gridSize（%d,%d）", r.x - before[0].x,
+                 r.y - before[0].y);
+    XQ_CHECK_MSG(lv->m_itemMoved != NULL && lv->m_itemMoved[0],
+                 "Snap 放置必须置 moved 位");
+    XQ_CHECK_MSG(xqLv_rowSelected(lv, 0),
+                 "Snap 放置后原选中行必须仍选中");
+    XQ_EQ_I64(g_lvMovedHits, 1);
+    XQ_EQ_I64(g_lvMovedCount, 1);
+
+    XClassDelete((XClass*)lv);
+    XClassDelete((XClass*)m);
+    XClassDeinit((XClass*)&probe);
+}
+
+/** @brief 锁③：IconMode + Static ⇒ 拖放摆位闸外：不播种会话、不落位、
+ *         moved 位恒 false、不发 indexesMoved。 */
+XQ_TEST(XListView, iconStaticDragDropKeepsRectsAndMovedBitsClear)
+{
+    XQLvSizeDelegate probe;
+    XListView* lv;
+    XAbstractItemModel* m = NULL;
+    XRect before[4];
+    XRect r;
+    XDropEvent* ev;
+    int i;
+    xqLv_sizeDelegateInit(&probe);
+    lv = xqLv_makeIconDrag(&probe, XListViewMovement_Static, &m);
+    XQ_REQUIRE(lv != NULL && m != NULL);
+    XQ_EQ_I64(XListView_viewMode(lv), XListViewViewMode_IconMode);
+    XQ_EQ_I64(XListView_movement(lv), XListViewMovement_Static);
+    for (i = 0; i < 4; ++i) before[i] = XListView_visualRect(lv, i);
+    XQ_CHECK(before[0].width > 0);
+    XAbstractItemView_setCurrentIndex(&lv->m_base, 0, 0);
+    XQ_CHECK(xqLv_rowSelected(lv, 0));
+
+    /* 按下不会播种图标摆位会话（xlv_iconDragActive 闸 = movement）。 */
+    xqLv_sendMouse(lv, XEVENT_TYPE_MOUSE_BUTTON_PRESS, before[0].x + 4,
+                   before[0].y + 4, XMouseButton_LeftButton,
+                   XMouseButton_LeftButton);
+    XQ_EQ_I64(lv->m_dragPosValid, 0);
+    g_lvMovedHits = 0;
+    XObject_connect((XObject*)lv, XSignal(XListView_indexesMoved_signal),
+                    (XObject*)lv, xqLv_indexesMovedSlot,
+                    XConnectionType_Direct);
+
+    ev = xqLv_makeDropEvent(XEVENT_TYPE_DRAG_MOVE, 40, 30,
+                            XDropAction_MoveAction, XDropAction_MoveAction);
+    XQ_REQUIRE(ev != NULL);
+    (void)XCoreApplication_sendEvent((XObject*)lv, (XEvent*)ev);
+    XQ_CHECK_MSG(!XEvent_isAccepted((XEvent*)ev),
+                 "Static dragMove 必须回落基类门（缺省不可落）");
+    XClassDelete((XClass*)ev);
+    ev = xqLv_makeDropEvent(XEVENT_TYPE_DROP, 40, 90, XDropAction_MoveAction,
+                            XDropAction_MoveAction);
+    XQ_REQUIRE(ev != NULL);
+    (void)XCoreApplication_sendEvent((XObject*)lv, (XEvent*)ev);
+    XQ_CHECK_MSG(!XEvent_isAccepted((XEvent*)ev),
+                 "Static 放置不得被图标摆位链接管");
+    XClassDelete((XClass*)ev);
+    XQ_EQ_I64(lv->m_dragPosValid, 0);
+    for (i = 0; i < 4; ++i) {
+        r = XListView_visualRect(lv, i);
+        XQ_CHECK_MSG(r.x == before[i].x && r.y == before[i].y,
+                     "Static 闸外行 %d 矩形必须不变", i);
+    }
+    XQ_CHECK_MSG(lv->m_itemMoved == NULL || !lv->m_itemMoved[0],
+                 "Static 放置不得置 moved 位");
+    XQ_EQ_I64(g_lvMovedHits, 0);
+
+    XClassDelete((XClass*)lv);
+    XClassDelete((XClass*)m);
+    XClassDeinit((XClass*)&probe);
+}
+
+/** @brief 锁④：外部拖源不误记会话坐标、不触发落位；同点内部源为对照。 */
+XQ_TEST(XListView, iconDragExternalSourceDoesNotRecordSession)
+{
+    XQLvSizeDelegate probe;
+    XListView* lv;
+    XAbstractItemModel* m = NULL;
+    XRect r0;
+    XRect r;
+    XDropEvent* ev;
+    xqLv_sizeDelegateInit(&probe);
+    lv = xqLv_makeIconDrag(&probe, XListViewMovement_Free, &m);
+    XQ_REQUIRE(lv != NULL && m != NULL);
+    r0 = XListView_visualRect(lv, 0);
+    XQ_CHECK(r0.width > 0);
+    /* 初始无会话。 */
+    XQ_EQ_I64(lv->m_dragPosValid, 0);
+    XQ_EQ_I64(lv->m_dragStartX, 0);
+    XQ_EQ_I64(lv->m_dragStartY, 0);
+    XQ_EQ_I64(lv->m_dragCurX, 0);
+    XQ_EQ_I64(lv->m_dragCurY, 0);
+
+    /* 外部源 dragMove：图标链 :2990-2994 不接管 ⇒ 会话字段零写入。 */
+    ev = xqLv_makeDropEvent(XEVENT_TYPE_DRAG_MOVE, r0.x + 4, r0.y + 4,
+                            XDropAction_MoveAction, XDropAction_MoveAction);
+    XQ_REQUIRE(ev != NULL);
+    XDropEvent_setSource(ev, (XObject*)m);
+    (void)XCoreApplication_sendEvent((XObject*)lv, (XEvent*)ev);
+    XClassDelete((XClass*)ev);
+    XQ_EQ_I64(lv->m_dragPosValid, 0);
+    XQ_EQ_I64(lv->m_dragStartX, 0);
+    XQ_EQ_I64(lv->m_dragStartY, 0);
+    XQ_EQ_I64(lv->m_dragCurX, 0);
+    XQ_EQ_I64(lv->m_dragCurY, 0);
+
+    /* 外部源 DROP：摆位链早退（Qt :2933 source != qq），几何不动。 */
+    g_lvMovedHits = 0;
+    XObject_connect((XObject*)lv, XSignal(XListView_indexesMoved_signal),
+                    (XObject*)lv, xqLv_indexesMovedSlot,
+                    XConnectionType_Direct);
+    ev = xqLv_makeDropEvent(XEVENT_TYPE_DROP, 160, 60, XDropAction_MoveAction,
+                            XDropAction_MoveAction);
+    XQ_REQUIRE(ev != NULL);
+    XDropEvent_setSource(ev, (XObject*)m);
+    (void)XCoreApplication_sendEvent((XObject*)lv, (XEvent*)ev);
+    XClassDelete((XClass*)ev);
+    r = XListView_visualRect(lv, 0);
+    XQ_CHECK_MSG(r.x == r0.x && r.y == r0.y,
+                 "外部拖源 DROP 不得搬行（%d,%d != %d,%d）", r.x, r.y, r0.x,
+                 r0.y);
+    XQ_CHECK_MSG(lv->m_itemMoved == NULL || !lv->m_itemMoved[0],
+                 "外部拖源 DROP 不得置 moved 位");
+    XQ_EQ_I64(g_lvMovedHits, 0);
+
+    /* 对照：同点、同事件形状只摘掉 source ⇒ 内部源记录会话并接受。 */
+    ev = xqLv_makeDropEvent(XEVENT_TYPE_DRAG_MOVE, r0.x + 4, r0.y + 4,
+                            XDropAction_MoveAction, XDropAction_MoveAction);
+    XQ_REQUIRE(ev != NULL);
+    (void)XCoreApplication_sendEvent((XObject*)lv, (XEvent*)ev);
+    XQ_CHECK_MSG(XEvent_isAccepted((XEvent*)ev),
+                 "同点内部源应接受（对照：外部源闸是唯一变量）");
+    XClassDelete((XClass*)ev);
+    XQ_EQ_I64(lv->m_dragPosValid, 1);
+    XQ_EQ_I64(lv->m_dragCurX, r0.x + 4);
+    XQ_EQ_I64(lv->m_dragCurY, r0.y + 4);
+    /* 会话收口（避免残留给后续用例的同对象生命周期）。 */
+    ev = xqLv_makeDropEvent(XEVENT_TYPE_DRAG_LEAVE, 199, 119,
+                            XDropAction_MoveAction, XDropAction_MoveAction);
+    XQ_REQUIRE(ev != NULL);
+    (void)XCoreApplication_sendEvent((XObject*)lv, (XEvent*)ev);
+    XClassDelete((XClass*)ev);
+
+    XClassDelete((XClass*)lv);
+    XClassDelete((XClass*)m);
+    XClassDeinit((XClass*)&probe);
+}
+
+/** @brief 锁⑤：delta=0 放置仍置 moved 位（Qt moveItem :3353-3355 无条件
+ *         setBit）；随后 flow 改变（布局重排）该行保持自定义 topLeft。 */
+XQ_TEST(XListView, iconDropZeroDeltaStillMarksMovedAndSurvivesLayout)
+{
+    XQLvSizeDelegate probe;
+    XListView* lv;
+    XAbstractItemModel* m = NULL;
+    XRect r0;
+    XRect r;
+    XDropEvent* ev;
+    xqLv_sizeDelegateInit(&probe);
+    lv = xqLv_makeIconDrag(&probe, XListViewMovement_Free, &m);
+    XQ_REQUIRE(lv != NULL && m != NULL);
+    r0 = XListView_visualRect(lv, 0);
+    XQ_CHECK(r0.width > 0);
+    XAbstractItemView_setCurrentIndex(&lv->m_base, 0, 0);
+    XQ_CHECK(xqLv_rowSelected(lv, 0));
+    xqLv_sendMouse(lv, XEVENT_TYPE_MOUSE_BUTTON_PRESS, 34, 4,
+                   XMouseButton_LeftButton, XMouseButton_LeftButton);
+
+    g_lvMovedHits = 0;
+    g_lvMovedCount = -1;
+    XObject_connect((XObject*)lv, XSignal(XListView_indexesMoved_signal),
+                    (XObject*)lv, xqLv_indexesMovedSlot,
+                    XConnectionType_Direct);
+    /* DROP 与按下同点 ⇒ delta=0；Qt 仍走 moveItem + moved.setBit。 */
+    ev = xqLv_makeDropEvent(XEVENT_TYPE_DROP, 34, 4, XDropAction_MoveAction,
+                            XDropAction_MoveAction);
+    XQ_REQUIRE(ev != NULL);
+    (void)XCoreApplication_sendEvent((XObject*)lv, (XEvent*)ev);
+    XQ_CHECK_MSG(XEvent_isAccepted((XEvent*)ev), "delta=0 放置应接受");
+    XClassDelete((XClass*)ev);
+    r = XListView_visualRect(lv, 0);
+    XQ_CHECK_MSG(r.x == r0.x && r.y == r0.y,
+                 "delta=0 放置几何不变（%d,%d != %d,%d）", r.x, r.y, r0.x,
+                 r0.y);
+    XQ_CHECK_MSG(lv->m_itemMoved != NULL && lv->m_itemMoved[0],
+                 "delta=0 放置仍必须置 moved 位（qlistview.cpp:3353-3355）");
+    XQ_EQ_I64(g_lvMovedHits, 1);
+    XQ_EQ_I64(g_lvMovedCount, 1);
+
+    /* 布局变化：flow 切 TTB。moved 行保持 (30,0)；未置位则会被重排到
+     * TTB 流槽位（x=0）。 */
+    XListView_setFlow(lv, XListViewFlow_TopToBottom);
+    r = XListView_visualRect(lv, 0);
+    XQ_CHECK_MSG(r.x == r0.x && r.y == r0.y,
+                 "moved 行在 flow 重排后必须保持自定义 topLeft（%d,%d）",
                  r.x, r.y);
 
     XClassDelete((XClass*)lv);

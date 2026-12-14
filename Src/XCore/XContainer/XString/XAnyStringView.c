@@ -7,6 +7,7 @@
 *       内部使用 tagged union 存储：{数据指针, 编码类型标记 + 长度}。
 */
 #include "XAnyStringView.h"
+#include "XMemory.h"
 #if XString_ON
 #include "XStringView.h"          ///< UTF-16 字符串视图
 #include "XLatin1StringView.h"    ///< Latin-1 字符串视图
@@ -575,7 +576,7 @@ bool XAnyStringView_equal(const XAnyStringView* self, const XAnyStringView* othe
     {
         const char* d1 = (enc1 == XAnyStringView_Latin1) ? self->m_data_latin1 : self->m_data_utf8;
         const char* d2 = (enc2 == XAnyStringView_Latin1) ? other->m_data_latin1 : other->m_data_utf8;
-        return (memcmp(d1, d2, (size_t)sz1) == 0);
+        return (XMemcmp(d1, d2, (size_t)sz1) == 0);
     }
 
     /* 逐字符比较 */

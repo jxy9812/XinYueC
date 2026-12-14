@@ -31,6 +31,7 @@
  * 用法：XTimerWheelPhaseTest [运行毫秒]（缺省 8200）。退出码 = 失败断言数。
  */
 #include <stdio.h>
+#include "XMemory.h"
 #include <stdlib.h>
 #include <stddef.h>
 #include <string.h>
@@ -171,7 +172,7 @@ static int casc_single_shot_case(XTimeWheelGroup* wheel, size_t timeoutMs,
 
     casc_drive_to_phase(wheel, phaseMod - 1, phaseMod);
     addTick = s_cascFakeMs;
-    memset(&data, 0, sizeof(data));
+    XMemset(&data, 0, sizeof(data));
     XTimerData_setTimeout(&data, timeoutMs);
     XTimerData_setSingleShot(&data, true);
     XTimerData_setTimerCallback(&data, casc_callback);
@@ -213,7 +214,7 @@ static int casc_periodic_case(XTimeWheelGroup* wheel)
     for (p = 0; p < CASC_PHASE_COUNT; ++p) {
         XTimerData data;
         casc_drive(wheel, s_cascFakeMs + 1); /* 逐拍播种铺开 30 个相位 */
-        memset(&data, 0, sizeof(data));
+        XMemset(&data, 0, sizeof(data));
         XTimerData_setInterval(&data, CASC_PERIOD_INTERVAL);
         XTimerData_setSingleShot(&data, false);
         XTimerData_setTimerCallback(&data, casc_callback);

@@ -8,6 +8,7 @@
 /* 先引入 Shell 配置，使 XConsoleShellConfig.h 在 EDITOR_TUI 关闭时
    能强制裁剪 XTuiVim 子功能，再定义控件结构体和实现。 */
 #include "XConsoleShellConfig.h"
+#include "XMemory.h"
 #include "XTuiVim.h"
 
 #if XTUI_ON && XTUI_WIDGET_ON && XTUI_VIM_ON
@@ -292,7 +293,7 @@ static char** xvim_clone_lines(char* const* src, int count, int* capacity)
     int cap = count > 0 ? count : 1;
     dst = (char**)XMalloc_System((size_t)cap * sizeof(char*));
     if (!dst) return NULL;
-    memset(dst, 0, (size_t)cap * sizeof(char*));
+    XMemset(dst, 0, (size_t)cap * sizeof(char*));
     for (i = 0; i < count; ++i) {
         size_t len = XStrlen(src && src[i] ? src[i] : "");
         if (len >= XTUI_VIM_LINE_MAX) len = XTUI_VIM_LINE_MAX - 1u;
@@ -301,7 +302,7 @@ static char** xvim_clone_lines(char* const* src, int count, int* capacity)
             xvim_free_lines(dst, i);
             return NULL;
         }
-        memcpy(dst[i], src && src[i] ? src[i] : "", len);
+        XMemcpy(dst[i], src && src[i] ? src[i] : "", len);
         dst[i][len] = '\0';
     }
     if (capacity) *capacity = cap;
@@ -336,9 +337,9 @@ static bool xvim_ensure_lines(XTuiVim* vim, int needed)
     while (cap < needed) cap *= 2;
     p = (char**)XMalloc_System((size_t)cap * sizeof(char*));
     if (!p) return false;
-    memset(p, 0, (size_t)cap * sizeof(char*));
+    XMemset(p, 0, (size_t)cap * sizeof(char*));
     if (vim->m_lines && vim->m_lineCount)
-        memcpy(p, vim->m_lines, (size_t)vim->m_lineCount * sizeof(char*));
+        XMemcpy(p, vim->m_lines, (size_t)vim->m_lineCount * sizeof(char*));
     if (vim->m_lines) XFree_System(vim->m_lines);
     vim->m_lines = p;
     vim->m_linesCapacity = cap;
@@ -355,7 +356,7 @@ static bool xvim_set_line_raw(XTuiVim* vim, int line, const char* text)
     if (len >= XTUI_VIM_LINE_MAX) len = XTUI_VIM_LINE_MAX - 1u;
     copy = (char*)XMalloc_System(len + 1u);
     if (!copy) return false;
-    memcpy(copy, text, len);
+    XMemcpy(copy, text, len);
     copy[len] = '\0';
     if (vim->m_lines[line]) XFree_System(vim->m_lines[line]);
     vim->m_lines[line] = copy;
@@ -374,7 +375,7 @@ static bool xvim_insert_line_raw(XTuiVim* vim, int line, const char* text)
     if (len >= XTUI_VIM_LINE_MAX) len = XTUI_VIM_LINE_MAX - 1u;
     copy = (char*)XMalloc_System(len + 1u);
     if (!copy) return false;
-    memcpy(copy, text, len);
+    XMemcpy(copy, text, len);
     copy[len] = '\0';
     for (i = vim->m_lineCount; i > line; --i) vim->m_lines[i] = vim->m_lines[i - 1];
     vim->m_lines[line] = copy;
@@ -408,8 +409,8 @@ static bool xvim_push_stack(XVimSnapshot** stack, int* length, int* capacity,
         cap = *capacity ? *capacity * 2 : 8;
         p = (XVimSnapshot*)XMalloc_System((size_t)cap * sizeof(XVimSnapshot));
         if (!p) return false;
-        memset(p, 0, (size_t)cap * sizeof(XVimSnapshot));
-        if (*stack && *length) memcpy(p, *stack, (size_t)*length * sizeof(XVimSnapshot));
+        XMemset(p, 0, (size_t)cap * sizeof(XVimSnapshot));
+        if (*stack && *length) XMemcpy(p, *stack, (size_t)*length * sizeof(XVimSnapshot));
         if (*stack) XFree_System(*stack);
         *stack = p;
         *capacity = cap;
@@ -525,7 +526,7 @@ static bool xvim_append_register_value(XVimRegister* reg, char* const* lines,
     total = reg->count + count;
     combined = (char**)XMalloc_System((size_t)total * sizeof(char*));
     if (!combined) return false;
-    memset(combined, 0, (size_t)total * sizeof(char*));
+    XMemset(combined, 0, (size_t)total * sizeof(char*));
     for (i = 0; i < total; ++i) {
         const char* text = i < reg->count ? reg->lines[i] : lines[i - reg->count];
         size_t length = XStrlen(text ? text : "");
@@ -534,7 +535,7 @@ static bool xvim_append_register_value(XVimRegister* reg, char* const* lines,
             xvim_free_lines(combined, i);
             return false;
         }
-        memcpy(combined[i], text ? text : "", length + 1u);
+        XMemcpy(combined[i], text ? text : "", length + 1u);
     }
     xvim_clear_register_value(reg);
     reg->lines = combined;
@@ -618,7 +619,7 @@ static void xvim_set_numbered_delete(XTuiVim* vim)
     for (i = 9; i > 1; --i) {
         xvim_clear_register_value(&state->m_numbered[i]);
         state->m_numbered[i] = state->m_numbered[i - 1];
-        memset(&state->m_numbered[i - 1], 0, sizeof(XVimRegister));
+        XMemset(&state->m_numbered[i - 1], 0, sizeof(XVimRegister));
     }
     (void)xvim_assign_register_value(&state->m_numbered[1],
                                       vim->m_regLines, vim->m_regCount,
@@ -788,9 +789,9 @@ static void xvim_jump_push(XTuiVim* vim)
         }
     }
     if (state->m_length == XTUI_VIM_JUMPLIST_MAX) {
-        memmove(state->m_lines, state->m_lines + 1,
+        XMemmove(state->m_lines, state->m_lines + 1,
                 (XTUI_VIM_JUMPLIST_MAX - 1u) * sizeof(state->m_lines[0]));
-        memmove(state->m_columns, state->m_columns + 1,
+        XMemmove(state->m_columns, state->m_columns + 1,
                 (XTUI_VIM_JUMPLIST_MAX - 1u) * sizeof(state->m_columns[0]));
         --state->m_length;
     }
@@ -873,9 +874,9 @@ static bool xvim_replace_range(XTuiVim* vim, int line, int start, int end,
     if (len >= XTUI_VIM_LINE_MAX) return false;
     out = (char*)XMalloc_System(len + 1u);
     if (!out) return false;
-    memcpy(out, text, (size_t)a);
-    if (repl) memcpy(out + a, replacement, repl);
-    memcpy(out + a + repl, text + b, XStrlen(text + b) + 1u);
+    XMemcpy(out, text, (size_t)a);
+    if (repl) XMemcpy(out + a, replacement, repl);
+    XMemcpy(out + a + repl, text + b, XStrlen(text + b) + 1u);
     if (!xvim_set_line_raw(vim, line, out)) { XFree_System(out); return false; }
     XFree_System(out);
     return true;
@@ -902,9 +903,9 @@ static bool xvim_insert_text(XTuiVim* vim, const char* utf8)
     if (oldLen + addLen >= XTUI_VIM_LINE_MAX) return false;
     out = (char*)XMalloc_System(oldLen + addLen + 1u);
     if (!out) return false;
-    memcpy(out, text, (size_t)byte);
-    memcpy(out + byte, utf8, addLen);
-    memcpy(out + byte + addLen, text + byte, oldLen - (size_t)byte + 1u);
+    XMemcpy(out, text, (size_t)byte);
+    XMemcpy(out + byte, utf8, addLen);
+    XMemcpy(out + byte + addLen, text + byte, oldLen - (size_t)byte + 1u);
     if (!xvim_set_line_raw(vim, line, out)) { XFree_System(out); return false; }
     XFree_System(out);
     vim->m_cursorColumn += xvim_chars(utf8);
@@ -969,7 +970,7 @@ static bool xvim_split(XTuiVim* vim)
     left = (char*)XMalloc_System((size_t)byte + 1u);
     right = (char*)XMalloc_System(XStrlen(text + byte) + 1u);
     if (!left || !right) { if (left) XFree_System(left); if (right) XFree_System(right); return false; }
-    memcpy(left, text, (size_t)byte); left[byte] = '\0';
+    XMemcpy(left, text, (size_t)byte); left[byte] = '\0';
     XStrcpy(right, text + byte);
     if (!xvim_set_line_raw(vim, vim->m_cursorLine, left) ||
         !xvim_insert_line_raw(vim, vim->m_cursorLine + 1, right)) {
@@ -1307,7 +1308,7 @@ static bool xvim_yank_range(XTuiVim* vim, int sl, int sc, int el, int ec, bool l
         bb = xvim_byte(vim->m_lines[a], d + 1);
         size_t len = (size_t)(bb - ba);
         part = (char*)XMalloc_System(len + 1u); if (!part) return false;
-        memcpy(part, vim->m_lines[a] + ba, len); part[len] = '\0';
+        XMemcpy(part, vim->m_lines[a] + ba, len); part[len] = '\0';
         if (!xvim_set_register(vim, &part, 1, false)) { XFree_System(part); return false; }
         XFree_System(part); return true;
     }
@@ -1328,7 +1329,7 @@ static bool xvim_yank_block(XTuiVim* vim, int sl, int sc, int el, int ec)
     right = b > d ? b : d;
     parts = (char**)XMalloc_System((size_t)(c - a + 1) * sizeof(char*));
     if (!parts) return false;
-    memset(parts, 0, (size_t)(c - a + 1) * sizeof(char*));
+    XMemset(parts, 0, (size_t)(c - a + 1) * sizeof(char*));
     for (i = a; i <= c; ++i) {
         const char* text = vim->m_lines[i];
         int length = xvim_chars(text);
@@ -1339,7 +1340,7 @@ static bool xvim_yank_block(XTuiVim* vim, int sl, int sc, int el, int ec)
         size_t len = endByte >= beginByte ? (size_t)(endByte - beginByte) : 0u;
         parts[i - a] = (char*)XMalloc_System(len + 1u);
         if (!parts[i - a]) break;
-        memcpy(parts[i - a], text + beginByte, len);
+        XMemcpy(parts[i - a], text + beginByte, len);
         parts[i - a][len] = '\0';
     }
     ok = i > c && xvim_set_register(vim, parts, c - a + 1, false);
@@ -1393,8 +1394,8 @@ static bool xvim_delete_selection(XTuiVim* vim, int sl, int sc, int el, int ec)
     suffixLen = XStrlen(last + lastByte);
     out = (char*)XMalloc_System(prefixLen + suffixLen + 1u);
     if (!out) return false;
-    memcpy(out, first, prefixLen);
-    memcpy(out + prefixLen, last + lastByte, suffixLen + 1u);
+    XMemcpy(out, first, prefixLen);
+    XMemcpy(out + prefixLen, last + lastByte, suffixLen + 1u);
     if (!xvim_set_line_raw(vim, a, out)) { XFree_System(out); return false; }
     XFree_System(out);
     for (i = c; i > a; --i) xvim_delete_line_raw(vim, i);
@@ -1500,8 +1501,8 @@ static void xvim_leave_insert(XTuiVim* vim)
 #endif
         prefix = XStrlen(prefixText);
         if ((size_t)vim->m_insertLen + prefix < sizeof(repeat)) {
-            memcpy(repeat, prefixText, prefix);
-            memcpy(repeat + prefix, vim->m_insertBuf, (size_t)vim->m_insertLen);
+            XMemcpy(repeat, prefixText, prefix);
+            XMemcpy(repeat + prefix, vim->m_insertBuf, (size_t)vim->m_insertLen);
             repeat[prefix + (size_t)vim->m_insertLen] = '\0';
             xvim_record(vim, repeat);
         }
@@ -1573,7 +1574,7 @@ static bool xvim_append_substitute_bytes(char* out, size_t capacity, size_t* use
 {
     if (!out || !used || (!text && length)) return false;
     if (*used + length >= capacity) return false;
-    if (length) memcpy(out + *used, text, length);
+    if (length) XMemcpy(out + *used, text, length);
     *used += length;
     return true;
 }
@@ -1683,12 +1684,12 @@ static bool xvim_substitute_line(XTuiVim* vim, int line, const char* old,
         const char* hit = XStrstr(p, old);
         if (!hit || (!global && matches > 0)) {
             size_t tail = XStrlen(p); if (tail > sizeof(out) - used - 1u) tail = sizeof(out) - used - 1u;
-            memcpy(out + used, p, tail); used += tail; break;
+            XMemcpy(out + used, p, tail); used += tail; break;
         }
         if ((size_t)(hit - p) > sizeof(out) - used - 1u) break;
-        memcpy(out + used, p, (size_t)(hit - p)); used += (size_t)(hit - p);
+        XMemcpy(out + used, p, (size_t)(hit - p)); used += (size_t)(hit - p);
         if (replLen > sizeof(out) - used - 1u) replLen = sizeof(out) - used - 1u;
-        memcpy(out + used, replacement ? replacement : "", replLen); used += replLen;
+        XMemcpy(out + used, replacement ? replacement : "", replLen); used += replLen;
         p = hit + oldLen; ++matches;
     }
     out[used] = '\0';
@@ -1907,8 +1908,8 @@ static bool xvim_parse_substitute(XTuiVim* vim, const char* cmd)
         if (oldLength >= sizeof(vim->m_substitutePattern) ||
             replLength >= sizeof(vim->m_substituteReplacement) ||
             !xvim_begin_change(vim)) return false;
-        memcpy(vim->m_substitutePattern, old, oldLength + 1u);
-        memcpy(vim->m_substituteReplacement, repl, replLength + 1u);
+        XMemcpy(vim->m_substitutePattern, old, oldLength + 1u);
+        XMemcpy(vim->m_substituteReplacement, repl, replLength + 1u);
         vim->m_substituteConfirm = true;
         vim->m_substituteGlobal = global;
         vim->m_substituteIgnoreCase = ignoreCase;
@@ -1957,7 +1958,7 @@ static bool xvim_request_path_action(XTuiVim* vim, const char* path,
         XSnprintf(vim->m_status, sizeof(vim->m_status), "文件路径过长");
         return false;
     }
-    memcpy(vim->m_actionPath, path, length + 1u);
+    XMemcpy(vim->m_actionPath, path, length + 1u);
     vim->m_wantWritePath = writePath;
     vim->m_wantSaveAs = saveAs;
     return true;
@@ -1977,7 +1978,7 @@ static bool xvim_request_edit(XTuiVim* vim, const char* path, bool force)
         XSnprintf(vim->m_status, sizeof(vim->m_status), "文件路径过长");
         return false;
     }
-    memcpy(vim->m_actionPath, path, length + 1u);
+    XMemcpy(vim->m_actionPath, path, length + 1u);
     vim->m_wantEdit = true;
     vim->m_wantForce = force;
     return true;
@@ -2030,10 +2031,10 @@ static void xvim_history_add(char history[][XTUI_VIM_CMD_MAX + 1], int* length,
     }
     if (*length == XTUI_VIM_HISTORY_MAX) {
         for (i = 1; i < *length; ++i)
-            memcpy(history[i - 1], history[i], sizeof(history[i - 1]));
+            XMemcpy(history[i - 1], history[i], sizeof(history[i - 1]));
         --*length;
     }
-    memcpy(history[*length], text, XStrlen(text) + 1u);
+    XMemcpy(history[*length], text, XStrlen(text) + 1u);
     ++*length;
     *index = *length;
 }
@@ -2043,7 +2044,7 @@ static void xvim_history_previous(char history[][XTUI_VIM_CMD_MAX + 1], int leng
 {
     if (!history || !index || !value || !valueLength || length <= 0) return;
     if (*index > 0) --*index;
-    memcpy(value, history[*index], XTUI_VIM_CMD_MAX + 1u);
+    XMemcpy(value, history[*index], XTUI_VIM_CMD_MAX + 1u);
     *valueLength = (int)XStrlen(value);
 }
 
@@ -2053,7 +2054,7 @@ static void xvim_history_next(char history[][XTUI_VIM_CMD_MAX + 1], int length,
     if (!history || !index || !value || !valueLength) return;
     if (*index + 1 < length) {
         ++*index;
-        memcpy(value, history[*index], XTUI_VIM_CMD_MAX + 1u);
+        XMemcpy(value, history[*index], XTUI_VIM_CMD_MAX + 1u);
         *valueLength = (int)XStrlen(value);
     } else {
         *index = length;
@@ -2178,7 +2179,7 @@ static void xvim_start_search(XTuiVim* vim, bool backward)
 static void xvim_finish_search(XTuiVim* vim)
 {
     if (vim->m_searchLen > 0) {
-        memcpy(vim->m_lastSearch, vim->m_search, (size_t)vim->m_searchLen + 1u);
+        XMemcpy(vim->m_lastSearch, vim->m_search, (size_t)vim->m_searchLen + 1u);
         vim->m_lastSearchLen = vim->m_searchLen;
 #if XTUI_VIM_HISTORY_ON
         {
@@ -2207,7 +2208,7 @@ static void xvim_record(XTuiVim* vim, const char* text)
     size_t n;
     if (!vim || !text) return;
     n = XStrlen(text); if (n > XTUI_VIM_CMD_MAX) n = XTUI_VIM_CMD_MAX;
-    memcpy(vim->m_lastRepeat, text, n); vim->m_lastRepeat[n] = '\0'; vim->m_lastRepeatLen = (int)n;
+    XMemcpy(vim->m_lastRepeat, text, n); vim->m_lastRepeat[n] = '\0'; vim->m_lastRepeatLen = (int)n;
 #else
     (void)vim;
     (void)text;
@@ -2459,7 +2460,7 @@ static bool xvim_search_word(XTuiVim* vim, bool backward)
     endByte = xvim_byte(vim->m_lines[vim->m_cursorLine], end);
     length = (size_t)(endByte - beginByte);
     if (length >= sizeof(vim->m_lastSearch)) length = sizeof(vim->m_lastSearch) - 1u;
-    memcpy(vim->m_lastSearch, vim->m_lines[vim->m_cursorLine] + beginByte, length);
+    XMemcpy(vim->m_lastSearch, vim->m_lines[vim->m_cursorLine] + beginByte, length);
     vim->m_lastSearch[length] = '\0';
     vim->m_lastSearchLen = (int)length;
     vim->m_searchBackward = backward;
@@ -2519,7 +2520,7 @@ static void xvim_operator_motion(XTuiVim* vim, char motion, int count)
                 int index = a + 1; const char* tail = vim->m_lines[index];
                 int cut = xvim_byte(tail, inclusive ? d + 1 : d); size_t tailLen = XStrlen(tail + cut);
                 char* out = (char*)XMalloc_System(tailLen + 1u);
-                if (out) { memcpy(out, tail + cut, tailLen + 1u); xvim_set_line_raw(vim, a, out); XFree_System(out); xvim_delete_line_raw(vim, index); }
+                if (out) { XMemcpy(out, tail + cut, tailLen + 1u); xvim_set_line_raw(vim, a, out); XFree_System(out); xvim_delete_line_raw(vim, index); }
             }
         }
         vim->m_cursorLine = a; vim->m_cursorColumn = b; vim->m_modified = true;
@@ -2546,7 +2547,7 @@ static void xvim_repeat_text(XTuiVim* vim, const char* text, bool replace)
         char one[XTUI_CELL_UTF8_MAX + 1];
         int n = xvim_utf8_len((unsigned char)*text);
         if (n > XTUI_CELL_UTF8_MAX) n = 1;
-        memcpy(one, text, (size_t)n); one[n] = '\0';
+        XMemcpy(one, text, (size_t)n); one[n] = '\0';
         if (replace) (void)xvim_replace_char(vim, one);
         else (void)xvim_insert_text(vim, one);
         text += n;
@@ -2763,7 +2764,7 @@ static bool VXTuiVim_render(XTuiWidget* base, XTuiScreen* screen)
         }
         while (text[pos] && col < r.width) {
             int clen = xvim_utf8_len((unsigned char)text[pos]); char cell[XTUI_CELL_UTF8_MAX + 1]; int attr = 0;
-            if (clen > XTUI_CELL_UTF8_MAX) clen = 1; memset(cell, 0, sizeof(cell)); memcpy(cell, text + pos, (size_t)clen);
+            if (clen > XTUI_CELL_UTF8_MAX) clen = 1; XMemset(cell, 0, sizeof(cell)); XMemcpy(cell, text + pos, (size_t)clen);
 #if XRegularExpression_ON && XTUI_VIM_SEARCH_ON
             while (searchMatch && searchEnd <= chars) {
                 xvim_delete_regular_match(searchMatch);
@@ -2838,8 +2839,8 @@ static bool VXTuiVim_render(XTuiWidget* base, XTuiScreen* screen)
             for (i = 1; i < length && status[pos + i]; ++i) { }
             if (i < length) length = 1;
             if (length > XTUI_CELL_UTF8_MAX) length = 1;
-            memset(cell, 0, sizeof(cell));
-            memcpy(cell, status + pos, (size_t)length);
+            XMemset(cell, 0, sizeof(cell));
+            XMemcpy(cell, status + pos, (size_t)length);
             XTuiScreen_setCell(screen, r.x + column, r.y + body, cell,
                                XTUI_COLOR_DEFAULT, XTUI_COLOR_DEFAULT,
                                (int)XTuiAttribute_Reverse);
@@ -2943,7 +2944,7 @@ static bool VXTuiVim_keyPress(XTuiWidget* base, const XTuiKeyEvent* event)
     xvim_macro_record_event(vim, event);
 #endif
     if (vim->m_commandMode) {
-        if (event->m_keyType == XTuiKey_Char) { size_t n = XStrlen(event->m_utf8); if (vim->m_commandLen + (int)n < (int)sizeof(vim->m_command)) { memcpy(vim->m_command + vim->m_commandLen, event->m_utf8, n); vim->m_commandLen += (int)n; vim->m_command[vim->m_commandLen] = '\0'; } return true; }
+        if (event->m_keyType == XTuiKey_Char) { size_t n = XStrlen(event->m_utf8); if (vim->m_commandLen + (int)n < (int)sizeof(vim->m_command)) { XMemcpy(vim->m_command + vim->m_commandLen, event->m_utf8, n); vim->m_commandLen += (int)n; vim->m_command[vim->m_commandLen] = '\0'; } return true; }
         if (event->m_keyType == XTuiKey_Backspace) { if (vim->m_commandLen > 0) vim->m_command[--vim->m_commandLen] = '\0'; return true; }
 #if XTUI_VIM_HISTORY_ON
         if (event->m_keyType == XTuiKey_ArrowUp) {
@@ -2969,7 +2970,7 @@ static bool VXTuiVim_keyPress(XTuiWidget* base, const XTuiKeyEvent* event)
     }
 #if XTUI_VIM_SEARCH_ON
     if (vim->m_searchMode) {
-        if (event->m_keyType == XTuiKey_Char) { size_t n = XStrlen(event->m_utf8); if (vim->m_searchLen + (int)n < (int)sizeof(vim->m_search)) { memcpy(vim->m_search + vim->m_searchLen, event->m_utf8, n); vim->m_searchLen += (int)n; vim->m_search[vim->m_searchLen] = '\0'; } return true; }
+        if (event->m_keyType == XTuiKey_Char) { size_t n = XStrlen(event->m_utf8); if (vim->m_searchLen + (int)n < (int)sizeof(vim->m_search)) { XMemcpy(vim->m_search + vim->m_searchLen, event->m_utf8, n); vim->m_searchLen += (int)n; vim->m_search[vim->m_searchLen] = '\0'; } return true; }
         if (event->m_keyType == XTuiKey_Backspace) { if (vim->m_searchLen > 0) vim->m_search[--vim->m_searchLen] = '\0'; return true; }
 #if XTUI_VIM_HISTORY_ON
         if (event->m_keyType == XTuiKey_ArrowUp) {
@@ -3017,7 +3018,7 @@ static bool VXTuiVim_keyPress(XTuiWidget* base, const XTuiKeyEvent* event)
 #endif
             size_t n = XStrlen(event->m_utf8);
             if (changed && vim->m_insertLen + (int)n < (int)sizeof(vim->m_insertBuf)) {
-                memcpy(vim->m_insertBuf + vim->m_insertLen, event->m_utf8, n);
+                XMemcpy(vim->m_insertBuf + vim->m_insertLen, event->m_utf8, n);
                 vim->m_insertLen += (int)n;
                 vim->m_insertBuf[vim->m_insertLen] = '\0';
             }
@@ -3528,21 +3529,21 @@ static void VXTuiVim_copy(XTuiVim* dest, const XTuiVim* src)
     dest->m_replaceMode = src->m_replaceMode;
     dest->m_commandMode = src->m_commandMode;
     dest->m_modified = src->m_modified;
-    memcpy(dest->m_command, src->m_command, sizeof(dest->m_command));
+    XMemcpy(dest->m_command, src->m_command, sizeof(dest->m_command));
     dest->m_commandLen = src->m_commandLen;
 #if XTUI_VIM_SEARCH_ON
     dest->m_searchMode = src->m_searchMode;
     dest->m_searchBackward = src->m_searchBackward;
     dest->m_searchHighlight = src->m_searchHighlight;
-    memcpy(dest->m_search, src->m_search, sizeof(dest->m_search));
-    memcpy(dest->m_lastSearch, src->m_lastSearch, sizeof(dest->m_lastSearch));
+    XMemcpy(dest->m_search, src->m_search, sizeof(dest->m_search));
+    XMemcpy(dest->m_lastSearch, src->m_lastSearch, sizeof(dest->m_lastSearch));
     dest->m_searchLen = src->m_searchLen;
     dest->m_lastSearchLen = src->m_lastSearchLen;
 #endif
-    memcpy(dest->m_insertBuf, src->m_insertBuf, sizeof(dest->m_insertBuf));
+    XMemcpy(dest->m_insertBuf, src->m_insertBuf, sizeof(dest->m_insertBuf));
     dest->m_insertLen = src->m_insertLen;
     dest->m_insertCursor = src->m_insertCursor;
-    memcpy(dest->m_status, src->m_status, sizeof(dest->m_status));
+    XMemcpy(dest->m_status, src->m_status, sizeof(dest->m_status));
 #if XTUI_VIM_YANK_PASTE_ON
     dest->m_regCount = src->m_regCount;
     dest->m_regLineWise = src->m_regLineWise;
@@ -3561,9 +3562,9 @@ static void VXTuiVim_copy(XTuiVim* dest, const XTuiVim* src)
     dest->m_substituteColumn = src->m_substituteColumn;
     dest->m_substituteEndColumn = src->m_substituteEndColumn;
     dest->m_substituteNextColumn = src->m_substituteNextColumn;
-    memcpy(dest->m_substitutePattern, src->m_substitutePattern,
+    XMemcpy(dest->m_substitutePattern, src->m_substitutePattern,
            sizeof(dest->m_substitutePattern));
-    memcpy(dest->m_substituteReplacement, src->m_substituteReplacement,
+    XMemcpy(dest->m_substituteReplacement, src->m_substituteReplacement,
            sizeof(dest->m_substituteReplacement));
 #endif
 #if XTUI_VIM_REGISTER_ON
@@ -3591,7 +3592,7 @@ static void VXTuiVim_copy(XTuiVim* dest, const XTuiVim* src)
     dest->m_wantWriteAll = src->m_wantWriteAll;
     dest->m_wantQuitAll = src->m_wantQuitAll;
     dest->m_wantBufferClose = src->m_wantBufferClose;
-    memcpy(dest->m_actionPath, src->m_actionPath, sizeof(dest->m_actionPath));
+    XMemcpy(dest->m_actionPath, src->m_actionPath, sizeof(dest->m_actionPath));
 #endif
     dest->m_pendingOperator = src->m_pendingOperator;
     dest->m_pendingNormal = src->m_pendingNormal;
@@ -3613,9 +3614,9 @@ static void VXTuiVim_copy(XTuiVim* dest, const XTuiVim* src)
     dest->m_findChar = src->m_findChar;
     dest->m_findBackward = src->m_findBackward;
     dest->m_findTill = src->m_findTill;
-    memcpy(dest->m_lastRepeat, src->m_lastRepeat, sizeof(dest->m_lastRepeat));
+    XMemcpy(dest->m_lastRepeat, src->m_lastRepeat, sizeof(dest->m_lastRepeat));
     dest->m_lastRepeatLen = src->m_lastRepeatLen;
-    memcpy(dest->m_insertRepeatPrefix, src->m_insertRepeatPrefix,
+    XMemcpy(dest->m_insertRepeatPrefix, src->m_insertRepeatPrefix,
            sizeof(dest->m_insertRepeatPrefix));
 #endif
     dest->m_showLineNumbers = src->m_showLineNumbers;
@@ -3705,21 +3706,21 @@ static void VXTuiVim_move(XTuiVim* dest, XTuiVim* src)
     dest->m_replaceMode = src->m_replaceMode;
     dest->m_commandMode = src->m_commandMode;
     dest->m_modified = src->m_modified;
-    memcpy(dest->m_command, src->m_command, sizeof(dest->m_command));
+    XMemcpy(dest->m_command, src->m_command, sizeof(dest->m_command));
     dest->m_commandLen = src->m_commandLen;
 #if XTUI_VIM_SEARCH_ON
     dest->m_searchMode = src->m_searchMode;
     dest->m_searchBackward = src->m_searchBackward;
     dest->m_searchHighlight = src->m_searchHighlight;
-    memcpy(dest->m_search, src->m_search, sizeof(dest->m_search));
-    memcpy(dest->m_lastSearch, src->m_lastSearch, sizeof(dest->m_lastSearch));
+    XMemcpy(dest->m_search, src->m_search, sizeof(dest->m_search));
+    XMemcpy(dest->m_lastSearch, src->m_lastSearch, sizeof(dest->m_lastSearch));
     dest->m_searchLen = src->m_searchLen;
     dest->m_lastSearchLen = src->m_lastSearchLen;
 #endif
-    memcpy(dest->m_insertBuf, src->m_insertBuf, sizeof(dest->m_insertBuf));
+    XMemcpy(dest->m_insertBuf, src->m_insertBuf, sizeof(dest->m_insertBuf));
     dest->m_insertLen = src->m_insertLen;
     dest->m_insertCursor = src->m_insertCursor;
-    memcpy(dest->m_status, src->m_status, sizeof(dest->m_status));
+    XMemcpy(dest->m_status, src->m_status, sizeof(dest->m_status));
     dest->m_wantSave = src->m_wantSave;
     dest->m_wantQuit = src->m_wantQuit;
     dest->m_wantSaveQuit = src->m_wantSaveQuit;
@@ -3735,7 +3736,7 @@ static void VXTuiVim_move(XTuiVim* dest, XTuiVim* src)
     dest->m_wantWriteAll = src->m_wantWriteAll;
     dest->m_wantQuitAll = src->m_wantQuitAll;
     dest->m_wantBufferClose = src->m_wantBufferClose;
-    memcpy(dest->m_actionPath, src->m_actionPath, sizeof(dest->m_actionPath));
+    XMemcpy(dest->m_actionPath, src->m_actionPath, sizeof(dest->m_actionPath));
 #endif
     dest->m_pendingOperator = src->m_pendingOperator;
     dest->m_pendingNormal = src->m_pendingNormal;
@@ -3752,9 +3753,9 @@ static void VXTuiVim_move(XTuiVim* dest, XTuiVim* src)
     dest->m_substituteColumn = src->m_substituteColumn;
     dest->m_substituteEndColumn = src->m_substituteEndColumn;
     dest->m_substituteNextColumn = src->m_substituteNextColumn;
-    memcpy(dest->m_substitutePattern, src->m_substitutePattern,
+    XMemcpy(dest->m_substitutePattern, src->m_substitutePattern,
            sizeof(dest->m_substitutePattern));
-    memcpy(dest->m_substituteReplacement, src->m_substituteReplacement,
+    XMemcpy(dest->m_substituteReplacement, src->m_substituteReplacement,
            sizeof(dest->m_substituteReplacement));
 #endif
 #if XTUI_VIM_VISUAL_ON
@@ -3772,9 +3773,9 @@ static void VXTuiVim_move(XTuiVim* dest, XTuiVim* src)
     dest->m_findChar = src->m_findChar;
     dest->m_findBackward = src->m_findBackward;
     dest->m_findTill = src->m_findTill;
-    memcpy(dest->m_lastRepeat, src->m_lastRepeat, sizeof(dest->m_lastRepeat));
+    XMemcpy(dest->m_lastRepeat, src->m_lastRepeat, sizeof(dest->m_lastRepeat));
     dest->m_lastRepeatLen = src->m_lastRepeatLen;
-    memcpy(dest->m_insertRepeatPrefix, src->m_insertRepeatPrefix,
+    XMemcpy(dest->m_insertRepeatPrefix, src->m_insertRepeatPrefix,
            sizeof(dest->m_insertRepeatPrefix));
 #endif
     dest->m_showLineNumbers = src->m_showLineNumbers;
@@ -3800,10 +3801,10 @@ XVtable* XTuiVim_class_init(void)
 void XTuiVim_init(XTuiVim* vim)
 {
     if (!vim) return;
-    memset(((XClass*)vim) + 1, 0, sizeof(XTuiVim) - sizeof(XClass));
+    XMemset(((XClass*)vim) + 1, 0, sizeof(XTuiVim) - sizeof(XClass));
     XTuiWidget_init((XTuiWidget*)vim); XClassGetVtable(vim) = XTuiVim_class_init();
     vim->m_lineCount = 1; vim->m_linesCapacity = 4; vim->m_lines = (char**)XMalloc_System(4u * sizeof(char*));
-    if (vim->m_lines) { memset(vim->m_lines, 0, 4u * sizeof(char*)); vim->m_lines[0] = (char*)XMalloc_System(1u); if (vim->m_lines[0]) vim->m_lines[0][0] = '\0'; }
+    if (vim->m_lines) { XMemset(vim->m_lines, 0, 4u * sizeof(char*)); vim->m_lines[0] = (char*)XMalloc_System(1u); if (vim->m_lines[0]) vim->m_lines[0][0] = '\0'; }
     vim->m_showLineNumbers = true;
 #if XTUI_VIM_SEARCH_ON
     vim->m_searchHighlight = true;

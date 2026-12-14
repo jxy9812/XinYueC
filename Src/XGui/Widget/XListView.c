@@ -1307,6 +1307,15 @@ static void xlv_ensureLayout(XListView* self)
  *  @details 槽位高（max(行高, 网格高)）是**下限**（同 XTreeView 的
  *           wordWrap 测高口径，XTreeView.c:687-712）：委托测高小于下限时
  *           仍按下限绘制（像素不缩小）。
+ *  @note 有界差异（[LISTWRAP 2026-12-10] 登记）：Qt 缺省链的条目高随
+ *           wordWrap 经委托 sizeHint 扩到整段换行高
+ *           （qcommonstyle.cpp:970-1024 viewItemSize）；本库缺省委托
+ *           不覆写 SizeHint（xlv_delegateOverridesSizeHint 门）⇒ 行高
+ *           不随 wrap 扩、保持槽位下限。溢出呈现由
+ *           `XItemDelegate_drawText` 换行分支按 rect.height 截行 +
+ *           末可见行省略号兑现（`QListView::wordWrap` 文档
+ *           qlistview.cpp:1671-1684 "print ellipsis for text that
+ *           cannot be shown"；「行高不扩」为登记的有界差异）。
  */
 static int xlv_rowHeightAt(XListView* self, int row)
 {
@@ -2843,16 +2852,37 @@ static void VXListView_dropEvent(XWidget* self, XEvent* event)
  *   （:2958-2963）→ stopAutoScroll + draggedItems.clear + emitIndexesMoved
  *   （:2966-2968）→ accept + 内容包围盒收缩/滚动更新（:2970-2973）。
  * - QIconModeViewBase::moveItem（:3338-3356）：只改 topLeft、尺寸不变、
- *   contentsSize 取新旧包围盒、moved 位集置位（BSP 树维护不在本子集）。
- * - QIconModeViewBase::intersectingSet / BSP 树（:3263-3336）：**本子集不
- *   接**（登记 leftover）；放置冲突只做「矩形相交」的可验证判定：
+ *   contentsSize 取新旧包围盒、moved 位集置位（BSP 树维护不在本子集，
+ *   由线性候选集/矩形表替代）。
+ * - QIconModeViewBase::intersectingSet / BSP 树（:3263-3336）：
+ *   **[B3 2026-12-12] 落点候选已接（线性等价实现）**——Snap 的
+ *   `QRect(snapToGrid(pos+offset), gridSize())` 候选矩形与 Free 的 1×1
+ *   indexAt 候选都经 xlv_iconIntersectingRows 的 m_itemRects 行序扫描
+ *   构造候选集（addLeaf 的矩形求交 :3329 + visited 去重 :3333 语义）；
+ *   **完整 QBspTree 未移植**：多条目同时相交时本库取「行号最大」为
+ *   `.last()`，Qt 末位取决于 BSP 空间遍历序 ⇒ 登记有界差异，不宣称
+ *   完全对齐（详见 helper 头）。放置冲突仍保留本子集的可验证门：
  *   目标矩形与已摆位且非选中行相交即拒绝放置（保守 fail-closed，避免
  *   叠压跨行）。Qt 本尊在 filterDropEvent 的 acceptDrops 分支允许落在
  *   DropEnabled 行上（:2940-2944）；本库取有界子集，交集即拒。
+ * - [B8④ 2026-12-08] filterDropEvent 末段的 contentsSize 收缩分支
+ *   （:2966-2973，SP-09b 残余⑤）已接：落位并集增长而任一维未增长 ⇒
+ *   矩形表全表扫真实包围盒收口 + 滚动范围同拍（见 xlv_iconDropReposition
+ *   落位段）。
+ * - [B8B 2026-12-10] dragMove 三分判已收口（旧台账记 :2993-2999 是
+ *   **错误行号**：本机源码现场 grep 实读，QListView::dragMoveEvent 在
+ *   qlistview.cpp:862-871，接受三分判在 QIconModeViewBase::
+ *   filterDragMoveEvent 的 :3013-3018「自身选中 / DropEnabled / 空区」
+ *   三枝）——实现与两处有意差异见 VXListView_dragMoveEvent 函数头。
+ * - [B3 2026-12-12] 拖放 delta 与位表/选区：delta 取 DROP 位置减按下
+ *   位置（Snap 先逐轴 snapToGrid，:2947-2948），逐选中行
+ *   `topLeft+delta` 走 setPositionForIndex / moveItem；moved 位（含
+ *   delta=0 的原地放置，Qt :3353-3355）与选区均保持（几何搬移不改模型
+ *   行序）。
  *
- * 有界口径（任务书①）：只做矩形冲突 + 放置后落位；拖动过程中条目**不**
- * 逐帧跟随绘制（filterDragMoveEvent 的可验证子集 = 记录起止点 + 落点
- * 可放判定，不画拖动残影）。
+ * 有界口径：矩形冲突 + 放置后落位 + Snap 线性候选集；拖动过程中条目
+ * **不**逐帧跟随绘制（filterDragMoveEvent 的可验证子集 = 记录起止点 +
+ * 落点可放候选判定，不画拖动残影）。完整 BSP 树与拖动残影为登记缺口。
  */
 
 /** @brief 判定拖动事件是否命中图标模式摆位链路（裸视图 + IconMode + Free/Snap）。 */
@@ -2917,30 +2947,166 @@ static XPoint xlv_iconDraggedDelta(const XListView* lv)
     return d;
 }
 
+/** @brief 矩形相交判定（候选集与放置冲突门共用的矩形求交，
+ *         Qt 口径见 QRect::intersects；对标 QIconModeViewBase::addLeaf
+ *         的 `vi->rect().intersects(area)`，qlistview.cpp:3329）。 */
+static bool xlv_iconRectIntersects(XRect a, XRect b)
+{
+    if (a.width <= 0 || a.height <= 0 || b.width <= 0 || b.height <= 0)
+        return false;
+    return !(a.x + a.width <= b.x || b.x + b.width <= a.x ||
+             a.y + a.height <= b.y || b.y + b.height <= a.y);
+}
+
+/** @brief 图标模式落点候选集（对标 QIconModeViewBase::intersectingSet，
+ *         qlistview.cpp:3263-3272 + addLeaf :3318-3336）。
+ *  @details Qt 本尊用 QBspTree（qbsptree_p.h）递归收集与 area 相交的叶子
+ *          条目；本库**未移植 BSP 树**，改以 m_itemRects（内容坐标逐行
+ *          矩形表）**线性扫描**构造等价候选集：
+ *          - 行序升序扫描，跳过隐藏行/无效矩形（隐藏行零占位，与
+ *            addLeaf 的 `vi->isValid()` 门同义）；
+ *          - 每条目只出现一次（BSP 的 `vi->visited != visited` 去重语义，
+ *            :3329-3334）；
+ *          - `outLast` 取扫描末位，供调用方对位 Qt 的
+ *            `intersectVector.last()`（:3008）。
+ *          **有界差异（不得宣称完全对齐）**：QBspTree 的叶子/子树遍历
+ *          顺序与行序无必然关系，多个条目同时与 area 相交时本库末位 =
+ *          **行号最大者**，Qt 末位取决于 BSP 空间分割后的遍历序，理论上
+ *          可选到不同条目；单条目相交（拖放落点最常见情形）两者一致。
+ *          完整 BSP 需树构建/分裂/维护（doDynamicLayout 每次布局重建，
+ *          :3248-3256），本子集按任务书允许的「线性等价候选集」实现。
+ *  @param lv   视图（必须已进入图标拖放链；内部会确保布局就位）。
+ *  @param x/y  候选矩形左上（**内容坐标**）。
+ *  @param w/h  候选矩形宽高（Snap 取 gridSize；<=0 视为无候选）。
+ *  @param outRows 候选行号输出（可 NULL 只取末位/计数；按 cap 截断写入）。
+ *  @param cap  outRows 容量。
+ *  @param outLast 末位候选行输出（可 NULL；无候选写 -1）。
+ *  @return 相交条目数（>0 即 Qt 的 `intersectVector.size()`）。
+ */
+static int xlv_iconIntersectingRows(XListView* lv, int x, int y, int w, int h,
+                                    int* outRows, int cap, int* outLast)
+{
+    XRect area;
+    int rows;
+    int row;
+    int count = 0;
+    if (outLast) *outLast = -1;
+    if (!lv || w <= 0 || h <= 0) return 0;
+    xlv_ensureLayout(lv);
+    rows = xlv_modelRows(lv);
+    if (rows <= 0 || !lv->m_itemRects || lv->m_itemRectCount < rows)
+        return 0;
+    XRect_init(&area, x, y, w, h);
+    for (row = 0; row < rows; ++row) {
+        const XRect* rc = &lv->m_itemRects[row];
+        if (rc->width <= 0 || rc->height <= 0) continue;
+        if (!xlv_iconRectIntersects(area, *rc)) continue;
+        if (outRows && count < cap) outRows[count] = row;
+        if (outLast) *outLast = row;
+        ++count;
+    }
+    return count;
+}
+
 /** @brief 拖动移动（对标 QListView::dragMoveEvent → filterDragMoveEvent）。
  *  @details **基类先行**（复审③修正：基类 dragMove 承载 dropAction 解析、
  *           指示线维护与边缘自动滚动 shouldAutoScroll→startAutoScroll，
  *           XAbstractItemView.c:6441-6443——原实现短路基类属未登记回归），
- *           随后图标摆位链只做两件事：记录会话坐标 + 强制放行。
+ *           随后图标摆位链做两件事：记录会话坐标 + 按 Qt 三分判决定
+ *           accept/ignore。
  *           起点播种在 mousePress（复审②修正：起点恒随本次按下刷新）；
  *           此处仅对「无按下会话」（合成/程序化拖动）以首个 dragMove 点
- *           播种。**不改任何矩形**（任务书锁「拖动经过已摆位项时矩形
- *           不变」）。Qt 的「默认 ignore 再按落点判 accept」在本子集简化
- *           为：内部拖源的图标摆位链一律接受（intersectingSet/BSP 树落点
- *           判定不做，登记 leftover）。不接残影绘制。 */
+ *           播种。**不改任何条目矩形**（任务书锁「拖动经过已摆位项时
+ *           矩形不变」）。不接残影绘制。
+ *
+ *           **[B8B 2026-12-10] dragMove 落点三分判**（收口台账 B8/SP-09
+ *           leftover「三分判并作一枝」）。本机 Qt 6.8.3 源码取证
+ *           （/home/xinyue/Qt-src/6.8.3/Src/qtbase/src/widgets/itemviews/
+ *           qlistview.cpp，行号为现场 grep/sed -n 实读）：
+ *           - QListView::dragMoveEvent（:862-871）：先交
+ *             `d->commonListView->filterDragMoveEvent(e)`，返回 false 才
+ *             回落基链（IconMode ⇒ QAbstractItemView::dragMoveEvent）。
+ *           - QIconModeViewBase::filterDragMoveEvent（:2983-3024）：
+ *             :2990-2994 `if (e->source() != qq || !dd->canDrop(e)) {
+ *             e->setAccepted(wasAccepted); return false; }` ⇒ 外部源/
+ *             不可落不接管；:3000 `draggedItemsPos = e->position()` 在
+ *             接受判定**之前**无条件更新；:3013-3018 接受三分判原文——
+ *             `if (draggedItems.contains(index)) e->accept(); // allow
+ *             changing item position` / `else if (dd->model->flags(index)
+ *             & Qt::ItemIsDropEnabled) e->accept();` / `else if
+ *             (!index.isValid()) e->accept(); // allow dropping in empty
+ *             areas`，其余（有效条目、非自身选中、无 DropEnabled）保持
+ *             ignore。
+ *           - **[B3 2026-12-12] 落点候选集已接**：Free 走
+ *             QListView::indexAt（qlistview.cpp:1104-1113：1×1 矩形调
+ *             intersectingSet 再 visualRect.contains；本库 xlv_indexAt
+ *             :1554-1611 已按矩形表线性扫描并取末位相交行，行为等价）。
+ *             Snap 按 :3005-3008 构造
+ *             `QRect(snapToGrid(pos + offset), gridSize())` 调
+ *             intersectingSet 并取 `.last()`；本库以
+ *             xlv_iconIntersectingRows 的**线性等价候选集**实现（完整
+ *             QBspTree 未移植：多条目同时相交时本库末位 = 行号最大者，
+ *             Qt 末位取决于 BSP 遍历序 ⇒ 登记有界差异，见 helper 头）。
+ *           三枝落地（与 Qt 的两处有意差异见登记）：
+ *           - ① 内部源 + item 命中 ⇒ accept，指示线维持基类先行置位
+ *             （Qt 图标链 :3013-3016 自身选中/DropEnabled 才 accept——
+ *             本枝放宽为「命中即收」，因 SP-09b 锁①「拖动经过已摆位行
+ *             应接受」的落点行既非选中又无 DropEnabled，收得更紧即回退
+ *             B8 已落地口径；差异登记）。
+ *           - ② 内部源 + 空区（Free 的 indexAt 不命中 / Snap 网格候选
+ *             为空）⇒ 清指示线 + ignore。
+ *             基链口径 qabstractitemview.cpp:2110-2115（sed -n 实读）：
+ *             `d->dropIndicatorRect = QRect(); … if
+ *             (d->isIndexDropEnabled(rootIndex())) acceptProposedAction();
+ *             // allow dropping in empty areas`——root 不可落即空区不
+ *             accept；本框架 xaiv_isIndexDropEnabled 对 row<0 恒 false
+ *             （XAbstractItemView.c），与 Qt 缺省模型
+ *             QAbstractItemModel::flags(无效索引) 返回空位集一致
+ *             （qabstractitemmodel.cpp:2457-2462 `if (!d->indexValid)
+ *             return { };`）。**差异登记**：Qt 图标链 :3017-3018 空区
+ *             显式 accept（"allow dropping in empty areas"），本枝按
+ *             任务书锁定②从紧不 accept——生产后果：posix 平台以
+ *             DRAG_MOVE 接受态回 XdndStatus（
+ *             XPlatformNativeWindow_posix.c:4706-4710），空区悬停期间
+ *             XDND 源看到「不可落」。
+ *           - ③ 外部源 ⇒ 图标链不接管（Qt :2990-2994 restore+return
+ *             false 的本框架对应），接受态维持基类判定；唯
+ *             InternalMove 下 Qt 基链在 qabstractitemview.cpp:2062-2065
+ *             `if (dragDropMode() == InternalMove && (event->source() !=
+ *             this || …)) return;`（sed -n 实读）按源早退，而本框架
+ *             基链读不到 source（§B6 差异登记①：平台恒填接收窗口），
+ *             该闸在本枝落地：外部源 × InternalMove ⇒ 显式 ignore +
+ *             清指示线（Qt bare return 在本框架按既有口径显式 ignore，
+ *             见 XAbstractItemView.c dragEnterEvent 注）。 */
 static void VXListView_dragMoveEvent(XWidget* self, XEvent* event)
 {
     XListView* lv = (XListView*)self;
     XDropEvent* drop = (XDropEvent*)event;
     XPoint p;
+    int hitRow = -1;
+    int hitCol = -1;
     if (!lv || !drop) return;
     /* 基类先行：指示线/动作解析/自动滚动保持既有行为（复审③）。 */
     XClass_Parent(XAbstractItemView, EXWidget_DragMoveEvent,
                   void (*)(XWidget*, XEvent*))(self, event);
     if (!xlv_iconDragActive(lv)) return;
-    /* [复审①修正] 非内部拖源不记录会话坐标（外部拖源悬停不再埋残留
-     * 起点；事件接受态维持基类判定，不覆盖）。 */
-    if (!xlv_iconDropInternalSource(lv, drop)) return;
+    /* ③ 外部源（B8B）：不记录会话坐标（[复审①修正] 保留）；接受态
+     * 维持基类判定（Qt :2990-2994 的 return false ⇒ 基链闸裁决）。
+     * InternalMove 是例外：Qt 基链按 source 早退（:2062-2065），本框架
+     * 基链无 source ⇒ 闸在此收口——基类可能已按 Above/Below 插入接受
+     * （InsertRow 在平铺模型上合法），必须翻回 ignore 才与 Qt 净结果
+     * 一致。 */
+    if (!xlv_iconDropInternalSource(lv, drop)) {
+        if (XAbstractItemView_dragDropMode(&lv->m_base) ==
+            (int)XAbstractItemViewDragDropMode_InternalMove) {
+            lv->m_base.m_hasDropRect = 0;
+            lv->m_base.m_dropIndicatorPosition =
+                (uint8_t)XAbstractItemViewDropIndicatorPosition_OnViewport;
+            XEvent_ignore(event);
+            XWidget_update((XWidget*)self);
+        }
+        return;
+    }
     p = xlv_iconDropContentPos(lv, drop);
     if (!lv->m_dragPosValid) {
         /* 无按下会话（mousePress 未播种，合成/程序化拖动）⇒ 首个
@@ -2951,20 +3117,47 @@ static void VXListView_dragMoveEvent(XWidget* self, XEvent* event)
     }
     lv->m_dragCurX = p.x;
     lv->m_dragCurY = p.y;
-    /* 图标摆位链强制放行以允许放置（Qt :2993-2999 的自身源/空区/
-     * DropEnabled 接受三枝，本子集并作一枝）。 */
+    /* 会话坐标先记、接受判定后做（Qt :3000 draggedItemsPos 在三分判
+     * 之前无条件更新，空区悬停仍是活动会话）。
+     * [B3 2026-12-12] 落点候选按 movement 分派（Qt :3005-3011）：
+     * - Snap：候选矩形 = snapToGrid(内容坐标) + gridSize()，交
+     *   intersectingSet、取末位（:3005-3008）。本库线性候选集见
+     *   xlv_iconIntersectingRows；网格维 <=0（Qt 在 QRect 无效时无候选）
+     *   按 1 像素安全钳位——登记差异，避免把「网格未设」误判成落点全拒。
+     * - Free：indexAt（:3010），其内部即 1×1 候选集 + contains。 */
+    if (lv->m_movement == XListViewMovement_Snap) {
+        XPoint snapped = XListView_snapToGrid(lv, p.x, p.y);
+        int gw = lv->m_gridWidth > 0 ? lv->m_gridWidth : 1;
+        int gh = lv->m_gridHeight > 0 ? lv->m_gridHeight : 1;
+        if (xlv_iconIntersectingRows(lv, snapped.x, snapped.y, gw, gh,
+                                     NULL, 0, &hitRow) > 0) {
+            hitCol = lv->m_modelColumn;
+        } else {
+            hitRow = -1;
+            hitCol = -1;
+        }
+    } else if (!XAbstractItemView_indexAt_base(
+                   &lv->m_base, XDropEvent_position(drop).x,
+                   XDropEvent_position(drop).y, &hitRow, &hitCol)) {
+        hitRow = -1;
+        hitCol = -1;
+    }
+    if (hitRow < 0 || hitCol < 0) {
+        /* ② 空区（B8B）：无条目命中 ⇒ 清指示线 + 不 accept（基类先行
+         * 已按 OnViewport 判过一次，此处把图标摆位链旧有的强制放行
+         * 收回；指示线归一 OnViewport 与基类同口径）。 */
+        lv->m_base.m_hasDropRect = 0;
+        lv->m_base.m_dropIndicatorPosition =
+            (uint8_t)XAbstractItemViewDropIndicatorPosition_OnViewport;
+        XEvent_ignore(event);
+        XWidget_update((XWidget*)self);
+        return;
+    }
+    /* ① 自身源 · item 命中（B8B）：接受并保留基类先行置位的指示线
+     * （Qt :3013-3016 自身选中/DropEnabled ⇒ accept；本子集放宽为
+     * 「命中即收」，差异见函数头登记）。 */
     XEvent_accept(event);
     XWidget_update((XWidget*)self);
-}
-
-/** @brief 矩形相交判定（本子集的冲突门；对标 intersectingSet 的矩形求交，
- *        qlistview.cpp:3263-3336 的可验证最小部分）。 */
-static bool xlv_iconRectIntersects(XRect a, XRect b)
-{
-    if (a.width <= 0 || a.height <= 0 || b.width <= 0 || b.height <= 0)
-        return false;
-    return !(a.x + a.width <= b.x || b.x + b.width <= a.x ||
-             a.y + a.height <= b.y || b.y + b.height <= a.y);
 }
 
 /** @brief 放置落位（对标 QIconModeViewBase::filterDropEvent :2932-2974）。
@@ -2978,6 +3171,8 @@ static bool xlv_iconDropReposition(XListView* lv, XDropEvent* drop)
     int* colsMoved = NULL;
     int nMoved = 0;
     int i;
+    int contentsW;   /* 落位前内容尺寸快照（Qt :2937 contents）。 */
+    int contentsH;
     bool conflict = false;
     bool anyPlaced = false;
     if (!xlv_iconDragActive(lv) || !drop) return false;
@@ -3071,7 +3266,14 @@ static bool xlv_iconDropReposition(XListView* lv, XDropEvent* drop)
     /* ② 落位：逐行走公开 API `XListView_setPositionForIndex`（任务书点名的
      *    调用链；其内部 = Qt moveItem :3338-3356：只改 topLeft、尺寸不变、
      *    moved 位置位、内容包围盒扩张 + 滚动范围跟随）。不维护 BSP 树
-     *    （登记 leftover）。 */
+     *    （线性候选集替代，登记有界差异）。落位前快照内容尺寸（Qt :2937
+     *    `const QSize contents = contentsSize;`）。
+     *    **选区/当前索引不重排**：Qt filterDropEvent 只 moveItem 几何，
+     *    模型行序不变 ⇒ selectedIndexes 捕获的同一批行落位后仍选中
+     *    （:2949-2961）。本库同口径：rowsMoved 来自放置前选区，落位仅写
+     *    矩阵表/moved 位，不触碰 selectionModel。 */
+    contentsW = lv->m_contentWidth;
+    contentsH = lv->m_contentHeight;
     for (i = 0; i < nMoved; ++i) {
         int r = rowsMoved[i];
         int destX;
@@ -3087,6 +3289,35 @@ static bool xlv_iconDropReposition(XListView* lv, XDropEvent* drop)
     if (anyPlaced) {
         /* emitIndexesMoved（Qt :2968）：载荷为本次实际移动的行号。 */
         XListView_indexesMoved_signal(lv, rowsMoved, nMoved);
+        /* [B8④] contentsSize 收缩分支（Qt :2966-2973，台账 SP-09b 残余⑤
+         * 「落位后只扩张」收口）：setPositionForIndex 的包围盒只有并集
+         * **扩张**（XListView.c:4012-4015，Qt moveItem :3350 同款），条目
+         * 搬向原点时旧位置的外延仍滞留在并集里——Qt 的外层判定
+         * `contentsSize != contents`（本轮并集有增长）+ 内层判定
+         * 「任一维未增长」⇒ updateContentsSize()（:3403-3409 全表扫真实
+         * 包围盒，允许收缩）+ viewUpdateGeometries()（:2971）。本库逐条
+         * 对位：矩形表全表扫真实包围盒（跳过隐藏行零占位矩形，与布局
+         * 引擎 boundW/boundH 同式），滚动范围同拍收口。 */
+        if (lv->m_contentWidth != contentsW || lv->m_contentHeight != contentsH) {
+            if (lv->m_contentWidth <= contentsW ||
+                lv->m_contentHeight <= contentsH) {
+                int boundW = 0;
+                int boundH = 0;
+                for (i = 0; i < rows; ++i) {
+                    const XRect* rc = &lv->m_itemRects[i];
+                    if (rc->width <= 0 || rc->height <= 0) continue;
+                    if (rc->x + rc->width > boundW) boundW = rc->x + rc->width;
+                    if (rc->y + rc->height > boundH) boundH = rc->y + rc->height;
+                }
+                lv->m_contentWidth = boundW;
+                lv->m_contentHeight = boundH;
+            }
+            xlv_updateScrollRanges(lv,
+                                   lv->m_contentHeight > 0 ? lv->m_contentHeight : 0,
+                                   lv->m_contentWidth > 0 ? lv->m_contentWidth : 0,
+                                   XWidget_width((const XWidget*)lv),
+                                   XWidget_height((const XWidget*)lv));
+        }
         XWidget_update((XWidget*)lv);
     }
     XFree_System(rowsMoved);
@@ -3997,7 +4228,16 @@ void XListView_setPositionForIndex(XListView* self, int x, int y, int row)
         self->m_itemRects[row].height <= 0)
         return;
     old = self->m_itemRects[row];
-    if (old.x == x && old.y == y) return;  /* 幂等（Qt 仍会 update，几何不变） */
+    if (old.x == x && old.y == y) {
+        /* [B3 2026-12-12] 原地摆位（拖放 delta=0）仍须置 moved 位：Qt
+         * moveItem 无条件 `moved.setBit(index, true)`（qlistview.cpp:
+         * 3353-3355），几何不变但该行自此跳过流槽位重排（:3202）。
+         * 旧「同坐标直接 return」会吞掉 delta=0 放置的 moved 位 ⇒ 下一次
+         * 布局把该行弹回流槽位，与 Qt 不符。 */
+        if (xlv_itemMovedEnsure(self, rows)) self->m_itemMoved[row] = true;
+        XWidget_update((XWidget*)self);   /* Qt :2874/:2876 新旧位 update */
+        return;
+    }
     /* moveItem（qlistview.cpp:3341-3355）：只改 topLeft、尺寸不变；
      * contentsSize = 新旧包围盒并集（:3350）。本库矩形表即几何事实源，
      * 直接改该行矩形，moved 位置位，并令内容尺寸按包围盒扩张

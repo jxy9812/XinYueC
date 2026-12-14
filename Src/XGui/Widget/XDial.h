@@ -78,12 +78,15 @@ bool XDial_wrapping(const XDial* self);
 /** @brief 设置环绕。 */
 void XDial_setWrapping(XDial* self, bool on);
 /**
- * @brief 查询刻度间隔（对标 QDial::notchSize qdial.cpp:346-363）。
- * @details 量纲为**范围单位**（Qt 同），恒为 singleStep 的非零倍数，
- *          由样式层按 tickInterval 消费（对标 initStyleOption
- *          qdial.cpp:103 的 option->tickInterval = notchSize()）；
+ * @brief 查询刻度间隔（对标 QDial::notchSize qdial.cpp:346-362）。
+ * @details 量纲为**范围单位**（Qt 同），singleStep>0 时恒为其非零倍数
+ *          （singleStep=0 时按 Qt 公式返回 0，与 qdial.cpp:346-362 的
+ *          `singleStep * l` 末步一致），由样式层按 tickInterval 消费
+ *          （对标 initStyleOption qdial.cpp:103 的
+ *          option->tickInterval = notchSize()）；
  *          非 0 起点量程下不等于最大值。绘制端刻度数由
- *          (maximum + ns - 1 - minimum) / ns 得到。
+ *          (maximum + ns - 1 - minimum) / ns 得到（ns=0 时不画刻度，
+ *          对标 QStyleHelper::calcLines qstylehelper.cpp:204-207）。
  */
 int XDial_notchSize(const XDial* self);
 

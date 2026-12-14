@@ -4565,9 +4565,9 @@ static int hsfAppAuthLookup(void* userData, const char* user,
         return XLinkSessionAuthLookup_Locked;
     if (!XLinkUserStore_hasPassword(r))
         return XLinkSessionAuthLookup_BadUser;
-    memcpy(saltOut, r->m_salt, XLINK_AUTH_SALT_BYTES);
+    XMemcpy(saltOut, r->m_salt, XLINK_AUTH_SALT_BYTES);
     *iterationsOut = r->m_iterations;
-    memcpy(hashOut, r->m_hash, XLINK_AUTH_NONCE_BYTES);
+    XMemcpy(hashOut, r->m_hash, XLINK_AUTH_NONCE_BYTES);
     *roleOut = r->m_role;
     return XLinkSessionAuthLookup_Ok;
 }
@@ -5536,7 +5536,7 @@ static void hsfAppPushAutoAlarms(XLinkServer* self, uint64_t now)
     while (true) {
         /* [栈上局部结构体交给框架：先 memset]（AGENTS 铁律；/RTC1 下读
          * 未初始化局部量会冻住进程——出队失败路径不读，防患于未然）。 */
-        memset(&alarm, 0, sizeof(alarm));
+        XMemset(&alarm, 0, sizeof(alarm));
         if (!XAutoController_takeAlarm(ctl, &alarm)) break;
         XByteArray* bytes = XAutoControlCodec_alarmToBson(&alarm);
         if (bytes) {
@@ -5798,7 +5798,7 @@ static void hsfAppTickHistory(void)
         }
     }
 
-    memset(&row, 0, sizeof(row));
+    XMemset(&row, 0, sizeof(row));
     row.tsMs = (int64_t)XDateTime_currentSecsSinceEpoch() * 1000LL;
     /* [模式文案与 Python 同口径] 自动档且控制器未就绪="自动·未知"
      * （旧实现只有运行中/停止两态，会把"还不知道"说成"停止"）。 */

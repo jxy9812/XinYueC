@@ -270,8 +270,12 @@ const char* XFontComboBox_currentFamily(const XFontComboBox* self);
  *             收敛到应用缺省族（探针里即列表中的 "思源黑体"，不是首项），
  *             解析失败回退请求族原文，不臆造族名。
  *             `XPlatformFontDatabase_resolveFamily` 是单一事实源。
- *          ② 逐条比对解析族（精确 + 大小写不敏感；QFontInfo 已规范大小写，
- *             探针 setCurrentFont(QFont("dejavu serif")) 选中 "DejaVu Serif"）
+ *          ② 逐条比对解析族（**解析成功档区分大小写**：Qt 的
+ *             `family == fi.family()` / `startsWith` 缺省 CaseSensitive，
+ *             qfontcombobox.cpp:321；大小写归一由 QFontInfo 解析负责，
+ *             探针 setCurrentFont(QFont("dejavu serif")) 选中
+ *             "DejaVu Serif"。平台解析失败的回退档沿用既有大小写不敏感
+ *             形状——Qt 侧 QFontInfo 恒有解析结果，该档无对应物）
  *             及 foundry 子串 `startsWith(family + " [")`（:321-322，形态
  *             "族 [foundry]" 由 qfontdatabase.cpp:478-479 产出）——按 Qt
  *             updateModel 的 offset 逐条覆盖语义，末次命中为准。
@@ -405,10 +409,14 @@ const char* XFontComboBox_sampleTextForFont_2(const XFontComboBox* self,
  * @return 新建样例文本 XString（未设置时为空串对象）；self 为空或参数
  *         非法返回 NULL。
  *
- * @note Qt 在弹层委托里对未登记系统还会回退内置
- *       `QFontDatabase::writingSystemSample(system)`（qfontcombobox.cpp:
- *       260）；本库无内置样本表，未登记即空串（登记差异见实现文件
- *       xfcb_popupRowText 的注记）。
+ * @note Qt 的 getter 同样只回自定义登记（qfontcombobox.cpp:571-575，
+ *       内建回退只发生在弹层委托 :260）；本库弹层组装
+ *       `xfcb_popupRowText` 已落同款回退——内建逐系统样例表
+ *       `xfcb_builtinSystemSamples` 逐值照抄
+ *       `QFontDatabase::writingSystemSample`（qfontdatabase.cpp:2068-2143，
+ *       Any/Symbol=AaBbzZ、Latin=AaÀáZz 等），链序：族级 → 系统级 →
+ *       内建 → 纯族名（系统为 Any 时取 Any 的样例）。本入口未登记即
+ *       空串（查询口径与 Qt getter 一致，不掺内建表）。
  */
 XString* XFontComboBox_sampleTextForSystem(const XFontComboBox* self,
                                            int system);

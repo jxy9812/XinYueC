@@ -15,6 +15,7 @@
  *             取数，页面不写死现场接线（早先每侧一张表 + 页面 FM_SIDE=1）。
  */
 #include "HsfFlowMeterProvider.h"
+#include "XMemory.h"
 
 #include "HsfLinkClient.h"
 
@@ -61,7 +62,7 @@ static const HsfFlowMeterSnapshot* hsfFmSnapshot(void* userData)
     HsfFlowMeterSnapshot* dst;
 
     (void)userData;
-    memset(&s_snap, 0, sizeof(s_snap));
+    XMemset(&s_snap, 0, sizeof(s_snap));
     dst = &s_snap;
     dst->m_flowUnit = 0xFF;      /* Unknown */
     dst->m_totalUnit = 0xFF;

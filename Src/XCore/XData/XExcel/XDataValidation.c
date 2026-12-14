@@ -65,7 +65,7 @@ XDataValidation* XDataValidation_create(void)
 {
     XDataValidation* self = (XDataValidation*)XMalloc_System(sizeof(XDataValidation));
     if (!self) return NULL;
-    memset(self, 0, sizeof(XDataValidation));
+    XMemset(self, 0, sizeof(XDataValidation));
     self->m_validationType = XDataValidation_None;
     self->m_validationOperator = XDataValidation_Between;
     self->m_errorStyle = XDataValidation_Stop;

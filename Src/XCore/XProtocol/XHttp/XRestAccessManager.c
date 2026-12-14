@@ -32,7 +32,7 @@ XVtable* XRestAccessManager_class_init(void)
 void XRestAccessManager_init(XRestAccessManager* self, XNetworkAccessManager* manager)
 {
     if (!self) return;
-    memset(self, 0, sizeof(*self));
+    XMemset(self, 0, sizeof(*self));
     XObject_init((XObject*)self);
     XClassSetVtable(self, XRestAccessManager);
     self->m_manager = manager;

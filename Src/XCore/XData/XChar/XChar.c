@@ -238,7 +238,7 @@ XChar_Category XChar_category(XChar ch)
     uint16_t c = ch;
     if (c <= 0x001F || c == 0x007F || (c >= 0x0080 && c <= 0x009F))
         return XChar_Other_Control;
-    if (c == 0x0020 || c == 0x00A0 || c == 0x3000 ||
+    if (c == 0x0020 || c == 0x00A0 || c == 0x1680 || c == 0x3000 ||
         (c >= 0x2000 && c <= 0x200A) || c == 0x202F || c == 0x205F)
         return XChar_Separator_Space;
     if (c == 0x2028) return XChar_Separator_Line;
@@ -542,7 +542,10 @@ bool XChar_isPrint(XChar ch)
     if (c <= 0x001F || c == 0x007F || (c >= 0x0080 && c <= 0x009F)) return false;
     if (c == 0x00AD) return false;
     if (c == 0x200B || (c >= 0x200C && c <= 0x200F)) return false;
-    if (c >= 0x2028 && c <= 0x202E) return false;
+    /* Qt 6.8 isPrint（qchar.cpp）只排除 Other_Control/Format/Surrogate/
+     * PrivateUse/NotAssigned ⇒ U+2028(Zl)/U+2029(Zp) 可打印，
+     * U+202A~U+202E 才是 Other_Format（不可打印）。 */
+    if (c >= 0x202A && c <= 0x202E) return false;
     if (c >= 0x2060 && c <= 0x2069) return false;
     if (c >= 0xFFF0 && c <= 0xFFF8) return false;
     if (c == 0xFFFE || c == 0xFFFF) return false;
@@ -552,8 +555,14 @@ bool XChar_isPrint(XChar ch)
 bool XChar_isSpace(XChar ch)
 {
     uint16_t c = ch;
+    /* Qt 6.8 QChar::isSpace（qchar.h:554-559 / qchar.cpp:800-807）收
+     * Separator_Space/Line/Paragraph 三类：0x2028(LINE SEPARATOR) 与
+     * 0x2029(PARAGRAPH SEPARATOR) 属后两类，须与 Zs 空白同表判为空白；
+     * U+0085(NEL，Cc) 与 U+1680(OGHAM SPACE MARK，Zs) 同样在 Qt 全集内。 */
     return (c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\v' || c == '\f' ||
-            c == 0x00A0 || (c >= 0x2000 && c <= 0x200A) ||
+            c == 0x0085 || c == 0x00A0 || c == 0x1680 ||
+            (c >= 0x2000 && c <= 0x200A) ||
+            c == 0x2028 || c == 0x2029 ||
             c == 0x202F || c == 0x205F || c == 0x3000);
 }
 

@@ -79,7 +79,7 @@ XGui 是对标 Qt Widgets 的纯 C GUI 模块，分层如下（平台调用只�
 - **图像**：SmoothPixmapTransform 双线性；浮点/9 参重载族。
 - **性能基准**（历史，硬件/场景/日期三标注）：桌面 Xorg
   i5+2558x1333 虚显：整帧 5670FPS/0.176ms（2026-09-19，第四轮软件
-  渲染后，详见 history/2026-09-19-perf-rounds.md）；嵌入式预期
+  渲染后，详见 history/归档合订本_202609-202611.md#chapter-3）；嵌入式预期
   （MCU+DMA2D 整帧 3~6×、RAM 省 0.5~1.5MB）见 history/2026-09-20。
 
 ### 3.3 PARTIAL tile 攒批
@@ -1141,7 +1141,7 @@ create/destroy 1/5/20× 恒等实证，非逐操作增长），~51KB 为夹具�
   级夹具（触摸派发入口在 XWidgetWindow，standalone 夹具无此层），
   归入 autotest 后续切片，本批先修语义。
 - **§8.0g26 XI2 方案 B B1：多点触摸落地 ✓（2026-09-23 用户点名启动）**：
-  按 xi2-multipoint-design.md 实施 B1（结构体扩展+WSI 入口+per-id 抓
+  按 架构与设计合订本.md#chapter-6 实施 B1（结构体扩展+WSI 入口+per-id 抓
   取；B2 平台聚合/pressure 留二期）。①XTouchPoint 值类型（id/state/
   position/globalPosition/pressure；state 按 Qt6 QEventPoint 逐字对
   齐）+XTouchEvent 尾部追加 m_points 列表（事件拥有；Deinit/Clone
@@ -1158,12 +1158,12 @@ create/destroy 1/5/20× 恒等实证，非逐操作增长），~51KB 为夹具�
   是桥接窗口句柄（XWidget_windowHandle）而非栈上 widget 强转。
   全套件全绿（apitest ALL PASS/autotest/回归含新测试/验收/GPU）。
 - **【方向 B 大块设计草案完成（并发代理产出，docs/xgui/）】**：
-  gradient-fillpath-native-design.md——渐变 fillPath 原生化设计评
+  架构与设计合订本.md#chapter-7——渐变 fillPath 原生化设计评
   审稿：推荐"覆盖图×LUT 双纹理单遍着色器"方案（新增 1 个微型片
   段程序+drawGradientAlpha 原语，覆盖生成复用字形轮廓通道，LUT 构
   建复用 fillRect 渐变路径），CPU 合成作天然回退层，stencil 方案
   排除；工作量 7~9 人日，含回归锁与像素对照双口径验证方案。与
-  xi2-multipoint-design.md（方案 B 多点：尾部追加触点列表+per-id
+  架构与设计合订本.md#chapter-6（方案 B 多点：尾部追加触点列表+per-id
   抓取表，5~6 人日分 B1/B2）构成两大后续块的完整实现前材料，均待
   立项评审。
 - **【两大件调研决策材料完成（并发代理产出，docs/xgui/）】**：①
@@ -1176,7 +1176,7 @@ create/destroy 1/5/20× 恒等实证，非逐操作增长），~51KB 为夹具�
   得单点触摸+平滑滚轮+触摸滚动收口；B 多点流待 A 验收后按需。
   两份材料供所有者定夺是否立项。
 - **【渐变 fillPath 原生化·实现推进（§g25 进行中）】**：按
-  gradient-fillpath-native-design.md 完成三层：①驱动层——
+  架构与设计合订本.md#chapter-7 完成三层：①驱动层——
   XGpuRenderDriver_gl.c 新增渐变×覆盖双采样片段着色器（unit0=掩
   码 bbox 全幅、unit1=256×1 LUT）+双纹理+位置装配+XGL_TEXTURE1
   常量；②原语——XGpuRenderDriver.h/XGpuRenderBackend.h/.c 增
@@ -1222,7 +1222,7 @@ create/destroy 1/5/20× 恒等实证，非逐操作增长），~51KB 为夹具�
 > 背景与本机口径：Windows/AMD Radeon（RDP 远程会话，OrayIdd 虚拟显
 > 示），Debug 口径，800×600 图表页（--page 4 --tab 20）。勘察工作流
 > （5 路并发+独立复核 39 条全确认）产报告
-> `docs/xgui/2026-09-24-gpu-night-recon.md`。
+> `docs/xgui/history/归档合订本_202609-202611.md#chapter-8`。
 
 - **【P0·demo 启动确定性 AV 已根修】**`XAbstractItemModel_setDimension`
   行数组按**当前列数** calloc、`xaim_growCols` 却假设所有行有 capCols
@@ -1391,7 +1391,7 @@ create/destroy 1/5/20× 恒等实证，非逐操作增长），~51KB 为夹具�
 > 显示栈劣化带（kill-switch 位等价对照证明非代码回归；同期 GL page-2
 > 仍 102–104 FPS，天花板绑定图表页 present 通道而非全局限速）。
 > 方法：免费窗五路 Flash 工作流并发（诊断波→主修复波→C 波实施波），
-> 全程未 git commit（用户约束）。入库文档：docs/xgui/gpu-night2-report.md、
+> 全程未 git commit（用户约束）。入库文档：docs/xgui/history/归档合订本_202609-202611.md#chapter-12、
 > g27-final-draft.md（已随 2026-12-10 文档整理删除，结论已并入 AGENTS.md/记忆库）、bench-night2-table.md（已随 2026-12-10 文档整理删除，结论已并入 AGENTS.md/记忆库）、gpu-retained-scene-design.md（已随 2026-12-10 文档整理删除，结论已并入 AGENTS.md/记忆库）；
 > 基准协议 Tools/bench_protocol.bat。
 
@@ -1653,8 +1653,14 @@ translucent=ff1c2a38 逐位正确）；GL 图表页 20 帧帧对差分 changed=0
   （qwidget.h:638），属编译期可选特性；XGui 无 Keypad 导航体系，引入需同时
   扩 XWidgetFocusPolicy（XWidget.h:292-299）。如未来引入，另立项同时加
   策略位与 XWidget_setEditFocus。
-- **createWindowContainer 不补**：Qt 该 API 专用于把 QWindow 嵌进 QWidget 树；
-  XGui 的窗口桥接是内部 XWidgetWindow 类，嵌入式不需要外部窗口容器。
+- **createWindowContainer 已实现（2026-12-10 推翻旧「不补」豁免）**：
+  `XWidget_createWindowContainer`（XWidget.h:2887、XWidget.c:5448-5472）——
+  window 属某控件原生窗口 ⇒ 重挂 parent 后直接返回该控件（不新建容器、
+  不取得所有权，flags 忽略）；纯窗口 ⇒ 新建 `XWindowContainer` 包装并持有。
+  对标 qwidget.h:652 / qwindowcontainer.cpp:182-197；锁
+  `XWidget.windowContainerCreateReadbackAndOwnership` /
+  `XWidget.windowContainerReparentsExistingWidgetToParent`
+  （XWidgetAlignTest.c:1830/1895）。旧「嵌入式不需要外部窗口容器」登记作废。
 - **GraphicsView 代理控件族不适用**：Qt 侧被 `QT_CONFIG(graphicsview)` 包裹
   （qwidget.h:462）；XGui 无 GraphicsProxy 族（`rg -l "GraphicsProxy" Src/`
   零命中），属 Qt 模块级特性。
@@ -1800,7 +1806,7 @@ translucent=ff1c2a38 逐位正确）；GL 图表页 20 帧帧对差分 changed=0
 | 对话框子控件形态 show/hide 不标脏（"弹不出"根因） | ✅ 已修 | 2026-09-22：XWidget_setVisible 非 m_isWindow 分支缺 XWidget_update（show 永不出现/hide 残影）+ XWidget_paintEvent_default 裁剪坐标混淆（offset 折算后按局部尺寸裁剪）两笔框架根修；XDialog/XMessageBox/XProgressDialog 补 update 中继与自绘面板；xdotool 真点击复验：面板/文本/按钮完整、关闭无鬼影、结果回传正确 |
 | 图表图例五项修复 | ✅ 已修 | 2026-09-22：addXxxSeries 系列从不登记全局注册表→主题色按类型内索引分配（销量/月销同色）；xchart_seriesGlobalIndex 加跨类型位置回退；柱状图例色板回退链（序列色→首柱组色→全局序主题色，修白色空板）；图例高度 4→6 行（样条条目曾被 +80 上限裁掉） |
 | demo 巡检 P2 批次（外观） | ✅ 已修 | 2026-09-22：棋盘格移至标题栏右端 24x24；命令链接按钮双行自适应居中+14x14 右向大箭头（首版方向镜像已勘误）；XTableWidget 垂直表头补 1 基行号；滑块手柄对标 Qt Fusion 四层画法（投影/填充/描边/内衬）；输入页三控件初值统一 30；insertTab 恢复 0→20 递增（Error/表格位次归位）。全部截图亲验 |
-| Qt 6.8.3 二次全量对齐复扫（第二次） | ✅ 报告已出 | 2026-09-22：9 域扫描+独立复核，115→113 确认→去重 111 项修复队列（P0=8/P1=32/P2=71），报告 docs/xgui/history/2026-09-22-qt-full-rescan.md；P0×6 已修复过全量门（XXYSeries 选中位图扩容/XChart 注册表摘除+去重/XTextControl 撤销截断/XTextDocument 片段池钳位/XSpinBox 校验剥前后缀/XTabWidget 界检），P1×32/P2×71 分波派修中 |
+| Qt 6.8.3 二次全量对齐复扫（第二次） | ✅ 报告已出 | 2026-09-22：9 域扫描+独立复核，115→113 确认→去重 111 项修复队列（P0=8/P1=32/P2=71），报告 docs/xgui/history/归档合订本_202609-202611.md#chapter-7；P0×6 已修复过全量门（XXYSeries 选中位图扩容/XChart 注册表摘除+去重/XTextControl 撤销截断/XTextDocument 片段池钳位/XSpinBox 校验剥前后缀/XTabWidget 界检），P1×32/P2×71 分波派修中 |
 | 复扫 P1×22 修复批次 | ✅ 已修 | 2026-09-22 七路并行：XLineControl 反选格像素/字节混用+掩码门禁+中键双粘贴（Text）；SpinBox NoButtons 折叠+InputDialog 死信号（输入）；XMenu 子菜单打不开+XToolBar 借用动作 UAF+XToolButton popupMode 死存储+XMenuBar hovered 死信号（菜单工具）；XTreeView/XTableView paintOffset+indexAt 越界+XTreeWidget 表头渲染/键盘导航（视图）；图例字体泄漏循环+PieSlice setValue 重置外观+面积图 128 点截断+视图侧主题色全局序（Charts）；WSI 焦点窗口更新+XWindow active/raise/lower 语义（窗口）；XMdiArea resize 重铺+XWizard 横幅叠印（容器）。全量门全绿+截图亲验 |
 | 复扫 P2×71 修复批次 | ✅ 已修 | 2026-09-22 七路并行（40 文件）：itemClicked 迁移 release 语义/entered 差分/editItem 接通/滚动条菜单/Shift 横滚/ensureVisible 最小滚动/RS-fail 清理；setCurrentCell 收敛/setRowCount 同步/四处视图配色走 XPalette；图表悬停坐标与 UAF/PieSeries move/BarSet 越界/轴 reverse+visible；XLabel 字体 deinit 错位/XRadioButton 图标/LCD 整串解析/TabBar removeTab 语义/MessageBox 关闭信号/Dialog modal 默认；ToolButton 图标镜像/ToolBox 残影/ProgressDialog 自动显示/DockWidget 标题栏/Wizard setButton/TabWidget 角部件/默认按钮互斥；QSS 简写/级联/伪类/特异度/蚀刻文本/Fusion Inactive 组/刻度护栏；XLayout 泄漏/windowPropertyChanged UAF/焦点更新等。deferred：XTreeWidget 数据模型（四期：③itemEntered 已于 §8.0g16 落地，余①②④）、XAction 图标承载（✅ §8.0g14）、XDialog Enter 派发（✅ §8.0g14）、轴 reverse 对侧迁移（✅ §8.0g14 经 Qt 源码核对推翻登记）、SVG 矢量直渲（✅ §8.0g15 含渲染器 AA）、GCC14 指针惯用法清理（✅ §8.0g14 重登记关闭：全库既定风格）。全量门全绿+调色板零漂移亲验 |
 | Release/-O2 口径堆损坏（主题引擎栈残影） | ✅ 已修 | 2026-09-22 §8.0g13：Debug 门全绿后 Release 补测确定性 `corrupted top size`；根因=theme_loadFile 等栈上 XPixmap 未清零，vtable 残影被 isInitializedObject 误判为重初始化→释放陈旧 m_data（活对象重复 unref→提前释放→堆损坏）。XIconThemeInternal.c 8 处局部补 XMemset；Release/-O2 回归全绿+三套件复验；排查工具链与探针陷阱教训入册 §8.0g13 |
@@ -2314,14 +2320,14 @@ RGB332/1bpp 内核（打开 MCU+SPI 屏档位）、图片资源离线编译
 
 ## 附：历史战役归档索引（docs/xgui/history/）
 
+> 2026-12-13 整理：原 12 份历史/调查稿（7 份 `history/` + 5 份 `xgui/` 顶层）
+> 已逐字合并为一份合订本，源文件删除。索引见
+> [`docs/xgui/history/归档合订本_202609-202611.md`](docs/xgui/history/归档合订本_202609-202611.md)
+> 的章节目录（chapter-1~12）。
+
 | 归档 | 内容 |
 |---|---|
-| 2026-09-06-gpu-backend.md | GPU 渲染后端实施记录（Windows 时期） |
-| 2026-09-18-text-control-refactor.md | 文本编辑控制器化重构 |
-| 2026-09-19-perf-rounds.md | 绘制性能专项四轮（452→5670FPS） |
-| 2026-09-19-font-cache.md | 字体缓存对齐 Qt 分层 |
-| 2026-09-19-21-qt-alignment-campaign.md | Qt 对齐战役全批次（14.120~14.126） |
-| 2026-09-20-dualsource-rgb565.md | 双源主循环 + RGB565 内核表 + 工作流沉淀 |
+| [归档合订本_202609-202611.md](docs/xgui/history/归档合订本_202609-202611.md) | 12 章：GPU 后端 / 文本控制器 / 性能四轮 / 字体缓存 / Qt 对齐战役 / 双源 RGB565 / 二次复扫 / GPU 夜侦 / 触摸战役 / 文件对话框卡死 / Vulkan 性能 / GPU 夜报二期 |
 
 其余参考：`代码风格，类的创建，虚函数的重载注意，api命名风格和注意事项.md`；
 Qt 源码对照路径与 off-screen 探针方法见 git 历史（8a24b127 前版本）。
@@ -3476,7 +3482,7 @@ WM 托管窗）、三处 `XMoveResizeWindow` 统一按「客户区目标 − 内
 ⇒ 期望 616 不可达、断言恒假）⇒ 前置复位到 0 + 期望取 `min(vBefore+60, max)`。
 
 **隐藏页时序假红（上游继承，约 1/12 命中）**：真因不是框架违反生效可见性闸（见
-`docs/xgui/architecture/render-pipeline.md`：隐藏控件的重绘请求 = 完全空操作），而是 **WM
+`docs/xgui/architecture/架构与设计合订本.md#chapter-2`：隐藏控件的重绘请求 = 完全空操作），而是 **WM
 映射期异步事件**（Expose/配置/激活）引发与隐藏页无关的顶层重绘、到达时刻不定——同一批
 3 次 paint 落在「不碰隐藏页」的基线循环时 baseDelta=3、落在隐藏页循环时 hiddenDelta=3
 （`:0` 约 1/4 命中，`:99` 无 WM 下 0 命中）。修法：**测量前让 WM 落定**（泵到顶层 paint
@@ -4113,7 +4119,7 @@ UserRole 全字段一致，单条目 102 字节）。
 ## 17. 重绘请求收口与脏区合并语义（2026-11-08）
 
 > 端到端台账（12 类脏源、逐页实测数据、复现命令）见
-> [docs/HSF客户端重绘脏源根修_实施记录_20261108.md](docs/HSF客户端重绘脏源根修_实施记录_20261108.md)。
+> [docs/HSF实施记录合订本_20261108-20.md#chapter-7](docs/HSF实施记录合订本_20261108-20.md#chapter-7)。
 > 本节只记**框架级语义**，业务侧修法不在此重复。
 
 ### 17.1 全局重绘帧率闸已移除，不得再加

@@ -10,6 +10,7 @@
 #define XSSHCRYPTO_H
 
 #include "XSsh_config.h"
+#include "XMemory.h"
 #include "XCryptographic_config.h"
 #include "XCryptographic.h"
 
@@ -91,7 +92,7 @@ static bool xssh_select_client_algorithm(const uint8_t* list, size_t len,
         for (i = 0; supported[i].name; ++i) {
             size_t nameLen = strlen(supported[i].name);
             if (end - start == nameLen &&
-                memcmp(list + start, supported[i].name, nameLen) == 0) {
+                XMemcmp(list + start, supported[i].name, nameLen) == 0) {
                 *value = supported[i].value;
                 return true;
             }
@@ -110,7 +111,7 @@ static bool xssh_name_list_contains(const uint8_t* list, size_t len, const char*
     while (start <= len) {
         size_t i = start;
         while (i < len && list[i] != ',') ++i;
-        if (i - start == nameLen && memcmp(list + start, name, nameLen) == 0)
+        if (i - start == nameLen && XMemcmp(list + start, name, nameLen) == 0)
             return true;
         if (i >= len) break;
         start = i + 1u;
@@ -130,7 +131,7 @@ static bool xssh_build_algorithm_list(const XSshNamedAlgorithm* algorithms,
         if (off && off >= capacity) return false;
         if (off) out[off++] = ',';
         if (nameLen > capacity - off) return false;
-        memcpy(out + off, algorithms[i].name, nameLen);
+        XMemcpy(out + off, algorithms[i].name, nameLen);
         off += nameLen;
     }
     if (off == 0) return false;

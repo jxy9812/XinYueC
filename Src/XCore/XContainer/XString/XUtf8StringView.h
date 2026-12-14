@@ -462,7 +462,14 @@ int XUtf8StringView_compare(const XUtf8StringView* self, const XUtf8StringView* 
 /**
 * @brief 返回去除首尾空白字符后的子视图
 * @details 返回一个新的 XUtf8StringView，去除首尾的空白字符。
-*          等价于 Qt QUtf8StringView::trimmed()。
+*          空白口径 = 解出的 Unicode 码点满足 `XChar_isSpace`
+*          （对标 Qt 6.8 `QChar::isSpace`：ASCII 空白、U+0085、
+*          U+00A0、U+1680、U+2000~U+200A、U+2028、U+2029、U+202F、
+*          U+205F、U+3000）。**按整码点裁除**，绝不单字节判 UTF-8
+*          尾字节（0x85 只有在 U+0085 整码点里才是空白）。
+*          非法/截断 UTF-8 保守不裁（当普通非空白字节）。
+* @note Qt 6.8 QUtf8StringView 本身未提供 trimmed()；本 API 是按
+*       QStringView::trimmed() 的 QChar::isSpace 口径做的扩展。
 * @param self XUtf8StringView 实例指针（不可为 NULL）
 * @return 修剪后的 XUtf8StringView 实例
 */

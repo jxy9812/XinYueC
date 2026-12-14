@@ -118,7 +118,7 @@ static bool test_init_deinit(void)
 
     /* 测试 init */
     XXmlStreamWriter w;
-    memset(&w, 0, sizeof(w));
+    XMemset(&w, 0, sizeof(w));
     XXmlStreamWriter_init(&w);
     if (w.m_buffer) {
         TEST_PASS("XXmlStreamWriter_init 初始化缓冲区");
@@ -156,7 +156,7 @@ static bool test_init_deinit(void)
 
     /* 测试 XClassDeinit */
     XXmlStreamWriter w2;
-    memset(&w2, 0, sizeof(w2));
+    XMemset(&w2, 0, sizeof(w2));
     XXmlStreamWriter_init(&w2);
     XClassDeinit(&w2);
     TEST_PASS("XClassDeinit");
@@ -1195,7 +1195,7 @@ static bool test_copy_move(void)
 
         /* 栈上初始化并拷贝 */
         XXmlStreamWriter w2;
-        memset(&w2, 0, sizeof(w2));
+        XMemset(&w2, 0, sizeof(w2));
         XXmlStreamWriter_init(&w2);
 
         /* 使用XClass框架的拷贝 */
@@ -1216,7 +1216,7 @@ static bool test_copy_move(void)
         XXmlStreamWriter_writeEndElement(w1);
 
         XXmlStreamWriter w2;
-        memset(&w2, 0, sizeof(w2));
+        XMemset(&w2, 0, sizeof(w2));
         XXmlStreamWriter_init(&w2);
 
         XClass* cls1 = (XClass*)w1;
@@ -1238,7 +1238,7 @@ static bool test_copy_move(void)
         XXmlStreamWriter_writeEndElement(w1);
 
         XXmlStreamWriter w2;
-        memset(&w2, 0, sizeof(w2));
+        XMemset(&w2, 0, sizeof(w2));
         XXmlStreamWriter_init(&w2);
 
         XClassCopy((XClass*)&w2, (XClass*)w1);
@@ -1291,7 +1291,7 @@ static bool test_uninitialized_copy_move(void)
         size_t expectedLength = strlen(expected);
         if (expectedLength >= sizeof(expectedText))
             expectedLength = sizeof(expectedText) - 1;
-        memcpy(expectedText, expected, expectedLength);
+        XMemcpy(expectedText, expected, expectedLength);
         expectedText[expectedLength] = '\0';
     }
 
@@ -1305,8 +1305,8 @@ static bool test_uninitialized_copy_move(void)
         XClassDelete(source);
         return all_pass;
     }
-    memset(copied, 0, sizeof(XXmlStreamWriter) + 4096);
-    memset(moved, 0, sizeof(XXmlStreamWriter) + 4096);
+    XMemset(copied, 0, sizeof(XXmlStreamWriter) + 4096);
+    XMemset(moved, 0, sizeof(XXmlStreamWriter) + 4096);
 
     XClassCopy((XClass*)copied, (const XClass*)source);
     const char* copiedText = XXmlStreamWriter_toString(copied);

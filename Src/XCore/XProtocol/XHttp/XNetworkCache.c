@@ -44,7 +44,7 @@ static bool xcache_read_bytes(const XByteArray* data, size_t* offset,
     if (!data || !offset || !output || *offset > XByteArray_size_base(data) ||
         size > XByteArray_size_base(data) - *offset)
         return false;
-    memcpy(output, XByteArray_constData((XByteArray*)data) + *offset, size);
+    XMemcpy(output, XByteArray_constData((XByteArray*)data) + *offset, size);
     *offset += size;
     return true;
 }
@@ -212,7 +212,7 @@ static bool xcache_read_file(const XNetworkDiskCache* self, const XUrl* url,
     serialized = XIODevice_readAll_3((XIODevice*)file);
     XFile_close_base(file);
     if (!serialized || XByteArray_size_base(serialized) < 4 ||
-        memcmp(XByteArray_constData(serialized), "XNC1", 4) != 0)
+        XMemcmp(XByteArray_constData(serialized), "XNC1", 4) != 0)
         goto done_serialized;
     offset = 4;
     if (!xcache_read_u32(serialized, &offset, &length) ||
@@ -364,7 +364,7 @@ void XNetworkCacheMetaData_init(XNetworkCacheMetaData* self)
 {
     if (!self)
         return;
-    memset(self, 0, sizeof(*self));
+    XMemset(self, 0, sizeof(*self));
     XClass_init((XClass*)self);
     XClassSetVtable(self, XNetworkCacheMetaData);
     self->m_url = XUrl_create();

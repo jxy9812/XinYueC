@@ -306,7 +306,7 @@ static void processOneCompletion(XAbstractNetIoRing* self, BOOL success,
 
         /* Socket/File I/O 完成：转换为 CQ 条目 */
         XAbstractNetIoRing_CQEntry cqEntry;
-        memset(&cqEntry, 0, sizeof(cqEntry));
+        XMemset(&cqEntry, 0, sizeof(cqEntry));
 
         cqEntry.m_fd = ctx->fd;
         /* [2026-11-04 假 EOF 复核必备] 填真实 OS 套接字句柄。
@@ -694,7 +694,7 @@ void XNetIoRingWin32_init(XNetIoRingWin32* ring) {
     if (!ring) return;
 
     /* 清零整个子类结构体 */
-    memset(ring, 0, sizeof(XNetIoRingWin32));
+    XMemset(ring, 0, sizeof(XNetIoRingWin32));
 
     /* 初始化基类（设置基类虚函数表 + 创建 SQ/CQ 队列） */
     XAbstractNetIoRing_init((XAbstractNetIoRing*)ring);
@@ -855,7 +855,7 @@ static XNetIoRingMsgSlot* xnetio_addMsgSlot(XNetIoRingWin32* win, SOCKET socket)
     int i;
     for (i = 0; i < XNETIORING_WIN32_MAX_WSA_EVENTS; ++i) {
         if (!win->m_msgSlots[i].m_inUse) {
-            memset(&win->m_msgSlots[i], 0, sizeof(win->m_msgSlots[i]));
+            XMemset(&win->m_msgSlots[i], 0, sizeof(win->m_msgSlots[i]));
             win->m_msgSlots[i].m_socket = socket;
             win->m_msgSlots[i].m_inUse = 1;
             return &win->m_msgSlots[i];
@@ -952,7 +952,7 @@ static void xnetio_ensureMsgWindow(XNetIoRingWin32* win)
         ATOM        cls;
         DWORD       err;
 
-        memset(&wc, 0, sizeof(wc));
+        XMemset(&wc, 0, sizeof(wc));
         wc.cbSize        = sizeof(wc);
         wc.style         = 0;
         wc.lpfnWndProc   = xnetio_msgWndProc;
@@ -1012,7 +1012,7 @@ static void xnetio_shutdownMsgWindow(XNetIoRingWin32* win)
         DestroyWindow(win->m_msgHwnd);
         win->m_msgHwnd = NULL;
     }
-    memset(win->m_msgSlots, 0, sizeof(win->m_msgSlots));
+    XMemset(win->m_msgSlots, 0, sizeof(win->m_msgSlots));
     ReleaseSRWLockExclusive(&win->m_msgLock);
 }
 
@@ -1089,7 +1089,7 @@ void XNetIoRingWin32_removeMsgSlot(XNetIoRingWin32* ring, SOCKET socket)
     slot = xnetio_findMsgSlot(ring, socket);
     if (slot != NULL)
     {
-        memset(slot, 0, sizeof(*slot));   /* m_inUse=0 => 槽回收 */
+        XMemset(slot, 0, sizeof(*slot));   /* m_inUse=0 => 槽回收 */
     }
     ReleaseSRWLockExclusive(&ring->m_msgLock);
 }

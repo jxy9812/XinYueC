@@ -56,7 +56,7 @@ void XESP8266Wifi_init(XESP8266Wifi* device, XIODevice* io) {
     if (ISNULL(device, "device is NULL")) return;
 
     // 初始化父类 XATComm（AT 通信引擎）
-    memset(((XATComm*)device) + 1, 0, sizeof(XESP8266Wifi) - sizeof(XATComm));
+    XMemset(((XATComm*)device) + 1, 0, sizeof(XESP8266Wifi) - sizeof(XATComm));
     XATComm_init(&device->m_base, io);
     XClassGetVtable(device) = XESP8266Wifi_class_init();
 
@@ -82,7 +82,7 @@ void XESP8266Wifi_init(XESP8266Wifi* device, XIODevice* io) {
         device->m_connections[i].remaining_recv_size = 0;
         device->m_connections[i].m_readBuffer = NULL;
         device->m_connections[i].m_writeBuffer = NULL;
-        memset(device->m_connections[i].ip, 0, sizeof(device->m_connections[i].ip));
+        XMemset(device->m_connections[i].ip, 0, sizeof(device->m_connections[i].ip));
         device->m_connections[i].port = 0;
     }
 }
@@ -116,7 +116,7 @@ static void VXESP8266_deinit(XESP8266Wifi* device)
             XClassDelete(device->m_connections[i].m_writeBuffer);
             device->m_connections[i].m_writeBuffer = NULL;
         }
-        memset(device->m_connections[i].ip, 0, sizeof(device->m_connections[i].ip));
+        XMemset(device->m_connections[i].ip, 0, sizeof(device->m_connections[i].ip));
         device->m_connections[i].port = 0;
     }
 

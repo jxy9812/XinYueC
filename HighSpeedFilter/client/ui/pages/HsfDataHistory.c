@@ -2235,7 +2235,7 @@ static void histChartStatusRefresh(HsfDataHistory* self)
                         (int)sizeof(whenLo));
         histFormatTsAbs(view.viewHi, self->m_tzOffsetMs, whenHi,
                         (int)sizeof(whenHi));
-        memset(&st, 0, sizeof(st));
+        XMemset(&st, 0, sizeof(st));
         st.rowsHeld = rows;
         st.sampled = self->m_chartWinSampled;
         vec = histChartRowsVec(self);
@@ -3075,7 +3075,7 @@ XWidget* HsfDataHistory_create(XWidget* parent, HsfMenuNavFn navFn,
     self = (HsfDataHistory*)XMemory_malloc(sizeof(HsfDataHistory),
                                           XCLASS_DEFAULT_MEMORY_TYPE);
     if (!self) return NULL;
-    memset(self, 0, sizeof(*self));
+    XMemset(self, 0, sizeof(*self));
     XWidget_init(&self->m_base, parent, 0);
     Set_Class_Memory(self, XCLASS_DEFAULT_MEMORY_TYPE);
     Set_Class_IsHeap(self, true);

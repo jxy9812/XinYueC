@@ -91,8 +91,9 @@ static XString* xfcb_textClone(const char* text)
 /** @brief 查询族名样例文本并报告键是否存在（区分「未登记」与「登记为空」）。
  * @details 弹层样例优先级要对齐 Qt `QHash::value(fontFamily, system级)`
  *          （qfontcombobox.cpp:256）：键**存在**即胜出，哪怕值是空串——
- *          空串会遮蔽系统级样例（随后 Qt 只在 system != Any 时回退内置
- *          writingSystemSample，见 :257-260）。XString 对空串的
+ *          空串会遮蔽系统级样例（随后 Qt 按 isEmpty 回退内置
+ *          writingSystemSample，见 :257-260；本库回退链见
+ *          xfcb_popupRowText，内建表含 Any）。XString 对空串的
  *          `XString_toUtf8` 返回 NULL，故不能只用指针判「未登记」。
  * @param self 目标控件。
  * @param family 族名（UTF-8）。
@@ -1288,8 +1289,10 @@ static void xfcb_rebuild(XFontComboBox* self)
     /* 族名快照：XComboBox_clear 会释放条目 XString，借用指针必须提前拷走。 */
     char kept[256];
     bool blocked;
+    XString* keepText;
     if (!self) return;
     kept[0] = '\0';
+    keepText = XComboBox_currentText((XComboBox*)self);
     {
         const char* current = XComboBox_currentText_2((const XComboBox*)self);
         if (current && current[0])
@@ -1300,7 +1303,16 @@ static void xfcb_rebuild(XFontComboBox* self)
     blocked = XObject_blockSignals((XObject*)self, true);
     XComboBox_clear((XComboBox*)self);
     xfcb_populate(self, false);
+    /* 〔2026-12-11 第五波复核修复〕Qt updateModel 只挡 **model** 的 reset，
+     * 组合框的 currentText 在重建期间保持旧值；X 挡的是 combo 自身信号，
+     * 但 populate 首条仍会把**行编辑文本**改成新首项（内部状态照改）⇒
+     * 回落段 setCurrentIndex(0) 同文本早退，currentTextChanged/
+     * currentFontChanged 零发（Qt 实测回落段三路各 1）。挡内把行编辑文本
+     * 还原为重建前的显示值，再让挡外的 setCurrentIndex(offset) 按文本
+     * 差异自然发射：保持段文本不变 ⇒ 0 发；回落段文本变 ⇒ 1 发。 */
+    if (keepText) XComboBox_setEditText((XComboBox*)self, keepText);
     XObject_blockSignals((XObject*)self, blocked);
+    if (keepText) XClassDelete((XClass*)keepText);
     if (XComboBox_count((XComboBox*)self) > 0)
     {
         int target = 0;
@@ -1365,6 +1377,102 @@ static void xfcb_rebuild(XFontComboBox* self)
 
 /* ==================== 弹层逐族显示字体/样例文本重放（P3-62 / 6672） ==================== */
 
+/* ============ 内建逐系统样例表（Qt writingSystemSample） ============ */
+
+/** @brief 内建逐书写系统样例表（下标 = XFontComboBoxWritingSystem 枚举值
+ *         0..33，与 Qt QFontDatabase::WritingSystem 逐值一致）。
+ * @details UTF-8 字面量**逐字节照抄** Qt 6.8.3
+ *          `QFontDatabase::writingSystemSample` 的 u"..." 样例表
+ *          （qfontdatabase.cpp:2068-2143）：Any/Symbol=AaBbzZ（仅 ASCII）、
+ *          Latin=AaÀáZz、Greek=ΓαΩω、Cyrillic=Дджя、…、Nko=ߊߋߌߍ——
+ *          不自创样例（与 Qt 弹层委托 :260 的回退取值逐字节一致）。
+ */
+static const char* const xfcb_builtinSystemSamples[] = {
+    /*  0 Any                 Qt u"AaBbzZ" */
+    "AaBbzZ",
+    /*  1 Latin               Qt u"Aa\x00C3\x00E1Zz" */
+    "Aa" "\xc3\x83" "\xc3\xa1" "Zz",
+    /*  2 Greek               Qt u"\x0393\x03B1\x03A9\x03C9" */
+    "\xce\x93" "\xce\xb1" "\xce\xa9" "\xcf\x89",
+    /*  3 Cyrillic            Qt u"\x0414\x0434\x0436\x044f" */
+    "\xd0\x94" "\xd0\xb4" "\xd0\xb6" "\xd1\x8f",
+    /*  4 Armenian            Qt u"\x053f\x054f\x056f\x057f" */
+    "\xd4\xbf" "\xd5\x8f" "\xd5\xaf" "\xd5\xbf",
+    /*  5 Hebrew              Qt u"\x05D0\x05D1\x05D2\x05D3" */
+    "\xd7\x90" "\xd7\x91" "\xd7\x92" "\xd7\x93",
+    /*  6 Arabic              Qt u"\x0623\x0628\x062C\x062F\x064A\x0629\x0020\x0639\x0631\x0628\x064A\x0629" */
+    "\xd8\xa3" "\xd8\xa8" "\xd8\xac" "\xd8\xaf" "\xd9\x8a" "\xd8\xa9" " " "\xd8\xb9" "\xd8\xb1" "\xd8\xa8" "\xd9\x8a" "\xd8\xa9",
+    /*  7 Syriac              Qt u"\x0715\x0725\x0716\x0726" */
+    "\xdc\x95" "\xdc\xa5" "\xdc\x96" "\xdc\xa6",
+    /*  8 Thaana              Qt u"\x0784\x0794\x078c\x078d" */
+    "\xde\x84" "\xde\x94" "\xde\x8c" "\xde\x8d",
+    /*  9 Devanagari          Qt u"\x0905\x0915\x0925\x0935" */
+    "\xe0\xa4\x85" "\xe0\xa4\x95" "\xe0\xa4\xa5" "\xe0\xa4\xb5",
+    /* 10 Bengali             Qt u"\x0986\x0996\x09a6\x09b6" */
+    "\xe0\xa6\x86" "\xe0\xa6\x96" "\xe0\xa6\xa6" "\xe0\xa6\xb6",
+    /* 11 Gurmukhi            Qt u"\x0a05\x0a15\x0a25\x0a35" */
+    "\xe0\xa8\x85" "\xe0\xa8\x95" "\xe0\xa8\xa5" "\xe0\xa8\xb5",
+    /* 12 Gujarati            Qt u"\x0a85\x0a95\x0aa5\x0ab5" */
+    "\xe0\xaa\x85" "\xe0\xaa\x95" "\xe0\xaa\xa5" "\xe0\xaa\xb5",
+    /* 13 Oriya               Qt u"\x0b06\x0b16\x0b2b\x0b36" */
+    "\xe0\xac\x86" "\xe0\xac\x96" "\xe0\xac\xab" "\xe0\xac\xb6",
+    /* 14 Tamil               Qt u"\x0b89\x0b99\x0ba9\x0bb9" */
+    "\xe0\xae\x89" "\xe0\xae\x99" "\xe0\xae\xa9" "\xe0\xae\xb9",
+    /* 15 Telugu              Qt u"\x0c05\x0c15\x0c25\x0c35" */
+    "\xe0\xb0\x85" "\xe0\xb0\x95" "\xe0\xb0\xa5" "\xe0\xb0\xb5",
+    /* 16 Kannada             Qt u"\x0c85\x0c95\x0ca5\x0cb5" */
+    "\xe0\xb2\x85" "\xe0\xb2\x95" "\xe0\xb2\xa5" "\xe0\xb2\xb5",
+    /* 17 Malayalam           Qt u"\x0d05\x0d15\x0d25\x0d35" */
+    "\xe0\xb4\x85" "\xe0\xb4\x95" "\xe0\xb4\xa5" "\xe0\xb4\xb5",
+    /* 18 Sinhala             Qt u"\x0d90\x0da0\x0db0\x0dc0" */
+    "\xe0\xb6\x90" "\xe0\xb6\xa0" "\xe0\xb6\xb0" "\xe0\xb7\x80",
+    /* 19 Thai                Qt u"\x0e02\x0e12\x0e22\x0e32" */
+    "\xe0\xb8\x82" "\xe0\xb8\x92" "\xe0\xb8\xa2" "\xe0\xb8\xb2",
+    /* 20 Lao                 Qt u"\x0e8d\x0e9d\x0ead\x0ebd" */
+    "\xe0\xba\x8d" "\xe0\xba\x9d" "\xe0\xba\xad" "\xe0\xba\xbd",
+    /* 21 Tibetan             Qt u"\x0f00\x0f01\x0f02\x0f03" */
+    "\xe0\xbc\x80" "\xe0\xbc\x81" "\xe0\xbc\x82" "\xe0\xbc\x83",
+    /* 22 Myanmar             Qt u"\x1000\x1001\x1002\x1003" */
+    "\xe1\x80\x80" "\xe1\x80\x81" "\xe1\x80\x82" "\xe1\x80\x83",
+    /* 23 Georgian            Qt u"\x10a0\x10b0\x10c0\x10d0" */
+    "\xe1\x82\xa0" "\xe1\x82\xb0" "\xe1\x83\x80" "\xe1\x83\x90",
+    /* 24 Khmer               Qt u"\x1780\x1790\x17b0\x17c0" */
+    "\xe1\x9e\x80" "\xe1\x9e\x90" "\xe1\x9e\xb0" "\xe1\x9f\x80",
+    /* 25 SimplifiedChinese   Qt u"\x4e2d\x6587\x8303\x4f8b" */
+    "\xe4\xb8\xad" "\xe6\x96\x87" "\xe8\x8c\x83" "\xe4\xbe\x8b",
+    /* 26 TraditionalChinese  Qt u"\x4e2d\x6587\x7bc4\x4f8b" */
+    "\xe4\xb8\xad" "\xe6\x96\x87" "\xe7\xaf\x84" "\xe4\xbe\x8b",
+    /* 27 Japanese            Qt u"\x30b5\x30f3\x30d7\x30eb\x3067\x3059" */
+    "\xe3\x82\xb5" "\xe3\x83\xb3" "\xe3\x83\x97" "\xe3\x83\xab" "\xe3\x81\xa7" "\xe3\x81\x99",
+    /* 28 Korean              Qt u"\xac00\xac11\xac1a\xac2f" */
+    "\xea\xb0\x80" "\xea\xb0\x91" "\xea\xb0\x9a" "\xea\xb0\xaf",
+    /* 29 Vietnamese          Qt u"\x1ED7\x1ED9\x1ED1\x1ED3" */
+    "\xe1\xbb\x97" "\xe1\xbb\x99" "\xe1\xbb\x91" "\xe1\xbb\x93",
+    /* 30 Symbol              Qt u"AaBbzZ" */
+    "AaBbzZ",
+    /* 31 Ogham               Qt u"\x1681\x1682\x1683\x1684" */
+    "\xe1\x9a\x81" "\xe1\x9a\x82" "\xe1\x9a\x83" "\xe1\x9a\x84",
+    /* 32 Runic               Qt u"\x16a0\x16a1\x16a2\x16a3" */
+    "\xe1\x9a\xa0" "\xe1\x9a\xa1" "\xe1\x9a\xa2" "\xe1\x9a\xa3",
+    /* 33 Nko                 Qt u"\x7ca\x7cb\x7cc\x7cd" */
+    "\xdf\x8a" "\xdf\x8b" "\xdf\x8c" "\xdf\x8d",
+};
+
+/** @brief 查询内建逐系统样例（对标
+ *         `QFontDatabase::writingSystemSample(writingSystem)`，
+ *         qfontdatabase.cpp:2068-2143）。
+ * @param system 书写系统枚举值。
+ * @return 内建样例（UTF-8 静态存储）；非法系统值返回 NULL
+ *         （Qt default 分支返回空串，此处以 NULL 表达同一空态）。
+ */
+static const char* xfcb_builtinSystemSample(int system)
+{
+    if (system < (int)XFontComboBoxWritingSystem_Any ||
+        system >= (int)XFontComboBoxWritingSystem_WritingSystemsCount)
+        return NULL;
+    return xfcb_builtinSystemSamples[system];
+}
+
 /** @brief 组装弹层行显示文本："族名  sample"（Qt 委托绘制同形）。
  * @details Qt 6.8 `QFontFamilyDelegate::paint`（qfontcombobox.cpp:256-266）：
  *          ① 族级样例优先：`sampleTextForFontFamily.value(text,
@@ -1374,36 +1482,48 @@ static void xfcb_rebuild(XFontComboBox* self)
  *             `text + "  "`——**两个空格**（:258）；本库弹层是
  *             XListView 的单文本行（无委托分 run 能力），因此拼成
  *             `"族名  sample"` 单串；
- *          ③ `sampleText` 为空且 `system == Any` 时不画样例（:257）；
- *             系统非 Any 而样例为空时 Qt 回退内置
- *             `QFontDatabase::writingSystemSample(system)`（:260），本库
- *             无内置样本表，留空（有界差异，见文件尾注）。
+ *          ③ `sampleText` 为空（isEmpty）时回退内建逐系统样例
+ *             `QFontDatabase::writingSystemSample(system)`（:260）——
+ *             本库内建表见 `xfcb_builtinSystemSamples`（逐系统逐值照抄
+ *             qfontdatabase.cpp:2068-2143）。**系统为 Any 时取 Any 的
+ *             样例（AaBbzZ）**——Qt 本尊在 Any+无自定义时不画样例
+ *             （:257 外层闸 `system != Any || !sampleText.isEmpty()`），
+ *             但 Any 时 Qt 逐族检测 writingSystemForFont（:206/:253-254）
+ *             后多数行取到具体系统的样例 ⇒ 缺省弹层每行是
+ *             「族名␣␣样例」；本库绘制期无逐族检测，以 Any 的内建样例
+ *             承载同一弹层形态（登记的有界差异，见文件尾注 ③）。
  *          system 维度取控件当前 `m_writingSystem`（Qt 的 delegate
- *          writingSystem 非 Any 时覆盖逐族检测值，:253-254）；Any 时 Qt
- *          逐族检测 writingSystemForFont，本库绘制期无该检测 ⇒ 仅有族级
- *          样例生效（有界差异）。
+ *          writingSystem 非 Any 时覆盖逐族检测值，:253-254）；系统级
+ *          自定义样例（setSampleTextForSystem）含 Any 键——Qt 的
+ *          `sampleTextForWritingSystem[Any]` 同样可登记并在有效系统为
+ *          Any 时生效（:255-256）。
  * @param self 目标控件。
  * @param family 族名（UTF-8）。
  * @return 新建行文本（调用方 XMemory_free(XFCB_TABLE_MEMORY)）；无样例
- *         返回 NULL（调用方保持纯族名）。
+ *         返回 NULL（调用方保持纯族名；内建表覆盖全部合法系统值 0..33，
+ *         仅非法系统维度才会落此分支）。
  */
 static char* xfcb_popupRowText(const XFontComboBox* self, const char* family)
 {
     const char* sample;
+    const char* builtin;
+    int system;
     size_t familyLen;
     size_t sampleLen;
     char* text;
-    int system;
     if (!self || !family || !family[0]) return NULL;
+    system = (int)self->m_writingSystem;
     /* ① 族级优先（Qt :256 的 value(fontFamily, system级) 语义：键存在即
-     *    胜出，空串也遮蔽系统级）。 */
+     *    胜出，空串也遮蔽系统级——缺省参数只在键不存在时生效）。 */
     if (!xfcb_fontSampleFind(self, family, &sample)) {
-        /* ② 系统级：仅控件 writingSystem 非 Any 时按该维度查表。 */
-        system = (int)self->m_writingSystem;
-        sample = (system != (int)XFontComboBoxWritingSystem_Any &&
-                  xfcb_isValidWritingSystem(system))
+        /* ② 系统级自定义（含 Any 键，见 @details）。 */
+        sample = xfcb_isValidWritingSystem(system)
             ? xfcb_systemSampleGet(self, system) : NULL;
     }
+    /* ③ 内建样例回退（Qt :260 的 !sampleText.isEmpty() 分支）：两级
+     *    自定义按 isEmpty 跳过后取逐系统内建表；Any 取 Any 的样例。 */
+    builtin = xfcb_builtinSystemSample(system);
+    if ((!sample || !sample[0]) && builtin && builtin[0]) sample = builtin;
     if (!sample || !sample[0]) return NULL; /* 无样例：保持纯族名。 */
     /* Qt 族名与样例之间推进 "  "（两个空格，qfontcombobox.cpp:258）。 */
     familyLen = XStrlen(family);
@@ -2005,18 +2125,34 @@ static int xfcb_findFamilyIndex(const XFontComboBox* self, const char* family,
  * @details Qt 6.8 qfontcombobox.cpp:321 原文：
  *          `family == fi.family() || family.startsWith(fi.family() + " [")`
  *          ——`family` 是列表条目，`fi.family()` 是解析出的真实族。
- *          精确比大小写不敏感（fi.family() 已规范大小写，条目同为规范名）；
+ *          `QString::operator==`/`startsWith` 缺省**区分大小写**
+ *          （QString==QString 走 qstring.h:773-774 comparesEqual →
+ *          qstring.cpp:1393-1397 equalStrings 逐 UTF-16 码元精确比；
+ *          startsWith 缺省参 `cs = Qt::CaseSensitive` qstring.h:422，
+ *          实现 qstring.cpp:5474-5477）——大小写归一由 QFontInfo 解析
+ *          负责（fi.family() 恒为平台规范名）。
+ *          故解析成功（resolved==fi.family() 等价物）时按**逐字节精确**比；
+ *          平台解析不可用/失败的回退档（resolved=请求族原文，Qt 无对应物）
+ *          沿用既有大小写不敏感形状。
  *          foundry 形态 `族 [foundry]` 由 Qt `initFontDef` 产出
  *          （qfontdatabase.cpp:478-479 `family + " [" + foundry + "]"`）。
  *          startsWith 是 Qt `QString::startsWith(fi.family() + " [")` 的
  *          逐字节前缀语义：前 prefixLen 字节等于解析族，紧接一个空格与 '['。
+ * @param text 列表条目文本（UTF-8）。
+ * @param resolved 解析族（解析成功为平台规范名，失败回退请求族原文）。
+ * @param prefixLen resolved 的字节长度。
+ * @param caseSensitive true=按 Qt QString 缺省区分大小写（resolved 来自
+ *        平台解析）；false=回退档沿用大小写不敏感。
  */
 static bool xfcb_entryMatchesResolved(const char* text, const char* resolved,
-                                      size_t prefixLen)
+                                      size_t prefixLen, bool caseSensitive)
 {
+    int cmp;
     if (!text) return false;
     if (XStrlen(text) < prefixLen) return false;
-    if (XStrncasecmp(text, resolved, prefixLen) == 0) {
+    cmp = caseSensitive ? XStrncmp(text, resolved, prefixLen)
+                        : XStrncasecmp(text, resolved, prefixLen);
+    if (cmp == 0) {
         size_t len = XStrlen(text);
         if (len == prefixLen) return true;                 /* 精确命中 */
         if (len >= prefixLen + 2 && text[prefixLen] == ' ' &&
@@ -2034,8 +2170,12 @@ static bool xfcb_entryMatchesResolved(const char* text, const char* resolved,
  *          " [")`，把最后一个命中写进 offset——与 Qt updateModel 的循环
  *          逐条覆盖 offset 完全一致（:308-322），故同时存在精确条目与
  *          foundry 条目时以列表中**靠后**的为准。
- *          解析族与请求族不同时，请求族原文也参与比对（兼容未接入平台解析
- *          能力的构建：resolved==family 时天然等价，不额外命中）。
+ *          Qt 只拿 QFontInfo 解析族比对（qfontcombobox.cpp:306/:321），
+ *          请求族原文不参与扫描；解析失败回退请求族（candidate==family）
+ *          时按既有大小写不敏感形状比对——Qt 侧 QFontInfo 恒有解析结果，
+ *          该回退档没有对应物，仅供未接入平台解析能力的构建兜底。
+ *          解析成功档的比较按 Qt QString 缺省**区分大小写**（见
+ *          xfcb_entryMatchesResolved @details）。
  * @return 命中索引（Qt 的 offset 语义：最后一个命中）；未命中 -1。
  */
 static int xfcb_findResolvedFamilyIndex(const XFontComboBox* self,
@@ -2044,6 +2184,7 @@ static int xfcb_findResolvedFamilyIndex(const XFontComboBox* self,
     char resolved[256];
     const char* candidate = family;
     size_t prefixLen;
+    bool resolvedOk = false;
     int i;
     int n;
     int found = -1;
@@ -2051,30 +2192,29 @@ static int xfcb_findResolvedFamilyIndex(const XFontComboBox* self,
 #if XPLATFORMFONTDATABASE_ON
     if (XPlatformFontDatabase_resolveFamily(family, resolved,
                                             sizeof(resolved)) &&
-        resolved[0])
+        resolved[0]) {
         candidate = resolved;
+        resolvedOk = true;
+    }
 #endif
     prefixLen = XStrlen(candidate);
     n = XComboBox_count((XComboBox*)self);
     for (i = 0; i < n; ++i) {
         const char* text = XComboBox_itemText_2((XComboBox*)self, i);
-        if (xfcb_entryMatchesResolved(text, candidate, prefixLen))
+        if (xfcb_entryMatchesResolved(text, candidate, prefixLen, resolvedOk))
             found = i;                 /* Qt: 逐条覆盖 offset，末次命中为准。 */
-        /* 请求族与解析族不同：请求族原文也按同一判据参与（无解析能力档
-         * 或解析收敛到缺省族但对应用户显式请求了另一在列族时仍能命中）。 */
-        if (candidate != family && XStrcmp(candidate, family) != 0) {
-            size_t reqLen = XStrlen(family);
-            if (xfcb_entryMatchesResolved(text, family, reqLen))
-                found = i;
-        }
+        /* [2026-12-10 翻正] 只按解析族比对——Qt updateModel 只判
+         * `family == fi.family() || family.startsWith(fi.family() + " [")`
+         * （qfontcombobox.cpp:321），请求族原文不参与同一扫描；解析失败
+         * 回退请求族（candidate==family）沿用既有大小写不敏感形状。 */
     }
     return found;
 }
 
 /** @brief 选中指定索引并收敛编辑框显示文本（同索引但编辑文本分叉时）。
  * @details 回填文本取**命中条目自身文本**（XComboBox_itemText_2）而非
- *          调用方传入的族名：setCurrentFamily 的大小写不敏感命中
- *          （"dejavu sans" → 条目 "DejaVu Serif"）与 ③ 分支的控件字体
+ *          调用方传入的族名：平台解析归一命中（"dejavu sans" 经
+ *          QFontInfo 等价解析 → 条目 "DejaVu Serif"）与 ③ 分支的控件字体
  *          族解析（未知族 → 应用缺省族，Qt QFontInfo 口径）里，条目
  *          文本才是本族的标准形态；回填调用方原文会把未命中/小写输入
  *          原样写回编辑框（对标 Qt setCurrentFont 后 currentText 收敛
@@ -2173,11 +2313,18 @@ void* XFontComboBox_currentFontChanged_signal(
  *    FontRole 整行字体，只能把 `"族名  sample"` 拼成同一串，样例与族名
  *    共用行字体（没有第二个 run 的族字体）。行文本走内部模型 DisplayRole，
  *    闭态 currentText/currentFamily 仍取 XComboBox 的 m_items（纯族名）。
- * ② 未登记系统样例：Qt 在 `sampleText` 为空且 `system != Any` 时回退内置
- *    `QFontDatabase::writingSystemSample(system)`（:260）；本库无内置样本
- *    表 ⇒ 不拼样例（仅显式登记过的族级/系统级样例生效）。
+ * ② 未登记系统样例：Qt 在 `sampleText` 为空时回退内置
+ *    `QFontDatabase::writingSystemSample(system)`（:260）；本库内建样例表
+ *    `xfcb_builtinSystemSamples` 逐系统逐值照抄 Qt
+ *    （qfontdatabase.cpp:2068-2143），弹层回退链已对齐（族级 → 系统级 →
+ *    内建 → 纯族名）；sampleTextForSystem/ForFont **查询入口**仍只回
+ *    自定义登记（Qt getter 同口径，qfontcombobox.cpp:571-575/:595-599，
+ *    内建回退只发生在弹层组装 xfcb_popupRowText）。
  * ③ `writingSystem == Any` 时 Qt 逐族检测 `writingSystemForFont` 再选系统级
- *    样例（:206 / :253-254）；本库绘制期无逐族检测 ⇒ 此时仅族级样例生效。
+ *    样例（:206 / :253-254），且 Any+无自定义时不画样例（:257 外层闸）；
+ *    本库绘制期无逐族检测 ⇒ Any 维度直接取**内建 Any 样例（AaBbzZ）**，
+ *    缺省弹层每行「族名␣␣样例」与 Qt 真机形态同形（Qt 多数行取 Latin 等
+ *    具体系统样例，本库统一为 Any 样例——登记的有界差异）。
  * ④ 外部 `setModel` 安装的模型是借用（内容归安装方，见 XComboBox_setModel
  *    注释），本库不向其中写行文本 ⇒ 样例仅对内部模型的弹层生效。
  * ⑤ sampleTextForFont/System 的 XString* 版未设置返回**空串对象**

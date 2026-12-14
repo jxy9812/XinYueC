@@ -26,6 +26,33 @@
 #include <string.h>
 
 /* ========================================================================== */
+/*                  诊断：最近一次复位原因（见头文件声明）                      */
+/* ========================================================================== */
+
+/* [2026-12-13 诊断] 判线是「链路莫名断开」最常见的终局：只 reset 不留痕，
+ * 现场/门禁只能从外部反推。这里记一个进程级原因短标签，供
+ * XLinkSession_lastResetReason() 直接回答「会话为什么被回收」。 */
+static char g_xlinkResetReason[40] = "none";
+
+static void xlinkSessionNoteResetReason(const char* why)
+{
+    size_t n;
+    if (!why)
+        return;
+    n = strlen(why);
+    if (n >= sizeof(g_xlinkResetReason))
+        n = sizeof(g_xlinkResetReason) - 1u;
+    XMemcpy(g_xlinkResetReason, why, n);
+    g_xlinkResetReason[n] = '\0';
+}
+
+const char* XLinkSession_lastResetReason(void)
+{
+    return g_xlinkResetReason;
+}
+
+
+/* ========================================================================== */
 /*                  内部工具（异步驱动接线与自动握手）                         */
 /* ========================================================================== */
 
@@ -235,7 +262,7 @@ void XLinkSession_init(XLinkSession* obj)
 {
     if (!obj)
         return;
-    memset(obj, 0, sizeof(XLinkSession));
+    XMemset(obj, 0, sizeof(XLinkSession));
     XObject_init((XObject*)obj);
     XClassSetVtable(obj, XLinkSession);
     /* 收发缓冲全生命周期一次性申请，稳态收发零堆分配。 */
@@ -276,7 +303,7 @@ void XLinkSession_init(XLinkSession* obj)
     obj->m_authUser = XString_create_utf8("");
     obj->m_authPendingUser = XString_create_utf8("");
 #endif
-    memset(&obj->m_stats, 0, sizeof(obj->m_stats));
+    XMemset(&obj->m_stats, 0, sizeof(obj->m_stats));
 }
 
 XLinkSession* XLinkSession_create(void)
@@ -348,8 +375,8 @@ static bool XLinkSessionPrivate_isDataTypeValid(XLinkDataType dataType)
 /** @brief 清空待应答表与订阅表（换设备/断链时调用）。 */
 static void XLinkSessionPrivate_clearTables(XLinkSession* self)
 {
-    memset(self->m_pending, 0, sizeof(self->m_pending));
-    memset(self->m_subscriptions, 0, sizeof(self->m_subscriptions));
+    XMemset(self->m_pending, 0, sizeof(self->m_pending));
+    XMemset(self->m_subscriptions, 0, sizeof(self->m_subscriptions));
     /* 订阅占用位图随表一起作废：只清表不清位图，重挂后旧位残留会让
        新订阅被误判"已占用"而静默丢失（订阅位图泄漏根修）。 */
     self->m_subscriptionUsed = 0;
@@ -384,7 +411,7 @@ static bool XLinkSessionPrivate_addPending(XLinkSession* self, uint32_t id,
                 /* payload 为 NULL 的非法组合由 send 校验拒绝并出表，
                    这里不再重复判错，仅防快照时解引用空指针。 */
                 if (length > 0 && payload)
-                    memcpy(self->m_pending[i].m_payload, payload, length);
+                    XMemcpy(self->m_pending[i].m_payload, payload, length);
             } else {
                 /* 超长不可重试：不快照；0xFF 哨兵永不满足重试额度判定 */
                 self->m_pending[i].m_payloadLen = 0;
@@ -500,11 +527,11 @@ static void XLinkSessionPrivate_authConclude(XLinkSession* self,
                                       : (status == XLinkAuthStatus_BadPassword
                                              ? "bad password"
                                              : "authentication rejected"));
-        memset(&result, 0, sizeof(result));
+        XMemset(&result, 0, sizeof(result));
         result.m_status = status;
         result.m_role = 0;
         result.m_textLen = (uint16_t)strlen(text);
-        memcpy(result.m_text, text, result.m_textLen);
+        XMemcpy(result.m_text, text, result.m_textLen);
         /* 失败结果不带证明；编解码要求 32 字节字段，全 0 即可。 */
         if (XLinkAuth_encodeResult(&result, buf, sizeof(buf), &len))
             XLinkSessionPrivate_sendAuthFrame(self,
@@ -589,15 +616,15 @@ static void XLinkSessionPrivate_handleAuthRequest(XLinkSession* self,
     }
 
     /* 重置本连接的挑战上下文（同一连接重试时换新盐与新 nonce）。 */
-    memset(self->m_authHash, 0, sizeof(self->m_authHash));
-    memset(self->m_authNonce, 0, sizeof(self->m_authNonce));
+    XMemset(self->m_authHash, 0, sizeof(self->m_authHash));
+    XMemset(self->m_authNonce, 0, sizeof(self->m_authNonce));
     self->m_authIterations = 0;
     self->m_authPendingRole = XLinkAuthRole_Anonymous;
     if (self->m_authPendingUser)
         XContainer_clear_base((XContainer*)self->m_authPendingUser);
     self->m_authChallengeSent = false;
 
-    memset(&challenge, 0, sizeof(challenge));
+    XMemset(&challenge, 0, sizeof(challenge));
     challenge.m_method = (uint8_t)XLinkAuthMethod_IteratedHmac;
     if (!XLinkAuth_randomFill(challenge.m_nonce, XLINK_AUTH_NONCE_BYTES)) {
         XLinkSessionPrivate_authConclude(self, XLinkAuthStatus_Rejected, true,
@@ -614,8 +641,8 @@ static void XLinkSessionPrivate_handleAuthRequest(XLinkSession* self,
         uint8_t lookupSalt[XLINK_AUTH_SALT_BYTES];
         int lookup;
 
-        memset(lookupHash, 0, sizeof(lookupHash));
-        memset(lookupSalt, 0, sizeof(lookupSalt));
+        XMemset(lookupHash, 0, sizeof(lookupHash));
+        XMemset(lookupSalt, 0, sizeof(lookupSalt));
         lookup = self->m_authLookup(self->m_authLookupUserData,
                                     request.m_name, lookupSalt, &iterations,
                                     lookupHash, &lookupRole);
@@ -644,8 +671,8 @@ static void XLinkSessionPrivate_handleAuthRequest(XLinkSession* self,
                 return;
             }
             challenge.m_iterations = XLINK_AUTH_HASH_ITERATIONS;
-            memset(self->m_authHash, 0, sizeof(self->m_authHash));
-            memcpy(self->m_authNonce, challenge.m_nonce,
+            XMemset(self->m_authHash, 0, sizeof(self->m_authHash));
+            XMemcpy(self->m_authNonce, challenge.m_nonce,
                    XLINK_AUTH_NONCE_BYTES);
             self->m_authIterations = challenge.m_iterations;
             if (self->m_authPendingUser)
@@ -665,11 +692,11 @@ static void XLinkSessionPrivate_handleAuthRequest(XLinkSession* self,
         /* 命中：挑战必须携带**账户存储的盐**与迭代次数——客户端据此
            派生 H，服务端才能用同一 H 复算应答。若这里换新盐，双方 H
            不同，应答必然不匹配。 */
-        memcpy(challenge.m_salt, lookupSalt, XLINK_AUTH_SALT_BYTES);
+        XMemcpy(challenge.m_salt, lookupSalt, XLINK_AUTH_SALT_BYTES);
         challenge.m_iterations = iterations;
-        memcpy(self->m_authNonce, challenge.m_nonce, XLINK_AUTH_NONCE_BYTES);
+        XMemcpy(self->m_authNonce, challenge.m_nonce, XLINK_AUTH_NONCE_BYTES);
         self->m_authIterations = iterations;
-        memcpy(self->m_authHash, lookupHash, XLINK_AUTH_NONCE_BYTES);
+        XMemcpy(self->m_authHash, lookupHash, XLINK_AUTH_NONCE_BYTES);
         XLinkAuth_secureZero(lookupHash, sizeof(lookupHash));
         self->m_authPendingRole = lookupRole;
         if (self->m_authPendingUser)
@@ -708,7 +735,7 @@ static void XLinkSessionPrivate_handleAuthResponse(XLinkSession* self,
         return;
     }
 
-    memset(expected, 0, sizeof(expected));
+    XMemset(expected, 0, sizeof(expected));
     if (!XLinkAuth_computeResponse(self->m_authHash, self->m_authNonce,
                                    expected)) {
         XLinkAuth_secureZero(expected, sizeof(expected));
@@ -732,7 +759,7 @@ static void XLinkSessionPrivate_handleAuthResponse(XLinkSession* self,
         XLinkAuthResultPayload result;
         uint8_t buf[4 + XLINK_AUTH_TEXT_BYTES + XLINK_AUTH_NONCE_BYTES];
         size_t len = 0;
-        memset(&result, 0, sizeof(result));
+        XMemset(&result, 0, sizeof(result));
         result.m_status = XLinkAuthStatus_Ok;
         result.m_role = self->m_authPendingRole;
         result.m_textLen = 0;
@@ -787,11 +814,11 @@ static void XLinkSessionPrivate_handleAuthChallenge(XLinkSession* self,
     }
 
     /* 保存挑战上下文（用于校验服务端证明）。 */
-    memcpy(self->m_authNonce, challenge.m_nonce, XLINK_AUTH_NONCE_BYTES);
+    XMemcpy(self->m_authNonce, challenge.m_nonce, XLINK_AUTH_NONCE_BYTES);
     self->m_authIterations = challenge.m_iterations;
 
-    memset(computed, 0, sizeof(computed));
-    memset(self->m_authHash, 0, sizeof(self->m_authHash));
+    XMemset(computed, 0, sizeof(computed));
+    XMemset(self->m_authHash, 0, sizeof(self->m_authHash));
     if (!self->m_authRespond(self->m_authRespondUserData, &challenge, &method,
                              computed, self->m_authHash)) {
         XLinkAuth_secureZero(computed, sizeof(computed));
@@ -799,10 +826,10 @@ static void XLinkSessionPrivate_handleAuthChallenge(XLinkSession* self,
         return;
     }
 
-    memset(&response, 0, sizeof(response));
+    XMemset(&response, 0, sizeof(response));
     response.m_method = method;
     response.m_len = XLINK_AUTH_NONCE_BYTES;
-    memcpy(response.m_response, computed, XLINK_AUTH_NONCE_BYTES);
+    XMemcpy(response.m_response, computed, XLINK_AUTH_NONCE_BYTES);
     XLinkAuth_secureZero(computed, sizeof(computed));
 
     if (!XLinkAuth_encodeResponse(&response, buf, sizeof(buf), &len)
@@ -840,7 +867,7 @@ static void XLinkSessionPrivate_handleAuthResult(XLinkSession* self,
 
     /* 校验服务端证明：只有持有同一 H 的一方才能算出正确 proof。
        若客户端尚未保存 H（应由应答回调侧填写），这里按"无法验证"处理。 */
-    memset(expectedProof, 0, sizeof(expectedProof));
+    XMemset(expectedProof, 0, sizeof(expectedProof));
     if (self->m_authIterations == 0
         || !XLinkAuth_computeServerProof(self->m_authHash, self->m_authNonce,
                                          expectedProof)
@@ -989,7 +1016,7 @@ static void XLinkSessionPrivate_onFrame(XLinkSession* self,
                         const char* pendingUser =
                             XString_toUtf8(self->m_authPendingUser);
                         size_t nameLen = pendingUser ? strlen(pendingUser) : 0;
-                        memset(&request, 0, sizeof(request));
+                        XMemset(&request, 0, sizeof(request));
                         if (nameLen == 0 || nameLen >= XLINK_AUTH_NAME_BYTES) {
                             /* 无用户名：无法登录，按 AuthRequired 断开。 */
                             uint8_t reason = XLinkGoodbyeReason_AuthRequired;
@@ -999,7 +1026,7 @@ static void XLinkSessionPrivate_onFrame(XLinkSession* self,
                             return;
                         }
                         request.m_nameLen = (uint8_t)nameLen;
-                        memcpy(request.m_name, pendingUser, nameLen);
+                        XMemcpy(request.m_name, pendingUser, nameLen);
                         if (!XLinkAuth_encodeRequest(&request, authBuf,
                                                     sizeof(authBuf), &authLen)
                             || !XLinkSessionPrivate_sendAuthFrame(
@@ -1060,6 +1087,7 @@ static void XLinkSessionPrivate_onFrame(XLinkSession* self,
         case XLinkSessionCode_Heartbeat:
             break; /* 心跳已在 pump 的静默判线中体现，无需额外处理 */
         case XLinkSessionCode_Goodbye:
+            xlinkSessionNoteResetReason("goodbye");
             XLinkSession_reset(self);
             break;
 #if XLINK_AUTH_ON
@@ -1161,9 +1189,9 @@ static void XLinkSessionPrivate_txAppend(XLinkSession* self,
     first = self->m_txQueueCap - self->m_txTail;
     if (first > length)
         first = length;
-    memcpy(&self->m_txQueue[self->m_txTail], data, first);
+    XMemcpy(&self->m_txQueue[self->m_txTail], data, first);
     if (length > first)
-        memcpy(&self->m_txQueue[0], data + first, length - first);
+        XMemcpy(&self->m_txQueue[0], data + first, length - first);
     self->m_txTail = (self->m_txTail + length) % self->m_txQueueCap;
     self->m_txUsed += length;
 }
@@ -1262,10 +1290,13 @@ static uint32_t XLinkSessionPrivate_consumeFrames(XLinkSession* self,
     uint32_t consumed = 0;
 
     while (available - consumed >= XLINK_HEADER_SIZE) {
-        memcpy(hdrBuf, &self->m_rxBuffer[consumed], XLINK_HEADER_SIZE);
+        XMemcpy(hdrBuf, &self->m_rxBuffer[consumed], XLINK_HEADER_SIZE);
         if (!XLinkCodec_decodeHeader(hdrBuf, XLINK_HEADER_SIZE, &frame)) {
             /* 协议违例：直接断链并作废本轮缓冲，不让畸形帧进入业务层。 */
+            XPrintf("XLinkSession: 协议违例 available=%u consumed=%u\n",
+                    (unsigned)available, (unsigned)consumed);
             self->m_stats.m_protocolErrors++;
+            xlinkSessionNoteResetReason("protocol-error");
             XLinkSession_reset(self);
             return XLINK_HEADER_SIZE;
         }
@@ -1427,6 +1458,7 @@ void XLinkSession_onDisconnected(XLinkSession* self)
      * 设备本身不在此关闭——生命周期归持有者。 */
     XPrintf("[xlsess] 传输断开，会话复位（原 state=%d，积压=%uB）\n",
             (int)self->m_state, (unsigned)self->m_txUsed);
+    xlinkSessionNoteResetReason("peer-disconnected");
     XLinkSession_reset(self);
 }
 
@@ -1476,6 +1508,7 @@ void XLinkSession_pump(XLinkSession* self, uint32_t nowMs)
             self->m_authStartTick = nowMs;
         else if (nowMs >= self->m_authStartTick
                  && (nowMs - self->m_authStartTick) > self->m_authTimeoutMs) {
+            xlinkSessionNoteResetReason("auth-timeout");
             XLinkSessionPrivate_authFail(self, XLinkAuthStatus_Timeout, true);
             return;
         }
@@ -1532,7 +1565,7 @@ void XLinkSession_pump(XLinkSession* self, uint32_t nowMs)
             if (consumed > 0 && consumed <= self->m_rxFilled) {
                 uint32_t left = self->m_rxFilled - consumed;
                 if (left > 0)
-                    memmove(self->m_rxBuffer, &self->m_rxBuffer[consumed], left);
+                    XMemmove(self->m_rxBuffer, &self->m_rxBuffer[consumed], left);
                 self->m_rxFilled = left;
             }
             /* onFrame 可能已复位会话：链路已作废，立即停止抽干。 */
@@ -1577,6 +1610,7 @@ void XLinkSession_pump(XLinkSession* self, uint32_t nowMs)
     if (XLINK_HEARTBEAT_TIMEOUT_MS > 0 && self->m_lastTxProgressTick != 0
         && self->m_txUsed > 0 && nowMs >= self->m_lastTxProgressTick
         && (nowMs - self->m_lastTxProgressTick) > XLINK_HEARTBEAT_TIMEOUT_MS) {
+        xlinkSessionNoteResetReason("tx-silence");
         XPrintf("XLinkSession: 发方向判线（持续写失败 %ums > %ums，积压 %uB，"
                 "本链路累计收 %llu / 发 %llu 字节）\n",
                 (unsigned)(nowMs - self->m_lastTxProgressTick),
@@ -1594,6 +1628,7 @@ void XLinkSession_pump(XLinkSession* self, uint32_t nowMs)
     if (self->m_txDesyncKickMs > 0 && self->m_desyncSinceTick != 0
         && self->m_txUsed > 0 && nowMs >= self->m_desyncSinceTick
         && (nowMs - self->m_desyncSinceTick) > self->m_txDesyncKickMs) {
+        xlinkSessionNoteResetReason("tx-desync");
         XPrintf("XLinkSession: 推送失步踢线（队满拒帧 %u 次，失步 %ums > %ums "
                 "未排空，积压 %uB，本链路累计收 %llu / 发 %llu 字节）\n",
                 (unsigned)self->m_txOverflowFrames,
@@ -1611,6 +1646,7 @@ void XLinkSession_pump(XLinkSession* self, uint32_t nowMs)
     if (XLINK_HEARTBEAT_TIMEOUT_MS > 0 && self->m_lastReceiveTick != 0
         && nowMs >= self->m_lastReceiveTick
         && (nowMs - self->m_lastReceiveTick) > XLINK_HEARTBEAT_TIMEOUT_MS) {
+        xlinkSessionNoteResetReason("heartbeat-silence");
         /* [永久诊断 2026-11-04] 静默判线是"联调时链路莫名断开"最常见的
          * 终局，过去只 reset、不留任何痕迹，排查只能从外部（netstat/对端
          * 日志）反推。这里保留一行可观测记录：空闲时长 + 本链路累计收发
@@ -1792,11 +1828,11 @@ static bool XLinkSessionPrivate_sendWithPrefix(XLinkSession* self,
             return false;
     }
 
-    memcpy(buf, hdrBuf, XLINK_HEADER_SIZE);
+    XMemcpy(buf, hdrBuf, XLINK_HEADER_SIZE);
     if (prefixLen > 0)
-        memcpy(&buf[XLINK_HEADER_SIZE], prefix, prefixLen);
+        XMemcpy(&buf[XLINK_HEADER_SIZE], prefix, prefixLen);
     if (length > 0)
-        memcpy(&buf[XLINK_HEADER_SIZE + prefixLen], payload, length);
+        XMemcpy(&buf[XLINK_HEADER_SIZE + prefixLen], payload, length);
 
     written = XIODevice_write_1(self->m_device, (const char*)buf, total);
 #if XLINK_TX_QUEUE_BYTES == 0

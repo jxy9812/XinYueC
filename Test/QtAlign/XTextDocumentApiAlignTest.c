@@ -218,6 +218,151 @@ XQ_TEST(XTextDocumentApi, layoutRoundTripAndInvalidation)
     XClassDelete((XClass*)doc);
 }
 
+/* ==================== ①-b 换布局器的信号通知（Qt setLayout 收尾） ==== */
+
+/** @brief 一条布局器相关信号事件（顺序断言用）。 */
+typedef struct XtdaLayoutEvent
+{
+    int kind;   /**< 0=documentLayoutChanged 1=contentsChange 2=contentsChanged。 */
+    int from;   /**< contentsChange 起点。 */
+    int removed;/**< contentsChange 移除数。 */
+    int added;  /**< contentsChange 新增数。 */
+} XtdaLayoutEvent;
+
+#define XTDA_LAYOUT_EVENT_MAX 16
+static XtdaLayoutEvent s_xtdaLayoutEvents[XTDA_LAYOUT_EVENT_MAX];
+static int s_xtdaLayoutEventN;
+
+static void xtda_resetLayoutEvents(void) { s_xtdaLayoutEventN = 0; }
+
+static void xtda_slotLayoutChanged(XObject* receiver, XVarList* args)
+{
+    XtdaLayoutEvent* ev;
+    (void)receiver;
+    (void)args;
+    if (s_xtdaLayoutEventN >= XTDA_LAYOUT_EVENT_MAX) return;
+    ev = &s_xtdaLayoutEvents[s_xtdaLayoutEventN++];
+    ev->kind = 0;
+    ev->from = ev->removed = ev->added = 0;
+}
+
+static void xtda_slotContentsChange3(XObject* receiver, XVarList* args)
+{
+    XtdaLayoutEvent* ev;
+    (void)receiver;
+    if (s_xtdaLayoutEventN >= XTDA_LAYOUT_EVENT_MAX) return;
+    ev = &s_xtdaLayoutEvents[s_xtdaLayoutEventN++];
+    ev->kind = 1;
+    XVarList_args_3(args, int, from, int, removed, int, added);
+    ev->from = from;
+    ev->removed = removed;
+    ev->added = added;
+}
+
+static void xtda_slotContentsChangedNoArg(XObject* receiver, XVarList* args)
+{
+    XtdaLayoutEvent* ev;
+    (void)receiver;
+    (void)args;
+    if (s_xtdaLayoutEventN >= XTDA_LAYOUT_EVENT_MAX) return;
+    ev = &s_xtdaLayoutEvents[s_xtdaLayoutEventN++];
+    ev->kind = 2;
+    ev->from = ev->removed = ev->added = 0;
+}
+
+/** @brief 断言事件序列恰为 expected（kind/from/removed/added 逐条）。 */
+static void xtda_expectLayoutEvents(const XtdaLayoutEvent* expected, int n,
+                                    const char* what)
+{
+    int i;
+    if (s_xtdaLayoutEventN != n) {
+        xq_fail_at(__FILE__, __LINE__, "%s：事件数应 %d 实际 %d",
+                   what ? what : "", n, s_xtdaLayoutEventN);
+        return;
+    }
+    for (i = 0; i < n; ++i) {
+        xq_check_impl(s_xtdaLayoutEvents[i].kind == expected[i].kind
+                          && s_xtdaLayoutEvents[i].from == expected[i].from
+                          && s_xtdaLayoutEvents[i].removed == expected[i].removed
+                          && s_xtdaLayoutEvents[i].added == expected[i].added,
+                      "布局器信号事件序列", __FILE__, __LINE__,
+                      "%s：第 %d 条实际 kind=%d (%d,%d,%d) 期望 kind=%d (%d,%d,%d)",
+                      what ? what : "", i, s_xtdaLayoutEvents[i].kind,
+                      s_xtdaLayoutEvents[i].from, s_xtdaLayoutEvents[i].removed,
+                      s_xtdaLayoutEvents[i].added, expected[i].kind,
+                      expected[i].from, expected[i].removed, expected[i].added);
+    }
+}
+
+/**
+ * 验收①-b：换布局器还发 contentsChange(0, 0, characterCount)（Qt
+ * QTextDocumentPrivate::setLayout，qtextdocument_p.cpp:264-287：emit
+ * documentLayoutChanged 后 `emit q->contentsChange(0, 0, length())`——
+ * inContentsChange 只是内部递归防护，信号对外照发——再对新布局器调
+ * documentChanged(0, 0, length())；length() = 本库 characterCount 同
+ * 单位）。旧行为（只发 documentLayoutChanged）会被本用例杀死。
+ * 另外 Qt 的 setLayout **不发**无参 contentsChanged()（那是 finishEdit
+ * 的），文档内容与 characterCount 也不因换布局器而变。
+ */
+XQ_TEST(XTextDocumentApi, layoutSwapNotifiesContentsChange)
+{
+    XTextDocument* doc;
+    XTextDocumentLayout* lay2;
+    XTextDocumentLayout* lay3;
+    XtdaLayoutEvent expected[2];
+
+    doc = XTextDocument_create();
+    XQ_REQUIRE(doc != NULL);
+    XTextDocument_setPlainText(doc, "abc");
+    XQ_EQ_I64(XTextDocument_characterCount(doc), 4); /* "abc"+块分隔符。 */
+
+    XObject_connect((XObject*)doc,
+                    (size_t)XTextDocument_documentLayoutChanged_signal(doc),
+                    (XObject*)doc, xtda_slotLayoutChanged,
+                    XConnectionType_Direct);
+    XObject_connect((XObject*)doc,
+                    (size_t)XTextDocument_contentsChange_signal(doc, 0, 0, 0),
+                    (XObject*)doc, xtda_slotContentsChange3,
+                    XConnectionType_Direct);
+    XObject_connect((XObject*)doc,
+                    (size_t)XTextDocument_contentsChanged_signal(doc),
+                    (XObject*)doc, xtda_slotContentsChangedNoArg,
+                    XConnectionType_Direct);
+
+    /* ① 接管档换入外部布局器：documentLayoutChanged -> contentsChange(0,0,4)。 */
+    xtda_resetLayoutEvents();
+    lay2 = XTextDocumentLayout_create();
+    XQ_REQUIRE(lay2 != NULL);
+    XTextDocument_setDocumentLayout_ref(doc, lay2);
+    XQ_CHECK(XTextDocument_documentLayout(doc) == lay2);
+    expected[0].kind = 0; expected[0].from = 0;
+    expected[0].removed = 0; expected[0].added = 0;
+    expected[1].kind = 1; expected[1].from = 0;
+    expected[1].removed = 0; expected[1].added = 4;
+    xtda_expectLayoutEvents(expected, 2, "ref 换布局器");
+    /* 换布局器不动文本：无参 contentsChanged() 不发、字符数不变。 */
+    XQ_EQ_I64(XTextDocument_characterCount(doc), 4);
+
+    /* ② 借用档换入：同一 Qt 路径（setLayout）⇒ 同样两条通知。 */
+    xtda_resetLayoutEvents();
+    lay3 = XTextDocumentLayout_create();
+    XQ_REQUIRE(lay3 != NULL);
+    XTextDocument_setDocumentLayout_borrow(doc, lay3);
+    XQ_CHECK(XTextDocument_documentLayout(doc) == lay3);
+    xtda_expectLayoutEvents(expected, 2, "borrow 换布局器");
+
+    /* ③ 换入 NULL：Qt setLayout(nullptr) 同路径——documentLayoutChanged +
+     * contentsChange(0,0,length()) 照发（documentChanged 因无布局器跳过）。 */
+    xtda_resetLayoutEvents();
+    XTextDocument_setDocumentLayout_ref(doc, NULL);
+    XQ_CHECK(XTextDocument_documentLayout(doc) == NULL);
+    xtda_expectLayoutEvents(expected, 2, "换入 NULL");
+
+    XClassDelete((XClass*)doc);
+    /* lay2 已被文档接管（_ref），随文档析构释放，不再单独删。 */
+    XClassDelete((XClass*)lay3); /* 借用档归调用方释放。 */
+}
+
 /* ==================== ② 分页 ==================== */
 
 /**
@@ -1351,7 +1496,7 @@ XQ_TEST(XTextDocumentApi, framesAndObjects)
             XQ_CHECK(XTextDocument_object(doc, idx, &obj));
             XQ_EQ_I64(obj.m_type, 1);
             XQ_EQ_I64(obj.m_objectIndex, idx);
-            /* objectForFormat 规则①：ObjectIndex 属性定位（Qt
+            /* objectForFormat 唯一判据：ObjectIndex 属性定位（Qt
              * QTextDocumentPrivate::objectForFormat：f.objectIndex()）。 */
             XTextFormat_init(&fmt, XTextFormatType_CharFormat);
             XTextFormat_setProperty_int(&fmt, XTextFormatProperty_ObjectIndex,
@@ -1359,21 +1504,21 @@ XQ_TEST(XTextDocumentApi, framesAndObjects)
             XQ_CHECK(XTextDocument_objectForFormat(doc, &fmt, &obj));
             XQ_EQ_I64(obj.m_objectIndex, idx);
             XTextFormat_deinit(&fmt);
-            /* 规则②：ObjectType=ImageObject(1) ⇒ 首个图片对象。 */
+            /* [Q68 对齐 2026-12-11] 只有 ObjectType=ImageObject(1)、
+             * 无 ObjectIndex ⇒ Qt 侧 f.objectIndex()=-1 ⇒ nullptr；旧实现的
+             * 「首个图片对象」回落必须已删除（旧行为此处返回 true ⇒ 本断言红）。 */
             XTextFormat_init(&fmt, XTextFormatType_CharFormat);
             XTextFormat_setProperty_int(&fmt, XTextFormatProperty_ObjectType,
                                         1);
-            XQ_CHECK(XTextDocument_objectForFormat(doc, &fmt, &obj));
-            XQ_EQ_I64(obj.m_type, 1);
-            XQ_EQ_I64(obj.m_objectIndex, idx);
-            /* 规则③：ImageName 指向**不存在**的资源名 ⇒ 回落首个图片
-             * 对象（头注口径「同名优先，无则首个」）。 */
+            XQ_CHECK_MSG(!XTextDocument_objectForFormat(doc, &fmt, &obj),
+                         "无 ObjectIndex 时 ObjectType 不得回落首个图片对象");
+            /* 只有 ImageName ⇒ 同样未命中；旧实现的「同名/首个图片」
+             * 回落必须已删除。 */
             XTextFormat_setProperty_string(&fmt,
                                            XTextFormatProperty_ImageName,
                                            "no-such-image.png");
-            XQ_CHECK(XTextDocument_objectForFormat(doc, &fmt, &obj));
-            XQ_EQ_I64(obj.m_type, 1);
-            XQ_EQ_I64(obj.m_objectIndex, idx);
+            XQ_CHECK_MSG(!XTextDocument_objectForFormat(doc, &fmt, &obj),
+                         "无 ObjectIndex 时 ImageName 不得回落图片对象");
             XTextFormat_deinit(&fmt);
         }
         /* 表格单元格对象（type=3，携带表格索引与行列）。 */
@@ -1390,14 +1535,14 @@ XQ_TEST(XTextDocumentApi, framesAndObjects)
                 XQ_CHECK_MSG(obj.m_tableIndex >= 0, "单元格对象应带表格索引");
                 XQ_CHECK_MSG(obj.m_row >= 0 && obj.m_col >= 0,
                              "单元格对象应带行列号");
-                /* 规则②：ObjectType=TableCellObject(3) ⇒ 首个表格单元格
-                 * 对象（Qt 枚举值 qtextformat.h:263-270）。 */
+                /* [Q68 对齐 2026-12-11] 只有 ObjectType=TableCellObject(3)、
+                 * 无 ObjectIndex ⇒ 未命中（Qt objectIndex()=-1）；旧实现的
+                 * 「首个单元格对象」回落必须已删除。 */
                 XTextFormat_init(&fmt, XTextFormatType_CharFormat);
                 XTextFormat_setProperty_int(&fmt,
                                             XTextFormatProperty_ObjectType, 3);
-                XQ_CHECK(XTextDocument_objectForFormat(doc, &fmt, &obj));
-                XQ_EQ_I64(obj.m_type, 3);
-                XQ_EQ_I64(obj.m_objectIndex, cellIdx);
+                XQ_CHECK_MSG(!XTextDocument_objectForFormat(doc, &fmt, &obj),
+                             "无 ObjectIndex 时 ObjectType 不得回落单元格对象");
                 XTextFormat_deinit(&fmt);
             }
         }
@@ -1458,7 +1603,7 @@ XQ_TEST(XTextDocumentApi, framesAndObjects)
     /* ==== [T1 2026-12-03] 对象索引缓存：命中 / 失效重建 ====
      * 对齐 Qt 的「对象注册表 + 变更即失效」机制：首次查询建缓存，重复查询
      * 命中（代数不变）；任何文本/格式变更令缓存失效（代数递增、条目数随
-     * 内容变化），下一次查询重建且 objectForFormat 三规则不退化。 */
+     * 内容变化），下一次查询重建且 objectForFormat 的 ObjectIndex 判据不退化。 */
     {
         XTextDocument* cdoc = XTextDocument_create();
         XImage img;
@@ -1483,7 +1628,7 @@ XQ_TEST(XTextDocumentApi, framesAndObjects)
         XQ_CHECK(XTextDocument_object(cdoc, 0, &obj));
         XQ_EQ_I64(XTextDocument_objectCacheGeneration(cdoc), gen0);
         XQ_EQ_I64(XTextDocument_objectCacheCount(cdoc), cnt0);
-        /* objectForFormat 三规则在缓存命中态仍成立。 */
+        /* objectForFormat 的 ObjectIndex 判据在缓存命中态仍成立。 */
         XTextFormat_init(&fmt, XTextFormatType_CharFormat);
         XTextFormat_setProperty_int(&fmt, XTextFormatProperty_ObjectIndex, 0);
         XQ_CHECK(XTextDocument_objectForFormat(cdoc, &fmt, &obj));
@@ -1509,6 +1654,143 @@ XQ_TEST(XTextDocumentApi, framesAndObjects)
         XQ_EQ_I64(obj.m_type, 1);
         XClassDelete((XClass*)cdoc);
     }
+    XClassDelete((XClass*)doc);
+}
+
+/**
+ * @brief [Q68 对齐 2026-12-11] objectForFormat 严格 = ObjectIndex 单判据。
+ * @details Qt 6.8 原文：objectForFormat(f) = objectForIndex(f.objectIndex())
+ *          （qtextdocument_p.cpp:1600-1603）；objectIndex() 无属性/非 int
+ *          返回 -1（qtextformat.cpp:1277-1285），objectForIndex(-1)=nullptr
+ *          （:1580-1583）。旧 X 实现的 ObjectType/ImageName 回落会给无
+ *          ObjectIndex 的格式返回对象——与本用例断言相反，能杀死旧行为。
+ */
+XQ_TEST(XTextDocumentApi, objectForFormatOnlyObjectIndex)
+{
+    XTextDocument* doc = XTextDocument_create();
+    XImage img;
+    XTextObject obj;
+    XTextFormat fmt;
+
+    XQ_REQUIRE(doc != NULL);
+    XImage_init_ex(&img, 2, 2, XImageFormat_ARGB32);
+    XImage_fill(&img, 0xFF00FF00u);
+    XQ_REQUIRE(XTextDocument_insertImageName(doc, "first.png", &img) >= 0);
+    XQ_REQUIRE(XTextDocument_insertImageName(doc, "second.png", &img) >= 0);
+    XClassDeinit((XClass*)&img);
+
+    /* 两张图片 ⇒ 对象 0/1（均 type=ImageObject）。 */
+    XQ_REQUIRE(XTextDocument_object(doc, 0, &obj));
+    XQ_EQ_I64(obj.m_type, 1);
+    XQ_REQUIRE(XTextDocument_object(doc, 1, &obj));
+    XQ_EQ_I64(obj.m_type, 1);
+
+    /* ① ImageName 指向**真实存在**的图片、无 ObjectIndex ⇒ 未命中
+     *    （旧行为「同名优先」会返回图片 0 ⇒ 本断言红）。 */
+    XTextFormat_init(&fmt, XTextFormatType_CharFormat);
+    XTextFormat_setProperty_string(&fmt, XTextFormatProperty_ImageName,
+                                   "first.png");
+    XQ_CHECK_MSG(!XTextDocument_objectForFormat(doc, &fmt, &obj),
+                 "仅 ImageName（即使同名）不得定位对象");
+    XTextFormat_deinit(&fmt);
+
+    /* ② ObjectType=ImageObject(1)、无 ObjectIndex ⇒ 未命中。 */
+    XTextFormat_init(&fmt, XTextFormatType_CharFormat);
+    XTextFormat_setProperty_int(&fmt, XTextFormatProperty_ObjectType, 1);
+    XQ_CHECK_MSG(!XTextDocument_objectForFormat(doc, &fmt, &obj),
+                 "仅 ObjectType 不得定位对象");
+    XTextFormat_deinit(&fmt);
+
+    /* ③ 负 ObjectIndex ⇒ 未命中（Qt objectForIndex(-1)=nullptr）。 */
+    XTextFormat_init(&fmt, XTextFormatType_CharFormat);
+    XTextFormat_setProperty_int(&fmt, XTextFormatProperty_ObjectIndex, -1);
+    XQ_CHECK_MSG(!XTextDocument_objectForFormat(doc, &fmt, &obj),
+                 "负 ObjectIndex 不得定位对象");
+    XTextFormat_deinit(&fmt);
+
+    /* ④ 越界 ObjectIndex ⇒ 未命中。 */
+    XTextFormat_init(&fmt, XTextFormatType_CharFormat);
+    XTextFormat_setProperty_int(&fmt, XTextFormatProperty_ObjectIndex, 99);
+    XQ_CHECK_MSG(!XTextDocument_objectForFormat(doc, &fmt, &obj),
+                 "越界 ObjectIndex 不得定位对象");
+    XTextFormat_deinit(&fmt);
+
+    /* ⑤ ObjectIndex=1 与 ObjectType/ImageName 同在 ⇒ 以 ObjectIndex 为准，
+     *   返回对象 1（不是同名图片 0）；证明单判据未被回落干扰。 */
+    XTextFormat_init(&fmt, XTextFormatType_CharFormat);
+    XTextFormat_setProperty_int(&fmt, XTextFormatProperty_ObjectIndex, 1);
+    XTextFormat_setProperty_int(&fmt, XTextFormatProperty_ObjectType, 1);
+    XTextFormat_setProperty_string(&fmt, XTextFormatProperty_ImageName,
+                                   "first.png");
+    XQ_CHECK(XTextDocument_objectForFormat(doc, &fmt, &obj));
+    XQ_EQ_I64(obj.m_objectIndex, 1);
+    XTextFormat_deinit(&fmt);
+
+    XClassDelete((XClass*)doc);
+}
+
+/**
+ * @brief [Q68 对齐 2026-12-11] findBlockByLineNumber 按**视觉行号**映射块。
+ * @details Qt 6.8 qtextdocument.cpp:1687-1691 `findNode(line, 2)`（field 2 =
+ *          每块视觉行数，qtextobject.cpp:1393-1410）；软折行时多行同块，
+ *          越界/负 ⇒ 无效块。旧 X 实现把行号当块号，在本用例必然错位/越界。
+ */
+XQ_TEST(XTextDocumentApi, findBlockByLineNumberVisualRows)
+{
+    XTextDocument* doc = xtda_makeDoc();
+    XTextDocumentLayout* lay;
+    XTextDocLayoutRow row;
+    XSizeF ps;
+    const XTDBlock* b0;
+    const XTDBlock* b1;
+    int rows;
+    int i;
+    int b0Rows;
+
+    XQ_REQUIRE(doc != NULL);
+    lay = XTextDocument_documentLayout(doc);
+    XQ_REQUIRE(lay != NULL);
+    ps.width = 200.0f;
+    ps.height = -1.0f; /* 不分页，行表顺序 = 文档顺序 */
+    XTextDocument_setPageSize(doc, ps);
+
+    /* 单块 8 词 @200px ⇒ 软折成多行（XTextPrint rowLevelPageBreak 同款口径）。 */
+    for (i = 0; i < 8; ++i)
+        XTextDocument_appendText(doc, i < 7 ? "ABCDEFGHIJ " : "ABCDEFGHIJ", NULL);
+    XQ_REQUIRE(XTextDocument_blockCount(doc) == 1);
+    rows = XTextDocumentLayout_rowCount(lay);
+    XQ_CHECK_MSG(rows >= 3, "单块应软折成多行（实得 %d）", rows);
+    for (i = 0; i < rows; ++i) {
+        XQ_REQUIRE(XTextDocumentLayout_rowAt(lay, i, &row));
+        XQ_EQ_I64(row.m_blockIndex, 0);
+    }
+    b0 = XTextDocument_findBlockByNumber(doc, 0);
+    XQ_REQUIRE(b0 != NULL);
+    /* 每个视觉行都映射回块 0：旧实现第 1 行起即取块 1 / NULL ⇒ 红。 */
+    for (i = 0; i < rows; ++i)
+        XQ_CHECK_MSG(XTextDocument_findBlockByLineNumber(doc, i) == b0,
+                     "视觉行 %d 应属块 0（旧口径错取块 %d）", i, i);
+    b0Rows = rows;
+
+    /* 追加第 2 块（另 4 词）：行表继续，行号 b0Rows.. 属块 1。 */
+    XTextDocument_appendBlock(doc, NULL);
+    for (i = 0; i < 4; ++i)
+        XTextDocument_appendText(doc, i < 3 ? "ABCDEFGHIJ " : "ABCDEFGHIJ", NULL);
+    XQ_REQUIRE(XTextDocument_blockCount(doc) == 2);
+    rows = XTextDocumentLayout_rowCount(lay);
+    XQ_CHECK_MSG(rows > b0Rows, "追加块后总视觉行数应增加");
+    b1 = XTextDocument_findBlockByNumber(doc, 1);
+    XQ_REQUIRE(b1 != NULL);
+    for (i = b0Rows; i < rows; ++i)
+        XQ_CHECK_MSG(XTextDocument_findBlockByLineNumber(doc, i) == b1,
+                     "视觉行 %d 应属块 1（旧口径错取块 %d）", i, i);
+
+    /* 越界 / 负行号 ⇒ NULL（Qt findNode 返回 0 ⇒ 无效块）。 */
+    XQ_CHECK_MSG(XTextDocument_findBlockByLineNumber(doc, rows) == NULL,
+                 "等于总行数的行号应越界返回 NULL");
+    XQ_CHECK_MSG(XTextDocument_findBlockByLineNumber(doc, -1) == NULL,
+                 "负行号应返回 NULL");
+    XQ_CHECK(XTextDocument_findBlockByLineNumber(NULL, 0) == NULL);
     XClassDelete((XClass*)doc);
 }
 

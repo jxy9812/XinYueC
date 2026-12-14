@@ -147,7 +147,7 @@ static XDeviceUsbSpeed xusbSpeed(int speed)
 static void xusbFillInfo(libusb_device* device, uint32_t controller, XDeviceUsbDeviceInfo* info)
 {
     struct libusb_device_descriptor d;
-    memset(info, 0, sizeof(*info));
+    XMemset(info, 0, sizeof(*info));
     info->m_controller = controller;
     info->m_bus = libusb_get_bus_number(device);
     info->m_address = libusb_get_device_address(device);
@@ -179,7 +179,7 @@ static bool xusbMatchSerial(libusb_device_handle* handle, uint8_t index, const c
     if (!wanted) return true;
     if (!handle || !index) return false;
     length = libusb_get_string_descriptor_ascii(handle, index, buffer, sizeof(buffer));
-    return length >= 0 && strlen(wanted) == (size_t)length && memcmp(wanted, buffer, (size_t)length) == 0;
+    return length >= 0 && strlen(wanted) == (size_t)length && XMemcmp(wanted, buffer, (size_t)length) == 0;
 }
 
 static bool xusbRefreshConfig(XPosixUsbDevice* d)
@@ -188,12 +188,12 @@ static bool xusbRefreshConfig(XPosixUsbDevice* d)
     int result;
     if (d->m_configuration) libusb_free_config_descriptor(d->m_configuration);
     d->m_configuration = NULL;
-    if (!d->m_activeConfiguration) { memset(d->m_alternate, 0, sizeof(d->m_alternate)); return true; }
+    if (!d->m_activeConfiguration) { XMemset(d->m_alternate, 0, sizeof(d->m_alternate)); return true; }
     result = libusb_get_config_descriptor_by_value(d->m_device,
                                                    (uint8_t)d->m_activeConfiguration, &config);
     if (result != LIBUSB_SUCCESS) { xusbSetDeviceError(d, result); return false; }
     d->m_configuration = config;
-    memset(d->m_alternate, 0, sizeof(d->m_alternate));
+    XMemset(d->m_alternate, 0, sizeof(d->m_alternate));
     return true;
 }
 
@@ -264,11 +264,11 @@ static void LIBUSB_CALL xusbAsyncCallback(struct libusb_transfer* native)
         }
     }
     xusbRemoveTransfer(transfer->m_device, transfer);
-    memset(&event, 0, sizeof(event));
+    XMemset(&event, 0, sizeof(event));
     event.m_result = result; event.m_transferred = transferred;
     event.m_context = XDeviceUsbCallbackContext_Process;
     transfer->m_callback(transfer->m_device, transfer->m_id, &event, transfer->m_userData);
-    libusb_free_transfer(native); free(transfer);
+    libusb_free_transfer(native); XFree_System(transfer);
 }
 
 static int xusbSubmit(XPosixUsbDevice* d, const XDeviceUsbTransferRequest* request,
@@ -296,10 +296,10 @@ static int xusbSubmit(XPosixUsbDevice* d, const XDeviceUsbTransferRequest* reque
         packets = (int)((request->m_length + (size_t)packet - 1u) / (size_t)packet);
         if (packets <= 0 || packets > 1024) return LIBUSB_ERROR_INVALID_PARAM;
     }
-    transfer = (XPosixUsbTransfer*)calloc(1, sizeof(*transfer));
+    transfer = (XPosixUsbTransfer*)XCalloc_System(1, sizeof(*transfer));
     if (!transfer) return LIBUSB_ERROR_NO_MEM;
     transfer->m_native = libusb_alloc_transfer(packets);
-    if (!transfer->m_native) { free(transfer); return LIBUSB_ERROR_NO_MEM; }
+    if (!transfer->m_native) { XFree_System(transfer); return LIBUSB_ERROR_NO_MEM; }
     transfer->m_device = d; transfer->m_callback = callback; transfer->m_userData = userData;
     transfer->m_id = d->m_nextTransferId++;
     if (transfer->m_id == XDEVICE_USB_INVALID_TRANSFER_ID) transfer->m_id = d->m_nextTransferId++;
@@ -317,7 +317,7 @@ static int xusbSubmit(XPosixUsbDevice* d, const XDeviceUsbTransferRequest* reque
     transfer->m_next = d->m_transfers; d->m_transfers = transfer;
     result = libusb_submit_transfer(transfer->m_native);
     if (result != LIBUSB_SUCCESS) {
-        xusbRemoveTransfer(d, transfer); libusb_free_transfer(transfer->m_native); free(transfer);
+        xusbRemoveTransfer(d, transfer); libusb_free_transfer(transfer->m_native); XFree_System(transfer);
         return result;
     }
     if (id) *id = transfer->m_id;
@@ -354,7 +354,7 @@ static XDeviceUsbTransferResult xusbSyncIso(XPosixUsbDevice* d, uint8_t endpoint
     if (packets <= 0 || packets > 1024) return XDeviceUsbTransferResult_InvalidArgument;
     transfer = libusb_alloc_transfer(packets);
     if (!transfer) return XDeviceUsbTransferResult_ResourceError;
-    memset(&sync, 0, sizeof(sync));
+    XMemset(&sync, 0, sizeof(sync));
     libusb_fill_iso_transfer(transfer, d->m_handle, endpoint, (unsigned char*)data, (int)length,
                              packets, xusbSyncCallback, &sync,
                              timeoutMs > 0 ? (unsigned int)timeoutMs : 0u);
@@ -384,13 +384,13 @@ static int LIBUSB_CALL xusbHotplug(libusb_context* context, libusb_device* devic
                                    libusb_hotplug_event event, void* userData)
 { XPosixUsbController* c = (XPosixUsbController*)userData; (void)context; (void)device; (void)event; if (c) c->m_nativeChanged = 1; return 0; }
 
-static void xusbFreeSnapshot(XPosixUsbController* c) { if (c) { free(c->m_snapshot); c->m_snapshot = NULL; c->m_snapshotCount = 0; } }
+static void xusbFreeSnapshot(XPosixUsbController* c) { if (c) { XFree_System(c->m_snapshot); c->m_snapshot = NULL; c->m_snapshotCount = 0; } }
 static bool xusbBuildSnapshot(XPosixUsbController* c, XPosixUsbSnapshot** output, size_t* count)
 {
     libusb_device** list = NULL; ssize_t length; size_t i; XPosixUsbSnapshot* snapshot;
     *output = NULL; *count = 0; length = libusb_get_device_list(c->m_context, &list);
     if (length < 0) { xusbSetControllerError(c, (int)length); return false; }
-    snapshot = length ? (XPosixUsbSnapshot*)calloc((size_t)length, sizeof(*snapshot)) : NULL;
+    snapshot = length ? (XPosixUsbSnapshot*)XCalloc_System((size_t)length, sizeof(*snapshot)) : NULL;
     if (length && !snapshot) { libusb_free_device_list(list, 1); xusbSetControllerError(c, LIBUSB_ERROR_NO_MEM); return false; }
     for (i = 0; i < (size_t)length; ++i) xusbFillInfo(list[i], c->m_controller, &snapshot[i].m_info);
     libusb_free_device_list(list, 1); *output = snapshot; *count = (size_t)length; return true;
@@ -406,7 +406,7 @@ void* XDeviceUsbHost_platformControllerCreate(const XDeviceUsbControllerConfig* 
 {
     XPosixUsbController* c;
     if (!config) { if (error) *error = XDeviceUsbError_InvalidArgument; return NULL; }
-    c = (XPosixUsbController*)calloc(1, sizeof(*c)); if (!c) { if (error) *error = XDeviceUsbError_Resource; return NULL; }
+    c = (XPosixUsbController*)XCalloc_System(1, sizeof(*c)); if (!c) { if (error) *error = XDeviceUsbError_Resource; return NULL; }
     c->m_controller = config->m_controller; c->m_lastError = XDeviceUsbError_None; c->m_hotplugHandle = -1;
     if (error) *error = XDeviceUsbError_None; return c;
 }
@@ -414,7 +414,7 @@ bool XDeviceUsbHost_platformControllerOpen(void* handle, const XDeviceUsbControl
 { XPosixUsbController* c = (XPosixUsbController*)handle; int result; (void)config; if (!c) return false; result = libusb_init(&c->m_context); if (result != 0) { xusbSetControllerError(c, result); if (error) *error = c->m_lastError; return false; } if (error) *error = XDeviceUsbError_None; return true; }
 void XDeviceUsbHost_platformControllerClose(void* handle)
 { XPosixUsbController* c = (XPosixUsbController*)handle; if (!c) return; if (c->m_hotplugRegistered) libusb_hotplug_deregister_callback(c->m_context, c->m_hotplugHandle); c->m_hotplugRegistered = false; xusbFreeSnapshot(c); if (c->m_context) libusb_exit(c->m_context); c->m_context = NULL; }
-void XDeviceUsbHost_platformControllerDelete(void* handle) { free(handle); }
+void XDeviceUsbHost_platformControllerDelete(void* handle) { XFree_System(handle); }
 bool XDeviceUsbHost_platformControllerEnumerate(void* handle, XDeviceUsbEnumerateCallback callback, void* userData)
 {
     XPosixUsbController* c = (XPosixUsbController*)handle; libusb_device** list = NULL; ssize_t length, i;
@@ -440,8 +440,8 @@ XDeviceUsbProcessResult XDeviceUsbHost_platformControllerProcessEvents(void* han
     timeout.tv_sec = timeoutMs / 1000; timeout.tv_usec = (timeoutMs % 1000) * 1000; result = libusb_handle_events_timeout_completed(c->m_context, &timeout, &completed); if (result != 0) { xusbSetControllerError(c, result); return XDeviceUsbProcessResult_Error; }
     if (!c->m_hotplugCallback) return completed ? XDeviceUsbProcessResult_Event : XDeviceUsbProcessResult_Timeout;
     if (!xusbBuildSnapshot(c, &current, &currentCount)) return XDeviceUsbProcessResult_Error;
-    for (i = 0; i < c->m_snapshotCount; ++i) if (xusbFindSnapshot(current, currentCount, &c->m_snapshot[i].m_info) == currentCount) { XDeviceUsbHotplugEvent e; memset(&e, 0, sizeof(e)); e.m_type = XDeviceUsbHotplugEventType_Removed; e.m_device = c->m_snapshot[i].m_info; c->m_hotplugCallback(c, &e, c->m_hotplugUserData); changed = true; }
-    for (i = 0; i < currentCount; ++i) { size_t old = xusbFindSnapshot(c->m_snapshot, c->m_snapshotCount, &current[i].m_info); if (old == c->m_snapshotCount || !xusbSameInfo(&c->m_snapshot[old].m_info, &current[i].m_info)) { XDeviceUsbHotplugEvent e; memset(&e, 0, sizeof(e)); e.m_type = old == c->m_snapshotCount ? XDeviceUsbHotplugEventType_Arrived : XDeviceUsbHotplugEventType_Changed; e.m_device = current[i].m_info; c->m_hotplugCallback(c, &e, c->m_hotplugUserData); changed = true; } }
+    for (i = 0; i < c->m_snapshotCount; ++i) if (xusbFindSnapshot(current, currentCount, &c->m_snapshot[i].m_info) == currentCount) { XDeviceUsbHotplugEvent e; XMemset(&e, 0, sizeof(e)); e.m_type = XDeviceUsbHotplugEventType_Removed; e.m_device = c->m_snapshot[i].m_info; c->m_hotplugCallback(c, &e, c->m_hotplugUserData); changed = true; }
+    for (i = 0; i < currentCount; ++i) { size_t old = xusbFindSnapshot(c->m_snapshot, c->m_snapshotCount, &current[i].m_info); if (old == c->m_snapshotCount || !xusbSameInfo(&c->m_snapshot[old].m_info, &current[i].m_info)) { XDeviceUsbHotplugEvent e; XMemset(&e, 0, sizeof(e)); e.m_type = old == c->m_snapshotCount ? XDeviceUsbHotplugEventType_Arrived : XDeviceUsbHotplugEventType_Changed; e.m_device = current[i].m_info; c->m_hotplugCallback(c, &e, c->m_hotplugUserData); changed = true; } }
     xusbFreeSnapshot(c); c->m_snapshot = current; c->m_snapshotCount = currentCount; c->m_nativeChanged = 0; return changed ? XDeviceUsbProcessResult_Event : XDeviceUsbProcessResult_Timeout;
 }
 XDeviceUsbFeatures XDeviceUsbHost_platformControllerFeatures(void* handle)
@@ -462,7 +462,7 @@ void* XDeviceUsbHost_platformDeviceOpen(void* handle, const XDeviceUsbDeviceSele
         result = libusb_open(list[i], &native); if (result != 0) break;
         if (!xusbMatchSerial(native, descriptor.iSerialNumber, s->m_serialNumber_utf8)) { libusb_close(native); continue; }
         if (matches++ != s->m_index) { libusb_close(native); continue; }
-        d = (XPosixUsbDevice*)calloc(1, sizeof(*d)); if (!d) { libusb_close(native); result = LIBUSB_ERROR_NO_MEM; break; }
+        d = (XPosixUsbDevice*)XCalloc_System(1, sizeof(*d)); if (!d) { libusb_close(native); result = LIBUSB_ERROR_NO_MEM; break; }
         d->m_controller = c; d->m_device = libusb_ref_device(list[i]); d->m_handle = native; d->m_descriptor = descriptor; d->m_nextTransferId = 1; d->m_lastError = XDeviceUsbError_None;
 #if defined(LIBUSB_API_VERSION) && LIBUSB_API_VERSION >= 0x01000102
         { int ar = libusb_set_auto_detach_kernel_driver(native, 1); (void)ar; }
@@ -477,7 +477,7 @@ void XDeviceUsbHost_platformDeviceClose(void* handle)
     XPosixUsbDevice* d = (XPosixUsbDevice*)handle; if (!d) return;
     while (d->m_transfers) { XPosixUsbTransfer* t = d->m_transfers; libusb_cancel_transfer(t->m_native); { struct timeval tv = { 0, 10000 }; libusb_handle_events_timeout(d->m_controller->m_context, &tv); } }
     if (d->m_handle) { uint8_t i; for (i = 0; i < 32; ++i) if (d->m_claimedInterfaces & (UINT32_C(1) << i)) libusb_release_interface(d->m_handle, i); libusb_close(d->m_handle); }
-    if (d->m_configuration) libusb_free_config_descriptor(d->m_configuration); if (d->m_device) libusb_unref_device(d->m_device); free(d);
+    if (d->m_configuration) libusb_free_config_descriptor(d->m_configuration); if (d->m_device) libusb_unref_device(d->m_device); XFree_System(d);
 }
 bool XDeviceUsbHost_platformDeviceGetInfo(void* handle, XDeviceUsbDeviceInfo* info)
 { XPosixUsbDevice* d = (XPosixUsbDevice*)handle; if (!d || !info) return false; xusbFillInfo(d->m_device, d->m_controller->m_controller, info); info->m_activeConfiguration = (uint8_t)d->m_activeConfiguration; return true; }
@@ -500,7 +500,7 @@ bool XDeviceUsbHost_platformDeviceSetAlternateSetting(void* handle, uint8_t numb
 size_t XDeviceUsbHost_platformDeviceEndpointCount(void* handle, uint8_t number, uint8_t alternate)
 { const struct libusb_interface_descriptor* s = xusbInterface((XPosixUsbDevice*)handle, number, alternate); return s ? s->bNumEndpoints : 0; }
 bool XDeviceUsbHost_platformDeviceGetEndpointInfo(void* handle, uint8_t number, uint8_t alternate, size_t index, XDeviceUsbEndpointInfo* info)
-{ const struct libusb_endpoint_descriptor* e = xusbEndpoint((XPosixUsbDevice*)handle, number, alternate, index); if (!e || !info) return false; memset(info, 0, sizeof(*info)); info->m_address = e->bEndpointAddress; info->m_transferType = (XDeviceUsbTransferType)(e->bmAttributes & 3u); info->m_maxPacketSize = e->wMaxPacketSize; info->m_interval = e->bInterval; info->m_interfaceNumber = number; info->m_alternateSetting = alternate; return true; }
+{ const struct libusb_endpoint_descriptor* e = xusbEndpoint((XPosixUsbDevice*)handle, number, alternate, index); if (!e || !info) return false; XMemset(info, 0, sizeof(*info)); info->m_address = e->bEndpointAddress; info->m_transferType = (XDeviceUsbTransferType)(e->bmAttributes & 3u); info->m_maxPacketSize = e->wMaxPacketSize; info->m_interval = e->bInterval; info->m_interfaceNumber = number; info->m_alternateSetting = alternate; return true; }
 bool XDeviceUsbHost_platformDeviceClearHalt(void* handle, XDeviceUsbEndpointAddress endpoint)
 { XPosixUsbDevice* d = (XPosixUsbDevice*)handle; int result = d ? libusb_clear_halt(d->m_handle, endpoint) : LIBUSB_ERROR_INVALID_PARAM; if (result != 0 && d) xusbSetDeviceError(d, result); return result == 0; }
 bool XDeviceUsbHost_platformDeviceReset(void* handle)
@@ -533,6 +533,7 @@ void XDeviceUsbHost_platformDeviceClearError(void* handle) { if (handle) xusbSet
 #else
 #define XDEVICE_USB_PLATFORM_STUB_HOST_ONLY
 #include "../../../XDeviceUsb_platform_stub.inc"
+#include "XMemory.h"
 #undef XDEVICE_USB_PLATFORM_STUB_HOST_ONLY
 #endif
 #endif

@@ -372,7 +372,10 @@ static int xtest_file_count(const char* dirUtf8)
     XClassDelete(path);
     if (!dir) return -1;
     if (!XDir_exists_1(dir)) { XClassDelete((XClass*)dir); return -1; }
-    entries = XDir_entryList_1(dir, XDir_Files, XDir_NoSort);
+    /* [2026-12-12 全量回归修复] 版本目录里 .verify 是隐藏文件；XDir_Files
+     * 不含隐藏位（QDir::Files 同义）⇒ 原实现数到 1 而断言 2，恒红。按
+     * 「目录内全部文件」语义补 XDir_Hidden。 */
+    entries = XDir_entryList_1(dir, XDir_Files | XDir_Hidden, XDir_NoSort);
     count = entries ? (int)XStringList_size_base((const XContainer*)entries) : -1;
     if (entries) XClassDelete(entries);
     XClassDelete((XClass*)dir);
@@ -1583,8 +1586,14 @@ static bool t_storedir_flow(void)
     XTEST_CHECK(store != NULL);
     if (!store) return false;
     /* staging：3 块写入 + 空块。 */
-    XTEST_CHECK(XUpgradeStore_stageBegin_base(store, "app", "2.0.0", 0, &err)
-                == XUpgradeError_Ok);
+    {
+        XUpgradeError rc = XUpgradeStore_stageBegin_base(store, "app", "2.0.0",
+                                                        0, &err);
+        if (rc != XUpgradeError_Ok)
+            XPrintf("    [诊断] stageBegin rc=%d err=%s\n", (int)rc,
+                    err ? err : "(null)");
+        XTEST_CHECK(rc == XUpgradeError_Ok);
+    }
     XTEST_CHECK(XUpgradeStore_stageWrite_base(store, chunkA, sizeof(chunkA)) == XUpgradeError_Ok);
     XTEST_CHECK(XUpgradeStore_stageWrite_base(store, chunkB, sizeof(chunkB)) == XUpgradeError_Ok);
     XTEST_CHECK(XUpgradeStore_stageWrite_base(store, chunkA, 0) == XUpgradeError_Ok);

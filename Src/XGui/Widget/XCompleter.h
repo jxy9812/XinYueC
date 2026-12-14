@@ -208,6 +208,11 @@ typedef struct XCompleter
      *  文本），随 rebuild 同步；角色面已随 GAP-05 逐角色数据槽放开
      *  （任意角色经模型 dataRole 取数）。 */
     struct XCompleterProxyModel* m_proxy;
+    /** 尾部追加（本类拥有）：最近一次 complete() 时生效的前缀快照。
+     *  Qt 6.8 `complete()`（qcompleter.cpp:1500-1526）不重建候选、不重置
+     *  当前行；过滤只在 setCompletionPrefix() 时做。X 旧实现每次 complete
+     *  都 rebuild ⇒ 当前导航行被打回 0。快照用于「前缀未变即跳过重建」。 */
+    XString* m_completedPrefix;
 } XCompleter;
 
 /* ==================== 生命周期（对标 QCompleter 构造） ==================== */
@@ -517,6 +522,17 @@ void XCompleter_complete_2(XCompleter* self, const XRect* rect);
  * @return     无返回值。
  */
 void XCompleter_hidePopup(XCompleter* self);
+
+/**
+ * @brief      采纳当前候选并发射 activated 信号对（Qt 6.8
+ *             QCompleterPrivate::_q_complete(index, false)，
+ *             qcompleter.cpp:847-877；由 eventFilter 的 Return/Enter/Tab
+ *             采纳路径调用，:1394-1400）。
+ * @details    按当前完成行发 activatedIndex(row) + activated(text)；
+ *             不改变当前行/文本（写回编辑框由宿主 XLineControl 承担）。
+ * @param      self 目标补全对象；可为 NULL（无操作）。
+ */
+void XCompleter_acceptCurrent(XCompleter* self);
 
 /**
  * @brief      查询当前补全文本的拷贝（对标 QCompleter::currentCompletion）。

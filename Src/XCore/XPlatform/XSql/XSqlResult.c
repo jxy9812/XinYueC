@@ -5,6 +5,7 @@
 #if XSQL_ON
 
 #include "XSqlResult.h"
+#include "XMemory.h"
 
 #include <string.h>
 
@@ -340,7 +341,7 @@ XVtable* XSqlResult_class_init(void)
 void XSqlResult_init(XSqlResult* result, const XSqlDriver* driver)
 {
     if (!result) return;
-    memset(((unsigned char*)result) + sizeof(XClass), 0, sizeof(*result) - sizeof(XClass));
+    XMemset(((unsigned char*)result) + sizeof(XClass), 0, sizeof(*result) - sizeof(XClass));
     XClass_init((XClass*)result);
     XClassSetVtable(result, XSqlResult);
     result->m_driver = driver;
@@ -358,7 +359,7 @@ XSqlResult* XSqlResult_create_ex(XMemoryType memory, const XSqlDriver* driver)
 {
     XSqlResult* result = (XSqlResult*)XMemory_malloc(sizeof(XSqlResult), memory);
     if (!result) return NULL;
-    memset(result, 0, sizeof(*result));
+    XMemset(result, 0, sizeof(*result));
     XSqlResult_init(result, driver);
     Set_Class_Memory(result, memory); Set_Class_IsHeap(result, true);
     return result;

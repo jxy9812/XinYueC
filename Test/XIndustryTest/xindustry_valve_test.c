@@ -15,6 +15,7 @@
  *             轻量点模型无错误码，故障语义由业务层（阀）承载。
  */
 #include "XChannel/XIoChannelGroup.h"
+#include "XMemory.h"
 #include "XChannel/XIoLink.h"
 #include "XSolenoidValve.h"
 #include "XObject.h"
@@ -179,7 +180,7 @@ static void XTestLink_init(XTestLink* obj, bool asyncMode)
     if (!obj) return;
     XIoLink_init(&obj->m_base);
     XClassGetVtable(obj) = XTestLink_class_init();
-    memset(&obj->m_last, 0, sizeof(XTestLink) - sizeof(XIoLink));
+    XMemset(&obj->m_last, 0, sizeof(XTestLink) - sizeof(XIoLink));
     obj->m_async = asyncMode;
 }
 
@@ -237,7 +238,7 @@ typedef struct ValveFixture {
 
 static void fixtureInit(ValveFixture* fx, bool asyncMode)
 {
-    memset(fx, 0, sizeof(*fx));
+    XMemset(fx, 0, sizeof(*fx));
     fx->grp = XIoChannelGroup_create();
     fx->link = (XTestLink*)XMemory_malloc(sizeof(XTestLink), XCLASS_DEFAULT_MEMORY_TYPE);
     XTestLink_init(fx->link, asyncMode);

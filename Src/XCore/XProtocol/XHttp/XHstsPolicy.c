@@ -77,7 +77,7 @@ void XHstsPolicy_init(XHstsPolicy* self)
 {
     if (!self)
         return;
-    memset(self, 0, sizeof(*self));
+    XMemset(self, 0, sizeof(*self));
     XClass_init((XClass*)self);
     XClassSetVtable(self, XHstsPolicy);
     self->m_host = XByteArray_create();
@@ -198,7 +198,7 @@ bool XHstsPolicy_equals(const XHstsPolicy* lhs, const XHstsPolicy* rhs)
     size = lhs->m_host ? XContainer_size_base((const XContainer*)lhs->m_host) : 0;
     if (size != (rhs->m_host ? XContainer_size_base((const XContainer*)rhs->m_host) : 0))
         return false;
-    return size == 0 || memcmp(XByteArray_constData(lhs->m_host),
+    return size == 0 || XMemcmp(XByteArray_constData(lhs->m_host),
                                XByteArray_constData(rhs->m_host), size) == 0;
 }
 

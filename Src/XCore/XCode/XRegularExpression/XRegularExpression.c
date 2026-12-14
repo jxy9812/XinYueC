@@ -51,7 +51,7 @@ static XRegularExpressionData* XRegularExpression_data_create(void)
     XRegularExpressionData* data = (XRegularExpressionData*)XMalloc_System(sizeof(XRegularExpressionData));
     if (!data) return NULL;
 
-    memset(data, 0, sizeof(*data));
+    XMemset(data, 0, sizeof(*data));
     XAtomic_init(data->m_refCount, 1);
     XString_init(&data->m_pattern);
     XString_init(&data->m_errorString);
@@ -270,7 +270,7 @@ static int XRegularExpression_captureIndexForName(const XRegularExpressionData* 
         bool equal = false;
         if (utf16Name) {
             equal = utf16Length == currentLength &&
-                    memcmp(utf16Name, currentName, currentLength * sizeof(uint16_t)) == 0;
+                    XMemcmp(utf16Name, currentName, currentLength * sizeof(uint16_t)) == 0;
         } else if (nameString) {
             XString* current = XString_create_with_length_utf16(currentName, currentLength);
             equal = current && XString_equals(current, nameString, XChar_CaseSensitive);
@@ -597,7 +597,7 @@ static void VXRegularExpressionMatch_copy(XRegularExpressionMatch* dest,
         size_t bytes = src->m_capturedCount * 2 * sizeof(int64_t);
         dest->m_capturedOffsets = (int64_t*)XMalloc_System(bytes);
         if (dest->m_capturedOffsets)
-            memcpy(dest->m_capturedOffsets, src->m_capturedOffsets, bytes);
+            XMemcpy(dest->m_capturedOffsets, src->m_capturedOffsets, bytes);
         else
             dest->m_capturedCount = 0;
     }
@@ -711,7 +711,7 @@ XVtable* XRegularExpressionMatchIterator_class_init(void)
 void XRegularExpression_init(XRegularExpression* expression)
 {
     if (!expression) return;
-    memset(expression, 0, sizeof(*expression));
+    XMemset(expression, 0, sizeof(*expression));
     XClass_init(expression);
     XClassSetVtable(expression, XRegularExpression);
     expression->m_data = XRegularExpression_data_create();
@@ -720,7 +720,7 @@ void XRegularExpression_init(XRegularExpression* expression)
 void XRegularExpressionMatch_init(XRegularExpressionMatch* match)
 {
     if (!match) return;
-    memset(match, 0, sizeof(*match));
+    XMemset(match, 0, sizeof(*match));
     XClass_init(match);
     XClassSetVtable(match, XRegularExpressionMatch);
     XRegularExpression_init(&match->m_regularExpression);
@@ -732,7 +732,7 @@ void XRegularExpressionMatch_init(XRegularExpressionMatch* match)
 void XRegularExpressionMatchIterator_init(XRegularExpressionMatchIterator* iterator)
 {
     if (!iterator) return;
-    memset(iterator, 0, sizeof(*iterator));
+    XMemset(iterator, 0, sizeof(*iterator));
     XClass_init(iterator);
     XClassSetVtable(iterator, XRegularExpressionMatchIterator);
     XRegularExpression_init(&iterator->m_regularExpression);

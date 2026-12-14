@@ -208,7 +208,7 @@ static void ta_onCliDisconnected(XObject* sender, XVarList* args)
 
 static void ta_resetTopo(TaTopo* t)
 {
-    memset(t, 0, sizeof(*t));
+    XMemset(t, 0, sizeof(*t));
 }
 
 /** @brief 拓扑搭建: 离屏顶层 + 服务端(host+attach 回环 A 端) + 可选
@@ -357,7 +357,7 @@ typedef struct TaRaw {
 /** @brief 搭裸探针服务端(一次; 口令由调用方设, 会话按需 attach)。 */
 static bool ta_rawOpenOnce(TaRaw* r, const char* password)
 {
-    memset(r, 0, sizeof(*r));
+    XMemset(r, 0, sizeof(*r));
     ta_ensureApp();
     r->top = XWidget_create(NULL, 0);
     if (!r->top) return false;
@@ -431,7 +431,7 @@ static void ta_rawFinish(TaRaw* r)
     ta_rawDisconnect(r);
     if (r->server) XClassDelete(r->server);
     if (r->top) XClassDelete(r->top);
-    memset(r, 0, sizeof(*r));
+    XMemset(r, 0, sizeof(*r));
     /* 删除后禁止泵圈(防 posted 事件打悬垂对象)。 */
 }
 
@@ -451,7 +451,7 @@ static bool ta_rawReadFrame(TaRaw* r, XGuiRemoteMsgType* type,
         if (rc > 0) {
             size_t len = r->reader.payloadLen;
             if (len > cap) len = cap;
-            memcpy(payload, r->reader.payload, len);
+            XMemcpy(payload, r->reader.payload, len);
             *type = r->reader.type;
             if (lenOut) *lenOut = len;
             return true;
@@ -469,7 +469,7 @@ static bool ta_rawReadFrame(TaRaw* r, XGuiRemoteMsgType* type,
                 if (rc > 0) {
                     size_t len = r->reader.payloadLen;
                     if (len > cap) len = cap;
-                    memcpy(payload, r->reader.payload, len);
+                    XMemcpy(payload, r->reader.payload, len);
                     *type = r->reader.type;
                     if (lenOut) *lenOut = len;
                     return true;
@@ -496,7 +496,7 @@ static bool ta_rawWriteFrame(TaRaw* r, XGuiRemoteMsgType type,
     frame[2] = (uint8_t)((payloadBytes >> 16) & 0xFF);
     frame[3] = (uint8_t)((payloadBytes >> 24) & 0xFF);
     frame[4] = (uint8_t)type;
-    if (payloadBytes) memcpy(frame + XGUI_REMOTE_FRAME_HEADER_BYTES,
+    if (payloadBytes) XMemcpy(frame + XGUI_REMOTE_FRAME_HEADER_BYTES,
                              payload, payloadBytes);
     accepted = XIODevice_write_1((XIODevice*)r->devB, (const char*)frame,
                                  (int64_t)total);
@@ -522,12 +522,12 @@ static bool ta_rawSendHello(TaRaw* r)
         }
         r->bannerSent = true;
     }
-    memset(&hello, 0, sizeof(hello));
+    XMemset(&hello, 0, sizeof(hello));
     hello.protocolVersion = XGUI_REMOTE_PROTOCOL_VERSION;
     hello.capabilities = 0;
     hello.authMethod = (uint8_t)XGUI_REMOTE_AUTH_NONE;
     hello.nameBytes = (uint16_t)strlen(name);
-    memcpy(hello.name, name, strlen(name));
+    XMemcpy(hello.name, name, strlen(name));
     n = XGuiRemoteProto_encHello(buf, sizeof(buf), &hello);
     if (n == 0) return false;
     ta_hexDump("raw tx hello-payload", buf, n);
@@ -566,7 +566,7 @@ static bool ta_rawGetChallenge(TaRaw* r, uint8_t* nonce, size_t nonceCap,
         return false;
     if (!XGuiRemoteProto_decAuthChallenge(payload, len, &ch)) return false;
     if (ch.nonceBytes > nonceCap) return false;
-    memcpy(nonce, ch.nonce, ch.nonceBytes);
+    XMemcpy(nonce, ch.nonce, ch.nonceBytes);
     if (nonceBytesOut) *nonceBytesOut = ch.nonceBytes;
     return true;
 }
@@ -929,9 +929,9 @@ static void ta_nonceAndRawProbe(TaRaw* r)
         XGuiRemoteMsgAuthResponse resp;
         uint8_t buf[XGUI_REMOTE_AUTH_RESPONSE_BYTES + 8];
         size_t n;
-        memset(garbage, 0x5A, sizeof(garbage));
-        memset(&resp, 0, sizeof(resp));
-        memcpy(resp.response, garbage, sizeof(garbage));
+        XMemset(garbage, 0x5A, sizeof(garbage));
+        XMemset(&resp, 0, sizeof(resp));
+        XMemcpy(resp.response, garbage, sizeof(garbage));
         resp.responseBytes = XGUI_REMOTE_AUTH_RESPONSE_BYTES;
         n = XGuiRemoteProto_encAuthResponse(buf, sizeof(buf), &resp);
         ta_expect(n > 0 &&
@@ -963,7 +963,7 @@ static void ta_nonceAndRawProbe(TaRaw* r)
     ta_expect(ta_rawGetChallenge(r, nonce2, sizeof(nonce2), &nb2),
               "(d) 挑战读取(nonce2)");
     ta_expect(nb2 == XGUI_REMOTE_AUTH_NONCE_BYTES &&
-              memcmp(nonce1, nonce2, (size_t)nb1) != 0,
+              XMemcmp(nonce1, nonce2, (size_t)nb1) != 0,
               "(d) 两连接挑战 nonce 不同(防重放)");
     ta_expect(XGuiRemoteAuth_clientComputeResponse(TA_PW, nonce2,
                                                    (size_t)nb2, good),
@@ -972,8 +972,8 @@ static void ta_nonceAndRawProbe(TaRaw* r)
         XGuiRemoteMsgAuthResponse resp;
         uint8_t buf[XGUI_REMOTE_AUTH_RESPONSE_BYTES + 8];
         size_t n;
-        memset(&resp, 0, sizeof(resp));
-        memcpy(resp.response, good, sizeof(good));
+        XMemset(&resp, 0, sizeof(resp));
+        XMemcpy(resp.response, good, sizeof(good));
         resp.responseBytes = XGUI_REMOTE_AUTH_RESPONSE_BYTES;
         n = XGuiRemoteProto_encAuthResponse(buf, sizeof(buf), &resp);
         ta_expect(n > 0 &&
@@ -1021,9 +1021,9 @@ static void ta_failureLimitFive(TaRaw* r)
     ta_expect(ta_rawSendHello(r), "(e) HELLO 发送");
     ta_expect(ta_rawGetChallenge(r, nonce, sizeof(nonce), &nb),
               "(e) 挑战读取");
-    memset(bad, 0xA5, sizeof(bad));
-    memset(&resp, 0, sizeof(resp));
-    memcpy(resp.response, bad, sizeof(bad));
+    XMemset(bad, 0xA5, sizeof(bad));
+    XMemset(&resp, 0, sizeof(resp));
+    XMemcpy(resp.response, bad, sizeof(bad));
     resp.responseBytes = XGUI_REMOTE_AUTH_RESPONSE_BYTES;
     n = XGuiRemoteProto_encAuthResponse(buf, sizeof(buf), &resp);
     ta_expect(n > 0, "(e) 应答编码");
@@ -1075,7 +1075,7 @@ static void ta_setNonBlock(int fd)
 static bool ta_proxyListen(TaProxy* p, uint16_t port)
 {
     struct sockaddr_in addr;
-    memset(p, 0, sizeof(*p));
+    XMemset(p, 0, sizeof(*p));
     p->listenFd = -1;
     p->cFd = -1;
     p->sFd = -1;
@@ -1085,7 +1085,7 @@ static bool ta_proxyListen(TaProxy* p, uint16_t port)
         int one = 1;
         setsockopt(p->listenFd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
     }
-    memset(&addr, 0, sizeof(addr));
+    XMemset(&addr, 0, sizeof(addr));
     addr.sin_family = AF_INET;
     addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
     addr.sin_port = htons(port);
@@ -1113,7 +1113,7 @@ static void ta_proxyPump(TaProxy* p)
             ssize_t n = recv(rfd, buf, sizeof(buf), 0);
             if (n <= 0) break;
             if (p->capLen + (size_t)n <= TA_CAP_BYTES) {
-                memcpy(p->cap + p->capLen, buf, (size_t)n);
+                XMemcpy(p->cap + p->capLen, buf, (size_t)n);
                 p->capLen += (size_t)n;
             }
             {
@@ -1139,7 +1139,7 @@ static void ta_proxyClose(TaProxy* p)
     if (p->cFd >= 0) close(p->cFd);
     if (p->sFd >= 0) close(p->sFd);
     if (p->listenFd >= 0) close(p->listenFd);
-    memset(p, 0, sizeof(*p));
+    XMemset(p, 0, sizeof(*p));
 }
 
 /** @brief 原始 socket 客户端帧读取器(非阻塞 recv → 帧解析)。 */
@@ -1177,7 +1177,7 @@ static bool ta_sockWriteFrame(TaSock* s, XGuiRemoteMsgType type,
     frame[2] = (uint8_t)((payloadBytes >> 16) & 0xFF);
     frame[3] = (uint8_t)((payloadBytes >> 24) & 0xFF);
     frame[4] = (uint8_t)type;
-    if (payloadBytes) memcpy(frame + XGUI_REMOTE_FRAME_HEADER_BYTES,
+    if (payloadBytes) XMemcpy(frame + XGUI_REMOTE_FRAME_HEADER_BYTES,
                              payload, payloadBytes);
     return ta_sockWriteRaw(s, frame, total);
 }
@@ -1196,7 +1196,7 @@ static bool ta_sockReadFrame(TaSock* s, XGuiRemoteMsgType* type,
         if (rc > 0) {
             size_t len = s->reader.payloadLen;
             if (len > cap) len = cap;
-            memcpy(payload, s->reader.payload, len);
+            XMemcpy(payload, s->reader.payload, len);
             *type = s->reader.type;
             if (lenOut) *lenOut = len;
             return true;
@@ -1214,7 +1214,7 @@ static bool ta_sockReadFrame(TaSock* s, XGuiRemoteMsgType* type,
                     if (rc > 0) {
                         size_t len = s->reader.payloadLen;
                         if (len > cap) len = cap;
-                        memcpy(payload, s->reader.payload, len);
+                        XMemcpy(payload, s->reader.payload, len);
                         *type = s->reader.type;
                         if (lenOut) *lenOut = len;
                         return true;
@@ -1292,14 +1292,14 @@ static void ta_wireCaptureOn(TaMatrix* m)
     }
 
     /* 原始客户端 → 代理; 泵圈完成 accept + 桥接。 */
-    memset(&sock, 0, sizeof(sock));
+    XMemset(&sock, 0, sizeof(sock));
     XGuiRemoteFrameReader_init(&sock.reader);
     sock.fd = socket(AF_INET, SOCK_STREAM, 0);
     ta_expect(sock.fd >= 0, "(f) 原始客户端 socket");
     {
         struct sockaddr_in addr;
         int r;
-        memset(&addr, 0, sizeof(addr));
+        XMemset(&addr, 0, sizeof(addr));
         addr.sin_family = AF_INET;
         addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
         addr.sin_port = htons(cport);
@@ -1322,7 +1322,7 @@ static void ta_wireCaptureOn(TaMatrix* m)
                 proxy.cFd = c;
                 ta_setNonBlock(proxy.cFd);
                 proxy.sFd = socket(AF_INET, SOCK_STREAM, 0);
-                memset(&addr, 0, sizeof(addr));
+                XMemset(&addr, 0, sizeof(addr));
                 addr.sin_family = AF_INET;
                 addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
                 addr.sin_port = htons(sport);
@@ -1371,12 +1371,12 @@ static void ta_wireCaptureOn(TaMatrix* m)
                       "(f) 客户端横幅经代理上行");
             sock.bannerSent = true;
         }
-        memset(&hello, 0, sizeof(hello));
+        XMemset(&hello, 0, sizeof(hello));
         hello.protocolVersion = XGUI_REMOTE_PROTOCOL_VERSION;
         hello.capabilities = 0;
         hello.authMethod = (uint8_t)XGUI_REMOTE_AUTH_NONE;
         hello.nameBytes = 10;
-        memcpy(hello.name, "wire-probe", 10);
+        XMemcpy(hello.name, "wire-probe", 10);
         n = XGuiRemoteProto_encHello(buf, sizeof(buf), &hello);
         ta_expect(n > 0 && ta_sockWriteFrame(&sock, XGUI_REMOTE_MSG_HELLO,
                                              buf, n),
@@ -1396,8 +1396,8 @@ static void ta_wireCaptureOn(TaMatrix* m)
             ta_expect(XGuiRemoteAuth_clientComputeResponse(
                           TA_PW, ch.nonce, ch.nonceBytes, good),
                       "(f) 对口令应答计算");
-            memset(&resp, 0, sizeof(resp));
-            memcpy(resp.response, good, sizeof(good));
+            XMemset(&resp, 0, sizeof(resp));
+            XMemcpy(resp.response, good, sizeof(good));
             resp.responseBytes = XGUI_REMOTE_AUTH_RESPONSE_BYTES;
             n = XGuiRemoteProto_encAuthResponse(buf, sizeof(buf), &resp);
             ta_expect(n > 0 &&
@@ -1426,7 +1426,7 @@ static void ta_wireCaptureOn(TaMatrix* m)
     /* 抓包断言: 负载非空、含横幅与挑战帧、绝不含口令明文。 */
     ta_expect(proxy.capLen > 64, "(f) 抓包非空");
     ta_expect(proxy.capLen >= 8 &&
-              memcmp(proxy.cap, "XGR1", 4) == 0,
+              XMemcmp(proxy.cap, "XGR1", 4) == 0,
               "(f) 抓包含协议横幅");
     ta_expect(!memmem(proxy.cap, proxy.capLen, TA_PW, strlen(TA_PW)),
               "(f) 口令明文不出现在网络负载(MITM 全量抓取)");
@@ -1452,7 +1452,7 @@ int main(void)
         XWidget* probe = XWidget_create(NULL, 0);
         if (probe) {
             XClassDelete(probe);
-            memset(&m, 0, sizeof(m));
+            XMemset(&m, 0, sizeof(m));
             if (!skip || !strchr(skip, 'a')) {
                 fprintf(stderr, "[AUTH-TEST] 矩阵拓扑搭建\n");
                 if (!ta_setup(&m.t, 1)) {

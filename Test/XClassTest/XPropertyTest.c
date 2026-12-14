@@ -1,4 +1,5 @@
 ﻿#include"XPropertyTest.h"
+#include "XMemory.h"
 #if DEMOTEST_ON && XPROPERTY_ON
 
 #include"XProperty.h"
@@ -69,7 +70,7 @@ XVtable* XTestPropObject_class_init(void)
 static void XTestPropObject_init(XTestPropObject* self)
 {
 	if (!self) return;
-	memset(self, 0, sizeof(XTestPropObject));
+	XMemset(self, 0, sizeof(XTestPropObject));
 	XObject_init(self);
 	XClassSetVtable(self, XTestPropObject);
 	/* notify 信号 = 自身声明的 valueChanged；对标 QObjectBindableProperty(owner, signal) */
@@ -81,7 +82,7 @@ static XTestPropObject* XTestPropObject_create(void)
 {
 	XTestPropObject* self = (XTestPropObject*)XMemory_malloc(sizeof(XTestPropObject), XCLASS_DEFAULT_MEMORY_TYPE);
 	if (!self) return NULL;
-	memset(self, 0, sizeof(XTestPropObject));
+	XMemset(self, 0, sizeof(XTestPropObject));
 	XTestPropObject_init(self);
 	Set_Class_Memory(self, XCLASS_DEFAULT_MEMORY_TYPE);
 	Set_Class_IsHeap(self, true);
@@ -113,7 +114,7 @@ static bool test_basic(void)
 	/* 拷贝读取 */
 	{
 		XVariant out;
-		memset(&out, 0, sizeof(XVariant));
+		XMemset(&out, 0, sizeof(XVariant));
 		XVariant_init(&out, NULL, 0, XVariantType_NULL);
 		if (!XProperty_value(p, &out) || !is_int(&out, 42)) { XClassDeinit((XClass*)&out); TEST_FAIL("拷贝读取", "失败"); goto cleanup; }
 		XClassDeinit((XClass*)&out);
@@ -634,7 +635,7 @@ static bool th_eval_inc(void* user, XVariant* out)
 {
     XProperty* p = (XProperty*)user;
     int32_t v;
-    memset(out, 0, sizeof(XVariant));   /* 栈变体先清零 */
+    XMemset(out, 0, sizeof(XVariant));   /* 栈变体先清零 */
     XVariant_init(out, NULL, 0, XVariantType_NULL);
     if (!p) return false;
     v = XVariant_toInt32(XProperty_value_const(p)) + 1;
@@ -647,7 +648,7 @@ static bool th_eval_shared(void* user, XVariant* out)
 {
     XProperty* p = (XProperty*)user;
     const XVariant* v;
-    memset(out, 0, sizeof(XVariant));
+    XMemset(out, 0, sizeof(XVariant));
     XVariant_init(out, NULL, 0, XVariantType_NULL);
     if (!p) return false;
     v = XProperty_value_const(p);       /* 登记依赖到本线程求值栈顶 */
@@ -706,7 +707,7 @@ static bool test_thread_local_eval(void)
     bool pass = false;
     ThCtx ctx;
     XThread* t1;
-    memset(&ctx, 0, sizeof(ctx));
+    XMemset(&ctx, 0, sizeof(ctx));
     ctx.local = XProperty_create();
     ctx.mirror = XProperty_create();
     XAtomic_init(ctx.done, 0);
@@ -743,7 +744,7 @@ static bool test_thread_dep_isolation(void)
     XPropertyBinding* mainBinding = NULL;
     const XVariant* r;
     XThread* t2;
-    memset(&ctx, 0, sizeof(ctx));
+    XMemset(&ctx, 0, sizeof(ctx));
     ctx.shared = XProperty_create();
     XAtomic_init(ctx.done, 0);
     if (!ctx.shared) { TEST_FAIL("创建属性", "返回NULL"); goto cleanup; }

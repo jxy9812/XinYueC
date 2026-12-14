@@ -92,7 +92,7 @@ static HRESULT STDMETHODCALLTYPE enum_Clone(IEnumFORMATETC* self,
     *out = NULL;
     e = (XPDragEnum*)XMalloc_System(sizeof(*e));
     if (!e) return E_OUTOFMEMORY;
-    memcpy(e, self, sizeof(*e));
+    XMemcpy(e, self, sizeof(*e));
     e->refs = 1;
     *out = &e->iface;
     return S_OK;
@@ -152,7 +152,7 @@ static HGLOBAL xpdrag_text(const XPDragData* d, bool wide)
         block = GlobalAlloc(GMEM_MOVEABLE, bytes);
         if (block) {
             dst = GlobalLock(block);
-            if (dst) memcpy(dst, utf8, bytes);
+            if (dst) XMemcpy(dst, utf8, bytes);
             GlobalUnlock(block);
         }
     }
@@ -166,7 +166,7 @@ static HRESULT STDMETHODCALLTYPE data_GetData(IDataObject* self,
     XPDragData* d = (XPDragData*)self;
     bool uri;
     if (!format || !medium) return E_POINTER;
-    memset(medium, 0, sizeof(*medium));
+    XMemset(medium, 0, sizeof(*medium));
     if (!(format->tymed & TYMED_HGLOBAL)) return DV_E_TYMED;
     uri = XMimeData_hasFormat(d->mime, "text/uri-list");
     if (format->cfFormat == CF_UNICODETEXT) {
@@ -205,7 +205,7 @@ static HRESULT STDMETHODCALLTYPE data_EnumFormatEtc(IDataObject* self, DWORD dir
     if (dir != DATADIR_GET) return E_NOTIMPL;
     e = (XPDragEnum*)XMalloc_System(sizeof(*e));
     if (!e) return E_OUTOFMEMORY;
-    memset(e, 0, sizeof(*e));
+    XMemset(e, 0, sizeof(*e));
     e->iface.lpVtbl = &g_enumVtbl;
     e->refs = 1;
     e->formats[e->count++] = (FORMATETC){CF_UNICODETEXT, NULL, DVASPECT_CONTENT, -1, TYMED_HGLOBAL};
@@ -260,7 +260,7 @@ static const IDropSourceVtbl g_sourceVtbl = {
 XPlatformDrag* XPlatformDrag_create(void)
 {
     XPlatformDrag* drag = (XPlatformDrag*)XMalloc_System(sizeof(*drag));
-    if (drag) memset(drag, 0, sizeof(*drag));
+    if (drag) XMemset(drag, 0, sizeof(*drag));
     return drag;
 }
 void XPlatformDrag_delete(XPlatformDrag* self) { if (self) XFree_System(self); }
@@ -287,11 +287,11 @@ XPlatformDragResult XPlatformDrag_exec(XPlatformDrag* self, XWindow* source,
     data = (XPDragData*)XMalloc_System(sizeof(*data));
     /* S_FALSE 同样取走一次 COM 引用（对齐 XPlatformAccessibility 的配对口径），须配对释放。 */
     if (!data) { if (SUCCEEDED(coinit)) CoUninitialize(); return XPlatformDragResult_Cancelled; }
-    memset(data, 0, sizeof(*data));
+    XMemset(data, 0, sizeof(*data));
     data->iface.lpVtbl = &g_dataVtbl;
     data->refs = 1;
     data->mime = mime;
-    memset(&sourceObj, 0, sizeof(sourceObj));
+    XMemset(&sourceObj, 0, sizeof(sourceObj));
     sourceObj.iface.lpVtbl = &g_sourceVtbl;
     hr = DoDragDrop(&data->iface, &sourceObj,
                     ((actions & XPlatformDragAction_Copy) ? DROPEFFECT_COPY : 0) |

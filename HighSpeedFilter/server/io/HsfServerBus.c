@@ -9,6 +9,7 @@
  *             全部写进连接参数表。
  */
 #include "HsfServerBus.h"
+#include "XMemory.h"
 
 #include "XModbusHub.h"
 #include "XModbusMapping.h"
@@ -69,7 +70,7 @@ bool HsfServerBus_open(HsfServerBus* bus, const char* name, const char* port,
     XModbusRtuSerialClient* client;
 
     if (!bus) return false;
-    memset(bus, 0, sizeof(*bus));
+    XMemset(bus, 0, sizeof(*bus));
     bus->m_devId = -1;
     if (!port || !port[0]) return false;
     bus->m_name = name ? name : "485";
@@ -139,7 +140,7 @@ bool HsfServerBus_openWithClient(HsfServerBus* bus, const char* name,
                                  int retries)
 {
     if (!bus || !client) return false;
-    memset(bus, 0, sizeof(*bus));
+    XMemset(bus, 0, sizeof(*bus));
     bus->m_devId = -1;
     bus->m_name = name ? name : "485";
     bus->m_port = NULL;             /* 无物理串口（模拟/注入）。 */
@@ -342,7 +343,7 @@ void HsfServerBusHeal_arm(HsfServerBusHeal* heal, XModbusClient* client,
                           int pollMs, uint64_t nowMs)
 {
     if (!heal) return;
-    memset(heal, 0, sizeof(*heal));
+    XMemset(heal, 0, sizeof(*heal));
     heal->m_on = true;
     heal->m_pollMs = (pollMs > 0) ? pollMs : 200;
     heal->m_armedMs = nowMs;
@@ -357,7 +358,7 @@ void HsfServerBusHeal_arm(HsfServerBusHeal* heal, XModbusClient* client,
 void HsfServerBusHeal_disarm(HsfServerBusHeal* heal)
 {
     if (!heal) return;
-    memset(heal, 0, sizeof(*heal));
+    XMemset(heal, 0, sizeof(*heal));
 }
 
 bool HsfServerBusHeal_step(HsfServerBusHeal* heal, XModbusHub* hub,

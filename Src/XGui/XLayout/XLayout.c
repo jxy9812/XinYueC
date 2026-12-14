@@ -870,8 +870,19 @@ void XLayout_attachWidget(XLayout* self, XWidget* widget)
     XWidget* oldParent;
     if (!self) return;
     if (self->m_parentLayout) {
-        XLayout_removeItem(self->m_parentLayout, (XLayoutItem*)self);
-        self->m_parentLayout = NULL;
+        /* 【父布局拒装 2026-12-10】fail-closed：布局还挂在父布局里
+         * （addLayout 登记的 m_parentLayout 未清）时不许挂接控件。
+         * 对标 Qt 6.8（qwidget.cpp:10305-10316）：setLayout 对「parent
+         * 是布局」的子布局告警并 return，**从不**替调用方把它从父布局
+         * 摘走（摘出父布局只能走显式 take：QLayout::takeAt /
+         * XLayout_removeItem；Qt 只对「parent 是控件」的布局在
+         * setLayout 里 takeLayout()）。旧实现在此隐式 removeItem 抢挂
+         * ——setLayout 两入口已按 Qt 补拒装分支，本分支成为该不变量的
+         * 守卫（直接调保护入口也拒绝），而不是静默改父。 */
+        XPrintf("[xgui] XLayout_attachWidget: layout already has a parent "
+                "layout，拒挂（layout=%p, parentLayout=%p）\n",
+                (void*)self, (void*)self->m_parentLayout);
+        return;
     }
     /* 【对称摘除 2026-11-05】对标 Qt 6.8（qwidget.cpp:10309/10338-10347）：
      * 布局挂到新控件前，先把**旧控件**的 m_layout 摘掉——否则两个控件同时

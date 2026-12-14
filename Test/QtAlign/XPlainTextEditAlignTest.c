@@ -48,7 +48,12 @@
 #include "XAbstractScrollArea.h"
 #include "XScrollBar.h"
 #include "XString.h"
+#include "XMenu.h"    /* createStandardContextMenu(_2) 的动作灰化断言。 */
+#include "XAction.h"  /* 按文案定位菜单项读启用态。 */
+#include "XVector.h"
 #include "XVariant.h" /* loadResource 虚槽回归：资源变体载体。 */
+#include "XImage.h"   /* backgroundVisible 绘制口径的离屏取像（XWidget_grab）。 */
+#include "XPalette.h" /* 绘制判据用自定义 Base/Window 色。 */
 #if XTEXTDOCUMENT_ON
 #include "XTextDocument.h"
 #include "XTextDocumentLayout.h" /* tabStopDistance 落文档选项的转推锁。 */
@@ -61,6 +66,7 @@
 
 #include <stdio.h>
 #include <string.h>
+#include <stdint.h>
 
 #if XWIDGET_ON && XABSTRACTSCROLLAREA_ON && XPLAINTEXTEDIT_ON
 
@@ -116,6 +122,88 @@ XQ_TEST(XPlainTextEdit, defaultsAndText)
     XQ_REQUIRE(text != NULL);
     XQ_EQ_STR(text, "");
     XFree_System(text);
+
+    XClassDelete((XClass*)pte);
+}
+
+/**
+ * @brief 抓图取逻辑坐标 (x,y) 处像素（按 dpr 折算物理坐标）。
+ * @return 成功（抓图非空）返回 true 并写 *out；否则 false。
+ */
+static bool xpe_grabPixel(XPlainTextEdit* pte, int x, int y, uint32_t* out)
+{
+    XImage* img;
+    int w;
+    int iw;
+    int dpr;
+    if (!pte || !out) return false;
+    img = XWidget_grab((XWidget*)pte);
+    if (!img) return false;
+    w = XWidget_width((XWidget*)pte);
+    iw = XImage_width(img);
+    dpr = (w > 0 && iw >= w) ? (iw + w - 1) / w : 1;
+    *out = XImage_pixel(img, x * dpr, y * dpr);
+    XClassDelete((XClass*)img);
+    return true;
+}
+
+/**
+ * @brief backgroundVisible 的两态绘制语义（对标 Qt 6.8 paintEvent）。
+ * @details Qt 口径（qplaintextedit.cpp:2014-2016 + :2838-2843）：
+ *          - 视口**恒**为调色板 Base（QAbstractScrollAreaPrivate::init 的
+ *            viewport->setBackgroundRole(Base) + autoFillBackground(true)，
+ *            qabstractscrollarea.cpp:252-253）⇒ `false` 是正常不透明纸面；
+ *          - `true` **只**补「文档末行以下、内容未盖满」区域为 palette
+ *            Window（`if (backgroundVisible() && !block.isValid() &&
+ *            offset.y() <= er.bottom() …) fillRect(…, palette().window())`）；
+ *            **不是**整视口刷白。
+ *          旧实现：true ⇒ 整视口 0xFFFFFFFF，false ⇒ 什么都不画（父层/
+ *          grab 底色透出）⇒ 两态语义都与 Qt 不符。本用例用自定义
+ *          Base/Window 两色（刻意避开白与 grab 缺省回填值）作判据：
+ *          旧实现在 false（下方 = Window 回填）与 true（下方 = 纯白、
+ *          文档区 ≠ 自定义 Base）下均直接红。
+ * @note   文档末行高度取 `XTextControl_blockBoundingRect`（Qt 的
+ *         offset.y() 累计口径），空文档也有一个空块 ⇒ 下方区域可测。
+ */
+XQ_TEST(XPlainTextEdit, backgroundVisiblePaintSemantics)
+{
+    const uint32_t kBase = 0xFF112233u;   /* Base 判据色（非白）。 */
+    const uint32_t kWindow = 0xFF445566u; /* Window 判据色（非白/非零）。 */
+    XPlainTextEdit* pte = XPlainTextEdit_create(NULL, 0);
+    XPalette palette;
+    uint32_t pxDoc = 0;
+    uint32_t pxBelow = 0;
+    XQ_REQUIRE(pte != NULL);
+
+    XWidget_resize((XWidget*)pte, 200, 120);
+    XPlainTextEdit_setPlainText(pte, "abc");
+    /* 自定义调色板：绘制读控件调色板（xpe_color → XWidget_palette）。 */
+    palette = XWidget_palette((XWidget*)pte);
+    XPalette_setColor(&palette, XPaletteColorGroup_Active,
+                      XPaletteColorRole_Base,
+                      XColor_create_rgb(0x11, 0x22, 0x33, 0xFF));
+    XPalette_setColor(&palette, XPaletteColorGroup_Active,
+                      XPaletteColorRole_Window,
+                      XColor_create_rgb(0x44, 0x55, 0x66, 0xFF));
+    XWidget_setPalette((XWidget*)pte, &palette);
+
+    /* false：整幅视口（含文档末行以下）都是 Base —— 正常不透明纸面。 */
+    XPlainTextEdit_setBackgroundVisible(pte, false);
+    XQ_CHECK_MSG(xpe_grabPixel(pte, 150, 4, &pxDoc),
+                 "grab 失败（文档区）");
+    XQ_EQ_I64(pxDoc, kBase);
+    XQ_CHECK_MSG(xpe_grabPixel(pte, 150, 100, &pxBelow),
+                 "grab 失败（末行以下）");
+    XQ_EQ_I64(pxBelow, kBase);
+
+    /* true：文档区仍是 Base；末行以下补 Window（两区可辨）。 */
+    XPlainTextEdit_setBackgroundVisible(pte, true);
+    XQ_CHECK_MSG(xpe_grabPixel(pte, 150, 4, &pxDoc),
+                 "grab 失败（文档区）");
+    XQ_EQ_I64(pxDoc, kBase);
+    XQ_CHECK_MSG(xpe_grabPixel(pte, 150, 100, &pxBelow),
+                 "grab 失败（末行以下）");
+    XQ_EQ_I64(pxBelow, kWindow);
 
     XClassDelete((XClass*)pte);
 }
@@ -857,7 +945,7 @@ XQ_TEST(XPlainTextEdit, centerCursorAndInputMethodQuery)
         XQ_CHECK_PTR(var);
         if (var) {
             if (XVariant_dataSize(var) == sizeof(bool) && XVariant_data(var))
-                memcpy(&enabled, XVariant_data(var), sizeof(enabled));
+                XMemcpy(&enabled, XVariant_data(var), sizeof(enabled));
             XQ_CHECK(enabled);
             XClassDelete((XClass*)var);
         }
@@ -871,7 +959,7 @@ XQ_TEST(XPlainTextEdit, centerCursorAndInputMethodQuery)
         if (var) {
             if (XVariant_dataSize(var) == sizeof(absolute) &&
                 XVariant_data(var))
-                memcpy(&absolute, XVariant_data(var), sizeof(absolute));
+                XMemcpy(&absolute, XVariant_data(var), sizeof(absolute));
             XQ_EQ_I64(absolute, 3);
             XClassDelete((XClass*)var);
         }
@@ -889,7 +977,7 @@ XQ_TEST(XPlainTextEdit, centerCursorAndInputMethodQuery)
         XQ_CHECK_PTR(var);
         if (var) {
             if (XVariant_dataSize(var) == sizeof(col) && XVariant_data(var))
-                memcpy(&col, XVariant_data(var), sizeof(col));
+                XMemcpy(&col, XVariant_data(var), sizeof(col));
             XQ_EQ_I64(col, 0);
             XClassDelete((XClass*)var);
         }
@@ -1347,5 +1435,227 @@ XQ_TEST(XPlainTextEdit, mergeCurrentCharFormatProperties)
     XClassDelete((XClass*)pte);
 }
 #endif /* XTEXTDOCUMENT_ON */
+
+/* ==================== 第七波 SHELL 三差距回归锁 ====================
+ * ① QPlainTextEdit::cursorRect(const QTextCursor&) 窄化为 (行,列) 入口；
+ * ② anchorAt 的视口→内容平移 + ExactHit（字形间隙/文本左侧不误命中）；
+ * ③ createStandardContextMenu(const QPoint&) 的带位置动作灰化。
+ * Qt 原文：qplaintextedit.cpp:1377-1390（anchorAt）、:2404-2408（menu）、
+ *          :2424-2433（cursorRect(cursor)，NULL -> 空矩形）。 */
+
+XQ_TEST(XPlainTextEdit, cursorRectAtPositionAndViewport)
+{
+    XPlainTextEdit* pte = XPlainTextEdit_create(NULL, 0);
+    XScrollBar* vsb;
+    XRect rAt;
+    XRect rCur;
+    XRect z;
+    int yBefore;
+    XQ_REQUIRE(pte != NULL);
+
+    XPlainTextEdit_setPlainText(pte, "alpha\nbeta\ngamma");
+    /* 当前光标停在 line 2：带位置版必须按 (line,col) 取值，不能读当前光标。 */
+    XPlainTextEdit_setTextCursor(pte, 2, 0);
+    rCur = XPlainTextEdit_cursorRect(pte);
+    rAt = XPlainTextEdit_cursorRectAt(pte, 1, 2);
+    XQ_CHECK_MSG(rAt.width > 0 && rAt.height > 0,
+                 "指定位置光标矩形应有正宽高（w=%d h=%d）",
+                 rAt.width, rAt.height);
+    XQ_CHECK_MSG(!(rAt.x == rCur.x && rAt.y == rCur.y),
+                 "带位置版不得返回当前光标矩形（(%d,%d) vs (%d,%d)）",
+                 rAt.x, rAt.y, rCur.x, rCur.y);
+    yBefore = rAt.y;
+
+    /* 与「把当前光标设到同一 (line,col) 后读无参版」逐项一致。 */
+    XPlainTextEdit_setTextCursor(pte, 1, 2);
+    rCur = XPlainTextEdit_cursorRect(pte);
+    XQ_EQ_I64(rAt.x, rCur.x);
+    XQ_EQ_I64(rAt.y, rCur.y);
+    XQ_EQ_I64(rAt.width, rCur.width);
+    XQ_EQ_I64(rAt.height, rCur.height);
+
+    /* 越界 / NULL 返回零矩形（不伪装成文首光标）。 */
+    z = XPlainTextEdit_cursorRectAt(pte, -1, 0);
+    XQ_CHECK(z.x == 0 && z.y == 0 && z.width == 0 && z.height == 0);
+    z = XPlainTextEdit_cursorRectAt(pte, 99, 0);
+    XQ_CHECK(z.x == 0 && z.y == 0 && z.width == 0 && z.height == 0);
+    z = XPlainTextEdit_cursorRectAt(NULL, 0, 0);
+    XQ_CHECK(z.x == 0 && z.y == 0 && z.width == 0 && z.height == 0);
+
+    /* 视口平移与无参版同口径：滚动值扣在输出 y 上。 */
+    vsb = XAbstractScrollArea_verticalScrollBar((XAbstractScrollArea*)pte);
+    XQ_REQUIRE(vsb != NULL);
+    XScrollBar_setRange(vsb, 0, 10000);
+    XScrollBar_setValue(vsb, 40);
+    rAt = XPlainTextEdit_cursorRectAt(pte, 1, 2);
+    XQ_EQ_I64(rAt.y, yBefore - 40);
+    XClassDelete((XClass*)pte);
+}
+
+XQ_TEST(XPlainTextEdit, anchorAtViewportOffsetAndExactHit)
+{
+    XPlainTextEdit* pte = XPlainTextEdit_create(NULL, 0);
+    XScrollBar* vsb;
+    XTextControl* ctl;
+    XString* href;
+    XRect r;
+    XPoint pt;
+    char* plain;
+    const char* found;
+    int anchorStart;
+    int line = 0;
+    int col = 0;
+    int contentX;
+    int contentY;
+    int scrollY;
+    XQ_REQUIRE(pte != NULL);
+
+    XWidget_setGeometry((XWidget*)pte, 0, 0, 320, 200);
+    XPlainTextEdit_setPlainText(pte, "l0\nl1\nl2\nl3\nl4\nl5");
+    XPlainTextEdit_appendHtml(pte, "<a href=\"http://example.com\">link</a>");
+    ctl = pte->m_control;
+    XQ_REQUIRE(ctl != NULL);
+    XTextControl_setTextCursor(ctl, 0, 0, false); /* 无选区，排除选区路径。 */
+
+    /* 动态定位锚点起点（appendHtml 在新段首插换行：[anchorStart, +4)）。 */
+    plain = XTextControl_toPlainText(ctl);
+    XQ_REQUIRE(plain != NULL);
+    found = strstr(plain, "link");
+    XQ_REQUIRE(found != NULL);
+    anchorStart = (int)(found - plain);
+    XFree_System(plain);
+    XQ_CHECK_MSG(anchorStart > 0, "锚点须在首行之后才能检验滚动平移（start=%d）",
+                 anchorStart);
+    XTextControl_posToVisualLineCol(ctl, anchorStart, &line, &col);
+    /* 用带位置 API 取视口矩形（含行左留白 2px、当前滚动 0）。 */
+    r = XPlainTextEdit_cursorRectAt(pte, line, col);
+    XQ_REQUIRE(r.height > 0);
+    contentX = r.x - 2; /* XPE_TEXT_LEFT。 */
+    contentY = r.y;
+
+    /* ① 常规命中：视口点 = 内容点 + 2 ⇒ 返回 href。 */
+    pt.x = contentX + 1 + 2;
+    pt.y = contentY + r.height / 2;
+    href = XPlainTextEdit_anchorAt(pte, &pt);
+    XQ_REQUIRE(href != NULL);
+    XQ_EQ_STR(XString_toUtf8(href), "http://example.com");
+    XClassDelete((XClass*)href);
+
+    /* ② ExactHit：视口 x=0 -> 内容 x=-2（文本左侧）⇒ Qt 返回空串；
+       旧 FuzzyHit 会钳位到锚点起点返回 href，这条断言杀死旧行为。 */
+    pt.x = 0;
+    href = XPlainTextEdit_anchorAt(pte, &pt);
+    XQ_REQUIRE(href != NULL);
+    XQ_CHECK_MSG(XString_toUtf8(href) == NULL || XString_toUtf8(href)[0] == '\0',
+                 "文本左侧点击应返回空串（ExactHit 未命中不钳位）");
+    XClassDelete((XClass*)href);
+    /* 同一视口点经旧（FuzzyHit）控制器入口仍命中 ⇒ 差异确实由精度口产生。 */
+    href = XTextControl_anchorAt(ctl, &pt);
+    XQ_REQUIRE(href != NULL);
+    XQ_EQ_STR(XString_toUtf8(href), "http://example.com");
+    XClassDelete((XClass*)href);
+
+    /* ③ 视口→内容平移：滚动到锚点行，传入的视口 y 落在首行；
+       不平移会命中首行（无锚点）返回空串，平移后命中锚点返回 href。 */
+    vsb = XAbstractScrollArea_verticalScrollBar((XAbstractScrollArea*)pte);
+    XQ_REQUIRE(vsb != NULL);
+    XScrollBar_setRange(vsb, 0, 10000);
+    scrollY = contentY;
+    XScrollBar_setValue(vsb, scrollY);
+    pt.x = contentX + 1 + 2;
+    pt.y = contentY + r.height / 2 - scrollY;
+    href = XPlainTextEdit_anchorAt(pte, &pt);
+    XQ_REQUIRE(href != NULL);
+    XQ_EQ_STR(XString_toUtf8(href), "http://example.com");
+    XClassDelete((XClass*)href);
+    /* 原始视口点直接给控制器（不平移）应落空，证明平移是必要一环。 */
+    href = XTextControl_anchorAtExact(ctl, &pt);
+    XQ_REQUIRE(href != NULL);
+    XQ_CHECK_MSG(XString_toUtf8(href) == NULL || XString_toUtf8(href)[0] == '\0',
+                 "未做视口平移的直接控制查询应落空");
+    XClassDelete((XClass*)href);
+
+    href = XPlainTextEdit_anchorAt(pte, NULL);
+    XQ_REQUIRE(href != NULL);
+    XQ_CHECK(XString_toUtf8(href) == NULL || XString_toUtf8(href)[0] == '\0');
+    XClassDelete((XClass*)href);
+    XClassDelete((XClass*)pte);
+}
+
+#if XMENU_ON
+/** @brief 按文案子串定位菜单动作（XString_toUtf8 空串返回 NULL）。 */
+static XAction* xq_pteMenuAction(const XMenu* menu, const char* needle)
+{
+    const XVector* v;
+    size_t i;
+    size_t n;
+    if (!menu) return NULL;
+    v = XMenu_actions(menu);
+    n = v ? XVector_size_base((const XContainer*)v) : 0;
+    for (i = 0; i < n; ++i) {
+        XAction* a = *(XAction**)XVector_at_base(v, (int64_t)i);
+        const XString* s = a ? XAction_text_const(a) : NULL;
+        const char* t = s ? XString_toUtf8(s) : NULL;
+        if (t && strstr(t, needle)) return a;
+    }
+    return NULL;
+}
+
+XQ_TEST(XPlainTextEdit, standardContextMenuAtUsesClickPosition)
+{
+    XPlainTextEdit* pte = XPlainTextEdit_create(NULL, 0);
+    XMenu* menu;
+    XAction* copy;
+    XRect r;
+    XPoint pt;
+    XQ_REQUIRE(pte != NULL);
+
+    XPlainTextEdit_setPlainText(pte, "alpha\nbeta\ngamma");
+    /* 选区 [6,10) = "beta"（控制器签名 (position, anchor, ...)）。 */
+    XTextControl_setTextCursor(pte->m_control, 10, 6, false);
+
+    /* 无参版：全局有选区 ⇒ 复制可用（旧路径保持不变）。 */
+    menu = XPlainTextEdit_createStandardContextMenu(pte);
+    XQ_REQUIRE(menu != NULL);
+    copy = xq_pteMenuAction(menu, "复制");
+    XQ_REQUIRE(copy != NULL);
+    XQ_CHECK(XAction_isEnabled(copy));
+    XClassDelete((XClass*)menu);
+
+    /* 带位置：点在选区内（(1,3) -> 绝对 9）⇒ 复制可用。 */
+    r = XPlainTextEdit_cursorRectAt(pte, 1, 3);
+    pt.x = r.x + 1; /* 视口 x = 内容 x + 2；+1 落入该字形。 */
+    pt.y = r.y + r.height / 2;
+    menu = XPlainTextEdit_createStandardContextMenu_2(pte, &pt);
+    XQ_REQUIRE(menu != NULL);
+    copy = xq_pteMenuAction(menu, "复制");
+    XQ_REQUIRE(copy != NULL);
+    XQ_CHECK_MSG(XAction_isEnabled(copy), "选区内右键 -> 复制应可用");
+    XClassDelete((XClass*)menu);
+
+    /* 带位置：点在选区外（(0,2) -> 绝对 2）⇒ 复制灰化。
+       这条杀死「忽略位置直接转发无参版」的旧行为（那时仍启用）。 */
+    r = XPlainTextEdit_cursorRectAt(pte, 0, 2);
+    pt.x = r.x + 1;
+    pt.y = r.y + r.height / 2;
+    menu = XPlainTextEdit_createStandardContextMenu_2(pte, &pt);
+    XQ_REQUIRE(menu != NULL);
+    copy = xq_pteMenuAction(menu, "复制");
+    XQ_REQUIRE(copy != NULL);
+    XQ_CHECK_MSG(!XAction_isEnabled(copy), "选区外右键 -> 复制应灰化");
+    XClassDelete((XClass*)menu);
+
+    /* NULL 位置退回无参版语义（仍有选区 ⇒ 可用）。 */
+    menu = XPlainTextEdit_createStandardContextMenu_2(pte, NULL);
+    XQ_REQUIRE(menu != NULL);
+    copy = xq_pteMenuAction(menu, "复制");
+    XQ_REQUIRE(copy != NULL);
+    XQ_CHECK(XAction_isEnabled(copy));
+    XClassDelete((XClass*)menu);
+
+    XQ_CHECK(XPlainTextEdit_createStandardContextMenu_2(NULL, &pt) == NULL);
+    XClassDelete((XClass*)pte);
+}
+#endif /* XMENU_ON */
 
 #endif /* XWIDGET_ON && XABSTRACTSCROLLAREA_ON && XPLAINTEXTEDIT_ON */

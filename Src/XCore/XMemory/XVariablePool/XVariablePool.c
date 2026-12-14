@@ -537,7 +537,7 @@ bool XVariablePool_init_ex(XVariablePool* pool,
 
     if (!pool)
         return false;
-    memset(pool, 0, sizeof(XVariablePool));
+    XMemset(pool, 0, sizeof(XVariablePool));
     if (!memory || total_bytes == 0u || (lock == NULL) != (unlock == NULL))
         return false;
     if (!XVariablePool_normalize_alignment(alignment, &normalized_alignment))
@@ -660,7 +660,7 @@ bool XVariablePool_setLockMethod(XVariablePool* pool,
 void XVariablePool_deinit(XVariablePool* pool)
 {
     if (pool)
-        memset(pool, 0, sizeof(XVariablePool));
+        XMemset(pool, 0, sizeof(XVariablePool));
 }
 
 void XVariablePool_delete(XVariablePool* pool)
@@ -737,7 +737,7 @@ void* XVariablePool_calloc(XVariablePool* pool, size_t count, size_t size)
     total = count * size;
     memory = XVariablePool_malloc(pool, total);
     if (memory)
-        memset(memory, 0, total);
+        XMemset(memory, 0, total);
     return memory;
 }
 
@@ -862,9 +862,9 @@ void* XVariablePool_realloc(XVariablePool* pool, void* ptr, size_t new_size)
     if (!new_memory)
         return NULL;
     if (old_user_size < new_size)
-        memcpy(new_memory, ptr, old_user_size);
+        XMemcpy(new_memory, ptr, old_user_size);
     else
-        memcpy(new_memory, ptr, new_size);
+        XMemcpy(new_memory, ptr, new_size);
     XVariablePool_free(pool, ptr);
     return new_memory;
 }

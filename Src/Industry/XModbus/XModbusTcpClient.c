@@ -176,7 +176,7 @@ static bool buildAndSendRequest(XModbusTcpClient* client, XModbusReply* reply,
     uint8_t fc = (uint8_t)XModbusPdu_functionCode((const XModbusPdu*)request);
     frameData[7] = fc;
     if (pduSize > 0) {
-        memcpy(frameData + 8, pduData, pduSize);
+        XMemcpy(frameData + 8, pduData, pduSize);
     }
 
     // 发送数据

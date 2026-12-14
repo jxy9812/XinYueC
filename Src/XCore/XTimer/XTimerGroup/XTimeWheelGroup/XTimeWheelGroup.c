@@ -155,7 +155,7 @@ static XListSNode* create_timer_node(XTimerData* data, uint64_t expire_ticks)
 {
     XListSNode* node = alloc_timer_node();
     if (!node) return NULL;
-    memset(node,0,sizeof(XListSNode));
+    XMemset(node,0,sizeof(XListSNode));
     // 获取节点中的数据指针
     XTimerWheelData* timer_data = (XTimerWheelData*)XListSNode_DataPtr(node);
 
@@ -795,7 +795,7 @@ void XTimeWheelGroup_init(XTimeWheelGroup* group, uint16_t precision)
     if (group == NULL || precision == 0)
         return;
     //初始化父类以外的数据
-    memset(((XTimerGroupBase*)group) + 1, 0, sizeof(XTimeWheelGroup) - sizeof(XTimerGroupBase));
+    XMemset(((XTimerGroupBase*)group) + 1, 0, sizeof(XTimeWheelGroup) - sizeof(XTimerGroupBase));
     XTimerGroupBase_init(group, precision);
     XClassGetVtable(group) = XTimeWheelGroup_class_init();
     //初始化数据

@@ -25,6 +25,7 @@
  *             退出码 = 失败用例数。
  */
 #include <stdio.h>
+#include "XMemory.h"
 #include <stdlib.h>
 #include <string.h>
 
@@ -160,7 +161,7 @@ static void testChanLinkInit(XTestChanLink* link, bool asyncMode)
     if (!link) return;
     XIoLink_init(&link->m_base);
     XClassGetVtable(link) = XTestChanLink_class_init();
-    memset(&link->m_async, 0, sizeof(XTestChanLink) - sizeof(XIoLink));
+    XMemset(&link->m_async, 0, sizeof(XTestChanLink) - sizeof(XIoLink));
     link->m_async = asyncMode;
 }
 
@@ -604,7 +605,7 @@ static void test_assembly(void)
     XChannelAssemblyResult res;
 
     testChanLinkInit(&link, false);
-    memset(binds, 0, sizeof(binds));
+    XMemset(binds, 0, sizeof(binds));
     binds[0].role = 0; binds[0].type = (uint16_t)XIoPoint_DigitalInput;
     binds[0].nativeAddr = 10; binds[0].tag = "A";
     binds[1].role = 1; binds[1].type = (uint16_t)XIoPoint_AnalogInput;
@@ -645,7 +646,7 @@ static void test_assembly(void)
     /* 单点装配。 */
     {
         XChannelPointBinding one;
-        memset(&one, 0, sizeof(one));
+        XMemset(&one, 0, sizeof(one));
         one.role = 5;
         one.type = (uint16_t)XIoPoint_DigitalOutput;
         one.nativeAddr = 50;
@@ -657,7 +658,7 @@ static void test_assembly(void)
     /* role 越界的绑定被拒。 */
     {
         XChannelPointBinding bad;
-        memset(&bad, 0, sizeof(bad));
+        XMemset(&bad, 0, sizeof(bad));
         bad.role = 9999;
         bad.type = (uint16_t)XIoPoint_DigitalInput;
         check(!XChannelAssembly_mountOne(grp, (XIoLink*)&link, &bad), "role 越界装配失败");

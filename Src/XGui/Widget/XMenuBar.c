@@ -833,6 +833,13 @@ static void VX_menuBar_deinit(XMenuBar* self)
                     XMenu_setMenuBarWidget(*mp, NULL);
                 XVector_remove_base(self->m_menus, 0, 1);
             }
+            {
+                XAction** ap =
+                    (XAction**)XVector_at_base(self->m_actions, 0);
+                /* 析构摘表同步归还关联登记（此后不再展示这些动作）；
+                 * 与 add/insert 的 XAction_addAssociatedObject 成对。 */
+                XAction_removeAssociatedObject(ap ? *ap : NULL);
+            }
             XVector_remove_base(self->m_actions, 0, 1);
         }
         XClassDelete(self->m_actions);
@@ -1082,6 +1089,7 @@ XAction* XMenuBar_addMenu(XMenuBar* self, XMenu* menu)
                       (XObject*)bridge, xmb_bridgeMenuAboutToHideSlot,
                       XConnectionType_Direct);
     XVector_push_back_1_base(self->m_actions, &action);
+    XAction_addAssociatedObject(action); /* 关联登记（qwidget.cpp:3182-3183） */
     XVector_push_back_1_base(self->m_menus, &menu);
     {
         void* bridgeSlot = (void*)bridge;
@@ -1134,6 +1142,7 @@ XAction* XMenuBar_addSeparator(XMenuBar* self)
     if (!action) return NULL;
     XAction_setSeparator(action, true);
     XVector_push_back_1_base(self->m_actions, &action);
+    XAction_addAssociatedObject(action); /* 关联登记（qwidget.cpp:3182-3183） */
     xmb_pushMenuSlot(self);
     xmb_pushBridgeSlot(self);
     xmb_pushOwnedFlag(self, true);
@@ -1157,6 +1166,7 @@ XAction* XMenuBar_addAction(XMenuBar* self, const XString* text)
     if (!action) return NULL;
     if (text) XAction_setText(action, text);
     XVector_push_back_1_base(self->m_actions, &action);
+    XAction_addAssociatedObject(action); /* 关联登记（qwidget.cpp:3182-3183） */
     xmb_pushMenuSlot(self);
     xmb_pushBridgeSlot(self);
     /* 对标 QMenuBar::addAction(text)：动作由菜单栏创建并持有。 */
@@ -1183,6 +1193,7 @@ XAction* XMenuBar_addAction_2(XMenuBar* self, const char* utf8Text)
     if (!action) return NULL;
     XAction_setText_2(action, utf8Text ? utf8Text : "");
     XVector_push_back_1_base(self->m_actions, &action);
+    XAction_addAssociatedObject(action); /* 关联登记（qwidget.cpp:3182-3183） */
     xmb_pushMenuSlot(self);
     xmb_pushBridgeSlot(self);
     /* 对标 QMenuBar::addAction(text) 的字符串重载：动作由菜单栏持有。 */
@@ -1228,6 +1239,7 @@ XAction* XMenuBar_insertMenu(XMenuBar* self, XAction* before, XMenu* menu)
                       (XObject*)bridge, xmb_bridgeMenuAboutToHideSlot,
                       XConnectionType_Direct);
     XVector_insert_1_base(self->m_actions, index, &action, 1);
+    XAction_addAssociatedObject(action); /* 关联登记（qwidget.cpp:3182-3183） */
     XVector_insert_1_base(self->m_menus, index, &menu, 1);
     {
         void* bridgeSlot = (void*)bridge;
@@ -1257,6 +1269,7 @@ XAction* XMenuBar_insertSeparator(XMenuBar* self, XAction* before)
     if (!action) return NULL;
     XAction_setSeparator(action, true);
     XVector_insert_1_base(self->m_actions, index, &action, 1);
+    XAction_addAssociatedObject(action); /* 关联登记（qwidget.cpp:3182-3183） */
     xmb_insertMenuSlot(self, index);
     xmb_insertBridgeSlot(self, index);
     xmb_insertOwnedFlag(self, index, true);
@@ -1297,6 +1310,7 @@ XAction* XMenuBar_insertAction(XMenuBar* self, XAction* before,
     if (index < 0) {
         /* before 为 NULL 或不在栏内：等价追加到末尾（对标 Qt pos<0 分支）。 */
         XVector_push_back_1_base(self->m_actions, &action);
+        XAction_addAssociatedObject(action); /* 关联登记（qwidget.cpp:3182-3183） */
         xmb_pushMenuSlot(self);
         xmb_pushBridgeSlot(self);
         /* 借用语义：外部动作仅挂接，菜单栏不取得所有权。 */
@@ -1305,6 +1319,7 @@ XAction* XMenuBar_insertAction(XMenuBar* self, XAction* before,
         XMenu* menuSlot = NULL;
         void* bridgeSlot = NULL;
         XVector_insert_1_base(self->m_actions, index, &action, 1);
+        XAction_addAssociatedObject(action); /* 关联登记（qwidget.cpp:3182-3183） */
         XVector_insert_1_base(self->m_menus, index, &menuSlot, 1);
         XVector_insert_1_base(self->m_bridges, index, &bridgeSlot, 1);
         xmb_insertOwnedFlag(self, index, false);
@@ -1348,6 +1363,8 @@ void XMenuBar_removeAction(XMenuBar* self, XAction* action)
          * 该动作对应的工具按钮/内部承载）。 */
         if (bridge) XObject_deleteLater((XObject*)bridge);
     }
+    /* 关联归还（qwidget.cpp:3215-3216），与 add/insert 登记成对。 */
+    XAction_removeAssociatedObject(action);
     XVector_remove_base(self->m_actions, index, 1);
     /* 摘除的是当前激活动作时清空引用，避免悬挂（对标 Qt 的
      * ActionRemoved 处理）。 */
@@ -1415,6 +1432,8 @@ void XMenuBar_clear(XMenuBar* self)
                 if (dropped) {
                     xmb_untrackTriggered(self, dropped);
                     xmb_untrackChanged(self, dropped);
+                    /* 关联归还（qwidget.cpp:3215-3216）。 */
+                    XAction_removeAssociatedObject(dropped);
                 }
             }
             XVector_remove_base(self->m_actions, 0, 1);

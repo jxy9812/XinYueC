@@ -30,7 +30,7 @@ static bool XProperty_valueEquals(const XVariant* a, const XVariant* b)
 void XPropertyData_init(XPropertyData* self)
 {
     if (!self) return;
-    memset(self, 0, sizeof(XPropertyData));
+    XMemset(self, 0, sizeof(XPropertyData));
     XVariant_init(&self->m_value, NULL, 0, XVariantType_NULL);
     self->m_interface = XProperty_interface();
 }
@@ -95,7 +95,7 @@ bool XPropertyData_value(XPropertyData* data, XVariant* out)
     if (!value) return false;
     if (XClassIsVtableNull(out))
     {
-        memset(out, 0, sizeof(XVariant));
+        XMemset(out, 0, sizeof(XVariant));
         XVariant_init(out, NULL, 0, XVariantType_NULL);
     }
     XClassCopy((XClass*)out, (const XClass*)value);
@@ -135,7 +135,7 @@ bool XPropertyData_writeAndNotify(XPropertyData* data, const XVariant* v)
     if (!data) return false;
     {
         XVariant nullVariant;
-        memset(&nullVariant, 0, sizeof(XVariant));   /* XVariant_init 会读旧 m_data,栈对象必须先清零 */
+        XMemset(&nullVariant, 0, sizeof(XVariant));   /* XVariant_init 会读旧 m_data,栈对象必须先清零 */
         XVariant_init(&nullVariant, NULL, 0, XVariantType_NULL);
         const XVariant* target = v ? v : &nullVariant;
         bool changed = !XProperty_valueEquals(&data->m_value, target);
@@ -382,7 +382,7 @@ XVtable* XProperty_class_init(void)
 void XProperty_init(XProperty* self)
 {
     if (!self) return;
-    memset(self, 0, sizeof(XProperty));
+    XMemset(self, 0, sizeof(XProperty));
     XClass_init((XClass*)self);
     XClassSetVtable(self, XProperty);
     XPropertyData_init(&self->m_data);
@@ -399,7 +399,7 @@ XProperty* XProperty_create(void)
 {
     XProperty* self = (XProperty*)XMemory_malloc(sizeof(XProperty), XCLASS_DEFAULT_MEMORY_TYPE);
     if (!self) return NULL;
-    memset(self, 0, sizeof(XProperty));
+    XMemset(self, 0, sizeof(XProperty));
     XProperty_init(self);
     Set_Class_Memory(self, XCLASS_DEFAULT_MEMORY_TYPE);
     Set_Class_IsHeap(self, true);

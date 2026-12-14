@@ -53,6 +53,7 @@
  *             退出码=失败用例数（0 = 全 PASS）。
  */
 #include <stdio.h>
+#include "XMemory.h"
 #include <stdlib.h>
 #include <string.h>
 #include <stdarg.h>
@@ -576,8 +577,8 @@ int main(int argc, char* argv[])
         }
     }
 
-    memset(&harness, 0, sizeof(harness));
-    memset(&g_dev, 0, sizeof(g_dev));
+    XMemset(&harness, 0, sizeof(harness));
+    XMemset(&g_dev, 0, sizeof(g_dev));
     g_bootMs = XDateTime_currentMSecsSinceEpoch();
 
     printf("=== 511M/512M/513M 真机 Modbus-RTU 闭环探针 ===\n");

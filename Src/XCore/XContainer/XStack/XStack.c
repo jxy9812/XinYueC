@@ -1,6 +1,7 @@
 ﻿#include"XStack.h"
 #if XStack_ON
 #include<string.h>
+#include "XMemory.h"
 #include<stdlib.h>
 #include"XAlgorithm.h"
 static bool VXStack_isEmpty(const XStack* stack);
@@ -109,7 +110,7 @@ bool VXStack_receive(XStack* stack, void* pvBuffer)
 		return false;
 	if (pvBuffer) {
 		void* val = XStack_top_base(stack);
-		memcpy(pvBuffer, val, XContainerTypeSize(stack));
+		XMemcpy(pvBuffer, val, XContainerTypeSize(stack));
 	}
 	VXStack_pop(stack);
 	return true;

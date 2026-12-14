@@ -67,6 +67,7 @@
 
 #include "XTableWidget.h"
 #include "XAbstractItemView.h"
+#include "XEvent.h" /* [2026-12-11] 点击时序：鼠标事件合成注入。 */
 #include "XItemSelectionModel.h"
 #include "XHeaderView.h" /* 排序指示段（sortedInsert 的门闸输入）。 */
 #include "XImage.h"      /* XWidget_grab 离屏像素（选中底双证）。 */
@@ -1804,7 +1805,7 @@ XQ_TEST(XTableWidgetSelection, sortItemsPerformanceVsLegacy)
         XTableWidget_setItem(tw, i, 0, it);
         items[i] = it;
     }
-    memcpy(base, items, sizeof(XTableWidgetItem*) * (size_t)XQ_TW_SORT_N);
+    XMemcpy(base, items, sizeof(XTableWidgetItem*) * (size_t)XQ_TW_SORT_N);
 
     t0 = clock();
     for (i = 0; i < XQ_TW_SORT_ITERS; ++i)
@@ -1851,6 +1852,73 @@ XQ_TEST(XTableWidgetSelection, sortItemsPerformanceVsLegacy)
 
     XFree_System(base);
     XFree_System(items);
+    XClassDelete((XClass*)tw);
+}
+
+/* ==================== [2026-12-11] clicked 迁释放后选区/当前格不回退 ===== */
+
+static int g_twselClickHits;  /**< cellClicked 命中次数。 */
+static int g_twselActHits;    /**< cellActivated 命中次数（单键激活缺省关）。 */
+
+static void xqTwSel_clickSlot(XObject* receiver, XVarList* args)
+{
+    (void)receiver; (void)args;
+    ++g_twselClickHits;
+}
+
+static void xqTwSel_actSlot(XObject* receiver, XVarList* args)
+{
+    (void)receiver; (void)args;
+    ++g_twselActHits;
+}
+
+static void xqTwSel_mouse(XTableWidget* tw, XEventType type, int x, int y)
+{
+    XMouseEvent me;
+    XPoint pos;
+    XPoint_init(&pos, x, y);
+    XMouseEvent_init(&me, type, XMouseButton_LeftButton, 0, pos);
+    me.m_buttons = XMouseButton_LeftButton;
+    XObject_event_base((XObject*)tw, (XEvent*)&me);
+}
+
+/** @brief 点击族时序迁移（press 发 pressed、release 同格发 clicked）不得
+ *  改变「按压即选中当前格」的既有选区语义；异格释放不补 clicked，也不
+ *  改写当前格（释放路径只读回显）。Qt 缺省单键激活关闭 ⇒ 单击不 activated。 */
+XQ_TEST(XTableWidgetSelection, clickReleaseKeepsSelectionAndCurrentCell)
+{
+    XTableWidget* tw = xqTwSel_make3x3();
+    XQ_REQUIRE(tw != NULL);
+    xqTwSel_attach(tw);
+    XObject_connect((XObject*)tw, XSignal(XTableWidget_cellClicked_signal),
+                    (XObject*)tw, xqTwSel_clickSlot, XConnectionType_Direct);
+    XObject_connect((XObject*)tw, XSignal(XTableWidget_cellActivated_signal),
+                    (XObject*)tw, xqTwSel_actSlot, XConnectionType_Direct);
+    g_twselClickHits = 0;
+    g_twselActHits = 0;
+    xqTwSel_resetProbes();
+
+    /* 按压 (0,0)：当前格立刻选中；clicked 必须还没发（旧行为此即发）。 */
+    xqTwSel_mouse(tw, XEVENT_TYPE_MOUSE_BUTTON_PRESS, 60, 36);
+    XQ_EQ_I64(XTableWidget_currentRow(tw), 0);
+    XQ_EQ_I64(XTableWidget_currentColumn(tw), 0);
+    XQ_CHECK(g_twselCurCellHits >= 1);
+    XQ_EQ_I64(g_twselClickHits, 0);
+
+    /* 异格释放：不补 clicked，也不改当前格。 */
+    xqTwSel_mouse(tw, XEVENT_TYPE_MOUSE_BUTTON_RELEASE, 150, 60);
+    XQ_EQ_I64(g_twselClickHits, 0);
+    XQ_EQ_I64(XTableWidget_currentRow(tw), 0);
+    XQ_EQ_I64(XTableWidget_currentColumn(tw), 0);
+
+    /* 同格按压+释放：恰好一次 clicked；单击不 activated（Qt 缺省）。 */
+    xqTwSel_mouse(tw, XEVENT_TYPE_MOUSE_BUTTON_PRESS, 60, 36);
+    xqTwSel_mouse(tw, XEVENT_TYPE_MOUSE_BUTTON_RELEASE, 60, 36);
+    XQ_EQ_I64(g_twselClickHits, 1);
+    XQ_EQ_I64(g_twselActHits, 0);
+    XQ_EQ_I64(XTableWidget_currentRow(tw), 0);
+    XQ_EQ_I64(XTableWidget_currentColumn(tw), 0);
+
     XClassDelete((XClass*)tw);
 }
 

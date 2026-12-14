@@ -118,6 +118,12 @@ typedef struct XAbstractScrollArea
     int64_t m_velSampleMs[4];  /**< 采样时刻（单调毫秒；>150ms 旧样不计速）。 */
     uint8_t m_velSampleCount;  /**< 有效采样数（0..4）。 */
     uint8_t m_velSampleHead;   /**< 环写指针（满后覆盖最旧）。 */
+    /* [Qt 对齐 2026-12-10] 首显闩（对标 QAbstractScrollAreaPrivate::
+     * shownOnce，qabstractscrollarea_p.h）：AdjustToContentsOnFirstShow
+     * 档首次 Show 时失效 sizeHint 缓存并 updateGeometry（事件分支在
+     * XAbstractScrollArea.c 的 VX_asa_event，逐句镜像 cpp:909-914）；
+     * 置位后再次显隐不再失效（首显后冻结语义）。init 零值=未显。 */
+    bool m_shownOnce;          /**< 是否已经 Show 过一次（内部）。 */
 } XAbstractScrollArea;
 
 /* ==================== 生命周期 ==================== */
@@ -215,11 +221,17 @@ void XAbstractScrollArea_setVerticalScrollBar(XAbstractScrollArea* self,
 void XAbstractScrollArea_setHorizontalScrollBar(XAbstractScrollArea* self,
                                                 XScrollBar* scrollbar);
 /** @brief 在滚动条旁附加控件（对标 addScrollBarWidget；控件归调用方）。
- * @details 归槽口径按 Qt（qabstractscrollarea.cpp:762-785）：对齐含
- *          Left/Right 的归「水平条带」（Left=条左侧、Right=条右侧），
- *          含 Top/Bottom 的归「垂直条带」（Top=条上方、Bottom=条下方）；
- *          四类之外的位忽略（缺省按 Right 处理，与首版一致）。
+ * @details 归槽口径按 Qt 的两正交位逐句镜像（qabstractscrollarea.cpp:
+ *          764-773）：容器 = (Left||Right) ? 水平条带 : 垂直条带；端点 =
+ *          (Right||Bottom) ? 逻辑右/下 : 逻辑左/上。即 Left=水平条左侧、
+ *          Right=水平条右侧、Top=垂直条上方、Bottom=垂直条下方；**无/
+ *          非四标志对齐**（0、HCenter 等两未设位全空）落垂直容器
+ *          LogicalLeft = 垂直条**上方**条带（2026-12-10 对齐根修：旧实现
+ *          兜底落下方）。组合对齐按端点式判定（Left|Bottom=水平右条带、
+ *          Top|Bottom=垂直下条带）。
  *          控件随条带排布，不参与视口尺寸计算（同 Qt：容器与视口并列）。
+ *          同控件重复挂靠去重（首次对齐生效）；登记表定长 8 件（Qt 无
+ *          上限，X 侧有界，满后静默拒收）。
  * @param self 目标滚动区域。
  * @param widget 附加控件；NULL 忽略。
  * @param alignment XAlignment 位掩码（Left/Right/Top/Bottom 决定条带与端点）。

@@ -50,7 +50,7 @@ static void XRelationships_addRel(XRelationships* self, const char* type, const 
     }
     if (!self->m_relationships) return;
     XlsxRelationship rel;
-    memset(&rel, 0, sizeof(rel));
+    XMemset(&rel, 0, sizeof(rel));
     rel.m_id = XString_create();
     int assigned = XRelationships_next_rid(self);
     char idBuf[16];
@@ -160,7 +160,7 @@ bool XRelationships_isEmpty(const XRelationships* self) {
 XRelationships* XRelationships_create(void) {
     XRelationships* self = (XRelationships*)XMalloc_System(sizeof(XRelationships));
     if (!self) return NULL;
-    memset(self, 0, sizeof(XRelationships));
+    XMemset(self, 0, sizeof(XRelationships));
     self->m_relationships = XVector_Create(XlsxRelationship);
     return self;
 }
@@ -258,7 +258,7 @@ bool XRelationships_saveToXmlData(const XRelationships* self, uint8_t** outData,
     size_t size = buf ? XByteArray_size_base((XContainer*)buf) : 0;
     *outData = (uint8_t*)XMalloc_System(size + 1);
     if (*outData && !XXmlStreamWriter_hasError(writer) && size > 0) {
-        memcpy(*outData, XByteArray_data(buf), size);
+        XMemcpy(*outData, XByteArray_data(buf), size);
         (*outData)[size] = '\0';
         *outLen = size;
     } else {
@@ -310,7 +310,7 @@ bool XRelationships_loadFromXmlData(XRelationships* self, const uint8_t* data, s
         const XString* mode = XRelationships_relationship_attribute(attributes, "TargetMode");
         if (!id || !type || !target) continue;
         XlsxRelationship relationship;
-        memset(&relationship, 0, sizeof(relationship));
+        XMemset(&relationship, 0, sizeof(relationship));
         relationship.m_id = XString_create_copy(id);
         relationship.m_type = XString_create_copy(type);
         relationship.m_target = XString_create_copy(target);

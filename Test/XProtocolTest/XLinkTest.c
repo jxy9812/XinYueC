@@ -169,7 +169,7 @@ static XLinkDerivedSession* xlink_derived_session_create(void)
         sizeof(XLinkDerivedSession), XCLASS_DEFAULT_MEMORY_TYPE);
     if (!self)
         return NULL;
-    memset(self, 0, sizeof(XLinkDerivedSession));
+    XMemset(self, 0, sizeof(XLinkDerivedSession));
     XLinkDerivedSession_init(self);
     Set_Class_Memory(self, XCLASS_DEFAULT_MEMORY_TYPE);
     Set_Class_IsHeap(self, true);
@@ -212,7 +212,7 @@ static XLinkTestFixture* xlink_fixture_create(void)
         (XLinkTestFixture*)XMalloc_System(sizeof(XLinkTestFixture));
     if (!fixture)
         return NULL;
-    memset(fixture, 0, sizeof(XLinkTestFixture));
+    XMemset(fixture, 0, sizeof(XLinkTestFixture));
 
     fixture->m_serverDevice =
         XGuiRemoteLoopbackDevice_createPair(64 * 1024,
@@ -516,7 +516,7 @@ static void xlink_test_codec(void)
         size_t written = 0;
         XLinkHelloPayload src;
         XLinkHelloPayload dst;
-        memset(&dst, 0, sizeof(dst));
+        XMemset(&dst, 0, sizeof(dst));
 
         src.m_version = XLINK_VERSION;
         src.m_capability = XLinkCapability_Zlib | XLinkCapability_Tls;
@@ -545,11 +545,11 @@ static void xlink_test_codec(void)
         uint8_t buf[XLINK_HEADER_SIZE] = { 0 };
         XLinkFrameHeader src;
         XLinkFrameHeader dst;
-        memset(&dst, 0, sizeof(dst));
+        XMemset(&dst, 0, sizeof(dst));
 
         XLINK_CHECK(XLINK_HEADER_SIZE == 16,
                     "帧头定长 16 字节（2.0：12 + dataType 1 + reserved 3）");
-        memset(&src, 0, sizeof(src));
+        XMemset(&src, 0, sizeof(src));
         src.m_payloadLen = 0x1234;
         src.m_msgClass = XLinkMsgClass_Publish;
         src.m_msgCode = 0x0001;
@@ -1512,7 +1512,7 @@ static void xlink_test_tx_desync(void)
             XLINK_CHECK(false, "夹具搭建成功");
             return;
         }
-        memset(f, 0, sizeof(*f));
+        XMemset(f, 0, sizeof(*f));
         f->m_serverDevice = XGuiRemoteLoopbackDevice_createPair(
             256 * 1024, &f->m_clientDevice);
         f->m_server = f->m_serverDevice
@@ -1546,7 +1546,7 @@ static void xlink_test_tx_desync(void)
         {
             static uint8_t payload[1024];
             int i;
-            memset(payload, 0xA5, sizeof(payload));
+            XMemset(payload, 0xA5, sizeof(payload));
             for (i = 0; i < 420; ++i)
                 XLinkSession_sendPublish(f->m_server,
                                          XLINK_TOPIC_USER_BASE + 7,
@@ -1595,7 +1595,7 @@ static void xlink_test_tx_desync(void)
         {
             static uint8_t payload[1024];
             int i;
-            memset(payload, 0x5A, sizeof(payload));
+            XMemset(payload, 0x5A, sizeof(payload));
             for (i = 0; i < 260; ++i)
                 XLinkSession_sendPublish(f->m_server,
                                          XLINK_TOPIC_USER_BASE + 8,
@@ -1922,7 +1922,7 @@ static void xlink_test_defensive(void)
         XLinkSession* s = XLinkSession_create();
         if (s) {
             XLinkFrameHeader bad;
-            memset(&bad, 0, sizeof(bad));
+            XMemset(&bad, 0, sizeof(bad));
             bad.m_payloadLen = XLINK_MAX_PAYLOAD + 100;
             bad.m_msgClass = XLinkMsgClass_Publish;
             bad.m_msgCode = 1;
@@ -1965,7 +1965,7 @@ static void xlink_test_defensive(void)
                     uint8_t frame[XLINK_HEADER_SIZE + 4 + 1];
                     XLinkFrameHeader h;
                     uint32_t topicId = XLINK_TOPIC_USER_BASE;
-                    memset(&h, 0, sizeof(h)); /* dataType/保留位必须确定 */
+                    XMemset(&h, 0, sizeof(h)); /* dataType/保留位必须确定 */
                     h.m_payloadLen = 5; /* topicId(4) + 业务字节(1) */
                     h.m_msgClass = XLinkMsgClass_Publish;
                     h.m_msgCode = (uint16_t)(XLINK_TOPIC_USER_BASE & 0xFFFF);
@@ -2032,7 +2032,7 @@ static void xlink_test_defensive(void)
                     uint8_t frame[XLINK_HEADER_SIZE + 4 + 1];
                     XLinkFrameHeader h;
                     uint32_t topicId = XLINK_TOPIC_USER_BASE;
-                    memset(&h, 0, sizeof(h));
+                    XMemset(&h, 0, sizeof(h));
                     h.m_payloadLen = 5;
                     h.m_msgClass = XLinkMsgClass_Publish;
                     h.m_msgCode = (uint16_t)(topicId & 0xFFFFu);
@@ -2526,7 +2526,12 @@ static void xlink_test_server(void)
                                                        XLinkDataType_Json,
                                                        &data, 1) == 1,
                                 "publish_ex 推送给 1 个订阅会话");
+                    /* [2026-12-12 回归修复] 紧凑 200 次泵循环在 Debug 下可
+                     * 在 1ms 内跑完，TCP 回环字节尚未到达客户端 ⇒ 检出
+                     * 「未送达」假红。改为带 2ms 壁钟等待的泵循环（上限
+                     * 仍 200 轮），与首条 publish 的既有观察窗等价。 */
                     for (i = 0; i < 200; i++) {
+                        XThread_msleep(2);
                         XCoreApplication_processEvents(XEventLoop_AllEvents);
                         XLinkServer_pump(srv,
                             (uint32_t)XDateTime_currentMSecsSinceEpoch());
@@ -2549,6 +2554,7 @@ static void xlink_test_server(void)
                     XLINK_CHECK(sent == 2,
                                 "broadcast 推送给全部 2 个握手会话");
                     for (i = 0; i < 200; i++) {
+                        XThread_msleep(2);
                         XCoreApplication_processEvents(XEventLoop_AllEvents);
                         XLinkServer_pump(srv,
                             (uint32_t)XDateTime_currentMSecsSinceEpoch());
@@ -2573,6 +2579,7 @@ static void xlink_test_server(void)
                                                          &data, 1) == 2,
                                 "broadcast_ex 推送给 2 个会话");
                     for (i = 0; i < 200; i++) {
+                        XThread_msleep(2);
                         XCoreApplication_processEvents(XEventLoop_AllEvents);
                         XLinkServer_pump(srv,
                             (uint32_t)XDateTime_currentMSecsSinceEpoch());
@@ -2854,7 +2861,7 @@ static void xlink_test_signals_retry(void)
            首次超时即终局，不发第二次请求 */
         g_silentRequestCount = 0;
         g_reqFinishedCount = 0;
-        memset(bigArg, 0xA5, sizeof(bigArg));
+        XMemset(bigArg, 0xA5, sizeof(bigArg));
         XLINK_CHECK(XLinkSession_sendRequest(f->m_client, 43, bigArg,
                                              sizeof(bigArg), &idBig),
                     "发出超长载荷请求（129 字节照常发送）");
@@ -3787,14 +3794,14 @@ static void xlink_test_capability_matrix(void)
             uint8_t buf[4 + 64];
             XLinkHelloPayload src;
             XLinkHelloPayload dst;
-            memset(&src, 0, sizeof(src));
-            memset(&dst, 0, sizeof(dst));
+            XMemset(&src, 0, sizeof(src));
+            XMemset(&dst, 0, sizeof(dst));
             src.m_version = XLINK_VERSION;
             src.m_capability = (uint16_t)(XLinkCapability_Zlib
                                           | XLinkCapability_Snapshot);
             XLINK_CHECK(XLinkCodec_encodeHello(&src, buf, 4, NULL),
                         "encodeHello 编出 4 字节 hello 前缀");
-            memset(&buf[4], 0xA5, 64); /* 伪快照字节 */
+            XMemset(&buf[4], 0xA5, 64); /* 伪快照字节 */
             XLINK_CHECK(XLinkCodec_decodeHello(buf, sizeof(buf), &dst),
                         "decodeHello 对 4+64 超长 Hello 载荷返回 true"
                         "（快照附加字节不破坏解析）");
@@ -3829,7 +3836,7 @@ static void xlink_test_capability_matrix(void)
             hello.m_capability = full;
             XLINK_CHECK(XLinkCodec_encodeHello(&hello, snapBuf, 4, NULL),
                         "手动 HelloAck 的 hello 前缀编码成功");
-            memset(&snapBuf[4], 0xA5, 64);
+            XMemset(&snapBuf[4], 0xA5, 64);
             XLINK_CHECK(XLinkSession_sendSession(f->m_server,
                                                  XLinkSessionCode_HelloAck,
                                                  snapBuf,
@@ -3943,8 +3950,13 @@ static void xlink_test_capability_matrix(void)
 
 #if XLINK_AUTH_ON
 
-/** @brief 登录测试专用端口（避免与其他分组冲突）。 */
-#define XAUTH_TEST_PORT 47325u
+/** @brief 登录测试专用端口（避免与其他分组冲突）。
+ *  @note 必须落在内核临时端口范围（`ip_local_port_range`，本机
+ *        32768~60999）**之外**：`XLinkQualityTest` 用 port 0 让内核分配
+ *        临时端口，若本测试的固定端口在临时范围内，紧接其后的本套件会
+ *        撞上刚被临时占用的端口 ⇒ `bind` 失败（实测：quality 后立刻跑
+ *        xlink 必红，隔 2s 即绿）。27825 在临时范围之下。 */
+#define XAUTH_TEST_PORT 27825u
 
 /** @brief 登录测试口令（仅测试用；不出现在任何日志断言里）。 */
 #define XAUTH_TEST_PASSWORD "xlink-test-pw-2026"
@@ -3972,8 +3984,8 @@ static int xauth_dummy_lookup(void* userData, const char* user,
 {
     (void)userData;
     (void)user;
-    memset(saltOut, 0x11, XLINK_AUTH_SALT_BYTES);
-    memset(hashOut, 0x22, XLINK_AUTH_NONCE_BYTES);
+    XMemset(saltOut, 0x11, XLINK_AUTH_SALT_BYTES);
+    XMemset(hashOut, 0x22, XLINK_AUTH_NONCE_BYTES);
     *iterationsOut = 1;
     *roleOut = XLinkAuthRole_User;
     return XLinkSessionAuthLookup_Ok;
@@ -4113,16 +4125,16 @@ static void xauth_test_codec(void)
         XLinkAuthRequestPayload dst;
         uint8_t buf[1 + XLINK_AUTH_NAME_BYTES];
         size_t len = 0;
-        memset(&src, 0, sizeof(src));
+        XMemset(&src, 0, sizeof(src));
         src.m_nameLen = (uint8_t)strlen(XAUTH_TEST_USER);
-        memcpy(src.m_name, XAUTH_TEST_USER, src.m_nameLen);
+        XMemcpy(src.m_name, XAUTH_TEST_USER, src.m_nameLen);
         XLINK_CHECK(XLinkAuth_encodeRequest(&src, buf, sizeof(buf), &len),
                     "AuthRequest 编码成功");
         XLINK_CHECK(len == 1u + src.m_nameLen, "AuthRequest 长度 = 1 + nameLen");
         XLINK_CHECK(XLinkAuth_decodeRequest(buf, len, &dst),
                     "AuthRequest 解码成功");
         XLINK_CHECK(dst.m_nameLen == src.m_nameLen
-                        && memcmp(dst.m_name, src.m_name, src.m_nameLen) == 0,
+                        && XMemcmp(dst.m_name, src.m_name, src.m_nameLen) == 0,
                     "AuthRequest 往返一致");
         XLINK_CHECK(!XLinkAuth_decodeRequest(buf, 1, &dst),
                     "AuthRequest 截断载荷被拒");
@@ -4136,11 +4148,11 @@ static void xauth_test_codec(void)
         XLinkAuthChallengePayload dst;
         uint8_t buf[8 + XLINK_AUTH_SALT_BYTES + XLINK_AUTH_NONCE_BYTES];
         size_t len = 0;
-        memset(&src, 0, sizeof(src));
+        XMemset(&src, 0, sizeof(src));
         src.m_method = (uint8_t)XLinkAuthMethod_IteratedHmac;
         src.m_iterations = 1234;
-        memset(src.m_salt, 0x11, sizeof(src.m_salt));
-        memset(src.m_nonce, 0x22, sizeof(src.m_nonce));
+        XMemset(src.m_salt, 0x11, sizeof(src.m_salt));
+        XMemset(src.m_nonce, 0x22, sizeof(src.m_nonce));
         XLINK_CHECK(XLinkAuth_encodeChallenge(&src, buf, sizeof(buf), &len),
                     "AuthChallenge 编码成功");
         XLINK_CHECK(XLinkAuth_decodeChallenge(buf, len, &dst),
@@ -4173,10 +4185,10 @@ static void xauth_test_codec(void)
         uint8_t buf[4 + XLINK_AUTH_TEXT_BYTES + XLINK_AUTH_NONCE_BYTES];
         size_t len = 0;
 
-        memset(&resp, 0, sizeof(resp));
+        XMemset(&resp, 0, sizeof(resp));
         resp.m_method = (uint8_t)XLinkAuthMethod_IteratedHmac;
         resp.m_len = XLINK_AUTH_NONCE_BYTES;
-        memset(resp.m_response, 0x44, sizeof(resp.m_response));
+        XMemset(resp.m_response, 0x44, sizeof(resp.m_response));
         XLINK_CHECK(XLinkAuth_encodeResponse(&resp, buf, sizeof(buf), &len),
                     "AuthResponse 编码成功");
         XLINK_CHECK(XLinkAuth_decodeResponse(buf, len, &respOut)
@@ -4186,12 +4198,12 @@ static void xauth_test_codec(void)
         XLINK_CHECK(!XLinkAuth_decodeResponse(buf, len, &respOut),
                     "AuthResponse 长度不符被拒");
 
-        memset(&result, 0, sizeof(result));
+        XMemset(&result, 0, sizeof(result));
         result.m_status = XLinkAuthStatus_Ok;
         result.m_role = XLinkAuthRole_Admin;
         result.m_textLen = 4;
-        memcpy(result.m_text, "ok!!", 4);
-        memset(result.m_serverProof, 0x33, sizeof(result.m_serverProof));
+        XMemcpy(result.m_text, "ok!!", 4);
+        XMemset(result.m_serverProof, 0x33, sizeof(result.m_serverProof));
         XLINK_CHECK(XLinkAuth_encodeResult(&result, buf, sizeof(buf), &len),
                     "AuthResult 编码成功");
         XLINK_CHECK(XLinkAuth_decodeResult(buf, len, &resultOut),
@@ -4212,30 +4224,30 @@ static void xauth_test_codec(void)
         uint8_t hash2[XLINK_AUTH_NONCE_BYTES];
         uint8_t resp[XLINK_AUTH_NONCE_BYTES];
         uint8_t proof[XLINK_AUTH_NONCE_BYTES];
-        memset(salt, 0x5A, sizeof(salt));
-        memset(nonce, 0xA5, sizeof(nonce));
+        XMemset(salt, 0x5A, sizeof(salt));
+        XMemset(nonce, 0xA5, sizeof(nonce));
         XLINK_CHECK(XLinkAuth_deriveHash(XAUTH_TEST_PASSWORD, salt, 100, hash1),
                     "口令派生成功");
         XLINK_CHECK(XLinkAuth_deriveHash(XAUTH_TEST_PASSWORD, salt, 100, hash2),
                     "口令派生可重复");
-        XLINK_CHECK(memcmp(hash1, hash2, sizeof(hash1)) == 0,
+        XLINK_CHECK(XMemcmp(hash1, hash2, sizeof(hash1)) == 0,
                     "同盐同迭代派生结果确定");
         XLINK_CHECK(XLinkAuth_computeResponse(hash1, nonce, resp),
                     "挑战应答计算成功");
         XLINK_CHECK(XLinkAuth_computeServerProof(hash1, nonce, proof),
                     "服务端证明计算成功");
-        XLINK_CHECK(memcmp(resp, proof, sizeof(resp)) != 0,
+        XLINK_CHECK(XMemcmp(resp, proof, sizeof(resp)) != 0,
                     "应答与服务端证明因域分离而不同（不可互相替代）");
         XLINK_CHECK(XLinkAuth_deriveHash(XAUTH_TEST_PASSWORD, salt, 101, hash2)
-                        && memcmp(hash1, hash2, sizeof(hash1)) != 0,
+                        && XMemcmp(hash1, hash2, sizeof(hash1)) != 0,
                     "迭代次数参与派生（100 与 101 结果不同）");
         salt[0] ^= 0xFF;
         XLINK_CHECK(XLinkAuth_deriveHash(XAUTH_TEST_PASSWORD, salt, 100, hash2)
-                        && memcmp(hash1, hash2, sizeof(hash1)) != 0,
+                        && XMemcmp(hash1, hash2, sizeof(hash1)) != 0,
                     "盐参与派生（换盐结果不同）");
         salt[0] ^= 0xFF;
         XLINK_CHECK(XLinkAuth_deriveHash("wrong-password", salt, 100, hash2)
-                        && memcmp(hash1, hash2, sizeof(hash1)) != 0,
+                        && XMemcmp(hash1, hash2, sizeof(hash1)) != 0,
                     "错误口令派生结果不同");
         XLINK_CHECK(!XLinkAuth_deriveHash("", salt, 100, hash2),
                     "空口令被拒");
@@ -5012,7 +5024,7 @@ static void xauth_test_stats(void)
             XLINK_CHECK(false, "夹具搭建成功（统计用例）");
             return;
         }
-        memset(&stats, 0, sizeof(stats));
+        XMemset(&stats, 0, sizeof(stats));
         XLINK_CHECK(!XLinkSession_stats(NULL, &stats),
                     "stats 对 NULL 会话返回 false");
         XLINK_CHECK(!XLinkSession_stats(f->m_server, NULL),
@@ -5062,8 +5074,10 @@ static void xlink_test_auth(void)
 
 #if XLINK_FILE_ON
 
-/** @brief 文件传输测试专用端口。 */
-#define XFILE_TEST_PORT 47329u
+/** @brief 文件传输测试专用端口。
+ *  @note 同 XAUTH_TEST_PORT：必须在临时端口范围（32768~60999）之外，
+ *        否则紧跟在 `xlink-quality`（port 0）之后运行会 bind 失败。 */
+#define XFILE_TEST_PORT 27829u
 
 /** @brief 测试文件名。 */
 #define XFILE_TEST_NAME "xlink-test-file.bin"
@@ -5224,7 +5238,7 @@ static void xfile_test_codec(void)
         XLinkFileOpenPayload dst;
         uint8_t buf[XLINK_FILE_OPEN_HEADER + XLINK_FILE_NAME_BYTES];
         size_t len = 0;
-        memset(&src, 0, sizeof(src));
+        XMemset(&src, 0, sizeof(src));
         src.m_mode = XLinkFileMode_Upload;
         src.m_flags = 1;
         src.m_nameLen = (uint16_t)strlen(XFILE_TEST_NAME);
@@ -5232,7 +5246,7 @@ static void xfile_test_codec(void)
         src.m_windowBytes = 32768;
         src.m_totalSize = 123456;
         src.m_startOffset = 0;
-        memcpy(src.m_name, XFILE_TEST_NAME, src.m_nameLen);
+        XMemcpy(src.m_name, XFILE_TEST_NAME, src.m_nameLen);
 
         XLINK_CHECK(XLinkFile_encodeOpen(&src, buf, sizeof(buf), &len),
                     "Open 编码成功");
@@ -5311,31 +5325,31 @@ static void xfile_test_codec(void)
                         && ackOut.m_creditBytes == 65536,
                     "Ack 往返一致");
 
-        memset(&fin, 0, sizeof(fin));
+        XMemset(&fin, 0, sizeof(fin));
         fin.m_totalSize = 42;
         for (i = 0; i < 32; ++i)
             fin.m_sha256[i] = (uint8_t)(i * 3);
         XLINK_CHECK(XLinkFile_encodeFinish(&fin, buf, sizeof(buf), &len)
                         && XLinkFile_decodeFinish(buf, len, &finOut)
                         && finOut.m_totalSize == 42
-                        && memcmp(finOut.m_sha256, fin.m_sha256, 32) == 0,
+                        && XMemcmp(finOut.m_sha256, fin.m_sha256, 32) == 0,
                     "Finish（含 SHA-256）往返一致");
 
-        memset(&fa, 0, sizeof(fa));
+        XMemset(&fa, 0, sizeof(fa));
         fa.m_ok = 1;
         fa.m_status = XLinkFileStatus_Ok;
         fa.m_textLen = 2;
-        memcpy(fa.m_text, "ok", 2);
+        XMemcpy(fa.m_text, "ok", 2);
         XLINK_CHECK(XLinkFile_encodeFinishAck(&fa, buf, sizeof(buf), &len)
                         && XLinkFile_decodeFinishAck(buf, len, &faOut)
                         && faOut.m_ok == 1 && faOut.m_status == 0,
                     "FinishAck 往返一致");
 
-        memset(&ab, 0, sizeof(ab));
+        XMemset(&ab, 0, sizeof(ab));
         ab.m_status = XLinkFileStatus_Checksum;
         ab.m_byPeer = 1;
         ab.m_textLen = 3;
-        memcpy(ab.m_text, "bad", 3);
+        XMemcpy(ab.m_text, "bad", 3);
         XLINK_CHECK(XLinkFile_encodeAbort(&ab, buf, sizeof(buf), &len)
                         && XLinkFile_decodeAbort(buf, len, &abOut)
                         && abOut.m_status == XLinkFileStatus_Checksum
@@ -5424,6 +5438,49 @@ static void xfile_test_sandbox(void)
 
     xfile_test_cleanup("xlink_ft_sandbox");
     xfile_test_cleanup("xlink_ft_outside.txt");
+}
+
+/**
+ * @brief 文件传输失败诊断（stderr）：状态/原因/会话统计，供门禁日志定位。
+ * @details 本套文件用例此前只有「状态 Done」静态断言；失败时看不出具体
+ *          原因（session gone / unexpected offset / sha256 mismatch /
+ *          open timeout）。诊断紧贴失败断言之前打到 stderr（门禁摘要按
+ *          stderr 汇总 FAIL），不打乱通过路径。
+ */
+static void xfile_test_diag(const char* tag, XLinkClient* cli,
+                            XLinkFileClient* fc)
+{
+    XLinkFileTransfer* t = fc ? XLinkFileClient_transfer(fc) : NULL;
+    XLinkSession* sess = cli ? XLinkClient_session(cli) : NULL;
+    XLinkSessionStats st;
+    char desc[320];
+
+    XMemset(&st, 0, sizeof(st));
+    if (sess)
+        (void)XLinkSession_stats(sess, &st);
+    fprintf(stderr,
+            "  [DIAG] %s: fileState=%d status=%u text=\"%s\" busy=%d "
+            "session=%p txBytes=%llu rxBytes=%llu protoErr=%llu\n",
+            tag,
+            t ? (int)t->m_state : -1,
+            t ? (unsigned)t->m_status : 0u,
+            t ? t->m_statusText : "",
+            fc ? (int)XLinkFileClient_isBusy(fc) : -1,
+            (void*)sess,
+            (unsigned long long)st.m_bytesSent,
+            (unsigned long long)st.m_bytesReceived,
+            (unsigned long long)st.m_protocolErrors);
+    fflush(stderr);
+    snprintf(desc, sizeof(desc),
+             "文件传输失败诊断 %s：state=%d status=%u text=\"%s\" session=%s "
+             "protoErr=%llu",
+             tag,
+             t ? (int)t->m_state : -1,
+             t ? (unsigned)t->m_status : 0u,
+             t ? t->m_statusText : "",
+             sess ? "alive" : "gone",
+             (unsigned long long)st.m_protocolErrors);
+    XLINK_CHECK(false, desc);
 }
 
 /**
@@ -5518,14 +5575,15 @@ static void xfile_test_end_to_end(void)
             XCoreApplication_processEvents(XEventLoop_AllEvents);
             XLinkServer_pump(srv,
                              (uint32_t)XDateTime_currentMSecsSinceEpoch());
-            XLinkFileClient_pump(fc,
-                                 (uint32_t)XDateTime_currentMSecsSinceEpoch());
+            XLinkFileClient_pump(fc, 0u);
             XThread_msleep(5);
             waited += 5;
         }
         XLINK_CHECK(XLinkFileClient_state(fc)
                         == XLinkFileTransferState_Done,
                     "上传完成（状态 Done）");
+        if (XLinkFileClient_state(fc) != XLinkFileTransferState_Done)
+            xfile_test_diag("e2e upload", cli, fc);
         {
             uint8_t* srcData = NULL;
             uint8_t* dstData = NULL;
@@ -5536,7 +5594,7 @@ static void xfile_test_end_to_end(void)
             XLINK_CHECK(srcLen > 0 && dstLen == srcLen,
                         "上传后目标文件大小一致");
             XLINK_CHECK(srcLen > 0 && dstLen == srcLen && srcData && dstData
-                            && memcmp(srcData, dstData, (size_t)srcLen) == 0,
+                            && XMemcmp(srcData, dstData, (size_t)srcLen) == 0,
                         "上传后文件内容逐字节一致（SHA-256 校验通过）");
             if (srcData) XFree_System(srcData);
             if (dstData) XFree_System(dstData);
@@ -5566,24 +5624,42 @@ static void xfile_test_end_to_end(void)
             XCoreApplication_processEvents(XEventLoop_AllEvents);
             XLinkServer_pump(srv,
                              (uint32_t)XDateTime_currentMSecsSinceEpoch());
-            XLinkFileClient_pump(fc,
-                                 (uint32_t)XDateTime_currentMSecsSinceEpoch());
+            XLinkFileClient_pump(fc, 0u);
             XThread_msleep(5);
             waited += 5;
         }
         XLINK_CHECK(XLinkFileClient_state(fc)
                         == XLinkFileTransferState_Done,
                     "下载完成（状态 Done）");
+        if (XLinkFileClient_state(fc) != XLinkFileTransferState_Done)
+            xfile_test_diag("e2e download", cli, fc);
         {
             uint8_t* a = NULL;
             uint8_t* b = NULL;
             int64_t alen = xfile_test_readFile("xlink_ft_e2e/src.bin", &a);
             int64_t blen = xfile_test_readFile("xlink_ft_e2e_dl.bin", &b);
             XLINK_CHECK(alen > 0 && blen == alen && a && b
-                            && memcmp(a, b, (size_t)alen) == 0,
+                            && XMemcmp(a, b, (size_t)alen) == 0,
                         "下载后文件与原文件逐字节一致");
             if (a) XFree_System(a);
             if (b) XFree_System(b);
+        }
+
+        /* [2026-12-13 测试时序根修] Done 状态与 busy 清零之间有一拍差：
+         * 成功下载后立刻发起下一笔会被 isBusy 闸拒绝（实测两次连跑：
+         * 首笔下载 PASS、缺失文件下载「请求已发出」FAIL）。先泵到引擎
+         * 空闲再发起（与上传后的 settle 同口径）。 */
+        {
+            uint32_t idleWait = 0;
+            while (XLinkFileClient_isBusy(fc) && idleWait < 5000u) {
+                XCoreApplication_processEvents(XEventLoop_AllEvents);
+                XLinkServer_pump(srv,
+                                 (uint32_t)XDateTime_currentMSecsSinceEpoch());
+                XLinkFileClient_pump(fc, 0u);
+                XThread_msleep(5);
+                idleWait += 5;
+            }
+            XLINK_CHECK(!XLinkFileClient_isBusy(fc), "下载后引擎回到空闲");
         }
 
         /* --- 下载不存在的文件：应被沙箱/策略拒绝并终局失败 --- */
@@ -5596,8 +5672,7 @@ static void xfile_test_end_to_end(void)
             XCoreApplication_processEvents(XEventLoop_AllEvents);
             XLinkServer_pump(srv,
                              (uint32_t)XDateTime_currentMSecsSinceEpoch());
-            XLinkFileClient_pump(fc,
-                                 (uint32_t)XDateTime_currentMSecsSinceEpoch());
+            XLinkFileClient_pump(fc, 0u);
             XThread_msleep(5);
             waited += 5;
         }
@@ -5732,8 +5807,7 @@ static void xfile_test_reject_open(void)
             XCoreApplication_processEvents(XEventLoop_AllEvents);
             XLinkServer_pump(srv,
                              (uint32_t)XDateTime_currentMSecsSinceEpoch());
-            XLinkFileClient_pump(fc,
-                                 (uint32_t)XDateTime_currentMSecsSinceEpoch());
+            XLinkFileClient_pump(fc, 0u);
             XThread_msleep(5);
             waited += 5;
         }
@@ -5763,8 +5837,7 @@ static void xfile_test_reject_open(void)
             XCoreApplication_processEvents(XEventLoop_AllEvents);
             XLinkServer_pump(srv,
                              (uint32_t)XDateTime_currentMSecsSinceEpoch());
-            XLinkFileClient_pump(fc,
-                                 (uint32_t)XDateTime_currentMSecsSinceEpoch());
+            XLinkFileClient_pump(fc, 0u);
             XThread_msleep(5);
             waited += 5;
         }
@@ -5778,7 +5851,7 @@ static void xfile_test_reject_open(void)
             int64_t blen = xfile_test_readFile("xlink_ft_reject/recovered.bin",
                                                &b);
             XLINK_CHECK(alen > 0 && alen == blen && a && b
-                            && memcmp(a, b, (size_t)alen) == 0,
+                            && XMemcmp(a, b, (size_t)alen) == 0,
                         "拒绝后正常上传文件逐字节一致");
             if (a) XFree_System(a);
             if (b) XFree_System(b);
@@ -5935,7 +6008,7 @@ static void xfile_test_double_pump(void)
             int64_t blen = xfile_test_readFile("xlink_ft_dp/dp_uploaded.bin",
                                                &b);
             XLINK_CHECK(alen > 0 && alen == blen && a && b
-                            && memcmp(a, b, (size_t)alen) == 0,
+                            && XMemcmp(a, b, (size_t)alen) == 0,
                         "Auto 上传文件逐字节一致");
             if (a) XFree_System(a);
             if (b) XFree_System(b);
@@ -5968,7 +6041,7 @@ static void xfile_test_double_pump(void)
             int64_t alen = xfile_test_readFile("xlink_ft_dp/src.bin", &a);
             int64_t blen = xfile_test_readFile("xlink_ft_dp_dp_dl.bin", &b);
             XLINK_CHECK(alen > 0 && alen == blen && a && b
-                            && memcmp(a, b, (size_t)alen) == 0,
+                            && XMemcmp(a, b, (size_t)alen) == 0,
                         "Auto 下载文件与原文件逐字节一致");
             if (a) XFree_System(a);
             if (b) XFree_System(b);
@@ -6003,7 +6076,7 @@ static void xfile_test_double_pump(void)
             int64_t blen = xfile_test_readFile("xlink_ft_dp/dp_uploaded.bin",
                                                &b);
             XLINK_CHECK(alen > 0 && alen == blen && a && b
-                            && memcmp(a, b, (size_t)alen) == 0,
+                            && XMemcmp(a, b, (size_t)alen) == 0,
                         "Force 上传文件逐字节一致（覆盖重传）");
             if (a) XFree_System(a);
             if (b) XFree_System(b);
@@ -6195,7 +6268,7 @@ static void xfile_test_drive_gate(void)
                 int64_t blen = xfile_test_readFile("xlink_ft_gate_dl.bin",
                                                    &b);
                 XLINK_CHECK(alen > 0 && alen == blen && a && b
-                                && memcmp(a, b, (size_t)alen) == 0,
+                                && XMemcmp(a, b, (size_t)alen) == 0,
                             "事件恢复后下载文件逐字节一致");
                 if (a) XFree_System(a);
                 if (b) XFree_System(b);

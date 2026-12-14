@@ -51,16 +51,18 @@
  *             持焦时键入数字就地弹出日期文本层，停手 dateEditAcceptDelay
  *             毫秒（默认 1500）后提交选中日期并收起；Enter 立即提交并
  *             激活、Esc 取消、焦点离开立即提交、dateEditEnabled=false
- *             取消在途会话且拒绝新会话（承载为 .c 内的日期文本导航器对象，
+ *             抑制在途编辑的提交并让其在原确认定时器到期时自然收层
+ *             （承载为 .c 内的日期文本导航器对象，
  *             持 XObject + 单次确认定时器）。**本库差异**（Qt 6.8.0
  *             offscreen 探针取证，详见 .c 导航器段 ①~⑦）：文本按固定 ISO
  *             yyyy-MM-dd 顺序（本库无 XLocale/区域短格式）；开层只认数字键
  *             （Qt 对任意可打印键开层）；编辑缓冲取当前选中日期并在提交时
  *             逐字段钳位（Qt 程序化 setSelectedDate 不同步导航器，且 0 月
- *             会得到无效 QDate）；「焦点离开提交」与「运行期改延迟重启在途
- *             定时器」是任务契约的强化——Qt 探针实测导航器不处理 FocusOut
- *             （仍按原延迟提交）、改延迟只存值（在途定时器不重启）；禁能
- *             立即收层（Qt 同样不提交，但文本层留到原定时器到期）。② calendar()/
+ *             会得到无效 QDate）；「焦点离开提交」仍保留为本库强化——Qt
+ *             探针实测导航器不处理 FocusOut（仍按原延迟提交）；运行期改
+ *             延迟只存值、在途定时器不重启（2026-12-11 第五波 WIDGET 已
+ *             对齐 Qt qcalendarwidget.cpp:777-780）；禁能
+ *             不停表、不收层（与 Qt 同款：到期不提交，文本层到期才收）。② calendar()/
  *             setCalendar(QCalendar) 已接通（承载为 XCalendar 值对象，
  *             Src/XCore/XCode/XDateTime/XCalendar.h）：存取与默认值对齐
  *             Qt，**[B4 批补齐] 网格按该历法改排**——月首日（referenceDate
@@ -171,8 +173,9 @@ typedef struct XCalendarWidget
     int m_horizontalHeaderFormat; /**< 水平表头格式（XCalendarHorizontalHeaderFormat；默认 2=ShortDayNames）。 */
     int m_dateEditAcceptDelay;  /**< 日期编辑确认延迟 ms（对标
                                     dateEditAcceptDelay；默认 1500；由日期文本
-                                    导航器消费：每次键入重启计时，运行期改值
-                                    重启在途定时器）。 */
+                                    导航器消费：每次键入重启计时；运行期改值
+                                    只存新值，在途定时器不重启——Qt
+                                    qcalendarwidget.cpp:777-780）。 */
     int m_shownMonth;      /**< 显示月（**原样存储**：setCurrentPage 不钳位，
                                     越界月由网格换算自然得到空页——对齐 Qt
                                     showMonth，qcalendarwidget.cpp:1937-1949）。
@@ -189,10 +192,6 @@ typedef struct XCalendarWidget
     uint8_t m_pressValid : 1; /**< 本次按下命中了范围内日期（释放时据此发
                                    clicked/改选中，对标 QCalendarView
                                    validDateClicked）。 */
-    uint8_t m_firstDaySet : 1; /**< 用户显式调用过 setFirstDayOfWeek——为真时
-                                   LocaleChange 不再用区域设置覆盖（显式设置
-                                   优先，与 Qt 6.8 的 setFirstColumnDay 后
-                                   LocaleChange 会被覆盖的差异见 setter 注）。 */
     /* ---- 尾部追加（避免插位打乱既有初值/字段偏移） ---- */
     int m_calendarSystem;   /**< 历法系统码（XCalendarSystem，默认
                                  Gregorian=0）；calendar()/setCalendar() 承载。
@@ -364,10 +363,11 @@ int XCalendarWidget_firstDayOfWeek(const XCalendarWidget* self);
  * @brief      设置每周首日（对标 QCalendarWidget::setFirstDayOfWeek）。
  * @details    同值早退（Qt `setFirstColumnDay` 亦早退）；写入后整板重绘以
  *             旋转星期表头列序（网格首列随首日平移，既有旋转算法不变）。
- *             **显式设置优先**：一旦调用本函数，`m_firstDaySet` 置位，
- *             后续 LocaleChange 不再按新区域覆盖该值（任务口径）；本库差异
- *             于 Qt 6.8（Qt 的 LocaleChange 无条件覆盖，见
- *             `qcalendarwidget.cpp:3102`）。
+ *             显式设置**不粘滞**：Qt 的 LocaleChange 分支无条件
+ *             `setFirstColumnDay(locale().firstDayOfWeek())`
+ *             （qcalendarwidget.cpp:3101-3102），没有「显式设置」标志 ⇒
+ *             本库随后任何 LocaleChange 同样按新区域覆盖该值（2026-12-10
+ *             订正；此前「显式设置优先」系本库自造差异）。
  *             值按 [1,7] 钳位：越界值钳到最近端点（Qt 传非法 Qt::DayOfWeek
  *             时直接存原值；本库不允许 0/8 进入旋转公式）。
  * @param      self 目标控件；NULL 零操作。
@@ -452,7 +452,11 @@ void XCalendarWidget_setNavigationBarVisible(XCalendarWidget* self, bool visible
  *          （yearButton 的 yearEdit 在 Qt 里没有开关，本库恒可点，与 Qt
  *          一致）。本库已实现该文本层（见文件头 @note [已接线]①）：
  *          同值早退（qcalendarwidget.cpp:2945-2950 `if (...) return;`）；
- *          `enable=false` 时取消在途会话（不提交）并拒绝新会话。
+ *          `enable=false` 语义按 Qt `setNavigatorEnabled(false)`：只断开
+ *          dateChanged/editingFinished 并移除事件过滤器，**不停**确认
+ *          定时器、不收文本层 ⇒ 在途编辑留到原定时器到期：到期因已断开
+ *          不提交，随即自然收层（qcalendarwidget.cpp:1713-1733 / 652-693 /
+ *          765-771）；此期间重新使能即重新接上，到期照常提交。
  *          使能还要求 selectionMode != NoSelection（Qt setNavigatorEnabled
  *          的使能式）。实际键入按固定 ISO yyyy-MM-dd 顺序。
  * @param self 目标控件。
@@ -516,10 +520,10 @@ void XCalendarWidget_setHorizontalHeaderFormat(XCalendarWidget* self,
 int XCalendarWidget_horizontalHeaderFormat(const XCalendarWidget* self);
 /** @brief 设置日期编辑确认延迟（对标 QCalendarWidget::setDateEditAcceptDelay）。
  * @details 已接线：值由日期文本导航器消费——键入后每拍重启计时，到期提交
- *          选中日期并收起文本层（见文件头 @note [已接线]①）。同值早退
- *          （Qt setDateEditAcceptDelay 只存值，无信号）；运行期改值时若
- *          在途会话存在，按新延迟重启其确认定时器（任务契约的强化，Qt
- *          探针实测在途定时器仍按旧延迟到期）。delay<=0 按「尽快」处理。
+ *          选中日期并收起文本层（见文件头 @note [已接线]①）。按 Qt 语义
+ *          只存值（qcalendarwidget.cpp:777-780 单次赋值、无信号、无同值
+ *          早退）：在途会话的确认定时器**不重启**，仍按旧延迟到期；新值
+ *          只影响下一次会话。delay<=0 按「尽快」处理。
  * @param self 目标控件；传入 NULL 时函数不执行任何操作。
  * @param delay 延迟毫秒数（默认 1500）。
  * @return 无返回值。
@@ -576,6 +580,13 @@ void XCalendarWidget_showToday(XCalendarWidget* self);
 int XCalendarWidget_selectionMode(const XCalendarWidget* self);
 /**
  * @brief      设置选择模式。
+ * @details    对标 QCalendarWidget::setSelectionMode（走
+ *             setNavigatorEnabled 的使能式 `dateEditEnabled && mode !=
+ *             NoSelection`）：切到 NoSelection 只断开日期文本导航器
+ *             （抑制提交），**不**立即取消在途会话——文本层留到确认定时器
+ *             到期才自然收层、到期不落日期；切回 SingleSelection 且
+ *             dateEditEnabled 时恢复（重连，到期照常提交）。与
+ *             setDateEditEnabled 共用同一抑制语义。
  */
 void XCalendarWidget_setSelectionMode(XCalendarWidget* self, int mode);
 

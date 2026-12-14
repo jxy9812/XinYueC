@@ -154,7 +154,7 @@ void XNetworkInterface_init(XNetworkInterface* iface)
 {
     if (!iface) return;
     
-    memset(((XClass*)iface) + 1, 0, sizeof(XNetworkInterface) - sizeof(XClass));
+    XMemset(((XClass*)iface) + 1, 0, sizeof(XNetworkInterface) - sizeof(XClass));
     XClass_init((XClass*)iface);
     XClassGetVtable(iface) = XNetworkInterface_class_init();
     iface->m_addressEntries = XVector_create(sizeof(XNetworkAddressEntry));
@@ -455,9 +455,9 @@ void XNetworkInterface_swap(XNetworkInterface* iface1, XNetworkInterface* iface2
     if (!iface1 || !iface2) return;
 
     XNetworkInterface temp;
-    memcpy(&temp, iface1, sizeof(XNetworkInterface));
-    memcpy(iface1, iface2, sizeof(XNetworkInterface));
-    memcpy(iface2, &temp, sizeof(XNetworkInterface));
+    XMemcpy(&temp, iface1, sizeof(XNetworkInterface));
+    XMemcpy(iface1, iface2, sizeof(XNetworkInterface));
+    XMemcpy(iface2, &temp, sizeof(XNetworkInterface));
 }
 
 // ==================== 网卡配置（DHCP / 静态 IP） ====================
@@ -570,7 +570,7 @@ static void VXNetworkInterfaceConfig_move(XNetworkInterfaceConfig* dest,
 void XNetworkInterfaceConfig_init(XNetworkInterfaceConfig* config)
 {
     if (!config) return;
-    memset(((XClass*)config) + 1, 0,
+    XMemset(((XClass*)config) + 1, 0,
            sizeof(XNetworkInterfaceConfig) - sizeof(XClass));
     XClass_init((XClass*)config);
     XClassGetVtable(config) = XNetworkInterfaceConfig_class_init();
@@ -637,7 +637,7 @@ bool XNetworkInterface_queryConfig(int ifIndex,
     if (!outConfig || ifIndex < 0) return false;
     if (XClassIsVtableNull(outConfig))
         XNetworkInterfaceConfig_init(outConfig);
-    memset(&device, 0, sizeof(device));
+    XMemset(&device, 0, sizeof(device));
     ok = XDeviceNetwork_queryInterfaceConfig((uint32_t)ifIndex, &device);
     if (!ok) return false;
     XNI_assignDeviceConfig(outConfig, &device);

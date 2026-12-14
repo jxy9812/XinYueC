@@ -119,7 +119,7 @@ static bool timerStart(XDeviceTimerContext* context)
     if (context->m_backendHandle && !timerStop(context))
         return false;
 
-    memset(&data, 0, sizeof(data));
+    XMemset(&data, 0, sizeof(data));
     XTimerData_setTimerId(&data, (XTimerId)context->m_base.m_fd);
     XTimerData_setTimerCallback(&data, timerExpired);
     XTimerData_setUserData(&data, context);
@@ -155,7 +155,7 @@ XVtable* XDeviceTimer_class_init(void)
 void XDeviceTimer_init(XDeviceTimer* self)
 {
     if (!self) return;
-    memset(((XDevice*)self) + 1, 0, sizeof(*self) - sizeof(XDevice));
+    XMemset(((XDevice*)self) + 1, 0, sizeof(*self) - sizeof(XDevice));
     XDevice_init(&self->m_base);
     XClassSetVtable(self, XDeviceTimer);
     self->m_base.m_type = XDeviceType_Timer;
@@ -505,7 +505,7 @@ static bool VXDeviceTimer_control(XDevice* self, XDeviceContext* handle,
         if (!out || out->m_size != sizeof(ready))
             return timerSetError(context, XDeviceError_InvalidArgument);
         ready = context->m_active != 0;
-        memcpy(out->data, &ready, sizeof(ready));
+        XMemcpy(out->data, &ready, sizeof(ready));
         XVarList_start(out);
         return true;
     case XDeviceTimerCommand_Start:
@@ -543,7 +543,7 @@ static bool timerSetVariant(XFd fd, XDeviceTimerProperty property,
 {
     XVariant value;
     bool result;
-    memset(&value, 0, sizeof(value));
+    XMemset(&value, 0, sizeof(value));
     XVariant_init(&value, (void*)data, size, type);
     result = XDevice_setProperty(fd, (XDeviceProperty)property, &value);
     XClassDeinit((XClass*)&value);

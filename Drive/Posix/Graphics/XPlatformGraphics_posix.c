@@ -91,7 +91,7 @@ bool xpgraphics_glx_createOpenGL(XWindow* window, void** nativeState)
     if (!display || type != XPlatformNativeWindowConnection_X11 || !drawable)
         return false;
     if (!XGetWindowAttributes(display, drawable, &attributes)) return false;
-    memset(&templateInfo, 0, sizeof(templateInfo));
+    XMemset(&templateInfo, 0, sizeof(templateInfo));
     templateInfo.visualid = XVisualIDFromVisual(attributes.visual);
     visualInfo = XGetVisualInfo(display, VisualIDMask, &templateInfo, &count);
     if (!visualInfo || count < 1) {
@@ -103,7 +103,7 @@ bool xpgraphics_glx_createOpenGL(XWindow* window, void** nativeState)
         xpgraphics_xFree(visualInfo);
         return false;
     }
-    memset(state, 0, sizeof(*state));
+    XMemset(state, 0, sizeof(*state));
     state->m_head.m_display = display;
     state->m_head.m_backendTag = XPLATFORM_GL_BACKEND_TAG_GLX;
     state->m_drawable = drawable;
@@ -266,7 +266,7 @@ bool xpgraphics_glx_createOffscreen(uint32_t width, uint32_t height,
         XPlatformSurfaceFormat_init(outFormat);
         return false;
     }
-    memset(state, 0, sizeof(*state));
+    XMemset(state, 0, sizeof(*state));
     state->m_head.m_display = display;
     state->m_head.m_backendTag = XPLATFORM_GL_BACKEND_TAG_GLX;
     state->m_pbuffer = pbuffer;
@@ -546,7 +546,7 @@ bool XPlatformGraphicsDriver_createVulkanWindowSurface(void* instance,
     if (!display || connectionType != XPlatformNativeWindowConnection_X11 ||
         !XWindow_winId(window))
         return false;
-    memset(&createInfo, 0, sizeof(createInfo));
+    XMemset(&createInfo, 0, sizeof(createInfo));
     createInfo.sType = VK_STRUCTURE_TYPE_XLIB_SURFACE_CREATE_INFO_KHR;
     createInfo.dpy = display;
     createInfo.window = (Window)XWindow_winId(window);
@@ -600,19 +600,19 @@ bool XPlatformGraphicsDriver_createVulkan(void** nativeState,
     enumerateVersion = (PFN_vkEnumerateInstanceVersion)vkGetInstanceProcAddr(
         VK_NULL_HANDLE, "vkEnumerateInstanceVersion");
     if (enumerateVersion) (void)enumerateVersion(&version);
-    memset(&applicationInfo, 0, sizeof(applicationInfo));
+    XMemset(&applicationInfo, 0, sizeof(applicationInfo));
     applicationInfo.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO;
     applicationInfo.pApplicationName = "XinYueC";
     applicationInfo.applicationVersion = 1;
     applicationInfo.pEngineName = "XinYueC";
     applicationInfo.engineVersion = 1;
     applicationInfo.apiVersion = version;
-    memset(&createInfo, 0, sizeof(createInfo));
+    XMemset(&createInfo, 0, sizeof(createInfo));
     createInfo.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;
     createInfo.pApplicationInfo = &applicationInfo;
     state = (XPosixVulkanState*)XMalloc_System(sizeof(*state));
     if (!state) return false;
-    memset(state, 0, sizeof(*state));
+    XMemset(state, 0, sizeof(*state));
     result = vkCreateInstance(&createInfo, NULL, &state->m_instance);
     if (result != VK_SUCCESS) {
         XFree_System(state);

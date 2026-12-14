@@ -77,7 +77,7 @@ void XHttp2Frame_init(XHttp2Frame* self)
 {
     if (!self)
         return;
-    memset(self, 0, sizeof(*self));
+    XMemset(self, 0, sizeof(*self));
     XClass_init((XClass*)self);
     XClassSetVtable(self, XHttp2Frame);
     self->m_payload = XByteArray_create();
@@ -290,7 +290,7 @@ bool XHttp2Frame_hasClientPreface(const void* data, size_t size)
 {
     static const char preface[] = XHttp2Frame_ClientPreface;
     return data && size >= sizeof(preface) - 1 &&
-           memcmp(data, preface, sizeof(preface) - 1) == 0;
+           XMemcmp(data, preface, sizeof(preface) - 1) == 0;
 }
 #endif // XHTTP_ON
 #endif /* XPROTOCOL_ON */

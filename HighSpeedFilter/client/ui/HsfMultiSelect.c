@@ -149,14 +149,14 @@ static void msSummary(HsfMultiSelect* sel)
         len = strlen(nm);
         /* 按钮文字：限 30 字节（≈10 个汉字），超了截断加省略号。 */
         if (used + len + 4 > HSF_MULTISELECT_SUMMARY_MAX) { cut = 1; break; }
-        if (used) { memcpy(buf + used, "、", 3); used += 3; }
-        memcpy(buf + used, nm, len); used += len;
+        if (used) { XMemcpy(buf + used, "、", 3); used += 3; }
+        XMemcpy(buf + used, nm, len); used += len;
         buf[used] = '\0';
     }
-    if (cut) { memcpy(buf + used, "…", 3); used += 3; buf[used] = '\0'; }
+    if (cut) { XMemcpy(buf + used, "…", 3); used += 3; buf[used] = '\0'; }
     if (used) {
         /* 末尾补下拉符（同 Python 口径；字形见文件头「字形」注）。 */
-        memcpy(buf + used, "  ∨", 5); used += 5; buf[used] = '\0';
+        XMemcpy(buf + used, "  ∨", 5); used += 5; buf[used] = '\0';
     }
     /* 有掩码但名字全空（页面传空名表的病态输入）⇒ 落回全不勾文案字段。 */
     XPushButton_setText_2(&sel->m_btn, used ? buf : sel->m_noneText);
@@ -385,7 +385,7 @@ static void msPopupBuild(HsfMultiSelectPopup* popup, HsfMultiSelect* sel)
         XScrollArea_takeWidget(popup->m_scroll);
         XClassDelete((XClass*)popup->m_inner);
         popup->m_inner = NULL;
-        memset(popup->m_checks, 0, sizeof(popup->m_checks));
+        XMemset(popup->m_checks, 0, sizeof(popup->m_checks));
         popup->m_checkCount = 0;
     }
     popup->m_inner = XWidget_create(NULL, 0);
@@ -440,7 +440,7 @@ static void msPopupOpen(HsfMultiSelect* sel)
         popup = (HsfMultiSelectPopup*)XMemory_malloc(sizeof(HsfMultiSelectPopup),
                                               XCLASS_DEFAULT_MEMORY_TYPE);
         if (!popup) return;
-        memset(popup, 0, sizeof(*popup));
+        XMemset(popup, 0, sizeof(*popup));
         /* [构造即 Popup 2026-11-11 真锅] 与 XMenu_init_2 逐字同款：在
          * XWidget_init 这一层就把窗口类型定成 Popup。曾用 flags=0 让
          * XWidget_init 自动补成 Window，后续 setWindowFlags 只改字段、
@@ -549,7 +549,7 @@ bool HsfMultiSelect_create(HsfMultiSelect* sel, XWidget* parent,
     /* [调用方不必事先清零] 组件内含按钮与项名表，清零一次即可（栈上局部
      * 结构体交给框架前必须清零：MSVC /RTC1 下读未初始化字段直接
      * DebugBreak 冻进程）。 */
-    memset(sel, 0, sizeof(*sel));
+    XMemset(sel, 0, sizeof(*sel));
     /* 文案与回调：借用（调用方保证存活到组件销毁）。
      * 三个按钮文案兜底成空串（NULL 会让 setText 拿到空指针）。 */
     sel->m_emptyText = cfg->emptyText ? cfg->emptyText : "";

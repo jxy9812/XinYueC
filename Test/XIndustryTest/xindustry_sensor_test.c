@@ -150,7 +150,7 @@ typedef struct TempHumFixture {
 
 static void tempHumFixtureInit(TempHumFixture* fx)
 {
-    memset(fx, 0, sizeof(*fx));
+    XMemset(fx, 0, sizeof(*fx));
     fx->m_group = XIoChannelGroup_create();
     XIoAnalogPoint_init(&fx->m_tempPt);
     XIoPoint_setRole(&fx->m_tempPt.m_base, 10);
@@ -200,7 +200,7 @@ typedef struct DiffPressureFixture {
 
 static void diffFixtureInit(DiffPressureFixture* fx)
 {
-    memset(fx, 0, sizeof(*fx));
+    XMemset(fx, 0, sizeof(*fx));
     fx->m_group = XIoChannelGroup_create();
     XIoAnalogPoint_init(&fx->m_pt);
     XIoPoint_setRole(&fx->m_pt.m_base, 20);

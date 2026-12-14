@@ -126,6 +126,10 @@ static XByteArray* bmp_make(size_t total, uint32_t offset, uint32_t dib,
 #include "XDataStreamTest.h"
 #include "XTableAlignTest.h"
 #include "XWidgetQtAlignTest.h"
+/* [2026-12-13 覆盖补强] XGuiRemoteTest.c 一直编进本目标却从未被调用
+ * （协议/编解码/回环设备/伤害管线/悬浮会话条断言全部空转）；
+ * 本批接进 test_xgui_widgets；模块关闭时其 stub 恒 true。 */
+#include "XGuiRemoteTest.h"
 #include "XStatusBar.h"
 #include "XMenuBar.h"
 #include "XSplitter.h"
@@ -349,14 +353,14 @@ static size_t test_png_insert_chunk(const uint8_t* source, size_t sourceSize,
     if (sourceSize > SIZE_MAX - chunkSize ||
         sourceSize + chunkSize > outputCapacity)
         return 0;
-    memcpy(output, source, prefix);
+    XMemcpy(output, source, prefix);
     XImageCodecInternal_writeU32BE(output + prefix, (uint32_t)payloadSize);
-    memcpy(output + prefix + 4u, type, 4u);
+    XMemcpy(output + prefix + 4u, type, 4u);
     if (payloadSize)
-        memcpy(output + prefix + 8u, payload, payloadSize);
+        XMemcpy(output + prefix + 8u, payload, payloadSize);
     crc = test_png_chunk_crc(type, payload, payloadSize);
     XImageCodecInternal_writeU32BE(output + prefix + 8u + payloadSize, crc);
-    memcpy(output + prefix + chunkSize, source + prefix, sourceSize - prefix);
+    XMemcpy(output + prefix + chunkSize, source + prefix, sourceSize - prefix);
     return sourceSize + chunkSize;
 }
 #endif /* XIMAGECODEC_PNG_ON */
@@ -368,7 +372,7 @@ static bool test_font_bitmap_info(const XFont* font, XFontBitmapInfo* info)
     if (!info)
         return false;
     face = XFont_face(font);
-    memset(&faceInfo, 0, sizeof(faceInfo));
+    XMemset(&faceInfo, 0, sizeof(faceInfo));
     if (!face || XFontFace_kind(face) != XFontFace_Bitmap ||
         !XFontFace_info_base(face, font, &faceInfo) ||
         faceInfo.m_kind != XFontFace_Bitmap)
@@ -397,7 +401,7 @@ static bool test_font_outline_info(const XFont* font, XFontOutlineInfo* info)
     if (!info)
         return false;
     face = XFont_face(font);
-    memset(&faceInfo, 0, sizeof(faceInfo));
+    XMemset(&faceInfo, 0, sizeof(faceInfo));
     if (!face || XFontFace_kind(face) != XFontFace_Outline ||
         !XFontFace_info_base(face, font, &faceInfo) ||
         faceInfo.m_kind != XFontFace_Outline)
@@ -427,7 +431,7 @@ static bool test_outline_glyph(uint32_t codepoint,
 {
     (void)userData;
     if (!metrics) return false;
-    memset(metrics, 0, sizeof(*metrics));
+    XMemset(metrics, 0, sizeof(*metrics));
     metrics->advance = 1000;
     metrics->xMin = 100;
     metrics->yMin = 0;
@@ -473,7 +477,7 @@ static void test_painter_outline_font(void)
                     metrics.advance == 1000 && metrics.xMax == 900,
                 "outline provider exposes glyph metrics");
     face = XFont_face(&font);
-    memset(&faceInfo, 0, sizeof(faceInfo));
+    XMemset(&faceInfo, 0, sizeof(faceInfo));
     expect_true(face && XFontFace_kind(face) == XFontFace_Outline &&
                 XFontFace_info_base(face, &font, &faceInfo) &&
                 faceInfo.m_kind == XFontFace_Outline &&
@@ -489,7 +493,7 @@ static void test_painter_outline_font(void)
         XFont_init(&directFont);
         XFont_setFamily(&directFont, "XOutlineDirect");
         directFace = XFont_face(&directFont);
-        memset(&directMetrics, 0, sizeof(directMetrics));
+        XMemset(&directMetrics, 0, sizeof(directMetrics));
         expect_true(directFace && XFontFace_kind(directFace) == XFontFace_Outline &&
                         XFontFace_loadOutlineGlyph_base(
                             directFace, &directFont, (uint32_t)'A',
@@ -499,7 +503,7 @@ static void test_painter_outline_font(void)
         XClassDeinit(&directFont);
     }
 
-    memset(&image, 0, sizeof(image));
+    XMemset(&image, 0, sizeof(image));
     XImage_init_ex(&image, 32, 32, XImageFormat_ARGB32);
     XImage_fillRect(&image, NULL, 0xffffffffu);
     XPainter_init(&painter, NULL);
@@ -560,7 +564,7 @@ static int test_weight_glyph_render(const XFont* font, const char* utf8,
     int row;
     int col;
     uint32_t hash = 2166136261u;
-    memset(&image, 0, sizeof(image));
+    XMemset(&image, 0, sizeof(image));
     XImage_init_ex(&image, WGIMG_W, WGIMG_H, XImageFormat_ARGB32);
     XImage_fillRect(&image, NULL, 0xffffffffu);
     XPainter_init(&painter, NULL);
@@ -626,7 +630,7 @@ static void test_font_weight_cache_isolation(void)
 
     /* 立论前提②：真 Bold 字体文件在位（m_ftRealBold 按字重动态返回）。
        缺文件时该轮只验证常规路径，不把「环境无 Bold」误判成缺陷已修。 */
-    memset(&boldInfo, 0, sizeof(boldInfo));
+    XMemset(&boldInfo, 0, sizeof(boldInfo));
     realBold = face &&
                XFontFace_info_base(face, &boldFont, &boldInfo) &&
                boldInfo.m_kind == XFontFace_Outline &&
@@ -747,7 +751,7 @@ static void test_painter_dpr2_fill_seam(int horizontal)
     int row;
     int col;
     bool solid = true;
-    memset(&image, 0, sizeof(image));
+    XMemset(&image, 0, sizeof(image));
     XImage_init_ex(&image, DPR2IMG_W, DPR2IMG_H, XImageFormat_ARGB32);
     XImage_fillRect(&image, NULL, DPR2_BG);
     XImage_setDevicePixelRatio(&image, 2.0f);
@@ -834,7 +838,7 @@ static void test_painter_dpr2_device_pixel_contract(void)
     /* ② 轮廓文字设备像素落位：logical 笔点 (4,20) @dpr2 → 设备笔点
        (8,40)；夹具盒 x[100,900]×y[0,800] 按 rasterScale=0.02*2 映射
        ⇒ 设备墨迹外接盒恰为 [12,43]x[8,39]（32x32）。 */
-    memset(&imageA, 0, sizeof(imageA));
+    XMemset(&imageA, 0, sizeof(imageA));
     XImage_init_ex(&imageA, DPR2IMG_W, DPR2IMG_H, XImageFormat_ARGB32);
     XImage_fillRect(&imageA, NULL, DPR2_BG);
     XImage_setDevicePixelRatio(&imageA, 2.0f);
@@ -866,7 +870,7 @@ static void test_painter_dpr2_device_pixel_contract(void)
 
     /* ③ alpha 缓存命中平移不变：同 face/码点/scaleKey，第二笔不同整笔
        点位必命中同一缓存条目（键默认位置无关），裁剪位图逐像素一致。 */
-    memset(&imageB, 0, sizeof(imageB));
+    XMemset(&imageB, 0, sizeof(imageB));
     XImage_init_ex(&imageB, DPR2IMG_W, DPR2IMG_H, XImageFormat_ARGB32);
     XImage_fillRect(&imageB, NULL, DPR2_BG);
     XImage_setDevicePixelRatio(&imageB, 2.0f);
@@ -967,11 +971,11 @@ static bool test_picture_invalid_u32(const XPicture* source,
         return false;
     data = (uint8_t*)XMalloc_System(size);
     if (!data) return false;
-    memcpy(data, XPicture_data(source), size);
+    XMemcpy(data, XPicture_data(source), size);
     test_picture_put_u32(data + payloadOffset, value);
     test_picture_put_u32(data + 36u, 0u);
     test_picture_put_u32(data + 36u, test_picture_checksum(data, size));
-    memset(&candidate, 0, sizeof(candidate));
+    XMemset(&candidate, 0, sizeof(candidate));
     XPicture_init(&candidate, -1);
     XPicture_setData(&candidate, (const char*)data, size);
     invalid = !XPicture_isValidStream(&candidate);
@@ -986,12 +990,12 @@ static void test_picture_malformed_state_records(void)
     XPicture picture;
     XImageTransform matrix;
 
-    memset(&matrix, 0, sizeof(matrix));
+    XMemset(&matrix, 0, sizeof(matrix));
     matrix.m11 = 1.0f;
     matrix.m22 = 1.0f;
     matrix.m33 = 1.0f;
 
-    memset(&picture, 0, sizeof(picture));
+    XMemset(&picture, 0, sizeof(picture));
     XPicture_init(&picture, -1);
     expect_true(XPicture_recordSetOpacity(&picture, 0.5f),
                 "malformed-state fixture records opacity");
@@ -1080,7 +1084,7 @@ static void test_frame_contract(void)
     XRect got;
     int style;
 
-    memset(&frame, 0, sizeof(frame));
+    XMemset(&frame, 0, sizeof(frame));
     XFrame_init(&frame, NULL, 0);
     XWidget_setGeometry(&frame.m_base, 0, 0, 100, 80);
     XFrame_setFrameStyle(&frame,
@@ -1252,7 +1256,7 @@ static size_t test_make_icon_theme_cache(uint8_t* data, size_t capacity)
     static const char statusDirectory[] = "48x48/status";
     const size_t size = 112u;
     if (!data || capacity < size) return 0;
-    memset(data, 0, size);
+    XMemset(data, 0, size);
     test_cache_be16(data, 0, 1);       /* VERSION_MAJOR */
     test_cache_be32(data, 4, 16);      /* hash table */
     test_cache_be32(data, 8, 40);      /* directory list */
@@ -1267,9 +1271,9 @@ static size_t test_make_icon_theme_cache(uint8_t* data, size_t capacity)
     test_cache_be32(data, 52, 2);      /* two icon entries */
     test_cache_be16(data, 56, 0);
     test_cache_be16(data, 64, 1);
-    memcpy(data + 72, iconName, sizeof(iconName));
-    memcpy(data + 88, appDirectory, sizeof(appDirectory));
-    memcpy(data + 99, statusDirectory, sizeof(statusDirectory));
+    XMemcpy(data + 72, iconName, sizeof(iconName));
+    XMemcpy(data + 88, appDirectory, sizeof(appDirectory));
+    XMemcpy(data + 99, statusDirectory, sizeof(statusDirectory));
     return size;
 }
 
@@ -1486,7 +1490,7 @@ static void test_icon_theme_index_inherits(void)
                     "[48x48/apps]\nSize=48\nType=Fixed\nContext=Applications\n"),
                 "index.theme fixture writes Child metadata");
 
-    memset(&image, 0, sizeof(image));
+    XMemset(&image, 0, sizeof(image));
     XImage_init_ex(&image, 48, 48, XImageFormat_ARGB32);
     XImage_fill(&image, 0xff336699u);
     expect_true(XImage_save_2(&image,
@@ -1522,7 +1526,7 @@ static void test_icon_theme_index_inherits(void)
     XIcon_setThemeName_2("Child");
     XIcon_setFallbackThemeName_2("hicolor");
 
-    memset(&pixmap, 0, sizeof(pixmap));
+    XMemset(&pixmap, 0, sizeof(pixmap));
     XPixmap_init(&pixmap);
     expect_true(XIconInternal_resolveThemePixmapSize(
                     "example-icon", 48, &pixmap),
@@ -1545,12 +1549,12 @@ static void test_icon_theme_index_inherits(void)
         XPixmap secondPixmap;
         int64_t firstKey;
         XIcon_fromTheme_2("example-icon", NULL, &themedIcon);
-        memset(&firstPixmap, 0, sizeof(firstPixmap));
+        XMemset(&firstPixmap, 0, sizeof(firstPixmap));
         XPixmap_init(&firstPixmap);
         XIcon_pixmap(&themedIcon, 24, 18, XIconMode_Normal,
                      XIconState_Off, &firstPixmap);
         firstKey = XPixmap_cacheKey(&firstPixmap);
-        memset(&secondPixmap, 0, sizeof(secondPixmap));
+        XMemset(&secondPixmap, 0, sizeof(secondPixmap));
         XPixmap_init(&secondPixmap);
         XIcon_pixmap(&themedIcon, 24, 18, XIconMode_Normal,
                      XIconState_Off, &secondPixmap);
@@ -1569,8 +1573,8 @@ static void test_icon_theme_index_inherits(void)
             filteredCache, sizeof(filteredCache));
         expect_true(test_make_theme_dir(tmpRoot, "Base/cache-only"),
                     "icon-theme.cache fixture creates cache-only directory");
-        memcpy(filteredCache + 88, "cache-only", 11);
-        memcpy(filteredCache + 99, "cache-only", 11);
+        XMemcpy(filteredCache + 88, "cache-only", 11);
+        XMemcpy(filteredCache + 99, "cache-only", 11);
         expect_true(filteredSize > 0 && test_write_binary_file(
                         "xgui_icon_theme_tmp/Base/icon-theme.cache",
                         filteredCache, filteredSize, true),
@@ -1669,7 +1673,7 @@ static void test_icon_theme_index_inherits(void)
                         "xgui_icon_theme_tmp/Base/48x48/apps/corrupt-icon.bmp",
                         corruptIcon, sizeof(corruptIcon), true),
                     "indexed theme fixture writes corrupt registered icon");
-        memset(&corrupt, 0, sizeof(corrupt));
+        XMemset(&corrupt, 0, sizeof(corrupt));
         XIcon_init(&corrupt);
         XIcon_fromTheme_2("corrupt-icon", NULL, &corrupt);
         expect_true(!XIcon_isNull(&corrupt) &&
@@ -1685,16 +1689,16 @@ static void test_icon_theme_index_inherits(void)
             XIcon fallbackIcon;
             XIcon corruptWithFallback;
             XPixmap fallbackResult;
-            memset(&fallbackPixmap, 0, sizeof(fallbackPixmap));
+            XMemset(&fallbackPixmap, 0, sizeof(fallbackPixmap));
             XPixmap_init_ex(&fallbackPixmap, 2, 2);
             XPixmap_fill(&fallbackPixmap, 0xff224466u);
-            memset(&fallbackIcon, 0, sizeof(fallbackIcon));
+            XMemset(&fallbackIcon, 0, sizeof(fallbackIcon));
             XIcon_init_pixmap(&fallbackIcon, &fallbackPixmap);
-            memset(&corruptWithFallback, 0, sizeof(corruptWithFallback));
+            XMemset(&corruptWithFallback, 0, sizeof(corruptWithFallback));
             XIcon_init(&corruptWithFallback);
             XIcon_fromTheme_2("corrupt-icon", &fallbackIcon,
                               &corruptWithFallback);
-            memset(&fallbackResult, 0, sizeof(fallbackResult));
+            XMemset(&fallbackResult, 0, sizeof(fallbackResult));
             XPixmap_init(&fallbackResult);
             XIcon_pixmap(&corruptWithFallback, 2, 2,
                          XIconMode_Normal, XIconState_Off, &fallbackResult);
@@ -1705,7 +1709,7 @@ static void test_icon_theme_index_inherits(void)
             XClassDeinit(&fallbackIcon);
             XClassDeinit(&fallbackPixmap);
         }
-        memset(&corruptPixmap, 0, sizeof(corruptPixmap));
+        XMemset(&corruptPixmap, 0, sizeof(corruptPixmap));
         XPixmap_init(&corruptPixmap);
         XIcon_pixmap(&corrupt, 48, 48, XIconMode_Normal, XIconState_Off,
                      &corruptPixmap);
@@ -1739,7 +1743,7 @@ static void test_icon_theme_index_inherits(void)
                         "xgui_icon_theme_tmp/Child/48x48/apps/shadow-corrupt-icon.bmp",
                         corruptChild, sizeof(corruptChild), true),
                     "indexed shadow fixture writes corrupt child icon");
-        memset(&shadow, 0, sizeof(shadow));
+        XMemset(&shadow, 0, sizeof(shadow));
         XIcon_init(&shadow);
         XIcon_fromTheme_2("shadow-corrupt-icon", NULL, &shadow);
         expect_true(!XIcon_isNull(&shadow),
@@ -1873,7 +1877,7 @@ static void test_icon_theme_search_root_order(void)
                         "[48x48/apps]\nSize=48\nType=Fixed\n"),
                 "多根主题顺序夹具创建并写入 index.theme");
 
-    memset(&image, 0, sizeof(image));
+    XMemset(&image, 0, sizeof(image));
     XImage_init_ex(&image, 48, 48, XImageFormat_ARGB32);
     XImage_fill(&image, 0xff336699u);
     expect_true(XImage_save_2(&image, firstFile, "PNG", -1),
@@ -1891,7 +1895,7 @@ static void test_icon_theme_search_root_order(void)
     XIcon_setFallbackSearchPaths(emptyFallback);
     XIcon_setThemeName_2("Base");
     XIcon_setFallbackThemeName_2("");
-    memset(&pixmap, 0, sizeof(pixmap));
+    XMemset(&pixmap, 0, sizeof(pixmap));
     XPixmap_init(&pixmap);
     ok = XIconInternal_resolveThemePixmapSize("root-order", 48, &pixmap);
     expect_true(ok, "多根主题顺序解析图标成功");
@@ -1957,7 +1961,7 @@ static void test_icon_theme_fallback_legacy_search_path(void)
 
     expect_true(test_make_theme_dir(themeRoot, "Fallback"),
                 "传统 fallback 主题创建目录");
-    memset(&image, 0, sizeof(image));
+    XMemset(&image, 0, sizeof(image));
     XImage_init_ex(&image, 6, 6, XImageFormat_ARGB32);
     XImage_fill(&image, 0xffcc6633u);
     expect_true(XImage_save_2(&image, iconPath, "BMP", -1),
@@ -1978,7 +1982,7 @@ static void test_icon_theme_fallback_legacy_search_path(void)
     XIcon_setThemeName_2("MissingTheme");
     XIcon_setFallbackThemeName_2("Fallback");
 
-    memset(&pixmap, 0, sizeof(pixmap));
+    XMemset(&pixmap, 0, sizeof(pixmap));
     XPixmap_init(&pixmap);
     expect_true(XIconInternal_resolveThemePixmapSize(
                     "legacy-fallback-icon", 6, &pixmap),
@@ -2054,7 +2058,7 @@ static void test_icon_theme_standalone_fallback_sizes(void)
                     test_make_theme_dir(fallbackRoot, "."),
                 "standalone fallback fixture creates search roots");
 
-    memset(&image, 0, sizeof(image));
+    XMemset(&image, 0, sizeof(image));
     XImage_init_ex(&image, 3, 3, XImageFormat_ARGB32);
     XImage_fill(&image, 0xff336699u);
     expect_true(XImage_save_2(&image, themeFile, "PNG", -1),
@@ -2079,7 +2083,7 @@ static void test_icon_theme_standalone_fallback_sizes(void)
     XIcon_setThemeName_2("MissingTheme");
     XIcon_setFallbackThemeName_2("");
 
-    memset(&pixmap, 0, sizeof(pixmap));
+    XMemset(&pixmap, 0, sizeof(pixmap));
     XPixmap_init(&pixmap);
     expect_true(XIconInternal_resolveThemePixmapSourceSize(
                     "standalone-size-icon", 48, &pixmap),
@@ -2162,7 +2166,7 @@ static void test_icon_theme_engine_paint_scales_to_rect(void)
                     "[48x48/apps]\nSize=48\nType=Fixed\nContext=Applications\n"),
                 "theme engine paint writes index.theme");
 
-    memset(&source, 0, sizeof(source));
+    XMemset(&source, 0, sizeof(source));
     XImage_init_ex(&source, 48, 48, XImageFormat_ARGB32);
     XImage_fill(&source, 0xff33cc66u);
     expect_true(XImage_save_2(
@@ -2206,7 +2210,7 @@ static void test_icon_theme_engine_paint_scales_to_rect(void)
     {
         XPixmap invalidScale;
         XSize requested = {8, 8};
-        memset(&invalidScale, 0, sizeof(invalidScale));
+        XMemset(&invalidScale, 0, sizeof(invalidScale));
         XPixmap_init(&invalidScale);
         XIconEngine_scaledPixmap_base((const XIconEngine*)engine, &requested,
                                        XIconMode_Normal, XIconState_Off, 0.0f,
@@ -2239,7 +2243,7 @@ static void test_icon_theme_engine_paint_scales_to_rect(void)
         XSize actual;
         measureEngine = XIconThemeEngine_create_2_ex(
             XCLASS_DEFAULT_MEMORY_TYPE, "example-icon");
-        memset(&themedIcon, 0, sizeof(themedIcon));
+        XMemset(&themedIcon, 0, sizeof(themedIcon));
         XIcon_init_engine(&themedIcon, (XIconEngine*)measureEngine);
         actual = XIcon_actualSize(&themedIcon, 24, 18, XIconMode_Normal,
                                   XIconState_Off);
@@ -2247,7 +2251,7 @@ static void test_icon_theme_engine_paint_scales_to_rect(void)
                     "theme icon actualSize uses the smaller request edge");
         {
             XPixmap requestedPixmap;
-            memset(&requestedPixmap, 0, sizeof(requestedPixmap));
+            XMemset(&requestedPixmap, 0, sizeof(requestedPixmap));
             XPixmap_init(&requestedPixmap);
             XIcon_pixmap(&themedIcon, 24, 18, XIconMode_Normal,
                          XIconState_Off, &requestedPixmap);
@@ -2282,7 +2286,7 @@ static void test_icon_theme_engine_paint_scales_to_rect(void)
         XSize metadataActual;
         metadataEngine = XIconThemeEngine_create_2_ex(
             XCLASS_DEFAULT_MEMORY_TYPE, "example-icon");
-        memset(&metadataIcon, 0, sizeof(metadataIcon));
+        XMemset(&metadataIcon, 0, sizeof(metadataIcon));
         XIcon_init_engine(&metadataIcon, (XIconEngine*)metadataEngine);
         metadataActual = XIcon_actualSize(&metadataIcon, 32, 32, XIconMode_Normal,
                                           XIconState_Off);
@@ -2308,7 +2312,7 @@ static void test_icon_theme_engine_paint_scales_to_rect(void)
         XPixmap hiDpiPixmap;
         sizedEngine = XIconThemeEngine_create_2_ex(
             XCLASS_DEFAULT_MEMORY_TYPE, "example-icon");
-        memset(&sizedIcon, 0, sizeof(sizedIcon));
+        XMemset(&sizedIcon, 0, sizeof(sizedIcon));
         XIcon_init_engine(&sizedIcon, (XIconEngine*)sizedEngine);
         XVector_init(&sizes, sizeof(XSize), true);
         XIcon_availableSizes(&sizedIcon, XIconMode_Normal, XIconState_Off,
@@ -2318,14 +2322,14 @@ static void test_icon_theme_engine_paint_scales_to_rect(void)
                     available && available->width == 48 &&
                     available->height == 48,
                     "theme icon availableSizes reports index.theme size");
-        memset(&normalPixmap, 0, sizeof(normalPixmap));
+        XMemset(&normalPixmap, 0, sizeof(normalPixmap));
         XPixmap_init(&normalPixmap);
         XIcon_pixmap(&sizedIcon, 24, 18, XIconMode_Normal,
                      XIconState_Off, &normalPixmap);
         expect_true(XPixmap_width(&normalPixmap) == 18 &&
                     XPixmap_height(&normalPixmap) == 18,
                     "theme icon pixmap uses the smaller request edge");
-        memset(&hiDpiPixmap, 0, sizeof(hiDpiPixmap));
+        XMemset(&hiDpiPixmap, 0, sizeof(hiDpiPixmap));
         XPixmap_init(&hiDpiPixmap);
         XIcon_pixmapRatio(&sizedIcon, 24, 18, 2.0f, XIconMode_Normal,
                           XIconState_Off, &hiDpiPixmap);
@@ -2376,7 +2380,7 @@ static void test_icon_theme_engine_paint_scales_to_rect(void)
         XSize* second;
         duplicateEngine = XIconThemeEngine_create_2_ex(
             XCLASS_DEFAULT_MEMORY_TYPE, "duplicate-icon");
-        memset(&duplicateIcon, 0, sizeof(duplicateIcon));
+        XMemset(&duplicateIcon, 0, sizeof(duplicateIcon));
         XIcon_init_engine(&duplicateIcon, (XIconEngine*)duplicateEngine);
         XVector_init(&duplicateSizes, sizeof(XSize), true);
         XIcon_availableSizes(&duplicateIcon, XIconMode_Normal,
@@ -2408,7 +2412,7 @@ static void test_icon_theme_engine_paint_scales_to_rect(void)
         XSize scalableActual;
         scalableEngine = XIconThemeEngine_create_2_ex(
             XCLASS_DEFAULT_MEMORY_TYPE, "example-icon");
-        memset(&scalableIcon, 0, sizeof(scalableIcon));
+        XMemset(&scalableIcon, 0, sizeof(scalableIcon));
         XIcon_init_engine(&scalableIcon, (XIconEngine*)scalableEngine);
         scalableActual = XIcon_actualSize(&scalableIcon, 24, 18, XIconMode_Normal,
                                           XIconState_Off);
@@ -2462,7 +2466,7 @@ static void test_icon_theme_engine_paint_scales_to_rect(void)
         XSize mixedActual;
         mixedEngine = XIconThemeEngine_create_2_ex(
             XCLASS_DEFAULT_MEMORY_TYPE, "mixed-icon");
-        memset(&mixedIcon, 0, sizeof(mixedIcon));
+        XMemset(&mixedIcon, 0, sizeof(mixedIcon));
         XIcon_init_engine(&mixedIcon, (XIconEngine*)mixedEngine);
         mixedActual = XIcon_actualSize(&mixedIcon, 48, 48, XIconMode_Normal,
                                        XIconState_Off);
@@ -2475,7 +2479,7 @@ static void test_icon_theme_engine_paint_scales_to_rect(void)
         XClassDeinit(&mixedIcon);
     }
 #endif /* XIMAGECODEC_PNG_ON && XIMAGECODEC_SVG_ON && XIMAGECODEC_SVG_VECTOR_ON */
-    memset(&target, 0, sizeof(target));
+    XMemset(&target, 0, sizeof(target));
     XImage_init_ex(&target, 60, 30, XImageFormat_ARGB32);
     XImage_fill(&target, 0xff000000u);
     XPainter_init(&painter, NULL);
@@ -2508,7 +2512,7 @@ static void test_icon_theme_engine_paint_scales_to_rect(void)
         XImage hiDpiTarget;
         XPainter hiDpiPainter;
         XRect hiDpiRect;
-        memset(&hiDpiTarget, 0, sizeof(hiDpiTarget));
+        XMemset(&hiDpiTarget, 0, sizeof(hiDpiTarget));
         XImage_init_ex(&hiDpiTarget, 120, 60, XImageFormat_ARGB32);
         XImage_setDevicePixelRatio(&hiDpiTarget, 2.0f);
         XImage_fill(&hiDpiTarget, 0xff000000u);
@@ -2588,7 +2592,7 @@ static void test_icon_theme_scale_selection(void)
                     "Context=Applications\n"),
                 "scaled theme fixture writes Scale metadata");
 
-    memset(&image, 0, sizeof(image));
+    XMemset(&image, 0, sizeof(image));
     XImage_init_ex(&image, 36, 36, XImageFormat_ARGB32);
     XImage_fill(&image, 0xffcc3333u);
     expect_true(XImage_save_2(
@@ -2615,12 +2619,12 @@ static void test_icon_theme_scale_selection(void)
     XIcon_setThemeName_2("Base");
     XIcon_setFallbackThemeName_2("hicolor");
 
-    memset(&pixmap, 0, sizeof(pixmap));
+    XMemset(&pixmap, 0, sizeof(pixmap));
     XPixmap_init(&pixmap);
     expect_true(XIconInternal_resolveThemePixmapSizeScale(
                     "example-icon", 24, 2, 36, &pixmap),
                 "scaled theme fixture resolves requested directory Scale");
-    memset(&decoded, 0, sizeof(decoded));
+    XMemset(&decoded, 0, sizeof(decoded));
     XImage_init(&decoded);
     XPixmap_toImage(&pixmap, &decoded);
     expect_true(XPixmap_width(&pixmap) == 36 && XPixmap_height(&pixmap) == 36 &&
@@ -2651,7 +2655,7 @@ static bool test_bitmap_provider_loadGlyph(uint32_t cp, unsigned char* out,
 {
     if (!out || outSize < 4u)
         return false;
-    memset(out, 0, outSize);
+    XMemset(out, 0, outSize);
     if (cp == (uint32_t)'A')
     {
         out[0] = 0x06u;
@@ -2675,9 +2679,9 @@ static void test_font_lvgl_bin_files(void)
     size_t glyphIndex;
     XFont_init(&font);
     XFont_setFamily(&font, "XFont8x16");
-    memset(&info, 0, sizeof(info));
-    memset(&dsc, 0, sizeof(dsc));
-    memset(glyph, 0, sizeof(glyph));
+    XMemset(&info, 0, sizeof(info));
+    XMemset(&dsc, 0, sizeof(dsc));
+    XMemset(glyph, 0, sizeof(glyph));
     expect_true(test_font_bitmap_info(&font, &info) &&
                     test_font_bitmap_load(&font, (uint32_t)'A', &dsc,
                                           glyph, sizeof(glyph)) &&
@@ -2686,9 +2690,9 @@ static void test_font_lvgl_bin_files(void)
                     glyph[0] != 0u,
                 "XFont 直接读取 LVGL 8x16 bin 字形");
     XFont_setFamily(&font, "XFont16x16");
-    memset(&info, 0, sizeof(info));
-    memset(&dsc, 0, sizeof(dsc));
-    memset(glyph, 0, sizeof(glyph));
+    XMemset(&info, 0, sizeof(info));
+    XMemset(&dsc, 0, sizeof(dsc));
+    XMemset(glyph, 0, sizeof(glyph));
     infoOk = test_font_bitmap_info(&font, &info);
     glyphOk = test_font_bitmap_load(&font, 0x4E2Du, &dsc,
                                     glyph, sizeof(glyph));
@@ -2703,9 +2707,9 @@ static void test_font_lvgl_bin_files(void)
                     dsc.adv_w == 256 && dsc.box_w > 0,
                 "XFont 直接读取 LVGL 16x16 2bpp bin 字形");
     XFont_setFamily(&font, "XFont32x32");
-    memset(&info, 0, sizeof(info));
-    memset(&dsc, 0, sizeof(dsc));
-    memset(glyph, 0, sizeof(glyph));
+    XMemset(&info, 0, sizeof(info));
+    XMemset(&dsc, 0, sizeof(dsc));
+    XMemset(glyph, 0, sizeof(glyph));
     expect_true(test_font_bitmap_info(&font, &info) &&
                     test_font_bitmap_load(&font, 0x4E2Du, &dsc,
                                           glyph, sizeof(glyph)) &&
@@ -2718,7 +2722,7 @@ static void test_font_lvgl_bin_files(void)
                                   "%s/XFont16x16.bin",
                                   XFONT_EXTERNAL_FONT_DIR);
         XFont_setFamily(&font, fullPath);
-        memset(&info, 0, sizeof(info));
+        XMemset(&info, 0, sizeof(info));
         expect_true(pathLength > 0 &&
                         (size_t)pathLength < sizeof(fullPath) &&
                         test_font_bitmap_info(&font, &info) &&
@@ -2876,7 +2880,7 @@ static void test_pixmap_lifecycle(void)
     XImage nullImage;
     XPixmap converted;
 
-    memset(&source, 0, sizeof(source));
+    XMemset(&source, 0, sizeof(source));
     XPixmap_init_ex(&source, 2, 3);
     XPixmap_fill(&source, 0xff336699u);
     XPixmap_setDevicePixelRatio(&source, 2.0f);
@@ -2895,19 +2899,19 @@ static void test_pixmap_lifecycle(void)
         XPixmap_setDevicePixelRatio(&source, 2.0f);
     }
 
-    memset(&copied, 0, sizeof(copied));
+    XMemset(&copied, 0, sizeof(copied));
     XClassCopy(&copied, &source);
     expect_true(XPixmap_width(&copied) == 2 && XPixmap_height(&copied) == 3,
                 "copy_base initializes an uninitialized destination");
 
-    memset(&transformed, 0, sizeof(transformed));
+    XMemset(&transformed, 0, sizeof(transformed));
     XPixmap_init(&transformed);
     XPixmap_transformed(&source, 0.0f, -1.0f, 3.0f,
                         1.0f, 0.0f, 0.0f, 0, &transformed);
     expect_true(XPixmap_width(&transformed) == 3 && XPixmap_height(&transformed) == 2,
                 "transformed rotates dimensions");
 
-    memset(&image, 0, sizeof(image));
+    XMemset(&image, 0, sizeof(image));
     XImage_init(&image);
     XPixmap_toImage(&source, &image);
     expect_true(XImage_width(&image) == 2 && XImage_height(&image) == 3,
@@ -2915,12 +2919,12 @@ static void test_pixmap_lifecycle(void)
     expect_true(XImage_devicePixelRatio(&image) == 2.0f,
                 "pixmap to image preserves device pixel ratio");
 
-    memset(&empty, 0, sizeof(empty));
+    XMemset(&empty, 0, sizeof(empty));
     XPixmap_init(&empty);
     XPixmap_toImage(&empty, &image);
     expect_true(XImage_isNull(&image),
                 "pixmap to image clears the output for an empty source");
-    memset(&target, 0, sizeof(target));
+    XMemset(&target, 0, sizeof(target));
     XPixmap_init_ex(&target, 1, 1);
     XPixmap_fromImage(NULL, 0, &target);
     expect_true(XPixmap_isNull(&target),
@@ -2933,9 +2937,9 @@ static void test_pixmap_lifecycle(void)
     /* Qt 6.8 qpixmap_raster.cpp:269-308 converts ordinary opaque input to
        the preferred 32-bit RGB format, while NoFormatConversion preserves
        the source format and NoOpaqueDetection retains an alpha format. */
-    memset(&rgb16, 0, sizeof(rgb16));
+    XMemset(&rgb16, 0, sizeof(rgb16));
     XImage_init_ex(&rgb16, 1, 1, XImageFormat_RGB16);
-    memset(&converted, 0, sizeof(converted));
+    XMemset(&converted, 0, sizeof(converted));
     XPixmap_init(&converted);
     XPixmap_fromImage(&rgb16, 0, &converted);
     expect_true(XPixmap_depth(&converted) == 32 &&
@@ -2958,7 +2962,7 @@ static void test_pixmap_lifecycle(void)
                     XPixmap_cacheKey(&converted) != before,
                     "pixmap convertFromImage changes cache key on replacement");
     }
-    memset(&nullImage, 0, sizeof(nullImage));
+    XMemset(&nullImage, 0, sizeof(nullImage));
     XImage_init(&nullImage);
     expect_true(!XPixmap_convertFromImage(&converted, &nullImage, 0) &&
                 XPixmap_isNull(&converted) && XPixmap_cacheKey(&converted) == 0,
@@ -2987,11 +2991,11 @@ static void test_icon_sizes(void)
     XSize* size0;
     XSize* size1;
 
-    memset(&first, 0, sizeof(first));
+    XMemset(&first, 0, sizeof(first));
     XPixmap_init_ex(&first, 16, 16);
-    memset(&second, 0, sizeof(second));
+    XMemset(&second, 0, sizeof(second));
     XPixmap_init_ex(&second, 32, 24);
-    memset(&icon, 0, sizeof(icon));
+    XMemset(&icon, 0, sizeof(icon));
     XIcon_init_pixmap(&icon, &first);
     XIcon_addPixmap(&icon, &second, XIconMode_Normal, XIconState_Off);
     XVector_init(&sizes, sizeof(XSize), true);
@@ -3175,12 +3179,12 @@ static void test_pixmap_scroll_and_bitmap_alias(void)
     XBitmap dataBitmap;
     XImage dataBitmapImage;
 
-    memset(&image, 0, sizeof(image));
+    XMemset(&image, 0, sizeof(image));
     XImage_init_ex(&image, 4, 2, XImageFormat_ARGB32);
     for (int y = 0; y < 2; ++y)
         for (int x = 0; x < 4; ++x)
             XImage_setPixel(&image, x, y, 0xff000000u | (uint32_t)(x + 1));
-    memset(&pixmap, 0, sizeof(pixmap));
+    XMemset(&pixmap, 0, sizeof(pixmap));
     XPixmap_init(&pixmap);
     XPixmap_init_image(&pixmap, &image, 0);
     XClassDeinit(&image);
@@ -3190,7 +3194,7 @@ static void test_pixmap_scroll_and_bitmap_alias(void)
     expect_true(exposed.count == 1 && exposed.rects[0].x == 0 &&
                 exposed.rects[0].width == 1,
                 "pixmap scroll replaces exposed region");
-    memset(&movedImage, 0, sizeof(movedImage));
+    XMemset(&movedImage, 0, sizeof(movedImage));
     XImage_init(&movedImage);
     XPixmap_toImage(&pixmap, &movedImage);
     expect_true(XImage_pixel(&movedImage, 1, 0) == 0xff000001u &&
@@ -3204,10 +3208,10 @@ static void test_pixmap_scroll_and_bitmap_alias(void)
     XImage_init_ex(&image, 2, 1, XImageFormat_RGB888);
     XImage_setPixel(&image, 0, 0, 0xffff0000u);
     XImage_setPixel(&image, 1, 0, 0xff00ff00u);
-    memset(&rgbPixmap, 0, sizeof(rgbPixmap));
+    XMemset(&rgbPixmap, 0, sizeof(rgbPixmap));
     XPixmap_init(&rgbPixmap);
     XPixmap_init_image(&rgbPixmap, &image, 0);
-    memset(&mask, 0, sizeof(mask));
+    XMemset(&mask, 0, sizeof(mask));
     XBitmap_init_ex(&mask, 2, 1);
     XImage_init(&movedImage);
     XPixmap_toImage((const XPixmap*)&mask, &movedImage);
@@ -3225,7 +3229,7 @@ static void test_pixmap_scroll_and_bitmap_alias(void)
     XClassDeinit(&rgbPixmap);
 
     XPixmap swapped;
-    memset(&swapped, 0, sizeof(swapped));
+    XMemset(&swapped, 0, sizeof(swapped));
     XPixmap_init_ex(&swapped, 1, 1);
     XPixmap_swap(&pixmap, &swapped);
     expect_true(XPixmap_width(&pixmap) == 1 && XPixmap_width(&swapped) == 4,
@@ -3237,16 +3241,16 @@ static void test_pixmap_scroll_and_bitmap_alias(void)
     XClassDeinit(&swapped);
     XClassDeinit(&image);
 
-    memset(&bitmap, 0, sizeof(bitmap));
+    XMemset(&bitmap, 0, sizeof(bitmap));
     XBitmap_init_ex(&bitmap, 2, 2);
     {
         const XSize dataSize = {2, 1};
         const uint8_t dataBits[1] = {0x01};
         uint32_t colors[2] = {0, 0};
-        memset(&dataBitmap, 0, sizeof(dataBitmap));
+        XMemset(&dataBitmap, 0, sizeof(dataBitmap));
         XBitmap_init(&dataBitmap);
         XBitmap_fromData(&dataSize, dataBits, XImageFormat_MonoLSB, &dataBitmap);
-        memset(&dataBitmapImage, 0, sizeof(dataBitmapImage));
+        XMemset(&dataBitmapImage, 0, sizeof(dataBitmapImage));
         XImage_init(&dataBitmapImage);
         XPixmap_toImage((const XPixmap*)&dataBitmap, &dataBitmapImage);
         XImage_colorTable(&dataBitmapImage, colors, 2);
@@ -3264,7 +3268,7 @@ static void test_pixmap_scroll_and_bitmap_alias(void)
         XClassDeinit(&dataBitmapImage);
         XClassDeinit(&dataBitmap);
     }
-    memset(&transformed, 0, sizeof(transformed));
+    XMemset(&transformed, 0, sizeof(transformed));
     XBitmap_init(&transformed);
     XBitmap_transformed_2(&bitmap, 1.0f, 0.0f, 0.0f,
                         0.0f, 1.0f, 0.0f, &transformed);
@@ -3293,27 +3297,27 @@ static void test_pixmap_mask_lifecycle(void)
     XImage image;
     XImage result;
 
-    memset(&source, 0, sizeof(source));
+    XMemset(&source, 0, sizeof(source));
     XPixmap_init_ex(&source, 3, 2);
     XPixmap_fill(&source, 0xff336699u);
-    memset(&target, 0, sizeof(target));
+    XMemset(&target, 0, sizeof(target));
     XPixmap_init(&target);
     XClassCopy(&target, &source);
     expect_true(!XPixmap_isDetached(&source),
                 "pixmap copy shares storage before mask mutation");
 
-    memset(&image, 0, sizeof(image));
+    XMemset(&image, 0, sizeof(image));
     XImage_init_ex(&image, 3, 2, XImageFormat_MonoLSB);
     XImage_fill(&image, 0);
     XImage_setPixel(&image, 1, 0, 1);
     XImage_setPixel(&image, 1, 1, 1);
-    memset(&mask, 0, sizeof(mask));
+    XMemset(&mask, 0, sizeof(mask));
     XBitmap_init(&mask);
     XBitmap_fromImage(&image, 0, &mask);
     XClassDeinit(&image);
 
     XPixmap_setMask(&source, (const XPixmap*)&mask);
-    memset(&result, 0, sizeof(result));
+    XMemset(&result, 0, sizeof(result));
     XImage_init(&result);
     XPixmap_toImage(&source, &result);
     expect_true(XPixmap_isDetached(&source) &&
@@ -3340,7 +3344,7 @@ static void test_pixmap_mask_lifecycle(void)
                 XImage_pixel(&result, 1, 0) == 0xff336699u,
                 "pixmap null mask clears previous transparent pixels");
 
-    memset(&wrongMask, 0, sizeof(wrongMask));
+    XMemset(&wrongMask, 0, sizeof(wrongMask));
     XPixmap_init_ex(&wrongMask, 2, 2);
     XPixmap_setMask(&source, (const XPixmap*)&wrongMask);
     XPixmap_toImage(&source, &result);
@@ -3371,9 +3375,9 @@ static void test_svg_target_size_rasterize(void)
         "<circle cx=\"16\" cy=\"16\" r=\"13\" fill=\"#2266cc\"/></svg>";
     XImage intrinsic;
     XImage direct;
-    memset(&intrinsic, 0, sizeof(intrinsic));
+    XMemset(&intrinsic, 0, sizeof(intrinsic));
     XImage_init(&intrinsic);
-    memset(&direct, 0, sizeof(direct));
+    XMemset(&direct, 0, sizeof(direct));
     XImage_init(&direct);
     expect_true(XImageCodecInternal_decodeSvg((const unsigned char*)svg,
                                               sizeof(svg) - 1u,
@@ -3407,7 +3411,7 @@ static void test_svg_target_size_rasterize(void)
         int x;
         int y;
         int semi = 0;
-        memset(&aa, 0, sizeof(aa));
+        XMemset(&aa, 0, sizeof(aa));
         XImage_init(&aa);
         expect_true(XImageCodecInternal_decodeSvg_ex(
                         (const unsigned char*)unaligned,
@@ -3441,9 +3445,9 @@ static void test_bitmap_qt_contract(void)
 
     /* QBitmap(int,int) is a one-bit, little-endian bitmap with Qt::color0
        (white) at index 0 and Qt::color1 (black) at index 1. */
-    memset(&bitmap, 0, sizeof(bitmap));
+    XMemset(&bitmap, 0, sizeof(bitmap));
     XBitmap_init_ex(&bitmap, 3, 1);
-    memset(&image, 0, sizeof(image));
+    XMemset(&image, 0, sizeof(image));
     XImage_init(&image);
     XPixmap_toImage((const XPixmap*)&bitmap, &image);
     expect_true(XImage_format(&image) == XImageFormat_MonoLSB &&
@@ -3456,7 +3460,7 @@ static void test_bitmap_qt_contract(void)
 
     /* qbitmap.cpp:201-214 copies byte-aligned rows and explicitly installs
        the color0/color1 table before converting the source image. */
-    memset(&fromData, 0, sizeof(fromData));
+    XMemset(&fromData, 0, sizeof(fromData));
     XBitmap_init(&fromData);
     XBitmap_fromData(&size, lsbBits, XImageFormat_MonoLSB, &fromData);
     XImage_init(&image);
@@ -3469,7 +3473,7 @@ static void test_bitmap_qt_contract(void)
                 "bitmap fromData preserves little-endian bits and Qt colors");
     XClassDeinit(&image);
 
-    memset(&fromMsb, 0, sizeof(fromMsb));
+    XMemset(&fromMsb, 0, sizeof(fromMsb));
     XBitmap_init(&fromMsb);
     XBitmap_fromData(&size, msbBits, XImageFormat_Mono, &fromMsb);
     XImage_init(&image);
@@ -3491,7 +3495,7 @@ static void test_bitmap_qt_contract(void)
 
     /* qbitmap.cpp:245-257 shallow-copies an existing one-bit pixmap.  The
        shared platform object must detach when either bitmap is modified. */
-    memset(&alias, 0, sizeof(alias));
+    XMemset(&alias, 0, sizeof(alias));
     XBitmap_init(&alias);
     XBitmap_fromPixmap((const XPixmap*)&fromMsb, &alias);
     expect_true(XPixmap_isQBitmap((const XPixmap*)&alias) &&
@@ -3525,13 +3529,13 @@ static void test_pixmap_cache_contract(void)
     XRect none;
 
     (void)none;
-    memset(&p10, 0, sizeof(p10));
+    XMemset(&p10, 0, sizeof(p10));
     XPixmap_init_ex(&p10, 10, 10);
-    memset(&p20, 0, sizeof(p20));
+    XMemset(&p20, 0, sizeof(p20));
     XPixmap_init_ex(&p20, 20, 20);
-    memset(&p32, 0, sizeof(p32));
+    XMemset(&p32, 0, sizeof(p32));
     XPixmap_init_ex(&p32, 32, 32);
-    memset(&out, 0, sizeof(out));
+    XMemset(&out, 0, sizeof(out));
     XPixmap_init(&out);
     XPixmapCacheKey_init(&key);
     XPixmapCacheKey_init(&copy);
@@ -3665,7 +3669,7 @@ static void* cache_thread_probe_worker(void* arg)
     CacheThreadProbe* probe = (CacheThreadProbe*)arg;
     XPixmap p;
 
-    memset(&p, 0, sizeof(p));
+    XMemset(&p, 0, sizeof(p));
     XPixmap_init_ex(&p, 4, 4);
 
     /* Qt 的线程门控位于 Key 有效性检查之前，因此有效 Key 不会被改写。 */
@@ -3695,10 +3699,10 @@ static void test_pixmap_cache_concurrency(void)
     XPixmapCacheKey mainKey;
     int createResult;
 
-    memset(&probe, 0, sizeof(probe));
-    memset(&p, 0, sizeof(p));
+    XMemset(&probe, 0, sizeof(probe));
+    XMemset(&p, 0, sizeof(p));
     XPixmap_init_ex(&p, 4, 4);
-    memset(&out, 0, sizeof(out));
+    XMemset(&out, 0, sizeof(out));
     XPixmap_init(&out);
     XPixmapCacheKey_init(&mainKey);
     XPixmapCacheKey_init(&probe.m_key);
@@ -3747,7 +3751,7 @@ static void test_picture_play_contract(void)
     PictureProbe probe = { 0, 0, 0, 0, 0, false };
     XImage image;
 
-    memset(&picture, 0, sizeof(picture));
+    XMemset(&picture, 0, sizeof(picture));
     XPicture_init(&picture, -1);
     /* Qt returns true for an empty recording without touching the painter. */
     expect_true(XPicture_play(&picture, NULL),
@@ -3795,7 +3799,7 @@ static void test_picture_play_contract(void)
     painter.m_restore = picture_probe_restore;
     XPicture_recordRestore(&picture);
     painter.m_drawImage = picture_probe_image;
-    memset(&image, 0, sizeof(image));
+    XMemset(&image, 0, sizeof(image));
     XImage_init_ex(&image, 2, 1, XImageFormat_ARGB32);
     XImage_setPixel(&image, 0, 0, 0xff102030u);
     XImage_setDevicePixelRatio(&image, 2.0f);
@@ -3891,7 +3895,7 @@ static void test_picture_play_contract(void)
 #endif /* XPAINTER_PATH_ON */
     {
         XPicture loaded;
-        memset(&loaded, 0, sizeof(loaded));
+        XMemset(&loaded, 0, sizeof(loaded));
         XPicture_init(&loaded, -1);
         expect_true(XPicture_save_2(&picture, "xgui_regression.xpic"),
                     "picture save writes the portable stream");
@@ -3958,7 +3962,7 @@ static void test_picture_painter_high_level_record_link(void)
     XPoint polygon[4] = { { 2, 10 }, { 8, 10 }, { 8, 15 }, { 2, 15 } };
     XPoint points[3] = { { 20, 10 }, { 24, 12 }, { 22, 14 } };
 
-    memset(&picture, 0, sizeof(picture));
+    XMemset(&picture, 0, sizeof(picture));
     XPicture_init(&picture, -1);
     XPainter_init(&record, NULL);
     expect_true(XPainter_begin_picture(&record, &picture),
@@ -3981,7 +3985,7 @@ static void test_picture_painter_high_level_record_link(void)
                 XPicture_size(&picture) > XPICTURE_HEADER_SIZE,
                 "high-level record produces a valid non-empty stream");
 
-    memset(&target, 0, sizeof(target));
+    XMemset(&target, 0, sizeof(target));
     XImage_init_ex(&target, 32, 18, XImageFormat_ARGB32);
     XImage_fillRect(&target, NULL, 0xff000000u);
     XPainter_init(&image, NULL);
@@ -4040,7 +4044,7 @@ static void test_picture_painter_shape_variants(void)
     int x;
     int y;
 
-    memset(&picture, 0, sizeof(picture));
+    XMemset(&picture, 0, sizeof(picture));
     XPicture_init(&picture, -1);
     XPainter_init(&record, NULL);
     expect_true(XPainter_begin_picture(&record, &picture),
@@ -4061,9 +4065,9 @@ static void test_picture_painter_shape_variants(void)
     expect_true(XPainter_end(&record) && XPicture_isValidStream(&picture),
                 "shape variants finish valid picture");
 
-    memset(&directImage, 0, sizeof(directImage));
+    XMemset(&directImage, 0, sizeof(directImage));
     XImage_init_ex(&directImage, 96, 16, XImageFormat_ARGB32);
-    memset(&replayImage, 0, sizeof(replayImage));
+    XMemset(&replayImage, 0, sizeof(replayImage));
     XImage_init_ex(&replayImage, 96, 16, XImageFormat_ARGB32);
     XImage_fill(&directImage, 0xff000000u);
     XImage_fill(&replayImage, 0xff000000u);
@@ -4120,7 +4124,7 @@ static void test_picture_painter_path_record_link(void)
     XImage target;
     XPainterPath path;
 
-    memset(&picture, 0, sizeof(picture));
+    XMemset(&picture, 0, sizeof(picture));
     XPicture_init(&picture, -1);
     XPainter_init(&record, NULL);
     expect_true(XPainter_begin_picture(&record, &picture),
@@ -4147,7 +4151,7 @@ static void test_picture_painter_path_record_link(void)
                 XPicture_size(&picture) > XPICTURE_HEADER_SIZE,
                 "path record produces a valid non-empty stream");
 
-    memset(&target, 0, sizeof(target));
+    XMemset(&target, 0, sizeof(target));
     XImage_init_ex(&target, 32, 18, XImageFormat_ARGB32);
     XImage_fillRect(&target, NULL, 0xff000000u);
     XPainter_init(&image, NULL);
@@ -4202,7 +4206,7 @@ static void test_painter_raster_contract(void)
     XRect imageSource = { 0, 0, 2, 1 };
 #endif /* XPAINTER_IMAGE_RECT_ON */
 
-    memset(&image, 0, sizeof(image));
+    XMemset(&image, 0, sizeof(image));
     XImage_init_ex(&image, 8, 8, XImageFormat_ARGB32);
     XPainter_init(&painter, NULL);
 #if XPAINTER_BACKGROUND_ON
@@ -4538,7 +4542,7 @@ static void test_painter_raster_contract(void)
     {
         XPainterBrush backgroundBrush;
         XPainterBrush backgroundOut;
-        memset(&backgroundBrush, 0, sizeof(backgroundBrush));
+        XMemset(&backgroundBrush, 0, sizeof(backgroundBrush));
         backgroundBrush.m_style = XPainterBrushStyle_SolidPattern;
         backgroundBrush.m_color = 0xff204060u;
         XPainter_setBackground_2(&painter, &backgroundBrush);
@@ -4599,7 +4603,7 @@ static void test_painter_raster_contract(void)
     XPainter_resetTransform(&painter);
 
     /* 绘制图像（恒等变换快速路径） */
-    memset(&tile, 0, sizeof(tile));
+    XMemset(&tile, 0, sizeof(tile));
     XImage_init_ex(&tile, 2, 2, XImageFormat_ARGB32);
     XImage_fillRect(&tile, NULL, 0xff00ff00u);
     XImage_fillRect(&image, NULL, 0u);
@@ -4612,7 +4616,7 @@ static void test_painter_raster_contract(void)
     /* Qt drawImage(QPointF, QImage) 按 DPR 把物理图像压到逻辑尺寸。 */
     {
         XImage hidpi;
-        memset(&hidpi, 0, sizeof(hidpi));
+        XMemset(&hidpi, 0, sizeof(hidpi));
         XImage_init_ex(&hidpi, 2, 2, XImageFormat_ARGB32);
         XImage_fillRect(&hidpi, NULL, 0xff00ff00u);
         XImage_setDevicePixelRatio(&hidpi, 2.0f);
@@ -4637,7 +4641,7 @@ static void test_painter_raster_contract(void)
 #if XPAINTER_PIXMAP_ON
     /* QPainter::drawPixmap：先验证常规像素尺寸，再验证高分辨率像素图
        按 devicePixelRatio 转为逻辑尺寸。 */
-    memset(&pixmap, 0, sizeof(pixmap));
+    XMemset(&pixmap, 0, sizeof(pixmap));
     XPixmap_init(&pixmap);
     expect_true(XPixmap_convertFromImage(&pixmap, &tile, 0),
                 "raster drawPixmap converts source image");
@@ -4707,7 +4711,7 @@ static void test_painter_raster_contract(void)
 
 #if XPAINTER_IMAGE_RECT_ON
     /* Qt drawImage(target, image, source)：最近邻缩放并保持源像素分区。 */
-    memset(&strip, 0, sizeof(strip));
+    XMemset(&strip, 0, sizeof(strip));
     XImage_init_ex(&strip, 2, 1, XImageFormat_ARGB32);
     XImage_setPixel(&strip, 0, 0, 0xffff0000u);
     XImage_setPixel(&strip, 1, 0, 0xff0000ffu);
@@ -4791,7 +4795,7 @@ static void test_painter_task211_contract(void)
         XRect r = { 0, 0, 8, 8 };
         int y;
         bool ok = true;
-        memset(&image, 0, sizeof(image));
+        XMemset(&image, 0, sizeof(image));
         XImage_init_ex(&image, 8, 8, XImageFormat_ARGB32);
         XPainter_init(&painter, NULL);
         expect_true(XPainter_begin_image(&painter, &image),
@@ -4825,7 +4829,7 @@ static void test_painter_task211_contract(void)
         XRect r = { 0, 0, 8, 8 };
         uint32_t topPixel;
         uint32_t bottomPixel;
-        memset(&image, 0, sizeof(image));
+        XMemset(&image, 0, sizeof(image));
         XImage_init_ex(&image, 8, 8, XImageFormat_ARGB32);
         XPainter_init(&painter, NULL);
         expect_true(XPainter_begin_image(&painter, &image),
@@ -4983,7 +4987,7 @@ static void test_painter_task211_contract(void)
             expect_true(XPainter_begin(
                             &gp, XImage_paintDevice(&gimg)) == false,
                         "t211g: 未 init 绘制器拒绝绑定");
-            memset(&gimg, 0, sizeof(gimg));
+            XMemset(&gimg, 0, sizeof(gimg));
             XImage_init_ex(&gimg, 16, 12, XImageFormat_ARGB32);
             XPainter_init(&gp, NULL);
             expect_true(XPainter_begin(
@@ -5016,7 +5020,7 @@ static void test_painter_task211_contract(void)
                         "t211g: 泛化绑定后绘制落像素");
             expect_true(XPainter_end(&gp), "t211g: end 解绑");
             /* Picture 设备（指令录制后端）。 */
-            memset(&gpic, 0, sizeof(gpic));
+            XMemset(&gpic, 0, sizeof(gpic));
             XPicture_init(&gpic, -1);
             expect_true(XPainter_begin(
                             &gp, XPicture_paintDevice(&gpic)),
@@ -5068,9 +5072,9 @@ static void test_painter_task211_contract(void)
     {
         XImage src;
         XImage out;
-        memset(&src, 0, sizeof(src));
+        XMemset(&src, 0, sizeof(src));
         XImage_init_ex(&src, 2, 1, XImageFormat_ARGB32);
-        memset(&out, 0, sizeof(out));
+        XMemset(&out, 0, sizeof(out));
         XImage_init(&out); /* 输出目标须先初始化（scaled 安全替换契约）。 */
         XImage_setPixel(&src, 0, 0, 0xff000000u); /* 黑 */
         XImage_setPixel(&src, 1, 0, 0xffffffffu); /* 白 */
@@ -5111,7 +5115,7 @@ static void test_painter_extra_alignment(void)
     XPoint pts[3] = { {2,2}, {10,2}, {2,9} };
 #endif
 
-    memset(&image, 0, sizeof(image));
+    XMemset(&image, 0, sizeof(image));
     XImage_init_ex(&image, 8, 8, XImageFormat_ARGB32);
     XPainter_init(&painter, NULL);
     expect_true(XPainter_begin_image(&painter, &image),
@@ -5180,10 +5184,10 @@ static void test_painter_extra_alignment(void)
         XPainterBrush foreground;
         XPainterBrush background;
         XPainterBrush foregroundOut;
-        memset(&foreground, 0, sizeof(foreground));
+        XMemset(&foreground, 0, sizeof(foreground));
         foreground.m_style = XPainterBrushStyle_SolidPattern;
         foreground.m_color = 0xffff0000u;
-        memset(&background, 0, sizeof(background));
+        XMemset(&background, 0, sizeof(background));
         background.m_style = XPainterBrushStyle_SolidPattern;
         background.m_color = 0xff00ff00u;
         XPainter_setBrush(&painter, foreground.m_color);
@@ -5373,7 +5377,7 @@ static void test_painter_draw_picture_align(void)
     XPainter painter;
 
     /* 录制：红色水平线段 (0,0)-(2,0)。 */
-    memset(&picture, 0, sizeof(picture));
+    XMemset(&picture, 0, sizeof(picture));
     XPicture_init(&picture, -1);
     XPainter_init(&painter, NULL);
     expect_true(XPainter_begin_picture(&painter, &picture), "drawPicture record begin");
@@ -5383,7 +5387,7 @@ static void test_painter_draw_picture_align(void)
     expect_true(XPicture_isValidStream(&picture), "drawPicture stream valid");
 
     /* 回放到新位置：坐标 (4,3) 起绘制。 */
-    memset(&target, 0, sizeof(target));
+    XMemset(&target, 0, sizeof(target));
     XImage_init_ex(&target, 8, 8, XImageFormat_ARGB32);
     XImage_fillRect(&target, NULL, 0xff00ff00u);
     XPainter_deinit(&painter); /* 上一轮录制已 end，重复 init 前先释放默认字体状态 */
@@ -5418,7 +5422,7 @@ static void test_painter_shape_contract(void)
     XRect fullSweep    = { 0, 0, 20, 10 };
     XRect roundRect    = { 0, 0, 20, 10 };
 
-    memset(&image, 0, sizeof(image));
+    XMemset(&image, 0, sizeof(image));
     XImage_init_ex(&image, 32, 16, XImageFormat_ARGB32);
     XImage_fillRect(&image, NULL, 0xff000000u);
     XPainter_init(&painter, NULL);
@@ -5547,7 +5551,7 @@ static void test_painter_shape_callback_contract(void)
     XRect roundRect    = { 0, 0, 20, 10 };
 
     capture.m_count = 0;
-    memset(&image, 0, sizeof(image));
+    XMemset(&image, 0, sizeof(image));
     XImage_init_ex(&image, 32, 16, XImageFormat_ARGB32);
     XImage_fillRect(&image, NULL, 0xff000000u);
     XPainter_init(&painter, &capture);
@@ -5663,7 +5667,7 @@ static void test_painter_polygon_contract(void)
     XPoint linePts[2] = { { 0, 0 }, { 9, 0 } };
     XPoint pts[3] = { { 0, 0 }, { 3, 3 }, { 6, 0 } };
 
-    memset(&image, 0, sizeof(image));
+    XMemset(&image, 0, sizeof(image));
     XImage_init_ex(&image, 24, 14, XImageFormat_ARGB32);
     XImage_fillRect(&image, NULL, 0xff000000u);
     XPainter_init(&painter, NULL);
@@ -5784,7 +5788,7 @@ static bool test_polyline_capture_proc(XPainter* painter,
     ++cap->m_polylineCalls;
     cap->m_polylineCount = count;
     if (count <= 0 || count > 3) return true;
-    memcpy(cap->m_points, points, (size_t)count * sizeof(cap->m_points[0]));
+    XMemcpy(cap->m_points, points, (size_t)count * sizeof(cap->m_points[0]));
     return true;
 }
 
@@ -5800,7 +5804,7 @@ static bool test_polygon_capture_proc(XPainter* painter,
     cap->m_polygonFilled = filled;
     cap->m_polygonFillRule = fillRule;
     if (count <= 0 || count > 3) return true;
-    memcpy(cap->m_points, points, (size_t)count * sizeof(cap->m_points[0]));
+    XMemcpy(cap->m_points, points, (size_t)count * sizeof(cap->m_points[0]));
     return true;
 }
 
@@ -5812,7 +5816,7 @@ static bool test_points_capture_proc(XPainter* painter,
     ++cap->m_pointsCalls;
     cap->m_pointsCount = count;
     if (count <= 0 || count > 3) return true;
-    memcpy(cap->m_points, points, (size_t)count * sizeof(cap->m_points[0]));
+    XMemcpy(cap->m_points, points, (size_t)count * sizeof(cap->m_points[0]));
     return true;
 }
 
@@ -5825,8 +5829,8 @@ static void test_painter_polygon_callback_contract(void)
     XPoint tri[3] = { { 2, 2 }, { 10, 2 }, { 2, 9 } };
     XPoint pts[3] = { { 0, 0 }, { 3, 3 }, { 6, 0 } };
 
-    memset(&cap, 0, sizeof(cap));
-    memset(&image, 0, sizeof(image));
+    XMemset(&cap, 0, sizeof(cap));
+    XMemset(&image, 0, sizeof(image));
     XImage_init_ex(&image, 24, 14, XImageFormat_ARGB32);
     XImage_fillRect(&image, NULL, 0xff000000u);
     XPainter_init(&painter, &cap);
@@ -5855,14 +5859,14 @@ static void test_painter_polygon_callback_contract(void)
     expect_true(cap.m_points[0].x == 0 && cap.m_points[1].x == 3 &&
                 cap.m_points[2].x == 6, "points callback payload copied");
 
-    memset(&cap, 0, sizeof(cap));
+    XMemset(&cap, 0, sizeof(cap));
     expect_true(XPainter_drawConvexPolygon(&painter, tri, 3),
                 "convex polygon callback route");
     expect_true(cap.m_polygonCalls == 1 && cap.m_polygonFilled &&
                 cap.m_polygonCount == 3,
                 "convex polygon routes through polygon callback");
 
-    memset(&cap, 0, sizeof(cap));
+    XMemset(&cap, 0, sizeof(cap));
 #if XPAINTER_BRUSH_ON
     XPainter_setBrushStyle(&painter, XPainterBrushStyle_NoBrush);
 #endif /* XPAINTER_BRUSH_ON */
@@ -5879,7 +5883,7 @@ static void test_painter_polygon_callback_contract(void)
 #endif /* XPAINTER_BRUSH_ON */
     XPainter_setBrush(&painter, 0xff000000u);
 
-    memset(&cap, 0, sizeof(cap));
+    XMemset(&cap, 0, sizeof(cap));
     expect_true(XPainter_drawPolyline(&painter, NULL, 5),
                 "polyline NULL points is no-op");
     expect_true(XPainter_drawPolygon(&painter, NULL, 5,
@@ -5914,7 +5918,7 @@ static void test_painter_penstyle_contract(void)
     XImage image;
     XPainter painter;
 
-    memset(&image, 0, sizeof(image));
+    XMemset(&image, 0, sizeof(image));
     XImage_init_ex(&image, 12, 2, XImageFormat_ARGB32);
     XImage_fillRect(&image, NULL, 0xff000000u);
     XPainter_init(&painter, NULL);
@@ -6024,7 +6028,7 @@ static void test_painter_picture_penstyle_replay_contract(void)
     XImage target;
     XPainter painter;
 
-    memset(&picture, 0, sizeof(picture));
+    XMemset(&picture, 0, sizeof(picture));
     XPicture_init(&picture, -1);
     XPainter_init(&painter, NULL);
     expect_true(XPainter_begin_picture(&painter, &picture),
@@ -6044,7 +6048,7 @@ static void test_painter_picture_penstyle_replay_contract(void)
     expect_true(XPicture_isValidStream(&picture),
                 "dashed stream valid");
 
-    memset(&target, 0, sizeof(target));
+    XMemset(&target, 0, sizeof(target));
     XImage_init_ex(&target, 12, 2, XImageFormat_ARGB32);
     XImage_fillRect(&target, NULL, 0xff000000u);
     XPainter_deinit(&painter); /* 上一轮录制已 end，重复 init 前先释放默认字体状态 */
@@ -6094,7 +6098,7 @@ static void test_painter_brush_contract(void)
     XPainterGradient grad;
     XPainterBrush brush;
 
-    memset(&image, 0, sizeof(image));
+    XMemset(&image, 0, sizeof(image));
     XImage_init_ex(&image, 16, 16, XImageFormat_ARGB32);
     XImage_fillRect(&image, NULL, 0xff000000u);
     XPainter_init(&painter, NULL);
@@ -6298,7 +6302,7 @@ static void test_painter_text_layout_contract(void)
     XRect vRect     = { 0, 0, 40, 48 };
     XRect wrapRect  = { 0, 0, 16, 48 };
 
-    memset(&image, 0, sizeof(image));
+    XMemset(&image, 0, sizeof(image));
     XImage_init_ex(&image, 40, 48, XImageFormat_ARGB32);
     XImage_fillRect(&image, NULL, 0xff000000u);
     XPainter_init(&painter, NULL);
@@ -6409,7 +6413,7 @@ static void test_painter_text_antialiasing_contract(void)
     int bitsMatch;
     uint32_t referenceBits[40 * 32];
 
-    memset(&image, 0, sizeof(image));
+    XMemset(&image, 0, sizeof(image));
     XImage_init_ex(&image, 32, 40, XImageFormat_ARGB32);
     XImage_fillRect(&image, NULL, 0xffffffffu);
     XPainter_init(&painter, NULL);
@@ -6421,7 +6425,7 @@ static void test_painter_text_antialiasing_contract(void)
     XPainter_setFont(&painter, &font);
     expect_true(XPainter_drawText(&painter, 0, 26, "A", 0xff000000u),
                 "scaled text draws with antialiasing");
-    memset(&glyphDsc, 0, sizeof(glyphDsc));
+    XMemset(&glyphDsc, 0, sizeof(glyphDsc));
     expect_true(test_font_bitmap_load(&font, (uint32_t)'A', &glyphDsc,
                                         glyph, sizeof(glyph)),
                 "generic LVGL glyph reader loads ASCII");
@@ -6453,7 +6457,7 @@ static void test_painter_text_antialiasing_contract(void)
                 "pixelSize 直接决定位图文字最终尺寸");
     XFont_setPixelSize(&font, 32);
 
-    memset(&glyphDsc, 0, sizeof(glyphDsc));
+    XMemset(&glyphDsc, 0, sizeof(glyphDsc));
     expect_true(test_font_bitmap_load(&font, 0x4E2Du, &glyphDsc,
                                         glyph, sizeof(glyph)),
                 "generic LVGL glyph reader loads UTF-8 中文码点");
@@ -6570,16 +6574,16 @@ static void test_painter_native_32x32_font(void)
     int row;
     int col;
 
-    memset(&image, 0, sizeof(image));
+    XMemset(&image, 0, sizeof(image));
     XImage_init_ex(&image, 64, 48, XImageFormat_ARGB32);
     XImage_fillRect(&image, NULL, 0xffffffffu);
     XPainter_init(&painter, NULL);
     XFont_init(&font);
     XFont_setFamily(&font, "32x32");
     XFont_setPixelSize(&font, 40);
-    memset(&info, 0, sizeof(info));
-    memset(&dsc, 0, sizeof(dsc));
-    memset(glyph, 0, sizeof(glyph));
+    XMemset(&info, 0, sizeof(info));
+    XMemset(&dsc, 0, sizeof(dsc));
+    XMemset(glyph, 0, sizeof(glyph));
     expect_true(test_font_bitmap_info(&font, &info) &&
                     info.m_width == 32 && info.m_height == 40 &&
                     info.m_bpp == 2,
@@ -6621,7 +6625,7 @@ static void test_painter_path_contract(void)
     XPainterPath path;
     XRect small = { 0, 0, 24, 30 };
 
-    memset(&image, 0, sizeof(image));
+    XMemset(&image, 0, sizeof(image));
     XImage_init_ex(&image, 40, 40, XImageFormat_ARGB32);
     XImage_fillRect(&image, NULL, 0xff000000u);
     XPainter_init(&painter, NULL);
@@ -6872,10 +6876,10 @@ static void test_painter_path_callback_contract(void)
     XPainterPath path;
     PathCapture cap;
 
-    memset(&image, 0, sizeof(image));
+    XMemset(&image, 0, sizeof(image));
     XImage_init_ex(&image, 24, 14, XImageFormat_ARGB32);
     XImage_fillRect(&image, NULL, 0xff000000u);
-    memset(&cap, 0, sizeof(cap));
+    XMemset(&cap, 0, sizeof(cap));
     XPainter_init(&painter, &cap);
     expect_true(XPainter_begin_image(&painter, &image),
                 "path callback painter begins raster");
@@ -6899,21 +6903,21 @@ static void test_painter_path_callback_contract(void)
                 cap.m_elementCount == 5,
                 "path callback draw op and count");
 
-    memset(&cap, 0, sizeof(cap));
+    XMemset(&cap, 0, sizeof(cap));
     expect_true(XPainter_fillPath(&painter, &path),
                 "path callback fillPath");
     expect_true(cap.m_calls == 1 && cap.m_lastOp == XPainterPathOp_Fill &&
                 cap.m_elementCount == 5,
                 "path callback fill op and count");
 
-    memset(&cap, 0, sizeof(cap));
+    XMemset(&cap, 0, sizeof(cap));
     expect_true(XPainter_strokePath(&painter, &path),
                 "path callback strokePath");
     expect_true(cap.m_calls == 1 && cap.m_lastOp == XPainterPathOp_Stroke &&
                 cap.m_elementCount == 5,
                 "path callback stroke op and count");
 
-    memset(&cap, 0, sizeof(cap));
+    XMemset(&cap, 0, sizeof(cap));
     expect_true(XPainter_drawPath(&painter, NULL),
                 "path callback NULL is no-op");
     expect_true(XPainter_fillPath(&painter, NULL),
@@ -6923,7 +6927,7 @@ static void test_painter_path_callback_contract(void)
     expect_true(cap.m_calls == 0,
                 "NULL path does not dispatch callback");
 
-    memset(&cap, 0, sizeof(cap));
+    XMemset(&cap, 0, sizeof(cap));
     {
         XPainterPath empty;
         XPainterPath_init(&empty);
@@ -6955,7 +6959,7 @@ static void test_painter_transform_contract(void)
     XImageTransform m;
     XRect one = { 0, 0, 1, 1 };
 
-    memset(&image, 0, sizeof(image));
+    XMemset(&image, 0, sizeof(image));
     XImage_init_ex(&image, 8, 8, XImageFormat_ARGB32);
     XImage_fillRect(&image, NULL, 0xff000000u);
     XPainter_init(&painter, NULL);
@@ -7079,7 +7083,7 @@ static void test_painter_transform_contract(void)
     expect_true(XImage_pixel(&image, 0, 0) == 0xffff0000u &&
                 XImage_pixel(&image, 5, 7) == 0xff000000u,
                 "disabled world matrix leaves fill in logical position");
-    memset(&tile, 0, sizeof(tile));
+    XMemset(&tile, 0, sizeof(tile));
     XImage_init_ex(&tile, 1, 1, XImageFormat_ARGB32);
     XImage_fillRect(&tile, NULL, 0xff0000ffu);
     expect_true(XPainter_drawImage(&painter, &tile, 2, 0),
@@ -7120,7 +7124,7 @@ static void test_painter_transform_contract(void)
                 "shear stores x by y matrix");
 
     /* QTransform::translate/scale 均将新矩阵左乘到当前矩阵。 */
-    memset(&m, 0, sizeof(m));
+    XMemset(&m, 0, sizeof(m));
     m.m11 = 2.0f;
     m.m22 = 3.0f;
     m.dx = 1.0f;
@@ -7152,7 +7156,7 @@ static void test_painter_transform_contract(void)
                 fabsf(m.m22 - 1.0f) < 1.0e-4f &&
                 fabsf(m.m33 - 1.0f) < 1.0e-4f,
                 "resetTransform restores identity world transform");
-    memset(&m, 0, sizeof(m));
+    XMemset(&m, 0, sizeof(m));
     m.m11 = 2.0f;
     m.m22 = 3.0f;
     m.dx = 1.0f;
@@ -7162,7 +7166,7 @@ static void test_painter_transform_contract(void)
     XPainter_worldTransform(&painter, &m);
     expect_true(m.m11 == 2.0f && m.m22 == 3.0f && m.dx == 1.0f,
                 "worldTransform reads matrix");
-    memset(&m, 0, sizeof(m));
+    XMemset(&m, 0, sizeof(m));
     m.m11 = 1.0f;
     m.m22 = 1.0f;
     m.m33 = 1.0f;
@@ -7192,7 +7196,7 @@ static void test_painter_text_flags_contract(void)
     XRect directionRect = { 0, 0, 40, 16 };
     int hasPix = 0;
 
-    memset(&image, 0, sizeof(image));
+    XMemset(&image, 0, sizeof(image));
     XImage_init_ex(&image, 80, 48, XImageFormat_ARGB32);
     XImage_fillRect(&image, NULL, 0xff000000u);
     XPainter_init(&painter, NULL);
@@ -7413,9 +7417,9 @@ static void test_painter_record_play_contract(void)
     XPoint tiledOffset = { 1, 0 };
 #endif /* XPAINTER_TILED_PIXMAP_ON && XPAINTER_PIXMAP_ON */
 
-    memset(&picture, 0, sizeof(picture));
+    XMemset(&picture, 0, sizeof(picture));
     XPicture_init(&picture, -1);
-    memset(&loaded, 0, sizeof(loaded));
+    XMemset(&loaded, 0, sizeof(loaded));
     XPicture_init(&loaded, -1);
     XPainter_init(&painter, NULL);
     expect_true(XPainter_begin_picture(&painter, &picture),
@@ -7430,17 +7434,17 @@ static void test_painter_record_play_contract(void)
                 "record fillRect");
     XPainter_setPen(&painter, 0xffff0000u);
     expect_true(XPainter_drawRect(&painter, &rect), "record drawRect");
-    memset(&source, 0, sizeof(source));
+    XMemset(&source, 0, sizeof(source));
     XImage_init_ex(&source, 2, 1, XImageFormat_ARGB32);
     XImage_fillRect(&source, NULL, 0xff0000ffu);
     expect_true(XPainter_drawImage(&painter, &source, 6, 6),
                 "record drawImage");
 #if XPAINTER_TILED_PIXMAP_ON && XPAINTER_PIXMAP_ON
-    memset(&tiledSource, 0, sizeof(tiledSource));
+    XMemset(&tiledSource, 0, sizeof(tiledSource));
     XImage_init_ex(&tiledSource, 2, 1, XImageFormat_ARGB32);
     XImage_setPixel(&tiledSource, 0, 0, 0xffff0000u);
     XImage_setPixel(&tiledSource, 1, 0, 0xff00ff00u);
-    memset(&tiledPixmap, 0, sizeof(tiledPixmap));
+    XMemset(&tiledPixmap, 0, sizeof(tiledPixmap));
     XPixmap_init(&tiledPixmap);
     expect_true(XPixmap_convertFromImage(&tiledPixmap, &tiledSource,
                                          XPixmapImageConversion_NoFormatConversion),
@@ -7467,7 +7471,7 @@ static void test_painter_record_play_contract(void)
     remove("xgui_painter.xpic");
 
     /* 用软件光栅后端回放（先设置与录制时一致的画笔） */
-    memset(&target, 0, sizeof(target));
+    XMemset(&target, 0, sizeof(target));
     XImage_init_ex(&target, 10, 10, XImageFormat_ARGB32);
     XPainter_deinit(&painter); /* 上一轮录制已 end，重复 init 前先释放默认字体状态 */
     XPainter_init(&painter, NULL);
@@ -7513,7 +7517,7 @@ static void test_painter_picture_pen_state_record(void)
     XPainter replay;
     XImage target;
 
-    memset(&picture, 0, sizeof(picture));
+    XMemset(&picture, 0, sizeof(picture));
     XPicture_init(&picture, -1);
     XPainter_init(&record, NULL);
     expect_true(XPainter_begin_picture(&record, &picture),
@@ -7529,7 +7533,7 @@ static void test_painter_picture_pen_state_record(void)
     expect_true(XPicture_isValidStream(&picture),
                 "pen state record stream is valid");
 
-    memset(&target, 0, sizeof(target));
+    XMemset(&target, 0, sizeof(target));
     XImage_init_ex(&target, 8, 4, XImageFormat_ARGB32);
     XImage_fillRect(&target, NULL, 0xff000000u);
     XPainter_init(&replay, NULL);
@@ -7563,7 +7567,7 @@ static void test_painter_picture_font_state_record(void)
     const unsigned char* stream;
     uint32_t streamSize;
 
-    memset(&picture, 0, sizeof(picture));
+    XMemset(&picture, 0, sizeof(picture));
     XPicture_init(&picture, -1);
     XPainter_init(&record, NULL);
     XFont_init_ex(&font, "XFont16x16", 16, XFont_Bold, false);
@@ -7581,7 +7585,7 @@ static void test_painter_picture_font_state_record(void)
                 stream[XPICTURE_HEADER_SIZE] == XPictureOpcode_SetFont,
                 "font state record writes SetFont opcode");
 
-    memset(&target, 0, sizeof(target));
+    XMemset(&target, 0, sizeof(target));
     XImage_init_ex(&target, 2, 2, XImageFormat_ARGB32);
     XPainter_init(&replay, NULL);
     expect_true(XPainter_begin_image(&replay, &target),
@@ -7625,7 +7629,7 @@ static void test_painter_picture_text_record(void)
     int y;
     bool foundText = false;
 
-    memset(&picture, 0, sizeof(picture));
+    XMemset(&picture, 0, sizeof(picture));
     XPicture_init(&picture, -1);
     XPainter_init(&record, NULL);
     XFont_init_ex(&font, "XFont16x16", 16, XFont_Normal, false);
@@ -7654,9 +7658,9 @@ static void test_painter_picture_text_record(void)
                            firstLength] == XPictureOpcode_DrawText;
     expect_true(foundText, "text record uses DrawText opcode after font state");
 
-    memset(&expected, 0, sizeof(expected));
+    XMemset(&expected, 0, sizeof(expected));
     XImage_init_ex(&expected, 32, 24, XImageFormat_ARGB32);
-    memset(&actual, 0, sizeof(actual));
+    XMemset(&actual, 0, sizeof(actual));
     XImage_init_ex(&actual, 32, 24, XImageFormat_ARGB32);
     XImage_fillRect(&expected, NULL, 0xff000000u);
     XImage_fillRect(&actual, NULL, 0xff000000u);
@@ -7700,7 +7704,7 @@ static void test_painter_picture_point_record(void)
     uint32_t firstLength;
     const uint32_t color = 0xffe02040u;
 
-    memset(&picture, 0, sizeof(picture));
+    XMemset(&picture, 0, sizeof(picture));
     XPicture_init(&picture, -1);
     XPainter_init(&record, NULL);
     expect_true(XPainter_begin_picture(&record, &picture),
@@ -7729,7 +7733,7 @@ static void test_painter_picture_point_record(void)
                        firstLength] == XPictureOpcode_DrawPoint,
                 "point record uses DrawPoint opcode after pen state");
 
-    memset(&target, 0, sizeof(target));
+    XMemset(&target, 0, sizeof(target));
     XImage_init_ex(&target, 3, 3, XImageFormat_ARGB32);
     XPainter_init(&replay, NULL);
     expect_true(XPainter_begin_image(&replay, &target),
@@ -7758,15 +7762,15 @@ static void test_painter_picture_pixmap_record(void)
     XRect targetRect = { 1, 0, 2, 2 };
     XRect sourceRect = { 1, 0, 1, 2 };
 
-    memset(&picture, 0, sizeof(picture));
+    XMemset(&picture, 0, sizeof(picture));
     XPicture_init(&picture, -1);
-    memset(&source, 0, sizeof(source));
+    XMemset(&source, 0, sizeof(source));
     XImage_init_ex(&source, 2, 2, XImageFormat_ARGB32);
     XImage_setPixel(&source, 0, 0, 0xff102030u);
     XImage_setPixel(&source, 1, 0, 0xffa0b0c0u);
     XImage_setPixel(&source, 0, 1, 0xff203040u);
     XImage_setPixel(&source, 1, 1, 0xffb0c0d0u);
-    memset(&pixmap, 0, sizeof(pixmap));
+    XMemset(&pixmap, 0, sizeof(pixmap));
     XPixmap_init(&pixmap);
     expect_true(XPixmap_convertFromImage(&pixmap, &source,
                                          XPixmapImageConversion_NoFormatConversion),
@@ -7781,7 +7785,7 @@ static void test_painter_picture_pixmap_record(void)
     expect_true(XPicture_isValidStream(&picture),
                 "pixmap record stream is valid");
 
-    memset(&target, 0, sizeof(target));
+    XMemset(&target, 0, sizeof(target));
     XImage_init_ex(&target, 5, 3, XImageFormat_ARGB32);
     XImage_fillRect(&target, NULL, 0xff000000u);
     XPainter_init(&replay, NULL);
@@ -7817,7 +7821,7 @@ static void test_painter_picture_opacity_composition_record(void)
     XImage target;
     XRect rect = { 1, 1, 3, 3 };
 
-    memset(&picture, 0, sizeof(picture));
+    XMemset(&picture, 0, sizeof(picture));
     XPicture_init(&picture, -1);
     XPainter_init(&record, NULL);
     expect_true(XPainter_begin_picture(&record, &picture),
@@ -7831,7 +7835,7 @@ static void test_painter_picture_opacity_composition_record(void)
     expect_true(XPicture_isValidStream(&picture),
                 "opacity/composition record stream is valid");
 
-    memset(&target, 0, sizeof(target));
+    XMemset(&target, 0, sizeof(target));
     XImage_init_ex(&target, 6, 6, XImageFormat_ARGB32);
     XImage_fillRect(&target, NULL, 0xffffffffu);
     XPainter_init(&replay, NULL);
@@ -7867,7 +7871,7 @@ static void test_painter_picture_background_record(void)
     XPainter replay;
     XImage target;
 
-    memset(&picture, 0, sizeof(picture));
+    XMemset(&picture, 0, sizeof(picture));
     XPicture_init(&picture, -1);
     XPainter_init(&record, NULL);
     expect_true(XPainter_begin_picture(&record, &picture),
@@ -7880,7 +7884,7 @@ static void test_painter_picture_background_record(void)
     expect_true(XPicture_isValidStream(&picture),
                 "background record stream is valid");
 
-    memset(&target, 0, sizeof(target));
+    XMemset(&target, 0, sizeof(target));
     XImage_init_ex(&target, 1, 1, XImageFormat_ARGB32);
     XPainter_init(&replay, NULL);
     expect_true(XPainter_begin_image(&replay, &target),
@@ -7912,7 +7916,7 @@ static void test_painter_picture_render_hints_record(void)
     XImage target;
     XPainterRenderHints expected;
 
-    memset(&picture, 0, sizeof(picture));
+    XMemset(&picture, 0, sizeof(picture));
     XPicture_init(&picture, -1);
     XPainter_init(&record, NULL);
     expect_true(XPainter_begin_picture(&record, &picture),
@@ -7936,7 +7940,7 @@ static void test_painter_picture_render_hints_record(void)
                     4u * (XPICTURE_RECORD_HEADER_SIZE + 4u),
                 "render-hints repeated setter is retained in stream");
 
-    memset(&target, 0, sizeof(target));
+    XMemset(&target, 0, sizeof(target));
     XImage_init_ex(&target, 1, 1, XImageFormat_ARGB32);
     XPainter_init(&replay, NULL);
     expect_true(XPainter_begin_image(&replay, &target),
@@ -7970,7 +7974,7 @@ static void test_painter_picture_brush_origin_record(void)
     XImage target;
     XPoint origin;
 
-    memset(&picture, 0, sizeof(picture));
+    XMemset(&picture, 0, sizeof(picture));
     XPicture_init(&picture, -1);
     XPainter_init(&record, NULL);
     expect_true(XPainter_begin_picture(&record, &picture),
@@ -7986,7 +7990,7 @@ static void test_painter_picture_brush_origin_record(void)
                     2u * (XPICTURE_RECORD_HEADER_SIZE + 8u),
                 "brush-origin repeated setter is retained in stream");
 
-    memset(&target, 0, sizeof(target));
+    XMemset(&target, 0, sizeof(target));
     XImage_init_ex(&target, 1, 1, XImageFormat_ARGB32);
     XPainter_init(&replay, NULL);
     expect_true(XPainter_begin_image(&replay, &target),
@@ -8018,7 +8022,7 @@ static void test_painter_picture_brush_record(void)
     XPainterGradient gradient;
     XPainterBrush brush;
 
-    memset(&picture, 0, sizeof(picture));
+    XMemset(&picture, 0, sizeof(picture));
     XPicture_init(&picture, -1);
     XPainter_init(&record, NULL);
     expect_true(XPainter_begin_picture(&record, &picture),
@@ -8033,7 +8037,7 @@ static void test_painter_picture_brush_record(void)
                     2u * (XPICTURE_RECORD_HEADER_SIZE + 8u),
                 "brush setters produce fixed-size records");
 
-    memset(&target, 0, sizeof(target));
+    XMemset(&target, 0, sizeof(target));
     XImage_init_ex(&target, 1, 1, XImageFormat_ARGB32);
     XPainter_init(&replay, NULL);
     expect_true(XPainter_begin_image(&replay, &target),
@@ -8054,7 +8058,7 @@ static void test_painter_picture_brush_record(void)
 
     /* 渐变画刷使用独立便携 opcode 保存类型、几何参数和停止点；回放后
        应恢复完整的 XPainterGradient 子集，而不是退化成纯色。 */
-    memset(&gradientPicture, 0, sizeof(gradientPicture));
+    XMemset(&gradientPicture, 0, sizeof(gradientPicture));
     XPicture_init(&gradientPicture, -1);
     XPainter_init(&record, NULL);
     expect_true(XPainter_begin_picture(&record, &gradientPicture),
@@ -8093,7 +8097,7 @@ static void test_painter_picture_brush_record(void)
 
     /* 从渐变切回纯色仍使用固定长度基础画刷命令；验证回放会清除目标
        画刷中原有的渐变载荷。 */
-    memset(&resetPicture, 0, sizeof(resetPicture));
+    XMemset(&resetPicture, 0, sizeof(resetPicture));
     XPicture_init(&resetPicture, -1);
     XPainter_init(&record, NULL);
     expect_true(XPainter_begin_picture(&record, &resetPicture),
@@ -8142,7 +8146,7 @@ static void test_painter_picture_transform_record(void)
     XImageTransform matrix = { 1.0f, 0.0f, 0.0f, 1.0f,
                                2.0f, 0.0f, 0.0f, 0.0f, 1.0f };
 
-    memset(&picture, 0, sizeof(picture));
+    XMemset(&picture, 0, sizeof(picture));
     XPicture_init(&picture, -1);
     XPainter_init(&record, NULL);
     expect_true(XPainter_begin_picture(&record, &picture),
@@ -8160,7 +8164,7 @@ static void test_painter_picture_transform_record(void)
     expect_true(XPicture_isValidStream(&picture),
                 "transform record stream is valid");
 
-    memset(&target, 0, sizeof(target));
+    XMemset(&target, 0, sizeof(target));
     XImage_init_ex(&target, 5, 2, XImageFormat_ARGB32);
     XImage_fillRect(&target, NULL, 0xff000000u);
     XPainter_init(&replay, NULL);
@@ -8198,7 +8202,7 @@ static void test_painter_picture_view_transform_record(void)
     XRect viewport = { 3, 3, 4, 4 };
     XRect result;
 
-    memset(&picture, 0, sizeof(picture));
+    XMemset(&picture, 0, sizeof(picture));
     XPicture_init(&picture, -1);
     XPainter_init(&record, NULL);
     expect_true(XPainter_begin_picture(&record, &picture),
@@ -8222,7 +8226,7 @@ static void test_painter_picture_view_transform_record(void)
                     (XPICTURE_RECORD_HEADER_SIZE + 4u),
                 "view transform setters use fixed portable records");
 
-    memset(&target, 0, sizeof(target));
+    XMemset(&target, 0, sizeof(target));
     XImage_init_ex(&target, 8, 8, XImageFormat_ARGB32);
     XImage_fillRect(&target, NULL, 0xff000000u);
     XPainter_init(&replay, NULL);
@@ -8265,7 +8269,7 @@ static void test_painter_picture_clip_record(void)
     XRect corner = { 0, 0, 1, 1 };
     XRect clipOut;
 
-    memset(&picture, 0, sizeof(picture));
+    XMemset(&picture, 0, sizeof(picture));
     XPicture_init(&picture, -1);
     XPainter_init(&record, NULL);
     expect_true(XPainter_begin_picture(&record, &picture),
@@ -8282,7 +8286,7 @@ static void test_painter_picture_clip_record(void)
                 XPicture_size(&picture) > XPICTURE_HEADER_SIZE,
                 "clip record produces a valid stream");
 
-    memset(&target, 0, sizeof(target));
+    XMemset(&target, 0, sizeof(target));
     XImage_init_ex(&target, 8, 8, XImageFormat_ARGB32);
     XImage_fillRect(&target, NULL, 0xff000000u);
     XPainter_init(&replay, NULL);
@@ -8321,7 +8325,7 @@ static void test_painter_picture_clip_region_record(void)
     XRect second = { 5, 1, 2, 2 };
     XRect all = { 0, 0, 8, 4 };
 
-    memset(&picture, 0, sizeof(picture));
+    XMemset(&picture, 0, sizeof(picture));
     XPicture_init(&picture, -1);
     XRegion_init(&region);
     XRegion_addRect(&region, &first);
@@ -8337,7 +8341,7 @@ static void test_painter_picture_clip_region_record(void)
     expect_true(XPicture_isValidStream(&picture),
                 "clip-region record produces a valid stream");
 
-    memset(&target, 0, sizeof(target));
+    XMemset(&target, 0, sizeof(target));
     XImage_init_ex(&target, 8, 4, XImageFormat_ARGB32);
     XImage_fillRect(&target, NULL, 0xff000000u);
     XPainter_init(&replay, NULL);
@@ -8371,25 +8375,25 @@ static void test_icon_matching(void)
     XIcon fallbackIcon;
     XIcon sizeIcon;
 
-    memset(&normal, 0, sizeof(normal));
+    XMemset(&normal, 0, sizeof(normal));
     XPixmap_init_ex(&normal, 16, 16);
-    memset(&normalLarge, 0, sizeof(normalLarge));
+    XMemset(&normalLarge, 0, sizeof(normalLarge));
     XPixmap_init_ex(&normalLarge, 32, 32);
-    memset(&active, 0, sizeof(active));
+    XMemset(&active, 0, sizeof(active));
     XPixmap_init_ex(&active, 20, 20);
-    memset(&normalReplacement, 0, sizeof(normalReplacement));
+    XMemset(&normalReplacement, 0, sizeof(normalReplacement));
     XPixmap_init_ex(&normalReplacement, 16, 16);
     XPixmap_fill(&normalReplacement, 0xff12ab34u);
-    memset(&fallbackIcon, 0, sizeof(fallbackIcon));
+    XMemset(&fallbackIcon, 0, sizeof(fallbackIcon));
     XIcon_init_pixmap(&fallbackIcon, &normal);
     XIcon_addPixmap(&fallbackIcon, &normalReplacement,
                     XIconMode_Normal, XIconState_Off);
-    memset(&out, 0, sizeof(out));
+    XMemset(&out, 0, sizeof(out));
     XPixmap_init(&out);
     XIcon_pixmap(&fallbackIcon, 16, 16, XIconMode_Normal, XIconState_Off, &out);
     {
         XImage replacementImage;
-        memset(&replacementImage, 0, sizeof(replacementImage));
+        XMemset(&replacementImage, 0, sizeof(replacementImage));
         XImage_init(&replacementImage);
         XPixmap_toImage(&out, &replacementImage);
         expect_true(XPixmap_width(&out) == 16 && XPixmap_height(&out) == 16 &&
@@ -8410,7 +8414,7 @@ static void test_icon_matching(void)
 
     /* Within one mode/state, Qt chooses the smallest source not below the
      * request and scales it to the requested size. */
-    memset(&sizeIcon, 0, sizeof(sizeIcon));
+    XMemset(&sizeIcon, 0, sizeof(sizeIcon));
     XIcon_init_pixmap(&sizeIcon, &normal);
     XIcon_addPixmap(&sizeIcon, &normalLarge, XIconMode_Normal, XIconState_Off);
     XPixmap_init(&out);
@@ -8442,11 +8446,11 @@ static void test_icon_device_pixel_ratio(void)
     XSize* size;
     uint32_t selectedPixel;
 
-    memset(&normal, 0, sizeof(normal));
+    XMemset(&normal, 0, sizeof(normal));
     XPixmap_init_ex(&normal, 32, 32);
-    memset(&icon, 0, sizeof(icon));
+    XMemset(&icon, 0, sizeof(icon));
     XIcon_init_pixmap(&icon, &normal);
-    memset(&out, 0, sizeof(out));
+    XMemset(&out, 0, sizeof(out));
     XPixmap_init(&out);
     XIcon_pixmapRatio(&icon, 32, 32, 2.0f,
                       XIconMode_Normal, XIconState_Off, &out);
@@ -8456,10 +8460,10 @@ static void test_icon_device_pixel_ratio(void)
     XClassDeinit(&out);
     XClassDeinit(&icon);
 
-    memset(&highResolution, 0, sizeof(highResolution));
+    XMemset(&highResolution, 0, sizeof(highResolution));
     XPixmap_init_ex(&highResolution, 64, 64);
     XPixmap_setDevicePixelRatio(&highResolution, 2.0f);
-    memset(&highIcon, 0, sizeof(highIcon));
+    XMemset(&highIcon, 0, sizeof(highIcon));
     XIcon_init_pixmap(&highIcon, &highResolution);
     XPixmap_init(&out);
     XIcon_pixmapRatio(&highIcon, 32, 32, 2.0f,
@@ -8481,15 +8485,15 @@ static void test_icon_device_pixel_ratio(void)
 
     /* 同一 DPR 的候选按物理面积比较。请求 10x10@2x 时，16x16 逻辑
      * 资源已经足够，Qt 不应因为把请求面积乘过 DPR 而误选 32x32。 */
-    memset(&smallHighResolution, 0, sizeof(smallHighResolution));
+    XMemset(&smallHighResolution, 0, sizeof(smallHighResolution));
     XPixmap_init_ex(&smallHighResolution, 32, 32);
     XPixmap_setDevicePixelRatio(&smallHighResolution, 2.0f);
     XPixmap_fill(&smallHighResolution, 0xffff0000u);
-    memset(&largeHighResolution, 0, sizeof(largeHighResolution));
+    XMemset(&largeHighResolution, 0, sizeof(largeHighResolution));
     XPixmap_init_ex(&largeHighResolution, 64, 64);
     XPixmap_setDevicePixelRatio(&largeHighResolution, 2.0f);
     XPixmap_fill(&largeHighResolution, 0xff0000ffu);
-    memset(&mixedIcon, 0, sizeof(mixedIcon));
+    XMemset(&mixedIcon, 0, sizeof(mixedIcon));
     XIcon_init(&mixedIcon);
     XIcon_addPixmap(&mixedIcon, &smallHighResolution,
                     XIconMode_Normal, XIconState_Off);
@@ -8498,7 +8502,7 @@ static void test_icon_device_pixel_ratio(void)
     XPixmap_init(&out);
     XIcon_pixmapRatio(&mixedIcon, 10, 10, 2.0f,
                       XIconMode_Normal, XIconState_Off, &out);
-    memset(&selectedImage, 0, sizeof(selectedImage));
+    XMemset(&selectedImage, 0, sizeof(selectedImage));
     XImage_init(&selectedImage);
     XPixmap_toImage(&out, &selectedImage);
     selectedPixel = XImage_pixel(&selectedImage, 0, 0);
@@ -8608,21 +8612,21 @@ static void test_icon_style_helper(void)
     uint32_t selectedPixel;
     bool alphaPreserved;
 
-    memset(&source, 0, sizeof(source));
+    XMemset(&source, 0, sizeof(source));
     XPixmap_init_ex(&source, 16, 16);
-    memset(&baseImage, 0, sizeof(baseImage));
+    XMemset(&baseImage, 0, sizeof(baseImage));
     XImage_init_ex(&baseImage, 16, 16, XImageFormat_ARGB32);
     XImage_fill(&baseImage, 0xff336699u);
     XPixmap_fromImage(&baseImage, 0, &source);
 
-    memset(&icon, 0, sizeof(icon));
+    XMemset(&icon, 0, sizeof(icon));
     XIcon_init_pixmap(&icon, &source);
 
-    memset(&disabled, 0, sizeof(disabled));
+    XMemset(&disabled, 0, sizeof(disabled));
     XPixmap_init(&disabled);
     XIcon_pixmap(&icon, 16, 16, XIconMode_Disabled, XIconState_Off, &disabled);
     expect_true(!XPixmap_isNull(&disabled), "disabled icon style produces non-null pixmap");
-    memset(&disabledImage, 0, sizeof(disabledImage));
+    XMemset(&disabledImage, 0, sizeof(disabledImage));
     XImage_init(&disabledImage);
     XPixmap_toImage(&disabled, &disabledImage);
     disabledPixel = XImage_pixel(&disabledImage, 0, 0);
@@ -8630,11 +8634,11 @@ static void test_icon_style_helper(void)
     expect_true(alphaPreserved && disabledPixel != 0xff336699u,
                 "disabled icon style keeps opaque alpha and recolorizes pixels");
 
-    memset(&selected, 0, sizeof(selected));
+    XMemset(&selected, 0, sizeof(selected));
     XPixmap_init(&selected);
     XIcon_pixmap(&icon, 16, 16, XIconMode_Selected, XIconState_Off, &selected);
     expect_true(!XPixmap_isNull(&selected), "selected icon style produces non-null pixmap");
-    memset(&selectedImage, 0, sizeof(selectedImage));
+    XMemset(&selectedImage, 0, sizeof(selectedImage));
     XImage_init(&selectedImage);
     XPixmap_toImage(&selected, &selectedImage);
     selectedPixel = XImage_pixel(&selectedImage, 0, 0);
@@ -8681,18 +8685,18 @@ static void test_icon_scaled_pixmap_cache(void)
      * 旧 m_data，未清零时 XPixmap_init 的 vtable 探测误判"已初始化"，
      * 对陈旧 m_data 做 unref 即堆损坏/AV（本机 Release 间歇崩溃根因
      * 之一，与 test_toolbutton_contract 的 memset 约定对齐）。 */
-    memset(&source, 0, sizeof(source));
-    memset(&first, 0, sizeof(first));
-    memset(&second, 0, sizeof(second));
-    memset(&afterClear, 0, sizeof(afterClear));
-    memset(&icon, 0, sizeof(icon));
+    XMemset(&source, 0, sizeof(source));
+    XMemset(&first, 0, sizeof(first));
+    XMemset(&second, 0, sizeof(second));
+    XMemset(&afterClear, 0, sizeof(afterClear));
+    XMemset(&icon, 0, sizeof(icon));
 
-    memset(&source, 0, sizeof(source));
+    XMemset(&source, 0, sizeof(source));
     XPixmap_init_ex(&source, 32, 32);
-    memset(&icon, 0, sizeof(icon));
+    XMemset(&icon, 0, sizeof(icon));
     XIcon_init_pixmap(&icon, &source);
 
-    memset(&first, 0, sizeof(first));
+    XMemset(&first, 0, sizeof(first));
     XPixmap_init(&first);
     XIcon_pixmapRatio(&icon, 20, 20, 1.0f,
                       XIconMode_Normal, XIconState_Off, &first);
@@ -8701,7 +8705,7 @@ static void test_icon_scaled_pixmap_cache(void)
                 XPixmap_height(&first) == 20,
                 "icon scaled pixmap first generation produces a 20x20 pixmap");
 
-    memset(&second, 0, sizeof(second));
+    XMemset(&second, 0, sizeof(second));
     XPixmap_init(&second);
     XIcon_pixmapRatio(&icon, 20, 20, 1.0f,
                       XIconMode_Normal, XIconState_Off, &second);
@@ -8712,7 +8716,7 @@ static void test_icon_scaled_pixmap_cache(void)
 
     XPixmapCache_clear();
 
-    memset(&afterClear, 0, sizeof(afterClear));
+    XMemset(&afterClear, 0, sizeof(afterClear));
     XPixmap_init(&afterClear);
     XIcon_pixmapRatio(&icon, 20, 20, 1.0f,
                       XIconMode_Normal, XIconState_Off, &afterClear);
@@ -8748,9 +8752,9 @@ static void test_icon_theme_engine_contract(void)
     expect_true(!XIcon_hasThemeIcon_2(NULL),
                 "hasThemeIcon rejects a NULL name pointer");
 
-    memset(&fallbackPixmap, 0, sizeof(fallbackPixmap));
+    XMemset(&fallbackPixmap, 0, sizeof(fallbackPixmap));
     XPixmap_init_ex(&fallbackPixmap, 4, 4);
-    memset(&fallbackIcon, 0, sizeof(fallbackIcon));
+    XMemset(&fallbackIcon, 0, sizeof(fallbackIcon));
     XIcon_init_pixmap(&fallbackIcon, &fallbackPixmap);
 
     XIcon_fromTheme_2("__xinyuec_no_such_theme_icon__", &fallbackIcon, &icon);
@@ -8917,7 +8921,7 @@ static void test_icon_engine_hook_contract(void)
     XClassDeinit(&pixmap);
     XClassDeinit((XClass*)&sizes);
 
-    memset(&icon, 0, sizeof(icon));
+    XMemset(&icon, 0, sizeof(icon));
     XIcon_init_engine(&icon, engine);
     {
         XSize actual;
@@ -8937,7 +8941,7 @@ static void test_icon_engine_hook_contract(void)
     XIconEngine_virtualHook_base(engine, XIconEngine_IsNullHook, &isNull);
     expect_true(!isNull, "icon engine IsNullHook false value remains false");
 
-    memset(&pixmap, 0, sizeof(pixmap));
+    XMemset(&pixmap, 0, sizeof(pixmap));
     XPixmap_init(&pixmap);
     argument.size.width = 0;
     argument.size.height = 16;
@@ -8987,13 +8991,13 @@ static void test_icon_paint_visual_alignment(void)
     uint32_t background = 0xff000000u;
     uint32_t pixelColor = 0xff336699u;
 
-    memset(&source, 0, sizeof(source));
+    XMemset(&source, 0, sizeof(source));
     XPixmap_init_ex(&source, 4, 2);
     XPixmap_fill(&source, pixelColor);
-    memset(&icon, 0, sizeof(icon));
+    XMemset(&icon, 0, sizeof(icon));
     XIcon_init_pixmap(&icon, &source);
 
-    memset(&target, 0, sizeof(target));
+    XMemset(&target, 0, sizeof(target));
     XImage_init_ex(&target, 20, 10, XImageFormat_ARGB32);
     XImage_fill(&target, background);
     XPainter_init(&painter, NULL);
@@ -9026,10 +9030,10 @@ static void test_icon_paint_visual_alignment(void)
         XPixmap oddSource;
         XIcon oddIcon;
         XImage_fill(&target, background);
-        memset(&oddSource, 0, sizeof(oddSource));
+        XMemset(&oddSource, 0, sizeof(oddSource));
         XPixmap_init_ex(&oddSource, 3, 3);
         XPixmap_fill(&oddSource, pixelColor);
-        memset(&oddIcon, 0, sizeof(oddIcon));
+        XMemset(&oddIcon, 0, sizeof(oddIcon));
         XIcon_init_pixmap(&oddIcon, &oddSource);
         expect_true(XPainter_begin_image(&painter, &target),
                     "icon paint odd center begins image");
@@ -9116,13 +9120,13 @@ static void test_icon_add_file_size(void)
     XPixmap loaded;
     XSize* size;
 
-    memset(&image, 0, sizeof(image));
+    XMemset(&image, 0, sizeof(image));
     XImage_init_ex(&image, 3, 2, XImageFormat_ARGB32);
     XImage_fill(&image, 0xff336699u);
     expect_true(XImage_save_2(&image, "xgui_icon_add_file.bmp", "BMP", -1),
                 "writes icon addFile fixture");
 
-    memset(&icon, 0, sizeof(icon));
+    XMemset(&icon, 0, sizeof(icon));
     XIcon_init(&icon);
     XIcon_addFile_2(&icon, "xgui_icon_add_file.bmp", 8, 6,
                   XIconMode_Normal, XIconState_Off);
@@ -9134,7 +9138,7 @@ static void test_icon_add_file_size(void)
     expect_true(size && size->width == 8 && size->height == 6,
                 "icon addFile stores the requested raster size");
 
-    memset(&loaded, 0, sizeof(loaded));
+    XMemset(&loaded, 0, sizeof(loaded));
     XPixmap_init(&loaded);
     XIcon_pixmap(&icon, 16, 16, XIconMode_Normal, XIconState_Off, &loaded);
     expect_true(!XPixmap_isNull(&loaded),
@@ -9149,7 +9153,7 @@ static void test_icon_add_file_size(void)
 
     /* Qt qicon.cpp:447-469 uses QSize::isValid(), so QSize(0,0) is an
        explicit placeholder rather than the all-frames branch. */
-    memset(&zeroSizeIcon, 0, sizeof(zeroSizeIcon));
+    XMemset(&zeroSizeIcon, 0, sizeof(zeroSizeIcon));
     XIcon_init(&zeroSizeIcon);
     XIcon_addFile_2(&zeroSizeIcon, "xgui_icon_add_file.bmp", 0, 0,
                     XIconMode_Normal, XIconState_Off);
@@ -9186,7 +9190,7 @@ static void test_image_device_io(void)
     bool ok;
 
     make_file_name(&file_name);
-    memset(&source, 0, sizeof(source));
+    XMemset(&source, 0, sizeof(source));
     XImage_init_ex(&source, 3, 2, XImageFormat_ARGB32);
     XImage_setPixel(&source, 0, 0, 0xffff0000u);
     XImage_setPixel(&source, 1, 0, 0xff00ff00u);
@@ -9269,7 +9273,7 @@ static void test_image_device_io(void)
     XClassDeinit(&autodetect);
     XImageReader_init_device_2(&reader, (XIODevice*)&file, "BMP");
     expect_true(XImageReader_canRead(&reader), "device reader detects BMP");
-    memset(&loaded, 0, sizeof(loaded));
+    XMemset(&loaded, 0, sizeof(loaded));
     XImage_init(&loaded);
     expect_true(XImageReader_read(&reader, &loaded), "device reader reads BMP");
     expect_true(XImage_width(&loaded) == 3 && XImage_height(&loaded) == 2,
@@ -9357,7 +9361,7 @@ static bool VTestImageHandler_write(XImageIOHandler* self, const XImage* image)
     int y;
     if (g_mockWriterDescriptionCheck) {
         XImageIOHandlerOptionValue value;
-        memset(&value, 0, sizeof(value));
+        XMemset(&value, 0, sizeof(value));
         g_mockWriterDescriptionMatched =
             XImageIOHandler_optionValue(self, XImageIOHandlerOption_Description, &value) &&
             value.string &&
@@ -9465,7 +9469,7 @@ static TestImageHandler* TestImageHandler_create(void)
     TestImageHandler* self = (TestImageHandler*)XMemory_malloc(
         sizeof(TestImageHandler), XCLASS_DEFAULT_MEMORY_TYPE);
     if (!self) return NULL;
-    memset(self, 0, sizeof(TestImageHandler));
+    XMemset(self, 0, sizeof(TestImageHandler));
     XImageIOHandler_init(&self->m_base);
     XString_init(&self->m_description);
     XString_assign_utf8(&self->m_description,
@@ -9582,7 +9586,7 @@ static TestImagePlugin* TestImagePlugin_create(void)
     TestImagePlugin* self = (TestImagePlugin*)XMemory_malloc(
         sizeof(TestImagePlugin), XCLASS_DEFAULT_MEMORY_TYPE);
     if (!self) return NULL;
-    memset(self, 0, sizeof(TestImagePlugin));
+    XMemset(self, 0, sizeof(TestImagePlugin));
     XImageIOPlugin_init(&self->m_base);
     self->m_keys = XStringList_create();
     self->m_filters = XStringList_create();
@@ -9717,7 +9721,7 @@ static void test_image_handler_registry(void)
                     "const image handler format setter updates mutable state");
         if (constFormat) XClassDelete((XClass*)constFormat);
     }
-    memset(&baseOption, 0, sizeof(baseOption));
+    XMemset(&baseOption, 0, sizeof(baseOption));
     baseOption.integer = 75;
     XImageIOHandler_setOption_base(&baseHandler,
                                    XImageIOHandlerOption_Quality,
@@ -9734,7 +9738,7 @@ static void test_image_handler_registry(void)
     /* 对齐 Qt qimageiohandler.cpp:532-557：空尺寸和非法格式必须在
        分配前拒绝，失败不能覆盖调用方已有图像；同尺寸同格式则复用
        原缓冲区并只执行 detach。 */
-    memset(&allocationImage, 0, sizeof(allocationImage));
+    XMemset(&allocationImage, 0, sizeof(allocationImage));
     XImage_init(&allocationImage);
     expect_true(!XImageIOHandler_allocateImage(
                     &emptyAllocationSize, XImageFormat_ARGB32,
@@ -9779,7 +9783,7 @@ static void test_image_handler_registry(void)
                                     XByteArray_data(limitedBytes),
                                     XByteArray_size_base((const XContainer*)limitedBytes),
                                     true);
-        memset(&limitedImage, 0, sizeof(limitedImage));
+        XMemset(&limitedImage, 0, sizeof(limitedImage));
         XImage_init(&limitedImage);
         if (limitedPathString)
             limitedFile = XFile_create_2(limitedPathString);
@@ -10097,7 +10101,7 @@ static void test_image_reader_decide_format_state(void)
         XImage strictUnknownImage;
         XSize strictNoFormatSize;
         XString* strictNoFormatFile;
-        memset(&strictNoFormatFixture, 0, sizeof(strictNoFormatFixture));
+        XMemset(&strictNoFormatFixture, 0, sizeof(strictNoFormatFixture));
         XImage_init_ex(&strictNoFormatFixture, 1, 1, XImageFormat_ARGB32);
         XImage_setPixel(&strictNoFormatFixture, 0, 0, 0xff223344u);
         expect_true(XImage_save_2(&strictNoFormatFixture,
@@ -10123,7 +10127,7 @@ static void test_image_reader_decide_format_state(void)
             XImageReader_setFormat_2(&strictEmptyFormatReader, "");
             XImageReader_setAutoDetectImageFormat(&strictEmptyFormatReader, false);
             XImageReader_setDecideFormatFromContent(&strictEmptyFormatReader, true);
-            memset(&strictEmptyFormatImage, 0, sizeof(strictEmptyFormatImage));
+            XMemset(&strictEmptyFormatImage, 0, sizeof(strictEmptyFormatImage));
             XImage_init(&strictEmptyFormatImage);
             expect_true(!XImageReader_canRead(&strictEmptyFormatReader) &&
                         XImageReader_error(&strictEmptyFormatReader) ==
@@ -10138,7 +10142,7 @@ static void test_image_reader_decide_format_state(void)
         XImageReader_init_file_2(&strictUnknownReader,
                                  "xgui_reader_strict_no_format.bmp", "unknown");
         XImageReader_setAutoDetectImageFormat(&strictUnknownReader, false);
-        memset(&strictUnknownImage, 0, sizeof(strictUnknownImage));
+        XMemset(&strictUnknownImage, 0, sizeof(strictUnknownImage));
         XImage_init(&strictUnknownImage);
         expect_true(!XImageReader_canRead(&strictUnknownReader) &&
                     XImageReader_error(&strictUnknownReader) ==
@@ -10186,7 +10190,7 @@ static void test_image_reader_decide_format_state(void)
         XImage croppedUnknownFixture;
         XString* croppedUnknownName = XString_create_utf8(
             "xgui_reader_cropped_unknown.bmp");
-        memset(&croppedUnknownFixture, 0, sizeof(croppedUnknownFixture));
+        XMemset(&croppedUnknownFixture, 0, sizeof(croppedUnknownFixture));
         XImage_init_ex(&croppedUnknownFixture, 1, 1, XImageFormat_ARGB32);
         XImage_setPixel(&croppedUnknownFixture, 0, 0, 0xff102030u);
         expect_true(XImage_save_2(&croppedUnknownFixture,
@@ -10226,7 +10230,7 @@ static void test_image_reader_decide_format_state(void)
             XImageReader_setAutoDetectImageFormat(&mismatchReader, false);
             expect_true(!XImageReader_canRead(&mismatchReader),
                         "cropped reader rejects an explicit format mismatching the device signature");
-            memset(&mismatchImage, 0, sizeof(mismatchImage));
+            XMemset(&mismatchImage, 0, sizeof(mismatchImage));
             XImage_init(&mismatchImage);
             expect_true(!XImageReader_read(&mismatchReader, &mismatchImage),
                         "cropped reader does not decode a mismatched explicit format");
@@ -10295,14 +10299,14 @@ static void test_image_reader_decide_format_state(void)
 
     /* 自动探测开启且无显式格式时，Qt 先尝试文件后缀插件，再允许内置
        处理器按内容读取；该路径不能因 format 为空而提前报错。 */
-    memset(&autoFixture, 0, sizeof(autoFixture));
+    XMemset(&autoFixture, 0, sizeof(autoFixture));
     XImage_init_ex(&autoFixture, 1, 1, XImageFormat_ARGB32);
     XImage_setPixel(&autoFixture, 0, 0, 0xff0a1b2cu);
     expect_true(XImage_save_2(&autoFixture,
                               "xgui_reader_autodetect.bmp", NULL, -1),
                 "writes fixture for automatic format detection");
     XImageReader_init_file_2(&autoReader, "xgui_reader_autodetect.bmp", NULL);
-    memset(&autoImage, 0, sizeof(autoImage));
+    XMemset(&autoImage, 0, sizeof(autoImage));
     XImage_init(&autoImage);
 #if XIMAGEIOPLUGIN_ON
     expect_true(XImageReader_imageFormatValue(&autoReader) == XImageFormat_ARGB32,
@@ -10343,7 +10347,7 @@ static void test_image_reader_decide_format_state(void)
                              "unsupported-format");
     XImageReader_setAutoDetectImageFormat(&contentReader, false);
     XImageReader_setDecideFormatFromContent(&contentReader, true);
-    memset(&contentImage, 0, sizeof(contentImage));
+    XMemset(&contentImage, 0, sizeof(contentImage));
     XImage_init(&contentImage);
     expect_true(XImageReader_read(&contentReader, &contentImage) &&
                 XImage_width(&contentImage) == 1 &&
@@ -10365,7 +10369,7 @@ static void test_image_reader_decide_format_state(void)
                 "writes fixture for @2x device pixel ratio detection");
     XImageReader_init_file_2(&dprReader,
                              "xgui_reader_autodetect@2x.bmp", NULL);
-    memset(&dprImage, 0, sizeof(dprImage));
+    XMemset(&dprImage, 0, sizeof(dprImage));
     XImage_init(&dprImage);
     expect_true(XImageReader_read(&dprReader, &dprImage) &&
                 XImage_devicePixelRatio(&dprImage) == 2.0f,
@@ -10383,7 +10387,7 @@ static void test_image_reader_decide_format_state(void)
 #if XIMAGECODEC_ON && XIMAGECODEC_PNG_ON
     XImageReader_init_file_2(&wrongSuffixReader,
                              "xgui_reader_wrong_suffix.bmp", NULL);
-    memset(&wrongSuffixImage, 0, sizeof(wrongSuffixImage));
+    XMemset(&wrongSuffixImage, 0, sizeof(wrongSuffixImage));
     XImage_init(&wrongSuffixImage);
     expect_true(XImage_save_2(&autoFixture,
                               "xgui_reader_wrong_suffix.bmp", "png", -1),
@@ -10409,7 +10413,7 @@ static void test_image_reader_decide_format_state(void)
                 "writes fixture for default extension probing");
     XImageReader_init_file_2(&extensionReader,
                              "xgui_reader_default_extension", "bmp");
-    memset(&extensionImage, 0, sizeof(extensionImage));
+    XMemset(&extensionImage, 0, sizeof(extensionImage));
     XImage_init(&extensionImage);
     expect_true(XImageReader_read(&extensionReader, &extensionImage) &&
                 XImage_width(&extensionImage) == 1 &&
@@ -10424,7 +10428,7 @@ static void test_image_reader_decide_format_state(void)
     XClassDeinit(&extensionReader);
     XImageReader_init_file_2(&extensionAutoReader,
                              "xgui_reader_default_extension", NULL);
-    memset(&extensionAutoImage, 0, sizeof(extensionAutoImage));
+    XMemset(&extensionAutoImage, 0, sizeof(extensionAutoImage));
     XImage_init(&extensionAutoImage);
     expect_true(XImageReader_read(&extensionAutoReader, &extensionAutoImage) &&
                 XImage_width(&extensionAutoImage) == 1 &&
@@ -10479,7 +10483,7 @@ static void test_image_reader_decide_format_state(void)
     XImageReader_init_file_2(&strictReader,
                              "xgui_reader_no_auto_missing.bmp", NULL);
     XImageReader_setAutoDetectImageFormat(&strictReader, false);
-    memset(&strictImage, 0, sizeof(strictImage));
+    XMemset(&strictImage, 0, sizeof(strictImage));
     XImage_init(&strictImage);
     expect_true(!XImageReader_canRead(&strictReader) &&
                 XImageReader_error(&strictReader) ==
@@ -10739,7 +10743,7 @@ static void test_image_plugin_registry_integration(void)
     if (formats) XClassDelete((XClass*)formats);
     if (mimes) XClassDelete((XClass*)mimes);
 
-    memset(&source, 0, sizeof(source));
+    XMemset(&source, 0, sizeof(source));
     XImage_init_ex(&source, 2, 2, XImageFormat_ARGB32);
     XImage_setPixel(&source, 0, 0, 0xff112233u);
     XImage_setPixel(&source, 1, 0, 0xff445566u);
@@ -10823,7 +10827,7 @@ static void test_image_plugin_registry_integration(void)
     g_mockGamma = 0.0f;
     XClassDeinit((XClass*)&g_mockExpectedWriterDescription);
 
-    memset(&loaded, 0, sizeof(loaded));
+    XMemset(&loaded, 0, sizeof(loaded));
     XImage_init(&loaded);
     g_mockSupportsAnimation = true;
     g_mockSupportsTransformation = true;
@@ -10903,7 +10907,7 @@ static void test_image_plugin_registry_integration(void)
         XImageReader scaledReader;
         XImage scaledLoaded;
         XSize partialScaled;
-        memset(&scaledLoaded, 0, sizeof(scaledLoaded));
+        XMemset(&scaledLoaded, 0, sizeof(scaledLoaded));
         XImage_init(&scaledLoaded);
         XImageReader_init_file_2(&scaledReader, fileName, "mock");
         partialScaled.width = 1;
@@ -10997,7 +11001,7 @@ static void test_image_plugin_registry_integration(void)
         g_mockImageWidth = 1;
         g_mockImageHeight = 1;
         g_mockImagePixels[0] = 0xffa1b2c3u;
-        memset(&overrideLoaded, 0, sizeof(overrideLoaded));
+        XMemset(&overrideLoaded, 0, sizeof(overrideLoaded));
         XImage_init(&overrideLoaded);
         XImageReader_init_file_2(&overrideReader, "xgui_override.bmp", "bmp");
         expect_true(overrideAdded && XImageReader_read(&overrideReader, &overrideLoaded) &&
@@ -11037,7 +11041,7 @@ static void test_image_plugin_registry_integration(void)
             suffixAdded = XImagePluginRegistry_addPlugin(
                 (XImageIOPlugin*)suffixPlugin);
         }
-        memset(&fallbackSource, 0, sizeof(fallbackSource));
+        XMemset(&fallbackSource, 0, sizeof(fallbackSource));
         XImage_init_ex(&fallbackSource, 1, 1, XImageFormat_ARGB32);
         XImage_setPixel(&fallbackSource, 0, 0, 0xff13579bu);
         expect_true(XImage_save_2(&fallbackSource, suffixFile, "bmp", -1),
@@ -11048,7 +11052,7 @@ static void test_image_plugin_registry_integration(void)
         g_mockSuffixOnlyCapabilities = true;
         g_mockRejectSuffixCanRead = true;
         g_mockPluginSetsFormat = true;
-        memset(&fallbackLoaded, 0, sizeof(fallbackLoaded));
+        XMemset(&fallbackLoaded, 0, sizeof(fallbackLoaded));
         XImage_init(&fallbackLoaded);
         XImageReader_init_file_2(&fallbackReader, suffixFile, NULL);
         expect_true(suffixAdded && XImageReader_read(&fallbackReader, &fallbackLoaded) &&
@@ -11144,7 +11148,7 @@ static void test_image_plugin_registry_integration(void)
         XImageReader_init_file_2(&strictPluginReader,
                                  createFailFile, "bmp");
         XImageReader_setAutoDetectImageFormat(&strictPluginReader, false);
-        memset(&strictPluginLoaded, 0, sizeof(strictPluginLoaded));
+        XMemset(&strictPluginLoaded, 0, sizeof(strictPluginLoaded));
         XImage_init(&strictPluginLoaded);
         {
             expect_true(createFailAdded &&
@@ -11160,7 +11164,7 @@ static void test_image_plugin_registry_integration(void)
            built-in content probe; a valid BMP must therefore remain readable. */
         XImageReader_init_file_2(&explicitAutoReader,
                                  createFailFile, "mock");
-        memset(&explicitAutoLoaded, 0, sizeof(explicitAutoLoaded));
+        XMemset(&explicitAutoLoaded, 0, sizeof(explicitAutoLoaded));
         XImage_init(&explicitAutoLoaded);
         expect_true(createFailAdded &&
                     XImageReader_read(&explicitAutoReader, &explicitAutoLoaded) &&
@@ -11281,7 +11285,7 @@ static void test_image_plugin_registry_integration(void)
             XImage suffixImage;
             XImageReader_init_file_2(&suffixReader,
                                       XString_toUtf8(probeName), NULL);
-            memset(&suffixImage, 0, sizeof(suffixImage));
+            XMemset(&suffixImage, 0, sizeof(suffixImage));
             XImage_init(&suffixImage);
             expect_true(XImageReader_read(&suffixReader, &suffixImage) &&
                         XImage_pixel(&suffixImage, 0, 0) == 0xffe1e2e3u,
@@ -11415,7 +11419,7 @@ static void test_image_plugin_registry_integration(void)
         g_mockImageWidth = 1;
         g_mockImageHeight = 1;
         g_mockImagePixels[0] = 0xff123456u;
-        memset(&writeFailSource, 0, sizeof(writeFailSource));
+        XMemset(&writeFailSource, 0, sizeof(writeFailSource));
         XImage_init_ex(&writeFailSource, 1, 1, XImageFormat_ARGB32);
         XImage_setPixel(&writeFailSource, 0, 0, 0xffabcdefu);
         g_mockRejectWrite = true;
@@ -11519,7 +11523,7 @@ static void test_image_plugin_registry_integration(void)
         XString* bmpFormat = XString_create_utf8("bmp");
         int fillerCount = 0;
         int i;
-        memset(fillers, 0, sizeof(fillers));
+        XMemset(fillers, 0, sizeof(fillers));
         XImagePluginRegistry_clear();
         for (i = 0; i < XIMAGEPLUGINREGISTRY_CAPACITY; ++i) {
             TestImagePlugin* filler = TestImagePlugin_create();
@@ -11616,7 +11620,7 @@ static void test_image_codec_round_trip(void)
                                          XImageCodecFormat_Jpeg,
 #endif
                                          XImageCodecFormat_Gif, XImageCodecFormat_Svg};
-    memset(&source, 0, sizeof(source));
+    XMemset(&source, 0, sizeof(source));
     XImage_init_ex(&source, 3, 2, XImageFormat_ARGB32);
     XImage_setPixel(&source, 0, 0, 0xffff0000u); XImage_setPixel(&source, 1, 0, 0xff00ff00u); XImage_setPixel(&source, 2, 0, 0xff0000ffu);
     XImage_setPixel(&source, 0, 1, 0x80402010u); XImage_setPixel(&source, 1, 1, 0xffffffffu); XImage_setPixel(&source, 2, 1, 0xff102030u);
@@ -11637,7 +11641,7 @@ static void test_image_codec_round_trip(void)
         expect_true(XImage_width(&decoded) == 3 && XImage_height(&decoded) == 2, "codec round trip preserves dimensions");
         XClassDeinit(&decoded); if (encoded) XClassDelete((XClass*)encoded);
     }
-    memset(&decoded, 0, sizeof(decoded));
+    XMemset(&decoded, 0, sizeof(decoded));
     XImage_init(&decoded);
     expect_true(XImage_save_2(&source, "xgui_codec.png", "png", -1), "XImage delegates PNG file save to codec");
     expect_true(XImage_load_2(&decoded, "xgui_codec.png", "png") && XImage_width(&decoded) == 3 && XImage_height(&decoded) == 2,
@@ -11693,14 +11697,14 @@ static void test_image_codec_dib_explicit(void)
         0xffff0000u, 0xff00ff00u, 0xff0000ffu, 0xff102030u
     };
 
-    memset(&source, 0, sizeof(source));
+    XMemset(&source, 0, sizeof(source));
     XImage_init_ex(&source, 2, 2, XImageFormat_ARGB32);
     XImage_setPixel(&source, 0, 0, expected[0]);
     XImage_setPixel(&source, 1, 0, expected[1]);
     XImage_setPixel(&source, 0, 1, expected[2]);
     XImage_setPixel(&source, 1, 1, expected[3]);
     dib = XByteArray_create();
-    memset(&decoded, 0, sizeof(decoded));
+    XMemset(&decoded, 0, sizeof(decoded));
     XImage_init(&decoded);
     expect_true(dib && XImageCodec_encode(&source, XImageCodecFormat_Dib, -1, dib),
                 "DIB 显式编码成功");
@@ -11823,7 +11827,7 @@ static void test_image_load_failure_invalidation(void)
     XImage image;
     XByteArray* encoded = NULL;
 
-    memset(&image, 0, sizeof(image));
+    XMemset(&image, 0, sizeof(image));
     XImage_init_ex(&image, 1, 1, XImageFormat_ARGB32);
     XImage_setPixel(&image, 0, 0, 0xffff0000u);
     expect_true(!XImage_loadFromData_2(&image, malformed,
@@ -11831,7 +11835,7 @@ static void test_image_load_failure_invalidation(void)
                 XImage_isNull(&image),
                 "QImage loadFromData invalidates the destination on malformed data");
 
-    memset(&source, 0, sizeof(source));
+    XMemset(&source, 0, sizeof(source));
     XImage_init_ex(&source, 1, 1, XImageFormat_ARGB32);
     XImage_setPixel(&source, 0, 0, 0xff204060u);
     encoded = XByteArray_create();
@@ -11887,7 +11891,7 @@ static void test_codec_pixel_round_trip(void)
         XImageCodecFormat_Bmp, XImageCodecFormat_Png, XImageCodecFormat_Svg
     };
 
-    memset(&source, 0, sizeof(source));
+    XMemset(&source, 0, sizeof(source));
     XImage_init_ex(&source, 3, 2, XImageFormat_ARGB32);
     for (int y = 0; y < 2; ++y)
         for (int x = 0; x < 3; ++x)
@@ -11895,7 +11899,7 @@ static void test_codec_pixel_round_trip(void)
 
     for (size_t i = 0; i < sizeof(exactFormats) / sizeof(exactFormats[0]); ++i) {
         encoded = XByteArray_create();
-        memset(&decoded, 0, sizeof(decoded));
+        XMemset(&decoded, 0, sizeof(decoded));
         XImage_init(&decoded);
         expect_true(encoded && XImageCodec_encode(&source, exactFormats[i], -1, encoded),
                     "codec pixel-encodes format");
@@ -11928,7 +11932,7 @@ static void test_codec_pixel_round_trip(void)
     /* JPEG：有损格式，使用 24x16 平滑渐变做往返，容差校验单通道误差 */
     {
         XImage jpegSrc;
-        memset(&jpegSrc, 0, sizeof(jpegSrc));
+        XMemset(&jpegSrc, 0, sizeof(jpegSrc));
         XImage_init_ex(&jpegSrc, 24, 16, XImageFormat_ARGB32);
         for (int y = 0; y < 16; ++y) {
             for (int x = 0; x < 24; ++x) {
@@ -12041,7 +12045,7 @@ static void test_codec_ppm_family(void)
             : ((i == 1 || i == 4) ? XImageFormat_Grayscale8 : XImageFormat_RGB32);
         const uint32_t* expectedPixels = (i == 0 || i == 3)
             ? pbmExpected : ((i == 1 || i == 4) ? pgmExpected : redExpected);
-        memset(&image, 0, sizeof(image));
+        XMemset(&image, 0, sizeof(image));
         XImage_init(&image);
         expect_true(XImageCodec_detect(samples[i], sampleSizes[i]) ==
                         XImageCodecFormat_Ppm,
@@ -12065,7 +12069,7 @@ static void test_codec_ppm_family(void)
     {
         XImage source;
         XByteArray* encoded = XByteArray_create();
-        memset(&source, 0, sizeof(source));
+        XMemset(&source, 0, sizeof(source));
         XImage_init_ex(&source, 2, 1, XImageFormat_ARGB32);
         XImage_setPixel(&source, 0, 0, 0xffff0000u);
         XImage_setPixel(&source, 1, 0, 0xff00ff00u);
@@ -12074,7 +12078,7 @@ static void test_codec_ppm_family(void)
                                                   XImageCodecFormat_Ppm,
                                                   -1, encoded) &&
                         XByteArray_size_base((const XContainer*)encoded) > 0 &&
-                        memcmp(XByteArray_data(encoded), "P6\n2 1\n255\n", 11) == 0,
+                        XMemcmp(XByteArray_data(encoded), "P6\n2 1\n255\n", 11) == 0,
                     "PPM 编码按 Qt 便携格式写出 P6 头部");
         expect_true(encoded && XImageCodec_decode(
                         XByteArray_data(encoded),
@@ -12088,11 +12092,11 @@ static void test_codec_ppm_family(void)
             XByteArray* pgm = XByteArray_create();
             expect_true(pbm && XImageCodecInternal_encodePpmSubtype(
                             &source, "pbmraw", pbm) &&
-                            memcmp(XByteArray_data(pbm), "P4\n2 1\n", 7) == 0,
+                            XMemcmp(XByteArray_data(pbm), "P4\n2 1\n", 7) == 0,
                         "PBM 子类型按 Qt 写出 P4 二进制头部");
             expect_true(pgm && XImageCodecInternal_encodePpmSubtype(
                             &source, "pgm", pgm) &&
-                            memcmp(XByteArray_data(pgm), "P5\n2 1\n255\n", 11) == 0,
+                            XMemcmp(XByteArray_data(pgm), "P5\n2 1\n255\n", 11) == 0,
                         "PGM 子类型按 Qt 写出 P5 二进制头部");
             if (pbm) XClassDelete((XClass*)pbm);
             if (pgm) XClassDelete((XClass*)pgm);
@@ -12238,7 +12242,7 @@ static void test_codec_ppm_family(void)
                         XImageReader_subType_2(&rawReader) &&
                         strcmp(XImageReader_subType_2(&rawReader), "ppm") == 0,
                     "显式 ppmraw 读取后按文件头规范化为 ppm 子类型");
-        memset(&rawImage, 0, sizeof(rawImage));
+        XMemset(&rawImage, 0, sizeof(rawImage));
         XImage_init(&rawImage);
         expect_true(XImageReader_read(&rawReader, &rawImage) &&
                         XImage_pixel(&rawImage, 0, 0) == 0xffff0000u,
@@ -12261,7 +12265,7 @@ static void test_codec_ppm_family(void)
             if (probeOpened && builtin && probeFormat)
                 probeHandler = XImageIOPlugin_create_base(
                     builtin, (XIODevice*)&probeFile, probeFormat);
-            memset(&borrowed, 0, sizeof(borrowed));
+            XMemset(&borrowed, 0, sizeof(borrowed));
             expect_true(probeOpened && probeHandler &&
                             XImageIOHandler_option_base(
                                 probeHandler, XImageIOHandlerOption_SubType,
@@ -12270,7 +12274,7 @@ static void test_codec_ppm_family(void)
             if (probeHandler && borrowed.string)
                 XImageIOHandler_setOption_base(
                     probeHandler, XImageIOHandlerOption_SubType, &borrowed);
-            memset(&copied, 0, sizeof(copied));
+            XMemset(&copied, 0, sizeof(copied));
             expect_true(probeHandler &&
                             XImageIOHandler_option_base(
                                 probeHandler, XImageIOHandlerOption_SubType,
@@ -12283,7 +12287,7 @@ static void test_codec_ppm_family(void)
             if (probeFormat) XClassDelete((XClass*)probeFormat);
         }
 
-        memset(&rawSource, 0, sizeof(rawSource));
+        XMemset(&rawSource, 0, sizeof(rawSource));
         XImage_init_ex(&rawSource, 2, 1, XImageFormat_ARGB32);
         XImage_setPixel(&rawSource, 0, 0, 0xff000000u);
         XImage_setPixel(&rawSource, 1, 0, 0xffffffffu);
@@ -12364,7 +12368,7 @@ static void test_codec_xbm(void)
                                       &width, &height) && width == 8 && height == 1,
                 "XBM 尺寸探测遵循 Qt 32767 边界");
 
-    memset(&image, 0, sizeof(image));
+    XMemset(&image, 0, sizeof(image));
     XImage_init(&image);
     expect_true(XImageCodec_decode(valid, sizeof(valid) - 1u,
                                    XImageCodecFormat_Xbm, &image) &&
@@ -12385,10 +12389,10 @@ static void test_codec_xbm(void)
         encodedSize = (size_t)XByteArray_size_base((const XContainer*)encoded);
         for (i = 0; i < encodedSize; ++i) {
             if (i + 13u <= encodedSize &&
-                memcmp(encodedData + i, "#define icon_", 13u) == 0)
+                XMemcmp(encodedData + i, "#define icon_", 13u) == 0)
                 hasDefine = true;
             if (i + 4u <= encodedSize &&
-                memcmp(encodedData + i, "0x81", 4u) == 0)
+                XMemcmp(encodedData + i, "0x81", 4u) == 0)
                 hasToken = true;
         }
         expect_true(hasDefine && hasToken,
@@ -12446,7 +12450,7 @@ static void test_codec_xbm(void)
         XImage source;
         XImage loaded;
         int x;
-        memset(&source, 0, sizeof(source));
+        XMemset(&source, 0, sizeof(source));
         XImage_init_ex(&source, 8, 1, XImageFormat_ARGB32);
         for (x = 0; x < 8; ++x)
             XImage_setPixel(&source, x, 0,
@@ -12468,7 +12472,7 @@ static void test_codec_xbm(void)
         expect_true(XImageReader_canRead(&reader),
                     "裁剪插件后 XImageReader 仍可探测 XBM");
 #endif
-        memset(&loaded, 0, sizeof(loaded));
+        XMemset(&loaded, 0, sizeof(loaded));
         XImage_init(&loaded);
         expect_true(XImageReader_read(&reader, &loaded) &&
                     XImage_width(&loaded) == 8 && XImage_height(&loaded) == 1,
@@ -12560,7 +12564,7 @@ static void test_codec_xpm(void)
                 imageFormat == XImageFormat_Indexed8,
                 "XPM 尺寸探测和 Indexed8 格式报告遵循 Qt 语义");
 
-    memset(&image, 0, sizeof(image));
+    XMemset(&image, 0, sizeof(image));
     XImage_init(&image);
     expect_true(XImageCodec_decode(valid, sizeof(valid) - 1u,
                                    XImageCodecFormat_Xpm, &image) &&
@@ -12583,14 +12587,14 @@ static void test_codec_xpm(void)
         encodedData = XByteArray_data(encoded);
         encodedSize = (size_t)XByteArray_size_base((const XContainer*)encoded);
         for (i = 0; i + 9u <= encodedSize; ++i) {
-            if (memcmp(encodedData + i, "/* XPM */", 9u) == 0)
+            if (XMemcmp(encodedData + i, "/* XPM */", 9u) == 0)
                 hasMagic = true;
-            if (memcmp(encodedData + i, "\"2 2 3 1\"", 9u) == 0)
+            if (XMemcmp(encodedData + i, "\"2 2 3 1\"", 9u) == 0)
                 hasDimensions = true;
         }
         expect_true(hasMagic && hasDimensions,
                     "XPM 编码输出包含标准文件头和尺寸调色板描述");
-        memset(&decoded, 0, sizeof(decoded));
+        XMemset(&decoded, 0, sizeof(decoded));
         XImage_init(&decoded);
         expect_true(XImageCodec_decode(encodedData, encodedSize,
                                        XImageCodecFormat_Xpm, &decoded) &&
@@ -12642,7 +12646,7 @@ static void test_codec_xpm(void)
         const char* path = "xgui_xpm_handler.xpm";
         XImageReader reader;
         XImageWriter writer;
-        memset(&fileDecoded, 0, sizeof(fileDecoded));
+        XMemset(&fileDecoded, 0, sizeof(fileDecoded));
         XImage_init(&fileDecoded);
         expect_true(test_write_binary_file(path, valid, sizeof(valid) - 1u, true),
                     "XPM 读取器测试文件写入成功");
@@ -12715,7 +12719,7 @@ static XByteArray* bmp_make(size_t total, uint32_t offset, uint32_t dib,
         return NULL;
     }
     d = XByteArray_data(b);
-    memset(d, 0, total);
+    XMemset(d, 0, total);
     d[0] = 'B';
     d[1] = 'M';
     bmp_le32(d + 2, (uint32_t)total);
@@ -12743,7 +12747,7 @@ static void bmp_expect_reject(XByteArray* b, const char* name)
     bool rejected = false;
     if (b) {
         XImage out;
-        memset(&out, 0, sizeof(out));
+        XMemset(&out, 0, sizeof(out));
         XImage_init(&out);
         rejected = !XImageCodec_decode(XByteArray_data(b),
                                        XByteArray_size_base((const XContainer*)b),
@@ -12759,7 +12763,7 @@ static void test_codec_bmp_malformed(void)
     XByteArray* b;
     XImage out;
 
-    memset(&out, 0, sizeof(out));
+    XMemset(&out, 0, sizeof(out));
     XImage_init(&out);
     expect_true(!XImageCodec_decode((const uint8_t*)"BM", 2,
                                     XImageCodecFormat_Bmp, &out),
@@ -13094,7 +13098,7 @@ static void test_codec_bmp_mask_scaling(void)
         d[54] = 0x00;
         d[55] = 0x0c;
     }
-    memset(&out, 0, sizeof(out));
+    XMemset(&out, 0, sizeof(out));
     XImage_init(&out);
     expect_true(b && XImageCodec_decode(
                     XByteArray_data(b),
@@ -13122,7 +13126,7 @@ static void test_codec_bmp_alpha_semantics(void)
         data[56] = 0x11;
         data[57] = 0x01;
     }
-    memset(&out, 0, sizeof(out));
+    XMemset(&out, 0, sizeof(out));
     XImage_init(&out);
     expect_true(plain && XImageCodec_decode(
                     XByteArray_data(plain),
@@ -13166,14 +13170,14 @@ static void test_codec_bmp_physical_metadata(void)
     XByteArray* encoded;
     const uint8_t* bytes;
 
-    memset(&source, 0, sizeof(source));
+    XMemset(&source, 0, sizeof(source));
     XImage_init_ex(&source, 2, 1, XImageFormat_RGB32);
     XImage_setPixel(&source, 0, 0, 0xff102030u);
     XImage_setPixel(&source, 1, 0, 0xff405060u);
     XImage_setDotsPerMeterX(&source, 5000);
     XImage_setDotsPerMeterY(&source, 6000);
     encoded = XByteArray_create();
-    memset(&decoded, 0, sizeof(decoded));
+    XMemset(&decoded, 0, sizeof(decoded));
     XImage_init(&decoded);
     expect_true(encoded && XImageCodec_encode(
                     &source, XImageCodecFormat_Bmp, -1, encoded),
@@ -13210,13 +13214,13 @@ static void test_codec_ico_roundtrip(void)
     int width = 0;
     int height = 0;
 
-    memset(&source, 0, sizeof(source));
+    XMemset(&source, 0, sizeof(source));
     XImage_init_ex(&source, 2, 2, XImageFormat_ARGB32);
     XImage_setPixel(&source, 0, 0, 0xffff0000u);
     XImage_setPixel(&source, 1, 0, 0x0000ff00u);
     XImage_setPixel(&source, 0, 1, 0xff0000ffu);
     XImage_setPixel(&source, 1, 1, 0x80112233u);
-    memset(&decoded, 0, sizeof(decoded));
+    XMemset(&decoded, 0, sizeof(decoded));
     XImage_init(&decoded);
     expect_true(encoded && XImageCodec_encode(&source, XImageCodecFormat_Ico,
                                                -1, encoded),
@@ -13246,7 +13250,7 @@ static void test_codec_ico_roundtrip(void)
         XByteArray* malformed = XByteArray_create();
         if (malformed && XByteArray_resize_base((XVector*)malformed,
                 XByteArray_size_base((const XContainer*)encoded))) {
-            memcpy(XByteArray_data(malformed), bytes,
+            XMemcpy(XByteArray_data(malformed), bytes,
                    XByteArray_size_base((const XContainer*)encoded));
             /* bytesInRes at the first entry must be at least the 40-byte DIB. */
             XImageCodecInternal_writeU32LE(XByteArray_data(malformed) + 14u, 12u);
@@ -13263,7 +13267,7 @@ static void test_codec_ico_roundtrip(void)
         XByteArray* indexed = XByteArray_create();
         if (indexed && XByteArray_resize_base((XVector*)indexed, 78u)) {
             uint8_t* d = XByteArray_data(indexed);
-            memset(d, 0, 78u);
+            XMemset(d, 0, 78u);
             XImageCodecInternal_writeU16LE(d + 2u, 1u);
             XImageCodecInternal_writeU16LE(d + 4u, 1u);
             d[6] = 2u;
@@ -13334,7 +13338,7 @@ static XByteArray* ico_clone_fixture(const XByteArray* source)
         return NULL;
     }
     if (size)
-        memcpy(XByteArray_data(clone), XByteArray_data((XByteArray*)source), size);
+        XMemcpy(XByteArray_data(clone), XByteArray_data((XByteArray*)source), size);
     return clone;
 }
 
@@ -13354,7 +13358,7 @@ static void ico_expect_decode_reject(XByteArray* candidate, const char* name)
     XImage image;
     bool rejected = false;
     if (candidate) {
-        memset(&image, 0, sizeof(image));
+        XMemset(&image, 0, sizeof(image));
         XImage_init(&image);
         rejected = !XImageCodec_decode(
             XByteArray_data(candidate),
@@ -13521,7 +13525,7 @@ static void test_image_reader_malformed_bmp(void)
     }
     expect_true(wrote, "writes truncated BMP reader fixture");
     XImageReader_init_file_2(&reader, path, "bmp");
-    memset(&image, 0, sizeof(image));
+    XMemset(&image, 0, sizeof(image));
     XImage_init(&image);
     expect_true(XImageReader_canRead(&reader),
                 "reader canRead accepts a recognizable but potentially corrupt BMP");
@@ -13549,7 +13553,7 @@ static void test_image_reader_invalid_clip_rect(void)
     XImageReader reader;
     XRect clip;
 
-    memset(&source, 0, sizeof(source));
+    XMemset(&source, 0, sizeof(source));
     XImage_init_ex(&source, 2, 2, XImageFormat_ARGB32);
     XImage_setPixel(&source, 0, 0, 0xff112233u);
     XImage_setPixel(&source, 1, 0, 0xff445566u);
@@ -13564,7 +13568,7 @@ static void test_image_reader_invalid_clip_rect(void)
     clip.width = 0;
     clip.height = 2;
     XImageReader_setClipRect(&reader, &clip);
-    memset(&image, 0, sizeof(image));
+    XMemset(&image, 0, sizeof(image));
     XImage_init(&image);
     expect_true(XImageReader_read(&reader, &image) &&
                 XImage_width(&image) == 2 && XImage_height(&image) == 2,
@@ -13603,9 +13607,9 @@ static void test_codec_reject_malformed(void)
     XByteArray* encoded = NULL;
     XByteArray* prefixedJpeg = NULL;
 
-    memset(&out, 0, sizeof(out));
+    XMemset(&out, 0, sizeof(out));
     XImage_init(&out);
-    memset(&nullImage, 0, sizeof(nullImage));
+    XMemset(&nullImage, 0, sizeof(nullImage));
     XImage_init(&nullImage);
     expect_true(!XImageCodec_decode(NULL, 0, XImageCodecFormat_Bmp, &out),
                 "null decode rejected");
@@ -13630,7 +13634,7 @@ static void test_codec_reject_malformed(void)
     {
         XImage pngSource;
         XByteArray* corruptPng = XByteArray_create();
-        memset(&pngSource, 0, sizeof(pngSource));
+        XMemset(&pngSource, 0, sizeof(pngSource));
         XImage_init_ex(&pngSource, 1, 1, XImageFormat_ARGB32);
         XImage_fill(&pngSource, 0xff336699u);
         expect_true(corruptPng &&
@@ -13658,7 +13662,7 @@ static void test_codec_reject_malformed(void)
     /* JPEG 已有内置后端：正常图像编码应成功，空图像仍应被拒绝 */
     {
         XImage jpegSrc;
-        memset(&jpegSrc, 0, sizeof(jpegSrc));
+        XMemset(&jpegSrc, 0, sizeof(jpegSrc));
         XImage_init_ex(&jpegSrc, 16, 16, XImageFormat_ARGB32);
         XImage_fill(&jpegSrc, 0xff336699u);
         expect_true(XImageCodec_encode(&jpegSrc, XImageCodecFormat_Jpeg, 75, encoded),
@@ -13676,7 +13680,7 @@ static void test_codec_reject_malformed(void)
                 uint8_t* prefixedData = XByteArray_data(prefixedJpeg);
                 prefixedData[0] = 0xde;
                 prefixedData[1] = 0xad;
-                memcpy(prefixedData + 2u, XByteArray_data(encoded),
+                XMemcpy(prefixedData + 2u, XByteArray_data(encoded),
                        encodedSize);
                 expect_true(XImageCodec_detect(prefixedData,
                                                encodedSize + 2u) ==
@@ -13716,7 +13720,7 @@ static void test_codec_detect_only(void)
     static const uint8_t xmlThenSvg[] = {'<', '?', 'x', 'm', 'l', '?', '>',
                                          '<', 's', 'v', 'g', '>'};
     XImage out;
-    memset(&out, 0, sizeof(out));
+    XMemset(&out, 0, sizeof(out));
     XImage_init(&out);
 #if XIMAGECODEC_JPEG_ON
     expect_true(XImageCodec_detect(jpegHeader, sizeof(jpegHeader)) == XImageCodecFormat_Jpeg,
@@ -13767,8 +13771,8 @@ static void test_codec_svg_text_encodings(void)
     XImage image;
 
     /* UTF-8 直接输入（无 BOM）是 Qt 测试中的基础编码。 */
-    memcpy(utf8, svg, sourceSize);
-    memset(&image, 0, sizeof(image));
+    XMemcpy(utf8, svg, sourceSize);
+    XMemset(&image, 0, sizeof(image));
     XImage_init(&image);
     expect_true(XImageCodec_decode(utf8, sourceSize,
                                    XImageCodecFormat_Svg, &image) &&
@@ -13858,7 +13862,7 @@ static void test_codec_svg_gzip(void)
     int width = 0;
     int height = 0;
 
-    memset(&stream, 0, sizeof(stream));
+    XMemset(&stream, 0, sizeof(stream));
     result = deflateInit2(&stream, Z_DEFAULT_COMPRESSION, Z_DEFLATED,
                           MAX_WBITS + 16, 6, Z_DEFAULT_STRATEGY);
     expect_true(result == Z_OK, "SVGZ gzip encoder initializes");
@@ -13881,7 +13885,7 @@ static void test_codec_svg_gzip(void)
                                                  &width, &height) &&
                 width == 3 && height == 2,
                 "SVGZ dimensions probe after inflate");
-    memset(&image, 0, sizeof(image));
+    XMemset(&image, 0, sizeof(image));
     XImage_init(&image);
     expect_true(XImageCodec_decode(gzip, gzipSize, XImageCodecFormat_Svg,
                                    &image) && XImage_width(&image) == 3 &&
@@ -14705,7 +14709,7 @@ static void test_codec_decode_embedded_png(void)
            同名覆写在一个 mtime 分辨率窗内会命中上一张的缓存解码。 */
         snprintf(path, sizeof(path), "xgui_real_asset_probe_%u.png",
                  (unsigned)i);
-        memset(&image, 0, sizeof(image));
+        XMemset(&image, 0, sizeof(image));
         XImage_init_ex(&image, assets[i].width, assets[i].height,
                        XImageFormat_ARGB32);
         expect_true(!XImage_isNull(&image),
@@ -14715,7 +14719,7 @@ static void test_codec_decode_embedded_png(void)
                     "real PNG asset encodes to disk");
         XClassDeinit(&image);
 
-        memset(&image, 0, sizeof(image));
+        XMemset(&image, 0, sizeof(image));
         XImage_init(&image);
         expect_true(XImage_load_2(&image, path, "png") &&
                     XImage_width(&image) == assets[i].width &&
@@ -14733,7 +14737,7 @@ static void test_codec_decode_embedded_png(void)
     /* 入口二：内嵌位流内存解码。 */
     for (i = 0; i < sizeof(embs) / sizeof(embs[0]); ++i) {
         bool loaded;
-        memset(&image, 0, sizeof(image));
+        XMemset(&image, 0, sizeof(image));
         XImage_init(&image);
         loaded = XImage_loadFromData_2(&image, embs[i].data, embs[i].len, "png");
         expect_true(loaded &&
@@ -14771,7 +14775,7 @@ static void test_codec_png_palette_round_trip(void)
     uint32_t gotPalette[4];
     int got;
 
-    memset(&src, 0, sizeof(src));
+    XMemset(&src, 0, sizeof(src));
     XImage_init_ex(&src, 4, 4, XImageFormat_Indexed8);
     XImage_setColorTable(&src, opaquePalette, 4);
     for (int y = 0; y < 4; ++y)
@@ -14779,7 +14783,7 @@ static void test_codec_png_palette_round_trip(void)
             XImage_setPixel(&src, x, y, (uint32_t)idxTable[y][x]);
 
     encoded = XByteArray_create();
-    memset(&decoded, 0, sizeof(decoded));
+    XMemset(&decoded, 0, sizeof(decoded));
     XImage_init(&decoded);
     expect_true(encoded && XImageCodec_encode(&src, XImageCodecFormat_Png, -1, encoded),
                 "Indexed8 图像编码为调色板 PNG");
@@ -14791,7 +14795,7 @@ static void test_codec_png_palette_round_trip(void)
     expect_true(XImage_format(&decoded) == XImageFormat_Indexed8,
                 "无透明调色板 PNG 解码输出 Indexed8");
     got = XImage_colorTable(&decoded, gotPalette, 4);
-    expect_true(got == 4 && !memcmp(gotPalette, opaquePalette, sizeof(opaquePalette)),
+    expect_true(got == 4 && !XMemcmp(gotPalette, opaquePalette, sizeof(opaquePalette)),
                 "调色板 PNG 色表还原一致");
     expect_true(XImage_pixelIndex(&decoded, 0, 1) == 3 &&
                 XImage_pixelIndex(&decoded, 3, 3) == 3 &&
@@ -14811,7 +14815,7 @@ static void test_codec_png_palette_round_trip(void)
             0x80ff0000u, 0xff00ff00u, 0xff0000ffu, 0x40ffff00u
         };
         XImage srcA;
-        memset(&srcA, 0, sizeof(srcA));
+        XMemset(&srcA, 0, sizeof(srcA));
         XImage_init_ex(&srcA, 3, 2, XImageFormat_Indexed8);
         XImage_setColorTable(&srcA, alphaPalette, 4);
         XImage_setPixel(&srcA, 0, 0, 0); XImage_setPixel(&srcA, 1, 0, 1);
@@ -14827,7 +14831,7 @@ static void test_codec_png_palette_round_trip(void)
         expect_true(XImage_format(&decoded) == XImageFormat_Indexed8,
                     "含 tRNS 调色板 PNG 解码仍保持 Indexed8");
         got = XImage_colorTable(&decoded, gotPalette, 4);
-        expect_true(got == 4 && !memcmp(gotPalette, alphaPalette, sizeof(alphaPalette)),
+        expect_true(got == 4 && !XMemcmp(gotPalette, alphaPalette, sizeof(alphaPalette)),
                     "tRNS 透明度写入 Indexed8 颜色表");
         expect_true(XImage_pixelIndex(&decoded, 0, 0) == 0 &&
                     XImage_pixelIndex(&decoded, 1, 0) == 1 &&
@@ -14905,7 +14909,7 @@ static void test_codec_png_extended_assets(void)
         const struct Case* c = &cases[i];
         const CodecAssetFixture* asset = codec_asset_fixture_find(c->file);
         XImage image;
-        memset(&image, 0, sizeof(image));
+        XMemset(&image, 0, sizeof(image));
         XImage_init(&image);
         expect_true(asset != NULL && XImage_loadFromData_2(&image, asset->data, (int)asset->size, "png") &&
                     XImage_width(&image) == c->w && XImage_height(&image) == c->h,
@@ -14929,7 +14933,7 @@ static void test_codec_png_extended_assets(void)
         const CodecAssetFixture* a16;
         const uint8_t* line;
         a16 = codec_asset_fixture_find("codec_gray16.png");
-        memset(&g16, 0, sizeof(g16));
+        XMemset(&g16, 0, sizeof(g16));
         XImage_init(&g16);
         expect_true(a16 != NULL && XImage_loadFromData_2(&g16, a16->data, (int)a16->size, "png") &&
                     XImage_format(&g16) == XImageFormat_Grayscale16,
@@ -14937,7 +14941,7 @@ static void test_codec_png_extended_assets(void)
         line = XImage_scanLine(&g16, 0);
         expect_true(line[0] == 0x00 && line[1] == 0x00 && line[2] == 0xff && line[3] == 0xff,
                     "16 位灰度样本双字节值还原");
-        memset(&rgb16, 0, sizeof(rgb16));
+        XMemset(&rgb16, 0, sizeof(rgb16));
         XImage_init(&rgb16);
         a16 = codec_asset_fixture_find("codec_rgb16.png");
         expect_true(a16 != NULL && XImage_loadFromData_2(&rgb16, a16->data, (int)a16->size, "png") &&
@@ -14946,7 +14950,7 @@ static void test_codec_png_extended_assets(void)
         line = XImage_scanLine(&rgb16, 1);
         expect_true(line[0] == 0x00 && line[2] == 0x00 && line[4] == 0xff && line[5] == 0xff,
                     "16 位 RGB 样本双字节值还原");
-        memset(&rgba16, 0, sizeof(rgba16));
+        XMemset(&rgba16, 0, sizeof(rgba16));
         XImage_init(&rgba16);
         a16 = codec_asset_fixture_find("codec_rgba16.png");
         expect_true(a16 != NULL && XImage_loadFromData_2(&rgba16, a16->data, (int)a16->size, "png") &&
@@ -14973,11 +14977,11 @@ static void test_codec_png_color_metadata(void)
     uint8_t gammaData[4], chrmData[32], srgbData[1];
     XColorSpace colorSpace;
 
-    memset(&source, 0, sizeof(source));
+    XMemset(&source, 0, sizeof(source));
     XImage_init_ex(&source, 1, 1, XImageFormat_ARGB32);
     XImage_setPixel(&source, 0, 0, 0xffff0000u);
     encoded = XByteArray_create();
-    memset(&decoded, 0, sizeof(decoded));
+    XMemset(&decoded, 0, sizeof(decoded));
     XImage_init(&decoded);
     expect_true(encoded && XImageCodec_encode(&source, XImageCodecFormat_Png,
                                                -1, encoded),
@@ -15063,7 +15067,7 @@ static void test_codec_png_color_metadata(void)
         XByteArray* reencoded = NULL;
         XImage roundTrip;
         bool foundIccp = false;
-        memcpy(iccp, "XinYueC", 7);
+        XMemcpy(iccp, "XinYueC", 7);
         iccp[7] = 0;
         iccp[8] = 0;
         expect_true(compress2(compressed, &compressedSize, profile,
@@ -15071,7 +15075,7 @@ static void test_codec_png_color_metadata(void)
                                Z_DEFAULT_COMPRESSION) == Z_OK,
                     "PNG iCCP profile 压缩成功");
         iccpSize = 9u + (size_t)compressedSize;
-        memcpy(iccp + 9u, compressed, (size_t)compressedSize);
+        XMemcpy(iccp + 9u, compressed, (size_t)compressedSize);
         decoratedSize = test_png_insert_chunk(encodedData, encodedSize,
                                                "iCCP", iccp, iccpSize,
                                                decoratedC,
@@ -15086,11 +15090,11 @@ static void test_codec_png_color_metadata(void)
                     XImageCodecInternal_copyIccProfile(&decoded, copiedIcc) &&
                     XByteArray_size_base((const XContainer*)copiedIcc) ==
                         sizeof(profile) &&
-                    !memcmp(XByteArray_data(copiedIcc), profile,
+                    !XMemcmp(XByteArray_data(copiedIcc), profile,
                             sizeof(profile)),
                     "PNG iCCP 原始 profile 侧车复制一致");
         reencoded = XByteArray_create();
-        memset(&roundTrip, 0, sizeof(roundTrip));
+        XMemset(&roundTrip, 0, sizeof(roundTrip));
         XImage_init(&roundTrip);
         expect_true(reencoded &&
                     XImageCodec_encode(&decoded, XImageCodecFormat_Png, -1,
@@ -15101,7 +15105,7 @@ static void test_codec_png_color_metadata(void)
             size_t byteCount = XByteArray_size_base((const XContainer*)reencoded);
             size_t i;
             for (i = 0; i + 4u <= byteCount; ++i) {
-                if (!memcmp(bytes + i, "iCCP", 4u)) {
+                if (!XMemcmp(bytes + i, "iCCP", 4u)) {
                     foundIccp = true;
                     break;
                 }
@@ -15120,7 +15124,7 @@ static void test_codec_png_color_metadata(void)
                                                             copiedRoundTrip) &&
                         XByteArray_size_base((const XContainer*)copiedRoundTrip) ==
                             sizeof(profile) &&
-                        !memcmp(XByteArray_data(copiedRoundTrip), profile,
+                        !XMemcmp(XByteArray_data(copiedRoundTrip), profile,
                                 sizeof(profile)),
                         "PNG iCCP profile 读写往返一致");
             if (copiedRoundTrip)
@@ -15150,14 +15154,14 @@ static void test_codec_png_text_metadata(void)
     size_t size, i;
     bool hasText = false, hasZtxt = false, hasItxt = false;
 
-    memset(&source, 0, sizeof(source));
+    XMemset(&source, 0, sizeof(source));
     XImage_init_ex(&source, 1, 1, XImageFormat_ARGB32);
     XImage_setPixel(&source, 0, 0, 0xff102030u);
     XImage_setText_2(&source, "Description", "short ASCII text");
     XImage_setText_2(&source, "Long", longText);
     XImage_setText_2(&source, "Unicode", unicodeText);
     encoded = XByteArray_create();
-    memset(&decoded, 0, sizeof(decoded));
+    XMemset(&decoded, 0, sizeof(decoded));
     XImage_init(&decoded);
     expect_true(encoded && XImageCodec_encode(&source, XImageCodecFormat_Png,
                                                -1, encoded),
@@ -15170,9 +15174,9 @@ static void test_codec_png_text_metadata(void)
     bytes = (const uint8_t*)XByteArray_data(encoded);
     size = XByteArray_size_base((const XContainer*)encoded);
     for (i = 0; i + 4u <= size; ++i) {
-        if (!memcmp(bytes + i, "tEXt", 4u)) hasText = true;
-        if (!memcmp(bytes + i, "zTXt", 4u)) hasZtxt = true;
-        if (!memcmp(bytes + i, "iTXt", 4u)) hasItxt = true;
+        if (!XMemcmp(bytes + i, "tEXt", 4u)) hasText = true;
+        if (!XMemcmp(bytes + i, "zTXt", 4u)) hasZtxt = true;
+        if (!XMemcmp(bytes + i, "iTXt", 4u)) hasItxt = true;
     }
     expect_true(hasText && hasZtxt && hasItxt,
                 "PNG 文本按短文本/长文本/UTF-8 分别写出 tEXt、zTXt、iTXt");
@@ -15205,11 +15209,11 @@ static void test_codec_png_writer_description(void)
     XImage decorated;
     XString* description;
 
-    memset(&source, 0, sizeof(source));
+    XMemset(&source, 0, sizeof(source));
     XImage_init_ex(&source, 1, 1, XImageFormat_ARGB32);
     XImage_setPixel(&source, 0, 0, 0xff204060u);
     description = XString_create_utf8("Title: writer title\n\nDescription: writer description");
-    memset(&decorated, 0, sizeof(decorated));
+    XMemset(&decorated, 0, sizeof(decorated));
     XImage_init(&decorated);
     XClassCopy(&decorated, &source);
     expect_true(description && XImage_applyTextDescription(&decorated, description) &&
@@ -15252,7 +15256,7 @@ static void test_codec_png_writer_description(void)
 #endif
     XClassDeinit(&reader);
 
-    memset(&decoded, 0, sizeof(decoded));
+    XMemset(&decoded, 0, sizeof(decoded));
     XImage_init(&decoded);
     expect_true(XImage_load_2(&decoded, path, "png"),
                 "QImageWriter PNG Description 输出可读");
@@ -15282,7 +15286,7 @@ static void test_codec_png_writer_options(void)
     bool hasGamma = false;
     uint32_t gammaValue = 0;
 
-    memset(&source, 0, sizeof(source));
+    XMemset(&source, 0, sizeof(source));
     XImage_init_ex(&source, 64, 64, XImageFormat_ARGB32);
     for (i = 0; i < 64u * 64u; ++i)
         XImage_setPixel(&source, (int)(i % 64u), (int)(i / 64u),
@@ -15310,7 +15314,7 @@ static void test_codec_png_writer_options(void)
         for (i = 8u; i + 12u <= size;) {
             uint32_t length = XImageCodecInternal_readU32BE(bytes + i);
             if (length > size - i - 12u) break;
-            if (!memcmp(bytes + i + 4u, "gAMA", 4u) && length == 4u) {
+            if (!XMemcmp(bytes + i + 4u, "gAMA", 4u) && length == 4u) {
                 gammaValue = XImageCodecInternal_readU32BE(bytes + i + 8u);
                 hasGamma = true;
                 break;
@@ -15343,7 +15347,7 @@ static void test_codec_png_reader_gamma(void)
     int64_t initialPos = -1;
     int64_t queriedPos = -1;
 
-    memset(&source, 0, sizeof(source));
+    XMemset(&source, 0, sizeof(source));
     XImage_init_ex(&source, 1, 1, XImageFormat_ARGB32);
     XImage_setPixel(&source, 0, 0, 0xff304050u);
     encoded = XByteArray_create();
@@ -15369,7 +15373,7 @@ static void test_codec_png_reader_gamma(void)
     expect_true(handler && XImageIOHandler_supportsOption_base(
                     handler, XImageIOHandlerOption_Gamma),
                 "PNG 内置处理器声明 Gamma 读取选项");
-    memset(&value, 0, sizeof(value));
+    XMemset(&value, 0, sizeof(value));
     if (handler)
         expect_true(XImageIOHandler_option_base(
                         handler, XImageIOHandlerOption_Gamma, &value) &&
@@ -15402,7 +15406,7 @@ static void test_codec_png_physical_metadata(void)
     bool hasPhys = false, hasOffs = false;
     XPoint offset = { -17, 23 };
 
-    memset(&source, 0, sizeof(source));
+    XMemset(&source, 0, sizeof(source));
     XImage_init_ex(&source, 2, 1, XImageFormat_ARGB32);
     XImage_setPixel(&source, 0, 0, 0xff102030u);
     XImage_setPixel(&source, 1, 0, 0xff405060u);
@@ -15410,7 +15414,7 @@ static void test_codec_png_physical_metadata(void)
     XImage_setDotsPerMeterY(&source, 2835);
     XImage_setOffset(&source, &offset);
     encoded = XByteArray_create();
-    memset(&decoded, 0, sizeof(decoded));
+    XMemset(&decoded, 0, sizeof(decoded));
     XImage_init(&decoded);
     expect_true(encoded && XImageCodec_encode(&source, XImageCodecFormat_Png,
                                                -1, encoded),
@@ -15423,8 +15427,8 @@ static void test_codec_png_physical_metadata(void)
     bytes = (const uint8_t*)XByteArray_data(encoded);
     size = XByteArray_size_base((const XContainer*)encoded);
     for (i = 0; i + 4u <= size; ++i) {
-        if (!memcmp(bytes + i, "pHYs", 4u)) hasPhys = true;
-        if (!memcmp(bytes + i, "oFFs", 4u)) hasOffs = true;
+        if (!XMemcmp(bytes + i, "pHYs", 4u)) hasPhys = true;
+        if (!XMemcmp(bytes + i, "oFFs", 4u)) hasOffs = true;
     }
     expect_true(hasPhys && hasOffs,
                 "PNG 物理元数据写出 pHYs/oFFs 块");
@@ -15455,11 +15459,11 @@ static void test_codec_png_physical_metadata(void)
                                                    -1, encoded),
                     "PNG 物理元数据基准夹具编码成功");
         if (encoded) {
-            memset(phys, 0, sizeof(phys));
+            XMemset(phys, 0, sizeof(phys));
             XImageCodecInternal_writeU32BE(phys, 1000u);
             XImageCodecInternal_writeU32BE(phys + 4u, 2000u);
             phys[8] = 0; /* 未定义为每米，Qt 不设置 DPM */
-            memset(offs, 0, sizeof(offs));
+            XMemset(offs, 0, sizeof(offs));
             XImageCodecInternal_writeU32BE(offs, 11u);
             XImageCodecInternal_writeU32BE(offs + 4u, 22u);
             offs[8] = 1; /* 未定义为像素，Qt 不设置 offset */
@@ -15545,7 +15549,7 @@ static void test_codec_bmp_extended_assets(void)
         XImage image;
         const struct Pt* pts[4] = {&c->p0, &c->p1, &c->p2, &c->p3};
         if (strcmp(c->file, "codec_bmp_palette2.bmp") == 0) {
-            memset(&image, 0, sizeof(image));
+            XMemset(&image, 0, sizeof(image));
             XImage_init(&image);
             expect_true(asset != NULL &&
                         !XImage_loadFromData_2(&image, asset->data,
@@ -15644,7 +15648,7 @@ static void test_codec_jpeg_extended_assets(void)
         XImage image;
         int k;
 
-        memset(&image, 0, sizeof(image));
+        XMemset(&image, 0, sizeof(image));
         XImage_init(&image);
         expect_true(asset != NULL && XImage_loadFromData_2(&image, asset->data, (int)asset->size, "jpeg") &&
                     XImage_width(&image) == 48 && XImage_height(&image) == 32,
@@ -15692,7 +15696,7 @@ static void test_codec_jpeg_jfif_density(void)
         XClassDelete((XClass*)bytes);
         return;
     }
-    memcpy(data, asset->data, asset->size);
+    XMemcpy(data, asset->data, asset->size);
     expect_true(data[0] == 0xff && data[1] == 0xd8 &&
                 data[2] == 0xff && data[3] == 0xe0 &&
                 data[6] == 'J' && data[7] == 'F' && data[8] == 'I' &&
@@ -15703,7 +15707,7 @@ static void test_codec_jpeg_jfif_density(void)
     data[13] = 1;   /* dots/inch */
     data[14] = 1; data[15] = 44;   /* 300 dpi */
     data[16] = 0; data[17] = 150;  /* 150 dpi */
-    memset(&image, 0, sizeof(image));
+    XMemset(&image, 0, sizeof(image));
     XImage_init(&image);
     expect_true(XImageCodec_decode(XByteArray_data(bytes),
                                    XByteArray_size_base((const XContainer*)bytes),
@@ -15745,7 +15749,7 @@ static void test_codec_jpeg_metadata(void)
     XByteArray* copied = NULL;
     bool ok;
 
-    memset(&source, 0, sizeof(source));
+    XMemset(&source, 0, sizeof(source));
     XImage_init_ex(&source, 8, 6, XImageFormat_ARGB32);
     for (int y = 0; y < 6; ++y)
         for (int x = 0; x < 8; ++x)
@@ -15754,14 +15758,14 @@ static void test_codec_jpeg_metadata(void)
                             (uint32_t)(y * 37) << 8 | 0x44u);
     XImage_setText_2(&source, "Description", "jpeg description");
     XImage_setText_2(&source, "Author", "XinYueC");
-    memset(&profile, 0, sizeof(profile));
+    XMemset(&profile, 0, sizeof(profile));
     profile.m_iccData = icc;
     profile.m_iccSize = sizeof(icc);
     expect_true(XImageCodecInternal_setColorProfile(&source, &profile),
                 "JPEG 元数据夹具设置 ICC 侧车");
 
     encoded = XByteArray_create();
-    memset(&decoded, 0, sizeof(decoded));
+    XMemset(&decoded, 0, sizeof(decoded));
     XImage_init(&decoded);
     ok = encoded && XImageCodec_encode(&source, XImageCodecFormat_Jpeg,
                                        90, encoded);
@@ -15780,7 +15784,7 @@ static void test_codec_jpeg_metadata(void)
     expect_true(ok && copied && XImageCodecInternal_copyIccProfile(&decoded,
                                                                     copied) &&
                 XByteArray_size_base((const XContainer*)copied) == sizeof(icc) &&
-                memcmp(XByteArray_data(copied), icc, sizeof(icc)) == 0,
+                XMemcmp(XByteArray_data(copied), icc, sizeof(icc)) == 0,
                 "JPEG APP2 ICC 原始字节往返一致");
     XClassDeinit(&decoded);
     XClassDeinit(&source);
@@ -15799,11 +15803,11 @@ static void test_codec_jpeg_exif_transformation(void)
     int transformation;
 
     for (orientation = 1; orientation <= 8; ++orientation) {
-        memset(jpeg, 0, sizeof(jpeg));
+        XMemset(jpeg, 0, sizeof(jpeg));
         jpeg[0] = 0xff; jpeg[1] = 0xd8;       /* SOI */
         jpeg[2] = 0xff; jpeg[3] = 0xe1;       /* APP1 */
         jpeg[4] = 0x00; jpeg[5] = 0x22;       /* 32-byte payload + length */
-        memcpy(jpeg + 6, "Exif\0\0", 6);
+        XMemcpy(jpeg + 6, "Exif\0\0", 6);
         jpeg[12] = 'I'; jpeg[13] = 'I';       /* little-endian TIFF */
         jpeg[14] = 0x2a; jpeg[15] = 0x00;
         jpeg[16] = 0x08; jpeg[17] = 0x00;     /* first IFD offset */
@@ -15824,11 +15828,11 @@ static void test_codec_jpeg_exif_transformation(void)
     }
 
     /* 同一 Orientation=8 的大端 TIFF，覆盖 Qt 的 II/MM 双字节序读取。 */
-    memset(jpeg, 0, sizeof(jpeg));
+    XMemset(jpeg, 0, sizeof(jpeg));
     jpeg[0] = 0xff; jpeg[1] = 0xd8;
     jpeg[2] = 0xff; jpeg[3] = 0xe1;
     jpeg[4] = 0x00; jpeg[5] = 0x22;
-    memcpy(jpeg + 6, "Exif\0\0", 6);
+    XMemcpy(jpeg + 6, "Exif\0\0", 6);
     jpeg[12] = 'M'; jpeg[13] = 'M';
     jpeg[14] = 0x00; jpeg[15] = 0x2a;
     jpeg[16] = 0x00; jpeg[17] = 0x00; jpeg[18] = 0x00; jpeg[19] = 0x08;
@@ -15860,7 +15864,7 @@ static void test_codec_svg_vector_render(void)
     uint32_t v;
 
     /* 线性渐变：左红右蓝 */
-    memset(&image, 0, sizeof(image));
+    XMemset(&image, 0, sizeof(image));
     XImage_init(&image);
     expect_true(codec_svg_vector_decode(
         "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"4\" height=\"4\">"
@@ -16054,7 +16058,7 @@ static void test_codec_gif_animation(void)
     }
 
     /* 多帧 GIF 的单帧解码仍可用 */
-    memset(&image, 0, sizeof(image));
+    XMemset(&image, 0, sizeof(image));
     XImage_init(&image);
     expect_true(XImageCodec_decode(kCodecGifAnimFixture,
                                    kCodecGifAnimFixtureSize,
@@ -16113,7 +16117,7 @@ static void test_codec_gif_animation(void)
             if (handlerOpened && builtin && gifFormat)
                 gifHandler = XImageIOPlugin_create_base(
                     builtin, (XIODevice*)&movieFile, gifFormat);
-            memset(&animationOption, 0, sizeof(animationOption));
+            XMemset(&animationOption, 0, sizeof(animationOption));
             expect_true(handlerOpened && gifHandler &&
                             XImageIOHandler_supportsOption_base(
                                 gifHandler, XImageIOHandlerOption_Animation),
@@ -16138,9 +16142,9 @@ static void test_codec_gif_animation(void)
             XImage first;
             XImage second;
             XImageReader_init_file_2(&reader, "xgui_movie_anim.gif", "gif");
-            memset(&first, 0, sizeof(first));
+            XMemset(&first, 0, sizeof(first));
             XImage_init(&first);
-            memset(&second, 0, sizeof(second));
+            XMemset(&second, 0, sizeof(second));
             XImage_init(&second);
             expect_true(XImageReader_currentImageNumber(&reader) == -1,
                         "XImageReader GIF 首次 read 前帧号为 -1");
@@ -16164,11 +16168,11 @@ static void test_codec_gif_animation(void)
                 XImage third;
                 XImage fourth;
                 XImage afterLast;
-                memset(&third, 0, sizeof(third));
+                XMemset(&third, 0, sizeof(third));
                 XImage_init(&third);
-                memset(&fourth, 0, sizeof(fourth));
+                XMemset(&fourth, 0, sizeof(fourth));
                 XImage_init(&fourth);
-                memset(&afterLast, 0, sizeof(afterLast));
+                XMemset(&afterLast, 0, sizeof(afterLast));
                 XImage_init(&afterLast);
                 expect_true(XImageReader_read(&reader, &third) &&
                             XImageReader_currentImageNumber(&reader) == 2,
@@ -16192,7 +16196,7 @@ static void test_codec_gif_animation(void)
             XImageReader jumpReader;
             XImage jumped;
             XImageReader_init_file_2(&jumpReader, "xgui_movie_anim.gif", "gif");
-            memset(&jumped, 0, sizeof(jumped));
+            XMemset(&jumped, 0, sizeof(jumped));
             XImage_init(&jumped);
             expect_true(XImageReader_jumpToImage(&jumpReader, 2) &&
                         XImageReader_read(&jumpReader, &jumped) &&
@@ -16293,12 +16297,12 @@ static void test_codec_upper_layer_files(void)
     XImage source, loaded;
     size_t i;
 
-    memset(&source, 0, sizeof(source));
+    XMemset(&source, 0, sizeof(source));
     XImage_init_ex(&source, 3, 2, XImageFormat_ARGB32);
     XImage_fill(&source, 0xff336699u);
     XImage_setPixel(&source, 0, 1, 0x80123456u);
     for (i = 0; i < sizeof(files) / sizeof(files[0]); ++i) {
-        memset(&loaded, 0, sizeof(loaded));
+        XMemset(&loaded, 0, sizeof(loaded));
         XImage_init(&loaded);
         expect_true(XImage_save_2(&source, files[i], fmts[i], -1) &&
                     XImage_load_2(&loaded, files[i], fmts[i]),
@@ -16336,7 +16340,7 @@ static void test_codec_upper_layer_devices(void)
     XString* fileName = NULL;
     size_t i;
 
-    memset(&source, 0, sizeof(source));
+    XMemset(&source, 0, sizeof(source));
     XImage_init_ex(&source, 2, 2, XImageFormat_ARGB32);
     XImage_fill(&source, 0xffabcdefu);
     for (i = 0; i < sizeof(files) / sizeof(files[0]); ++i) {
@@ -16355,7 +16359,7 @@ static void test_codec_upper_layer_devices(void)
         XFile_init_2(&file, fileName);
         if (XFile_open_2(&file, XIODevice_ReadOnly, 0)) {
             XImageReader_init_device_2(&reader, (XIODevice*)&file, fmts[i]);
-            memset(&loaded, 0, sizeof(loaded));
+            XMemset(&loaded, 0, sizeof(loaded));
             XImage_init(&loaded);
             {
                 XSize probedSize;
@@ -16458,25 +16462,25 @@ static void test_image_equals_qt_semantics(void)
                                     0, 0, 0, 0 };
     uint8_t* rgbBits;
 
-    memset(&argbLeft, 0, sizeof(argbLeft));
+    XMemset(&argbLeft, 0, sizeof(argbLeft));
     XImage_init(&argbLeft);
-    memset(&argbRight, 0, sizeof(argbRight));
+    XMemset(&argbRight, 0, sizeof(argbRight));
     XImage_init(&argbRight);
-    memset(&indexedLeft, 0, sizeof(indexedLeft));
+    XMemset(&indexedLeft, 0, sizeof(indexedLeft));
     XImage_init(&indexedLeft);
-    memset(&indexedRight, 0, sizeof(indexedRight));
+    XMemset(&indexedRight, 0, sizeof(indexedRight));
     XImage_init(&indexedRight);
-    memset(&rgbLeft, 0, sizeof(rgbLeft));
+    XMemset(&rgbLeft, 0, sizeof(rgbLeft));
     XImage_init(&rgbLeft);
-    memset(&rgbRight, 0, sizeof(rgbRight));
+    XMemset(&rgbRight, 0, sizeof(rgbRight));
     XImage_init(&rgbRight);
-    memset(&paddedLeft, 0, sizeof(paddedLeft));
+    XMemset(&paddedLeft, 0, sizeof(paddedLeft));
     XImage_init(&paddedLeft);
-    memset(&paddedRight, 0, sizeof(paddedRight));
+    XMemset(&paddedRight, 0, sizeof(paddedRight));
     XImage_init(&paddedRight);
-    memset(&swapLeft, 0, sizeof(swapLeft));
+    XMemset(&swapLeft, 0, sizeof(swapLeft));
     XImage_init(&swapLeft);
-    memset(&swapRight, 0, sizeof(swapRight));
+    XMemset(&swapRight, 0, sizeof(swapRight));
     XImage_init(&swapRight);
 
     XImage_init_ex(&argbLeft, 2, 1, XImageFormat_ARGB32);
@@ -16517,13 +16521,13 @@ static void test_image_equals_qt_semantics(void)
     XImage_init_ex(&rgbLeft, 1, 1, XImageFormat_RGB32);
     XImage_init_ex(&rgbRight, 1, 1, XImageFormat_RGB32);
     rgbBits = XImage_bits(&rgbLeft);
-    if (rgbBits) memcpy(rgbBits, &(uint32_t){ 0x80112233u }, sizeof(uint32_t));
+    if (rgbBits) XMemcpy(rgbBits, &(uint32_t){ 0x80112233u }, sizeof(uint32_t));
     rgbBits = XImage_bits(&rgbRight);
-    if (rgbBits) memcpy(rgbBits, &(uint32_t){ 0xff112233u }, sizeof(uint32_t));
+    if (rgbBits) XMemcpy(rgbBits, &(uint32_t){ 0xff112233u }, sizeof(uint32_t));
     expect_true(XImage_equals(&rgbLeft, &rgbRight),
                 "QImage RGB32 equality ignores undefined alpha storage");
     rgbBits = XImage_bits(&rgbRight);
-    if (rgbBits) memcpy(rgbBits, &(uint32_t){ 0xff112234u }, sizeof(uint32_t));
+    if (rgbBits) XMemcpy(rgbBits, &(uint32_t){ 0xff112234u }, sizeof(uint32_t));
     expect_true(XImage_notEquals(&rgbLeft, &rgbRight),
                 "QImage RGB32 equality compares RGB storage bits");
 
@@ -16748,41 +16752,41 @@ static void test_image_pixel_contract(void)
         }
     }
 
-    memset(&copy, 0, sizeof(copy));
+    XMemset(&copy, 0, sizeof(copy));
     XImage_init(&copy);
-    memset(&pm64, 0, sizeof(pm64));
+    XMemset(&pm64, 0, sizeof(pm64));
     XImage_init(&pm64);
-    memset(&converted, 0, sizeof(converted));
+    XMemset(&converted, 0, sizeof(converted));
     XImage_init(&converted);
-    memset(&indexedColorTransformed, 0, sizeof(indexedColorTransformed));
+    XMemset(&indexedColorTransformed, 0, sizeof(indexedColorTransformed));
     XImage_init(&indexedColorTransformed);
-    memset(&grayscale, 0, sizeof(grayscale));
+    XMemset(&grayscale, 0, sizeof(grayscale));
     XImage_init(&grayscale);
-    memset(&cmyk, 0, sizeof(cmyk));
+    XMemset(&cmyk, 0, sizeof(cmyk));
     XImage_init(&cmyk);
-    memset(&sameSpace, 0, sizeof(sameSpace));
+    XMemset(&sameSpace, 0, sizeof(sameSpace));
     XImage_init(&sameSpace);
-    memset(&grayTransformed, 0, sizeof(grayTransformed));
+    XMemset(&grayTransformed, 0, sizeof(grayTransformed));
     XImage_init(&grayTransformed);
-    memset(&reinterpret, 0, sizeof(reinterpret));
+    XMemset(&reinterpret, 0, sizeof(reinterpret));
     XImage_init(&reinterpret);
-    memset(&reinterpretCopy, 0, sizeof(reinterpretCopy));
+    XMemset(&reinterpretCopy, 0, sizeof(reinterpretCopy));
     XImage_init(&reinterpretCopy);
-    memset(&monoSwap, 0, sizeof(monoSwap));
+    XMemset(&monoSwap, 0, sizeof(monoSwap));
     XImage_init(&monoSwap);
-    memset(&gray8, 0, sizeof(gray8));
+    XMemset(&gray8, 0, sizeof(gray8));
     XImage_init(&gray8);
-    memset(&gray8Swap, 0, sizeof(gray8Swap));
+    XMemset(&gray8Swap, 0, sizeof(gray8Swap));
     XImage_init(&gray8Swap);
-    memset(&alpha8, 0, sizeof(alpha8));
+    XMemset(&alpha8, 0, sizeof(alpha8));
     XImage_init(&alpha8);
-    memset(&alpha8Swap, 0, sizeof(alpha8Swap));
+    XMemset(&alpha8Swap, 0, sizeof(alpha8Swap));
     XImage_init(&alpha8Swap);
-    memset(&transferSource, 0, sizeof(transferSource));
+    XMemset(&transferSource, 0, sizeof(transferSource));
     XImage_init(&transferSource);
-    memset(&transferTarget, 0, sizeof(transferTarget));
+    XMemset(&transferTarget, 0, sizeof(transferTarget));
     XImage_init(&transferTarget);
-    memset(&premultiplied, 0, sizeof(premultiplied));
+    XMemset(&premultiplied, 0, sizeof(premultiplied));
     XImage_init_ex(&premultiplied, 1, 1, XImageFormat_ARGB32_Premultiplied);
     XImage_setText_2(&premultiplied, "foo", "bar");
     XImage_setText_2(&premultiplied, "foo2", "bar2");
@@ -16919,7 +16923,7 @@ static void test_image_pixel_contract(void)
                 XColorSpaceTransfer_Linear, 0.0f);
             XImage explicitFormat;
             XColorSpace explicitSpace;
-            memset(&explicitFormat, 0, sizeof(explicitFormat));
+            XMemset(&explicitFormat, 0, sizeof(explicitFormat));
             XImage_init(&explicitFormat);
             XImage_convertedToColorSpace_2(&premultiplied, targetGray,
                                             XImageFormat_Grayscale8, 0,
@@ -16993,22 +16997,22 @@ static void test_image_pixel_contract(void)
     {
         uint16_t channel;
         const uint8_t* raw = XImage_bits(&pm64);
-        memcpy(&channel, raw, sizeof(channel));
+        XMemcpy(&channel, raw, sizeof(channel));
         expect_true(channel == 0x4040u,
                     "fill(uint) keeps unpremultiplied red in RGBA64 storage");
-        memcpy(&channel, raw + 2, sizeof(channel));
+        XMemcpy(&channel, raw + 2, sizeof(channel));
         expect_true(channel == 0x2020u,
                     "fill(uint) keeps unpremultiplied green in RGBA64 storage");
-        memcpy(&channel, raw + 4, sizeof(channel));
+        XMemcpy(&channel, raw + 4, sizeof(channel));
         expect_true(channel == 0x1010u,
                     "fill(uint) keeps unpremultiplied blue in RGBA64 storage");
-        memcpy(&channel, raw + 6, sizeof(channel));
+        XMemcpy(&channel, raw + 6, sizeof(channel));
         expect_true(channel == 0x8080u,
                     "fill(uint) keeps unpremultiplied alpha in RGBA64 storage");
     }
     XClassDeinit(&pm64);
 
-    memset(&rgba, 0, sizeof(rgba));
+    XMemset(&rgba, 0, sizeof(rgba));
     XImage_init_ex(&rgba, 2, 1, XImageFormat_RGBA8888);
     XImage_setPixel(&rgba, 0, 0, 0x80402010u);
     expect_true(XImage_pixel(&rgba, 0, 0) == 0x80402010u,
@@ -17059,7 +17063,7 @@ static void test_image_pixel_contract(void)
     {
         const uint32_t monoPalette[2] = { 0xff102030u, 0xff405060u };
         int64_t monoKey;
-        memset(&mono, 0, sizeof(mono));
+        XMemset(&mono, 0, sizeof(mono));
         XImage_init_ex(&mono, 1, 1, XImageFormat_Mono);
         XImage_setColorTable(&mono, monoPalette, 2);
         XImage_setPixel(&mono, 0, 0, 1);
@@ -17086,7 +17090,7 @@ static void test_image_pixel_contract(void)
                 XImage_pixel(&alpha8Swap, 0, 0) == XImage_pixel(&alpha8, 0, 0),
                 "rgbSwapped shares Alpha8 data without changing pixels");
 
-    memset(&indexed, 0, sizeof(indexed));
+    XMemset(&indexed, 0, sizeof(indexed));
     XImage_init_ex(&indexed, 1, 1, XImageFormat_Indexed8);
     XImage_setColorSpace(&indexed, XColorSpace_sRgb());
     expect_true(XImage_hasColorSpace(&indexed),
@@ -17096,7 +17100,7 @@ static void test_image_pixel_contract(void)
         const uint32_t firstColor = palette[0];
         XColorSpace displayP3 = XColorSpace_create_named(XColorSpaceNamed_DisplayP3);
         XImage indexedSource;
-        memset(&indexedSource, 0, sizeof(indexedSource));
+        XMemset(&indexedSource, 0, sizeof(indexedSource));
         XImage_init(&indexedSource);
         XImage_init_ex(&indexedSource, 2, 1, XImageFormat_Indexed8);
         XImage_setColorTable(&indexedSource, palette, 2);
@@ -17262,16 +17266,16 @@ static void test_image_color_transform_native_precision(void)
     uint16_t nativeChannels[4] = { 0, 0, 0, 0 };
     uint16_t compatChannels[4] = { 0, 0, 0, 0 };
 
-    memset(&source, 0, sizeof(source));
+    XMemset(&source, 0, sizeof(source));
     XImage_init(&source);
-    memset(&nativeResult, 0, sizeof(nativeResult));
+    XMemset(&nativeResult, 0, sizeof(nativeResult));
     XImage_init(&nativeResult);
-    memset(&compatResult, 0, sizeof(compatResult));
+    XMemset(&compatResult, 0, sizeof(compatResult));
     XImage_init(&compatResult);
-    memset(&compat64, 0, sizeof(compat64));
+    XMemset(&compat64, 0, sizeof(compat64));
     XImage_init(&compat64);
     XImage_init_ex(&source, 1, 1, XImageFormat_RGBA64);
-    memcpy(XImage_bits(&source), sourceChannels, sizeof(sourceChannels));
+    XMemcpy(XImage_bits(&source), sourceChannels, sizeof(sourceChannels));
     XImage_setColorSpace(&source, XColorSpace_sRgb());
     target = XColorSpace_sRgbLinear();
 
@@ -17282,9 +17286,9 @@ static void test_image_color_transform_native_precision(void)
     XImage_convertToFormat(&compatResult, XImageFormat_RGBA64, 0, &compat64);
     if (!XImage_isNull(&nativeResult) && !XImage_isNull(&compat64))
     {
-        memcpy(nativeChannels, XImage_constBits(&nativeResult),
+        XMemcpy(nativeChannels, XImage_constBits(&nativeResult),
                sizeof(nativeChannels));
-        memcpy(compatChannels, XImage_constBits(&compat64),
+        XMemcpy(compatChannels, XImage_constBits(&compat64),
                sizeof(compatChannels));
     }
     expect_true(!XImage_isNull(&nativeResult) && !XImage_isNull(&compat64) &&
@@ -17325,30 +17329,30 @@ static void test_image_color_transform_float_precision(void)
     uint16_t integerResultChannels[4] = { 0, 0, 0, 0 };
     uint16_t directIntegerChannels[4] = { 0, 0, 0, 0 };
 
-    memset(&source, 0, sizeof(source));
+    XMemset(&source, 0, sizeof(source));
     XImage_init(&source);
-    memset(&transformed, 0, sizeof(transformed));
+    XMemset(&transformed, 0, sizeof(transformed));
     XImage_init(&transformed);
-    memset(&extendedSource, 0, sizeof(extendedSource));
+    XMemset(&extendedSource, 0, sizeof(extendedSource));
     XImage_init(&extendedSource);
-    memset(&extendedResult, 0, sizeof(extendedResult));
+    XMemset(&extendedResult, 0, sizeof(extendedResult));
     XImage_init(&extendedResult);
-    memset(&packedSource, 0, sizeof(packedSource));
+    XMemset(&packedSource, 0, sizeof(packedSource));
     XImage_init(&packedSource);
-    memset(&packedResult, 0, sizeof(packedResult));
+    XMemset(&packedResult, 0, sizeof(packedResult));
     XImage_init(&packedResult);
-    memset(&integerResult, 0, sizeof(integerResult));
+    XMemset(&integerResult, 0, sizeof(integerResult));
     XImage_init(&integerResult);
-    memset(&directInteger, 0, sizeof(directInteger));
+    XMemset(&directInteger, 0, sizeof(directInteger));
     XImage_init(&directInteger);
     XImage_init_ex(&source, 1, 1, XImageFormat_RGBA32FPx4);
-    memcpy(XImage_bits(&source), sourceChannels, sizeof(sourceChannels));
+    XMemcpy(XImage_bits(&source), sourceChannels, sizeof(sourceChannels));
     XImage_setColorSpace(&source, XColorSpace_sRgb());
     target = XColorSpace_sRgbLinear();
     XImage_convertedToColorSpace_2(&source, target, XImageFormat_RGBA32FPx4,
                                     0, &transformed);
     if (!XImage_isNull(&transformed))
-        memcpy(transformedChannels, XImage_constBits(&transformed),
+        XMemcpy(transformedChannels, XImage_constBits(&transformed),
                sizeof(transformedChannels));
     expect_true(!XImage_isNull(&transformed) &&
                 transformedChannels[0] > 0.0f &&
@@ -17357,7 +17361,7 @@ static void test_image_color_transform_float_precision(void)
                 fabsf(transformedChannels[3] - sourceChannels[3]) < 1.0e-6f,
                 "QImage floating-point color transform preserves native precision");
     if (!XImage_isNull(&source))
-        memcpy(sourceAfterChannels, XImage_constBits(&source),
+        XMemcpy(sourceAfterChannels, XImage_constBits(&source),
                sizeof(sourceAfterChannels));
     expect_true(sourceAfterChannels[0] == sourceChannels[0] &&
                 sourceAfterChannels[1] == sourceChannels[1] &&
@@ -17365,14 +17369,14 @@ static void test_image_color_transform_float_precision(void)
                 sourceAfterChannels[3] == sourceChannels[3],
                 "QImage color transform keeps a copied source image unchanged");
     XImage_init_ex(&extendedSource, 1, 1, XImageFormat_RGBA32FPx4);
-    memcpy(XImage_bits(&extendedSource), extendedChannels,
+    XMemcpy(XImage_bits(&extendedSource), extendedChannels,
            sizeof(extendedChannels));
     XImage_setColorSpace(&extendedSource, XColorSpace_sRgb());
     XImage_convertedToColorSpace_2(&extendedSource, target,
                                     XImageFormat_RGBA32FPx4, 0,
                                     &extendedResult);
     if (!XImage_isNull(&extendedResult))
-        memcpy(extendedResultChannels, XImage_constBits(&extendedResult),
+        XMemcpy(extendedResultChannels, XImage_constBits(&extendedResult),
                sizeof(extendedResultChannels));
     expect_true(!XImage_isNull(&extendedResult) &&
                 extendedResultChannels[0] < -0.01f &&
@@ -17387,7 +17391,7 @@ static void test_image_color_transform_float_precision(void)
                                     XImageFormat_RGBA32FPx4, 0,
                                     &packedResult);
     if (!XImage_isNull(&packedResult))
-        memcpy(packedResultChannels, XImage_constBits(&packedResult),
+        XMemcpy(packedResultChannels, XImage_constBits(&packedResult),
                sizeof(packedResultChannels));
     expect_true(!XImage_isNull(&packedResult) &&
                 packedResultChannels[0] > 0.2f &&
@@ -17399,7 +17403,7 @@ static void test_image_color_transform_float_precision(void)
     XImage_convertedToColorSpace_2(&source, target, XImageFormat_RGBA64,
                                     0, &integerResult);
     if (!XImage_isNull(&integerResult))
-        memcpy(integerResultChannels, XImage_constBits(&integerResult),
+        XMemcpy(integerResultChannels, XImage_constBits(&integerResult),
                sizeof(integerResultChannels));
     expect_true(!XImage_isNull(&integerResult) &&
                 integerResultChannels[0] > 0u &&
@@ -17411,7 +17415,7 @@ static void test_image_color_transform_float_precision(void)
 
     XImage_convertToFormat(&source, XImageFormat_RGBA64, 0, &directInteger);
     if (!XImage_isNull(&directInteger))
-        memcpy(directIntegerChannels, XImage_constBits(&directInteger),
+        XMemcpy(directIntegerChannels, XImage_constBits(&directInteger),
                sizeof(directIntegerChannels));
     expect_true(!XImage_isNull(&directInteger) &&
                 directIntegerChannels[0] > 8080u &&
@@ -17464,11 +17468,11 @@ static void test_image_color_profile_sidecar(void)
     uint8_t bits = 0;
     bool twoWay = false;
 
-    memset(&source, 0, sizeof(source));
+    XMemset(&source, 0, sizeof(source));
     XImage_init(&source);
-    memset(&alias, 0, sizeof(alias));
+    XMemset(&alias, 0, sizeof(alias));
     XImage_init(&alias);
-    memset(&clone, 0, sizeof(clone));
+    XMemset(&clone, 0, sizeof(clone));
     XImage_init(&clone);
     XByteArray_init(&iccOut, true);
     XByteArray_init(&aliasIccOut, true);
@@ -17476,7 +17480,7 @@ static void test_image_color_profile_sidecar(void)
     XImage_init_ex(&source, 2, 1, XImageFormat_ARGB32);
     XImage_setColorSpace(&source, XColorSpace_sRgb());
 
-    memset(&spec, 0, sizeof(spec));
+    XMemset(&spec, 0, sizeof(spec));
     spec.m_iccData = iccData;
     spec.m_iccSize = sizeof(iccData);
     spec.m_lutData[0] = lutR;
@@ -17490,19 +17494,19 @@ static void test_image_color_profile_sidecar(void)
                 "ICC/LUT 资源设置成功并复制输入数据");
     expect_true(XImageCodecInternal_copyIccProfile(&source, &iccOut) &&
                 XByteArray_size_base((const XContainer*)&iccOut) == sizeof(iccData) &&
-                memcmp(XByteArray_data(&iccOut), iccData, sizeof(iccData)) == 0,
+                XMemcmp(XByteArray_data(&iccOut), iccData, sizeof(iccData)) == 0,
                 "ICC 原始字节可完整复制");
     expect_true(XImageCodecInternal_copyLut(&source, 0, lutROut,
                                             sizeof(lutROut), &elements,
                                             &bits, &twoWay) &&
                 elements == 2u && bits == 16u && twoWay &&
-                memcmp(lutROut, lutR, sizeof(lutR)) == 0,
+                XMemcmp(lutROut, lutR, sizeof(lutR)) == 0,
                 "16 位双向 LUT 保留元素和方向标记");
     expect_true(XImageCodecInternal_copyLut(&source, 1, lutGOut,
                                             sizeof(lutGOut), &elements,
                                             &bits, &twoWay) &&
                 elements == 3u && bits == 8u && !twoWay &&
-                memcmp(lutGOut, lutG, sizeof(lutG)) == 0,
+                XMemcmp(lutGOut, lutG, sizeof(lutG)) == 0,
                 "8 位单向 LUT 可按通道复制");
     expect_true(!XImageCodecInternal_copyLut(&source, 0, lutROut,
                                              sizeof(lutROut) - 1u,
@@ -17512,21 +17516,21 @@ static void test_image_color_profile_sidecar(void)
     XClassCopy(&clone, &source);
     expect_true(XImageCodecInternal_copyIccProfile(&clone, &aliasIccOut) &&
                 XByteArray_size_base((const XContainer*)&aliasIccOut) == sizeof(iccData) &&
-                memcmp(XByteArray_data(&aliasIccOut), iccData, sizeof(iccData)) == 0,
+                XMemcmp(XByteArray_data(&aliasIccOut), iccData, sizeof(iccData)) == 0,
                 "图像复制共享 ICC 侧车资源");
 
-    memset(&replacement, 0, sizeof(replacement));
+    XMemset(&replacement, 0, sizeof(replacement));
     replacement.m_iccData = replacementIcc;
     replacement.m_iccSize = sizeof(replacementIcc);
     XClassCopy(&alias, &source);
     expect_true(XImageCodecInternal_setColorProfile(&alias, &replacement) &&
                 XImageCodecInternal_copyIccProfile(&alias, &aliasIccOut) &&
                 XByteArray_size_base((const XContainer*)&aliasIccOut) == sizeof(replacementIcc) &&
-                memcmp(XByteArray_data(&aliasIccOut), replacementIcc,
+                XMemcmp(XByteArray_data(&aliasIccOut), replacementIcc,
                        sizeof(replacementIcc)) == 0 &&
                 XImageCodecInternal_copyIccProfile(&source, &iccOut) &&
                 XByteArray_size_base((const XContainer*)&iccOut) == sizeof(iccData) &&
-                memcmp(XByteArray_data(&iccOut), iccData, sizeof(iccData)) == 0,
+                XMemcmp(XByteArray_data(&iccOut), iccData, sizeof(iccData)) == 0,
                 "修改共享图像的 ICC 资源只分离当前副本");
 
     XImage_setColorSpace(&source, XColorSpace_sRgbLinear());
@@ -17536,7 +17540,7 @@ static void test_image_color_profile_sidecar(void)
                 XByteArray_size_base((const XContainer*)&iccOut) == sizeof(iccData),
                 "改变色彩空间清除当前资源但保留共享副本资源");
 
-    memset(&invalidLut, 0, sizeof(invalidLut));
+    XMemset(&invalidLut, 0, sizeof(invalidLut));
     invalidLut.m_lutData[0] = invalidValues;
     invalidLut.m_lutElements[0] = 2u;
     invalidLut.m_lutBits[0] = 16u;
@@ -17545,7 +17549,7 @@ static void test_image_color_profile_sidecar(void)
     expect_true(!XImageCodecInternal_setColorProfile(&clone, &invalidLut) &&
                 XImageCodecInternal_copyIccProfile(&clone, &iccOut) &&
                 XByteArray_size_base((const XContainer*)&iccOut) == sizeof(iccData) &&
-                memcmp(XByteArray_data(&iccOut), iccData, sizeof(iccData)) == 0,
+                XMemcmp(XByteArray_data(&iccOut), iccData, sizeof(iccData)) == 0,
                 "非单调双向 LUT 被拒绝且不替换已有资源");
 
     expect_true(XImageCodecInternal_setColorProfile(&source, NULL) &&
@@ -17589,33 +17593,33 @@ static void test_image_mask_qt_semantics(void)
     XPoint sourceOffset;
     XPoint maskOffset;
 
-    memset(&image, 0, sizeof(image));
+    XMemset(&image, 0, sizeof(image));
     XImage_init(&image);
-    memset(&alphaMask, 0, sizeof(alphaMask));
+    XMemset(&alphaMask, 0, sizeof(alphaMask));
     XImage_init(&alphaMask);
-    memset(&rgb32, 0, sizeof(rgb32));
+    XMemset(&rgb32, 0, sizeof(rgb32));
     XImage_init(&rgb32);
-    memset(&mono, 0, sizeof(mono));
+    XMemset(&mono, 0, sizeof(mono));
     XImage_init(&mono);
-    memset(&rgbMask, 0, sizeof(rgbMask));
+    XMemset(&rgbMask, 0, sizeof(rgbMask));
     XImage_init(&rgbMask);
-    memset(&rgbMaskOut, 0, sizeof(rgbMaskOut));
+    XMemset(&rgbMaskOut, 0, sizeof(rgbMaskOut));
     XImage_init(&rgbMaskOut);
-    memset(&premultipliedMaskSource, 0, sizeof(premultipliedMaskSource));
+    XMemset(&premultipliedMaskSource, 0, sizeof(premultipliedMaskSource));
     XImage_init(&premultipliedMaskSource);
-    memset(&premultipliedMask, 0, sizeof(premultipliedMask));
+    XMemset(&premultipliedMask, 0, sizeof(premultipliedMask));
     XImage_init(&premultipliedMask);
-    memset(&premultipliedHeuristicSource, 0, sizeof(premultipliedHeuristicSource));
+    XMemset(&premultipliedHeuristicSource, 0, sizeof(premultipliedHeuristicSource));
     XImage_init(&premultipliedHeuristicSource);
-    memset(&premultipliedHeuristicMask, 0, sizeof(premultipliedHeuristicMask));
+    XMemset(&premultipliedHeuristicMask, 0, sizeof(premultipliedHeuristicMask));
     XImage_init(&premultipliedHeuristicMask);
-    memset(&heuristic, 0, sizeof(heuristic));
+    XMemset(&heuristic, 0, sizeof(heuristic));
     XImage_init(&heuristic);
-    memset(&heuristicLoose, 0, sizeof(heuristicLoose));
+    XMemset(&heuristicLoose, 0, sizeof(heuristicLoose));
     XImage_init(&heuristicLoose);
-    memset(&diffuseSource, 0, sizeof(diffuseSource));
+    XMemset(&diffuseSource, 0, sizeof(diffuseSource));
     XImage_init(&diffuseSource);
-    memset(&diffuseMask, 0, sizeof(diffuseMask));
+    XMemset(&diffuseMask, 0, sizeof(diffuseMask));
     XImage_init(&diffuseMask);
 
     XImage_init_ex(&image, 3, 1, XImageFormat_ARGB32);
@@ -17834,10 +17838,10 @@ static void test_image_format_mapping_and_color_fill(void)
     /* Qt qimage.cpp:4550-4580 first chooses qt_alphaVersionForPainting(),
        then performs DestinationIn.  Verify both format-preserving upgrade
        and multiplication of an already present alpha channel. */
-    memset(&alphaTarget, 0, sizeof(alphaTarget));
+    XMemset(&alphaTarget, 0, sizeof(alphaTarget));
     XImage_init_ex(&alphaTarget, 1, 1, XImageFormat_ARGB32_Premultiplied);
     XImage_setPixel(&alphaTarget, 0, 0, 0xff804020u);
-    memset(&alphaSource, 0, sizeof(alphaSource));
+    XMemset(&alphaSource, 0, sizeof(alphaSource));
     XImage_init_ex(&alphaSource, 1, 1, XImageFormat_Alpha8);
     XImage_bits(&alphaSource)[0] = 0x80u;
     expect_true(XImage_setAlphaChannel(&alphaTarget, &alphaSource) &&
@@ -17850,7 +17854,7 @@ static void test_image_format_mapping_and_color_fill(void)
 
     /* qimage_p.h:297-302 maps Format_Alpha8 to ARGB32_Premultiplied before
        painting; retaining Alpha8 here would diverge from Qt's format result. */
-    memset(&alphaTarget8, 0, sizeof(alphaTarget8));
+    XMemset(&alphaTarget8, 0, sizeof(alphaTarget8));
     XImage_init_ex(&alphaTarget8, 1, 1, XImageFormat_Alpha8);
     XImage_bits(&alphaTarget8)[0] = 0x40u;
     expect_true(XImage_setAlphaChannel(&alphaTarget8, &alphaSource) &&
@@ -17860,7 +17864,7 @@ static void test_image_format_mapping_and_color_fill(void)
 
     /* qimage_p.h:265-310 preserves the native alpha-capable depth where a
        compatible format exists; RGB16 therefore becomes ARGB8565PM. */
-    memset(&alphaTarget16, 0, sizeof(alphaTarget16));
+    XMemset(&alphaTarget16, 0, sizeof(alphaTarget16));
     XImage_init_ex(&alphaTarget16, 1, 1, XImageFormat_RGB16);
     XImage_fill(&alphaTarget16, 0x0000ffffu);
     expect_true(XImage_setAlphaChannel(&alphaTarget16, &alphaSource) &&
@@ -17871,7 +17875,7 @@ static void test_image_format_mapping_and_color_fill(void)
     /* Qt draws a differently sized source into the target rectangle.  The
        lightweight C99 implementation uses nearest-neighbor sampling for
        this path, so a 1x1 source must cover every target pixel. */
-    memset(&alphaSmallSource, 0, sizeof(alphaSmallSource));
+    XMemset(&alphaSmallSource, 0, sizeof(alphaSmallSource));
     XImage_init_ex(&alphaSmallSource, 1, 1, XImageFormat_Alpha8);
     XImage_bits(&alphaSmallSource)[0] = 0x80u;
     XClassDeinit(&alphaTarget16);
@@ -17882,7 +17886,7 @@ static void test_image_format_mapping_and_color_fill(void)
                 (XImage_pixel(&alphaTarget16, 1, 1) & 0xff000000u) == 0x80000000u,
                 "QImage setAlphaChannel scales a smaller source over the target");
 
-    memset(&image, 0, sizeof(image));
+    XMemset(&image, 0, sizeof(image));
     XImage_init_ex(&image, 1, 1, XImageFormat_ARGB32_Premultiplied);
     color = XColor_create_rgb(0x33, 0x66, 0x99, 0x80);
     XImage_fillColor(&image, &color);
@@ -17906,7 +17910,7 @@ static void test_image_format_mapping_and_color_fill(void)
         XImage highFill64;
         XColor precise = XColor_create();
         uint16_t stored[4];
-        memset(&highFill64, 0, sizeof(highFill64));
+        XMemset(&highFill64, 0, sizeof(highFill64));
         XImage_init(&highFill64);
         XImage_init_ex(&highFill64, 1, 1, XImageFormat_RGBA64);
         precise.m_spec = XColor_Rgb;
@@ -17915,7 +17919,7 @@ static void test_image_format_mapping_and_color_fill(void)
         precise.m_comp3 = 0x9abcu;
         precise.m_alpha = 0xdef0u;
         XImage_fillColor(&highFill64, &precise);
-        memcpy(stored, XImage_constBits(&highFill64), sizeof(stored));
+        XMemcpy(stored, XImage_constBits(&highFill64), sizeof(stored));
         expect_true(stored[0] == precise.m_comp1 &&
                     stored[1] == precise.m_comp2 &&
                     stored[2] == precise.m_comp3 &&
@@ -17926,11 +17930,11 @@ static void test_image_format_mapping_and_color_fill(void)
     {
         XImage rawFillX64;
         uint16_t storedX64[4];
-        memset(&rawFillX64, 0, sizeof(rawFillX64));
+        XMemset(&rawFillX64, 0, sizeof(rawFillX64));
         XImage_init(&rawFillX64);
         XImage_init_ex(&rawFillX64, 1, 1, XImageFormat_RGBX64);
         XImage_fill(&rawFillX64, 0x80112233u);
-        memcpy(storedX64, XImage_constBits(&rawFillX64), sizeof(storedX64));
+        XMemcpy(storedX64, XImage_constBits(&rawFillX64), sizeof(storedX64));
         expect_true(storedX64[0] == 0x1111u &&
                     storedX64[1] == 0x2222u &&
                     storedX64[2] == 0x3333u &&
@@ -17939,7 +17943,7 @@ static void test_image_format_mapping_and_color_fill(void)
         XClassDeinit(&rawFillX64);
     }
 
-    memset(&indexed, 0, sizeof(indexed));
+    XMemset(&indexed, 0, sizeof(indexed));
     XImage_init_ex(&indexed, 1, 1, XImageFormat_Indexed8);
     XImage_setColorTable(&indexed, palette, 2);
     XImage_fillColor(&indexed, &color);
@@ -17962,7 +17966,7 @@ static void test_image_format_mapping_and_color_fill(void)
                 XImage_pixel(NULL, 0, 0) == 12345u,
                 "QImage pixel uses the invalid-coordinate sentinel");
 
-    memset(&alphaIndexed, 0, sizeof(alphaIndexed));
+    XMemset(&alphaIndexed, 0, sizeof(alphaIndexed));
     XImage_init_ex(&alphaIndexed, 1, 1, XImageFormat_Indexed8);
     {
         const uint32_t alphaPalette[2] = {0xff112233u, 0x80112233u};
@@ -17976,7 +17980,7 @@ static void test_image_format_mapping_and_color_fill(void)
                     "QImage indexed alpha reports a pixel using the transparent entry");
     }
 
-    memset(&mono, 0, sizeof(mono));
+    XMemset(&mono, 0, sizeof(mono));
     XImage_init_ex(&mono, 1, 1, XImageFormat_Mono);
     color = XColor_create_rgb(0xff, 0xff, 0xff, 0xff);
     XImage_fillColor(&mono, &color);
@@ -17994,12 +17998,12 @@ static void test_image_format_mapping_and_color_fill(void)
 
     /* QImage::pixelColor() keeps the native 16-bit value for these formats;
        exercise the same contract instead of accepting an 8-bit truncation. */
-    memset(&highDepth, 0, sizeof(highDepth));
+    XMemset(&highDepth, 0, sizeof(highDepth));
     XImage_init_ex(&highDepth, 1, 1, XImageFormat_Grayscale16);
     {
         const uint16_t gray16 = 0x1234u;
         XColor highColor;
-        memcpy(XImage_bits(&highDepth), &gray16, sizeof(gray16));
+        XMemcpy(XImage_bits(&highDepth), &gray16, sizeof(gray16));
         highColor = XImage_pixelColor(&highDepth, 0, 0);
         expect_true(highColor.m_spec == XColor_Rgb &&
                     highColor.m_comp1 == gray16 &&
@@ -18016,7 +18020,7 @@ static void test_image_format_mapping_and_color_fill(void)
             preciseGray.m_comp3 = 0x1234u;
             preciseGray.m_alpha = 0xffffu;
             XImage_fillColor(&highDepth, &preciseGray);
-            memcpy(&storedGray, XImage_constBits(&highDepth), sizeof(storedGray));
+            XMemcpy(&storedGray, XImage_constBits(&highDepth), sizeof(storedGray));
             expect_true(storedGray == 0x1234u,
                         "QImage fill(QColor) preserves gray16 channel precision");
         }
@@ -18026,7 +18030,7 @@ static void test_image_format_mapping_and_color_fill(void)
     {
         const uint16_t rgba64[4] = { 0x1234u, 0x5678u, 0x9abcu, 0xdef0u };
         XColor highColor;
-        memcpy(XImage_bits(&highDepth), rgba64, sizeof(rgba64));
+        XMemcpy(XImage_bits(&highDepth), rgba64, sizeof(rgba64));
         highColor = XImage_pixelColor(&highDepth, 0, 0);
         expect_true(highColor.m_spec == XColor_Rgb &&
                     highColor.m_comp1 == rgba64[0] &&
@@ -18046,7 +18050,7 @@ static void test_image_format_mapping_and_color_fill(void)
         precise.m_comp3 = 0x9abcu;
         precise.m_alpha = 0xdef0u;
         XImage_setPixelColor(&highDepth, 0, 0, &precise);
-        memcpy(stored, XImage_constBits(&highDepth), sizeof(stored));
+        XMemcpy(stored, XImage_constBits(&highDepth), sizeof(stored));
         expect_true(stored[0] == precise.m_comp1 &&
                     stored[1] == precise.m_comp2 &&
                     stored[2] == precise.m_comp3 &&
@@ -18064,7 +18068,7 @@ static void test_image_format_mapping_and_color_fill(void)
         precise.m_comp3 = 0x1234u;
         precise.m_alpha = 0x8000u;
         XImage_setPixelColor(&highDepth, 0, 0, &precise);
-        memcpy(stored, XImage_constBits(&highDepth), sizeof(stored));
+        XMemcpy(stored, XImage_constBits(&highDepth), sizeof(stored));
         expect_true(stored[0] == 0x8000u && stored[1] == 0x4000u &&
                     stored[2] == 0x091au && stored[3] == 0x8000u,
                     "QImage setPixelColor premultiplies RGBA64 channels");
@@ -18114,17 +18118,17 @@ static void test_image_text_metadata_sorted_map(void)
     XColorSpace nullRectSpace;
     XColorSpace imageSpace;
 
-    memset(&copy, 0, sizeof(copy));
+    XMemset(&copy, 0, sizeof(copy));
     XImage_init(&copy);
-    memset(&mirrored, 0, sizeof(mirrored));
+    XMemset(&mirrored, 0, sizeof(mirrored));
     XImage_init(&mirrored);
-    memset(&scaled, 0, sizeof(scaled));
+    XMemset(&scaled, 0, sizeof(scaled));
     XImage_init(&scaled);
-    memset(&sameSize, 0, sizeof(sameSize));
+    XMemset(&sameSize, 0, sizeof(sameSize));
     XImage_init(&sameSize);
-    memset(&nullRectCopy, 0, sizeof(nullRectCopy));
+    XMemset(&nullRectCopy, 0, sizeof(nullRectCopy));
     XImage_init(&nullRectCopy);
-    memset(&image, 0, sizeof(image));
+    XMemset(&image, 0, sizeof(image));
     XImage_init_ex(&image, 1, 1, XImageFormat_ARGB32);
     XImage_setColorSpace(&image, XColorSpace_sRgb());
     XImage_setText_2(&image, "zeta", "1");
@@ -18270,12 +18274,12 @@ static void test_image_gray_and_metadata_noop_contract(void)
     XPoint zero = { 0, 0 };
     int64_t key;
 
-    memset(&nullImage, 0, sizeof(nullImage));
+    XMemset(&nullImage, 0, sizeof(nullImage));
     XImage_init(&nullImage);
     expect_true(XImage_allGray(&nullImage) && !XImage_isGrayscale(&nullImage),
                 "QImage null allGray/isGrayscale results");
 
-    memset(&indexed, 0, sizeof(indexed));
+    XMemset(&indexed, 0, sizeof(indexed));
     XImage_init_ex(&indexed, 1, 1, XImageFormat_Indexed8);
     XImage_setColorCount(&indexed, 2);
     XImage_setColor(&indexed, 0, 0xff101010u);
@@ -18288,7 +18292,7 @@ static void test_image_gray_and_metadata_noop_contract(void)
     expect_true(XImage_allGray(&indexed) && XImage_isGrayscale(&indexed),
                 "QImage indexed canonical grayscale palette checks");
 
-    memset(&mono, 0, sizeof(mono));
+    XMemset(&mono, 0, sizeof(mono));
     XImage_init_ex(&mono, 1, 1, XImageFormat_Mono);
     XImage_setColorCount(&mono, 2);
     XImage_setColor(&mono, 0, 0xff000000u);
@@ -18296,7 +18300,7 @@ static void test_image_gray_and_metadata_noop_contract(void)
     expect_true(XImage_allGray(&mono) && !XImage_isGrayscale(&mono),
                 "QImage monochrome allGray true but isGrayscale false");
 
-    memset(&gray, 0, sizeof(gray));
+    XMemset(&gray, 0, sizeof(gray));
     XImage_init_ex(&gray, 1, 1, XImageFormat_Grayscale8);
     expect_true(XImage_allGray(&gray) && XImage_isGrayscale(&gray),
                 "QImage native grayscale formats report both gray predicates");
@@ -18329,7 +18333,7 @@ static void test_image_gray_and_metadata_noop_contract(void)
     expect_true(XImage_cacheKey(&gray) == key,
                 "QImage repeated offset write is a no-op");
 
-    memset(&shared, 0, sizeof(shared));
+    XMemset(&shared, 0, sizeof(shared));
     XImage_init(&shared);
     XClassCopy(&shared, &gray);
     XImage_setText_2(&shared, "Description", "detached gray image");
@@ -18640,7 +18644,7 @@ static void test_screen_contract(void)
     expect_true(s.width == 780 && s.height == 570, "availableSize 读取");
 
     /* ---------- 信号（9 个全量连接） ---------- */
-    memset(&g_screenProbe, 0, sizeof(g_screenProbe));
+    XMemset(&g_screenProbe, 0, sizeof(g_screenProbe));
     XObject_connect_2((XObject*)a, XSignal(XScreen_geometryChanged_signal),
                       screen_probe_geometrySlot);
     XObject_connect_2((XObject*)a, XSignal(XScreen_availableGeometryChanged_signal),
@@ -18769,7 +18773,7 @@ static void test_screen_contract(void)
     expect_true(vg.x == 10 && vg.width == 1590, "清除显式列表恢复默认语义");
 
     /* 两个屏幕都连接虚拟几何信号：几何变化同时通知双方 */
-    memset(&g_screenProbe, 0, sizeof(g_screenProbe));
+    XMemset(&g_screenProbe, 0, sizeof(g_screenProbe));
     XObject_connect_2((XObject*)b, XSignal(XScreen_virtualGeometryChanged_signal),
                       screen_probe_virtualGeometrySlot);
     XScreen_setGeometry(b, &(XRect){0, 0, 640, 480});
@@ -19104,7 +19108,7 @@ static TestWin* TestWin_create(void)
     TestWin* self = (TestWin*)XMemory_malloc(sizeof(TestWin),
                                              XCLASS_DEFAULT_MEMORY_TYPE);
     if (!self) return NULL;
-    memset(self, 0, sizeof(TestWin));
+    XMemset(self, 0, sizeof(TestWin));
     XWindow_init(&self->m_base);
     XClassSetVtable(self, TestWin);
     Set_Class_Memory(self, XCLASS_DEFAULT_MEMORY_TYPE);
@@ -19329,7 +19333,7 @@ static void test_window_contract(void)
     XRegion_deinit(&maskOut);
     XRegion_deinit(&mask);
 
-    memset(&icon, 0, sizeof(icon));
+    XMemset(&icon, 0, sizeof(icon));
     XIcon_init(&icon);
     XWindow_setIcon(w0, &icon);
     iconOut = XWindow_icon(w0);
@@ -19625,7 +19629,7 @@ static void test_window_contract(void)
                       window_probe_opacitySlot);
     XObject_connect_2((XObject*)w0, XSignal(XWindow_transientParentChanged_signal),
                       window_probe_transientParentSlot);
-    memset(&g_windowProbe, 0, sizeof(g_windowProbe));
+    XMemset(&g_windowProbe, 0, sizeof(g_windowProbe));
 
     /* 几何逐字段信号 */
     XWindow_setGeometry(w0, 10, 20, 100, 80);
@@ -20037,7 +20041,7 @@ static XVariant* gui_app_inputMethodQuery(XObject* focusObject,
         if (argument && XVariant_type((XVariant*)argument) == XVariantType_User &&
             XVariant_dataSize((XVariant*)argument) == sizeof(point) &&
             XVariant_data((XVariant*)argument)) {
-            memcpy(&point, XVariant_data((XVariant*)argument), sizeof(point));
+            XMemcpy(&point, XVariant_data((XVariant*)argument), sizeof(point));
         }
         return XVariant_create_int((int)(point.x * 100.0f + point.y));
     }
@@ -20081,7 +20085,7 @@ static void test_gui_application_contract(void)
 
     /* ---------------- 生命周期与单例 ---------------- */
 
-    memset(&g_guiAppProbe, 0, sizeof(g_guiAppProbe));
+    XMemset(&g_guiAppProbe, 0, sizeof(g_guiAppProbe));
     app = XGuiApplication_create_ex(XCLASS_DEFAULT_MEMORY_TYPE, argc, argv);
     expect_true(app != NULL, "XGuiApplication_create_ex");
     expect_true(XGuiApplication_instance() == app, "instance 返回单例");
@@ -20438,10 +20442,10 @@ static void test_gui_application_contract(void)
             XPixmap iconPixmap;
             XSize* firstSize;
             XSize* secondSize;
-            memset(&baseImage, 0, sizeof(baseImage));
+            XMemset(&baseImage, 0, sizeof(baseImage));
             XImage_init_ex(&baseImage, 2, 2, XImageFormat_ARGB32);
             XImage_fill(&baseImage, 0xff224466u);
-            memset(&highImage, 0, sizeof(highImage));
+            XMemset(&highImage, 0, sizeof(highImage));
             XImage_init_ex(&highImage, 4, 4, XImageFormat_ARGB32);
             XImage_fill(&highImage, 0xff6688aau);
             expect_true(XImage_save_2(&baseImage, "xgui_icon_atnx.bmp",
@@ -20450,7 +20454,7 @@ static void test_gui_application_contract(void)
             expect_true(XImage_save_2(&highImage, "xgui_icon_atnx@2x.bmp",
                                       "BMP", -1),
                         "icon @Nx fixture writes 2x image");
-            memset(&fileIcon, 0, sizeof(fileIcon));
+            XMemset(&fileIcon, 0, sizeof(fileIcon));
             XIcon_init_file_2(&fileIcon, "xgui_icon_atnx.bmp");
             XVector_init(&iconSizes, sizeof(XSize), true);
             XIcon_availableSizes(&fileIcon, XIconMode_Normal,
@@ -20464,7 +20468,7 @@ static void test_gui_application_contract(void)
                         firstSize->width == 2 && firstSize->height == 2 &&
                         secondSize->width == 4 && secondSize->height == 4,
                         "icon file constructor appends @2x available size");
-            memset(&iconPixmap, 0, sizeof(iconPixmap));
+            XMemset(&iconPixmap, 0, sizeof(iconPixmap));
             XPixmap_init(&iconPixmap);
             XIcon_pixmapRatio(&fileIcon, 2, 2, 2.0f,
                               XIconMode_Normal, XIconState_Off,
@@ -20569,7 +20573,7 @@ static void test_gui_application_contract(void)
         XFont defaultFont;
         XFontBitmapInfo bitmapInfo;
         XFont_init(&defaultFont);
-        memset(&bitmapInfo, 0, sizeof(bitmapInfo));
+        XMemset(&bitmapInfo, 0, sizeof(bitmapInfo));
         expect_true(strcmp(XFont_family(&defaultFont), XFONT_DEFAULT_FAMILY) == 0 &&
                         strcmp(XFont_family(&defaultFont), "XFontOutlineCommon") == 0,
                     "font 默认家族为轮廓字库");
@@ -20577,14 +20581,14 @@ static void test_gui_application_contract(void)
         expect_true(test_font_bitmap_info(&defaultFont, &bitmapInfo),
                     "font setFamily 选择点阵字库");
         XFont_setFamily(&defaultFont, "Regression4x4");
-        memset(&bitmapInfo, 0, sizeof(bitmapInfo));
+        XMemset(&bitmapInfo, 0, sizeof(bitmapInfo));
         {
             unsigned char providerGlyph[XFONT_BITMAP_MAX_HEIGHT];
             XFontGlyphDsc glyphDsc;
             const XFontFace* face;
             XFontFaceInfo faceInfo;
-            memset(providerGlyph, 0, sizeof(providerGlyph));
-            memset(&glyphDsc, 0, sizeof(glyphDsc));
+            XMemset(providerGlyph, 0, sizeof(providerGlyph));
+            XMemset(&glyphDsc, 0, sizeof(glyphDsc));
             expect_true(XFontBitmapFace_registerProvider(&g_testBitmapProvider) &&
                         test_font_bitmap_info(&defaultFont, &bitmapInfo) &&
                         bitmapInfo.m_width == 4 && bitmapInfo.m_height == 4 &&
@@ -20594,7 +20598,7 @@ static void test_gui_application_contract(void)
                         providerGlyph[0] == 0x06u && providerGlyph[2] == 0x0Fu,
                         "font 注册并选择外部 provider");
             face = XFont_face(&defaultFont);
-            memset(&faceInfo, 0, sizeof(faceInfo));
+            XMemset(&faceInfo, 0, sizeof(faceInfo));
             expect_true(face && XFontFace_kind(face) == XFontFace_Bitmap &&
                         XFontFace_info_base(face, &defaultFont, &faceInfo) &&
                         faceInfo.m_kind == XFontFace_Bitmap &&
@@ -20612,8 +20616,8 @@ static void test_gui_application_contract(void)
                             "点阵子类直接注册 provider");
                 XFont_init(&directFont);
                 XFont_setFamily(&directFont, directProvider.m_family);
-                memset(&directDsc, 0, sizeof(directDsc));
-                memset(directGlyph, 0, sizeof(directGlyph));
+                XMemset(&directDsc, 0, sizeof(directDsc));
+                XMemset(directGlyph, 0, sizeof(directGlyph));
                 directFace = XFont_face(&directFont);
                 expect_true(directFace &&
                                 XFontFace_kind(directFace) == XFontFace_Bitmap &&
@@ -20633,8 +20637,8 @@ static void test_gui_application_contract(void)
             XFontGlyphDsc glyphDsc;
             size_t i;
             bool hasInk = false;
-            memset(&glyphDsc, 0, sizeof(glyphDsc));
-            memset(glyph16, 0, sizeof(glyph16));
+            XMemset(&glyphDsc, 0, sizeof(glyphDsc));
+            XMemset(glyph16, 0, sizeof(glyph16));
             if (test_font_bitmap_info(&defaultFont, &bitmapInfo) &&
                 test_font_bitmap_load(&defaultFont, 0x4E2Du, &glyphDsc,
                                         glyph16, sizeof(glyph16)))
@@ -20989,7 +20993,11 @@ static void test_gui_application_contract(void)
                         "离屏 GPU 表面创建并报告尺寸");
             XPlatformOffscreenSurface_destroy((XPlatformOffscreenSurface*)goffscreen);
         } else {
-            expect_true(!XPlatformGraphics_isOpenGLAvailable() ||
+            /* [gate2 2026-12-11] 软件光栅（未请求 GPU 后端）下平台层按
+               「GPU 按需启用」不初始化 GL 驱动 ⇒ 离屏 GPU 表面为 NULL 属
+               正常退化（XGuiConfig.h：非 Windows 默认软件光栅）。 */
+            expect_true(!XGpuRenderBackend_requested() ||
+                        !XPlatformGraphics_isOpenGLAvailable() ||
                         !XPlatformNativeWindow_isAvailable(),
                         "无可用桌面 GPU/显示时离屏表面安全退化");
         }
@@ -21391,9 +21399,9 @@ static void test_gui_application_contract(void)
                         "resize 后 size/绘制设备格式正确");
 
             /* LVGL 风格的调用方缓冲：XBackingStore 只借用这块内存。 */
-            memset(gbsExternal, 0, sizeof(gbsExternal));
+            XMemset(gbsExternal, 0, sizeof(gbsExternal));
 #if XGUI_BACKINGSTORE_BUFFER_COUNT > 1
-            memset(gbsExternal2, 0, sizeof(gbsExternal2));
+            XMemset(gbsExternal2, 0, sizeof(gbsExternal2));
 #endif
             expect_true(XBackingStore_requiredBufferSize(&gsize) ==
                             sizeof(gbsExternal) &&
@@ -21429,7 +21437,7 @@ static void test_gui_application_contract(void)
                         "绘制结果写入内部缓冲");
 
             /* toImage：内容深拷贝一致 */
-            memset(&gbsImg, 0, sizeof(gbsImg));
+            XMemset(&gbsImg, 0, sizeof(gbsImg));
             XImage_init(&gbsImg);
             expect_true(XBackingStore_toImage(gbks, &gbsImg) &&
                         XImage_width(&gbsImg) == 3 &&
@@ -21906,7 +21914,7 @@ static EventLoopWin* EventLoopWin_create(void)
     EventLoopWin* self = (EventLoopWin*)XMemory_malloc(sizeof(EventLoopWin),
                                                        XCLASS_DEFAULT_MEMORY_TYPE);
     if (!self) return NULL;
-    memset(self, 0, sizeof(EventLoopWin));
+    XMemset(self, 0, sizeof(EventLoopWin));
     XWindow_init(&self->m_base);
     XClassSetVtable(self, EventLoopWin);
     Set_Class_Memory(self, XCLASS_DEFAULT_MEMORY_TYPE);
@@ -22450,7 +22458,7 @@ static void test_window_event_payloads(void)
         int dropHit = 0;
         int di;
         for (di = 0; di + 8 <= dropBytesLen; ++di) {
-            if (memcmp(dropBytes + di, "demo.txt", 8) == 0) { dropHit = 1; break; }
+            if (XMemcmp(dropBytes + di, "demo.txt", 8) == 0) { dropHit = 1; break; }
         }
         expect_true(drop != NULL && XDropEvent_position(drop).x == 7 &&
                     XDropEvent_globalPosition(drop).y == 109 &&
@@ -23085,7 +23093,7 @@ static CtxProbeEdit* CtxProbeEdit_create(XWidget* parent)
     CtxProbeEdit* self = (CtxProbeEdit*)XMemory_malloc(sizeof(CtxProbeEdit),
                                                       XCLASS_DEFAULT_MEMORY_TYPE);
     if (!self) return NULL;
-    memset(self, 0, sizeof(CtxProbeEdit));
+    XMemset(self, 0, sizeof(CtxProbeEdit));
     XLineEdit_init(&self->m_class, parent, 0);
     XClassSetVtable(self, CtxProbeEdit);
     Set_Class_Memory(self, XCLASS_DEFAULT_MEMORY_TYPE);
@@ -23358,7 +23366,7 @@ static TestWidget* TestWidget_create(XWidget* parent)
     TestWidget* self = (TestWidget*)XMemory_malloc(sizeof(TestWidget),
                                                    XCLASS_DEFAULT_MEMORY_TYPE);
     if (!self) return NULL;
-    memset(self, 0, sizeof(TestWidget));
+    XMemset(self, 0, sizeof(TestWidget));
     /* 顶层一律 FramelessWindowHint：本辅助专测控件树语义（命中测试/
      * Z 序/遮罩/抓取/可见性传播），不测窗口装饰——XGUI_CSD_DEFAULT=1
      * 起普通顶层会被 XWindowDecoration 挂上标题栏子控件（条带作为
@@ -23577,7 +23585,7 @@ static void test_widget_contract(void)
         XWidget_setMinimumSize(src, 10, 20);
         XWidget_setWindowTitle(src, title);
         XClassDelete((XClass*)title);
-        memset(&dst, 0, sizeof(dst));
+        XMemset(&dst, 0, sizeof(dst));
         XClassCopy(&dst, src);
         rect = XWidget_geometry(&dst);
         expect_true(rect.x == 7 && rect.y == 8 &&
@@ -23592,7 +23600,7 @@ static void test_widget_contract(void)
                                    XChar_CaseSensitive),
                     "copy_base 复制标题");
         XClassDelete((XClass*)title);
-        memset(&mover, 0, sizeof(mover));
+        XMemset(&mover, 0, sizeof(mover));
         XClassMove(&mover, src);
         rect = XWidget_geometry(&mover);
         expect_true(rect.x == 7 && rect.y == 8 &&
@@ -23987,7 +23995,7 @@ static void test_widget_hidden_page_no_frame_endtoend(void)
      *   页无关的顶层重绘，且到达时刻不定——实测同一批 3 次 paint 落在
      *   「不碰隐藏页」的基线循环时 baseDelta=3、落在隐藏页循环时
      *   hiddenDelta=3（:0 下约 1/4 概率命中 ⇒ 假红；:99 无 WM 下 0 命中）。
-     *   那不是隐藏页刷新造成的：render-pipeline.md 的生效可见性闸契约
+     *   那不是隐藏页刷新造成的：架构与设计合订本.md#chapter-2 的生效可见性闸契约
      *   是「隐藏控件的重绘请求 = 完全空操作」，框架侧行为正确。
      *   本用例测的正是该契约 ⇒ 断言保持严格（增量为 0），改为**测量前让
      *   WM 的映射期事件落定**：泵到顶层 paint 计数连续多拍不再增、且已过
@@ -25228,7 +25236,7 @@ static GrabProbeWidget* GrabProbeWidget_create(XWidget* parent)
         (GrabProbeWidget*)XMemory_malloc(sizeof(GrabProbeWidget),
                                          XCLASS_DEFAULT_MEMORY_TYPE);
     if (!self) return NULL;
-    memset(self, 0, sizeof(GrabProbeWidget));
+    XMemset(self, 0, sizeof(GrabProbeWidget));
     /* 顶层 FramelessWindowHint：与 TestWidget_create 同理，命中/抓取
      * 断言须与窗口装饰（CSD 标题栏子控件）解耦。 */
     XWidget_init(&self->m_base, parent,
@@ -25692,6 +25700,13 @@ static void test_layout_invalidate_propagation(void)
                     "prop: 布局换挂到 hostB");
         expect_true(hostA->m_base.m_layout == NULL,
                     "prop: 换挂后旧控件 m_layout 被对称摘除");
+        /* 夹具配对释放（[LSan xgui-leak2] 手造控件/布局漏析构）：
+           XBoxLayout_create 走**借用版** XWidget_setLayout——布局所有权
+           不随控件（xwidget.cpp 契约同 Qt：setLayout 不 delete 旧布局），
+           换挂后的共享布局必须由夹具显式释放；两个顶层宿主控件同理。 */
+        XClassDelete((XClass*)shared);
+        XClassDelete((XClass*)hostA);
+        XClassDelete((XClass*)hostB);
     }
 
     /* ---------- ① 跨控件上推：叶子变化失效祖先控件布局缓存 ---------- */
@@ -26067,7 +26082,7 @@ static void test_stacked_layout_contract(void)
     {
         XPushButton nextButton;
         StackedButtonProbe probe;
-        memset(&probe, 0, sizeof(probe));
+        XMemset(&probe, 0, sizeof(probe));
         XPushButton_init(&nextButton, NULL, 0);
         XLabel_init(&probe.receiver, NULL, 0);
         probe.stack = &stack;
@@ -26148,7 +26163,7 @@ static void label_probe_activatedSlot(XObject* sender, XVarList* args)
         size_t n = XString_toUtf8_length(link);
         if (n >= sizeof(g_labelProbe.linkBuffer))
             n = sizeof(g_labelProbe.linkBuffer) - 1;
-        memcpy(g_labelProbe.linkBuffer, XString_toUtf8(link), n);
+        XMemcpy(g_labelProbe.linkBuffer, XString_toUtf8(link), n);
         g_labelProbe.linkBuffer[n] = '\0';
         g_labelProbe.lastLink = g_labelProbe.linkBuffer;
     } else {
@@ -26165,7 +26180,7 @@ static void label_probe_hoveredSlot(XObject* sender, XVarList* args)
         size_t n = XString_toUtf8_length(link);
         if (n >= sizeof(g_labelProbe.linkBuffer))
             n = sizeof(g_labelProbe.linkBuffer) - 1;
-        memcpy(g_labelProbe.linkBuffer, XString_toUtf8(link), n);
+        XMemcpy(g_labelProbe.linkBuffer, XString_toUtf8(link), n);
         g_labelProbe.linkBuffer[n] = '\0';
         g_labelProbe.lastLink = g_labelProbe.linkBuffer;
     } else {
@@ -26196,7 +26211,7 @@ static void test_label_contract(void)
     size_t normalTextPixels;
     size_t scaledTextPixels;
 
-    memset(&label, 0, sizeof(label));
+    XMemset(&label, 0, sizeof(label));
     XLabel_init(&label, NULL, 0);
     expect_true(XLabel_text(&label) == NULL ||
                 XString_toUtf8_length(XLabel_text(&label)) == 0,
@@ -26328,9 +26343,11 @@ static void test_label_contract(void)
     XLabel_setSelection(&label, 1, 1);
     expect_true(XLabel_hasSelectedText(&label),
                 "XLabel 恢复可选交互后可设置选择");
+    /* 〔2026-12-10 Qt 口径订正〕setSelection 越界 start 被 QTextCursor
+     * setPosition 拒 ⇒ 整体无操作，原选区保留（不是清除）。 */
     XLabel_setSelection(&label, -1, -1);
-    expect_true(!XLabel_hasSelectedText(&label),
-                "XLabel setSelection(-1,-1) 清除选择");
+    expect_true(XLabel_hasSelectedText(&label),
+                "XLabel setSelection(-1,-1) 无操作，保留原选区");
 
 #if XWINDOWEVENT_ON
     /* Qt 文本控件双击会选中当前位置所在词；验证 XLabel 使用 UTF-16
@@ -26413,7 +26430,7 @@ static void test_label_contract(void)
         XMouseEvent press;
         XMouseEvent release;
         XPoint click = { 16, 16 };
-        memset(&scaledLink, 0, sizeof(scaledLink));
+        XMemset(&scaledLink, 0, sizeof(scaledLink));
         XLabel_init(&scaledLink, NULL, 0);
         XLabel_setTextFormat(&scaledLink, XLabelTextFormat_RichText);
         XLabel_setText_2(&scaledLink,
@@ -26423,7 +26440,7 @@ static void test_label_contract(void)
         XLabel_setIndent(&scaledLink, 0);
         XWidget_resize((XWidget*)&scaledLink, 40, 40);
         XLabel_setTextPixelSize(&scaledLink, 32);
-        memset(&g_labelProbe, 0, sizeof(g_labelProbe));
+        XMemset(&g_labelProbe, 0, sizeof(g_labelProbe));
         XObject_connect_2((XObject*)&scaledLink,
                           (size_t)XLabel_linkActivated_signal(&scaledLink, NULL),
                           label_probe_activatedSlot);
@@ -26444,7 +26461,7 @@ static void test_label_contract(void)
         XClassDeinit(&scaledLink);
     }
 
-    memset(&pm, 0, sizeof(pm));
+    XMemset(&pm, 0, sizeof(pm));
     XPixmap_init_ex(&pm, 5, 4);
     XLabel_setPixmap(&label, &pm);
     got = XLabel_pixmap(&label);
@@ -26489,7 +26506,7 @@ static void test_label_contract(void)
 
     XLabel_setText_2(&label, "A");
     XWidget_resize((XWidget*)&label, 24, 16);
-    memset(&image, 0, sizeof(image));
+    XMemset(&image, 0, sizeof(image));
     XImage_init_ex(&image, 24, 16, XImageFormat_ARGB32);
     XImage_fill(&image, 0xFFFFFFFFu);
     XPainter_init(&painter, NULL);
@@ -26531,7 +26548,7 @@ static void test_label_contract(void)
     expect_true(scaledTextSize.width > normalTextSize.width &&
                 scaledTextSize.height > normalTextSize.height,
                 "XLabel 放大文字尺寸提示同步增长");
-    memset(&scaledImage, 0, sizeof(scaledImage));
+    XMemset(&scaledImage, 0, sizeof(scaledImage));
     XImage_init_ex(&scaledImage, 96, 64, XImageFormat_ARGB32);
     XImage_fill(&scaledImage, 0xFFFFFFFFu);
     XPainter_init(&painter, NULL);
@@ -26553,7 +26570,7 @@ static void test_label_contract(void)
         XImage directionImage;
         int ltrMinX = -1;
         int rtlMinX = -1;
-        memset(&directionLabel, 0, sizeof(directionLabel));
+        XMemset(&directionLabel, 0, sizeof(directionLabel));
         XLabel_init(&directionLabel, NULL, 0);
         XLabel_setText_2(&directionLabel, "A");
         XLabel_setAlignment(&directionLabel, XAlignment_Left | XAlignment_Top);
@@ -26562,7 +26579,7 @@ static void test_label_contract(void)
         XWidget_resize((XWidget*)&directionLabel, 64, 32);
         XLabel_setTextPixelSize(&directionLabel, 16);
 
-        memset(&directionImage, 0, sizeof(directionImage));
+        XMemset(&directionImage, 0, sizeof(directionImage));
         XImage_init_ex(&directionImage, 64, 32, XImageFormat_ARGB32);
         XImage_fill(&directionImage, 0xFFFFFFFFu);
         XPainter_init(&painter, NULL);
@@ -26593,7 +26610,7 @@ static void test_label_contract(void)
         XClassDeinit(&directionLabel);
     }
 
-    memset(&g_labelProbe, 0, sizeof(g_labelProbe));
+    XMemset(&g_labelProbe, 0, sizeof(g_labelProbe));
     zero = XLabel_create(NULL, 0);
     expect_true(zero != NULL, "XLabel_create 创建信号探针对象");
     XObject_connect_2((XObject*)zero,
@@ -26710,7 +26727,7 @@ static void test_performance_overlay_contract(void)
     };
     size_t i;
 
-    memset(&overlay, 0, sizeof(overlay));
+    XMemset(&overlay, 0, sizeof(overlay));
     XPerformanceOverlay_init(&overlay, NULL, 0);
     expect_true(XWidget_updatesEnabled((XWidget*)&overlay.m_base),
                 "性能悬浮层初始化保持更新使能");
@@ -26925,7 +26942,7 @@ static void test_performance_overlay_contract(void)
 
     XPerformanceOverlay_setSize(&overlay, 80, 40);
     XPerformanceOverlay_setPosition(&overlay, 240, 160);
-    memset(&image, 0, sizeof(image));
+    XMemset(&image, 0, sizeof(image));
     XImage_init_ex(&image, 320, 200, XImageFormat_ARGB32);
     XImage_fill(&image, 0xFFFFFFFFu);
     XPainter_init(&painter, NULL);
@@ -27011,7 +27028,7 @@ static void abstractbutton_probe_init(AbstractButtonProbe* self,
 {
     if (!self)
         return;
-    memset(self, 0, sizeof(*self));
+    XMemset(self, 0, sizeof(*self));
     XAbstractButton_init(&self->m_base, parent, 0);
     XClassSetVtable(self, AbstractButtonProbe);
     self->m_acceptHit = true;
@@ -27088,7 +27105,7 @@ static void test_abstractbutton_contract(void)
                        "Parent") == 0,
                 "XAbstractButton UTF-8 文本转发");
 
-    memset(&g_abstractButtonProbe, 0, sizeof(g_abstractButtonProbe));
+    XMemset(&g_abstractButtonProbe, 0, sizeof(g_abstractButtonProbe));
     XObject_connect_2((XObject*)button,
                       (size_t)XAbstractButton_pressed_signal(NULL),
                       abstractbutton_probe_pressedSlot);
@@ -27150,8 +27167,8 @@ static void test_abstractbutton_contract(void)
                 g_abstractButtonProbe.m_toggled == 3,
                 "XAbstractButton 空格键模拟点击");
 
-    memset(&copied, 0, sizeof(copied));
-    memset(&moved, 0, sizeof(moved));
+    XMemset(&copied, 0, sizeof(copied));
+    XMemset(&moved, 0, sizeof(moved));
     XClassCopy(&copied, button);
     expect_true(XAbstractButton_text(&copied) != NULL &&
                 strcmp(XString_toUtf8(XAbstractButton_text(&copied)),
@@ -27200,7 +27217,7 @@ static void test_abstractbutton_contract(void)
     expect_true(!XAbstractButton_isDown(&probe.m_base),
                 "XAbstractButton 鼠标移出释放取消按下");
 
-    memset(&parent, 0, sizeof(parent));
+    XMemset(&parent, 0, sizeof(parent));
     XWidget_init(&parent, NULL, 0);
     abstractbutton_probe_init(&first, &parent);
     abstractbutton_probe_init(&second, &parent);
@@ -27308,7 +27325,7 @@ static void test_pushbutton_contract(void)
     XPainter painter;
     XMenu* menu;
 
-    memset(&button, 0, sizeof(button));
+    XMemset(&button, 0, sizeof(button));
     XPushButton_init(&button, NULL, 0);
     expect_true(XPushButton_text(&button) == NULL ||
                 XString_toUtf8_length(XPushButton_text(&button)) == 0,
@@ -27370,9 +27387,9 @@ static void test_pushbutton_contract(void)
     expect_true(XPushButton_isChecked(&button),
                 "无父控件的自动互斥按钮拒绝取消选中（Qt 口径）");
 
-    memset(&pm, 0, sizeof(pm));
+    XMemset(&pm, 0, sizeof(pm));
     XPixmap_init_ex(&pm, 3, 2);
-    memset(&icon, 0, sizeof(icon));
+    XMemset(&icon, 0, sizeof(icon));
     XIcon_init_pixmap(&icon, &pm);
     XPushButton_setIcon(&button, &icon);
     gotIcon = XPushButton_icon(&button);
@@ -27383,7 +27400,7 @@ static void test_pushbutton_contract(void)
 
     zero = XPushButton_create(NULL, 0);
     expect_true(zero != NULL, "XPushButton_create 创建");
-    memset(&g_buttonProbe, 0, sizeof(g_buttonProbe));
+    XMemset(&g_buttonProbe, 0, sizeof(g_buttonProbe));
     XObject_connect_2((XObject*)zero,
                       (size_t)XPushButton_pressed_signal(zero),
                       button_probe_pressedSlot);
@@ -27490,7 +27507,7 @@ static void test_pushbutton_contract(void)
     /* Qt 6.8 animateClick：立即置 down 并只发一次 pressed，100ms
        定时器到期后再发 released/clicked；重复调用只重置定时器。 */
     XPushButton_setAutoRepeat(zero, false);
-    memset(&g_buttonProbe, 0, sizeof(g_buttonProbe));
+    XMemset(&g_buttonProbe, 0, sizeof(g_buttonProbe));
     XPushButton_animateClick(zero);
     expect_true(XPushButton_isDown(zero) &&
                 g_buttonProbe.pressed == 1 &&
@@ -27582,7 +27599,7 @@ static void test_pushbutton_contract(void)
 
     XPushButton_setText_2(zero, "B");
     XWidget_resize((XWidget*)zero, 24, 16);
-    memset(&image, 0, sizeof(image));
+    XMemset(&image, 0, sizeof(image));
     XImage_init_ex(&image, 24, 16, XImageFormat_ARGB32);
     XImage_fill(&image, 0xFF000000u);
     XPainter_init(&painter, NULL);
@@ -27606,10 +27623,10 @@ static void test_pushbutton_auto_exclusive_group(void)
     XPushButton first;
     XPushButton second;
 
-    memset(&parent, 0, sizeof(parent));
+    XMemset(&parent, 0, sizeof(parent));
     XWidget_init(&parent, NULL, 0);
-    memset(&first, 0, sizeof(first));
-    memset(&second, 0, sizeof(second));
+    XMemset(&first, 0, sizeof(first));
+    XMemset(&second, 0, sizeof(second));
     XPushButton_init(&first, &parent, 0);
     XPushButton_init(&second, &parent, 0);
 
@@ -27648,11 +27665,11 @@ static void test_painter_polygon_antialias(void)
     int gray = 0;
     XPoint square[4];
     int solid = 1;
-    memset(triangle, 0, sizeof(triangle));
+    XMemset(triangle, 0, sizeof(triangle));
     triangle[0].x = 4;  triangle[0].y = 26;
     triangle[1].x = 16; triangle[1].y = 6;
     triangle[2].x = 27; triangle[2].y = 26;
-    memset(&image, 0, sizeof(image));
+    XMemset(&image, 0, sizeof(image));
     XImage_init_ex(&image, 32, 32, XImageFormat_ARGB32);
     XImage_fillRect(&image, NULL, 0xff202020u);
     XPainter_init(&painter, NULL);
@@ -27714,7 +27731,7 @@ static void test_painter_outline_text_antialias(void)
     int y;
     int lit = 0;
     int gray = 0;
-    memset(&image, 0, sizeof(image));
+    XMemset(&image, 0, sizeof(image));
     XImage_init_ex(&image, 32, 32, XImageFormat_ARGB32);
     XImage_fillRect(&image, NULL, 0xff202020u);
     XPainter_init(&painter, NULL);
@@ -27769,10 +27786,10 @@ static void test_widget_content_cache_rerender_from_clean(void)
     XImage target;
     XPainter painter;
     uint32_t pixel;
-    memset(&widget, 0, sizeof(widget));
+    XMemset(&widget, 0, sizeof(widget));
     XWidget_init(&widget, NULL, 0);
     XWidget_resize(&widget, 16, 16);
-    memset(&target, 0, sizeof(target));
+    XMemset(&target, 0, sizeof(target));
     XImage_init_ex(&target, 32, 16, XImageFormat_ARGB32);
     XImage_fillRect(&target, NULL, 0u);
     XPainter_init(&painter, NULL);
@@ -27808,7 +27825,7 @@ static void test_checkbox_contract(void)
     XCheckBox box;
     XPoint inside = { 6, 13 };
     XPoint outside = { 80, 13 };
-    memset(&box, 0, sizeof(box));
+    XMemset(&box, 0, sizeof(box));
     XCheckBox_init(&box, NULL, 0);
     XCheckBox_setText_2(&box, "选择");
     XWidget_resize((XWidget*)&box, 120, 26);
@@ -27851,9 +27868,9 @@ static void test_radiobutton_contract(void)
     XPoint inside = { 6, 11 };
     XPoint onLabel = { 80, 11 };
     XPoint outside = { 119, 25 };  /* y=25 超出 22 高（contains 右/下开区间） */
-    memset(&parent, 0, sizeof(parent));
-    memset(&first, 0, sizeof(first));
-    memset(&second, 0, sizeof(second));
+    XMemset(&parent, 0, sizeof(parent));
+    XMemset(&first, 0, sizeof(first));
+    XMemset(&second, 0, sizeof(second));
     XWidget_init(&parent, NULL, 0);
     XRadioButton_init(&first, &parent, 0);
     XRadioButton_init(&second, &parent, 0);
@@ -27883,7 +27900,7 @@ static void test_commandlinkbutton_contract(void)
     XCommandLinkButton button;
     XSize withoutDescription;
     XSize withDescription;
-    memset(&button, 0, sizeof(button));
+    XMemset(&button, 0, sizeof(button));
     XCommandLinkButton_init(&button, NULL, 0);
     XCommandLinkButton_setText_2(&button, "命令");
     withoutDescription = XCommandLinkButton_sizeHint_base(&button);
@@ -27907,8 +27924,8 @@ static void test_pushbutton_label_signal_slot_link(void)
     ButtonLinkProbe link;
     const char* text;
 
-    memset(&button, 0, sizeof(button));
-    memset(&link, 0, sizeof(link));
+    XMemset(&button, 0, sizeof(button));
+    XMemset(&link, 0, sizeof(link));
     XPushButton_init(&button, NULL, 0);
     XLabel_init(&link.label, NULL, 0);
     XLabel_setText_2(&link.label, "Released");
@@ -27958,10 +27975,10 @@ static void test_pushbutton_input_event_contract(void)
     XPoint inside = { 10, 10 };
     XPoint outside = { 200, 200 };
 
-    memset(&button, 0, sizeof(button));
+    XMemset(&button, 0, sizeof(button));
     XPushButton_init(&button, NULL, 0);
     XWidget_resize((XWidget*)&button, 80, 40);
-    memset(&g_buttonProbe, 0, sizeof(g_buttonProbe));
+    XMemset(&g_buttonProbe, 0, sizeof(g_buttonProbe));
     XObject_connect_2((XObject*)&button,
                       (size_t)XPushButton_pressed_signal(&button),
                       button_probe_pressedSlot);
@@ -27988,7 +28005,7 @@ static void test_pushbutton_input_event_contract(void)
                 "XPushButton 命中按下发 pressed");
 
     /* 控件内部释放：走 click 路径，发 released/clicked。 */
-    memset(&g_buttonProbe, 0, sizeof(g_buttonProbe));
+    XMemset(&g_buttonProbe, 0, sizeof(g_buttonProbe));
     XMouseEvent_init(&release, XEVENT_TYPE_MOUSE_BUTTON_RELEASE,
                      XMouseButton_LeftButton,
                      XKeyboardModifier_NoModifier, inside);
@@ -28005,7 +28022,7 @@ static void test_pushbutton_input_event_contract(void)
                 "XPushButton 非可选中点击不改 checked");
 
     /* 外部按下不命中：ignore，不发 pressed。 */
-    memset(&g_buttonProbe, 0, sizeof(g_buttonProbe));
+    XMemset(&g_buttonProbe, 0, sizeof(g_buttonProbe));
     XMouseEvent_init(&pressOut, XEVENT_TYPE_MOUSE_BUTTON_PRESS,
                      XMouseButton_LeftButton,
                      XKeyboardModifier_NoModifier, outside);
@@ -28026,7 +28043,7 @@ static void test_pushbutton_input_event_contract(void)
                 "XPushButton 未按下时释放不点击");
 
     /* 按住状态移出：down 取消并发 released；移回：恢复 down 并发 pressed。 */
-    memset(&g_buttonProbe, 0, sizeof(g_buttonProbe));
+    XMemset(&g_buttonProbe, 0, sizeof(g_buttonProbe));
     XMouseEvent_init(&press, XEVENT_TYPE_MOUSE_BUTTON_PRESS,
                      XMouseButton_LeftButton,
                      XKeyboardModifier_NoModifier, inside);
@@ -28064,9 +28081,9 @@ static void test_pushbutton_input_event_contract(void)
     XPushButton_setDown(&button, false);
 
     /* Space 首按/释放按 Qt 语义模拟完整点击。 */
-    memset(&kb, 0, sizeof(kb));
+    XMemset(&kb, 0, sizeof(kb));
     XPushButton_init(&kb, NULL, 0);
-    memset(&g_buttonProbe, 0, sizeof(g_buttonProbe));
+    XMemset(&g_buttonProbe, 0, sizeof(g_buttonProbe));
     XObject_connect_2((XObject*)&kb,
                       (size_t)XPushButton_pressed_signal(&kb),
                       button_probe_pressedSlot);
@@ -28110,10 +28127,10 @@ static void test_pushbutton_input_event_contract(void)
                 "XPushButton Escape 取消按下且不触发点击");
 
     /* Return/Enter 在 default 按钮上触发 click（对标 QPushButton）。 */
-    memset(&def, 0, sizeof(def));
+    XMemset(&def, 0, sizeof(def));
     XPushButton_init(&def, NULL, 0);
     XPushButton_setDefault(&def, true);
-    memset(&g_buttonProbe, 0, sizeof(g_buttonProbe));
+    XMemset(&g_buttonProbe, 0, sizeof(g_buttonProbe));
     XObject_connect_2((XObject*)&def,
                       (size_t)XPushButton_clicked_signal(&def, false),
                       button_probe_clickedSlot);
@@ -28147,13 +28164,13 @@ static void test_pushbutton_auto_default_dialog_parent(void)
     XPushButton inWindow;
     XPushButton inNested;
 
-    memset(&dialog, 0, sizeof(dialog));
+    XMemset(&dialog, 0, sizeof(dialog));
     XWidget_init(&dialog, NULL, (XWidgetFlags)XWindowType_Dialog);
     expect_true(XWidget_isWindow(&dialog) &&
                 XWidget_windowType(&dialog) == XWindowType_Dialog,
                 "对话框父对象为 Dialog 顶层窗口");
 
-    memset(&inDialog, 0, sizeof(inDialog));
+    XMemset(&inDialog, 0, sizeof(inDialog));
     XPushButton_init(&inDialog, &dialog, 0);
     expect_true(XPushButton_autoDefault(&inDialog),
                 "Auto 三态在直接父对话框下返回 true");
@@ -28164,20 +28181,20 @@ static void test_pushbutton_auto_default_dialog_parent(void)
     expect_true(XPushButton_autoDefault(&inDialog),
                 "对话框父 + setAutoDefault(true) 返回 true");
 
-    memset(&container, 0, sizeof(container));
+    XMemset(&container, 0, sizeof(container));
     XWidget_init(&container, &dialog, 0);
-    memset(&inNested, 0, sizeof(inNested));
+    XMemset(&inNested, 0, sizeof(inNested));
     XPushButton_init(&inNested, &container, 0);
     expect_true(!XWidget_isWindow(&container) &&
                 XPushButton_autoDefault(&inNested),
                 "Auto 三态经中间子控件仍解析到对话框父返回 true");
 
-    memset(&window, 0, sizeof(window));
+    XMemset(&window, 0, sizeof(window));
     XWidget_init(&window, NULL, (XWidgetFlags)XWindowType_Widget);
     expect_true(XWidget_isWindow(&window) &&
                 XWidget_windowType(&window) == XWindowType_Window,
                 "普通顶层父对象为 Window 类型");
-    memset(&inWindow, 0, sizeof(inWindow));
+    XMemset(&inWindow, 0, sizeof(inWindow));
     XPushButton_init(&inWindow, &window, 0);
     expect_true(!XPushButton_autoDefault(&inWindow),
                 "Auto 三态在普通窗口父下返回 false");
@@ -28283,7 +28300,7 @@ static void test_menu_stack_lifecycle(void)
 {
     XMenu menu;
 
-    memset(&menu, 0, sizeof(menu));
+    XMemset(&menu, 0, sizeof(menu));
     XMenu_init(&menu, NULL);
     XMenu_addAction_2(&menu, "A");
     expect_true(XMenu_actions(&menu) != NULL &&
@@ -28305,7 +28322,7 @@ static void test_menu_draw_contents(void)
     int w;
     int h;
 
-    memset(&menu, 0, sizeof(menu));
+    XMemset(&menu, 0, sizeof(menu));
     XMenu_init(&menu, NULL);
     XWidget_setGeometry((XWidget*)&menu, 0, 0, 160, 80);
     XMenu_addAction_2(&menu, "打开文件");
@@ -28313,7 +28330,7 @@ static void test_menu_draw_contents(void)
     XMenu_addSeparator(&menu);
     XMenu_addAction_2(&menu, "退出");
 
-    memset(&image, 0, sizeof(image));
+    XMemset(&image, 0, sizeof(image));
     XImage_init_ex(&image, 160, 80, XImageFormat_ARGB32);
     XImage_fill(&image, 0xFF000000u);
     XPainter_init(&painter, NULL);
@@ -28386,7 +28403,7 @@ static void test_toolbutton_contract(void)
     XAction* action;
     XMenu* menu;
 
-    memset(&button, 0, sizeof(button));
+    XMemset(&button, 0, sizeof(button));
     XToolButton_init(&button, NULL, 0);
     action = XAction_create_ex(XCLASS_DEFAULT_MEMORY_TYPE, NULL, NULL);
     expect_true(action != NULL, "XAction create_ex 成功");
@@ -28907,16 +28924,20 @@ static void test_widgets_signals_contract(void)
 
             XTextBrowser_setSource(browser, "page:1");
             ws_expect(ws_tbHistory == 1, "setSource 发射 historyChanged");
-            /* 对标 Qt：可用性状态未变化时不发射（首条历史时后退/前进
-               本就都不可用，状态 false→false 无翻转）。 */
-            ws_expect(ws_tbBackEmit == 0 && ws_tbFwdEmit == 0,
-                      "首条历史无可用性翻转时不发射导航可用信号");
+            /* 〔2026-12-11 第七波复核修复〕Qt 的 backward/forwardAvailable
+             * 每次导航都无条件发射（qtextbrowser.cpp:840/844 等无 if 包裹，
+             * XTextBrowser.c:xtb_updateNavigationState 已按此去闸）——旧断言
+             * 锁的是「只在翻转时发」旧行为。 */
+            ws_expect(ws_tbBackEmit == 1 && !ws_tbBackLast &&
+                      ws_tbFwdEmit == 1 && !ws_tbFwdLast,
+                      "首条历史也发双向可用信号（均 false，Qt 无条件发射）");
 
             XTextBrowser_setSource(browser, "page:2");
             ws_expect(ws_tbHistory == 2, "再次 setSource 发射 historyChanged");
-            ws_expect(ws_tbBackEmit == 1 && ws_tbBackLast,
-                      "进入第 2 页翻转后退可用并发射 true");
-            ws_expect(ws_tbFwdEmit == 0, "末页前进仍不可用故不发射");
+            ws_expect(ws_tbBackEmit == 2 && ws_tbBackLast,
+                      "进入第 2 页发后退可用 true（每次导航都发）");
+            ws_expect(ws_tbFwdEmit == 2 && !ws_tbFwdLast,
+                      "末页前进不可用也照发 false（Qt 无条件发射）");
             ws_expect(XTextBrowser_forwardHistoryCount(browser) == 0,
                       "位于末页时前进历史 0");
             ws_expect(XTextBrowser_backwardHistoryCount(browser) == 1,
@@ -28925,18 +28946,22 @@ static void test_widgets_signals_contract(void)
             XTextBrowser_backward(browser);
             ws_expect(strcmp(XTextBrowser_source(browser), "page:1") == 0,
                       "backward 回到第 1 页");
-            ws_expect(ws_tbBackEmit == 2 && !ws_tbBackLast,
-                      "回到首页翻转后退不可用并发射 false");
-            ws_expect(ws_tbFwdEmit == 1 && ws_tbFwdLast,
-                      "回到首页翻转前进可用并发射 true");
+            ws_expect(ws_tbBackEmit == 3 && !ws_tbBackLast,
+                      "回到首页发后退不可用 false（每次导航都发）");
+            ws_expect(ws_tbFwdEmit == 3 && ws_tbFwdLast,
+                      "回到首页发前进可用 true（每次导航都发）");
             XTextBrowser_forward(browser);
             ws_expect(strcmp(XTextBrowser_source(browser), "page:2") == 0,
                       "forward 回到第 2 页");
-            ws_expect(ws_tbBackEmit == 3 && ws_tbFwdEmit == 2,
-                      "forward 再次翻转双可用性");
+            ws_expect(ws_tbBackEmit == 4 && ws_tbBackLast &&
+                      ws_tbFwdEmit == 4 && !ws_tbFwdLast,
+                      "forward 后双向可用信号各再发一次（Qt 无条件发射）");
 
             XTextBrowser_clearHistory(browser);
             ws_expect(ws_tbHistory == 3, "clearHistory 发射 historyChanged");
+            ws_expect(ws_tbBackEmit == 5 && !ws_tbBackLast &&
+                      ws_tbFwdEmit == 5 && !ws_tbFwdLast,
+                      "clearHistory 也发双向不可用 false（Qt 无条件发射）");
             ws_expect(XTextBrowser_backwardHistoryCount(browser) == 0 &&
                       XTextBrowser_forwardHistoryCount(browser) == 0,
                       "clearHistory 后双向历史清零");
@@ -28985,7 +29010,22 @@ static void test_widgets_signals_contract(void)
             XWidget_event_base((XWidget*)table, (XEvent*)&press);
             XClassDeinit((XClass*)&press);
             ws_expect(ws_twCellPressed == 1, "按压命中单元格发射 cellPressed");
-            ws_expect(ws_twItemClicked == 1, "按压命中单元格发射 itemClicked");
+            /* 〔2026-12-11 第七波复核修复〕Qt 的 clicked 在**同格释放**
+             * 才发（qabstractitemview.cpp:1965/1983-1985；XTableWidget 已
+             * 迁移到 mouseReleaseEvent）——旧断言锁「按压即发」旧行为。 */
+            ws_expect(ws_twItemClicked == 0,
+                      "按压不发射 itemClicked（Qt 同格释放才发）");
+            {
+                XMouseEvent release;
+                XPoint_init(&pos, 40, 40);
+                XMouseEvent_init(&release, XEVENT_TYPE_MOUSE_BUTTON_RELEASE,
+                                 XMouseButton_LeftButton,
+                                 XKeyboardModifier_NoModifier, pos);
+                XWidget_event_base((XWidget*)table, (XEvent*)&release);
+                XClassDeinit((XClass*)&release);
+            }
+            ws_expect(ws_twItemClicked == 1,
+                      "同格释放发射 itemClicked（Qt 判据）");
 
             XPoint_init(&pos, 50, 35);
             XMouseEvent_init(&move, XEVENT_TYPE_MOUSE_MOVE,
@@ -29220,7 +29260,7 @@ static void test_fusion_style_contract(void)
                   (opt.m_state & XStyleState_Sunken) == 0,
                   "XStyleOption 状态位");
         /* 绘制分派不崩溃（软件设备）。 */
-        memset(&image, 0, sizeof(image));
+        XMemset(&image, 0, sizeof(image));
         XImage_init_ex(&image, 40, 20, XImageFormat_ARGB32); {
             XPainter_init(&painter, NULL);
             if (XPainter_begin_image(&painter, &image)) {
@@ -29308,7 +29348,7 @@ static uint32_t xqss_centerPixel(XStyle* style, XWidget* w,
     uint32_t px = 0;
     if (!style || !w) return 0;
     XWidget_resize(w, 40, 20);
-    memset(&image, 0, sizeof(image));
+    XMemset(&image, 0, sizeof(image));
     XImage_init_ex(&image, 40, 20, XImageFormat_ARGB32);
     XPainter_init(&painter, NULL);
     if (XPainter_begin_image(&painter, &image)) {
@@ -29340,7 +29380,7 @@ static void xqss_painterFamily(XStyle* style, XWidget* w,
     if (!style || !w || !out || cap <= 0) return;
     out[0] = '\0';
     XWidget_resize(w, 40, 20);
-    memset(&image, 0, sizeof(image));
+    XMemset(&image, 0, sizeof(image));
     XImage_init_ex(&image, 40, 20, XImageFormat_ARGB32);
     XPainter_init(&painter, NULL);
     if (XPainter_begin_image(&painter, &image)) {
@@ -29419,7 +29459,7 @@ static void test_qss_contract(void)
         c1_expect(btn != NULL, "QSS 端到端按钮创建");
         if (btn) {
             XWidget_resize((XWidget*)btn, 40, 20);
-            memset(&image, 0, sizeof(image));
+            XMemset(&image, 0, sizeof(image));
             XImage_init_ex(&image, 40, 20, XImageFormat_ARGB32);
             XPainter_init(&painter, NULL);
             if (XPainter_begin_image(&painter, &image)) {
@@ -30321,7 +30361,7 @@ static void w1_renderCC(XStyle* style, XWidget* w, int cc, int cw, int ch,
     XRect r;
     if (!style || !w || !image) return;
     XWidget_resize(w, cw, ch);
-    memset(image, 0, sizeof(*image));
+    XMemset(image, 0, sizeof(*image));
     XImage_init_ex(image, cw, ch, XImageFormat_ARGB32);
     XPainter_init(&painter, NULL);
     if (XPainter_begin_image(&painter, image)) {
@@ -30794,7 +30834,7 @@ static bool w1_write_bmp(const char* path, int w, int h,
     int total = 54 + rb * h;
     int j;
     if (!fn || w < 1 || h < 1 || total > (int)sizeof(buf)) return false;
-    memset(buf, 0, (size_t)total);
+    XMemset(buf, 0, (size_t)total);
     buf[0] = 'B';
     buf[1] = 'M';
     bmp_le32(buf + 2, (uint32_t)total);
@@ -30843,7 +30883,7 @@ static void w1_renderPE(XStyle* style, XWidget* w, int pe, int rx, int ry,
     /* [泄漏修复] 上一轮 init_ex 的位图缓冲先反初始化再清零，否则指针被
      * memset 抹掉必漏（vtable 空时 deinit 幂等，首次调用安全）。 */
     XClassDeinit((XClass*)image);
-    memset(image, 0, sizeof(*image));
+    XMemset(image, 0, sizeof(*image));
     XImage_init_ex(image, cw, ch, XImageFormat_ARGB32);
     XImage_fill(image, 0xFF101010u);
     XPainter_init(&painter, NULL);
@@ -30870,7 +30910,7 @@ static void w1_renderText(XStyle* style, XWidget* w, const char* text,
     XWidget_resize(w, 60, 24);
     /* [泄漏修复] 同 w1_renderPE：先释放上一轮位图再清零重初始化。 */
     XClassDeinit((XClass*)image);
-    memset(image, 0, sizeof(*image));
+    XMemset(image, 0, sizeof(*image));
     XImage_init_ex(image, 60, 24, XImageFormat_ARGB32);
     XImage_fill(image, 0xFF101010u);
     XPainter_init(&painter, NULL);
@@ -31400,7 +31440,7 @@ static void test_fusion_state_matrix(void)
                     XStyleState_HasFocus;
         states[4] = XStyleState_Raised; /* disabled：无 Enabled 位。 */
         /* 按钮面板四状态像素对比。 */
-        memset(&image, 0, sizeof(image));
+        XMemset(&image, 0, sizeof(image));
         XImage_init_ex(&image, 40, 20, XImageFormat_ARGB32);
         XPainter_init(&painter, NULL);
         if (XPainter_begin_image(&painter, &image)) {
@@ -32262,7 +32302,11 @@ static void test_xsharedstrings_identity_removal(void)
             "shared-strings: 删除后查表不崩（悬垂键即崩）");
         XClassDelete(a);
     }
-    XClassDelete(ss);
+    /* 必须走产品 delete：XSharedStrings_create 是 XMalloc_System + 裸 init
+       （XAbstractOOXmlFile_init 不置堆位），XClassDelete 会因
+       m_is_heap=false 只 deinit 不释放外壳 ⇒ 外壳与全部内部表整片泄漏。
+       既有正确用法见 Test/XDataTest/XExcelExtendedTest.c:864。 */
+    XSharedStrings_delete(ss);
 #endif
 }
 
@@ -32348,7 +32392,7 @@ static SweepHoverButton* sweepHoverButton_create(XWidget* parent, int x, int y)
     SweepHoverButton* b =
         (SweepHoverButton*)XMalloc_System(sizeof(SweepHoverButton));
     if (!b) return NULL;
-    memset(b, 0, sizeof(*b));
+    XMemset(b, 0, sizeof(*b));
     XWidget_init(&b->m_base, parent, 0);
     XClassSetVtable(&b->m_base, SweepHoverButton);
     Set_Class_Memory(&b->m_base, XCLASS_DEFAULT_MEMORY_TYPE);
@@ -32571,7 +32615,11 @@ static void test_scrollarea_hint_reflow(void)
     sa_expect(XScrollBar_maximum(vsb) == 0,
               "hint-reflow: 文本回缩后竖条范围自动回收");
 
-    XClassDelete(area); /* 内容 host（含 label、lay）随滚动区释放。 */
+    /* [LSan xgui-leak2] lay 是经**借用版** XWidget_setLayout 挂到 host 的
+       布局（所有权不随控件）⇒ 先由夹具释放（releaseItems 时 label 仍存活），
+       随后滚动区释放内容 host（含 label）。 */
+    XClassDelete((XClass*)lay);
+    XClassDelete(area); /* 内容 host（含 label）随滚动区释放。 */
     if (appCreatedHere)
         XClassDelete((XClass*)app);
 }
@@ -33515,7 +33563,7 @@ static void test_datetimeedit_contract(void)
 
     {
         XDate d;
-        memset(&d, 0, sizeof(d));
+        XMemset(&d, 0, sizeof(d));
         XDate_setDate(&d, 2020, 1, 15);
         XDateTimeEdit_setDate(edit, &d);
         {
@@ -33526,7 +33574,7 @@ static void test_datetimeedit_contract(void)
 
     {
         XTime t;
-        memset(&t, 0, sizeof(t));
+        XMemset(&t, 0, sizeof(t));
         XTime_setHMS(&t, 23, 59, 0, 0);
         XDateTimeEdit_setTime(edit, &t);
         {
@@ -33786,9 +33834,9 @@ static void test_xwidget_icon_geometry(void)
         XClassDeinit(&none);
     }
 
-    memset(&pm, 0, sizeof(pm));
+    XMemset(&pm, 0, sizeof(pm));
     XPixmap_init_ex(&pm, 4, 4);
-    memset(&icon, 0, sizeof(icon));
+    XMemset(&icon, 0, sizeof(icon));
     XIcon_init_pixmap(&icon, &pm);
     XWidget_setWindowIcon(top, &icon);
     {
@@ -33815,7 +33863,7 @@ static void test_xwidget_icon_geometry(void)
         dt_expect(again &&
                   XVector_size_base((const XContainer*)again) ==
                   XVector_size_base((const XContainer*)saved) &&
-                  memcmp(XByteArray_data(again),
+                  XMemcmp(XByteArray_data(again),
                          XByteArray_data(saved),
                          (size_t)XVector_size_base((const XContainer*)saved)) == 0,
                   "wig: 往返后序列化逐字节一致");
@@ -34437,7 +34485,7 @@ static void test_phase32_p2_contract(void)
 #endif
         {
             XImage img;
-            memset(&img, 0, sizeof(img));
+            XMemset(&img, 0, sizeof(img));
             XImage_init(&img);
             XMessageBox_setIconPixmap(box, &img);
             p32_expect(XMessageBox_iconPixmap(box) != NULL,
@@ -35022,7 +35070,7 @@ static void test_phase32_p2_contract(void)
             XClassDelete(img);
         }
         /* render:painter 绑画布后渲染控件内容 */
-        memset(&canvas, 0, sizeof(canvas));
+        XMemset(&canvas, 0, sizeof(canvas));
         XImage_init(&canvas);
         XImage_init_ex(&canvas, 120, 80, XImageFormat_ARGB32);
         XPainter_init(&painter, NULL);
@@ -35228,6 +35276,12 @@ static void test_phase32_p2_contract(void)
         p32_expect(tw != NULL, "elide: XTableWidget 创建");
         if (tw) {
             XWidget_resize((XWidget*)tw, 200, 120);
+            /* [LSan xgui-leak2] XTableWidget 缺省维度 0×0 ⇒ setItem(0,0)
+               按 Qt 越界语义只置 item->m_view、不入格，条目所有权仍在
+               调用方 ⇒ 下方 role 条目随夹具泄漏。建 1×1 槽位让表格按
+               Qt 口径接管条目（随 tw 析构释放），role 渲染也真正入路径。 */
+            XTableWidget_setRowCount(tw, 1);
+            XTableWidget_setColumnCount(tw, 1);
             XFont_init(&font);
             /* 默认省略模式为 ElideRight（对齐 Qt）。 */
             p32_expect(XAbstractItemView_textElideMode(&tw->m_base.m_base) ==
@@ -35299,6 +35353,11 @@ static void test_phase32_p2_contract(void)
                     rbg = XColor_create_rgb(200, 220, 240, 255);
                     XTableWidgetItem_setBackground(ri, &rbg);
                     XTableWidget_setItem(tw, 0, 0, ri);
+                    /* 防回潮：条目必须真入格（表格接管所有权、随 tw 释放）。
+                       若维度回退成 0×0，setItem 按 Qt 越界语义不入格 ⇒
+                       所有权仍在调用方 ⇒ LSan 泄漏回潮，此断言先红。 */
+                    p32_expect(XTableWidget_item(tw, 0, 0) == ri,
+                               "role: 条目入格（表格接管所有权）");
                     img = XWidget_grab((XWidget*)tw);
                     p32_expect(img != NULL, "role: 带全 role 的条目 grab 成功");
                     if (img) XClassDelete((XClass*)img);
@@ -35326,6 +35385,10 @@ static void test_phase32_p2_contract(void)
                     extra.value = XVariant_create_int(4242);
                     if (extra.value)
                         XVector_push_back_1_base(&src->m_values, &extra);
+                    /* [LSan xgui-leak2] m_values 的 copy 回调（xtw_itemDataCopy）
+                       对 role 值做**深拷贝** ⇒ 原始变体仍归夹具所有，
+                       显式释放；条目析构再释放容器内的副本。 */
+                    if (extra.value) XClassDelete((XClass*)extra.value);
                     XDataStream_init_array(&ws, bytes);
                     p32_expect(XTableWidgetItem_write(src, &ws),
                                "serialize: item write 成功");
@@ -35644,6 +35707,8 @@ static void test_phase32_p2_contract(void)
     /* --- 23:20 并发批次:树展开族/calendarWidget/standardIcon 补足 --- */
     {
         XTreeView* tv = XTreeView_create(NULL, 0);
+        XAbstractItemModel* m0 = NULL;   /* 视图只是借用模型（Qt 同口径），
+                                            本块收尾由夹具显式释放。 */
         p32_expect(tv != NULL, "tree: 创建");
         /* 空树(0 行):展开族调用必须安全(越界无操作,不崩溃)。 */
         XTreeView_expand(tv, 0);
@@ -35662,7 +35727,7 @@ static void test_phase32_p2_contract(void)
         p32_expect(!XTreeView_isColumnHidden(tv, 1),
                    "tree: 未挂模型时越界列拒绝隐藏（Qt 524-529）");
         {
-            XAbstractItemModel* m0 = XAbstractItemModel_create();
+            m0 = XAbstractItemModel_create();
             p32_expect(m0 != NULL, "tree: 建空模型");
             if (m0) {
                 XAbstractItemModel_setDimension(m0, 0, 3); /* 0 行 3 列 */
@@ -35679,6 +35744,12 @@ static void test_phase32_p2_contract(void)
         XTreeView_dataChanged(tv, 0, 0, 1, 1);
         XTreeView_dataChanged(tv, 2, 0, 1, 1);   /* 逆序：忽略。 */
         XTreeView_dataChanged(tv, 0, 0, -1, 1);  /* 负值：忽略。 */
+        /* [LSan xgui-leak2] 模型由调用方持有：视图析构只摘借用指针、不删
+           模型（Qt 同口径）。**先**删模型（它是信号发送者，deinit 要回摘
+           仍存活的接收者 tv/表头/选择模型的绑定），再删 tv；次序反了会在
+           XSignalSlot_deinit 里解引用已释放的接收者。本函数上方 QTableView
+           span 块即同款次序（先删模型再删视图）。 */
+        if (m0) XClassDelete((XClass*)m0);
         XClassDelete(tv);
     }
     {
@@ -36092,11 +36163,15 @@ static void test_mdiarea_contract(void)
     sw0 = XMdiArea_addSubWindow(area, (XWidget*)c0);
     mdi_expect(sw0 != NULL, "addSubWindow 返回子窗口");
     mdi_expect(XMdiArea_subWindowCount(area) == 1, "子窗口数 1");
-    mdi_expect(XMdiArea_activeSubWindow(area) == sw0, "新窗口自动激活");
+    /* 〔2026-12-10 订正〕Qt addSubWindow 只 appendChild、不 show/不激活
+     * （qmdiarea.cpp:1944-1977；激活推迟到区域 showEvent）。 */
+    mdi_expect(XMdiArea_activeSubWindow(area) == NULL,
+               "新窗口不自动激活（Qt addSubWindow 不 show/不激活）");
 
     sw1 = XMdiArea_addSubWindow(area, (XWidget*)c1);
     mdi_expect(XMdiArea_subWindowCount(area) == 2, "子窗口数 2");
-    mdi_expect(XMdiArea_activeSubWindow(area) == sw1, "第二个自动激活");
+    mdi_expect(XMdiArea_activeSubWindow(area) == NULL,
+               "第二个也不自动激活（Qt 同）");
     mdi_expect(XMdiSubWindow_widget(sw1) == (XWidget*)c1,
                "sub window widget 为 c1");
 
@@ -36330,7 +36405,7 @@ static void test_calendarwidget_contract(void)
     cal_expect(XDate_compare(&d, &today) == 0,
               "默认选中=今天");
 
-    memset(&d, 0, sizeof(d));
+    XMemset(&d, 0, sizeof(d));
     XDate_setDate(&d, 2026, 1, 15);
     cal_selChanged = 0;
     XObject_connect_2((XObject*)cal,
@@ -36348,12 +36423,12 @@ static void test_calendarwidget_contract(void)
 
     {
         XDate minD;
-        memset(&minD, 0, sizeof(minD));
+        XMemset(&minD, 0, sizeof(minD));
         XDate_setDate(&minD, 2026, 1, 1);
         XCalendarWidget_setMinimumDate(cal, &minD);
         {
             XDate d2;
-            memset(&d2, 0, sizeof(d2));
+            XMemset(&d2, 0, sizeof(d2));
             XDate_setDate(&d2, 2025, 6, 1);
             XCalendarWidget_setSelectedDate(cal, &d2);
     { XDate _gd = XCalendarWidget_selectedDate(cal);
@@ -36507,7 +36582,7 @@ static void test_keysequenceedit_contract(void)
     /* setKeySequence 编程设置。 */
     {
         XKeySequence custom;
-        memset(&custom, 0, sizeof(custom));
+        XMemset(&custom, 0, sizeof(custom));
         custom.count = 1;
         custom.combos[0].modifiers = XKeyboardModifier_ControlModifier |
                                      XKeyboardModifier_ShiftModifier;
@@ -37263,7 +37338,7 @@ static void test_xsavefile_temp_contract(void)
                 "tmpfile 契约：唯一名不与既有文件冲突");
 
     /* tmpfile 等价：openUniqueTemp 写入 → deinit 自动删除。 */
-    memset(&scratch, 0, sizeof(scratch));
+    XMemset(&scratch, 0, sizeof(scratch));
     XSaveFile_init_1(&scratch); /* 栈上对象：先清零再 init（虚表就位） */
     expect_true(XSaveFile_openUniqueTemp(&scratch, rootString),
                 "tmpfile 契约：匿名临时文件打开");
@@ -37353,6 +37428,8 @@ static void test_xgui_widgets(void)
        （七组：几何/可见性窗口状态/焦点可用性/树与坐标/绘制闭环/外观动作/
        命名契约），语义出处见 docs/xgui/XWidget_Qt683_对齐测试说明.md。 */
     expect_true(XWidgetQtAlignTest_runAll(), "XWidget Qt6.8 对齐专项");
+    /* [2026-12-13 覆盖补强] XGuiRemote 协议/编解码/回环/伤害管线/会话条。 */
+    expect_true(XGuiRemoteTest_runAll(), "XGuiRemote 协议与远程窗口功能");
 #if XWIDGET_ON && XKEYBOARD_ON
     expect_true(XKeyboardTest_runAll(), "XKeyboard 控件功能");
     expect_true(XPinyinT9Test_runAll(), "XPinyinT9 九键消歧组串与候选");
@@ -37545,7 +37622,7 @@ static void t218_absFmtSlot(XObject* sender, XVarList* args)
     if (fmt) {
         int n = (int)strlen(fmt);
         if (n > 63) n = 63;
-        memcpy(t218_absFmtLast, fmt, (size_t)n);
+        XMemcpy(t218_absFmtLast, fmt, (size_t)n);
         t218_absFmtLast[n] = 0;
     }
 }
@@ -38315,7 +38392,7 @@ static void test_charts_task218b_contract(void)
         XObject_connect_2((XObject*)chart,
             XSignal(XChart_plotAreaChanged_signal), t218b_plotAreaSlot);
         XWidget_resize((XWidget*)&view, 220, 160);
-        memset(&image, 0, sizeof(image));
+        XMemset(&image, 0, sizeof(image));
         XImage_init_ex(&image, 220, 160, XImageFormat_ARGB32);
         XImage_fillRect(&image, NULL, 0xFF000000u);
         expect_true(XChartView_renderToImage(&view, &image),
@@ -38368,9 +38445,9 @@ static void test_charts_task218b_contract(void)
         XChartView_init(&view, NULL, 0);
         XChartView_setChart(&view, chart);
         XWidget_resize((XWidget*)&view, 260, 180);
-        memset(&imgDirect, 0, sizeof(imgDirect));
+        XMemset(&imgDirect, 0, sizeof(imgDirect));
         XImage_init_ex(&imgDirect, 260, 180, XImageFormat_ARGB32);
-        memset(&imgLayer, 0, sizeof(imgLayer));
+        XMemset(&imgLayer, 0, sizeof(imgLayer));
         XImage_init_ex(&imgLayer, 260, 180, XImageFormat_ARGB32);
         /* A: 层旁路直画。 */
 #if XCHARTVIEW_STATIC_LAYER_ON
@@ -39225,11 +39302,10 @@ static void test_dialog_r1_defect_locks(void)
  *     640x480 覆盖 + 内容包络（label 16,16,308,70 + 按钮盒 0,130,340,40）
  *     open 后整体入窗且标签中心可命中。
  *   - #4 [medium]：进度对话框 open 模态门致 demo「再点推进」不可达——
- *     修复=XDialog_open 对 XProgressDialog vtable 例外不登记应用模态门
- *     （对标 Qt QProgressDialog 非模态默认；exec 路径无条件模态不受影
- *     响，受 GUI 门禁阻塞不可入套件）。锁：进度框 open 后
- *     activeModalWidget==NULL + 普通 XDialog open 阳性对照（门仍登记、
- *     done 解除），证明例外非门禁失效。
+ *     （原例外口径已被 2026-12-10 F2 统一取代：所有 XDialog::open 都对齐
+ *     Qt 只临时置 WindowModal、不登记应用模态全局门）。锁：进度框与普通
+ *     XDialog open 后 activeModalWidget==NULL 且 windowModality==WindowModal，
+ *     done 后恢复 NonModal 无残留。
  *   - #6 [medium]：地址栏补全弹层「透明叠印」——两轮旧结论更正（r1#11/
  *     r2#6）：弹层本为不透明白底（XListView Base 整幅填充），白底贴同白
  *     列表零对比读作叠印；根修=XComboPopupView 绘制四缘 1px 弹层面板框
@@ -39449,14 +39525,19 @@ static void test_dialog_r2_defect_locks(void)
                         "r2#4 进度框 open 后可见");
             expect_true(XApplication_activeModalWidget() == NULL,
                         "r2#4 进度框 open 不登记应用模态门（对标 Qt 非模态默认）");
-            /* 阳性对照：普通 XDialog open 仍登记模态门、done 解除。 */
+            /* 〔2026-12-10 Qt 口径订正〕普通 XDialog open 与进度框一样只临时置
+             * WindowModal（qdialog.cpp:509-526），不登记应用模态全局门；
+             * 原「阳性对照：仍登记模态门」锁的是 F2 修掉的旧行为。 */
             dlg = XDialog_create(&host, 0);
             XDialog_open((XDialog*)dlg);
-            expect_true(XApplication_activeModalWidget() == (XWidget*)dlg,
-                        "r2#4 普通 XDialog open 仍登记模态门（阳性对照）");
-            XDialog_done(dlg, 0);
             expect_true(XApplication_activeModalWidget() == NULL,
-                        "r2#4 done 后模态门解除");
+                        "r2#4 普通 XDialog open 不登记应用模态门（Qt WindowModal 口径）");
+            expect_true(XWidget_windowModality((XWidget*)dlg) == XWindowModality_WindowModal,
+                        "r2#4 普通 XDialog open 临时置 WindowModal");
+            XDialog_done(dlg, 0);
+            expect_true(XApplication_activeModalWidget() == NULL &&
+                            XWidget_windowModality((XWidget*)dlg) == XWindowModality_NonModal,
+                        "r2#4 done 后恢复 NonModal 且无模态门残留");
             XClassDelete((XClass*)dlg);
             XDialog_done((XDialog*)pd, 0);
             expect_true(!XWidget_isVisible((XWidget*)pd) &&
@@ -41247,7 +41328,7 @@ static void test_style_engine_contract(void)
                 XPainter painter;
                 XStyleOptionComplex opt;
                 XRect rect;
-                memset(&image, 0, sizeof(image));
+                XMemset(&image, 0, sizeof(image));
                 XImage_init_ex(&image, 64, 32, XImageFormat_ARGB32);
                 XPainter_init(&painter, NULL);
                 if (XPainter_begin_image(&painter, &image)) {
@@ -41526,7 +41607,7 @@ static void xrot_sendClickAt(int screenX, int screenY)
     int vw = GetSystemMetrics(SM_CXSCREEN);
     int vh = GetSystemMetrics(SM_CYSCREEN);
     if (vw <= 1 || vh <= 1) return;
-    memset(inputs, 0, sizeof(inputs));
+    XMemset(inputs, 0, sizeof(inputs));
     inputs[0].type = INPUT_MOUSE;
     inputs[0].mi.dwFlags = MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE;
     inputs[0].mi.dx = (LONG)((int64_t)screenX * 65535 / (vw - 1));

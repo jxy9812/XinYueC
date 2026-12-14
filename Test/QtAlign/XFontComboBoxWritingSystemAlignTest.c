@@ -718,15 +718,14 @@ XQ_TEST(XFontComboBox, writingSystemKeepsOrFallsBackCurrent)
             XQ_EQ_STR(XComboBox_itemText_2(
                           (XComboBox*)fc,
                           XComboBox_currentIndex((XComboBox*)fc)), keep);
-            /* 信号（Qt 实测：族名不变 ⇒ fontChanged 零发、indexChanged
-             * 恰 1）。textChanged 由 XComboBox 发射点语义恒发一组（不做
-             * 同值判断，见 xfcb_rebuild 注），这里锁「恰 1 次且载荷=当前
-             * 族名、绝无空串中间态」。**两档同口径**：B11 返工后
-             * setWritingSystem 两档都重建（fc=FC_LANG 表，降档=字形覆盖
-             * 表），信号序列不再分档。 */
+            /* 信号（Qt 实测：族名不变 ⇒ fontChanged **零发**、
+             * textChanged **零发**（currentText 同值不发射，
+             * qcombobox.cpp:1426-1428 updateCurrentText 同值早退）、
+             * indexChanged 恰 1（offset 收敛））。〔2026-12-11 第五波
+             * 复核修复订正〕旧断言期望 textChanged==1，锁的是 XComboBox
+             * 旧发射点「不做同值判断」的非 Qt 行为；本批已按 Qt 收敛。 */
             XQ_EQ_I64(fcbws_fontChanged, 0);
-            XQ_EQ_I64(fcbws_textChanged, 1);
-            XQ_EQ_STR(fcbws_lastText, keep);
+            XQ_EQ_I64(fcbws_textChanged, 0);
             XQ_EQ_I64(fcbws_indexChanged, 1);
             if (connT) XObject_disconnect_2(connT);
             if (connI) XObject_disconnect_2(connI);

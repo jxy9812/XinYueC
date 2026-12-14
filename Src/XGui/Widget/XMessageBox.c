@@ -519,6 +519,69 @@ static void xmsg_setClickedButton(XMessageBox* box, XAbstractButton* button)
     }
 }
 
+/* 〔2026-12-10 门禁修复〕default/escape 同 m_clicked 走 destroyed 弱引用。
+ * 为什么不能只靠 XMessageBox_setStandardButtons 的成员表比对：按钮盒的
+ * 同步 qDeleteAll + 重建会把新按钮分配在刚释放的同一地址（本机实测旧
+ * Ok=0x...4f30，重建的新 Ok 仍是 0x...4f30——分配器 LIFO 复用），裸指针
+ * 比对分不出「旧对象已死」与「新对象复用了地址」⇒ Enter 仍点已被重建的
+ * default、Esc 可能点到语义完全不同的新按钮。Qt 的裸指针在此同样受
+ * 分配器摆布；本库沿用 m_clicked 的 QPointer 等价健壮性收口（同仓
+ * XSizeGrip/XDialogButtonBox 惯例），析构沿即置空，与内存是否复用无关。 */
+static void xmsg_defaultButtonDestroyedSlot(XObject* receiver, XVarList* args)
+{
+    XMessageBox* box = (XMessageBox*)receiver;
+    XObject* dead = NULL;
+    if (!box) return;
+    if (args) {
+        XVarList_args_1(args, XObject*, o_);
+        dead = (XObject*)o_;
+    }
+    if (dead && (XAbstractButton*)dead != box->m_defaultButton) return;
+    box->m_defaultButton = NULL;
+}
+
+static void xmsg_escapeButtonDestroyedSlot(XObject* receiver, XVarList* args)
+{
+    XMessageBox* box = (XMessageBox*)receiver;
+    XObject* dead = NULL;
+    if (!box) return;
+    if (args) {
+        XVarList_args_1(args, XObject*, o_);
+        dead = (XObject*)o_;
+    }
+    if (dead && (XAbstractButton*)dead != box->m_escapeButton) return;
+    box->m_escapeButton = NULL;
+}
+
+/** @brief 登记显式 default/escape 的弱引用连接（同按钮幂等，换按钮先摘旧）。 */
+static void xmsg_setDefaultRef(XMessageBox* box, XAbstractButton* button)
+{
+    XAbstractButton* old = box->m_defaultButton;
+    if (old && old != button)
+        XObject_disconnect((XObject*)old, XSignal(XObject_destroyed_signal),
+                           (XObject*)box, xmsg_defaultButtonDestroyedSlot);
+    box->m_defaultButton = button;
+    if (button && button != old)
+        (void)XObject_connect((XObject*)button,
+                              XSignal(XObject_destroyed_signal),
+                              (XObject*)box, xmsg_defaultButtonDestroyedSlot,
+                              XConnectionType_Direct);
+}
+
+static void xmsg_setEscapeRef(XMessageBox* box, XAbstractButton* button)
+{
+    XAbstractButton* old = box->m_escapeButton;
+    if (old && old != button)
+        XObject_disconnect((XObject*)old, XSignal(XObject_destroyed_signal),
+                           (XObject*)box, xmsg_escapeButtonDestroyedSlot);
+    box->m_escapeButton = button;
+    if (button && button != old)
+        (void)XObject_connect((XObject*)button,
+                              XSignal(XObject_destroyed_signal),
+                              (XObject*)box, xmsg_escapeButtonDestroyedSlot,
+                              XConnectionType_Direct);
+}
+
 /** @brief 子树输入侧登记摘除：先子后父逐控件显式隐藏（隐藏分支在
  *  各自 oldVisible=1 现场执行，清按钮按压靶/焦点/抓取/触点表）。
  *  取消崩溃根修（2026-10-21，XFileDialog xff_detachInputRecursive
@@ -616,10 +679,14 @@ static void VXMessageBox_deinit(XMessageBox* self)
         self->m_iconPixmap = NULL;
     }
 #if XCHECKBOX_ON
-    if (self->m_checkBox) {
-        XClassDelete((XClass*)self->m_checkBox);
-        self->m_checkBox = NULL;
-    }
+    /* 复选框不在这里显式释放（对标 QMessageBox 析构为空、复选框作为子
+     * 对象随父子链析构：qmessagebox.cpp:877-879；setCheckBox 的
+     * parentWidget()==this 归属门同款 qmessagebox.cpp:1216-1218）：
+     * 收编中的复选框（parent==this）随 XObject 子表级联恰好释放一次；
+     * 被外部换父收回所有权的旧框归外部所有，消息框不得删除——旧口径
+     * 无条件 XClassDelete 会把外部父旧框提前析构并摘出外部子树（外部
+     * 持有的指针随即悬空）。这里只清借用指针。 */
+    self->m_checkBox = NULL;
 #endif
     XClass_Deinit_Parent(XDialog, (XDialog*)self);
 }
@@ -881,6 +948,80 @@ static void VXMessageBox_paintEvent(XWidget* self, XEvent* event)
     xmsg_drawIcon(box, event);
 }
 
+/** @brief 按钮是否仍是按钮盒成员（对标 Qt setDefaultButton 的
+ *         `d->buttonBox->buttons().contains(button)` 闸，
+ *         qmessagebox.cpp:1179；setStandardButtons 对 default/escape
+ *         的失配清理同用此判据，qmessagebox.cpp:989-994）。
+ * @details 查全量成员视图（XDialogButtonBox_buttons 含可见段与隐藏段，
+ *          对标 Qt allButtons）；NULL 按钮恒返回 false。 */
+static bool xmsg_buttonInBox(const XMessageBox* box,
+                             const XAbstractButton* button)
+{
+    const XVector* buttons;
+    size_t n;
+    size_t i;
+    if (!box || !box->m_buttonBox || !button) return false;
+    buttons = XDialogButtonBox_buttons(box->m_buttonBox);
+    if (!buttons) return false;
+    n = XVector_size_base((const XContainer*)buttons);
+    for (i = 0; i < n; ++i)
+        if (XVector_At_Base(buttons, (int64_t)i, XAbstractButton*) == button)
+            return true;
+    return false;
+}
+
+/** @brief SetWindowModality 虚槽覆写（对标 Qt 6.8.3
+ *         QMessageBox::setWindowModality，qmessagebox.cpp:2721-2730）。
+ *  @details Qt 原文（无平台守卫，全平台执行）：
+   @code
+   void QMessageBox::setWindowModality(Qt::WindowModality windowModality)
+   {
+       QDialog::setWindowModality(windowModality);
+       if (parentWidget() && windowModality == Qt::WindowModal)
+           setParent(parentWidget(), Qt::Sheet);
+       else
+           setParent(parentWidget(), Qt::Dialog);
+       setDefaultButton(d_func()->defaultButton);
+   }
+   @endcode
+ *  三步缺一不可（2026-12-10 对齐收口，此前 X 只继承基类存档）：
+ *  ① 基类收口（QDialog::setWindowModality 即 QWidget 版）；
+ *  ② 有父且 WindowModal ⇒ 窗口类型换 Sheet，否则 Dialog——setParent
+ *     的 flags 参数**全量替换**窗口标志（qwidget.cpp:10702 起）；Qt
+ *     setParent 对已创建（可见）控件**先 hide**（qwidget.cpp:10740-
+ *     10747 的 hide 块不受 newParent 门控，父未变只换 flags 也隐藏）
+ *     ——X 三参 setParent 只在父变化时 hide，故先显式补 hide 对齐；
+ *  ③ setDefaultButton(d->defaultButton)：重设 default 标志并移焦点
+ *     （qmessagebox.cpp:1176-1183；按钮不在盒中则整个跳过）。 */
+static void VXMessageBox_setWindowModality(XWidget* self,
+                                           XWindowModality modality)
+{
+    XMessageBox* box = (XMessageBox*)self;
+    XWidget* parent;
+    XWidgetFlags type;
+    XAbstractButton* def;
+    if (!box) return;
+    /* ① 基类收口（静态父调，避免经对象虚表再分派回本重载）。 */
+    XClass_Parent(XDialog, EXWidget_SetWindowModality,
+                  void (*)(XWidget*, XWindowModality))(self, modality);
+    /* ② Sheet/Dialog 换型（全量替换 flags）。 */
+    parent = XWidget_parentWidget(self);
+    if (parent && modality == XWindowModality_WindowModal)
+        type = (XWidgetFlags)XWindowType_Sheet;
+    else
+        type = (XWidgetFlags)XWindowType_Dialog;
+    if (XWidget_isVisible(self))
+        XWidget_setVisible(self, false);
+    XWidget_setParent(self, parent, type);
+    /* ③ 默认按钮重设 default 并移焦点（Qt：setDefaultButton 内含
+     * setDefault(true) + setFocus()；不在盒中 ⇒ 跳过）。 */
+    def = box->m_defaultButton;
+    if (def && xmsg_buttonInBox(box, def)) {
+        XMessageBox_setDefaultButton(box, def);
+        XWidget_setFocus((XWidget*)def);
+    }
+}
+
 XVtable* XMessageBox_class_init(void)
 {
     XVTABLE_INIT_DEFAULT(XMessageBox)
@@ -888,6 +1029,8 @@ XVtable* XMessageBox_class_init(void)
     XVTABLE_OVERLOAD_DEFAULT(EXWidget_ResizeEvent,
                              VXMessageBox_resizeEvent);
     XVTABLE_OVERLOAD_DEFAULT(EXWidget_PaintEvent, VXMessageBox_paintEvent);
+    XVTABLE_OVERLOAD_DEFAULT(EXWidget_SetWindowModality,
+                             VXMessageBox_setWindowModality);
     XVTABLE_OVERLOAD_DEFAULT(EXWidget_KeyPressEvent,
                              VXMessageBox_keyPressEvent);
     XVTABLE_OVERLOAD_DEFAULT(EXWidget_ShowEvent, VXMessageBox_showEvent);
@@ -924,6 +1067,15 @@ void XMessageBox_init(XMessageBox* self, XWidget* parent,
     /* 对标 QMessageBoxPrivate::init 的 q->setModal(true)
        （qmessagebox.cpp:281）：消息盒构造即应用模态（modal 属性）。 */
     XDialog_setModal(&self->m_base, true);
+    /* 【setWindowModality 虚槽 2026-12-10】上一行经 XDialog_setModal →
+     * XWidget_setWindowModality 虚分派到本类覆写，Qt 三步在构造期生效
+     * （setParent(parent, Dialog) 全量替换 flags）。Qt 的构造路径只置
+     * WA_ShowModal、不经 setWindowModality（qdialog.cpp QDialog::setModal
+     * 原文仅 `setAttribute(Qt::WA_ShowModal, modal)`），构造末态 flags
+     * 应保持 Dialog|四 hint（上文原值）——按构造原值回补，只还原覆写
+     * 在构造期引入的 flags 副作用；用户此后显式 setWindowModality 仍按
+     * Qt 全量替换（丢 hint），与 Qt 行为一致。 */
+    XWidget_overrideWindowFlags((XWidget*)self, flags);
     self->m_text = XString_create();
     self->m_detailedText = XString_create();
     self->m_informativeText = XString_create();
@@ -986,9 +1138,21 @@ const char* XMessageBox_text(const XMessageBox* self)
 void XMessageBox_setIcon(XMessageBox* self, XMessageBoxIcon icon)
 {
     if (!self) return;
-    if (self->m_icon == (int)icon) return;
+    /* 对标 QMessageBox::setIcon（qmessagebox.cpp:1397-1403 原文）：
+     *   setIconPixmap(QMessageBoxPrivate::standardIcon((Icon)icon, this));
+     *   d->icon = icon;
+     * 每次 setIcon 都无条件以「新分级的样式标准图标」覆盖 iconLabel 位图
+     * （standardIcon 无图时回空位图，qmessagebox.cpp:2733-2756），没有
+     * 「icon 相同就早退」分支；自定义位图先被 setIconPixmap 换掉、再由
+     * 末行改写 icon 分级。X 的自定义位图由 m_iconPixmap 承载、绘制时
+     * 优先于分级图标（xmsg_drawIcon），故必须先清掉它，否则即便 m_icon
+     * 已更新仍画旧位图（旧实现的早退 + 不清位图双重偏差）。 */
+    if (self->m_iconPixmap) {
+        XClassDelete((XClass*)self->m_iconPixmap);
+        self->m_iconPixmap = NULL;
+    }
     self->m_icon = (int)icon;
-    /* 图标区存在性/内容随分级变化（对标 Qt setIcon → updateIcon）。 */
+    /* 图标区存在性/内容随分级变化（对标 setIconPixmap 内 setupLayout）。 */
     xmsg_setupText(self);
     XWidget_update((XWidget*)self);
 }
@@ -1005,6 +1169,19 @@ void XMessageBox_setStandardButtons(XMessageBox* self, int buttons)
 {
     if (!self || !self->m_buttonBox) return;
     XDialogButtonBox_setStandardButtons(self->m_buttonBox, buttons);
+    /* 对标 QMessageBox::setStandardButtons（qmessagebox.cpp:985-996）：
+     * QDialogButtonBox::setStandardButtons 会摘除/重建全部标准按钮
+     * （qdialogbuttonbox.cpp:820-830），随后 Qt 把**不在按钮盒成员表**
+     * 里的 default/escape 显式置空——否则 Enter/Esc 仍会点击已摘除的
+     * 旧按钮。escape 置空后 Esc 走 xmsg_detectEscapeButton 重新探测
+     * （Qt 的 detectedEscapeButton 在每次 setVisible 时重探，
+     * qmessagebox.cpp:1661-1665）。 */
+    if (self->m_defaultButton &&
+        !xmsg_buttonInBox(self, self->m_defaultButton))
+        self->m_defaultButton = NULL;
+    if (self->m_escapeButton &&
+        !xmsg_buttonInBox(self, self->m_escapeButton))
+        self->m_escapeButton = NULL;
     /* 对标 QMessageBox::setStandardButtons：显式设置清除自动补 Ok 标志
        （qmessagebox.cpp:954）。 */
     self->m_autoAddOkButton = false;
@@ -1448,7 +1625,13 @@ void XMessageBox_setDefaultButton(XMessageBox* self,
                                   XAbstractButton* button)
 {
     if (!self) return;
-    self->m_defaultButton = button;
+    /* 对标 QMessageBox::setDefaultButton（qmessagebox.cpp:1176-1184）：
+     * `if (!d->buttonBox->buttons().contains(button)) return;` —— 不在
+     * 按钮盒全量成员表里的按钮（含 NULL）直接早退，defaultButton 不变、
+     * 也不置按钮 default 位/移焦点。F2 已把判据泛化为 xmsg_buttonInBox
+     * （含可见段与隐藏段，对标 Qt allButtons），此处直接复用。 */
+    if (!xmsg_buttonInBox(self, button)) return;
+    xmsg_setDefaultRef(self, button);
     /* 同步按钮 default 标志：对话框 Enter 探测（XDialog keyPress 的
        autoDefault/default 扫描）与消息盒显式默认双通道一致。 */
 #if XPUSHBUTTON_ON
@@ -1475,7 +1658,15 @@ XAbstractButton* XMessageBox_defaultButton(const XMessageBox* self)
 
 void XMessageBox_setEscapeButton(XMessageBox* self, XAbstractButton* button)
 {
-    if (self) self->m_escapeButton = button;
+    if (!self) return;
+    /* 对标 QMessageBox::setEscapeButton（qmessagebox.cpp:1065-1070）：
+     * `if (d->buttonBox->buttons().contains(button)) d->escapeButton = button;`
+     * —— 盒外按钮不得被登记为显式转义按钮（否则 Esc 会点击一个本框
+     * 不管理的按钮）。NULL 沿袭 X 既有「清显式值」扩展：Qt 无公开清除
+     * 入口，而 scope 外 xgui_demo_apitest_dialogs.c:1112 依赖 setEscape
+     * Button(NULL) 后 Esc 重探测；本 lane 只补盒外按钮的成员闸。 */
+    if (button && !xmsg_buttonInBox(self, button)) return;
+    xmsg_setEscapeRef(self, button);
 }
 
 void XMessageBox_setEscapeButton_2(XMessageBox* self, int button)
@@ -1489,7 +1680,7 @@ void XMessageBox_setEscapeButton_2(XMessageBox* self, int button)
         btn = (XAbstractButton*)XDialogButtonBox_button(self->m_buttonBox,
                                                         button);
     }
-    if (btn) self->m_escapeButton = btn;
+    if (btn) xmsg_setEscapeRef(self, btn);
 }
 
 XAbstractButton* XMessageBox_escapeButton(const XMessageBox* self)
@@ -1562,7 +1753,19 @@ void XMessageBox_setCheckBox(XMessageBox* self, XCheckBox* checkBox)
 {
     if (!self || self->m_checkBox == checkBox) return;
     if (self->m_checkBox) {
-        XClassDelete((XClass*)self->m_checkBox);
+        /* 旧框归属门（对标 qmessagebox.cpp:1213-1220）：一律 hide +
+         * 摘出展示；仅当旧框 parentWidget()==this（此前被收编）才
+         * setParent(NULL)+deleteLater 延迟释放。parent 在外的旧框
+         * （外部曾换父收回所有权）归外部所有——旧口径无条件立即
+         * XClassDelete 会把外部指针打成悬空。X 复选框为手工几何不入
+         * 布局（xmsg_setupCheckBox 直接 setGeometry），Qt 的
+         * layout()->removeWidget 无对应动作，故仅 hide。 */
+        XCheckBox* old = self->m_checkBox;
+        XWidget_hide((XWidget*)old);
+        if (XWidget_parentWidget((XWidget*)old) == (XWidget*)self) {
+            XWidget_setParent_2((XWidget*)old, NULL);
+            XObject_deleteLater((XObject*)old);
+        }
         self->m_checkBox = NULL;
     }
     self->m_checkBox = checkBox;
@@ -1585,11 +1788,17 @@ void XMessageBox_setIconPixmap(XMessageBox* self, const XImage* pixmap)
         if (self->m_iconPixmap) {
             XClassDelete((XClass*)self->m_iconPixmap);
             self->m_iconPixmap = NULL;
-            /* 清除后图标列可能消失，文本回填让位（对标 Qt setPixmap
-               (QPixmap()) → updateIcon 布局刷新）。 */
-            xmsg_setupText(self);
-            XWidget_update((XWidget*)self);
         }
+        /* 对标 Qt setIconPixmap(QPixmap())（qmessagebox.cpp:1423-1429）：
+         * iconLabel->setPixmap(空位图) 清空图标后**无条件**
+         * `d->icon = NoIcon`——即便此前没有自定义位图、只有 setIcon 的
+         * 分级图标，清除调用同样把 icon() 归 NoIcon、标准图标不再绘制。
+         * 旧实现只在确有位图时清位图、且不清分级 ⇒ icon() 回读旧分级，
+         * 图标区继续画标准图标。 */
+        self->m_icon = (int)XMessageBoxIcon_NoIcon;
+        /* 图标列消失 ⇒ 文本回填让位（对标 Qt setupLayout 布局刷新）。 */
+        xmsg_setupText(self);
+        XWidget_update((XWidget*)self);
         return;
     }
     if (!self->m_iconPixmap) {

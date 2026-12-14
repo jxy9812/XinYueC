@@ -1,5 +1,6 @@
 ﻿#include"XVarList.h"
 #include<stdarg.h>
+#include "XMemory.h"
 #include<string.h>
 #include "XPrintf.h"   /* printf 直出改经 XPrintf（输出重定向栈，约束文档时间/依赖规则） */
 #include"XMultiPool.h"
@@ -58,7 +59,7 @@ XVarList* XVarList_create(uint8_t count, ...)
         if (i % 2 == 1)
         {
             //data= va_arg(ap, void*);
-            memcpy(ptr, va_arg(ap, void*),typeSize);
+            XMemcpy(ptr, va_arg(ap, void*),typeSize);
             ptr += typeSize;
         }
         else
@@ -82,7 +83,7 @@ XVarList* XVarList_create_copy(const XVarList* other)
     list->m_free = XFree_System;
     list->argsDel = NULL;
     list->m_size = other->m_size;
-    memcpy(list->data, other->data, other->m_size);
+    XMemcpy(list->data, other->data, other->m_size);
     XVarList_start(list);
     return list;
 }

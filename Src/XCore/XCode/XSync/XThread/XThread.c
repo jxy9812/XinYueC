@@ -42,7 +42,7 @@ XThread* XThread_createMainThread(XObject* parent)
     if (thread == NULL) {
         return NULL;
     }
-    memset(((XObject*)thread) + 1, 0, sizeof(XThread) - sizeof(XObject));
+    XMemset(((XObject*)thread) + 1, 0, sizeof(XThread) - sizeof(XObject));
     XObject_init((XObject*)thread);
     XClassGetVtable(thread) = XThread_class_init();
 
@@ -63,7 +63,7 @@ XThread* XThread_createMainThread(XObject* parent)
 void XThread_init(XThread* thread)
 {
     if (!thread)return;
-    memset(((XObject*)thread) + 1, 0, sizeof(XThread) - sizeof(XObject));
+    XMemset(((XObject*)thread) + 1, 0, sizeof(XThread) - sizeof(XObject));
     XObject_init((XObject*)thread);
     XClassGetVtable(thread) = XThread_class_init();
     thread->m_handle = 0;

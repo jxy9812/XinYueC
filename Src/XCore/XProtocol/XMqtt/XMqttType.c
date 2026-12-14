@@ -37,7 +37,7 @@ XMqttStringPair* XMqttStringPair_create_ex(XMemoryType memory, const char* name,
 void XMqttStringPair_init(XMqttStringPair* pair, const char* name, const char* value)
 {
     if (!pair) return;
-    memset(pair, 0, sizeof(XMqttStringPair));
+    XMemset(pair, 0, sizeof(XMqttStringPair));
     XClass_init((XClass*)pair);
     XClassGetVtable(pair) = XMqttStringPair_class_init();
     XString_init(&pair->m_name);

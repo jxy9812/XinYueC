@@ -97,6 +97,55 @@ static void XConnection_freeLocked(XConnection* conn)
 	XFree_System(conn);
 }
 
+/* ==================== 接收者侧管理器的回收 ====================
+ * receiver->m_signalSlot 是 connect1 为「从发送者连接表反查接收者绑定」
+ * 而**惰性建在接收对象上**的簿记对象（见下方 connect1 的 receiver 簿记段）：
+ * 管理器本体 + signalMap(XHashMap) + bindSignalList(XVector) + 列表缓冲，
+ * 一条 Hub→站的连接就要额外 4 块堆分配。
+ *
+ * 生命周期缺口：这类管理器原先只在 **XObject 析构**（XObject.c:206-210 的
+ * XSignalSlot_delete）里回收。HSF 的服务端站对象内嵌在 HsfServerIoSlot 里、
+ * 只走 `_init/_unmount`（HsfServerIoTempHum.c:369-397），从不跑 XClassDeinit；
+ * 下一次 HsfServerIo_start 的 `memset(io, 0, sizeof(*io))`（HsfServerIo.c:392）
+ * 又把槽位连同 m_signalSlot 指针一起清零 ⇒ 每个装配周期丢一套管理器。
+ * 2026-12-11 ASan 实测：12 个接收者管理器（温湿度×3 + 流量计×3 + 浊度×6）
+ * = 5952B/48 分配，与 HsfServerIo_start/stop 周期严格同频。
+ *
+ * 回收口径（对标 Qt：没有连接就不用再为「反查表」占资源）：最后一条
+ * **接收者绑定**被移除后，若该管理器同时也不在充当任何对象的发送者连接表
+ * （signalMap 为空），就把它和两个容器一并释放，接收对象指针置空——
+ * 下一次 XObject_connect 会按既有惰性路径重建（connect1 中
+ * `if(receiver->m_signalSlot==NULL)` 分支）。只要 signalMap 里还有信号桶
+ * （即使 connList 已空），说明它仍是别人的发送者簿记，一律不动，留给
+ * 该对象的析构收口（保守，避免提前释放发送者连接表）。
+ *
+ * 调用方必须已持有全局连接锁（锁非递归）⇒ 这里不能走 XSignalSlot_deinit
+ * 的加锁路径，手工释放与 XSignalSlot_delete 同口径。 */
+static void XSignalSlot_releaseReceiverIfDrainedLocked(XObject* receiver,
+                                                        XSignalSlot* senderSlot)
+{
+	XSignalSlot* slot;
+	if (!receiver)
+		return;
+	slot = receiver->m_signalSlot;
+	if (!slot || slot == senderSlot)
+		return;   /* 自连接：管理器就是发送者本人的，不能在此回收 */
+	if (!slot->bindSignalList ||
+	    XVector_size_base((XContainer*)slot->bindSignalList) != 0)
+		return;   /* 仍有接收者绑定（或管理器正在别处析构） */
+	if (!slot->signalMap ||
+	    !XMapBase_isEmpty_base((XContainer*)slot->signalMap))
+		return;   /* 仍作为发送者的连接表在册：留给该对象的 XObject 析构 */
+	receiver->m_signalSlot = NULL;
+	XClassDelete(slot->bindSignalList);
+	slot->bindSignalList = NULL;
+	XClassDelete(slot->signalMap);
+	slot->signalMap = NULL;
+	slot->obj = NULL;
+	slot->mutex = NULL;
+	XFree_System(slot);
+}
+
 // connList 以 XConnection* 指针(堆分配)存储,设置元素释放回调,
 // 使得容器在删除/移除/清空元素时自动回收连接对象的堆内存
 static void XConnection_dataDeinit(void* data)
@@ -158,8 +207,14 @@ void XSignalSlot_deinit(XSignalSlot* manager)
 			XConnection* conn = *(XConnection**)XVector_iterator_data(&cit);
 			if (conn && conn->receiver && !(conn->type & XConnectionType_RawReceiver) && conn->receiver->m_signalSlot)
 			{//在接收者中删除指向(RawReceiver 的 receiver 非 XObject,无簿记可清)
-				XSignalSlot* recvSS = conn->receiver->m_signalSlot;
-				XVector_remove_base(recvSS->bindSignalList, XVector_indexOf(recvSS->bindSignalList, &conn,0),1);
+				XObject* recv = conn->receiver;
+				XSignalSlot* recvSS = recv->m_signalSlot;
+				int idx = XVector_indexOf(recvSS->bindSignalList, &conn, 0);
+				XVector_remove_base(recvSS->bindSignalList, idx, 1);
+				/* 发送者析构不经 disconnect ⇒ 这里同样要收口接收者侧空管理器
+				 * （内嵌站对象没有自己的析构，见 release 函数的说明）。 */
+				if (idx >= 0)
+					XSignalSlot_releaseReceiverIfDrainedLocked(recv, manager);
 			}
 		}
 		XClassDelete(signal->connList);  // 释放连接堆内存
@@ -348,17 +403,29 @@ static bool XConnection_disconnectInternal(XConnection* conn, XObject** outNotif
 		*outNotifyObject = signalObj->sender;
 		*outNotifySignal = signalObj->type;
 	}
-	if (conn->receiver && !(conn->type & XConnectionType_RawReceiver))
+	/* 接收者指针必须在删除连接前取岀：下方"从发送者连接列表移除"会经
+	 * XConnection_dataDeinit 释放 conn 堆内存（见其引用归零分支）。 */
+	XObject* receiver = conn->receiver;
+	bool receiverBindingRemoved = false;
+	if (receiver && !(conn->type & XConnectionType_RawReceiver))
 	{//存在接收对象(RawReceiver 的 receiver 非 XObject,只做发送者侧移除)
-		if (conn->receiver->m_signalSlot)
+		if (receiver->m_signalSlot && receiver->m_signalSlot->bindSignalList)
 		{
-			int idx = XVector_indexOf(conn->receiver->m_signalSlot->bindSignalList, &conn, 0);
+			int idx = XVector_indexOf(receiver->m_signalSlot->bindSignalList, &conn, 0);
 			if (idx >= 0)
-				XVector_remove_base(conn->receiver->m_signalSlot->bindSignalList, idx, 1);
+			{
+				XVector_remove_base(receiver->m_signalSlot->bindSignalList, idx, 1);
+				receiverBindingRemoved = true;
+			}
 		}
 	}
-	//从发送者连接列表移除(会释放连接堆内存)
+	//从发送者连接列表移除(会释放连接堆内存,conn 不可再用)
 	XVector_remove_base(signalObj->connList, XVector_indexOf(signalObj->connList, &conn, 0), 1);
+	/* 接收者绑定清空且管理器不在充当发送者连接表 ⇒ 回收惰性建的管理器。
+	 * 不回收的话内嵌站对象（只 _init/_unmount、不跑 XObject 析构）每装配
+	 * 周期丢一套（见 XSignalSlot_releaseReceiverIfDrainedLocked 说明）。 */
+	if (receiverBindingRemoved)
+		XSignalSlot_releaseReceiverIfDrainedLocked(receiver, NULL);
 	return true;
 }
 bool XSignalSlot_disconnect1(XSignalSlot* manager, size_t signal, XObject* receiver, XSlotFunc1 slot_func1)
@@ -577,6 +644,8 @@ static void XSignalSlot_emitLocked(XSignalSlot* manager, size_t signal, XVarList
 			continue;
 		}
 		//从接收者绑定表中移除指向(全局连接锁已持有,自连接时即本锁,无需重复加锁)
+		XObject* receiver = conn->receiver;
+		//从发送者连接列表移除前先记接收者(conn 随后会被 dataDeinit 释放)
 		if (conn->receiver && !(conn->type & XConnectionType_RawReceiver) && conn->receiver->m_signalSlot)
 		{
 			XSignalSlot* recvSS = conn->receiver->m_signalSlot;
@@ -584,6 +653,8 @@ static void XSignalSlot_emitLocked(XSignalSlot* manager, size_t signal, XVarList
 		}
 		//从发送者连接列表移除(触发dataDeinit释放连接堆内存),后续元素左移,索引i不变指向下一个
 		XVector_remove_base(signalObj->connList, i, 1);
+		/* 单次连接发完即从两端移除 ⇒ 接收者侧可能就此空掉，同 disconnect 收口。 */
+		XSignalSlot_releaseReceiverIfDrainedLocked(receiver, manager);
 	}
 	XMutex_unlock(manager->mutex);  // 解锁后再调用槽函数,避免重入死锁
 	//遍历快照调用槽函数

@@ -408,7 +408,7 @@ static bool xpa_targetForPath(XPlatformAccessibilityPosix* state,
         if (!end || *end != '\0' || index < 0 || index > 1000000) return false;
         headLen = (size_t)(suffix - path);
         if (headLen == 0 || headLen >= sizeof(head)) return false;
-        memcpy(head, path, headLen);
+        XMemcpy(head, path, headLen);
         head[headLen] = '\0';
         out->accessible = xpa_accessibleForPath(state, head);
         if (!out->accessible) return false;
@@ -971,7 +971,7 @@ bool XPlatformAccessibilityDriver_start(XPlatformAccessibility* bridge,
     }
     state = (XPlatformAccessibilityPosix*)XMalloc_System(sizeof(*state));
     if (!state) return false;
-    memset(state, 0, sizeof(*state));
+    XMemset(state, 0, sizeof(*state));
     state->connection = connection;
     state->bridge = bridge;
     if (!dbus_connection_register_object_path(connection, XPA_ROOT_PATH,

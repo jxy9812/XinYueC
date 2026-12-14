@@ -207,12 +207,17 @@ static UINT  g_alignedBufSize = 0;
 static BYTE* ensureAlignedBuf(UINT size)
 {
     if (g_alignedBuf && g_alignedBufSize >= size) return g_alignedBuf;
-    if (g_alignedBuf) { XFree_System(g_alignedBuf); g_alignedBuf = NULL; }
-    void* ptr = NULL;
-    if (posix_memalign(&ptr, 512, size) == 0) {
-        g_alignedBuf = (BYTE*)ptr;
-        g_alignedBufSize = size;
+    if (g_alignedBuf) {
+        /* [2026-12-13 配对根修] 对齐块必须用 XAlignedFree_System 释放（不能
+         * XFree_System：后者按普通系统块头解析 ⇒ free 错地址）。 */
+        XAlignedFree_System(g_alignedBuf);
+        g_alignedBuf = NULL;
+        g_alignedBufSize = 0;
     }
+    /* 走框架对齐分配器（原 posix_memalign 是裸 libc 分配，与框架释放器
+     * 不配对；XAlignedMalloc_System 内部保留原始分配指针供对齐释放）。 */
+    g_alignedBuf = (BYTE*)XAlignedMalloc_System(size, 512);
+    if (g_alignedBuf) g_alignedBufSize = size;
     return g_alignedBuf;
 }
 #endif
@@ -241,7 +246,7 @@ DRESULT disk_read(BYTE pdrv, BYTE* buff, LBA_t sector, UINT count)
     ssize_t n = pread(g_diskFds[pdrv], readBuf, (size_t)total, offset);
     if (n != total) return RES_ERROR;
     if (readBuf != buff) {
-        memcpy(buff, readBuf, (size_t)total);
+        XMemcpy(buff, readBuf, (size_t)total);
     }
 #else
     ssize_t n = pread(g_diskFds[pdrv], buff, (size_t)total, offset);
@@ -272,7 +277,7 @@ DRESULT disk_write(BYTE pdrv, const BYTE* buff, LBA_t sector, UINT count)
     if ((uintptr_t)buff & 0x1FF) {
         BYTE* aligned = ensureAlignedBuf((UINT)count * sectorSize);
         if (!aligned) return RES_ERROR;
-        memcpy(aligned, buff, (size_t)count * sectorSize);
+        XMemcpy(aligned, buff, (size_t)count * sectorSize);
         writeBuf = aligned;
     }
     ssize_t n = pwrite(g_diskFds[pdrv], writeBuf, (size_t)total, offset);
@@ -367,7 +372,7 @@ int XFATFS_platformDrivePrefixToIndex(const char* prefix)
     size_t prefixLen = strlen(prefix);
     for (int i = 0; i < XFILE_FATFS_FILEMODE_DRIVE_COUNT; i++) {
         size_t driveLen = strlen(g_fileDrivePrefixes[i]);
-        if (prefixLen >= driveLen && memcmp(prefix, g_fileDrivePrefixes[i], driveLen) == 0) {
+        if (prefixLen >= driveLen && XMemcmp(prefix, g_fileDrivePrefixes[i], driveLen) == 0) {
             return i;
         }
     }

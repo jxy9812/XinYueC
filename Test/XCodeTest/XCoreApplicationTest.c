@@ -122,6 +122,9 @@ static void test_postEvent_timerCompression(void)
     XPrintf("  接收器收到 %d 个事件 (预期 1)\n", recv->receivedCount);
     assert(recv->receivedCount == 1);
     XPrintf("  [通过] Timer 事件压缩正常\n");
+    /* [2026-12-11 ASan] 夹具配对释放：接收器是 create 出来的堆对象，
+     * 事件已派发完毕，直接 XClassDelete 释放。 */
+    XClassDelete((XClass*)recv);
 }
 
 /* ==================== 测试 3: postEvent — Quit 事件去重 ==================== */
@@ -231,6 +234,9 @@ static void test_setEventDispatcher(void)
     /* 清理新创建的分发器 */
     XAbstractEventDispatcher_closingDown_base(newEd);
     XObject_deleteLater((XObject*)newEd);
+    /* [2026-12-11 ASan] deleteLater 只排队，套件结束时没有事件循环再兑现；
+     * 显式冲刷 DeferredDelete，避免 144B 分发器泄漏。 */
+    XCoreApplication_sendPostedEvents(NULL, XEVENT_TYPE_DEFERRED_DELETE);
 
     XPrintf("  [通过] setEventDispatcher 正确（已有分发器时不可替换）\n");
 }
@@ -447,6 +453,8 @@ static void test_forwardEvent(void)
     assert(recv->receivedCount == 1);
 
     XPrintf("  [通过] forwardEvent 正确传递 spont 标志\n");
+    /* [2026-12-11 ASan] 接收器夹具配对释放。 */
+    XClassDelete((XClass*)recv);
 }
 
 /* ==================== 测试 19: eventDispatcher 返回主线程分发器 ==================== */
@@ -498,6 +506,8 @@ static void test_postEvent_compress_multi(void)
     assert(recv->receivedCount == 3);
 
     XPrintf("  [通过] 多类型事件压缩正常\n");
+    /* [2026-12-11 ASan] 接收器夹具配对释放。 */
+    XClassDelete((XClass*)recv);
 }
 
 /* ==================== 测试 21: sendPostedEvents 所有权/泄漏探针 ==================== */

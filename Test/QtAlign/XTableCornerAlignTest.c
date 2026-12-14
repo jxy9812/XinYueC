@@ -604,6 +604,116 @@ XQ_TEST(XTableCorner, cornerButtonDisabledLookFollowsSwitch)
     XClassDelete((XClass*)tv);
     XClassDelete((XClass*)model);
 }
+
+/* ==================== ③-3 `QTableCornerButton::section` 别名命中 ====================
+ * [2026-12-12 表头段选择器族] Qt 的角按钮是真子控件 `QTableCornerButton`
+ * （qtableview.cpp:551-572）：paintEvent 构造 QStyleOptionHeader
+ * （position=OnlyOneSection，:568）后交 `CE_Header`（:570），QSS 代理在
+ * 该 CE_Header 上补 CE_HeaderSection+CE_HeaderLabel 两趟
+ * （qcommonstyle.cpp:2193-2209 的 CE_Header 内部分派），故用户写
+ * `QTableCornerButton::section` 在 Qt 里命中角按钮段。本库角按钮同样是
+ * 独立子件（XTableView.c 的 XTableCornerButton），QSS 代理经
+ * xsss_headerSectionAlias 把 Qt 元素名映射到 XTableCornerButton，并在
+ * CE_Header 上补两趟 ⇒ 该选择器应与既有 X 类名路径逐像素一致。
+ *
+ * 锁四条（全部像素取证，角按钮已上屏才绘子件）：
+ * ① `XTableCornerButton::section { background: … }` 命中角矩形（既有 X
+ *    类名路径不回归）；
+ * ② `QTableCornerButton::section { 同声明 }` 与 ① 出图逐像素一致；
+ * ③ 规则只作用于角矩形，不向表头带/行头带/表体泄漏（元素名隔离）；
+ * ④ 段位置伪类 `:only-one` 命中（QTableCornerButton 的
+ *    position=OnlyOneSection，qtableview.cpp:568），`:first` 不命中
+ *    （位置伪类不是恒真）。 */
+XQ_TEST(XTableCorner, cornerSectionAliasPaintsSegment)
+{
+    XAbstractItemModel* model = NULL;
+    XTableView* tv = xtc_makeTable(&model, 3, 2, 320, 240);
+    XCommonStyle* base;
+    XStyleSheetStyle* qss;
+    XWidget* corner;
+    XImage* xShot;
+    XImage* qShot;
+    XImage* posShot;
+    XImage* firstShot;
+    XRect cr;
+    int wh;
+    XQ_REQUIRE(tv != NULL && model != NULL);
+    XTableView_setVerticalHeaderVisible(tv, true);
+    wh = XTableView_verticalHeaderWidth(tv);
+    XQ_REQUIRE(wh > 0);
+    /* 子件像素只在已上屏的树里绘制 ⇒ 先 show 再 grab（同 ③-2）。 */
+    XWidget_show((XWidget*)tv);
+    cr = XTableView_cornerRect(tv);
+    XQ_CHECK(!XRect_isNull(&cr));
+    XQ_EQ_I64(cr.width, wh);
+    XQ_EQ_I64(cr.height, XTC_HEADER_H);
+    corner = XTableView_cornerButtonWidget(tv);
+    XQ_REQUIRE(corner != NULL);
+
+    base = XCommonStyle_create();
+    qss = XStyleSheetStyle_create();
+    XQ_REQUIRE(base != NULL && qss != NULL);
+    XStyleSheetStyle_setSourceStyle(qss, (XStyle*)base);
+    /* 样式挂角按钮子件（绘制端 drawControl 的 widget 实参=角按钮）。 */
+    XWidget_setStyle(corner, (XStyle*)qss);
+
+    /* ① 既有 X 类名路径：段规则命中角矩形。 */
+    XQ_REQUIRE(XStyleSheetStyle_setStyleSheet(
+        qss, "XTableCornerButton::section { background: #00FF00; }\n"));
+    xShot = XWidget_grab((XWidget*)tv);
+    XQ_REQUIRE(xShot != NULL);
+    XQ_CHECK_MSG(xtc_countColor(xShot, cr.x, cr.y,
+                                cr.x + cr.width, cr.y + cr.height,
+                                0xFF00FF00u) > 0,
+                 "角按钮未命中 XTableCornerButton::section（既有路径回归）");
+    /* ③ 元素名隔离：角矩形外（列表头/行头/表体）无规则底色。 */
+    XQ_EQ_I64(xtc_countColor(xShot, wh, 0, XImage_width(xShot),
+                             XTC_HEADER_H, 0xFF00FF00u), 0);
+    XQ_EQ_I64(xtc_countColor(xShot, 0, XTC_HEADER_H, wh,
+                             XImage_height(xShot), 0xFF00FF00u), 0);
+    XQ_EQ_I64(xtc_countColor(xShot, wh, XTC_HEADER_H,
+                             XImage_width(xShot), XImage_height(xShot),
+                             0xFF00FF00u), 0);
+
+    /* ② Qt 选择器名：同控件同声明 ⇒ 与 ① 逐像素一致。 */
+    XQ_REQUIRE(XStyleSheetStyle_setStyleSheet(
+        qss, "QTableCornerButton::section { background: #00FF00; }\n"));
+    qShot = XWidget_grab((XWidget*)tv);
+    XQ_REQUIRE(qShot != NULL);
+    XQ_CHECK_MSG(xtc_countColor(qShot, cr.x, cr.y,
+                                cr.x + cr.width, cr.y + cr.height,
+                                0xFF00FF00u) > 0,
+                 "角按钮未命中 QTableCornerButton::section（受限别名未闭合）");
+    XQ_EQ_I64(xtc_imageDiff(xShot, qShot), 0);
+
+    /* ④ 段位置伪类：角按钮 position=OnlyOneSection ⇒ :only-one 命中；
+     *   :first 不命中（位置伪类位不是恒真）。 */
+    XQ_REQUIRE(XStyleSheetStyle_setStyleSheet(
+        qss, "QTableCornerButton::section:only-one { background: #0000FF; }\n"));
+    posShot = XWidget_grab((XWidget*)tv);
+    XQ_REQUIRE(posShot != NULL);
+    XQ_CHECK_MSG(xtc_countColor(posShot, cr.x, cr.y,
+                                cr.x + cr.width, cr.y + cr.height,
+                                0xFF0000FFu) > 0,
+                 "QTableCornerButton::section:only-one 未命中角按钮段"
+                 "（OnlyOneSection 位置伪类未消费）");
+    XQ_REQUIRE(XStyleSheetStyle_setStyleSheet(
+        qss, "QTableCornerButton::section:first { background: #FF00FF; }\n"));
+    firstShot = XWidget_grab((XWidget*)tv);
+    XQ_REQUIRE(firstShot != NULL);
+    XQ_EQ_I64(xtc_countColor(firstShot, 0, 0, XImage_width(firstShot),
+                             XImage_height(firstShot), 0xFFFF00FFu), 0);
+
+    XClassDelete((XClass*)firstShot);
+    XClassDelete((XClass*)posShot);
+    XClassDelete((XClass*)qShot);
+    XClassDelete((XClass*)xShot);
+    XWidget_setStyle(corner, NULL);
+    XClassDelete((XClass*)qss);
+    XClassDelete((XClass*)base);
+    XClassDelete((XClass*)tv);
+    XClassDelete((XClass*)model);
+}
 #endif /* XSTYLE_ON */
 
 /* ==================== ④ NULL/空参数安全 ==================== */

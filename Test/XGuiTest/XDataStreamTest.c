@@ -211,7 +211,7 @@ static void xds_testBytesBlock(void)
     len = (int64_t)sizeof(out);
     XDataStream_init_arrayReadOnly(&rs, buf);
     xds_expect(XDataStream_readBytes(&rs, out, &len) && len == 3 &&
-               memcmp(out, "abc", 3) == 0,
+               XMemcmp(out, "abc", 3) == 0,
                "bytes: readBytes 往返");
 
     /* 空内容：仅 4 字节长度前缀。 */
@@ -403,7 +403,7 @@ static void xds_testRawAndErrors(void)
     XDataStream_init_arrayReadOnly(&rs, buf);
     xds_expect(XDataStream_skipRawData(&rs, 2) == 2 &&
                XDataStream_readRawData(&rs, out, 3) == 3 &&
-               memcmp(out, "llo", 3) == 0,
+               XMemcmp(out, "llo", 3) == 0,
                "raw: skipRawData 推进游标");
 
     /* skip 超过剩余 → ReadPastEnd。 */

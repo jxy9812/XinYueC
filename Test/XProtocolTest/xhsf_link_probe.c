@@ -95,7 +95,7 @@ static void probeSendCtrlOp(XVfdOperation op, bool reverse, double hz)
     XByteArray* bytes;
     uint32_t reqId = 0;
     if (!session) return;
-    memset(&req, 0, sizeof(req));
+    XMemset(&req, 0, sizeof(req));
     req.m_op = op;
     req.m_reverse = reverse;
     req.m_valueHz = hz;
@@ -118,7 +118,7 @@ static void probeSendControl(void)
     XByteArray* bytes;
     uint32_t reqId = 0;
     if (!session) return;
-    memset(&req, 0, sizeof(req));
+    XMemset(&req, 0, sizeof(req));
     req.m_op = XVfdOperation_Stop;
     bytes = XVfdCodec_controlToBson(&req);
     if (!bytes) return;

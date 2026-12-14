@@ -309,7 +309,7 @@ static void s7CopyBounded(char* dst, size_t dstSize, const char* src)
     if (!src) return;
     size_t n = s7CStrLen(src);
     if (n > dstSize - 1) n = dstSize - 1;
-    memcpy(dst, src, n);
+    XMemcpy(dst, src, n);
     dst[n] = '\0';
 }
 
@@ -489,7 +489,7 @@ static void XS7TcpClient_buildEchoHeader(uint8_t kind, XS7ValueType type, int co
                                          const XS7Address* addr, uint32_t totalBytes,
                                          uint16_t chunkCount, uint8_t* out)
 {
-    memset(out, 0, XS7_ECHO_HEADER_SIZE);
+    XMemset(out, 0, XS7_ECHO_HEADER_SIZE);
     out[XS7_ECHO_OFF_KIND] = kind;
     out[XS7_ECHO_OFF_TYPE] = (uint8_t)type;
     s7WriteU16BE(out, XS7_ECHO_OFF_COUNT, (uint16_t)count);
@@ -533,7 +533,7 @@ static const char* echoBlockName(const XByteArray* request, char* nameBuf, size_
     size_t nameLen = d[XS7_ECHO_OFF_NAMELEN];
     if (nameLen == 0 || nameLen >= bufSize) return NULL;
     if (bufLen < XS7_ECHO_HEADER_SIZE + 1 + nameLen) return NULL;
-    memcpy(nameBuf, d + XS7_ECHO_OFF_NAME, nameLen);
+    XMemcpy(nameBuf, d + XS7_ECHO_OFF_NAME, nameLen);
     nameBuf[nameLen] = '\0';
     return nameBuf;
 }
@@ -567,7 +567,7 @@ static XByteArray* XS7TcpClient_wrapDtFrame(const uint8_t* pdu, size_t pduLen)
     dt[0] = 0x02;
     dt[1] = XS7COTP_PDU_DT;
     dt[2] = 0x80;
-    memcpy(dt + XS7_COTP_DT_HEADER_SIZE, pdu, pduLen);
+    XMemcpy(dt + XS7_COTP_DT_HEADER_SIZE, pdu, pduLen);
 
     XByteArray* frame = XByteArray_create();
     if (!frame) return NULL;
@@ -1133,7 +1133,7 @@ static void XS7TcpClient_processFrame(XS7TcpClient* client, const uint8_t* s7, s
     if (!client || !s7 || len == 0) return;
 
     XS7PduHeader header;
-    memset(&header, 0, sizeof(header));
+    XMemset(&header, 0, sizeof(header));
     if (!XS7Pdu_parseHeader(s7, len, &header)) {
         XERROR_PRINTF("[XS7TcpClient] bad S7 PDU header, drop frame (%u bytes)\n", (unsigned)len);
         return;
@@ -1597,7 +1597,7 @@ static bool VXPlcClient_processResponse_s7(XPlcClient* baseClient, const XByteAr
 
     /* 定位 pending 取类别（调用方 processFrame 保证此时仍在表中） */
     XS7PduHeader header;
-    memset(&header, 0, sizeof(header));
+    XMemset(&header, 0, sizeof(header));
     if (!XS7Pdu_parseHeader(s7, len, &header)) return false;
 
     XS7PendingRequest** slot =
@@ -1630,7 +1630,7 @@ static bool VXPlcClient_processResponse_s7(XPlcClient* baseClient, const XByteAr
     switch (kind) {
     case XS7Pending_Read: {
         XS7ReadItem item;
-        memset(&item, 0, sizeof(item));
+        XMemset(&item, 0, sizeof(item));
         if (!XS7Pdu_parseReadAck(s7, len, &item, 1)) {
             return false;
         }
@@ -2123,7 +2123,7 @@ XPlcReply* XS7TcpClient_sendRead(XS7TcpClient* client, const XString* address, X
     }
 
     XS7Address addr;
-    memset(&addr, 0, sizeof(addr));
+    XMemset(&addr, 0, sizeof(addr));
     if (!XS7Address_parse(&addr, address)) {
         XPlcDevice_setError(device, XPlcDevice_ConfigurationError, "invalid S7 address");
         return NULL;
@@ -2171,7 +2171,7 @@ XPlcReply* XS7TcpClient_sendRead(XS7TcpClient* client, const XString* address, X
         XPlcReply_deleteLater((XObject*)reply);
         return NULL;
     }
-    memset(pendings, 0, sizeof(XS7PendingRequest*) * (size_t)chunkCount);
+    XMemset(pendings, 0, sizeof(XS7PendingRequest*) * (size_t)chunkCount);
 
     bool buildOk = true;
     for (int i = 0; i < chunkCount && buildOk; i++) {
@@ -2242,7 +2242,7 @@ XPlcReply* XS7TcpClient_sendWrite(XS7TcpClient* client, const XString* address, 
     }
 
     XS7Address addr;
-    memset(&addr, 0, sizeof(addr));
+    XMemset(&addr, 0, sizeof(addr));
     if (!XS7Address_parse(&addr, address)) {
         XPlcDevice_setError(device, XPlcDevice_ConfigurationError, "invalid S7 address");
         return NULL;
@@ -2307,7 +2307,7 @@ XPlcReply* XS7TcpClient_sendWrite(XS7TcpClient* client, const XString* address, 
         XPlcReply_deleteLater((XObject*)reply);
         return NULL;
     }
-    memset(pendings, 0, sizeof(XS7PendingRequest*) * (size_t)chunkCount);
+    XMemset(pendings, 0, sizeof(XS7PendingRequest*) * (size_t)chunkCount);
 
     bool buildOk = true;
     for (int i = 0; i < chunkCount && buildOk; i++) {
@@ -2407,7 +2407,7 @@ XPlcReply* XS7TcpClient_sendReadRaw(XS7TcpClient* client, const XString* address
     }
 
     XS7Address addr;
-    memset(&addr, 0, sizeof(addr));
+    XMemset(&addr, 0, sizeof(addr));
     if (!XS7Address_parse(&addr, address)) {
         XPlcDevice_setError(device, XPlcDevice_ConfigurationError, "invalid S7 address");
         return NULL;
@@ -2439,7 +2439,7 @@ XPlcReply* XS7TcpClient_sendReadRaw(XS7TcpClient* client, const XString* address
         XPlcReply_deleteLater((XObject*)reply);
         return NULL;
     }
-    memset(pendings, 0, sizeof(XS7PendingRequest*) * (size_t)chunkCount);
+    XMemset(pendings, 0, sizeof(XS7PendingRequest*) * (size_t)chunkCount);
 
     bool buildOk = true;
     for (int i = 0; i < chunkCount && buildOk; i++) {

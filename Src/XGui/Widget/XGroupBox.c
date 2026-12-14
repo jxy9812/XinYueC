@@ -61,6 +61,14 @@
 #define XGROUPBOX_CHECKBOX_SIZE 12
 /* 勾选框与标题文本间距（像素） */
 #define XGROUPBOX_CHECKBOX_GAP 4
+/* 非 flat 分组框的框体内缩（像素）：QGroupBox::minimumSizeHint 把
+ * 标题+空格宽交 `style()->sizeFromContents(CT_GroupBox, …)`
+ * （qgroupbox.cpp:472），QCommonStyle 在该分支对非 flat 加
+ * `QSize(16, 0)`（qcommonstyle.cpp:5016-5019
+ * `size += QSize(groupBoxOpt->features.testFlag(
+ *               QStyleOptionFrame::Flat) ? 0 : 16, 0);`）；
+ * 本仓样式层同口径（XCommonStyle.c:4851-4854）。 */
+#define XGROUPBOX_FRAME_EXTRA_WIDTH 16
 /* 标题内容（勾选框/文本）相对控件左缘的起点（像素） */
 #define XGROUPBOX_CONTENT_LEFT 6
 /* 标题带墨迹外扩（像素）：标题文本按真实字体基线绘制，字形可能越过
@@ -877,8 +885,18 @@ XVtable* XGroupBox_class_init(void)
 }
 
 /** @brief 按当前标题计算最小尺寸提示（对标 QGroupBox::minimumSizeHint：
- *         标题文本宽 + 一个空格，可勾选时另加指示器宽与标签间距；高取
- *         字体高与指示器高的较大者）。纯函数，不写缓存。 */
+ *         标题文本宽 + 一个空格，可勾选时另加指示器宽与标签间距，非 flat
+ *         再经样式 sizeFromContents(CT_GroupBox) 加 16；高取字体高与指示器
+ *         高的较大者）。纯函数，不写缓存。
+ * @details Qt 6.8 qgroupbox.cpp:456-473：
+ *          `int baseWidth = metrics.horizontalAdvance(d->title) +
+ *                          metrics.horizontalAdvance(u' ');`
+ *          ——**空标题也加空格宽**（horizontalAdvance(QString()) 为 0，
+ *          空格项无条件相加）；随后
+ *          `style()->sizeFromContents(CT_GroupBox, &option, QSize(baseWidth,
+ *          baseHeight), this)`，QCommonStyle 对非 flat 加 16
+ *          （qcommonstyle.cpp:5016-5019）。旧实现两者都无 ⇒ 空标题分组框
+ *          最小宽少一个空格、非 flat 少 16px。 */
 static XSize xgroupbox_computeMinHint(const XGroupBox* self)
 {
     XSize out;
@@ -889,10 +907,10 @@ static XSize xgroupbox_computeMinHint(const XGroupBox* self)
     if (!self) { XSize_init(&out, 0, 0); return out; }
     font = XWidget_font((XWidget*)self);
     title = self->m_title ? XString_toUtf8(self->m_title) : NULL;
-    if (title && title[0]) {
-        baseW = XPainter_textWidth(&font, title) +
-                XPainter_textWidth(&font, " ");
-    }
+    /* 空标题也加空格宽（qgroupbox.cpp:464 的 horizontalAdvance(u' ')
+     * 无条件相加，horizontalAdvance(QString()) 为 0）。 */
+    baseW = XPainter_textWidth(&font, title ? title : "") +
+            XPainter_textWidth(&font, " ");
     baseH = XPainter_textHeight(&font);
     XClassDeinit(&font);
     if (baseH <= 0) baseH = 14;
@@ -906,6 +924,10 @@ static XSize xgroupbox_computeMinHint(const XGroupBox* self)
         if (baseH < XGROUPBOX_CHECKBOX_SIZE)
             baseH = XGROUPBOX_CHECKBOX_SIZE;
     }
+    /* 样式 sizeFromContents(CT_GroupBox) 的非 flat 内缩
+     * （qcommonstyle.cpp:5016-5019）。 */
+    if (!self->m_flat)
+        baseW += XGROUPBOX_FRAME_EXTRA_WIDTH;
     XSize_init(&out, baseW, baseH);
     return out;
 }
@@ -943,8 +965,9 @@ void XGroupBox_init(XGroupBox* self, XWidget* parent, XWidgetFlags flags)
     XWidget_setAttribute((XWidget*)self, XWidgetAttribute_Hover, true);
     /* [minimumSizeHint 补齐 2026-10-27 框架对齐] Qt QGroupBox 不 override
      * sizeHint（继承 QWidget 缺省空尺寸），但 override minimumSizeHint
-     * （qgroupbox.cpp:456-480）：标题文本宽 + 空格宽（可勾选时另加
-     * 指示器宽与标签间距），高取字高（可勾选时取指示器高较大者）。
+     * （qgroupbox.cpp:456-480）：标题文本宽 + 空格宽（**空标题也含空格**；
+     * 可勾选时另加指示器宽与标签间距；非 flat 再经样式加 16），高取字高
+     * （可勾选时取指示器高较大者）。
      * 补齐后布局竖排收缩有真实下界（此前 min=0，容器可被压塌）。 */
     xgroupbox_refreshSizeHints(self);
     /* P2-43：构造期即落内容边距（对标 Qt 构造里的 calculateFrame，
@@ -1035,6 +1058,11 @@ void XGroupBox_setFlat(XGroupBox* self, bool flat)
 {
     if (!self || self->m_flat == flat) return;
     self->m_flat = flat;
+    /* 非 flat 的 +16 进入 minimumSizeHint 算式（qcommonstyle.cpp:5016-5019
+     * 经 QGroupBox::minimumSizeHint 消费）；Qt 的提示按需重算，本框架
+     * minimumSizeHint 槽读缓存 ⇒ 这里同步刷新（与 setTitle/setCheckable
+     * 同款；否则 flat 切换后缓存仍是旧值）。 */
+    xgroupbox_refreshSizeHints(self);
     /* 对标 QGroupBox::setFlat（qgroupbox.cpp:499-506）：updateGeometry + update。 */
     XWidget_updateGeometry((XWidget*)self);
     XWidget_update((XWidget*)self);

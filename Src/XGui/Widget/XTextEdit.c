@@ -56,6 +56,10 @@ static bool xte_autoBulletAligned(XTextEdit* self);
 static bool xte_autoBulletOn(const XTextEdit* self);
 /* [B21] 自动格式化位集是否含 AutoBulletList（Qt 位 0x00000001）。 */
 static bool xte_autoBulletFlag(int features);
+/* [B2 2026-12-12] 编辑态块视觉 provider（缩进/列表标记；定义在「自动
+ * 项目符号」节，init 装配处需要前置声明）。 */
+static void xte_editBlockVisual(void* ud, int line,
+                                XTextControlBlockVisual* out);
 /* 光标处文档字符格式 → 壳层当前格式（moveCursor/键盘/鼠标改光标后派生，
  * 定义在「字符格式存取」节；编辑器信号转发与 setHtml 收尾需要前置声明）。 */
 static bool xte_deriveCurrentCharFormat(XTextEdit* self);
@@ -2653,6 +2657,14 @@ static XVariant* VX_textEdit_inputMethodQuery(const XWidget* self,
 static XVariant* VXTextEdit_loadResource(XTextEdit* self, int type,
                                          const char* name);
 
+#if XTEXTDOCUMENT_ON
+/* [SCROLLANCHOR 2026-12-10] Show 事件槽：消费挂起锚点（对标
+ * QTextEdit::showEvent，qtextedit.cpp:1892-1903）。定义见
+ * XTextEdit_scrollToAnchor 之后（需调用其可见路径与挂起槽清理）；
+ * 与定义/挂表同挂 XTEXTDOCUMENT_ON（裁剪构建 scrollToAnchor 为无操作）。 */
+static void VX_textEdit_showEvent(XWidget* self, XEvent* event);
+#endif /* XTEXTDOCUMENT_ON */
+
 static void VXTextEdit_deinit(XTextEdit* self)
 {
     if (!self) return;
@@ -2701,6 +2713,12 @@ static void VXTextEdit_deinit(XTextEdit* self)
         XClassDelete(self->m_markdown);
         self->m_markdown = NULL;
     }
+    /* [SCROLLANCHOR] 不可见期挂起的锚点名（对象拥有；有消费即清，
+       未消费的残留在此释放）。 */
+    if (self->m_pendingAnchor) {
+        XClassDelete((XClass*)self->m_pendingAnchor);
+        self->m_pendingAnchor = NULL;
+    }
     XClass_Deinit_Parent(XAbstractScrollArea, (XAbstractScrollArea*)self);
 }
 
@@ -2709,6 +2727,15 @@ XVtable* XTextEdit_class_init(void)
     XVTABLE_INIT_DEFAULT(XTextEdit)
     XVTABLE_INHERIT_XCLASS(XAbstractScrollArea);
     XVTABLE_OVERLOAD_DEFAULT(EXWidget_ResizeEvent, VX_textEdit_resizeEvent);
+#if XTEXTDOCUMENT_ON
+    /* [SCROLLANCHOR 2026-12-10] Show 事件槽：消费挂起锚点（对标
+       QTextEdit::showEvent，qtextedit.cpp:1892-1903）。与定义/前置声明
+       同挂 XTEXTDOCUMENT_ON（裁剪构建 scrollToAnchor 为无操作、挂起槽
+       恒空，无消费可做）。基类链（经 XAbstractScrollArea 上溯到
+       XWidget_noopEvent_default）为无操作，与 Qt QTextEdit::showEvent
+       不调 QWidget 版（空实现）同口径。 */
+    XVTABLE_OVERLOAD_DEFAULT(EXWidget_ShowEvent, VX_textEdit_showEvent);
+#endif /* XTEXTDOCUMENT_ON */
     XVTABLE_OVERLOAD_DEFAULT(EXAbstractScrollArea_ScrollContentsBy,
                              VX_textEdit_scrollContentsBy);
     XVTABLE_OVERLOAD_DEFAULT(EXWidget_WheelEvent, VX_textEdit_wheelEvent);
@@ -2955,6 +2982,10 @@ void XTextEdit_init(XTextEdit* self, XWidget* parent,
     self->m_docRichSource = 0;     /* 尚未 setHtml/setDocument：文档非真源。 */
     self->m_hoverAnchor = NULL;
     self->m_pressedAnchor = NULL;
+    /* [SCROLLANCHOR 2026-12-10] 挂起锚点槽（可见性闸承载，见
+       XTextEdit_scrollToAnchor / VX_textEdit_showEvent）；init 前面
+       XMemset 已整块清零，此处显式置 NULL 仅为与相邻锚点槽同款式。 */
+    self->m_pendingAnchor = NULL;
     /* 默认值下发内嵌编辑器（换行/断行/光标宽/制表位随壳状态渲染，
      * 对标 Qt 属性写入文档缺省选项）。 */
     if (self->m_editor) {
@@ -2966,9 +2997,17 @@ void XTextEdit_init(XTextEdit* self, XWidget* parent,
         /* [text-align] 注入逐行对齐 provider：控制器几何读点按
          * row->line 查询本控件数组（无显式值时回落 m_alignment=Left，
          * 与改前整篇缺省一致）。 */
-        if (self->m_editor->m_control)
+        if (self->m_editor->m_control) {
             XTextControl_setLineAlignmentProvider(
                 self->m_editor->m_control, xte_lineAlignProvider, self);
+            /* [B2 2026-12-12] 编辑态块视觉 provider：富文本文档的列表项
+               缩进/标记按文档块经本回调进入平铺编辑面的绘制几何（Qt
+               QTextEdit 编辑态即按文档排版显示，qtextdocumentlayout.cpp:
+               2059/:2098-2235/:3448-3450）。纯文本/无列表行回调返回全 0
+               ⇒ 既有纯文本编辑像素零漂移。 */
+            XTextControl_setBlockVisualProvider(
+                self->m_editor->m_control, xte_editBlockVisual, self);
+        }
     }
 }
 
@@ -4308,14 +4347,17 @@ void XTextEdit_zoomIn(XTextEdit* self, int range)
     if (!self) return;
     /* 对标 Qt QTextEdit::zoomInF（qtextedit.cpp:2418-2428）：
      *   if (range == 0) return;  const float newSize = pointSizeF + range;
-     *   if (newSize <= 0) return; ⇒ **range=0 不动**、**负值照加（缩小）**、
-     *   加到 ≤0 则**整体不动**。此前本库把 range≤0 一律当 1 ⇒ zoomIn(0)
-     *   反而放大 1pt、zoomIn(-5) 也放大（与 Qt 相反）。 */
+     *   if (newSize <= 0) return;  f.setPointSizeF(newSize); setFont(f);
+     * ⇒ **range=0 不动**、**负值照加（缩小）**、加到 ≤0 则**整体不动**、
+     *   **上沿无钳**（Qt 全函数只有这两个 return，newSize 直落 setFont）。
+     *   此前本库把 range≤0 一律当 1 ⇒ zoomIn(0) 反而放大 1pt、zoomIn(-5)
+     *   也放大（与 Qt 相反）；后又挂了「>100 钳 100」上沿——同样与 Qt
+     *   不符且未登记（同文件 setFontPointSize 只拒非正、不钳上沿），
+     *   〔2026-12-10 审计订正〕一并按 Qt 删除，极大值交调用方自管。 */
     if (range == 0) return;
     ns = self->m_fontPointSize + (double)range;
     if (ns <= 0) return;
     self->m_fontPointSize = ns;
-    if (self->m_fontPointSize > 100) self->m_fontPointSize = 100;
     /* 改的是基础字体（整篇缩放），不是 notifyCurrentCharFormat 的格式路径
        ⇒ 仍按绝对磅值同步内嵌编辑器字体。 */
     xte_applyFontPointSize(self);
@@ -4326,12 +4368,14 @@ void XTextEdit_zoomOut(XTextEdit* self, int range)
     if (!self) return;
     /* 对标 Qt QTextEdit::zoomOut（qtextedit.cpp:2410-2413 → zoomInF(-range)）
        * ⇒ newSize = pointSizeF - range；range=0 不动；减到 ≤0 不动（Qt 是
-       * 「保持原字体」，本库此前是「钳到 1pt」）。 */
+       * 「保持原字体」，本库此前是「钳到 1pt」）；上沿无钳（Qt zoomInF
+       * 只有 range==0 / newSize<=0 两个 return，见 qtextedit.cpp:2418-2428；
+       * 〔2026-12-10 审计订正〕删「>100 钳 100」：setFontPointSize(150) 后
+       * zoomOut(1) 必须得 149pt，旧行为钳成 100pt）。 */
     if (range == 0) return;
     ns = self->m_fontPointSize - (double)range;
     if (ns <= 0) return;
     self->m_fontPointSize = ns;
-    if (self->m_fontPointSize > 100) self->m_fontPointSize = 100;
     xte_applyFontPointSize(self);
 }
 void XTextEdit_setTabStopDistance(XTextEdit* self, double distance)
@@ -4658,6 +4702,16 @@ XRect XTextEdit_cursorRect(const XTextEdit* self)
     return XPlainTextEdit_cursorRect(self ? self->m_editor : NULL);
 }
 
+XRect XTextEdit_cursorRectAt(const XTextEdit* self, int line, int col)
+{
+    /* 指定行列版直接委托内嵌编辑器：QTextCursor 在本库窄化为 (可视行,
+     * 行内 UTF-8 字节列)，字体同步/位置换算/视口平移全在编辑器内完成，
+     * 本层不重造坐标换算。编辑器常驻 (0,0) 铺满本控件 ⇒ 其局部坐标即
+     * 本控件局部坐标；NULL/越界由编辑器逐层兜底返回零矩形。 */
+    return XPlainTextEdit_cursorRectAt(self ? self->m_editor : NULL,
+                                       line, col);
+}
+
 #if XTEXTDOCUMENT_ON
 /** @brief 命中测试上下文（与预览绘制共用 xte_walkRich 同一口径几何）。 */
 typedef struct XTEHitCtx
@@ -4861,9 +4915,14 @@ static bool xte_blockTextMatchesLine(const XTDBlock* blk, const char* line)
  * - **列表标记不进正文**：Qt 的项目符号由布局层画（toPlainText 无标记），
  *   本框架的富文本文档同口径（XTextEdit_setMarkdown 已把「解析后纯文本」
  *   放进编辑缓冲，标记由渲染层/导出层给）。
- * - **编辑缓冲是纯文本子控件**：编辑态正文由内嵌 XPlainTextEdit 绘制，
- *   标记在**富文本预览态**与 toHtml 可见（编辑态纯文本面无标记绘制通道，
- *   属框架分层限制，已在 openNotes 登记）。
+ * - **编辑缓冲是纯文本子控件**：编辑态正文由内嵌 XPlainTextEdit 绘制。
+ *   [B2 2026-12-12] 编辑态可见性已补：XTextEdit 经
+ *   XTextControl_setBlockVisualProvider 把文档块视觉（缩进/标记/编号）
+ *   按逻辑行投影给控制器绘制（`xte_editBlockVisual`，见下），
+ *   **限「文档是富结构真源且与编辑缓冲同文」**（m_docRichSource + 行数
+ *   == 块数 + 行文本 == 块文本）；不同文时 fail-closed（HTML 剥标签
+ *   降级缓冲等分层限制仍在，openNotes 登记）。预览/打印/toHtml 仍走
+ *   原富文本链，不受影响。
  * - **列表状态要在键入中存活**：编辑缓冲一改，文档原路径是「按编辑缓冲
  *   重建」（丢富结构）。故 AutoBulletList 开启时启用**增量镜像**：把
  *   编辑缓冲的文本变更按差量搬进文档（拆块继承列表标志 ⇒ 列表项随回车
@@ -4900,6 +4959,108 @@ static bool xte_autoBulletAligned(XTextEdit* self)
     if (ed) XFree_System(ed);
     if (dc) XFree_System(dc);
     return same;
+}
+
+/**
+ * @brief      编辑态块视觉 provider：文档块缩进 + 列表项标记 → 平铺编辑器。
+ * @details    [B2 2026-12-12] Qt QTextEdit 的编辑态由文档排版绘制：
+ *             - 块左缩进 = 块/列表 indent 单位数 × document->indentWidth()
+ *               （QTextDocumentLayoutPrivate::blockIndent，
+ *               qtextdocumentlayout.cpp:842-858），排版左界计入
+ *               totalLeftMargin（:3448-3450）；
+ *             - 列表标记由 drawListItem 画在首行正文左侧（:2098-2235）。
+ *             本框架编辑面是平铺纯文本控制器（无块格式），故按**逻辑行
+ *             号**把文档块信息投影给 XTextControl：行号 == 块号只在
+ *             「文档是富结构真源且与编辑缓冲同文」时成立，否则 fail-
+ *             closed 返回全 0（不把过期块/错位块号画到别的行）。
+ *             有序列表序号按 Qt 列表语义**向后数同层列表项**（遇
+ *             listFresh 的新列表首项即停），文本由
+ *             XTextDocument_listItemText 生成（QTextList::itemText 同源）；
+ *             无序列表映射 Disc/Circle/Square 三种几何标记。
+ *             纯文本/非列表行返回全 0 ⇒ 既有编辑像素零漂移。
+ * @param      ud 壳指针（XTextEdit*；借用）。
+ * @param      line 逻辑行号（0 起，与文档块号同口径）。
+ * @param      out 输出块视觉信息（调用方已清零）。
+ * @return     无返回值。
+ */
+static void xte_editBlockVisual(void* ud, int line,
+                                XTextControlBlockVisual* out)
+{
+#if XTEXTDOCUMENT_ON
+    XTextEdit* self = (XTextEdit*)ud;
+    const XTDBlock* blk;
+    const XTDBlock* b;
+    int lvl;
+    int style;
+    int ordinal;
+    int j;
+    if (!out) return;
+    XMemset(out, 0, sizeof(*out)); /* MSVC /RTC1：出参整体预置。 */
+    if (!self || !self->m_textDoc || !self->m_editor) return;
+    /* 文档不是富结构真源（编辑缓冲已改动/未导入）⇒ 块号不可信，停用。 */
+    if (!self->m_docRichSource) return;
+    if (line < 0 || line >= self->m_textDoc->m_blockCount) return;
+    blk = &self->m_textDoc->m_blocks[line];
+    /* 表格块占多块、编辑缓冲无表格排版 ⇒ 不投影（预览/导出仍走原链）。 */
+    if (!blk->isListItem || blk->isTable) return;
+    /* 同文守卫（廉价版）：行数 == 块数 + 该行文本 == 该块文本 ⇒ 行号 ==
+       块号成立（块/行均无内部分隔符，逐块相等即整篇相等）。HTML 剥标签
+       /实体展开造成错位（"<li>a</li><li>b</li>" 的缓冲 "ab" 一行）时
+       宁可不画；Qt 单文档无此错位面。 */
+    if (XPlainTextEdit_blockCount(self->m_editor) !=
+        self->m_textDoc->m_blockCount)
+        return;
+    if (!xte_blockTextMatchesLine(blk, xte_editorLineAt(self->m_editor,
+                                                        line)))
+        return;
+    lvl = (int)blk->indentLevel;
+    if (lvl < 1) lvl = 1; /* 列表项层级 1 起（Qt listFmt.indent≥1）。 */
+    if (lvl > 8) lvl = 8; /* 与渲染层 listCount[8] 同界。 */
+    out->indentPx = xte_listIndentPx(self->m_textDoc, lvl);
+    /* 显式 ListStyleUndefined ⇒ 该列表**无标记**但仍缩进（Qt
+       drawListItem 的 ListStyleUndefined 分支直接 return，
+       qtextdocumentlayout.cpp:2151-2152；blockListStyle 读回 0 无法区分
+       「未设/显式无标记」⇒ 读块字段 listStyleCode，与 xte_walkRich 同）。 */
+    if (blk->listStyleCode == XTD_LIST_STYLE_CODE_UNDEFINED) return;
+    if (!blk->isOrdered) {
+        /* 无序：Qt drawListItem 的三种几何标记（:2216-2234）。 */
+        style = XTextDocument_blockListStyle(self->m_textDoc, line);
+        if (style != (int)XTDListStyle_Disc &&
+            style != (int)XTDListStyle_Circle &&
+            style != (int)XTDListStyle_Square)
+            style = (int)XTDListStyle_Disc; /* 与 xte_walkRich 同回落。 */
+        out->bulletStyle = style == (int)XTDListStyle_Disc
+                               ? 1
+                               : (style == (int)XTDListStyle_Circle ? 2 : 3);
+        return;
+    }
+    /* 有序：列表内序号 = 当前项 + 向后同层项数，遇新列表首项（listFresh）
+       即停；更深层列表项归属前一列表项、跳过；回到更外层即本层列表已
+       开始/结束，停止（与 xte_walkRich 的逐层计数同口径）。 */
+    ordinal = 1;
+    /* 当前块自身是新列表首项 ⇒ 序号从 1 起（与 xte_walkRich 的
+       `if (blk->listFresh) listCount[lvl-1]=0; ++listCount[lvl-1]` 同）。 */
+    if (!blk->listFresh) {
+        for (j = line - 1; j >= 0; --j) {
+            int l2;
+            b = &self->m_textDoc->m_blocks[j];
+            if (!b->isListItem) continue; /* 续段/普通段不打断列表计数。 */
+            l2 = (int)b->indentLevel;
+            if (l2 < 1) l2 = 1;
+            if (l2 > 8) l2 = 8;
+            if (l2 > lvl) continue; /* 更深层列表项：归属前一项，跳过。 */
+            if (l2 < lvl) break;    /* 回到外层：本层列表边界。 */
+            ++ordinal;
+            if (b->listFresh) break; /* 新列表首项：当前项序号已数完。 */
+        }
+    }
+    XTextDocument_listItemText(self->m_textDoc, line, ordinal,
+                               out->markerText, (int)sizeof(out->markerText));
+#else
+    (void)ud;
+    (void)line;
+    (void)out;
+#endif /* XTEXTDOCUMENT_ON */
 }
 
 /** @brief 差量边界是否落在 UTF-8 字符起点（续字节判定）。 */
@@ -5244,6 +5405,11 @@ static bool xte_autoBulletTrigger(XTextEdit* self, XKeyEvent* ke)
                                      true);
     XTextDocument_setBlockListItem(doc, bi, true, false);
     XTextDocument_setBlockIndentLevel(doc, bi, 1);
+    /* [B2 2026-12-12] 只改块格式、未改编辑缓冲文本 ⇒ 控制器的折行宽/
+       缩进缓存须按新块状态重排（编辑态项目符号标记与正文左缩进同拍
+       可见；Qt QTextEdit 编辑态即按文档排版显示）。 */
+    if (self->m_editor && self->m_editor->m_control)
+        XTextControl_blockVisualChanged(self->m_editor->m_control);
     return true;
 #else
     (void)self;
@@ -5285,6 +5451,10 @@ static bool xte_autoBulletEnter(XTextEdit* self)
      * 列表格式三属性），该块退回普通段落；不插入新块（Qt 同口径）。 */
     XTextDocument_setBlockListItem(doc, bi, false, false);
     XTextDocument_setBlockIndentLevel(doc, bi, 0);
+    /* [B2 2026-12-12] 结束列表只改块格式（不插块）⇒ 编辑态缩进/标记
+       缓存同步失效（标记消失、缩进归零与 Qt 排版同拍）。 */
+    if (self->m_editor && self->m_editor->m_control)
+        XTextControl_blockVisualChanged(self->m_editor->m_control);
     return true;
 #else
     (void)self;
@@ -6283,6 +6453,59 @@ static XScrollBar* xte_scrollAnchorBar(XTextEdit* self)
 }
 #endif /* XTEXTDOCUMENT_ON */
 
+#if XTEXTDOCUMENT_ON
+/* ==================== 挂起锚点（对标 anchorToScrollToWhenVisible） ====================
+ * Qt 6.8 取证：QTextEdit::scrollToAnchor 在 isVisible()==false 时只把
+ * 名字存进 QTextEditPrivate::anchorToScrollToWhenVisible（单槽，后调盖
+ * 前调）就返回（qtextedit.cpp:2379-2382，字段声明 qtextedit_p.h:99）；
+ * showEvent 里已可见才真正滚动并清空（qtextedit.cpp:1892-1903）。
+ * 动机：不可见时滚动范围未建，立即 setValue 会被钳成 0 且显示后无补滚，
+ * 整次调用丢失。 */
+
+/** @brief 记下挂起锚点名（单槽覆盖写；空名不记，与空串早退同口径）。 */
+static void xte_pendingAnchorSet(XTextEdit* self, const char* name)
+{
+    if (!self || !name || !name[0]) return;
+    if (self->m_pendingAnchor) {
+        XClassDelete((XClass*)self->m_pendingAnchor);
+        self->m_pendingAnchor = NULL;
+    }
+    self->m_pendingAnchor = XString_create_utf8(name);
+}
+
+/** @brief 清挂起槽（消费后或析构时；无槽为无操作）。 */
+static void xte_pendingAnchorClear(XTextEdit* self)
+{
+    if (!self || !self->m_pendingAnchor) return;
+    XClassDelete((XClass*)self->m_pendingAnchor);
+    self->m_pendingAnchor = NULL;
+}
+
+/** @brief Show 事件槽：消费挂起锚点（对标 QTextEdit::showEvent）。
+ *  @details qtextedit.cpp:1892-1903：挂起槽非空 ⇒ scrollToAnchor（此刻
+ *           isVisible 已为真——XWidget_setExplicitVisibleRecursive 先置
+ *           m_visible 再投 SHOW 事件，XWidget.c:1257/1260，子件传播路径
+ *           XWidget.c:1326/1333 同序）⇒ 清槽 ⇒ 压制首显滚光标；槽空且
+ *           showCursorOnInitialShow ⇒ 首显 ensureCursorVisible。承载差异：
+ *           本壳首显本就不滚光标（无 showCursorOnInitialShow 对应状态，
+ *           全文件无首显滚动点），故只有「消费 + 清槽」半边，无可压制项。
+ *           基类 show 槽（XWidget_noopEvent_default）无操作，不透传与
+ *           Qt QTextEdit::showEvent 不调 QWidget 空实现同口径。 */
+static void VX_textEdit_showEvent(XWidget* self, XEvent* event)
+{
+    XTextEdit* te = (XTextEdit*)self;
+    (void)event;
+    if (!te || !te->m_pendingAnchor) return;
+    /* 先按可见路径消费再清槽：scrollToAnchor 可见路径不写挂起槽，
+       toUtf8 借用指针在消费期间保持有效。 */
+    {
+        const char* name = XString_toUtf8(te->m_pendingAnchor);
+        XTextEdit_scrollToAnchor(te, name);
+    }
+    xte_pendingAnchorClear(te);
+}
+#endif /* XTEXTDOCUMENT_ON */
+
 void XTextEdit_scrollToAnchor(XTextEdit* self, const char* anchor)
 {
 #if XTEXTDOCUMENT_ON
@@ -6294,6 +6517,14 @@ void XTextEdit_scrollToAnchor(XTextEdit* self, const char* anchor)
     if (!self || !anchor || !anchor[0]) return;
     doc = self->m_textDoc;
     if (!doc) return;
+    /* [SCROLLANCHOR 2026-12-10] 不可见 ⇒ 挂起不滚（对标 qtextedit.cpp:
+     * 2379-2382 `if (!isVisible()) { d->anchorToScrollToWhenVisible =
+     * name; return; }`）。Qt 把挂起放在锚点解析之前——不可见时连表都
+     * 不查，显示后再查（文档此刻的口径）。单槽后调盖前调。 */
+    if (!XWidget_isVisible((const XWidget*)self)) {
+        xte_pendingAnchorSet(self, anchor);
+        return;
+    }
     vsb = xte_scrollAnchorBar(self);
     if (!vsb) return;
     /* 锚点表查询（B6）：HTML 解析期登记的「名称 → 文档字符位置」。
@@ -6563,6 +6794,17 @@ XMenu* XTextEdit_createStandardContextMenu(XTextEdit* self)
     /* 菜单数据源在内嵌编辑器控制器（撤销/重做/剪切/复制/粘贴/删除/
      * 全选，灰化读控制器状态；只读时仅复制/全选）。 */
     return XPlainTextEdit_createStandardContextMenu(self->m_editor);
+}
+
+XMenu* XTextEdit_createStandardContextMenu_2(XTextEdit* self,
+                                             const XPoint* pos)
+{
+    if (!self) return NULL;
+    /* 带位置版委托内嵌编辑器：控件局部点由编辑器按 xpe_toContentPos 换成
+     * 内容坐标，控制器据此灰化选区/锚点等位置敏感动作；编辑器常驻 (0,0)
+     * 铺满本控件，控件点即编辑器视口点，本层不做坐标换算。NULL 位置由
+     * 编辑器退回无参版语义，NULL 控件/编辑器逐层兜底返回 NULL。 */
+    return XPlainTextEdit_createStandardContextMenu_2(self->m_editor, pos);
 }
 #endif /* XMENU_ON */
 void XTextEdit_setTextInteractionFlags(XTextEdit* self, int flags)

@@ -17,7 +17,7 @@
 XDrawing* XDrawing_create(XAbstractSheet* sheet, XAbstractOOXmlFile_CreateFlag flag) {
     XDrawing* self = (XDrawing*)XMalloc_System(sizeof(XDrawing));
     if (!self) return NULL;
-    memset(self, 0, sizeof(XDrawing));
+    XMemset(self, 0, sizeof(XDrawing));
     XAbstractOOXmlFile_init(&self->m_base, flag);
     self->m_sheet = sheet;
     self->m_anchors = XVector_Create(XDrawingAnchor*);
@@ -68,7 +68,7 @@ bool XDrawing_saveToXmlData(const XDrawing* self, uint8_t** data, size_t* length
         uint8_t* copy = (uint8_t*)XMalloc_System(byteLength + 1);
         if (!copy) result = false;
         else {
-            memcpy(copy, xml, byteLength + 1);
+            XMemcpy(copy, xml, byteLength + 1);
             *data = copy;
             *length = byteLength;
         }

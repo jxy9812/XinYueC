@@ -1,5 +1,6 @@
 ﻿#include "XLockFreeStack.h"
 #include "XAlgorithm.h"
+#include "XMemory.h"
 #include <string.h>
 #include <stdlib.h>
 
@@ -186,11 +187,11 @@ bool VXLockFreeStack_push(XLockFreeStack* this_stack, void* pvValue, XCDataCreat
     void* write_slot = data_ptr + (old_top_index * type_size);
 
     if (dataCreatMethod) {
-        memset(write_slot, 0, type_size);
+        XMemset(write_slot, 0, type_size);
         dataCreatMethod(write_slot, pvValue);
     }
     else {
-        memcpy(write_slot, pvValue, type_size);
+        XMemcpy(write_slot, pvValue, type_size);
     }
 
     XAtomic_fetch_add_size_t(&XContainerSize(this_stack), 1, XAtomic_MemoryOrder_Relaxed);
@@ -245,7 +246,7 @@ bool VXLockFreeStack_receive(XLockFreeStack* this_stack, void* pvBuffer)
             char* data_ptr = (char*)XContainerDataPtr(this_stack);
             size_t type_size = XContainerTypeSize(this_stack);
             void* read_slot = data_ptr + ((old_top_index - 1) * type_size);
-            memcpy(pvBuffer, read_slot, type_size);
+            XMemcpy(pvBuffer, read_slot, type_size);
         }
 
         if (XAtomic_compare_exchange_strong_size_t(

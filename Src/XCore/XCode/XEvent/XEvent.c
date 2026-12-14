@@ -65,7 +65,7 @@ XEvent* XEvent_create_ex(XMemoryType memory, XEventType code)
 void XEvent_init(XEvent* event,XEventType type)
 {
 	if (!event)return;
-	memset(((XClass*)event) + 1, 0, sizeof(XEvent) - sizeof(XClass));
+	XMemset(((XClass*)event) + 1, 0, sizeof(XEvent) - sizeof(XClass));
 	XClass_init(event);
 	XClassSetVtable(event, XEvent);
 	event->m_type = type;
@@ -711,7 +711,7 @@ static void VXEvent_copy(XEvent* dest, const XEvent* src)
 	if (dest == src) return;
 	if (XClassIsVtableNull(dest))
 		XEvent_init(dest, 0);
-	memcpy((char*)dest + sizeof(XClass),
+	XMemcpy((char*)dest + sizeof(XClass),
 	       (const char*)src + sizeof(XClass),
 	       sizeof(XEvent) - sizeof(XClass));
 }

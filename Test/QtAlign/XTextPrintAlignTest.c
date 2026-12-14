@@ -668,10 +668,10 @@ XQ_TEST(XTextPrint, drawContinuousAndFragments)
     XRect clip;
 
     XQ_REQUIRE(doc != NULL);
-    memset(&fmt, 0, sizeof(fmt));
+    XMemset(&fmt, 0, sizeof(fmt));
     fmt.fgColor = 0xFFE01010u;
     XQ_REQUIRE(XTextDocument_addFragment(doc, 0, "RED", &fmt) >= 0);
-    memset(&fmt, 0, sizeof(fmt));
+    XMemset(&fmt, 0, sizeof(fmt));
     fmt.fgColor = 0xFF1010E0u;
     XQ_REQUIRE(XTextDocument_addFragment(doc, 0, "BLUE", &fmt) >= 0);
     lay = xtpq_makePaged(doc, 1000, 1000, 0, 0, 0, 0);
@@ -761,7 +761,7 @@ XQ_TEST(XTextPrint, baselineSuperscriptShift)
     int shift50;
     int shift100;
 
-    memset(&fmt, 0, sizeof(fmt));
+    XMemset(&fmt, 0, sizeof(fmt));
     fmt.superScript = 1u;
     plainLay = xtpq_makeFragLayout("X", NULL, &plainDoc);
     supLay = xtpq_makeFragLayout("X", &fmt, &supDoc);
@@ -837,7 +837,7 @@ XQ_TEST(XTextPrint, baselineSubscriptShift)
     int shiftDef;
     int shift100;
 
-    memset(&fmt, 0, sizeof(fmt));
+    XMemset(&fmt, 0, sizeof(fmt));
     fmt.subScript = 1u;
     lay = xtpq_makeFragLayout("X", &fmt, &doc);
     XQ_REQUIRE(lay != NULL);
@@ -937,7 +937,7 @@ XQ_TEST(XTextPrint, baselineOffsetAbsolute)
 
     /* 叠加：上标 100% + offset 50% ⇒ 位移 = 缩小字高 × 1.5
      * （offset 与 super 共用同一 height，qtextlayout.cpp:2747-2754）。 */
-    memset(&fmt, 0, sizeof(fmt));
+    XMemset(&fmt, 0, sizeof(fmt));
     fmt.superScript = 1u;
     supLay = xtpq_makeFragLayout("X", &fmt, &supDoc);
     XQ_REQUIRE(supLay != NULL);
@@ -991,7 +991,7 @@ XQ_TEST(XTextPrint, baselineKeepsRowGeometry)
     int baseRows;
     int basePages;
 
-    memset(&fmt, 0, sizeof(fmt));
+    XMemset(&fmt, 0, sizeof(fmt));
     fmt.superScript = 1u;
     lay = xtpq_makeFragLayout("X2", &fmt, &doc);
     XQ_REQUIRE(lay != NULL);

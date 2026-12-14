@@ -55,7 +55,7 @@ static const XTurbidityMeterField s_turbidityAllKeys[] = {
 static void turbidityCodecMakeSnapshot(XTurbidityMeterSnapshot* out,
                                        const XTurbidityMeter* meter)
 {
-    memset(out, 0, sizeof(*out));
+    XMemset(out, 0, sizeof(*out));
     if (!meter) return;
     /* 值恒带出（无效时为 0），质量位由设备判定——解码方按需展示。 */
     (void)XTurbidityMeter_value(meter, &out->m_ntu);
@@ -224,7 +224,7 @@ bool XTurbidityMeterCodec_stateFromBson(XTurbidityMeterSnapshot* out,
 {
     XBsonDocument* doc;
     if (!out) return false;
-    memset(out, 0, sizeof(*out));
+    XMemset(out, 0, sizeof(*out));
     if (!data || size == 0) return false;
     doc = XBsonDocument_create();
     if (!doc) return false;
@@ -242,7 +242,7 @@ bool XTurbidityMeterCodec_stateFromJson(XTurbidityMeterSnapshot* out,
 {
     XBsonDocument* doc;
     if (!out) return false;
-    memset(out, 0, sizeof(*out));
+    XMemset(out, 0, sizeof(*out));
     if (!data || size == 0) return false;
     doc = turbidityCodecJsonToDoc(data, size);
     if (!doc) return false;

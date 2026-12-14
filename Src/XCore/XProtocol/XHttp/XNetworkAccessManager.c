@@ -395,9 +395,9 @@ static bool xhttp_manager_apply_basic_authentication(XHttpRequest* request,
     value = encoded ? (char*)XMalloc_System(sizeof("Basic ") - 1 + encodedSize + 1) : NULL;
     if (!value)
         goto done;
-    memcpy(value, "Basic ", sizeof("Basic ") - 1);
+    XMemcpy(value, "Basic ", sizeof("Basic ") - 1);
     if (encodedSize)
-        memcpy(value + sizeof("Basic ") - 1, XByteArray_constData(encoded), encodedSize);
+        XMemcpy(value + sizeof("Basic ") - 1, XByteArray_constData(encoded), encodedSize);
     value[sizeof("Basic ") - 1 + encodedSize] = '\0';
     result = XHttpRequest_setRawHeader(request,
         proxy ? "Proxy-Authorization" : "Authorization", value);
@@ -780,7 +780,7 @@ static bool xhttp_manager_apply_digest_authentication(XHttpRequest* request,
     rawHeader = (char*)XMalloc_System(XContainer_size_base((const XContainer*)header) + 1);
     if (!rawHeader)
         goto done;
-    memcpy(rawHeader, XByteArray_constData(header), XContainer_size_base((const XContainer*)header));
+    XMemcpy(rawHeader, XByteArray_constData(header), XContainer_size_base((const XContainer*)header));
     rawHeader[XContainer_size_base((const XContainer*)header)] = '\0';
     result = XHttpRequest_setRawHeader(request,
         proxy ? "Proxy-Authorization" : "Authorization", rawHeader);
@@ -1030,9 +1030,9 @@ static bool xhttp_manager_ntlm_set_header(XHttpRequest* request, const XByteArra
     header = encoded ? (char*)XMalloc_System(sizeof("NTLM ") - 1 + encodedSize + 1) : NULL;
     if (!header)
         goto done;
-    memcpy(header, "NTLM ", sizeof("NTLM ") - 1);
+    XMemcpy(header, "NTLM ", sizeof("NTLM ") - 1);
     if (encodedSize)
-        memcpy(header + sizeof("NTLM ") - 1, XByteArray_constData(encoded), encodedSize);
+        XMemcpy(header + sizeof("NTLM ") - 1, XByteArray_constData(encoded), encodedSize);
     header[sizeof("NTLM ") - 1 + encodedSize] = '\0';
     result = XHttpRequest_setRawHeader(request,
         proxy ? "Proxy-Authorization" : "Authorization", header);
@@ -1051,8 +1051,8 @@ static XByteArray* xhttp_manager_ntlm_type1_message(void)
         return NULL;
     }
     data = XByteArray_data(message);
-    memset(data, 0, 32);
-    memcpy(data, "NTLMSSP", 8);
+    XMemset(data, 0, 32);
+    XMemcpy(data, "NTLMSSP", 8);
     xhttp_manager_ntlm_write_le32(data + 8, 1);
     xhttp_manager_ntlm_write_le32(data + 12, XHTTP_NTLM_NEGOTIATE_UNICODE |
         XHTTP_NTLM_NEGOTIATE_NTLM | XHTTP_NTLM_REQUEST_TARGET |
@@ -1075,7 +1075,7 @@ static bool xhttp_manager_ntlm_target_timestamp(const XByteArray* targetInfo,
         if ((size_t)length > size - offset)
             return false;
         if (id == 7 && length == 8) {
-            memcpy(timestamp, data + offset, 8);
+            XMemcpy(timestamp, data + offset, 8);
             return true;
         }
         if (id == 0)
@@ -1129,7 +1129,7 @@ static XByteArray* xhttp_manager_ntlm_type3_message(const XHttpAuthenticator* au
     uint64_t windowsTime;
     bool result = false;
     if (!authenticator || !password || !originalUser || !challengeData || challengeSize < 48 ||
-        memcmp(challengeData, "NTLMSSP", 8) != 0 ||
+        XMemcmp(challengeData, "NTLMSSP", 8) != 0 ||
         xhttp_manager_ntlm_read_le32(challengeData + 8) != 2 ||
         !xhttp_manager_ntlm_read_security_buffer(challengeData, challengeSize, 12,
                                                   &targetNameLength, &targetNameOffset) ||
@@ -1229,8 +1229,8 @@ static XByteArray* xhttp_manager_ntlm_type3_message(const XHttpAuthenticator* au
     message = XByteArray_create();
     if (!message || !XByteArray_resize_base((XVector*)message, 64))
         goto done;
-    memset(XByteArray_data(message), 0, 64);
-    memcpy(XByteArray_data(message), "NTLMSSP", 8);
+    XMemset(XByteArray_data(message), 0, 64);
+    XMemcpy(XByteArray_data(message), "NTLMSSP", 8);
     xhttp_manager_ntlm_write_le32(XByteArray_data(message) + 8, 3);
     if (!xhttp_manager_ntlm_append_security_buffer(message, 28, domainWire) ||
         !xhttp_manager_ntlm_append_security_buffer(message, 36, userWire) ||
@@ -1248,8 +1248,8 @@ static XByteArray* xhttp_manager_ntlm_type3_message(const XHttpAuthenticator* au
     xhttp_manager_ntlm_write_le32(XByteArray_data(message) + 60, flags);
     result = true;
 done:
-    memset(clientChallenge, 0, sizeof(clientChallenge));
-    memset(timestamp, 0, sizeof(timestamp));
+    XMemset(clientChallenge, 0, sizeof(clientChallenge));
+    XMemset(timestamp, 0, sizeof(timestamp));
     if (!result && message) {
         XClassDelete((XClass*)message);
         message = NULL;
@@ -1450,14 +1450,14 @@ static bool xhttp_manager_prepare_h2c_upgrade(XHttpRequest* request)
         return false;
     }
     if (previousSize) {
-        memcpy(connectionValue, XByteArray_constData(previous), previousSize);
-        memcpy(connectionValue + previousSize, ", Upgrade, HTTP2-Settings",
+        XMemcpy(connectionValue, XByteArray_constData(previous), previousSize);
+        XMemcpy(connectionValue + previousSize, ", Upgrade, HTTP2-Settings",
                sizeof(", Upgrade, HTTP2-Settings"));
     } else {
-        memcpy(connectionValue, "Upgrade, HTTP2-Settings",
+        XMemcpy(connectionValue, "Upgrade, HTTP2-Settings",
                sizeof("Upgrade, HTTP2-Settings"));
     }
-    memcpy(settingsValue, XByteArray_constData(settings), settingsSize);
+    XMemcpy(settingsValue, XByteArray_constData(settings), settingsSize);
     settingsValue[settingsSize] = '\0';
     result = XHttpRequest_setRawHeader(request, "Connection", connectionValue) &&
              XHttpRequest_setRawHeader(request, "Upgrade", "h2c") &&
@@ -1493,7 +1493,7 @@ static bool xhttp_manager_hsts_read_u32(const XByteArray* data, size_t* offset,
     if (!data || !offset || !value || *offset > XByteArray_size_base(data) ||
         sizeof(bytes) > XByteArray_size_base(data) - *offset)
         return false;
-    memcpy(bytes, XByteArray_constData((XByteArray*)data) + *offset, sizeof(bytes));
+    XMemcpy(bytes, XByteArray_constData((XByteArray*)data) + *offset, sizeof(bytes));
     *offset += sizeof(bytes);
     *value = ((uint32_t)bytes[0] << 24) | ((uint32_t)bytes[1] << 16) |
              ((uint32_t)bytes[2] << 8) | bytes[3];
@@ -1508,7 +1508,7 @@ static bool xhttp_manager_hsts_read_u64(const XByteArray* data, size_t* offset,
     if (!data || !offset || !value || *offset > XByteArray_size_base(data) ||
         sizeof(bytes) > XByteArray_size_base(data) - *offset)
         return false;
-    memcpy(bytes, XByteArray_constData((XByteArray*)data) + *offset, sizeof(bytes));
+    XMemcpy(bytes, XByteArray_constData((XByteArray*)data) + *offset, sizeof(bytes));
     *offset += sizeof(bytes);
     *value = 0;
     for (i = 0; i < sizeof(bytes); ++i)
@@ -1603,7 +1603,7 @@ static void xhttp_manager_hsts_store_load(XNetworkAccessManager* manager)
     data = XIODevice_readAll_3((XIODevice*)file);
     XFile_close_base(file);
     if (!data || XByteArray_size_base(data) < 4 ||
-        memcmp(XByteArray_constData(data), "XHS1", 4) != 0)
+        XMemcmp(XByteArray_constData(data), "XHS1", 4) != 0)
         goto done_data;
     offset = 4;
     if (!xhttp_manager_hsts_read_u32(data, &offset, &count))
@@ -1677,7 +1677,7 @@ static bool xhttp_manager_hsts_host_equal(const XHstsPolicy* policy, const XByte
     policySize = policyHost ? XContainer_size_base((const XContainer*)policyHost) : 0;
     hostSize = XContainer_size_base((const XContainer*)host);
     return policySize == hostSize &&
-           (hostSize == 0 || memcmp(XByteArray_constData((XByteArray*)policyHost),
+           (hostSize == 0 || XMemcmp(XByteArray_constData((XByteArray*)policyHost),
                                     XByteArray_constData((XByteArray*)host), hostSize) == 0);
 }
 
@@ -1702,7 +1702,7 @@ static bool xhttp_manager_hsts_host_matches(const XHstsPolicy* policy, const XBy
     hostData = XByteArray_constData((XByteArray*)host);
     policyData = XByteArray_constData((XByteArray*)policyHost);
     return hostData[hostSize - policySize - 1] == '.' &&
-           memcmp(hostData + hostSize - policySize, policyData, policySize) == 0;
+           XMemcmp(hostData + hostSize - policySize, policyData, policySize) == 0;
 }
 
 static bool xhttp_manager_hsts_remove_host(XNetworkAccessManager* manager, const XByteArray* host)
@@ -1845,9 +1845,9 @@ static bool xhttp_manager_hsts_parse_max_age(const XByteArray* value,
         data = XByteArray_constData(token);
         size = XContainer_size_base((const XContainer*)token);
         if (size == strlen("includesubdomains") &&
-            memcmp(data, "includesubdomains", size) == 0) {
+            XMemcmp(data, "includesubdomains", size) == 0) {
             *includeSubDomains = true;
-        } else if (size > 8 && memcmp(data, "max-age=", 8) == 0) {
+        } else if (size > 8 && XMemcmp(data, "max-age=", 8) == 0) {
             int64_t parsed = 0;
             bool valid = true;
             for (size_t j = 8; j < size; ++j) {
@@ -2914,7 +2914,7 @@ static bool xhttp_manager_byte_array_equal(const XByteArray* left, const XByteAr
     size_t rightSize = right ? XContainer_size_base((const XContainer*)right) : 0;
     if (!left || !right || leftSize != rightSize)
         return false;
-    return leftSize == 0 || memcmp(XByteArray_constData((XByteArray*)left),
+    return leftSize == 0 || XMemcmp(XByteArray_constData((XByteArray*)left),
                                    XByteArray_constData((XByteArray*)right),
                                    leftSize) == 0;
 }
@@ -3076,7 +3076,7 @@ static bool xhttp_manager_authentication_cache_store(XNetworkAccessManager* mana
     entry = (XHttpAuthenticationCacheEntry*)XMalloc_System(sizeof(*entry));
     if (!entry)
         return false;
-    memset(entry, 0, sizeof(*entry));
+    XMemset(entry, 0, sizeof(*entry));
     entry->m_origin = XByteArray_create_copy(origin);
     entry->m_realm = realm ? XByteArray_create_copy(realm) : XByteArray_create();
     entry->m_authenticator = XHttpAuthenticator_create_copy(authenticator);
@@ -3357,7 +3357,7 @@ static XHttp2SharedConnection* xhttp_manager_shared_http2_create(
     connection = (XHttp2SharedConnection*)XMalloc_System(sizeof(*connection));
     if (!connection)
         return NULL;
-    memset(connection, 0, sizeof(*connection));
+    XMemset(connection, 0, sizeof(*connection));
     connection->m_manager = tx->m_manager;
     connection->m_protocol = configuration ? XHttp2Connection_create_ex(XCLASS_DEFAULT_MEMORY_TYPE, configuration) :
                                              XHttp2Connection_create();
@@ -3763,7 +3763,7 @@ static void xhttp_manager_socket_encrypted(XObject* receiver, XVarList* args)
         bool isHttp2 = xhttp_manager_request_http2_direct(XHttpReply_request_const(tx->m_reply)) ||
             (negotiated &&
             XContainer_size_base((const XContainer*)negotiated) == 2 &&
-            memcmp(XByteArray_constData(negotiated), "h2", 2) == 0);
+            XMemcmp(XByteArray_constData(negotiated), "h2", 2) == 0);
         if (negotiated)
             XClassDelete((XClass*)negotiated);
         if (isHttp2) {
@@ -4216,7 +4216,7 @@ static XHttpReply* xhttp_manager_send(XNetworkAccessManager* self,
         XClassDelete((XClass*)reply);
         return NULL;
     }
-    memset(tx, 0, sizeof(*tx));
+    XMemset(tx, 0, sizeof(*tx));
     tx->m_manager = self;
     tx->m_reply = reply;
     tx->m_requestWire = wire;

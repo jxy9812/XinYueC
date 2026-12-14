@@ -8,6 +8,12 @@
  *             （QT_QPA_PLATFORM=offscreen）探针实测 + 源码对照：
  *             - addSubWindow(普通控件) 新建 QMdiSubWindow 并置
  *               WA_DeleteOnClose（qmdiarea.cpp:1962），返回该子窗；
+ *               **不 show、不激活、不发 subWindowActivated**
+ *               （qmdiarea.cpp:1944-1977；Qt 惯例调用方
+ *               `addSubWindow(widget)->show()`，tst_qmdiarea.cpp:322/
+ *               1007），激活推迟到区域 showEvent（qmdiarea.cpp:
+ *               2399-2401 activateCurrentWindow → currentSubWindow
+ *               回退项）；
  *             - addSubWindow(已是 QMdiSubWindow) **直接接管**、不新建外壳、
  *               不动内容件；重复加入只告警并原样返回
  *               （qmdiarea.cpp:1949-1957，探针 count=1 ret==sw）；
@@ -47,6 +53,7 @@
 #include "XEventLoop.h"
 #include "XStringUtils.h" /* XStrcmp（页签条类名指纹）。 */
 #include "XBrush.h"       /* P3-54 背景画刷断言。 */
+#include "XImage.h"       /* 绘制锁：XImage_pixel 取后台帧像素。 */
 #if XTABBAR_ON
 #include "XTabBar.h"
 #endif
@@ -85,7 +92,13 @@ static void xmaTestConnect(XMdiArea* area)
 
 /* ==================== ① 子窗加入与激活 ==================== */
 
-XQ_TEST(XMdiArea, addSubWindowActivates)
+/* Qt：addSubWindow **不 show、不激活、不发 subWindowActivated**
+ * （qmdiarea.cpp:1944-1977 只 appendChild + 归还焦点；tst_qmdiarea
+ * 的惯例是调用方 `addSubWindow(widget)->show()`，如 tst:322/1007），
+ * 激活推迟到区域 showEvent 的 activateCurrentWindow
+ * （qmdiarea.cpp:2399-2401，取 currentSubWindow 的回退项=最近登记）。
+ * 旧行为「add 即 show + setActive + 发信号」由此用例杀死。 */
+XQ_TEST(XMdiArea, addSubWindowStaysHiddenUntilShow)
 {
     XMdiArea* area = XMdiArea_create(NULL, 0);
     XWidget* c1;
@@ -103,19 +116,28 @@ XQ_TEST(XMdiArea, addSubWindowActivates)
     sw1 = XMdiArea_addSubWindow(area, c1);
     XQ_CHECK_PTR(sw1);
     XQ_EQ_I64(XMdiArea_subWindowCount(area), 1);
-    XQ_CHECK(XMdiArea_activeSubWindow(area) == sw1);
+    /* 不自动激活：activeSubWindow 不变（NULL）、不发信号。 */
+    XQ_CHECK(XMdiArea_activeSubWindow(area) == NULL);
+    XQ_EQ_I64(g_maActivated, 0);
+    /* 子窗保持隐藏（Qt：addSubWindow 不 show；显式隐藏位未置但从未
+     * show，故不随「已隐藏」混淆——此处区域未显示，isHidden 假 +
+     * m_visible 假）。 */
+    XQ_CHECK(!XWidget_isVisible((XWidget*)sw1));
+    /* currentSubWindow 的回退项 = 最近登记（indicesToActivatedChildren
+     * 首项，qmdiarea.cpp:1773-1778）。 */
     XQ_CHECK(XMdiArea_currentSubWindow(area) == sw1);
     XQ_CHECK(XMdiSubWindow_widget(sw1) == c1);
     /* 归属反查（Qt QMdiSubWindow::mdiArea）。 */
     XQ_CHECK(XMdiSubWindow_mdiArea(sw1) == area);
-    XQ_EQ_I64(g_maActivated, 1);
-    XQ_CHECK(g_maLastActivated == sw1);
 
     sw2 = XMdiArea_addSubWindow(area, c2);
     XQ_CHECK_PTR(sw2);
     XQ_EQ_I64(XMdiArea_subWindowCount(area), 2);
-    XQ_CHECK(XMdiArea_activeSubWindow(area) == sw2);
+    XQ_CHECK(XMdiArea_activeSubWindow(area) == NULL);
+    XQ_EQ_I64(g_maActivated, 0);
     XQ_CHECK(sw1 != sw2);
+    /* 回退项跟随最近登记：sw2。 */
+    XQ_CHECK(XMdiArea_currentSubWindow(area) == sw2);
     /* subWindowList 借用指针：长度随登记变化。 */
     {
         const XVector* list = XMdiArea_subWindowList(area);
@@ -124,19 +146,72 @@ XQ_TEST(XMdiArea, addSubWindowActivates)
                                 (const XContainer*)list), 2);
     }
 
+    /* 区域 show ⇒ 激活推迟到这里（qmdiarea.cpp:2399-2401）：
+     * activateCurrentWindow 取回退项 sw2 并发 subWindowActivated(sw2)。 */
+    XWidget_show((XWidget*)area);
+    XQ_CHECK(XMdiArea_activeSubWindow(area) == sw2);
+    XQ_EQ_I64(g_maActivated, 1);
+    XQ_CHECK(g_maLastActivated == sw2);
+    /* 子窗随父链显示（从未显式隐藏）。 */
+    XQ_CHECK(XWidget_isVisible((XWidget*)sw1));
+    XQ_CHECK(XWidget_isVisible((XWidget*)sw2));
+
     /* 显式激活切换：aboutToActivate/activated 由 setActiveSubWindow 驱动。 */
     XMdiArea_setActiveSubWindow(area, sw1);
     XQ_CHECK(XMdiArea_activeSubWindow(area) == sw1);
-    XQ_EQ_I64(g_maActivated, 3);
+    XQ_EQ_I64(g_maActivated, 2);
     XQ_CHECK(g_maLastActivated == sw1);
 
     /* setActiveSubWindow(NULL) → 失活并发 subWindowActivated(NULL)。 */
     XMdiArea_setActiveSubWindow(area, NULL);
     XQ_CHECK(XMdiArea_activeSubWindow(area) == NULL);
-    XQ_EQ_I64(g_maActivated, 4);
+    XQ_EQ_I64(g_maActivated, 3);
     XQ_CHECK(g_maLastActivated == NULL);
 
     XClassDelete((XClass*)area); /* 子窗与内容随之级联释放 */
+}
+
+/* setActiveSubWindow 空表/非成员拒绝（2026-12-10 lane MAINWIN-MDI-MENU）：
+ * Qt qmdiarea.cpp:1805-1822 —— `!window` 走失活；非空时先查
+ * `d->childWindows.isEmpty()`（qWarning "workspace is empty"），再查
+ * `d->childWindows.indexOf(window) == -1`（qWarning "window is not inside
+ * workspace"），两者都直接 return（不激活、不发 subWindowActivated）。
+ * 旧实现不查成员表 ⇒ 任意指针都会被激活并置顶。 */
+XQ_TEST(XMdiArea, setActiveSubWindowRejectsNonMember)
+{
+    XMdiArea* area = XMdiArea_create(NULL, 0);
+    XMdiSubWindow* intruder;
+    XMdiSubWindow* sw1;
+    XWidget* c1;
+
+    XQ_REQUIRE(area != NULL);
+    intruder = XMdiSubWindow_create(NULL, 0);
+    XQ_REQUIRE(intruder != NULL);
+
+    xmaTestReset();
+    xmaTestConnect(area);
+
+    /* ① 空工作区：任何窗口都不激活，零状态变化/零信号。 */
+    XMdiArea_setActiveSubWindow(area, intruder);
+    XQ_CHECK(XMdiArea_activeSubWindow(area) == NULL);
+    XQ_EQ_I64(g_maActivated, 0);
+
+    /* ② 有成员时传非成员：当前活动窗保持、不发信号、非成员不被登记。 */
+    c1 = XWidget_create(NULL, 0);
+    XQ_REQUIRE(c1 != NULL);
+    sw1 = XMdiArea_addSubWindow(area, c1);
+    XQ_REQUIRE(sw1 != NULL);
+    XWidget_show((XWidget*)area); /* showEvent 激活回退项 sw1 */
+    XQ_CHECK(XMdiArea_activeSubWindow(area) == sw1);
+    xmaTestReset();
+    XMdiArea_setActiveSubWindow(area, intruder);
+    XQ_CHECK(XMdiArea_activeSubWindow(area) == sw1);
+    XQ_EQ_I64(g_maActivated, 0);
+    /* 非成员保持独立窗（未被置顶/未被区域接管）。 */
+    XQ_CHECK(XMdiSubWindow_mdiArea(intruder) == NULL);
+
+    XClassDelete((XClass*)intruder);
+    XClassDelete((XClass*)area); /* sw1/c1 随父链级联释放 */
 }
 
 /* ==================== ② 接管既有子窗口（Qt qobject_cast 分支） ========= */
@@ -192,7 +267,8 @@ XQ_TEST(XMdiArea, removeSubWindowDetachesWithoutDeleting)
     sw = XMdiArea_addSubWindow(area, content);
     XQ_REQUIRE(sw != NULL);
     XQ_EQ_I64(XMdiArea_subWindowCount(area), 1);
-    XQ_CHECK(XMdiArea_activeSubWindow(area) == sw);
+    /* addSubWindow 不激活（qmdiarea.cpp:1944-1977）。 */
+    XQ_CHECK(XMdiArea_activeSubWindow(area) == NULL);
 
     /* Qt：removeSubWindow(QMdiSubWindow*) → setParent(nullptr) + 移出列表，
      * **不删除对象**；随后判空/解引用均安全（探针 alive=1 parent=(nil)）。 */
@@ -231,14 +307,17 @@ XQ_TEST(XMdiArea, closeAllSubWindowsUsesCloseEvent)
     xmaTestReset();
     xmaTestConnect(area);
 
+    /* addSubWindow 不激活（qmdiarea.cpp:1944-1977）⇒ 没有活动窗，
+     * closeAll 关闭全部也不发 resetActiveWindow 的
+     * subWindowActivated(nullptr)（Qt 的 resetActiveWindow 只在 active
+     * 被清时发射，qmdiarea.cpp:1055-1078；旧行为 add 即激活时这里会
+     * 发 1 条）。 */
     XMdiArea_closeAllSubWindows(area);
     /* 内部创建的子窗带 DeleteOnClose：列表清空（Qt WA_DeleteOnClose 同）；
      * 关闭事件被接受后对象走延迟删除——先冲刷，避免延迟事件悬垂。 */
     XQ_EQ_I64(XMdiArea_subWindowCount(area), 0);
     XQ_CHECK(XMdiArea_activeSubWindow(area) == NULL);
-    /* 活动窗被关闭 → resetActiveWindow 发 subWindowActivated(nullptr)。 */
-    XQ_EQ_I64(g_maActivated, 1);
-    XQ_CHECK(g_maLastActivated == NULL);
+    XQ_EQ_I64(g_maActivated, 0);
     (void)XCoreApplication_processEvents(XEventLoop_AllEvents);
 
     /* 关闭被拒绝（closeEvent ignore）的子窗保持登记：借一个自定义子窗
@@ -246,7 +325,21 @@ XQ_TEST(XMdiArea, closeAllSubWindowsUsesCloseEvent)
      * 的分支。 */
     XMdiArea_closeAllSubWindows(area);
     XQ_EQ_I64(XMdiArea_subWindowCount(area), 0);
+    XQ_EQ_I64(g_maActivated, 0);
+
+    /* 对照：先显式激活再 closeAll ⇒ 活动窗被关闭后发
+     * subWindowActivated(nullptr)（resetActiveWindow 收口）。 */
+    sw1 = XMdiArea_addSubWindow(area, XWidget_create(NULL, 0));
+    XQ_REQUIRE(sw1 != NULL);
+    XMdiArea_setActiveSubWindow(area, sw1);
+    XQ_CHECK(XMdiArea_activeSubWindow(area) == sw1);
+    xmaTestReset();
+    XMdiArea_closeAllSubWindows(area);
+    XQ_EQ_I64(XMdiArea_subWindowCount(area), 0);
+    XQ_CHECK(XMdiArea_activeSubWindow(area) == NULL);
     XQ_EQ_I64(g_maActivated, 1);
+    XQ_CHECK(g_maLastActivated == NULL);
+    (void)XCoreApplication_processEvents(XEventLoop_AllEvents);
 
     XClassDelete((XClass*)area);
 }
@@ -305,10 +398,10 @@ XQ_TEST(XMdiArea, removeSubWindowOfContentKeepsSubWindow)
      * `child->setWidget(nullptr)` —— 子窗**保留**在 subWindowList、
      * 内容件摘链交还调用方、活动窗不变。本机探针 count 仍 3、
      * child->widget()==nullptr、content->parentWidget()==nullptr、
-     * 子窗仍可见。 */
+     * 子窗仍可见。（addSubWindow 不激活 ⇒ 活动窗保持 NULL。） */
     XMdiArea_removeSubWindow(area, content);
     XQ_EQ_I64(XMdiArea_subWindowCount(area), 1);
-    XQ_CHECK(XMdiArea_activeSubWindow(area) == sw);
+    XQ_CHECK(XMdiArea_activeSubWindow(area) == NULL);
     XQ_CHECK(XMdiSubWindow_widget(sw) == NULL);
     XQ_CHECK(XWidget_parentWidget(content) == NULL);
     XQ_CHECK(XWidget_parentWidget((XWidget*)sw) != NULL);
@@ -730,6 +823,11 @@ XQ_TEST(XMdiArea, tabbedViewBuildsTabBarAndSyncs)
     sw1 = XMdiArea_addSubWindow(area, XWidget_create(NULL, 0));
     sw2 = XMdiArea_addSubWindow(area, XWidget_create(NULL, 0));
     XQ_REQUIRE(sw1 != NULL && sw2 != NULL);
+    /* addSubWindow 不激活（qmdiarea.cpp:1944-1977）；show 区域触发
+     * showEvent 的 activateCurrentWindow（qmdiarea.cpp:2399-2401）⇒
+     * 最近登记的 sw2 成为活动窗。 */
+    XQ_CHECK(XMdiArea_activeSubWindow(area) == NULL);
+    XWidget_show((XWidget*)area);
     XQ_CHECK(XMdiArea_activeSubWindow(area) == sw2);
     before = XWidget_geometry((XWidget*)sw2);
 
@@ -866,6 +964,8 @@ XQ_TEST(XMdiArea, tabbedViewMaximizesCurrentSubWindow)
     sw1 = XMdiArea_addSubWindow(area, XWidget_create(NULL, 0));
     sw2 = XMdiArea_addSubWindow(area, XWidget_create(NULL, 0));
     XQ_REQUIRE(sw1 != NULL && sw2 != NULL);
+    /* show 区域 → showEvent 激活回退项 sw2（qmdiarea.cpp:2399-2401）。 */
+    XWidget_show((XWidget*)area);
     XQ_CHECK(XMdiArea_activeSubWindow(area) == sw2);
     XQ_CHECK(!XWidget_isMaximized((XWidget*)sw2));
 
@@ -895,6 +995,10 @@ XQ_TEST(XMdiArea, tabbedViewRespectsDontMaximizeOption)
     sw1 = XMdiArea_addSubWindow(area, XWidget_create(NULL, 0));
     sw2 = XMdiArea_addSubWindow(area, XWidget_create(NULL, 0));
     XQ_REQUIRE(sw1 != NULL && sw2 != NULL);
+    /* show 区域 → showEvent 激活回退项 sw2（SubWindowView、选项未置，
+     * 不触发升格）。 */
+    XWidget_show((XWidget*)area);
+    XQ_CHECK(XMdiArea_activeSubWindow(area) == sw2);
 
     /* 选项置位：进 Tabbed 不最大化（qmdiarea.cpp:1563-1565）。 */
     XMdiArea_setOption(
@@ -919,6 +1023,51 @@ XQ_TEST(XMdiArea, tabbedViewRespectsDontMaximizeOption)
 
     XClassDelete((XClass*)area);
 }
+
+/* Qt 6.8.3 qmdiarea.cpp:1523-1597（setViewMode 全文）：两个分支对子窗
+ * 可见性**零操作**（无 show/un-hide）——进 Tabbed 前显式 hide 的子窗
+ * 切回 SubWindowView 后仍隐藏，可见位只归调用方（矩阵 7030 行）。
+ * 旧实现退出页签视图时无条件 show 全部隐藏子窗，由此用例杀死。 */
+#if XTABBAR_ON
+XQ_TEST(XMdiArea, viewModeSwitchKeepsExplicitlyHiddenSubWindow)
+{
+    XMdiArea* area = XMdiArea_create(NULL, 0);
+    XMdiSubWindow* sw1;
+    XMdiSubWindow* sw2;
+    XQ_REQUIRE(area != NULL);
+    XWidget_setGeometry((XWidget*)area, 0, 0, 640, 480);
+    sw1 = XMdiArea_addSubWindow(area, XWidget_create(NULL, 0));
+    sw2 = XMdiArea_addSubWindow(area, XWidget_create(NULL, 0));
+    XQ_REQUIRE(sw1 != NULL && sw2 != NULL);
+    /* show 区域 → showEvent 激活回退项 sw2（qmdiarea.cpp:2399-2401）；
+     * 两子窗随父链显示。 */
+    XWidget_show((XWidget*)area);
+    XQ_CHECK(XWidget_isVisible((XWidget*)sw1));
+    XQ_CHECK(XWidget_isVisible((XWidget*)sw2));
+
+    /* 进 Tabbed 前显式 hide sw1（调用方的可见位，Qt 归调用方）。 */
+    XWidget_hide((XWidget*)sw1);
+    XMdiArea_setViewMode(area, XMdiAreaViewMode_TabbedView);
+    XQ_EQ_I64(XMdiArea_viewMode(area), XMdiAreaViewMode_TabbedView);
+    /* 页签机制只显示活动页（sw2）；sw1 显式位保持。 */
+    XQ_CHECK(XWidget_isHidden((XWidget*)sw1));
+    XQ_CHECK(!XWidget_isHidden((XWidget*)sw2));
+
+    /* 切回 SubWindowView：入场可见的 sw2 恢复平铺；**显式隐藏过的 sw1
+     * 保持隐藏**（Qt setViewMode 无 un-hide；旧行为在此 show sw1）。 */
+    XMdiArea_setViewMode(area, XMdiAreaViewMode_SubWindowView);
+    XQ_CHECK(!XWidget_isHidden((XWidget*)sw2));
+    XQ_CHECK(XWidget_isHidden((XWidget*)sw1));
+    /* 入场可见者（sw2，页签期被升为最大化）几何按快照回放。 */
+    XQ_CHECK(XWidget_width((XWidget*)sw2) < 640);
+
+    /* sw1 的可见位仍归调用方：显式 show 后恢复。 */
+    XWidget_show((XWidget*)sw1);
+    XQ_CHECK(!XWidget_isHidden((XWidget*)sw1));
+
+    XClassDelete((XClass*)area);
+}
+#endif /* XTABBAR_ON */
 
 /* ==================== ⑫c 页签形状映射 + West/East 竖排（6388/6390） ==== */
 /* Qt 6.8.3 qtabwidget.cpp:1421-1435 `_q_tb_tabBarShapeFrom`：
@@ -978,6 +1127,10 @@ XQ_TEST(XMdiArea, tabPositionWestEastLaysVerticalBar)
     XWidget_setGeometry((XWidget*)area, 0, 0, 640, 480);
     sw = XMdiArea_addSubWindow(area, XWidget_create(NULL, 0));
     XQ_REQUIRE(sw != NULL);
+    /* show 区域 → showEvent 激活回退项 sw（qmdiarea.cpp:2399-2401）；
+     * 页签视图的「当前页铺满视口」断言需要活动窗。 */
+    XWidget_show((XWidget*)area);
+    XQ_CHECK(XMdiArea_activeSubWindow(area) == sw);
     XMdiArea_setViewMode(area, XMdiAreaViewMode_TabbedView);
     bar = xmaTestFindTabBar((XWidget*)area);
     XQ_CHECK_PTR(bar);
@@ -1039,7 +1192,9 @@ XQ_TEST(XMdiArea, tabPositionWestEastLaysVerticalBar)
 /* ==================== ⑬ 背景色/画刷（P3-54） =========================== */
 /* Qt setBackground(const QBrush&) + paintEvent `fillRect(exposedRect,
  * d->background)`（qmdiarea.cpp:2669-2675）。X：便捷 ARGB 视图 +
- * XBrush 值句柄；NoBrush/0 = 调色板 Base 缺省。 */
+ * XBrush 值句柄；构造缺省 = 调色板 Dark（qmdiarea.cpp:1679 构造器
+ * `setBackground(palette().brush(QPalette::Dark))`）；显式 NoBrush =
+ * 绘制不落色（Qt fillRect(NoBrush QBrush) 无操作，无 Base 回落）。 */
 
 XQ_TEST(XMdiArea, backgroundBrushAndColor)
 {
@@ -1047,12 +1202,27 @@ XQ_TEST(XMdiArea, backgroundBrushAndColor)
     const XBrush* brush;
     XBrush solid;
     XColor color;
+    uint32_t defColor;
     XQ_REQUIRE(area != NULL);
 
-    XQ_EQ_I64(XMdiArea_background(area), 0);
+    /* 缺省背景 = 调色板 Dark（构造期快照，对标 qmdiarea.cpp:1679）：
+     * 便捷色与画刷同值（Solid），且不是 NoBrush。 */
+#if XPALETTE_ON
+    {
+        XPalette palette = XWidget_palette((const XWidget*)area);
+        XColor dark = XPalette_color(&palette, XPaletteColorGroup_Current,
+                                     XPaletteColorRole_Dark);
+        defColor = XColor_rgba(&dark);
+    }
+#else
+    defColor = 0xFF646464u;
+#endif
+    XQ_EQ_I64(XMdiArea_background(area), defColor);
     brush = XMdiArea_background_2(area);
     XQ_CHECK_PTR(brush);
-    XQ_EQ_I64(XBrush_style(brush), XBrushStyle_NoBrush);
+    XQ_EQ_I64(XBrush_style(brush), XBrushStyle_SolidPattern);
+    color = XBrush_color(brush);
+    XQ_EQ_I64(XColor_rgba(&color), defColor);
 
     /* 便捷色：非 0 即纯色刷（单一事实源）。 */
     XMdiArea_setBackground(area, 0xFF102030u);
@@ -1083,12 +1253,73 @@ XQ_TEST(XMdiArea, backgroundBrushAndColor)
     XMdiArea_setBackground(NULL, 0);
     XMdiArea_setBackground_2(NULL, NULL);
 
-    /* 绘制烟测：设色后同步重绘不崩（paintEvent 走刷/色/Base 三态）。 */
-    XWidget_show((XWidget*)area);
-    XMdiArea_setBackground(area, 0xFF405060u);
-    XWidget_repaint((XWidget*)area);
-    XMdiArea_setBackground(area, 0);
-    XWidget_repaint((XWidget*)area);
+    /* 绘制锁（矩阵 7024 行）——XWidget_grab 的重定向根先按 Qt
+     * paintBackground 口径以 palette Window 铺底，随后 paintEvent 落墨；
+     * 像素按 RGB 位比较（比对色全为不透明，预乘不改变 RGB）：
+     * ① 缺省（Dark 刷）⇒ 像素 = Dark(9F9F9F)，不是调色板 Base(FFFFFF)
+     *    （旧行为「缺省填 Base」被此锁杀死）；
+     * ② 显式 NoBrush ⇒ 不落墨，像素保持铺底的 Window(EFEFEF)，不是
+     *    Base（旧行为「NoBrush 回落 Base」被此锁杀死；qmdiarea.cpp:
+     *    2674 只灌 d->background，无回落）；
+     * ③ 换色落新色。 */
+    /* 上面便捷色/画刷入口段已把背景清成 NoBrush；①要验的是「构造缺省
+     * （调色板 Dark 刷）落墨」，先照构造器（XMdiArea_init，对标
+     * qmdiarea.cpp:1679）重新装上 Dark 纯色刷——setBackground_2 对纯色
+     * 刷同步便捷色与画刷（XMdiArea.c 单一事实源），状态与构造完成态
+     * 逐位一致。 */
+#if XPALETTE_ON
+    {
+        XPalette defPalette = XWidget_palette((const XWidget*)area);
+        color = XPalette_color(&defPalette, XPaletteColorGroup_Current,
+                               XPaletteColorRole_Dark);
+    }
+#else
+    color = XColor_create_rgb(0x64, 0x64, 0x64, 0xFF);
+#endif /* XPALETTE_ON */
+    solid = XBrush_create_color(color, XBrushStyle_SolidPattern);
+    XMdiArea_setBackground_2(area, &solid);
+    XQ_EQ_I64(XMdiArea_background(area), defColor);
+    XWidget_resize((XWidget*)area, 64, 48);
+    {
+        XImage* shot;
+        uint32_t base;
+        uint32_t window;
+        XPalette palette = XWidget_palette((const XWidget*)area);
+        XColor c;
+        c = XPalette_color(&palette, XPaletteColorGroup_Current,
+                           XPaletteColorRole_Base);
+        base = XColor_rgba(&c);
+        c = XPalette_color(&palette, XPaletteColorGroup_Current,
+                           XPaletteColorRole_Window);
+        window = XColor_rgba(&c);
+
+        /* ① 缺省 = Dark 落墨（不是 Base）。 */
+        shot = XWidget_grab((const XWidget*)area);
+        XQ_REQUIRE(shot != NULL);
+        XQ_EQ_I64((long long)(XImage_pixel(shot, 32, 24) & 0x00FFFFFFu),
+                  (long long)(defColor & 0x00FFFFFFu));
+        XQ_CHECK((XImage_pixel(shot, 32, 24) & 0x00FFFFFFu) !=
+                 (base & 0x00FFFFFFu));
+        XClassDelete((XClass*)shot);
+
+        /* ② NoBrush 不落墨：像素保持铺底 Window，不是 Base。 */
+        XMdiArea_setBackground(area, 0);
+        shot = XWidget_grab((const XWidget*)area);
+        XQ_REQUIRE(shot != NULL);
+        XQ_EQ_I64((long long)(XImage_pixel(shot, 32, 24) & 0x00FFFFFFu),
+                  (long long)(window & 0x00FFFFFFu));
+        XQ_CHECK((XImage_pixel(shot, 32, 24) & 0x00FFFFFFu) !=
+                 (base & 0x00FFFFFFu));
+        XClassDelete((XClass*)shot);
+
+        /* ③ 换色落新色。 */
+        XMdiArea_setBackground(area, 0xFF405060u);
+        shot = XWidget_grab((const XWidget*)area);
+        XQ_REQUIRE(shot != NULL);
+        XQ_EQ_I64((long long)(XImage_pixel(shot, 32, 24) & 0x00FFFFFFu),
+                  (long long)0x405060u);
+        XClassDelete((XClass*)shot);
+    }
 
     XClassDelete((XClass*)area);
 }
@@ -1118,7 +1349,14 @@ XQ_TEST(XMdiArea, currentSubWindowFallsBackToHistory)
     sw2 = XMdiArea_addSubWindow(area, c2);
     XQ_REQUIRE(sw1 != NULL && sw2 != NULL);
 
+    /* addSubWindow 不激活（qmdiarea.cpp:1944-1977）：active 仍空，
+     * current 走回退分支 → 最近登记的 sw2（indicesToActivatedChildren
+     * 首项，qmdiarea.cpp:1773-1778）。 */
+    XQ_CHECK(XMdiArea_activeSubWindow(area) == NULL);
+    XQ_CHECK(XMdiArea_currentSubWindow(area) == sw2);
+
     /* 有活动窗：current == active。 */
+    XMdiArea_setActiveSubWindow(area, sw2);
     XQ_CHECK(XMdiArea_activeSubWindow(area) == sw2);
     XQ_CHECK(XMdiArea_currentSubWindow(area) == sw2);
 

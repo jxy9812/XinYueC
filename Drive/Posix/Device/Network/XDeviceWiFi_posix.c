@@ -216,7 +216,7 @@ static void xdevwifi_copyText(char* dst, size_t cap, const char* src)
     if (!src) { dst[0] = '\0'; return; }
     n = strlen(src);
     if (n >= cap) n = cap - 1;
-    memcpy(dst, src, n);
+    XMemcpy(dst, src, n);
     dst[n] = '\0';
 }
 
@@ -259,7 +259,7 @@ static bool xdevwifi_isWireless(const char* ifname, char* protocol, size_t cap)
 
     fd = xdevwifi_wextSocket();
     if (fd < 0) return false;
-    memset(&wr, 0, sizeof(wr));
+    XMemset(&wr, 0, sizeof(wr));
     xdevwifi_copyText(wr.ifr_name, IFNAMSIZ, ifname);
     if (ioctl(fd, SIOCGIWNAME, &wr) == 0) {
         if (protocol && cap) {
@@ -296,15 +296,15 @@ static void xdevwifi_wextQueryAssoc(const char* ifname, XDevWifiAssoc* out)
     char ssid[XDEVWIFI_SSID_MAX];
 
     if (!out) return;
-    memset(out, 0, sizeof(*out));
+    XMemset(out, 0, sizeof(*out));
     out->signal = -1;
     if (!ifname || !ifname[0]) return;
 
     fd = xdevwifi_wextSocket();
     if (fd < 0) return;
 
-    memset(ssid, 0, sizeof(ssid));
-    memset(&wr, 0, sizeof(wr));
+    XMemset(ssid, 0, sizeof(ssid));
+    XMemset(&wr, 0, sizeof(wr));
     xdevwifi_copyText(wr.ifr_name, IFNAMSIZ, ifname);
     wr.u.essid.pointer = ssid;
     wr.u.essid.length = sizeof(ssid) - 1;
@@ -318,7 +318,7 @@ static void xdevwifi_wextQueryAssoc(const char* ifname, XDevWifiAssoc* out)
     }
 
     if (out->associated) {
-        memset(&wr, 0, sizeof(wr));
+        XMemset(&wr, 0, sizeof(wr));
         xdevwifi_copyText(wr.ifr_name, IFNAMSIZ, ifname);
         if (ioctl(fd, SIOCGIWAP, &wr) == 0) {
             const unsigned char* mac =
@@ -335,8 +335,8 @@ static void xdevwifi_wextQueryAssoc(const char* ifname, XDevWifiAssoc* out)
      * SIOCGIWQUAL 不是合法的 ioctl 命令号（扫描事件里对应的是 IWEVQUAL）。 */
     {
         struct iw_statistics stats;
-        memset(&wr, 0, sizeof(wr));
-        memset(&stats, 0, sizeof(stats));
+        XMemset(&wr, 0, sizeof(wr));
+        XMemset(&stats, 0, sizeof(stats));
         xdevwifi_copyText(wr.ifr_name, IFNAMSIZ, ifname);
         wr.u.data.pointer = &stats;
         wr.u.data.length = sizeof(stats);
@@ -356,7 +356,7 @@ static void xdevwifi_wextQueryAssoc(const char* ifname, XDevWifiAssoc* out)
         }
     }
 
-    memset(&wr, 0, sizeof(wr));
+    XMemset(&wr, 0, sizeof(wr));
     xdevwifi_copyText(wr.ifr_name, IFNAMSIZ, ifname);
     if (ioctl(fd, SIOCGIWFREQ, &wr) == 0) {
         const struct iw_freq* f = &wr.u.freq;
@@ -383,7 +383,7 @@ static bool xdevwifi_wextStartScan(const char* ifname)
 
     fd = xdevwifi_wextSocket();
     if (fd < 0) return false;
-    memset(&wr, 0, sizeof(wr));
+    XMemset(&wr, 0, sizeof(wr));
     xdevwifi_copyText(wr.ifr_name, IFNAMSIZ, ifname);
     rc = ioctl(fd, SIOCSIWSCAN, &wr);
     close(fd);
@@ -416,7 +416,7 @@ static int xdevwifi_wextTakeScan(const char* ifname, XVector** out)
     for (;;) {
         struct iwreq wr;
         int rc;
-        memset(&wr, 0, sizeof(wr));
+        XMemset(&wr, 0, sizeof(wr));
         xdevwifi_copyText(wr.ifr_name, IFNAMSIZ, ifname);
         wr.u.data.pointer = buffer;
         wr.u.data.length = (__u16)(capacity > 0xFFFF ? 0xFFFF : capacity);
@@ -476,7 +476,7 @@ static bool xdevwifi_wextConnect(const char* ifname, const char* ssid,
     if (security == XDeviceWiFi_SecurityWep) {
         char key[128];
         const char* keyValue = passphrase;
-        memset(&wr, 0, sizeof(wr));
+        XMemset(&wr, 0, sizeof(wr));
         xdevwifi_copyText(wr.ifr_name, IFNAMSIZ, ifname);
         /* WEP 密钥：十六进制直接给，否则按 ASCII 加 "s:" 前缀。 */
         if (!(strlen(keyValue) == 10 || strlen(keyValue) == 26)) {
@@ -490,7 +490,7 @@ static bool xdevwifi_wextConnect(const char* ifname, const char* ssid,
     }
 
     if (ok) {
-        memset(&wr, 0, sizeof(wr));
+        XMemset(&wr, 0, sizeof(wr));
         xdevwifi_copyText(wr.ifr_name, IFNAMSIZ, ifname);
         wr.u.essid.pointer = (void*)ssid;
         wr.u.essid.length = (__u16)strlen(ssid);
@@ -510,7 +510,7 @@ static bool xdevwifi_wextDisconnect(const char* ifname)
 
     fd = xdevwifi_wextSocket();
     if (fd < 0) return false;
-    memset(&wr, 0, sizeof(wr));
+    XMemset(&wr, 0, sizeof(wr));
     xdevwifi_copyText(wr.ifr_name, IFNAMSIZ, ifname);
     wr.u.essid.pointer = empty;
     wr.u.essid.length = 0;
@@ -545,7 +545,7 @@ static void xdevwifi_wextQueryAssoc(const char* ifname, XDevWifiAssoc* out)
 {
     (void)ifname;
     if (!out) return;
-    memset(out, 0, sizeof(*out));
+    XMemset(out, 0, sizeof(*out));
     out->signal = -1;
 }
 
@@ -631,7 +631,7 @@ static bool xdevwifi_runCapture(const char* const argv[], char* out,
         bool atEof = false;
         while ((n = read(fds[0], chunk, sizeof(chunk))) > 0) {
             if (used + (size_t)n < cap) {
-                memcpy(out + used, chunk, (size_t)n);
+                XMemcpy(out + used, chunk, (size_t)n);
                 used += (size_t)n;
                 out[used] = '\0';
             }
@@ -756,7 +756,7 @@ static bool xdevwifi_nmQueryConnection(const char* ifname,
             if (lineLen > 0) {
                 char* fields[6];
                 size_t copy = lineLen < sizeof(row) - 1 ? lineLen : sizeof(row) - 1;
-                memcpy(row, line, copy);
+                XMemcpy(row, line, copy);
                 row[copy] = '\0';
                 /* IN-USE 列为 "*" 即当前连接。 */
                 if (XDevWifiPosix_SplitTerse(row, fields, 6) == 6 &&
@@ -1156,7 +1156,7 @@ static bool xdevwifi_wpaCommand(XDevWifiSlot* slot, const char* cmd,
     fd = socket(AF_UNIX, SOCK_DGRAM, 0);
     if (fd < 0) return false;
 
-    memset(&local, 0, sizeof(local));
+    XMemset(&local, 0, sizeof(local));
     local.sun_family = AF_UNIX;
     snprintf(local.sun_path, sizeof(local.sun_path),
              "/tmp/xdevwifi-ctrl-%ld-%u", (long)getpid(), ++s_ctrlSeq);
@@ -1166,7 +1166,7 @@ static bool xdevwifi_wpaCommand(XDevWifiSlot* slot, const char* cmd,
         return false;
     }
 
-    memset(&address, 0, sizeof(address));
+    XMemset(&address, 0, sizeof(address));
     address.sun_family = AF_UNIX;
     xdevwifi_copyText(address.sun_path, sizeof(address.sun_path), slot->wpaPath);
     if (connect(fd, (struct sockaddr*)&address, sizeof(address)) != 0)
@@ -1292,7 +1292,7 @@ static bool xdevwifi_wpaForget(XDevWifiSlot* slot, const char* ssid)
             char row[512];
             size_t copy = lineLen < sizeof(row) - 1 ? lineLen : sizeof(row) - 1;
             char* firstTab;
-            memcpy(row, line, copy);
+            XMemcpy(row, line, copy);
             row[copy] = '\0';
             firstTab = strchr(row, '\t');
             if (firstTab) {
@@ -1380,7 +1380,7 @@ static void xdevwifi_slotRelease(XDevWifiSlot* slot)
         while (waitpid(slot->nmChild, &status, 0) < 0 && errno == EINTR) { }
         slot->nmChild = -1;
     }
-    memset(slot, 0, sizeof(*slot));
+    XMemset(slot, 0, sizeof(*slot));
     slot->nmChild = -1;
 }
 
@@ -1398,7 +1398,7 @@ static int xdevwifi_refreshSlots(void)
     int count = 0;
     int i;
 
-    memset(seen, 0, sizeof(seen));
+    XMemset(seen, 0, sizeof(seen));
     dir = opendir("/sys/class/net");
     if (!dir) return 0;
     while ((entry = readdir(dir)) != NULL) {
@@ -1416,7 +1416,7 @@ static int xdevwifi_refreshSlots(void)
                 if (!s_slots[i].used) break;
             }
             if (i == XDEVICE_WIFI_MAX_ADAPTERS) continue; /* 槽位耗尽。 */
-            memset(&s_slots[i], 0, sizeof(s_slots[i]));
+            XMemset(&s_slots[i], 0, sizeof(s_slots[i]));
             s_slots[i].nmChild = -1;
             xdevwifi_copyText(s_slots[i].ifname, sizeof(s_slots[i].ifname),
                               entry->d_name);
@@ -1515,7 +1515,7 @@ bool XDeviceWiFi_platformOpen(void)
         bool backendReady = false;
         int i;
 
-        memset(s_slots, 0, sizeof(s_slots));
+        XMemset(s_slots, 0, sizeof(s_slots));
         for (i = 0; i < XDEVICE_WIFI_MAX_ADAPTERS; ++i)
             s_slots[i].nmChild = -1;
         xdevwifi_nmReprobe();
@@ -1808,7 +1808,7 @@ XDeviceWiFiConnectState XDeviceWiFi_platformConnectState(const char* adapterId)
          * 兼容层，SIOCGIWESSID 读不到关联态）。 */
         if (backend == XDevWifi_BackendNm) {
             XDeviceWiFiConnectionInfo info;
-            memset(&info, 0, sizeof(info));
+            XMemset(&info, 0, sizeof(info));
             if (xdevwifi_nmQueryConnection(slot->ifname, &info)) {
                 XDeviceWiFi_freeConnectionInfo(&info);
             } else {
@@ -1854,7 +1854,7 @@ XDeviceWiFiConnectState XDeviceWiFi_platformConnectState(const char* adapterId)
      * 成功（桌面 cfg80211 驱动未必有 WEXT 兼容层，关联态读不到）。 */
     if (backend == XDevWifi_BackendNm) {
         XDeviceWiFiConnectionInfo info;
-        memset(&info, 0, sizeof(info));
+        XMemset(&info, 0, sizeof(info));
         if (xdevwifi_nmQueryConnection(slot->ifname, &info)) {
             bool matched = (!slot->connectSsid[0] || !info.ssid ||
                              strcmp(XString_toUtf8(info.ssid),
@@ -1870,7 +1870,7 @@ XDeviceWiFiConnectState XDeviceWiFi_platformConnectState(const char* adapterId)
     if (xdevwifi_nowMs() - slot->connectStartMs >= XDEVWIFI_CONNECT_TIMEOUT_MS) {
         if (backend == XDevWifi_BackendNm) {
             XDeviceWiFiConnectionInfo info;
-            memset(&info, 0, sizeof(info));
+            XMemset(&info, 0, sizeof(info));
             if (xdevwifi_nmQueryConnection(slot->ifname, &info)) {
                 bool matched = (!slot->connectSsid[0] || !info.ssid ||
                                  strcmp(XString_toUtf8(info.ssid),
@@ -1905,7 +1905,7 @@ bool XDeviceWiFi_platformQueryConnection(const char* adapterId,
     XDevWifiBackend backend;
 
     if (!slot || !outInfo) return false;
-    memset(outInfo, 0, sizeof(*outInfo));
+    XMemset(outInfo, 0, sizeof(*outInfo));
     outInfo->signalStrength = -1;
     outInfo->security = XDeviceWiFi_SecurityUnknown;
     outInfo->state = XDeviceWiFi_ConnectIdle;

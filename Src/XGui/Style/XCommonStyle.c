@@ -6033,6 +6033,13 @@ static XIcon* xcs_standardIcon(XStyle* self, int sp,
         return xcsi_build(xcsi_p_arrowLeft);
     case XStyleSP_ArrowRight:
     case XStyleSP_ArrowForward:
+    /* SP_CommandLink→右向箭头（QCommonStyle::standardIcon 同组口径：
+     * qcommonstyle.cpp:5976-5980 case SP_CommandLink: 与 SP_ArrowForward
+     * 一并回落 SP_ArrowRight（rtl 时 SP_ArrowLeft；本库 Arrow 族均未做
+     * rtl 分支，同既有口径取右向）。QCommandLinkButton 构造/StyleChange
+     * 即经 standardIcon(SP_CommandLink) 取本图标（qcommandlinkbutton.cpp:
+     * 192,282）。 */
+    case XStyleSP_CommandLink:
         return xcsi_build(xcsi_p_arrowRight);
     case XStyleSP_MediaPlay:
         return xcsi_build(xcsi_p_mediaPlay);

@@ -5,6 +5,7 @@
  *             零遍历、无链路指针；换算函数只做算术，不产生任何 I/O。
  */
 #include "XIoAnalogPoint.h"
+#include "XMemory.h"
 
 #if XINDUSTRY_ON && XINDUSTRY_CHANNEL_ON
 
@@ -30,7 +31,7 @@ void XIoAnalogPoint_init(XIoAnalogPoint* point)
     /* 先按基类初始化（清零基类段 + 基类虚表 + 默认类型），再换成本类虚表
      * 并清掉派生段：与基类 init 的「尾段清零」同一配方，锚定派生成员区域。 */
     XIoPoint_init(&point->m_base);
-    memset((char*)point + sizeof(XIoPoint), 0, sizeof(XIoAnalogPoint) - sizeof(XIoPoint));
+    XMemset((char*)point + sizeof(XIoPoint), 0, sizeof(XIoAnalogPoint) - sizeof(XIoPoint));
     XClassGetVtable(point) = XIoAnalogPoint_class_init();
 }
 

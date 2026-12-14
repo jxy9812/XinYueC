@@ -148,7 +148,7 @@ static bool csvWriteGrid(const HsfExportGrid* grid, const char* path)
 
     target = XString_create_utf8(path);
     if (!target) return false;
-    memset(&opts, 0, sizeof(opts));
+    XMemset(&opts, 0, sizeof(opts));
     opts.m_openMode = XIODevice_WriteOnly | XIODevice_Truncate;
     opts.m_target = target;
     fd = XDevice_open(XDeviceType_File, &opts, &err);
@@ -358,7 +358,7 @@ bool HsfExportWriter_open(HsfExportWriter* w, HsfExportFormat format,
     const char* sheet;
     if (!w || !pathPrefix || !pathPrefix[0] || colCount <= 0) return false;
     if (w->m_open) return false;   /* 未 finish/abort 不得重复 open */
-    memset(w, 0, sizeof(*w));
+    XMemset(w, 0, sizeof(*w));
     w->m_format = format;
     w->m_colCount = colCount;
     w->m_fd = XFD_INVALID;
@@ -400,7 +400,7 @@ bool HsfExportWriter_open(HsfExportWriter* w, HsfExportFormat format,
             w->m_row = NULL;
             return false;
         }
-        memset(&opts, 0, sizeof(opts));
+        XMemset(&opts, 0, sizeof(opts));
         opts.m_openMode = XIODevice_WriteOnly | XIODevice_Truncate;
         opts.m_target = target;
         w->m_fd = XDevice_open(XDeviceType_File, &opts, &err);

@@ -118,7 +118,7 @@ static void xtf_propCopyCb(void* data, const void* sData)
     d->key = s->key;
     /* 新槽可能是未初始化字节：先清零（虚表 NULL）再深拷贝——
      * VXVariant_copy 的「目标虚表空」分支据此走 init+深拷贝。 */
-    memset(&d->value, 0, sizeof(XVariant));
+    XMemset(&d->value, 0, sizeof(XVariant));
     XClassCopy(&d->value, &s->value);
 }
 
@@ -129,10 +129,10 @@ static void xtf_propMoveCb(void* data, const void* sData)
     if (!data || !sData || data == sData) return;
     d = (XTextFormatProperty*)data;
     s = (XTextFormatProperty*)sData;
-    memset(&d->value, 0, sizeof(XVariant));
+    XMemset(&d->value, 0, sizeof(XVariant));
     d->key = s->key;
     d->value = s->value;                     /* 结构浅转：载荷所有权随之转移 */
-    memset(&s->value, 0, sizeof(XVariant));  /* 源置空：不再持所有权 */
+    XMemset(&s->value, 0, sizeof(XVariant));  /* 源置空：不再持所有权 */
 }
 
 static void xtf_propDeinitCb(void* data)
@@ -155,7 +155,7 @@ static void xtf_propDeinitCb(void* data)
 static void xtf_makeScalar(XVariant* v, int type, const void* data,
                            size_t size)
 {
-    memset(v, 0, sizeof(*v));
+    XMemset(v, 0, sizeof(*v));
     XVariant_init(v, (void*)data, size, type);
 }
 
@@ -170,7 +170,7 @@ static void xtf_storeString(XVariant* slotVar, const char* utf8)
      * 语义），不留诊断噪声。 */
     if (XClassGetVtable((XClass*)slotVar) != NULL)
         XClassDeinit((XClass*)slotVar); /* 幂等清旧载荷（含 String 内嵌 XString 深释放） */
-    memset(slotVar, 0, sizeof(*slotVar));
+    XMemset(slotVar, 0, sizeof(*slotVar));
     /* 手动构造的载体补类虚表：后续作为 XClassCopy 的 src / XClassDeinit
      * 的目标都必须经虚表分发（XVariant.c:96 同款手法） */
     XClassGetVtable(slotVar) = XVariant_class_init();
@@ -182,7 +182,7 @@ static void xtf_storeString(XVariant* slotVar, const char* utf8)
         slotVar->m_dataSize = 0;
         return;
     }
-    memset(slotVar->m_data, 0, sizeof(XString));
+    XMemset(slotVar->m_data, 0, sizeof(XString));
     s = (XString*)slotVar->m_data;
     XString_init(s);
     if (utf8 && utf8[0]) XString_assign_utf8(s, utf8);
@@ -209,7 +209,7 @@ void XTextFormat_init(XTextFormat* self, int type)
     if (xtf_propsValid(self))
         XTextFormat_deinit(self);   /* 重复 init：先释放旧属性表（防泄漏契约） */
     else
-        memset(self, 0, sizeof(*self)); /* 未清零栈实例防呆（对齐 XVariant_init） */
+        XMemset(self, 0, sizeof(*self)); /* 未清零栈实例防呆（对齐 XVariant_init） */
     self->m_type = type;
     xtf_initProps(self);
 }
@@ -223,7 +223,7 @@ void XTextFormat_deinit(XTextFormat* self)
         /* 无效对象（未初始化/垃圾 m_type）：属性表可能正是野指针，
          * **不碰**（deinit 野表必崩）；只清壳并落 Invalid 类型——否则
          * memset 后 type=0 会让 XTextFormat_isValid 误报 true。 */
-        memset(self, 0, sizeof(*self));
+        XMemset(self, 0, sizeof(*self));
         self->m_type = XTextFormatType_InvalidFormat;
         return;
     }
@@ -237,7 +237,7 @@ void XTextFormat_deinit(XTextFormat* self)
     }
     XContainer_clear_base((XContainer*)&self->m_props); /* 元素回调逐条析构 + 清计数（幂等） */
     XClassDelete(&self->m_props);       /* 内嵌成员：仅反初始化，不 free 成员 */
-    memset(self, 0, sizeof(*self));
+    XMemset(self, 0, sizeof(*self));
     self->m_type = XTextFormatType_InvalidFormat; /* 复位空壳 = 无效格式 */
 }
 
@@ -266,7 +266,7 @@ void XTextFormat_move(XTextFormat* dst, XTextFormat* src)
     xtf_initProps(dst); /* 目标恒为可用的空格式（与 copy 同口径） */
     if (!xtf_propsValid(src)) {
         /* 无效源：不清野属性表，只把壳复位为 Invalid（可复用空格式）。 */
-        memset(src, 0, sizeof(*src));
+        XMemset(src, 0, sizeof(*src));
         src->m_type = XTextFormatType_InvalidFormat;
         return;
     }
@@ -281,7 +281,7 @@ void XTextFormat_move(XTextFormat* dst, XTextFormat* src)
 XTextFormat XTextFormat_make(int type)
 {
     XTextFormat f;
-    memset(&f, 0, sizeof(f));
+    XMemset(&f, 0, sizeof(f));
     XTextFormat_init(&f, type);
     return f;
 }
@@ -372,10 +372,10 @@ void XTextFormat_setProperty_value(XTextFormat* self, int propertyId,
         return;
     }
     /* 新键追加：临时条目 push（容器回调深拷贝进新槽），临时载荷即收。 */
-    memset(&tmp, 0, sizeof(tmp));
+    XMemset(&tmp, 0, sizeof(tmp));
     tmp.key = propertyId;
     if (value) {
-        memset(&tmp.value, 0, sizeof(tmp.value));
+        XMemset(&tmp.value, 0, sizeof(tmp.value));
         XClassCopy(&tmp.value, (const XClass*)value);
     } else {
         xtf_makeScalar(&tmp.value, XVariantType_NULL, NULL, 0);
@@ -423,7 +423,7 @@ void XTextFormat_setProperty_string(XTextFormat* self, int propertyId,
     }
     {
         XVariant v;
-        memset(&v, 0, sizeof(v));
+        XMemset(&v, 0, sizeof(v));
         xtf_storeString(&v, utf8);
         /* 手动构造的载体补类虚表（XClassCopy 按 src 虚表分发——与
          * XVariant.c:96 对 init 后对象设虚表同款手法） */
@@ -997,7 +997,7 @@ void XTextListFormat_init(XTextListFormat* self)
 XTextListFormat XTextListFormat_make(void)
 {
     XTextListFormat f;
-    memset(&f, 0, sizeof(f));
+    XMemset(&f, 0, sizeof(f));
     XTextListFormat_init(&f);
     return f;
 }
@@ -1077,7 +1077,7 @@ void XTextImageFormat_init(XTextImageFormat* self)
 XTextImageFormat XTextImageFormat_make(void)
 {
     XTextImageFormat f;
-    memset(&f, 0, sizeof(f));
+    XMemset(&f, 0, sizeof(f));
     XTextImageFormat_init(&f);
     return f;
 }

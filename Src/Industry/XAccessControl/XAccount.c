@@ -6,6 +6,7 @@
  *             （失败计数/缺省口令标记）与事件信号。见头文件设计约束。
  */
 #include "XAccount.h"
+#include "XMemory.h"
 
 #if XINDUSTRY_ON && XACCOUNT_ON
 
@@ -26,7 +27,7 @@ static bool accountCopyName(char* dst, size_t cap, const char* src)
     if (!src) { dst[0] = '\0'; return false; }
     n = strlen(src);
     if (n == 0 || n >= cap) { dst[0] = '\0'; return false; }
-    memcpy(dst, src, n + 1);
+    XMemcpy(dst, src, n + 1);
     return true;
 }
 
@@ -134,7 +135,7 @@ XVtable* XAccountManager_class_init(void)
 void XAccountManager_init(XAccountManager* obj)
 {
     if (!obj) return;
-    memset(obj, 0, sizeof(*obj));
+    XMemset(obj, 0, sizeof(*obj));
     XObject_init((XObject*)obj);
     XClassGetVtable(obj) = XAccountManager_class_init();
     XLinkUserStore_init(&obj->m_store);
@@ -172,8 +173,8 @@ bool XAccountManager_load(XAccountManager* mgr)
     if (!XLinkUserStore_load(&mgr->m_store, mgr->m_path, &exists))
         return false;
     /* 运行期表复位（见头文件 load 说明）。 */
-    memset(mgr->m_failTrack, 0, sizeof(mgr->m_failTrack));
-    memset(mgr->m_defaultPass, 0, sizeof(mgr->m_defaultPass));
+    XMemset(mgr->m_failTrack, 0, sizeof(mgr->m_failTrack));
+    XMemset(mgr->m_defaultPass, 0, sizeof(mgr->m_defaultPass));
     return true;
 }
 
@@ -497,7 +498,7 @@ void XAccountManager_snapshot(const XAccountManager* mgr, const char* name,
 {
     const XLinkUserRecord* r;
     if (!out) return;
-    memset(out, 0, sizeof(*out));
+    XMemset(out, 0, sizeof(*out));
     if (!mgr || !name) return;
     r = XLinkUserStore_find(&mgr->m_store, name);
     if (!r) return;

@@ -33,7 +33,7 @@
 static XFd xcs_open_file(const XString* path, int mode, int* error)
 {
     XDeviceOpenOptions options;
-    memset(&options, 0, sizeof(options));
+    XMemset(&options, 0, sizeof(options));
     options.m_openMode = mode;
     options.m_target = path;
     return XDevice_open(XDeviceType_File, &options, error);
@@ -252,9 +252,9 @@ static void xcs_record_history(XConsoleShell* self, const char* line, size_t len
         previous = (self->m_historyNext + XCONSOLE_SHELL_HISTORY_CAPACITY - 1u) %
                    XCONSOLE_SHELL_HISTORY_CAPACITY;
         if (strlen(self->m_history[previous]) == length &&
-            memcmp(self->m_history[previous], line, length) == 0) return;
+            XMemcmp(self->m_history[previous], line, length) == 0) return;
     }
-    memcpy(self->m_history[self->m_historyNext], line, length);
+    XMemcpy(self->m_history[self->m_historyNext], line, length);
     self->m_history[self->m_historyNext][length] = '\0';
     self->m_historyNext = (self->m_historyNext + 1u) % XCONSOLE_SHELL_HISTORY_CAPACITY;
     if (self->m_historyCount < XCONSOLE_SHELL_HISTORY_CAPACITY) ++self->m_historyCount;
@@ -610,9 +610,9 @@ static bool xcs_complete_apply(XConsoleShell* self, size_t start, size_t end,
     tail = self->m_lineLength - end;
     newLength = self->m_lineLength - (end - start) + textLength;
     if (newLength >= sizeof(self->m_lineBuffer)) return false;
-    memmove(self->m_lineBuffer + start + textLength,
+    XMemmove(self->m_lineBuffer + start + textLength,
             self->m_lineBuffer + end, tail + 1u);
-    memcpy(self->m_lineBuffer + start, text, textLength);
+    XMemcpy(self->m_lineBuffer + start, text, textLength);
     self->m_lineLength = newLength;
     self->m_lineBuffer[newLength] = '\0';
 #if XCONSOLE_SHELL_LINE_EDITOR_ON
@@ -691,7 +691,7 @@ static void xcs_complete_finish(XConsoleShell* self,
         char completed[XCONSOLE_SHELL_LINE_BUFFER_SIZE];
         size_t len = candidates[0] ? strlen(candidates[0]) : 0;
         if (len + 1u < sizeof(completed)) {
-            memcpy(completed, candidates[0], len);
+            XMemcpy(completed, candidates[0], len);
             completed[len] = ' ';
             completed[len + 1u] = '\0';
             if (xcs_complete_apply(self, current->start, current->end,
@@ -813,7 +813,7 @@ static void xcs_complete_option(XConsoleShell* self,
             if (prefixLength <= len && strncmp(start, prefix, prefixLength) == 0) {
                 size_t j;
                 bool dup = false;
-                memcpy(candidate, start, len);
+                XMemcpy(candidate, start, len);
                 candidate[len] = '\0';
                 for (j = 0; j < candidateCount; ++j) {
                     if (strcmp(candidates[j], candidate) == 0) { dup = true; break; }
@@ -943,7 +943,7 @@ static void xcs_complete_path(XConsoleShell* self, const char* line,
     if (dirAsWrittenLength) {
         char dirText[XCONSOLE_SHELL_LINE_BUFFER_SIZE];
         if (dirAsWrittenLength >= sizeof(dirText)) goto cleanup;
-        memcpy(dirText, dirAsWritten, dirAsWrittenLength);
+        XMemcpy(dirText, dirAsWritten, dirAsWrittenLength);
         dirText[dirAsWrittenLength] = '\0';
         if (dirAsWritten[0] == '/' || (dirAsWritten[0] && dirAsWritten[1] == ':')) {
             if (!XString_assign_utf8(dirPath, dirText)) goto cleanup;
@@ -956,7 +956,7 @@ static void xcs_complete_path(XConsoleShell* self, const char* line,
     }
     entryName = XString_create();
     if (!entryName) goto cleanup;
-    memset(&entry, 0, sizeof(entry));
+    XMemset(&entry, 0, sizeof(entry));
     entry.name = entryName;
     iterator = XDeviceDir_openPath(dirPath, NULL);
     if (iterator == XFD_INVALID) goto cleanup;
@@ -972,12 +972,12 @@ static void xcs_complete_path(XConsoleShell* self, const char* line,
         if (!haveMatched) {
             haveMatched = true;
             if (nameLen + 1u > sizeof(uniqueNameStorage)) continue;
-            memcpy(uniqueNameStorage, name, nameLen + 1u);
+            XMemcpy(uniqueNameStorage, name, nameLen + 1u);
             uniqueName = uniqueNameStorage;
             uniqueNameLength = nameLen;
             uniqueIsDir = entry.isDir != 0;
             commonLength = nameLen;
-            memcpy(common, name, nameLen);
+            XMemcpy(common, name, nameLen);
             common[nameLen] = '\0';
         } else {
             size_t j = 0;
@@ -996,12 +996,12 @@ static void xcs_complete_path(XConsoleShell* self, const char* line,
         size_t len = dirAsWrittenLength + uniqueNameLength;
         size_t outLen = 0;
         if (len + 1u < sizeof(raw)) {
-            if (dirAsWrittenLength) memcpy(raw, dirAsWritten, dirAsWrittenLength);
-            memcpy(raw + dirAsWrittenLength, uniqueName, uniqueNameLength);
+            if (dirAsWrittenLength) XMemcpy(raw, dirAsWritten, dirAsWrittenLength);
+            XMemcpy(raw + dirAsWrittenLength, uniqueName, uniqueNameLength);
             if (quote) {
                 if (outLen < sizeof(completed)) completed[outLen++] = quote;
                 if (len <= sizeof(completed) - outLen) {
-                    memcpy(completed + outLen, raw, len);
+                    XMemcpy(completed + outLen, raw, len);
                     outLen += len;
                 } else {
                     outLen = 0;
@@ -1032,12 +1032,12 @@ static void xcs_complete_path(XConsoleShell* self, const char* line,
         size_t len = dirAsWrittenLength + commonLength;
         size_t outLen = 0;
         if (len < sizeof(raw)) {
-            if (dirAsWrittenLength) memcpy(raw, dirAsWritten, dirAsWrittenLength);
-            memcpy(raw + dirAsWrittenLength, common, commonLength);
+            if (dirAsWrittenLength) XMemcpy(raw, dirAsWritten, dirAsWrittenLength);
+            XMemcpy(raw + dirAsWrittenLength, common, commonLength);
             if (quote) {
                 if (outLen < sizeof(completed)) completed[outLen++] = quote;
                 if (len <= sizeof(completed) - outLen) {
-                    memcpy(completed + outLen, raw, len);
+                    XMemcpy(completed + outLen, raw, len);
                     outLen += len;
                 } else {
                     outLen = 0;
@@ -1077,14 +1077,14 @@ static void xcs_complete_path(XConsoleShell* self, const char* line,
                     combinedLen = dirAsWrittenLength + nameLen;
                     if (combinedLen + 1u < sizeof(combined)) {
                         if (dirAsWrittenLength)
-                            memcpy(combined, dirAsWritten, dirAsWrittenLength);
-                        memcpy(combined + dirAsWrittenLength, name, nameLen);
+                            XMemcpy(combined, dirAsWritten, dirAsWrittenLength);
+                        XMemcpy(combined + dirAsWrittenLength, name, nameLen);
                         if (quote) {
                             /* 引号内列出：保留引号，空格不转义，目录尾加 `/`。 */
                             outLen = 0;
                             if (outLen < sizeof(encoded)) encoded[outLen++] = quote;
                             if (combinedLen <= sizeof(encoded) - outLen) {
-                                memcpy(encoded + outLen, combined, combinedLen);
+                                XMemcpy(encoded + outLen, combined, combinedLen);
                                 outLen += combinedLen;
                             } else {
                                 outLen = 0;
@@ -1390,7 +1390,7 @@ XVtable* XConsoleShell_class_init(void)
 static void xcs_copy_io(XConsoleShellIo* target, const XConsoleShellIo* source)
 {
     if (!target) return;
-    memset(target, 0, sizeof(*target));
+    XMemset(target, 0, sizeof(*target));
 #if XCONSOLE_SHELL_TRANSPORT_CALLBACK_ON || XCONSOLE_SHELL_XIODEVICE_BACKEND_ON
     if (source) *target = *source;
 #else
@@ -1530,7 +1530,7 @@ static bool xcs_unregister_static_commands(XConsoleShell* self,
     for (i = 0; i < count; ++i) {
         for (j = 0; j < self->m_commandCount; ++j) {
             if (self->m_commands[j] == &commands[i]) {
-                memmove(&self->m_commands[j], &self->m_commands[j + 1],
+                XMemmove(&self->m_commands[j], &self->m_commands[j + 1],
                         (self->m_commandCount - j - 1u) *
                             sizeof(self->m_commands[0]));
                 --self->m_commandCount;
@@ -1547,17 +1547,17 @@ void XConsoleShell_init(XConsoleShell* self, const XConsoleShellIo* io)
     if (!self) return;
     XObject_init(&self->base);
     XClassGetVtable(self) = XConsoleShell_class_init();
-    memset(self->m_commands, 0, sizeof(self->m_commands));
+    XMemset(self->m_commands, 0, sizeof(self->m_commands));
     xcs_copy_io(&self->m_io, io);
     self->m_commandCount = 0;
 #if XCONSOLE_SHELL_DYNAMIC_REGISTER_ON
-    memset(self->m_dynamicCommands, 0, sizeof(self->m_dynamicCommands));
+    XMemset(self->m_dynamicCommands, 0, sizeof(self->m_dynamicCommands));
     self->m_dynamicCommandCount = 0;
     self->m_retiredDynamicCommands = NULL;
     self->m_commandExecutionDepth = 0;
 #endif
 #if XCONSOLE_SHELL_PROCESS_ASYNC_ON
-    memset(self->m_asyncProcesses, 0, sizeof(self->m_asyncProcesses));
+    XMemset(self->m_asyncProcesses, 0, sizeof(self->m_asyncProcesses));
 #endif
 #if XCONSOLE_SHELL_MULTI_SESSION_ON
     /* 附加会话槽必须**清零**而非释放：init 的契约是「self 指向尚未初始化的
@@ -1568,11 +1568,11 @@ void XConsoleShell_init(XConsoleShell* self, const XConsoleShellIo* io)
      * init 已初始化对象」成立，与契约冲突。
      * 附加会话的生命周期由 openSession（懒分配）/ closeSession 与
      * deinit（VXConsoleShell_deinit）成对负责，init 不参与。 */
-    memset(self->m_sessions, 0, sizeof(self->m_sessions));
+    XMemset(self->m_sessions, 0, sizeof(self->m_sessions));
     self->m_sessionCount = 1;
     self->m_nextSessionId = 2;
 #endif
-    memset(&self->m_session, 0, sizeof(self->m_session));
+    XMemset(&self->m_session, 0, sizeof(self->m_session));
     self->m_session.id = 1;
     self->m_session.permissionMask = UINT32_MAX;
     self->m_session.authenticated = XCONSOLE_SHELL_AUTH_ON ? false : true;
@@ -1611,7 +1611,7 @@ void XConsoleShell_init(XConsoleShell* self, const XConsoleShellIo* io)
     self->m_discardLine = false;
     self->m_lastByteCR = false;
 #if XCONSOLE_SHELL_HISTORY_ON
-    memset(self->m_history, 0, sizeof(self->m_history));
+    XMemset(self->m_history, 0, sizeof(self->m_history));
     self->m_historyCount = 0;
     self->m_historyNext = 0;
     self->m_historyCursor = 0;
@@ -1651,7 +1651,7 @@ void XConsoleShell_init(XConsoleShell* self, const XConsoleShellIo* io)
     self->m_asyncInputEventDriven = false;
 #endif
 #if XCONSOLE_SHELL_NETWORK_ON && XCONSOLE_SHELL_NET_PING_ON
-    memset(&self->m_ping, 0, sizeof(self->m_ping));
+    XMemset(&self->m_ping, 0, sizeof(self->m_ping));
     self->m_pingTimer = XTIMER_INVALID_ID;
 #endif
 #if XCONSOLE_SHELL_HELP_ON
@@ -1724,42 +1724,42 @@ void XConsoleShell_init(XConsoleShell* self, const XConsoleShellIo* io)
     registered = xcs_register_static_commands(self, &XConsoleShellTasks_command, 1) && registered;
 #endif
 #if XCONSOLE_SHELL_GPIO_ON
-    memset(self->m_gpioSlots, 0, sizeof(self->m_gpioSlots));
+    XMemset(self->m_gpioSlots, 0, sizeof(self->m_gpioSlots));
     self->m_gpioAuthorize = NULL;
     self->m_gpioAuthorizeUserData = NULL;
     registered = xcs_register_static_commands(
         self, &XConsoleShellGpio_command, 1) && registered;
 #endif
 #if XCONSOLE_SHELL_ADC_ON
-    memset(self->m_adcSlots, 0, sizeof(self->m_adcSlots));
+    XMemset(self->m_adcSlots, 0, sizeof(self->m_adcSlots));
     self->m_adcAuthorize = NULL;
     self->m_adcAuthorizeUserData = NULL;
     registered = xcs_register_static_commands(
         self, &XConsoleShellAdc_command, 1) && registered;
 #endif
 #if XCONSOLE_SHELL_PWM_ON
-    memset(self->m_pwmSlots, 0, sizeof(self->m_pwmSlots));
+    XMemset(self->m_pwmSlots, 0, sizeof(self->m_pwmSlots));
     self->m_pwmAuthorize = NULL;
     self->m_pwmAuthorizeUserData = NULL;
     registered = xcs_register_static_commands(
         self, &XConsoleShellPwm_command, 1) && registered;
 #endif
 #if XCONSOLE_SHELL_I2C_ON
-    memset(self->m_i2cSlots, 0, sizeof(self->m_i2cSlots));
+    XMemset(self->m_i2cSlots, 0, sizeof(self->m_i2cSlots));
     self->m_i2cAuthorize = NULL;
     self->m_i2cAuthorizeUserData = NULL;
     registered = xcs_register_static_commands(
         self, &XConsoleShellI2c_command, 1) && registered;
 #endif
 #if XCONSOLE_SHELL_SPI_ON
-    memset(self->m_spiSlots, 0, sizeof(self->m_spiSlots));
+    XMemset(self->m_spiSlots, 0, sizeof(self->m_spiSlots));
     self->m_spiAuthorize = NULL;
     self->m_spiAuthorizeUserData = NULL;
     registered = xcs_register_static_commands(
         self, &XConsoleShellSpi_command, 1) && registered;
 #endif
 #if XCONSOLE_SHELL_CAN_ON
-    memset(self->m_canSlots, 0, sizeof(self->m_canSlots));
+    XMemset(self->m_canSlots, 0, sizeof(self->m_canSlots));
     self->m_canAuthorize = NULL;
     self->m_canAuthorizeUserData = NULL;
     registered = xcs_register_static_commands(
@@ -1776,7 +1776,7 @@ void XConsoleShell_init(XConsoleShell* self, const XConsoleShellIo* io)
 #endif
     if (!registered) {
         /* 内置命令表初始化失败时不暴露半成品命令集合。 */
-        memset(self->m_commands, 0, sizeof(self->m_commands));
+        XMemset(self->m_commands, 0, sizeof(self->m_commands));
         self->m_commandCount = 0;
         self->m_running = false;
     }
@@ -1797,6 +1797,24 @@ XConsoleShell* XConsoleShell_create_ex(XMemoryType memory, const XConsoleShellIo
     Set_Class_Memory(self, memory); Set_Class_IsHeap(self, true);
     return self;
 }
+
+#if XCONSOLE_SHELL_EDITOR_ON
+/** @brief 归还会话的懒分配编辑行池（2026-12-11 xconsole-leak 根修）。
+ *
+ * editorLines 是 vi 首次打开时一次性分配的 16400B 堆缓冲，设计上伴随
+ * 会话生命周期复用（编辑器退出不归还）。但会话关闭/Shell 析构路径此前
+ * 只 memset/释放会话壳，从不归还这块缓冲；且 closeSession 的 cancel→
+ * xvi_clear 旧实现还会为从未打开过编辑器的会话无谓分配一套（指针随即
+ * 被 memset 抹掉）⇒ ASan 实测 3×16400B 泄漏。这里统一在会话存储失效前
+ * 释放，分配池与 xvi_ensure_editor_lines 一致（DEFAULT）。 */
+static void xcs_releaseSessionEditorLines(XConsoleShellSession* session)
+{
+    if (!session || !session->editorLines)
+        return;
+    XMemory_free(session->editorLines, XCLASS_DEFAULT_MEMORY_TYPE);
+    session->editorLines = NULL;
+}
+#endif
 
 static void VXConsoleShell_deinit(XObject* object)
 {
@@ -1841,23 +1859,34 @@ static void VXConsoleShell_deinit(XObject* object)
         entry->nextRetired = NULL;
         xcs_dynamic_destroy(entry);
     }
-    memset(self->m_dynamicCommands, 0, sizeof(self->m_dynamicCommands));
+    XMemset(self->m_dynamicCommands, 0, sizeof(self->m_dynamicCommands));
     self->m_dynamicCommandCount = 0;
 #else
     (void)i;
 #endif
-    memset(self->m_commands, 0, sizeof(self->m_commands));
+    XMemset(self->m_commands, 0, sizeof(self->m_commands));
     self->m_commandCount = 0;
 #if XCONSOLE_SHELL_TASKS_ON
     self->m_taskProvider = NULL;
     self->m_taskProviderUserData = NULL;
 #endif
     self->m_running = false;
+#if XCONSOLE_SHELL_EDITOR_ON
+    /* 默认会话内嵌在 Shell 里，其编辑器行池不随 Shell 壳释放 ⇒ 先归还
+     * （2026-12-11 xconsole-leak；ASan: vi 在默认会话分配 16400B 后
+     * `--test xconsole-shell` 退出即报 Direct leak）。 */
+    xcs_releaseSessionEditorLines(&self->m_session);
+#endif
 #if XCONSOLE_SHELL_MULTI_SESSION_ON
     {
         size_t si;
         for (si = 0; si < XCONSOLE_SHELL_MAX_SESSIONS - 1u; ++si) {
             if (self->m_sessions[si]) {
+#if XCONSOLE_SHELL_EDITOR_ON
+                /* 正常路径 closeSession 已归还；这里兜住「未关闭的附加会话
+                 * 随 Shell 析构」的场景，避免会话壳释放后行池指针失联。 */
+                xcs_releaseSessionEditorLines(self->m_sessions[si]);
+#endif
                 XMemory_free(self->m_sessions[si], XCLASS_DEFAULT_MEMORY_TYPE);
                 self->m_sessions[si] = NULL;
             }
@@ -1866,7 +1895,7 @@ static void VXConsoleShell_deinit(XObject* object)
     self->m_sessionCount = 0;
 #endif
 #if XCONSOLE_SHELL_HISTORY_ON
-    memset(self->m_history, 0, sizeof(self->m_history));
+    XMemset(self->m_history, 0, sizeof(self->m_history));
     self->m_historyCount = 0;
     self->m_historyNext = 0;
     self->m_historyCursor = 0;
@@ -1875,7 +1904,7 @@ static void VXConsoleShell_deinit(XObject* object)
     self->m_scriptDepth = 0;
 #endif
 #if XCONSOLE_SHELL_ASYNC_OUTPUT_ON
-    memset(self->m_asyncOutput, 0, sizeof(self->m_asyncOutput));
+    XMemset(self->m_asyncOutput, 0, sizeof(self->m_asyncOutput));
     self->m_asyncOutputHead = 0;
     self->m_asyncOutputTail = 0;
     self->m_asyncOutputSize = 0;
@@ -1954,7 +1983,7 @@ bool XConsoleShell_unregisterCommand(XConsoleShell* self, const char* name)
         if (!entry || !entry->command.name || strcmp(entry->command.name, name) != 0)
             continue;
         if (!xcs_unregister_static_commands(self, &entry->command, 1)) return false;
-        memmove(&self->m_dynamicCommands[i], &self->m_dynamicCommands[i + 1],
+        XMemmove(&self->m_dynamicCommands[i], &self->m_dynamicCommands[i + 1],
                 (self->m_dynamicCommandCount - i - 1u) *
                     sizeof(self->m_dynamicCommands[0]));
         --self->m_dynamicCommandCount;
@@ -2012,12 +2041,12 @@ static bool xcs_enter_session(XConsoleShell* self, XConsoleShellSession* session
     if (session == &self->m_session) return true;
     swap->io = self->m_io;
     swap->session = self->m_session;
-    memcpy(swap->lineBuffer, self->m_lineBuffer, sizeof(swap->lineBuffer));
+    XMemcpy(swap->lineBuffer, self->m_lineBuffer, sizeof(swap->lineBuffer));
     swap->lineLength = self->m_lineLength;
     swap->discardLine = self->m_discardLine;
     swap->lastByteCR = self->m_lastByteCR;
 #if XCONSOLE_SHELL_HISTORY_ON
-    memcpy(swap->history, self->m_history, sizeof(swap->history));
+    XMemcpy(swap->history, self->m_history, sizeof(swap->history));
     swap->historyCount = self->m_historyCount;
     swap->historyNext = self->m_historyNext;
     swap->historyCursor = self->m_historyCursor;
@@ -2028,12 +2057,12 @@ static bool xcs_enter_session(XConsoleShell* self, XConsoleShellSession* session
     swap->escapeState = self->m_escapeState;
     self->m_io = session->m_io;
     self->m_session = *session;
-    memcpy(self->m_lineBuffer, session->m_lineBuffer, sizeof(self->m_lineBuffer));
+    XMemcpy(self->m_lineBuffer, session->m_lineBuffer, sizeof(self->m_lineBuffer));
     self->m_lineLength = session->m_lineLength;
     self->m_discardLine = session->m_discardLine;
     self->m_lastByteCR = session->m_lastByteCR;
 #if XCONSOLE_SHELL_HISTORY_ON
-    memcpy(self->m_history, session->m_history, sizeof(self->m_history));
+    XMemcpy(self->m_history, session->m_history, sizeof(self->m_history));
     self->m_historyCount = session->m_historyCount;
     self->m_historyNext = session->m_historyNext;
     self->m_historyCursor = session->m_historyCursor;
@@ -2051,12 +2080,12 @@ static void xcs_leave_session(XConsoleShell* self, XConsoleShellSession* session
     if (!self || !session || !swap || session == &self->m_session) return;
     self->m_session.m_io = self->m_io;
     *session = self->m_session;
-    memcpy(session->m_lineBuffer, self->m_lineBuffer, sizeof(session->m_lineBuffer));
+    XMemcpy(session->m_lineBuffer, self->m_lineBuffer, sizeof(session->m_lineBuffer));
     session->m_lineLength = self->m_lineLength;
     session->m_discardLine = self->m_discardLine;
     session->m_lastByteCR = self->m_lastByteCR;
 #if XCONSOLE_SHELL_HISTORY_ON
-    memcpy(session->m_history, self->m_history, sizeof(session->m_history));
+    XMemcpy(session->m_history, self->m_history, sizeof(session->m_history));
     session->m_historyCount = self->m_historyCount;
     session->m_historyNext = self->m_historyNext;
     session->m_historyCursor = self->m_historyCursor;
@@ -2073,12 +2102,12 @@ static void xcs_leave_session(XConsoleShell* self, XConsoleShellSession* session
 #endif
     self->m_io = swap->io;
     self->m_session = swap->session;
-    memcpy(self->m_lineBuffer, swap->lineBuffer, sizeof(self->m_lineBuffer));
+    XMemcpy(self->m_lineBuffer, swap->lineBuffer, sizeof(self->m_lineBuffer));
     self->m_lineLength = swap->lineLength;
     self->m_discardLine = swap->discardLine;
     self->m_lastByteCR = swap->lastByteCR;
 #if XCONSOLE_SHELL_HISTORY_ON
-    memcpy(self->m_history, swap->history, sizeof(self->m_history));
+    XMemcpy(self->m_history, swap->history, sizeof(self->m_history));
     self->m_historyCount = swap->historyCount;
     self->m_historyNext = swap->historyNext;
     self->m_historyCursor = swap->historyCursor;
@@ -2106,7 +2135,7 @@ XConsoleShellSession* XConsoleShell_openSession(XConsoleShell* self,
             if (!session) return NULL;
             self->m_sessions[i] = session;
         }
-        memset(session, 0, sizeof(*session));
+        XMemset(session, 0, sizeof(*session));
         do {
             session->id = self->m_nextSessionId++;
         } while (session->id == 0 || session->id == 1);
@@ -2117,10 +2146,10 @@ XConsoleShellSession* XConsoleShell_openSession(XConsoleShell* self,
         session->gid = UINT32_MAX;
         session->groupCount = 0;
 #endif
-        memcpy(session->currentPath, self->m_session.currentPath,
+        XMemcpy(session->currentPath, self->m_session.currentPath,
                sizeof(session->currentPath));
 #if XCONSOLE_SHELL_FS_CD_ON
-        memcpy(session->previousPath, self->m_session.previousPath,
+        XMemcpy(session->previousPath, self->m_session.previousPath,
                sizeof(session->previousPath));
 #endif
         xcs_copy_io(&session->m_io, io ? io : &self->m_io);
@@ -2140,8 +2169,13 @@ bool XConsoleShell_closeSession(XConsoleShell* self, XConsoleShellSession* sessi
        对本会话的引用，使重绘与输入回调先于 memset 停止，TUI 不再访问
        已清零的缓冲；cancel 完成后再整体清零，确保 editorTui 引用不悬空。 */
     XConsoleShellVi_cancel(self, session);
+    /* [2026-12-11 xconsole-leak 根修] editorLines 是懒分配、伴随会话生命
+     * 周期的堆缓冲；整体清零前必须先归还，否则指针被 memset 抹掉后无法
+     * 回收（ASan: 每次 closeSession 漏 16400B）。cancel 只退出编辑器，
+     * 不负责释放该缓冲。 */
+    xcs_releaseSessionEditorLines(session);
 #endif
-    memset(session, 0, sizeof(*session));
+    XMemset(session, 0, sizeof(*session));
     {
         /* 懒分配配对（2026-10-12）：关闭即释放归 NULL，空槽常驻零成本。 */
         size_t si;
@@ -2480,7 +2514,7 @@ XConsoleResult XConsoleShell_feedByte(XConsoleShell* self, uint8_t byte)
                 {
                     const char* text = XConsoleShell_historyAt(self, target);
                     size_t length = strlen(text ? text : "");
-                    memcpy(self->m_lineBuffer, text ? text : "", length + 1u);
+                    XMemcpy(self->m_lineBuffer, text ? text : "", length + 1u);
                     self->m_lineLength = length;
                     self->m_lineCursor = length;
                     self->m_historyCursor = target;
@@ -2585,7 +2619,7 @@ XConsoleResult XConsoleShell_feedByte(XConsoleShell* self, uint8_t byte)
         ) {
 #if XCONSOLE_SHELL_LINE_EDITOR_ON
             bool redraw = self->m_lineCursor < self->m_lineLength;
-            memmove(self->m_lineBuffer + self->m_lineCursor - 1u,
+            XMemmove(self->m_lineBuffer + self->m_lineCursor - 1u,
                     self->m_lineBuffer + self->m_lineCursor,
                     self->m_lineLength - self->m_lineCursor + 1u);
             --self->m_lineCursor;
@@ -2602,7 +2636,7 @@ XConsoleResult XConsoleShell_feedByte(XConsoleShell* self, uint8_t byte)
 #if XCONSOLE_SHELL_LINE_EDITOR_ON
     if (byte == 0x04) {
         if (self->m_lineCursor < self->m_lineLength) {
-            memmove(self->m_lineBuffer + self->m_lineCursor,
+            XMemmove(self->m_lineBuffer + self->m_lineCursor,
                     self->m_lineBuffer + self->m_lineCursor + 1u,
                     self->m_lineLength - self->m_lineCursor);
             --self->m_lineLength;
@@ -2619,7 +2653,7 @@ XConsoleResult XConsoleShell_feedByte(XConsoleShell* self, uint8_t byte)
     }
 #if XCONSOLE_SHELL_LINE_EDITOR_ON
     if (self->m_lineCursor < self->m_lineLength) {
-        memmove(self->m_lineBuffer + self->m_lineCursor + 1u,
+        XMemmove(self->m_lineBuffer + self->m_lineCursor + 1u,
                 self->m_lineBuffer + self->m_lineCursor,
                 self->m_lineLength - self->m_lineCursor + 1u);
         self->m_lineBuffer[self->m_lineCursor++] = (char)byte;
@@ -2960,7 +2994,7 @@ const char* XConsoleShell_historyAt(const XConsoleShell* self, size_t index)
 void XConsoleShell_clearHistory(XConsoleShell* self)
 {
     if (!self) return;
-    memset(self->m_history, 0, sizeof(self->m_history));
+    XMemset(self->m_history, 0, sizeof(self->m_history));
     self->m_historyCount = 0;
     self->m_historyNext = 0;
     self->m_historyCursor = 0;

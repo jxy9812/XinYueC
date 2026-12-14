@@ -5,6 +5,7 @@
  *             （见头文件约束 4）。缺省表与覆盖规则见头文件。
  */
 #include "XPermission.h"
+#include "XMemory.h"
 #if !XACCOUNT_ON
 #error PROBE_XACCOUNT_OFF
 #endif
@@ -92,10 +93,10 @@ XVtable* XPermPolicy_class_init(void)
 void XPermPolicy_init(XPermPolicy* obj)
 {
     if (!obj) return;
-    memset(obj, 0, sizeof(*obj));
+    XMemset(obj, 0, sizeof(*obj));
     XObject_init((XObject*)obj);
     XClassGetVtable(obj) = XPermPolicy_class_init();
-    memcpy(obj->m_rolePerms, s_permDefaults, sizeof(s_permDefaults));
+    XMemcpy(obj->m_rolePerms, s_permDefaults, sizeof(s_permDefaults));
     obj->m_audit = true;
 }
 
@@ -216,7 +217,7 @@ bool XPermPolicy_setRolePerms(XPermPolicy* pm, XAccountRole role, uint32_t permM
 bool XPermPolicy_resetPolicy(XPermPolicy* pm)
 {
     if (!pm) return false;
-    memcpy(pm->m_rolePerms, s_permDefaults, sizeof(s_permDefaults));
+    XMemcpy(pm->m_rolePerms, s_permDefaults, sizeof(s_permDefaults));
     XPermPolicy_policyChanged_signal(pm);
     return true;
 }
@@ -236,9 +237,9 @@ bool XPermPolicy_auditEnabled(const XPermPolicy* pm)
 void XPermPolicy_snapshot(const XPermPolicy* pm, XPermPolicySnapshot* out)
 {
     if (!out) return;
-    memset(out, 0, sizeof(*out));
+    XMemset(out, 0, sizeof(*out));
     if (!pm) return;
-    memcpy(out->m_rolePerms, pm->m_rolePerms, sizeof(out->m_rolePerms));
+    XMemcpy(out->m_rolePerms, pm->m_rolePerms, sizeof(out->m_rolePerms));
 }
 
 /* ==================== 信号 ==================== */

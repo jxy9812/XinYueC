@@ -733,7 +733,7 @@ static XMainWindow* AdvMainWindow_create(XWidget* parent)
     AdvMainWindow* self = (AdvMainWindow*)XMemory_malloc(
         sizeof(AdvMainWindow), XCLASS_DEFAULT_MEMORY_TYPE);
     if (!self) return NULL;
-    memset(self, 0, sizeof(AdvMainWindow));
+    XMemset(self, 0, sizeof(AdvMainWindow));
     XMainWindow_init(&self->m_base, parent, (XWidgetFlags)XWindowType_Window);
     XClassSetVtable(self, AdvMainWindow);
     Set_Class_Memory(self, XCLASS_DEFAULT_MEMORY_TYPE);
@@ -945,7 +945,7 @@ static AdvPage* AdvPage_create(XWidget* parent)
     AdvPage* self = (AdvPage*)XMemory_malloc(sizeof(AdvPage),
                                              XCLASS_DEFAULT_MEMORY_TYPE);
     if (!self) return NULL;
-    memset(self, 0, sizeof(AdvPage));
+    XMemset(self, 0, sizeof(AdvPage));
     XWidget_init(&self->m_base, parent, 0);
     XClassSetVtable(self, AdvPage);
     Set_Class_Memory(self, XCLASS_DEFAULT_MEMORY_TYPE);
@@ -963,7 +963,7 @@ XWidget* demo_page_advanced_build(XWidget* parent,
     if (!parent) return NULL;
     page = AdvPage_create(parent);
     if (!page) return NULL;
-    memset(&s_adv, 0, sizeof(s_adv));
+    XMemset(&s_adv, 0, sizeof(s_adv));
     s_adv.page = page;
     s_adv.status = status;
     s_adv.user = user;
@@ -1567,7 +1567,7 @@ int demo_page_advanced_autotest(XWidget* page)
         seq = XKeySequenceEdit_keySequence(s_adv.kse);
         ADV_EXPECT(seq && seq->count == 0,
                    "XKeySequenceEdit clear 清空序列");
-        memset(&manual, 0, sizeof(manual));
+        XMemset(&manual, 0, sizeof(manual));
         manual.count = 1;
         manual.combos[0].modifiers = XKeyboardModifier_ControlModifier;
         manual.combos[0].key = XKey_O;

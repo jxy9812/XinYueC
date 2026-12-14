@@ -195,7 +195,7 @@ static uint32_t xnet_wakeProfPct(const XNetWakeSampleSet* set, int pctX100) {
     int idx;
     if (n <= 0) return 0;
     if (n > XNET_WAKE_PROF_SAMPLES) n = XNET_WAKE_PROF_SAMPLES;
-    memcpy(buf, set->v, (size_t)n * sizeof(uint32_t));
+    XMemcpy(buf, set->v, (size_t)n * sizeof(uint32_t));
     qsort(buf, (size_t)n, sizeof(uint32_t), xnet_wakeProfCmpU32);
     idx = (n * pctX100) / 10000;
     if (idx >= n) idx = n - 1;
@@ -263,7 +263,7 @@ static void processOneCompletion(XAbstractNetIoRing* self, int64_t res,
              ctx->type == XEventContextType_Type_File) {
         /* Socket/File I/O 完成：转换为 CQ 条目 */
         XAbstractNetIoRing_CQEntry cqEntry;
-        memset(&cqEntry, 0, sizeof(cqEntry));
+        XMemset(&cqEntry, 0, sizeof(cqEntry));
 
         cqEntry.m_fd = ctx->fd;
         cqEntry.m_bytes = (res >= 0) ? (uint32_t)res : 0;
@@ -468,10 +468,30 @@ static XNetSqe* ioGetSqeSlot(XNetIoRingPosix* posix) {
     return &posix->m_sqes[index];
 }
 
-/* 提交已填充的 SQE 到内核 */
-static void ioSubmitEntries(XNetIoRingPosix* posix, int toSubmit) {
+/**
+ * @brief 提交已填充的 SQE 到内核。
+ * @return true=本次提交已被内核受理（完成事件一定会来）；false=未受理
+ *         （tail 已回滚，调用方**不得**置「在飞」标志，重试即可）。
+ * @note  [2026-12-14 提交丢失残差] 旧实现返回 void：短提交回滚 tail 后
+ *        调用方仍把 writePending/acceptPending 置 true ⇒ 没有在途请求就
+ *        没有完成事件 ⇒ 只能等「提交丢失看门狗」超时断链。改为返回受理
+ *        结果，写入/accept 路径据实置位；读/connect 路径保留旧语义（读
+ *        侧重挂由 ContinueRead 幂等重试，connect 有同步回退），见各调用点。
+ *        `toSubmit > 1` 时部分提交无法逐条回滚，按「已被受理」返回 true
+ *        并保持既有 tail 语义（当前仓内调用点均为 1）。
+ */
+static bool ioSubmitEntries(XNetIoRingPosix* posix, int toSubmit) {
     unsigned tail = __atomic_load_n(posix->m_sqTailPtr, __ATOMIC_RELAXED);
     unsigned startIndex = tail & (*posix->m_sqMaskPtr);
+
+    /* 测试注入：模拟 io_uring_enter 短提交（只回滚、不入内核）。 */
+    {
+        const char* failOnce = getenv("XNET_TEST_SUBMIT_SHORT_ONCE");
+        if (failOnce && failOnce[0] != '\0') {
+            (void)unsetenv("XNET_TEST_SUBMIT_SHORT_ONCE");
+            return false;
+        }
+    }
 
     /* 写入 SQ array 映射 */
     for (int i = 0; i < toSubmit; i++) {
@@ -485,17 +505,23 @@ static void ioSubmitEntries(XNetIoRingPosix* posix, int toSubmit) {
     /* 非 SQPOLL 模式必须调用 io_uring_enter 才会真正提交 SQE。
      * 防御性修复(2026-10-02 延迟基准): 返回值此前被忽略——EINTR 时 SQE
      * 不会提交, RECV 将静默滞留至下一次 enter(表现收侧无界延迟)。
-     * EINTR 重试; 其余短提交回滚 tail(调用方 readPending 状态保持,
-     * 下一事件重试), 语义与提交前一致。 */
+     * EINTR 重试; 其余短提交回滚 tail(调用方按未受理处理，重试即可),
+     * 语义与提交前一致。 */
     {
         long done;
         do {
             done = syscall(__NR_io_uring_enter, posix->m_ringFd, toSubmit,
                            0, 0, NULL, 0);
         } while (done < 0 && errno == EINTR);
-        if (done != toSubmit && done >= 0) {
+        if (done == toSubmit)
+            return true;
+        /* 一字未提交（含 -errno）：回滚 tail，SQE 槽位原样留给重试。 */
+        if (done <= 0) {
             __atomic_store_n(posix->m_sqTailPtr, tail, __ATOMIC_RELEASE);
+            return false;
         }
+        /* 部分提交：内核已消费前 done 条，不能回滚；按已受理处理。 */
+        return true;
     }
 }
 
@@ -544,7 +570,7 @@ static bool ioArmPassive(XNetIoRingPosix* posix, int idx) {
     if (!posix || idx < 0 || idx >= posix->m_passiveIoCount) return false;
     sqe = ioGetSqeSlot(posix);
     if (!sqe) return false;               /* SQ 满：下次再试。 */
-    memset(sqe, 0, sizeof(*sqe));
+    XMemset(sqe, 0, sizeof(*sqe));
     sqe->opcode = IORING_OP_POLL_ADD;
     sqe->fd = posix->m_passiveIo[idx].m_osFd;
     sqe->poll_events = POLLIN;
@@ -560,8 +586,11 @@ static bool ioArmPassive(XNetIoRingPosix* posix, int idx) {
     if (!posix->m_passiveIo[idx].m_multiUnsupported)
         sqe->len = IORING_POLL_ADD_MULTI; /* 内核 5.13+：POLL_ADD 命令标志存 sqe->len */
     sqe->user_data = (uint64_t)(uintptr_t)&posix->m_passiveIo[idx].m_ctx;
+    /* [2026-12-14] 提交未被内核受理时不置 armed：否则该 fd 会「注册成功但
+     * 永不触发」，只能靠调用方超时兜底。 */
+    if (!ioSubmitEntries(posix, 1))
+        return false;
     posix->m_passiveIo[idx].m_armed = true;
-    ioSubmitEntries(posix, 1);
     return true;
 }
 
@@ -612,13 +641,13 @@ static void ioDispatchPassive(XNetIoRingPosix* posix, int idx, int res, unsigned
         if (posix->m_ringFd >= 0) {
             XNetSqe* sqe = ioGetSqeSlot(posix);
             if (sqe) {
-                memset(sqe, 0, sizeof(*sqe));
+                XMemset(sqe, 0, sizeof(*sqe));
                 sqe->opcode = IORING_OP_POLL_REMOVE;
                 sqe->fd = -1;
                 sqe->addr = (uint64_t)(uintptr_t)
                             &posix->m_passiveIo[idx].m_ctx;
                 sqe->user_data = 0;
-                ioSubmitEntries(posix, 1);
+                (void)ioSubmitEntries(posix, 1);
             }
         }
         return;
@@ -685,7 +714,7 @@ static void ioPollPlatform(XNetIoRingPosix* posix, XAbstractNetIoRing* self) {
 /* 使用 io_uring_setup 创建实例并 mmap 环形缓冲区 */
 static bool ioSetupRing(XNetIoRingPosix* ring) {
     struct io_uring_params params;
-    memset(&params, 0, sizeof(params));
+    XMemset(&params, 0, sizeof(params));
     params.flags = 0;
 
     int ringFd = guardedIoUringSetup(XNETIORING_POSIX_QUEUE_DEPTH, &params);
@@ -882,7 +911,7 @@ static void epRearmInterest(XNetIoRingPosix* posix, int fd) {
         EPDBG("rearm fd=%d DEL rc=%d errno=%d\n", fd, rc, rc ? errno : 0);
         return;
     }
-    memset(&ev, 0, sizeof(ev));
+    XMemset(&ev, 0, sizeof(ev));
     ev.events = mask;
     ev.data.fd = fd;
     rc = epoll_ctl(posix->m_epollFd, EPOLL_CTL_MOD, fd, &ev);
@@ -1081,7 +1110,7 @@ static bool epSetup(XNetIoRingPosix* ring) {
         ring->m_ownsRing = false;
         return false;
     }
-    memset(&ev, 0, sizeof(ev));
+    XMemset(&ev, 0, sizeof(ev));
     ev.events = XNET_EPOLL_IN_INTEREST;
     ev.data.fd = ring->m_wakeFd;
     if (epoll_ctl(ring->m_epollFd, EPOLL_CTL_ADD, ring->m_wakeFd, &ev) != 0) {
@@ -1196,7 +1225,7 @@ static bool VXNetIoRingPosix_registerPassiveOsFd(XAbstractNetIoRing* self,
                 (void*)&posix->m_passiveIo[i].m_ctx);
         /* 专属完成上下文：type=Custom 标识「非网络完成」（被动 fd），
          * fd 字段存 OS fd 号（供回调定位）。 */
-        memset(&posix->m_passiveIo[i].m_ctx, 0,
+        XMemset(&posix->m_passiveIo[i].m_ctx, 0,
                sizeof(posix->m_passiveIo[i].m_ctx));
         posix->m_passiveIo[i].m_ctx.type = XEventContextType_Type_Custom;
         posix->m_passiveIo[i].m_ctx.fd = (XFd)osFd;
@@ -1224,7 +1253,7 @@ static bool VXNetIoRingPosix_registerPassiveOsFd(XAbstractNetIoRing* self,
             }
         }
         if (posix->m_passiveCount >= XNET_PASSIVE_MAX) return false;
-        memset(&ev, 0, sizeof(ev));
+        XMemset(&ev, 0, sizeof(ev));
         ev.events = XNET_EPOLL_IN_INTEREST;
         ev.data.fd = osFd;
         if (epoll_ctl(posix->m_epollFd, EPOLL_CTL_ADD, osFd, &ev) != 0) {
@@ -1273,14 +1302,14 @@ static bool VXNetIoRingPosix_unregisterPassiveOsFd(XAbstractNetIoRing* self,
             if (posix->m_passiveIo[i].m_armed && posix->m_ringFd >= 0) {
                 XNetSqe* sqe = ioGetSqeSlot(posix);
                 if (sqe) {
-                    memset(sqe, 0, sizeof(*sqe));
+                    XMemset(sqe, 0, sizeof(*sqe));
                     sqe->opcode = IORING_OP_POLL_REMOVE;
                     sqe->fd = -1;
                     sqe->addr = (uint64_t)(uintptr_t)
                                 &posix->m_passiveIo[i].m_ctx;
                     sqe->user_data = 0;
                     posix->m_passiveIo[i].m_armed = false;
-                    ioSubmitEntries(posix, 1);
+                    (void)ioSubmitEntries(posix, 1);
                 }
             }
             /* 前移后续记录，保持表紧凑。 */
@@ -1536,7 +1565,7 @@ void XNetIoRingPosix_init(XNetIoRingPosix* ring) {
     bool enabled = false;
     if (!ring) return;
 
-    memset(ring, 0, sizeof(XNetIoRingPosix));
+    XMemset(ring, 0, sizeof(XNetIoRingPosix));
     ring->m_wakeFd = -1;
 #if XNET_BUILD_IO_URING
     ring->m_ringFd = -1;
@@ -1634,7 +1663,7 @@ XNetSqe* XNetIoRingPosix_getSqe(XNetIoRingPosix* ring) {
 #endif
 #if XNET_BUILD_EPOLL
     if (ring && ring->m_mode == XNET_MODE_EPOLL) {
-        memset(&ring->m_currentSqe, 0, sizeof(ring->m_currentSqe));
+        XMemset(&ring->m_currentSqe, 0, sizeof(ring->m_currentSqe));
         ring->m_hasCurrentSqe = true;
         return &ring->m_currentSqe;
     }
@@ -1642,12 +1671,11 @@ XNetSqe* XNetIoRingPosix_getSqe(XNetIoRingPosix* ring) {
     return NULL;
 }
 
-void XNetIoRingPosix_submitSqe(XNetIoRingPosix* ring, int toSubmit) {
+bool XNetIoRingPosix_submitSqe(XNetIoRingPosix* ring, int toSubmit) {
     XAbstractNetIoRing* self = (XAbstractNetIoRing*)ring;
 #if XNET_BUILD_IO_URING
     if (ring && ring->m_mode == XNET_MODE_IOURING) {
-        ioSubmitEntries(ring, toSubmit);
-        return;
+        return ioSubmitEntries(ring, toSubmit);
     }
 #endif
 #if XNET_BUILD_EPOLL
@@ -1656,7 +1684,7 @@ void XNetIoRingPosix_submitSqe(XNetIoRingPosix* ring, int toSubmit) {
         XNetSqe* sqe;
         XNetPendingOp* op;
         struct epoll_event ev;
-        if (!ring->m_hasCurrentSqe) return;
+        if (!ring->m_hasCurrentSqe) return false;
         sqe = &ring->m_currentSqe;
         ring->m_hasCurrentSqe = false;
         ctx = (XEventContext*)(uintptr_t)sqe->user_data;
@@ -1667,7 +1695,7 @@ void XNetIoRingPosix_submitSqe(XNetIoRingPosix* ring, int toSubmit) {
         case IORING_OP_WRITE:
         case IORING_OP_FSYNC:
             epExecuteFileSync(ring, self, sqe);
-            return;
+            return true;
         /* 取消：从挂起链移除目标请求并以 -ECANCELED 完成。 */
         case IORING_OP_ASYNC_CANCEL: {
             XNetPendingOp** pp = &ring->m_pendingHead;
@@ -1728,7 +1756,7 @@ void XNetIoRingPosix_submitSqe(XNetIoRingPosix* ring, int toSubmit) {
                 processOneCompletion(self, target ? 0 : -ENOENT,
                                      (void*)(uintptr_t)sqe->user_data);
             }
-            return;
+            return true;
         }
         default:
             break;
@@ -1739,7 +1767,7 @@ void XNetIoRingPosix_submitSqe(XNetIoRingPosix* ring, int toSubmit) {
         if (!op) {
             processOneCompletion(self, -ENOMEM,
                                  (void*)(uintptr_t)sqe->user_data);
-            return;
+            return false;
         }
         op->sqe = *sqe;
         op->ctx = ctx;
@@ -1760,7 +1788,7 @@ void XNetIoRingPosix_submitSqe(XNetIoRingPosix* ring, int toSubmit) {
                                      (void*)(uintptr_t)sqe->user_data);
                 XFree_System(op);
                 (void)toSubmit;
-                return;
+                return false;
             }
             /* rc==0(本机即时完成)或 EINPROGRESS: 照旧挂起, EPOLLOUT 就绪
              * 后由 epExecutePending 以 SO_ERROR 判定真实结果。 */
@@ -1773,7 +1801,7 @@ void XNetIoRingPosix_submitSqe(XNetIoRingPosix* ring, int toSubmit) {
         XNET_AND_TRACE("epoll submit: op=%d fd=%d", (int)sqe->opcode, sqe->fd);
 #endif
 
-        memset(&ev, 0, sizeof(ev));
+        XMemset(&ev, 0, sizeof(ev));
         /* [B26 epoll-wake 2026-11-21] 兴趣掩码与 epRearmInterest **同口径**：
          * 用挂起链方向并集（epPendingMask），不再用「本条 op 的单向掩码」。
          * 本条 op 此刻已挂在链上（见上），故并集必含它的方向；并集比单向
@@ -1791,7 +1819,7 @@ void XNetIoRingPosix_submitSqe(XNetIoRingPosix* ring, int toSubmit) {
                      * 中提交 SEND/CONNECT）——按挂起链方向并集重铸兴趣
                      * （IN|OUT, 旧方向请求不被饿死），不再静默忽略。 */
                     epRearmInterest(ring, sqe->fd);
-                    return;
+                    return true;
                 }
                 XNET_AND_TRACE("epoll ADD failed: op=%d fd=%d errno=%d",
                                (int)sqe->opcode, sqe->fd, errno);
@@ -1802,9 +1830,10 @@ void XNetIoRingPosix_submitSqe(XNetIoRingPosix* ring, int toSubmit) {
             }
         }
         (void)toSubmit; /* epoll 模式恒为单条提交 */
-        return;
+        return true;
     }
 #endif
+    return false;
 }
 
 int XNetIoRingPosix_waitCqe(XNetIoRingPosix* ring, uint64_t userData) {

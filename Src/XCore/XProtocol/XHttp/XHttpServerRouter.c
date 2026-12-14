@@ -48,7 +48,7 @@ XHttpServerRouter* XHttpServerRouter_create_ex(XMemoryType memory, XHttpServer* 
         (XHttpServerRouter*)XMemory_malloc(sizeof(XHttpServerRouter), memory);
     if (!self)
         return NULL;
-    memset(self, 0, sizeof(*self));
+    XMemset(self, 0, sizeof(*self));
     XClass_init((XClass*)self);
     XClassSetVtable(self, XHttpServerRouter);
     self->m_server = server;

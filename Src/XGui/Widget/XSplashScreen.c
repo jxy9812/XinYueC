@@ -212,6 +212,17 @@ void XSplashScreen_setPixmap(XSplashScreen* self, const XPixmap* pixmap)
 #endif /* XGUIAPPLICATION_ON && XSCREEN_ON */
         }
     }
+    /* [2026-12-10 alpha 对齐] 对标 QSplashScreen::setPixmap
+     * （qsplashscreen.cpp:250-263）：存图后
+     * `setAttribute(Qt::WA_TranslucentBackground, pixmap.hasAlpha())` ——
+     * 带 alpha 的位图 ⇒ 半透明背景（系统背景不再照绘，alpha 区透出
+     * 底层；X 侧该属性级联 NoSystemBackground，见 XWidget.c
+     * TranslucentBackground 分支）；不带 alpha ⇒ 清位；NULL 位图
+     * hasAlpha()==false ⇒ 清位。判定取**传入**位图（Qt 同源：判定在
+     * `d->pixmap = pixmap` 之后的入参上）。 */
+    XWidget_setAttribute((XWidget*)self,
+                         XWidgetAttribute_TranslucentBackground,
+                         pixmap ? XPixmap_hasAlpha(pixmap) : false);
     XWidget_update((XWidget*)self);
 }
 

@@ -45,7 +45,7 @@ XVtable* XDeviceDir_class_init(void)
 void XDeviceDir_init(XDeviceDir* self)
 {
     if (!self) return;
-    memset(((XDevice*)self) + 1, 0, sizeof(*self) - sizeof(XDevice));
+    XMemset(((XDevice*)self) + 1, 0, sizeof(*self) - sizeof(XDevice));
     XDevice_init(&self->m_base);
     XClassSetVtable(self, XDeviceDir);
     self->m_base.m_type = XDeviceType_Dir;
@@ -144,7 +144,7 @@ static bool VXDeviceDir_control(XDevice* self, XDeviceContext* handle,
 XFd XDeviceDir_openPath(const XString* path, int* error)
 {
     XDeviceDirOpenOptions options;
-    memset(&options, 0, sizeof(options));
+    XMemset(&options, 0, sizeof(options));
     options.m_base.m_target = path;
     return XDeviceDir_open(&options, error);
 }

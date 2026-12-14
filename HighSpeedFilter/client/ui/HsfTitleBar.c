@@ -7,6 +7,7 @@
  *             变化时标题仍视觉居中。
  */
 #include "HsfTitleBar.h"
+#include "XMemory.h"
 
 #include "HsfTheme.h"
 #include "HsfUi.h"      /* hsfUi_fontPx / hsfUi_globalFontPct（全局字号折算） */
@@ -331,7 +332,7 @@ XVtable* HsfTitleBar_class_init(void)
 void HsfTitleBar_init(HsfTitleBar* self, XWidget* parent)
 {
     if (!self) return;
-    memset(self, 0, sizeof(HsfTitleBar));
+    XMemset(self, 0, sizeof(HsfTitleBar));
     XWidget_init(&self->m_base, parent, 0);
     XClassSetVtable(self, HsfTitleBar);
     self->m_temperature = 0.0; /* 默认值 0 */

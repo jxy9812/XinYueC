@@ -190,8 +190,16 @@ bool XPlatformFontDatabase_resolveFamily(const char* family, char* out,
          * 选中刚创建的 font，否则读到系统缺省字体（未知族就永远解析成缺省
          * 而非请求族）。用完恢复原字体（屏幕 DC 是共享的，不恢复会污染别人）。 */
         oldFont = (HFONT)SelectObject(dc, font);
+        if (!oldFont || oldFont == (HFONT)HGDI_ERROR) {
+            /* 选中失败：GetTextFaceW 会读 DC 上原本的字体 ⇒ 族名假匹配。
+             * 屏幕 DC 是共享的，失败路径同样要释放/恢复，不污染别人。 */
+            ReleaseDC(NULL, dc);
+            DeleteObject(font);
+            return false;
+        }
         face[0] = 0;
         n = GetTextFaceW(dc, LF_FACESIZE, face);
+        if (n > 0) --n; /* GetTextFaceW 的返回值**含** NUL 终止符。 */
         if (oldFont) SelectObject(dc, oldFont);
         ReleaseDC(NULL, dc);
         DeleteObject(font);
@@ -312,7 +320,9 @@ bool XPlatformFontDatabase_isFixedPitch(const char* family)
          * 复核选中的就是请求族，GetTextMetricsW 读 TMPF_FIXED_PITCH。
          * **该位语义是反的**（Windows 历史命名）：置位表示**非等宽**
          * （variable pitch），清零才是等宽；Qt 的 Windows 字体引擎同样按
-         * `(tmPitchAndFamily & TMPF_FIXED_PITCH) == 0` 判等宽。 */
+         * `(tmPitchAndFamily & TMPF_FIXED_PITCH) == 0` 判等宽
+         * （qwindowsfontdatabase.cpp:466、qwindowsfontdatabase_ft.cpp:152、
+         *   qwindowsfontengine.cpp:212 三处同判据）。 */
         LOGFONTW lf;
         HFONT font;
         HFONT oldFont;
@@ -338,8 +348,16 @@ bool XPlatformFontDatabase_isFixedPitch(const char* family)
             return xpfont_metricIsFixedPitch(family);
         }
         oldFont = (HFONT)SelectObject(dc, font);
+        if (!oldFont || oldFont == (HFONT)HGDI_ERROR) {
+            /* 选中失败 ⇒ 下面的 GetTextMetricsW 读的是 DC 原有字体，
+             * TMPF_FIXED_PITCH 不是请求族的属性 ⇒ 回落度量探测，不臆造。 */
+            ReleaseDC(NULL, dc);
+            DeleteObject(font);
+            return xpfont_metricIsFixedPitch(family);
+        }
         face[0] = 0;
         n = GetTextFaceW(dc, LF_FACESIZE, face);
+        if (n > 0) --n; /* GetTextFaceW 的返回值**含** NUL 终止符。 */
         if (n > 0 && GetTextMetricsW(dc, &metrics)) {
             int len = WideCharToMultiByte(CP_UTF8, 0, face, n, faceUtf8,
                                           (int)sizeof(faceUtf8) - 1, NULL, NULL);

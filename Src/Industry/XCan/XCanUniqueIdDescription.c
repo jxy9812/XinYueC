@@ -3,12 +3,13 @@
 #if XCAN_ON
 #if XCAN_DBC_ON
 #include "XCanUniqueIdDescription.h"
+#include "XMemory.h"
 #include <string.h>
 
 void XCanUniqueIdDescription_init(XCanUniqueIdDescription* desc)
 {
     if (!desc) return;
-    memset(desc, 0, sizeof(XCanUniqueIdDescription));
+    XMemset(desc, 0, sizeof(XCanUniqueIdDescription));
     desc->m_source = XCanBus_Payload;
     desc->m_startBit = 0;
     desc->m_bitLength = 0;

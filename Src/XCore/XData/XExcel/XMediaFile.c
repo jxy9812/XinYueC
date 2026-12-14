@@ -26,7 +26,7 @@ XMediaFile* XMediaFile_create(const XString* fileName)
 {
     XMediaFile* self = (XMediaFile*)XMalloc_System(sizeof(XMediaFile));
     if (!self) return NULL;
-    memset(self, 0, sizeof(XMediaFile));
+    XMemset(self, 0, sizeof(XMediaFile));
     self->m_index = 0;
     if (fileName) XMediaFile_setFileName(self, fileName);
     return self;
@@ -121,7 +121,7 @@ void XMediaFile_hashKey(const XMediaFile* self, uint8_t** outKey, size_t* outLen
         *outLen = 0;
         return;
     }
-    memcpy(key, XByteArray_data(digest), digestSize);
+    XMemcpy(key, XByteArray_data(digest), digestSize);
     XClassDelete(digest);
     *outKey = key;
     *outLen = digestSize;

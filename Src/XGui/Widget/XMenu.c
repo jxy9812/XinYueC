@@ -706,6 +706,33 @@ static void xmenu_actionDestroyedSlot(XObject* receiver, XVarList* args)
     }
 }
 
+/** @brief 借用子菜单的「父菜单先亡」守卫槽。
+ *  @details 对标 QMenu::addMenu(QMenu*) 不取得所有权（qmenu.cpp:1862-1867
+ *           文档句 "This menu does not take ownership of \a menu."）：
+ *           调用者按 Qt 契约继续持有子菜单，父菜单可能先亡。子菜单的
+ *           m_parentMenu 是裸回链（快捷键锚 xmenu_shortcutAnchor 与
+ *           isContextMenu 沿链上溯），父析构时必须清掉并重收敛快捷键锚
+ *           （父亡 ⇒ 子菜单动作不再经父菜单关联可达，对标 Qt 中
+ *           menuAction 失去挂载点后快捷键不可达），否则存活子菜单读到
+ *           悬垂父。sender 不等于当前 m_parentMenu 时不动（菜单改挂
+ *           其它父后旧父的连接作废）。 */
+static void xmenu_submenuParentDestroyedSlot(XObject* receiver,
+                                             XVarList* args)
+{
+    XMenu* self = (XMenu*)receiver;
+    XObject* sender = XObject_sender(receiver);
+
+    (void)args;
+    if (!self || !sender)
+        return;
+    if ((XObject*)self->m_parentMenu != sender)
+        return; /* 已改挂其它父菜单：旧连接作废，不动新登记。 */
+    self->m_parentMenu = NULL;
+    /* 锚随父链：父亡后无锚 ⇒ 登记归还（xmenu_actionShortcutSync 的
+       空锚分支先摘旧登记）。 */
+    xmenu_actionShortcutsRefresh(self, 0);
+}
+
 /* ---- 逐项所有权标记（对标 XMenuBar 的 m_actionOwned 定式）----
  * true=addAction/addMenu 等便捷路径自建（菜单拥有，析构/clear 级联
  * 删除）；false=insertAction 注入的外部动作（仅借用，不取所有权，
@@ -939,6 +966,9 @@ static XAction* xmenu_addActionInternal(XMenu* self, XAction* action)
                       XConnectionType_Direct);
     XVector_push_back_1_base(self->m_actions, &action);
     xmenu_pushOwnedFlag(self, true); /* 便捷路径自建：菜单拥有。 */
+    /* 关联登记（对标 QWidget::insertAction → addAssociatedWidget）：
+     * QMenu::clear 的删除判据依赖「本菜单摘除后是否仍有容器展示」。 */
+    XAction_addAssociatedObject(action);
     /* SP-07④：登记动作快捷键（按动作所属窗口；Qt QAction 的 shortcutIds）。 */
     xmenu_actionShortcutAttach(self, action);
     XWidget_updateGeometry((XWidget*)self);
@@ -978,6 +1008,9 @@ static void xmenu_placeAction(XMenu* self, XAction* before,
         /* SP-07④：先从本菜单注销快捷键，再断信号（重插会重新登记）。 */
         xmenu_actionShortcutDetach(self, action);
         xmenu_disconnectAction(self, action);
+        /* 重插前先归还本菜单的关联登记（插入成功后重新登记，
+         * 保证「同一容器对同一动作只登记一次」）。 */
+        XAction_removeAssociatedObject(action);
     }
     index = -1;
     n = XVector_size_base((const XContainer*)self->m_actions);
@@ -1009,6 +1042,8 @@ static void xmenu_placeAction(XMenu* self, XAction* before,
         XVector_insert_1_base(self->m_actions, index, &action, 1);
         xmenu_insertOwnedFlag(self, index, owned);
     }
+    /* 关联登记（对标 QWidget::insertAction → addAssociatedWidget）。 */
+    XAction_addAssociatedObject(action);
     /* SP-07④：登记快捷键（按动作所属窗口）。 */
     xmenu_actionShortcutAttach(self, action);
     XWidget_updateGeometry((XWidget*)self);
@@ -1167,6 +1202,62 @@ XAction* XMenu_addAction_2(XMenu* self, const char* utf8)
     return action;
 }
 
+/* 便捷 addAction(icon,text)：复用 XMenu_addAction 建动作并入列，图标走
+ * XAction 既有路径字符串约定（对标 qwidget.cpp:3258-3263 的
+ * `new QAction(icon,text,this); addAction(ret);`）。setIcon 发射 changed，
+ * 菜单已订阅（xmenu_actionChangedSlot）会重算 sizeHint/平台镜像。 */
+XAction* XMenu_addActionIcon(XMenu* self, const XString* icon,
+                             const XString* text)
+{
+    XAction* action = XMenu_addAction(self, text);
+    if (!action)
+        return NULL;
+    if (icon)
+        XAction_setIcon(action, icon);
+    return action;
+}
+
+XAction* XMenu_addActionIcon_2(XMenu* self, const char* iconUtf8,
+                               const char* textUtf8)
+{
+    XAction* action = XMenu_addAction_2(self, textUtf8);
+    if (!action)
+        return NULL;
+    if (iconUtf8)
+        XAction_setIcon_2(action, iconUtf8);
+    return action;
+}
+
+/* 便捷 addAction(text,receiver,member,type)：对标 qwidget.cpp:3299-3305
+ *   `QAction *action = addAction(text);
+ *    QObject::connect(action, SIGNAL(triggered(bool)), receiver, member, type);
+ *    return action;`
+ * X 侧 member 用 XSlotFunc1 槽函数指针表达；receiver/slot 缺失时退化为纯
+ * addAction（Qt 的 connect 失败亦不影响返回值）。 */
+XAction* XMenu_addActionConnect(XMenu* self, const XString* text,
+                                XObject* receiver, XSlotFunc1 slot,
+                                XConnectionType type)
+{
+    XAction* action = XMenu_addAction(self, text);
+    if (!action || !receiver || !slot)
+        return action;
+    XObject_connect((XObject*)action, XSignal(XAction_triggered_signal),
+                    receiver, slot, type);
+    return action;
+}
+
+XAction* XMenu_addActionConnect_2(XMenu* self, const char* utf8,
+                                  XObject* receiver, XSlotFunc1 slot,
+                                  XConnectionType type)
+{
+    XAction* action = XMenu_addAction_2(self, utf8);
+    if (!action || !receiver || !slot)
+        return action;
+    XObject_connect((XObject*)action, XSignal(XAction_triggered_signal),
+                    receiver, slot, type);
+    return action;
+}
+
 XAction* XMenu_addSeparator(XMenu* self)
 {
     XAction* action;
@@ -1203,9 +1294,23 @@ XAction* XMenu_addMenu(XMenu* self, XMenu* menu)
         return action;
     }
 
-    /* 子菜单登记为本菜单的子控件，父菜单释放时级联释放。 */
-    XWidget_setParent((XWidget*)menu, (XWidget*)self, 0);
+    /* 对标 QMenu::addMenu(QMenu*) 不取得所有权（qmenu.cpp:1862-1867 文档
+       句 "This menu does not take ownership of \a menu."；1868-1873 实现
+       仅 addAction）：**不把子菜单挂成本菜单子控件**——旧实现
+       XWidget_setParent ⇒ 父菜单析构级联删除子菜单，调用者按 Qt 契约
+       继续持有即悬垂/双删。仅登记 m_parentMenu 回链（快捷键锚/
+       isContextMenu 沿链上溯）；父先亡的回链清理由下方守卫连接承担。
+       注意 addMenu(title)（XMenu_addMenu_2）仍以 self 为父创建子菜单
+       （Qt 同：new QMenu(title, this)，取得所有权）。 */
     menu->m_parentMenu = self;
+    /* 借用子菜单的父先亡守卫：父析构时清 m_parentMenu 并重收敛快捷键锚
+       （先断后连防「摘除后重新加入」重复建连，同
+       xmenu_disconnectAction 的口径）。 */
+    XObject_disconnect((XObject*)self, XSignal(XObject_destroyed_signal),
+                       (XObject*)menu, xmenu_submenuParentDestroyedSlot);
+    XObject_connect((XObject*)self, XSignal(XObject_destroyed_signal),
+                    (XObject*)menu, xmenu_submenuParentDestroyedSlot,
+                    XConnectionType_Direct);
     /* SP-07④：子菜单动作的可达锚经父菜单链指向根菜单的菜单栏；挂上父
      * 菜单后立即刷新（覆盖「先在无父状态创建、后挂父」的路径）。 */
     xmenu_actionShortcutsRefresh(menu, 0);
@@ -1249,33 +1354,41 @@ void XMenu_clear(XMenu* self)
      * 先删时锚定登记件已不在动作子链里，必须在此显式注销），再进入销毁/
      * 摘除循环。 */
     xmenu_actionShortcutDetachAll(self);
-    /* 对标 QWidget::clear 语义：只销毁菜单拥有的动作；insertAction
-       注入的外部动作仅随列表摘除（所有权归调用方）。逐头摘除：
-       动作析构经 destroyed 自摘会收缩列表（不可按索引正序迭代）。 */
+    /* 对标 QMenu::clear（qmenu.cpp:2216-2225）：
+     *   `for (a : actions()) { removeAction(a);
+     *      if (a->parent() == this &&
+     *          a->d_func()->associatedObjects.isEmpty()) delete a; }`
+     * ——只销毁**归本菜单拥有且摘除后没有任何其它动作容器展示**的动作；
+     * insertAction 注入的外部动作仅随列表摘除（所有权归调用方），
+     * 拥有但被其它容器借用的动作也保留本体（否则借用方悬垂）。
+     * 关联计数由动作容器的 add/remove/clear 维护
+     * （XAction_add/removeAssociatedObject）。逐头摘除：不可按索引正序
+     * 迭代（每轮都从表头取并显式移除）。 */
     while (XVector_size_base((XContainer*)self->m_actions) > 0) {
         int64_t sizeBefore =
             XVector_size_base((XContainer*)self->m_actions);
         XAction* action =
             *(XAction**)XVector_at_base((XContainer*)self->m_actions, 0);
-        if (action && xmenu_ownedAt(self, 0))
-            XClassDelete(action);
-        /* 销毁回调会把元素移出列表；未连接或借用动作时显式摘除兜底。
-         * [根修 2026-10-14] 兜底摘除必须同步收缩 m_actionOwned——否则
-         * 标志数组与动作列表失同步，下一轮 ownedAt 走「尺寸不等→保守
-         * 按拥有」兜底把借用动作误删（containers_menu_actions 实证：
-         * clear 误删 ext1/ext2 → 调用方 XClassDelete 双释放）。 */
-        if (XVector_size_base((XContainer*)self->m_actions) == sizeBefore) {
-            /* 借用动作（未被删除）走此路径：摘除即断连，防重加入重复转发。
-             * 拥有动作只会在 destroyed 连接缺失的防御分支里落到这里——
-             * 此时对象可能已释放，**不得**再触碰（不加断连）。 */
-            if (action && !xmenu_ownedAt(self, 0))
-                xmenu_disconnectAction(self, action);
-            XVector_remove_base((XContainer*)self->m_actions, 0, 1);
-            if (self->m_actionOwned &&
-                XVector_size_base((XContainer*)self->m_actionOwned) ==
-                    sizeBefore)
-                XVector_remove_base((XContainer*)self->m_actionOwned, 0, 1);
+        bool owned = action ? xmenu_ownedAt(self, 0) : false;
+        if (action) {
+            /* 先归还本菜单的关联与信号监听（removeAction 的等价面）。 */
+            xmenu_disconnectAction(self, action);
+            XAction_removeAssociatedObject(action);
         }
+        /* 与 Qt 同序：先 removeAction 出表，再按「拥有 ∧ 无其它容器
+         * 展示」决定是否销毁——销毁期间动作已不在本表，外部槽即便重入
+         * clear 也不会再看到它。
+         * [根修 2026-10-14] 摘除必须同步收缩 m_actionOwned——否则标志
+         * 数组与动作列表失同步，下一轮 ownedAt 走「尺寸不等→保守按拥有」
+         * 兜底把借用动作误删（containers_menu_actions 实证：clear 误删
+         * ext1/ext2 → 调用方 XClassDelete 双释放）。 */
+        XVector_remove_base((XContainer*)self->m_actions, 0, 1);
+        if (self->m_actionOwned &&
+            XVector_size_base((XContainer*)self->m_actionOwned) ==
+                sizeBefore)
+            XVector_remove_base((XContainer*)self->m_actionOwned, 0, 1);
+        if (action && owned && XAction_associatedObjectCount(action) == 0)
+            XClassDelete(action);
     }
     if (self->m_actionOwned)
         XVector_clear_base((XContainer*)self->m_actionOwned);
@@ -3294,6 +3407,12 @@ static void VXMenu_copy(XMenu* self, const XMenu* other)
             if (subCopy) {
                 XClassCopy(subCopy, sub);
                 XMenu_addMenu(self, subCopy);
+                /* 拷贝件由本菜单创建 ⇒ 归本菜单所有（对标 addMenu(title)
+                 * 的 new QMenu(title, this)：自建即拥有）；addMenu(QMenu*)
+                 * 的借用契约只约束调用者传入的菜单（qmenu.cpp:1862-1867），
+                 * 这里显式挂子控件保住「拷贝目标析构级联释放拷贝件」，
+                 * 不因 addMenu 改借用而泄漏。 */
+                XWidget_setParent((XWidget*)subCopy, (XWidget*)self, 0);
             }
             continue;
         } else {
@@ -3389,6 +3508,11 @@ static void VXMenu_deinit(XMenu* self)
                 XVector_size_base((XContainer*)self->m_actions);
             XAction** item = (XAction**)XVector_at_base(
                 (XContainer*)self->m_actions, 0);
+            /* 析构等价 QWidget 析构的关联摘除（qwidget.cpp:1473-1478
+             * `associatedObjects.removeAll(this)`）：本菜单不再展示这些
+             * 动作（拥有动作随后销毁，借用动作归还调用方）。 */
+            if (item && *item)
+                XAction_removeAssociatedObject(*item);
             /* 仅销毁菜单拥有的动作；insertAction 注入的外部动作仅随
                列表摘除（对标 QWidget::addAction 不取得所有权）。 */
             if (item && *item && xmenu_ownedAt(self, 0))
@@ -3641,6 +3765,8 @@ static XAction* xmenu_insertActionInternal(XMenu* self, XAction* action,
         XVector_Insert(self->m_actions, index, XAction*, action);
         xmenu_insertOwnedFlag(self, index, true);
     }
+    /* 关联登记（对标 QWidget::insertAction → addAssociatedWidget）。 */
+    XAction_addAssociatedObject(action);
     /* SP-07④：登记快捷键（按动作所属窗口）。 */
     xmenu_actionShortcutAttach(self, action);
     XWidget_updateGeometry((XWidget*)self);
@@ -3725,6 +3851,8 @@ void XMenu_removeAction(XMenu* self, XAction* action)
         if (item && *item == action) {
             xmenu_removeOwnedFlagAt(self, index, count);
             XVector_remove_base((XContainer*)self->m_actions, index, 1);
+            /* 归还本菜单的关联登记（动作归还调用方后仍可加入其它容器）。 */
+            XAction_removeAssociatedObject(action);
             /* SP-07④：先从本菜单注销快捷键（引用计数归零即销毁登记件），
              * 再断信号（动作归还调用方后仍可加入其它菜单重新登记）。 */
             xmenu_actionShortcutDetach(self, action);
@@ -3765,15 +3893,24 @@ XAction* XMenu_insertMenu(XMenu* self, XAction* before, XMenu* menu)
     XAction* action;
     if (!self) return NULL;
     if (!menu) return XMenu_insertSeparator(self, before);
-    /* 对标 QMenu::insertMenu（qmenu.cpp:1975-1981）：
+    /* 对标 QMenu::insertMenu（qmenu.cpp:1974-1979）：
        `QAction *action = menu->menuAction(); insertAction(before, action);`
        ——复用子菜单自己的 menuAction（标题联动同 addMenu，gaps 194）。 */
-    XWidget_setParent((XWidget*)menu, (XWidget*)self, 0);
-    menu->m_parentMenu = self;
-    /* SP-07④：子菜单动作的可达锚随父链；挂上后立即刷新。 */
-    xmenu_actionShortcutsRefresh(menu, 0);
     action = XMenu_menuAction(menu);
     if (!action) return NULL;
+    /* 借用口径同 addMenu(QMenu*)（qmenu.cpp:1862-1867 文档句 "This menu
+       does not take ownership of \a menu."；insertMenu 实现仅复用 menuAction
+       + insertAction，同样不取得子菜单所有权）：删旧实现的
+       XWidget_setParent（挂父 ⇒ 父析构级联删借用子菜单），只登记
+       m_parentMenu 回链 + 父亡守卫（与 addMenu 同款，先断后连防重复建连）。 */
+    menu->m_parentMenu = self;
+    XObject_disconnect((XObject*)self, XSignal(XObject_destroyed_signal),
+                       (XObject*)menu, xmenu_submenuParentDestroyedSlot);
+    XObject_connect((XObject*)self, XSignal(XObject_destroyed_signal),
+                    (XObject*)menu, xmenu_submenuParentDestroyedSlot,
+                    XConnectionType_Direct);
+    /* SP-07④：子菜单动作的可达锚随父链；挂上后立即刷新。 */
+    xmenu_actionShortcutsRefresh(menu, 0);
     /* before 不在表内时等价追加（placeAction 的 before=NULL 分支）。 */
     if (xmenu_findIndex(self, before) < 0)
         before = NULL;
@@ -3808,6 +3945,41 @@ XAction* XMenu_insertSection_2(XMenu* self, XAction* before,
                                utf8 ? utf8 : "");
     if (!action) return NULL;
     /* 同 insertSection：带文本的分隔条（qmenu.cpp:2025-2031）。 */
+    XAction_setSeparator(action, true);
+    index = xmenu_findIndex(self, before);
+    return xmenu_insertActionInternal(self, action, index);
+}
+
+/* 便捷 insertSection(before,icon,text)：对标 qmenu.cpp:2040-2046 原文——
+ *   `QAction *action = new QAction(icon, text, this);
+ *    action->setSeparator(true); insertAction(before, action); return action;`
+ * 节标题仍是带文本/图标的分隔条且保持 enabled；图标走 XAction 路径字符串
+ * 约定。图标在插入前写入（Qt 构造期即带图标，避免入列后再改触发多余 changed）。 */
+XAction* XMenu_insertSectionIcon(XMenu* self, XAction* before,
+                                 const XString* icon, const XString* text)
+{
+    XAction* action;
+    int index;
+    if (!self) return NULL;
+    action = XAction_create_ex(XCLASS_DEFAULT_MEMORY_TYPE, NULL, NULL);
+    if (!action) return NULL;
+    if (text) XAction_setText(action, text);
+    if (icon) XAction_setIcon(action, icon);
+    XAction_setSeparator(action, true);
+    index = xmenu_findIndex(self, before);
+    return xmenu_insertActionInternal(self, action, index);
+}
+
+XAction* XMenu_insertSectionIcon_2(XMenu* self, XAction* before,
+                                   const char* iconUtf8, const char* textUtf8)
+{
+    XAction* action;
+    int index;
+    if (!self) return NULL;
+    action = XAction_create_ex(XCLASS_DEFAULT_MEMORY_TYPE, NULL,
+                               textUtf8 ? textUtf8 : "");
+    if (!action) return NULL;
+    if (iconUtf8) XAction_setIcon_2(action, iconUtf8);
     XAction_setSeparator(action, true);
     index = xmenu_findIndex(self, before);
     return xmenu_insertActionInternal(self, action, index);

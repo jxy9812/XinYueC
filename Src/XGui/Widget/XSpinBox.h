@@ -48,9 +48,10 @@ XCLASS_DEFINE_END(XSpinBox)
  *             - m_value：当前值（默认 0）；
  *             - m_singleStep：单步（默认 1，上/下箭头与文本提交
  *               解析共用）；
- *             - m_stepType：步进类型（默认 DefaultStepType；自适应十进制
- *               步长按 Qt calculateAdaptiveDecimalStep 口径在 stepBy 中
- *               实算，见 XSpinBox_setStepType）；
+ *             - m_stepType：步进类型（默认 DefaultStepType；任意 int 原样
+ *               存储/回读——Qt setStepType 不校验入参，qspinbox.cpp:409-413；
+ *               自适应十进制步长按 Qt calculateAdaptiveDecimalStep 口径在
+ *               stepBy 中实算，见 XSpinBox_setStepType）；
  *             - m_displayIntegerBase：显示进制（默认 10，有效 2~36）；
  *             - m_prefix/m_suffix：前缀/后缀文本（拥有）；
  *             - m_textDirty：文本与当前值不一致（编辑中）标志。
@@ -66,13 +67,17 @@ typedef struct XSpinBox
     int     m_value;                 /**< 当前值（数值域全 int，保留）。 */
     int     m_singleStep;            /**< 单步（可任意 int，保留）。 */
     int     m_displayIntegerBase;    /**< 显示进制（默认 10；setter 往返任意值，保留）。 */
-    /* [内存治理 2026-10-11] 标志位字：1 个 bool + 步进类型枚举
-       （XAbstractSpinBoxStepType 0..1）合并 1 字。步进按钮按住态改由
-       基类 m_buttonState 承载（对标 Qt 私有 buttonState，见
-       XAbstractSpinBox）。 */
+    /* [内存治理 2026-10-11] 标志位字：1 个 bool 合并 1 字。步进类型
+       已按 Qt 语义改为**整型全宽**（`setStepType` 原样存任意 int，
+       qspinbox.cpp:409-413 无合法性校验；2 位位域存不下野值——2026-12-10
+       审计修复）。步进按钮按住态改由基类 m_buttonState 承载（对标 Qt
+       私有 buttonState，见 XAbstractSpinBox）。 */
     uint32_t m_textDirty : 1;        /**< 文本编辑中标志。 */
-    uint32_t m_stepType : 2;         /**< 步进类型（XAbstractSpinBoxStepType 0..1）。 */
-    uint32_t m_spinBoxFlagsUnused : 29; /**< 保留位。 */
+    uint32_t m_spinBoxFlagsUnused : 31; /**< 保留位。 */
+    int     m_stepType;              /**< 步进类型（任意 int 原样存储/回读，
+                                          对标 QSpinBoxPrivate::stepType；
+                                          步进消费只认 ==AdaptiveDecimalStepType，
+                                          野值自然按单步）。 */
 } XSpinBox;
 
 /* ==================== 生命周期 ==================== */
@@ -188,7 +193,12 @@ char* XSpinBox_cleanText(const XSpinBox* self);
 int XSpinBox_stepType(const XSpinBox* self);
 /**
  * @brief      设置步进类型（对标 QSpinBox::setStepType）。
- * @details    DefaultStepType=固定 singleStep；AdaptiveDecimalStepType=
+ * @details    **任意 int 原样存储/回读**（Qt `QSpinBox::setStepType` 只做
+ *             `d->stepType = stepType;`，无合法性校验，qspinbox.cpp:
+ *             409-413）——非法值不会被拒绝，也不会被改写；步进消费是
+ *             `switch (d->stepType) { case Adaptive…; default: singleStep; }`
+ *             （qabstractspinbox.cpp:629-637）⇒ 野值自然表现为固定单步。
+ *             DefaultStepType=固定 singleStep；AdaptiveDecimalStepType=
  *             自适应十进制步长，按 Qt QSpinBoxPrivate::calculateAdaptiveDecimalStep
  *             （qspinbox.cpp:400-417）口径：
  *             |value|<100 时步长 1；否则 10^(floor(log10(|value| - 补偿)) - 1)
@@ -196,7 +206,7 @@ int XSpinBox_stepType(const XSpinBox* self);
  *             实测 99→+1、100→+10、500→+10、999→+10、1000→+100、
  *             12345→+1000、-500→+10、-1000→+10、1000 stepBy(2)→+200。
  * @param      self 微调框对象。
- * @param      stepType 步进类型（XAbstractSpinBoxStepType）。
+ * @param      stepType 步进类型（XAbstractSpinBoxStepType；任意 int 原样存）。
  * @return     无返回值。
  */
 void XSpinBox_setStepType(XSpinBox* self, int stepType);

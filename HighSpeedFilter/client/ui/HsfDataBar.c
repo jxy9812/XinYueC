@@ -251,7 +251,7 @@ static void barMultiSelCreate(HsfDataBar* self, HsfMultiSelect* sel,
                               int minChecked, HsfMultiSelectChangedFn fn)
 {
     HsfMultiSelectConfig cfg;
-    memset(&cfg, 0, sizeof(cfg));
+    XMemset(&cfg, 0, sizeof(cfg));
     cfg.emptyText  = emptyText;
     cfg.allText    = allText;
     cfg.noneText   = noneText;
@@ -437,7 +437,7 @@ XWidget* HsfDataBar_create(XWidget* parent)
     self = (HsfDataBar*)XMemory_malloc(sizeof(HsfDataBar),
                                        XCLASS_DEFAULT_MEMORY_TYPE);
     if (!self) return NULL;
-    memset(self, 0, sizeof(HsfDataBar));
+    XMemset(self, 0, sizeof(HsfDataBar));
     XWidget_init(&self->m_base, parent, 0);
     Set_Class_Memory(self, XCLASS_DEFAULT_MEMORY_TYPE);
     Set_Class_IsHeap(self, true); /* 整块随主窗级联释放。 */

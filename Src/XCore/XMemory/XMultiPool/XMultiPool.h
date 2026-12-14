@@ -42,6 +42,7 @@
 #define XMULTIPOOL_H
 
 #include "XMemory_config.h"
+#include "XMemory.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -152,7 +153,7 @@ void XMultiPool_deinit(XMultiPool* multi_pool);
  */
 #define XMULTIPOOL_STATIC_INIT(name, max_sub) \
     do { \
-        memset(&name##_stack, 0, sizeof(XMultiPool)); \
+        XMemset(&name##_stack, 0, sizeof(XMultiPool)); \
         name##_stack.sub_pools = name##_sub_array;     \
         name##_stack.sub_pool_capacity = max_sub;       \
         name = &name##_stack;                            \
@@ -176,7 +177,7 @@ void XMultiPool_deinit(XMultiPool* multi_pool);
  */
 #define XMULTIPOOL_STACK_INIT(pool, array, array_size) \
     do { \
-        memset((pool), 0, sizeof(XMultiPool)); \
+        XMemset((pool), 0, sizeof(XMultiPool)); \
         (pool)->sub_pools = (array); \
         (pool)->sub_pool_capacity = (array_size); \
     } while(0)

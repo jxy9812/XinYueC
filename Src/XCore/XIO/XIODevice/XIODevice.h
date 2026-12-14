@@ -85,8 +85,18 @@ typedef struct XIODevice
      * m_openMode 的 XIODevice_Text 位为准（XIODevice_isTextModeEnabled
      * 直接读 openMode 位）。本轮即台账预告的「结构体版本同批」。 */
     uint16_t m_openMode;                /**< 打开模式位组合（XIODeviceBaseMode）；16 位以容纳扩展位 Create=0x0100 */
-    uint8_t m_currentReadChannel;       /**< 当前读通道索引；有效范围 [0, readChannelCount-1]，单通道设备固定为 0 */
-    uint8_t m_currentWriteChannel;      /**< 当前写通道索引；有效范围 [0, writeChannelCount-1]，单通道设备固定为 0 */
+    int8_t m_currentReadChannel;        /**< 当前读通道索引；有效范围 [0, readChannelCount-1]，单通道设备固定为 0。
+                                             **有符号**存储：Qt 6.8 的 `QIODevice::setCurrentReadChannel` 不校验范围
+                                             （qiodevice.cpp:641-655 只拦事务），传 -1 后 `currentReadChannel()`
+                                             返回 -1 且读缓冲置空（qiodevice_p.h:134-139）；负值通道在本实现里同样
+                                             表示「无通道缓冲」（getOrCreateBuffer 对负 id 返回 NULL）。 */
+    int8_t m_currentWriteChannel;       /**< 当前写通道索引；有效范围 [0, writeChannelCount-1]，单通道设备固定为 0。
+                                            **有符号**存储（同 F2 读通道做法：uint8_t 改 int8_t，大小/偏移不变，布局不变）：
+                                            Qt 6.8 的 `QIODevice::setCurrentWriteChannel` 不校验范围/符号
+                                            （qiodevice.cpp:705-715 无事务闸、直接赋值），传 -1 后
+                                            `currentWriteChannel()` 返回 -1 且写缓冲置空
+                                            （qiodevice_p.h:139-143）；负值通道在本实现里同样
+                                            表示「无通道缓冲」（getOrCreateWriteBuffer 对负 id 返回 NULL）。 */
     XIODevicePrivate* m_d;              /**< 私有实现数据（通道缓冲、事务、错误串），由对象拥有并在析构时释放；仅供实现使用，禁止直接访问；init 分配失败时可为 NULL */
 }XIODevice;
 
@@ -190,28 +200,40 @@ int XIODevice_writeChannelCount(const XIODevice* self);
 /**
  * @brief 获取当前活动的读通道索引
  * @param self 指向 XIODevice 对象的指针
- * @return 当前读通道的索引
+ * @return 当前读通道的索引；经 setCurrentReadChannel(-1) 设置后返回 -1
+ * @note 对齐 Qt 6.8（qiodevice.cpp:626-629）：Qt 直接返回内部 int 通道号，
+ *       不因越界/负值回退缺省值；self 为 NULL 时返回 -1（本框架的空对象哨兵）。
  */
 int XIODevice_currentReadChannel(const XIODevice* self);
 
 /**
  * @brief 设置当前活动的读通道
  * @param self 指向 XIODevice 对象的指针
- * @param channel 要设置为当前读通道的索引
+ * @param channel 要设置为当前读通道的索引；对齐 Qt 6.8 不做范围校验，
+ *                -1 表示无通道（currentReadChannel 返回 -1，读缓冲置空）
+ * @note 对齐 Qt 6.8（qiodevice.cpp:641-655 / qiodevice_p.h:134-139）：只拦
+ *       「读事务进行中」，**没有负值/越界校验**（旧实现多一道 `channel < 0`
+ *       早退，与 Qt 相反）。
  */
 void XIODevice_setCurrentReadChannel(XIODevice* self, int channel);
 
 /**
  * @brief 获取当前活动的写通道索引
  * @param self 指向 XIODevice 对象的指针
- * @return 当前写通道的索引
+ * @return 当前写通道的索引；经 setCurrentWriteChannel(-1) 设置后返回 -1
+ * @note 对齐 Qt 6.8（qiodevice.cpp:690-693）：Qt 直接返回内部 int 通道号，
+ *       不因越界/负值回退缺省值；self 为 NULL 时返回 -1（本框架的空对象哨兵）。
  */
 int XIODevice_currentWriteChannel(const XIODevice* self);
 
 /**
  * @brief 设置当前活动的写通道
  * @param self 指向 XIODevice 对象的指针
- * @param channel 要设置为当前写通道的索引
+ * @param channel 要设置为当前写通道的索引；对齐 Qt 6.8 不做范围校验，
+ *                -1 表示无通道（currentWriteChannel 返回 -1，写缓冲置空）
+ * @note 对齐 Qt 6.8（qiodevice.cpp:705-715 / qiodevice_p.h:139-143）：
+ *       **没有** transactionStarted 闸（那是读通道入口才有的，见 setCurrentReadChannel），
+ *       也没有负值/越界校验（旧实现多一道 `channel < 0` 早退，与 Qt 相反）。
  */
 void XIODevice_setCurrentWriteChannel(XIODevice* self, int channel);
 

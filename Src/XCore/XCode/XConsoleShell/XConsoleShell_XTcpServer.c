@@ -4,6 +4,7 @@
  */
 
 #include "XConsoleShell_XTcpServer.h"
+#include "XMemory.h"
 
 #if XCONSOLE_SHELL_ON && XCONSOLE_SHELL_IO_ON && \
     XCONSOLE_SHELL_MULTI_SESSION_ON && XCONSOLE_SHELL_XTCPSERVER_BACKEND_ON
@@ -320,7 +321,7 @@ static bool xcs_tcpserver_ssh_setup(XConsoleShellXTcpServerBinding* binding,
                       (XObject*)server, xcs_tcpserver_ssh_closed_slot, XConnectionType_Direct);
     XObject_connect((XObject*)server, XSignal(XSshServer_errorOccurred_signal),
                       (XObject*)server, xcs_tcpserver_ssh_error_slot, XConnectionType_Direct);
-    memset(shellIo, 0, sizeof(*shellIo));
+    XMemset(shellIo, 0, sizeof(*shellIo));
     shellIo->write = xcs_tcpserver_ssh_write;
     shellIo->flush = xcs_tcpserver_ssh_flush_cb;
     shellIo->cancelled = xcs_tcpserver_ssh_cancelled;
@@ -550,7 +551,7 @@ static bool xcs_tcpserver_telnet_setup(XConsoleShellXTcpServerBinding* binding,
                       (XObject*)server, xcs_tcpserver_telnet_closed_slot, XConnectionType_Direct);
     XObject_connect((XObject*)server, XSignal(XTelnetServer_errorOccurred_signal),
                       (XObject*)server, xcs_tcpserver_telnet_error_slot, XConnectionType_Direct);
-    memset(shellIo, 0, sizeof(*shellIo));
+    XMemset(shellIo, 0, sizeof(*shellIo));
     shellIo->write = xcs_tcpserver_telnet_write;
     shellIo->flush = xcs_tcpserver_telnet_flush_cb;
     shellIo->cancelled = xcs_tcpserver_telnet_cancelled;
@@ -591,7 +592,18 @@ static bool xcs_tcpserver_telnet_flush(XConsoleShellXTcpServerBinding* binding)
 
 static void xcs_tcpserver_telnet_close(XConsoleShellXTcpServerBinding* binding)
 {
-    if (binding) XTelnetServer_stop(&binding->telnet);
+    if (!binding) return;
+    XTelnetServer_stop(&binding->telnet);
+    /* [2026-12-11 xconsole-backend-leak 根修] Telnet 栈是绑定槽里的**内嵌
+     * 栈对象**（XConsoleShellXTcpServerBinding.telnet），close 之后调用方
+     * （closeSession / 槽复用）会 memset 整个绑定。旧实现只 stop 不析构
+     * ⇒ 协议栈自身的信号簿记（XObject 的 m_signalSlot：本栈作为接收者
+     * 的反查管理器 + setup 时 8 条自连接）指针被 memset 抹掉后无法回收
+     * ⇒ 每个连接漏一套（ASan 实测 20 轮×3 连接 = 60 套/86864B）。
+     * XClassDeinit 走 VXTelnetServer_deinit：stop（断开 readyRead）→
+     * XObject_deinit（XSignalSlot_delete 释放管理器）。SSH 分支的
+     * xcs_tcpserver_ssh_close 已用 XClassDelete 做同等收口。 */
+    XClassDeinit((XClass*)&binding->telnet);
 }
 #endif /* XCONSOLE_SHELL_TELNET_PROTOCOL_ON */
 
@@ -697,7 +709,7 @@ bool XConsoleShellXTcpServerAdapter_initProtocol(
 {
     if (!adapter || !shell || !server ||
         !xcs_tcpserver_protocol_available(protocol)) return false;
-    memset(adapter, 0, sizeof(*adapter));
+    XMemset(adapter, 0, sizeof(*adapter));
     adapter->shell = shell;
     adapter->server = server;
     adapter->protocol = protocol;
@@ -880,7 +892,7 @@ bool XConsoleShellXTcpServerAdapter_closeSession(XConsoleShellXTcpServerAdapter*
         }
         if (ops) ops->close(binding);
         if (!XConsoleShell_closeSession(adapter->shell, session)) return false;
-        memset(binding, 0, sizeof(*binding));
+        XMemset(binding, 0, sizeof(*binding));
         return true;
     }
     return false;

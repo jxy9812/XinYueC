@@ -57,7 +57,7 @@ static void xft_fail(XLinkFileTransfer* t, uint8_t status, const char* text)
         size_t n = XStrlen(text);
         if (n >= sizeof(t->m_statusText))
             n = sizeof(t->m_statusText) - 1u;
-        memcpy(t->m_statusText, text, n);
+        XMemcpy(t->m_statusText, text, n);
         t->m_statusText[n] = '\0';
     }
     else {
@@ -127,7 +127,7 @@ static void xft_sendOpenAck(XLinkFileTransfer* t, bool accepted, uint8_t status,
         return;
     if (textLen > XLINK_FILE_TEXT_BYTES)
         textLen = XLINK_FILE_TEXT_BYTES;
-    memset(&ack, 0, sizeof(ack));
+    XMemset(&ack, 0, sizeof(ack));
     ack.m_accepted = accepted ? 1u : 0u;
     ack.m_status = status;
     ack.m_textLen = (uint16_t)textLen;
@@ -136,7 +136,7 @@ static void xft_sendOpenAck(XLinkFileTransfer* t, bool accepted, uint8_t status,
     ack.m_startOffset = startOffset;
     ack.m_totalSize = t->m_totalSize;   /* 下载方向由本端（接收方）告知真实大小 */
     if (textLen > 0)
-        memcpy(ack.m_text, text, textLen);
+        XMemcpy(ack.m_text, text, textLen);
     if (XLinkFile_encodeOpenAck(&ack, buf, sizeof(buf), &len))
         (void)xft_send(t, XLinkFileCode_OpenAck, buf, (uint32_t)len);
 }
@@ -168,12 +168,12 @@ static void xft_sendAbortAndFail(XLinkFileTransfer* t, uint8_t status,
         return;
     if (textLen > XLINK_FILE_TEXT_BYTES)
         textLen = XLINK_FILE_TEXT_BYTES;
-    memset(&abortMsg, 0, sizeof(abortMsg));
+    XMemset(&abortMsg, 0, sizeof(abortMsg));
     abortMsg.m_status = status;
     abortMsg.m_byPeer = 0;
     abortMsg.m_textLen = (uint16_t)textLen;
     if (textLen > 0)
-        memcpy(abortMsg.m_text, text, textLen);
+        XMemcpy(abortMsg.m_text, text, textLen);
     if (XLinkFile_encodeAbort(&abortMsg, buf, sizeof(buf), &len))
         (void)xft_send(t, XLinkFileCode_Abort, buf, (uint32_t)len);
     xft_fail(t, status, text);
@@ -223,7 +223,7 @@ static bool xft_hashOpenFile(XFile* file, uint8_t outHash[32])
     data = XByteArray_constData(digest);
     digestSize = (int64_t)XByteArray_size_base(digest);
     if (data && digestSize == 32) {
-        memcpy(outHash, data, 32);
+        XMemcpy(outHash, data, 32);
         ok = true;
     }
     XClassDelete((XClass*)digest);
@@ -284,7 +284,7 @@ static bool xft_hashFile(const char* path, uint8_t outHash[32])
     data = XByteArray_constData(digest);
     digestSize = (int64_t)XByteArray_size_base(digest);
     if (data && digestSize == 32) {
-        memcpy(outHash, data, 32);
+        XMemcpy(outHash, data, 32);
         ok = true;
     }
     XClassDelete((XClass*)digest);
@@ -321,7 +321,7 @@ void XLinkFileTransfer_init(XLinkFileTransfer* transfer)
 {
     if (!transfer)
         return;
-    memset(transfer, 0, sizeof(*transfer));
+    XMemset(transfer, 0, sizeof(*transfer));
     transfer->m_state = XLinkFileTransferState_Idle;
 }
 
@@ -440,7 +440,7 @@ static bool xft_beginSender(XLinkFileTransfer* t, XLinkSession* session,
         t->m_sha256Valid = xft_hashFile(localPath, t->m_sha256);
     }
 
-    memset(&open, 0, sizeof(open));
+    XMemset(&open, 0, sizeof(open));
     open.m_mode = (uint8_t)mode;
     open.m_flags = flags;
     open.m_nameLen = (uint16_t)nameLen;
@@ -448,7 +448,7 @@ static bool xft_beginSender(XLinkFileTransfer* t, XLinkSession* session,
     open.m_windowBytes = t->m_windowBytes;
     open.m_totalSize = totalSize;
     open.m_startOffset = 0;
-    memcpy(open.m_name, remoteName, nameLen);
+    XMemcpy(open.m_name, remoteName, nameLen);
     if (!XLinkFile_encodeOpen(&open, buf, sizeof(buf), &len)) {
         xft_fail(t, XLinkFileStatus_Protocol, "encode open failed");
         return false;
@@ -848,13 +848,13 @@ static void xft_onFinish(XLinkFileTransfer* t, const uint8_t* payload,
                              "cannot verify local file");
         return;
     }
-    if (memcmp(actual, finish.m_sha256, 32) != 0) {
+    if (XMemcmp(actual, finish.m_sha256, 32) != 0) {
         xft_sendAbortAndFail(t, XLinkFileStatus_Checksum,
                              "sha256 mismatch");
         return;
     }
 
-    memset(&ackResult, 0, sizeof(ackResult));
+    XMemset(&ackResult, 0, sizeof(ackResult));
     ackResult.m_ok = 1;
     ackResult.m_status = XLinkFileStatus_Ok;
     ackResult.m_textLen = 0;
@@ -985,7 +985,14 @@ static void xft_senderPump(XLinkFileTransfer* t)
     }
     if (!xft_send(t, XLinkFileCode_Data, buf, (uint32_t)len)) {
         XFree_System(buf);
-        /* 发送队列满属于背压：不失败，下一轮再试。 */
+        /* 发送队列满属于背压：不失败，下一轮再试。
+         * [2026-12-13 评审根修] 本块已由 XIODevice_read_1 从文件读出（文件
+         * 位置前进了 got），但 t->m_offset 未推进。旧实现直接 return ⇒ 下一轮
+         * 从「下一块」读，跳过的 got 字节永远不会再发（大文件会静默少数据、
+         * 收尾 SHA-256 必失败）。把文件位置回退到本块起点（t->m_offset 是
+         * 待发下一字节的逻辑偏移，与读位置同源）。 */
+        (void)XIODevice_seek_base((XIODevice*)t->m_file,
+                                  (int64_t)t->m_offset);
         return;
     }
     XFree_System(buf);
@@ -1016,13 +1023,13 @@ static void xft_senderFinish(XLinkFileTransfer* t)
                                  "cannot hash local file");
             return;
         }
-        memcpy(t->m_sha256, hash, 32);
+        XMemcpy(t->m_sha256, hash, 32);
         t->m_sha256Valid = true;
     }
-    memcpy(hash, t->m_sha256, 32);
-    memset(&finish, 0, sizeof(finish));
+    XMemcpy(hash, t->m_sha256, 32);
+    XMemset(&finish, 0, sizeof(finish));
     finish.m_totalSize = t->m_totalSize;
-    memcpy(finish.m_sha256, hash, 32);
+    XMemcpy(finish.m_sha256, hash, 32);
     if (!XLinkFile_encodeFinish(&finish, buf, sizeof(buf), &len)) {
         xft_sendAbortAndFail(t, XLinkFileStatus_Protocol, "encode finish");
         return;
@@ -1068,7 +1075,7 @@ void XLinkFileTransfer_pump(XLinkFileTransfer* transfer, uint32_t nowMs)
                                    : NULL;
             if (name)
                 nameLen = strlen(name);
-            memset(&open, 0, sizeof(open));
+            XMemset(&open, 0, sizeof(open));
             open.m_mode = (uint8_t)transfer->m_mode;
             open.m_flags = transfer->m_flags;
             open.m_nameLen = (uint16_t)nameLen;
@@ -1083,7 +1090,7 @@ void XLinkFileTransfer_pump(XLinkFileTransfer* transfer, uint32_t nowMs)
                （实测：Force 上传 154ms 即 Failed、done=0，而首发 Open 若未
                受理就会走到这里）。 */
             if (name && nameLen > 0)
-                memcpy(open.m_name, name, nameLen);
+                XMemcpy(open.m_name, name, nameLen);
             if (name && nameLen > 0 && nameLen < XLINK_FILE_NAME_BYTES
                 && XLinkFile_encodeOpen(&open, buf, sizeof(buf), &len)
                 && xft_send(transfer, XLinkFileCode_Open, buf, (uint32_t)len)) {

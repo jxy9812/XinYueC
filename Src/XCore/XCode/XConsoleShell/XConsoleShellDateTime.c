@@ -8,6 +8,7 @@
  */
 
 #include "XConsoleShell_Protected.h"
+#include "XMemory.h"
 
 #if XCONSOLE_SHELL_ON && XCONSOLE_SHELL_COMMAND_ON && XCONSOLE_SHELL_IO_ON && \
     XCONSOLE_SHELL_DATETIME_ON && XCONSOLE_SHELL_DATE_ON
@@ -36,7 +37,7 @@ static bool xcsdt_append(char* output, size_t capacity, size_t* length,
 {
     if (!output || !length || *length >= capacity ||
         textLength >= capacity - *length) return false;
-    if (textLength) memcpy(output + *length, text, textLength);
+    if (textLength) XMemcpy(output + *length, text, textLength);
     *length += textLength;
     output[*length] = '\0';
     return true;

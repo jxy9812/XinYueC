@@ -430,10 +430,19 @@ static int labels_label(void)
                     "XLabel selectedText=UTF-16 码元切片 ell");
         XClassDelete((XClass*)sel);
     }
-    /* 任一参数 -1 清除选择（Qt setSelection 语义）。 */
+    /* 〔2026-12-10 订正〕Qt QTextCursor::setPosition 对越界 start 直接拒
+     * （qtextcursor.cpp:1121-1144）⇒ setSelection(-1,·) 是**无操作**，原选区保留。
+     * 旧断言「清除选择」锁的正是被 F2 修掉的相反行为。 */
     XLabel_setSelection(&selectable, -1, 0);
-    XAPI_EXPECT(!XLabel_hasSelectedText(&selectable),
-                "XLabel setSelection(-1,·) 清除选择");
+    {
+        XString* keep = XLabel_selectedText(&selectable);
+        XAPI_EXPECT(XLabel_hasSelectedText(&selectable) &&
+                        XLabel_selectionStart(&selectable) == 1 &&
+                        keep != NULL &&
+                        XString_equals_utf8(keep, "ell", XChar_CaseSensitive),
+                    "XLabel setSelection(-1,·) 无操作，保留原选区（Qt 口径）");
+        if (keep) XClassDelete((XClass*)keep);
+    }
     /* 终点越界：Qt QLabel::setSelection（qlabel.cpp:700-710）走
      * QTextCursor::setPosition(pos+length, KeepAnchor)——位置越界被拒，
      * 光标停在起点 ⇒ **塌陷为无选区**（不是"截短到文本末"）。本机 Qt 6.8

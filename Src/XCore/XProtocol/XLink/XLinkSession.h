@@ -742,6 +742,19 @@ uint32_t XLinkSession_pendingBytes(const XLinkSession* self);
 bool XLinkSession_stats(const XLinkSession* self, XLinkSessionStats* out);
 
 /**
+ * @brief      获取**最近一次**会话复位的原因短标签（诊断用）。
+ * @return     静态字符串（"none" 表示本进程尚未发生过带标注的复位）；
+ *             可能取值包括 "heartbeat-silence"（收方向静默判线）、
+ *             "tx-silence"（发方向判线）、"tx-desync"（推送失步踢线）、
+ *             "auth-timeout"、"protocol-error"、"peer-disconnected"、
+ *             "goodbye" 等。
+ * @note       仅用于现场/门禁定位「会话为何被回收」：判线是链路莫名断开
+ *             最常见的终局，光看状态位分不清「对端没发 / 我方没读到」。
+ *             进程级单值（不随会话对象区分），多会话场景取最后一次。
+ */
+const char* XLinkSession_lastResetReason(void);
+
+/**
  * @brief      刷新链路活跃时间（抑制静默判线）。
  * @param      self 会话对象；传入 NULL 时函数不执行任何操作。
  * @param      nowMs 当前单调毫秒（0 = 由库内取时）。

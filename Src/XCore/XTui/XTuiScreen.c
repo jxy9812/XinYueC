@@ -4,6 +4,7 @@
  */
 
 #include "XTuiScreen.h"
+#include "XMemory.h"
 
 #if XTUI_ON && XTUI_SCREEN_ON
 #include <string.h>
@@ -38,7 +39,7 @@ static void clearCell(XTuiCell* cell)
 {
     if (!cell)
         return;
-    memset(cell, 0, sizeof(*cell));
+    XMemset(cell, 0, sizeof(*cell));
     cell->m_utf8[0] = ' ';
     cell->m_utf8[1] = '\0';
     cell->m_fg = 0xFF;
@@ -87,9 +88,9 @@ static void VXTuiScreen_copy(XTuiScreen* dest, const XTuiScreen* src)
     size_t count = (size_t)src->m_width * (size_t)src->m_height;
 #if XTUI_SCREEN_DYNAMIC_BUFFER
     if (dest->m_cells && src->m_cells)
-        memcpy(dest->m_cells, src->m_cells, count * sizeof(XTuiCell));
+        XMemcpy(dest->m_cells, src->m_cells, count * sizeof(XTuiCell));
 #else
-    memcpy(dest->m_cells, src->m_cells, count * sizeof(XTuiCell));
+    XMemcpy(dest->m_cells, src->m_cells, count * sizeof(XTuiCell));
 #endif
     dest->m_cursor = src->m_cursor;
 }
@@ -112,7 +113,7 @@ static void VXTuiScreen_move(XTuiScreen* dest, XTuiScreen* src)
     dest->m_cells = src->m_cells;
     src->m_cells = NULL;
 #else
-    memcpy(dest->m_cells, src->m_cells, sizeof(dest->m_cells));
+    XMemcpy(dest->m_cells, src->m_cells, sizeof(dest->m_cells));
 #endif
     src->m_width = 0;
     src->m_height = 0;
@@ -139,7 +140,7 @@ void XTuiScreen_init(XTuiScreen* screen)
 {
     if (!screen)
         return;
-    memset(((XClass*)screen) + 1, 0, sizeof(XTuiScreen) - sizeof(XClass));
+    XMemset(((XClass*)screen) + 1, 0, sizeof(XTuiScreen) - sizeof(XClass));
     XClass_init(screen);
     XClassGetVtable(screen) = XTuiScreen_class_init();
     screen->m_width = 1;
@@ -310,7 +311,7 @@ bool XTuiScreen_setCell(XTuiScreen* screen, int x, int y,
         size_t len = strlen(utf8);
         if (len > XTUI_CELL_UTF8_MAX)
             len = XTUI_CELL_UTF8_MAX;
-        memcpy(cell->m_utf8, utf8, len);
+        XMemcpy(cell->m_utf8, utf8, len);
         cell->m_utf8[len] = '\0';
     }
     cell->m_fg = XTuiColor_toIndex(&fg);
@@ -343,7 +344,7 @@ int XTuiScreen_writeText(XTuiScreen* screen, int x, int y, const char* text, int
         if (length >= 0 && pos + (int)clen > length)
             break;
         char buf[XTUI_CELL_UTF8_MAX + 1];
-        memcpy(buf, text + pos, clen);
+        XMemcpy(buf, text + pos, clen);
         buf[clen] = '\0';
         XTuiScreen_setCell(screen, x, y, buf, XTUI_COLOR_DEFAULT, XTUI_COLOR_DEFAULT, 0);
         x += 1;
@@ -393,9 +394,9 @@ bool XTuiScreen_equal(const XTuiScreen* a, const XTuiScreen* b)
 #if XTUI_SCREEN_DYNAMIC_BUFFER
     if (!a->m_cells || !b->m_cells)
         return false;
-    return memcmp(a->m_cells, b->m_cells, count * sizeof(XTuiCell)) == 0;
+    return XMemcmp(a->m_cells, b->m_cells, count * sizeof(XTuiCell)) == 0;
 #else
-    return memcmp(a->m_cells, b->m_cells, count * sizeof(XTuiCell)) == 0;
+    return XMemcmp(a->m_cells, b->m_cells, count * sizeof(XTuiCell)) == 0;
 #endif
 }
 

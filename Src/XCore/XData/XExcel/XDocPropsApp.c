@@ -28,7 +28,7 @@ XDocPropsApp* XDocPropsApp_create(XAbstractOOXmlFile_CreateFlag flag)
 {
     XDocPropsApp* self = (XDocPropsApp*)XMalloc_System(sizeof(XDocPropsApp));
     if (!self) return NULL;
-    memset(self, 0, sizeof(XDocPropsApp));
+    XMemset(self, 0, sizeof(XDocPropsApp));
     XAbstractOOXmlFile_init(&self->m_base, flag);
     self->m_titlesOfPartsList = XStringList_create();
     self->m_headingPairsList = XVector_Create(XDocPropsAppHeadingPair);
@@ -289,7 +289,7 @@ bool XDocPropsApp_saveToXmlData(const XDocPropsApp* self, uint8_t** outData, siz
     if (!XXmlStreamWriter_hasError(writer) && size > 0) {
         *outData = (uint8_t*)XMalloc_System(size + 1);
         if (*outData) {
-            memcpy(*outData, XByteArray_data(buffer), size);
+            XMemcpy(*outData, XByteArray_data(buffer), size);
             (*outData)[size] = '\0';
             *outLen = size;
         }

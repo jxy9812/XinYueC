@@ -26,7 +26,7 @@
 XDrawingAnchor* XDrawingAnchor_create(XDrawing* drawing, XDrawingAnchor_ObjectType objectType) {
     XDrawingAnchor* self = (XDrawingAnchor*)XMalloc_System(sizeof(XDrawingAnchor));
     if (!self) return NULL;
-    memset(self, 0, sizeof(XDrawingAnchor));
+    XMemset(self, 0, sizeof(XDrawingAnchor));
     self->m_drawing = drawing;
     self->m_objectType = objectType;
     self->m_id = 1;
@@ -175,7 +175,7 @@ static int XDrawingAnchor_attribute_int(const XXmlStreamAttributes* attributes, 
 }
 
 static bool XDrawingAnchor_read_marker(XXmlStreamReader* reader, XlsxMarker* out) {
-    memset(out, 0, sizeof(XlsxMarker));
+    XMemset(out, 0, sizeof(XlsxMarker));
     while (!XXmlStreamReader_atEnd(reader)) {
         int tt = XXmlStreamReader_readNext(reader);
         if (tt == XXmlStream_StartElement) {

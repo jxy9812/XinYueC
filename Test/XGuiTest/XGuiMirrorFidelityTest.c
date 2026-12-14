@@ -78,7 +78,7 @@ static int mf_visible;
 static bool mf_probe(XPlatformDisplayInfo* outInfo)
 {
     if (!outInfo) return true;
-    memset(outInfo, 0, sizeof(*outInfo));
+    XMemset(outInfo, 0, sizeof(*outInfo));
     outInfo->m_width = MF_PANEL_W;
     outInfo->m_height = MF_PANEL_H;
     outInfo->m_format = XImageFormat_RGB16;
@@ -254,7 +254,7 @@ static int mf_compareMirror(XGuiClient* client, int barH,
         char path[128];
         FILE* f;
         int band[MF_HOST_H / 16 + 1];
-        memset(band, 0, sizeof(band));
+        XMemset(band, 0, sizeof(band));
         snprintf(path, sizeof(path), "/tmp/mfc_%s_snap.ppm",
                  tag ? tag : "x");
         f = fopen(path, "wb");

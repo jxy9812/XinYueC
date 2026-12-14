@@ -11,6 +11,7 @@
  */
 
 #include "XCanOpen_config.h"
+#include "XMemory.h"
 #if XPROTOCOL_ON
 #if XCAN_ON
 #if XCANOPEN_ON
@@ -252,7 +253,7 @@ bool XCanOpenDictionary_addCiA301Defaults(XCanOpenDictionary* od, uint8_t nodeId
     if (nodeId < XCANOPEN_NODE_ID_MIN || nodeId > XCANOPEN_NODE_ID_MAX) return false;
 
     for (i = 0; i < XCANOPEN_CIA301_DEFAULT_COUNT; ++i) {
-        memset(&entry, 0, sizeof(entry)); /* 栈上局部结构体入容器：先 memset */
+        XMemset(&entry, 0, sizeof(entry)); /* 栈上局部结构体入容器：先 memset */
         entry.m_index = kCiA301DefaultTable[i].m_index;
         entry.m_subIndex = kCiA301DefaultTable[i].m_subIndex;
         entry.m_type = kCiA301DefaultTable[i].m_type;
@@ -263,7 +264,7 @@ bool XCanOpenDictionary_addCiA301Defaults(XCanOpenDictionary* od, uint8_t nodeId
              * MSVC 无 strncpy 弃用警告，改 memcpy+手动截断补 0）。 */
             size_t slen = strlen(kCiA301DefaultTable[i].m_str);
             if (slen > sizeof(entry.m_str) - 1u) slen = sizeof(entry.m_str) - 1u;
-            memcpy(entry.m_str, kCiA301DefaultTable[i].m_str, slen);
+            XMemcpy(entry.m_str, kCiA301DefaultTable[i].m_str, slen);
             entry.m_str[slen] = '\0';
         } else {
             entry.m_value.m_u32 = kCiA301DefaultTable[i].m_u32;
@@ -272,7 +273,7 @@ bool XCanOpenDictionary_addCiA301Defaults(XCanOpenDictionary* od, uint8_t nodeId
     }
 
     /* 第 16 条：0x1014 COB-ID EMCY = 0x80 + nodeId（唯一依赖 nodeId 的条目） */
-    memset(&entry, 0, sizeof(entry));
+    XMemset(&entry, 0, sizeof(entry));
     entry.m_index = 0x1014u;
     entry.m_subIndex = 0u;
     entry.m_type = (uint8_t)XCanOpenOdType_Uint32;

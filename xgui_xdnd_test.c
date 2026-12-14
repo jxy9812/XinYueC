@@ -69,7 +69,11 @@ static void xdnd_dropEvent(XWindow* self, XEvent* event)
     XdndProbeWindow* probe = (XdndProbeWindow*)self;
     XDropEvent* drop = (XDropEvent*)event;
     XString* mime = XDropEvent_mimeType(drop);
-    XString* data = XDropEvent_data(drop);
+    /* [2026-12-13 类型口径根修] XDropEvent_data 已改为 XByteArray 字节流
+     * （XDND 载荷二进制透明）；旧测试仍当 XString* 读 ⇒ XString_toUtf8
+     * 对 XByteArray 解引用 ⇒ 段错误（gdb 实测 xgui_xdnd_test.c:80）。
+     * 与 XGuiRegression 的 XDropEvent 用例同口径：按字节拷贝 + 补 NUL。 */
+    XByteArray* data = XDropEvent_data(drop);
     ++probe->dropCount;
     probe->dropPosition = XDropEvent_position(drop);
     if (mime) {
@@ -77,7 +81,10 @@ static void xdnd_dropEvent(XWindow* self, XEvent* event)
         XClassDelete((XClass*)mime);
     }
     if (data) {
-        strncpy(probe->data, XString_toUtf8(data), sizeof(probe->data) - 1u);
+        size_t n = XByteArray_size_base(data);
+        if (n >= sizeof(probe->data)) n = sizeof(probe->data) - 1u;
+        if (n > 0) memcpy(probe->data, XByteArray_data(data), n);
+        probe->data[n] = '\0';
         XClassDelete((XClass*)data);
     }
     XEvent_accept(event);

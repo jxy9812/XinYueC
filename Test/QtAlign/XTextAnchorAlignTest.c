@@ -39,6 +39,14 @@
  *               优先」取实文（任务书 ② 的「不动」前提已登记冲突）。
  *             - **空锚点早退**：qtextedit.cpp:2376-2377 `name.isEmpty()
  *               return;`，vbar 不动（探针 case3：before=0 after=0）。
+ *             - **不可见 ⇒ 挂起、show 首帧消费（SCROLLANCHOR 2026-12-10）**：
+ *               qtextedit.cpp:2379-2382 `if (!isVisible()) { d->
+ *               anchorToScrollToWhenVisible = name; return; }` + showEvent
+ *               :1892-1903（消费后清空）。不可见时滚动范围未建，立即
+ *               setValue 会被钳成 0 且显示后无补滚，整次调用丢失。锁定点：
+ *               隐藏期间调用不滚动（值不变，杀死旧的「立即 setValue」）、
+ *               重新 show 后滚到目标（杀死「无补滚」）、消费后不重放、
+ *               单槽后调盖前调（qtextedit_p.h:99 单 QString 槽）。
  *             - **Markdown 标题不自动建锚点**：探针 case6 实测
  *               setMarkdown("# Title") 后 document()->toHtml() 无
  *               `<a name`，scrollToAnchor("Title") 按未命中处理 ⇒ 本测
@@ -128,6 +136,12 @@ static XTextEdit* xta_setup(XWidget** hostOut, XScrollBar** vsbOut,
         return NULL;
     }
     XWidget_resize((XWidget*)te, 360, 100);
+    /* [SCROLLANCHOR 2026-12-10] 宿主必须显示：scrollToAnchor 的「不可见
+     * ⇒ 挂起」闸按 Qt isVisible 口径判定（子件生效可见要求父链可见）。
+     * 旧夹具只 show 子控件、宿主恒隐藏 ⇒ te 生效不可见，新闸下逐用例
+     * 全部挂起不滚（旧行为「不判可见性」恰被这条夹具隐式依赖）。宿主
+     * 在位 ⇒ SHOW 事件沿树传播，te 生效可见，可见路径断言保持原口径。 */
+    XWidget_show(host);
     XWidget_show((XWidget*)te);
     if (hostOut) *hostOut = host;
     if (vsbOut)
@@ -553,6 +567,104 @@ XQ_TEST(XTextAnchor, nullAndEmptyAnchorSafety)
     XQ_EQ_I64(XTextDocument_anchorPosition(NULL, "sec2"), -1);
     XQ_EQ_I64(XTextDocument_anchorPosition(doc, NULL), -1);
     XQ_EQ_I64(XTextDocument_anchorPosition(doc, ""), -1);
+
+    XClassDelete((XClass*)host);
+}
+
+/** @brief ⑨ 不可见 ⇒ 挂起不滚，show 首帧消费（SCROLLANCHOR 2026-12-10）。
+ *  @details Qt 6.8 实文：qtextedit.cpp:2379-2382 不可见时只把名字存进
+ *           anchorToScrollToWhenVisible 就返回（不碰滚动条）；showEvent
+ *           :1892-1903 已可见才 scrollToAnchor 并清空。旧行为（不判可见性
+ *           立即 setValue）被第一段断言杀死：隐藏期间调用后滚动值必须
+ *           保持 0（旧实现会立即跳到目标行）；旧行为「无挂起」被第二段
+ *           断言杀死：重新 show 后滚动值必须等于目标行顶（旧实现 show
+ *           不做任何补滚，值仍是 0）。第三段锁「消费后不重放」——挂起槽
+ *           是一次性（Qt 清槽后无再消费点）。 */
+XQ_TEST(XTextAnchor, hiddenAnchorPendsUntilShown)
+{
+    XWidget* host = NULL;
+    XScrollBar* vsb = NULL;
+    XTextEdit* te;
+    char html[4096];
+    int lineH = 0;
+    int expected;
+    te = xta_setup(&host, &vsb, &lineH);
+    XQ_REQUIRE(te != NULL && host != NULL && vsb != NULL);
+    XQ_REQUIRE(lineH > 0);
+    xta_buildHtml(html, sizeof(html),
+                  "<p><a name=\"sec2\"></a>ANCHOR-TARGET</p>", NULL);
+    XTextEdit_setHtml(te, html);
+    XTextEdit_setRichPreview(te, true);
+    expected = XTA_ANCHOR_AT * lineH;
+    XQ_CHECK_MSG(XScrollBar_maximum(vsb) > expected,
+                 "滚动范围应盖过目标行（max=%d expected=%d）",
+                 XScrollBar_maximum(vsb), expected);
+
+    /* 基线：可见路径不受本批影响（调用即滚到目标行）。 */
+    XScrollBar_setValue(vsb, 0);
+    XTextEdit_scrollToAnchor(te, "sec2");
+    XQ_EQ_I64(XScrollBar_value(vsb), expected);
+
+    /* 隐藏期间调用：不得碰滚动条（旧行为立即 setValue(expected) ⇒ 红）。 */
+    XWidget_hide((XWidget*)te);
+    XScrollBar_setValue(vsb, 0);
+    XTextEdit_scrollToAnchor(te, "sec2");
+    XQ_EQ_I64(XScrollBar_value(vsb), 0);
+
+    /* 重新 show：首帧消费挂起锚点，滚到目标行（旧行为无补滚 ⇒ 值仍 0 ⇒ 红）。 */
+    XWidget_show((XWidget*)te);
+    XQ_EQ_I64(XScrollBar_value(vsb), expected);
+
+    /* 消费后不重放：槽已清，再走一次 hide/show 不再滚动。 */
+    XScrollBar_setValue(vsb, 0);
+    XWidget_hide((XWidget*)te);
+    XWidget_show((XWidget*)te);
+    XQ_EQ_I64(XScrollBar_value(vsb), 0);
+
+    XClassDelete((XClass*)host);
+}
+
+/** @brief ⑩ 挂起槽单槽覆盖写：后调盖前调（qtextedit_p.h:99 单 QString）。
+ *  @details Qt 挂起槽是一个 QString，隐藏期间连续两次 scrollToAnchor，
+ *           show 时只滚**最后一次**的目标。两锚点分处第 5 / 25 块，
+ *           隐藏期间先 "first" 后 "second"，show 后断言值 = 25×行高——
+ *           旧行为（立即滚动、无挂起）会停在最后一次立即滚动的 25×行高
+ *           值上却**早在隐藏期间就已生效**，故前置断言（隐藏期间值为 0）
+ *           与消费断言（show 后 = 25×行高）合起来同时杀死新旧两种行为
+ *           的错位：旧行为在第一段就红（值非 0），只挂起不消费的实现
+ *           在第二段红（值非 25×行高）。 */
+XQ_TEST(XTextAnchor, hiddenAnchorLastCallWins)
+{
+    XWidget* host = NULL;
+    XScrollBar* vsb = NULL;
+    XTextEdit* te;
+    char html[4096];
+    int lineH = 0;
+    te = xta_setup(&host, &vsb, &lineH);
+    XQ_REQUIRE(te != NULL && host != NULL && vsb != NULL);
+    XQ_REQUIRE(lineH > 0);
+    xta_buildHtml(html, sizeof(html),
+                  "<p><a name=\"first\"></a>FIRST</p>",
+                  "<p><a name=\"second\"></a>SECOND</p>");
+    XTextEdit_setHtml(te, html);
+    XTextEdit_setRichPreview(te, true);
+    XQ_CHECK_MSG(XScrollBar_maximum(vsb) > XTA_DUP_AT * lineH,
+                 "滚动范围应盖过第 25 块（max=%d）", XScrollBar_maximum(vsb));
+
+    XWidget_hide((XWidget*)te);
+    XScrollBar_setValue(vsb, 0);
+    XTextEdit_scrollToAnchor(te, "first");
+    XTextEdit_scrollToAnchor(te, "second");
+    /* 隐藏期间两次调用都不碰滚动条（旧行为已滚到 25×行高 ⇒ 红）。 */
+    XQ_EQ_I64(XScrollBar_value(vsb), 0);
+
+    /* show 只消费最后一次：滚到 second 的块顶。
+       〔2026-12-10 门禁订正〕本 HTML 先在块 5 前插入 first，多顶出一个
+       段落块 ⇒ second 实际落块 XTA_DUP_AT+1（实测 598=26×23）；旧断言按
+       25 算少一块（首跑 598 vs 575 红）。若 last-wins 失效滚到 first，
+       值会是 5×行高=115，仍被本断言杀死。 */
+    XWidget_show((XWidget*)te);
+    XQ_EQ_I64(XScrollBar_value(vsb), (XTA_DUP_AT + 1) * lineH);
 
     XClassDelete((XClass*)host);
 }

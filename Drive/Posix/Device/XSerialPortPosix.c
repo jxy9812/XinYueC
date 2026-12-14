@@ -705,7 +705,7 @@ bool XDeviceSerialPort_platformEnumeratePorts(XDeviceSerialPortPortCollector col
             posixReadAttr(attributePath, serialNumber, sizeof(serialNumber));
         }
 
-        memset(&info, 0, sizeof(info));
+        XMemset(&info, 0, sizeof(info));
         info.m_portName = portName;
         info.m_description = description[0] ? description : NULL;
         info.m_manufacturer = manufacturer[0] ? manufacturer : NULL;

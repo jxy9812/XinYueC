@@ -3612,7 +3612,7 @@ def merge_camera():
               _dec._rebuild == _rb0)
         _dec.close()
     else:
-        skip("§37 E1~E5（PyAV 未安装）")
+        skip("§37 E1~E5", "PyAV 未安装")
 
     # ---- F 段：全屏播放（2026-11-19 用户口径「类似网站视频播放界面」）----
     # [实现口径 2026-11-20 板端触摸实锅] 全屏**不再是独立顶层窗**，改成
@@ -15853,7 +15853,7 @@ def m_logpg_part_live():
     import time
     m_logpg_ensure_client_path()
     if not m_logpg_c_server_available():
-        skip("L 段整体（6100 未开放）")
+        skip("L 段整体", "6100 未开放")
         return
     app = m_logpg_app()
     from hsfsrv_client.bridge import LinkBridge
@@ -26611,10 +26611,22 @@ def run_ttyS4_fidelity():
             if turb:
                 # ★ 核心：站 1 全程在线 —— 恢复期（125ms）被主站间隙（200ms）
                 #   规避，长稳里无一拍失联。哪拍掉线就是间隙没垫住。
-                offline = [d for d in turb if not d.get("v0_online")]
+                #   [2026-12-14 首帧基线豁免] 订阅补发的**首帧快照**在 sim
+                #   第一拍轮询完成前就推下来（恒 offline，实测 frame00）；
+                #   与服务端"首帧只记基线不报"同口径：**只放行首个在线帧
+                #   之前的预热帧**，首个在线帧之后任何 offline 仍判红
+                #   （间隙没垫住的中途失联照抓）。锁的强度不降：稳态帧
+                #   （≥10 帧）必须全在线。
+                first_online = next(
+                    (i for i, d in enumerate(turb) if d.get("v0_online")),
+                    len(turb))
+                offline = [d for d in turb[first_online:]
+                           if not d.get("v0_online")]
+                steady = len(turb) - first_online
                 check("§29 站1 全程在线（恢复期被主站间隙规避）",
-                      not offline,
-                      "offline %d/%d 帧" % (len(offline), len(turb)))
+                      not offline and steady >= 10,
+                      "offline %d/%d 帧（预热 %d 帧豁免；稳态 %d 帧）"
+                      % (len(offline), len(turb), first_online, steady))
                 consts = sorted({d.get("v0_ntu") for d in turb
                                  if d.get("v0_online")})
                 check("§29 站1 浊度恒定 2.29（×100=229 逐帧不动；实测 20 轮恒定）",
@@ -28499,6 +28511,13 @@ def _tf_scan_text_controls(page, host, stats=None):
                 continue          # 富文本：布局自适应，不按纯文本量
             if w.wordWrap():
                 continue          # 能换行 ⇒ 看得到全文
+            # [2026-12-14 滚动文字放行] MarqueeLabel 超宽时横向循环滚动
+            # （widgets.py：sizeHint 宽压 0 + 定时器滚动），全文按时间可达
+            # ⇒ 与 wordWrap 同口径不算硬裁。按类名判（不 import，避免
+            # 扫描器与产品 UI 类耦合；isinstance 也行但类在本文件多处
+            # 延迟 import，字符串判更稳）。
+            if type(w).__name__ == "MarqueeLabel":
+                continue
         elif isinstance(w, (QCheckBox, QRadioButton)):
             text = w.text()
         elif isinstance(w, QLineEdit):

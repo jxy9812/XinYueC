@@ -6,6 +6,7 @@
  *             显示"的宽容结构）。
  */
 #include "HsfLinkConfig.h"
+#include "XMemory.h"
 
 #include "XBson.h"
 #include "XBsonArray.h"
@@ -158,7 +159,7 @@ bool HsfConfig_parse(const uint8_t* data, uint32_t len, HsfConfig* out)
     };
 
     if (!out) return false;
-    memset(out, 0, sizeof(*out));
+    XMemset(out, 0, sizeof(*out));
     doc = XBsonDocument_create();
     if (!doc) return false;
     if (!XBsonDocument_from_bytes(doc, data, len)) {

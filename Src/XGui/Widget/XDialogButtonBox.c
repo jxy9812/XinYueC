@@ -112,6 +112,7 @@ static void xdb_trackShow(XDialogButtonBox* self, XAbstractButton* button);
 static int xdb_hiddenIndexOf(const XDialogButtonBox* self,
                              const XAbstractButton* button);
 static void xdb_hiddenDestroyedSlot(XObject* receiver, XVarList* args);
+static void xdb_syncAllButtons(XDialogButtonBox* self);
 static bool VX_dialogButtonBox_eventFilter(XObject* self, XObject* watched,
                                            XEvent* event);
 
@@ -1018,6 +1019,12 @@ static void VX_dialogButtonBox_deinit(XDialogButtonBox* self)
         XClassDelete(self->m_standards);
         self->m_standards = NULL;
     }
+    /* SP-02：全量视图容器随盒释放（元素是借用指针，不拥有按钮本体——
+     * 按钮的回收走 m_hidden/m_bridges 的既有路径）。 */
+    if (self->m_allButtons) {
+        XClassDelete(self->m_allButtons);
+        self->m_allButtons = NULL;
+    }
     XClass_Deinit_Parent(XWidget, (XWidget*)self);
 }
 
@@ -1076,6 +1083,9 @@ static void xdb_trackHide(XDialogButtonBox* self, XAbstractButton* button)
     (void)XObject_connect((XObject*)button, XSignal(XObject_destroyed_signal),
                           (XObject*)self, xdb_hiddenDestroyedSlot,
                           XConnectionType_Direct);
+    /* SP-02：视图同步——成员从可见段挪到隐藏段**尾部**（Qt allButtons
+     * 口径：hide 不减员，只改列位）。 */
+    xdb_syncAllButtons(self);
     xdb_relayout(self);
 }
 
@@ -1105,6 +1115,9 @@ static void xdb_trackShow(XDialogButtonBox* self, XAbstractButton* button)
         XVector_push_back_1_base(self->m_bridges, &hb.m_bridge);
     XWidget_setParent((XWidget*)hb.m_button, (XWidget*)self, 0);
     xdb_sortByRole(self);
+    /* SP-02：视图同步——成员从隐藏段回到可见段桶位（Qt ShowToParent 分支
+     * addButton(button, role, DoLayout, SkipConnect) 同位）。 */
+    xdb_syncAllButtons(self);
     xdb_relayout(self);
 }
 
@@ -1127,6 +1140,10 @@ static void xdb_hiddenDestroyedSlot(XObject* receiver, XVarList* args)
         XVector_remove_base(self->m_hidden, idx, 1);
         if (hb.m_bridge) xdb_bridgeDestroyDeferred(hb.m_bridge, false);
     }
+    /* SP-02：视图同步必须跟上——buttons() 的全量视图现含隐藏段指针，
+     * 摘隐藏表后不重建会把**已析构按钮的悬空指针**留在 buttons() 里
+     * （旧口径 buttons()=m_buttons 不含隐藏段，无此暴露）。 */
+    xdb_syncAllButtons(self);
 }
 
 /** @brief 成员按钮事件过滤器：只跟踪 Hide/Show，其余放行。 */
@@ -1145,6 +1162,43 @@ static bool VX_dialogButtonBox_eventFilter(XObject* self, XObject* watched,
     else if (type == XEVENT_TYPE_SHOW)
         xdb_trackShow(box, (XAbstractButton*)watched);
     return false;
+}
+
+/* ==================== SP-02：buttons() 全量视图（allButtons 层） ==================== */
+
+/** @brief 重建全量成员视图（可见角色桶序 + 隐藏尾部追加）。
+ *  @details 对标 Qt QDialogButtonBox::buttons() →
+ *           QDialogButtonBoxPrivate::allButtons（qdialogbuttonbox.cpp:681-688）：
+ *           `ret(visibleButtons()); for (hiddenButtons) ret.push_back(...)`
+ *           ——成员 hide 后 buttons() **仍在列**（Qt 文档 "Returns a list of
+ *           all buttons that have been added to the button box"，只是从角色
+ *           桶位挪到尾部）。
+ *           本库可见段 = m_buttons（xdb_sortByRole 维护为 Role 0..NRoles-1
+ *           桶序、桶内登记序，即 Qt visibleButtons 的拼接结果，
+ *           qdialogbuttonbox.cpp:670-679）；隐藏段 = m_hidden 登记序
+ *           （对标 hiddenButtons 追加段）。成员每次增删/摘登记/隐藏/放回后
+ *           整体重建（容器容量保留）；元素是借用指针，本表不拥有按钮本体。 */
+static void xdb_syncAllButtons(XDialogButtonBox* self)
+{
+    int64_t i;
+    int64_t n;
+    if (!self || !self->m_allButtons) return;
+    XVector_clear_base((XContainer*)self->m_allButtons);
+    if (self->m_buttons) {
+        n = XVector_size_base((const XContainer*)self->m_buttons);
+        for (i = 0; i < n; ++i)
+            XVector_push_back_1_base(self->m_allButtons,
+                                     XVector_at_base(self->m_buttons, i));
+    }
+    if (self->m_hidden) {
+        n = XVector_size_base((const XContainer*)self->m_hidden);
+        for (i = 0; i < n; ++i) {
+            XDBHiddenButton* hb =
+                (XDBHiddenButton*)XVector_at_base(self->m_hidden, i);
+            if (hb && hb->m_button)
+                XVector_push_back_1_base(self->m_allButtons, &hb->m_button);
+        }
+    }
 }
 
 XVtable* XDialogButtonBox_class_init(void)
@@ -1180,6 +1234,9 @@ void XDialogButtonBox_init(XDialogButtonBox* self, XWidget* parent,
     self->m_bridges = XVector_Create(XDBBridge*);
     self->m_hidden = XVector_create_ex(XCLASS_DEFAULT_MEMORY_TYPE,
                                        sizeof(XDBHiddenButton), false);
+    /* SP-02：全量视图容器（buttons() 的返回体；空表起步）。 */
+    self->m_allButtons = XVector_create_ex(XCLASS_DEFAULT_MEMORY_TYPE,
+                                           sizeof(XAbstractButton*), false);
     self->m_suppressHideTrack = 0;
     /* 默认方向 = 水平（数值沿用 Qt::Orientation：Horizontal==1、
      * Vertical==2；本机 6.8.3 实测 orientation()==1）。旧实现此处先写
@@ -1310,6 +1367,8 @@ void XDialogButtonBox_addButton(XDialogButtonBox* self,
     XObject_installEventFilter((XObject*)button, (XObject*)self);
     /* P0-E5：成员表按角色分桶（buttons() 对齐 Qt 的桶序拼接口径）。 */
     xdb_sortByRole(self);
+    /* SP-02：视图同步（新增成员进可见段桶位）。 */
+    xdb_syncAllButtons(self);
     xdb_relayout(self);
 }
 
@@ -1363,6 +1422,8 @@ XPushButton* XDialogButtonBox_addButton_3(
         XObject_installEventFilter((XObject*)button, (XObject*)self);
         /* P0-E5：成员表按角色分桶（同 addButton）。 */
         xdb_sortByRole(self);
+        /* SP-02：视图同步（同 addButton）。 */
+        xdb_syncAllButtons(self);
         xdb_relayout(self);
     }
     return button;
@@ -1386,6 +1447,10 @@ void XDialogButtonBox_removeButton(XDialogButtonBox* self,
      * 级联析构（调用方再删即 Double Free）。 */
     (void)xdb_detachIndex(self, (int)index, true);
     XWidget_setParent_2((XWidget*)button, NULL);
+    /* SP-02：视图同步——removeButton 是**真摘除**（Qt removeButton 同时清
+     * 角色桶与 hiddenButtons，qdialogbuttonbox.cpp:736-739），按钮从
+     * buttons() 消失（与 hide 不同）。 */
+    xdb_syncAllButtons(self);
     xdb_relayout(self);
 }
 
@@ -1483,11 +1548,25 @@ void XDialogButtonBox_clear(XDialogButtonBox* self)
         }
     }
     --self->m_suppressHideTrack;
+    /* SP-02：视图同步——clear 只遍历角色桶（隐藏表不触，qdialogbuttonbox
+     * .cpp:642-657 无 hiddenButtons 清理），buttons() 只剩隐藏成员（Qt
+     * allButtons 同口径：隐藏段不因 clear 减员）。 */
+    xdb_syncAllButtons(self);
 }
 
 const XVector* XDialogButtonBox_buttons(const XDialogButtonBox* self)
 {
-    return self ? self->m_buttons : NULL;
+    /* SP-02（2026-12-10 对齐修）：返回**全量视图**（可见角色桶序 + 隐藏
+     * 成员尾部追加），对标 Qt QDialogButtonBox::buttons() →
+     * QDialogButtonBoxPrivate::allButtons（qdialogbuttonbox.cpp:664-668 与
+     * :681-688：`ret(visibleButtons()); for (hiddenButtons) ret.push_back`
+     * ——hide 后成员**仍在列**，只从桶位挪到尾部）。旧口径直接返回
+     * m_buttons（只含可见），与 Qt 的增员语义不符。视图在成员增删
+     * （addButton/addButton_3/removeButton/clear/setStandardButtons）与
+     * 隐藏/放回（trackHide/trackShow）路径由 xdb_syncAllButtons 整体重建。
+     * 借用指针契约不变：禁止释放或修改；两次调用之间无成员变动时指针
+     * 稳定（同一容器，容量保留）。 */
+    return self ? self->m_allButtons : NULL;
 }
 
 XDialogButtonBoxRole XDialogButtonBox_buttonRole(
@@ -1533,17 +1612,25 @@ void XDialogButtonBox_setStandardButtons(
     if (self->m_bridges && self->m_buttons) {
         n = XVector_size_base((const XContainer*)self->m_bridges);
         for (j = n - 1; j >= 0; --j) {
-            XAbstractButton** btn;
+            XAbstractButton** btnSlot;
+            XAbstractButton* button;
             int* stdVal = self->m_standards
                       ? (int*)XVector_at_base(self->m_standards, j)
                       : NULL;
             XDBBridge** bp =
                 (XDBBridge**)XVector_at_base(self->m_bridges, j);
-            btn = self->m_buttons
+            btnSlot = self->m_buttons
                       ? (XAbstractButton**)XVector_at_base(self->m_buttons, j)
                       : NULL;
+            /* 先按**值**取出按钮再摘表（对齐 clear 的同类订正，.c:1515）：
+             * XVector_remove_base 会把后续元素 memcpy 前移，旧实现保存槽位
+             * 指针、在 remove 之后才解引用（靠"末槽残影"才成立）⇒ 同步删
+             * 改为显式取真值，先摘表/信号再同步 delete，全程无悬空读。 */
+            button = btnSlot ? *btnSlot : NULL;
             if (!stdVal || *stdVal == 0)
                 continue; /* 用户按钮：保留成员资格与父级。 */
+            /* 先断开桥接 clicked 连接并把本项从四张平行表摘除（下四行），
+             * 再同步释放按钮本体（下文 XClassDelete）——与 clear 同一顺序。 */
             xdb_bridgeDestroyDeferred(bp ? *bp : NULL, true);
             XVector_remove_base(self->m_bridges, j, 1);
             if (self->m_buttons)
@@ -1552,18 +1639,28 @@ void XDialogButtonBox_setStandardButtons(
                 XVector_remove_base(self->m_roles, j, 1);
             if (self->m_standards)
                 XVector_remove_base(self->m_standards, j, 1);
-            if (btn && *btn) {
+            if (button) {
                 /* 摘除即解除显式焦点链残留（见 xdb_unlinkFocus 注）。 */
-                xdb_unlinkFocus(*btn);
-                /* 盒自建标准按钮归盒所有（§8.0g6）。本路径**仍走**
-                 * deleteLater：Qt 的 setStandardButtons 其实是立即
-                 * qDeleteAll（qdialogbuttonbox.cpp:820-830），这条与 clear
-                 * 同类的偏差本批未动（任务范围只到 clear 的释放路径统一），
-                 * 不要据此认为两者现已同口径。 */
-                XObject_deleteLater((XObject*)*btn);
+                xdb_unlinkFocus(button);
+                /* 盒自建标准按钮归盒所有（§8.0g6）。对标 Qt 6.8.3
+                 * QDialogButtonBox::setStandardButtons 的同步
+                 * `qDeleteAll(oldButtons)`（qdialogbuttonbox.cpp:825-827：
+                 * `const auto oldButtons = d->standardButtonMap.keys();
+                 *  d->standardButtonMap.clear(); qDeleteAll(oldButtons);`）
+                 * ⇒ 在**先摘表、桥接已 disconnect 之后**同步 XClassDelete，
+                 * 函数返回即旧按钮已析构，不再留在对象树里被同拍的默认
+                 * 按钮遍历命中（F2 登记的相邻偏差源头）。与 clear 的
+                 * `delete button`（qdialogbuttonbox.cpp:642-657）同属单一
+                 * 立即释放路径；旧 deleteLater 口径（XObject_deleteLater）
+                 * 已废，断言见 setStandardButtonsDeletesOldStandardsSync。 */
+                XClassDelete((XClass*)button);
             }
         }
         xdb_relayout(self);
+        /* SP-02：视图同步——先按"删除后"收口（setStandardButtons(0) 即
+         * 全空、不再走下方重建循环），随后每枚重建按钮经 addButton_3
+         * 再同步。 */
+        xdb_syncAllButtons(self);
     }
     for (i = 0; i < XDB_STANDARD_COUNT; ++i) {
         if (g_xdbStandards[i].standard & buttons)
@@ -1649,9 +1746,11 @@ XPushButton* XDialogButtonBox_button(
      * remain in standardButtonMap」；removeButton 的 HideEvent case
      * :731-760 直接 break，不执行 standardButtonMap.remove）⇒ 按标准值
      * 查按钮与可见性无关。本库 SP-01 在成员按钮 HideToParent 时把它摘
-     * 进 m_hidden（xdb_trackHide，角色桶口径不动：buttons() 仍不含隐藏
-     * 者），标准掩码寄存在隐藏条目里；standardButton()/buttonRole()/
-     * standardButtons() 三个同族查询均已回查隐藏表，唯 button() 漏了
+     * 进 m_hidden（xdb_trackHide；2026-12-10 SP-02 起 buttons() 的全量
+     * 视图含隐藏者，角色桶登记 m_buttons 仍只含可见——两条口径各自对齐
+     * Qt 的 standardButtonMap / buttonLists），标准掩码寄存在隐藏条目里；
+     * standardButton()/buttonRole()/standardButtons() 三个同族查询均已
+     * 回查隐藏表，唯 button() 漏了
      * ⇒ 消息盒收口隐藏后 XMessageBox_button（纯委托本函数）返回 NULL
      * （B2C 复核登记的偏差；xgui_regression_test 钉桩自注「产品修复
      * （button() 也查 hidden 表）后翻转为 != NULL」即指此处）。此处与

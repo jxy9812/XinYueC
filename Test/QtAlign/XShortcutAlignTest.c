@@ -918,4 +918,83 @@ XQ_TEST(XShortcut, nonWidgetParentSimpleContext)
     XClassDelete((XClass*)host);
 }
 
+/* ==================== ⑬ 换键重分配 id（redoGrab 语义） ==================== */
+
+/**
+ * @brief 换键（序列内容变化）⇒ id 全部重新分配：新 id ≠ 旧 id 且递减。
+ * @details Qt 的 redoGrab（qshortcut.cpp:122-147）先把旧 id 逐条
+ *          `map.removeShortcut(id, q)`、清空 sc_ids，再对每条**非空**
+ *          序列 `map.addShortcut(...)` 取全新 id——QShortcutMap 的分配
+ *          是 `QShortcutEntry newEntry(..., --(d->currentId), ...)`
+ *          （qshortcutmap.cpp:129）⇒ 换键后 `id()` 必 ≠ 旧 id。
+ *          同值早退（qshortcut.cpp:382 `if (d->sc_sequences == keys)
+ *          return;`）保留旧 id。
+ *          回归背景：X 旧实现「同位置序列沿用旧 id」⇒ 换键前后
+ *          id() 相等（对 Qt 的偏离）；本用例的全部「≠ 旧 id」断言
+ *          在旧实现下直接红。
+ */
+XQ_TEST(XShortcut, keyChangeReallocatesFreshDecreasingIds)
+{
+    XWidget* host = sc_liveHost();
+    XShortcut* sc;
+    XKeySequence seqs[2];
+    int idA;
+    int idB;
+
+    XQ_REQUIRE(host != NULL);
+    sc = XShortcut_create((XObject*)host);
+    XQ_REQUIRE(sc != NULL);
+    XShortcut_setContext(sc, XShortcutContext_WidgetShortcut);
+
+    /* 首次设键：非 0 id。 */
+    seqs[0] = XKeySequence_fromKey(XKeyboardModifier_ControlModifier,
+                                   (int)XKey_O);
+    XShortcut_setKeySequence(sc, &seqs[0]);
+    idA = XShortcut_id(sc);
+    XQ_CHECK(idA != 0);
+
+    /* 换键：id 必变（旧实现沿用旧 id ⇒ 此处红），且递减分配器取更小值。 */
+    seqs[0] = XKeySequence_fromKey(XKeyboardModifier_ControlModifier,
+                                   (int)XKey_S);
+    XShortcut_setKeySequence(sc, &seqs[0]);
+    idB = XShortcut_id(sc);
+    XQ_CHECK(idB != 0);
+    XQ_CHECK_MSG(idB != idA, "id must change after setKey: %d -> %d",
+                 idA, idB);
+    XQ_CHECK(idB < idA);
+
+    /* 同值早退：重设同键保留 id（qshortcut.cpp:382）。 */
+    XShortcut_setKeySequence(sc, &seqs[0]);
+    XQ_EQ_I64(XShortcut_id(sc), idB);
+
+    /* 清空 -> id 归 0；再设 -> 又一枚全新递减 id（不是旧 id 复活）。 */
+    XShortcut_setKeySequence(sc, NULL);
+    XQ_EQ_I64(XShortcut_id(sc), 0);
+    seqs[0] = XKeySequence_fromKey(XKeyboardModifier_NoModifier,
+                                   (int)XKey_F1);
+    XShortcut_setKeySequence(sc, &seqs[0]);
+    XQ_CHECK(XShortcut_id(sc) != 0);
+    XQ_CHECK(XShortcut_id(sc) != idA);
+    XQ_CHECK(XShortcut_id(sc) < idB);
+
+    /* 多序列整体重设：每条非空序列各拿全新 id——互异、递减、首条即 id()；
+     * 两条都 != 换键前的单序列 id（整体重分配，无沿用）。 */
+    seqs[0] = XKeySequence_fromKey(XKeyboardModifier_ControlModifier,
+                                   (int)XKey_K);
+    seqs[1] = XKeySequence_fromKey(XKeyboardModifier_ControlModifier,
+                                   (int)XKey_L);
+    XShortcut_setSequences(sc, seqs, 2);
+    XQ_EQ_I64(XShortcut_sequenceCount(sc), 2);
+    XQ_CHECK(XShortcut_sequenceId(sc, 0) != 0);
+    XQ_CHECK(XShortcut_sequenceId(sc, 1) != 0);
+    XQ_CHECK(XShortcut_sequenceId(sc, 0) != XShortcut_sequenceId(sc, 1));
+    XQ_CHECK(XShortcut_sequenceId(sc, 1) < XShortcut_sequenceId(sc, 0));
+    XQ_EQ_I64(XShortcut_id(sc), XShortcut_sequenceId(sc, 0));
+    XQ_CHECK(XShortcut_sequenceId(sc, 0) != idB);
+    XQ_CHECK(XShortcut_sequenceId(sc, 1) != idB);
+
+    XClassDelete((XClass*)sc);
+    XClassDelete((XClass*)host);
+}
+
 #endif /* XGUI_ON && XWIDGET_ON */

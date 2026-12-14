@@ -1931,7 +1931,7 @@ static void vfdSimTimerCb(void* userData, XTimerData* timer)
 static void vfdInitGauge(HsfVfdGauge* g, XWidget* parent, const char* title,
                          const char* unit, HsfMonitorVfd* owner, int slot)
 {
-    memset(g, 0, sizeof(*g));
+    XMemset(g, 0, sizeof(*g));
     XWidget_init(&g->m_canvas.m_base, parent, 0);
     XClassGetVtable(&g->m_canvas) = HsfVfdGauge_class_init();
     g->m_canvas.m_owner = owner;        /* paintEvent 分派依据。 */
@@ -2220,7 +2220,7 @@ XWidget* HsfMonitorVfd_create(XWidget* parent, HsfMenuNavFn navFn, void* userDat
     self = (HsfMonitorVfd*)XMemory_malloc(sizeof(HsfMonitorVfd),
                                           XCLASS_DEFAULT_MEMORY_TYPE);
     if (!self) return NULL;
-    memset(self, 0, sizeof(HsfMonitorVfd));
+    XMemset(self, 0, sizeof(HsfMonitorVfd));
     XWidget_init(&self->m_base, parent, 0);
     Set_Class_Memory(self, XCLASS_DEFAULT_MEMORY_TYPE);
     Set_Class_IsHeap(self, true);
@@ -2238,7 +2238,7 @@ XWidget* HsfMonitorVfd_create(XWidget* parent, HsfMenuNavFn navFn, void* userDat
         self->m_provider->subscribe(self->m_provUser, vfdPageNotify, self);
 
     /* ---- 区 1：状态横幅（自绘） ---- */
-    memset(&self->m_banner, 0, sizeof(self->m_banner));
+    XMemset(&self->m_banner, 0, sizeof(self->m_banner));
     XWidget_init(&self->m_banner, &self->m_base, 0);
     XClassGetVtable(&self->m_banner) = HsfVfdBanner_class_init();
     HsfTheme_applyDefaultFont(&self->m_banner);

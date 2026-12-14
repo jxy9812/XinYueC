@@ -6,6 +6,7 @@
 #if XFONT_FREETYPE_ON
 
 #include "XFontFace.h"
+#include "XMemory.h"
 #include "XFont.h"
 #include "XFontFace_Protected.h"
 #include "XFontBitmapFace.h"
@@ -207,7 +208,7 @@ void XFontFace_init(XFontFace* self)
 {
     if (!self)
         return;
-    memset(self, 0, sizeof(*self));
+    XMemset(self, 0, sizeof(*self));
     XClass_init((XClass*)self);
     XClassSetVtable(self, XFontFace);
     self->m_kind = XFontFace_None;
@@ -316,7 +317,7 @@ const XFontFace* XFont_face(const XFont* font)
     }
 
     /* A path or an unknown family can be resolved by the file backends. */
-    memset(&bitmapFileInfo, 0, sizeof(bitmapFileInfo));
+    XMemset(&bitmapFileInfo, 0, sizeof(bitmapFileInfo));
     /* 退避闸（降级卡顿根修 2026-10-11）：两级文件探测全落空后的窗口内
      * 跳过文件 I/O，直接落既有注册表/位图回退——逐字形热路径不再付
      * 失败 open 风暴；窗口过期自动重探，文件落盘转正延迟≤一个窗口
@@ -337,7 +338,7 @@ const XFontFace* XFont_face(const XFont* font)
        命中即返回家族槽静态 face——其 m_ft 位使两槽位分发均走 XFontFt。 */
     {
         XFontOutlineInfo outlineFileInfo;
-        memset(&outlineFileInfo, 0, sizeof(outlineFileInfo));
+        XMemset(&outlineFileInfo, 0, sizeof(outlineFileInfo));
         if (XFontFt_fileInfo(font, &outlineFileInfo))
         {
             /* FT fileFace 命中（稳定成功路径之二）：家族槽 face 进程期

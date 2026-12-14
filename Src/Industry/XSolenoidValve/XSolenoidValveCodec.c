@@ -61,7 +61,7 @@ static const XSolenoidValveField s_valveAllKeys[] = {
 static void xsolenoidCodecMakeSnapshot(XSolenoidValveSnapshot* out,
                                        const XSolenoidValve* valve)
 {
-    memset(out, 0, sizeof(*out));
+    XMemset(out, 0, sizeof(*out));
     if (!valve) return;
     out->m_state = (uint8_t)XSolenoidValve_state(valve);
     out->m_open = XSolenoidValve_isFullyOpen(valve);
@@ -215,7 +215,7 @@ bool XSolenoidValveCodec_stateFromBson(XSolenoidValveSnapshot* out,
 {
     XBsonDocument* doc;
     if (!out) return false;
-    memset(out, 0, sizeof(*out));
+    XMemset(out, 0, sizeof(*out));
     if (!data || size == 0) return false;
     doc = XBsonDocument_create();
     if (!doc) return false;
@@ -237,7 +237,7 @@ bool XSolenoidValveCodec_stateFromJson(XSolenoidValveSnapshot* out,
     XBsonDocument* doc;
     bool ok = false;
     if (!out) return false;
-    memset(out, 0, sizeof(*out));
+    XMemset(out, 0, sizeof(*out));
     if (!data || size == 0) return false;
     bytes = XByteArray_create();
     if (!bytes) return false;

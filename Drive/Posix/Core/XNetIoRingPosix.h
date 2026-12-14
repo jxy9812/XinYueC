@@ -313,8 +313,13 @@ XNetSqe* XNetIoRingPosix_getSqe(XNetIoRingPosix* ring);
  * @brief 提交已填充的 SQE 到内核
  * @param ring      XNetIoRingPosix 实例指针
  * @param toSubmit  待提交的 SQE 数量
+ * @return true=提交已被受理（完成事件会来）；false=未受理（io_uring 短
+ *         提交已回滚 tail；调用方不得置「在飞」标志，重试即可）。
+ * @note  [2026-12-14] 返回值由 void 改为 bool：旧实现短提交回滚后调用方
+ *         仍置 writePending/acceptPending ⇒ 无在途请求就无完成事件 ⇒ 只能
+ *         等提交丢失看门狗超时断链。epoll 模式恒返回 true（挂起链已接管）。
  */
-void XNetIoRingPosix_submitSqe(XNetIoRingPosix* ring, int toSubmit);
+bool XNetIoRingPosix_submitSqe(XNetIoRingPosix* ring, int toSubmit);
 
 /**
  * @brief 同步等待并消费一条 CQE（用于文件 I/O 等同步场景）

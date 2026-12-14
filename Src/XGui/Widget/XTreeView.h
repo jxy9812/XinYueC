@@ -137,6 +137,11 @@ typedef struct XTreeView
     uint32_t m_animForward : 1; /**< true=展开（Forward）／false=收起（Backward）。 */
     uint32_t m_animUnused : 30; /**< 保留位（后续动画字段续用，避免再动布局）。 */
     XTimerId m_animTimerId;     /**< 动画帧定时器 id（XTIMER_INVALID_ID=未挂）。 */
+    /* [第八波 TREE 2026-12-11] 首列跨全行状态（**尾部追加**；对齐 Qt
+     * QTreeViewPrivate::spanningIndexes，qtreeview.cpp:599-637 查询/设置、
+     * :2194-2202 reset 清空）。按行标记，随行状态数（m_rowStateCount）
+     * 同步扩容；init/reset/copy/move/deinit 全生命周期维护。 */
+    bool* m_firstColumnSpanned; /**< 行首列跨全行标记表（平行数组；对象拥有）。 */
 } XTreeView;
 
 /* ==================== 生命周期 ==================== */
@@ -654,17 +659,26 @@ bool XTreeView_isRowHidden(const XTreeView* self, int row);
 
 /** @brief 设置行首列跨全行宽（对标 setFirstColumnSpanned）。
  * @param self 目标视图。
- * @param row 行号（当前不参与计算）。
- * @param span 合并开关（当前不参与计算）。
- * @return 无返回值。
- * @note 当前为扁平行模型、第一列恒单列渲染，跨列合并不可表达；本接口
- *       为空操作保留（同 XTableView setRowSpan 先例），不存储、不发信号。
+ * @param row 行号（越界忽略；Qt `if (!index.isValid()) return;`）。
+ * @param span 合并开关。
+ * @return 无返回值（状态真变化时请求一次重绘）。
+ * @note [第八波 TREE 2026-12-11] 真存储 + 消费：状态落在 m_firstColumnSpanned
+ *       平行数组（随行状态数扩容，对标 Qt spanningIndexes 集合，
+ *       qtreeview.cpp:617-637），同值早退（对齐 setRowHidden 同款口径）；
+ *       测高缓存置脏（xtv_autoHeightsInvalidate）+ XWidget_update。
+ *       消费：paintEvent/xtv_measureTreeRowContentHeight 中跨行首列按
+ *       **视口全宽**测高与绘制（对齐 Qt drawRow 中 spanning 行只画首格、
+ *       该格跨全列，qtreeview.cpp:1476/:3895）；其余列本库本就不绘（既有
+ *       单列渲染口径）。**登记有界**：XTreeWidget 自有绘制/测高路径
+ *       （xtw_itemHeightAt）不读本缓存，故派生宿主的跨行像素不消费；
+ *       查询口仍逐行回显标记（两端共用同一数组）。
  */
 void XTreeView_setFirstColumnSpanned(XTreeView* self, int row, bool span);
 /** @brief 查询行首列是否跨全行宽（对标 isFirstColumnSpanned）。
  * @param self 目标视图。
  * @param row 行号。
- * @return 恒返回 false（平铺模型无跨列能力）。
+ * @return 已跨行返回 true；越界/未建表返回 false（Qt 同义：空集合或空模型
+ *         即 false，qtreeview.cpp:602-605）。
  */
 bool XTreeView_isFirstColumnSpanned(const XTreeView* self, int row);
 
@@ -704,10 +718,18 @@ XHeaderView* XTreeView_header(const XTreeView* self);
  * @param self 目标视图。
  * @param topRow 起始行。 @param leftCol 起始列。
  * @param bottomRow 结束行（含）。 @param rightCol 结束列（含）。
- * @return 无返回值（区间合法时请求一次重绘）。
- * @note Qt 中 dataChanged 由模型数据变化自动驱动；本库平铺模型下可
- *       在外部直接修改模型数据后手动调用触发重绘；区间逆序或完全
- *       越界忽略（对标 Qt 无效区间丢弃语义）。
+ * @return 无返回值。
+ * @note [第八波 TREE 2026-12-11] 改为**薄封装**：直接转调
+ *       `XAbstractItemView_dataChanged_base(..., roles=0)` ⇒ 经虚表槽
+ *       `EXAbstractItemView_DataChanged` 分派。本类已注册覆写槽
+ *       `VXTreeView_dataChanged`：先置脏逐行测高缓存（对标 Qt
+ *       QTreeView::dataChanged :642-685 的高度缓存刷新），再
+ *       `XClass_Parent` 回落基类（保留 roles 差异门 / 区间编辑器刷新 /
+ *       滚动条条件更新，对标 QAbstractItemView::dataChanged）。
+ *       模型 dataChanged 信号路径也走同一覆写槽（基类 xaiv_dataChangedSlot
+ *       按虚表分派），本类原「dataChanged → xtv_modelHeightSourceSlot」
+ *       直连已去重（否则高度置脏做两遍）。Qt 中 dataChanged 由模型数据
+ *       变化自动驱动；本库平铺模型下亦可在外部改模型数据后手动调用。
  */
 void XTreeView_dataChanged(XTreeView* self, int topRow, int leftCol,
                            int bottomRow, int rightCol);

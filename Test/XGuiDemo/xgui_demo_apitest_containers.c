@@ -2758,8 +2758,10 @@ static int containers_mdi(void)
                 "XMdiArea 默认 documentMode=false（Qt 同）");
     XAPI_EXPECT(XMdiArea_tabPosition(&area) == 0 && XMdiArea_tabShape(&area) == 0,
                 "XMdiArea 默认页签位置/形状=North/Rounded");
-    XAPI_EXPECT(XMdiArea_background(&area) == 0,
-                "XMdiArea 默认背景=0（默认画刷）");
+    /* 〔2026-12-10 订正〕Qt 构造器 setBackground(palette().brush(Dark))
+     * （qmdiarea.cpp:1679）⇒ 缺省非 NoBrush（旧断言 =0 锁的是旧行为）。 */
+    XAPI_EXPECT(XMdiArea_background(&area) != 0,
+                "XMdiArea 默认背景=调色板 Dark（非 NoBrush，Qt qmdiarea.cpp:1679）");
     XAPI_EXPECT(!XMdiArea_testOption(&area,
                                      XMdiAreaAreaOption_DontMaximizeSubWindowOnActivation),
                 "XMdiArea 默认选项位全空（Qt 同）");
@@ -2773,26 +2775,34 @@ static int containers_mdi(void)
                 "XMdiArea subWindowList 非空且长度 0");
 
     /* ================================================================
-     * B. 子窗口增删与激活（addSubWindow 自动激活 + subWindowActivated）。
+     * B. 子窗口增删与激活（addSubWindow 不自动激活；激活推迟到区域 show）。
      * ================================================================ */
     sw1 = XMdiArea_addSubWindow(&area, content1);
     XAPI_EXPECT(sw1 != NULL && XMdiArea_subWindowCount(&area) == 1,
                 "XMdiArea addSubWindow 返回子窗口并入列");
     if (sw1) ctb_mdiConnectSub((XObject*)sw1); /* C 段 aboutToActivate 采
      * 样需接子窗口自身信号（addSubWindow 堆建对象，非 solo）。 */
-    XAPI_EXPECT(XMdiArea_activeSubWindow(&area) == sw1 &&
-                    XMdiArea_currentSubWindow(&area) == sw1,
-                "XMdiArea 新增子窗口自动激活（Qt 同）");
-    XAPI_EXPECT(g_mdiActivated == 1 && g_mdiLastActivated == sw1,
-                "XMdiArea 激活发射 subWindowActivated(sw1)");
+    /* 〔2026-12-10 订正〕Qt addSubWindow 只 appendChild、不 show/不激活
+     * （qmdiarea.cpp:1944-1977；激活推迟到区域 showEvent :2399-2401）
+     * ⇒ add 后 active/current 均为 NULL、subWindowActivated 不发。 */
+    XAPI_EXPECT(XMdiArea_activeSubWindow(&area) == NULL,
+                "XMdiArea 新增子窗口不自动激活（Qt addSubWindow 不 show/不激活）");
+    /* Qt currentSubWindow 在 d->active 为空且区域未激活时回退激活史首项
+     * （qmdiarea.cpp:1761-1779：indicesToActivatedChildren[0]）⇒ add 后
+     * current 即该子窗；旧断言把 current 与 active 当同义，锁错了行为。 */
+    XAPI_EXPECT(XMdiArea_currentSubWindow(&area) == sw1,
+                "XMdiArea 未激活时 currentSubWindow 回退激活史首项"
+                "（Qt qmdiarea.cpp:1761-1779）");
+    XAPI_EXPECT(g_mdiActivated == 0,
+                "XMdiArea addSubWindow 不发 subWindowActivated");
     XAPI_EXPECT(XMdiSubWindow_mdiArea(sw1) == &area,
                 "XMdiSubWindow mdiArea 反查归属区域（Qt 同）");
     XAPI_EXPECT(XMdiSubWindow_widget(sw1) == content1,
                 "XMdiSubWindow setWidget 后内容可查");
     sw2 = XMdiArea_addSubWindow(&area, content2);
     XAPI_EXPECT(XMdiArea_subWindowCount(&area) == 2 &&
-                    XMdiArea_activeSubWindow(&area) == sw2,
-                "XMdiArea 第二子窗口加入并取得激活（Qt 同）");
+                    XMdiArea_activeSubWindow(&area) == NULL,
+                "XMdiArea 第二子窗口加入仍不激活（Qt addSubWindow 不 show/不激活）");
     XAPI_EXPECT(XMdiSubWindow_mdiArea(sw2) == &area && sw2 != sw1,
                 "XMdiArea 双子窗口独立且均归属区域");
 
@@ -3134,7 +3144,10 @@ static int containers_dock(void)
                 "XDockWidget 默认无内容无自定义标题条");
 
     /* ================================================================
-     * B. 内容管理（setWidget 替换语义：旧控件摘除归还调用方——Qt 同）。
+     * B. 内容管理（setWidget 替换语义：Qt setWidgetForRole → removeWidget
+     *    只摘布局并 hide，**不写 parent**——旧控件父链仍归面板、随面板
+     *    析构；旧断言「归还调用方（parent NULL）」是 Qt 反向，2026-12-11
+     *    按 qdockwidget.cpp:408-417 + qlayout.cpp:1323-1336 订正）。
      * ================================================================ */
     XDockWidget_setWidget(&dock, w1);
     XAPI_EXPECT(XDockWidget_widget(&dock) == w1 &&
@@ -3145,13 +3158,17 @@ static int containers_dock(void)
                 "XDockWidget setWidget 同指针幂等（Qt 同）");
     XDockWidget_setWidget(&dock, w2);
     XAPI_EXPECT(XDockWidget_widget(&dock) == w2 &&
-                    XWidget_parentWidget(w1) == NULL,
-                "XDockWidget setWidget 替换后旧控件归还调用方（Qt 同）");
+                    XWidget_parentWidget(w1) == (XWidget*)&dock &&
+                    !XWidget_isVisible(w1),
+                "XDockWidget setWidget 替换后旧控件仅摘布局并隐藏、父链仍归"
+                "面板（Qt setWidgetForRole → removeWidget）");
     XClassDelete((XClass*)w1);
     XDockWidget_setWidget(&dock, NULL);
     XAPI_EXPECT(XDockWidget_widget(&dock) == NULL &&
-                    XWidget_parentWidget(w2) == NULL,
-                "XDockWidget setWidget(NULL) 摘除当前内容（Qt 同）");
+                    XWidget_parentWidget(w2) == (XWidget*)&dock &&
+                    !XWidget_isVisible(w2),
+                "XDockWidget setWidget(NULL) 摘布局并隐藏、父链仍归面板"
+                "（Qt 同）");
     XClassDelete((XClass*)w2);
 
     /* ================================================================
@@ -3425,14 +3442,16 @@ static int containers_mainwindow(void)
     XMainWindow_setIconSize(&mw, 32);
     XAPI_EXPECT(g_mwIconSizeChanged == 1,
                 "XMainWindow setIconSize 同值不重发信号");
+    /* 〔2026-12-10 订正〕QSize::isValid 是 >=0（qsize.h:127-128）⇒
+     * setIconSize(0) 采纳 0×0（旧断言回退 24 锁的是旧行为）；负轴仍回退。 */
     XMainWindow_setIconSize(&mw, 0);
-    XAPI_EXPECT(XMainWindow_iconSize(&mw) == 24 &&
-                    g_mwIconSizeChanged == 2 && g_mwLastIconSize == 24,
-                "XMainWindow setIconSize(0) 回退样式缺省 24 并发射（Qt 口径）");
+    XAPI_EXPECT(XMainWindow_iconSize(&mw) == 0 &&
+                    g_mwIconSizeChanged == 2 && g_mwLastIconSize == 0,
+                "XMainWindow setIconSize(0) 采纳 0×0 并发射（Qt QSize::isValid 口径）");
     XMainWindow_setIconSize(&mw, -5);
     XAPI_EXPECT(XMainWindow_iconSize(&mw) == 24 &&
-                    g_mwIconSizeChanged == 2,
-                "XMainWindow setIconSize(-5) 回退同值不重发（Qt 口径）");
+                    g_mwIconSizeChanged == 3 && g_mwLastIconSize == 24,
+                "XMainWindow setIconSize(-5) 负轴回退 24 并发射（0->24 真变更）");
     XMainWindow_setToolButtonStyle(&mw, 2 /* TextBesideIcon */);
     XAPI_EXPECT(XMainWindow_toolButtonStyle(&mw) == 2 &&
                     g_mwStyleChanged == 1 && g_mwLastStyle == 2,
@@ -3511,6 +3530,15 @@ static int containers_mainwindow(void)
     XMainWindow_removeDockWidget(&mw, (XWidget*)&dock3);
     XAPI_EXPECT(XMainWindow_dockWidgetArea(&mw, (XWidget*)&dock3) == 0,
                 "XMainWindow removeDockWidget 后区域查询归 0");
+    /* [回归锁 apitest-containers 泄漏] 本库 removeDockWidget 契约：
+     * XMainWindow.c:3098 XWidget_setParent(dock,NULL,0) 把面板摘出父链
+     * （升为顶层窗，与 Qt 只摘布局不 reparent 有意偏离，见 XMainWindow.c
+     * 3074-3082 头注）⇒ 函数尾 XClassDeinit(&mw) 的级联覆盖不到 dock3，
+     * 须显式 XClassDeinit(&dock3) 收尾，否则其内部堆分配全数泄漏
+     * （改前 LSan 实测 1250B/11 处）。本断言钉住「已脱离父链」前提，
+     * 前提一旦变化收尾方式须同步复核。 */
+    XAPI_EXPECT(XWidget_parentWidget((XWidget*)&dock3) == NULL,
+                "XMainWindow removeDockWidget 后面板已脱离父链（XMainWindow.c:3098 setParent(NULL)），收尾须显式 deinit、不得靠主窗级联");
     XAPI_EXPECT(!XMainWindow_restoreDockWidget(&mw, &dock3),
                 "XMainWindow 未登记面板 restoreDockWidget 返回 false");
 
@@ -3646,7 +3674,13 @@ static int containers_mainwindow(void)
     }
 #endif /* XMENU_ON */
 
-    XClassDeinit(&mw); /* dock1/2/3 随父子链级联析构。 */
+    XClassDeinit(&mw);
+    /* dock1/dock2/central 随父子链级联析构；dock3 已于上方
+     * removeDockWidget 摘出父链（XMainWindow.c:3098 setParent(NULL)），
+     * 父链不再级联，须显式收尾（回归锁见 removeDockWidget 处断言；
+     * 顺序与同文件 :3231-:3302 remove 后显式 deinit(dock) 范式一致，
+     * 且 dock3 已不在 m_docks/停靠组/m_children 中，无双重析构）。 */
+    XClassDeinit(&dock3);
     return failures;
 }
 

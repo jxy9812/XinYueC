@@ -544,7 +544,7 @@ void XLinkClient_init(XLinkClient* obj)
 {
     if (!obj)
         return;
-    memset(obj, 0, sizeof(XLinkClient));
+    XMemset(obj, 0, sizeof(XLinkClient));
     XObject_init((XObject*)obj);
     XClassSetVtable(obj, XLinkClient);
     obj->m_host = XString_create_utf8("");

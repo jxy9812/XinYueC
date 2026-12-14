@@ -35,6 +35,7 @@
  * @author     XinYueC 团队
  */
 #include "xq_align.h"
+#include "XMemory.h"
 
 #include "XWidget.h"
 #include "XLabel.h"
@@ -80,7 +81,7 @@ static const void* xqwp_labelProvider(void* userData, int type,
     if (url) {
         size_t n = strlen(url);
         if (n >= sizeof(ctx->m_lastUrl)) n = sizeof(ctx->m_lastUrl) - 1;
-        memcpy(ctx->m_lastUrl, url, n);
+        XMemcpy(ctx->m_lastUrl, url, n);
         ctx->m_lastUrl[n] = '\0';
     }
     /* ImageResource=2（XTDResourceType 数值与 Qt 一致）。 */

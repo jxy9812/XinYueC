@@ -843,7 +843,7 @@ XString* XDir_cleanPath(const XString* path)
             finalPath[pos++] = '/';
         }
         size_t partLen = strlen(parts[i]);
-        memcpy(finalPath + pos, parts[i], partLen);
+        XMemcpy(finalPath + pos, parts[i], partLen);
         pos += partLen;
     }
     

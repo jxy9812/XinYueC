@@ -39,7 +39,7 @@ static int g_fail = 0;
  */
 static void codecFillStatus(XVfdStatus* st)
 {
-    memset(st, 0, sizeof(*st));
+    XMemset(st, 0, sizeof(*st));
     st->m_valid = true;
     st->m_validMask = (uint64_t)XVfdField_RunState |
                       (uint64_t)XVfdField_Running |
@@ -111,7 +111,7 @@ static void codecTestKeySubset(void)
     codecFillStatus(&st);
     bytes = XVfdCodec_statusToBson(&st, keys, 2);
     CHECK(bytes != NULL, "裁剪编码成功");
-    memset(&back, 0, sizeof(back));
+    XMemset(&back, 0, sizeof(back));
     CHECK(XVfdCodec_statusFromBson(&back,
                                    (const uint8_t*)XByteArray_constData(bytes),
                                    XByteArray_size_base(bytes)),
@@ -139,7 +139,7 @@ static void codecTestMaskSkip(void)
     codecFillStatus(&st);          /* SpeedRpm 不在掩码内。 */
     bytes = XVfdCodec_statusToBson(&st, keys, 3);
     CHECK(bytes != NULL, "编码成功");
-    memset(&back, 0, sizeof(back));
+    XMemset(&back, 0, sizeof(back));
     CHECK(XVfdCodec_statusFromBson(&back,
                                    (const uint8_t*)XByteArray_constData(bytes),
                                    XByteArray_size_base(bytes)),
@@ -188,7 +188,7 @@ static void codecTestControl(void)
     XByteArray* bytes;
 
     /* 频率给定。 */
-    memset(&req, 0, sizeof(req));
+    XMemset(&req, 0, sizeof(req));
     req.m_op = XVfdOperation_SetFrequency;
     req.m_valueHz = 12.5;
     bytes = XVfdCodec_controlToBson(&req);
@@ -202,12 +202,12 @@ static void codecTestControl(void)
     XClassDelete((XClass*)bytes);
 
     /* 正转启动（方向位）。 */
-    memset(&req, 0, sizeof(req));
+    XMemset(&req, 0, sizeof(req));
     req.m_op = XVfdOperation_Start;
     req.m_reverse = true;
     bytes = XVfdCodec_controlToBson(&req);
     CHECK(bytes != NULL, "启动编码成功");
-    memset(&back, 0, sizeof(back));
+    XMemset(&back, 0, sizeof(back));
     CHECK(XVfdCodec_controlFromBson(&back,
                                     (const uint8_t*)XByteArray_constData(bytes),
                                     XByteArray_size_base(bytes)),
@@ -217,12 +217,12 @@ static void codecTestControl(void)
     XClassDelete((XClass*)bytes);
 
     /* JSON 同表。 */
-    memset(&req, 0, sizeof(req));
+    XMemset(&req, 0, sizeof(req));
     req.m_op = XVfdOperation_Jog;
     req.m_reverse = false;
     bytes = XVfdCodec_controlToJson(&req);
     CHECK(bytes != NULL, "controlToJson 产出载荷");
-    memset(&back, 0, sizeof(back));
+    XMemset(&back, 0, sizeof(back));
     CHECK(XVfdCodec_controlFromJson(&back,
                                     (const uint8_t*)XByteArray_constData(bytes),
                                     XByteArray_size_base(bytes)),
@@ -256,7 +256,7 @@ static void codecTestApplyControl(void)
     CHECK(dev != NULL, "M512 设备创建");
     if (!dev) return;
 
-    memset(&req, 0, sizeof(req));
+    XMemset(&req, 0, sizeof(req));
     req.m_op = XVfdOperation_Stop;
     CHECK(!XVfdCodec_applyControl((XVfdDevice*)dev, &req),
           "未挂组设备拒绝动作");

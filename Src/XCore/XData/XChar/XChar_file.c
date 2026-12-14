@@ -145,7 +145,7 @@ static XChar_ThreadFile* XChar_getThreadFile(void)
         tf = (XChar_ThreadFile*)XMalloc_System(sizeof(XChar_ThreadFile));
         if (tf)
         {
-            memset(tf, 0, sizeof(XChar_ThreadFile));
+            XMemset(tf, 0, sizeof(XChar_ThreadFile));
             if (!XMapBase_insert_base(g_thread_map, &thread_id, &tf))
             {
                 /* 插入失败（内部分配失败）：不登记即无人释放，就地回收防止泄漏 */

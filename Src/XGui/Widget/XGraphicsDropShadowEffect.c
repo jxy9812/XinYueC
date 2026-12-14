@@ -424,7 +424,12 @@ void XGraphicsDropShadowEffect_setBlurRadius(
        未做下限裁剪，本机 6.8 实测负值照存；渲染侧按 max(0, r) 不模糊）。
        [P0-61 2026-11-11] 早退判据由精确 == 改为 qFuzzyCompare 口径
        （XGraphicsEffect_fuzzyCompare）：Qt qgraphicseffect.cpp:954 用
-       `qFuzzyCompare(d->filter->blurRadius(), blurRadius)`。 */
+       `qFuzzyCompare(d->filter->blurRadius(), blurRadius)`。
+       [2026-12-10 订正] Qt 实参 qreal=double，判据走 qFuzzyCompare 的
+       **double** 重载（qnumeric.h:388-391，因子 1e12；不是 float 重载的
+       1e5）：1 ulp 近等值（相对差 ~1.2e-7）判不等、照发信号，只有相对
+       差 <= 1e-12 才早退。X 形参保持 float（属性存储是 float，与 Qt
+       qreal 的窄化属形状差异），判定细节见 XGraphicsEffect_fuzzyCompare。 */
     if (XGraphicsEffect_fuzzyCompare(self->m_blurRadius, radius)) return;
     self->m_blurRadius = radius;
     /* 对标 Qt：setBlurRadius 实际变化即 updateBoundingRect() 并发射

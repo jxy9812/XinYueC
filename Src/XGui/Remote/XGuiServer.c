@@ -65,13 +65,8 @@
 #include <stdio.h>  /* snprintf: 标题定版缓存写入(2026-10-02 标题跟随修复)。 */
 #include <string.h> /* strcmp: 标题变化比对(同修复)。 */
 #include <stdlib.h> /* strtol: MemAvailable 解析(2026-10-06 OOM 根修)。 */
-/* malloc_trim: 会话关闭归还 glibc arena 高水位(2026-10-16)。malloc_trim 是
-   glibc 专有，MSVC 下既无声明亦无定义（链接期 LNK2019），include 与调用处
-   必须共用同一开关。 */
-#if defined(__GLIBC__) && defined(__linux__)
-#include <malloc.h>
-#define XGUISERVER_HAVE_MALLOC_TRIM 1
-#endif
+/* 会话关闭的 glibc arena 高水位回收统一走 XMemory_systemTrim()
+ * （malloc_trim 的平台差异已收口到 XMemory.c 系统槽适配层）。 */
 #include "XGeometry.h"
 #include "XWidget.h"
 #include "XWidget_Protected.h" /* widgetForWindow: 弹层顶层控件反查(2026-10-06)。 */
@@ -702,7 +697,7 @@ static void xgs_stashTail(XgsSession* s, const uint8_t* frameBytes,
     if (rem == 0) return;
     buf = (uint8_t*)XMalloc_System(rem);
     if (!buf) return;
-    memcpy(buf, frameBytes + accepted, rem);
+    XMemcpy(buf, frameBytes + accepted, rem);
     if (s->tailBuf) XFree_System(s->tailBuf);
     s->tailBuf = buf;
     s->tailLen = rem;
@@ -741,7 +736,7 @@ static bool xgs_sessionSendFrame(XgsSession* s, XGuiRemoteMsgType type,
             XGuiRemoteProto_putU32(frame, (uint32_t)payloadBytes);
             frame[4] = (uint8_t)type;
             if (payloadBytes != 0)
-                memcpy(frame + XGUI_REMOTE_FRAME_HEADER_BYTES, payload,
+                XMemcpy(frame + XGUI_REMOTE_FRAME_HEADER_BYTES, payload,
                        payloadBytes);
             xgs_stashTail(s, frame, total, (size_t)accepted);
             XFree_System(frame);
@@ -777,7 +772,7 @@ static void xgs_sendBye(XgsSession* s, XGuiRemoteByeReason reason,
     if (text) {
         len = strlen(text);
         if (len > XGUI_REMOTE_MAX_MSG_BYTES) len = XGUI_REMOTE_MAX_MSG_BYTES;
-        memcpy(bye.text, text, len);
+        XMemcpy(bye.text, text, len);
         bye.textBytes = (uint16_t)len;
     }
     n = XGuiRemoteProto_encBye(buf, sizeof(buf), &bye);
@@ -815,7 +810,7 @@ static void xgs_buildFbMeta(XGuiServer* self, XgsSession* s,
         const char* utf8 = XString_toUtf8(title);
         size_t len = utf8 ? strlen(utf8) : 0;
         if (len > XGUI_REMOTE_MAX_NAME_BYTES) len = XGUI_REMOTE_MAX_NAME_BYTES;
-        memcpy(meta->title, utf8, len);
+        XMemcpy(meta->title, utf8, len);
         meta->titleBytes = (uint16_t)len;
         XClassDelete(title);
     }
@@ -1017,9 +1012,9 @@ static void xgs_injectIme(XGuiServer* self, const XGuiRemoteMsgInputIme* m)
     char preedit[XGUI_REMOTE_MAX_TEXT_BYTES + 1];
     char commit[XGUI_REMOTE_MAX_TEXT_BYTES + 1];
     if (!win || !m) return;
-    memcpy(preedit, m->preedit, (size_t)m->preeditBytes);
+    XMemcpy(preedit, m->preedit, (size_t)m->preeditBytes);
     preedit[m->preeditBytes] = '\0';
-    memcpy(commit, m->commit, (size_t)m->commitBytes);
+    XMemcpy(commit, m->commit, (size_t)m->commitBytes);
     commit[m->commitBytes] = '\0';
     (void)XWindowSystemInterface_handleInputMethodEvent(
         win, preedit, commit, m->replacementStart, m->replacementLength,
@@ -1609,7 +1604,7 @@ static bool xgs_growBufLocked(void** buf, size_t* cap, size_t need)
     nb = XMalloc_System(need ? need : 1);
     if (!nb) return false;
     if (*buf) {
-        memcpy(nb, *buf, *cap < need ? *cap : need);
+        XMemcpy(nb, *buf, *cap < need ? *cap : need);
         XFree_System(*buf);
     }
     *buf = nb;
@@ -1643,7 +1638,7 @@ static void xgs_flushBatchLocked(XgsSession* s, const uint8_t* batchBuf,
     /* [stage] srv-enc 字节列=编码输出批字节(与 srv-cap 采集字节比=压缩比)。 */
     if (claimUs && encEndUs && batchLen <= 0xFFFFFFFFull)
         XGuiRemoteUdp_stageProfBytes("srv-enc", (uint32_t)batchLen);
-    memcpy(XGS_NODE_DATA(node), batchBuf, batchLen);
+    XMemcpy(XGS_NODE_DATA(node), batchBuf, batchLen);
     if (s->qTail) s->qTail->next = node;
     else s->qHead = node;
     s->qTail = node;
@@ -1839,7 +1834,7 @@ static void xgs_encodeRange(const XgsEncJob* job)
             if (encoded >= 0 &&
                 xgs_growBufLocked((void**)&out->stream, &out->streamCap,
                                   out->streamLen + (size_t)encoded)) {
-                memcpy(out->stream + out->streamLen, job->encScratch,
+                XMemcpy(out->stream + out->streamLen, job->encScratch,
                        (size_t)encoded);
                 out->streamLen += (size_t)encoded;
                 len = encoded;
@@ -2207,7 +2202,7 @@ static void xgs_workerMain(XThread* thread, XVarList* arguments)
                 ch = xgs_minInt(th, shadowH - gy * th);
                 if (cw <= 0 || ch <= 0 || !srcBits) continue;
                 for (y = 0; y < ch; ++y) {
-                    memcpy(workBuf + (size_t)claimed * slotBytes +
+                    XMemcpy(workBuf + (size_t)claimed * slotBytes +
                                (size_t)y * (size_t)cw * (size_t)bpp,
                            srcBits +
                                (size_t)(gy * th + y) * (size_t)srcStride +
@@ -2501,7 +2496,7 @@ static void xgs_workerMain(XThread* thread, XVarList* arguments)
                             break;
                         }
                         if (lenP < 0) continue;
-                        if (memcmp((i < splitAt) ? outA.stream + offA2
+                        if (XMemcmp((i < splitAt) ? outA.stream + offA2
                                                  : outB.stream + offB2,
                                    ref.stream + offR, (size_t)lenP) != 0) {
                             int zb;
@@ -2886,7 +2881,7 @@ static size_t xgs_encAuthResult(int ok, const char* text,
     result.ok = (uint8_t)(ok ? 1 : 0);
     tlen = strlen(text);
     if (tlen > sizeof(result.text)) tlen = sizeof(result.text);
-    memcpy(result.text, text, tlen);
+    XMemcpy(result.text, text, tlen);
     result.textBytes = (uint16_t)tlen;
     return XGuiRemoteProto_encAuthResult(buf, cap, &result);
 }
@@ -2955,7 +2950,7 @@ static void xgs_handleHello(XGuiServer* self, XgsSession* s,
     ack.authMethod = (uint8_t)d->auth.authMethod;
     {
         size_t nlen = strlen(XGS_SERVER_NAME);
-        memcpy(ack.name, XGS_SERVER_NAME, nlen);
+        XMemcpy(ack.name, XGS_SERVER_NAME, nlen);
         ack.nameBytes = (uint16_t)nlen;
     }
     n = XGuiRemoteProto_encHello(buf, sizeof(buf), &ack);
@@ -2971,7 +2966,7 @@ static void xgs_handleHello(XGuiServer* self, XgsSession* s,
         challenge.nonceBytes = (uint16_t)XGUI_REMOTE_AUTH_NONCE_BYTES;
         XRandomGenerator_fillSecure(challenge.nonce,
                                     XGUI_REMOTE_AUTH_NONCE_BYTES);
-        memcpy(s->nonce, challenge.nonce, XGUI_REMOTE_AUTH_NONCE_BYTES);
+        XMemcpy(s->nonce, challenge.nonce, XGUI_REMOTE_AUTH_NONCE_BYTES);
         n = XGuiRemoteProto_encAuthChallenge(buf, sizeof(buf), &challenge);
         if (n == 0 ||
             !xgs_sessionSendFrame(s, XGUI_REMOTE_MSG_AUTH_CHALLENGE, buf, n)) {
@@ -3458,7 +3453,7 @@ static bool xgs_pumpWrite(XgsSession* s)
         if (w < 0) return false;
         if (w == 0) break; /* 设备暂不可写: 留待下圈。 */
         if ((size_t)w < s->tailLen)
-            memmove(s->tailBuf, s->tailBuf + w, s->tailLen - (size_t)w);
+            XMemmove(s->tailBuf, s->tailBuf + w, s->tailLen - (size_t)w);
         s->tailLen -= (size_t)w;
         budget -= (size_t)w;
         if (s->tailLen == 0) {
@@ -3643,7 +3638,7 @@ static void xgs_pumpSession(XGuiServer* self, XgsSession* s)
             /* 横幅阶段: 先攒 8B 校验魔数+版本(§3.3/§3.7); 同块余量交帧泵。 */
             size_t need = (size_t)(XGUI_REMOTE_BANNER_BYTES - s->bannerGot);
             size_t take = xgs_minSize(need, left);
-            memcpy(s->bannerBuf + s->bannerGot, p, take);
+            XMemcpy(s->bannerBuf + s->bannerGot, p, take);
             s->bannerGot += (int)take;
             p += take;
             left -= take;
@@ -4114,12 +4109,7 @@ static void xgs_sessionClose(XGuiServer* self, XgsSession* s,
      * 影子/编码队列/帧大块的水位在 free 后滞留为碎片(56MB 板实测每会话
      * ~950KB VM 滞留不还, 多会话反复建拆即累积推高总量触发 OOM)。
      * 会话关闭是低频事件, 主动 trim 归还空闲尾页。 */
-#if defined(XGUISERVER_HAVE_MALLOC_TRIM)
-    {
-        extern int malloc_trim(size_t);
-        (void)malloc_trim(0);
-    }
-#endif
+    XMemory_systemTrim();
     XGuiServer_clientDisconnected_signal(self, id, emitReason);
 }
 
@@ -4467,7 +4457,7 @@ static void xgs_slotNewConnection(XObject* receiver, XVarList* args)
             size_t n;
             XMemset(&bye, 0, sizeof(bye));
             bye.reason = (uint8_t)XGUI_REMOTE_BYE_SESSION_LIMIT;
-            memcpy(bye.text, text, strlen(text));
+            XMemcpy(bye.text, text, strlen(text));
             bye.textBytes = (uint16_t)strlen(text);
             n = XGuiRemoteProto_encBye(buf, sizeof(buf), &bye);
             if (n > 0) {
@@ -4789,8 +4779,8 @@ bool XGuiServer_setTlsCertificateFiles(XGuiServer* self,
         if (keyCopy) XFree_System(keyCopy);
         return false;
     }
-    memcpy(certCopy, certPemPathUtf8, certLen + 1);
-    memcpy(keyCopy, keyPemPathUtf8, keyLen + 1);
+    XMemcpy(certCopy, certPemPathUtf8, certLen + 1);
+    XMemcpy(keyCopy, keyPemPathUtf8, keyLen + 1);
     if (d->tlsCertFile) XFree_System(d->tlsCertFile);
     if (d->tlsKeyFile) XFree_System(d->tlsKeyFile);
     d->tlsCertFile = certCopy;

@@ -24,9 +24,13 @@ static void XActionTest_expect(bool ok, const char* what)
 {
     if (!ok) {
         ++g_failures;
-        XPrintf("  [失败] %s\n", what);
+        /* [2026-12-13] 失败标记统一为 ASCII `[FAIL]`：全量菜单扫批的内容级
+         * 判据只认该标记（中文「[失败]」不会被判 FAIL-OUT ⇒ 本文件此前的
+         * 陈旧断言在扫批里被静默计 OK，实测 XAction 属性 changed 计数失败
+         * 漏报）。 */
+        XPrintf("  [FAIL] %s\n", what);
     } else {
-        XPrintf("  [通过] %s\n", what);
+        XPrintf("  [PASS] %s\n", what);
     }
 }
 
@@ -399,11 +403,21 @@ static void XActionTest_miscProperties(void)
     XActionTest_expect(XAction_isIconVisibleInMenu(action),
                        "setIconVisibleInMenu(true) 生效");
 
+    /* [2026-12-13 对齐缺省] 2026-12-08 起 m_shortcutVisibleInContextMenu
+     * 缺省=true（对齐 Qt，见 XAction_init 注释）⇒ 再 set(true) 是同值早退、
+     * 不发 changed。本用例改为「缺省 true → 置 false → 再置 true」两跳：
+     * separator/priority/menuRole/iconVisible 4 次 + shortcut 2 次 = 6 次
+     * 真实变化各发射一次。 */
+    XActionTest_expect(XAction_isShortcutVisibleInContextMenu(action),
+                       "shortcutVisibleInContextMenu 缺省 true（对齐 Qt）");
+    XAction_setShortcutVisibleInContextMenu(action, false);
+    XActionTest_expect(!XAction_isShortcutVisibleInContextMenu(action),
+                       "setShortcutVisibleInContextMenu(false) 生效");
     XAction_setShortcutVisibleInContextMenu(action, true);
     XActionTest_expect(XAction_isShortcutVisibleInContextMenu(action),
                        "setShortcutVisibleInContextMenu(true) 生效");
-    XActionTest_expect(g_changedCount == 5,
-                       "五个属性变化各发射一次 changed");
+    XActionTest_expect(g_changedCount == 6,
+                       "属性变化各发射一次 changed（shortcut 两跳）");
 
     XClassDelete(action);
 }
@@ -416,8 +430,8 @@ static void XActionTest_copyMove(void)
     XAction* a;
     XAction* b;
 
-    memset(&src, 0, sizeof(src));
-    memset(&dst, 0, sizeof(dst));
+    XMemset(&src, 0, sizeof(src));
+    XMemset(&dst, 0, sizeof(dst));
     XAction_init(&src);
     XAction_setText_2(&src, "复制源");
     XAction_setCheckable(&src, true);

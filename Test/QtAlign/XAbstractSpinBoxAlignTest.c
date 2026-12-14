@@ -494,4 +494,74 @@ XQ_TEST(XAbstractSpinBox, focusOutEmitsEvenWithoutEdit)
     XClassDelete((XClass*)top);
 }
 
+/* [2026-12-11 第五波 WIDGET] 基类 sizeHint/minimumSizeHint 虚槽：
+ * Qt 两函数在 QAbstractSpinBox 基类实现（qabstractspinbox.cpp:866/904），
+ * 未覆写的派生类经基类回落；旧 X 基类无槽 ⇒ 裸基类查询恒 (-1,-1)，
+ * 特殊值文本变化对尺寸不可见。 */
+XQ_TEST(XAbstractSpinBox, baseSizeHintsReflectSpecialValueText)
+{
+    XAbstractSpinBox* spin = XAbstractSpinBox_create_ex(
+        XCLASS_DEFAULT_MEMORY_TYPE, NULL, 0);
+    XSize shLong;
+    XSize shShort;
+    XSize mhLong;
+    XQ_REQUIRE(spin != NULL);
+
+    XAbstractSpinBox_setSpecialValueText(
+        spin, "MMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMM");
+    shLong = XWidget_sizeHint_base((XWidget*)spin);
+    mhLong = XWidget_minimumSizeHint_base((XWidget*)spin);
+    /* 旧行为：两枚提示都是构造期未设的 (-1,-1)。 */
+    XQ_CHECK(shLong.width > 0 && shLong.height > 0);
+    XQ_CHECK(mhLong.width > 0 && mhLong.height > 0);
+
+    XAbstractSpinBox_setSpecialValueText(spin, "");
+    shShort = XWidget_sizeHint_base((XWidget*)spin);
+    /* setSpecialValueText 只失效 sizeHint 缓存（Qt :246），特殊值文本
+       撤掉后首选宽必须变小；旧实现没有基类槽 ⇒ 两次数值恒 -1。 */
+    XQ_CHECK(shLong.width > shShort.width);
+
+    XClassDelete((XClass*)spin);
+}
+
+/* [2026-12-11 第五波 WIDGET] LayoutDirectionChange 重算行编辑几何：
+ * Qt QAbstractSpinBox::event 的分支（qabstractspinbox.cpp:759-760）
+ * 调 updateEditFieldGeometry；X 侧该事件路由到 changeEvent。可观测点
+ * 取「方向位对齐」——把行编辑的方向单独拨错后，向容器派发方向变更
+ * 事件，行编辑方向必须被纠正回容器方向（旧实现无此分支 ⇒ 保持错值）。 */
+XQ_TEST(XAbstractSpinBox, layoutDirectionChangeSyncsLineEdit)
+{
+    XWidget* top = XWidget_create(NULL, 0);
+    XAbstractSpinBox* spin;
+    XLineEdit* edit;
+    XEvent event;
+    XQ_REQUIRE(top != NULL);
+    XWidget_resize(top, 240, 140);
+    XWidget_show(top);
+    spin = XAbstractSpinBox_create_ex(XCLASS_DEFAULT_MEMORY_TYPE,
+                                      (XWidget*)top, 0);
+    XQ_REQUIRE(spin != NULL);
+    edit = XAbstractSpinBox_lineEdit(spin);
+    XQ_REQUIRE(edit != NULL);
+
+    XWidget_setLayoutDirection((XWidget*)spin,
+                               XWidgetLayoutDirection_RightToLeft);
+    XQ_EQ_I64(XWidget_layoutDirection((XWidget*)spin),
+              XWidgetLayoutDirection_RightToLeft);
+    /* 单独把内嵌编辑框拨回 LTR（模拟方向位失配）。 */
+    XWidget_setLayoutDirection((XWidget*)edit,
+                               XWidgetLayoutDirection_LeftToRight);
+    XQ_EQ_I64(XWidget_layoutDirection((XWidget*)edit),
+              XWidgetLayoutDirection_LeftToRight);
+
+    /* 向容器派发方向变更事件（XWidget 的 changeEvent 路由）。 */
+    XEvent_init(&event, XEVENT_TYPE_LAYOUT_DIRECTION_CHANGE);
+    XObject_event_base((XObject*)spin, &event);
+    XQ_EQ_I64(XWidget_layoutDirection((XWidget*)edit),
+              XWidgetLayoutDirection_RightToLeft);
+
+    XClassDeinit(&event);
+    XClassDelete((XClass*)top);
+}
+
 #endif /* XGUI_ON && XWIDGET_ON && XABSTRACTSPINBOX_ON && XLINEEDIT_ON */

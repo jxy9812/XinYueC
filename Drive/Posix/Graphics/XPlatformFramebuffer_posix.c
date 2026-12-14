@@ -51,6 +51,7 @@
  * @author     XinYueC 团队
  ******************************************************************************/
 #include "XPlatformFramebuffer_posix.h"
+#include "XMemory.h"
 
 #if defined(__linux__) && XGUI_ON && XPLATFORM_FBDEV_ON
 
@@ -189,7 +190,7 @@ static bool xpdfb_probeDevice(void)
     g_xpdfbMapSize = mapLen;
     g_xpdfbFix = fix;
     g_xpdfbVar = var;
-    memset(&g_xpdfbInfo, 0, sizeof(g_xpdfbInfo));
+    XMemset(&g_xpdfbInfo, 0, sizeof(g_xpdfbInfo));
     g_xpdfbInfo.m_width = (int)var.xres;
     g_xpdfbInfo.m_height = (int)var.yres;
     /* 面板物理尺寸（mm）：var.width/height 原值透传（内核 UAPI 注释
@@ -227,7 +228,7 @@ static void xpdfb_shutdown(void)
         g_xpdfbFd = -1;
     }
     g_xpdfbDeviceReady = false;
-    memset(&g_xpdfbInfo, 0, sizeof(g_xpdfbInfo));
+    XMemset(&g_xpdfbInfo, 0, sizeof(g_xpdfbInfo));
 }
 
 /* ==================== 契约六钩子实现 ==================== */
@@ -236,7 +237,7 @@ static bool xpdfb_probe(XPlatformDisplayInfo* outInfo)
 {
     if (!xpdfb_probeDevice())
     {
-        if (outInfo) memset(outInfo, 0, sizeof(*outInfo));
+        if (outInfo) XMemset(outInfo, 0, sizeof(*outInfo));
         return false;
     }
     if (outInfo) *outInfo = g_xpdfbInfo;
@@ -377,7 +378,7 @@ static bool xpdfb_pan(int bufferIndex)
             size_t dst = (size_t)chk.yoffset * g_xpdfbInfo.m_stride;
             if (dst + half <= g_xpdfbInfo.m_frameBufferSize)
             {
-                memcpy((uint8_t*)g_xpdfbInfo.m_frameBuffer + dst,
+                XMemcpy((uint8_t*)g_xpdfbInfo.m_frameBuffer + dst,
                        (uint8_t*)g_xpdfbInfo.m_frameBuffer + src, half);
                 xpdfb_cacheSync(XPlatformDisplayCache_Clean,
                                 (uint8_t*)g_xpdfbInfo.m_frameBuffer + dst,
@@ -500,7 +501,7 @@ static bool xpdfb_waitVsync(int timeoutMilliseconds)
         clock_gettime(CLOCK_MONOTONIC, &tb);
         while (elapsed < limit)
         {
-            memset(&vbl, 0, sizeof(vbl));
+            XMemset(&vbl, 0, sizeof(vbl));
             if (ioctl(g_xpdfbFd, FBIOGET_VBLANK, &vbl) == 0)
             {
                 if (vbl.flags & FB_VBLANK_HAVE_COUNT)

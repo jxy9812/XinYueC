@@ -59,7 +59,7 @@ static XContainer* XModbusDataUnit_copyContainer(XModbusRegisterType type, const
 			return NULL;
 		}
 		if (count > 0)
-			memcpy(XVector_data(copy), XVector_constData((const XVector*)container),
+			XMemcpy(XVector_data(copy), XVector_constData((const XVector*)container),
 				count * XContainerTypeSize(container));
 		return (XContainer*)copy;
 	}
@@ -126,7 +126,7 @@ void XModbusDataUnit_init(XModbusDataUnit* unit)
 	if (!unit) return;
 	XClass_init(unit);
 	XClassGetVtable(unit) = XModbusDataUnit_class_init();
-	memset(((XClass*)unit) + 1, 0, sizeof(XModbusDataUnit) - sizeof(XClass));
+	XMemset(((XClass*)unit) + 1, 0, sizeof(XModbusDataUnit) - sizeof(XClass));
 	unit->m_startAddress = 0xFFFF;
 	//unit->m_valueCount = 0;
 	unit->m_data = NULL;

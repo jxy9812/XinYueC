@@ -16,6 +16,7 @@ public final class XGuiA11yBridge {
     public static final int FLAG_VISIBLE   = 0x0008;
     public static final int FLAG_EDITABLE  = 0x0010;
     public static final int FLAG_CHECKED   = 0x0020;
+    public static final int FLAG_SELECTED  = 0x0040; /* 2026-12-12 页签选中态 */
 
     private XGuiA11yBridge() {
     }
@@ -24,10 +25,11 @@ public final class XGuiA11yBridge {
      * 取节点信息。
      *
      * @param index native 快照下标
-     * @return 11 元字符串数组（下标越界返回 null）：
+     * @return 12 元字符串数组（下标越界返回 null）：
      *         [0]=安卓类名 [1]=文本 [2]=描述 [3]=标志位(十进制)
      *         [4]=x [5]=y [6]=宽 [7]=高
      *         [8]=父下标 [9]=首子下标 [10]=子数
+     *         [11]=控件内子槽位下标（-1=控件节点自身；>=0=页签/滚动按钮）
      */
     static native String[] nativeNodeInfo(int index);
 

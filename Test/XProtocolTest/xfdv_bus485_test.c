@@ -17,6 +17,7 @@
  *             退出码=失败用例数。
  */
 #include <stdio.h>
+#include "XMemory.h"
 #include <stdlib.h>
 #include <string.h>
 #include <stdarg.h>
@@ -69,6 +70,21 @@ static void pump(int ms)
     }
 }
 
+/** @brief 泵到指定运行态（或超时）。
+ *  @details 状态回填要等 Hub 轮转到 3000H 读组；固定 pump(1500) 在负载
+ *          下偶尔还停在上一圈快照 ⇒ 夹具假红。 */
+static bool waitRunState(XVfdDevice* dev, int want, int timeoutMs)
+{
+    const uint64_t deadline = XDateTime_currentMSecsSinceEpoch() +
+                              (uint64_t)timeoutMs;
+    while (XDateTime_currentMSecsSinceEpoch() < deadline) {
+        const XVfdStatus* s = XVfdDevice_status_const(dev);
+        if (s && s->m_runState == want) return true;
+        pump(20);
+    }
+    return false;
+}
+
 int XVfdBus485Test_runEx(const char* masterPathOverride)
 {
     XModbusTcpClient* client[2] = { NULL, NULL };
@@ -87,7 +103,7 @@ int XVfdBus485Test_runEx(const char* masterPathOverride)
     int i;
     (void)masterPathOverride;
 
-    memset(&harness, 0, sizeof(harness));
+    XMemset(&harness, 0, sizeof(harness));
     g_bootMs = XDateTime_currentMSecsSinceEpoch();
     printf("=== 虚拟多从站 XVfd 通道化设备层测试（进程内 TCP 从站）===\n"); fflush(stdout);
     XCoreApplication_create(0, NULL);
@@ -181,14 +197,13 @@ int XVfdBus485Test_runEx(const char* masterPathOverride)
     /* ---------- ③ 动作帧落到站1 且不打断站2 ---------- */
     g_case = "actionFrame";
     CHECK(XVfdDevice_start((XVfdDevice*)d1, false), "站1 发起正转（动作帧）");
-    pump(1500);
+    CHECK(waitRunState((XVfdDevice*)d1, XVfdRunState_RunningForward, 8000),
+          "站1 正转（3000H=1）");
     CHECK(xvfdEmuGet(&g_emu[0], 0x2000) == (uint16_t)XVfdM512_CmdRunForward,
           "站1 收到 FC06 写帧（2000H=1，命令已下发）");
     CHECK(xvfdEmuGet(&g_emu[1], 0x2000) == 0,
           "站2 未收到站1 的命令（Hub 分流隔离）");
-    CHECK(XVfdDevice_status_const((XVfdDevice*)d1)->m_runState == XVfdRunState_RunningForward,
-          "站1 正转（3000H=1）");
-    CHECK(XVfdDevice_status_const((XVfdDevice*)d2)->m_runState == XVfdRunState_Stopped,
+    CHECK(waitRunState((XVfdDevice*)d2, XVfdRunState_Stopped, 2000),
           "站2 仍在停机（未被打断）");
 
 cleanup:

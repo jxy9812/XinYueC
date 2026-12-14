@@ -199,7 +199,7 @@ bool XDevWifiPosix_ParseWpaScanResults(const char* text, XVector** outNetworks)
             char* fields[5];
             int count = 0;
             char* cursor;
-            memcpy(row, line, copy);
+            XMemcpy(row, line, copy);
             row[copy] = '\0';
             cursor = row;
             fields[count++] = cursor;
@@ -245,7 +245,7 @@ bool XDevWifiPosix_ParseNmWifiList(const char* text, XVector** outNetworks)
             char row[512];
             size_t copy = lineLen < sizeof(row) - 1 ? lineLen : sizeof(row) - 1;
             char* fields[5];
-            memcpy(row, line, copy);
+            XMemcpy(row, line, copy);
             row[copy] = '\0';
             if (XDevWifiPosix_SplitTerse(row, fields, 5) == 5) {
                 int signal = atoi(fields[2]);
@@ -280,7 +280,7 @@ bool XDevWifiPosix_StatusValue(const char* reply, const char* key, char* out,
             line[keyLen] == '=') {
             size_t valueLen = lineLen - keyLen - 1;
             if (valueLen >= cap) valueLen = cap - 1;
-            memcpy(out, line + keyLen + 1, valueLen);
+            XMemcpy(out, line + keyLen + 1, valueLen);
             out[valueLen] = '\0';
             return true;
         }
@@ -310,7 +310,7 @@ bool XDevWifiPosix_BuildWpaValue(const char* text, char* out, size_t cap)
     if (plain) {
         if (length + 3 > cap) return false;
         out[0] = '"';
-        memcpy(out + 1, text, length);
+        XMemcpy(out + 1, text, length);
         out[length + 1] = '"';
         out[length + 2] = '\0';
         return true;
@@ -352,8 +352,8 @@ bool XDevWifiPosix_WextIsPacked(const unsigned char* buf, size_t len)
         uint16_t eventLen = 0;
         size_t payload = 0;
         /* struct iw_event 的字段顺序是 len 在前、cmd 在后（len@0 / cmd@2）。 */
-        memcpy(&eventLen, buf + off, sizeof(eventLen));
-        memcpy(&cmd, buf + off + 2, sizeof(cmd));
+        XMemcpy(&eventLen, buf + off, sizeof(eventLen));
+        XMemcpy(&cmd, buf + off + 2, sizeof(cmd));
         if (eventLen < 4 || off + eventLen > len) break;
         switch (cmd) {
         case SIOCGIWAP:   payload = sizeof(struct sockaddr); break;
@@ -429,8 +429,8 @@ bool XDevWifiPosix_ParseWextScan(const unsigned char* buf, size_t len,
         uint16_t cmd = 0;
         uint16_t eventLen = 0;
         /* struct iw_event 的字段顺序是 len 在前、cmd 在后（len@0 / cmd@2）。 */
-        memcpy(&eventLen, buf + off, sizeof(eventLen));
-        memcpy(&cmd, buf + off + 2, sizeof(cmd));
+        XMemcpy(&eventLen, buf + off, sizeof(eventLen));
+        XMemcpy(&cmd, buf + off + 2, sizeof(cmd));
         if (eventLen < 4 || off + eventLen > len) break;
 
         switch (cmd) {
@@ -440,8 +440,8 @@ bool XDevWifiPosix_ParseWextScan(const unsigned char* buf, size_t len,
             const unsigned char* mac;
             if (xdevwifi_fixedPayloadOff(packed) + sizeof(address) > eventLen)
                 break;
-            memset(&address, 0, sizeof(address));
-            memcpy(&address, buf + off + xdevwifi_fixedPayloadOff(packed),
+            XMemset(&address, 0, sizeof(address));
+            XMemcpy(&address, buf + off + xdevwifi_fixedPayloadOff(packed),
                    sizeof(address));
             mac = (const unsigned char*)address.sa_data;
             if (mac[0] || mac[1] || mac[2] || mac[3] || mac[4] || mac[5]) {
@@ -466,14 +466,14 @@ bool XDevWifiPosix_ParseWextScan(const unsigned char* buf, size_t len,
             size_t dataLen = 0;
             if (dataOff <= off + eventLen) {
                 uint16_t declared = 0;
-                memcpy(&declared, buf + off + xdevwifi_pointLengthOff(packed),
+                XMemcpy(&declared, buf + off + xdevwifi_pointLengthOff(packed),
                        sizeof(declared));
                 dataLen = (size_t)declared;
                 if (dataLen > off + eventLen - dataOff)
                     dataLen = off + eventLen - dataOff;
                 if (dataLen >= sizeof(curSsid)) dataLen = sizeof(curSsid) - 1;
                 if (dataLen > 0) {
-                    memcpy(curSsid, buf + dataOff, dataLen);
+                    XMemcpy(curSsid, buf + dataOff, dataLen);
                     curSsid[dataLen] = '\0';
                 } else {
                     curSsid[0] = '\0';
@@ -486,8 +486,8 @@ bool XDevWifiPosix_ParseWextScan(const unsigned char* buf, size_t len,
             struct iw_quality quality;
             size_t payload = xdevwifi_fixedPayloadOff(packed);
             if (payload + sizeof(quality) > eventLen) break;
-            memset(&quality, 0, sizeof(quality));
-            memcpy(&quality, buf + off + payload, sizeof(quality));
+            XMemset(&quality, 0, sizeof(quality));
+            XMemcpy(&quality, buf + off + payload, sizeof(quality));
             if ((quality.updated & IW_QUAL_LEVEL_UPDATED) &&
                 (quality.updated & IW_QUAL_DBM)) {
                 int level = (int)quality.level;
@@ -505,8 +505,8 @@ bool XDevWifiPosix_ParseWextScan(const unsigned char* buf, size_t len,
             struct iw_freq freq;
             size_t payload = xdevwifi_fixedPayloadOff(packed);
             if (payload + sizeof(freq) > eventLen) break;
-            memset(&freq, 0, sizeof(freq));
-            memcpy(&freq, buf + off + payload, sizeof(freq));
+            XMemset(&freq, 0, sizeof(freq));
+            XMemcpy(&freq, buf + off + payload, sizeof(freq));
             if (freq.e == 0 && freq.m > 0 && freq.m < 1000) {
                 curChannel = (int)freq.m; /* 驱动直接给信道号。 */
             } else if (freq.m > 0) {
@@ -524,7 +524,7 @@ bool XDevWifiPosix_ParseWextScan(const unsigned char* buf, size_t len,
             size_t lengthOff = xdevwifi_pointLengthOff(packed);
             if (lengthOff + 4 <= eventLen) {
                 uint16_t flags = 0;
-                memcpy(&flags, buf + off + lengthOff + 2, sizeof(flags));
+                XMemcpy(&flags, buf + off + lengthOff + 2, sizeof(flags));
                 curSecured = ((flags & IW_ENCODE_DISABLED) == 0);
             }
             break;

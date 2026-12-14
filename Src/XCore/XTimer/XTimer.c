@@ -30,7 +30,7 @@ void XTimer_init(XTimer* timer)
 {
 	if (timer == NULL)
 		return;
-	memset(((XObject*)timer) + 1, 0, sizeof(XTimer) - sizeof(XObject));
+	XMemset(((XObject*)timer) + 1, 0, sizeof(XTimer) - sizeof(XObject));
 	XObject_init(timer);
 	XClassGetVtable(timer) = XTimer_class_init();
 	timer->m_type = XTimerType_CoarseTimer;

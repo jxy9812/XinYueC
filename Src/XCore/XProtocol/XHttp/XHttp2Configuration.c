@@ -65,7 +65,7 @@ void XHttp2Configuration_init(XHttp2Configuration* self)
 {
     if (!self)
         return;
-    memset(self, 0, sizeof(*self));
+    XMemset(self, 0, sizeof(*self));
     XClass_init((XClass*)self);
     XClassSetVtable(self, XHttp2Configuration);
     self->m_huffmanCompressionEnabled = true;

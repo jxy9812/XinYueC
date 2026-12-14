@@ -7,6 +7,7 @@
 #include"XCoreApplication.h"
 #include"XPrintf.h"
 #include"XDateTime.h"
+#include <string.h>   /* memset：本文件多处直接使用（此前漏 include 触发隐式声明告警） */
 
 // ==================== 测试辅助宏 ====================
 #define TEST_PASS(name) XPrintf("[PASS] %s\n", name)
@@ -80,9 +81,9 @@ static bool test_basic_function(void) {
     }
     
     // 验证指针有效性
-    memset(p1, 0xAA, 5);
-    memset(p2, 0xBB, 50);
-    memset(p3, 0xCC, 200);
+    XMemset(p1, 0xAA, 5);
+    XMemset(p2, 0xBB, 50);
+    XMemset(p3, 0xCC, 200);
     
     // 验证is_from_pool
     if (!XMultiPool_is_from_pool(pool, p1) || 
@@ -123,7 +124,7 @@ static bool test_continuous_alloc_free(void) {
         for (int j = 0; j < 5; j++) {
             ptrs[j] = XMultiPool_malloc(pool, 32);
             if (ptrs[j]) {
-                memset(ptrs[j], j, 32);
+                XMemset(ptrs[j], j, 32);
                 success_count++;
             }
         }
@@ -318,7 +319,7 @@ static bool test_power_of_two_capacity(void) {
         XFixedPool* pool = XFixedPool_create(32, capacity);
         bool capacity_passed = true;
 
-        memset(ptrs, 0, sizeof(ptrs));
+        XMemset(ptrs, 0, sizeof(ptrs));
         if (!pool) {
             TEST_FAIL("2的幂容量回归测试", "创建固定内存池失败");
             all_passed = false;
@@ -340,7 +341,7 @@ static bool test_power_of_two_capacity(void) {
             }
             if (!capacity_passed) break;
 
-            memset(ptrs[i], (int)(i & 0xff), 32);
+            XMemset(ptrs[i], (int)(i & 0xff), 32);
         }
 
         if (capacity_passed && XFixedPool_malloc(pool) != NULL) {
@@ -397,7 +398,7 @@ static bool test_performance(void) {
     XMultiPool_add_pool(pool, pool_64);
     
     /* [2026-10-31 栈漏标定修正] 原列表是栈及释放天数目标（PERFORMANCE_TEST_COUNT=250000）
-     * —— 250000*8 = 2MB 单函数组担在主线程铁上（默认 1MB），一进入测试就��栈溢出（cdb 实钚：Stack overflow
+     * —— 250000*8 = 2MB 单函数组担在主线程铁上（默认 1MB），一进入测试就��栈溢出（cdb 实钚：Stack overflow
      * c00000fd at __chkstk）。改为堂量增动投递，同积释在实钩及释放后释放。 */
     void** ptrs = (void**)XMalloc_System(sizeof(void*) * PERFORMANCE_TEST_COUNT);
     if (!ptrs) return false;
@@ -471,7 +472,7 @@ static void thread_stress_func(XThread* thread, XVarList* list) {
             ptrs[i] = XMultiPool_malloc(pool, 10 + i * 5);
             if (ptrs[i]) {
                 local_alloc++;
-                memset(ptrs[i], i, 10 + i * 5);
+                XMemset(ptrs[i], i, 10 + i * 5);
             }
         }
         
@@ -571,6 +572,7 @@ static bool test_multithread_stress(void) {
 // ==================== 测试8: 全局池测试 ====================
 static bool test_global_pool(void) {
     TEST_INFO("===== 全局池测试 =====");
+    bool ok = true;
     
     // 使用全局池分配
     void* p1 = XMultiPool_global_malloc(32);
@@ -593,20 +595,79 @@ static bool test_global_pool(void) {
     
     if (!zeroed) {
         TEST_FAIL("全局池测试", "calloc未清零");
+        ok = false;
     }
     
     // realloc测试
     void* p3 = XMultiPool_global_realloc(p1, 64);
     if (p3) {
         TEST_INFO("  全局realloc成功");
+    } else {
+        TEST_FAIL("全局池测试", "realloc失败");
+        XMultiPool_global_free(p1);   /* realloc 失败不接管原块，需自行归还 */
+        ok = false;
     }
     
     // 释放
     XMultiPool_global_free(p3);
     XMultiPool_global_free(p2);
+
+    /* [2026-12-13 空闲记账 fail-closed 回归] 同一块重复归还：XFixedPool_free
+     * 判「非 ALLOCATED」直接 false，XMultiPool_free 只在真归还时累加
+     * free_user_size ⇒ 空闲量不得因重复归还而超过总量（旧代码无条件记账，
+     * 一次双重释放就让 `mem` 命令误报「全局 XMultiPool 不可用」）。 */
+    {
+        XMultiPool* gp = XMultiPool_global();
+        size_t totalSize = XMultiPool_totalSize(gp);
+        size_t freeBefore = XMultiPool_freeSize(gp);
+        void* dup = XMultiPool_global_malloc(16u);
+        if (!dup) {
+            TEST_FAIL("重复归还回归", "分配失败");
+            ok = false;
+        } else {
+            size_t freeAfterFirst;
+            size_t freeAfterSecond;
+            XMultiPool_global_free(dup);
+            freeAfterFirst = XMultiPool_freeSize(gp);
+            XMultiPool_global_free(dup);   /* 重复归还：必须 fail-closed 忽略 */
+            freeAfterSecond = XMultiPool_freeSize(gp);
+            if (freeAfterFirst != freeBefore || freeAfterSecond != freeAfterFirst) {
+                TEST_FAIL("重复归还回归", "空闲记账发生漂移");
+                ok = false;
+            } else if (freeAfterSecond > totalSize) {
+                TEST_FAIL("重复归还回归", "空闲量超过总量");
+                ok = false;
+            } else {
+                TEST_INFO("  重复归还 fail-closed：空闲记账不漂移");
+            }
+        }
+    }
+
+    /* [2026-12-13 非本池指针 fail-closed] 系统堆指针交给池 free：必须被
+     * XMultiPool_is_from_pool 拦住（旧实现直接读「指针前 8 字节」当池索引，
+     * 系统堆块没有该前缀 ⇒ 越界读/把系统指针交给某个子池 free ⇒ 记账
+     * 与空闲链双破坏）。 */
+    {
+        XMultiPool* gp = XMultiPool_global();
+        size_t freeBeforeForeign = XMultiPool_freeSize(gp);
+        void* foreign = XMalloc_System(16u);
+        if (!foreign) {
+            TEST_FAIL("非本池指针回归", "系统堆分配失败");
+            ok = false;
+        } else {
+            XMultiPool_global_free(foreign);
+            if (XMultiPool_freeSize(gp) != freeBeforeForeign) {
+                TEST_FAIL("非本池指针回归", "外来指针改变了池空闲记账");
+                ok = false;
+            } else {
+                TEST_INFO("  非本池指针 fail-closed：池记账不变");
+            }
+            XFree_System(foreign);
+        }
+    }
     
-    TEST_PASS("全局池测试");
-    return true;
+    if (ok) TEST_PASS("全局池测试");
+    return ok;
 }
 
 // ==================== 主测试入口 ====================

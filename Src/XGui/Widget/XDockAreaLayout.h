@@ -241,7 +241,13 @@ bool xdlDockAnimateRequest(XMainWindow* host, XDockWidget* dock,
 
 /* ==================== 树编辑（GAP-09/10 公共内核） ==================== */
 
-/** @brief 定位面板所在叶（组内成员 ⇒ 定位其组叶，整组作块）。
+/** @brief 定位面板所在叶（组内成员 ⇒ 定位其组叶，组叶代表整组）。
+ * @details 组叶命中同时是**页签组基准的判据**：XMainWindow_splitDockWidget
+ *          见 after 命中组叶即改走 tabifyDockWidget（second 进组当新页签、
+ *          不再整组二分），对齐 Qt 文档原句「if first is currently in a
+ *          tabbed docked area, second will be added as a new tab, not as a
+ *          neighbor of first」（qmainwindow.cpp:1072-1090）与
+ *          qdockarealayout.cpp:3245-3257（split 的 info=path 容器语义）。
  * @param l 内核对象。
  * @param dock 目标面板。
  * @param outParent 输出父 CELL（可为 NULL）。
@@ -261,8 +267,13 @@ bool xdl_removeDock(XDockAreaLayout* l, const XDockWidget* dock);
 bool xdl_appendDock(XDockAreaLayout* l, int areaIndex, XDockWidget* dock);
 
 /** @brief 真二分切分（GAP-09 splitDockWidget 的树编辑+槽位内核）。
- * @details base 所在块（组内成员 ⇒ 其组叶，整组作块）与 dock 所在叶：
- *          orient==父 CELL 方向 ⇒ dock 叶插为 base 块的兄弟叶；否则包成
+ * @details base 所在块与 dock 所在叶：**base 期望普通叶**——页签组基准
+ *          （组叶）由宿主层拦截：XMainWindow_splitDockWidget 先经
+ *          xdl_findDockPath 命中组叶并改走 tabifyDockWidget（second 进组当
+ *          新页签），对齐 qmainwindow.cpp:1072-1090 文档原句与
+ *          qdockarealayout.cpp:3245-3257（直接以组叶调用本函数不属支持
+ *          路径）；本函数只做 base 所在格内的切分：orient==父 CELL 方向 ⇒
+ *          dock 叶插为 base 块的兄弟叶；否则包成
  *          新 CELL（children=[base 块叶, dock 叶]）。树编辑后按「真二分
  *          扣 sep」写两块槽位：S=原块当前 fit 尺寸，base=(S−sep)−((S−
  *          sep)/2)、dock=(S−sep)/2（sep=切分后容纳 CELL 的兄弟分隔厚

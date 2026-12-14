@@ -220,7 +220,7 @@ static inline void matrix_set(XRcode* qr, int x, int y, unsigned char val) {
 XRcode* XRcode_create(void) {
     XRcode* qr = (XRcode*)XMalloc_System(sizeof(XRcode));
     if (!qr) return NULL;
-    memset(qr, 0, sizeof(XRcode));
+    XMemset(qr, 0, sizeof(XRcode));
     XByteArray_init(&qr->data_code, true);
     XByteArray_init(&qr->rsec_code, true);
     XByteArray_init(&qr->code_word, true);
@@ -329,7 +329,7 @@ void XRcode_print_matrix(const XRcode* qr) {
 static int set_encode_data(XRcode* qr, const XByteArray* data) {
     size_t size = XByteArray_size_base(data);
     if ((size + 2) > MAX_DATA_CODE) return 0;
-    memset(XByteArray_data(&qr->data_code), 0, MAX_DATA_CODE);
+    XMemset(XByteArray_data(&qr->data_code), 0, MAX_DATA_CODE);
     int count = 0;
     count = set_data_code(qr, count, 0x04, 4);
     count = set_data_code(qr, count, (int)size, 8);
@@ -380,7 +380,7 @@ static int set_code_word(XRcode* qr) {
     int i;
     int j;
     int b;
-    memset(code_buf, 0, code_word_count);
+    XMemset(code_buf, 0, code_word_count);
     /* 各块数据在 data_buf 中的源偏移（块间顺序拼接） */
     off[0] = 0;
     for (b = 1; b < cw_block_count; ++b)
@@ -399,7 +399,7 @@ static int set_code_word(XRcode* qr) {
     for (i = 0; i < cw_block_count; ++i) {
         int len = (i < cw_short_blocks) ? cw_data_short : cw_data_long;
         unsigned char* rsec_buf;
-        memcpy(XByteArray_data(&qr->rsec_code), &data_buf[cw_data_index], len);
+        XMemcpy(XByteArray_data(&qr->rsec_code), &data_buf[cw_data_index], len);
         /* [必须清零 ecc 区 —— 2026-11-16 根因] rs_encode_block 是**移位除法**
          * 实现（每轮 data[j] = data[j+1] ^ ...，最后一轮会读到
          * data[ecc_count]），语义上要求「数据之后的 ecc_count 字节全 0」。
@@ -410,7 +410,7 @@ static int set_code_word(XRcode* qr) {
          * 「有时能扫有时不能」，而库内自检（尺寸/格式位/码字数）全过。
          * 2026-11-16 由 hsb_bridge 渲染后 zxing 解码对照抓出。
          * 回归锁：Test/XCodeTest/XRcodeTest.c 的「连续编码稳定性」用例。 */
-        memset(XByteArray_data(&qr->rsec_code) + len, 0, (size_t)cw_ec_count);
+        XMemset(XByteArray_data(&qr->rsec_code) + len, 0, (size_t)cw_ec_count);
         rs_encode_block(&qr->rsec_code, len, cw_ec_count);
         rsec_buf = XByteArray_data(&qr->rsec_code);
         for (j = 0; j < cw_ec_count; ++j)
@@ -426,7 +426,7 @@ static void format_qrcode_data(XRcode* qr, int version, int code_word_count, int
     qr->size = size;
     qr->version = version;
     XByteArray_resize_base(&qr->matrix, size * size);
-    memset(XByteArray_data(&qr->matrix), 0, size * size);
+    XMemset(XByteArray_data(&qr->matrix), 0, size * size);
     set_function_patterns(qr, version);
     set_code_word_pattern(qr, code_word_count);
     int masking;

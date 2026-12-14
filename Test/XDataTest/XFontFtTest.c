@@ -31,6 +31,7 @@
  *             FT_Done_FreeType 调用点"红线，测试不自有库）。
  */
 #include "XFontFtTest.h"
+#include "XMemory.h"
 #if DEMOTEST
 #include "XTestMenu.h"
 #include "XAction.h"
@@ -101,7 +102,7 @@ static size_t xfontft_build_ttf(unsigned upem, unsigned triW, unsigned triH,
     int i;
     if (cap < off + 256u)
         return 0u;
-    memset(buf, 0, cap);
+    XMemset(buf, 0, cap);
     /* sfnt 头：版本 1.0 + 表目录参数（FT 不校验，按规范填正）。 */
     xfontft_wr32(buf, 0x00010000ul);
     xfontft_wr16(buf + 4, (unsigned)numTables);
@@ -238,7 +239,7 @@ static size_t xfontft_build_ttf(unsigned upem, unsigned triW, unsigned triH,
         for (i = 0; i < numTables; ++i)
         {
             unsigned char* r = buf + 12u + (size_t)i * 16u;
-            memcpy(r, tables[i].tag, 4u);
+            XMemcpy(r, tables[i].tag, 4u);
             xfontft_wr32(r + 4, 0ul);                    /* 校验和（FT 不校验） */
             xfontft_wr32(r + 8, (unsigned long)tables[i].offset);
             xfontft_wr32(r + 12, (unsigned long)tables[i].length);
@@ -319,7 +320,7 @@ static bool test_face_copy_move_branches(void)
     bool ok = true;
     /* ---- provider 分支 ---- */
     XFontOutlineFace_init(&providerFace, &provider);
-    memset(&dest, 0, sizeof(dest));
+    XMemset(&dest, 0, sizeof(dest));
     XClassCopy(&dest, &providerFace);
     if (!XClassGetVtable(&dest.m_class) ||
         !xfontft_faceFieldsEqual(&dest, &providerFace) ||
@@ -330,7 +331,7 @@ static bool test_face_copy_move_branches(void)
     }
     {
         XFontOutlineFace moved;
-        memset(&moved, 0, sizeof(moved));
+        XMemset(&moved, 0, sizeof(moved));
         XClassMove(&moved, &dest);
         if (!XClassGetVtable(&moved.m_class) ||
             !xfontft_faceFieldsEqual(&moved, &providerFace))
@@ -415,7 +416,7 @@ static bool xfontft_capClose(void* ud)
 
 static void xfontft_sinkInit(XFontOutlineSink* sink, XFontFtSinkCapture* cap)
 {
-    memset(cap, 0, sizeof(*cap));
+    XMemset(cap, 0, sizeof(*cap));
     sink->userData = cap;
     sink->moveTo = xfontft_capMove;
     sink->lineTo = xfontft_capLine;
@@ -494,7 +495,7 @@ static bool xfontft_read_file(const char* path, unsigned char* buf,
         XClassDelete((XClass*)bytes);
         return false;
     }
-    memcpy(buf, XByteArray_data(bytes), size);
+    XMemcpy(buf, XByteArray_data(bytes), size);
     *outSize = size;
     XClassDelete((XClass*)bytes);
     return true;
@@ -517,10 +518,10 @@ static bool xfontft_fontPath(const char* fileName, char* buf, size_t cap)
         len = strlen(utf8);
         if (len + 1u + strlen(fileName) + 1u <= cap)
         {
-            memcpy(buf, utf8, len);
+            XMemcpy(buf, utf8, len);
             if (buf[len - 1u] != '/' && buf[len - 1u] != '\\')
                 buf[len++] = '/';
-            memcpy(buf + len, fileName, strlen(fileName) + 1u);
+            XMemcpy(buf + len, fileName, strlen(fileName) + 1u);
             ok = true;
         }
     }
@@ -608,7 +609,7 @@ static bool test_closed_form_two_tiers(void)
     double advPx[2][4];
     bool ok = true;
     int t;
-    memset(advPx, 0, sizeof(advPx));
+    XMemset(advPx, 0, sizeof(advPx));
     for (t = 0; t < 2; ++t)
     {
         XFontOutlineInfo info;
@@ -641,7 +642,7 @@ static bool test_closed_form_two_tiers(void)
             char tag[64];
             float scale = (float)pxs[p] / (float)tiers[t].m_upem;
             XFontOutlineGlyphMetrics m;
-            memset(&m, 0, sizeof(m));
+            XMemset(&m, 0, sizeof(m));
             snprintf(tag, sizeof(tag), "closed_form(upem=%u,px=%u)",
                      tiers[t].m_upem, pxs[p]);
             if (!xfontft_checkClosedForm(&tiers[t].m_font, tag,
@@ -1270,7 +1271,7 @@ static bool test_ft_face_copy_move_branch_preserved(void)
         return false;
     }
     /* 拷贝：字段逐位保持。 */
-    memset(&copied, 0, sizeof(copied));
+    XMemset(&copied, 0, sizeof(copied));
     XClassCopy(&copied, src);
     if (copied.m_class.m_kind != XFontFace_Outline || !copied.m_ft ||
         copied.m_class.m_family != src->m_family ||
@@ -1299,7 +1300,7 @@ static bool test_ft_face_copy_move_branch_preserved(void)
         ok = false;
     }
     /* 移动：目标保持 + 出侧复位。 */
-    memset(&moved, 0, sizeof(moved));
+    XMemset(&moved, 0, sizeof(moved));
     XClassMove(&moved, &copied);
     if (!moved.m_ft ||
         moved.m_class.m_kind != XFontFace_Outline ||

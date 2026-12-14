@@ -23,7 +23,7 @@
 #   RK3506_SERIAL    adb 序列号（默认 94b6bbcaebf928a9）
 #   RK3506_GLIBC_MAX 板子 glibc 红线（默认 2.38）
 #
-# 踩坑实录见 docs/cross-compile-rk3506.md；本脚本固化其结论：
+# 踩坑实录见 docs/cross-compile.md#chapter-2；本脚本固化其结论：
 # 源码必须走 git archive（tar 直读 DrvFs 会静默丢文件）、必须补 gitignore 的
 # CMake_Config.cmake、产物 GLIBC 上限 ≤ 2.38、adb 远端 POSIX 路径一律加
 # MSYS_NO_PATHCONV=1（MSYS 会把 /data/... 改写成 C:/Program Files/Git/data/...）、

@@ -6,6 +6,7 @@
  * - 面板铺底 fillPanelRects：no-op（板级 main 启动时已整屏填底色）。
  */
 #include "XDeviceFile.h"
+#include "XMemory.h"
 #include "XDeviceSerialPort.h"
 #include "XAbstractNetIoRing.h"
 
@@ -352,7 +353,7 @@ bool XDeviceNetwork_queryInterfaceConfig(uint32_t ifIndex,
                                          XDeviceNetworkInterfaceConfig* outConfig)
 {
     (void)ifIndex;
-    if (outConfig) memset(outConfig, 0, sizeof(*outConfig));
+    if (outConfig) XMemset(outConfig, 0, sizeof(*outConfig));
     return false;
 }
 
@@ -368,7 +369,7 @@ void XDeviceNetwork_freeInterfaceConfig(XDeviceNetworkInterfaceConfig* config)
     XClassDeinit(&config->dhcpServer);
     XClassDeinit(&config->dnsPrimary);
     XClassDeinit(&config->dnsSecondary);
-    memset(config, 0, sizeof(*config));
+    XMemset(config, 0, sizeof(*config));
 }
 
 bool XDeviceNetwork_setInterfaceDhcp(uint32_t ifIndex)

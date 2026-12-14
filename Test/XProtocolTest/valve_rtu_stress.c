@@ -349,7 +349,7 @@ int main(int argc, char** argv)
     int64_t lastPrint = 0;
 
     /* 缺省站号 10/11（现场两路电动球阀）；--units 缺省时不走 parseUnits。 */
-    memset(g_stats, 0, sizeof(g_stats));
+    XMemset(g_stats, 0, sizeof(g_stats));
     g_stats[0].unit = 10;
     g_stats[1].unit = 11;
     g_unitCount = 2;

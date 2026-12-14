@@ -33,7 +33,7 @@ XCanBusFrame* XCanBusFrame_create_copy(const XCanBusFrame* other)
     if (!other) return NULL;
     XCanBusFrame* frame = (XCanBusFrame*)XMalloc_System(sizeof(XCanBusFrame));
     if (frame) {
-        memcpy(frame, other, sizeof(XCanBusFrame));
+        XMemcpy(frame, other, sizeof(XCanBusFrame));
         // 深拷贝负载数据
         if (other->m_load) {
             frame->m_load = XByteArray_create_copy(other->m_load);
@@ -45,7 +45,7 @@ XCanBusFrame* XCanBusFrame_create_copy(const XCanBusFrame* other)
 void XCanBusFrame_init(XCanBusFrame* frame, XCanBusFrame_FrameType type)
 {
     if (!frame) return;
-    memset(frame, 0, sizeof(XCanBusFrame));
+    XMemset(frame, 0, sizeof(XCanBusFrame));
     frame->m_isValidFrameId = 1;
     frame->m_version = 2; // Qt_5_10
     XCanBusFrame_setFrameType(frame, type);

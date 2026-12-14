@@ -1,12 +1,13 @@
 ﻿#include"XTimerGroupBase.h"
 #include"XTimerData.h"
+#include "XMemory.h"
 #include<string.h>
 void XTimerGroupBase_init(XTimerGroupBase* group, uint16_t precision)
 {
 	if (group == NULL|| precision==0)
 		return;
 	XObject_init(group);
-	memset(((XObject*)group)+1,0,sizeof(XTimerGroupBase)-sizeof(XObject));
+	XMemset(((XObject*)group)+1,0,sizeof(XTimerGroupBase)-sizeof(XObject));
 	group->m_precision = precision;
 	group->m_min_time = precision;
 	group->m_max_time = 0;

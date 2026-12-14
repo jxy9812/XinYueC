@@ -1,4 +1,5 @@
 ﻿#include"XDataStructTest.h"
+#include "XMemory.h"
 #if DEMOTEST_ON
 #include"XRingBuffer.h"
 #include"XTestMenu.h"
@@ -48,12 +49,39 @@ void XRingBufferTest()
         assert(XRingBuffer_available(buffer) == 10);
 
         // Read all back to verify correctness
-        memset(readBuf, 0, sizeof(readBuf));
+        XMemset(readBuf, 0, sizeof(readBuf));
         read = XRingBuffer_read(buffer, readBuf, 10);
         assert(read == 10);
         assert(strncmp(readBuf, longData, 10) == 0);
         assert(XRingBuffer_available(buffer) == 0);
 
+        XClassDelete(buffer);
+
+        // ========================================
+        // Test 2b: Peek Across Multiple Chunks
+        // ========================================
+        XPrintf("\n[Test 2b: Peek Across Multiple Chunks]\n");
+        buffer = XRingBuffer_create(4); /* 逻辑容量 4，10 字节至少跨 3 块 */
+        assert(buffer != NULL);
+        written = XRingBuffer_write(buffer, longData, 10);
+        assert(written == 10);
+        assert(XRingBuffer_available(buffer) == 10);
+        {
+            char peekBuf[10];
+            XMemset(peekBuf, 0, sizeof(peekBuf));
+            /* [2026-12-13 根修锁] peek 不改读游标，旧实现跨 chunk 时反复
+             * 复制首块（10 字节会得到 "0123012301"）；必须与源逐字节一致，
+             * 且 peek 后数据仍完整可读。 */
+            size_t peeked = XRingBuffer_peek(buffer, peekBuf, 10);
+            assert(peeked == 10);
+            assert(XMemcmp(peekBuf, longData, 10) == 0);
+            assert(XRingBuffer_available(buffer) == 10);
+            XMemset(readBuf, 0, sizeof(readBuf));
+            read = XRingBuffer_read(buffer, readBuf, 10);
+            assert(read == 10);
+            assert(XMemcmp(readBuf, longData, 10) == 0);
+            assert(XRingBuffer_available(buffer) == 0);
+        }
         XClassDelete(buffer);
 
         // ========================================
@@ -104,7 +132,7 @@ void XRingBufferTest()
         assert(written == 8);
 
         // Peek first 4 bytes
-        memset(readBuf, 0, sizeof(readBuf));
+        XMemset(readBuf, 0, sizeof(readBuf));
         size_t peeked = XRingBuffer_peek(buffer, readBuf, 4);
         assert(peeked == 4);
         assert(strncmp(readBuf, "Peek", 4) == 0);
@@ -115,7 +143,7 @@ void XRingBufferTest()
         assert(XRingBuffer_available(buffer) == 4);
 
         // Read the rest
-        memset(readBuf, 0, sizeof(readBuf));
+        XMemset(readBuf, 0, sizeof(readBuf));
         read = XRingBuffer_read(buffer, readBuf, 10);
         assert(read == 4);
         assert(strcmp(readBuf, "Test") == 0);
@@ -154,7 +182,7 @@ void XRingBufferTest()
         assert(buffer->m_currentReadChunk == 0); // Back to first chunk
 
         // Read from mark point
-        memset(readBuf, 0, sizeof(readBuf));
+        XMemset(readBuf, 0, sizeof(readBuf));
         read = XRingBuffer_read(buffer, readBuf, 10);
         assert(read == 5);
         assert(strncmp(readBuf, "34567", 5) == 0);

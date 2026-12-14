@@ -468,6 +468,12 @@ void XItemSelectionModel_reset(XItemSelectionModel* self);
  *        阵）。旧模型指针仍有效时先断开四条（Qt modelDestroyed /
  *        换模型同款；deinit 亦断开）。
  *
+ *        〔2026-12-09 B8③ 返修〕另接 **rowsAboutToBeRemoved**（Qt
+ *        initModel 首条连接，qitemselectionmodel.cpp:578-580）：删前
+ *        迁移当前索引（:649-664）并把选区裁到删后坐标（:666-707），
+ *        修复「删除块含当前行/选中行后选择模型停在已删行」。旧模型
+ *        断开时同批摘除。
+ *
  *        @note 对齐 Qt 6.8.0 实测语义：**模型指针未变时为空操作**
  *        （不发射 modelChanged）；指针实际变化时先静默清空选区与当前
  *        索引（实测：setModel(nullptr) 后 hasSelection=false、

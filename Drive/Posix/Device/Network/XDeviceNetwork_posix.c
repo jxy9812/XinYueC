@@ -98,6 +98,17 @@
  * ========================================================================= */
 
 #define XNETWORK_READ_BUFFER_SIZE  8192
+/* [2026-12-13 评审 8 轮·阈值收紧] 读/写停摆判据的时限统一取 **1000ms**：
+ * 平台完成事件的正常派发延迟是毫秒级（门禁循环 2ms 抽一次），而 XLink
+ * 会话的收方向静默判线是 6s——恢复动作必须显著早于判线才有意义（3s 阈值
+ * 在大文件传输里只剩一次机会，稍有抖动就落到会话复位后才恢复）。
+ * 安全性靠判据本身保证：读侧要求 FIONREAD>0（数据确实还在内核才重挂），
+ * 写侧要求 TIOCOUTQ==0（确有在途数据时不动），零窗口背压不会误判。 */
+#define XNETWORK_READ_STALL_MS 1000u
+#define XNETWORK_WRITE_STALL_MS 1000u
+#ifndef TIOCOUTQ
+#define TIOCOUTQ 0x5411   /* Linux SIOCOUTQ/TIOCOUTQ：出向队列字节数 */
+#endif
 #define XNETWORK_WRITE_BUFFER_SIZE 8192
 #define XNETWORK_IO_PENDING_RESULT INT64_MIN
 
@@ -129,7 +140,7 @@ int XDeviceNetwork_multicastOp(XDeviceNetworkSocketHandle socketHandle,
 static void addr2sa(const XHostAddress* addr, uint16_t port,
                      struct sockaddr_storage* ss, int* ssLen)
 {
-    memset(ss, 0, sizeof(*ss));
+    XMemset(ss, 0, sizeof(*ss));
 
     if (XHostAddress_protocol(addr) == XHostAddress_IPv6Protocol) {
         struct sockaddr_in6* s6 = (struct sockaddr_in6*)ss;
@@ -227,14 +238,14 @@ bool XDeviceNetwork_icmpEcho(const XHostAddress* address, uint16_t identifier,
     requestSize = XNETWORK_ICMP_HEADER_SIZE + payloadSize;
     request = (uint8_t*)XMalloc_System(requestSize);
     if (!request) return false;
-    memset(request, 0, requestSize);
+    XMemset(request, 0, requestSize);
     request[0] = isIpv6 ? 128u : 8u; /* ICMPv6 / ICMP Echo request */
     request[1] = 0u;
     request[4] = (uint8_t)(identifier >> 8);
     request[5] = (uint8_t)identifier;
     request[6] = (uint8_t)(sequence >> 8);
     request[7] = (uint8_t)sequence;
-    if (payloadSize) memcpy(request + XNETWORK_ICMP_HEADER_SIZE, payload, payloadSize);
+    if (payloadSize) XMemcpy(request + XNETWORK_ICMP_HEADER_SIZE, payload, payloadSize);
 
     if (!isIpv6) {
         uint16_t checksum = xnetwork_icmp_checksum(request, requestSize);
@@ -243,7 +254,7 @@ bool XDeviceNetwork_icmpEcho(const XHostAddress* address, uint16_t identifier,
     }
 
     if (isIpv6) {
-        memset(&destination6, 0, sizeof(destination6));
+        XMemset(&destination6, 0, sizeof(destination6));
         destination6.sin6_family = AF_INET6;
         XHostAddress_toIPv6Address(address, (uint8_t*)&destination6.sin6_addr);
         socketFd = socket(AF_INET6, SOCK_DGRAM, IPPROTO_ICMPV6);
@@ -257,12 +268,12 @@ bool XDeviceNetwork_icmpEcho(const XHostAddress* address, uint16_t identifier,
             struct sockaddr_storage local;
             socklen_t localLen = (socklen_t)sizeof(local);
             uint8_t src6[16];
-            memset(&local, 0, sizeof(local));
-            memset(src6, 0, sizeof(src6));
+            XMemset(&local, 0, sizeof(local));
+            XMemset(src6, 0, sizeof(src6));
             if (getsockname(socketFd, (struct sockaddr*)&local, &localLen) == 0 &&
                 local.ss_family == AF_INET6) {
                 const struct sockaddr_in6* l6 = (const struct sockaddr_in6*)&local;
-                memcpy(src6, &l6->sin6_addr, sizeof(src6));
+                XMemcpy(src6, &l6->sin6_addr, sizeof(src6));
             }
             {
                 uint16_t checksum = xnetwork_icmp6_checksum(src6,
@@ -275,7 +286,7 @@ bool XDeviceNetwork_icmpEcho(const XHostAddress* address, uint16_t identifier,
                    (const struct sockaddr*)&destination6, sizeof(destination6)) < 0)
             goto cleanup;
     } else {
-        memset(&destination4, 0, sizeof(destination4));
+        XMemset(&destination4, 0, sizeof(destination4));
         destination4.sin_family = AF_INET;
         destination4.sin_addr.s_addr = htonl(XHostAddress_toIPv4Address(address));
         socketFd = socket(AF_INET, SOCK_DGRAM, IPPROTO_ICMP);
@@ -454,6 +465,25 @@ typedef struct XDeviceNetworkContextPosix {
     /* 状态标志 */
     bool readPending;
     bool writePending;
+    /* [2026-12-13 短写余量根修] 一次异步 SEND 只完成了一部分时，未写出的
+     * 尾部字节驻留在 writeBuffer[0 .. writeStashLen)，由续写路径**优先于**
+     * 写环里的新数据重发（保序、不丢）。对齐 Windows 后端的
+     * `writeStash/writeStashLen`（XDeviceNetwork_win32.c:1155-1201）。
+     * 0 = 无短写余量。 */
+    size_t writeStashLen;
+    /* [2026-12-13 读链在飞看门狗] 最近一次 RECV 提交时刻（ms）。与
+     * result==PENDING + FIONREAD>0 联合判定「提交被 io_uring 短提交回滚/
+     * 静默丢失」——此时完成永远不会来，readPending 是陈旧守卫。 */
+    uint64_t readArmTickMs;
+    /* [2026-12-13 评审 6 轮·完成事件丢失重投] 正完成已落进上下文
+     * （result/finishedBytes>0）但调度层 CQ 队满 pushCompletion 返回 false
+     * ⇒ 事件从未投给设备层 ⇒ readPending 永挂、sticky 标记又把 readData
+     * 路径的搬运关掉 ⇒ 读链永久停摆。超过 XNETWORK_READ_STALL_MS 后由
+     * socketContinueRead 重投一条 Read 完成事件（限频 1s）。 */
+    uint64_t readRepostTickMs;
+    /* [2026-12-13 写链在飞看门狗] 最近一次 SEND 提交时刻（ms）。与
+     * result==PENDING + TIOCOUTQ==0 联合判定「写提交被短提交回滚/丢失」。 */
+    uint64_t writeArmTickMs;
     bool connectPending;
     unsigned char peekByte; /* 假 EOF 复核的 MSG_PEEK 单字节(2026-10-16)。 */
     bool autoRead;
@@ -615,9 +645,12 @@ static XNetSqe* getSqe(void) {
     return ring ? XNetIoRingPosix_getSqe(ring) : NULL;
 }
 
-static void submitSqe(int count) {
+/* [2026-12-14] 返回内核是否受理：调用方据此决定要不要置「在飞」标志，
+ * 短提交（未受理）时不置位、下一拍重试，不再依赖超时看门狗。 */
+static bool submitSqe(int count) {
     XNetIoRingPosix* ring = getIoRing();
-    if (ring) XNetIoRingPosix_submitSqe(ring, count);
+    if (!ring) return false;
+    return XNetIoRingPosix_submitSqe(ring, count);
 }
 
 static bool cancelSqe(XEventContext_IO* context)
@@ -628,7 +661,7 @@ static bool cancelSqe(XEventContext_IO* context)
     sqe = getSqe();
     if (!sqe) return false;
 
-    memset(sqe, 0, sizeof(*sqe));
+    XMemset(sqe, 0, sizeof(*sqe));
     sqe->opcode = IORING_OP_ASYNC_CANCEL;
     sqe->addr = (uint64_t)(uintptr_t)&context->base;
     sqe->cancel_flags = 0;
@@ -657,13 +690,59 @@ static void waitForCancel(XEventContext_IO* context, bool* pending)
  * 异步读取启动（对标 Windows startAsyncRead）
  * ========================================================================= */
 
+#ifdef __linux__
+/**
+ * @brief [test-only] 消费一次性 XNET_TEST_RECV_LOST_ONCE 注入。
+ * @details 模拟「RECV 提交被内核短提交回滚/静默丢失」：不提交真读，把读
+ *          上下文置成 result=PENDING 哨兵、finishedBytes=0、readPending=true，
+ *          并把 readArmTickMs 拨到 2s 前 ⇒ socketContinueRead 的「在飞超时 +
+ *          FIONREAD>0」旁路必须清陈旧守卫并重挂，否则读链永久停摆（§5.7）。
+ */
+static bool xdevnet_testConsumeRecvLostOnce(void)
+{
+    const char* v = getenv("XNET_TEST_RECV_LOST_ONCE");
+    if (!v || v[0] == '\0')
+        return false;
+    (void)unsetenv("XNET_TEST_RECV_LOST_ONCE");
+    return true;
+}
+
+/**
+ * @brief [test-only] 消费一次性 XNET_TEST_SWALLOW_READ_EVENT_ONCE 注入。
+ * @details 模拟「读完成已落进上下文、但完成事件被调度层丢弃」：设备层收到
+ *          首条读事件时**不按常规收口**（不清在飞守卫、不搬数据）——
+ *          与调度层 0 字节裁决丢弃事件后设备层看到的状态一致。公共层仍会
+ *          按 ReadFinishedBytes 搬这批数据（上层事件处理独立于本返回值），
+ *          此后没有在飞 RECV ⇒ 读链必须由 socketContinueRead 的计时看门狗
+ *          （finishedBytes>0 超过停摆阈值 ⇒ 重投读事件）与
+ *          socketDrainEngineReadBuffer 的 sticky 续读（恢复路径可达）
+ *          自行恢复。XLinkQualityTest §5.8 用完整传输锁住该自愈。
+ */
+static bool xdevnet_testConsumeSwallowReadEventOnce(void)
+{
+    const char* v = getenv("XNET_TEST_SWALLOW_READ_EVENT_ONCE");
+    if (!v || v[0] == '\0')
+        return false;
+    (void)unsetenv("XNET_TEST_SWALLOW_READ_EVENT_ONCE");
+    return true;
+}
+#endif /* __linux__ */
+
 static void startAsyncRead(XDeviceNetworkContext* priv, bool isUdp)
 {
 #ifdef __linux__
     XDeviceNetworkContextPosix* p = P32(priv);
     if (!p || p->readPending || p->socket < 0) return;
 
-    memset(&p->readContext, 0, sizeof(p->readContext));
+    if (xdevnet_testConsumeRecvLostOnce()) {
+        p->readContext.base.result = XNETWORK_IO_PENDING_RESULT;
+        p->readContext.base.finishedBytes = 0;
+        p->readPending = true;   /* 提交丢失：设备层永远等不到完成 */
+        p->readArmTickMs = (uint64_t)XDateTime_currentMSecsSinceEpoch() - 2000u;
+        return;
+    }
+
+    XMemset(&p->readContext, 0, sizeof(p->readContext));
     p->readContext.base.type = XEventContextType_Type_Socket;
     p->readContext.base.fd = priv->m_base.m_fd;
     p->readContext.base.buffer = p->readBuffer;
@@ -675,7 +754,7 @@ static void startAsyncRead(XDeviceNetworkContext* priv, bool isUdp)
     XNetSqe* sqe = getSqe();
     if (!sqe) return;
 
-    memset(sqe, 0, sizeof(*sqe));
+    XMemset(sqe, 0, sizeof(*sqe));
     sqe->fd = p->socket;
     sqe->user_data = (uint64_t)(uintptr_t)&p->readContext.base;
 
@@ -690,10 +769,10 @@ static void startAsyncRead(XDeviceNetworkContext* priv, bool isUdp)
          * 刚完成那一报的来源抹掉（GLS 恒报不可知 → 应答服务器向端口 0
          * 回发 → sendmsg EINVAL）。语义=「最近一报来源」，只在同步兜底
          * 读（来源不可知）与上下文创建时归零。 */
-        memset(&p->fromIov, 0, sizeof(p->fromIov));
+        XMemset(&p->fromIov, 0, sizeof(p->fromIov));
         p->fromIov.iov_base = p->readBuffer;
         p->fromIov.iov_len = XNETWORK_READ_BUFFER_SIZE;
-        memset(&p->fromMsgHdr, 0, sizeof(p->fromMsgHdr));
+        XMemset(&p->fromMsgHdr, 0, sizeof(p->fromMsgHdr));
         p->fromMsgHdr.msg_name = &p->fromAddr;
         p->fromMsgHdr.msg_namelen = sizeof(p->fromAddr);
         p->fromMsgHdr.msg_iov = &p->fromIov;
@@ -710,7 +789,13 @@ static void startAsyncRead(XDeviceNetworkContext* priv, bool isUdp)
         sqe->len = XNETWORK_READ_BUFFER_SIZE;
     }
 
-    submitSqe(1);
+    p->readArmTickMs = (uint64_t)XDateTime_currentMSecsSinceEpoch();
+    /* [2026-12-14] 提交未被受理 ⇒ 不置在飞标记：读链由下一次 ContinueRead
+     * （幂等）重试；置了标记反而会挡掉重试、等 2s 提交丢失看门狗。 */
+    if (!submitSqe(1)) {
+        p->readPending = false;
+        return;
+    }
     p->readPending = true;
 #if XDEVNET_IO_DEBUG
     fprintf(stderr, "[XDEVNET] submit op=%d fd=%d\n",
@@ -759,35 +844,59 @@ static void startAsyncWriteCore(XDeviceNetworkContext* priv, const void* data,
 
     /* [2026-10-03 互联测试指挥官] memcpy→memmove: 短写续传路径以
      * writeBuffer+sent 自身再入本函数, 区间重叠, memcpy 未定义。 */
-    memmove(p->writeBuffer, data, (size_t)len);
+    XMemmove(p->writeBuffer, data, (size_t)len);
 
-    memset(&p->writeContext, 0, sizeof(p->writeContext));
+    XMemset(&p->writeContext, 0, sizeof(p->writeContext));
     p->writeContext.base.type = XEventContextType_Type_Socket;
     p->writeContext.base.fd = priv->m_base.m_fd;
     p->writeContext.base.buffer = p->writeBuffer;
+    /* 注意：bufferSize 记的是**逻辑提交长度**（上层以为发出去的总量），
+     * 与下面可能被测试注入截短的 sqe 长度不同：完成回调按 bufferSize
+     * 判短写并补发余量，因此截短同样不会被丢。 */
     p->writeContext.base.bufferSize = (size_t)len;
     p->writeContext.base.eventMask = XSocketActType_Write;
     p->writeContext.base.result = XNETWORK_IO_PENDING_RESULT;
     p->writeContext.base.finishedBytes = (size_t)len;
     p->writeContext.socket = XSocketDescriptor_fromIntptr(p->socket);
 
+    /* [2026-12-13 测试用故障注入·非产品路径] XNET_TEST_SEND_CAP=<n>：把每笔
+     * TCP 异步 SEND 的**提交长度**截到 n（bufferSize 仍记逻辑长度），用于
+     * 质量门禁确定性复现「SEND 只完成 N<len」的短写余量路径
+     * （XLinkQualityTest §5.5）。不设该环境变量时行为与产品完全一致；
+     * UDP 数据报不截（截断会改变报文语义）。 */
+    size_t submitLen = (size_t)len;
+    if (priv->m_socketType != XDeviceNetwork_Udp) {
+        const char* capText = getenv("XNET_TEST_SEND_CAP");
+        if (capText && capText[0] != '\0') {
+            long cap = strtol(capText, NULL, 10);
+            if (cap > 0 && (size_t)cap < submitLen)
+                submitLen = (size_t)cap;
+        }
+    }
+    /* 定向数据报的 sockaddr 先于 SQE 获取落位：SQ 无空槽时数据已驻留
+     * writeBuffer 等下一轮续发，若此时才拷目标，UDP 余量会按**旧目标**
+     * 重发（跨目标错投）。 */
+    if (dest) {
+        XMemcpy(&p->destAddr, dest, sizeof(p->destAddr));
+        p->destAddrLen = destLen;
+        p->destAddrValid = true;
+    } else {
+        p->destAddrValid = false; /* 普通写：同步兜底不得再引用旧目的。 */
+    }
+
     XNetSqe* sqe = getSqe();
     if (!sqe) return;
 
-    memset(sqe, 0, sizeof(*sqe));
+    XMemset(sqe, 0, sizeof(*sqe));
     sqe->fd = p->socket;
     sqe->user_data = (uint64_t)(uintptr_t)&p->writeContext.base;
 
     if (dest) {
         /* 定向数据报：载荷、sockaddr、msghdr 全部驻留长命上下文。 */
-        memcpy(&p->destAddr, dest, sizeof(p->destAddr));
-        p->destAddrLen = destLen;
-        p->destAddrValid = true;
-
-        memset(&p->destIov, 0, sizeof(p->destIov));
+        XMemset(&p->destIov, 0, sizeof(p->destIov));
         p->destIov.iov_base = p->writeBuffer;
-        p->destIov.iov_len = (size_t)len;
-        memset(&p->destMsgHdr, 0, sizeof(p->destMsgHdr));
+        p->destIov.iov_len = submitLen;
+        XMemset(&p->destMsgHdr, 0, sizeof(p->destMsgHdr));
         p->destMsgHdr.msg_name = &p->destAddr;
         p->destMsgHdr.msg_namelen = p->destAddrLen;
         p->destMsgHdr.msg_iov = &p->destIov;
@@ -799,17 +908,20 @@ static void startAsyncWriteCore(XDeviceNetworkContext* priv, const void* data,
         sqe->msg_flags = MSG_NOSIGNAL; /* 真内核 SENDMSG 的 flags 槽 */
 #endif
     } else {
-        p->destAddrValid = false; /* 普通写：同步兜底不得再引用旧目的。 */
         sqe->opcode = IORING_OP_SEND;
         sqe->addr = (uint64_t)(uintptr_t)p->writeBuffer;
-        sqe->len = (unsigned)len;
+        sqe->len = (unsigned)submitLen;
     }
 
-    submitSqe(1);
+    p->writeArmTickMs = (uint64_t)XDateTime_currentMSecsSinceEpoch();
+    /* [2026-12-14] 提交未被受理 ⇒ 不置在飞标记，数据仍留在 writeBuffer；
+     * 调用方（socketWrite/stash 闸）据 false 走「入写环/下次再试」。 */
+    if (!submitSqe(1))
+        return;
     p->writePending = true;
 #if XDEVNET_IO_DEBUG
     fprintf(stderr, "[XDEVNET] submit op=%d fd=%d len=%lld\n",
-            (int)sqe->opcode, p->socket, (long long)len);
+            (int)sqe->opcode, p->socket, (long long)submitLen);
 #endif
 #else
     (void)priv; (void)data; (void)len; (void)dest; (void)destLen;
@@ -831,6 +943,219 @@ static void startAsyncWrite(XDeviceNetworkContext* priv, const void* data, int64
 #else
     (void)priv; (void)data; (void)len; (void)destAddr; (void)destPort; (void)isUdp;
 #endif
+}
+
+/**
+ * @brief 把「短写余量」当作下一笔发送**优先**重发（对齐 Windows 后端 stash 语义）。
+ * @details 余量驻留在 `writeBuffer[0 .. writeStashLen)`：一次异步 SEND 只
+ *          完成了 `sent < bufferSize` 时，未写出的尾部先 memmove 到缓冲前部，
+ *          再置本位；续写路径（socketContinueWrite / socketWrite）在读取写环
+ *          之前先调本函数，保证「新数据排在余量之后」，字节流顺序不变。
+ * @return true=余量已在途（`writePending`）；false=无余量或本次无在途写
+ *         （余量已同步前进，或 EAGAIN 先保留，或链路已错时丢弃）。
+ */
+static bool xdevnet_flushWriteStash(XDeviceNetworkContext* priv)
+{
+    XDeviceNetworkContextPosix* p = P32(priv);
+    if (!p || p->writePending || p->socket < 0 || p->writeStashLen == 0)
+        return false;
+    if (p->writeStashLen > XNETWORK_WRITE_BUFFER_SIZE)
+        p->writeStashLen = XNETWORK_WRITE_BUFFER_SIZE;
+    /* 余量已位于 writeBuffer 前部：startAsyncWriteCore 的 memmove 是
+     * 同地址自拷贝（no-op），不会改变内容。 */
+    {
+        size_t len = p->writeStashLen;
+        startAsyncWriteCore(priv, p->writeBuffer, (int64_t)len,
+                            p->destAddrValid ? &p->destAddr : NULL, p->destAddrLen);
+        if (p->writePending) {
+            p->writeStashLen = 0;
+            return true;
+        }
+
+        /* [2026-12-13 评审根修] 异步提交失败（SQ 无空槽）时若把余量原样
+         * 留在 stash 等下一轮，而此刻没有在途写 ⇒ 不会再有完成事件来推进，
+         * 空闲谓词会把它当「永远写不完」，关闭/优雅 drain 也可能卡住。
+         * 这里同步兜底一次（MSG_NOSIGNAL，与 epoll 引擎的 send 同口径），
+         * 保证余量始终有前进路径；EAGAIN 则保留余量等下一轮。 */
+        {
+            ssize_t n;
+            do {
+                if (p->destAddrValid)
+                    n = sendto(p->socket, p->writeBuffer, len, MSG_NOSIGNAL,
+                               (const struct sockaddr*)&p->destAddr,
+                               p->destAddrLen);
+                else
+                    n = send(p->socket, p->writeBuffer, len, MSG_NOSIGNAL);
+            } while (n < 0 && errno == EINTR);
+            if (n > 0) {
+                size_t sent = (size_t)n;
+                p->writeContext.base.result = (int64_t)sent;
+                p->writeContext.base.finishedBytes = sent;
+                if (sent < len) {
+                    XMemmove(p->writeBuffer, p->writeBuffer + sent, len - sent);
+                    p->writeStashLen = len - sent;
+                } else {
+                    p->writeStashLen = 0;
+                }
+                return false;   /* 无在途写；余量已前进（可能仍有残余） */
+            }
+            if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+                /* 一字未发：复位「完成口径」，余量原样保留。 */
+                p->writeContext.base.result = 0;
+                p->writeContext.base.finishedBytes = 0;
+                return false;
+            }
+            if (n == 0) {
+                /* 0 字节同步完成：同样没有在途/完成，复位可观察口径。 */
+                p->writeContext.base.result = 0;
+                p->writeContext.base.finishedBytes = 0;
+                return false;
+            }
+            if (n < 0) {
+                xdevnet_recordSocketError(p, errno);
+                p->writeContext.base.result = 0;
+                p->writeContext.base.finishedBytes = 0;
+                p->writeStashLen = 0;   /* 链路已错：不再无限滞留 */
+#if defined(__linux__)
+                if (XNetIoRingPosix_isLinkDeadErrno(errno))
+                    p->base.m_connected = false;
+#endif
+            }
+        }
+    }
+    return false;
+}
+
+/**
+ * @brief [2026-12-13 评审 7 轮·写提交丢失看门狗·fail-closed]
+ *        识别「writePending 但内核没有任何在途 SEND」的失联状态。
+ * @details ioSubmitEntries 在 io_uring_enter 短提交时回滚 SQ tail（未真入
+ *          内核），而 startAsyncWriteCore 已无条件置 writePending=true ⇒
+ *          完成事件永远不来、writePending 永挂；socketContinueWrite 因此
+ *          永远早退、设备写环再也不推进（接收端表现为「只收到最初几批，
+ *          之后 ACK 全停」）。判据：writePending 且 result 仍为 PENDING、
+ *          提交时刻超过 XNETWORK_WRITE_STALL_MS、且内核**出向队列为空**
+ *          （TIOCOUTQ==0，证明没有正在传输的 SEND；零窗口背压时该值 >0，
+ *          不会误判）。
+ *          **处置取 fail-closed：不重发**。同判据无法区分「提交丢」与
+ *          「SEND 已执行但 CQE 尚未被 pollPlatform 收取」——后者重发会
+ *          重复字节、且旧 CQE 迟到会覆盖新请求的 result（同 ctx 复用）。
+ *          字节流一旦有重复即不可信，故此处只把链路标记为断开并投一条
+ *          Connect 完成，交给框架既有断开/重连路径；未发出的字节丢弃
+ *          （流已作废，重连后由上层重传）。宁可断链重连，不可带毒续跑。
+ * @return true=已识别并断开；false=无此状态。
+ */
+static bool xdevnet_recoverLostWriteSubmit(XDeviceNetworkContext* priv)
+{
+#if defined(__linux__)
+    XDeviceNetworkContextPosix* p = P32(priv);
+    int outq = 0;
+    uint64_t now;
+    if (!p || !p->writePending || p->socket < 0)
+        return false;
+    if (p->writeContext.base.result != XNETWORK_IO_PENDING_RESULT)
+        return false;   /* 完成已落上下文（事件未处理）不是丢提交 */
+    now = (uint64_t)XDateTime_currentMSecsSinceEpoch();
+    if (p->writeArmTickMs == 0 || now < p->writeArmTickMs
+        || (now - p->writeArmTickMs) <= XNETWORK_WRITE_STALL_MS)
+        return false;
+    if (ioctl(p->socket, TIOCOUTQ, &outq) != 0 || outq != 0)
+        return false;   /* 有在途数据（含零窗口背压）：正常等待完成 */
+    {
+        XAbstractNetIoRing* ring = XAbstractNetIoRing_global();
+        p->writePending = false;   /* 陈旧守卫作废 */
+        p->writeStashLen = 0;      /* 未证明已发出的字节随链路作废 */
+        p->writeContext.base.result = 0;
+        p->writeContext.base.finishedBytes = 0;
+        p->writeContext.base.bufferSize = 0;
+        p->base.m_connected = false;
+        if (ring) {
+            XAbstractNetIoRing_CQEntry e;
+            XMemset(&e, 0, sizeof(e));
+            e.m_fd = priv->m_base.m_fd;
+            e.m_fdType = XFd_type(priv->m_base.m_fd);
+            e.m_events = XSocketActType_Connect;
+            e.m_sourceType = XAbstractNetIoRing_Source_NativeIO;
+            e.m_osFd = p->socket;
+            (void)XAbstractNetIoRing_pushCompletion(ring, &e);
+        }
+#if XDEVNET_IO_DEBUG
+        fprintf(stderr, "[XDEVNET] lost SEND submit -> link reset (fail-closed)\n");
+#endif
+    }
+    return true;
+#else
+    (void)priv;
+    return false;
+#endif
+}
+
+/**
+ * @brief [2026-12-13 评审 6 轮·写完成事件丢失看门狗] 识别并收口
+ *        「SEND 完成已落进上下文、但完成事件从未派发」的写链停摆。
+ * @details 与 socketContinueRead 的读侧重投同源：processOneCompletion 先写
+ *          `ctx->result/finishedBytes`，再 `XAbstractNetIoRing_pushCompletion`
+ *          ——后者在 CQ 队列满（XNETIORING_CQ_CAPACITY=128）时返回 false
+ *          **并丢弃条目**（XLockFreeQueue.c:190-193），调用方不检查返回值
+ *          ⇒ 设备层永远等不到写事件：writePending 永挂 ⇒ socketWrite 只往
+ *          写环追加、ContinueWrite 永不推进 ⇒ 发送窗口耗尽后整条链路停摆。
+ *          判据：writePending + result **不是** PENDING 哨兵（完成已落）
+ *          + 提交时刻超过 XNETWORK_WRITE_STALL_MS。收口语义与
+ *          socketHandleEvent 的 Write 分支逐条一致（短写余量搬前部登记
+ *          stash、瞬态失败整段 stash、链路死类置断开），但**绝不重发**
+ *          （完成是内核真执行过的，重发会重复字节）。
+ *         收口后把上下文（result/finishedBytes/bufferSize）清零：即使该
+ *          完成事件只是**迟到**而非丢失，迟到的旧事件按 requested==0 走
+ *          空操作，不会把余量搬第二遍。
+ * @return true=已收口（调用方可继续推进写环）；false=无此状态。
+ */
+static bool xdevnet_recoverDroppedWriteEvent(XDeviceNetworkContext* priv)
+{
+    XDeviceNetworkContextPosix* p = P32(priv);
+    int64_t res;
+    size_t requested;
+    uint64_t now;
+
+    if (!p || !p->writePending || p->socket < 0)
+        return false;
+    res = p->writeContext.base.result;
+    if (res == XNETWORK_IO_PENDING_RESULT)
+        return false;   /* 真在飞（或提交丢失，交给 lost-submit 看门狗） */
+    now = (uint64_t)XDateTime_currentMSecsSinceEpoch();
+    if (p->writeArmTickMs == 0 || now < p->writeArmTickMs
+        || (now - p->writeArmTickMs) <= XNETWORK_WRITE_STALL_MS)
+        return false;
+    requested = p->writeContext.base.bufferSize;
+    if (requested > XNETWORK_WRITE_BUFFER_SIZE)
+        requested = XNETWORK_WRITE_BUFFER_SIZE;
+    p->writePending = false;
+    if (res >= 0 && (size_t)res < requested) {
+        /* 短写：未写出尾部搬到缓冲前部，由 stash 闸优先重发（保序、不丢）。 */
+        size_t sent = (size_t)res;
+        XMemmove(p->writeBuffer, p->writeBuffer + sent, requested - sent);
+        p->writeStashLen = requested - sent;
+    } else if (res < 0) {
+        int err = (int)(-res);
+        if (xdevnet_errnoIsTransient(err)) {
+            /* 本次一字未写出（数据仍在 writeBuffer）：整段进 stash 重发。 */
+            p->writeStashLen = requested;
+        } else {
+            xdevnet_recordSocketError(p, err);
+#if defined(__linux__)
+            if (XNetIoRingPosix_isLinkDeadErrno(err))
+                p->base.m_connected = false;
+#endif
+        }
+    }
+    p->writeContext.base.result = 0;
+    p->writeContext.base.finishedBytes = 0;
+    p->writeContext.base.bufferSize = 0;
+#if XDEVNET_IO_DEBUG
+    fprintf(stderr, "[XDEVNET] dropped SEND event recovered: res=%lld "
+            "req=%zu stash=%zu\n", (long long)res, requested,
+            p->writeStashLen);
+#endif
+    return true;
 }
 
 /* =========================================================================
@@ -1056,6 +1381,7 @@ bool XDeviceNetwork_socketConnect(XFd xfd, const XString* hostName,
     /* [T-12] **新一代连接**（新建 socket）⇒ 代内状态清零（上一代的失败
      * errno 不得被当成本代的，同 xw32_resetConnState）。 */
     p->lastError = 0;
+    p->writeStashLen = 0; /* 旧链路的短写余量不得跨连接 */
 
     setNonBlocking(p->socket);
     /* [B26 epoll-wake 2026-11-21] 客户端数据套接字开 TCP_NODELAY：
@@ -1072,11 +1398,11 @@ bool XDeviceNetwork_socketConnect(XFd xfd, const XString* hostName,
 
     struct sockaddr_storage destAddr;
     int destLen;
-    memset(&destAddr, 0, sizeof(destAddr));
+    XMemset(&destAddr, 0, sizeof(destAddr));
     if (ai->ai_family == AF_INET6) {
         struct sockaddr_in6* s6 = (struct sockaddr_in6*)&destAddr;
         s6->sin6_family = AF_INET6; s6->sin6_port = htons(port);
-        memcpy(&s6->sin6_addr, &((struct sockaddr_in6*)ai->ai_addr)->sin6_addr, sizeof(struct in6_addr));
+        XMemcpy(&s6->sin6_addr, &((struct sockaddr_in6*)ai->ai_addr)->sin6_addr, sizeof(struct in6_addr));
         destLen = sizeof(struct sockaddr_in6);
     } else {
         struct sockaddr_in* s4 = (struct sockaddr_in*)&destAddr;
@@ -1088,7 +1414,7 @@ bool XDeviceNetwork_socketConnect(XFd xfd, const XString* hostName,
 
     sa2addr(&destAddr, &p->pendingPeerAddr, &p->pendingPeerPort);
     p->pendingPeerPort = port;
-    memcpy(&p->connectAddress, &destAddr, sizeof(destAddr));
+    XMemcpy(&p->connectAddress, &destAddr, sizeof(destAddr));
     p->connectAddressLength = (socklen_t)destLen;
 
     if (sockType == XDeviceNetwork_Tcp) {
@@ -1171,7 +1497,7 @@ bool XDeviceNetwork_socketConnect(XFd xfd, const XString* hostName,
             return false;
         }
         /* 发起 io_uring 异步连接（对标 Windows ConnectEx） */
-        memset(&p->connectContext, 0, sizeof(p->connectContext));
+        XMemset(&p->connectContext, 0, sizeof(p->connectContext));
         p->connectContext.base.type = XEventContextType_Type_Socket;
         p->connectContext.base.fd = priv->m_base.m_fd;
         p->connectContext.base.eventMask = XSocketActType_Connect;
@@ -1180,15 +1506,18 @@ bool XDeviceNetwork_socketConnect(XFd xfd, const XString* hostName,
 
         XNetSqe* sqe = getSqe();
         if (sqe) {
-            memset(sqe, 0, sizeof(*sqe));
+            XMemset(sqe, 0, sizeof(*sqe));
             sqe->opcode = IORING_OP_CONNECT;
             sqe->fd = p->socket;
             sqe->addr = (uint64_t)(uintptr_t)&p->connectAddress;
             sqe->off = (uint32_t)p->connectAddressLength;
             sqe->user_data = (uint64_t)(uintptr_t)&p->connectContext.base;
-            submitSqe(1);
-            p->connectPending = true;
-            return true;
+            /* [2026-12-14] 提交未受理 ⇒ 不置 connectPending，落回下方同步
+             * connect 回退（否则没有完成事件、connectPending 永挂）。 */
+            if (submitSqe(1)) {
+                p->connectPending = true;
+                return true;
+            }
         }
 #endif
         /* 回退到同步 connect（非 io_uring 平台） */
@@ -1252,9 +1581,9 @@ bool XDeviceNetwork_socketConnectLocal(XFd xfd, const XString* socketPath,
     fd = socket(AF_UNIX, SOCK_STREAM, 0);
     if (fd < 0) return false;
 
-    memset(&address, 0, sizeof(address));
+    XMemset(&address, 0, sizeof(address));
     address.sun_family = AF_UNIX;
-    memcpy(address.sun_path, path, length + 1);
+    XMemcpy(address.sun_path, path, length + 1);
     if (connect(fd, (struct sockaddr*)&address, sizeof(address)) != 0) {
         close(fd);
         return false;
@@ -1271,6 +1600,7 @@ bool XDeviceNetwork_socketConnectLocal(XFd xfd, const XString* socketPath,
     p->connectPending = false;
     p->readPending = false;
     p->writePending = false;
+    p->writeStashLen = 0; /* 旧 fd 的短写余量不得跨连接 */
     startAsyncRead(priv, false);
     return true;
 }
@@ -1311,7 +1641,17 @@ void XDeviceNetwork_socketDisconnect(XFd xfd)
     p->connectPending = false;
     p->readPending = false;
     p->writePending = false;
+    /* 链路作废：短写余量属于旧连接，不得渗入下一代连接（与 Windows
+     * resetWriteSlots 清 stash 同口径）。 */
+    p->writeStashLen = 0;
+    p->readArmTickMs = 0;   /* 读提交看门狗随链路作废 */
+    p->readRepostTickMs = 0; /* 完成事件重投限频随链路作废 */
+    p->writeArmTickMs = 0;  /* 写提交看门狗随链路作废 */
 }
+
+/* 前置声明：socketRead 的驱动侧读链兜底复用 ContinueRead 的幂等看门狗
+ * （定义在本文件后部；无应用回调、可安全重入）。 */
+void XDeviceNetwork_socketContinueRead(XFd xfd, bool isUdp);
 
 int64_t XDeviceNetwork_socketRead(XFd xfd, void* buf, int64_t len,
                              XDeviceNetworkSocketType sockType, void* ringBuffer)
@@ -1320,6 +1660,23 @@ int64_t XDeviceNetwork_socketRead(XFd xfd, void* buf, int64_t len,
     if (!priv || !buf || len <= 0) return -1;
     XDeviceNetworkContextPosix* p = P32(priv);
     if (p->socket < 0) return -1;
+
+    /* [2026-12-13 评审 8 轮·读链驱动侧自愈] 应用每次取数本身就是「读链
+     * 应该还有在飞 RECV」的证据。公共层 drain 的 ContinueRead 会被
+     * sticky / drainPending / 在飞闸等条件跳过（门禁实测停摆现场
+     * readPending=1、finishedBytes=0、读环空而会话静默判线），这里改由
+     * 驱动自有入口直接跑同一份**幂等**逻辑：
+     *   · 已有在飞读 ⇒ ContinueRead 内部完成事件丢失看门狗/0 字节复核；
+     *   · 无在飞读且上下文无待搬批次（result 为 PENDING 哨兵、
+     *     finishedBytes=0）且链路已连接 ⇒ 就地补挂一次异步读。
+     * 判据保证不会双 RECV（readPending 即驱动器登记的在飞事实）。 */
+    if (p->readPending) {
+        XDeviceNetwork_socketContinueRead(xfd, sockType == XDeviceNetwork_Udp);
+    } else if (p->base.m_connected && p->socket >= 0
+               && p->readContext.base.result == XNETWORK_IO_PENDING_RESULT
+               && p->readContext.base.finishedBytes == 0) {
+        startAsyncRead(priv, sockType == XDeviceNetwork_Udp);
+    }
 
     if (ringBuffer) {
         struct XRingBuffer* rb = (struct XRingBuffer*)ringBuffer;
@@ -1342,38 +1699,98 @@ int64_t XDeviceNetwork_socketWrite(XFd xfd, const void* buf, int64_t len,
     XDeviceNetworkContextPosix* p = P32(priv);
     if (p->socket < 0) return -1;
 
+    /* [2026-12-13 写提交丢失看门狗·fail-closed] 先检测「writePending 但内核
+     * 无在途 SEND」的失联状态：识别即断链（不重发，见该函数说明）。 */
+    (void)xdevnet_recoverLostWriteSubmit(priv);
+    if (!p->base.m_connected)
+        return -1;   /* 失联已判：不再受理新字节 */
+    /* [2026-12-13 写完成事件丢失看门狗] SEND 完成已落上下文、事件却被调度
+     * 层丢弃（CQ 队满）⇒ 先按完成语义收口（短写余量进 stash），否则本函数
+     * 只会把新数据继续追加进写环、永不推进。 */
+    (void)xdevnet_recoverDroppedWriteEvent(priv);
+
+    /* [2026-12-13 短写余量根修] 余量（上一笔 SEND 未写出的尾部）是**最老**
+     * 的待发字节，必须先于写环里的新数据。每轮先给驱动一次续发机会
+     * （ContinueWrite/本函数都幂等；无余量时无副作用）；续发仍未成功时
+     * 新字节绝不能直接提交——否则会越过旧数据上线（TCP 乱序 → 对端错帧）。 */
+    if (!p->writePending && p->writeStashLen > 0)
+        (void)xdevnet_flushWriteStash(priv);
+
     if (ringBuffer) {
         struct XRingBuffer* rb = (struct XRingBuffer*)ringBuffer;
-        size_t pending = XRingBuffer_available(rb);
-        if (pending > 0 && !p->writePending) {
-            char tempBuf[XNETWORK_WRITE_BUFFER_SIZE];
-            size_t toSend = XRingBuffer_read(rb, tempBuf, XNETWORK_WRITE_BUFFER_SIZE);
-            if (toSend > 0) {
-                startAsyncWrite(priv, tempBuf, (int64_t)toSend, destAddr, destPort,
-                                sockType == XDeviceNetwork_Udp);
+        if (!p->writePending) {
+            size_t pending = XRingBuffer_available(rb);
+            if (pending > 0) {
+                char tempBuf[XNETWORK_WRITE_BUFFER_SIZE];
+                /* 先 peek 后 skip：只有 SEND 真正提交成功才把数据移出写环。
+                 * 旧实现先 read 再 startAsyncWrite，遇 SQ 无空槽（提交失败）
+                 * 时这段数据已离开写环且不在途 ⇒ 静默丢失。 */
+                size_t toSend = XRingBuffer_peek(rb, tempBuf,
+                                                 XNETWORK_WRITE_BUFFER_SIZE);
+                if (toSend > 0) {
+                    startAsyncWrite(priv, tempBuf, (int64_t)toSend, destAddr, destPort,
+                                    sockType == XDeviceNetwork_Udp);
+                    if (p->writePending)
+                        (void)XRingBuffer_skip(rb, toSend);
+                }
             }
         }
+    }
+
+    /* [2026-12-13 评审根修·不得插队] 老数据（stash 或写环里的积压）仍未
+     * 进入在途 ⇒ 本次新数据只能排队/拒绝。旧实现会在环头提交失败后
+     * fall-through 直接提交本次数据（或把它记成 stash），新数据因此可能
+     * 先于旧数据上线——与 Windows 参考实现
+     * XDeviceNetwork_win32.c:2618-2624「前面仍有未发出的字节 ⇒ 本次数据
+     * 只能排队」相悖。无写环（数据报）时本次拒绝、由调用方重试，下一轮
+     * 会先把余量续发出去（不再出现「首次失败后永久发不出」）。 */
+    if (!p->writePending &&
+        (p->writeStashLen > 0
+         || (ringBuffer
+             && XRingBuffer_available((struct XRingBuffer*)ringBuffer) > 0))) {
+        if (ringBuffer)
+            return (int64_t)XRingBuffer_write((struct XRingBuffer*)ringBuffer,
+                                              buf, (size_t)len);
+        return -1;
     }
 
     if (!p->writePending) {
         if (len > XNETWORK_WRITE_BUFFER_SIZE) {
             if (ringBuffer) {
                 struct XRingBuffer* rb = (struct XRingBuffer*)ringBuffer;
-                XRingBuffer_write(rb, buf, (size_t)len);
-                {
+                size_t accepted = XRingBuffer_write(rb, buf, (size_t)len);
+                if (accepted > 0) {
                     char tempBuf[XNETWORK_WRITE_BUFFER_SIZE];
-                    size_t toSend = XRingBuffer_read(rb, tempBuf,
+                    size_t toSend = XRingBuffer_peek(rb, tempBuf,
                                                      XNETWORK_WRITE_BUFFER_SIZE);
                     if (toSend > 0) {
                         startAsyncWrite(priv, tempBuf, (int64_t)toSend,
                                         destAddr, destPort, sockType == XDeviceNetwork_Udp);
+                        if (p->writePending)
+                            (void)XRingBuffer_skip(rb, toSend);
                     }
                 }
-                return len;
+                /* [2026-12-13 入环部分写根修] 只承认**真正进入写环**的字节
+                 * 数（旧实现无条件 return len：环分配失败时余下字节既不在
+                 * 环也不在途却被当成已受理 ⇒ 发送端静默丢字节、接收端错帧）。
+                 * 调用方（XLinkSessionPrivate_txFlush）据返回值保留余量。 */
+                return (int64_t)accepted;
             }
             len = XNETWORK_WRITE_BUFFER_SIZE;
         }
         startAsyncWrite(priv, buf, len, destAddr, destPort, sockType == XDeviceNetwork_Udp);
+        if (!p->writePending) {
+            /* SQ 无空槽（提交失败）：数据已被 startAsyncWriteCore 拷入
+             * writeBuffer，登记为短写余量由下一轮优先续发；对外仍算
+             * 「已受理」（所有权已转移到设备层），不会与调用方重发重复。 */
+            p->writeStashLen = (size_t)len;
+            /* [2026-12-13 评审根修·可观察口径] 提交失败 ⇒ 没有在途请求、
+             * 也没有任何字节完成。startAsyncWriteCore 刚把
+             * bufferSize/finishedBytes 置成本次请求长度；此处必须复位为 0，
+             * 否则 WriteFinishedBytes 会把「已受理未发送」误报成「已完成」。 */
+            p->writeContext.base.result = 0;
+            p->writeContext.base.finishedBytes = 0;
+        }
 #if XDEVNET_IO_DEBUG
         XDEVNET_AND_TRACE("write: submitted len=%lld writePending=%d errno=%d",
                           (long long)len, (int)p->writePending,
@@ -1383,7 +1800,7 @@ int64_t XDeviceNetwork_socketWrite(XFd xfd, const void* buf, int64_t len,
     }
 
 #if XDEVNET_IO_DEBUG
-    XDEVNET_AND_TRACE("write: busy, dropped len=%lld", (long long)len);
+    XDEVNET_AND_TRACE("write: busy, queue len=%lld", (long long)len);
 #endif
     if (ringBuffer) {
         struct XRingBuffer* rb = (struct XRingBuffer*)ringBuffer;
@@ -1414,6 +1831,37 @@ bool XDeviceNetwork_socketHandleEvent(XFd xfd, void* event)
                 p->readContext.base.finishedBytes);
 #endif
     if (sockAct->actType & XSocketActType_Read) {
+        /* [2026-12-13 评审 6 轮·陈旧/重复读事件守卫] read 完成事件可能因
+         * 调度层重投（读链停摆恢复）或排队延迟而**迟到**：此刻
+         * startAsyncRead 已把这套上下文复位成 PENDING 哨兵（新 RECV 在飞），
+         * 该事件没有任何待搬数据。绝不能按常规路径清在飞守卫——否则上层
+         * 的 ContinueRead 会在守卫被误清的窗口里再挂一条 RECV，两条在飞
+         * RECV 共享同一份 readContext/readBuffer ⇒ 垃圾完成（文档见
+         * socketContinueRead 的「双 RECV 根修」）。直接吞掉即可：上层对
+         * 零字节完成本就是「ContinueRead 幂等」路径。 */
+        if (p->readContext.base.result == XNETWORK_IO_PENDING_RESULT) {
+            /* [2026-12-13 评审 7 轮·陈旧事件不得被当 EOF] 公共层对「0 字节
+             * 读事件」按对端 FIN 关设备（XAbstractSocket.c 的正常数据读取
+             * else 分支）。陈旧/重复读事件到达时上下文已被 startAsyncRead
+             * 复位为 PENDING（ReadFinishedBytes==0），若原样交给公共层就会被
+             * 误判 FIN ⇒ 健康链路被关、会话随之复位（两端口同时「session
+             * gone」）。这里把事件对象上的 Read 位摘掉：公共层不再按读事件
+             * 处理，本在飞 RECV 的守卫保持不动。 */
+            sockAct->actType = (XSocketActType)
+                ((int)sockAct->actType & ~(int)XSocketActType_Read);
+            return true;
+        }
+#if defined(__linux__)
+        /* [test-only §5.8] 模拟「完成事件被调度层丢弃」：事件对公共层不可见
+         * （摘掉 Read 位），设备层也不清在飞守卫/不搬数据。批次随后由应用
+         * readData 路径（下一拍 pump）搬入读环；此后没有在飞 RECV，必须由
+         * socketContinueRead 的计时看门狗重投事件恢复。 */
+        if (xdevnet_testConsumeSwallowReadEventOnce()) {
+            sockAct->actType = (XSocketActType)
+                ((int)sockAct->actType & ~(int)XSocketActType_Read);
+            return true;
+        }
+#endif
         p->readPending = false;
         /* [复审 P3 2026-11-21][T-12] 更新「最近一次失败」：
          *   · 读成功 / 读到 0 字节（对端 FIN）⇒ **不是错误** ⇒ 记 0；
@@ -1487,11 +1935,36 @@ bool XDeviceNetwork_socketHandleEvent(XFd xfd, void* event)
         return p->readContext.base.finishedBytes > 0;
     }
     if (sockAct->actType & XSocketActType_Write) {
+        /* [2026-12-13 评审 6 轮·陈旧写事件守卫] 写完成事件迟到/重复时，
+         * startAsyncWriteCore 已把上下文复位成 PENDING 哨兵（新 SEND 在飞）
+         * ⇒ 不得按常规路径清在飞守卫（否则会双 SEND 共享 writeContext/
+         * writeBuffer）。直接吞掉；上层 ContinueWrite 幂等。 */
+        if (p->writeContext.base.result == XNETWORK_IO_PENDING_RESULT) {
+            /* 陈旧/重复写事件：摘掉 Write 位（公共层不再按写完成派发），
+             * 新在飞 SEND 的守卫保持不动。 */
+            sockAct->actType = (XSocketActType)
+                ((int)sockAct->actType & ~(int)XSocketActType_Write);
+            return true;
+        }
         p->writePending = false;
         /* [T-12] 写侧失败记录开关：本次写失败时的 errno 由**唯一**一处
          * 落码（同步兜底失败时记兜底 errno，否则记异步完成的 errno），
          * 避免同一个失败被记成两个不同的码。 */
         bool writeErrRecorded = false;
+        /* [2026-12-13 短写余量根修] 「提交长度」与「完成长度」是两个量：
+         *   · `bufferSize` = 本次 SEND 提交时的请求长度（提交后不再改变）；
+         *   · `finishedBytes` = 本次实际完成字节数——完成回调
+         *     XNetIoRingPosix.c:349 已把它覆写成 res（=result）。
+         * 旧实现拿 `finishedBytes` 当提交长度 ⇒ `sent == total` 恒成立 ⇒
+         * 下面的「短写续传」分支永远不执行 ⇒ 部分完成的 SEND 尾部被静默
+         * 丢弃 ⇒ TCP 流自此去同步：接收端在帧边界少若干字节，下一帧头在
+         * 错误偏移出现 → 协议违例 → 会话复位（4MB 传输 ~800KB 停滞 /
+         * 256KB demo「session gone」的 wire 侧根因）。
+         * Windows 后端以 `slot->submittedLen` 计短写余量
+         * （XDeviceNetwork_win32.c:1155-1162），此处与它同口径。 */
+        size_t requested = p->writeContext.base.bufferSize;
+        if (requested > XNETWORK_WRITE_BUFFER_SIZE)
+            requested = XNETWORK_WRITE_BUFFER_SIZE;
         /* [2026-10-16 connect 型 socket 写同步兜底] A33 5.2.9 内核对
          * outbound connect socket 的 io_uring WRITEV 完成恒 res=-1——
          * 数据根本未发出(XDEVNET event W 实证), 上层却按入队长度认定
@@ -1503,23 +1976,33 @@ bool XDeviceNetwork_socketHandleEvent(XFd xfd, void* event)
          * EDESTADDRREQ, 兜底自身即失败, 与主路径同族错置。 */
         {
             int64_t wres = p->writeContext.base.result;
-            size_t total = p->writeContext.base.finishedBytes;
             if (wres < 0 && wres != XNETWORK_IO_PENDING_RESULT &&
-                p->socket >= 0 && total > 0 &&
-                total <= XNETWORK_WRITE_BUFFER_SIZE) {
+                p->socket >= 0 && requested > 0) {
                 ssize_t n;
                 do {
                     if (p->destAddrValid)
-                        n = sendto(p->socket, p->writeBuffer, total,
+                        n = sendto(p->socket, p->writeBuffer, requested,
                                    MSG_NOSIGNAL,
                                    (const struct sockaddr*)&p->destAddr,
                                    p->destAddrLen);
                     else
-                        n = write(p->socket, p->writeBuffer, total);
+                        /* 用 send+MSG_NOSIGNAL 而非 write()：对端已 RST 时
+                         * write() 会触发 SIGPIPE（本进程未全局忽略）直接杀
+                         * 进程；与 epoll 引擎的 send(MSG_NOSIGNAL) 同口径。 */
+                        n = send(p->socket, p->writeBuffer, requested,
+                                 MSG_NOSIGNAL);
                 } while (n < 0 && errno == EINTR);
                 if (n > 0) {
-                    p->writeContext.base.result = (int64_t)n;
-                    p->writeContext.base.finishedBytes = (size_t)n;
+                    size_t actual = (size_t)n;
+                    p->writeContext.base.result = (int64_t)actual;
+                    p->writeContext.base.finishedBytes = actual;
+                    if (actual < requested) {
+                        /* 同步兜底本身也短写：未写出尾部搬到缓冲前部，
+                         * 由续写路径优先重发（保序、不丢）。 */
+                        XMemmove(p->writeBuffer, p->writeBuffer + actual,
+                                 requested - actual);
+                        p->writeStashLen = requested - actual;
+                    }
                     return true;
                 }
                 if (n < 0 && errno == EAGAIN) {
@@ -1528,10 +2011,18 @@ bool XDeviceNetwork_socketHandleEvent(XFd xfd, void* event)
                      * 走 NULL（纯 SEND）。
                      * [T-12] **背压不进错误通道**：EAGAIN/EWOULDBLOCK 是
                      * 「暂时写不出去」⇒ 不记 lastError（否则框架按它映射出
-                     * TemporaryError，把真正的关闭原因顶掉）。 */
-                    startAsyncWriteCore(priv, p->writeBuffer, (int64_t)total,
+                     * TemporaryError，把真正的关闭原因顶掉）。
+                     * 数据整段仍在 writeBuffer：重提；SQ 无空槽时登记为
+                     * 短写余量、下一轮优先续发。 */
+                    startAsyncWriteCore(priv, p->writeBuffer, (int64_t)requested,
                                         p->destAddrValid ? &p->destAddr : NULL,
                                         p->destAddrLen);
+                    if (!p->writePending)
+                        p->writeStashLen = requested;
+                    /* 本次完成字节数为 0：复位可观察口径（startAsyncWriteCore
+                     * 刚把新请求长度写进 finishedBytes）。 */
+                    p->writeContext.base.result = 0;
+                    p->writeContext.base.finishedBytes = 0;
                     return true;
                 }
                 /* 其他错误: 落到原路径(短写续传判 sent>0 不命中)。
@@ -1556,22 +2047,30 @@ bool XDeviceNetwork_socketHandleEvent(XFd xfd, void* event)
                 xdevnet_recordSocketError(p, (int)(-wres));
         }
         /* [2026-10-03 互联测试指挥官修复归因] 短写续传: 非阻塞 SEND 部分
-         * 完成时(res>0 且 <len), 残余字节原被静默丢弃——TCP 流自此去同步,
-         * 接收端从半帧中段解析后续帧(真机 MCGS 资源档 tile 流实证: 客户端
-         * 镜像出现整体错位碎片+大面积黑洞, 见 build/xgui-remote-mcgs/
+         * 完成时(res>0 且 <提交长度), 残余字节原被静默丢弃——TCP 流自此
+         * 去同步, 接收端从半帧中段解析后续帧(真机 MCGS 资源档 tile 流实证:
+         * 客户端镜像出现整体错位碎片+大面积黑洞, 见 build/xgui-remote-mcgs/
          * run_1003_174826/clt_view0.png; 桌面回环因 send 缓冲充裕几乎不出
-         * 现短写, io_uring 用例既往全绿掩盖此缺陷)。此处对残余重提
-         * startAsyncWrite 续传, 语义=完全写完才叫完成。
-         * [2026-10-22 NTP 根修顺带] 续传保留原目的：数据报虽不短写，
-         * 分支按 destAddrValid 透传 dest，语义闭合。 */
+         * 现短写, io_uring 用例既往全绿掩盖此缺陷)。此处对残余重提,
+         * 语义=完全写完才叫完成。
+         * [2026-12-13 复活] 旧判据 `sent < finishedBytes` 恒不成立（见上方
+         * 「提交长度 vs 完成长度」注）⇒ 本分支是死代码。现按 `bufferSize`
+         * 判短写，并把余量搬到缓冲前部登记为 stash：不在此处立即重提，
+         * 避免 SQ 无空槽时 startAsyncWriteCore 失败导致余量被后续新数据
+         * 覆盖；由 socketContinueWrite / socketWrite 的 stash 闸优先续发。 */
         {
-            int64_t sent = p->writeContext.base.result;
-            size_t total = p->writeContext.base.finishedBytes;
-            if (sent > 0 && (size_t)sent < total) {
-                startAsyncWriteCore(priv, p->writeBuffer + sent,
-                                    (int64_t)(total - (size_t)sent),
-                                    p->destAddrValid ? &p->destAddr : NULL,
-                                    p->destAddrLen);
+            int64_t sent64 = p->writeContext.base.result;
+            /* res==0 也按「本次一字未写出」处理：数据仍在 writeBuffer，
+             * 交给 stash 下一轮重发，绝不因 0 完成把整段丢掉。 */
+            if (sent64 >= 0 && (size_t)sent64 < requested) {
+                size_t sent = (size_t)sent64;
+                XMemmove(p->writeBuffer, p->writeBuffer + sent,
+                         requested - sent);
+                p->writeStashLen = requested - sent;
+#if XDEVNET_IO_DEBUG
+                fprintf(stderr, "[XDEVNET] short write sent=%zu/%zu stash=%zu\n",
+                        sent, requested, p->writeStashLen);
+#endif
             }
         }
         /* [2026-10-26 物理断链根修·平台层] 写完成若为「链路已死」类错误
@@ -1667,6 +2166,8 @@ bool XDeviceNetwork_socketSetDescriptor(XFd deviceFd, intptr_t fd, int state, in
     /* [T-12] **新一代连接**（接管已有 fd）⇒ 代内状态清零（上一代的失败
      * errno 不得被当成本代的，同 xw32_resetConnState）。 */
     p->lastError = 0;
+    p->writeStashLen = 0; /* 新连接不得继承上一代短写余量 */
+    p->writePending = false;
     setNonBlocking(p->socket);
     /* [B26 epoll-wake 2026-11-21] 服务端 accept 侧的数据套接字同样开
      * TCP_NODELAY：应答帧不得被 Nagle + 对端延迟 ACK 扣住 ~40ms
@@ -1853,7 +2354,67 @@ size_t XDeviceNetwork_socketWriteFinishedBytes(XFd xfd)
 bool XDeviceNetwork_socketWritePending(XFd xfd)
 {
     XDeviceNetworkContext* priv = (XDeviceNetworkContext*)XDevice_handle(xfd);
-    return priv ? P32(priv)->writePending : false;
+    /* [2026-12-13 评审根修·空闲谓词可见性] 短写余量（writeStashLen）同样是
+     * 「仍有未发出的字节」：不把它算进 WritePending 时，stash 存在但无在途
+     * 写的窗口里 socketWriteIdle/XAbstractSocket_flush/waitForBytesWritten/
+     * VXDeviceNetwork_flush 都会误报空闲 ⇒ 半途断开/优雅 drain 会把尾部
+     * 静默丢掉。语义与 Windows 后端把 stash 计入写空闲判定同口径。 */
+    if (!priv) return false;
+    return P32(priv)->writePending || P32(priv)->writeStashLen > 0;
+}
+
+/* [2026-12-13 诊断·读链停摆定位] 读侧在飞守卫 / 最近完成字节数 / 提交时刻。
+ * 只读、无副作用；仅供 XLink 质量门禁与现场诊断取（测试侧以 extern 声明
+ * 引用，Linux 专用诊断段使用）。定位口径：
+ *   · readPending=1 & readFinished>0 ⇒ 完成已落上下文、事件未派发（重投看门狗域）
+ *   · readPending=1 & readFinished=0 ⇒ 在飞 RECV（空闲/提交丢失）
+ *   · readPending=0 & readFinished>0 ⇒ 公共层未搬（drain 路径被跳过）
+ *   · readPending=0 & readFinished=0 ⇒ 无在飞读（未被重挂/链路已断） */
+bool XDeviceNetwork_socketReadPendingDiag(XFd xfd)
+{
+    XDeviceNetworkContext* priv = (XDeviceNetworkContext*)XDevice_handle(xfd);
+    if (!priv) return false;
+    return P32(priv)->readPending;
+}
+
+size_t XDeviceNetwork_socketReadFinishedDiag(XFd xfd)
+{
+    XDeviceNetworkContext* priv = (XDeviceNetworkContext*)XDevice_handle(xfd);
+    return priv ? P32(priv)->readContext.base.finishedBytes : 0;
+}
+
+uint64_t XDeviceNetwork_socketReadArmTickDiag(XFd xfd)
+{
+    XDeviceNetworkContext* priv = (XDeviceNetworkContext*)XDevice_handle(xfd);
+    return priv ? P32(priv)->readArmTickMs : 0;
+}
+
+/* 读/写上下文原始结果（INT64_MIN=PENDING 哨兵）：判定「无完成」与「完成
+ * 已落但事件未派发」的分界；FIONREAD/出向队列由调用方另取。 */
+int64_t XDeviceNetwork_socketReadResultDiag(XFd xfd)
+{
+    XDeviceNetworkContext* priv = (XDeviceNetworkContext*)XDevice_handle(xfd);
+    return priv ? P32(priv)->readContext.base.result
+                : INT64_MIN;
+}
+
+int64_t XDeviceNetwork_socketWriteResultDiag(XFd xfd)
+{
+    XDeviceNetworkContext* priv = (XDeviceNetworkContext*)XDevice_handle(xfd);
+    return priv ? P32(priv)->writeContext.base.result
+                : INT64_MIN;
+}
+
+size_t XDeviceNetwork_socketWriteFinishedDiag(XFd xfd)
+{
+    XDeviceNetworkContext* priv = (XDeviceNetworkContext*)XDevice_handle(xfd);
+    return priv ? P32(priv)->writeContext.base.finishedBytes : 0;
+}
+
+bool XDeviceNetwork_socketConnectedDiag(XFd xfd)
+{
+    XDeviceNetworkContext* priv = (XDeviceNetworkContext*)XDevice_handle(xfd);
+    return priv ? P32(priv)->base.m_connected : false;
 }
 
 void XDeviceNetwork_socketContinueRead(XFd xfd, bool isUdp)
@@ -1874,7 +2435,123 @@ void XDeviceNetwork_socketContinueRead(XFd xfd, bool isUdp)
      * 的读"，数据到来时会完成并重新走 drain ⇒ ContinueRead 幂等，
      * 什么都不做。正常路径（完成处理器 1269 行已清 readPending）不受
      * 影响。 */
-    if (p->readPending) return;
+    if (p->readPending) {
+        /* [2026-12-13 评审 5 轮·读链停摆根修] 读完成**已经落进本上下文**
+         * （result 不再是 PENDING 哨兵）但设备层没收到事件：调度层对
+         * 「m_bytes==0 + Read + NativeIO + socket」的完成做 0 字节裁决，
+         * 负 errno 的读完成（io_uring 快轮询下 RECV 可能以 -EAGAIN 完成；
+         * 链路死类错误同理）m_osFd 恒 <=0 ⇒ 被**直接丢弃、不投递事件**
+         * （XAbstractNetIoRing.c 的 `if (entry->m_osFd <= 0) return`）。
+         * 后果：socketHandleEvent 永不执行、readPending 永挂，此后所有
+         * ContinueRead 都被在飞闸挡回 => 读链永久停摆（门禁实测 rx 停在
+         * 最初几帧、tx 全受理、protoErr=0）。
+         * 处理：瞬时负错误（EAGAIN/EWOULDBLOCK/EINTR/ENOMEM）⇒ 清陈旧
+         * 守卫并重挂读；链路死类错误 ⇒ 置 m_connected=false 并主动投一条
+         * Connect 完成，把断开交给框架既有路径；正完成（finishedBytes>0）
+         * 的事件可能仍在投递队列里，绝不清守卫（避免双 RECV）。 */
+        int64_t r = p->readContext.base.result;
+        if (r != XNETWORK_IO_PENDING_RESULT) {
+            if (r < 0) {
+                int err = (int)(-r);
+                bool linkDead = false;
+#if defined(__linux__)
+                linkDead = XNetIoRingPosix_isLinkDeadErrno(err);
+#endif
+                if (linkDead) {
+                    XAbstractNetIoRing* ring = XAbstractNetIoRing_global();
+                    p->base.m_connected = false;
+                    p->readPending = false;
+                    if (ring) {
+                        XAbstractNetIoRing_CQEntry e;
+                        XMemset(&e, 0, sizeof(e));
+                        e.m_fd = priv->m_base.m_fd;
+                        e.m_fdType = XFd_type(priv->m_base.m_fd);
+                        e.m_events = XSocketActType_Connect;
+                        e.m_sourceType = XAbstractNetIoRing_Source_NativeIO;
+                        e.m_osFd = p->socket;
+                        (void)XAbstractNetIoRing_pushCompletion(ring, &e);
+                    }
+                    return;
+                }
+                if (!xdevnet_errnoIsTransient(err))
+                    return;   /* 其它错误：交给会话静默判线收口 */
+            } else if (p->readContext.base.finishedBytes > 0) {
+                /* 正完成的事件可能仍在投递队列，免双 RECV；但若超过
+                 * XNETWORK_READ_STALL_MS 仍未派发，就是调度层把完成事件丢了：
+                 * XAbstractNetIoRing_pushCompletion 在 CQ 队列（容量
+                 * XNETIORING_CQ_CAPACITY=128）满时返回 false 且**丢弃**
+                 * （XLockFreeQueue.c:190-193），processOneCompletion 不检查
+                 * 返回值 ⇒ 上下文已写好 result/finishedBytes，事件却永不
+                 * 到达 ⇒ 本守卫永挂 + socketDrainFinish 探到 finishedBytes
+                 * 未清零而置 sticky ⇒ readData 路径的搬运也被关掉 ⇒ 读链
+                 * 永久停摆（门禁实测 rx 停在最初几帧、tx 全受理、protoErr=0）。
+                 * 重投一条 Read 完成事件（限频 1s）：调度层按 SockAct 派发，
+                 * socketHandleEvent 先清在飞守卫，再由公共层按当前上下文搬这
+                 * 批数据（已搬过的由 drainDone 防重；本条不经过
+                 * processOneCompletion，不会二次写 result）。 */
+                uint64_t now = (uint64_t)XDateTime_currentMSecsSinceEpoch();
+                if (p->readArmTickMs != 0 && now >= p->readArmTickMs
+                    && (now - p->readArmTickMs) > XNETWORK_READ_STALL_MS
+                    && (p->readRepostTickMs == 0
+                        || (now >= p->readRepostTickMs
+                            && now - p->readRepostTickMs >= 1000u))) {
+                    XAbstractNetIoRing* ring = XAbstractNetIoRing_global();
+                    if (ring) {
+                        XAbstractNetIoRing_CQEntry e;
+                        XMemset(&e, 0, sizeof(e));
+                        e.m_fd = priv->m_base.m_fd;
+                        e.m_fdType = XFd_type(priv->m_base.m_fd);
+                        e.m_bytes =
+                            (uint32_t)p->readContext.base.finishedBytes;
+                        e.m_events = XSocketActType_Read;
+                        e.m_sourceType = XAbstractNetIoRing_Source_NativeIO;
+                        e.m_osFd = p->socket;
+                        if (XAbstractNetIoRing_pushCompletion(ring, &e))
+                            p->readRepostTickMs = now;
+                    }
+                }
+                return;
+            } else {
+                /* [2026-12-13 评审 6 轮·0 字节假 EOF] r==0 有两种来源：
+                 *   · 真对端 FIN（调度层 PEEK 判 0 后投 SockClose）；
+                 *   · 「0 字节假 EOF」（PEEK 判非 FIN 后调度层**丢弃**事件，
+                 *     设备层只看到 result=0/守卫在飞；A33 等内核/快轮询下
+                 *     已知会偶发）。后者若也保持守卫，读链同样永久停摆。
+                 * 用 MSG_PEEK 复核（与调度层同一判据）：pr==0 真 FIN ⇒ 保持
+                 * 守卫；pr>0（有数据）或 EAGAIN（活着暂无数据）⇒ 假 EOF，
+                 * 清陈旧守卫重挂读；其它错误交给判线。 */
+                int pr = (int)recv(p->socket, &p->peekByte, 1,
+                                   MSG_PEEK | MSG_DONTWAIT);
+                if (pr == 0)
+                    return;       /* 真 FIN：SockClose/静默判线收口 */
+                if (pr < 0 && !(errno == EAGAIN || errno == EWOULDBLOCK))
+                    return;       /* 其它错误：交给判线 */
+                p->readPending = false;   /* 假 EOF：陈旧守卫 */
+            }
+            p->readPending = false;   /* 瞬时负错误：陈旧守卫 */
+        } else {
+            /* [2026-12-13 评审 6 轮·提交丢失看门狗] result 仍是 PENDING 哨兵
+             * 通常表示「真在飞」。但 ioSubmitEntries 在 io_uring_enter 短提交时
+             * 会回滚 SQ tail（未真正入内核），而 startAsyncRead 已无条件把
+             * readPending 置 true ⇒ 永远不会有完成事件、readPending 永挂
+             * （门禁实测 rx 停在最初几帧、tx 全受理、protoErr=0、session alive）。
+             * 判据：在飞超过 XNETWORK_READ_STALL_MS 且内核**已有待读数据**
+             * （FIONREAD>0）仍未完成 ⇒ 提交已丢（真在飞的 RECV 有数据时微秒级
+             * 必完成）；清陈旧守卫并重挂。FIONREAD==0 时不动作（真空闲读）。
+             * 不用 processReady 强排 CQ：与调度层/会话 pump 重入，实测会扰动
+             * 同进程的 publish 链路（§N 订阅用例）。 */
+            uint64_t now = (uint64_t)XDateTime_currentMSecsSinceEpoch();
+            size_t pendingBytes = 0;
+            if (p->readArmTickMs != 0 && now >= p->readArmTickMs
+                && (now - p->readArmTickMs) > XNETWORK_READ_STALL_MS
+                && XDeviceNetwork_socketPendingReadBytes(xfd, &pendingBytes)
+                && pendingBytes > 0) {
+                p->readPending = false;   /* 提交丢失：陈旧守卫 */
+            } else {
+                return;                   /* 真在飞 / 空闲等待 */
+            }
+        }
+    }
     if (p->autoRead && p->base.m_connected) startAsyncRead(priv, isUdp);
 }
 
@@ -1883,14 +2560,34 @@ void XDeviceNetwork_socketContinueWrite(XFd xfd, XRingBuffer* ringBuffer, bool i
     XDeviceNetworkContext* priv = (XDeviceNetworkContext*)XDevice_handle(xfd);
     if (!priv || !ringBuffer) return;
     XDeviceNetworkContextPosix* p = P32(priv);
-    if (p->writePending || p->socket < 0) return;
+    if (!p) return;
+    /* [2026-12-13 写提交丢失看门狗·fail-closed] 完成事件缺失/writePending
+     * 永挂时，ContinueWrite 是唯一还会被事件驱动的入口：识别失联即断链
+     * （不重发）。 */
+    (void)xdevnet_recoverLostWriteSubmit(priv);
+    if (!p->base.m_connected)
+        return;
+    /* [2026-12-13 写完成事件丢失看门狗] 完成已落上下文但事件被 CQ 队满丢弃：
+     * 按完成语义收口（短写余量进 stash），后面的续写才不会被在飞闸挡回。 */
+    (void)xdevnet_recoverDroppedWriteEvent(priv);
+    if (p->writePending || p->socket < 0)
+        return;
+    /* [2026-12-13 短写余量根修] 余量（上一笔 SEND 未写出的尾部）优先于
+     * 写环里的新数据续发。余量未续发出去（SQ 无空槽）时直接返回：此时
+     * 绝不能从写环取新数据写进 writeBuffer（会覆盖余量 ⇒ 乱序/丢字节）。 */
+    if (p->writeStashLen > 0) {
+        (void)xdevnet_flushWriteStash(priv);
+        return;
+    }
     struct XRingBuffer* rb = (struct XRingBuffer*)ringBuffer;
     size_t pending = XRingBuffer_available(rb);
     if (pending == 0) return;
     size_t chunk = pending;
     if (chunk > XNETWORK_WRITE_BUFFER_SIZE) chunk = XNETWORK_WRITE_BUFFER_SIZE;
     char tempBuf[XNETWORK_WRITE_BUFFER_SIZE];
-    size_t got = XRingBuffer_read(rb, tempBuf, chunk);
+    /* 先 peek 后 skip：只有 SEND 真正提交成功才把数据移出写环（旧实现
+     * 先 read 再 startAsyncWrite，SQ 无空槽时数据静默丢失）。 */
+    size_t got = XRingBuffer_peek(rb, tempBuf, chunk);
     if (got > 0) {
         /* [2026-10-22 NTP 根修顺带] 续写目的与 VXDeviceNetwork_write 同源
          * （m_hasPeerAddress ? peer : NULL）——旧代码丢 dest，无连接 UDP
@@ -1902,6 +2599,8 @@ void XDeviceNetwork_socketContinueWrite(XFd xfd, XRingBuffer* ringBuffer, bool i
             destPort = priv->m_peerPort;
         }
         startAsyncWrite(priv, tempBuf, (int64_t)got, dest, destPort, isUdp);
+        if (p->writePending)
+            (void)XRingBuffer_skip(rb, got);
     }
 }
 
@@ -1917,7 +2616,7 @@ bool XDeviceNetwork_serverAccept(XFd xfd)
     if (p->acceptPending) return true;
 
 #ifdef __linux__
-    memset(&p->acceptContext, 0, sizeof(p->acceptContext));
+    XMemset(&p->acceptContext, 0, sizeof(p->acceptContext));
     p->acceptContext.base.type = XEventContextType_Type_Socket;
     p->acceptContext.base.fd = priv->m_base.m_fd;
     p->acceptContext.base.eventMask = XSocketActType_Accept;
@@ -1927,14 +2626,16 @@ bool XDeviceNetwork_serverAccept(XFd xfd)
     XNetSqe* sqe = getSqe();
     if (!sqe) return false;
 
-    memset(sqe, 0, sizeof(*sqe));
+    XMemset(sqe, 0, sizeof(*sqe));
     sqe->opcode = IORING_OP_ACCEPT;
     sqe->fd = p->socket;
     sqe->addr = (uint64_t)(uintptr_t)NULL;  /* 不需要存储地址，通过 getsockname 获取 */
     sqe->off = 0;
     sqe->user_data = (uint64_t)(uintptr_t)&p->acceptContext.base;
 
-    submitSqe(1);
+    /* [2026-12-14] 提交未受理 ⇒ 不置 acceptPending，调用方下次再挂。 */
+    if (!submitSqe(1))
+        return false;
     p->acceptPending = true;
     return true;
 #else
@@ -2149,7 +2850,7 @@ struct XNetworkInterface* XDeviceNetwork_enumInterfacesNext(XDeviceNetworkInterf
         int fd = socket(AF_INET, SOCK_DGRAM, 0);
         if (fd >= 0) {
             struct ifreq ifr;
-            memset(&ifr, 0, sizeof(ifr));
+            XMemset(&ifr, 0, sizeof(ifr));
             strncpy(ifr.ifr_name, g_ifaddrsCurrent->ifa_name, IFNAMSIZ - 1);
             if (ioctl(fd, SIOCGIFHWADDR, &ifr) == 0) {
                 unsigned char* mac = (unsigned char*)ifr.ifr_hwaddr.sa_data;
@@ -2188,7 +2889,7 @@ struct XNetworkInterface* XDeviceNetwork_enumInterfacesNext(XDeviceNetworkInterf
         int fd = socket(AF_INET, SOCK_DGRAM, 0);
         if (fd >= 0) {
             struct ifreq ifr;
-            memset(&ifr, 0, sizeof(ifr));
+            XMemset(&ifr, 0, sizeof(ifr));
             strncpy(ifr.ifr_name, g_ifaddrsCurrent->ifa_name, IFNAMSIZ - 1);
             if (ioctl(fd, SIOCGIFMTU, &ifr) == 0) {
                 iface->m_mtu = ifr.ifr_mtu;
@@ -2285,13 +2986,29 @@ bool XDeviceNetwork_multicastGroup(XDeviceNetworkSocketHandle sock, bool join,
                               const XHostAddress* groupAddress, uint32_t ifIndex)
 {
     struct ip_mreq mreq;
-    memset(&mreq, 0, sizeof(mreq));
-    mreq.imr_multiaddr.s_addr = XHostAddress_toIPv4Address(groupAddress);
+    int rc;
+    XMemset(&mreq, 0, sizeof(mreq));
+    /* [2026-12-13 字节序根修] XHostAddress_toIPv4Address 返回**主机序**整数，
+     * 而 struct in_addr.s_addr 要求网络序 ⇒ 必须 htonl。旧实现直接赋主机序，
+     * 239.255.0.1（主机序 0xEFFF0001）被按网络字节读成 1.0.255.239（非多播
+     * 地址）⇒ IP_ADD_MEMBERSHIP 恒 EINVAL(22)，全量扫批/单测「加入多播组
+     * 失败」。addr2sa 早已 htonl，本处漏了。 */
+    mreq.imr_multiaddr.s_addr = htonl(XHostAddress_toIPv4Address(groupAddress));
     mreq.imr_interface.s_addr = INADDR_ANY;
     (void)ifIndex;
-    return setsockopt((int)sock, IPPROTO_IP,
-                      join ? IP_ADD_MEMBERSHIP : IP_DROP_MEMBERSHIP,
-                      &mreq, sizeof(mreq)) == 0;
+    rc = setsockopt((int)sock, IPPROTO_IP,
+                    join ? IP_ADD_MEMBERSHIP : IP_DROP_MEMBERSHIP,
+                    &mreq, sizeof(mreq));
+    if (rc != 0) {
+        /* [2026-12-13 诊断留证] 多播组加入/退出失败时把 fd、组地址、errno
+         * 直接打出来：接口只回 bool，没有 errno 时无法区分「环境不支持」
+         * 与「fd 不是本 socket」（全量扫批曾见无标记的静默失败）。 */
+        fprintf(stderr,
+                "[XDEVNET] %s_MEMBERSHIP failed fd=%d group=0x%08x errno=%d\n",
+                join ? "IP_ADD" : "IP_DROP", (int)sock,
+                (unsigned)mreq.imr_multiaddr.s_addr, errno);
+    }
+    return rc == 0;
 }
 
 int XDeviceNetwork_multicastOp(XDeviceNetworkSocketHandle sock, XMulticastOp op, void* arg)
@@ -2303,7 +3020,7 @@ int XDeviceNetwork_multicastOp(XDeviceNetworkSocketHandle sock, XMulticastOp op,
     case XMC_SetIf: {
         uint32_t ifIndex = *(uint32_t*)arg;
         struct ifreq ifr;
-        memset(&ifr, 0, sizeof(ifr));
+        XMemset(&ifr, 0, sizeof(ifr));
         if (if_indextoname(ifIndex, ifr.ifr_name) == NULL) return -1;
         if (setsockopt(fd, IPPROTO_IP, IP_MULTICAST_IF, &ifr, sizeof(ifr)) != 0)
             return -1;
@@ -2311,7 +3028,7 @@ int XDeviceNetwork_multicastOp(XDeviceNetworkSocketHandle sock, XMulticastOp op,
     }
     case XMC_GetIf: {
         struct ifreq ifr;
-        memset(&ifr, 0, sizeof(ifr));
+        XMemset(&ifr, 0, sizeof(ifr));
         if (getsockopt(fd, IPPROTO_IP, IP_MULTICAST_IF, &ifr, &(socklen_t){sizeof(ifr)}) != 0)
             return -1;
         unsigned int idx = if_nametoindex(ifr.ifr_name);
@@ -2383,9 +3100,9 @@ bool XDeviceNetwork_platformGetLastDatagramSender(XFd xfd,
         XHostAddress addr;
         struct sockaddr_storage sa;
         socklen_t copyLen = p->fromAddrLen;
-        memset(&sa, 0, sizeof(sa));
+        XMemset(&sa, 0, sizeof(sa));
         if (copyLen > (socklen_t)sizeof(sa)) copyLen = (socklen_t)sizeof(sa);
-        memcpy(&sa, &p->fromAddr, copyLen);
+        XMemcpy(&sa, &p->fromAddr, copyLen);
         XHostAddress_init(&addr);
         sa2addr(&sa, &addr, &port);
         if (srcAddr) XClassCopy(srcAddr, &addr);
@@ -2567,7 +3284,7 @@ int XDeviceNetwork_gssapiAuth(const XString* serviceName,
     /* 复制输出令牌 */
     if (outputBuf.length > 0) {
         XByteArray_resize_base(outputToken, (int64_t)outputBuf.length);
-        memcpy(XByteArray_data(outputToken), outputBuf.value, outputBuf.length);
+        XMemcpy(XByteArray_data(outputToken), outputBuf.value, outputBuf.length);
         gss_release_buffer(&minor, &outputBuf);
     }
 
@@ -2615,7 +3332,7 @@ XVector* XDeviceNetwork_lookupName(const XString* name)
     const char* nameStr = XString_toUtf8(name);
     if (!nameStr) return NULL;
     struct addrinfo hints, *res;
-    memset(&hints, 0, sizeof(hints));
+    XMemset(&hints, 0, sizeof(hints));
     hints.ai_family = AF_INET;
     if (getaddrinfo(nameStr, NULL, &hints, &res) != 0) return NULL;
 
@@ -2705,7 +3422,7 @@ static bool xdevnet_parse_hex_ipv6(const char* hex32, uint8_t out[16])
         if (buf[0] == '\0') return false;
         bytes[i] = (uint8_t)strtoul(buf, NULL, 16);
     }
-    memcpy(out, bytes, 16);
+    XMemcpy(out, bytes, 16);
     return true;
 }
 
@@ -2841,7 +3558,7 @@ bool XDeviceNetwork_queryInterfaceConfig(uint32_t ifIndex,
     FILE* f;
 
     if (!outConfig || ifIndex == 0) return false;
-    memset(outConfig, 0, sizeof(*outConfig));
+    XMemset(outConfig, 0, sizeof(*outConfig));
     /* memset 会清掉内嵌 XHostAddress 的 vtable——逐址 init 恢复
      * (vtable 缺失时 setAddress 全部静默无效, 查询恒空)。 */
     XHostAddress_init(&outConfig->ipv4Address);
@@ -2921,7 +3638,7 @@ bool XDeviceNetwork_queryInterfaceConfig(uint32_t ifIndex,
             } else {
                 uint8_t cur[16];
                 XHostAddress_toIPv6Address(&outConfig->ipv6Address, cur);
-                if (memcmp(cur, b6, 16) == 0)
+                if (XMemcmp(cur, b6, 16) == 0)
                     outConfig->ipv6PrefixLength = prefix;
             }
         }
@@ -3034,7 +3751,7 @@ void XDeviceNetwork_freeInterfaceConfig(XDeviceNetworkInterfaceConfig* config)
     XClassDeinit(&config->dnsSecondary);
     XClassDeinit(&config->dnsV6Primary);
     XClassDeinit(&config->dnsV6Secondary);
-    memset(config, 0, sizeof(*config));
+    XMemset(config, 0, sizeof(*config));
 }
 
 /* ==================== [2026-10-06] 配置应用侧实装 ====================
@@ -3174,14 +3891,14 @@ static bool xdevnet_ifreqAddr(const char* ifname, unsigned long req,
     int sock = socket(AF_INET, SOCK_DGRAM, 0);
     int rc;
     if (sock < 0) return false;
-    memset(&ifr, 0, sizeof(ifr));
+    XMemset(&ifr, 0, sizeof(ifr));
     strncpy(ifr.ifr_name, ifname, IFNAMSIZ - 1);
     ((struct sockaddr_in*)&ifr.ifr_addr)->sin_family = AF_INET;
     if (req == SIOCSIFADDR || req == SIOCSIFNETMASK)
         ((struct sockaddr_in*)&ifr.ifr_addr)->sin_addr = *in;
     rc = ioctl(sock, req, &ifr);
     if (req == SIOCGIFFLAGS || rc == 0)
-        memcpy(in, &((struct sockaddr_in*)&ifr.ifr_addr)->sin_addr,
+        XMemcpy(in, &((struct sockaddr_in*)&ifr.ifr_addr)->sin_addr,
                sizeof(*in));
     close(sock);
     return rc == 0;
@@ -3192,7 +3909,7 @@ static bool xdevnet_ifUp(const char* ifname)
     struct ifreq ifr;
     int sock = socket(AF_INET, SOCK_DGRAM, 0);
     if (sock < 0) return false;
-    memset(&ifr, 0, sizeof(ifr));
+    XMemset(&ifr, 0, sizeof(ifr));
     strncpy(ifr.ifr_name, ifname, IFNAMSIZ - 1);
     if (ioctl(sock, SIOCGIFFLAGS, &ifr) == 0) {
         ifr.ifr_flags |= IFF_UP | IFF_RUNNING;
@@ -3210,7 +3927,7 @@ static bool xdevnet_routeDefault(uint32_t gwHost, const char* ifname,
     int sock = socket(AF_INET, SOCK_DGRAM, 0);
     int rc;
     if (sock < 0 || gwHost == 0) { if (sock >= 0) close(sock); return false; }
-    memset(&rt, 0, sizeof(rt));
+    XMemset(&rt, 0, sizeof(rt));
     sin = (struct sockaddr_in*)&rt.rt_gateway;
     sin->sin_family = AF_INET;
     sin->sin_addr.s_addr = htonl(gwHost);
@@ -3295,7 +4012,7 @@ static int xdevnet_nl_talk(struct nlmsghdr* nlh)
     ssize_t n;
     int err = -1;
     if (sock < 0) return -1;
-    memset(&addr, 0, sizeof(addr));
+    XMemset(&addr, 0, sizeof(addr));
     addr.nl_family = AF_NETLINK;
     if (bind(sock, (struct sockaddr*)&addr, sizeof(addr)) != 0) {
         close(sock);
@@ -3356,7 +4073,7 @@ bool XDeviceNetwork_setInterfaceStaticIpv6(uint32_t ifIndex,
               inet_pton(AF_INET6, ipv6Gateway, gw6) == 1);
 
     /* 地址: RTM_NEWADDR(IFA_LOCAL+IFA_ADDRESS, prefix)。 */
-    memset(reqBuf, 0, sizeof(reqBuf));
+    XMemset(reqBuf, 0, sizeof(reqBuf));
     nlh = (struct nlmsghdr*)reqBuf;
     nlh->nlmsg_type = RTM_NEWADDR;
     nlh->nlmsg_flags = NLM_F_REQUEST | NLM_F_ACK | NLM_F_CREATE | NLM_F_REPLACE;
@@ -3369,19 +4086,19 @@ bool XDeviceNetwork_setInterfaceStaticIpv6(uint32_t ifIndex,
     rta = (struct rtattr*)((char*)nlh + NLMSG_ALIGN(nlLen));
     rta->rta_type = IFA_LOCAL;
     rta->rta_len = RTA_LENGTH(16);
-    memcpy(RTA_DATA(rta), addr6, 16);
+    XMemcpy(RTA_DATA(rta), addr6, 16);
     nlLen = NLMSG_ALIGN(nlLen) + RTA_ALIGN(rta->rta_len);
     rta = (struct rtattr*)((char*)nlh + NLMSG_ALIGN(nlLen));
     rta->rta_type = IFA_ADDRESS;
     rta->rta_len = RTA_LENGTH(16);
-    memcpy(RTA_DATA(rta), addr6, 16);
+    XMemcpy(RTA_DATA(rta), addr6, 16);
     nlLen = NLMSG_ALIGN(nlLen) + RTA_ALIGN(rta->rta_len);
     nlh->nlmsg_len = nlLen;
     if (xdevnet_nl_talk(nlh) != 0) return false;
 
     /* 网关: RTM_NEWROUTE 默认路由(dst=/0, RTA_GATEWAY)。 */
     if (haveGw) {
-        memset(reqBuf, 0, sizeof(reqBuf));
+        XMemset(reqBuf, 0, sizeof(reqBuf));
         nlh = (struct nlmsghdr*)reqBuf;
         nlh->nlmsg_type = RTM_NEWROUTE;
         nlh->nlmsg_flags = NLM_F_REQUEST | NLM_F_ACK | NLM_F_CREATE |
@@ -3398,12 +4115,12 @@ bool XDeviceNetwork_setInterfaceStaticIpv6(uint32_t ifIndex,
         rta = (struct rtattr*)((char*)nlh + NLMSG_ALIGN(nlLen));
         rta->rta_type = RTA_GATEWAY;
         rta->rta_len = RTA_LENGTH(16);
-        memcpy(RTA_DATA(rta), gw6, 16);
+        XMemcpy(RTA_DATA(rta), gw6, 16);
         nlLen = NLMSG_ALIGN(nlLen) + RTA_ALIGN(rta->rta_len);
         rta = (struct rtattr*)((char*)nlh + NLMSG_ALIGN(nlLen));
         rta->rta_type = RTA_DST;
         rta->rta_len = RTA_LENGTH(16);
-        memset(RTA_DATA(rta), 0, 16);
+        XMemset(RTA_DATA(rta), 0, 16);
         nlLen = NLMSG_ALIGN(nlLen) + RTA_ALIGN(rta->rta_len);
         nlh->nlmsg_len = nlLen;
         if (xdevnet_nl_talk(nlh) != 0) return false;

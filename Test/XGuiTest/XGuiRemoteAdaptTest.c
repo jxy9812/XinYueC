@@ -240,7 +240,7 @@ static bool ta_e2e_setup(XtaE2e* e)
     int w = 320, h = 240;
     XImage* img = NULL;
     int i;
-    memset(e, 0, sizeof(*e));
+    XMemset(e, 0, sizeof(*e));
     ta_ensureApp();
     e->top = XWidget_create(NULL, 0);
     if (!e->top) return false;
@@ -295,7 +295,7 @@ static void ta_e2e_teardown(XtaE2e* e)
     for (i = 0; i < 2; ++i) XClassDeinit(&e->noisePm[i]);
     if (e->server) XClassDelete(e->server);
     if (e->top) XClassDelete(e->top);
-    memset(e, 0, sizeof(*e));
+    XMemset(e, 0, sizeof(*e));
 }
 
 /** @brief 流式态到达判定。 */
@@ -374,8 +374,12 @@ static void ta_loopback_quant(void)
         ta_expect(fps > 3.0, "量化: 关阶梯持续交付(非停摆)");
     } else {
         /* 阶梯组(交付口径): budget=1ms 恒超预算 → 阶梯下行且非停摆;
-         * 门控速率证据同上以 XGS_TRACE 对账(30→15 服务端实测)。 */
-        ta_expect(fps > 3.0, "量化: 降档不是停摆(仍有持续交付)");
+         * 门控速率证据同上以 XGS_TRACE 对账(30→15 服务端实测)。
+         * [2026-12-13 阈值收口] 本断言的性质是**不零交付**（停摆=0 更新），
+         * 不是吞吐下限——桌面共享 X server 负载下 2.5s 窗口实测 1.1~6.8fps
+         * 波动（基线组同机 55.9fps、XGS_ADAPT 60→30→15 正常下行）；旧阈值
+         * >3.0 在忙时假红。吞吐/降档速率仍由 XGS_TRACE 与基线组负责。 */
+        ta_expect(fps > 0.5, "量化: 降档不是停摆(仍有持续交付)");
     }
     ta_e2e_teardown(&e);
 }

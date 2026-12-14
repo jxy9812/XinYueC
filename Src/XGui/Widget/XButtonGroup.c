@@ -108,6 +108,60 @@ static void xbgroup_applyExclusive(XButtonGroup* self,
     }
 }
 
+/** @brief 非成员旁表：按按钮查下标；未登记返回 -1。 */
+static int64_t xbgroup_orphanIndexOfButton(const XButtonGroup* self,
+                                           const XAbstractButton* button)
+{
+    int64_t i;
+    int64_t n;
+    if (!self || !self->m_orphanButtons || !button) return -1;
+    n = XVector_size_base((const XContainer*)self->m_orphanButtons);
+    for (i = 0; i < n; ++i) {
+        XAbstractButton** item =
+            (XAbstractButton**)XVector_at_base(self->m_orphanButtons, i);
+        if (item && *item == button) return i;
+    }
+    return -1;
+}
+
+/** @brief 非成员旁表条目随按钮销毁清理（见 setId 的说明）。
+ *  @note  销毁监视连接挂在**组对象**上（接收者=组、发送者=按钮）：destroyed
+ *         发射帧内只按发送者指针摘表、不解引用按钮；按钮的信号槽表随其
+ *         析构释放，故此处无需断连。 */
+static void xbgroup_orphanDestroyedSlot(XObject* receiver, XVarList* args)
+{
+    XButtonGroup* self = (XButtonGroup*)receiver;
+    XObject* sender;
+    int64_t index;
+    (void)args;
+    if (!self || !self->m_orphanButtons || !self->m_orphanIds) return;
+    sender = XObject_sender(receiver);
+    if (!sender) return;
+    index = xbgroup_orphanIndexOfButton(self, (XAbstractButton*)sender);
+    if (index < 0) return;
+    XVector_remove_base(self->m_orphanButtons, index, 1);
+    XVector_remove_base(self->m_orphanIds, index, 1);
+}
+
+/** @brief 删除按钮的非成员旁表条目并断开销毁监视；无条目返回 false。
+ *  @details 对标 Qt `d->mapping[button] = id` 的**按键覆盖**语义
+ *           （qbuttongroup.cpp:220、292）：按钮登记为成员时旧条目被覆写。 */
+static bool xbgroup_orphanRemove(XButtonGroup* self, XAbstractButton* button)
+{
+    int64_t index = xbgroup_orphanIndexOfButton(self, button);
+    if (index < 0) return false;
+    XObject_disconnect((XObject*)button, XSignal(XObject_destroyed_signal),
+                       (XObject*)self, xbgroup_orphanDestroyedSlot);
+    XVector_remove_base(self->m_orphanButtons, index, 1);
+    XVector_remove_base(self->m_orphanIds, index, 1);
+    return true;
+}
+
+/** @brief 重新查找 tracked 选中按钮（先声明：toggled 桥槽取消分支要用，
+ *         定义见 removeButton 前）。 */
+static void xbgroup_detectChecked(XButtonGroup* self,
+                                  XAbstractButton* removed);
+
 /* ==================== 成员按钮桥接（C 语言的 per-button 闭包等价物） ==================== */
 
 XCLASS_DEFINE_BEGING(XBGroupBridge)
@@ -211,12 +265,22 @@ static void xbgroup_bridgeToggledSlot(XObject* receiver, XVarList* args)
         self->m_checkedButton = button;
         xbgroup_applyExclusive(self, button);
     } else if (self->m_checkedButton == button) {
-        self->m_checkedButton = NULL;
+        /* 对标 QAbstractButton::setChecked(false)（qabstractbutton.cpp:
+           593-599：`if (!checked && d->queryCheckedButton() == this)` 且组
+           非互斥时 `d->group->d_func()->detectCheckedButton();`）：
+           detectCheckedButton（qbuttongroup.cpp:11-23）跳过刚取消者，
+           回落**第一个仍选中**的成员；互斥组在 detect 里直接落空。
+           旧实现直接置 NULL ⇒ 非互斥组多选后取消 tracked 会把
+           checkedButton/checkedId 丢空（回归锁见对齐测试）。 */
+        xbgroup_detectChecked(self, button);
     }
-    xbgroup_emitButtonToggled(self,
-        (size_t)XButtonGroup_buttonToggled_signal, button, checked);
+    /* Qt 6.8 qabstractbutton.cpp:425-428（QAbstractButtonPrivate::emitToggled）：
+       先 `emit group->idToggled(id, checked)`，再 `emit group->buttonToggled(button,
+       checked)`——四对 id/button 信号统一 **id 先**（本机 Qt 探针同口径）。 */
     xbgroup_emitIdToggled(self, (size_t)XButtonGroup_idToggled_signal,
                           id, checked);
+    xbgroup_emitButtonToggled(self,
+        (size_t)XButtonGroup_buttonToggled_signal, button, checked);
 }
 
 /** @brief clicked 转发。 */
@@ -228,10 +292,13 @@ static void xbgroup_bridgeClickedSlot(XObject* receiver, XVarList* args)
     if (!bridge || !bridge->m_group || !bridge->m_button || !args) return;
     self = bridge->m_group;
     button = bridge->m_button;
-    xbgroup_emitButton(self, (size_t)XButtonGroup_buttonClicked_signal,
-                       button);
+    /* Qt 6.8 qabstractbutton.cpp:383-386（emitClicked）：idClicked 先、
+       buttonClicked 后（先 `emit group->idClicked(id)` 再
+       `emit group->buttonClicked(button)`）。 */
     xbgroup_emitId(self, (size_t)XButtonGroup_idClicked_signal,
                    XButtonGroup_id(self, button));
+    xbgroup_emitButton(self, (size_t)XButtonGroup_buttonClicked_signal,
+                       button);
 }
 
 /** @brief pressed 转发。 */
@@ -243,10 +310,12 @@ static void xbgroup_bridgePressedSlot(XObject* receiver, XVarList* args)
     if (!bridge || !bridge->m_group || !bridge->m_button || !args) return;
     self = bridge->m_group;
     button = bridge->m_button;
-    xbgroup_emitButton(self, (size_t)XButtonGroup_buttonPressed_signal,
-                       button);
+    /* Qt 6.8 qabstractbutton.cpp:397-400（emitPressed）：idPressed 先、
+       buttonPressed 后。 */
     xbgroup_emitId(self, (size_t)XButtonGroup_idPressed_signal,
                    XButtonGroup_id(self, button));
+    xbgroup_emitButton(self, (size_t)XButtonGroup_buttonPressed_signal,
+                       button);
 }
 
 /** @brief released 转发。 */
@@ -258,10 +327,12 @@ static void xbgroup_bridgeReleasedSlot(XObject* receiver, XVarList* args)
     if (!bridge || !bridge->m_group || !bridge->m_button || !args) return;
     self = bridge->m_group;
     button = bridge->m_button;
-    xbgroup_emitButton(self, (size_t)XButtonGroup_buttonReleased_signal,
-                       button);
+    /* Qt 6.8 qabstractbutton.cpp:411-414（emitReleased）：idReleased 先、
+       buttonReleased 后。 */
     xbgroup_emitId(self, (size_t)XButtonGroup_idReleased_signal,
                    XButtonGroup_id(self, button));
+    xbgroup_emitButton(self, (size_t)XButtonGroup_buttonReleased_signal,
+                       button);
 }
 
 /** @brief 按钮 destroyed 转发：按钮先于组销毁时自动移除成员并删桥
@@ -321,13 +392,19 @@ static void xbgroup_bridgeDestroyedSlot(XObject* receiver, XVarList* args)
             int* pid = (int*)XVector_at_base(self->m_ids, index);
             if (pid) id = *pid;
         }
+        /* 对标 ~QAbstractButton（qabstractbutton.cpp:446-453）→
+           QButtonGroup::removeButton（qbuttongroup.cpp:232-243）：成员销毁
+           等价于 removeButton —— 若销毁的是 tracked 选中成员，先在成员表
+           完整时 detectCheckedButton 回落（互斥组落空，非互斥组取第一个
+           仍选中的其它成员），再摘除成员。旧实现直接置 NULL ⇒ 非互斥组
+           多选后销毁 tracked 成员会把 checkedButton/checkedId 丢空。 */
+        if (self->m_checkedButton == button)
+            xbgroup_detectChecked(self, button);
         if (self->m_buttons)
             XVector_remove_base(self->m_buttons, index, 1);
         if (self->m_ids)
             XVector_remove_base(self->m_ids, index, 1);
         XVector_remove_base(self->m_bridges, index, 1);
-        if (self->m_checkedButton == button)
-            self->m_checkedButton = NULL;
         /* 本槽运行在按钮 destroyed 发射帧上；延迟回收桥。 */
         XObject_deleteLater((XObject*)bridge);
     }
@@ -409,6 +486,27 @@ static void VX_buttonGroup_deinit(XButtonGroup* self)
         XClassDelete(self->m_ids);
         self->m_ids = NULL;
     }
+    /* 非成员 setId 旁表：先断开各按钮的销毁监视再释放（组亡后按钮仍存活时
+       不得再回调本组）。 */
+    if (self->m_orphanButtons) {
+        int64_t i;
+        int64_t n = XVector_size_base((const XContainer*)self->m_orphanButtons);
+        for (i = 0; i < n; ++i) {
+            XAbstractButton** bp =
+                (XAbstractButton**)XVector_at_base(self->m_orphanButtons, i);
+            if (bp && *bp)
+                XObject_disconnect((XObject*)*bp,
+                                     XSignal(XObject_destroyed_signal),
+                                     (XObject*)self,
+                                     xbgroup_orphanDestroyedSlot);
+        }
+        XClassDelete(self->m_orphanButtons);
+        self->m_orphanButtons = NULL;
+    }
+    if (self->m_orphanIds) {
+        XClassDelete(self->m_orphanIds);
+        self->m_orphanIds = NULL;
+    }
     if (self->m_bridges) {
         int64_t i;
         int64_t n = XVector_size_base((const XContainer*)self->m_bridges);
@@ -447,6 +545,9 @@ void XButtonGroup_init(XButtonGroup* self, XObject* parent)
     self->m_buttons = XVector_Create(XAbstractButton*);
     self->m_ids = XVector_Create(int);
     self->m_bridges = XVector_Create(XBGroupBridge*);
+    /* 非成员 setId 旁路映射（Qt d->mapping 的非成员部分，见结构体注释）。 */
+    self->m_orphanButtons = XVector_Create(XAbstractButton*);
+    self->m_orphanIds = XVector_Create(int);
 }
 
 XButtonGroup* XButtonGroup_create_ex(XMemoryType memory, XObject* parent)
@@ -499,25 +600,48 @@ void XButtonGroup_addButton(XButtonGroup* self, XAbstractButton* button,
         if (previous && previous != self)
             XButtonGroup_removeButton(previous, button);
     }
-    /* id < 0 时自动分配，与 Qt 6.8.3 同式（qbuttongroup.cpp:213-221）：
-     *   `const auto it = std::min_element(d->mapping.cbegin(), d->mapping.cend());
-     *    if (it == d->mapping.cend()) d->mapping[button] = -2;
-     *    else d->mapping[button] = (*it >= 0) ? -2 : (*it - 1);`
-     * ⇒ 无映射 → -2；映射最小值 >= 0 → -2；映射最小值 < 0 → min-1。
-     * 这是**按映射最小值**推进，不是「找第一个空负号」——两法在无洞映射上
-     * 一致（-2、-3…），有洞时仍取 min-1（本机 Qt 6.8 探针：组内 {5} →
-     * 自动 4；{5,4} → 自动 3）。**映射全为非负时同样给 -2**（组内 {10} →
-     * -2），不是 -1/9 之类——Qt 文档「自动 id 为负、从 -2 起」即由此而来。
-     * 旧注释写成「与 Qt 的唯一差异：映射全非负时 Qt 给非负 id（{10}→9）」，
-     * 与原文相反（行为本就一致，只是注释错）。回归锁
-     * Test/QtAlign/XButtonGroupAlignTest.c 的 autoId 段。 */
-    if (id < 0) {
+    /* 仅 id == -1 自动分配；其余负值（含 -2）按显式 id 原样写入，与 Qt
+     * 6.8.3 同式（qbuttongroup.cpp:213-221）：
+     *   `if (id == -1) {
+     *        const auto it = std::min_element(d->mapping.cbegin(), d->mapping.cend());
+     *        if (it == d->mapping.cend()) d->mapping[button] = -2;
+     *        else d->mapping[button] = (*it >= 0) ? -2 : (*it - 1);
+     *    } else {
+     *        d->mapping[button] = id;
+     *    }`
+     * ⇒ addButton(b, -2) 登记 -2（旧实现 `id < 0` 一律自动：已有映射
+     *   {o:-5} 时会错给 -6）。自动分配口径：无映射 → -2；映射最小值 >= 0
+     *   → -2；映射最小值 < 0 → min-1。这是**按映射最小值**推进，不是
+     *   「找第一个空负号」——两法在无洞映射上一致（-2、-3…），有洞时仍取
+     *   min-1（本机 Qt 6.8 探针：组内 {5} → 自动 4；{5,4} → 自动 3）。
+     *   **映射全为非负时同样给 -2**（组内 {10} → -2），不是 -1/9 之类——
+     *   Qt 文档「自动 id 为负、从 -2 起」即由此而来。旧注释写成「与 Qt 的
+     *   唯一差异：映射全非负时 Qt 给非负 id（{10}→9）」，与原文相反
+     *   （行为本就一致，只是注释错）。回归锁
+     *   Test/QtAlign/XButtonGroupAlignTest.c 的 addButtonNegativeIdExplicit 段。 */
+    if (id == -1) {
         int64_t n = XVector_size_base((const XContainer*)self->m_ids);
+        int64_t on = self->m_orphanIds
+                         ? XVector_size_base((const XContainer*)self->m_orphanIds)
+                         : 0;
         int64_t i;
         int minId = 0;
         bool any = false;
+        /* 映射 = 成员 id ∪ 非成员旁表 id（Qt 的 d->mapping 是一张整表，
+         * qbuttongroup.cpp:214 `std::min_element(d->mapping.cbegin(), ...)`
+         * ⇒ setId 给非成员登记的值同样参与自动 id 推进）。注意本按钮若
+         * 已有旁表条目，Qt 在**覆写前**取 min（先算后写），故此处先扫全表
+         * 再在下面摘条目。 */
         for (i = 0; i < n; ++i) {
             int* pid = (int*)XVector_at_base(self->m_ids, i);
+            if (!pid) continue;
+            if (!any || *pid < minId) {
+                minId = *pid;
+                any = true;
+            }
+        }
+        for (i = 0; i < on; ++i) {
+            int* pid = (int*)XVector_at_base(self->m_orphanIds, i);
             if (!pid) continue;
             if (!any || *pid < minId) {
                 minId = *pid;
@@ -527,6 +651,10 @@ void XButtonGroup_addButton(XButtonGroup* self, XAbstractButton* button,
         nextId = (!any || minId >= 0) ? -2 : (minId - 1);
         id = nextId;
     }
+    /* Qt 的映射按按钮为键：登记为成员即覆写该按钮既有条目
+       （qbuttongroup.cpp:220 `d->mapping[button] = id;`）⇒ 先摘旁表条目
+       （含销毁监视），此后 id()/button() 走成员体。 */
+    xbgroup_orphanRemove(self, button);
     XVector_push_back_1_base(self->m_buttons, &button);
     XVector_push_back_1_base(self->m_ids, &id);
     {
@@ -537,15 +665,24 @@ void XButtonGroup_addButton(XButtonGroup* self, XAbstractButton* button,
      * setChecked/nextCheckState 里识别 exclusive 组语义（对标
      * QButtonGroup::addButton 后 button->group() 返回本组）。 */
     button->m_group = self;
-    if (XAbstractButton_isChecked(button)) {
+    /* 对标 qbuttongroup.cpp:223-224：`if (d->exclusive && button->isChecked())
+     *     button->d_func()->notifyChecked();` —— 只有**互斥组**才在登记时
+     * 处理「已选中成员」：notifyChecked → checkedButton = q → 前一个
+     * nextCheckState（即本处的互斥反选 + tracked 写入）。非互斥组不动
+     * tracked：checkedButton() 保持 NULL、checkedId() == -1，按钮已选中
+     * 状态原样保留；登记后成员 setChecked 才经 toggled 桥更新 tracked
+     * （对标 QAbstractButton::setChecked 的 `if (guard && checked)
+     * d->notifyChecked()`，该调用不带 exclusive 门）。 */
+    if (self->m_exclusive && XAbstractButton_isChecked(button)) {
         xbgroup_applyExclusive(self, button);
         self->m_checkedButton = button;
     }
 }
 
 /** @brief 重新查找 tracked 选中按钮（对标 QButtonGroupPrivate::detectCheckedButton，
- *         qbuttongroup.cpp:9-21）：先清空，互斥组到此为止（不回溯），
- *         非互斥组返回成员中第一个"不是刚移除的那个"的选中按钮。 */
+ *         qbuttongroup.cpp:9-23）：先清空，互斥组到此为止（不回溯），
+ *         非互斥组返回成员中第一个"不是 removed（刚移除/刚取消选中的那个）"
+ *         的选中按钮。removeButton 与 toggled 取消分支共用。 */
 static void xbgroup_detectChecked(XButtonGroup* self,
                                   XAbstractButton* removed)
 {
@@ -599,13 +736,27 @@ XAbstractButton* XButtonGroup_button(const XButtonGroup* self, int id)
 {
     int64_t i;
     int64_t n;
-    if (!self || !self->m_buttons || !self->m_ids) return NULL;
-    n = XVector_size_base((const XContainer*)self->m_ids);
-    for (i = 0; i < n; ++i) {
-        int* pid = (int*)XVector_at_base(self->m_ids, i);
-        XAbstractButton** item =
-            (XAbstractButton**)XVector_at_base(self->m_buttons, i);
-        if (pid && *pid == id && item) return *item;
+    if (!self) return NULL;
+    if (self->m_buttons && self->m_ids) {
+        n = XVector_size_base((const XContainer*)self->m_ids);
+        for (i = 0; i < n; ++i) {
+            int* pid = (int*)XVector_at_base(self->m_ids, i);
+            XAbstractButton** item =
+                (XAbstractButton**)XVector_at_base(self->m_buttons, i);
+            if (pid && *pid == id && item) return *item;
+        }
+    }
+    /* 成员未命中再查非成员旁表：Qt 的 `d->mapping.key(id)`
+       （qbuttongroup.cpp:274-278）同时覆盖成员与非成员条目；同一 id 多命中
+       时 Qt 的 QHash 顺序未定义，本库定为**成员优先**的确定性口径。 */
+    if (self->m_orphanButtons && self->m_orphanIds) {
+        n = XVector_size_base((const XContainer*)self->m_orphanIds);
+        for (i = 0; i < n; ++i) {
+            int* pid = (int*)XVector_at_base(self->m_orphanIds, i);
+            XAbstractButton** item =
+                (XAbstractButton**)XVector_at_base(self->m_orphanButtons, i);
+            if (pid && *pid == id && item) return *item;
+        }
     }
     return NULL;
 }
@@ -624,25 +775,66 @@ int XButtonGroup_checkedId(const XButtonGroup* self)
 void XButtonGroup_setId(XButtonGroup* self, XAbstractButton* button, int id)
 {
     int index;
-    if (!self || !self->m_ids) return;
-    /* 对标 Qt qbuttongroup.cpp:283-289 setId：id == -1 是"无此按钮"的
-       保留哨兵（id()/checkedId() 以 -1 表示未登记），禁止写入；否则
-       成员会被写成与"未登记"不可区分的 -1，idToggled/idClicked 随之以
-       -1 发射。成员校验按本库既有约定保持（Qt 不校验成员，本库更严，
-       不致错）。 */
+    int64_t orphanIndex;
+    if (!self || !button) return;
+    /* 对标 Qt qbuttongroup.cpp:288-293 setId：
+       `if (button && id != -1) d->mapping[button] = id;`
+       —— id == -1 是"无此按钮"的保留哨兵（id()/checkedId() 以 -1 表示
+       未登记），禁止写入；**不校验成员**：Qt 的映射是按按钮为键的整表，
+       非成员按钮同样被登记（id() 返回所设值、button(id) 返回它）。
+       成员 id 仍写与 m_buttons 同序的 m_ids；非成员走尾部旁表。 */
     if (id == -1) return;
     index = xbgroup_indexOf(self, button);
-    if (index < 0) return;
-    *(int*)XVector_at_base(self->m_ids, index) = id;
+    if (index >= 0) {
+        if (self->m_ids)
+            *(int*)XVector_at_base(self->m_ids, index) = id;
+        return;
+    }
+    if (!self->m_orphanButtons || !self->m_orphanIds) return;
+    orphanIndex = xbgroup_orphanIndexOfButton(self, button);
+    if (orphanIndex >= 0) {
+        /* QHash 按键覆盖：同一非成员重复 setId 只改值。 */
+        *(int*)XVector_at_base(self->m_orphanIds, orphanIndex) = id;
+        return;
+    }
+    if (!XVector_push_back_1_base(self->m_orphanButtons, &button)) return;
+    if (!XVector_push_back_1_base(self->m_orphanIds, &id)) {
+        XVector_remove_base(self->m_orphanButtons,
+                            (int64_t)XVector_size_base(
+                                (const XContainer*)self->m_orphanButtons) - 1,
+                            1);
+        return;
+    }
+    /* 销毁监视：非成员条目不得在按钮销毁后留下悬垂指针（Qt 的 QHash 把
+       原始指针当键、从不清理也从不按 id 解引用成员之外的条目；本库按
+       UAF 纪律在按钮销毁时摘表）。 */
+    if (!XObject_connect((XObject*)button, XSignal(XObject_destroyed_signal),
+                         (XObject*)self, xbgroup_orphanDestroyedSlot,
+                         XConnectionType_Direct)) {
+        XVector_remove_base(self->m_orphanIds,
+                            (int64_t)XVector_size_base(
+                                (const XContainer*)self->m_orphanIds) - 1, 1);
+        XVector_remove_base(self->m_orphanButtons,
+                            (int64_t)XVector_size_base(
+                                (const XContainer*)self->m_orphanButtons) - 1,
+                            1);
+    }
 }
 
 int XButtonGroup_id(const XButtonGroup* self, XAbstractButton* button)
 {
     int index;
-    if (!self || !self->m_ids) return -1;
+    int64_t orphanIndex;
+    if (!self || !button) return -1;
+    /* 成员体优先；非成员查 setId 旁表（Qt `d->mapping.value(button, -1)`
+       对两类条目一视同仁，qbuttongroup.cpp:304-308）。 */
     index = xbgroup_indexOf(self, button);
-    if (index < 0) return -1;
-    return *(int*)XVector_at_base(self->m_ids, index);
+    if (index >= 0 && self->m_ids)
+        return *(int*)XVector_at_base(self->m_ids, index);
+    orphanIndex = xbgroup_orphanIndexOfButton(self, button);
+    if (orphanIndex >= 0)
+        return *(int*)XVector_at_base(self->m_orphanIds, orphanIndex);
+    return -1;
 }
 
 /* ==================== 信号 ==================== */

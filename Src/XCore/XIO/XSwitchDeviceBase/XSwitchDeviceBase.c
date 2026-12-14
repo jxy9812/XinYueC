@@ -7,7 +7,7 @@ XSwitchDeviceBase* XSwitchDeviceBase_create_ex(XMemoryType memory)
 {
 	XSwitchDeviceBase* sw = XMemory_malloc(sizeof(XSwitchDeviceBase), memory);
 	//开始初始化
-	memset(sw, 0, sizeof(XSwitchDeviceBase));
+	XMemset(sw, 0, sizeof(XSwitchDeviceBase));
 	if (sw == NULL)
 		return NULL;
 	XSwitchDeviceBase_init(sw);
@@ -19,7 +19,7 @@ void XSwitchDeviceBase_init(XSwitchDeviceBase* sw)
 {
 	if (sw == NULL)
 		return ;
-	memset(((XIODevice*)sw) + 1, 0, sizeof(XSwitchDeviceBase) - sizeof(XIODevice));
+	XMemset(((XIODevice*)sw) + 1, 0, sizeof(XSwitchDeviceBase) - sizeof(XIODevice));
 	XIODevice_init(sw);
 	XSwitchDeviceBase_class_init();
 	XClassGetVtable(sw) = XSwitchDeviceBase_class_init();

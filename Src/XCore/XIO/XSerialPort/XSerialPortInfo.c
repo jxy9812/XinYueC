@@ -90,7 +90,7 @@ XVtable* XSerialPortInfo_class_init(void)
 void XSerialPortInfo_init(XSerialPortInfo* info)
 {
     if (!info) return;
-    memset(((unsigned char*)info) + sizeof(XClass), 0, sizeof(*info) - sizeof(XClass));
+    XMemset(((unsigned char*)info) + sizeof(XClass), 0, sizeof(*info) - sizeof(XClass));
     XClass_init((XClass*)info);
     XClassSetVtable(info, XSerialPortInfo);
 }
@@ -99,7 +99,7 @@ XSerialPortInfo* XSerialPortInfo_create_ex(XMemoryType memory)
 {
     XSerialPortInfo* info = (XSerialPortInfo*)XMemory_malloc(sizeof(XSerialPortInfo), memory);
     if (!info) return NULL;
-    memset(info, 0, sizeof(XSerialPortInfo));
+    XMemset(info, 0, sizeof(XSerialPortInfo));
     XSerialPortInfo_init(info);
     Set_Class_Memory(info, memory); Set_Class_IsHeap(info, true);
     return info;

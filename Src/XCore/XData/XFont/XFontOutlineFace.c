@@ -10,6 +10,7 @@
 #if XFONT_FREETYPE_ON
 
 #include "XFontOutlineFace.h"
+#include "XMemory.h"
 #include "XFont.h"
 #include "XFontFace_Protected.h"
 #include "XFontFt.h"
@@ -111,7 +112,7 @@ static void VXFontOutlineFace_move(XFontOutlineFace* dest,
     if (!dest || !src || dest == src || !XClassGetVtable((XClass*)src))
         return;
     VXFontOutlineFace_copy(dest, src);
-    memset(&src->m_provider, 0, sizeof(src->m_provider));
+    XMemset(&src->m_provider, 0, sizeof(src->m_provider));
     src->m_ft = false; /* 移出侧后端位复位。 */
     src->m_class.m_kind = XFontFace_None;
     src->m_class.m_family = NULL;
@@ -137,7 +138,7 @@ void XFontOutlineFace_init(XFontOutlineFace* self,
 {
     if (!self)
         return;
-    memset(self, 0, sizeof(*self));
+    XMemset(self, 0, sizeof(*self));
     XClass_init((XClass*)self);
     XClassSetVtable(self, XFontOutlineFace);
     self->m_class.m_kind = XFontFace_Outline;

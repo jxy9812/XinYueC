@@ -47,6 +47,21 @@
 
 /* ==================== 内部辅助 ==================== */
 
+/* [2026-12-11 第五波 WIDGET] done 虚槽入口（EXDialog_Done），定义见下方
+ * XColorDialog_done 段；XDialog_done/accept/reject 经此分派到颜色收口。 */
+static void VXColorDialog_doneSlot(XDialog* self, int result);
+
+/** @brief 按 ShowAlphaChannel 归一颜色：未开启时强制不透明（alpha=255）。
+ *  @details Qt 的 QColorShower::updateQColor 用 currentAlpha()，其在
+ *           ShowAlphaChannel 关闭时恒返 255（qcolordialog.cpp:999-1001），
+ *           currentColorChanged 只发这个归一后的 curQColor。 */
+static XColor xcd_effectiveColor(const XColorDialog* self, XColor color)
+{
+    if (!self || (self->m_options & (XColorDialogOptions)XColorDialog_ShowAlphaChannel))
+        return color;
+    return XColor_create_rgba(XColor_rgba(&color));
+}
+
 /** @brief 发射携带 XColor 值参数的信号。 */
 static void xcolordialog_emitColor(XColorDialog* self, size_t signal,
                                    XColor color)
@@ -281,6 +296,9 @@ XVtable* XColorDialog_class_init(void)
 {
     XVTABLE_INIT_DEFAULT(XColorDialog)
     XVTABLE_INHERIT_XCLASS(XDialog);
+    /* [2026-12-11 第五波 WIDGET] QColorDialog::done 是覆写：accept/
+     * reject/Escape 都经 XDialog_done → EXDialog_Done → 本类收口。 */
+    XVTABLE_OVERLOAD_DEFAULT(EXDialog_Done, VXColorDialog_doneSlot);
     XVTABLE_OVERLOAD_DEFAULT(EXWidget_ShowEvent, VXColorDialog_showEvent);
     XVTABLE_OVERLOAD_DEFAULT(EXClass_Deinit, VXColorDialog_deinit);
     return XVTABLE_DEFAULT;
@@ -333,12 +351,20 @@ XColorDialog* XColorDialog_create_ex(XMemoryType memory, XColor initial,
 
 void XColorDialog_setCurrentColor(XColorDialog* self, XColor color)
 {
+    XColor eff;
+    XColor curEff;
     if (!self) return;
-    if (XColor_equals(&self->m_currentColor, &color))
+    /* [2026-12-11 第五波 WIDGET] 载荷按 ShowAlphaChannel 归一、仅有效色
+     * 变化才发（qcolordialog.cpp:1483-1488 updateQColor：先算归一后的
+     * curQColor，再 `if (curQColor != oldQColor)` 才 emit）。此前 X 原样
+     * 存/发 ⇒ 未开 alpha 通道时仅 alpha 不同也发一信号，且载荷带假 alpha。 */
+    eff = xcd_effectiveColor(self, color);
+    curEff = xcd_effectiveColor(self, self->m_currentColor);
+    if (XColor_equals(&curEff, &eff))
         return;
-    self->m_currentColor = color;
+    self->m_currentColor = eff;
     xcolordialog_emitColor(self, (size_t)XColorDialog_currentColorChanged_signal,
-                           color);
+                           eff);
 }
 
 XColor XColorDialog_currentColor(const XColorDialog* self)
@@ -1095,7 +1121,12 @@ void XColorDialog_setStandardColor(XColorDialog* self, int index, XColor color)
     (void)self;
     xcd_ensureColorTables();
     if (index < 0 || index >= XCD_STANDARD_COLOR_COUNT) return;
-    g_xcdStandardColors[index] = color;
+    /* [2026-12-11 第五波 WIDGET] Qt 存 color.rgba()
+     * （qcolordialog.cpp:555-557），读取时 QColor(QRgb) 忽略 alpha 位、
+     * 恒置 255（qcolor.cpp:728-736）⇒ 对外语义是不透明 RGB。此前 X 原样
+     * 存整个 XColor，半透明值被 getter 原样吐回。存储即归一为不透明 RGB，
+     * 与 getter 同源。 */
+    g_xcdStandardColors[index] = XColor_create_rgba(XColor_rgba(&color));
 }
 
 XColor XColorDialog_standardColor(const XColorDialog* self, int index)
@@ -1104,7 +1135,9 @@ XColor XColorDialog_standardColor(const XColorDialog* self, int index)
     xcd_ensureColorTables();
     if (index < 0 || index >= XCD_STANDARD_COLOR_COUNT)
         return XColor_create_rgb(255, 255, 255, 255);
-    return g_xcdStandardColors[index];
+    /* getter 双重保险：即便表被其它路径写入带 alpha 的值，也按 Qt
+     * 的 QColor(QRgb) 口径返回 alpha=255 的不透明色。 */
+    return XColor_create_rgba(XColor_rgba(&g_xcdStandardColors[index]));
 }
 
 /* ---------- 持久化扩展（Qt 无对应；见头文件注） ---------- */
@@ -1147,31 +1180,47 @@ void XColorDialog_open(XColorDialog* self)
     XDialog_open(&self->m_base);
 }
 
+/** @brief done 虚槽入口（对标 QColorDialog::done 覆写）：QDialog 的
+ *         done 在 Qt 里是虚函数（qdialog.h:54），accept()/reject() 与
+ *         Escape 关闭都经 done 分派到本覆写。此前 X 侧 XColorDialog_done
+ *         不是虚槽 ⇒ accept()/reject()/Escape 全部绕过颜色收口，
+ *         selectedColor 不写、colorSelected 不发。现挂 EXDialog_Done。 */
+static void VXColorDialog_doneSlot(XDialog* self, int result)
+{
+    XColorDialog* dlg = (XColorDialog*)self;
+    if (!dlg) return;
+    /* 对标 QColorDialog::done（qcolordialog.cpp:2303-2316）：Accepted
+     * → selectedColor=currentQColor()（按 ShowAlphaChannel 归一）并发
+     * colorSelected；否则 selectedColor 复位为失效色（QColor() 等价物）。 */
+    if (result == (int)XDialogCode_Accepted) {
+        dlg->m_selectedColor = xcd_effectiveColor(dlg, dlg->m_currentColor);
+        xcolordialog_emitColor(dlg,
+                               (size_t)XColorDialog_colorSelected_signal,
+                               dlg->m_selectedColor);
+    } else {
+        dlg->m_selectedColor = XColor_create();
+    }
+    /* 基类收口必须走 XClass_Parent：公共 XDialog_done 会经 EXDialog_Done
+     * 再分派回本覆写，直接调用即无界递归（XInputDialog_done 同款口径）。 */
+    XClass_Parent(XDialog, EXDialog_Done, void (*)(XDialog*, int))(
+        &dlg->m_base, result);
+    /* 对标 receiverToDisconnectOnClose：open_2 建立的 colorSelected
+     * 连接在关闭收口时自动断开。 */
+    if (dlg->m_openReceiver && dlg->m_openMember) {
+        XObject_disconnect((XObject*)dlg,
+                             (size_t)XColorDialog_colorSelected_signal,
+                             dlg->m_openReceiver, dlg->m_openMember);
+    }
+    dlg->m_openReceiver = NULL;
+    dlg->m_openMember = NULL;
+}
+
 void XColorDialog_done(XColorDialog* self, int result)
 {
     if (!self) return;
-    /* 对标 QColorDialog::done（qcolordialog.cpp:2303-2316）：Accepted
-     * → selectedColor=currentColor 并发射 colorSelected；否则
-     * selectedColor 复位为失效色（QColor() 等价物）——实例复用第二次
-     * 取消后 selectedColor() 不再是上一次 accept 的旧值。 */
-    if (result == (int)XDialogCode_Accepted) {
-        self->m_selectedColor = self->m_currentColor;
-        xcolordialog_emitColor(self,
-                               (size_t)XColorDialog_colorSelected_signal,
-                               self->m_selectedColor);
-    } else {
-        self->m_selectedColor = XColor_create();
-    }
+    /* 经 XDialog_done 的 EXDialog_Done 虚槽分派到本类收口，保证外部
+     * 直接 done() 与 accept()/reject()/Escape 同一路径。 */
     XDialog_done(&self->m_base, result);
-    /* 对标 receiverToDisconnectOnClose：open_2 建立的 colorSelected
-     * 连接在关闭收口时自动断开。 */
-    if (self->m_openReceiver && self->m_openMember) {
-        XObject_disconnect((XObject*)self,
-                             (size_t)XColorDialog_colorSelected_signal,
-                             self->m_openReceiver, self->m_openMember);
-    }
-    self->m_openReceiver = NULL;
-    self->m_openMember = NULL;
 }
 
 void XColorDialog_open_2(XColorDialog* self, XObject* receiver,

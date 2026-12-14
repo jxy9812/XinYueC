@@ -1,6 +1,7 @@
 ﻿#include "XHashSet.h"
 #if XHashSet_ON
 #include "XAlgorithm.h"
+#include "XMemory.h"
 #include "XVector.h"
 #include "XRedBlackTree.h"
 #include <string.h>
@@ -29,7 +30,7 @@ static void XHashSet_copy_data_to_node(XHashSet* set, void* source, XRBTreeNode*
     if (XContainerDataCopyMethod(set))
         XContainerDataCopyMethod(set)(target, source);
     else
-        memcpy(target, source, XContainerTypeSize(set));
+        XMemcpy(target, source, XContainerTypeSize(set));
 }
 
 static void XHashSet_deinit_data(XHashSet* set, void* data)
@@ -45,7 +46,7 @@ static void XHashSet_release_data_after_copy(XHashSet* set, void* data)
             XContainerDataDeinitMethod(set)(data);
     }
     else if (XContainerDataDeinitMethod(set)) {
-        memset(data, 0, XContainerTypeSize(set));
+        XMemset(data, 0, XContainerTypeSize(set));
     }
 }
 
@@ -89,7 +90,7 @@ static bool VXHashSetDetachIfNeeded(XHashSet* this_set)
     XSharedData* newShared = XSharedData_create_ex(NULL, newSize, XContainer_memory(this_set));
     if (!newShared) return false;
     XRBTreeNode** newBuckets = (XRBTreeNode**)newShared->data;
-    memset(newBuckets, 0, newSize);
+    XMemset(newBuckets, 0, newSize);
 
     for (size_t i = 0; i < capacity; i++) {
         XRBTreeNode* root = oldBuckets[i];
@@ -125,9 +126,9 @@ static bool VXHashSetDetachIfNeeded(XHashSet* this_set)
                 if (XContainerDataCopyMethod(this_set))
                     XContainerDataCopyMethod(this_set)(newKey, oldKey);
                 else
-                    memcpy(newKey, oldKey, typeSize);
+                    XMemcpy(newKey, oldKey, typeSize);
                 XRBTree_SetRed(newNode);
-                memset(XTreeNode_GetNodes(newNode), 0, sizeof(XTreeNode*) * ((XTreeNode*)newNode)->m_nodeCount);
+                XMemset(XTreeNode_GetNodes(newNode), 0, sizeof(XTreeNode*) * ((XTreeNode*)newNode)->m_nodeCount);
                 ((XTreeNode*)newNode)->m_parentNode = NULL;
                 XRBTree_insertNode(&newBuckets[i], XContainerCompare(this_set), XCompareRuleTwo_XSet, newNode, XContainer_memory(this_set));
             }
@@ -167,7 +168,7 @@ static bool XHashSet_resize(XHashSet* set, size_t new_capacity)
         newBuckets = (XRBTreeNode**)XContainer_malloc(set, newSize);
         if (!newBuckets) return false;
     }
-    memset(newBuckets, 0, newSize);
+    XMemset(newBuckets, 0, newSize);
 
     XRBTreeNode** oldBuckets = XHashSet_Buckets(set);
     size_t oldCap = XContainerCapacity(set);
@@ -193,7 +194,7 @@ static bool XHashSet_resize(XHashSet* set, size_t new_capacity)
                 void* key = XBTreeNode_GetDataPtr(node);
                 size_t idx = set->m_hash(key, XContainerTypeSize(set)) % new_capacity;
                 XRBTree_SetRed(node);
-                memset(XTreeNode_GetNodes(node), 0, sizeof(XTreeNode*) * ((XTreeNode*)node)->m_nodeCount);
+                XMemset(XTreeNode_GetNodes(node), 0, sizeof(XTreeNode*) * ((XTreeNode*)node)->m_nodeCount);
                 ((XTreeNode*)node)->m_parentNode = NULL;
                 XRBTree_insertNode(&newBuckets[idx], XContainerCompare(set), XCompareRuleTwo_XSet, node, XContainer_memory(set));
             }
@@ -225,7 +226,7 @@ bool VXSet_insert(XHashSet* this_set, const void* key, XCDataCreatMethod dataCre
             size_t size = DEFAULT_CAPACITY * sizeof(XRBTreeNode*);
             XSharedData* sd = XSharedData_create_ex(NULL, size, XContainer_memory(this_set));
             if (!sd) return false;
-            memset(sd->data, 0, size);
+            XMemset(sd->data, 0, size);
             XContainerSetDataPtr(this_set, sd);
             XContainerCapacity(this_set) = DEFAULT_CAPACITY;
         }
@@ -235,7 +236,7 @@ bool VXSet_insert(XHashSet* this_set, const void* key, XCDataCreatMethod dataCre
             size_t size = DEFAULT_CAPACITY * sizeof(XRBTreeNode*);
             void* buckets = XContainer_malloc(this_set, size);
             if (!buckets) return false;
-            memset(buckets, 0, size);
+            XMemset(buckets, 0, size);
             XContainerDataPtr(this_set) = buckets;
             XContainerCapacity(this_set) = DEFAULT_CAPACITY;
         }
@@ -279,7 +280,7 @@ bool VXSet_insert(XHashSet* this_set, const void* key, XCDataCreatMethod dataCre
             if (XContainerDataCopyMethod(this_set)) {
                 /* 插入成功后再深拷贝：节点负载先清零，恢复拷贝方法要求的
                    “新建节点”初值（与创建节点时的 memset 0 等价） */
-                memset(XBTreeNode_GetDataPtr(insertNode), 0, XContainerTypeSize(this_set));
+                XMemset(XBTreeNode_GetDataPtr(insertNode), 0, XContainerTypeSize(this_set));
                 XHashSet_copy_data_to_node(this_set, temp, insertNode);
             }
             XHashSet_release_data_after_copy(this_set, temp);
@@ -398,11 +399,11 @@ void VXSet_clear(XHashSet* this_set)
     }
     if (XContainerIsCow(this_set)) {
         if ((XSharedData*)XContainerDataPtr(this_set))
-            memset(XContainerSharedDataPtr(this_set), 0, cap * sizeof(XRBTreeNode*));
+            XMemset(XContainerSharedDataPtr(this_set), 0, cap * sizeof(XRBTreeNode*));
     }
     else {
         if (XContainerDataPtr(this_set))
-            memset(XContainerDataPtr(this_set), 0, cap * sizeof(XRBTreeNode*));
+            XMemset(XContainerDataPtr(this_set), 0, cap * sizeof(XRBTreeNode*));
     }
     XContainerSize(this_set) = 0;
 }
@@ -459,7 +460,7 @@ void VXClass_copy(XHashSet* object, const XHashSet* src)
         size_t typeSize = XContainerTypeSize(src);
         XRBTreeNode** newBuckets = (XRBTreeNode**)XContainer_malloc(object, cap * sizeof(XRBTreeNode*));
         if (!newBuckets) return;
-        memset(newBuckets, 0, cap * sizeof(XRBTreeNode*));
+        XMemset(newBuckets, 0, cap * sizeof(XRBTreeNode*));
         for (size_t i = 0; i < cap; i++) {
             if (srcBuckets[i]) {
                 XVector* nodes = XVector_create_ex(XContainer_memory_type(object), sizeof(XRBTreeNode*), true);
@@ -491,9 +492,9 @@ void VXClass_copy(XHashSet* object, const XHashSet* src)
                     if (XContainerDataCopyMethod(object))
                         XContainerDataCopyMethod(object)(newKey, oldKey);
                     else
-                        memcpy(newKey, oldKey, typeSize);
+                        XMemcpy(newKey, oldKey, typeSize);
                     XRBTree_SetRed(newNode);
-                    memset(XTreeNode_GetNodes(newNode), 0, sizeof(XTreeNode*) * ((XTreeNode*)newNode)->m_nodeCount);
+                    XMemset(XTreeNode_GetNodes(newNode), 0, sizeof(XTreeNode*) * ((XTreeNode*)newNode)->m_nodeCount);
                     ((XTreeNode*)newNode)->m_parentNode = NULL;
                     XRBTree_insertNode(&newBuckets[i], XContainerCompare(object), XCompareRuleTwo_XSet, newNode, XContainer_memory(object));
                 }
@@ -611,12 +612,12 @@ bool XHashSet_reserve_base(XHashSet* this_set, size_t size)
         if (XContainerIsCow(this_set)) {
             XSharedData* sd = XSharedData_create_ex(NULL, DEFAULT_CAPACITY * sizeof(XRBTreeNode*), XContainer_memory(this_set));
             if (!sd) return false;
-            memset(sd->data, 0, DEFAULT_CAPACITY * sizeof(XRBTreeNode*));
+            XMemset(sd->data, 0, DEFAULT_CAPACITY * sizeof(XRBTreeNode*));
             XContainerSetDataPtr(this_set, sd);
         } else {
             void* p = XContainer_malloc(this_set, DEFAULT_CAPACITY * sizeof(XRBTreeNode*));
             if (!p) return false;
-            memset(p, 0, DEFAULT_CAPACITY * sizeof(XRBTreeNode*));
+            XMemset(p, 0, DEFAULT_CAPACITY * sizeof(XRBTreeNode*));
             XContainerDataPtr(this_set) = p;
         }
         XContainerCapacity(this_set) = DEFAULT_CAPACITY;

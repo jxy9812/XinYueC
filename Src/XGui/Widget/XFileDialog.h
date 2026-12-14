@@ -127,7 +127,12 @@ typedef enum XFileDialogDialogLabel
 typedef enum XFileDialogOption
 {
     XFileDialog_ShowDirsOnly                = 0x00000001, /**< 仅显示目录。 */
-    XFileDialog_DontResolveSymlinks         = 0x00000002, /**< 不解析符号链接。 */
+    XFileDialog_DontResolveSymlinks         = 0x00000002, /**< 不解析符号链接。
+                                        Qt 语义仅 Windows 相关（qfiledialog.cpp:
+                                        784-785；qfilesystemmodel.cpp:1646-1650）：
+                                        Windows 缺省解析、设位不解析；POSIX 恒不
+                                        解析（qfileinfogatherer.cpp:99-106/
+                                        :120-127）。 */
     XFileDialog_DontConfirmOverwrite        = 0x00000004, /**< 覆盖前不确认。 */
     XFileDialog_DontUseNativeDialog         = 0x00000008, /**< 不使用原生对话框。 */
     XFileDialog_ReadOnly                    = 0x00000010, /**< 只读（对标
@@ -536,6 +541,10 @@ void XFileDialog_setViewMode(XFileDialog* self, XFileDialogViewMode mode);
 XFileDialogViewMode XFileDialog_viewMode(const XFileDialog* self);
 /**
  * @brief      设置单一名称过滤器（对标 QFileDialog::setNameFilter）。
+ * @details    Qt 侧 setNameFilter 委托 setNameFilters（qfiledialog.cpp:
+ *             1369-1372）：按 ";;" 拆分后逐条按 `QString::simplified()`
+ *             规范化（去首尾空白、内部连续空白折叠为单空格），首条成为
+ *             当前选中（:1418-1422/:1437）。
  * @param      self 目标对话框。
  * @param      filter 过滤器文本（如 "Images (*.png *.jpg)"）；可为 NULL 清空。
  * @return     无返回值。
@@ -543,7 +552,9 @@ XFileDialogViewMode XFileDialog_viewMode(const XFileDialog* self);
 void XFileDialog_setNameFilter(XFileDialog* self, const XString* filter);
 /**
  * @brief      设置名称过滤器列表（对标 QFileDialog::setNameFilters）。
- * @details    列表整体替换后当前选中过滤器取**首条**（对标
+ * @details    逐条按 `QString::simplified()` 规范化后整体替换
+ *             （qfiledialog.cpp:1418-1422：去首尾空白、内部连续空白
+ *             折叠为单空格），当前选中过滤器取**首条**（对标
  *             qfiledialog.cpp:1415-1438 的 `useNameFilter(0)`（:1437））；
  *             列表为空则选中清空（本机 Qt 6.8 实测同口径）。
  * @param      self 目标对话框。

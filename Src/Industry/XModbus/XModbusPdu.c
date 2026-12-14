@@ -687,7 +687,7 @@ bool XModbusPdu_encodeData(XModbusPdu* pdu,
         for (size_t j = 0; j < fields[i].count; ++j) {
             uint16_t value;
             uint8_t encoded[2];
-            memcpy(&value, values + j * sizeof(value), sizeof(value));
+            XMemcpy(&value, values + j * sizeof(value), sizeof(value));
             encoded[0] = (uint8_t)(value >> 8);
             encoded[1] = (uint8_t)value;
             if (!XByteArray_push_back_2(pdu->m_data, encoded, sizeof(encoded))) {
@@ -719,13 +719,13 @@ bool XModbusPdu_decodeData(const XModbusPdu* pdu,
         }
 
         if (fields[i].type == XModbusPdu_DataType_Uint8) {
-            memcpy(fields[i].data, data + offset, byteCount);
+            XMemcpy(fields[i].data, data + offset, byteCount);
         } else {
             uint8_t* values = (uint8_t*)fields[i].data;
             for (size_t j = 0; j < fields[i].count; ++j) {
                 uint16_t value = (uint16_t)((uint16_t)data[offset + j * 2] << 8
                     | data[offset + j * 2 + 1]);
-                memcpy(values + j * sizeof(value), &value, sizeof(value));
+                XMemcpy(values + j * sizeof(value), &value, sizeof(value));
             }
         }
         offset += byteCount;

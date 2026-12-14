@@ -18,6 +18,7 @@
 #define XA11Y_FLAG_VISIBLE    0x0008
 #define XA11Y_FLAG_EDITABLE   0x0010
 #define XA11Y_FLAG_CHECKED    0x0020
+#define XA11Y_FLAG_SELECTED   0x0040  /* [2026-12-12] 页签/列表项选中态。 */
 
 /** 读屏器动作（Java 投递 → 渲染线程消费）。 */
 #define XA11Y_ACTION_CLICK     1
@@ -28,6 +29,9 @@ typedef struct XAndroidA11yNode {
     int parent;            /**< 父节点下标；根为 -1。 */
     int firstChild;        /**< 首个子节点下标；无子为 -1。 */
     int childCount;        /**< 子节点数。 */
+    int childIndex;        /**< [2026-12-12] 控件内子槽位下标：-1=控件节点
+                            *   自身；>=0=XAccessibleChildProvider 的槽位
+                            *   （页签条的第 n 个页签/滚动按钮）。 */
     int flags;             /**< XA11Y_FLAG_* 位集。 */
     int x, y, w, h;        /**< 屏幕物理像素矩形。 */
     char className[48];    /**< 安卓类名（如 android.widget.Button）。 */

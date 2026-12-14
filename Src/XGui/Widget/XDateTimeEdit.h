@@ -64,9 +64,12 @@
  *               `/etc/localtime` 解析 TZif（`XTimeZone_createSystemLocal`），
  *               LocalTime 的偏移/缩写与首次换区的旧时区均按系统本地时区
  *               （Qt 同语义）；解析失败 fail-closed 零偏移。**Windows
- *               动态 DST 后端未接线**（GetTimeZoneInformation 需动态偏移
- *               承载，现 fail-closed 零偏移，见 XTimeZone.h openNotes）；
- *               裸 POSIX TZ 规则串（如 TZ=CST-8）不解析、回落 /etc/localtime。
+ *               动态 DST 后端已接（2026-12-12 草案）**：
+ *               GetTimeZoneInformation / GetDynamicTimeZoneInformation +
+ *               GetTimeZoneInformationForYear 逐年规则合成 transition 表，
+ *               2037 后 POSIX 外推；失败 fail-closed 零偏移。该分支只在
+ *               Windows 编译，待真机 DST 边界验证（见 XTimeZone.h openNotes）；
+ *               POSIX 裸 TZ 规则串已由 B10a 接线。
  *               [B4 批补齐] displayFormat 的 **'t' 时区记号**已落地
  *               （对标 Qt 6.8：QDateTimeParser::parseFormat 的 't' 分支
  *               qdatetimeparser.cpp:554-563 + QLocale::toString 的 't'

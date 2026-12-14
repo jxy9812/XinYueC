@@ -68,7 +68,7 @@ XMqttClient* XMqttClient_create_ex(XMemoryType memory)
 void XMqttClient_init(XMqttClient* client)
 {
     if (!client) return;
-    memset(client, 0, sizeof(*client));
+    XMemset(client, 0, sizeof(*client));
     XObject_init((XObject*)client);
     XClassGetVtable(client) = XMqttClient_class_init();
     client->m_hostname = XString_create_utf8("");
@@ -643,7 +643,7 @@ static void mqtt_status_args_delete(XVarList* list)
 {
     XMqttMessageStatusProperties* properties = NULL;
     if (list)
-        memcpy(&properties, list->data + sizeof(int32_t) + sizeof(uint8_t),
+        XMemcpy(&properties, list->data + sizeof(int32_t) + sizeof(uint8_t),
                sizeof(properties));
     if (properties) XClassDelete(properties);
 }

@@ -109,13 +109,13 @@ static double turbidityDecodeNtu(const XTurbidityMeter* self, uint32_t bits)
     switch (self->m_wordFormat) {
     case XTurbidityMeterWordFormat_Float32: {
         float f;
-        memcpy(&f, &bits, sizeof(f));
+        XMemcpy(&f, &bits, sizeof(f));
         return (double)f;
     }
     case XTurbidityMeterWordFormat_Int32Scaled: {
         int32_t v;
         double d;
-        memcpy(&v, &bits, sizeof(v));
+        XMemcpy(&v, &bits, sizeof(v));
         d = self->m_wordDivisor;
         if (d == 0.0) return 0.0;
         return (double)v / d;
@@ -190,7 +190,7 @@ static bool turbidityDecodeTempWords(XTurbidityMeter* self)
         return false;
 
     bits = turbidityPackBits(self, (uint16_t)raw2, (uint16_t)raw3);
-    memcpy(&f, &bits, sizeof(f));
+    XMemcpy(&f, &bits, sizeof(f));
     self->m_tempRawBits = bits;
     self->m_tempC = (double)f;
     self->m_tempReceived = true;
@@ -412,7 +412,7 @@ void XTurbidityMeter_init(XTurbidityMeter* obj)
 {
     int i;
     if (!obj) return;
-    memset(obj, 0, sizeof(XTurbidityMeter));
+    XMemset(obj, 0, sizeof(XTurbidityMeter));
     XObject_init((XObject*)obj);
     XClassSetVtable(obj, XTurbidityMeter);
     obj->m_group = NULL;

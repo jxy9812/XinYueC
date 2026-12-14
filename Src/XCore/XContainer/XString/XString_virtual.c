@@ -1,6 +1,7 @@
 ﻿#include"XString.h"
 #if XString_ON
 #include <string.h>
+#include "XMemory.h"
 #include <limits.h>
 #include <math.h>
 #include "XAlgorithm.h"
@@ -101,7 +102,7 @@ static bool VXString_PushFront(XString* str, XChar ch) {
     XString_reserve(str, new_size);
 
     XChar* data = XString_data(str);
-    memmove(data + 1, data, XString_length_base(str) * sizeof(XChar));
+    XMemmove(data + 1, data, XString_length_base(str) * sizeof(XChar));
     data[0] = ch;
 
     XContainerSize(str) = new_size;
@@ -119,7 +120,7 @@ static bool VXString_PopFront(XString* str) {
     size_t new_size = XString_length_base(str) - 1;
 
     XChar* data = XString_data(str);
-    memmove(data, data + 1, new_size * sizeof(XChar));
+    XMemmove(data, data + 1, new_size * sizeof(XChar));
 
     XContainerSize(str) = new_size;
     XString_data(str)[new_size]=0;
@@ -139,7 +140,7 @@ static bool VXString_Remove(XString* str, size_t pos, size_t len) {
     size_t new_size = XString_length_base(str) - actual_len;
 
     XChar* data = XString_data(str);
-    memmove(data + pos, data + pos + actual_len, (new_size - pos) * sizeof(XChar));
+    XMemmove(data + pos, data + pos + actual_len, (new_size - pos) * sizeof(XChar));
 
     XContainerSize(str) = new_size;
     XString_data(str)[new_size]=0;
@@ -318,7 +319,7 @@ static void VXContainer_clear(XString* str)
         XSharedData* newShared = XSharedData_create_ex(NULL, bytes, XContainer_memory(str));
         if (newShared)
         {
-            memset(newShared->data, 0, bytes);
+            XMemset(newShared->data, 0, bytes);
             XContainerSetDataPtr(str, newShared);
             XContainerCapacity(str) = XSTRING_MIN_CAPACITY;
         }

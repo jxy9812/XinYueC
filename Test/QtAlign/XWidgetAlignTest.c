@@ -13,6 +13,7 @@
  * @author     XinYueC 团队
  */
 #include "xq_align.h"
+#include "XMemory.h"
 
 #include "XGuiConfig.h"
 
@@ -33,6 +34,8 @@
 #include "XColor.h"    /* XColor_init_rgb / 分量读取。 */
 #include "XPalette.h"  /* 背景色装配（autoFillBackground 回填验证）。 */
 #include "XLabel.h"    /* grab_2 子区域回归锁的内容差异源（文本标签）。 */
+#include "XPaintDevice.h" /* paintEngine 对齐：引擎描述类型/查询 API。 */
+#include "XPrintf.h"      /* paintEngine 告警捕获作用域（对标 qWarning）。 */
 /* 场景图代理 / 窗口容器对齐（2026-11-23）：两条未实现 API 的真实补齐。 */
 #include "XGraphicsWidget.h"
 #include "XGraphicsProxyWidget.h"
@@ -395,6 +398,67 @@ XQ_TEST(XWidget, layoutAttachDetach)
      * XLayout_detachWidget），之后才可安全释放布局。 */
     XClassDelete((XClass*)host); /* 子控件随 host 析构。 */
     XClassDelete((XClass*)layout);
+}
+
+/** @brief 父布局拒装：setLayout 对「已被 addLayout 挂进另一布局」的
+ *         布局告警并拒绝（qwidget.cpp:10305-10316 原文：
+ *         `oldParent->isWidgetType()` 为假 ⇒ qWarning("... when the
+ *         QLayout already has a parent") + return——布局仍在父布局、
+ *         widget layout() 仍 NULL；Qt 只对父是控件的布局 takeLayout()
+ *         抢挂）。旧实现经 XLayout_attachWidget 的摘挂路径把子布局从
+ *         父布局里抢走装到新控件——以下断言可杀死旧行为。 */
+XQ_TEST(XWidget, layoutRejectsParentedLayout)
+{
+    XWidget* host = NULL;
+    XWidget* host2 = NULL;
+    XWidget* other = NULL;
+    XBoxLayout* parentBox = NULL;
+    XBoxLayout* sub = NULL;
+
+    host = XWidget_create(NULL, 0);
+    XQ_REQUIRE(host != NULL);
+    other = XWidget_create(NULL, 0);
+    XQ_REQUIRE(other != NULL);
+    parentBox = XBoxLayout_create(XBoxLayoutDirection_TopToBottom, NULL);
+    XQ_REQUIRE(parentBox != NULL);
+    sub = XBoxLayout_create(XBoxLayoutDirection_TopToBottom, NULL);
+    XQ_REQUIRE(sub != NULL);
+
+    /* addLayout：子布局登记 m_parentLayout、计入父布局条目。 */
+    XBoxLayout_addLayout(parentBox, (XLayout*)sub);
+    XQ_CHECK(sub->m_base.m_parentLayout == (XLayout*)parentBox);
+    XQ_CHECK(XLayout_count_base((const XLayout*)parentBox) == 1);
+
+    /* 借用版：拒装 ⇒ host 无布局、子布局没被摘走、父布局登记未清。 */
+    XWidget_setLayout(host, (XLayout*)sub);
+    XQ_CHECK(XWidget_layout(host) == NULL);
+    XQ_CHECK(XLayout_count_base((const XLayout*)parentBox) == 1);
+    XQ_CHECK(sub->m_base.m_parentLayout == (XLayout*)parentBox);
+
+    /* _ref 接管版同口径：拒装且**不得**接管所有权（否则宿主析构会
+     * 误删仍在父布局里的子布局——旧实现经 attachWidget 抢挂会登记）。 */
+    XWidget_setLayout_ref(other, (XLayout*)sub);
+    XQ_CHECK(XWidget_layout(other) == NULL);
+    XQ_CHECK(XLayout_count_base((const XLayout*)parentBox) == 1);
+    XQ_CHECK(sub->m_base.m_parentLayout == (XLayout*)parentBox);
+
+    /* 对照组（锁定不被误伤的既有路径）：父是控件的布局仍按 Qt
+     * takeLayout 语义抢挂（qwidget.cpp:10307-10310）。 */
+    host2 = XWidget_create(NULL, 0);
+    XQ_REQUIRE(host2 != NULL);
+    XWidget_setLayout(host2, (XLayout*)parentBox);
+    XQ_CHECK(XWidget_layout(host2) == (XLayout*)parentBox);
+    XWidget_setLayout(host, (XLayout*)parentBox);
+    XQ_CHECK(XWidget_layout(host) == (XLayout*)parentBox);
+    XQ_CHECK(XWidget_layout(host2) == NULL);
+
+    /* 布局均为借用（insertLayout 不转移所有权），调用方自释放：
+     * 先删控件（析构只摘挂不释放借用布局），再删布局。 */
+    XClassDelete((XClass*)host2);
+    XClassDelete((XClass*)host);
+    XClassDelete((XClass*)other);
+    XClassDelete((XClass*)parentBox);
+    XClassDelete((XClass*)sub);
 }
 
 /** @brief 换父可见性：Qt setParent 后须显式 show 才重新可见
@@ -1512,6 +1576,86 @@ XQ_TEST(XWidget, renderPaintDevice)
     XClassDelete((XClass*)host);
 }
 
+#if XPRINTF_OUTPUT_REDIRECT_ON /* 告警断言需 XPrintf 输出捕获；关闭时不编译本组。 */
+/**
+ * QWidget::paintEngine 告警 + 空指针语义（Qt 6.8 qwidget.cpp:12598-12621）。
+ * Qt 基类实现恒 qWarning「Should no longer be called」并返回 nullptr，
+ * 该函数仅供子类覆写。旧 X 实现静默返回内嵌 Raster 引擎（非 NULL）——
+ * 本用例的 NULL 断言即杀此旧行为；告警用 XPrintf_outputPush 捕获验证。
+ */
+typedef struct XqPaintEngineWarnCtx
+{
+    char buf[512];
+    size_t len;
+} XqPaintEngineWarnCtx;
+
+static int64_t xq_paintEngineWarnSink(void* userData, const char* data,
+                                      size_t size)
+{
+    XqPaintEngineWarnCtx* ctx = (XqPaintEngineWarnCtx*)userData;
+    size_t room;
+    if (ctx && data && size) {
+        room = sizeof(ctx->buf) - 1u - ctx->len;
+        if (room > size) room = size;
+        XMemcpy(ctx->buf + ctx->len, data, room);
+        ctx->len += room;
+        ctx->buf[ctx->len] = '\0';
+    }
+    return (int64_t)size; /* 回调契约：必须消费全部字节。 */
+}
+
+XQ_TEST(XWidget, paintEngineQtWarningAndNull)
+{
+    XWidget* host = XWidget_create(NULL, 0);
+    XPrintfOutputScope scope = {0};
+    XqPaintEngineWarnCtx ctx = {0};
+    bool pushed;
+    void* eng;
+    XPaintDevice* dev;
+    XPaintEngine* realEngine;
+    void* desc;
+
+    XQ_REQUIRE(host != NULL);
+
+    /* ① 有效控件：恒告警并返回 NULL（旧行为返回非 NULL -> 本断言杀之）。 */
+    pushed = XPrintf_outputPush(&scope, xq_paintEngineWarnSink, &ctx);
+    eng = XWidget_paintEngine(host);
+    if (pushed) XPrintf_outputPop(&scope);
+    XQ_CHECK_MSG(eng == NULL,
+                 "QWidget::paintEngine 对齐：基类入口须恒返回 NULL"
+                 "（旧实现返回内嵌 Raster 引擎，非 NULL）");
+    XQ_CHECK_MSG(pushed,
+                 "XPrintf 告警捕获作用域须激活（否则告警断言无效）");
+    if (pushed)
+        XQ_CHECK_MSG(strstr(ctx.buf, "Should no longer be called") != NULL,
+                     "须打印与 Qt 同文告警「Should no longer be called」"
+                     "（实得：%s）", ctx.buf);
+
+    /* ② NULL 参数兜底：仍返回 NULL、不崩溃。 */
+    XQ_CHECK(XWidget_paintEngine(NULL) == NULL);
+
+    /* ③ 专有描述符入口顶上「取真实引擎」的旧用途：与
+     *    XPaintDevice_paintEngine 同一对象，Raster + 全能力位。 */
+    dev = XWidget_paintDevice(host);
+    XQ_REQUIRE(dev != NULL);
+    realEngine = XPaintDevice_paintEngine(dev);
+    desc = XWidget_paintEngineDescriptor(host);
+    XQ_REQUIRE(realEngine != NULL);
+    XQ_CHECK_MSG(desc == (void*)realEngine,
+                 "描述符入口须返回与 XPaintDevice_paintEngine 同一引擎对象");
+    XQ_CHECK_MSG(XPaintEngine_type((XPaintEngine*)desc) ==
+                     XPaintEngineType_Raster,
+                 "描述符引擎类型须为 Raster（实得 %d）",
+                 XPaintEngine_type((XPaintEngine*)desc));
+    XQ_CHECK_MSG(XPaintEngine_hasFeature((XPaintEngine*)desc,
+                                          XPaintEngineFeature_AllFeatures),
+                 "描述符引擎须保留全能力位");
+    XQ_CHECK(XWidget_paintEngineDescriptor(NULL) == NULL);
+
+    XClassDelete((XClass*)host);
+}
+#endif /* XPRINTF_OUTPUT_REDIRECT_ON */
+
 /**
  * @brief setAutoFillBackground / setSizePolicy 同值早退。
  * @details Qt 6.8 原文：
@@ -1593,6 +1737,93 @@ XQ_TEST(XWidget, displaySettersSameValueNoDirty)
                  "stretch 变化（完整策略不等）必须 updateGeometry");
     XQ_EQ_I64((long long)XWidget_sizePolicy(child).m_horizontalStretch,
               (long long)changed.m_horizontalStretch);
+
+    XClassDelete((XClass*)host); /* child 随 host 析构。 */
+    XClassDelete((XClass*)layout); /* 借用布局归调用方。 */
+}
+
+/**
+ * @brief setSizePolicy 两参重载＝构造全新策略后整体委托（收口登记偏差）。
+ * @details Qt 6.8 原文：
+ *          - qwidget.h:908-909 两参重载内联实现：
+ *            `inline void QWidget::setSizePolicy(QSizePolicy::Policy hor,
+ *            QSizePolicy::Policy ver) { setSizePolicy(QSizePolicy(hor,
+ *            ver)); }`
+ *          - qsizepolicy.h:62-65 构造函数：`bits{0, 0, quint32(horizontal),
+ *            quint32(vertical), DefaultType 压缩值, 0, 0, 0}`，即
+ *            horStretch=0 / verStretch=0 / hfw=false / wfh=false /
+ *            retainSizeWhenHidden=false 全字段复位、ctype=DefaultType；
+ *          - qwidget.cpp:10380-10385 单参重载：先 setAttribute(
+ *            WA_WState_OwnSizePolicy)，再 `if (policy == d->size_policy)
+ *            return;`（operator== 整字比较，qsizepolicy.h:97-98）。
+ *          结论：已带非缺省字段（stretch/hfw/retain）的控件调两参重载时，
+ *          即使两轴与现值相同，整体策略也不等（非轴字段被清）——不早退、
+ *          字段复位并 updateGeometry。旧实现只改两轴保留其余字段、两轴
+ *          相等即早退（原登记偏差，Src/XGui/Widget/README.md:91），
+ *          本用例按 Qt 口径收口：hfw/stretch/retain 复位 + 布局失效
+ *          断言均能杀死旧行为（旧口径下 hfw/stretch 保留、isDirty 保持 0）。
+ */
+XQ_TEST(XWidget, setSizePolicyTwoArgRebuildsWholePolicy)
+{
+    XWidget* host = XWidget_create(NULL, 0);
+    XWidget* child;
+    XBoxLayout* layout;
+    XWidgetSizePolicy policy;
+    XWidgetSizePolicy got;
+
+    XQ_REQUIRE(host != NULL);
+    child = XWidget_create(host, 0);
+    XQ_REQUIRE(child != NULL);
+    layout = XBoxLayout_create(XBoxLayoutDirection_TopToBottom, NULL);
+    XQ_REQUIRE(layout != NULL);
+    XWidget_setGeometry(host, 0, 0, 100, 80);
+    XWidget_setLayout(host, (XLayout*)layout);
+    XWidget_show(host);
+    XWidget_show(child);
+
+    /* ---- 预置非缺省字段：hfw=true + 水平 stretch=3 ---- */
+    policy = XWidgetSizePolicy_create();
+    XWidgetSizePolicy_setHeightForWidth(&policy, true);
+    XWidgetSizePolicy_setHorizontalStretch(&policy, 3);
+    XWidget_setSizePolicyFull(child, &policy);
+    got = XWidget_sizePolicy(child);
+    XQ_CHECK(got.m_hasHeightForWidth);
+    XQ_EQ_I64((long long)got.m_horizontalStretch, 3);
+
+    /* ---- 两参重载（两轴与现值同）：整体不等 -> 不早退 ---- */
+    layout->m_base.m_isDirty = 0;
+    XWidget_setSizePolicy(child, policy.m_horizontalPolicy,
+                          policy.m_verticalPolicy);
+    XQ_CHECK_MSG(layout->m_base.m_isDirty != 0,
+                 "两轴同值但整体不等（hfw/stretch 被清）必须 updateGeometry");
+    got = XWidget_sizePolicy(child);
+    XQ_CHECK_MSG(got.m_horizontalPolicy == policy.m_horizontalPolicy &&
+                 got.m_verticalPolicy == policy.m_verticalPolicy,
+                 "两参重载两轴照常写入");
+    XQ_CHECK_MSG(!got.m_hasHeightForWidth,
+                 "两参重载复位 hfw 位（QSizePolicy(h,v) 全字段重建）");
+    XQ_EQ_I64((long long)XWidget_sizePolicy(child).m_horizontalStretch, 0);
+    XQ_CHECK_MSG(XWidget_testAttribute(
+                     child, XWidgetAttribute_WState_OwnSizePolicy),
+                 "两参重载仍置 OwnSizePolicy（Qt 先 setAttribute 再比较）");
+
+    /* ---- 收敛后再调同值两参：整体相等 -> 早退（Qt 同值分支） ---- */
+    layout->m_base.m_isDirty = 0;
+    XWidget_setSizePolicy(child, got.m_horizontalPolicy,
+                          got.m_verticalPolicy);
+    XQ_CHECK_MSG(layout->m_base.m_isDirty == 0,
+                 "全字段相等时两参调用同值早退（Qt operator== 分支）");
+
+    /* ---- retainSizeWhenHidden 同样随两参重载复位 ---- */
+    policy = XWidgetSizePolicy_create();
+    XWidgetSizePolicy_setVerticalPolicy(&policy, XWidgetSizePolicy_Fixed);
+    XWidgetSizePolicy_setRetainSizeWhenHidden(&policy, true);
+    XWidget_setSizePolicyFull(child, &policy);
+    XQ_CHECK(XWidget_sizePolicy(child).m_retainSizeWhenHidden);
+    XWidget_setSizePolicy(child, XWidgetSizePolicy_Fixed,
+                          XWidgetSizePolicy_Fixed);
+    XQ_CHECK_MSG(!XWidget_sizePolicy(child).m_retainSizeWhenHidden,
+                 "两参重载复位 retainSizeWhenHidden 位");
 
     XClassDelete((XClass*)host); /* child 随 host 析构。 */
     XClassDelete((XClass*)layout); /* 借用布局归调用方。 */
@@ -1735,6 +1966,53 @@ XQ_TEST(XWidget, windowContainerCreateReadbackAndOwnership)
 
     /* ---- ⑤ 释放路径：host 析构级联删容器（持有窗口一并释放），零泄漏 ---- */
     XClassDelete((XClass*)host);
+}
+
+/** @brief 命中分支的 parent 归属：Qt 先把归属控件重挂到 parent 再返回。
+ * @details Qt 6.8 qwindowcontainer.cpp:187-195 原文——window 是 QWidget
+ *          的原生窗口（QWidgetWindow）时：
+ *            `widget->setParent(parent);`  (:193)
+ *            `return widget;`              (:194)
+ *          即返回值是**重挂后**的原控件（不新建容器、flags 被忽略）。
+ *          旧实现忽略 parent 原样返回 => 下面的 parentWidget 断言必红。 */
+XQ_TEST(XWidget, windowContainerReparentsExistingWidgetToParent)
+{
+    XWidget* widget;
+    XWidget* newParent;
+    XWidget* reused;
+    XWindow* native;
+
+    /* ---- ① 前置：真顶层控件 + 桥接窗口（QWidgetWindow 对应物） ---- */
+    widget = XWidget_create(NULL, 0);
+    XQ_REQUIRE(widget != NULL);
+    newParent = XWidget_create(NULL, 0);
+    XQ_REQUIRE(newParent != NULL);
+    XWidget_createWinId(widget);
+    native = XWidget_nativeWindow(widget);
+    XQ_REQUIRE(native != NULL);
+    XQ_CHECK_MSG(XWidget_parentWidget(widget) == NULL,
+                 "前置：widget 为顶层（无父控件）");
+
+    /* ---- ② 命中分支：返回原控件，且已按 Qt 重挂到 parent ---- */
+    reused = XWidget_createWindowContainer(native, newParent, 0);
+    XQ_CHECK_MSG(reused == widget,
+                 "window 属某控件原生窗口时须返回该控件本身（不新建容器）");
+    XQ_CHECK_MSG(XWidget_parentWidget(widget) == newParent,
+                 "命中分支须把归属控件重挂到 parent"
+                 "（qwindowcontainer.cpp:193 widget->setParent(parent)）");
+    /* Qt 单参 setParent 同款：parent 非空 ⇒ 清窗口类型位，控件降为子控件
+     * （qwidget.cpp:10668-10673 `windowFlags() & ~Qt::WindowType_Mask`）。 */
+    XQ_CHECK_MSG(!XWidget_isWindow(widget),
+                 "重挂后 widget 须不再是顶层窗口（窗口类型位被清）");
+
+    /* ---- ③ 宿主真接管：控件进入新父的直接子对象树（findChild 命中） ---- */
+    XQ_CHECK_MSG((XWidget*)XObject_findChild_class(
+                     (XObject*)newParent, NULL, XWidget_class_init(),
+                     XFindChildOption_DirectChildrenOnly) == widget,
+                 "重挂后 widget 须成为 newParent 的直接子对象");
+
+    /* ---- ④ 释放路径：widget 已归 newParent，随其析构一并释放，零泄漏 ---- */
+    XClassDelete((XClass*)newParent);
 }
 
 #endif /* XGUI_ON && XWIDGET_ON */

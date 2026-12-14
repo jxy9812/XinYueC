@@ -77,9 +77,9 @@ static int XLinkServerPrivate_authLookup(void* userData, const char* user,
         return XLinkSessionAuthLookup_BadUser;
     if (XLinkUserStore_isLocked(record))
         return XLinkSessionAuthLookup_Locked;
-    memcpy(saltOut, record->m_salt, XLINK_AUTH_SALT_BYTES);
+    XMemcpy(saltOut, record->m_salt, XLINK_AUTH_SALT_BYTES);
     *iterationsOut = record->m_iterations;
-    memcpy(hashOut, record->m_hash, XLINK_AUTH_NONCE_BYTES);
+    XMemcpy(hashOut, record->m_hash, XLINK_AUTH_NONCE_BYTES);
     *roleOut = record->m_role;
     return XLinkSessionAuthLookup_Ok;
 }
@@ -418,7 +418,7 @@ void XLinkServer_init(XLinkServer* obj)
 {
     if (!obj)
         return;
-    memset(obj, 0, sizeof(XLinkServer));
+    XMemset(obj, 0, sizeof(XLinkServer));
     XObject_init((XObject*)obj);
     XClassSetVtable(obj, XLinkServer);
     obj->m_listener = XTcpServer_create();
@@ -840,7 +840,7 @@ bool XLinkServer_setUserStorePath(XLinkServer* self, const char* path)
     copy = (char*)XMalloc_System(strlen(path) + 1u);
     if (!copy)
         return false;
-    memcpy(copy, path, strlen(path) + 1u);
+    XMemcpy(copy, path, strlen(path) + 1u);
 
     if (!XLinkUserStore_load(&self->m_users, path, &exists)) {
         XFree_System(copy);

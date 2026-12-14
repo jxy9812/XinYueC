@@ -13,8 +13,9 @@
  * 调、无需 C++、不暴露结构体布局），并编成 hsb_bridge.dll / hsb_bridge.so。
  *
  * [ABI 约定]
- *   - 所有 char* 返回值都是 **新分配** 的 UTF-8 文本（malloc），调用方必须
- *     用 hsb_free() 释放；NULL 表示失败，失败原因看 hsb_last_error()。
+ *   - 所有 char* 返回值都是 **新分配** 的 UTF-8 文本（框架系统堆
+ *     XMalloc_System），调用方必须用 hsb_free() 释放；NULL 表示失败，
+ *     失败原因看 hsb_last_error()。
  *   - int 返回值：1 = 成功，0 = 失败（唯一例外是 hsb_wifi_scan_state()，
  *     它返回状态码 0/1/2/3，见下）。
  *   - 错误文本存在**线程局部**缓冲里（hsb_last_error()），下一次出错会覆盖
@@ -107,13 +108,13 @@ HSB_API const char* hsb_last_error(void)
 }
 
 /**
- * @brief 释放 hsb_* 返回的文本（malloc 出来的）。
+ * @brief 释放 hsb_* 返回的文本（XMalloc_System 出来的）。
  * @param p 指针；传 NULL 安全。
  */
 HSB_API void hsb_free(char* p)
 {
     if (p) {
-        free(p);
+        XFree_System(p);
     }
 }
 
@@ -128,11 +129,11 @@ static char* hsb_strdup(const char* text)
         return NULL;
     }
     len = strlen(text);
-    out = (char*)malloc(len + 1);
+    out = (char*)XMalloc_System(len + 1);
     if (!out) {
         return NULL;
     }
-    memcpy(out, text, len + 1);
+    XMemcpy(out, text, len + 1);
     return out;
 }
 
@@ -154,7 +155,7 @@ static void hsb_bufInit(HsbBuf* buf)
 static void hsb_bufFree(HsbBuf* buf)
 {
     if (buf->m_data) {
-        free(buf->m_data);
+        XFree_System(buf->m_data);
     }
     hsb_bufInit(buf);
 }
@@ -173,7 +174,7 @@ static bool hsb_bufReserve(HsbBuf* buf, size_t need)
     while (cap - buf->m_len < need + 1u) {
         cap *= 2u;
     }
-    data = (char*)realloc(buf->m_data, cap);
+    data = (char*)XRealloc_System(buf->m_data, cap);
     if (!data) {
         return false;
     }
@@ -195,7 +196,7 @@ static bool hsb_bufAppend(HsbBuf* buf, const char* text)
     if (!hsb_bufReserve(buf, len)) {
         return false;
     }
-    memcpy(buf->m_data + buf->m_len, text, len);
+    XMemcpy(buf->m_data + buf->m_len, text, len);
     buf->m_len += len;
     buf->m_data[buf->m_len] = '\0';
     return true;
@@ -253,7 +254,7 @@ static bool hsb_bufAppendJsonString(HsbBuf* buf, const char* text)
 }
 
 /**
- * @brief 收尾：把缓冲交出去（malloc 副本；失败返回 NULL）。
+ * @brief 收尾：把缓冲交出去（框架系统堆副本；失败返回 NULL）。
  */
 static char* hsb_bufRelease(HsbBuf* buf)
 {
@@ -356,14 +357,14 @@ static void hsb_wifiClearCache(HsbWifiSession* session)
     }
     for (i = 0; i < session->m_count; ++i) {
         if (session->m_ssid && session->m_ssid[i]) {
-            free(session->m_ssid[i]);
+            XFree_System(session->m_ssid[i]);
         }
     }
     if (session->m_ssid) {
-        free(session->m_ssid);
+        XFree_System(session->m_ssid);
     }
     if (session->m_security) {
-        free(session->m_security);
+        XFree_System(session->m_security);
     }
     session->m_ssid = NULL;
     session->m_security = NULL;
@@ -394,11 +395,11 @@ static void hsb_wifiCacheSecurity(HsbWifiSession* session, const char* ssid,
         return;
     }
     count = session->m_count;
-    ssids = (char**)calloc((size_t)count + 1u, sizeof(char*));
-    securities = (int*)calloc((size_t)count + 1u, sizeof(int));
+    ssids = (char**)XCalloc_System((size_t)count + 1u, sizeof(char*));
+    securities = (int*)XCalloc_System((size_t)count + 1u, sizeof(int));
     if (!ssids || !securities) {
-        if (ssids) free(ssids);
-        if (securities) free(securities);
+        if (ssids) XFree_System(ssids);
+        if (securities) XFree_System(securities);
         return;
     }
     /* 转移所有权：旧字符串指针搬进新数组（旧数组壳随后单独释放）。 */
@@ -409,10 +410,10 @@ static void hsb_wifiCacheSecurity(HsbWifiSession* session, const char* ssid,
     ssids[count] = hsb_strdup(ssid);
     securities[count] = (int)security;
     if (session->m_ssid) {
-        free(session->m_ssid);
+        XFree_System(session->m_ssid);
     }
     if (session->m_security) {
-        free(session->m_security);
+        XFree_System(session->m_security);
     }
     session->m_ssid = ssids;
     session->m_security = securities;
@@ -491,14 +492,14 @@ HSB_API int hsb_wifi_open(void** out)
     }
     *out = NULL;
     hsb_clearError();
-    session = (HsbWifiSession*)calloc(1u, sizeof(HsbWifiSession));
+    session = (HsbWifiSession*)XCalloc_System(1u, sizeof(HsbWifiSession));
     if (!session) {
         hsb_setError("内存不足");
         return 0;
     }
     session->m_wifi = XNetworkWiFi_create();
     if (!session->m_wifi) {
-        free(session);
+        XFree_System(session);
         hsb_setError("创建无线会话失败");
         return 0;
     }
@@ -506,7 +507,7 @@ HSB_API int hsb_wifi_open(void** out)
         hsb_setError("无线会话打开失败（错误码 %d）：本平台可能不支持无线",
                      error);
         XClassDelete((XClass*)session->m_wifi);
-        free(session);
+        XFree_System(session);
         return 0;
     }
     *out = session;
@@ -533,7 +534,7 @@ HSB_API void hsb_wifi_close(void* h)
         XClassDelete((XClass*)session->m_wifi);
         session->m_wifi = NULL;
     }
-    free(session);
+    XFree_System(session);
 }
 
 /**
@@ -1053,7 +1054,7 @@ HSB_API int hsb_power_get_policy(char* buf, int len)
         return 0;
     }
     hsb_clearError();
-    memset(&policy, 0, sizeof(policy));
+    XMemset(&policy, 0, sizeof(policy));
     XPlatformPower_policy(&policy);
     snprintf(text, sizeof(text),
              "{\"screenOffMs\":%lld,\"systemSuspendMs\":%lld,"
@@ -1066,7 +1067,7 @@ HSB_API int hsb_power_get_policy(char* buf, int len)
         hsb_setError("策略缓冲不足：需要 %d 字节，实际 %d 字节", need, len);
         return 0;
     }
-    memcpy(buf, text, (size_t)need);
+    XMemcpy(buf, text, (size_t)need);
     return 1;
 }
 
@@ -1084,7 +1085,7 @@ HSB_API int hsb_power_set_policy(long long screen_off_ms,
     XPlatformPowerPolicy policy;
     bool ok;
     hsb_clearError();
-    memset(&policy, 0, sizeof(policy));
+    XMemset(&policy, 0, sizeof(policy));
     policy.m_screenOffMs = (int64_t)(screen_off_ms < 0 ? 0 : screen_off_ms);
     policy.m_systemSuspendMs =
         (int64_t)(system_suspend_ms < 0 ? 0 : system_suspend_ms);

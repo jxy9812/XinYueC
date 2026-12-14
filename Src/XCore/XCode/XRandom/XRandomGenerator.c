@@ -156,7 +156,7 @@ XRandomGenerator* XRandomGenerator_create_copy(const XRandomGenerator* other) {
     
     XRandomGenerator* gen = (XRandomGenerator*)XCalloc_System(1, sizeof(XRandomGenerator));
     if (gen) {
-        memcpy(gen->state, other->state, sizeof(other->state));
+        XMemcpy(gen->state, other->state, sizeof(other->state));
         gen->index = other->index;
         gen->isSystemGenerator = other->isSystemGenerator;
     }

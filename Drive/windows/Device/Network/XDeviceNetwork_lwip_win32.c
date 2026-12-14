@@ -243,7 +243,7 @@ static err_t npcap_init(struct netif* netif) {
     /* 生成随机 MAC 地址 */
     uint8_t mac[6];
     gen_lwip_mac(mac);
-    memcpy(netif->hwaddr, mac, 6);
+    XMemcpy(netif->hwaddr, mac, 6);
     netif->hwaddr_len = 6;
 
     netif->mtu = 1500;
@@ -332,8 +332,8 @@ static err_t npcap_linkoutput(struct netif* netif, struct pbuf* p) {
                                   (proto == 6) ? "TCP" :
                                   (proto == 17) ? "UDP" : "IP?";
                 uint32_t srcIp, dstIp;
-                memcpy(&srcIp, buf + 26, 4);
-                memcpy(&dstIp, buf + 30, 4);
+                XMemcpy(&srcIp, buf + 26, 4);
+                XMemcpy(&dstIp, buf + 30, 4);
                 srcIp = ntohl(srcIp);
                 dstIp = ntohl(dstIp);
                 LWIP_DBG("[TX-%s] %c%c%d #%d len=%d src=%d.%d.%d.%d->dst=%d.%d.%d.%d\n",
@@ -419,7 +419,7 @@ static void pcapif_input_callback(u_char* user, const struct pcap_pkthdr* hdr, c
      *   const struct eth_addr *src = (const struct eth_addr *)packet + 1;
      *   if (!memcmp(src, netif->hwaddr, ETH_HWADDR_LEN)) return 1;
      */
-    if (!memcmp(data + 6, netif->hwaddr, 6)) {
+    if (!XMemcmp(data + 6, netif->hwaddr, 6)) {
         return;  /* 自己发出的包，丢弃 */
     }
 
@@ -427,7 +427,7 @@ static void pcapif_input_callback(u_char* user, const struct pcap_pkthdr* hdr, c
      * 参考官方 pcapif_low_level_input 中的 MAC 过滤（非 PCAPIF_RECEIVE_PROMISCUOUS 模式）：
      *   if (memcmp(dest, &netif->hwaddr, ETH_HWADDR_LEN) && memcmp(dest, bcast, 6)) return NULL;
      */
-    if (memcmp(data, netif->hwaddr, 6) && memcmp(data, g_broadcastMac, 6)) {
+    if (XMemcmp(data, netif->hwaddr, 6) && XMemcmp(data, g_broadcastMac, 6)) {
         return;  /* 不是发给 lwIP 也不是广播，丢弃 */
     }
 
@@ -438,8 +438,8 @@ static void pcapif_input_callback(u_char* user, const struct pcap_pkthdr* hdr, c
     if (pktLen >= 18 && data[12] == 0x81 && data[13] == 0x00) {
         uint16_t realLen = (uint16_t)(pktLen - 4);
         if (realLen <= sizeof(vlanStripped)) {
-            memcpy(vlanStripped, data, 12);
-            memcpy(vlanStripped + 12, data + 16, realLen - 12);
+            XMemcpy(vlanStripped, data, 12);
+            XMemcpy(vlanStripped + 12, data + 16, realLen - 12);
             pktData = vlanStripped;
             pktLen = realLen;
         }
@@ -449,7 +449,7 @@ static void pcapif_input_callback(u_char* user, const struct pcap_pkthdr* hdr, c
      * 使用 PBUF_RAW + PBUF_RAM（需要拷贝，因为 VLAN 剥离修改了数据） */
     struct pbuf* p = pbuf_alloc(PBUF_RAW, pktLen, PBUF_RAM);
     if (p) {
-        memcpy(p->payload, pktData, pktLen);
+        XMemcpy(p->payload, pktData, pktLen);
         if (netif->input(p, netif) != ERR_OK) {
             pbuf_free(p);
         }
@@ -522,9 +522,9 @@ static err_t loopback_init(struct netif* netif) {
 /* 平台初始化 - 创建回环网卡 + Npcap 虚拟网卡 */
 struct netif* XDeviceNetworkLwip_platform_init(void) {
     LWIP_DBG("[平台初始化] 开始...\n");
-    memset(g_npcapCtxs, 0, sizeof(g_npcapCtxs));
-    memset(g_rxCount, 0, sizeof(g_rxCount));
-    memset(g_txCount, 0, sizeof(g_txCount));
+    XMemset(g_npcapCtxs, 0, sizeof(g_npcapCtxs));
+    XMemset(g_rxCount, 0, sizeof(g_rxCount));
+    XMemset(g_txCount, 0, sizeof(g_txCount));
     g_npcapCtxCount = 0;
     g_dhcpStarted = false;
     XDeviceNetworkLwip_setDefaultNetif(NULL);
@@ -534,7 +534,7 @@ struct netif* XDeviceNetworkLwip_platform_init(void) {
     IP4_ADDR(&loopIp, 127, 0, 0, 1);
     IP4_ADDR(&loopMask, 255, 0, 0, 0);
     IP4_ADDR(&loopGw, 127, 0, 0, 1);
-    memset(&g_loopNetif, 0, sizeof(g_loopNetif));
+    XMemset(&g_loopNetif, 0, sizeof(g_loopNetif));
     struct netif* lnif = netif_add(&g_loopNetif, &loopIp, &loopMask, &loopGw, NULL, loopback_init, XNETIF_INPUT_FN);
     if (lnif) {
         netif_set_up(&g_loopNetif);
@@ -598,7 +598,7 @@ struct netif* XDeviceNetworkLwip_platform_init(void) {
 
                     /* 创建 Npcap 上下文，关联到 lwIP 网络接口 */
                     npcap_ctx_t* ctx = &g_npcapCtxs[g_npcapCtxCount];
-                    memset(ctx, 0, sizeof(*ctx));
+                    XMemset(ctx, 0, sizeof(*ctx));
                     ctx->pcap = pcap;
                     snprintf(ctx->devName, sizeof(ctx->devName), "%s", d->name);
                     snprintf(ctx->winDesc, sizeof(ctx->winDesc), "%s", desc);
@@ -613,7 +613,7 @@ struct netif* XDeviceNetworkLwip_platform_init(void) {
                     IP4_ADDR(&sgw, LWIP_STATIC_GW);
                     struct netif* n = (struct netif*)XMalloc_System(sizeof(struct netif));
                     if (n) {
-                        memset(n, 0, sizeof(struct netif));
+                        XMemset(n, 0, sizeof(struct netif));
                         struct netif* result = netif_add(n, &sip, &smask, &sgw, ctx, npcap_init, XNETIF_INPUT_FN);
                         if (result) {
                             ctx->netif = result;
@@ -628,12 +628,12 @@ struct netif* XDeviceNetworkLwip_platform_init(void) {
                             LWIP_DBG("[网卡] netif_add失败(静态IP模式), 释放预分配的netif\n");
                             XFree_System(n);
                             pfn_close(pcap);
-                            memset(ctx, 0, sizeof(*ctx));
+                            XMemset(ctx, 0, sizeof(*ctx));
                         }
                     } else {
                         LWIP_DBG("[网卡] XMalloc_System分配netif失败(静态IP模式)\n");
                         pfn_close(pcap);
-                        memset(ctx, 0, sizeof(*ctx));
+                        XMemset(ctx, 0, sizeof(*ctx));
                     }
                     /* DHCP 客户端模式（已在上面设置 useDhcp=true） */
                     LWIP_DBG("[网卡] DHCP客户端模式\n");
@@ -649,7 +649,7 @@ struct netif* XDeviceNetworkLwip_platform_init(void) {
 
                         struct netif* n = (struct netif*)XMalloc_System(sizeof(struct netif));
                         if (n) {
-                            memset(n, 0, sizeof(struct netif));
+                            XMemset(n, 0, sizeof(struct netif));
                             struct netif* result = netif_add(n, &iip, &imask, &igw, ctx, npcap_init, XNETIF_INPUT_FN);
                             if (result) {
                                 ctx->netif = result;
@@ -663,12 +663,12 @@ struct netif* XDeviceNetworkLwip_platform_init(void) {
                                 LWIP_DBG("[网卡] netif_add失败, 释放预分配的netif\n");
                                 XFree_System(n);
                                 pfn_close(pcap);
-                                memset(ctx, 0, sizeof(*ctx));
+                                XMemset(ctx, 0, sizeof(*ctx));
                             }
                         } else {
                             LWIP_DBG("[网卡] XMalloc_System分配netif失败\n");
                             pfn_close(pcap);
-                            memset(ctx, 0, sizeof(*ctx));
+                            XMemset(ctx, 0, sizeof(*ctx));
                         }
                     }
                 } /* for each Npcap device */
@@ -733,13 +733,13 @@ void XDeviceNetworkLwip_platform_deinit(void) {
     if (g_loopNetif.input) {
         netif_set_down(&g_loopNetif);
         netif_remove(&g_loopNetif);
-        memset(&g_loopNetif, 0, sizeof(g_loopNetif));
+        XMemset(&g_loopNetif, 0, sizeof(g_loopNetif));
     }
     g_npcapCtxCount = 0;
     g_dhcpStarted = false;
-    memset(g_npcapCtxs, 0, sizeof(g_npcapCtxs));
-    memset(g_rxCount, 0, sizeof(g_rxCount));
-    memset(g_txCount, 0, sizeof(g_txCount));
+    XMemset(g_npcapCtxs, 0, sizeof(g_npcapCtxs));
+    XMemset(g_rxCount, 0, sizeof(g_rxCount));
+    XMemset(g_txCount, 0, sizeof(g_txCount));
     XDeviceNetworkLwip_setDefaultNetif(NULL);
     unload_npcap();
     LWIP_DBG("[平台清理] 完成\n");

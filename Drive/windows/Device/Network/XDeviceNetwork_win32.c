@@ -121,7 +121,7 @@ bool XDeviceNetwork_icmpEcho(const XHostAddress* address, uint16_t identifier,
             IcmpCloseHandle(icmpHandle);
             return false;
         }
-        memset(&options, 0, sizeof(options));
+        XMemset(&options, 0, sizeof(options));
         options.Ttl = 128;
         replyCount = IcmpSendEcho(icmpHandle,
                                    htonl(XHostAddress_toIPv4Address(address)),
@@ -150,12 +150,12 @@ bool XDeviceNetwork_icmpEcho(const XHostAddress* address, uint16_t identifier,
             IcmpCloseHandle(icmpHandle);
             return false;
         }
-        memset(&source, 0, sizeof(source));
-        memset(&destination, 0, sizeof(destination));
+        XMemset(&source, 0, sizeof(source));
+        XMemset(&destination, 0, sizeof(destination));
         source.sin6_family = AF_INET6;
         destination.sin6_family = AF_INET6;
         XHostAddress_toIPv6Address(address, (uint8_t*)&destination.sin6_addr);
-        memset(&options, 0, sizeof(options));
+        XMemset(&options, 0, sizeof(options));
         options.Ttl = 128;
         replyCount = Icmp6SendEcho2(icmpHandle, NULL, NULL, NULL,
                                     &source, &destination,
@@ -279,7 +279,7 @@ static bool iocp_assoc(HANDLE handle, XObject* key)
 static void addr2sa(const XHostAddress* addr, uint16_t port,
     struct sockaddr_storage* ss, int* ssLen)
 {
-    memset(ss, 0, sizeof(*ss));
+    XMemset(ss, 0, sizeof(*ss));
 
     if (XHostAddress_protocol(addr) == XHostAddress_IPv6Protocol) {
         struct sockaddr_in6* s6 = (struct sockaddr_in6*)ss;
@@ -305,7 +305,7 @@ static void sa2addr(const struct sockaddr_storage* ss, XHostAddress* addr, uint1
          * 还原成 IPv4（Qt QHostAddress 同样处理）。 */
         if (IN6_IS_ADDR_V4MAPPED(&s6->sin6_addr)) {
             uint32_t v4;
-            memcpy(&v4, &s6->sin6_addr.s6_addr[12], sizeof(v4));
+            XMemcpy(&v4, &s6->sin6_addr.s6_addr[12], sizeof(v4));
             XHostAddress_setAddressIPv4(addr, ntohl(v4));
         } else {
             XHostAddress_setAddressIPv6(addr, (const uint8_t*)&s6->sin6_addr);
@@ -336,15 +336,15 @@ static void xw32_mapV4Dest(SOCKET s, const XHostAddress* destAddr, uint16_t port
     addr2sa(destAddr, port, ss, ssLen);
     if (ss->ss_family == AF_INET && xw32_socketIsIpv6(s)) {
         struct sockaddr_in6 mapped;
-        memset(&mapped, 0, sizeof(mapped));
+        XMemset(&mapped, 0, sizeof(mapped));
         mapped.sin6_family = AF_INET6;
         mapped.sin6_port = htons(port);
         mapped.sin6_addr.s6_addr[10] = 0xFF;
         mapped.sin6_addr.s6_addr[11] = 0xFF;
-        memcpy(&mapped.sin6_addr.s6_addr[12],
+        XMemcpy(&mapped.sin6_addr.s6_addr[12],
                &((struct sockaddr_in*)ss)->sin_addr.s_addr, 4);
-        memset(ss, 0, sizeof(*ss));
-        memcpy(ss, &mapped, sizeof(mapped));
+        XMemset(ss, 0, sizeof(*ss));
+        XMemcpy(ss, &mapped, sizeof(mapped));
         *ssLen = (int)sizeof(mapped);
     }
 }
@@ -1158,7 +1158,7 @@ static bool w32_reapIocpCompletion(XDeviceNetworkContextWin32* p,
         if (p->namedPipe != INVALID_HANDLE_VALUE && ctx->completed && sameSocket
             && !aborted && bytes < submitted) {
             shortfall = submitted - bytes;
-            memcpy(shortBuf, slot->buffer + bytes, shortfall);
+            XMemcpy(shortBuf, slot->buffer + bytes, shortfall);
         }
 
         /* [管道 2026-11-21] 管道的 `ERROR_NO_DATA`(232) = 管道缓冲满
@@ -1194,7 +1194,7 @@ static bool w32_reapIocpCompletion(XDeviceNetworkContextWin32* p,
             /* 未写出部分回退到 stash（最高续发优先级，w32_pumpWrites 先取它）。
              * 管道串行写 ⇒ stash 此刻为空；若非空（异常）则退回写环尾部保序。 */
             if (p->writeStashLen == 0 && shortfall <= sizeof(p->writeStash)) {
-                memcpy(p->writeStash, shortBuf, shortfall);
+                XMemcpy(p->writeStash, shortBuf, shortfall);
                 p->writeStashLen = shortfall;
             } else if (p->writeRing) {
                 (void)XRingBuffer_write(p->writeRing, shortBuf, shortfall);
@@ -1347,7 +1347,7 @@ static void w32_postReadReady(XFd xfd, XDeviceNetworkContextWin32* p, size_t byt
         xw32_dropReadSlot(p);
         return;
     }
-    memset(&entry, 0, sizeof(entry));
+    XMemset(&entry, 0, sizeof(entry));
     entry.m_fd = xfd;
     entry.m_osFd = (int)p->socket;
     entry.m_bytes = (uint32_t)bytes;
@@ -1436,7 +1436,7 @@ static bool w32_armRead(XDeviceNetworkContext* priv)
     p->readNextSlot = (index + 1) % XNETWORK_READ_SLOT_COUNT;
 
 
-    memset(&slot->ctx, 0, sizeof(XEventContext_IOCP));
+    XMemset(&slot->ctx, 0, sizeof(XEventContext_IOCP));
     slot->ctx.base.type = XEventContextType_Type_Socket;
     slot->ctx.base.fd = priv->m_base.m_fd;
     slot->ctx.socket = XSocketDescriptor_fromIntptr(
@@ -1923,9 +1923,9 @@ static bool startAsyncWrite(XDeviceNetworkContext* priv, const void* data, int64
     if (!slot) return false;   /* 真的写不动：调用方把数据留在 ring buffer 等下一轮。 */
 
     index = (int)(slot - p->writeSlots);
-    memcpy(slot->buffer, data, (size_t)len);
+    XMemcpy(slot->buffer, data, (size_t)len);
 
-    memset(&slot->ctx, 0, sizeof(XEventContext_IOCP));
+    XMemset(&slot->ctx, 0, sizeof(XEventContext_IOCP));
     slot->ctx.base.type = XEventContextType_Type_Socket;
     slot->ctx.base.fd = priv->m_base.m_fd;
     slot->ctx.socket = XSocketDescriptor_fromIntptr(
@@ -2147,11 +2147,11 @@ bool XDeviceNetwork_socketConnect(XFd xfd, const XString* hostName,
 
     struct sockaddr_storage destAddr;
     int destLen;
-    memset(&destAddr, 0, sizeof(destAddr));
+    XMemset(&destAddr, 0, sizeof(destAddr));
     if (ai->ai_family == AF_INET6) {
         struct sockaddr_in6* s6 = (struct sockaddr_in6*)&destAddr;
         s6->sin6_family = AF_INET6; s6->sin6_port = htons(port);
-        memcpy(&s6->sin6_addr, &((struct sockaddr_in6*)ai->ai_addr)->sin6_addr, sizeof(struct in6_addr));
+        XMemcpy(&s6->sin6_addr, &((struct sockaddr_in6*)ai->ai_addr)->sin6_addr, sizeof(struct in6_addr));
         destLen = sizeof(struct sockaddr_in6);
     }
     else {
@@ -2166,7 +2166,7 @@ bool XDeviceNetwork_socketConnect(XFd xfd, const XString* hostName,
     p->pendingPeerPort = port;
 
     if (sockType == XDeviceNetwork_Tcp && g_ConnectEx) {
-        memset(&p->connectContext, 0, sizeof(XEventContext_IOCP));
+        XMemset(&p->connectContext, 0, sizeof(XEventContext_IOCP));
         p->connectContext.base.type = XEventContextType_Type_Socket;
         p->connectContext.base.fd = priv->m_base.m_fd;
         p->connectContext.socket = XSocketDescriptor_fromIntptr(p->socket);
@@ -2436,7 +2436,7 @@ static int64_t w32_pipeDirectFetch(XDeviceNetworkContextWin32* p, char* dest,
 
     n = (int64_t)got;
     if (n > len) n = len;
-    memcpy(dest, slot->buffer, (size_t)n);
+    XMemcpy(dest, slot->buffer, (size_t)n);
     /* 这一批已交付 ⇒ 完成包到达时不得再投递（`directDone`）。
      * 同时把展示槽的字节数清零：上层 `bytesAvailable()` 走的是
      * `ReadFinishedBytes` 属性，若不清零就会报「有 N 字节可读」而
@@ -2525,7 +2525,7 @@ static void w32_pumpWrites(XDeviceNetworkContext* priv, void* ringBuffer, bool i
             got = XRingBuffer_read(rb, temp, chunk);
             if (got == 0) return;
             if (!startAsyncWrite(priv, temp, (int64_t)got, NULL, 0, isUdp)) {
-                memcpy(p->writeStash, temp, got);
+                XMemcpy(p->writeStash, temp, got);
                 p->writeStashLen = got;
                 return;
             }
@@ -2548,7 +2548,7 @@ static void w32_pumpWrites(XDeviceNetworkContext* priv, void* ringBuffer, bool i
         got = XRingBuffer_read(rb, temp, chunk);
         if (got == 0) break;
         if (!startAsyncWrite(priv, temp, (int64_t)got, NULL, 0, isUdp)) {
-            memcpy(p->writeStash, temp, got);
+            XMemcpy(p->writeStash, temp, got);
             p->writeStashLen = got;
             break;
         }
@@ -2927,7 +2927,7 @@ bool XDeviceNetwork_serverAccept(XFd xfd)
     p->acceptSocket = acceptSock;
     p->acceptReady = false;   /* 只有本笔 AcceptEx 的完成包才能把它置真 */
 
-    memset(&p->acceptContext, 0, sizeof(XEventContext_IOCP));
+    XMemset(&p->acceptContext, 0, sizeof(XEventContext_IOCP));
     p->acceptContext.base.type = XEventContextType_Type_Socket;
     p->acceptContext.base.fd = priv->m_base.m_fd;
     p->acceptContext.socket = XSocketDescriptor_fromIntptr(p->socket);
@@ -3388,11 +3388,11 @@ static bool netIfRunNetsh(const char* argumentsUtf8)
                L"netsh.exe %s", args);
     commandLine[sizeof(commandLine) / sizeof(commandLine[0]) - 1] = L'\0';
     XFree_System(args);
-    memset(&startup, 0, sizeof(startup));
+    XMemset(&startup, 0, sizeof(startup));
     startup.cb = sizeof(startup);
     startup.dwFlags = STARTF_USESHOWWINDOW;
     startup.wShowWindow = SW_HIDE;
-    memset(&process, 0, sizeof(process));
+    XMemset(&process, 0, sizeof(process));
     if (!CreateProcessW(NULL, commandLine, NULL, NULL, FALSE,
                         CREATE_NO_WINDOW, NULL, NULL, &startup, &process))
         return false;
@@ -3461,7 +3461,7 @@ bool XDeviceNetwork_queryInterfaceConfig(uint32_t ifIndex,
     bool haveV4Gw = false;
     bool haveV6Gw = false;
     if (!outConfig) return false;
-    memset(outConfig, 0, sizeof(*outConfig));
+    XMemset(outConfig, 0, sizeof(*outConfig));
     XHostAddress_init(&outConfig->ipv4Address);
     XHostAddress_init(&outConfig->ipv4Netmask);
     XHostAddress_init(&outConfig->ipv4Gateway);
@@ -3585,7 +3585,7 @@ void XDeviceNetwork_freeInterfaceConfig(XDeviceNetworkInterfaceConfig* config)
     XClassDeinit(&config->dnsSecondary);
     XClassDeinit(&config->dnsV6Primary);
     XClassDeinit(&config->dnsV6Secondary);
-    memset(config, 0, sizeof(*config));
+    XMemset(config, 0, sizeof(*config));
 }
 
 bool XDeviceNetwork_setInterfaceDhcp(uint32_t ifIndex)
@@ -3695,7 +3695,7 @@ bool XDeviceNetwork_multicastGroup(XDeviceNetworkSocketHandle sock, bool join,
 
     if (XHostAddress_protocol(groupAddress) == XHostAddress_IPv6Protocol) {
         struct ipv6_mreq mreq;
-        memset(&mreq, 0, sizeof(mreq));
+        XMemset(&mreq, 0, sizeof(mreq));
         XHostAddress_toIPv6Address(groupAddress, &mreq.ipv6mr_multiaddr);
         mreq.ipv6mr_interface = ifIndex;
         int opt = join ? IPV6_JOIN_GROUP : IPV6_LEAVE_GROUP;
@@ -3704,7 +3704,7 @@ bool XDeviceNetwork_multicastGroup(XDeviceNetworkSocketHandle sock, bool join,
     }
     else {
         struct ip_mreq mreq;
-        memset(&mreq, 0, sizeof(mreq));
+        XMemset(&mreq, 0, sizeof(mreq));
         mreq.imr_multiaddr.s_addr = htonl(XHostAddress_toIPv4Address(groupAddress));
         mreq.imr_interface.s_addr = htonl(ifIndex);
         int opt = join ? IP_ADD_MEMBERSHIP : IP_DROP_MEMBERSHIP;
@@ -3979,7 +3979,7 @@ int XDeviceNetwork_gssapiAuth(const XString* serviceName,
         ctx = (WinGssapiContext*)XMalloc_System(sizeof(WinGssapiContext));
         if (!ctx) return -1;
 
-        memset(ctx, 0, sizeof(WinGssapiContext));
+        XMemset(ctx, 0, sizeof(WinGssapiContext));
         SecInvalidateHandle(&ctx->credHandle);
         SecInvalidateHandle(&ctx->ctxtHandle);
 
@@ -4053,7 +4053,7 @@ int XDeviceNetwork_gssapiAuth(const XString* serviceName,
         /* 认证完成 */
         if (outBuf.cbBuffer > 0) {
             XByteArray_resize_base(outputToken, outBuf.cbBuffer);
-            memcpy(XByteArray_data(outputToken), outTokenBuf, outBuf.cbBuffer);
+            XMemcpy(XByteArray_data(outputToken), outTokenBuf, outBuf.cbBuffer);
         }
         /* ISC wrote the context handle into ctxtHandle even on SEC_E_OK;
          * mark it so the cleanup below frees the SSPI context (per the
@@ -4066,7 +4066,7 @@ int XDeviceNetwork_gssapiAuth(const XString* serviceName,
         /* 需要继续 */
         if (outBuf.cbBuffer > 0) {
             XByteArray_resize_base(outputToken, outBuf.cbBuffer);
-            memcpy(XByteArray_data(outputToken), outTokenBuf, outBuf.cbBuffer);
+            XMemcpy(XByteArray_data(outputToken), outTokenBuf, outBuf.cbBuffer);
         }
         ctx->hasCtxt = true;
         return 1;

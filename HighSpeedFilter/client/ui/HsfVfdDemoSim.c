@@ -420,7 +420,7 @@ HsfVfdDemoSim* hsfVfdSimCreate(void)
     sim = (HsfVfdDemoSim*)XMemory_malloc(sizeof(HsfVfdDemoSim),
                                          XCLASS_DEFAULT_MEMORY_TYPE);
     if (!sim) return NULL;
-    memset(sim, 0, sizeof(*sim));
+    XMemset(sim, 0, sizeof(*sim));
     /* 演示开场即恒速运行（截图/首屏即满数据；后续按剧本循环）。
      * XHSF_VFD_IDLE=1：恒停机态（验证「启动」字样/点动使能等停止态 UI）。 */
     if (XSystem_environment("XHSF_VFD_IDLE")) {
@@ -438,7 +438,7 @@ HsfVfdDemoSim* hsfVfdSimCreate(void)
     sim->m_link = (HsfVfdSimLink*)XMemory_malloc(sizeof(HsfVfdSimLink),
                                                  XCLASS_DEFAULT_MEMORY_TYPE);
     if (!sim->m_group || !sim->m_link) goto fail;
-    memset(sim->m_link, 0, sizeof(HsfVfdSimLink));
+    XMemset(sim->m_link, 0, sizeof(HsfVfdSimLink));
     XIoLink_init(&sim->m_link->m_base);
     XClassGetVtable(sim->m_link) = HsfVfdSimLink_class_init();
     sim->m_link->m_sim = sim;

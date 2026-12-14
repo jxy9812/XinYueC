@@ -54,7 +54,7 @@
 static XFd xcs_test_open_file(const XString* path, int mode, int* error)
 {
     XDeviceOpenOptions options;
-    memset(&options, 0, sizeof(options));
+    XMemset(&options, 0, sizeof(options));
     options.m_openMode = mode;
     options.m_target = path;
     return XDevice_open(XDeviceType_File, &options, error);
@@ -304,7 +304,7 @@ static int64_t XConsoleShellTest_read(void* userData, void* data, size_t size)
     count = transport->inputLength - transport->inputPosition;
     if (count > size) count = size;
     if (count > 3) count = 3;
-    memcpy(data, transport->input + transport->inputPosition, count);
+    XMemcpy(data, transport->input + transport->inputPosition, count);
     transport->inputPosition += count;
     return (int64_t)count;
 }
@@ -314,7 +314,7 @@ static int64_t XConsoleShellTest_write(void* userData, const void* data, size_t 
     XConsoleShellTestTransport* transport = (XConsoleShellTestTransport*)userData;
     size_t count = size > 3 ? 3 : size;
     if (!transport || count > sizeof(transport->output) - transport->length - 1) return -1;
-    memcpy(transport->output + transport->length, data, count);
+    XMemcpy(transport->output + transport->length, data, count);
     transport->length += count;
     transport->output[transport->length] = '\0';
     return (int64_t)count;
@@ -358,7 +358,7 @@ static void XConsoleShellTest_log(void* userData, const XConsoleShellSession* se
     (void)session;
     if (!transport || !data) return;
     count = size < sizeof(transport->lastLog) - 1u ? size : sizeof(transport->lastLog) - 1u;
-    memcpy(transport->lastLog, data, count);
+    XMemcpy(transport->lastLog, data, count);
     transport->lastLog[count] = '\0';
     ++transport->logCount;
 }
@@ -1426,8 +1426,8 @@ static bool XConsoleShellTest_runVimAdvanced(void)
     {
         XTuiVim copy;
         XTuiVim moved;
-        memset(&copy, 0, sizeof(copy));
-        memset(&moved, 0, sizeof(moved));
+        XMemset(&copy, 0, sizeof(copy));
+        XMemset(&moved, 0, sizeof(moved));
         XClassCopy((XClass*)&copy, (const XClass*)vim);
         XCS_TEST_CHECK(copy.m_lines &&
                        strcmp(XTuiVim_line(&copy, 0), XTuiVim_line(vim, 0)) == 0,
@@ -1534,7 +1534,7 @@ static bool XConsoleShellTest_runFileCommands(
     if (!source || !copy || !moved || !link || !linkTarget || !nested) goto cleanup;
 #if XCONSOLE_SHELL_FS_LS_ON
     /* 160 字节名称可覆盖 192 字节旧缓冲区，同时仍符合常见后端路径上限。 */
-    memset(longNameText, 'l', sizeof(longNameText) - 1u);
+    XMemset(longNameText, 'l', sizeof(longNameText) - 1u);
     longNameText[sizeof(longNameText) - 1u] = '\0';
     longName = XString_create_utf8(longNameText);
     longPath = XString_create_fmt_utf8("%s/%s", XString_toUtf8(root), longNameText);
@@ -1971,8 +1971,8 @@ static bool XConsoleShellTest_runCrlfLoginFlow(void)
         "123456\r\n";
     bool ok = false;
 
-    memset(&crlfTransport, 0, sizeof(crlfTransport));
-    memset(&crlfIo, 0, sizeof(crlfIo));
+    XMemset(&crlfTransport, 0, sizeof(crlfTransport));
+    XMemset(&crlfIo, 0, sizeof(crlfIo));
     crlfIo.read = XConsoleShellTest_read;
     crlfIo.write = XConsoleShellTest_write;
     crlfIo.flush = XConsoleShellTest_flush;
@@ -2042,7 +2042,7 @@ static bool XConsoleShellTest_runCompletion(XConsoleShell* shell,
                                   "xcs_complete_dir_a/") < 0)
         return false;
     /* 1. 命令名唯一补全：ec<Tab> -> echo，随后 hello 作为参数执行 */
-    memset(transport->output, 0, sizeof(transport->output));
+    XMemset(transport->output, 0, sizeof(transport->output));
     transport->length = 0;
     if (XConsoleShell_feedData(shell, "ec\t hello\n", 10) != XConsoleResult_Ok)
         return false;
@@ -2054,7 +2054,7 @@ static bool XConsoleShellTest_runCompletion(XConsoleShell* shell,
         return false;
     }
     /* 2. 歧义命令列出候选：vi<Tab> 应同时列出 vi 与 vim */
-    memset(transport->output, 0, sizeof(transport->output));
+    XMemset(transport->output, 0, sizeof(transport->output));
     transport->length = 0;
     if (XConsoleShell_feedData(shell, "vi\t", 3) != XConsoleResult_Ok)
         return false;
@@ -2071,7 +2071,7 @@ static bool XConsoleShellTest_runCompletion(XConsoleShell* shell,
         return false;
     }
     /* 候选列出后行缓冲仍保留原词，用 Ctrl-C 清空后再测路径补全。 */
-    memset(transport->output, 0, sizeof(transport->output));
+    XMemset(transport->output, 0, sizeof(transport->output));
     transport->length = 0;
     {
         XConsoleResult r = XConsoleShell_feedData(shell, "\x03", 1);
@@ -2105,7 +2105,7 @@ static bool XConsoleShellTest_runCompletion(XConsoleShell* shell,
         XClassDelete(testPath);
         if (!ok) return false;
     }
-    memset(transport->output, 0, sizeof(transport->output));
+    XMemset(transport->output, 0, sizeof(transport->output));
     transport->length = 0;
     {
         char command[XCS_TEST_PATH_MAX];
@@ -2176,7 +2176,7 @@ static bool XConsoleShellTest_runCompletion(XConsoleShell* shell,
             char command[XCS_TEST_PATH_MAX];
             int written = XSnprintf(command, sizeof(command), "cd %s/xcs_complete_d\t",
                                     tmpRoot);
-            memset(transport->output, 0, sizeof(transport->output));
+            XMemset(transport->output, 0, sizeof(transport->output));
             transport->length = 0;
             if (written < 0 || (size_t)written >= sizeof(command) ||
                 XConsoleShell_feedData(shell, command, (size_t)written) != XConsoleResult_Ok)
@@ -2191,7 +2191,7 @@ static bool XConsoleShellTest_runCompletion(XConsoleShell* shell,
             }
         }
         if (ok) {
-            memset(transport->output, 0, sizeof(transport->output));
+            XMemset(transport->output, 0, sizeof(transport->output));
             transport->length = 0;
             if (XConsoleShell_feedData(shell, "\x03", 1) != XConsoleResult_Ok &&
                 XConsoleShell_feedData(shell, "\x03", 1) != XConsoleResult_Cancelled)
@@ -2201,7 +2201,7 @@ static bool XConsoleShellTest_runCompletion(XConsoleShell* shell,
             char command[XCS_TEST_PATH_MAX];
             int written = XSnprintf(command, sizeof(command), "cd %s/xcs_complete_dir_a\t",
                                     tmpRoot);
-            memset(transport->output, 0, sizeof(transport->output));
+            XMemset(transport->output, 0, sizeof(transport->output));
             transport->length = 0;
             if (written < 0 || (size_t)written >= sizeof(command) ||
                 XConsoleShell_feedData(shell, command, (size_t)written) != XConsoleResult_Ok)
@@ -2215,7 +2215,7 @@ static bool XConsoleShellTest_runCompletion(XConsoleShell* shell,
             }
         }
         if (ok) {
-            memset(transport->output, 0, sizeof(transport->output));
+            XMemset(transport->output, 0, sizeof(transport->output));
             transport->length = 0;
             if (XConsoleShell_feedData(shell, "\x03", 1) != XConsoleResult_Ok &&
                 XConsoleShell_feedData(shell, "\x03", 1) != XConsoleResult_Cancelled)
@@ -2256,7 +2256,7 @@ static bool XConsoleShellTest_runCompletion(XConsoleShell* shell,
             XClassDelete(spaced);
             return false;
         }
-        memset(transport->output, 0, sizeof(transport->output));
+        XMemset(transport->output, 0, sizeof(transport->output));
         transport->length = 0;
         {
             char command[XCS_TEST_PATH_MAX];
@@ -2310,7 +2310,7 @@ static bool XConsoleShellTest_runCompletion(XConsoleShell* shell,
             XClassDelete(spaced);
             return false;
         }
-        memset(transport->output, 0, sizeof(transport->output));
+        XMemset(transport->output, 0, sizeof(transport->output));
         transport->length = 0;
         {
             char command[XCS_TEST_PATH_MAX];
@@ -2357,7 +2357,7 @@ static bool XConsoleShellTest_runCompletion(XConsoleShell* shell,
         subDir = XString_create_utf8(subDirText);
         if (!subDir) return false;
         XDeviceFile_mkdir(subDir, false);
-        memset(transport->output, 0, sizeof(transport->output));
+        XMemset(transport->output, 0, sizeof(transport->output));
         transport->length = 0;
         r6 = XConsoleShell_feedData(shell, command, (size_t)written);
         if (r6 != XConsoleResult_Ok) ok = false;
@@ -2369,7 +2369,7 @@ static bool XConsoleShellTest_runCompletion(XConsoleShell* shell,
             ok = false;
         }
         if (ok) {
-            memset(transport->output, 0, sizeof(transport->output));
+            XMemset(transport->output, 0, sizeof(transport->output));
             transport->length = 0;
             {
                 XConsoleResult rc = XConsoleShell_feedData(shell, "\x03", 1);
@@ -2383,7 +2383,7 @@ static bool XConsoleShellTest_runCompletion(XConsoleShell* shell,
     }
     /* 6b. 选项补全：fs cat --off<Tab> 唯一补全为 --offset */
     {
-        memset(transport->output, 0, sizeof(transport->output));
+        XMemset(transport->output, 0, sizeof(transport->output));
         transport->length = 0;
         if (XConsoleShell_feedData(shell, "fs cat --off	", 13) != XConsoleResult_Ok)
             return false;
@@ -2394,7 +2394,7 @@ static bool XConsoleShellTest_runCompletion(XConsoleShell* shell,
             XPrintf("option completion missing: [%s]\n", transport->output);
             return false;
         }
-        memset(transport->output, 0, sizeof(transport->output));
+        XMemset(transport->output, 0, sizeof(transport->output));
         transport->length = 0;
         {
             XConsoleResult rc = XConsoleShell_feedData(shell, "\x03", 1);
@@ -2407,7 +2407,7 @@ static bool XConsoleShellTest_runCompletion(XConsoleShell* shell,
     }
     /* 6c. 组合短选项补全：fs cat -n<Tab> 展开并唯一补全为 -n */
     {
-        memset(transport->output, 0, sizeof(transport->output));
+        XMemset(transport->output, 0, sizeof(transport->output));
         transport->length = 0;
         if (XConsoleShell_feedData(shell, "fs cat -n	", 10) != XConsoleResult_Ok)
             return false;
@@ -2418,7 +2418,7 @@ static bool XConsoleShellTest_runCompletion(XConsoleShell* shell,
             XPrintf("short option completion missing: [%s]\n", transport->output);
             return false;
         }
-        memset(transport->output, 0, sizeof(transport->output));
+        XMemset(transport->output, 0, sizeof(transport->output));
         transport->length = 0;
         {
             XConsoleResult rc = XConsoleShell_feedData(shell, "\x03", 1);
@@ -2452,7 +2452,7 @@ static bool XConsoleShellTest_runCompletion(XConsoleShell* shell,
             XClassDelete(script);
             return false;
         }
-        memset(transport->output, 0, sizeof(transport->output));
+        XMemset(transport->output, 0, sizeof(transport->output));
         transport->length = 0;
         {
             /* 相对路径补全依赖当前目录：先切到测试临时根目录。 */
@@ -2472,7 +2472,7 @@ static bool XConsoleShellTest_runCompletion(XConsoleShell* shell,
             return false;
         }
 #endif
-        memset(transport->output, 0, sizeof(transport->output));
+        XMemset(transport->output, 0, sizeof(transport->output));
         transport->length = 0;
         if (XConsoleShell_feedData(shell, "./xcs_complete_sc\t", 18) != XConsoleResult_Ok) {
             XDeviceFile_removePermanent(script);
@@ -2495,7 +2495,7 @@ static bool XConsoleShellTest_runCompletion(XConsoleShell* shell,
         XDeviceFile_removePermanent(script);
         XClassDelete(script);
         /* 清空上一轮补全留下的活动行，避免影响引号补全用例。 */
-        memset(transport->output, 0, sizeof(transport->output));
+        XMemset(transport->output, 0, sizeof(transport->output));
         transport->length = 0;
         {
             XConsoleResult r = XConsoleShell_feedData(shell, "\x03", 1);
@@ -2529,7 +2529,7 @@ static bool XConsoleShellTest_runCompletion(XConsoleShell* shell,
             XClassDelete(q);
             return false;
         }
-        memset(transport->output, 0, sizeof(transport->output));
+        XMemset(transport->output, 0, sizeof(transport->output));
         transport->length = 0;
         {
             char command[XCS_TEST_PATH_MAX];
@@ -2587,11 +2587,11 @@ bool XConsoleShellTest_runAll(void)
 #endif
     XCS_TEST_CHECK(XConsoleShellTest_tmpRootText(tmpRootText, sizeof(tmpRootText)) >= 0,
                    "resolve test temp root");
-    memset(&transport, 0, sizeof(transport));
+    XMemset(&transport, 0, sizeof(transport));
     transport.inputEchoEnabled = true;
     transport.terminalColumns = 80;
     transport.terminalRows = 24;
-    memset(&io, 0, sizeof(io));
+    XMemset(&io, 0, sizeof(io));
     io.read = XConsoleShellTest_read;
     io.write = XConsoleShellTest_write;
     io.flush = XConsoleShellTest_flush;
@@ -2964,7 +2964,7 @@ bool XConsoleShellTest_runAll(void)
         XConsoleShellTestTransport secondaryTransport;
         XConsoleShellIo secondaryIo = io;
         XConsoleShellSession* secondary;
-        memset(&secondaryTransport, 0, sizeof(secondaryTransport));
+        XMemset(&secondaryTransport, 0, sizeof(secondaryTransport));
         secondaryIo.userData = &secondaryTransport;
         secondary = XConsoleShell_openSession(shell, &secondaryIo);
         XCS_TEST_CHECK(secondary != NULL && XConsoleShell_sessionCount(shell) == 2,
@@ -3071,7 +3071,7 @@ bool XConsoleShellTest_runAll(void)
             255, 253, 1, 'e', 'c', 'h', 'o', ' ', 't', 'e', 'l', 'n', 'e', 't',
             255, 255, '\r', '\n'
         };
-        memset(&telnetTransport, 0, sizeof(telnetTransport));
+        XMemset(&telnetTransport, 0, sizeof(telnetTransport));
         telnetTransportIo.userData = &telnetTransport;
         XConsoleShellTelnetAdapter_init(&adapter, &telnetTransportIo);
         XCS_TEST_CHECK(XConsoleShellTelnetAdapter_makeIo(&adapter, &telnetIo),
@@ -3120,7 +3120,7 @@ bool XConsoleShellTest_runAll(void)
         XSerialPort port;
         XConsoleShellXSerialPortAdapter adapter;
         XConsoleShellIo adapterIo;
-        memset(&port, 0, sizeof(port));
+        XMemset(&port, 0, sizeof(port));
         XConsoleShellXSerialPortAdapter_init(&adapter, &port);
         XCS_TEST_CHECK(XConsoleShellXSerialPortAdapter_makeIo(&adapter, &adapterIo) &&
                            adapterIo.userData == &adapter.ioDevice,
@@ -3132,7 +3132,7 @@ bool XConsoleShellTest_runAll(void)
         XTcpSocket socket;
         XConsoleShellXTcpSocketAdapter adapter;
         XConsoleShellIo adapterIo;
-        memset(&socket, 0, sizeof(socket));
+        XMemset(&socket, 0, sizeof(socket));
         XConsoleShellXTcpSocketAdapter_init(&adapter, &socket);
         XCS_TEST_CHECK(XConsoleShellXTcpSocketAdapter_makeIo(&adapter, &adapterIo) &&
                            adapterIo.userData == &adapter.ioDevice,
@@ -3240,7 +3240,7 @@ bool XConsoleShellTest_runAll(void)
         XCS_TEST_CHECK(strstr(transport.output, "byte"),
                        "feed data executes command after failure");
     }
-    memcpy(transport.input, "echo pump\n", sizeof("echo pump\n") - 1u);
+    XMemcpy(transport.input, "echo pump\n", sizeof("echo pump\n") - 1u);
     transport.inputLength = sizeof("echo pump\n") - 1u;
     transport.inputPosition = 0;
     transport.length = 0;
@@ -3257,8 +3257,8 @@ bool XConsoleShellTest_runAll(void)
     {
         char oversized[XCONSOLE_SHELL_LINE_BUFFER_SIZE];
         const char suffix[] = "\necho after-overflow\n";
-        memset(oversized, 'x', sizeof(oversized));
-        memcpy(oversized, "echo ", 5);
+        XMemset(oversized, 'x', sizeof(oversized));
+        XMemcpy(oversized, "echo ", 5);
         XCS_TEST_CHECK(XConsoleShell_feedData(shell, oversized, sizeof(oversized)) ==
                            XConsoleResult_ResourceLimit,
                        "oversized line enters discard state");
@@ -3451,7 +3451,7 @@ bool XConsoleShellTest_runAll(void)
         const char asyncInput[] = "echo event-input\n";
         transport.inputPosition = 0;
         transport.inputLength = sizeof(asyncInput) - 1u;
-        memcpy(transport.input, asyncInput, transport.inputLength);
+        XMemcpy(transport.input, asyncInput, transport.inputLength);
         transport.length = 0;
         transport.output[0] = '\0';
         XCS_TEST_CHECK(XConsoleShell_startAsync(shell) &&

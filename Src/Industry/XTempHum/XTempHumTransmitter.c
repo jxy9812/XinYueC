@@ -231,7 +231,7 @@ void XTempHumTransmitter_init(XTempHumTransmitter* obj)
 {
     int ch;
     if (!obj) return;
-    memset(obj, 0, sizeof(XTempHumTransmitter));
+    XMemset(obj, 0, sizeof(XTempHumTransmitter));
     XObject_init((XObject*)obj);
     XClassSetVtable(obj, XTempHumTransmitter);
     obj->m_group = NULL;

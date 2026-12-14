@@ -87,7 +87,13 @@ static XMdiArea* xmarMakeArea(int w, int h)
     return area;
 }
 
-/** @brief 加一个子窗并给定几何（用普通控件入口 ⇒ 区域建外壳并接管）。 */
+/** @brief 加一个子窗并给定几何（用普通控件入口 ⇒ 区域建外壳并接管）。
+ * @note  必须 `XWidget_show` 子窗外壳：对标 Qt 惯例
+ *        `addSubWindow(widget)->show()`（tst_qmdiarea.cpp:322 同款）——
+ *        addSubWindow 只摆位不 show 不激活（qmdiarea.cpp:1944-1977），
+ *        而图标排布的收集条件含 isVisible()（qmdiarea.cpp:904 的
+ *        `!child->isVisible() ⇒ continue`），外壳不 show 则全部被判
+ *        不可见、图标行恒空。 */
 static XMdiSubWindow* xmarAddSub(XMdiArea* area, int x, int y, int w, int h)
 {
     XMdiSubWindow* sw;
@@ -98,6 +104,7 @@ static XMdiSubWindow* xmarAddSub(XMdiArea* area, int x, int y, int w, int h)
     sw = XMdiArea_addSubWindow(area, content);
     if (!sw) return NULL;
     XWidget_setGeometry((XWidget*)sw, x, y, w, h);
+    XWidget_show((XWidget*)sw);
     return sw;
 }
 

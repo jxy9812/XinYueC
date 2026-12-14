@@ -4,6 +4,7 @@
  */
 
 #include "XTuiTextEdit.h"
+#include "XMemory.h"
 
 #if XTUI_ON && XTUI_WIDGET_ON
 #include <string.h>
@@ -61,10 +62,10 @@ static bool VXTuiTextEdit_render(XTuiWidget* base, XTuiScreen* screen)
     while (x < r.x + r.width && pos < edit->m_length) {
         size_t clen = utf8CharLen((unsigned char)edit->m_text[pos]);
         char buf[XTUI_CELL_UTF8_MAX + 1];
-        memset(buf, 0, sizeof(buf));
+        XMemset(buf, 0, sizeof(buf));
         if (clen > XTUI_CELL_UTF8_MAX)
             clen = 1;
-        memcpy(buf, edit->m_text + pos, clen);
+        XMemcpy(buf, edit->m_text + pos, clen);
 
         int attrs = (int)XTuiAttribute_None;
         if (((XTuiWidget*)edit)->m_focused && (int)pos == edit->m_cursor)
@@ -144,7 +145,7 @@ static bool copyText(XTuiTextEdit* dest, const XTuiTextEdit* src)
         dest->m_text = text;
         dest->m_capacity = src->m_length + 1;
     }
-    memcpy(dest->m_text, src->m_text, src->m_length + 1);
+    XMemcpy(dest->m_text, src->m_text, src->m_length + 1);
     dest->m_length = src->m_length;
     dest->m_cursor = src->m_cursor;
     dest->m_password = src->m_password;
@@ -206,7 +207,7 @@ void XTuiTextEdit_init(XTuiTextEdit* edit)
 {
     if (!edit)
         return;
-    memset(((XClass*)edit) + 1, 0, sizeof(XTuiTextEdit) - sizeof(XClass));
+    XMemset(((XClass*)edit) + 1, 0, sizeof(XTuiTextEdit) - sizeof(XClass));
     XTuiWidget_init((XTuiWidget*)edit);
     XClassGetVtable(edit) = XTuiTextEdit_class_init();
     edit->m_capacity = 32;
@@ -245,7 +246,7 @@ void XTuiTextEdit_setText(XTuiTextEdit* edit, const char* text)
         edit->m_text = copy;
         edit->m_capacity = len + 1;
     }
-    memcpy(edit->m_text, text, len + 1);
+    XMemcpy(edit->m_text, text, len + 1);
     edit->m_length = len;
     edit->m_cursor = (int)len;
 }
@@ -300,7 +301,7 @@ bool XTuiTextEdit_insertUtf8(XTuiTextEdit* edit, const char* utf8, int length)
         if (!text)
             return false;
         if (edit->m_text && edit->m_length)
-            memcpy(text, edit->m_text, edit->m_length);
+            XMemcpy(text, edit->m_text, edit->m_length);
         if (edit->m_text)
             XFree_System(edit->m_text);
         edit->m_text = text;
@@ -308,10 +309,10 @@ bool XTuiTextEdit_insertUtf8(XTuiTextEdit* edit, const char* utf8, int length)
     }
     if (!edit->m_text)
         return false;
-    memmove(edit->m_text + edit->m_cursor + length,
+    XMemmove(edit->m_text + edit->m_cursor + length,
             edit->m_text + edit->m_cursor,
             edit->m_length - (size_t)edit->m_cursor + 1);
-    memcpy(edit->m_text + edit->m_cursor, utf8, (size_t)length);
+    XMemcpy(edit->m_text + edit->m_cursor, utf8, (size_t)length);
     edit->m_length += (size_t)length;
     edit->m_cursor += length;
     return true;
@@ -323,7 +324,7 @@ bool XTuiTextEdit_backspace(XTuiTextEdit* edit)
         return false;
     size_t start = prevChar(edit->m_text, (size_t)edit->m_cursor);
     size_t clen = (size_t)edit->m_cursor - start;
-    memmove(edit->m_text + start, edit->m_text + edit->m_cursor,
+    XMemmove(edit->m_text + start, edit->m_text + edit->m_cursor,
             edit->m_length - (size_t)edit->m_cursor + 1);
     edit->m_length -= clen;
     edit->m_cursor = (int)start;
@@ -336,7 +337,7 @@ bool XTuiTextEdit_deleteChar(XTuiTextEdit* edit)
         return false;
     size_t start = nextChar(edit->m_text, edit->m_length, (size_t)edit->m_cursor);
     size_t clen = start - (size_t)edit->m_cursor;
-    memmove(edit->m_text + edit->m_cursor, edit->m_text + start,
+    XMemmove(edit->m_text + edit->m_cursor, edit->m_text + start,
             edit->m_length - start + 1);
     edit->m_length -= clen;
     return true;

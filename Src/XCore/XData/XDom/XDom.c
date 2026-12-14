@@ -295,7 +295,7 @@ static XDomNodePrivate* XDom_nodeNewInContext(XDomContext* context,
         if (ownContext) XFree_System(context);
         return NULL;
     }
-    memset(node, 0, sizeof(*node));
+    XMemset(node, 0, sizeof(*node));
     /* 新节点先由调用者持有一个引用；挂接到树或包装成句柄时再增加引用。 */
     node->m_refs = 1;
     node->m_context = context;
@@ -484,7 +484,7 @@ static XDomNodePrivate* XDom_collectionNew(int kind)
 {
     XDomNodePrivate* collection = (XDomNodePrivate*)XMalloc_System(sizeof(*collection));
     if (!collection) return NULL;
-    memset(collection, 0, sizeof(*collection));
+    XMemset(collection, 0, sizeof(*collection));
     collection->m_refs = 1;
     collection->m_collectionKind = kind;
     return collection;
@@ -938,7 +938,7 @@ XVtable* XDomImplementation_class_init(void)
     void Type##_init(Type* self) \
     { \
         if (!self) return; \
-        memset(self, 0, sizeof(*self)); \
+        XMemset(self, 0, sizeof(*self)); \
         XClass_init(&self->m_class); \
         XClassSetVtable(self, Type); \
     } \
@@ -987,7 +987,7 @@ XDOM_DEFINE_LIFECYCLE(XDomNotation)
 void XDomImplementation_init(XDomImplementation* self)
 {
     if (!self) return;
-    memset(self, 0, sizeof(*self));
+    XMemset(self, 0, sizeof(*self));
     XClass_init(&self->m_class);
     XClassSetVtable(self, XDomImplementation);
     self->m_isNull = true;
@@ -1024,7 +1024,7 @@ XDomImplementation* XDomImplementation_create_move(XDomImplementation* other)
 void XDomDocument_init(XDomDocument* self)
 {
     if (!self) return;
-    memset(self, 0, sizeof(*self));
+    XMemset(self, 0, sizeof(*self));
     XClass_init(&self->m_class);
     XClassSetVtable(self, XDomDocument);
 }

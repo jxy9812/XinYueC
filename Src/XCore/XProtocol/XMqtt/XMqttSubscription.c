@@ -37,7 +37,7 @@ XMqttSubscription* XMqttSubscription_create_ex(XMemoryType memory, const XMqttTo
 void XMqttSubscription_init(XMqttSubscription* sub, const XMqttTopicFilter* topic, uint8_t qos)
 {
     if (!sub) return;
-    memset(sub, 0, sizeof(XMqttSubscription));
+    XMemset(sub, 0, sizeof(XMqttSubscription));
     XObject_init((XObject*)sub);
     XClassGetVtable(sub) = XMqttSubscription_class_init();
 

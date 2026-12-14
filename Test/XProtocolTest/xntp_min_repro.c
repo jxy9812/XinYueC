@@ -87,7 +87,7 @@ static int repro_stage_dns(void)
                 if (s) {
                     const char* u = XString_toUtf8(s);
                     if (u && strlen(u) < sizeof(buf))
-                        memcpy(buf, u, strlen(u));
+                        XMemcpy(buf, u, strlen(u));
                     XClassDelete(s);
                 }
                 REPRO_LOG("[1-DNS] 地址[%zu] = %s (protocol=%d)", i,
@@ -117,14 +117,14 @@ static int repro_stage_raw(void)
     int ok = 0;
 
     REPRO_LOG("[2-RAW] 裸 POSIX 对照组开始（同进程，证明 UDP 123 出网畅通）");
-    memset(&hints, 0, sizeof(hints));
+    XMemset(&hints, 0, sizeof(hints));
     hints.ai_family = AF_INET;
     hints.ai_socktype = SOCK_DGRAM;
     if (getaddrinfo(REPRO_SERVER, NULL, &hints, &result) != 0 || !result) {
         REPRO_LOG("[2-RAW] getaddrinfo 失败");
         return 0;
     }
-    memset(&dest, 0, sizeof(dest));
+    XMemset(&dest, 0, sizeof(dest));
     dest.sin_family = AF_INET;
     dest.sin_port = htons(REPRO_PORT);
     dest.sin_addr = ((struct sockaddr_in*)result->ai_addr)->sin_addr;
@@ -141,7 +141,7 @@ static int repro_stage_raw(void)
         return 0;
     }
     /* SNTP 客户端请求：LI=0 VN=4 Mode=3，Transmit(T1) 填非零。 */
-    memset(packet, 0, sizeof(packet));
+    XMemset(packet, 0, sizeof(packet));
     packet[0] = 0x23;
     packet[40] = 0x01;
     t0 = repro_now();
@@ -311,7 +311,7 @@ static void repro_mock_readyRead(XObject* sender, XVarList* args)
     nowMs = (uint64_t)XDateTime_currentWallMSecsSinceEpoch();
     secs = (uint32_t)(nowMs / 1000ULL) + 2208988800u;
     frac = (uint32_t)((nowMs % 1000ULL) * 4294967u);
-    memset(reply, 0, sizeof(reply));
+    XMemset(reply, 0, sizeof(reply));
     reply[0] = 0x24; /* LI=0 VN=4 Mode=Server */
     reply[1] = 5;
     /* RFC 5905：应答 Originate 字段回显请求的 Transmit（T1），客户端据

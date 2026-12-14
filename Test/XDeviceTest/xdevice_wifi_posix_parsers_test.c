@@ -17,6 +17,7 @@
  *             退出码：0=全部断言通过；1=存在失败断言。
  */
 #include <stdio.h>
+#include "XMemory.h"
 #include <stdlib.h>
 #include <string.h>
 
@@ -320,7 +321,7 @@ static void ts_put(TestStream* stream, const void* src, size_t len)
         stream->overflow = true;
         return;
     }
-    memcpy(stream->data + stream->used, src, len);
+    XMemcpy(stream->data + stream->used, src, len);
     stream->used += len;
 }
 
@@ -374,9 +375,9 @@ static void ts_point(TestStream* stream, bool packed, uint16_t cmd,
 static void ts_ap(TestStream* stream, bool packed, const unsigned char mac[6])
 {
     struct sockaddr address;
-    memset(&address, 0, sizeof(address));
+    XMemset(&address, 0, sizeof(address));
     address.sa_family = 1; /* ARPHRD_ETHER */
-    memcpy(address.sa_data, mac, 6);
+    XMemcpy(address.sa_data, mac, 6);
     ts_fixed(stream, packed, SIOCGIWAP, &address, sizeof(address));
 }
 
@@ -384,7 +385,7 @@ static void ts_ap(TestStream* stream, bool packed, const unsigned char mac[6])
 static void ts_qualDbm(TestStream* stream, bool packed, int dbm)
 {
     struct iw_quality quality;
-    memset(&quality, 0, sizeof(quality));
+    XMemset(&quality, 0, sizeof(quality));
     quality.level = (int8_t)dbm;
     quality.updated = IW_QUAL_LEVEL_UPDATED | IW_QUAL_DBM;
     ts_fixed(stream, packed, IWEVQUAL, &quality, sizeof(quality));
@@ -394,7 +395,7 @@ static void ts_qualDbm(TestStream* stream, bool packed, int dbm)
 static void ts_freqMhz(TestStream* stream, bool packed, int mhz)
 {
     struct iw_freq freq;
-    memset(&freq, 0, sizeof(freq));
+    XMemset(&freq, 0, sizeof(freq));
     freq.m = mhz;
     freq.e = 6; /* 10^6：单位 MHz。 */
     ts_fixed(stream, packed, SIOCGIWFREQ, &freq, sizeof(freq));
@@ -409,7 +410,7 @@ static void testWextLayout(bool packed)
     XVector* networks = NULL;
     const char* ssid1 = "Office";
 
-    memset(&stream, 0, sizeof(stream));
+    XMemset(&stream, 0, sizeof(stream));
 
     /* 第一条：Office / -45dBm / 2412MHz / 加密（ENCODE flags=0=启用）。 */
     ts_ap(&stream, packed, mac1);
@@ -479,7 +480,7 @@ static void testWextHidden(void)
     TestStream stream;
     XVector* networks = NULL;
 
-    memset(&stream, 0, sizeof(stream));
+    XMemset(&stream, 0, sizeof(stream));
     ts_ap(&stream, false, mac1);
     ts_point(&stream, false, SIOCGIWESSID, "First", 5, 1);
     ts_qualDbm(&stream, false, -50);
@@ -506,7 +507,7 @@ static void testWextRobustness(void)
     TestStream stream;
     size_t cut;
 
-    memset(&stream, 0, sizeof(stream));
+    XMemset(&stream, 0, sizeof(stream));
     ts_ap(&stream, false, mac);
     ts_point(&stream, false, SIOCGIWESSID, "Abc", 3, 1);
     ts_freqMhz(&stream, false, 2437);
@@ -530,7 +531,7 @@ static void testWextRobustness(void)
     {
         unsigned char rogue[16];
         XVector* networks = NULL;
-        memset(rogue, 0, sizeof(rogue));
+        XMemset(rogue, 0, sizeof(rogue));
         rogue[0] = 0xFF;
         rogue[1] = 0xFF; /* len = 65535，远超缓冲。 */
         rogue[2] = SIOCGIWAP & 0xFF;

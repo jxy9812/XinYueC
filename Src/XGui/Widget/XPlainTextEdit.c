@@ -1153,8 +1153,8 @@ XVariant* XPlainTextEdit_inputMethodQuery_2(const XPlainTextEdit* self,
 }
 
 #if XMENU_ON
-/** @brief 右键菜单事件：弹出标准编辑菜单（菜单数据源为控制器
- *         createStandardContextMenu；弹出/DeleteOnClose 编排保留壳）。 */
+/** @brief 右键菜单事件：弹出带位置的标准编辑菜单（位置敏感动作由点击点
+ *         决定；弹出/DeleteOnClose 编排保留壳）。 */
 static void VXPlainTextEdit_contextMenuEvent(XWidget* self, XEvent* event)
 {
     XPlainTextEdit* edit = (XPlainTextEdit*)self;
@@ -1164,9 +1164,10 @@ static void VXPlainTextEdit_contextMenuEvent(XWidget* self, XEvent* event)
     if (!edit || !event ||
         XEvent_type(event) != XEVENT_TYPE_CONTEXT_MENU) return;
     ctx = (XContextMenuEvent*)event;
-    menu = edit->m_control
-               ? XTextControl_createStandardContextMenu(edit->m_control)
-               : NULL;
+    /* 带位置版（对标 Qt contextMenuEvent -> createStandardContextMenu(pos)）；
+       壳入口做视口→内容平移，控制器据此灰化位置敏感动作。 */
+    menu = XPlainTextEdit_createStandardContextMenu_2(
+        edit, &ctx->m_position);
     if (!menu) return;
     global = XContextMenuEvent_globalPosition(ctx);
     XWidget_setAttribute((XWidget*)menu, XWidgetAttribute_DeleteOnClose,
@@ -1288,16 +1289,58 @@ static void VXPlainTextEdit_paintEvent(XWidget* self, XEvent* event)
         {
             XPainter_setClipRect(&painter, &clipRect,
                                  XPainterClipOperation_ReplaceClip);
-            /* 背景：清屏防止父控件渲染透出。**受 backgroundVisible 开关
-             * 控制**——对标 Qt QPlainTextEdit::setBackgroundVisible
-             * （qplaintextedit.cpp:2838-2843，paintEvent 按该标志决定是否
-             * 画块后背景，:2014-2015）：false ⇒ 不画背景（父控件透出）。
-             * 此前该属性只存不读 ⇒ API 无任何效果。口径注：Qt 侧 false 是
-             * 「透出调色板背景」，本库无独立的文档背景层 ⇒ 此处等价于
-             * 「透出父控件」；且 Qt 缺省是 false（qplaintextedit.cpp:730），
-             * 本库缺省仍为 true（白底是视口背景，去了会整片透明）。 */
-            if (edit->m_backgroundVisible)
-                XPainter_fillRect(&painter, &clipRect, 0xFFFFFFFFu);
+            /* 背景：视口**恒填调色板 Base**（对标 Qt：视口由
+             * QAbstractScrollAreaPrivate::init 置 backgroundRole=Base +
+             * autoFillBackground=true，qabstractscrollarea.cpp:252-253，
+             * QPlainTextEdit 构造再重申 viewport->setBackgroundRole(Base)，
+             * qplaintextedit.cpp:788）⇒ backgroundVisible=false 就是
+             * 「正常不透明纸面」，不是透出父控件。
+             * 开关只管**文档末行以下**：true 时该区域补 palette window
+             * 色，让「文档区（Base）」与「空区（Window）」可辨
+             * （qplaintextedit.cpp:2014-2016：`if (backgroundVisible() &&
+             * !block.isValid() && offset.y() <= er.bottom() ...)
+             * painter.fillRect(QRect(QPoint(er.left(), offset.y()),
+             * er.bottomRight()), palette().window())`；缺省 false，
+             * qplaintextedit.cpp:730）。文档高于视口时末行以下无空区 ⇒
+             * 自然不填。缺省值差异（Qt false / 本库 true）另行登记，
+             * 本处只对齐两态绘制语义。 */
+            {
+                uint32_t base = xpe_color(edit, XPaletteColorRole_Base);
+                if (base == 0u) base = 0xFFFFFFFFu;
+                XPainter_fillRect(&painter, &clipRect, base);
+                if (edit->m_backgroundVisible && edit->m_control) {
+                    int endY = 0;
+                    int blocks = XTextControl_blockCount(edit->m_control);
+                    if (blocks > 0) {
+                        XRect last = XTextControl_blockBoundingRect(
+                            edit->m_control, blocks - 1);
+                        /* 内容坐标末行下沿 → 视口坐标（与正文绘制
+                           translate(…, -scroll) 互逆）。 */
+                        endY = last.y + last.height;
+                    }
+                    endY -= scroll;
+                    /* Qt 的第二条件（qplaintextedit.cpp:2015）：
+                     * `centerOnScroll() || vbar->maximum() ==
+                     * vbar->minimum()`——内容可滚动时（文档高于视口）末行
+                     * 以下不补 window（滚动到底露出的文档余量保持 Base）；
+                     * 仅内容不可滚动、或 centerOnScroll 放宽了滚动范围时
+                     * 才补。 */
+                    if (edit->m_centerOnScroll || !vsb ||
+                        XScrollBar_maximum(vsb) ==
+                            XScrollBar_minimum(vsb)) {
+                        int top = endY > clipRect.y ? endY : clipRect.y;
+                        int bottom = clipRect.y + clipRect.height;
+                        if (top < bottom) {
+                            uint32_t win = xpe_color(
+                                edit, XPaletteColorRole_Window);
+                            if (win == 0u) win = base;
+                            XPainter_fillRect(&painter,
+                                &(XRect){clipRect.x, top, clipRect.width,
+                                         bottom - top}, win);
+                        }
+                    }
+                }
+            }
             /* 边框：上/左 dark、下/右 light 的凹陷框
                （对标 QAbstractScrollArea 默认 StyledPanel|Sunken，与
                XLineEdit 手绘回退同款）。 */
@@ -1891,11 +1934,45 @@ XRect XPlainTextEdit_cursorRect(const XPlainTextEdit* self)
     return rect;
 }
 
+XRect XPlainTextEdit_cursorRectAt(const XPlainTextEdit* self, int line, int col)
+{
+    XRect rect;
+    XScrollBar* vsb;
+    XScrollBar* hsb;
+    int vs = 0;
+    int hs = 0;
+    int pos;
+    XRect_init(&rect, 0, 0, 0, 0);
+    if (!self || !self->m_control) return rect;
+    xpe_syncControlFont((XPlainTextEdit*)self);
+    /* (行,列) 是 textCursor 的可视行列承载（与 cursorForPosition 同口径），
+       越界返回零矩形：不把"没这行"伪装成文首光标。 */
+    if (line < 0 || col < 0 ||
+        line >= XTextControl_lineCount(self->m_control))
+        return rect;
+    pos = xpe_ctlLineColToPos(self->m_control, line, col);
+    rect = XTextControl_cursorRectAt(self->m_control, pos);
+    /* 与 XPlainTextEdit_cursorRect 同一视口平移。 */
+    vsb = XAbstractScrollArea_verticalScrollBar((XAbstractScrollArea*)self);
+    hsb = XAbstractScrollArea_horizontalScrollBar((XAbstractScrollArea*)self);
+    if (vsb) vs = XScrollBar_value(vsb);
+    if (hsb) hs = XScrollBar_value(hsb);
+    rect.x += XPE_TEXT_LEFT - hs;
+    rect.y -= vs;
+    return rect;
+}
+
 XString* XPlainTextEdit_anchorAt(const XPlainTextEdit* self,
                                  const XPoint* pos)
 {
-    if (!self || !self->m_control) return XString_create_utf8("");
-    return XTextControl_anchorAt(self->m_control, pos);
+    XPoint content;
+    if (!self || !self->m_control || !pos) return XString_create_utf8("");
+    /* Qt anchorAt：hitTest(pos + offsets, ExactHit)（qplaintextedit.cpp:
+       1380-1384）；滚动后必须按 cursorForPosition 同一 xpe_toContentPos
+       换算，未命中（<0）由控制器 ExactHit 口返回空串。 */
+    xpe_syncControlFont((XPlainTextEdit*)self);
+    content = xpe_toContentPos(self, pos);
+    return XTextControl_anchorAtExact(self->m_control, &content);
 }
 
 bool XPlainTextEdit_find(XPlainTextEdit* self, const char* text, int flags)
@@ -2561,6 +2638,19 @@ XMenu* XPlainTextEdit_createStandardContextMenu(XPlainTextEdit* self)
     /* 菜单数据源（动作集合与灰化条件）迁控制器：撤销/重做/剪切/复制/
        粘贴/删除/全选，灰化读控制器状态；只读时控制器仅提供复制/全选。 */
     return XTextControl_createStandardContextMenu(self->m_control);
+}
+
+XMenu* XPlainTextEdit_createStandardContextMenu_2(XPlainTextEdit* self,
+                                                  const XPoint* pos)
+{
+    XPoint content;
+    if (!self || !self->m_control) return NULL;
+    if (!pos) return XPlainTextEdit_createStandardContextMenu(self);
+    xpe_syncControlFont(self);
+    /* 视口点 → 控制器内容坐标（与 cursorForPosition / anchorAt 同源），
+       带位置版据此处算选区/锚点状态决定动作灰化。 */
+    content = xpe_toContentPos(self, pos);
+    return XTextControl_createStandardContextMenuAt(self->m_control, &content);
 }
 #endif /* XMENU_ON */
 

@@ -44,6 +44,7 @@
  ******************************************************************************/
 
 #include <stdio.h>
+#include "XMemory.h"
 #include "XObject_Protected.h"
 #include <string.h>
 
@@ -1221,7 +1222,7 @@ XWidget* demo_page_dialogs_build(XWidget* parent,
        框指针悬垂、再次 build 泄漏整棵页面树。 */
     if (s_dlgpg.m_scroll)
         return s_dlgpg.m_scroll;
-    memset(&s_dlgpg, 0, sizeof(s_dlgpg));
+    XMemset(&s_dlgpg, 0, sizeof(s_dlgpg));
     s_dlgpg.m_status = status;
     s_dlgpg.m_statusUser = user;
 

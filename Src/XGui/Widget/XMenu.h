@@ -186,11 +186,78 @@ XAction* XMenu_addAction(XMenu* self, const XString* text);
 XAction* XMenu_addAction_2(XMenu* self, const char* utf8);
 
 /**
+ * @brief      追加带图标的文本动作（对标 QMenu/QWidget::addAction(icon,text)）。
+ * @details    Qt 6.8 仍可调用：qmenu.h:42 `using QWidget::addAction` +
+ *             qwidget.h:568 `QAction *addAction(const QIcon &, const QString &)`，
+ *             qwidget.cpp:3258-3263 `new QAction(icon,text,this);
+ *             addAction(ret); return ret;`。图标按仓库既有路径字符串约定
+ *             承载（XAction_setIcon_2），不引入新的资源格式；动作所有权与
+ *             triggered 转发挂接完全复用 XMenu_addAction。icon 为 NULL 时
+ *             不设图标（保持无图标，对标空 QIcon）。
+ * @param      self 目标菜单对象；可为 NULL。
+ * @param      icon 图标路径借用指针；可为 NULL 表示不设图标。
+ * @param      text 条目文本借用指针；可为 NULL 表示空文本。
+ * @return     新建的 XAction 指针（由菜单拥有，调用方不得释放）；self 为
+ *             NULL 或创建失败时返回 NULL。
+ */
+XAction* XMenu_addActionIcon(XMenu* self, const XString* icon,
+                             const XString* text);
+
+/**
+ * @brief      addActionIcon 的 UTF-8 兼容重载（图标路径与文本均按 UTF-8 解码）。
+ * @param      self 目标菜单对象；可为 NULL。
+ * @param      iconUtf8 图标路径（UTF-8）；可为 NULL 表示不设图标。
+ * @param      textUtf8 条目文本（UTF-8）；可为 NULL 表示空文本。
+ * @return     新建的 XAction 指针（由菜单拥有）；失败返回 NULL。
+ */
+XAction* XMenu_addActionIcon_2(XMenu* self, const char* iconUtf8,
+                               const char* textUtf8);
+
+/**
+ * @brief      追加文本动作并把 triggered 接到 receiver 的槽（对标
+ *             QWidget::addAction(text,receiver,member,type)）。
+ * @details    Qt 6.8 便捷形：qwidget.h:569-570 +
+ *             qwidget.cpp:3299-3305 `QAction *action = addAction(text);
+ *             QObject::connect(action, SIGNAL(triggered(bool)), receiver,
+ *             member, type); return action;`。X 侧 member 以 XSlotFunc1
+ *             槽函数指针表达（框架无字符串槽），连接类型透传 XObject_connect。
+ *             即使 receiver/slot 缺失也照常返回动作（Qt 的 connect 失败不
+ *             影响 addAction 返回值），此时退化为纯 addAction。
+ * @param      self 目标菜单对象；可为 NULL。
+ * @param      text 条目文本借用指针；可为 NULL 表示空文本。
+ * @param      receiver 槽所属对象；可为 NULL（只建动作不接线）。
+ * @param      slot 槽函数（XSlotFunc1）；可为 NULL（只建动作不接线）。
+ * @param      type 连接类型（对标 Qt::ConnectionType），一般传
+ *             XConnectionType_Auto。
+ * @return     新建的 XAction 指针（由菜单拥有）；失败返回 NULL。
+ */
+XAction* XMenu_addActionConnect(XMenu* self, const XString* text,
+                                XObject* receiver, XSlotFunc1 slot,
+                                XConnectionType type);
+
+/**
+ * @brief      addActionConnect 的 UTF-8 兼容重载。
+ * @param      self 目标菜单对象；可为 NULL。
+ * @param      utf8 条目文本（UTF-8）；可为 NULL 表示空文本。
+ * @param      receiver 槽所属对象；可为 NULL（只建动作不接线）。
+ * @param      slot 槽函数（XSlotFunc1）；可为 NULL（只建动作不接线）。
+ * @param      type 连接类型（对标 Qt::ConnectionType）。
+ * @return     新建的 XAction 指针（由菜单拥有）；失败返回 NULL。
+ */
+XAction* XMenu_addActionConnect_2(XMenu* self, const char* utf8,
+                                  XObject* receiver, XSlotFunc1 slot,
+                                  XConnectionType type);
+
+/**
  * @brief      把已有菜单作为子菜单加入（对标 QMenu::addMenu(QMenu*)）。
  * @details    直接复用子菜单**自己的** menuAction（`XMenu_menuAction(menu)`，
- *             对标 qmenu.cpp:1866-1873 的 `addAction(menu->menuAction())`），
- *             并把 menu 的父菜单设为本菜单、登记为子控件（父菜单释放时
- *             级联释放子菜单）。menu 可为 NULL，NULL 时仅创建分隔动作占位。
+ *             对标 qmenu.cpp:1866-1873 的 `addAction(menu->menuAction())`）。
+ *             **不取得 menu 的所有权**（对标 qmenu.cpp:1862-1867 文档句
+ *             "This menu does not take ownership of \a menu."）：存活期
+ *             归调用方，本菜单仅登记 m_parentMenu 回链（快捷键锚与
+ *             上下文菜单判定沿链上溯）；本菜单析构**不会**级联释放
+ *             menu，其先亡时会自动清掉 menu 的回链。menu 可为 NULL，
+ *             NULL 时仅创建分隔动作占位。
  *             menuAction 归子菜单所有，本菜单仅借用登记：子菜单
  *             `setTitle` 会同步该动作文本（QMenu::setTitle 写 menuAction），
  *             故父菜单条目文本随子菜单标题联动。
@@ -276,8 +343,11 @@ void XMenu_removeAction(XMenu* self, XAction* action);
 /**
  * @brief      在 before 动作之前插入子菜单（对标 QMenu::insertMenu）。
  * @details    before 为 NULL 时等价追加；直接复用 menu->menuAction()
- *             （qmenu.cpp:1975-1981），动作归子菜单所有。before 为 NULL
- *             或不在菜单内时等价追加。
+ *             （qmenu.cpp:1974-1979），动作归子菜单所有。before 为 NULL
+ *             或不在菜单内时等价追加。与 addMenu(QMenu*) 同借用口径
+ *             （qmenu.cpp:1862-1867 不取得传入菜单所有权）：不改子菜单
+ *             的 widget 父，仅登记 m_parentMenu 回链 + 父亡守卫；调用者
+ *             继续持有子菜单，父菜单先亡后子菜单仍存活可用。
  * @param      self 目标菜单对象；可为 NULL。
  * @param      before 参考动作借用指针；可为 NULL。
  * @param      menu 子菜单借用指针；可为 NULL（创建分隔占位）。
@@ -309,6 +379,36 @@ XAction* XMenu_insertSection(XMenu* self, XAction* before,
  */
 XAction* XMenu_insertSection_2(XMenu* self, XAction* before,
                                const char* utf8);
+
+/**
+ * @brief      在 before 之前插入带图标的节标题（对标
+ *             QMenu::insertSection(before,icon,text)）。
+ * @details    Qt 6.8 原文 qmenu.h:125 + qmenu.cpp:2040-2046：
+ *             `QAction *action = new QAction(icon, text, this);
+ *             action->setSeparator(true); insertAction(before, action);
+ *             return action;`。节标题仍是带文本/图标的分隔条且保持 enabled
+ *             （同 insertSection）；图标走路径字符串约定（XAction_setIcon_2），
+ *             不引入新资源格式。icon 为 NULL 时不设图标。
+ * @param      self 目标菜单对象；可为 NULL。
+ * @param      before 参考动作借用指针；可为 NULL（等价追加）。
+ * @param      icon 图标路径借用指针；可为 NULL 表示不设图标。
+ * @param      text 节标题文本借用指针；可为 NULL。
+ * @return     新建的节动作指针（由菜单拥有）；失败返回 NULL。
+ */
+XAction* XMenu_insertSectionIcon(XMenu* self, XAction* before,
+                                 const XString* icon, const XString* text);
+
+/**
+ * @brief      insertSectionIcon 的 UTF-8 兼容重载。
+ * @param      self 目标菜单对象；可为 NULL。
+ * @param      before 参考动作借用指针；可为 NULL（等价追加）。
+ * @param      iconUtf8 图标路径（UTF-8）；可为 NULL 表示不设图标。
+ * @param      textUtf8 节标题文本（UTF-8）；可为 NULL。
+ * @return     新建的节动作指针（由菜单拥有）；失败返回 NULL。
+ */
+XAction* XMenu_insertSectionIcon_2(XMenu* self, XAction* before,
+                                   const char* iconUtf8, const char* textUtf8);
+
 /**
  * @brief      返回动作在菜单局部坐标中的几何（对标 QMenu::actionGeometry）。
  * @param      self 目标菜单对象；可为 NULL。
@@ -424,6 +524,13 @@ bool XMenu_isTearOffMenuVisible(const XMenu* self);
 
 /**
  * @brief      清空菜单全部动作与子菜单（对标 QMenu::clear）。
+ * @details    Qt 口径（qmenu.cpp:2216-2225）：先逐条 removeAction；
+ *             仅**归本菜单拥有且摘除后没有任何其它动作容器展示**的动作
+ *             被 delete。借用的动作只摘除；拥有但仍被其它菜单/工具栏
+ *             展示的动作保留本体（XAction 关联计数判定，见
+ *             XAction_associatedObjectCount）。保留本体的动作此后不再由
+ *             本菜单持有，归调用方（或仍展示它的容器）回收——与
+ *             removeAction 的所有权归还口径一致。
  * @param      self 目标菜单对象；可为 NULL，NULL 时不执行操作。
  * @return     无返回值。
  */

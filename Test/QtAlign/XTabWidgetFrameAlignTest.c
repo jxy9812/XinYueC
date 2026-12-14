@@ -499,7 +499,7 @@ static XTwfCaptureStyle* xtwf_createCaptureStyle(void)
     XTwfCaptureStyle* style = (XTwfCaptureStyle*)
         XMemory_malloc(sizeof(XTwfCaptureStyle), XCLASS_DEFAULT_MEMORY_TYPE);
     if (!style) return NULL;
-    memset(style, 0, sizeof(*style));
+    XMemset(style, 0, sizeof(*style));
     XStyle_init(&style->m_base);
     XClassSetVtable(style, XTwfCaptureStyle);
     Set_Class_Memory(style, XCLASS_DEFAULT_MEMORY_TYPE);

@@ -29,7 +29,16 @@
  *             表头标签批量设置的越界夹取（setVertical/HorizontalHeaderLabels
  *             循环上限 = min(行/列数, 标签数)，对齐 qtablewidget.cpp:2123-2157）、
  *             大数据量行/列计数（40000 行，越过 int16_t 上限：setRowCount/
- *             setItem/取值/rowCount 回读、末行可达、selectRow 配合）。
+ *             setItem/取值/rowCount 回读、末行可达、selectRow 配合）、
+ *             ⑯ ROWQSS：行头段 CE_HeaderSection/HeaderLabel 两趟
+ *             （无 QSS 与旧单趟 CE_Header 逐像素一致、`XTableWidget::section`
+ *             命中行头段带、行/列头同一 QSS 双命中、可见行首末 position、
+ *             `QHeaderView::section` 受限别名与 X 类名逐像素同命中）。
+ *             ⑰ take 无信号（takeVerticalHeaderItem/set(row,NULL) 与
+ *             takeHorizontalHeaderItem 全程不发 headerDataChanged，非 NULL
+ *             set 仍恰发 1 次——对齐 qtablewidget.cpp:312-323/:299-310/
+ *             :2063-2064；见 takeVerticalHeaderItemEmitsNothing /
+ *             takeHorizontalHeaderItemEmitsNothing 用例头注）。
  * @note       C99；表格/条目全部释放，漏删即运行器判 `[LEAK]`。
  * @author     XinYueC 团队
  */
@@ -51,8 +60,10 @@
 #include "XVariant.h"   /* DisplayRole 数值→文本口径断言（gap 295）。 */
 #include "XHeaderView.h"
 #include "XHeaderView_Protected.h" /* K-69 按压段查询（保护入口注入）。 */
+#include "XEvent.h"                /* [table-click-release] 鼠标/键盘事件注入。 */
 #include "XStyle.h"                /* K-69 捕获样式：CE_HeaderSection。 */
 #include "XCommonStyle.h"          /* K-69 状态底色像素断言（缺省样式直绘）。 */
+#include "XStyleSheetStyle.h"      /* ROWQSS：行头段 ::section 命中像素断言。 */
 #include "XStyleOption.h"
 #include "XImage.h"                /* 离屏渲染（XWidget_render）。 */
 #include "XPainter.h"
@@ -94,6 +105,26 @@ static void xqTw_selSlot(XObject* receiver, XVarList* args)
     (void)receiver;
     (void)args;
     ++g_twSelChanged;
+}
+
+/* [take 无信号 2026-12-10] 内建模型 headerDataChanged 探针：take 路径
+ * 收口锁的观测点（Qt take 全程不发信号，见
+ * takeVerticalHeaderItemEmitsNothing 用例头注）。 */
+static int g_twHdrDataChanged;  /**< headerDataChanged(ori,first,last) 次数。 */
+static int g_twHdrDcOri;       /**< 最近一次方向（0=Horizontal 1=Vertical）。 */
+static int g_twHdrDcFirst;     /**< 最近一次首段。 */
+static int g_twHdrDcLast;      /**< 最近一次末段。 */
+
+/** @brief headerDataChanged(orientation,first,last) 槽（计数 + 记参）。 */
+static void xqTw_headerDataChangedSlot(XObject* receiver, XVarList* args)
+{
+    (void)receiver;
+    ++g_twHdrDataChanged;
+    if (!args) return;
+    XVarList_args_3(args, int, ori, int, first, int, last);
+    g_twHdrDcOri = ori;
+    g_twHdrDcFirst = first;
+    g_twHdrDcLast = last;
 }
 
 /** @brief 建一个 3x3、每格都有条目的表格（条目文本 = "r<c>"）。 */
@@ -574,12 +605,16 @@ static void xqTwHdr_captureDrawControl(XStyle* self, int ce,
          * `g_xqTwHdrState` / `g_xqTwHdrPos`（行 0~3 与列 0~3 同下标）
          * ⇒ 断言被污染。
          *
-         * 现状与安全性：当前 `XStyleCE_HeaderSection` 的**唯一**调用点
-         * 是水平表头路径（`XTableWidget.c:5563`），其选项
-         * `m_orientation` 硬置 0（`:5548`）⇒ 本闸不丢任何既有捕获；
-         * 另 `XCommonStyle.c:3896-3904` 的 CE_Header→CE_HeaderSection
-         * 再分派会把父选项的 `m_orientation` 原样带进子选项（垂直时
-         * 即 1）⇒ 本闸同时挡住该再分派带来的混入。 */
+         * 现状与安全性（ROWQSS 2026-12-10 订正）：行头段拆两趟后，
+         * `XStyleCE_HeaderSection` 的调用点有两个——水平表头路径与
+         * 行号列路径（均 XTableWidget.c，选项 `m_orientation` 分别硬置
+         * 0 / 1）⇒ 本闸仍只捕获水平段：行号列段的 option 由本文件
+         * ⑯ ROWQSS 用例的 XQTwRowOldPathStyle 捕获（g_xqRowPos，按
+         * **行号**索引的独立数组），不会污染本探针按**列号**索引的
+         * `g_xqTwHdrState` / `g_xqTwHdrPos`。另 `XCommonStyle.c` 的
+         * CE_Header→CE_HeaderSection 再分派会把父选项的
+         * `m_orientation` 原样带进子选项（垂直时即 1）⇒ 本闸同时挡住
+         * 该再分派带来的混入。 */
         if (hdr->m_orientation != 0) return;
         ++g_xqTwHdrHits;
         if (hdr->m_section >= 0 && hdr->m_section < 4) {
@@ -655,8 +690,8 @@ XQ_TEST(XTableWidget, headerHighlightSectionsState)
                                             |
                                         XItemSelectionModelSelectionFlag_Select));
     g_xqTwHdrHits = 0;
-    memset(g_xqTwHdrSeen, 0, sizeof(g_xqTwHdrSeen));
-    memset(g_xqTwHdrState, 0, sizeof(g_xqTwHdrState));
+    XMemset(g_xqTwHdrSeen, 0, sizeof(g_xqTwHdrSeen));
+    XMemset(g_xqTwHdrState, 0, sizeof(g_xqTwHdrState));
     XQ_CHECK(xqTwHdr_renderOnce(tw));
     XQ_EQ_I64(g_xqTwHdrHits, 2);
     XQ_CHECK(g_xqTwHdrSeen[0] && g_xqTwHdrSeen[1]);
@@ -669,8 +704,8 @@ XQ_TEST(XTableWidget, headerHighlightSectionsState)
     XQ_CHECK(XItemSelectionModel_select(sm, 1, 0,
                                         XItemSelectionModelSelectionFlag_Select));
     g_xqTwHdrHits = 0;
-    memset(g_xqTwHdrSeen, 0, sizeof(g_xqTwHdrSeen));
-    memset(g_xqTwHdrState, 0, sizeof(g_xqTwHdrState));
+    XMemset(g_xqTwHdrSeen, 0, sizeof(g_xqTwHdrSeen));
+    XMemset(g_xqTwHdrState, 0, sizeof(g_xqTwHdrState));
     XQ_CHECK(xqTwHdr_renderOnce(tw));
     XQ_EQ_I64(g_xqTwHdrHits, 2);
     XQ_CHECK((g_xqTwHdrState[0] & XStyleState_On) != 0);
@@ -681,7 +716,7 @@ XQ_TEST(XTableWidget, headerHighlightSectionsState)
     /* ③ 关 highlight ⇒ 选中列不再补位（Qt :2873 的 else if 门）。 */
     XHeaderView_setHighlightSections(hh, false);
     g_xqTwHdrHits = 0;
-    memset(g_xqTwHdrState, 0, sizeof(g_xqTwHdrState));
+    XMemset(g_xqTwHdrState, 0, sizeof(g_xqTwHdrState));
     XQ_CHECK(xqTwHdr_renderOnce(tw));
     XQ_EQ_I64(g_xqTwHdrHits, 2);
     XQ_CHECK((g_xqTwHdrState[0] & XStyleState_On) == 0);
@@ -695,7 +730,7 @@ XQ_TEST(XTableWidget, headerHighlightSectionsState)
                      XMouseButton_LeftButton, 0, pos);
     XHeaderView_forwardPress(hh, (XEvent*)&me);
     g_xqTwHdrHits = 0;
-    memset(g_xqTwHdrState, 0, sizeof(g_xqTwHdrState));
+    XMemset(g_xqTwHdrState, 0, sizeof(g_xqTwHdrState));
     XQ_CHECK(xqTwHdr_renderOnce(tw));
     XQ_EQ_I64(g_xqTwHdrHits, 2);
     XQ_CHECK((g_xqTwHdrState[1] & XStyleState_Sunken) != 0);
@@ -1228,9 +1263,9 @@ XQ_TEST(XTableWidget, visualOrderFollowsMoveSection)
     XQ_CHECK(XTableWidget_itemAt(tw, 289, 36) == XTableWidget_item(tw, 0, 1));
 
     /* ② 未拖拽绘制基准：背景像素 = 逻辑列颜色；position = 逻辑首/末。 */
-    memset(g_xqTwHdrSeen, 0, sizeof(g_xqTwHdrSeen));
-    memset(g_xqTwHdrPos, 0, sizeof(g_xqTwHdrPos));
-    memset(g_xqTwHdrPosSeen, 0, sizeof(g_xqTwHdrPosSeen));
+    XMemset(g_xqTwHdrSeen, 0, sizeof(g_xqTwHdrSeen));
+    XMemset(g_xqTwHdrPos, 0, sizeof(g_xqTwHdrPos));
+    XMemset(g_xqTwHdrPosSeen, 0, sizeof(g_xqTwHdrPosSeen));
     img = XWidget_grab((XWidget*)tw);
     XQ_REQUIRE(img != NULL);
     XQ_EQ_I64(XImage_pixel(img, 90, 36), 0xFFFF0000u);  /* 列0 红 */
@@ -1264,9 +1299,9 @@ XQ_TEST(XTableWidget, visualOrderFollowsMoveSection)
     XQ_CHECK(XTableWidget_itemAt(tw, 190, 36) == XTableWidget_item(tw, 0, 2));
 
     /* ⑤ 绘制像素序 = 视觉序（离屏）：列身份探针跟视觉位置走。 */
-    memset(g_xqTwHdrSeen, 0, sizeof(g_xqTwHdrSeen));
-    memset(g_xqTwHdrPos, 0, sizeof(g_xqTwHdrPos));
-    memset(g_xqTwHdrPosSeen, 0, sizeof(g_xqTwHdrPosSeen));
+    XMemset(g_xqTwHdrSeen, 0, sizeof(g_xqTwHdrSeen));
+    XMemset(g_xqTwHdrPos, 0, sizeof(g_xqTwHdrPos));
+    XMemset(g_xqTwHdrPosSeen, 0, sizeof(g_xqTwHdrPosSeen));
     img = XWidget_grab((XWidget*)tw);
     XQ_REQUIRE(img != NULL);
     XQ_EQ_I64(XImage_pixel(img, 115, 36), 0xFF00FF00u); /* 视觉0→逻辑1 绿 */
@@ -1368,8 +1403,9 @@ XQ_TEST(XTableWidget, spanSnapFollowsVisualOrder)
  * 时「迟到显现」；现按 Qt 夹到当前维度。 */
 
 /** @brief 读表头文本并断言相等（读完即释放；失败带实际/期望）。
- *  @note  水平表头仍是 XString* 承载（本波只条目化垂直表头），
- *         本 helper 继续服务水平面。 */
+ *  @note  水平表头条目对象化后本 helper 服务于改名的文本便捷入口
+ *         `XTableWidget_horizontalHeaderItemText`（旧文本槽/1 基回落面），
+ *         条目面断言走 `XTableWidget_horizontalHeaderItem`。 */
 static void xqTw_headerTextEq(XString* s, const char* expected)
 {
     const char* actual = s ? XString_toUtf8(s) : NULL;
@@ -1553,6 +1589,189 @@ XQ_TEST(XTableWidget, verticalHeaderItemObjectContract)
     XClassDelete((XClass*)tw);
 }
 
+/** @brief take 全程无信号锁（[2026-12-10 对齐 Qt 收口，取代 2026-11-28
+ *  「有界差异，登记不改」]）。
+ *  @details Qt 6.8.3 取证：QTableModel::takeVerticalHeaderItem
+ *  （qtablewidget.cpp:312-323）只做 view 解绑 + 槽位清 0 + 返回条目，
+ *  **无任何 emit**；QTableWidget::takeVerticalHeaderItem（:2072-2078）
+ *  同；setVerticalHeaderItem 的 NULL 分支 = delete take（:2063-2064）
+ *  ⇒ 同样无信号（不进 QTableModel::setVerticalHeaderItem 的无条件
+ *  emit :296——那是非 NULL 分支独有）。旧 X 实现尾段经 setHeaderData
+ *  复位镜像 face 时多发一次 headerDataChanged（落库即发，
+ *  XAbstractItemModel.c:2538-2541）⇒ 本用例三条计数断言把旧行为锁死：
+ *  take ⇒ 0 次、非 NULL 槽 set(NULL) ⇒ 0 次；对照组非 NULL set ⇒
+ *  恰 1 次（证明探针在位、且收口没有把合法发射一起堵死）。
+ *  镜像 face 复位语义不受影响（双存储的绘制层回落仍成立）。 */
+XQ_TEST(XTableWidget, takeVerticalHeaderItemEmitsNothing)
+{
+    XTableWidget* tw = XTableWidget_create(NULL, 0);
+    XTableWidgetItem* it;
+    XTableWidgetItem* taken;
+    XAbstractItemModel* tm;
+    XQ_REQUIRE(tw != NULL);
+    XTableWidget_setRowCount(tw, 3);
+    tm = XTableWidget_model(tw);
+    XQ_REQUIRE(tm != NULL);
+    XObject_connect((XObject*)tm,
+                      XSignal(XAbstractItemModel_headerDataChanged_signal),
+                      (XObject*)tm, xqTw_headerDataChangedSlot,
+                      XConnectionType_Direct);
+
+    /* 对照组：非 NULL set 走 QTableModel::setVerticalHeaderItem 语义
+       （qtablewidget.cpp:288-296）⇒ 恰发 1 次 headerDataChanged
+       (Vertical,0,0)——探针在位的证据，收口不得波及此路径。 */
+    it = XTableWidgetItem_create_utf8("甲", XTableWidgetItem_Type);
+    XQ_REQUIRE(it != NULL);
+    g_twHdrDataChanged = 0;
+    g_twHdrDcOri = -9;
+    g_twHdrDcFirst = -9;
+    g_twHdrDcLast = -9;
+    XTableWidget_setVerticalHeaderItem(tw, 0, it);
+    XQ_EQ_I64(g_twHdrDataChanged, 1);
+    XQ_EQ_I64(g_twHdrDcOri, 1); /* Qt::Vertical = 1。 */
+    XQ_EQ_I64(g_twHdrDcFirst, 0);
+    XQ_EQ_I64(g_twHdrDcLast, 0);
+
+    /* take：镜像 face 复位照旧，但 headerDataChanged 必须 0 次
+       （旧行为此处发 1 次——断言直接杀死）。 */
+    g_twHdrDataChanged = 0;
+    taken = XTableWidget_takeVerticalHeaderItem(tw, 0);
+    XQ_REQUIRE(taken == it);
+    XQ_CHECK(XTableWidgetItem_tableWidget(taken) == NULL);
+    XQ_CHECK(XTableWidget_verticalHeaderItem(tw, 0) == NULL);
+    XQ_EQ_I64(g_twHdrDataChanged, 0);
+    {
+        const char* face = XAbstractItemModel_headerData_2(tm, 0, 1);
+        XQ_CHECK(face == NULL || face[0] == '\0'); /* face 复位语义保留。 */
+    }
+    XClassDelete((XClass*)taken);
+    taken = NULL;
+
+    /* set(NULL)（槽位非 NULL）：Qt = delete take ⇒ 0 次（旧行为经
+       take 的镜像写发 1 次——断言直接杀死）。 */
+    it = XTableWidgetItem_create_utf8("乙", XTableWidgetItem_Type);
+    XQ_REQUIRE(it != NULL);
+    XTableWidget_setVerticalHeaderItem(tw, 1, it); /* 所有权归表。 */
+    g_twHdrDataChanged = 0;
+    XTableWidget_setVerticalHeaderItem(tw, 1, NULL);
+    XQ_CHECK(XTableWidget_verticalHeaderItem(tw, 1) == NULL);
+    XQ_EQ_I64(g_twHdrDataChanged, 0);
+    {
+        const char* face = XAbstractItemModel_headerData_2(tm, 1, 1);
+        XQ_CHECK(face == NULL || face[0] == '\0');
+    }
+
+    /* 空槽 set(NULL) 早退：0 次（与旧行为一致，防回归基线）。 */
+    g_twHdrDataChanged = 0;
+    XTableWidget_setVerticalHeaderItem(tw, 1, NULL);
+    XQ_EQ_I64(g_twHdrDataChanged, 0);
+
+    XClassDelete((XClass*)tw);
+}
+
+/** @brief 水平表头 take 全程无信号锁（[2026-12-10 对齐 Qt 收口]）。
+ *  @details Qt 6.8.3 取证：QTableModel::takeHorizontalHeaderItem
+ *  （qtablewidget.cpp:299-310）只做槽位清 0 + 返回条目，**无任何 emit**；
+ *  QTableWidget::takeHorizontalHeaderItem（:2111-2118）同。旧 X 实现
+ *  尾段经 setHeaderData 复位镜像 face 时多发一次 headerDataChanged
+ *  （落库即发，XAbstractItemModel.c:2538-2541）⇒ 本用例三条计数断言
+ *  把旧行为锁死：take ⇒ 0 次、空槽/越界 take ⇒ 0 次；对照组非 NULL
+ *  setHorizontalHeaderItem ⇒ 恰 1 次 (Horizontal,0,0)（证明探针在位、
+ *  且收口没有把合法发射一起堵死）。另锁「进入前已阻塞态必须原样恢复」：
+ *  take 退出不得留下悬挂阻塞。镜像 face 复位语义不受影响。 */
+XQ_TEST(XTableWidget, takeHorizontalHeaderItemEmitsNothing)
+{
+    XTableWidget* tw = XTableWidget_create(NULL, 0);
+    XTableWidgetItem* item;
+    XTableWidgetItem* taken;
+    XAbstractItemModel* tm;
+    XQ_REQUIRE(tw != NULL);
+    XTableWidget_setColumnCount(tw, 3);
+    tm = XTableWidget_model(tw);
+    XQ_REQUIRE(tm != NULL);
+    XObject_connect((XObject*)tm,
+                      XSignal(XAbstractItemModel_headerDataChanged_signal),
+                      (XObject*)tm, xqTw_headerDataChangedSlot,
+                      XConnectionType_Direct);
+
+    /* [table-hheader 条目对象化 2026-12-11] 旧「XString 文本版」用例整体
+       迁到条目对象 API：set 收 XTableWidgetItem*、take 返回条目指针，
+       XString 便捷入口已改名 *HeaderItemText。断言仍锁 take 全程 0 次
+       headerDataChanged（旧行为发 1 次即红），并新增条目面/所有权断言。 */
+    item = XTableWidgetItem_create_utf8("甲", XTableWidgetItem_Type);
+    XQ_REQUIRE(item != NULL);
+    g_twHdrDataChanged = 0;
+    g_twHdrDcOri = -9;
+    g_twHdrDcFirst = -9;
+    g_twHdrDcLast = -9;
+    XTableWidget_setHorizontalHeaderItem(tw, 0, item);
+    XQ_EQ_I64(g_twHdrDataChanged, 1);
+    XQ_EQ_I64(g_twHdrDcOri, 0); /* Qt::Horizontal = 0。 */
+    XQ_EQ_I64(g_twHdrDcFirst, 0);
+    XQ_EQ_I64(g_twHdrDcLast, 0);
+    XQ_CHECK(XTableWidget_horizontalHeaderItem(tw, 0) == item); /* 借用同指针。 */
+    XQ_CHECK(XTableWidgetItem_tableWidget(item) == tw);        /* view 回写。 */
+    {
+        const char* face = XAbstractItemModel_headerData_2(tm, 0, 0);
+        XQ_CHECK(face != NULL && strcmp(face, "甲") == 0);
+    }
+
+    /* take：所有权移交 + view 解绑，镜像 face 复位照旧，headerDataChanged
+       必须 0 次（旧实现此处发 1 次——断言直接杀死）。 */
+    g_twHdrDataChanged = 0;
+    taken = XTableWidget_takeHorizontalHeaderItem(tw, 0);
+    XQ_REQUIRE(taken != NULL);
+    XQ_CHECK(taken == item);
+    XQ_CHECK(XTableWidgetItem_tableWidget(taken) == NULL);
+    XQ_CHECK(XTableWidget_horizontalHeaderItem(tw, 0) == NULL);
+    {
+        const char* u = XTableWidgetItem_text_toUtf8(taken);
+        XQ_CHECK(u != NULL && strcmp(u, "甲") == 0); /* 条目仍可用。 */
+    }
+    XQ_EQ_I64(g_twHdrDataChanged, 0);
+    {
+        const char* face = XAbstractItemModel_headerData_2(tm, 0, 0);
+        XQ_CHECK(face == NULL || face[0] == '\0'); /* face 复位语义保留。 */
+    }
+    XClassDelete((XClass*)taken);
+    taken = NULL;
+
+    /* 空槽/越界 take 早退：0 次（防回归基线）。 */
+    g_twHdrDataChanged = 0;
+    XQ_CHECK(XTableWidget_takeHorizontalHeaderItem(tw, 0) == NULL);
+    XQ_CHECK(XTableWidget_takeHorizontalHeaderItem(tw, 9) == NULL);
+    XQ_EQ_I64(g_twHdrDataChanged, 0);
+
+    /* 进入前已阻塞态：take 退出必须原样保持阻塞（不留悬挂阻塞、也不
+       擅自解除调用方设下的阻塞）。阻塞态下 take 仍 0 次；解除后正常
+       set 必须恢复恰 1 次发射。 */
+    item = XTableWidgetItem_create_utf8("乙", XTableWidgetItem_Type);
+    XQ_REQUIRE(item != NULL);
+    XTableWidget_setHorizontalHeaderItem(tw, 1, item);
+    XObject_blockSignals((XObject*)tm, true);
+    g_twHdrDataChanged = 0;
+    taken = XTableWidget_takeHorizontalHeaderItem(tw, 1);
+    XQ_REQUIRE(taken != NULL);
+    XQ_EQ_I64(g_twHdrDataChanged, 0);
+    XClassDelete((XClass*)taken);
+    taken = NULL;
+    /* 仍处阻塞态：普通 set 应被吞（证明 take 没有提前解除阻塞）。 */
+    item = XTableWidgetItem_create_utf8("丙", XTableWidgetItem_Type);
+    XQ_REQUIRE(item != NULL);
+    g_twHdrDataChanged = 0;
+    XTableWidget_setHorizontalHeaderItem(tw, 2, item);
+    XQ_EQ_I64(g_twHdrDataChanged, 0);
+    /* 调用方解除阻塞后：正常 set 恢复恰 1 次（无悬挂阻塞残留）。 */
+    XObject_blockSignals((XObject*)tm, false);
+    item = XTableWidgetItem_create_utf8("丁", XTableWidgetItem_Type);
+    XQ_REQUIRE(item != NULL);
+    g_twHdrDataChanged = 0;
+    XTableWidget_setHorizontalHeaderItem(tw, 2, item);
+    XQ_EQ_I64(g_twHdrDataChanged, 1);
+
+    XClassDelete((XClass*)tw);
+}
+
 /** @brief 绘制层 role 消费锁：条目前景/背景/缺省行号回落三态在行头带
  *  的像素证据（[table-header 条目对象化 2026-11-28]）。 */
 XQ_TEST(XTableWidget, verticalHeaderItemRolesDrivePaint)
@@ -1615,23 +1834,251 @@ XQ_TEST(XTableWidget, horizontalHeaderLabelsClampToColumnCount)
 
     /* ① 前 3 个生效：A/B/C。 */
     XTableWidget_setHorizontalHeaderLabels(tw, five, 5);
-    xqTw_headerTextEq(XTableWidget_horizontalHeaderItem(tw, 0), "A");
-    xqTw_headerTextEq(XTableWidget_horizontalHeaderItem(tw, 1), "B");
-    xqTw_headerTextEq(XTableWidget_horizontalHeaderItem(tw, 2), "C");
+    xqTw_headerTextEq(XTableWidget_horizontalHeaderItemText(tw, 0), "A");
+    xqTw_headerTextEq(XTableWidget_horizontalHeaderItemText(tw, 1), "B");
+    xqTw_headerTextEq(XTableWidget_horizontalHeaderItemText(tw, 2), "C");
 
     /* ② 增到 5 列：新列表头回落缺省列号「4」「5」（= column + 1）——
        证明 D/E 从未被写入表头存储。 */
     XTableWidget_setColumnCount(tw, 5);
-    xqTw_headerTextEq(XTableWidget_horizontalHeaderItem(tw, 3), "4");
-    xqTw_headerTextEq(XTableWidget_horizontalHeaderItem(tw, 4), "5");
-    xqTw_headerTextEq(XTableWidget_horizontalHeaderItem(tw, 0), "A");
+    xqTw_headerTextEq(XTableWidget_horizontalHeaderItemText(tw, 3), "4");
+    xqTw_headerTextEq(XTableWidget_horizontalHeaderItemText(tw, 4), "5");
+    xqTw_headerTextEq(XTableWidget_horizontalHeaderItemText(tw, 0), "A");
 
     /* ③ 标签数 < 列数（既有行为不变）：只覆盖前两个，第三列保持 C。 */
     XTableWidget_setHorizontalHeaderLabels(tw, two, 2);
-    xqTw_headerTextEq(XTableWidget_horizontalHeaderItem(tw, 0), "X");
-    xqTw_headerTextEq(XTableWidget_horizontalHeaderItem(tw, 1), "Y");
-    xqTw_headerTextEq(XTableWidget_horizontalHeaderItem(tw, 2), "C");
-    xqTw_headerTextEq(XTableWidget_horizontalHeaderItem(tw, 3), "4");
+    xqTw_headerTextEq(XTableWidget_horizontalHeaderItemText(tw, 0), "X");
+    xqTw_headerTextEq(XTableWidget_horizontalHeaderItemText(tw, 1), "Y");
+    xqTw_headerTextEq(XTableWidget_horizontalHeaderItemText(tw, 2), "C");
+    xqTw_headerTextEq(XTableWidget_horizontalHeaderItemText(tw, 3), "4");
+
+    XClassDelete((XClass*)tw);
+}
+
+/* ==================== [2026-12-11 第七波 TABLE] 水平表头条目 + 点击时序 ==================== */
+
+/** @brief 水平表头条目对象契约（Qt qtablewidget.cpp:2085-2105/:325-328/:701-719）。
+ *  @details 旧 X 实现把同名入口当文本标签（非空且带 section+1 回落）⇒
+ *  未设置与文本「1」不可区分、role 数据面全丢。本用例逐条钉住：
+ *  未设/越界 => NULL；set 接管条目（view 回写）、越界列扩列、模型 DisplayRole
+ *  镜像条目文本、role 面可读；set(NULL) => take+delete 且回落 1 基列号。
+ *  旧文本入口改名 *HeaderItemText 后仍保留 section+1 回落。 */
+XQ_TEST(XTableWidget, horizontalHeaderItemObjectContract)
+{
+    XTableWidget* tw = XTableWidget_create(NULL, 0);
+    XAbstractItemModel* tm;
+    XTableWidgetItem* it;
+    XTableWidgetItem* it2;
+    XTableWidgetItem* it3;
+    XString* txt;
+    XColor red;
+    XColor got;
+    XQ_REQUIRE(tw != NULL);
+    XTableWidget_setColumnCount(tw, 2);
+    tm = XTableWidget_model(tw);
+    XQ_REQUIRE(tm != NULL);
+
+    /* 未设 / 越界 / 负值：条目面 NULL（旧行为返回非空 XString -> 红）。 */
+    XQ_CHECK(XTableWidget_horizontalHeaderItem(tw, 0) == NULL);
+    XQ_CHECK(XTableWidget_horizontalHeaderItem(tw, 1) == NULL);
+    XQ_CHECK(XTableWidget_horizontalHeaderItem(tw, 9) == NULL);
+    XQ_CHECK(XTableWidget_horizontalHeaderItem(tw, -1) == NULL);
+    /* 文本便捷入口仍回落 1 基列号。 */
+    txt = XTableWidget_horizontalHeaderItemText(tw, 0);
+    XQ_REQUIRE(txt != NULL);
+    xqTw_headerTextEq(txt, "1"); /* helper 内部释放 txt。 */
+
+    it = XTableWidgetItem_create_utf8("列甲", XTableWidgetItem_Type);
+    it2 = XTableWidgetItem_create_utf8("列丁", XTableWidgetItem_Type);
+    it3 = XTableWidgetItem_create_utf8("列戊", XTableWidgetItem_Type);
+    XQ_REQUIRE(it != NULL && it2 != NULL && it3 != NULL);
+
+    /* Qt 文档：必要时扩列到 column+1（qtablewidget.cpp:2091-2105）。 */
+    XTableWidget_setHorizontalHeaderItem(tw, 3, it2);
+    XQ_EQ_I64(XTableWidget_columnCount(tw), 4);
+    XQ_CHECK(XTableWidget_horizontalHeaderItem(tw, 3) == it2);
+    XQ_CHECK(XTableWidgetItem_tableWidget(it2) == tw);
+
+    XTableWidget_setHorizontalHeaderItem(tw, 0, it);
+    XQ_CHECK(XTableWidget_horizontalHeaderItem(tw, 0) == it); /* 借用同指针。 */
+    XQ_CHECK(XTableWidgetItem_tableWidget(it) == tw);
+    {
+        const char* face = XAbstractItemModel_headerData_2(tm, 0, 0);
+        XQ_CHECK(face != NULL && strcmp(face, "列甲") == 0);
+    }
+
+    /* role 面可用：前景色可读；DisplayRole 写经通知面回写模型 + 文本入口。 */
+    XColor_init_rgb(&red, 0xC0, 0x00, 0x00, 0xFF);
+    XTableWidgetItem_setForeground(it, &red);
+    got = XTableWidgetItem_foreground(it);
+    XQ_EQ_I64((int)XColor_rgba(&got), (int)XColor_rgba(&red));
+    XTableWidgetItem_setText_utf8(it, "列甲改");
+    {
+        const char* face = XAbstractItemModel_headerData_2(tm, 0, 0);
+        XQ_CHECK(face != NULL && strcmp(face, "列甲改") == 0);
+    }
+    txt = XTableWidget_horizontalHeaderItemText(tw, 0);
+    XQ_REQUIRE(txt != NULL);
+    xqTw_headerTextEq(txt, "列甲改");
+
+    /* 替换：旧条目解绑删除、新条目接管（不读已释放的旧指针）。 */
+    XTableWidget_setHorizontalHeaderItem(tw, 0, it3);
+    XQ_CHECK(XTableWidget_horizontalHeaderItem(tw, 0) == it3);
+    XQ_CHECK(XTableWidgetItem_tableWidget(it3) == tw);
+    {
+        const char* face = XAbstractItemModel_headerData_2(tm, 0, 0);
+        XQ_CHECK(face != NULL && strcmp(face, "列戊") == 0);
+    }
+
+    /* set(NULL) = delete take：条目面回落 NULL、文本回落 1 基列号。 */
+    XTableWidget_setHorizontalHeaderItem(tw, 0, NULL);
+    XQ_CHECK(XTableWidget_horizontalHeaderItem(tw, 0) == NULL);
+    txt = XTableWidget_horizontalHeaderItemText(tw, 0);
+    XQ_REQUIRE(txt != NULL);
+    xqTw_headerTextEq(txt, "1");
+
+    XClassDelete((XClass*)tw);
+}
+
+/* 点击时序探针（Qt: clicked 在同格释放发；pressed 在按压发；activated
+   双击发）。全局计数在每条用例开头显式清零。 */
+static int g_twClickHits;
+static int g_twClickedRow;
+static int g_twClickedCol;
+static int g_twItemClickHits;
+static int g_twPressHits;
+static int g_twActHits;
+static int g_twCellActHits;
+static int g_twActRow;
+static int g_twActCol;
+
+static void xqTw_cellClickSlot(XObject* receiver, XVarList* args)
+{
+    (void)receiver;
+    ++g_twClickHits;
+    if (args) {
+        XVarList_args_2(args, int, row, int, col);
+        g_twClickedRow = row;
+        g_twClickedCol = col;
+    }
+}
+
+static void xqTw_itemClickSlot(XObject* receiver, XVarList* args)
+{
+    (void)receiver; (void)args;
+    ++g_twItemClickHits;
+}
+
+static void xqTw_cellPressSlot(XObject* receiver, XVarList* args)
+{
+    (void)receiver; (void)args;
+    ++g_twPressHits;
+}
+
+static void xqTw_cellActSlot(XObject* receiver, XVarList* args)
+{
+    (void)receiver;
+    ++g_twCellActHits;
+    if (args) {
+        XVarList_args_2(args, int, row, int, col);
+        g_twActRow = row;
+        g_twActCol = col;
+    }
+}
+
+static void xqTw_itemActSlot(XObject* receiver, XVarList* args)
+{
+    (void)receiver; (void)args;
+    ++g_twActHits;
+}
+
+/** @brief 合成鼠标事件（x/y 为表格局部坐标，含 40px 行号列 + 24px 表头带）。 */
+static void xqTw_mouse(XTableWidget* tw, XEventType type, int x, int y)
+{
+    XMouseEvent me;
+    XPoint pos;
+    XPoint_init(&pos, x, y);
+    XMouseEvent_init(&me, type, XMouseButton_LeftButton, 0, pos);
+    me.m_buttons = XMouseButton_LeftButton;
+    XObject_event_base((XObject*)tw, (XEvent*)&me);
+}
+
+/** @brief clicked 只在左键同格释放发（Qt qabstractitemview.cpp:1965/1983-1985）。
+ *  @details 旧 X 在按压当刻发 clicked，且「按下后移出再释放」也算点击；
+ *  三条断言分别杀死「按压即发」「移出仍发」「同格不发」。 */
+XQ_TEST(XTableWidget, clickedFiresOnSameCellReleaseOnly)
+{
+    XTableWidget* tw = xqTw_make3x3();
+    XQ_REQUIRE(tw != NULL);
+    g_twClickHits = 0; g_twItemClickHits = 0; g_twPressHits = 0;
+    g_twClickedRow = -1; g_twClickedCol = -1;
+    XObject_connect((XObject*)tw, XSignal(XTableWidget_cellClicked_signal),
+                    (XObject*)tw, xqTw_cellClickSlot, XConnectionType_Direct);
+    XObject_connect((XObject*)tw, XSignal(XTableWidget_itemClicked_signal),
+                    (XObject*)tw, xqTw_itemClickSlot, XConnectionType_Direct);
+    XObject_connect((XObject*)tw, XSignal(XTableWidget_cellPressed_signal),
+                    (XObject*)tw, xqTw_cellPressSlot, XConnectionType_Direct);
+
+    /* 按压：只发 pressed，不发 clicked。 */
+    xqTw_mouse(tw, XEVENT_TYPE_MOUSE_BUTTON_PRESS, 60, 36);
+    XQ_EQ_I64(g_twPressHits, 1);
+    XQ_EQ_I64(g_twClickHits, 0);
+    XQ_EQ_I64(g_twItemClickHits, 0);
+
+    /* 按下 (0,0) 后移到 (0,1) 释放：旧行为此时发 clicked -> 红。 */
+    xqTw_mouse(tw, XEVENT_TYPE_MOUSE_BUTTON_RELEASE, 150, 36);
+    XQ_EQ_I64(g_twClickHits, 0);
+    XQ_EQ_I64(g_twItemClickHits, 0);
+
+    /* 同格按压 + 释放：恰好一次，载荷 (0,0)。 */
+    xqTw_mouse(tw, XEVENT_TYPE_MOUSE_BUTTON_PRESS, 60, 36);
+    xqTw_mouse(tw, XEVENT_TYPE_MOUSE_BUTTON_RELEASE, 60, 36);
+    XQ_EQ_I64(g_twClickHits, 1);
+    XQ_EQ_I64(g_twItemClickHits, 1);
+    XQ_EQ_I64(g_twClickedRow, 0);
+    XQ_EQ_I64(g_twClickedCol, 0);
+
+    XClassDelete((XClass*)tw);
+}
+
+/** @brief 双击同条目补发 activated + 尾随释放抑制 clicked（Qt
+ *  qabstractitemview.cpp:2020-2024）；键盘 Return 路径仍独立发一次，
+ *  与双击路径互斥不双发。 */
+XQ_TEST(XTableWidget, doubleClickActivatesThenSuppressesTrailingClick)
+{
+    XTableWidget* tw = xqTw_make3x3();
+    XKeyEvent ke;
+    XQ_REQUIRE(tw != NULL);
+    g_twClickHits = 0; g_twItemClickHits = 0; g_twActHits = 0;
+    g_twCellActHits = 0; g_twActRow = -1; g_twActCol = -1;
+    XObject_connect((XObject*)tw, XSignal(XTableWidget_cellClicked_signal),
+                    (XObject*)tw, xqTw_cellClickSlot, XConnectionType_Direct);
+    XObject_connect((XObject*)tw, XSignal(XTableWidget_itemClicked_signal),
+                    (XObject*)tw, xqTw_itemClickSlot, XConnectionType_Direct);
+    XObject_connect((XObject*)tw, XSignal(XTableWidget_cellActivated_signal),
+                    (XObject*)tw, xqTw_cellActSlot, XConnectionType_Direct);
+    XObject_connect((XObject*)tw, XSignal(XTableWidget_itemActivated_signal),
+                    (XObject*)tw, xqTw_itemActSlot, XConnectionType_Direct);
+
+    /* 双击命中 (0,0)：旧 X 无 activated -> 红。 */
+    xqTw_mouse(tw, XEVENT_TYPE_MOUSE_BUTTON_DBL_CLICK, 60, 36);
+    XQ_EQ_I64(g_twActHits, 1);
+    XQ_EQ_I64(g_twCellActHits, 1);
+    XQ_EQ_I64(g_twActRow, 0);
+    XQ_EQ_I64(g_twActCol, 0);
+
+    /* 双击尾随同格释放：不补 clicked（releaseFromDoubleClick）。 */
+    xqTw_mouse(tw, XEVENT_TYPE_MOUSE_BUTTON_RELEASE, 60, 36);
+    XQ_EQ_I64(g_twClickHits, 0);
+    XQ_EQ_I64(g_twItemClickHits, 0);
+
+    /* 键盘路径独立：一次 Return 恰好一次 activated（不双发）。 */
+    g_twActHits = 0; g_twCellActHits = 0;
+    XTableWidget_setCurrentCell(tw, 0, 0);
+    XKeyEvent_init(&ke, XEVENT_TYPE_KEY_PRESS, XKey_Return, 0);
+    XObject_event_base((XObject*)tw, (XEvent*)&ke);
+    XQ_EQ_I64(g_twActHits, 1);
+    XQ_EQ_I64(g_twCellActHits, 1);
 
     XClassDelete((XClass*)tw);
 }
@@ -1969,6 +2416,651 @@ XQ_TEST(XTableWidget, delegatePaintCarriesWordWrapFeature)
     XClassDeinit((XClass*)&probe);
     XClassDelete((XClass*)tw);
 }
+#endif /* XSTYLE_ON */
+
+/* ==================== ⑯ ROWQSS：行头段 ::section 命中 + 无 QSS 像素恒等
+ * （2026-12-10，矩阵 L5130 残差） ==================== */
+
+#if XSTYLE_ON
+
+/* 对齐依据（本机 Qt 6.8.3 源码实读）：
+ * - qcommonstyle.cpp:2192-2208：CE_Header 内部先
+ *   `proxy()->drawControl(CE_HeaderSection, header, p, widget)` 再经
+ *   SE_HeaderLabel 矩形 `proxy()->drawControl(CE_HeaderLabel, &subopt,
+ *   p, widget)` ——Section/Label 两趟是 QCommonStyle 的内部分派；
+ * - qstylesheetstyle.cpp:4103-4120：QSS 的 `::section` 命中只发生在
+ *   CE_HeaderSection / CE_HeaderLabel 两趟（伪元素
+ *   PseudoElement_HeaderViewSection，qstylesheetstyle.cpp:184——
+ *   [2026-12-10 返修订正] 定义点在 qstylesheetstyle.cpp 非 _p.h，本机
+ *   grep 实读：_p.h 全文零匹配，qstylesheetstyle.cpp:184 为
+ *   `PseudoElement_HeaderViewSection,`；消费点 :4094/:4095/:4105/
+ *   :4130/:5344/:6263；子控件名
+ *   "section" 见 qstylesheetstyle.cpp:273）⇒ 单趟 CE_Header 绕开命中
+ *   分支 ⇒ 旧行头完全吃不到 ::section（矩阵 L5130 残差）；
+ * - qtablewidget.cpp 全文无 drawControl/paintSection（行头段绘制来自
+ *   继承链：qheaderview.cpp:2984 `style()->drawControl(QStyle::CE_Header,
+ *   &opt, painter, this)`）；
+ * - qheaderview.cpp:2922-2934：段 position 由
+ *   isFirstVisibleSection/isLastVisibleSection（**可见段**）派生，
+ *   first&&last ⇒ OnlyOneSection，否则 Beginning/Middle/End。
+ *
+ * 锁三条：
+ * ① 无 QSS：行头段两趟直调与旧单趟 CE_Header **逐像素一致**
+ *    （「旧路径仿真样式」把两趟还原成单趟 CE_Header 转发给
+ *    XCommonStyle——与改前代码同一条底层路径；两帧 grab diff==0）；
+ * ② `XTableWidget::section { background: … }` 命中行头段带（改前必红）；
+ * ③ 同一 QSS 下行头与列头都命中。
+ *
+ * [选择器名（2026-12-12 已闭合）] `QHeaderView::section` 现经**受限
+ * 元素名别名**命中宿主 XTableWidget 的行头/列头绘制（引擎侧
+ * XStyleSheetStyle.c 的 xsss_headerSectionAlias + CE_Header 补两趟；
+ * 只对 `::section` 查询放行，控件级 `QHeaderView { … }` 不扩面）——
+ * 锁见 ④ qHeaderViewAliasMatchesSection。后代链
+ * `QTableWidget QHeaderView::section` / `QTableView QHeaderView::section`
+ * / `QTableWidget > QHeaderView::section` 亦已由
+ * xsss_headerVirtualHost + xsss_headerAncestorAlias 命中（锁见 ⑤
+ * qHeaderViewDescendantChainMatchesSection）；绘制端 widget 实参仍是
+ * 宿主 XTableWidget 本身（X 行头不是独立子控件），故 `QHeaderView`
+ * 的控件级规则/对象名/真实子件事件与几何语义仍不等价（登记在案，
+ * SP-10 未落地）；本条只声明 **`::section` 选择器名与后代链**不再有界。
+ * 另 [color-only 有界行为（实证 2026-12-10）]：`::section { color: … }`
+ * 单独出现时**行头条带**像素不变（行号墨迹仍由视图手绘：行头选项
+ * m_text 恒空，QSS 标签趟对空文本不落墨，XStyleSheetStyle.c
+ * xsssHdr_drawSectionHeader 的 `if (option->m_text && option->m_text[0])`
+ * 分支）；**列头段带**的缺省标签（无条目时合成 section+1）会吃到
+ * color 变色——同一 QSS、同一 widget，列头标签趟带非空文本属 Qt 对齐
+ * 行为，② 内分区断言双锁。 */
+
+#define XQROW_HEADER_H 24  /**< 宿主表头带高缺省（XTableWidget.c:48
+                            *   XTW_HEADER_H 实读）。 */
+#define XQROW_ROW_H   24   /**< 统一行高缺省（XTableWidget.c:47
+                            *   XTW_DEFAULT_ROW_HEIGHT 实读）。 */
+#define XQROW_VHW    40    /**< 行号列固定宽（显式设置，免字体测量漂移）。 */
+#define XQROW_TABLE_W 240  /**< 表宽（=40 行号列 + 2×100 列）。 */
+#define XQROW_TABLE_H 140  /**< 表高（=24 表头带 + 3×24 行 + 44 富余）。 */
+
+/* ---- 垂直段捕获（m_section/m_position 锁：Qt :2922-2934 折算）---- */
+static int g_xqRowPos[4];        /**< 每行最近一次捕获的 position。 */
+static bool g_xqRowPosSeen[4];   /**< 每行 position 是否被捕获。 */
+static int g_xqRowSectionHits;   /**< 垂直 CE_HeaderSection 捕获总数。 */
+
+/** @brief 旧路径仿真样式：行头段两趟 → 旧单趟 CE_Header。
+ *  @details CE_HeaderSection(orientation==1) 记 option 后按
+ *           XClass_Parent 转调 XCommonStyle 的 **CE_Header**（= 改前
+ *           代码 `XStyle_drawControl_base(vstyle, XStyleCE_Header,…)`
+ *           落到 VXCommonStyle_drawControl CE_Header 分支的同一条底层
+ *           路径）；CE_HeaderLabel(orientation==1) 直接吞掉（旧路径
+ *           无此趟；m_text 恒空 ⇒ 旧 CE_Header 内部标签趟本就不产出
+ *           像素）。其余 CE 原样转发父类。
+ *           注意不能走 XStyle_drawControl_base 转发——它按**对象自身
+ *           虚表**分派（XStyle.c xstyle_callControl 实读）⇒ 会递归回
+ *           本覆写；本文件既有探针样式的父类转调同款（XClass_Parent）。 */
+XCLASS_DEFINE_BEGING(XQTwRowOldPathStyle)
+XCLASS_DEFINE_EXTEND_END(XQTwRowOldPathStyle, XCommonStyle)
+
+typedef struct XQTwRowOldPathStyle
+{
+    XCommonStyle m_base; /**< 基类；必须是第一个成员。 */
+} XQTwRowOldPathStyle;
+
+static void xqRow_oldPathDrawControl(XStyle* self, int ce,
+                                     const XStyleOption* option,
+                                     XPainter* painter,
+                                     const XWidget* widget)
+{
+    if (option && option->m_optionType == XStyleOptionType_Header) {
+        const XStyleOptionHeader* hdr = (const XStyleOptionHeader*)option;
+        if (hdr->m_orientation == 1) { /* 垂直：行头段（行号列）。 */
+            if (ce == XStyleCE_HeaderSection) {
+                ++g_xqRowSectionHits;
+                if (hdr->m_section >= 0 && hdr->m_section < 4) {
+                    g_xqRowPos[hdr->m_section] = hdr->m_position;
+                    g_xqRowPosSeen[hdr->m_section] = true;
+                }
+                XClass_Parent(XCommonStyle, EXStyle_DrawControl,
+                              void (*)(XStyle*, int, const XStyleOption*,
+                                       XPainter*, const XWidget*))
+                    (self, XStyleCE_Header, option, painter, widget);
+                return;
+            }
+            if (ce == XStyleCE_HeaderLabel) return; /* 旧路径无此趟。 */
+        }
+    }
+    XClass_Parent(XCommonStyle, EXStyle_DrawControl,
+                  void (*)(XStyle*, int, const XStyleOption*, XPainter*,
+                           const XWidget*))(self, ce, option, painter,
+                                            widget);
+}
+
+static XVtable* XQTwRowOldPathStyle_class_init(void)
+{
+    XVTABLE_INIT_DEFAULT(XQTwRowOldPathStyle)
+    XVTABLE_INHERIT_XCLASS(XCommonStyle);
+    XVTABLE_OVERLOAD_DEFAULT(EXStyle_DrawControl, xqRow_oldPathDrawControl);
+    return XVTABLE_DEFAULT;
+}
+
+/** @brief 堆上建旧路径仿真样式（调用方 XClassDelete）。 */
+static XQTwRowOldPathStyle* xqRow_createOldPathStyle(void)
+{
+    XQTwRowOldPathStyle* style = (XQTwRowOldPathStyle*)XMemory_malloc(
+        sizeof(XQTwRowOldPathStyle), XCLASS_DEFAULT_MEMORY_TYPE);
+    if (!style) return NULL;
+    XMemset(style, 0, sizeof(*style));
+    XCommonStyle_init(&style->m_base);
+    XClassSetVtable(style, XQTwRowOldPathStyle);
+    Set_Class_Memory(style, XCLASS_DEFAULT_MEMORY_TYPE);
+    Set_Class_IsHeap(style, true);
+    return style;
+}
+
+/** @brief 建标准表（行号列开、宽 40；N 行 × 2 列、列宽 100）。 */
+static XTableWidget* xqRow_makeTable(int rows)
+{
+    XTableWidget* tw = XTableWidget_create(NULL, 0);
+    if (!tw) return NULL;
+    XTableWidget_setRowCount(tw, rows);
+    XTableWidget_setColumnCount(tw, 2);
+    XTableWidget_setVerticalHeaderVisible(tw, true);
+    XTableWidget_setVerticalHeaderWidth(tw, XQROW_VHW);
+    XTableView_setColumnWidth(&tw->m_base, 0, 100);
+    XTableView_setColumnWidth(&tw->m_base, 1, 100);
+    XWidget_resize((XWidget*)tw, XQROW_TABLE_W, XQROW_TABLE_H);
+    return tw;
+}
+
+/** @brief 两幅离屏图逐像素差异数；尺寸不一致/空指针返回 -1。 */
+static int xqRow_imageDiff(const XImage* a, const XImage* b)
+{
+    int x;
+    int y;
+    int diff = 0;
+    if (!a || !b) return -1;
+    if (XImage_width(a) != XImage_width(b) ||
+        XImage_height(a) != XImage_height(b))
+        return -1;
+    for (y = 0; y < XImage_height(a); ++y)
+        for (x = 0; x < XImage_width(a); ++x)
+            if (XImage_pixel(a, x, y) != XImage_pixel(b, x, y)) ++diff;
+    return diff;
+}
+
+/** @brief 区间 [x0,x1)×[y0,y1) 内等于 color 的像素数。 */
+static int xqRow_countColor(const XImage* img, int x0, int y0, int x1,
+                            int y1, uint32_t color)
+{
+    int x;
+    int y;
+    int n = 0;
+    if (!img) return 0;
+    if (x0 < 0) x0 = 0;
+    if (y0 < 0) y0 = 0;
+    if (x1 > XImage_width(img)) x1 = XImage_width(img);
+    if (y1 > XImage_height(img)) y1 = XImage_height(img);
+    for (y = y0; y < y1; ++y)
+        for (x = x0; x < x1; ++x)
+            if (XImage_pixel(img, x, y) == color) ++n;
+    return n;
+}
+
+/** @brief 区间 [x0,x1)×[y0,y1) 内异于 ref 的像素数（墨迹取证）。 */
+static int xqRow_countNotColor(const XImage* img, int x0, int y0, int x1,
+                               int y1, uint32_t ref)
+{
+    int x;
+    int y;
+    int n = 0;
+    if (!img) return 0;
+    if (x0 < 0) x0 = 0;
+    if (y0 < 0) y0 = 0;
+    if (x1 > XImage_width(img)) x1 = XImage_width(img);
+    if (y1 > XImage_height(img)) y1 = XImage_height(img);
+    for (y = y0; y < y1; ++y)
+        for (x = x0; x < x1; ++x)
+            if (XImage_pixel(img, x, y) != ref) ++n;
+    return n;
+}
+
+/** @brief 两图在区间 [x0,x1)×[y0,y1) 内的逐像素差异数（区域 diff）。 */
+static int xqRow_imageDiffRegion(const XImage* a, const XImage* b,
+                                 int x0, int y0, int x1, int y1)
+{
+    int x;
+    int y;
+    int diff = 0;
+    if (!a || !b) return -1;
+    if (XImage_width(a) != XImage_width(b) ||
+        XImage_height(a) != XImage_height(b))
+        return -1;
+    if (x1 > XImage_width(a)) x1 = XImage_width(a);
+    if (y1 > XImage_height(a)) y1 = XImage_height(a);
+    for (y = y0; y < y1; ++y)
+        for (x = x0; x < x1; ++x)
+            if (XImage_pixel(a, x, y) != XImage_pixel(b, x, y)) ++diff;
+    return diff;
+}
+
+/** ① 无 QSS：行头段两趟直调 == 旧单趟 CE_Header（逐像素 diff==0）。
+ *  附带锁：段 position 折算（可见行首/中/末 + 单行 OnlyOne）与手绘
+ *  行号墨迹仍在。 */
+XQ_TEST(XTableWidget, vHeaderNoQssPixelIdentity)
+{
+    XTableWidget* tw = xqRow_makeTable(3);
+    XTableWidget* tw1 = xqRow_makeTable(1);
+    XQTwRowOldPathStyle* oldStyle;
+    XStyle* plain;
+    XImage* a;
+    XImage* b;
+    XImage* b1;
+    XQ_REQUIRE(tw != NULL && tw1 != NULL);
+
+    /* 旧路径仿真帧（同时捕获垂直段 option）：行头段单趟 CE_Header。 */
+    oldStyle = xqRow_createOldPathStyle();
+    XQ_REQUIRE(oldStyle != NULL);
+    XWidget_setStyle((XWidget*)tw, (XStyle*)oldStyle);
+    g_xqRowSectionHits = 0;
+    XMemset(g_xqRowPos, 0, sizeof(g_xqRowPos));
+    XMemset(g_xqRowPosSeen, 0, sizeof(g_xqRowPosSeen));
+    a = XWidget_grab((XWidget*)tw);
+    XQ_REQUIRE(a != NULL);
+    XQ_EQ_I64(g_xqRowSectionHits, 3);
+    XQ_CHECK(g_xqRowPosSeen[0] && g_xqRowPosSeen[1] && g_xqRowPosSeen[2]);
+    XQ_EQ_I64(g_xqRowPos[0], XStyleOptionHeaderSectionPosition_Beginning);
+    XQ_EQ_I64(g_xqRowPos[1], XStyleOptionHeaderSectionPosition_Middle);
+    XQ_EQ_I64(g_xqRowPos[2], XStyleOptionHeaderSectionPosition_End);
+
+    /* 单行表 ⇒ OnlyOneSection（Qt :2928-2929 first&&last 分支）。 */
+    XWidget_setStyle((XWidget*)tw1, (XStyle*)oldStyle);
+    g_xqRowSectionHits = 0;
+    XMemset(g_xqRowPos, 0, sizeof(g_xqRowPos));
+    XMemset(g_xqRowPosSeen, 0, sizeof(g_xqRowPosSeen));
+    b1 = XWidget_grab((XWidget*)tw1);
+    XQ_REQUIRE(b1 != NULL);
+    XQ_EQ_I64(g_xqRowSectionHits, 1);
+    XQ_CHECK(g_xqRowPosSeen[0]);
+    XQ_EQ_I64(g_xqRowPos[0], XStyleOptionHeaderSectionPosition_OnlyOneSection);
+    XClassDelete((XClass*)b1);
+    XWidget_setStyle((XWidget*)tw1, NULL);
+    XClassDelete((XClass*)tw1);
+
+    /* 新路径帧：普通 XCommonStyle（行头段两趟直调）。 */
+    XWidget_setStyle((XWidget*)tw, NULL);
+    XClassDelete((XClass*)oldStyle);
+    plain = (XStyle*)XCommonStyle_create();
+    XQ_REQUIRE(plain != NULL);
+    XWidget_setStyle((XWidget*)tw, plain);
+    b = XWidget_grab((XWidget*)tw);
+    XQ_REQUIRE(b != NULL);
+
+    /* 核心断言：两趟直调与旧单趟逐像素一致（含表体/列头/角区全图）。 */
+    XQ_EQ_I64(xqRow_imageDiff(a, b), 0);
+
+    /* 行头段带不变式（新路径帧取证）：
+     * - 段底边线色 == 列头段底边线色（同为 xcs_drawHeaderSection 的
+     *   Dark 分界线，两帧同源）；
+     * - 段内仍有行号墨迹（x=4 起、baseline=cy+rh-8 的手绘文本路径
+     *   未被两趟拆分破坏）。 */
+    XQ_EQ_I64(XImage_pixel(b, XQROW_VHW - 1,
+                           XQROW_HEADER_H + XQROW_ROW_H - 1),
+              XImage_pixel(b, XQROW_VHW + 10, XQROW_HEADER_H - 1));
+    XQ_CHECK_MSG(xqRow_countNotColor(
+                    b, 2, XQROW_HEADER_H + 1,
+                    XQROW_VHW - 1, XQROW_HEADER_H + XQROW_ROW_H - 1,
+                    XImage_pixel(b, 1, XQROW_HEADER_H + 2)) > 0,
+                "行号墨迹丢失（手绘文本路径被破坏）");
+
+    XClassDelete((XClass*)a);
+    XClassDelete((XClass*)b);
+    XWidget_setStyle((XWidget*)tw, NULL);
+    XClassDelete((XClass*)plain);
+    XClassDelete((XClass*)tw);
+}
+
+/** ② `XTableWidget::section { background: … }` 命中行头段带（改前必红：
+ *  旧行头单趟 CE_Header 绕开 QSS 的 ::section 命中分支）。附带锁：
+ *  元素名隔离（不向表体泄漏）与 color-only 有界行为（不改行头像素）。 */
+XQ_TEST(XTableWidget, vHeaderSectionQssHitsRowBand)
+{
+    XTableWidget* tw = xqRow_makeTable(3);
+    XStyle* base;
+    XStyleSheetStyle* qss;
+    XImage* plainImg;
+    XImage* shot;
+    XQ_REQUIRE(tw != NULL);
+    base = (XStyle*)XCommonStyle_create();
+    qss = XStyleSheetStyle_create();
+    XQ_REQUIRE(base != NULL && qss != NULL);
+    /* 底层样式借用（不取得所有权 ⇒ 自释放）。 */
+    XStyleSheetStyle_setSourceStyle(qss, base);
+
+    /* 对照帧：无 QSS（普通底样式）。 */
+    XWidget_setStyle((XWidget*)tw, base);
+    plainImg = XWidget_grab((XWidget*)tw);
+    XQ_REQUIRE(plainImg != NULL);
+
+    XQ_REQUIRE(XStyleSheetStyle_setStyleSheet(
+        qss, "XTableWidget::section { background: #00FF00; }\n"));
+    XWidget_setStyle((XWidget*)tw, (XStyle*)qss);
+    shot = XWidget_grab((XWidget*)tw);
+    XQ_REQUIRE(shot != NULL);
+
+    /* 行头段带命中：条带出现规则底色。 */
+    XQ_CHECK_MSG(xqRow_countColor(shot, 0, XQROW_HEADER_H,
+                                  XQROW_VHW - 1,
+                                  XQROW_HEADER_H + 3 * XQROW_ROW_H - 1,
+                                  0xFF00FF00u) > 0,
+                 "行头段未命中 XTableWidget::section 底色（L5130 残差"
+                 "未收窄）");
+    /* 元素名隔离：规则只作用于段，不向表体单元格泄漏。 */
+    XQ_EQ_I64(xqRow_countColor(shot, XQROW_VHW,
+                               XQROW_HEADER_H + 3 * XQROW_ROW_H,
+                               XQROW_TABLE_W, XQROW_TABLE_H,
+                               0xFF00FF00u), 0);
+
+    /* [color-only 有界行为（实证订正）] `::section { color: … }` 单独
+     * 出现 ⇒ 行头条带与无 QSS 对照帧逐像素一致（样式层标签趟对空文本
+     * 不落墨，行号墨迹仍由视图手绘）；列头段带缺省标签变色（标签趟
+     * 带非空文本，Qt 对齐）。 */
+    XQ_REQUIRE(XStyleSheetStyle_setStyleSheet(
+        qss, "XTableWidget::section { color: #FF0000; }\n"));
+    {
+        /* [2026-12-10 实证订正] color-only 时**行头条带**逐像素不变，
+         * 但**列头段带**的缺省标签（"1"/"2"，无条目时由
+         * XTableWidget_horizontalHeaderItem 合成 section+1——
+         * XTableWidget.c:3304-3322 实读）经标签趟吃到规则 color 变红
+         * （Qt 的 ::section color 同样作用于表头标签，行为对齐非漂移）。
+         * 故分区域断言：行头条带 diff==0（有界差异本体）+ 列头带
+         * diff>0（color 声明确实被段标签消费，规则活着）。 */
+        XImage* shot2 = XWidget_grab((XWidget*)tw);
+        XQ_REQUIRE(shot2 != NULL);
+        XQ_EQ_I64(xqRow_imageDiffRegion(plainImg, shot2,
+                                        0, XQROW_HEADER_H,
+                                        XQROW_VHW - 1,
+                                        XQROW_HEADER_H + 3 * XQROW_ROW_H),
+                  0);
+        XQ_CHECK_MSG(xqRow_imageDiffRegion(plainImg, shot2,
+                                           XQROW_VHW, 0,
+                                           XQROW_TABLE_W,
+                                           XQROW_HEADER_H - 1) > 0,
+                     "color-only 未被列头标签消费（::section color 死了）");
+        XClassDelete((XClass*)shot2);
+    }
+
+    XClassDelete((XClass*)shot);
+    XClassDelete((XClass*)plainImg);
+    XWidget_setStyle((XWidget*)tw, NULL);
+    XClassDelete((XClass*)qss);
+    XClassDelete((XClass*)base);
+    XClassDelete((XClass*)tw);
+}
+
+/** ③ 同一 QSS 下行头与列头都命中（两段带同色规则双命中）。 */
+XQ_TEST(XTableWidget, vHeaderAndHHeaderHitSameQss)
+{
+    XTableWidget* tw = xqRow_makeTable(3);
+    XStyle* base;
+    XStyleSheetStyle* qss;
+    XImage* shot;
+    XQ_REQUIRE(tw != NULL);
+    base = (XStyle*)XCommonStyle_create();
+    qss = XStyleSheetStyle_create();
+    XQ_REQUIRE(base != NULL && qss != NULL);
+    XStyleSheetStyle_setSourceStyle(qss, base);
+    XQ_REQUIRE(XStyleSheetStyle_setStyleSheet(
+        qss, "XTableWidget::section { background: #0000FF; }\n"));
+    XWidget_setStyle((XWidget*)tw, (XStyle*)qss);
+    shot = XWidget_grab((XWidget*)tw);
+    XQ_REQUIRE(shot != NULL);
+
+    /* 行头段带命中（蓝）。 */
+    XQ_CHECK_MSG(xqRow_countColor(shot, 0, XQROW_HEADER_H,
+                                  XQROW_VHW - 1,
+                                  XQROW_HEADER_H + 3 * XQROW_ROW_H - 1,
+                                  0xFF0000FFu) > 0,
+                 "行头段带未命中 ::section（行头侧）");
+    /* 列头段带命中（蓝；x 从行号列右缘起，避开角按钮区）。 */
+    XQ_CHECK_MSG(xqRow_countColor(shot, XQROW_VHW, 0,
+                                  XQROW_TABLE_W, XQROW_HEADER_H - 1,
+                                  0xFF0000FFu) > 0,
+                 "列头段带未命中 ::section（列头侧）");
+    /* 表体不命中（元素名隔离）。 */
+    XQ_EQ_I64(xqRow_countColor(shot, XQROW_VHW,
+                               XQROW_HEADER_H + 3 * XQROW_ROW_H,
+                               XQROW_TABLE_W, XQROW_TABLE_H,
+                               0xFF0000FFu), 0);
+
+    XClassDelete((XClass*)shot);
+    XWidget_setStyle((XWidget*)tw, NULL);
+    XClassDelete((XClass*)qss);
+    XClassDelete((XClass*)base);
+    XClassDelete((XClass*)tw);
+}
+
+/** ④ 受限别名：`QHeaderView::section` 与 `XTableWidget::section` 命中一致
+ *  （矩阵 L5140「选择器名」残差的闭合锁）。
+ *
+ *  Qt 用户写 `QHeaderView::section`：QTableWidget 的行头/列头在 Qt 里是
+ *  QHeaderView 子控件绘制的段；本库行头/列头由宿主表两趟
+ *  CE_HeaderSection/Label 自绘（widget 实参是 XTableWidget 本身）⇒
+ *  元素名精确比较永不命中（既有有界差异）。框架在元素名匹配处加**受限
+ *  别名表**（QHeaderView→XHeaderView/XTableWidget、
+ *  QTableCornerButton→XTableCornerButton，XStyleSheetStyle.c
+ *  xsss_headerSectionAlias），只对 `::section` 查询放行；既有 X 类名
+ *  命中路径不变（先精确比较，不等才查别名）。
+ *
+ *  锁四条：
+ *  ① `XTableWidget::section { background: … }` 行头+列头命中（对照组，
+ *     既有路径不回归；表体零泄漏）；
+ *  ② `QHeaderView::section { 同声明 }` 行头+列头命中（改前必红）；
+ *  ③ 两条规则出图**逐像素一致**（同控件/同声明，唯一差异是选择器名）
+ *     ——「命中一致」的直接像素证据；
+ *  ④ 受限范围：无伪元素的控件级 `QHeaderView { background: … }` 不
+ *     放行别名 ⇒ 与无规则对照帧逐像素一致（否则宿主表会被当成
+ *     QHeaderView 画满表体）。 */
+XQ_TEST(XTableWidget, qHeaderViewAliasMatchesSection)
+{
+    XTableWidget* tw = xqRow_makeTable(3);
+    XStyle* base;
+    XStyleSheetStyle* qss;
+    XImage* plainImg;
+    XImage* xShot;
+    XImage* qShot;
+    XImage* ctlShot;
+    XQ_REQUIRE(tw != NULL);
+    base = (XStyle*)XCommonStyle_create();
+    qss = XStyleSheetStyle_create();
+    XQ_REQUIRE(base != NULL && qss != NULL);
+    XStyleSheetStyle_setSourceStyle(qss, base);
+
+    /* 对照帧：普通底样式（无 QSS）。 */
+    XWidget_setStyle((XWidget*)tw, base);
+    plainImg = XWidget_grab((XWidget*)tw);
+    XQ_REQUIRE(plainImg != NULL);
+    XWidget_setStyle((XWidget*)tw, (XStyle*)qss);
+
+    /* ① 既有 X 类名路径（不回归）：行头段带 + 列头段带命中，表体零泄漏。 */
+    XQ_REQUIRE(XStyleSheetStyle_setStyleSheet(
+        qss, "XTableWidget::section { background: #00FF00; }\n"));
+    xShot = XWidget_grab((XWidget*)tw);
+    XQ_REQUIRE(xShot != NULL);
+    XQ_CHECK_MSG(xqRow_countColor(xShot, 0, XQROW_HEADER_H,
+                                  XQROW_VHW - 1,
+                                  XQROW_HEADER_H + 3 * XQROW_ROW_H - 1,
+                                  0xFF00FF00u) > 0,
+                 "行头段未命中 XTableWidget::section（既有路径回归）");
+    XQ_CHECK_MSG(xqRow_countColor(xShot, XQROW_VHW, 0,
+                                  XQROW_TABLE_W, XQROW_HEADER_H - 1,
+                                  0xFF00FF00u) > 0,
+                 "列头段未命中 XTableWidget::section（既有路径回归）");
+    XQ_EQ_I64(xqRow_countColor(xShot, XQROW_VHW,
+                               XQROW_HEADER_H + 3 * XQROW_ROW_H,
+                               XQROW_TABLE_W, XQROW_TABLE_H,
+                               0xFF00FF00u), 0);
+
+    /* ②/③ Qt 选择器名：同一控件、同一声明 ⇒ 与 ① 出图逐像素一致。 */
+    XQ_REQUIRE(XStyleSheetStyle_setStyleSheet(
+        qss, "QHeaderView::section { background: #00FF00; }\n"));
+    qShot = XWidget_grab((XWidget*)tw);
+    XQ_REQUIRE(qShot != NULL);
+    XQ_CHECK_MSG(xqRow_countColor(qShot, 0, XQROW_HEADER_H,
+                                  XQROW_VHW - 1,
+                                  XQROW_HEADER_H + 3 * XQROW_ROW_H - 1,
+                                  0xFF00FF00u) > 0,
+                 "行头段未命中 QHeaderView::section（受限别名未闭合）");
+    XQ_CHECK_MSG(xqRow_countColor(qShot, XQROW_VHW, 0,
+                                  XQROW_TABLE_W, XQROW_HEADER_H - 1,
+                                  0xFF00FF00u) > 0,
+                 "列头段未命中 QHeaderView::section（受限别名未闭合）");
+    XQ_EQ_I64(xqRow_countColor(qShot, XQROW_VHW,
+                               XQROW_HEADER_H + 3 * XQROW_ROW_H,
+                               XQROW_TABLE_W, XQROW_TABLE_H,
+                               0xFF00FF00u), 0);
+    XQ_EQ_I64(xqRow_imageDiff(xShot, qShot), 0);
+
+    /* ④ 受限范围：控件级（无伪元素）`QHeaderView { … }` 不放行别名。 */
+    XQ_REQUIRE(XStyleSheetStyle_setStyleSheet(
+        qss, "QHeaderView { background: #FF0000; }\n"));
+    ctlShot = XWidget_grab((XWidget*)tw);
+    XQ_REQUIRE(ctlShot != NULL);
+    XQ_EQ_I64(xqRow_imageDiff(plainImg, ctlShot), 0);
+
+    XClassDelete((XClass*)ctlShot);
+    XClassDelete((XClass*)qShot);
+    XClassDelete((XClass*)xShot);
+    XClassDelete((XClass*)plainImg);
+    XWidget_setStyle((XWidget*)tw, NULL);
+    XClassDelete((XClass*)qss);
+    XClassDelete((XClass*)base);
+    XClassDelete((XClass*)tw);
+}
+
+/** ⑤ 后代链：`QTableWidget QHeaderView::section` / `QTableView
+ *  QHeaderView::section` / `QTableWidget > QHeaderView::section` 与
+ *  单段 `QHeaderView::section` 逐像素一致（矩阵 L5140 后代选择器残差
+ *  的 QSS 匹配面闭合）。
+ *
+ *  Qt 架构依据：QTableView 自建两个 QHeaderView 子控件（vertical 先、
+ *  horizontal 后，qtableview.cpp:581-589），表头段由该子控件
+ *  paintSection 绘制（qheaderview.cpp:2958-2982，widget 实参=子控件）；
+ *  QStyleSheetStyle 的 nodeNames 以实际 QObject 父链生成节点名
+ *  （qstylesheetstyle.cpp:1550-1565）⇒ `QTableWidget QHeaderView::section`
+ *  的末段节点为表头子件、祖先段节点为其 parent（宿主表）。
+ *
+ *  本库宿主表自绘行/列头（widget 实参=宿主表本身），故引擎在
+ *  `::section` 查询中把宿主表视为「虚拟表头子件」（
+ *  XStyleSheetStyle.c 的 xsss_headerVirtualHost）：末段命中宿主表后，
+ *  向祖先段导航的第一步原地停留（虚拟子件 parent=宿主表），后续再沿
+ *  真实父链上溯；`QTableWidget`/`QTableView` 祖先元素名由受限别名
+ *  映射到 XTableWidget/XTableView（仅 section 查询放行）。
+ *
+ *  锁五条：
+ *  ① 基准 `QHeaderView::section { background: … }` 行头+列头命中、
+ *     表体零泄漏（既有单段别名不回归）；
+ *  ② `QTableWidget QHeaderView::section` 与 ① 逐像素一致；
+ *  ③ `QTableView QHeaderView::section` 同（XTableWidget 派生自
+ *     XTableView，对齐 Qt QTableWidget 派生自 QTableView）；
+ *  ④ 子代组合符 `QTableWidget > QHeaderView::section` 同（Qt 里表头
+ *     子件的 parent 就是宿主表）；
+ *  ⑤ 负向：控件级后代链 `QTableWidget QHeaderView { background: … }`
+ *     不放行（否则宿主表体会被当表头画）——与无规则对照帧逐像素一致。 */
+XQ_TEST(XTableWidget, qHeaderViewDescendantChainMatchesSection)
+{
+    XTableWidget* tw = xqRow_makeTable(3);
+    XStyle* base;
+    XStyleSheetStyle* qss;
+    XImage* plainImg;
+    XImage* baseShot;
+    XImage* widgetShot;
+    XImage* viewShot;
+    XImage* childShot;
+    XImage* ctlShot;
+    XQ_REQUIRE(tw != NULL);
+    base = (XStyle*)XCommonStyle_create();
+    qss = XStyleSheetStyle_create();
+    XQ_REQUIRE(base != NULL && qss != NULL);
+    XStyleSheetStyle_setSourceStyle(qss, base);
+
+    /* 对照帧：普通底样式（无 QSS）。 */
+    XWidget_setStyle((XWidget*)tw, base);
+    plainImg = XWidget_grab((XWidget*)tw);
+    XQ_REQUIRE(plainImg != NULL);
+    XWidget_setStyle((XWidget*)tw, (XStyle*)qss);
+
+    /* ① 基准：单段受限别名 `QHeaderView::section`。 */
+    XQ_REQUIRE(XStyleSheetStyle_setStyleSheet(
+        qss, "QHeaderView::section { background: #00FF00; }\n"));
+    baseShot = XWidget_grab((XWidget*)tw);
+    XQ_REQUIRE(baseShot != NULL);
+    XQ_CHECK_MSG(xqRow_countColor(baseShot, 0, XQROW_HEADER_H,
+                                  XQROW_VHW - 1,
+                                  XQROW_HEADER_H + 3 * XQROW_ROW_H - 1,
+                                  0xFF00FF00u) > 0,
+                 "行头段未命中 QHeaderView::section（基准帧）");
+    XQ_CHECK_MSG(xqRow_countColor(baseShot, XQROW_VHW, 0,
+                                  XQROW_TABLE_W, XQROW_HEADER_H - 1,
+                                  0xFF00FF00u) > 0,
+                 "列头段未命中 QHeaderView::section（基准帧）");
+    XQ_EQ_I64(xqRow_countColor(baseShot, XQROW_VHW,
+                               XQROW_HEADER_H + 3 * XQROW_ROW_H,
+                               XQROW_TABLE_W, XQROW_TABLE_H,
+                               0xFF00FF00u), 0);
+
+    /* ② `QTableWidget QHeaderView::section`：与基准逐像素一致。 */
+    XQ_REQUIRE(XStyleSheetStyle_setStyleSheet(
+        qss, "QTableWidget QHeaderView::section"
+             " { background: #00FF00; }\n"));
+    widgetShot = XWidget_grab((XWidget*)tw);
+    XQ_REQUIRE(widgetShot != NULL);
+    XQ_CHECK_MSG(xqRow_countColor(widgetShot, 0, XQROW_HEADER_H,
+                                  XQROW_VHW - 1,
+                                  XQROW_HEADER_H + 3 * XQROW_ROW_H - 1,
+                                  0xFF00FF00u) > 0,
+                 "行头段未命中 QTableWidget QHeaderView::section");
+    XQ_CHECK_MSG(xqRow_countColor(widgetShot, XQROW_VHW, 0,
+                                  XQROW_TABLE_W, XQROW_HEADER_H - 1,
+                                  0xFF00FF00u) > 0,
+                 "列头段未命中 QTableWidget QHeaderView::section");
+    XQ_EQ_I64(xqRow_countColor(widgetShot, XQROW_VHW,
+                               XQROW_HEADER_H + 3 * XQROW_ROW_H,
+                               XQROW_TABLE_W, XQROW_TABLE_H,
+                               0xFF00FF00u), 0);
+    XQ_EQ_I64(xqRow_imageDiff(baseShot, widgetShot), 0);
+
+    /* ③ `QTableView QHeaderView::section`（派生类祖先）。 */
+    XQ_REQUIRE(XStyleSheetStyle_setStyleSheet(
+        qss, "QTableView QHeaderView::section"
+             " { background: #00FF00; }\n"));
+    viewShot = XWidget_grab((XWidget*)tw);
+    XQ_REQUIRE(viewShot != NULL);
+    XQ_EQ_I64(xqRow_imageDiff(baseShot, viewShot), 0);
+
+    /* ④ 子代组合符：表头子件 parent 即宿主表（Qt 同构）。 */
+    XQ_REQUIRE(XStyleSheetStyle_setStyleSheet(
+        qss, "QTableWidget > QHeaderView::section"
+             " { background: #00FF00; }\n"));
+    childShot = XWidget_grab((XWidget*)tw);
+    XQ_REQUIRE(childShot != NULL);
+    XQ_EQ_I64(xqRow_imageDiff(baseShot, childShot), 0);
+
+    /* ⑤ 负向：控件级后代链不放行（表体不得被当表头画）。 */
+    XQ_REQUIRE(XStyleSheetStyle_setStyleSheet(
+        qss, "QTableWidget QHeaderView { background: #FF0000; }\n"));
+    ctlShot = XWidget_grab((XWidget*)tw);
+    XQ_REQUIRE(ctlShot != NULL);
+    XQ_EQ_I64(xqRow_imageDiff(plainImg, ctlShot), 0);
+
+    XClassDelete((XClass*)ctlShot);
+    XClassDelete((XClass*)childShot);
+    XClassDelete((XClass*)viewShot);
+    XClassDelete((XClass*)widgetShot);
+    XClassDelete((XClass*)baseShot);
+    XClassDelete((XClass*)plainImg);
+    XWidget_setStyle((XWidget*)tw, NULL);
+    XClassDelete((XClass*)qss);
+    XClassDelete((XClass*)base);
+    XClassDelete((XClass*)tw);
+}
+
 #endif /* XSTYLE_ON */
 
 #endif /* XGUI_ON && XWIDGET_ON && XTABLEWIDGET_ON */

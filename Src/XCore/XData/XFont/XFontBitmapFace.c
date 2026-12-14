@@ -6,6 +6,7 @@
 #if XFONT_FREETYPE_ON
 
 #include "XFontBitmapFace.h"
+#include "XMemory.h"
 #include "XFont.h"
 #include "XFontFace_Protected.h"
 #include "XStringUtils.h" /* XStrcmp：库内字符串原语（外部依赖约束） */
@@ -68,7 +69,7 @@ static void XFontBitmapFace_unpack(const uint8_t* source, uint8_t* dest,
                                    int rowBytes)
 {
     int y;
-    memset(dest, 0, (size_t)rowBytes * (size_t)dsc->box_h);
+    XMemset(dest, 0, (size_t)rowBytes * (size_t)dsc->box_h);
     for (y = 0; y < dsc->box_h; ++y)
     {
         int x;
@@ -215,14 +216,14 @@ static bool VXFontBitmapFace_loadGlyph(const XFontFace* base,
         if (!provider->m_data->glyph_bitmap || outSize < bitmapSize)
             return false;
         if (XFontBitmapFace_packedBytes(dsc, info.m_bpp) == bitmapSize)
-            memcpy(out, provider->m_data->glyph_bitmap + dsc->bitmap_index,
+            XMemcpy(out, provider->m_data->glyph_bitmap + dsc->bitmap_index,
                    bitmapSize);
         else
             XFontBitmapFace_unpack(provider->m_data->glyph_bitmap +
                                        dsc->bitmap_index, out, dsc,
                                    info.m_bpp, (int)rowBytes);
         if (bitmapSize < outSize)
-            memset(out + bitmapSize, 0, outSize - bitmapSize);
+            XMemset(out + bitmapSize, 0, outSize - bitmapSize);
         return true;
     }
     dsc->bitmap_index = 0;
@@ -279,7 +280,7 @@ static void VXFontBitmapFace_move(XFontBitmapFace* dest, XFontBitmapFace* src)
     if (!dest || !src || dest == src || !XClassGetVtable((XClass*)src))
         return;
     VXFontBitmapFace_copy(dest, src);
-    memset(&src->m_provider, 0, sizeof(src->m_provider));
+    XMemset(&src->m_provider, 0, sizeof(src->m_provider));
     src->m_file = false;
     src->m_class.m_kind = XFontFace_None;
     src->m_class.m_family = NULL;
@@ -305,7 +306,7 @@ void XFontBitmapFace_init(XFontBitmapFace* self,
 {
     if (!self)
         return;
-    memset(self, 0, sizeof(*self));
+    XMemset(self, 0, sizeof(*self));
     XClass_init((XClass*)self);
     XClassSetVtable(self, XFontBitmapFace);
     self->m_class.m_kind = XFontFace_Bitmap;

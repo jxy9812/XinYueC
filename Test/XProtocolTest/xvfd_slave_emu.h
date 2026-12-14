@@ -356,7 +356,7 @@ static XvfdM512Server* xvfdM512Server_create(XvfdSlaveEmu* em)
     XvfdM512Server* s =
         (XvfdM512Server*)XMalloc_System(sizeof(XvfdM512Server));
     if (!s) return NULL;
-    memset(s, 0, sizeof(*s));
+    XMemset(s, 0, sizeof(*s));
     XModbusTcpServer_init(&s->m_base);
     XClassGetVtable(s) = XvfdM512Server_class_init();
     Set_Class_Memory(s, XCLASS_DEFAULT_MEMORY_TYPE);
@@ -378,7 +378,7 @@ static bool xvfdSlaveEmuCreate(XvfdSlaveEmu* em, int brand, uint16_t* outPort)
 {
     XVariant* a;
     XVariant* p;
-    memset(em, 0, sizeof(*em));
+    XMemset(em, 0, sizeof(*em));
     em->m_brand = brand;
     em->m_state = 2;            /* ATV61：Switch on disabled */
     em->m_m512State = 3;        /* M512：停机 */
@@ -557,7 +557,7 @@ static void xvfdSlaveEmuTick(XvfdSlaveEmu* em)
         /* ===== M512：手册语义（附录1 特殊地址区 + 快捷遥测） ===== */
         uint16_t cmd = xvfdEmuGet(em, 0x2000);
         uint16_t cmdSrc = xvfdEmuGet(em, 0xF002);   /* P0.02 命令源（2=通讯） */
-        int hz010;   /* 0.1Hz 定点（实机标定：0x1001 单位是 0.1Hz） */
+        int hz010;   /* 0.1Hz 定点（设定% × P0.10 的中间量） */
         int16_t setpct;
         if (cmd != em->m_lastCmd) {
             em->m_lastCmd = cmd;
@@ -576,8 +576,11 @@ static void xvfdSlaveEmuTick(XvfdSlaveEmu* em)
          * 矛盾，设备层的运行阶段推导（加速中/减速中/正在停机）被带偏。
          * [注意 0x101F 不清零] 那是**主频率 X（设定频率显示源）**，真机停机
          * 后仍保留旧给定（现场实测 48.6Hz 残留），不能跟着归零。 */
+        /* 运行频率 0x1001 单位 = **0.01Hz**（÷100；2026-11-10 板端真机实测定案：
+         * 给定 20% ⇒ 10.0Hz ⇒ raw=1000）。旧夹具按 0.1Hz 回 raw=100 ⇒ 设备
+         * 解码成 1.0Hz ⇒ 设定/输出差恒 > 死区 ⇒ 永远"加速中"，启动态断言全红。 */
         xvfdEmuPut(em, 0x1001,
-                   (uint16_t)((em->m_m512State == 3 ? 0 : hz010) & 0xFFFF)); /* 运行频率 0.1Hz */
+                   (uint16_t)((em->m_m512State == 3 ? 0 : hz010 * 10) & 0xFFFF));
         xvfdEmuPut(em, 0x1002, 5400);          /* 母线电压 0.1V → 540.0V */
         xvfdEmuPut(em, 0x1003, 380);           /* 输出电压 1V → 380V */
         xvfdEmuPut(em, 0x1004, 100);           /* 输出电流 0.01A → 1.00A */

@@ -13,8 +13,11 @@
  *             - Qt 6.8.3 源码 qtabwidget.cpp：
  *               basicSize（:802-811 横放/竖放两套组合公式）、
  *               sizeHint（:837-878 全部**可见页签**的页 sizeHint 取大 +
- *               页签条 sizeHint（usesScrollButtons 时夹 200）+ 角部件）、
- *               minimumSizeHint（:880-908 页栈最小尺寸 + 页签条最小尺寸）、
+ *               页签条 sizeHint（usesScrollButtons 时夹 200）+ **可见**
+ *               角部件）、
+ *               minimumSizeHint（:880-908 页栈最小尺寸 + 页签条最小尺寸 +
+ *               **可见**角部件）、setTabVisible（:553-568 隐页显式隐页 /
+ *               全隐藏后无可见页 / 复显走 setCurrentIndex 并显页）、
  *               heightForWidth（:910-953 竖放先扣条宽，再逐页
  *               heightForWidth 取大）、hasHeightForWidth（:224-236 自身
  *               策略 || 页栈）、setTabAutoHide/isAutoHidden（:163-167）、
@@ -179,6 +182,79 @@ XQ_TEST(XTabWidget, defaultsAndTabClamp)
     XCoreApplication_sendPostedEvents(NULL, XEVENT_TYPE_DEFERRED_DELETE);
 }
 
+/* ============ ①-b setTabVisible 驱动页显隐（qtabwidget.cpp:553-568） =====
+ * 依据：QTabWidget::setTabVisible 原文四步——
+ *   `QWidget *widget = d->stack->widget(index);`
+ *   `bool currentVisible = d->tabs->isTabVisible(d->tabs->currentIndex());`
+ *   `d->tabs->setTabVisible(index, visible);`
+ *   `if (!visible) { if (widget) widget->setVisible(false); }`
+ *   `else if (!currentVisible) { setCurrentIndex(index);
+ *                               if (widget) widget->setVisible(true); }`
+ *   `setUpLayout();`
+ * 旧实现只转发页签条 ⇒ ① 隐藏最后一个可见页签时页容器仍可见（全隐后
+ * 仍有"可见页"）；② 从全隐藏态复显页签时页容器仍隐藏、当前索引不动。
+ * 复显走 setCurrentIndex(index) 且**末步显式 setVisible(true)** 是必须的：
+ * 页签条当前索引可能仍停在该页签（全隐藏态 QTabBar 不改选），此时
+ * setCurrentIndex 同值早退不发 currentChanged（qtabbar.cpp:1405-1406）。 */
+XQ_TEST(XTabWidget, setTabVisibleDrivesPageVisibility)
+{
+    XTabWidget* tw = XTabWidget_create(NULL, 0);
+    XWidget* page1;
+    XWidget* page2;
+
+    XQ_REQUIRE(tw != NULL);
+    page1 = XWidget_create(NULL, 0);
+    page2 = XWidget_create(NULL, 0);
+    XQ_REQUIRE(page1 && page2);
+    XWidget_setGeometry((XWidget*)tw, 0, 0, 320, 240);
+    XQ_EQ_I64(XTabWidget_addTab_2(tw, page1, "一"), 0);
+    XQ_EQ_I64(XTabWidget_addTab_2(tw, page2, "二"), 1);
+    /* 生效可见性（XWidget_isVisible = QWidget::isVisible）要求祖先已显示。 */
+    XWidget_show((XWidget*)tw);
+    XQ_EQ_I64(XTabWidget_currentIndex(tw), 0);
+    XQ_CHECK(XWidget_isVisible(page1));
+    XQ_CHECK(!XWidget_isVisible(page2));
+
+    /* 隐藏当前页签（尚有其它可见页签）：页签条改选右邻并发 currentChanged
+     * ⇒ 页容器由切页路径联动（旧实现也通过，保留作契约基线）。 */
+    XTabWidget_setTabVisible(tw, 0, false);
+    XQ_EQ_I64(XTabWidget_currentIndex(tw), 1);
+    XQ_CHECK(!XWidget_isVisible(page1));
+    XQ_CHECK(XWidget_isVisible(page2));
+
+    /* 隐藏最后一个可见页签 ⇒ 全隐藏：页签条不改选不发信号
+     * （XTabBar.c:4008-4018 同 Qt），页容器必须由 setTabVisible 显式隐藏
+     * （Qt `if (!visible) if (widget) widget->setVisible(false);`）。
+     * 旧实现此处页 2 仍可见 -> 本断言杀旧行为。 */
+    XTabWidget_setTabVisible(tw, 1, false);
+    XQ_CHECK(!XWidget_isVisible(page2));
+    XQ_CHECK(!XWidget_isVisible(page1));
+    XQ_EQ_I64(XTabWidget_currentIndex(tw), 1); /* 全隐不改选（QTabBar 口径） */
+
+    /* 从全隐藏态复显**索引仍等于条当前索引**的页签：setCurrentIndex 同值
+     * 早退，Qt 末步显式 setVisible(true) 是唯一显页途径（qtabwidget.cpp:
+     * 562-566）。旧实现页 2 仍隐藏 -> 本断言杀旧行为。 */
+    XTabWidget_setTabVisible(tw, 1, true);
+    XQ_EQ_I64(XTabWidget_currentIndex(tw), 1);
+    XQ_CHECK(XWidget_isVisible(page2));
+    XQ_CHECK(!XWidget_isVisible(page1));
+
+    /* 再全隐后复显**另一页签**：currentVisible=false ⇒ 走 setCurrentIndex
+     * 改选（页签条发 currentChanged），当前索引与可见页一并迁移。 */
+    XTabWidget_setTabVisible(tw, 1, false);
+    XQ_CHECK(!XWidget_isVisible(page2));
+    XTabWidget_setTabVisible(tw, 0, true);
+    XQ_EQ_I64(XTabWidget_currentIndex(tw), 0);
+    XQ_CHECK(XWidget_isVisible(page1));
+    XQ_CHECK(!XWidget_isVisible(page2));
+
+    XTabWidget_clear(tw);
+    XClassDelete((XClass*)page1);
+    XClassDelete((XClass*)page2);
+    XClassDelete((XClass*)tw);
+    XCoreApplication_sendPostedEvents(NULL, XEVENT_TYPE_DEFERRED_DELETE);
+}
+
 /* ==================== ② sizeHint/minimumSizeHint 按全部页 + 方位 ======= */
 
 /** @brief CT_TabWidget 的 sizeFromContents padding 增量。
@@ -280,7 +356,17 @@ XQ_TEST(XTabWidget, sizeHintAllPagesAndPositions)
     barHint = XWidget_sizeHint_base((XWidget*)XTabWidget_tabBar(tw));
 
     /* 角部件参与首选尺寸（横放：宽含角件宽，高取角件高与条高较大者；
-     * padding 照加）。 */
+     * padding 照加）。[2026-12-10] Qt 三处尺寸计算都以
+     * `cornerWidget->isVisible()` 为闸（qtabwidget.cpp:845-848/:885-888/
+     * :921-924），而 QWidget::isVisible 在祖先未显示时恒 false
+     * （qwidget.cpp:8381-8382 仅父链可见时才 show_helper；
+     * qwidget.h:876 isVisible = WA_WState_Visible）⇒ 先把容器 show 出来，
+     * 角件才按「可见」计入（X 侧 XWidget_isVisible 同口径，
+     * 见 XWidget.c:992-1002）。 */
+    XWidget_show((XWidget*)tw);
+    /* show 会走 polish；条提示按 show 后的实际值取（防样式度量在
+     * polish 时落定导致旧值偏差）。 */
+    barHint = XWidget_sizeHint_base((XWidget*)XTabWidget_tabBar(tw));
     {
         XWidget* corner = XWidget_create(NULL, 0);
         XSize cornerHint;
@@ -288,6 +374,7 @@ XQ_TEST(XTabWidget, sizeHintAllPagesAndPositions)
         XSize_init(&cornerHint, 40, 30);
         XWidget_setSizeHint(corner, &cornerHint);
         XTabWidget_setCornerWidget(tw, corner, XTABWIDGET_CORNER_TOPRIGHT);
+        XQ_CHECK(XWidget_isVisible(corner));
         hint = XWidget_sizeHint_base((XWidget*)tw);
         XQ_CHECK(hint.width >= 500 + XTW_CT_TABWIDGET_PADDING);
         XQ_EQ_I64(hint.height,
@@ -300,6 +387,100 @@ XQ_TEST(XTabWidget, sizeHintAllPagesAndPositions)
     XTabWidget_clear(tw);
     XClassDelete((XClass*)page1);
     XClassDelete((XClass*)page2);
+    XClassDelete((XClass*)tw);
+    XCoreApplication_sendPostedEvents(NULL, XEVENT_TYPE_DEFERRED_DELETE);
+}
+
+/* ============ ②-b 隐藏角件不计入 sizeHint/minimumSizeHint ==============
+ * 依据：Qt 三处尺寸计算只在角件 `isVisible()` 时取 lc/rc——
+ *   sizeHint        `if (d->rightCornerWidget && d->rightCornerWidget->isVisible())`
+ *                   （qtabwidget.cpp:845-848）
+ *   minimumSizeHint 同闸（qtabwidget.cpp:885-888）
+ *   heightForWidth  同闸（qtabwidget.cpp:921-924）
+ * 旧实现只要角件槽位非空就计入（xtabwidget_cornerHint 无可见性闸）
+ * ⇒ 隐藏角件后 sizeHint/minimumSizeHint 仍带角件尺寸（宽/高被撑大）。
+ * 角件尺寸取到必然改变两条 hint 的量级（宽 400 > 页/条宽、高 200 > 条高），
+ * 从而断言能直接杀死旧行为。 */
+XQ_TEST(XTabWidget, hiddenCornerExcludedFromSizeHints)
+{
+    XTabWidget* tw = XTabWidget_create(NULL, 0);
+    XWidget* page;
+    XWidget* corner;
+    XSize pageHint;
+    XSize pageMin;
+    XSize cornerHint;
+    XSize cornerMin;
+    XSize barHint;
+    XSize barMin;
+    XSize hint;
+    XSize minHint;
+
+    XQ_REQUIRE(tw != NULL);
+    page = XWidget_create(NULL, 0);
+    corner = XWidget_create(NULL, 0);
+    XQ_REQUIRE(page && corner);
+    XWidget_setGeometry((XWidget*)tw, 0, 0, 640, 480);
+    XSize_init(&pageHint, 100, 80);
+    XSize_init(&pageMin, 40, 20);
+    XWidget_setSizeHint(page, &pageHint);
+    XWidget_setMinimumSizeHint(page, &pageMin);
+    XQ_EQ_I64(XTabWidget_addTab_2(tw, page, "页"), 0);
+    /* 生效可见性要求祖先已显示：角件 isVisible=false 时 Qt 本就不计入。 */
+    XWidget_show((XWidget*)tw);
+    barHint = XWidget_sizeHint_base((XWidget*)XTabWidget_tabBar(tw));
+    barMin = XWidget_minimumSizeHint_base((XWidget*)XTabWidget_tabBar(tw));
+    XSize_init(&cornerHint, 400, 200);
+    XSize_init(&cornerMin, 300, 150);
+    XWidget_setSizeHint(corner, &cornerHint);
+    XWidget_setMinimumSizeHint(corner, &cornerMin);
+    XTabWidget_setCornerWidget(tw, corner, XTABWIDGET_CORNER_TOPRIGHT);
+    XQ_CHECK(XWidget_isVisible(corner));
+
+    /* 可见角件：横放 basicSize = max(页宽, 条宽+角宽)、页高+max(条高,角高)，
+     * 末尾 CT_TabWidget padding（qtabwidget.cpp:824-831/:868-871）。 */
+    hint = XWidget_sizeHint_base((XWidget*)tw);
+    XQ_EQ_I64(hint.width,
+              (100 > barHint.width + 400 ? 100 : barHint.width + 400) +
+                  XTW_CT_TABWIDGET_PADDING);
+    XQ_EQ_I64(hint.height,
+              80 + (barHint.height > 200 ? barHint.height : 200) +
+                  XTW_CT_TABWIDGET_PADDING);
+    minHint = XWidget_minimumSizeHint_base((XWidget*)tw);
+    XQ_EQ_I64(minHint.width,
+              (40 > barMin.width + 300 ? 40 : barMin.width + 300) +
+                  XTW_CT_TABWIDGET_PADDING);
+    XQ_EQ_I64(minHint.height,
+              20 + (barMin.height > 150 ? barMin.height : 150) +
+                  XTW_CT_TABWIDGET_PADDING);
+
+    /* 隐藏角件：Qt 三处尺寸计算都按 isVisible 过滤 ⇒ 两条 hint 回到
+     * 无角件口径。旧实现仍带 400x200 / 300x150 角件 -> 本断言杀旧行为。 */
+    XWidget_hide(corner);
+    XQ_CHECK(!XWidget_isVisible(corner));
+    hint = XWidget_sizeHint_base((XWidget*)tw);
+    XQ_EQ_I64(hint.width,
+              (100 > barHint.width ? 100 : barHint.width) +
+                  XTW_CT_TABWIDGET_PADDING);
+    XQ_EQ_I64(hint.height,
+              80 + barHint.height + XTW_CT_TABWIDGET_PADDING);
+    minHint = XWidget_minimumSizeHint_base((XWidget*)tw);
+    XQ_EQ_I64(minHint.width,
+              (40 > barMin.width ? 40 : barMin.width) +
+                  XTW_CT_TABWIDGET_PADDING);
+    XQ_EQ_I64(minHint.height,
+              20 + barMin.height + XTW_CT_TABWIDGET_PADDING);
+
+    /* 复显角件：重新计入（Qt 同闸双向生效）。 */
+    XWidget_show(corner);
+    hint = XWidget_sizeHint_base((XWidget*)tw);
+    XQ_EQ_I64(hint.height,
+              80 + (barHint.height > 200 ? barHint.height : 200) +
+                  XTW_CT_TABWIDGET_PADDING);
+
+    XTabWidget_setCornerWidget(tw, NULL, XTABWIDGET_CORNER_TOPRIGHT);
+    XTabWidget_clear(tw);
+    XClassDelete((XClass*)corner);
+    XClassDelete((XClass*)page);
     XClassDelete((XClass*)tw);
     XCoreApplication_sendPostedEvents(NULL, XEVENT_TYPE_DEFERRED_DELETE);
 }
@@ -364,6 +545,46 @@ XQ_TEST(XTabWidget, heightForWidthFromPages)
     XWidget_setParent(plain, NULL, 0);
     XClassDelete((XClass*)wrap);
     XClassDelete((XClass*)plain);
+    XClassDelete((XClass*)tw);
+    XCoreApplication_sendPostedEvents(NULL, XEVENT_TYPE_DEFERRED_DELETE);
+}
+
+/* ==================== ③-b 退化宽度不钳 0 ====================
+ * 依据：QTabWidget::heightForWidth 的 `contentsWidth = width - padding.width()`
+ * （qtabwidget.cpp:939）对 width < padding.width() 的退化输入**不钳位**，
+ * 负内容宽直接交给页栈 heightForWidth（qstackedlayout.cpp:476-495）。
+ * 旧 X 实现把 contentsWidth / stackWidth 钳 0 ⇒ 页回调收到 0，与 Qt 的
+ * 负宽结果不同。本用例用线性回调（高 = 宽 + 100）放大该差异：
+ * width=1、padding=4 ⇒ Qt 页高 = -3 + 100 = 97；钳 0 则为 100。
+ */
+static int xtw_hfwLinearHandler(XWidget* widget, int width, void* userData)
+{
+    (void)widget;
+    (void)userData;
+    return width + 100;
+}
+
+XQ_TEST(XTabWidget, heightForWidthKeepsNegativeContentWidth)
+{
+    XTabWidget* tw = XTabWidget_create(NULL, 0);
+    XWidget* page;
+    XSize barHint;
+    int expected;
+
+    XQ_REQUIRE(tw != NULL);
+    page = XWidget_create(NULL, 0);
+    XQ_REQUIRE(page != NULL);
+    XWidget_setHeightForWidthHandler(page, xtw_hfwLinearHandler, NULL);
+    XQ_EQ_I64(XTabWidget_addTab_2(tw, page, "页"), 0);
+
+    barHint = XWidget_sizeHint_base((XWidget*)XTabWidget_tabBar(tw));
+    expected = (1 - XTW_CT_TABWIDGET_PADDING) + 100 + barHint.height +
+               XTW_CT_TABWIDGET_PADDING;
+    XQ_EQ_I64(XWidget_heightForWidth((XWidget*)tw, 1), expected);
+
+    XTabWidget_clear(tw);
+    XWidget_setParent(page, NULL, 0);
+    XClassDelete((XClass*)page);
     XClassDelete((XClass*)tw);
     XCoreApplication_sendPostedEvents(NULL, XEVENT_TYPE_DEFERRED_DELETE);
 }

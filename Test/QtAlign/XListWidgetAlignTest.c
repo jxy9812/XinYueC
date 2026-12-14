@@ -52,6 +52,19 @@ static void xqLw_rowChangedSlot(XObject* receiver, XVarList* args)
     g_lwRowChangedRow = row;
 }
 
+/** @brief itemEntered 单 int 载荷探针（对齐 Qt qlistwidget.h:237）。 */
+static int g_lwEnteredHits;
+static int g_lwEnteredRow;
+
+static void xqLw_enteredSlot(XObject* receiver, XVarList* args)
+{
+    (void)receiver;
+    ++g_lwEnteredHits;
+    if (!args) return;
+    XVarList_args_1(args, int, row);
+    g_lwEnteredRow = row;
+}
+
 /* ==================== 用例 ==================== */
 
 /** @brief 缺省值与条目增删（addItem/insertItem/takeItem/clear）。 */
@@ -328,6 +341,23 @@ static void xqLw_selChangedSlot(XObject* receiver, XVarList* args)
     ++g_lwSelChangedHits;
 }
 
+/** @brief currentItemChanged (new, previous) 成对载荷探针（QListWidget 的
+ *         currentItemChanged(int,int) 载荷同 Qt currentChanged(current,
+ *         previous) 经 _q_emitCurrentItemChanged 的映射口径）。 */
+static int g_lwCurItemHits;
+static int g_lwCurItemRow;
+static int g_lwCurItemPrev;
+
+static void xqLw_curItemSlot(XObject* receiver, XVarList* args)
+{
+    (void)receiver;
+    ++g_lwCurItemHits;
+    if (!args) return;
+    XVarList_args_2(args, int, row, int, prev);
+    g_lwCurItemRow = row;
+    g_lwCurItemPrev = prev;
+}
+
 /**
  * @brief      **选取变化必须发** itemSelectionChanged 与 currentRowChanged
  *             （对标 Qt 的两条直连桥）。
@@ -385,6 +415,271 @@ XQ_TEST(XListWidget, selectionSignalsFromSelectionModel)
                                         XItemSelectionModelSelectionFlag_NoUpdate);
     XQ_EQ_I64(g_lwRowChangedHits, 1);
 
+    XClassDelete((XClass*)lw);
+}
+
+/**
+ * @brief      〔2026-12-10 takeItem 返修〕取出条目时当前项的三个探针
+ *             场景（审计 3 场景：A/B/C 全取行 1）。
+ * @details    对标 Qt 6.8 takeItem（qlistmodel::take → beginRemoveRows/
+ *             endRemoveRows）的当前项迁移：
+ *             - **场景 A**（当前行 2 > 取出行 1）：持久索引**静默跟随**
+ *               上移一行（qitemselectionmodel_p.h:82 currentIndex 是
+ *               QPersistentModelIndex；信号只在当前项落在删除块内时才发，
+ *               qitemselectionmodel.cpp:649-664）⇒ 终态 currentRow=1、
+ *               当前项族**零发射**。旧实现多发一组当前项族信号（gap ②）。
+ *             - **场景 B**（当前行 1 == 取出行 1）：终态=**相邻合法行**
+ *               ——视图侧 rowsAboutToBeRemoved 先于选择模型接线
+ *               （QAbstractItemView::setModel :733 连视图槽、:759 才建
+ *               选择模型），SingleSelection 先向下找 next
+ *               （qabstractitemview.cpp:3536-3560 row=end+1）⇒ 删前行 2
+ *               删除后上移到行 1；信号载荷用**删前**坐标（信号在
+ *               beginRemoveRows 里发出）⇒ currentRowChanged(2)、
+ *               currentItemChanged(2,1)、终态 currentRow=1。旧实现终态
+ *               -1、载荷 (-1,previous)（gap ①）。
+ *             - **场景 C**（当前行 0 < 取出行 1）：当前项在删除块上方，
+ *               不动、零发射（同选区亦不变）。
+ */
+XQ_TEST(XListWidget, takeItemCurrentRowAdjacentMigration)
+{
+    XListWidget* lw;
+    XAbstractItemView* view;
+    XItemSelectionModel* sm;
+    XString* taken;
+
+    /* ---- 场景 A：current=2 take(1) ⇒ 静默跟随 currentRow=1、零发射。 */
+    lw = XListWidget_create_ex(XCLASS_DEFAULT_MEMORY_TYPE, NULL, 0);
+    XQ_REQUIRE(lw != NULL);
+    view = (XAbstractItemView*)&lw->m_base.m_base;
+    XListWidget_addItems(lw, (const char* const[]){ "a", "b", "c", NULL }, 3);
+    sm = XAbstractItemView_selectionModel(view);
+    XQ_REQUIRE(sm != NULL);
+    XObject_connect((XObject*)lw,
+                    XSignal(XListWidget_currentRowChanged_signal),
+                    (XObject*)lw, xqLw_rowChangedSlot,
+                    XConnectionType_Direct);
+    XObject_connect((XObject*)lw,
+                    XSignal(XListWidget_currentItemChanged_signal),
+                    (XObject*)lw, xqLw_curItemSlot,
+                    XConnectionType_Direct);
+    XObject_connect((XObject*)lw,
+                    XSignal(XListWidget_itemSelectionChanged_signal),
+                    (XObject*)lw, xqLw_selChangedSlot,
+                    XConnectionType_Direct);
+    XListWidget_setCurrentRow(lw, 2);
+    g_lwRowChangedHits = 0;
+    g_lwCurItemHits = 0;
+    g_lwSelChangedHits = 0;
+    taken = XListWidget_takeItem(lw, 1);
+    XQ_REQUIRE(taken != NULL);
+    XQ_EQ_STR(XString_toUtf8(taken), "b");
+    XClassDelete((XClass*)taken);
+    XQ_EQ_I64(XListWidget_count(lw), 2);
+    XQ_EQ_STR(XListWidget_item_2(lw, 0), "a");
+    XQ_EQ_STR(XListWidget_item_2(lw, 1), "c");
+    /* 终态：持久索引静默跟随 previous-1=1。 */
+    XQ_EQ_I64(XListWidget_currentRow(lw), 1);
+    XQ_EQ_I64(XListWidget_currentItem(lw), 1);
+    /* 静默：不发 currentRowChanged / currentItemChanged（杀旧行为：
+       旧实现此场景多发一组当前项族信号）。 */
+    XQ_EQ_I64(g_lwRowChangedHits, 0);
+    XQ_EQ_I64(g_lwCurItemHits, 0);
+    /* 选择平移路径照旧恰发一次 itemSelectionChanged。 */
+    XQ_EQ_I64(g_lwSelChangedHits, 1);
+    XQ_CHECK(XItemSelectionModel_isSelected(sm, 1, 0));
+    XClassDelete((XClass*)lw);
+
+    /* ---- 场景 B：current=1 take(1) ⇒ 终态下方相邻行 1、载荷删前坐标 2。 */
+    lw = XListWidget_create_ex(XCLASS_DEFAULT_MEMORY_TYPE, NULL, 0);
+    XQ_REQUIRE(lw != NULL);
+    view = (XAbstractItemView*)&lw->m_base.m_base;
+    XListWidget_addItems(lw, (const char* const[]){ "a", "b", "c", NULL }, 3);
+    sm = XAbstractItemView_selectionModel(view);
+    XQ_REQUIRE(sm != NULL);
+    XObject_connect((XObject*)lw,
+                    XSignal(XListWidget_currentRowChanged_signal),
+                    (XObject*)lw, xqLw_rowChangedSlot,
+                    XConnectionType_Direct);
+    XObject_connect((XObject*)lw,
+                    XSignal(XListWidget_currentItemChanged_signal),
+                    (XObject*)lw, xqLw_curItemSlot,
+                    XConnectionType_Direct);
+    XObject_connect((XObject*)lw,
+                    XSignal(XListWidget_itemSelectionChanged_signal),
+                    (XObject*)lw, xqLw_selChangedSlot,
+                    XConnectionType_Direct);
+    XListWidget_setCurrentRow(lw, 1);
+    g_lwRowChangedHits = 0;
+    g_lwRowChangedRow = -9;
+    g_lwCurItemHits = 0;
+    g_lwCurItemRow = -9;
+    g_lwCurItemPrev = -9;
+    g_lwSelChangedHits = 0;
+    taken = XListWidget_takeItem(lw, 1);
+    XQ_REQUIRE(taken != NULL);
+    XQ_EQ_STR(XString_toUtf8(taken), "b");
+    XClassDelete((XClass*)taken);
+    XQ_EQ_I64(XListWidget_count(lw), 2);
+    XQ_EQ_STR(XListWidget_item_2(lw, 1), "c");
+    /* 终态：删前 row+1=2 的行删除后上移到行 1（杀旧行为：旧终态 -1）。 */
+    XQ_EQ_I64(XListWidget_currentRow(lw), 1);
+    XQ_EQ_I64(XListWidget_currentItem(lw), 1);
+    /* 载荷用删前坐标：currentRowChanged(2)（杀旧行为：旧载荷 -1）。 */
+    XQ_EQ_I64(g_lwRowChangedHits, 1);
+    XQ_EQ_I64(g_lwRowChangedRow, 2);
+    /* currentItemChanged 成对 (删前 2, 前值 1)。 */
+    XQ_EQ_I64(g_lwCurItemHits, 1);
+    XQ_EQ_I64(g_lwCurItemRow, 2);
+    XQ_EQ_I64(g_lwCurItemPrev, 1);
+    /* itemSelectionChanged 总数仍 1（平移路径发；重选经内部闸不重复）。 */
+    XQ_EQ_I64(g_lwSelChangedHits, 1);
+    /* 新当前行同时被选中（setCurrentIndex(ClearAndSelect) 口径；
+       杀旧行为：旧实现不重选 ⇒ 行 1 无选中）。 */
+    XQ_CHECK(XItemSelectionModel_isSelected(sm, 1, 0));
+    XClassDelete((XClass*)lw);
+
+    /* ---- 场景 C：current=0 take(1) ⇒ 删除块上方，不动、零发射。 */
+    lw = XListWidget_create_ex(XCLASS_DEFAULT_MEMORY_TYPE, NULL, 0);
+    XQ_REQUIRE(lw != NULL);
+    view = (XAbstractItemView*)&lw->m_base.m_base;
+    XListWidget_addItems(lw, (const char* const[]){ "a", "b", "c", NULL }, 3);
+    sm = XAbstractItemView_selectionModel(view);
+    XQ_REQUIRE(sm != NULL);
+    XObject_connect((XObject*)lw,
+                    XSignal(XListWidget_currentRowChanged_signal),
+                    (XObject*)lw, xqLw_rowChangedSlot,
+                    XConnectionType_Direct);
+    XObject_connect((XObject*)lw,
+                    XSignal(XListWidget_currentItemChanged_signal),
+                    (XObject*)lw, xqLw_curItemSlot,
+                    XConnectionType_Direct);
+    XObject_connect((XObject*)lw,
+                    XSignal(XListWidget_itemSelectionChanged_signal),
+                    (XObject*)lw, xqLw_selChangedSlot,
+                    XConnectionType_Direct);
+    XListWidget_setCurrentRow(lw, 0);
+    g_lwRowChangedHits = 0;
+    g_lwCurItemHits = 0;
+    g_lwSelChangedHits = 0;
+    taken = XListWidget_takeItem(lw, 1);
+    XQ_REQUIRE(taken != NULL);
+    XQ_EQ_STR(XString_toUtf8(taken), "b");
+    XClassDelete((XClass*)taken);
+    XQ_EQ_I64(XListWidget_count(lw), 2);
+    XQ_EQ_STR(XListWidget_item_2(lw, 0), "a");
+    XQ_EQ_STR(XListWidget_item_2(lw, 1), "c");
+    /* 当前项在删除块上方：行号不动、零发射（Qt 持久索引不受影响）。 */
+    XQ_EQ_I64(XListWidget_currentRow(lw), 0);
+    XQ_EQ_I64(XListWidget_currentItem(lw), 0);
+    XQ_EQ_I64(g_lwRowChangedHits, 0);
+    XQ_EQ_I64(g_lwCurItemHits, 0);
+    XQ_EQ_I64(g_lwSelChangedHits, 0);
+    XQ_CHECK(XItemSelectionModel_isSelected(sm, 0, 0));
+    XClassDelete((XClass*)lw);
+}
+
+/**
+ * @brief      〔2026-12-10 takeItem 返修〕相邻行回退与整表删空两分支。
+ * @details    取出行是**末行**且当前项在末行：下方无行 ⇒ 回退上方相邻行
+ *             （qabstractitemview.cpp:3550-3560 row=start-1 的向上扫描），
+ *             载荷同值（上方块两侧坐标相同）；**整表删空**（单行取空）：
+ *             视图不动作（qabstractitemview.cpp:3519-3527 rowCount<=
+ *             totalToRemove 分支对根父不 setCurrentIndex），由选择模型
+ *             收口为无当前项（qitemselectionmodel.cpp:663-666）⇒ 终态
+ *             -1、载荷 (-1, previous)。
+ */
+XQ_TEST(XListWidget, takeItemCurrentRowEdgeFallbackAndEmpty)
+{
+    XListWidget* lw;
+    XAbstractItemView* view;
+    XItemSelectionModel* sm;
+    XString* taken;
+
+    /* ---- 回退上方：[a,b,c] current=2 takeItem(2) ⇒ 终态行 1、载荷 1。 */
+    lw = XListWidget_create_ex(XCLASS_DEFAULT_MEMORY_TYPE, NULL, 0);
+    XQ_REQUIRE(lw != NULL);
+    view = (XAbstractItemView*)&lw->m_base.m_base;
+    XListWidget_addItems(lw, (const char* const[]){ "a", "b", "c", NULL }, 3);
+    sm = XAbstractItemView_selectionModel(view);
+    XQ_REQUIRE(sm != NULL);
+    XObject_connect((XObject*)lw,
+                    XSignal(XListWidget_currentRowChanged_signal),
+                    (XObject*)lw, xqLw_rowChangedSlot,
+                    XConnectionType_Direct);
+    XObject_connect((XObject*)lw,
+                    XSignal(XListWidget_currentItemChanged_signal),
+                    (XObject*)lw, xqLw_curItemSlot,
+                    XConnectionType_Direct);
+    XObject_connect((XObject*)lw,
+                    XSignal(XListWidget_itemSelectionChanged_signal),
+                    (XObject*)lw, xqLw_selChangedSlot,
+                    XConnectionType_Direct);
+    XListWidget_setCurrentRow(lw, 2);
+    g_lwRowChangedHits = 0;
+    g_lwRowChangedRow = -9;
+    g_lwCurItemHits = 0;
+    g_lwCurItemRow = -9;
+    g_lwCurItemPrev = -9;
+    g_lwSelChangedHits = 0;
+    taken = XListWidget_takeItem(lw, 2);
+    XQ_REQUIRE(taken != NULL);
+    XQ_EQ_STR(XString_toUtf8(taken), "c");
+    XClassDelete((XClass*)taken);
+    XQ_EQ_I64(XListWidget_count(lw), 2);
+    XQ_EQ_STR(XListWidget_item_2(lw, 1), "b");
+    /* 无下方行 ⇒ 回退上方相邻行 1（杀旧行为：旧终态 -1）。 */
+    XQ_EQ_I64(XListWidget_currentRow(lw), 1);
+    XQ_EQ_I64(XListWidget_currentItem(lw), 1);
+    /* 上方块两侧坐标相同 ⇒ 载荷 1；成对 (1, 2)。 */
+    XQ_EQ_I64(g_lwRowChangedHits, 1);
+    XQ_EQ_I64(g_lwRowChangedRow, 1);
+    XQ_EQ_I64(g_lwCurItemHits, 1);
+    XQ_EQ_I64(g_lwCurItemRow, 1);
+    XQ_EQ_I64(g_lwCurItemPrev, 2);
+    XQ_EQ_I64(g_lwSelChangedHits, 1);
+    XQ_CHECK(XItemSelectionModel_isSelected(sm, 1, 0));
+    XClassDelete((XClass*)lw);
+
+    /* ---- 整表删空：[a] current=0 takeItem(0) ⇒ 终态 -1、载荷 (-1,0)。 */
+    lw = XListWidget_create_ex(XCLASS_DEFAULT_MEMORY_TYPE, NULL, 0);
+    XQ_REQUIRE(lw != NULL);
+    view = (XAbstractItemView*)&lw->m_base.m_base;
+    XListWidget_addItems(lw, (const char* const[]){ "a", NULL }, 1);
+    sm = XAbstractItemView_selectionModel(view);
+    XQ_REQUIRE(sm != NULL);
+    XObject_connect((XObject*)lw,
+                    XSignal(XListWidget_currentRowChanged_signal),
+                    (XObject*)lw, xqLw_rowChangedSlot,
+                    XConnectionType_Direct);
+    XObject_connect((XObject*)lw,
+                    XSignal(XListWidget_currentItemChanged_signal),
+                    (XObject*)lw, xqLw_curItemSlot,
+                    XConnectionType_Direct);
+    XObject_connect((XObject*)lw,
+                    XSignal(XListWidget_itemSelectionChanged_signal),
+                    (XObject*)lw, xqLw_selChangedSlot,
+                    XConnectionType_Direct);
+    XListWidget_setCurrentRow(lw, 0);
+    g_lwRowChangedHits = 0;
+    g_lwRowChangedRow = -9;
+    g_lwCurItemHits = 0;
+    g_lwCurItemRow = -9;
+    g_lwCurItemPrev = -9;
+    g_lwSelChangedHits = 0;
+    taken = XListWidget_takeItem(lw, 0);
+    XQ_REQUIRE(taken != NULL);
+    XQ_EQ_STR(XString_toUtf8(taken), "a");
+    XClassDelete((XClass*)taken);
+    XQ_EQ_I64(XListWidget_count(lw), 0);
+    /* 整表删空 ⇒ 无当前项（仍发一次，成对 -1, previous=0）。 */
+    XQ_EQ_I64(XListWidget_currentRow(lw), -1);
+    XQ_EQ_I64(XListWidget_currentItem(lw), -1);
+    XQ_EQ_I64(g_lwRowChangedHits, 1);
+    XQ_EQ_I64(g_lwRowChangedRow, -1);
+    XQ_EQ_I64(g_lwCurItemHits, 1);
+    XQ_EQ_I64(g_lwCurItemRow, -1);
+    XQ_EQ_I64(g_lwCurItemPrev, 0);
+    XQ_EQ_I64(g_lwSelChangedHits, 1);
     XClassDelete((XClass*)lw);
 }
 
@@ -622,6 +917,69 @@ XQ_TEST(XListWidget, hostKeepsVerticalSlotGeometryUnderFlow)
                                             after[1].x + 2, 10,
                                             &row, &col));
     XQ_EQ_I64(row, 1);
+
+    XClassDelete((XClass*)lw);
+}
+
+/** @brief itemEntered：鼠标离开视口再进入同一行须重新发射。
+ *  @details Qt 6.8.3 原文依据：
+ *           - qabstractitemview.cpp:142-170 `checkMouseMove`：
+ *             `if (viewportEnteredNeeded || enteredIndex != index)` 才
+ *             `emit q->entered(index)` 并写回 `enteredIndex = index`；
+ *           - qabstractitemview.cpp:1749-1759 `viewportEvent` 的
+ *             `QEvent::Leave` 分支 `d->enteredIndex = QModelIndex();`
+ *             （清成无效索引，**不发射**，故再进入同一行差分必成立）；
+ *           - qlistwidget.cpp:1094-1095 把 `QListWidget::entered` 直连到
+ *             `QListWidgetPrivate::emitItemEntered`，转成 itemEntered(item)。
+ *           差距：XListWidget 的 m_enteredRow 原只在移动路径差分判重，
+ *           Leave 不复位 ⇒ 离开视口再回到同一行被吞掉（旧行为命中数停在
+ *           1）。本锁以「回到同一行命中数=2 → 行号仍为 1」杀掉旧行为。
+ */
+XQ_TEST(XListWidget, itemEnteredReemittedAfterLeave)
+{
+    XListWidget* lw = XListWidget_create_ex(XCLASS_DEFAULT_MEMORY_TYPE, NULL, 0);
+    XRect r;
+    XPoint pos;
+    XMouseEvent me;
+    XEvent leave;
+    XQ_REQUIRE(lw != NULL);
+
+    XListWidget_addItems(lw, (const char* const[]){ "a", "b", "c", NULL }, 3);
+    XWidget_resize((XWidget*)lw, 200, 120);
+    XWidget_show((XWidget*)lw);
+
+    g_lwEnteredHits = 0;
+    g_lwEnteredRow = -9;
+    XObject_connect((XObject*)lw,
+                    XSignal(XListWidget_itemEntered_signal),
+                    (XObject*)lw, xqLw_enteredSlot,
+                    XConnectionType_Direct);
+
+    r = XListWidget_visualItemRect(lw, 1);
+    XQ_REQUIRE(r.width > 0 && r.height > 0);
+    XPoint_init(&pos, r.x + r.width / 2, r.y + r.height / 2);
+    XMouseEvent_init(&me, XEVENT_TYPE_MOUSE_MOVE, XMouseButton_NoButton,
+                     XKeyboardModifier_NoModifier, pos);
+
+    /* ① 首次进入行 1：发射一次。 */
+    XObject_event_base((XObject*)lw, (XEvent*)&me);
+    XQ_EQ_I64(g_lwEnteredHits, 1);
+    XQ_EQ_I64(g_lwEnteredRow, 1);
+
+    /* ② 同一行内继续移动：差分判重吞掉，不重复发。 */
+    XObject_event_base((XObject*)lw, (XEvent*)&me);
+    XQ_EQ_I64(g_lwEnteredHits, 1);
+
+    /* ③ 视口 Leave：不发射（Qt 清 enteredIndex 也不发 entered）。 */
+    XEvent_init(&leave, XEVENT_TYPE_LEAVE);
+    XObject_event_base((XObject*)lw, (XEvent*)&leave);
+    XQ_EQ_I64(g_lwEnteredHits, 1);
+
+    /* ④ 离开后回到同一行：Qt 语义重新发射。旧行为（m_enteredRow 未复位）
+     *    仍停在 1，此断言即杀旧行为。 */
+    XObject_event_base((XObject*)lw, (XEvent*)&me);
+    XQ_EQ_I64(g_lwEnteredHits, 2);
+    XQ_EQ_I64(g_lwEnteredRow, 1);
 
     XClassDelete((XClass*)lw);
 }

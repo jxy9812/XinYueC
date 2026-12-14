@@ -1100,11 +1100,36 @@ class SoftKeyboard(QWidget):
     # ------------------------------------------------------------------
     def set_main_window(self, window):
         self._main = window
+        # [2026-12-14 主窗销毁自动解挂] 主窗被删（退出/换窗）后，attach 装
+        # 的应用级 eventFilter 与 400ms reposition 定时器仍在 ⇒ 每拍摸已删
+        # 对象（RuntimeError: wrapped C/C++ object of type MainWindow has
+        # been deleted；回归 home 组一次多条）。destroyed 在 C++ 析构时
+        # **同步**发出，连接存活在键盘这一侧 ⇒ 收到即清引用 + 停重排定时器，
+        # 之后的 reposition/eventFilter 都走「无主窗」早退。
+        if window is not None:
+            window.destroyed.connect(self._on_main_destroyed)
         self.reposition()
+
+    def _on_main_destroyed(self):
+        """主窗 C++ 对象已析构：清引用 + 停重排定时器（见 set_main_window）。"""
+        self._main = None
+        timer = getattr(self, "_repos_timer", None)
+        if timer is not None:
+            timer.stop()
 
     def reposition(self):
         """停靠到主窗底部（同屏同宽；顶层窗口用全局坐标）。"""
-        if self._main is None or not self._main.isVisible():
+        if self._main is None:
+            return
+        try:
+            visible = self._main.isVisible()
+        except RuntimeError:
+            # [兜底 2026-12-14] destroyed 信号理论上同步清引用；但若外部
+            # 在析构同一栈帧里直接调 reposition，包装器已删 ⇒ 按无主窗
+            # 早退，绝不让重排异常打到调用方（定时器槽）。
+            self._main = None
+            return
+        if not visible:
             return
         handle = self._main.windowHandle()
         if handle is not None:
@@ -1174,10 +1199,12 @@ class SoftKeyboard(QWidget):
         # 再点一下才出来（离屏测试与「登录窗预先聚焦用户名」都是这个形态）。
         QTimer.singleShot(0, self._review_focus)
         # 布局/窗口尺寸变化的滞后重排（覆盖主窗 resize、切页等场景）。
-        timer = QTimer(self)
-        timer.setInterval(400)
-        timer.timeout.connect(self.reposition)
-        timer.start()
+        # [2026-12-14 挂到成员] 主窗销毁时要能停它（_on_main_destroyed），
+        # 局部变量够不着 ⇒ 存成员。
+        self._repos_timer = QTimer(self)
+        self._repos_timer.setInterval(400)
+        self._repos_timer.timeout.connect(self.reposition)
+        self._repos_timer.start()
         return self
 
     def eventFilter(self, obj, event):

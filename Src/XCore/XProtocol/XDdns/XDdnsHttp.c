@@ -95,7 +95,7 @@ static bool xdns_http_split_url(const char* urlUtf8, char* hostOut,
             XClassDelete(url);
             return false;
         }
-        memcpy(hostOut, hostUtf8, XStrlen(hostUtf8) + 1);
+        XMemcpy(hostOut, hostUtf8, XStrlen(hostUtf8) + 1);
         *portOut = (uint16_t)(XStrstr(schemeUtf8, "https") == schemeUtf8
                                   ? 443u : 80u);
     }
@@ -115,12 +115,12 @@ static bool xdns_http_split_url(const char* urlUtf8, char* hostOut,
             return false;
         }
         /* 容量已预先校验，memcpy 安全（XStrcpy 无容量参数） */
-        memcpy(reqPathOut, pathUtf8, XStrlen(pathUtf8) + 1);
+        XMemcpy(reqPathOut, pathUtf8, XStrlen(pathUtf8) + 1);
         used = XStrlen(pathUtf8);
         if (queryUtf8 && queryUtf8[0]) {
-            memcpy(reqPathOut + used, "?", 1);
+            XMemcpy(reqPathOut + used, "?", 1);
             ++used;
-            memcpy(reqPathOut + used, queryUtf8, XStrlen(queryUtf8) + 1);
+            XMemcpy(reqPathOut + used, queryUtf8, XStrlen(queryUtf8) + 1);
         }
     }
     ok = true;
@@ -245,7 +245,7 @@ bool XDdnsHttp_get(const char* urlUtf8, uint32_t timeoutMs,
            （如 SignatureDoesNotMatch / InvalidAccessKeyId），是诊断关键，
            调用方按 statusCode 自行判定成败。 */
         if (XStrlen(body) < cap)
-            memcpy(bodyOut, body, XStrlen(body) + 1);
+            XMemcpy(bodyOut, body, XStrlen(body) + 1);
         if (statusCode < 200 || statusCode >= 300)
             goto cleanup; /* 非 2xx：状态码与正文交调用方诊断 */
         if (XStrlen(body) >= cap)

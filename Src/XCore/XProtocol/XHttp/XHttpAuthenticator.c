@@ -105,7 +105,7 @@ void XHttpAuthenticator_init(XHttpAuthenticator* self)
 {
     if (!self)
         return;
-    memset(self, 0, sizeof(*self));
+    XMemset(self, 0, sizeof(*self));
     XClass_init((XClass*)self);
     XClassSetVtable(self, XHttpAuthenticator);
     self->m_method = XHttpAuthenticator_None;

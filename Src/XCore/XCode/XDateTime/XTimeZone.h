@@ -24,8 +24,8 @@
  *               偏移查询 0）；需要「系统本地时区」时走
  *               **XTimeZone_createSystemLocal**（对标 Qt
  *               QTimeZone::systemTimeZone()/QTimeZone(QTimeZone::LocalTime)，
- *               2026-12-04 接线：POSIX 读 TZ + /etc/localtime 的 TZif，
- *               Windows 后端未接线，见 openNotes）。
+ *               2026-12-04 接线：POSIX 读 TZ + /etc/localtime 的 TZif；
+ *               Windows 动态 DST 后端 2026-12-12 草案接入，见 openNotes）。
  *
  *             【本轮交付的最小可信子集，且完整可用、有断言、不破坏既有
  *             XDateTime 行为】
@@ -55,10 +55,13 @@
  *
  *             【未落地 / 范围外，见 openNotes】（不塞空壳）：
  *             comment/territory、asBackendZone、availableTimeZoneIds 全量枚举、
- *             fromSecondsAheadOfUtc 别名、**Windows 系统本地时区后端**
- *             （QWinTimeZonePrivate 的 GetTimeZoneInformation + 注册表 TZI
- *             动态 DST；本库只有固定偏移/TZif 两种承载，硬接会跨 DST 错一小时
- *             ⇒ 现 fail-closed 为零偏移，不假称已对齐）、
+ *             fromSecondsAheadOfUtc 别名、**Windows 系统本地时区后端已接
+ *             （2026-12-12 草案）**——GetTimeZoneInformation /
+ *             GetDynamicTimeZoneInformation 取当前规则与 TimeZoneKeyName，
+ *             GetTimeZoneInformationForYear 逐年读 Dynamic DST 规则并合成
+ *             transition 表（1900..2037），2037 后走 POSIX M 规则外推；
+ *             失败 fail-closed 为 invalid（不伪造零偏移 UTC）。**该分支只在
+ *             Windows 编译，待 Windows 真机验证 DST 边界后才可翻矩阵**、
  *             isTimeZoneIdAvailable 全库扫描（需遍历 zoneinfo 目录）、
  *             CLDR 本地化长名（displayName 的 Default/Long 档，需 XLocale）。
  * @warning    spec=TimeZone 的对象由 XTimeZone_create_iana* 创建，调用方
@@ -165,9 +168,11 @@ XTimeZone XTimeZone_createIanaPath(const char* tzFilePath);
  *          ④ **全部失败 ⇒ 返回无效时区（fail-closed）**：调用方按既有
  *             零偏移口径处理，不伪造「本地=UTC」的成功（与
  *             XTimeZone_createIana 的失败口径一致）。
- * @note Windows 后端**未接线**（本库无注册表 TZI 动态 DST 承载，硬接会在
- *       DST 边界错一小时）⇒ Windows 上通常返回无效（零偏移），已在文件头
- *       openNotes 登记；TZ 为绝对 TZif 路径时 Windows 亦可解析。
+ * @note Windows 后端（2026-12-12 草案）走 GetTimeZoneInformation /
+ *       GetDynamicTimeZoneInformation + GetTimeZoneInformationForYear 的
+ *       动态 DST 合成实现（见文件内 xtz_winSystemLocal）；解析失败返回
+ *       invalid（fail-closed），不伪造零偏移 UTC。TZ 为绝对 TZif 路径时
+ *       Windows 亦可解析；该分支待 Windows 真机 DST 边界验证。
  * @return 成功返回 spec=TimeZone 的**拥有堆资源**句柄（**调用方必须
  *         XTimeZone_release**；TZ 为 UTC 别名且无 zoneinfo 时为 spec=UTC
  *         值对象，release 为 no-op）；失败返回 spec=LocalTime 的无效值

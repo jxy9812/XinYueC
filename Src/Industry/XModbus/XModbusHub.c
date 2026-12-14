@@ -441,7 +441,7 @@ static XModbusHubCacheBlock* hubBlockCreate(uint16_t type, int unitId,
     if (count == 0) return NULL;
     b = (XModbusHubCacheBlock*)XMalloc_System(sizeof(XModbusHubCacheBlock));
     if (!b) return NULL;
-    memset(b, 0, sizeof(*b));
+    XMemset(b, 0, sizeof(*b));
     b->type = type;
     b->unitId = unitId;
     b->remoteStart = remoteStart;
@@ -545,7 +545,7 @@ static void hubMarkDirty(XModbusHubCacheBlock* block, uint16_t offset, uint16_t 
     }
     {
         XModbusHubDirtyRange r;
-        memset(&r, 0, sizeof(r));
+        XMemset(&r, 0, sizeof(r));
         r.offset = offset;
         r.count = count;
         hubDirtyPushRaw(block, &r);
@@ -973,7 +973,7 @@ static void hubRebuildGroups(XModbusHub* hub, XModbusHubDevice* dev)
         /* [只写段不轮询] 块照建（写路径依赖它），但不进读组 ⇒ 不会被轮询。
          * 厂商从站的命令字/密码区读了只会回错误帧。 */
         if (b->flags & (uint8_t)XModbusMapRange_WriteOnly) { ++first; continue; }
-        memset(&g, 0, sizeof(g));
+        XMemset(&g, 0, sizeof(g));
         g.type = b->type;
         g.unitId = b->unitId;
         g.remoteStart = b->remoteStart;
@@ -1338,6 +1338,33 @@ static bool hubGroupReadable(const XModbusHub* hub, const XModbusHubDevice* dev,
 }
 
 /**
+ * @brief 该设备是否存在「可能被轮询发送」的读组（区域在轮询掩码内或被标脏）。
+ *
+ * [写专用映射的写重发饿死 2026-12-12 战役 S7 实证] 写失败后的「读/写交替
+ * 让路」只在真有读可让时才成立。写专用映射（只有 HoldingRegisters 输出、
+ * 无输入区）没有任何读组可轮——若仍按交替闸等待 lastTxOk 被「读成功」拉回，
+ * 写重发会被永久饿死：一次写超时后 txAlternateTurn 恒为偶数、lastTxOk 恒
+ * false ⇒ 重发定时器每拍都进不了写分支，writeStalled/writeCompleted 永不
+ * 发射，解吞后补写也永远不落定（3s 零重发）。只判**静态可读性**
+ * （掩码/刷新标），不判静默/节拍：那些闸门是瞬态，且真到静默期时写重发
+ * 正应该占用空闲总线。
+ */
+static bool hubHasReadablePollGroup(const XModbusHub* hub,
+                                    const XModbusHubDevice* dev)
+{
+    size_t gn;
+    size_t i;
+    if (!hub || !dev || !hub->m_polling || !dev->groups) return false;
+    gn = XVector_size_base((const XContainer*)dev->groups);
+    for (i = 0; i < gn; ++i) {
+        const XModbusHubReadGroup* g =
+            (const XModbusHubReadGroup*)XVector_at_base(dev->groups, (int64_t)i);
+        if (g && hubGroupReadable(hub, dev, g)) return true;
+    }
+    return false;
+}
+
+/**
  * @brief 发一个读组。请求单元为栈上临时对象——sendReadRequest 经
  *        createReply 深拷贝收编，返回后即可析构。
  * @return true=已上线（应答异步回 onReplyFinished）；false=未受理。
@@ -1498,7 +1525,7 @@ static bool hubSendDirtyRange(XModbusHub* hub, XModbusHubDevice* dev,
         XFree_System(dev->inflightPayload.write.values);
         dev->inflightPayload.write.values = NULL;
     }
-    memset(&dev->inflightPayload.write, 0, sizeof(dev->inflightPayload.write));
+    XMemset(&dev->inflightPayload.write, 0, sizeof(dev->inflightPayload.write));
     dev->inflightPayload.write.type = block->type;
     dev->inflightPayload.write.unitId = block->unitId;
     dev->inflightPayload.write.remoteStart = (uint16_t)(block->remoteStart + dirty->offset);
@@ -1803,7 +1830,7 @@ static void hubCloseTimedOutInflight(XModbusHub* hub, XModbusHubDevice* dev,
             XFree_System(dev->inflightPayload.write.values);
             dev->inflightPayload.write.values = NULL;
         }
-        memset(&dev->inflightPayload.write, 0, sizeof(dev->inflightPayload.write));
+        XMemset(&dev->inflightPayload.write, 0, sizeof(dev->inflightPayload.write));
     }
     /* ③ 释放标记 ⇒ 单飞闸放行，下一拍继续下一个读组。 */
     dev->inflight = NULL;
@@ -1881,18 +1908,22 @@ static void hubPumpDeviceEx(XModbusHub* hub, XModbusHubDevice* dev,
         }
     }
 
-
     /* ① 写优先（带饥饿保护）：该设备有脏区间；合并窗口未到期时等窗口。
      *    [2026-11-01 失败交替] 从站失联后写恒超时重发会把单飞总线永久占住
      *    （脏区间失败不放弃是写语义），轮询组再也提交不出去——unitLost 的
      *    失败计数无从累计（现场实证：pollErr 冻结在 1，21s 零流动）。
      *    处方：最近一笔事务失败期间读/写交替让路（偶数拍轮询先走），
-     *    恢复成功即回到写优先；健康总线行为零变化。 */
+     *    恢复成功即回到写优先；健康总线行为零变化。
+     *    [2026-12-12 无读可让不得饿死写] 写专用映射没有可轮询的读组 ⇒
+     *    交替闸的「轮询先走」永远等不到（没有读能成功把 lastTxOk 拉回），
+     *    写重发会被永久饿死。此时不存在「让路」对象，写必须放行
+     *    （见 hubHasReadablePollGroup 的 S7 实证注释）。 */
     if (hubDeviceHasDirty(dev)) {
         const bool windowOpen = (hub->m_writeCoalesceMs > 0 &&
                                  hub->m_flushTimer != XTIMER_INVALID_ID);
         const bool writeTurn =
-            (dev->lastTxOk || (dev->txAlternateTurn & 1u) != 0);
+            (dev->lastTxOk || (dev->txAlternateTurn & 1u) != 0
+             || !hubHasReadablePollGroup(hub, dev));
         if (!windowOpen && writeTurn) {
             const bool sent = hubSendNextWrite(hub, dev);
             if (sent) {
@@ -2182,7 +2213,7 @@ int XModbusHub_addDevice(XModbusHub* hub, XModbusClient* client, const XString* 
 {
     if (!hub || !client || !hub->m_devices) return -1;
     XModbusHubDevice dev;
-    memset(&dev, 0, sizeof(dev));
+    XMemset(&dev, 0, sizeof(dev));
     dev.client = client;
     dev.id = hub->m_nextDeviceId++;
     dev.state = XModbusDevice_state((XModbusDevice*)client);
@@ -3305,7 +3336,7 @@ static void XModbusHub_onReplyFinished(XObject* sender, XVarList* args)
                             ++j;
                         {
                             XModbusHubDirtyRange r;
-                            memset(&r, 0, sizeof(r));
+                            XMemset(&r, 0, sizeof(r));
                             r.offset = (uint16_t)(off + i);
                             r.count = (uint16_t)(j - i);
                             hubDirtyPushRaw(b, &r);
@@ -3321,7 +3352,7 @@ static void XModbusHub_onReplyFinished(XObject* sender, XVarList* args)
             }
             dev->inflightPayload.write.values = NULL;   /* 快照内存随收口释放。 */
             if (snap.values) XFree_System(snap.values);
-            memset(&dev->inflightPayload.write, 0, sizeof(dev->inflightPayload.write));
+            XMemset(&dev->inflightPayload.write, 0, sizeof(dev->inflightPayload.write));
             XModbusHub_deviceStatsChanged_signal(hub, dev->id);
         }
 

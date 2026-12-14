@@ -178,6 +178,18 @@ typedef enum XListViewLayoutMode
  *             qlistview.cpp:1329-1340/:2869-2880）与
  *             `XListView_snapToGrid`（:3358-3363）。行序重排（InternalMove）
  *             见上，二者互不影响。
+ *             〔B3 2026-12-12〕**拖放驱动摆位**已接：拖动中 Free 走
+ *             indexAt（1×1 候选），Snap 按 filterDragMoveEvent 的
+ *             `QRect(snapToGrid(pos+offset), gridSize())` 取相交候选集
+ *             （qlistview.cpp:3005-3008）；DROP 时
+ *             `delta = Snap? snap(end)-snap(start) : end-start`
+ *             （:2947-2948）逐选中行落位并置 moved 位（:3353-3355）。
+ *             **有界差异（不宣称完全对齐）**：完整 QBspTree 未移植，
+ *             候选集以 m_itemRects 行序**线性扫描**等价实现；多条目同时
+ *             相交时本库末位 = 行号最大者，Qt 末位取决于 BSP 空间遍历序；
+ *             另无拖动残影、放置冲突门较 Qt DropEnabled 分支保守。
+ *             详见 XListView.c 的 xlv_iconIntersectingRows /
+ *             xlv_iconDropReposition 注释。
  */
 typedef enum XListViewMovement
 {
@@ -625,12 +637,16 @@ bool XListView_isSelectionRectVisible(const XListView* self);
  * @note 语义（对齐 Qt 6.8.3，源码+文档口径）：**换行不扩行高**——
  *       `QListView::wordWrap` 文档（qlistview.cpp:1671-1684）明写
  *       "the cell will not be expanded to make room for the text. It will
- *       print ellipsis for text that cannot be shown"。委托侧口径
- *       （qitemdelegate.cpp:621-660）：按列宽词换行布局，**装得下** ⇒
- *       逐行全画（多行可见）；**装不下** ⇒ 整段退化为**单行省略**。
- *       本库同款：换行后总高 ≤ 文本区高 ⇒ 走 `XItemDelegate_drawText`
- *       的 WrapText 分支逐行画（行矩形裁剪）；否则沿用单行省略路径；
- *       单行文本始终走单行路径（像素零漂移）。
+ *       print ellipsis for text that cannot be shown"。绘制走
+ *       `XItemDelegate_drawText` 的 WrapText 分支：**装得下** ⇒ 逐行
+ *       全画（多行可见）；**装不下** ⇒ 按 rect.height 截行 + 末可见行
+ *       打省略号（[LISTWRAP 2026-12-10] 对标缺省链
+ *       QCommonStylePrivate::calculateElidedText，qcommonstyle.cpp:889-962
+ *       ——旧口径「装不下整段退化为单行省略」的绘制路径已不存在，
+ *       本条为该口径的订正）；单行文本始终走单行路径（像素零漂移）。
+ *       行高本身保持槽位下限（Qt 缺省链经委托 sizeHint 扩到整段高，
+ *       viewItemSize，qcommonstyle.cpp:970-1024——「行高不扩」为登记
+ *       的有界差异，见 XListView.c xlv_rowHeightAt 备注）。
  */
 void XListView_setWordWrap(XListView* self, bool on);
 /** @brief 查询文本按词换行。 @param self 目标视图。 @return 已启用返回 true。 */
@@ -697,9 +713,12 @@ XPoint XListView_snapToGrid(const XListView* self, int x, int y);
  * @param count 行号数量（<0 或 rows 为 NULL 按 0 处理）。
  * @return 信号句柄（函数地址，用作信号标识）。
  * @note 参数对标 QModelIndexList：平铺行模型下列固定为 modelColumn，
- *       以行号数组 + 数量传递。真实发射点（Qt 在 filterDropEvent 内部
- *       拖动移动完成后经 emitIndexesMoved 发射）缺失：Free/Snap 拖动
- *       移动本体未接，本句柄预留，可由接入层手工调用触发（@note）。
+ *       以行号数组 + 数量传递。真实发射点已接：IconMode + Free/Snap 的
+ *       内部拖放落位完成后由 `xlv_iconDropReposition` 经本信号发射
+ *       （对标 QListView::filterDropEvent 末段 emitIndexesMoved，
+ *       qlistview.cpp:2961-2968）；载荷 = 本次实际移动的选中行。派生宿主
+ *       与 Static/ListMode 不进入该链（InternalMove 行重排按 Qt 口径
+ *       不发本信号）。接入层仍可手工调用触发。
  */
 void* XListView_indexesMoved_signal(XListView* self, const int* rows,
                                     int count);

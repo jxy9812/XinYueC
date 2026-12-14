@@ -93,7 +93,7 @@ static bool xbrush_table_reserve(XBrushChunkTable* t, int need)
     grown = (void**)XRealloc_System(t->m_chunks, newBytes);
     if (!grown) return false; /* 契约：失败时原块保持有效。 */
     /* realloc 的新区内容未定义：新增槽位清零，保证「未补块」可判。 */
-    memset((char*)grown + oldBytes, 0, newBytes - oldBytes);
+    XMemset((char*)grown + oldBytes, 0, newBytes - oldBytes);
     t->m_chunks = grown;
     t->m_capacity = cap;
     return true;
@@ -121,7 +121,7 @@ static void* xbrush_table_chunk(XBrushChunkTable* t, int chunkIndex,
         if (!chunk) return NULL;
         /* 整块清零：条目必须有确定初值（MSVC /RTC1 下读栈垃圾即崩），
          * 且「未登记槽位」可判。 */
-        memset(chunk, 0, chunkBytes);
+        XMemset(chunk, 0, chunkBytes);
         t->m_chunks[i] = chunk;
         t->m_count = i + 1;
     }
@@ -549,12 +549,12 @@ static const XGradient* xbrush_own_gradient(const XGradient* src)
     if (!src) return NULL;
     for (i = 0; i < g_gradCount; ++i) {
         const XGradient* it = xbrush_grad_slot(i);
-        if (it && memcmp(it, src, sizeof(XGradient)) == 0) return it;
+        if (it && XMemcmp(it, src, sizeof(XGradient)) == 0) return it;
     }
     {
         XGradient* copy = xbrush_grad_slot(g_gradCount);
         if (!copy) return NULL;
-        memcpy(copy, src, sizeof(XGradient));
+        XMemcpy(copy, src, sizeof(XGradient));
         ++g_gradCount;
         return copy;
     }
@@ -590,7 +590,7 @@ static const XBrushTransform k_identityTransform = { 1.0f, 0.0f, 0.0f, 1.0f,
 static bool xbrush_transform_equal(const XBrushTransform* a,
                                    const XBrushTransform* b)
 {
-    return memcmp(a, b, sizeof(*a)) == 0;
+    return XMemcmp(a, b, sizeof(*a)) == 0;
 }
 
 /** @brief 画刷句柄当前引用的纹理池条目（含种类/世代核对）；无则 NULL。 */
@@ -663,7 +663,7 @@ static const XBrushData* xbrush_intern(const XBrushData* src)
     {
         XBrushData* copy = xbrush_slot(g_brushPoolCount);
         if (!copy) return NULL; /* OOM：不回落复用别的画刷条目。 */
-        memcpy(copy, src, sizeof(XBrushData));
+        XMemcpy(copy, src, sizeof(XBrushData));
         copy->m_reserved[0] = copy->m_reserved[1] = copy->m_reserved[2] = 0;
         ++g_brushPoolCount;
         return copy;
@@ -674,9 +674,9 @@ static XBrushData xbrush_current(const XBrush* self)
 {
     XBrushData d;
     const XBrushData* valid = self ? xbrush_valid(self->m_data) : NULL;
-    memset(&d, 0, sizeof(d));
+    XMemset(&d, 0, sizeof(d));
     if (valid) {
-        memcpy(&d, valid, sizeof(d));
+        XMemcpy(&d, valid, sizeof(d));
     } else {
         d.m_style = (uint8_t)XBrushStyle_NoBrush;
         d.m_color = XColor_create_argb(0xFF000000u);
@@ -928,7 +928,7 @@ XBrushTexturePoolStats XBrush_texturePoolStats(void)
 {
     XBrushTexturePoolStats s;
     int i;
-    memset(&s, 0, sizeof(s));
+    XMemset(&s, 0, sizeof(s));
     s.m_entryCount = g_texLiveCount;
     s.m_chunkCount = g_texTable.m_count;
     s.m_chunkTableCapacity = g_texTable.m_capacity;
@@ -1065,7 +1065,7 @@ void XBrush_applyToPainter(const XBrush* self, XPainter* painter, const XRect* r
     if (grad && style != XBrushStyle_NoBrush && style != XBrushStyle_SolidPattern) {
         XPainterGradient pg;
         int i, n;
-        memset(&pg, 0, sizeof(pg));
+        XMemset(&pg, 0, sizeof(pg));
         pg.m_type = (XPainterGradientType)XGradient_type(grad);
         if (rect) { r = *rect; } else { r.x = 0; r.y = 0; r.width = 1; r.height = 1; }
         if (pg.m_type == XPainterGradientType_Linear) {

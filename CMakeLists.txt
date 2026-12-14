@@ -445,7 +445,27 @@ if(UNIX AND NOT APPLE AND NOT ANDROID)
     # #include <dbus/dbus.h>），跳过发现会让该段 fatal error: dbus/dbus.h；
     # 嵌入式交叉 fbdev 行为不变（仍排除）。
     find_package(PkgConfig QUIET)
-    if(PKG_CONFIG_FOUND AND (NOT XPLATFORM_FBDEV_ON OR NOT CMAKE_CROSSCOMPILING))
+    # [2026-12-14] Android 交叉构建必须排除：NDK 工具链下 pkg-config 仍会
+    # 命中宿主 x86_64 的 dbus-1/fontconfig，把 `-ldbus-1 -lfontconfig` 传给
+    # aarch64 链接器 ⇒ `ld.lld: unable to find library`。安卓的辅助功能/
+    # 字体走 Drive/Android 平台层，不需要这两个 Linux 桌面库。
+    if(ANDROID)
+        # 缓存里可能残留上一次（桌面/旧工具链）配置的 FOUND=1：
+        # pkg_check_modules 被跳过时不会自动清缓存，必须在排除分支里
+        # 显式失效，否则链接行仍带宿主 -ldbus-1/-lfontconfig。
+        unset(XINYUE_DBUS_FOUND CACHE)
+        unset(XINYUE_DBUS_LIBRARIES CACHE)
+        unset(XINYUE_DBUS_LDFLAGS CACHE)
+        unset(XINYUE_DBUS_LIBRARY_DIRS CACHE)
+        unset(XINYUE_DBUS_INCLUDE_DIRS CACHE)
+        unset(XINYUE_FONTCONFIG_FOUND CACHE)
+        unset(XINYUE_FONTCONFIG_LIBRARIES CACHE)
+        unset(XINYUE_FONTCONFIG_LDFLAGS CACHE)
+        unset(XINYUE_FONTCONFIG_LIBRARY_DIRS CACHE)
+        unset(XINYUE_FONTCONFIG_INCLUDE_DIRS CACHE)
+    endif()
+    if(PKG_CONFIG_FOUND AND NOT ANDROID
+       AND (NOT XPLATFORM_FBDEV_ON OR NOT CMAKE_CROSSCOMPILING))
         pkg_check_modules(XINYUE_DBUS QUIET dbus-1)
         if(XINYUE_DBUS_FOUND)
             add_compile_definitions(XINYUE_C_HAS_DBUS=1)
@@ -570,7 +590,9 @@ if(WIN32)
         endif()
     endif()
     # wlanapi：Native WiFi（XDeviceWiFi_win32.c 的无线枚举/扫描/连接通路）。
-    set(XINYUE_WIN32_LIBS advapi32 user32 gdi32 opengl32 imm32 shell32 ole32 uiautomationcore setupapi winusb cfgmgr32 hid wlanapi)
+    # oleaut32：UIA 子 provider 的 NameChanged 事件用 VARIANT/VT_BSTR
+    # （SysAllocString/VariantClear）——2026-12-12 Windows 批次。
+    set(XINYUE_WIN32_LIBS advapi32 user32 gdi32 opengl32 imm32 shell32 ole32 oleaut32 uiautomationcore setupapi winusb cfgmgr32 hid wlanapi)
     if(XINYUE_WIN32_VULKAN_VAR)
         list(APPEND XINYUE_WIN32_LIBS ${XINYUE_WIN32_VULKAN_VAR})
     endif()

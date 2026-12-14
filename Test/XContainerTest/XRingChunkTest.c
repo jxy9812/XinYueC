@@ -1,4 +1,5 @@
 ﻿#include"XDataStructTest.h"
+#include "XMemory.h"
 #if DEMOTEST_ON
 #include"XRingChunk.h"
 #include"XTestMenu.h"
@@ -16,9 +17,13 @@ static void printBufferState(XRingChunk * chunk, const char* msg) {
 
 // 辅助函数：验证缓冲区内容
 static void assertBufferContent(XRingChunk* chunk, const char* expected, size_t len) {
-    char* buffer = (char*)malloc(len);
+    /* 【2026-12-12 全量回归修复】原先 malloc 分配却用 XFree_System 释放：
+     * 两者分配器不同（框架系统堆有自身记账），glibc 实测
+     * `free(): invalid pointer` 直接 abort（menu sweep 第 118 项）。改为
+     * 成对的框架系统堆分配。 */
+    char* buffer = (char*)XMalloc_System(len);
     size_t read = XRingChunk_peek(chunk, buffer, len);
-    if (read != len || memcmp(buffer, expected, len) != 0) {
+    if (read != len || XMemcmp(buffer, expected, len) != 0) {
         XPrintf("ERROR: Content mismatch!\n");
         XPrintf("Expected: ");
         for (size_t i = 0; i < len; i++) XPrintf("%02x ", (unsigned char)expected[i]);

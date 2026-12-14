@@ -59,6 +59,7 @@
  * @author     XinYueC 团队
  ******************************************************************************/
 #include "XPlatformFbInput_posix.h"
+#include "XMemory.h"
 
 #if defined(__linux__) && XGUI_ON && XPLATFORM_FBDEV_ON && XPLATFORM_FBINPUT_ON
 
@@ -235,7 +236,7 @@ static void xpfi_normalizePoint(int rawX, int rawY, int* outX, int* outY)
     int yMax = g_xpfiAbsYMax > 0 ? g_xpfiAbsYMax : g_xpfiAbsMtYMax;
     int x = rawX;
     int y = rawY;
-    memset(&info, 0, sizeof(info));
+    XMemset(&info, 0, sizeof(info));
     if (ops && ops->probe(&info))
     {
         width = info.m_width;
@@ -340,7 +341,7 @@ static bool xpfi_windowAt(int x, int y, XWindow** outWindow, XPoint* outLocal)
     const XPlatformDisplayDriverOps* probeOps = XPlatformDisplayDriver_active();
     XPlatformDisplayInfo probeInfo;
     bool havePanel = false;
-    memset(&probeInfo, 0, sizeof(probeInfo));
+    XMemset(&probeInfo, 0, sizeof(probeInfo));
     if (probeOps && probeOps->probe && probeOps->probe(&probeInfo))
         havePanel = true;
     global.x = x;
@@ -440,7 +441,7 @@ static void xpfi_cursorRecordWindowFrame(XWindow* window)
             XPlatformDisplayDriver_active();
         XPlatformDisplayInfo info;
         int rot = XWindow_contentRotationDegrees(window);
-        memset(&info, 0, sizeof(info));
+        XMemset(&info, 0, sizeof(info));
         if (rot != 0 && ops && ops->probe && ops->probe(&info))
         {
             XRect dfp;
@@ -511,7 +512,7 @@ static void xpfi_cursorFeedPanelPoint(int px, int py)
             const XPlatformDisplayDriverOps* ops =
                 XPlatformDisplayDriver_active();
             XPlatformDisplayInfo info;
-            memset(&info, 0, sizeof(info));
+            XMemset(&info, 0, sizeof(info));
             if (ops && ops->probe && ops->probe(&info))
             {
                 XRect dfp;
@@ -832,7 +833,7 @@ static void xpfi_commitFrame(uint32_t timestampMs)
                 const XPlatformDisplayDriverOps* probeOps =
                     XPlatformDisplayDriver_active();
                 XPlatformDisplayInfo probeInfo;
-                memset(&probeInfo, 0, sizeof(probeInfo));
+                XMemset(&probeInfo, 0, sizeof(probeInfo));
                 if (probeOps && probeOps->probe &&
                     probeOps->probe(&probeInfo))
                     xpfi_topLevelDeviceRect(probeRot, &geom, &probeInfo,
@@ -872,7 +873,7 @@ static void xpfi_commitFrame(uint32_t timestampMs)
             const XPlatformDisplayDriverOps* geomOps =
                 XPlatformDisplayDriver_active();
             XPlatformDisplayInfo geomInfo;
-            memset(&geomInfo, 0, sizeof(geomInfo));
+            XMemset(&geomInfo, 0, sizeof(geomInfo));
             if (geomOps && geomOps->probe && geomOps->probe(&geomInfo))
             {
                 XRect dfp;
@@ -1305,17 +1306,17 @@ bool XPlatformFbInput_register(void)
     name[sizeof(name) - 1] = '\0';
     /* ABS 范围探测（归一基准）：ABS_X 缺席（纯 MT 屏只报 ABS_MT_*）时
      * 保持 0，归一化退化为坐标直通+钳位。 */
-    memset(&abs, 0, sizeof(abs));
+    XMemset(&abs, 0, sizeof(abs));
     if (ioctl(g_xpfiFd, EVIOCGABS(ABS_X), &abs) == 0)
         g_xpfiAbsXMax = abs.maximum;
-    memset(&abs, 0, sizeof(abs));
+    XMemset(&abs, 0, sizeof(abs));
     if (ioctl(g_xpfiFd, EVIOCGABS(ABS_Y), &abs) == 0)
         g_xpfiAbsYMax = abs.maximum;
     /* 协议探测：EVIOCGBIT(EV_ABS) 查 MT 轴位——具备 ABS_MT_SLOT/
      * ABS_MT_POSITION_X 即按协议 B 8 槽模型走（ABS_X/ABS_Y 视为内核
      * ST 仿真回显忽略）；缺席退纯 ST 单槽（对标 Qt qevdevtouch 的
      * 协议分流）。返回字节数须覆盖被测位所在字节。 */
-    memset(absBits, 0, sizeof(absBits));
+    XMemset(absBits, 0, sizeof(absBits));
     absBitsLen = ioctl(g_xpfiFd, EVIOCGBIT(EV_ABS, sizeof(absBits)), absBits);
     if (absBitsLen > (int)(ABS_MT_POSITION_X / 8))
     {
@@ -1332,14 +1333,14 @@ bool XPlatformFbInput_register(void)
      * 调用成功会把纯 ST 屏（TSC2007 类，本文件明示服务对象）误判成
      * MT 屏（忽略 ABS_X/ABS_Y 且 TRACKING_ID 永不到来）→ 触摸全死。
      * 真实 MT 位置轴 maximum 恒>0，缺席轴读回 0，以此区分。 */
-    memset(&abs, 0, sizeof(abs));
+    XMemset(&abs, 0, sizeof(abs));
     if (ioctl(g_xpfiFd, EVIOCGABS(ABS_MT_POSITION_X), &abs) == 0 &&
         abs.maximum > 0)
     {
         g_xpfiAbsMtXMax = abs.maximum;
         haveMtAxis = 1;
     }
-    memset(&abs, 0, sizeof(abs));
+    XMemset(&abs, 0, sizeof(abs));
     if (ioctl(g_xpfiFd, EVIOCGABS(ABS_MT_POSITION_Y), &abs) == 0 &&
         abs.maximum > 0)
     {
@@ -1427,7 +1428,7 @@ void XPlatformFbInput_unregister(void)
     g_xpfiAbsMtXMax = 0;
     g_xpfiAbsMtYMax = 0;
     g_xpfiMtProtocol = false;
-    memset(g_xpfiSlots, 0, sizeof(g_xpfiSlots)); /* 全槽复位（含沿标记）。 */
+    XMemset(g_xpfiSlots, 0, sizeof(g_xpfiSlots)); /* 全槽复位（含沿标记）。 */
     g_xpfiCurrentSlot = 0;
 #if XCURSOR_ON
     s_xpfiCursorMotionInited = false; /* 原位搬运判重簿记复位（重注册首

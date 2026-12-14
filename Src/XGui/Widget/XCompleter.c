@@ -22,6 +22,7 @@
 #include "XStringUtils.h"
 #include "XGuiConfig.h"
 #include "XWidget_Protected.h"
+#include "XPrintf.h"        /* setFilterMode 非法值的告警（对标 qWarning）。 */
 
 #if XWIDGET_ON && XTABLEWIDGET_ON
 
@@ -206,7 +207,9 @@ static void xcompleter_applyCurrentRow(XCompleter* self, int row)
 {
     int* item;
     const XString* cell;
+    int oldRow;
     if (!self) return;
+    oldRow = self->m_currentRow;
     self->m_currentRow = row;
     xcompleter_replaceString(&self->m_currentCompletion, NULL);
     if (row < 0 || !self->m_matches) return;
@@ -215,6 +218,19 @@ static void xcompleter_applyCurrentRow(XCompleter* self, int row)
     if (!self->m_model) return;
     cell = xc_cellText(self, *item);
     if (cell) xcompleter_replaceString(&self->m_currentCompletion, cell);
+    /* Qt 6.8 QCompleterPrivate::_q_completionSelected → _q_complete(index,
+       true)（qcompleter.cpp:838-876）：弹层当前导航/选择变化时成对发
+       highlighted(QModelIndex)/highlighted(QString)。X 的弹层导航复用
+       setCurrentRow，故在**行真变**时补这对信号（旧实现只有首命中变化
+       才发，键盘导航全程静默）。 */
+    if (row != oldRow && self->m_currentCompletion) {
+        xcompleter_emitTextSignal(self,
+                                  (size_t)XCompleter_highlighted_signal,
+                                  self->m_currentCompletion);
+        xcompleter_emitIntSignal(self,
+                                 (size_t)XCompleter_highlightedRow_signal,
+                                 row);
+    }
 }
 
 /** @brief 重建完成列表；命中首项变化时发射 highlighted 系列信号。 */
@@ -507,6 +523,10 @@ static void VX_completer_deinit(XCompleter* self)
         XClassDelete((XClass*)self->m_prefix);
         self->m_prefix = NULL;
     }
+    if (self->m_completedPrefix) {
+        XClassDelete((XClass*)self->m_completedPrefix);
+        self->m_completedPrefix = NULL;
+    }
     if (self->m_currentCompletion) {
         XClassDelete((XClass*)self->m_currentCompletion);
         self->m_currentCompletion = NULL;
@@ -563,6 +583,7 @@ void XCompleter_init(XCompleter* self, XObject* parent)
     self->m_popup = NULL;
     self->m_popupGuardTimer = XTIMER_INVALID_ID;
     self->m_proxy = NULL;
+    self->m_completedPrefix = NULL; /* complete() 前缀快照（拥有）。 */
     self->m_currentRow = -1;
     self->m_matches = XVector_Create(int);
 }
@@ -727,7 +748,16 @@ XChar_CaseSensitivity XCompleter_caseSensitivity(const XCompleter* self)
 void XCompleter_setFilterMode(XCompleter* self, XCompleterFilterMode mode)
 {
     if (!self) return;
-    self->m_filterMode = mode;
+    /* Qt 6.8 qcompleter.cpp:1166-1183：同值早退；仅三值合法，非法值
+       qWarning 后**原样保留**旧模式（旧实现无条件写入并重建）。 */
+    if (self->m_filterMode == (uint8_t)mode) return;
+    if (mode != XCompleterFilterMode_Contains &&
+        mode != XCompleterFilterMode_StartsWith &&
+        mode != XCompleterFilterMode_EndsWith) {
+        XPrintf("[XCompleter] Unhandled QCompleter::filterMode flag is used.\n");
+        return;
+    }
+    self->m_filterMode = (uint8_t)mode;
     xcompleter_rebuild(self);
 }
 
@@ -864,6 +894,15 @@ static void xc_emitActivated(XCompleter* self, int row)
            别名（语义完全重复）⇒ 信号与第二路成对发射一并删除。 */
         XClassDelete((XClass*)completion);
     }
+}
+
+void XCompleter_acceptCurrent(XCompleter* self)
+{
+    if (!self) return;
+    /* Qt 的键盘采纳（eventFilter 的 Return/Enter/Tab，qcompleter.cpp:
+       1394-1400）与鼠标点击走同一发射点 _q_complete(index,false)：
+       activated(index) + activated(text) 成对发射。 */
+    xc_emitActivated(self, self->m_currentRow);
 }
 
 /** @brief 补全弹层点击槽：行号 -> 候选文本 -> 写回编辑框并隐藏。 */
@@ -1294,8 +1333,30 @@ void XCompleter_complete(XCompleter* self)
 
 void XCompleter_complete_2(XCompleter* self, const XRect* rect)
 {
+    bool prefixChanged;
     if (!self) return;
-    xcompleter_rebuild(self);
+    /* Qt 6.8 qcompleter.cpp:1500-1526：complete() 只取
+       `proxy->currentIndex(false)` 显示候选 —— **不重建模型、不重置当前行**；
+       过滤在 setCompletionPrefix() 时已完成。InlineCompletion 分支只以
+       当前完成发 highlighted 并返回。旧 X 每次 complete 都 rebuild ⇒
+       键盘导航后的当前行被打回 0。 */
+    if (self->m_completionMode == XCompleterCompletionMode_InlineCompletion) {
+        if (self->m_currentCompletion)
+            xcompleter_emitTextSignal(self,
+                                      (size_t)XCompleter_highlighted_signal,
+                                      self->m_currentCompletion);
+        return;
+    }
+    prefixChanged = ((self->m_prefix == NULL) !=
+                     (self->m_completedPrefix == NULL));
+    if (!prefixChanged && self->m_prefix && self->m_completedPrefix)
+        prefixChanged = !XString_equals(self->m_prefix,
+                                        self->m_completedPrefix,
+                                        XChar_CaseSensitive);
+    if (prefixChanged) {
+        xcompleter_rebuild(self);
+        xcompleter_replaceString(&self->m_completedPrefix, self->m_prefix);
+    }
     /* 默认弹层同步：Popup/Unfiltered 模式且候选非空时于编辑框下方
        显示候选列表（对标 QCompleter popup）；无候选隐藏。 */
     if (self->m_completionMode == XCompleterCompletionMode_PopupCompletion ||

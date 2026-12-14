@@ -143,7 +143,7 @@ static bool xudp_buildDest(const char* addrUtf8, uint16_t port,
                            struct sockaddr_in* out)
 {
     if (!addrUtf8 || !addrUtf8[0] || !out) return false;
-    memset(out, 0, sizeof(*out));
+    XMemset(out, 0, sizeof(*out));
     out->sin_family = AF_INET;
     out->sin_port = htons(port);
     if (inet_pton(AF_INET, addrUtf8, &out->sin_addr) != 1) return false;
@@ -191,7 +191,7 @@ static bool xudp_sendDatagram(XGuiRemoteUdpChannel* c, uint8_t channel,
     dg[7] = (uint8_t)((uint32_t)len >> 8);
     XGuiRemoteProto_putU32(dg + 8, c->token);
     XGuiRemoteProto_putU32(dg + 12, seq);
-    if (len) memcpy(dg + XGUI_REMOTE_UDP_HEADER_BYTES, payload, len);
+    if (len) XMemcpy(dg + XGUI_REMOTE_UDP_HEADER_BYTES, payload, len);
     return xudp_sendSys(c, dg, XGUI_REMOTE_UDP_HEADER_BYTES + len);
 }
 
@@ -201,7 +201,7 @@ static void xudp_sendCtrl(XGuiRemoteUdpChannel* c, uint8_t sub,
 {
     uint8_t buf[8];
     if (len > sizeof(buf)) return;
-    if (len) memcpy(buf, payload, len);
+    if (len) XMemcpy(buf, payload, len);
     (void)xudp_sendDatagram(c, XGUI_REMOTE_UDP_CHANNEL_CTRL, 0, buf, len);
 }
 
@@ -316,7 +316,7 @@ static void xudp_onInputDatagram(XGuiRemoteUdpChannel* c, uint32_t seq,
                 node->msgType = msgType;
                 node->len = len;
                 node->cap = len;
-                memcpy(node->data, payload, len);
+                XMemcpy(node->data, payload, len);
                 c->slots[idx] = node;
                 if (c->gapSinceMs == 0) c->gapSinceMs = nowMs;
                 xudp_sendNack(c, c->rxExpectInput,
@@ -413,14 +413,14 @@ static void xudp_parseStream(XGuiRemoteUdpChannel* c, int64_t nowMs)
         /* 魔数/版本/长度域重同步: 逐字节滑动。 */
         if (!(p[0] == 'X' && p[1] == 'G' && p[2] == 'U' && p[3] == '1') ||
             p[4] != 1) {
-            memmove(c->rxBuf, c->rxBuf + 1, avail - 1);
+            XMemmove(c->rxBuf, c->rxBuf + 1, avail - 1);
             c->rxLen = avail - 1;
             continue;
         }
         channel = p[5];
         payloadLen = (uint16_t)(p[6] | ((uint16_t)p[7] << 8));
         if (payloadLen > XGUI_REMOTE_UDP_MAX_PAYLOAD) {
-            memmove(c->rxBuf, c->rxBuf + 1, avail - 1);
+            XMemmove(c->rxBuf, c->rxBuf + 1, avail - 1);
             c->rxLen = avail - 1;
             continue;
         }
@@ -436,7 +436,7 @@ static void xudp_parseStream(XGuiRemoteUdpChannel* c, int64_t nowMs)
                         "bound=%d exp=%08x got=%08x ch=%u\n",
                         c->bound ? 1 : 0, c->token, token, channel);
             size_t rest = c->rxLen - consumed;
-            if (rest) memmove(c->rxBuf, c->rxBuf + consumed, rest);
+            if (rest) XMemmove(c->rxBuf, c->rxBuf + consumed, rest);
             c->rxLen = rest;
             continue;
         }
@@ -509,7 +509,7 @@ static void xudp_parseStream(XGuiRemoteUdpChannel* c, int64_t nowMs)
         }
         {
             size_t rest = c->rxLen - consumed;
-            if (rest) memmove(c->rxBuf, c->rxBuf + consumed, rest);
+            if (rest) XMemmove(c->rxBuf, c->rxBuf + consumed, rest);
             c->rxLen = rest;
         }
     }
@@ -589,7 +589,7 @@ bool XGuiRemoteUdpChannel_clientPrepare(XGuiRemoteUdpChannel* c,
     }
     n = strlen(hostUtf8);
     if (n >= sizeof(c->peerAddr)) n = sizeof(c->peerAddr) - 1;
-    memcpy(c->peerAddr, hostUtf8, n);
+    XMemcpy(c->peerAddr, hostUtf8, n);
     c->peerAddr[n] = '\0';
     c->peerPort = port;
     c->hasDest = true;
@@ -654,7 +654,7 @@ void XGuiRemoteUdpChannel_bindSession(XGuiRemoteUdpChannel* c, uint32_t token,
         peerAddrUtf8[0] && peerUdpPort != 0) {
         size_t n = strlen(peerAddrUtf8);
         if (n >= sizeof(c->peerAddr)) n = sizeof(c->peerAddr) - 1;
-        memcpy(c->peerAddr, peerAddrUtf8, n);
+        XMemcpy(c->peerAddr, peerAddrUtf8, n);
         c->peerAddr[n] = '\0';
         c->peerPort = peerUdpPort;
         c->hasDest = true;
@@ -755,7 +755,7 @@ bool XGuiRemoteUdpChannel_sendInput(XGuiRemoteUdpChannel* c,
     if (!node) {
         node = (XudpNode*)XMalloc_System(sizeof(*node));
         if (!node) return true; /* 已发出, 缓存缺位不重传。 */
-        memset(node, 0, sizeof(*node));
+        XMemset(node, 0, sizeof(*node));
         c->slots[idx] = node;
     }
     if (node->cap < len) {
@@ -769,7 +769,7 @@ bool XGuiRemoteUdpChannel_sendInput(XGuiRemoteUdpChannel* c,
         node->data = grown;
         node->cap = len;
     }
-    memcpy(node->data, payload, len);
+    XMemcpy(node->data, payload, len);
     node->seq = seq;
     node->msgType = payload[0];
     node->len = len;
@@ -797,7 +797,7 @@ void XGuiRemoteUdpChannel_nackRetransmit(XGuiRemoteUdpChannel* c,
             dg[7] = (uint8_t)((uint32_t)len >> 8);
             XGuiRemoteProto_putU32(dg + 8, c->token);
             XGuiRemoteProto_putU32(dg + 12, s);
-            memcpy(dg + XGUI_REMOTE_UDP_HEADER_BYTES, node->data, len);
+            XMemcpy(dg + XGUI_REMOTE_UDP_HEADER_BYTES, node->data, len);
             if (xudp_sendSys(c, dg, XGUI_REMOTE_UDP_HEADER_BYTES + len))
                 c->retransSent++;
         }
@@ -816,7 +816,7 @@ void XGuiRemoteUdpChannel_drain(XGuiRemoteUdpChannel* c, int64_t nowMs)
         space = sizeof(c->rxBuf) - c->rxLen;
         if (space == 0) {
             /* 缓冲满且无可解析(病态流): 丢最旧头字节重同步。 */
-            memmove(c->rxBuf, c->rxBuf + 1, sizeof(c->rxBuf) - 1);
+            XMemmove(c->rxBuf, c->rxBuf + 1, sizeof(c->rxBuf) - 1);
             c->rxLen--;
             continue;
         }
@@ -967,7 +967,7 @@ static uint32_t xwakePct(const XWakeSampleSet* set, int pctX100)
     int idx;
     if (n <= 0) return 0;
     if (n > XWAKE_SAMPLES) n = XWAKE_SAMPLES;
-    memcpy(buf, set->v, (size_t)n * sizeof(uint32_t));
+    XMemcpy(buf, set->v, (size_t)n * sizeof(uint32_t));
     qsort(buf, (size_t)n, sizeof(uint32_t), xwakeCmpU32);
     idx = (n * pctX100) / 10000;
     if (idx >= n) idx = n - 1;
@@ -1126,7 +1126,7 @@ static uint32_t xstagePct(const XStageSampleSet* set, int pctX100)
     int idx;
     if (n <= 0) return 0;
     if (n > XSTAGE_SAMPLES) n = XSTAGE_SAMPLES;
-    memcpy(buf, set->v, (size_t)n * sizeof(uint32_t));
+    XMemcpy(buf, set->v, (size_t)n * sizeof(uint32_t));
     qsort(buf, (size_t)n, sizeof(uint32_t), xstageCmpU32);
     idx = (n * pctX100) / 10000;
     if (idx >= n) idx = n - 1;

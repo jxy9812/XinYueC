@@ -1,5 +1,6 @@
 ﻿#include "XPrintf.h"
 #include "XMap.h"
+#include "XMemory.h"
 #include "XVariantTypeOps.h"
 #if XMap_ON
 #include "XString.h"
@@ -168,14 +169,14 @@ static void XMap_release_pair_after_copy(XMap* map, XPair* pair)
             XMapBaseKeyDeinitMethod(map)(XPair_first(pair));
     }
     else if (XMapBaseKeyDeinitMethod(map)) {
-        memset(XPair_first(pair), 0, ((XMapBase*)map)->m_keyTypeSize);
+        XMemset(XPair_first(pair), 0, ((XMapBase*)map)->m_keyTypeSize);
     }
     if (XContainerDataCopyMethod(map)) {
         if (XContainerDataDeinitMethod(map))
             XContainerDataDeinitMethod(map)(XPair_second(pair));
     }
     else if (XContainerDataDeinitMethod(map)) {
-        memset(XPair_second(pair), 0, XContainerTypeSize(map));
+        XMemset(XPair_second(pair), 0, XContainerTypeSize(map));
     }
 }
 
@@ -186,11 +187,11 @@ static void XMap_copy_pair_to_node(XMap* map, XPair* source, XRBTreeNode* node)
     if (XMapBaseKeyCopyMethod(map))
         XMapBaseKeyCopyMethod(map)(XPair_first(target), XPair_first(source));
     else
-        memcpy(XPair_first(target), XPair_first(source), source->m_firstTypeSize);
+        XMemcpy(XPair_first(target), XPair_first(source), source->m_firstTypeSize);
     if (XContainerDataCopyMethod(map))
         XContainerDataCopyMethod(map)(XPair_second(target), XPair_second(source));
     else
-        memcpy(XPair_second(target), XPair_second(source), source->m_secondTypeSize);
+        XMemcpy(XPair_second(target), XPair_second(source), source->m_secondTypeSize);
 }
 
 static XPair* XMap_pair_buffer(XMap* this_map)
@@ -259,13 +260,13 @@ static bool VXMapDetachIfNeeded(XMap* this_map)
         if (XMapBaseKeyCopyMethod(this_map))
             XMapBaseKeyCopyMethod(this_map)(XPair_first(newPair), XPair_first(oldPair));
         else
-            memcpy(XPair_first(newPair), XPair_first(oldPair), keyTypeSize);
+            XMemcpy(XPair_first(newPair), XPair_first(oldPair), keyTypeSize);
         if (XContainerDataCopyMethod(this_map))
             XContainerDataCopyMethod(this_map)(XPair_second(newPair), XPair_second(oldPair));
         else
-            memcpy(XPair_second(newPair), XPair_second(oldPair), typeSize);
+            XMemcpy(XPair_second(newPair), XPair_second(oldPair), typeSize);
         XRBTree_SetRed(newNode);
-        memset(XTreeNode_GetNodes(newNode), 0, sizeof(XTreeNode*) * ((XTreeNode*)newNode)->m_nodeCount);
+        XMemset(XTreeNode_GetNodes(newNode), 0, sizeof(XTreeNode*) * ((XTreeNode*)newNode)->m_nodeCount);
         ((XTreeNode*)newNode)->m_parentNode = NULL;
         XRBTree_insertNode(&newRoot, XContainerCompare(this_map), XCompareRuleTwo_XMap, newNode, XContainer_memory(this_map));
     }
@@ -393,7 +394,7 @@ void VXMap_erase(XMap* this_map, const XMap_iterator* it, XMap_iterator* next)
     if (XMapBaseKeyCopyMethod(this_map))
         XMapBaseKeyCopyMethod(this_map)(keyBuffer, XPair_first(oldPair));
     else
-        memcpy(keyBuffer, XPair_first(oldPair), keySize);
+        XMemcpy(keyBuffer, XPair_first(oldPair), keySize);
     if (!VXMapDetachIfNeeded(this_map)) {
         XContainer_free(this_map, keyBuffer);
         if (next) *next = XMap_end(this_map);
@@ -572,13 +573,13 @@ void VXClass_copy(XMap* object, const XMap* src)
                 if (XMapBaseKeyCopyMethod(object))
                     XMapBaseKeyCopyMethod(object)(XPair_first(newPair), XPair_first(oldPair));
                 else
-                    memcpy(XPair_first(newPair), XPair_first(oldPair), keySize);
+                    XMemcpy(XPair_first(newPair), XPair_first(oldPair), keySize);
                 if (XContainerDataCopyMethod(object))
                     XContainerDataCopyMethod(object)(XPair_second(newPair), XPair_second(oldPair));
                 else
-                    memcpy(XPair_second(newPair), XPair_second(oldPair), typeSize);
+                    XMemcpy(XPair_second(newPair), XPair_second(oldPair), typeSize);
                 XRBTree_SetRed(newNode);
-                memset(XTreeNode_GetNodes(newNode), 0, sizeof(XTreeNode*) * ((XTreeNode*)newNode)->m_nodeCount);
+                XMemset(XTreeNode_GetNodes(newNode), 0, sizeof(XTreeNode*) * ((XTreeNode*)newNode)->m_nodeCount);
                 ((XTreeNode*)newNode)->m_parentNode = NULL;
                 XRBTree_insertNode(&newRoot, XContainerCompare(object), XCompareRuleTwo_XMap, newNode, XContainer_memory(object));
             }

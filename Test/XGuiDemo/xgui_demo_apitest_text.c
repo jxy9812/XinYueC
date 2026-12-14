@@ -336,8 +336,10 @@ static int ttxt_run_text_edit(void)
     XAPI_EXPECT(XTextEdit_fontPointSize(te) == 10.0,
                 "XTextEdit: zoomOut 减到非正保持原字号（Qt 口径，不钳 1 磅）");
     XTextEdit_zoomIn(te, 500);
-    XAPI_EXPECT(XTextEdit_fontPointSize(te) == 100.0,
-                "XTextEdit: zoomIn 上限钳位 100 磅（极大值边界）");
+    /* 〔2026-12-10 订正〕Qt zoomInF 无上沿（qtextedit.cpp:2418-2428）：
+     * 10+500=510，旧「钳 100」断言锁的是已删除的上限。 */
+    XAPI_EXPECT(XTextEdit_fontPointSize(te) == 510.0,
+                "XTextEdit: zoomIn 无上限（10+500=510，Qt zoomInF 口径）");
     XTextEdit_setFontPointSize(te, 10.0);
 
     /* ---- 4. setPlainText/toPlainText 往返与边界。 ---- */
@@ -2571,17 +2573,44 @@ static int ttxt_run_fontcombo(void)
                 "FontComboBox: populate 后族列表非空且有当前项");
 
     /* ---- 2. 程序化 setCurrentFamily → currentFontChanged 一次（经
-     * currentTextChanged 连接通路；同族重复 set 去重不发射）。 ---- */
-    XComboBox_addItem_2((XComboBox*)f, "XTextBatchFamily");
-    g_fcbFontChanged = 0;
-    XFontComboBox_setCurrentFamily(f, "XTextBatchFamily");
-    XAPI_EXPECT(g_fcbFontChanged == 1 &&
-                strcmp(g_fcbFamily, "XTextBatchFamily") == 0,
-                "FontComboBox: setCurrentFamily 经连接通路发射 "
-                "currentFontChanged");
-    XFontComboBox_setCurrentFamily(f, "XTextBatchFamily");
-    XAPI_EXPECT(g_fcbFontChanged == 1,
-                "FontComboBox: 同族重复 setCurrentFamily 不发射（槽内去重）");
+     * currentTextChanged 连接通路；同族重复 set 去重不发射）。
+     * 〔2026-12-11 订正〕setCurrentFamily 现按 Qt updateModel 的
+     * QFontInfo 解析族判据选条目（qfontcombobox.cpp:305-347）：
+     * 构造态塞入的假族名不被字体库解析 ⇒ 会落到首项；旧断言锁的是
+     * 「请求族原文参与比对」旧行为。改为从**已填充的真实族列表**取一个
+     * 与当前不同的族做切换。 ---- */
+    {
+        int i;
+        int pick = -1;
+        const char* cur = XFontComboBox_currentFamily(f);
+        for (i = 0; i < XComboBox_count((XComboBox*)f); ++i) {
+            const char* fam =
+                xapi_cstr(XComboBox_itemText_2((XComboBox*)f, i));
+            if (fam && fam[0] && strcmp(fam, cur ? cur : "") != 0) {
+                pick = i;
+                break;
+            }
+        }
+        if (pick >= 0) {
+            char target[256];
+            snprintf(target, sizeof(target), "%s",
+                     xapi_cstr(XComboBox_itemText_2((XComboBox*)f, pick)));
+            g_fcbFontChanged = 0;
+            g_fcbFamily[0] = '\0';
+            XFontComboBox_setCurrentFamily(f, target);
+            XAPI_EXPECT(g_fcbFontChanged == 1 &&
+                        strcmp(g_fcbFamily, target) == 0,
+                        "FontComboBox: setCurrentFamily 经连接通路发射 "
+                        "currentFontChanged");
+            XFontComboBox_setCurrentFamily(f, target);
+            XAPI_EXPECT(g_fcbFontChanged == 1,
+                        "FontComboBox: 同族重复 setCurrentFamily 不发射"
+                        "（槽内去重）");
+        } else {
+            XAPI_EXPECT(false,
+                        "FontComboBox: 真实族列表不足两项，无法测族切换");
+        }
+    }
 
     /* ---- 3. 用户弹层选择路径 → currentFontChanged（finding 6 主旨：
      * 此前仅程序化路径发信号，弹层选择零通知）。 ---- */

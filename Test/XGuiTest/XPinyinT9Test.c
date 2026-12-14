@@ -17,6 +17,7 @@
  * @author     XinYueC 团队
  ******************************************************************************/
 #include "XPinyinT9Test.h"
+#include "XMemory.h"
 #include "XGuiConfig.h" /* 门控宏定义源：必须在 :2 的 #if 之前（XKeyboard
                             Test 同款纪律——宏未定义时 #if 恒 0，套件
                             经静默 stub 恒绿，断言全部失效）。 */
@@ -146,7 +147,7 @@ bool XPinyinT9Test_runAll(void)
                    "digitsSyllables 含 '1' 数字 0（组口径 2..9）");
         xkb_expect(XPinyinTable_digitsSyllables("942", 3, NULL, 0) == 2,
                    "digitsSyllables 只计数（outIds=NULL）");
-        memset(hits, 0xFF, sizeof(hits));
+        XMemset(hits, 0xFF, sizeof(hits));
         xkb_expect(XPinyinTable_digitsSyllables("942", 3, hits, 1) == 2 &&
                        strcmp(XPinyinTable_syllableAt(hits[0]), "xia") == 0,
                    "digitsSyllables 容量截断：返回完整计数、写出按容量");

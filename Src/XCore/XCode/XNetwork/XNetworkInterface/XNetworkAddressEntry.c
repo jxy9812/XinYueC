@@ -94,7 +94,7 @@ XVtable* XNetworkAddressEntry_class_init(void)
 void XNetworkAddressEntry_init(XNetworkAddressEntry* entry)
 {
     if (!entry) return;
-    memset(entry, 0, sizeof(XNetworkAddressEntry));
+    XMemset(entry, 0, sizeof(XNetworkAddressEntry));
     XClass_init(entry);
     // 初始化基类虚表
     XClassSetVtable(entry, XNetworkAddressEntry);
@@ -288,7 +288,7 @@ void XNetworkAddressEntry_setPrefixLength(XNetworkAddressEntry* entry, int lengt
         
         if (length < 0) {
             /* 清除掩码 */
-            memset(&entry->m_netmask, 0, sizeof(XHostAddress));
+            XMemset(&entry->m_netmask, 0, sizeof(XHostAddress));
             return;
         }
         
@@ -306,7 +306,7 @@ void XNetworkAddressEntry_setPrefixLength(XNetworkAddressEntry* entry, int lengt
         }
         
         if (length < 0) {
-            memset(&entry->m_netmask, 0, sizeof(XHostAddress));
+            XMemset(&entry->m_netmask, 0, sizeof(XHostAddress));
             return;
         }
         
@@ -433,9 +433,9 @@ void XNetworkAddressEntry_swap(XNetworkAddressEntry* entry1, XNetworkAddressEntr
     if (!entry1 || !entry2) return;
     
     XNetworkAddressEntry temp;
-    memcpy(&temp, entry1, sizeof(XNetworkAddressEntry));
-    memcpy(entry1, entry2, sizeof(XNetworkAddressEntry));
-    memcpy(entry2, &temp, sizeof(XNetworkAddressEntry));
+    XMemcpy(&temp, entry1, sizeof(XNetworkAddressEntry));
+    XMemcpy(entry1, entry2, sizeof(XNetworkAddressEntry));
+    XMemcpy(entry2, &temp, sizeof(XNetworkAddressEntry));
 }
 #endif // XNETWORK_INTERFACE_ON
 #endif /* XNETWORK_ON */

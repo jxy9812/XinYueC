@@ -56,6 +56,7 @@
 #if XGUI_ON && XWIDGET_ON && XTABLEWIDGET_ON
 
 #include "XTableWidget.h"
+#include "XAbstractItemModel.h" /* [2026-12-11] 表头条目 DisplayRole 镜像面。 */
 #include "XAbstractItemView.h"
 #include "XObject.h"
 #include "XClass.h"
@@ -563,6 +564,58 @@ XQ_TEST(XTableWidgetItem, ownershipThroughTable)
     XClassDelete((XClass*)taken);
 
     XClassDelete((XClass*)tw); /* 其余条目（无）随表释放 */
+}
+
+/* ==================== ⑩ 水平表头条目：完整 role 数据面（2026-12-11） ===== */
+
+/** @brief 表头条目也拥有完整 role 数据面（图标/字体/前景背景/flags/自定义）。
+ *  @details 旧 X 的 horizontalHeaderItem 返回 XString*，role 数据面全部不可用；
+ *  Qt 6.8.3 的 QTableModel::headerData :714-715 直接 `itm->data(role)`。
+ *  本用例钉住：set 接管条目、表格 m_view 回写、row/column 反查为 -1
+ *  （qtablewidget.cpp:335-350 只在 tableItems 中查）、role 面可读、DisplayRole
+ *  写经通知面回写模型，take 交还所有权且条目仍可用。 */
+XQ_TEST(XTableWidgetItem, horizontalHeaderItemOwnershipAndRoles)
+{
+    XTableWidget* tw = XTableWidget_create(NULL, 0);
+    XAbstractItemModel* tm;
+    XTableWidgetItem* item;
+    XTableWidgetItem* taken;
+    XColor red;
+    XColor got;
+    XQ_REQUIRE(tw != NULL);
+    XTableWidget_setColumnCount(tw, 1);
+    tm = XTableWidget_model(tw);
+    XQ_REQUIRE(tm != NULL);
+
+    item = XTableWidgetItem_create_utf8("H", XTableWidgetItem_Type);
+    XQ_REQUIRE(item != NULL);
+    XColor_init_rgb(&red, 0x00, 0xC0, 0x00, 0xFF);
+    XTableWidgetItem_setForeground(item, &red);
+    XTableWidget_setHorizontalHeaderItem(tw, 0, item);
+    XQ_CHECK(XTableWidget_horizontalHeaderItem(tw, 0) == item);
+    XQ_CHECK(XTableWidgetItem_tableWidget(item) == tw);
+    XQ_EQ_I64(XTableWidgetItem_row(item), -1);
+    XQ_EQ_I64(XTableWidgetItem_column(item), -1);
+    got = XTableWidgetItem_foreground(item);
+    XQ_EQ_I64((int)XColor_rgba(&got), (int)XColor_rgba(&red));
+    {
+        const char* face = XAbstractItemModel_headerData_2(tm, 0, 0);
+        XQ_CHECK(face != NULL && strcmp(face, "H") == 0);
+    }
+
+    /* setText 经 xtw_itemNotifyChanged 的表头分支回写模型 DisplayRole。 */
+    XTableWidgetItem_setText_utf8(item, "H2");
+    {
+        const char* face = XAbstractItemModel_headerData_2(tm, 0, 0);
+        XQ_CHECK(face != NULL && strcmp(face, "H2") == 0);
+    }
+
+    taken = XTableWidget_takeHorizontalHeaderItem(tw, 0);
+    XQ_CHECK(taken == item);
+    XQ_CHECK(XTableWidgetItem_tableWidget(taken) == NULL);
+    XQ_CHECK(strcmp(XTableWidgetItem_text_toUtf8(taken), "H2") == 0);
+    XClassDelete((XClass*)taken);
+    XClassDelete((XClass*)tw);
 }
 
 #endif /* XGUI_ON && XWIDGET_ON && XTABLEWIDGET_ON */

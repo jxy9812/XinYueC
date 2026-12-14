@@ -104,7 +104,7 @@ static bool xclip_android_setMimeData(void* ud, int mode, const char* format,
     if (len == 0) return XAndroid_clipboardClear();
     text = (char*)XMalloc_System((size_t)len + 1u);
     if (!text) return false;
-    memcpy(text, data, (size_t)len);
+    XMemcpy(text, data, (size_t)len);
     text[len] = '\0';
     ok = XAndroid_clipboardSetText(text);
     XFree_System(text);

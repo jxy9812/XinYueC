@@ -179,7 +179,7 @@ XQ_TEST(XFile, reopenRejectedKeepsHandle)
     fd0 = XIODevice_fd((XIODevice*)f);
     XQ_CHECK(fd0 >= 0);
     XQ_EQ_I64(XIODevice_read_1((XIODevice*)f, b, 4), 4);
-    XQ_CHECK(memcmp(b, "0123", 4) == 0);
+    XQ_CHECK(XMemcmp(b, "0123", 4) == 0);
     XQ_EQ_I64(XIODevice_pos_base((XIODevice*)f), 4);
 
     /* 二次 open：false + 句柄不变 + 位置不变 + 仍可读 */
@@ -187,7 +187,7 @@ XQ_TEST(XFile, reopenRejectedKeepsHandle)
     XQ_CHECK(XIODevice_fd((XIODevice*)f) == fd0);
     XQ_EQ_I64(XIODevice_pos_base((XIODevice*)f), 4);
     XQ_EQ_I64(XIODevice_read_1((XIODevice*)f, b, 4), 4);
-    XQ_CHECK(memcmp(b, "4567", 4) == 0);
+    XQ_CHECK(XMemcmp(b, "4567", 4) == 0);
 
     XIODevice_close_base((XIODevice*)f);
     XClassDelete((XClass*)f);
@@ -235,7 +235,7 @@ XQ_TEST(XFile, closeResetsBaseState)
     /* 重开从头读：上一会话的预读/位置不残留 */
     XQ_CHECK(XFile_open_2(f, XIODevice_ReadOnly, 0));
     XQ_EQ_I64(XIODevice_read_1((XIODevice*)f, b, 4), 4);
-    XQ_CHECK(memcmp(b, "0123", 4) == 0);
+    XQ_CHECK(XMemcmp(b, "0123", 4) == 0);
 
     XIODevice_close_base((XIODevice*)f);
     XClassDelete((XClass*)f);
@@ -273,7 +273,7 @@ XQ_TEST(XFile, appendSeeksToEnd)
     XIODevice_close_base((XIODevice*)f);
 
     XQ_EQ_I64(xf_readFile(path, b, (int64_t)sizeof(b)), 12);
-    XQ_CHECK(memcmp(b, "0123456789XY", 12) == 0);
+    XQ_CHECK(XMemcmp(b, "0123456789XY", 12) == 0);
 
     XClassDelete((XClass*)f);
     XFile_remove_static(path);
@@ -306,12 +306,12 @@ XQ_TEST(XFile, seekNotifiesBase)
     }
     XQ_CHECK(XFile_open_2(f, XIODevice_ReadOnly, 0));
     XQ_EQ_I64(XIODevice_read_1((XIODevice*)f, b, 3), 3);
-    XQ_CHECK(memcmp(b, "012", 3) == 0);
+    XQ_CHECK(XMemcmp(b, "012", 3) == 0);
     XQ_EQ_I64(XIODevice_pos_base((XIODevice*)f), 3);
 
     /* peek 预读 4 字节（描述符前进到 7，逻辑位置仍是 3） */
     XQ_EQ_I64(XIODevice_peek_1((XIODevice*)f, b, 4), 4);
-    XQ_CHECK(memcmp(b, "3456", 4) == 0);
+    XQ_CHECK(XMemcmp(b, "3456", 4) == 0);
     XQ_EQ_I64(XIODevice_pos_base((XIODevice*)f), 3);
 
     /* 回退 seek：位置必须登记为 1，预读作废（否则下一次 read 会拿到 "34"） */
@@ -319,7 +319,7 @@ XQ_TEST(XFile, seekNotifiesBase)
     XQ_EQ_I64(XIODevice_pos_base((XIODevice*)f), 1);
     XQ_EQ_I64(XIODevice_bytesAvailable_base((XIODevice*)f), 9);
     XQ_EQ_I64(XIODevice_read_1((XIODevice*)f, b, 2), 2);
-    XQ_CHECK(memcmp(b, "12", 2) == 0);
+    XQ_CHECK(XMemcmp(b, "12", 2) == 0);
 
     /* seek 到 EOF 之外：允许、pos 前移、可读 0、atEnd */
     XQ_CHECK(XIODevice_seek_base((XIODevice*)f, 20));
@@ -330,7 +330,7 @@ XQ_TEST(XFile, seekNotifiesBase)
     /* 回退 seek 后重新可读 */
     XQ_CHECK(XIODevice_seek_base((XIODevice*)f, 0));
     XQ_EQ_I64(XIODevice_read_1((XIODevice*)f, b, 2), 2);
-    XQ_CHECK(memcmp(b, "01", 2) == 0);
+    XQ_CHECK(XMemcmp(b, "01", 2) == 0);
 
     /* 负值/顺序设备语义：负值拒绝（Qt 本机实测 seek(-1)==false） */
     XQ_CHECK(!XIODevice_seek_base((XIODevice*)f, -1));
@@ -371,20 +371,20 @@ XQ_TEST(XFile, transactionRollbackReplaysRead)
 
     XIODevice_startTransaction((XIODevice*)f);
     XQ_EQ_I64(XIODevice_read_1((XIODevice*)f, b, 4), 4);
-    XQ_CHECK(memcmp(b, "0123", 4) == 0);
+    XQ_CHECK(XMemcmp(b, "0123", 4) == 0);
     XQ_EQ_I64(XIODevice_pos_base((XIODevice*)f), 4);
 
     XIODevice_rollbackTransaction((XIODevice*)f);
     XQ_EQ_I64(XIODevice_pos_base((XIODevice*)f), 0);
     /* 回滚后同一段数据必须重读（修复前被 Pos 校准撤销：读到 0 字节）。 */
     XQ_EQ_I64(XIODevice_read_1((XIODevice*)f, b, 4), 4);
-    XQ_CHECK(memcmp(b, "0123", 4) == 0);
+    XQ_CHECK(XMemcmp(b, "0123", 4) == 0);
     XQ_EQ_I64(XIODevice_pos_base((XIODevice*)f), 4);
 
     /* 提交不回退：接着往后读。 */
     XIODevice_commitTransaction((XIODevice*)f);
     XQ_EQ_I64(XIODevice_read_1((XIODevice*)f, b, 2), 2);
-    XQ_CHECK(memcmp(b, "45", 2) == 0);
+    XQ_CHECK(XMemcmp(b, "45", 2) == 0);
     XQ_EQ_I64(XIODevice_pos_base((XIODevice*)f), 6);
 
     XIODevice_close_base((XIODevice*)f);
@@ -457,7 +457,7 @@ XQ_TEST(XSaveFile, closeIsNoOpUntilCommit)
     XQ_CHECK(XSaveFile_commit(sf));
     XQ_CHECK(!XIODevice_isOpen((XIODevice*)sf));
     XQ_EQ_I64(xf_readFile(path, b, (int64_t)sizeof(b)), 2);
-    XQ_CHECK(memcmp(b, "AB", 2) == 0);
+    XQ_CHECK(XMemcmp(b, "AB", 2) == 0);
 
     XClassDelete((XClass*)sf);
     XFile_remove_static(path);
@@ -496,7 +496,7 @@ XQ_TEST(XSaveFile, commitClosesBaseState)
     XQ_CHECK(!XSaveFile_commit(sf));
 
     XQ_EQ_I64(xf_readFile(path, b, (int64_t)sizeof(b)), 4);
-    XQ_CHECK(memcmp(b, "data", 4) == 0);
+    XQ_CHECK(XMemcmp(b, "data", 4) == 0);
 
     XClassDelete((XClass*)sf);
     XFile_remove_static(path);

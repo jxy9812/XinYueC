@@ -16,6 +16,7 @@
  *             XClassDelete 再删列表本身。
  */
 #include "XStorageInfo.h"
+#include "XMemory.h"
 
 #include <string.h>
 
@@ -41,7 +42,7 @@ static void xstorageinfo_clearData(XStorageInfo* info)
     if (info->m_data.fileSystemType) XClassDelete(info->m_data.fileSystemType);
     if (info->m_data.volumeName) XClassDelete(info->m_data.volumeName);
     if (info->m_data.subvolume) XClassDelete(info->m_data.subvolume);
-    memset(&info->m_data, 0, sizeof(info->m_data));
+    XMemset(&info->m_data, 0, sizeof(info->m_data));
     info->m_cacheValid = 0;
 }
 
@@ -86,7 +87,7 @@ XVtable* XStorageInfo_class_init(void)
 void XStorageInfo_init(XStorageInfo* info)
 {
     if (!info) return;
-    memset(((unsigned char*)info) + sizeof(XClass), 0, sizeof(*info) - sizeof(XClass));
+    XMemset(((unsigned char*)info) + sizeof(XClass), 0, sizeof(*info) - sizeof(XClass));
     XClass_init((XClass*)info);
     XClassSetVtable(info, XStorageInfo);
 }
@@ -110,7 +111,7 @@ static XStorageInfo* xstorageinfo_create(XMemoryType memory)
 {
     XStorageInfo* info = (XStorageInfo*)XMemory_malloc(sizeof(XStorageInfo), memory);
     if (!info) return NULL;
-    memset(info, 0, sizeof(*info));
+    XMemset(info, 0, sizeof(*info));
     XStorageInfo_init(info);
     Set_Class_Memory(info, memory); Set_Class_IsHeap(info, true);
     return info;
@@ -177,7 +178,7 @@ static void VXStorageInfo_move(XStorageInfo* dest, XStorageInfo* src)
     dest->m_data = src->m_data;
     dest->m_cacheValid = src->m_cacheValid;
     /* 源对象移交所有权后回到"空路径+无效缓存"状态。 */
-    memset(&src->m_data, 0, sizeof(src->m_data));
+    XMemset(&src->m_data, 0, sizeof(src->m_data));
     if (src->m_rootPath) {
         XClassDelete(src->m_rootPath);
         src->m_rootPath = NULL;
@@ -224,7 +225,7 @@ void XStorageInfo_refresh(XStorageInfo* info)
     if (!info || !info->m_rootPath) return;
 
     /* 字符串成员在局部建齐（现成则复用），数值字段清零后交平台后端填充。 */
-    memset(&data, 0, sizeof(data));
+    XMemset(&data, 0, sizeof(data));
     device = info->m_data.device;
     fileSystemType = info->m_data.fileSystemType;
     volumeName = info->m_data.volumeName;

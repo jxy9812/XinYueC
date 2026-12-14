@@ -1,6 +1,7 @@
 ﻿#include"XPriorityQueue.h"
 #if XPriorityQueue_ON
 #include"XAlgorithm.h"
+#include "XMemory.h"
 #include<string.h>
 #include<stdlib.h>
 //插入到队列的队尾
@@ -133,7 +134,7 @@ void VXPriorityQueue_pop(XPriorityQueue* this_queue)
 	//拷贝最后一个元素到第一个
 	if (arrSize > 1)
 	{
-		memcpy(LParr, LParr + (arrSize - 1) * TypeSize, TypeSize);
+		XMemcpy(LParr, LParr + (arrSize - 1) * TypeSize, TypeSize);
 		AdjustDwon(LParr, arrSize, TypeSize, 0, this_queue->compare,this_queue->m_order);
 	}
 	--XContainerSize(this_queue);
@@ -151,7 +152,7 @@ bool VXPriorityQueue_receive(XPriorityQueue* this_queue, void* pvBuffer)
 	void* data = XPriorityQueue_top_base(this_queue);//指向数组的开始
 	if(data==NULL)
 		return false;
-	memcpy(pvBuffer, data,XContainerTypeSize(this_queue));
+	XMemcpy(pvBuffer, data,XContainerTypeSize(this_queue));
 	XPriorityQueue_pop_base(this_queue);
 	return true;
 }
@@ -181,7 +182,7 @@ size_t XPriorityQueue_remove(XPriorityQueue* this_queue, const void* value, size
 
 			// 如果不是最后一个元素，将最后一个元素移到当前位置
 			if (i < current_size - 1) {
-				memcpy((char*)XContainerDataPtr(this_queue) + i * element_size,
+				XMemcpy((char*)XContainerDataPtr(this_queue) + i * element_size,
 					(char*)XContainerDataPtr(this_queue) + (current_size - 1) * element_size,
 					element_size);
 			}

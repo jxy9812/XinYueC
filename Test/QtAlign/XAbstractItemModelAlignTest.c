@@ -35,6 +35,7 @@
  * @author     XinYueC 团队
  */
 #include "xq_align.h"
+#include "XMemory.h"
 
 #include "XGuiConfig.h"
 
@@ -134,6 +135,10 @@ typedef struct XQModelSignals
     int bottomCol;         /**< dataChanged 右下列。 */
     int dataTopRow;        /**< dataChanged 左上行（前两参与 bottom 区分）。 */
     int dataTopCol;        /**< dataChanged 左上列。 */
+    /* 〔2026-12-11 MODEL 复核〕rowsAboutToBeInserted 处理器内读到的
+       插入前快照（Qt beginInsertRows 契约：处理器必须看到旧数据）。 */
+    int aboutToRowCount;   /**< aboutTo 处理器内 rowCount（应=插入前）。 */
+    char aboutToCell[64];  /**< aboutTo 处理器内 (0,0) 文本（应=插入前）。 */
 } XQModelSignals;
 
 static XQModelSignals g_qm;
@@ -192,9 +197,21 @@ static void xqModel_headerChanged(XObject* receiver, XVarList* args)
     g_qm.last = last;
 }
 
-/** @brief rowsAboutToBeInserted 计数槽。 */
+/** @brief rowsAboutToBeInserted 计数槽（兼抓插入前快照，验证 aboutTo 时序）。 */
 static void xqModel_rowsAboutToInserted(XObject* r, XVarList* args)
-{ ++g_qm.aboutToRowsInserted; xqModel_int2Slot(r, args); }
+{
+    const char* s;
+    ++g_qm.aboutToRowsInserted;
+    xqModel_int2Slot(r, args);
+    g_qm.aboutToRowCount = XAbstractItemModel_rowCount((XAbstractItemModel*)r);
+    s = XAbstractItemModel_data_2((XAbstractItemModel*)r, 0, 0);
+    if (s) {
+        size_t n = strlen(s);
+        if (n >= sizeof(g_qm.aboutToCell)) n = sizeof(g_qm.aboutToCell) - 1;
+        XMemcpy(g_qm.aboutToCell, s, n);
+        g_qm.aboutToCell[n] = '\0';
+    }
+}
 /** @brief rowsAboutToBeRemoved 计数槽。 */
 static void xqModel_rowsAboutToRemoved(XObject* r, XVarList* args)
 { ++g_qm.aboutToRowsRemoved; xqModel_int2Slot(r, args); }
@@ -261,7 +278,7 @@ static void xqModel_colsAboutToMoved(XObject* r, XVarList* args)
 /** @brief 清零探针。 */
 static void xqModel_resetSignals(void)
 {
-    memset(&g_qm, 0, sizeof(g_qm));
+    XMemset(&g_qm, 0, sizeof(g_qm));
 }
 
 /** @brief 挂接全部结构/数据信号到计数槽（每模型一次）。 */
@@ -1679,5 +1696,442 @@ XQ_TEST(XAbstractItemModel, copyDeepCopiesTreeNodesAndNodeCells)
     XClassDelete((XClass*)dst);
     XClassDelete((XClass*)src);
 }
+
+/* ==================== [2026-12-11 第五波 MODEL 复核] 回归锁 ==================== */
+
+/** @brief rowsAboutToBeInserted 处理器必须看到**插入前**数据与行数。
+ *  Qt beginInsertRows（qabstractitemmodel.cpp:2889-2897）先发 aboutTo、
+ *  模型随后才改底层数据；旧 X 实现先插 cells/headers 再发 ⇒ 处理器读到
+ *  已平移的格子。本断言直接杀死旧时序。 */
+XQ_TEST(XAbstractItemModel, rowsAboutToInsertedSeesPreInsertState)
+{
+    XAbstractItemModel* m = XAbstractItemModel_create();
+    XQ_REQUIRE(m != NULL);
+    XAbstractItemModel_setDimension(m, 2, 1);
+    XQ_CHECK(XAbstractItemModel_setData_2(m, 0, 0, "old0"));
+    XQ_CHECK(XAbstractItemModel_setData_2(m, 1, 0, "old1"));
+
+    xqModel_resetSignals();
+    xqModel_connect(m);
+    XQ_CHECK(XAbstractItemModel_insertRows(m, 0, 1));
+    XQ_EQ_I64(g_qm.aboutToRowsInserted, 1);
+    XQ_EQ_I64(g_qm.aboutToRowCount, 2);      /* 插入前行数。 */
+    XQ_EQ_STR(g_qm.aboutToCell, "old0");     /* 插入前 (0,0) 文本。 */
+    XQ_EQ_I64(g_qm.rowsInserted, 1);
+    /* 插入完成后新行在 0、旧数据顺延。 */
+    XQ_EQ_I64(XAbstractItemModel_rowCount(m), 3);
+    XQ_EQ_STR(XAbstractItemModel_data_2(m, 0, 0), "");
+    XQ_EQ_STR(XAbstractItemModel_data_2(m, 1, 0), "old0");
+    XQ_EQ_STR(XAbstractItemModel_data_2(m, 2, 0), "old1");
+    XClassDelete((XClass*)m);
+}
+
+/** @brief hasIndex/index 上界走**虚槽** rowCount/columnCount（Qt
+ *  qabstractitemmodel.cpp:1969）。派生覆写行数后 hasIndex 同步跟随；
+ *  旧 m_rows 直读在 (2,0) 会误判无效。 */
+XQ_TEST(XAbstractItemModel, hasIndexFollowsVirtualRowCount)
+{
+    XQVirtualModel derived;
+    int r = -9;
+    int c = -9;
+    g_xqVirtual.m_rowCountDelta = 100;
+    g_xqVirtual.m_blockedRow = -1;
+    xqVirtualModel_init(&derived);
+    XQ_EQ_I64(XAbstractItemModel_rowCount(&derived.m_base), 102);
+    XQ_CHECK(XAbstractItemModel_hasIndex(&derived.m_base, 50, 0));
+    XQ_CHECK(XAbstractItemModel_hasIndex(&derived.m_base, 2, 0));
+    XQ_CHECK(!XAbstractItemModel_hasIndex(&derived.m_base, 102, 0));
+    XQ_CHECK(!XAbstractItemModel_hasIndex(&derived.m_base, 50, 2));
+    XQ_CHECK(XAbstractItemModel_index(&derived.m_base, 50, 1, &r, &c));
+    XQ_EQ_I64(r, 50);
+    XQ_EQ_I64(c, 1);
+    g_xqVirtual.m_rowCountDelta = 0;
+    XClassDeinit((XClass*)&derived);
+}
+
+/** @brief insertColumns/insertColumn 多行布局：每行都在 column 位插空，
+ *  既有列数据不错位（旧实现用新行距且 m_cols 逐轮自增 ⇒ r>0 全错）。 */
+XQ_TEST(XAbstractItemModel, insertColumnsMultiRowLayout)
+{
+    XAbstractItemModel* m = XAbstractItemModel_create();
+    XAbstractItemModel* z;
+    XQ_REQUIRE(m != NULL);
+    XAbstractItemModel_setDimension(m, 3, 2);
+    XQ_CHECK(XAbstractItemModel_setData_2(m, 0, 0, "a0"));
+    XQ_CHECK(XAbstractItemModel_setData_2(m, 0, 1, "a1"));
+    XQ_CHECK(XAbstractItemModel_setData_2(m, 1, 0, "b0"));
+    XQ_CHECK(XAbstractItemModel_setData_2(m, 1, 1, "b1"));
+    XQ_CHECK(XAbstractItemModel_setData_2(m, 2, 0, "c0"));
+    XQ_CHECK(XAbstractItemModel_setData_2(m, 2, 1, "c1"));
+    XQ_CHECK(XAbstractItemModel_insertColumns(m, 1, 1));
+    XQ_EQ_I64(XAbstractItemModel_columnCount(m), 3);
+    XQ_EQ_STR(XAbstractItemModel_data_2(m, 0, 0), "a0");
+    XQ_EQ_STR(XAbstractItemModel_data_2(m, 0, 1), "");
+    XQ_EQ_STR(XAbstractItemModel_data_2(m, 0, 2), "a1");
+    XQ_EQ_STR(XAbstractItemModel_data_2(m, 1, 0), "b0");
+    XQ_EQ_STR(XAbstractItemModel_data_2(m, 1, 1), "");
+    XQ_EQ_STR(XAbstractItemModel_data_2(m, 1, 2), "b1");
+    XQ_EQ_STR(XAbstractItemModel_data_2(m, 2, 0), "c0");
+    XQ_EQ_STR(XAbstractItemModel_data_2(m, 2, 1), "");
+    XQ_EQ_STR(XAbstractItemModel_data_2(m, 2, 2), "c1");
+    /* 便捷入口 insertColumn 转发 insertColumns ⇒ 多行同款。 */
+    XQ_CHECK(XAbstractItemModel_insertColumn(m, 0));
+    XQ_EQ_I64(XAbstractItemModel_columnCount(m), 4);
+    XQ_EQ_STR(XAbstractItemModel_data_2(m, 1, 0), "");
+    XQ_EQ_STR(XAbstractItemModel_data_2(m, 1, 1), "b0");
+    XQ_EQ_STR(XAbstractItemModel_data_2(m, 2, 1), "c0");
+    /* 0 列模型：一次性扩到 rows*count 个空槽。 */
+    z = XAbstractItemModel_create();
+    XQ_REQUIRE(z != NULL);
+    XAbstractItemModel_setDimension(z, 2, 0);
+    XQ_CHECK(XAbstractItemModel_insertColumns(z, 0, 2));
+    XQ_EQ_I64(XAbstractItemModel_columnCount(z), 2);
+    XQ_CHECK(XAbstractItemModel_setData_2(z, 1, 1, "z11"));
+    XQ_EQ_STR(XAbstractItemModel_data_2(z, 1, 1), "z11");
+    XClassDelete((XClass*)z);
+    XClassDelete((XClass*)m);
+}
+
+/** @brief removeColumns/removeColumn 多行按**旧行距**删除不错列；越界
+ *  count 一律 false 且一列不删、不发信号（旧实现夹取后返回 true）。
+ *  removeRows 越界同款 fail-closed。 */
+XQ_TEST(XAbstractItemModel, structuralBoundsFailClosed)
+{
+    XAbstractItemModel* m = XAbstractItemModel_create();
+    XQ_REQUIRE(m != NULL);
+    XAbstractItemModel_setDimension(m, 3, 3);
+    XQ_CHECK(XAbstractItemModel_setData_2(m, 0, 0, "00"));
+    XQ_CHECK(XAbstractItemModel_setData_2(m, 0, 1, "01"));
+    XQ_CHECK(XAbstractItemModel_setData_2(m, 0, 2, "02"));
+    XQ_CHECK(XAbstractItemModel_setData_2(m, 1, 0, "10"));
+    XQ_CHECK(XAbstractItemModel_setData_2(m, 1, 1, "11"));
+    XQ_CHECK(XAbstractItemModel_setData_2(m, 1, 2, "12"));
+    XQ_CHECK(XAbstractItemModel_setData_2(m, 2, 0, "20"));
+    XQ_CHECK(XAbstractItemModel_setData_2(m, 2, 1, "21"));
+    XQ_CHECK(XAbstractItemModel_setData_2(m, 2, 2, "22"));
+    xqModel_resetSignals();
+    xqModel_connect(m);
+    /* 删列 1：每行应剩 [原列0, 原列2]（旧实现 r>0 删错列）。 */
+    XQ_CHECK(XAbstractItemModel_removeColumns(m, 1, 1));
+    XQ_EQ_I64(XAbstractItemModel_columnCount(m), 2);
+    XQ_EQ_STR(XAbstractItemModel_data_2(m, 0, 0), "00");
+    XQ_EQ_STR(XAbstractItemModel_data_2(m, 0, 1), "02");
+    XQ_EQ_STR(XAbstractItemModel_data_2(m, 1, 0), "10");
+    XQ_EQ_STR(XAbstractItemModel_data_2(m, 1, 1), "12");
+    XQ_EQ_STR(XAbstractItemModel_data_2(m, 2, 0), "20");
+    XQ_EQ_STR(XAbstractItemModel_data_2(m, 2, 1), "22");
+    /* removeColumn 便捷入口同款。 */
+    XQ_CHECK(XAbstractItemModel_removeColumn(m, 1));
+    XQ_EQ_I64(XAbstractItemModel_columnCount(m), 1);
+    XQ_EQ_STR(XAbstractItemModel_data_2(m, 1, 0), "10");
+    /* 越界：false、维度不变、零信号。 */
+    xqModel_resetSignals();
+    XQ_CHECK(!XAbstractItemModel_removeColumns(m, 0, 99));
+    XQ_EQ_I64(XAbstractItemModel_columnCount(m), 1);
+    XQ_CHECK(!XAbstractItemModel_removeRows(m, 0, 99));
+    XQ_EQ_I64(XAbstractItemModel_rowCount(m), 3);
+    XQ_EQ_I64(g_qm.columnsRemoved + g_qm.rowsRemoved, 0);
+    XQ_EQ_I64(g_qm.aboutToColsRemoved + g_qm.aboutToRowsRemoved, 0);
+    XClassDelete((XClass*)m);
+}
+
+/** @brief headerData 角色面：Display 未设 ⇒ section+1（Qt 基类缺省
+ *  qabstractitemmodel.cpp:2699-2701），非 Display ⇒ 无效；已设文本优先。 */
+XQ_TEST(XAbstractItemModel, headerDataRoleDisplayFallback)
+{
+    XAbstractItemModel* m = XAbstractItemModel_create();
+    XQ_REQUIRE(m != NULL);
+    XAbstractItemModel_setDimension(m, 2, 2);
+    XQ_CHECK(XAbstractItemModel_setHeaderData_2(m, 0, 0, "H0"));
+    XQ_EQ_STR(XAbstractItemModel_headerData_2(m, 0, 0), "H0");
+    /* 未设（但合法 section）：Display 回退 section+1，横/纵两向。 */
+    XQ_EQ_STR(XAbstractItemModel_headerData_2(m, 1, 0), "2");
+    XQ_EQ_STR(XAbstractItemModel_headerData_2(m, 0, 1), "1");
+    XQ_CHECK_PTR(XAbstractItemModel_headerDataRole(
+        m, 1, 0, XItemDataRole_DisplayRole));
+    /* 非 Display role 无效（NULL），且不冲掉已设文本。 */
+    XQ_CHECK(XAbstractItemModel_headerDataRole(
+                 m, 0, 0, XItemDataRole_EditRole) == NULL);
+    XQ_EQ_STR(XAbstractItemModel_headerData_2(m, 0, 0), "H0");
+    /* 越界 section 仍 NULL（既有 fail-closed 口径）。 */
+    XQ_CHECK(XAbstractItemModel_headerData(m, 99, 0) == NULL);
+    XClassDelete((XClass*)m);
+}
+
+/* ---- 新虚槽覆写观测模型（尾部槽位追加批次的派生样板） ---- */
+typedef struct XQModelV2State
+{
+    int m_index;
+    int m_parent;
+    int m_data;
+    int m_header;
+    int m_match;
+    int m_multi;
+#if XMIMEDATA_ON
+    int m_canDrop;
+#endif
+} XQModelV2State;
+
+static XQModelV2State g_v2 = {0};
+
+XCLASS_DEFINE_BEGING(XQModelV2)
+XCLASS_DEFINE_EXTEND_END(XQModelV2, XAbstractItemModel)
+
+typedef struct XQModelV2
+{
+    XAbstractItemModel m_base;
+} XQModelV2;
+
+static bool xqv2_index(const XAbstractItemModel* self, int row, int column,
+                       int* o, int* c)
+{
+    ++g_v2.m_index;
+    return XClass_Parent(XAbstractItemModel, EXAbstractItemModel_Index,
+                         bool (*)(const XAbstractItemModel*, int, int, int*,
+                                  int*))(self, row, column, o, c);
+}
+static XModelIndex xqv2_parent(const XAbstractItemModel* self,
+                               const XModelIndex* idx)
+{
+    ++g_v2.m_parent;
+    return XClass_Parent(XAbstractItemModel, EXAbstractItemModel_Parent,
+                         XModelIndex (*)(const XAbstractItemModel*,
+                                         const XModelIndex*))(self, idx);
+}
+static const XString* xqv2_data(const XAbstractItemModel* self, int row,
+                                int col, int role)
+{
+    ++g_v2.m_data;
+    return XClass_Parent(XAbstractItemModel, EXAbstractItemModel_Data,
+                         const XString* (*)(const XAbstractItemModel*, int,
+                                            int, int))(self, row, col, role);
+}
+static const XString* xqv2_header(const XAbstractItemModel* self, int section,
+                                  int orientation, int role)
+{
+    ++g_v2.m_header;
+    return XClass_Parent(XAbstractItemModel, EXAbstractItemModel_HeaderData,
+                         const XString* (*)(const XAbstractItemModel*, int,
+                                            int, int))(self, section,
+                                                       orientation, role);
+}
+static int xqv2_match(const XAbstractItemModel* self, int sr, int sc, int role,
+                      const char* value, int flags, int* orows, int* ocols,
+                      int maxHits)
+{
+    ++g_v2.m_match;
+    return XClass_Parent(XAbstractItemModel, EXAbstractItemModel_Match,
+                         int (*)(const XAbstractItemModel*, int, int, int,
+                                 const char*, int, int*, int*, int))(
+                             self, sr, sc, role, value, flags, orows, ocols,
+                             maxHits);
+}
+static void xqv2_multi(const XAbstractItemModel* self, int row, int col,
+                       XModelRoleData* span, int count)
+{
+    ++g_v2.m_multi;
+    XClass_Parent(XAbstractItemModel, EXAbstractItemModel_MultiData,
+                  void (*)(const XAbstractItemModel*, int, int,
+                           XModelRoleData*, int))(self, row, col, span, count);
+}
+#if XMIMEDATA_ON
+static bool xqv2_canDrop(const XAbstractItemModel* self,
+                         const XMimeData* data, int action, int row, int column,
+                         const XModelIndex* parent)
+{
+    ++g_v2.m_canDrop;
+    return XClass_Parent(XAbstractItemModel,
+                         EXAbstractItemModel_CanDropMimeData,
+                         bool (*)(const XAbstractItemModel*, const XMimeData*,
+                                  int, int, int, const XModelIndex*))(
+                             self, data, action, row, column, parent);
+}
+#endif
+static void XQModelV2_deinit(XQModelV2* self)
+{
+    if (!self) return;
+    XClass_Parent(XAbstractItemModel, EXClass_Deinit,
+                  void (*)(XAbstractItemModel*))(&self->m_base);
+}
+static XVtable* XQModelV2_class_init(void)
+{
+    XVTABLE_INIT_DEFAULT(XQModelV2)
+    XVTABLE_INHERIT_XCLASS(XAbstractItemModel);
+    XVTABLE_OVERLOAD_DEFAULT(EXClass_Deinit, XQModelV2_deinit);
+    XVTABLE_OVERLOAD_DEFAULT(EXAbstractItemModel_Index, xqv2_index);
+    XVTABLE_OVERLOAD_DEFAULT(EXAbstractItemModel_Parent, xqv2_parent);
+    XVTABLE_OVERLOAD_DEFAULT(EXAbstractItemModel_Data, xqv2_data);
+    XVTABLE_OVERLOAD_DEFAULT(EXAbstractItemModel_HeaderData, xqv2_header);
+    XVTABLE_OVERLOAD_DEFAULT(EXAbstractItemModel_Match, xqv2_match);
+    XVTABLE_OVERLOAD_DEFAULT(EXAbstractItemModel_MultiData, xqv2_multi);
+#if XMIMEDATA_ON
+    XVTABLE_OVERLOAD_DEFAULT(EXAbstractItemModel_CanDropMimeData,
+                             xqv2_canDrop);
+#endif
+    return XVTABLE_DEFAULT;
+}
+static void xqv2_init(XQModelV2* self)
+{
+    XAbstractItemModel_init(&self->m_base);
+    XClassSetVtable(self, XQModelV2);
+    XAbstractItemModel_setDimension(&self->m_base, 2, 2);
+    XAbstractItemModel_setData_2(&self->m_base, 0, 0, "v0");
+}
+
+/** @brief 尾部追加的 7 个虚槽已挂表且派生覆写真的经公开入口分派
+ *  （旧实现全是普通函数 ⇒ 派生无法覆写、虚表槽查不到）。 */
+XQ_TEST(XAbstractItemModel, newlyVirtualizedSlotsAreOverridable)
+{
+    XQModelV2 d;
+    XModelIndex idx;
+    XModelIndex p;
+    XModelRoleData span[1];
+    int r = -9;
+    int c = -9;
+    int hits;
+    XMemset(&g_v2, 0, sizeof(g_v2));
+    xqv2_init(&d);
+
+    /* 槽已挂表（任一摘除即对应 XClassGetVirtualFunc 断言红）。 */
+    XQ_CHECK(XClassGetVirtualFunc(&d.m_base, EXAbstractItemModel_Index, bool) !=
+             NULL);
+    XQ_CHECK(XClassGetVirtualFunc(&d.m_base, EXAbstractItemModel_Parent, bool) !=
+             NULL);
+    XQ_CHECK(XClassGetVirtualFunc(&d.m_base, EXAbstractItemModel_Data, bool) !=
+             NULL);
+    XQ_CHECK(XClassGetVirtualFunc(&d.m_base, EXAbstractItemModel_HeaderData,
+                                  bool) != NULL);
+    XQ_CHECK(XClassGetVirtualFunc(&d.m_base, EXAbstractItemModel_Match, bool) !=
+             NULL);
+    XQ_CHECK(XClassGetVirtualFunc(&d.m_base, EXAbstractItemModel_MultiData,
+                                  bool) != NULL);
+#if XMIMEDATA_ON
+    XQ_CHECK(XClassGetVirtualFunc(&d.m_base,
+                                  EXAbstractItemModel_CanDropMimeData, bool) !=
+             NULL);
+#endif
+
+    /* ① index 经公开入口虚分派到派生槽。 */
+    XQ_CHECK(XAbstractItemModel_index(&d.m_base, 0, 0, &r, &c));
+    XQ_EQ_I64(g_v2.m_index, 1);
+    XQ_EQ_I64(r, 0);
+    XQ_EQ_I64(c, 0);
+    /* ② parent（XModelIndex 虚入口 parentIndex）虚分派。 */
+    idx = XAbstractItemModel_indexTree(&d.m_base, 0, 0, NULL);
+    p = XAbstractItemModel_parentIndex(&d.m_base, &idx);
+    (void)p;
+    XQ_EQ_I64(g_v2.m_parent, 1);
+    /* ③ data() 转调 DisplayRole 经 Data 槽。 */
+    XQ_EQ_STR(XAbstractItemModel_data_2(&d.m_base, 0, 0), "v0");
+    XQ_CHECK(g_v2.m_data >= 1);
+    /* ④ headerDataRole 经 HeaderData 槽。 */
+    XQ_CHECK_PTR(XAbstractItemModel_headerDataRole(
+        &d.m_base, 1, 0, XItemDataRole_DisplayRole));
+    XQ_EQ_I64(g_v2.m_header, 1);
+    /* ⑤ match 经 Match 槽。 */
+    hits = XAbstractItemModel_match(&d.m_base, 0, 0,
+                                    XItemDataRole_DisplayRole, "v0",
+                                    XMatchFlag_MatchExactly, NULL, NULL, 0);
+    XQ_EQ_I64(hits, 1);
+    XQ_EQ_I64(g_v2.m_match, 1);
+    /* ⑥ multiData 经 MultiData 槽。 */
+    span[0].m_role = XItemDataRole_DisplayRole;
+    span[0].m_data = NULL;
+    XAbstractItemModel_multiData(&d.m_base, 0, 0, span, 1);
+    XQ_EQ_I64(g_v2.m_multi, 1);
+    XQ_CHECK_PTR(span[0].m_data);
+#if XMIMEDATA_ON
+    /* ⑦ canDropMimeData 经 CanDropMimeData 槽（返回值由基类判定，
+       这里只锁「派生槽被调到」）。 */
+    {
+        int rows[1];
+        int cols[1];
+        XMimeData* md;
+        rows[0] = 0;
+        cols[0] = 0;
+        md = XAbstractItemModel_mimeData(&d.m_base, rows, cols, 1);
+        XQ_REQUIRE(md != NULL);
+        (void)XAbstractItemModel_canDropMimeData(
+            &d.m_base, md, XPlatformDragAction_Copy, 0, 0, NULL);
+        XQ_EQ_I64(g_v2.m_canDrop, 1);
+        XClassDelete((XClass*)md);
+    }
+#endif
+    XClassDeinit((XClass*)&d);
+}
+
+#if XMIMEDATA_ON
+/* ---- mimeTypes 覆写模型：锁 mimeData/dropMimeData 的格式键取首元素 ---- */
+XCLASS_DEFINE_BEGING(XQMimeTypeModel)
+XCLASS_DEFINE_EXTEND_END(XQMimeTypeModel, XAbstractItemModel)
+
+typedef struct XQMimeTypeModel
+{
+    XAbstractItemModel m_base;
+} XQMimeTypeModel;
+
+static XStringList* xqmt_mimeTypes(const XAbstractItemModel* self)
+{
+    XStringList* types = XStringList_create();
+    (void)self;
+    if (types) XStringList_push_back_utf8(types, "application/x-qtest-mine");
+    return types;
+}
+static void XQMimeTypeModel_deinit(XQMimeTypeModel* self)
+{
+    if (!self) return;
+    XClass_Parent(XAbstractItemModel, EXClass_Deinit,
+                  void (*)(XAbstractItemModel*))(&self->m_base);
+}
+static XVtable* XQMimeTypeModel_class_init(void)
+{
+    XVTABLE_INIT_DEFAULT(XQMimeTypeModel)
+    XVTABLE_INHERIT_XCLASS(XAbstractItemModel);
+    XVTABLE_OVERLOAD_DEFAULT(EXClass_Deinit, XQMimeTypeModel_deinit);
+    XVTABLE_OVERLOAD_DEFAULT(EXAbstractItemModel_MimeTypes, xqmt_mimeTypes);
+    return XVTABLE_DEFAULT;
+}
+static void xqmt_init(XQMimeTypeModel* self)
+{
+    XAbstractItemModel_init(&self->m_base);
+    XClassSetVtable(self, XQMimeTypeModel);
+    XAbstractItemModel_setDimension(&self->m_base, 1, 1);
+    XAbstractItemModel_setData_2(&self->m_base, 0, 0, "mine");
+}
+
+/** @brief mimeData/dropMimeData 格式键取 mimeTypes().at(0)（Qt
+ *  qabstractitemmodel.cpp:2142/2221）。旧实现写死默认字面量 ⇒ 派生格式
+ *  既存不进 QMimeData、也读不出来；本断言杀死旧行为。
+ *  同时锁 dropMimeData 经 setItemData 写回非零 Display 文本。 */
+XQ_TEST(XAbstractItemModel, mimeDataFirstTypeAndDropWritesData)
+{
+    XQMimeTypeModel src;
+    XQMimeTypeModel dst;
+    int rows[1];
+    int cols[1];
+    XMimeData* md;
+    xqmt_init(&src);
+    /* 目标同样是自定义类型模型 ⇒ dropMimeData 按 mimeTypes 首元素读取。 */
+    xqmt_init(&dst);
+    XAbstractItemModel_setDimension(&dst.m_base, 0, 0); /* 0x0 ⇒ 补行补列。 */
+    rows[0] = 0;
+    cols[0] = 0;
+
+    md = XAbstractItemModel_mimeData(&src.m_base, rows, cols, 1);
+    XQ_REQUIRE(md != NULL);
+    XQ_CHECK(XMimeData_hasFormat(md, "application/x-qtest-mine"));
+    XQ_CHECK(!XMimeData_hasFormat(md,
+                "application/x-qabstractitemmodeldatalist"));
+
+    XQ_CHECK(XAbstractItemModel_dropMimeData(&dst.m_base, md,
+                 XPlatformDragAction_Copy, 0, 0, NULL));
+    XQ_CHECK(XAbstractItemModel_rowCount(&dst.m_base) >= 1);
+    XQ_EQ_STR(XAbstractItemModel_data_2(&dst.m_base, 0, 0), "mine");
+
+    XClassDelete((XClass*)md);
+    XClassDeinit((XClass*)&dst);
+    XClassDeinit((XClass*)&src);
+}
+#endif /* XMIMEDATA_ON */
 
 #endif /* XGUI_ON && XWIDGET_ON && XTABLEWIDGET_ON */

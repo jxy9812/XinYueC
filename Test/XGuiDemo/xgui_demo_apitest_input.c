@@ -174,7 +174,7 @@ typedef struct LeSigRec
 
 static LeSigRec g_leSig;
 
-static void input_leReset(void) { memset(&g_leSig, 0, sizeof(g_leSig)); }
+static void input_leReset(void) { XMemset(&g_leSig, 0, sizeof(g_leSig)); }
 
 static void input_leTextChangedSlot(XObject* receiver, XVarList* args)
 {
@@ -270,7 +270,7 @@ static SpinSigRec g_spinSig;
 
 static void input_spinReset(void)
 {
-    memset(&g_spinSig, 0, sizeof(g_spinSig));
+    XMemset(&g_spinSig, 0, sizeof(g_spinSig));
     g_spinSig.lastValue = -1;
 }
 
@@ -316,7 +316,7 @@ typedef struct DtSigRec
 
 static DtSigRec g_dtSig;
 
-static void input_dtReset(void) { memset(&g_dtSig, 0, sizeof(g_dtSig)); }
+static void input_dtReset(void) { XMemset(&g_dtSig, 0, sizeof(g_dtSig)); }
 
 static void input_dtDateTimeChangedSlot(XObject* receiver, XVarList* args)
 {
@@ -418,7 +418,7 @@ static CbSigRec g_cbSig;
 
 static void input_cbReset(void)
 {
-    memset(&g_cbSig, 0, sizeof(g_cbSig));
+    XMemset(&g_cbSig, 0, sizeof(g_cbSig));
     g_cbSig.lastIndex = -1;
 }
 
@@ -539,7 +539,7 @@ static PbSigRec g_pbSig;
 
 static void input_pbReset(void)
 {
-    memset(&g_pbSig, 0, sizeof(g_pbSig));
+    XMemset(&g_pbSig, 0, sizeof(g_pbSig));
     g_pbSig.lastValue = -12345;
 }
 
@@ -1996,7 +1996,7 @@ int xapi_input_run(void)
             XVirtualKeyboard_setGeometry(kbA, 0, 0, 400, 160);
             XWidget_setFocus((XWidget*)&de.m_base);
             if (kbA->m_guardTimer != XTIMER_INVALID_ID) {
-                memset(&teA, 0, sizeof(teA));
+                XMemset(&teA, 0, sizeof(teA));
                 XEvent_init(&teA.m_base, XEVENT_TYPE_TIMER);
                 teA.timerId = kbA->m_guardTimer;
                 XObject_event_base((XObject*)kbA, (XEvent*)&teA);
@@ -2478,10 +2478,18 @@ int xapi_input_run(void)
         XComboBox_clearEditText(&cb);
         XAPI_EXPECT(xapi_cstr(XComboBox_currentText_2(&cb))[0] == '\0',
                     "ComboBox clearEditText 清空分叉文本（分叉态 currentText=空）");
-        XComboBox_setCurrentText_2(&cb, "B1");
-        XAPI_EXPECT(XComboBox_currentIndex(&cb) == 1 &&
-                    strcmp(xapi_cstr(XComboBox_currentText_2(&cb)), "B1") == 0,
-                    "ComboBox setCurrentText 命中已有项置当前（Qt setCurrentText）");
+        /* 〔2026-12-11 第五波复核修复订正〕Qt setCurrentText 可编辑态**只**
+         * setEditText、不移动当前项（qcombobox.cpp:2157-2166）；旧断言锁
+         * 「命中即改 currentIndex」旧行为。 */
+        {
+            int idxBefore = XComboBox_currentIndex(&cb);
+            XComboBox_setCurrentText_2(&cb, "B1");
+            XAPI_EXPECT(XComboBox_currentIndex(&cb) == idxBefore &&
+                        strcmp(xapi_cstr(XComboBox_currentText_2(&cb)),
+                               "B1") == 0,
+                        "ComboBox setCurrentText 可编辑态只改编辑文本、不动当前项"
+                        "（Qt qcombobox.cpp:2157-2166）");
+        }
         {
             XComboBox_setPlaceholderText_2(&cb, "请选择");
             XAPI_EXPECT(strcmp(XComboBox_placeholderText_2(&cb),
@@ -2552,9 +2560,12 @@ int xapi_input_run(void)
         XAPI_EXPECT(XComboBox_modelColumn(&cb) == 0,
                     "ComboBox setModelColumn(0) 往返");
         {
+            /* 非可编辑：公开单参 API 回当前项文本（与本轮 setCurrentText
+             * 语义改正一致——当前项不一定是 "B1"，按实际 currentText 比对）。 */
+            const char* cur = xapi_cstr(XComboBox_currentText_2(&cb));
             XString* im = XComboBox_inputMethodQuery(&cb, 0);
             XAPI_EXPECT(im != NULL &&
-                        strcmp(xapi_u8(im), "B1") == 0,
+                        strcmp(xapi_u8(im), cur) == 0,
                         "ComboBox inputMethodQuery 非可编辑返回当前项文本");
             XClassDelete((XClass*)im);
         }
@@ -2655,18 +2666,44 @@ int xapi_input_run(void)
             (size_t)XFontComboBox_currentFontChanged_signal(NULL, NULL),
             (XObject*)&fcb, input_fcbFontChangedSlot, XConnectionType_Direct);
         input_fcbReset();
-        XComboBox_addItem_2((XComboBox*)&fcb, "XApiTestFamily");
-        XFontComboBox_setCurrentFamily(&fcb, "XApiTestFamily");
-        XAPI_EXPECT(strcmp(XFontComboBox_currentFamily(&fcb),
-                           "XApiTestFamily") == 0,
-                    "FontComboBox setCurrentFamily 命中条目置当前");
-        XAPI_EXPECT(g_fcbFontChanged == 1 &&
-                    strcmp(g_fcbLastFamily, "XApiTestFamily") == 0,
-                    "FontComboBox 族名选中发射 currentFontChanged 且载荷为族名");
-        XAPI_EXPECT(strcmp(XFontComboBox_currentFamily(&fcb),
-                           "XApiTestFamily") == 0,
-                    "FontComboBox currentFamily=族名（对标 currentFont().family()；"
-                    "P2-51 宏别名 deleted，Qt 名 currentFont 已归还 XFont 值版）");
+        /* 〔2026-12-11 订正〕setCurrentFamily 现按 Qt updateModel 的
+         * QFontInfo 解析族判据选条目（qfontcombobox.cpp:305-347）：
+         * 手工 addItem 的假族名不被字体库解析 ⇒ 落到首项；旧断言锁的是
+         * 「请求族原文参与比对」旧行为。改为从**已填充的真实族列表**取
+         * 一个与当前不同的族。 */
+        {
+            int i;
+            int pick = -1;
+            const char* cur = XFontComboBox_currentFamily(&fcb);
+            char target[256];
+            target[0] = '\0';
+            for (i = 0; i < XComboBox_count((XComboBox*)&fcb); ++i) {
+                const char* fam =
+                    xapi_cstr(XComboBox_itemText_2((XComboBox*)&fcb, i));
+                if (fam && fam[0] && strcmp(fam, cur ? cur : "") != 0) {
+                    pick = i;
+                    snprintf(target, sizeof(target), "%s", fam);
+                    break;
+                }
+            }
+            XAPI_EXPECT(pick >= 0,
+                        "FontComboBox 真实族列表至少两项（族切换前提）");
+            if (pick >= 0) {
+                XFontComboBox_setCurrentFamily(&fcb, target);
+                XAPI_EXPECT(strcmp(XFontComboBox_currentFamily(&fcb),
+                                   target) == 0,
+                            "FontComboBox setCurrentFamily 命中条目置当前");
+                XAPI_EXPECT(g_fcbFontChanged == 1 &&
+                            strcmp(g_fcbLastFamily, target) == 0,
+                            "FontComboBox 族名选中发射 currentFontChanged"
+                            "且载荷为族名");
+                XAPI_EXPECT(strcmp(XFontComboBox_currentFamily(&fcb),
+                                   target) == 0,
+                            "FontComboBox currentFamily=族名（对标 "
+                            "currentFont().family()；P2-51 宏别名 deleted，"
+                            "Qt 名 currentFont 已归还 XFont 值版）");
+            }
+        }
         /* Qt 6.8 的 QFontInfo 会把未知族名解析成缺省族（本机探针
          * QFontInfo(QFont("NoSuchFamily#")).family()=="思源黑体"）；本库
          * 无字体解析器，XFontComboBox_setCurrentFamily 以控件字体族近似
@@ -2690,10 +2727,22 @@ int xapi_input_run(void)
                                before) == 0,
                         "FontComboBox setCurrentFamily(NULL) 忽略（当前族不变）");
         }
-        XFontComboBox_setCurrentFont(&fcb, "XApiTestFamily");
-        XAPI_EXPECT(strcmp(XFontComboBox_currentFamily(&fcb),
-                           "XApiTestFamily") == 0,
-                    "FontComboBox setCurrentFont 转发 setCurrentFamily");
+        /* setCurrentFont 转发 setCurrentFamily：目标取当前真实族（同族
+         * 幂等，族名保持）。 */
+        {
+            const char* cur = XFontComboBox_currentFamily(&fcb);
+            char target[256];
+            snprintf(target, sizeof(target), "%s", cur ? cur : "");
+            if (target[0]) {
+                XFontComboBox_setCurrentFont(&fcb, target);
+                XAPI_EXPECT(strcmp(XFontComboBox_currentFamily(&fcb),
+                                   target) == 0,
+                            "FontComboBox setCurrentFont 转发 setCurrentFamily");
+            } else {
+                XAPI_EXPECT(false,
+                            "FontComboBox setCurrentFont 转发前提（当前族非空）");
+            }
+        }
         XObject_disconnect(
             (XObject*)&fcb,
             (size_t)XFontComboBox_currentFontChanged_signal(NULL, NULL),
@@ -3227,7 +3276,7 @@ int xapi_input_run(void)
                                  XWidgetAttribute_InputMethodEnabled, false);
             XWidget_setFocus((XWidget*)leOpt);
             if (kbOpt->m_guardTimer != XTIMER_INVALID_ID) {
-                memset(&te, 0, sizeof(te));
+                XMemset(&te, 0, sizeof(te));
                 XEvent_init(&te.m_base, XEVENT_TYPE_TIMER);
                 te.timerId = kbOpt->m_guardTimer;
                 XObject_event_base((XObject*)kbOpt, (XEvent*)&te);
@@ -3321,6 +3370,13 @@ int xapi_input_run(void)
         XAPI_EXPECT(XAbstractSlider_orientation(&as) ==
                     (int)XGuiOrientation_Vertical,
                     "AbstractSlider setOrientation(Vertical) 往返");
+        /* [apitest input 泄漏根修] 栈块退出前必须 XClassDeinit：XWidget_init
+         * 分配的 m_accessible/m_icon 与 XObject 信号表须经虚派发归还（C 无
+         * 析构语义，同文件 asb 块 :3617 纪律）；漏配即 ASan Direct/Indirect
+         * leak。m_was_deleted 由 VXObject_deinit 置位，删掉 deinit 即红。 */
+        XClassDeinit(&as);
+        XAPI_EXPECT(((XObject*)&as)->m_was_deleted,
+                    "AbstractSlider 栈块退出前已 XClassDeinit（泄漏回归锁）");
     }
 #endif /* XWIDGET_ON && XABSTRACTSLIDER_ON */
 
@@ -3398,6 +3454,10 @@ int xapi_input_run(void)
         XAbstractSlider_setValue((XAbstractSlider*)&dial, 999);
         XAPI_EXPECT(XAbstractSlider_value((const XAbstractSlider*)&dial) == 10,
                     "Dial wrapping=false 时越界值钳位到 maximum（基类 bound）");
+        /* [apitest input 泄漏根修] 同 as 块：栈块退出前配对 deinit。 */
+        XClassDeinit(&dial);
+        XAPI_EXPECT(((XObject*)&dial)->m_was_deleted,
+                    "Dial 栈块退出前已 XClassDeinit（泄漏回归锁）");
     }
 #endif /* XWIDGET_ON && XABSTRACTSLIDER_ON && XDIAL_ON */
 
@@ -3432,6 +3492,12 @@ int xapi_input_run(void)
         XAPI_EXPECT(XAbstractSlider_value((const XAbstractSlider*)&sb) == 47,
                     "ScrollBar 一格滚轮(120)=3 单步且方向为减小"
                     "（invertedControls 缺省 true，Qt 同）");
+        /* [apitest input 泄漏根修] 同 as 块：栈块退出前配对 deinit（归还
+         * m_accessible/m_icon/m_sssStyleCache 与信号表）。 */
+        XClassDeinit(&sb);
+        XAPI_EXPECT(((XObject*)&sb)->m_was_deleted &&
+                    ((XWidget*)&sb)->m_sssStyleCache == NULL,
+                    "ScrollBar 栈块退出前已 XClassDeinit（泄漏回归锁）");
     }
 #endif /* XWIDGET_ON && XABSTRACTSLIDER_ON && XSCROLLBAR_ON */
 
@@ -3537,6 +3603,12 @@ int xapi_input_run(void)
         XAPI_EXPECT(XProgressBar_value(&pb) == 42,
                     "ProgressBar busy 模式 setValue 不钳位、接受任意值"
                     "（Qt 同；此前锁死为 0）");
+        /* [apitest input 泄漏根修] 同 as 块：栈块退出前配对 deinit——
+         * VXProgressBar_deinit 先删 m_format（init 已分配、此处非空）再链
+         * XWidget/XObject 归还 signalSlot/m_accessible/m_icon。 */
+        XClassDeinit(&pb);
+        XAPI_EXPECT(((XObject*)&pb)->m_was_deleted && pb.m_format == NULL,
+                    "ProgressBar 栈块退出前已 XClassDeinit（泄漏回归锁）");
     }
 #endif /* XWIDGET_ON && XPROGRESSBAR_ON */
 

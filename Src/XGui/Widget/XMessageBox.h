@@ -142,7 +142,9 @@ typedef struct XMessageBox
     XAbstractButton* m_defaultButton; /**< 默认按钮（借用；对标 defaultButton）。 */
     XAbstractButton* m_escapeButton;  /**< 转义按钮（借用；对标 escapeButton）。 */
 #if XCHECKBOX_ON
-    XCheckBox* m_checkBox;       /**< 复选框（对象拥有；NULL 表示未设置；对标 checkBox）。 */
+    XCheckBox* m_checkBox;       /**< 复选框（借用记录；设置后收编为消息框子控件
+                                  *   并随父子链释放；外部换父收回所有权后归外部；
+                                  *   NULL 表示未设置；对标 checkBox）。 */
 #endif
     XImage* m_iconPixmap;        /**< 自定义图标位图（对象拥有；绘制时优先于分级图标）。 */
     XObject* m_openReceiver;     /**< open_2 记录的接收对象（关闭时
@@ -179,8 +181,10 @@ void XMessageBox_setText(XMessageBox* self, const char* utf8);
  */
 const char* XMessageBox_text(const XMessageBox* self);
 /** @brief X消息盒set图标（对标 Qt 同名接口）。
+ * @details 对标 QMessageBox::setIcon（qmessagebox.cpp:1397-1403）：每次调用
+ *          都以新分级的样式标准图标覆盖自定义位图，无「同级早退」。
  * @param self 目标控件指针。
- * @param icon 图标路径（UTF-8）。
+ * @param icon 图标分级（XMessageBoxIcon）。
  * @return 无返回值。
  */
 void XMessageBox_setIcon(XMessageBox* self, XMessageBoxIcon icon);
@@ -194,6 +198,11 @@ XMessageBoxIcon XMessageBox_icon(const XMessageBox* self);
 
 /**
  * @brief      设置标准按钮组。
+ * @details    转交按钮盒重建全部标准按钮；重设后**不在按钮盒成员表中**的
+ *             显式 default/escape 按钮一并置空（对标 QMessageBox::
+ *             setStandardButtons，qmessagebox.cpp:985-996）——Enter/Esc
+ *             不会触发已被摘除的旧按钮；escape 置空后 Esc 重新按 Qt 规则
+ *             探测（显式 > Cancel > 唯一按钮 > …）。
  */
 void XMessageBox_setStandardButtons(XMessageBox* self, int buttons);
 /**
@@ -415,8 +424,10 @@ XAbstractButton* XMessageBox_addButton_2(XMessageBox* self,
  */
 XAbstractButton* XMessageBox_addButton_3(XMessageBox* self, int button);
 /** @brief 设置默认按钮（按钮对象；对标 setDefaultButton(QPushButton*)）。
+ * @details 对标 qmessagebox.cpp:1176-1184：仅按钮盒成员生效，盒外按钮（含
+ *          NULL）直接返回、不改变 defaultButton（X 侧 NULL 同样视作盒外）。
  * @param self 目标对话框。
- * @param button 按钮借用指针；可为 NULL。
+ * @param button 按钮借用指针；须为按钮盒成员。
  * @return 无返回值。
  */
 void XMessageBox_setDefaultButton(XMessageBox* self,
@@ -430,8 +441,10 @@ void XMessageBox_setDefaultButton_2(XMessageBox* self, int button);
 /** @brief 查询默认按钮。 @param self 目标对话框。 @return 借用指针；无返回 NULL。 */
 XAbstractButton* XMessageBox_defaultButton(const XMessageBox* self);
 /** @brief 设置转义按钮（按钮对象；对标 setEscapeButton(QAbstractButton*)）。
+ * @details 对标 qmessagebox.cpp:1065-1070：仅按钮盒成员被登记为显式转义
+ *          按钮；盒外按钮不生效。NULL 沿袭 X 既有「清显式值」扩展。
  * @param self 目标对话框。
- * @param button 按钮借用指针；可为 NULL。
+ * @param button 按钮借用指针；非 NULL 时须为按钮盒成员。
  * @return 无返回值。
  */
 void XMessageBox_setEscapeButton(XMessageBox* self, XAbstractButton* button);
@@ -489,11 +502,16 @@ void* XMessageBox_buttonClicked_signal(XMessageBox* self,
 #if XCHECKBOX_ON
 /**
  * @brief      设置消息框复选框（对标 QMessageBox::setCheckBox）。
- * @details    复选框所有权转移给消息框：旧复选框被释放；复选框显示在
- *             消息文本与按钮盒之间。传入 NULL 仅清除并释放当前复选框。
+ * @details    复选框设置后收编为消息框子控件（显示在消息文本与按钮盒
+ *             之间），随消息框父子链释放；换框/清空时旧框一律 hide，
+ *             仅当旧框仍为消息框子控件（parentWidget()==this）才
+ *             setParent(NULL)+deleteLater——外部换父收回所有权的旧框
+ *             归外部、消息框不释放（对标 qmessagebox.cpp:1206-1228 的
+ *             归属门）。
  * @param      self 目标对话框；传入 NULL 时函数不执行任何操作。
- * @param      checkBox 新复选框；可为 NULL；可带任意父控件，设置后归
- *             消息框管理（由消息框释放，调用方不得重复释放）。
+ * @param      checkBox 新复选框；可为 NULL（仅清除）；可带任意父控件，
+ *             设置后归消息框管理，调用方在其仍为消息框子控件时不得
+ *             重复释放。
  * @return     无返回值。
  */
 void XMessageBox_setCheckBox(XMessageBox* self, XCheckBox* checkBox);
@@ -507,10 +525,13 @@ XCheckBox* XMessageBox_checkBox(const XMessageBox* self);
 
 /**
  * @brief      设置自定义图标位图（对标 QMessageBox::setIconPixmap）。
- * @details    深拷贝存储并参与绘制（图标区优先显示位图；对标 Qt：设
- *             置后 icon() 回读为 NoIcon，布局按位图存在性让位）。
+ * @details    深拷贝存储并参与绘制（图标区优先显示位图）。对齐 Qt：设置
+ *             后 icon() 回读为 NoIcon；传 NULL 清除位图并同样把 icon()
+ *             归为 NoIcon、标准图标不再绘制（qmessagebox.cpp:1423-1429），
+ *             布局按位图/分级图标的存在性让位。
  * @param      self 目标对话框；传入 NULL 时函数不执行任何操作。
- * @param      pixmap 位图源；NULL 清除当前位图；只借用，内部深拷贝。
+ * @param      pixmap 位图源；NULL 清除当前位图（并复位图标为 NoIcon）；
+ *             只借用，内部深拷贝。
  * @return     无返回值。
  */
 void XMessageBox_setIconPixmap(XMessageBox* self, const XImage* pixmap);

@@ -241,9 +241,19 @@ static int hv_diffOutside(const XImage* a, const XImage* b, const XRect* keep)
 /* 绘制几何常量（见 hv_sbOption 注释的推导）。 */
 static const XRect hv_kSubLine  = {0, 0, 16, 16};
 static const XRect hv_kAddLine  = {0, 184, 16, 16};
-static const XRect hv_kSlider   = {4, 99, 8, 33};
-static const XRect hv_kSubPage  = {4, 16, 8, 83};
-static const XRect hv_kAddPage  = {4, 132, 8, 52};
+/* [2026-12-10 几何随滑块消失根修重算] 远端 546a6af2 修「滚动到底滑块
+ * 整块消失」：滑块不再按整条 contentLen 算，而是只在**扣除两端按钮后的
+ * 滑轨**里移动（XCommonStyle.c 的 sliderLen = contentLen - 2*按钮厚度，
+ * 对标 QCommonStyle::subControlRect(CC_ScrollBar) 的 sbextent 口径）。
+ * 本用例 hv_sbOption：rect 16×200、两端按钮各 16、range=100、page=20
+ * ⇒ sliderLen=168、handleLen=168*20/120=28、travel=140、pos=50 ⇒
+ * handlePos=70 ⇒ 滑块 {4, 86, 8, 28}；滑轨 16..184 ⇒
+ * 上页区 16..86 = 70 高、下页区 114..184 = 70 高。
+ * 旧常量 {4,99,8,33}/{4,16,8,83}/{4,132,8,52} 是按「整条 contentLen」
+ * 的旧（有缺陷）公式推导，随根修一并订正。 */
+static const XRect hv_kSlider   = {4, 86, 8, 28};
+static const XRect hv_kSubPage  = {4, 16, 8, 70};
+static const XRect hv_kAddPage  = {4, 114, 8, 70};
 
 /* ==================== ① 逐子控件悬停高亮 ==================== */
 
@@ -1113,10 +1123,11 @@ XQ_TEST(XCommonStyle, scrollBarHoverWidgetWiring)
     XScrollBar_setValue(sb, 50);
     base = XWidget_grab((XWidget*)sb);
     XQ_REQUIRE(base != NULL);
-    /* 控件宽 20 ⇒ 绘制几何：groove.x=(20-8)/2=6、btn=16、
-     * handleLen=200*20/120=33、handlePos=50*167/100=83
-     * ⇒ 滑块 (6,99,8,33)、SubLine 按钮 (0,0,20,16)。 */
-    slider = (XRect){6, 99, 8, 33};
+    /* 控件宽 20 ⇒ 绘制几何（2026-12-10 随滑块消失根修重算）：
+     * groove.x=(20-8)/2=6、btn=16、sliderLen=200-2*16=168、
+     * handleLen=168*20/120=28、travel=140、handlePos=50*140/100=70
+     * ⇒ 滑块 (6,16+70=86,8,28)、SubLine 按钮 (0,0,20,16)。 */
+    slider = (XRect){6, 86, 8, 28};
     subLine = (XRect){0, 0, 20, 16};
 
     /* ① **决定性断言**：悬停起始按钮 ⇒ 只有按钮亮、滑块不亮。

@@ -1,6 +1,7 @@
 ﻿#include"XContainer.h"
 #if XContainer_ON
 #include"XAlgorithm.h"
+#include "XMemory.h"
 #include"XVtable.h"
 #include<string.h>
 //声明
@@ -111,7 +112,7 @@ void VXClass_copy(XContainer* dst, const XContainer* src)
     }
 
     // 2. 拷贝公共字段（包括 m_useCow、大小、容量、回调等）
-    memcpy((XClass*)dst + 1, (XClass*)src + 1, sizeof(XContainer) - sizeof(XClass));
+    XMemcpy((XClass*)dst + 1, (XClass*)src + 1, sizeof(XContainer) - sizeof(XClass));
 
     // 3. 根据源模式拷贝数据
     if (XContainerIsCow(dst)) {
@@ -126,7 +127,7 @@ void VXClass_copy(XContainer* dst, const XContainer* src)
             size_t bytes = src->m_capacity * src->m_typeSize;
             dst->m_data = XContainer_malloc(dst, bytes);
             if (dst->m_data) {
-                memcpy(dst->m_data, src->m_data, src->m_size * src->m_typeSize);
+                XMemcpy(dst->m_data, src->m_data, src->m_size * src->m_typeSize);
             }
         }
         else {
@@ -158,7 +159,7 @@ void VXClass_move(XContainer* dst, XContainer* src)
     }
 
     // 先按目标原内存池释放成员，再接管源成员和源内存池。
-    memcpy((XClass*)dst + 1, (XClass*)src + 1, sizeof(XContainer) - sizeof(XClass));
+    XMemcpy((XClass*)dst + 1, (XClass*)src + 1, sizeof(XContainer) - sizeof(XClass));
     Class_Memory(dst) = source_memory;
 
     // 3. 清空源对象（不再持有资源）

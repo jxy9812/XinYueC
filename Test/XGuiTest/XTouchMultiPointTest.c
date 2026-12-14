@@ -269,8 +269,8 @@ int XTouchMultiPointTest_run(void)
     XWidget top;
     XTouchPoint pts[2];
 
-    memset(&sinkA, 0, sizeof(sinkA));
-    memset(&sinkB, 0, sizeof(sinkB));
+    XMemset(&sinkA, 0, sizeof(sinkA));
+    XMemset(&sinkB, 0, sizeof(sinkB));
     XWidget_init(&top, NULL, 0);
     XWidget_setGeometry(&top, 0, 0, 400, 300);
     XWidget_init(&sinkA.m_base, &top, 0);
@@ -417,7 +417,7 @@ int XTouchMultiPointTest_run(void)
     {
         TpGestureSink gs;
         XWindow* xw = (XWindow*)XWidget_windowHandle(&top);
-        memset(&gs, 0, sizeof(gs));
+        XMemset(&gs, 0, sizeof(gs));
         XWidget_init(&gs.m_base, &top, 0);
         XClassGetVtable(&gs.m_base) = TpGestureSink_class_init();
         XWidget_setGeometry(&gs.m_base, 0, 0, 400, 300);
@@ -506,7 +506,7 @@ int XTouchMultiPointTest_run(void)
          *    （等效真实鼠标左键拖拽；全程无滚轮、不构成 tap）。 */
         {
             TpGestureSink gs2;
-            memset(&gs2, 0, sizeof(gs2));
+            XMemset(&gs2, 0, sizeof(gs2));
             XWidget_init(&gs2.m_base, &top, 0);
             XClassGetVtable(&gs2.m_base) = TpGestureSink_class_init();
             XWidget_setGeometry(&gs2.m_base, 0, 0, 400, 300);
@@ -538,7 +538,7 @@ int XTouchMultiPointTest_run(void)
          *    END 在当前位置配对 RELEASE 收口（认领序列不再悬挂）。 */
         {
             TpGestureSink gs3;
-            memset(&gs3, 0, sizeof(gs3));
+            XMemset(&gs3, 0, sizeof(gs3));
             XWidget_init(&gs3.m_base, &top, 0);
             XClassGetVtable(&gs3.m_base) = TpGestureSink_class_init();
             XWidget_setGeometry(&gs3.m_base, 0, 0, 400, 300);
@@ -565,7 +565,7 @@ int XTouchMultiPointTest_run(void)
          *    （控件自管双击语义），布防序列本就不合成 press。 */
         {
             TpGestureSink gs4;
-            memset(&gs4, 0, sizeof(gs4));
+            XMemset(&gs4, 0, sizeof(gs4));
             XWidget_init(&gs4.m_base, &top, 0);
             XClassGetVtable(&gs4.m_base) = TpGestureSink_class_init();
             XWidget_setGeometry(&gs4.m_base, 0, 0, 400, 300);

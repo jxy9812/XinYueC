@@ -15,6 +15,7 @@
  *  - 每条断言中文注释标对标 Qt 的哪个行为；渲染/视觉效果不在断言职责。
  */
 #include "xgui_demo_apitest.h"
+#include "XMemory.h"
 #include "XObject_Protected.h"
 
 #include "XObject.h"
@@ -76,7 +77,7 @@ static BtnSigRec g_btnSig;
 
 static void btnsig_reset(void)
 {
-    memset(&g_btnSig, 0, sizeof(g_btnSig));
+    XMemset(&g_btnSig, 0, sizeof(g_btnSig));
 }
 
 static void btnsig_pressedSlot(XObject* receiver, XVarList* args)
@@ -215,7 +216,7 @@ static BGroupRec g_grp;
 
 static void btn_grpReset(void)
 {
-    memset(&g_grp, 0, sizeof(g_grp));
+    XMemset(&g_grp, 0, sizeof(g_grp));
     g_grp.lastIdClicked = -100;
     g_grp.lastIdToggled = -100;
 }
@@ -691,6 +692,17 @@ int xapi_buttons_run(void)
                     (size_t)XAbstractButton_clicked_signal(NULL, false),
                     "AbstractButton clicked 信号标识与实例无关");
 
+        /* 回归锁（teardown DPR UAF 2026-12-11）：显式钉住「带焦点析构」
+         * 前置条件——上方合成单击（:541 btn_injectPress 经
+         * XAbstractButton 鼠标按下路径）已把焦点建在 b 上且其后无清焦，
+         * 故析构时必走 clearFocus→FOCUS_OUT→focusOutEvent update 路径。
+         * 旧析构顺序先 destroyWindow 释放 XWindow、后 deactivate 清焦，
+         * 失焦更新经后备存储（借用窗口指针）读到已释放窗口（ASan
+         * heap-use-after-free）；修复后先清焦（窗口仍活）再毁窗口，
+         * 对标 Qt QWidget 析构 qwidget.cpp:1505 clearFocus 先于 :1568
+         * destroy。本断言保证该夹具条件不被后续改动悄悄削掉。 */
+        XAPI_EXPECT(XWidget_hasFocus((XWidget*)&b),
+                    "析构前按钮持有焦点（带焦点带窗口析构前置条件）");
         XClassDeinit(&b);
     }
 

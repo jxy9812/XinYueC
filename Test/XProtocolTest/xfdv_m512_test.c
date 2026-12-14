@@ -27,6 +27,7 @@
  *             ⑧段刻意只依赖**设备层语义与 Hub 缓存**，故恒绿。
  */
 #include <stdio.h>
+#include "XMemory.h"
 #include <stdlib.h>
 #include <string.h>
 #include <stdarg.h>
@@ -101,6 +102,35 @@ static void pump(int ms)
         const uint64_t spin = XDateTime_currentMSecsSinceEpoch() + 2;
         while (XDateTime_currentMSecsSinceEpoch() < spin) { }
     }
+}
+
+/** @brief 泵到指定运行态（或超时）。
+ *  @details Hub 每拍只发**一个**读组，状态组要等轮转一圈才回填；固定
+ *           pump(1500) 在负载/ASan 下常等不到下一圈（状态仍是旧值）⇒
+ *           用例按固定时延判"命令没生效"是**夹具假红**。改为轮询等待，
+ *           超时仍返回 false 暴露真实不生效。 */
+static bool waitRunState(XVfdDevice* dev, int want, int timeoutMs)
+{
+    const uint64_t deadline = XDateTime_currentMSecsSinceEpoch() +
+                              (uint64_t)timeoutMs;
+    while (XDateTime_currentMSecsSinceEpoch() < deadline) {
+        const XVfdStatus* s = XVfdDevice_status_const(dev);
+        if (s && s->m_runState == want) return true;
+        pump(20);
+    }
+    {
+        const XVfdStatus* s = XVfdDevice_status_const(dev);
+        printf("  [dbg] waitRunState timeout want=%d got=%d rawWord=%u valid=%d "
+               "out=%.2f set=%.2f | emu0:2000=%u 3000=%u emu1:2000=%u 3000=%u\n",
+               want, s ? (int)s->m_runState : -1,
+               s ? (unsigned)s->m_rawStateWord : 0, s ? (int)s->m_valid : 0,
+               s ? s->m_outputFreqHz : 0.0, s ? s->m_setFreqHz : 0.0,
+               (unsigned)xvfdEmuGet(&g_emu[0], 0x2000),
+               (unsigned)xvfdEmuGet(&g_emu[0], 0x3000),
+               (unsigned)xvfdEmuGet(&g_emu[1], 0x2000),
+               (unsigned)xvfdEmuGet(&g_emu[1], 0x3000));
+    }
+    return false;
 }
 
 /**
@@ -213,8 +243,8 @@ int XVfdM512Test_runEx(const char* ptyOverride)
     int i;
     (void)ptyOverride;
 
-    memset(&harness, 0, sizeof(harness));
-    memset(g_d, 0, sizeof(g_d));
+    XMemset(&harness, 0, sizeof(harness));
+    XMemset(g_d, 0, sizeof(g_d));
     g_bootMs = XDateTime_currentMSecsSinceEpoch();
     printf("=== 511M/512M/513M 双站 XVfd 通道化设备层闭环测试（进程内 TCP 从站）===\n");
     fflush(stdout);
@@ -465,20 +495,17 @@ int XVfdM512Test_runEx(const char* ptyOverride)
     CHECK(XVfdDevice_start(g_dev[0], false), "站1 发起正转");
     pump(500);
     CHECK(XVfdDevice_start(g_dev[1], true), "站2 发起反转");
-    pump(1500);
-    CHECK(XVfdDevice_status_const(g_dev[0])->m_runState == XVfdRunState_RunningForward,
+    CHECK(waitRunState(g_dev[0], XVfdRunState_RunningForward, 8000),
           "站1 正转（3000H=1）");
-    CHECK(XVfdDevice_status_const(g_dev[1])->m_runState == XVfdRunState_RunningReverse,
+    CHECK(waitRunState(g_dev[1], XVfdRunState_RunningReverse, 8000),
           "站2 反转（3000H=2）");
 
     g_case = "stop";
     g_d[0].doneCount = 0;
     CHECK(XVfdDevice_stop(g_dev[0]), "站1 发起受控停机（2000H=6）");
-    pump(1500);
-    CHECK(g_d[0].lastOk, "站1 停机完成");
-    CHECK(XVfdDevice_status_const(g_dev[0])->m_runState == XVfdRunState_Stopped,
-          "站1 回到 Stopped");
-    CHECK(XVfdDevice_status_const(g_dev[1])->m_runState == XVfdRunState_RunningReverse,
+    CHECK(waitRunState(g_dev[0], XVfdRunState_Stopped, 8000),
+          "站1 停机完成且回到 Stopped");
+    CHECK(waitRunState(g_dev[1], XVfdRunState_RunningReverse, 2000),
           "站2 仍在反转（站间隔离）");
 
     /* ---------- ③b 点动（正/反各一次；按住=命令字持续、松开=停机） ---------- */
@@ -487,29 +514,25 @@ int XVfdM512Test_runEx(const char* ptyOverride)
     CHECK(XVfdDevice_hasCapability(g_dev[0], XVfdCap_Jog), "站1 具备点动能力");
     g_d[0].doneCount = 0;
     CHECK(XVfdDevice_jog(g_dev[0], false), "站1 正转点动（2000H=3）");
-    pump(1500);
+    CHECK(waitRunState(g_dev[0], XVfdRunState_RunningForward, 8000),
+          "点动命令字落地且状态字为运行（3000H=1）");
     CHECK(g_d[0].lastOk && g_d[0].lastOp == (int)XVfdOperation_Jog,
           "点动命令字落地（op=Jog）");
-    CHECK(XVfdDevice_status_const(g_dev[0])->m_runState == XVfdRunState_RunningForward,
-          "正转点动后状态字为运行（3000H=1）");
     /* 松开：走受控停机（与服务端 hsfAppJogRelease 同口径）。 */
     g_d[0].doneCount = 0;
     CHECK(XVfdDevice_stop(g_dev[0]), "松开点动 → 受控停机");
-    pump(1500);
-    CHECK(XVfdDevice_status_const(g_dev[0])->m_runState == XVfdRunState_Stopped,
+    CHECK(waitRunState(g_dev[0], XVfdRunState_Stopped, 8000),
           "松开点动后回到 Stopped");
     /* 反转点动：命令字 4。 */
     g_d[0].doneCount = 0;
     CHECK(XVfdDevice_jog(g_dev[0], true), "站1 反转点动（2000H=4）");
-    pump(1500);
-    CHECK(XVfdDevice_status_const(g_dev[0])->m_runState == XVfdRunState_RunningReverse,
+    CHECK(waitRunState(g_dev[0], XVfdRunState_RunningReverse, 8000),
           "反转点动后状态字为反转（3000H=2）");
     g_d[0].doneCount = 0;
     CHECK(XVfdDevice_stop(g_dev[0]), "反转点动松开 → 受控停机");
-    pump(1500);
-    CHECK(XVfdDevice_status_const(g_dev[0])->m_runState == XVfdRunState_Stopped,
+    CHECK(waitRunState(g_dev[0], XVfdRunState_Stopped, 8000),
           "反转点动松开后回到 Stopped");
-    CHECK(XVfdDevice_status_const(g_dev[1])->m_runState == XVfdRunState_RunningReverse,
+    CHECK(waitRunState(g_dev[1], XVfdRunState_RunningReverse, 2000),
           "站1 点动全程站2 状态不受影响（站间隔离）");
 
     /* ---------- ④ 故障 ---------- */

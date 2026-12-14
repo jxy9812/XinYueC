@@ -124,9 +124,11 @@ typedef struct XTableView
     /* [内存治理 2026-10-11] 标志位字：3 个开关 + 网格镜像位合并 1 字。 */
     uint32_t m_wordWrap : 1;       /**< 单元格文本自动换行（对标 wordWrap；缺省 **true**，
                                     *   Qt 6.8 QTableViewPrivate::wrapItemText 初值 true）。
-                                    *   [Qt 对齐 2026-11-18] 真实现：条目文本按列宽经
-                                    *   XTextLayout 换行（XItemDelegate 的 WrapText 特征位），
-                                    *   未覆写的行按换行内容测高（见 m_autoHeights）。 */
+                                    *   [Qt 对齐 2026-11-18 / TABLEVIEW2 2026-12-10]
+                                    *   真实现：条目文本按列宽经 XTextLayout 换行
+                                    *   （XItemDelegate 的 WrapText 特征位）；内容测高
+                                    *   仅由显式 resizeRowToContents 驱动（见
+                                    *   m_autoHeights），rowHeight 查询恒缺省/覆写。 */
     uint32_t m_cornerButton : 1;   /**< 左上角按钮（对标 cornerButtonEnabled；默认 true）。 */
     uint32_t m_sortingEnabled : 1; /**< 允许排序（对标 sortingEnabled）。 */
     uint32_t m_gridVisible : 1;    /**< 网格镜像位；恒等于 m_gridStyle != NoGrid。 */
@@ -155,11 +157,12 @@ typedef struct XTableView
     uint32_t m_tableViewFlagsUnused : 24; /**< 保留位。 */
     uint8_t m_gridStyle;           /**< 网格风格（XTableViewGridStyle 0..6，全
                                     *   Qt::PenStyle 值域；默认实线）。 */
-    /* [Qt 对齐 2026-11-18] wordWrap 自动行高缓存（尾部追加；init 整清）：
-       wrap 时 XTableView_rowHeight 对「未逐行覆写」的行按列宽换行内容测高。
-       缓存条目带生成号，几何/文本/字体/委托/行内 role 任一来源变化即置脏
-       （epoch 自增，或字体/委托/role 签名变化），绘制只重算脏行——不每次
-       paint 全表重算（任务书性能条款）。
+    /* [Qt 对齐 2026-11-18 / TABLEVIEW2 2026-12-10] 自动行高缓存（尾部追加；
+       init 整清）：仅显式 resizeRowToContents 对「未逐行覆写」的行按列宽
+       换行内容测高并写覆写表；XTableView_rowHeight 查询路径恒回落缺省段高
+       （Qt qtableview.cpp:2611-2615），不再读本缓存。缓存条目带生成号，
+       几何/文本/字体/委托/行内 role 任一来源变化即置脏（epoch 自增，或
+       字体/委托/role 签名变化），重复 resize 命中不重测。
        m_autoStamps 的 0 是「永不命中」哨兵（xtv_autoHeightGen 保证非 0）。 */
     int16_t* m_autoHeights;        /**< 逐行自动测高缓存（像素；对象拥有）。 */
     uint32_t* m_autoStamps;        /**< 逐行缓存生成号（对象拥有；0=无效）。 */
@@ -263,7 +266,13 @@ void XTableView_setRowHeight(XTableView* self, int row, int height);
  * @param row 行号。
  * @return 行高（像素）；**隐藏行返回 0**（Qt QTableView::rowHeight =
  *         verticalHeader->sectionSize，隐藏段为 0；本机 Qt 6.8.0 实测），
+ *         **负行号返回 0**（[TABLESPAN 2026-12-10] QHeaderView::sectionSize
+ *         对越界段恒返 0，qheaderview.cpp:604-606；旧行为回落缺省高），
  *         未覆写（哨兵 -1）时回落缺省行高，覆写 0 返回 0（真 0 高行）。
+ * @note [TABLEVIEW2 2026-12-10] 恒返回段尺寸（Qt qtableview.cpp:2611-2615），
+ *       **查询路径不按内容测高**：无论单元格是短文本还是长文本，未覆写行
+ *       都返回同一个缺省行高（换行文本被裁剪/省略而行高不变）。内容测高
+ *       只由显式 resizeRowToContents 驱动并写逐行覆写，覆写优先于缺省。
  */
 int XTableView_rowHeight(const XTableView* self, int row);
 
@@ -297,27 +306,31 @@ void XTableView_resizeColumnsToContents(XTableView* self);
  * @param row 行号（无模型或越界忽略）。
  * @return 无返回值。
  *
- * @note [Qt 对齐 2026-11-18] 与自动测高**同一入口**（xtv_autoRowHeightEx
- *       bypass=true）：逐可见列对「单行文本高 / 换行文本高 / 勾选框/
- *       装饰 / 委托 SizeHint」**取最大**（互不叠加；委托 SizeHint 已经
- *       是完整条目高时不会被再加一份换行高）。wordWrap=true 时换行文本
- *       按列宽经 XTextLayout 测算（等价 Qt sizeHintForRow 的 delegate
- *       sizeHint 带列宽约束）；**wordWrap=false 时仍询问委托 SizeHint**
- *       （Qt resizeRowToContents 无条件走 sizeHintForRow，
+ * @note [Qt 对齐 2026-11-18 / TABLEVIEW2 2026-12-10] 与内容测高**同一入口**
+ *       （xtv_autoRowHeightEx bypass=true）：逐可见列对「单行文本高 / 换行
+ *       文本高 / 勾选框 / 装饰 / 委托 SizeHint」**取最大**（互不叠加；委托
+ *       SizeHint 已经是完整条目高时不会被再加一份换行高）。wordWrap=true
+ *       时换行文本按列宽经 XTextLayout 测算（等价 Qt sizeHintForRow 的
+ *       delegate sizeHint 带列宽约束）；**wordWrap=false 时仍询问委托
+ *       SizeHint**（Qt resizeRowToContents 无条件走 sizeHintForRow，
  *       qtableview.cpp:2408/3315-3320，与 wordWrap 无关），只是换行贡献
- *       按单行计。结果不低于单行缺省行高（24px，本视图的单行基线；
- *       Qt 的 resizeRowToContents 可缩到更小，本框架保留既有行高基线
- *       的像素口径）。只影响 row 这一行（逐行覆写），其余行不变。
+ *       按单行计。
+ * @note [TABLEVIEW2 2026-12-10] 结果与垂直表头 sectionSizeHint 取最大
+ *       （`qMax(content, verticalHeader->sectionSizeHint(row))`，
+ *       qtableview.cpp:3316-3320；对标 XHeaderView_sectionSizeHint），并
+ *       **恒写逐行覆写**（短内容不再早退保留「未覆写」态）——无模型/越界
+ *       才早退（Qt 的 sectionSizeHint(-1) 不改写语义）。只影响 row 这一行，
+ *       其余行不变；覆写优先于 rowHeight 的缺省段高。
  */
 void XTableView_resizeRowToContents(XTableView* self, int row);
 /** @brief 按内容调整全部行高（对齐 QTableView::resizeRowsToContents）。
  * @param self 目标视图指针；为 NULL 无操作。 @return 无返回值。
- * @note 逐行调用 XTableView_resizeRowToContents。wrap=true 时与自动测高
- *       同口径（同一测高函数，未覆写行结果逐位一致）；wrap=false 时
- *       自动 rowHeight 走单行缺省高（隐式查询不测内容），而本入口仍按
- *       Qt sizeHintForRow 询问委托 SizeHint（可大于 24，如委托总高 91）
- *       并写逐行覆写——这是有意的 Qt 口径差异（resizeRowToContents 与
- *       wordWrap 无关，qtableview.cpp:2408/3315-3320），不是两套测高公式。 */
+ * @note 逐行调用 XTableView_resizeRowToContents；每行结果与各自垂直表头
+ *       sectionSizeHint 取最大并恒写覆写。wrap=false 时本入口仍按 Qt
+ *       sizeHintForRow 询问委托 SizeHint（可大于 24，如委托总高 91），
+ *       与 rowHeight 的「恒缺省段高、不测内容」是两条独立路径
+ *       （resizeRowToContents 与 wordWrap 无关，qtableview.cpp:2408/
+ *       3315-3320），不是两套测高公式。 */
 void XTableView_resizeRowsToContents(XTableView* self);
 
 /* ==================== 网格（对标 QTableView::showGrid/gridStyle） ==================== */
@@ -343,21 +356,19 @@ int XTableView_gridStyle(const XTableView* self);
 /** @brief 设置单元格文本自动换行开关（对标 setWordWrap）。
  * @param self 目标视图指针。 @param wrap true 自动换行。 @return 无返回值。
  *
- * @note [Qt 对齐 2026-11-18] 真兑现（此前只存标志位、绘制恒单行）：
- *       ① 条目文本按列宽经 XTextLayout 换行绘制（XItemDelegate 的
- *          WrapText 特征位；XItemDelegate_drawText，等价
- *          QAbstractItemView::initViewItemOption 的 wrapItemText 分支 +
- *          QItemDelegate::drawDisplay 的 wrap 路径）；
- *       ② **未逐行覆写**的行按换行内容自动测高（XTableView_rowHeight），
- *          逐行覆写优先（Qt 的 sectionSize 口径）；`wrap=false` 时自动
- *          行高失效、回落单行缺省高（24px）。
- * @note 与 Qt 的登记差异：Qt `QTableView::setWordWrap` 只置位并请求
- *       verticalHeader->resizeSections()（qtableview.cpp:2824-2832；本机
- *       Qt 6.8.0 探针：缺省 Interactive 模式下行高不变，需
- *       resizeRowsToContents 才按换行内容长高/回落）。本框架裸视图没有
- *       可见的垂直表头段驱动，故把「按内容测高」并入行高查询本体——这是
- *       任务书验收口径（wrap 开长高 / 关回落），机制与 Qt 的
- *       sizeHintForRow 同源（委托 sizeHint 带列宽约束）。 */
+ * @note [Qt 对齐 2026-11-18 / TABLEVIEW2 2026-12-10] 真兑现（此前只存标志位、
+ *       绘制恒单行）：条目文本按列宽经 XTextLayout 换行绘制（XItemDelegate
+ *       的 WrapText 特征位；XItemDelegate_drawText，等价
+ *       QAbstractItemView::initViewItemOption 的 wrapItemText 分支 +
+ *       QItemDelegate::drawDisplay 的 wrap 路径）。置位还令自动行高缓存
+ *       失效，供后续显式 resizeRowToContents 按新 wrap 口径重测。
+ * @note [TABLEVIEW2 2026-12-10] 按 Qt qtableview.cpp:2824-2832，`setWordWrap`
+ *       只置 wrapItemText 并请求 verticalHeader->resizeSections()，**不**
+ *       直接改行高（本机 Qt 6.8.0 探针：缺省模式下行高不变，需
+ *       resizeRowsToContents 才按换行内容长高/回落）。本入口同口径：不按
+ *       内容改行高；行高恒由 rowHeight 的段尺寸（缺省/逐行覆写）决定，
+ *       覆写只能由 resizeRowToContents 显式写入。此前「未覆写行按内容自动
+ *       测高并入 rowHeight / 关 wrap 回落 24」是登记差异，本批已翻回 Qt。 */
 void XTableView_setWordWrap(XTableView* self, bool wrap);
 /** @brief 查询自动换行开关（对标 wordWrap）。 @param self 目标视图指针。 @return 启用返回 true。 */
 bool XTableView_wordWrap(const XTableView* self);
@@ -603,7 +614,12 @@ XRect XTableView_visualRect(const XTableView* self, int row, int column);
 /** @brief 设置行隐藏（对标 setRowHidden；状态表按需扩容，默认不隐藏）。
  * @param self 目标视图指针。 @param row 行号。 @param hide true 隐藏。 @return 无返回值。
  * @note 与 Qt 一致同步转发 verticalHeader->setSectionHidden（垂直表头段
- *       存在时；qtableview.cpp:2680-2686），隐藏行段尺寸按 0 计。 */
+ *       存在时；qtableview.cpp:2680-2686），隐藏行段尺寸按 0 计。
+ * @note [TABLESPAN 2026-12-10] 边界钳制对齐 Qt（qtableview.cpp:2680-2686
+ *       `row >= d->verticalHeader->count()` 早退）：垂直表头段数 >0 且
+ *       row 越段时拒绝，不写状态表。段数为 0（裸配置/未挂模型）时保留
+ *       本库扩展：先收自管表，模型扩行后由维度同步补推表头
+ *       （xtv_syncHiddenTables 的单一事实源收口）。 */
 void XTableView_setRowHidden(XTableView* self, int row, bool hide);
 /** @brief 查询行隐藏（对标 isRowHidden；越界或未建表返回 false）。
  * @param self 目标视图指针。 @param row 行号。 @return 隐藏返回 true。 */
@@ -720,10 +736,12 @@ void XTableView_shiftSpansForDelete(XTableView* self, bool rows, int start,
  * @note **Qt 所有权语义（gap 166，2026-11-11 对齐）**：非 NULL 新表头
  *       `setParent(this)` 成为本视图子控件、`setFirstSectionMovable(true)`，
  *       并把 sectionResized/sectionMoved/sectionCountChanged/
- *       geometriesChanged 四条信号重接到视图（qtableview.cpp:1366-1399）；
+ *       sectionHandleDoubleClicked→resizeColumnToContents（[TABLESPAN
+ *       2026-12-10] 补齐，qtableview.cpp:1392-1393）/geometriesChanged
+ *       重接到视图（qtableview.cpp:1366-1399）；
  *       被替换的旧表头**以本视图为父**时删除（视图拥有的内建表头随替换
- *       回收）。传 NULL 是本库扩展（Qt 头指针不可为空、无对应分支）：
- *       只解挂不析构，调用方仍可自行释放。
+ *       回收）。传 NULL 是本库扩展（Qt 头指针不可为空、无对应分支——Qt
+ *       对 NULL/同头早退保留原表头）：只解挂不析构，调用方仍可自行释放。
  * @note 表头对象承载段尺寸/排序/隐藏状态，视图绘制仍为内嵌自绘
  *       （顶部 XTV_HEADER_H 常量表头区）；段尺寸以表头为事实源、视图
  *       数组为镜像（sectionResized 回写）。
@@ -740,11 +758,14 @@ XHeaderView* XTableView_horizontalHeader(const XTableView* self);
  * @return 无返回值。
  *
  * @note 所有权/接线口径同 setHorizontalHeader（qtableview.cpp:1405-1438）：
- *       新表头 setParent(this)，旧表头（父为本视图时）删除，四条几何信号
+ *       新表头 setParent(this)，旧表头（父为本视图时）删除，几何信号
  *       重接（sectionResized 回写逐行行高覆写表）；另接 Qt
  *       verHeaderConnections 的 `sectionPressed → selectRow`、
  *       `sectionEntered → selectRow(row,false)`（qtableview.cpp:1432-1439，
- *       2026-11-26 views-b 补齐；解挂时一并断开）。传 NULL 为解挂扩展。
+ *       2026-11-26 views-b 补齐）与 `sectionHandleDoubleClicked →
+ *       resizeRowToContents`（[TABLESPAN 2026-12-10] 补齐，
+ *       qtableview.cpp:1434-1435；解挂时一并断开）。传 NULL 为解挂扩展
+ *       （Qt 对 NULL/同头早退保留原表头）。
  * @note [B7 2026-11-18] 行头**区**（行号列占宽/绘制）的可见性与宽度是
  *       视图属性（XTableView_setVerticalHeaderVisible/Width），不随替换
  *       表头对象变化——本库表头对象只承载段状态（视图自绘，见

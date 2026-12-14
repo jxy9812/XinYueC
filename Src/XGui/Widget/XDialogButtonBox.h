@@ -166,6 +166,19 @@ typedef struct XDialogButtonBox
                                     （qdialogbuttonbox.cpp:706/:925-932）。 */
     int m_suppressHideTrack;   /**< 隐藏跟踪抑制计数（clear/deinit 摘表/删按钮
                                     期间自增，防止 Hide/Show 事件重入跟踪）。 */
+    /* ---- 尾部追加（2026-12-10 buttons 含隐藏层 allButtons 视图） ---- */
+    XVector* m_allButtons;     /**< 全量成员视图（拥有容器、借用元素）：可见
+                                    成员（角色桶序，与 m_buttons 同序）+ 隐藏
+                                    成员（m_hidden 登记序）**尾部追加**。对标
+                                    Qt QDialogButtonBox::buttons() →
+                                    QDialogButtonBoxPrivate::allButtons
+                                    （qdialogbuttonbox.cpp:681-688：
+                                    visibleButtons() + hiddenButtons 逐条
+                                    push_back——成员 hide 后 buttons() **仍在
+                                    列**）。由 xdb_syncAllButtons 在成员
+                                    增删/隐藏/放回路径整体重建
+                                    （XDialogButtonBox_buttons 返回本表借用
+                                    指针），容量随成员数增长、随盒析构释放。 */
 } XDialogButtonBox;
 
 /* ==================== 生命周期 ==================== */
@@ -380,13 +393,20 @@ void XDialogButtonBox_removeButton(XDialogButtonBox* self,
 void XDialogButtonBox_clear(XDialogButtonBox* self);
 /**
  * @brief      成员按钮数组（XAbstractButton* 元素；对标 buttons()）。
- * @details    顺序对齐 Qt（P0-E5）：按 Role 0..NRoles-1 **分桶拼接**
- *             （qdialogbuttonbox.cpp:670-680 的 visibleButtons 口径），
- *             桶内保持登记序——不是登记序原表。布局不受影响（布局走
- *             WinLayout 角色序）。
+ * @details    **全量口径（2026-12-10）**：对标 Qt QDialogButtonBox::
+ *             buttons() → QDialogButtonBoxPrivate::allButtons
+ *             （qdialogbuttonbox.cpp:681-688：visibleButtons() + 隐藏表
+ *             逐条 push_back）——顺序 = 按 Role 0..NRoles-1 **分桶拼接**
+ *             的可见成员（qdialogbuttonbox.cpp:670-679 的 visibleButtons
+ *             口径，桶内保持登记序——不是登记序原表）+ **隐藏成员按
+ *             隐藏次序尾部追加**。成员 hide 后仍在本数组（Qt 文档
+ *             "Returns a list of all buttons that have been added to the
+ *             button box"），show 后回到桶位。removeButton/clear 摘除的
+ *             成员不在数组（Qt removeButton 同步摘两表）。布局不受影响
+ *             （布局走生效策略的角色序表）。
  * @param      self 目标控件指针；可为 NULL。
- * @return     内部数组的借用指针（元素为按钮借用指针），禁止释放或
- *             修改；无效时返回 NULL。
+ * @return     内部全量视图的借用指针（元素为按钮借用指针），禁止释放或
+ *             修改；两次调用之间无成员变动时指针稳定；无效时返回 NULL。
  */
 const XVector* XDialogButtonBox_buttons(const XDialogButtonBox* self);
 /**

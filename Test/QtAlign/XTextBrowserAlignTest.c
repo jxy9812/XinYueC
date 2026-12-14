@@ -41,6 +41,7 @@
 
 #include <stdio.h>
 #include <string.h>
+#include <stdlib.h> /* anchorClickedDecisionMatchesQt 外开分支摘 DISPLAY，避免真起 xdg-open。 */
 
 #if XWIDGET_ON && XABSTRACTSCROLLAREA_ON && XPLAINTEXTEDIT_ON && XTEXTBROWSER_ON
 
@@ -62,6 +63,33 @@ static char* xtb_plain(const XTextBrowser* b)
     }
     XClassDelete((XClass*)s);
     return out;
+}
+
+/* ===== 导航/链接信号探针（同值导航、外链决策回归锁） ===== */
+static int xtb_backwardSignalCalls = 0;
+static int xtb_forwardSignalCalls = 0;
+static int xtb_anchorSignalCalls = 0;
+static char xtb_lastAnchor[256];
+
+static void xtb_backwardSlot(XObject* receiver, XVarList* args)
+{
+    (void)receiver; (void)args;
+    ++xtb_backwardSignalCalls;
+}
+static void xtb_forwardSlot(XObject* receiver, XVarList* args)
+{
+    (void)receiver; (void)args;
+    ++xtb_forwardSignalCalls;
+}
+static void xtb_anchorSlot(XObject* receiver, XVarList* args)
+{
+    (void)receiver;
+    if (args) {
+        XVarList_args_1(args, const char*, url);
+        if (url) XStrncpy(xtb_lastAnchor, url, sizeof(xtb_lastAnchor) - 1u);
+        else xtb_lastAnchor[0] = '\0';
+    }
+    ++xtb_anchorSignalCalls;
 }
 
 XQ_TEST(XTextBrowser, defaultsAndNavigation)
@@ -563,6 +591,129 @@ XQ_TEST(XTextBrowser, loadResourceIsVirtual)
     XClassDeinit((XClass*)&derived);
 
     XClassDelete((XClass*)base);
+}
+
+/** @brief 同值导航也发 backwardAvailable/forwardAvailable。
+ *  Qt 的 doSetSource/backward/forward/clear 里两信号均无条件 emit
+ *  （qtextbrowser.cpp:840/844/847、925/926、948/949、1203/1204）；旧 X
+ *  用 `back != m_backwardAvailable` / `forward != m_forwardAvailable` 闸
+ *  抑制同值刷新，依赖每次导航刷新的槽会漏调用。本用例用 reload（同 URL
+ *  早退分支只刷新导航状态、数值不变）连发两次，钉死旧闸。 */
+XQ_TEST(XTextBrowser, navigationSignalsFireOnSameValue)
+{
+    XTextBrowser* b = XTextBrowser_create(NULL, 0);
+    XQ_REQUIRE(b != NULL);
+
+    XTextBrowser_setSource(b, "a.html");
+    XTextBrowser_setSource(b, "b.html"); /* back=true / forward=false */
+    XObject_connect((XObject*)b,
+                    (size_t)XTextBrowser_backwardAvailable_signal(NULL, false),
+                    (XObject*)b, xtb_backwardSlot, XConnectionType_Direct);
+    XObject_connect((XObject*)b,
+                    (size_t)XTextBrowser_forwardAvailable_signal(NULL, false),
+                    (XObject*)b, xtb_forwardSlot, XConnectionType_Direct);
+    xtb_backwardSignalCalls = 0;
+    xtb_forwardSignalCalls = 0;
+
+    XTextBrowser_reload(b); /* 同源早退：状态刷新但 back/fwd 值不变 */
+    XQ_EQ_I64(xtb_backwardSignalCalls, 1);
+    XQ_EQ_I64(xtb_forwardSignalCalls, 1);
+    XQ_EQ_I64(XTextBrowser_backwardHistoryCount(b), 1);
+    XQ_EQ_I64(XTextBrowser_forwardHistoryCount(b), 0);
+
+    XTextBrowser_reload(b);
+    XQ_EQ_I64(xtb_backwardSignalCalls, 2);
+    XQ_EQ_I64(xtb_forwardSignalCalls, 2);
+
+    XClassDelete((XClass*)b);
+}
+
+/** @brief anchorClicked 按 Qt activateAnchor 决策（qtextbrowser.cpp:199-238）。
+ *  !openLinks 只发信号；openExternalLinks 只把外链交平台且**不发**信号；
+ *  file/qrc 本地 scheme 即使开了外链开关仍内部导航并发信号；相对链接遇
+ *  绝对 currentURL 走外开。旧实现恒先发信号 + 一律外开，四段各杀一条。 */
+XQ_TEST(XTextBrowser, anchorClickedDecisionMatchesQt)
+{
+    XTextBrowser* b = XTextBrowser_create(NULL, 0);
+#if defined(__linux__)
+    const char* oldDisplay;
+    const char* oldWayland;
+    char displayBuf[256];
+    char waylandBuf[256];
+#endif
+    XQ_REQUIRE(b != NULL);
+#if defined(__linux__)
+    /* 摘掉 DISPLAY/WAYLAND_DISPLAY ⇒ posix 平台后端 isAvailable()=false，
+     * openUrlOnce 为空操作（不真起 xdg-open）；Qt 忽略外开成败，断言只看
+     * 「不发 anchorClicked / 未当源导航」。用毕恢复进程环境。
+     * （Windows 无 setenv，且与 XTextEditAlignTest 外开段同口径不摘环境。） */
+    oldDisplay = getenv("DISPLAY");
+    oldWayland = getenv("WAYLAND_DISPLAY");
+    displayBuf[0] = '\0';
+    waylandBuf[0] = '\0';
+    if (oldDisplay) {
+        XStrncpy(displayBuf, oldDisplay, sizeof(displayBuf) - 1u);
+    }
+    if (oldWayland) {
+        XStrncpy(waylandBuf, oldWayland, sizeof(waylandBuf) - 1u);
+    }
+    unsetenv("DISPLAY");
+    unsetenv("WAYLAND_DISPLAY");
+#endif
+
+    XObject_connect((XObject*)b,
+                    (size_t)XTextBrowser_anchorClicked_signal(NULL, NULL),
+                    (XObject*)b, xtb_anchorSlot, XConnectionType_Direct);
+
+    /* ① !openLinks：只发 anchorClicked，不导航（Qt :211-214）。 */
+    XTextBrowser_setOpenLinks(b, false);
+    XTextBrowser_setSource(b, "start.html");
+    xtb_anchorSignalCalls = 0;
+    xtb_lastAnchor[0] = '\0';
+    XTextEdit_linkActivated_signal((XTextEdit*)b, "next.html");
+    XQ_EQ_I64(xtb_anchorSignalCalls, 1);
+    XQ_EQ_STR(xtb_lastAnchor, "next.html");
+    XQ_EQ_STR(XTextBrowser_source(b), "start.html");
+
+    /* ② openLinks + openExternalLinks + http 外链：交平台外开且**不发**
+     *    anchorClicked（Qt :225-229）；旧实现恒先发 ⇒ 红。 */
+    XTextBrowser_setOpenLinks(b, true);
+    XTextBrowser_setOpenExternalLinks(b, true);
+    xtb_anchorSignalCalls = 0;
+    XTextEdit_linkActivated_signal((XTextEdit*)b, "http://example.com/page.html");
+    XQ_EQ_I64(xtb_anchorSignalCalls, 0);
+    XQ_EQ_STR(XTextBrowser_source(b), "start.html"); /* 未被当源导航 */
+
+    /* ③ 同样开外链开关，file/qrc 本地 scheme：仍内部导航 + 发信号
+     *    （isFileScheme 判定；旧实现一律外开 ⇒ 红）。 */
+    xtb_anchorSignalCalls = 0;
+    xtb_lastAnchor[0] = '\0';
+    XTextEdit_linkActivated_signal((XTextEdit*)b, "file:///tmp/xq_local.html");
+    XQ_EQ_I64(xtb_anchorSignalCalls, 1);
+    XQ_EQ_STR(xtb_lastAnchor, "file:///tmp/xq_local.html");
+    XQ_EQ_STR(XTextBrowser_source(b), "file:///tmp/xq_local.html");
+
+    xtb_anchorSignalCalls = 0;
+    XTextEdit_linkActivated_signal((XTextEdit*)b, "qrc:/res/page.html");
+    XQ_EQ_I64(xtb_anchorSignalCalls, 1);
+    XQ_EQ_STR(XTextBrowser_source(b), "qrc:/res/page.html");
+
+    /* ④ 相对链接 + currentURL 绝对（http）⇒ 外开、不发信号（Qt :226）。 */
+    XTextBrowser_setOpenExternalLinks(b, false);
+    XTextBrowser_setSource(b, "http://example.com/index.html");
+    XTextBrowser_setOpenExternalLinks(b, true);
+    xtb_anchorSignalCalls = 0;
+    XTextEdit_linkActivated_signal((XTextEdit*)b, "other.html");
+    XQ_EQ_I64(xtb_anchorSignalCalls, 0);
+    XQ_EQ_STR(XTextBrowser_source(b), "http://example.com/index.html");
+
+#if defined(__linux__)
+    if (displayBuf[0]) setenv("DISPLAY", displayBuf, 1);
+    else unsetenv("DISPLAY");
+    if (waylandBuf[0]) setenv("WAYLAND_DISPLAY", waylandBuf, 1);
+    else unsetenv("WAYLAND_DISPLAY");
+#endif
+    XClassDelete((XClass*)b);
 }
 
 #endif /* XWIDGET_ON && XABSTRACTSCROLLAREA_ON && XPLAINTEXTEDIT_ON && XTEXTBROWSER_ON */

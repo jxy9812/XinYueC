@@ -4,6 +4,7 @@
 #if XS7_ON
 #if XS7_CORE_ON
 #include "XS7Tpkt.h"
+#include "XMemory.h"
 #include <string.h>
 
 /**
@@ -57,7 +58,7 @@ size_t XS7Tpkt_wrap(XByteArray* out, const uint8_t* payload, size_t payloadLen)
         p[old + 1] = 0x00;                   /* reserved */
         p[old + 2] = (uint8_t)((total >> 8) & 0xFF);  /* length BE high */
         p[old + 3] = (uint8_t)(total & 0xFF);         /* length BE low  */
-        memcpy(p + old + 4, payload, payloadLen);
+        XMemcpy(p + old + 4, payload, payloadLen);
     }
     return total;
 }

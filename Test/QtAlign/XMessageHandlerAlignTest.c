@@ -41,6 +41,7 @@
  * @author     XinYueC 团队
  */
 #include "xq_align.h"
+#include "XMemory.h"
 
 #include "XGuiConfig.h"
 
@@ -96,7 +97,7 @@ typedef struct XMessageHandlerCapture
 /** @brief 清零捕获器。 */
 static void xmh_resetCapture(XMessageHandlerCapture* capture)
 {
-    memset(capture, 0, sizeof(*capture));
+    XMemset(capture, 0, sizeof(*capture));
 }
 
 /** @brief 文本拷贝（截断保护）。 */

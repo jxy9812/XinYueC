@@ -151,7 +151,7 @@ XQ_TEST(XTextCharBaseline, setSuperScriptBaselineDocThenFragment)
     XtcbInkBox bDoc;
     XtcbInkBox bFrag;
 
-    memset(&fmt, 0, sizeof(fmt));
+    XMemset(&fmt, 0, sizeof(fmt));
     fmt.superScript = 1u;
     lay = xtcb_makeFragLayout("X", &fmt, &doc);
     XQ_REQUIRE(lay != NULL && doc != NULL);
@@ -203,7 +203,7 @@ XQ_TEST(XTextCharBaseline, superScriptBaselineGetterDefaults)
 {
     XTDCharFormat fmt;
     XTextDocument* doc = NULL;
-    memset(&fmt, 0, sizeof(fmt));
+    XMemset(&fmt, 0, sizeof(fmt));
     /* 内建回落：NULL 与未设同 50.0。 */
     XQ_CHECK(XTDCharFormat_superScriptBaseline(NULL) == 50.0);
     XQ_CHECK(!XTDCharFormat_hasSuperScriptBaseline(NULL));
@@ -241,7 +241,7 @@ XQ_TEST(XTextCharBaseline, setSubScriptBaselineDocThenFragment)
     XtcbInkBox bDoc;
     XtcbInkBox bFrag;
 
-    memset(&fmt, 0, sizeof(fmt));
+    XMemset(&fmt, 0, sizeof(fmt));
     fmt.subScript = 1u;
     lay = xtcb_makeFragLayout("X", &fmt, &doc);
     XQ_REQUIRE(lay != NULL && doc != NULL);
@@ -287,7 +287,7 @@ XQ_TEST(XTextCharBaseline, subScriptBaselineGetterDefaults)
 {
     XTDCharFormat fmt;
     XTextDocument* doc;
-    memset(&fmt, 0, sizeof(fmt));
+    XMemset(&fmt, 0, sizeof(fmt));
     XQ_CHECK(XTDCharFormat_subScriptBaseline(NULL) - 100.0 / 6.0 < 1e-9);
     XQ_CHECK(XTDCharFormat_subScriptBaseline(NULL) - 100.0 / 6.0 > -1e-9);
     XQ_CHECK(!XTDCharFormat_hasSubScriptBaseline(NULL));
@@ -322,7 +322,7 @@ XQ_TEST(XTextCharBaseline, setBaselineOffsetDocThenFragment)
     XtcbInkBox bFrag;
     XTDCharFormat nofmt;
 
-    memset(&nofmt, 0, sizeof(nofmt));
+    XMemset(&nofmt, 0, sizeof(nofmt));
     lay = xtcb_makeFragLayout("X", &nofmt, &doc);
     XQ_REQUIRE(lay != NULL && doc != NULL);
 
@@ -370,7 +370,7 @@ XQ_TEST(XTextCharBaseline, baselineOffsetGetterDefaults)
 {
     XTDCharFormat fmt;
     XTextDocument* doc;
-    memset(&fmt, 0, sizeof(fmt));
+    XMemset(&fmt, 0, sizeof(fmt));
     XQ_CHECK(XTDCharFormat_baselineOffset(NULL) == 0.0);
     XQ_CHECK(!XTDCharFormat_hasBaselineOffset(NULL));
     XQ_CHECK(XTDCharFormat_baselineOffset(&fmt) == 0.0);
@@ -400,7 +400,7 @@ XQ_TEST(XTextCharBaseline, charFormatBaselineMerge)
     XTDCharFormat at;
     XTextCharFormat merge;
 
-    memset(&fmt, 0, sizeof(fmt));
+    XMemset(&fmt, 0, sizeof(fmt));
     XTDCharFormat_setSuperScriptBaseline(&fmt, 70.0);
     XTDCharFormat_setBaselineOffset(&fmt, -3.0);
     doc = XTextDocument_create();
@@ -443,7 +443,7 @@ XQ_TEST(XTextCharBaseline, charFormatBaselineCopyEqual)
     XTDCharFormat r;
     XTextFormat prop;
 
-    memset(&a, 0, sizeof(a));
+    XMemset(&a, 0, sizeof(a));
     a.bold = 1u;
     XTDCharFormat_setSuperScriptBaseline(&a, 70.0);
     XTDCharFormat_setSubScriptBaseline(&a, 20.0);
@@ -457,7 +457,7 @@ XQ_TEST(XTextCharBaseline, charFormatBaselineCopyEqual)
         &prop, XTextFormatProperty_TextSubScriptBaseline));
     XQ_CHECK(XTextFormat_hasProperty(
         &prop, XTextFormatProperty_TextBaselineOffset));
-    memset(&c, 0, sizeof(c));
+    XMemset(&c, 0, sizeof(c));
     XTextDocument_textFormatToCharFormat(&c, &prop);
     XQ_CHECK(XTDCharFormat_hasSuperScriptBaseline(&c));
     XQ_CHECK(XTDCharFormat_superScriptBaseline(&c) == 70.0);
@@ -561,7 +561,7 @@ XQ_TEST(XTextCharBaseline, charFormatBaselineDrawUnsetFallsBack)
     XtcbInkBox b0;
     XtcbInkBox b1;
 
-    memset(&fmt, 0, sizeof(fmt));
+    XMemset(&fmt, 0, sizeof(fmt));
     fmt.superScript = 1u;
     lay = xtcb_makeFragLayout("X", &fmt, &doc);
     XQ_REQUIRE(lay != NULL && doc != NULL);

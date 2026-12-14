@@ -1,5 +1,6 @@
 ﻿#include "XFileInfo.h"
 #include "XDeviceFile.h"
+#include "XMemory.h"
 #include <stdlib.h>
 #include <string.h>
 #include <ctype.h>
@@ -121,7 +122,7 @@ void XFileInfo_init_1(XFileInfo* info)
     info->m_cacheValid = false;
     
     // 初始化 m_stat
-    memset(&info->m_stat, 0, sizeof(XFileStat));
+    XMemset(&info->m_stat, 0, sizeof(XFileStat));
     info->m_stat.ownerId = (uint32_t)-2;
     info->m_stat.groupId = (uint32_t)-2;
 }

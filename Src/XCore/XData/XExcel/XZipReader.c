@@ -97,7 +97,7 @@ static uint8_t* inflate_data(const uint8_t* compressed, size_t compSize,
     if (!out) return NULL;
 
     z_stream stream;
-    memset(&stream, 0, sizeof(stream));
+    XMemset(&stream, 0, sizeof(stream));
     if (inflateInit2(&stream, -15) != Z_OK) {
         XFree_System(out);
         return NULL;
@@ -124,7 +124,7 @@ XZipReader* XZipReader_create(const XString* fileName)
 {
     XZipReader* self = (XZipReader*)XMalloc_System(sizeof(XZipReader));
     if (!self) return NULL;
-    memset(self, 0, sizeof(XZipReader));
+    XMemset(self, 0, sizeof(XZipReader));
     if (fileName) self->m_fileName = XString_create_copy(fileName);
     self->m_filePaths = XStringList_create();
     if (!self->m_filePaths || (fileName && !self->m_fileName)) {
@@ -192,7 +192,7 @@ XStringList* XZipReader_filePaths(const XZipReader* self)
         if (nameLength > 0 && name[nameLength - 1] != '/') {
             char* path = (char*)XMalloc_System((size_t)nameLength + 1);
             if (!path) break;
-            memcpy(path, name, nameLength);
+            XMemcpy(path, name, nameLength);
             path[nameLength] = '\0';
             XStringList_push_back_utf8(self->m_filePaths, path);
             XFree_System(path);
@@ -233,7 +233,7 @@ XByteArray* XZipReader_fileData(const XZipReader* self, const XString* fileName)
 
         const uint8_t* name = data + offset + 46;
         size_t wantedLength = XStrlen(wantedName);
-        bool matches = wantedLength == nameLength && memcmp(name, wantedName, nameLength) == 0;
+        bool matches = wantedLength == nameLength && XMemcmp(name, wantedName, nameLength) == 0;
         if (!matches) {
             offset += entryLength;
             continue;

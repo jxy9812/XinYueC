@@ -242,21 +242,59 @@ static void XUtf8StringViewTest_Compare(void)
 }
 
 /* ==================== 7. 修剪测试 ==================== */
+
+/**
+ * @brief 修剪用例断言：结果长度 + 字节与期望一致，打印 [PASS]/[FAIL]。
+ * @details 本文件其余小节是打印型演示；修剪小节改为硬断言（[FAIL] 可 grep），
+ *          锁定 2026-12-13 的「Unicode 空白全集 + 按整码点裁剪」修复：
+ *          - 多字节空白（U+0085/U+1680/U+2028）必须整码点裁掉；
+ *          - UTF-8 尾字节 0x85 不得被单独当 NEL（U+0105 保留）；
+ *          - 截断 UTF-8 保守不裁；ASCII 基线不变。
+ */
+static void Xu8svTrimCase(const char* name, const XUtf8StringView* v,
+                          const char* expect, int64_t expect_len)
+{
+    XUtf8StringView t = XUtf8StringView_trimmed(v);
+    bool ok = (t.m_size == expect_len);
+    if (ok && expect_len > 0)
+        ok = (t.m_data != NULL) &&
+             (XMemcmp(t.m_data, expect, (size_t)expect_len) == 0);
+    if (ok)
+        XPrintf("[PASS] %s\n", name);
+    else
+        XPrintf("[FAIL] %s: size=%lld (期望 %lld)\n", name,
+                (long long)t.m_size, (long long)expect_len);
+}
+
 static void XUtf8StringViewTest_Trim(void)
 {
-    XPrintf("===== 修剪测试 =====\n");
+    XPrintf("===== 修剪测试（断言型） =====\n");
+    /* ASCII 基线（与改前行为一致）。 */
     XUtf8StringView v1 = XUtf8StringView_create_cstr("  Hello World  ");
-    XUtf8StringView v2 = XUtf8StringView_create_cstr("\t\n  \r");
-    XUtf8StringView v3 = XUtf8StringView_create_cstr("NoTrim");
+    /* U+0085 NEL(C2 85) 包裹、U+1680 OGHAM(E1 9A 80) 包裹、U+2028(E2 80 A8) 包裹。 */
+    XUtf8StringView v2 = XUtf8StringView_create_cstr("\xC2\x85" "inner" "\xC2\x85");
+    XUtf8StringView v3 = XUtf8StringView_create_cstr("\xE1\x9A\x80" "x" "\xE1\x9A\x80");
+    XUtf8StringView v4 = XUtf8StringView_create_cstr("\xE2\x80\xA8" "y" "\xE2\x80\xA8");
+    /* 纯空白与无空白。 */
+    XUtf8StringView v5 = XUtf8StringView_create_cstr("\t\n  \r");
+    XUtf8StringView v6 = XUtf8StringView_create_cstr("NoTrim");
+    /* 关键负控：U+0105 = C4 85，尾字节 0x85 不是独立空白。 */
+    XUtf8StringView v7 = XUtf8StringView_create_cstr("abc \xC4\x85");
+    XUtf8StringView v8 = XUtf8StringView_create_cstr("\xC4\x85 abc");
+    /* 截断 UTF-8 保守不裁。 */
+    XUtf8StringView v9 = XUtf8StringView_create_cstr("\xE2\x80");
 
-    XUtf8StringView t1 = XUtf8StringView_trimmed(&v1);
-    XPrintf("  trimmed('  Hello World  '): size=%lld (期望 11)\n", (long long)XUtf8StringView_size(&t1));
-
-    XUtf8StringView t2 = XUtf8StringView_trimmed(&v2);
-    XPrintf("  trimmed(whitespace only): size=%lld (期望 0)\n", (long long)XUtf8StringView_size(&t2));
-
-    XUtf8StringView t3 = XUtf8StringView_trimmed(&v3);
-    XPrintf("  trimmed('NoTrim'): size=%lld (期望 6)\n", (long long)XUtf8StringView_size(&t3));
+    Xu8svTrimCase("ASCII '  Hello World  '", &v1, "Hello World", 11);
+    Xu8svTrimCase("U+0085 包裹", &v2, "inner", 5);
+    Xu8svTrimCase("U+1680 包裹", &v3, "x", 1);
+    Xu8svTrimCase("U+2028 包裹", &v4, "y", 1);
+    Xu8svTrimCase("纯空白", &v5, NULL, 0);
+    Xu8svTrimCase("'NoTrim'", &v6, "NoTrim", 6);
+    Xu8svTrimCase("尾字节 0x85 负控 'abc \\xC4\\x85'", &v7,
+                  "abc \xC4\x85", 6);
+    Xu8svTrimCase("首字节 0x85 负控 '\\xC4\\x85 abc'", &v8,
+                  "\xC4\x85 abc", 6);
+    Xu8svTrimCase("截断 E2 80", &v9, "\xE2\x80", 2);
 
     XPrintf("\n");
 }

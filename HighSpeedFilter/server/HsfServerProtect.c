@@ -5,6 +5,7 @@
  *             `_flowmeter_alarm_step`（逐条同口径，两端同键同文案）。
  */
 #include "HsfServerProtect.h"
+#include "XMemory.h"
 
 #include "HsfServerIo.h"        /* 流量计/进水泵门面。 */
 #include "HsfServerSettings.h"  /* protect/<键> 落盘读。 */
@@ -300,7 +301,7 @@ static size_t hsfProtectAppend(char* buf, size_t cap, size_t n, const char* s)
     if (n >= cap) return n;
     len = strlen(s);
     if (n + len >= cap) len = (cap > n + 1) ? (cap - n - 1) : 0;
-    memcpy(buf + n, s, len);
+    XMemcpy(buf + n, s, len);
     n += len;
     buf[n] = '\0';
     return n;

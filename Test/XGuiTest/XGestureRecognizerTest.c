@@ -161,7 +161,7 @@ int main(void)
 
     XWidget_init(&top, NULL, 0);
     XWidget_setGeometry(&top, 0, 0, 400, 300);
-    memset(&sink, 0, sizeof(sink));
+    XMemset(&sink, 0, sizeof(sink));
     XWidget_init(&sink.m_base, &top, 0);
     XClassGetVtable(&sink.m_base) = GrSink_class_init();
     XWidget_setGeometry(&sink.m_base, 0, 0, 400, 300);

@@ -69,6 +69,145 @@ static XTimer* s_hideTimer = NULL;
  *         不重置剩余时长，qtooltip.cpp:253 `if (!hideTimer.isActive())`）。 */
 static bool s_tooltipHiding = false;
 
+/* ==================== 锚控件事件过滤器（qtooltip.cpp:283-332 的
+ * Leave/MouseMove 分支落地） ====================
+ * Qt 的 QTipLabel 在构造时 `qApp->installEventFilter(this)`
+ * （qtooltip.cpp:160），过滤器覆盖全部对象；其中与「rect 契约」相关的
+ * 两支：
+ *   - `case QEvent::Leave: hideTip();`（qtooltip.cpp:296-297）；
+ *   - `case QEvent::MouseMove: if (o == widget && !rect.isNull() &&
+ *     !rect.contains(...)) hideTip();`（qtooltip.cpp:329-331）。
+ * 本实现把过滤器装在**锚控件**上（XWhatsThis/XSizeGrip 同款独立 XObject
+ * 过滤器，不占锚控件自己的 EventFilter 虚槽），两事件都走
+ * XToolTip_hideText（= QTipLabel::hideTip 的 300ms 淡出）。
+ * 摘装纪律：过滤器**随锚粘住**（s_filterWidget），只在「换锚/锚亡」时动
+ * m_filters 表——hideText 的淡出/到期回调里摘装会踩在
+ * VXCoreApplication_notify 遍历 receiver->m_filters 的中途（同
+ * XWhatsThis.c 记录的「遍历中改表」风险）；隐藏后过滤器由
+ * s_tooltipVisible 前置早退哑化（等价 Qt「实例销毁后无过滤器动作」）。 */
+
+/** @brief 锚过滤器私有类（不新增虚槽，虚表容量直接取父类 XObject 的
+ *         槽数——同 XAbstractScrollAreaFilter 的写法；自定义枚举会把
+ *         容量定成 1，XVTABLE_INHERIT 追加父槽时触发「stack 槽位溢出」）。 */
+typedef struct XTTFilter
+{
+    XObject m_base;              /**< 基类；必须是第一个成员。 */
+} XTTFilter;
+
+static bool xtt_filterEvent(XObject* self, XObject* watched, XEvent* event);
+static void xtt_anchorDestroyed(XObject* receiver, XVarList* args);
+
+static XVtable* XTTFilter_class_init(void)
+{
+    XVTABLE_INIT_DEFAULT_SIZE(EXObject_END_SIZE)
+    /* 私有类也要有类名：XObject_className/dumpObjectTree 依赖它（否则
+     * 回落 "XObject"），诊断输出失去指向。 */
+    XCLASS_SET_CLASS_NAME_DEFAULT("XToolTipFilter");
+    XVTABLE_INHERIT_XCLASS(XObject);
+    XVTABLE_OVERLOAD_DEFAULT(EXObject_EventFilter, xtt_filterEvent);
+    return XVTABLE_DEFAULT;
+}
+
+/** @brief 锚过滤器对象（进程级常驻；惰性创建，归模块所有）。 */
+static XObject* s_tooltipFilter = NULL;
+/** @brief 当前装有过滤器的锚控件（借用；锚亡由 destroyed 直连槽清空，
+ *         对标 Qt 的 QPointer<QWidget> widget 自动置空）。 */
+static XWidget* s_filterWidget = NULL;
+
+/** @brief 锚控件销毁槽：清借用指针。不清的话，锚先亡后再次 showText
+ *         换锚时 xtooltip_syncFilter 会对已释放对象调 removeEventFilter
+ *         （UAF，同 XSizeGrip.c 对 m_topLevel 的处理口径）。 */
+static void xtt_anchorDestroyed(XObject* receiver, XVarList* args)
+{
+    (void)receiver; (void)args;
+    s_filterWidget = NULL;
+}
+
+/** @brief 过滤器主体：只认当前锚的 Leave / MouseMove，其余对象与事件
+ *         一律放行。恒返回 false 不吞事件（Qt 同——QTipLabel::eventFilter
+ *         不 return true，锚控件自身的事件处理不受影响）。
+ * @details 坐标口径：Qt 的 rect 是控件局部矩形、事件点是局部点
+ *          （qtooltip.cpp:330 `static_cast<QMouseEvent*>(e)->position()`）；
+ *          本实现的 s_tooltipRect 全程**全局坐标**（调用点约定，见
+ *          XToolTip_showText 的 tipChanged 段），故把事件局部点经
+ *          mapToGlobal 折成全局再做 contains——与 Qt 的
+ *          `widget->mapFromGlobal(pos)`（mouseMoveEvent 分支，
+ *          qtooltip.cpp:234-236）互为逆映射，判别等价。 */
+static bool xtt_filterEvent(XObject* self, XObject* watched, XEvent* event)
+{
+    (void)self;
+    if (!watched || !event || !s_tooltipVisible) return false;
+    if (watched != (XObject*)s_filterWidget) return false; /* o == widget */
+    switch (XEvent_type(event)) {
+    case XEVENT_TYPE_LEAVE:
+        /* qtooltip.cpp:296-297：`case QEvent::Leave: hideTip();`——鼠标
+         * 离开锚控件同样收提示。Qt 的过滤器装在 qApp 上对**任意**对象的
+         * Leave 都收；本过滤器装在锚上，widget==NULL 的提示无锚可装
+         * （移出/离开不收，残留到到期），属已知边界。 */
+        XToolTip_hideText();
+        break;
+    case XEVENT_TYPE_MOUSE_MOVE: {
+        const XMouseEvent* mouse = (const XMouseEvent*)event;
+        XPoint global;
+        /* qtooltip.cpp:330：`!rect.isNull()` 守卫——已存矩形为空时
+         * 移动不触发移出隐藏。 */
+        if (XRect_isNull(&s_tooltipRect)) break;
+        global = XWidget_mapToGlobal(s_filterWidget, &mouse->m_position);
+        /* qtooltip.cpp:329-331：出 rect ⇒ hideTip（300ms 淡出，同
+         * hideText 路径；淡出窗口内重复触发不重置剩余时长）。 */
+        if (!XRect_contains(&s_tooltipRect, global.x, global.y))
+            XToolTip_hideText();
+        break;
+    }
+    default:
+        break;
+    }
+    return false;
+}
+
+/** @brief 确保锚过滤器对象存在（一次分配常驻到进程结束；分配失败时
+ *         退化为旧行为——无移出收口，提示残留到到期）。 */
+static void xtooltip_ensureFilter(void)
+{
+    if (s_tooltipFilter) return;
+    s_tooltipFilter = (XObject*)XMemory_malloc(sizeof(XTTFilter),
+                                               XCLASS_DEFAULT_MEMORY_TYPE);
+    if (!s_tooltipFilter) return;
+    XObject_init(s_tooltipFilter);
+    XClassSetVtable(s_tooltipFilter, XTTFilter);
+    Set_Class_Memory(s_tooltipFilter, XCLASS_DEFAULT_MEMORY_TYPE);
+    Set_Class_IsHeap(s_tooltipFilter, true);
+}
+
+/** @brief 维护锚控件上的过滤器装/摘（对标 QTipLabel 构造的
+ *         `qApp->installEventFilter(this)`，qtooltip.cpp:160）。
+ * @param widget 本 showText 的锚控件；NULL ⇒ 无锚可观察，摘掉旧锚上的。
+ * @note  幂等：s_filterWidget == widget 时零动作（避免重复 connect 与
+ *        installEventFilter 的「先移除再前置」搬动）；换锚才摘旧装新。
+ *        摘装点只在 showText 的锚变更处，不在淡出/到期回调里（见节首
+ *        注释的遍历中改表风险）。 */
+static void xtooltip_syncFilter(XWidget* widget)
+{
+    if (s_filterWidget == widget) return; /* 同锚：不重复 connect。 */
+    if (s_filterWidget) {
+        XObject_disconnect((XObject*)s_filterWidget,
+                           XSignal(XObject_destroyed_signal),
+                           s_tooltipFilter, xtt_anchorDestroyed);
+        XObject_removeEventFilter((XObject*)s_filterWidget, s_tooltipFilter);
+        s_filterWidget = NULL;
+    }
+    if (!widget) return;
+    xtooltip_ensureFilter();
+    if (!s_tooltipFilter) return;
+    XObject_installEventFilter((XObject*)widget, s_tooltipFilter);
+    /* 锚先亡时置空借用指针（destroyed 直连槽；框架析构同时把锚从过滤器
+     * 的 m_watchedObjects 双向反登记，不留悬挂登记）。 */
+    XObject_connect((XObject*)widget, XSignal(XObject_destroyed_signal),
+                    s_tooltipFilter, xtt_anchorDestroyed,
+                    XConnectionType_Direct);
+    s_filterWidget = widget;
+}
+
 /** @brief 立即隐藏（对标 QTipLabel::hideTipImmediately，
  *         qtooltip.cpp:257-262：close + deleteLater；本实现收起窗口并
  *         清空模块状态）。 */
@@ -349,6 +488,9 @@ void XToolTip_showText(int x, int y, const XString* text, XWidget* widget,
             s_tooltipRect = *anchorRect;
         else
             XRect_init(&s_tooltipRect, 0, 0, 0, 0);
+        /* 锚过滤器随锚维护（退化路径同样收口：无窗口时提示不显示，
+         * 但锚上的 MouseMove/Leave 判定与状态机照常一致）。 */
+        xtooltip_syncFilter(widget);
         xtooltip_setText(text);
         s_tooltipVisible = true;
         return;
@@ -363,6 +505,10 @@ void XToolTip_showText(int x, int y, const XString* text, XWidget* widget,
         s_tooltipRect = *anchorRect;
     else
         XRect_init(&s_tooltipRect, 0, 0, 0, 0);
+    /* 锚过滤器随锚维护（对标 QTipLabel 构造期的 qApp->installEventFilter，
+     * qtooltip.cpp:160；新建/换锚时此处摘旧装新，复用早退分支不经此——
+     * 键未变 ⇒ 锚未变 ⇒ 装置不变）。 */
+    xtooltip_syncFilter(widget);
     /* 改文本/换锚点复用提示：取消未决淡出（对标 QTipLabel::reuseTip →
      * restartExpireTimer 的 `hideTimer.stop()`，qtooltip.cpp:167/178）。 */
     xtooltip_stopHideTimer();

@@ -276,6 +276,48 @@ XQ_TEST(XSpinBox, adaptiveDecimalStep)
     XClassDelete((XClass*)spin);
 }
 
+/**
+ * @brief setStepType 任意 int 原样存/回读（Qt 无入参校验），野值按单步消费。
+ * @details Qt QSpinBox::setStepType（qspinbox.cpp:409-413）是
+ *          `d->stepType = stepType;`，stepType()（:422-426）直接返回该字段
+ *          ——**不拒绝非法值**。X 旧实现把非 Default/Adaptive 的值早退
+ *          （回读保持旧值），且 m_stepType 只有 2 位（42 会被截成 2）⇒
+ *          本用例 42/-7 两条往返断言在旧实现下必红。
+ *          步进消费是 `switch (d->stepType) { case Adaptive…;
+ *          default: singleStep; }`（qabstractspinbox.cpp:629-637）⇒ 野值
+ *          不改变步进（仍为固定 singleStep）。
+ */
+XQ_TEST(XSpinBox, stepTypeStoresArbitraryInt)
+{
+    XSpinBox* spin = XSpinBox_create(NULL, 0);
+    XQ_REQUIRE(spin != NULL);
+    XSpinBox_setRange(spin, 0, 100);
+    XSpinBox_setSingleStep(spin, 1);
+    XSpinBox_setValue(spin, 10);
+
+    /* 42：原样存储/回读（旧实现的非法值早退 + 2 位位域都会破坏此值）。 */
+    XSpinBox_setStepType(spin, 42);
+    XQ_EQ_I64(XSpinBox_stepType(spin), 42);
+    /* 野值不改变步进行为：按固定 singleStep(1) 步进（10→11）。 */
+    XSpinBox_stepUp(spin);
+    XQ_EQ_I64(XSpinBox_value(spin), 11);
+
+    /* 负值同样原样往返（整型全宽，不是无符号位域）。 */
+    XSpinBox_setStepType(spin, -7);
+    XQ_EQ_I64(XSpinBox_stepType(spin), -7);
+    XSpinBox_stepUp(spin);
+    XQ_EQ_I64(XSpinBox_value(spin), 12);
+
+    /* 合法值不受影响（Adaptive 枚举值 1 原样回读）。 */
+    XSpinBox_setStepType(spin,
+                         XAbstractSpinBoxStepType_AdaptiveDecimalStepType);
+    XQ_EQ_I64(XSpinBox_stepType(spin),
+              XAbstractSpinBoxStepType_AdaptiveDecimalStepType);
+    XQ_EQ_I64(XSpinBox_stepType(spin), 1);
+
+    XClassDelete((XClass*)spin);
+}
+
 /** @brief 回绕步进、clear() 前后缀保留、valueChanged/textChanged 次数。 */
 XQ_TEST(XSpinBox, wrappingClearAndSignals)
 {
@@ -480,6 +522,102 @@ XQ_TEST(XSpinBox, spinButtonPressRepeatAndAccelerate)
     /* 加速：每拍把间隔缩短 5%（下限 10ms）⇒ 同样时长步进更多。 */
     XQ_CHECK(accel > normal);
     XClassDelete((XClass*)loop);
+}
+
+/** @brief CorrectToNearestValue 的提交目标 = clamp(0)（Qt getZeroVariant）。
+ *  @details Qt QAbstractSpinBoxPrivate::interpret（qabstractspinbox.cpp:
+ *           1881-1914）：validate 非 Acceptable → fixup → 重验仍不可接受 ⇒
+ *           `v = variantBound(minimum, getZeroVariant(), maximum)`
+ *           （:1902-1905；getZeroVariant 对整型即 0，:1832-1841）。
+ *           三条输入在 range[0,100] 的 Qt 期望（validate 全部 Invalid，
+ *           qspinbox.cpp:1120-1134；QSpinBox::fixup 只去千分位、对三者皆
+ *           no-op，qspinbox.cpp:539-543 ⇒ fixup 后文本未变 ⇒ 仍 Invalid）：
+ *           - "999999"（越界可解析）→ 0（旧行为钳解析值到 max=100）；
+ *           - "500"（可解析、超范围）→ 0（旧行为钳到 max=100）；
+ *           - "abc"（完全非法）→ 0（旧行为回退上次有效值）。
+ *           CorrectToPreviousValue 同输入回退上次有效值（v = value，
+ *           qabstractspinbox.cpp:1904）。0 在界外时钳到边界：
+ *           range[10,20] → variantBound(10,0,20)=10。 */
+XQ_TEST(XSpinBox, correctionModeInterpretZeroTarget)
+{
+    XSpinBox* spin = XSpinBox_create(NULL, 0);
+    XAbstractSpinBox* base;
+    XLineEdit* edit;
+    XQ_REQUIRE(spin != NULL);
+    base = (XAbstractSpinBox*)spin;
+    edit = XAbstractSpinBox_lineEdit(base);
+    XQ_REQUIRE(edit != NULL);
+    XSpinBox_setRange(spin, 0, 100);
+    XSpinBox_setValue(spin, 42);
+    XAbstractSpinBox_setCorrectionMode(
+        base, (int)XAbstractSpinBoxCorrectionMode_CorrectToNearestValue);
+
+    /* "999999"：越界可解析 → Qt=0（旧行为 100，可杀死）。 */
+    XLineEdit_setText(edit, "999999");
+    XAbstractSpinBox_interpretText(base);
+    XQ_EQ_I64(XSpinBox_value(spin), 0);
+    XQ_EQ_STR(XAbstractSpinBox_text(base), "0");
+
+    /* "500"：可解析、超范围 → Qt=0（旧行为 100，可杀死）。 */
+    XSpinBox_setValue(spin, 42);
+    XLineEdit_setText(edit, "500");
+    XAbstractSpinBox_interpretText(base);
+    XQ_EQ_I64(XSpinBox_value(spin), 0);
+
+    /* "abc"：完全非法 → Qt=0（旧行为回退旧值 42，可杀死）。 */
+    XSpinBox_setValue(spin, 42);
+    XLineEdit_setText(edit, "abc");
+    XAbstractSpinBox_interpretText(base);
+    XQ_EQ_I64(XSpinBox_value(spin), 0);
+
+    /* 0 在界外：range[10,20] 提交下界 10（旧行为钳到上界 20，可杀死）。 */
+    XSpinBox_setRange(spin, 10, 20);
+    XSpinBox_setValue(spin, 15);
+    XLineEdit_setText(edit, "500");
+    XAbstractSpinBox_interpretText(base);
+    XQ_EQ_I64(XSpinBox_value(spin), 10);
+
+    /* CorrectToPreviousValue：同输入回退上次有效值（v = value，Qt :1904）。 */
+    XSpinBox_setRange(spin, 0, 100);
+    XAbstractSpinBox_setCorrectionMode(
+        base, (int)XAbstractSpinBoxCorrectionMode_CorrectToPreviousValue);
+    XSpinBox_setValue(spin, 42);
+    XLineEdit_setText(edit, "500");
+    XAbstractSpinBox_interpretText(base);
+    XQ_EQ_I64(XSpinBox_value(spin), 42);
+    XQ_EQ_STR(XAbstractSpinBox_text(base), "42");
+    XLineEdit_setText(edit, "abc");
+    XAbstractSpinBox_interpretText(base);
+    XQ_EQ_I64(XSpinBox_value(spin), 42);
+
+    XClassDelete((XClass*)spin);
+}
+
+/* [2026-12-11 第五波 WIDGET] 同值 setSpecialValueText 仍刷新显示：
+ * Qt 无同值早退，无条件 clearCache + updateEdit（qabstractspinbox.cpp:
+ * 241-249）。旧 X 同值 return ⇒ 外部改乱行编辑文本后再设同值无法收敛。 */
+XQ_TEST(XSpinBox, specialValueTextSameValueRefreshes)
+{
+    XSpinBox* spin = XSpinBox_create(NULL, 0);
+    XAbstractSpinBox* base;
+    XLineEdit* edit;
+    XQ_REQUIRE(spin != NULL);
+    base = (XAbstractSpinBox*)spin;
+    edit = XAbstractSpinBox_lineEdit(base);
+    XQ_REQUIRE(edit != NULL);
+
+    XSpinBox_setRange(spin, 0, 100);
+    XSpinBox_setValue(spin, 0); /* value==minimum ⇒ 整段替换为特殊值文本。 */
+    XAbstractSpinBox_setSpecialValueText(base, "SPECIAL");
+    XQ_EQ_STR(XLineEdit_text(edit), "SPECIAL");
+
+    /* 模拟外部把显示文本改乱（Qt 的 updateEdit 会把显示拉回特殊值文本）。 */
+    XLineEdit_setText(edit, "CORRUPT");
+    XQ_EQ_STR(XLineEdit_text(edit), "CORRUPT");
+    XAbstractSpinBox_setSpecialValueText(base, "SPECIAL"); /* 同值 */
+    XQ_EQ_STR(XLineEdit_text(edit), "SPECIAL");
+
+    XClassDelete((XClass*)spin);
 }
 
 #endif /* XGUI_ON && XWIDGET_ON && XSPINBOX_ON && XLINEEDIT_ON && XABSTRACTSPINBOX_ON */

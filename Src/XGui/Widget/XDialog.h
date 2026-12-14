@@ -26,7 +26,14 @@ extern "C" {
 #if XWIDGET_ON && XDIALOG_ON
 
 XCLASS_DEFINE_BEGING(XDialog)
-XCLASS_DEFINE_EXTEND_END(XDialog, XWidget)
+XCLASS_DEFINE_ENUM(XDialog, Done) = XCLASS_VTABLE_GET_SIZE(XWidget), /**< done
+                                     虚槽（对标 `virtual void done(int)`，
+                                     qdialog.h:54；尾部追加、既有槽序不变）。
+                                     accept/reject 与外部 done 调用经此分派
+                                     到最派生覆写（XInputDialog 等），派生类
+                                     经 `XClass_Parent(XDialog, EXDialog_Done,
+                                     ...)` 调回默认实现。 */
+XCLASS_DEFINE_END(XDialog)
 
 /** @brief 对话框结果码（对标 QDialog::DialogCode，数值一致）。 */
 typedef enum XDialogCode
@@ -113,9 +120,14 @@ XDialog* XDialog_create_ex(XMemoryType memory, XWidget* parent, XWidgetFlags fla
 int XDialog_exec(XDialog* self);
 /**
  * @brief      关闭对话框并设置结果码（对标 QDialog::done）。
- * @details    隐藏对话框、解除应用模态登记并恢复 open() 临时切换的
- *             窗口模态；随后按结果码发射 accepted()/rejected()，再发射
- *             finished(result)。
+ * @details    对标 QDialog 的 `virtual void done(int)`（qdialog.h:54）：经
+ *             EXDialog_Done 虚槽分派到最派生覆写（XInputDialog 等；未覆写
+ *             或虚表缺失时回落本类默认实现），因此 accept()/reject() 与
+ *             外部 done 调用都走派生覆写——与 Qt 的虚分派一致。默认实现
+ *             隐藏对话框、解除应用模态登记并恢复 open() 临时切换的窗口
+ *             模态；随后按结果码发射 accepted()/rejected()，再发射
+ *             finished(result)。派生类覆写（实现派生 done 语义）经
+ *             `XClass_Parent(XDialog, EXDialog_Done, ...)` 调回本默认实现。
  * @param      self 目标控件指针；传入 NULL 时函数不执行任何操作。
  * @param      result 结果码（XDialogCode 或标准按钮位值），经 result()
  *             回读。
@@ -173,8 +185,11 @@ bool XDialog_isModal(const XDialog* self);
  *             windowModality 不是 WindowModal 则临时改为 WindowModal
  *             （原值记录在 m_resetModalityTo，done/exec 关闭时恢复），
  *             setResult(0) 后 show()，不进入本地事件循环；结果只经
- *             finished/accepted/rejected 回传。项目模态拦截以应用模态
- *             门为既定等价物照常登记（demo 约定"模态门照常生效"）。
+ *             finished/accepted/rejected 回传。**不登记应用模态全局门**：
+ *             阻断面由 WindowModal 在册表按 Qt isWindowBlocked 口径给出
+ *             ——只阻断父窗链（模态窗的父窗、其祖先及其子窗），模态窗
+ *             自身/后代与异根顶层窗不被阻断（旧「应用模态门等价物」
+ *             会连异根顶层窗一起堵，已按 Qt 6.8 删除）。
  * @param      self 目标控件指针；传入 NULL 时函数不执行任何操作。
  * @return     无返回值。
  */

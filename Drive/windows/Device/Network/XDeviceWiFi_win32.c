@@ -172,7 +172,7 @@ static void wifiCopyText(char* dst, size_t capacity, const char* src)
     }
     n = strlen(src);
     if (n >= capacity) n = capacity - 1;
-    memcpy(dst, src, n);
+    XMemcpy(dst, src, n);
     dst[n] = '\0';
 }
 
@@ -221,7 +221,7 @@ static bool wifiEnsureClient(void)
 /** @brief 清空槽位表（保留客户端句柄）。 */
 static void wifiClearSlots(void)
 {
-    memset(s_slots, 0, sizeof(s_slots));
+    XMemset(s_slots, 0, sizeof(s_slots));
 }
 
 /**
@@ -400,11 +400,11 @@ static void wifiXmlEscape(const char* src, char* dst, size_t capacity)
     if (!src) return;
     while (*src && out + 7 < capacity) {
         switch (*src) {
-        case '&': memcpy(dst + out, "&amp;", 5);  out += 5; break;
-        case '<': memcpy(dst + out, "&lt;", 4);   out += 4; break;
-        case '>': memcpy(dst + out, "&gt;", 4);   out += 4; break;
-        case '"': memcpy(dst + out, "&quot;", 6); out += 6; break;
-        case '\'': memcpy(dst + out, "&apos;", 6); out += 6; break;
+        case '&': XMemcpy(dst + out, "&amp;", 5);  out += 5; break;
+        case '<': XMemcpy(dst + out, "&lt;", 4);   out += 4; break;
+        case '>': XMemcpy(dst + out, "&gt;", 4);   out += 4; break;
+        case '"': XMemcpy(dst + out, "&quot;", 6); out += 6; break;
+        case '\'': XMemcpy(dst + out, "&apos;", 6); out += 6; break;
         default:  dst[out++] = *src; break;
         }
         src++;
@@ -537,7 +537,7 @@ static void wifiCollectSecurity(void)
     WLAN_AVAILABLE_NETWORK_LIST* available = NULL;
     DWORD i;
     s_securityCount = 0;
-    memset(s_security, 0, sizeof(s_security));
+    XMemset(s_security, 0, sizeof(s_security));
     for (i = 0; i < XWIFI_MAX_ADAPTERS; ++i) {
         XWifiAdapterSlot* slot = &s_slots[i];
         if (!slot->used) continue;
@@ -554,7 +554,7 @@ static void wifiCollectSecurity(void)
                 XWifiSecurityEntry* entry = &s_security[s_securityCount++];
                 DWORD len = net->dot11Ssid.uSSIDLength;
                 if (len > XWIFI_SSID_MAX - 1) len = XWIFI_SSID_MAX - 1;
-                memcpy(entry->ssid, net->dot11Ssid.ucSSID, len);
+                XMemcpy(entry->ssid, net->dot11Ssid.ucSSID, len);
                 entry->ssid[len] = '\0';
                 entry->security = wifiMapSecurity(
                     net->dot11DefaultAuthAlgorithm,
@@ -641,9 +641,9 @@ static XVector* wifiCollectNetworks(XWifiAdapterSlot* slot)
         char ssidText[XWIFI_SSID_MAX];
         DWORD len = entry->dot11Ssid.uSSIDLength;
         if (!info) continue;
-        memset(info, 0, sizeof(*info));
+        XMemset(info, 0, sizeof(*info));
         if (len > XWIFI_SSID_MAX - 1) len = XWIFI_SSID_MAX - 1;
-        memcpy(ssidText, entry->dot11Ssid.ucSSID, len);
+        XMemcpy(ssidText, entry->dot11Ssid.ucSSID, len);
         ssidText[len] = '\0';
         /* 隐藏网络不广播网络名：SSID 为空时 ssid 留 NULL。 */
         if (ssidText[0]) info->ssid = XString_create_utf8(ssidText);
@@ -723,7 +723,7 @@ bool XDeviceWiFi_platformEnumAdapters(XVector** outAdapters)
         if (!slot->used) continue;
         info = (XDeviceWiFiAdapterInfo*)XMalloc_System(sizeof(*info));
         if (!info) continue;
-        memset(info, 0, sizeof(*info));
+        XMemset(info, 0, sizeof(*info));
         info->id = XString_create_utf8(slot->id);
         info->name = XString_create_utf8(slot->name[0] ? slot->name : slot->id);
         info->description = slot->description[0]
@@ -812,7 +812,7 @@ bool XDeviceWiFi_platformStartConnect(const char* adapterId, const char* ssid,
         return false;
     }
     XFree_System(profileWide);
-    memset(&params, 0, sizeof(params));
+    XMemset(&params, 0, sizeof(params));
     params.wlanConnectionMode = wlan_connection_mode_profile;
     /* profile 名 = SSID 原文（与 profile XML 的 <name> 一致），需宽字符。 */
     wideSsid = wifiDupWide(ssid);
@@ -870,7 +870,7 @@ bool XDeviceWiFi_platformQueryConnection(const char* adapterId,
     DWORD dataSize = 0;
     WLAN_OPCODE_VALUE_TYPE opcodeValueType = 0;
     if (!slot || !outInfo) return false;
-    memset(outInfo, 0, sizeof(*outInfo));
+    XMemset(outInfo, 0, sizeof(*outInfo));
     if (WlanQueryInterface(s_wlanClient, &slot->guid,
                            wlan_intf_opcode_current_connection, NULL, &dataSize,
                            (PVOID*)&attributes, &opcodeValueType) !=
@@ -889,7 +889,7 @@ bool XDeviceWiFi_platformQueryConnection(const char* adapterId,
         char ssidText[XWIFI_SSID_MAX];
         DWORD len = ssid->uSSIDLength;
         if (len > XWIFI_SSID_MAX - 1) len = XWIFI_SSID_MAX - 1;
-        memcpy(ssidText, ssid->ucSSID, len);
+        XMemcpy(ssidText, ssid->ucSSID, len);
         ssidText[len] = '\0';
         if (ssidText[0]) outInfo->ssid = XString_create_utf8(ssidText);
     }

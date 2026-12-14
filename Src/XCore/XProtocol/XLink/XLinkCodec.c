@@ -93,7 +93,7 @@ bool XLinkCodec_decodeHeader(const uint8_t* buf, size_t length,
     /* 全字段先解到局部，全部校验通过才写 out：失败时 out 保持不变
        （见 XLinkCodec.h 返回值契约）。 */
     XLinkFrameHeader decoded;
-    memset(&decoded, 0, sizeof(decoded));
+    XMemset(&decoded, 0, sizeof(decoded));
 
     XMemory_read_data(&buf[0], XBYTE_ORDER_LITTLE_ENDIAN,
                       (uint8_t*)&decoded.m_payloadLen,

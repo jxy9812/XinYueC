@@ -157,7 +157,7 @@ static void tm_appendLen(const char* text, size_t len)
             return; /* 超 256KB 上限：丢增量（输出区已够复盘）。 */
         }
     }
-    memcpy(s_tm.buf + s_tm.bufLen, text, len);
+    XMemcpy(s_tm.buf + s_tm.bufLen, text, len);
     s_tm.bufLen += len;
     s_tm.buf[s_tm.bufLen] = '\0';
     /* [节流 2026-10-31] 每条打印都整缓冲 setText → 文本控件全量重排
@@ -235,7 +235,7 @@ static void tm_setTextSanitized(void)
             i += 1;
             continue;
         }
-        memcpy(s_clean + o, p + i, seqLen);
+        XMemcpy(s_clean + o, p + i, seqLen);
         o += seqLen;
         i += seqLen;
     }
@@ -506,7 +506,7 @@ XWidget* demo_page_testmenu_build(XWidget* parent,
 {
     XScrollArea* pageScroll;
 
-    memset(&s_tm, 0, sizeof(s_tm));
+    XMemset(&s_tm, 0, sizeof(s_tm));
     s_tm.status = status;
     s_tm.statusUser = user;
 

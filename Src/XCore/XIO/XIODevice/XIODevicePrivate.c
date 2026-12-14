@@ -152,7 +152,7 @@ static int64_t ringPeekAt(struct XRingBuffer* ring, char* out, int64_t maxlen, i
     if (got > offset) {
         n = got - offset;
         if (n > maxlen) n = maxlen;
-        memcpy(out, tmp + offset, (size_t)n);
+        XMemcpy(out, tmp + offset, (size_t)n);
     }
     XFree_System(tmp);
     return n;
@@ -181,7 +181,7 @@ static int64_t ringSkip(struct XRingBuffer* ring, int64_t maxlen) {
 void XIODevicePrivate_init(XIODevicePrivate* d, struct XIODevice* q)
 {
     if (!d) return;
-    memset(d, 0, sizeof(XIODevicePrivate));
+    XMemset(d, 0, sizeof(XIODevicePrivate));
     d->readBuffers = XVector_Create(struct XRingBuffer*);
     d->writeBuffers = XVector_Create(struct XRingBuffer*);
     d->q_ptr = q;

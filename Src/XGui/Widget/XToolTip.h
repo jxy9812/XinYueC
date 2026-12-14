@@ -11,7 +11,10 @@
  *               标志、位置、关联控件（借用）、已存锚定矩形（值，
  *               tipChanged 判重）；首次 showText 时惰性创建全局顶层
  *               提示控件（XLabel 优先，XLABEL_ON=0 时退化为仅存储不
- *               显示），无窗口环境安全退化。
+ *               显示），无窗口环境安全退化。非 NULL 锚控件上惰性装载
+ *               事件过滤器（独立 XObject，不占锚控件虚槽）：鼠标移出
+ *               已存 rect 或离开锚控件 ⇒ hideTip 式 300ms 淡出收提示
+ *               （qtooltip.cpp:283-332 的 Leave/MouseMove 分支）。
  * @note       模块沿用 XGuiConfig.h 既有控件开关模式：无新开关，直接
  *             在 XWIDGET_ON 下编译。msecShowTime 与 Qt 同口径接入自动
  *             隐藏定时（QTipLabel::restartExpireTimer，qtooltip.cpp:167-176：
@@ -75,14 +78,26 @@ extern "C" {
  *             重启到期计时。注意传入的新 rect 不参与该比较，只在确认
  *             变化/新建提示时落库（setTipRect，qtooltip.cpp:453）。
  * @param      widget 关联控件借用指针；可为 NULL（对标 QToolTip 的
- *             QWidget* w 默认 nullptr）。为 NULL 时 rect 按「未提供」
- *             处理（对标 QTipLabel::setTipRect 的告警忽略分支）。
+ *             QWidget* w 默认 nullptr）。非 NULL 时作为**锚控件**装载
+ *             事件过滤器（对标 QTipLabel 构造期的
+ *             `qApp->installEventFilter`，qtooltip.cpp:160；此处收窄为
+ *             只认锚自己的事件）：鼠标**离开锚控件**（Leave）或**移出
+ *             已存 rect**（MouseMove，仅 rect 非空时判定）都会按
+ *             QTipLabel::hideTip 的 300ms 淡出收提示
+ *             （qtooltip.cpp:296-297 / 329-331）。为 NULL 时 rect 按
+ *             「未提供」处理（对标 QTipLabel::setTipRect 的告警忽略
+ *             分支），且无锚可装过滤器——移出/离开不收提示（残留到
+ *             到期），属已知边界。
  * @param      rect 锚定矩形**借用**指针（全局/屏幕坐标）；可为 NULL。
  *             落库后**只参与 tipChanged 判重**（contains 新兴趣点）与
- *             移出隐藏（QTipLabel::mouseMoveEvent，qtooltip.cpp:329-332），
- *             **不再作落位锚**：Qt 的 placeTip 恒以 pos 落位、全文不读
- *             rect（qtooltip.cpp:346-400），故落位与 rect 的坐标/尺寸无关。
- *             NULL 与零宽零高矩形等价（QRect::isNull 口径，qrect.h:164-165）。
+ *             移出隐藏（QTipLabel::eventFilter 的 MouseMove 分支，
+ *             qtooltip.cpp:329-331；事件局部点经 mapToGlobal 折成全局
+ *             后与已存矩形做 contains），**不再作落位锚**：Qt 的
+ *             placeTip 恒以 pos 落位、全文不读 rect
+ *             （qtooltip.cpp:346-400），故落位与 rect 的坐标/尺寸无关。
+ *             NULL 与零宽零高矩形等价（QRect::isNull 口径，
+ *             qrect.h:164-165），等价时 MouseMove 不触发移出隐藏
+ *             （qtooltip.cpp:330 `!rect.isNull()` 守卫）。
  *             落位收边依据 (x,y) 所在屏的**屏幕几何**（XScreen_geometry，
  *             对标 Qt 的 `screen->geometry()`，qtooltip.cpp:385）——**含
  *             任务栏/面板区域，不被可用几何抬高**：越右缘

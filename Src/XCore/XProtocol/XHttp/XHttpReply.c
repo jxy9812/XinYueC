@@ -223,7 +223,7 @@ static bool xhttp_reply_http2_name_equal(const XByteArray* name, const char* tex
 {
     size_t size = text ? strlen(text) : 0;
     return name && text && xhttp_reply_size(name) == size &&
-           (size == 0 || memcmp(xhttp_reply_data(name), text, size) == 0);
+           (size == 0 || XMemcmp(xhttp_reply_data(name), text, size) == 0);
 }
 
 static bool xhttp_reply_http2_is_pseudo_header(const XByteArray* name)
@@ -321,7 +321,7 @@ static int xhttp_reply_parse_headers(XHttpReply* self)
         }
     }
     if (firstSpace == SIZE_MAX || firstSpace < self->m_parseOffset + 5 ||
-        memcmp(data + self->m_parseOffset, "HTTP/", 5) != 0)
+        XMemcmp(data + self->m_parseOffset, "HTTP/", 5) != 0)
         return -1;
     statusStart = firstSpace + 1;
     if (statusStart + 3 > statusEnd || data[statusStart] < '0' || data[statusStart] > '9' ||
@@ -850,7 +850,7 @@ XUrl* XHttpReply_redirectTarget(const XHttpReply* self)
     text = (char*)XMalloc_System(size + 1);
     if (!text)
         return NULL;
-    memcpy(text, data, size);
+    XMemcpy(text, data, size);
     text[size] = '\0';
     location = XString_create_utf8(text);
     XFree_System(text);

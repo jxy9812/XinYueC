@@ -44,12 +44,14 @@
  *                  条被删、setBar(NULL) 无操作。
  * @note       r1 的三项偏差（value 构造为 0 / setRange 交换 /
  *             setBar 借用）已全部撤销（账本 230/231/232/233），旧 apitest
- *             断言见 testMigrations。项目有意保留：cancel() 直接发射
- *             canceled()（Qt 为 canceled→cancel 内部连接；既有公开契约
- *             与 apitest 锁）。
+ *             断言见 testMigrations。cancel() 自身不发射 canceled()
+ *             （2026-11-23 C1 撤销旧「直接发射」偏差，对齐
+ *             qprogressdialog.cpp:580-587）；open_2 连 canceled() 而非
+ *             finished(int)（见 openConnectsCanceledAndDisconnects）。
  * @author     XinYueC 团队
  */
 #include "xq_align.h"
+#include "XMemory.h"
 
 #include "XGuiConfig.h"
 
@@ -86,6 +88,16 @@ static void pd_canceledSlot(XObject* receiver, XVarList* args)
     ++pd_canceled;
 }
 
+/** @brief open_2 的 receiver 槽探针：记录 canceled 连接实际回调次数。 */
+static int pd_openReceiverCalls = 0;
+
+static void pd_openReceiverSlot(XObject* receiver, XVarList* args)
+{
+    (void)receiver;
+    (void)args;
+    ++pd_openReceiverCalls;
+}
+
 static int pd_barDestroyed = 0;
 
 static void pd_barDestroyedSlot(XObject* receiver, XVarList* args)
@@ -117,7 +129,7 @@ static void pd_labelText(const XProgressDialog* self, char* buf, int cap)
         if (utf8) {
             n = (int)strlen(utf8);
             if (n >= cap) n = cap - 1;
-            memcpy(buf, utf8, (size_t)n);
+            XMemcpy(buf, utf8, (size_t)n);
             buf[n] = '\0';
         }
     }
@@ -456,6 +468,52 @@ XQ_TEST(XProgressDialog, setValueEarlyShowAndModalPump)
         XProgressDialog_setValue(pd, 2);
         XQ_EQ_I64(pd_queuedCanceled, 1);
         XProgressDialog_reset(pd);
+        XClassDelete((XClass*)pd);
+    }
+}
+
+/** @brief open_2 连接 **canceled()**（非 finished(int)），取消后断开。
+ *  Qt 依据 qprogressdialog.cpp:823-834（connect(this, SIGNAL(canceled()),
+ *  receiver, member)）+ :565-571（reset 排队 _q_disconnectOnClose）+ :744-748
+ *  （closeEvent emit canceled）。旧实现连 XDialog_finished_signal ⇒ 取消
+ *  按钮点击不回调 receiver、且连接一直武装，本用例逐条钉死。 */
+XQ_TEST(XProgressDialog, openConnectsCanceledAndDisconnects)
+{
+    /* A 段：取消按钮点击 → canceled → receiver 恰好一次；取消/reset 收口
+     * 后再次点击不再回调（旧实现：点击 0 次，第二次仍挂在连接上）。 */
+    {
+        XProgressDialog* pd = XProgressDialog_create(NULL, 0);
+        XQ_REQUIRE(pd != NULL);
+#if XABSTRACTBUTTON_ON && XPUSHBUTTON_ON
+        XPushButton* btn = XPushButton_create(NULL, 0);
+        XQ_REQUIRE(btn != NULL);
+        XProgressDialog_setCancelButton(pd, btn);
+#endif
+        XProgressDialog_open_2(pd, (XObject*)pd, pd_openReceiverSlot);
+        pd_openReceiverCalls = 0;
+#if XABSTRACTBUTTON_ON && XPUSHBUTTON_ON
+        XAbstractButton_click((XAbstractButton*)btn);
+#else
+        XProgressDialog_canceled_signal(pd);
+#endif
+        XQ_EQ_I64(pd_openReceiverCalls, 1);
+        XQ_CHECK(XProgressDialog_wasCanceled(pd));
+#if XABSTRACTBUTTON_ON && XPUSHBUTTON_ON
+        XAbstractButton_click((XAbstractButton*)btn);
+        XQ_EQ_I64(pd_openReceiverCalls, 1); /* 收口后不再武装 */
+#endif
+        XClassDelete((XClass*)pd);
+    }
+
+    /* B 段：finished(int) 通路**不**触发 receiver——旧 open_2 连的正是
+     * 它，若回潮则本断言红。XDialog_done 经 done() 发射 finished。 */
+    {
+        XProgressDialog* pd = XProgressDialog_create(NULL, 0);
+        XQ_REQUIRE(pd != NULL);
+        XProgressDialog_open_2(pd, (XObject*)pd, pd_openReceiverSlot);
+        pd_openReceiverCalls = 0;
+        XDialog_done((XDialog*)pd, 1); /* finished(int)，非 canceled */
+        XQ_EQ_I64(pd_openReceiverCalls, 0);
         XClassDelete((XClass*)pd);
     }
 }

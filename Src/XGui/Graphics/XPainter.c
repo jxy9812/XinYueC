@@ -7142,7 +7142,7 @@ static bool painterGlyphContoursAlphaCoverage(
 static uint32_t painterGradientColorAt(const XPainterGradient* g, float t);
 
 /* 渐变路径 GPU 快速路径：覆盖图光栅化 + 256 级 LUT → drawGradientAlpha
-   （方向 B fillPath 原生化核心，设计详见 docs/xgui/gradient-fillpath-native-design.md）。
+   （方向 B fillPath 原生化核心，设计详见 docs/xgui/architecture/架构与设计合订本.md#chapter-7）。
    [2026-10-18 裁剪守卫] 本函数引用 m_gpuActive/m_gpuBackend（结构体成员
    随 XPLATFORMINTEGRATION_ON && XGPU_ON 消失，XPainter.h:589-592），定义
    必须同守卫——桌面 GPU 构建（两开关恒 1）代码逐位不变；唯一调用点在
@@ -15050,7 +15050,7 @@ static bool painterDrawOutlineGlyphSoftwareAA(XPainter* painter, int x,
     {
         XFontFaceInfo realBoldInfo;
         const XFontFace* boldFace = XFont_face(&painter->m_state.m_font);
-        memset(&realBoldInfo, 0, sizeof(realBoldInfo));
+        XMemset(&realBoldInfo, 0, sizeof(realBoldInfo));
         if (synthBoldTier > 0 && boldFace &&
             XFontFace_info_base(boldFace, &painter->m_state.m_font,
                                 &realBoldInfo) &&
@@ -16430,10 +16430,276 @@ static bool painterGpuDrawText(XPainter* self, int x, int baselineY,
 }
 #endif /* XPLATFORMINTEGRATION_ON && XGPU_ON */
 
+/* ---------- capitalization 同源变换（FONT-CAP 2026-12-10） ---------- */
+/* [Qt 取证] 本机源码 /home/xinyue/Qt-src/6.8.3/Src/qtbase/src/gui/text/，
+ * 行号为现场实际读到的原文：
+ *  - qtextengine.cpp:45-52 Itemizer::generate(start,length,caps)：按 caps
+ *    分派——SmallCaps→generateScriptItemsSmallCaps、Capitalize→
+ *    generateScriptItemsCapitalize、其余非 MixedCase→
+ *    generateScriptItemsAndChangeCase(Lowercase|Uppercase)、MixedCase→
+ *    普通切分（零大小写变化）。原文关键句：`if (caps == QFont::SmallCaps)
+ *    generateScriptItemsSmallCaps(...) else if (caps == QFont::Capitalize)
+ *    generateScriptItemsCapitalize(...) else if (caps != QFont::MixedCase)
+ *    generateScriptItemsAndChangeCase(...)`。
+ *  - qtextengine.cpp:1369-1390 整形阶段对带大小写旗标的 item 逐码点做
+ *    **简单**大小写映射：`si.analysis.flags == QScriptAnalysis::Lowercase ?
+ *    QChar::toLower(ucs4) : QChar::toUpper(ucs4)`（代理对成对处理）。
+ *  - qfont.cpp:260-269 QFontPrivate::alterCharForCapitalization：
+ *    `case QFont::AllUppercase: case QFont::SmallCaps: c = c.toUpper();
+ *    break; case QFont::AllLowercase: c = c.toLower(); break;`。
+ *  - qfont.cpp:271-284 smallCapsFontPrivate()：SmallCaps 的字形缩小在
+ *    **渲染层**——同字体 `font.setPointSizeF(pointSize * .7)`（像素口径
+ *    `(pixelSize * 7 + 5) / 10`）；qtextengine.cpp:2378-2380 整形时对
+ *    SmallCaps item 取该小号引擎。
+ *  - qtextengine.cpp:140-164 generateScriptItemsSmallCaps：**只做切分 +
+ *    打标记**，原文关键句：`// split text into parts that are already
+ *    uppercase and parts that are lowercase, and mark the latter to be
+ *    uppercased later.`——小写段打 QScriptAnalysis::SmallCaps，大写段原样。
+ *  - qtextengine.cpp:82-116 generateScriptItemsCapitalize：按
+ *    QTextBoundaryFinder::Word 词边界（qtextboundaryfinder.cpp:18 →
+ *    QUnicodeTools::WordBreaks，UAX #29）给**每个词首** item 打 Uppercase
+ *    旗标，其余字符旗标不变 ⇒ Qt 的 Capitalize = 每词首字母大写、其余
+ *    **保持原样**（不强制小写）。任务书「首字母大写其余小写」系转抄短语，
+ *    以现场读到的原文为准。
+ *  - qfontmetrics.cpp:381/437：度量侧（xHeight/leftBearing）同样按
+ *    capitalization 取小号字体/改字符 ⇒ **度量与绘制必须同源**，本助手
+ *    被 XPainter_drawText / XPainter_textWidth / XPainter_textWidthRange
+ *    三入口共用（GPU 快速路径 painterGpuDrawText 在 impl 内部拿到的已是
+ *    变换后文本，天然一致）。
+ *
+ * [落地口径]
+ *  - 映射范围：ASCII + Latin-1（含 ÿ(U+00FF)↔Ÿ(U+0178)）；表外码点
+ *    （Cyrillic/Greek/CJK 等）**原样通过**，在此登记为有界差异——Qt 用
+ *    全 Unicode 简单映射表（QChar::toUpper/toLower），X 无该表。
+ *  - SmallCaps：按「小写字母→大写形态」处理（对齐 generateScriptItems-
+ *    SmallCaps 的语义方向）；**字形缩到 0.7 倍这一步 X 不做**（X 的度量/
+ *    字形链无「同字体小号字形」通道）⇒ SmallCaps 宽度/字形与 Qt 有
+ *    **有界差异**，登记于此，不硬造小号字形。
+ *  - Capitalize 词首近似 = 本码点是有大小写映射的字母 且 (串首 ∨ 上一
+ *    码点不是字母/数字)——对齐 UAX #29 WB9/WB10（字母×数字、数字×字母
+ *    不断词）；「'」等 MidLetter 连字（如 don't 的 't'）会误判词首，
+ *    登记为有界差异（Qt 有完整 UAX #29 词边界表，X 无）。
+ *  - 等长不变量：映射表内每对映射的 UTF-8 字节长相等（ASCII 1→1、
+ *    Latin-1 字母 2→2、ÿ↔Ÿ 2→2），无效序列原字节照抄（解码器口径：
+ *    返回 0xFFFD 但只前进 1 字节，不重编 3 字节替换符）⇒ 变换前后
+ *    **字节结构与码点边界完全一致**，XPainter_textWidthRange 的字节
+ *    区间语义因此可原样沿用（防御核对见其包装层）。
+ *  - 双重应用幂等：GPU 软件局部提交（painterGpuDrawTextCommand）与
+ *    XPicture 回放会对同一文本再过一遍本入口，四种模式均幂等
+ *    （大写/小写/小型大写已达标字符映射为自身；Capitalize 词首已大写
+ *    字符再映射仍为自身）。 */
+
+/** @brief 简单大写映射（ASCII + Latin-1 子集；表外原样）。 */
+static uint32_t painterCapToUpper(uint32_t cp)
+{
+    if (cp >= 0x61u && cp <= 0x7Au) return cp - 0x20u;       /* a-z */
+    if (cp >= 0x00E0u && cp <= 0x00FEu && cp != 0x00F7u)     /* à-þ 除 ÷ */
+        return cp - 0x20u;
+    if (cp == 0x00FFu) return 0x0178u;                       /* ÿ → Ÿ */
+    return cp;
+}
+
+/** @brief 简单小写映射（ASCII + Latin-1 子集；表外原样）。 */
+static uint32_t painterCapToLower(uint32_t cp)
+{
+    if (cp >= 0x41u && cp <= 0x5Au) return cp + 0x20u;       /* A-Z */
+    if (cp >= 0x00C0u && cp <= 0x00DEu && cp != 0x00D7u)     /* À-Þ 除 × */
+        return cp + 0x20u;
+    if (cp == 0x0178u) return 0x00FFu;                       /* Ÿ → ÿ */
+    return cp;
+}
+
+/** @brief 判断码点是否为「有大小写映射的字母」（Capitalize 词首判定用）。 */
+static bool painterCapIsCasedLetter(uint32_t cp)
+{
+    return (cp >= 0x41u && cp <= 0x5Au) || (cp >= 0x61u && cp <= 0x7Au) ||
+           (cp >= 0x00C0u && cp <= 0x00FFu &&
+            cp != 0x00D7u && cp != 0x00F7u);
+}
+
+/** @brief 判断码点是否与字母连词（UAX #29 WB9/WB10：字母×数字不断词）。 */
+static bool painterCapIsWordJoiner(uint32_t cp)
+{
+    return painterCapIsCasedLetter(cp) || (cp >= 0x30u && cp <= 0x39u);
+}
+
+/** @brief 码点的 UTF-8 编码字节长（映射对全部落在 1/2 字节档）。 */
+static int painterCapUtf8EncodedLen(uint32_t cp)
+{
+    if (cp < 0x80u) return 1;
+    if (cp < 0x800u) return 2;
+    if (cp < 0x10000u) return 3;
+    return 4;
+}
+
+/** @brief 码点的 UTF-8 编码（完整四档；本模块映射实际只产 1/2 字节档）。 */
+static int painterCapUtf8Encode(uint32_t cp, char* out)
+{
+    if (cp < 0x80u)
+    {
+        out[0] = (char)cp;
+        return 1;
+    }
+    if (cp < 0x800u)
+    {
+        out[0] = (char)(0xC0u | (cp >> 6));
+        out[1] = (char)(0x80u | (cp & 0x3Fu));
+        return 2;
+    }
+    if (cp < 0x10000u)
+    {
+        out[0] = (char)(0xE0u | (cp >> 12));
+        out[1] = (char)(0x80u | ((cp >> 6) & 0x3Fu));
+        out[2] = (char)(0x80u | (cp & 0x3Fu));
+        return 3;
+    }
+    out[0] = (char)(0xF0u | (cp >> 18));
+    out[1] = (char)(0x80u | ((cp >> 12) & 0x3Fu));
+    out[2] = (char)(0x80u | ((cp >> 6) & 0x3Fu));
+    out[3] = (char)(0x80u | (cp & 0x3Fu));
+    return 4;
+}
+
+/** @brief 按大小写模式映射单码点（词边界在**原文**上判定——Qt 同款：
+ *         itemize 先于大小写，generateScriptItemsCapitalize 分析的是
+ *         原串 m_string，见 qtextengine.cpp:82-116）。 */
+static uint32_t painterCapMapCodepoint(int cap, uint32_t cp,
+                                       bool atStringStart, uint32_t prevCp)
+{
+    switch (cap)
+    {
+    case XFont_AllUppercase:
+    case XFont_SmallCaps:
+        /* qfont.cpp:260-269 原文：AllUppercase 与 SmallCases 同走
+           c.toUpper()（SmallCaps 的缩小在渲染层，X 不做，见块注）。 */
+        return painterCapToUpper(cp);
+    case XFont_AllLowercase:
+        return painterCapToLower(cp);
+    case XFont_Capitalize:
+        if (!painterCapIsCasedLetter(cp)) return cp;
+        if (atStringStart) return painterCapToUpper(cp);
+        if (painterCapIsWordJoiner(prevCp)) return cp;
+        return painterCapToUpper(cp);
+    default:
+        return cp; /* MixedCase 与野值：零变化。 */
+    }
+}
+
+/** @brief capitalization 同源变换助手——绘制与度量共用的唯一入口。
+ *  @param font     字体属性对象（读 XFont_capitalization；可 NULL）。
+ *  @param utf8     输入 UTF-8 文本（NUL 结尾；可 NULL）。
+ *  @param stackBuf 调用方栈缓冲（建议 256 字节）。
+ *  @param stackCap 栈缓冲容量（字节）。
+ *  @param heapBuf  出参：文本超长时指向 XMalloc_System 分配的堆缓冲，
+ *                  调用方用完 XFree_System 释放；可 NULL（此时超长文本
+ *                  放弃变换按原文返回，不丢不崩）。
+ *  @param outLen   出参：变换后字节长（不含 NUL；可 NULL）。
+ *  @return 变换后文本指针（NUL 结尾）。MixedCase/野值/表外零变化文本/
+ *          分配失败时**原样返回 utf8**——零拷贝、零行为变化（回归护栏）。
+ *  @note 循环内零分配：超长文本只在整个变换开始前做一次堆分配。 */
+static const char* painterApplyCapitalization(const XFont* font,
+                                              const char* utf8,
+                                              char* stackBuf,
+                                              size_t stackCap,
+                                              char** heapBuf,
+                                              size_t* outLen)
+{
+    int cap;
+    const char* p;
+    char* buf;
+    size_t need;
+    uint32_t prevCp;
+    bool atStart;
+    bool changed;
+    if (heapBuf) *heapBuf = NULL;
+    if (outLen) *outLen = 0u;
+    if (!font || !utf8 || !stackBuf || stackCap == 0u) return utf8;
+    cap = XFont_capitalization(font);
+    if (cap != XFont_AllUppercase && cap != XFont_AllLowercase &&
+        cap != XFont_SmallCaps && cap != XFont_Capitalize)
+        return utf8; /* MixedCase 缺省与野值：Qt 口径零大小写变化。 */
+    /* 第一遍：累计变换后字节长并探测是否有实际变化。 */
+    need = 0u;
+    changed = false;
+    atStart = true;
+    prevCp = 0u;
+    p = utf8;
+    while (*p != '\0')
+    {
+        const char* cpStart = p;
+        uint32_t cp = painter8x16DecodeNext(&p);
+        uint32_t mapped = painterCapMapCodepoint(cap, cp, atStart, prevCp);
+        if (mapped != cp)
+        {
+            need += (size_t)painterCapUtf8EncodedLen(mapped);
+            changed = true;
+        }
+        else
+        {
+            need += (size_t)(p - cpStart); /* 原字节照抄（含无效序列）。 */
+        }
+        prevCp = cp;
+        atStart = false;
+    }
+    if (!changed) return utf8; /* 数字/符号/已达标文本：零拷贝。 */
+    buf = (need + 1u <= stackCap) ? stackBuf
+                                  : (char*)XMalloc_System(need + 1u);
+    if (!buf) return utf8; /* 分配失败：按未变换处理，两侧仍同源。 */
+    /* 第二遍：落变换结果（内层循环零分配）。 */
+    {
+        char* w = buf;
+        p = utf8;
+        atStart = true;
+        prevCp = 0u;
+        while (*p != '\0')
+        {
+            const char* cpStart = p;
+            uint32_t cp = painter8x16DecodeNext(&p);
+            uint32_t mapped =
+                painterCapMapCodepoint(cap, cp, atStart, prevCp);
+            if (mapped != cp)
+            {
+                w += painterCapUtf8Encode(mapped, w);
+            }
+            else
+            {
+                size_t raw = (size_t)(p - cpStart);
+                XMemcpy(w, cpStart, raw);
+                w += raw;
+            }
+            prevCp = cp;
+            atStart = false;
+        }
+        *w = '\0';
+    }
+    if (buf != stackBuf)
+    {
+        if (heapBuf)
+        {
+            *heapBuf = buf;
+        }
+        else
+        {
+            XFree_System(buf);
+            return utf8; /* 调用方不收堆：放弃变换，不交悬空指针。 */
+        }
+    }
+    if (outLen) *outLen = need;
+    return buf;
+}
+
 /* ---------- 公开文本 API（字体由 XFont 选择，无字库专用命名） ---------- */
 
-bool XPainter_drawText(XPainter* self, int x, int baselineY,
-                       const char* utf8, uint32_t color)
+/* capitalization 在此入口消费（FONT-CAP）：先过同源变换助手再进原实现
+   ——GPU 快速路径 / XPicture 录制 / 软件光栅循环拿到的都是变换后文本。 */
+static bool painterDrawTextImpl(XPainter* self, int x, int baselineY,
+                                const char* utf8, uint32_t color);
+static int painterTextWidthImpl(const XFont* font, const char* utf8);
+static int painterTextWidthRangeImpl(const XFont* font, const char* utf8,
+                                     int startByte, int endByte);
+
+static bool painterDrawTextImpl(XPainter* self, int x, int baselineY,
+                                const char* utf8, uint32_t color)
 {
 #if XPLATFORMINTEGRATION_ON && XGPU_ON
     if (self && self->m_gpuActive)
@@ -16584,7 +16850,44 @@ bool XPainter_drawText(XPainter* self, int x, int baselineY,
     return true;
 }
 
+bool XPainter_drawText(XPainter* self, int x, int baselineY,
+                       const char* utf8, uint32_t color)
+{
+    char capBuf[256];
+    char* capHeap = NULL;
+    const char* text;
+    bool ok;
+    /* [FONT-CAP] 同源变换（见 painterApplyCapitalization 块注）：GPU 快速
+       路径与 XPicture 录制收到的都是变换后文本；栈上 256 字节、超长一次性
+       堆分配，函数退出即释放（GPU 软件局部提交 drawCommand 同步重入，
+       文本仅重入期间借用，退出后无引用；XPicture_recordDrawText 已把
+       文本拷进指令载荷，XPicture.c:1010 XMemcpy(payload+..., utf8, ...)）。 */
+    text = painterApplyCapitalization(self ? &self->m_state.m_font : NULL,
+                                      utf8, capBuf, sizeof(capBuf),
+                                      &capHeap, NULL);
+    ok = painterDrawTextImpl(self, x, baselineY, text, color);
+    if (capHeap) XFree_System(capHeap);
+    return ok;
+}
+
 int XPainter_textWidth(const XFont* font, const char* utf8)
+{
+    char capBuf[256];
+    char* capHeap = NULL;
+    const char* text;
+    int width;
+    /* [FONT-CAP] 与绘制同源：AllUppercase 下 'a'..'z' 的度量走 'A'..'Z'
+       字形（Qt 度量侧同款消费，qfontmetrics.cpp:437 leftBearing 用
+       alterCharForCapitalization 改字符后取步进）。 */
+    text = painterApplyCapitalization(font, utf8, capBuf, sizeof(capBuf),
+                                      &capHeap, NULL);
+    width = painterTextWidthImpl(font, text);
+    if (capHeap) XFree_System(capHeap);
+    return width;
+}
+
+/** @brief textWidth 原实现（capitalization 同源变换之后调用的度量主体）。 */
+static int painterTextWidthImpl(const XFont* font, const char* utf8)
 {
     PainterBitmapFontTable table = painterBitmapFont(font);
     const char* p;
@@ -16785,6 +17088,32 @@ int XPainter_drawGlyph(XPainter* self, int x, int baselineY,
 
 int XPainter_textWidthRange(const XFont* font, const char* utf8,
                             int startByte, int endByte)
+{
+    char capBuf[256];
+    char* capHeap = NULL;
+    size_t capLen = 0u;
+    const char* text;
+    int width;
+    /* [FONT-CAP] 与绘制同源：先变换再度量。字节区间语义依赖映射表的
+       等长不变量（见 painterApplyCapitalization 块注）——变换前后码点
+       边界一致，startByte/endByte 可原样沿用；防御式核对总长（当前
+       映射表不可能不等长，理论不可达），不一致时退回原文测量——宁可
+       不变换也不错位输出（宽度/绘制两侧同源回落）。 */
+    text = painterApplyCapitalization(font, utf8, capBuf, sizeof(capBuf),
+                                      &capHeap, &capLen);
+    if (text != utf8 && capLen != XStrlen(utf8))
+    {
+        if (capHeap) XFree_System(capHeap);
+        text = utf8;
+    }
+    width = painterTextWidthRangeImpl(font, text, startByte, endByte);
+    if (capHeap) XFree_System(capHeap);
+    return width;
+}
+
+/** @brief textWidthRange 原实现（capitalization 同源变换之后的区间度量主体）。 */
+static int painterTextWidthRangeImpl(const XFont* font, const char* utf8,
+                                     int startByte, int endByte)
 {
     PainterBitmapFontTable table = painterBitmapFont(font);
     const char* p;

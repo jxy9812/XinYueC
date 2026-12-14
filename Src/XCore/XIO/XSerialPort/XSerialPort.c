@@ -198,7 +198,7 @@ static int64_t VXSerialPort_bytesAvailable(const XIODevice* io)
     XVariant value;
     int64_t result = 0;
     if (!port || port->base.m_fd == XFD_INVALID) return 0;
-    memset(&value, 0, sizeof(value));
+    XMemset(&value, 0, sizeof(value));
     XVariant_init(&value, NULL, 0, XVariantType_NULL);
     if (XDevice_getProperty(port->base.m_fd, XDeviceSerialPortProperty_BytesAvailable, &value))
         result = XVariant_toInt64(&value);
@@ -212,7 +212,7 @@ static int64_t VXSerialPort_bytesToWrite(const XIODevice* io)
     XVariant value;
     int64_t result = 0;
     if (!port || port->base.m_fd == XFD_INVALID) return 0;
-    memset(&value, 0, sizeof(value));
+    XMemset(&value, 0, sizeof(value));
     XVariant_init(&value, NULL, 0, XVariantType_NULL);
     if (XDevice_getProperty(port->base.m_fd, XDeviceSerialPortProperty_BytesToWrite, &value))
         result = XVariant_toInt64(&value);
@@ -372,7 +372,7 @@ void XSerialPort_init(XSerialPort* port)
 {
     if (!port) return;
     XIODevice_init(&port->base);
-    memset((char*)port + sizeof(XIODevice), 0, sizeof(*port) - sizeof(XIODevice));
+    XMemset((char*)port + sizeof(XIODevice), 0, sizeof(*port) - sizeof(XIODevice));
     XClassSetVtable(port, XSerialPort);
     port->baudRate = XSerialPort_Baud9600;
     port->dataBits = XSerialPort_Data8;
@@ -402,7 +402,7 @@ void XSerialPort_setPortName(XSerialPort* port, const char* name)
     length = strlen(name);
     XFree_System(port->portName);
     port->portName = (char*)XMalloc_System(length + 1);
-    if (port->portName) memcpy(port->portName, name, length + 1);
+    if (port->portName) XMemcpy(port->portName, name, length + 1);
 }
 
 const char* XSerialPort_portName(const XSerialPort* port)
@@ -414,7 +414,7 @@ static bool setIntProperty(XSerialPort* port, uint32_t property, int value)
 {
     XVariant variant;
     bool ok;
-    memset(&variant, 0, sizeof(variant));
+    XMemset(&variant, 0, sizeof(variant));
     XVariant_init(&variant, NULL, 0, XVariantType_NULL);
     XVariant_setValue_int(&variant, value);
     ok = port->isOpen ? XDevice_setProperty(port->base.m_fd, (XDeviceProperty)property, &variant) : true;
@@ -426,7 +426,7 @@ static bool setInt64Property(XSerialPort* port, uint32_t property, int64_t value
 {
     XVariant variant;
     bool ok;
-    memset(&variant, 0, sizeof(variant));
+    XMemset(&variant, 0, sizeof(variant));
     XVariant_init(&variant, NULL, 0, XVariantType_NULL);
     XVariant_setValue_int64(&variant, value);
     ok = port->isOpen ? XDevice_setProperty(port->base.m_fd, (XDeviceProperty)property, &variant) : true;
@@ -438,7 +438,7 @@ static bool setBoolProperty(XSerialPort* port, uint32_t property, bool value)
 {
     XVariant variant;
     bool ok;
-    memset(&variant, 0, sizeof(variant));
+    XMemset(&variant, 0, sizeof(variant));
     XVariant_init(&variant, NULL, 0, XVariantType_NULL);
     XVariant_setValue_bool(&variant, value);
     ok = port->isOpen ? XDevice_setProperty(port->base.m_fd, (XDeviceProperty)property, &variant) : true;
@@ -543,7 +543,7 @@ XHandle XSerialPort_handle(const XSerialPort* port)
     void* handle = NULL;
     void** handleRef;
     if (!port || !port->isOpen) return (XHandle)-1;
-    memset(&value, 0, sizeof(value));
+    XMemset(&value, 0, sizeof(value));
     XVariant_init(&value, NULL, 0, XVariantType_NULL);
     if (XDevice_getProperty(port->base.m_fd, XDeviceProperty_NativeHandle, &value)) {
         handleRef = (void**)XVariant_toRef(&value, XVariantType_Ptr);
@@ -588,7 +588,7 @@ XSerialPort_PinoutSignal XSerialPort_pinoutSignals(const XSerialPort* port)
     XVariant value;
     int result = XSerialPort_NoSignal;
     if (!port || !port->isOpen) return XSerialPort_NoSignal;
-    memset(&value, 0, sizeof(value));
+    XMemset(&value, 0, sizeof(value));
     XVariant_init(&value, NULL, 0, XVariantType_NULL);
     if (XDevice_getProperty(port->base.m_fd, XDeviceSerialPortProperty_PinoutSignals, &value))
         result = XVariant_toInt(&value);

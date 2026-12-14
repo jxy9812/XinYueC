@@ -21,10 +21,11 @@
  *             - 链接交互（LinksAccessibleByMouse）：悬停发 linkHovered、
  *               按下再释放于链接上发 linkActivated；openExternalLinks
  *               为 true 时链接激活交平台服务外开
- *               （XPlatformServices_openUrlOnce），外开被受理则**不再发
- *               linkActivated**（对标 Qt qwidgettextcontrol.cpp:2957-2962），
- *               **打开失败（内嵌/无桌面后端恒 false）仍兜底发
- *               linkActivated**，不静默丢信号；
+ *               （XPlatformServices_openUrlOnce）并**不再发 linkActivated**
+ *               （对标 Qt qwidgettextcontrol.cpp:2956-2962：openUrl 的返回
+ *               值被忽略，外开失败同样不发信号）；无平台集成
+ *               （XPLATFORMINTEGRATION_ON == 0，⇔ Qt 的
+ *               QT_NO_DESKTOPSERVICES）时恒发 linkActivated；
  *             - 伙伴助记符（对齐 Qt QLabel::setBuddy 的 '&' 语义）：设置
  *               伙伴控件后，显示文本中的单个 '&' 作为助记符标记从显示
  *               文本移除（"&&" 折叠为一个字面 '&'），其后的字符绘制
@@ -600,11 +601,11 @@ bool XLabel_openExternalLinks(const XLabel* self);
 /**
  * @brief      设置外链打开标志（对标 QLabel::setOpenExternalLinks）。
  * @details    标志同步下发内持 XTextControl（数值一一对应）：true 时链接
- *             激活交平台服务外开（XPlatformServices_openUrlOnce），外开
- *             被受理则**不再发 linkActivated**（对标 Qt
- *             qwidgettextcontrol.cpp:2957-2962）；**打开失败（内嵌/无桌面
- *             后端恒 false）仍兜底发射 linkActivated**，由应用决定后续
- *             （P0-12）；false 时直接发 linkActivated。
+ *             激活交平台服务外开（XPlatformServices_openUrlOnce）并**不再发
+ *             linkActivated**——Qt 忽略 openUrl 的返回值，外开失败也不发
+ *             （qwidgettextcontrol.cpp:2956-2962）；无平台集成
+ *             （XPLATFORMINTEGRATION_ON == 0，⇔ QT_NO_DESKTOPSERVICES）时
+ *             整段外开被裁掉、恒发 linkActivated。false 时直接发 linkActivated。
  */
 void XLabel_setOpenExternalLinks(XLabel* self, bool open);
 
@@ -632,15 +633,22 @@ void XLabel_setTextInteractionFlags(XLabel* self,
 /**
  * @brief      设置文本选择范围（对标 QLabel::setSelection）。
  * @details    参数为显示文本（剥离富文本标记后的可见文本）的 UTF-16
- *             代码单元偏移：start 为起点、length 为长度；start 与
- *             length 任一为 -1 时清除选择。选择状态由内持 XTextControl
- *             光标（anchor/position 对）承载，本函数换算为文档绝对
- *             UTF-8 字节偏移后写入控制器并钳位。选择仅影响绘制
- *             （Highlight / HighlightedText 着色）；鼠标拖选、双击选词
+ *             代码单元偏移：start 为起点、length 为长度。语义照 Qt
+ *             QLabel::setSelection（qlabel.cpp:700-710）的两次
+ *             QTextCursor::setPosition：每次调用各自判越界
+ *             （qtextcursor.cpp:1121-1144，合法位置 [0, 文本长度]）——
+ *             start 越界 ⇒ 光标不动的无操作；start 合法而 start+length
+ *             越界 ⇒ 光标停在 start、无选区；两次都越界 ⇒ 整体无操作
+ *             （既有选区保留）。**负参数不是「清除选择」**：旧文档所说
+ *             "start/length 任一为 -1 清除选择" 与 Qt 原文相反，已订正。
+ *             选择状态由内持 XTextControl 光标（anchor/position 对）承载，
+ *             本函数换算为文档绝对 UTF-8 字节偏移后写入控制器。选择仅影响
+ *             绘制（Highlight / HighlightedText 着色）；鼠标拖选、双击选词
  *             与键盘选择均更新同一控制器光标状态，可继续通过
  *             selectedText() 读取。
  * @param      start  起点（UTF-16 码元，从 0 开始）。
- * @param      length 长度（UTF-16 码元）。
+ * @param      length 长度（UTF-16 码元；负值按 Qt 的 KeepAnchor
+ *             越界规则处理，可形成反向选区）。
  */
 void XLabel_setSelection(XLabel* self, int start, int length);
 /** @brief 查询是否已有选择（对标 QLabel::hasSelectedText；读控制器光标）。 */

@@ -244,9 +244,9 @@ static XLockFreeListNode* createNode(XLockFreeList* this_list, void* pvData,
         else if (XContainerDataCopyMethod(this_list) != NULL)
             XContainerDataCopyMethod(this_list)(&newNode->data, pvData);
         else
-            memcpy(&newNode->data, pvData, XContainerTypeSize(this_list));
+            XMemcpy(&newNode->data, pvData, XContainerTypeSize(this_list));
     } else {
-        memset(&newNode->data, 0, XContainerTypeSize(this_list));
+        XMemset(&newNode->data, 0, XContainerTypeSize(this_list));
     }
     return newNode;
 }
@@ -453,11 +453,11 @@ static bool _lfl_pop_front_impl(XLockFreeList* this_list, void* pvOutData,
             if (useMoveSemantics) {
                 XCDataMoveMethod mm = XContainerDataMoveMethod(this_list);
                 if (mm != NULL) mm(pvOutData, &first->data);
-                else memcpy(pvOutData, &first->data, XContainerTypeSize(this_list));
+                else XMemcpy(pvOutData, &first->data, XContainerTypeSize(this_list));
             } else {
                 XCDataMoveMethod cm = XContainerDataCopyMethod(this_list);
                 if (cm != NULL) cm(pvOutData, &first->data);
-                else memcpy(pvOutData, &first->data, XContainerTypeSize(this_list));
+                else XMemcpy(pvOutData, &first->data, XContainerTypeSize(this_list));
             }
         }
 
@@ -483,7 +483,7 @@ static bool _lfl_pop_front_impl(XLockFreeList* this_list, void* pvOutData,
                 XContainerDataDeinitMethod(this_list) != NULL) {
                 XContainerDataDeinitMethod(this_list)(&first->data);
                 /* first 的 data 已经被析构；memset 为 0 避免后续读到脏数据。 */
-                memset(&first->data, 0, XContainerTypeSize(this_list));
+                XMemset(&first->data, 0, XContainerTypeSize(this_list));
             }
             return true;
         }

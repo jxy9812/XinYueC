@@ -18,6 +18,7 @@
  *             做不到（不能只让一台模块的某半区失效）。
  */
 #include "HsfServerIoValve.h"
+#include "XMemory.h"
 
 #include "XCoreApplication.h"
 #include "XThread.h"
@@ -69,7 +70,7 @@ static void fxInit(ValveFx* fx, bool enabled)
     HsfServerIoValveCfg cfg[HSF_VALVE_COUNT];
     int i;
 
-    memset(fx, 0, sizeof(*fx));
+    XMemset(fx, 0, sizeof(*fx));
     for (i = 0; i < HSF_VALVE_COUNT; ++i) {
         cfg[i].m_name = NULL;          /* 用缺省名。 */
         cfg[i].m_do = (i < 6) ? kDo[i] : -1;

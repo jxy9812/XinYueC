@@ -184,7 +184,7 @@ void XThread_setPriority(XThread* thread, XThread_Priority priority)
 
     int policy;
     struct sched_param param;
-    memset(&param, 0, sizeof(param));
+    XMemset(&param, 0, sizeof(param));
     pthread_t pthread = (pthread_t)thread->m_handle;
 
     if (pthread_getschedparam(pthread, &policy, &param) != 0) return;

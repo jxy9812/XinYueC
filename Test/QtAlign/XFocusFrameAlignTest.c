@@ -305,4 +305,62 @@ XQ_TEST(XFocusFrame, followsTargetEvents)
     XClassDelete((XClass*)host); /* target 与 frame（已挂到 host）随之释放。 */
 }
 
+/** @brief 隐藏目标 setWidget（框体与父矩形相交）⇒ 框体显示；目标随后
+ *         hide 事件仍收框（既有路径不回退）。
+ * @details QFocusFramePrivate::update（qfocusframe.cpp:31-45）的显隐判据
+ *          只有 `q->parentWidget()->rect().intersects(q->geometry())`，
+ *          **无目标 isHidden 项** ⇒ 对已隐藏目标 setWidget，框体在相交
+ *          分支里同样 `q->show()`（qfocusframe.cpp:41）；而目标本就隐藏、
+ *          之后不会再派发 Hide，隐藏期的收框通道只有 eventFilter 的
+ *          Hide/StyleChange 分支（qfocusframe.cpp:252-255）。 */
+XQ_TEST(XFocusFrame, hiddenTargetSetWidgetShowsFrame)
+{
+    XWidget* host = XWidget_create(NULL, 0);
+    XWidget* target = NULL;
+    XFocusFrame* frame = NULL;
+    XQ_REQUIRE(host != NULL);
+    XWidget_resize(host, 300, 200);
+    target = XWidget_create(host, 0);
+    frame = XFocusFrame_create(NULL, 0);
+    XQ_REQUIRE(target != NULL && frame != NULL);
+
+    /* 目标先隐藏（几何仍落在父控件矩形内）再 setWidget：宿主未显示，
+     * 这次 hide 不派发 HIDE 事件（隐藏父链下的显隐不产生事件，Qt 同
+     * 口径，见 followsTargetEvents 注）。 */
+    XWidget_setGeometry(target, 10, 20, 100, 30);
+    XWidget_hide(target);
+    XQ_CHECK(XWidget_isHidden(target));
+    XFocusFrame_setWidget(frame, target);
+    XQ_CHECK(XFocusFrame_widget(frame) == target);
+
+    /* 锁 A（杀旧行为）：update 只判父矩形相交 ⇒ 隐藏目标 setWidget 框体
+     * 显示。旧实现多判「!isHidden(目标)」⇒ 框体被隐藏，本断言红。 */
+    XQ_CHECK_MSG(!XWidget_isHidden((XWidget*)frame),
+                 "隐藏目标 setWidget（几何相交）后框体须显示（Qt update "
+                 "判据无目标 isHidden 项，qfocusframe.cpp:36-44）");
+    /* 几何照常贴合（updateSize 与目标显隐无关）：目标 (10,20,100,30)
+     * 外扩 2 => (8,18,104,34)。 */
+    XQ_EQ_I64(XWidget_x((XWidget*)frame), 8);
+    XQ_EQ_I64(XWidget_y((XWidget*)frame), 18);
+
+    /* 锁 B（既有路径不回退）：目标可见后 hide -> HIDE 事件 -> 框体
+     * 收框（qfocusframe.cpp:252-255）；目标重新 show -> update + show，
+     * 框体随目标重新显示（qfocusframe.cpp:265-268）。 */
+    XWidget_show(host);
+    /* Qt 6.8.3 offscreen 实测：hide() 过的子控件在父控件 show 后**仍隐藏**
+     * （WA_WState_Hidden 已随 hide() 置位，QWidgetPrivate::showChildren
+     * 跳过它，target.isVisible()==0），须显式 show() 才进可见态——本框架
+     * XWidget_propagateVisibility 的 WState_Hidden 跳过分支同口径。 */
+    XWidget_show(target);
+    XQ_CHECK(XWidget_isVisible(target));
+    XWidget_hide(target);
+    XQ_CHECK_MSG(XWidget_isHidden((XWidget*)frame),
+                 "可见目标 hide 后框体须收框（eventFilter Hide 分支，"
+                 "qfocusframe.cpp:252-255）");
+    XWidget_show(target);
+    XQ_CHECK(!XWidget_isHidden((XWidget*)frame));
+
+    XClassDelete((XClass*)host);
+}
+
 #endif /* XGUI_ON && XWIDGET_ON && XFOCUSFRAME_ON */

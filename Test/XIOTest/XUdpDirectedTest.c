@@ -139,7 +139,7 @@ static void test_udp_write_to_address(void)
         pump_until(g_recvCount > 0, 200);
         UDP_CHECK(g_recvCount == 1, "服务端收到定向数据报");
         UDP_CHECK(g_recvSize == 17
-                      && memcmp(g_recvBuffer, "direct-send-probe", 17) == 0,
+                      && XMemcmp(g_recvBuffer, "direct-send-probe", 17) == 0,
                   "数据报内容逐字节无损");
         XClassDeinit(&dest);
     }
@@ -199,7 +199,7 @@ static void test_udp_connected_stream(void)
         pump_until(g_recvCount > 0, 300);
         UDP_CHECK(g_recvCount == 1, "服务端收到已连接 socket 的数据报");
         UDP_CHECK(g_recvSize == 12
-                      && memcmp(g_recvBuffer, "connected-udp", 12) == 0,
+                      && XMemcmp(g_recvBuffer, "connected-udp", 12) == 0,
                   "已连接 UDP 内容逐字节无损");
     }
 

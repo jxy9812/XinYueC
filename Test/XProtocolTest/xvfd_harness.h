@@ -18,6 +18,7 @@
 #define XVFD_HARNESS_H
 
 #include "CXinYueConfig.h"
+#include "XMemory.h"
 #include "XIndustry_config.h"
 #include "XModbus_config.h"
 
@@ -348,6 +349,7 @@ static bool xvfdHarnessMount(XvfdHarness* h, XVfdDevice* dev, int devId, int uni
         }
         i = runEnd + 1;
     }
+    return true;
 }
 
 /**
@@ -449,7 +451,7 @@ static XvfdHarnessStation* xvfdHarnessStationOf(XvfdHarness* h, int devId, int u
     for (i = 0; i < XVFD_HARNESS_STATION_CAP; ++i) {
         XvfdHarnessStation* st = &h->m_stations[i];
         if (st->m_devId != -1) continue;
-        memset(st, 0, sizeof(*st));
+        XMemset(st, 0, sizeof(*st));
         st->m_devId = devId;
         st->m_unitId = unitId;
         st->m_groups = groups;
@@ -639,7 +641,7 @@ static bool xvfdHarnessMountBrand(XvfdHarness* h, XVfdDevice* dev, int devId, in
          * 轮询在首组之后永久停摆（实测 pollOk 恒 1、groupCursor 冻在 1），
          * 全部快照类用例假红。凡"逐字段赋值"的结构体必须先清零：漏一个字
          * 段的代价随该字段语义放大，这里直接表现为整条总线死掉。 */
-        memset(&lim, 0, sizeof(lim));
+        XMemset(&lim, 0, sizeof(lim));
         lim.m_maxReadRegisters = protocol->m_maxReadRegisters;
         lim.m_rangeBarrier = protocol->m_rangeBarrier;
         lim.m_singleWriteOnly = protocol->m_singleWriteOnly;

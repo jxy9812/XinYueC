@@ -1,11 +1,12 @@
 ﻿#include"XContainer.h"
 #if XContainer_ON
 #include<string.h>
+#include "XMemory.h"
 void XContainer_init(XContainer* Object, size_t typeSize, bool cow)
 {
 	if (ISNULL(Object, "") || ISNULL(typeSize, ""))
 		return;
-	memset(((XClass*)Object)+1,0,sizeof(XContainer)-sizeof(XClass));
+	XMemset(((XClass*)Object)+1,0,sizeof(XContainer)-sizeof(XClass));
 	XClass_init(Object);
 	XClassSetVtable(Object, XContainer);
 	Object->m_typeSize = typeSize;

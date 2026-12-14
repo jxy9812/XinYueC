@@ -7,6 +7,7 @@
  *             适配层，见头文件「职责边界」与「设计约束」）。
  */
 #include "XAutoControl.h"
+#include "XMemory.h"
 
 #if XINDUSTRY_ON && XAUTO_CONTROL_ON
 
@@ -57,7 +58,7 @@ XVtable* XAutoController_class_init(void)
 void XAutoController_init(XAutoController* obj)
 {
     if (!obj) return;
-    memset(obj, 0, sizeof(*obj));
+    XMemset(obj, 0, sizeof(*obj));
     XObject_init((XObject*)obj);
     XClassGetVtable(obj) = XAutoController_class_init();
     obj->m_state = (int)XAutoControlState_Stopped;
@@ -257,7 +258,7 @@ bool XAutoController_raiseAlarm(XAutoController* ctl, int kind,
     /* 满挤最旧：先出队丢弃最老一条再入队（远端只丢最老历史，不丢最新告警）。 */
     if (XCircularQueue_count_base(&ctl->m_alarms) >= XAUTO_CONTROL_ALARM_CAPACITY)
         XCircularQueue_receive_base(&ctl->m_alarms, &dropped);
-    memset(&item, 0, sizeof(item));
+    XMemset(&item, 0, sizeof(item));
     item.m_kind = kind;
     item.m_atMs = nowMs;
     snprintf(item.m_text, sizeof(item.m_text), "%s", text ? text : "");
@@ -295,7 +296,7 @@ const char* XAutoController_lastError(const XAutoController* ctl)
 void XAutoController_status(const XAutoController* ctl, XAutoControlStatus* out)
 {
     if (!out) return;
-    memset(out, 0, sizeof(*out));
+    XMemset(out, 0, sizeof(*out));
     if (!ctl) return;
     out->m_running = XAutoController_running(ctl);
     out->m_state = (int)XAutoController_state(ctl);

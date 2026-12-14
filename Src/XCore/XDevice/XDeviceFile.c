@@ -148,7 +148,7 @@ XVtable* XDeviceFile_class_init(void)
 void XDeviceFile_init(XDeviceFile* self)
 {
     if (ISNULL(self, "")) return;
-    memset(((XDevice*)self) + 1, 0, sizeof(XDeviceFile) - sizeof(XDevice));
+    XMemset(((XDevice*)self) + 1, 0, sizeof(XDeviceFile) - sizeof(XDevice));
     XDevice_init(&self->m_base);
     XClassSetVtable(self, XDeviceFile);
     self->m_base.m_type = XDeviceType_File;
@@ -304,7 +304,7 @@ static bool VXDeviceFile_control(XDevice* self, XDeviceContext* handle, uint32_t
             return false;
         ok = ctx->m_fileFd != XFD_INVALID && XDeviceFile_legacyFstat(ctx->m_fileFd, &stat);
         if (ok) {
-            memcpy(out->data, &stat, sizeof(stat));
+            XMemcpy(out->data, &stat, sizeof(stat));
             XVarList_start(out);
         }
         break;
@@ -334,7 +334,7 @@ static bool VXDeviceFile_control(XDevice* self, XDeviceContext* handle, uint32_t
             mapping->m_flags = flags;
             mapping->m_next = ctx->m_mappings;
             ctx->m_mappings = mapping;
-            memcpy(out->data, &address, sizeof(address));
+            XMemcpy(out->data, &address, sizeof(address));
             XVarList_start(out);
         }
         break;
@@ -448,7 +448,7 @@ bool XDeviceFile_getFileStat(XFd fd, XFileStat* stat)
     XFileStat value;
     bool result;
     if (!stat) return false;
-    memset(&value, 0, sizeof(value));
+    XMemset(&value, 0, sizeof(value));
     output = XVarList_Create(XVar(XFileStat, value));
     if (!output) return false;
     result = XDevice_control(fd, XDeviceFileCommand_GetFileStat, NULL, output);

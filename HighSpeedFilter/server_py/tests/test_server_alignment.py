@@ -35,6 +35,7 @@ import socket
 import struct
 import subprocess
 import sys
+import tempfile
 
 # [输出编码 2026-11-14] 中文 Windows 默认代码页 cp936 ⇒ stdout 被重定向
 # 到文件时用 GBK ⇒ 打印「⇒」(U+21D2，**GBK 编不了**) 直接
@@ -318,13 +319,22 @@ class Sims(object):
         if not port_open(self.py_port):
             print("[sims] PY sim %d 不在跑，自己起 python -m hsfsrv --sim"
                   % self.py_port)
-            log = open(os.path.join(os.environ.get("TEMP", "."),
+            log = open(os.path.join(tempfile.gettempdir(),
                                     "hsf_align_py_%d.log" % os.getpid()), "ab")
+            # [跨平台 2026-12-14] CREATE_NEW_PROCESS_GROUP 是 Windows 专有
+            # 常量（Linux 的 subprocess 没有该属性 ⇒ 直接 AttributeError，
+            # 本机整套对齐测试因此红）。POSIX 用 start_new_session 达到
+            # 同等效果（子进程独立进程组，收尾 terminate 可与己方分开）。
+            popen_kw = {}
+            if os.name == "nt":
+                popen_kw["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
+            else:
+                popen_kw["start_new_session"] = True
             proc = subprocess.Popen(
                 [sys.executable, "-m", "hsfsrv", "--sim",
                  "--port", str(self.py_port)],
                 cwd=SERVER_PY_ROOT, stdout=log, stderr=subprocess.STDOUT,
-                creationflags=subprocess.CREATE_NEW_PROCESS_GROUP)
+                **popen_kw)
             self.own.append(proc)
         deadline = time.time() + 40
         while time.time() < deadline and not port_open(self.py_port):

@@ -57,7 +57,7 @@ void XModbusRtuSerialClientTest()
     do { XVariant* vParam = XVariant_create_int(9600); XModbusDevice_setConnectionParameter(client, XModbusDevice_SerialBaudRateParameter, vParam); XClassDelete((XClass*)vParam); } while (0);
     if (!XModbusDevice_connectDevice(client))
     {
-        XPrintf("失败\n");
+        XPrintf("[FAIL] RTU 串口连接失败（需真实 COM26 串口，见菜单标注）\n");
         XModbusRtuSerialClient_deleteLater(client);
         XCoreApplication_processEvents(XEventLoop_AllEvents);
         return;
@@ -132,7 +132,7 @@ void XModbusTcpClientTest()
   
     if (!XModbusDevice_connectDevice(client))
     {
-        XPrintf("失败\n");
+        XPrintf("[FAIL] Modbus TCP 连接失败（需 192.168.1.117:502 真从站，见菜单标注）\n");
         XModbusTcpClient_deleteLater(client);
         XCoreApplication_processEvents(XEventLoop_AllEvents);
         return;
@@ -880,11 +880,11 @@ void XTestMenu_XModbusTest(XTestMenu* root)
     }
     XTestMenu_addMenu(root, menu);
     {
-        XAction* action = XTestMenu_addAction(menu, "RtuSerialClient测试");
+        XAction* action = XTestMenu_addAction(menu, "RtuSerialClient测试（需 COM26 真串口）");
         XTestMenu_setActionFunction(action, XModbusRtuSerialClientTest);
     }
     {
-        XAction* action = XTestMenu_addAction(menu, "TcpClient测试");
+        XAction* action = XTestMenu_addAction(menu, "TcpClient测试（需 192.168.1.117:502 真从站）");
         XTestMenu_setActionFunction(action, XModbusTcpClientTest);
     }
 #if XMODBUS_HUB_ON

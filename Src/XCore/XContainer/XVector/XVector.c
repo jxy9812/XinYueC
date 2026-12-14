@@ -1,6 +1,7 @@
 ﻿#include "XVector.h"
 #if XVector_ON
 #include "XSort.h"
+#include "XMemory.h"
 #include "XVtable.h"
 #include <string.h>
 #include <stdlib.h>
@@ -119,7 +120,7 @@ static bool VXVectorEnlargeCapacity(XVector* this_vector)
                 }
             }
             else {
-                memcpy(newShared->data, oldData, oldSize * typeSize);
+                XMemcpy(newShared->data, oldData, oldSize * typeSize);
             }
             /* 元素所有权随块转移：**深拷贝**（设了拷贝方法）时新块持有独立
              * 副本，旧块的元素仍归旧块所有 → 释放旧块前逐个析构（否则泄漏）；
@@ -187,7 +188,7 @@ static bool VXVectorDetachIfNeeded(XVector* this_vector)
     }
     else {
         if (oldData && size > 0)
-            memcpy(newShared->data, oldData, size * typeSize);
+            XMemcpy(newShared->data, oldData, size * typeSize);
     }
 
     XSharedData_release(sd, XContainer_memory(this_vector));
@@ -263,7 +264,7 @@ void VXClass_copy(XVector* object, const XVector* src)
     XContainerCapacity(object) = 0;
 
     // 2. 复制公共字段（容量、长度、回调等，与基类一致）
-    memcpy((XClass*)object + 1, (XClass*)src + 1, sizeof(XContainer) - sizeof(XClass));
+    XMemcpy((XClass*)object + 1, (XClass*)src + 1, sizeof(XContainer) - sizeof(XClass));
 
     // 3. 逐元素深拷贝源数据
     size_t size = XContainerSize(src);
@@ -282,7 +283,7 @@ void VXClass_copy(XVector* object, const XVector* src)
             if (copy)
                 copy(dst_data + i * type_size, src_data + i * type_size);
             else
-                memcpy(dst_data + i * type_size, src_data + i * type_size, type_size);
+                XMemcpy(dst_data + i * type_size, src_data + i * type_size, type_size);
         }
         XContainerDataPtr(object) = new_data;
     }
@@ -349,7 +350,7 @@ static bool VXVector_resizeCore(XVector* this_vector, size_t size, bool zeroFill
             }
             else {
                 if (oldData && oldSize > 0)
-                    memcpy(newShared->data, oldData, oldSize * typeSize);
+                    XMemcpy(newShared->data, oldData, oldSize * typeSize);
             }
             /* 元素所有权随块转移，规则同扩容路径：深拷贝才析构旧块元素，
              * 浅拷贝（未设拷贝方法）不得析构——否则新块指针悬垂。 */
@@ -374,7 +375,7 @@ static bool VXVector_resizeCore(XVector* this_vector, size_t size, bool zeroFill
     // 仅普通resize对新增元素清零；resizeForOverwrite保留未初始化内存（对齐Qt语义）
     if (zeroFill) {
         char* start = (char*)VXVectorData(this_vector) + oldSize * typeSize;
-        memset(start, 0, (size - oldSize) * typeSize);
+        XMemset(start, 0, (size - oldSize) * typeSize);
     }
     XContainerSize(this_vector) = size;
     return true;
@@ -412,12 +413,12 @@ bool VXVector_push_back(XVector* this_vector, void* pvValue, XCDataCreatMethod d
         + XContainerTypeSize(this_vector) * XContainerSize(this_vector);
     if (dataCreatMethod)
     {
-        memset(ptr, 0, XContainerTypeSize(this_vector));
+        XMemset(ptr, 0, XContainerTypeSize(this_vector));
         dataCreatMethod(ptr, pvValue);
     }
     else
     {
-        memcpy(ptr, pvValue, XContainerTypeSize(this_vector));
+        XMemcpy(ptr, pvValue, XContainerTypeSize(this_vector));
     }
     XContainerSize(this_vector)++;
     return true;
@@ -446,31 +447,31 @@ bool VXVector_insert_array(XVector* this_vector, int64_t index, const void* begi
     {
         int64_t size = (char*)VXVector_back(this_vector) - (char*)ptr + typeSize;
         void* temp = XContainer_malloc(this_vector, size);
-        memcpy(temp, ptr, size);
+        XMemcpy(temp, ptr, size);
         int64_t sizen = ((char*)ptr - (char*)VXVector_front(this_vector)) / typeSize;
 
         for (size_t i = 0; i < n; i++)
         {
             if (!VXVectorEnlargeCapacity(this_vector))
             {
-                memcpy(VXVector_at(this_vector, sizen), temp, size);
+                XMemcpy(VXVector_at(this_vector, sizen), temp, size);
                 XContainer_free(this_vector, temp);
                 return false;
             }
             char* dest = (char*)VXVectorData(this_vector) + typeSize * sizen;
             if (dataCreatMethod)
             {
-                memset(dest, 0, typeSize);
+                XMemset(dest, 0, typeSize);
                 dataCreatMethod(dest, (char*)begin + i * typeSize);
             }
             else
             {
-                memcpy(dest, (char*)begin + i * typeSize, typeSize);
+                XMemcpy(dest, (char*)begin + i * typeSize, typeSize);
             }
             sizen++;
             XContainerSize(this_vector)++;
         }
-        memcpy(VXVector_at(this_vector, sizen), temp, size);
+        XMemcpy(VXVector_at(this_vector, sizen), temp, size);
         XContainer_free(this_vector, temp);
     }
     return true;
@@ -496,7 +497,7 @@ bool VXVector_append_array(XVector* this_vector, const void* begin, size_t n, XC
     char* dest = (char*)VXVectorData(this_vector) + oldSize * typeSize;
     if (dataCreatMethod)
     {
-        memset(dest, 0, n * typeSize);
+        XMemset(dest, 0, n * typeSize);
         for (size_t i = 0; i < n; i++)
         {
             dataCreatMethod(dest + i * typeSize, (char*)begin + i * typeSize);
@@ -504,7 +505,7 @@ bool VXVector_append_array(XVector* this_vector, const void* begin, size_t n, XC
     }
     else
     {
-        memcpy(dest, begin, n * typeSize);
+        XMemcpy(dest, begin, n * typeSize);
     }
     return true;
 }
@@ -566,7 +567,7 @@ void VXVector_erase(XVector* this_vector, const XVector_iterator* it, XVector_it
             XContainerSize(this_vector)--;
             if (pvValue == back && next != NULL)
                 *next = XVector_end(this_vector);
-            memcpy(pvValue, (char*)pvValue + typeSize,
+            XMemcpy(pvValue, (char*)pvValue + typeSize,
                 (size_t)((char*)back - (char*)pvValue));
             if (next)
                 *next = *it;
@@ -603,7 +604,7 @@ void VXVector_remove(XVector* this_vector, int64_t index, int64_t n)
 
     for (size_t i = 0; i < size - index - n; i++)
     {
-        memcpy(data + (i + index) * typeSize,
+        XMemcpy(data + (i + index) * typeSize,
             data + (i + index + n) * typeSize,
             typeSize);
     }
@@ -694,7 +695,7 @@ void VXVector_rcopy(XVector* this_One, const XVector* this_Two)
                 if (copy)
                     copy(dst + i * typeSize, srcElem);
                 else
-                    memcpy(dst + i * typeSize, srcElem, typeSize);
+                    XMemcpy(dst + i * typeSize, srcElem, typeSize);
             }
             XContainerSetDataPtr(this_One, newShared);
         }
@@ -709,7 +710,7 @@ void VXVector_rcopy(XVector* this_One, const XVector* this_Two)
                 if (copy)
                     copy(dst + i * typeSize, srcElem);
                 else
-                    memcpy(dst + i * typeSize, srcElem, typeSize);
+                    XMemcpy(dst + i * typeSize, srcElem, typeSize);
             }
             XContainerDataPtr(this_One) = newRaw;
         }
@@ -770,7 +771,7 @@ bool VXVector_find(const XVector* this_vector, const void* findVal, XVector_iter
                 return true;
             }
         }
-        else if (memcmp(elem, findVal, typeSize) == 0)
+        else if (XMemcmp(elem, findVal, typeSize) == 0)
         {
             if (it)
                 it->data = elem;
@@ -825,7 +826,7 @@ static bool VXVector_reserve(XVector* this_vector, size_t size)
                         (char*)oldData + i * typeSize);
             }
             else {
-                memcpy(newShared->data, oldData, oldSize * typeSize);
+                XMemcpy(newShared->data, oldData, oldSize * typeSize);
             }
         }
         XSharedData* old = (XSharedData*)XContainerDataPtr(this_vector);
@@ -888,7 +889,7 @@ static void VXVector_squeeze(XVector* this_vector)
                     (char*)oldData + i * typeSize);
         }
         else {
-            memcpy(newShared->data, oldData, size * typeSize);
+            XMemcpy(newShared->data, oldData, size * typeSize);
         }
         XSharedData* old = (XSharedData*)XContainerDataPtr(this_vector);
         // 深拷贝时需析构旧元素再释放；POD（浅拷贝）时仅释放缓冲区，避免双重释放
@@ -1185,7 +1186,7 @@ int64_t XVector_indexOf(const XVector* this_vector, const void* value, int64_t f
             if (XContainerCompare(this_vector)(elem, value) == XCompare_Equality)
                 return (int64_t)i;
         }
-        else if (memcmp(elem, value, typeSize) == 0)
+        else if (XMemcmp(elem, value, typeSize) == 0)
             return (int64_t)i;
     }
     return -1;
@@ -1209,7 +1210,7 @@ int64_t XVector_lastIndexOf(const XVector* this_vector, const void* value, int64
             if (XContainerCompare(this_vector)(elem, value) == XCompare_Equality)
                 return i;
         }
-        else if (memcmp(elem, value, typeSize) == 0)
+        else if (XMemcmp(elem, value, typeSize) == 0)
             return i;
     }
     return -1;
@@ -1276,7 +1277,7 @@ bool XVector_replace_1(XVector* this_vector, int64_t index, void* pvValue)
     if (XContainerDataCopyMethod(this_vector))
         XContainerDataCopyMethod(this_vector)(oldValue, pvValue);
     else
-        memcpy(oldValue, pvValue, XContainerTypeSize(this_vector));
+        XMemcpy(oldValue, pvValue, XContainerTypeSize(this_vector));
     return true;
 }
 
@@ -1302,7 +1303,7 @@ bool XVector_replace_move_1(XVector* this_vector, int64_t index, void* pvValue)
     if (XContainerDataMoveMethod(this_vector))
         XContainerDataMoveMethod(this_vector)(oldValue, pvValue);
     else
-        memcpy(oldValue, pvValue, XContainerTypeSize(this_vector));
+        XMemcpy(oldValue, pvValue, XContainerTypeSize(this_vector));
     return true;
 }
 
@@ -1334,7 +1335,7 @@ bool XVector_resize_2(XVector* this_vector, size_t size, void* pvValue)
             if (copy)
                 copy(data + i * typeSize, pvValue);
             else
-                memcpy(data + i * typeSize, pvValue, typeSize);
+                XMemcpy(data + i * typeSize, pvValue, typeSize);
         }
     }
     return true;
@@ -1368,15 +1369,15 @@ bool XVector_fill(XVector* this_vector, void* pvValue, int64_t size)
         if (copy)
             copy(data + i * typeSize, pvValue);
         else
-            memcpy(data + i * typeSize, pvValue, typeSize);
+            XMemcpy(data + i * typeSize, pvValue, typeSize);
     }
     // 新增槽位：构造新元素
     for (size_t i = oldSize; i < targetSize; i++) {
-        memset(data + i * typeSize, 0, typeSize);
+        XMemset(data + i * typeSize, 0, typeSize);
         if (copy)
             copy(data + i * typeSize, pvValue);
         else
-            memcpy(data + i * typeSize, pvValue, typeSize);
+            XMemcpy(data + i * typeSize, pvValue, typeSize);
     }
     // 缩减时析构被裁剪的元素
     if (deinit) {
@@ -1407,7 +1408,7 @@ size_t XVector_removeAll(XVector* this_vector, const void* value)
         void* elem = data + read * typeSize;
         bool match = XContainerCompare(this_vector)
             ? (XContainerCompare(this_vector)(elem, value) == XCompare_Equality)
-            : (memcmp(elem, value, typeSize) == 0);
+            : (XMemcmp(elem, value, typeSize) == 0);
         if (match) {
             if (deinit)
                 deinit(elem);
@@ -1415,7 +1416,7 @@ size_t XVector_removeAll(XVector* this_vector, const void* value)
         }
         else {
             if (write != read)
-                memcpy(data + write * typeSize, elem, typeSize);
+                XMemcpy(data + write * typeSize, elem, typeSize);
             write++;
         }
     }
@@ -1446,7 +1447,7 @@ size_t XVector_count_value(const XVector* this_vector, const void* value)
         const void* elem = data + i * typeSize;
         bool match = XContainerCompare(this_vector)
             ? (XContainerCompare(this_vector)(elem, value) == XCompare_Equality)
-            : (memcmp(elem, value, typeSize) == 0);
+            : (XMemcmp(elem, value, typeSize) == 0);
         if (match)
             count++;
     }
@@ -1469,14 +1470,14 @@ void XVector_move(XVector* this_vector, int64_t from, int64_t to)
     if (!temp)
         return;
     // 暂存待移动元素（字节级搬迁，与项目内remove/shift的方式一致）
-    memcpy(temp, data + from * typeSize, typeSize);
+    XMemcpy(temp, data + from * typeSize, typeSize);
     if (from < to)
-        memmove(data + from * typeSize, data + (from + 1) * typeSize,
+        XMemmove(data + from * typeSize, data + (from + 1) * typeSize,
             (size_t)(to - from) * typeSize);
     else
-        memmove(data + (to + 1) * typeSize, data + to * typeSize,
+        XMemmove(data + (to + 1) * typeSize, data + to * typeSize,
             (size_t)(from - to) * typeSize);
-    memcpy(data + to * typeSize, temp, typeSize);
+    XMemcpy(data + to * typeSize, temp, typeSize);
     XContainer_free(this_vector, temp);
 }
 
@@ -1521,14 +1522,14 @@ void* XVector_takeAt(XVector* this_vector, int64_t index)
     // 取出元素（移动语义：优先用move方法转移资源，否则字节拷贝）
     XCDataMoveMethod move = XContainerDataMoveMethod(this_vector);
     if (move) {
-        memset(out, 0, typeSize);
+        XMemset(out, 0, typeSize);
         move(out, data + index * typeSize);
     }
     else {
-        memcpy(out, data + index * typeSize, typeSize);
+        XMemcpy(out, data + index * typeSize, typeSize);
     }
     // 后续元素前移（字节级搬迁，被取出元素不再析构）
-    memmove(data + index * typeSize, data + (index + 1) * typeSize,
+    XMemmove(data + index * typeSize, data + (index + 1) * typeSize,
         (size - (size_t)index - 1) * typeSize);
     XContainerSize(this_vector)--;
     return out;
@@ -1544,7 +1545,7 @@ bool XVector_startsWith(const XVector* this_vector, const void* value)
     size_t typeSize = XContainerTypeSize(this_vector);
     return XContainerCompare(this_vector)
         ? (XContainerCompare(this_vector)(first, value) == XCompare_Equality)
-        : (memcmp(first, value, typeSize) == 0);
+        : (XMemcmp(first, value, typeSize) == 0);
 }
 
 bool XVector_endsWith(const XVector* this_vector, const void* value)
@@ -1557,7 +1558,7 @@ bool XVector_endsWith(const XVector* this_vector, const void* value)
     size_t typeSize = XContainerTypeSize(this_vector);
     return XContainerCompare(this_vector)
         ? (XContainerCompare(this_vector)(last, value) == XCompare_Equality)
-        : (memcmp(last, value, typeSize) == 0);
+        : (XMemcmp(last, value, typeSize) == 0);
 }
 
 
@@ -1608,7 +1609,7 @@ size_t XVector_removeIf(XVector* this_vector, XEquality pred, const void* userDa
         }
         else {
             if (write != read)
-                memcpy(data + write * typeSize, elem, typeSize);
+                XMemcpy(data + write * typeSize, elem, typeSize);
             write++;
         }
     }
@@ -1643,7 +1644,7 @@ int32_t XVector_compare(const XVector* lhs, const XVector* rhs)
         if (cmp)
             r = cmp(le, re);
         else {
-            int m = memcmp(le, re, typeSize);
+            int m = XMemcmp(le, re, typeSize);
             r = (m < 0) ? XCompare_Less : (m > 0) ? XCompare_Greater : XCompare_Equality;
         }
         if (r != XCompare_Equality)

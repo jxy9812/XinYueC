@@ -50,6 +50,9 @@ static void VXAbstractItemView_mouseReleaseEvent(XWidget* self,
 static void VXAbstractItemView_mouseDoubleClickEvent(XWidget* self,
                                                      XEvent* event);
 static void VXAbstractItemView_mouseMoveEvent(XWidget* self, XEvent* event);
+/* [2026-12-11 VIEW] Enter 视口置 viewportEnteredNeeded（对标 Qt
+ * qabstractitemview.cpp:1747）；声明在 vtable 注册之前。 */
+static void VXAbstractItemView_enterEvent(XWidget* self, XEvent* event);
 static void VXAbstractItemView_timerEvent(XObject* object, XTimerEvent* event);
 static void VXAbstractItemView_keyPressEvent(XWidget* self, XEvent* event);
 static void VXAbstractItemView_leaveEvent(XWidget* self, XEvent* event);
@@ -167,7 +170,31 @@ static bool VXAbstractItemView_edit(XAbstractItemView* self, int row,
                                     int column, int trigger, XEvent* event);
 
 static void xaiv_dataChangedSlot(XObject* receiver, XVarList* args);
+/* 〔2026-12-08 B8②③ 提槽〕dataChanged / rowsAboutToBeRemoved 两虚槽的
+   基类缺省 + 信号解码薄壳（后段定义，vtable 注册处在前 ⇒ 先声明；
+   台账 §六「仍缺视图 3 条」的 dataChanged/rowsAboutToBeRemoved 两件）。 */
+static void VXAbstractItemView_dataChanged(XAbstractItemView* self, int topRow,
+                                           int topCol, int bottomRow,
+                                           int bottomCol, int roles);
+static void VXAbstractItemView_rowsAboutToBeRemoved(XAbstractItemView* self,
+                                                    int first, int last);
+static void xaiv_rowsAboutToBeRemovedSlot(XObject* receiver, XVarList* args);
 static void xaiv_modelRefreshSlot(XObject* receiver, XVarList* args);
+/* 〔2026-12-11 VIEW modelReset〕模型整体复位槽：视图 reset（当前项/
+ * 选区/根/编辑器全复位），对标 Qt qabstractitemview.cpp:752-753
+ * modelReset → QAbstractItemView::reset（旧「只夹当前行」的
+ * xaiv_modelRefreshSlot 已不承接 modelReset）。 */
+static void xaiv_modelResetSlot(XObject* receiver, XVarList* args);
+/* 〔2026-12-11 VIEW delegate〕委托 sizeHintChanged 消费槽：请求重排
+ * （对标 Qt delegateSizeHintChanged → queued doItemsLayout，
+ * qabstractitemview.cpp:210-218）。 */
+static void xaiv_delegateSizeHintSlot(XObject* receiver, XVarList* args);
+/* 委托引用计数摘链（对标 Qt QAbstractItemViewPrivate::delegateRefCount +
+ * disconnectDelegate）。 */
+static int xaiv_delegateRefCount(const XAbstractItemView* self,
+                                 const void* delegate);
+static void xaiv_unwireDelegate(XAbstractItemView* self,
+                                XItemDelegate* delegate);
 /* [2026-11-24 V2] 垂直滚动条 valueChanged 钩子（滚到底取增量数据）。 */
 static void xaiv_vScrollValueChangedSlot(XObject* receiver, XVarList* args);
 /* [2026-11-24 V5] 持久编辑器控件槽定位（提交/关闭/几何收口共用）。 */
@@ -438,38 +465,54 @@ static void xaiv_roleRelease(XAbstractItemView* self);
 
 #if XINPUTMETHOD_ON
 /**
- * @brief 输入法查询虚槽（对标 QAbstractItemView 视口内的焦点代理口径）。
+ * @brief 输入法查询虚槽（Qt 6.8 QAbstractItemView::inputMethodQuery，
+ *        qabstractitemview.cpp:888-910）。
  *
- * @details 两段语义：
- *          ① **编辑中**：查询转发当前临时编辑器（`m_editor`，由委托
- *             createEditor 产物，编辑闭环已维护）。Qt 的焦点此时在编辑器
- *             上，平台输入法拿到的是编辑器的光标矩形/环绕文本；本库壳
- *             重载虚槽后同样把查询交给编辑器自己的
- *             `XWidget_inputMethodQuery_base`（虚分派，编辑器子类重载生效）。
- *          ② **未编辑**：`ImCursorRectangle` 按当前索引的
- *             `visualRect`（条目几何）给出光标矩形——条目选择态下的输入法
- *             候选窗锚点应指向当前条目；无当前索引/几何不可得时链回
- *             基类缺省（`XClass_Parent(XWidget, EXWidget_InputMethodQuery)`
- *             = `XWidget_inputMethodQuery_default`：Qt 的
- *             QRect(width()/2, 0, 1, height())）。
- *          其余查询项一律链回基类缺省（Qt 基类同样只实现这几项）。
+ * @details 逐条对应 Qt 原文：
+ *   ① 仅当 `waitForIMCommit && editorForIndex(currentIndex())` 才把查询
+ *      **转给编辑器**（:893-898）：本库等价门 = m_waitForIMCommit（X 无 IM
+ *      preedit 事件通道，运行期恒 false；注入口
+ *      XAbstractItemView_setWaitForIMCommit）+ m_editor 为本当前项编辑器
+ *      （m_editRow/m_editCol == 视图当前项）。旧「有编辑器即转发」已作废。
+ *      转发的矩形结果按 Qt :899-901 从编辑器局部坐标 **mapTo(view)**。
+ *   ② 其余情况只有 `ImCursorRectangle` 有视图级答案 = 当前项 visualRect
+ *      （:902-903）；无当前索引或几何不可得不伪造。
+ *   ③ 其余查询链回基类缺省（XWidget_inputMethodQuery_base；ImEnabled 读
+ *      WA_InputMethodEnabled——构造期已置位，对标 Qt :117）。
  *
- * @note      `XWidget_inputMethodQuery_base` 的 ImEnabled 基类实现读
- *            WA_InputMethodEnabled；视图壳不置该位 ⇒ 未编辑时 ImEnabled
- *            为 false（Qt 的 QAbstractItemView 不覆写 inputMethodQuery，
- *            同样不给 ImEnabled 真值）。编辑中转发编辑器时以编辑器的
- *            属性位为准，矩形也是**编辑器局部坐标**（Qt 里此时焦点对象
- *            就是编辑器，平台输入法拿到的正是编辑器坐标系；本槽只是让
- *            「焦点在视图上却问视图」的调用方也拿到编辑器口径，不另行
- *            做坐标平移）。
+ * @note Qt 在 setCurrentIndex/focusIn 还按当前项 ItemIsEditable 收窄
+ *       WA_InputMethodEnabled（:3849/:2319）；本库保持构造期置位
+ *       （ImEnabled 恒 true），该收窄为有界差异已登记。
  */
 static XVariant* VXAbstractItemView_inputMethodQuery(const XWidget* self,
                                                      XInputMethodQuery query)
 {
     const XAbstractItemView* view = (const XAbstractItemView*)self;
     if (!view) return NULL;
-    if (view->m_editor)
-        return XWidget_inputMethodQuery_base(view->m_editor, query);
+    /* Qt :893-898：编辑器转发仅在 waitForIMCommit 窗口内，且编辑器必须
+       属于**当前索引**（editorForIndex(current)）。 */
+    if (view->m_waitForIMCommit && view->m_editor &&
+        view->m_editRow == view->m_currentRow &&
+        view->m_editCol == view->m_currentColumn) {
+        XVariant* result = XWidget_inputMethodQuery_base(view->m_editor, query);
+        if (result && XVariant_type(result) == XVariantType_User &&
+            XVariant_dataSize(result) >= sizeof(XRectF)) {
+            /* Qt :899-901：把编辑器返回的 QRect 左上角 mapTo(this)，
+             * 尺寸不变（QRect(currentEditor->mapTo(this, rect.topLeft()),
+             * rect.size())）。X 以 XRectF 承载矩形。 */
+            XRectF rectF;
+            XPoint local;
+            XPoint mapped;
+            XMemcpy(&rectF, XVariant_data(result), sizeof(rectF));
+            XPoint_init(&local, (int)rectF.x, (int)rectF.y);
+            mapped = XWidget_mapTo((const XWidget*)view->m_editor, self,
+                                   &local);
+            rectF.x = (float)mapped.x;
+            rectF.y = (float)mapped.y;
+            XMemcpy(XVariant_data(result), &rectF, sizeof(rectF));
+        }
+        return result;
+    }
     if (query == XInputMethodQuery_ImCursorRectangle &&
         view->m_currentRow >= 0 && view->m_currentColumn >= 0) {
         XRect rect;
@@ -486,6 +529,11 @@ static XVariant* VXAbstractItemView_inputMethodQuery(const XWidget* self,
     }
     return XClass_Parent(XWidget, EXWidget_InputMethodQuery,
                          XWidgetInputMethodQuerySlot)(self, query);
+}
+
+void XAbstractItemView_setWaitForIMCommit(XAbstractItemView* self, bool on)
+{
+    if (self) self->m_waitForIMCommit = on ? 1 : 0;
 }
 #endif /* XINPUTMETHOD_ON */
 
@@ -519,6 +567,13 @@ XVtable* XAbstractItemView_class_init(void)
      * :1659-1669）：Tab/Backtab 项导航优先，被接受即消费（焦点留在视图内）。 */
     XVTABLE_OVERLOAD_DEFAULT(EXWidget_FocusNextPrevChild,
                              VXAbstractItemView_focusNextPrevChild);
+    /* [2026-12-11 VIEW viewportEntered] Enter 视口置待发位：Qt 的
+     * event() 在 QEvent::Enter 置 d->viewportEnteredNeeded=true
+     * （qabstractitemview.cpp:1746-1747），下一次 checkMouseMove 首拍
+     * 无论命中与否都消费该位（:143-168）。仅覆写既有 XWidget 槽位，
+     * 不新增/挪动虚表槽序。 */
+    XVTABLE_OVERLOAD_DEFAULT(EXWidget_EnterEvent,
+                             VXAbstractItemView_enterEvent);
     XVTABLE_OVERLOAD_DEFAULT(EXWidget_LeaveEvent,
                              VXAbstractItemView_leaveEvent);
 #if XWINDOWEVENT_ON
@@ -689,6 +744,18 @@ XVtable* XAbstractItemView_class_init(void)
     XVTABLE_OVERLOAD_DEFAULT(EXWidget_InputMethodQuery,
                              VXAbstractItemView_inputMethodQuery);
 #endif /* XINPUTMETHOD_ON */
+    /* 〔2026-12-08 B8②③ 提槽〕dataChanged / rowsAboutToBeRemoved 两槽：
+       对标 Qt 6.8 QAbstractItemView 的同名 public slot/virtual
+       （qabstractitemview.h:217/220；Qt 缺省 qabstractitemview.cpp:
+       3409-3456/3480-3565；模型信号直连本虚槽，:731/:738-739）。此前
+       dataChanged 只有 static 信号槽且 roles 被显式丢弃、
+       rowsAboutToBeRemoved 未连接。缺省实现 = 原 dataChanged 槽体加
+       roles 差异化闸 + Qt 单选当前项迁移语义（函数体见各 VX* 注）。
+       追加在尾部，既有槽位序不变。 */
+    XVTABLE_OVERLOAD_DEFAULT(EXAbstractItemView_DataChanged,
+                             VXAbstractItemView_dataChanged);
+    XVTABLE_OVERLOAD_DEFAULT(EXAbstractItemView_RowsAboutToBeRemoved,
+                             VXAbstractItemView_rowsAboutToBeRemoved);
     return XVTABLE_DEFAULT;
 }
 
@@ -727,6 +794,20 @@ void XAbstractItemView_init(XAbstractItemView* self, XWidget* parent,
     if (self->m_selectionModel)
         XObject_setParent((XObject*)self->m_selectionModel, (XObject*)self);
     self->m_selModelOwned = (self->m_selectionModel != NULL) ? 1 : 0;
+    /* [2026-12-11 VIEW 对齐] 信号判据/输入法/视口待发位（尾部追加字段，
+     * 逐项显式点名初始化；Qt 缺省见 qabstractitemview_p.h:347/358-360）。 */
+    self->m_pressedRow = -1;
+    self->m_pressedCol = -1;
+    self->m_releaseFromDoubleClick = 0;
+    self->m_viewportEnteredNeeded = 0;
+    self->m_waitForIMCommit = 0;
+    /* Qt QAbstractItemViewPrivate::init 置 WA_InputMethodEnabled
+     * （qabstractitemview.cpp:117）⇒ ImEnabled 查询经基类属性读为真。
+     * 有界差异：Qt 后续在 setCurrentIndex/focusIn 按当前项 ItemIsEditable
+     * 收窄该位（:3849/:2319），本库没有逐项 editable 输入状态机，
+     * 保持构造期置位（ImEnabled 恒 true）不随当前项变化。 */
+    XWidget_setAttribute((XWidget*)self, XWidgetAttribute_InputMethodEnabled,
+                         true);
     /* 〔2026-11-25 B1①② 接线〕选择模型的 currentChanged/selectionChanged
        信号 → 本类两个虚槽（Qt 在 setSelectionModel 里 connect，
        qabstractitemview.cpp:819-823）。Unique 语义：重复 init/换模型不叠加。 */
@@ -927,6 +1008,22 @@ void XAbstractItemView_setCurrentIndex(XAbstractItemView* self, int row,
     XItemSelectionModel* selection;
     int command;
     if (!self) return;
+    /* 〔2026-12-11 VIEW 对齐〕Qt QAbstractItemView::setCurrentIndex
+     * （qabstractitemview.cpp:1098-1104）：
+     *   if (d->selectionModel && (!index.isValid() || d->isIndexEnabled(index)))
+     * ⇒ 有效但缺 ItemIsEnabled 的索引**整条早退**（不写 current、不施加
+     *   选择命令）；无效索引（本库 row<0）仍按 Qt 收下以清当前项。
+     * 注意 XAbstractItemView_setCurrentIndex_2 承载的是
+     * QItemSelectionModel::setCurrentIndex(index, command) 语义（无此门），
+     * 键盘导航/焦点路径经它走，保持原样。 */
+    selection = self->m_selectionModel;
+    if (selection && row >= 0 && column >= 0 && self->m_model) {
+        XModelIndex idx = XAbstractItemView_indexForRow(self, row, column);
+        if (XModelIndex_isValid(&idx) &&
+            !(XAbstractItemModel_flagsIndex(self->m_model, &idx) &
+              XItemFlag_ItemIsEnabled))
+            return;
+    }
     self->m_currentRow = row;
     self->m_currentColumn = column;
     /* SelectCurrent 语义：同步选择模型当前索引；非 NoSelection 且索引
@@ -1008,9 +1105,12 @@ static void VXAbstractItemView_reset(XAbstractItemView* self)
     self->m_rootRow = -1;
     self->m_rootCol = -1;
     if (self->m_selectionModel) {
-        /* 对标 Qt reset：选择模型整体复位（清选择 + 清当前索引，
-         * qitemselectionmodel.cpp:1335-1339）。 */
-        XItemSelectionModel_clear(self->m_selectionModel);
+        /* 〔2026-12-11 VIEW modelReset〕对标 Qt reset 调
+         * selectionModel->reset()（qabstractitemview.cpp:1148；
+         * QItemSelectionModel::reset = QSignalBlocker + clear()，
+         * qitemselectionmodel.cpp:1359-1363 ⇒ 静默）：改调 reset
+         * 而非 clear（后者发 selectionChanged/currentChanged）。 */
+        XItemSelectionModel_reset(self->m_selectionModel);
     }
     /* 编辑器/条目控件随 reset 收回（模型重建后旧坐标失效，放弃提交；对标
      * Qt reset 对打开编辑器的收回——editorIndexHash 同时装着持久编辑器与
@@ -1163,26 +1263,89 @@ static XItemDelegate* xaiv_resolveDelegate(XAbstractItemView* self,
     return self->m_defaultDelegate;
 }
 
-/** @brief 挂接委托编辑信号到视图槽（断旧再连保证幂等，规避重复连接
- *         叠加；对标 Qt 视图对所用委托的信号挂接）。 */
+/** @brief 委托 sizeHintChanged 槽：请求重排（对标 Qt
+ *         QAbstractItemViewPrivate::delegateSizeHintChanged，
+ *         qabstractitemview.cpp:210-218：校验索引归属后 queued
+ *         doItemsLayout）。X 载荷 (row,col)，越界只影响校验提示，
+ *         重排本身是安全的全量 update。 */
+static void xaiv_delegateSizeHintSlot(XObject* receiver, XVarList* args)
+{
+    XAbstractItemView* view = (XAbstractItemView*)receiver;
+    (void)args;
+    if (!view) return;
+    XAbstractItemView_doItemsLayout(view);
+}
+
+/** @brief 委托被本视图引用的次数（视图级 + 行级表 + 列级表；对标 Qt
+ *         QAbstractItemViewPrivate::delegateRefCount，
+ *         qabstractitemview_p.h:285-303，只关心 0/1/≥2）。 */
+static int xaiv_delegateRefCount(const XAbstractItemView* self,
+                                 const void* delegate)
+{
+    int ref = 0;
+    size_t i;
+    size_t n;
+    if (!self || !delegate) return 0;
+    if (self->m_itemDelegate == delegate) ++ref;
+    n = XVector_size_base(&self->m_rowDelegates);
+    for (i = 0; i < n; ++i) {
+        if (*(void**)XVector_at_base(&self->m_rowDelegates, i) == delegate) {
+            ++ref;
+            if (ref >= 2) return ref;
+        }
+    }
+    n = XVector_size_base(&self->m_columnDelegates);
+    for (i = 0; i < n; ++i) {
+        if (*(void**)XVector_at_base(&self->m_columnDelegates, i) == delegate) {
+            ++ref;
+            if (ref >= 2) return ref;
+        }
+    }
+    return ref;
+}
+
+/** @brief 摘链委托三信号（对标 Qt disconnectDelegate，
+ *         qabstractitemview.cpp:239-246）。 */
+static void xaiv_unwireDelegate(XAbstractItemView* self,
+                                XItemDelegate* delegate)
+{
+    XObject* d;
+    if (!self || !delegate) return;
+    d = (XObject*)delegate;
+    if (!d->m_signalSlot) return;
+    XObject_disconnect(d, (size_t)XItemDelegate_commitData_signal,
+                         (XObject*)self, xaiv_delegateCommitSlot);
+    XObject_disconnect(d, (size_t)XItemDelegate_closeEditor_signal,
+                         (XObject*)self, xaiv_delegateCloseSlot);
+    XObject_disconnect(d, (size_t)XItemDelegate_sizeHintChanged_signal,
+                         (XObject*)self, xaiv_delegateSizeHintSlot);
+}
+
+/** @brief 挂接委托编辑/尺寸信号到视图槽（对标 Qt connectDelegate，
+ *         qabstractitemview.cpp:221-232）。Unique 保证编辑期重复调用
+ *         （xaiv_wireDelegate 在 edit/openPersistentEditor 也调）不叠加。 */
 static void xaiv_wireDelegate(XAbstractItemView* self,
                               XItemDelegate* delegate)
 {
     XObject* d;
     if (!self || !delegate) return;
     d = (XObject*)delegate;
-    if (d->m_signalSlot) {
-        XObject_disconnect(d, (size_t)XItemDelegate_commitData_signal,
-                             (XObject*)self, xaiv_delegateCommitSlot);
-        XObject_disconnect(d, (size_t)XItemDelegate_closeEditor_signal,
-                             (XObject*)self, xaiv_delegateCloseSlot);
-    }
     XObject_connect(d, (size_t)XItemDelegate_commitData_signal,
                       (XObject*)self, xaiv_delegateCommitSlot,
-                      XConnectionType_Direct);
+                      (XConnectionType)(XConnectionType_Direct |
+                                        XConnectionType_Unique));
     XObject_connect(d, (size_t)XItemDelegate_closeEditor_signal,
                       (XObject*)self, xaiv_delegateCloseSlot,
-                      XConnectionType_Direct);
+                      (XConnectionType)(XConnectionType_Direct |
+                                        XConnectionType_Unique));
+    /* Qt connectDelegate 的 sizeHintChanged 经
+     * QMetaObject::invokeMethod(..., Qt::QueuedConnection)
+     * （qabstractitemview.cpp:212-219）⇒ 延迟到事件循环，不在
+     * sizeHint 内部同步重排（同步会递归测量：本批实锤 probe 4→8）。 */
+    XObject_connect(d, (size_t)XItemDelegate_sizeHintChanged_signal,
+                      (XObject*)self, xaiv_delegateSizeHintSlot,
+                      (XConnectionType)(XConnectionType_Queued |
+                                        XConnectionType_Unique));
 }
 
 /** @brief 提交核心：委托 setModelData → 模型 setData（commitData/
@@ -1445,6 +1608,22 @@ void XAbstractItemView_commitData(XAbstractItemView* self, XWidget* editor)
                          void (*)(XAbstractItemView*, XWidget*))(self, editor);
 }
 
+/** @brief closeEditor 的模型缓存提示（Qt qabstractitemview.cpp:3014-3020
+ *         EndEditHint switch：`case SubmitModelCache: d->model->submit();
+ *         break; case RevertModelCache: d->model->revert(); break;`）。
+ *  @details 〔2026-12-10 L4636〕Qt 的 EndEditHint 处理在 `if (editor)` 的
+ *           isPersistent 判定**之外**（:2990-3023）⇒ 持久编辑器同样落
+ *           submit/revert；此前本库只有瞬时分支持行（持久分支提前 return），
+ *           closePersistentEditor 关当前索引经本槽时模型 revert 缺席。 */
+static void xaiv_notifyModelCacheHint(XAbstractItemView* self, int hint)
+{
+    if (!self || !self->m_model) return;
+    if (hint == XItemDelegateEndEditHint_SubmitModelCache)
+        XAbstractItemModel_submit(self->m_model);
+    else if (hint == XItemDelegateEndEditHint_RevertModelCache)
+        XAbstractItemModel_revert(self->m_model);
+}
+
 /** @brief closeEditor 虚槽的**基类缺省**（对标 QAbstractItemView::closeEditor
  *         的 Qt 缺省，qabstractitemview.h:230；qabstractitemview.cpp:2938）。
  *  @details 〔2026-11-25 A1 提槽〕函数体自原公开入口原样搬入（逐条等价）；
@@ -1479,6 +1658,10 @@ static void VXAbstractItemView_closeEditor(XAbstractItemView* self,
         /* 焦点交还视图（Qt 同分支：hadFocus ⇒ setFocus）。 */
         XWidget_setFocus((XWidget*)self);
         XWidget_update((XWidget*)self);
+        /* 〔2026-12-10 L4636〕模型缓存提示同瞬时分支持行（Qt 的 EndEditHint
+         * 在 isPersistent 之外，:2990-3023）——closePersistentEditor 关当前
+         * 索引经此落 model->revert()。 */
+        xaiv_notifyModelCacheHint(self, hint);
         return;
     }
     if (self->m_editor != editor) return;
@@ -1523,13 +1706,10 @@ static void VXAbstractItemView_closeEditor(XAbstractItemView* self,
      * 〔2026-11-21 接线〕此前这两条分支**完全没有** ⇒ 派生模型覆写
      * submit/revert 也永远不会被调用（矩阵 §2 记为「零生产消费端」）。
      * 注：本库的 closeEditor 已自行处理「提交编辑器数据 vs 放弃」
-     * （`submit` 局部量 → xaiv_commitCore），这里只补 Qt 的模型级通知。 */
-    if (self->m_model) {
-        if (hint == XItemDelegateEndEditHint_SubmitModelCache)
-            XAbstractItemModel_submit(self->m_model);
-        else if (hint == XItemDelegateEndEditHint_RevertModelCache)
-            XAbstractItemModel_revert(self->m_model);
-    }
+     * （`submit` 局部量 → xaiv_commitCore），这里只补 Qt 的模型级通知。
+     * 〔2026-12-10 L4636〕提示体抽成 xaiv_notifyModelCacheHint，持久分支
+     * （上方）同样转发——Qt 的 EndEditHint 处理对持久编辑器同样生效。 */
+    xaiv_notifyModelCacheHint(self, hint);
 }
 
 /** @brief 关闭编辑器公开入口：按虚槽分派（对标 qabstractitemview.h:230 的
@@ -1562,13 +1742,23 @@ bool XAbstractItemView_itemsEditable(const XAbstractItemView* self)
 void XAbstractItemView_setItemDelegate(XAbstractItemView* self,
                                        void* delegate)
 {
+    void* old;
     if (!self || self->m_itemDelegate == delegate) return;
-    /* 委托以借用指针承载，参与**编辑路径**的委托解析
-       （行级 → 列级 → 本指针 → 内建默认委托，见 xaiv_resolveDelegate）。
-       绘制面是否消费由各派生视图的 paintEvent 自行决定（本基类无 paintEvent）。
-       同 Qt 委托变化后刷新视口（本库简化为整个视图 update）。 */
+    /* 〔2026-12-11 VIEW delegate〕对标 Qt QAbstractItemView::setItemDelegate
+     * （qabstractitemview.cpp:856-874）：旧委托引用计数归 0 ⇒ 摘三信号；
+     * 新委托首次被本视图引用 ⇒ 挂三信号（commitData/closeEditor → 视图槽，
+     * sizeHintChanged → doItemsLayout）。NULL 作为"清除视图级委托"照常
+     * 收下，**不懒建编辑委托**（懒建只在 xaiv_resolveDelegate 的编辑路径）。 */
+    old = self->m_itemDelegate;
+    if (old && xaiv_delegateRefCount(self, old) == 1)
+        xaiv_unwireDelegate(self, (XItemDelegate*)old);
     self->m_itemDelegate = delegate;
+    if (delegate && xaiv_delegateRefCount(self, delegate) == 1)
+        xaiv_wireDelegate(self, (XItemDelegate*)delegate);
     XWidget_update((XWidget*)self);
+    /* Qt :873 是 doDelayedItemsLayout()（延迟到事件循环），**不是**同步
+     * 重排；同步会把「设委托」变成一次立即全量测量（本批实测探针
+     * 4→8）。X 无独立延迟队列，交给下一次布局访问惰性重算。 */
 }
 
 void* XAbstractItemView_itemDelegate(const XAbstractItemView* self)
@@ -1600,10 +1790,15 @@ void XAbstractItemView_setItemDelegateForColumn(XAbstractItemView* self,
     if (!xaiv_delegateEnsure(&self->m_columnDelegates, column)) return;
     slot = (void**)XVector_at_base(&self->m_columnDelegates, column);
     if (*slot == delegate) return;
-    /* 委托体系未建：仅存指针（借用，不析构、不虚分派）；NULL=清除该列
-     * 覆盖回落默认委托。同 Qt 委托变化后刷新视口。 */
+    /* 〔2026-12-11 VIEW delegate〕同 setItemDelegate 的引用计数摘挂
+     * （对标 Qt setItemDelegateForColumn，qabstractitemview.cpp:987-1005）。 */
+    if (*slot && xaiv_delegateRefCount(self, *slot) == 1)
+        xaiv_unwireDelegate(self, (XItemDelegate*)*slot);
     *slot = delegate;
+    if (delegate && xaiv_delegateRefCount(self, delegate) == 1)
+        xaiv_wireDelegate(self, (XItemDelegate*)delegate);
     XWidget_update((XWidget*)self);
+    /* 同 setItemDelegate：Qt doDelayedItemsLayout 延迟到事件循环。 */
 }
 
 void* XAbstractItemView_itemDelegateForColumn(const XAbstractItemView* self,
@@ -1623,9 +1818,15 @@ void XAbstractItemView_setItemDelegateForRow(XAbstractItemView* self,
     if (!xaiv_delegateEnsure(&self->m_rowDelegates, row)) return;
     slot = (void**)XVector_at_base(&self->m_rowDelegates, row);
     if (*slot == delegate) return;
-    /* 行级优先于列级（同 Qt itemDelegate(index) 解析顺序）；当前仅承载。 */
+    /* 行级优先于列级（同 Qt itemDelegate(index) 解析顺序）；引用计数摘挂
+     * 同列级（对标 Qt setItemDelegateForRow，qabstractitemview.cpp:935-953）。 */
+    if (*slot && xaiv_delegateRefCount(self, *slot) == 1)
+        xaiv_unwireDelegate(self, (XItemDelegate*)*slot);
     *slot = delegate;
+    if (delegate && xaiv_delegateRefCount(self, delegate) == 1)
+        xaiv_wireDelegate(self, (XItemDelegate*)delegate);
     XWidget_update((XWidget*)self);
+    /* 同 setItemDelegate：Qt doDelayedItemsLayout 延迟到事件循环。 */
 }
 
 void* XAbstractItemView_itemDelegateForRow(const XAbstractItemView* self,
@@ -2232,6 +2433,24 @@ void XAbstractItemView_closePersistentEditor(XAbstractItemView* self,
     editor = (editorSlot ? *editorSlot : NULL);
     delegate = xaiv_resolveDelegate(self, row, col);
     if (editor) {
+        /* 〔2026-12-10 L4636〕关**当前索引**先走 closeEditor 虚槽（Qt
+         * qabstractitemview.cpp:3257-3267 原文：
+         * `if (index == selectionModel()->currentIndex())
+         *      closeEditor(editor, QAbstractItemDelegate::RevertModelCache);`
+         * 随后 `d->persistent.remove + removeEditor + releaseEditor`
+         * （:3263-3265）⇒ 顺序照 Qt：先 closeEditor 再 remove/release）。
+         * 基类缺省的持久分支交还焦点、RevertModelCache 落
+         * model->revert()（:3014-3020，经 xaiv_notifyModelCacheHint）；
+         * 此前 X 直接 hide+destroy，绕过 closeEditor 虚槽与模型 revert。
+         * 非当前索引不调（Qt 同）；setIndexWidget 的静态条目控件不是
+         * 委托编辑器，不灌 setEditorData（Qt updateEditorData 首道
+         * isStatic 门同款口径）⇒ 不走本链。closeEditor 对持久分支不销毁
+         * 编辑器，销毁仍由下方 hide+destroy 完成。 */
+        bool isStatic = (staticFlag && *staticFlag) ? true : false;
+        if (!isStatic && row == self->m_currentRow &&
+            col == self->m_currentColumn)
+            XAbstractItemView_closeEditor(
+                self, editor, XItemDelegateEndEditHint_RevertModelCache);
         /* [2026-11-24 V5 收口] 关闭**不写回模型**（Qt 口径：
          * qabstractitemview.cpp:3257-3268 走 closeEditor(RevertModelCache)/
          * releaseEditor，只有 delegate 的 commitData 才落模型）。此前
@@ -2497,8 +2716,9 @@ void* XAbstractItemView_indexWidget(const XAbstractItemView* self,
  *   多视图交替键入时前缀互相污染）；
  * - 容量 XABSTRACTITEMVIEW_SEARCH_CAPACITY 字节（含结尾 NUL），超出
  *   容量的追加字符被丢弃；
- * - 2000ms 内连续调用累积前缀，超时自动重置为本次文本。 */
-#define XAIV_SEARCH_INTERVAL_MS 2000
+ * - 400ms 内连续调用累积前缀（Qt QApplication::keyboardInputInterval()
+ *   缺省 400ms，qabstractitemview.cpp:3085），首次/超时/空串重置为本次文本。 */
+#define XAIV_SEARCH_INTERVAL_MS 400
 
 /** @brief 清空本视图的键盘搜索累积前缀。 */
 static void xaiv_searchReset(XAbstractItemView* self)
@@ -2551,27 +2771,31 @@ static void xaiv_searchAppend(XAbstractItemView* self, const char* text,
  *           qabstractitemview_p.h:258-260（`flags & ItemIsEnabled`）。
  *           未命中的行由「匹配扫描」自行前进（Qt 的 `model->match()`
  *           内部推进，不经 sibling），与 Qt 结构一致。
- *  @param self 视图（借用；内部用 m_searchPrefix/m_currentRow）。
+ *  @param self 视图（借用；内部用 m_searchPrefix）。
  *  @param col  起始列（当前列；越界回落 0）。
+ *  @param startRow 起始行（Qt keyboardSearch 的 start；新搜索/同键重复时
+ *                  调用方已做 skipRow=+1 回绕）。
  *  @param outRow 命中行输出（必填）。
  *  @param outCol 命中列输出（必填；派生 sibling 可改写扫描列）。
- *  @return 找到「命中且可用」的索引返回 true；否则 false。 */
+ *  @return 找到「命中且可用」的索引返回 true；否则 false。
+ *  @note 空前缀（m_searchPrefixLen==0）不再早退：XStrstr(cell,"")==cell，
+ *        与 Qt 空串 match 命中一切同口径（空串可移动到下一项）。 */
 static bool xaiv_searchHitIndex(const XAbstractItemView* self, int col,
-                                int* outRow, int* outCol)
+                                int startRow, int* outRow, int* outCol)
 {
     int rows;
     int start;
     int row;
     int curCol = col;
     int i;
-    if (!self->m_model || self->m_searchPrefixLen == 0) return false;
+    if (!self->m_model) return false;
     /* 〔view-root〕键盘搜索在**根下**枚举（Qt keyboardSearch 以
      * d->model->index(row,c,d->root) 扫描，qabstractitemview.cpp:3077+）。 */
     rows = XAbstractItemView_rootRowCount(self);
     if (rows <= 0) return false;
     if (curCol < 0 || curCol >= XAbstractItemView_rootColumnCount(self))
         curCol = 0;
-    start = self->m_currentRow + 1;
+    start = startRow;
     if (start < 0 || start >= rows) start = 0;
     row = start;
     for (i = 0; i < rows; ++i) {
@@ -2609,51 +2833,80 @@ static bool xaiv_searchHitIndex(const XAbstractItemView* self, int col,
     return false;
 }
 
-/** @brief keyboardSearch 虚槽的**基类缺省**（对标 QAbstractItemView::
- *         keyboardSearch 的 Qt 缺省，qabstractitemview.cpp:3074+：
- *         空串/超keyboardInputInterval 复位累积前缀 → 前缀匹配当前项 →
- *         命中则设当前索引并滚动过去；无命中回退为仅本次键入文本重搜）。
- *  @details 本库按平面 (row,col) 承载：搜索在当前列做前缀匹配（Qt 是
- *           QString 前缀匹配），命中后设当前索引 + 滚动到该行。
- *           〔2026-11-25 G2 消费〕「命中但禁用」的跳过走
- *           `xaiv_searchHitIndex`，其前进步骤消费
- *           `XAbstractItemModel_sibling` 虚槽（Qt
- *           qabstractitemview.cpp:3133）——派生模型覆写 sibling 即可改写
- *           视图键盘搜索的扫描去向。 */
+/** @brief keyboardSearch 虚槽的**基类缺省**（Qt 6.8 原文
+ *         qabstractitemview.cpp:3074-3135）。
+ *  @details 逐条对应 Qt 判据：
+ *    - 400ms（QApplication::keyboardInputInterval 缺省）内连续调用**累积**
+ *      前缀；首次/超时/空串复位为本次文本（:3084-3091）。
+ *    - 起点 start = 当前索引（有效时），无效则 (0,0)（:3079-3080）；
+ *      新搜索或「同键重复」（aaaaa）时 skipRow=起点下一行（:3092-3106）。
+ *    - 环形匹配，命中且 ItemIsEnabled 才 setCurrentIndex + scrollTo
+ *      （:3114-3124）；**命中禁用**经 sibling 前进（:3133）；
+ *      **无命中不回退重搜**（Qt 原文无此分支，旧 X 回退已删除）。
+ *    - 空串可移动：空前缀匹配一切 ⇒ 起点处（或 skipRow 后）第一项成为
+ *      新当前项（:3084/:3112）；X 的 bool 返回按「非空前缀命中」约定
+ *      给 false，但**移动照做**。
+ *      〔2026-11-25 G2 消费〕禁用跳过经 xaiv_searchHitIndex 消费
+ *      XAbstractItemModel_sibling 虚槽。 */
 static bool VXAbstractItemView_keyboardSearch(XAbstractItemView* self,
                                               const char* text)
 {
     size_t textLen;
     int64_t nowMs;
+    size_t i;
     int col;
+    int startRow;
     int hitRow = -1;
     int hitCol = -1;
     bool found;
-    if (!self) return false;
-    if (!text || text[0] == '\0') {
-        xaiv_searchReset(self);
-        return false;
-    }
-    textLen = XStrlen(text);
+    bool timeWasValid;
+    bool fresh;
+    bool skipRow;
+    bool sameKey;
+    char last;
+    if (!self || !self->m_model) return false;
+    textLen = text ? XStrlen(text) : 0;
     nowMs = XDateTime_currentMSecsSinceEpoch();
-    if (self->m_searchPrefixLen > 0 &&
-        nowMs - self->m_searchLastMs > XAIV_SEARCH_INTERVAL_MS)
+    timeWasValid = self->m_searchLastMs > 0;
+    fresh = (textLen == 0) || !timeWasValid ||
+            (nowMs - self->m_searchLastMs > XAIV_SEARCH_INTERVAL_MS);
+    /* Qt :3084-3091：新搜索（含空串）复位前缀并因当前项有效而跳过起点。 */
+    if (fresh) {
         xaiv_searchReset(self);
-    xaiv_searchAppend(self, text, textLen);
-    self->m_searchLastMs = nowMs;
-    col = self->m_currentColumn;
-    if (col < 0) col = 0; /* 无当前列时在首列搜索（与命中后移动保持一致）。 */
-    found = xaiv_searchHitIndex(self, col, &hitRow, &hitCol);
-    if (!found && (size_t)self->m_searchPrefixLen > textLen) {
-        /* 同 Qt：累积前缀无命中时回退为仅本次键入文本重新搜索。 */
-        xaiv_searchReset(self);
-        xaiv_searchAppend(self, text, textLen);
-        found = xaiv_searchHitIndex(self, col, &hitRow, &hitCol);
+        skipRow = self->m_currentRow >= 0 && self->m_currentColumn >= 0;
+    } else {
+        skipRow = false;
     }
+    xaiv_searchAppend(self, text ? text : "", textLen);
+    self->m_searchLastMs = nowMs;
+    /* Qt :3094-3106：同键重复（aaaaa）也跳过起点。 */
+    sameKey = false;
+    if (self->m_searchPrefixLen > 1) {
+        last = self->m_searchPrefix[self->m_searchPrefixLen - 1];
+        sameKey = true;
+        for (i = 0; i < (size_t)self->m_searchPrefixLen; ++i) {
+            if (self->m_searchPrefix[i] != last) {
+                sameKey = false;
+                break;
+            }
+        }
+    }
+    if (sameKey) skipRow = true;
+    col = self->m_currentColumn;
+    if (col < 0) col = 0; /* 无当前列时在首列搜索（Qt start=index(0,0,root)）。 */
+    startRow = self->m_currentRow;
+    if (skipRow) {
+        ++startRow;
+        if (startRow >= XAbstractItemView_rootRowCount(self)) startRow = 0;
+    }
+    found = xaiv_searchHitIndex(self, col, startRow, &hitRow, &hitCol);
     if (!found) return false;
+    /* 命中（含空前缀命中）一律移动当前项并滚动——空串在 Qt 里也能移动。 */
     XAbstractItemView_setCurrentIndex(self, hitRow, hitCol);
     XAbstractItemView_scrollTo(self, hitRow, hitCol);
-    return true;
+    /* 空串是 Qt 的"重置拍"（有移动副作用），本库 bool 语义为「非空前缀
+     * 命中」，故空串返回 false（形状差异，不违背 Qt 的 void 返回）。 */
+    return textLen != 0;
 }
 
 /** @brief 键盘搜索对外入口：按虚表槽分派（对标 `virtual void
@@ -2928,14 +3181,49 @@ static void XAbstractItemView_updateAutoScrollPointer(XAbstractItemView* self,
     }
 }
 
+/** @brief 捕获视口左上条目，供滚动模式换档钉顶复用。
+ *  @details 对齐 Qt 6.8.3 setVerticalScrollMode
+ *           （qabstractitemview.cpp:1297-1311）:1303
+ *           `QModelIndex topLeft = indexAt(QPoint(0, 0));`——必须在模式位
+ *           改变**之前**取（Pixel⇄Item 换算会移位内容）。派生视图 indexAt
+ *           按视口坐标命中（滚动中即当前最上可见条目）；无模型/空根时回
+ *           (-1,-1)，下游 scrollToHint 负坐标守卫同 Qt scrollTo(无效索引)
+ *           空操作。 */
+static void xaiv_scrollModeCaptureTopLeft(XAbstractItemView* self,
+                                          int* outRow, int* outCol)
+{
+    *outRow = -1;
+    *outCol = -1;
+    (void)XAbstractItemView_indexAt_base(self, 0, 0, outRow, outCol);
+}
+
+/** @brief 把换档前捕获的左上条目钉回顶端。
+ *  @details 对齐 Qt 6.8.3 :1310 `scrollTo(topLeft,
+ *           QAbstractItemView::PositionAtTop);`，在模式位与步进同步**之后**
+ *           调用。无效索引由 scrollToHint 自身空操作。 */
+static void xaiv_scrollModeRestoreTopLeft(XAbstractItemView* self,
+                                          int row, int col)
+{
+    XAbstractItemView_scrollToHint(self, row, col,
+                                   XAbstractItemViewScrollHint_PositionAtTop);
+}
+
 void XAbstractItemView_setVerticalScrollMode(XAbstractItemView* self, int mode)
 {
+    int topLeftRow;
+    int topLeftCol;
     if (!self) return;
+    /* Qt :1301-1302 同值早退在捕获/scrollTo 之前 ⇒ 同值换档不滚。 */
     if (self->m_verticalScrollMode == (uint8_t)mode) return;
+    /* 〔2026-12-10 L4604〕Qt :1303：换档前捕获视口左上条目。 */
+    xaiv_scrollModeCaptureTopLeft(self, &topLeftRow, &topLeftCol);
     self->m_verticalScrollMode = (uint8_t)mode;
     /* 对齐 Qt setVerticalScrollMode（qabstractitemview.cpp:1297-1312）：
      * 切换模式后重新同步 singleStep（逐条目 = 条目尺寸）。 */
     XAbstractItemView_syncScrollSteps(self);
+    /* 〔2026-12-10 L4604〕Qt :1310：模式实际变化分支把该条目钉回顶端；
+     * 此前本入口只换模式位+步进，滚动位置原地（F1 仅修了 reset 转调链）。 */
+    xaiv_scrollModeRestoreTopLeft(self, topLeftRow, topLeftCol);
 }
 int XAbstractItemView_verticalScrollMode(const XAbstractItemView* self)
 { return self ? self->m_verticalScrollMode
@@ -2957,6 +3245,8 @@ int XAbstractItemView_horizontalScrollMode(const XAbstractItemView* self)
 void XAbstractItemView_resetVerticalScrollMode(XAbstractItemView* self)
 {
     int hint;
+    int topLeftRow;
+    int topLeftCol;
     if (!self) return;
     /* 〔L4596〕Qt resetVerticalScrollMode（qabstractitemview.cpp:1319-1324，
      * :1321 `style()->styleHint(SH_ItemView_ScrollMode)`；构造缺省同源
@@ -2972,8 +3262,13 @@ void XAbstractItemView_resetVerticalScrollMode(XAbstractItemView* self)
                                  XStyleSH_ItemView_ScrollMode, NULL,
                                  (const XWidget*)self);
     if (self->m_verticalScrollMode == (uint8_t)hint) return;
+    /* 〔2026-12-10 L4603/L4604〕Qt :1303 换档前捕获视口左上条目、:1310
+     * 换档后钉回顶端；与 setVerticalScrollMode 共用同一助手（reset 经
+     * set 转调，两条入口语义逐位同源）。同值早退（上方 return）不滚。 */
+    xaiv_scrollModeCaptureTopLeft(self, &topLeftRow, &topLeftCol);
     self->m_verticalScrollMode = (uint8_t)hint;
     XAbstractItemView_syncScrollSteps(self);
+    xaiv_scrollModeRestoreTopLeft(self, topLeftRow, topLeftCol);
     XWidget_update((XWidget*)self);
 }
 
@@ -3029,8 +3324,29 @@ void XAbstractItemView_setDragDropMode(XAbstractItemView* self, int mode)
          mode == XAbstractItemViewDragDropMode_InternalMove));
 }
 int XAbstractItemView_dragDropMode(const XAbstractItemView* self)
-{ return self ? self->m_dragDropMode
-              : (int)XAbstractItemViewDragDropMode_NoDragDrop; }
+{
+    bool drag;
+    bool drop;
+    if (!self) return (int)XAbstractItemViewDragDropMode_NoDragDrop;
+    /* 〔2026-12-11 VIEW 对齐〕Qt getter 不直接读存储值，而是按当前
+     * dragEnabled/acceptDrops 两开关现算三态，只有两路都开且存储值为
+     * InternalMove 时保留 InternalMove（qabstractitemview.cpp:1544-1562）：
+     *   都不开 -> NoDragDrop；只拖 -> DragOnly；只收 -> DropOnly；
+     *   都开 -> InternalMove（若存储值即它）否则 DragDrop。
+     * 外部直接 setDragEnabled/setAcceptDrops 后本 getter 必须跟着变。 */
+    drag = XAbstractItemView_dragEnabled(self);
+    drop = XWidget_acceptDrops((const XWidget*)self);
+    if (!drag && !drop)
+        return (int)XAbstractItemViewDragDropMode_NoDragDrop;
+    if (drag && !drop)
+        return (int)XAbstractItemViewDragDropMode_DragOnly;
+    if (!drag && drop)
+        return (int)XAbstractItemViewDragDropMode_DropOnly;
+    return self->m_dragDropMode ==
+                   (uint8_t)XAbstractItemViewDragDropMode_InternalMove
+               ? (int)XAbstractItemViewDragDropMode_InternalMove
+               : (int)XAbstractItemViewDragDropMode_DragDrop;
+}
 
 void XAbstractItemView_setDragDropOverwriteMode(XAbstractItemView* self,
                                                 bool overwrite)
@@ -3708,12 +4024,20 @@ static void VXAbstractItemView_setModel(XAbstractItemView* self,
                              (XObject*)self, xaiv_modelDestroyedSlot);
         XObject_disconnect(m, XSignal(XAbstractItemModel_dataChanged_signal),
                              (XObject*)self, xaiv_modelRefreshSlot);
+        /* 〔2026-12-08 B8②③〕dataChanged 槽已提为解码薄壳
+         * xaiv_dataChangedSlot（提槽前旧连接槽名顺带在此补一条断链——
+         * 旧行按 xaiv_modelRefreshSlot 断 dataChanged 是错位写点、恒空操作，
+         * 新模型侧连接已是 xaiv_dataChangedSlot，不补则换模型后旧槽残留）。 */
+        XObject_disconnect(m, XSignal(XAbstractItemModel_dataChanged_signal),
+                             (XObject*)self, xaiv_dataChangedSlot);
+        XObject_disconnect(m, XSignal(XAbstractItemModel_rowsAboutToBeRemoved_signal),
+                             (XObject*)self, xaiv_rowsAboutToBeRemovedSlot);
         XObject_disconnect(m, XSignal(XAbstractItemModel_rowsInserted_signal),
                              (XObject*)self, xaiv_modelRefreshSlot);
         XObject_disconnect(m, XSignal(XAbstractItemModel_rowsRemoved_signal),
                              (XObject*)self, xaiv_modelRefreshSlot);
         XObject_disconnect(m, XSignal(XAbstractItemModel_modelReset_signal),
-                             (XObject*)self, xaiv_modelRefreshSlot);
+                             (XObject*)self, xaiv_modelResetSlot);
         XObject_disconnect(m, XSignal(XAbstractItemModel_columnsInserted_signal),
                              (XObject*)self, xaiv_modelRefreshSlot);
         XObject_disconnect(m, XSignal(XAbstractItemModel_columnsRemoved_signal),
@@ -3732,6 +4056,21 @@ static void VXAbstractItemView_setModel(XAbstractItemView* self,
                              (XObject*)self, xaiv_modelColsMovedFollowSlot);
     }
     self->m_model = model;
+    /* 〔2026-12-09 B8③ 返修〕行删除前置信号**先于**选择模型绑定接线：
+     * Qt 的 setModel 在 qabstractitemview.cpp:738-739 接视图槽、
+     * :759-768 才构造 QItemSelectionModel；本函数下方先建 ns 再统一
+     * 接线，若不提前接，选择模型的同名槽（XItemSelectionModel.c 的
+     * xism_modelRowsAboutToBeRemovedSlot）会先跑并按 start-1 迁移
+     * current ⇒ SingleSelection 的「块后首个可见+启用行优先」口径丢失。
+     * 提前接线后视图槽先执行：其 setCurrentIndex(next) 把 current 落到
+     * 块外（删前坐标），选择模型槽看到 current 已出块不再二次迁移。 */
+    if (model) {
+        (void)XObject_connect(
+            (XObject*)model,
+            XSignal(XAbstractItemModel_rowsAboutToBeRemoved_signal),
+            (XObject*)self, xaiv_rowsAboutToBeRemovedSlot,
+            XConnectionType_Direct);
+    }
     /* 行/列变化入口同步：模型替换使全部 (row,col) 失效，释放编辑器表
      * （持久编辑器 + setIndexWidget 条目控件**同表**）与 role 叠加存储表
      * （控件所有权归视图 ⇒ 随收回一并 deleteLater，同 Qt setModel→reset
@@ -3806,12 +4145,18 @@ static void VXAbstractItemView_setModel(XAbstractItemView* self,
                            xaiv_modelDestroyedSlot);
         XAIV_MODEL_CONNECT(XAbstractItemModel_dataChanged_signal,
                            xaiv_dataChangedSlot);
+        /* 〔2026-12-08 B8③ / 2026-12-09 返修〕行删除前置信号的连接已上移
+         * 到「模型赋值之后、选择模型创建之前」（连接顺序须与 Qt
+         * qabstractitemview.cpp:738-739 先于 :759-768 一致）——此处不再
+         * 重复连接（重复 Direct 连接会让视图槽跑两遍）。 */
         XAIV_MODEL_CONNECT(XAbstractItemModel_rowsInserted_signal,
                            xaiv_modelRefreshSlot);
         XAIV_MODEL_CONNECT(XAbstractItemModel_rowsRemoved_signal,
                            xaiv_modelRefreshSlot);
+        /* 〔2026-12-11 VIEW modelReset〕整体复位（Qt :752-753 → reset），
+         * 不再走只夹当前行的 xaiv_modelRefreshSlot。 */
         XAIV_MODEL_CONNECT(XAbstractItemModel_modelReset_signal,
-                           xaiv_modelRefreshSlot);
+                           xaiv_modelResetSlot);
         XAIV_MODEL_CONNECT(XAbstractItemModel_columnsInserted_signal,
                            xaiv_modelRefreshSlot);
         XAIV_MODEL_CONNECT(XAbstractItemModel_columnsRemoved_signal,
@@ -3874,6 +4219,20 @@ static void xaiv_modelRefreshSlot(XObject* receiver, XVarList* args)
      * （对标 Qt 结构信号处理器里的 updateEditorGeometries）。 */
     XAbstractItemView_updateEditorGeometries(view);
     XWidget_update((XWidget*)view);
+}
+
+/** @brief 模型 modelReset 信号槽：视图 reset（对标 Qt
+ *         qabstractitemview.cpp:752-753 `connect(model, modelReset,
+ *         this, &QAbstractItemView::reset)`）。
+ *        旧接线把 modelReset 接到 xaiv_modelRefreshSlot，只把当前行夹到
+ *        新行数 ⇒ 选区与根索引残留、当前项不真复位；这里改接**虚表 reset
+ *        入口**，派生视图（树展开/隐藏行、表隐藏列）的覆写自动生效。 */
+static void xaiv_modelResetSlot(XObject* receiver, XVarList* args)
+{
+    XAbstractItemView* view = (XAbstractItemView*)receiver;
+    (void)args;
+    if (!view) return;
+    XAbstractItemView_reset(view);
 }
 
 /** @brief 区间内已开编辑器重载 setEditorData（Qt QAbstractItemViewPrivate::
@@ -3957,37 +4316,62 @@ static void xaiv_updateEditorDataRange(XAbstractItemView* self, int tlRow,
     }
 }
 
-/** @brief dataChanged 窄化槽：单格内容变更只失效该格可视矩形。
+/** @brief dataChanged 信号解码薄壳：解五参载荷后转调虚槽分派入口
+ *         〔2026-12-08 B8② 提槽，A1 提槽同款「薄壳只解码」〕。 */
+static void xaiv_dataChangedSlot(XObject* receiver, XVarList* args)
+{
+    XAbstractItemView* view = (XAbstractItemView*)receiver;
+    if (!view || !args) return;
+    /* Qt 五参数形状：左上 (row,col) + 右下 (row,col) + roles 位掩码。
+     * XVarList_args_5 内含 XVarList_start（重置共享游标）+ 声明。 */
+    XVarList_args_5(args, int, r1, int, c1, int, r2, int, c2, int, roles);
+    XAbstractItemView_dataChanged_base(view, r1, c1, r2, c2, roles);
+}
+
+/** @brief dataChanged 虚槽的**基类缺省**：变更区间窄化失效 + 区间编辑器
+ *         刷新，外加 roles 差异化闸（B8②，台账 §六「roles 载荷分发」收口）。
  *  @details 对标 Qt QAbstractItemView::dataChanged → d->update(变更
  *           索引区间)；此前与结构信号共用整视图刷新槽——模型里写一格
  *           （真机轮询 10ms 逐格写）就把整表拖成视口带整刷，触摸阵发
  *           与稳态 CPU 的大头之一。格滚出视口/越界（visualRect 失败）
  *           即免失效；当前索引越界收敛与编辑器失效是结构变化语义，
- *           留在共享刷新槽（rows/cols/reset/layout）不在此重复。 */
-static void xaiv_dataChangedSlot(XObject* receiver, XVarList* args)
+ *           留在共享刷新槽（rows/cols/reset/layout）不在此重复。
+ *
+ *           [B8② roles 差异化闸] Qt 基类对 roles 是 `Q_UNUSED`
+ *           （qabstractitemview.cpp:3412）——roles 的 Qt 真实消费方是
+ *           QHeaderView::dataChanged 的段尺寸闸（qheaderview.cpp:3089-3119
+ *           roles 空才全量、否则只认 Display/Decoration/SizeHint/Font/
+ *           ≥UserRole 才动段尺寸）。本库按同思路在基类槽入口做
+ *           「可视/不可视」二分：
+ *           ① roles == 0（未指明 = 全部角色，同模型发射侧口径）⇒ 全量
+ *              既有语义（区间失效 + 编辑器刷新），逐位不变；
+ *           ② roles 命中任一**可视角色** ⇒ 同全量既有语义。可视集 =
+ *              Display(0)/Decoration(1)/Edit(2)/Font(6)/TextAlignment(7)/
+ *              Background(8)/Foreground(9)/CheckState(10)/SizeHint(13)
+ *              + UserRole(256) 及以上 + **未知位**（保守：自定义委托
+ *              可能画任意角色，不知即重绘）；任务书点名的 Display/
+ *              Decoration/CheckState 三角色全在可视集 ⇒ 重绘照旧；
+ *           ③ roles 只含**不可视角色**（ToolTip(3)/StatusTip(4)/
+ *              WhatsThis(5)）⇒ 整槽跳过：不失效区间、不刷编辑器——
+ *              这些角色不进绘制通道（ToolTip 走 viewportEvent 咨询
+ *              通道实时取数），重绘是白刷。 */
+static void VXAbstractItemView_dataChanged(XAbstractItemView* self, int topRow,
+                                           int topCol, int bottomRow,
+                                           int bottomCol, int roles)
 {
-    XAbstractItemView* view = (XAbstractItemView*)receiver;
     XRect topLeft;
     XRect bottomRight;
     XRect dirty;
-    int topRow = -1;
-    int topCol = -1;
-    int bottomRow = -1;
-    int bottomCol = -1;
-    if (!view || !args) return;
-    /* Qt 五参数形状：左上 (row,col) + 右下 (row,col) + roles（roles 本槽
-       不参与失效判定）。 */
-    XVarList_args_5(args, int, r1, int, c1, int, r2, int, c2, int, roles);
-    (void)roles;
-    topRow = r1;
-    topCol = c1;
-    bottomRow = r2;
-    bottomCol = c2;
+    /* 不可视角色位集 = 1<<ToolTip | 1<<StatusTip | 1<<WhatsThis = 0x38。 */
+    const int XAIV_INVISIBLE_ROLES = (1 << 3) | (1 << 4) | (1 << 5);
+    if (!self) return;
+    if (roles != 0 && (roles & ~XAIV_INVISIBLE_ROLES) == 0)
+        return;   /* 纯不可视角色变更：无可见变化可绘（差异化跳过）。 */
     if (topRow < 0 || topCol < 0) return;
     if (bottomRow < topRow) bottomRow = topRow;
     if (bottomCol < topCol) bottomCol = topCol;
-    if (!XAbstractItemView_visualRect_base(view, topRow, topCol, &topLeft)) return;
-    if (!XAbstractItemView_visualRect_base(view, bottomRow, bottomCol,
+    if (!XAbstractItemView_visualRect_base(self, topRow, topCol, &topLeft)) return;
+    if (!XAbstractItemView_visualRect_base(self, bottomRow, bottomCol,
                                       &bottomRight)) return;
     /* 变化区间取两角并集（对标 QAbstractItemView::dataChanged 按
        topLeft..bottomRight 区间失效）——单格时两角相同，与旧口径等价。 */
@@ -4011,9 +4395,237 @@ static void xaiv_dataChangedSlot(XObject* receiver, XVarList* args)
      * 的静态条目控件，:3309/:3325），**持久与瞬时编辑器都刷**；旧实现传
      * includeTransient=false ⇒ 漏刷瞬时编辑器（方向相反的偏差；经 Qt 6.8
      * 探针实证：持久/瞬时都变、setIndexWidget 控件不变）。 */
-    xaiv_updateEditorDataRange(view, topRow, topCol, bottomRow, bottomCol,
+    xaiv_updateEditorDataRange(self, topRow, topCol, bottomRow, bottomCol,
                                true);
-    XWidget_updateRect((XWidget*)view, &dirty);
+    XWidget_updateRect((XWidget*)self, &dirty);
+}
+
+/** @brief dataChanged 虚槽对外唯一入口：按虚表槽分派（「虚函数入口只留
+ *         `_base`」定案，同 XAbstractItemView_edit_base 契约；未绑虚表或
+ *         槽未注册时回落基类缺省）。 */
+void XAbstractItemView_dataChanged_base(XAbstractItemView* self, int topRow,
+                                        int topCol, int bottomRow,
+                                        int bottomCol, int roles)
+{
+    if (!self) return;
+    /* 存在性探针用 bool 形（void 返回的槽不能取值判空，与
+     * updateGeometries_base 同款写法），命中后再按真实签名分派。 */
+    if (!XClassGetVtable((XClass*)self) ||
+        !XClassGetVirtualFunc(self, EXAbstractItemView_DataChanged, bool)) {
+        VXAbstractItemView_dataChanged(self, topRow, topCol, bottomRow,
+                                       bottomCol, roles);
+        return;
+    }
+    XClassGetVirtualFunc(self, EXAbstractItemView_DataChanged,
+                         void (*)(XAbstractItemView*, int, int, int, int,
+                                  int))(self, topRow, topCol, bottomRow,
+                                        bottomCol, roles);
+}
+
+/** @brief rowsAboutToBeRemoved 信号解码薄壳：解 (first,last) 闭区间后转调
+ *         虚槽分派入口（B8③，A1 提槽同款「薄壳只解码」）。 */
+static void xaiv_rowsAboutToBeRemovedSlot(XObject* receiver, XVarList* args)
+{
+    XAbstractItemView* view = (XAbstractItemView*)receiver;
+    if (!view || !args) return;
+    /* XVarList_args_2 内含 XVarList_start（重置共享游标）+ 声明，
+     * 不可再预声明同名局部（会重定义）。 */
+    XVarList_args_2(args, int, first, int, last);
+    XAbstractItemView_rowsAboutToBeRemoved_base(view, first, last);
+}
+
+/** @brief 「可见 + 启用」行判定（Qt rowsAboutToBeRemoved 的
+ *         `!isIndexHidden(next) && d->isIndexEnabled(next)` 对位，
+ *         qabstractitemview.cpp:3514/:3531）：isIndexHidden 走虚槽
+ *         （派生视图按自身隐藏语义覆写）、启用位查模型 flags。 */
+static bool xaiv_rowVisibleEnabled(const XAbstractItemView* self, int row)
+{
+    int col;
+    if (!self || !self->m_model) return false;
+    if (XAbstractItemView_isIndexHidden_base(self, row, 0)) return false;
+    col = self->m_currentColumn >= 0 ? self->m_currentColumn : 0;
+    return (XAbstractItemModel_flags_base(self->m_model, row, col) &
+            XItemFlag_ItemIsEnabled) != 0;
+}
+
+/** @brief rowsAboutToBeRemoved 虚槽的**基类缺省**（B8③，Qt
+ *         qabstractitemview.cpp:3480-3565 对位）：删行**前置**信号里把
+ *         当前项迁到合法位置 + 删除块上的会话编辑器收回。
+ *  @details 载荷是**删前**闭区间 first..last（此刻模型行数尚未收缩，
+ *           xaim_emitRows 在 removeRows 收缩前发，XAbstractItemModel.c:
+ *           2721-2723）⇒ 迁移探测用的行号全是删前口径：
+ *           ① SingleSelection 闸（Qt :3488-3492）：仅单选模式由**视图**
+ *              迁移当前项。迁移目标按 Qt :3506-3536 探测（块后首个可见+
+ *              启用行优先、否则块前向前、仍无 ⇒ 无效），然后走
+ *              `XAbstractItemView_setCurrentIndex(next)` 的**公开入口**
+ *              （Qt :3536 → :1098-1106）：同步选择模型当前索引、按
+ *              selectionCommand 施加 ClearAndSelect（清旧选/选中目标）、
+ *              发射 currentChanged（锚点重置、表格表头高亮、编辑器提交
+ *              等既有链路全部生效）。**不再直写 m_currentRow/Column 镜像**
+ *              （2026-12-09 返修：旧写法会让选择模型 current/选区停在
+ *              已删行 ⇒ 列表/树双高亮、currentIndex 消费方读到已删行）。
+ *              探测行号是删前坐标；平面镜像在选择模型侧的行删除槽静默
+ *              平移后同步落到删后坐标（块后 −块长、块前不动）。
+ *           ② 非单选：Qt 视图不迁移（selection model 自己迁移，
+ *              qitemselectionmodel.cpp:649-664：start-1 优先 → end+1 →
+ *              无效）。本库选择模型已同口径接线；视图另存平面镜像 ⇒
+ *              这里按同一规则把镜像落到删后坐标（若选择模型槽已先行
+ *              迁移——外挂模型连接序在前——则采纳其结果，不二次迁移）。
+ *           ③ 删除块含当前项且删后无剩余行 ⇒ 当前项清空 + 清选区
+ *              （Qt 扁平模型下由选择模型置无效 + 剔除选区，本库等价）。
+ *           ④ 会话编辑器落在删除块内 ⇒ RevertModelCache 收回（Qt
+ *              :3540-3564 删除块编辑器随块收回的对位——单格会话编辑器
+ *              没有编辑器哈希表，一块判定即完整语义）。
+ *           ⑤ 选择锚点随删除平移/失效（Qt 的 currentSelectionStartIndex
+ *              是持久索引，模型机制自动跟随）：块后 −块长、块内清 -1。
+ *           **登记差异**：Qt 首句 setState(CollapsingState)（:3484）不落
+ *           ——本库视图状态机（m_state 2 位）无 Collapsing 值，结构删除
+ *           与信号消费同帧同步完成，无重入窗口。 */
+static void VXAbstractItemView_rowsAboutToBeRemoved(XAbstractItemView* self,
+                                                    int first, int last)
+{
+    int rowCount;
+    int totalToRemove;
+    bool currentInBlock;
+    if (!self || first < 0 || last < first) return;
+    rowCount = XAbstractItemView_rootRowCount(self);
+    if (rowCount <= 0 || first >= rowCount) return;
+    if (last >= rowCount) last = rowCount - 1;   /* 块尾越界钳到界内。 */
+    totalToRemove = last - first + 1;
+    currentInBlock =
+        (self->m_currentRow >= first && self->m_currentRow <= last);
+    if (currentInBlock &&
+        (XAbstractItemViewSelectionMode)self->m_selectionMode ==
+            XAbstractItemViewSelectionMode_SingleSelection) {
+        int col = self->m_currentColumn >= 0 ? self->m_currentColumn : 0;
+        if (rowCount <= totalToRemove) {
+            /* 删后无剩余行：清选区 + 当前项置无效（Qt 扁平模型由选择
+             * 模型删除槽完成同一收口；先清选后置无效 = setCurrentIndex
+             * 内 select 先于 currentChanged 的发射序）。 */
+            if (self->m_selectionModel)
+                XItemSelectionModel_clearSelection(self->m_selectionModel);
+            XAbstractItemView_setCurrentIndex(self, -1, -1);
+            /* 当前项变无效 ⇒ 锚点一并失效（Qt currentChanged 对无效
+             * current 的 `currentSelectionStartIndex = current`，
+             * qabstractitemview.cpp:3832-3835）。 */
+            self->m_selectionAnchorRow = -1;
+            self->m_selectionAnchorCol = -1;
+        } else {
+            int row = last + 1;
+            int found = -1;
+            bool foundAfterBlock = false;
+            /* 向后找首个可见 + 启用行（Qt :3506-3518；当前列保持）。 */
+            while (row < rowCount) {
+                if (xaiv_rowVisibleEnabled(self, row)) {
+                    found = row;
+                    foundAfterBlock = true;
+                    break;
+                }
+                ++row;
+            }
+            if (found < 0) {
+                /* 向前找（Qt :3520-3534）。 */
+                row = first - 1;
+                while (row >= 0) {
+                    if (xaiv_rowVisibleEnabled(self, row)) {
+                        found = row;
+                        break;
+                    }
+                    --row;
+                }
+            }
+            if (found >= 0) {
+                int postRow =
+                    foundAfterBlock ? found - totalToRemove : found;
+                /* Qt :3536 setCurrentIndex(next)：完整公开入口（双写选择
+                 * 模型当前索引 + ClearAndSelect + currentChanged）。目标
+                 * 用**删前**坐标：Qt 的 next 此刻仍是删前索引，选择模型
+                 * 的删除槽随后看到 current 已在块外、只做块后静默平移。 */
+                XAbstractItemView_setCurrentIndex(self, found, col);
+                /* 本库 m_currentRow 是平面 int ⇒ 立即落删后坐标（与选择
+                 * 模型删除槽的 −块长 规则同源）。 */
+                self->m_currentRow = postRow;
+            } else {
+                /* Qt :3536 setCurrentIndex(无效)：SingleSelection 的
+                 * selectionCommand 对无效索引仍是 ClearAndSelect
+                 * （qabstractitemview.cpp:4140-4181）⇒ select 走 Clear
+                 * 分支清空选区（qitemselectionmodel.cpp:1311-1314）。 */
+                if (self->m_selectionModel)
+                    XItemSelectionModel_clearSelection(self->m_selectionModel);
+                XAbstractItemView_setCurrentIndex(self, -1, -1);
+                self->m_selectionAnchorRow = -1;
+                self->m_selectionAnchorCol = -1;
+            }
+        }
+    } else if (currentInBlock) {
+        /* 非单选：视图不迁移（Qt :3488 闸），选择模型自己迁移。本库视图
+         * 另存平面镜像 ⇒ 同步落位；选择模型槽若已先跑（外挂模型连接序
+         * 在前）则直接采纳其删后坐标，避免二次迁移。 */
+        int smRow = -1;
+        int smCol = -1;
+        bool smValid =
+            self->m_selectionModel &&
+            XItemSelectionModel_currentIndex(self->m_selectionModel, &smRow,
+                                             &smCol);
+        if (smValid && !(smRow >= first && smRow <= last) &&
+            smRow != self->m_currentRow) {
+            self->m_currentRow = smRow;
+            self->m_currentColumn = smCol;
+        } else {
+            int newRow = first > 0
+                             ? first - 1
+                             : (last < rowCount - 1 ? last + 1 : -1);
+            int col = self->m_currentColumn >= 0 ? self->m_currentColumn : 0;
+            if (newRow >= 0) {
+                int postRow = newRow > last ? newRow - totalToRemove : newRow;
+                /* 非单选不带选择命令（Qt 选择模型只改 current、不动
+                 * 选区）⇒ NoUpdate。 */
+                XAbstractItemView_setCurrentIndex_2(
+                    self, newRow, col,
+                    (int)XItemSelectionModelSelectionFlag_NoUpdate);
+                self->m_currentRow = postRow;
+                self->m_currentColumn = col;
+            } else {
+                XAbstractItemView_setCurrentIndex_2(
+                    self, -1, -1,
+                    (int)XItemSelectionModelSelectionFlag_NoUpdate);
+                self->m_selectionAnchorRow = -1;
+                self->m_selectionAnchorCol = -1;
+            }
+        }
+    }
+    /* ⑤ 选择锚点：Qt 的 currentSelectionStartIndex 是持久索引 ⇒ 块后
+     *    平移、块内失效；本库平面字段显式同口径。 */
+    if (self->m_selectionAnchorRow >= first &&
+        self->m_selectionAnchorRow <= last) {
+        self->m_selectionAnchorRow = -1;
+        self->m_selectionAnchorCol = -1;
+    } else if (self->m_selectionAnchorRow > last) {
+        self->m_selectionAnchorRow -= totalToRemove;
+    }
+    /* 删除块上的会话编辑器随块收回（Qt :3540-3564 对位）：不写已删坐标
+     * （提交无意义），Revert 放弃分支关闭。 */
+    if (self->m_editor && self->m_editRow >= first && self->m_editRow <= last)
+        XAbstractItemView_closeEditor(self, self->m_editor,
+                                      XItemDelegateEndEditHint_RevertModelCache);
+}
+
+/** @brief rowsAboutToBeRemoved 虚槽对外唯一入口：按虚表槽分派（「虚函数
+ *         入口只留 `_base`」定案；未绑虚表或槽未注册时回落基类缺省）。 */
+void XAbstractItemView_rowsAboutToBeRemoved_base(XAbstractItemView* self,
+                                                 int first, int last)
+{
+    if (!self) return;
+    /* 存在性探针用 bool 形（同 updateGeometries_base），命中后按真实签名分派。 */
+    if (!XClassGetVtable((XClass*)self) ||
+        !XClassGetVirtualFunc(self, EXAbstractItemView_RowsAboutToBeRemoved,
+                              bool)) {
+        VXAbstractItemView_rowsAboutToBeRemoved(self, first, last);
+        return;
+    }
+    XClassGetVirtualFunc(self, EXAbstractItemView_RowsAboutToBeRemoved,
+                         void (*)(XAbstractItemView*, int, int))(self, first,
+                                                                 last);
 }
 
 /** @brief 垂直滚动条 valueChanged 钩子：滚到底 ⇒ canFetchMore/fetchMore
@@ -5523,6 +6135,12 @@ static void VXAbstractItemView_mousePressEvent(XWidget* self, XEvent* event)
     int row;
     int col;
     if (!view || !event) return;
+    /* 〔2026-12-11 VIEW pressed 判据〕Qt mousePressEvent 入口先把
+     * releaseFromDoubleClick 清掉（qabstractitemview.cpp:1806），本次按压
+     * 将重新播种 pressedIndex（:1821）。 */
+    view->m_releaseFromDoubleClick = 0;
+    view->m_pressedRow = -1;
+    view->m_pressedCol = -1;
     me = (XMouseEvent*)event;
     pos = XMouseEvent_position(me);
     if (XMouseEvent_button(me) != XMouseButton_LeftButton) {
@@ -5549,6 +6167,10 @@ static void VXAbstractItemView_mousePressEvent(XWidget* self, XEvent* event)
     view->m_dragPressY = pos.y;
     if (XAbstractItemView_indexAt_base(view, pos.x, pos.y, &row, &col)) {
         XAbstractItemViewSelectionMode mode = view->m_selectionMode;
+        /* 〔2026-12-11 VIEW pressed 判据〕Qt :1821 无条件播种 pressedIndex
+         * （含无效索引，无效由 :1857 的 enabled 门拦发 pressed）。 */
+        view->m_pressedRow = row;
+        view->m_pressedCol = col;
         /* 点击他格先按提交分支关闭编辑器（对标 Qt 点击编辑格以外的
          * 位置收敛打开的编辑器；点击编辑格本体由编辑器子控件承接）。 */
         if (view->m_editor &&
@@ -5598,8 +6220,19 @@ static void VXAbstractItemView_mousePressEvent(XWidget* self, XEvent* event)
             view->m_selectionAnchorRow = row;
             view->m_selectionAnchorCol = col;
         }
-        xaiv_emitIndex(view, (size_t)XAbstractItemView_pressed_signal,
-                       row, col);
+        /* 〔2026-12-11 VIEW pressed 判据〕Qt :1812 无 selectionModel 早退、
+         * :1857 只在 `index.isValid() && isIndexEnabled(index)` 分支发 pressed。
+         * 本库 indexAt 命中即有效 ⇒ 只需选择模型存在 + flags 含 ItemIsEnabled
+         * （禁用项也不写当前/选区，对标 Qt 整段分支不进）。 */
+        if (view->m_selectionModel && view->m_model) {
+            XModelIndex idx = XAbstractItemView_indexForRow(view, row, col);
+            if (XModelIndex_isValid(&idx) &&
+                (XAbstractItemModel_flagsIndex(view->m_model, &idx) &
+                 XItemFlag_ItemIsEnabled)) {
+                xaiv_emitIndex(view, (size_t)XAbstractItemView_pressed_signal,
+                               row, col);
+            }
+        }
         /* CurrentChanged 触发位（对标 Qt mousePressEvent 尾部的编辑
          * 判定）：按压改变当前项后按触发位进入编辑。 */
         if ((view->m_editTriggers &
@@ -5632,10 +6265,34 @@ static void VXAbstractItemView_mouseReleaseEvent(XWidget* self,
         return;
     }
     if (XAbstractItemView_indexAt_base(view, pos.x, pos.y, &row, &col)) {
-        xaiv_emitIndex(view, (size_t)XAbstractItemView_clicked_signal,
-                       row, col);
-        xaiv_emitIndex(view, (size_t)XAbstractItemView_activated_signal,
-                       row, col);
+        /* 〔2026-12-11 VIEW clicked 判据〕Qt mouseReleaseEvent :1963：
+         * click = (index == pressedIndex && index.isValid() &&
+         *          !releaseFromDoubleClick)；左键才发 clicked（:1994-1996）。
+         * 旧实现任意 release 都发 clicked，尾随双击的 release 也发 ⇒ 杀掉。 */
+        bool releaseFromDoubleClick = view->m_releaseFromDoubleClick != 0;
+        view->m_releaseFromDoubleClick = 0;
+        if (row == view->m_pressedRow && col == view->m_pressedCol &&
+            !releaseFromDoubleClick) {
+            xaiv_emitIndex(view, (size_t)XAbstractItemView_clicked_signal,
+                           row, col);
+            /* 〔2026-12-11 VIEW activated 判据〕Qt :1997-2005：单击 activated
+             * 只在 SH_ItemView_ActivateItemOnSingleClick 样式 hint 为真时发
+             * （XCommonStyle 缺省 0 ⇒ 不发）；双击模式的 activated 在
+             * mouseDoubleClickEvent 里发。Return 激活仍走 keyPressEvent。 */
+            if (view->m_selectionModel && view->m_model &&
+                XStyle_styleHint_base(
+                    XWidget_style((const XWidget*)view),
+                    XStyleSH_ItemView_ActivateItemOnSingleClick, NULL,
+                    (const XWidget*)view)) {
+                XModelIndex idx = XAbstractItemView_indexForRow(view, row, col);
+                if (XModelIndex_isValid(&idx) &&
+                    (XAbstractItemModel_flagsIndex(view->m_model, &idx) &
+                     XItemFlag_ItemIsEnabled))
+                    xaiv_emitIndex(view,
+                                   (size_t)XAbstractItemView_activated_signal,
+                                   row, col);
+            }
+        }
         /* SelectedClicked 触发位：选中条目上单击释放进入编辑（对标 Qt
          * mouseReleaseEvent 的编辑判定；拖拽识别简化为选中即触发）。 */
         if ((view->m_editTriggers &
@@ -5661,17 +6318,49 @@ static void VXAbstractItemView_mouseDoubleClickEvent(XWidget* self,
     me = (XMouseEvent*)event;
     pos = XMouseEvent_position(me);
     if (XAbstractItemView_indexAt_base(view, pos.x, pos.y, &row, &col)) {
+        /* 〔2026-12-11 VIEW doubleClicked 判据〕Qt mouseDoubleClickEvent
+         * :2009-2015：无效 / 缺 ItemIsEnabled / pressedIndex != index
+         * ⇒ 合成一次 MouseButtonPress 走 mousePressEvent 后返回（本库直接
+         * 复用同一 press 槽，事件位置/按钮/修饰相同）。 */
+        bool enabled = false;
+        if (view->m_model) {
+            XModelIndex idx = XAbstractItemView_indexForRow(view, row, col);
+            enabled = XModelIndex_isValid(&idx) &&
+                      (XAbstractItemModel_flagsIndex(view->m_model, &idx) &
+                       XItemFlag_ItemIsEnabled) != 0;
+        }
+        if (!enabled || row != view->m_pressedRow ||
+            col != view->m_pressedCol) {
+            VXAbstractItemView_mousePressEvent(self, event);
+            XEvent_accept(event);
+            return;
+        }
         xaiv_emitIndex(view,
                        (size_t)XAbstractItemView_doubleClicked_signal,
                        row, col);
         /* DoubleClicked 触发位（对标 Qt mouseDoubleClickEvent：发射
          * doubleClicked 后进入编辑判定）。 */
-        if ((view->m_editTriggers &
-             XAbstractItemViewEditTrigger_DoubleClicked) &&
-            view->m_itemsEditable)
-            (void)XAbstractItemView_edit_base(
-                view, row, col,
-                XAbstractItemViewEditTrigger_DoubleClicked, event);
+        {
+            bool edited = false;
+            if ((view->m_editTriggers &
+                 XAbstractItemViewEditTrigger_DoubleClicked) &&
+                view->m_itemsEditable)
+                edited = XAbstractItemView_edit_base(
+                    view, row, col,
+                    XAbstractItemViewEditTrigger_DoubleClicked, event);
+            /* Qt :2023-2024：双击未进入编辑且样式非单击激活 ⇒ 发 activated
+             * （XCommonStyle 该 hint 缺省 0 ⇒ 双击发）。 */
+            if (!edited &&
+                !XStyle_styleHint_base(
+                    XWidget_style((const XWidget*)view),
+                    XStyleSH_ItemView_ActivateItemOnSingleClick, NULL,
+                    (const XWidget*)view))
+                xaiv_emitIndex(view,
+                               (size_t)XAbstractItemView_activated_signal,
+                               row, col);
+        }
+        /* Qt :2025：双击尾随 release 不重复发 clicked。 */
+        view->m_releaseFromDoubleClick = 1;
     }
     XEvent_accept(event);
 }
@@ -5757,21 +6446,42 @@ static void VXAbstractItemView_mouseMoveEvent(XWidget* self, XEvent* event)
      * 条目进入视口空白区的边沿发射）。 */
     (void)XAbstractItemView_indexAt_base(view, pos.x, pos.y, &row, &col);
     xaiv_hoverGet(view, &prevRow, &prevCol);
-    if (row >= 0 && col >= 0) {
-        if (row != prevRow || col != prevCol) {
-            xaiv_emitIndex(view, (size_t)XAbstractItemView_entered_signal,
-                           row, col);
+    /* 〔2026-12-11 VIEW viewportEntered 判据〕Qt checkMouseMove
+     * （qabstractitemview.cpp:143-147）：
+     *   if (viewportEnteredNeeded || enteredIndex != index) {
+     *       viewportEnteredNeeded = false;
+     *       index 有效 -> emit entered(index)；无效 -> emit viewportEntered();
+     *       enteredIndex = index;
+     *   }
+     * ⇒ Enter 视口后置位（VXAbstractItemView_enterEvent），首拍**无论
+     *   上一次悬停是否有效**都能发；旧实现要求 prevRow>=0 ⇒ Enter 后
+     *   首次移到空白被吞。 */
+    {
+        bool need = view->m_viewportEnteredNeeded != 0 ||
+                    row != prevRow || col != prevCol;
+        view->m_viewportEnteredNeeded = 0;
+        if (row >= 0 && col >= 0) {
+            if (need)
+                xaiv_emitIndex(view, (size_t)XAbstractItemView_entered_signal,
+                               row, col);
             xaiv_hoverSet(view, row, col);
+        } else {
+            if (need)
+                xaiv_emitVoid(view,
+                              (size_t)XAbstractItemView_viewportEntered_signal);
+            xaiv_hoverSet(view, -1, -1);
         }
     }
-    else if (prevRow >= 0) {
-        /* 悬停失效（移入空白/无效区）：上一次悬停在有效条目上才发射
-         * （对标 Qt viewportEntered 的进入视口空白语义）并复位基准。 */
-        xaiv_emitVoid(view,
-                      (size_t)XAbstractItemView_viewportEntered_signal);
-        xaiv_hoverSet(view, -1, -1);
-    }
     XEvent_accept(event);
+}
+
+/** @brief Enter 视口：置 viewportEnteredNeeded（对标 Qt event() 的
+ *         QEvent::Enter 分支，qabstractitemview.cpp:1746-1747）。 */
+static void VXAbstractItemView_enterEvent(XWidget* self, XEvent* event)
+{
+    XAbstractItemView* view = (XAbstractItemView*)self;
+    (void)event;
+    if (view) view->m_viewportEnteredNeeded = 1;
 }
 
 /** @brief 离开：复位悬停差分基准（不发射——对标 Qt HoverLeave 仅复位

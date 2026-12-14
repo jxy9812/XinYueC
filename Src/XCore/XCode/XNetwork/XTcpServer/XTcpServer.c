@@ -206,7 +206,13 @@ static void VXTcpServer_deinit(XTcpServer* server)
 		for (i = 0; i < count; i++) {
 			sock = XVector_At_Base(server->pendingConnections, i, XTcpSocket*);
 			if (sock) {
-				XObject_deinitLater((XObject*)sock);
+				/* [2026-12-11 xtcpserver-leak 根修] pending socket 归服务器
+				 * 所有（XTcpServer.h:222「返回的套接字是服务器的子对象，服务
+				 * 器销毁时自动释放」/ Qt addPendingConnection 同口径）⇒ 必须
+				 * **释放**而非 deinitLater（后者只析构不释放壳，heap 归属位
+				 * 仍为 true 但永不 XFree ⇒ 448B/连接泄漏）。用 deleteLater
+				 * 保持与 IncomingConnection 失败路径（:171）同款异步收口语义。 */
+				XObject_deleteLater((XObject*)sock);
 			}
 		}
 		XClassDelete(server->pendingConnections);
@@ -301,7 +307,7 @@ bool XTcpServer_listen(XTcpServer* server, const XHostAddress* address, uint16_t
 	{
 		int attempt;
 		for (attempt = 0; attempt < 2; ++attempt) {
-			memset(&options, 0, sizeof(options));
+			XMemset(&options, 0, sizeof(options));
 			options.m_base.m_openMode = XIODevice_ReadWrite;
 			options.m_socketType = XDeviceNetwork_Tcp;
 			options.m_protocol = (XDeviceNetworkProtocol)XHostAddress_protocol(&listenAddr);
@@ -334,7 +340,7 @@ bool XTcpServer_listen(XTcpServer* server, const XHostAddress* address, uint16_t
 	 * XVariant_init 已含 vtable, 等价 XVariant_setValue_null 加 XClassDeinit
 	 * 的净态; 二者与 memset+XVariant_clear 清理等价——ASan 实测 listen
 	 * 路径有 4B int 溢出(XVariant.c:443 XMalloc_System)。 */
-	memset(&value, 0, sizeof(value));
+	XMemset(&value, 0, sizeof(value));
 	XVariant_init(&value, NULL, 0, XVariantType_NULL);
 	if (!XDevice_getProperty(server->m_deviceFd, (XDeviceProperty)XDeviceNetworkProperty_LocalPort, &value)) {
 		XVariant_setValue_null(&value);
@@ -428,7 +434,7 @@ intptr_t XTcpServer_socketDescriptor(const XTcpServer* server)
 	if (!server || server->m_deviceFd == XFD_INVALID) return -1;
 	/* 净态: init 含 vtable + setValue_null 双保险(指针取原值,
 	 * NativeHandle ptr 槽位按最大对齐 8B)。 */
-	memset(&value, 0, sizeof(value));
+	XMemset(&value, 0, sizeof(value));
 	XVariant_init(&value, NULL, 0, XVariantType_NULL);
 	if (!XDevice_getProperty(server->m_deviceFd, XDeviceProperty_NativeHandle, &value)) {
 		XVariant_setValue_null(&value);
@@ -454,7 +460,7 @@ bool XTcpServer_setSocketDescriptor(XTcpServer* server, intptr_t socketDescripto
 		XTcpServer_close(server);
 	}
 
-	memset(&options, 0, sizeof(options));
+	XMemset(&options, 0, sizeof(options));
 	options.m_base.m_openMode = XIODevice_ReadWrite;
 	options.m_socketType = XDeviceNetwork_Tcp;
 	options.m_protocol = XDeviceNetwork_Any;
@@ -464,7 +470,7 @@ bool XTcpServer_setSocketDescriptor(XTcpServer* server, intptr_t socketDescripto
 	server->m_deviceFd = XDevice_open(XDeviceType_Socket, &options.m_base, &error);
 	if (server->m_deviceFd == XFD_INVALID) return false;
 	/* 净态: init 含 vtable + setValue_null 等价口径(同 XTcpServer_listen)。 */
-	memset(&value, 0, sizeof(value));
+	XMemset(&value, 0, sizeof(value));
 	XVariant_init(&value, NULL, 0, XVariantType_NULL);
 	if (!XDevice_getProperty(server->m_deviceFd, (XDeviceProperty)XDeviceNetworkProperty_LocalPort, &value)) {
 		XVariant_setValue_null(&value);
@@ -558,7 +564,7 @@ char* XTcpServer_errorString(const XTcpServer* server)
 	size_t len = strlen(str);
 	char* result = (char*)XMalloc_System(len + 1);
 	if (result) {
-		memcpy(result, str, len + 1);
+		XMemcpy(result, str, len + 1);
 	}
 	return result;
 }
@@ -625,9 +631,10 @@ void XTcpServer_addPendingConnection(XTcpServer* server, XTcpSocket* socket)
 	// 检查是否超过最大连接数
 	currentCount = XVector_size_base(server->pendingConnections);
 	if (currentCount >= server->maxPendingConnections) {
-		// 超过最大连接数，关闭新连接
+		// 超过最大连接数，关闭并释放新连接（addPendingConnection 视为接管所有权；
+		// deinitLater 只析构不释放壳 ⇒ 每次溢流漏 448B，2026-12-11 xtcpserver-leak）
 		XAbstractSocket_close_base((XAbstractSocket*)socket);
-		XObject_deinitLater((XObject*)socket);
+		XObject_deleteLater((XObject*)socket);
 		return;
 	}
 

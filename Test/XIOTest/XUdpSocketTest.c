@@ -304,7 +304,7 @@ static void XUdpSocketMulticastTest(void)
     // 创建多播接收端
     XUdpSocket* multicastReceiver = XUdpSocket_create();
     if (!multicastReceiver) {
-        XPrintf("[错误] 创建多播接收端失败\n");
+        XPrintf("[FAIL] 创建多播接收端失败\n");
         return;
     }
     
@@ -315,7 +315,7 @@ static void XUdpSocketMulticastTest(void)
     
     if (!XUdpSocket_bind_base(multicastReceiver, &anyAddr, multicastPort, 
                               XAbstractSocket_ShareAddress)) {
-        XPrintf("[错误] 绑定多播接收端失败\n");
+        XPrintf("[FAIL] 绑定多播接收端失败\n");
         XClassDeinit(&anyAddr);
         XUdpSocket_abort(multicastReceiver);
         XUdpSocket_deleteLater(multicastReceiver);
@@ -333,7 +333,7 @@ static void XUdpSocketMulticastTest(void)
     if (XUdpSocket_joinMulticastGroup(multicastReceiver, &groupAddr)) {
         XPrintf("[多播接收端] 已加入多播组 %s\n", multicastGroup);
     } else {
-        XPrintf("[错误] 加入多播组失败\n");
+        XPrintf("[FAIL] 加入多播组失败\n");
         XClassDeinit(&groupAddr);
         XUdpSocket_abort(multicastReceiver);
         XUdpSocket_deleteLater(multicastReceiver);
@@ -346,7 +346,7 @@ static void XUdpSocketMulticastTest(void)
     // 创建多播发送端
     XUdpSocket* multicastSender = XUdpSocket_create();
     if (!multicastSender) {
-        XPrintf("[错误] 创建多播发送端失败\n");
+        XPrintf("[FAIL] 创建多播发送端失败\n");
         XUdpSocket_leaveMulticastGroup(multicastReceiver, &groupAddr);
         XClassDeinit(&groupAddr);
         XUdpSocket_abort(multicastReceiver);
@@ -525,7 +525,7 @@ void XTestMenu_XUdpSocketTest(XTestMenu* root)
         XTestMenu_setActionFunction(action, XUdpSocketMulticastTest);
     }
     {
-        XAction* action = XTestMenu_addAction(menu, "UDP客户端");
+        XAction* action = XTestMenu_addAction(menu, "UDP客户端（需交互输入）");
         XTestMenu_setActionFunction(action, XUdpSocketClientTest);
     }
 }

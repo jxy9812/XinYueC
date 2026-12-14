@@ -8,6 +8,7 @@
  */
 
 #include "XConsoleShell_Protected.h"
+#include "XMemory.h"
 
 #if XCONSOLE_SHELL_ON && XCONSOLE_SHELL_COMMAND_ON && XCONSOLE_SHELL_IO_ON && XCONSOLE_SHELL_PARSER_ON
 
@@ -89,7 +90,7 @@ XConsoleResult XConsoleShellParser_tokenizeBuffer(const char* line, size_t lengt
     if ((!line && length) || !buffer || !arguments || !maxArguments)
         return XConsoleResult_InvalidArgument;
     if (length >= bufferSize) return XConsoleResult_ResourceLimit;
-    memmove(buffer, line ? line : "", length);
+    XMemmove(buffer, line ? line : "", length);
     buffer[length] = '\0';
     for (; read < length; ++read) {
         char c = buffer[read];

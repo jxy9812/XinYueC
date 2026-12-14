@@ -209,7 +209,7 @@ static size_t xtelnet_query_user_name(XTelnetServer* self,
         self, self->m_userNameResult, sizeof(self->m_userNameResult));
     n = self->m_userNameResultLen;
     if (n >= capacity) n = capacity - 1u;
-    if (n) memcpy(buffer, self->m_userNameResult, n);
+    if (n) XMemcpy(buffer, self->m_userNameResult, n);
     buffer[n] = '\0';
     return n;
 }
@@ -227,10 +227,10 @@ bool XTelnetServer_emitPrompt(XTelnetServer* self)
          * 不引入 string.h 白名单外的 strlen（外部依赖约束）。 */
         n = sizeof(XTELNET_DEFAULT_PROMPT_NAME) - 1u;
         if (n >= sizeof(name)) n = sizeof(name) - 1u;
-        memcpy(name, def, n);
+        XMemcpy(name, def, n);
     }
     if (n >= sizeof(prompt) - 2u) n = sizeof(prompt) - 2u;
-    memcpy(prompt, name, n);
+    XMemcpy(prompt, name, n);
     prompt[n++] = '>';
     prompt[n++] = ' ';
     return XTelnetServer_write(self, (const uint8_t*)prompt, n) == (int64_t)n;
@@ -503,7 +503,7 @@ void XTelnetServer_setUserNameResult(XTelnetServer* self,
     if (!name || len == 0) return;
     if (len >= sizeof(self->m_userNameResult))
         len = sizeof(self->m_userNameResult) - 1u;
-    memcpy(self->m_userNameResult, name, len);
+    XMemcpy(self->m_userNameResult, name, len);
     self->m_userNameResult[len] = '\0';
     self->m_userNameResultLen = len;
 }
@@ -527,7 +527,7 @@ XVtable* XTelnetServer_class_init(void)
 void XTelnetServer_init(XTelnetServer* self)
 {
     if (!self) return;
-    memset(self, 0, sizeof(*self));
+    XMemset(self, 0, sizeof(*self));
     XObject_init(&self->m_class);
     XClassSetVtable(self, XTelnetServer);
     self->m_state = XTelnetServerState_Data;

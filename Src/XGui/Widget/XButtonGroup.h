@@ -51,6 +51,13 @@ typedef struct XButtonGroup
     XAbstractButton* m_checkedButton;
                            /**< 当前选中按钮（借用；对标 d->checkedButton）。 */
     uint8_t m_exclusive : 1; /**< 互斥（默认 true）。 */
+    /* ---- 尾部追加（2026-12-10，Qt 6.8 setId 非成员映射对齐） ----
+     * Qt 的 id 映射是**按按钮为键**的一整张表（QButtonGroupPrivate::mapping，
+     * qbuttongroup_p.h），setId 不校验成员（qbuttongroup.cpp:288-293）⇒
+     * 非成员按钮也能登记 id 并被 id()/button() 查回。成员 id 仍由与
+     * m_buttons 同序的 m_ids 承载；非成员的旁路映射放这两张同序表。 */
+    XVector* m_orphanButtons; /**< 非成员旁表：按钮（XAbstractButton*）。 */
+    XVector* m_orphanIds;     /**< 非成员旁表：id（int），与 m_orphanButtons 同序。 */
 } XButtonGroup;
 
 /* ==================== 生命周期 ==================== */
@@ -72,7 +79,8 @@ bool XButtonGroup_exclusive(const XButtonGroup* self);
  * @brief      设置互斥模式。
  */
 void XButtonGroup_setExclusive(XButtonGroup* self, bool exclusive);
-/** @brief 加入按钮；id < 0 时自动分配（对标 addButton：重复登记先
+/** @brief 加入按钮；仅 id == -1 自动分配，其余负值（含 -2）按显式 id
+ *         写入（对标 addButton qbuttongroup.cpp:213-221：重复登记先
  *         removeButton 再按新映射追加，自动 id 重新分配）。 */
 /**
  * @brief      添加按钮到组。
@@ -87,7 +95,8 @@ void XButtonGroup_removeButton(XButtonGroup* self, XAbstractButton* button);
 /** @brief 按加入顺序返回成员按钮数组（XAbstractButton* 元素；
  *         无成员返回 NULL 或空数组，对标 buttons()）。 */
 const XVector* XButtonGroup_buttons(const XButtonGroup* self);
-/** @brief 按 id 查询成员按钮；未找到返回 NULL。 */
+/** @brief 按 id 查询按钮（成员优先，其后是 setId 登记过的非成员）；
+ *         未找到返回 NULL。 */
 /**
  * @brief      获取标准按钮。
  */
@@ -102,12 +111,14 @@ XAbstractButton* XButtonGroup_checkedButton(const XButtonGroup* self);
  * @brief      获取选中 ID。
  */
 int XButtonGroup_checkedId(const XButtonGroup* self);
-/** @brief 设置成员按钮的 id（对标 setId；非成员忽略）。 */
+/** @brief 设置按钮的 id（对标 setId：不校验成员——非成员也写旁路映射，
+ *         id()/button() 可查回；id == -1 是保留哨兵，被忽略）。 */
 /**
  * @brief      设置按钮 ID。
  */
 void XButtonGroup_setId(XButtonGroup* self, XAbstractButton* button, int id);
-/** @brief 查询成员按钮的 id；非成员返回 -1。 */
+/** @brief 查询按钮的 id（成员与 setId 登记过的非成员都可查）；未登记
+ *         返回 -1。 */
 /**
  * @brief      获取按钮 ID。
  */

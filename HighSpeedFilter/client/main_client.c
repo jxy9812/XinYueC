@@ -10,6 +10,7 @@
  *             演示（变频器页回落本地模拟源）。UI 框架见 HsfUi.c。
  */
 #include "XGuiApplication.h"
+#include "XMemory.h"
 #include "HsfUi.h"
 #include "HsfTheme.h"
 #include "HsfSettingsStore.h"
@@ -36,7 +37,7 @@ int main(int argc, char** argv)
     int useSettings = 1;
     int i;
 
-    memset(&opts, 0, sizeof(opts));
+    XMemset(&opts, 0, sizeof(opts));
     opts.startPage = -1;
     opts.thenPage = -1;
 

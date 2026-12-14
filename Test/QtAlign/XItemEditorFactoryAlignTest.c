@@ -700,7 +700,7 @@ XQ_TEST(XItemEditorFactory, builtinValuePropertyTable)
          * （无终止符）⇒ 越界读/SIGSEGV；此处逐族锁住三条入口形态。 */
         {
             unsigned char guard[64];
-            memset(guard, 0xAA, sizeof(guard));
+            XMemset(guard, 0xAA, sizeof(guard));
             XQ_CHECK(XItemEditorFactory_editorValueText(w, (char*)guard, 0) ==
                      NULL);
             XQ_CHECK(guard[0] == 0xAA); /* 未写调用方缓冲。 */

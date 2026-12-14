@@ -20,7 +20,7 @@ static inline int checksumBytes(const XModbusAdu* adu)
 void XModbusAdu_init(XModbusAdu* adu)
 {
     if (!adu) return;
-    memset(adu, 0, sizeof(XModbusAdu));
+    XMemset(adu, 0, sizeof(XModbusAdu));
     adu->m_serverAddress = 0xFF; // 0xFF表示无效
 }
 
@@ -76,7 +76,7 @@ XByteArray* XModbusAdu_createRtuFrame(int serverAddress, const XModbusPdu* pdu)
     data[0] = (uint8_t)(serverAddress & 0xFF);  // 地址
     data[1] = (uint8_t)fc;                       // 功能码
     if (pduData && pduDataSize > 0) {
-        memcpy(data + 2, XByteArray_data(pduData), pduDataSize); // PDU数据
+        XMemcpy(data + 2, XByteArray_data(pduData), pduDataSize); // PDU数据
     }
 
     // CRC直接写入缓冲区末尾
@@ -176,13 +176,13 @@ XModbusAdu* XModbusAdu_parseRtu(const uint8_t* data, size_t size)
     adu->m_rawData = XByteArray_create();
     if (adu->m_rawData) {
         XByteArray_resize_base(adu->m_rawData, size);
-        memcpy(XByteArray_data(adu->m_rawData), data, size);
+        XMemcpy(XByteArray_data(adu->m_rawData), data, size);
     }
 
     adu->m_data = XByteArray_create();
     if (adu->m_data) {
         XByteArray_resize_base(adu->m_data, size);
-        memcpy(XByteArray_data(adu->m_data), data, size);
+        XMemcpy(XByteArray_data(adu->m_data), data, size);
     }
 
     adu->m_serverAddress = data[0];
@@ -227,7 +227,7 @@ XModbusAdu* XModbusAdu_parseAscii(const uint8_t* data, size_t size)
     if (adu->m_rawData) {
         size_t rawLen = (endPos + 1 < size) ? (endPos + 1) : endPos;
         XByteArray_resize_base(adu->m_rawData, rawLen);
-        memcpy(XByteArray_data(adu->m_rawData), data, rawLen);
+        XMemcpy(XByteArray_data(adu->m_rawData), data, rawLen);
     }
 
     // data: 直接resize + hex解析写入，消除临时binData缓冲

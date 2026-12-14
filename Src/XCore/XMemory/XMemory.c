@@ -1,6 +1,9 @@
 ﻿#include"XMemory.h"
 #include<string.h>
 #include<stdlib.h>
+#if defined(__GLIBC__) && defined(__linux__)
+#include <malloc.h> /* mallopt：平台堆参数，仅允许在本适配层使用 */
+#endif
 #include"XMultiPool.h"
 #include"XAtomic.h"
 #include"XMemory_config.h"
@@ -261,6 +264,32 @@ static void xmemory_system_free(void* ptr)
 		xmemory_stat_release(*xmemory_system_req(ptr));
 #endif
 	free((char*)ptr - XMEMORY_SYSTEM_HEADER);
+}
+
+/* 平台堆治理（malloc_trim 等 libc 专有 API 的**唯一**落点）。
+ * 业务/模块代码统一调 XMemory_systemTrim()；非 glibc 平台空操作，
+ * 避免调用点各自写 #if 把平台差异散到产品层（XGuiServer 会话回收处
+ * 原先直接 extern malloc_trim —— 本轮收口到此处）。 */
+void XMemory_systemTrim(void)
+{
+#if defined(__GLIBC__) && defined(__linux__)
+	(void)malloc_trim(0);
+#endif
+}
+
+/* 平台堆参数配置（mallopt 类 API 的唯一落点）。业务/测试代码统一调
+ * 本函数；参数 <=0 表示不改该项，非 glibc 平台空操作。 */
+void XMemory_systemConfigureArena(size_t trimThreshold, size_t mmapThreshold)
+{
+#if defined(__GLIBC__) && defined(__linux__)
+	if (trimThreshold > 0)
+		(void)mallopt(M_TRIM_THRESHOLD, (int)trimThreshold);
+	if (mmapThreshold > 0)
+		(void)mallopt(M_MMAP_THRESHOLD, (int)mmapThreshold);
+#else
+	(void)trimThreshold;
+	(void)mmapThreshold;
+#endif
 }
 
 /* ============================================================================

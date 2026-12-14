@@ -17,7 +17,8 @@
  *               restoreDockWidget/resizeDocks、isSeparator；
  *             - setDockOptions/dockOptions（VerticalTabs 即时重排；
  *               AnimatedDocks/AllowNestedDocks/ForceTabbedDocks 落到
- *               拖放落点与落位动画路径，2026-11-28 dock-options 起）；
+ *               拖放落点与落位动画路径，2026-11-28 dock-options 起；
+ *               GroupedDragging 落到整组浮窗拖出/放回路径，SP-08b 起）；
  *             - 布局：菜单栏(顶) → 工具栏区 → 中央控件 → 停靠区 →
  *               状态栏(底)，resizeEvent 触发重排。
  * @note       模块总开关 XMAINWINDOW_ON 定义于 XGuiConfig.h。
@@ -36,8 +37,10 @@
  *             单实现承担：平铺态树=区根直挂普通叶、sep=0，几何与旧简化
  *             布局逐位一致；嵌套 CELL 与兄弟分隔条由内核树表达（isSeparator
  *             可命中，页签化区返回空）；splitDockWidget 真二分接线于
- *             2026-11-24 GAP-09 落地——after 在标签组整组作块不再退化
- *             tabify，嵌套 CELL 兄弟分隔条与区根边界带均可鼠标拖动
+ *             2026-11-24 GAP-09 落地——after 为普通叶时才二分，在标签组
+ *             命中组叶时改走 tabifyDockWidget（second 进组当新页签、不
+ *             切分；对齐 qmainwindow.cpp:1072-1090 文档原句），嵌套 CELL
+ *             兄弟分隔条与区根边界带均可鼠标拖动
  *             （拖动写兄弟槽位差/四区厚度，同 resizeDocks 通道）；
  *             saveState/restoreState v4 + restoreDockWidget 表项恢复
  *             于同日 GAP-10 落地（快照扩展 topLevelRect/树形状段 n、
@@ -286,6 +289,13 @@ typedef struct XMainWindow
      * 父链暂挂容器）。 */
     XVector* m_dockFloatGroups;    /**< 组浮窗容器窗口表（XWidget*；空表
                                     *   = 无浮窗组）。 */
+    /* [第六波 MAINWIN 2026-12-11] 尾部追加（结构体初值串位铁律；公共头
+     * 结构体改动 ⇒ 必须全量重编——AGENTS 2026-11-14 实锅同款）。 */
+    XVector* m_tabifiedOthers;    /**< tabifiedDockWidgets 的借用结果缓冲
+                                    *   （元素 XDockWidget*，主窗口拥有：
+                                    *   init 创建/deinit 释放；每次调用先
+                                    *   清空再重填，只含 dock 之外的同组
+                                    *   成员，独占标签条时为空表）。 */
 } XMainWindow;
 
 /** @brief XMainWindowclassinit（对标 Qt 同名接口）。
@@ -331,6 +341,9 @@ void XMainWindow_setMenuWidget(XMainWindow* self, XWidget* menuWidget);
  *          级联销毁）；随菜单按「停靠面板 toggleViewAction → 分隔条 →
  *          工具栏 toggleViewAction」顺序填充（qmainwindow.cpp:1478；
  *          XMenu_insertAction 借用挂接，动作本体仍归原控件，Qt 同语义）。
+ *          **浮动面板**（XDockWidget_isFloating）不参与填充、也不计入
+ *          「可填充项」（Qt 以 dockAreaLayout.indexOf 过滤，
+ *          qmainwindow.cpp:1465-1471）。
  *          〔2026-11-21 开放〕本入口现为**虚槽分派入口**：派生主窗口在
  *          `XVTABLE_OVERLOAD_DEFAULT(EXMainWindow_CreatePopupMenu, …)`
  *          挂自己的实现即可接管（Qt 同款：重实现并返回新建菜单，所有权
@@ -379,6 +392,8 @@ XWidget* XMainWindow_takeCentralWidget(XMainWindow* self);
  *             补齐落点消费（XMainWindow_plugToolBarAt：落点区不被允许
  *             ⇒ plug 失败 ⇒ 保持浮动）+ 本挂载点拒收——挂载点校验是
  *             X 的移植口径（比 Qt 严一档），保留以约束程序化挂载。
+ *             〔第六波 2026-12-11〕该第二道与 Qt 不符，订正须同批改
+ *             XToolBarAlignTest.c 的旧行为锁（scope 外），本轮 skipped。
  *          **挂载后继承主窗属性**（对标 qmainwindow.cpp:740-744）：
  *          对 XToolBar 调 XToolBar_applyParentIconSize(m_iconSize) 与
  *          XToolBar_applyParentToolButtonStyle(m_toolButtonStyle)——
@@ -544,8 +559,14 @@ void XMainWindow_removeDockWidget(XMainWindow* self, XWidget* dock);
  *          QWidgetAnimator）；AllowNestedDocks=嵌套插入点门（Qt gapIndex/
  *          dockPosHelper：嵌套关 ⇒ 仅排列向兄弟插入、开 ⇒ 跨向包格）；
  *          ForceTabbedDocks=落点强制页签化（Qt ForceTabs ⇒ 嵌套关）；
- *          GroupedDragging=整组浮窗拖拽（X 无浮窗页签组容器，暂存位
- *          不消费——有界差异）。 */
+ *          GroupedDragging=整组浮窗拖拽（[SP-08b 2026-12-06 最小闭环]
+ *          同页签组从主窗标题条拖出 ⇒ 生成组浮窗容器（
+ *          XMainWindow_floatGroupUnplug，XWidget 顶层容器等价于
+ *          QDockWidgetGroupWindow：成员保持页签登记、浮动态归组；拖回
+ *          经 XMainWindow_finishGroupDrop 整组落位/并入页签组；末员
+ *          移出容器自毁）。残余有界差异：容器内无独立页签条/组内
+ *          布局（仅活动成员可见）、拖中不保留 savedState gap、组窗
+ *          不持久化——详见 XMainWindow_Protected.h 的组窗接口注）。 */
 void XMainWindow_setDockOptions(XMainWindow* self, int options);
 /** @brief XMainWindowdockOptions（对标 Qt 同名接口）。
  * @param self 目标控件指针。
@@ -553,9 +574,11 @@ void XMainWindow_setDockOptions(XMainWindow* self, int options);
  */
 int XMainWindow_dockOptions(const XMainWindow* self);
 /** @brief 把 dock 停靠到 after 的相邻位置（对标 splitDockWidget）。
- * @details [GAP-09 2026-11-24 真二分] after 所在**块**（组内成员 ⇒ 其
- *          组叶，整组作块——不再退化为 tabify）与 dock 沿 orientation
- *          在 after 所在停靠区**内部**切分：orientation==所在 CELL 方向
+ * @details [GAP-09 2026-11-24 真二分；2026-12-10 页签基准对齐 Qt] 仅 after
+ *          为普通叶时按以下真二分：after 所在**块**与 dock 沿 orientation
+ *          在 after 所在停靠区**内部**切分；after 在标签组（xdl_findDockPath
+ *          命中组叶）时改走 XMainWindow_tabifyDockWidget（second 进组当新
+ *          页签、不切分，对齐 qmainwindow.cpp:1072-1090）。orientation==所在 CELL 方向
  *          ⇒ dock 叶插为块叶的兄弟叶（区根兄弟 sep=0、嵌套格兄弟
  *          sep=4 可拖分隔条）；否则包成新 CELL（children=[原块叶,
  *          dock 叶]），兄弟间生成可拖分隔条。真二分扣 sep 写两块槽位：
@@ -575,6 +598,9 @@ int XMainWindow_dockOptions(const XMainWindow* self);
  *       变）——只有嵌套 CELL 内的切分生成可拖分隔条（isSeparator 命中、
  *       鼠标拖动写两块槽位差）；切分固定发生在 after 所在区内部（旧实
  *       现「Horizontal 落到相邻左/右列」的跨区跳列口径随真二分废除）。
+ *       after 命中组叶时不二分而改走 tabifyDockWidget，second 进组当新页签
+ *       （Qt 文档原句 qmainwindow.cpp:1082-1084；组叶单块无组内分栏表达力
+ *       的有界近似；回归锁 splitDockWidgetTrueBisection §A）。
  */
 void XMainWindow_splitDockWidget(XMainWindow* self, XDockWidget* after,
                                  XDockWidget* dock, int orientation);
@@ -599,14 +625,17 @@ void XMainWindow_tabifyDockWidget(XMainWindow* self, XDockWidget* first,
 /** @brief 返回与 dock 同标签组的停靠面板（对标 tabifiedDockWidgets）。
  * @param self 目标主窗口；可为 NULL。
  * @param dock 停靠面板借用指针；可为 NULL。
- * @return 内部标签组数组借用指针（元素为 XDockWidget*）；dock 未登记、
- *         所在组不足两个成员或参数无效时返回 NULL。返回值随
- *         addDockWidget/removeDockWidget/tabifyDockWidget 失效，调用方
- *         不得释放或长期持有。
- * @note 与 Qt 差异：Qt 返回 QList<QDockWidget*> 值列表且不含 dock 自身；
- *       XGui 无 QList，返回内部借用 const XVector*（含 dock 自身，调用方
- *       按指针比较跳过即可），且仅在组内成员数 >= 2 时非 NULL（对齐 Qt
- *       “独占标签条不算成组”的判定）。
+ * @return 主窗口内部借用结果缓冲（元素为 XDockWidget*，**只含 dock 之外
+ *         的同组成员**；组内仅 dock 自身时为空表而非 NULL）；dock 未成组
+ *         （含组已解散）或参数无效时返回 NULL。返回值随
+ *         addDockWidget/removeDockWidget/tabifyDockWidget 及**下一次本函数
+ *         调用**失效，调用方不得释放或长期持有。
+ * @note [第六波 2026-12-11] Qt 原文 qmainwindowlayout.cpp:2077-2087：
+ *       结果集剔除 dock 自身（buddies.removeOne(dockWidget)），独占标签条
+ *       返回空 QList。XGui 以结构尾部新增的借用 XVector 承载同一结果集
+ *       （含空表），调用方无需再按指针跳过自身。保留的差异：Qt 对未成组
+ *       面板同样返回空表，X 仍返回 NULL 以区分「无组」（既有三态契约，
+ *       供 xgui_regression/apitest 的成组判定使用）。
  */
 const XVector* XMainWindow_tabifiedDockWidgets(const XMainWindow* self,
                                                const XDockWidget* dock);

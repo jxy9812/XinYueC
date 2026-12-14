@@ -13,7 +13,9 @@
  *               （qmenu.cpp:…updateActionRects）；
  *             - clear 只销毁菜单拥有的动作，外部注入动作仅摘除
  *               （qmenu.cpp:2216-2225 的 parent()==this 判定）；
- *             - addMenu(QMenu*) 复用子菜单自己的 menuAction（标题联动）；
+ *             - addMenu(QMenu*) 复用子菜单自己的 menuAction（标题联动）
+ *               且**不取得子菜单所有权**（qmenu.cpp:1862-1867，借用子菜单
+ *               的存活期归调用者，父菜单先亡由守卫槽清回链）；
  *             - separatorsCollapsible 缺省 true 且布局真正折叠（开头/
  *               相邻/尾部分隔条不占行，actionGeometry 返回空矩形）；
  *             - popup(const QPoint&, QAction*) 的 at 是定位锚（不改变
@@ -61,6 +63,9 @@
 #endif
 #if XMENUBAR_ON
 #include "XMenuBar.h"        /* SP-07②：menubar 弹出（非上下文菜单）标记。 */
+#endif
+#if XTOOLBAR_ON
+#include "XToolBar.h"        /* clear 共享动作存活：动作被工具栏借用。 */
 #endif
 
 /** @brief 菜单动作文本（借用）。
@@ -219,6 +224,270 @@ XQ_TEST(XMenu, defaultsAndActionContainer)
     XQ_CHECK(XMenu_addAction_2(NULL, "x") == NULL);
 
     XClassDelete((XClass*)menu);
+}
+
+/* ==================== ①-3 addAction 便捷重载（图标/连接） + insertSection 图标形 ==================== */
+
+/* 便捷 addActionConnect 的接线取证槽：旧代码无该入口 -> 本用例直接编不过
+ * （最强的旧行为杀伤），运行期再以 XAction_trigger 断言信号确实接通。 */
+static int g_xmenuConvTriggerCount;
+
+static void xmenuConvTriggeredSlot(XObject* receiver, XVarList* args)
+{
+    (void)receiver;
+    (void)args;
+    ++g_xmenuConvTriggerCount;
+}
+
+/** @brief 动作图标路径（借用；未设图标返回 NULL）。 */
+static const char* xmenu_icon(const XAction* action)
+{
+    const XString* icon = XAction_icon_const(action);
+    return icon ? XString_toUtf8((XString*)icon) : NULL;
+}
+
+XQ_TEST(XMenu, actionConvenienceOverloads)
+{
+    XMenu* menu = XMenu_create();
+    XString text;
+    XString icon;
+    XAction* ico;
+    XAction* plain;
+    XAction* wired;
+    XAction* first;
+    XAction* sec;
+    XAction* sec2;
+    XAction* item;
+
+    XQ_REQUIRE(menu != NULL);
+    XString_init(&text);
+    XString_assign_utf8(&text, "保存");
+    XString_init(&icon);
+    XString_assign_utf8(&icon, "res/icons/save.png");
+
+    /* --- addAction(icon,text)：qwidget.cpp:3258-3263 ---
+     * 一步建动作+带图标，所有权归菜单，图标走既有路径字符串约定。 */
+    ico = XMenu_addActionIcon(menu, &icon, &text);
+    XQ_REQUIRE(ico != NULL);
+    XQ_EQ_STR(xmenu_text(ico), "保存");
+    XQ_EQ_STR(xmenu_icon(ico), "res/icons/save.png");
+    XQ_EQ_I64(xmenu_count(menu), 1);
+
+    /* UTF-8 重载：图标路径与文本均按 UTF-8 解码。 */
+    ico = XMenu_addActionIcon_2(menu, "res/icons/open.png", "打开");
+    XQ_REQUIRE(ico != NULL);
+    XQ_EQ_STR(xmenu_text(ico), "打开");
+    XQ_EQ_STR(xmenu_icon(ico), "res/icons/open.png");
+    XQ_EQ_I64(xmenu_count(menu), 2);
+
+    /* 空图标/空文本退化为普通动作，不崩（图标保持未设）。 */
+    ico = XMenu_addActionIcon_2(menu, NULL, NULL);
+    XQ_REQUIRE(ico != NULL);
+    XQ_CHECK(XAction_icon_const(ico) == NULL);
+    /* NULL 菜单安全。 */
+    XQ_CHECK(XMenu_addActionIcon(NULL, &icon, &text) == NULL);
+    XQ_CHECK(XMenu_addActionIcon_2(NULL, "x", "y") == NULL);
+
+    /* --- addAction(text,receiver,member,type)：qwidget.cpp:3299-3305 ---
+     * 对照组：普通 addAction 未接线，触发不得打到 receiver 的槽。 */
+    plain = XMenu_addAction_2(menu, "普通");
+    XQ_REQUIRE(plain != NULL);
+    g_xmenuConvTriggerCount = 0;
+    XAction_trigger(plain);
+    XQ_EQ_I64(g_xmenuConvTriggerCount, 0);
+
+    /* 便捷入口建动作并接通 triggered -> receiver 槽。 */
+    wired = XMenu_addActionConnect(menu, &text, (XObject*)menu,
+                                   xmenuConvTriggeredSlot,
+                                   XConnectionType_Direct);
+    XQ_REQUIRE(wired != NULL);
+    XQ_EQ_STR(xmenu_text(wired), "保存");
+    g_xmenuConvTriggerCount = 0;
+    XAction_trigger(wired);
+    XQ_EQ_I64(g_xmenuConvTriggerCount, 1);
+
+    /* UTF-8 重载同样接线。 */
+    wired = XMenu_addActionConnect_2(menu, "另存", (XObject*)menu,
+                                     xmenuConvTriggeredSlot,
+                                     XConnectionType_Direct);
+    XQ_REQUIRE(wired != NULL);
+    XQ_EQ_STR(xmenu_text(wired), "另存");
+    g_xmenuConvTriggerCount = 0;
+    XAction_trigger(wired);
+    XQ_EQ_I64(g_xmenuConvTriggerCount, 1);
+
+    /* receiver/slot 缺失 -> 退化为纯 addAction：仍返回动作、不接线、不崩 */
+    wired = XMenu_addActionConnect(menu, &text, NULL, NULL,
+                                   XConnectionType_Direct);
+    XQ_REQUIRE(wired != NULL);
+    g_xmenuConvTriggerCount = 0;
+    XAction_trigger(wired);
+    XQ_EQ_I64(g_xmenuConvTriggerCount, 0);
+    XQ_CHECK(XMenu_addActionConnect(NULL, &text, (XObject*)menu,
+                                    xmenuConvTriggeredSlot,
+                                    XConnectionType_Direct) == NULL);
+    XQ_CHECK(XMenu_addActionConnect_2(NULL, "x", (XObject*)menu,
+                                      xmenuConvTriggeredSlot,
+                                      XConnectionType_Direct) == NULL);
+
+    /* --- insertSection(before,icon,text)：qmenu.cpp:2040-2046 ---
+     * 节标题 = 带图标/文本的分隔条且保持 enabled，插在 before 之前。 */
+    XMenu_clear(menu);
+    first = XMenu_addAction_2(menu, "一");
+    XQ_REQUIRE(first != NULL);
+    sec = XMenu_insertSectionIcon(menu, first, &icon, &text);
+    XQ_REQUIRE(sec != NULL);
+    XQ_CHECK(XAction_isSeparator(sec));
+    XQ_CHECK(XAction_isEnabled(sec));
+    XQ_EQ_STR(xmenu_text(sec), "保存");
+    XQ_EQ_STR(xmenu_icon(sec), "res/icons/save.png");
+    XQ_EQ_I64(xmenu_count(menu), 2);
+    item = XVector_At_Base(XMenu_actions(menu), 0, XAction*);
+    XQ_CHECK(item == sec); /* 确实插在 before 之前，不是追加到末尾 */
+
+    /* UTF-8 重载 + before=NULL（等价追加到末尾）。 */
+    sec2 = XMenu_insertSectionIcon_2(menu, NULL,
+                                     "res/icons/open.png", "打开");
+    XQ_REQUIRE(sec2 != NULL);
+    XQ_CHECK(XAction_isSeparator(sec2));
+    XQ_CHECK(XAction_isEnabled(sec2));
+    XQ_EQ_STR(xmenu_text(sec2), "打开");
+    XQ_EQ_STR(xmenu_icon(sec2), "res/icons/open.png");
+    XQ_EQ_I64(xmenu_count(menu), 3);
+    item = XVector_At_Base(XMenu_actions(menu), 2, XAction*);
+    XQ_CHECK(item == sec2);
+
+    /* 空图标节标题不崩；NULL 菜单安全。 */
+    sec = XMenu_insertSectionIcon_2(menu, first, NULL, "无图标节");
+    XQ_REQUIRE(sec != NULL);
+    XQ_CHECK(XAction_isSeparator(sec));
+    XQ_CHECK(XAction_icon_const(sec) == NULL);
+    XQ_CHECK(XMenu_insertSectionIcon(NULL, first, &icon, &text) == NULL);
+    XQ_CHECK(XMenu_insertSectionIcon_2(NULL, NULL, "i", "t") == NULL);
+
+    XClassDeinit(&text);
+    XClassDeinit(&icon);
+    XClassDelete((XClass*)menu);
+}
+
+/* ==================== ①-2 clear 的共享动作存活 ==================== */
+
+/** @brief clear 销毁探针：统计动作对象被销毁的次数。 */
+static int g_xmenuClearDestroyed;
+
+static void xmenuClearDestroyedSlot(XObject* receiver, XVarList* args)
+{
+    (void)receiver;
+    (void)args;
+    ++g_xmenuClearDestroyed;
+}
+
+/* clear 保留仍被其它动作容器借用的拥有动作（2026-12-10 lane
+ * MAINWIN-MDI-MENU）：Qt qmenu.cpp:2216-2225 原文——
+ *   `QList<QAction*> acts = actions();
+ *    for (...) { removeAction(acts[i]);
+ *        if (acts[i]->parent() == this &&
+ *            acts[i]->d_func()->associatedObjects.isEmpty()) delete acts[i]; }`
+ * 菜单拥有但**仍被工具栏/另一菜单展示**的动作必须保留，否则借用方
+ * 悬垂（X 旧实现按 m_actionOwned 直接 XClassDelete）。
+ * 关联计数由 XMenu/XToolBar 的动作列表 add/remove 维护
+ * （XAction_add/removeAssociatedObject，对标 addAssociatedWidget）。
+ * 工具栏借用时按 Qt 6.8 是**两次**登记：QToolBar 自身（qtoolbar.h:56
+ * `using QWidget::addAction` → qwidget.cpp:3182-3183）与内部呈现按钮
+ * （qtoolbutton.cpp:923-924 setDefaultAction → addAction），故菜单+工具栏
+ * 三处登记；clear 时两处都必须归还（按钮随 removeAction 同步销毁）。 */
+XQ_TEST(XMenu, clearKeepsOwnedActionStillShownElsewhere)
+{
+    XMenu* owner = XMenu_create_ex(XCLASS_DEFAULT_MEMORY_TYPE, NULL, "拥有者");
+    XMenu* borrower = XMenu_create_ex(XCLASS_DEFAULT_MEMORY_TYPE, NULL,
+                                      "借用者");
+    XAction* shared;
+
+    XQ_REQUIRE(owner != NULL && borrower != NULL);
+    shared = XMenu_addAction_2(owner, "共享");
+    XQ_REQUIRE(shared != NULL);
+    XQ_CHECK(XAction_associatedObjectCount(shared) == 1u);
+    XMenu_addActionAction(borrower, shared); /* 借用（不取所有权） */
+    XQ_CHECK(XAction_associatedObjectCount(shared) == 2u);
+
+    /* 拥有者 clear：动作仍被 borrower 展示 ⇒ 保留（旧实现立即删除，
+     * 借用者列表会经 destroyed 自摘成 0 项 ⇒ 下面两条断言即杀死旧行为）。 */
+    XMenu_clear(owner);
+    XQ_EQ_I64(xmenu_count(owner), 0);
+    XQ_EQ_I64(xmenu_count(borrower), 1);
+    {
+        const XVector* acts = XMenu_actions(borrower);
+        XQ_REQUIRE(acts != NULL);
+        XQ_CHECK(XVector_At_Base(acts, 0, XAction*) == shared);
+    }
+    /* 存活证据：仍可读写属性（旧实现此处已是悬垂指针）。 */
+    XAction_setText_2(shared, "存活");
+    XQ_EQ_STR(xmenu_text(shared), "存活");
+
+    /* 借用方 clear：外部动作只摘除、不删除。 */
+    XMenu_clear(borrower);
+    XQ_EQ_I64(xmenu_count(borrower), 0);
+    XQ_CHECK(XAction_associatedObjectCount(shared) == 0u);
+    XAction_setText_2(shared, "仍存活");
+    XQ_EQ_STR(xmenu_text(shared), "仍存活");
+
+#if XTOOLBAR_ON
+    /* 同一场景换成工具栏借用：拥有者 clear 后动作存活且工具栏条目仍在。 */
+    {
+        XMenu* owner2 = XMenu_create_ex(XCLASS_DEFAULT_MEMORY_TYPE, NULL,
+                                        "拥有者2");
+        XToolBar* bar = XToolBar_create(NULL, 0);
+        XAction* shared2;
+        XQ_REQUIRE(owner2 != NULL && bar != NULL);
+        shared2 = XMenu_addAction_2(owner2, "工具栏共享");
+        XQ_REQUIRE(shared2 != NULL);
+        XToolBar_addAction(bar, shared2); /* 借用 */
+        /* 菜单 + 工具栏本体 + 工具栏内部呈现按钮 = 3 处登记（见本节头注释）。 */
+        XQ_EQ_I64(XAction_associatedObjectCount(shared2), 3u);
+        XMenu_clear(owner2);
+        XQ_EQ_I64(XAction_associatedObjectCount(shared2), 2u); /* 菜单已摘除 */
+        XQ_EQ_I64(xmenu_count(owner2), 0);
+        XQ_EQ_I64(XToolBar_actionCount(bar), 1);
+        XQ_CHECK(XToolBar_action(bar, 0) == shared2);
+        XAction_setText_2(shared2, "工具栏存活");
+        XQ_EQ_STR(xmenu_text(shared2), "工具栏存活");
+        /* 工具栏 clear 只摘除借用条目（不删除动作）。 */
+        XToolBar_clear(bar);
+        XQ_EQ_I64(XToolBar_actionCount(bar), 0);
+        XQ_EQ_I64(XAction_associatedObjectCount(shared2), 0u);
+        XAction_setText_2(shared2, "工具栏仍存活");
+        XQ_EQ_STR(xmenu_text(shared2), "工具栏仍存活");
+        XClassDelete((XClass*)shared2);
+        XClassDelete((XClass*)owner2);
+        XClassDelete((XClass*)bar);
+    }
+#endif /* XTOOLBAR_ON */
+
+    /* 对照（防「关联计数永不归零 ⇒ clear 永不删除」的过度保留）：
+     * 独享拥有动作在 clear 时仍被销毁。 */
+    {
+        XMenu* soloMenu = XMenu_create_ex(XCLASS_DEFAULT_MEMORY_TYPE, NULL,
+                                          "独占");
+        XAction* solo;
+        XObject* probe = XObject_create();
+        XQ_REQUIRE(soloMenu != NULL && probe != NULL);
+        solo = XMenu_addAction_2(soloMenu, "独占动作");
+        XQ_REQUIRE(solo != NULL);
+        g_xmenuClearDestroyed = 0;
+        XQ_CHECK(XObject_connect((XObject*)solo,
+                                 XSignal(XObject_destroyed_signal), probe,
+                                 xmenuClearDestroyedSlot,
+                                 XConnectionType_Direct) != NULL);
+        XMenu_clear(soloMenu);
+        XQ_EQ_I64(g_xmenuClearDestroyed, 1);
+        XQ_EQ_I64(xmenu_count(soloMenu), 0);
+        XClassDelete((XClass*)probe);
+        XClassDelete((XClass*)soloMenu);
+    }
+
+    XClassDelete((XClass*)shared);
+    XClassDelete((XClass*)borrower);
+    XClassDelete((XClass*)owner);
 }
 
 /* ==================== ② 子菜单、几何与激活动作 ==================== */
@@ -1707,6 +1976,10 @@ XQ_TEST(XMenu, shortcutActivation)
             g_xmenuTriggeredCount = 0;
             xmenu_sendCtrlKey(host2, (int)XKey_I);
             XQ_EQ_I64(g_xmenuTriggeredCount, 1);
+            /* addMenu(QMenu*) 不取得所有权（qmenu.cpp:1862-1867）：借用
+             * 子菜单由调用者释放（旧实现随 menu2 级联删除，借用契约下
+             * 这里不再隐式清理，须显式删防泄漏）。 */
+            XClassDelete((XClass*)sub);
         }
         XClassDelete((XClass*)bar2);
         XClassDelete((XClass*)menu2);
@@ -2019,7 +2292,8 @@ XQ_TEST(XMenu, shortcutUnregisterOnMenuDestroy)
                           (XObject*)keep, xmenu_activationTriggeredSlot,
                           XConnectionType_Direct);
         XAction_setShortcutText_utf8(keep, "Ctrl+Q");
-        sub = XMenu_create(); /* 无 widget 父，addMenu 挂父。 */
+        sub = XMenu_create(); /* 无 widget 父，addMenu 仅登记 m_parentMenu
+                               * 回链（借用，不挂子控件）。 */
         XQ_REQUIRE(sub != NULL);
         subAct = XMenu_addAction_2(sub, "插入");
         XQ_REQUIRE(subAct != NULL);
@@ -2268,5 +2542,247 @@ XQ_TEST(XMenu, shortcutRegistrationFailClosed)
     }
 }
 #endif /* XMENUBAR_ON */
+
+/* ==================== addMenu(QMenu*) 借用所有权契约 ====================
+ * Qt 6.8 原文（qmenu.cpp:1862-1867）："This menu does not take ownership
+ * of \a menu."（实现 1868-1873 仅 addAction(menu->menuAction())）。
+ * 旧行为（已订正）：addMenu 把子菜单 XWidget_setParent 挂成父菜单子控件
+ * ⇒ 父析构级联删除子菜单，调用者按 Qt 契约继续持有即悬垂/双删。
+ * 判据（能杀死旧行为）：
+ *   ① 挂父后子菜单仍无 widget 父（旧实现此处 == root，直接红）；
+ *   ② 父菜单析构后子菜单必须仍存活可用（旧实现已随父级联删除，用即 UAF）；
+ *   ③ 父亡后子菜单动作快捷键不再可达（锚随 m_parentMenu 链，父亡 ⇒
+ *      守卫槽清回链并归还登记；对照 Qt：menuAction 失去挂载点后不可达）。
+ * 注：addMenu(title)（XMenu_addMenu_2）仍以父为父创建、取得所有权
+ * （Qt 同：new QMenu(title, this)）——该路径由 ② 子菜单几何用例的
+ * XObject_parent(sub)==root 断言锁定，本用例不重复。 */
+XQ_TEST(XMenu, addMenuBorrowedOwnership)
+{
+    XWidget* host;
+    XMenu* root;
+    XMenu* sub;
+    XAction* subAct;
+
+    host = XWidget_create(NULL, 0);
+    XQ_REQUIRE(host != NULL);
+    XWidget_resize(host, 200, 120);
+    XWidget_show(host);
+    XWidget_activateWindow(host);
+    if (!XWidget_nativeWindow(host)) {
+        xq_fail_simple("nativeWindow != NULL", __FILE__, __LINE__);
+        XClassDelete((XClass*)host);
+        return;
+    }
+    /* standalone 根菜单：锚窗 = host（不经菜单栏，便于先亡的是菜单本身，
+     * 锚窗保持存活——若锚窗先亡，登记件随锚析构就测不出守卫槽的归还）。 */
+    root = XMenu_create();
+    XQ_REQUIRE(root != NULL);
+    XMenu_setMenuBarWidget(root, host);
+    sub = XMenu_create(); /* 无 widget 父：调用者持有（Qt 契约）。 */
+    XQ_REQUIRE(sub != NULL);
+    subAct = XMenu_addAction_2(sub, "插入");
+    XQ_REQUIRE(subAct != NULL);
+    XObject_connect((XObject*)subAct, XSignal(XAction_triggered_signal),
+                      (XObject*)subAct, xmenu_activationTriggeredSlot,
+                      XConnectionType_Direct);
+    XAction_setShortcutText_utf8(subAct, "Ctrl+I");
+    XQ_CHECK(XMenu_addMenu(root, sub) == XMenu_menuAction(sub));
+    /* ① 借用不挂父：子菜单保持无 widget 父（旧实现挂为 root 子件，红）。 */
+    XQ_CHECK(XObject_parent((XObject*)sub) == NULL);
+    /* 挂父后锚经 m_parentMenu 链指向 host ⇒ 快捷键可达（对照 ⑥-2b）。 */
+    g_xmenuTriggeredCount = 0;
+    xmenu_sendCtrlKey(host, (int)XKey_I);
+    XQ_EQ_I64(g_xmenuTriggeredCount, 1);
+
+    /* ② 父先亡：调用者继续持有子菜单——必须仍存活可用。 */
+    XClassDelete((XClass*)root);
+    XQ_CHECK_PTR(XMenu_menuAction(sub));
+    XMenu_setTitle_2(sub, "幸存");
+    {
+        XAction* extra = XMenu_addAction_2(sub, "追加");
+        XQ_CHECK_PTR(extra);
+        XQ_EQ_I64(xmenu_count(sub), 2);
+        XClassDelete((XClass*)extra);
+    }
+    /* ③ 父亡 ⇒ 锚归还：快捷键不再可达（Qt 同：menuAction 失去挂载点）。 */
+    g_xmenuTriggeredCount = 0;
+    xmenu_sendCtrlKey(host, (int)XKey_I);
+    XQ_EQ_I64(g_xmenuTriggeredCount, 0);
+
+    XClassDelete((XClass*)sub); /* 调用者释放自己持有的子菜单 */
+    XClassDelete((XClass*)host);
+}
+
+/* ==================== insertMenu(QAction*,QMenu*) 借用所有权契约 ====================
+ * Qt 6.8 原文（qmenu.cpp:1974-1979）：
+ *   `QAction *action = menu->menuAction(); insertAction(before, action);`
+ *   ——只复用 menuAction，不取得子菜单所有权（同 addMenu(QMenu*) 的
+ *   qmenu.cpp:1862-1867 "This menu does not take ownership"）。
+ * 旧行为（本 lane 订正）：insertMenu 另做 XWidget_setParent 把传入子菜单
+ * 挂成父菜单子控件 ⇒ 父析构级联删调用者仍持有的子菜单（悬垂/双删）。
+ * 判据（能杀死旧行为）：
+ *   ① 插入后子菜单仍无 widget 父（旧实现 parent==root，直接红）；
+ *   ② 父先亡后子菜单仍存活可用（旧实现随父级联删除，用即 UAF）；
+ *   ③ 父亡后锚归还：子菜单动作快捷键不再可达（守卫槽清 m_parentMenu）。 */
+XQ_TEST(XMenu, insertMenuBorrowedOwnership)
+{
+    XWidget* host;
+    XMenu* root;
+    XMenu* sub;
+    XAction* subAct;
+    XAction* extra;
+
+    host = XWidget_create(NULL, 0);
+    XQ_REQUIRE(host != NULL);
+    XWidget_resize(host, 200, 120);
+    XWidget_show(host);
+    XWidget_activateWindow(host);
+    if (!XWidget_nativeWindow(host)) {
+        xq_fail_simple("nativeWindow != NULL", __FILE__, __LINE__);
+        XClassDelete((XClass*)host);
+        return;
+    }
+    root = XMenu_create();
+    XQ_REQUIRE(root != NULL);
+    XMenu_setMenuBarWidget(root, host);
+    sub = XMenu_create(); /* 无 widget 父：调用者持有（Qt 契约）。 */
+    XQ_REQUIRE(sub != NULL);
+    subAct = XMenu_addAction_2(sub, "插入项");
+    XQ_REQUIRE(subAct != NULL);
+    XObject_connect((XObject*)subAct, XSignal(XAction_triggered_signal),
+                    (XObject*)subAct, xmenu_activationTriggeredSlot,
+                    XConnectionType_Direct);
+    XAction_setShortcutText_utf8(subAct, "Ctrl+I");
+    /* before=NULL 等价追加；借用语义与 addMenu(QMenu*) 一致。 */
+    XQ_CHECK(XMenu_insertMenu(root, NULL, sub) == XMenu_menuAction(sub));
+    /* ① 借用不挂父：子菜单保持无 widget 父（旧实现挂为 root 子件，红）。 */
+    XQ_CHECK(XObject_parent((XObject*)sub) == NULL);
+    /* 挂后锚经 m_parentMenu 链指向 host ⇒ 快捷键可达。 */
+    g_xmenuTriggeredCount = 0;
+    xmenu_sendCtrlKey(host, (int)XKey_I);
+    XQ_EQ_I64(g_xmenuTriggeredCount, 1);
+
+    /* ② 父先亡：调用者继续持有子菜单——必须仍存活可用。 */
+    XClassDelete((XClass*)root);
+    XQ_CHECK_PTR(XMenu_menuAction(sub));
+    XMenu_setTitle_2(sub, "插入幸存");
+    extra = XMenu_addAction_2(sub, "追加项");
+    XQ_CHECK_PTR(extra);
+    XQ_EQ_I64(xmenu_count(sub), 2);
+    XClassDelete((XClass*)extra);
+    /* ③ 父亡 ⇒ 锚归还：快捷键不再可达（Qt：menuAction 失去挂载点）。 */
+    g_xmenuTriggeredCount = 0;
+    xmenu_sendCtrlKey(host, (int)XKey_I);
+    XQ_EQ_I64(g_xmenuTriggeredCount, 0);
+
+    XClassDelete((XClass*)sub);
+    XClassDelete((XClass*)host);
+}
+
+/* ==================== XWidget/XMenuBar 借用动作的关联登记（F2 邻面） ====================
+ * Qt 6.8 原文：QWidget::insertAction 在 qwidget.cpp:3182-3183 做
+ *   `apriv->associatedObjects.append(this)`，removeAction 在 :3215-3216
+ *   做 `removeAll(this)`；QMenu::clear 的删判据 qmenu.cpp:2222 只看
+ *   `associatedObjects.isEmpty()`。
+ * 旧行为：XAction 关联计数只在 XMenu/XToolBar 维护；XWidget 与 XMenuBar
+ * 动作列表不登记 ⇒ 菜单拥有的动作被它们借用后计数仍为 1，拥有者 clear
+ * 直接 XClassDelete ⇒ 借用方列表经 destroyed 自摘成空、指针悬垂。
+ * 判据（旧实现全红）：借用后计数 1->2；拥有者 clear 后动作仍存活且仍在
+ * 借用方列表；借用方摘除后计数归零。 */
+XQ_TEST(XMenu, clearKeepsOwnedActionBorrowedByWidgetAndMenuBar)
+{
+    XMenu* owner;
+    XWidget* holder;
+    XMenuBar* bar;
+    XAction* byWidget;
+    XAction* byMenuBar;
+    XVector* widgetActs;
+
+    owner = XMenu_create_ex(XCLASS_DEFAULT_MEMORY_TYPE, NULL, "拥有者");
+    holder = XWidget_create(NULL, 0);
+    XQ_REQUIRE(owner != NULL && holder != NULL);
+    byWidget = XMenu_addAction_2(owner, "控件借用");
+    XQ_REQUIRE(byWidget != NULL);
+    XWidget_addAction(holder, byWidget);
+    XQ_CHECK(XAction_associatedObjectCount(byWidget) == 2u); /* 旧: 1u */
+#if XMENUBAR_ON
+    bar = XMenuBar_create(NULL, 0);
+    XQ_REQUIRE(bar != NULL);
+    byMenuBar = XMenu_addAction_2(owner, "菜单栏借用");
+    XQ_REQUIRE(byMenuBar != NULL);
+    XMenuBar_insertAction(bar, NULL, byMenuBar); /* 借用注入（不取所有权） */
+    XQ_CHECK(XAction_associatedObjectCount(byMenuBar) == 2u); /* 旧: 1u */
+#else
+    bar = NULL;
+    byMenuBar = NULL;
+#endif
+
+    /* 拥有者 clear：两动作仍被其它容器展示 ⇒ 都保留本体。 */
+    XMenu_clear(owner);
+    XQ_EQ_I64(xmenu_count(owner), 0);
+    XQ_CHECK(XAction_associatedObjectCount(byWidget) == 1u);
+    XAction_setText_2(byWidget, "控件存活");
+    XQ_EQ_STR(xmenu_text(byWidget), "控件存活");
+    widgetActs = XWidget_actions(holder);
+    XQ_REQUIRE(widgetActs != NULL);
+    XQ_EQ_I64(XVector_size(widgetActs), 1);
+    XQ_CHECK(XVector_At_Base(widgetActs, 0, XAction*) == byWidget);
+    XClassDelete((XClass*)widgetActs);
+#if XMENUBAR_ON
+    XQ_CHECK(XAction_associatedObjectCount(byMenuBar) == 1u);
+    XAction_setText_2(byMenuBar, "菜单栏存活");
+    XQ_EQ_STR(xmenu_text(byMenuBar), "菜单栏存活");
+    XQ_CHECK(XMenuBar_actionCount(bar) == 1);
+#endif
+
+    /* 借用方摘除：计数归零；动作本体由调用方释放（旧实现这里早已 UAF）。 */
+    XWidget_removeAction(holder, byWidget);
+    XQ_CHECK(XAction_associatedObjectCount(byWidget) == 0u);
+#if XMENUBAR_ON
+    XMenuBar_removeAction(bar, byMenuBar);
+    XQ_CHECK(XAction_associatedObjectCount(byMenuBar) == 0u);
+#endif
+
+    XClassDelete((XClass*)byWidget);
+#if XMENUBAR_ON
+    XClassDelete((XClass*)byMenuBar);
+    XClassDelete((XClass*)bar);
+#endif
+    XClassDelete((XClass*)holder);
+    XClassDelete((XClass*)owner);
+}
+
+/* ==================== 拷贝路径的子菜单件所有权 ====================
+ * 配对锁：addMenu(QMenu*) 改借用后，VXMenu_copy 深拷贝的子菜单件
+ * （就地 XMenu_create + XClassCopy，由拷贝目标**自建**）必须显式挂为
+ * 拷贝目标的子控件——自建即拥有（对标 addMenu(title) 的
+ * new QMenu(title, this)），漏掉这步则拷贝目标析构泄漏整棵子菜单树。
+ * 借用契约（qmenu.cpp:1862-1867）只约束调用者传入的菜单，不约束拷贝件。 */
+XQ_TEST(XMenu, copyOwnsDeepCopiedSubmenu)
+{
+    XMenu* src;
+    XMenu* srcSub;
+    XMenu* dst;
+    XAction* dstSubEntry;
+    XMenu* dstSub;
+
+    src = XMenu_create();
+    XQ_REQUIRE(src != NULL);
+    srcSub = XMenu_addMenu_2(src, "源子");
+    XQ_REQUIRE(srcSub != NULL);
+    dst = XMenu_create();
+    XQ_REQUIRE(dst != NULL);
+    XClassCopy(dst, src);
+    XQ_EQ_I64(xmenu_count(dst), 1);
+    dstSubEntry = XVector_At_Base(XMenu_actions(dst), 0, XAction*);
+    XQ_CHECK_PTR(dstSubEntry);
+    dstSub = XAction_menu(dstSubEntry);
+    XQ_CHECK_PTR(dstSub);
+    XQ_CHECK(dstSub != srcSub);                    /* 深拷贝，非借用 */
+    /* 拷贝件归拷贝目标所有：随 dst 析构级联释放（借用回归时此断言红）。 */
+    XQ_CHECK(XObject_parent((XObject*)dstSub) == (XObject*)dst);
+    XClassDelete((XClass*)dst); /* 级联释放拷贝件（不泄漏） */
+    XClassDelete((XClass*)src); /* srcSub 由 addMenu_2 创建 ⇒ 随 src 级联 */
+}
 
 #endif /* XGUI_ON && XWIDGET_ON && XMENU_ON && XACTION_ON */

@@ -33,6 +33,7 @@
  * 结构体已定义）上重复定义编译失败；改用本文件私有宏守卫，结构体
  * 与 magic 宏一并补齐且只补一次，两代头文件均兼容。 */
 #include <linux/types.h> /* __le32 */
+#include "XMemory.h"
 /* 私有命名（xlinuxGadget 前缀）：宿主新内核头（linux-libc-dev>=25.01）
  * 无条件定义了同名结构体（无 per-struct 守卫可探测），C 结构体不能用
  * #ifndef 探测——同名即 redefinition 编译失败。改为私有副本，字段布局
@@ -156,7 +157,7 @@ static void xlinuxGadgetEmit(XLinuxGadgetController* controller,
 {
     XDeviceUsbGadgetEvent event;
     if (!controller || !controller->m_eventCallback) return;
-    memset(&event, 0, sizeof(event));
+    XMemset(&event, 0, sizeof(event));
     event.m_type = type;
     event.m_context = XDeviceUsbCallbackContext_Process;
     event.m_state = controller->m_state;
@@ -220,7 +221,7 @@ static bool xlinuxGadgetParseEndpoints(XLinuxGadgetController* controller)
     uint8_t alternate = 0xffu;
     if (!xlinuxGadgetGetConfigBytes(controller, &bytes, &length)) return false;
     controller->m_endpointCount = 0;
-    memset(controller->m_endpoints, 0, sizeof(controller->m_endpoints));
+    XMemset(controller->m_endpoints, 0, sizeof(controller->m_endpoints));
     for (offset = bytes[0]; offset + 2u <= length; ) {
         uint8_t descriptorLength = bytes[offset];
         uint8_t descriptorType = bytes[offset + 1u];
@@ -240,7 +241,7 @@ static bool xlinuxGadgetParseEndpoints(XLinuxGadgetController* controller)
                 XLinuxGadgetEndpoint* endpoint;
                 if (controller->m_endpointCount >= XLINUX_GADGET_MAX_ENDPOINTS) return false;
                 endpoint = &controller->m_endpoints[controller->m_endpointCount];
-                memset(endpoint, 0, sizeof(*endpoint));
+                XMemset(endpoint, 0, sizeof(*endpoint));
                 endpoint->m_fd = -1;
                 endpoint->m_ffsIndex = (uint8_t)controller->m_endpointCount + 1u;
                 endpoint->m_info.m_address = address;
@@ -308,7 +309,7 @@ static bool xlinuxGadgetBuildDescriptors(XLinuxGadgetController* controller,
         flags |= FUNCTIONFS_HAS_HS_DESC;
     headerLength = sizeof(*head) + sizeof(uint32_t);
     if (flags & FUNCTIONFS_HAS_HS_DESC) headerLength += sizeof(uint32_t);
-    result = (uint8_t*)calloc(1, headerLength + bodyLength +
+    result = (uint8_t*)XCalloc_System(1, headerLength + bodyLength +
                               ((flags & FUNCTIONFS_HAS_HS_DESC) ? bodyLength : 0u));
     if (!result) return false;
     head = (struct xlinuxGadgetFuncfsDescsHeadV2*)result;
@@ -319,17 +320,17 @@ static bool xlinuxGadgetBuildDescriptors(XLinuxGadgetController* controller,
     cursor = result + sizeof(*head);
     {
         uint32_t descriptorCount = htole32(count);
-        memcpy(cursor, &descriptorCount, sizeof(descriptorCount));
+        XMemcpy(cursor, &descriptorCount, sizeof(descriptorCount));
         cursor += sizeof(descriptorCount);
         if (flags & FUNCTIONFS_HAS_HS_DESC) {
-            memcpy(cursor, &descriptorCount, sizeof(descriptorCount));
+            XMemcpy(cursor, &descriptorCount, sizeof(descriptorCount));
             cursor += sizeof(descriptorCount);
         }
     }
-    memcpy(cursor, bytes + bytes[0], bodyLength);
+    XMemcpy(cursor, bytes + bytes[0], bodyLength);
     cursor += bodyLength;
     if (flags & FUNCTIONFS_HAS_HS_DESC)
-        memcpy(cursor, bytes + bytes[0], bodyLength);
+        XMemcpy(cursor, bytes + bytes[0], bodyLength);
     *output = result;
     *outputLength = headerLength + bodyLength +
                     ((flags & FUNCTIONFS_HAS_HS_DESC) ? bodyLength : 0u);
@@ -350,7 +351,7 @@ static bool xlinuxGadgetBuildStrings(XLinuxGadgetController* controller,
     *outputLength = 0;
     if (!controller->m_config.m_stringCount) return true;
     if (!controller->m_config.m_strings) return false;
-    memset(indexes, 0, sizeof(indexes));
+    XMemset(indexes, 0, sizeof(indexes));
     for (i = 0; i < controller->m_config.m_stringCount; ++i) {
         const XDeviceUsbGadgetStringDescriptor* string = &controller->m_config.m_strings[i];
         if (!string->m_index || !string->m_utf8 || indexes[string->m_index]) return false;
@@ -373,14 +374,14 @@ static bool xlinuxGadgetBuildStrings(XLinuxGadgetController* controller,
          * write UTF-16 code units here. */
         length += strlen(value) + 1u;
     }
-    result = (uint8_t*)calloc(1, length);
+    result = (uint8_t*)XCalloc_System(1, length);
     if (!result) return false;
     ((struct usb_functionfs_strings_head*)result)->magic = htole32(FUNCTIONFS_STRINGS_MAGIC);
     ((struct usb_functionfs_strings_head*)result)->length = htole32((uint32_t)length);
     ((struct usb_functionfs_strings_head*)result)->str_count = htole32((uint32_t)maxIndex);
     ((struct usb_functionfs_strings_head*)result)->lang_count = htole32(1u);
     language = htole16(language);
-    memcpy(result + sizeof(struct usb_functionfs_strings_head), &language, sizeof(language));
+    XMemcpy(result + sizeof(struct usb_functionfs_strings_head), &language, sizeof(language));
     {
         uint8_t* cursor = result + sizeof(struct usb_functionfs_strings_head) + sizeof(language);
         for (i = 1; i <= maxIndex; ++i) {
@@ -389,7 +390,7 @@ static bool xlinuxGadgetBuildStrings(XLinuxGadgetController* controller,
             for (j = 0; j < controller->m_config.m_stringCount; ++j)
                 if (controller->m_config.m_strings[j].m_index == i)
                     value = controller->m_config.m_strings[j].m_utf8;
-            memcpy(cursor, value, strlen(value) + 1u);
+            XMemcpy(cursor, value, strlen(value) + 1u);
             cursor += strlen(value) + 1u;
         }
     }
@@ -448,7 +449,7 @@ static void xlinuxGadgetCompleteTransfer(XLinuxGadgetController* controller,
     XDeviceUsbGadgetTransferEvent event;
     while (*cursor && *cursor != transfer) cursor = &(*cursor)->m_next;
     if (*cursor == transfer) *cursor = transfer->m_next;
-    memset(&event, 0, sizeof(event));
+    XMemset(&event, 0, sizeof(event));
     event.m_endpoint = transfer->m_endpoint;
     event.m_transferId = transfer->m_id;
     event.m_result = result;
@@ -458,7 +459,7 @@ static void xlinuxGadgetCompleteTransfer(XLinuxGadgetController* controller,
                                                     transfer->m_userData);
     if (controller->m_eventCallback) {
         XDeviceUsbGadgetEvent gadgetEvent;
-        memset(&gadgetEvent, 0, sizeof(gadgetEvent));
+        XMemset(&gadgetEvent, 0, sizeof(gadgetEvent));
         gadgetEvent.m_type = XDeviceUsbGadgetEventType_Transfer;
         gadgetEvent.m_context = XDeviceUsbCallbackContext_Process;
         gadgetEvent.m_state = controller->m_state;
@@ -467,7 +468,7 @@ static void xlinuxGadgetCompleteTransfer(XLinuxGadgetController* controller,
         gadgetEvent.m_transfer = event;
         controller->m_eventCallback(controller, &gadgetEvent, controller->m_eventUserData);
     }
-    free(transfer);
+    XFree_System(transfer);
 }
 
 static bool xlinuxGadgetHandleSetup(XLinuxGadgetController* controller,
@@ -479,7 +480,7 @@ static bool xlinuxGadgetHandleSetup(XLinuxGadgetController* controller,
     size_t actual = 0;
     XDeviceUsbGadgetSetupResult setupResult = XDeviceUsbGadgetSetupResult_NotHandled;
     if (!controller || !nativeEvent) return false;
-    memset(&request, 0, sizeof(request));
+    XMemset(&request, 0, sizeof(request));
     request.m_requestType = nativeEvent->u.setup.bRequestType;
     request.m_request = nativeEvent->u.setup.bRequest;
     request.m_value = le16toh(nativeEvent->u.setup.wValue);
@@ -488,7 +489,7 @@ static bool xlinuxGadgetHandleSetup(XLinuxGadgetController* controller,
     length = request.m_length;
     if (controller->m_eventCallback) {
         XDeviceUsbGadgetEvent event;
-        memset(&event, 0, sizeof(event));
+        XMemset(&event, 0, sizeof(event));
         event.m_type = XDeviceUsbGadgetEventType_Setup;
         event.m_context = XDeviceUsbCallbackContext_Process;
         event.m_state = controller->m_state;
@@ -500,11 +501,11 @@ static bool xlinuxGadgetHandleSetup(XLinuxGadgetController* controller,
             XDEVICE_USB_SETUP_REQUEST_TYPE_STANDARD)
         return true;
     if (length) {
-        data = (uint8_t*)calloc(1, length);
+        data = (uint8_t*)XCalloc_System(1, length);
         if (!data) return false;
         if (!XDEVICE_USB_SETUP_REQUEST_IS_IN(request.m_requestType)) {
             ssize_t readLength = read(controller->m_ep0, data, length);
-            if (readLength < 0 || (size_t)readLength != length) { free(data); return false; }
+            if (readLength < 0 || (size_t)readLength != length) { XFree_System(data); return false; }
         }
     }
     if (controller->m_setupCallback) {
@@ -516,7 +517,7 @@ static bool xlinuxGadgetHandleSetup(XLinuxGadgetController* controller,
     if (XDEVICE_USB_SETUP_REQUEST_IS_IN(request.m_requestType)) {
         if (!xlinuxGadgetWriteAll(controller->m_ep0, data, actual)) {
             xlinuxGadgetSetError(controller, errno);
-            free(data);
+            XFree_System(data);
             return false;
         }
     } else {
@@ -524,11 +525,11 @@ static bool xlinuxGadgetHandleSetup(XLinuxGadgetController* controller,
          * request and to STALL an unhandled class/vendor request. */
         if (!xlinuxGadgetWriteAll(controller->m_ep0, NULL, 0u)) {
             xlinuxGadgetSetError(controller, errno);
-            free(data);
+            XFree_System(data);
             return false;
         }
     }
-    free(data);
+    XFree_System(data);
     return true;
 }
 
@@ -539,7 +540,7 @@ void* XDeviceUsbGadget_platformCreate(const XDeviceUsbGadgetConfig* config, int*
 {
     XLinuxGadgetController* controller;
     if (!config) { if (error) *error = XDeviceUsbError_InvalidArgument; return NULL; }
-    controller = (XLinuxGadgetController*)calloc(1, sizeof(*controller));
+    controller = (XLinuxGadgetController*)XCalloc_System(1, sizeof(*controller));
     if (!controller) { if (error) *error = XDeviceUsbError_Resource; return NULL; }
     controller->m_ep0 = -1;
     controller->m_nextTransferId = 1;
@@ -577,7 +578,7 @@ void XDeviceUsbGadget_platformDelete(void* handle)
     XLinuxGadgetController* controller = (XLinuxGadgetController*)handle;
     if (!controller) return;
     XDeviceUsbGadget_platformClose(controller);
-    free(controller);
+    XFree_System(controller);
 }
 
 bool XDeviceUsbGadget_platformIsStarted(void* handle)
@@ -629,7 +630,7 @@ bool XDeviceUsbGadget_platformStart(void* handle)
         !xlinuxGadgetBuildStrings(controller, &strings, &stringLength) ||
         !xlinuxGadgetPath(controller, "ep0", path, sizeof(path))) {
         xlinuxGadgetSetError(controller, EINVAL);
-        free(descriptors); free(strings);
+        XFree_System(descriptors); XFree_System(strings);
         return false;
     }
     controller->m_ep0 = open(path, O_RDWR | O_NONBLOCK | O_CLOEXEC);
@@ -640,10 +641,10 @@ bool XDeviceUsbGadget_platformStart(void* handle)
         if (controller->m_ep0 >= 0) close(controller->m_ep0);
         controller->m_ep0 = -1;
         xlinuxGadgetCloseEndpoints(controller);
-        free(descriptors); free(strings);
+        XFree_System(descriptors); XFree_System(strings);
         return false;
     }
-    free(descriptors); free(strings);
+    XFree_System(descriptors); XFree_System(strings);
     controller->m_state = XDeviceUsbGadgetState_Started;
     return true;
 }
@@ -701,7 +702,7 @@ XDeviceUsbProcessResult XDeviceUsbGadget_platformProcessEvents(void* handle, int
     int result;
     bool eventSeen = false;
     if (!controller || controller->m_ep0 < 0) return XDeviceUsbProcessResult_Error;
-    memset(pollfds, 0, sizeof(pollfds));
+    XMemset(pollfds, 0, sizeof(pollfds));
     pollfds[0].fd = controller->m_ep0;
     pollfds[0].events = POLLIN;
     for (transfer = controller->m_transfers; transfer && count < sizeof(pollfds) / sizeof(pollfds[0]); transfer = transfer->m_next) {
@@ -791,7 +792,7 @@ XDeviceUsbTransferResult XDeviceUsbGadget_platformTransfer(void* handle,
     if (transferred) *transferred = 0;
     if (!c || !data || !length || !(value = xlinuxGadgetFindEndpoint(c, endpoint)) || value->m_fd < 0)
         return XDeviceUsbTransferResult_InvalidArgument;
-    memset(&pollfd, 0, sizeof(pollfd));
+    XMemset(&pollfd, 0, sizeof(pollfd));
     pollfd.fd = value->m_fd;
     pollfd.events = XDEVICE_USB_ENDPOINT_IS_IN(endpoint) ? POLLOUT : POLLIN;
     if (poll(&pollfd, 1, timeoutMs < 0 ? -1 : timeoutMs) <= 0)
@@ -811,7 +812,7 @@ XDeviceUsbTransferId XDeviceUsbGadget_platformSubmitTransfer(void* handle,
     XLinuxGadgetTransfer* transfer;
     if (!c || !data || !length || !callback || !(endpointInfo = xlinuxGadgetFindEndpoint(c, endpoint)) || endpointInfo->m_fd < 0)
         return XDEVICE_USB_INVALID_TRANSFER_ID;
-    transfer = (XLinuxGadgetTransfer*)calloc(1, sizeof(*transfer));
+    transfer = (XLinuxGadgetTransfer*)XCalloc_System(1, sizeof(*transfer));
     if (!transfer) { xlinuxGadgetSetError(c, ENOMEM); return XDEVICE_USB_INVALID_TRANSFER_ID; }
     transfer->m_controller = c;
     transfer->m_endpoint = endpoint;

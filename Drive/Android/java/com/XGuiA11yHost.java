@@ -133,6 +133,7 @@ public class XGuiA11yHost extends View {
             info.setFocusable((flags & XGuiA11yBridge.FLAG_FOCUSABLE) != 0);
             info.setEditable((flags & XGuiA11yBridge.FLAG_EDITABLE) != 0);
             info.setChecked((flags & XGuiA11yBridge.FLAG_CHECKED) != 0);
+            info.setSelected((flags & XGuiA11yBridge.FLAG_SELECTED) != 0);
             info.setClickable((flags & XGuiA11yBridge.FLAG_CLICKABLE) != 0);
             info.setScrollable(false);
             attachChildren(info, index);

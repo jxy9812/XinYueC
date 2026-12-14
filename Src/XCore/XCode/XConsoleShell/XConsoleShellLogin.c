@@ -51,7 +51,7 @@ static const char g_hex[] = "0123456789abcdef";
 static XFd xlogin_open_file(const XString* path, int mode, int* error)
 {
     XDeviceOpenOptions options;
-    memset(&options, 0, sizeof(options));
+    XMemset(&options, 0, sizeof(options));
     options.m_openMode = mode;
     options.m_target = path;
     return XDevice_open(XDeviceType_File, &options, error);
@@ -197,9 +197,9 @@ static bool xlogin_password_digest(const char* password,
                                            XLOGIN_DIGEST_SIZE,
                                            XCryptographicHash_Sha256);
         if (view.m_size != XLOGIN_DIGEST_SIZE) return false;
-        memcpy(previous, output, sizeof(previous));
+        XMemcpy(previous, output, sizeof(previous));
     }
-    memcpy(output, previous, XLOGIN_DIGEST_SIZE);
+    XMemcpy(output, previous, XLOGIN_DIGEST_SIZE);
     return true;
 }
 
@@ -294,7 +294,7 @@ static bool xlogin_read_record(const XJsonObject* object,
     uint32_t iterations = XCONSOLE_SHELL_LOGIN_HASH_ITERATIONS;
     bool passwordSet = true;
     if (!object || !record) return false;
-    memset(record, 0, sizeof(*record));
+    XMemset(record, 0, sizeof(*record));
     if (!xlogin_json_string(object, "name", record->name, sizeof(record->name)) ||
         !xlogin_name_valid(record->name) ||
         !xlogin_json_int(object, "uid", &record->uid, true) ||
@@ -536,7 +536,7 @@ static void xlogin_clear_session(XConsoleShell* shell,
     session->uid = UINT32_MAX;
     session->gid = UINT32_MAX;
     session->groupCount = 0;
-    memset(session->groups, 0, sizeof(session->groups));
+    XMemset(session->groups, 0, sizeof(session->groups));
 #endif
 }
 
@@ -558,7 +558,7 @@ static void xlogin_apply_session(XConsoleShell* shell,
     session->uid = record->uid;
     session->gid = record->gid;
     session->groupCount = record->groupCount;
-    memcpy(session->groups, record->groups, sizeof(session->groups));
+    XMemcpy(session->groups, record->groups, sizeof(session->groups));
 #endif
 }
 
@@ -677,7 +677,7 @@ static bool xlogin_parse_user_options(XConsoleShellLoginRecord* record,
     uint32_t oldGid;
     bool gidChanged = false;
     if (!record || !argv || loginIndex < 0 || loginIndex >= argc || !state) { FILE* d=fopen("/tmp/usermod_dbg.txt","a"); if(d){fprintf(d,"parse-fail#1\n",1);fclose(d);} return false; }
-    memset(state, 0, sizeof(*state));
+    XMemset(state, 0, sizeof(*state));
     oldGid = record->gid;
     for (i = 0; i < argc; ++i) {
         const char* option;
@@ -716,7 +716,7 @@ static bool xlogin_parse_user_options(XConsoleShellLoginRecord* record,
             if (state->appendGroups) {
                 if (!xlogin_append_groups(record, groups, count)) { FILE* d=fopen("/tmp/usermod_dbg.txt","a"); if(d){fprintf(d,"parse-fail#4\n",4);fclose(d);} return false; }
             } else {
-                memcpy(record->groups, groups, count * sizeof(groups[0]));
+                XMemcpy(record->groups, groups, count * sizeof(groups[0]));
                 record->groupCount = count;
             }
         } else if (XStrcmp(option, "-a") == 0 || XStrcmp(option, "--append") == 0) {
@@ -976,7 +976,7 @@ static int xlogin_useradd(XConsoleShell* shell, XConsoleShellSession* session,
     if (exists && count > 0 && !xlogin_is_admin(session))
         return XConsoleResult_PermissionDenied;
     if (xlogin_find(records, count, argv[loginIndex])) return XConsoleResult_Failed;
-    memset(&records[count], 0, sizeof(records[count]));
+    XMemset(&records[count], 0, sizeof(records[count]));
     XStrcpy(records[count].name, argv[loginIndex]);
     records[count].permissions = exists ? 0u :
         (XConsoleShellPermission_Dangerous | XConsoleShellPermission_Administrator);
@@ -1064,7 +1064,7 @@ static int xlogin_userdel(XConsoleShell* shell, XConsoleShellSession* session,
             ++adminCount;
     if ((target->permissions & XConsoleShellPermission_Administrator) && adminCount <= 1u)
         return XConsoleResult_PermissionDenied;
-    memmove(target, target + 1, (size_t)(&records[count] - target - 1) * sizeof(*target));
+    XMemmove(target, target + 1, (size_t)(&records[count] - target - 1) * sizeof(*target));
     --count;
     if (!xlogin_save(shell, records, count)) return XConsoleResult_IoError;
     return XConsoleShell_writeUtf8(shell, "userdel: 用户已删除\n") ?
@@ -1114,7 +1114,7 @@ static int xlogin_usermod(XConsoleShell* shell, XConsoleShellSession* session,
                      * 一次 parse——成功即按正常路径继续。 */
                     XConsoleShellLoginOptionState st2;
                     int li2 = -1;
-                    memset(&st2, 0, sizeof(st2));
+                    XMemset(&st2, 0, sizeof(st2));
                     if (xlogin_find_login_argument(argc, argv, &li2) &&
                         li2 != loginIndex &&
                         xlogin_parse_user_options(target, argc, argv, li2, &st2) &&
@@ -1194,7 +1194,7 @@ static bool xlogin_copy_input_password(const char* line, size_t length,
 {
     if (!line || !output || outputSize == 0 || length == 0 ||
         length >= outputSize) return false;
-    memcpy(output, line, length);
+    XMemcpy(output, line, length);
     output[length] = '\0';
     return xlogin_password_valid(output);
 }
@@ -1237,7 +1237,7 @@ XConsoleResult XConsoleShellLogin_submitInput(XConsoleShell* shell,
             xlogin_clear_input(session);
             return XConsoleResult_InvalidArgument;
         }
-        memcpy(userName, line, length);
+        XMemcpy(userName, line, length);
         userName[length] = '\0';
         xlogin_clear_input(session);
         result = (XConsoleResult)xlogin_begin_login_password(shell, session, userName);

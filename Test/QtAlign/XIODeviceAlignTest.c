@@ -121,7 +121,7 @@ static XAlignMemDevice* XAlignMem_create(const char* init, size_t len, bool sequ
             XClassDelete((XClass*)dev);
             return NULL;
         }
-        memcpy(XContainerDataAddr(dev->m_buf), init, len);
+        XMemcpy(XContainerDataAddr(dev->m_buf), init, len);
     }
     return dev;
 }
@@ -179,7 +179,7 @@ static int64_t XAlignMem_readData(XIODevice* io, char* data, int64_t maxlen)
     /* XContainerDataAddr 是没有外层括号的三元表达式：必须先落成局部指针再加偏移，
      * 否则 `(char*)XContainerDataAddr(x) + off` 的偏移会落到 NULL 分支而被丢弃。 */
     base = (const char*)XContainerDataAddr(dev->m_buf);
-    memcpy(data, base + dev->m_cursor, (size_t)n);
+    XMemcpy(data, base + dev->m_cursor, (size_t)n);
     dev->m_cursor += n;
     return n;
 }
@@ -196,7 +196,7 @@ static int64_t XAlignMem_writeData(XIODevice* io, const char* data, int64_t len)
             return -1;
     }
     base = (char*)XContainerDataAddr(dev->m_buf);   /* 同上：先落指针再加偏移 */
-    memcpy(base + dev->m_cursor, data, (size_t)len);
+    XMemcpy(base + dev->m_cursor, data, (size_t)len);
     dev->m_cursor += len;
     return len;
 }
@@ -290,7 +290,7 @@ static XAlignFakeSocket* XAlignFakeSocket_create(const char* engine, size_t len)
             XClassDelete((XClass*)s);
             return NULL;
         }
-        memcpy(XContainerDataAddr(s->m_engine), engine, len);
+        XMemcpy(XContainerDataAddr(s->m_engine), engine, len);
     }
     return s;
 }
@@ -345,7 +345,7 @@ static int64_t XAlignFakeSocket_readData(XIODevice* io, char* data, int64_t maxl
     if (pending <= 0) return 0;
     n = pending < maxlen ? pending : maxlen;
     base = (const char*)XContainerDataAddr(s->m_engine);
-    memcpy(data, base + s->m_enginePos, (size_t)n);
+    XMemcpy(data, base + s->m_enginePos, (size_t)n);
     s->m_enginePos += n;
     return n;
 }
@@ -442,10 +442,10 @@ XQ_TEST(XIODevice, readErrorContract)
 
     /* peek 不移动 pos，且 read 仍读到同样的数据 */
     XQ_EQ_I64(XIODevice_peek_1((XIODevice*)dev, b, 3), 3);
-    XQ_CHECK(memcmp(b, "abc", 3) == 0);
+    XQ_CHECK(XMemcmp(b, "abc", 3) == 0);
     XQ_EQ_I64(XIODevice_pos_base((XIODevice*)dev), 0);
     XQ_EQ_I64(XIODevice_read_1((XIODevice*)dev, b, 3), 3);
-    XQ_CHECK(memcmp(b, "abc", 3) == 0);
+    XQ_CHECK(XMemcmp(b, "abc", 3) == 0);
     XQ_EQ_I64(XIODevice_pos_base((XIODevice*)dev), 3);
 
     XClassDelete((XClass*)dev);
@@ -464,7 +464,7 @@ XQ_TEST(XIODevice, readAllSequential)
     XQ_CHECK_PTR(all);
     if (all) {
         XQ_EQ_SIZE(XByteArray_size_base(all), 11);
-        XQ_CHECK(memcmp(XContainerDataAddr(all), "hello world", 11) == 0);
+        XQ_CHECK(XMemcmp(XContainerDataAddr(all), "hello world", 11) == 0);
         XClassDelete((XClass*)all);
     }
     XQ_CHECK(XIODevice_atEnd_base((XIODevice*)dev));
@@ -481,7 +481,7 @@ XQ_TEST(XIODevice, readLineContract)
     XQ_REQUIRE(dev != NULL);
     XQ_CHECK(XIODevice_open_base((XIODevice*)dev, XIODevice_ReadOnly));
 
-    memset(lb, 0x7f, sizeof lb);
+    XMemset(lb, 0x7f, sizeof lb);
     /* 最多读 maxlen-1 = 2 字节，并写结尾 '\0' */
     XQ_EQ_I64(XIODevice_readLine_1((XIODevice*)dev, lb, 3), 2);
     XQ_EQ_I64(lb[0], 'a');
@@ -500,13 +500,13 @@ XQ_TEST(XIODevice, readLineContract)
 
     /* 无换行的残行：读到 EOF 也算一行 */
     XQ_EQ_I64(XIODevice_readLine_1((XIODevice*)dev, lb, 5), 4);
-    XQ_CHECK(memcmp(lb, "cdef", 4) == 0);
+    XQ_CHECK(XMemcmp(lb, "cdef", 4) == 0);
     XQ_EQ_I64(lb[4], 0);
 
     /* EOF：随机访问设备返回 **-1**（本机 Qt 6.8.0 实测：readLineData 对非顺序
      * 设备在 EOF 返回 -1，readLine 原样透出——文档写的 "0" 与实现不符），
      * 但 data[0] 仍被写成 '\0'。 */
-    memset(lb, 0x7f, sizeof lb);
+    XMemset(lb, 0x7f, sizeof lb);
     XQ_EQ_I64(XIODevice_readLine_1((XIODevice*)dev, lb, 5), -1);
     XQ_EQ_I64(lb[0], 0);
 
@@ -521,9 +521,9 @@ XQ_TEST(XIODevice, readLineSequentialEof)
     XQ_REQUIRE(dev != NULL);
     XQ_CHECK(XIODevice_open_base((XIODevice*)dev, XIODevice_ReadOnly));
     XQ_EQ_I64(XIODevice_readLine_1((XIODevice*)dev, lb, 8), 2);
-    XQ_CHECK(memcmp(lb, "ab", 2) == 0);
+    XQ_CHECK(XMemcmp(lb, "ab", 2) == 0);
     XQ_EQ_I64(lb[2], 0);
-    memset(lb, 0x7f, sizeof lb);
+    XMemset(lb, 0x7f, sizeof lb);
     XQ_EQ_I64(XIODevice_readLine_1((XIODevice*)dev, lb, 8), 0);   /* 顺序设备 EOF -> 0 */
     XQ_EQ_I64(lb[0], 0);
     XClassDelete((XClass*)dev);
@@ -541,7 +541,7 @@ XQ_TEST(XIODevice, readLineByteArray)
     XQ_CHECK_PTR(line);
     if (line) {
         XQ_EQ_SIZE(XByteArray_size_base(line), 6);
-        XQ_CHECK(memcmp(XContainerDataAddr(line), "line1\n", 6) == 0);
+        XQ_CHECK(XMemcmp(XContainerDataAddr(line), "line1\n", 6) == 0);
         XClassDelete((XClass*)line);
     }
     XQ_EQ_I64(XIODevice_pos_base((XIODevice*)dev), 6);
@@ -551,7 +551,7 @@ XQ_TEST(XIODevice, readLineByteArray)
     XQ_CHECK_PTR(line);
     if (line) {
         XQ_EQ_SIZE(XByteArray_size_base(line), 3);
-        XQ_CHECK(memcmp(XContainerDataAddr(line), "lin", 3) == 0);
+        XQ_CHECK(XMemcmp(XContainerDataAddr(line), "lin", 3) == 0);
         XClassDelete((XClass*)line);
     }
     /* maxlen=1 非法 ⇒ 空数组 */
@@ -566,7 +566,7 @@ XQ_TEST(XIODevice, readLineByteArray)
     XQ_CHECK_PTR(line);
     if (line) {
         XQ_EQ_SIZE(XByteArray_size_base(line), 3);   /* "e2\n" */
-        XQ_CHECK(memcmp(XContainerDataAddr(line), "e2\n", 3) == 0);
+        XQ_CHECK(XMemcmp(XContainerDataAddr(line), "e2\n", 3) == 0);
         XClassDelete((XClass*)line);
     }
 
@@ -588,14 +588,14 @@ XQ_TEST(XIODevice, skipSeekPosSize)
 
     /* peek 会预读进内部缓冲；skip 必须先消费它，不能把同一段数据再读出来 */
     XQ_EQ_I64(XIODevice_peek_1((XIODevice*)dev, b, 4), 4);
-    XQ_CHECK(memcmp(b, "0123", 4) == 0);
+    XQ_CHECK(XMemcmp(b, "0123", 4) == 0);
     XQ_EQ_I64(XIODevice_skip((XIODevice*)dev, 2), 2);
     XQ_EQ_I64(XIODevice_pos_base((XIODevice*)dev), 2);
     XQ_EQ_I64(XIODevice_peek_1((XIODevice*)dev, b, 2), 2);
-    XQ_CHECK(memcmp(b, "23", 2) == 0);
+    XQ_CHECK(XMemcmp(b, "23", 2) == 0);
 
     XQ_EQ_I64(XIODevice_read_1((XIODevice*)dev, b, 2), 2);
-    XQ_CHECK(memcmp(b, "23", 2) == 0);
+    XQ_CHECK(XMemcmp(b, "23", 2) == 0);
 
     /* skip 超过剩余长度：截到设备末尾（pos 已到 4，只剩 6 字节） */
     XQ_EQ_I64(XIODevice_skip((XIODevice*)dev, 100), 6);
@@ -630,14 +630,14 @@ XQ_TEST(XIODevice, transactionRandomAccess)
     XIODevice_startTransaction((XIODevice*)dev);
     XQ_CHECK(XIODevice_isTransactionStarted((XIODevice*)dev));
     XQ_EQ_I64(XIODevice_read_1((XIODevice*)dev, b, 3), 3);
-    XQ_CHECK(memcmp(b, "abc", 3) == 0);
+    XQ_CHECK(XMemcmp(b, "abc", 3) == 0);
 
     /* 二次 start 不得覆盖原点（Qt：只告警不改状态） */
     XIODevice_startTransaction((XIODevice*)dev);
     XIODevice_rollbackTransaction((XIODevice*)dev);
     XQ_CHECK(!XIODevice_isTransactionStarted((XIODevice*)dev));
     XQ_EQ_I64(XIODevice_read_1((XIODevice*)dev, b, 3), 3);
-    XQ_CHECK(memcmp(b, "abc", 3) == 0);   /* 回滚后同一段数据重读 */
+    XQ_CHECK(XMemcmp(b, "abc", 3) == 0);   /* 回滚后同一段数据重读 */
 
     /* 事务中禁止 ungetChar / 切通道（位置停在 3：读了 "abc" 又重读了一遍） */
     XQ_EQ_I64(XIODevice_pos_base((XIODevice*)dev), 3);
@@ -660,6 +660,97 @@ XQ_TEST(XIODevice, transactionRandomAccess)
     XClassDelete((XClass*)dev);
 }
 
+/** @brief 读通道：负值 -1 生效（Qt 6.8 只拦事务、不做范围校验）。
+ *  @details Qt 原文：`QIODevice::setCurrentReadChannel`（qiodevice.cpp:641-655）
+ *           只有 `transactionStarted` 一道闸，随后无条件调用
+ *           `d->setCurrentReadChannel(channel)`（qiodevice_p.h:134-139）——
+ *           int 通道号原样存下（负值/越界只让读缓冲指针落到 null）；
+ *           `currentReadChannel()`（qiodevice.cpp:626-629）直接返回该 int ⇒
+ *           `setCurrentReadChannel(-1)` 后读通道就是 -1。
+ *           旧实现多一道 `channelIndex < 0` 早退 ⇒ -1 被静默吞掉、仍返回 0。
+ *           本用例锁住「-1 生效」与「事务中仍拒绝」两条 Qt 可观察结果。
+ */
+XQ_TEST(XIODevice, currentReadChannelAcceptsNegativeOne)
+{
+    XAlignMemDevice* dev = XAlignMem_create("abc", 3, false);
+    XQ_REQUIRE(dev != NULL);
+    XQ_CHECK(XIODevice_open_base((XIODevice*)dev, XIODevice_ReadOnly));
+    XQ_EQ_I64(XIODevice_currentReadChannel((XIODevice*)dev), 0);
+
+    XIODevice_setCurrentReadChannel((XIODevice*)dev, -1);
+    XQ_EQ_I64(XIODevice_currentReadChannel((XIODevice*)dev), -1);
+
+    /* 同一入口无范围校验：设回 0 照常生效。 */
+    XIODevice_setCurrentReadChannel((XIODevice*)dev, 0);
+    XQ_EQ_I64(XIODevice_currentReadChannel((XIODevice*)dev), 0);
+
+    /* Qt 唯一的闸门是 transactionStarted：事务中 -1 同样被拒。 */
+    XIODevice_startTransaction((XIODevice*)dev);
+    XIODevice_setCurrentReadChannel((XIODevice*)dev, -1);
+    XQ_EQ_I64(XIODevice_currentReadChannel((XIODevice*)dev), 0);
+    XIODevice_commitTransaction((XIODevice*)dev);
+
+    /* 负通道的「读缓冲置空」可观察面：Qt 把当前缓冲指针置 null
+       （qiodevice_p.h:134-138）⇒ 顺序设备的 bytesAvailable() 只看缓冲、
+       切到 -1 后必须归 0（旧实现 -1 被吞 ⇒ 仍能看见预读进缓冲的字节）。 */
+    {
+        XAlignMemDevice* seq = XAlignMem_create("abcdef", 6, true);
+        char b[4];
+        int64_t avail;
+        XQ_REQUIRE(seq != NULL);
+        XQ_CHECK(XIODevice_open_base((XIODevice*)seq, XIODevice_ReadOnly));
+        XQ_EQ_I64(XIODevice_peek_1((XIODevice*)seq, b, 3), 3);
+        avail = XIODevice_bytesAvailable_base((XIODevice*)seq);
+        XQ_CHECK_MSG(avail > 0,
+                     "peek 后应把数据预读进读缓冲（实际 %lld）",
+                     (long long)avail);
+        XIODevice_setCurrentReadChannel((XIODevice*)seq, -1);
+        XQ_EQ_I64(XIODevice_bytesAvailable_base((XIODevice*)seq), 0);
+        XClassDelete((XClass*)seq);
+    }
+
+    XClassDelete((XClass*)dev);
+}
+
+/** @brief 写通道：-1 生效、事务中同样生效、无负值闸（Qt 6.8 只拦读通道）。
+ *  @details Qt 原文：`QIODevice::setCurrentWriteChannel`（qiodevice.cpp:705-715）
+ *           **没有** `transactionStarted` 闸（那是 `setCurrentReadChannel` 才有的，
+ *           qiodevice.cpp:641-655），也没有范围/符号校验，直接
+ *           `d->setCurrentWriteChannel(channel)`（qiodevice_p.h:139-143 把 int
+ *           原样存进 `currentWriteChannel`，负值只让写缓冲指针落到 null）；
+ *           `currentWriteChannel()`（qiodevice.cpp:690-693）原样返回 ⇒
+ *           `setCurrentWriteChannel(-1)` 后写通道就是 -1。
+ *           旧实现多一道 `channelIndex < 0` 早退 ⇒ -1 被静默吞掉、仍返回 0。
+ *           本用例锁住「-1 回读」「事务中不拦」「设回 0 可写」三条可观察结果。
+ */
+XQ_TEST(XIODevice, currentWriteChannelAcceptsNegativeOne)
+{
+    XAlignMemDevice* dev = XAlignMem_create(NULL, 0, false);
+    XQ_REQUIRE(dev != NULL);
+    XQ_CHECK(XIODevice_open_base((XIODevice*)dev, XIODevice_ReadWrite));
+    XQ_EQ_I64(XIODevice_currentWriteChannel((XIODevice*)dev), 0);
+
+    /* 旧实现的 `channelIndex < 0` 早退会让这里仍读到 0 ⇒ 断言杀死旧行为。 */
+    XIODevice_setCurrentWriteChannel((XIODevice*)dev, -1);
+    XQ_EQ_I64(XIODevice_currentWriteChannel((XIODevice*)dev), -1);
+
+    /* 负通道的「写缓冲置空」可观察面：getOrCreateWriteBuffer 对负 id 返回 NULL
+       ⇒ write 返回 -1；设回 0 后照常可写。 */
+    XQ_EQ_I64(XIODevice_write_1((XIODevice*)dev, "x", 1), -1);
+    XIODevice_setCurrentWriteChannel((XIODevice*)dev, 0);
+    XQ_EQ_I64(XIODevice_currentWriteChannel((XIODevice*)dev), 0);
+    XQ_EQ_I64(XIODevice_write_1((XIODevice*)dev, "abc", 3), 3);
+
+    /* 写通道入口**没有**事务闸：事务中 -1 照样生效
+       （若误照搬读通道的 transactionStarted 闸，这里会读到 0）。 */
+    XIODevice_startTransaction((XIODevice*)dev);
+    XIODevice_setCurrentWriteChannel((XIODevice*)dev, -1);
+    XQ_EQ_I64(XIODevice_currentWriteChannel((XIODevice*)dev), -1);
+    XIODevice_commitTransaction((XIODevice*)dev);
+
+    XClassDelete((XClass*)dev);
+}
+
 /** @brief 事务：顺序设备回滚必须能把同一段数据再读一遍。 */
 XQ_TEST(XIODevice, transactionSequential)
 {
@@ -670,16 +761,16 @@ XQ_TEST(XIODevice, transactionSequential)
 
     XIODevice_startTransaction((XIODevice*)dev);
     XQ_EQ_I64(XIODevice_read_1((XIODevice*)dev, b, 3), 3);
-    XQ_CHECK(memcmp(b, "abc", 3) == 0);
+    XQ_CHECK(XMemcmp(b, "abc", 3) == 0);
     XIODevice_rollbackTransaction((XIODevice*)dev);
     XQ_EQ_I64(XIODevice_read_1((XIODevice*)dev, b, 3), 3);
-    XQ_CHECK(memcmp(b, "abc", 3) == 0);
+    XQ_CHECK(XMemcmp(b, "abc", 3) == 0);
 
     /* 事务中读 2 字节后提交：这 2 字节视为已消费，后续只剩 "f"。
      * （本机 Qt 6.8.0 实测同口径：commit 后读 2 字节只返回 "f" 这 1 个字节。） */
     XIODevice_startTransaction((XIODevice*)dev);
     XQ_EQ_I64(XIODevice_read_1((XIODevice*)dev, b, 2), 2);
-    XQ_CHECK(memcmp(b, "de", 2) == 0);
+    XQ_CHECK(XMemcmp(b, "de", 2) == 0);
     XIODevice_commitTransaction((XIODevice*)dev);
     XQ_EQ_I64(XIODevice_read_1((XIODevice*)dev, b, 2), 1);
     XQ_CHECK(b[0] == 'f');
@@ -697,7 +788,7 @@ XQ_TEST(XIODevice, ungetCharContract)
     XQ_REQUIRE(dev != NULL);
     XQ_CHECK(XIODevice_open_base((XIODevice*)dev, XIODevice_ReadOnly));
     XQ_EQ_I64(XIODevice_read_1((XIODevice*)dev, b, 2), 2);
-    XQ_CHECK(memcmp(b, "ab", 2) == 0);
+    XQ_CHECK(XMemcmp(b, "ab", 2) == 0);
     XQ_EQ_I64(XIODevice_pos_base((XIODevice*)dev), 2);
 
     XIODevice_ungetChar((XIODevice*)dev, 'b');                      /* 放回刚读出的 'b' */
@@ -715,7 +806,7 @@ XQ_TEST(XIODevice, ungetCharContract)
     /* 连续 unget 是 LIFO（后放回的先读出） */
     XQ_CHECK(XIODevice_reset_base((XIODevice*)dev));
     XQ_EQ_I64(XIODevice_read_1((XIODevice*)dev, b, 3), 3);
-    XQ_CHECK(memcmp(b, "abc", 3) == 0);
+    XQ_CHECK(XMemcmp(b, "abc", 3) == 0);
     XIODevice_ungetChar((XIODevice*)dev, 'c');
     XIODevice_ungetChar((XIODevice*)dev, 'b');
     XQ_EQ_I64(XIODevice_read_1((XIODevice*)dev, b, 2), 2);
@@ -746,7 +837,7 @@ XQ_TEST(XIODevice, ungetCharGrowsWithoutCap)
     XQ_REQUIRE(dev != NULL);
     XQ_CHECK(XIODevice_open_base((XIODevice*)dev, XIODevice_ReadOnly));
     XQ_EQ_I64(XIODevice_read_1((XIODevice*)dev, out, 120), 120);
-    XQ_CHECK(memcmp(out, src, 120) == 0);
+    XQ_CHECK(XMemcmp(out, src, 120) == 0);
     XQ_EQ_I64(XIODevice_pos_base((XIODevice*)dev), 120);
 
     /* 逆序放回 120 个（超过旧 64 上限近一倍）。 */
@@ -756,9 +847,9 @@ XQ_TEST(XIODevice, ungetCharGrowsWithoutCap)
     XQ_EQ_I64(XIODevice_pos_base((XIODevice*)dev), 0);
 
     /* 全部从 LIFO 栈读出 ⇒ 顺序等于放回顺序的逆序 = 原文顺序。 */
-    memset(out, 0, sizeof(out));
+    XMemset(out, 0, sizeof(out));
     XQ_EQ_I64(XIODevice_read_1((XIODevice*)dev, out, 120), 120);
-    XQ_CHECK_MSG(memcmp(out, src, 120) == 0,
+    XQ_CHECK_MSG(XMemcmp(out, src, 120) == 0,
                  "无上限 LIFO：第 65+ 个放回字符也必须先于更早的字符读出");
     XQ_EQ_I64(XIODevice_pos_base((XIODevice*)dev), 120);
     XQ_EQ_I64(XIODevice_bytesAvailable_base((XIODevice*)dev), 0);
@@ -992,10 +1083,10 @@ XQ_TEST(XIODevice, textModeWriteExpansion)
     base = (const char*)XContainerDataAddr(dev->m_buf);
 #if defined(_WIN32)
     XQ_EQ_SIZE(n, 4);
-    XQ_CHECK(memcmp(base, "a\r\nb", 4) == 0);
+    XQ_CHECK(XMemcmp(base, "a\r\nb", 4) == 0);
 #else
     XQ_EQ_SIZE(n, 3);
-    XQ_CHECK(memcmp(base, "a\nb", 3) == 0);
+    XQ_CHECK(XMemcmp(base, "a\nb", 3) == 0);
 #endif
     XClassDelete((XClass*)dev);
 }
@@ -1068,7 +1159,7 @@ XQ_TEST(XIODevice, bytesAvailableHelperMatchesBase)
               XIODevice_bytesAvailable_base((XIODevice*)seq));
     /* read(4) 从环里消费前 4 字节 ⇒ 剩 2（Qt 探针同口径）。 */
     XQ_EQ_I64(XIODevice_read_1((XIODevice*)seq, b, 4), 4);
-    XQ_CHECK(memcmp(b, "abcd", 4) == 0);
+    XQ_CHECK(XMemcmp(b, "abcd", 4) == 0);
     XQ_EQ_I64(XIODevice_bytesAvailable((XIODevice*)seq), 2);
     XClassDelete((XClass*)seq);
 }
@@ -1088,12 +1179,12 @@ XQ_TEST(XIODevice, socketBytesAvailableIncludesEngine)
     XQ_CHECK(!XIODevice_atEnd_base((XIODevice*)s));
 
     XQ_EQ_I64(XIODevice_read_1((XIODevice*)s, b, 2), 2);
-    XQ_CHECK(memcmp(b, "he", 2) == 0);
+    XQ_CHECK(XMemcmp(b, "he", 2) == 0);
     XQ_EQ_I64(XIODevice_bytesAvailable_base((XIODevice*)s), 3);
     XQ_CHECK(!XIODevice_atEnd_base((XIODevice*)s));
 
     XQ_EQ_I64(XIODevice_read_1((XIODevice*)s, b, 3), 3);
-    XQ_CHECK(memcmp(b, "llo", 3) == 0);
+    XQ_CHECK(XMemcmp(b, "llo", 3) == 0);
     XQ_EQ_I64(XIODevice_bytesAvailable_base((XIODevice*)s), 0);
     XQ_CHECK(XIODevice_atEnd_base((XIODevice*)s));
 
@@ -1142,17 +1233,20 @@ XQ_TEST(XIODevice, socketVtableStructure)
 /* ==================== 套接字断开：readChannelFinished 时序 ==================== */
 #if XIO_ALIGN_HAS_SOCKET
 /*
- * Qt 6.8 口径（qabstractsocket.cpp:2678-2684，`disconnectFromHost`）：
+ * Qt 6.8 口径（qabstractsocket.cpp:2676-2684，`disconnectFromHost` 收尾块）：
  *     d->state = UnconnectedState;
  *     emit stateChanged(d->state);
- *     emit readChannelFinished();          // we got an EOF
+ *     emit readChannelFinished();          // we got an EOF（:2680，无条件）
  *     if (previousState == Connected || previousState == Closing)
- *         emit disconnected();
- * 即 **readChannelFinished 先于 disconnected，且每条断开路径恰好一次**。
- * 本仓的显式 `disconnectFromHost`/`close`/`abort` 与远端 FIN（读 0 字节、
- * SOCK_CLOSE 事件）都收口在 `XAbstractSocket_setSocketState` 的
- * UnconnectedState 分支（XAbstractSocket.c:653-684），因此两条路径各用一条
- * 真回环连接的用例分别锁定，判据是**计数 + 顺序**（不是「发过就算」）。
+ *         emit disconnected();             // :2683-2684，仅此两起点
+ * 即 **readChannelFinished 先于 disconnected 且各恰好一次**；disconnected
+ * 只在 Connected/Closing 起点发（连接失败路径 Qt 只发 stateChanged +
+ * errorOccurred，见 :966/:1004/:1133），readChannelFinished 则对任意非
+ * Unconnected 起点都发。本仓的显式 `disconnectFromHost`/`close`/`abort`
+ * 与远端 FIN（读 0 字节、SOCK_CLOSE 事件）都收口在
+ * `XAbstractSocket_setSocketState` 的 UnconnectedState 分支，因此除两条
+ * 真回环连接用例外，另有一条状态机层门控矩阵用例与一条 Connecting abort
+ * 用例分别锁定，判据是**计数 + 顺序**（不是「发过就算」）。
  */
 
 static int s_sockRcfCount = 0;              /**< 客户端 readChannelFinished 计数。 */
@@ -1383,16 +1477,25 @@ XQ_TEST(XAbstractSocket, readChannelFinishedOnRemoteFin)
 }
 
 /**
- * @brief 连接失败/解析失败不得发 readChannelFinished（只真实断开才发）。
- * @details Qt 全文件唯一发射点在 disconnectFromHost 收尾块
- *          （qabstractsocket.cpp:2678-2684）；连接失败分支 :1004-1023 只发
- *          stateChanged + errorOccurred，不读通道、不发该信号。
- *          S 批初版把发射放在「任意非 Unconnected → Unconnected」统一收口，
- *          连接失败/主机解析失败也发（终审 high 发现）；本用例按 oldState
- *          门控锁住：HostLookup/Connecting 直落 Unconnected ⇒ 0 次；
- *          Connected 再断 ⇒ 1 次。
+ * @brief 断开两信号的门控矩阵：R（readChannelFinished）任意非 Unconnected
+ *        起点都发，D（disconnected）仅 Connected/Closing 起点发。
+ * @details Qt 6.8 `QAbstractSocket::disconnectFromHost` 收尾块
+ *          （qabstractsocket.cpp:2678-2684）：`emit readChannelFinished()`
+ *          **无条件**（:2680，源码原注 "we got an EOF"）；`emit disconnected()`
+ *          仅在 `previousState == ConnectedState || previousState == ClosingState`
+ *          （:2683-2684，源码原注 "only emit disconnected if we were connected
+ *          before"）；连接失败分支（主机未找到 :966 / 地址穷尽 :1004 / 连接
+ *          超时 :1133）只发 stateChanged + errorOccurred，**不发 disconnected**。
+ *          2026-11-26 版把两个门装反（R 按 oldState∈{Connected,Closing} 门控、
+ *          D 无条件）⇒ 失败路径误发 D、Bound/Connecting 起点漏发 R；本用例在
+ *          状态机层（不经真实网络，直接驱动 setSocketState）逐一锁住四个
+ *          起点的 (R, D) 组合。旧实现下本用例红：前三组 D==1（应为 0）、
+ *          前三组 R==0（应为 1）。
+ *          〔订正说明〕本用例前身为 readChannelFinishedOnlyAfterConnected，
+ *          锁的是 2026-11-26 的旧（错）门控（失败路径 R==0、D 不锁）；本轮
+ *          按 2026-12-10 审计（SOCKET lane）纠偏后重写为全起点矩阵锁。
  */
-XQ_TEST(XAbstractSocket, readChannelFinishedOnlyAfterConnected)
+XQ_TEST(XAbstractSocket, disconnectSignalsGatedPerQt)
 {
     XTcpSocket* sock = XTcpSocket_create();
     XObject* receiver;
@@ -1405,27 +1508,98 @@ XQ_TEST(XAbstractSocket, readChannelFinishedOnlyAfterConnected)
                                  XSignal(XIODevice_readChannelFinished_signal),
                                  receiver, xio_onSockReadChannelFinished,
                                  XConnectionType_Direct));
+    XQ_CHECK_PTR(XObject_connect((XObject*)sock,
+                                 XSignal(XAbstractSocket_disconnected_signal),
+                                 receiver, xio_onSockDisconnected,
+                                 XConnectionType_Direct));
 
-    /* 主机解析失败：HostLookup → Unconnected（Qt 不发）。 */
+    /* 连接失败①：HostLookup → Unconnected —— R 发、D 不发。 */
+    xio_resetSockSignalLog();
     XAbstractSocket_setSocketState((XAbstractSocket*)sock,
                                    XAbstractSocket_HostLookupState);
     XAbstractSocket_setSocketState((XAbstractSocket*)sock,
                                    XAbstractSocket_UnconnectedState);
-    XQ_EQ_I64(s_sockRcfCount, 0);
+    XQ_EQ_I64(s_sockDiscCount, 0);     /* 旧行为（D 无条件）在此红 */
+    XQ_EQ_I64(s_sockRcfCount, 1);      /* 旧行为（R 门控）在此红 */
+    XQ_CHECK_MSG(strcmp(s_sockSignalOrder, "R") == 0,
+                 "HostLookup 失败只应有 R，实测 \"%s\"", s_sockSignalOrder);
 
-    /* 连接失败：Connecting → Unconnected（Qt 不发）。 */
+    /* 连接失败②：Connecting → Unconnected —— R 发、D 不发。 */
+    xio_resetSockSignalLog();
     XAbstractSocket_setSocketState((XAbstractSocket*)sock,
                                    XAbstractSocket_ConnectingState);
     XAbstractSocket_setSocketState((XAbstractSocket*)sock,
                                    XAbstractSocket_UnconnectedState);
-    XQ_EQ_I64(s_sockRcfCount, 0);
+    XQ_EQ_I64(s_sockDiscCount, 0);
+    XQ_EQ_I64(s_sockRcfCount, 1);
+    XQ_CHECK_MSG(strcmp(s_sockSignalOrder, "R") == 0,
+                 "Connecting 失败只应有 R，实测 \"%s\"", s_sockSignalOrder);
 
-    /* 真实断开：Connected → Unconnected（Qt 发一次）。 */
+    /* Bound → Unconnected（已绑定再断）—— R 发、D 不发。 */
+    xio_resetSockSignalLog();
+    XAbstractSocket_setSocketState((XAbstractSocket*)sock,
+                                   XAbstractSocket_BoundState);
+    XAbstractSocket_setSocketState((XAbstractSocket*)sock,
+                                   XAbstractSocket_UnconnectedState);
+    XQ_EQ_I64(s_sockDiscCount, 0);
+    XQ_EQ_I64(s_sockRcfCount, 1);
+    XQ_CHECK_MSG(strcmp(s_sockSignalOrder, "R") == 0,
+                 "Bound 断开只应有 R，实测 \"%s\"", s_sockSignalOrder);
+
+    /* 真实断开：Connected → Unconnected —— R 先于 D 各一次（"RD"）。 */
+    xio_resetSockSignalLog();
     XAbstractSocket_setSocketState((XAbstractSocket*)sock,
                                    XAbstractSocket_ConnectedState);
     XAbstractSocket_setSocketState((XAbstractSocket*)sock,
                                    XAbstractSocket_UnconnectedState);
+    XQ_EQ_I64(s_sockDiscCount, 1);
     XQ_EQ_I64(s_sockRcfCount, 1);
+    XQ_CHECK_MSG(strcmp(s_sockSignalOrder, "RD") == 0,
+                 "真断开顺序应为 \"RD\"，实测 \"%s\"", s_sockSignalOrder);
+
+    XClassDelete((XClass*)sock);
+    XClassDelete((XClass*)receiver);
+}
+
+/**
+ * @brief Connecting 下 abort：发 readChannelFinished、不发 disconnected。
+ * @details Qt 6.8 `QAbstractSocket::abort`（qabsock.cpp:2345-2350）置
+ *          abortCalled 后走 `close()` ⇒ `disconnectFromHost()`；因 abortCalled
+ *          已置，跳过「Connecting ⇒ pendingClose」与 ClosingState 过渡
+ *          （qabsock.cpp:2626-2632、2638-2646）直达收尾块（:2676-2684）：
+ *          previousState = Connecting ⇒ `readChannelFinished()` 发（:2680
+ *          无条件），`disconnected()` **不**发（previousState 不在
+ *          Connected/Closing）。旧实现（2026-11-26 版门控装反）此路径恰好
+ *          相反：发 D 不发 R —— 本用例两条断言在旧实现下都红。
+ */
+XQ_TEST(XAbstractSocket, abortWhileConnectingEmitsReadChannelFinishedNotDisconnected)
+{
+    XTcpSocket* sock = XTcpSocket_create();
+    XObject* receiver;
+    XQ_REQUIRE(sock != NULL);
+    receiver = XObject_create();
+    XQ_REQUIRE(receiver != NULL);
+
+    xio_resetSockSignalLog();
+    XQ_CHECK_PTR(XObject_connect((XObject*)sock,
+                                 XSignal(XIODevice_readChannelFinished_signal),
+                                 receiver, xio_onSockReadChannelFinished,
+                                 XConnectionType_Direct));
+    XQ_CHECK_PTR(XObject_connect((XObject*)sock,
+                                 XSignal(XAbstractSocket_disconnected_signal),
+                                 receiver, xio_onSockDisconnected,
+                                 XConnectionType_Direct));
+
+    XAbstractSocket_setSocketState((XAbstractSocket*)sock,
+                                   XAbstractSocket_ConnectingState);
+    XAbstractSocket_abort(sock);
+
+    XQ_EQ_I64(XAbstractSocket_state((XAbstractSocket*)sock),
+              XAbstractSocket_UnconnectedState);
+    XQ_EQ_I64(s_sockRcfCount, 1);      /* 旧行为（R 门控）在此红 */
+    XQ_EQ_I64(s_sockDiscCount, 0);     /* 旧行为（D 无条件）在此红 */
+    XQ_CHECK_MSG(strcmp(s_sockSignalOrder, "R") == 0,
+                 "abort(Connecting) 只应有 R，实测 \"%s\"", s_sockSignalOrder);
 
     XClassDelete((XClass*)sock);
     XClassDelete((XClass*)receiver);
@@ -1504,7 +1678,7 @@ static int64_t XAlignDirect_readData(XIODevice* io, char* data, int64_t maxlen)
     n = dev->m_len - dev->m_cursor;
     if (n <= 0) return 0;
     if (n > maxlen) n = maxlen;
-    memcpy(data, dev->m_payload + dev->m_cursor, (size_t)n);
+    XMemcpy(data, dev->m_payload + dev->m_cursor, (size_t)n);
     dev->m_cursor += n;
     return n;
 }
@@ -1546,14 +1720,14 @@ XQ_TEST(XIODevice, smallReadBackfillsInternalBuffer)
 
     /* 小读（2 < chunkSize）：走回填分支，预读内容对查询可见。 */
     XQ_EQ_I64(XIODevice_read_1((XIODevice*)dev, b, 2), 2);
-    XQ_CHECK(memcmp(b, "ab", 2) == 0);
+    XQ_CHECK(XMemcmp(b, "ab", 2) == 0);
     /* 设备共 7 字节、已交付 2 ⇒ 内部环里还压着 5 字节 "\ncdef"。 */
     XQ_EQ_I64(XIODevice_bytesAvailable_base((XIODevice*)dev), 5);
     XQ_CHECK(XIODevice_canReadLine_base((XIODevice*)dev));   /* '\n' 在环里 */
     XQ_EQ_I64(XIODevice_readLine_1((XIODevice*)dev, line, (int64_t)sizeof(line)), 1);
-    XQ_CHECK(memcmp(line, "\n", 1) == 0);
+    XQ_CHECK(XMemcmp(line, "\n", 1) == 0);
     XQ_EQ_I64(XIODevice_read_1((XIODevice*)dev, b, 4), 4);
-    XQ_CHECK(memcmp(b, "cdef", 4) == 0);
+    XQ_CHECK(XMemcmp(b, "cdef", 4) == 0);
     XQ_EQ_I64(XIODevice_bytesAvailable_base((XIODevice*)dev), 0);
     XQ_CHECK(XIODevice_atEnd_base((XIODevice*)dev));
     XClassDelete((XClass*)dev);
@@ -1587,17 +1761,17 @@ XQ_TEST(XIODevice, transactionForcesBaseReadLineData)
 
     XIODevice_startTransaction((XIODevice*)dev);
     XQ_EQ_I64(XIODevice_readLine_1((XIODevice*)dev, line, (int64_t)sizeof(line)), 3);
-    XQ_CHECK(memcmp(line, "aa\n", 3) == 0);
+    XQ_CHECK(XMemcmp(line, "aa\n", 3) == 0);
     XQ_EQ_I64(dev->m_readLineDataCalls, 0);    /* 重载被强制绕开 */
 
     XIODevice_rollbackTransaction((XIODevice*)dev);
     XQ_EQ_I64(XIODevice_readLine_1((XIODevice*)dev, line, (int64_t)sizeof(line)), 3);
-    XQ_CHECK(memcmp(line, "aa\n", 3) == 0);    /* 回滚后重放同一行 */
+    XQ_CHECK(XMemcmp(line, "aa\n", 3) == 0);    /* 回滚后重放同一行 */
     XQ_EQ_I64(dev->m_readLineDataCalls, 0);
 
     /* 数据确实进了内部缓冲：重放后剩余行照常可读（此时已无事务）。 */
     XQ_EQ_I64(XIODevice_readLine_1((XIODevice*)dev, line, (int64_t)sizeof(line)), 3);
-    XQ_CHECK(memcmp(line, "bb\n", 3) == 0);
+    XQ_CHECK(XMemcmp(line, "bb\n", 3) == 0);
     XQ_EQ_I64(dev->m_readLineDataCalls, 0);
 
     /* 对照：EOF 且无事务 ⇒ 走子类重载（Qt 只有事务才强制基类）。 */
@@ -1757,7 +1931,7 @@ XQ_TEST(XIODevice, atEndSequentialTransaction)
 
     XIODevice_startTransaction((XIODevice*)dev);
     XQ_EQ_I64(XIODevice_read_1((XIODevice*)dev, b, 6), 6);
-    XQ_CHECK(memcmp(b, "abcdef", 6) == 0);
+    XQ_CHECK(XMemcmp(b, "abcdef", 6) == 0);
     /* 事务中已读满：Qt 判 atEnd 为 true（事务分支视残留为已消费） */
     XQ_CHECK(XIODevice_atEnd_base((XIODevice*)dev));
     XIODevice_commitTransaction((XIODevice*)dev);

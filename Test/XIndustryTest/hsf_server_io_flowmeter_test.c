@@ -23,6 +23,7 @@
  *                 见 verify/verify_hsf_flowmeter.py）。
  */
 #include "HsfServerIoFlowMeter.h"
+#include "XMemory.h"
 #include "HsfServerBus.h"
 #include "HsfServerConfig.h"
 
@@ -97,7 +98,7 @@ static bool fxInit(FmFixture* fx)
     XModbusDataUnitMap* smap;
     XModbusDataUnit* unit;
 
-    memset(fx, 0, sizeof(*fx));
+    XMemset(fx, 0, sizeof(*fx));
 
     /* ---- 从站：只开输入寄存器区（LD 变量区走 FC04） ---- */
     fx->m_slave = XModbusTcpServer_create();
@@ -147,7 +148,7 @@ static bool fxInit(FmFixture* fx)
     if (fx->m_devId <= 0) return false;
     XModbusHub_setUnitBackoff(fx->m_hub, 1000, 1000);
 
-    memset(&fx->m_bus, 0, sizeof(fx->m_bus));
+    XMemset(&fx->m_bus, 0, sizeof(fx->m_bus));
     fx->m_bus.m_hub = fx->m_hub;    /* 站模块只经 HsfServerBus_hub 取 hub */
     fx->m_bus.m_devId = fx->m_devId;
 
@@ -254,7 +255,7 @@ static void test_nullSafety(void)
         HsfServerIoFlowMeter st;
         HsfServerBus dead;
         HsfServerIoFlowMeter_init(&st);
-        memset(&dead, 0, sizeof(dead));
+        XMemset(&dead, 0, sizeof(dead));
         dead.m_devId = -1;
         CHECK("总线未就绪时 mount 失败",
               !HsfServerIoFlowMeter_mount(&st, &dead, NULL,

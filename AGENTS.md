@@ -1280,7 +1280,7 @@
   跑完须回缺省，否则 `test_client.py` 的权限/策略用例口径不对。
   泄漏判读用堆计数（`HSF_HEAP_TRACE=1` 服务端 / `XHSF_HEAP_TRACE=1`
   客户端，5s 一条 `[heap]`），**绝不看工作集**。台账：
-  `docs/HSF会话压测与泄漏回归_实施记录_20261108.md`。
+  `docs/HSF实施记录合订本_20261108-20.md#chapter-6`。
 - **Python 侧堆级泄漏门（2026-11-14 新增，两把钥匙）**：C 端有
   `verify/hsf_leak_gate.py`（堆计数 `XMemory_statistics_2`），**Python 两端
   此前只有 RSS「增长有界」**——RSS 受页回收影响**判不出 KB 级泄漏**
@@ -1364,7 +1364,7 @@
   （现象：sim 下改一次采集配置，流量计/浊度仪全部「数据过期」、0x0106 永远无应答；路 A 无事务间隙才幸免）。已改 `asynccontextmanager _transaction()`（acquire 与 release 同一 finally；
   取消落在 acquire 自身不释放）。**凡「acquire 与 release 分居两处」的异步资源都是这个雷**。
 - **Py 客户端退出拆卸三闸（2026-11-09 根修，证据链与三机制详见
-  `docs/HSF双端对齐竖屏与推送失步根修_实施记录_20261109.md` §六）**：
+  `docs/HSF实施记录合订本_20261108-20.md#chapter-9` §六）**：
   ① `sip.setdestroyonexit(False)` 已落在 `hsfsrv_client/__init__.py`
   （对齐 C 端 XGui.md §8.2 同款裁定；退出持有交 OS 回收）——**不要再往
   回加「退出时全量销毁」逻辑**；② bridge 的 Qt 信号发射一律走
@@ -1743,9 +1743,9 @@
   提到的清单（已被删）加一句说明即可。
 - **删除用 `git rm`**（可回滚），**不自行提交** ⇒ 随时
   `git checkout -- docs/` 整体撤销。
-- 台账索引：`docs/HSF现场口径与客户端完善_实施记录_20261110.md`（§续篇指向）、
-  `docs/HSF客户端崩溃与板端采集根修_实施记录_20261110.md`、
-  `docs/文档整理_实施记录_20261110.md`（本节判据的来源）。
+- 台账索引：`docs/HSF实施记录合订本_20261108-20.md#chapter-10`（§续篇指向）、
+  `docs/HSF实施记录合订本_20261108-20.md#chapter-11`、
+  `docs/README.md` §八（本节判据与历次整理记录）。
 
 ### 派生账铁律：**复验器覆盖不到的表＝必然漂移的表**（2026-11-21 实锅）
 
@@ -1793,7 +1793,7 @@ Python 脚本链连续改了五六次，转义/行尾/锚点匹配层层出错�
   `m_devicePixelRatio` ⇒ `m_font` 偏移平移 8 字节 ⇒ XPicture SetFont 回放
   `VXFont_move` 把旧槽位 `pointSizeF`（double 12.0 位模式）当 `XString*`
   删 ⇒ 段错误。已立规：**该结构体新增字段一律尾部追加**。
-  取证与修复见 `docs/DPR渲染层_Qt对齐_实施记录_20261109.md` §八/§九。
+  取证与修复见 `docs/Qt68对齐_整改台账_20261111.md#appendix-g` §八/§九。
 - **规矩**：结构体初值一律用**指定初始化器**（C99：`.m_dpr = 1.0f` 逐字段
   点名），字段增删/插位不再影响其余初值；确要用位置初始化器时，新增字段
   **追加在结构体末尾**并同步初值块。
@@ -1866,7 +1866,7 @@ deinit 中段 `XObject_thread(object)` / `XObject_eventDispatcher(object)`
 正确做法（对标 Qt 6.8.3 `qobject.cpp:184-206` `QObjectPrivate::~QObjectPrivate`）：
 **开头只 load 快照到局部变量**（守住退出脏指针修复），
 **store NULL + deref 一并留到函数末尾**；Qt 整个析构根本不清槽。
-台账：`docs/HSF会话收尾与两项回归根修_实施记录_20261108.md` §一.1。
+台账：`docs/HSF实施记录合订本_20261108-20.md#chapter-8` §一.1。
 
 **同类红线：临时诊断探针必须零残留。** 用 env 门控的自测钩子
 （`XHSF_HIST_WHEELTEST` / `XHSF_HIST_AUTOTEST` 之类）验收完必须整段删除，
@@ -1910,7 +1910,7 @@ deinit 中段 `XObject_thread(object)` / `XObject_eventDispatcher(object)`
 ## 重绘/帧数问题：先找持续标脏源，**禁止加全局帧率闸**
 
 > 完整台账（12 类脏源、逐页前后实测数据、诊断变量表、复现命令）见
-> `docs/HSF客户端重绘脏源根修_实施记录_20261108.md`；框架级语义见
+> `docs/HSF实施记录合订本_20261108-20.md#chapter-7`；框架级语义见
 > `XGui.md` §17。本节只留日常必记的红线。
 
 2026-11-08 实锅与终修（用户口径「帧数该降到个位数、帧耗时该是 0.0x ms」）：
@@ -3105,7 +3105,7 @@ deinit 中段 `XObject_thread(object)` / `XObject_eventDispatcher(object)`
   `_vfd_params_static`/`sec_vfd_params`。**门禁终值**：服务端套件 **25/25 组**、
   客户端总回归 **1726/0**、webui_check **398/0**、泄漏门 **13/0**、
   `--only=remote` **133/0**、test_protect **68/0**。实施记录：
-  `docs/HSF变频器参数设置_三端实施记录_20261118.md`。
+  `docs/HSF实施记录合订本_20261108-20.md#chapter-12`。
   **战役同批**：① 网页端报警页主数据源切 **0x011A**（`page11_alarm.js`：
   hub.alarm_page + /api/alarms/page，老服务端 fail-open 回落本地边沿；
   webui_check `sec_alarm_server` 双上游绿）——见上方 0x011A 段的待办行；
@@ -4563,7 +4563,7 @@ deinit 中段 `XObject_thread(object)` / `XObject_eventDispatcher(object)`
      · 静态层探针夹具确定性三处（demo）：捕获跳过页面首行（面板交界
        1px 既有量化差）、取帧前整窗重绘+两次排空事件、探针起始冻结
        LCD/时钟/悬浮层 1s 定时器。修前 VK ~50% 假红，修后 10/10 PASS。
-     · 本轮完整记录见 `docs/xgui/2026-11-23-vulkan-perf-and-gate.md`。
+     · 本轮完整记录见 `docs/xgui/history/归档合订本_202609-202611.md#chapter-11`。
      · **门禁/基准必须独占跑**：Release 门禁第一次与我自己并发的手工基准
        同时跑 ⇒ 3 条假红（page5/6「未拿到 profiler 聚合行」+ GL 整帧
        `fps=163553`——窗口没建好就退出的空循环把 frames/elapsed 放大）。

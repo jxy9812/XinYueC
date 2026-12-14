@@ -647,7 +647,12 @@ typedef enum XTabBarButtonPosition
  *          按钮 reparent 为本控件子控件并 show，同槽位旧按钮隐藏
  *          （不销毁，仍挂本控件父子链）；removeTab 移除页签时该页签的
  *          两槽位按钮经 deleteLater 延迟销毁。本控件销毁时按钮随父子链
- *          级联释放。
+ *          级联释放。[Qt 对齐 2026-12-10] 挂接/清除后**立即重排**
+ *          （qtabbar.cpp:2812-2814 layoutTabs+refresh+update）：该页页签
+ *          随按钮宽变宽/缩回（每非空槽 +4 padding 并加按钮宽，
+ *          qtabbar.cpp:1583-1593），按钮以**自身尺寸**落位（右钮右缘
+ *          对齐、左钮左缘对齐、垂直居中；tabsClosable 自动关闭钮保持
+ *          14×14 档不变）。
  * @param self 目标控件；传入 NULL 或页签号越界时函数不执行任何操作。
  * @param index 页签号。
  * @param position 槽位（XTabBarButtonPosition_LeftSide/RightSide）。
@@ -736,7 +741,9 @@ void XTabBar_moveTab(XTabBar* self, int from, int to);
  *         回落用 `XClass_Parent(XTabBar, EXTabBar_TabSizeHint, ...)`）。
  * @details 自然宽口径取自 Qt Fusion 实测比例：文字宽 + 左右留白
  *          （`XTABBAR_TAB_PADDING`），有图标加图标宽 + 间距，tabsClosable
- *          再加关闭按钮位；高取条高。
+ *          再加关闭按钮位；槽位按钮按 Qt 口径计入（每**非空**槽
+ *          `+4 padding` 并加按钮自身几何宽，双侧累加；qtabbar.cpp:1583-1593
+ *          ——自动关闭钮仍按既有 16px 固定档）；高取条高。
  * @param self 目标控件；NULL 返回 (0,0)。
  * @param index 页签号。
  * @return 首选尺寸（XSize）。

@@ -1589,11 +1589,11 @@ void XTestMenu_XMqttTest(XTestMenu* root)
         XTestMenu_setActionFunction(action, XMqttTcpInteropTestMenu);
     }
     {
-        XAction* action = XTestMenu_addAction(menu, "真实 TCP MQTT 服务器（固定端口 18885）");
+        XAction* action = XTestMenu_addAction(menu, "真实 TCP MQTT 服务器（需对端客户端进程，固定端口 18885）");
         XTestMenu_setActionFunction(action, XMqttTcpServerIntegrationTest);
     }
     {
-        XAction* action = XTestMenu_addAction(menu, "真实 TCP MQTT 客户端联调");
+        XAction* action = XTestMenu_addAction(menu, "真实 TCP MQTT 客户端联调（需对端服务器进程）");
         XTestMenu_setActionFunction(action, XMqttTcpClientIntegrationTest);
     }
     {

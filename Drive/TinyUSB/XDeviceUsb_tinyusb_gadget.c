@@ -228,7 +228,7 @@ static bool xTuGadgetParseEndpoints(XTuGadgetController* c,
         } else if (bDescriptorType == XTUSB_DESC_ENDPOINT && bLength >= 7u) {
             if (c->m_endpointCount < XTUSB_MAX_ENDPOINTS) {
                 XTuGadgetEndpoint* ep = &c->m_endpoints[c->m_endpointCount];
-                memset(ep, 0, sizeof(*ep));
+                XMemset(ep, 0, sizeof(*ep));
                 ep->m_info.m_address = configDesc[offset + 2];
                 ep->m_info.m_transferType = (XDeviceUsbTransferType)(configDesc[offset + 3] & 0x03u);
                 ep->m_info.m_maxPacketSize =
@@ -342,7 +342,7 @@ bool tud_control_xfer_cb(uint8_t rhport, uint8_t stage,
 
     if (!c || !c->m_setupCallback) return false;
 
-    memset(&req, 0, sizeof(req));
+    XMemset(&req, 0, sizeof(req));
     req.m_bmRequestType = (uint8_t)request->bmRequestType_bit.recipient |
                           ((uint8_t)request->bmRequestType_bit.type << 5) |
                           (request->bmRequestType_bit.direction ? 0x80u : 0u);
@@ -376,7 +376,7 @@ void tud_mount_cb(void)
     c->m_state = XDeviceUsbGadgetState_Configured;
     if (c->m_eventCallback) {
         XDeviceUsbGadgetEvent e;
-        memset(&e, 0, sizeof(e));
+        XMemset(&e, 0, sizeof(e));
         e.m_type = XDeviceUsbGadgetEventType_Connected;
         c->m_eventCallback(c, &e, c->m_eventUserData);
     }
@@ -390,7 +390,7 @@ void tud_umount_cb(void)
     c->m_state = XDeviceUsbGadgetState_Powered;
     if (c->m_eventCallback) {
         XDeviceUsbGadgetEvent e;
-        memset(&e, 0, sizeof(e));
+        XMemset(&e, 0, sizeof(e));
         e.m_type = XDeviceUsbGadgetEventType_Disconnected;
         c->m_eventCallback(c, &e, c->m_eventUserData);
     }
@@ -404,7 +404,7 @@ void tud_suspend_cb(bool remote_wakeup_en)
     c->m_suspended = true;
     if (c->m_eventCallback) {
         XDeviceUsbGadgetEvent e;
-        memset(&e, 0, sizeof(e));
+        XMemset(&e, 0, sizeof(e));
         e.m_type = XDeviceUsbGadgetEventType_Suspend;
         c->m_eventCallback(c, &e, c->m_eventUserData);
     }
@@ -417,7 +417,7 @@ void tud_resume_cb(void)
     c->m_suspended = false;
     if (c->m_eventCallback) {
         XDeviceUsbGadgetEvent e;
-        memset(&e, 0, sizeof(e));
+        XMemset(&e, 0, sizeof(e));
         e.m_type = XDeviceUsbGadgetEventType_Resume;
         c->m_eventCallback(c, &e, c->m_eventUserData);
     }
@@ -581,7 +581,7 @@ bool XDeviceUsbGadget_platformConfigure(void* controller,
     if (!c || !config || c->m_started) return false;
     c->m_config = *config;
     /* 重新解析端点 */
-    memset(c->m_endpoints, 0, sizeof(c->m_endpoints));
+    XMemset(c->m_endpoints, 0, sizeof(c->m_endpoints));
     c->m_endpointCount = 0;
     if (config->m_configurations && config->m_configurationCount > 0 &&
         config->m_configurations[0].m_descriptor) {

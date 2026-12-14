@@ -68,10 +68,12 @@
 #include "XFont.h"
 #include "XWidget.h"
 #include "XObject.h"
+#include "XObject_Protected.h" /* XObject_event_base（事件注入路径）。 */
 #include "XVarList.h"
 #include "XVariant.h"
 #include "XInputMethod.h" /* XInputMethodQuery_*（inputMethodQuery 双参口径）。 */
 #include "XString.h"
+#include "XChar.h"          /* XChar_CaseSensitivity（matchFlags 口径）。 */
 #include "XClass.h"
 #include "XMemory.h"
 #include "XCoreApplication.h"
@@ -297,14 +299,16 @@ XQ_TEST(XComboBox, insertItemsOrderAndEditableLineEdit)
     XQ_EQ_STR(XComboBox_currentText_2(cb), "loose");
     XQ_EQ_I64(XComboBox_currentIndex(cb), 4); /* 分叉态不改当前索引。 */
 
-    /* setCurrentText 命中项 ⇒ 改索引并回填编辑框（Qt 同）。 */
+    /* Qt 6.8 qcombobox.cpp:2157-2166：可编辑态 setCurrentText 无条件只
+       setEditText——即使文本命中条目也**不改 currentIndex**（旧实现
+       「命中即 setCurrentIndex」是错的，本机 Qt 探针同）。 */
     XComboBox_setCurrentText_2(cb, "c");
-    XQ_EQ_I64(XComboBox_currentIndex(cb), 5);
+    XQ_EQ_I64(XComboBox_currentIndex(cb), 4); /* 分叉态索引保持不动。 */
     XQ_EQ_STR(XLineEdit_text(XComboBox_lineEdit(cb)), "c");
 
-    /* 可编辑态 setCurrentText 未命中 ⇒ setEditText（不改索引；本机 Qt 实测）。 */
+    /* 可编辑态未命中同样只改编辑框文本。 */
     XComboBox_setCurrentText_2(cb, "nope");
-    XQ_EQ_I64(XComboBox_currentIndex(cb), 5);
+    XQ_EQ_I64(XComboBox_currentIndex(cb), 4);
     XQ_EQ_STR(XComboBox_currentText_2(cb), "nope");
 
     /* setLineEdit 安装外部编辑框：Qt 先回填 currentText 再挂信号。 */
@@ -454,6 +458,24 @@ XQ_TEST(XComboBox, separatorsMatchFlagsOverloadsImAndPopupWidth)
                                    (unsigned)(XComboBoxMatchWildcard |
                                               XComboBoxMatchCaseSensitive)), -1);
     XQ_EQ_I64(XComboBox_findData_3(cb, "U*", XComboBoxMatchWildcard), 0);
+    /* findData_4 的 role 维度（Qt 6.8 qcombobox.cpp:1569-1577 的
+       `model->match(start, role, data, 1, flags)`）：旧入口恒 UserRole，
+       新入口按指定角色逐项 itemData_3；角色不匹配的串不得误命中。 */
+    XQ_EQ_I64(XComboBox_findData_4(cb, "icon.png",
+                                   (int)XItemDataRole_DecorationRole,
+                                   (unsigned)(XComboBoxMatchExactly |
+                                              XComboBoxMatchCaseSensitive)), 6);
+    XQ_EQ_I64(XComboBox_findData_4(cb, "icon.png",
+                                   (int)XItemDataRole_UserRole,
+                                   (unsigned)(XComboBoxMatchExactly |
+                                              XComboBoxMatchCaseSensitive)), -1);
+    XQ_EQ_I64(XComboBox_findData_4(cb, "ud0", (int)XItemDataRole_UserRole,
+                                   (unsigned)(XComboBoxMatchExactly |
+                                              XComboBoxMatchCaseSensitive)), 0);
+    /* 旧入口锁 UserRole：装饰角色文本不会被它误报命中。 */
+    XQ_EQ_I64(XComboBox_findData_3(cb, "icon.png",
+                                   (unsigned)(XComboBoxMatchExactly |
+                                              XComboBoxMatchCaseSensitive)), -1);
 
     /* ---- inputMethodQuery 双参重载（qcombobox.h:161；Qt 探针口径） ---- */
     {
@@ -1338,12 +1360,37 @@ XQ_TEST(XComboBox, sizeHintEmptyBaselinePlaceholderAndFrame)
     XQ_CHECK(hEmpty.width > 7 * xw);
     XQ_CHECK(hEmpty.height > 0);
 
-    /* ---- placeholder 计入首选宽（P0-89②；闭态确会画占位文本） ---- */
+    /* ---- placeholder 计入首选宽（P0-89②）----
+       Qt 6.8 qcombobox.cpp:1710-1725：currentIndex()==-1 时非空占位只
+       update()（**不重算 sizeHint**），清空占位才 setCurrentIndex(0)。
+       先给一个当前项（currentIndex!=-1 ⇒ updateGeometry 分支）再验证
+       占位撑宽；旧实现无条件重算，下面两条新断言会被它做假绿。 */
+    XQ_EQ_I64(XComboBox_currentIndex(cb), -1);
+    /* 〔2026-12-11 第五波复核修复订正〕Qt rowsInserted 的空表自动选首项
+     * 带 `placeholderText.isEmpty()` 门（qcombobox.cpp:1128-1130）⇒
+     * 先设非空占位再 addItem 时 currentIndex 保持 -1，setPlaceholderText
+     * 走「只 update 不重算」分支（:1710-1725），尺寸提示不会因占位变宽。
+     * 旧用例假设 addItem 必选首项，锁的是非 Qt 前提。要与 Qt 对齐地验证
+     * 「当前项存在时占位撑宽」，必须**先 addItem（无占位 ⇒ 自动选 0）**，
+     * 再设占位（currentIndex!=-1 ⇒ updateGeometry 分支）。 */
+    XComboBox_addItem_2(cb, "A");
+    XQ_EQ_I64(XComboBox_currentIndex(cb), 0);
     XComboBox_setPlaceholderText_2(
         cb, "A rather long placeholder text to dominate the width 0123456789");
     hPlaceholder = XWidget_sizeHint_base((XWidget*)cb);
+    XQ_CHECK(hPlaceholder.width > hEmpty.width); /* 当前项态重算并计入占位。 */
+    XComboBox_setPlaceholderText_2(cb, "an even longer placeholder 0123456789");
+    hPlaceholder = XWidget_sizeHint_base((XWidget*)cb);
     XQ_CHECK(hPlaceholder.width > hEmpty.width);
+    XComboBox_clear(cb); /* 回 -1，验证清空占位落地首项。 */
+    XQ_EQ_I64(XComboBox_currentIndex(cb), -1);
+    XComboBox_addItem_2(cb, "A");
+    XComboBox_addItem_2(cb, "B");
+    XComboBox_setCurrentIndex(cb, -1);
+    XComboBox_setPlaceholderText_2(cb, "hint");
+    XQ_EQ_I64(XComboBox_currentIndex(cb), -1);
     XComboBox_setPlaceholderText_2(cb, "");
+    XQ_EQ_I64(XComboBox_currentIndex(cb), 0); /* 清空 => setCurrentIndex(0)。 */
 
     /* ---- frame 参与尺寸（P3-55 承载：m_frame → opt.m_spinFrame） ----
      * 置 AdjustToContents 使内容变化触发重算（setFrame 本身只 update，
@@ -1907,8 +1954,10 @@ XQ_TEST(XComboBox, completerForwardedToLineEdit)
     XQ_CHECK(XLineEdit_completer(edit) == comp);
     /* Qt 末尾 c->setWidget(this)：补全器锚到组合框。 */
     XQ_CHECK(XCompleter_widget(comp) == (XWidget*)cb);
-    /* 补全器无模型 ⇒ 安装即接通组合框条目模型（Qt 同）。 */
-    XQ_CHECK(XCompleter_model(comp) == XComboBox_model(cb));
+    /* Qt 6.8 setCompleter 不给外部补全器装模型（qcombobox.cpp:1950-1963）
+       ——只有 setEditable 创建的默认补全器才以 d->model 构造（:1867）。
+       旧实现无条件 setModel 会把用户自备的词条模型悄悄换掉。 */
+    XQ_CHECK(XCompleter_model(comp) == NULL);
 
     /* ---- activated 联动：置当前项 + 发射 activated 对 ---- */
     cb_resetProbes();
@@ -1972,6 +2021,114 @@ XQ_TEST(XComboBox, completerForwardedToLineEdit)
     XClassDelete((XClass*)comp);
     XClassDelete((XClass*)comp2);
 #endif /* XTABLEWIDGET_ON */
+    XClassDelete((XClass*)cb);
+    XCoreApplication_sendPostedEvents(NULL, XEVENT_TYPE_DEFERRED_DELETE);
+}
+
+/* ==================== ⑨a currentTextChanged 去重 + 编辑态转发 ========= */
+/* Qt 6.8 qcombobox.cpp:1850-1851 把 lineEdit.textChanged 接到
+ * currentTextChanged；:1421-1428 / :2920-2927 的 updateCurrentText 在文本
+ * 未真变时早退。旧 X 实现编辑态零发、只读态切同文本项也发。 */
+XQ_TEST(XComboBox, currentTextChangedForwardingAndDedup)
+{
+    XComboBox* cb = XComboBox_create(NULL, 0);
+    XLineEdit* edit;
+    XQ_REQUIRE(cb != NULL);
+    XComboBox_setDuplicatesEnabled(cb, true);
+    XComboBox_addItems_2(cb, (const char* const[]){ "same", "same",
+                                                    "other", NULL });
+    cb_attachProbes(cb);
+    XQ_EQ_I64(cb_textChanged, 1); /* 首项落地。 */
+
+    /* 同文本两项互切：currentIndexChanged 发、currentTextChanged 不发。 */
+    cb_resetProbes();
+    XComboBox_setCurrentIndex(cb, 1);
+    XQ_EQ_I64(cb_indexChanged, 1);
+    XQ_EQ_I64(cb_textChanged, 0);
+    /* 文本真变才发。 */
+    XComboBox_setCurrentIndex(cb, 2);
+    XQ_EQ_I64(cb_textChanged, 1);
+
+    /* 可编辑态：行编辑文本变化直连 currentTextChanged。 */
+    XComboBox_setEditable(cb, true);
+    edit = XComboBox_lineEdit(cb);
+    XQ_REQUIRE(edit != NULL);
+    cb_resetProbes();
+    XLineEdit_setText(edit, "typed");
+    XQ_EQ_I64(cb_editTextChanged, 1);
+    XQ_EQ_I64(cb_textChanged, 1);
+    /* 同值再置：行编辑无 textChanged -> 两路都零发。 */
+    cb_resetProbes();
+    XLineEdit_setText(edit, "typed");
+    XQ_EQ_I64(cb_textChanged, 0);
+
+    XClassDelete((XClass*)cb);
+    XCoreApplication_sendPostedEvents(NULL, XEVENT_TYPE_DEFERRED_DELETE);
+}
+
+/* ==================== ⑨b 补全器采纳：索引映射 + caseSensitivity ======== */
+/* Qt 6.8 qcombobox.cpp:207-229 completerActivated：补全器源模型就是组合框
+ * 模型时按 proxy->mapToSource 取源行，否则 findText(match, matchFlags())；
+ * matchFlags() 随补全器 caseSensitivity（可编辑默认 CaseInsensitive）。
+ * 旧 X 实现只按文本且恒不敏感，既不认完成列表行，也会把大小写不同的串
+ * 错认成命中。 */
+XQ_TEST(XComboBox, completerIndexMappingAndCaseSensitivity)
+{
+    XComboBox* cb = XComboBox_create(NULL, 0);
+    XCompleter* comp;
+    XVarList* args;
+    XString* payload;
+    int completionRow = 0; /* XVar 取地址，须为左值而非字面量 0。 */
+
+    XQ_REQUIRE(cb != NULL);
+    XComboBox_addItems_2(cb, (const char* const[]){ "alpha", "beta",
+                                                    "gamma", NULL });
+    XComboBox_setEditable(cb, true);
+    comp = XCompleter_create(NULL);
+    XQ_REQUIRE(comp != NULL);
+    /* 显式挂同一模型：完成列表行 0 (=源行 2 "gamma") 与组合框行不同。 */
+    XCompleter_setModel(comp, XComboBox_model(cb));
+    XComboBox_setCompleter(cb, comp);
+    XCompleter_setCaseSensitivity(comp, XChar_CaseSensitive);
+    XCompleter_setCompletionPrefix_2(comp, "g");
+    XQ_EQ_I64(XCompleter_completionCount(comp), 1);
+    XQ_EQ_I64(XCompleter_currentIndex(comp), 2);
+
+    /* activatedIndex(完成列表行 0) + activated("gamma") ⇒ 源行 2。 */
+    args = XVarList_Create(XVar(int, completionRow));
+    if (args) {
+        XObject_emitSignal((XObject*)comp,
+                           (size_t)XCompleter_activatedIndex_signal(comp, 0, 0),
+                           args, NULL, NULL, XEVENT_PRIORITY_NORMAL);
+    }
+    payload = XString_create_utf8("gamma");
+    if (payload) {
+        args = XVarList_Create(XVar(XString*, payload));
+        if (args) {
+            XObject_emitSignal((XObject*)comp,
+                               (size_t)XCompleter_activated_signal(comp, NULL),
+                               args, NULL, NULL, XEVENT_PRIORITY_NORMAL);
+        }
+        XClassDelete((XClass*)payload);
+    }
+    XQ_EQ_I64(XComboBox_currentIndex(cb), 2);
+
+    /* 仅有文本载荷、大小写不匹配敏感补全器 ⇒ 不得命中（旧恒不敏感
+       会把 "GAMMA" 错配到 "gamma"）。 */
+    XComboBox_setCurrentIndex(cb, 0);
+    payload = XString_create_utf8("GAMMA");
+    if (payload) {
+        args = XVarList_Create(XVar(XString*, payload));
+        if (args) {
+            XObject_emitSignal((XObject*)comp,
+                               (size_t)XCompleter_activated_signal(comp, NULL),
+                               args, NULL, NULL, XEVENT_PRIORITY_NORMAL);
+        }
+        XClassDelete((XClass*)payload);
+    }
+    XQ_EQ_I64(XComboBox_currentIndex(cb), 0);
+
+    XClassDelete((XClass*)comp);
     XClassDelete((XClass*)cb);
     XCoreApplication_sendPostedEvents(NULL, XEVENT_TYPE_DEFERRED_DELETE);
 }
@@ -2721,6 +2878,119 @@ XQ_TEST(XComboBox, localRootModelIndexRestrictsItemModel)
     XQ_EQ_STR(XAbstractItemView_itemText(
                   (XAbstractItemView*)view, 0, 0,
                   XItemDataRole_DisplayRole), "l0");
+
+    XClassDelete((XClass*)cb);
+    XCoreApplication_sendPostedEvents(NULL, XEVENT_TYPE_DEFERRED_DELETE);
+}
+
+/* ==================== ⑪b 输入法查询虚槽（QComboBox::inputMethodQuery） == */
+#if XINPUTMETHOD_ON
+XQ_TEST(XComboBox, inputMethodQuerySlotForwardsToLineEdit)
+{
+    XComboBox* cb = XComboBox_create(NULL, 0);
+    XVariant* v;
+    XQ_REQUIRE(cb != NULL);
+    /* 只读态回落基类：ImSurroundingText 为无效变体（NULL）。 */
+    XQ_CHECK(XWidget_inputMethodQuery_base(
+                 (const XWidget*)cb, XInputMethodQuery_ImSurroundingText)
+             == NULL);
+    XComboBox_setEditable(cb, true);
+    XComboBox_setEditText_2(cb, "HelloWorld");
+    /* 可编辑态整类查询转发行编辑：此前 X 无虚槽，平台输入法路径取到
+       的是基类 NULL（旧 _2 手工转发只覆盖三个查询且不在虚表）。 */
+    v = XWidget_inputMethodQuery_base((const XWidget*)cb,
+                                      XInputMethodQuery_ImSurroundingText);
+    XQ_CHECK_PTR(v);
+    if (v) {
+        XString* s = XString_fromVariant(v);
+        XQ_CHECK_PTR(s);
+        if (s) XQ_EQ_STR(XString_toUtf8(s), "HelloWorld");
+        if (s) XClassDelete((XClass*)s);
+        XClassDelete((XClass*)v);
+    }
+    XClassDelete((XClass*)cb);
+    XCoreApplication_sendPostedEvents(NULL, XEVENT_TYPE_DEFERRED_DELETE);
+}
+#endif /* XINPUTMETHOD_ON */
+
+/* ==================== ⑫ 键盘 activated / setView / 事件分支 =========== */
+static int s_kbdActCount = 0;
+static int s_kbdActIndex = -2;
+static int s_kbdTextActCount = 0;
+
+static void xckb_actSlot(XObject* sender, XVarList* args)
+{
+    (void)sender;
+    if (args) XVarList_args_1(args, int, index);
+    s_kbdActIndex = index;
+    ++s_kbdActCount;
+}
+
+static void xckb_textActSlot(XObject* sender, XVarList* args)
+{
+    (void)sender;
+    (void)args;
+    ++s_kbdTextActCount;
+}
+
+XQ_TEST(XComboBox, keyboardActivatedSetViewAndChangeEvents)
+{
+    XComboBox* cb = XComboBox_create(NULL, 0);
+    XListView* view;
+    XKeyEvent* ke;
+    XEvent* ev;
+    XQ_REQUIRE(cb != NULL);
+
+    XComboBox_addItems_2(cb, (const char* const[]){ "a", "b", "c", NULL });
+    XObject_connect_2((XObject*)cb,
+                      (size_t)XComboBox_activated_signal(cb, 0),
+                      xckb_actSlot);
+    XObject_connect_2((XObject*)cb,
+                      (size_t)XComboBox_textActivated_signal(cb, NULL),
+                      xckb_textActSlot);
+
+    /* Qt 6.8 qcombobox.cpp:3357-3360：键盘导航改项 ⇒ activated 对。 */
+    s_kbdActCount = 0;
+    s_kbdTextActCount = 0;
+    ke = XKeyEvent_create(XEVENT_TYPE_KEY_PRESS, (int)XKey_Down, 0);
+    XQ_REQUIRE(ke != NULL);
+    XObject_event_base((XObject*)cb, (XEvent*)ke);
+    XClassDelete((XEvent*)ke);
+    XQ_EQ_I64(XComboBox_currentIndex(cb), 1);
+    XQ_EQ_I64(s_kbdActCount, 1);
+    XQ_EQ_I64(s_kbdActIndex, 1);
+    XQ_EQ_I64(s_kbdTextActCount, 1);
+    /* 同项不变（Home 已在首项之外，这里用 Up 回 0）再走一次。 */
+    ke = XKeyEvent_create(XEVENT_TYPE_KEY_PRESS, (int)XKey_Up, 0);
+    if (ke) {
+        XObject_event_base((XObject*)cb, (XEvent*)ke);
+        XClassDelete((XEvent*)ke);
+    }
+    XQ_EQ_I64(s_kbdActCount, 2);
+    XQ_EQ_I64(s_kbdActIndex, 0);
+
+    /* Qt setView 无条件把模型挂给新视图（qcombobox.cpp:2494-2498），
+       即使组合框模型是懒建的（旧 X 在 m_model==NULL 时跳过挂接）。 */
+    view = XListView_create(NULL, 0);
+    XQ_REQUIRE(view != NULL);
+    XComboBox_setView(cb, view); /* 视图所有权归组合框，不重复释放。 */
+    XQ_CHECK(XAbstractItemView_model((XAbstractItemView*)view) ==
+             XComboBox_model(cb));
+
+    /* changeEvent 的 EnabledChange 分支：禁用时收起弹层（旧 X 空实现）。 */
+    XComboBox_showPopup(cb);
+    XQ_CHECK(XComboBox_popupVisible(cb));
+    XWidget_setEnabled((XWidget*)cb, false);
+    ev = XEvent_create(XEVENT_TYPE_ENABLED_CHANGE);
+    if (ev) {
+        XCoreApplication_sendEvent((XObject*)cb, ev);
+        XClassDelete((XClass*)ev);
+    }
+    XQ_CHECK(!XComboBox_popupVisible(cb));
+
+    /* 0 视图被拒（qWarning 后返回），现有视图不被换掉。 */
+    XComboBox_setView(cb, NULL);
+    XQ_CHECK(XComboBox_view(cb) == view);
 
     XClassDelete((XClass*)cb);
     XCoreApplication_sendPostedEvents(NULL, XEVENT_TYPE_DEFERRED_DELETE);

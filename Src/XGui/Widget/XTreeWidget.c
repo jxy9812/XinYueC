@@ -1649,6 +1649,57 @@ static void xtw_toggleExpanded(XTreeWidget* self, int row)
     xtw_setRowExpanded(self, row, !xtw_isExpanded(self, row), true);
 }
 
+/** @brief setSelectionModel 虚槽覆写：换挂**带选区**的选择模型时补发
+ *         itemSelectionChanged（对标 Qt 6.8 QTreeWidget::setSelectionModel）。
+ *  @details Qt 6.8 原文（qtreewidget.cpp:3129-3136）：
+ *           ```
+ *           void QTreeWidget::setSelectionModel(QItemSelectionModel *selectionModel)
+ *           {
+ *               Q_D(QTreeWidget);
+ *               QTreeView::setSelectionModel(selectionModel);
+ *               QItemSelection newSelection = selectionModel->selection();
+ *               if (!newSelection.isEmpty())
+ *                   d->selectionChanged(newSelection, QItemSelection());
+ *           }
+ *           ```
+ *           `QTreeWidgetPrivate::selectionChanged`（qtreewidget.cpp:2377-2395）
+ *           把选区内条目的 `selected` 标志置 true（deselected 置 false）后
+ *           `emit q->itemSelectionChanged()`——即**选区非空 ⇒ 恰发一次**。
+ *           〔2026-12-10 Qt 6.8 对齐〕此前 XTreeWidget 无覆写（继承
+ *           XTreeView 只同步表头借用指针）⇒ 换挂携带既有选区的选择模型时
+ *           **整链不发射** itemSelectionChanged。
+ *           形状差异两条（均不扣行为面）：
+ *           ① Qt 的 `item->d->selected` 逐条目标志在 X 不存在——X 的选择
+ *              集合单一承载在选择模型（XTreeWidgetItem 无 selected 字段；
+ *              selectedItems 直接读模型）⇒ 无标志可同步，发射即全部可观测面；
+ *           ② Qt 基类还会发视图级 selectionChanged/currentChanged
+ *              （qabstractitemview.cpp:825-826），X 以虚槽回调承载
+ *              （VXAbstractItemView_setSelectionModel 的 ⑦ 步）⇒ 本覆写只补
+ *              itemSelectionChanged 这一层。
+ *           收口判据：基类**采纳**（同指针幂等重挂亦走通）时收口后
+ *           `m_selectionModel == 入参` ⇒ 读入参选区、非空则发一次；基类
+ *           **拒收**（NULL / 模型域不符）是「状态零变化」no-op
+ *           （VXAbstractItemView_setSelectionModel ①② 门，收口后仍指旧模型）
+ *           ⇒ 不发——Qt 对拒收路径无守卫、仍读入参选区发信号，属其实现
+ *           形态；X 侧拒收发信号违背「状态零变化」契约，不采。
+ *  @param view 目标视图（恒为 XTreeWidget 实例）。
+ *  @param selectionModel 新选择模型（借用；须已绑定视图模型；NULL = 无效
+ *         入参 ⇒ 保持原模型）。 */
+static void VXTreeWidget_setSelectionModel(XAbstractItemView* view,
+                                           XItemSelectionModel* selectionModel)
+{
+    XTreeWidget* self = (XTreeWidget*)view;
+    if (!self) return;
+    XClass_Parent(XTreeView, EXAbstractItemView_SetSelectionModel,
+                  void (*)(XAbstractItemView*, XItemSelectionModel*))(
+        view, selectionModel);
+    /* 拒收/NULL 入参：收口后 m_selectionModel 仍是旧模型（!= 入参）
+     * ⇒ 状态零变化，不补发。 */
+    if (!selectionModel || view->m_selectionModel != selectionModel) return;
+    if (XItemSelectionModel_hasSelection(selectionModel))
+        XTreeWidget_itemSelectionChanged_signal(self);
+}
+
 XVtable* XTreeWidget_class_init(void)
 {
     XVTABLE_INIT_DEFAULT(XTreeWidget)
@@ -1673,6 +1724,11 @@ XVtable* XTreeWidget_class_init(void)
                              VXTreeWidget_indexAt);
     XVTABLE_OVERLOAD_DEFAULT(EXAbstractItemView_VisualRect,
                              VXTreeWidget_visualRect);
+    /* 〔2026-12-10 Qt 6.8 对齐〕setSelectionModel 虚槽覆写：换挂带选区的
+     * 选择模型补发 itemSelectionChanged（对标 qtreewidget.cpp:3129-3136；
+     * 槽位继承自 XAbstractItemView，此处按派生口径覆载，无布局/槽序变化）。 */
+    XVTABLE_OVERLOAD_DEFAULT(EXAbstractItemView_SetSelectionModel,
+                             VXTreeWidget_setSelectionModel);
     return XVTABLE_DEFAULT;
 }
 
@@ -1879,9 +1935,15 @@ XTreeWidgetItem* XTreeWidget_itemFromIndex(const XTreeWidget* self, int row)
 XTreeWidgetItem* XTreeWidget_takeTopLevelItem(XTreeWidget* self, int index)
 {
     XTreeWidgetItem* item;
+    XWidget** takenRow;
     int i;
     if (!self || index < 0 || index >= self->m_topCount) return NULL;
     item = self->m_topItems[index];
+    /* 平移前留住被取行的部件列指针表：平移会覆盖该槽、尾槽置 NULL，
+     * 不留住便再也够不着它（其余行 clear/deinit 只扫 m_topCount 内，
+     * 必成泄漏）。只放行表本身——部件为借用、归调用方（本库借用
+     * 口径；Qt qtreewidget 原文的部件所有权不在此列）。 */
+    takenRow = self->m_cellWidgets ? self->m_cellWidgets[index] : NULL;
     for (i = index; i < self->m_topCount - 1; ++i) {
         self->m_topItems[i] = self->m_topItems[i + 1];
         /* 部件表行随条目同步前移；腾出的尾行清空（部件为借用，
@@ -1894,6 +1956,7 @@ XTreeWidgetItem* XTreeWidget_takeTopLevelItem(XTreeWidget* self, int index)
     }
     if (self->m_cellWidgets)
         self->m_cellWidgets[self->m_topCount - 1] = NULL;
+    if (takenRow) XFree_System(takenRow);
     self->m_topCount--;
     item->parent = NULL;
     item->owner = NULL; /* 所有权归还调用方，退出 itemChanged 发射定位。 */
@@ -2191,20 +2254,27 @@ int XTreeWidget_selectedItems(const XTreeWidget* self, int* outRows,
 
 /* ==================== 便捷族二（查找/排序/命中/表头） ==================== */
 
-/** @brief findItems 前序遍历上下文（命中累计 + 输出窗口一次扫全树）。 */
+/** @brief findItems flags bit1（值 2）= 递归子树（对应 Qt MatchRecursive）。
+ *  @details bit0（值 1）= 精确相等，0=包含子串；缺省（未置 bit1）只搜顶层，
+ *  与 Qt 6.8 QTreeWidget::findItems 缺省一致（qabstractitemmodel.cpp:2520
+ *  `bool recurse = flags.testAnyFlag(Qt::MatchRecursive)`）。 */
+#define XTW_FIND_FLAG_RECURSIVE 0x2
+
+/** @brief findItems 前序遍历上下文（命中累计 + 输出窗口）。 */
 typedef struct XTwFindContext
 {
     const char* text;         /**< 匹配文本（借用）。 */
-    int flags;                /**< 匹配方式：1=精确相等，0=包含子串。 */
+    int flags;                /**< bit0=精确/0=包含；bit1=递归子树。 */
     int* outRows;             /**< 输出数组（借用；可为 NULL 只统计）。 */
     int maxCount;             /**< 输出容量（<=0 只统计）。 */
     int hits;                 /**< 命中总数（不受输出容量截断）。 */
     int written;              /**< 已写出行数。 */
-    int index;                /**< 当前全树前序序号（访问即自增）。 */
+    int index;                /**< 当前前序序号（访问即自增）。 */
 } XTwFindContext;
 
-/** @brief 条目子树前序遍历文本匹配（本条目 → 子条目递归；对标 Qt
- *         findItems 经 QAbstractItemModel::match 的全树语义）。 */
+/** @brief 条目文本匹配（本条目 + 仅当 flags bit1 置位时递归子条目）。
+ *  @details [第八波 TREE] Qt findItems 缺省只搜起始父节点的子行（顶层），
+ *  MatchRecursive 才递归；改前 X 恒递归整树（超集），现按 bit1 分流。 */
 static void xtw_findMatches(const XTreeWidgetItem* item, XTwFindContext* ctx)
 {
     int i;
@@ -2228,8 +2298,11 @@ static void xtw_findMatches(const XTreeWidgetItem* item, XTwFindContext* ctx)
         }
     }
     ++ctx->index;
-    for (i = 0; i < item->childCount; ++i)
-        xtw_findMatches(item->children[i], ctx);
+    /* [第八波 TREE] 仅递归位（bit1）置位时下钻子条目；缺省只遍历顶层。 */
+    if (ctx->flags & XTW_FIND_FLAG_RECURSIVE) {
+        for (i = 0; i < item->childCount; ++i)
+            xtw_findMatches(item->children[i], ctx);
+    }
 }
 
 int XTreeWidget_findItems(const XTreeWidget* self, const char* text,

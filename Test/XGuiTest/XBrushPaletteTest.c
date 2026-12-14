@@ -198,10 +198,11 @@ bool XBrushPaletteTest_runAll(void)
     /* ---------- ⑥ 布局伸展因子重载命名 ---------- */
     {
         XBoxLayout* box = XBoxLayout_create(XBoxLayoutDirection_LeftToRight, NULL);
+        XBoxLayout* inner = NULL;
         XLabel* child = XLabel_create(NULL, 0);
         if (box && child) {
-            XBoxLayout* inner = XBoxLayout_create(XBoxLayoutDirection_TopToBottom,
-                                                  NULL);
+            inner = XBoxLayout_create(XBoxLayoutDirection_TopToBottom,
+                                      NULL);
             XBoxLayout_addWidget(box, (XWidget*)child);
             bp_expect(XBoxLayout_setStretchFactor(box, (XWidget*)child, 2),
                       "setStretchFactor(控件) 命中");
@@ -216,6 +217,10 @@ bool XBrushPaletteTest_runAll(void)
         }
         if (child) XClassDelete((XClass*)child);
         if (box) XClassDelete((XClass*)box);
+        /* [LSan xgui-leak2] addLayout 为**借用**（子布局所有权归调用方，
+           XBoxLayout.h 契约：子布局须活到父布局释放之后）⇒ 父布局释放后
+           显式释放 inner，否则每次跑套件漏一个 XBoxLayout 及其条目。 */
+        if (inner) XClassDelete((XClass*)inner);
     }
 
     if (bp_failures)

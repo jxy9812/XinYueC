@@ -849,7 +849,7 @@ static void xpwn_preeditDraw(XIC inputContext, XPointer clientData,
     available = sizeof(entry->m_preedit) - 1u - first;
     if (insertedLength > available) insertedLength = available;
     if (removed > available - insertedLength) removed = available - insertedLength;
-    memmove(entry->m_preedit + first + insertedLength,
+    XMemmove(entry->m_preedit + first + insertedLength,
             entry->m_preedit + first + removed,
             oldLength - first - removed + 1u);
     if (insertedLength) XMemcpy(entry->m_preedit + first, inserted, insertedLength);
@@ -885,7 +885,7 @@ static void xpwn_sendXdndStatus(const XWNPendingEntry* entry, bool accepted)
 {
     X11_XEvent response;
     if (!entry || !entry->m_dragSource) return;
-    memset(&response, 0, sizeof(response));
+    XMemset(&response, 0, sizeof(response));
     response.xclient.type = ClientMessage;
     response.xclient.display = g_xpwnDisplay;
     response.xclient.window = entry->m_dragSource;
@@ -902,7 +902,7 @@ static void xpwn_sendXdndFinished(const XWNPendingEntry* entry, bool accepted)
 {
     X11_XEvent response;
     if (!entry || !entry->m_dragSource) return;
-    memset(&response, 0, sizeof(response));
+    XMemset(&response, 0, sizeof(response));
     response.xclient.type = ClientMessage;
     response.xclient.display = g_xpwnDisplay;
     response.xclient.window = entry->m_dragSource;
@@ -1007,7 +1007,7 @@ static bool xpwn_handleDragSelectionRequest(const X11_XEvent* ev)
         if (!value && g_xpwnDragFormat == g_xpwnTextUriList)
             value = XMimeData_text(g_xpwnDragMime);
     }
-    memset(&response, 0, sizeof(response));
+    XMemset(&response, 0, sizeof(response));
     response.type = SelectionNotify;
     response.display = g_xpwnDisplay;
     response.requestor = request->requestor;
@@ -1157,14 +1157,16 @@ static bool xpwn_imeWanted(void)
  *              （CreateInputContext 应答密钥 realloc 块 :1098 与 IC 路径
  *              strdup :1077，进程级一次性）；标准口径
  *              XMODIFIERS=@im=none 不触发 xpwn_imeInit，本钩子空转。
- *              须用 libc free（strdup/realloc 配对），不可用 XFree 宏
- *              （XMemory 池别名，分配器不配对）。DBus 连接为
+ *              [2026-12-12 分配器统一] 原「须用 libc free（strdup/realloc
+ *              配对）」的例外已消除：两串改为框架系统堆（XMalloc_System /
+ *              XRealloc_System）申请，本钩子用 XFree_System 配对释放；
+ *              全仓禁裸 libc 分配器。DBus 连接为
  *              dbus_bus_get 共享引用，进程退出由库自收，不在此动。 */
 static void xpwn_imeDeinit(void)
 {
-    free(g_xpwnImeKeybuf);
+    XFree_System(g_xpwnImeKeybuf);
     g_xpwnImeKeybuf = NULL;
-    free(g_xpwnImeIcPath);
+    XFree_System(g_xpwnImeIcPath);
     g_xpwnImeIcPath = NULL;
 }
 
@@ -1243,7 +1245,14 @@ static void xpwn_imeInit(void)
         }
         const char* path = NULL;
         dbus_message_iter_get_basic(&iter, &path);
-        g_xpwnImeIcPath = strdup(path ? path : "");
+        /* [2026-12-12 分配器统一] 原 strdup（libc 堆）与下方 free 配对；
+         * 全仓禁裸 libc 分配器，改为框架系统堆显式申请（长度+1 含 NUL）。 */
+        {
+            const char* src = path ? path : "";
+            size_t n = strlen(src) + 1u;
+            g_xpwnImeIcPath = (char*)XMalloc_System(n);
+            if (g_xpwnImeIcPath) XMemcpy(g_xpwnImeIcPath, src, n);
+        }
         dbus_message_iter_next(&iter);
         if (dbus_message_iter_get_arg_type(&iter) == DBUS_TYPE_ARRAY) {
             DBusMessageIter arr;
@@ -1255,13 +1264,13 @@ static void xpwn_imeInit(void)
                        DBUS_TYPE_BYTE) {
                     unsigned char b = 0;
                     dbus_message_iter_get_basic(&arr, &b);
-                    buf = (char*)realloc(buf, len + 1);
+                    buf = (char*)XRealloc_System(buf, len + 1);
                     buf[len++] = (char)b;
                     dbus_message_iter_next(&arr);
                 }
                 if (buf) {
                     /* 追加终止符：扩容 1 字节保证 buf[len] 可写。 */
-                    buf = (char*)realloc(buf, len + 1);
+                    buf = (char*)XRealloc_System(buf, len + 1);
                     if (buf) buf[len] = '\0';
                 }
                 g_xpwnImeKeybuf = buf;
@@ -1370,8 +1379,13 @@ static void xpwn_imeFocus(Window xwin, bool focusIn)
     if (!g_xpwnImeBus || !g_xpwnImeIcPath) return;
     if (focusIn) {
         snprintf(widBuf, sizeof(widBuf), "%lu", (unsigned long)xwin);
-        free(g_xpwnImeFocusWindow);
-        g_xpwnImeFocusWindow = strdup(widBuf);
+        XFree_System(g_xpwnImeFocusWindow);
+        {
+            /* [2026-12-12 分配器统一] 同 g_xpwnImeIcPath：strdup → 框架系统堆。 */
+            size_t n = strlen(widBuf) + 1u;
+            g_xpwnImeFocusWindow = (char*)XMalloc_System(n);
+            if (g_xpwnImeFocusWindow) XMemcpy(g_xpwnImeFocusWindow, widBuf, n);
+        }
     }
     msg = dbus_message_new_method_call("org.freedesktop.portal.Fcitx",
                                        g_xpwnImeIcPath,
@@ -1792,7 +1806,7 @@ static void xpwn_screensEnumerate(bool refresh)
         XRRMonitorInfo* monitors = XRRGetMonitors(g_xpwnDisplay, root,
                                                   True, &monitorCount);
         bool matched[XPWN_MAX_SCREENS];
-        memset(matched, 0, sizeof(matched));
+        XMemset(matched, 0, sizeof(matched));
         if (monitors && monitorCount > 0) {
             for (i = 0; i < monitorCount; ++i) {
                 XRect geometry;
@@ -2564,7 +2578,7 @@ static void* xpwn_x11WakeWatch(void* arg)
     struct pollfd pfd;
     int r;
     (void)arg;
-    memset(&pfd, 0, sizeof(pfd));
+    XMemset(&pfd, 0, sizeof(pfd));
     pfd.fd = g_xpwnWatchXfd;
     pfd.events = POLLIN;
     for (;;) {
@@ -4806,7 +4820,7 @@ static bool xpwn_dispatchEvent(const X11_XEvent* ev)
              * 一致），成功与否仍由本分支统一回发 SelectionNotify。 */
             served = xpw_clipServeTarget(req);
         }
-        memset(&notify, 0, sizeof(notify));
+        XMemset(&notify, 0, sizeof(notify));
         notify.type = SelectionNotify;
         notify.display = g_xpwnDisplay;
         notify.requestor = req->requestor;
@@ -5067,7 +5081,7 @@ static bool xpw_clipIncrStart(Window requestor, Atom property, Atom selection,
     s->m_data = (unsigned char*)XMemory_malloc((size_t)len,
                                                XCLASS_DEFAULT_MEMORY_TYPE);
     if (!s->m_data) return false;
-    memcpy(s->m_data, data, (size_t)len);
+    XMemcpy(s->m_data, data, (size_t)len);
     s->m_requestor = requestor;
     s->m_property = property;
     s->m_selection = selection;
@@ -5253,7 +5267,7 @@ static unsigned char* xpw_clipCollectIncr(Window req_win, Atom prop,
                     result = grown;
                     cap = (int)newCap;
                 }
-                memcpy(result + have, data, chunk);
+                XMemcpy(result + have, data, chunk);
                 have += (int)chunk;
             }
             /* Xlib 自行分配的缓冲必须用真实 XFree 释放。 */
@@ -5880,7 +5894,7 @@ static void xpwn_applySizeHints(Display* display, Window win,
      * 公共头，此处按同值本地定义——无约束维度省略对应 hint 位）。 */
     const int kMaxSizeCap = 16777215;
     if (!display || win == None || !window) return;
-    memset(&hints, 0, sizeof(hints));
+    XMemset(&hints, 0, sizeof(hints));
     geom = XWindow_geometry(window);
     hints.flags = USPosition | USSize | PPosition | PSize;
     hints.x = geom.x;
@@ -5959,7 +5973,7 @@ bool XPlatformNativeWindow_create(XWindow* window)
     nativeGeom.height = xpwn_logicalToPhysical(h, dpr);
     /* 内容旋转：原生窗取旋转后的设备 footprint（原点不变）。 */
     xpwn_applyRotationFootprint(window, &nativeGeom);
-    memset(&attr, 0, sizeof(attr));
+    XMemset(&attr, 0, sizeof(attr));
     attr.background_pixel = 0u;
     attr.border_pixel = 0u;
     attr.colormap = g_xpwnColormap;
@@ -6326,7 +6340,7 @@ bool XPlatformNativeWindow_attachForeign(XWindow* window, XWindowId nativeId)
                                RootWindow(g_xpwnDisplay, g_xpwnScreenNumber),
                                0, 0, &rootX, &rootY, &child))
         return false;
-    memset(entry, 0, sizeof(*entry));
+    XMemset(entry, 0, sizeof(*entry));
     entry->m_win = (Window)nativeId;
     entry->m_window = window;
     entry->m_gc = XCreateGC(g_xpwnDisplay, entry->m_win, 0, NULL);
@@ -6416,7 +6430,7 @@ static void xpwn_releaseNativeEntry(XWNPendingEntry* entry,
     /* [挂起防滞留 2026-10-18] 挂起戳同步归零（m_hasPendingGeom 为滞留
        判定的主闸，本戳只是防陈旧 0 值误判的辅助）。 */
     entry->m_pendingGeomStampMs = 0;
-    memset(entry->m_keyPressed, 0, sizeof(entry->m_keyPressed));
+    XMemset(entry->m_keyPressed, 0, sizeof(entry->m_keyPressed));
     entry->m_lastPressTime = 0;
     entry->m_lastPressButton = XMouseButton_NoButton;
     entry->m_lastPressPos = (XPoint){0, 0};
@@ -6764,7 +6778,7 @@ static void xpwn_sendNetWmStateMessage(Display* display, Window win,
                                        Atom stateAtom, bool add)
 {
     X11_XEvent event;
-    memset(&event, 0, sizeof(event));
+    XMemset(&event, 0, sizeof(event));
     event.xclient.type = ClientMessage;
     event.xclient.display = display;
     event.xclient.window = win;
@@ -6820,7 +6834,7 @@ bool XPlatformNativeWindow_setWindowState(XWindow* window, uint32_t state)
        自己转入图标态）。 */
     if ((state & (uint32_t)XWindowState_Minimized) != 0) {
         X11_XEvent event;
-        memset(&event, 0, sizeof(event));
+        XMemset(&event, 0, sizeof(event));
         event.xclient.type = ClientMessage;
         event.xclient.display = g_xpwnDisplay;
         event.xclient.window = entry->m_win;
@@ -7089,7 +7103,7 @@ bool XPlatformNativeWindow_setWindowFlags(XWindow* window, uint32_t flags)
         XWMHints stackHints;
         XWMHints* hints = XGetWMHints(g_xpwnDisplay, entry->m_win);
         if (!hints) {
-            memset(&stackHints, 0, sizeof(stackHints));
+            XMemset(&stackHints, 0, sizeof(stackHints));
             hints = &stackHints;
         }
         hints->flags |= InputHint;
@@ -7846,7 +7860,7 @@ bool XPlatformNativeWindow_waitForEvents(int maxMilliseconds)
         return XPlatformNativeWindow_processPendingEvents();
     xfd = XConnectionNumber(g_xpwnDisplay);
     if (xfd < 0) return false;
-    memset(fds, 0, sizeof(fds));
+    XMemset(fds, 0, sizeof(fds));
     /* 源 0：X11 连接（有协议数据可读即有待处理事件）。 */
     fds[count].fd = xfd;
     fds[count].events = POLLIN;
@@ -7926,7 +7940,7 @@ XPlatformDrag* XPlatformDrag_create(void)
     XPlatformDrag* drag;
     if (!xpwn_ensureConnection()) return NULL;
     drag = (XPlatformDrag*)XMalloc_System(sizeof(*drag));
-    if (drag) memset(drag, 0, sizeof(*drag));
+    if (drag) XMemset(drag, 0, sizeof(*drag));
     return drag;
 }
 
@@ -7946,7 +7960,7 @@ static void xpwn_sendXdndClientMessage(Window target, Atom message,
                                        long d3, long d4)
 {
     X11_XEvent event;
-    memset(&event, 0, sizeof(event));
+    XMemset(&event, 0, sizeof(event));
     event.xclient.type = ClientMessage;
     event.xclient.display = g_xpwnDisplay;
     event.xclient.window = target;

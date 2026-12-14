@@ -8,9 +8,14 @@
  *               movableChanged；消费点在 mousePressEvent 的
  *               `if (!layout->movable()) return;`（262-263）——movable=false
  *               拒绝起拖；
- *             - floatable（qtoolbar.cpp:579-589）：消费点在 endDrag 的
- *               `if (q->isFloatable()) { ... setWindowState(true); }
- *                else revert(...)`（219-227）——floatable=false 拒绝浮出；
+ *             - floatable（qtoolbar.cpp:579-589）：消费点**只在 endDrag**
+ *               的 plug 失败分支 `if (q->isFloatable()) { restore();
+ *               setWindowState(true); } else layout->revert(...)`
+ *               （219-228）——floatable=false 照常拔出浮空预览（startDrag
+ *               的 unplug 无 floatable 闸，187-190），plug 失败才 revert
+ *               回原停靠位（qmainwindowlayout.cpp:2457-2470）；plug 成功
+ *               的换位/原位停靠在 isFloatable 判定之前（:219），不问
+ *               floatable；
  *             - 浮动态（qtoolbar.cpp:599-602）：isFloating()==isWindow()；
  *               浮/停切换发 topLevelChanged（setWindowState，124-143）；
  *             - 拖动阈值 manhattanLength > startDragDistance（317）；
@@ -18,8 +23,9 @@
  *               qmainwindowlayout.cpp:3121-3127）：落点分区（停靠工具栏
  *               行包含 ⇒ Top，qtoolbararealayout.cpp:449-459；其余三分
  *               分区，中央带=无 gap 空路径）后调 isAreaAllowed——不被
- *               允许 ⇒ plug 失败 ⇒ endDrag 的 isFloatable 分支保持浮动
- *               （qtoolbar.cpp:219-227），非法落点不吞；
+ *               允许 ⇒ plug 失败 ⇒ endDrag 按 isFloatable 收口（真=
+ *               restore 保持浮动、假=revert 回原位，qtoolbar.cpp:
+ *               219-228），非法落点不吞；
  *             - **把手空间随 movable/宿主收缩**（QToolBarLayout::
  *               movable() = isMovable() && 父是 QMainWindow，
  *               qtoolbarlayout.cpp:212-219 ⇒ 浮动态 extent 0）。
@@ -151,9 +157,23 @@ XQ_TEST(XToolBarDrag, movableFalseNoDrag)
 #endif
 }
 
-/* ==================== ② floatable=false 拖不出 ==================== */
+/* ==================== ② floatable=false：拔出预览 + plug 失败 revert ==== */
 
-XQ_TEST(XToolBarDrag, floatableFalseNoFloat)
+/* [TOOLBARFLOAT 2026-12-10 订正] 旧 floatableFalseNoFloat 锁的是旧错行为
+ * 「移动帧拒绝浮出」（旧 XToolBar.c 在 move 帧判 !m_floatable 直接吞事
+ * 件 ⇒ floatable=false 完全拖不动）。Qt 的 floatable **只在 endDrag 消
+ * 费**（qtoolbar.cpp:219-228）：startDrag 的 unplug（:187-190）与浮空
+ * 跟指（:333-343）都没有 floatable 闸 ⇒ floatable=false 同样拔出浮空
+ * 预览；plug 失败（中央带/非法落点）才按 floatable 收口——真=restore
+ * 保持浮动、假=revert 回原停靠位（qmainwindowlayout.cpp:2457-2470
+ * layoutState=savedState 后重 plug；X 以「回宿主重排」承载，登记区未
+ * 被落点改写即回原位）。本用例三段断言各自能杀死旧行为：
+ *   - 移动帧 isFloating 真 + count==1：杀死旧「移动帧拒绝」（旧行为
+ *     count==0、始终不顶层化）；
+ *   - 释放后 !isFloating + count==2 + last=false + 区域仍 Top：杀死旧
+ *     「plug 失败一律保持浮动」与任何「floatable=false 悬浮无主」的
+ *     回潮。 */
+XQ_TEST(XToolBarDrag, floatableFalsePreviewThenRevert)
 {
 #if XMAINWINDOW_ON
     XMainWindow* win = XMainWindow_create(NULL, 0);
@@ -161,6 +181,7 @@ XQ_TEST(XToolBarDrag, floatableFalseNoFloat)
     XWidget* host;
     XPoint origin;
     XPoint zero;
+    XPoint winOrigin;
     XQ_REQUIRE(win != NULL);
     XWidget_setGeometry((XWidget*)win, 0, 0, 800, 600);
     XWidget_show((XWidget*)win);
@@ -175,20 +196,153 @@ XQ_TEST(XToolBarDrag, floatableFalseNoFloat)
 
     XPoint_init(&zero, 0, 0);
     origin = XWidget_mapToGlobal(host, &zero);
+    winOrigin = XWidget_mapToGlobal((XWidget*)win, &zero);
 
+    /* 拖出（越阈值大幅移动）：floatable=false 也必须顶层化浮空预览。 */
     xtbDragPointer(host, XEVENT_TYPE_MOUSE_BUTTON_PRESS,
                    XMouseButton_LeftButton, XMouseButton_LeftButton,
                    origin.x + 1, origin.y + 8);
-    /* 大幅移动 + 释放点在主窗外：floatable=false 始终不得顶层化。 */
     xtbDragPointer(host, XEVENT_TYPE_MOUSE_MOVE, XMouseButton_NoButton,
                    XMouseButton_LeftButton, origin.x + 500, origin.y + 500);
-    xtbDragPointer(host, XEVENT_TYPE_MOUSE_BUTTON_RELEASE,
+    XQ_CHECK(XToolBar_isFloating(bar));
+    XQ_EQ_I64(g_dragTopLevelCount, 1);
+    XQ_CHECK(g_dragLastTopLevel);
+
+    /* 释放点 = 中央带（800x600 双中带 (400,300)，无落点）⇒ plug 失败
+     * ⇒ floatable=false ⇒ revert 回原停靠位（不浮）。 */
+    xtbDragPointer((XWidget*)bar, XEVENT_TYPE_MOUSE_BUTTON_RELEASE,
                    XMouseButton_LeftButton, XMouseButton_NoButton,
-                   origin.x + 500, origin.y + 500);
+                   winOrigin.x + 400, winOrigin.y + 300);
     XQ_CHECK(!XToolBar_isFloating(bar));
-    XQ_EQ_I64(g_dragTopLevelCount, 0);
+    XQ_EQ_I64(g_dragTopLevelCount, 2);
+    XQ_CHECK(!g_dragLastTopLevel);
+    /* revert 落回原登记区（未被落点改写）。 */
+    XQ_EQ_I64(XMainWindow_toolBarArea(win, (XWidget*)bar),
+              (int)XDockWidgetArea_Top);
 
     XClassDelete(win);
+#endif
+}
+
+/* ============ ②-b floatable=false：合法落点归位不被 floatable 拦 ======== */
+
+/* 换位/原位停靠都在 Qt 的 isFloatable 判定**之前**（plug 调用
+ * qtoolbar.cpp:219）⇒ floatable=false 拖出后落到合法区（纵外 1/3 顶
+ * 落点，缺省 allowedAreas 全区允许）必须成功归位，不得被 floatable
+ * 拦截、也不得保持浮动。 */
+XQ_TEST(XToolBarDrag, floatableFalseLegalDropReDocks)
+{
+#if XMAINWINDOW_ON
+    XMainWindow* win = XMainWindow_create(NULL, 0);
+    XToolBar* bar;
+    XWidget* host;
+    XPoint origin;
+    XPoint zero;
+    XPoint winOrigin;
+    XQ_REQUIRE(win != NULL);
+    XWidget_setGeometry((XWidget*)win, 0, 0, 800, 600);
+    XWidget_show((XWidget*)win);
+    bar = (XToolBar*)XMainWindow_addToolBar_3(win, "tb");
+    XQ_REQUIRE(bar != NULL);
+    host = (XWidget*)bar;
+    xtbDragResetSignals();
+    xtbDragConnect(bar);
+
+    XToolBar_setFloatable(bar, false);
+    XQ_CHECK(!XToolBar_isFloatable(bar));
+
+    XPoint_init(&zero, 0, 0);
+    origin = XWidget_mapToGlobal(host, &zero);
+    winOrigin = XWidget_mapToGlobal((XWidget*)win, &zero);
+
+    /* 拖出浮空预览。 */
+    xtbDragPointer(host, XEVENT_TYPE_MOUSE_BUTTON_PRESS,
+                   XMouseButton_LeftButton, XMouseButton_LeftButton,
+                   origin.x + 1, origin.y + 8);
+    xtbDragPointer(host, XEVENT_TYPE_MOUSE_MOVE, XMouseButton_NoButton,
+                   XMouseButton_LeftButton, origin.x + 500, origin.y + 500);
+    XQ_CHECK(XToolBar_isFloating(bar));
+    XQ_EQ_I64(g_dragTopLevelCount, 1);
+
+    /* 释放点 = 纵外 1/3 顶落点（合法区）⇒ plug 成功归位。 */
+    xtbDragPointer((XWidget*)bar, XEVENT_TYPE_MOUSE_BUTTON_RELEASE,
+                   XMouseButton_LeftButton, XMouseButton_NoButton,
+                   winOrigin.x + 400, winOrigin.y + 60);
+    XQ_CHECK(!XToolBar_isFloating(bar));
+    XQ_EQ_I64(g_dragTopLevelCount, 2);
+    XQ_CHECK(!g_dragLastTopLevel);
+    XQ_EQ_I64(XMainWindow_toolBarArea(win, (XWidget*)bar),
+              (int)XDockWidgetArea_Top);
+
+    XClassDelete(win);
+#endif
+}
+
+/* ============ ②-c 起拖即浮 + floatable=false：plug 失败保持浮动 ======== */
+
+/* 起拖时已是浮动态的工具栏在 Qt 的 savedState 停靠布局里**无条目** ⇒
+ * revert 早退（qmainwindowlayout.cpp:2457-2463）⇒ plug 失败保持浮动。
+ * X 以 m_dragWasFloating（按下时刻 isWindow 快照）承载同一判据——红判
+ * 据：漏快照的实现会对浮出预览后的释放一律回宿主停靠 ⇒ isFloating 假
+ * 且 topLevelChanged 多发一次。 */
+XQ_TEST(XToolBarDrag, floatableFalseFloatingStartStaysFloating)
+{
+#if XMAINWINDOW_ON
+    XMainWindow* win = XMainWindow_create(NULL, 0);
+    XToolBar* bar;
+    XWidget* host;
+    XPoint origin;
+    XPoint zero;
+    XPoint winOrigin;
+    XQ_REQUIRE(win != NULL);
+    XWidget_setGeometry((XWidget*)win, 0, 0, 800, 600);
+    XWidget_show((XWidget*)win);
+    bar = (XToolBar*)XMainWindow_addToolBar_3(win, "tb");
+    XQ_REQUIRE(bar != NULL);
+    host = (XWidget*)bar;
+    xtbDragResetSignals();
+    xtbDragConnect(bar);
+    XPoint_init(&zero, 0, 0);
+    origin = XWidget_mapToGlobal(host, &zero);
+    winOrigin = XWidget_mapToGlobal((XWidget*)win, &zero);
+
+    /* 第一段（floatable=true）：拖出成浮动，中央带释放 ⇒ 保持浮动。 */
+    xtbDragPointer(host, XEVENT_TYPE_MOUSE_BUTTON_PRESS,
+                   XMouseButton_LeftButton, XMouseButton_LeftButton,
+                   origin.x + 1, origin.y + 8);
+    xtbDragPointer(host, XEVENT_TYPE_MOUSE_MOVE, XMouseButton_NoButton,
+                   XMouseButton_LeftButton, origin.x + 900, origin.y + 700);
+    XQ_CHECK(XToolBar_isFloating(bar));
+    xtbDragPointer((XWidget*)bar, XEVENT_TYPE_MOUSE_BUTTON_RELEASE,
+                   XMouseButton_LeftButton, XMouseButton_NoButton,
+                   winOrigin.x + 400, winOrigin.y + 300);
+    XQ_CHECK(XToolBar_isFloating(bar));
+    XQ_EQ_I64(g_dragTopLevelCount, 1);
+
+    /* 运行中置 floatable=false（程序化路径），再从**浮动态**起拖。 */
+    XToolBar_setFloatable(bar, false);
+    XQ_CHECK(!XToolBar_isFloatable(bar));
+    {
+        XPoint floatOrigin = XWidget_mapToGlobal((XWidget*)bar, &zero);
+        xtbDragPointer((XWidget*)bar, XEVENT_TYPE_MOUSE_BUTTON_PRESS,
+                       XMouseButton_LeftButton, XMouseButton_LeftButton,
+                       floatOrigin.x + 1, floatOrigin.y + 8);
+        xtbDragPointer((XWidget*)bar, XEVENT_TYPE_MOUSE_MOVE,
+                       XMouseButton_NoButton, XMouseButton_LeftButton,
+                       floatOrigin.x + 150, floatOrigin.y + 150);
+        XQ_CHECK(XToolBar_isFloating(bar));
+        /* 中央带释放：plug 失败，起拖即浮 ⇒ revert 无位可回 ⇒ 保持浮动
+         *（不发 topLevelChanged）。 */
+        xtbDragPointer((XWidget*)bar, XEVENT_TYPE_MOUSE_BUTTON_RELEASE,
+                       XMouseButton_LeftButton, XMouseButton_NoButton,
+                       winOrigin.x + 400, winOrigin.y + 300);
+    }
+    XQ_CHECK(XToolBar_isFloating(bar));
+    XQ_EQ_I64(g_dragTopLevelCount, 1);
+
+    /* 浮动工具栏 parent==NULL，不随主窗析构回收——显式释放。 */
+    XClassDelete(win);
+    XClassDelete(bar);
 #endif
 }
 
@@ -419,6 +573,11 @@ XQ_TEST(XToolBarDrag, dropDisallowedAreaStaysFloating)
     XClassDelete(win);
 }
 #endif /* XMAINWINDOW_ON */
+
+/* [第六波 2026-12-11] 程序化 addToolBar 的 allowedAreas 挂载点差异本轮
+ * skipped：订正须同批改 Test/QtAlign/XToolBarAlignTest.c:777 的
+ * mainWindowRejectsDisallowedArea（旧行为锁、scope 外），拖拽落点校验由
+ * 上方 ⑥ 独立锁定、不受影响。 */
 
 /* ==================== ⑦ 中央带落点无 gap ⇒ 保持浮动 ==================== */
 

@@ -1,5 +1,6 @@
 ﻿#include "XPrintf.h"
 #include"XListDLinked.h"
+#include "XMemory.h"
 #if XListDLinked_ON
 #include"XStack.h"
 #include"XAlgorithm.h"
@@ -152,7 +153,7 @@ static bool VXListDLinkedDetachIfNeeded(XListDLinked* this_list)
             if (XContainerDataCopyMethod(this_list))
                 XContainerDataCopyMethod(this_list)(XListDNode_DataPtr(newNode), XListDNode_DataPtr(oldNode));
             else
-                memcpy(XListDNode_DataPtr(newNode), XListDNode_DataPtr(oldNode), typeSize);
+                XMemcpy(XListDNode_DataPtr(newNode), XListDNode_DataPtr(oldNode), typeSize);
 
             if (!newHead) {
                 newHead = newNode;
@@ -236,7 +237,7 @@ void VXClass_copy(XListDLinked* object, const XListDLinked* src)
     }
 
     // 复制所有成员（包括 m_tail 等，但双向链表没有 m_tail 成员，只有基类）
-    memcpy((XClass*)object + 1, (XClass*)src + 1, sizeof(XListDLinked) - sizeof(XClass));
+    XMemcpy((XClass*)object + 1, (XClass*)src + 1, sizeof(XListDLinked) - sizeof(XClass));
     if (target_uninitialized)
         Class_Memory(object) = Class_Memory(src);
 
@@ -278,7 +279,7 @@ void VXClass_copy(XListDLinked* object, const XListDLinked* src)
                 if (XContainerDataCopyMethod(object))
                     XContainerDataCopyMethod(object)(XListDNode_DataPtr(newNode), XListDNode_DataPtr(srcNode));
                 else
-                    memcpy(XListDNode_DataPtr(newNode), XListDNode_DataPtr(srcNode), typeSize);
+                    XMemcpy(XListDNode_DataPtr(newNode), XListDNode_DataPtr(srcNode), typeSize);
 
                 if (!newHead) {
                     newHead = newNode;
@@ -337,7 +338,7 @@ void VXClass_move(XListDLinked* object, XListDLinked* src)
     }
 
     // 转移所有权
-    memcpy((XClass*)object + 1, (XClass*)src + 1, sizeof(XListDLinked) - sizeof(XClass));
+    XMemcpy((XClass*)object + 1, (XClass*)src + 1, sizeof(XListDLinked) - sizeof(XClass));
     Class_Memory(object) = source_memory;
 
     // 清空源对象
@@ -411,11 +412,11 @@ XListDNode* VXList_push_front(XListDLinked* this_list, void* pvData, XCDataCreat
     if (!newNode) return NULL;
 
     if (dataCreatMethod) {
-        memset(XListDNode_DataPtr(newNode), 0, XContainerTypeSize(this_list));
+        XMemset(XListDNode_DataPtr(newNode), 0, XContainerTypeSize(this_list));
         dataCreatMethod(XListDNode_DataPtr(newNode), pvData);
     }
     else {
-        memcpy(XListDNode_DataPtr(newNode), pvData, XContainerTypeSize(this_list));
+        XMemcpy(XListDNode_DataPtr(newNode), pvData, XContainerTypeSize(this_list));
     }
 
     if (VXListBase_push_front_node(this_list, newNode))
@@ -434,11 +435,11 @@ XListDNode* VXList_push_back(XListDLinked* this_list, void* pvData, XCDataCreatM
     if (!newNode) return NULL;
 
     if (dataCreatMethod) {
-        memset(XListDNode_DataPtr(newNode), 0, XContainerTypeSize(this_list));
+        XMemset(XListDNode_DataPtr(newNode), 0, XContainerTypeSize(this_list));
         dataCreatMethod(XListDNode_DataPtr(newNode), pvData);
     }
     else {
-        memcpy(XListDNode_DataPtr(newNode), pvData, XContainerTypeSize(this_list));
+        XMemcpy(XListDNode_DataPtr(newNode), pvData, XContainerTypeSize(this_list));
     }
 
     if (VXListBase_push_back_node(this_list, newNode))
@@ -465,11 +466,11 @@ void VXList_inserts(XListDLinked* this_list, XListDNode* curNode, void* pvData, 
         if (!newNode) return;
 
         if (dataCreatMethod) {
-            memset(XListDNode_DataPtr(newNode), 0, typeSize);
+            XMemset(XListDNode_DataPtr(newNode), 0, typeSize);
             dataCreatMethod(XListDNode_DataPtr(newNode), pvData);
         }
         else {
-            memcpy(XListDNode_DataPtr(newNode), pvData, typeSize);
+            XMemcpy(XListDNode_DataPtr(newNode), pvData, typeSize);
         }
 
         newNode->prev = left;
@@ -655,7 +656,7 @@ bool VXList_find(const XListDLinked* this_list, void* pvData, XListDLinked_itera
                 return true;
             }
         }
-        else if (memcmp(XListDNode_DataPtr(node), pvData, XContainerTypeSize(this_list)) == 0) {
+        else if (XMemcmp(XListDNode_DataPtr(node), pvData, XContainerTypeSize(this_list)) == 0) {
             if (it) it->node = node;
             return true;
         }
@@ -699,7 +700,7 @@ static struct XListDNode* List_OneSort(XListDLinked* this_list, XListDNode* List
     char* compareVal = XContainer_malloc(this_list, type);
     if (compareVal == NULL)
         return NULL;
-    memcpy(compareVal, &(ListHead->data), type);
+    XMemcpy(compareVal, &(ListHead->data), type);
     int32_t cmp;
     while (ListHead != ListTail)
     {
@@ -713,7 +714,7 @@ static struct XListDNode* List_OneSort(XListDLinked* this_list, XListDNode* List
             }
             else
             {
-                memcpy(&(ListHead->data), &(ListTail->data), type);
+                XMemcpy(&(ListHead->data), &(ListTail->data), type);
                 break;
             }
         }
@@ -727,12 +728,12 @@ static struct XListDNode* List_OneSort(XListDLinked* this_list, XListDNode* List
             }
             else
             {
-                memcpy(&(ListTail->data), &(ListHead->data), type);
+                XMemcpy(&(ListTail->data), &(ListHead->data), type);
                 break;
             }
         }
     }
-    memcpy(&(ListTail->data), compareVal, type);
+    XMemcpy(&(ListTail->data), compareVal, type);
     XContainer_free(this_list, compareVal);
     //单次结束，分割节点
     return ListHead;

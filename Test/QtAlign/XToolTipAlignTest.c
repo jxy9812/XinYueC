@@ -906,4 +906,160 @@ XQ_TEST(XToolTip, cursorOffsetMatchesCursorSizeSource)
     XClassDelete((XClass*)w);
 }
 
+/* ====== ⑫ 鼠标移出已存 rect ⇒ 提示淡出收起（qtooltip.cpp:329-331） ======
+ *
+ * Qt 依据：QTipLabel::eventFilter 的 MouseMove 分支
+ *   `if (o == widget && !rect.isNull()
+ *        && !rect.contains(static_cast<QMouseEvent*>(e)->position()
+ *                              .toPoint())) hideTip();`
+ * （qtooltip.cpp:329-331），hideTip = 300ms hideTimer 淡出
+ * （qtooltip.cpp:251-255）。文档同口径（qtooltip.cpp:422-424）：
+ * "If you specify a non-empty rect the tip will be hidden as soon as you
+ * move your cursor out of this area."。旧 X 行为：s_tooltipRect 只做判重、
+ * 无移出收口 ⇒ 移出 rect 后提示残留到 msecShowTime 到期——下面
+ * waitHidden 断言杀死旧行为（无收口时 60000ms 内恒可见）。
+ * 锁三点（任务书注意点）：子矩形 rect 内移动不隐藏；移出（仍在锚控件上）
+ * 立即淡出；过滤器挂锚期间到期隐藏不受影响。 */
+XQ_TEST(XToolTip, mouseLeavingRectFadesTip)
+{
+    XWidget* w;
+    XRect rect;
+    XMouseEvent me;
+    XPoint local;
+
+    xtip_reset();
+    XQ_REQUIRE(!XToolTip_isVisible());
+
+    w = XWidget_create(NULL, 0);
+    XQ_REQUIRE(w != NULL);
+    XWidget_setGeometry(w, 0, 0, 200, 100);
+
+    /* 子矩形 rect：控件 (0,0,200,100) 内的 (0,0,100,50)（全局，w 在原点
+     * 局部=全局）。Qt 文档口径：rect 是「移出即隐藏」的兴趣区域，可以
+     * 小于控件本体（qtooltip.cpp:422-424）。 */
+    XRect_init(&rect, 0, 0, 100, 50);
+    XToolTip_showText_2(10, 10, "移出收提示", w, &rect, 60000);
+    XQ_CHECK(XToolTip_isVisible());
+    xtip_pumpMs(100);
+    XQ_CHECK_MSG(XToolTip_isVisible(),
+                 "前提：60000ms 到期前提示应一直可见（否则测不到移出收口）");
+
+    /* rect 内移动（局部 (50,25) ⇒ 全局 (50,25) ∈ rect）：不得隐藏。
+     * 泵 400ms（大于 300ms 淡出窗）：若此处被误判为移出并启动 hideTimer，
+     * 泵完即已收起 ⇒ 断言变红（只泵几十毫秒锁不住「误隐藏」）。 */
+    XPoint_init(&local, 50, 25);
+    XMouseEvent_init(&me, XEVENT_TYPE_MOUSE_MOVE, XMouseButton_NoButton, 0,
+                     local);
+    (void)XCoreApplication_sendEvent((XObject*)w, (XEvent*)&me);
+    xtip_pumpMs(400);
+    XQ_CHECK_MSG(XToolTip_isVisible(),
+                 "rect 内移动不得隐藏提示（qtooltip.cpp:331 contains 守卫；"
+                 "泵过 300ms 淡出窗仍须可见）");
+
+    /* 移出 rect（局部 (150,50)：仍在锚控件上、在 rect 外）：立即淡出。
+     * 淡出口径同 hideText（300ms hideTimer）：当下仍可见、文本可读，
+     * 到点才真正收起（hideTip 而非 hideTipImmediately，qtooltip.cpp:251-262）。 */
+    XPoint_init(&local, 150, 50);
+    XMouseEvent_init(&me, XEVENT_TYPE_MOUSE_MOVE, XMouseButton_NoButton, 0,
+                     local);
+    (void)XCoreApplication_sendEvent((XObject*)w, (XEvent*)&me);
+    XQ_CHECK_MSG(XToolTip_isVisible(),
+                 "移出 rect 走 hideTip 淡出（300ms 内仍可见，qtooltip.cpp:251-255）");
+    XQ_CHECK(xtip_textEquals("移出收提示"));
+    XQ_CHECK_MSG(xtip_waitHidden(2000),
+                 "移出 rect 后提示必须收起（旧行为残留到 60000ms 到期）");
+    XQ_CHECK(XToolTip_text() == NULL);
+
+    /* 收起后再发移出事件：无提示（Qt 实例已销毁 ⇒ 无过滤器动作），
+     * 不得复活、不得崩。 */
+    XPoint_init(&local, 150, 50);
+    XMouseEvent_init(&me, XEVENT_TYPE_MOUSE_MOVE, XMouseButton_NoButton, 0,
+                     local);
+    (void)XCoreApplication_sendEvent((XObject*)w, (XEvent*)&me);
+    xtip_pumpMs(50);
+    XQ_CHECK_MSG(!XToolTip_isVisible(), "无提示时移出事件不得复活提示");
+
+    /* 到期路径不受过滤器影响：带 rect 重显、不发任何鼠标事件，700ms
+     * 到期仍收起（对标 QTipLabel::timerEvent 的 expireTimer 分支，
+     * qtooltip.cpp:275-280）。 */
+    XToolTip_showText_2(10, 10, "到期仍收", w, &rect, 700);
+    XQ_CHECK(XToolTip_isVisible());
+    XQ_CHECK_MSG(xtip_waitHidden(2000),
+                 "过滤器挂锚期间到期隐藏不受影响（expireTimer 照常收起）");
+
+    XToolTip_hideText();
+    XClassDelete((XClass*)w);
+}
+
+/* ====== ⑬ 鼠标离开锚控件 ⇒ 收提示；rect 空时移动不收（qtooltip.cpp:296-297/330） ==
+ *
+ * Qt 依据：eventFilter 的 `case QEvent::Leave: hideTip();`
+ * （qtooltip.cpp:296-297——Qt 的过滤器装在 qApp 上对任意对象的 Leave 都
+ * 收；本实现过滤器装在锚控件上，认锚自己的 Leave）；MouseMove 分支的
+ * `!rect.isNull()` 守卫（qtooltip.cpp:330）——无 rect 时移出判定整体
+ * 失效，移动不收提示，只有离开锚控件才收。
+ * 旧行为：无过滤器 ⇒ Leave 与移动都不收，残留到 msecShowTime 到期。 */
+XQ_TEST(XToolTip, leaveAnchorHidesTipNullRectMoveStays)
+{
+    XWidget* w;
+    XRect rect;
+    XMouseEvent me;
+    XEvent leave;
+    XPoint local;
+
+    xtip_reset();
+    XQ_REQUIRE(!XToolTip_isVisible());
+
+    w = XWidget_create(NULL, 0);
+    XQ_REQUIRE(w != NULL);
+    XWidget_setGeometry(w, 0, 0, 200, 100);
+
+    /* A rect=NULL：移动（任意远）不收（qtooltip.cpp:330 isNull 守卫）。
+     * 泵 400ms 泵过淡出窗：误判移出会在泵完前收起 ⇒ 断言可红。 */
+    XToolTip_showText_2(10, 10, "空矩形不因移动收", w, NULL, 60000);
+    XQ_CHECK(XToolTip_isVisible());
+    XPoint_init(&local, 500, 500);
+    XMouseEvent_init(&me, XEVENT_TYPE_MOUSE_MOVE, XMouseButton_NoButton, 0,
+                     local);
+    (void)XCoreApplication_sendEvent((XObject*)w, (XEvent*)&me);
+    xtip_pumpMs(400);
+    XQ_CHECK_MSG(XToolTip_isVisible(),
+                 "rect 为空时移动不得触发移出隐藏（qtooltip.cpp:330 守卫；"
+                 "泵过 300ms 淡出窗仍须可见）");
+
+    /* B Leave：离开锚控件收提示（qtooltip.cpp:296-297），淡出口径同 ⑫。 */
+    XEvent_init(&leave, XEVENT_TYPE_LEAVE);
+    (void)XCoreApplication_sendEvent((XObject*)w, &leave);
+    XQ_CHECK_MSG(XToolTip_isVisible(),
+                 "Leave 走 hideTip 淡出（当下仍可见，qtooltip.cpp:251-255）");
+    XQ_CHECK_MSG(xtip_waitHidden(2000),
+                 "离开锚控件后提示必须收起（旧行为残留到 60000ms 到期）");
+
+    /* C 整控件 rect（生产调用点口径：XWidget ENTER 链传控件全局矩形）：
+     * rect 内移动不收，Leave 收——现有悬停链行为由此收口。 */
+    XRect_init(&rect, 0, 0, 200, 100);
+    XToolTip_showText_2(10, 10, "整控件矩形", w, &rect, 60000);
+    XQ_CHECK(XToolTip_isVisible());
+    XPoint_init(&local, 100, 50);
+    XMouseEvent_init(&me, XEVENT_TYPE_MOUSE_MOVE, XMouseButton_NoButton, 0,
+                     local);
+    (void)XCoreApplication_sendEvent((XObject*)w, (XEvent*)&me);
+    xtip_pumpMs(400); /* 泵过淡出窗：rect 内移动误判隐藏在此变红。 */
+    XQ_CHECK_MSG(XToolTip_isVisible(), "整控件 rect 内移动不得隐藏提示");
+    XEvent_init(&leave, XEVENT_TYPE_LEAVE);
+    (void)XCoreApplication_sendEvent((XObject*)w, &leave);
+    XQ_CHECK_MSG(xtip_waitHidden(2000),
+                 "Leave 后提示必须收起（整控件 rect 同口径，qtooltip.cpp:296-297）");
+
+    /* 收起后重显（同锚）：过滤器复用不重装（避免重复 connect），语义不变。 */
+    XToolTip_showText_2(10, 10, "重显仍收", w, &rect, 60000);
+    XQ_CHECK(XToolTip_isVisible());
+    XEvent_init(&leave, XEVENT_TYPE_LEAVE);
+    (void)XCoreApplication_sendEvent((XObject*)w, &leave);
+    XQ_CHECK_MSG(xtip_waitHidden(2000), "重显后 Leave 仍收提示（过滤器未重复安装）");
+
+    XToolTip_hideText();
+    XClassDelete((XClass*)w);
+}
+
 #endif /* XGUI_ON && XWIDGET_ON */

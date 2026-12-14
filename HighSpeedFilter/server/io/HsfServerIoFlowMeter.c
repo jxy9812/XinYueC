@@ -15,6 +15,7 @@
  *             「只喂变化的那个字」，高字到达时低字仍是上一帧值，会解出错值。
  */
 #include "HsfServerIoFlowMeter.h"
+#include "XMemory.h"
 
 #include "HsfServerConfig.h"
 #include "HsfServerBus.h"
@@ -214,7 +215,7 @@ XVtable* HsfServerIoFlowMeter_class_init(void)
 void HsfServerIoFlowMeter_init(HsfServerIoFlowMeter* st)
 {
     if (!st) return;
-    memset(st, 0, sizeof(*st));
+    XMemset(st, 0, sizeof(*st));
     XObject_init((XObject*)st);
     XClassGetVtable(st) = HsfServerIoFlowMeter_class_init();
     st->m_bus = NULL;
@@ -275,7 +276,7 @@ bool HsfServerIoFlowMeter_mount(HsfServerIoFlowMeter* st, HsfServerBus* bus,
     /* ② 从站协议约束（作用域=从站）：单帧读 22 个 + 分级节拍。
      *    本机实测异常应答是标准格式（功能码置 0x80），但本站只读不写，
      *    故不设 singleWriteOnly（没有写路径需要约束）。 */
-    memset(&limits, 0, sizeof(limits));
+    XMemset(&limits, 0, sizeof(limits));
     limits.m_maxReadRegisters = (uint16_t)HSF_FLOWMETER_MAX_READ_REGS;
     limits.m_rangeBarrier = true;      /* 一帧不跨通信组边界。 */
     limits.m_singleWriteOnly = true;   /* 本站无写路径；保持与其它站一致。 */

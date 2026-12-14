@@ -415,7 +415,7 @@ XVtable* XFtp_class_init(void)
 void XFtp_init(XFtp* ftp)
 {
     if (!ftp) return;
-    memset(ftp, 0, sizeof(XFtp));
+    XMemset(ftp, 0, sizeof(XFtp));
     XObject_init((XObject*)ftp);
     XClassSetVtable(ftp, XFtp);
 
@@ -632,7 +632,7 @@ static void ftp_pi_readyRead_handler(XObject* receiver, XVarList* args)
     // 追加到缓冲
     int64_t oldSize = XByteArray_size_base(ftp->m_piBuffer);
     XByteArray_resize_base(ftp->m_piBuffer, oldSize + len);
-    memcpy(XByteArray_data(ftp->m_piBuffer) + oldSize, buf, len);
+    XMemcpy(XByteArray_data(ftp->m_piBuffer) + oldSize, buf, len);
 
     // 解析完整行（以 \r\n 结束）
     const char* data = (const char*)XByteArray_data(ftp->m_piBuffer);
@@ -649,7 +649,7 @@ static void ftp_pi_readyRead_handler(XObject* receiver, XVarList* args)
             if (lineLen > 0 && data[i-1] == '\r') lineLen--;
             if (lineLen >= (int)sizeof(line)) lineLen = (int)sizeof(line) - 1;
             if (lineLen > 0) {
-                memcpy(line, data + consume, lineLen);
+                XMemcpy(line, data + consume, lineLen);
             }
             line[lineLen] = '\0';
             ftp_processReply(ftp, line);
@@ -662,7 +662,7 @@ static void ftp_pi_readyRead_handler(XObject* receiver, XVarList* args)
     if (consume > 0) {
         int64_t remain = size - consume;
         if (remain > 0) {
-            memmove(XByteArray_data(ftp->m_piBuffer), data + consume, remain);
+            XMemmove(XByteArray_data(ftp->m_piBuffer), data + consume, remain);
         }
         XByteArray_resize_base(ftp->m_piBuffer, remain);
     }
@@ -822,7 +822,7 @@ static void ftp_dtp_readyRead_handler(XObject* receiver, XVarList* args)
     while ((len = XAbstractSocket_read((XIODevice*)ftp->m_dtpSocket, buf, sizeof(buf))) > 0) {
         int64_t oldSize = XByteArray_size_base(ftp->m_readBuffer);
         XByteArray_resize_base(ftp->m_readBuffer, oldSize + len);
-        memcpy(XByteArray_data(ftp->m_readBuffer) + oldSize, buf, len);
+        XMemcpy(XByteArray_data(ftp->m_readBuffer) + oldSize, buf, len);
         total_this += len;
     }
 
@@ -2030,7 +2030,7 @@ static void ftp_pi_handleIntermediateReply(XFtp* ftp, int code, const char* text
             if (cmdline) {
                 size_t len = XStrlen(cmdline);
                 if (len > sizeof(buf) - 4) len = sizeof(buf) - 4;
-                memcpy(buf, cmdline, len);
+                XMemcpy(buf, cmdline, len);
                 buf[len] = '\r';
                 buf[len+1] = '\n';
                 buf[len+2] = '\0';
@@ -2228,7 +2228,7 @@ static void ftp_dtp_connect(XFtp* ftp, const char* host, uint16_t port)
                 if (s) {
                     size_t slen = XStrlen(s);
                     size_t cpLen = slen < sizeof(peerIp) - 1 ? slen : sizeof(peerIp) - 1;
-                    memcpy(peerIp, s, cpLen);
+                    XMemcpy(peerIp, s, cpLen);
                     peerIp[cpLen] = '\0';
                 }
                 XClassDelete((XClass*)addrStr);
@@ -2266,7 +2266,7 @@ static void ftp_dtp_startTransfer(XFtp* ftp)
             if (cmdline) {
                 size_t len = XStrlen(cmdline);
                 if (len > sizeof(buf) - 4) len = sizeof(buf) - 4;
-                memcpy(buf, cmdline, len);
+                XMemcpy(buf, cmdline, len);
                 buf[len] = '\r';
                 buf[len+1] = '\n';
                 buf[len+2] = '\0';
@@ -2411,7 +2411,7 @@ static void ftp_dtp_finishTransfer(XFtp* ftp)
                                 char line[512];
                                 int copyLen = (int)(i - start);
                                 if (copyLen >= (int)sizeof(line)) copyLen = (int)sizeof(line) - 1;
-                                memcpy(line, data + start, copyLen);
+                                XMemcpy(line, data + start, copyLen);
                                 line[copyLen] = '\0';
                                 trim_crlf(line);
                                 if (line[0] && !ftp_parse_list_line(ftp, line) &&
@@ -2542,25 +2542,25 @@ static bool ftp_parse_mlsd_facts(const char* facts, char* name, size_t nameSize,
         size_t keyLen = (size_t)(eq - p);
         size_t valLen = semi ? (size_t)(semi - eq - 1) : XStrlen(eq + 1);
 
-        if (keyLen == 4 && memcmp(p, "name", 4) == 0) {
+        if (keyLen == 4 && XMemcmp(p, "name", 4) == 0) {
             size_t cpLen = valLen < nameSize - 1 ? valLen : nameSize - 1;
-            memcpy(name, eq + 1, cpLen);
+            XMemcpy(name, eq + 1, cpLen);
             name[cpLen] = '\0';
-        } else if (keyLen == 4 && memcmp(p, "size", 4) == 0) {
+        } else if (keyLen == 4 && XMemcmp(p, "size", 4) == 0) {
             char tmp[32] = {0};
             size_t cp = valLen < 31 ? valLen : 31;
-            memcpy(tmp, eq + 1, cp);
+            XMemcpy(tmp, eq + 1, cp);
             *pSize = (int64_t)strtoll(tmp, NULL, 10);
-        } else if (keyLen == 4 && memcmp(p, "type", 4) == 0) {
-            if (valLen == 3 && memcmp(eq + 1, "dir", 3) == 0) *pType = 1;
-            else if (valLen == 4 && memcmp(eq + 1, "cdir", 4) == 0) *pType = 1;
-            else if (valLen == 4 && memcmp(eq + 1, "pdir", 4) == 0) *pType = 1;
-            else if (valLen == 3 && memcmp(eq + 1, "OS.3", 3) == 0); // OS/2
-        } else if (keyLen == 6 && memcmp(p, "modify", 6) == 0) {
+        } else if (keyLen == 4 && XMemcmp(p, "type", 4) == 0) {
+            if (valLen == 3 && XMemcmp(eq + 1, "dir", 3) == 0) *pType = 1;
+            else if (valLen == 4 && XMemcmp(eq + 1, "cdir", 4) == 0) *pType = 1;
+            else if (valLen == 4 && XMemcmp(eq + 1, "pdir", 4) == 0) *pType = 1;
+            else if (valLen == 3 && XMemcmp(eq + 1, "OS.3", 3) == 0); // OS/2
+        } else if (keyLen == 6 && XMemcmp(p, "modify", 6) == 0) {
             // YYYYMMDDHHMMSS[.sss]
             char tmp[20] = {0};
             size_t cp = valLen < 14 ? valLen : 14;
-            memcpy(tmp, eq + 1, cp);
+            XMemcpy(tmp, eq + 1, cp);
             // 简化：解析 YYYYMMDDHHMMSS。RFC 3659 规定 MLSD modify 为 UTC，
             // 先补齐 ISO 分隔符再经 XDateTime 解析、换算纪元秒（外部依赖约束）。
             if (cp >= 14) {
@@ -2603,7 +2603,7 @@ static bool ftp_parse_eplf(const char* line, char* name, size_t nameSize,
         char tmp[32] = {0};
         size_t len = (size_t)(p1 - line - 1);
         if (len > 31) len = 31;
-        memcpy(tmp, line + 1, len);
+        XMemcpy(tmp, line + 1, len);
         *pSize = (int64_t)strtoll(tmp, NULL, 10);
     }
     // 文件名在最后一个 | 之后
@@ -2613,7 +2613,7 @@ static bool ftp_parse_eplf(const char* line, char* name, size_t nameSize,
     if (*last == '\0') return false;
     size_t nlen = XStrlen(last);
     if (nlen >= nameSize) nlen = nameSize - 1;
-    memcpy(name, last, nlen);
+    XMemcpy(name, last, nlen);
     name[nlen] = '\0';
     // 去掉 \r\n
     while (nlen > 0 && (name[nlen-1] == '\r' || name[nlen-1] == '\n')) {
@@ -2646,7 +2646,7 @@ static bool ftp_parse_unix_ls(const char* line, char* name, size_t nameSize,
     }
     size_t nlen = XStrlen(tmpName);
     if (nlen >= nameSize) nlen = nameSize - 1;
-    memcpy(name, tmpName, nlen);
+    XMemcpy(name, tmpName, nlen);
     name[nlen] = '\0';
     // 去掉 "link -> target" 中的 " -> xxx"
     const char* arrow = XStrstr(name, " -> ");
@@ -2684,7 +2684,7 @@ static bool ftp_parse_windows_nt(const char* line, char* name, size_t nameSize,
     }
     size_t nlen = XStrlen(tmpName);
     if (nlen >= nameSize) nlen = nameSize - 1;
-    memcpy(name, tmpName, nlen);
+    XMemcpy(name, tmpName, nlen);
     name[nlen] = '\0';
     nlen = XStrlen(name);
     while (nlen > 0 && (name[nlen-1] == '\r' || name[nlen-1] == '\n')) {
@@ -2742,12 +2742,12 @@ static bool ftp_parse_list_line(XFtp* ftp, const char* line)
             char facts[1024] = {0};
             size_t flen = (size_t)(sp - line);
             if (flen > 1023) flen = 1023;
-            memcpy(facts, line, flen);
+            XMemcpy(facts, line, flen);
             facts[flen] = '\0';
             while (*sp == ' ') sp++;
             size_t nameLen = XStrlen(sp);
             if (nameLen >= sizeof(name)) nameLen = sizeof(name) - 1;
-            memcpy(name, sp, nameLen);
+            XMemcpy(name, sp, nameLen);
             name[nameLen] = '\0';
             trim_crlf(name);
             parsed = ftp_parse_mlsd_facts(facts, name, sizeof(name),
@@ -2992,7 +2992,7 @@ static int ftp_put_internal(XFtp* ftp, const char* file, const void* data, int64
             return -1;
         }
         XByteArray_resize_base(cmd->m_data, size);
-        memcpy(XByteArray_data(cmd->m_data), data, size);
+        XMemcpy(XByteArray_data(cmd->m_data), data, size);
     }
     cmd->m_append = append;
     if (XFtp_enqueue(ftp, cmd) < 0) return -1;

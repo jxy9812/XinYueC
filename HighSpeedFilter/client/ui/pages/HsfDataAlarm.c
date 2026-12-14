@@ -515,7 +515,7 @@ static void alarmExportCsv(HsfDataAlarm* self)
     ctx.map = map;
     ctx.cols = cols;
     ctx.colCount = colCount;
-    memset(&grid, 0, sizeof(grid));
+    XMemset(&grid, 0, sizeof(grid));
     grid.path = prefix;
     grid.sheetName = "报警";
     grid.format = HsfExport_formatFromFilterIndex(filterIdx);
@@ -546,7 +546,7 @@ static void alarmStoreKeyword(HsfDataAlarm* self, const char* text)
     while (end > p && (end[-1] == ' ' || end[-1] == '\t')) --end;
     len = (size_t)(end - p);
     if (len >= sizeof(self->m_kwText)) len = sizeof(self->m_kwText) - 1;
-    if (len > 0) memcpy(self->m_kwText, p, len);
+    if (len > 0) XMemcpy(self->m_kwText, p, len);
     self->m_kwText[len] = '\0';
 }
 
@@ -823,7 +823,7 @@ XWidget* HsfDataAlarm_create(XWidget* parent, HsfMenuNavFn navFn,
     self = (HsfDataAlarm*)XMemory_malloc(sizeof(HsfDataAlarm),
                                         XCLASS_DEFAULT_MEMORY_TYPE);
     if (!self) return NULL;
-    memset(self, 0, sizeof(*self));
+    XMemset(self, 0, sizeof(*self));
     XWidget_init(&self->m_base, parent, 0);
     Set_Class_Memory(self, XCLASS_DEFAULT_MEMORY_TYPE);
     Set_Class_IsHeap(self, true);

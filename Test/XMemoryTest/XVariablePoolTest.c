@@ -111,7 +111,7 @@ static bool XVariablePoolTest_alignment(void)
     bool result;
 
     XVARIABLEPOOL_TEST_SECTION("16 字节对齐和不同申请尺寸");
-    memset(&pool, 0, sizeof(pool));
+    XMemset(&pool, 0, sizeof(pool));
     result = XVariablePool_init(&pool, buffer, sizeof(buffer), 16);
     if (result) {
         for (i = 0; i < sizeof(requests) / sizeof(requests[0]); ++i) {
@@ -124,7 +124,7 @@ static bool XVariablePoolTest_alignment(void)
                 result = false;
                 break;
             }
-            memset(blocks[i], (int)(i + 1u), requests[i]);
+            XMemset(blocks[i], (int)(i + 1u), requests[i]);
         }
     }
     if (pool.initialized) {
@@ -150,7 +150,7 @@ static bool XVariablePoolTest_basic(void)
     bool result;
 
     XVARIABLEPOOL_TEST_SECTION("malloc、calloc、NULL 和基础释放");
-    memset(&pool, 0, sizeof(pool));
+    XMemset(&pool, 0, sizeof(pool));
     result = XVariablePool_init(&pool, buffer, sizeof(buffer), 0);
     first = result ? XVariablePool_malloc(&pool, 37) : NULL;
     second = result ? XVariablePool_calloc(&pool, 8, 23) : NULL;
@@ -194,7 +194,7 @@ static bool XVariablePoolTest_split(void)
     bool result;
 
     XVARIABLEPOOL_TEST_SECTION("空闲块切分和容量统计");
-    memset(&pool, 0, sizeof(pool));
+    XMemset(&pool, 0, sizeof(pool));
     result = XVariablePool_init(&pool, buffer, sizeof(buffer), 0);
     before = XVariablePool_freeSize(&pool);
     large = result ? XVariablePool_malloc(&pool, 1024) : NULL;
@@ -224,7 +224,7 @@ static bool XVariablePoolTest_coalesceCase(const char* title, int mode)
     size_t i;
     bool result;
 
-    memset(&pool, 0, sizeof(pool));
+    XMemset(&pool, 0, sizeof(pool));
     result = XVariablePool_init(&pool, buffer, sizeof(buffer), 0);
     if (result) {
         for (i = 0; i < 4u; ++i)
@@ -304,7 +304,7 @@ static bool XVariablePoolTest_fragmentation(void)
     bool result;
 
     XVARIABLEPOOL_TEST_SECTION("外部碎片和最大连续空间");
-    memset(&pool, 0, sizeof(pool));
+    XMemset(&pool, 0, sizeof(pool));
     result = XVariablePool_init(&pool, buffer, sizeof(buffer), 0);
     first = result ? XVariablePool_malloc(&pool, 1800) : NULL;
     middle = result ? XVariablePool_malloc(&pool, 1800) : NULL;
@@ -369,15 +369,15 @@ static bool XVariablePoolTest_realloc(void)
 
     XVARIABLEPOOL_TEST_SECTION("realloc 原地收缩、原地扩展、迁移和失败保持");
 
-    memset(&shrink_pool, 0, sizeof(shrink_pool));
-    memset(&grow_pool, 0, sizeof(grow_pool));
-    memset(&move_pool, 0, sizeof(move_pool));
-    memset(&fail_pool, 0, sizeof(fail_pool));
+    XMemset(&shrink_pool, 0, sizeof(shrink_pool));
+    XMemset(&grow_pool, 0, sizeof(grow_pool));
+    XMemset(&move_pool, 0, sizeof(move_pool));
+    XMemset(&fail_pool, 0, sizeof(fail_pool));
     XVariablePool_init(&shrink_pool, shrink_buffer, sizeof(shrink_buffer), 0);
     original = XVariablePool_malloc(&shrink_pool, 512);
     memory = (unsigned char*)original;
     if (memory) {
-        memset(memory, 0xA5, 512);
+        XMemset(memory, 0xA5, 512);
         resized = XVariablePool_realloc(&shrink_pool, original, 64);
         shrink_result = resized == original &&
                         XVariablePoolTest_checkPattern((unsigned char*)resized, 64, 0xA5) &&
@@ -395,7 +395,7 @@ static bool XVariablePoolTest_realloc(void)
     blocker = XVariablePool_malloc(&grow_pool, 1000);
     memory = (unsigned char*)original;
     if (memory && blocker) {
-        memset(memory, 0xB6, 1000);
+        XMemset(memory, 0xB6, 1000);
         XVariablePool_free(&grow_pool, blocker);
         resized = XVariablePool_realloc(&grow_pool, original, 2500);
         grow_result = resized == original &&
@@ -415,7 +415,7 @@ static bool XVariablePoolTest_realloc(void)
     blocker = XVariablePool_malloc(&move_pool, 1000);
     memory = (unsigned char*)original;
     if (memory && blocker) {
-        memset(memory, 0xC7, 1000);
+        XMemset(memory, 0xC7, 1000);
         resized = XVariablePool_realloc(&move_pool, original, 2500);
         move_result = resized && resized != original &&
                       XVariablePoolTest_checkPattern((unsigned char*)resized, 1000, 0xC7) &&
@@ -433,7 +433,7 @@ static bool XVariablePoolTest_realloc(void)
     original = XVariablePool_malloc(&fail_pool, 256);
     memory = (unsigned char*)original;
     if (memory) {
-        memset(memory, 0xD8, 256);
+        XMemset(memory, 0xD8, 256);
         resized = XVariablePool_realloc(&fail_pool, original, SIZE_MAX);
         fail_result = resized == NULL &&
                       XVariablePoolTest_checkPattern(memory, 256, 0xD8) &&
@@ -460,7 +460,7 @@ static bool XVariablePoolTest_invalidFree(void)
     bool result;
 
     XVARIABLEPOOL_TEST_SECTION("重复释放、非法指针和已释放块识别");
-    memset(&pool, 0, sizeof(pool));
+    XMemset(&pool, 0, sizeof(pool));
     result = XVariablePool_init(&pool, buffer, sizeof(buffer), 0);
     memory = result ? XVariablePool_malloc(&pool, 256) : NULL;
     result = result && memory && XVariablePool_is_from_pool(&pool, memory);
@@ -506,7 +506,7 @@ static bool XVariablePoolTest_lockCallback(void)
     bool result;
 
     XVARIABLEPOOL_TEST_SECTION("锁回调成对调用");
-    memset(&pool, 0, sizeof(pool));
+    XMemset(&pool, 0, sizeof(pool));
     result = XVariablePool_init_ex(&pool, buffer, sizeof(buffer), 0,
                                    XVariablePoolTest_lock,
                                    XVariablePoolTest_unlock, &state);
@@ -549,7 +549,7 @@ static bool XVariablePoolTest_dynamic(void)
     external_result = external_result && XVariablePool_check(external_pool);
     XVariablePool_delete(external_pool);
 
-    memset(&stack_pool, 0, sizeof(stack_pool));
+    XMemset(&stack_pool, 0, sizeof(stack_pool));
     stack_result = XVariablePool_init(&stack_pool, backing, sizeof(backing), 0);
     memory = stack_result ? XVariablePool_malloc(&stack_pool, 512) : NULL;
     stack_result = stack_result && memory && XVariablePool_check(&stack_pool);
@@ -589,7 +589,7 @@ static bool XVariablePoolTest_stress(void)
     bool result;
 
     XVARIABLEPOOL_TEST_SECTION("随机申请释放和长时间碎片压力");
-    memset(&pool, 0, sizeof(pool));
+    XMemset(&pool, 0, sizeof(pool));
     result = XVariablePool_init(&pool, buffer, sizeof(buffer), 0);
     for (round = 0; result && round < ROUND_COUNT; ++round) {
         size_t slot;
@@ -608,7 +608,7 @@ static bool XVariablePoolTest_stress(void)
             slots[slot] = XVariablePool_malloc(&pool, requested[slot]);
             if (slots[slot]) {
                 unsigned char pattern = (unsigned char)(requested[slot] & 0xFFu);
-                memset(slots[slot], pattern, requested[slot]);
+                XMemset(slots[slot], pattern, requested[slot]);
                 result = XVariablePool_getMaxUserSize(&pool, slots[slot]) >= requested[slot];
                 allocated_count++;
             }
@@ -657,7 +657,7 @@ static bool XVariablePoolTest_performance(void)
     bool result;
 
     XVARIABLEPOOL_TEST_SECTION("TLSF分配释放性能统计");
-    memset(&pool, 0, sizeof(pool));
+    XMemset(&pool, 0, sizeof(pool));
     result = XVariablePool_init(&pool, buffer, sizeof(buffer), 0);
     start = XDateTime_currentMSecsSinceEpoch();
     for (i = 0; result && i < OPERATION_COUNT; ++i) {

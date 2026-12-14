@@ -11,7 +11,7 @@
 void XCanBusDeviceInfo_init(XCanBusDeviceInfo* info)
 {
     if (!info) return;
-    memset(info, 0, sizeof(XCanBusDeviceInfo));
+    XMemset(info, 0, sizeof(XCanBusDeviceInfo));
     info->m_channel = 0;
     info->m_hasFlexibleDataRate = false;
     info->m_isVirtual = false;

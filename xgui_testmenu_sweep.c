@@ -18,14 +18,22 @@
  *                 XMemory realloc isMalloc fail-closed 回归锁的无人值守
  *                 入口因此没有判失败能力；37 个测试族源文件以同一标记
  *                 上报自身断言失败，ASCII 串 strstr 无编码歧义）。
- *             退出码：0=全量跑完且无动作输出 [FAIL]；1=有动作输出含
- *             [FAIL]（FAIL-OUT）；2=启动失败；探针自身崩溃则无退出码。
+ *               - [2026-12-13 判据再补强] 历史遗留测试族仍用中文「[失败]」
+ *                 上报断言失败（约 30 个文件/417 处）⇒ 该标记同样计入
+ *                 FAIL-OUT（两种带方括号的完整前缀，先命中先报），否则
+ *                 这些真实失败在扫批里被静默计 OK（实测连中三项）。
+ *             退出码：0=全量跑完且无动作输出失败标记；1=有动作输出含
+ *             [FAIL]/[失败]（FAIL-OUT）；2=启动失败；探针自身崩溃则无退出码。
  *             本文件刻意不复用 GUI 页状态：GUI 页只管展示，覆盖交给本探针。
  * @author     XinYueC 团队
  ******************************************************************************/
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <stdint.h>   /* SIZE_MAX（失败标记扫描的「最早命中」哨兵） */
+#if !defined(_WIN32)
+#include <fcntl.h>   /* fcntl(F_GETFD)：动作后 fd0 存活检查（见 sweep_runAction） */
+#endif
 #include "CXinYueConfig.h"
 #include "XCoreApplication.h"
 #include "XGuiApplication.h"
@@ -76,7 +84,7 @@ static LONG WINAPI sweep_veh(EXCEPTION_POINTERS* ep)
             strcpy(modName, "?");
         else {
             char* slash = strrchr(modName, '/');
-            if (slash) memmove(modName, slash + 1, strlen(slash + 1) + 1);
+            if (slash) XMemmove(modName, slash + 1, strlen(slash + 1) + 1);
         }
         { MODULEINFO mi;
           if (GetModuleInformation(GetCurrentProcess(), mod, &mi, (DWORD)sizeof(mi)))
@@ -139,25 +147,41 @@ static int64_t sweep_capture(void* userData, const char* data, int64_t length)
     if (g_curLen < SWEEP_KEEP_CAP) {
         size_t room = SWEEP_KEEP_CAP - g_curLen;
         size_t take = ((size_t)length < room) ? (size_t)length : room;
-        memcpy(g_curBuf + g_curLen, data, take);
+        XMemcpy(g_curBuf + g_curLen, data, take);
         g_curLen += take;
     }
     if (g_outFile) fwrite(data, 1, (size_t)length, g_outFile);
     return length;
 }
 
-/** @brief 在留档缓冲中找首个「[FAIL]」标记，命中返回标记所在行首指针。 */
+/** @brief 在留档缓冲中找最早出现的失败标记，命中返回该标记指针（行首回溯）。
+ *  @details [2026-12-13 判据补强] 仓库里仍有大量测试族用中文「[失败]」上报
+ *  自身断言失败（417 处/约 30 个文件，历史遗留）；旧判据只认 ASCII `[FAIL]`
+ *  ⇒ 这些真实失败被扫批静默计 OK（实测 XAction 属性计数、时间轮回收、
+ *  XFileDescriptor 填表三项连中）。这里两种标记都认（均为**带方括号的
+ *  完整前缀**，不会命中「失败：0」之类计数行），先命中先返回。 */
 static const char* sweep_findFailLine(void)
 {
-    static const char kMarker[] = "[FAIL]";
-    const size_t kMarkLen = sizeof(kMarker) - 1;
-    size_t i;
-    if (g_curLen < kMarkLen) return NULL;
-    for (i = 0; i + kMarkLen <= g_curLen; ++i) {
-        if (memcmp(g_curBuf + i, kMarker, kMarkLen) == 0)
-            return g_curBuf + i;
+    static const char* const kMarkers[] = { "[FAIL]", "[失败]" };
+    static const size_t kMarkerLens[] = { 6, 8 };   /* UTF-8 字节长 */
+    size_t bestPos = SIZE_MAX;
+    size_t m;
+    for (m = 0; m < sizeof(kMarkers) / sizeof(kMarkers[0]); ++m) {
+        const char* marker = kMarkers[m];
+        size_t markLen = kMarkerLens[m];
+        size_t i;
+        if (g_curLen < markLen) continue;
+        for (i = 0; i + markLen <= g_curLen; ++i) {
+            if (XMemcmp(g_curBuf + i, marker, markLen) == 0) {
+                if (i < bestPos) bestPos = i;
+                break;
+            }
+        }
     }
-    return NULL;
+    if (bestPos == SIZE_MAX) return NULL;
+    /* 回溯到该标记所在行的行首，便于摘「首行」。 */
+    while (bestPos > 0 && g_curBuf[bestPos - 1] != '\n') --bestPos;
+    return g_curBuf + bestPos;
 }
 
 /** @brief 追加一段面包屑（子菜单下行时调用）。 */
@@ -241,7 +265,7 @@ static void sweep_runAction(XAction* action)
     }
     if (g_onlyFilter && !strstr(g_curPath, g_onlyFilter) && !(name && strstr(name, g_onlyFilter)))
         return; /* --only filter */
-    memset(&scope, 0, sizeof(scope));
+    XMemset(&scope, 0, sizeof(scope));
     ++g_runCount;
     /* 打点直写 stderr：不经重定向，崩溃时这是最后一条可读线索。 */
     fprintf(stderr, "[SWEEP %d] RUN %s :: %s\n", g_runCount, g_curPath, name);
@@ -259,6 +283,20 @@ static void sweep_runAction(XAction* action)
     XPrintf_outputPush(&scope, sweep_capture, NULL);
     XAction_trigger(action);
     XPrintf_outputPop(&scope);
+    /* [2026-12-13 扫批 stdin 守卫] 有的动作会把 fd 0 关掉（探测实证：全量
+     * 扫批跑到第 287 项 UDP客户端时 fd0 已被前序动作关闭 ⇒ 输出改道
+     * relay 的 pipe() 把**空闲的 fd0** 当成管道读端 ⇒ 交互式动作的
+     * scanf/fgets 读自己的 stdout 管道，抽水线程与主线程双读同一管 ⇒
+     * 永久停在 anon_pipe_read，扫批永远跑不完）。动作跑完后若 fd0 已关闭，
+     * 直接重开 /dev/null（既留证又自愈，后续交互动作不再被 relay 抢 fd0）。 */
+#if !defined(_WIN32)
+    if (fcntl(0, F_GETFD) < 0) {
+        fprintf(stderr, "[SWEEP] fd0 closed by %s :: %s（重开 /dev/null）\n",
+                g_curPath, name);
+        fflush(stderr);
+        freopen("/dev/null", "r", stdin);
+    }
+#endif
     g_bytesTotal += (long long)g_curBytes;
     failLine = sweep_findFailLine();
     if (g_curBytes == 0) {
@@ -274,7 +312,7 @@ static void sweep_runAction(XAction* action)
         size_t n = (size_t)((eol != NULL ? eol : bufEnd) - failLine);
         ++g_failOut;
         if (n >= sizeof(snap)) n = sizeof(snap) - 1;
-        memcpy(snap, failLine, n);
+        XMemcpy(snap, failLine, n);
         snap[n] = '\0';
         fprintf(stderr, "[SWEEP %d] FAIL-OUT(%zu bytes) %s :: %s\n"
                         "[SWEEP %d] FAIL-OUT 首行: %s\n",
@@ -350,6 +388,17 @@ int main(int argc, char** argv)
             g_maxDepth = atoi(argv[++i]);
     }
     sweep_installVeh();
+    /* [2026-12-13 无人值守扫批根修] stdin 一律指到空设备：扫批是**无人值守**
+     * 全树遍历（人工交互走 GUI 测试菜单），而交互式动作（UDP客户端 的
+     * scanf/fgets）在管道/后台会话/TTY 下都会等待输入 ⇒ 整轮扫批永久挂在
+     * 该项（2026-12-12、12-13 两次全量扫批都停在 SWEEP 287 UDP客户端）。
+     * 空设备下任何 scanf/fgets 立即 EOF，交互动作自动走「直接回车」缺省
+     * 分支后退出，扫批才能跑穿整棵树。 */
+#if defined(_WIN32)
+    freopen("NUL", "r", stdin);
+#else
+    freopen("/dev/null", "r", stdin);
+#endif
     if (g_maxDepth <= 0) g_maxDepth = 12;
     if (logPath) {
         g_outFile = fopen(logPath, "wb");

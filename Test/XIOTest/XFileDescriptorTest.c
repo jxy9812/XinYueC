@@ -43,7 +43,7 @@ static void XFdTest_basic(void)
 
     /* fd1=0 是合法的（类似 Linux stdin） */
     if (fd1 < 0 || fd2 < 0 || fd3 < 0) {
-        XPrintf_3("❌ 分配失败！\n");
+        XPrintf_3("[FAIL] 分配失败！\n");
         return;
     }
 
@@ -66,7 +66,7 @@ static void XFdTest_basic(void)
     XFd_free(fd2);
     XFd_free(fd3);
 
-    XPrintf_3(ok ? "✅ 测试 1 通过\n" : "❌ 测试 1 失败\n");
+    XPrintf_3(ok ? "[PASS] 测试 1 通过\n" : "[FAIL] 测试 1 失败\n");
 }
 
 /* ============================================================================
@@ -79,26 +79,52 @@ static void XFdTest_fill(void)
 
     XFd_init();
 
+    /* [2026-12-13 测试隔离根修] 描述符表是**进程级共享**资源：应用自身可能
+     * 已占若干槽（实测扫批进程占 1 个）。旧用例断言「成功分配 == 128」且
+     * 释放时按句柄值 0..count-1 逐个 XFd_free ⇒ 既误报，又会**释放应用/前序
+     * 测试的槽位**（不是自己分配的）。现改为：记录本用例实际拿到的句柄、
+     * 以「填满后表内占用 == XFD_TABLE_SIZE」为判据、结束时只释放自己的句柄
+     * 并复核回到基线。 */
+    intptr_t allocated[XFD_TABLE_SIZE];
+    int inUseBefore = 0;
+    int inUseAfter;
     int count = 0;
-    for (int i = 0; i < XFD_TABLE_SIZE; i++) {
+    int i;
+
+    for (i = 1; i <= XFD_TABLE_SIZE; ++i) {
+        if (XFd_get((intptr_t)i) != NULL) ++inUseBefore;
+    }
+
+    for (i = 0; i < XFD_TABLE_SIZE; ++i) {
         intptr_t fd = XFd_alloc(XFD_TYPE_FILE, (void*)(intptr_t)i, NULL);
         if (fd < 0) {
             XPrintf("  第 %d 次分配失败（表满），符合预期\n", i);
             break;
         }
-        count++;
+        allocated[count++] = fd;
     }
 
-    XPrintf("成功分配 %d / %d 个 fd\n", count, XFD_TABLE_SIZE);
-
-    bool ok = (count == XFD_TABLE_SIZE);
-
-    /* 释放全部 */
-    for (int i = 0; i < count; i++) {
-        XFd_free(i);
+    inUseAfter = 0;
+    for (i = 1; i <= XFD_TABLE_SIZE; ++i) {
+        if (XFd_get((intptr_t)i) != NULL) ++inUseAfter;
     }
+    XPrintf("成功分配 %d 个 fd（基线占用 %d，填满后占用 %d / %d）\n",
+            count, inUseBefore, inUseAfter, XFD_TABLE_SIZE);
 
-    XPrintf_3(ok ? "✅ 测试 2 通过\n" : "❌ 测试 2 失败（填充数量不符）\n");
+    /* 判据：表确实被填满（不再有空闲槽），且本用例至少拿到一个。 */
+    bool ok = (count > 0) && (inUseAfter == XFD_TABLE_SIZE);
+
+    for (i = 0; i < count; ++i)
+        XFd_free(allocated[i]);
+
+    inUseAfter = 0;
+    for (i = 1; i <= XFD_TABLE_SIZE; ++i) {
+        if (XFd_get((intptr_t)i) != NULL) ++inUseAfter;
+    }
+    ok = ok && (inUseAfter == inUseBefore);
+
+    XPrintf_3(ok ? "[PASS] 测试 2 通过\n"
+                 : "[FAIL] 测试 2 失败（填充数量或基线占用不符）\n");
 }
 
 /* ============================================================================
@@ -132,7 +158,7 @@ static void XFdTest_recycle(void)
     XFd_free(c);
     XFd_free(d);
 
-    XPrintf_3(ok ? "✅ 测试 3 通过\n" : "❌ 测试 3 失败\n");
+    XPrintf_3(ok ? "[PASS] 测试 3 通过\n" : "[FAIL] 测试 3 失败\n");
 }
 
 /* ============================================================================
@@ -162,7 +188,7 @@ static void XFdTest_stress(void)
         XFd_free(f3);
     }
 
-    XPrintf_3(ok ? "✅ 测试 4 通过（1000 轮）\n" : "❌ 测试 4 失败\n");
+    XPrintf_3(ok ? "[PASS] 测试 4 通过（1000 轮）\n" : "[FAIL] 测试 4 失败\n");
 }
 
 /* ============================================================================
@@ -177,9 +203,10 @@ static void XFdTest_bounds(void)
 
     bool ok = true;
 
-    /* 无效 fd */
+    /* 无效 fd：句柄合法范围是 1..XFD_TABLE_SIZE（等于上界仍是**合法**槽位，
+     * 旧用例误把 XFD_TABLE_SIZE 当越界值）⇒ 越界用 XFD_TABLE_SIZE + 1。 */
     ok = ok && (XFd_get(-1) == NULL);
-    ok = ok && (XFd_get(XFD_TABLE_SIZE) == NULL);
+    ok = ok && (XFd_get((intptr_t)(XFD_TABLE_SIZE + 1)) == NULL);
     ok = ok && (XFd_type(-5) == XFD_TYPE_FREE);
     ok = ok && (XFd_handle(99999) == NULL);
 
@@ -189,7 +216,7 @@ static void XFdTest_bounds(void)
     XFd_free(fd); /* 第二次释放应安全 */
     ok = ok && (XFd_get(fd) == NULL);
 
-    XPrintf_3(ok ? "✅ 测试 5 通过\n" : "❌ 测试 5 失败\n");
+    XPrintf_3(ok ? "[PASS] 测试 5 通过\n" : "[FAIL] 测试 5 失败\n");
 }
 
 /* ============================================================================

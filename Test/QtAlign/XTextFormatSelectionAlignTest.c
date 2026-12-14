@@ -97,7 +97,7 @@ static XteFmtView xtef_fmtAt(XTextDocument* doc, int charIndex)
         if (u8) {
             size_t n = strlen(u8);
             if (n >= sizeof(v.family)) n = sizeof(v.family) - 1;
-            memcpy(v.family, u8, n);
+            XMemcpy(v.family, u8, n);
             v.family[n] = '\0';
         }
         XClassDelete((XClass*)f.fontFamily);
@@ -147,7 +147,7 @@ static char* xtef_plain(const XTextEdit* te)
     n = strlen(u8);
     out = (char*)XMalloc_System(n + 1);
     if (out) {
-        if (n) memcpy(out, u8, n);
+        if (n) XMemcpy(out, u8, n);
         out[n] = '\0';
     }
     XClassDelete((XClass*)s);

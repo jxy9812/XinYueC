@@ -171,8 +171,11 @@ void* XFixedPool_malloc(XFixedPool* pool);
  *
  * @param pool 指向内存池的指针。
  * @param block 要归还的内存块指针。
+ * @return bool 真正归还成功返回 true；指针为 NULL/不属于本池/越界/重复归还
+ *         一律 fail-closed 返回 false（不触碰空闲链/计数）。调用方据此记账
+ *         （XMultiPool 只在 true 时累加 free_user_size）。
  */
-void XFixedPool_free(XFixedPool* pool, void* block);
+bool XFixedPool_free(XFixedPool* pool, void* block);
 
 /**
  * @brief 检查一个指针是否由该内存池分配

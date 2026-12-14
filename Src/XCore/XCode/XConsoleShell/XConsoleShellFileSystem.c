@@ -30,7 +30,7 @@ static bool xfs_write(XConsoleShell* shell, const char* text)
 static XFd xfs_open_file(const XString* path, int mode, int* error)
 {
     XDeviceOpenOptions options;
-    memset(&options, 0, sizeof(options));
+    XMemset(&options, 0, sizeof(options));
     options.m_openMode = mode;
     options.m_target = path;
     return XDevice_open(XDeviceType_File, &options, error);
@@ -198,7 +198,7 @@ static bool xfs_ls_time(int64_t secs, char* output, size_t capacity)
     output[0] = '\0';
     if (secs <= 0) return false;
 
-    memset(&datetime, 0, sizeof(datetime));
+    XMemset(&datetime, 0, sizeof(datetime));
     if (!XDateTime_setSecsSinceEpoch(&datetime, secs)) return false;
     written = XSnprintf(output, capacity, "%04d-%02d-%02d %02d:%02d:%02d",
                        XDate_year(&datetime.m_date),
@@ -227,7 +227,7 @@ static bool xfs_ls_emit(XConsoleShell* shell, const XString* fullPath,
     lineCapacity = XStrlen(displayName) + 128u;
     line = (char*)XMalloc_System(lineCapacity);
     if (!line) return false;
-    memset(&stat, 0, sizeof(stat));
+    XMemset(&stat, 0, sizeof(stat));
     /* stat 失败（如 Windows 保留设备名 nul/PRN 等无法 stat 的条目）不应
      * 中断整条目录列举：退化为仅用目录枚举已知的条目属性输出名称，
      * 与 POSIX ls 的容错口径一致（单个条目异常不拖垮整次列举）。 */
@@ -280,7 +280,7 @@ static int xfs_ls_directory(XConsoleShell* shell, const XString* path,
     if (result == XConsoleResult_Ok) iterator = XDeviceDir_openPath(path, NULL);
     if (iterator == XFD_INVALID) result = XConsoleResult_Failed;
     if (result == XConsoleResult_Ok) {
-        memset(&entry, 0, sizeof(entry));
+        XMemset(&entry, 0, sizeof(entry));
         entry.name = name;
         while (XDeviceDir_readNext(iterator, &entry)) {
             const char* text = XString_toUtf8(name);
@@ -319,7 +319,7 @@ static int xfs_ls(XConsoleShell* shell, XConsoleShellSession* session,
     size_t i;
     bool endOptions = false;
     (void)userData;
-    memset(&options, 0, sizeof(options));
+    XMemset(&options, 0, sizeof(options));
     for (i = 0; i < (size_t)argc; ++i) {
         const char* argument = argv[i];
         size_t j;
@@ -365,7 +365,7 @@ static int xfs_ls(XConsoleShell* shell, XConsoleShellSession* session,
             if (path) XClassDelete(path);
             return XConsoleResult_Failed;
         }
-        memset(&entry, 0, sizeof(entry));
+        XMemset(&entry, 0, sizeof(entry));
         name = XString_toUtf8(path);
         if (stat.isDir && !options.directory) {
             int result = xfs_ls_directory(shell, path, &options, 0);
@@ -457,7 +457,7 @@ static int xfs_touch(XConsoleShell* shell, XConsoleShellSession* session,
                 XClassDelete(path);
                 continue;
             }
-            memset(&options, 0, sizeof(options));
+            XMemset(&options, 0, sizeof(options));
             options.m_openMode = XDeviceFile_WriteOnly |
                                  (noCreate ? 0 : XDeviceFile_Create);
             options.m_target = path;
@@ -737,7 +737,7 @@ static int xfs_df(XConsoleShell* shell, XConsoleShellSession* session,
         if (path) XClassDelete(path);
         return XConsoleResult_InvalidArgument;
     }
-    memset(&info, 0, sizeof(info));
+    XMemset(&info, 0, sizeof(info));
     if (!XDeviceFile_getStorageInfo(path, &info)) {
         XClassDelete(path);
         return XConsoleResult_Failed;
@@ -771,7 +771,7 @@ static bool xfs_du_size(const XString* path, int64_t* total)
     if (ok) iterator = XDeviceDir_openPath(path, NULL);
     if (ok && iterator == XFD_INVALID) ok = false;
     if (ok) {
-        memset(&entry, 0, sizeof(entry));
+        XMemset(&entry, 0, sizeof(entry));
         entry.name = name;
         while (XDeviceDir_readNext(iterator, &entry)) {
             if (entry.isSymLink) continue;
@@ -1092,7 +1092,7 @@ static int xfs_tail(XConsoleShell* shell, XConsoleShellSession* session,
                 if (buffer[j] == '\n') {
                     if (offsetCount < 128) offsets[offsetCount++] = position + 1;
                     else {
-                        memmove(offsets, offsets + 1,
+                        XMemmove(offsets, offsets + 1,
                                 sizeof(offsets) - sizeof(offsets[0]));
                         offsets[127] = position + 1;
                     }
@@ -1167,7 +1167,7 @@ static int xfs_cmp(XConsoleShell* shell, XConsoleShellSession* session,
         acount = XDeviceFile_read(a, leftBuffer, sizeof(leftBuffer));
         bcount = XDeviceFile_read(b, rightBuffer, sizeof(rightBuffer));
         if (acount != bcount || acount < 0 || (acount > 0 &&
-            memcmp(leftBuffer, rightBuffer, (size_t)acount) != 0)) equal = false;
+            XMemcmp(leftBuffer, rightBuffer, (size_t)acount) != 0)) equal = false;
     } while (equal && acount > 0);
     XDeviceFile_close(a);
     XDeviceFile_close(b);
@@ -1237,7 +1237,7 @@ static int xfs_find_walk(XConsoleShell* shell, const XString* path,
             return XConsoleResult_Ok;
         }
         if (result == XConsoleResult_Ok) {
-            memset(&entry, 0, sizeof(entry));
+            XMemset(&entry, 0, sizeof(entry));
             entry.name = name;
             while (XDeviceDir_readNext(iterator, &entry)) {
                 const char* item = XString_toUtf8(name);
@@ -1313,7 +1313,7 @@ static int xfs_find(XConsoleShell* shell, XConsoleShellSession* session,
                     XClassDelete(path);
                     return XConsoleResult_InvalidArgument;
                 }
-                memcpy(copy, text, len - 1);
+                XMemcpy(copy, text, len - 1);
                 copy[len - 1] = '\0';
                 text = copy;
             }
@@ -1345,7 +1345,7 @@ static int xfs_tree_walk(XConsoleShell* shell, const XString* path, size_t depth
         iterator = XDeviceDir_openPath(path, NULL);
         if (iterator == XFD_INVALID) result = XConsoleResult_Failed;
         if (result == XConsoleResult_Ok) {
-            memset(&entry, 0, sizeof(entry));
+            XMemset(&entry, 0, sizeof(entry));
             entry.name = name;
             while (XDeviceDir_readNext(iterator, &entry)) {
                 const char* item = XString_toUtf8(name);
@@ -1904,7 +1904,7 @@ static bool xfs_copy_recursive(const XString* source, const XString* target)
     if (ok) iterator = XDeviceDir_openPath(source, NULL);
     if (ok && iterator == XFD_INVALID) ok = false;
     if (ok) {
-        memset(&entry, 0, sizeof(entry));
+        XMemset(&entry, 0, sizeof(entry));
         entry.name = name;
         while (XDeviceDir_readNext(iterator, &entry)) {
             const char* item = XString_toUtf8(name);

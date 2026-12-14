@@ -115,7 +115,7 @@ static char* serialPortDup(const char* text)
     length = strlen(text);
     copy = (char*)XMalloc_System(length + 1);
     if (!copy) return NULL;
-    memcpy(copy, text, length + 1);
+    XMemcpy(copy, text, length + 1);
     return copy;
 }
 
@@ -201,7 +201,7 @@ static bool serialPortCollect(void* userData, const XDeviceSerialPortPortInfo* p
         state->m_capacity = capacity;
     }
     target = &state->m_ports[state->m_count];
-    memset(target, 0, sizeof(*target));
+    XMemset(target, 0, sizeof(*target));
     target->m_portName = serialPortDup(port->m_portName);
     if (!target->m_portName) return false;
     target->m_description = serialPortDup(port->m_description);
@@ -224,7 +224,7 @@ static bool serialPortRefreshPorts(XDeviceSerialPortContext* context)
     XSerialPortCollectState state;
     if (!context) return false;
     serialPortFreeList(&context->m_availablePorts);
-    memset(&state, 0, sizeof(state));
+    XMemset(&state, 0, sizeof(state));
     if (!XDeviceSerialPort_platformEnumeratePorts(serialPortCollect, &state)) {
         /* 枚举中断：释放已收集条目，缓存保持为空。 */
         if (state.m_ports) {
@@ -268,7 +268,7 @@ static bool validFlowControl(int value)
 void XDeviceSerialPortOpenOptions_init(XDeviceSerialPortOpenOptions* options)
 {
     if (!options) return;
-    memset(options, 0, sizeof(*options));
+    XMemset(options, 0, sizeof(*options));
     options->m_base.m_openMode = XIODevice_ReadWrite;
     options->m_base.m_flags = XDeviceOpenFlag_NonBlocking;
     options->m_baudRate = XSerialPort_Baud9600;
@@ -302,7 +302,7 @@ XVtable* XDeviceSerialPort_class_init(void)
 void XDeviceSerialPort_init(XDeviceSerialPort* self)
 {
     if (!self) return;
-    memset(((XDevice*)self) + 1, 0, sizeof(*self) - sizeof(XDevice));
+    XMemset(((XDevice*)self) + 1, 0, sizeof(*self) - sizeof(XDevice));
     XDevice_init(&self->m_base);
     XClassSetVtable(self, XDeviceSerialPort);
     self->m_base.m_type = XDeviceType_Serial;
@@ -596,7 +596,7 @@ static bool getPlatformInt64(XDeviceSerialPortContext* context, uint32_t propert
 {
     XVariant value;
     bool ok;
-    memset(&value, 0, sizeof(value));
+    XMemset(&value, 0, sizeof(value));
     XVariant_init(&value, NULL, 0, XVariantType_NULL);
     ok = XDeviceSerialPort_platformGetProperty(context->m_base.m_fd, property, &value);
     if (ok) *result = XVariant_toInt64(&value);
@@ -690,13 +690,13 @@ static bool VXDeviceSerialPort_control(XDevice* self, XDeviceContext* handle,
             if (out->m_size != sizeof(bool))
                 return serialSetError(context, XSerialPort_UnknownError,
                                       XDeviceError_InvalidArgument);
-            memset(&value, 0, sizeof(value));
+            XMemset(&value, 0, sizeof(value));
             XVariant_init(&value, NULL, 0, XVariantType_NULL);
             if (VXDeviceSerialPort_getProperty(self, handle,
                     XDeviceSerialPortProperty_BytesAvailable, &value))
                 ready = XVariant_toInt64(&value) > 0;
             XClassDeinit((XClass*)&value);
-            memcpy(out->data, &ready, sizeof(ready));
+            XMemcpy(out->data, &ready, sizeof(ready));
             XVarList_start(out);
         }
         return true;
@@ -754,7 +754,7 @@ XDeviceSerialPortPortList* XDeviceSerialPort_availablePorts(XFd fd)
     const XDeviceSerialPortPortList* borrowed;
     XDeviceSerialPortPortList* copy;
 
-    memset(&value, 0, sizeof(value));
+    XMemset(&value, 0, sizeof(value));
     XVariant_init(&value, NULL, 0, XVariantType_NULL);
     if (!XDevice_getProperty(fd, XDeviceSerialPortProperty_AvailablePorts, &value)) {
         XClassDeinit((XClass*)&value);
@@ -771,7 +771,7 @@ XDeviceSerialPortPortList* XDeviceSerialPort_availablePorts(XFd fd)
 
 void XDeviceSerialPortOpenOptions_init(XDeviceSerialPortOpenOptions* options)
 {
-    if (options) memset(options, 0, sizeof(*options));
+    if (options) XMemset(options, 0, sizeof(*options));
 }
 bool XDeviceSerialPort_register(void) { return false; }
 void XDeviceSerialPortPortList_delete(XDeviceSerialPortPortList* list) { (void)list; }

@@ -30,7 +30,7 @@ void XIODevice_init(XIODevice* io)
 	if (ISNULL(io, ""))
 		return;
 	//开始初始化
-	memset(((XObject*)io) + 1, 0, sizeof(XIODevice) - sizeof(XObject));
+	XMemset(((XObject*)io) + 1, 0, sizeof(XIODevice) - sizeof(XObject));
 	XObject_init(io);
 	XClassGetVtable(io) = XIODevice_class_init();
 	// 为 XIODevice 分配并初始化其私有数据
@@ -239,19 +239,26 @@ int XIODevice_writeChannelCount(const XIODevice* self) {
 
 int XIODevice_currentReadChannel(const XIODevice* self) {
 	if (!self) {
-		return -1; // 或 XIO_DEFAULT_CHANNEL_ID，但-1更能表示错误
+		return -1; /* 空对象哨兵（Qt 无 NULL 语义；-1 与「无通道」同形） */
 	}
+	/* 对齐 Qt 6.8 qiodevice.cpp:626-629：原样返回内部通道号（set(-1) 后即 -1），
+	 * 不因负值/越界回退缺省通道。 */
 	return self->m_currentReadChannel;
 }
 void XIODevice_setCurrentReadChannel(XIODevice* self, int channelIndex) {
-	if (!self || !self->m_d || channelIndex < 0) {
+	if (!self || !self->m_d) {
 		return ;
 	}
-	/* 对齐 Qt 6.8 qiodevice.cpp:641-655：读事务进行中拒绝切换通道。 */
+	/* 对齐 Qt 6.8 qiodevice.cpp:641-655：只拦「读事务进行中」，**不校验通道
+	 * 范围/符号**——Qt 的 `QIODevice::setCurrentReadChannel` 无条件调用
+	 * `d->setCurrentReadChannel(channel)`（qiodevice_p.h:134-139 直接把 int
+	 * 存进 currentReadChannel，负值/越界只让缓冲指针落到 null）。旧实现多了
+	 * 一道 `channelIndex < 0` 早退 ⇒ setCurrentReadChannel(-1) 被静默吞掉、
+	 * currentReadChannel() 仍返回 0，与 Qt 的 -1 可观察结果相反。 */
 	if (self->m_d->transactionStarted) {
 		return ;
 	}
-	self->m_currentReadChannel = (uint8_t)channelIndex;
+	self->m_currentReadChannel = (int8_t)channelIndex;
 	return ;
 }
 
@@ -263,10 +270,18 @@ int XIODevice_currentWriteChannel(const XIODevice* self) {
 }
 
 void XIODevice_setCurrentWriteChannel(XIODevice* self, int channelIndex) {
-	if (!self || !self->m_d || channelIndex < 0) {
+	if (!self || !self->m_d) {
 		return ;
 	}
-	self->m_currentWriteChannel = (uint8_t)channelIndex;
+	/* 对齐 Qt 6.8 qiodevice.cpp:705-715：`QIODevice::setCurrentWriteChannel`
+	 * **不拦事务、不校验范围/符号**，直接 `d->setCurrentWriteChannel(channel)`；
+	 * qiodevice_p.h:139-143 的私有 setter 把 int 原样存进 `currentWriteChannel`
+	 * （负值/越界只让写缓冲指针落到 null）。注意 transactionStarted 闸只在读通道
+	 * 入口（qiodevice.cpp:641-655），写通道没有，此处不得照搬。旧实现多一道
+	 * `channelIndex < 0` 早退 ⇒ setCurrentWriteChannel(-1) 被静默吞掉、
+	 * currentWriteChannel() 仍返回 0，与 Qt 的 -1 可观察结果相反。
+	 * 字段已改 int8_t 同址（同 F2 读通道），-1 按补码原样回读。 */
+	self->m_currentWriteChannel = (int8_t)channelIndex;
 	return ;
 }
 
@@ -508,7 +523,7 @@ static bool xioByteArrayAppend(XByteArray* buff, const char* data, int64_t n)
 	 * `(char*)XContainerDataAddr(x) + off` 会让 `+ off` 落到 NULL 分支上、偏移被
 	 * 静默丢弃（2026-11-10 实测）。必须先落成局部指针再加偏移。 */
 	base = (char*)XContainerDataAddr(buff);
-	memcpy(base + old, data, (size_t)n);
+	XMemcpy(base + old, data, (size_t)n);
 	return true;
 }
 

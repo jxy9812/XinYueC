@@ -28,6 +28,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include "XMemory.h"
 
 #if defined(_MSC_VER)
 #define setenv(name, value, overwrite) _putenv_s((name), (value))
@@ -579,7 +580,7 @@ static int xpartyDiff(const char* pathA, const char* pathB)
         fclose(fb);
         return 2;
     }
-    memset(stats, 0, sizeof(stats));
+    XMemset(stats, 0, sizeof(stats));
 
     printf("parity: comparing A=%s  B=%s  (%ux%u, %u scenes)\n",
            pathA, pathB, (unsigned)ha.m_width, (unsigned)ha.m_height,
@@ -590,13 +591,13 @@ static int xpartyDiff(const char* pathA, const char* pathB)
     {
         /* 行缓冲按 dump 头宽动态分配：页面级 A/B（静态层门禁）宽度远超
            固定的 96px parity 场景；固定数组会越界写栈。 */
-        uint32_t* rowA = (uint32_t*)malloc((size_t)ha.m_width * 4u);
-        uint32_t* rowB = (uint32_t*)malloc((size_t)ha.m_width * 4u);
+        uint32_t* rowA = (uint32_t*)XMalloc_System((size_t)ha.m_width * 4u);
+        uint32_t* rowB = (uint32_t*)XMalloc_System((size_t)ha.m_width * 4u);
         if (!rowA || !rowB)
         {
             fprintf(stderr, "parity: row buffer allocation failed\n");
-            free(rowA);
-            free(rowB);
+            XFree_System(rowA);
+            XFree_System(rowB);
             fclose(fa);
             fclose(fb);
             return 2;
@@ -615,8 +616,8 @@ static int xpartyDiff(const char* pathA, const char* pathB)
             {
                 fprintf(stderr, "parity: truncated pixel data at scene %d\n",
                         scene);
-                free(rowA);
-                free(rowB);
+                XFree_System(rowA);
+                XFree_System(rowB);
                 fclose(fa);
                 fclose(fb);
                 return 2;
@@ -654,8 +655,8 @@ static int xpartyDiff(const char* pathA, const char* pathB)
                stats[scene].m_hardDiff, stats[scene].m_maxChannelDelta,
                stats[scene].m_pixels);
     }
-    free(rowA);
-    free(rowB);
+    XFree_System(rowA);
+    XFree_System(rowB);
     }
     fclose(fa);
     fclose(fb);
@@ -1021,12 +1022,12 @@ static int xpartyDiffPerc(const char* pathA, const char* pathB)
         fclose(fb);
         return 2;
     }
-    rowA = (uint32_t*)malloc((size_t)ha.m_width * 4u);
-    rowB = (uint32_t*)malloc((size_t)ha.m_width * 4u);
+    rowA = (uint32_t*)XMalloc_System((size_t)ha.m_width * 4u);
+    rowB = (uint32_t*)XMalloc_System((size_t)ha.m_width * 4u);
     if (!rowA || !rowB)
     {
-        free(rowA);
-        free(rowB);
+        XFree_System(rowA);
+        XFree_System(rowB);
         fclose(fa);
         fclose(fb);
         return 2;
@@ -1037,8 +1038,8 @@ static int xpartyDiffPerc(const char* pathA, const char* pathB)
             fread(rowB, 4, ha.m_width, fb) != ha.m_width)
         {
             fprintf(stderr, "aa-lines: truncated pixel data\n");
-            free(rowA);
-            free(rowB);
+            XFree_System(rowA);
+            XFree_System(rowB);
             fclose(fa);
             fclose(fb);
             return 2;
@@ -1066,8 +1067,8 @@ static int xpartyDiffPerc(const char* pathA, const char* pathB)
             if (delta > limit) ++over;
         }
     }
-    free(rowA);
-    free(rowB);
+    XFree_System(rowA);
+    XFree_System(rowB);
     fclose(fa);
     fclose(fb);
     {

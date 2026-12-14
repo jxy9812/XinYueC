@@ -651,6 +651,47 @@ XCLASS_DEFINE_ENUM(XAbstractItemView, Edit),
  *           追加在尾部，既有槽位序不变。 */
 XCLASS_DEFINE_ENUM(XAbstractItemView, StartDrag),
 #endif /* XWINDOWEVENT_ON */
+/** @brief 数据变更虚槽（对标 QAbstractItemView::dataChanged public slot/
+ *         virtual，qabstractitemview.h:217：`void dataChanged(topLeft,
+ *         bottomRight, roles)`；Qt 缺省实现 qabstractitemview.cpp:
+ *         3409-3456）。
+ *  @details 〔2026-12-08 B8② 提槽（台账 §六「仍缺视图 3 条」收口之一）〕
+ *           此前 dataChanged 只有文件内 static 信号槽
+ *           `xaiv_dataChangedSlot` 直连模型、**roles 载荷被显式丢弃**
+ *           （(void)roles）⇒ 派生视图/表头宿主无法按角色分发（Qt 侧
+ *           QHeaderView::dataChanged 的段尺寸闸 qheaderview.cpp:3089-3119
+ *           正是 roles 的真实消费方）。
+ *           槽签名（QModelIndex 以 (row,col) 平面承载、roles 为角色位
+ *           掩码——bit i = XItemDataRole i，与 Qt::ItemDataRole 同值；
+ *           0 = 未指明 = 全部角色，同模型信号发射侧口径
+ *           XQt68_API对齐矩阵 signal dataChanged 行）：
+ *           `void (*)(XAbstractItemView*, int topRow, int topCol,
+ *           int bottomRow, int bottomCol, int roles)`。
+ *           缺省实现 = 原 static 槽体（窄化失效 + 区间编辑器刷新）外加
+ *           roles 差异化闸（见 VXAbstractItemView_dataChanged 注）。
+ *           模型 dataChanged 信号连接保留 static 解码薄壳，解码后经
+ *           `XAbstractItemView_dataChanged_base` 按虚槽分派（A1 提槽
+ *           同款：薄壳只解 XVarList 载荷）。
+ *           追加在尾部，既有槽位序不变。 */
+XCLASS_DEFINE_ENUM(XAbstractItemView, DataChanged),
+/** @brief 行删除前置虚槽（对标 QAbstractItemView::rowsAboutToBeRemoved
+ *         public slot/virtual，qabstractitemview.h:220；Qt 缺省实现
+ *         qabstractitemview.cpp:3480-3565，信号直连本虚槽
+ *         qabstractitemview.cpp:738-739）。
+ *  @details 〔2026-12-08 B8③ 提槽（台账 §六「仍缺视图 3 条」收口之一）〕
+ *           此前本库**未连接** rowsAboutToBeRemoved 信号：行删除期间
+ *           当前项不迁移，删后越界只能靠 xaiv_modelRefreshSlot（rowsRemoved
+ *           连接）夹到最后一行——多选模式下与 Qt 的「持久索引随删失效」
+ *           口径一致，但单选模式下 Qt 会在删前把当前项迁到合法行
+ *           （:3488-3537），本库缺失。
+ *           槽签名（闭区间 first..last，与模型信号载荷同形）：
+ *           `void (*)(XAbstractItemView*, int first, int last)`。
+ *           缺省实现 = Qt 语义的单选迁移 + 删除块上的会话编辑器收回
+ *           （:3540-3564 对位）。模型信号连接新增 static 解码薄壳
+ *           `xaiv_rowsAboutToBeRemovedSlot`（解码后经
+ *           `XAbstractItemView_rowsAboutToBeRemoved_base` 分派）。
+ *           追加在尾部，既有槽位序不变。 */
+XCLASS_DEFINE_ENUM(XAbstractItemView, RowsAboutToBeRemoved),
 XCLASS_DEFINE_END(XAbstractItemView)
 
 /**
@@ -788,6 +829,14 @@ typedef struct XAbstractItemView
                                             传入）⇒ 视图只换指针，绝不释放；
                                             换挂时旧模型一律不删（Qt
                                             qabstractitemview.cpp:806-812）。 */
+    /* ---- [2026-12-11 VIEW 对齐] 信号判据 / 输入法 / 视口待发位 ----
+     * 铁律：新增字段一律追加在结构体末尾；本类 init 首行 XMemset 全清，
+     * 仍逐项显式点名初始化（规避位置初始化器串位）。 */
+    int      m_pressedRow;             /**< 最近一次 mousePress 命中行（对标 Qt d->pressedIndex 的行；无效 -1）。 */
+    int      m_pressedCol;             /**< 同上列。 */
+    uint8_t  m_releaseFromDoubleClick : 1; /**< 双击已置位 ⇒ 其尾随 release 不发 clicked（Qt d->releaseFromDoubleClick，qabstractitemview.cpp:2003-2004）。 */
+    uint8_t  m_viewportEnteredNeeded : 1;  /**< Enter 视口置位 ⇒ 首次 move 发 viewportEntered（Qt d->viewportEnteredNeeded，qabstractitemview.cpp:1747）。 */
+    uint8_t  m_waitForIMCommit : 1;        /**< 输入法预编辑等待提交（Qt d->waitForIMCommit，qabstractitemview.cpp:897）；X 无 IM preedit 通道 ⇒ 运行期恒 false，等价注入口见 XAbstractItemView_setWaitForIMCommit。 */
 } XAbstractItemView;
 
 /**
@@ -1216,6 +1265,88 @@ void XAbstractItemView_updateEditorData_base(XAbstractItemView* self);
  * @return 无返回值。
  */
 void XAbstractItemView_updateGeometries_base(XAbstractItemView* self);
+/**
+ * @brief 数据变更收口（对标 QAbstractItemView::dataChanged public slot/
+ *        virtual，qabstractitemview.h:217；Qt 缺省 qabstractitemview.cpp:
+ *        3409-3456）。
+ *
+ *        按虚槽 `EXAbstractItemView_DataChanged` 分派；覆写回落用
+ *        `XClass_Parent(XAbstractItemView, EXAbstractItemView_DataChanged,
+ *        void (*)(XAbstractItemView*, int, int, int, int, int))`。
+ *
+ *        缺省语义（B8② roles 差异化闸，台账 §六「roles 载荷分发」收口）：
+ *        - roles == 0（未指明 = 全部角色）⇒ 全量既有语义（区间失效 +
+ *          区间编辑器刷新），与历史行为逐位一致；
+ *        - roles 命中任一「可视角色」（Display(0)/Decoration(1)/Edit(2)/
+ *          Font(6)/TextAlignment(7)/Background(8)/Foreground(9)/
+ *          CheckState(10)/SizeHint(13)/UserRole 及以上/未知位——未知位
+ *          保守视为可视）⇒ 同全量既有语义；
+ *        - roles 仅含「不可视角色」（ToolTip(3)/StatusTip(4)/WhatsThis(5)）
+ *          ⇒ 整槽跳过：不失效区间、不刷编辑器（无可见变化可绘；ToolTip
+ *          走 viewportEvent 咨询通道实时取数，不经 dataChanged）。
+ *
+ * @param self 目标视图指针。
+ * @param topRow 左上行。 @param topCol 左上列。
+ * @param bottomRow 右下行。 @param bottomCol 右下列。
+ * @param roles 角色位掩码（bit i = XItemDataRole i；0=未指明）。
+ * @return 无返回值。
+ *
+ * @note 调用来源 = 模型 dataChanged 信号（static 解码薄壳
+ *       `xaiv_dataChangedSlot` → 本入口）+ 派生/测试可直调本入口。
+ *       **有界差异（登记）**：Qt 基类本槽对 roles 是 `Q_UNUSED`
+ *       （qabstractitemview.cpp:3412）——roles 的 Qt 真实消费方是
+ *       QHeaderView::dataChanged 的段尺寸闸（qheaderview.cpp:3089-3119）；
+ *       本库把该闸落在基类槽内（可视/不可视二分），表头侧的
+ *       ResizeToContents 段尺寸联动待 XHeaderView/XTableView 批接入
+ *       （本批文件域不含那两个文件，通道已由本虚槽就位）。
+ */
+void XAbstractItemView_dataChanged_base(XAbstractItemView* self, int topRow,
+                                        int topCol, int bottomRow,
+                                        int bottomCol, int roles);
+/**
+ * @brief 行删除前置收口（对标 QAbstractItemView::rowsAboutToBeRemoved
+ *        public slot/virtual，qabstractitemview.h:220；Qt 缺省
+ *        qabstractitemview.cpp:3480-3565，信号直连本虚槽 :738-739）。
+ *
+ *        按虚槽 `EXAbstractItemView_RowsAboutToBeRemoved` 分派；覆写回落用
+ *        `XClass_Parent(XAbstractItemView,
+ *        EXAbstractItemView_RowsAboutToBeRemoved,
+ *        void (*)(XAbstractItemView*, int, int))`。
+ *
+ *        缺省语义（B8③，Qt :3488-3565 对位；载荷为**删前**闭区间
+ *        first..last，此刻行数尚未收缩）：
+ *        - SingleSelection 且当前项落在删除块内 ⇒ 删前迁移当前项：
+ *          删后无剩余行 ⇒ 当前项清空 + 清选区；否则自 last+1 向后找
+ *          首个「可见 + 启用」行（同列不变，:3506-3518），找不到再自
+ *          first-1 向前找（:3521-3533），仍无 ⇒ 清空（:3536
+ *          setCurrentIndex(无效)）。迁移走公开入口
+ *          `XAbstractItemView_setCurrentIndex(next)`（Qt :3536 →
+ *          :1098-1106）：**同步选择模型当前索引 + 按 selectionCommand
+ *          清旧选/选中目标 + 发射 currentChanged**（锚点/表头高亮/编辑器
+ *          提交链路全部生效）。**平铺坐标映射**：本库 m_currentRow 是
+ *          平面 int（Qt 的 current 是持久索引、删后由模型机制自动平移）
+ *          ⇒ 探测用删前坐标，镜像与选择模型落删后坐标（块后 −块长）；
+ *        - 其余选择模式由**选择模型自己迁移**（Qt
+ *          qitemselectionmodel.cpp:649-664：start-1 优先 → end+1 → 无效）
+ *          并裁剪/平移选区（:666-707）；视图不按 Single 口径迁移
+ *          （Qt :3488 闸），只把另存的平面镜像同步到删后坐标；
+ *        - 选择锚点随删除平移/失效（Qt currentSelectionStartIndex 是
+ *          持久索引）：块后 −块长、块内清 -1；
+ *        - 会话编辑器落在删除块内 ⇒ RevertModelCache 收回
+ *          （Qt :3540-3564 删除块编辑器随块收回的对位）。
+ *
+ * @param self 目标视图指针。
+ * @param first 首个被删行（删前编号）。
+ * @param last 末个被删行（删前编号，闭区间）。
+ * @return 无返回值。
+ *
+ * @note 调用来源 = 模型 rowsAboutToBeRemoved 信号（static 解码薄壳
+ *       `xaiv_rowsAboutToBeRemovedSlot` → 本入口）。**登记差异**：
+ *       Qt 首句 `setState(CollapsingState)`（:3484）不落——本库视图状态机
+ *       （m_state 2 位）无 Collapsing 值，结构删除与信号消费同帧同步完成。
+ */
+void XAbstractItemView_rowsAboutToBeRemoved_base(XAbstractItemView* self,
+                                                 int first, int last);
 
 /* ==================== 委托（对标 QAbstractItemView） ==================== */
 
@@ -1627,11 +1758,14 @@ void* XAbstractItemView_indexWidget(const XAbstractItemView* self,
  *        自身条目文本口径改写搜索）。缺省槽实现
  *        `VXAbstractItemView_keyboardSearch` = 基类口径（下述语义）。
  *
- *        语义：2000ms 内连续调用时将 text 追加为累积前缀（超时则重置为
- *        text）；随后从当前行的下一行起（环形回绕）在当前列逐行取模型
- *        文本做前缀匹配（XStrstr 命中起始位置即前缀匹配）；命中行执行
- *        setCurrentIndex（含选区联动）并 scrollTo 滚动至可见。累积前缀
- *        无命中时回退为仅本次 text 重新搜索（同 Qt 行为）。
+ *        语义对标 Qt 6.8 `QAbstractItemView::keyboardSearch`
+ *        （qabstractitemview.cpp:3074-3135）：400ms 内连续调用把 text 追加
+ *        为累积前缀（首次/超时/空串重置为 text）；起点为**当前索引自身**
+ *        （Qt start=currentIndex()），新搜索或同键重复时跳过起点一行
+ *        （skipRow）；在当前列环形逐行取模型文本做前缀匹配（XStrstr 命中
+ *        起始位置即前缀匹配），命中且 ItemIsEnabled 才 setCurrentIndex
+ *        （含选区联动）+ scrollTo；**无命中不回退重搜**（Qt 原文无此回退）。
+ *        空串按 Qt 处理：重置前缀并可移动到下一个匹配项（空前缀匹配一切）。
  *
  *        派生视图覆写时应先 `XClass_Parent(XAbstractItemView,
  *        EXAbstractItemView_KeyboardSearch,
@@ -1640,16 +1774,30 @@ void* XAbstractItemView_indexWidget(const XAbstractItemView* self,
  *        树节点文本）。
  *
  * @param self 目标视图指针。
- * @param text 本次键入的文本；NULL 或空串仅重置累积前缀。
- * @return 命中并移动当前索引返回 true；无模型或未命中返回 false。
+ * @param text 本次键入的文本；NULL 等同空串。
+ * @return 命中并移动当前索引返回 true；空串（Qt 的"可移动"重置拍）、
+ *         无模型或未命中返回 false（bool 返回为本库形状差异，空串不作为
+ *         前缀命中计入）。
  *
  * @note 简化：累积前缀为本视图实例状态（m_searchPrefix，对标 Qt 的
  *       视图私有前缀成员），容量 XABSTRACTITEMVIEW_SEARCH_CAPACITY
- *       字节，超出容量的追加字符被丢弃；interval 固定 2000ms
- *       （Qt 可经 keyboardInputInterval 配置，本库暂不承载）。
+ *       字节，超出容量的追加字符被丢弃；interval 固定 400ms
+ *       （Qt QApplication::keyboardInputInterval() 缺省 400ms，本库不承载
+ *       运行期配置）。
  */
 bool XAbstractItemView_keyboardSearch(XAbstractItemView* self,
                                       const char* text);
+/**
+ * @brief 输入法"等待首次提交"状态（对标 Qt 私有 d->waitForIMCommit，
+ *        qabstractitemview.cpp:897/2650-2680）。
+ *
+ *        Qt 在 AnyKeyPressed 触发编辑器但输入法预编辑尚未提交时置位，
+ *        inputMethodQuery 仅在该窗口内把查询转给编辑器并把矩形 mapTo(view)。
+ *        本框架视图**没有输入方法 preedit 事件通道**，运行期恒 false（对应
+ *        Qt 非预编辑路径：ImCursorRectangle 取当前项 visualRect）；本入口
+ *        供输入法桥接/对齐测试注入等价状态，使转发与坐标映射链可验证。
+ */
+void XAbstractItemView_setWaitForIMCommit(XAbstractItemView* self, bool on);
 /**
  * @brief 设置 Tab 键焦点导航（对标 QAbstractItemView::setTabKeyNavigation，
  *        qabstractitemview.cpp:1445-1453）。

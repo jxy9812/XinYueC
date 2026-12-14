@@ -1181,7 +1181,7 @@ static bool Json_parse_number(JsonParser* parser, XJsonValue** result)
         Json_set_error(parser, XJsonParseError_IllegalNumber);
         return false;
     }
-    memcpy(buffer, start, length);
+    XMemcpy(buffer, start, length);
     buffer[length] = '\0';
     if (integer) {
         char* endptr;
@@ -1227,19 +1227,19 @@ static XJsonValue* Json_parse_value(JsonParser* parser)
         XClassDelete(string);
         return value;
     case 't':
-        if (parser->end - parser->ptr >= 4 && memcmp(parser->ptr, "true", 4) == 0) {
+        if (parser->end - parser->ptr >= 4 && XMemcmp(parser->ptr, "true", 4) == 0) {
             parser->ptr += 4;
             return XJsonValue_create_bool(true);
         }
         break;
     case 'f':
-        if (parser->end - parser->ptr >= 5 && memcmp(parser->ptr, "false", 5) == 0) {
+        if (parser->end - parser->ptr >= 5 && XMemcmp(parser->ptr, "false", 5) == 0) {
             parser->ptr += 5;
             return XJsonValue_create_bool(false);
         }
         break;
     case 'n':
-        if (parser->end - parser->ptr >= 4 && memcmp(parser->ptr, "null", 4) == 0) {
+        if (parser->end - parser->ptr >= 4 && XMemcmp(parser->ptr, "null", 4) == 0) {
             parser->ptr += 4;
             return XJsonValue_create_null();
         }

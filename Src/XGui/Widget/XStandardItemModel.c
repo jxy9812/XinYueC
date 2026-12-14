@@ -16,7 +16,60 @@
 
 #if XWIDGET_ON && XTABLEWIDGET_ON
 
-/* ==================== sort 虚槽覆写（GAP-06 排序本体落点） ==================== */
+/* ==================== sort 虚槽覆写（GAP-06 排序本体落点） ====================
+ * [§sort 置换迁移 2026-12-10] Qt 的 sortChildren 末尾经
+ * changePersistentIndexList 把持久索引改指新位（qstandarditemmodel.cpp
+ * :2002-2016 收集、:347 落点）⇒ QItemSelectionModel 的 layout 私有槽在
+ * layoutChanged(VerticalSortHint) 时按持久索引重建选区/当前项
+ * （qitemselectionmodel.cpp:837-871 保存 / :1003-1058 重建）。X 无持久
+ * 索引子系统 ⇒ 置换（inv[原行号]=重排后行号）经下方模块级发布点交给
+ * 绑定模型的 XItemSelectionModel（其 layoutChanged Direct 槽内同步取用，
+ * 消费侧声明见 XItemSelectionModel.c）。 */
+
+/* ---- sort 置换发布点（本文件私有存储；消费侧 extern 取用） ----
+ * - s_stdSortModel：发布者模型指针（**只做等值比较，绝不 deref**——模型
+ *   可能已析构；析构时由 VXStandardItemModel_deinit 撤发布，不悬挂）；
+ * - s_stdSortInv / s_stdSortRows / s_stdSortCap：inv 数组（容量随最大
+ *   模型行数单调增长）与逻辑行数。
+ * 发布时机：sort 算完置换之后、发射 layoutChanged **之前**——本库
+ * VerticalSortHint 只在本文件发射（全树唯一发射点，已 grep 取证），
+ * Direct 连接在 emit 内同步消费 ⇒ 消费侧读到的必是「本次排序」的
+ * 置换；数组常驻到下次 sort 覆盖（不在函数尾释放）。分配失败/未跟踪
+ * ⇒ 撤发布（消费侧 fail-closed 停旧坐标，不按半份映射错位）。 */
+static int* s_stdSortInv = NULL;
+static int s_stdSortRows = 0;
+static int s_stdSortCap = 0;
+static const XAbstractItemModel* s_stdSortModel = NULL;
+
+/** @brief 取「本模型最近一次 sort」的置换（inv[原行号]=重排后行号）。
+ *  @details 实现与发布点同落本文件（XItemSelectionModel.c 的
+ *           layoutChanged(VerticalSortHint) 槽 extern 声明取用，承载
+ *           Qt changePersistentIndexList 的等效通道）；非本模型的最新
+ *           发布 / 无置换 ⇒ false（消费侧不迁移）。 */
+bool XStandardItemModel_lastSortPermutation(const XAbstractItemModel* self,
+                                            const int** outInv, int* outRows)
+{
+    if (outInv) *outInv = NULL;
+    if (outRows) *outRows = 0;
+    if (!self || self != s_stdSortModel || !s_stdSortInv || s_stdSortRows <= 0)
+        return false;
+    if (outInv) *outInv = s_stdSortInv;
+    if (outRows) *outRows = s_stdSortRows;
+    return true;
+}
+
+/** @brief 模型析构：本模型是发布者则撤发布（发布指针不悬挂），随后
+ *         回落基类析构（既有 EXClass_Deinit 槽覆写，槽序不变）。 */
+static void VXStandardItemModel_deinit(XStandardItemModel* self)
+{
+    if (!self) return;
+    if (s_stdSortModel == (const XAbstractItemModel*)self) {
+        s_stdSortModel = NULL;
+        s_stdSortRows = 0;
+    }
+    XClass_Parent(XAbstractItemModel, EXClass_Deinit,
+                  void (*)(XAbstractItemModel*))((XAbstractItemModel*)self);
+}
 
 /** @brief sort 跟随重排回调：inv[原行号]=重排后行号（perm 的逆映射）。
  *  @details 原基类 sort 的配套回调（XAimRemapPerm 上下文），随排序本体
@@ -54,7 +107,7 @@ static void VXStandardItemModel_sort(XAbstractItemModel* self, int column,
 {
     int i;
     int j;
-    int* pos = NULL;   /* pos[r]=重排后行 r 的原行号（仅逐角色表非空时跟踪）。 */
+    int* pos = NULL;   /* pos[r]=重排后行 r 的原行号（无条件跟踪；见下）。 */
     int* inv = NULL;   /* 逆映射 inv[原行号]=重排后行号。 */
     bool reflow = false;
     if (!self || column < 0 || column >= self->m_cols || self->m_rows < 2)
@@ -68,19 +121,22 @@ static void VXStandardItemModel_sort(XAbstractItemModel* self, int column,
     xaim_emitHint(
         self, (size_t)XAbstractItemModel_layoutAboutToBeChanged_signal,
         XLayoutChangeHint_VerticalSortHint);
-    if (self->m_roleCells &&
-        XMap_size_base((XMapBase*)self->m_roleCells) > 0) {
-        pos = (int*)XCalloc_System((size_t)self->m_rows, sizeof(int));
-        inv = (int*)XCalloc_System((size_t)self->m_rows, sizeof(int));
-        if (pos && inv) {
-            for (i = 0; i < self->m_rows; ++i) pos[i] = i;
-            reflow = true;
-        } else {
-            if (pos) XFree_System(pos);
-            if (inv) XFree_System(inv);
-            pos = NULL;
-            inv = NULL;
-        }
+    /* [§sort 置换迁移 2026-12-10] 置换跟踪**无条件**进行（原只在逐角色
+     * 表非空时跟踪）：layoutChanged(VerticalSortHint) 的选区/当前项迁移
+     * 通道（XStandardItemModel_lastSortPermutation 消费）与逐角色条目
+     * 重排共用同一份 pos/inv；两份 int[rows] 开销可忽略。reflow 仍只
+     * 表示「逐角色表需要跟随重排」。 */
+    pos = (int*)XCalloc_System((size_t)self->m_rows, sizeof(int));
+    inv = (int*)XCalloc_System((size_t)self->m_rows, sizeof(int));
+    if (pos && inv) {
+        for (i = 0; i < self->m_rows; ++i) pos[i] = i;
+        reflow = (self->m_roleCells &&
+                  XMap_size_base((XMapBase*)self->m_roleCells) > 0);
+    } else {
+        if (pos) XFree_System(pos);
+        if (inv) XFree_System(inv);
+        pos = NULL;
+        inv = NULL;
     }
     /* 稳定交换排序（同 XTableWidget_sortItems 口径）：按 UTF-8 字典序
        比较 column 列文本，order 0=升序、非 0=降序；整行单元格交换。 */
@@ -101,7 +157,9 @@ static void VXStandardItemModel_sort(XAbstractItemModel* self, int column,
                     *x = *y;
                     *y = tmp;
                 }
-                if (reflow) {
+                if (pos) {
+                    /* [§sort 置换迁移 2026-12-10] 跟踪门从 reflow 放宽到
+                     * pos 非空：发布通道不依赖逐角色表是否存在。 */
                     int t = pos[j];
                     pos[j] = pos[j + 1];
                     pos[j + 1] = t;
@@ -109,12 +167,17 @@ static void VXStandardItemModel_sort(XAbstractItemModel* self, int column,
             }
         }
     }
+    /* [§sort 置换迁移 2026-12-10] inv 无条件先重建（原只在 reflow 分支
+     * 里算——逐角色表为空时 inv 全 0 ⇒ 发布通道会拿到错置换）：发布
+     * 与逐角色重排共用同一份逆映射。 */
+    if (pos && inv) {
+        int r;
+        for (r = 0; r < self->m_rows; ++r) inv[pos[r]] = r;
+    }
     if (self->m_roleCells &&
         XMap_size_base((XMapBase*)self->m_roleCells) > 0) {
         if (reflow) {
-            int r;
             XAimRemapPerm ctx;
-            for (r = 0; r < self->m_rows; ++r) inv[pos[r]] = r;
             ctx.inv = inv;
             ctx.rows = self->m_rows;
             xaim_roleCellsRemap(self, xstd_remapPermRows, &ctx);
@@ -123,6 +186,32 @@ static void VXStandardItemModel_sort(XAbstractItemModel* self, int column,
                释放）——排序照常、逐角色数据不残留旧位。 */
             XMap_clear_base((XMapBase*)self->m_roleCells);
         }
+    }
+    /* [ASan 2026-12-11] pos/inv 的释放在发布块之后（发布块要读 inv；
+     * 原序在发布前释放 ⇒ heap-use-after-free，ASan 实锤）。 */
+    /* [§sort 置换迁移 2026-12-10] 发布置换（必须在 layoutChanged 之前，
+     * 消费槽在 emit 内同步取用）：inv 拷进常驻发布缓冲；容量随最大行数
+     * 单调增长。缓冲分配失败 ⇒ 撤发布（消费侧停旧坐标，fail-closed）。 */
+    if (inv) {
+        if (self->m_rows > s_stdSortCap) {
+            int* grown = (int*)XRealloc_System(
+                s_stdSortInv, sizeof(int) * (size_t)self->m_rows);
+            if (grown) {
+                s_stdSortInv = grown;
+                s_stdSortCap = self->m_rows;
+            }
+        }
+        if (s_stdSortInv && s_stdSortCap >= self->m_rows) {
+            XMemmove(s_stdSortInv, inv, sizeof(int) * (size_t)self->m_rows);
+            s_stdSortRows = self->m_rows;
+            s_stdSortModel = self;
+        } else {
+            s_stdSortModel = NULL;
+            s_stdSortRows = 0;
+        }
+    } else {
+        s_stdSortModel = NULL;
+        s_stdSortRows = 0;
     }
     if (pos) XFree_System(pos);
     if (inv) XFree_System(inv);
@@ -139,6 +228,9 @@ XVtable* XStandardItemModel_class_init(void)
     /* GAP-06：标准模型覆写排序虚槽（基类缺省 = 空操作，Qt 口径）。 */
     XVTABLE_OVERLOAD_DEFAULT(EXAbstractItemModel_Sort,
                              VXStandardItemModel_sort);
+    /* [§sort 置换迁移 2026-12-10] 覆写既有 EXClass_Deinit 槽（槽位序
+     * 不变）：析构时撤回本模型的 sort 置换发布，发布点不悬挂指针。 */
+    XVTABLE_OVERLOAD_DEFAULT(EXClass_Deinit, VXStandardItemModel_deinit);
     return XVTABLE_DEFAULT;
 }
 

@@ -27,7 +27,7 @@
 static XFd xvi_open_file(const XString* path, int mode, int* error)
 {
     XDeviceOpenOptions options;
-    memset(&options, 0, sizeof(options));
+    XMemset(&options, 0, sizeof(options));
     options.m_openMode = mode;
     options.m_target = path;
     return XDevice_open(XDeviceType_File, &options, error);
@@ -515,7 +515,7 @@ static bool xvi_tui_open(XConsoleShell* shell, XConsoleShellSession* session,
     tui = (XviTui*)XMalloc_System(sizeof(XviTui));
     if (!tui)
         return false;
-    memset(tui, 0, sizeof(*tui));
+    XMemset(tui, 0, sizeof(*tui));
     tui->shell = shell;
     tui->session = session;
     tui->tui = XTui_create();
@@ -548,7 +548,7 @@ static bool xvi_tui_open(XConsoleShell* shell, XConsoleShellSession* session,
         goto fail;
     if (XString_size_base(path) >= sizeof(tui->path))
         goto fail;
-    memcpy(tui->path, XString_toUtf8(path), XString_size_base(path) + 1u);
+    XMemcpy(tui->path, XString_toUtf8(path), XString_size_base(path) + 1u);
     session->editorActive = true;
     session->editorInsertMode = false;
     session->editorModified = false;
@@ -624,15 +624,19 @@ static void xvi_clear(XConsoleShellSession* session)
     session->editorInsertPendingCr = false;
     session->editorInsertEscape = 0;
     session->editorPath[0] = '\0';
-    {
-        char (*lines)[XCONSOLE_SHELL_LINE_BUFFER_SIZE] =
-            xvi_ensure_editor_lines(session);
-        if (!lines) return;
-        memset(lines, 0,
+    /* [2026-12-11 xconsole-leak 根修] 这里只清「已分配」的行池，绝不懒分配：
+     * xvi_clear 同时被 cancel/会话关闭路径调用（XConsoleShellVi_cancel），
+     * 旧实现无条件 xvi_ensure_editor_lines ⇒ 对一个从未打开过编辑器的会话
+     * 也要新建 16400B 行池，紧接着 closeSession 的 memset 抹掉指针 ⇒
+     * 每次关闭都漏一套（ASan: 49200B/3，closeSession:2142→cancel:1268→
+     * xvi_clear:629→ensure:646）。行池的分配只属于打开路径
+     * （xvi_open→xvi_load_lines→xvi_ensure_editor_lines）。 */
+    if (session->editorLines) {
+        XMemset(session->editorLines, 0,
                XCONSOLE_SHELL_EDITOR_MAX_LINES *
                    XCONSOLE_SHELL_LINE_BUFFER_SIZE);
     }
-    memset(session->editorInsertBuf, 0, sizeof(session->editorInsertBuf));
+    XMemset(session->editorInsertBuf, 0, sizeof(session->editorInsertBuf));
 }
 
 /** @brief 编辑行缓冲懒分配（2026-10-12 瘦身）：16KB 行池从会话常驻改为
@@ -673,7 +677,7 @@ static bool xvi_load_lines(XConsoleShell* shell, XConsoleShellSession* session,
                     return false;
                 }
                 pending[pendingLength] = '\0';
-                memcpy(session->editorLines[session->editorLineCount],
+                XMemcpy(session->editorLines[session->editorLineCount],
                        pending, pendingLength + 1u);
                 ++session->editorLineCount;
                 pendingLength = 0;
@@ -687,7 +691,7 @@ static bool xvi_load_lines(XConsoleShell* shell, XConsoleShellSession* session,
     if (session->editorLineCount >= XCONSOLE_SHELL_EDITOR_MAX_LINES)
         return false;
     pending[pendingLength] = '\0';
-    memcpy(session->editorLines[session->editorLineCount], pending,
+    XMemcpy(session->editorLines[session->editorLineCount], pending,
            pendingLength + 1u);
     ++session->editorLineCount;
     return true;
@@ -790,11 +794,11 @@ static bool xvi_insert_line(XConsoleShell* shell, XConsoleShellSession* session,
     if (session->editorInsertAfter) ++target;
     if (target > session->editorLineCount) target = session->editorLineCount;
     for (i = session->editorLineCount; i > target; --i)
-        memcpy(session->editorLines[i], session->editorLines[i - 1u],
+        XMemcpy(session->editorLines[i], session->editorLines[i - 1u],
                sizeof(session->editorLines[0]));
     if (length >= XCONSOLE_SHELL_LINE_BUFFER_SIZE)
         length = XCONSOLE_SHELL_LINE_BUFFER_SIZE - 1u;
-    memcpy(session->editorLines[target], text, length);
+    XMemcpy(session->editorLines[target], text, length);
     session->editorLines[target][length] = '\0';
     ++session->editorLineCount;
     session->editorCursorLine = target;
@@ -812,10 +816,10 @@ static bool xvi_delete_line(XConsoleShell* shell, XConsoleShellSession* session,
     (void)shell;
     if (line >= session->editorLineCount) return false;
     for (i = line; i + 1u < session->editorLineCount; ++i)
-        memcpy(session->editorLines[i], session->editorLines[i + 1u],
+        XMemcpy(session->editorLines[i], session->editorLines[i + 1u],
                sizeof(session->editorLines[0]));
     --session->editorLineCount;
-    memset(session->editorLines[session->editorLineCount], 0,
+    XMemset(session->editorLines[session->editorLineCount], 0,
            sizeof(session->editorLines[0]));
     session->editorModified = true;
     return true;
@@ -828,7 +832,7 @@ static bool xvi_replace_line(XConsoleShell* shell, XConsoleShellSession* session
     if (line >= session->editorLineCount) return false;
     if (length >= XCONSOLE_SHELL_LINE_BUFFER_SIZE)
         length = XCONSOLE_SHELL_LINE_BUFFER_SIZE - 1u;
-    memcpy(session->editorLines[line], text, length);
+    XMemcpy(session->editorLines[line], text, length);
     session->editorLines[line][length] = '\0';
     session->editorModified = true;
     return true;
@@ -870,7 +874,7 @@ static XConsoleResult xvi_command(XConsoleShell* shell,
     size_t restLength = 0;
     char* token;
     if (commandLength >= sizeof(command)) commandLength = sizeof(command) - 1u;
-    memcpy(command, line, commandLength);
+    XMemcpy(command, line, commandLength);
     command[commandLength] = '\0';
     token = command;
     while (*token == ' ' || *token == '\t') ++token;
@@ -888,7 +892,7 @@ static XConsoleResult xvi_command(XConsoleShell* shell,
                                                    : XConsoleResult_IoError;
         }
         if (token[0] == ':') {
-            if (tokenLength == 2 && memcmp(token, ":w", 2) == 0) {
+            if (tokenLength == 2 && XMemcmp(token, ":w", 2) == 0) {
                 XString* path = XString_create();
                 bool saved;
                 if (!path || !xvi_make_path(session, session->editorPath, path)) {
@@ -902,18 +906,18 @@ static XConsoleResult xvi_command(XConsoleShell* shell,
                 (void)xvi_write_line(shell, "vi: 已保存");
                 return XConsoleResult_MoreOutput;
             }
-            if (tokenLength == 2 && memcmp(token, ":q", 2) == 0) {
+            if (tokenLength == 2 && XMemcmp(token, ":q", 2) == 0) {
                 if (session->editorModified) {
                     (void)xvi_write_line(shell, "vi: 有未保存修改，使用 :wq 保存退出或 :q! 放弃");
                     return XConsoleResult_MoreOutput;
                 }
                 return xvi_finish(shell, session, false);
             }
-            if (tokenLength == 3 && memcmp(token, ":wq", 3) == 0)
+            if (tokenLength == 3 && XMemcmp(token, ":wq", 3) == 0)
                 return xvi_finish(shell, session, true);
-            if (tokenLength == 3 && memcmp(token, ":x", 3) == 0)
+            if (tokenLength == 3 && XMemcmp(token, ":x", 3) == 0)
                 return xvi_finish(shell, session, true);
-            if (tokenLength == 3 && memcmp(token, ":q!", 3) == 0)
+            if (tokenLength == 3 && XMemcmp(token, ":q!", 3) == 0)
                 return xvi_finish(shell, session, false);
             (void)xvi_write_line(shell, "vi: 无效命令");
             return XConsoleResult_MoreOutput;
@@ -1101,7 +1105,7 @@ XConsoleResult XConsoleShellVi_feedByte(XConsoleShell* shell,
         if (session->editorInsertCursor > 0) {
             --session->editorInsertCursor;
             --session->editorInsertLen;
-            memmove(session->editorInsertBuf + session->editorInsertCursor,
+            XMemmove(session->editorInsertBuf + session->editorInsertCursor,
                     session->editorInsertBuf + session->editorInsertCursor + 1u,
                     session->editorInsertLen - session->editorInsertCursor);
             session->editorInsertBuf[session->editorInsertLen] = '\0';
@@ -1115,7 +1119,7 @@ XConsoleResult XConsoleShellVi_feedByte(XConsoleShell* shell,
         return XConsoleResult_MoreOutput;
     }
     if (session->editorInsertCursor < session->editorInsertLen) {
-        memmove(session->editorInsertBuf + session->editorInsertCursor + 1u,
+        XMemmove(session->editorInsertBuf + session->editorInsertCursor + 1u,
                 session->editorInsertBuf + session->editorInsertCursor,
                 session->editorInsertLen - session->editorInsertCursor);
     }
@@ -1153,7 +1157,7 @@ static int xvi_open(XConsoleShell* shell, XConsoleShellSession* session,
         XClassDelete(path);
         return XConsoleResult_InvalidArgument;
     }
-    memcpy(session->editorPath, XString_toUtf8(path), XString_size_base(path) + 1u);
+    XMemcpy(session->editorPath, XString_toUtf8(path), XString_size_base(path) + 1u);
     XClassDelete(path);
     session->editorActive = true;
     session->editorInsertMode = false;

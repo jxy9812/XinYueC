@@ -40,7 +40,7 @@ XVtable* XRestReply_class_init(void)
 void XRestReply_init(XRestReply* self, XHttpReply* reply)
 {
     if (!self) return;
-    memset(self, 0, sizeof(*self));
+    XMemset(self, 0, sizeof(*self));
     XClass_init((XClass*)self);
     XClassSetVtable(self, XRestReply);
     self->m_reply = reply;

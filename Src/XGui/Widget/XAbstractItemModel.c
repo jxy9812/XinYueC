@@ -850,6 +850,23 @@ static bool VXAbstractItemModel_moveRows(XAbstractItemModel* self,
 static bool VXAbstractItemModel_moveColumns(XAbstractItemModel* self,
                                             int sourceColumn, int count,
                                             int destinationChild);
+/* 〔2026-12-11 MODEL 复核〕尾部追加的 7 个虚槽缺省实现（定义在文件后段，
+   vtable 注册处在本行之前 ⇒ 必须先声明）。符号签名与各自公开入口同形。 */
+static bool VXAbstractItemModel_index(const XAbstractItemModel* self, int row,
+                                      int column, int* outRow, int* outCol);
+static XModelIndex VXAbstractItemModel_parent(const XAbstractItemModel* self,
+                                              const XModelIndex* index);
+static const XString* VXAbstractItemModel_data(const XAbstractItemModel* self,
+                                               int row, int col, int role);
+static const XString* VXAbstractItemModel_headerData(
+    const XAbstractItemModel* self, int section, int orientation, int role);
+static int VXAbstractItemModel_match(const XAbstractItemModel* self,
+                                     int startRow, int startCol, int role,
+                                     const char* value, int flags,
+                                     int* outRows, int* outCols, int maxHits);
+static void VXAbstractItemModel_multiData(const XAbstractItemModel* self,
+                                          int row, int col,
+                                          XModelRoleData* span, int count);
 static XMap* VXAbstractItemModel_roleNames(const XAbstractItemModel* self);
 static int VXAbstractItemModel_rowCount(const XAbstractItemModel* self);
 /** 〔2026-11-25 G2 提槽〕兄弟索引虚槽缺省（原普通函数函数体；定义在
@@ -869,6 +886,9 @@ static bool VXAbstractItemModel_span(const XAbstractItemModel* self, int row,
 static XMimeData* VXAbstractItemModel_mimeData(const XAbstractItemModel* self,
                                                const int* rows, const int* cols,
                                                int nRows);
+static bool VXAbstractItemModel_canDropMimeData(
+    const XAbstractItemModel* self, const XMimeData* data, int action,
+    int row, int column, const XModelIndex* parent);
 static bool VXAbstractItemModel_dropMimeData(XAbstractItemModel* self,
                                              const XMimeData* data, int action,
                                              int row, int column,
@@ -985,6 +1005,26 @@ XVtable* XAbstractItemModel_class_init(void)
                              VXAbstractItemModel_moveRows);
     XVTABLE_OVERLOAD_DEFAULT(EXAbstractItemModel_MoveColumns,
                              VXAbstractItemModel_moveColumns);
+    /* 〔2026-12-11 MODEL 复核〕尾部追加的 7 个虚槽挂表（Qt virtual 面
+       index/parent/data/headerData/canDropMimeData/match/multiData）：
+       缺省实现保持各公开入口的既有行为（index/parent/data/headerData
+       的 Display 缺省例外见各静态缺省函数注释），对外入口名/签名不变。 */
+    XVTABLE_OVERLOAD_DEFAULT(EXAbstractItemModel_Index,
+                             VXAbstractItemModel_index);
+    XVTABLE_OVERLOAD_DEFAULT(EXAbstractItemModel_Parent,
+                             VXAbstractItemModel_parent);
+    XVTABLE_OVERLOAD_DEFAULT(EXAbstractItemModel_Data,
+                             VXAbstractItemModel_data);
+    XVTABLE_OVERLOAD_DEFAULT(EXAbstractItemModel_HeaderData,
+                             VXAbstractItemModel_headerData);
+#if XMIMEDATA_ON
+    XVTABLE_OVERLOAD_DEFAULT(EXAbstractItemModel_CanDropMimeData,
+                             VXAbstractItemModel_canDropMimeData);
+#endif /* XMIMEDATA_ON */
+    XVTABLE_OVERLOAD_DEFAULT(EXAbstractItemModel_Match,
+                             VXAbstractItemModel_match);
+    XVTABLE_OVERLOAD_DEFAULT(EXAbstractItemModel_MultiData,
+                             VXAbstractItemModel_multiData);
     return XVTABLE_DEFAULT;
 }
 
@@ -1193,8 +1233,11 @@ int XAbstractItemModel_removeTreeNode(XAbstractItemModel* self,
     return removed;
 }
 
-XModelIndex XAbstractItemModel_parentIndex(const XAbstractItemModel* self,
-                                            const XModelIndex* index)
+/** @brief parent 虚槽**基类缺省**（原 XAbstractItemModel_parentIndex 函数体
+ *         原样搬入，默认体=现行为；对标 Qt qabstractitemmodel.h:273 纯虚
+ *         parent(const QModelIndex&)）。 */
+static XModelIndex VXAbstractItemModel_parent(const XAbstractItemModel* self,
+                                              const XModelIndex* index)
 {
     const XAbstractItemNode* node;
     int parentId;
@@ -1223,6 +1266,23 @@ XModelIndex XAbstractItemModel_parentIndex(const XAbstractItemModel* self,
         return XModelIndex_make(pnode->m_row, pnode->m_col,
                                 (uintptr_t)pnode->m_internalId, self);
     }
+}
+
+/** @brief parent 虚槽对外入口（对标 Qt 的 parent(const QModelIndex&) 纯虚）：
+ *         按虚表槽分派，未绑虚表/槽未注册时回落上述基类缺省。派生模型槽内
+ *         回落父类口径用 XClass_Parent(XAbstractItemModel,
+ *         EXAbstractItemModel_Parent,
+ *         XModelIndex(*)(const XAbstractItemModel*, const XModelIndex*))。 */
+XModelIndex XAbstractItemModel_parentIndex(const XAbstractItemModel* self,
+                                            const XModelIndex* index)
+{
+    if (!self || !XClassGetVtable((XClass*)self) ||
+        !XClassGetVirtualFunc(self, EXAbstractItemModel_Parent, bool))
+        return VXAbstractItemModel_parent(self, index);
+    return XClassGetVirtualFunc(
+        self, EXAbstractItemModel_Parent,
+        XModelIndex (*)(const XAbstractItemModel*, const XModelIndex*))(
+            self, index);
 }
 
 XModelIndex XAbstractItemModel_indexTree(const XAbstractItemModel* self, int row,
@@ -1422,14 +1482,20 @@ int XAbstractItemModel_columnCount(const XAbstractItemModel* self)
 bool XAbstractItemModel_hasIndex(const XAbstractItemModel* self, int row,
                                  int column)
 {
-    /* 对齐 Qt 6.8 hasIndex（qabstractitemmodel.h:270 + 实测）：
-       row/column 任一为负即无效；否则必须分别小于行数/列数。 */
+    /* 对齐 Qt 6.8 hasIndex（qabstractitemmodel.cpp:1965-1970，原文
+       `return row < rowCount(parent) && column < columnCount(parent);`）：
+       两个上界都走**虚槽入口** ⇒ 派生模型覆写 rowCount/columnCount 后
+       hasIndex 同步跟随（2026-12-11 MODEL 复核；旧 m_rows/m_cols 直读
+       做不到这一点）。负值仍按 Qt 前置早退。 */
     if (!self || row < 0 || column < 0) return false;
-    return row < self->m_rows && column < self->m_cols;
+    return row < XAbstractItemModel_rowCount(self) &&
+           column < XAbstractItemModel_columnCount(self);
 }
 
-bool XAbstractItemModel_index(const XAbstractItemModel* self, int row,
-                              int column, int* outRow, int* outCol)
+/** @brief index 虚槽**基类缺省**（原公开入口体原样搬入，默认体=现根级
+ *         实现；对标 Qt qabstractitemmodel.h:271 virtual index）。 */
+static bool VXAbstractItemModel_index(const XAbstractItemModel* self, int row,
+                                      int column, int* outRow, int* outCol)
 {
     if (outRow) *outRow = -1;
     if (outCol) *outCol = -1;
@@ -1437,6 +1503,24 @@ bool XAbstractItemModel_index(const XAbstractItemModel* self, int row,
     if (outRow) *outRow = row;
     if (outCol) *outCol = column;
     return true;
+}
+
+/** @brief index 虚槽对外入口：按虚表槽分派（对标 virtual index）。派生模型
+ *         槽内回落父类口径用 XClass_Parent(XAbstractItemModel,
+ *         EXAbstractItemModel_Index,
+ *         bool(*)(const XAbstractItemModel*, int, int, int*, int*))。 */
+bool XAbstractItemModel_index(const XAbstractItemModel* self, int row,
+                              int column, int* outRow, int* outCol)
+{
+    if (outRow) *outRow = -1;
+    if (outCol) *outCol = -1;
+    if (!self || !XClassGetVtable((XClass*)self) ||
+        !XClassGetVirtualFunc(self, EXAbstractItemModel_Index, bool))
+        return VXAbstractItemModel_index(self, row, column, outRow, outCol);
+    return XClassGetVirtualFunc(
+        self, EXAbstractItemModel_Index,
+        bool (*)(const XAbstractItemModel*, int, int, int*, int*))(
+            self, row, column, outRow, outCol);
 }
 
 /** @brief sibling 虚槽的**基类缺省**（对标 QAbstractItemModel::sibling
@@ -1633,8 +1717,10 @@ void XAbstractItemModel_setDimension(XAbstractItemModel* self,
 const XString* XAbstractItemModel_data(const XAbstractItemModel* self,
                                        int row, int col)
 {
-    XString** slot = xaim_cellSlot(self, row, col);
-    return (slot && *slot) ? *slot : NULL;
+    /* 〔2026-12-11 MODEL 复核〕对标 Qt `data(index, DisplayRole)`：转调
+       角色数据虚槽的 DisplayRole，派生模型覆写 Data 槽后本入口同步跟随。 */
+    return XAbstractItemModel_dataRole(self, row, col,
+                                       XItemDataRole_DisplayRole);
 }
 
 const char* XAbstractItemModel_data_2(const XAbstractItemModel* self,
@@ -1706,12 +1792,19 @@ bool XAbstractItemModel_setData_2(XAbstractItemModel* self, int row, int col,
 
 /* ==================== §B2 多角色数据 / MIME ==================== */
 
-const XString* XAbstractItemModel_dataRole(const XAbstractItemModel* self,
-                                          int row, int col, int role)
+/** @brief data 虚槽**基类缺省**（原 XAbstractItemModel_dataRole 函数体原样
+ *         搬入，默认体=现行为；对标 Qt qabstractitemmodel.h:280 纯虚 data）。
+ *  @note Display/Edit 分支直接走 xaim_cellSlot（原公开入口的直取口径），
+ *        不再转调 XAbstractItemModel_data——后者现转调 DisplayRole 虚槽，
+ *        若在此回呼会形成递归。 */
+static const XString* VXAbstractItemModel_data(const XAbstractItemModel* self,
+                                               int row, int col, int role)
 {
     /* Display(0)/Edit(2) 同通道走 m_cells 主通道（既有口径不变）。 */
-    if (role == XItemDataRole_DisplayRole || role == XItemDataRole_EditRole)
-        return XAbstractItemModel_data(self, row, col);
+    if (role == XItemDataRole_DisplayRole || role == XItemDataRole_EditRole) {
+        XString** slot = xaim_cellSlot(self, row, col);
+        return (slot && *slot) ? *slot : NULL;
+    }
     /* GAP-05：其余角色查 m_roleCells 逐角色稀疏表；无条目 ⇒ NULL（等价
        Qt 无效 QVariant）。读侧同样按打包边界守卫——超边界 role 的 key
        会与相邻段位混叠（如 role=2^16 等价 col+1 的低段），不守卫就可能
@@ -1729,6 +1822,22 @@ const XString* XAbstractItemModel_dataRole(const XAbstractItemModel* self,
         val = (XString* const*)XMap_value_base((XMapBase*)map, &key);
         return (val && *val) ? *val : NULL;
     }
+}
+
+/** @brief data 虚槽对外入口：按虚表槽分派（对标 virtual data）。派生模型槽内
+ *         回落父类口径用 XClass_Parent(XAbstractItemModel,
+ *         EXAbstractItemModel_Data,
+ *         const XString*(*)(const XAbstractItemModel*, int, int, int))。 */
+const XString* XAbstractItemModel_dataRole(const XAbstractItemModel* self,
+                                          int row, int col, int role)
+{
+    if (!self || !XClassGetVtable((XClass*)self) ||
+        !XClassGetVirtualFunc(self, EXAbstractItemModel_Data, bool))
+        return VXAbstractItemModel_data(self, row, col, role);
+    return XClassGetVirtualFunc(
+        self, EXAbstractItemModel_Data,
+        const XString* (*)(const XAbstractItemModel*, int, int, int))(
+            self, row, col, role);
 }
 
 /* ==================== §SP-03 internalId 索引数据通道 ==================== */
@@ -1957,8 +2066,11 @@ XMap* XAbstractItemModel_itemData(const XAbstractItemModel* self, int row,
                                           int))(self, row, col);
 }
 
-void XAbstractItemModel_multiData(const XAbstractItemModel* self, int row,
-                                  int col, XModelRoleData* span, int count)
+/** @brief multiData 虚槽**基类缺省**（原公开入口函数体原样搬入；默认体=
+ *         现行；对标 Qt qabstractitemmodel.cpp:3694-3698）。 */
+static void VXAbstractItemModel_multiData(const XAbstractItemModel* self,
+                                          int row, int col,
+                                          XModelRoleData* span, int count)
 {
     int i;
     if (!span || count <= 0) return;
@@ -1967,6 +2079,24 @@ void XAbstractItemModel_multiData(const XAbstractItemModel* self, int row,
     for (i = 0; i < count; ++i)
         span[i].m_data = XAbstractItemModel_dataRole(self, row, col,
                                                      span[i].m_role);
+}
+
+/** @brief multiData 虚槽对外入口：按虚表槽分派（对标 virtual multiData）。
+ *         派生模型槽内回落父类口径用 XClass_Parent(XAbstractItemModel,
+ *         EXAbstractItemModel_MultiData,
+ *         void(*)(const XAbstractItemModel*, int, int, XModelRoleData*, int))。 */
+void XAbstractItemModel_multiData(const XAbstractItemModel* self, int row,
+                                  int col, XModelRoleData* span, int count)
+{
+    if (!self || !XClassGetVtable((XClass*)self) ||
+        !XClassGetVirtualFunc(self, EXAbstractItemModel_MultiData, bool)) {
+        VXAbstractItemModel_multiData(self, row, col, span, count);
+        return;
+    }
+    XClassGetVirtualFunc(
+        self, EXAbstractItemModel_MultiData,
+        void (*)(const XAbstractItemModel*, int, int, XModelRoleData*, int))(
+            self, row, col, span, count);
 }
 
 /** @brief setItemData 虚槽的基类缺省实现（对标 Qt 6.8：setItemData 是
@@ -2100,6 +2230,7 @@ static XMimeData* VXAbstractItemModel_mimeData(const XAbstractItemModel* self,
                                                const int* cols, int nRows)
 {
     XStringList* types;
+    const char* format;   /* 格式键 = mimeTypes().at(0)（Qt 同款，借用 types）。 */
     XByteArray* encoded;
     XMimeData* data;
     XDataStream streamOnStack;      /* 栈版：create_ex/delete 组合实测每轮泄漏
@@ -2118,7 +2249,13 @@ static XMimeData* VXAbstractItemModel_mimeData(const XAbstractItemModel* self,
         if (types) XClassDelete(types);
         return NULL;
     }
-    XClassDelete(types);
+    /* 〔2026-12-11 MODEL 复核〕Qt 缺省 mimeData 以 `types.at(0)` 作
+       QMimeData 的格式键（qabstractitemmodel.cpp:2142），派生模型重载
+       mimeTypes 后本入口同步跟随（旧实现写死字面量 ⇒ 派生格式收不到）。
+       types 保持存活到下方 setData 之后：format 借用其内部 XString 的
+       UTF-8 缓存。 */
+    format = XString_toUtf8(
+        (const XString*)XStringList_at_base((const XVector*)types, 0));
     /* 编码：逐索引写 (row, col, itemData)。itemData 本内存模型仅 Display/Edit，
        以 XMap<int,const XString*> 承载（与 XAbstractItemModel_itemData 同款），
        编码为 role/文本对（role < UserRole 且有效者）。 */
@@ -2163,16 +2300,16 @@ static XMimeData* VXAbstractItemModel_mimeData(const XAbstractItemModel* self,
     }
     XClassDeinit((XClass*)stream);   /* 栈版流：只反初始化，不释放结构体。 */
     data = XMimeData_create();
-    if (!data) { XClassDelete(encoded); return NULL; }
+    if (!data) { XClassDelete(encoded); XClassDelete(types); return NULL; }
     {
-        /* 写进自定义字段（二进制透明通道）。 */
+        /* 写进自定义字段（二进制透明通道）：格式键取 mimeTypes 首元素。 */
         const uint8_t* bytes =
             (const uint8_t*)XByteArray_data(encoded);
         int len = (int)XByteArray_size_base(encoded);
-        XMimeData_setData_bytes(data,
-            "application/x-qabstractitemmodeldatalist", bytes, len);
+        XMimeData_setData_bytes(data, format, bytes, len);
     }
     XClassDelete(encoded);
+    XClassDelete(types);
     return data;
 }
 
@@ -2197,10 +2334,12 @@ XMimeData* XAbstractItemModel_mimeData(const XAbstractItemModel* self,
                                                int))(self, rows, cols, nRows);
 }
 
-bool XAbstractItemModel_canDropMimeData(const XAbstractItemModel* self,
-                                        const XMimeData* data, int action,
-                                        int row, int column,
-                                        const XModelIndex* parent)
+/** @brief canDropMimeData 虚槽**基类缺省**（原公开入口体原样搬入；对标 Qt
+ *         qabstractitemmodel.cpp:2165-2182 的 action/mimeTypes 校验）。 */
+static bool VXAbstractItemModel_canDropMimeData(const XAbstractItemModel* self,
+                                                const XMimeData* data, int action,
+                                                int row, int column,
+                                                const XModelIndex* parent)
 {
     XStringList* types;
     int i;
@@ -2223,6 +2362,27 @@ bool XAbstractItemModel_canDropMimeData(const XAbstractItemModel* self,
     }
     XClassDelete(types);
     return false;
+}
+
+/** @brief canDropMimeData 虚槽对外入口：按虚表槽分派（对标 virtual
+ *         canDropMimeData，qabstractitemmodel.h:294）。派生模型槽内回落
+ *         父类口径用 XClass_Parent(XAbstractItemModel,
+ *         EXAbstractItemModel_CanDropMimeData,
+ *         bool(*)(const XAbstractItemModel*, const XMimeData*, int, int, int,
+ *         const XModelIndex*))。 */
+bool XAbstractItemModel_canDropMimeData(const XAbstractItemModel* self,
+                                        const XMimeData* data, int action,
+                                        int row, int column,
+                                        const XModelIndex* parent)
+{
+    if (!self || !XClassGetVtable((XClass*)self) ||
+        !XClassGetVirtualFunc(self, EXAbstractItemModel_CanDropMimeData, bool))
+        return VXAbstractItemModel_canDropMimeData(self, data, action, row,
+                                                   column, parent);
+    return XClassGetVirtualFunc(
+        self, EXAbstractItemModel_CanDropMimeData,
+        bool (*)(const XAbstractItemModel*, const XMimeData*, int, int, int,
+                 const XModelIndex*))(self, data, action, row, column, parent);
 }
 
 /** @brief dropMimeData 虚槽的基类缺省实现（对标 Qt 6.8：dropMimeData 是
@@ -2253,6 +2413,9 @@ static bool VXAbstractItemModel_dropMimeData(XAbstractItemModel* self,
     XDataStream streamOnStack;      /* 栈版理由同 mimeData（create_ex/delete 每轮
                                        泄漏 sizeof(XDataStream)）。 */
     XDataStream* stream = &streamOnStack;
+    XStringList* types;
+    const char* format;
+    unsigned char* isWrittenTo;   /* Qt decodeData 去重位图。 */
     int colCount;
     (void)parent;
     if (!self || !data) return false;
@@ -2269,9 +2432,18 @@ static bool VXAbstractItemModel_dropMimeData(XAbstractItemModel* self,
         if (row == -1) row = parentRows;
         if (column == -1) column = 0;
     }
-    /* 解码 application/x-qabstractitemmodeldatalist（对标 Qt decodeData）。 */
-    blob = XMimeData_data_bytes(data,
-        "application/x-qabstractitemmodeldatalist");
+    /* 〔2026-12-11 MODEL 复核〕格式键取 mimeTypes().at(0)（Qt
+       qabstractitemmodel.cpp:2220-2223），派生模型重载 mimeTypes 后本入口
+       同步跟随（旧写死字面量的做法收不到自定义格式）。 */
+    types = XAbstractItemModel_mimeTypes(self);
+    if (!types || XStringList_size_base((const XVector*)types) == 0) {
+        if (types) XClassDelete(types);
+        return false;
+    }
+    format = XString_toUtf8(
+        (const XString*)XStringList_at_base((const XVector*)types, 0));
+    blob = XMimeData_data_bytes(data, format);
+    XClassDelete(types);
     if (!blob) return false;
     blobLen = (int)XByteArray_size_base(blob);
     /* 只读流借用**存活到解码结束**的数组：ro 必须在 XClassDelete(stream)
@@ -2349,36 +2521,45 @@ static bool VXAbstractItemModel_dropMimeData(XAbstractItemModel* self,
         XAbstractItemModel_insertColumns(self, 0, dragColumnCount);
         colCount = XAbstractItemModel_columnCount(self);
     }
-    if (!XAbstractItemModel_insertRows(self, row, dragRowCount)) {
-        /* 插入失败即不写数据（对齐 Qt：decodeData 在 insertRows 失败后仍
-           返回 true，但本库不静默「报成功没插入」）。 */
+    /* 〔2026-12-11 MODEL 复核〕Qt decodeData 不把 insertRows 的返回值
+       当成败判据（qabstractitemmodel.cpp:2813 直接调用、末行 return true）
+       ⇒ 按 Qt 口径收口，不再因插入失败提前返回 false。 */
+    XAbstractItemModel_insertRows(self, row, dragRowCount);
+    if (row < 0) row = 0;
+    if (column < 0) column = 0;
+    /* Qt decodeData 的去重位图（qabstractitemmodel.cpp:2806/2830-2846）：
+       同一目标格只写第一份数据；越列时补插一行再写。容量按最多再插
+       n 行预留 (2n+1)*dragColumnCount 字节，中途无需 realloc。 */
+    isWrittenTo = (unsigned char*)XCalloc_System(
+        (size_t)(2 * n + 1) * (size_t)dragColumnCount, 1);
+    if (!isWrittenTo) {
         for (i = 0; i < n; ++i) if (datas[i]) XClassDelete(datas[i]);
         return false;
     }
-    if (row < 0) row = 0;
-    if (column < 0) column = 0;
-    /* 写回数据（Qt decodeData：对有效索引 setItemData）。本内存模型只写
-       Display/Edit 同通道（map 内 role 0/2）。 */
+    /* 写回数据：Qt decodeData 对每条有效索引调用 setItemData（**全部
+       role**，qabstractitemmodel.cpp:2853-2855）。本库经
+       XAbstractItemModel_setItemData 落盘 ⇒ Display/Edit 与 ≥UserRole
+       的自定义角色一并写入（旧实现只写 Display/Edit ⇒ 角色丢失）。 */
     for (i = 0; i < n; ++i) {
-        int dr = rows[i] - top + row;
-        int dc = cols[i] - left + column;
-        if (dr >= 0 && dr < XAbstractItemModel_rowCount(self) &&
-            dc >= 0 && dc < XAbstractItemModel_columnCount(self) &&
-            datas[i]) {
-            XMap_iterator it = XMap_begin(datas[i]);
-            while (!XMap_iterator_isEnd(&it)) {
-                XPair* pair = XMap_iterator_data(&it);
-                const int* key =
-                    pair ? (const int*)XPair_first(pair) : NULL;
-                const XString* const* val =
-                    pair ? (const XString* const*)XPair_second(pair) : NULL;
-                int role = key ? *key : -1;
-                if (role == XItemDataRole_DisplayRole ||
-                    role == XItemDataRole_EditRole)
-                    XAbstractItemModel_setData(self, dr, dc,
-                        val && *val ? *val : NULL);
-                XMap_iterator_add(datas[i], &it);
-            }
+        int relativeRow = rows[i] - top;
+        int relativeColumn = cols[i] - left;
+        int dr = relativeRow + row;
+        int dc = relativeColumn + column;
+        int flat = relativeRow * dragColumnCount + relativeColumn;
+        if (dc >= colCount || isWrittenTo[flat]) {
+            int lo = column < 0 ? 0 : column;
+            int hi = colCount - 1;
+            dc = dc < lo ? lo : (dc > hi ? hi : dc);
+            dr = row + dragRowCount;
+            XAbstractItemModel_insertRows(self, row + dragRowCount, 1);
+            flat = dragRowCount * dragColumnCount + relativeColumn;
+            ++dragRowCount;
+        }
+        if (!isWrittenTo[flat] && datas[i] &&
+            dr >= 0 && dr < XAbstractItemModel_rowCount(self) &&
+            dc >= 0 && dc < XAbstractItemModel_columnCount(self)) {
+            XAbstractItemModel_setItemData(self, dr, dc, datas[i]);
+            isWrittenTo[flat] = 1;
         }
         /* 释放 map 内 XString*（XDataStream_readString 的所有权在本侧）。
            **必须无条件执行**：落在上面 if 之外——否则越界索引那一轮的
@@ -2394,6 +2575,7 @@ static bool VXAbstractItemModel_dropMimeData(XAbstractItemModel* self,
             XClassDelete(datas[i]);
         }
     }
+    XFree_System(isWrittenTo);
     return true;
 }
 
@@ -2508,11 +2690,61 @@ XMap* XAbstractItemModel_roleNames(const XAbstractItemModel* self)
 
 /* ==================== 表头 ==================== */
 
+/** @brief 表头 Display 未设时的 section+1 文本（Qt 基类缺省口径，
+ *         qabstractitemmodel.cpp:2697-2703 `if (role == Qt::DisplayRole)
+ *         return section + 1; return QVariant();`）。
+ *  @details 借用语义：进程内单例缓存，下一次调用失效（与 data_2/headerData_2
+ *           的内部转换缓存同款口径）；GUI 单线程使用。先建新后删旧，
+ *           分配失败时旧指针仍有效（不留悬空）。 */
+static const XString* xaim_headerDisplayFallback(int section)
+{
+    static XString* cache = NULL;
+    XString* s = XString_number_int(section + 1, 10);
+    if (!s) return NULL;
+    if (cache) XClassDelete(cache);
+    cache = s;
+    return cache;
+}
+
+/** @brief HeaderData 虚槽**基类缺省**（对标 Qt virtual headerData；
+ *         默认体在「Display 且已登记但图头未设」时给出 section+1 文本，
+ *         非 Display role 返回 NULL=无效——Qt 同款 role 门）。
+ *  @note orientation 以 int 编码：0=水平列头、1=垂直行头。越界 section
+ *        （xaim_headerSlot 返回 NULL）保持 NULL（既有 fail-closed 口径）。 */
+static const XString* VXAbstractItemModel_headerData(
+    const XAbstractItemModel* self, int section, int orientation, int role)
+{
+    XString** slot;
+    if (role != XItemDataRole_DisplayRole) return NULL;
+    slot = xaim_headerSlot(self, section, orientation);
+    if (slot && *slot) return *slot;
+    if (!slot) return NULL;
+    return xaim_headerDisplayFallback(section);
+}
+
+/** @brief HeaderData 虚槽对外入口（含 role）：按虚表槽分派。派生模型槽内
+ *         回落父类口径用 XClass_Parent(XAbstractItemModel,
+ *         EXAbstractItemModel_HeaderData,
+ *         const XString*(*)(const XAbstractItemModel*, int, int, int))。 */
+const XString* XAbstractItemModel_headerDataRole(const XAbstractItemModel* self,
+                                                 int section, int orientation,
+                                                 int role)
+{
+    if (!self || !XClassGetVtable((XClass*)self) ||
+        !XClassGetVirtualFunc(self, EXAbstractItemModel_HeaderData, bool))
+        return VXAbstractItemModel_headerData(self, section, orientation, role);
+    return XClassGetVirtualFunc(
+        self, EXAbstractItemModel_HeaderData,
+        const XString* (*)(const XAbstractItemModel*, int, int, int))(
+            self, section, orientation, role);
+}
+
 const XString* XAbstractItemModel_headerData(const XAbstractItemModel* self,
                                              int section, int orientation)
 {
-    XString** slot = xaim_headerSlot(self, section, orientation);
-    return (slot && *slot) ? *slot : NULL;
+    /* 对标 Qt `headerData(section, orientation)` 缺省 role=DisplayRole。 */
+    return XAbstractItemModel_headerDataRole(self, section, orientation,
+                                             XItemDataRole_DisplayRole);
 }
 
 const char* XAbstractItemModel_headerData_2(const XAbstractItemModel* self,
@@ -2636,56 +2868,65 @@ static bool VXAbstractItemModel_insertRows(XAbstractItemModel* self, int row,
                                            int count)
 {
     int64_t at;
+    XString** blanks = NULL;
+    XString** headBlanks = NULL;
     if (!self || row < 0 || row > self->m_rows || count <= 0) return false;
     /* 单元格：在 row*cols 处插入 count*cols 个空槽（元素回调保证复制
        语义安全；空槽以 NULL 填充）。0 列模型无单元格可插——行数照常
        增长（Qt 的 rowCount/columnCount 相互独立，0 列模型仍可有行）。 */
     at = (int64_t)row * self->m_cols;
+    /* 预分配全部可能失败的缓冲区：aboutTo 之后只做不可逆的数据搬移，
+       消除「信号已发却因 OOM 半途失败」的窗口（Qt beginInsertRows 的
+       义务由实现者保证 begin/end 成对，预分配是同款口径）。 */
     if (self->m_cols > 0) {
-        XString** blanks = (XString**)XCalloc_System(
+        blanks = (XString**)XCalloc_System(
             (size_t)count * (size_t)self->m_cols, sizeof(XString*));
         if (!blanks) return false;
-        if (!XVector_insert_1_base(&self->m_cells, at, blanks,
-                                   (size_t)count * (size_t)self->m_cols)) {
-            XFree_System(blanks);
-            return false;
-        }
-        XFree_System(blanks);
     }
+    headBlanks = (XString**)XCalloc_System((size_t)count, sizeof(XString*));
+    if (!headBlanks) {
+        if (blanks) XFree_System(blanks);
+        return false;
+    }
+    /* 〔2026-12-11 MODEL 复核·finding rowsAboutToBeInserted〕Qt
+       beginInsertRows（qabstractitemmodel.cpp:2889-2897）先 emit
+       rowsAboutToBeInserted，模型随后才改底层数据；本入口旧实现先插
+       cells/headers/roles 再发 aboutTo ⇒ 处理器读到已平移的格子。现把
+       aboutTo 移到**任何数据变更之前**，处理器可见插入前的旧值与旧行数
+       （m_rows 尚未 ++）。 */
+    xaim_emitRows(
+        self, (size_t)XAbstractItemModel_rowsAboutToBeInserted_signal, row,
+        row + count - 1);
+    if (self->m_cols > 0 &&
+        !XVector_insert_1_base(&self->m_cells, at, blanks,
+                               (size_t)count * (size_t)self->m_cols)) {
+        /* 极端 OOM（容量增长失败）：数据未改、m_rows 未增、无 rowsInserted。
+           aboutTo 已发无法撤回，属框架级 begin/end 义务的实现者边界。 */
+        XFree_System(blanks);
+        XFree_System(headBlanks);
+        return false;
+    }
+    if (blanks) XFree_System(blanks);
     /* 行头：在 row 处插入 count 个空槽，**与旧行数无关**——此前门限
        `m_rows > 0` 使空模型插行后行头表长度为 0，headerData(row,1)
-       永远越界（行头长度恒等于行数的不变式被破坏）。失败则回滚单元格
-       插入，保持不变式。 */
-    {
-        XString** headBlanks = (XString**)XCalloc_System((size_t)count,
-                                                         sizeof(XString*));
-        bool ok = headBlanks != NULL;
-        if (ok) {
-            ok = XVector_insert_1_base(&self->m_vHeader, row, headBlanks,
-                                       (size_t)count);
-            XFree_System(headBlanks);
-        }
-        if (!ok) {
-            if (self->m_cols > 0)
-                XVector_remove_base(&self->m_cells, at,
-                                    (int64_t)count * self->m_cols);
-            return false;
-        }
+       永远越界（行头长度恒等于行数的不变式被破坏）。 */
+    if (!XVector_insert_1_base(&self->m_vHeader, row, headBlanks,
+                               (size_t)count)) {
+        if (self->m_cols > 0)
+            XVector_remove_base(&self->m_cells, at,
+                                (int64_t)count * self->m_cols);
+        XFree_System(headBlanks);
+        return false;
     }
-    /* GAP-05：行平移与 m_cells 插空同窗口（aboutTo 发射前 ⇒ 信号处理器
-       可见一致态）。此处位于全部可失败步骤（m_cells 插入 + 行头插入）
-       之后 ⇒ 上面的失败回滚分支（撤销 m_cells 插入）不可能留下已平移的
-       逐角色条目，无需 un-rekey（评审「回滚路径」收口）。 */
+    XFree_System(headBlanks);
+    /* GAP-05：逐角色条目平移，与 m_cells 插空同窗口（aboutTo 之后、
+       rowsInserted 之前 ⇒ 信号处理器可见一致态）。 */
     {
         XAimRemapShift ctx;
         ctx.at = row;
         ctx.count = count;
         xaim_roleCellsRemap(self, xaim_remapShiftRows, &ctx);
     }
-    /* begin/end 两段式（闭区间 first..last）：aboutTo 在行数生效前发。 */
-    xaim_emitRows(
-        self, (size_t)XAbstractItemModel_rowsAboutToBeInserted_signal, row,
-        row + count - 1);
     self->m_rows += count;
     xaim_emitRows(self, (size_t)XAbstractItemModel_rowsInserted_signal, row,
                   row + count - 1);
@@ -2717,7 +2958,10 @@ static bool VXAbstractItemModel_removeRows(XAbstractItemModel* self, int row,
 {
     int64_t at;
     if (!self || row < 0 || row >= self->m_rows || count <= 0) return false;
-    if (count > self->m_rows - row) count = self->m_rows - row;
+    /* 〔2026-12-11 MODEL 复核·finding removeRows〕越界 count 直接 false、
+       一行不删、不发信号（旧实现夹取后返回 true ⇒ 谎报成功删了不存在的
+       行；Qt 语义为整次操作失败）。 */
+    if (count > self->m_rows - row) return false;
     xaim_emitRows(
         self, (size_t)XAbstractItemModel_rowsAboutToBeRemoved_signal, row,
         row + count - 1);
@@ -2765,35 +3009,89 @@ bool XAbstractItemModel_removeRows(XAbstractItemModel* self, int row,
 static bool VXAbstractItemModel_insertColumns(XAbstractItemModel* self,
                                               int column, int count)
 {
-    int k;
+    int r;
+    int rr;
+    int newCols;
+    XString** headBlanks;
+    XString** rowBlanks;
+    XString** bulkBlanks = NULL;
     if (!self || column < 0 || column > self->m_cols || count <= 0)
         return false;
+    newCols = self->m_cols + count;
+    /* 〔2026-12-11 MODEL 复核·finding insertColumns〕预分配全部缓冲区
+       （aboutTo 之后不再有可失败的分配），并在**任何数据变更之前**发
+       columnsAboutToBeInserted（Qt beginInsertColumns 契约）。 */
+    headBlanks = (XString**)XCalloc_System((size_t)count, sizeof(XString*));
+    rowBlanks = (XString**)XCalloc_System((size_t)count, sizeof(XString*));
+    if (!headBlanks || !rowBlanks) {
+        if (headBlanks) XFree_System(headBlanks);
+        if (rowBlanks) XFree_System(rowBlanks);
+        return false;
+    }
+    if (self->m_cols == 0 && self->m_rows > 0) {
+        bulkBlanks = (XString**)XCalloc_System(
+            (size_t)self->m_rows * (size_t)count, sizeof(XString*));
+        if (!bulkBlanks) {
+            XFree_System(headBlanks);
+            XFree_System(rowBlanks);
+            return false;
+        }
+    }
     xaim_emitRows(
         self, (size_t)XAbstractItemModel_columnsAboutToBeInserted_signal,
         column, column + count - 1);
-    /* 逐列插入（单列一步）：行主序扁平向量上，从末行向前在每行
-       column 位插入一个空槽（行距随已插入列数同步加一），避免整段
-       搬移的索引换算。 */
-    for (k = 0; k < count; ++k) {
-        int r;
-        XString* blank = NULL;
-        for (r = self->m_rows - 1; r >= 0; --r) {
-            XVector_insert_2(&self->m_cells,
-                             (int64_t)r * (self->m_cols + 1) + column,
-                             &blank);
-        }
-        ++self->m_cols;
-    }
-    /* 列头：在 column 处插入 count 个空槽。 */
-    if (self->m_cols > 0) {
-        XString** headBlanks = (XString**)XCalloc_System(
-            (size_t)count, sizeof(XString*));
-        if (headBlanks) {
-            XVector_insert_1_base(&self->m_hHeader, column, headBlanks,
-                                  (size_t)count);
+    if (self->m_cols == 0) {
+        /* 0 列模型一次性扩到 rows*count 个空槽——逐行往长度 0 的向量
+           按下标插会失败/错位（旧实现正是此处只对第 0 行插对）。 */
+        if (self->m_rows > 0 &&
+            !XVector_insert_1_base(&self->m_cells, 0, bulkBlanks,
+                                   (size_t)self->m_rows * (size_t)count)) {
+            XFree_System(bulkBlanks);
             XFree_System(headBlanks);
+            XFree_System(rowBlanks);
+            return false;
+        }
+    } else {
+        /* 行主序：按**新行距 newCols** 升序逐行插入 count 个空槽。已处理
+           行都在当前行之前、其偏移已计入新行距 ⇒ r*newCols+column 正是
+           当前布局下第 r 行的插入位。旧实现用 r*(m_cols+1) 且 m_cols 逐
+           轮自增 ⇒ 同一行位被重复加一，r>0 全部错位；且忽略
+           XVector_insert_2 返回值。失败则逆序回滚已处理行。 */
+        for (r = 0; r < self->m_rows; ++r) {
+            if (!XVector_insert_1_base(&self->m_cells,
+                                       (int64_t)r * newCols + column,
+                                       rowBlanks, (size_t)count)) {
+                for (rr = r - 1; rr >= 0; --rr)
+                    XVector_remove_base(&self->m_cells,
+                                        (int64_t)rr * newCols + column,
+                                        (int64_t)count);
+                XFree_System(headBlanks);
+                XFree_System(rowBlanks);
+                return false;
+            }
         }
     }
+    if (bulkBlanks) XFree_System(bulkBlanks);
+    XFree_System(rowBlanks);
+    /* 列头：在 column 处插入 count 个空槽。 */
+    if (!XVector_insert_1_base(&self->m_hHeader, column, headBlanks,
+                               (size_t)count)) {
+        /* 回滚单元格插入，保持列头长度==列数的不变式。 */
+        if (self->m_cols == 0) {
+            if (self->m_rows > 0)
+                XVector_remove_base(&self->m_cells, 0,
+                                    (int64_t)self->m_rows * count);
+        } else {
+            for (rr = self->m_rows - 1; rr >= 0; --rr)
+                XVector_remove_base(&self->m_cells,
+                                    (int64_t)rr * newCols + column,
+                                    (int64_t)count);
+        }
+        XFree_System(headBlanks);
+        return false;
+    }
+    XFree_System(headBlanks);
+    self->m_cols = newCols;
     /* GAP-05：列平移（≥column 的坐标 +count），与单元格列位搬移同窗口。 */
     {
         XAimRemapShift ctx;
@@ -2832,20 +3130,26 @@ static bool VXAbstractItemModel_removeColumns(XAbstractItemModel* self,
     int k;
     if (!self || column < 0 || column >= self->m_cols || count <= 0)
         return false;
-    if (count > self->m_cols - column) count = self->m_cols - column;
+    /* 〔2026-12-11 MODEL 复核·finding removeColumns〕越界 count 直接
+       false、一列不删、不发信号（旧实现夹取后返回 true）。 */
+    if (count > self->m_cols - column) return false;
     xaim_emitRows(
         self, (size_t)XAbstractItemModel_columnsAboutToBeRemoved_signal,
         column, column + count - 1);
     for (k = 0; k < count; ++k) {
         int r;
         for (r = self->m_rows - 1; r >= 0; --r) {
-            /* 元素回调对被移除格逐个释放；行距随已移除列数同步减一。 */
+            /* 元素回调对被移除格逐个释放。删除位用**旧行距** r*m_cols
+               （本轮尚未 --m_cols）；降序遍历保证已处理的后续行不影响
+               前面行的偏移。旧实现用新行距 (m_cols-1) ⇒ r>0 删错列。
+               column+count<=旧列数 ⇒ 位置恒合法；XVector_remove_base
+               返回 void（越界自身即无操作），与 removeRows 同款直接调用。 */
             XVector_remove_base(&self->m_cells,
-                                (int64_t)r * (self->m_cols - 1) + column, 1);
+                                (int64_t)r * self->m_cols + column, 1);
         }
         --self->m_cols;
     }
-    XVector_remove_base(&self->m_hHeader, column, count);
+    XVector_remove_base(&self->m_hHeader, column, (int64_t)count);
     /* GAP-05：区间 [column,column+count) 的逐角色条目剪除、其后平移
        -count——与单元格列移除同窗口（columnsRemoved 发射前）。 */
     {
@@ -3255,10 +3559,12 @@ static bool xaim_regexHit(const XRegularExpression* rx, bool rxValid,
 }
 #endif /* XRegularExpression_ON */
 
-int XAbstractItemModel_match(const XAbstractItemModel* self, int startRow,
-                             int startCol, int role, const char* value,
-                             int flags, int* outRows, int* outCols,
-                             int maxHits)
+/** @brief match 虚槽**基类缺省**（原公开入口函数体原样搬入；默认体=现行
+ *         为；对标 Qt qabstractitemmodel.h:324 virtual match）。 */
+static int VXAbstractItemModel_match(const XAbstractItemModel* self,
+                                     int startRow, int startCol, int role,
+                                     const char* value, int flags,
+                                     int* outRows, int* outCols, int maxHits)
 {
     int rows;
     int found = 0;
@@ -3396,6 +3702,28 @@ int XAbstractItemModel_match(const XAbstractItemModel* self, int startRow,
     if (rx) XClassDelete(rx);
 #endif
     return found;
+}
+
+/** @brief match 虚槽对外入口：按虚表槽分派（对标 virtual match）。派生模型
+ *         槽内回落父类口径用 XClass_Parent(XAbstractItemModel,
+ *         EXAbstractItemModel_Match,
+ *         int(*)(const XAbstractItemModel*, int, int, int, const char*, int,
+ *         int*, int*, int))。 */
+int XAbstractItemModel_match(const XAbstractItemModel* self, int startRow,
+                             int startCol, int role, const char* value,
+                             int flags, int* outRows, int* outCols,
+                             int maxHits)
+{
+    if (!self || !XClassGetVtable((XClass*)self) ||
+        !XClassGetVirtualFunc(self, EXAbstractItemModel_Match, bool))
+        return VXAbstractItemModel_match(self, startRow, startCol, role,
+                                         value, flags, outRows, outCols,
+                                         maxHits);
+    return XClassGetVirtualFunc(
+        self, EXAbstractItemModel_Match,
+        int (*)(const XAbstractItemModel*, int, int, int, const char*, int,
+                int*, int*, int))(self, startRow, startCol, role, value, flags,
+                                  outRows, outCols, maxHits);
 }
 
 /** @brief span 虚槽的基类缺省实现（对标 Qt 6.8：span 是 virtual，

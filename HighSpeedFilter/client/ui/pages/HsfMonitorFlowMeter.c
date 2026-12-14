@@ -723,7 +723,7 @@ static void fmMakeLabel(XLabel* lb, XWidget* parent, const char* text,
 static void fmGaugeInit(HsfFmGauge* g, HsfFmPage* owner, XWidget* parent,
                         int slot, const char* title, const char* unit)
 {
-    memset(g, 0, sizeof(*g));
+    XMemset(g, 0, sizeof(*g));
     XWidget_init(&g->m_canvas, parent, 0);
     XClassGetVtable(&g->m_canvas) = fmGaugeClassInit();
     g->m_owner = owner;
@@ -811,7 +811,7 @@ static void fmRefresh(HsfFmPage* p)
     bool gaugeSignalChanged;
 
     if (!p) return;
-    memset(&cur, 0, sizeof(cur));
+    XMemset(&cur, 0, sizeof(cur));
     cur.m_flowUnit = 0xFF;
     cur.m_totalUnit = 0xFF;
     if (p->m_prov && p->m_prov->snapshot) {

@@ -149,7 +149,7 @@ XVtable* XHostInfo_class_init(void)
 
 void XHostInfo_init(XHostInfo* info) {
     if (!info) return;
-    memset(((XClass*)info) + 1, 0, sizeof(XHostInfo) - sizeof(XClass));
+    XMemset(((XClass*)info) + 1, 0, sizeof(XHostInfo) - sizeof(XClass));
     XClass_init((XClass*)info);
     XClassGetVtable(info) = XHostInfo_class_init();
     info->m_addresses = XVector_create(sizeof(XHostAddress));

@@ -120,7 +120,7 @@ bool XAccessControlCodec_accountFromBson(XAccountSnapshot* out,
 {
     XBsonDocument* doc;
     if (!out) return false;
-    memset(out, 0, sizeof(*out));
+    XMemset(out, 0, sizeof(*out));
     if (!data || size == 0) return false;
     doc = XBsonDocument_create();
     if (!doc) return false;
@@ -138,7 +138,7 @@ bool XAccessControlCodec_accountFromJson(XAccountSnapshot* out,
 {
     XBsonDocument* doc;
     if (!out) return false;
-    memset(out, 0, sizeof(*out));
+    XMemset(out, 0, sizeof(*out));
     if (!data || size == 0) return false;
     doc = accessCodecJsonToDoc(data, size);
     if (!doc) return false;
@@ -249,7 +249,7 @@ bool XAccessControlCodec_permPolicyFromBson(XPermPolicySnapshot* out,
 {
     XBsonDocument* doc;
     if (!out) return false;
-    memset(out, 0, sizeof(*out));
+    XMemset(out, 0, sizeof(*out));
     if (!data || size == 0) return false;
     doc = XBsonDocument_create();
     if (!doc) return false;
@@ -267,7 +267,7 @@ bool XAccessControlCodec_permPolicyFromJson(XPermPolicySnapshot* out,
 {
     XBsonDocument* doc;
     if (!out) return false;
-    memset(out, 0, sizeof(*out));
+    XMemset(out, 0, sizeof(*out));
     if (!data || size == 0) return false;
     doc = accessCodecJsonToDoc(data, size);
     if (!doc) return false;
@@ -331,7 +331,7 @@ bool XAccessControlCodec_loginPolicyFromBson(XLoginPolicySnapshot* out,
 {
     XBsonDocument* doc;
     if (!out) return false;
-    memset(out, 0, sizeof(*out));
+    XMemset(out, 0, sizeof(*out));
     if (!data || size == 0) return false;
     doc = XBsonDocument_create();
     if (!doc) return false;
@@ -349,7 +349,7 @@ bool XAccessControlCodec_loginPolicyFromJson(XLoginPolicySnapshot* out,
 {
     XBsonDocument* doc;
     if (!out) return false;
-    memset(out, 0, sizeof(*out));
+    XMemset(out, 0, sizeof(*out));
     if (!data || size == 0) return false;
     doc = accessCodecJsonToDoc(data, size);
     if (!doc) return false;

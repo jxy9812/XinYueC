@@ -221,7 +221,7 @@ static bool test_sax_boundaries(void)
     XString_append_utf8(&sheetXml,
         "</t></is></c><c r=\"C1\"><f>1+1</f><v>2</v></c></row></sheetData></worksheet>");
     SaxResult result;
-    memset(&result, 0, sizeof(result));
+    XMemset(&result, 0, sizeof(result));
     CHECK(XReadSax_readSheetXml((const uint8_t*)XString_toUtf8(&sheetXml),
           strlen(XString_toUtf8(&sheetXml)), shared, NULL, collect_cell, &result),
           "SAX 解析工作表 XML");
@@ -390,7 +390,7 @@ static bool test_zip_roundtrip(void)
     CHECK(fileReader && XZipReader_exists(fileReader), "从文件识别有效 ZIP");
     XByteArray* first = fileReader ? XZipReader_fileData(fileReader, firstName) : NULL;
     CHECK(first && XByteArray_size_base((XContainer*)first) == sizeof(firstData) - 1 &&
-          memcmp(XByteArray_data(first), firstData, sizeof(firstData) - 1) == 0,
+          XMemcmp(XByteArray_data(first), firstData, sizeof(firstData) - 1) == 0,
           "读取首条目并通过 CRC 校验");
     XByteArray* empty = fileReader ? XZipReader_fileData(fileReader, emptyName) : NULL;
     CHECK(empty && XByteArray_size_base((XContainer*)empty) == 0,
@@ -406,7 +406,7 @@ static bool test_zip_roundtrip(void)
     CHECK(memoryReader && XZipReader_exists(memoryReader), "从内存创建 ZIP 读取器");
     XByteArray* second = memoryReader ? XZipReader_fileData(memoryReader, secondName) : NULL;
     CHECK(second && XByteArray_size_base((XContainer*)second) == sizeof(secondData) &&
-          memcmp(XByteArray_data(second), secondData, sizeof(secondData)) == 0,
+          XMemcmp(XByteArray_data(second), secondData, sizeof(secondData)) == 0,
           "内存 ZIP 正确读取二进制条目");
     if (second) XClassDelete(second);
     if (memoryReader) XZipReader_delete(memoryReader);
@@ -634,7 +634,7 @@ static bool test_chart_drawing_roundtrip(void)
     XByteArray* extracted = XByteArray_create();
     CHECK(XDrawingAnchor_getPicture(anchor, extracted) &&
           XByteArray_size_base((XContainer*)extracted) == sizeof(picture) &&
-          memcmp(XByteArray_data(extracted), picture, sizeof(picture)) == 0,
+          XMemcmp(XByteArray_data(extracted), picture, sizeof(picture)) == 0,
           "锚点返回图片字节副本");
     XClassDelete(extracted);
 
@@ -808,7 +808,7 @@ static bool test_support_modules(void)
           "共享字符串 XML 写出准确计数、富文本格式和转义文本");
     XSharedStrings* loadedStrings = XSharedStrings_create(XAbstractOOXmlFile_F_LoadFromExists);
     uint8_t* exactSharedXml = (uint8_t*)XMalloc_System(xmlLength);
-    if (exactSharedXml) memcpy(exactSharedXml, xml, xmlLength);
+    if (exactSharedXml) XMemcpy(exactSharedXml, xml, xmlLength);
     CHECK(loadedStrings && exactSharedXml &&
           XSharedStrings_loadFromXmlData(loadedStrings, exactSharedXml, xmlLength) &&
           XSharedStrings_count(loadedStrings) == 4 &&
@@ -914,13 +914,13 @@ static bool test_support_modules(void)
         0xaf, 0x83, 0x1f, 0x8c, 0x76, 0x5a, 0xc2, 0xae
     };
     CHECK(media && XMediaFile_contentsSize(media) == sizeof(mediaBytes) &&
-          memcmp(XMediaFile_contents(media), mediaBytes, sizeof(mediaBytes)) == 0 &&
+          XMemcmp(XMediaFile_contents(media), mediaBytes, sizeof(mediaBytes)) == 0 &&
           XString_compare(XMediaFile_suffix(media), mediaSuffix) == XCompare_Equality &&
           XString_compare(XMediaFile_mimeType(media), mediaMime) == XCompare_Equality &&
           XString_compare(XMediaFile_fileName(media), mediaName) == XCompare_Equality &&
           XMediaFile_isIndexValid(media) && XMediaFile_index(media) == 7 &&
           mediaKeyLength == sizeof(expectedMediaMd5) &&
-          memcmp(mediaKey, expectedMediaMd5, sizeof(expectedMediaMd5)) == 0,
+          XMemcmp(mediaKey, expectedMediaMd5, sizeof(expectedMediaMd5)) == 0,
           "媒体文件完整保存二进制、元数据、索引和内容键");
     XMediaFile_set(media, NULL, 1, NULL, NULL);
     CHECK(XMediaFile_contentsSize(media) == sizeof(mediaBytes),
@@ -1043,14 +1043,14 @@ static bool test_support_modules(void)
     const char* unicodeXml = "<root><name>中文 &amp; UTF-8</name></root>";
     size_t unicodeLength = strlen(unicodeXml);
     uint8_t* exactXml = (uint8_t*)XMalloc_System(unicodeLength);
-    memcpy(exactXml, unicodeXml, unicodeLength);
+    XMemcpy(exactXml, unicodeXml, unicodeLength);
     XSimpleOOXmlFile* simple = XSimpleOOXmlFile_create(XAbstractOOXmlFile_F_LoadFromExists);
     CHECK(simple && XSimpleOOXmlFile_loadFromXmlData(simple, exactXml, unicodeLength),
           "SimpleOOXmlFile 从无 NUL 的定长数据加载");
     uint8_t* simpleData = NULL;
     size_t simpleLength = 0;
     CHECK(simple && XSimpleOOXmlFile_saveToXmlData(simple, &simpleData, &simpleLength) &&
-          simpleLength == unicodeLength && memcmp(simpleData, unicodeXml, unicodeLength) == 0,
+          simpleLength == unicodeLength && XMemcmp(simpleData, unicodeXml, unicodeLength) == 0,
           "SimpleOOXmlFile 按 UTF-8 字节数完整保存中文 XML");
     XEXCEL_TMP_PATH(simplePath, "xinyue_simple_ooxml.xml");
     XSimpleOOXmlFile* simpleFromFile = XSimpleOOXmlFile_create(XAbstractOOXmlFile_F_LoadFromExists);
@@ -1071,7 +1071,7 @@ static bool test_support_modules(void)
     uint8_t* themeData = NULL;
     size_t themeLength = 0;
     CHECK(theme && XTheme_saveToXmlData(theme, &themeData, &themeLength) &&
-          themeLength == unicodeLength && memcmp(themeData, unicodeXml, unicodeLength) == 0,
+          themeLength == unicodeLength && XMemcmp(themeData, unicodeXml, unicodeLength) == 0,
           "Theme 按 UTF-8 字节数完整保存中文 XML");
     if (themeData) XFree_System(themeData);
     if (theme) XTheme_delete(theme);
@@ -1267,7 +1267,7 @@ static bool test_worksheet_features_roundtrip(void)
           !strstr((const char*)contentXml, "chartshhet"),
           "ContentTypes 使用传入路径并输出正确 Chartsheet MIME");
     uint8_t* exactContentXml = (uint8_t*)XMalloc_System(contentLength);
-    if (exactContentXml) memcpy(exactContentXml, contentXml, contentLength);
+    if (exactContentXml) XMemcpy(exactContentXml, contentXml, contentLength);
     XContentTypes* loadedContentTypes = XContentTypes_create();
     uint8_t* loadedContentXml = NULL;
     size_t loadedContentLength = 0;
@@ -1672,7 +1672,7 @@ static bool test_document_device_and_images(void)
     CHECK(loaded && XDocument_getImageAt(loaded, 4, 5, loadedImage) &&
           XByteArray_size_base((XContainer*)loadedImage) ==
           XByteArray_size_base((XContainer*)originalImage) &&
-          memcmp(XByteArray_data(loadedImage), XByteArray_data(originalImage),
+          XMemcmp(XByteArray_data(loadedImage), XByteArray_data(originalImage),
                  XByteArray_size_base((XContainer*)originalImage)) == 0,
           "设备往返恢复图片字节与锚点位置");
     XClassDelete(originalImage);

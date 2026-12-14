@@ -13,6 +13,7 @@
  *   本文件独立成 TU（UTF-8）：XCanTest.c 为 GBK 混编文件，不再往里加中文。
  ******************************************************************************************/
 #include "XCan_config.h"
+#include "XMemory.h"
 #include "XDevice_config.h"
 #if XPROTOCOL_ON && XCAN_ON && XCAN_DEVICE_ON
 #include "XCanIoModule.h"
@@ -132,7 +133,7 @@ static bool ioRunAllInner(void)
                  "NULL/空不命中（缺省后端）");
 
         /* 编码：标准数据帧 t20120101AB\r */
-        memset(&f, 0, sizeof(f));
+        XMemset(&f, 0, sizeof(f));
         f.m_id = 0x201u;
         f.m_idFormat = XCanIdFormat_Standard;
         f.m_type = XCanFrameType_Data;
@@ -140,28 +141,28 @@ static bool ioRunAllInner(void)
         f.m_data[0] = 0x01u;
         f.m_data[1] = 0xABu;
         n = XCanSlcan_encodeFrame(line, sizeof(line), &f);
-        IO_CHECK(n == 10 && memcmp(line, "t201201AB\r", 10u) == 0,
+        IO_CHECK(n == 10 && XMemcmp(line, "t201201AB\r", 10u) == 0,
                  "标准数据帧编码 t201201AB");
         /* 编码：扩展帧 T + 8hex */
-        memset(&f, 0, sizeof(f));
+        XMemset(&f, 0, sizeof(f));
         f.m_id = 0x18FF0102u;
         f.m_idFormat = XCanIdFormat_Extended;
         f.m_type = XCanFrameType_Data;
         f.m_length = 1u;
         f.m_data[0] = 0x55u;
         n = XCanSlcan_encodeFrame(line, sizeof(line), &f);
-        IO_CHECK(n == 13 && memcmp(line, "T18FF0102155\r", 13u) == 0,
+        IO_CHECK(n == 13 && XMemcmp(line, "T18FF0102155\r", 13u) == 0,
                  "扩展数据帧编码 T18FF0102155");
         /* 编码：标准远程帧 r（无数据段） */
-        memset(&f, 0, sizeof(f));
+        XMemset(&f, 0, sizeof(f));
         f.m_id = 0x123u;
         f.m_idFormat = XCanIdFormat_Standard;
         f.m_type = XCanFrameType_Remote;
         f.m_length = 1u;
         n = XCanSlcan_encodeFrame(line, sizeof(line), &f);
-        IO_CHECK(n == 6 && memcmp(line, "r1231\r", 6u) == 0, "远程帧编码 r1231");
+        IO_CHECK(n == 6 && XMemcmp(line, "r1231\r", 6u) == 0, "远程帧编码 r1231");
         /* 编码负形：FD 长度 9 / 错误帧 */
-        memset(&f, 0, sizeof(f));
+        XMemset(&f, 0, sizeof(f));
         f.m_id = 0x201u;
         f.m_type = XCanFrameType_Data;
         f.m_length = 9u;
@@ -188,7 +189,7 @@ static bool ioRunAllInner(void)
         IO_CHECK(!XCanSlcan_parseLine("t201zz", 6u, &f), "坏 hex 拒");
         IO_CHECK(!XCanSlcan_parseLine("t201", 4u, &f), "截断行拒");
         /* 编码→解析往返一致 */
-        memset(&f, 0, sizeof(f));
+        XMemset(&f, 0, sizeof(f));
         f.m_id = 0x456u;
         f.m_idFormat = XCanIdFormat_Standard;
         f.m_type = XCanFrameType_Data;
@@ -199,7 +200,7 @@ static bool ioRunAllInner(void)
             XCanFrame back;
             IO_CHECK(n > 0 && XCanSlcan_parseLine(line, (uint32_t)n - 1u, &back) &&
                      back.m_id == f.m_id && back.m_length == f.m_length &&
-                     memcmp(back.m_data, f.m_data, 4u) == 0,
+                     XMemcmp(back.m_data, f.m_data, 4u) == 0,
                      "编码→解析往返一致");
         }
     }
@@ -346,7 +347,7 @@ static bool ioRunAllInner(void)
         /* 2j. 总线状态详读（门面 busStatus + XDeviceCan 门面 TEC/REC） */
         {
             XCanStatus st;
-            memset(&st, 0xFF, sizeof(st));
+            XMemset(&st, 0xFF, sizeof(st));
             IO_CHECK(XCanBusDevice_hasBusStatus(dev), "hasBusStatus 可查");
             printf("  busStatus=%d（0=Unknown 1=Good 2=Warning 3=Error 4=BusOff）\n",
                    (int)XCanBusDevice_busStatus(dev));
@@ -365,7 +366,7 @@ static bool ioRunAllInner(void)
         {
             XCanFilter flt;
             uint32_t fid = 0u;
-            memset(&flt, 0, sizeof(flt));
+            XMemset(&flt, 0, sizeof(flt));
             flt.m_id = 0x201u;
             flt.m_mask = 0x7FFu;
             if (dev->m_nativeFd != XFD_INVALID) {

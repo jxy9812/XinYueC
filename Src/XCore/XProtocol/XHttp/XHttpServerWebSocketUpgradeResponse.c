@@ -65,7 +65,7 @@ xhttp_server_websocket_upgrade_response_create(
         (XHttpServerWebSocketUpgradeResponse*)XClass_Malloc(XHttpServerWebSocketUpgradeResponse);
     if (!self)
         return NULL;
-    memset(self, 0, sizeof(*self));
+    XMemset(self, 0, sizeof(*self));
     XClass_init((XClass*)self);
     XClassSetVtable(self, XHttpServerWebSocketUpgradeResponse);
     self->m_type = type;

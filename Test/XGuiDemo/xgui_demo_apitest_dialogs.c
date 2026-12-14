@@ -46,6 +46,7 @@
  *    实现：显示中 showMessage 只入队、空串短路、done 弹出下一条。
  */
 #include "xgui_demo_apitest.h"
+#include "XMemory.h"
 #include "XObject_Protected.h"
 
 #include <stdint.h>
@@ -173,7 +174,7 @@ static DlgSigRec g_dlgSig;
 
 static void dlg_sig_reset(void)
 {
-    memset(&g_dlgSig, 0, sizeof(g_dlgSig));
+    XMemset(&g_dlgSig, 0, sizeof(g_dlgSig));
 }
 
 /** @brief 信号载荷 XString* 借用拷贝进记录器（载荷由发射方释放）。 */
@@ -1207,10 +1208,17 @@ int xapi_dialogs_run(void)
             XAPI_EXPECT(XMessageBox_standardIcon(
                             XMessageBoxIcon_NoIcon) == NULL,
                         "standardIcon(NoIcon)==NULL（对标 Qt：NoIcon 映射空图标）");
-            XAPI_EXPECT((XMessageBox_standardIcon(
-                             XMessageBoxIcon_Information) != NULL) ==
-                        (XApplication_style() != NULL),
-                        "standardIcon(Information) 与样式存在性一致（对标 standardIcon 经当前样式生成；无样式环境恒 NULL）");
+            /* 回归锁（apitest-dialogs ASan 泄漏）：standardIcon 返回
+             * 调用方拥有的新堆对象，须先存指针、断言后再 XClassDelete；
+             * 直接在条件里丢弃即 Direct/Indirect leak。 */
+            {
+                XIcon* icon = XMessageBox_standardIcon(
+                    XMessageBoxIcon_Information);
+                XAPI_EXPECT((icon != NULL) ==
+                            (XApplication_style() != NULL),
+                            "standardIcon(Information) 与样式存在性一致（对标 standardIcon 经当前样式生成；无样式环境恒 NULL）");
+                if (icon) XClassDelete((XClass*)icon);
+            }
 
             /* aboutQt：已对齐 Qt 为真实阻塞弹窗（经 about/exec 收口），
              * 非阻塞 API 测试口径不直调（阻塞等待无输入源会挂起）。 */
@@ -1864,11 +1872,14 @@ int xapi_dialogs_run(void)
                 XClassDelete((XClass*)sg);
             }
 
-            /* ---- NULL 边界：getter 返回空副本可释放 ---- */
-            XAPI_EXPECT(XFileDialog_nameFilters(NULL) != NULL,
-                        "nameFilters(NULL) 返回空列表非 NULL（文档化：无效时返回空列表，调用方可释放）");
+            /* ---- NULL 边界：getter 返回空副本可释放 ----
+             * 回归锁（apitest-dialogs ASan 泄漏）：只取一次副本、
+             * 断言后即删（同文件 nameFilters(file) 两处既有套路）；
+             * 条件里再取一次而丢弃即 Direct/Indirect leak。 */
             {
                 XStringList* got = XFileDialog_nameFilters(NULL);
+                XAPI_EXPECT(got != NULL,
+                            "nameFilters(NULL) 返回空列表非 NULL（文档化：无效时返回空列表，调用方可释放）");
                 if (got) XClassDelete((XClass*)got);
             }
 

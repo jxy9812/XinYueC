@@ -213,6 +213,9 @@ int main(void)
         sp_expect(!XAbstractScrollArea_touchScrollEnabled(
                       (XAbstractScrollArea*)sa),
                   "5a 开关回读 false");
+        /* [2026-12-13 夹具根修] 前序 4a/4b 已把条推到 563（上限 600）：
+         * 期望 +60 被上限钳成 +37 ⇒ 假红。本段先归零再测量化步进。 */
+        XScrollBar_setValue(vsb, 0);
         vBefore = XScrollBar_value(vsb);
         ts = 80000;
         sp_step(xw2, XEVENT_TYPE_TOUCH_BEGIN, 25, 100, 180,

@@ -16,6 +16,7 @@
  *    （图形效果只断言挂摘/参数/包围盒 API 状态，不判像素）。
  */
 #include "xgui_demo_apitest.h"
+#include "XMemory.h"
 
 #include <string.h>
 
@@ -56,7 +57,7 @@ static struct
 
 static void core_sig_reset(void)
 {
-    memset(&g_core_sig, 0, sizeof(g_core_sig));
+    XMemset(&g_core_sig, 0, sizeof(g_core_sig));
 }
 
 /** @brief windowTitleChanged(title) 载荷为 XString*（见 XWidget.c 发射端）。 */
@@ -1233,6 +1234,15 @@ int xapi_core_run(void)
                             XString_equals(XWidget_locale(locChild), locName,
                                            XChar_CaseSensitive),
                         "unsetLocale 后子控件回到父控件区域（Qt 语义）");
+            /* 回归锁（unsetLocale UAF 2026-12-11）：顶层控件显式设置后
+             * unset，父链无区域 ⇒ after==NULL 分支，locale 必须回 NULL。
+             * 旧实现先 XClassDelete(self->m_locale) 再对已释放的 resolved
+             * 调 XString_equals（比较读已释放对象，ASan heap-use-after-free）；
+             * 本断言与子控件断言共同钉住「先比较、后释放」的新顺序
+             * （对标 Qt qwidget.cpp:5964-5969 unsetLocale/resolveLocale）。 */
+            XWidget_unsetLocale(locW);
+            XAPI_EXPECT(XWidget_locale(locW) == NULL,
+                        "顶层 unsetLocale 后 locale 回 NULL（父链无区域，after==NULL 分支）");
             /* 相同值重复设置：不动作（幂等）。 */
             XWidget_setLocale(locW, locName);
             XAPI_EXPECT(XWidget_locale(locW) != NULL &&
@@ -1585,11 +1595,24 @@ int xapi_core_run(void)
             XWidget_setGeometry(sub, 0, 0, 100, 100);
             XWidget_show(host);
             XWidget_show(sub);
-            XAPI_EXPECT(XWidget_visibleRegion(sub).count > 0,
-                        "visibleRegion：可见控件返回非空区域");
+            /* XWidget_visibleRegion 按值返回带堆矩形数组的深拷贝，所有权
+             * 转移调用方（XWidget.h 契约：每条出口须 XRegion_deinit 一次）；
+             * 此前直接读 .count 丢弃临时值 ⇒ 80B/1 alloc 泄漏（ASan 实测栈
+             * XRegion_intersectRectInto→region_reserve，2026-12-11 门禁）。
+             * 改为接住返回值、断言后逐次 deinit，断言本身不变。 */
+            {
+                XRegion vr = XWidget_visibleRegion(sub);
+                XAPI_EXPECT(vr.count > 0,
+                            "visibleRegion：可见控件返回非空区域");
+                XRegion_deinit(&vr);
+            }
             XWidget_hide(sub);
-            XAPI_EXPECT(XWidget_visibleRegion(sub).count == 0,
-                        "visibleRegion：隐藏控件返回空区域");
+            {
+                XRegion vr = XWidget_visibleRegion(sub);
+                XAPI_EXPECT(vr.count == 0,
+                            "visibleRegion：隐藏控件返回空区域");
+                XRegion_deinit(&vr);
+            }
             XClassDelete((XClass*)sub);
             XClassDelete((XClass*)host);
         }

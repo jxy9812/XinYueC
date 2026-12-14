@@ -367,7 +367,7 @@ static bool xhttp2_reserve(XHttp2HeaderList* self, size_t count)
                                                   capacity * sizeof(XHttp2HeaderField));
     if (!fields)
         return false;
-    memset(fields + self->m_capacity, 0,
+    XMemset(fields + self->m_capacity, 0,
            (capacity - self->m_capacity) * sizeof(XHttp2HeaderField));
     self->m_fields = fields;
     self->m_capacity = capacity;
@@ -430,7 +430,7 @@ void XHttp2HeaderList_init(XHttp2HeaderList* self)
 {
     if (!self)
         return;
-    memset(self, 0, sizeof(*self));
+    XMemset(self, 0, sizeof(*self));
     XClass_init((XClass*)self);
     XClassSetVtable(self, XHttp2HeaderList);
 }
@@ -482,7 +482,7 @@ static bool xhttp2_bytes_equal_literal(const XByteArray* value, const char* lite
 {
     size_t size = value ? XContainer_size_base((const XContainer*)value) : 0;
     size_t literalSize = literal ? strlen(literal) : 0;
-    return size == literalSize && (!size || memcmp(XByteArray_constData((XByteArray*)value), literal, size) == 0);
+    return size == literalSize && (!size || XMemcmp(XByteArray_constData((XByteArray*)value), literal, size) == 0);
 }
 
 static int xhttp2_static_exact(const XByteArray* name, const XByteArray* value)
@@ -792,7 +792,7 @@ static bool xhttp2_dynamic_prepend(XHttp2HeaderField** fields, size_t* size,
         *capacity = newCapacity;
     }
     if (*size > 0)
-        memmove(*fields + 1, *fields, *size * sizeof(**fields));
+        XMemmove(*fields + 1, *fields, *size * sizeof(**fields));
     (*fields)[0].m_name = nameCopy;
     (*fields)[0].m_value = valueCopy;
     ++*size;
@@ -897,7 +897,7 @@ void XHttp2HeaderEncoder_init(XHttp2HeaderEncoder* self)
 {
     if (!self)
         return;
-    memset(self, 0, sizeof(*self));
+    XMemset(self, 0, sizeof(*self));
     XClass_init((XClass*)self);
     XClassSetVtable(self, XHttp2HeaderEncoder);
     self->m_dynamicMaxSize = 4096;
@@ -939,7 +939,7 @@ static bool xhttp2_bytes_equal(const XByteArray* left, const XByteArray* right)
     size_t rightSize = right ? XContainer_size_base((const XContainer*)right) : 0;
     if (!left || !right || leftSize != rightSize)
         return false;
-    return leftSize == 0 || memcmp(XByteArray_constData((XByteArray*)left),
+    return leftSize == 0 || XMemcmp(XByteArray_constData((XByteArray*)left),
                                    XByteArray_constData((XByteArray*)right),
                                    leftSize) == 0;
 }
@@ -1124,7 +1124,7 @@ void XHttp2HeaderDecoder_init(XHttp2HeaderDecoder* self)
 {
     if (!self)
         return;
-    memset(self, 0, sizeof(*self));
+    XMemset(self, 0, sizeof(*self));
     XClass_init((XClass*)self);
     XClassSetVtable(self, XHttp2HeaderDecoder);
     self->m_dynamicMaxSize = 4096;

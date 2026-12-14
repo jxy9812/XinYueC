@@ -55,6 +55,7 @@
  * @author     XinYueC 团队
  ******************************************************************************/
 #include "XImage.h"
+#include "XMemory.h"
 #include "XPainter.h"
 #include "XFont.h"
 #include "XFontFace.h"
@@ -204,8 +205,8 @@ static bool covdiff_recClose(void* ud)
 
 static void covdiff_recSinkInit(XFontOutlineSink* sink, CovdiffRec* rec)
 {
-    memset(rec, 0, sizeof(*rec));
-    memset(sink, 0, sizeof(*sink));
+    XMemset(rec, 0, sizeof(*rec));
+    XMemset(sink, 0, sizeof(*sink));
     sink->userData = rec;
     sink->moveTo = covdiff_recMove;
     sink->lineTo = covdiff_recLine;
@@ -243,7 +244,7 @@ static int g_hardErrors;       /**< 环境性硬错误（GPU 不可用等）。 
 static uint32_t covdiff_fbits(float f)
 {
     uint32_t bits;
-    memcpy(&bits, &f, sizeof(bits));
+    XMemcpy(&bits, &f, sizeof(bits));
     return bits;
 }
 
@@ -288,8 +289,8 @@ static bool covdiff_compareProviderCase(const XFontFace* face,
     bool okB;
     covdiff_recSinkInit(&sinkA, &recA);
     covdiff_recSinkInit(&sinkB, &recB);
-    memset(&mA, 0, sizeof(mA));
-    memset(&mB, 0, sizeof(mB));
+    XMemset(&mA, 0, sizeof(mA));
+    XMemset(&mB, 0, sizeof(mB));
     /* 旧槽（无字号载体，scale=1.0 语义）。 */
     okA = XFontFace_loadOutlineGlyph_base(face, font, cp, &mA, &sinkA);
     /* 新槽：显式传同一 scale=1.0（见函数注：跨 scale 对照在 FT 下无
@@ -311,7 +312,7 @@ static bool covdiff_compareProviderCase(const XFontFace* face,
         return false;
     }
     /* 度量结构逐字节比对（advance/xMin/yMin/xMax/yMax 全域）。 */
-    if (memcmp(&mA, &mB, sizeof(mA)) != 0)
+    if (XMemcmp(&mA, &mB, sizeof(mA)) != 0)
     {
         ++g_providerMismatch;
         XPrintf("[covdiff][A-MISMATCH] px=%d U+%04X: metrics 不一致 "
@@ -366,7 +367,7 @@ static bool covdiff_checkScaleDomain(const XFontFace* face, const XFont* font)
 {
     XFontOutlineGlyphMetrics m;
     bool ok = true;
-    memset(&m, 0, sizeof(m));
+    XMemset(&m, 0, sizeof(m));
     /* 非法 scale（<=0/NaN/Inf）必须判负——包装函数校验先行。 */
     if (XFontFace_loadOutlineGlyphScaled_base(face, font, 0.0f, 0x41u, &m,
                                               NULL))
@@ -489,7 +490,7 @@ static bool covdiff_providerHasGlyph(const XFontFace* face,
                                      const XFont* font, uint32_t cp)
 {
     XFontOutlineGlyphMetrics m;
-    memset(&m, 0, sizeof(m));
+    XMemset(&m, 0, sizeof(m));
     return XFontFace_loadOutlineGlyph_base(face, font, cp, &m, NULL);
 }
 
@@ -629,7 +630,7 @@ int main(void)
     {
         const XFontFace* face = XFont_face(font);
         XFontFaceInfo info;
-        memset(&info, 0, sizeof(info));
+        XMemset(&info, 0, sizeof(info));
         if (!face || !XFontFace_info_base(face, font, &info) ||
             info.m_kind != XFontFace_Outline)
         {

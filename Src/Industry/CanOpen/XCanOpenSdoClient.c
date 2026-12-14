@@ -127,7 +127,7 @@ static bool sdoClientSendRequest(XCanOpenSdoClient* client, const XCanOpenSdoRep
     uint8_t payload[XCANOPEN_SDO_FRAME_DLC];
     bool ok;
     if (!client || !client->m_device || !reply) return false;
-    memset(payload, 0, sizeof(payload));
+    XMemset(payload, 0, sizeof(payload));
     if (reply->m_isWrite != 0u)
         ok = XCanOpenPdu_buildSdoWriteRequest(payload, reply->m_index, reply->m_subIndex,
                                               reply->m_data, reply->m_dataLen);

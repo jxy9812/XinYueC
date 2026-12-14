@@ -6,6 +6,7 @@
 * @note XUtf8StringView 是值类型，不分配堆内存，不涉及虚函数表。
 */
 #include "XUtf8StringView.h"
+#include "XMemory.h"
 #if XString_ON
 #include "XByteArrayView.h"   ///< 字节数组视图，用于从 XByteArrayView 构造
 #include "XStringView.h"      ///< 字符串视图，用于跨视图比较
@@ -16,15 +17,73 @@
 /* ============================== 内部辅助函数 ============================== */
 
 /**
-* @brief 判断 char 是否为空白字符
-* @details 委托库内 XChar_isSpace（外部依赖约束：字符分类/转换必须使用 XChar），
-*          字节先按无符号提升为 XChar。
-* @param ch 待判断的字符
-* @return true 为空白字符，false 为非空白字符
+* @brief 从 UTF-8 字节流解出一个完整码点（严格校验，失败即返回 false）。
+* @details trimmed 必须按**码点**判空白：单字节喂 XChar_isSpace 会把
+*          U+0085 等多字节字符的尾字节（0x85）误当 NEL 空白，裁掉合法文本。
+*          本函数只认最短编码、拒绝代理区与越界码点；非法序列由调用方
+*          当普通非空白字节处理（保守不裁剪）。
+* @param data 起始地址（非 NULL）。
+* @param remaining 可读字节数。
+* @param outCodepoint 解出的 Unicode 码点。
+* @param outLength 该码点的 UTF-8 字节数。
+* @return true=完整合法码点；false=截断/非法序列。
 */
-static bool is_white_space_char(char ch)
+static bool utf8_decode_codepoint(const char* data, int64_t remaining,
+                                  uint32_t* outCodepoint, int64_t* outLength)
 {
-    return XChar_isSpace((XChar)(uint8_t)ch);
+    unsigned char c;
+    uint32_t cp;
+    if (!data || !outCodepoint || !outLength || remaining <= 0)
+        return false;
+    c = (unsigned char)data[0];
+    if (c <= 0x7F)
+    {
+        *outCodepoint = c;
+        *outLength = 1;
+        return true;
+    }
+    if ((c & 0xE0) == 0xC0)
+    {
+        if (remaining < 2 || ((unsigned char)data[1] & 0xC0) != 0x80)
+            return false;
+        cp = ((uint32_t)(c & 0x1F) << 6) | (uint32_t)((unsigned char)data[1] & 0x3F);
+        if (cp < 0x80) /* overlong */
+            return false;
+        *outCodepoint = cp;
+        *outLength = 2;
+        return true;
+    }
+    if ((c & 0xF0) == 0xE0)
+    {
+        if (remaining < 3 || ((unsigned char)data[1] & 0xC0) != 0x80 ||
+            ((unsigned char)data[2] & 0xC0) != 0x80)
+            return false;
+        cp = ((uint32_t)(c & 0x0F) << 12) |
+             ((uint32_t)((unsigned char)data[1] & 0x3F) << 6) |
+             (uint32_t)((unsigned char)data[2] & 0x3F);
+        if (cp < 0x800 || (cp >= 0xD800 && cp <= 0xDFFF)) /* overlong/surrogate */
+            return false;
+        *outCodepoint = cp;
+        *outLength = 3;
+        return true;
+    }
+    if ((c & 0xF8) == 0xF0)
+    {
+        if (remaining < 4 || ((unsigned char)data[1] & 0xC0) != 0x80 ||
+            ((unsigned char)data[2] & 0xC0) != 0x80 ||
+            ((unsigned char)data[3] & 0xC0) != 0x80)
+            return false;
+        cp = ((uint32_t)(c & 0x07) << 18) |
+             ((uint32_t)((unsigned char)data[1] & 0x3F) << 12) |
+             ((uint32_t)((unsigned char)data[2] & 0x3F) << 6) |
+             (uint32_t)((unsigned char)data[3] & 0x3F);
+        if (cp < 0x10000 || cp > 0x10FFFF) /* overlong/越界 */
+            return false;
+        *outCodepoint = cp;
+        *outLength = 4;
+        return true;
+    }
+    return false;
 }
 
 /**
@@ -521,7 +580,7 @@ bool XUtf8StringView_equal(const XUtf8StringView* self, const XUtf8StringView* o
 
     if (cs == 1) /* CaseSensitive */
     {
-        return (memcmp(self->m_data, other->m_data, (size_t)self->m_size) == 0);
+        return (XMemcmp(self->m_data, other->m_data, (size_t)self->m_size) == 0);
     }
 
     /* CaseInsensitive */
@@ -579,10 +638,39 @@ XUtf8StringView XUtf8StringView_trimmed(const XUtf8StringView* self)
     int64_t start = 0;
     int64_t end = self->m_size - 1;
 
-    while (start <= end && is_white_space_char(self->m_data[start]))
-        start++;
-    while (end >= start && is_white_space_char(self->m_data[end]))
-        end--;
+    /* 左缘：按完整 UTF-8 码点判空白（ASCII 走 1 字节快路径）。 */
+    while (start <= end)
+    {
+        uint32_t cp;
+        int64_t len;
+        if (!utf8_decode_codepoint(self->m_data + start, end - start + 1,
+                                   &cp, &len))
+            break;
+        if (cp > 0xFFFF || !XChar_isSpace((XChar)cp))
+            break;
+        start += len;
+    }
+    /* 右缘：先回退连续字节找到码点起始（UTF-8 最长 4 字节 ⇒ 最多回退 3
+     * 个连续字节），再整体判断；0x85 等尾字节不得单独当空白（否则
+     * U+0105 这类合法字符会被裁掉尾部）。 */
+    while (end >= start)
+    {
+        int64_t cpStart = end;
+        uint32_t cp;
+        int64_t len;
+        while (cpStart > start &&
+               ((unsigned char)self->m_data[cpStart] & 0xC0) == 0x80 &&
+               end - cpStart < 3)
+            --cpStart;
+        if (!utf8_decode_codepoint(self->m_data + cpStart, end - cpStart + 1,
+                                   &cp, &len))
+            break;
+        if (cpStart + len != end + 1)
+            break; /* 非法/截断序列：保守不裁剪 */
+        if (cp > 0xFFFF || !XChar_isSpace((XChar)cp))
+            break;
+        end = cpStart - 1;
+    }
 
     if (start > end)
     {

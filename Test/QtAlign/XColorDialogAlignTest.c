@@ -513,4 +513,77 @@ XQ_TEST(XColorDialog, setCustomColorOutOfRangeNotPersisted)
 
 #endif /* XSETTINGS_ON */
 
+/* [2026-12-11 第五波 WIDGET] standardColor 归一为不透明 RGB：
+ * Qt setter 存 color.rgba()（qcolordialog.cpp:555-557），getter 经
+ * QColor(QRgb) 忽略 alpha 位、恒置 255（qcolor.cpp:728-736）。旧 X
+ * 原样存整个 XColor ⇒ 半透明值被 getter 原样吐回。 */
+XQ_TEST(XColorDialog, standardColorNormalizesToOpaqueRgb)
+{
+    XColorDialog* dlg = XColorDialog_create(NULL, 0);
+    XColor semi = XColor_create_rgb(10, 20, 30, 77);
+    XColor got;
+    XQ_REQUIRE(dlg != NULL);
+    XColorDialog_setStandardColor(dlg, 0, semi);
+    got = XColorDialog_standardColor(dlg, 0);
+    XQ_EQ_I64(XColor_red(&got), 10);
+    XQ_EQ_I64(XColor_green(&got), 20);
+    XQ_EQ_I64(XColor_blue(&got), 30);
+    XQ_EQ_I64(XColor_alpha(&got), 255);
+    XClassDelete((XClass*)dlg);
+}
+
+/* [2026-12-11 第五波 WIDGET] currentColorChanged 载荷按 ShowAlphaChannel
+ * 归一、仅有效色变化才发（qcolordialog.cpp:1483-1488）。旧 X 原样发 ⇒
+ * 未开 alpha 通道时仅 alpha 不同也发一信号且载荷带假 alpha。 */
+XQ_TEST(XColorDialog, currentColorChangedNormalizesAlpha)
+{
+    XColorDialog* dlg = XColorDialog_create(NULL, 0);
+    XQ_REQUIRE(dlg != NULL);
+    g_xcdChanged = 0;
+    XObject_connect((XObject*)dlg,
+                    XSignal(XColorDialog_currentColorChanged_signal),
+                    (XObject*)dlg, xcdChangedSlot, XConnectionType_Direct);
+    /* 缺省未开 ShowAlphaChannel ⇒ alpha 强制 255。 */
+    XQ_CHECK(!XColorDialog_testOption(dlg, XColorDialog_ShowAlphaChannel));
+    {
+        XColor cur;
+        XColorDialog_setCurrentColor(dlg, XColor_create_rgb(10, 20, 30, 77));
+        XQ_EQ_I64(g_xcdChanged, 1);
+        cur = XColorDialog_currentColor(dlg);
+        XQ_EQ_I64(XColor_alpha(&cur), 255);
+    }
+    /* 仅 alpha 不同（有效色未变）⇒ 不再发。 */
+    XColorDialog_setCurrentColor(dlg, XColor_create_rgb(10, 20, 30, 200));
+    XQ_EQ_I64(g_xcdChanged, 1);
+    XClassDelete((XClass*)dlg);
+}
+
+/* [2026-12-11 第五波 WIDGET] done 是 QColorDialog 的覆写：
+ * accept()/reject()（以及 Escape）经 EXDialog_Done 分派到颜色收口。
+ * 旧 X done 非虚槽 ⇒ 这些路径绕过 selectedColor 写入与 colorSelected。 */
+XQ_TEST(XColorDialog, acceptRejectRouteThroughVirtualDone)
+{
+    XColorDialog* dlg = XColorDialog_create(NULL, 0);
+    XColor red = XColor_Red;
+    XColor selected;
+    XQ_REQUIRE(dlg != NULL);
+    g_xcdSelected = 0;
+    XObject_connect((XObject*)dlg,
+                    XSignal(XColorDialog_colorSelected_signal),
+                    (XObject*)dlg, xcdSelectedSlot, XConnectionType_Direct);
+
+    XColorDialog_setCurrentColor(dlg, red);
+    XDialog_setResult(&dlg->m_base, 0);
+    XDialog_accept(&dlg->m_base); /* 不是 XColorDialog_done */
+    selected = XColorDialog_selectedColor(dlg);
+    XQ_EQ_I64(g_xcdSelected, 1);
+    XQ_CHECK(XColor_equals(&selected, &red));
+
+    XDialog_reject(&dlg->m_base);
+    selected = XColorDialog_selectedColor(dlg);
+    XQ_CHECK(!XColor_isValid(&selected));
+    XQ_EQ_I64(g_xcdSelected, 1);
+    XClassDelete((XClass*)dlg);
+}
+
 #endif /* 模块开关 */

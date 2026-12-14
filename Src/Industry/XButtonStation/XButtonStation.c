@@ -394,7 +394,7 @@ void XButtonStation_init(XButtonStation* obj)
 {
     int e;
     if (!obj) return;
-    memset(obj, 0, sizeof(XButtonStation));
+    XMemset(obj, 0, sizeof(XButtonStation));
     XObject_init((XObject*)obj);
     XClassSetVtable(obj, XButtonStation);
     obj->m_group = NULL;

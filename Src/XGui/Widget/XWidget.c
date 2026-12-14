@@ -661,6 +661,9 @@ static bool xwidget_focusNextPrevChild(XWidget* self, bool next);
 static bool xwidget_focusNextPrevChild_default(XWidget* self, bool next);
 /** @brief SetVisible 虚槽默认实现（基类：走既有显隐逻辑）。 */
 static void xwidget_setVisible_default(XWidget* self, bool visible);
+/** @brief SetWindowModality 虚槽默认实现（基类：存档+属性位+在册表维护）。 */
+static void xwidget_setWindowModality_default(XWidget* self,
+                                              XWindowModality modality);
 /** @brief 显隐逻辑实现核（SetVisible 虚槽默认实现调用；不做虚表分派）。 */
 static void XWidget_setVisibleImpl(XWidget* self, bool visible);
 /** @brief visibleRegion 计算核（锚点=控件全幅矩形；可见性闸可控）。 */
@@ -2536,8 +2539,6 @@ static void xwidget_addDirtyRegionEx(XWidget* self, const XRegion* region,
                 if (rprofBtHit && !xwidget_rprof.btPrinted) {
                     void* bt[12];
                     int bn = backtrace(bt, 12);
-                    char** syms = backtrace_symbols(bt, bn);
-                    int bi;
                     const XWidget* anc;
                     xwidget_rprof.btPrinted = 1;
                     fprintf(stderr, "[rprof] full-enqueue %s %dx%d from:\n",
@@ -2556,10 +2557,10 @@ static void xwidget_addDirtyRegionEx(XWidget* self, const XRegion* region,
                                                  XWidgetAttribute_FocusOwnerQuiet),
                                 anc->m_visible);
                     }
-                    for (bi = 0; bi < bn && bi < 12; ++bi)
-                        fprintf(stderr, "[rprof]   #%d %s\n", bi,
-                                syms ? syms[bi] : "?");
-                    free(syms);
+                    /* 直接写 fd：backtrace_symbols_fd 不分配内存（旧
+                     * backtrace_symbols 内部 malloc + 只能 libc free，属
+                     * 框架内唯一的直接 libc 释放例外；改用 _fd 后消除）。 */
+                    backtrace_symbols_fd(bt, bn, 2);
                 }
 #endif /* XWIDGET_HAVE_BACKTRACE */
             }
@@ -2617,8 +2618,6 @@ static void xwidget_addDirtyRegionEx(XWidget* self, const XRegion* region,
                 if (rprofBtHit && !xwidget_rprof.btPrinted) {
                     void* bt[12];
                     int bn = backtrace(bt, 12);
-                    char** syms = backtrace_symbols(bt, bn);
-                    int bi;
                     const XWidget* anc;
                     xwidget_rprof.btPrinted = 1;
                     fprintf(stderr, "[rprof] full-enqueue %s %dx%d from:\n",
@@ -2638,10 +2637,10 @@ static void xwidget_addDirtyRegionEx(XWidget* self, const XRegion* region,
                                                  XWidgetAttribute_FocusOwnerQuiet),
                                 anc->m_visible);
                     }
-                    for (bi = 0; bi < bn && bi < 12; ++bi)
-                        fprintf(stderr, "[rprof]   #%d %s\n", bi,
-                                syms ? syms[bi] : "?");
-                    free(syms);
+                    /* 直接写 fd：backtrace_symbols_fd 不分配内存（旧
+                     * backtrace_symbols 内部 malloc + 只能 libc free，属
+                     * 框架内唯一的直接 libc 释放例外；改用 _fd 后消除）。 */
+                    backtrace_symbols_fd(bt, bn, 2);
                 }
 #endif /* XWIDGET_HAVE_BACKTRACE */
             }
@@ -5418,8 +5417,9 @@ XWidget* XWidget_find(const XWindow* window)
 /* ==================== 场景图代理回读 / 原生窗口嵌入容器（2026-11-23） ====================
  * 对齐 Qt 6.8：qwidget.cpp:12489-12496（graphicsProxyWidget 从
  * d->extra->proxyWidget 回读）、qwindowcontainer.cpp:182-197
- * （createWindowContainer 若 window 是 QWidgetWindow 直接返回原 widget，
- * 否则 new QWindowContainer 嵌入）。回指键与 XGraphicsProxyWidget.c 同源。
+ * （createWindowContainer 若 window 是 QWidgetWindow：先
+ * `widget->setParent(parent)` 再返回原 widget；否则 new QWindowContainer
+ * 嵌入）。回指键与 XGraphicsProxyWidget.c 同源。
  */
 
 /** @brief 代理回指动态属性键（与 XGraphicsProxyWidget.c 字面量逐字一致）。 */
@@ -5447,10 +5447,21 @@ XWidget* XWidget_createWindowContainer(XWindow* window, XWidget* parent,
     XWidget* existing;
     XWindowContainer* container;
     if (!window) return NULL;
-    /* Qt 分支①：window 是 QWidget 的原生窗口 → 直接返回归属控件，
-     * 不取得所有权、不新建容器（qwindowcontainer.cpp:182-197）。 */
+    /* Qt 分支①：window 是 QWidget 的原生窗口 → 先把归属控件重挂到
+     * parent，再直接返回它（qwindowcontainer.cpp:187-195 原文：
+     *   `widget->setParent(parent);` :193 → `return widget;` :194）。
+     * 不取得所有权、不新建容器；flags 分支内被忽略（:189-192 qWarning
+     * 后不建容器 ⇒ 本侧同样不下传）。parent 为空时保持原状返回——
+     * 命中控件通常即该原生窗口的归属顶层控件，Qt `setParent(nullptr)`
+     * 对同父（已顶层）控件是早退空操作（qwidget.cpp:10668-10673）；
+     * 本函数按审计最小修法只覆盖 parent 非空的重挂。重挂走
+     * `XWidget_setParent_2`（其自述对位 qwidget.cpp:10668-10673 的
+     * `setParent(QWidget*)` 单参重载：清窗口类型位、同父早退）。 */
     existing = XWidget_find(window);
-    if (existing) return existing;
+    if (existing) {
+        if (parent) XWidget_setParent_2(existing, parent);
+        return existing;
+    }
     /* Qt 分支②：纯 XWindow（无控件归属）→ new 容器包装并持有它。 */
     container = XWindowContainer_create(parent, flags, window);
     return (XWidget*)container;
@@ -5601,6 +5612,8 @@ XVtable* XWidget_class_init(void)
         ,(void*)VXWidget_minimumSizeHint   /* MinimumSizeHint（对标 QWidget::minimumSizeHint） */
         ,(void*)xwidget_focusNextPrevChild_default /* FocusNextPrevChild（对标 QWidget::focusNextPrevChild） */
         ,(void*)xwidget_setVisible_default   /* SetVisible（对标 QWidget::setVisible） */
+        ,(void*)xwidget_setWindowModality_default /* SetWindowModality（【2026-12-10 尾部追加】对标
+                                        QWidget::setWindowModality；XMessageBox 覆写，见 qmessagebox.cpp:2721-2730） */
     };
     XVTABLE_ADD_FUNC_LIST_DEFAULT(table);
     XVTABLE_OVERLOAD_DEFAULT(EXClass_Deinit, VXWidget_deinit);
@@ -5985,6 +5998,14 @@ static void VXWidget_releaseResources(XWidget* self)
         XWidget_setApplicationModalWidget(NULL);
     /* WindowModal 在册表同步摘除（与上方应用模态门同一析构纪律）。 */
     xwidget_windowModalUnregister(self);
+    /* [析构顺序根修] 先失焦/摘输入登记，再毁窗口——对标 Qt 6.8.3
+     * QWidget 析构（qwidget.cpp:1505 clearFocus 在 :1568 destroy 之前，
+     * destroy 内 :12550 deactivateWidgetCleanup）：clearFocusBase 派发
+     * FOCUS_OUT → 默认 focusOutEvent 调 update() → 后备存储按其借用的
+     * m_window 取窗口。若先 destroyWindow 释放 XWindow，失焦更新即读
+     * 已释放窗口（UAF，ASan 实测：XBackingStore→XWindow m_data）。
+     * 详见下方原 deactivateWidgetCleanup 收口注释（两路径共用同一清单）。 */
+    XWidget_deactivateInputRegistrations(self);
     /* 析构路径：窗口结构体同步归还（defer=false）。 */
     XWidget_destroyWindow(self, false);
 #if XAPPLICATION_ON && XGUIAPPLICATION_ON
@@ -6015,8 +6036,9 @@ static void VXWidget_releaseResources(XWidget* self)
      * 按住状态下销毁控件后下一记 MOVE/RELEASE 派发到野指针——
      * XWidget_accumulateOffset 读 self+0x90 访问违例，GPU 变体回归
      * cdb 实抓崩溃栈；XColorDialog/XFileDialog/XInputDialog 的
-     * detachInputRecursive 先隐藏后删属逐案变通，本处为根修）。 */
-    XWidget_deactivateInputRegistrations(self);
+     * detachInputRecursive 先隐藏后删属逐案变通，本处为根修）。
+     * [2026-12-11 UAF 根修] 该调用已前移到 destroyWindow 之前（见上方
+     * 析构顺序根修注）：此处不再重复调用，其余逐项自清保持原位。 */
     /* 触摸长按序列析构自清（登记非空即活对象纪律）：本控件若是在按
        序列的真实顶层（m_top；定时器宿主恒为模块内部专用静态宿主对象
        xwidget_touchTimerHost，永不析构），同步撤表并复位手势单序列状
@@ -6090,6 +6112,18 @@ static void VXWidget_releaseResources(XWidget* self)
      * [Qt 对齐补实现 2026-10-30] 容器为惰性创建，若不释放则每个用过
      * 动作列表的控件都泄漏一个 XVector。 */
     if (self->m_actions) {
+        size_t i;
+        size_t n = XVector_size(self->m_actions);
+        /* 析构/move 归还本控件展示的每个动作的关联登记（对标 QWidget
+           析构经 removeAction 逐条 associatedObjects.removeAll）：漏归还
+           会让动作被永久误判「仍被展示」，拥有者 XMenu_clear 永不销毁
+           该动作。move 路径同样归还目标旧动作——源控件 m_actions 不在
+           VXWidget_move 的转移列表内，仍由源自己的析构归还，不会双减。 */
+        for (i = 0; i < n; ++i) {
+            XAction* action = XVector_At_Base(self->m_actions, (int64_t)i,
+                                              XAction*);
+            XAction_removeAssociatedObject(action);
+        }
         XClassDelete(self->m_actions);
         self->m_actions = NULL;
     }
@@ -8331,22 +8365,28 @@ void XWidget_setSizePolicy(XWidget* self,
                            XWidgetSizePolicyPolicy horizontal,
                            XWidgetSizePolicyPolicy vertical)
 {
+    XWidgetSizePolicy fresh;
     if (!self) return;
-    /* 显式调用 setSizePolicy 标记 OwnSizePolicy（对标 Qt WA_WState_OwnSizePolicy）；
-     * XFrame::setFrameStyle 据此判断是否需要按形状接管尺寸策略。 */
-    XWidget_setAttribute(self, XWidgetAttribute_WState_OwnSizePolicy, true);
-    /* [Qt 对齐 2026-11-22] 同值早退（qwidget.cpp:10383-10385）：
-     * Qt 先 `setAttribute(WA_WState_OwnSizePolicy)` 再比较策略，
-     * 同值直接 return（不再 updateGeometry）。本接口只改两轴，
-     * 故按这两轴的字段比较；其余字段保持不变的既有语义不受影响。 */
-    if (self->m_sizePolicy.m_horizontalPolicy == (uint8_t)horizontal &&
-        self->m_sizePolicy.m_verticalPolicy == (uint8_t)vertical)
-        return;
-    self->m_sizePolicy.m_horizontalPolicy = (uint8_t)horizontal;
-    self->m_sizePolicy.m_verticalPolicy = (uint8_t)vertical;
-    /* [Qt 对齐 2026-10-31 setSizePolicy→updateGeometry（qwidget.cpp:10390）]
-     * 策略参与条目 isEmpty/尺寸度量，变化须通知布局重算。 */
-    XWidget_updateGeometry(self);
+    /* [Qt 对齐 2026-12-10 两参重载＝构造全新策略后整体委托（收口原
+     * 登记偏差「只改两轴」）] qwidget.h:908-909：两参重载的内联实现
+     * `setSizePolicy(QSizePolicy(hor, ver))` —— 先构造**全新**策略
+     * （qsizepolicy.h:62-65：Bits{0,0,hor,ver,DefaultType,0,0,0}，即
+     * stretch=0/hfw=false/wfh=false/retainSizeWhenHidden=false 全字段
+     * 复位、controlType=DefaultType），再委托单参重载（qwidget.cpp:
+     * 10380-10385：先置 WA_WState_OwnSizePolicy，再按 operator==
+     * 整字比较同值早退）。故已带 stretch/hfw/retain 的控件调两参
+     * 重载时，**即使两轴不变**整体策略也不等 -> 不早退、字段复位并
+     * updateGeometry。XFrame::setFrameStyle 的 OwnSizePolicy 接管闸
+     * 不受影响（setSizePolicyFull 同样置位）。旧实现只改两轴保留
+     * 其余字段、两轴相等即早退（原登记偏差，见 Src/XGui/Widget/
+     * README.md:91），现改为等价 QSizePolicy(h,v) 构造后走
+     * setSizePolicyFull（整体重建 + 全字段早退 + retain 翻转期间置
+     * RetainSizeWhenHiddenChanged 放行位），与 Qt 两参重载同构；
+     * 需要「只调两轴、保留其余字段」的旧口径时先取
+     * XWidget_sizePolicy、改两轴后再走 XWidget_setSizePolicyFull。 */
+    fresh = XWidgetSizePolicy_create_ex(horizontal, vertical,
+                                        XWidgetSizePolicyControl_DefaultType);
+    XWidget_setSizePolicyFull(self, &fresh);
 }
 
 void XWidget_setSizePolicyFull(XWidget* self, const XWidgetSizePolicy* policy)
@@ -10042,7 +10082,11 @@ XWindowModality XWidget_windowModality(const XWidget* self)
     return self ? self->m_windowModality : XWindowModality_NonModal;
 }
 
-void XWidget_setWindowModality(XWidget* self, XWindowModality modality)
+/** @brief SetWindowModality 虚槽默认实现（对标 QWidget::setWindowModality
+ *         的基类实现：存档 + WA_ShowModal/WA_SetWindowModality 属性位 +
+ *         平台窗口/WindowModal 在册表维护）。 */
+static void xwidget_setWindowModality_default(XWidget* self,
+                                              XWindowModality modality)
 {
     if (!self) return;
     self->m_windowModality = modality;
@@ -10064,6 +10108,26 @@ void XWidget_setWindowModality(XWidget* self, XWindowModality modality)
         else
             xwidget_windowModalUnregister(self);
     }
+}
+
+/** @brief setWindowModality 虚槽分派入口（对标 public
+ *         QWidget::setWindowModality 的调用形态）。
+ * @details 经对象虚表分派到 EXWidget_SetWindowModality 槽位；未绑定虚表
+ *          或槽位为空时回落基类默认实现。Qt 6.8 中 QMessageBox 以同名
+ *          成员函数遮蔽基类（qmessagebox.cpp:2721-2730，无平台守卫），
+ *          C 侧由 XMessageBox 覆写本槽兑现该遮蔽——槽位只在枚举尾部
+ *          追加（XWidget.h EXWidget_SetWindowModality），既有槽位序
+ *          不变，派生类虚表按宏继承自动获得新槽位。 */
+void XWidget_setWindowModality(XWidget* self, XWindowModality modality)
+{
+    if (!self) return;
+    if (((const XClass*)self)->m_vtable) {
+        void (*slot)(XWidget*, XWindowModality) =
+            XClassGetVirtualFunc((XWidget*)self, EXWidget_SetWindowModality,
+                                 void (*)(XWidget*, XWindowModality));
+        if (slot) { slot(self, modality); return; }
+    }
+    xwidget_setWindowModality_default(self, modality);
 }
 
 void XWidget_activateWindow(XWidget* self)
@@ -11888,6 +11952,24 @@ void XWidget_setLayout(XWidget* self, XLayout* layout)
                     (void*)self, (void*)self->m_layout, (void*)layout);
         return;
     }
+    /* 【父布局拒装 2026-12-10】对标 Qt 6.8（qwidget.cpp:10305-10316 原文）：
+     *   QObject *oldParent = l->parent();
+     *   if (oldParent && oldParent != this) {
+     *       if (oldParent->isWidgetType()) { oldParentWidget->takeLayout(); }
+     *       else { qWarning("... when the QLayout already has a parent"); return; }
+     *   }
+     * 经 addLayout 挂进另一布局的子布局，其 Qt parent 是 QLayout（非控件）
+     * ⇒ 告警并**拒装**：布局留在父布局里、widget layout() 仍为 NULL。
+     * X 侧布局无单一 QObject 父，m_parentLayout（addLayout 登记）即
+     * 「父是布局」的对位判据。此前 X 走 XLayout_attachWidget 的摘挂路径
+     * 把子布局从父布局里**抢走**装到新控件——与 Qt 相反（Qt 只对
+     * 「父是控件」的情形 steal，qwidget.cpp:10307-10310）。 */
+    if (layout->m_parentLayout) {
+        XPrintf("[xgui] XWidget_setLayout: layout already has a parent "
+                "layout，拒装（widget=%p, layout=%p, parentLayout=%p）\n",
+                (void*)self, (void*)layout, (void*)layout->m_parentLayout);
+        return;
+    }
     self->m_layout = layout;
     XLayout_attachWidget(layout, self);
 #else
@@ -11917,6 +11999,15 @@ void XWidget_setLayout_ref(XWidget* self, XLayout* layout)
         XPrintf("[xgui] XWidget_setLayout_ref: 控件已挂接其他布局，保留首个"
                 "（widget=%p, old=%p, new=%p）\n",
                 (void*)self, (void*)self->m_layout, (void*)layout);
+        return;
+    }
+    /* 【父布局拒装 2026-12-10】同借用版：布局已有父布局（addLayout 登记
+     * 的 m_parentLayout）⇒ 告警拒装，不接管所有权（qwidget.cpp:10305-10316
+     * 「already has a parent」分支；Qt 只 steal 父是控件的布局）。 */
+    if (layout->m_parentLayout) {
+        XPrintf("[xgui] XWidget_setLayout_ref: layout already has a parent "
+                "layout，拒装（widget=%p, layout=%p, parentLayout=%p）\n",
+                (void*)self, (void*)layout, (void*)layout->m_parentLayout);
         return;
     }
     self->m_layout = layout;
@@ -12005,6 +12096,13 @@ void XWidget_insertAction(XWidget* self, XAction* before, XAction* action)
     if (pos < 0) pos = (int64_t)XVector_size(self->m_actions);
     elem = (void*)action;
     if (!XVector_insert_1_base(self->m_actions, pos, &elem, 1)) return;
+    /* 关联登记：对标 QWidget::insertAction 的
+       `QActionPrivate *apriv = action->d_func();
+        apriv->associatedObjects.append(this);`（qwidget.cpp:3182-3183）。
+       QMenu::clear 的 `associatedObjects.isEmpty()` 删判据
+       （qmenu.cpp:2222）据此保护被本控件展示的借用动作；复用 XMenu/
+       XToolBar 已用的 XAction_associatedObjectCount 同一字段（XAction.h:180）。 */
+    XAction_addAssociatedObject(action);
     /* 与动作的 destroyed 信号建立内部连接：动作被释放时自动从列表摘除
      * （对标 Qt QWidget::insertAction 的 destroyed 连接）。 */
     XObject_connect((XObject*)action, XSignal(XObject_destroyed_signal),
@@ -12076,6 +12174,10 @@ void XWidget_removeAction(XWidget* self, XAction* action)
     /* 断开与动作 destroyed 的内部连接（动作仍在列表中时连接是活的）。 */
     XObject_disconnect((XObject*)action, XSignal(XObject_destroyed_signal),
                          (XObject*)self, xwidget_actionDestroyedSlot);
+    /* 关联归还：对标 QWidget::removeAction 的
+       `apriv->associatedObjects.removeAll(this)`（qwidget.cpp:3215-3216）；
+       与 insertAction 的 XAction_addAssociatedObject 成对。 */
+    XAction_removeAssociatedObject(action);
     /* 容器按位删除（元素为指针值，无析构需求）。 */
     XVector_remove_base(self->m_actions, pos, 1);
     event = XEvent_create_ex(XCLASS_DEFAULT_MEMORY_TYPE,
@@ -12200,16 +12302,13 @@ void XWidget_unsetLocale(XWidget* self)
     if (!self) return;
     if (!self->m_localeSet) return; /* 未显式设置过：不动作。 */
     resolved = XWidget_locale(self);
-    if (self->m_locale) {
-        /* [2026-11-22 泄漏根修] XString_create_copy 分配**堆壳** ⇒ 必须
-         * XClassDelete；此前误用 XClassDeinit（只反初始化内容）⇒ 每控件/
-         * 每次换值漏一个 XString 外壳。 */
-        XClassDelete((XClass*)self->m_locale);
-        self->m_locale = NULL;
-    }
     self->m_localeSet = 0;
     /* 对标 Qt 6.8（qwidget.cpp:5914-5969）：unsetLocale 重新按父链解析，
-     * **仅当解析值变化时**才派发 LocaleChange——本实现此前无条件派发。 */
+     * **仅当解析值变化时**才派发 LocaleChange——本实现此前无条件派发。
+     * 比较必须在删除 self->m_locale **之前**完成：resolved 在显式设置
+     * 时正是 self->m_locale 本体，先删后比即对已释放对象做 equals
+     * （UAF，ASan 实测）。顺序与 Qt unsetLocale/resolveLocale 同序：
+     * 先摘显式标记并按父链重解析、比较仍存活的成员串，最后才释放副本。 */
     {
         const XString* after = XWidget_locale(self);
         bool changed = true;
@@ -12217,6 +12316,13 @@ void XWidget_unsetLocale(XWidget* self)
             changed = !XString_equals(resolved, after, XChar_CaseSensitive);
         else if (!resolved && !after)
             changed = false;
+        if (self->m_locale) {
+            /* [2026-11-22 泄漏根修] XString_create_copy 分配**堆壳** ⇒ 必须
+             * XClassDelete；此前误用 XClassDeinit（只反初始化内容）⇒ 每控件/
+             * 每次换值漏一个 XString 外壳。 */
+            XClassDelete((XClass*)self->m_locale);
+            self->m_locale = NULL;
+        }
         if (!changed) {
             xwidget_localePropagate(self);
             return;
@@ -13751,12 +13857,29 @@ int XWidget_devType(const XWidget* self)
 
 void* XWidget_paintEngine(const XWidget* self)
 {
-    /* 对标 QPaintDevice::paintEngine：返回控件内嵌 XPaintDevice 的引擎
-       描述借用指针（初始化为 Raster 软件光栅 + 全能力位，见
-       XWidget_init）。XGui 的绘制命令由 XPainter 承担，该描述仅提供
-       type/isActive/hasFeature 查询；返回 void* 与
-       XPixmap_paintEngine/XPicture_paintEngine 的既有约定一致，
-       调用方按 XPaintEngine* 解释且不得释放。 */
+    /* 【Qt 6.8 语义对齐】对标 QWidget::paintEngine（qwidget.cpp:12598-12621）：
+     *   QPaintEngine *QWidget::paintEngine() const {
+     *       qWarning("QWidget::paintEngine: Should no longer be called");
+     *       ...
+     *       return nullptr; //##### @@@
+     *   }
+     * 该函数在 Qt 中仅供子类覆写，基类入口恒告警并返回 nullptr。X 此前
+     * 静默返回内嵌 Raster 引擎描述（非 NULL），与 Qt 相反且会把「仅供
+     * 覆写」的入口误当成有效引擎。现按 Qt 语义：打印同等告警并恒返回 NULL。
+     * 需要取引擎描述的专有路径改走 XWidget_paintEngineDescriptor（同一
+     * 内嵌 m_engine），不要经本入口。 */
+    (void)self;
+    XPrintf("[xgui] XWidget_paintEngine: QWidget::paintEngine: "
+            "Should no longer be called\n");
+    return NULL;
+}
+
+void* XWidget_paintEngineDescriptor(const XWidget* self)
+{
+    /* 专有路径（非 Qt API）：取控件内嵌 XPaintDevice 的引擎描述借用指针。
+       XWidget_paintEngine 按 QWidget 语义恒告警返回 NULL 后，仍需引擎
+       type/isActive/hasFeature 查询的内部调用改走这里；与
+       XPaintDevice_paintEngine(XWidget_paintDevice(self)) 是同一对象。 */
 #if XPAINTDEVICE_ON
     if (!self) return NULL;
     return &((XWidget*)self)->m_paintDevice.m_engine;

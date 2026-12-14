@@ -6,6 +6,11 @@ extern "C" {
 #include"CXinYueConfig.h"
 #include "XTestMenu.h"
 #include"XClass.h"
+/* [2026-12-08 补·门禁缺口 OLD-RED] `bool` 的声明不保证随上面的头间接引入
+   （XClass.h/CXinYueConfig.h 均不 include stdbool.h），本头下方新增的
+   XFileTest_runAll 及其它 runAll 声明都用 bool => 显式引入，避免
+   依赖包含顺序（MSVC 下缺声明会是 C2065/C2196）。 */
+#include <stdbool.h>
 #if DEMOTEST_ON
 	void XTestMenu_XIOTest(XTestMenu* root);
 	void XTestMenu_XSerialPortTest(XTestMenu* root);
@@ -41,6 +46,17 @@ extern "C" {
 	void XTestMenu_XHostInfoTest(XTestMenu* root);
 	void XTestMenu_XDirTest(XTestMenu* root);
 	void XTestMenu_XFileTest(XTestMenu* root);
+
+	/* XFile 完整 API 自动化回归（--test xfile）。
+	   [2026-12-08 补·门禁缺口 OLD-RED] 此前 XFileTest 唯一的接线是交互菜单
+	   （XFileTest.c 的 XTestMenu_XFileTest -> XTestMenu_setActionFunction），
+	   `--test xdevice-file`（main.c -> XDeviceFileTest_runAll，平台 API 口径）
+	   与 `--test xconsole-shell` 均不会执行它 => XFile 测试文件里的断言
+	   （含 test_channels 的通道数断言，见 XFileTest.c test_channels）在
+	   全仓没有任何自动化调用点，改坏了也不会红。本入口把同一份用例接到
+	   命名测试链上，返回 true 表示全部检查通过。 */
+	bool XFileTest_runAll(void);
+
 	void XTestMenu_XFileInfoTest(XTestMenu* root);
 	void XTestMenu_XSaveFileTest(XTestMenu* root);
 	void XTestMenu_XFileDescriptorTest(XTestMenu* root);

@@ -1,6 +1,7 @@
 ﻿#include"XPrintf.h"
 #if XPRINTF_OUTPUT_REDIRECT_ON
 #include "XAtomic.h"
+#include "XMemory.h"
 #include "XMutex.h" /* 抽水线程字节队列互斥锁。 */
 #endif
 #include <limits.h>
@@ -104,6 +105,7 @@ static void xprintf_threadJoin(XPrintfThreadHandle h)
 static void xprintf_sleepMs(int ms) { Sleep((DWORD)ms); }
 #else
 #include <unistd.h>
+#include <fcntl.h>   /* fcntl(F_DUPFD)：管道端挪出标准 fd（见 relayStart） */
 #include <pthread.h>
 #include <errno.h>
 #define XPRINTF_CLOSE_FD close
@@ -157,7 +159,7 @@ xprintf_stdoutRelayThread(void* arg)
                 }
                 if (relay->queueBuf &&
                     relay->queueLen + (size_t)n + 1 <= relay->queueCap) {
-                    memcpy(relay->queueBuf + relay->queueLen, buf, (size_t)n);
+                    XMemcpy(relay->queueBuf + relay->queueLen, buf, (size_t)n);
                     relay->queueLen += (size_t)n;
                     relay->queueBuf[relay->queueLen] = 0;
                 } /* 队列失败（OOM）：丢增量。 */
@@ -206,6 +208,22 @@ static void xprintf_stdoutRelayStart(void)
     if (g_xprintf_stdout_relayActive) return;
     if (getenv("XPRINTF_NO_STDOUT_RELAY")) return;
     if (XPRINTF_OPEN_PIPE(fds, 64 * 1024, 0) != 0) return; /* 建管失败：只留 XPrintf 路径。 */
+#if !defined(_WIN32)
+    /* [2026-12-13 标准 fd 守卫] 若调用方已把 fd0 关掉，pipe() 会把**读端**
+     * 放到 fd0 ⇒ 后续交互式代码（scanf/fgets）读到的是本 relay 的管道，
+     * 且抽水线程与主线程双读同一管 ⇒ anon_pipe_read 永久阻塞（全量菜单
+     * 扫批实测：前序动作关掉 fd0 后，UDP客户端 交互用例停在 287 项）。
+     * 管道端一律挪出 0/1/2（F_DUPFD 取 >=3 的空闲 fd），relay 绝不占用
+     * 标准 fd；挪不动时保持原状（老路径行为不变）。 */
+    if (fds[0] <= 2) {
+        int moved = fcntl(fds[0], F_DUPFD, 3);
+        if (moved >= 0) { close(fds[0]); fds[0] = moved; }
+    }
+    if (fds[1] <= 2) {
+        int moved = fcntl(fds[1], F_DUPFD, 3);
+        if (moved >= 0) { close(fds[1]); fds[1] = moved; }
+    }
+#endif
     relay->pipeRead = fds[0];
     relay->pipeWrite = fds[1];
     relay->savedFd1 = -1;

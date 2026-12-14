@@ -23,7 +23,10 @@
  *               currentIndex 回到 0 且发 currentFontChanged；
  *               setWritingSystem(SimplifiedChinese) 后 count 276→33；
  *               setCurrentFont(QFont("dejavu serif")) 按大小写不敏感选中
- *               "DejaVu Serif"；未知族名经 QFontInfo 解析成缺省族；
+ *               "DejaVu Serif"（大小写归一发生在 QFontInfo 解析层；
+ *               条目比对 `family == fi.family()`/startsWith 缺省
+ *               CaseSensitive，qfontcombobox.cpp:321）；未知族名经
+ *               QFontInfo 解析成缺省族；
  *               updateModel 以 QFontInfo 解析族逐条比 `family == fi.family()
  *               || family.startsWith(fi.family()+" [")`（:306/:321）：解析族
  *               来自平台真实匹配（fontconfig FcFontMatch / GDI face），故未知
@@ -37,7 +40,10 @@
  *               sampleText
  *               ForSystem/ForFont 未设置返回空 QString（:571-575 /
  *               :595-599）；弹层在族名后拼样例（:256-265，分隔两空格
- *               :258）；字体组合框 120 宽弹层 200（普通组合框 120）。
+ *               :258），两级自定义为空（isEmpty）时回退内建逐系统样例
+ *               writingSystemSample（:260 + qfontdatabase.cpp:2068-2143，
+ *               Any/Symbol=AaBbzZ、Latin=AaÀáZz、…；系统为 Any 时取 Any
+ *               的样例）；字体组合框 120 宽弹层 200（普通组合框 120）。
  *             - 已知差异（gaps）：scalable 以 face 种类为等价探测；
  *               fixedPitch 走平台元数据（Linux fontconfig FC_SPACING /
  *               Windows GDI TMPF_FIXED_PITCH，即 QFontDatabase::isFixedPitch
@@ -493,6 +499,27 @@ XQ_TEST(XFontComboBox, setCurrentFontResolvesFamilyAndFoundry)
         XQ_EQ_I64(XComboBox_currentIndex((XComboBox*)fc),
                   XComboBox_count((XComboBox*)fc) - 1);
         XQ_EQ_STR(XFontComboBox_currentFamily(fc), foundryText);
+
+        /* ②b [2026-12-10 翻正] 解析族与请求族不同时，命中只按解析族：
+         * Qt updateModel 只拿 fi.family() 比对（qfontcombobox.cpp:306/
+         * :321），请求族原文不参与同一扫描。可观测差：把请求族原文作为
+         * 条目追加到解析族条目之后——若请求族原文参与比对（旧行为），
+         * 按末次命中为准会落到该末尾条目；Qt 行为落在解析族的末次命中
+         * 条目（foundry 条目）。 */
+        XComboBox_insertItem_2((XComboBox*)fc, XComboBox_count((XComboBox*)fc),
+                               "XAlignNoSuchFamily#2026");
+        XFontComboBox_setCurrentFamily(fc, "XAlignNoSuchFamily#2026");
+        XQ_EQ_I64(XComboBox_currentIndex((XComboBox*)fc),
+                  XComboBox_findText_2((XComboBox*)fc, foundryText));
+        XQ_CHECK_MSG(XComboBox_currentIndex((XComboBox*)fc) !=
+                         XComboBox_count((XComboBox*)fc) - 1,
+                     "请求族原文条目(%d) 不得额外命中, 命中=%d",
+                     XComboBox_count((XComboBox*)fc) - 1,
+                     XComboBox_currentIndex((XComboBox*)fc));
+        XQ_EQ_STR(XFontComboBox_currentFamily(fc), foundryText);
+        /* 移除请求族原文条目，还原列表再进 ③。 */
+        XComboBox_removeItem((XComboBox*)fc,
+                             XComboBox_count((XComboBox*)fc) - 1);
     }
 
     /* ③ Qt 名入口（setCurrentFont → setCurrentFamily）同款解析。 */
@@ -526,6 +553,132 @@ XQ_TEST(XFontComboBox, setCurrentFontResolvesFamilyAndFoundry)
     /* 空族名入参：Qt 的 QFont() 请求在空模型上外层闸不过 ⇒ 零发射。 */
     XFontComboBox_setCurrentFamily(fc, "");
     XQ_EQ_I64(fc_fontChanged, changedBase + 2);
+
+    XClassDelete((XClass*)fc);
+}
+
+/* ====== ③c 解析成功档的族名比对区分大小写（Qt QString 缺省） ====== */
+/**
+ * @brief 解析成功档按 Qt `family == fi.family() || family.startsWith(
+ *        fi.family() + " [")` 的**区分大小写**语义比对。
+ * @details Qt 6.8 qfontcombobox.cpp:321 的两个判据是 `QString::operator==`
+ *          与 `QString::startsWith`，缺省均为 `Qt::CaseSensitive`
+ *          （QString==QString：qstring.h:773-774 comparesEqual →
+ *          qstring.cpp:1393-1397 equalStrings 逐码元精确比；startsWith：
+ *          qstring.h:422 `cs = Qt::CaseSensitive`）——大小写归一由
+ *          QFontInfo 解析负责（`fi.family()` 恒为平台规范名）。旧实现
+ *          解析成功档也走 XStrncasecmp ⇒ 逐字节只差大小写的条目会被误
+ *          命中，且按 Qt「末次命中覆盖 offset」（:321-322）落到**靠后的
+ *          变体条目**。
+ *          判别构造：取列表内真实族，经平台解析出规范名 resolved；把
+ *          resolved 的全小写变体**追加到列表末尾**——旧行为末次命中该
+ *          末尾条目（索引 = 末项），Qt 语义只命中大小写完全一致的规范
+ *          条目。解析失败/无解析能力的构建走回退档（既有大小写不敏感
+ *          形状），不属本锁，直接跳过。
+ */
+XQ_TEST(XFontComboBox, setCurrentFontResolvedMatchCaseSensitive)
+{
+    XFontComboBox* fc = XFontComboBox_create(NULL, 0);
+    char request[256];
+    char resolved[256];
+    char lower[256];
+    const char* text;
+    int resolvedIdx;
+    int appendedIdx;
+    int expectIdx;
+    int n;
+    int i;
+    size_t k;
+    size_t len;
+    int foundRequest = 0;
+
+    XQ_REQUIRE(fc != NULL);
+    n = XComboBox_count((XComboBox*)fc);
+    XQ_REQUIRE(n > 0);
+
+    /* 选一个「解析结果 == 条目原文且含 ASCII 大写字母」的真实族作请求：
+     * 只有这种族才能构成「规范名 vs 全小写变体」的判别对。解析失败/无
+     * 解析能力的构建（回退档）找不到候选 -> 跳过，不属本锁。 */
+    request[0] = '\0';
+    for (i = 0; i < n; ++i) {
+        int upper = 0;
+        text = XComboBox_itemText_2((XComboBox*)fc, i);
+        if (!text || !text[0] || XStrlen(text) >= sizeof(request)) continue;
+        resolved[0] = '\0';
+        if (!XPlatformFontDatabase_resolveFamily(text, resolved,
+                                                 sizeof(resolved)) ||
+            !resolved[0])
+            continue;
+        if (XStrcmp(text, resolved) != 0) continue;
+        for (k = 0; resolved[k]; ++k) {
+            if (resolved[k] >= 'A' && resolved[k] <= 'Z') {
+                upper = 1;
+                break;
+            }
+        }
+        if (!upper) continue;
+        XStrncpy(request, text, sizeof(request) - 1);
+        foundRequest = 1;
+        break;
+    }
+    if (!foundRequest) {
+        XClassDelete((XClass*)fc);
+        return;
+    }
+    len = XStrlen(resolved);
+    for (k = 0; k < len; ++k) {
+        char c = resolved[k];
+        if (c >= 'A' && c <= 'Z') c = (char)(c - 'A' + 'a');
+        lower[k] = c;
+    }
+    lower[len] = '\0';
+
+    /* 规范名必在列表内（候选即条目原文）。 */
+    resolvedIdx = XComboBox_findText_2((XComboBox*)fc, resolved);
+    XQ_CHECK_MSG(resolvedIdx >= 0, "规范名 '%s' 必在列表内", resolved);
+    if (resolvedIdx < 0) {
+        XClassDelete((XClass*)fc);
+        return;
+    }
+    /* 末尾追加全小写变体：旧实现（解析成功档也大小写不敏感）的末次
+     * 命中点；Qt 语义不得命中。 */
+    appendedIdx = XComboBox_count((XComboBox*)fc);
+    XComboBox_addItem_2((XComboBox*)fc, lower);
+    XQ_REQUIRE(appendedIdx == XComboBox_count((XComboBox*)fc) - 1);
+    XQ_EQ_STR(XComboBox_itemText_2((XComboBox*)fc, appendedIdx), lower);
+
+    /* Qt updateModel 口径独立复算期望索引（末次**区分大小写**命中）。 */
+    expectIdx = -1;
+    n = XComboBox_count((XComboBox*)fc);
+    for (i = 0; i < n; ++i) {
+        size_t tl;
+        text = XComboBox_itemText_2((XComboBox*)fc, i);
+        if (!text) continue;
+        tl = XStrlen(text);
+        if (tl < len || XStrncmp(text, resolved, len) != 0) continue;
+        if (tl == len) {
+            expectIdx = i;
+            continue;
+        }
+        if (tl >= len + 2 && text[len] == ' ' && text[len + 1] == '[')
+            expectIdx = i;
+    }
+    XQ_CHECK_MSG(expectIdx >= 0, "规范名 '%s' 应有区分大小写的命中条目",
+                 resolved);
+    if (expectIdx < 0) {
+        XClassDelete((XClass*)fc);
+        return;
+    }
+
+    /* 请求族经平台解析 -> resolved；解析成功档按逐字节精确比。 */
+    XFontComboBox_setCurrentFamily(fc, request);
+    XQ_EQ_I64(XComboBox_currentIndex((XComboBox*)fc), expectIdx);
+    XQ_CHECK_MSG(XComboBox_currentIndex((XComboBox*)fc) != appendedIdx,
+                 "大小写变体条目(%d)不得命中（旧大小写不敏感扫描会末次命中它）",
+                 appendedIdx);
+    /* 可见族名收敛为规范条目文本（不是小写变体）。 */
+    XQ_EQ_STR(XFontComboBox_currentFamily(fc),
+              XComboBox_itemText_2((XComboBox*)fc, expectIdx));
 
     XClassDelete((XClass*)fc);
 }
@@ -777,10 +930,33 @@ XQ_TEST(XFontComboBox, displayFontAppliedToPopupRows)
 /* ============ ⑥ 弹层族名后拼样例文本（6672 / qfontcombobox.cpp:256-265） ==== */
 /* Qt 的 QFontFamilyDelegate::paint 在族名后拼 sample：族级样例优先
  * （:256 `sampleTextForFontFamily.value(text, system级)`）→ 系统级
- * `sampleTextForWritingSystem.value(system)`；族名与样例之间推进
- * `text + "  "`（**两个空格**，:258）。本库弹层是 XListView 单文本行，
- * 以 DisplayRole 模型文本承载 `"族名  sample"`；闭态 currentFamily/
- * currentText 取组合框 m_items，保持纯族名。 */
+ * `sampleTextForWritingSystem.value(system)` → 两级自定义为空（isEmpty）
+ * 时回退内建逐系统样例 `QFontDatabase::writingSystemSample(system)`
+ * （:260 + qfontdatabase.cpp:2068-2143；系统为 Any 时取 Any 的样例
+ * AaBbzZ）；族名与样例之间推进 `text + "  "`（**两个空格**，:258）。
+ * 本库弹层是 XListView 单文本行，以 DisplayRole 模型文本承载
+ * `"族名  sample"`；闭态 currentFamily/currentText 取组合框 m_items，
+ * 保持纯族名。 */
+
+/* Qt writingSystemSample 逐系统样例的 UTF-8 期望（qfontdatabase.cpp
+ * :2068-2143 的 u"..." 字面量逐字节照抄，与实现内建表同源）。 */
+static const char fc_teluguSample[] =
+    "\xe0\xb0\x85" "\xe0\xb0\x95" "\xe0\xb0\xa5" "\xe0\xb0\xb5";
+static const char fc_latinSample[] = "Aa" "\xc3\x83" "\xc3\xa1" "Zz";
+static const char fc_greekSample[] =
+    "\xce\x93" "\xce\xb1" "\xce\xa9" "\xcf\x89";
+static const char fc_cyrillicSample[] =
+    "\xd0\x94" "\xd0\xb4" "\xd0\xb6" "\xd1\x8f";
+static const char fc_scSample[] =
+    "\xe4\xb8\xad" "\xe6\x96\x87" "\xe8\x8c\x83" "\xe4\xbe\x8b";
+static const char fc_jpSample[] = "\xe3\x82\xb5" "\xe3\x83\xb3"
+    "\xe3\x83\x97" "\xe3\x83\xab" "\xe3\x81\xa7" "\xe3\x81\x99";
+static const char fc_arSample[] = "\xd8\xa3" "\xd8\xa8" "\xd8\xac"
+    "\xd8\xaf" "\xd9\x8a" "\xd8\xa9" " " "\xd8\xb9" "\xd8\xb1" "\xd8\xa8"
+    "\xd9\x8a" "\xd8\xa9";
+static const char fc_nkoSample[] =
+    "\xdf\x8a" "\xdf\x8b" "\xdf\x8c" "\xdf\x8d";
+
 XQ_TEST(XFontComboBox, sampleTextAppendedToPopupRows)
 {
     XFontComboBox* fc = XFontComboBox_create(NULL, 0);
@@ -837,22 +1013,253 @@ XQ_TEST(XFontComboBox, sampleTextAppendedToPopupRows)
                                          (int)XItemDataRole_DisplayRole);
     XQ_EQ_STR(rowText, "XAlignSampleFamB  Abc");
 
-    /* 移除系统样例 ⇒ B 行回纯族名；A 行仍走族级样例（优先级保持）。 */
+    /* 移除系统样例 ⇒ B 行回退内建 Telugu 样例（Qt :260 的
+     * writingSystemSample 回退，qfontdatabase.cpp:2124；旧行为「回纯族名」
+     * 是无内建表时的缺口，2026-12-10 内建表落地后订正）；A 行仍走族级
+     * 样例（优先级保持）。 */
     XFontComboBox_setSampleTextForSystem(fc, system, NULL);
     rowText = XAbstractItemView_itemText((XAbstractItemView*)view, idxB, 0,
                                          (int)XItemDataRole_DisplayRole);
-    XQ_EQ_STR(rowText, "XAlignSampleFamB");
+    XQ_CHECK(rowText && XStrncmp(rowText, "XAlignSampleFamB  ", 18) == 0);
+    XQ_EQ_STR(rowText ? rowText + 18 : NULL, fc_teluguSample);
     rowText = XAbstractItemView_itemText((XAbstractItemView*)view, idxA, 0,
                                          (int)XItemDataRole_DisplayRole);
     XQ_EQ_STR(rowText, "XAlignSampleFamA  Fam");
 
-    /* 移除族级样例 ⇒ A 行回纯族名（无样例残留）。 */
+    /* 移除族级样例 ⇒ A 行同样回退内建 Telugu 样例（无样例残留）。 */
     XFontComboBox_setSampleTextForFont(fc, "XAlignSampleFamA", NULL);
     rowText = XAbstractItemView_itemText((XAbstractItemView*)view, idxA, 0,
                                          (int)XItemDataRole_DisplayRole);
-    XQ_EQ_STR(rowText, "XAlignSampleFamA");
+    XQ_CHECK(rowText && XStrncmp(rowText, "XAlignSampleFamA  ", 18) == 0);
+    XQ_EQ_STR(rowText ? rowText + 18 : NULL, fc_teluguSample);
 
     XClassDelete((XClass*)fc);
 }
+
+/* ====== ⑥-2 内建逐系统样例回退（qfontcombobox.cpp:260 +
+ *        qfontdatabase.cpp:2068-2143）====== */
+/* Qt 弹层在两级自定义样例为空（isEmpty）时回退内建逐系统样例
+ * writingSystemSample(system)；系统为 Any 时取 Any 的样例（AaBbzZ——
+ * Qt 本尊 Any+无自定义时不画样例 :257 外层闸，但 Any 时逐族检测
+ * writingSystemForFont :206/:253-254 后多数行取具体系统样例，缺省弹层
+ * 每行「族名␣␣样例」；本库无逐族检测，以 Any 的内建样例承载同一弹层
+ * 形态，登记有界差异见实现文件尾注 ③）。旧行为：无内建表 ⇒ 缺省弹层
+ * 每行纯族名、族级空串让整行无样例——以下断言逐条杀死旧行为。 */
+XQ_TEST(XFontComboBox, builtinSampleFallbackRows)
+{
+    static const struct
+    {
+        int m_system;        /**< 书写系统维度。 */
+        const char* m_expect;/**< 内建样例期望（UTF-8，Qt 原文逐字节）。 */
+    } fc_spots[] = {
+        { (int)XFontComboBoxWritingSystem_Any, "AaBbzZ" },
+        { (int)XFontComboBoxWritingSystem_Latin, fc_latinSample },
+        { (int)XFontComboBoxWritingSystem_Symbol, "AaBbzZ" },
+        { (int)XFontComboBoxWritingSystem_Greek, fc_greekSample },
+        { (int)XFontComboBoxWritingSystem_Cyrillic, fc_cyrillicSample },
+        { (int)XFontComboBoxWritingSystem_SimplifiedChinese, fc_scSample },
+        { (int)XFontComboBoxWritingSystem_Japanese, fc_jpSample },
+        { (int)XFontComboBoxWritingSystem_Arabic, fc_arSample },
+        { (int)XFontComboBoxWritingSystem_Nko, fc_nkoSample },
+        { (int)XFontComboBoxWritingSystem_Telugu, fc_teluguSample }
+    };
+    XFontComboBox* fc = XFontComboBox_create(NULL, 0);
+    XListView* view;
+    const char* rowText;
+    int idx;
+    int k;
+
+    XQ_REQUIRE(fc != NULL);
+    view = XComboBox_view((XComboBox*)fc);
+    XQ_CHECK_PTR(view);
+    if (!view) {
+        XClassDelete((XClass*)fc);
+        return;
+    }
+
+    /* 逐维度 Spot check：行文本 = 「族名  内建样例」（逐字节等于 Qt 原文；
+     * 切系统经 rebuild 重填，合成族逐轮补回，重放拍由
+     * setSampleTextForSystem(…, NULL) 的无变更重放承担）。 */
+    for (k = 0; k < (int)(sizeof(fc_spots) / sizeof(fc_spots[0])); ++k) {
+        XFontComboBox_setWritingSystem(fc, fc_spots[k].m_system);
+        XComboBox_addItem_2((XComboBox*)fc, "XAlignBuiltinFam");
+        idx = XComboBox_findText_2((XComboBox*)fc, "XAlignBuiltinFam");
+        XQ_CHECK(idx >= 0);
+        if (idx < 0) continue;
+        XFontComboBox_setSampleTextForSystem(fc, fc_spots[k].m_system, NULL);
+        rowText = XAbstractItemView_itemText(
+            (XAbstractItemView*)view, idx, 0,
+            (int)XItemDataRole_DisplayRole);
+        XQ_CHECK(rowText &&
+                 XStrncmp(rowText, "XAlignBuiltinFam  ", 18) == 0);
+        XQ_EQ_STR(rowText ? rowText + 18 : NULL, fc_spots[k].m_expect);
+    }
+
+    /* 回 Any 维度验优先级/空串语义（Qt :255-260 同形）。 */
+    XFontComboBox_setWritingSystem(
+        fc, (int)XFontComboBoxWritingSystem_Any);
+    XComboBox_addItem_2((XComboBox*)fc, "XAlignPrioFam");
+    idx = XComboBox_findText_2((XComboBox*)fc, "XAlignPrioFam");
+    XQ_CHECK(idx >= 0);
+    if (idx < 0) {
+        XClassDelete((XClass*)fc);
+        return;
+    }
+    XFontComboBox_setSampleTextForSystem(
+        fc, (int)XFontComboBoxWritingSystem_Any, NULL); /* 重放拍。 */
+    rowText = XAbstractItemView_itemText(
+        (XAbstractItemView*)view, idx, 0, (int)XItemDataRole_DisplayRole);
+    XQ_EQ_STR(rowText, "XAlignPrioFam  AaBbzZ");
+    /* 系统级自定义胜过内建（Qt :256 的系统级在 value 缺省位生效）。 */
+    XFontComboBox_setSampleTextForSystem(
+        fc, (int)XFontComboBoxWritingSystem_Any, "Sys");
+    rowText = XAbstractItemView_itemText(
+        (XAbstractItemView*)view, idx, 0, (int)XItemDataRole_DisplayRole);
+    XQ_EQ_STR(rowText, "XAlignPrioFam  Sys");
+    /* 系统级空串按 isEmpty 跳过 ⇒ 回内建 Any 样例（旧行为「登记空串
+     * 胜出 ⇒ 整行无样例」→ 杀）。 */
+    XFontComboBox_setSampleTextForSystem(
+        fc, (int)XFontComboBoxWritingSystem_Any, "");
+    rowText = XAbstractItemView_itemText(
+        (XAbstractItemView*)view, idx, 0, (int)XItemDataRole_DisplayRole);
+    XQ_EQ_STR(rowText, "XAlignPrioFam  AaBbzZ");
+    /* 恢复非空系统级，再验「族级空串遮蔽系统级直达内建回退」——Qt
+     * :256 的 QHash::value 语义：族级键存在（哪怕空串）即不吃系统级
+     * 缺省参数；:260 的 isEmpty 分支落内建样例。 */
+    XFontComboBox_setSampleTextForSystem(
+        fc, (int)XFontComboBoxWritingSystem_Any, "Sys");
+    XFontComboBox_setSampleTextForFont(fc, "XAlignPrioFam", "");
+    rowText = XAbstractItemView_itemText(
+        (XAbstractItemView*)view, idx, 0, (int)XItemDataRole_DisplayRole);
+    XQ_EQ_STR(rowText, "XAlignPrioFam  AaBbzZ");
+    /* 移除族级空串 ⇒ 落回系统级自定义 "Sys"（优先级链回归）。 */
+    XFontComboBox_setSampleTextForFont(fc, "XAlignPrioFam", NULL);
+    rowText = XAbstractItemView_itemText(
+        (XAbstractItemView*)view, idx, 0, (int)XItemDataRole_DisplayRole);
+    XQ_EQ_STR(rowText, "XAlignPrioFam  Sys");
+    /* 移除系统级 ⇒ 落回内建 Any 样例。 */
+    XFontComboBox_setSampleTextForSystem(
+        fc, (int)XFontComboBoxWritingSystem_Any, NULL);
+    rowText = XAbstractItemView_itemText(
+        (XAbstractItemView*)view, idx, 0, (int)XItemDataRole_DisplayRole);
+    XQ_EQ_STR(rowText, "XAlignPrioFam  AaBbzZ");
+    /* 族级非空仍旧最高优先（压过内建）。 */
+    XFontComboBox_setSampleTextForFont(fc, "XAlignPrioFam", "Fam");
+    rowText = XAbstractItemView_itemText(
+        (XAbstractItemView*)view, idx, 0, (int)XItemDataRole_DisplayRole);
+    XQ_EQ_STR(rowText, "XAlignPrioFam  Fam");
+
+    XClassDelete((XClass*)fc);
+}
+
+/* ====== ⑥-3 内建样例表覆盖全部合法书写系统（表空洞锁）====== */
+/* 逐系统（0..33）切维度后行文本必须带非空内建样例：内建表缺项会让该
+ * 系统回「纯族名」（旧行为形态）⇒ 前缀/长度断言变红。 */
+XQ_TEST(XFontComboBox, builtinSampleCoversAllSystems)
+{
+    XFontComboBox* fc = XFontComboBox_create(NULL, 0);
+    XListView* view;
+    int sys;
+
+    XQ_REQUIRE(fc != NULL);
+    view = XComboBox_view((XComboBox*)fc);
+    XQ_CHECK_PTR(view);
+    if (!view) {
+        XClassDelete((XClass*)fc);
+        return;
+    }
+    for (sys = 0; sys < (int)XFontComboBoxWritingSystem_WritingSystemsCount;
+         ++sys) {
+        const char* rowText;
+        int idx;
+        XFontComboBox_setWritingSystem(fc, sys);
+        XQ_EQ_I64(XFontComboBox_writingSystem(fc), sys);
+        XComboBox_addItem_2((XComboBox*)fc, "XAlignSweepFam");
+        idx = XComboBox_findText_2((XComboBox*)fc, "XAlignSweepFam");
+        XQ_CHECK(idx >= 0);
+        if (idx < 0) continue;
+        /* 无登记变更的重放拍：让新行按当前系统维度组装内建样例。 */
+        XFontComboBox_setSampleTextForSystem(fc, sys, NULL);
+        rowText = XAbstractItemView_itemText(
+            (XAbstractItemView*)view, idx, 0,
+            (int)XItemDataRole_DisplayRole);
+        XQ_CHECK(rowText &&
+                 XStrncmp(rowText, "XAlignSweepFam  ", 16) == 0);
+        XQ_CHECK(rowText && XStrlen(rowText) > 16);
+    }
+    XClassDelete((XClass*)fc);
+}
+
+
+#if defined(_WIN32)
+/* ====== ④c Windows GDI 等宽位（SP-12 真机验收用） ======
+ * 对齐依据：QFontDatabase::isFixedPitch 的 Windows 后端把
+ * `!(tmPitchAndFamily & TMPF_FIXED_PITCH)` 写入 QtFontFamily::fixedPitch
+ * （qwindowsfontdatabase.cpp:466；FT 变体 qwindowsfontdatabase_ft.cpp:152；
+ * 运行时字体引擎 qwindowsfontengine.cpp:212）。该位**反语义**：置位=非
+ * 等宽。本用例只做**元数据口径**的已知族对拍：GDI 的 TMPF_FIXED_PITCH
+ * 不看 'i'/'W' 推进宽，所以 Consolas/Courier New 必须 true、Arial/Segoe UI
+ * 必须 false（本机 Windows 字体缺失时按候选表换，一个都找不到才跳过）。
+ * 通过后 L7316 的 Windows 分支才可从「未验证」升级为「已验证」；
+ * 本文件在 Linux 编译时该块整体裁剪，不影响 Linux 门禁。 */
+XQ_TEST(XFontComboBox, windowsGdiFixedPitchMetadata)
+{
+    static const char* const kMonoCandidates[] = {
+        "Consolas", "Courier New", "Lucida Console", "MS Gothic"
+    };
+    static const char* const kPropCandidates[] = {
+        "Arial", "Times New Roman", "Segoe UI", "Microsoft YaHei"
+    };
+    XFontComboBox* fc = XFontComboBox_create(NULL, 0);
+    const char* monoFamily;
+    const char* propFamily;
+    int allCount;
+    int filteredCount;
+    int i;
+
+    XQ_REQUIRE(fc != NULL);
+    allCount = XComboBox_count((XComboBox*)fc);
+    monoFamily = fc_firstPresentFamily(
+        fc, kMonoCandidates,
+        (int)(sizeof(kMonoCandidates) / sizeof(kMonoCandidates[0])));
+    propFamily = fc_firstPresentFamily(
+        fc, kPropCandidates,
+        (int)(sizeof(kPropCandidates) / sizeof(kPropCandidates[0])));
+    if (!monoFamily || !propFamily) {
+        XQ_CHECK_MSG(true, "[skip] Windows GDI fixed-pitch: no candidate "
+                           "family installed");
+        XClassDelete((XClass*)fc);
+        return;
+    }
+
+    /* ① 已知等宽族 true（TMPF_FIXED_PITCH 清零）。 */
+    XQ_CHECK_MSG(XPlatformFontDatabase_isFixedPitch(monoFamily),
+                 "Windows GDI: %s must be fixed pitch", monoFamily);
+    /* ② 已知比例族 false（TMPF_FIXED_PITCH 置位）。 */
+    XQ_CHECK_MSG(!XPlatformFontDatabase_isFixedPitch(propFamily),
+                 "Windows GDI: %s must be proportional", propFamily);
+    /* ③ 不存在的族：GDI 会替换成缺省 face，但替换族元数据不得采信。 */
+    XQ_CHECK(!XPlatformFontDatabase_isFixedPitch("XAlignNoSuchFamily#GDI"));
+    XQ_CHECK(!XPlatformFontDatabase_isFixedPitch(NULL));
+    XQ_CHECK(!XPlatformFontDatabase_isFixedPitch(""));
+
+    /* ④ 消费者（XFontComboBox::setFontFilters）真的按平台谓词筛。 */
+    XFontComboBox_setFontFilters(fc,
+                                 (int)XFontComboBoxFilter_MonospacedFonts);
+    filteredCount = XComboBox_count((XComboBox*)fc);
+    XQ_CHECK(filteredCount > 0);
+    XQ_CHECK(XComboBox_findText_2((XComboBox*)fc, monoFamily) >= 0);
+    XQ_CHECK(XComboBox_findText_2((XComboBox*)fc, propFamily) < 0);
+    for (i = 0; i < filteredCount; ++i) {
+        const char* family = XComboBox_itemText_2((XComboBox*)fc, i);
+        if (family && family[0])
+            XQ_CHECK(XPlatformFontDatabase_isFixedPitch(family));
+    }
+    XFontComboBox_setFontFilters(fc, (int)XFontComboBoxFilter_AllFonts);
+    XQ_EQ_I64(XComboBox_count((XComboBox*)fc), allCount);
+
+    XClassDelete((XClass*)fc);
+}
+#endif /* _WIN32（Windows GDI 元数据验收） */
 
 #endif /* XGUI_ON && XWIDGET_ON && XCOMBOBOX_ON && XFONTCOMBOBOX_ON */

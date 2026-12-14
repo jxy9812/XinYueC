@@ -13,15 +13,16 @@
  *               字符/大写字母/CJK 码位/空格不登记，见 mnemonicPrintableKeys）；
  *             - CJK 断行：minimumSizeHint=单字宽、字间可断、句读粘前字
  *               的行首禁则、拉丁词断词回归（cjkLineBreaking）；
- *             - 交互标志 → 焦点策略映射、程序化选区（含跨行 U+2029 与
- *               越界终点无选区）；
+ *             - 交互标志 → 焦点策略映射、程序化选区（跨行 U+2029、越界终点
+ *               无选区、负参数按 QTextCursor::setPosition 越界规则处理）；
  *             - **2026-11-11 整改**：setText(NULL) 与 setText("") 同参同果
  *               （P0-58：像素图标签上两者都早退保图）；TextEditable 的
  *               编辑结果回写**显示文本**而 text() 保持原串（P0-13）；
  *             - 焦点链（Tab 顺序）与事件过滤器登记；
  *             - linkActivated 信号经真实鼠标按下/释放路径发射；
- *             - openExternalLinks 外开路由：外开被受理⇒不发 linkActivated，
- *               外开失败（无桌面后端）⇒兜底仍发（Qt 口径 + P0-12 兜底）；
+ *             - openExternalLinks 外开路由：为真时只外开、受理与否都**不发**
+ *               linkActivated（Qt 忽略 openUrl 返回值，
+ *               qwidgettextcontrol.cpp:2956-2962）；为假时发信号；
  *             - 父子析构（父析构带走标签，泄漏门由运行器判定）。
  *
  *             对齐依据：/opt/Qt/6.8.3/gcc_64/include/QtWidgets/qlabel.h 与
@@ -904,9 +905,33 @@ XQ_TEST(XLabel, interactionAndSelection)
               "AB\xE2\x80\xA9" "CD");
     if (selected) XClassDelete((XClass*)selected);
 
+    /* Qt 6.8：QLabel::setSelection（qlabel.cpp:700-710）对 QTextCursor 做两次
+       独立 setPosition，每次越界即被拒（qtextcursor.cpp:1121-1144）⇒
+       setSelection(-1,-1) 两次都被拒 = **整体无操作**，既有选区保留。
+       （旧用例按「任一参数 -1 清选区」断言，与 Qt 原文相反，已订正。） */
     XLabel_setSelection(&label, -1, -1);
-    XQ_CHECK(!XLabel_hasSelectedText(&label));
-    XQ_EQ_I64(XLabel_selectionStart(&label), -1);
+    XQ_CHECK(XLabel_hasSelectedText(&label));
+    XQ_EQ_I64(XLabel_selectionStart(&label), 0);
+    selected = XLabel_selectedText(&label);
+    XQ_EQ_STR(selected ? XString_toUtf8(selected) : "(null)",
+              "AB\xE2\x80\xA9" "CD");
+    if (selected) XClassDelete((XClass*)selected);
+
+    /* 起点 -1、length 0：两次 setPosition 均越界 ⇒ 仍是无操作，选区保留
+       （旧实现见到负参就塌陷选区，此断言可杀死旧行为）。 */
+    XLabel_setSelection(&label, -1, 0);
+    XQ_CHECK(XLabel_hasSelectedText(&label));
+    XQ_EQ_I64(XLabel_selectionStart(&label), 0);
+
+    /* 负 length 且终点合法：第二次 setPosition(start+length, KeepAnchor) 被
+       接受 ⇒ 反向选区（锚点=start、光标=start+length），不是「清选区」。
+       "AB\nCD" 上 start=2、length=-1 ⇒ 选区 [1,2) = "B"。 */
+    XLabel_setSelection(&label, 2, -1);
+    XQ_CHECK(XLabel_hasSelectedText(&label));
+    XQ_EQ_I64(XLabel_selectionStart(&label), 1);
+    selected = XLabel_selectedText(&label);
+    XQ_EQ_STR(selected ? XString_toUtf8(selected) : "(null)", "B");
+    if (selected) XClassDelete((XClass*)selected);
 
     /* setText 同值早退（qlabel.cpp:231-232 `if (d->text == text) return;`）：
      * 再次设置同一文本不得清掉既有选区。 */
@@ -1078,17 +1103,19 @@ XQ_TEST(XLabel, signalAndOwnership)
 #endif
 
 /**
- * @brief      openExternalLinks 开关：外开被受理则不发 linkActivated，
- *             外开失败仍兜底发（Qt 口径 + X 的 P0-12 兜底）。
+ * @brief      openExternalLinks 开关：为真时只外开、**无论成败都不发**
+ *             linkActivated；为假时发 linkActivated。
  * @details    对标 Qt：QWidgetTextControlPrivate::activateLinkUnderCursor
- *             （qwidgettextcontrol.cpp:2957-2962）——openExternalLinks 为
- *             真时交 QDesktopServices::openUrl(href) 且**不发
- *             linkActivated**；Qt 的 QT_NO_DESKTOPSERVICES 编译口径
- *             （该段被 #ifndef QT_NO_DESKTOPSERVICES 裁掉 ⇒ 恒发信号）
- *             等价于 X 的「外开失败兜底发信号」。
- *             X 侧此前**两条激活路径都不看开关**（鼠标释放、键盘回车直
- *             接发信号），文件头注释却声称已接外开 ⇒ 文档骗人；本用例
- *             锁住修正后的路由语义。
+ *             （qwidgettextcontrol.cpp:2956-2962）——
+ *             `if (openExternalLinks) QDesktopServices::openUrl(href); else
+ *             emit linkActivated(href);`：**openUrl 的返回值被忽略**，外开
+ *             失败（无桌面后端）也照样不发 linkActivated。Qt 的
+ *             QT_NO_DESKTOPSERVICES 编译口径把整段外开裁掉 ⇒ 恒发信号，
+ *             对应本框架 XPLATFORMINTEGRATION_ON == 0 的构建。
+ *             X 旧实现把「外开被拒」兜底成 linkActivated，与
+ *             QLabel::openExternalLinks 的文档契约（"instead of emitting
+ *             the linkActivated() signal"，qlabel.cpp:619-633）相反；本用例
+ *             锁住修正后的路由语义：挂/摘 DISPLAY 两支都必须**不发**信号。
  * @note  posix 桌面后端可用性由 DISPLAY/WAYLAND_DISPLAY 决定
  *        （Drive/Posix/Graphics/XPlatformServices_posix.c）：测试摘/挂
  *        环境变量来分别命中「外开被受理」与「外开失败」两支。挂假
@@ -1144,26 +1171,31 @@ XQ_TEST(XLabel, openExternalLinksRouting)
         xql_mouse((XWidget*)label, XEVENT_TYPE_MOUSE_BUTTON_PRESS, 4, 16);
         xql_mouse((XWidget*)label, XEVENT_TYPE_MOUSE_BUTTON_RELEASE, 4, 16);
         XQ_EQ_I64(g_xqlLinkActivated, 0);
-        /* 外开失败（无桌面后端）⇒ 兜底仍发 linkActivated，不静默丢信号。 */
+        /* 外开失败（无桌面后端）⇒ 仍**不发** linkActivated：Qt 忽略
+         * openUrl 的返回值（qwidgettextcontrol.cpp:2956-2962）。旧实现
+         * 在这里兜底发信号，此断言可杀死旧行为。 */
         unsetenv("DISPLAY");
         unsetenv("WAYLAND_DISPLAY");
         g_xqlLinkActivated = 0;
         g_xqlLastLink[0] = '\0';
         xql_mouse((XWidget*)label, XEVENT_TYPE_MOUSE_BUTTON_PRESS, 4, 16);
         xql_mouse((XWidget*)label, XEVENT_TYPE_MOUSE_BUTTON_RELEASE, 4, 16);
-        XQ_EQ_I64(g_xqlLinkActivated, 1);
-        XQ_EQ_STR(g_xqlLastLink, "xq://ext");
+        XQ_EQ_I64(g_xqlLinkActivated, 0);
+        XQ_EQ_STR(g_xqlLastLink, "");
         if (displayBuf[0] != '\0') setenv("DISPLAY", displayBuf, 1);
         else unsetenv("DISPLAY");
         if (waylandBuf[0] != '\0') setenv("WAYLAND_DISPLAY", waylandBuf, 1);
         else unsetenv("WAYLAND_DISPLAY");
     }
 #else
-    /* 非 posix 桌面：Windows 后端恒可用且会真开浏览器 ⇒ 此处只覆盖开关
-       往返与事件路径不崩，激活分支断言仅在 posix 平台执行。 */
+    /* 非 posix 桌面：Windows 后端恒可用且会真开浏览器 ⇒ 外开被受理；
+       无论受理与否，openExternalLinks 为真时都不得发 linkActivated
+       （qwidgettextcontrol.cpp:2956-2962）。 */
     g_xqlLinkActivated = 0;
+    g_xqlLastLink[0] = '\0';
     xql_mouse((XWidget*)label, XEVENT_TYPE_MOUSE_BUTTON_PRESS, 4, 16);
     xql_mouse((XWidget*)label, XEVENT_TYPE_MOUSE_BUTTON_RELEASE, 4, 16);
+    XQ_EQ_I64(g_xqlLinkActivated, 0);
 #endif
 
     XClassDelete((XClass*)label);

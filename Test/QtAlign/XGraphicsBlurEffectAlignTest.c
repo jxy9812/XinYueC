@@ -295,22 +295,32 @@ XQ_TEST(XGraphicsBlurEffect, propsAndSignals)
     XQ_EQ_I64(s_radiusCount, 2);
     XQ_CHECK(s_radiusLast == -2.0f);
 
-    /* [P0-60 2026-11-11] **近等值**早退：Qt 用 qFuzzyCompare
-       （qgraphicseffect.cpp:763-764：
+    /* [P0-60 2026-11-11 / 2026-12-10 订正] 早退判据 = Qt **double** 重载
+       qFuzzyCompare（qgraphicseffect.cpp:763-764：
         `if (qFuzzyCompare(d->filter->radius(), radius)) return;`，
-        等价式 corelib/global/qnumeric.h:393-396
-        `|a-b| * 100000.f <= min(|a|,|b|)`）。精确 == 会让 2.0 与
-       nextafterf(2,3)（相对差 1.2e-7）多发一次 blurRadiusChanged 并白跑
-       一次 updateBoundingRect()。早退同时**不改存值**。 */
+        实参 qreal=double ⇒ 走 double 重载；等价式 corelib/global/
+        qnumeric.h:388-391 `|a-b| * 1000000000000. <= min(|a|,|b|)`，
+        因子 1e12）。1 ulp 近等值（nextafterf(2,3) 相对差 1.19e-7
+        > 1e-12）判**不等**：与 Qt 一致发射 blurRadiusChanged 并存新值；
+        同值（相对差 0）才早退；0 与极小值不判等（0 vs 1e-30 发射）。 */
     XGraphicsBlurEffect_setBlurRadius(blur, 2.0f);
     XQ_EQ_I64(s_radiusCount, 3);
+    /* 1 ulp：Qt double 口径判不等 → 照发（旧 float 口径误早退）。 */
     XGraphicsBlurEffect_setBlurRadius(blur, nextafterf(2.0f, 3.0f));
-    XQ_EQ_I64(s_radiusCount, 3);
-    XQ_CHECK_MSG(XGraphicsBlurEffect_blurRadius(blur) == 2.0f,
-                 "近等值早退不得改写存储值");
-    /* 真差别（2.01 vs 2.0）必须照常发射。 */
-    XGraphicsBlurEffect_setBlurRadius(blur, 2.01f);
     XQ_EQ_I64(s_radiusCount, 4);
+    XQ_CHECK(XGraphicsBlurEffect_blurRadius(blur) == nextafterf(2.0f, 3.0f));
+    /* 同值早退：不发射、不改存值。 */
+    XGraphicsBlurEffect_setBlurRadius(blur, nextafterf(2.0f, 3.0f));
+    XQ_EQ_I64(s_radiusCount, 4);
+    /* 0 与极小值不判等：置零保护下 0 → 1e-30 必须发射。 */
+    XGraphicsBlurEffect_setBlurRadius(blur, 0.0f);
+    XQ_EQ_I64(s_radiusCount, 5);
+    XGraphicsBlurEffect_setBlurRadius(blur, 1e-30f);
+    XQ_EQ_I64(s_radiusCount, 6);
+    XQ_CHECK(XGraphicsBlurEffect_blurRadius(blur) == 1e-30f);
+    /* 真差别（2.01 vs 1e-30）必须照常发射。 */
+    XGraphicsBlurEffect_setBlurRadius(blur, 2.01f);
+    XQ_EQ_I64(s_radiusCount, 7);
     XQ_CHECK(XGraphicsBlurEffect_blurRadius(blur) == 2.01f);
 
     XGraphicsBlurEffect_setBlurHints(blur, XGraphicsBlurEffectHint_Quality);

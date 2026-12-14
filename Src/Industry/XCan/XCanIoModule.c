@@ -52,8 +52,8 @@ static XCanBusFrame* ioMakeFrame(XCanIoModule* self, uint8_t func, const uint8_t
     XCanBusFrame_setFrameId(frame, self->m_useExtended
                                        ? ioExtId(func, self->m_address)
                                        : ioStdId(func, self->m_address));
-    memset(payload, 0, sizeof(payload));
-    if (data) memcpy(payload, data, XCANIOMODULE_DATA_LEN);
+    XMemset(payload, 0, sizeof(payload));
+    if (data) XMemcpy(payload, data, XCANIOMODULE_DATA_LEN);
     XCanBusFrame_setPayload(frame, payload, sizeof(payload));
     return frame;
 }
@@ -63,7 +63,7 @@ static void ioExtractBitmap(const XCanBusFrame* frame, XCanIoBitmap* out)
 {
     const XByteArray* payload = XCanBusFrame_payload_const(frame);
     size_t i;
-    memset(out, 0, sizeof(*out));
+    XMemset(out, 0, sizeof(*out));
     if (!payload) return;
     for (i = 0u; i < XCANIOMODULE_CHANNEL_BYTES; ++i) {
         if (i >= XByteArray_size_base(payload)) break;
@@ -84,7 +84,7 @@ static uint32_t ioCacheSeq(const XCanIoModule* self, uint8_t func)
  * ========================================================================== */
 void XCanIoBitmap_init(XCanIoBitmap* bitmap)
 {
-    if (bitmap) memset(bitmap, 0, sizeof(*bitmap));
+    if (bitmap) XMemset(bitmap, 0, sizeof(*bitmap));
 }
 
 bool XCanIoBitmap_setChannel(XCanIoBitmap* bitmap, uint32_t channel, bool on)
@@ -287,7 +287,7 @@ XVtable* XCanIoModule_class_init(void)
 void XCanIoModule_init(XCanIoModule* self)
 {
     if (!self) return;
-    memset(((XObject*)self) + 1, 0, sizeof(*self) - sizeof(XObject));
+    XMemset(((XObject*)self) + 1, 0, sizeof(*self) - sizeof(XObject));
     XObject_init((XObject*)self);
     XClassGetVtable(self) = XCanIoModule_class_init();
     self->m_device = NULL;
@@ -350,7 +350,7 @@ bool XCanIoModule_writeRelays(XCanIoModule* self, const XCanIoBitmap* relays, in
     bool ok;
     (void)timeoutMs;
     if (!self || !self->m_device || !relays) return false;
-    memcpy(payload8, relays->m_bytes, XCANIOMODULE_CHANNEL_BYTES);
+    XMemcpy(payload8, relays->m_bytes, XCANIOMODULE_CHANNEL_BYTES);
     req = ioMakeFrame(self, 0x01u, payload8);
     if (!req) return false;
     ok = XCanBusDevice_writeFrame(self->m_device, req);

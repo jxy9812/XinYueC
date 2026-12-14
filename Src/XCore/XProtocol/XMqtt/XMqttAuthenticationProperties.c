@@ -38,7 +38,7 @@ XMqttAuthenticationProperties* XMqttAuthenticationProperties_create_copy(const X
 void XMqttAuthenticationProperties_init(XMqttAuthenticationProperties* prop)
 {
     if (!prop) return;
-    memset(prop, 0, sizeof(XMqttAuthenticationProperties));
+    XMemset(prop, 0, sizeof(XMqttAuthenticationProperties));
     XClass_init((XClass*)prop);
     XClassGetVtable(prop) = XMqttAuthenticationProperties_class_init();
 }

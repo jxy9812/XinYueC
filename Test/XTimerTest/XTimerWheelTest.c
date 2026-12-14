@@ -40,8 +40,15 @@ static void XTimerTimeWheelCancelRegressionTest(XVariant* menuData)
 	(void)menuData;
 	XTimeWheelGroup* wheel = XTimeWheelGroup_global();
 	bool passed = wheel != NULL;
+	/* [2026-12-13 测试隔离根修] 全局时间轮是**共享**的：GUI 应用进程里
+	 * 可能常驻应用自身的定时器（扫批/主窗口的周期定时器等），基线计数
+	 * 不一定是 0。旧断言写死 count==0 ⇒ 在应用进程里必然误报「取消后
+	 * 仍有 N 个定时器未回收」（实测全新扫批进程基线=1、全量扫批=3）。
+	 * 本用例只应验证「自己的 add→remove→handler 之后回到**基线**」。 */
+	size_t baseline = passed ? XTimeWheelGroup_count(wheel) : 0;
 
-	XPrintf("========== 时间轮取消回收回归测试开始 ==========\n");
+	XPrintf("========== 时间轮取消回收回归测试开始（基线 %zu） ==========\n",
+		baseline);
 	for (size_t i = 0; passed && i < 512; ++i)
 	{
 		XTimerData data = { 0 };
@@ -51,22 +58,23 @@ static void XTimerTimeWheelCancelRegressionTest(XVariant* menuData)
 		XHandle handle = XTimeWheelGroup_addTimerMs_base(wheel, data);
 		if (!handle || !XTimeWheelGroup_removeTimer_base(wheel, handle))
 		{
-			XPrintf("[失败] 第 %zu 次启动或取消定时器失败\n", i + 1);
+			XPrintf("[FAIL] 第 %zu 次启动或取消定时器失败\n", i + 1);
 			passed = false;
 			break;
 		}
 
 		XTimeWheelGroup_handler_base(wheel);
-		if (XTimeWheelGroup_count(wheel) != 0)
+		if (XTimeWheelGroup_count(wheel) != baseline)
 		{
-			XPrintf("[失败] 第 %zu 次取消后仍有 %zu 个定时器未回收\n",
-				i + 1, XTimeWheelGroup_count(wheel));
+			XPrintf("[FAIL] 第 %zu 次取消后未回到基线（基线 %zu，当前 %zu）\n",
+				i + 1, baseline, XTimeWheelGroup_count(wheel));
 			passed = false;
 		}
 	}
 
 	if (passed)
-		XPrintf("[通过] 连续 512 次启动、取消和回收均正常\n");
+		XPrintf("[PASS] 连续 512 次启动、取消和回收均正常（基线 %zu 不受影响）\n",
+			baseline);
 	XPrintf("========== 时间轮取消回收回归测试结束 ==========\n");
 }
 
@@ -158,8 +166,10 @@ static void XTimerTimeWheelMpscRegressionTest(XVariant* menuData)
 	bool waitsPassed = true;
 	bool passed;
 	int64_t deadline;
+	size_t baseline;
 
 	context.wheel = XTimeWheelGroup_global();
+	baseline = context.wheel ? XTimeWheelGroup_count(context.wheel) : 0;
 	XAtomic_init(context.start, false);
 	XAtomic_init(context.stop, false);
 	XAtomic_init(context.ready, 0);
@@ -216,16 +226,18 @@ static void XTimerTimeWheelMpscRegressionTest(XVariant* menuData)
 		&& XAtomic_load_int32(&context.addFailures, XAtomic_MemoryOrder_Relaxed) == 0
 		&& XAtomic_load_int32(&context.cancelFailures, XAtomic_MemoryOrder_Relaxed) == 0
 		&& XAtomic_load_int32(&context.unexpectedCallbacks, XAtomic_MemoryOrder_Relaxed) == 0
-		&& XTimeWheelGroup_count(context.wheel) == 0;
+		/* [2026-12-13 测试隔离根修] 共享全局轮：应用自身的常驻定时器
+		 * 不属于本用例，判据是「回到基线」而非「计数为 0」。 */
+		&& XTimeWheelGroup_count(context.wheel) == baseline;
 
-	XPrintf("线程: %zu/%d，操作: %d，添加失败: %d，取消失败: %d，误回调: %d，剩余节点: %zu\n",
+	XPrintf("线程: %zu/%d，操作: %d，添加失败: %d，取消失败: %d，误回调: %d，剩余节点: %zu（基线 %zu）\n",
 		started, TIMEWHEEL_MPSC_THREAD_COUNT,
 		(int)(started * TIMEWHEEL_MPSC_ITERATIONS),
 		XAtomic_load_int32(&context.addFailures, XAtomic_MemoryOrder_Relaxed),
 		XAtomic_load_int32(&context.cancelFailures, XAtomic_MemoryOrder_Relaxed),
 		XAtomic_load_int32(&context.unexpectedCallbacks, XAtomic_MemoryOrder_Relaxed),
-		XTimeWheelGroup_count(context.wheel));
-	XPrintf("[%s] 时间轮 MPSC 多线程回归测试\n", passed ? "通过" : "失败");
+		XTimeWheelGroup_count(context.wheel), baseline);
+	XPrintf("[%s] 时间轮 MPSC 多线程回归测试\n", passed ? "PASS" : "FAIL");
 	XPrintf("========== 时间轮 MPSC 多线程回归测试结束 ==========\n");
 }
 #endif // XTHREAD_ON

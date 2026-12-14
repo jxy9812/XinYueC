@@ -1,4 +1,5 @@
 #include "XDeviceNetworkTest.h"
+#include "XMemory.h"
 #include "XDeviceNetwork.h"
 #include "XDevice.h"
 #include "XHostAddress.h"
@@ -41,11 +42,11 @@ bool XDeviceNetworkTest_runAll(void)
     static const char packet[] = "ping";
     bool ok = false;
 
-    memset(&value, 0, sizeof(value));
+    XMemset(&value, 0, sizeof(value));
     XVariant_init(&value, NULL, 0, XVariantType_NULL);
     XHostAddress_init(&address);
     XHostAddress_setAddressSpecial(&address, XHostAddress_LocalHostSpecial);
-    memset(&options, 0, sizeof(options));
+    XMemset(&options, 0, sizeof(options));
     options.m_base.m_openMode = XIODevice_ReadWrite;
     options.m_socketType = XDeviceNetwork_Udp;
     options.m_protocol = XDeviceNetwork_IPv4;
@@ -127,7 +128,7 @@ bool XDeviceNetworkTest_runAll(void)
     if (receiverPort == 0)
         goto cleanup;
 
-    memset(&senderOptions, 0, sizeof(senderOptions));
+    XMemset(&senderOptions, 0, sizeof(senderOptions));
     loopback = XString_create_utf8("127.0.0.1");
     if (!loopback)
         goto cleanup;

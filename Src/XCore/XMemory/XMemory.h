@@ -166,6 +166,26 @@ void* XMemory_calloc(size_t count, size_t size, XMemoryType type);
 bool XMemory_realloc_isNULL(XMemoryType type);
 
 /**
+* @brief 归还系统堆的空闲尾页到操作系统（glibc malloc_trim；其他平台空操作）。
+* @return 无。
+* @note 这是**平台堆治理**入口：业务/模块代码不得直接调用 libc 的
+*       malloc_trim/mallopt，统一经本函数（实现只允许落在 XMemory.c 的
+*       系统槽适配层）。用于会话/大块释放后的低频高水位回收；非 glibc
+*       平台是无副作用空操作，调用方无需条件编译。
+*/
+void XMemory_systemTrim(void);
+
+/**
+* @brief 配置系统堆的驻留/映射阈值（glibc mallopt 的框架封装；其他平台空操作）。
+* @param trimThreshold 归还空闲堆顶阈值（字节，<=0 表示不改）。
+* @param mmapThreshold 大块走 mmap 的阈值（字节，<=0 表示不改）。
+* @return 无。
+* @note 业务/测试代码不得直接调用 mallopt；平台差异只允许落在 XMemory.c
+*       的系统槽适配层。用于桌面/板端进程启动时的驻留治理。
+*/
+void XMemory_systemConfigureArena(size_t trimThreshold, size_t mmapThreshold);
+
+/**
 * @brief 申请指定类型对象的内存（封装XMalloc_System）
 * @param obj 目标对象类型（如int、struct xxx等）
 * @return 成功返回对应类型的内存块指针，失败返回NULL

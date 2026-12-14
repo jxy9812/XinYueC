@@ -450,7 +450,7 @@ static bool mockAtIo_append(XByteArray* buffer, const char* data, size_t size)
     if (!XByteArray_resize_base(buffer, oldSize + size)) return false;
     target = (char*)XByteArray_data(buffer);
     if (!target) return false;
-    if (size) memcpy(target + oldSize, data, size);
+    if (size) XMemcpy(target + oldSize, data, size);
     return true;
 }
 
@@ -472,7 +472,7 @@ static int64_t VMockAtIo_readData(XIODevice* base, char* data, int64_t maxlen)
     if (available == 0) return 0;
     count = available < (size_t)maxlen ? available : (size_t)maxlen;
     source = (const char*)XByteArray_data(io->m_input);
-    memcpy(data, source + io->m_readOffset, count);
+    XMemcpy(data, source + io->m_readOffset, count);
     io->m_readOffset += count;
     return (int64_t)count;
 }
@@ -519,7 +519,7 @@ static XMockAtIo* mockAtIo_create_ex(XMemoryType memory)
 {
     XMockAtIo* io = XMemory_malloc(sizeof(XMockAtIo), memory);
     if (!io) return NULL;
-    memset(io, 0, sizeof(*io));
+    XMemset(io, 0, sizeof(*io));
     XIODevice_init(&io->m_base);
     XClassGetVtable(io) = XMockAtIo_class_init();
     io->m_input = XByteArray_create();
@@ -561,7 +561,7 @@ static bool mockAtIo_writesContain(const XMockAtIo* io, const char* needle)
     needleSize = strlen(needle);
     if (!data || needleSize == 0 || needleSize > size) return false;
     for (i = 0; i + needleSize <= size; ++i) {
-        if (memcmp(data + i, needle, needleSize) == 0) return true;
+        if (XMemcmp(data + i, needle, needleSize) == 0) return true;
     }
     return false;
 }
@@ -745,7 +745,7 @@ int XESP8266WifiTest_runUnit(void)
         mockAtIo_processWifi(wifi);
         allOk &= automatedStep("ESP 单通道 +IPD 读取", g_readyReadCount == readyReadBefore + 1 &&
             XESP8266Wifi_getBytesAvailable(wifi, 0) == 5 &&
-            XESP8266Wifi_read(wifi, 0, readBuffer, 5, 0) == 5 && memcmp(readBuffer, "hello", 5) == 0 &&
+            XESP8266Wifi_read(wifi, 0, readBuffer, 5, 0) == 5 && XMemcmp(readBuffer, "hello", 5) == 0 &&
             XESP8266Wifi_getBytesToWrite(wifi, 0) == 0);
         disconnectBefore = g_disconnectCount;
         statusBefore = g_serverStatusChangedCount;
@@ -770,10 +770,10 @@ int XESP8266WifiTest_runUnit(void)
         readyReadBefore = g_readyReadCount;
         allOk &= mockAtIo_pushInput(wifiIo, "+IPD,1,3:one+IPD,2,3:two");
         mockAtIo_processWifi(wifi);
-        memset(readBuffer, 0, sizeof(readBuffer));
+        XMemset(readBuffer, 0, sizeof(readBuffer));
         allOk &= automatedStep("ESP 多通道 +IPD", g_readyReadCount == readyReadBefore + 2 &&
-            XESP8266Wifi_read(wifi, 1, readBuffer, 3, 0) == 3 && memcmp(readBuffer, "one", 3) == 0 &&
-            XESP8266Wifi_read(wifi, 2, readBuffer, 3, 0) == 3 && memcmp(readBuffer, "two", 3) == 0);
+            XESP8266Wifi_read(wifi, 1, readBuffer, 3, 0) == 3 && XMemcmp(readBuffer, "one", 3) == 0 &&
+            XESP8266Wifi_read(wifi, 2, readBuffer, 3, 0) == 3 && XMemcmp(readBuffer, "two", 3) == 0);
         disconnectBefore = g_disconnectCount;
         allOk &= mockAtIo_pushInput(wifiIo, "1,CLOSED\r\n2,CLOSED\r\n");
         mockAtIo_processWifi(wifi);
@@ -1141,12 +1141,12 @@ int XESP8266WifiTest_runAutomated(const char* portName, const char* ssid, const 
             char received[64] = {0};
             bool exchange = hostTcpSendAll(hostA, request, strlen(request), wifi, 5000) &&
                 waitEspPayload(wifi, connId, received, strlen(request), 5000) &&
-                memcmp(received, request, strlen(request)) == 0;
+                XMemcmp(received, request, strlen(request)) == 0;
             allOk &= automatedStep("非透传主机到 ESP", exchange);
             if (exchange) {
                 size_t sent = XESP8266Wifi_write(wifi, connId, reply, strlen(reply), -1);
                 bool replyOk = sent == strlen(reply) && hostTcpReceiveExact(hostA, received,
-                    strlen(reply), wifi, 5000) && memcmp(received, reply, strlen(reply)) == 0;
+                    strlen(reply), wifi, 5000) && XMemcmp(received, reply, strlen(reply)) == 0;
                 allOk &= automatedStep("非透传 ESP 到主机", replyOk);
             }
             allOk &= automatedStep("查询接收缓冲区", XESP8266Wifi_getBytesAvailable(wifi, connId) == 0);
@@ -1179,12 +1179,12 @@ int XESP8266WifiTest_runAutomated(const char* portName, const char* ssid, const 
                 char received[64] = {0};
                 bool exchange = hostTcpSendAll(hostA, request, strlen(request), wifi, 5000) &&
                     waitEspPayload(wifi, 0, received, strlen(request), 5000) &&
-                    memcmp(received, request, strlen(request)) == 0;
+                    XMemcmp(received, request, strlen(request)) == 0;
                 allOk &= automatedStep("透传主机到 ESP", exchange);
                 if (exchange) {
                     size_t sent = XESP8266Wifi_write(wifi, 0, reply, strlen(reply), -1);
                     bool replyOk = sent == strlen(reply) && hostTcpReceiveExact(hostA, received,
-                        strlen(reply), wifi, 5000) && memcmp(received, reply, strlen(reply)) == 0;
+                        strlen(reply), wifi, 5000) && XMemcmp(received, reply, strlen(reply)) == 0;
                     allOk &= automatedStep("透传 ESP 到主机", replyOk);
                 }
                 allOk &= automatedStep("退出透传模式", XESP8266Wifi_exitTransparentMode(wifi, 5000));
@@ -1217,7 +1217,7 @@ int XESP8266WifiTest_runAutomated(const char* portName, const char* ssid, const 
             for (i = 0; i < 2 && exchange; ++i) {
                 char received[64] = {0};
                 exchange = waitEspPayload(wifi, ids[i], received, strlen(request), 5000) &&
-                    memcmp(received, request, strlen(request)) == 0;
+                    XMemcmp(received, request, strlen(request)) == 0;
                 if (exchange) exchange = XESP8266Wifi_write(wifi, ids[i], reply, strlen(reply), -1) == strlen(reply);
             }
             if (exchange) {
@@ -1225,8 +1225,8 @@ int XESP8266WifiTest_runAutomated(const char* portName, const char* ssid, const 
                 char receivedB[64] = {0};
                 exchange = hostTcpReceiveExact(hostA, receivedA, strlen(reply), wifi, 5000) &&
                     hostTcpReceiveExact(hostB, receivedB, strlen(reply), wifi, 5000) &&
-                    memcmp(receivedA, reply, strlen(reply)) == 0 &&
-                    memcmp(receivedB, reply, strlen(reply)) == 0;
+                    XMemcmp(receivedA, reply, strlen(reply)) == 0 &&
+                    XMemcmp(receivedB, reply, strlen(reply)) == 0;
             }
             allOk &= automatedStep("多通道双向收发", exchange);
         }

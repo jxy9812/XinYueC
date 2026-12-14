@@ -22,12 +22,12 @@ static bool parseIPv4(const char* src, uint32_t* out) {
 
 static bool parseIPv6(const char* src, uint8_t dst[16]) {
     if (!src || !dst) return false;
-    memset(dst, 0, 16);
+    XMemset(dst, 0, 16);
 
     char buf[64];
     size_t len = XStrlen(src);
     if (len == 0 || len >= sizeof(buf)) return false;
-    memcpy(buf, src, len + 1);
+    XMemcpy(buf, src, len + 1);
 
     // Strip scope ID (e.g., %eth0)
     char* percent = (char*)XStrchr(buf, '%');
@@ -125,7 +125,7 @@ static bool isIPv4Global(uint32_t ip) {
 
 static bool isIPv6Loopback(const uint8_t ip6[16]) {
     static const uint8_t loopback[16] = { 0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1 };
-    return memcmp(ip6, loopback, 16) == 0;
+    return XMemcmp(ip6, loopback, 16) == 0;
 }
 static bool isIPv6Multicast(const uint8_t ip6[16]) { return ip6[0] == 0xFF; }
 static bool isIPv6LinkLocal(const uint8_t ip6[16]) { return (ip6[0] == 0xFE) && ((ip6[1] & 0xC0) == 0x80); }
@@ -135,7 +135,7 @@ static bool isIPv6Global(const uint8_t ip6[16]) {
     if (isIPv6Loopback(ip6) || isIPv6LinkLocal(ip6) ||
         isIPv6SiteLocal(ip6) || isIPv6UniqueLocal(ip6) ||
         isIPv6Multicast(ip6)) return false;
-    if (memcmp(ip6, "\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0", 16) == 0) return false;
+    if (XMemcmp(ip6, "\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0", 16) == 0) return false;
     return true;
 }
 
@@ -151,7 +151,7 @@ static void VXHostAddress_copy(XHostAddress* self, const XHostAddress* other) {
     if (other->protocol == XHostAddress_IPv4Protocol) {
         self->ip4 = other->ip4;
     } else {
-        memcpy(self->ip6, other->ip6, 16);
+        XMemcpy(self->ip6, other->ip6, 16);
     }
 }
 
@@ -162,10 +162,10 @@ static void VXHostAddress_move(XHostAddress* self, XHostAddress* other) {
         XHostAddress_init(self);
     self->protocol = other->protocol;
     self->isNull = other->isNull;
-    memcpy(self->ip6, other->ip6, 16); /* 逐成员转移（联合体原始字节，禁 memcpy 整对象） */
+    XMemcpy(self->ip6, other->ip6, 16); /* 逐成员转移（联合体原始字节，禁 memcpy 整对象） */
     other->protocol = XHostAddress_UnknownNetworkLayerProtocol; /* 清空源对象 */
     other->isNull = true;
-    memset(other->ip6, 0, 16);
+    XMemset(other->ip6, 0, 16);
 }
 
 static void VXHostAddress_deinit(XHostAddress* self) {
@@ -176,7 +176,7 @@ bool XHostAddress_operator_equal(const XHostAddress* a, const XHostAddress* b) {
     if (!a || !b) return false;
     if (a->protocol != b->protocol) return false;
     if (a->protocol == XHostAddress_IPv4Protocol) return a->ip4 == b->ip4;
-    return memcmp(a->ip6, b->ip6, 16) == 0;
+    return XMemcmp(a->ip6, b->ip6, 16) == 0;
 }
 
 int XHostAddress_operator_compare(const XHostAddress* a, const XHostAddress* b) {
@@ -187,7 +187,7 @@ int XHostAddress_operator_compare(const XHostAddress* a, const XHostAddress* b) 
         if (a->ip4 > b->ip4) return 1;
         return 0;
     }
-    return memcmp(a->ip6, b->ip6, 16);
+    return XMemcmp(a->ip6, b->ip6, 16);
 }
 
 // ==================== 虚函数表 ====================
@@ -207,7 +207,7 @@ XVtable* XHostAddress_class_init(void)
 
 void XHostAddress_init(XHostAddress* addr) {
     if (!addr) return;
-    memset(addr, 0, sizeof(XHostAddress));
+    XMemset(addr, 0, sizeof(XHostAddress));
     XClass_init(addr);
     XClassGetVtable(addr) = XHostAddress_class_init();
     addr->protocol = XHostAddress_UnknownNetworkLayerProtocol;
@@ -286,15 +286,15 @@ void XHostAddress_setAddressIPv4(XHostAddress* addr, uint32_t ip) {
 
 void XHostAddress_setAddressIPv6(XHostAddress* addr, const uint8_t ip[16]) {
     if (!addr || !ip) return;
-    memcpy(addr->ip6, ip, 16);
+    XMemcpy(addr->ip6, ip, 16);
     addr->protocol = XHostAddress_IPv6Protocol;
     addr->isNull = false;
 }
 
 void XHostAddress_setAddressSpecial(XHostAddress* addr, XHostAddress_SpecialAddress special) {
     if (!addr) return;
-    memset(&addr->ip4, 0, sizeof(addr->ip4) > 16 ? sizeof(addr->ip4) : 16);
-    memset(addr->ip6, 0, 16);
+    XMemset(&addr->ip4, 0, sizeof(addr->ip4) > 16 ? sizeof(addr->ip4) : 16);
+    XMemset(addr->ip6, 0, 16);
     addr->isNull = false;
 
     switch (special) {
@@ -351,18 +351,18 @@ uint32_t XHostAddress_toIPv4Address(const XHostAddress* addr) {
 
 void XHostAddress_toIPv6Address(const XHostAddress* addr, uint8_t out[16]) {
     if (!addr || !out) {
-        if (out) memset(out, 0, 16);
+        if (out) XMemset(out, 0, 16);
         return;
     }
     if (addr->protocol == XHostAddress_IPv4Protocol) {
-        memset(out, 0, 10);
+        XMemset(out, 0, 10);
         out[10] = 0xFF; out[11] = 0xFF;
         out[12] = (addr->ip4 >> 24) & 0xFF;
         out[13] = (addr->ip4 >> 16) & 0xFF;
         out[14] = (addr->ip4 >> 8) & 0xFF;
         out[15] = addr->ip4 & 0xFF;
     } else {
-        memcpy(out, addr->ip6, 16);
+        XMemcpy(out, addr->ip6, 16);
     }
 }
 
@@ -383,7 +383,7 @@ static int formatIPv6(const uint8_t ip6[16], char* out, size_t cap) {
     bool skipSep = false;
 
     /* IPv4 映射（::ffff:a.b.c.d）按 RFC 5952 §5 用点分四段呈现 */
-    if (memcmp(ip6, v4MappedPrefix, 10) == 0 &&
+    if (XMemcmp(ip6, v4MappedPrefix, 10) == 0 &&
         ip6[10] == 0xFF && ip6[11] == 0xFF) {
         return snprintf(out, cap, "::ffff:%u.%u.%u.%u",
                         ip6[12], ip6[13], ip6[14], ip6[15]);
@@ -497,7 +497,7 @@ bool XHostAddress_isInSubnet(const XHostAddress* addr, const XHostAddress* subne
     int full_bytes = prefixLength / 8;
     int remaining_bits = prefixLength % 8;
 
-    if (memcmp(a, s, full_bytes) != 0) return false;
+    if (XMemcmp(a, s, full_bytes) != 0) return false;
     if (remaining_bits > 0) {
         uint8_t mask = (0xFF << (8 - remaining_bits)) & 0xFF;
         if ((a[full_bytes] & mask) != (s[full_bytes] & mask)) return false;
@@ -516,7 +516,7 @@ bool XHostAddress_parseSubnet(const char* subnetStr, XHostAddress* host, int* pr
 
     char* addrStr = (char*)XMalloc_System(len + 1);
     if (!addrStr) return false;
-    memcpy(addrStr, subnetStr, len);
+    XMemcpy(addrStr, subnetStr, len);
     addrStr[len] = '\0';
 
     int prefix = atoi(slash + 1);

@@ -51,6 +51,20 @@ static void xsb_itemDestroy(XStatusBarItem* item)
     if (item) XFree_System(item);
 }
 
+/** @brief Qt QWidgetPrivate::isExplicitlyHidden 的框架对位。
+ *  对标 Qt 6.8 qwidget.cpp:8426-8429：
+ *    `return q->isHidden() && q->testAttribute(Qt::WA_WState_ExplicitShowHide);`
+ *  ——「显式隐藏」= 显式 hide() 过（ExplicitShowHide 置位），不含
+ *  构造初值（qwidget.cpp:989 init 只置 WA_WState_Hidden）：顶层新建、
+ *  从未 show/hide 过的控件不算显式隐藏，addWidget/insertWidget 后
+ *  照常 show（qstatusbar.cpp:274 闸放行）。X 侧 WState_Hidden 的构造
+ *  初值（顶层=Hidden，XWidget_init）同为非显式，故两条件缺一不可。 */
+static bool xsb_isExplicitlyHidden(const XWidget* widget)
+{
+    return widget && XWidget_isHidden(widget) &&
+           XWidget_testAttribute(widget, XWidgetAttribute_ExplicitShowHide);
+}
+
 /** @brief 从指定数组移除控件条目；返回是否移除。 */
 static bool xsb_removeFrom(XVector* vec, XWidget* widget)
 {
@@ -401,9 +415,18 @@ void XStatusBar_addWidget(XStatusBar* self, XWidget* widget, int stretch)
         return;
     }
     XWidget_setParent(widget, (XWidget*)self, 0);
-    XWidget_setVisible(widget, !self->m_currentMessage ||
-                        !XString_toUtf8(self->m_currentMessage) ||
-                        XString_toUtf8(self->m_currentMessage)[0] == '\0');
+    /* 对标 Qt 6.8 qstatusbar.cpp:271-274（insertWidget）：消息在场先
+     * `widget->hide()`；随后仅当控件**未被显式隐藏**时 show——调用方
+     * 先 hide() 再 add 的控件保持隐藏（qwidget.cpp:8426-8429
+     * isExplicitlyHidden 闸；ExplicitShowHide 经 setParent_sys 的
+     * explicitlyHidden 快照穿透换父，qwidget.cpp:10983/11020）。此前
+     * 无条件 setVisible(true) 会把显式隐藏意图强翻成显示。 */
+    if (self->m_currentMessage && XString_toUtf8(self->m_currentMessage) &&
+        XString_toUtf8(self->m_currentMessage)[0] != '\0') {
+        XWidget_setVisible(widget, false);
+    } else if (!xsb_isExplicitlyHidden(widget)) {
+        XWidget_setVisible(widget, true);
+    }
     xsb_layoutItems(self); /* 对标 Qt：加入即入布局并获得几何。 */
 }
 
@@ -425,10 +448,14 @@ int XStatusBar_insertWidget(XStatusBar* self, int index, XWidget* widget,
     XWidget_setParent(widget, (XWidget*)self, 0);
     /* 对标 Qt 6.8 qstatusbar.cpp QStatusBar::insertWidget：临时消息显示
      * 期间插入的普通区控件需隐藏（与 addWidget 同款消息在场判定；
-     * 此前插入路径漏做，控件会叠在消息文本上）。 */
-    XWidget_setVisible(widget, !self->m_currentMessage ||
-                        !XString_toUtf8(self->m_currentMessage) ||
-                        XString_toUtf8(self->m_currentMessage)[0] == '\0');
+     * 此前插入路径漏做，控件会叠在消息文本上）；消息不在场时的 show
+     * 同样受显式隐藏闸约束（qstatusbar.cpp:274，与 addWidget 同源）。 */
+    if (self->m_currentMessage && XString_toUtf8(self->m_currentMessage) &&
+        XString_toUtf8(self->m_currentMessage)[0] != '\0') {
+        XWidget_setVisible(widget, false);
+    } else if (!xsb_isExplicitlyHidden(widget)) {
+        XWidget_setVisible(widget, true);
+    }
     xsb_layoutItems(self); /* 对标 Qt：插入即入布局并获得几何。 */
     return index;
 }
@@ -448,8 +475,11 @@ void XStatusBar_addPermanentWidget(XStatusBar* self, XWidget* widget,
     XWidget_setParent(widget, (XWidget*)self, 0);
     /* 对标 Qt 6.8 qstatusbar.cpp insertPermanentWidget：加入永久区即
      * widget->show()（常驻语义，不被临时消息遮挡；hideOrShow 只遍历
-     * 普通区，永久区此后不受消息显隐影响）。 */
-    XWidget_show(widget);
+     * 普通区，永久区此后不受消息显隐影响）；show 受显式隐藏闸约束
+     * （qstatusbar.cpp:335 `if (!isExplicitlyHidden()) widget->show();`
+     * ——先 hide() 再 add 的永久控件保持隐藏）。 */
+    if (!xsb_isExplicitlyHidden(widget))
+        XWidget_show(widget);
     xsb_layoutItems(self); /* 对标 Qt：加入即入布局并获得几何。 */
 }
 
@@ -470,8 +500,10 @@ int XStatusBar_insertPermanentWidget(XStatusBar* self, int index,
     }
     XWidget_setParent(widget, (XWidget*)self, 0);
     /* 同 addPermanentWidget：对标 Qt 6.8 insertPermanentWidget 的
-     * widget->show() 常驻语义。 */
-    XWidget_show(widget);
+     * widget->show() 常驻语义；show 受显式隐藏闸约束
+     * （qstatusbar.cpp:335，与 addWidget 的 :274 同源）。 */
+    if (!xsb_isExplicitlyHidden(widget))
+        XWidget_show(widget);
     xsb_layoutItems(self); /* 对标 Qt：插入即入布局并获得几何。 */
     return index;
 }

@@ -7,6 +7,7 @@
 #define MBEDTLS_DECLARE_PRIVATE_IDENTIFIERS
 #endif
 #include "XSslTest.h"
+#include "XMemory.h"
 
 #if DEMOTEST_ON
 
@@ -82,12 +83,12 @@ static int xssl_test_bio_send(void* user_data, const uint8_t* data, size_t size)
     if (!output) return XSSL_BIO_ERROR;
     used = output->end - output->begin;
     if (output->end + size > sizeof(output->data) && output->begin != 0) {
-        memmove(output->data, output->data + output->begin, used);
+        XMemmove(output->data, output->data + output->begin, used);
         output->begin = 0;
         output->end = used;
     }
     if (size > sizeof(output->data) - output->end) return XSSL_BIO_WANT_WRITE;
-    if (size != 0) memcpy(output->data + output->end, data, size);
+    if (size != 0) XMemcpy(output->data + output->end, data, size);
     output->end += size;
     return (int)size;
 }
@@ -103,7 +104,7 @@ static int xssl_test_bio_recv(void* user_data, uint8_t* data, size_t size)
     available = input->end - input->begin;
     if (available == 0) return XSSL_BIO_WANT_READ;
     if (available > size) available = size;
-    memcpy(data, input->data + input->begin, available);
+    XMemcpy(data, input->data + input->begin, available);
     input->begin += available;
     if (input->begin == input->end) input->begin = input->end = 0;
     return (int)available;
@@ -170,18 +171,18 @@ static bool xssl_test_psa_aead(psa_key_type_t key_type, psa_algorithm_t algorith
                       name, "PSA 认证加密失败");
     XSSL_TEST_REQUIRE(!expected_encrypted ||
                           (encrypted_size == expected_encrypted_size &&
-                           memcmp(encrypted, expected_encrypted, encrypted_size) == 0),
+                           XMemcmp(encrypted, expected_encrypted, encrypted_size) == 0),
                       name, "PSA 认证加密参考向量不匹配");
-    memset(decrypted, 0, sizeof(decrypted));
+    XMemset(decrypted, 0, sizeof(decrypted));
     status = psa_aead_decrypt(key, algorithm, nonce, nonce_size,
                               associated_data, associated_data_size,
                               encrypted, encrypted_size,
                               decrypted, sizeof(decrypted), &decrypted_size);
     XSSL_TEST_REQUIRE(status == PSA_SUCCESS && decrypted_size == plain_text_size &&
-                      memcmp(decrypted, plain_text, plain_text_size) == 0,
+                      XMemcmp(decrypted, plain_text, plain_text_size) == 0,
                       name, "PSA 认证解密结果错误");
     encrypted[encrypted_size - 1] ^= 1u;
-    memset(decrypted, 0xa5, sizeof(decrypted));
+    XMemset(decrypted, 0xa5, sizeof(decrypted));
     status = psa_aead_decrypt(key, algorithm, nonce, nonce_size,
                               associated_data, associated_data_size,
                               encrypted, encrypted_size,
@@ -378,8 +379,8 @@ static bool xssl_test_psa_aead_multipart(void)
                                  sizeof(ciphertext) - (sizeof(plain) - 1u), &outputSize,
                                  tag, sizeof(tag), &tagSize);
         XSSL_TEST_REQUIRE(status == PSA_SUCCESS && outputSize == 0 && tagSize == 16 &&
-                          memcmp(ciphertext, expected, sizeof(plain) - 1u) == 0 &&
-                          memcmp(tag, expected + sizeof(plain) - 1u, 16) == 0,
+                          XMemcmp(ciphertext, expected, sizeof(plain) - 1u) == 0 &&
+                          XMemcmp(tag, expected + sizeof(plain) - 1u, 16) == 0,
                           cases[caseIndex].name, "分段加密结果不匹配");
 
         status = psa_aead_decrypt_setup(&decryptOperation, key, cases[caseIndex].alg);
@@ -404,10 +405,10 @@ static bool xssl_test_psa_aead_multipart(void)
                                  sizeof(decrypted) - (sizeof(plain) - 1u), &outputSize,
                                  tag, tagSize);
         XSSL_TEST_REQUIRE(status == PSA_SUCCESS && outputSize == 0 &&
-                          memcmp(decrypted, plain, sizeof(plain) - 1u) == 0,
+                          XMemcmp(decrypted, plain, sizeof(plain) - 1u) == 0,
                           cases[caseIndex].name, "分段解密结果错误");
 
-        memcpy(badTag, tag, tagSize);
+        XMemcpy(badTag, tag, tagSize);
         badTag[0] ^= 1u;
         decryptOperation = psa_aead_operation_init();
         status = psa_aead_decrypt_setup(&decryptOperation, key, cases[caseIndex].alg);
@@ -525,7 +526,7 @@ static bool xssl_test_psa_ctr_backend(void)
     status = psa_cipher_finish(&operation, output + output_size,
                                sizeof(output) - output_size, &size);
     XSSL_TEST_REQUIRE(status == PSA_SUCCESS && size == 0 && output_size == sizeof(expected) &&
-                      memcmp(output, expected, sizeof(expected)) == 0,
+                      XMemcmp(output, expected, sizeof(expected)) == 0,
                       "PSA AES-CTR uses XCryptographic", "NIST SP 800-38A 向量不匹配");
     (void) psa_cipher_abort(&operation);
 
@@ -537,7 +538,7 @@ static bool xssl_test_psa_ctr_backend(void)
     status = psa_cipher_update(&operation, expected, sizeof(expected), output,
                                sizeof(output), &output_size);
     XSSL_TEST_REQUIRE(status == PSA_SUCCESS && output_size == sizeof(plain_text) &&
-                      memcmp(output, plain_text, sizeof(plain_text)) == 0,
+                      XMemcmp(output, plain_text, sizeof(plain_text)) == 0,
                       "PSA AES-CTR decrypt uses XCryptographic", "解密结果错误");
     (void) psa_cipher_abort(&operation);
     XSSL_TEST_REQUIRE(psa_destroy_key(key) == PSA_SUCCESS, "PSA AES-CTR setup", "密钥销毁失败");
@@ -593,7 +594,7 @@ static bool xssl_test_psa_ecb_cbc_backend(void)
     status = psa_cipher_update(&operation, plain_text, sizeof(plain_text), output,
                                sizeof(output), &output_size);
     XSSL_TEST_REQUIRE(status == PSA_SUCCESS && output_size == sizeof(output) &&
-                      memcmp(output, ecb_expected, sizeof(output)) == 0,
+                      XMemcmp(output, ecb_expected, sizeof(output)) == 0,
                       "PSA AES-ECB uses XCryptographic", "ECB 向量不匹配");
     status = psa_cipher_finish(&operation, output, sizeof(output), &size);
     XSSL_TEST_REQUIRE(status == PSA_SUCCESS && size == 0, "PSA AES-ECB finish", "ECB 结束失败");
@@ -623,7 +624,7 @@ static bool xssl_test_psa_ecb_cbc_backend(void)
     status = psa_cipher_finish(&operation, output + output_size,
                                sizeof(output) - output_size, &size);
     XSSL_TEST_REQUIRE(status == PSA_SUCCESS && size == 0 && output_size == sizeof(output) &&
-                      memcmp(output, cbc_expected, sizeof(output)) == 0,
+                      XMemcmp(output, cbc_expected, sizeof(output)) == 0,
                       "PSA AES-CBC uses XCryptographic", "CBC 向量不匹配");
     (void) psa_cipher_abort(&operation);
 
@@ -635,7 +636,7 @@ static bool xssl_test_psa_ecb_cbc_backend(void)
     status = psa_cipher_update(&operation, cbc_expected, sizeof(cbc_expected), output,
                                sizeof(output), &output_size);
     XSSL_TEST_REQUIRE(status == PSA_SUCCESS && output_size == sizeof(output) &&
-                      memcmp(output, plain_text, sizeof(output)) == 0,
+                      XMemcmp(output, plain_text, sizeof(output)) == 0,
                       "PSA AES-CBC decrypt uses XCryptographic", "CBC 解密向量不匹配");
     (void) psa_cipher_abort(&operation);
     XSSL_TEST_REQUIRE(psa_destroy_key(key) == PSA_SUCCESS, "PSA AES CBC/ECB setup", "密钥销毁失败");
@@ -703,7 +704,7 @@ static bool xssl_test_psa_xts_backend(void)
                       "PSA AES-XTS tail update", "尾部数据应保留至 finish");
     status = psa_cipher_finish(&operation, output, sizeof(output), &output_size);
     XSSL_TEST_REQUIRE(status == PSA_SUCCESS && output_size == sizeof(output) &&
-                      memcmp(output, expected_cipher, sizeof(output)) == 0,
+                      XMemcmp(output, expected_cipher, sizeof(output)) == 0,
                       "PSA AES-XTS uses XCryptographic", "末块窃取向量不匹配");
     (void) psa_cipher_abort(&operation);
 
@@ -718,7 +719,7 @@ static bool xssl_test_psa_xts_backend(void)
                       "PSA AES-XTS decrypt update", "解密尾部数据应保留至 finish");
     status = psa_cipher_finish(&operation, output, sizeof(output), &output_size);
     XSSL_TEST_REQUIRE(status == PSA_SUCCESS && output_size == sizeof(output) &&
-                      memcmp(output, plain_text, sizeof(output)) == 0,
+                      XMemcmp(output, plain_text, sizeof(output)) == 0,
                       "PSA AES-XTS decrypt uses XCryptographic", "末块窃取解密不匹配");
     (void) psa_cipher_abort(&operation);
 
@@ -756,7 +757,7 @@ static bool xssl_test_psa_xts_backend(void)
                       "PSA AES-256-XTS update", "末块窃取数据应保留至 finish");
     status = psa_cipher_finish(&operation, output, sizeof(output), &output_size);
     XSSL_TEST_REQUIRE(status == PSA_SUCCESS && output_size == sizeof(output) &&
-                      memcmp(output, expected_cipher_256, sizeof(output)) == 0,
+                      XMemcmp(output, expected_cipher_256, sizeof(output)) == 0,
                       "PSA AES-256-XTS uses XCryptographic", "512 位组合密钥向量不匹配");
     (void) psa_cipher_abort(&operation);
     XSSL_TEST_REQUIRE(psa_destroy_key(key) == PSA_SUCCESS,
@@ -801,25 +802,25 @@ static bool xssl_test_lms_backend(void)
     size_t exported_size = 0;
     size_t index;
 
-    memset(lmots_signature, 0, sizeof(lmots_signature));
+    XMemset(lmots_signature, 0, sizeof(lmots_signature));
     lmots_signature[3] = 4;
     for (index = 32; index < sizeof(lmots_signature); ++index) {
         lmots_signature[index] = (uint8_t)(index * 37u + 11u);
     }
-    memset(signature, 0, sizeof(signature));
+    XMemset(signature, 0, sizeof(signature));
     signature[3] = 42;
-    memcpy(signature + 4, lmots_signature, sizeof(lmots_signature));
+    XMemcpy(signature + 4, lmots_signature, sizeof(lmots_signature));
     signature[1131] = 6;
     for (index = 0; index < 10 * 32; ++index) {
         size_t height = index / 32;
         signature[1132 + index] = (uint8_t)(height * 29u +
                                               (index % 32) * 7u + 3u);
     }
-    memset(public_key, 0, sizeof(public_key));
+    XMemset(public_key, 0, sizeof(public_key));
     public_key[3] = 6;
     public_key[7] = 4;
-    memcpy(public_key + 8, identifier, sizeof(identifier));
-    memcpy(public_key + 24, root, sizeof(root));
+    XMemcpy(public_key + 8, identifier, sizeof(identifier));
+    XMemcpy(public_key + 24, root, sizeof(root));
 
     mbedtls_lms_public_init(&context);
     XSSL_TEST_REQUIRE(mbedtls_lms_import_public_key(&context, public_key,
@@ -828,7 +829,7 @@ static bool xssl_test_lms_backend(void)
                                                     sizeof(exported_key),
                                                     &exported_size) == 0 &&
                       exported_size == sizeof(exported_key) &&
-                      memcmp(exported_key, public_key, sizeof(public_key)) == 0 &&
+                      XMemcmp(exported_key, public_key, sizeof(public_key)) == 0 &&
                       mbedtls_lms_verify(&context, message, sizeof(message) - 1,
                                          signature, sizeof(signature)) == 0,
                       "LMS", "XCryptographic LMS 适配验签失败");
@@ -891,7 +892,7 @@ static bool xssl_test_psa_cbc_pkcs7_backend(void)
     status = psa_cipher_finish(&operation, output + output_size,
                                sizeof(output) - output_size, &size);
     XSSL_TEST_REQUIRE(status == PSA_SUCCESS && size == 16 && output_size + size == sizeof(output) &&
-                      memcmp(output, expected_cipher, sizeof(output)) == 0,
+                      XMemcmp(output, expected_cipher, sizeof(output)) == 0,
                       "PSA AES-CBC-PKCS7 encrypt uses XCryptographic", "CBC-PKCS7 加密向量不匹配");
     (void) psa_cipher_abort(&operation);
 
@@ -908,7 +909,7 @@ static bool xssl_test_psa_cbc_pkcs7_backend(void)
                                sizeof(output) - output_size, &size);
     XSSL_TEST_REQUIRE(status == PSA_SUCCESS && size == sizeof(plain_text) - 16u &&
                       output_size + size == sizeof(plain_text) &&
-                      memcmp(output, plain_text, sizeof(plain_text)) == 0,
+                      XMemcmp(output, plain_text, sizeof(plain_text)) == 0,
                       "PSA AES-CBC-PKCS7 decrypt uses XCryptographic", "CBC-PKCS7 解密向量不匹配");
     (void) psa_cipher_abort(&operation);
     XSSL_TEST_REQUIRE(psa_destroy_key(key) == PSA_SUCCESS, "PSA AES-CBC-PKCS7 cleanup", "密钥销毁失败");
@@ -980,7 +981,7 @@ static bool xssl_test_psa_cfb_ofb_backend(void)
         status = psa_cipher_finish(&operation, output + output_size,
                                    sizeof(output) - output_size, &size);
         XSSL_TEST_REQUIRE(status == PSA_SUCCESS && size == 0 && output_size == sizeof(output) &&
-                          memcmp(output, expected[index], sizeof(output)) == 0,
+                          XMemcmp(output, expected[index], sizeof(output)) == 0,
                           "PSA AES-CFB/OFB uses XCryptographic", "加密向量不匹配");
         (void) psa_cipher_abort(&operation);
         operation = (psa_cipher_operation_t)PSA_CIPHER_OPERATION_INIT;
@@ -991,7 +992,7 @@ static bool xssl_test_psa_cfb_ofb_backend(void)
         status = psa_cipher_update(&operation, expected[index], sizeof(output), output,
                                    sizeof(output), &output_size);
         XSSL_TEST_REQUIRE(status == PSA_SUCCESS && output_size == sizeof(output) &&
-                          memcmp(output, plain_text, sizeof(output)) == 0,
+                          XMemcmp(output, plain_text, sizeof(output)) == 0,
                           "PSA AES-CFB/OFB decrypt uses XCryptographic", "解密向量不匹配");
         (void) psa_cipher_abort(&operation);
         XSSL_TEST_REQUIRE(psa_destroy_key(key) == PSA_SUCCESS,
@@ -1046,7 +1047,7 @@ static bool xssl_test_psa_chacha20_backend(void)
     status = psa_cipher_finish(&operation, output + output_size,
                                sizeof(output) - output_size, &size);
     XSSL_TEST_REQUIRE(status == PSA_SUCCESS && size == 0 && output_size == sizeof(output) &&
-                      memcmp(output, expected, sizeof(output)) == 0,
+                      XMemcmp(output, expected, sizeof(output)) == 0,
                       "PSA ChaCha20 uses XCryptographic", "RFC 7539 向量不匹配");
     (void) psa_cipher_abort(&operation);
     XSSL_TEST_REQUIRE(psa_destroy_key(key) == PSA_SUCCESS, "PSA ChaCha20 setup", "密钥销毁失败");
@@ -1129,7 +1130,7 @@ static bool xssl_test_psa_chacha20_edges(void)
     status = psa_cipher_finish(&operation, output + sizeof(plain_text),
                                sizeof(output) - sizeof(plain_text), &size);
     XSSL_TEST_REQUIRE(status == PSA_SUCCESS && size == 0 &&
-                      memcmp(output, expected, sizeof(expected)) == 0,
+                      XMemcmp(output, expected, sizeof(expected)) == 0,
                       "PSA ChaCha20 boundary vector", "跨 64 字节边界向量不匹配");
     status = psa_cipher_abort(&operation);
     XSSL_TEST_REQUIRE(status == PSA_SUCCESS, "PSA ChaCha20 cleanup", "abort 清理失败");
@@ -1199,7 +1200,7 @@ static bool xssl_test_psa_ccm_star_no_tag_backend(void)
     status = psa_cipher_finish(&operation, output + output_size,
                                sizeof(output) - output_size, &size);
     XSSL_TEST_REQUIRE(status == PSA_SUCCESS && size == 0 && output_size == sizeof(expected) &&
-                      memcmp(output, expected, sizeof(expected)) == 0,
+                      XMemcmp(output, expected, sizeof(expected)) == 0,
                       "PSA CCM*-no-tag uses XCryptographic", "CCM*-无标签向量不匹配");
     (void) psa_cipher_abort(&operation);
 
@@ -1211,7 +1212,7 @@ static bool xssl_test_psa_ccm_star_no_tag_backend(void)
     status = psa_cipher_update(&operation, expected, sizeof(expected), output,
                                sizeof(output), &output_size);
     XSSL_TEST_REQUIRE(status == PSA_SUCCESS && output_size == sizeof(plain_text) &&
-                      memcmp(output, plain_text, sizeof(plain_text)) == 0,
+                      XMemcmp(output, plain_text, sizeof(plain_text)) == 0,
                       "PSA CCM*-no-tag decrypt uses XCryptographic", "解密结果错误");
     (void) psa_cipher_abort(&operation);
     XSSL_TEST_REQUIRE(psa_destroy_key(key) == PSA_SUCCESS, "PSA CCM*-no-tag setup", "密钥销毁失败");
@@ -1267,7 +1268,7 @@ static bool xssl_test_psa_p256_backend(void)
     status = psa_raw_key_agreement(PSA_ALG_ECDH, second, first_public, first_public_size,
                                    second_secret, sizeof(second_secret), &second_secret_size);
     XSSL_TEST_REQUIRE(status == PSA_SUCCESS && second_secret_size == sizeof(second_secret) &&
-                      memcmp(first_secret, second_secret, sizeof(first_secret)) == 0,
+                      XMemcmp(first_secret, second_secret, sizeof(first_secret)) == 0,
                       "PSA P-256 ECDH uses XCryptographic", "双方共享密钥不一致");
     XSSL_TEST_REQUIRE(psa_destroy_key(first) == PSA_SUCCESS && psa_destroy_key(second) == PSA_SUCCESS,
                       "PSA P-256 ECDH setup", "ECDH 密钥销毁失败");
@@ -1449,7 +1450,7 @@ static bool xssl_test_psa_rsa_backend(void)
                                     cipher, cipher_size, NULL, 0,
                                     plain, sizeof(plain), &plain_size);
     XSSL_TEST_REQUIRE(status == PSA_SUCCESS && plain_size == sizeof(message) - 1 &&
-                      memcmp(plain, message, plain_size) == 0,
+                      XMemcmp(plain, message, plain_size) == 0,
                       "PSA RSA encrypt/decrypt", "PKCS1 解密失败");
 
     /* OAEP 加解密 */
@@ -1464,7 +1465,7 @@ static bool xssl_test_psa_rsa_backend(void)
                                     cipher, cipher_size, NULL, 0,
                                     plain, sizeof(plain), &plain_size);
     XSSL_TEST_REQUIRE(status == PSA_SUCCESS && plain_size == sizeof(message) - 1 &&
-                      memcmp(plain, message, plain_size) == 0,
+                      XMemcmp(plain, message, plain_size) == 0,
                       "PSA RSA OAEP", "OAEP 解密失败");
 
     /* PKCS1 v1.5 签名/验签 */
@@ -1541,7 +1542,7 @@ static bool xssl_test_psa_x25519_backend(void)
     status = psa_raw_key_agreement(PSA_ALG_ECDH, second, first_public, first_public_size,
                                    second_secret, sizeof(second_secret), &second_secret_size);
     XSSL_TEST_REQUIRE(status == PSA_SUCCESS && second_secret_size == sizeof(second_secret) &&
-                      memcmp(first_secret, second_secret, sizeof(first_secret)) == 0,
+                      XMemcmp(first_secret, second_secret, sizeof(first_secret)) == 0,
                       "PSA X25519 uses XCryptographic", "双方共享密钥不一致");
     XSSL_TEST_REQUIRE(psa_destroy_key(first) == PSA_SUCCESS && psa_destroy_key(second) == PSA_SUCCESS,
                       "PSA X25519 setup", "密钥销毁失败");
@@ -1590,7 +1591,7 @@ static bool xssl_test_psa_x448_backend(void)
     status = psa_raw_key_agreement(PSA_ALG_ECDH, second, first_public, first_public_size,
                                    second_secret, sizeof(second_secret), &second_secret_size);
     XSSL_TEST_REQUIRE(status == PSA_SUCCESS && second_secret_size == sizeof(second_secret) &&
-                      memcmp(first_secret, second_secret, sizeof(first_secret)) == 0,
+                      XMemcmp(first_secret, second_secret, sizeof(first_secret)) == 0,
                       "PSA X448 uses XCryptographic", "双方共享密钥不一致");
     XSSL_TEST_REQUIRE(psa_destroy_key(first) == PSA_SUCCESS && psa_destroy_key(second) == PSA_SUCCESS,
                       "PSA X448 setup", "密钥销毁失败");
@@ -1605,7 +1606,7 @@ static bool xssl_test_psa_x448_backend(void)
     status = psa_export_public_key(imported, imported_public, sizeof(imported_public),
                                    &imported_public_size);
     XSSL_TEST_REQUIRE(status == PSA_SUCCESS && imported_public_size == sizeof(imported_public) &&
-                      memcmp(imported_public, public_four, sizeof(public_four)) == 0,
+                      XMemcmp(imported_public, public_four, sizeof(public_four)) == 0,
                       "PSA X448 import", "导入私钥的 RFC 7748 公钥不匹配");
     XSSL_TEST_REQUIRE(psa_destroy_key(imported) == PSA_SUCCESS,
                       "PSA X448 import", "导入密钥销毁失败");
@@ -1678,7 +1679,7 @@ static bool xssl_test_psa_secp256k1_backend(void)
     status = psa_raw_key_agreement(PSA_ALG_ECDH, second, first_public, first_public_size,
                                    second_secret, sizeof(second_secret), &second_secret_size);
     XSSL_TEST_REQUIRE(status == PSA_SUCCESS && second_secret_size == sizeof(second_secret) &&
-                      memcmp(first_secret, second_secret, sizeof(first_secret)) == 0,
+                      XMemcmp(first_secret, second_secret, sizeof(first_secret)) == 0,
                       "PSA secp256k1 ECDH uses XCryptographic", "双方共享密钥不一致");
     XSSL_TEST_REQUIRE(psa_destroy_key(first) == PSA_SUCCESS && psa_destroy_key(second) == PSA_SUCCESS,
                       "PSA secp256k1 ECDH setup", "ECDH 密钥销毁失败");
@@ -1693,7 +1694,7 @@ static bool xssl_test_psa_secp256k1_backend(void)
     status = psa_export_public_key(imported, imported_public, sizeof(imported_public),
                                    &imported_public_size);
     XSSL_TEST_REQUIRE(status == PSA_SUCCESS && imported_public_size == sizeof(imported_public) &&
-                      memcmp(imported_public, base_public, sizeof(base_public)) == 0,
+                      XMemcmp(imported_public, base_public, sizeof(base_public)) == 0,
                       "PSA secp256k1 ECDH import", "导入私钥的公钥不匹配基点");
     XSSL_TEST_REQUIRE(psa_destroy_key(imported) == PSA_SUCCESS,
                       "PSA secp256k1 ECDH import", "导入密钥销毁失败");
@@ -1807,7 +1808,7 @@ static bool xssl_test_psa_p384_backend(void)
     status = psa_raw_key_agreement(PSA_ALG_ECDH, second, first_public, first_public_size,
                                    second_secret, sizeof(second_secret), &second_secret_size);
     XSSL_TEST_REQUIRE(status == PSA_SUCCESS && second_secret_size == sizeof(second_secret) &&
-                      memcmp(first_secret, second_secret, sizeof(first_secret)) == 0,
+                      XMemcmp(first_secret, second_secret, sizeof(first_secret)) == 0,
                       "PSA P-384 ECDH uses XCryptographic", "双方共享密钥不一致");
     XSSL_TEST_REQUIRE(psa_destroy_key(first) == PSA_SUCCESS && psa_destroy_key(second) == PSA_SUCCESS,
                       "PSA P-384 ECDH setup", "ECDH 密钥销毁失败");
@@ -1822,7 +1823,7 @@ static bool xssl_test_psa_p384_backend(void)
     status = psa_export_public_key(imported, imported_public, sizeof(imported_public),
                                    &imported_public_size);
     XSSL_TEST_REQUIRE(status == PSA_SUCCESS && imported_public_size == sizeof(imported_public) &&
-                      memcmp(imported_public, base_public, sizeof(base_public)) == 0,
+                      XMemcmp(imported_public, base_public, sizeof(base_public)) == 0,
                       "PSA P-384 ECDH import", "导入私钥的公钥不匹配标准基点");
     XSSL_TEST_REQUIRE(psa_destroy_key(imported) == PSA_SUCCESS,
                       "PSA P-384 ECDH import", "导入密钥销毁失败");
@@ -1924,7 +1925,7 @@ static bool xssl_test_psa_p521_backend(void)
     status = psa_raw_key_agreement(PSA_ALG_ECDH, second, first_public, first_public_size,
                                    second_secret, sizeof(second_secret), &second_secret_size);
     XSSL_TEST_REQUIRE(status == PSA_SUCCESS && second_secret_size == sizeof(second_secret) &&
-                      memcmp(first_secret, second_secret, sizeof(first_secret)) == 0,
+                      XMemcmp(first_secret, second_secret, sizeof(first_secret)) == 0,
                       "PSA P-521 ECDH uses XCryptographic", "双方共享密钥不一致");
     XSSL_TEST_REQUIRE(psa_destroy_key(first) == PSA_SUCCESS && psa_destroy_key(second) == PSA_SUCCESS,
                       "PSA P-521 ECDH setup", "ECDH 密钥销毁失败");
@@ -1939,11 +1940,11 @@ static bool xssl_test_psa_p521_backend(void)
     status = psa_export_public_key(imported, imported_public, sizeof(imported_public),
                                    &imported_public_size);
     XSSL_TEST_REQUIRE(status == PSA_SUCCESS && imported_public_size == sizeof(imported_public) &&
-                      memcmp(imported_public, base_public, sizeof(base_public)) == 0,
+                      XMemcmp(imported_public, base_public, sizeof(base_public)) == 0,
                       "PSA P-521 ECDH import", "导入私钥的公钥不匹配标准基点");
     XSSL_TEST_REQUIRE(psa_destroy_key(imported) == PSA_SUCCESS,
                       "PSA P-521 ECDH import", "导入密钥销毁失败");
-    memset(hash, 0x5a, sizeof(hash));
+    XMemset(hash, 0x5a, sizeof(hash));
     psa_set_key_type(&attributes, PSA_KEY_TYPE_ECC_KEY_PAIR(PSA_ECC_FAMILY_SECP_R1));
     psa_set_key_bits(&attributes, 521);
     psa_set_key_usage_flags(&attributes, PSA_KEY_USAGE_SIGN_HASH);
@@ -2044,7 +2045,7 @@ static bool xssl_test_psa_brainpool_p256r1_backend(void)
     status = psa_raw_key_agreement(PSA_ALG_ECDH, second, first_public, first_public_size,
                                    second_secret, sizeof(second_secret), &second_secret_size);
     XSSL_TEST_REQUIRE(status == PSA_SUCCESS && second_secret_size == sizeof(second_secret) &&
-                      memcmp(first_secret, second_secret, sizeof(first_secret)) == 0,
+                      XMemcmp(first_secret, second_secret, sizeof(first_secret)) == 0,
                       "PSA brainpoolP256r1 ECDH uses XCryptographic", "双方共享密钥不一致");
     XSSL_TEST_REQUIRE(psa_destroy_key(first) == PSA_SUCCESS && psa_destroy_key(second) == PSA_SUCCESS,
                       "PSA brainpoolP256r1 ECDH setup", "ECDH 密钥销毁失败");
@@ -2059,7 +2060,7 @@ static bool xssl_test_psa_brainpool_p256r1_backend(void)
     status = psa_export_public_key(imported, imported_public, sizeof(imported_public),
                                    &imported_public_size);
     XSSL_TEST_REQUIRE(status == PSA_SUCCESS && imported_public_size == sizeof(imported_public) &&
-                      memcmp(imported_public, base_public, sizeof(base_public)) == 0,
+                      XMemcmp(imported_public, base_public, sizeof(base_public)) == 0,
                       "PSA brainpoolP256r1 ECDH import", "导入私钥的公钥不匹配 RFC 5639 基点");
     XSSL_TEST_REQUIRE(psa_destroy_key(imported) == PSA_SUCCESS,
                       "PSA brainpoolP256r1 ECDH import", "导入密钥销毁失败");
@@ -2129,13 +2130,13 @@ static bool xssl_test_psa_brainpool_p384r1_backend(void)
     status=psa_export_public_key(first,first_public,sizeof(first_public),&first_public_size); XSSL_TEST_REQUIRE(status==PSA_SUCCESS&&first_public_size==97,"PSA brainpoolP384r1 public key","第一把公钥导出失败");
     status=psa_export_public_key(second,second_public,sizeof(second_public),&second_public_size); XSSL_TEST_REQUIRE(status==PSA_SUCCESS&&second_public_size==97,"PSA brainpoolP384r1 public key","第二把公钥导出失败");
     status=psa_raw_key_agreement(PSA_ALG_ECDH,first,second_public,second_public_size,first_secret,sizeof(first_secret),&first_secret_size); XSSL_TEST_REQUIRE(status==PSA_SUCCESS&&first_secret_size==48,"PSA brainpoolP384r1 ECDH uses XCryptographic","第一方向共享密钥失败");
-    status=psa_raw_key_agreement(PSA_ALG_ECDH,second,first_public,first_public_size,second_secret,sizeof(second_secret),&second_secret_size); XSSL_TEST_REQUIRE(status==PSA_SUCCESS&&second_secret_size==48&&memcmp(first_secret,second_secret,48)==0,"PSA brainpoolP384r1 ECDH uses XCryptographic","双方共享密钥不一致");
+    status=psa_raw_key_agreement(PSA_ALG_ECDH,second,first_public,first_public_size,second_secret,sizeof(second_secret),&second_secret_size); XSSL_TEST_REQUIRE(status==PSA_SUCCESS&&second_secret_size==48&&XMemcmp(first_secret,second_secret,48)==0,"PSA brainpoolP384r1 ECDH uses XCryptographic","双方共享密钥不一致");
     XSSL_TEST_REQUIRE(psa_destroy_key(first)==PSA_SUCCESS&&psa_destroy_key(second)==PSA_SUCCESS,"PSA brainpoolP384r1 ECDH setup","ECDH 密钥销毁失败");
     psa_set_key_type(&attributes,PSA_KEY_TYPE_ECC_KEY_PAIR(PSA_ECC_FAMILY_BRAINPOOL_P_R1)); psa_set_key_bits(&attributes,384); psa_set_key_usage_flags(&attributes,PSA_KEY_USAGE_DERIVE); psa_set_key_algorithm(&attributes,PSA_ALG_ECDH);
     status=psa_import_key(&attributes,private_one,sizeof(private_one),&imported); psa_reset_key_attributes(&attributes); XSSL_TEST_REQUIRE(status==PSA_SUCCESS,"PSA brainpoolP384r1 ECDH import","私钥导入失败");
-    status=psa_export_public_key(imported,imported_public,sizeof(imported_public),&imported_public_size); XSSL_TEST_REQUIRE(status==PSA_SUCCESS&&imported_public_size==97&&memcmp(imported_public,base_public,97)==0,"PSA brainpoolP384r1 ECDH import","导入私钥公钥不匹配 RFC 5639 基点");
+    status=psa_export_public_key(imported,imported_public,sizeof(imported_public),&imported_public_size); XSSL_TEST_REQUIRE(status==PSA_SUCCESS&&imported_public_size==97&&XMemcmp(imported_public,base_public,97)==0,"PSA brainpoolP384r1 ECDH import","导入私钥公钥不匹配 RFC 5639 基点");
     XSSL_TEST_REQUIRE(psa_destroy_key(imported)==PSA_SUCCESS,"PSA brainpoolP384r1 ECDH import","导入密钥销毁失败");
-    memset(hash,0x5a,sizeof(hash));
+    XMemset(hash,0x5a,sizeof(hash));
     psa_set_key_type(&attributes,PSA_KEY_TYPE_ECC_KEY_PAIR(PSA_ECC_FAMILY_BRAINPOOL_P_R1)); psa_set_key_bits(&attributes,384); psa_set_key_usage_flags(&attributes,PSA_KEY_USAGE_SIGN_HASH); psa_set_key_algorithm(&attributes,PSA_ALG_ECDSA(PSA_ALG_SHA_384));
     status=psa_import_key(&attributes,private_one,sizeof(private_one),&signing); psa_reset_key_attributes(&attributes); XSSL_TEST_REQUIRE(status==PSA_SUCCESS,"PSA brainpoolP384r1 ECDSA setup","签名私钥导入失败");
     status=psa_sign_hash(signing,PSA_ALG_ECDSA(PSA_ALG_SHA_384),hash,sizeof(hash),signature,sizeof(signature),&signature_size); XSSL_TEST_REQUIRE(status==PSA_SUCCESS&&signature_size==96,"PSA brainpoolP384r1 ECDSA uses XCryptographic","摘要签名失败");
@@ -2196,7 +2197,7 @@ static bool xssl_test_psa_brainpool_p512r1_backend(void)
     status = psa_raw_key_agreement(PSA_ALG_ECDH, second, first_public, first_public_size,
                                    second_secret, sizeof(second_secret), &second_secret_size);
     XSSL_TEST_REQUIRE(status == PSA_SUCCESS && second_secret_size == sizeof(second_secret) &&
-                      memcmp(first_secret, second_secret, sizeof(first_secret)) == 0,
+                      XMemcmp(first_secret, second_secret, sizeof(first_secret)) == 0,
                       "PSA brainpoolP512r1 ECDH uses XCryptographic", "双方共享密钥不一致");
     XSSL_TEST_REQUIRE(psa_destroy_key(first) == PSA_SUCCESS && psa_destroy_key(second) == PSA_SUCCESS,
                       "PSA brainpoolP512r1 ECDH setup", "ECDH 密钥销毁失败");
@@ -2211,12 +2212,12 @@ static bool xssl_test_psa_brainpool_p512r1_backend(void)
     status = psa_export_public_key(imported, imported_public, sizeof(imported_public),
                                    &imported_public_size);
     XSSL_TEST_REQUIRE(status == PSA_SUCCESS && imported_public_size == sizeof(imported_public) &&
-                      memcmp(imported_public, base_public, sizeof(base_public)) == 0,
+                      XMemcmp(imported_public, base_public, sizeof(base_public)) == 0,
                       "PSA brainpoolP512r1 ECDH import", "导入私钥的公钥不匹配 RFC 5639 基点");
     XSSL_TEST_REQUIRE(psa_destroy_key(imported) == PSA_SUCCESS,
                       "PSA brainpoolP512r1 ECDH import", "导入密钥销毁失败");
 
-    memset(hash, 0x5a, sizeof(hash));
+    XMemset(hash, 0x5a, sizeof(hash));
     psa_set_key_type(&attributes, PSA_KEY_TYPE_ECC_KEY_PAIR(PSA_ECC_FAMILY_BRAINPOOL_P_R1));
     psa_set_key_bits(&attributes, 512);
     psa_set_key_usage_flags(&attributes, PSA_KEY_USAGE_SIGN_HASH);
@@ -2289,7 +2290,7 @@ static bool xssl_test_psa_ffdh_backend(void)
     status = psa_raw_key_agreement(PSA_ALG_FFDH, second, first_public, first_public_size,
                                    second_secret, sizeof(second_secret), &second_secret_size);
     XSSL_TEST_REQUIRE(status == PSA_SUCCESS && second_secret_size == sizeof(second_secret) &&
-                      memcmp(first_secret, second_secret, sizeof(first_secret)) == 0,
+                      XMemcmp(first_secret, second_secret, sizeof(first_secret)) == 0,
                       "PSA FFDH uses XCryptographic", "双方共享密钥不一致");
     XSSL_TEST_REQUIRE(psa_destroy_key(first) == PSA_SUCCESS && psa_destroy_key(second) == PSA_SUCCESS,
                       "PSA FFDH setup", "密钥销毁失败");
@@ -2399,7 +2400,7 @@ static bool xssl_test_psa_ecjpake_backend(void)
     status = psa_export_key(server_shared_key, server_shared, sizeof(server_shared),
                             &server_shared_length);
     XSSL_TEST_REQUIRE(status == PSA_SUCCESS && client_shared_length == server_shared_length &&
-                          client_shared_length == 65 && memcmp(client_shared, server_shared, 65) == 0,
+                          client_shared_length == 65 && XMemcmp(client_shared, server_shared, 65) == 0,
                       "PSA ECJPAKE server export", "双方共享密钥不一致");
 
     (void) psa_destroy_key(client_shared_key);
@@ -2440,7 +2441,7 @@ static bool xssl_test_psa_tls12_ecjpake_pms_backend(void)
     XSSL_TEST_REQUIRE(status == PSA_SUCCESS, "PSA ECJPAKE-to-PMS input", "共享点输入失败");
     status = psa_key_derivation_output_bytes(&operation, pms, sizeof(pms));
     XSSL_TEST_REQUIRE(status == PSA_SUCCESS &&
-                      memcmp(pms, expected_pms, sizeof(pms)) == 0,
+                      XMemcmp(pms, expected_pms, sizeof(pms)) == 0,
                       "PSA ECJPAKE-to-PMS uses XCryptographic", "SHA-256 派生向量不匹配");
     (void) psa_key_derivation_abort(&operation);
     XSSL_TEST_PASS("PSA ECJPAKE-to-PMS uses XCryptographic");
@@ -2525,7 +2526,7 @@ static bool xssl_test_psa_kdf_backend(void)
                                             info, sizeof(info));
     XSSL_TEST_REQUIRE(status == PSA_SUCCESS, "PSA HKDF info", "HKDF info 输入失败");
     status = psa_key_derivation_output_bytes(&operation, output, sizeof(hkdf_expected));
-    XSSL_TEST_REQUIRE(status == PSA_SUCCESS && memcmp(output, hkdf_expected, sizeof(hkdf_expected)) == 0,
+    XSSL_TEST_REQUIRE(status == PSA_SUCCESS && XMemcmp(output, hkdf_expected, sizeof(hkdf_expected)) == 0,
                       "PSA HKDF-SHA-256 uses XCryptographic", "RFC 5869 向量不匹配");
     (void) psa_key_derivation_abort(&operation);
 
@@ -2542,7 +2543,7 @@ static bool xssl_test_psa_kdf_backend(void)
     XSSL_TEST_REQUIRE(status == PSA_SUCCESS, "PSA PBKDF2 long-password password", "长密码 PBKDF2 密码输入失败");
     status = psa_key_derivation_output_bytes(&operation, output, sizeof(pbkdf2_long_password_expected));
     XSSL_TEST_REQUIRE(status == PSA_SUCCESS &&
-                      memcmp(output, pbkdf2_long_password_expected,
+                      XMemcmp(output, pbkdf2_long_password_expected,
                              sizeof(pbkdf2_long_password_expected)) == 0,
                       "PSA PBKDF2 long-password uses XCryptographic", "长密码预处理向量不匹配");
     (void) psa_key_derivation_abort(&operation);
@@ -2560,7 +2561,7 @@ static bool xssl_test_psa_kdf_backend(void)
     XSSL_TEST_REQUIRE(status == PSA_SUCCESS, "PSA PBKDF2 password", "PBKDF2 密码输入失败");
     status = psa_key_derivation_output_bytes(&operation, output, sizeof(pbkdf2_expected));
     XSSL_TEST_REQUIRE(status == PSA_SUCCESS &&
-                      memcmp(output, pbkdf2_expected, sizeof(pbkdf2_expected)) == 0,
+                      XMemcmp(output, pbkdf2_expected, sizeof(pbkdf2_expected)) == 0,
                       "PSA PBKDF2-HMAC-SHA-256 uses XCryptographic", "RFC 8018 向量不匹配");
     (void) psa_key_derivation_abort(&operation);
 
@@ -2577,7 +2578,7 @@ static bool xssl_test_psa_kdf_backend(void)
     XSSL_TEST_REQUIRE(status == PSA_SUCCESS, "PSA PBKDF2-HMAC-SHA-1 password", "PBKDF2-SHA-1 密码输入失败");
     status = psa_key_derivation_output_bytes(&operation, output, sizeof(pbkdf2_sha1_expected));
     XSSL_TEST_REQUIRE(status == PSA_SUCCESS &&
-                      memcmp(output, pbkdf2_sha1_expected, sizeof(pbkdf2_sha1_expected)) == 0,
+                      XMemcmp(output, pbkdf2_sha1_expected, sizeof(pbkdf2_sha1_expected)) == 0,
                       "PSA PBKDF2-HMAC-SHA-1 uses XCryptographic", "PBKDF2-SHA-1 向量不匹配");
     (void) psa_key_derivation_abort(&operation);
 
@@ -2597,7 +2598,7 @@ static bool xssl_test_psa_kdf_backend(void)
     status = psa_key_derivation_output_bytes(&operation, output + 17,
                                              sizeof(pbkdf2_sha512_expected) - 17);
     XSSL_TEST_REQUIRE(status == PSA_SUCCESS &&
-                      memcmp(output, pbkdf2_sha512_expected, sizeof(pbkdf2_sha512_expected)) == 0,
+                      XMemcmp(output, pbkdf2_sha512_expected, sizeof(pbkdf2_sha512_expected)) == 0,
                       "PSA PBKDF2-HMAC-SHA-512 uses XCryptographic", "PBKDF2-SHA-512 分段向量不匹配");
     (void) psa_key_derivation_abort(&operation);
 
@@ -2614,7 +2615,7 @@ static bool xssl_test_psa_kdf_backend(void)
     XSSL_TEST_REQUIRE(status == PSA_SUCCESS, "PSA PBKDF2-HMAC-SHA3-256 password", "PBKDF2-SHA3-256 密码输入失败");
     status = psa_key_derivation_output_bytes(&operation, output, sizeof(pbkdf2_sha3_256_expected));
     XSSL_TEST_REQUIRE(status == PSA_SUCCESS &&
-                      memcmp(output, pbkdf2_sha3_256_expected, sizeof(pbkdf2_sha3_256_expected)) == 0,
+                      XMemcmp(output, pbkdf2_sha3_256_expected, sizeof(pbkdf2_sha3_256_expected)) == 0,
                       "PSA PBKDF2-HMAC-SHA3-256 uses XCryptographic", "PBKDF2-SHA3-256 向量不匹配");
     (void) psa_key_derivation_abort(&operation);
     XSSL_TEST_PASS("PSA HKDF/PBKDF2 HMAC-SHA-256 uses XCryptographic");
@@ -2721,7 +2722,7 @@ static bool xssl_test_psa_kdf_new_backend(void)
     XSSL_TEST_REQUIRE(status == PSA_SUCCESS, "PSA HKDF-extract secret", "HKDF-extract 密钥材料输入失败");
     status = psa_key_derivation_output_bytes(&operation, output, sizeof(hkdf_extract_expected));
     XSSL_TEST_REQUIRE(status == PSA_SUCCESS &&
-                      memcmp(output, hkdf_extract_expected, sizeof(hkdf_extract_expected)) == 0,
+                      XMemcmp(output, hkdf_extract_expected, sizeof(hkdf_extract_expected)) == 0,
                       "PSA HKDF-extract uses XCryptographic", "HKDF-extract SHA-256 向量不匹配");
     (void) psa_key_derivation_abort(&operation);
 
@@ -2736,7 +2737,7 @@ static bool xssl_test_psa_kdf_new_backend(void)
     XSSL_TEST_REQUIRE(status == PSA_SUCCESS, "PSA HKDF-extract-SHA-384 secret", "HKDF-extract-SHA-384 密钥材料输入失败");
     status = psa_key_derivation_output_bytes(&operation, output, sizeof(hkdf_extract_sha384_expected));
     XSSL_TEST_REQUIRE(status == PSA_SUCCESS &&
-                      memcmp(output, hkdf_extract_sha384_expected,
+                      XMemcmp(output, hkdf_extract_sha384_expected,
                              sizeof(hkdf_extract_sha384_expected)) == 0,
                       "PSA HKDF-extract-SHA-384 uses XCryptographic", "HKDF-extract SHA-384 向量不匹配");
     (void) psa_key_derivation_abort(&operation);
@@ -2759,7 +2760,7 @@ static bool xssl_test_psa_kdf_new_backend(void)
     XSSL_TEST_REQUIRE(status == PSA_SUCCESS, "PSA HKDF split first", "HKDF 分段输出第一段失败");
     status = psa_key_derivation_output_bytes(&operation, output + 16, sizeof(hkdf_expected) - 16);
     XSSL_TEST_REQUIRE(status == PSA_SUCCESS &&
-                      memcmp(output, hkdf_expected, sizeof(hkdf_expected)) == 0,
+                      XMemcmp(output, hkdf_expected, sizeof(hkdf_expected)) == 0,
                       "PSA HKDF-SHA-256 split uses XCryptographic", "RFC 5869 分段向量不匹配");
     (void) psa_key_derivation_abort(&operation);
 
@@ -2781,7 +2782,7 @@ static bool xssl_test_psa_kdf_new_backend(void)
     status = psa_key_derivation_output_bytes(&operation, output + 17,
                                              sizeof(hkdf_sha384_expected) - 17);
     XSSL_TEST_REQUIRE(status == PSA_SUCCESS &&
-                      memcmp(output, hkdf_sha384_expected, sizeof(hkdf_sha384_expected)) == 0,
+                      XMemcmp(output, hkdf_sha384_expected, sizeof(hkdf_sha384_expected)) == 0,
                       "PSA HKDF-SHA-384 uses XCryptographic", "HKDF-SHA-384 向量不匹配");
     (void) psa_key_derivation_abort(&operation);
 
@@ -2802,7 +2803,7 @@ static bool xssl_test_psa_kdf_new_backend(void)
     XSSL_TEST_REQUIRE(status == PSA_SUCCESS, "PSA TLS12_PRF first", "TLS1.2 PRF 第一段输出失败");
     status = psa_key_derivation_output_bytes(&operation, output + 20, sizeof(tls12_expected) - 20);
     XSSL_TEST_REQUIRE(status == PSA_SUCCESS &&
-                      memcmp(output, tls12_expected, sizeof(tls12_expected)) == 0,
+                      XMemcmp(output, tls12_expected, sizeof(tls12_expected)) == 0,
                       "PSA TLS1.2 PRF-SHA-256 uses XCryptographic", "TLS1.2 PRF 向量不匹配");
     (void) psa_key_derivation_abort(&operation);
 
@@ -2824,7 +2825,7 @@ static bool xssl_test_psa_kdf_new_backend(void)
     status = psa_key_derivation_output_bytes(&operation, output + 19,
                                              sizeof(tls12_sha384_expected) - 19);
     XSSL_TEST_REQUIRE(status == PSA_SUCCESS &&
-                      memcmp(output, tls12_sha384_expected, sizeof(tls12_sha384_expected)) == 0,
+                      XMemcmp(output, tls12_sha384_expected, sizeof(tls12_sha384_expected)) == 0,
                       "PSA TLS1.2 PRF-SHA-384 uses XCryptographic", "TLS1.2 PRF-SHA-384 向量不匹配");
     (void) psa_key_derivation_abort(&operation);
 
@@ -2843,7 +2844,7 @@ static bool xssl_test_psa_kdf_new_backend(void)
     XSSL_TEST_REQUIRE(status == PSA_SUCCESS, "PSA TLS12_PSK_TO_MS pure label", "PSK-to-MS label 输入失败");
     status = psa_key_derivation_output_bytes(&operation, output, sizeof(psk_pure_expected));
     XSSL_TEST_REQUIRE(status == PSA_SUCCESS &&
-                      memcmp(output, psk_pure_expected, sizeof(psk_pure_expected)) == 0,
+                      XMemcmp(output, psk_pure_expected, sizeof(psk_pure_expected)) == 0,
                       "PSA TLS1.2 PSK-to-MS pure uses XCryptographic", "纯 PSK 主密钥向量不匹配");
     (void) psa_key_derivation_abort(&operation);
 
@@ -2865,7 +2866,7 @@ static bool xssl_test_psa_kdf_new_backend(void)
     XSSL_TEST_REQUIRE(status == PSA_SUCCESS, "PSA TLS12_PSK_TO_MS mixed label", "PSK-to-MS label 输入失败");
     status = psa_key_derivation_output_bytes(&operation, output, sizeof(psk_mixed_expected));
     XSSL_TEST_REQUIRE(status == PSA_SUCCESS &&
-                      memcmp(output, psk_mixed_expected, sizeof(psk_mixed_expected)) == 0,
+                      XMemcmp(output, psk_mixed_expected, sizeof(psk_mixed_expected)) == 0,
                       "PSA TLS1.2 PSK-to-MS mixed uses XCryptographic", "混合 PSK 主密钥向量不匹配");
     (void) psa_key_derivation_abort(&operation);
 
@@ -2883,7 +2884,7 @@ static bool xssl_test_psa_kdf_new_backend(void)
     XSSL_TEST_REQUIRE(status == PSA_SUCCESS, "PSA PBKDF2-AES-CMAC password", "PBKDF2-AES-CMAC 密码输入失败");
     status = psa_key_derivation_output_bytes(&operation, output, sizeof(pbkdf2_expected));
     XSSL_TEST_REQUIRE(status == PSA_SUCCESS &&
-                      memcmp(output, pbkdf2_expected, sizeof(pbkdf2_expected)) == 0,
+                      XMemcmp(output, pbkdf2_expected, sizeof(pbkdf2_expected)) == 0,
                       "PSA PBKDF2-AES-CMAC-PRF-128 uses XCryptographic", "PBKDF2-AES-CMAC 向量不匹配");
     (void) psa_key_derivation_abort(&operation);
 
@@ -2927,7 +2928,7 @@ static bool xssl_test_psa_xof_backend(void)
     XSSL_TEST_REQUIRE(status == PSA_SUCCESS, "PSA SHAKE128 output first", "SHAKE-128 第一段输出失败");
     status = psa_xof_output(&operation, output + 40, sizeof(output) - 40);
     XSSL_TEST_REQUIRE(status == PSA_SUCCESS &&
-                      memcmp(output, helloExpected, sizeof(helloExpected)) == 0,
+                      XMemcmp(output, helloExpected, sizeof(helloExpected)) == 0,
                       "PSA SHAKE128 split output uses XCryptographic", "SHAKE-128 分段输出向量不匹配");
     status = psa_xof_abort(&operation);
     XSSL_TEST_REQUIRE(status == PSA_SUCCESS, "PSA SHAKE128 abort", "SHAKE-128 abort 失败");
@@ -2939,7 +2940,7 @@ static bool xssl_test_psa_xof_backend(void)
     XSSL_TEST_REQUIRE(status == PSA_SUCCESS, "PSA SHAKE128 empty update", "SHAKE-128 空输入失败");
     status = psa_xof_output(&operation, output, sizeof(emptyExpected128));
     XSSL_TEST_REQUIRE(status == PSA_SUCCESS &&
-                      memcmp(output, emptyExpected128, sizeof(emptyExpected128)) == 0,
+                      XMemcmp(output, emptyExpected128, sizeof(emptyExpected128)) == 0,
                       "PSA SHAKE128 empty vector uses XCryptographic", "SHAKE-128 空输入向量不匹配");
     status = psa_xof_abort(&operation);
     XSSL_TEST_REQUIRE(status == PSA_SUCCESS, "PSA SHAKE128 empty abort", "SHAKE-128 abort 失败");
@@ -2951,7 +2952,7 @@ static bool xssl_test_psa_xof_backend(void)
     XSSL_TEST_REQUIRE(status == PSA_SUCCESS, "PSA SHAKE256 update", "SHAKE-256 输入失败");
     status = psa_xof_output(&operation, output, sizeof(abcExpected256));
     XSSL_TEST_REQUIRE(status == PSA_SUCCESS &&
-                      memcmp(output, abcExpected256, sizeof(abcExpected256)) == 0,
+                      XMemcmp(output, abcExpected256, sizeof(abcExpected256)) == 0,
                       "PSA SHAKE256 abc vector uses XCryptographic", "SHAKE-256 abc 向量不匹配");
     status = psa_xof_abort(&operation);
     XSSL_TEST_REQUIRE(status == PSA_SUCCESS, "PSA SHAKE256 abort", "SHAKE-256 abort 失败");
@@ -3066,14 +3067,14 @@ static bool xssl_test_psa_hash_backend(void)
                                            digest, sizeof(digest), &digest_size);
         XSSL_TEST_REQUIRE(status == PSA_SUCCESS &&
                           digest_size == vectors[index].length &&
-                          memcmp(digest, vectors[index].expected, vectors[index].length) == 0,
+                          XMemcmp(digest, vectors[index].expected, vectors[index].length) == 0,
                           "PSA hash family uses XCryptographic", "摘要标准向量不匹配");
     }
     status = psa_hash_compute(PSA_ALG_SHA_256,
                               (const uint8_t*)"abc", 3,
                               digest, sizeof(digest), &digest_size);
     XSSL_TEST_REQUIRE(status == PSA_SUCCESS && digest_size == sizeof(expected) &&
-                      memcmp(digest, expected, sizeof(expected)) == 0,
+                      XMemcmp(digest, expected, sizeof(expected)) == 0,
                       "PSA SHA-256 uses XCryptographic", "摘要标准向量不匹配");
     status = psa_hash_setup(&operation, PSA_ALG_SHA_256);
     XSSL_TEST_REQUIRE(status == PSA_SUCCESS, "PSA SHA-256 streaming setup", "流式摘要初始化失败");
@@ -3088,12 +3089,12 @@ static bool xssl_test_psa_hash_backend(void)
     digest_size = 0;
     status = psa_hash_finish(&operation, digest, sizeof(digest), &digest_size);
     XSSL_TEST_REQUIRE(status == PSA_SUCCESS && digest_size == sizeof(expected) &&
-                      memcmp(digest, expected, sizeof(expected)) == 0,
+                      XMemcmp(digest, expected, sizeof(expected)) == 0,
                       "PSA SHA-256 streaming uses XCryptographic", "流式摘要结果错误");
     digest_size = 0;
     status = psa_hash_finish(&clone, digest, sizeof(digest), &digest_size);
     XSSL_TEST_REQUIRE(status == PSA_SUCCESS && digest_size == sizeof(expected) &&
-                      memcmp(digest, expected, sizeof(expected)) == 0,
+                      XMemcmp(digest, expected, sizeof(expected)) == 0,
                       "PSA SHA-256 streaming clone", "克隆摘要结果错误");
     (void) psa_hash_abort(&operation);
     (void) psa_hash_abort(&clone);
@@ -3202,7 +3203,7 @@ static bool xssl_test_psa_mac_backend(void)
     status = psa_mac_compute(key, algorithm, (const uint8_t*)"Hi There", 8,
                              mac, sizeof(mac), &mac_size);
     XSSL_TEST_REQUIRE(status == PSA_SUCCESS && mac_size == sizeof(hmac_expected) &&
-                      memcmp(mac, hmac_expected, sizeof(hmac_expected)) == 0,
+                      XMemcmp(mac, hmac_expected, sizeof(hmac_expected)) == 0,
                       "PSA HMAC-SHA-256 uses XCryptographic", "RFC 4231 向量不匹配");
     status = psa_mac_sign_setup(&operation, key, algorithm);
     XSSL_TEST_REQUIRE(status == PSA_SUCCESS, "PSA HMAC-SHA-256 streaming setup", "流式 MAC 初始化失败");
@@ -3213,7 +3214,7 @@ static bool xssl_test_psa_mac_backend(void)
     mac_size = 0;
     status = psa_mac_sign_finish(&operation, mac, sizeof(mac), &mac_size);
     XSSL_TEST_REQUIRE(status == PSA_SUCCESS && mac_size == sizeof(hmac_expected) &&
-                      memcmp(mac, hmac_expected, sizeof(hmac_expected)) == 0,
+                      XMemcmp(mac, hmac_expected, sizeof(hmac_expected)) == 0,
                       "PSA HMAC-SHA-256 streaming uses XCryptographic", "流式 MAC 结果错误");
     (void) psa_mac_abort(&operation);
     XSSL_TEST_REQUIRE(psa_destroy_key(key) == PSA_SUCCESS,
@@ -3234,7 +3235,7 @@ static bool xssl_test_psa_mac_backend(void)
                                  mac, sizeof(mac), &mac_size);
         XSSL_TEST_REQUIRE(status == PSA_SUCCESS &&
                           mac_size == hmac_vectors[index].length &&
-                          memcmp(mac, hmac_vectors[index].expected, mac_size) == 0,
+                          XMemcmp(mac, hmac_vectors[index].expected, mac_size) == 0,
                           "PSA HMAC hash-family uses XCryptographic", "HMAC 摘要族向量不匹配");
         XSSL_TEST_REQUIRE(psa_destroy_key(key) == PSA_SUCCESS,
                           "PSA HMAC hash-family cleanup", "摘要族密钥销毁失败");
@@ -3253,7 +3254,7 @@ static bool xssl_test_psa_mac_backend(void)
     status = psa_mac_compute(key, algorithm, cmac_message, sizeof(cmac_message),
                              mac, sizeof(mac), &mac_size);
     XSSL_TEST_REQUIRE(status == PSA_SUCCESS && mac_size == sizeof(cmac_expected) &&
-                      memcmp(mac, cmac_expected, sizeof(cmac_expected)) == 0,
+                      XMemcmp(mac, cmac_expected, sizeof(cmac_expected)) == 0,
                       "PSA AES-CMAC uses XCryptographic", "RFC 4493 向量不匹配");
     operation = (psa_mac_operation_t)PSA_MAC_OPERATION_INIT;
     status = psa_mac_sign_setup(&operation, key, algorithm);
@@ -3265,7 +3266,7 @@ static bool xssl_test_psa_mac_backend(void)
     mac_size = 0;
     status = psa_mac_sign_finish(&operation, mac, sizeof(mac), &mac_size);
     XSSL_TEST_REQUIRE(status == PSA_SUCCESS && mac_size == sizeof(cmac_expected) &&
-                      memcmp(mac, cmac_expected, sizeof(cmac_expected)) == 0,
+                      XMemcmp(mac, cmac_expected, sizeof(cmac_expected)) == 0,
                       "PSA AES-CMAC streaming uses XCryptographic", "流式 CMAC 结果错误");
     (void) psa_mac_abort(&operation);
     XSSL_TEST_REQUIRE(psa_destroy_key(key) == PSA_SUCCESS,
@@ -3327,7 +3328,7 @@ static bool xssl_test_session_tls12(void)
         int received = XSsl_sessionRead(server, output, sizeof(output));
         if (received > 0) {
             XSSL_TEST_REQUIRE((size_t)received == sizeof(request) - 1u &&
-                              memcmp(output, request, sizeof(request) - 1u) == 0,
+                              XMemcmp(output, request, sizeof(request) - 1u) == 0,
                               "XSsl client record", "服务端解密数据错误");
             break;
         }
@@ -3341,7 +3342,7 @@ static bool xssl_test_session_tls12(void)
         int received = XSsl_sessionRead(client, output, sizeof(output));
         if (received > 0) {
             XSSL_TEST_REQUIRE((size_t)received == sizeof(response) - 1u &&
-                              memcmp(output, response, sizeof(response) - 1u) == 0,
+                              XMemcmp(output, response, sizeof(response) - 1u) == 0,
                               "XSsl server record", "客户端解密数据错误");
             break;
         }
@@ -3452,8 +3453,18 @@ static bool xssl_test_socket_tls12_loopback(void)
         XCoreApplication_processEvents(XEventLoop_AllEvents);
         XThread_msleep(1);
     }
-    if (!XSslSocket_sessionCipher(client) || !XSslSocket_sessionCipher(server))
-        goto cleanup;
+    {
+        /* [2026-12-11 ASan] sessionCipher 返回**新建 XString**（调用方负责
+         * 释放）；旧条件式两次调用并把返回值丢弃 ⇒ 112B+104B ×2 泄漏。
+         * 接住后判空再释放。 */
+        XString* cliCipher = XSslSocket_sessionCipher(client);
+        XString* srvCipher = XSslSocket_sessionCipher(server);
+        bool haveCipher = (cliCipher != NULL && srvCipher != NULL);
+        if (cliCipher) XClassDelete((XClass*)cliCipher);
+        if (srvCipher) XClassDelete((XClass*)srvCipher);
+        if (!haveCipher)
+            goto cleanup;
+    }
     if (XSslSocket_write_1((XIODevice*)client, request, (int64_t)strlen(request)) !=
         (int64_t)strlen(request))
         goto cleanup;
@@ -3463,7 +3474,7 @@ static bool xssl_test_socket_tls12_loopback(void)
         XCoreApplication_processEvents(XEventLoop_AllEvents);
         received = XSslSocket_read_1((XIODevice*)server, output, (int64_t)sizeof(output));
         if (received > 0) {
-            if ((size_t)received != strlen(request) || memcmp(output, request, strlen(request)) != 0)
+            if ((size_t)received != strlen(request) || XMemcmp(output, request, strlen(request)) != 0)
                 goto cleanup;
             break;
         }
@@ -3480,7 +3491,7 @@ static bool xssl_test_socket_tls12_loopback(void)
         XCoreApplication_processEvents(XEventLoop_AllEvents);
         received = XSslSocket_read_1((XIODevice*)client, output, (int64_t)sizeof(output));
         if (received > 0) {
-            if ((size_t)received != strlen(response) || memcmp(output, response, strlen(response)) != 0)
+            if ((size_t)received != strlen(response) || XMemcmp(output, response, strlen(response)) != 0)
                 goto cleanup;
             ok = true;
             break;
@@ -3548,7 +3559,7 @@ static bool xssl_test_psa_block_roundtrip(
     status = psa_cipher_finish(&operation, output + output_size,
                                sizeof(output) - output_size, &size);
     XSSL_TEST_REQUIRE(status == PSA_SUCCESS && size == 0 && output_size == plain_text_size &&
-                      memcmp(output, expected, plain_text_size) == 0,
+                      XMemcmp(output, expected, plain_text_size) == 0,
                       name, "PSA 加密向量不匹配");
     (void) psa_cipher_abort(&operation);
 
@@ -3560,11 +3571,11 @@ static bool xssl_test_psa_block_roundtrip(
         status = psa_cipher_set_iv(&operation, iv, iv_size);
         XSSL_TEST_REQUIRE(status == PSA_SUCCESS, name, "PSA 解密 IV 设置失败");
     }
-    memset(output, 0, sizeof(output));
+    XMemset(output, 0, sizeof(output));
     status = psa_cipher_update(&operation, expected, plain_text_size,
                                output, sizeof(output), &output_size);
     XSSL_TEST_REQUIRE(status == PSA_SUCCESS && output_size == plain_text_size &&
-                      memcmp(output, plain_text, plain_text_size) == 0,
+                      XMemcmp(output, plain_text, plain_text_size) == 0,
                       name, "PSA 解密向量不匹配");
     (void) psa_cipher_abort(&operation);
     XSSL_TEST_REQUIRE(psa_destroy_key(key) == PSA_SUCCESS, name, "PSA 密钥销毁失败");
@@ -3620,13 +3631,13 @@ static bool xssl_test_psa_key_wrap_backend(void)
                                   kw_plain_text, sizeof(kw_plain_text),
                                   output, sizeof(output), &output_length);
     XSSL_TEST_REQUIRE(status == PSA_SUCCESS && output_length == sizeof(kw_expected) &&
-                      memcmp(output, kw_expected, sizeof(kw_expected)) == 0,
+                      XMemcmp(output, kw_expected, sizeof(kw_expected)) == 0,
                       "PSA AES-KW uses XCryptographic", "AES-KW 封装向量不匹配");
     status = mbedtls_nist_kw_unwrap(key, MBEDTLS_KW_MODE_KW,
                                     kw_expected, sizeof(kw_expected),
                                     output, sizeof(output), &output_length);
     XSSL_TEST_REQUIRE(status == PSA_SUCCESS && output_length == sizeof(kw_plain_text) &&
-                      memcmp(output, kw_plain_text, sizeof(kw_plain_text)) == 0,
+                      XMemcmp(output, kw_plain_text, sizeof(kw_plain_text)) == 0,
                       "PSA AES-KW unwrap uses XCryptographic", "AES-KW 解封结果不匹配");
     XSSL_TEST_REQUIRE(psa_destroy_key(key) == PSA_SUCCESS,
                       "PSA AES-KW cleanup", "AES-KW 密钥销毁失败");
@@ -3643,13 +3654,13 @@ static bool xssl_test_psa_key_wrap_backend(void)
                                   kwp_plain_text, sizeof(kwp_plain_text),
                                   output, sizeof(output), &output_length);
     XSSL_TEST_REQUIRE(status == PSA_SUCCESS && output_length == sizeof(kwp_expected) &&
-                      memcmp(output, kwp_expected, sizeof(kwp_expected)) == 0,
+                      XMemcmp(output, kwp_expected, sizeof(kwp_expected)) == 0,
                       "PSA AES-KWP uses XCryptographic", "AES-KWP 封装向量不匹配");
     status = mbedtls_nist_kw_unwrap(key, MBEDTLS_KW_MODE_KWP,
                                     kwp_expected, sizeof(kwp_expected),
                                     output, sizeof(output), &output_length);
     XSSL_TEST_REQUIRE(status == PSA_SUCCESS && output_length == sizeof(kwp_plain_text) &&
-                      memcmp(output, kwp_plain_text, sizeof(kwp_plain_text)) == 0,
+                      XMemcmp(output, kwp_plain_text, sizeof(kwp_plain_text)) == 0,
                       "PSA AES-KWP unwrap uses XCryptographic", "AES-KWP 解封结果不匹配");
     XSSL_TEST_REQUIRE(psa_destroy_key(key) == PSA_SUCCESS,
                       "PSA AES-KWP cleanup", "AES-KWP 密钥销毁失败");
@@ -3903,14 +3914,14 @@ static bool xssl_test_psa_aria_camellia_backend(void)
         uint8_t cam_cbc_out[48];
         uint8_t cam_cfb_out[48];
         uint8_t cam_ofb_out[48];
-        memcpy(cam_pt, cam_cbc_pt[0], 16);
-        memcpy(cam_pt + 16, cam_cbc_pt[1], 16);
-        memcpy(cam_pt + 32, cam_cbc_pt[2], 16);
-        memcpy(cam_cbc_out, cam_cbc_ct[key_len][0], 16);
-        memcpy(cam_cbc_out + 16, cam_cbc_ct[key_len][1], 16);
-        memcpy(cam_cbc_out + 32, cam_cbc_ct[key_len][2], 16);
-        memcpy(cam_cfb_out, cam_cfb_ct[key_len], 48);
-        memcpy(cam_ofb_out, cam_ofb_ct[key_len], 48);
+        XMemcpy(cam_pt, cam_cbc_pt[0], 16);
+        XMemcpy(cam_pt + 16, cam_cbc_pt[1], 16);
+        XMemcpy(cam_pt + 32, cam_cbc_pt[2], 16);
+        XMemcpy(cam_cbc_out, cam_cbc_ct[key_len][0], 16);
+        XMemcpy(cam_cbc_out + 16, cam_cbc_ct[key_len][1], 16);
+        XMemcpy(cam_cbc_out + 32, cam_cbc_ct[key_len][2], 16);
+        XMemcpy(cam_cfb_out, cam_cfb_ct[key_len], 48);
+        XMemcpy(cam_ofb_out, cam_ofb_ct[key_len], 48);
         snprintf(name, sizeof(name), "PSA Camellia-CBC (%-3u) uses XCryptographic", (unsigned)bits);
         ok = xssl_test_psa_block_roundtrip(
                  PSA_KEY_TYPE_CAMELLIA, bits, PSA_ALG_CBC_NO_PADDING,
@@ -3975,12 +3986,12 @@ static bool xssl_test_legacy_md_backend(void)
     XSSL_TEST_REQUIRE(ret == 0, "legacy MD update", "update 2 failed");
     ret = mbedtls_md_finish(&digest, out);
     XSSL_TEST_REQUIRE(ret == 0, "legacy MD finish", "finish failed");
-    XSSL_TEST_REQUIRE(memcmp(out, sha256_expected, sizeof(sha256_expected)) == 0,
+    XSSL_TEST_REQUIRE(XMemcmp(out, sha256_expected, sizeof(sha256_expected)) == 0,
                       "legacy MD SHA-256 abc", "digest mismatch");
 
     ret = mbedtls_md(info, msg, sizeof(msg) - 1, out2);
     XSSL_TEST_REQUIRE(ret == 0, "legacy MD one-shot", "one-shot failed");
-    XSSL_TEST_REQUIRE(memcmp(out2, sha256_expected, sizeof(sha256_expected)) == 0,
+    XSSL_TEST_REQUIRE(XMemcmp(out2, sha256_expected, sizeof(sha256_expected)) == 0,
                       "legacy MD one-shot SHA-256 abc", "digest mismatch");
 
     ret = mbedtls_md_setup(&clone, info, 0);
@@ -3995,9 +4006,14 @@ static bool xssl_test_legacy_md_backend(void)
     XSSL_TEST_REQUIRE(ret == 0, "legacy MD finish 2", "finish failed");
     ret = mbedtls_md_finish(&clone, out2);
     XSSL_TEST_REQUIRE(ret == 0, "legacy MD clone finish", "clone finish failed");
-    XSSL_TEST_REQUIRE(memcmp(out, out2, sizeof(sha256_expected)) == 0,
+    XSSL_TEST_REQUIRE(XMemcmp(out, out2, sizeof(sha256_expected)) == 0,
                       "legacy MD clone result", "clone mismatch");
 
+    /* [2026-12-11 ASan] mbedtls_md_setup 不可对已 setup 的上下文重复调用
+     * （会覆盖旧 md_info/hash 而不释放，XCryptographicHash 内部 72B+80B 泄漏）。
+     * HMAC 段复用 digest 前先 free + init。 */
+    mbedtls_md_free(&digest);
+    mbedtls_md_init(&digest);
     ret = mbedtls_md_setup(&digest, info, 0);
     XSSL_TEST_REQUIRE(ret == 0, "legacy MD HMAC setup", "setup failed");
     ret = mbedtls_md_hmac_setup(&digest, info);
@@ -4008,7 +4024,7 @@ static bool xssl_test_legacy_md_backend(void)
     XSSL_TEST_REQUIRE(ret == 0, "legacy MD hmac_update", "hmac_update failed");
     ret = mbedtls_md_hmac_finish(&digest, out);
     XSSL_TEST_REQUIRE(ret == 0, "legacy MD hmac_finish", "hmac_finish failed");
-    XSSL_TEST_REQUIRE(memcmp(out, hmac_expected, sizeof(hmac_expected)) == 0,
+    XSSL_TEST_REQUIRE(XMemcmp(out, hmac_expected, sizeof(hmac_expected)) == 0,
                       "legacy MD HMAC RFC 4231", "hmac mismatch");
     ret = mbedtls_md_hmac_reset(&digest);
     XSSL_TEST_REQUIRE(ret == 0, "legacy MD hmac_reset", "hmac_reset failed");
@@ -4016,7 +4032,7 @@ static bool xssl_test_legacy_md_backend(void)
     XSSL_TEST_REQUIRE(ret == 0, "legacy MD hmac_reset update", "hmac_reset update failed");
     ret = mbedtls_md_hmac_finish(&digest, out2);
     XSSL_TEST_REQUIRE(ret == 0, "legacy MD hmac_reset finish", "hmac_reset finish failed");
-    XSSL_TEST_REQUIRE(memcmp(out, out2, sizeof(hmac_expected)) == 0,
+    XSSL_TEST_REQUIRE(XMemcmp(out, out2, sizeof(hmac_expected)) == 0,
                       "legacy MD HMAC reset reuse", "hmac reset mismatch");
 
     mbedtls_md_free(&digest);

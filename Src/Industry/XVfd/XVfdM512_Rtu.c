@@ -9,6 +9,7 @@
  *             框架（XModbusRtuSerialClient）**零改动**，厂商特例不污染通用类。
  */
 #include "XVfdM512_Rtu.h"
+#include "XMemory.h"
 
 #if XVFD_ON && XVFD_M512_ON
 
@@ -124,7 +125,7 @@ XVfdM512RtuClient* XVfdM512RtuClient_create_ex(XMemoryType memory)
 void XVfdM512RtuClient_init(XVfdM512RtuClient* dev)
 {
     if (!dev) return;
-    memset(dev, 0, sizeof(*dev));
+    XMemset(dev, 0, sizeof(*dev));
     XModbusRtuSerialClient_init(&dev->m_base);
     XClassGetVtable(dev) = XVfdM512RtuClient_class_init();
 }

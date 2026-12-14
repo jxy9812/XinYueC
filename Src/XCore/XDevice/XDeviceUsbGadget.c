@@ -114,7 +114,7 @@ XVtable* XDeviceUsbGadget_class_init(void)
 void XDeviceUsbGadget_init(XDeviceUsbGadget* self)
 {
     if (!self) return;
-    memset(((XDevice*)self) + 1, 0, sizeof(*self) - sizeof(XDevice));
+    XMemset(((XDevice*)self) + 1, 0, sizeof(*self) - sizeof(XDevice));
     XDevice_init(&self->m_base);
     XClassSetVtable(self, XDeviceUsbGadget);
     self->m_base.m_type = XDeviceType_Class;

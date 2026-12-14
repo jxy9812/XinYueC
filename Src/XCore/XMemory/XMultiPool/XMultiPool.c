@@ -54,7 +54,7 @@ static bool ensure_capacity(XMultiPool* mp, size_t needed) {
         XFixedPool** new_arr = (XFixedPool**)XMalloc_System(new_cap * sizeof(XFixedPool*));
         if (!new_arr) return false;
         if (mp->sub_pools) {
-            memcpy(new_arr, mp->sub_pools, mp->sub_pool_count * sizeof(XFixedPool*));
+            XMemcpy(new_arr, mp->sub_pools, mp->sub_pool_count * sizeof(XFixedPool*));
             XFree_System(mp->sub_pools);
         }
         mp->sub_pools = new_arr;
@@ -67,7 +67,7 @@ static bool ensure_capacity(XMultiPool* mp, size_t needed) {
 static bool array_insert(XMultiPool* mp, size_t pos, XFixedPool* pool) {
     size_t n = mp->sub_pool_count;
     if (n >= mp->sub_pool_capacity) return false;
-    memmove(&mp->sub_pools[pos + 1], &mp->sub_pools[pos], (n - pos) * sizeof(XFixedPool*));
+    XMemmove(&mp->sub_pools[pos + 1], &mp->sub_pools[pos], (n - pos) * sizeof(XFixedPool*));
     mp->sub_pools[pos] = pool;
     mp->sub_pool_count++;
     return true;
@@ -173,7 +173,7 @@ void* XMultiPool_calloc(XMultiPool* mp, size_t count, size_t size) {
     if (count > SIZE_MAX / size) return NULL;
     size_t total = count * size;
     void* ptr = XMultiPool_malloc(mp, total);
-    if (ptr) memset(ptr, 0, total);
+    if (ptr) XMemset(ptr, 0, total);
     return ptr;
 }
 
@@ -189,18 +189,25 @@ void* XMultiPool_realloc(XMultiPool* mp, void* ptr, size_t new_size) {
 
     void* new_ptr = XMultiPool_malloc(mp, new_size);
     if (!new_ptr) return NULL;
-    memcpy(new_ptr, ptr, old_user_size);
+    XMemcpy(new_ptr, ptr, old_user_size);
     XMultiPool_free(mp, ptr);
     return new_ptr;
 }
 
 void XMultiPool_free(XMultiPool* mp, void* ptr) {
     if (!mp || !ptr) return;
+    /* [2026-12-13 空闲记账根修] 先验证指针属于本池再读前缀索引——系统堆/
+     * 外部指针没有 POOL_INDEX 前缀，直接读取会越界（ASan）；XFixedPool_free
+     * 对「不属于池/越界/重复归还」fail-closed 返回 false，只有**真正归还**
+     * 才累加 free_user_size。旧代码无论归还是否发生都记账 ⇒ 一次双重释放
+     * 就把 free_user_size 记成大于 total_user_size ⇒ `mem` 命令误报
+     * 「全局 XMultiPool 不可用」（2026-12-12/13 menu sweep 实测）。 */
+    if (!XMultiPool_is_from_pool(mp, ptr)) return;
     pool_index_t idx = read_pool_index(ptr);
     if (idx >= mp->sub_pool_count) return;
     XFixedPool* pool = mp->sub_pools[idx];
     void* raw = get_raw_block_for_fixed_pool(ptr);
-    XFixedPool_free(pool, raw);
+    if (!XFixedPool_free(pool, raw)) return;
     size_t freed_sz = pool->user_block_size - POOL_INDEX_SIZE;
     XAtomic_fetch_add_size_t(&mp->free_user_size, freed_sz, XAtomic_MemoryOrder_Release);
 }
@@ -212,7 +219,7 @@ void XMultiPool_free(XMultiPool* mp, void* ptr) {
 XMultiPool* XMultiPool_create(void) {
     XMultiPool* mp = (XMultiPool*)XMalloc_System(sizeof(XMultiPool));
     if (!mp) return NULL;
-    memset(mp, 0, sizeof(XMultiPool));
+    XMemset(mp, 0, sizeof(XMultiPool));
     mp->sub_pools = (XFixedPool**)XMalloc_System(XMULTIPOOL_DEFAULT_CAPACITY * sizeof(XFixedPool*));
     if (!mp->sub_pools) { XFree_System(mp); return NULL; }
     mp->sub_pool_capacity = XMULTIPOOL_DEFAULT_CAPACITY;
@@ -273,7 +280,7 @@ bool XMultiPool_add_pool(XMultiPool* mp, XFixedPool* sub_pool) {
 
 bool XMultiPool_init(XMultiPool* mp) {
     if (!mp) return false;
-    memset(mp, 0, sizeof(XMultiPool));
+    XMemset(mp, 0, sizeof(XMultiPool));
     mp->sub_pools = NULL;
     mp->sub_pool_capacity = 0;
     mp->owns_memory = false;

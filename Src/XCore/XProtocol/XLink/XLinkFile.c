@@ -63,7 +63,7 @@ bool XLinkFile_encodeOpen(const XLinkFileOpenPayload* msg, uint8_t* buf,
                        (const uint8_t*)&msg->m_totalSize, sizeof(msg->m_totalSize));
     XMemory_write_data(&buf[20], XBYTE_ORDER_LITTLE_ENDIAN,
                        (const uint8_t*)&msg->m_startOffset, sizeof(msg->m_startOffset));
-    memcpy(&buf[XLINK_FILE_OPEN_HEADER], msg->m_name, nameLen);
+    XMemcpy(&buf[XLINK_FILE_OPEN_HEADER], msg->m_name, nameLen);
     if (outLen)
         *outLen = total;
     return true;
@@ -85,7 +85,7 @@ bool XLinkFile_decodeOpen(const uint8_t* buf, size_t length,
     if (length < XLINK_FILE_OPEN_HEADER + (size_t)nameLen)
         return false;
 
-    memset(out, 0, sizeof(*out));
+    XMemset(out, 0, sizeof(*out));
     out->m_mode = buf[0];
     out->m_flags = buf[1];
     out->m_nameLen = nameLen;
@@ -97,7 +97,7 @@ bool XLinkFile_decodeOpen(const uint8_t* buf, size_t length,
                       (uint8_t*)&out->m_totalSize, sizeof(out->m_totalSize));
     XMemory_read_data(&buf[20], XBYTE_ORDER_LITTLE_ENDIAN,
                       (uint8_t*)&out->m_startOffset, sizeof(out->m_startOffset));
-    memcpy(out->m_name, &buf[XLINK_FILE_OPEN_HEADER], nameLen);
+    XMemcpy(out->m_name, &buf[XLINK_FILE_OPEN_HEADER], nameLen);
     out->m_name[nameLen] = '\0';
 
     /* 起始偏移不能超过文件总大小（否则后续 DATA 永远对不上）。
@@ -137,7 +137,7 @@ bool XLinkFile_encodeOpenAck(const XLinkFileOpenAckPayload* msg, uint8_t* buf,
     XMemory_write_data(&buf[20], XBYTE_ORDER_LITTLE_ENDIAN,
                        (const uint8_t*)&msg->m_totalSize, sizeof(msg->m_totalSize));
     if (textLen > 0)
-        memcpy(&buf[XLINK_FILE_OPEN_ACK_HEADER], msg->m_text, textLen);
+        XMemcpy(&buf[XLINK_FILE_OPEN_ACK_HEADER], msg->m_text, textLen);
     if (outLen)
         *outLen = total;
     return true;
@@ -157,7 +157,7 @@ bool XLinkFile_decodeOpenAck(const uint8_t* buf, size_t length,
     if (length < XLINK_FILE_OPEN_ACK_HEADER + (size_t)textLen)
         return false;
 
-    memset(out, 0, sizeof(*out));
+    XMemset(out, 0, sizeof(*out));
     out->m_accepted = buf[0];
     out->m_status = buf[1];
     out->m_textLen = textLen;
@@ -170,7 +170,7 @@ bool XLinkFile_decodeOpenAck(const uint8_t* buf, size_t length,
     XMemory_read_data(&buf[20], XBYTE_ORDER_LITTLE_ENDIAN,
                       (uint8_t*)&out->m_totalSize, sizeof(out->m_totalSize));
     if (textLen > 0)
-        memcpy(out->m_text, &buf[XLINK_FILE_OPEN_ACK_HEADER], textLen);
+        XMemcpy(out->m_text, &buf[XLINK_FILE_OPEN_ACK_HEADER], textLen);
     out->m_text[textLen < XLINK_FILE_TEXT_BYTES ? textLen
                                                 : XLINK_FILE_TEXT_BYTES - 1u]
         = '\0';
@@ -196,7 +196,7 @@ bool XLinkFile_encodeData(uint64_t offset, const uint8_t* data, uint32_t length,
     XMemory_write_data(&buf[0], XBYTE_ORDER_LITTLE_ENDIAN,
                        (const uint8_t*)&offset, sizeof(offset));
     if (length > 0)
-        memcpy(&buf[XLINK_FILE_DATA_HEADER], data, length);
+        XMemcpy(&buf[XLINK_FILE_DATA_HEADER], data, length);
     if (outLen)
         *outLen = total;
     return true;
@@ -255,7 +255,7 @@ bool XLinkFile_encodeFinish(const XLinkFileFinishPayload* msg, uint8_t* buf,
         return false;
     XMemory_write_data(&buf[0], XBYTE_ORDER_LITTLE_ENDIAN,
                        (const uint8_t*)&msg->m_totalSize, sizeof(msg->m_totalSize));
-    memcpy(&buf[8], msg->m_sha256, XLINK_AUTH_NONCE_BYTES);
+    XMemcpy(&buf[8], msg->m_sha256, XLINK_AUTH_NONCE_BYTES);
     if (outLen)
         *outLen = 40u;
     return true;
@@ -268,7 +268,7 @@ bool XLinkFile_decodeFinish(const uint8_t* buf, size_t length,
         return false;
     XMemory_read_data(&buf[0], XBYTE_ORDER_LITTLE_ENDIAN,
                       (uint8_t*)&out->m_totalSize, sizeof(out->m_totalSize));
-    memcpy(out->m_sha256, &buf[8], XLINK_AUTH_NONCE_BYTES);
+    XMemcpy(out->m_sha256, &buf[8], XLINK_AUTH_NONCE_BYTES);
     return true;
 }
 
@@ -293,7 +293,7 @@ bool XLinkFile_encodeFinishAck(const XLinkFileFinishAckPayload* msg,
     XMemory_write_data(&buf[2], XBYTE_ORDER_LITTLE_ENDIAN,
                        (const uint8_t*)&textLenU16, sizeof(textLenU16));
     if (textLen > 0)
-        memcpy(&buf[4], msg->m_text, textLen);
+        XMemcpy(&buf[4], msg->m_text, textLen);
     if (outLen)
         *outLen = total;
     return true;
@@ -312,12 +312,12 @@ bool XLinkFile_decodeFinishAck(const uint8_t* buf, size_t length,
         return false;
     if (length < 4u + (size_t)textLen)
         return false;
-    memset(out, 0, sizeof(*out));
+    XMemset(out, 0, sizeof(*out));
     out->m_ok = buf[0];
     out->m_status = buf[1];
     out->m_textLen = textLen;
     if (textLen > 0)
-        memcpy(out->m_text, &buf[4], textLen);
+        XMemcpy(out->m_text, &buf[4], textLen);
     out->m_text[textLen < XLINK_FILE_TEXT_BYTES ? textLen
                                                 : XLINK_FILE_TEXT_BYTES - 1u]
         = '\0';
@@ -345,7 +345,7 @@ bool XLinkFile_encodeAbort(const XLinkFileAbortPayload* msg, uint8_t* buf,
     XMemory_write_data(&buf[2], XBYTE_ORDER_LITTLE_ENDIAN,
                        (const uint8_t*)&textLenU16, sizeof(textLenU16));
     if (textLen > 0)
-        memcpy(&buf[4], msg->m_text, textLen);
+        XMemcpy(&buf[4], msg->m_text, textLen);
     if (outLen)
         *outLen = total;
     return true;
@@ -364,12 +364,12 @@ bool XLinkFile_decodeAbort(const uint8_t* buf, size_t length,
         return false;
     if (length < 4u + (size_t)textLen)
         return false;
-    memset(out, 0, sizeof(*out));
+    XMemset(out, 0, sizeof(*out));
     out->m_status = buf[0];
     out->m_byPeer = buf[1];
     out->m_textLen = textLen;
     if (textLen > 0)
-        memcpy(out->m_text, &buf[4], textLen);
+        XMemcpy(out->m_text, &buf[4], textLen);
     out->m_text[textLen < XLINK_FILE_TEXT_BYTES ? textLen
                                                 : XLINK_FILE_TEXT_BYTES - 1u]
         = '\0';

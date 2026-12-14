@@ -25,7 +25,7 @@ static int g_fail = 0;
 
 static XFd xfiletest_open_file(const XString* path, int mode, int* error) {
     XDeviceOpenOptions options;
-    memset(&options, 0, sizeof(options));
+    XMemset(&options, 0, sizeof(options));
     options.m_openMode = mode;
     options.m_target = path;
     return XDevice_open(XDeviceType_File, &options, error);
@@ -264,7 +264,7 @@ static void test_open_from_fd(void)
             char buf[32] = {0};
             int64_t n = XIODevice_read_1((XIODevice*)f2, buf, sizeof(buf));
             CHECK(n == 12, "open_3 读取字节数正确");
-            CHECK(memcmp(buf, "FD_TEST_DATA", 12) == 0, "open_3 读取内容正确");
+            CHECK(XMemcmp(buf, "FD_TEST_DATA", 12) == 0, "open_3 读取内容正确");
             XIODevice_close_base((XIODevice*)f2);
         }
         XFile_deleteLater(f2);
@@ -327,7 +327,7 @@ static void test_write_operations(void)
         XByteArray* all = XIODevice_readAll_3((XIODevice*)f);
         CHECK(XByteArray_size_base(all) == 21, "写入总字节数正确 (5+8+7+1=21)");
         const char* data = (const char*)XByteArray_data(all);
-        CHECK(memcmp(data, "Hello, XFile!\nLine2\nX", 21) == 0, "写入内容完全正确");
+        CHECK(XMemcmp(data, "Hello, XFile!\nLine2\nX", 21) == 0, "写入内容完全正确");
         XClassDelete(all);
         XIODevice_close_base((XIODevice*)f);
     }
@@ -379,7 +379,7 @@ static void test_read_operations(void)
         char buf[6] = {0};
         int64_t n = XIODevice_read_1((XIODevice*)f, buf, 5);
         CHECK(n == 5, "read_1 读取 5 字节");
-        CHECK(memcmp(buf, "Line1", 5) == 0, "read_1 内容正确");
+        CHECK(XMemcmp(buf, "Line1", 5) == 0, "read_1 内容正确");
 
         /* 7.6 getChar */
         char c = 0;
@@ -391,12 +391,12 @@ static void test_read_operations(void)
         char lineBuf[32] = {0};
         n = XIODevice_readLine_1((XIODevice*)f, lineBuf, sizeof(lineBuf));
         CHECK(n == 6, "readLine_1 读取 6 字节 (含换行)");
-        CHECK(memcmp(lineBuf, "Line2\n", 6) == 0, "readLine_1 内容正确");
+        CHECK(XMemcmp(lineBuf, "Line2\n", 6) == 0, "readLine_1 内容正确");
 
         /* 7.8 peek */
         XByteArray* peeked = XIODevice_peek_3((XIODevice*)f, 5);
         CHECK(XByteArray_size_base(peeked) == 5, "peek_3 返回 5 字节");
-        CHECK(memcmp(XByteArray_data(peeked), "Line3", 5) == 0, "peek 内容正确");
+        CHECK(XMemcmp(XByteArray_data(peeked), "Line3", 5) == 0, "peek 内容正确");
         /* peek 不移动位置 */
         int64_t posAfterPeek = XIODevice_pos_base((XIODevice*)f);
         CHECK(posAfterPeek == 12, "peek 后 pos 不变 (12)");
@@ -405,7 +405,7 @@ static void test_read_operations(void)
         /* 7.9 readLine_3 (返回 XByteArray) */
         XByteArray* line3 = XIODevice_readLine_3((XIODevice*)f);
         CHECK(XByteArray_size_base(line3) == 6, "readLine_3 读取 6 字节");
-        CHECK(memcmp(XByteArray_data(line3), "Line3\n", 6) == 0, "readLine_3 内容正确");
+        CHECK(XMemcmp(XByteArray_data(line3), "Line3\n", 6) == 0, "readLine_3 内容正确");
         XClassDelete(line3);
 
         /* 7.10 atEnd (现在应在末尾) */
@@ -426,7 +426,7 @@ static void test_read_operations(void)
         char allBuf[64] = {0};
         int64_t n = XIODevice_readAll_1((XIODevice*)f, allBuf, sizeof(allBuf));
         CHECK(n == 18, "readAll_1 读取 18 字节");
-        CHECK(memcmp(allBuf, "Line1\nLine2\nLine3\n", 18) == 0, "readAll_1 内容正确");
+        CHECK(XMemcmp(allBuf, "Line1\nLine2\nLine3\n", 18) == 0, "readAll_1 内容正确");
         XIODevice_close_base((XIODevice*)f);
     }
     XFile_deleteLater(f);
@@ -449,7 +449,7 @@ static void test_read_operations(void)
     if (ok) {
         XByteArray* chunk = XIODevice_read_3((XIODevice*)f, 6);
         CHECK(XByteArray_size_base(chunk) == 6, "read_3 读取 6 字节");
-        CHECK(memcmp(XByteArray_data(chunk), "Line1\n", 6) == 0, "read_3 内容正确");
+        CHECK(XMemcmp(XByteArray_data(chunk), "Line1\n", 6) == 0, "read_3 内容正确");
         XClassDelete(chunk);
         XIODevice_close_base((XIODevice*)f);
     }
@@ -912,7 +912,7 @@ static void test_copy(void)
     XIODevice_open_base((XIODevice*)f, XIODevice_ReadOnly);
     XByteArray* data = XIODevice_readAll_3((XIODevice*)f);
     CHECK(XByteArray_size_base(data) == 14, "copy 后目标文件大小正确");
-    CHECK(memcmp(XByteArray_data(data), "copy test data", 14) == 0, "copy 后内容一致");
+    CHECK(XMemcmp(XByteArray_data(data), "copy test data", 14) == 0, "copy 后内容一致");
     XClassDelete(data);
     XIODevice_close_base((XIODevice*)f);
     XFile_deleteLater(f);
@@ -1005,7 +1005,7 @@ static void test_link(void)
     if (ok) {
         XByteArray* data = XIODevice_readAll_3((XIODevice*)f);
         CHECK(XByteArray_size_base(data) == 11, "通过链接读取大小正确");
-        CHECK(memcmp(XByteArray_data(data), "link target", 11) == 0, "通过链接读取内容正确");
+        CHECK(XMemcmp(XByteArray_data(data), "link target", 11) == 0, "通过链接读取内容正确");
         XClassDelete(data);
         XIODevice_close_base((XIODevice*)f);
     }
@@ -1103,7 +1103,7 @@ static void test_mmap(void)
         void* mapped = XFile_map((XFileDevice*)f, 0, 19, XFileDevice_NoOptions);
         CHECK(mapped != NULL, "map 返回非 NULL");
         if (mapped) {
-            CHECK(memcmp(mapped, "MMAP_TEST_DATA_1234", 19) == 0, "map 内容正确");
+            CHECK(XMemcmp(mapped, "MMAP_TEST_DATA_1234", 19) == 0, "map 内容正确");
             bool unmapped = XFile_unmap((XFileDevice*)f, mapped);
             CHECK(unmapped, "unmap 成功");
         }
@@ -1112,7 +1112,7 @@ static void test_mmap(void)
         mapped = XFile_map((XFileDevice*)f, 5, 4, XFileDevice_NoOptions);
         CHECK(mapped != NULL, "部分 map(5,4) 返回非 NULL");
         if (mapped) {
-            CHECK(memcmp(mapped, "TEST", 4) == 0, "部分 map 内容正确");
+            CHECK(XMemcmp(mapped, "TEST", 4) == 0, "部分 map 内容正确");
             XFile_unmap((XFileDevice*)f, mapped);
         }
 
@@ -1173,9 +1173,9 @@ static void xfile_shm_server_run(const XString* name, int* result)
     if (!mapped) { XDeviceFile_close(fd); *result = 2; return; }
 
     /* 写入数据区 + 0x55 填充，并回读校验本端可见性 */
-    memset(mapped, 0x55, XFILE_SHM_TEST_FILL_LEN);
-    memcpy(mapped, XFILE_SHM_TEST_DATA, XFILE_SHM_TEST_DATA_LEN);
-    if (memcmp(mapped, XFILE_SHM_TEST_DATA, XFILE_SHM_TEST_DATA_LEN) != 0)
+    XMemset(mapped, 0x55, XFILE_SHM_TEST_FILL_LEN);
+    XMemcpy(mapped, XFILE_SHM_TEST_DATA, XFILE_SHM_TEST_DATA_LEN);
+    if (XMemcmp(mapped, XFILE_SHM_TEST_DATA, XFILE_SHM_TEST_DATA_LEN) != 0)
         goto done;
 
     /* 数据就绪：通过信令通道发 1 字节通知，对端收到后才读取数据区 */
@@ -1224,7 +1224,7 @@ static void xfile_shm_client_run(const XString* name, bool* ok)
     if (n != 1 || sig != 1) goto done;
 
     /* 校验数据区与 0x55 填充区 */
-    if (memcmp(mapped, XFILE_SHM_TEST_DATA, XFILE_SHM_TEST_DATA_LEN) != 0)
+    if (XMemcmp(mapped, XFILE_SHM_TEST_DATA, XFILE_SHM_TEST_DATA_LEN) != 0)
         goto done;
     {
         const unsigned char* p = (const unsigned char*)mapped;
@@ -1387,7 +1387,7 @@ static void test_append_mode(void)
     if (ok) {
         XByteArray* all = XIODevice_readAll_3((XIODevice*)f);
         CHECK(XByteArray_size_base(all) == 11, "Append 后总大小 11");
-        CHECK(memcmp(XByteArray_data(all), "FIRSTSECOND", 11) == 0, "Append 后内容正确");
+        CHECK(XMemcmp(XByteArray_data(all), "FIRSTSECOND", 11) == 0, "Append 后内容正确");
         XClassDelete(all);
         XIODevice_close_base((XIODevice*)f);
     }
@@ -1421,7 +1421,7 @@ static void test_readwrite(void)
         char buf[5] = {0};
         int64_t n = XIODevice_read_1((XIODevice*)f, buf, 4);
         CHECK(n == 4, "ReadWrite 读取 4 字节");
-        CHECK(memcmp(buf, "ABCD", 4) == 0, "ReadWrite 读取内容正确");
+        CHECK(XMemcmp(buf, "ABCD", 4) == 0, "ReadWrite 读取内容正确");
 
         /* seek 到位置 5 覆盖写入 */
         XIODevice_seek_base((XIODevice*)f, 5);
@@ -1433,7 +1433,7 @@ static void test_readwrite(void)
         int finalLen = (int)XByteArray_size_base(all);
         const char* finalData = (const char*)XByteArray_data(all);
         CHECK(finalLen == 10, "ReadWrite 后总大小 10 字节");
-        CHECK(memcmp(finalData, "ABCDEXYHIJ", 10) == 0, "ReadWrite 覆盖写入后内容正确 (ABCDEXYHIJ)");
+        CHECK(XMemcmp(finalData, "ABCDEXYHIJ", 10) == 0, "ReadWrite 覆盖写入后内容正确 (ABCDEXYHIJ)");
         XClassDelete(all);
 
         XIODevice_close_base((XIODevice*)f);
@@ -1487,8 +1487,17 @@ static void test_channels(void)
 
     int rcc = XIODevice_readChannelCount((XIODevice*)f);
     int wcc = XIODevice_writeChannelCount((XIODevice*)f);
-    CHECK(rcc >= 1, "readChannelCount >= 1");
-    CHECK(wcc >= 1, "writeChannelCount >= 1");
+    /* [2026-12-08 修·平台差异 OLD-RED] 旧断言 rcc>=1 是「打开即有读通道」的
+     * 老口径，与 Qt 6.8 相悖：QIODevice::open 按 openMode 维护通道数
+     * （qiodevice.cpp:764-765：setReadChannelCount(isReadable()?1:0)、
+     * setWriteChannelCount(isWritable()?1:0)）——WriteOnly 打开后
+     * readChannelCount()==0、writeChannelCount()==1。产品已是同款口径
+     * （XIODevice_virtual.c:97-98 的 open、XIODevice.c:188-189 的
+     * setOpenMode、close 在 XIODevice_virtual.c:149-150），QtAlign/
+     * XIODeviceAlignTest.c:414-415 以同款断言在锁。故按任务书路径(e)改测试：
+     * WriteOnly|NewOnly 打开后应断言 rcc==0 / wcc==1。 */
+    CHECK(rcc == 0, "WriteOnly 打开后 readChannelCount == 0");
+    CHECK(wcc == 1, "WriteOnly 打开后 writeChannelCount == 1");
 
     int crc = XIODevice_currentReadChannel((XIODevice*)f);
     int cwc = XIODevice_currentWriteChannel((XIODevice*)f);
@@ -1582,7 +1591,7 @@ static void test_edge_cases(void)
  * 主测试入口
  * ============================================================================ */
 
-void XFileTest()
+bool XFileTest_runAll(void)
 {
     XPrintf_3("\n=== XFile 完整 API 测试 ===\n");
     g_pass = 0;
@@ -1624,6 +1633,23 @@ void XFileTest()
     } else {
         XPrintf("有 %d 项测试失败，请检查!\n", g_fail);
     }
+    /* [2026-12-08 补·门禁缺口 OLD-RED] 返回真实结果供 --test xfile 的
+       退出码使用（0=全通过）。此前本函数是 void 且只有交互菜单一个调用
+       点 => 断言失败只体现在打印里，自动化门禁看不到。 */
+    return g_fail == 0;
+}
+
+/* 交互菜单动作函数的类型是 XTestMenuActionFunc = void(*)(XVariant*)（见
+   Test/XTestMenu/XTestMenu.h:18），不能直接把返回 bool 的入口挂上去 =>
+   按仓库惯例（如 Test/XDataTest/XDomTest.c 的 xdom_run_all_wrapper）保留
+   本薄壳只做转调，用例清单仍只有 XFileTest_runAll 一份。
+   [2026-12-08 补·门禁缺口 OLD-RED] 旧写法 `void XFileTest()` 是"参数表
+   未指定"，与上面的函数指针类型恰好在 gcc 下兼容；改成 (void) 后编译器
+   才报出这条不匹配 => 本薄壳同时消除该告警。 */
+static void XFileTest_menu_wrapper(XVariant* data)
+{
+    (void)data;
+    (void)XFileTest_runAll();
 }
 
 void XTestMenu_XFileTest(XTestMenu* root)
@@ -1632,6 +1658,6 @@ void XTestMenu_XFileTest(XTestMenu* root)
     XTestMenu_addMenu(root, menu);
     {
         XAction* action = XTestMenu_addAction(menu, "完整API测试");
-        XTestMenu_setActionFunction(action, XFileTest);
+        XTestMenu_setActionFunction(action, XFileTest_menu_wrapper);
     }
 }

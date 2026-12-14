@@ -288,6 +288,23 @@ typedef struct XComboBox
                                             `option->activeSubControls =
                                             d->hoverControl`，qcombobox.cpp:
                                             1248 + newHoverControl :306-316）。 */
+    int m_completerActivatedRow;       /**< 尾部追加（init 显式清零）：补全器
+                                             activatedIndex(QModelIndex) 到达时
+                                             暂存的完成列表行；紧随的 activated
+                                             (QString) 消费它并按源行映射当前项
+                                             （对标 Qt QComboBoxPrivate::
+                                             completerActivated 的
+                                             proxy->mapToSource，qcombobox.cpp:
+                                             207-229）。-1=本次无索引载荷，走
+                                             文本回查回落。借用瞬态，不拥有。 */
+    XString* m_lastCurrentText;        /**< 尾部追加（init 显式清零/拥有）：
+                                             currentTextChanged 最近一次发射的
+                                             文本（对标 Qt
+                                             QComboBoxPrivate::currentText，
+                                             updateCurrentText 等值早退，
+                                             qcombobox.cpp:2920-2927）；
+                                             可编辑态由行编辑 textChanged 直通，
+                                             此字段仍随之更新以维持单一口径。 */
 } XComboBox;
 
 /* ==================== 生命周期 ==================== */
@@ -1268,10 +1285,10 @@ int XComboBox_findData_2(const XComboBox* self, const char* data);
 /**
  * @brief      按 Qt::MatchFlags 查找数据所在项（对标
  *             QComboBox::findData(data, role, flags) 的 flags 维度）。
- * @details    **role 维度本库未提供**：本入口恒按 UserRole 项数据（单参
- *             setItemData/itemData 同源通道）匹配，Qt 的 role 形参在 C
- *             侧被钉为 UserRole（要按其他角色查找时用 itemData_3 逐项
- *             比对）。匹配口径同 XComboBox_findText_3（Qt 6.8 探针 +
+ * @details    role 恒为 UserRole（Qt 缺省），等价于
+ *             `XComboBox_findData_4(self, data, XItemDataRole_UserRole,
+ *             flags)`；保留本入口兼容既有调用面。匹配口径同
+ *             XComboBox_findText_3（Qt 6.8 探针 +
  *             QAbstractItemModel::match 原文：MatchExactly 恒大小写敏感；
  *             Contains/StartsWith/EndsWith 缺省不敏感；正则做未锚定
  *             子串搜索、通配做 NonPath 整串匹配，缺省不敏感；无效模式
@@ -1284,6 +1301,23 @@ int XComboBox_findData_2(const XComboBox* self, const char* data);
 int XComboBox_findData_3(const XComboBox* self, const char* data,
                          unsigned flags);
 /**
+ * @brief      按指定角色 + Qt::MatchFlags 查找数据所在项（对标
+ *             QComboBox::findData(data, role, flags)，qcombobox.cpp:
+ *             1569-1577 `model->match(start, role, data, 1, flags)`）。
+ * @details    逐项走 `itemData_3(index, role)`（模型角色表优先、本地副本
+ *             回落），与 itemData/setItemData 的 role 维度同源；匹配口径
+ *             与 findText_3/findData_3 共用 XComboMatchCtx（正则/通配一次
+ *             编译，无效模式 fail-closed 返回 -1）。role 为负或数据缺失
+ *             的条目跳过，不误命中。
+ * @param      self 目标控件；NULL 返回 -1。
+ * @param      data UTF-8 数据；NULL 或空串返回 -1。
+ * @param      role XItemDataRole 角色编号（Qt::UserRole=256）。
+ * @param      flags XComboBoxMatchFlag 位组合。
+ * @return     首个命中项索引；未命中 -1。
+ */
+int XComboBox_findData_4(const XComboBox* self, const char* data, int role,
+                         unsigned flags);
+/**
  * @brief      设置补全器（对标 QComboBox::setCompleter；借用，不拥有）。
  * @details    对标 Qt 6.8（qcombobox.cpp:1950-1963）转发**内嵌行编辑**：
  *             等价 `lineEdit()->setCompleter(c)`，行编辑的输入控制随之
@@ -1293,8 +1327,11 @@ int XComboBox_findData_3(const XComboBox* self, const char* data,
  *             （对标 QComboBoxPrivate::completerActivated），安装后补全
  *             弹层锚到组合框（Qt 末尾 c->setWidget(this) 同口径）。
  *             - 非可编辑/无行编辑：直接忽略（Qt qWarning 的静默等价）；
- *             - 补全器无模型则接通组合框条目模型（安装时 completer->
- *               setModel(d->model) 承载）；
+ *             - **不改补全器模型**（Qt setCompleter 不做 setModel；只有
+ *               setEditable 创建的默认补全器才以 d->model 构造）；
+ *             - activated(index) 优先映射完成列表行回源模型行，
+ *               activated(text) 作文本回落并按补全器的 caseSensitivity
+ *               匹配（对标 QComboBox::matchFlags / completerActivated）；
  *             - 替换/解除时摘除旧补全器的 activated 联动并清其对本组合
  *               框的关联位（借用卫生；连接不去重，先断后连）；
  *             - 安装非空补全器即置 completerMode（降级承载语义：无

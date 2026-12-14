@@ -311,7 +311,7 @@ static XHandle VXTimerGroupBase_addTimerNs(XHrTimerGroup* group, XTimerData data
     }
 
     XHrTimerNodeData node_data = { 0 };
-    memcpy(&node_data.m_timer_data,&data,sizeof(XTimerData));
+    XMemcpy(&node_data.m_timer_data,&data,sizeof(XTimerData));
     node_data.m_expire_time_ns = expire_time_ns;
     //node_data.m_timer_data.timerId = 0;
     //node_data.m_timer_data.m_timeout = data.m_timeout;

@@ -5,6 +5,7 @@
 #if XSQL_ON
 
 #include "XSqlError.h"
+#include "XMemory.h"
 
 #include <string.h>
 
@@ -25,7 +26,7 @@ XVtable* XSqlError_class_init(void)
 void XSqlError_init(XSqlError* error)
 {
     if (!error) return;
-    memset(((unsigned char*)error) + sizeof(XClass), 0, sizeof(*error) - sizeof(XClass));
+    XMemset(((unsigned char*)error) + sizeof(XClass), 0, sizeof(*error) - sizeof(XClass));
     XClass_init((XClass*)error);
     XClassSetVtable(error, XSqlError);
     error->m_type = XSqlErrorType_NoError;
@@ -86,7 +87,7 @@ XSqlError* XSqlError_create_ex(XMemoryType memory, const XString* driverText,
 {
     XSqlError* error = (XSqlError*)XMemory_malloc(sizeof(XSqlError), memory);
     if (!error) return NULL;
-    memset(error, 0, sizeof(*error));
+    XMemset(error, 0, sizeof(*error));
     XSqlError_init(error);
     XSqlError_setDriverText(error, driverText);
     XSqlError_setDatabaseText(error, databaseText);

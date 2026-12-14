@@ -119,7 +119,7 @@ static bool xssl_getSocketBool(const XAbstractSocket* socket, XDeviceProperty pr
     /* 桶规约(与 XAbstractSocket socketGetBoolProperty 同款): memset+XVariant_init
      * 建 vtable, 收尾 setValue_null 经 XClassDeinit 释放值槽。
      * 旧 memset+XVariant_clear 只清内容不释放——值槽堆块每次调用泄漏。 */
-    memset(&result, 0, sizeof(result));
+    XMemset(&result, 0, sizeof(result));
     XVariant_init(&result, NULL, 0, XVariantType_NULL);
     if (!XDevice_getProperty(socket->m_deviceFd, property, &result)) {
         XVariant_setValue_null(&result);
@@ -136,7 +136,7 @@ static size_t xssl_getSocketSize(const XAbstractSocket* socket, XDeviceProperty 
     size_t value = 0;
     if (!socket || socket->m_deviceFd == XFD_INVALID) return 0;
     /* 桶规约: 同 xssl_getSocketBool。 */
-    memset(&result, 0, sizeof(result));
+    XMemset(&result, 0, sizeof(result));
     XVariant_init(&result, NULL, 0, XVariantType_NULL);
     if (XDevice_getProperty(socket->m_deviceFd, property, &result))
         value = XVariant_toSize_t(&result);
@@ -1179,7 +1179,7 @@ XSslConfiguration* XSslConfiguration_create(void)
 {
     XSslConfiguration* cfg = (XSslConfiguration*)XMalloc_System(sizeof(XSslConfiguration));
     if (!cfg) return NULL;
-    memset(cfg, 0, sizeof(XSslConfiguration));
+    XMemset(cfg, 0, sizeof(XSslConfiguration));
     cfg->protocol = XSSL_SecureProtocols;
     cfg->verifyMode = XSSL_AutoVerifyPeer;
     cfg->peerVerifyDepth = -1;

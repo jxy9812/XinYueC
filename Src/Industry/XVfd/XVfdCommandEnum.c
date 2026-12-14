@@ -5,6 +5,7 @@
  *             取值、地址、缩放、故障表）全在品牌子类。
  */
 #include "XVfdCommandEnum.h"
+#include "XMemory.h"
 #if XVFD_ON
 #if XVFD_COMMANDENUM_ON
 
@@ -73,7 +74,7 @@ XVtable* XVfdCommandEnum_class_init(void)
 void XVfdCommandEnum_init(XVfdCommandEnum* dev)
 {
     if (!dev) return;
-    memset(dev, 0, sizeof(XVfdCommandEnum));
+    XMemset(dev, 0, sizeof(XVfdCommandEnum));
     XVfdDevice_init(&dev->m_base);
     XClassGetVtable(dev) = XVfdCommandEnum_class_init();
 }

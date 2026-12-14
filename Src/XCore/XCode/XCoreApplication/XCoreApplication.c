@@ -127,7 +127,7 @@ void XCoreApplication_init(XCoreApplication* app, int argc, char** argv) {
     if (app == NULL)
         return;
     XMultiPool_global();
-    memset(((XObject*)app)+1,0,sizeof(XCoreApplication)-sizeof(XObject));
+    XMemset(((XObject*)app)+1,0,sizeof(XCoreApplication)-sizeof(XObject));
     XObject_init(app);
     XClassGetVtable(app) = XCoreApplication_class_init();
     XBitArray_init(&app->m_attribute, XCORE_APPLICATION_ATTRIBUTE_COUNT, false);
@@ -138,7 +138,7 @@ void XCoreApplication_init(XCoreApplication* app, int argc, char** argv) {
         size_t n = XStrlen(argv[0]);
         char* keep = (char*)XMalloc_System(n + 1);
         if (keep) {
-            memcpy(keep, argv[0], n + 1);
+            XMemcpy(keep, argv[0], n + 1);
             if (g_argv0Copy) XFree_System(g_argv0Copy);
             g_argv0Copy = keep;
         }
@@ -290,7 +290,7 @@ const XString* XCoreApplication_applicationDirPath(void)
             size_t len = (size_t)(lastSlash - path);
             char* dir = (char*)XMalloc_System(len + 1);
             if (!dir) return NULL;
-            memcpy(dir, path, len);
+            XMemcpy(dir, path, len);
             dir[len] = '\0';
             XString* result = XString_create_utf8(dir);
             XFree_System(dir);

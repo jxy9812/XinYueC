@@ -128,8 +128,10 @@ XActionGroup* XActionGroup_create_ex(XMemoryType memory, XObject* parent);
 
 /**
  * @brief      添加动作到组（对标 QActionGroup::addAction(QAction*)）。
- * @details    仅借用不取得所有权；重复添加忽略（但仍按 Qt 重新套用组的
- *             enabled/visible 状态）；加入时连接动作的
+ * @details    仅借用不取得所有权；重复添加不新增成员，但仍按 Qt 重新
+ *             套用组的 enabled/visible，且若动作已选中则无条件刷新
+ *             checkedAction 缓存（`if (a->isChecked()) d->current = a;`
+ *             在 contains 门之外，qactiongroup.cpp:138-139）；加入时连接动作的
  *             triggered/hovered/destroyed 信号到转发桥，写入动作的组回指
  *             （XAction_bindGroup），并把组的 enabled/visible 状态套用到
  *             该动作（对标 qactiongroup.cpp:126-138 的成员状态同步——

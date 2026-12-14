@@ -68,7 +68,7 @@ static const XFlowMeterField s_flowMeterAllKeys[] = {
  */
 static void flowCodecMakeSnapshot(XFlowMeterSnapshot* out, const XFlowMeter* meter)
 {
-    memset(out, 0, sizeof(*out));
+    XMemset(out, 0, sizeof(*out));
     if (!meter) return;
     /* 各量恒带出（无效时为 0），质量位由设备判定——解码方按需展示。 */
     (void)XFlowMeter_value(meter, XFlowMeterQuantity_InstantFlow, &out->m_instantFlow);
@@ -261,7 +261,7 @@ bool XFlowMeterCodec_stateFromBson(XFlowMeterSnapshot* out,
 {
     XBsonDocument* doc;
     if (!out) return false;
-    memset(out, 0, sizeof(*out));
+    XMemset(out, 0, sizeof(*out));
     if (!data || size == 0) return false;
     doc = XBsonDocument_create();
     if (!doc) return false;
@@ -279,7 +279,7 @@ bool XFlowMeterCodec_stateFromJson(XFlowMeterSnapshot* out,
 {
     XBsonDocument* doc;
     if (!out) return false;
-    memset(out, 0, sizeof(*out));
+    XMemset(out, 0, sizeof(*out));
     if (!data || size == 0) return false;
     doc = flowCodecJsonToDoc(data, size);
     if (!doc) return false;

@@ -38,7 +38,7 @@ static bool xhttp_test_bytes_equal(const XByteArray* value, const char* expected
 {
     size_t size = expected ? strlen(expected) : 0;
     return value && XContainer_size_base((const XContainer*)value) == size &&
-           (size == 0 || memcmp(XByteArray_constData((XByteArray*)value), expected, size) == 0);
+           (size == 0 || XMemcmp(XByteArray_constData((XByteArray*)value), expected, size) == 0);
 }
 
 static bool xhttp_test_bytes_contains(const XByteArray* value, const char* expected)
@@ -49,7 +49,7 @@ static bool xhttp_test_bytes_contains(const XByteArray* value, const char* expec
     if (!data || expectedSize > valueSize)
         return expectedSize == 0;
     for (size_t i = 0; i + expectedSize <= valueSize; ++i) {
-        if (expectedSize == 0 || memcmp(data + i, expected, expectedSize) == 0)
+        if (expectedSize == 0 || XMemcmp(data + i, expected, expectedSize) == 0)
             return true;
     }
     return false;
@@ -78,13 +78,13 @@ static bool xhttp_test_ntlm_authorization(const XByteArray* header, unsigned int
     const uint8_t* data;
     size_t size;
     bool result = false;
-    if (!raw || rawSize <= 5 || memcmp(raw, "NTLM ", 5) != 0)
+    if (!raw || rawSize <= 5 || XMemcmp(raw, "NTLM ", 5) != 0)
         return false;
     encoded = XByteArray_create_with_data((const char*)raw + 5, rawSize - 5);
     message = encoded ? XByteArray_fromBase64(encoded) : NULL;
     data = message ? XByteArray_constData(message) : NULL;
     size = message ? XContainer_size_base((const XContainer*)message) : 0;
-    if (data && size >= 12 && memcmp(data, "NTLMSSP", 8) == 0 &&
+    if (data && size >= 12 && XMemcmp(data, "NTLMSSP", 8) == 0 &&
         xhttp_test_read_le32(data + 8) == expectedType) {
         if (expectedType == 1)
             result = size == 32 && (xhttp_test_read_le32(data + 12) & UINT32_C(0x00000001));
@@ -123,19 +123,19 @@ static bool xhttp_test_ntlm_v2_proof_valid(const XByteArray* header)
     uint16_t ntLength;
     uint32_t ntOffset;
     bool result = false;
-    if (!raw || rawSize <= 5 || memcmp(raw, "NTLM ", 5) != 0)
+    if (!raw || rawSize <= 5 || XMemcmp(raw, "NTLM ", 5) != 0)
         goto done;
     encoded = XByteArray_create_with_data((const char*)raw + 5, rawSize - 5);
     message = encoded ? XByteArray_fromBase64(encoded) : NULL;
     data = message ? XByteArray_constData(message) : NULL;
     size = message ? XContainer_size_base((const XContainer*)message) : 0;
-    if (!data || size < 64 || memcmp(data, "NTLMSSP", 8) != 0 ||
+    if (!data || size < 64 || XMemcmp(data, "NTLMSSP", 8) != 0 ||
         xhttp_test_read_le32(data + 8) != 3)
         goto done;
     ntLength = xhttp_test_read_le16(data + 20);
     ntOffset = xhttp_test_read_le32(data + 24);
     if (ntLength < 56 || ntOffset > size || ntLength > size - ntOffset ||
-        memcmp(data + ntOffset + 16, "\x01\x01\0\0\0\0\0\0", 8) != 0)
+        XMemcmp(data + ntOffset + 16, "\x01\x01\0\0\0\0\0\0", 8) != 0)
         goto done;
     ntHash = XCryptographicHash_hash((const char*)passwordUtf16, sizeof(passwordUtf16),
                                      XCryptographicHash_Md4);
@@ -151,7 +151,7 @@ static bool xhttp_test_ntlm_v2_proof_valid(const XByteArray* header)
         XContainer_size_base((const XContainer*)v2Hash), (const char*)XByteArray_constData(proofInput),
         XContainer_size_base((const XContainer*)proofInput), XCryptographicHash_Md5);
     result = expectedProof && XContainer_size_base((const XContainer*)expectedProof) == 16 &&
-        memcmp(data + ntOffset, XByteArray_constData(expectedProof), 16) == 0;
+        XMemcmp(data + ntOffset, XByteArray_constData(expectedProof), 16) == 0;
 done:
     if (expectedProof) XClassDelete((XClass*)expectedProof);
     if (proofInput) XClassDelete((XClass*)proofInput);
@@ -436,7 +436,7 @@ static void xhttp_test_request(void)
     XClassDelete((XClass*)wire);
     assert(XHttpRequest_setCustomMethod(request, "MKCOL"));
     wire = XHttpRequest_toHttp1(request, false);
-    assert(wire && memcmp(XByteArray_constData(wire), "MKCOL ", 6) == 0);
+    assert(wire && XMemcmp(XByteArray_constData(wire), "MKCOL ", 6) == 0);
     XClassDelete((XClass*)wire);
     XClassDelete((XClass*)request);
 }
@@ -1558,7 +1558,7 @@ static void xhttp_test_server_values(void)
         xhttp_test_route_handler, &routeCount);
     assert(rule && XHttpServerRouter_size(router) == 1);
     assert(XHttpServerRouterRule_matches(rule, request));
-    memset(&responder, 0, sizeof(responder));
+    XMemset(&responder, 0, sizeof(responder));
     assert(XHttpServerRouter_handleRequest(router, request, &responder));
     assert(routeCount == 1);
     request->m_method = XHttpServerRequest_Post;
@@ -2002,7 +2002,7 @@ static void xhttp_test_manager_ntlm_authentication(XVariant* data)
     XHttpRequest* request;
     XHttpReply* reply;
     (void)data;
-    memset(&state, 0, sizeof(state));
+    XMemset(&state, 0, sizeof(state));
     server = XHttpServer_create();
     manager = XNetworkAccessManager_create();
     request = XHttpRequest_create();

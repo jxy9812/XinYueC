@@ -266,9 +266,9 @@ void XNetworkDatagram_swap(XNetworkDatagram* a, XNetworkDatagram* b)
     if (!a || !b) return;
     
     XNetworkDatagram temp;
-    memcpy(&temp, a, sizeof(XNetworkDatagram));
-    memcpy(a, b, sizeof(XNetworkDatagram));
-    memcpy(b, &temp, sizeof(XNetworkDatagram));
+    XMemcpy(&temp, a, sizeof(XNetworkDatagram));
+    XMemcpy(a, b, sizeof(XNetworkDatagram));
+    XMemcpy(b, &temp, sizeof(XNetworkDatagram));
 }
 
 /* ============================================================================

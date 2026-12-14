@@ -40,7 +40,7 @@ XMqttSubscriptionProperties* XMqttSubscriptionProperties_create_copy(const XMqtt
 void XMqttSubscriptionProperties_init(XMqttSubscriptionProperties* prop)
 {
     if (!prop) return;
-    memset(prop, 0, sizeof(XMqttSubscriptionProperties));
+    XMemset(prop, 0, sizeof(XMqttSubscriptionProperties));
     XClass_init((XClass*)prop);
     XClassGetVtable(prop) = XMqttSubscriptionProperties_class_init();
 }
@@ -122,7 +122,7 @@ XMqttUnsubscriptionProperties* XMqttUnsubscriptionProperties_create_copy(const X
 void XMqttUnsubscriptionProperties_init(XMqttUnsubscriptionProperties* prop)
 {
     if (!prop) return;
-    memset(prop, 0, sizeof(XMqttUnsubscriptionProperties));
+    XMemset(prop, 0, sizeof(XMqttUnsubscriptionProperties));
     XClass_init((XClass*)prop);
     XClassGetVtable(prop) = XMqttUnsubscriptionProperties_class_init();
 }

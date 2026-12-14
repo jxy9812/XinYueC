@@ -199,7 +199,7 @@ XVtable* HsfServerStore_class_init(void)
 void HsfServerStore_init(HsfServerStore* st)
 {
     if (!st) return;
-    memset(st, 0, sizeof(*st));
+    XMemset(st, 0, sizeof(*st));
     XObject_init(st);
     XClassSetVtable(st, HsfServerStore);
     st->m_enabled = false;
@@ -232,6 +232,17 @@ void HsfServerStore_clear(HsfServerStore* st)
     if (st->m_connName) {
         XClassDelete((XClass*)st->m_connName);
         st->m_connName = NULL;
+    }
+    /* [自有成员与头文档对齐] 头文件声明 m_path 为「拥有」
+     * (HsfServerStore.h:54) ⇒ clear 须显式释放并置 NULL，不能只靠
+     * 下方 XClassDeinit 的父类链顺带处理。释放模式与 configure
+     * 重建 m_path 时的旧路径释放同款：m_path 由 XMemory_malloc 加
+     * XString_init 构造，非堆标记对象 ⇒ 用 Deinit 加 XFree_System
+     * (不能用 XClassDelete：非堆标记时它只析构不释放内存块)。 */
+    if (st->m_path) {
+        XClassDeinit(st->m_path);
+        XFree_System(st->m_path);
+        st->m_path = NULL;
     }
     XClassDeinit(st);
 }

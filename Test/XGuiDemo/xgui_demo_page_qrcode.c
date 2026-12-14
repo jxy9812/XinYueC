@@ -743,7 +743,7 @@ XWidget* demo_page_qrcode_build(XWidget* parent,
                                 DemoPageStatusFn status, void* user)
 {
     /* demo 单实例：重复 build 前清空登记表（旧页面随旧父链析构）。 */
-    memset(&s_qr, 0, sizeof(s_qr));
+    XMemset(&s_qr, 0, sizeof(s_qr));
     s_qr.m_status = status;
     s_qr.m_user = user;
     if (!parent) return (XWidget*)0;

@@ -1,4 +1,5 @@
 ﻿#include "XPrintf.h"
+#include "XMemory.h"
 #include <stdio.h>
 #include <stdint.h>
 #include <stdbool.h>
@@ -74,10 +75,10 @@ static void test_pdu(void)
         "PDU 功能码读取");
     CHECK(pdu && XModbusPdu_encodeData(pdu, fields, 2), "PDU 大端编码");
     CHECK(pdu && XModbusPdu_dataSize(pdu) == 6 &&
-        memcmp(XContainerDataAddr(pdu->m_data), expected, sizeof(expected)) == 0,
+        XMemcmp(XContainerDataAddr(pdu->m_data), expected, sizeof(expected)) == 0,
         "PDU 编码结果字节序");
     CHECK(pdu && XModbusPdu_decodeData(pdu, decodeFields, 2) &&
-        memcmp(decodedBytes, bytes, sizeof(bytes)) == 0 &&
+        XMemcmp(decodedBytes, bytes, sizeof(bytes)) == 0 &&
         decodedWords[0] == words[0] && decodedWords[1] == words[1],
         "PDU 大端解码");
     CHECK(pdu && !XModbusPdu_decodeData(pdu, &tooMuch, 1),
@@ -861,7 +862,7 @@ static void test_server_fc16_fc3(void)
         request = coverage_request(16, wreq, 6);
         if (request) {
             uint8_t be[30];
-            memset(be, 0xEE, sizeof(be));
+            XMemset(be, 0xEE, sizeof(be));
             XVector_push_back_2((XVector *)((XModbusPdu *)request)->m_data, be, 15);
         }
         response = request ? XModbusServer_processRequest_base(server, request) : NULL;

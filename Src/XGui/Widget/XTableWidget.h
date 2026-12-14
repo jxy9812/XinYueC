@@ -721,6 +721,17 @@ typedef struct XTableWidget
     uint8_t m_selSyncDepth;        /**< 同步重入深度；>0 时桥槽只登记不发射
                                     *   （命令事务内多次模型写收敛为一次收尾）。 */
     uint8_t m_selSnapshotUnused;   /**< 保留位；调用方不得依赖。 */
+    /* ---- [table-hheader 条目对象化 / 点击时序 2026-12-11] 尾部追加 ----
+     * 水平表头从「文本槽」升级为条目对象（与垂直侧同构）；点击族改在
+     * 释放时发射，按压格单独快照，双击尾随释放在本处记账。 */
+    XTableWidgetItem** m_hHeaderItems; /**< 水平表头条目（对象拥有；下标=列号；
+                                        *   元素可为 NULL；NULL = 回落 1 基列号）。 */
+    int m_hHeaderItemCapacity;    /**< 水平表头条目数组容量。 */
+    int m_pressedRow;             /**< 左键按压格行快照（-1=无）；释放同格才发 clicked。 */
+    int m_pressedColumn;          /**< 左键按压格列快照（-1=无）。 */
+    uint32_t m_releaseFromDoubleClick : 1; /**< 双击尾随释放抑制 clicked（Qt
+                                            *   QAbstractItemViewPrivate::releaseFromDoubleClick）。 */
+    uint32_t m_tableWidgetFlagsUnused2 : 31; /**< 保留位；调用方不得依赖。 */
 } XTableWidget;
 
 /** @brief 初始化并返回本类虚函数表。 @return 单例虚函数表指针；调用方不得释放。 */
@@ -1067,17 +1078,24 @@ void XTableWidget_setVerticalHeaderLabels(XTableWidget* self,
                                           int count);
 
 /**
- * @brief 读取水平表头文本（对齐 `QTableWidget::horizontalHeaderItem` 的文本承载形态）。
+ * @brief 读取水平表头条目（对齐 `QTableWidget::horizontalHeaderItem`，
+ *        qtablewidget.cpp:2085-2089 → QTableModel::horizontalHeaderItem :325-328）。
  *
  * @param self   目标表格控件；可为 NULL。
  * @param column 列号。
- * @return 新建 XString，由调用方以 `XClassDelete` 释放。未显式设置时返回
- *         **`column + 1` 的 1 基列号文本**（对齐 Qt `QTableModel::headerData`：
- *         无 header item 时 DisplayRole 返回 `section + 1`）；column 越界或
- *         self 为 NULL 返回空串对象。
+ * @return 条目借用指针（归表格所有，禁止释放；随列结构变化/take/clear 失效）；
+ *         **该列未设条目、column 越界或 self 为 NULL 返回 NULL**——对齐 Qt
+ *         `horizontalHeaderItems.value(column)` 无值即 nullptr，**没有**
+ *         「回落 1 基列号文本」分支；`column + 1` 缺省文本只存在于
+ *         DisplayRole 读取面（QTableModel::headerData，qtablewidget.cpp:701-719；
+ *         本库落点 = 绘制层与模型镜像，以及下方文本便捷入口）。
+ *
+ * @note [table-hheader 条目对象化 2026-12-11] 旧口径返回 XString*
+ *       （文本承载 + section+1 回落）已改名为
+ *       `XTableWidget_horizontalHeaderItemText`，不占 Qt 同名。
  */
-XString* XTableWidget_horizontalHeaderItem(const XTableWidget* self,
-                                           int column);
+XTableWidgetItem* XTableWidget_horizontalHeaderItem(const XTableWidget* self,
+                                                    int column);
 
 /**
  * @brief 读取垂直表头条目（对齐 `QTableWidget::verticalHeaderItem`，
@@ -1101,17 +1119,35 @@ XTableWidgetItem* XTableWidget_verticalHeaderItem(const XTableWidget* self,
                                                  int row);
 
 /**
- * @brief 设置单个水平表头标签（对齐 `QTableWidget::setHorizontalHeaderItem`）。
+ * @brief 读取水平表头文本便捷入口（旧 `XTableWidget_horizontalHeaderItem`
+ *        文本承载口径，2026-12-11 改名保留，不占 Qt 同名）。
+ *
+ * @param self   目标表格控件；可为 NULL。
+ * @param column 列号。
+ * @return 新建 XString，由调用方以 `XClassDelete` 释放。有条目对象 ⇒ 取
+ *         其 DisplayRole 文本；无条目但有旧文本槽 ⇒ 该文本；两者皆无 ⇒
+ *         `column + 1` 的 1 基列号文本（Qt headerData 缺省）。越界/self
+ *         为 NULL 返回空串对象。
+ */
+XString* XTableWidget_horizontalHeaderItemText(const XTableWidget* self,
+                                               int column);
+
+/**
+ * @brief 设置水平表头条目（对齐 `QTableWidget::setHorizontalHeaderItem`，
+ *        qtablewidget.cpp:2096-2105 → QTableModel::setHorizontalHeaderItem :255-275）。
  *
  * @param self   目标表格控件；传入 NULL 时函数不执行任何操作。
- * @param column 列号；负值忽略。
- * @param text   标签文本；NULL 等价清空该列标签。借用，不转移所有权。
+ * @param column 列号；负值忽略；超出当前列数时先扩列到 column+1（Qt 文档
+ *               「If necessary, the column count is increased to fit the item」）。
+ * @param item   条目对象；**所有权转移给表格**（m_view 回写本表）。传 NULL
+ *               等价 `delete takeHorizontalHeaderItem(column)`。
  * @return 无。
- * @note  对齐 Qt：不创建 header item 以外的副作用，也不改变列数；越界列号
- *        直接忽略（qt 实现同样忽略越界 section）。
+ * @note 语义（Qt 逐条对齐）：同条目早退；旧条目解绑并删除；落槽后内建模型
+ *       DisplayRole 面镜像条目文本并经 setHeaderData 发 headerDataChanged。
+ *       与既有格条目同款保护：条目已属其它表格时整体忽略。
  */
 void XTableWidget_setHorizontalHeaderItem(XTableWidget* self, int column,
-                                          const XString* text);
+                                          XTableWidgetItem* item);
 
 /**
  * @brief 设置垂直表头条目（对齐 `QTableWidget::setVerticalHeaderItem`，
@@ -1142,14 +1178,42 @@ void XTableWidget_setVerticalHeaderItem(XTableWidget* self, int row,
                                         XTableWidgetItem* item);
 
 /**
- * @brief 取出水平表头文本（对齐 `QTableWidget::takeHorizontalHeaderItem`）。
+ * @brief 取出水平表头条目（对齐 `QTableWidget::takeHorizontalHeaderItem`，
+ *        qtablewidget.cpp:2111-2118 → QTableModel::takeHorizontalHeaderItem :299-310）。
  *
  * @param self   目标表格控件；传入 NULL 时返回 NULL。
  * @param column 列号。
- * @return 被取出的文本对象，**所有权移交调用方**（须以 `XClassDelete`
- *         释放）；越界或该列未设置文本返回 NULL。
+ * @return 被取出的条目，**所有权移交调用方**（须以 `XClassDelete` 释放；
+ *         m_view 置 NULL）；越界或该列无条目返回 NULL。**全程不发信号**：
+ *         Qt take 只清槽解绑、无 emit；本库模型 face 复位经 blockSignals
+ *         包住 setHeaderData，退出恢复进入前阻塞态。
  */
-XString* XTableWidget_takeHorizontalHeaderItem(XTableWidget* self, int column);
+XTableWidgetItem* XTableWidget_takeHorizontalHeaderItem(XTableWidget* self,
+                                                        int column);
+
+/**
+ * @brief 取出水平表头旧文本槽（旧 `XTableWidget_takeHorizontalHeaderItem`
+ *        文本承载口径，2026-12-11 改名保留，不占 Qt 同名）。
+ *
+ * @param self   目标表格控件；传入 NULL 时返回 NULL。
+ * @param column 列号。
+ * @return 被取出的文本对象，**所有权移交调用方**；越界或该列无文本返回 NULL。
+ */
+XString* XTableWidget_takeHorizontalHeaderItemText(XTableWidget* self,
+                                                   int column);
+
+/**
+ * @brief 设置单个水平表头旧文本槽（旧 `XTableWidget_setHorizontalHeaderItem`
+ *        文本承载口径，2026-12-11 改名保留，不占 Qt 同名）。
+ *
+ * @param self   目标表格控件；传入 NULL 时函数不执行任何操作。
+ * @param column 列号；负值或越界忽略。
+ * @param text   标签文本；NULL 等价清空该列文本。借用，不转移所有权。
+ * @note 仅写旧文本槽 + 模型镜像；有条目对象时条目 DisplayRole 优先（绘制
+ *       与文本读取面同口径）。不改变列数。
+ */
+void XTableWidget_setHorizontalHeaderItemText(XTableWidget* self, int column,
+                                              const XString* text);
 
 /**
  * @brief 取出垂直表头条目（对齐 `QTableWidget::takeVerticalHeaderItem`，
@@ -1159,11 +1223,14 @@ XString* XTableWidget_takeHorizontalHeaderItem(XTableWidget* self, int column);
  * @param row  行号。
  * @return 被取出的条目，**所有权移交调用方**（须以 `XClassDelete`
  *         释放；条目 m_view 置 NULL，Qt 同构）；越界或该行无条目返回
- *         NULL。取条目后发射 headerDataChanged(Vertical,row,row)——
- *         模型镜像复位（本库「条目+模型」双存储的登记差异：Qt 的
- *         QTableModel::takeVerticalHeaderItem 不发信号，Qt headerData
- *         直读条目无需信号即回落 section+1；本库模型 face 复位走
- *         setHeaderData 落库即发射，登记不改）。
+ *         NULL。**全程不发任何信号**〔2026-12-10 按 Qt 收口，取代旧
+ *         「取条目后发射 headerDataChanged 的登记差异」文案〕：Qt 的
+ *         QTableModel::takeVerticalHeaderItem（qtablewidget.cpp:312-323）
+ *         与 QTableWidget::takeVerticalHeaderItem（:2072-2078）只清槽解绑、
+ *         无 emit；headerData 直读条目，条目移走后无需信号即回落 section+1。
+ *         本库模型 face 复位经 XObject_blockSignals 包住 setHeaderData，退出
+ *         恢复进入前阻塞态（XTableWidget.c:3484-3516）；锁
+ *         XTableWidget.takeVerticalHeaderItemEmitsNothing。
  */
 XTableWidgetItem* XTableWidget_takeVerticalHeaderItem(XTableWidget* self,
                                                      int row);

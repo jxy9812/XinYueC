@@ -362,15 +362,28 @@ void XGraphicsEffect_update(XGraphicsEffect* self);
 void XGraphicsEffect_updateBoundingRect(XGraphicsEffect* self);
 
 /**
- * @brief      浮点近等值判定（对标 Qt 6.8 qFuzzyCompare(float, float)）。
- * @details    Qt 原文（corelib/global/qnumeric.h:393-396）：
- *             `return (qAbs(p1 - p2) * 100000.f <= min(qAbs(p1), qAbs(p2)));`
+ * @brief      浮点近等值判定（对标 Qt 6.8 qFuzzyCompare(double, double)）。
+ * @details    Qt 原文（corelib/global/qnumeric.h:388-391）：
+ *             `return (qAbs(p1 - p2) * 1000000000000.
+ *                         <= min(qAbs(p1), qAbs(p2)));`
+ *             判据取 double 重载（因子 1e12）：Qt 三个效果 setter
+ *             （qgraphicseffect.cpp:763/:954/:1091）的实参都是
+ *             qreal=double（qtypes.h:205），走的是 double 重载。X 形参
+ *             保持 float（属性存储是 float，与 Qt qreal 的窄化属形状
+ *             差异，计一致），比较在 double 域做，对同一 float 输入与
+ *             Qt 判定逐例一致：任意两个不同 float 的相对差
+ *             ≥ 2^-24 ≈ 5.96e-8 ≫ 1e-12，判不等（1 ulp 也发信号）；
+ *             相等 float 判等。
  *             置零保护同 Qt：任一方为 0（或异号近零）时相对容差无意义，
  *             只认精确相等。
  *             【P0-60/61/62 2026-11-11】三个内置效果的属性 setter 一律用它
  *             做"值未变"早退（Qt qgraphicseffect.cpp:763 / :954 / :1091 用的
- *             都是 qFuzzyCompare），避免 5.0 与 5.000001f 这类近等值多发一次
- *             changed 信号、白跑一次包围盒重算与重绘。
+ *             都是 qFuzzyCompare），避免近等值多发一次 changed 信号、
+ *             白跑一次包围盒重算与重绘。
+ *             【2026-12-10 订正】因子由 float 重载的 1e5（qnumeric.h:
+ *             393-396）改为 double 重载的 1e12——旧口径会把 1 ulp 变化
+ *             （如 2.0 与 nextafterf(2,3)，相对差 1.19e-7）误判等值而
+ *             早退不发信号，Qt 会发。
  * @param      a 第一个浮点值。
  * @param      b 第二个浮点值。
  * @return     true 表示按 Qt 口径视为相等。

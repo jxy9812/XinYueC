@@ -19,7 +19,7 @@ XCell* XCell_create(void)
 {
     XCell* self = (XCell*)XMalloc_System(sizeof(XCell));
     if (!self) return NULL;
-    memset(self, 0, sizeof(XCell));
+    XMemset(self, 0, sizeof(XCell));
     self->m_cellType = XCell_CustomType;
     self->m_styleNumber = -1;
     return self;

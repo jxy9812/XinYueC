@@ -160,7 +160,7 @@ static bool xmscLoadConfiguration(XFd fd, uint8_t index, uint8_t* value,
 void XDeviceUsbMsc_init(XDeviceUsbMscDevice* device)
 {
     if (!device) return;
-    memset(device, 0, sizeof(*device));
+    XMemset(device, 0, sizeof(*device));
     device->m_hostFd = XFD_INVALID;
     device->m_tag = 1u;
 }
@@ -227,7 +227,7 @@ bool XDeviceUsbMsc_resetRecovery(XDeviceUsbMscDevice* device, int32_t timeoutMs)
 {
     XDeviceUsbControlRequest request;
     if (!device || !device->m_interfaceClaimed) return false;
-    memset(&request, 0, sizeof(request));
+    XMemset(&request, 0, sizeof(request));
     request.m_requestType = 0x21u;
     request.m_request = 0xffu;
     request.m_index = device->m_interfaceNumber;
@@ -261,14 +261,14 @@ XDeviceUsbTransferResult XDeviceUsbMsc_execute(
         return XDeviceUsbTransferResult_InvalidArgument;
     tag = device->m_tag++;
     if (device->m_tag == 0) device->m_tag = 1u;
-    memset(cbw, 0, sizeof(cbw));
+    XMemset(cbw, 0, sizeof(cbw));
     xmscStoreLe32(cbw, XUSB_MSC_CBW_SIGNATURE);
     xmscStoreLe32(cbw + 4, tag);
     xmscStoreLe32(cbw + 8, dataLength > UINT32_MAX ? UINT32_MAX : (uint32_t)dataLength);
     cbw[12] = dataLength != 0 && dataIn ? 0x80u : 0;
     cbw[13] = device->m_lun;
     cbw[14] = cdbLength;
-    memcpy(cbw + 15, cdb, cdbLength);
+    XMemcpy(cbw + 15, cdb, cdbLength);
 
     /* 阶段 1：CBW → Bulk-OUT */
     if (!xmscTransfer(device->m_hostFd, device->m_bulkOut, cbw, sizeof(cbw),
@@ -382,7 +382,7 @@ XDeviceUsbTransferResult XDeviceUsbMsc_readCapacity(
     size = xmscBe32(data10 + 4);
     if (size == 0) return XDeviceUsbTransferResult_IoError;
     if (last10 == UINT32_MAX) {
-        memset(data16, 0, sizeof(data16));
+        XMemset(data16, 0, sizeof(data16));
         xmscStoreBe32(cdb16 + 10, sizeof(data16));
         result = XDeviceUsbMsc_execute(device, cdb16, sizeof(cdb16), data16,
                                        sizeof(data16), true, &transferred, &status,
@@ -407,7 +407,7 @@ static void xmscBuildRwCdb(uint8_t* cdb, bool write, uint64_t firstBlock,
                            uint32_t blockCount, bool use16)
 {
     size_t i;
-    memset(cdb, 0, use16 ? 16 : 10);
+    XMemset(cdb, 0, use16 ? 16 : 10);
     if (use16) {
         cdb[0] = write ? 0x8au : 0x88u;
         for (i = 0; i < 8; ++i) cdb[9 - i] = (uint8_t)(firstBlock >> (i * 8));
@@ -493,14 +493,14 @@ XDeviceUsbTransferResult XDeviceUsbMsc_requestSense(
     XDeviceUsbTransferResult result;
     if (!device || !device->m_interfaceClaimed || !senseData)
         return XDeviceUsbTransferResult_InvalidArgument;
-    memset(buffer, 0, sizeof(buffer));
+    XMemset(buffer, 0, sizeof(buffer));
     result = XDeviceUsbMsc_execute(device, cdb, sizeof(cdb), buffer,
                                    sizeof(buffer), true, &transferred, &status,
                                    timeoutMs);
     if (result != XDeviceUsbTransferResult_Ok) return result;
     if (status != XDeviceUsbMscCommandStatus_Passed || transferred < 18)
         return XDeviceUsbTransferResult_IoError;
-    memcpy(senseData, buffer, 18);
+    XMemcpy(senseData, buffer, 18);
     if (senseKey) *senseKey = buffer[2] & 0x0Fu;
     if (asc) *asc = buffer[12];
     if (ascq) *ascq = buffer[13];

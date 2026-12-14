@@ -56,6 +56,21 @@ XCLASS_DEFINE_ENUM(XHeaderView, PaintSection) =
  *         派生类可覆写以接入模型内容/装饰/排序指示器）。
  *  @note  公开入口为 XHeaderView_sectionSizeFromContents_base。 */
 XCLASS_DEFINE_ENUM(XHeaderView, SectionSizeFromContents),
+/** @brief 设置模型的虚槽（对标 QAbstractItemView::setModel 虚函数
+ *         qabstractitemview.h:97 / QHeaderView::setModel override
+ *         qheaderview.h:51）。**尾部追加**（第六波 HEADER lane）：旧版
+ *         XHeaderView_setModel 是普通 C 函数，派生表头无法经框架分派覆写；
+ *         现按 _base 契约登记槽位——公开入口 XHeaderView_setModel 为
+ *         XHeaderView_setModel_base 的薄封装，默认实现落在
+ *         VXHeaderView_setModel，派生类 XVTABLE_OVERLOAD_DEFAULT 本槽即可。 */
+XCLASS_DEFINE_ENUM(XHeaderView, SetModel),
+/** @brief 布局拍的虚槽（对标 QAbstractItemView::doItemsLayout 虚函数
+ *         qabstractitemview.h:207 / QHeaderView::doItemsLayout override
+ *         qheaderview.h:134；实现 qheaderview.cpp:1665-1669 =
+ *         initializeSections + 基类布局）。**尾部追加**：公开入口
+ *         XHeaderView_doItemsLayout 为 XHeaderView_doItemsLayout_base 的
+ *         薄封装，默认实现 VXHeaderView_doItemsLayout 复用原函数体。 */
+XCLASS_DEFINE_ENUM(XHeaderView, DoItemsLayout),
 XCLASS_DEFINE_END(XHeaderView)
 
 /** @brief 表头视图对象；m_base 必须是第一个成员（嵌 XWidget）。 */
@@ -307,25 +322,32 @@ void XHeaderView_resetDefaultSectionSize(XHeaderView* self);
 /** @brief 查询区间起始位置（对标 sectionPosition）。
  * @param self 目标表头。
  * @param section 区间号。
- * @return 起始坐标（像素）；越界或该区间**隐藏**返回 -1（对齐 Qt：
- *         qheaderview.cpp:625-643「or -1 if the section is hidden」，
- *         隐藏段在可见几何中占 0 且不参与累加）。
+ * @return 起始坐标（像素）；段号无效/越界返回 -1。**隐藏段返回累加
+ *         起始位**（2026-12-10 订正，对齐 Qt 6.8 实现：qheaderview.cpp
+ *         :625-635 仅 visualIndex==-1 才返回 -1，隐藏段经
+ *         headerSectionPosition :3915-3923 取逐段累加的起始位——隐藏段
+ *         size=0 计入累加基；其文档注释 :616-617「or -1 if the section
+ *         is hidden」与实现不符，按实现口径。Qt 自家用例
+ *         task248050_hideRow 实证 hideSection(1) 后
+ *         sectionPosition(2)==17）。
  */
 int XHeaderView_sectionPosition(const XHeaderView* self, int section);
 /**
  * @brief 查询区间在视口中的像素位置（对标 QHeaderView::sectionViewportPosition）。
  *
  *        @note [K-64 2026-11-15 接线] 对齐 Qt 6.8
- *        sectionViewportPosition（qheaderview.cpp:645-656）：
+ *        sectionViewportPosition（qheaderview.cpp:645-657）：
  *        `sectionPosition(logicalIndex) − offset()`；offset 现在经
  *        setOffset / setOffsetToSectionPosition / setOffsetToLastSection
  *        参与位置计算（旧口径「offset 仅存储、恒等返回」已作废）。
- *        越界（logicalIndex >= count）返回 -1；隐藏段 sectionPosition
- *        返回 -1 时原样回传（同 Qt「the section was hidden」分支）。
+ *        越界（logicalIndex >= count）返回 -1；sectionPosition 为负
+ *        （无效段号 -1）时原样回传（Qt :651-652 分支；隐藏段
+ *        2026-12-10 起返回累加起始位，不再落该分支）。
  *
  * @param self 目标表头。
  * @param section 区间号。
- * @return 起始坐标（像素）；越界或隐藏返回 -1。
+ * @return 起始坐标（像素）；越界/无效段号返回 -1（隐藏段返回累加
+ *         起始位 − offset）。
  */
 int XHeaderView_sectionViewportPosition(const XHeaderView* self, int section);
 /** @brief 末尾拉伸开关。
@@ -534,8 +556,13 @@ void XHeaderView_resizeSections(XHeaderView* self, int mode);
  * @brief 设置单段区间调整模式（对标 setSectionResizeMode(int,int) 单段
  *        重载；C 无重载，以 At 后缀区分）。
  *
- *        @note 仅存状态：单段模式暂不驱动重排（与全局模式的简化说明
- *        一致）；-1 哨兵表示清除覆写、恢复跟随全局模式。Qt 中
+ *        @note 对齐 Qt 尾部的 doDelayedResizeSections
+ *        （qheaderview.cpp:1210-1218）：mode 改成 ResizeToContents 时
+ *        **立即按内容重测该段（及其它已处于 RTC 的段）并写回段宽**，
+ *        尺寸真变经 resizeSection 发 sectionResized/geometriesChanged
+ *        （2026-12-10 HV6 起；旧口径「仅存状态、不驱动重排」已作废）。
+ *        其余模式只存状态 + 末段池随动（stretchLastSection 引擎）。
+ *        -1 哨兵表示清除覆写、恢复跟随全局模式。Qt 中
  *        stretchLastSection 为真时末段模式被布局忽略，本实现照常存储。
  *
  * @param self 目标表头。
@@ -596,11 +623,13 @@ bool XHeaderView_isFirstSectionMovable(const XHeaderView* self);
  *        不恢复缺省尺寸、不取消隐藏、不复位单段调整模式、不清排序指示器、
  *        不复位视觉序（moveSection 后的映射保持）。本实现与之一致。
  *
- *        @note 无模型时保持现段数：本库允许表头脱离模型独立存在（纯几何
- *        表头，XHeaderView_setCount 造段）；Qt 的表头必依附模型（无模型时
- *        count() 恒 0，且 Qt 的 setModel(nullptr) 会把 count 清到 0，见
- *        本机 Qt 6.8.0 offscreen 探针：3 段表 setModel(nullptr) ⇒ count==0），
- *        故本库与 Qt 在「无模型」分支存在口径差（X 保持段数，Qt 清零）。
+ *        @note 无模型（未挂模型）时 reset 清空段：Qt 的 view model 恒为
+ *        staticEmptyModel 而非空指针（qabstractitemview.cpp:45，setModel
+ *        (nullptr) 也回落 staticEmptyModel，:724）⇒ modelSectionCount()==0
+ *        ⇒ initializeSections 走 newCount<=0 ⇒ d->clear()（qheaderview.cpp:
+ *        2224-2234）⇒ count 0（本机 Qt 6.8.0 offscreen 探针：3 段表
+ *        setModel(nullptr) ⇒ count==0）。本库同口径（[2026-12-10 翻正]，
+ *        旧「无模型保持段数」的纯几何表头扩展已收口）。
  *
  *        @note 信号纪律（Qt 口径）：段数未变 ⇒ 无信号；段数随模型变化 ⇒
  *        只发 sectionCountChanged，**不发 geometriesChanged**（Qt 的
@@ -745,7 +774,8 @@ int XHeaderView_resizeContentsPrecision(const XHeaderView* self);
  *        }
  *        @endcode
  *        本实现先调段重建（等价 initializeSections：按模型增删段，无模型/
- *        段数未变自动早退），再调度整控件全量重绘（本项目基类布局无独立
+ *        模型为空清空段、段数未变自动早退——Qt 无模型即 staticEmptyModel
+ *        口径），再调度整控件全量重绘（本项目基类布局无独立
  *        网格阶段，等价 QAbstractItemView::doItemsLayout 的布局拍）。因此
  *        模型段数变化但未发 modelReset 时，本入口会把表头段数/新段尺寸
  *        提示同步到模型。
@@ -754,6 +784,15 @@ int XHeaderView_resizeContentsPrecision(const XHeaderView* self);
  * @return 无返回值。
  */
 void XHeaderView_doItemsLayout(XHeaderView* self);
+/**
+ * @brief doItemsLayout 虚分派唯一查槽入口（_base 契约：空/虚表守卫 +
+ *        一次 XClassGetVirtualFunc 查 EXHeaderView_DoItemsLayout 分派；
+ *        默认槽 VXHeaderView_doItemsLayout 复用原函数体）。
+ * @note  公开入口 XHeaderView_doItemsLayout 是本入口的薄封装；派生表头
+ *        经 XVTABLE_OVERLOAD_DEFAULT 覆写本槽即可参与布局。
+ * @param self 目标表头；NULL 或虚表为空时静默返回。
+ */
+void XHeaderView_doItemsLayout_base(XHeaderView* self);
 #if XByteArray_ON
 /**
  * @brief 保存表头段状态（对标 QHeaderView::saveState；返回值归调用者
@@ -798,12 +837,16 @@ XByteArray* XHeaderView_saveState(const XHeaderView* self);
  *        字段非法时整体拒绝并返回 false（不做部分恢复）。**尾字段
  *        （lastSectionSize/视口长）容忍读取**：缺尾（旧档）按旧路径
  *        回落不报错；带尾则精确恢复末段快照宽与视口长（见 saveState
- *        @note）。恢复成功时：
- *        段数变化经 setCount 发射 sectionCountChanged/geometriesChanged；
- *        排序指示器经 setSortIndicator 恢复（状态实际变化时发射
- *        sortIndicatorChanged，与 Qt 恢复后无条件发射不同）；尺寸/隐藏
- *        状态有实际变化时追加发射一次 geometriesChanged（不逐段发
- *        sectionResized，对标 Qt 恢复路径仅做整体刷新的行为）。
+ *        @note）。恢复成功时**只发一次 sortIndicatorChanged（段号/方向
+ *        取恢复值，无条件发——即使与恢复前同值）**，对齐 Qt 6.8
+ *        restoreState 在 d->read() 成功后的 `emit sortIndicatorChanged`
+ *        （qheaderview.cpp:1747-1750：无同值早退）；d->read 全程直写字段、
+ *        不发任何信号（qheaderview.cpp:4150-4176）⇒ 恢复期段数（setCount）
+ *        与 sortIndicatorClearable 走 m_stateRestoring 闸内直写字面，**不再
+ *        发 sectionCountChanged / sortIndicatorClearableChanged；
+ *        geometriesChanged 也不因段数变化发出**。尺寸/隐藏状态有实际变化
+ *        时追加发射一次 geometriesChanged（不逐段发 sectionResized，对标
+ *        Qt 恢复路径仅做整体刷新的行为）。
  *
  * @param self 目标表头；NULL 忽略。
  * @param state saveState 产生的状态字节串（借用；NULL 视为失败）。
@@ -1043,8 +1086,10 @@ void XHeaderView_setOffsetToSectionPosition(XHeaderView* self, int index);
  *        @note 挂模型即按模型重建段（对标 Qt QHeaderView::setModel 尾部
  *        的 initializeSections()，qheaderview.cpp "we have to initialize
  *        when the model is set"）：段数随模型的列数（水平头）/行数（垂直
- *        头）。无模型（NULL）时保持现段数——本库允许纯几何表头；Qt 的
- *        表头必依附模型，无模型时 count() 恒 0。
+ *        头）。无模型（NULL）时清空段——Qt 的 setModel(nullptr) 回落
+ *        staticEmptyModel（qabstractitemview.cpp:724）⇒ count 0（探针
+ *        实证：3 段表 setModel(nullptr) ⇒ count==0）；本库同口径
+ *        （[2026-12-10 翻正]，旧「无模型保持段数」扩展已收口）。
  *
  *        @note **已登记差距**：Qt 还把模型的 columnsInserted/rowsInserted
  *        连到 QHeaderView::sectionsInserted、columnsRemoved/rowsRemoved
@@ -1061,6 +1106,17 @@ void XHeaderView_setOffsetToSectionPosition(XHeaderView* self, int index);
  * @return 无返回值。
  */
 void XHeaderView_setModel(XHeaderView* self, void* model);
+/**
+ * @brief setModel 虚分派唯一查槽入口（_base 契约：空/虚表守卫 +
+ *        一次 XClassGetVirtualFunc 查 EXHeaderView_SetModel 分派；
+ *        默认槽 VXHeaderView_setModel 复用原函数体——含信号接线与
+ *        xhv_initializeSections，**不引入 XAbstractItemView 依赖**）。
+ * @note  公开入口 XHeaderView_setModel 是本入口的薄封装；派生表头经
+ *        XVTABLE_OVERLOAD_DEFAULT 覆写本槽即可改写模型绑定行为。
+ * @param self 目标表头；NULL 或虚表为空时静默返回。
+ * @param model 模型指针（借用；可为 NULL 表示解除关联）。
+ */
+void XHeaderView_setModel_base(XHeaderView* self, void* model);
 /** @brief 查询关联模型（对标 QHeaderView::model()；借用指针）。
  * @param self 目标表头；NULL 返回 NULL。
  * @return 模型借用指针（未设置 NULL；表头不释放）。 */

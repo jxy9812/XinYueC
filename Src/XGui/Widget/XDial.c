@@ -645,10 +645,11 @@ static int xdial_qRound(double v)
     return (int)((v >= 0.0) ? (v + 0.5) : (v - 0.5));
 }
 
-/** @brief 刻度间隔值（对标 QDial::notchSize qdial.cpp:346-363）。
- *  @details 量纲为**范围单位**（不是刻度数），且恒为 singleStep 的非零
- *           倍数——Qt 由 initStyleOption (qdial.cpp:103) 赋给
- *           option->tickInterval，绘制端按 i += tickInterval 遍历。
+/** @brief 刻度间隔值（对标 QDial::notchSize qdial.cpp:346-362）。
+ *  @details 量纲为**范围单位**（不是刻度数），singleStep>0 时恒为其非零
+ *           倍数（singleStep=0 时按 Qt 公式收敛为 0）——Qt 由
+ *           initStyleOption (qdial.cpp:103) 赋给 option->tickInterval，
+ *           绘制端按 i += tickInterval 遍历。
  *           换算步骤与 Qt 逐行同构：
  *           1) 弧长 l = round(r × (wrapping ? 6 : 5) × π / 6)；
  *           2) pageStep 段占全程时按比例收缩；
@@ -667,7 +668,13 @@ int XDial_notchSize(const XDial* self)
     maximum = XAbstractSlider_maximum(base);
     pageStep = XAbstractSlider_pageStep(base);
     singleStep = XAbstractSlider_singleStep(base);
-    if (singleStep <= 0) singleStep = 1;
+    /* 不设 singleStep 下限：Qt 无该保护——singleStep=0 时第 3 步
+     * `l * singleStep / pageStep` 收敛为 0 → `qMax(...,1)` 抬到 1，
+     * 末步 `singleStep * l` = 0（qdial.cpp:346-362；100x100/0..99、
+     * pageStep=10、target=3.7、singleStep=0 代入：l=131→13→0→1→4，
+     * 返回 0×4=0）。旧实现把 0 抬成 1 ⇒ 返回 4。
+     * 负值不经此路进入：XAbstractSlider_setSingleStep 已按 Qt
+     * QAbstractSliderPrivate::setSteps 取 qAbs（qabstractslider.cpp:225）。 */
     w = XWidget_width((XWidget*)self);
     h = XWidget_height((XWidget*)self);
     pixels = w < h ? w : h;      /* 弧半径基准（qMin(width,height)）。 */

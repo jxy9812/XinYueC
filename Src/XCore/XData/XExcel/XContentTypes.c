@@ -31,7 +31,7 @@ static void XStringContainer_deinit(void* p)
 {
     if (!p) return;
     intptr_t v;
-    memcpy(&v, p, sizeof(v));
+    XMemcpy(&v, p, sizeof(v));
     XString* s = (XString*)v;
     if (s) XClassDelete(s);
 }
@@ -280,7 +280,7 @@ XContentTypes* XContentTypes_create(void)
 {
     XContentTypes* self = (XContentTypes*)XMalloc_System(sizeof(XContentTypes));
     if (!self) return NULL;
-    memset(self, 0, sizeof(XContentTypes));
+    XMemset(self, 0, sizeof(XContentTypes));
     /* 用 sizeof(intptr_t) 存 XString*；不注册 Key/DataDeinit 回调，条目中的
        XString 由本文件显式拥有并在覆盖插入/清空/删除时经
        XStringContainer_deinit 释放（XMap 插入失败出口不会吞掉调用方键值，
@@ -374,7 +374,7 @@ bool XContentTypes_saveToXmlData(const XContentTypes* self, uint8_t** outData, s
     
     *outData = (uint8_t*)XMalloc_System(XByteArray_size_base(buf) + 1);
     if (*outData) {
-        memcpy(*outData, XByteArray_data(buf), XByteArray_size_base(buf));
+        XMemcpy(*outData, XByteArray_data(buf), XByteArray_size_base(buf));
         *outLen = XByteArray_size_base(buf);
         (*outData)[*outLen] = '\0';
     }

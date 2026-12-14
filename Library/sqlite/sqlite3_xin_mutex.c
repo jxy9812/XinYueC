@@ -21,6 +21,7 @@
 #include "sqlite3.h"
 
 #include "XMutex.h"
+#include "XAtomic.h"
 #include <string.h>
 
 /* SQLITE_MUTEX_STATIC_MASTER..SQLITE_MUTEX_STATIC_APP3 = id 2..10。 */
@@ -30,33 +31,77 @@
 
 static XMutex* g_xsqlite_staticMutexes[XSQLITE_MUTEX_STATIC_COUNT];
 
+/* xMutexInit 的幂等状态：0=未初始化 / 1=初始化中 / 2=已完成。
+ * SQLite 契约（sqlite3.h:8284-8287）：xMutexInit 必须线程安全，且在同一
+ * 进程内没有 xMutexEnd 间隔时**重复调用必须是 no-op**（"Second and
+ * subsequent calls to xMutexInit() must be no-ops"）。内核的
+ * sqlite3_initialize 存在文档化的**递归**调用（sqlite3.c:181768 的
+ * sqlite3MutexInit 在 sqlite3_initialize 入口，而 initialize 会经
+ * sqlite3OsInit → sqlite3_os_init → sqlite3_vfs_register 再递归回到
+ * sqlite3_initialize，见 sqlite3.c:181780-181846 的递归说明），每次进入
+ * 都会调 xMutexInit。旧实现无守卫 ⇒ 每次调用都重新分配 9 个静态 XMutex
+ * 并覆盖 g_xsqlite_staticMutexes，前一套指针当场丢失 ⇒ ASan 报
+ * 60 分配/3840B（2026-12-11 hsf-leak2 基线）。按契约做幂等后只建一套，
+ * 由本文件静态数组引用（LSan 根可达，不再计为泄漏）。 */
+static XAtomic_Int32 g_xsqlite_mutexInitState;
+
 static int xsqlite_mutex_init(void)
 {
     size_t index;
+    int32_t state;
+    /* 线程安全闸：胜出者负责建静态互斥，其余等待其落定（xMutexInit 不得
+     * 用 SQLite 内存分配，故用自旋而非 XMutex——初始化只含 9 次系统分配，
+     * 窗口极短；竞争失败回到循环重试，避免把一次竞争记成初始化失败）。 */
+    for (;;) {
+        state = XAtomic_load_int32(&g_xsqlite_mutexInitState,
+                                   XAtomic_MemoryOrder_Acquire);
+        if (state == 2)
+            return SQLITE_OK;   /* 重复调用：no-op（契约要求） */
+        if (state == 0) {
+            int32_t expected = 0;
+            if (XAtomic_compare_exchange_strong_int32(
+                    &g_xsqlite_mutexInitState, &expected, 1,
+                    XAtomic_MemoryOrder_AcqRel, XAtomic_MemoryOrder_Acquire))
+                break;          /* 本线程负责初始化 */
+            continue;           /* 竞争失败：重新判状态 */
+        }
+        /* state == 1：另一线程在初始化，自旋等它落定（2 或回退 0）。 */
+        while ((state = XAtomic_load_int32(&g_xsqlite_mutexInitState,
+                                           XAtomic_MemoryOrder_Acquire)) == 1)
+            XAtomic_memory_barrier();
+    }
     for (index = 0; index < XSQLITE_MUTEX_STATIC_COUNT; ++index) {
         g_xsqlite_staticMutexes[index] = XMutex_create(XLock_NonRecursive);
         if (!g_xsqlite_staticMutexes[index]) {
-            /* 失败回滚已建实例，下次 init 重试。 */
+            /* 失败回滚已建实例并放开状态，下次 init 重试。 */
             while (index > 0) {
                 --index;
                 XMutex_delete(g_xsqlite_staticMutexes[index]);
                 g_xsqlite_staticMutexes[index] = NULL;
             }
+            XAtomic_store_int32(&g_xsqlite_mutexInitState, 0,
+                                XAtomic_MemoryOrder_Release);
             return SQLITE_NOMEM;
         }
     }
+    XAtomic_store_int32(&g_xsqlite_mutexInitState, 2,
+                        XAtomic_MemoryOrder_Release);
     return SQLITE_OK;
 }
 
 static int xsqlite_mutex_end(void)
 {
     size_t index;
+    /* 契约（sqlite3.h:8270-8276）：xMutexEnd 恰好对应一次 xMutexInit 的资源
+     * 释放；释放完必须把幂等状态放开，让后续 sqlite3_initialize 能重新建立。 */
     for (index = 0; index < XSQLITE_MUTEX_STATIC_COUNT; ++index) {
         if (g_xsqlite_staticMutexes[index]) {
             XMutex_delete(g_xsqlite_staticMutexes[index]);
             g_xsqlite_staticMutexes[index] = NULL;
         }
     }
+    XAtomic_store_int32(&g_xsqlite_mutexInitState, 0,
+                        XAtomic_MemoryOrder_Release);
     return SQLITE_OK;
 }
 

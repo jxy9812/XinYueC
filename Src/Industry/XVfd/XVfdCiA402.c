@@ -8,6 +8,7 @@
  *             EXVfdCiA402_DecodeBrand 虚槽由子类补齐。
  */
 #include "XVfdCiA402.h"
+#include "XMemory.h"
 #if XVFD_ON
 #if XVFD_CIA402_ON
 
@@ -428,7 +429,7 @@ XVtable* XVfdCiA402_class_init(void)
 void XVfdCiA402_init(XVfdCiA402* dev)
 {
     if (!dev) return;
-    memset(dev, 0, sizeof(XVfdCiA402));
+    XMemset(dev, 0, sizeof(XVfdCiA402));
     XVfdDevice_init(&dev->m_base);
     XClassGetVtable(dev) = XVfdCiA402_class_init();
 }

@@ -5,6 +5,7 @@
 #if XSQL_ON
 
 #include "XSqlRelationalDelegate.h"
+#include "XMemory.h"
 
 #include <string.h>
 
@@ -18,7 +19,7 @@ XVtable* XSqlRelationalDelegate_class_init(void)
 void XSqlRelationalDelegate_init(XSqlRelationalDelegate* delegate)
 {
     if (!delegate) return;
-    memset(delegate, 0, sizeof(*delegate));
+    XMemset(delegate, 0, sizeof(*delegate));
     XObject_init(&delegate->m_class);
     XClassSetVtable(delegate, XSqlRelationalDelegate);
 }

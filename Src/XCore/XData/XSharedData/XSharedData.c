@@ -3,6 +3,7 @@
  * @brief 隐式共享（Copy-On-Write）数据块实现
  */
 #include "XSharedData.h"
+#include "XMemory.h"
 #include <string.h>
 #include "XClassConfig.h"
 #include "XVtable.h"
@@ -25,9 +26,9 @@ XSharedData* XSharedData_create_ex(void* dataPtr, size_t dataSize, XMemory* memo
     {
         XAtomic_store_int32(&sd->refCount, 1, XAtomic_MemoryOrder_Relaxed);
         if (dataPtr)
-            memcpy(sd->data, dataPtr, dataSize);
+            XMemcpy(sd->data, dataPtr, dataSize);
         else
-            memset(sd->data,0, dataSize);
+            XMemset(sd->data,0, dataSize);
     }
     return sd;
 }

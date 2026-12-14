@@ -1,6 +1,7 @@
 ﻿#include"XQueue.h"
 #if XQueue_ON
 #include<stdlib.h>
+#include "XMemory.h"
 #include<string.h>
 #include"XAlgorithm.h"
 static bool VXQueue_isEmpty(const XQueue* this_queue);
@@ -105,7 +106,7 @@ bool VXQueue_receive(XQueue* this_queue, void* pvBuffer)
 	if(XQueue_isEmpty_base(this_queue))
 		return false;
 	void* val=XQueue_top_base(this_queue);
-	memcpy(pvBuffer,val,XContainerTypeSize(this_queue));
+	XMemcpy(pvBuffer,val,XContainerTypeSize(this_queue));
 	XQueue_pop_base(this_queue);
 	return true;
 }

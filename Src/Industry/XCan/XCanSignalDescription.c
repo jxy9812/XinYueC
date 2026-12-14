@@ -47,7 +47,7 @@ static void xCanMuxValueRange_move(void* dest, void* src)
 void XCanSignalDescription_init(XCanSignalDescription* sig)
 {
     if (!sig) return;
-    memset(sig, 0, sizeof(XCanSignalDescription));
+    XMemset(sig, 0, sizeof(XCanSignalDescription));
     sig->m_dataSource = XCanBus_Payload;
     sig->m_dataEndian = 1; // 默认大端
     sig->m_dataFormat = XCanBus_UnsignedInteger;
@@ -118,7 +118,7 @@ void XCanSignalDescription_move(XCanSignalDescription* dest, XCanSignalDescripti
     dest->m_maximum = src->m_maximum;
     dest->m_multiplexState = src->m_multiplexState;
     /* 清空源对象，防止双重释放 */
-    memset(src, 0, sizeof(XCanSignalDescription));
+    XMemset(src, 0, sizeof(XCanSignalDescription));
 }
 
 bool XCanSignalDescription_isValid(const XCanSignalDescription* sig)
@@ -341,7 +341,7 @@ void XCanSignalDescription_addMultiplexSignal(XCanSignalDescription* sig,
     XString_assign_utf8(&key, name);
 
     XCanSignalDescription_MultiplexValueRange range;
-    memset(&range, 0, sizeof(range));
+    XMemset(&range, 0, sizeof(range));
     XMapBase_insert_base((XMapBase*)sig->m_multiplexSignals, &key, &range);
 
     XClassDeinit((XClass*)&key);
@@ -366,7 +366,7 @@ void XCanSignalDescription_addMultiplexSignal_value(XCanSignalDescription* sig,
     XString_assign_utf8(&key, name);
 
     XCanSignalDescription_MultiplexValueRange range;
-    memset(&range, 0, sizeof(range));
+    XMemset(&range, 0, sizeof(range));
     range.m_minimum = XVariant_create_copy(value);
     range.m_maximum = XVariant_create_copy(value);
     /* 值走移动插入：两个新建 XVariant 的所有权移交 map（若同键已存在，

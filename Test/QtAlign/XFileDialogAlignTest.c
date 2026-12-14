@@ -19,6 +19,9 @@
  *             - setNameFilters 整体替换后当前选中过滤器取**首条**
  *               （qfiledialog.cpp:1409-1436 `useNameFilter(0)`；F1 实测
  *               selectedNameFilter=="Text (*.txt)"），空列表则清空；
+ *               逐条先经 `QString::simplified()` 规范化
+ *               （qfiledialog.cpp:1420-1421；锁
+ *               setNameFiltersSimplifiesWhitespace）；
  *             - selectNameFilter 只对**列表内**过滤器生效（qfiledialog.cpp:
  *               1449-1475 findText 判定；F2 未知过滤器不改状态、F3 已知
  *               过滤器切换）；
@@ -51,6 +54,7 @@
  * @author     XinYueC 团队
  */
 #include "xq_align.h"
+#include "XMemory.h"
 
 #include "XGuiConfig.h"
 
@@ -357,6 +361,69 @@ XQ_TEST(XFileDialog, setNameFilterSplit)
     if (got) XClassDelete((XClass*)got);
     XQ_CHECK(xfdTakeEq(XFileDialog_selectedNameFilter(dlg),
                        "图片 (*.png)"));
+
+    XClassDelete(dlg);
+}
+
+/* ==================== ③b setNameFilters 逐条 simplified() ====================
+ * Qt 6.8.3 原文（qfiledialog.cpp:1415-1423 setNameFilters）：
+ *   QStringList cleanedFilters;
+ *   cleanedFilters.reserve(filters.size());
+ *   for (const QString &filter : filters)
+ *       cleanedFilters << filter.simplified();
+ *   d->options->setNameFilters(cleanedFilters);
+ * -> nameFilters() 回读、selectedNameFilter 首条（:1437 useNameFilter(0)）
+ * 与 selectNameFilter 命中全部基于规范化串；setNameFilter 走同一漏斗
+ * （:1369-1372 委托 setNameFilters）。旧实现原样深拷贝 -> 回读带首尾/
+ * 连续空白，且 selectNameFilter 按原串命中口径与回读不一致。 */
+
+XQ_TEST(XFileDialog, setNameFiltersSimplifiesWhitespace)
+{
+    XFileDialog* dlg = XFileDialog_create(NULL, 0);
+    XStringList* filters;
+    XStringList* got;
+    XString* f;
+    XQ_REQUIRE(dlg != NULL);
+
+    filters = XStringList_create_ex(XCLASS_DEFAULT_MEMORY_TYPE);
+    XQ_REQUIRE(filters != NULL);
+    XStringList_push_back_utf8(filters, "  Text \t (*.txt)  ");
+    XStringList_push_back_utf8(filters, "\n All   files (*.bin)\t");
+    XFileDialog_setNameFilters(dlg, filters);
+    XClassDelete((XClass*)filters);
+
+    /* ① 回读逐条 simplified：去首尾空白、内部连续空白折叠单空格
+     *    （旧实现原样拷贝 -> 回读仍带空白，本条先红后绿）。 */
+    got = XFileDialog_nameFilters(dlg);
+    XQ_REQUIRE(got != NULL);
+    XQ_EQ_I64(xfdCount(got), 2);
+    XQ_CHECK(xfdAtEq(got, 0, "Text (*.txt)"));
+    XQ_CHECK(xfdAtEq(got, 1, "All files (*.bin)"));
+    XClassDelete((XClass*)got);
+
+    /* ② 选中首条取 cleanedFilters[0]（useNameFilter(0)，:1437）。 */
+    XQ_CHECK(xfdTakeEq(XFileDialog_selectedNameFilter(dlg), "Text (*.txt)"));
+
+    /* ③ selectNameFilter 以规范化串命中（旧实现列表是原串 -> 不命中）。 */
+    f = XString_create_utf8("All files (*.bin)");
+    XQ_REQUIRE(f != NULL);
+    XFileDialog_selectNameFilter(dlg, f);
+    XClassDelete((XClass*)f);
+    XQ_CHECK(xfdTakeEq(XFileDialog_selectedNameFilter(dlg),
+                       "All files (*.bin)"));
+
+    /* ④ setNameFilter 同一漏斗（:1369-1372）：拆分出的每段也 simplified。 */
+    f = XString_create_utf8("  A  (*.a)  ;;  B   (*.b)\t");
+    XQ_REQUIRE(f != NULL);
+    XFileDialog_setNameFilter(dlg, f);
+    XClassDelete((XClass*)f);
+    got = XFileDialog_nameFilters(dlg);
+    XQ_REQUIRE(got != NULL);
+    XQ_EQ_I64(xfdCount(got), 2);
+    XQ_CHECK(xfdAtEq(got, 0, "A (*.a)"));
+    XQ_CHECK(xfdAtEq(got, 1, "B (*.b)"));
+    XClassDelete((XClass*)got);
+    XQ_CHECK(xfdTakeEq(XFileDialog_selectedNameFilter(dlg), "A (*.a)"));
 
     XClassDelete(dlg);
 }
@@ -775,7 +842,7 @@ static bool xfdDemoSourceRoot(char* out, size_t cap)
             if (n >= cap)
                 return false;
             if (n)
-                memcpy(out, self, n);
+                XMemcpy(out, self, n);
             out[n] = '\0';
             return true;
         }
@@ -1041,9 +1108,11 @@ XQ_TEST(XFileDialog, staticOpenOptionsPropagate)
  *     itemsEditable 恒 false ⇒ 模型本就只读）⇒ **不触碰文件名输入框**
  *     （旧实现把它设只读，与 Qt :786-792 相反，[ReadOnly 终审修正]）；
  *   HideNameFilterDetails ⇒ 过滤器下拉只显示描述、回报仍完整原文；
- *   DontResolveSymlinks ⇒ 结算漏斗两态接线（2026-11-30，见下方
- *     dontResolveSymlinksOptionBranchesSettle：缺省 Canonical 解析、
- *     设位 Absolute 保持）；
+ *   DontResolveSymlinks ⇒ 结算漏斗按平台接线（2026-11-30 接线；
+ *     2026-12-10 Unix 语义订正，见下方
+ *     dontResolveSymlinksOptionBranchesSettle：POSIX 恒 Absolute
+ *     不解析（选项位无效果）、Windows 缺省 Canonical 解析 / 设位
+ *     Absolute 保持）；
  *     DontUseCustomDirectoryIcons ⇒ 无 icon provider 面，位保持。
  * 两条锁：GUI 已装配执行面 + 无 GUI 桩路径位不丢。 */
 
@@ -1183,24 +1252,33 @@ XQ_TEST(XFileDialog, hideNameFilterDetailsStripsTypeCombo)
     XClassDelete(dlg);
 }
 
-/* ==================== DontResolveSymlinks 两态接线（2026-11-30 波4）====
- * Qt 6.8.3 实证（本机 /home/xinyue/Qt-src/6.8.3 源码实读）：
+/* ==================== DontResolveSymlinks（2026-11-30 波4；2026-12-10
+ *                                                     Unix 语义订正）====
+ * Qt 6.8.3 实证（/home/xinyue/Qt-src/6.8.3 源码实读）：
  *   - setOptions 逐位消费：`if (changed & DontResolveSymlinks)
  *     d->model->setResolveSymlinks(!(options & DontResolveSymlinks))`
  *     （qfiledialog.cpp:784-785）；
- *   - 模型侧缺省 = 解析符号链接：QFileInfoGatherer `m_resolveSymlinks =
- *     true`（qfileinfogatherer_p.h:193；属性文档
- *     qfilesystemmodel.cpp:1646-1653「By default, this property is true」）；
+ *   - **解析仅 Windows 生效**：QFileInfoGatherer::setResolveSymlinks 在
+ *     非 Windows 是 no-op（qfileinfogatherer.cpp:98-106），
+ *     resolveSymlinks() 非 Windows 恒 false（qfileinfogatherer.cpp:
+ *     120-127）；属性文档「This is only relevant on Windows」
+ *     （qfilesystemmodel.cpp:1646-1650）。Windows 缺省解析
+ *     （qfileinfogatherer_p.h:193 `m_resolveSymlinks = true`，在
+ *     `#ifdef Q_OS_WIN` 内）；
  *   - 解析落点是「取文件名」：selectedFiles → FilePathRole →
  *     QFileSystemModel::filePath 对符号链接条目换 canonicalFilePath
  *     （qfilesystemmodel.cpp:743-744 / :1392-1412；入口
- *     qfiledialog.cpp:1222-1238 userSelectedFiles）。
- * 本仓落地面：结算漏斗 XFileDialog_accept 对结算名单逐条按选项选
- * XDeviceFile_resolvePath 的分支——缺省（ResolveSymlinks）走
- * XPathStyle_Canonical（realpath），设 DontResolveSymlinks 走
- * XPathStyle_Absolute（只归一化 "."/".."，realpath 仅 Canonical 分支，
- * Drive/Posix/Device/File/XDeviceFile_posix_api.c:706-719）。真实符号
- * 链接 fixture（POSIX symlink()；Windows 无免特权等价 ⇒ 平台门跳过）。
+ *     qfiledialog.cpp:1222-1238 userSelectedFiles），Unix 上 resolvedSymLinks
+ *     的填充本身也在 `#ifdef Q_OS_WIN` 内（qfileinfogatherer.cpp:369-377）
+ *     ⇒ Unix 返回路径保留符号链接分量。
+ * 本仓落地面：结算漏斗 XFileDialog_accept 对结算名单逐条经
+ * xff_settleResolvePath 按**平台**选分支——POSIX 一律 XPathStyle_Absolute
+ * （只归一化 "."/".."；Qt 恒不解析，DontResolveSymlinks 位无效果），
+ * Windows 未设位走 XPathStyle_Canonical（realpath）、设位走 Absolute
+ * （Drive/Posix/Device/File/XDeviceFile_posix_api.c:706-719）。本用例
+ * 在 POSIX 构建上跑真实符号链接 fixture（symlink()；Windows 无免特权
+ * 等价 ⇒ 平台门跳过），锁定「缺省不解析、设位也不解析」的 Unix 语义
+ * （旧实现缺省 Canonical 会解析成真实目标 ⇒ 断言失败）。
  * 锁名（矩阵同步引用）：dontResolveSymlinksOptionBranchesSettle。 */
 #if !defined(_WIN32)
 #include <unistd.h> /* symlink/unlink/rmdir（真实符号链接 fixture） */
@@ -1262,18 +1340,17 @@ static void xfdClearSymlinkFixture(const char* root)
 XQ_TEST(XFileDialog, dontResolveSymlinksOptionBranchesSettle)
 {
     char root[128];
-    char realFile[256], linkDirFile[256], linkFilePath[256];
+    char linkDirFile[256], linkFilePath[256];
     char saveNew[256];
     XQ_REQUIRE(xfdMakeSymlinkFixture(root, sizeof(root)));
-    XSnprintf(realFile, sizeof(realFile), "%s/real/a.txt", root);
     XSnprintf(linkDirFile, sizeof(linkDirFile), "%s/link_dir/a.txt", root);
     XSnprintf(linkFilePath, sizeof(linkFilePath), "%s/link_file", root);
     XSnprintf(saveNew, sizeof(saveNew), "%s/new_save_name.bin", root);
 
-    /* ① 缺省（options=0 ⇒ ResolveSymlinks）：结算名单解析符号链接。
-     *    链接目录分量 link_dir 经 Canonical 分支（realpath）落
-     *    root/real/a.txt——Qt qfiledialog.cpp:784-785 的
-     *    !(options & DontResolveSymlinks) 态。 */
+    /* ① 缺省（options=0）：POSIX 上 Qt 恒不解析符号链接
+     *    （qfileinfogatherer.cpp:120-127 resolveSymlinks() 非 Windows
+     *    返回 false），结算名单保留链接目录分量 link_dir（旧实现缺省
+     *    走 Canonical 会解析成 root/real/a.txt ⇒ 本断言先红后绿）。 */
     {
         XFileDialog* dlg = XFileDialog_create(NULL, 0);
         XStringList* files;
@@ -1287,13 +1364,15 @@ XQ_TEST(XFileDialog, dontResolveSymlinksOptionBranchesSettle)
         XFileDialog_accept(dlg);
         files = XFileDialog_selectedFiles(dlg);
         XQ_EQ_I64(xfdCount(files), 1);
-        XQ_CHECK_MSG(xfdAtEq(files, 0, realFile),
-                     "缺省结算应解析符号链接为 canonical 目标");
+        XQ_CHECK_MSG(xfdAtEq(files, 0, linkDirFile),
+                     "POSIX 缺省结算应保留符号链接路径（Qt 不解析）");
         if (files) XClassDelete((XClass*)files);
         XClassDelete(dlg);
     }
-    /* ② 设 DontResolveSymlinks：结算名单保持链接路径（仅归一化点段，
-     *    realpath 分支被选项摘除）——与 ① 同一结算点两态分野。 */
+    /* ② 设 DontResolveSymlinks：POSIX 上该位无效果（Qt
+     *    qfileinfogatherer.cpp:98-106 setResolveSymlinks 非 Windows
+     *    no-op），结算名单同样保留链接路径——与 ① 同为 Absolute
+     *    归一化口径。 */
     {
         XFileDialog* dlg = XFileDialog_create(NULL, 0);
         XStringList* files;
@@ -1313,15 +1392,13 @@ XQ_TEST(XFileDialog, dontResolveSymlinksOptionBranchesSettle)
         if (files) XClassDelete((XClass*)files);
         XClassDelete(dlg);
     }
-    /* ③ 目录模式两态：Directory 结算（getExistingDirectory 口径）
-     *    缺省解析 link_dir → root/real；设位保持 link_dir。 */
+    /* ③ 目录模式（getExistingDirectory 口径）：POSIX 缺省同样不解析，
+     *    结算保持 link_dir；设位无效果，同为 link_dir。 */
     {
         XFileDialog* dlg = XFileDialog_create(NULL, 0);
         XStringList* files;
         XString* p;
-        char realDir[256];
         XQ_REQUIRE(dlg != NULL);
-        XSnprintf(realDir, sizeof(realDir), "%s/real", root);
         XFileDialog_setFileMode(dlg, XFileDialog_Directory);
         XSnprintf(linkDirFile, sizeof(linkDirFile), "%s/link_dir", root);
         p = XString_create_utf8(linkDirFile);
@@ -1331,8 +1408,8 @@ XQ_TEST(XFileDialog, dontResolveSymlinksOptionBranchesSettle)
         XFileDialog_accept(dlg);
         files = XFileDialog_selectedFiles(dlg);
         XQ_EQ_I64(xfdCount(files), 1);
-        XQ_CHECK_MSG(xfdAtEq(files, 0, realDir),
-                     "目录模式缺省结算应解析符号链接目录");
+        XQ_CHECK_MSG(xfdAtEq(files, 0, linkDirFile),
+                     "POSIX 目录模式结算应保留符号链接目录");
         if (files) XClassDelete((XClass*)files);
         XClassDelete(dlg);
     }
@@ -1357,9 +1434,9 @@ XQ_TEST(XFileDialog, dontResolveSymlinksOptionBranchesSettle)
         if (files) XClassDelete((XClass*)files);
         XClassDelete(dlg);
     }
-    /* ④ 文件符号链接（link_file）两态：缺省解析到真实文件
-     *    root/real/a.txt；设位保持 root/link_file——「取文件名」对
-     *    文件链接同样分野（Qt 文档语义 while getting the file name）。 */
+    /* ④ 文件符号链接（link_file）：POSIX 缺省也不解析，结算保持
+     *    root/link_file；设位无效果，同为 root/link_file
+     *    （qfileinfogatherer.cpp:120-127）。 */
     {
         XFileDialog* dlg = XFileDialog_create(NULL, 0);
         XStringList* files;
@@ -1373,8 +1450,8 @@ XQ_TEST(XFileDialog, dontResolveSymlinksOptionBranchesSettle)
         XFileDialog_accept(dlg);
         files = XFileDialog_selectedFiles(dlg);
         XQ_EQ_I64(xfdCount(files), 1);
-        XQ_CHECK_MSG(xfdAtEq(files, 0, realFile),
-                     "缺省结算应解析文件符号链接");
+        XQ_CHECK_MSG(xfdAtEq(files, 0, linkFilePath),
+                     "POSIX 缺省结算应保留文件符号链接路径");
         if (files) XClassDelete((XClass*)files);
         XClassDelete(dlg);
     }
@@ -1397,7 +1474,8 @@ XQ_TEST(XFileDialog, dontResolveSymlinksOptionBranchesSettle)
         if (files) XClassDelete((XClass*)files);
         XClassDelete(dlg);
     }
-    /* ⑤ 保存新名（不存在 ⇒ realpath 失败）：两态都回落归一绝对路径，
+    /* ⑤ 保存新名（不存在）：结算均落归一绝对路径（POSIX 恒 Absolute；
+     *    Windows 缺省 Canonical 在 realpath 失败时回落 Absolute），
      *    解析不得把「尚不存在的新文件名」弄丢（AcceptSave 口径）。 */
     {
         XFileDialog* dlg = XFileDialog_create(NULL, 0);

@@ -919,7 +919,7 @@ HsfLoginWindow* HsfLoginWindow_createFor(XWidget* owner,
     self = (HsfLoginWindow*)XMemory_malloc(sizeof(HsfLoginWindow),
                                            XCLASS_DEFAULT_MEMORY_TYPE);
     if (!self) return NULL;
-    memset(self, 0, sizeof(*self));
+    XMemset(self, 0, sizeof(*self));
     /* [无边框 + 父链] 以 owner 为父：①XWidget_init 因带 Window 位仍把
      * 本窗判为顶层（独立后备存储/原生窗）；②建窗时父链登记的 transient
      * owner 让原生窗恒在 owner 之上（XWidget_createWindow 内的 owner

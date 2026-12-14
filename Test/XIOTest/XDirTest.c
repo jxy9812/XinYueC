@@ -246,7 +246,7 @@ void XDirTest_fatfs(void)
     for (int i = 0; i < driveCount; i++) {
         XString* drivePath = XStringList_at_base(drives, i);
         infos[i] = (XStorageInfoData*)XMalloc_System(sizeof(XStorageInfoData));
-        memset(infos[i], 0, sizeof(XStorageInfoData));
+        XMemset(infos[i], 0, sizeof(XStorageInfoData));
         infos[i]->fileSystemType = XString_create();
         XDeviceFile_getStorageInfo(drivePath, infos[i]);
 

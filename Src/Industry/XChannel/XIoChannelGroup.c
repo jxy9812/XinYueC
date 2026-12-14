@@ -72,7 +72,7 @@ void XIoChannelGroup_init(XIoChannelGroup* obj)
     if (!obj) return;
     XObject_init(&obj->m_class);
     XClassGetVtable(obj) = XIoChannelGroup_class_init();
-    memset(obj->m_points, 0, sizeof(obj->m_points));
+    XMemset(obj->m_points, 0, sizeof(obj->m_points));
     obj->m_link = NULL;
     obj->m_pointCount = 0;
 }

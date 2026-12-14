@@ -1,5 +1,6 @@
 ﻿#include "XFileDescriptor.h"
 #include "XFixedPool.h"
+#include "XMemory.h"
 #include <string.h>
 #include <stddef.h>
 
@@ -60,7 +61,7 @@ XFd XFd_alloc(XFdType type, void* handle, void* object)
     desc = (XFileDescriptor*)XFixedPool_malloc(g_fdPool);
     if (!desc) return XFD_INVALID;
 
-    memset(desc, 0, sizeof(XFileDescriptor));
+    XMemset(desc, 0, sizeof(XFileDescriptor));
     desc->m_deviceCtx = handle;
     desc->object = object;
     desc->m_type = (uint8_t)type;
@@ -74,7 +75,7 @@ void XFd_free(XFd fd)
     if (fd <= 0 || fd > XFD_TABLE_SIZE) return;
     desc = XFd_byIndex((int)fd);
     if ((XFdType)desc->m_type == XFD_TYPE_FREE) return; /* Double-free protection */
-    memset(desc, 0, sizeof(XFileDescriptor));
+    XMemset(desc, 0, sizeof(XFileDescriptor));
     XFixedPool_free(g_fdPool, desc);
 }
 

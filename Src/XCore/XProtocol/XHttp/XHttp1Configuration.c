@@ -52,7 +52,7 @@ void XHttp1Configuration_init(XHttp1Configuration* self)
 {
     if (!self)
         return;
-    memset(self, 0, sizeof(*self));
+    XMemset(self, 0, sizeof(*self));
     XClass_init((XClass*)self);
     XClassSetVtable(self, XHttp1Configuration);
     self->m_numberOfConnectionsPerHost = 6;

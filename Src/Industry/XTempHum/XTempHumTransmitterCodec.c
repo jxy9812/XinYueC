@@ -56,7 +56,7 @@ static const XTempHumTransmitterField s_tempHumAllKeys[] = {
 static void temphumCodecMakeSnapshot(XTempHumTransmitterSnapshot* out,
                                      const XTempHumTransmitter* transmitter)
 {
-    memset(out, 0, sizeof(*out));
+    XMemset(out, 0, sizeof(*out));
     if (!transmitter) return;
     /* 值恒带出（无效时为 0），质量位由设备判定——解码方按需展示。 */
     (void)XTempHumTransmitter_value(transmitter, XTempHumChannel_Temperature,
@@ -207,7 +207,7 @@ bool XTempHumTransmitterCodec_stateFromBson(XTempHumTransmitterSnapshot* out,
 {
     XBsonDocument* doc;
     if (!out) return false;
-    memset(out, 0, sizeof(*out));
+    XMemset(out, 0, sizeof(*out));
     if (!data || size == 0) return false;
     doc = XBsonDocument_create();
     if (!doc) return false;
@@ -225,7 +225,7 @@ bool XTempHumTransmitterCodec_stateFromJson(XTempHumTransmitterSnapshot* out,
 {
     XBsonDocument* doc;
     if (!out) return false;
-    memset(out, 0, sizeof(*out));
+    XMemset(out, 0, sizeof(*out));
     if (!data || size == 0) return false;
     doc = temphumCodecJsonToDoc(data, size);
     if (!doc) return false;

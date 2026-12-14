@@ -211,7 +211,7 @@ bool xpgraphics_egl_createOpenGL(XWindow* window, void** nativeState)
         if (ownsDisplay) eglTerminate(edpy);
         return false;
     }
-    memset(state, 0, sizeof(*state));
+    XMemset(state, 0, sizeof(*state));
     state->m_head.m_display = xdpy;
     state->m_head.m_backendTag = XPLATFORM_GL_BACKEND_TAG_EGL;
     state->m_drawable = drawable;
@@ -370,7 +370,7 @@ bool xpgraphics_egl_createOffscreen(uint32_t width, uint32_t height,
         if (ownsDisplay) eglTerminate(edpy);
         return false;
     }
-    memset(state, 0, sizeof(*state));
+    XMemset(state, 0, sizeof(*state));
     state->m_head.m_display = xdpy;
     state->m_head.m_backendTag = XPLATFORM_GL_BACKEND_TAG_EGL;
     state->m_eglDisplay = edpy;

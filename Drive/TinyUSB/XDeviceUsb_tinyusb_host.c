@@ -193,7 +193,7 @@ static bool xTuHostParseConfig(XTuHostDevice* d,
         } else if (bDescriptorType == XTUSB_DESC_ENDPOINT && bLength >= 7u) {
             if (d->m_endpointCount < XTUSB_H_MAX_ENDPOINTS) {
                 XTuHostEndpoint* ep = &d->m_endpoints[d->m_endpointCount];
-                memset(ep, 0, sizeof(*ep));
+                XMemset(ep, 0, sizeof(*ep));
                 ep->m_info.m_address = configDesc[offset + 2];
                 ep->m_info.m_transferType = (XDeviceUsbTransferType)(configDesc[offset + 3] & 0x03u);
                 ep->m_info.m_maxPacketSize =
@@ -368,7 +368,7 @@ void tuh_mount_cb(uint8_t dev_addr)
         return;
 
     dev = &c->m_devices[c->m_deviceCount];
-    memset(dev, 0, sizeof(*dev));
+    XMemset(dev, 0, sizeof(*dev));
     dev->m_devAddr = dev_addr;
     dev->m_open = true;
     dev->m_info.m_address = dev_addr;
@@ -384,7 +384,7 @@ void tuh_mount_cb(uint8_t dev_addr)
 
     if (c->m_hotplugCallback) {
         XDeviceUsbHotplugEvent e;
-        memset(&e, 0, sizeof(e));
+        XMemset(&e, 0, sizeof(e));
         e.m_type = XDeviceUsbHotplugEventType_Arrived;
         e.m_device = dev->m_info;
         c->m_hotplugCallback(c, &e, c->m_hotplugUserData);
@@ -411,14 +411,14 @@ void tuh_umount_cb(uint8_t dev_addr)
 
             /* 移除 */
             if (i + 1 < c->m_deviceCount) {
-                memmove(&c->m_devices[i], &c->m_devices[i + 1],
+                XMemmove(&c->m_devices[i], &c->m_devices[i + 1],
                         (c->m_deviceCount - i - 1) * sizeof(XTuHostDevice));
             }
             --c->m_deviceCount;
 
             if (c->m_hotplugCallback) {
                 XDeviceUsbHotplugEvent e;
-                memset(&e, 0, sizeof(e));
+                XMemset(&e, 0, sizeof(e));
                 e.m_type = XDeviceUsbHotplugEventType_Removed;
                 e.m_device = info;
                 c->m_hotplugCallback(c, &e, c->m_hotplugUserData);
@@ -677,14 +677,14 @@ bool XDeviceUsbHost_platformDeviceSetConfiguration(void* device, uint8_t value)
     xfer_result_t result = XFER_RESULT_INVALID;
     if (!d) return false;
 
-    memset(&req, 0, sizeof(req));
+    XMemset(&req, 0, sizeof(req));
     req.bmRequestType = 0x00u;  /* Host->Device, Standard, Device */
     req.bRequest = 0x09u;       /* SET_CONFIGURATION */
     req.wValue = value;
     req.wIndex = 0;
     req.wLength = 0;
 
-    memset(&xfer, 0, sizeof(xfer));
+    XMemset(&xfer, 0, sizeof(xfer));
     xfer.daddr = d->m_devAddr;
     xfer.ep_addr = 0;
     xfer.result = XFER_RESULT_INVALID;
@@ -764,14 +764,14 @@ bool XDeviceUsbHost_platformDeviceSetAlternateSetting(void* device,
     tuh_xfer_t xfer;
     if (!d) return false;
 
-    memset(&req, 0, sizeof(req));
+    XMemset(&req, 0, sizeof(req));
     req.bmRequestType = 0x01u;  /* Host->Device, Standard, Interface */
     req.bRequest = 0x0Bu;       /* SET_INTERFACE */
     req.wValue = alternate;
     req.wIndex = interfaceNumber;
     req.wLength = 0;
 
-    memset(&xfer, 0, sizeof(xfer));
+    XMemset(&xfer, 0, sizeof(xfer));
     xfer.daddr = d->m_devAddr;
     xfer.ep_addr = 0;
     xfer.result = XFER_RESULT_INVALID;
@@ -870,7 +870,7 @@ static bool xTuHostOpenAndSubmit(XTuHostDevice* d, XTuHostEndpoint* ep,
                                  tuh_xfer_cb_t cb, uintptr_t userData)
 {
     tusb_desc_endpoint_t ep_desc;
-    memset(&ep_desc, 0, sizeof(ep_desc));
+    XMemset(&ep_desc, 0, sizeof(ep_desc));
     ep_desc.bLength = sizeof(ep_desc);
     ep_desc.bDescriptorType = TUSB_DESC_ENDPOINT;
     ep_desc.bEndpointAddress = ep->m_info.m_address;
@@ -882,7 +882,7 @@ static bool xTuHostOpenAndSubmit(XTuHostDevice* d, XTuHostEndpoint* ep,
 
     {
         tuh_xfer_t xfer;
-        memset(&xfer, 0, sizeof(xfer));
+        XMemset(&xfer, 0, sizeof(xfer));
         xfer.daddr = d->m_devAddr;
         xfer.ep_addr = ep->m_info.m_address;
         xfer.result = XFER_RESULT_INVALID;
@@ -903,14 +903,14 @@ bool XDeviceUsbHost_platformDeviceClearHalt(void* device,
     if (!d) return false;
 
     /* 标准 CLEAR_FEATURE(ENDPOINT_HALT) 控制请求 */
-    memset(&req, 0, sizeof(req));
+    XMemset(&req, 0, sizeof(req));
     req.bmRequestType = 0x02u;  /* Host->Device, Standard, Endpoint */
     req.bRequest = 0x01u;       /* CLEAR_FEATURE */
     req.wValue = 0x00u;         /* FEATURE_ENDPOINT_HALT */
     req.wIndex = endpoint;
     req.wLength = 0;
 
-    memset(&xfer, 0, sizeof(xfer));
+    XMemset(&xfer, 0, sizeof(xfer));
     xfer.daddr = d->m_devAddr;
     xfer.ep_addr = 0;
     xfer.result = XFER_RESULT_INVALID;
@@ -949,14 +949,14 @@ XDeviceUsbTransferResult XDeviceUsbHost_platformDeviceControlTransfer(
     if (request->m_length && !data) return XDeviceUsbTransferResult_InvalidArgument;
     if (capacity < request->m_length) return XDeviceUsbTransferResult_InvalidArgument;
 
-    memset(&treq, 0, sizeof(treq));
+    XMemset(&treq, 0, sizeof(treq));
     treq.bmRequestType = request->m_requestType;
     treq.bRequest = request->m_request;
     treq.wValue = request->m_value;
     treq.wIndex = request->m_index;
     treq.wLength = request->m_length;
 
-    memset(&xfer, 0, sizeof(xfer));
+    XMemset(&xfer, 0, sizeof(xfer));
     xfer.daddr = d->m_devAddr;
     xfer.ep_addr = 0;
     xfer.result = XFER_RESULT_INVALID;

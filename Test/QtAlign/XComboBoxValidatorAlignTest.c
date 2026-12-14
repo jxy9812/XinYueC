@@ -73,7 +73,9 @@
 #include "XComboBox.h"
 #include "XLineEdit.h"
 #include "XLineControl.h"            /* hasAcceptableInput/fixup 门禁口径。 */
+#include "XCompleter.h"              /* 键盘采纳 activated 对。 */
 #include "XRegularExpressionValidator.h" /* §B10 现成校验器（正则）。 */
+#include "XValidator.h"              /* XRegularExpressionValidatorAdapter。 */
 #include "XRegularExpression.h"      /* 造校验器表达式。 */
 #include "XImage.h"                  /* 图标夹具 + XWidget_grab 像素断言。 */
 #include "XIcon.h"                   /* 图标可解码性探针。 */
@@ -82,6 +84,8 @@
 #include "XFont.h"
 #include "XWidget.h"
 #include "XObject.h"
+#include "XObject_Protected.h" /* XObject_event_base（键盘事件注入）。 */
+#include "XAbstractItemModel.h"
 #include "XVarList.h"
 #include "XString.h"
 #include "XClass.h"
@@ -405,6 +409,25 @@ XQ_TEST(XComboBox, validatorWiredIntoLineEdit)
         XClassDelete((XClass*)v2);
     }
 
+    /* Qt 等价的类型化入口 setValidator_2 立即装到行编辑（qcombobox.cpp:
+       1914-1919），不透明入口则按零解引用契约只存不装——下面这组断言
+       锁死「可编辑时类型化入口真装、读取面回读同一对象」。 */
+    {
+        XRegularExpressionValidator* typedRegex = xqcv_regexValidator("[0-9]+");
+        XRegularExpressionValidatorAdapter* typedAd;
+        XLineEdit* edit;
+        XQ_REQUIRE(typedRegex != NULL);
+        typedAd = XRegularExpressionValidatorAdapter_create(typedRegex);
+        XQ_REQUIRE(typedAd != NULL);
+        XComboBox_setValidator_2(cb, (XValidator*)typedAd);
+        edit = XComboBox_lineEdit(cb);
+        XQ_REQUIRE(edit != NULL);
+        XQ_CHECK(XLineEdit_validatorObject(edit) == (XValidator*)typedAd);
+        XQ_CHECK(XComboBox_validator(cb) == (void*)typedAd);
+        XClassDelete((XClass*)typedAd);
+        XClassDelete((XClass*)typedRegex);
+    }
+
     /* 不透明承载入口传任意载荷：保存但不接线（零解引用 ⇒ 不越界读）。
      * 既有回归锁就传 `static int` 地址与组合框自身指针（见文件头注记）。 */
     XComboBox_setValidator(cb, &dummyCarrier);
@@ -482,6 +505,39 @@ static XLineEditValidatorState xqcv_alwaysAccept(XLineEdit* edit,
 {
     (void)edit; (void)text; (void)userData;
     return XLineEditValidatorState_Acceptable;
+}
+
+/** @brief Qt 6.8 validator() 回读行编辑（qcombobox.cpp:1927-1930）：
+ *  外部安装的编辑框自带**类型化**校验器时，组合框读得到；旧实现只读
+ *  本壳 m_validator ⇒ 假 NULL。不透明入口仍按零解引用契约只存不装。
+ */
+XQ_TEST(XComboBox, validatorReadsInstalledLineEdit)
+{
+    XComboBox* cb = XComboBox_create(NULL, 0);
+    XLineEdit* ext;
+    XRegularExpressionValidator* v;
+    XRegularExpressionValidatorAdapter* ad;
+    XQ_REQUIRE(cb != NULL);
+    v = xqcv_regexValidator("[A-Z][0-9]");
+    XQ_REQUIRE(v != NULL);
+    ad = XRegularExpressionValidatorAdapter_create(v);
+    XQ_REQUIRE(ad != NULL);
+
+    ext = XLineEdit_create(NULL, 0);
+    XQ_REQUIRE(ext != NULL);
+    XComboBox_setEditable(cb, true);
+    XLineEdit_setValidator_2(ext, (XValidator*)ad);
+    XComboBox_setLineEdit(cb, ext);
+    XCoreApplication_processEvents(XEventLoop_AllEvents);
+    XQ_CHECK_MSG(XComboBox_validator(cb) == (void*)ad,
+                 "validator() 应回读行编辑的类型化校验器（Qt :1927-1930）");
+    XQ_CHECK_MSG(XComboBox_validatorObject(cb) == (XValidator*)ad,
+                 "类型化读取面同样以行编辑为准");
+    /* 本壳未持有 ⇒ 清掉并不碰外部行编辑对象本身之外的内容（组合框析构
+       会删外框；适配器/正则独立释放）。 */
+    XClassDelete((XClass*)cb);
+    XClassDelete((XClass*)ad);
+    XClassDelete((XClass*)v);
 }
 
 XQ_TEST(XComboBox, externalLineEditHookPreserved)
@@ -990,6 +1046,61 @@ XQ_TEST(XComboBox, placeholderAffectsBothHints)
                      "长占位也应撑宽 minimumSizeHint（Qt :380-382 在分支之外）");
     }
     XClassDelete((XClass*)cb);
+}
+
+/** @brief 键盘 Return 采纳补全候选时成对发 activated（Qt 6.8
+ *  qcompleter.cpp:1394-1400）。锁 XLineControl 的键盘采纳路径真调用
+ *  XCompleter_acceptCurrent（旧实现只写回文本，零发射）。 */
+static int xqcv_activatedCount = 0;
+static void xqcv_activatedSlot(XObject* sender, XVarList* args)
+{
+    (void)sender;
+    (void)args;
+    ++xqcv_activatedCount;
+}
+
+XQ_TEST(XComboBox, lineEditCompleterKeyboardAcceptEmitsActivated)
+{
+    XAbstractItemModel* model = XAbstractItemModel_create();
+    XLineEdit* edit = XLineEdit_create(NULL, 0);
+    XCompleter* comp = XCompleter_create_2(model, NULL);
+    XWidget* popup;
+    XKeyEvent* ke;
+    XQ_REQUIRE(model != NULL && edit != NULL && comp != NULL);
+    XAbstractItemModel_setDimension(model, 2, 1);
+    XAbstractItemModel_setData_2(model, 0, 0, "alpha");
+    XAbstractItemModel_setData_2(model, 1, 0, "beta");
+    XLineEdit_setCompleter(edit, comp);
+    XCompleter_setWidget(comp, (XWidget*)edit);
+    XObject_connect((XObject*)comp,
+                    (size_t)XCompleter_activated_signal(NULL, NULL),
+                    (XObject*)comp, xqcv_activatedSlot,
+                    XConnectionType_Direct);
+    /* 成对发射的第二路：activatedIndex(int)；旧用例只连了文本路却断言
+     * 计数 2（少连一路），本批补上。 */
+    XObject_connect((XObject*)comp,
+                    (size_t)XCompleter_activatedIndex_signal(NULL, 0, 0),
+                    (XObject*)comp, xqcv_activatedSlot,
+                    XConnectionType_Direct);
+    XWidget_show((XWidget*)edit);
+    XCompleter_setCompletionPrefix_2(comp, "a");
+    XCompleter_complete(comp);
+    popup = XCompleter_popup(comp);
+    XQ_REQUIRE(popup != NULL);
+    XQ_CHECK(XWidget_isVisible(popup));
+
+    xqcv_activatedCount = 0;
+    ke = XKeyEvent_create(XEVENT_TYPE_KEY_PRESS, (int)XKey_Return, 0);
+    XQ_REQUIRE(ke != NULL);
+    XCoreApplication_sendEvent((XObject*)edit, (XEvent*)ke);
+    XClassDelete((XEvent*)ke);
+    /* activatedIndex + activated(text) 各一次。 */
+    XQ_EQ_I64(xqcv_activatedCount, 2);
+
+    XClassDelete((XClass*)comp);
+    XClassDelete((XClass*)edit);
+    XClassDelete((XClass*)model);
+    XCoreApplication_sendPostedEvents(NULL, XEVENT_TYPE_DEFERRED_DELETE);
 }
 
 #endif /* XGUI_ON && XWIDGET_ON && XCOMBOBOX_ON && XLINEEDIT_ON &&

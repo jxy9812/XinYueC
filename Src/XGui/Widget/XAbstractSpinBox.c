@@ -43,6 +43,7 @@
  * spinbox_styleHint 的入参表达式（取不到样式时只回落缺省值）。 */
 #include "XStyle.h"
 #include "XStyleOption.h"
+#include "XPainter.h"    /* 基类 sizeHint/minimumSizeHint 量特殊值文本宽 */
 #include <limits.h>
 #include "XHoverEvent.h" /* 悬停事件族：QAbstractSpinBox::event 的 Hover*
                           * 分支（qabstractspinbox.cpp:763-766）；不随
@@ -99,6 +100,10 @@ static void  VXAbstractSpinBox_timerEvent(XObject* self, XTimerEvent* event);
 
 static void spinbox_forwardEditingFinished(XObject* sender, XVarList* args);
 static void spinbox_syncEditFieldGeometry(XAbstractSpinBox* self);
+/* 基类 sizeHint/minimumSizeHint 虚槽（EXWidget_SizeHint/MinimumSizeHint，
+   对标 QAbstractSpinBox::sizeHint/minimumSizeHint 在基类实现）。 */
+static XSize VXAbstractSpinBox_sizeHintSlot(const XWidget* self);
+static XSize VXAbstractSpinBox_minimumSizeHintSlot(const XWidget* self);
 
 /* ==================== §validator 类型化校验器消费（对标 QSpinBoxValidator 桥） ==================== */
 /*
@@ -609,6 +614,20 @@ static void VXAbstractSpinBox_changeEvent(XWidget* self, XEvent* event)
     case XEVENT_TYPE_FONT_CHANGE:
     case XEVENT_TYPE_STYLE_CHANGE:
         spinbox_invalidateSizeHints(spin, true);
+        break;
+    /* [2026-12-11 第五波 WIDGET] Qt QAbstractSpinBox::event 的
+     * ApplicationLayoutDirectionChange/LayoutDirectionChange 分支
+     * （qabstractspinbox.cpp:759-760）重算行编辑几何。X 侧这两个事件
+     * 经 XWidget_event_base 路由到 changeEvent，故在此重算；此前无此
+     * 分支 ⇒ 改读写方向后编辑框仍停在旧几何（按钮列左右不翻转）。 */
+    case XEVENT_TYPE_APPLICATION_LAYOUT_DIRECTION_CHANGE:
+    case XEVENT_TYPE_LAYOUT_DIRECTION_CHANGE:
+        if (spin->m_lineEdit &&
+            XWidget_layoutDirection((XWidget*)spin->m_lineEdit) !=
+                XWidget_layoutDirection((XWidget*)spin))
+            XWidget_setLayoutDirection((XWidget*)spin->m_lineEdit,
+                                       XWidget_layoutDirection((XWidget*)spin));
+        spinbox_syncEditFieldGeometry(spin);
         break;
     default:
         break;
@@ -1327,6 +1346,13 @@ XVtable* XAbstractSpinBox_class_init(void)
     XVTABLE_INHERIT_XCLASS(XWidget);
     XVTABLE_ADD_FUNC_LIST_DEFAULT(protectedSlots);
 
+    /* [2026-12-11 第五波 WIDGET] 基类 sizeHint/minimumSizeHint：Qt 在
+     * QAbstractSpinBox 实现并注册为虚函数（qabstractspinbox.cpp:866/904），
+     * 未覆写的派生类可直接回落；此前只有 XSpinBox/XDateTimeEdit 自己注册。 */
+    XVTABLE_OVERLOAD_DEFAULT(EXWidget_SizeHint, VXAbstractSpinBox_sizeHintSlot);
+    XVTABLE_OVERLOAD_DEFAULT(EXWidget_MinimumSizeHint,
+                             VXAbstractSpinBox_minimumSizeHintSlot);
+
     XVTABLE_OVERLOAD_DEFAULT(EXWidget_ResizeEvent, VXAbstractSpinBox_resizeEvent);
     XVTABLE_OVERLOAD_DEFAULT(EXWidget_ChangeEvent, VXAbstractSpinBox_changeEvent);
     XVTABLE_OVERLOAD_DEFAULT(EXWidget_KeyPressEvent, VXAbstractSpinBox_keyPressEvent);
@@ -1580,12 +1606,11 @@ void XAbstractSpinBox_setSpecialValueText(XAbstractSpinBox* self,
 {
     if (!self) return;
     if (!text) text = "";
-    {
-        const char* cur = self->m_specialValueText
-            ? XString_toUtf8(self->m_specialValueText) : NULL;
-        if (cur && XStrcmp(cur, text) == 0) return;
-        if (!cur && text[0] == '\0') return;
-    }
+    /* [2026-12-11 第五波 WIDGET] Qt 的 setSpecialValueText 无同值早退
+     * （qabstractspinbox.cpp:241-249）：无条件赋值 → 清 cachedSizeHint →
+     * clearCache → updateEdit。同值调用仍刷新显示，故不做早退；此前本库
+     * 的同值 return 会让「外部改乱行编辑文本后再 setSpecialValueText(同值)」
+     * 无法收敛回特殊值文本（Qt 会收敛）。 */
     if (!self->m_specialValueText)
         self->m_specialValueText = XString_create();
     if (self->m_specialValueText)
@@ -1909,6 +1934,70 @@ const char* XAbstractSpinBox_suffixText_base(const XAbstractSpinBox* self)
 void* XAbstractSpinBox_editingFinished_signal(XAbstractSpinBox* self)
 {
     return (void*)(size_t)XAbstractSpinBox_editingFinished_signal;
+}
+
+/* ==================== 基类尺寸提示虚槽（对标 QAbstractSpinBox 基类实现） ==================== */
+
+/** @brief 按 Qt QAbstractSpinBox::sizeHint/minimumSizeHint 口径算基类提示。
+ *  @details Qt 两函数都在基类实现（qabstractspinbox.cpp:866/904），派生类
+ *           不重载即可回落。本库此前基类无 EXWidget_SizeHint/MinimumSizeHint
+ *           覆写，只有 XSpinBox/XDateTimeEdit 各自注册 ⇒ 裸基类（及未覆写
+ *           的派生类）只能读 XWidget 的推送缓存（构造期未设 ⇒ -1），特殊值
+ *           文本变化对尺寸完全不可见。现经本槽补齐基类语义：宽取内嵌行编辑
+ *           提示与特殊值文本度量者，加光标 2px 与外框；高取行编辑提示高。
+ *           数值量程探针（textFromValue(min/max)）属派生类值域，由 XSpinBox
+ *           等自己覆写，与本基类槽互不冲突。 */
+static XSize spinbox_baseBuildHint(const XAbstractSpinBox* self, bool minimum)
+{
+    XSize out;
+    XSize editHint;
+    XLineEdit* edit;
+    int w;
+    int h;
+    if (!self) { XSize_init(&out, -1, -1); return out; }
+    edit = self->m_lineEdit;
+    if (edit)
+        editHint = minimum ? XWidget_minimumSizeHint_base((XWidget*)edit)
+                           : XWidget_sizeHint_base((XWidget*)edit);
+    else
+        XSize_init(&editHint, 0, 0);
+    w = editHint.width > 0 ? editHint.width : 0;
+    /* 特殊值文本单独量（Qt sizeHint :886-889 / minimumSizeHint :926-929：
+     * 不追加前后缀，整段替换显示时前后缀让位）。 */
+    if (self->m_specialValueText) {
+        const char* sp = XString_toUtf8(self->m_specialValueText);
+        if (sp && sp[0]) {
+            XFont font = XWidget_font((const XWidget*)self);
+            int sw = XPainter_textWidth(&font, sp);
+            XClassDeinit(&font);
+            if (sw > w) w = sw;
+        }
+    }
+    w += 2; /* 光标闪烁位（Qt sizeHint :890 / minimumSizeHint :930 `w += 2`）。 */
+    h = editHint.height > 0 ? editHint.height : 14;
+    {
+        int fw = XAbstractSpinBox_frameWidthFor(self);
+        XSize_init(&out, w + 2 * fw, h + 2 * fw);
+    }
+    return out;
+}
+
+static XSize VXAbstractSpinBox_sizeHintSlot(const XWidget* self)
+{
+    XAbstractSpinBox* spin = (XAbstractSpinBox*)self;
+    if (!spin) { XSize out; XSize_init(&out, -1, -1); return out; }
+    if (spin->m_cachedSizeHint.width < 0)
+        spin->m_cachedSizeHint = spinbox_baseBuildHint(spin, false);
+    return spin->m_cachedSizeHint;
+}
+
+static XSize VXAbstractSpinBox_minimumSizeHintSlot(const XWidget* self)
+{
+    XAbstractSpinBox* spin = (XAbstractSpinBox*)self;
+    if (!spin) { XSize out; XSize_init(&out, -1, -1); return out; }
+    if (spin->m_cachedMinimumSizeHint.width < 0)
+        spin->m_cachedMinimumSizeHint = spinbox_baseBuildHint(spin, true);
+    return spin->m_cachedMinimumSizeHint;
 }
 
 /* ==================== 尺寸提示族共用预算 ==================== */

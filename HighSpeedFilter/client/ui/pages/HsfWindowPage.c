@@ -50,6 +50,7 @@
  * @author     XinYueC 团队
  ******************************************************************************/
 #include <stdio.h>
+#include "XMemory.h"
 #include <string.h>
 #include <stdlib.h>
 #include "XGuiConfig.h"
@@ -1872,7 +1873,7 @@ XWidget* hsf_page_window_build(XWidget* parent,
                                          DemoPageStatusFn status, void* user)
 {
     /* demo 单实例：重复 build 前清空登记表（旧页面随旧父链析构）。 */
-    memset(&s_wn, 0, sizeof(s_wn));
+    XMemset(&s_wn, 0, sizeof(s_wn));
     s_wn.m_status = status;
     s_wn.m_user = user;
     if (!parent) return (XWidget*)0;

@@ -607,7 +607,7 @@ static void analog_showEditDialog(XWidget* parent, int index)
     if (!parent || index < 0 || index >= s_analog.m_count) return;
     dlg = XDialog_create(parent, 0);
     if (!dlg) return;
-    memset(&s_editCtx, 0, sizeof(s_editCtx));
+    XMemset(&s_editCtx, 0, sizeof(s_editCtx));
     s_editCtx.m_dlg = dlg;
     s_editCtx.m_index = index;
     canConvert = (s_analog.m_points[index].m_raw != 0);
@@ -725,7 +725,7 @@ static void analog_showEditDialog(XWidget* parent, int index)
     XWidget_setFixedSize((XWidget*)dlg, 360, 240);
     XDialog_exec(dlg);
     /* exec 返回后对话框生命周期由父子链回收（挂 parent 级联释放）。 */
-    memset(&s_editCtx, 0, sizeof(s_editCtx));
+    XMemset(&s_editCtx, 0, sizeof(s_editCtx));
 }
 
 /**
@@ -1373,7 +1373,7 @@ XWidget* HsfMonitorAnalog_create(XWidget* parent, HsfMenuNavFn navFn,
     self = (HsfMonitorAnalog*)XMemory_malloc(sizeof(HsfMonitorAnalog),
                                              XCLASS_DEFAULT_MEMORY_TYPE);
     if (!self) return NULL;
-    memset(self, 0, sizeof(*self));
+    XMemset(self, 0, sizeof(*self));
     XWidget_init(&self->m_base, parent, 0);
     Set_Class_Memory(self, XCLASS_DEFAULT_MEMORY_TYPE);
     Set_Class_IsHeap(self, true); /* 整块随主窗级联释放。 */
@@ -1387,7 +1387,7 @@ XWidget* HsfMonitorAnalog_create(XWidget* parent, HsfMenuNavFn navFn,
         XFree_System(self);
         return NULL;
     }
-    memset(board, 0, sizeof(*board));
+    XMemset(board, 0, sizeof(*board));
     XWidget_init(&board->m_base, &self->m_base, 0);
     XClassSetVtable(board, HsfAnalogBoard);
     Set_Class_Memory(board, XCLASS_DEFAULT_MEMORY_TYPE);
@@ -1486,7 +1486,7 @@ void HsfMonitorAnalog_setCount(int count)
             (size_t)count * sizeof(HsfAnalogPoint),
             XCLASS_DEFAULT_MEMORY_TYPE);
         if (!next) return; /* 分配失败保持旧模型（安全降级）。 */
-        memset(next, 0, (size_t)count * sizeof(HsfAnalogPoint));
+        XMemset(next, 0, (size_t)count * sizeof(HsfAnalogPoint));
         /* 共同前缀逐点迁移（深拷指针随结构体走；扩点新增 0 值卡）。 */
         for (i = 0; i < count && i < s_analog.m_count; ++i)
             next[i] = s_analog.m_points[i];
@@ -1574,12 +1574,12 @@ void HsfMonitorAnalog_setEngineering(int index, double value, const char* unit,
     if (newUnit[0]) {
         size_t bytes = strlen(newUnit) + 1;
         p->m_engUnit = (char*)XMemory_malloc(bytes, XCLASS_DEFAULT_MEMORY_TYPE);
-        if (p->m_engUnit) memcpy(p->m_engUnit, newUnit, bytes);
+        if (p->m_engUnit) XMemcpy(p->m_engUnit, newUnit, bytes);
     }
     if (newNote[0]) {
         size_t bytes = strlen(newNote) + 1;
         p->m_engNote = (char*)XMemory_malloc(bytes, XCLASS_DEFAULT_MEMORY_TYPE);
-        if (p->m_engNote) memcpy(p->m_engNote, newNote, bytes);
+        if (p->m_engNote) XMemcpy(p->m_engNote, newNote, bytes);
     }
     p->m_eng = value;
     analog_invalidateCard(index);
@@ -1625,7 +1625,7 @@ void HsfMonitorAnalog_setName(int index, const char* name)
         size_t bytes = strlen(name) + 1;
         copy = (char*)XMemory_malloc(bytes, XCLASS_DEFAULT_MEMORY_TYPE);
         if (!copy) return;
-        memcpy(copy, name, bytes);
+        XMemcpy(copy, name, bytes);
     }
     XFree_System(s_analog.m_points[index].m_name);
     s_analog.m_points[index].m_name = copy;
@@ -1657,7 +1657,7 @@ void HsfMonitorAnalog_setUnit(int index, const char* unit)
         size_t bytes = strlen(unit) + 1;
         copy = (char*)XMemory_malloc(bytes, XCLASS_DEFAULT_MEMORY_TYPE);
         if (!copy) return;
-        memcpy(copy, unit, bytes);
+        XMemcpy(copy, unit, bytes);
     }
     XFree_System(s_analog.m_points[index].m_unit);
     s_analog.m_points[index].m_unit = copy;

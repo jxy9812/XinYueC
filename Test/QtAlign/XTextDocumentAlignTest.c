@@ -37,6 +37,7 @@
 #include "XClass.h"
 #include "XString.h"
 #include "XStringUtils.h"
+#include "XUtf8StringView.h"
 #include "XVarList.h"
 #include "XMemory.h"
 
@@ -1375,20 +1376,47 @@ XQ_TEST(XTextDocument, htmlStyleBlockAuthorSheet)
     if (f.fontFamily) XClassDelete((XClass*)f.fontFamily);
     if (f.anchorHref) XClassDelete((XClass*)f.anchorHref);
 
-    /* ⑪ 来源数上限 8：第 9 个非空块整块忽略（记日志），不得越界、
-     * 也不得覆盖前面来源；首块红仍胜。 */
+    /* ⑪ [B9/SP-04 2026-12-08；返修-B9 2026-12-09 强化] 来源数上限
+     * 8→32（倍增）**逐值钉住恰好 32**：
+     *  - 前 31 个块是互不命中的中性规则（把目标规则顶到第 32 个来源）；
+     *  - 第 32 个块 `p{color:#00ff00}` 命中正文 ⇒ 上限 ≥32 才绿
+     *    （上限 8/12/31 时该块整块丢弃 ⇒ 正文黑，本断言红）；
+     *  - 第 33 个块 `#q{color:#0000ff}` 特异性更高：若被收进级联必然
+     *    压过绿 ⇒ 上限 >32 时正文蓝（本断言红）。
+     *  ⇒ 只有「恰好 32」能同时满足两条。
+     *  [复核实测] 旧版用例（8 红 + 第 9 块蓝）对上限 8 与上限 32 的
+     *  实现**都判通过**（首 8 块红已满足断言）⇒ 对 8→32 完全不敏感；
+     *  现按「第 32 来源必须生效 + 第 33 来源必须被拒」重写。 */
     XTextDocument_setHtml(
         doc,
-        "<style>p{color:#ff0000}</style><style>p{color:#00ff00}</style>"
-        "<style>p{color:#ff0000}</style><style>p{color:#00ff00}</style>"
-        "<style>p{color:#ff0000}</style><style>p{color:#00ff00}</style>"
-        "<style>p{color:#ff0000}</style><style>p{color:#00ff00}</style>"
-        "<style>p{color:#0000ff}</style><p>x</p>");
-    XTextDocument_charFormatAt(doc, 0, &f);
-    XQ_CHECK_MSG(f.fgColor == 0xFFFF0000u,
-                 "第 9 个 style 块应被忽略（实得 0x%08X）", f.fgColor);
-    if (f.fontFamily) XClassDelete((XClass*)f.fontFamily);
-    if (f.anchorHref) XClassDelete((XClass*)f.anchorHref);
+        "<style>.z0{color:#ff0000}</style><style>.z1{color:#ff0000}</style>"
+        "<style>.z2{color:#ff0000}</style><style>.z3{color:#ff0000}</style>"
+        "<style>.z4{color:#ff0000}</style><style>.z5{color:#ff0000}</style>"
+        "<style>.z6{color:#ff0000}</style><style>.z7{color:#ff0000}</style>"
+        "<style>.z8{color:#ff0000}</style><style>.z9{color:#ff0000}</style>"
+        "<style>.z10{color:#ff0000}</style><style>.z11{color:#ff0000}</style>"
+        "<style>.z12{color:#ff0000}</style><style>.z13{color:#ff0000}</style>"
+        "<style>.z14{color:#ff0000}</style><style>.z15{color:#ff0000}</style>"
+        "<style>.z16{color:#ff0000}</style><style>.z17{color:#ff0000}</style>"
+        "<style>.z18{color:#ff0000}</style><style>.z19{color:#ff0000}</style>"
+        "<style>.z20{color:#ff0000}</style><style>.z21{color:#ff0000}</style>"
+        "<style>.z22{color:#ff0000}</style><style>.z23{color:#ff0000}</style>"
+        "<style>.z24{color:#ff0000}</style><style>.z25{color:#ff0000}</style>"
+        "<style>.z26{color:#ff0000}</style><style>.z27{color:#ff0000}</style>"
+        "<style>.z28{color:#ff0000}</style><style>.z29{color:#ff0000}</style>"
+        "<style>.z30{color:#ff0000}</style>"
+        "<style>p{color:#00ff00}</style>"
+        "<style>#q{color:#0000ff}</style>"
+        "<p id=\"q\">x</p>");
+    {
+        /* 判据读**片段格式**（级联落片段；charFormatAt 是插入点继承格式）。 */
+        const XTDFragment* pf = xtd_frag(doc, 0, 0);
+        XQ_REQUIRE(pf != NULL);
+        XQ_CHECK_MSG(pf->fmt.fgColor == 0xFF00FF00u,
+                     "第 32 个 <style> 块必须生效：p 应绿（实得 0x%08X；"
+                     "黑=来源上限不足，蓝=第 33 块泄漏进级联）",
+                     pf->fmt.fgColor);
+    }
 
     XClassDelete((XClass*)doc);
 }
@@ -1562,6 +1590,772 @@ XQ_TEST(XTextDocument, htmlSingleContentsChange)
     XFree_System(plain);
 
     XClassDelete((XClass*)doc);
+}
+
+/* ==================== [B9/SP-04 2026-12-08] HTML/CSS 解析面残差收口 ==================== */
+
+/**
+ * @brief [B9①] 内联嵌套栈倍增扩容：20 层嵌套内联标签全部正确解析；
+ *        超过 128 层顶后按溢出平衡丢弃（不崩、文本完整、收尾打日志）。
+ * @details Qt 的解析节点栈无上限（std::vector）；本层初容 16、倍增至
+ *          128。锁定判据：第 17~20 层（旧 16 层顶会整标签忽略的深度）
+ *          的格式（underline/strikeOut/superScript/背景色）必须生效。
+ */
+XQ_TEST(XTextDocument, htmlInlineStackDoublingTwentyLevels)
+{
+    XTextDocument* doc = XTextDocument_create();
+    const XTDFragment* f;
+    char html[4096]; /* 200 对 <b>/</b> ≈ 1801 字节，留足余量。 */
+    size_t o = 0;
+    int i;
+    char* plain;
+
+    XQ_REQUIRE(doc != NULL);
+
+    /* 16 层 <b>/<i>（初容量内）+ 第 17~20 层 u/s/sup/带背景 span
+     * ⇒ 旧 16 层顶会把这四层的格式丢掉，新倍增栈必须全保。 */
+    for (i = 0; i < 16; ++i) {
+        const char* t = (i % 2 == 0) ? "<b>" : "<i>";
+        o += (size_t)sprintf(html + o, "%s", t);
+    }
+    o += (size_t)sprintf(html + o,
+                         "<u><s><sup>"
+                         "<span style=\"background-color:#0000ff\">deep"
+                         "</span></sup></s></u>");
+    for (i = 15; i >= 0; --i)
+        o += (size_t)sprintf(html + o, "%s", (i % 2 == 0) ? "</b>" : "</i>");
+    html[o] = '\0';
+    XQ_CHECK(o < sizeof(html));
+
+    XTextDocument_setHtml(doc, html);
+    plain = XTextDocument_toPlainText(doc);
+    XQ_REQUIRE(plain != NULL);
+    XQ_EQ_STR(plain, "deep");
+    XFree_System(plain);
+
+    f = xtd_frag(doc, 0, 0);
+    XQ_REQUIRE(f != NULL);
+    XQ_CHECK_MSG(f->fmt.bold != 0, "第 1 层 b 应生效（bold）");
+    XQ_CHECK_MSG(f->fmt.italic != 0, "第 2 层 i 应生效（italic）");
+    XQ_CHECK_MSG(f->fmt.underline != 0,
+                 "第 17 层 u 应生效（倍增扩容后 20 层全保）");
+    XQ_CHECK_MSG(f->fmt.strikeOut != 0, "第 18 层 s 应生效");
+    XQ_CHECK_MSG(f->fmt.superScript != 0, "第 19 层 sup 应生效");
+    XQ_CHECK_MSG(f->fmt.bgColor == 0xFF0000FFu,
+                 "第 20 层 span 背景应生效（实得 0x%08X）", f->fmt.bgColor);
+
+    /* 超顶溢出（128 层之后仍开标签）：不崩、文本完整、内层格式按
+     * 已压栈的最深层生效；收尾由解析器统一打一条溢出日志（stdout
+     * 可见，运行 `--test qt-align --filter=htmlInlineStackDoubling`
+     * 时 grep「内联嵌套超出」即可复核）。 */
+    o = 0;
+    for (i = 0; i < 200; ++i)
+        o += (size_t)sprintf(html + o, "<b>");
+    o += (size_t)sprintf(html + o, "x");
+    for (i = 0; i < 200; ++i)
+        o += (size_t)sprintf(html + o, "</b>");
+    html[o] = '\0';
+    XTextDocument_setHtml(doc, html);
+    plain = XTextDocument_toPlainText(doc);
+    XQ_REQUIRE(plain != NULL);
+    XQ_EQ_STR(plain, "x");
+    XFree_System(plain);
+    f = xtd_frag(doc, 0, 0);
+    XQ_REQUIRE(f != NULL);
+    XQ_CHECK_MSG(f->fmt.bold != 0, "溢出场景最深已压栈层的 bold 仍生效");
+
+    XClassDelete((XClass*)doc);
+}
+
+/**
+ * @brief [B9②] `<style>` 来源上限 8→32（倍增）：12 个 style 块全部生效。
+ * @details 12 个块各定义一个 class 的独立颜色，12 个段落各命中其一；
+ *          逐段断言颜色 ⇒ 每个来源都真实参与级联（不只是没崩）。
+ */
+XQ_TEST(XTextDocument, htmlStyleSourceCapDoublingTwelveBlocks)
+{
+    XTextDocument* doc = XTextDocument_create();
+    char html[2048];
+    size_t o = 0;
+    int i;
+
+    XQ_REQUIRE(doc != NULL);
+    for (i = 0; i < 12; ++i) {
+        /* 第 i 块：.cN{color:#NN0000}（红通道 N=0x41..0x4C 互异）。 */
+        o += (size_t)sprintf(html + o, "<style>.c%d{color:#%02X0000}</style>",
+                             i, 0x41 + i);
+    }
+    for (i = 0; i < 12; ++i)
+        o += (size_t)sprintf(html + o, "<p class=\"c%d\">t%d</p>", i, i);
+    html[o] = '\0';
+    XQ_CHECK(o < sizeof(html));
+
+    XTextDocument_setHtml(doc, html);
+    for (i = 0; i < 12; ++i) {
+        /* 段落 i = 文档块 i（每段一块）；经片段格式读（charFormatAt 的
+         * 实参是**文档字符位置**不是块号，块 i 首字符位置=3i——每段
+         * "tN" 两字节 + 一个块分隔符）。 */
+        const XTDFragment* pf = xtd_frag(doc, i, 0);
+        XQ_REQUIRE(pf != NULL);
+        XQ_CHECK_MSG(pf->fmt.fgColor ==
+                         (0xFF000000u | ((uint32_t)(0x41 + i) << 16)),
+                     "第 %d 个 style 块应生效（实得 0x%08X 期望 0x%08X）",
+                     i + 1, pf->fmt.fgColor,
+                     0xFF000000u | ((uint32_t)(0x41 + i) << 16));
+    }
+
+    XClassDelete((XClass*)doc);
+}
+
+/**
+ * @brief [B9④] CSS 盒面三属性：margin/padding（简写+长手）与
+ *        line-height（%/px/无单位）解析后可查（块级 getter）。
+ * @details Qt：margin/padding 简写按 top/right/bottom/left 展开
+ *          （qcssparser.cpp:448-470，extractBox :528-557），长手覆盖简写；
+ *          line-height 的 % ⇒ 比例档、px ⇒ 固定档、无单位纯数 ⇒ ×100
+ *          比例档（qtexthtmlparser.cpp:1284-1311）。绘制端不消费
+ *          （leftover 登记），本锁钉「解析后可查」。
+ */
+XQ_TEST(XTextDocument, htmlCssBoxProperties)
+{
+    XTextDocument* doc = XTextDocument_create();
+
+    XQ_REQUIRE(doc != NULL);
+
+    /* ① 内联 style 简写 + 长手覆盖：margin:10px 20px（上下 10 左右 20），
+     *    padding:4px 四边 4；margin-left 长手覆盖为 7。 */
+    XTextDocument_setHtml(
+        doc, "<p style=\"margin:10px 20px;padding:4px;margin-left:7px;"
+             "line-height:150%\">x</p>");
+    XQ_CHECK_MSG(XTextDocument_blockMarginSet(doc, 0, (int)XTDBoxSide_Top),
+                 "margin-top 应已设");
+    XQ_CHECK_MSG(XTextDocument_blockMargin(doc, 0, (int)XTDBoxSide_Top) == 10.0,
+                 "margin-top=10（实得 %g）",
+                 XTextDocument_blockMargin(doc, 0, (int)XTDBoxSide_Top));
+    XQ_CHECK_MSG(XTextDocument_blockMargin(doc, 0, (int)XTDBoxSide_Bottom) ==
+                     10.0,
+                 "简写两值 -> bottom=首值（实得 %g）",
+                 XTextDocument_blockMargin(doc, 0, (int)XTDBoxSide_Bottom));
+    XQ_CHECK_MSG(XTextDocument_blockMargin(doc, 0, (int)XTDBoxSide_Right) ==
+                     20.0,
+                 "简写两值 -> right=次值（实得 %g）",
+                 XTextDocument_blockMargin(doc, 0, (int)XTDBoxSide_Right));
+    XQ_CHECK_MSG(XTextDocument_blockMargin(doc, 0, (int)XTDBoxSide_Left) == 7.0,
+                 "长手 margin-left 覆盖简写（实得 %g）",
+                 XTextDocument_blockMargin(doc, 0, (int)XTDBoxSide_Left));
+    XQ_CHECK_MSG(XTextDocument_blockPaddingSet(doc, 0, (int)XTDBoxSide_Left) &&
+                     XTextDocument_blockPadding(doc, 0, (int)XTDBoxSide_Left) ==
+                         4.0 &&
+                     XTextDocument_blockPadding(doc, 0,
+                                                (int)XTDBoxSide_Top) == 4.0,
+                 "padding:4px 四边生效");
+    XQ_CHECK_MSG(XTextDocument_blockLineHeightType(
+                     doc, 0) == (int)XTDLineHeightType_Proportional &&
+                     XTextDocument_blockLineHeight(doc, 0) == 150.0,
+                 "line-height:150%% -> 比例档 150（实得 type=%d v=%g）",
+                 XTextDocument_blockLineHeightType(doc, 0),
+                 XTextDocument_blockLineHeight(doc, 0));
+
+    /* ② px 固定档与无单位纯数（×100 比例档）；非法值不改。 */
+    XTextDocument_setHtml(doc, "<p style=\"line-height:22px\">x</p>");
+    XQ_CHECK_MSG(XTextDocument_blockLineHeightType(
+                     doc, 0) == (int)XTDLineHeightType_FixedPx &&
+                     XTextDocument_blockLineHeight(doc, 0) == 22.0,
+                 "line-height:22px -> 固定档 22（实得 type=%d v=%g）",
+                 XTextDocument_blockLineHeightType(doc, 0),
+                 XTextDocument_blockLineHeight(doc, 0));
+    XTextDocument_setHtml(doc, "<p style=\"line-height:1.5\">x</p>");
+    XQ_CHECK_MSG(XTextDocument_blockLineHeightType(
+                     doc, 0) == (int)XTDLineHeightType_Proportional &&
+                     XTextDocument_blockLineHeight(doc, 0) == 150.0,
+                 "无单位 1.5 -> ×100 比例档（实得 type=%d v=%g）",
+                 XTextDocument_blockLineHeightType(doc, 0),
+                 XTextDocument_blockLineHeight(doc, 0));
+    XTextDocument_setHtml(doc, "<p style=\"line-height:normal\">x</p>");
+    XQ_CHECK_MSG(XTextDocument_blockLineHeightType(doc, 0) ==
+                     (int)XTDLineHeightType_Unset,
+                 "line-height:normal -> 不落值（实得 type=%d）",
+                 XTextDocument_blockLineHeightType(doc, 0));
+
+    /* ③ 样式表级联同路可查：p 基线先、#id 高特异性后覆盖。 */
+    XTextDocument_setHtml(
+        doc,
+        "<style>p{margin:1px;line-height:120%}#q{margin-top:5px}</style>"
+        "<p id=\"q\">x</p>");
+    XQ_CHECK_MSG(XTextDocument_blockMargin(doc, 0, (int)XTDBoxSide_Top) == 5.0,
+                 "级联：#q{margin-top} 压 p{margin}（实得 %g）",
+                 XTextDocument_blockMargin(doc, 0, (int)XTDBoxSide_Top));
+    XQ_CHECK_MSG(XTextDocument_blockMargin(doc, 0, (int)XTDBoxSide_Right) ==
+                     1.0,
+                 "级联基线 margin 简写其余边生效（实得 %g）",
+                 XTextDocument_blockMargin(doc, 0, (int)XTDBoxSide_Right));
+    XQ_CHECK_MSG(XTextDocument_blockLineHeight(doc, 0) == 120.0,
+                 "级联 line-height:120%% 生效（实得 %g）",
+                 XTextDocument_blockLineHeight(doc, 0));
+
+    /* ④ 未设块的「未设」口径：Set=false、值 0、type=Unset。 */
+    XTextDocument_setHtml(doc, "<p>plain</p>");
+    XQ_CHECK_MSG(!XTextDocument_blockMarginSet(doc, 0, (int)XTDBoxSide_Top),
+                 "未声明 margin -> 未设");
+    XQ_CHECK_MSG(XTextDocument_blockMargin(doc, 0, (int)XTDBoxSide_Top) == 0.0,
+                 "未设 margin 值恒 0");
+    XQ_CHECK_MSG(XTextDocument_blockLineHeightType(doc, 0) ==
+                     (int)XTDLineHeightType_Unset,
+                 "未声明 line-height -> Unset");
+
+    /* ⑤ clone 继承盒面字段（深拷贝逐字段同值）。 */
+    XTextDocument_setHtml(doc, "<p style=\"margin:8px;padding:2px\">x</p>");
+    {
+        XTextDocument* copy = XTextDocument_clone(doc);
+        XQ_REQUIRE(copy != NULL);
+        XQ_CHECK_MSG(XTextDocument_blockMargin(copy, 0,
+                                               (int)XTDBoxSide_Left) == 8.0,
+                     "clone 后 margin 保持（实得 %g）",
+                     XTextDocument_blockMargin(copy, 0, (int)XTDBoxSide_Left));
+        XQ_CHECK_MSG(XTextDocument_blockPadding(copy, 0,
+                                                (int)XTDBoxSide_Top) == 2.0,
+                     "clone 后 padding 保持");
+        XClassDelete((XClass*)copy);
+    }
+
+    /* ⑥ [返修-B9 2026-12-09 复核实锅] **声明原文顺序**：后写覆盖先写。
+     * 旧实现固定「先简写、后长手」⇒ `margin-left:7px;margin:10px` 得到
+     * left=7（CSS/Qt 应为 10：qcssparser.cpp:528-557 的 extractBox
+     * 按 declarations 顺序逐条 switch，同属性后者胜）。反向顺序也必须
+     * 成立（长手在前、简写在后 ⇒ 简写胜）。 */
+    XTextDocument_setHtml(
+        doc, "<p style=\"margin-left:7px;margin:10px\">x</p>");
+    XQ_CHECK_MSG(XTextDocument_blockMargin(doc, 0, (int)XTDBoxSide_Left) ==
+                     10.0,
+                 "简写在长手之后应覆盖 left（实得 %g）",
+                 XTextDocument_blockMargin(doc, 0, (int)XTDBoxSide_Left));
+    XTextDocument_setHtml(
+        doc, "<p style=\"margin:10px;margin-left:7px\">x</p>");
+    XQ_CHECK_MSG(XTextDocument_blockMargin(doc, 0, (int)XTDBoxSide_Left) == 7.0,
+                 "长手在简写之后应覆盖 left（实得 %g）",
+                 XTextDocument_blockMargin(doc, 0, (int)XTDBoxSide_Left));
+    XQ_CHECK_MSG(XTextDocument_blockMargin(doc, 0, (int)XTDBoxSide_Top) ==
+                     10.0,
+                 "后写简写不应动未被覆盖的 top（实得 %g）",
+                 XTextDocument_blockMargin(doc, 0, (int)XTDBoxSide_Top));
+    /* line-height 同语义：取**最后**一条（Qt 的 QCss::LineHeight 分支
+     * qtexthtmlparser.cpp:1284-1311 也是逐声明应用）。 */
+    XTextDocument_setHtml(
+        doc, "<p style=\"line-height:200%;line-height:22px\">x</p>");
+    XQ_CHECK_MSG(XTextDocument_blockLineHeightType(doc, 0) ==
+                         (int)XTDLineHeightType_FixedPx &&
+                     XTextDocument_blockLineHeight(doc, 0) == 22.0,
+                 "line-height 后写覆盖先写：应 22px 固定档（实得 type=%d v=%g）",
+                 XTextDocument_blockLineHeightType(doc, 0),
+                 XTextDocument_blockLineHeight(doc, 0));
+    XTextDocument_setHtml(
+        doc, "<p style=\"line-height:22px;line-height:150%\">x</p>");
+    XQ_CHECK_MSG(XTextDocument_blockLineHeightType(doc, 0) ==
+                         (int)XTDLineHeightType_Proportional &&
+                     XTextDocument_blockLineHeight(doc, 0) == 150.0,
+                 "line-height 反向顺序同样后写胜：应 150%% 比例档"
+                 "（实得 type=%d v=%g）",
+                 XTextDocument_blockLineHeightType(doc, 0),
+                 XTextDocument_blockLineHeight(doc, 0));
+
+    XClassDelete((XClass*)doc);
+}
+
+/**
+ * @brief [B9⑤] 格内块级降级收口：`<br>` 真软换行（U+2028）与格内
+ *        h1-h6 字符级字号分级（h1 > h3 > 正文）；pre/hr/li 维持
+ *        空格并入的登记降级。
+ * @details Qt：Html_br 往当前块文本插 LineSeparator(U+2028)
+ *          （qtexthtmlparser.cpp:1092-1093），toPlainText 归一成 '\n'；
+ *          h1-h5 的字符格式带 bold + FontSizeAdjustment 步进
+ *          （qtexthtmlparser.cpp:2086-2119 + qcssparser.cpp:1136-1140），
+ *          本层按标准字号表换算 h1=24/h2=18/h3=14/h5=10 磅。
+ */
+XQ_TEST(XTextDocument, htmlCellBrSoftBreakAndHeadingGrade)
+{
+    XTextDocument* doc = XTextDocument_create();
+    const XTDFragment* f;
+    char* plain;
+
+    XQ_REQUIRE(doc != NULL);
+    XTextDocument_setHtml(
+        doc,
+        "<table><tr><td>a<br>b</td><td><h1>大</h1></td></tr>"
+        "<tr><td><h3>中</h3>正文</td></tr></table>");
+
+    /* ① 格内 <br>：toPlainText 出真换行（U+2028 归一 '\n'），
+     *    且格文本仍是同一个块（一格一块没有被拆表）。 */
+    plain = XTextDocument_toPlainText(doc);
+    XQ_REQUIRE(plain != NULL);
+    XQ_CHECK_MSG(strstr(plain, "a\nb") != NULL,
+                 "格内 <br> 应为真换行（实得 [%s]）", plain);
+    XQ_CHECK_MSG(strstr(plain, "\n大\n") != NULL &&
+                     strstr(plain, "\n中正文") != NULL,
+                 "两行两格各占一块（实得 [%s]）", plain);
+    XFree_System(plain);
+    XQ_CHECK_MSG(XTextDocument_tableAtBlock(doc, 1, NULL, NULL) >= 0,
+                 "br 后格块仍是表格单元格（表未被拆散）");
+
+    /* ② 格内 h1 字符格式：24 磅 + 粗体（Qt 字号梯度最大档）。 */
+    f = xtd_frag(doc, 2, 0);
+    XQ_REQUIRE(f != NULL);
+    XQ_CHECK_MSG((int)f->fmt.fontPointSize == 24,
+                 "格内 h1 字号=24（实得 %d）", (int)f->fmt.fontPointSize);
+    XQ_CHECK_MSG(f->fmt.bold != 0, "格内 h1 加粗（Qt font-weight:bold）");
+
+    /* ③ 格内 h3 与正文：h3=14 磅；</h3> 后正文回落缺省（压栈成域回收），
+     *    恒有 h1(24) > h3(14) > 正文(未设 0)。 */
+    f = xtd_frag(doc, 3, 0);
+    XQ_REQUIRE(f != NULL);
+    XQ_CHECK_MSG((int)f->fmt.fontPointSize == 14,
+                 "格内 h3 字号=14（实得 %d）", (int)f->fmt.fontPointSize);
+    f = xtd_frag(doc, 3, 1);
+    XQ_REQUIRE(f != NULL);
+    XQ_CHECK_MSG(f->fmt.fontPointSize == 0 && f->fmt.bold == 0,
+                 "</h3> 后正文回落缺省（实得 pt=%d bold=%d）",
+                 (int)f->fmt.fontPointSize, (int)f->fmt.bold);
+    {
+        const XTDFragment* f1 = xtd_frag(doc, 2, 0);
+        const XTDFragment* f3 = xtd_frag(doc, 3, 0);
+        XQ_REQUIRE(f1 != NULL);
+        XQ_REQUIRE(f3 != NULL);
+        XQ_CHECK_MSG((int)f1->fmt.fontPointSize > (int)f3->fmt.fontPointSize,
+                     "h1 字号 > h3");
+        XQ_CHECK_MSG((int)f3->fmt.fontPointSize > 0, "h3 字号 > 正文(未设)");
+    }
+
+    /* ④ pre/li 维持登记降级：不拆表、文本并入格块（hr 的格内并入已由
+     * Api 测试「ra<hr>rb」锁住，此处不重复拼空格数）。 */
+    XTextDocument_setHtml(
+        doc,
+        "<table><tr><td>x<pre>y</pre><ul><li>z</li></ul></td>"
+        "<td>w</td></tr></table>");
+    {
+        int row = -1;
+        int col = -1;
+        int ti = XTextDocument_tableAtBlock(doc, 1, &row, &col);
+        XQ_CHECK_MSG(ti >= 0 && row == 0 && col == 0,
+                     "pre/hr/li 并入首格（表不拆散；实得 ti=%d r=%d c=%d）",
+                     ti, row, col);
+        plain = XTextDocument_toPlainText(doc);
+        XQ_REQUIRE(plain != NULL);
+        XQ_CHECK_MSG(strstr(plain, "x y z") != NULL,
+                     "格内 pre/hr/li 文本并入（实得 [%s]）", plain);
+        XFree_System(plain);
+    }
+
+    /* ⑤ [返修-B9 2026-12-09 复核实锅] **未闭合/嵌套标题不得串格**：
+     * 旧实现用单个 bool cellHeadingOpen 记「压过一层」，多压的帧弹不
+     * 回来 ⇒ 下一格文本吃上一个格的 h1 字号。Qt：parseCloseTag 命中
+     * td 节点后 newNode(parent) 结束整棵子树（qtexthtmlparser.cpp:
+     * 707-737），格内未闭合的 hN/b 一律随格结束。 */
+    XTextDocument_setHtml(
+        doc,
+        "<table><tr><td><h1>a<h3>b</td><td><b>c</b>d</td></tr></table>");
+    {
+        const XTDFragment* cCell = xtd_frag(doc, 2, 0);
+        const XTDFragment* dCell = xtd_frag(doc, 2, 1);
+        XQ_REQUIRE(cCell != NULL);
+        XQ_REQUIRE(dCell != NULL);
+        XQ_CHECK_MSG((int)cCell->fmt.fontPointSize == 0,
+                     "下一格的 c 不得继承上格的 h1 字号（实得 pt=%d）",
+                     (int)cCell->fmt.fontPointSize);
+        XQ_CHECK_MSG(cCell->fmt.bold != 0, "下一格的 <b>c</b> 仍应加粗");
+        XQ_CHECK_MSG(dCell->fmt.bold == 0 &&
+                         (int)dCell->fmt.fontPointSize == 0,
+                     "</b> 后 d 应回落缺省（实得 pt=%d bold=%d）",
+                     (int)dCell->fmt.fontPointSize, (int)dCell->fmt.bold);
+    }
+    /* 嵌套闭合逐层弹回：<b><h1>a<h3>b</h3>c</h1>x</b>y ⇒
+     * x 只剩 b 的粗体（h1 的字号退掉），y 全退。旧实现 `</h1>` 因 bool
+     * 已被 `</h3>` 清掉而不弹 ⇒ x/y 都残留 h1 字号（复核探针实测）。 */
+    XTextDocument_setHtml(
+        doc,
+        "<table><tr><td><b><h1>a<h3>b</h3>c</h1>x</b>y</td></tr></table>");
+    {
+        const XTDFragment* xf = NULL;
+        const XTDFragment* yf = NULL;
+        int fi;
+        for (fi = 0; fi < 8; ++fi) {
+            const XTDFragment* fr = xtd_frag(doc, 1, fi);
+            const char* t;
+            if (!fr || !fr->text) continue;
+            t = XString_toUtf8(fr->text);
+            if (t && t[0] == 'x') xf = fr;
+            if (t && t[0] == 'y') yf = fr;
+        }
+        XQ_REQUIRE(xf != NULL);
+        XQ_REQUIRE(yf != NULL);
+        XQ_CHECK_MSG((int)xf->fmt.fontPointSize == 0 && xf->fmt.bold != 0,
+                     "</h1> 后 x 应只剩粗体（实得 pt=%d bold=%d）",
+                     (int)xf->fmt.fontPointSize, (int)xf->fmt.bold);
+        XQ_CHECK_MSG((int)yf->fmt.fontPointSize == 0 && yf->fmt.bold == 0,
+                     "</b> 后 y 应全退缺省（实得 pt=%d bold=%d）",
+                     (int)yf->fmt.fontPointSize, (int)yf->fmt.bold);
+    }
+
+    /* ⑥ [返修-B9 2026-12-09 复核实锅] **toHtml 把 U+2028 导出成 `<br />`**：
+     * Qt 的导出器对片段文本 replace(LineSeparator, "<br />")
+     * （qtextdocument.cpp:3038-3041）；旧实现只查 toPlainText，导出的
+     * HTML 里是裸 E2 80 A8 字节（非本层消费者看到的是不可见字符）。 */
+    XTextDocument_setHtml(doc, "<table><tr><td>a<br>b</td></tr></table>");
+    {
+        char* html = XTextDocument_toHtml(doc);
+        XQ_REQUIRE(html != NULL);
+        XQ_CHECK_MSG(strstr(html, "a<br />b") != NULL,
+                     "toHtml 应把格内 <br> 的 U+2028 导成 <br />（实得 [%s]）",
+                     html);
+        XQ_CHECK_MSG(strstr(html, "\xE2\x80\xA8") == NULL,
+                     "toHtml 不得残留裸 U+2028 字节（实得 [%s]）", html);
+        /* 往返：导出串再导入仍是真换行（<br /> 重新落 U+2028）。 */
+        XTextDocument_setHtml(doc, html);
+        XFree_System(html);
+        plain = XTextDocument_toPlainText(doc);
+        XQ_REQUIRE(plain != NULL);
+        XQ_CHECK_MSG(strstr(plain, "a\nb") != NULL,
+                     "toHtml→setHtml 往返后仍是真换行（实得 [%s]）", plain);
+        XFree_System(plain);
+    }
+
+    XClassDelete((XClass*)doc);
+}
+
+/**
+ * @brief [返修-B9 2026-12-09 复核实锅] 单块规则数上限 32→128 后，命中
+ *        位图必须**按字分槽**：规则 32..127 与 0..31 不得共用位。
+ * @details 旧实现每来源只有 1 个 uint32_t，`1u << i`（i≥32）是 UB
+ *          （x86/ARM64 按 i%32 回卷）⇒ 第 32 条规则的命中会点亮第 0 条
+ *          规则的位，级联把不匹配的规则一起应用（复核探针：`.zzz`
+ *          的蓝底跑到 `<p>` 上）。本用例两个方向：
+ *          ① 规则 0 = 不匹配的 `.zzz{background}`，规则 32 = 匹配的
+ *             `p{color}` ⇒ p 只应吃到颜色、不得吃到底色；
+ *          ② 规则 8 = 不匹配的 `.zzz8{background}`，规则 40 = 匹配的
+ *             `p{color}`（40%32=8 ⇒ 旧实现同样串位）⇒ 同判据。
+ *          Qt 的规则表无 32 条一包的位图（QMultiMap 逐规则入表，
+ *          qcssparser.cpp:2174-2187）⇒ 任意规则序都按真实匹配。
+ */
+XQ_TEST(XTextDocument, htmlCssRuleMaskBeyond31)
+{
+    XTextDocument* doc = XTextDocument_create();
+    char html[4096];
+    size_t o = 0;
+    int i;
+    const XTDFragment* pf;
+
+    XQ_REQUIRE(doc != NULL);
+
+    /* ① 规则 0 不匹配 + 规则 1..31 中性 + 规则 32 匹配。 */
+    o += (size_t)sprintf(html + o, "<style>.zzz{background-color:#0000ff}");
+    for (i = 0; i < 31; ++i)
+        o += (size_t)sprintf(html + o, ".z%d{color:#112233}", i);
+    o += (size_t)sprintf(html + o, "p{color:#00ff00}</style><p>x</p>");
+    html[o] = '\0';
+    XQ_CHECK(o < sizeof(html));
+    XTextDocument_setHtml(doc, html);
+    pf = xtd_frag(doc, 0, 0);
+    XQ_REQUIRE(pf != NULL);
+    XQ_CHECK_MSG(pf->fmt.fgColor == 0xFF00FF00u,
+                 "规则 32 应命中 p（实得 0x%08X）", pf->fmt.fgColor);
+    XQ_CHECK_MSG(pf->fmt.bgColor == 0u,
+                 "不匹配的规则 0 不得与规则 32 串位（实得 bg=0x%08X）",
+                 pf->fmt.bgColor);
+
+    /* ② 规则 8 不匹配 + 规则 9..39 中性 + 规则 40 匹配（40%32=8）。 */
+    o = 0;
+    o += (size_t)sprintf(html + o, "<style>");
+    for (i = 0; i < 8; ++i)
+        o += (size_t)sprintf(html + o, ".y%d{color:#112233}", i);
+    o += (size_t)sprintf(html + o, ".zzz8{background-color:#0000ff}");
+    for (i = 0; i < 31; ++i)
+        o += (size_t)sprintf(html + o, ".w%d{color:#112233}", i);
+    o += (size_t)sprintf(html + o, "p{color:#00ff00}</style><p>x</p>");
+    html[o] = '\0';
+    XQ_CHECK(o < sizeof(html));
+    XTextDocument_setHtml(doc, html);
+    pf = xtd_frag(doc, 0, 0);
+    XQ_REQUIRE(pf != NULL);
+    XQ_CHECK_MSG(pf->fmt.fgColor == 0xFF00FF00u,
+                 "规则 40 应命中 p（实得 0x%08X）", pf->fmt.fgColor);
+    XQ_CHECK_MSG(pf->fmt.bgColor == 0u,
+                 "规则 8 不得与规则 40 串位（实得 bg=0x%08X）",
+                 pf->fmt.bgColor);
+
+    XClassDelete((XClass*)doc);
+}
+
+/**
+ * @brief [XChar_isSpace] U+2028/U+2029 对齐 Qt `QChar::isSpace()` 的
+ *        Separator_Line / Separator_Paragraph 判据（框架层 F2）。
+ * @details Qt 原文：qchar.h:554-558 `isSpace(char32_t)` = 0x20 ∨ [0x09,0x0D]
+ *          ∨ (0x85 ∨ 0xA0 ∨ isSpace_helper)，qchar.cpp:800-807 的
+ *          `isSpace_helper` 取 Separator_Space/Line/Paragraph 三类 ->
+ *          QChar::isSpace(U+2028)=true、QChar::isSpace(U+2029)=true。
+ *          QString::simplified() 的空白判定即 `QChar::isSpace`
+ *          （qstringalgorithms_p.h:99-101）-> 本库 `XString_simplified`
+ *          （XString.c:2319 委托 XChar_isSpace）须把两者当空白折叠成单个
+ *          ASCII 空格。改前 XChar_isSpace（XChar.c:552-558 旧表）只收 Zs
+ *          与 ASCII 空白 -> U+2028/U+2029 被当普通字符原样留下，与本用例
+ *          期望不符。负控 U+200B（QChar::isSpace=false）保持不可折。
+ *          本文件原无 XChar_isSpace/simplified 承载用例，按施工说明 grep
+ *          定位到 QChar 空白对拍在 XTextDocumentApiAlignTest.c:996、
+ *          XString_simplified 实现在 XString.c:2306，锁落在本 in-scope
+ *          文件的 XTextDocument 对齐套件里（框架层改动走全量文本族门禁）。
+ */
+XQ_TEST(XTextDocumentApi, charSpaceLineParagraphSeparator)
+{
+    XString* src;
+    XString* sim;
+
+    XQ_CHECK_MSG(XChar_isSpace(XChar_from(0x2028)),
+                 "U+2028 行分隔符应判为空白（Qt QChar::isSpace=true）");
+    XQ_CHECK_MSG(XChar_isSpace(XChar_from(0x2029)),
+                 "U+2029 段分隔符应判为空白（Qt QChar::isSpace=true）");
+    XQ_CHECK_MSG(!XChar_isSpace(XChar_from(0x200B)),
+                 "U+200B 零宽空格不是空白（Qt QChar::isSpace=false 负控）");
+
+    /* F2 路径：XString_simplified 把连续 U+2028/U+2029 折叠成一个 ' '。 */
+    src = XString_create();
+    XQ_REQUIRE(src != NULL);
+    XQ_CHECK(XString_append_char(src, XChar_from('a')));
+    XQ_CHECK(XString_append_char(src, XChar_from(0x2028)));
+    XQ_CHECK(XString_append_char(src, XChar_from(0x2028)));
+    XQ_CHECK(XString_append_char(src, XChar_from('b')));
+    XQ_CHECK(XString_append_char(src, XChar_from(0x2029)));
+    XQ_CHECK(XString_append_char(src, XChar_from('c')));
+    sim = XString_simplified(src);
+    XQ_REQUIRE(sim != NULL);
+    XQ_EQ_STR(XString_toUtf8(sim), "a b c");
+
+    XClassDelete((XClass*)sim);
+    XClassDelete((XClass*)src);
+}
+
+/* ==================== [LaneB 2026-12-13] Unicode 空白全集 + UTF-8 整码点修剪 ==================== */
+
+/**
+ * @brief [LaneB] XChar_isSpace 收齐 Qt 6.8 全集；XUtf8StringView_trimmed
+ *        按**整码点**判空白。
+ * @details Qt 6.8 原文（qchar.h `isSpace(char32_t)`）：
+ *          `ucs4 == 0x20 || (0x09 <= ucs4 <= 0x0d) ||
+ *           (ucs4 > 127 && (ucs4 == 0x85 || ucs4 == 0xa0 ||
+ *           QChar::isSpace_helper(ucs4)))`；
+ *          `isSpace_helper`（qchar.cpp:800-807）收 Separator_Space/Line/
+ *          Paragraph 三类 ⇒ Zs 全档（U+1680、U+2000~U+200A、U+202F、
+ *          U+205F、U+3000）+ Zl(U+2028) + Zp(U+2029)。
+ *          故 U+0085(NEL) 与 U+1680(OGHAM SPACE MARK) 必须判空白，
+ *          U+200B（Cf）必须非空白。
+ *
+ *          修剪侧：`XUtf8StringView_trimmed` 改前把**单个字节**喂
+ *          `XChar_isSpace`（UTF-8 尾字节 0x85 被误当 NEL）⇒ 末字符
+ *          U+0105（C4 85）会被裁掉尾字节、留下非法截断序列。本用例钉：
+ *          ② 多字节空白（U+0085/U+1680/U+2028/U+2029/U+00A0/U+3000）
+ *             按整码点左右裁掉；③ U+0105 的首/尾字节形态都不得被单独
+ *             当空白；④ 截断/非法/超长编码保守不裁（只裁它前面的合法
+ *             ASCII 空白）；⑤ 解码器三条守卫各自可观测：2/3/4 字节
+ *             overlong 恰好解出 U+0020、非 BMP 低 16 位与 U+3000/
+ *             U+2028 重合（U+13000/U+12028）、合法空白后跟游离续字节
+ *             （cpStart+len==end+1 收尾校验）；⑥ 相邻口径一致：
+ *             U+1680 的 category=Separator_Space、U+2028/U+2029 按
+ *             Qt isPrint 可打印（U+202A/U+200B 不可打印）。
+ * @note 本库 `XUtf8StringView` 的 trimmed 判据在
+ *       `XUtf8StringView.c::utf8_decode_codepoint`（严格最短编码校验）。
+ */
+static bool xtd_trim_equals(const char* src, int64_t src_len,
+                            const char* expect, int64_t expect_len)
+{
+    XUtf8StringView view = XUtf8StringView_create_data(src, src_len);
+    XUtf8StringView trimmed = XUtf8StringView_trimmed(&view);
+    if (trimmed.m_size != expect_len)
+        return false;
+    if (expect_len <= 0)
+        return true;
+    if (trimmed.m_data == NULL)
+        return false;
+    return XMemcmp(trimmed.m_data, expect, (size_t)expect_len) == 0;
+}
+
+XQ_TEST(XTextDocumentApi, charSpaceFullSetAndUtf8TrimmedByCodePoint)
+{
+    /* ---- ① XChar_isSpace：Qt 6.8 全集补齐 + 既有覆盖不退化 ---- */
+    XQ_CHECK_MSG(XChar_isSpace(XChar_from(0x0085)),
+                 "U+0085 NEL 应为空白（Qt 6.8 qchar.h isSpace 显式收录 0x85）");
+    XQ_CHECK_MSG(XChar_isSpace(XChar_from(0x1680)),
+                 "U+1680 OGHAM SPACE MARK 应为空白（Zs，isSpace_helper）");
+    XQ_CHECK_MSG(XChar_isSpace(XChar_from(0x2000)) &&
+                 XChar_isSpace(XChar_from(0x200A)) &&
+                 XChar_isSpace(XChar_from(0x202F)) &&
+                 XChar_isSpace(XChar_from(0x205F)) &&
+                 XChar_isSpace(XChar_from(0x3000)),
+                 "Zs 各档（U+2000/U+200A/U+202F/U+205F/U+3000）应全为空白");
+    XQ_CHECK_MSG(!XChar_isSpace(XChar_from(0x200B)) &&
+                 !XChar_isSpace(XChar_from(0x200C)) &&
+                 !XChar_isSpace(XChar_from(0xFEFF)),
+                 "U+200B/U+200C/U+FEFF（Cf）不是空白（Qt 负控）");
+    XQ_CHECK_MSG(XChar_isSpace(XChar_from(0x2028)),
+                 "U+2028 既有覆盖不退化（Zl）");
+    XQ_CHECK_MSG(XChar_isSpace(XChar_from(0x2029)),
+                 "U+2029 既有覆盖不退化（Zp）");
+
+    /* ---- ② 多字节空白：按整码点左右裁掉 ---- */
+    {
+        /* U+0085 NEL = C2 85（2 字节）。旧字节判法会把两侧的 85 当空白，
+         * 却因 C2 不是空白而前后各剩一个 C2 ⇒ 留下垃圾字节。 */
+        const char* s = "\xC2\x85" "inner" "\xC2\x85";
+        XQ_CHECK_MSG(xtd_trim_equals(s, (int64_t)(sizeof("\xC2\x85" "inner" "\xC2\x85") - 1),
+                                     "inner", 5),
+                     "U+0085 包裹应按整码点裁成 'inner'");
+    }
+    {
+        /* 连续两个 NEL 也要全部裁掉（不能只裁一个）。 */
+        const char* s = "\xC2\x85\xC2\x85" "inner" "\xC2\x85\xC2\x85";
+        XQ_CHECK_MSG(xtd_trim_equals(s,
+                                     (int64_t)(sizeof("\xC2\x85\xC2\x85" "inner" "\xC2\x85\xC2\x85") - 1),
+                                     "inner", 5),
+                     "连续 U+0085 包裹应全裁成 'inner'");
+    }
+    {
+        /* U+1680 OGHAM SPACE MARK = E1 9A 80（3 字节）。 */
+        const char* s = "\xE1\x9A\x80" "x" "\xE1\x9A\x80";
+        XQ_CHECK_MSG(xtd_trim_equals(s, (int64_t)(sizeof("\xE1\x9A\x80" "x" "\xE1\x9A\x80") - 1),
+                                     "x", 1),
+                     "U+1680 包裹应按整码点裁成 'x'");
+    }
+    {
+        /* U+2028 LINE SEPARATOR = E2 80 A8（3 字节）。旧 isSpace 表未收
+         * U+2028 时左右都不裁；补表后必须整码点裁掉。 */
+        const char* s = "\xE2\x80\xA8" "y" "\xE2\x80\xA8";
+        XQ_CHECK_MSG(xtd_trim_equals(s, (int64_t)(sizeof("\xE2\x80\xA8" "y" "\xE2\x80\xA8") - 1),
+                                     "y", 1),
+                     "U+2028 包裹应按整码点裁成 'y'");
+    }
+    {
+        /* U+2029 PARAGRAPH SEPARATOR = E2 80 A9（3 字节，Zp；与 U+2028
+         * 同属 Qt isSpace_helper 的 Separator_* 三类）。 */
+        const char* s = "\xE2\x80\xA9" "v" "\xE2\x80\xA9";
+        XQ_CHECK_MSG(xtd_trim_equals(s, (int64_t)(sizeof("\xE2\x80\xA9" "v" "\xE2\x80\xA9") - 1),
+                                     "v", 1),
+                     "U+2029 包裹应按整码点裁成 'v'");
+    }
+    {
+        /* Zs 的 2/3 字节代表：U+00A0 NBSP(C2 A0)、U+3000 IDEOGRAPHIC SPACE
+         * (E3 80 80)。旧字节判法同样会留下半个码点。 */
+        const char* s1 = "\xC2\xA0" "nb" "\xC2\xA0";
+        const char* s2 = "\xE3\x80\x80" "w" "\xE3\x80\x80";
+        XQ_CHECK_MSG(xtd_trim_equals(s1, (int64_t)(sizeof("\xC2\xA0" "nb" "\xC2\xA0") - 1),
+                                     "nb", 2),
+                     "U+00A0 包裹应按整码点裁成 'nb'");
+        XQ_CHECK_MSG(xtd_trim_equals(s2, (int64_t)(sizeof("\xE3\x80\x80" "w" "\xE3\x80\x80") - 1),
+                                     "w", 1),
+                     "U+3000 包裹应按整码点裁成 'w'");
+    }
+
+    /* ---- ③ 关键负控：UTF-8 尾字节 0x85 不是独立空白 ---- */
+    {
+        /* "abc " + U+0105(C4 85)：右缘整串不动（旧实现会裁成 5 字节
+         * "abc \xC4"，留下非法截断序列）。 */
+        const char* s = "abc \xC4\x85";
+        XQ_CHECK_MSG(xtd_trim_equals(s, (int64_t)(sizeof("abc \xC4\x85") - 1),
+                                     s, (int64_t)(sizeof("abc \xC4\x85") - 1)),
+                     "尾部 U+0105 不得被裁掉尾字节 0x85（不允许 5 字节结果）");
+    }
+    {
+        /* U+0105 + " abc"：左缘同样不得把 0x85 当独立空白（整串不动）。 */
+        const char* s = "\xC4\x85 abc";
+        XQ_CHECK_MSG(xtd_trim_equals(s, (int64_t)(sizeof("\xC4\x85 abc") - 1),
+                                     s, (int64_t)(sizeof("\xC4\x85 abc") - 1)),
+                     "首字符 U+0105 不得被左缘误裁（整串应原样保留）");
+    }
+    {
+        /* U+200B 不是空白：包住也不裁（解码为整码点后 isSpace=false）。 */
+        const char* s = "\xE2\x80\x8B" "z" "\xE2\x80\x8B";
+        XQ_CHECK_MSG(xtd_trim_equals(s, (int64_t)(sizeof("\xE2\x80\x8B" "z" "\xE2\x80\x8B") - 1),
+                                     s, (int64_t)(sizeof("\xE2\x80\x8B" "z" "\xE2\x80\x8B") - 1)),
+                     "U+200B 不是空白，不得被裁（整串原样保留）");
+    }
+
+    /* ---- ④ ASCII 基线 + 非法/截断 UTF-8 保守不裁 ---- */
+    {
+        const char* s = "  x  ";
+        XQ_CHECK_MSG(xtd_trim_equals(s, (int64_t)(sizeof("  x  ") - 1), "x", 1),
+                     "ASCII '  x  ' 仍应裁成 'x'");
+    }
+    {
+        /* 截断的 3 字节序列：整段不裁。 */
+        const char* s = "\xE2\x80";
+        XQ_CHECK_MSG(xtd_trim_equals(s, (int64_t)(sizeof("\xE2\x80") - 1),
+                                     s, (int64_t)(sizeof("\xE2\x80") - 1)),
+                     "截断的 E2 80 应保守保留（不得按字节误裁）");
+    }
+    {
+        /* 前导 ASCII 空格是合法空白（应裁），其后的截断序列不裁。 */
+        const char* s = " \xE2\x80";
+        XQ_CHECK_MSG(xtd_trim_equals(s, (int64_t)(sizeof(" \xE2\x80") - 1),
+                                     "\xE2\x80", 2),
+                     "合法前导空格应裁掉，截断序列保守保留");
+    }
+    {
+        /* 超长编码 C0 85（非法 UTF-8，第二字节恰为 0x85）：不裁。 */
+        const char* s = "\xC0\x85";
+        XQ_CHECK_MSG(xtd_trim_equals(s, (int64_t)(sizeof("\xC0\x85") - 1),
+                                     s, (int64_t)(sizeof("\xC0\x85") - 1)),
+                     "超长编码 C0 85 应保守保留（不得把 0x85 当 NEL）");
+    }
+    {
+        /* 4 字节合法字符（U+1F600）尾部不得参与裁剪；截断的 4 字节同理。 */
+        const char* s1 = "\xF0\x9F\x98\x80";
+        const char* s2 = "\xF0\x9F\x98";
+        XQ_CHECK_MSG(xtd_trim_equals(s1, 4, s1, 4),
+                     "U+1F600（4 字节，非空白）应原样保留");
+        XQ_CHECK_MSG(xtd_trim_equals(s2, 3, s2, 3),
+                     "截断的 4 字节序列应保守保留");
+    }
+
+    /* ---- ⑤ 解码器守卫逐条锁定（每条只对一个守卫敏感） ---- */
+    {
+        /* 超长编码**恰好解出 U+0020**：2/3/4 字节各一条。若缺少对应字节
+         * 的 overlong 校验，解出的 0x20 会让左右缘把整串当空白裁空。 */
+        const char* s2 = "\xC0\xA0";         /* 2 字节 overlong → U+0020 */
+        const char* s3 = "\xE0\x80\xA0";     /* 3 字节 overlong → U+0020 */
+        const char* s4 = "\xF0\x80\x80\xA0"; /* 4 字节 overlong → U+0020 */
+        XQ_CHECK_MSG(xtd_trim_equals(s2, 2, s2, 2),
+                     "2 字节 overlong C0 A0（伪 U+0020）应保守保留");
+        XQ_CHECK_MSG(xtd_trim_equals(s3, 3, s3, 3),
+                     "3 字节 overlong E0 80 A0（伪 U+0020）应保守保留");
+        XQ_CHECK_MSG(xtd_trim_equals(s4, 4, s4, 4),
+                     "4 字节 overlong F0 80 80 A0（伪 U+0020）应保守保留");
+    }
+    {
+        /* 非 BMP 码点的**低 16 位**与空白码点重合：U+13000 低 16 位
+         * = 0x3000、U+12028 低 16 位 = 0x2028。若缺少 `cp > 0xFFFF`
+         * 守卫，截断成 XChar 后会分别被当 IDEOGRAPHIC SPACE / LINE SEP
+         * 裁掉 ⇒ 必须原样保留。 */
+        const char* s1 = "\xF0\x93\x80\x80"; /* U+13000 */
+        const char* s2 = "\xF0\x92\x80\xA8"; /* U+12028 */
+        XQ_CHECK_MSG(xtd_trim_equals(s1, 4, s1, 4),
+                     "U+13000（低 16 位 0x3000）不得被当空白裁掉");
+        XQ_CHECK_MSG(xtd_trim_equals(s2, 4, s2, 4),
+                     "U+12028（低 16 位 0x2028）不得被当空白裁掉");
+    }
+    {
+        /* 合法空白码点后跟**游离续字节**：`cpStart+len==end+1` 收尾
+         * 校验的唯一可观测场景——U+2028 虽为空白，但它不是整串的
+         * 收尾码点（后面还有 0x80 孤立字节）⇒ 整串保守保留。
+         * 删掉该守卫时会把 U+2028 连同其后的 0x80 一起从右缘裁掉。 */
+        const char* s = "x\xE2\x80\xA8\x80";
+        XQ_CHECK_MSG(xtd_trim_equals(s, (int64_t)(sizeof("x\xE2\x80\xA8\x80") - 1),
+                                     s, (int64_t)(sizeof("x\xE2\x80\xA8\x80") - 1)),
+                     "U+2028 后跟游离续字节 0x80 时应整串保守保留");
+    }
+
+    /* ---- ⑥ 相邻口径一致性（同批修正，避免「同一码点两种判定」） ---- */
+    XQ_CHECK_MSG(XChar_category(XChar_from(0x1680)) == XChar_Separator_Space,
+                 "U+1680 的 category 应为 Separator_Space（与 isSpace 同源）");
+    XQ_CHECK_MSG(XChar_isPrint(XChar_from(0x2028)) &&
+                 XChar_isPrint(XChar_from(0x2029)),
+                 "U+2028/U+2029 在 Qt isPrint 语义下可打印（Zl/Zp 非 Other_*）");
+    XQ_CHECK_MSG(!XChar_isPrint(XChar_from(0x202A)) &&
+                 !XChar_isPrint(XChar_from(0x200B)),
+                 "U+202A（Other_Format）/U+200B（Cf）不可打印（Qt 负控）");
 }
 
 #endif /* XTEXTDOCUMENT_ON */

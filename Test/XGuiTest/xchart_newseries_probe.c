@@ -705,17 +705,20 @@ static int percentSegments(XChartView* view, double v1, double v2,
 
     XImage_init_ex(&img, 600, 400, XImageFormat_ARGB32);
     if (XChartView_renderToImage(view, &img)) {
-        for (y = 0; y < 400; ++y)
-            for (x = 0; x < 600; ++x) {
-                uint32_t c = XImage_pixel(&img, x, y);
-                if (c == 0xFFFF0000u) {
-                    if (y < rmin) rmin = y;
-                    if (y > rmax) rmax = y;
-                } else if (c == 0xFF0000FFu) {
-                    if (y < bmin) bmin = y;
-                    if (y > bmax) bmax = y;
-                }
+        /* 只扫柱体中心的一列：柱 0 占绘图区中部，图例标记在右上角。
+         * 旧实现全图扫描红/蓝极值，图例里的红/蓝小块会被并进柱高范围
+         * （图例红点在上、红柱在下 ⇒ 红"占满"整列，误判 99%）。 */
+        x = 300;
+        for (y = 0; y < 400; ++y) {
+            uint32_t c = XImage_pixel(&img, x, y);
+            if (c == 0xFFFF0000u) {
+                if (y < rmin) rmin = y;
+                if (y > rmax) rmax = y;
+            } else if (c == 0xFF0000FFu) {
+                if (y < bmin) bmin = y;
+                if (y > bmax) bmax = y;
             }
+        }
         if (rmax >= 0 && bmax >= 0) {
             int top = rmin < bmin ? rmin : bmin;
             int bot = rmax > bmax ? rmax : bmax;

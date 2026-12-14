@@ -4,6 +4,7 @@
  */
 
 #include "XTui.h"
+#include "XMemory.h"
 
 #if XTUI_ON && XTUI_SESSION_ON
 #include "XDateTime.h"
@@ -32,7 +33,7 @@ static void postCharEvent(XTui* self, const char* utf8, XKeyboardModifiers modif
     size_t len = strlen(utf8);
     if (len > XTUI_CELL_UTF8_MAX)
         len = XTUI_CELL_UTF8_MAX;
-    memcpy(ev.m_utf8, utf8, len);
+    XMemcpy(ev.m_utf8, utf8, len);
     ev.m_utf8[len] = '\0';
     XTui_handleKey(self, &ev);
     XClassDeinit(&ev);
@@ -278,11 +279,11 @@ static void VXTui_copy(XTui* dest, const XTui* src)
     dest->m_lastByteCR = src->m_lastByteCR;
     dest->m_parseState = src->m_parseState;
     dest->m_csiLength = src->m_csiLength;
-    memcpy(dest->m_csiBuffer, src->m_csiBuffer, sizeof(src->m_csiBuffer));
+    XMemcpy(dest->m_csiBuffer, src->m_csiBuffer, sizeof(src->m_csiBuffer));
     dest->m_utf8Pos = src->m_utf8Pos;
     dest->m_utf8Expected = src->m_utf8Expected;
     dest->m_escapeStartedMsecs = src->m_escapeStartedMsecs;
-    memcpy(dest->m_utf8Buf, src->m_utf8Buf, sizeof(src->m_utf8Buf));
+    XMemcpy(dest->m_utf8Buf, src->m_utf8Buf, sizeof(src->m_utf8Buf));
 
     if (src->m_previousScreen) {
         if (!dest->m_previousScreen)
@@ -313,11 +314,11 @@ static void VXTui_move(XTui* dest, XTui* src)
     dest->m_lastByteCR = src->m_lastByteCR;
     dest->m_parseState = src->m_parseState;
     dest->m_csiLength = src->m_csiLength;
-    memcpy(dest->m_csiBuffer, src->m_csiBuffer, sizeof(src->m_csiBuffer));
+    XMemcpy(dest->m_csiBuffer, src->m_csiBuffer, sizeof(src->m_csiBuffer));
     dest->m_utf8Pos = src->m_utf8Pos;
     dest->m_utf8Expected = src->m_utf8Expected;
     dest->m_escapeStartedMsecs = src->m_escapeStartedMsecs;
-    memcpy(dest->m_utf8Buf, src->m_utf8Buf, sizeof(src->m_utf8Buf));
+    XMemcpy(dest->m_utf8Buf, src->m_utf8Buf, sizeof(src->m_utf8Buf));
 
     if (dest->m_previousScreen)
         XClassDelete(dest->m_previousScreen);
@@ -350,7 +351,7 @@ void XTui_init(XTui* tui)
 {
     if (!tui)
         return;
-    memset(((XClass*)tui) + 1, 0, sizeof(XTui) - sizeof(XClass));
+    XMemset(((XClass*)tui) + 1, 0, sizeof(XTui) - sizeof(XClass));
     XClass_init(tui);
     XClassGetVtable(tui) = XTui_class_init();
     tui->m_useAlternateScreen = true;
@@ -513,7 +514,7 @@ bool XTui_paint(XTui* self)
             /* Vim 的行列信息位于底部状态行。光标移动时即使单元格快照
                看起来相同，也重绘该行，避免终端残留内容覆盖当前行列。 */
             if (p && !(cursorMoved && y == h - 1) &&
-                memcmp(c, p, sizeof(XTuiCell)) == 0)
+                XMemcmp(c, p, sizeof(XTuiCell)) == 0)
                 continue;
 
             XTuiTerminal_moveTo(self->m_terminal, x, y);

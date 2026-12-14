@@ -445,7 +445,7 @@ static bool xmysql_send_compressed_packet(XSqlMySqlClient* client, const void* d
     output[1] = (uint8_t)((size >> 8) & 0xffu);
     output[2] = (uint8_t)((size >> 16) & 0xffu);
     output[3] = sequence;
-    if (size > 0) memcpy((uint8_t*)output + 4, data, size);
+    if (size > 0) XMemcpy((uint8_t*)output + 4, data, size);
 
     compressedSize = compressBound((uLong)XByteArray_size_base(raw));
     compressed = XByteArray_create();
@@ -507,7 +507,7 @@ static bool xmysql_compressed_extract_packet(XSqlMySqlClient* client,
         return false;
     }
     if (packetSize > 0)
-        memcpy(XByteArray_data(result), data + 4, packetSize);
+        XMemcpy(XByteArray_data(result), data + 4, packetSize);
     if (sequence) *sequence = data[3];
     XByteArray_remove_base(client->m_compressedReadBuffer, 0, (int64_t)packetSize + 4);
     *payload = result;
@@ -904,7 +904,7 @@ static bool xmysql_result_append_row(XSqlMySqlResult* result,
         (row + 1) * result->m_fieldCount * sizeof(*cells));
     if (!cells) return false;
     result->m_cells = cells;
-    memset(&result->m_cells[row * result->m_fieldCount], 0,
+    XMemset(&result->m_cells[row * result->m_fieldCount], 0,
            result->m_fieldCount * sizeof(*result->m_cells));
     result->m_rowCount = row + 1;
     for (field = 0; (size_t)field < result->m_fieldCount; ++field) {
@@ -1139,7 +1139,7 @@ static bool xmysql_option_value(const char* options, const char* name,
             if ((size_t)(keyEnd - token) == nameLength
                 && xmysql_ascii_ncasecmp(token, name, nameLength) == 0) {
                 if (valueLength >= outputSize) valueLength = outputSize - 1;
-                memcpy(output, value, valueLength);
+                XMemcpy(output, value, valueLength);
                 output[valueLength] = 0;
                 return true;
             }
@@ -1240,14 +1240,14 @@ static bool xmysql_parse_handshake(XSqlMySqlClient* client, XByteArray* payload,
     if ((size_t)(end - cursor) < 10) return false;
     cursor += 10;
     client->m_scrambleSize = 8;
-    memcpy(client->m_scramble, pluginData, 8);
+    XMemcpy(client->m_scramble, pluginData, 8);
     if (client->m_serverCapabilities & XMYSQL_CLIENT_SECURE_CONNECTION) {
         size_t secondSize = authLength > 8 ? (size_t)authLength - 8 : 13;
         if (secondSize > (size_t)(end - cursor)) secondSize = (size_t)(end - cursor);
         if (secondSize > 0 && cursor[secondSize - 1] == 0) --secondSize;
         if (secondSize > sizeof(client->m_scramble) - 8)
             secondSize = sizeof(client->m_scramble) - 8;
-        memcpy(client->m_scramble + 8, cursor, secondSize);
+        XMemcpy(client->m_scramble + 8, cursor, secondSize);
         client->m_scrambleSize += secondSize;
         cursor += authLength > 8 ? (size_t)authLength - 8 : 13;
         if (cursor > end) cursor = end;
@@ -1264,7 +1264,7 @@ static bool xmysql_parse_handshake(XSqlMySqlClient* client, XByteArray* payload,
                          XSqlErrorType_ConnectionError);
         return false;
     }
-    memcpy(client->m_authPlugin, pluginName, pluginSize);
+    XMemcpy(client->m_authPlugin, pluginName, pluginSize);
     client->m_authPlugin[pluginSize] = 0;
     if (XStrcmp(client->m_authPlugin, "mysql_native_password") != 0
         && XStrcmp(client->m_authPlugin, "caching_sha2_password") != 0) {
@@ -1295,7 +1295,7 @@ static bool xmysql_parse_handshake(XSqlMySqlClient* client, XByteArray* payload,
         || !xmysql_append_u32(response, XMYSQL_MAX_PACKET_SIZE)
         || !xmysql_append_u8(response, 45)
         || !XByteArray_resize_base(response, XByteArray_size_base(response) + 23)) goto fail;
-    memset(XByteArray_data(response) + XByteArray_size_base(response) - 23, 0, 23);
+    XMemset(XByteArray_data(response) + XByteArray_size_base(response) - 23, 0, 23);
     if (client->m_useTls) {
         if (!(client->m_serverCapabilities & XMYSQL_CLIENT_SSL)) {
             xmysql_set_error(client, "MySQL server does not advertise TLS support", "", 0,
@@ -1321,7 +1321,7 @@ static bool xmysql_parse_handshake(XSqlMySqlClient* client, XByteArray* payload,
             || !xmysql_append_u32(response, XMYSQL_MAX_PACKET_SIZE)
             || !xmysql_append_u8(response, 45)
             || !XByteArray_resize_base(response, XByteArray_size_base(response) + 23)) goto fail;
-        memset(XByteArray_data(response) + XByteArray_size_base(response) - 23, 0, 23);
+        XMemset(XByteArray_data(response) + XByteArray_size_base(response) - 23, 0, 23);
         if (!xmysql_append_cstring(response, user ? user : "")
             || !xmysql_append_auth_token(client, response, password)) goto fail;
     } else if (!xmysql_append_cstring(response, user ? user : "")
@@ -2018,12 +2018,12 @@ static bool xmysql_binary_cell(XSqlMySqlResult* result, int field,
         } else if (info->m_nativeType == XMYSQL_TYPE_FLOAT) {
             float f;
             if ((size_t)(end - *cursor) < sizeof(f)) return false;
-            memcpy(&f, *cursor, sizeof(f));
+            XMemcpy(&f, *cursor, sizeof(f));
             *cursor += sizeof(f);
             value = f;
         } else {
             if ((size_t)(end - *cursor) < sizeof(value)) return false;
-            memcpy(&value, *cursor, sizeof(value));
+            XMemcpy(&value, *cursor, sizeof(value));
             *cursor += sizeof(value);
         }
         length = snprintf(number, sizeof(number), "%.17g", value);
@@ -2120,7 +2120,7 @@ static bool xmysql_result_append_binary_row(XSqlMySqlResult* result,
         (row + 1) * result->m_fieldCount * sizeof(*cells));
     if (!cells) return false;
     result->m_cells = cells;
-    memset(&cells[row * result->m_fieldCount], 0,
+    XMemset(&cells[row * result->m_fieldCount], 0,
            result->m_fieldCount * sizeof(*cells));
     result->m_rowCount = row + 1;
     for (size_t field = 0; field < result->m_fieldCount; ++field) {
@@ -2559,7 +2559,7 @@ static bool xmysql_client_check_prepared_queries(XSqlMySqlClient* client)
     XSqlMySqlBind binds[2];
     XSqlMySqlResult* result = NULL;
     bool ok;
-    memset(binds, 0, sizeof(binds));
+    XMemset(binds, 0, sizeof(binds));
     binds[0].m_type = XSqlMySqlValueType_Integer;
     binds[0].m_data = &first;
     binds[0].m_size = sizeof(first);
